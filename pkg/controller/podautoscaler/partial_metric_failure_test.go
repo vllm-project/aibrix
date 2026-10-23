@@ -148,9 +148,8 @@ func TestComputeScaleDecisionHoldsScaleDownWhileAMetricFails(t *testing.T) {
 				Valid:           true,
 				FailedMetrics:   tt.failed,
 			}}
-			scaleObj := buildScaleObject("apps/v1", "Deployment", ns, pa.Spec.ScaleTargetRef.Name)
 
-			decision, err := h.reconciler.computeScaleDecision(context.Background(), *pa, scaleObj, tt.current)
+			decision, err := h.reconciler.computeScaleDecision(context.Background(), *pa, tt.current, nil, nil)
 
 			if err != nil {
 				t.Fatalf("computeScaleDecision returned error: %v", err)
@@ -195,13 +194,12 @@ func TestHeldRecommendationsStayOutOfTheCooldownWindow(t *testing.T) {
 			h.reconciler.now = func() time.Time { return clock }
 			autoScaler := &fakeAutoScaler{}
 			h.reconciler.autoScaler = autoScaler
-			scaleObj := buildScaleObject("apps/v1", "Deployment", ns, pa.Spec.ScaleTargetRef.Name)
 			decide := func(recommended int32) *ScaleDecision {
 				t.Helper()
 				autoScaler.result = &ReplicaComputeResult{
 					DesiredReplicas: recommended, Algorithm: "kpa", Valid: true, FailedMetrics: []string{"queue_length"},
 				}
-				decision, err := h.reconciler.computeScaleDecision(context.Background(), *pa, scaleObj, 4)
+				decision, err := h.reconciler.computeScaleDecision(context.Background(), *pa, 4, nil, nil)
 				if err != nil {
 					t.Fatalf("computeScaleDecision returned error: %v", err)
 				}
@@ -459,9 +457,8 @@ func TestComputeScaleDecisionHoldsScaleDownOnDroppedReadyPods(t *testing.T) {
 				DroppedReadyPods: tt.dropped,
 				FailedMetrics:    tt.failed,
 			}}
-			scaleObj := buildScaleObject("apps/v1", "Deployment", ns, pa.Spec.ScaleTargetRef.Name)
 
-			decision, err := h.reconciler.computeScaleDecision(context.Background(), *pa, scaleObj, tt.current)
+			decision, err := h.reconciler.computeScaleDecision(context.Background(), *pa, tt.current, nil, nil)
 			if err != nil {
 				t.Fatalf("computeScaleDecision returned error: %v", err)
 			}
