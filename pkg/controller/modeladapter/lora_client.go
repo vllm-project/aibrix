@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,6 +31,7 @@ import (
 	modelv1alpha1 "github.com/vllm-project/aibrix/api/model/v1alpha1"
 	"github.com/vllm-project/aibrix/pkg/config"
 	"github.com/vllm-project/aibrix/pkg/metrics"
+	"github.com/vllm-project/aibrix/pkg/utils"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -96,7 +98,7 @@ func (c *loraClient) LoadAdapter(ctx context.Context, instance *modelv1alpha1.Mo
 		}
 	}
 
-	urls := BuildURLs(targetPod.Status.PodIP, c.runtimeConfig, useSidecar, metrics.GetEngineType(*targetPod))
+	urls := BuildURLs(targetPod.Status.PodIP, strconv.FormatInt(utils.GetModelPortForPod("", targetPod), 10), c.runtimeConfig, useSidecar, metrics.GetEngineType(*targetPod))
 
 	models, err := c.getModels(ctx, urls.ListModelsURL, instance)
 	if err != nil {
@@ -131,7 +133,7 @@ func (c *loraClient) UnloadAdapter(instance *modelv1alpha1.ModelAdapter, targetP
 		return err
 	}
 
-	urls := BuildURLs(targetPod.Status.PodIP, c.runtimeConfig, useSidecar, metrics.GetEngineType(*targetPod))
+	urls := BuildURLs(targetPod.Status.PodIP, strconv.FormatInt(utils.GetModelPortForPod("", targetPod), 10), c.runtimeConfig, useSidecar, metrics.GetEngineType(*targetPod))
 	req, err := http.NewRequest("POST", urls.UnloadAdapterURL, bytes.NewBuffer(payloadBytes))
 	if err != nil {
 		return err

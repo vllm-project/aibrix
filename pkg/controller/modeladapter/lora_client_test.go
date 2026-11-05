@@ -407,3 +407,32 @@ func prepareModelApiResponseWithTwoModels(engine string, model1 string, model2 s
   ]
 }`, model1, engine, model2, engine)
 }
+
+// An engine that listens on the port its model.aibrix.ai/port label names, such
+// as SGLang on 30000 in the AIBrix SGLang samples, must be dialed on that port.
+func TestLoadAdapterUsesModelPortLabel(t *testing.T) {
+	pod := newPod("127.0.0.1", SGLangEngine, false)
+	pod.Labels[constants.ModelLabelPort] = "30000"
+
+	loadCalled := false
+	server := mockServer(t, pod.Status.PodIP, 30000, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			_, _ = w.Write([]byte(prepareModelApiResponseWithOneModel("sglang", "qwen2-5-0-5b")))
+			return
+		}
+		loadCalled = r.URL.Path == "/load_lora_adapter"
+		w.WriteHeader(http.StatusOK)
+	})
+	defer server.Close()
+
+	ma := &modelv1alpha1.ModelAdapter{ObjectMeta: v1.ObjectMeta{Name: "qwen-lora-test"}}
+	loraClient := NewLoraClient(config.RuntimeConfig{})
+
+	loaded, exists, err := loraClient.LoadAdapter(context.Background(), ma, pod)
+	assert.NoError(t, err)
+	assert.False(t, exists)
+	assert.True(t, loaded)
+	assert.True(t, loadCalled)
+
+	assert.NoError(t, loraClient.UnloadAdapter(ma, pod))
+}
