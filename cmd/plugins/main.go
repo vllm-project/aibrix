@@ -216,6 +216,16 @@ func firstError(errs ...error) error {
 	return nil
 }
 
+func checkRedisConnectivity() {
+	client := utils.GetRedisClient()
+	if client == nil {
+		klog.Fatal("Redis connectivity check failed")
+	}
+	if err := client.Close(); err != nil {
+		klog.Fatalf("Error closing Redis client: %v", err)
+	}
+}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "prestop" {
 		os.Exit(drain.Run(os.Args[2:]))
@@ -253,13 +263,7 @@ func runGateway() {
 	}
 
 	if checkRedis {
-		client := utils.GetRedisClient()
-		if client == nil {
-			klog.Fatal("Redis connectivity check failed")
-		}
-		if err := client.Close(); err != nil {
-			klog.Fatalf("Error closing Redis client: %v", err)
-		}
+		checkRedisConnectivity()
 		return
 	}
 
