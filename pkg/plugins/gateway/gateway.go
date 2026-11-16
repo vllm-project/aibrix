@@ -122,6 +122,7 @@ type Server struct {
 	// asyncJobRegistry() when not injected.
 	asyncJobs     asyncjob.AsyncJobRegistry
 	asyncJobsOnce sync.Once
+	redisClientFactory utils.RedisClientFactory
 	// videoCompensatingDeleteClient sends best-effort DELETE requests to the
 	// creating pod when async video job registration fails. Nil falls back to
 	// defaultVideoCompensatingDeleteClient.
@@ -335,6 +336,9 @@ const (
 type ServerOptions struct {
 	Cache         cache.Cache
 	RouterManager *routing.RouterManager
+	// RedisClientFactory preserves Sentinel discovery and pool invalidation for
+	// the async job store. Required when RedisClient is a FailoverClient.
+	RedisClientFactory utils.RedisClientFactory
 	// ModelListMode defaults to ModelListKnown.
 	ModelListMode ModelListMode
 	// VerifyModelList returns 503 when a current discovery snapshot cannot be
@@ -424,6 +428,7 @@ func NewServerWithOptions(redisClient *redis.Client, client kubernetes.Interface
 	shutdown := make(chan struct{})
 	s := &Server{
 		redisClient:         redisClient,
+		redisClientFactory:  options.RedisClientFactory,
 		ratelimiter:         r,
 		modelRateLimiter:    mr,
 		disableRateLimiting: options.DisableRateLimiting,
@@ -448,7 +453,7 @@ func NewServerWithOptions(redisClient *redis.Client, client kubernetes.Interface
 		shutdown:            shutdown,
 	}
 	klog.InfoS("HTTPRoute lookup namespace configured", "namespace", s.gatewayNamespace)
-	s.asyncJobs = asyncjob.NewAsyncJobRegistryForClient(redisClient, c)
+	s.asyncJobs = asyncjob.NewAsyncJobRegistryWithFactory(redisClient, c, options.RedisClientFactory)
 	s.startBlacklistSweeps(shutdown)
 	if sar, err := routerManager.Lookup(routing.RouterSessionAffinity); err == nil {
 		if rb, ok := sar.(routing.RedisBackedRouter); ok {
@@ -466,7 +471,7 @@ func NewServerWithOptions(redisClient *redis.Client, client kubernetes.Interface
 func (s *Server) asyncJobRegistry() asyncjob.AsyncJobRegistry {
 	s.asyncJobsOnce.Do(func() {
 		if s.asyncJobs == nil {
-			s.asyncJobs = asyncjob.NewAsyncJobRegistryForClient(s.redisClient, s.cache)
+			s.asyncJobs = asyncjob.NewAsyncJobRegistryWithFactory(s.redisClient, s.cache, s.redisClientFactory)
 		}
 	})
 	return s.asyncJobs

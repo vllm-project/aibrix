@@ -870,13 +870,17 @@ func newRedisAsyncJobStore(client redis.Cmdable) *redisAsyncJobStore {
 // only. Production gateways use the Redis implementation so every replica sees
 // the same records.
 func NewAsyncJobRegistryForClient(client *redis.Client, pods podResolver) AsyncJobRegistry {
+	return NewAsyncJobRegistryWithFactory(client, pods, nil)
+}
+
+func NewAsyncJobRegistryWithFactory(client *redis.Client, pods podResolver, factory utils.RedisClientFactory) AsyncJobRegistry {
 	ttl := utils.LoadEnvDuration(envAsyncJobDefaultTTL, defaultAsyncJobTTL)
 	if client == nil {
 		r := newMemoryAsyncJobRegistry(pods)
 		r.defaultTTL = ttl
 		return r
 	}
-	r := newRedisAsyncJobRegistry(asyncJobStoreClient(client), pods)
+	r := newRedisAsyncJobRegistry(asyncJobStoreClient(client, factory), pods)
 	r.defaultTTL = ttl
 	return r
 }
@@ -891,7 +895,15 @@ func NewAsyncJobRegistryForClient(client *redis.Client, pods podResolver) AsyncJ
 // defaults - only this store owns a retry policy of its own.
 //
 // MaxRetries is -1 rather than 0 because go-redis reads 0 as "use the default".
-func asyncJobStoreClient(client *redis.Client) *redis.Client {
+// Sentinel clients must use the factory so the store's pool has its own
+// failover callback. Copying Options is only suitable for direct clients.
+func asyncJobStoreClient(client *redis.Client, factory utils.RedisClientFactory) *redis.Client {
+	if factory != nil {
+		return factory(&utils.RedisClientSettings{
+			MaxRetries:            -1,
+			ContextTimeoutEnabled: true,
+		})
+	}
 	options := *client.Options()
 	options.MaxRetries = -1
 	options.ContextTimeoutEnabled = true
