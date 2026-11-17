@@ -152,10 +152,11 @@ Create the name of the metadata service service account
 
 {{- define "aibrix.validateValues" -}}
 {{- range $component := list "controllerManager" "gatewayPlugin" }}
-{{- if hasKey (index $.Values $component).container.envs "AIBRIX_GATEWAY_NAMESPACE" }}
+{{- $envs := (index $.Values $component).container.envs | default dict }}
+{{- if hasKey $envs "AIBRIX_GATEWAY_NAMESPACE" }}
 {{- fail "AIBRIX_GATEWAY_NAMESPACE is managed by the chart; select the installation namespace with --namespace instead of overriding component envs." }}
 {{- end }}
-{{- if hasKey (index $.Values $component).container.envs "AIBRIX_GATEWAY_NAME" }}
+{{- if hasKey $envs "AIBRIX_GATEWAY_NAME" }}
 {{- fail "AIBRIX_GATEWAY_NAME is managed by the chart; select the Gateway name through the release name, nameOverride or fullnameOverride instead of overriding component envs." }}
 {{- end }}
 {{- end }}
@@ -200,6 +201,9 @@ Create the name of the metadata service service account
 {{- $gatewaySentinelEnabled := dig "enabled" false $gatewaySentinel -}}
 
 {{- if $gatewaySentinelEnabled -}}
+{{- if and (not (dig "authEnabled" true $gatewaySentinel)) (or (dig "username" "" $gatewaySentinel) (dig "password" "" $gatewaySentinel)) -}}
+{{- fail "gatewayPlugin.dependencies.redis.sentinel.authEnabled=false requires empty Sentinel username and password." -}}
+{{- end -}}
 {{- if $builtInRedisEnabled -}}
 {{- fail "gatewayPlugin.dependencies.redis.sentinel.enabled=true requires metadata.redis.enabled=false." -}}
 {{- end -}}
@@ -315,11 +319,11 @@ Use the same Redis environment for Sentinel discovery in the init and gateway co
   value: {{ $sentinel.masterName | trim | quote }}
 - name: REDIS_SENTINEL_ADDRESSES
   value: {{ join "," $sentinel.addresses | quote }}
-{{- if $sentinel.username }}
+{{- if and $sentinel.authEnabled $sentinel.username }}
 - name: REDIS_SENTINEL_USERNAME
   value: {{ $sentinel.username | quote }}
 {{- end }}
-{{- if or $sentinel.password $hasRedisPassword }}
+{{- if and $sentinel.authEnabled (or $sentinel.password $hasRedisPassword) }}
 - name: REDIS_SENTINEL_PASSWORD
   valueFrom:
     secretKeyRef:

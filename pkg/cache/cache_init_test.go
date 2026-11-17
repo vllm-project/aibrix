@@ -384,6 +384,8 @@ func TestInitWithOptions_KVSyncBehavior(t *testing.T) {
 }
 
 func TestServiceIdentity(t *testing.T) {
+	shared := redis.NewClient(&redis.Options{Addr: "127.0.0.1:0"})
+	t.Cleanup(func() { _ = shared.Close() })
 	scenarios := []struct {
 		name     string
 		opts     InitOptions
@@ -419,6 +421,16 @@ func TestServiceIdentity(t *testing.T) {
 				RedisClient:  &redis.Client{},
 			},
 			expected: "metadata",
+		},
+		{
+			name:     "metadata service with RedisClients",
+			opts:     InitOptions{RedisClients: utils.NewDirectRedisClients(shared)},
+			expected: "metadata",
+		},
+		{
+			name:     "gateway with RedisClients",
+			opts:     InitOptions{IsGateway: true, RedisClients: utils.NewDirectRedisClients(shared)},
+			expected: "gateway",
 		},
 		{
 			name:     "controllers",
