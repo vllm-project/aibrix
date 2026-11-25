@@ -538,6 +538,10 @@ class LocalStorage(BaseStorage2):
         """Call _native_abort_multipart_upload for local storage."""
         await self._native_abort_multipart_upload(key, upload_id)
 
+    async def delete_staged_parts(self, upload_id: str) -> None:
+        """Remove the staging directory; idempotent."""
+        await self._native_abort_multipart_upload("", upload_id)
+
     def _write_json_file(self, path: Path, data: dict) -> None:
         """Write JSON data to file (synchronous helper)."""
         import json

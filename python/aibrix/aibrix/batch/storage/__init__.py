@@ -13,8 +13,13 @@
 # limitations under the License.
 
 from aibrix.batch.storage.batch_metastore import (
+    delete_gc_marker,
     get_metastore_type,
+    get_stored_batch_job,
     initialize_batch_metastore,
+    list_gc_markers,
+    put_gc_header,
+    put_gc_marker,
 )
 from aibrix.batch.storage.batch_storage import (
     StorageType,
@@ -26,6 +31,8 @@ from aibrix.batch.storage.batch_storage import (
     prepare_job_ouput_files,
     read_job_input_info,
     read_job_next_request,
+    release_job_temp_data,
+    release_staging_metadata,
     remove_job_data,
     upload_input_data,
     validate_job_input_file,
@@ -48,4 +55,11 @@ __all__ = [
     "finalize_job_output_data",
     "download_output_data",
     "remove_job_data",
+    "get_stored_batch_job",
+    "put_gc_marker",
+    "delete_gc_marker",
+    "put_gc_header",
+    "list_gc_markers",
+    "release_job_temp_data",
+    "release_staging_metadata",
 ]

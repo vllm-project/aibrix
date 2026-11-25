@@ -29,7 +29,7 @@ from aibrix.storage.base import (
     BaseStorage,
     StorageConfig,
 )
-from aibrix.storage.base2 import BaseStorage2
+from aibrix.storage.base2 import BaseStorage2, StagingMissingError
 from aibrix.storage.reader import Reader
 from aibrix.storage.s3 import S3Storage
 from aibrix.storage.tos import TOSStorage
@@ -448,6 +448,111 @@ class TestBaseStorage2:
         assert await storage.object_exists(
             storage._multipart_upload_part_key(upload_id, 1)
         )
+
+    async def _staged_upload(self, storage, key, payloads):
+        upload_id = await storage.create_multipart_upload(
+            key, content_type="text/plain", small_parts=True
+        )
+        parts: list[dict[str, Union[str, int]]] = []
+        for part_number, payload in enumerate(payloads, start=1):
+            etag = await storage.upload_part(key, upload_id, part_number, payload)
+            parts.append({"part_number": part_number, "etag": etag})
+        return upload_id, parts
+
+    @pytest.mark.asyncio
+    async def test_complete_keeping_staging_can_run_again(self):
+        storage = NativeMultipartTestStorage(multipart_threshold=8)
+        key = "test/keep_staging.txt"
+        upload_id, parts = await self._staged_upload(
+            storage, key, (b"abc", b"def", b"ghi")
+        )
+
+        for _ in range(2):
+            failed_parts = await storage.complete_multipart_upload(
+                key, upload_id, parts, release_staging=False
+            )
+            assert failed_parts == []
+            assert await storage.get_object(key) == b"abcdefghi"
+            assert await storage.object_exists(storage._multipart_upload_key(upload_id))
+            assert await storage.has_staged_objects(upload_id)
+
+        await storage.delete_staging_metadata(upload_id)
+        await storage.delete_staged_parts(upload_id)
+        await storage.delete_staged_parts(upload_id)
+        assert not await storage.has_staged_objects(upload_id)
+
+    @pytest.mark.asyncio
+    async def test_complete_keeping_staging_fails_without_metadata(self):
+        storage = NativeMultipartTestStorage(multipart_threshold=8)
+        key = "test/keep_staging_missing.txt"
+        upload_id, parts = await self._staged_upload(storage, key, (b"abc", b"def"))
+        await storage.delete_staging_metadata(upload_id)
+
+        with pytest.raises(StagingMissingError):
+            await storage.complete_multipart_upload(
+                key, upload_id, parts, release_staging=False
+            )
+
+        assert storage.native_complete_calls == []
+        assert not await storage.object_exists(key)
+
+    @pytest.mark.asyncio
+    async def test_complete_keeping_staging_rechecks_metadata_before_write(
+        self, monkeypatch
+    ):
+        storage = NativeMultipartTestStorage(multipart_threshold=64)
+        key = "test/keep_staging_released.txt"
+        upload_id, parts = await self._staged_upload(storage, key, (b"abc", b"def"))
+        original_get = storage.get_object
+
+        async def get_then_release(key_, *args, **kwargs):
+            data = await original_get(key_, *args, **kwargs)
+            if key_ == storage._multipart_upload_part_key(upload_id, 2):
+                # Another process releases the inputs after the last read.
+                await storage.delete_staging_metadata(upload_id)
+            return data
+
+        monkeypatch.setattr(storage, "get_object", get_then_release)
+
+        with pytest.raises(StagingMissingError):
+            await storage.complete_multipart_upload(
+                key, upload_id, parts, release_staging=False
+            )
+
+        assert not await storage.object_exists(key)
+
+    @pytest.mark.asyncio
+    async def test_complete_keeping_staging_writes_when_the_check_fails(
+        self, monkeypatch
+    ):
+        storage = NativeMultipartTestStorage(multipart_threshold=64)
+        key = "test/keep_staging_check_failure.txt"
+        upload_id, parts = await self._staged_upload(storage, key, (b"abc", b"def"))
+        monkeypatch.setattr(
+            storage, "object_exists", AsyncMock(side_effect=OSError("timeout"))
+        )
+
+        failed_parts = await storage.complete_multipart_upload(
+            key, upload_id, parts, release_staging=False
+        )
+
+        assert failed_parts == []
+        assert storage.objects[key] == b"abcdef"
+
+    @pytest.mark.asyncio
+    async def test_delete_staged_parts_falls_back_after_batch_delete_failure(
+        self, monkeypatch
+    ):
+        storage = NativeMultipartTestStorage(multipart_threshold=64)
+        key = "test/delete_staged_parts_fallback.txt"
+        upload_id, _ = await self._staged_upload(storage, key, (b"abc", b"def"))
+        batch_delete = AsyncMock(side_effect=OSError("batch delete failed"))
+        monkeypatch.setattr(storage, "delete_objects", batch_delete)
+
+        await storage.delete_staged_parts(upload_id)
+
+        batch_delete.assert_awaited_once()
+        assert not await storage.has_staged_objects(upload_id)
 
     @pytest.mark.asyncio
     async def test_complete_multipart_upload_uses_local_part_provider(self):

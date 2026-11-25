@@ -534,8 +534,10 @@ async def test_finalize_job_output_data_corrects_counts_from_metastore(mock_stor
                 expected_error_parts = [{"etag": "etag789", "part_number": 4}]
                 assert error_parts == expected_error_parts
 
-                # Verify cleanup - metadata should be deleted for all valid keys
-                assert mock_delete_metadata.call_count == 3
+                # Done keys are kept until the job is finalized.
+                mock_delete_metadata.assert_not_called()
+                for call in mock_storage.complete_multipart_upload.call_args_list:
+                    assert call.kwargs["release_staging"] is False
 
 
 @pytest.mark.asyncio
@@ -584,8 +586,8 @@ async def test_finalize_job_output_data_handles_missing_metadata(mock_storage):
                     batch_job.status.request_counts.failed == 1
                 )  # only idx 2 had error
 
-                # Should only delete metadata for existing keys (idx 0 and 2)
-                assert mock_delete_metadata.call_count == 2
+                # Done keys are kept until the job is finalized.
+                mock_delete_metadata.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -701,7 +703,7 @@ async def test_finalize_job_output_data_handles_paginated_key_batches(mock_stora
                 error_call = mock_storage.complete_multipart_upload.call_args_list[1]
                 error_parts = error_call[0][2]
                 assert error_parts == [{"etag": "etag10", "part_number": 10}]
-                assert mock_delete_metadata.call_count == 4
+                mock_delete_metadata.assert_not_called()
 
 
 class _RangeRecordingRedis(FakeRedisClient):
@@ -756,9 +758,9 @@ async def test_finalize_job_output_data_lists_redis_markers_from_job_index(
     assert "timestamps:batch:job-redis:done" in fake_redis.ranged_keys
     assert batch_job.status.request_counts.completed == 1
     assert batch_job.status.request_counts.failed == 1
-    # Finalize consumes this job's markers and leaves the other job's alone.
-    assert "batch:job-redis:done/0" not in fake_redis.objects
-    assert "batch:job-redis:done/1" not in fake_redis.objects
+    # Done keys are kept until the job is finalized.
+    assert "batch:job-redis:done/0" in fake_redis.objects
+    assert "batch:job-redis:done/1" in fake_redis.objects
     assert "batch:job-other:done/0" in fake_redis.objects
 
 
@@ -808,9 +810,9 @@ async def test_finalize_job_output_data_handles_invalid_key_formats(mock_storage
                 )  # both were outputs
                 assert batch_job.status.request_counts.failed == 0
 
-                # Should only call metadata operations for valid keys
+                # Should only read metadata for valid keys
                 assert mock_get_metadata.call_count == 2
-                assert mock_delete_metadata.call_count == 2
+                mock_delete_metadata.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1077,11 +1079,65 @@ async def test_finalize_job_output_data_reroutes_unreadable_output_parts(
     assert synth_payload["custom_id"] == "request-1"
     assert synth_payload["response"] is None
     assert synth_payload["error"]["code"] == "internal_error"
-    mock_storage.abort_multipart_upload.assert_awaited_once_with(
-        batch_job.status.output_file_id,
-        batch_job.status.temp_output_file_id,
+    # The output staging and the done keys are kept until the job is finalized.
+    mock_storage.abort_multipart_upload.assert_not_awaited()
+    mock_delete_metadata.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_release_job_temp_data_deletes_metadata_first_then_parts_and_done_keys(
+    mock_storage,
+):
+    adapter = BatchStorageAdapter(mock_storage)
+    calls = []
+    mock_storage.delete_staging_metadata.side_effect = lambda upload_id: calls.append(
+        ("metadata", upload_id)
     )
-    assert mock_delete_metadata.call_count == 2
+    mock_storage.delete_staged_parts.side_effect = lambda upload_id: calls.append(
+        ("parts", upload_id)
+    )
+    mock_storage.has_staged_objects.return_value = False
+
+    with patch(
+        "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
+    ) as mock_delete_metadata:
+        mock_delete_metadata.side_effect = lambda key: calls.append(("done", key))
+        await adapter.release_job_temp_data("job-1", "temp-out", "temp-err", 3)
+
+    assert calls == [
+        ("metadata", "temp-out"),
+        ("metadata", "temp-err"),
+        ("parts", "temp-out"),
+        ("parts", "temp-err"),
+        ("done", "batch:job-1:done/0"),
+        ("done", "batch:job-1:done/1"),
+        ("done", "batch:job-1:done/2"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_release_job_temp_data_stops_when_metadata_delete_fails(mock_storage):
+    adapter = BatchStorageAdapter(mock_storage)
+    mock_storage.delete_staging_metadata.side_effect = TimeoutError()
+
+    with patch(
+        "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
+    ) as mock_delete_metadata:
+        with pytest.raises(TimeoutError):
+            await adapter.release_job_temp_data("job-1", "temp-out", "temp-err", 3)
+
+    mock_storage.delete_staged_parts.assert_not_awaited()
+    mock_delete_metadata.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_release_job_temp_data_raises_when_staging_is_not_empty(mock_storage):
+    adapter = BatchStorageAdapter(mock_storage)
+    mock_storage.has_staged_objects.side_effect = [False, True]
+
+    with patch("aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock):
+        with pytest.raises(RuntimeError, match="temp-err is not empty"):
+            await adapter.release_job_temp_data("job-1", "temp-out", "temp-err", 0)
 
 
 @pytest.mark.asyncio

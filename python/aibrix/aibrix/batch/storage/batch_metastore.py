@@ -14,6 +14,7 @@
 
 import asyncio
 import os
+import time
 from dataclasses import replace
 from datetime import datetime
 from typing import Callable, Optional, Tuple
@@ -506,3 +507,50 @@ async def list_metastore_all_keys(
             break
 
     return keys
+
+
+# Cleanup markers. ``batchjob_gc/<job_id>`` exists from just before a job's
+# terminal save until JobDataReclaimer has released the job's temp data. The
+# ``_header`` member is never deleted, so the Redis per-prefix index of the
+# namespace survives while no marker exists.
+GC_MARKER_PREFIX = "batchjob_gc"
+GC_HEADER_NAME = "_header"
+
+
+def _gc_marker_key(name: str) -> str:
+    return f"{GC_MARKER_PREFIX}/{name}"
+
+
+async def get_stored_batch_job(batch_id: str) -> Optional[BatchJob]:
+    """Fetch the job document as stored, without merging status copies."""
+    raw, exists = await get_metadata(_job_key(batch_id))
+    if not exists:
+        return None
+    return BatchJob.model_validate_json(raw)
+
+
+async def put_gc_marker(job_id: str) -> None:
+    """Record that the job's temp data must be released after finalization."""
+    await set_metadata(_gc_marker_key(job_id), str(time.time()))
+
+
+async def delete_gc_marker(job_id: str) -> None:
+    await delete_metadata(_gc_marker_key(job_id))
+
+
+async def put_gc_header() -> None:
+    await set_metadata(_gc_marker_key(GC_HEADER_NAME), "{}")
+
+
+async def list_gc_markers() -> Tuple[list[str], bool]:
+    """List the job ids that have a marker, and whether the header was listed."""
+    prefix = _gc_marker_key("")
+    job_ids = []
+    header_listed = False
+    for key in await list_metastore_all_keys(prefix, delimiter="/"):
+        name = key[len(prefix) :] if key.startswith(prefix) else key
+        if name == GC_HEADER_NAME:
+            header_listed = True
+        elif name:
+            job_ids.append(name)
+    return job_ids, header_listed

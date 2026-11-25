@@ -56,6 +56,7 @@ from aibrix.batch.client.concurrency import (
     DEFAULT_ADAPTIVE_ADDITIVE_INCREASE,
     DEFAULT_ADAPTIVE_HEALTHY_WINDOW,
 )
+from aibrix.batch.constant import TERMINAL_SAVE_RETRY_DELAYS
 from aibrix.batch.job_driver.driver import TerminateResult
 from aibrix.batch.job_driver.error_injection import (
     ACTION_INTERRUPT_RUNTIME,
@@ -88,6 +89,7 @@ from aibrix.batch.metrics import (
     tags_from_job,
 )
 from aibrix.batch.metrics.common import metric_duration_ms
+from aibrix.batch.storage.adapter import has_output_file_ids
 from aibrix.context.infra import InfrastructureContext
 from aibrix.logger import init_logger
 from aibrix.metadata.core.metrics import Emitter, T, metrics_names
@@ -2043,19 +2045,173 @@ class BaseJobDriver:
         shaped["model"] = jobSpec.model
         return shaped
 
+    async def _read_stored_job(
+        self, job_id: str, reason: str
+    ) -> Tuple[bool, Optional[BatchJob]]:
+        """Read the stored job doc; return whether the read worked, and the doc."""
+        try:
+            return True, await storage.get_stored_batch_job(job_id)
+        except Exception as e:
+            logger.warning(
+                "Failed to read stored job state",
+                job_id=job_id,
+                reason=reason,
+                error=str(e),
+            )  # type: ignore[call-arg]
+            return False, None
+
+    async def _adopt_if_finalized(
+        self, job_id: str, stored: Optional[BatchJob], reason: str
+    ) -> Optional[BatchJob]:
+        """Adopt ``stored`` if another save already finalized the job."""
+        if stored is None or stored.status.state != BatchJobState.FINALIZED:
+            return None
+        adopted = await self._progress_manager.adopt_stored_terminal_state(job_id)
+        if adopted is not None:
+            logger.info("Adopted stored terminal state", job_id=job_id, reason=reason)  # type: ignore[call-arg]
+        return adopted
+
+    async def _adopt_stored_terminal_state(
+        self, job_id: str, reason: str
+    ) -> Optional[BatchJob]:
+        """Adopt the stored job doc if another save already finalized the job.
+
+        A failed read adopts nothing, so finalize goes on as without the check.
+        """
+        _, stored = await self._read_stored_job(job_id, reason)
+        return await self._adopt_if_finalized(job_id, stored, reason)
+
+    async def _record_pending_cleanup(self, job_id: str) -> bool:
+        """Write the job's cleanup marker, retrying like a terminal save."""
+        delays = (0, *TERMINAL_SAVE_RETRY_DELAYS)
+        for attempt, delay in enumerate(delays, start=1):
+            await asyncio.sleep(delay)
+            try:
+                await storage.put_gc_marker(job_id)
+                return True
+            except Exception as e:
+                logger.warning(
+                    "Failed to record pending cleanup",
+                    job_id=job_id,
+                    attempt=attempt,
+                    error=str(e),
+                )  # type: ignore[call-arg]
+        logger.error(
+            "Pending cleanup not recorded; inputs are released after the terminal save",
+            job_id=job_id,
+        )  # type: ignore[call-arg]
+        return False
+
+    async def _release_after_commit(self, job: BatchJob, reclaimer_owned: bool) -> None:
+        """Release the inputs of a finalized job that no finalizer needs.
+
+        With a marker only the staging metadata goes now, so a late finalizer's
+        re-check fails before it writes. The reclaimer releases the rest after
+        the grace period. Without a marker everything goes now.
+        """
+        status = job.status
+        try:
+            if reclaimer_owned:
+                await storage.release_staging_metadata(
+                    status.temp_output_file_id, status.temp_error_file_id
+                )
+            else:
+                await storage.release_job_temp_data(
+                    job.job_id,
+                    status.temp_output_file_id,
+                    status.temp_error_file_id,
+                    status.request_counts.total,
+                )
+        except Exception as e:
+            logger.warning(
+                "Failed to release job temp data after the terminal save",
+                job_id=job.job_id,
+                reclaimer_owned=reclaimer_owned,
+                error=str(e),
+            )  # type: ignore[call-arg]
+
+    async def _save_terminal_state(self, job: BatchJob) -> BatchJob:
+        """Save the terminal state, retrying while the save is unconfirmed.
+
+        ``mark_job_done`` returns the unfinished job when ``conclude_job``
+        fails, which can happen after the job doc is written. The stored state
+        is read again before each retry.
+        """
+        synced = await self._progress_manager.mark_job_done(job)
+        for delay in (*TERMINAL_SAVE_RETRY_DELAYS, None):
+            if synced.status.state == BatchJobState.FINALIZED:
+                return synced
+            adopted = await self._adopt_stored_terminal_state(
+                job.job_id, "unconfirmed_save"
+            )
+            if adopted is not None:
+                return adopted
+            if delay is None:
+                break
+            logger.warning(
+                "Terminal save not confirmed; retrying", job_id=job.job_id, delay=delay
+            )  # type: ignore[call-arg]
+            await asyncio.sleep(delay)
+            synced = await self._progress_manager.mark_job_done(job)
+        logger.error(
+            "Terminal save not confirmed; job stays finalizing until restart",
+            job_id=job.job_id,
+        )  # type: ignore[call-arg]
+        return synced
+
     async def finalize_job(self, job: BatchJob) -> BatchJob:
-        """Aggregate outputs (when this driver owns aggregation) and mark done."""
+        """Aggregate outputs (when this driver owns aggregation) and mark done.
+
+        Assembly keeps its inputs, so a finalize that stops can run again from
+        the same inputs. A marker written before the terminal save makes
+        ``JobDataReclaimer`` release them once the job is finalized. Without a
+        marker (no stored job doc, or the marker write failed) they are
+        released right after the save. Restart recovery requires the preceding
+        finalizer to have retained the staging metadata and parts for both
+        uploads.
+        """
 
         try:
             self._ensure_error_injector(job)
-            job = await self._progress_manager.mark_job_finalizing(job.job_id)
-            job = await storage.finalize_job_output_data(job)
-            self._emit_finalization_phase_metric(
-                job,
-                finalization_started_at=job.status.finalizing_at,
-                finalization_ended_at=datetime.now(timezone.utc),
-            )
-            synced = await self._progress_manager.mark_job_done(job)
+            adopted = await self._adopt_stored_terminal_state(job.job_id, "entry")
+            if adopted is not None:
+                return adopted
+            try:
+                job = await self._progress_manager.mark_job_finalizing(job.job_id)
+                job = await storage.finalize_job_output_data(job)
+                self._emit_finalization_phase_metric(
+                    job,
+                    finalization_started_at=job.status.finalizing_at,
+                    finalization_ended_at=datetime.now(timezone.utc),
+                )
+                read_ok, stored = await self._read_stored_job(job.job_id, "assembled")
+                adopted = await self._adopt_if_finalized(
+                    job.job_id, stored, "assembled"
+                )
+                if adopted is not None:
+                    return adopted
+                if not has_output_file_ids(job):
+                    # Assembly was skipped and deleted nothing, so the job
+                    # keeps its data and gets no marker.
+                    synced = await self._save_terminal_state(job)
+                else:
+                    # Without a stored doc nothing resumes the job after a
+                    # restart, so its inputs are released right after the save.
+                    reclaimer_owned = (
+                        not read_ok or stored is not None
+                    ) and await self._record_pending_cleanup(job.job_id)
+                    synced = await self._save_terminal_state(job)
+                    if synced.status.state == BatchJobState.FINALIZED:
+                        await self._release_after_commit(job, reclaimer_owned)
+            except Exception as e:
+                # A finalizer that stopped earlier may have saved the job
+                # while this one ran; its inputs may already be released.
+                adopted = await self._adopt_stored_terminal_state(
+                    job.job_id, type(e).__name__
+                )
+                if adopted is not None:
+                    return adopted
+                raise
             logger.debug("Finalized job", job_id=job.job_id)  # type: ignore[call-arg]
             self._log_completed(synced)
         except Exception as e:

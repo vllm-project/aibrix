@@ -88,6 +88,13 @@ class RunningJobs(Protocol):
         """
         ...
 
+    async def adopt_stored_terminal_state(self, job_id: str) -> Optional[BatchJob]:
+        """Apply a FINALIZED job doc that another finalizer stored.
+
+        Returns the finalized job, or None when there is nothing to adopt.
+        """
+        ...
+
     async def mark_job_failed(self, job_id: str, ex: BatchJobError) -> BatchJob:
         """Mark job failed.
 

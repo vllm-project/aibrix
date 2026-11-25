@@ -47,3 +47,11 @@ BATCH_OPTS_CRASH_AFTER_FINALIZE_SHUTDOWN = "crash_after_finalize_shutdown"
 
 # Runtime selection moved to the RuntimeTarget enum
 # (aibrix.batch.job_entity) and the runtime registry keys.
+
+# Cleanup markers under ``batchjob_gc/`` (see ``JobDataReclaimer``).
+# Seconds between reclaimer sweeps; one sweep also runs at startup.
+GC_SWEEP_INTERVAL: float = 60
+# Seconds after ``finalized_at`` before a job's temp data may be released.
+GC_RELEASE_GRACE: float = 120
+# Seconds to wait between retries of an unconfirmed terminal save.
+TERMINAL_SAVE_RETRY_DELAYS: tuple[float, ...] = (1, 2, 4)

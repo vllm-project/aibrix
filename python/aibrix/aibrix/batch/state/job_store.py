@@ -113,6 +113,31 @@ class JobStore(JobEntityManager):
 
         return await self._run_tracked_operation("get_job", _impl)
 
+    async def adopt_stored_job(self, job_id: str) -> Optional[BatchJob]:
+        """Apply a finished job doc that another save stored; write nothing.
+
+        Updates the active-job cache and publishes ``job_updated`` so the
+        manager moves the job as it would after its own save. The watermark is
+        left to the save that stored the doc, because this process may not know
+        every unfinished job. A watermark that stays too low only widens the
+        recovery scan.
+        """
+
+        async def _impl() -> Optional[BatchJob]:
+            stored = await get_batch_job(job_id)
+            if stored is None or not stored.status.finished:
+                return None
+            old = self.active_jobs.get(job_id) or self._monitored_job_snapshots.get(
+                job_id
+            )
+            if old is not None:
+                await self.job_updated(old, stored)
+            else:
+                self._sync_active_job(stored)
+            return stored
+
+        return await self._run_tracked_operation("adopt_stored_job", _impl)
+
     async def list_jobs(
         self,
         after: Optional[str] = None,
