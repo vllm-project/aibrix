@@ -702,7 +702,7 @@ func startDiscoveryReadiness(store *Store, checker *DiscoveryChecker, opts InitO
 		klog.ErrorS(err, "Readiness does not follow discovery")
 		return
 	}
-	checker.onCheck = readiness.OnCheck
+	readiness.Attach(checker)
 	klog.InfoS("Readiness follows discovery: this replica leaves rotation while it cannot read from the API server and at least half of the live gateway replicas can")
 }
 

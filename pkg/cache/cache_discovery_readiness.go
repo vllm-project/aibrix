@@ -36,7 +36,8 @@ const (
 	// Redis clock (redisNowMillis).
 	discoveryReadinessLiveKey = "aibrix:discovery:readiness:live"
 	// discoveryReadinessFreshKey holds the replicas whose last reachability
-	// check succeeded while they were in rotation, scored the same way.
+	// check succeeded while they were in rotation, scored by when that check
+	// started.
 	discoveryReadinessFreshKey = "aibrix:discovery:readiness:fresh"
 	// discoveryReadinessLiveIntervals is how many check intervals a replica's
 	// live entry counts for.
@@ -137,6 +138,21 @@ func countReadinessPeers(self string, live, fresh []redis.Z, nowMillis int64,
 	return p
 }
 
+// discoveryReadinessFreshWindow is how long after a passing check a replica
+// counts as fresh: the unreachable threshold minus one interval. Replicas'
+// checks run up to one interval apart, so when every replica is cut off at
+// once, the first to become unreachable still sees peers whose last pass was
+// up to one interval after its own. With a window of the full threshold it
+// would count them fresh and leave; with this one, none of them is fresh by
+// then. A healthy peer's newest entry is at most 1.5 intervals old (one tick,
+// plus a check of up to half an interval before it is written), so with the
+// default 10 s interval and 30 s threshold it counts as fresh. At the minimum
+// threshold of two intervals a healthy peer can briefly look stale, which only
+// keeps a stale replica in rotation.
+func discoveryReadinessFreshWindow(interval, threshold time.Duration) time.Duration {
+	return threshold - interval
+}
+
 // DiscoveryReadiness takes this replica out of rotation while it cannot read
 // from the API server and enough of its peers can. It runs on the discovery
 // checker's goroutine, after each reachability check.
@@ -190,7 +206,7 @@ func NewDiscoveryReadiness(opts DiscoveryReadinessOptions) (*DiscoveryReadiness,
 		self:        opts.Self,
 		nowMillis:   opts.NowMillis,
 		liveWindow:  discoveryReadinessLiveIntervals * opts.Interval,
-		freshWindow: opts.UnreachableThreshold,
+		freshWindow: discoveryReadinessFreshWindow(opts.Interval, opts.UnreachableThreshold),
 		timeout:     opts.Interval / 2,
 		unreachable: opts.Unreachable,
 		setServing:  opts.SetServing,
@@ -213,6 +229,12 @@ func (r *DiscoveryReadiness) Register(reg prometheus.Registerer) error {
 	return reg.Register(r.withheld)
 }
 
+// Attach makes checker call OnCheck after each reachability check. Call it
+// before checker.Run.
+func (r *DiscoveryReadiness) Attach(checker *DiscoveryChecker) {
+	checker.onCheck = r.OnCheck
+}
+
 // Withheld reports whether the replica is out of rotation.
 func (r *DiscoveryReadiness) Withheld() bool {
 	r.mu.Lock()
@@ -221,14 +243,15 @@ func (r *DiscoveryReadiness) Withheld() bool {
 }
 
 // OnCheck records this replica in Redis, reads its peers and updates
-// readiness. passed is the reachability check's result.
-func (r *DiscoveryReadiness) OnCheck(ctx context.Context, passed bool) {
+// readiness. passed is the reachability check's result, and elapsed the time
+// since that check started.
+func (r *DiscoveryReadiness) OnCheck(ctx context.Context, passed bool, elapsed time.Duration) {
 	r.mu.Lock()
 	wasWithheld := r.state.withheld
 	r.mu.Unlock()
 	// A withheld replica does not count itself fresh, so no peer leaves on
 	// the strength of a replica that is not serving yet.
-	peers, err := r.exchange(ctx, passed && !wasWithheld)
+	peers, err := r.exchange(ctx, passed && !wasWithheld, elapsed)
 	if ctx.Err() != nil {
 		// Shutting down: the result says nothing about discovery.
 		return
@@ -263,7 +286,9 @@ func (r *DiscoveryReadiness) OnCheck(ctx context.Context, passed bool) {
 }
 
 // exchange writes this replica's entries and reads both sets in one pipeline.
-func (r *DiscoveryReadiness) exchange(ctx context.Context, fresh bool) (readinessPeers, error) {
+// The fresh entry is scored by when the check started, elapsed ago, as the
+// checker counts reachability age from then.
+func (r *DiscoveryReadiness) exchange(ctx context.Context, fresh bool, elapsed time.Duration) (readinessPeers, error) {
 	ctx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
 	now := r.nowMillis()
@@ -273,7 +298,7 @@ func (r *DiscoveryReadiness) exchange(ctx context.Context, fresh bool) (readines
 	pipe := r.client.Pipeline()
 	pipe.ZAdd(ctx, discoveryReadinessLiveKey, entry)
 	if fresh {
-		pipe.ZAdd(ctx, discoveryReadinessFreshKey, entry)
+		pipe.ZAdd(ctx, discoveryReadinessFreshKey, redis.Z{Score: float64(now - elapsed.Milliseconds()), Member: r.self})
 	}
 	for _, key := range []string{discoveryReadinessLiveKey, discoveryReadinessFreshKey} {
 		pipe.ZRemRangeByScore(ctx, key, "-inf", pruneBefore)

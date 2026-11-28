@@ -388,8 +388,11 @@ How a replica decides:
   and, if the check passed and it is in rotation, as fresh. Scores use the
   same Redis-corrected clock as the running-requests heartbeat, so clock skew
   between gateway Pods does not decide who is stale.
-- A replica is live for three check intervals after its last entry, and fresh
-  for ``--discovery-unreachable-threshold`` after its last passing check.
+- A replica is live for three check intervals after its last entry, and
+  fresh for one interval less than ``--discovery-unreachable-threshold``
+  after its last passing check started. Replicas check at different moments
+  within each interval, so when every replica is cut off at once, the first
+  to become unreachable already sees no fresh peer and stays in rotation.
 - A replica leaves rotation when ``aibrix_gateway_discovery_unreachable`` is
   1 and fresh replicas are at least half of the live ones, counting itself as
   live.

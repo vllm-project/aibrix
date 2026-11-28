@@ -220,9 +220,23 @@ func (f *readinessFleet) tick() {
 		if f.reach[name] {
 			f.lastPass[name] = f.now
 		}
-		f.replicas[name].OnCheck(context.Background(), f.reach[name])
+		f.replicas[name].OnCheck(context.Background(), f.reach[name], 0)
 	}
 	f.now += f.interval.Milliseconds()
+}
+
+// tickStaggered runs one interval in which each replica checks offsets[name]
+// into it, in name order.
+func (f *readinessFleet) tickStaggered(offsets map[string]time.Duration) {
+	base := f.now
+	for _, name := range f.names {
+		f.now = base + offsets[name].Milliseconds()
+		if f.reach[name] {
+			f.lastPass[name] = f.now
+		}
+		f.replicas[name].OnCheck(context.Background(), f.reach[name], 0)
+	}
+	f.now = base + f.interval.Milliseconds()
 }
 
 // ticksToUnreachable is how many failing checks make a replica unreachable
@@ -288,10 +302,43 @@ func TestDiscoveryReadinessFleet(t *testing.T) {
 		f.ticks(ticksToUnreachable)
 		require.Equal(t, []string{"a", "b"}, f.servingSet())
 		f.reach["a"], f.reach["b"] = false, false
-		f.ticks(ticksToUnreachable - 1)
+		f.tick()
 		require.Equal(t, []string{"a", "b"}, f.servingSet(), "a and b are still fresh")
+		// Fresh lasts the threshold minus one interval (20 s), so c returns
+		// before a and b become unreachable, and neither of them leaves.
 		f.tick()
 		assert.Equal(t, []string{"a", "b", "c"}, f.servingSet())
+		for range 2 * ticksToUnreachable {
+			f.tick()
+			assert.Equal(t, []string{"a", "b", "c"}, f.servingSet())
+		}
+	})
+
+	t.Run("a full outage with staggered checks takes nobody out", func(t *testing.T) {
+		f := newReadinessFleet(t, "a", "b", "c")
+		// Checks run 0, 5 and 9 s into each interval, as replicas' tickers
+		// start at different moments.
+		offsets := map[string]time.Duration{"a": 0, "b": 5 * time.Second, "c": 9 * time.Second}
+		f.tickStaggered(offsets)
+		f.tickStaggered(offsets)
+		for _, name := range f.names {
+			f.reach[name] = false
+		}
+		for range 3 * ticksToUnreachable {
+			f.tickStaggered(offsets)
+			assert.Equal(t, []string{"a", "b", "c"}, f.servingSet())
+		}
+	})
+
+	t.Run("one stale replica leaves with staggered checks", func(t *testing.T) {
+		f := newReadinessFleet(t, "a", "b", "c")
+		offsets := map[string]time.Duration{"a": 0, "b": 5 * time.Second, "c": 9 * time.Second}
+		f.tickStaggered(offsets)
+		f.reach["a"] = false
+		for range ticksToUnreachable + 1 {
+			f.tickStaggered(offsets)
+		}
+		assert.Equal(t, []string{"b", "c"}, f.servingSet())
 	})
 
 	t.Run("a withheld replica does not count itself fresh", func(t *testing.T) {
@@ -401,7 +448,7 @@ func TestRunCallsOnCheckWithEachResult(t *testing.T) {
 	})
 	require.NoError(t, err)
 	results := make(chan bool, 64)
-	checker.onCheck = func(_ context.Context, passed bool) {
+	checker.onCheck = func(_ context.Context, passed bool, _ time.Duration) {
 		select {
 		case results <- passed:
 		default:
@@ -452,4 +499,15 @@ func TestStartDiscoveryReadinessNeedsRedisAndTheOption(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDiscoveryReadinessScoresFreshByCheckStart(t *testing.T) {
+	f := newReadinessFleet(t, "a")
+	f.replicas["a"].OnCheck(context.Background(), true, 4*time.Second)
+	live, err := f.mr.ZScore(discoveryReadinessLiveKey, "a")
+	require.NoError(t, err)
+	fresh, err := f.mr.ZScore(discoveryReadinessFreshKey, "a")
+	require.NoError(t, err)
+	assert.Equal(t, float64(f.now), live, "live is scored when written")
+	assert.Equal(t, float64(f.now-4000), fresh, "fresh is scored when the check started")
 }

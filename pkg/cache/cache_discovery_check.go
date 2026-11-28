@@ -140,9 +140,10 @@ type DiscoveryChecker struct {
 	// sample, and watchProgressed when a sample first saw it.
 	lastWatchRV     string
 	watchProgressed time.Time
-	// onCheck, when set before Run, is called on Run's goroutine after each
-	// reachability check with its result, as DiscoveryReadiness.OnCheck is.
-	onCheck func(ctx context.Context, passed bool)
+	// onCheck, when set before Run (DiscoveryReadiness.Attach), is called on
+	// Run's goroutine after each reachability check with its result and the
+	// time since it started.
+	onCheck func(ctx context.Context, passed bool, elapsed time.Duration)
 
 	failures       *prometheus.CounterVec
 	age            prometheus.GaugeFunc
@@ -348,9 +349,10 @@ func (c *DiscoveryChecker) Run(stopCh <-chan struct{}) {
 		case <-ticker.C:
 			// Sampled before the check, so a slow check does not delay it.
 			c.SampleWatchProgress()
+			started := c.now()
 			passed := c.CheckOnce(ctx)
 			if c.onCheck != nil && ctx.Err() == nil {
-				c.onCheck(ctx, passed)
+				c.onCheck(ctx, passed, c.now().Sub(started))
 			}
 		}
 	}
