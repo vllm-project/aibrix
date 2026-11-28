@@ -52,6 +52,8 @@ Records expire with the backend's own ``expires_at`` when the create response pr
 
 ``POST /v1/videos/sync`` doesn't need any of this: it's a single request/response, so ordinary model-based routing is enough.
 
+Follow-up calls for an existing job (``GET /v1/videos/{id}``, ``GET /v1/videos/{id}/content``, and ``DELETE /v1/videos/{id}``) do not consume the model's RPS budget and are not rejected by model-level RPS limits, so status polling, downloads, and cleanup cannot starve new job creation or return ``429`` for an already-accepted job. ``POST /v1/videos`` and ``POST /v1/videos/sync`` still enforce model-level RPS limits, and user-level RPM limits still apply across all requests.
+
 ----
 
 .. _omni-video-deploy:

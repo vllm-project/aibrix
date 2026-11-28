@@ -349,10 +349,16 @@ func (s *Server) handleVideoListHeaders(ctx context.Context, requestID, owner st
 }
 
 // pinAsyncVideoJob resolves publicJobID for its owner, rewrites the path to the
-// backend id, applies RPS, and returns the header mutations that pin the request
-// to the recorded pod. On error, RPS is rolled back if it was incremented and
-// AddRequestCount is not called. Shared by the RequestHeaders and RequestBody
-// pin paths.
+// backend id, and returns the header mutations that pin the request to the
+// recorded pod. Follow-ups (status poll, /content download, DELETE) deliberately
+// skip model-level RPS enforcement so polling or fetching outputs does not
+// consume model generation quota or 429 an already-running job; creates
+// (POST /v1/videos and POST /v1/videos/sync) still enforce model RPS in
+// HandleRequestBody, and user-level RPM checks still run in HandleRequestHeaders.
+// Config-profile resolution is preserved so policy flags such as
+// AuthoritativeRoutingPolicy continue to apply on follow-up responses.
+// On error, AddRequestCount is not called. Shared by the RequestHeaders and
+// RequestBody pin paths.
 func (s *Server) pinAsyncVideoJob(ctx context.Context, routingCtx *types.RoutingContext, requestID, requestPath, publicJobID string) (headers []*configPb.HeaderValueOption, term int64, errResp *extProcPb.ProcessingResponse) {
 	owner := asyncJobOwnerFromRoutingContext(routingCtx)
 	record, pod, err := s.asyncJobRegistry().Get(ctx, owner, publicJobID)
@@ -389,16 +395,6 @@ func (s *Server) pinAsyncVideoJob(ctx context.Context, routingCtx *types.Routing
 	routingCtx.ModelConfig = modelConfigFromCache(s.cache, record.Model)
 	applyConfigProfile(routingCtx, []*v1.Pod{pod})
 
-	if errRes := s.enforceModelRPS(ctx, record.Model, routingCtx); errRes != nil {
-		return nil, term, errRes
-	}
-	needsRollback := true
-	defer func() {
-		if needsRollback {
-			s.decrModelRPS(ctx, record.Model, routingCtx)
-		}
-	}()
-
 	headers = errresp.BuildEnvoyProxyHeaders(make([]*configPb.HeaderValueOption, 0, 4),
 		HeaderRoutingStrategy, videoJobAffinityLabel,
 		HeaderTargetPod, targetPodIP,
@@ -408,7 +404,6 @@ func (s *Server) pinAsyncVideoJob(ctx context.Context, routingCtx *types.Routing
 	klog.InfoS("request_start", "request_id", requestID, "request_path", rewrittenPath, "model", record.Model,
 		"routing_strategy", videoJobAffinityLabel, "target_pod", pod.Name, "target_pod_ip", targetPodIP)
 
-	needsRollback = false
 	routingCtx.RequestEndTime = time.Now()
 	term = s.cache.AddRequestCount(routingCtx, requestID, record.Model)
 
