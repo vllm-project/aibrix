@@ -711,15 +711,13 @@ class _RangeRecordingRedis(FakeRedisClient):
         super().__init__()
         self.ranged_keys: list[str] = []
 
-    async def zrange(self, key, start, end, withscores=False):
+    async def zrange(self, key, *args, **kwargs):
         self.ranged_keys.append(key)
-        return await super().zrange(key, start, end, withscores=withscores)
+        return await super().zrange(key, *args, **kwargs)
 
-    async def zrevrange(self, key, start, end, withscores=False, score_cast_func=float):
+    async def zrevrange(self, key, *args, **kwargs):
         self.ranged_keys.append(key)
-        return await super().zrevrange(
-            key, start, end, withscores=withscores, score_cast_func=score_cast_func
-        )
+        return await super().zrevrange(key, *args, **kwargs)
 
 
 @pytest.mark.asyncio

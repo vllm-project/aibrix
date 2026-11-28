@@ -500,8 +500,7 @@ class BatchStorageAdapter:
         total_emitted = False
         try:
             while True:
-                # 1. Get keys. The delimiter makes the Redis metastore list
-                # this job's marker index instead of every key it holds.
+                # 1. Get keys
                 stage_start = time.perf_counter()
                 keys, continuation_token = await list_metastore_keys(
                     prefix,
