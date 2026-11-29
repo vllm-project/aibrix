@@ -18,11 +18,11 @@ package modelclaim
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	modelv1alpha1 "github.com/vllm-project/aibrix/api/model/v1alpha1"
@@ -84,67 +84,96 @@ func (r *ModelClaimReconciler) recordPendingStop(ctx context.Context, claim *mod
 	return r.Patch(budget, pod, patch)
 }
 
-// Only inspect markers for this Claim. The cached listing also finds a
-// source Pod that has since stopped matching the placement selector.
-func (r *ModelClaimReconciler) retrySourceStops(ctx context.Context, claim *modelv1alpha1.ModelClaim) {
-	pods := &corev1.PodList{}
-	if err := r.List(ctx, pods, client.InNamespace(claim.Namespace)); err != nil {
-		klog.ErrorS(err, "list Pods for pending ModelClaim stops", "claim", klog.KObj(claim))
-		return
+// Only inspect markers for this Claim, including source Pods that no longer
+// match its placement selector.
+func (r *ModelClaimReconciler) retrySourceStops(ctx context.Context, claim *modelv1alpha1.ModelClaim) error {
+	reader := client.Reader(r.Client)
+	// Finalization must see markers that have yet to reach the Pod informer.
+	if !claim.DeletionTimestamp.IsZero() && r.APIReader != nil {
+		reader = r.APIReader
 	}
+	pods := &corev1.PodList{}
+	if err := reader.List(ctx, pods, client.InNamespace(claim.Namespace)); err != nil {
+		return fmt.Errorf("list Pods for pending source stops: %w", err)
+	}
+	var errs []error
 	key := pendingStopPrefix + string(claim.UID)
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		if pod.Annotations[key] != "" {
-			r.retrySourceStop(ctx, claim, client.ObjectKeyFromObject(pod), key)
+		if pod.Annotations[key] == "" {
+			continue
+		}
+		if err := r.retrySourceStop(ctx, claim, client.ObjectKeyFromObject(pod), key); err != nil {
+			errs = append(errs, fmt.Errorf("pending source stop on %s: %w", pod.Name, err))
 		}
 	}
+	return errors.Join(errs...)
 }
 
-func (r *ModelClaimReconciler) retrySourceStop(parent context.Context, claim *modelv1alpha1.ModelClaim, podKey client.ObjectKey, key string) {
+func (r *ModelClaimReconciler) retrySourceStop(parent context.Context, claim *modelv1alpha1.ModelClaim, podKey client.ObjectKey, key string) error {
 	ctx, cancel := relocationCleanupContext(parent)
 	defer cancel()
 	pod, err := r.readPendingStopPod(ctx, podKey)
-	if err != nil || pod.Status.PodIP == "" || pod.Status.Phase != corev1.PodRunning || !pod.DeletionTimestamp.IsZero() {
-		return
+	if err != nil {
+		return client.IgnoreNotFound(err)
 	}
 	instanceID := pod.Annotations[key]
-	if instanceID == "" {
-		return
+	if instanceID == "" || !pod.DeletionTimestamp.IsZero() {
+		return nil
 	}
-	// The caller just persisted this status. Placement and cleanup share the
-	// worker, so an unfinished move still has its source in this list.
-	for _, instance := range claim.Status.Instances {
-		if instance.Pod == pod.Name {
-			if !movingReason(instance.Reason) {
-				r.clearPendingStop(ctx, pod, key)
+	if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
+		return r.clearPendingStop(ctx, pod, key)
+	}
+	if pod.Status.PodIP == "" || pod.Status.Phase != corev1.PodRunning {
+		return fmt.Errorf("source Pod runtime is not available")
+	}
+	deleting := !claim.DeletionTimestamp.IsZero()
+	// A live Claim may still own the engine on an unfinished move.
+	if !deleting {
+		for _, instance := range claim.Status.Instances {
+			if instance.Pod == pod.Name {
+				if !movingReason(instance.Reason) {
+					return r.clearPendingStop(ctx, pod, key)
+				}
+				return nil
 			}
-			return
 		}
 	}
 	snapshot, err := r.Runtime.Snapshot(ctx, pod.Status.PodIP, DefaultRuntimePort)
-	if err != nil || snapshot == nil {
-		return
+	if err != nil {
+		return err
+	}
+	if snapshot == nil {
+		return fmt.Errorf("source runtime returned no snapshot")
 	}
 	modelName := servedModelName(claim)
 	model := snapshotModelByName(snapshot, modelName)
 	if model == nil || (model.InstanceID != "" && model.InstanceID != instanceID) {
-		r.clearPendingStop(ctx, pod, key)
-		return
+		return r.clearPendingStop(ctx, pod, key)
 	}
-	if model.InstanceID == "" || model.Phase == runtimePhaseStopping {
-		return
+	if model.InstanceID == "" {
+		return fmt.Errorf("source runtime did not report an instance ID")
 	}
-	err = r.Runtime.Deactivate(ctx, pod.Status.PodIP, DefaultRuntimePort, &DeactivateRequest{
-		ModelName: modelName, Mode: DeactivateStop, InstanceID: instanceID,
-	})
-	if err != nil {
-		r.Recorder.Eventf(claim, corev1.EventTypeWarning, "RelocatedEngineStopRetry",
-			"will retry stopping the old engine on %s: %v", pod.Name, err)
-		return
+	// A stopping phase can be visible before its registry write succeeds.
+	// Finalization needs an acknowledged stop before dropping the marker.
+	if model.Phase != runtimePhaseStopping || deleting {
+		err = r.Runtime.Deactivate(ctx, pod.Status.PodIP, DefaultRuntimePort, &DeactivateRequest{
+			ModelName: modelName, Mode: DeactivateStop, InstanceID: instanceID,
+		})
+		if err != nil {
+			r.Recorder.Eventf(claim, corev1.EventTypeWarning, "RelocatedEngineStopRetry",
+				"will retry stopping the old engine on %s: %v", pod.Name, err)
+			return err
+		}
+		r.Recorder.Eventf(claim, corev1.EventTypeNormal, "RelocatedEngineStopRequested",
+			"requested a stop for the old engine on %s", pod.Name)
 	}
-	r.Recorder.Eventf(claim, corev1.EventTypeNormal, "RelocatedEngineStopRequested",
-		"requested a stop for the old engine on %s", pod.Name)
+	// A deleting Claim can hand off once the Runtime owns the stop. The GPU
+	// ledger still guards the card until the old engine exits.
+	if deleting {
+		return r.clearPendingStop(ctx, pod, key)
+	}
+	return nil
 }
 
 func snapshotModelByName(snapshot *RuntimeSnapshot, name string) *RuntimeSnapshotModel {
@@ -165,10 +194,8 @@ func (r *ModelClaimReconciler) readPendingStopPod(ctx context.Context, key clien
 	return pod, reader.Get(ctx, key, pod)
 }
 
-func (r *ModelClaimReconciler) clearPendingStop(ctx context.Context, pod *corev1.Pod, key string) {
+func (r *ModelClaimReconciler) clearPendingStop(ctx context.Context, pod *corev1.Pod, key string) error {
 	patch := client.MergeFromWithOptions(pod.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	delete(pod.Annotations, key)
-	if err := r.Patch(ctx, pod, patch); err != nil {
-		klog.ErrorS(err, "clear pending stop", "pod", klog.KObj(pod))
-	}
+	return client.IgnoreNotFound(r.Patch(ctx, pod, patch))
 }

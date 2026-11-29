@@ -18,12 +18,15 @@ package modelclaim
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
@@ -95,7 +98,7 @@ func TestRelocationCleanupVerifiesOldInstance(t *testing.T) {
 			case "failed engine before retry":
 				snapshot.Models[0].Phase, snapshot.Models[0].Alive = runtimePhaseFailed, false
 			}
-			r.retrySourceStops(ctx, claim)
+			_ = r.retrySourceStops(ctx, claim)
 			annotations := podNamed(t, r, pod.Name).Annotations
 			key := pendingStopPrefix + string(claim.UID)
 			if scenario == "failed engine before marking" || scenario == "failed engine before retry" {
@@ -111,4 +114,66 @@ func TestRelocationCleanupVerifiesOldInstance(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDeletionRetriesPendingRelocationStop(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	claim := deletingClaim(now.Add(-deletionDrainTimeout))
+	claim.UID = "moving-claim"
+	source, snapshot := sizedWarmPod("warm-source", "10.0.0.1", 1000)
+	target, targetSnapshot := sizedWarmPod(claim.Status.Instances[0].Pod, "10.0.0.2", 1000)
+	key := pendingStopPrefix + string(claim.UID)
+	source.Annotations = map[string]string{key: "old-engine"}
+	snapshot.Models = []RuntimeSnapshotModel{{
+		ModelName: servedModelName(claim), InstanceID: "old-engine", Phase: runtimePhaseSleeping, Alive: true,
+	}}
+	targetSnapshot.Models = []RuntimeSnapshotModel{{
+		ModelName: servedModelName(claim), InstanceID: "target-engine", Phase: "active",
+		ClaimRef: &ModelClaimRef{UID: string(claim.UID)},
+	}}
+	r, runtime := newReconciler(t, claim, source, target)
+	r.Now = func() time.Time { return now }
+	runtime.snapshots = map[string]*RuntimeSnapshot{source.Status.PodIP: snapshot, target.Status.PodIP: targetSnapshot}
+	stopErr := errors.New("source stop refused")
+	runtime.deactivateErrOn = map[string]error{source.Status.PodIP: stopErr}
+
+	// The source marker may not have reached the Pod informer when deletion starts.
+	r.APIReader = r.Client
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			err := c.List(ctx, list, opts...)
+			if pods, ok := list.(*corev1.PodList); ok && err == nil {
+				for i := range pods.Items {
+					delete(pods.Items[i].Annotations, key)
+				}
+			}
+			return err
+		},
+	})
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(claim)}
+	_, err := r.Reconcile(ctx, request)
+	require.ErrorIs(t, err, stopErr)
+	assert.Contains(t, getModel(t, r, claim.Name).Finalizers, ModelClaimFinalizer)
+	assert.Equal(t, "old-engine", podNamed(t, r, source.Name).Annotations[key])
+
+	// Another Claim can reuse the target, and the source can report
+	// stopping before persisting the transition.
+	targetSnapshot.Models[0].ClaimRef.UID = "new-claim"
+	targetSnapshot.Models[0].InstanceID = "new-engine"
+	snapshot.Models[0].Phase = runtimePhaseStopping
+	_, err = r.Reconcile(ctx, request)
+	require.ErrorIs(t, err, stopErr)
+	assert.Contains(t, getModel(t, r, claim.Name).Finalizers, ModelClaimFinalizer)
+	assert.Equal(t, "old-engine", podNamed(t, r, source.Name).Annotations[key])
+
+	delete(runtime.deactivateErrOn, source.Status.PodIP)
+	_, err = r.Reconcile(ctx, request)
+	require.NoError(t, err)
+	require.Equal(t, []string{target.Status.PodIP, source.Status.PodIP, source.Status.PodIP, source.Status.PodIP}, runtime.deactivatedOn)
+	targetStop := DeactivateRequest{ModelName: servedModelName(claim), Mode: DeactivateStop, InstanceID: "target-engine"}
+	sourceStop := DeactivateRequest{ModelName: servedModelName(claim), Mode: DeactivateStop, InstanceID: "old-engine"}
+	assert.Equal(t, []DeactivateRequest{targetStop, sourceStop, sourceStop, sourceStop}, runtime.deactivateCalls)
+	assert.NotContains(t, podNamed(t, r, source.Name).Annotations, key)
+	assert.True(t, apierrors.IsNotFound(r.Get(ctx, request.NamespacedName, &modelv1alpha1.ModelClaim{})))
 }

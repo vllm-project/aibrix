@@ -194,7 +194,8 @@ belongs in the relevant API or gateway layer.
 Before moving a Claim, the controller records the source engine's activation
 ID in a `model.aibrix.ai/pending-stop.<claim-uid>` annotation on the source Pod.
 The Claim's regular reconcile retries cleanup for this marker, including after
-a controller restart.
+a controller restart. On Claim deletion, the finalizer retries pending stops
+until the source Runtime accepts them or the old instance is gone.
 The GPU ledger continues to account for the old engine until it releases the card.
 
 The Runtime snapshot reports the activation ID as `instance_id`. A deactivate

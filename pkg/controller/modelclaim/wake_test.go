@@ -332,7 +332,7 @@ func TestRelocationCleanupPreservesAnnotationsForRecreatedClaim(t *testing.T) {
 	}
 	r, runtime := newReconciler(t, claim, pod)
 	runtime.snapshots = map[string]*RuntimeSnapshot{pod.Status.PodIP: snapshot}
-	r.retrySourceStops(context.Background(), claim)
+	require.NoError(t, r.retrySourceStops(context.Background(), claim))
 	assert.Empty(t, runtime.deactivateCalls)
 	assert.Equal(t, pod.Annotations, podNamed(t, r, pod.Name).Annotations)
 }
