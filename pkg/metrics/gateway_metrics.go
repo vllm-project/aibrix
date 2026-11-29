@@ -32,6 +32,10 @@ const (
 	GatewayRequestModelSuccessTotal = "gateway_request_model_success_total"
 	GatewayRequestModelFailTotal    = "gateway_request_model_fail_total"
 
+	GatewayAsyncVideoRegisterTotal       = "gateway_async_video_register_total"
+	GatewayAsyncVideoPinTotal            = "gateway_async_video_pin_total"
+	GatewayAsyncVideoHTTPTimeBucketTotal = "gateway_async_video_http_time_bucket_total"
+
 	// counter to track #prompt & #completion tokenss
 	GatewayPromptTokenBucketTotal     = "gateway_prompt_token_bucket_total"
 	GatewayCompletionTokenBucketTotal = "gateway_completion_token_bucket_total"
@@ -171,6 +175,24 @@ var (
 				Raw: Counter,
 			},
 			Description: "Total number of failed requests received by the gateway for each model",
+		},
+		GatewayAsyncVideoRegisterTotal: {
+			MetricScope:  PodMetricScope,
+			MetricSource: PodRawMetrics,
+			MetricType:   MetricType{Raw: Counter},
+			Description:  "Async video job registration attempts by result",
+		},
+		GatewayAsyncVideoPinTotal: {
+			MetricScope:  PodMetricScope,
+			MetricSource: PodRawMetrics,
+			MetricType:   MetricType{Raw: Counter},
+			Description:  "Async video job pin attempts by result",
+		},
+		GatewayAsyncVideoHTTPTimeBucketTotal: {
+			MetricScope:  PodMetricScope,
+			MetricSource: PodRawMetrics,
+			MetricType:   MetricType{Raw: Counter},
+			Description:  "Async video requests with a terminal reply observed by the gateway, by operation and HTTP time bucket",
 		},
 
 		GatewayPrefillRequestSuccessTotal: {

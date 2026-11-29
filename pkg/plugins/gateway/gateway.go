@@ -174,6 +174,7 @@ type processState struct {
 	stream             bool
 	isRespError        bool
 	isGatewayRspDone   bool // A response outcome was recorded, including an ImmediateResponse failure.
+	videoHTTPRecorded  bool
 	completed          bool
 	trackedModel       string
 	// recvCh carries the result of the srv.Recv() this stream already has in
@@ -960,6 +961,11 @@ func (s *Server) sendProcessingResponse(srv extProcPb.ExternalProcessor_ProcessS
 			klog.Warning("Stream already closed by client", "requestID", st.requestID)
 		}
 		return err
+	}
+	// An ImmediateResponse can finish a video request such as a catalog lookup
+	// before Envoy closes the stream, without setting st.completed.
+	if st.completed || resp.GetImmediateResponse() != nil {
+		st.recordAsyncVideoHTTPCompletion()
 	}
 	return nil
 }
