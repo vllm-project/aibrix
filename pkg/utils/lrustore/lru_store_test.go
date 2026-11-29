@@ -166,6 +166,28 @@ func TestLRUStore_EvictPartialBoundaryAndZeroTTL(t *testing.T) {
 		t.Fatalf("full drain: evicted=%d len=%d hasLastPut=%v", got, store.Len(), store.hasLastPut)
 	}
 
+	// Exact boundary inside an active eviction batch: ages ttl+1ns, ttl, ttl-1ns.
+	// Only the ttl+1ns entry must be evicted; the exact-ttl entry sits behind it so
+	// evictBatchLocked's inner <= check (not just hasExpiredLocked) is exercised.
+	now = base
+	store.Put("age-ttl-plus-1ns", 1)
+	now = base.Add(time.Nanosecond)
+	store.Put("age-ttl", 2)
+	now = base.Add(2 * time.Nanosecond)
+	store.Put("age-ttl-minus-1ns", 3)
+	if got := store.evict(base.Add(ttl + time.Nanosecond)); got != 1 || store.Len() != 2 {
+		t.Fatalf("in-batch boundary evict: evicted=%d len=%d, want 1, 2", got, store.Len())
+	}
+	if _, ok := store.Get("age-ttl-plus-1ns"); ok {
+		t.Fatal("expected age-ttl-plus-1ns to be evicted")
+	}
+	if _, ok := store.Get("age-ttl"); !ok {
+		t.Fatal("expected exact age-ttl entry behind expired tail to survive")
+	}
+	if _, ok := store.Get("age-ttl-minus-1ns"); !ok {
+		t.Fatal("expected age-ttl-minus-1ns to survive")
+	}
+
 	// ttl == 0 preserves strict > check (0 > 0 is false; 1ns > 0 is true).
 	zeroTTL := NewLRUStore[string, int](4, 0, 0, func() time.Time { return base })
 	defer zeroTTL.Close()
