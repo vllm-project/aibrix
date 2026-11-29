@@ -75,29 +75,35 @@ slow replica is kept busy at its own pace.
   speed, because a pod's total rate is its requests in flight times its per-request rate. Squaring
   the per-request rate keeps that preference without the traffic a pod happened to receive in it.
 - Two identical replicas score by load alone at any exponent, so the exponent does not bring back
-  the lock-in of #3450: after an idle start, a Ready gap and a restart they stayed at 47–53% over
-  60–180 s.
+  the lock-in of #3450.
 - `AIBRIX_LOAD_BALANCE_CAPACITY_EXPONENT` changes β. `1` sends slower replicas more of the load.
   It is not applied to `AIBRIX_LOAD_BALANCE_CAPACITY_SIGNAL=total`, which is scored as before.
 
-**What was measured.** One replica about 4.5x faster per request than the other (one shared GPU,
-32-token answers, closed-loop clients, 180 s), requests completed. The gateway pod's routing
-latency decides more than the score does: a request that has been given a pod but is still in
-routing is not yet in the running count, so on a gateway that takes 10–26 ms to route, later
-decisions read the slow replica as idle and choose it again. Runs are therefore grouped by the
-routing latency (p50) of the gateway pod they ran on:
+**What was measured** (#3491). One replica about 4.7x faster per request than the other, on one
+shared GPU, 32-token answers, closed-loop clients, 180 s, two runs per cell: requests completed
+and p95. Every run was on a gateway pod with a routing p50 of 2.6–4.5 ms (see the note below).
 
-| clients | about 3 ms: `running / capacity²` | about 3 ms: total rate | 10–26 ms: `running / capacity²` | 10–26 ms: `running / capacity` | 10–26 ms: total rate |
-|---|---|---|---|---|---|
-| 4 | 3042, 3085 | 2861, 2766 | 2352, 2382 | 2437, 2524 | 2523, 2477 |
-| 8 | 6258, 6251 | 6164, 6110, 6235, 6086 | 4873, 4571, 5487, 5230 | 5448, 5313 | 4754, 4667 |
-| 16 | 11985, 11823 | 11533, 11815 | 8965, 8768 | 9495, 9419 | 9024, 9723 |
+| clients | `running / capacity²` (default) | `running / capacity` | total rate |
+|---|---|---|---|
+| 4 | 2933, 2938 · 0.73 s | 2869, 2947 · 0.73–0.74 s | 2888, 2910 · 0.74 s |
+| 8 | 6177, 6069 · 0.64–0.65 s | 5748, 5783 · 0.77 s | 6112, 6209 · 0.61–0.64 s |
+| 16 | 11815, 11679 · 0.33–0.35 s | 10673, 10454 · 0.76–0.80 s | 11716 · 0.35 s (a rerun on a new replica: 10205 · 0.42 s) |
 
-- Within a group no difference between the scores was found. The columns of a group come from
-  different days and images, and `running / capacity` did not run on a gateway with about 3 ms,
-  so this table does not rank the scores (#3491).
-- Every run on a gateway with about 3 ms completed more than every run with 10–26 ms at the same
-  client count, by 10–37%.
+- **β = 2 and the total rate perform the same** on this pair. The exponent is not a throughput
+  gain over the total rate; it keeps the total rate's preference for the faster replica.
+- **β = 1 completed 6–10% fewer requests at 8 and 16 clients**, with the slow replica's latency
+  in the p95. 79–97% of its choices of the slow replica came while that replica already had a
+  request, against 20–25% with β = 2 and with the total rate, which choose it only when it is
+  read as idle. At 4 clients there was no difference.
+- **Two identical replicas**, 8 clients, same gateway condition: 47–52% with this score, also
+  with 32- and 512-token answers mixed. With the total rate one replica held 55–61%, its
+  capacity estimate settling at 1.5–1.7 times the other's within 30 s.
+
+**Check the gateway's routing latency before comparing scores.** A request that has been given a
+pod but is still in routing is not yet in the running count. On a gateway pod that took 10–26 ms
+to route (`routing_time_taken` in `request_start`), later decisions read the slow replica as
+idle and chose it again, and the same pair completed 10–37% fewer requests with any of the three
+scores. Which gateway pod a run was on decided more than the score did.
 
 ## Where the capacity signal comes from
 

@@ -390,9 +390,11 @@ const (
 	// preference without the traffic a pod happened to receive in it, which is what let the
 	// estimate follow the traffic share (#3450).
 	//
-	// The exponent is not chosen for a throughput gain: on a pair where one replica was about 4.5x
-	// faster per request, no difference from the total rate was found once the runs were compared
-	// on gateway pods with the same routing latency (load_balance.md has the numbers).
+	// Measured on a pair where one replica was about 4.7x faster per request, with every run on a
+	// gateway pod of the same routing latency (#3491, numbers in load_balance.md): load / capacity^2
+	// completed as many requests as the total rate, so the exponent is not a throughput gain over
+	// it. load / capacity completed 6-10% fewer at 8 and 16 clients and put the slow replica's
+	// latency into the p95, because it picks the slow replica while that one is already busy.
 	//
 	// Replicas with equal estimates score by load alone at any exponent.
 	loadBalanceCapacityExponentDefault = 2.0
