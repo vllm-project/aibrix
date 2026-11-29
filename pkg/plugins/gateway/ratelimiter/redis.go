@@ -102,7 +102,7 @@ local delta = tonumber(ARGV[1])
 if delta <= 0 and redis.call('EXISTS', KEYS[1]) == 0 then
   return 0
 end
-local newVal = redis.call('INCRBY', KEYS[1], delta)
+local newVal = redis.call('INCRBY', KEYS[1], ARGV[1])
 if newVal < 0 then
   redis.call('INCRBY', KEYS[1], -newVal)
   newVal = 0

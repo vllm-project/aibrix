@@ -77,8 +77,10 @@ func (s *Server) checkLimits(ctx context.Context, user utils.User) (int64, *extP
 			err.Error(), "", ""), err
 	}
 	// checkRPM is a pre-check; use the incremented value for RPM admission.
-	// Refund rejected increments on a best-effort basis. If the window expires
-	// before the refund, it can decrement the next window's counter.
+	// Refund rejected increments on a best-effort basis; if the window expires
+	// before the refund, incrAndExpireScript treats a missing key as a no-op and
+	// clamps in-window decrements at 0 (if a new window already started, a late
+	// refund can still decrement its active counter by 1, failing closed).
 	if rpm > user.Rpm {
 		if _, derr := s.ratelimiter.Incr(ctx, fmt.Sprintf("%v_RPM_CURRENT", user.Name), -1); derr != nil {
 			klog.ErrorS(derr, "fail to refund rejected RPM increment for user", "user", user.Name)
