@@ -255,3 +255,133 @@ func TestRedisRateLimiter_RejectedIncrementDoesNotExtendTTL(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), current, "window must expire on schedule despite the earlier reject/refund")
 }
+
+// TestRedisRateLimiter_RefundAfterWindowExpiryDoesNotResurrectCounter covers a compensating
+// refund (Incr with a negative delta) that arrives after the window it was charged in has
+// already expired. The refund used to run INCRBY against the missing key, creating a
+// counter at -1, and, because a freshly created key has no TTL, the script then gave it a
+// full new-window TTL. The next window then started with negative quota, admitting more
+// requests than the configured limit.
+func TestRedisRateLimiter_RefundAfterWindowExpiryDoesNotResurrectCounter(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+
+	window := 10 * time.Second
+	rl := NewRedisAccountRateLimiter("aibrix_model_test", client, window)
+	typed := rl.(*redisRateLimiter)
+	ctx := context.Background()
+	key := "model_x_MODEL_RPS_CURRENT"
+	redisKey := typed.genKey(key, window)
+
+	// Consume the quota in the first window.
+	val, err := rl.Incr(ctx, key, 1)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), val)
+
+	// The window expires before the compensating refund for that request is applied.
+	mr.FastForward(window + time.Second)
+	require.False(t, mr.Exists(redisKey), "precondition: the window's counter has expired")
+
+	val, err = rl.Incr(ctx, key, -1)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), val, "a refund against an expired window has nothing to refund")
+	assert.False(t, mr.Exists(redisKey), "a late refund must not create a counter for the new window")
+
+	// The next window must start from zero and admit exactly one request at limit 1.
+	val, err = rl.Incr(ctx, key, 1)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), val, "new window must start from zero, not from a negative balance")
+	assert.Positive(t, mr.TTL(redisKey), "the first real increment of the new window sets its TTL")
+}
+
+// TestRedisRateLimiter_RefundNeverDrivesCounterBelowZero checks the clamp inside an open
+// window: refunds can only return quota that was charged, so extra refunds must leave the
+// counter at zero and keep the window's original deadline.
+func TestRedisRateLimiter_RefundNeverDrivesCounterBelowZero(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+
+	window := 10 * time.Second
+	rl := NewRedisAccountRateLimiter("aibrix_model_test", client, window)
+	typed := rl.(*redisRateLimiter)
+	ctx := context.Background()
+	key := "user_RPM_CURRENT"
+	redisKey := typed.genKey(key, window)
+
+	val, err := rl.Incr(ctx, key, 2)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), val)
+	ttl := mr.TTL(redisKey)
+	require.Positive(t, ttl)
+
+	tests := []struct {
+		name  string
+		delta int64
+		want  int64
+	}{
+		{name: "partial refund", delta: -1, want: 1},
+		{name: "refund to exactly zero", delta: -1, want: 0},
+		{name: "refund on a zero counter", delta: -1, want: 0},
+		{name: "refund larger than the balance", delta: -5, want: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := rl.Incr(ctx, key, tt.delta)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+			assert.True(t, mr.Exists(redisKey), "refunds inside an open window keep the counter")
+			assert.Equal(t, ttl, mr.TTL(redisKey), "refunds must not change the window's deadline")
+		})
+	}
+
+	val, err = rl.Incr(ctx, key, 1)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), val, "clamped counter admits the next request normally")
+}
+
+// TestRedisRateLimiter_ConcurrentLateRefundsDoNotGrantExtraQuota is the N-request variant of
+// the expiry race: several rejected requests refund after the window boundary. Previously
+// their refunds accumulated to -N in the new window, granting N free requests.
+func TestRedisRateLimiter_ConcurrentLateRefundsDoNotGrantExtraQuota(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+
+	window := 10 * time.Second
+	rl := NewRedisAccountRateLimiter("aibrix_model_test", client, window)
+	ctx := context.Background()
+	key := "model_x_MODEL_RPS_CURRENT"
+	const (
+		limit   = int64(2)
+		refunds = 8
+	)
+
+	for i := 0; i < refunds; i++ {
+		_, err := rl.Incr(ctx, key, 1)
+		require.NoError(t, err)
+	}
+	mr.FastForward(window + time.Second)
+
+	var wg sync.WaitGroup
+	for i := 0; i < refunds; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := rl.Incr(ctx, key, -1)
+			assert.NoError(t, err)
+		}()
+	}
+	wg.Wait()
+
+	admitted := int64(0)
+	for i := 0; i < int(limit)+refunds; i++ {
+		val, err := rl.Incr(ctx, key, 1)
+		require.NoError(t, err)
+		if val <= limit {
+			admitted++
+		}
+	}
+	assert.Equal(t, limit, admitted, "a new window must admit exactly the configured limit")
+}
