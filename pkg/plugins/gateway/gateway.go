@@ -119,6 +119,13 @@ type Server struct {
 	// asyncJobRegistry() when not injected.
 	asyncJobs     asyncjob.AsyncJobRegistry
 	asyncJobsOnce sync.Once
+	// videoCompensatingDeleteClient sends best-effort DELETE requests to the
+	// creating pod when async video job registration fails. Nil falls back to
+	// defaultVideoCompensatingDeleteClient.
+	videoCompensatingDeleteClient *http.Client
+	// videoCompensatingDeleteTimeout overrides the per-attempt deadline for
+	// compensating DELETE calls when positive.
+	videoCompensatingDeleteTimeout time.Duration
 	// encodeExecutor runs the encode stage for E+PD rolesets. nil skips it.
 	encodeExecutor *encode.Executor
 	// podBlacklist is the per-pod exclusion list (probe sweep, load-outlier flag,
