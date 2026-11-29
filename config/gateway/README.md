@@ -95,6 +95,13 @@ backend-readiness response from a managed forwarding route carries HTTP 503,
 `x-error-routing: true`, and the OpenAI `service_unavailable` error code.
 An error returned by the model server keeps its original status and body.
 
+If the marked 503 persists, inspect `kubectl -n aibrix-system describe httproute
+<model>-router`. Check `ResolvedRefs` on the parent for the current generation,
+and verify the referenced Service and port exist. A missing Service can keep
+returning the same marked 503. The dedicated Videos fallback routes keep their
+own behavior. A `POST /v1/videos/sync` request can still see a 502 while its
+model route is being installed.
+
 ## Transformation and validation
 
 `kustomizeconfig.yaml` declares the name references in Gateway API and Envoy

@@ -1,0 +1,16 @@
+suite: Test Gateway Model Route Readiness Fallback
+templates:
+  - gateway-plugin/httproute.yaml
+tests:
+  - it: should keep the shared inference fallback local and mark it for readiness replies
+    release:
+      name: aibrix
+    documentSelector:
+      path: metadata.name
+      value: aibrix-reserved-router
+    asserts:
+      - equal:
+          path: metadata.annotations["gateway.envoyproxy.io/aibrix-model-route"]
+          value: "true"
+      - notExists:
+          path: spec.rules[0].backendRefs
