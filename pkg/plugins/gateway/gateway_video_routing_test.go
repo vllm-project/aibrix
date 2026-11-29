@@ -1196,7 +1196,7 @@ func assertHasHeaderKey(t *testing.T, headers []*configPb.HeaderValueOption, key
 	t.Helper()
 	found := false
 	for _, h := range headers {
-		if strings.EqualFold(h.GetHeader().GetKey(), key) {
+		if h != nil && h.GetHeader() != nil && strings.EqualFold(h.GetHeader().GetKey(), key) {
 			found = true
 			break
 		}
@@ -1271,6 +1271,7 @@ func TestPinAsyncVideoJob_ExemptsModelRPS(t *testing.T) {
 					},
 				}
 				resp, _, _, routingCtx, term := s.HandleRequestHeaders(ctx, "req-1", trace.SpanFromContext(ctx), req)
+				require.NotNil(t, resp)
 				require.NotNil(t, resp.GetRequestHeaders())
 				assert.Nil(t, resp.GetImmediateResponse())
 				assert.EqualValues(t, 1, term)
@@ -1289,6 +1290,7 @@ func TestPinAsyncVideoJob_ExemptsModelRPS(t *testing.T) {
 					},
 				}
 				resp, gotModel, _, term := s.HandleRequestBody(ctx, routingCtx, "req-1", req, utils.User{})
+				require.NotNil(t, resp)
 				require.NotNil(t, resp.GetRequestBody())
 				assert.Nil(t, resp.GetImmediateResponse())
 				assert.Equal(t, model, gotModel)
@@ -1307,9 +1309,10 @@ func TestPinAsyncVideoJob_ExemptsModelRPS(t *testing.T) {
 }
 
 // TestVideoFollowUps_UnaffectedWhenModelRPSExhausted exercises the real Redis
-// rate limiter end to end: follow-ups neither get 429'd when the model RPS
-// budget is exhausted nor spend budget needed by subsequent creates, while
-// POST /v1/videos and POST /v1/videos/sync remain subject to model RPS.
+// rate limiter end to end: the three exempt follow-ups neither get 429'd when
+// the model RPS budget is exhausted nor spend budget needed by subsequent
+// creates, while non-exempt sub-resources (such as POST /v1/videos/{id}/remix),
+// POST /v1/videos, and POST /v1/videos/sync remain subject to model RPS.
 func TestVideoFollowUps_UnaffectedWhenModelRPSExhausted(t *testing.T) {
 	const model = "wan2.1-vace-1.3b"
 	const configJSON = `{"defaultProfile":"default","profiles":{"default":{"requestsPerSecond":1}}}`
@@ -1371,28 +1374,48 @@ func TestVideoFollowUps_UnaffectedWhenModelRPSExhausted(t *testing.T) {
 	// 1. Exhaust the 1 RPS budget with a create request; a second create in the
 	//    same window is rejected with 429.
 	create1 := sendVideoCreate("req-create-1", PathVideos, nil)
+	require.NotNil(t, create1)
 	require.NotNil(t, create1.GetRequestBody())
 	assert.Nil(t, create1.GetImmediateResponse())
 
 	create2 := sendVideoCreate("req-create-2", PathVideos, nil)
+	require.NotNil(t, create2)
 	require.NotNil(t, create2.GetImmediateResponse())
 	assert.Equal(t, envoyTypePb.StatusCode_TooManyRequests, create2.GetImmediateResponse().GetStatus().GetCode())
 	assertHasHeaderKey(t, create2.GetImmediateResponse().GetHeaders().GetSetHeaders(), HeaderErrorModelRPSExceeded, true)
 
 	// 2. Within the exhausted window, status polls, /content download, and DELETE
-	//    must still pin successfully without returning 429.
+	//    must still pin successfully without returning 429, while a non-exempt
+	//    sub-resource (POST /v1/videos/{id}/remix) still gets 429.
 	for i := 0; i < 3; i++ {
 		pollResp := sendFollowUp(fmt.Sprintf("req-poll-%d", i), http.MethodGet, PathVideos+"/"+record.PublicJobID)
+		require.NotNil(t, pollResp)
 		require.NotNil(t, pollResp.GetRequestHeaders(), "status poll #%d must succeed even when model RPS is exhausted", i)
 		assert.Nil(t, pollResp.GetImmediateResponse())
 	}
 	contentResp := sendFollowUp("req-content", http.MethodGet, PathVideos+"/"+record.PublicJobID+"/content")
+	require.NotNil(t, contentResp)
 	require.NotNil(t, contentResp.GetRequestHeaders())
 	assert.Nil(t, contentResp.GetImmediateResponse())
 
 	deleteResp := sendFollowUp("req-delete", http.MethodDelete, PathVideos+"/"+record.PublicJobID)
+	require.NotNil(t, deleteResp)
 	require.NotNil(t, deleteResp.GetRequestHeaders())
 	assert.Nil(t, deleteResp.GetImmediateResponse())
+
+	remixRoutingCtx := types.NewRoutingContext(ctx, "", "", "", "req-remix-429", "")
+	remixRoutingCtx.ReqPath = PathVideos + "/" + record.PublicJobID + "/remix"
+	remixRoutingCtx.ReqHeaders = map[string]string{methodKey: http.MethodPost}
+	remixReq := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_RequestBody{
+			RequestBody: &extProcPb.HttpBody{Body: []byte(`{"prompt":"remix"}`)},
+		},
+	}
+	remixResp, _, _, _ := s.HandleRequestBody(ctx, remixRoutingCtx, "req-remix-429", remixReq, utils.User{})
+	require.NotNil(t, remixResp)
+	require.NotNil(t, remixResp.GetImmediateResponse(), "non-exempt POST /v1/videos/{id}/remix must still be rate-limited when model RPS is exhausted")
+	assert.Equal(t, envoyTypePb.StatusCode_TooManyRequests, remixResp.GetImmediateResponse().GetStatus().GetCode())
+	assertHasHeaderKey(t, remixResp.GetImmediateResponse().GetHeaders().GetSetHeaders(), HeaderErrorModelRPSExceeded, true)
 
 	// 3. Advance into a fresh RPS window: repeated follow-ups first must NOT
 	//    consume the model's RPS budget, so a subsequent create succeeds, while
@@ -1400,17 +1423,20 @@ func TestVideoFollowUps_UnaffectedWhenModelRPSExhausted(t *testing.T) {
 	mr.FastForward(1100 * time.Millisecond)
 	for i := 0; i < 5; i++ {
 		pollResp := sendFollowUp(fmt.Sprintf("req-fresh-poll-%d", i), http.MethodGet, PathVideos+"/"+record.PublicJobID)
+		require.NotNil(t, pollResp)
 		require.NotNil(t, pollResp.GetRequestHeaders())
 		assert.Nil(t, pollResp.GetImmediateResponse())
 	}
 
 	create3 := sendVideoCreate("req-create-3", PathVideos, nil)
+	require.NotNil(t, create3)
 	require.NotNil(t, create3.GetRequestBody(), "follow-ups must not spend model RPS budget needed by a new create")
 	assert.Nil(t, create3.GetImmediateResponse())
 
 	syncResp := sendVideoCreate("req-sync-429", PathVideosSync, map[string]string{
 		HeaderRoutingStrategy: string(routing.RouterRandom),
 	})
+	require.NotNil(t, syncResp)
 	require.NotNil(t, syncResp.GetImmediateResponse(), "POST /v1/videos/sync must still enforce model RPS")
 	assert.Equal(t, envoyTypePb.StatusCode_TooManyRequests, syncResp.GetImmediateResponse().GetStatus().GetCode())
 }
@@ -1437,6 +1463,7 @@ func TestPinAsyncVideoJob_PreservesAuthoritativeRoutingPolicy(t *testing.T) {
 	routingCtx.ReqHeaders = map[string]string{methodKey: http.MethodGet}
 
 	pinResp, term := s.handleVideoJobSubResourceHeaders(ctx, routingCtx, "req-auth", routingCtx.ReqPath, record.PublicJobID)
+	require.NotNil(t, pinResp)
 	require.NotNil(t, pinResp.GetRequestHeaders())
 	assert.EqualValues(t, 1, term)
 	require.NotNil(t, routingCtx.ConfigProfile)
@@ -1454,9 +1481,185 @@ func TestPinAsyncVideoJob_PreservesAuthoritativeRoutingPolicy(t *testing.T) {
 	}
 	rspResp, isErr, _ := s.HandleResponseHeaders(ctx, routingCtx, "req-auth", model, rspReq)
 	assert.False(t, isErr)
+	require.NotNil(t, rspResp)
+	require.NotNil(t, rspResp.GetResponseHeaders())
 	set := rspResp.GetResponseHeaders().GetResponse().GetHeaderMutation().GetSetHeaders()
 	assertHasHeaderKey(t, set, HeaderRoutingStrategy, false)
 	assertHasHeaderKey(t, set, HeaderTargetPod, false)
 	assertHasHeaderKey(t, set, HeaderTargetPodIP, false)
 	mockCache.AssertExpectations(t)
+}
+
+func TestIsVideoFollowUpExemptFromModelRPS(t *testing.T) {
+	tests := []struct {
+		name   string
+		method string
+		path   string
+		want   bool
+	}{
+		{name: "GET status", method: http.MethodGet, path: PathVideos + "/aibrixjob-123", want: true},
+		{name: "GET status with query", method: http.MethodGet, path: PathVideos + "/aibrixjob-123?variant=mp4", want: true},
+		{name: "GET content", method: http.MethodGet, path: PathVideos + "/aibrixjob-123/content", want: true},
+		{name: "GET content with query", method: http.MethodGet, path: PathVideos + "/aibrixjob-123/content?variant=mp4", want: true},
+		{name: "DELETE job", method: http.MethodDelete, path: PathVideos + "/aibrixjob-123", want: true},
+		{name: "DELETE job with query", method: http.MethodDelete, path: PathVideos + "/aibrixjob-123?force=true", want: true},
+		{name: "POST remix", method: http.MethodPost, path: PathVideos + "/aibrixjob-123/remix", want: false},
+		{name: "POST remix with query", method: http.MethodPost, path: PathVideos + "/aibrixjob-123/remix?x=1", want: false},
+		{name: "POST job id", method: http.MethodPost, path: PathVideos + "/aibrixjob-123", want: false},
+		{name: "DELETE content", method: http.MethodDelete, path: PathVideos + "/aibrixjob-123/content", want: false},
+		{name: "GET remix", method: http.MethodGet, path: PathVideos + "/aibrixjob-123/remix", want: false},
+		{name: "GET nested content", method: http.MethodGet, path: PathVideos + "/aibrixjob-123/content/extra", want: false},
+		{name: "POST create", method: http.MethodPost, path: PathVideos, want: false},
+		{name: "POST sync", method: http.MethodPost, path: PathVideosSync, want: false},
+		{name: "GET list", method: http.MethodGet, path: PathVideos, want: false},
+		{name: "empty method", method: "", path: PathVideos + "/aibrixjob-123", want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, isVideoFollowUpExemptFromModelRPS(tt.method, tt.path))
+		})
+	}
+}
+
+// TestPinAsyncVideoJob_EnforcesModelRPSForNonExemptSubResources verifies that
+// requests matched by extractVideoIDFromPath other than the three exempt
+// follow-ups still invoke enforceModelRPS and reject with 429 when over limit.
+func TestPinAsyncVideoJob_EnforcesModelRPSForNonExemptSubResources(t *testing.T) {
+	const model = "wan2.1-vace-1.3b"
+	const configJSON = `{"defaultProfile":"default","profiles":{"default":{"requestsPerSecond":1}}}`
+	const rpsKey = model + "_MODEL_RPS_CURRENT:default"
+
+	tests := []struct {
+		name     string
+		method   string
+		suffix   string
+		body     []byte
+		wantPath string
+	}{
+		{
+			name:     "bodyful POST remix",
+			method:   http.MethodPost,
+			suffix:   "/remix",
+			body:     []byte(`{"prompt":"remix"}`),
+			wantPath: PathVideos + "/video_gen_abc/remix",
+		},
+		{
+			name:     "bodyless POST remix",
+			method:   http.MethodPost,
+			suffix:   "/remix",
+			wantPath: PathVideos + "/video_gen_abc/remix",
+		},
+		{
+			name:     "bodyless GET unknown sub-resource",
+			method:   http.MethodGet,
+			suffix:   "/other",
+			wantPath: PathVideos + "/video_gen_abc/other",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name+"/allowed", func(t *testing.T) {
+			rl := &mockRateLimiter{}
+			s, mockCache, registry := newTestVideoJobServerWithRPS(t, rl)
+			ctx := context.Background()
+
+			pod := readyPodWithConfig("pod-a", "ns-a", "10.0.0.5", configJSON)
+			record := registerTestVideoJob(t, registry, asyncjob.AsyncJobOwnerShared, model, "video_gen_abc", pod)
+
+			mockCache.On("GetPod", "pod-a", "ns-a").Return(pod, nil)
+			mockCache.On("AddRequestCount", mock.Anything, "req-allow", model).Return(int64(1))
+			rl.On("Incr", mock.Anything, rpsKey, int64(1)).Return(int64(1), nil).Once()
+
+			requestPath := PathVideos + "/" + record.PublicJobID + tt.suffix
+			if tt.body == nil {
+				req := &extProcPb.ProcessingRequest{
+					Request: &extProcPb.ProcessingRequest_RequestHeaders{
+						RequestHeaders: &extProcPb.HttpHeaders{
+							Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+								{Key: pathKey, RawValue: []byte(requestPath)},
+								{Key: methodKey, RawValue: []byte(tt.method)},
+							}},
+							EndOfStream: true,
+						},
+					},
+				}
+				resp, _, _, _, term := s.HandleRequestHeaders(ctx, "req-allow", trace.SpanFromContext(ctx), req)
+				require.NotNil(t, resp)
+				require.NotNil(t, resp.GetRequestHeaders())
+				assert.Nil(t, resp.GetImmediateResponse())
+				assert.EqualValues(t, 1, term)
+				set := resp.GetRequestHeaders().GetResponse().GetHeaderMutation().GetSetHeaders()
+				assertHeaderRawValue(t, set, pathKey, tt.wantPath)
+			} else {
+				routingCtx := types.NewRoutingContext(ctx, "", "", "", "req-allow", "")
+				routingCtx.ReqPath = requestPath
+				routingCtx.ReqHeaders = map[string]string{methodKey: tt.method}
+				req := &extProcPb.ProcessingRequest{
+					Request: &extProcPb.ProcessingRequest_RequestBody{
+						RequestBody: &extProcPb.HttpBody{Body: tt.body},
+					},
+				}
+				resp, gotModel, _, term := s.HandleRequestBody(ctx, routingCtx, "req-allow", req, utils.User{})
+				require.NotNil(t, resp)
+				require.NotNil(t, resp.GetRequestBody())
+				assert.Nil(t, resp.GetImmediateResponse())
+				assert.Equal(t, model, gotModel)
+				assert.EqualValues(t, 1, term)
+				set := resp.GetRequestBody().GetResponse().GetHeaderMutation().GetSetHeaders()
+				assertHeaderRawValue(t, set, pathKey, tt.wantPath)
+			}
+
+			rl.AssertExpectations(t)
+			mockCache.AssertExpectations(t)
+		})
+
+		t.Run(tt.name+"/rate_limited", func(t *testing.T) {
+			rl := &mockRateLimiter{}
+			s, mockCache, registry := newTestVideoJobServerWithRPS(t, rl)
+			ctx := context.Background()
+
+			pod := readyPodWithConfig("pod-a", "ns-a", "10.0.0.5", configJSON)
+			record := registerTestVideoJob(t, registry, asyncjob.AsyncJobOwnerShared, model, "video_gen_abc", pod)
+
+			mockCache.On("GetPod", "pod-a", "ns-a").Return(pod, nil)
+			rl.On("Incr", mock.Anything, rpsKey, int64(1)).Return(int64(2), nil).Once()
+			rl.On("Incr", mock.Anything, rpsKey, int64(-1)).Return(int64(1), nil).Once()
+
+			requestPath := PathVideos + "/" + record.PublicJobID + tt.suffix
+			var resp *extProcPb.ProcessingResponse
+			if tt.body == nil {
+				req := &extProcPb.ProcessingRequest{
+					Request: &extProcPb.ProcessingRequest_RequestHeaders{
+						RequestHeaders: &extProcPb.HttpHeaders{
+							Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+								{Key: pathKey, RawValue: []byte(requestPath)},
+								{Key: methodKey, RawValue: []byte(tt.method)},
+							}},
+							EndOfStream: true,
+						},
+					},
+				}
+				resp, _, _, _, _ = s.HandleRequestHeaders(ctx, "req-429", trace.SpanFromContext(ctx), req)
+			} else {
+				routingCtx := types.NewRoutingContext(ctx, "", "", "", "req-429", "")
+				routingCtx.ReqPath = requestPath
+				routingCtx.ReqHeaders = map[string]string{methodKey: tt.method}
+				req := &extProcPb.ProcessingRequest{
+					Request: &extProcPb.ProcessingRequest_RequestBody{
+						RequestBody: &extProcPb.HttpBody{Body: tt.body},
+					},
+				}
+				resp, _, _, _ = s.HandleRequestBody(ctx, routingCtx, "req-429", req, utils.User{})
+			}
+
+			require.NotNil(t, resp)
+			require.NotNil(t, resp.GetImmediateResponse())
+			assert.Equal(t, envoyTypePb.StatusCode_TooManyRequests, resp.GetImmediateResponse().GetStatus().GetCode())
+			assertHasHeaderKey(t, resp.GetImmediateResponse().GetHeaders().GetSetHeaders(), HeaderErrorModelRPSExceeded, true)
+			mockCache.AssertNotCalled(t, "AddRequestCount", mock.Anything, mock.Anything, mock.Anything)
+			rl.AssertExpectations(t)
+			mockCache.AssertExpectations(t)
+		})
+	}
 }
