@@ -580,7 +580,40 @@ async def test_finalize_job_output_data_handles_missing_metadata(mock_storage):
                     batch_job.status.request_counts.failed == 1
                 )  # only idx 2 had error
 
-                # Should only delete metadata for existing keys (idx 0 and 2)
+                # Should delete metadata for all listed keys, including idx 1
+                assert mock_delete_metadata.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_finalize_job_output_data_deletes_pending_markers(mock_storage):
+    """A marker still holding the lock is left out of the output but deleted."""
+    adapter = BatchStorageAdapter(mock_storage)
+    batch_job = create_test_batch_job(job_id="job-pending", total=2)
+
+    expected_keys = [
+        f"batch:{batch_job.job_id}:done/0",
+        f"batch:{batch_job.job_id}:done/1",
+    ]
+
+    with patch(
+        "aibrix.batch.storage.adapter.list_metastore_keys", new_callable=AsyncMock
+    ) as mock_list_keys:
+        with patch(
+            "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
+        ) as mock_get_metadata:
+            with patch(
+                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
+            ) as mock_delete_metadata:
+                mock_list_keys.return_value = (expected_keys, None)
+                mock_get_metadata.side_effect = [
+                    ("output:etag0", True),  # idx 0: done
+                    ("processing", True),  # idx 1: still locked
+                ]
+                mock_storage.complete_multipart_upload.return_value = None
+
+                await adapter.finalize_job_output_data(batch_job)
+
+                assert batch_job.status.request_counts.completed == 1
                 assert mock_delete_metadata.call_count == 2
 
 
