@@ -186,6 +186,61 @@ func TestEstimatePromptTokens_ResponsesInputImage(t *testing.T) {
 	}
 }
 
+func TestEstimatePromptTokens_ResponsesInputFile(t *testing.T) {
+	cfg := promptTokenEstimateConfig{fileTokens: 300}
+	payload := "data:application/pdf;base64,AAAA"
+	tests := []struct {
+		name    string
+		body    string
+		payload string
+	}{
+		{
+			name:    "direct data url",
+			body:    `{"model":"m","input":[{"type":"input_file","file_data":"` + payload + `"}]}`,
+			payload: payload,
+		},
+		{
+			name:    "message wrapped data url",
+			body:    `{"model":"m","input":[{"role":"user","content":[{"type":"input_file","file_data":"` + payload + `"}]}]}`,
+			payload: payload,
+		},
+		{
+			name:    "direct remote url",
+			body:    `{"model":"m","input":[{"type":"input_file","file_url":"https://example.com/a.pdf"}]}`,
+			payload: "https://example.com/a.pdf",
+		},
+		{
+			name:    "message wrapped remote url",
+			body:    `{"model":"m","input":[{"role":"user","content":[{"type":"input_file","file_url":"https://example.com/a.pdf"}]}]}`,
+			payload: "https://example.com/a.pdf",
+		},
+		{
+			name:    "empty data falls back to url",
+			body:    `{"model":"m","input":[{"type":"input_file","file_data":"","file_url":"https://example.com/a.pdf"}]}`,
+			payload: "https://example.com/a.pdf",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := []byte(tt.body)
+			want := (len(body)-len(tt.payload)-2)/bytesPerTokenEstimate + cfg.fileTokens
+			assert.Equal(t, want, estimatePromptTokensWithConfig(body, cfg))
+		})
+	}
+}
+
+func TestEstimatePromptTokens_ResponsesMultipleFiles(t *testing.T) {
+	cfg := promptTokenEstimateConfig{fileTokens: 300}
+	first := "data:application/pdf;base64,AAAA"
+	second := "https://example.com/a.pdf"
+	body := []byte(`{"model":"m","input":[{"type":"input_file","file_data":"` + first + `"},{"role":"user","content":[{"type":"input_file","file_url":"` + second + `"}]}]}`)
+
+	mediaBytes := len(first) + 2 + len(second) + 2
+	want := (len(body)-mediaBytes)/bytesPerTokenEstimate + 2*cfg.fileTokens
+	assert.Equal(t, want, estimatePromptTokensWithConfig(body, cfg))
+}
+
 func TestEstimatePromptTokens_ResponsesMultipleImages(t *testing.T) {
 	cfg := promptTokenEstimateConfig{imageTokens: 100}
 	first := "data:image/png;base64,AAAA"
@@ -208,8 +263,13 @@ func TestEstimatePromptTokens_ResponsesTextOnlyUnchanged(t *testing.T) {
 }
 
 func TestEstimatePromptTokens_ResponsesMalformedFallback(t *testing.T) {
-	body := []byte(`{"input":[{"type":"input_image","image_url":"data:image/png;base64,AAAA"}`)
-	assert.Equal(t, len(body)/bytesPerTokenEstimate, EstimatePromptTokens(body))
+	bodies := [][]byte{
+		[]byte(`{"input":[{"type":"input_image","image_url":"data:image/png;base64,AAAA"}`),
+		[]byte(`{"input":[{"type":"input_file","file_data":"data:application/pdf;base64,AAAA"}`),
+	}
+	for _, body := range bodies {
+		assert.Equal(t, len(body)/bytesPerTokenEstimate, EstimatePromptTokens(body))
+	}
 }
 
 func TestEstimatePromptTokens_FallbackCases(t *testing.T) {
@@ -240,6 +300,13 @@ func TestEstimatePromptTokens_ConfigOverrides(t *testing.T) {
 	assert.Equal(t, base+512, estimatePromptTokensWithConfig(body, promptTokenEstimateConfig{imageTokens: 512}))
 	assert.Equal(t, base, estimatePromptTokensWithConfig(body, promptTokenEstimateConfig{imageTokens: 0}))
 	assert.Equal(t, base, estimatePromptTokensWithConfig(body, promptTokenEstimateConfig{imageTokens: -10}), "negative estimates are clamped to zero")
+
+	filePayload := "data:application/pdf;base64,AAAA"
+	fileBody := []byte(`{"model":"m","input":[{"type":"input_file","file_data":"` + filePayload + `"}]}`)
+	fileBase := (len(fileBody) - len(filePayload) - 2) / bytesPerTokenEstimate
+	assert.Equal(t, fileBase+512, estimatePromptTokensWithConfig(fileBody, promptTokenEstimateConfig{fileTokens: 512}))
+	assert.Equal(t, fileBase, estimatePromptTokensWithConfig(fileBody, promptTokenEstimateConfig{fileTokens: 0}))
+	assert.Equal(t, fileBase, estimatePromptTokensWithConfig(fileBody, promptTokenEstimateConfig{fileTokens: -10}), "negative file estimates are clamped to zero")
 }
 
 func TestLoadPromptTokenEstimateConfig(t *testing.T) {
@@ -247,22 +314,26 @@ func TestLoadPromptTokenEstimateConfig(t *testing.T) {
 		t.Setenv("AIBRIX_TOKEN_LOAD_IMAGE_TOKENS", "512")
 		t.Setenv("AIBRIX_TOKEN_LOAD_AUDIO_TOKENS", "0")
 		t.Setenv("AIBRIX_TOKEN_LOAD_VIDEO_TOKENS", "4096")
+		t.Setenv("AIBRIX_TOKEN_LOAD_FILE_TOKENS", "8192")
 
 		cfg := loadPromptTokenEstimateConfig()
 		assert.Equal(t, 512, cfg.imageTokens)
 		assert.Equal(t, 0, cfg.audioTokens)
 		assert.Equal(t, 4096, cfg.videoTokens)
+		assert.Equal(t, 8192, cfg.fileTokens)
 	})
 
 	t.Run("invalid values fall back", func(t *testing.T) {
 		t.Setenv("AIBRIX_TOKEN_LOAD_IMAGE_TOKENS", "-1")
 		t.Setenv("AIBRIX_TOKEN_LOAD_AUDIO_TOKENS", "not-a-number")
 		t.Setenv("AIBRIX_TOKEN_LOAD_VIDEO_TOKENS", "")
+		t.Setenv("AIBRIX_TOKEN_LOAD_FILE_TOKENS", "-1")
 
 		cfg := loadPromptTokenEstimateConfig()
 		assert.Equal(t, DefaultTokenLoadImageTokens, cfg.imageTokens)
 		assert.Equal(t, DefaultTokenLoadAudioTokens, cfg.audioTokens)
 		assert.Equal(t, DefaultTokenLoadVideoTokens, cfg.videoTokens)
+		assert.Equal(t, DefaultTokenLoadFileTokens, cfg.fileTokens)
 	})
 }
 
@@ -270,6 +341,7 @@ func BenchmarkEstimatePromptTokens(b *testing.B) {
 	text := []byte(`{"model":"m","messages":[{"role":"user","content":"hello"}],"max_tokens":128}`)
 	image := chatBodyWithContentParts(`{"type":"image_url","image_url":{"url":"data:image/png;base64,` + strings.Repeat("A", 1<<16) + `"}}`)
 	responsesImage := []byte(`{"model":"m","input":[{"type":"input_image","image_url":"data:image/png;base64,` + strings.Repeat("A", 1<<16) + `"}]}`)
+	responsesFile := []byte(`{"model":"m","input":[{"type":"input_file","file_data":"data:application/pdf;base64,` + strings.Repeat("A", 1<<16) + `"}]}`)
 
 	b.Run("text", func(b *testing.B) {
 		b.ReportAllocs()
@@ -287,6 +359,12 @@ func BenchmarkEstimatePromptTokens(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
 			_ = EstimatePromptTokens(responsesImage)
+		}
+	})
+	b.Run("responses_file", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = EstimatePromptTokens(responsesFile)
 		}
 	})
 }
