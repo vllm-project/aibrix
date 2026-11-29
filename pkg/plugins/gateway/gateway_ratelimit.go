@@ -78,7 +78,8 @@ func (s *Server) checkLimits(ctx context.Context, user utils.User) (int64, *extP
 	}
 	// checkRPM is a pre-check; use the incremented value for RPM admission.
 	// Refund rejected increments on a best-effort basis. If the window expires
-	// before the refund, it can decrement the next window's counter.
+	// before the refund, the limiter drops the refund instead of charging it
+	// against the next window.
 	if rpm > user.Rpm {
 		if _, derr := s.ratelimiter.Incr(ctx, fmt.Sprintf("%v_RPM_CURRENT", user.Name), -1); derr != nil {
 			klog.ErrorS(derr, "fail to refund rejected RPM increment for user", "user", user.Name)
@@ -168,10 +169,10 @@ func (s *Server) enforceModelRPS(ctx context.Context, model string, routingCtx *
 // decrModelRPS decrements the per-profile RPS counter by 1. Call this when a routing
 // failure occurs after enforceModelRPS has already incremented the counter, so that
 // requests which never reached the backend do not consume quota.
-// Note: if the 1-second window expires between the increment and this decrement, the
-// decrement lands on a fresh (zero) key and drives the counter negative. Preventing this
-// would require an atomic floor-at-zero Lua script, which is not worth the added complexity
-// given the window resets within one second and the counter self-corrects.
+// Note: if the window expires between the increment and this decrement, the
+// refund is a no-op: the redis limiter ignores a negative delta on a missing
+// key and never takes a counter below zero. The window can be up to an hour
+// for sub-1 rps profiles, so a stale refund must not leak into the next one.
 func (s *Server) decrModelRPS(ctx context.Context, model string, routingCtx *types.RoutingContext) {
 	if routingCtx.ConfigProfile == nil || routingCtx.ConfigProfile.RequestsPerSecond <= 0 {
 		return
