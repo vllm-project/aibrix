@@ -168,10 +168,9 @@ func (s *Server) enforceModelRPS(ctx context.Context, model string, routingCtx *
 // decrModelRPS decrements the per-profile RPS counter by 1. Call this when a routing
 // failure occurs after enforceModelRPS has already incremented the counter, so that
 // requests which never reached the backend do not consume quota.
-// Note: if the 1-second window expires between the increment and this decrement, the
-// decrement lands on a fresh (zero) key and drives the counter negative. Preventing this
-// would require an atomic floor-at-zero Lua script, which is not worth the added complexity
-// given the window resets within one second and the counter self-corrects.
+// If the window expires before this decrement runs (which can last up to an hour for
+// sub-1 RPS profiles), incrAndExpireScript treats a refund against a missing key as a
+// no-op and clamps in-window decrements at 0 so the counter never goes negative.
 func (s *Server) decrModelRPS(ctx context.Context, model string, routingCtx *types.RoutingContext) {
 	if routingCtx.ConfigProfile == nil || routingCtx.ConfigProfile.RequestsPerSecond <= 0 {
 		return

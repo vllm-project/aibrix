@@ -255,3 +255,46 @@ func TestRedisRateLimiter_RejectedIncrementDoesNotExtendTTL(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), current, "window must expire on schedule despite the earlier reject/refund")
 }
+
+func TestRedisRateLimiter_RefundAfterExpiryDoesNotResurrectNegativeCounter(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+
+	window := 10 * time.Second
+	rl := NewRedisAccountRateLimiter("aibrix_model_test", client, time.Second)
+	typed := rl.(*redisRateLimiter)
+	ctx := context.Background()
+	key := "model_x_MODEL_RPS_CURRENT"
+	redisKey := typed.genKey(key, window)
+
+	// Consume quota in window 0, then let the window expire before the delayed refund arrives.
+	val, err := rl.Incr(ctx, key, 1, window)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), val)
+
+	mr.FastForward(window + time.Second)
+
+	refunded, err := rl.Incr(ctx, key, -1, window)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), refunded, "refund against an expired window must clamp at 0")
+	assert.False(t, mr.Exists(redisKey), "refund after expiry must not resurrect the expired key")
+
+	// A new window must enforce limit=1 without an extra admitted request.
+	req1, err := rl.Incr(ctx, key, 1, window)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), req1)
+	req2, err := rl.Incr(ctx, key, 1, window)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), req2, "second request must exceed limit=1 instead of seeing 1 from a -1 floor")
+
+	// Over-decrement within an open window must clamp at 0 while keeping the existing TTL.
+	mr.FastForward(2 * time.Second)
+	ttlBefore := mr.TTL(redisKey)
+	require.Positive(t, ttlBefore)
+	clamped, err := rl.Incr(ctx, key, -10, window)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), clamped)
+	assert.LessOrEqual(t, mr.TTL(redisKey), ttlBefore)
+	assert.Positive(t, mr.TTL(redisKey))
+}
