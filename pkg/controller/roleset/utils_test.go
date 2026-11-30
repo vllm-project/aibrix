@@ -19,6 +19,7 @@ package roleset
 import (
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 
@@ -1057,4 +1058,84 @@ func TestPodSetRoleSyncerCreatePodSetCopiesDrainSpec(t *testing.T) {
 	assert.NotNil(t, podSet.Spec.Drain)
 	assert.NotNil(t, podSet.Spec.Drain.TimeoutSeconds)
 	assert.Equal(t, drainTimeout, *podSet.Spec.Drain.TimeoutSeconds)
+}
+
+func TestSortPodsByTemplateHash(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	makePod := func(name, hash string, ready bool, createdAt time.Time) *corev1.Pod {
+		status := corev1.ConditionFalse
+		if ready {
+			status = corev1.ConditionTrue
+		}
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              name,
+				CreationTimestamp: metav1.NewTime(createdAt),
+				Labels: map[string]string{
+					constants.RoleTemplateHashLabelKey: hash,
+				},
+			},
+			Status: corev1.PodStatus{
+				Conditions: []corev1.PodCondition{
+					{Type: corev1.PodReady, Status: status},
+				},
+			},
+		}
+	}
+
+	names := func(pods []*corev1.Pod) []string {
+		out := make([]string, len(pods))
+		for i, p := range pods {
+			out[i] = p.Name
+		}
+		return out
+	}
+
+	t.Run("priority order", func(t *testing.T) {
+		pods := []*corev1.Pod{
+			makePod("cur-ready-old", "new", true, base),
+			makePod("cur-ready-new-b", "new", true, base.Add(time.Minute)),
+			makePod("cur-ready-new-a", "new", true, base.Add(time.Minute)),
+			makePod("cur-notready", "new", false, base),
+			makePod("old-ready-old", "old", true, base),
+			makePod("old-ready-new", "old", true, base.Add(time.Minute)),
+			makePod("old-notready-b", "old", false, base),
+			makePod("old-notready-a", "old", false, base),
+		}
+		sortPodsByTemplateHash(pods, "new")
+		assert.Equal(t, []string{
+			"old-notready-a",
+			"old-notready-b",
+			"old-ready-new",
+			"old-ready-old",
+			"cur-notready",
+			"cur-ready-new-a",
+			"cur-ready-new-b",
+			"cur-ready-old",
+		}, names(pods))
+	})
+
+	for _, tc := range []struct {
+		name  string
+		ready bool
+	}{
+		{name: "equal outdated not-ready pods are permutation-invariant", ready: false},
+		{name: "equal outdated ready pods are permutation-invariant", ready: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			perms := [][]string{
+				{"pod-a", "pod-b", "pod-c", "pod-d"},
+				{"pod-b", "pod-d", "pod-a", "pod-c"},
+				{"pod-d", "pod-c", "pod-b", "pod-a"},
+			}
+			for _, perm := range perms {
+				pods := make([]*corev1.Pod, 0, len(perm))
+				for _, n := range perm {
+					pods = append(pods, makePod(n, "old", tc.ready, base))
+				}
+				sortPodsByTemplateHash(pods, "new")
+				assert.Equal(t, []string{"pod-a", "pod-b", "pod-c", "pod-d"}, names(pods))
+			}
+		})
+	}
 }
