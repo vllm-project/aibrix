@@ -10,6 +10,10 @@ Resolves: #[Insert issue number(s)]
 
 ## Verification
 
+When cluster verification is required, add the evidence below before marking
+the PR ready for review.
+
+<!--
 External contributors must test changes to executable code or deployable
 configuration on a running Kubernetes cluster before marking the PR ready for
 review. This applies equally to AI-assisted changes. Deploy the changed code
@@ -31,12 +35,16 @@ Keep the PR in draft while required cluster verification is pending or failing.
 Reviewers must confirm any required cluster evidence before approving the PR
 for merge.
 
-- Cluster verification status (`passed`, `failed`, `pending_external`, or `not_required`)
-- Tested commit SHA and image tag or digest, when applicable
-- Cluster type, Kubernetes version, and relevant backend or hardware
-- Scenario, commands or steps, expected and observed results, and CI run or sanitized output
-- Reason if verification is pending or its status is `not_required`
-- Other checks and results
+Remove any fields that do not apply.
+-->
+
+- Cluster verification status — <!-- Choose `passed`, `failed`, `pending_external`, or `not_required`. -->
+- Tested commit and image — <!-- PR head SHA and image tag or digest, when applicable. -->
+- Cluster — <!-- Cluster type, Kubernetes version, and relevant backend or hardware. -->
+- Scenario and result — <!-- Commands or steps, expected behavior, and observed result. -->
+- Evidence — <!-- Link to a CI run or paste sanitized test output. -->
+- Reason — <!-- Explain pending verification or why cluster verification is not required. -->
+- Other checks — <!-- Commands or steps and their results. -->
 
 **Important: Before submitting, please complete the description above and review the checklist below.**
 
