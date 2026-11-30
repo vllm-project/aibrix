@@ -40,12 +40,17 @@ const (
 
 	// DefaultTokenLoadVideoTokens is the default per-video-part surcharge.
 	DefaultTokenLoadVideoTokens = 2048
+
+	// DefaultTokenLoadFileTokens is the default per-file surcharge for
+	// Responses API input_file parts.
+	DefaultTokenLoadFileTokens = 2048
 )
 
 type promptTokenEstimateConfig struct {
 	imageTokens int
 	audioTokens int
 	videoTokens int
+	fileTokens  int
 }
 
 var defaultPromptTokenEstimateConfig = loadPromptTokenEstimateConfig()
@@ -55,15 +60,16 @@ func loadPromptTokenEstimateConfig() promptTokenEstimateConfig {
 		imageTokens: utils.LoadEnvNonNegativeInt("AIBRIX_TOKEN_LOAD_IMAGE_TOKENS", DefaultTokenLoadImageTokens),
 		audioTokens: utils.LoadEnvNonNegativeInt("AIBRIX_TOKEN_LOAD_AUDIO_TOKENS", DefaultTokenLoadAudioTokens),
 		videoTokens: utils.LoadEnvNonNegativeInt("AIBRIX_TOKEN_LOAD_VIDEO_TOKENS", DefaultTokenLoadVideoTokens),
+		fileTokens:  utils.LoadEnvNonNegativeInt("AIBRIX_TOKEN_LOAD_FILE_TOKENS", DefaultTokenLoadFileTokens),
 	}
 }
 
 // EstimatePromptTokens estimates the prompt length of a request from its body
 // size when no token count is available. Text-only requests keep the original
 // one-token-per-four-bytes heuristic. Chat media parts and Responses input_image
-// parts have their URL or inline payload removed from the byte count and a
-// configurable per-part token estimate added instead. Other media shapes,
-// including Responses input_file, keep the body-byte fallback (tracked in #3662).
+// and input_file parts have their URL or inline payload removed from the byte
+// count and a configurable per-part token estimate added instead. Other media
+// shapes, such as vLLM's image_embeds / image_pil, keep the body-byte fallback.
 func EstimatePromptTokens(reqBody []byte) int {
 	return estimatePromptTokensWithConfig(reqBody, defaultPromptTokenEstimateConfig)
 }
@@ -89,6 +95,19 @@ func estimatePromptTokensWithConfig(reqBody []byte, cfg promptTokenEstimateConfi
 
 	mediaBytes, mediaTokens := 0, 0
 	addPart := func(part gjson.Result) {
+		if part.Get("type").String() == "input_file" {
+			// A typed file part costs tokens even when it references an uploaded
+			// file by id and has no inline payload. Subtract every payload field
+			// present, but apply the file surcharge only once.
+			for _, key := range []string{"file_data", "file_url"} {
+				field := part.Get(key)
+				if field.Exists() && field.Type == gjson.String && len(field.Raw) > 2 {
+					mediaBytes += len(field.Raw)
+				}
+			}
+			mediaTokens += max(cfg.fileTokens, 0)
+			return
+		}
 		field, tokens := mediaPayload(part, cfg)
 		if !field.Exists() || field.Type != gjson.String || len(field.Raw) <= 2 {
 			return
@@ -121,7 +140,8 @@ func estimatePromptTokensWithConfig(reqBody []byte, cfg promptTokenEstimateConfi
 	input := gjsonFieldNoCopy(reqBody, "input")
 	if input.IsArray() {
 		input.ForEach(func(_, item gjson.Result) bool {
-			if item.Get("type").String() == "input_image" {
+			typ := item.Get("type").String()
+			if typ == "input_image" || typ == "input_file" {
 				addPart(item)
 				return true
 			}
@@ -130,7 +150,7 @@ func estimatePromptTokensWithConfig(reqBody []byte, cfg promptTokenEstimateConfi
 		})
 	}
 
-	if mediaBytes == 0 {
+	if mediaBytes == 0 && mediaTokens == 0 {
 		return len(reqBody) / bytesPerTokenEstimate
 	}
 	textBytes := len(reqBody) - mediaBytes
@@ -150,6 +170,9 @@ func hasMediaPayload(body []byte) bool {
 	}
 	return bytes.Contains(body, []byte(`"image_url"`)) ||
 		bytes.Contains(body, []byte(`"input_image"`)) ||
+		bytes.Contains(body, []byte(`"input_file"`)) ||
+		bytes.Contains(body, []byte(`"file_data"`)) ||
+		bytes.Contains(body, []byte(`"file_url"`)) ||
 		bytes.Contains(body, []byte(`"audio_url"`)) ||
 		bytes.Contains(body, []byte(`"input_audio"`)) ||
 		bytes.Contains(body, []byte(`"video_url"`))

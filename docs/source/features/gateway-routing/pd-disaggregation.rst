@@ -558,7 +558,7 @@ Each request is charged ``request_cost + new_tokens``, where ``request_cost`` (`
 2. **Prefix match.** If the scoring policy looked the prompt up in the prefix cache (``hybrid_cache_load``), the charge is ``prompt_tokens × (1 − match_percent / 100)``.
 3. **Whole prompt.** Otherwise the whole prompt is charged. ``token_load`` itself does not consult the prefix cache, so without a session header this is what it charges.
 
-The media-aware estimate recognizes the chat content-part types ``image_url``, ``audio_url``, ``input_audio``, and ``video_url``, plus Responses API ``input_image`` parts (both direct ``input`` items and message-wrapped ``content`` arrays). Responses API ``input_file`` parts (``file_data`` / ``file_url``) and vLLM's ``image_embeds`` / ``image_pil`` keep the original body-byte estimate until explicit support is added; the ``input_file`` gap is tracked in `#3662 <https://github.com/vllm-project/aibrix/issues/3662>`_.
+The media-aware estimate recognizes the chat content-part types ``image_url``, ``audio_url``, ``input_audio``, and ``video_url``, plus Responses API ``input_image`` and ``input_file`` parts (both direct ``input`` items and message-wrapped ``content`` arrays). ``input_file`` always adds ``AIBRIX_TOKEN_LOAD_FILE_TOKENS`` (default ``2048``), including when it references an uploaded file only by ``file_id``; any ``file_data`` / ``file_url`` payload bytes are excluded before the surcharge is applied. vLLM's ``image_embeds`` / ``image_pil`` keep the original body-byte estimate until explicit support is added.
 
 **Charge lifecycle**
 
@@ -640,6 +640,9 @@ Or set gateway-wide via ``AIBRIX_PREFILL_SCORE_POLICY=token_load``. The tunables
    * - ``AIBRIX_TOKEN_LOAD_VIDEO_TOKENS``
      - ``2048``
      - Per-video-part token estimate. ``0`` disables the surcharge.
+   * - ``AIBRIX_TOKEN_LOAD_FILE_TOKENS``
+     - ``2048``
+     - Per-file token estimate for Responses ``input_file`` after ``file_data`` / ``file_url`` payload bytes are excluded from the body count. ``0`` disables the surcharge.
    * - ``AIBRIX_TOKEN_LOAD_TTL_SECONDS``
      - ``3600``
      - Maximum age of an outstanding charge before it is force-released.
