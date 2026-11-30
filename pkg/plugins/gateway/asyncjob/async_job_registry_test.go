@@ -873,6 +873,44 @@ func TestAsyncJobRegistry_RegisterDefaultsExpiry(t *testing.T) {
 	}
 }
 
+func TestAsyncJobRegistry_RegisterUsesConfiguredDefaultTTL(t *testing.T) {
+	fixture := newAsyncJobRegistryFixture(t)
+	fixture.registry.defaultTTL = 2 * time.Hour
+
+	record, err := fixture.registry.Register(context.Background(), AsyncJobRegistration{
+		JobType:      AsyncJobTypeVideo,
+		Owner:        AsyncJobOwnerShared,
+		Model:        "wan2.1",
+		BackendJobID: "backend-1",
+		Pod:          asyncJobReadyPod("pod-a", "ns-a", "10.0.0.5"),
+	})
+	require.NoError(t, err)
+	assert.True(t, fixture.clock.Now().Add(2*time.Hour).Equal(record.ExpiresAt))
+}
+
+func TestNewAsyncJobRegistryForClient_DefaultTTLFromEnv(t *testing.T) {
+	for _, tt := range []struct {
+		name, env string
+		want      time.Duration
+	}{
+		{"unset", "", defaultAsyncJobTTL},
+		{"override", "24h", 24 * time.Hour},
+		{"invalid falls back", "soon", defaultAsyncJobTTL},
+		{"non-positive falls back", "-1h", defaultAsyncJobTTL},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(envAsyncJobDefaultTTL, tt.env)
+			registry := NewAsyncJobRegistryForClient(nil, new(mockPodResolver)).(*memoryAsyncJobRegistry)
+			assert.Equal(t, tt.want, registry.defaultTTL)
+			client, _ := newTestAsyncJobRedisClient(t)
+			redisRegistry, owned := NewAsyncJobRegistryForClients(utils.NewDirectRedisClients(client), new(mockPodResolver))
+			require.NotNil(t, owned)
+			t.Cleanup(func() { _ = owned.Close() })
+			assert.Equal(t, tt.want, redisRegistry.(*redisAsyncJobRegistry).defaultTTL)
+		})
+	}
+}
+
 func TestAsyncJobRegistry_RegisterRejectsIncompleteInput(t *testing.T) {
 	fixture := newAsyncJobRegistryFixture(t)
 	pod := asyncJobReadyPod("pod-a", "ns-a", "10.0.0.5")

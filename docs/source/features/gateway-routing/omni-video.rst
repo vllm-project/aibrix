@@ -42,15 +42,17 @@ Video generation needs a bit more from the gateway than a stateless chat complet
                                        caller's job catalog. No backend call, no ``model``
                                        query parameter, no backend IDs.
 
-Records are read from and written to Redis on every operation — there is no per-replica job cache and so no reconciliation window: any replica can serve a follow-up for a job another replica created. Without Redis (local development, a single replica) the registry falls back to process-local storage, and jobs are lost when that replica restarts.
+Records are read from and written to Redis on every operation — there is no per-replica job cache and so no reconciliation window: any replica can serve a follow-up for a job another replica created. Without Redis (local development, a single replica) the registry falls back to process-local storage, and jobs are lost when that replica restarts. The gateway logs a warning the first time it registers a job without Redis.
 
 Each record is owner-scoped. The owner is derived from the request's ``user`` header (``scope:user:<name>``); requests without one share ``scope:shared``. A bearer token is not an identity: it authenticates the request but never names a principal. ``GET``/``DELETE`` and the catalog require an exact scope match, and ``scope:shared`` is not a wildcard — so a missing job and someone else's job are both an indistinguishable ``404``.
 
 Resolution also verifies the recorded pod's UID against the informer cache. If the pod is gone, terminating, or has been recreated under a new UID, the job it held is unrecoverable: the record is dropped and the call returns ``404``. A pod that is merely NotReady, or has no routable address yet, keeps its record and returns a retryable ``503``.
 
-Records expire with the backend's own ``expires_at`` when the create response provides one, and after 7 days otherwise — a backend expiry is honoured as given, never stretched to the default, so a create whose ``expires_at`` has already passed is refused with ``503`` rather than registered for a week. Expired records are absent from both lookups and the catalog.
+Records expire with the backend's own ``expires_at`` when the create response provides one, and after 7 days otherwise (set ``AIBRIX_ASYNC_JOB_DEFAULT_TTL`` on the gateway to a Go duration such as ``24h`` to change this default; an invalid or non-positive value keeps 7 days) — a backend expiry is honoured as given, never stretched to the default, so a create whose ``expires_at`` has already passed is refused with ``503`` rather than registered for a week. Expired records are absent from both lookups and the catalog.
 
 ``POST /v1/videos/sync`` doesn't need any of this: it's a single request/response, so ordinary model-based routing is enough.
+
+Only the three follow-up calls for an existing job (``GET /v1/videos/{id}``, ``GET /v1/videos/{id}/content``, and ``DELETE /v1/videos/{id}``) are exempt from model-level RPS limits, so status polling, downloads, and cleanup cannot starve new job creation or return ``429`` for an already-accepted job. Other endpoints under ``/v1/videos/{id}/...`` (such as ``POST /v1/videos/{id}/remix``), as well as ``POST /v1/videos`` and ``POST /v1/videos/sync``, still enforce model-level RPS limits. User-level RPM limits still apply across all requests; note that exempt follow-ups—including potentially large ``/content`` downloads—are governed only by user-level RPM and are unthrottled when no ``user`` header is supplied or rate limiting is disabled (``AIBRIX_DISABLE_RATE_LIMITING``).
 
 ----
 

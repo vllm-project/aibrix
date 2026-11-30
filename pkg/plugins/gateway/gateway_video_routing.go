@@ -130,6 +130,28 @@ func isUnsupportedVideoTrailingSlash(requestPath string) bool {
 	return path != "/" && strings.HasPrefix(path, PathVideos+"/") && strings.HasSuffix(path, "/")
 }
 
+// isVideoFollowUpExemptFromModelRPS reports whether a request pinned through
+// pinAsyncVideoJob is one of the three follow-ups exempt from model-level RPS:
+// GET /v1/videos/{id}, GET /v1/videos/{id}/content, and DELETE /v1/videos/{id}.
+// Other methods or sub-resources (for example POST /v1/videos/{id}/remix) keep
+// model-level RPS enforcement.
+func isVideoFollowUpExemptFromModelRPS(method, requestPath string) bool {
+	path := canonicalVideoPath(requestPath)
+	videoID, ok := extractVideoIDFromPath(path)
+	if !ok {
+		return false
+	}
+	basePath := PathVideos + "/" + videoID
+	switch method {
+	case http.MethodGet:
+		return path == basePath || path == basePath+"/content"
+	case http.MethodDelete:
+		return path == basePath
+	default:
+		return false
+	}
+}
+
 func parseVideoListOptions(requestPath string) (asyncjob.AsyncJobListOptions, error) {
 	_, rawQuery, hasQuery := strings.Cut(requestPath, "?")
 	options := asyncjob.AsyncJobListOptions{Limit: asyncjob.DefaultAsyncJobListLimit, Order: "desc"}
@@ -349,10 +371,10 @@ func (s *Server) handleVideoListHeaders(ctx context.Context, requestID, owner st
 }
 
 // pinAsyncVideoJob resolves publicJobID for its owner, rewrites the path to the
-// backend id, applies RPS, and returns the header mutations that pin the request
-// to the recorded pod. On error, RPS is rolled back if it was incremented and
-// AddRequestCount is not called. Shared by the RequestHeaders and RequestBody
-// pin paths.
+// backend id, and returns the header mutations that pin the request to the
+// recorded pod. Status, /content, and DELETE follow-ups skip model-level RPS;
+// other sub-resources (e.g. POST /v1/videos/{id}/remix) still enforce it with
+// rollback. Shared by the RequestHeaders and RequestBody pin paths.
 func (s *Server) pinAsyncVideoJob(ctx context.Context, routingCtx *types.RoutingContext, requestID, requestPath, publicJobID string) (headers []*configPb.HeaderValueOption, term int64, errResp *extProcPb.ProcessingResponse) {
 	owner := asyncJobOwnerFromRoutingContext(routingCtx)
 	record, pod, err := s.asyncJobRegistry().Get(ctx, owner, publicJobID)
@@ -389,15 +411,18 @@ func (s *Server) pinAsyncVideoJob(ctx context.Context, routingCtx *types.Routing
 	routingCtx.ModelConfig = modelConfigFromCache(s.cache, record.Model)
 	applyConfigProfile(routingCtx, []*v1.Pod{pod})
 
-	if errRes := s.enforceModelRPS(ctx, record.Model, routingCtx); errRes != nil {
-		return nil, term, errRes
-	}
-	needsRollback := true
-	defer func() {
-		if needsRollback {
-			s.decrModelRPS(ctx, record.Model, routingCtx)
+	var needsRollback bool
+	if !isVideoFollowUpExemptFromModelRPS(routingCtx.ReqHeaders[methodKey], requestPath) {
+		if errRes := s.enforceModelRPS(ctx, record.Model, routingCtx); errRes != nil {
+			return nil, term, errRes
 		}
-	}()
+		needsRollback = true
+		defer func() {
+			if needsRollback {
+				s.decrModelRPS(ctx, record.Model, routingCtx)
+			}
+		}()
+	}
 
 	headers = errresp.BuildEnvoyProxyHeaders(make([]*configPb.HeaderValueOption, 0, 4),
 		HeaderRoutingStrategy, videoJobAffinityLabel,

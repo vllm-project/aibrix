@@ -298,11 +298,18 @@ pods); in simulation (`algorithms/candidatesim/RESULTS.md`), `K=64` with `prefix
 remote-running refresh also carries roughly 7–16% mean/median latency overhead in that mid-size
 band (more under heavy-tailed load, while `prefix=false` stays within 1–4%). Strategies without an estimate (`random`, `power-of-two`) get K pods drawn at random.
 
-The stage applies only when every strategy in the resolved strategy, including the auto-blend,
+The flat candidate stage applies only when every strategy in the resolved strategy, including the auto-blend,
 is candidate-safe: it judges pods only by the pods it is given, with no fleet-wide state of its
 own. These are `least-request`, `least-request-top-k`, `load-balance`, `prefix-cache`, `random`,
-`power-of-two` and the other `least-*` strategies. Any other strategy, such as `vtc-basic`,
-`session-affinity`, the queue router, `external`, `throughput`, `pd` or `slo*`, keeps every ready
+`power-of-two` and the other `least-*` strategies. The exclusive `pd` router runs its own
+RoleSet-aligned two-level candidate stage (`algorithms/pd/router/candidate_stage.go`, RFC #3620)
+using the same `AIBRIX_ROUTING_CANDIDATE_K` knob: it bypasses fleets with `N_p ≤ K && N_d + N_c ≤ K`
+or when `AIBRIX_BUCKET_SERVE` is enabled, guarantees RoleSet pairing (≥1 prefill and ≥1 decode per
+kept RoleSet) and encoder preservation, and bounds `|P_cand| ≤ K` and `|D_cand| + |C_cand| ≤ K` so
+downstream Redis `aibrix:rrq:*` reads and scoring stay `O(K)` (note: prefix-cache seeding still
+builds an eligible-prefill key set in `O(N_p)` so `MatchPrefix` can find holders across the fleet
+without leaking filtered or blacklisted pods). Any other strategy, such as `vtc-basic`,
+`session-affinity`, the queue router, `external`, `throughput` or `slo*`, keeps every ready
 pod. It also does nothing when there are K ready pods or fewer. When a per-replica inflight cap is
 set, its saturation filter runs on the candidate set, not on every ready pod, so the capped
 deployment keeps the bounded read; if every candidate is at the cap, the request returns the usual
@@ -472,13 +479,16 @@ Scoring formula: `score = (fairnessWeight * normFairness + utilizationWeight * n
 | `AIBRIX_KV_CONNECTOR_TYPE` | string | `"shfs"` | KV cache transfer backend. Options: `shfs` (GPU shared memory), `nixl` (Neuron), `mooncake` (Mooncake). |
 | `AIBRIX_PREFILL_SCORE_POLICY` | string | `"prefix_cache"` | Strategy for selecting the prefill pod. Options: `prefix_cache`, `least_request`, `conductor`, `token_load`, `hybrid_cache_load`. |
 | `AIBRIX_DECODE_SCORE_POLICY` | string | `"load_balancing"` | Strategy for selecting the decode pod. Options: `load_balancing`, `least_request`, `conductor`, `token_load`. |
+| `AIBRIX_TOKEN_LOAD_IMAGE_TOKENS` | int | `1024` | `token_load` prompt estimate: add this many tokens per image content part after excluding its URL or inline payload from the four-bytes-per-token body count. `0` disables the surcharge. Environment-only. |
+| `AIBRIX_TOKEN_LOAD_AUDIO_TOKENS` | int | `1024` | `token_load` prompt estimate: add this many tokens per audio content part after excluding its URL or inline payload from the body count. `0` disables the surcharge. Environment-only. |
+| `AIBRIX_TOKEN_LOAD_VIDEO_TOKENS` | int | `2048` | `token_load` prompt estimate: add this many tokens per video content part after excluding its URL or inline payload from the body count. `0` disables the surcharge. Environment-only. |
 | `AIBRIX_DECODE_TOKEN_LOAD_OUTPUT_GROWTH` | bool | `true` | `token_load` decode policy only: add an estimate of the output generated so far (per-request decode rate × time since routing) to the decode score. `false` scores prompt tokens only. |
 | `AIBRIX_DECODE_TOKEN_LOAD_CAPACITY_AWARE` | bool | `true` | `token_load` decode policy only: multiply each decode pod's score by the candidates' mean KV capacity divided by the pod's own (`num_gpu_blocks` × `block_size` from vLLM's `vllm:cache_config_info`, or SGLang's `sglang:max_total_num_tokens`), so pods of different sizes are compared by how full they are. Unknown capacities count as the mean; with none known, or `false`, scores are token counts. |
 | `AIBRIX_TOKEN_LOAD_SHARED_LEDGER` | bool | `true` | `token_load` decode policy only, with Redis configured: share the decode ledger across gateway replicas, so each replica adds the other live replicas' charges to its decode score. `false` keeps the ledger local to each replica. |
 
 The prefill/decode routing thresholds (`AIBRIX_PREFILL_*`, `AIBRIX_DECODE_*`, `AIBRIX_TOKEN_LOAD_*`, `AIBRIX_HYBRID_CACHE_LOAD_FACTOR`, `AIBRIX_MIN_MATCH_PCT`, `AIBRIX_PROMPT_LENGTH_BUCKETING`, `AIBRIX_BUCKET_SERVE`,
-`AIBRIX_BUCKET_SERVE_MODE`), except `AIBRIX_PREFILL_LOAD_CAP_FACTOR`, can also be set per request by the model config profile
-(`routingConfig.pd.*`, `routingConfig.promptLengthBucketing` and `routingConfig.bucketServe*`); see [Model Config Profile Overrides](#model-config-profile-overrides). `AIBRIX_PREFILL_LOAD_CAP_FACTOR` is environment-only.
+`AIBRIX_BUCKET_SERVE_MODE`) can also be set per request by the model config profile
+(`routingConfig.pd.*`, `routingConfig.promptLengthBucketing` and `routingConfig.bucketServe*`); see [Model Config Profile Overrides](#model-config-profile-overrides). Environment-only exceptions include `AIBRIX_PREFILL_LOAD_CAP_FACTOR`, `AIBRIX_TOKEN_LOAD_MAX_SESSIONS`, `AIBRIX_TOKEN_LOAD_IMAGE_TOKENS`, `AIBRIX_TOKEN_LOAD_AUDIO_TOKENS`, and `AIBRIX_TOKEN_LOAD_VIDEO_TOKENS`.
 
 ### PD Prefill Fail-Fast (`algorithms/pd/abort.go`)
 
