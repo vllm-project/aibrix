@@ -360,8 +360,7 @@ read from the API server reports the ``gateway-plugin`` gRPC health service
 ``NOT_SERVING``, so Kubernetes removes it from the Service endpoints, but only
 while enough of its peers can still read from the API server. If every
 replica is cut off, for example during an API server outage, all of them stay
-ready and keep routing on their last known Pod list, because removing them
-all would fail every request.
+ready, because removing them all would fail every request.
 
 .. code-block:: yaml
 
@@ -415,6 +414,12 @@ What it does not do:
 - It does not change routing on stale data, and it does not help a replica
   that never synced: the gRPC listener still opens only after the first sync.
 - It relies on Redis. When Redis cannot be read, replicas stay in rotation.
+- Staying ready does not mean every request succeeds during an outage. A
+  request that names no routing strategy also checks the model's HTTPRoute,
+  and once the cached result expires (30 seconds by default,
+  ``AIBRIX_HTTPROUTE_CACHE_TTL``) that check needs the API server, so such
+  requests fail with 503. Requests that name a routing strategy are routed on
+  the last known Pod list.
 - After SIGTERM the health status stays ``NOT_SERVING``; a passing check does
   not bring it back.
 

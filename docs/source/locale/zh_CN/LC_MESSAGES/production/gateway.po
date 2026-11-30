@@ -575,13 +575,13 @@ msgid ""
 "health service ``NOT_SERVING``, so Kubernetes removes it from the Service"
 " endpoints, but only while enough of its peers can still read from the "
 "API server. If every replica is cut off, for example during an API server"
-" outage, all of them stay ready and keep routing on their last known Pod "
-"list, because removing them all would fail every request."
+" outage, all of them stay ready, because removing them all would fail "
+"every request."
 msgstr ""
 "启用 ``--readiness-follows-discovery`` （默认关闭）后，无法从 API server 读取数据的副本会将 "
 "``gateway-plugin`` gRPC 健康服务报告为 ``NOT_SERVING`` ，Kubernetes 因而将其从 Service"
 " 端点中移除，但前提是仍有足够多的对等副本可以从 API server 读取数据。如果所有副本都被切断（例如 API server "
-"故障期间），它们都会保持就绪，并继续基于最后已知的 Pod 列表进行路由，因为把它们全部移除会导致所有请求失败。"
+"故障期间），它们都会保持就绪，因为把它们全部移除会导致所有请求失败。"
 
 #: ../../source/production/gateway.rst:370
 msgid ""
@@ -675,6 +675,19 @@ msgstr "它不会改变基于过期数据的路由，也帮不了从未完成同
 #: ../../source/production/gateway.rst:407
 msgid "It relies on Redis. When Redis cannot be read, replicas stay in rotation."
 msgstr "它依赖 Redis。无法读取 Redis 时，副本保留在轮换中。"
+
+#: ../../source/production/gateway.rst:408
+msgid ""
+"Staying ready does not mean every request succeeds during an outage. A "
+"request that names no routing strategy also checks the model's HTTPRoute, "
+"and once the cached result expires (30 seconds by default, "
+"``AIBRIX_HTTPROUTE_CACHE_TTL``) that check needs the API server, so such "
+"requests fail with 503. Requests that name a routing strategy are routed "
+"on the last known Pod list."
+msgstr ""
+"保持就绪并不意味着故障期间每个请求都能成功。未指定路由策略的请求还会检查模型的 HTTPRoute，"
+"一旦缓存结果过期（默认 30 秒，``AIBRIX_HTTPROUTE_CACHE_TTL`` ），该检查就需要访问 API server，"
+"因此这类请求会以 503 失败。指定了路由策略的请求会基于最后已知的 Pod 列表进行路由。"
 
 #: ../../source/production/gateway.rst:408
 msgid ""
