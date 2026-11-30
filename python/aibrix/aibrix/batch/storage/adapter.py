@@ -462,24 +462,24 @@ class BatchStorageAdapter:
 
     async def finalize_job_output_data(self, job: BatchJob) -> BatchJob:
         authoritative_total = job.status.request_counts.total
-        if (
-            job.status.output_file_id is None
-            or job.status.error_file_id is None
-            or job.status.temp_output_file_id is None
-            or job.status.temp_error_file_id is None
-        ):
-            # Skipping aggregation leaves the job with no output file, yet the
-            # caller still marks it done -- so this path is indistinguishable
-            # from a clean finish unless it says so here.
-            logger.error(
-                "Skipping output aggregation: job is missing output file ids",
-                job_id=job.job_id,
-                output_file_id=job.status.output_file_id,
-                error_file_id=job.status.error_file_id,
-                temp_output_file_id=job.status.temp_output_file_id,
-                temp_error_file_id=job.status.temp_error_file_id,
-            )  # type: ignore[call-arg]
-            return job
+        required_file_ids = {
+            "output_file_id": job.status.output_file_id,
+            "error_file_id": job.status.error_file_id,
+            "temp_output_file_id": job.status.temp_output_file_id,
+            "temp_error_file_id": job.status.temp_error_file_id,
+        }
+        missing_file_ids = [
+            name for name, value in required_file_ids.items() if not value
+        ]
+        if missing_file_ids:
+            # Skipping aggregation would leave the job with no output file,
+            # yet the caller still marks it done -- so surface the failure
+            # instead of finalizing a job without its aggregated outputs
+            # (and leaking its metastore markers, which have no TTL).
+            raise RuntimeError(
+                f"Batch output files are not prepared for job {job.job_id}: "
+                f"missing {', '.join(missing_file_ids)}"
+            )
 
         total_start = time.perf_counter()
         prefix = self._get_request_meta_output_key(job, None)

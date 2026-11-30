@@ -1224,3 +1224,83 @@ async def test_sum_usage_returns_zero_when_output_missing(mock_storage):
     assert usage.input_tokens == 0
     assert usage.output_tokens == 0
     assert usage.total_tokens == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "missing_field",
+    [
+        "output_file_id",
+        "error_file_id",
+        "temp_output_file_id",
+        "temp_error_file_id",
+    ],
+)
+async def test_finalize_job_output_data_raises_on_missing_file_ids(
+    mock_storage, missing_field
+):
+    """Finalize must surface the failure instead of silently returning a job
+    without its aggregated outputs (see vllm-project/aibrix#3682)."""
+    adapter = BatchStorageAdapter(mock_storage)
+    file_ids = {
+        "output_file_id": "output_123",
+        "error_file_id": "error_123",
+        "temp_output_file_id": "temp_output_123",
+        "temp_error_file_id": "temp_error_123",
+    }
+    file_ids[missing_field] = None
+    batch_job = create_test_batch_job(
+        job_id="job-missing-finalize-ids",
+        output_file_id=file_ids["output_file_id"],
+        error_file_id=file_ids["error_file_id"],
+        temp_output_file_id=file_ids["temp_output_file_id"],
+        temp_error_file_id=file_ids["temp_error_file_id"],
+        total=10,
+    )
+
+    with (
+        patch(
+            "aibrix.batch.storage.adapter.list_metastore_keys", AsyncMock()
+        ) as mock_list_keys,
+        patch("aibrix.batch.storage.adapter.get_metadata", AsyncMock()),
+        patch(
+            "aibrix.batch.storage.adapter.delete_metadata", AsyncMock()
+        ) as mock_delete_metadata,
+        pytest.raises(
+            RuntimeError,
+            match=(
+                "Batch output files are not prepared for job "
+                f"job-missing-finalize-ids: missing {missing_field}"
+            ),
+        ),
+    ):
+        await adapter.finalize_job_output_data(batch_job)
+
+    # The failure must surface before any aggregation or marker cleanup runs.
+    mock_list_keys.assert_not_called()
+    mock_delete_metadata.assert_not_called()
+    mock_storage.complete_multipart_upload.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_finalize_job_output_data_raises_on_all_empty_file_ids(mock_storage):
+    adapter = BatchStorageAdapter(mock_storage)
+    batch_job = create_test_batch_job(
+        job_id="job-empty-finalize-ids",
+        output_file_id="",
+        error_file_id="",
+        temp_output_file_id="",
+        temp_error_file_id="",
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match=(
+            "Batch output files are not prepared for job "
+            "job-empty-finalize-ids: missing output_file_id, error_file_id, "
+            "temp_output_file_id, temp_error_file_id"
+        ),
+    ):
+        await adapter.finalize_job_output_data(batch_job)
+
+    mock_storage.complete_multipart_upload.assert_not_called()
