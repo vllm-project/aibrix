@@ -71,6 +71,10 @@ const (
 	// stopped responding, by watchdog phase
 	GatewayPDDecodeWatchdogTotal = "gateway_pd_decode_watchdog_total"
 
+	// counter to track best-effort compensating DELETE calls sent to the creating
+	// pod when async video job registration fails after the backend accepted create
+	GatewayAsyncVideoCompensatingDeleteTotal = "gateway_async_video_compensating_delete_total"
+
 	// counter to track #prefill & #decode pods selected by pd
 	PDSelectedPrefillPodTotal = "pd_selected_prefill_pod_total"
 	PDSelectedDecodePodTotal  = "pd_selected_decode_pod_total"
@@ -225,6 +229,14 @@ var (
 				Raw: Counter,
 			},
 			Description: "Total number of PD decode legs the gateway failed because the decode pod stopped responding, by watchdog phase (first_response, stream_idle)",
+		},
+		GatewayAsyncVideoCompensatingDeleteTotal: {
+			MetricScope:  PodMetricScope,
+			MetricSource: PodRawMetrics,
+			MetricType: MetricType{
+				Raw: Counter,
+			},
+			Description: "Total number of best-effort compensating DELETE calls sent to the creating pod when async video job registration fails, by result (success, not_found, error, timeout, skipped)",
 		},
 		PDTokenLoadActiveTokens: {
 			MetricScope:  PodMetricScope,
