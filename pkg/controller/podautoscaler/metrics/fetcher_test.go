@@ -514,3 +514,91 @@ func (s *stubCustomMetricsClient) GetForObject(schema.GroupKind, string, string,
 func (s *stubCustomMetricsClient) GetForObjects(schema.GroupKind, labels.Selector, string, labels.Selector) (*custommetricsv1beta2.MetricValueList, error) {
 	return nil, s.err
 }
+
+func TestRestMetricsFetcher_FetchPodMetrics_VLLMOmni(t *testing.T) {
+	pureDiffusion := `# HELP vllm_omni:num_requests_running Number of requests currently running across all pipeline stages.
+# TYPE vllm_omni:num_requests_running gauge
+vllm_omni:num_requests_running{model_name="wan21-vace-13b"} 1
+# HELP vllm_omni:num_requests_waiting Number of requests waiting to be scheduled.
+# TYPE vllm_omni:num_requests_waiting gauge
+vllm_omni:num_requests_waiting{model_name="wan21-vace-13b"} 4
+`
+	mixedARAndDiffusion := `# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{model_name="qwen2-5-omni-7b",replica="0",stage="0"} 2
+# TYPE vllm_omni:num_requests_running gauge
+vllm_omni:num_requests_running{model_name="qwen2-5-omni-7b"} 3
+`
+
+	tests := []struct {
+		name         string
+		payload      string
+		labels       map[string]string
+		targetMetric string
+		want         float64
+	}{
+		{
+			name:         "unlabeled pure-diffusion pod falls back to vllm_omni running gauge",
+			payload:      pureDiffusion,
+			targetMetric: metrics.NumRequestsRunning,
+			want:         1.0,
+		},
+		{
+			name:         "unlabeled pure-diffusion pod falls back to vllm_omni waiting gauge",
+			payload:      pureDiffusion,
+			targetMetric: metrics.NumRequestsWaiting,
+			want:         4.0,
+		},
+		{
+			name:         "explicit vllm-omni label prefers vllm_omni over vllm",
+			payload:      mixedARAndDiffusion,
+			labels:       map[string]string{constants.ModelLabelEngine: metrics.EngineNameVLLMOmni},
+			targetMetric: metrics.NumRequestsRunning,
+			want:         3.0,
+		},
+		{
+			name:         "unlabeled mixed pod keeps vllm primary",
+			payload:      mixedARAndDiffusion,
+			targetMetric: metrics.NumRequestsRunning,
+			want:         2.0,
+		},
+	}
+
+	fetcher := NewRestMetricsFetcherWithConfig(metrics.EngineMetricsFetcherConfig{
+		Timeout:    time.Second,
+		MaxRetries: 0,
+	})
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+				_, err := w.Write([]byte(tc.payload))
+				require.NoError(t, err)
+			}))
+			defer server.Close()
+
+			ip, port := parseURL(server.URL)
+			require.NotEmpty(t, ip)
+			require.NotEmpty(t, port)
+
+			pod := corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   "omni-pod-1",
+					Labels: tc.labels,
+				},
+				Status: corev1.PodStatus{
+					PodIP: ip,
+				},
+			}
+			source := autoscalingv1alpha1.MetricSource{
+				MetricSourceType: autoscalingv1alpha1.POD,
+				TargetMetric:     tc.targetMetric,
+				Port:             port,
+			}
+
+			got, err := fetcher.FetchPodMetrics(context.Background(), pod, source)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}

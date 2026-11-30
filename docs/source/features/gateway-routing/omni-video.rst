@@ -259,6 +259,52 @@ Endpoint Reference
 
 ----
 
+.. _omni-video-autoscaling:
+
+Autoscaling Async Video Deployments
+-----------------------------------
+
+- **Engine metrics (vLLM-Omni ``v0.28.0+``)**: background generations started by ``POST /v1/videos`` are tracked by vLLM-Omni in ``vllm_omni:num_requests_running`` and ``vllm_omni:num_requests_waiting`` on ``/metrics`` (populated by default unless ``--disable-log-stats`` is passed). Pure-diffusion deployments such as ``Wan2.1-VACE-1.3B-diffusers`` have no AR/LLM stage and do not emit ``vllm:num_requests_running`` or ``vllm:num_requests_waiting``.
+- **AIBrix ``PodAutoscaler`` mapping**: AIBrix maps ``num_requests_running`` and ``num_requests_waiting`` to ``vllm_omni:num_requests_{running,waiting}`` when ``model.aibrix.ai/engine: vllm-omni`` is set, and automatically falls back from ``vllm:*`` to ``vllm_omni:*`` for unlabeled pods when ``vllm:*`` is absent — so manifests such as ``samples/vllm_omni/wan2.1-vace-1.3b.yaml`` work out of the box. For mixed AR+diffusion pipelines that emit both namespaces, set ``model.aibrix.ai/engine: vllm-omni`` to read pipeline-wide ``vllm_omni:*`` gauges instead of AR-stage ``vllm:*`` gauges (note that ``aibrix-runtime`` sidecar metric rules currently recognize only ``vllm``, ``sglang``, and ``trtllm``).
+- **Scale on ``num_requests_waiting`` alongside ``num_requests_running``**: a single-GPU diffusion pod executes one video job at a time, so a burst of concurrent submissions keeps ``vllm_omni:num_requests_running`` at ``1`` while ``vllm_omni:num_requests_waiting`` grows. Scaling on ``num_requests_running`` alone with ``targetValue: "1"`` stays at one replica; combine ``num_requests_running`` and ``num_requests_waiting`` in ``PodAutoscaler`` (KPA/APA takes the maximum desired replica count across ``metricsSources``):
+
+.. code-block:: yaml
+
+    apiVersion: autoscaling.aibrix.ai/v1alpha1
+    kind: PodAutoscaler
+    metadata:
+      name: wan21-vace-13b-kpa
+      namespace: default
+      annotations:
+        autoscaling.aibrix.ai/scale-down-cooldown-window: "10m"
+    spec:
+      scalingStrategy: KPA
+      minReplicas: 1
+      maxReplicas: 4
+      observeWindowSeconds: 300
+      panicWindowSeconds: 60
+      metricsSources:
+        - metricSourceType: pod
+          protocolType: http
+          port: "8000"
+          path: metrics
+          targetMetric: num_requests_running
+          targetValue: "1"
+        - metricSourceType: pod
+          protocolType: http
+          port: "8000"
+          path: metrics
+          targetMetric: num_requests_waiting
+          targetValue: "1"
+      scaleTargetRef:
+        apiVersion: apps/v1
+        kind: Deployment
+        name: wan21-vace-13b
+
+- **Signals to avoid and scale-down caveats**: do not autoscale async video deployments on gateway RPS (dominated by ``GET /v1/videos/{id}`` polling) or HTTP request-count metrics that release when ``POST /v1/videos`` returns a job ID. Because generated videos are stored on the creating pod's local disk and jobs run for minutes, keep conservative scale-down windows (``observeWindowSeconds``, ``scale-down-cooldown-window``, or ``minReplicas``) until drain protection for active video jobs is enabled.
+
+----
+
 Troubleshooting
 ----------------
 
@@ -315,3 +361,5 @@ Sample Files
        Gateway routing, the ``user`` header used for job ownership, and message-size limits.
    :doc:`../../production/gateway`
        Redis configuration required for cross-replica video job lookup.
+   :doc:`../scaling-performance/autoscaling/metric-based-autoscaling`
+       ``PodAutoscaler`` strategies, metric windows, and cooldown annotations.

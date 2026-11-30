@@ -140,7 +140,8 @@ func (ef *EngineMetricsFetcher) FetchTypedMetric(ctx context.Context, endpoint, 
 		}
 
 		// Parse the specific metric we need
-		metricValue, err := ef.parseMetricFromFamily(allMetrics, rawMetricName, metricDef)
+		resolvedRawName := resolveRawMetricName(allMetrics, metricName, engineType, rawMetricName, metricDef)
+		metricValue, err := ef.parseMetricFromFamily(allMetrics, resolvedRawName, metricDef)
 		if err != nil {
 			klog.V(4).InfoS("Failed to parse metric from engine endpoint",
 				"attempt", attempt+1, "identifier", identifier, "metric", metricName, "error", err)
@@ -304,6 +305,7 @@ func (ef *EngineMetricsFetcher) fetchTypedMetrics(ctx context.Context, endpoint,
 			klog.V(5).InfoS("Metric not supported for engine type", "metric", metricName, "engine", result.EngineType)
 			continue
 		}
+		rawMetricName = resolveRawMetricName(allMetrics, metricName, result.EngineType, rawMetricName, metricDef)
 
 		// Store in appropriate scope
 		if metricDef.MetricScope == PodMetricScope && servedModel == "" {
@@ -383,6 +385,41 @@ func sleepWithContext(ctx context.Context, delay time.Duration) error {
 	}
 }
 
+// rawMetricFallback returns a secondary raw Prometheus family name to check
+// when the primary mapping for engineType is absent from a scrape.
+//
+// Unlabeled vLLM-Omni pods default to engineType "vllm" (GetEngineType), and
+// pure-diffusion pipelines (such as Wan2.1 video models) emit only
+// vllm_omni:num_requests_{running,waiting} with no vllm:* families. Falling back
+// when vllm:* is absent lets PodAutoscaler and gateway pod scrapes read those
+// gauges without changing behavior for standard vLLM pods or mixed AR+diffusion
+// pipelines that expose vllm:*.
+func rawMetricFallback(metricName, engineType string, metricDef Metric) (string, bool) {
+	if engineType != EngineNameVLLM {
+		return "", false
+	}
+	if metricName != NumRequestsRunning && metricName != NumRequestsWaiting {
+		return "", false
+	}
+	fallback, ok := metricDef.EngineMetricsNameMapping[EngineNameVLLMOmni]
+	return fallback, ok && fallback != ""
+}
+
+// resolveRawMetricName picks the raw family name present in allMetrics for
+// metricName/engineType, preferring the primary mapping and falling back to
+// rawMetricFallback only when the primary family has no samples in the scrape.
+func resolveRawMetricName(allMetrics map[string]*dto.MetricFamily, metricName, engineType, primaryRawName string, metricDef Metric) string {
+	if family, exists := allMetrics[primaryRawName]; exists && len(family.Metric) > 0 {
+		return primaryRawName
+	}
+	if fallback, ok := rawMetricFallback(metricName, engineType, metricDef); ok {
+		if family, exists := allMetrics[fallback]; exists && len(family.Metric) > 0 {
+			return fallback
+		}
+	}
+	return primaryRawName
+}
+
 // rawFamiliesToParse returns the engine's raw metric families that FetchAllTypedMetrics
 // reads for metricNames, so a scrape parses only those.
 func rawFamiliesToParse(metricNames []string, engineType string) map[string]struct{} {
@@ -397,6 +434,9 @@ func rawFamiliesToParse(metricNames []string, engineType string) map[string]stru
 		}
 		if rawMetricName, exists := metricDef.EngineMetricsNameMapping[engineType]; exists {
 			families[rawMetricName] = struct{}{}
+		}
+		if fallback, ok := rawMetricFallback(metricName, engineType, metricDef); ok {
+			families[fallback] = struct{}{}
 		}
 	}
 	return families

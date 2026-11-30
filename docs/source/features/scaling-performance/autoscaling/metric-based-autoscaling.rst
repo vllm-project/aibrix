@@ -29,6 +29,8 @@ Metrics
 
 AiBrix supports all the vllm metrics. Please refer to https://docs.vllm.ai/en/stable/design/metrics.html
 
+For vLLM-Omni deployments (``v0.28.0+``), AIBrix also maps ``num_requests_running`` and ``num_requests_waiting`` to ``vllm_omni:num_requests_running`` and ``vllm_omni:num_requests_waiting`` when ``model.aibrix.ai/engine: vllm-omni`` is set, and falls back to those gauges automatically for unlabeled pure-diffusion pods when ``vllm:*`` metrics are absent. See :ref:`omni-video-autoscaling` for recommended configuration and caveats for async video workloads.
+
 How to deploy autoscaling policy
 --------------------------------
 

@@ -1190,3 +1190,176 @@ sglang:token_usage{model_name="m",dp_rank="1"} 0.1
 		}
 	}
 }
+
+func TestEngineMetricsFetcher_VLLMOmniMappingAndFallback(t *testing.T) {
+	pureDiffusion := `# HELP vllm_omni:num_requests_running Number of requests currently running across all pipeline stages.
+# TYPE vllm_omni:num_requests_running gauge
+vllm_omni:num_requests_running{model_name="wan21-vace-13b"} 1
+# HELP vllm_omni:num_requests_waiting Number of requests waiting to be scheduled.
+# TYPE vllm_omni:num_requests_waiting gauge
+vllm_omni:num_requests_waiting{model_name="wan21-vace-13b"} 4
+# HELP python_gc_objects_collected_total Objects collected during gc
+# TYPE python_gc_objects_collected_total counter
+python_gc_objects_collected_total{generation="0"} 12
+`
+	mixedARAndDiffusion := `# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{model_name="qwen2-5-omni-7b",replica="0",stage="0"} 2
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{model_name="qwen2-5-omni-7b",replica="0",stage="0"} 5
+# TYPE vllm_omni:num_requests_running gauge
+vllm_omni:num_requests_running{model_name="qwen2-5-omni-7b"} 3
+# TYPE vllm_omni:num_requests_waiting gauge
+vllm_omni:num_requests_waiting{model_name="qwen2-5-omni-7b"} 7
+`
+	headerOnlyVLLM := `# TYPE vllm:num_requests_running gauge
+# TYPE vllm_omni:num_requests_running gauge
+vllm_omni:num_requests_running{model_name="wan21-vace-13b"} 2
+`
+	noRequestGauges := `# TYPE python_gc_objects_collected_total counter
+python_gc_objects_collected_total{generation="0"} 12
+`
+
+	fetcher := NewEngineMetricsFetcherWithConfig(EngineMetricsFetcherConfig{
+		Timeout:    time.Second,
+		MaxRetries: 0,
+	})
+	ctx := context.Background()
+
+	t.Run("pure diffusion vllm-omni payload", func(t *testing.T) {
+		server := setupMockServer(pureDiffusion, http.StatusOK, 0)
+		defer server.Close()
+		endpoint := strings.TrimPrefix(server.URL, "http://")
+
+		for _, engine := range []string{EngineNameVLLMOmni, EngineNameVLLM} {
+			running, err := fetcher.FetchTypedMetric(ctx, endpoint, engine, "omni-pod", NumRequestsRunning)
+			require.NoError(t, err, "engine=%s", engine)
+			assert.Equal(t, 1.0, running.GetSimpleValue(), "engine=%s", engine)
+
+			waiting, err := fetcher.FetchTypedMetric(ctx, endpoint, engine, "omni-pod", NumRequestsWaiting)
+			require.NoError(t, err, "engine=%s", engine)
+			assert.Equal(t, 4.0, waiting.GetSimpleValue(), "engine=%s", engine)
+		}
+
+		_, err := fetcher.FetchTypedMetric(ctx, endpoint, EngineNameSGLang, "omni-pod", NumRequestsRunning)
+		require.Error(t, err, "sglang must not fall back to vllm_omni gauges")
+	})
+
+	t.Run("mixed AR and diffusion prefers primary mapping", func(t *testing.T) {
+		server := setupMockServer(mixedARAndDiffusion, http.StatusOK, 0)
+		defer server.Close()
+		endpoint := strings.TrimPrefix(server.URL, "http://")
+
+		vllmRunning, err := fetcher.FetchTypedMetric(ctx, endpoint, EngineNameVLLM, "omni-pod", NumRequestsRunning)
+		require.NoError(t, err)
+		assert.Equal(t, 2.0, vllmRunning.GetSimpleValue())
+
+		vllmWaiting, err := fetcher.FetchTypedMetric(ctx, endpoint, EngineNameVLLM, "omni-pod", NumRequestsWaiting)
+		require.NoError(t, err)
+		assert.Equal(t, 5.0, vllmWaiting.GetSimpleValue())
+
+		omniRunning, err := fetcher.FetchTypedMetric(ctx, endpoint, EngineNameVLLMOmni, "omni-pod", NumRequestsRunning)
+		require.NoError(t, err)
+		assert.Equal(t, 3.0, omniRunning.GetSimpleValue())
+
+		omniWaiting, err := fetcher.FetchTypedMetric(ctx, endpoint, EngineNameVLLMOmni, "omni-pod", NumRequestsWaiting)
+		require.NoError(t, err)
+		assert.Equal(t, 7.0, omniWaiting.GetSimpleValue())
+	})
+
+	t.Run("header-only vllm family falls back to vllm_omni", func(t *testing.T) {
+		server := setupMockServer(headerOnlyVLLM, http.StatusOK, 0)
+		defer server.Close()
+		endpoint := strings.TrimPrefix(server.URL, "http://")
+
+		running, err := fetcher.FetchTypedMetric(ctx, endpoint, EngineNameVLLM, "omni-pod", NumRequestsRunning)
+		require.NoError(t, err)
+		assert.Equal(t, 2.0, running.GetSimpleValue())
+	})
+
+	t.Run("missing both vllm and vllm_omni returns error", func(t *testing.T) {
+		server := setupMockServer(noRequestGauges, http.StatusOK, 0)
+		defer server.Close()
+		endpoint := strings.TrimPrefix(server.URL, "http://")
+
+		_, err := fetcher.FetchTypedMetric(ctx, endpoint, EngineNameVLLM, "omni-pod", NumRequestsRunning)
+		require.Error(t, err)
+	})
+}
+
+func TestEngineMetricsFetcher_FetchAllTypedMetrics_VLLMOmni(t *testing.T) {
+	// Include a malformed unread family so filtered parsing is verified to keep
+	// vllm_omni:* families when requested directly or via vllm fallback.
+	pureDiffusion := `# TYPE vllm_omni:num_requests_running gauge
+vllm_omni:num_requests_running{model_name="wan21-vace-13b"} 1
+# TYPE vllm_omni:num_requests_waiting gauge
+vllm_omni:num_requests_waiting{model_name="wan21-vace-13b"} 4
+# TYPE unrelated gauge
+unrelated not-a-number
+`
+	_, err := ParseMetricsFromReader(strings.NewReader(pureDiffusion))
+	require.Error(t, err, "unread malformed family must fail unfiltered full parse")
+
+	mixedARAndDiffusion := `# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{model_name="qwen2-5-omni-7b",replica="0",stage="0"} 2
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{model_name="qwen2-5-omni-7b",replica="0",stage="0"} 5
+# TYPE vllm_omni:num_requests_running gauge
+vllm_omni:num_requests_running{model_name="qwen2-5-omni-7b"} 3
+# TYPE vllm_omni:num_requests_waiting gauge
+vllm_omni:num_requests_waiting{model_name="qwen2-5-omni-7b"} 7
+`
+
+	fetcher := NewEngineMetricsFetcherWithConfig(EngineMetricsFetcherConfig{
+		Timeout:    time.Second,
+		MaxRetries: 0,
+	})
+	ctx := context.Background()
+
+	t.Run("pure diffusion explicit vllm-omni and nil metric list", func(t *testing.T) {
+		server := setupMockServer(pureDiffusion, http.StatusOK, 0)
+		defer server.Close()
+		endpoint := strings.TrimPrefix(server.URL, "http://")
+
+		for _, requested := range [][]string{
+			{NumRequestsRunning, NumRequestsWaiting},
+			nil,
+		} {
+			res, err := fetcher.FetchAllTypedMetrics(ctx, endpoint, EngineNameVLLMOmni, "omni-pod", requested)
+			require.NoError(t, err)
+			require.Empty(t, res.Errors)
+			require.Contains(t, res.ModelMetrics, "wan21-vace-13b/"+NumRequestsRunning)
+			require.Contains(t, res.ModelMetrics, "wan21-vace-13b/"+NumRequestsWaiting)
+			assert.Equal(t, 1.0, res.ModelMetrics["wan21-vace-13b/"+NumRequestsRunning].GetSimpleValue())
+			assert.Equal(t, 4.0, res.ModelMetrics["wan21-vace-13b/"+NumRequestsWaiting].GetSimpleValue())
+		}
+
+		resFallback, err := fetcher.FetchAllTypedMetrics(
+			ctx, endpoint, EngineNameVLLM, "omni-pod", []string{NumRequestsRunning, NumRequestsWaiting})
+		require.NoError(t, err)
+		require.Empty(t, resFallback.Errors)
+		require.Contains(t, resFallback.ModelMetrics, "wan21-vace-13b/"+NumRequestsRunning)
+		require.Contains(t, resFallback.ModelMetrics, "wan21-vace-13b/"+NumRequestsWaiting)
+		assert.Equal(t, 1.0, resFallback.ModelMetrics["wan21-vace-13b/"+NumRequestsRunning].GetSimpleValue())
+		assert.Equal(t, 4.0, resFallback.ModelMetrics["wan21-vace-13b/"+NumRequestsWaiting].GetSimpleValue())
+	})
+
+	t.Run("mixed AR and diffusion keeps primary mapping per engineType", func(t *testing.T) {
+		server := setupMockServer(mixedARAndDiffusion, http.StatusOK, 0)
+		defer server.Close()
+		endpoint := strings.TrimPrefix(server.URL, "http://")
+
+		vllmRes, err := fetcher.FetchAllTypedMetrics(
+			ctx, endpoint, EngineNameVLLM, "omni-pod", []string{NumRequestsRunning, NumRequestsWaiting})
+		require.NoError(t, err)
+		require.Empty(t, vllmRes.Errors)
+		assert.Equal(t, 2.0, vllmRes.ModelMetrics["qwen2-5-omni-7b/"+NumRequestsRunning].GetSimpleValue())
+		assert.Equal(t, 5.0, vllmRes.ModelMetrics["qwen2-5-omni-7b/"+NumRequestsWaiting].GetSimpleValue())
+
+		omniRes, err := fetcher.FetchAllTypedMetrics(
+			ctx, endpoint, EngineNameVLLMOmni, "omni-pod", []string{NumRequestsRunning, NumRequestsWaiting})
+		require.NoError(t, err)
+		require.Empty(t, omniRes.Errors)
+		assert.Equal(t, 3.0, omniRes.ModelMetrics["qwen2-5-omni-7b/"+NumRequestsRunning].GetSimpleValue())
+		assert.Equal(t, 7.0, omniRes.ModelMetrics["qwen2-5-omni-7b/"+NumRequestsWaiting].GetSimpleValue())
+	})
+}
