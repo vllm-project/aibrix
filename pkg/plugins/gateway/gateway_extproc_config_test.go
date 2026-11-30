@@ -25,6 +25,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"sigs.k8s.io/yaml"
 )
 
@@ -34,7 +35,10 @@ import (
 // allow_mode_override, so a per-request ModeOverride is ignored. These tests read
 // the deployed manifest, so the code and the configuration it depends on cannot
 // drift apart silently.
-const gatewayPluginManifestPath = "../../../config/gateway/gateway-plugin/gateway-plugin.yaml"
+const (
+	gatewayPluginManifestPath = "../../../config/gateway/gateway-plugin/gateway-plugin.yaml"
+	gatewayManifestPath       = "../../../config/gateway/gateway.yaml"
+)
 
 // kustomizeNamePrefix is applied by config/default to resource names and references.
 const kustomizeNamePrefix = "aibrix-"
@@ -50,11 +54,13 @@ type manifestRouteMatch struct {
 
 type manifestHTTPRoute struct {
 	Metadata struct {
-		Name string `json:"name"`
+		Name        string            `json:"name"`
+		Annotations map[string]string `json:"annotations"`
 	} `json:"metadata"`
 	Spec struct {
 		Rules []struct {
-			Matches []manifestRouteMatch `json:"matches"`
+			Matches     []manifestRouteMatch `json:"matches"`
+			BackendRefs []map[string]any     `json:"backendRefs"`
 		} `json:"rules"`
 	} `json:"spec"`
 }
@@ -89,19 +95,27 @@ type gatewayPluginManifest struct {
 	docs []map[string]interface{}
 }
 
-func loadGatewayPluginManifest(t *testing.T) gatewayPluginManifest {
+func gatewayManifestDocuments(t *testing.T, path string) []string {
 	t.Helper()
-	raw, err := os.ReadFile(gatewayPluginManifestPath)
+	raw, err := os.ReadFile(path)
 	require.NoError(t, err)
 
+	var docs []string
+	for _, doc := range regexp.MustCompile(`(?m)^---\s*$`).Split(string(raw), -1) {
+		if strings.TrimSpace(doc) != "" {
+			docs = append(docs, doc)
+		}
+	}
+	return docs
+}
+
+func loadGatewayPluginManifest(t *testing.T) gatewayPluginManifest {
+	t.Helper()
 	parsed := gatewayPluginManifest{
 		routes:   map[string]manifestHTTPRoute{},
 		policies: map[string]manifestExtensionPolicy{},
 	}
-	for _, doc := range regexp.MustCompile(`(?m)^---\s*$`).Split(string(raw), -1) {
-		if strings.TrimSpace(doc) == "" {
-			continue
-		}
+	for _, doc := range gatewayManifestDocuments(t, gatewayPluginManifestPath) {
 		var kind struct {
 			Kind string `json:"kind"`
 		}
@@ -320,6 +334,50 @@ func TestGatewayPluginManifest_SharedRouteServesChatCompletionsBatch(t *testing.
 		}
 	}
 	assert.True(t, covered, "no PathPrefix match on the reserved router covers %s", PathChatCompletionsBatch)
+}
+
+// Check the source manifests as well as the generated xDS golden. A change to
+// these manifests must preserve the readiness response even if the golden was
+// left untouched.
+func TestGatewayPluginManifest_ModelRouteReadinessFallback(t *testing.T) {
+	manifest := loadGatewayPluginManifest(t)
+	fallback, ok := manifest.routes["reserved-router"]
+	require.True(t, ok)
+	require.Len(t, fallback.Spec.Rules, 1)
+	assert.Empty(t, fallback.Spec.Rules[0].BackendRefs, "fallback should produce a local reply")
+	assert.Equal(t, "true", fallback.Metadata.Annotations["gateway.envoyproxy.io/aibrix-model-route"])
+
+	const listenerName = "$(AIBRIX_GATEWAY_NAMESPACE)/$(AIBRIX_GATEWAY_NAME)/http"
+	const mapperPath = "/default_filter_chain/filters/0/typed_config/local_reply_config/mappers/-"
+	var mappers []gjson.Result
+	for _, doc := range gatewayManifestDocuments(t, gatewayManifestPath) {
+		data, err := yaml.YAMLToJSON([]byte(doc))
+		require.NoError(t, err)
+		resource := gjson.ParseBytes(data)
+		if resource.Get("kind").String() != "EnvoyPatchPolicy" {
+			continue
+		}
+		for _, patch := range resource.Get("spec.jsonPatches").Array() {
+			if patch.Get("name").String() != listenerName || patch.Get("operation.path").String() != mapperPath {
+				continue
+			}
+			assert.Equal(t, "type.googleapis.com/envoy.config.listener.v3.Listener", patch.Get("type").String())
+			assert.Equal(t, "add", patch.Get("operation.op").String())
+			mappers = append(mappers, patch.Get("operation.value"))
+		}
+	}
+	require.Len(t, mappers, 1, "the gateway HTTP listener must have one readiness mapper")
+	mapper := mappers[0]
+	assert.Equal(t, "503", mapper.Get("status_code").Raw)
+	assert.Equal(t, "true", mapper.Get(`headers_to_add.#(header.key=="x-error-routing").header.value`).String())
+	assert.Equal(t, "service_unavailable", mapper.Get("body_format_override.json_format.error.code").String())
+
+	// Constraining the full predicate also guards the scope of the rewrite.
+	const expression = "response.code_details == 'direct_response' && response.code in [500, 503] && " +
+		"xds.route_metadata.filter_metadata['envoy-gateway']['resources'][0]['annotations']['aibrix-model-route'] == 'true'"
+	filter := mapper.Get("filter.extension_filter")
+	assert.Equal(t, "envoy.access_loggers.extension_filters.cel", filter.Get("name").String())
+	assert.Equal(t, expression, strings.Join(strings.Fields(filter.Get("typed_config.expression").String()), " "))
 }
 
 // TestGatewayPluginManifest_NoUnsupportedModeOverrideField guards against the
