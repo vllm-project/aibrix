@@ -2082,3 +2082,42 @@ func TestRegisterVideoJobFromCreateResponse_RewriteFailureDropsRecordAndCompensa
 	mu.Unlock()
 	assert.Equal(t, float64(1), getCount("wan2.1", videoCompensatingDeleteResultSuccess))
 }
+
+func TestRegisterVideoJobFromCreateResponse_WarnsOnceForSharedScope(t *testing.T) {
+	for _, tt := range []struct {
+		name                string
+		disableRateLimiting bool
+		user                string
+		wantWarning         string
+	}{
+		{name: "user header scopes the job", user: "alice"},
+		{name: "no user header", wantWarning: "because the request had no user header"},
+		{name: "rate limiting disabled", disableRateLimiting: true, wantWarning: "because rate limiting is disabled (AIBRIX_DISABLE_RATE_LIMITING)"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s, _, _ := newTestVideoJobServer(t)
+			s.disableRateLimiting = tt.disableRateLimiting
+			logs := captureKlogOutput(t)
+			ctx := context.Background()
+			create := func(i int) string {
+				routerCtx := types.NewRoutingContext(ctx, "", "wan2.1", "", fmt.Sprintf("req-shared-%d", i), tt.user)
+				routerCtx.SetTargetPod(readyPod("pod-a", "ns-a", "10.0.0.5"))
+				_, complete, handled := s.registerVideoJobFromCreateResponse(ctx, routerCtx.RequestID, routerCtx,
+					[]byte(fmt.Sprintf(`{"id":"video_gen_%d","status":"queued"}`, i)))
+				require.True(t, complete)
+				require.True(t, handled)
+				return logs()
+			}
+
+			first := create(0)
+			if tt.wantWarning == "" {
+				assert.NotContains(t, first, "registered in the shared scope")
+				return
+			}
+			assert.Contains(t, first, tt.wantWarning)
+			second := create(1)
+			assert.Equal(t, strings.Count(first, "registered in the shared scope"), strings.Count(second, "registered in the shared scope"),
+				"the warning is logged once per process")
+		})
+	}
+}

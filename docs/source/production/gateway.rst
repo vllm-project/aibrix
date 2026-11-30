@@ -450,7 +450,11 @@ The setting does not disable the per-replica ``requestsInflight`` guard or disco
 Keep Redis configured when session affinity, asynchronous jobs, state synchronization, or other
 gateway features require it. Because disabled mode leaves routing user identity empty,
 asynchronous video jobs use the shared ownership scope. The unauthenticated ``user`` header
-does not isolate one caller's video jobs from another caller's jobs in this mode.
+does not isolate one caller's video jobs from another caller's jobs in this mode. The gateway
+logs a warning at startup when rate limiting is disabled, and again the first time it registers
+a video job in the shared scope. Even with rate limiting enabled, the ``user`` header is
+client-supplied and is not an authenticated identity; see
+:doc:`../features/gateway-routing/omni-video`.
 
 Configuring Buffer Limits, Connections, and QPS
 ------------------------------------------------
