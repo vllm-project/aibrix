@@ -469,21 +469,24 @@ func sortPodsByActive(pods []*v1.Pod) {
 
 // outdated notReady -> outdated ready -> current notReady -> current ready
 func sortPodsByTemplateHash(pods []*v1.Pod, targetHash string) {
-	sort.Slice(pods, func(i, j int) bool {
-		if pods[i].Labels[constants.RoleTemplateHashLabelKey] != pods[j].Labels[constants.RoleTemplateHashLabelKey] {
-			if pods[i].Labels[constants.RoleTemplateHashLabelKey] == targetHash {
-				return false
-			}
-			if pods[j].Labels[constants.RoleTemplateHashLabelKey] == targetHash {
-				return true
-			}
+sort.Slice(pods, func(i, j int) bool {
+		// Compare each property only when it differs between the two pods
+		// to preserve a strict weak ordering required by sort.Slice.
+		iCurrent := pods[i].Labels[constants.RoleTemplateHashLabelKey] == targetHash
+		jCurrent := pods[j].Labels[constants.RoleTemplateHashLabelKey] == targetHash
+		if iCurrent != jCurrent {
+			return !iCurrent // outdated pods first
 		}
-		if !podutil.IsPodReady(pods[i]) {
-			return true
-		} else if !podutil.IsPodReady(pods[j]) {
+		if podutil.IsPodReady(pods[i]) != podutil.IsPodReady(pods[j]) {
+			return !podutil.IsPodReady(pods[i]) // not-ready pods first
+		}
+		if pods[i].CreationTimestamp.Before(&pods[j].CreationTimestamp) {
 			return false
 		}
-		return !pods[i].CreationTimestamp.Before(&pods[j].CreationTimestamp)
+		if pods[j].CreationTimestamp.Before(&pods[i].CreationTimestamp) {
+			return true
+		}
+		return pods[i].Name < pods[j].Name
 	})
 }
 
