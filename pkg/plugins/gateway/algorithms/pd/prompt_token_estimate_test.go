@@ -230,6 +230,29 @@ func TestEstimatePromptTokens_ResponsesInputFile(t *testing.T) {
 	}
 }
 
+func TestEstimatePromptTokens_ResponsesInputFileWithoutPayload(t *testing.T) {
+	cfg := promptTokenEstimateConfig{fileTokens: 300}
+	bodies := [][]byte{
+		[]byte(`{"model":"m","input":[{"type":"input_file","file_id":"file-123"}]}`),
+		[]byte(`{"model":"m","input":[{"role":"user","content":[{"type":"input_file","file_id":"file-123"}]}]}`),
+	}
+	for _, body := range bodies {
+		assert.Equal(t, len(body)/bytesPerTokenEstimate+cfg.fileTokens, estimatePromptTokensWithConfig(body, cfg),
+			"a typed input_file must still add the file surcharge when it has only a file id")
+	}
+}
+
+func TestEstimatePromptTokens_ResponsesInputFileSubtractsBothPayloadFields(t *testing.T) {
+	cfg := promptTokenEstimateConfig{fileTokens: 300}
+	fileData := "data:application/pdf;base64,AAAA"
+	fileURL := "https://example.com/decoy.pdf"
+	body := []byte(`{"model":"m","input":[{"type":"input_file","file_data":"` + fileData + `","file_url":"` + fileURL + `"}]}`)
+
+	mediaBytes := len(fileData) + 2 + len(fileURL) + 2
+	want := (len(body)-mediaBytes)/bytesPerTokenEstimate + cfg.fileTokens
+	assert.Equal(t, want, estimatePromptTokensWithConfig(body, cfg))
+}
+
 func TestEstimatePromptTokens_ResponsesMultipleFiles(t *testing.T) {
 	cfg := promptTokenEstimateConfig{fileTokens: 300}
 	first := "data:application/pdf;base64,AAAA"

@@ -95,6 +95,19 @@ func estimatePromptTokensWithConfig(reqBody []byte, cfg promptTokenEstimateConfi
 
 	mediaBytes, mediaTokens := 0, 0
 	addPart := func(part gjson.Result) {
+		if part.Get("type").String() == "input_file" {
+			// A typed file part costs tokens even when it references an uploaded
+			// file by id and has no inline payload. Subtract every payload field
+			// present, but apply the file surcharge only once.
+			for _, key := range []string{"file_data", "file_url"} {
+				field := part.Get(key)
+				if field.Exists() && field.Type == gjson.String && len(field.Raw) > 2 {
+					mediaBytes += len(field.Raw)
+				}
+			}
+			mediaTokens += max(cfg.fileTokens, 0)
+			return
+		}
 		field, tokens := mediaPayload(part, cfg)
 		if !field.Exists() || field.Type != gjson.String || len(field.Raw) <= 2 {
 			return
@@ -137,7 +150,7 @@ func estimatePromptTokensWithConfig(reqBody []byte, cfg promptTokenEstimateConfi
 		})
 	}
 
-	if mediaBytes == 0 {
+	if mediaBytes == 0 && mediaTokens == 0 {
 		return len(reqBody) / bytesPerTokenEstimate
 	}
 	textBytes := len(reqBody) - mediaBytes
@@ -171,12 +184,6 @@ func mediaPayload(part gjson.Result, cfg promptTokenEstimateConfig) (gjson.Resul
 		return getMediaField(part, "image_url"), max(cfg.imageTokens, 0)
 	case "input_image":
 		return getMediaField(part, "image_url"), max(cfg.imageTokens, 0)
-	case "input_file":
-		field := part.Get("file_data")
-		if !field.Exists() || field.Type != gjson.String || len(field.Raw) <= 2 {
-			field = part.Get("file_url")
-		}
-		return field, max(cfg.fileTokens, 0)
 	case "audio_url":
 		return getMediaField(part, "audio_url"), max(cfg.audioTokens, 0)
 	case "input_audio":
