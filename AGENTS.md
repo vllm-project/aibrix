@@ -37,6 +37,33 @@ AIBrix is a Kubernetes-native platform for scalable GenAI inference infrastructu
 - Acceptance covers the problem and direction, not approval of a patch. Return
   to the issue for agreement before materially expanding the accepted scope.
 
+## Verification
+
+Follow the [PR verification policy](.github/PULL_REQUEST_TEMPLATE.md#verification)
+for AI-assisted and other contributions. External contributors must exercise
+changes to executable code or deployable configuration on a live Kubernetes
+cluster before marking a PR ready for review. A reviewing maintainer can record
+the author-run waiver described in the template. Changes to CRDs, upgrade
+behavior, scheduling, routing, autoscaling, or inference-engine integration
+always require live-cluster evidence for the changed scenario.
+
+Start with the lowest level that exercises the change and run each level
+needed for the affected behavior. Use the [test guide](test/README.md) for setup
+and scoped commands.
+
+- T0 — Check documentation and run `git diff --check`. Use `make verify` for
+  Go code generation or CRD synchronization changes.
+- T1 — Run focused unit tests. Use the affected Go package or Python suite.
+- T2 — Use `make test-integration` or the affected envtest suite for component
+  interactions.
+- T3 — Use the relevant `make test-e2e` suite or a reproducible scenario
+  against a running cluster with the changed code or manifests deployed.
+
+Keep all applicable verification gates. Unit tests, envtest, and manifest
+rendering cannot satisfy T3. Report the tested commit, cluster, steps, and
+observed results in the PR. If a required cluster or backend is unavailable,
+report `pending_external` and keep the PR in draft.
+
 ## Reviews and automation
 
 These rules apply to any agent that comments on, pushes to, or reviews an

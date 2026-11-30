@@ -8,6 +8,36 @@ Resolves: #[Insert issue number(s)]
 - [ ] I have read every change in this PR and can explain it.
 - [ ] No agent will reply to reviews or push to this PR unless I have read and approved each reply and push.
 
+## Verification
+
+External contributors must test changes to executable code or deployable
+configuration on a running Kubernetes cluster before marking the PR ready for
+review. This applies equally to AI-assisted changes. Deploy the changed code
+or manifests from the PR head and exercise the affected behavior.
+
+Local Kind or Minikube and dedicated Kubernetes test clusters qualify. Use the
+engine, GPU, scheduler, or storage backend the scenario depends on. Follow the
+[live-cluster test guide](https://github.com/vllm-project/aibrix/blob/main/test/README.md#end-to-end-tests)
+for setup and test commands.
+
+A reviewing maintainer may waive the author-run requirement for a listed
+maintainer or an open-source AIBrix user whose prior deployment a maintainer
+has verified. The reviewing maintainer records the waiver in the PR. Changes
+to CRDs, upgrade behavior, scheduling, routing, autoscaling, or inference-engine
+integration require scenario-specific cluster evidence regardless of author.
+Pure documentation changes use documentation checks.
+
+Keep the PR in draft while required cluster verification is pending or failing.
+Reviewers must confirm any required cluster evidence before approving the PR
+for merge.
+
+- Cluster verification status (`passed`, `failed`, `pending_external`, or `not_required`)
+- Tested commit SHA and image tag or digest, when applicable
+- Cluster type, Kubernetes version, and relevant backend or hardware
+- Scenario, commands or steps, expected and observed results, and CI run or sanitized output
+- Reason if verification is pending or its status is `not_required`
+- Other checks and results
+
 **Important: Before submitting, please complete the description above and review the checklist below.**
 
 ---
