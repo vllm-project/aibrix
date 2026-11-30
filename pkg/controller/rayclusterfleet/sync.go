@@ -18,6 +18,7 @@ package rayclusterfleet
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"sort"
@@ -30,6 +31,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -165,7 +167,8 @@ func (r *RayClusterFleetReconciler) getNewReplicaSet(ctx context.Context, d *orc
 		}
 
 		// Should use the revision in existingNewRS's annotation, since it set by before
-		needsUpdate := util.SetDeploymentRevision(d, rsCopy.Annotations[util.RevisionAnnotation])
+		revisionChanged := util.SetDeploymentRevision(d, rsCopy.Annotations[util.RevisionAnnotation])
+		statusChanged := false
 		// If no other Progressing condition has been recorded and we need to estimate the progress
 		// of this deployment then it is likely that old users started caring about progress. In that
 		// case we need to take into account the first time we noticed their new replica set.
@@ -174,14 +177,11 @@ func (r *RayClusterFleetReconciler) getNewReplicaSet(ctx context.Context, d *orc
 			msg := fmt.Sprintf("Found new replica set %q", rsCopy.Name)
 			condition := util.NewDeploymentCondition(orchestrationv1alpha1.RayClusterFleetProgressing, v1.ConditionTrue, util.FoundNewRSReason, msg)
 			util.SetDeploymentCondition(&d.Status, *condition)
-			needsUpdate = true
+			statusChanged = true
 		}
 
-		if needsUpdate {
-			var err error
-			if err = r.Status().Update(ctx, d); err != nil {
-				return nil, err
-			}
+		if err := r.updateRevisionAndStatus(ctx, d, revisionChanged, statusChanged); err != nil {
+			return nil, err
 		}
 		return rsCopy, nil
 	}
@@ -292,17 +292,47 @@ func (r *RayClusterFleetReconciler) getNewReplicaSet(ctx context.Context, d *orc
 		r.Recorder.Eventf(d, v1.EventTypeNormal, "ScalingReplicaSet", "Scaled up replica set %s to %d", createdRS.Name, newReplicasCount)
 	}
 
-	needsUpdate := util.SetDeploymentRevision(d, newRevision)
+	revisionChanged := util.SetDeploymentRevision(d, newRevision)
+	statusChanged := false
 	if !alreadyExists && util.HasProgressDeadline(d) {
 		msg := fmt.Sprintf("Created new replica set %q", createdRS.Name)
 		condition := util.NewDeploymentCondition(orchestrationv1alpha1.RayClusterFleetProgressing, v1.ConditionTrue, util.NewReplicaSetReason, msg)
 		util.SetDeploymentCondition(&d.Status, *condition)
-		needsUpdate = true
+		statusChanged = true
 	}
-	if needsUpdate {
-		err = r.Status().Update(ctx, d)
+	if revisionChanged || statusChanged {
+		err = r.updateRevisionAndStatus(ctx, d, revisionChanged, statusChanged)
 	}
 	return createdRS, err
+}
+
+// updateRevisionAndStatus saves the revision annotation set by
+// SetDeploymentRevision, then the status. Unlike a Deployment's status update,
+// a CRD's status subresource keeps only .status, so the annotation is saved
+// with a merge patch of that one annotation. A full update would also write
+// back the spec as the controller decoded it, dropping explicit zero values
+// such as minReadySeconds: 0 and bumping the generation. The patch returns the
+// stored status, so the in-memory status is restored before it is written.
+func (r *RayClusterFleetReconciler) updateRevisionAndStatus(ctx context.Context, d *orchestrationv1alpha1.RayClusterFleet, revisionChanged, statusChanged bool) error {
+	if revisionChanged {
+		patch, err := json.Marshal(map[string]any{
+			"metadata": map[string]any{
+				"annotations": map[string]string{util.RevisionAnnotation: d.Annotations[util.RevisionAnnotation]},
+			},
+		})
+		if err != nil {
+			return err
+		}
+		status := d.Status.DeepCopy()
+		if err := r.Patch(ctx, d, client.RawPatch(types.MergePatchType, patch)); err != nil {
+			return err
+		}
+		d.Status = *status
+	}
+	if revisionChanged || statusChanged {
+		return r.Status().Update(ctx, d)
+	}
+	return nil
 }
 
 // scale scales proportionally in order to mitigate risk. Otherwise, scaling up can increase the size
