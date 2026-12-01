@@ -481,15 +481,8 @@ func TestSyncRunningRequestsGloballyExportsGaugeRemoteReader(t *testing.T) {
 }
 
 func TestEmitMetricToPrometheus_HistogramAlsoEmitsQuantiles(t *testing.T) {
-	registry := prometheus.NewRegistry()
-	originalRegisterer := prometheus.DefaultRegisterer
-	originalGatherer := prometheus.DefaultGatherer
-	prometheus.DefaultRegisterer = registry
-	prometheus.DefaultGatherer = registry
-	t.Cleanup(func() {
-		prometheus.DefaultRegisterer = originalRegisterer
-		prometheus.DefaultGatherer = originalGatherer
-	})
+	registry, restore := metrics.SwapDefaultRegistryForTest()
+	t.Cleanup(restore)
 
 	var gaugeMetricNames []string
 	originalGaugeFn := metrics.SetGaugeMetricFnForTest
