@@ -22,27 +22,6 @@ If your cluster needs a named GPU RuntimeClass, set `runtimeClassName` in each
 Deployment or StormService role's Pod template to the runtime class provided by
 your cluster, such as `nvidia` on K3s.
 
-Use the following commands to install AIBrix `v0.8.0` on a fresh cluster. The
-dependency bundle installs Envoy Gateway and the Gateway API CRDs. Wait for the
-AIBrix controller and Gateway plugins to become available before using PD.
-
-```bash
-release=https://github.com/vllm-project/aibrix/releases/download/v0.8.0
-kubectl apply --server-side -f "$release/aibrix-dependency-v0.8.0.yaml"
-kubectl apply --server-side -f "$release/aibrix-core-crds-v0.8.0.yaml"
-kubectl apply -f "$release/aibrix-core-v0.8.0.yaml"
-kubectl -n aibrix-system rollout status deployment/aibrix-controller-manager
-kubectl -n aibrix-system rollout status deployment/aibrix-gateway-plugins
-```
-
-On a test cluster without a load balancer, use a ClusterIP for the sample
-Gateway and access it through port-forwarding.
-
-```bash
-kubectl -n aibrix-system patch envoyproxy aibrix-custom-proxy-config --type=merge \
-  -p '{"spec":{"provider":{"kubernetes":{"envoyService":{"type":"ClusterIP"}}}}}'
-```
-
 Install Prometheus and the `ServiceMonitor` CRD if your cluster does not already
 have them.
 
@@ -56,20 +35,28 @@ helm upgrade --install prometheus prometheus-community/kube-prometheus-stack \
 The sample monitor uses `release: prometheus`. If you use another Helm release
 or a custom Prometheus instance, set that label to match its
 `serviceMonitorSelector` and ensure its `serviceMonitorNamespaceSelector`
-includes the sample namespace.
+includes the namespace that contains the `ServiceMonitor`.
 
-## Run the monitoring example
+Apply the monitor in the same namespace as the sample's metrics Services. If
+you place it in a different namespace, set `spec.namespaceSelector.matchNames`
+on the `ServiceMonitor` to include the sample namespace.
 
-Run the commands in Bash from the repository root. Each Deployment uses one
-GPU. On a one-GPU cluster, start with `engines=(vllm)` and switch to SGLang
-after collecting the vLLM results.
+Run these commands in Bash from the repository root for either example.
 
 ```bash
 ns=model-serving-signals
 sample=samples/observability/model-serving-signals
-engines=(vllm sglang)  # Use engines=(vllm) for a one-GPU cluster.
 kubectl create namespace "$ns"
 kubectl -n "$ns" apply -f "$sample/service-monitor.yaml"
+```
+
+## Run the monitoring example
+
+Each Deployment uses one GPU. On a one-GPU cluster, start with
+`engines=(vllm)` and switch to SGLang after collecting the vLLM results.
+
+```bash
+engines=(vllm sglang)  # Use engines=(vllm) for a one-GPU cluster.
 for engine in "${engines[@]}"; do
   kubectl -n "$ns" apply -f "$sample/$engine.yaml"
 done
@@ -207,14 +194,53 @@ a Prometheus graph time range that covers both load tests.
 
 The [vLLM](pd/vllm-1p1d.yaml) and [SGLang](pd/sglang-1p1d.yaml) examples each
 use one prefill GPU and one decode GPU, with NIXL over TCP. The examples were
-validated with both GPUs on a single node. On a two-GPU cluster, scale the
-monitoring Deployments to zero before starting PD, then run one StormService
-at a time.
+validated with both GPUs on a single node.
+
+### Install AIBrix and Envoy Gateway
+
+PD uses the AIBrix controller and Gateway plugins. On a fresh cluster, install
+AIBrix `v0.8.0`. The dependency bundle includes Envoy Gateway and the Gateway
+API CRDs.
 
 ```bash
-kubectl -n "$ns" scale deployment/qwen-signals-vllm deployment/qwen-signals-sglang --replicas=0
+release=https://github.com/vllm-project/aibrix/releases/download/v0.8.0
+kubectl apply --server-side -f "$release/aibrix-dependency-v0.8.0.yaml"
+kubectl apply --server-side -f "$release/aibrix-core-crds-v0.8.0.yaml"
+kubectl apply -f "$release/aibrix-core-v0.8.0.yaml"
+kubectl -n aibrix-system rollout status deployment/aibrix-controller-manager
+kubectl -n aibrix-system rollout status deployment/aibrix-gateway-plugins
+```
+
+On a test cluster without a load balancer, use a ClusterIP for the sample
+Gateway and access it through port-forwarding.
+
+```bash
+kubectl -n aibrix-system patch envoyproxy aibrix-custom-proxy-config --type=merge \
+  -p '{"spec":{"provider":{"kubernetes":{"envoyService":{"type":"ClusterIP"}}}}}'
+```
+
+### Deploy the PD sample
+
+Run one StormService at a time. The commands below pause any running
+monitoring Deployments to free their GPUs. Keep this Bash session open to
+restore their replica counts after the test.
+
+```bash
+paused_deployments=()
+paused_replicas=()
+for deployment in qwen-signals-vllm qwen-signals-sglang; do
+  replicas=$(kubectl -n "$ns" get deployment "$deployment" --ignore-not-found \
+    -o jsonpath='{.spec.replicas}')
+  if [[ -n "$replicas" && "$replicas" != 0 ]]; then
+    paused_deployments+=("$deployment")
+    paused_replicas+=("$replicas")
+    kubectl -n "$ns" scale "deployment/$deployment" --replicas=0
+  fi
+done
+
 engine=vllm  # Set to sglang to use the SGLang example.
-kubectl -n "$ns" apply -f "$sample/pd/$engine-1p1d.yaml" -f "$sample/service-monitor.yaml"
+kubectl -n "$ns" apply -f "$sample/pd/$engine-1p1d.yaml"
+kubectl -n "$ns" wait --for=condition=Ready "stormservice/qwen-pd-$engine" --timeout=10m
 kubectl -n "$ns" get stormservice,roleset,pod -l "app=qwen-pd-$engine"
 ```
 
@@ -237,11 +263,12 @@ curl --fail-with-body http://localhost:18080/v1/chat/completions \
 ```
 
 Check the Gateway plugin logs for `selected prefill/decode pods` with two
-different pod names. The vLLM role logs include NIXL send and receive completion
-messages. SGLang uses its prefill bootstrap endpoint on port `8998` to establish
-the transfer. The vLLM sample uses the Gateway's `shfs` routing label so it passes
-vLLM's `kv_transfer_params` between roles. The engine uses `NixlConnector` for
-the actual KV transfer.
+different pod names. For detailed NIXL send and receive logs, set
+`VLLM_LOGGING_LEVEL=DEBUG` on the vLLM containers in both roles when
+troubleshooting. SGLang uses its prefill bootstrap endpoint on port `8998` to
+establish the transfer. The vLLM sample uses the Gateway's `shfs` routing label
+so it passes vLLM's `kv_transfer_params` between roles. The engine uses
+`NixlConnector` for the actual KV transfer.
 
 To test streaming, add `-N` to the curl command and `"stream": true` to the
 request body. Expect `data:` events followed by `[DONE]`.
@@ -270,22 +297,31 @@ histogram_quantile(
 )
 ```
 
-PD TTFT represents observations from the individual engine roles. With the
-pinned SGLang release, both roles report queue depth and the decode role
-reports TTFT.
+These histograms measure TTFT within each engine role. For client-visible PD
+TTFT, measure from sending the request to the Gateway until the client receives
+the first token. With the pinned SGLang release, both roles report queue depth
+and the decode role reports TTFT.
 
 Delete the current StormService and wait until its pods exit before switching
 engines or restoring the monitoring Deployments.
 
 ```bash
-kubectl -n "$ns" delete -f "$sample/pd/$engine-1p1d.yaml"
-kubectl -n "$ns" scale deployment/qwen-signals-vllm deployment/qwen-signals-sglang --replicas=1
+kubectl -n "$ns" delete -f "$sample/pd/$engine-1p1d.yaml" --cascade=foreground
+for i in "${!paused_deployments[@]}"; do
+  deployment=$(kubectl -n "$ns" get deployment "${paused_deployments[$i]}" \
+    --ignore-not-found -o name)
+  if [[ -n "$deployment" ]]; then
+    kubectl -n "$ns" scale "$deployment" --replicas="${paused_replicas[$i]}"
+  fi
+done
 ```
 
 ## Clean up the sample
 
+If you deployed a PD example, delete it using the steps above. Then remove
+the monitoring resources.
+
 ```bash
 kubectl -n "$ns" delete -f "$sample/vllm.yaml" -f "$sample/sglang.yaml" \
-  -f "$sample/service-monitor.yaml" -f "$sample/pd/vllm-1p1d.yaml" \
-  -f "$sample/pd/sglang-1p1d.yaml" --ignore-not-found
+  -f "$sample/service-monitor.yaml" --ignore-not-found
 ```
