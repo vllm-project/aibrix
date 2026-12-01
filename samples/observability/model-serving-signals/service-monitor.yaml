@@ -1,0 +1,18 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: model-serving-signals
+  labels:
+    release: prometheus
+spec:
+  selector:
+    matchLabels:
+      aibrix.ai/metrics: model-serving-signals
+  targetLabels:
+  - serving_engine
+  - serving_role
+  endpoints:
+  - port: contract
+    path: /metrics
+    interval: 5s
+    scrapeTimeout: 4s

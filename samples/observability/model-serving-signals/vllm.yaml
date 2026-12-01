@@ -1,0 +1,112 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: qwen-signals-vllm
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: qwen-signals-vllm
+  template:
+    metadata:
+      labels:
+        app: qwen-signals-vllm
+        model.aibrix.ai/name: qwen-signals-vllm
+        model.aibrix.ai/port: "8000"
+        model.aibrix.ai/engine: vllm
+    spec:
+      containers:
+      - name: vllm
+        image: vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
+        command: ["vllm", "serve"]
+        args:
+        - Qwen/Qwen2.5-0.5B-Instruct
+        - --revision=7ae557604adf67be50417f59c2c2f167def9a775
+        - --served-model-name=qwen-signals-vllm
+        - --host=0.0.0.0
+        - --port=8000
+        - --max-model-len=4096
+        - --gpu-memory-utilization=0.5
+        - --max-num-seqs=2
+        - --enforce-eager
+        ports:
+        - name: http
+          containerPort: 8000
+        startupProbe:
+          httpGet:
+            path: /health
+            port: http
+          periodSeconds: 5
+          timeoutSeconds: 5
+          failureThreshold: 120
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: http
+          timeoutSeconds: 5
+        resources:
+          requests:
+            cpu: "2"
+            memory: 6Gi
+          limits:
+            nvidia.com/gpu: "1"
+        volumeMounts:
+        - name: shm
+          mountPath: /dev/shm
+      - name: metrics-exporter
+        image: registry.k8s.io/model-serving-signals/metrics-exporter:v0.0.0@sha256:b07ed68457937dedca2da5fc48aa97d62166d211faefebe5ad40272785b737da
+        args:
+        - --profile=/catalog/profiles/vllm.yaml
+        - --engine-metrics-port=8000
+        - --scrape-timeout=3s
+        ports:
+        - name: contract
+          containerPort: 9464
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: contract
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+      volumes:
+      - name: shm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 4Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: qwen-signals-vllm
+  labels:
+    model.aibrix.ai/name: qwen-signals-vllm
+spec:
+  selector:
+    app: qwen-signals-vllm
+  ports:
+  - name: http
+    port: 8000
+    targetPort: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: qwen-signals-vllm-metrics
+  labels:
+    aibrix.ai/metrics: model-serving-signals
+    serving_engine: vllm
+    serving_role: unified
+spec:
+  selector:
+    app: qwen-signals-vllm
+  ports:
+  - name: contract
+    port: 9464
+    targetPort: contract
