@@ -253,3 +253,41 @@ func TestCachedRunningRequests(t *testing.T) {
 	assert.False(t, ok)
 	assert.Nil(t, got)
 }
+
+// Active jobs are added to the counts every reader of the decision sees, including the reads
+// answered from the snapshot, and only on pods the running-request read counted.
+func TestRunningRequests_AddsActiveJobs(t *testing.T) {
+	r := &countingReader{live: map[string]int64{"a": 1, "b": 2}}
+	jobs := &countingReader{live: map[string]int64{"a": 3, "unknown": 5}}
+	ctx := NewRoutingContext(context.Background(), "least-request", "m", "", "req-jobs", "")
+	ctx.ActiveJobCounts = jobs.read
+	ctx.StartRunningRequestsSnapshot()
+
+	pods := snapshotPods("a", "b", "unknown")
+	got, err := ctx.RunningRequests(pods, r.read)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int64{"ns/a": 4, "ns/b": 2}, got)
+
+	got, err = ctx.RunningRequests(snapshotPods("a"), r.read)
+	require.NoError(t, err)
+	assert.Equal(t, int64(4), got["ns/a"], "the snapshot holds the sum")
+	assert.Len(t, jobs.calls, 1)
+
+	// A pooled context must not carry the hook to the next request.
+	ctx.Delete()
+	next := NewRoutingContext(context.Background(), "least-request", "m", "", "req-next", "")
+	defer next.Delete()
+	assert.Nil(t, next.ActiveJobCounts)
+}
+
+// A failed jobs read routes on running requests alone, as before jobs were counted.
+func TestRunningRequests_ActiveJobsReadFailsOpen(t *testing.T) {
+	r := &countingReader{live: map[string]int64{"a": 1}}
+	ctx := NewRoutingContext(context.Background(), "least-request", "m", "", "req-jobs-err", "")
+	defer ctx.Delete()
+	ctx.ActiveJobCounts = (&countingReader{err: errors.New("redis down")}).read
+
+	got, err := ctx.RunningRequests(snapshotPods("a"), r.read)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int64{"ns/a": 1}, got)
+}

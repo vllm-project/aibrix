@@ -78,6 +78,8 @@ func (s *Server) HandleResponseHeaders(ctx context.Context, routerCtx *types.Rou
 				isProcessingError = true
 				processingErrorCode = code
 			}
+			// A job its backend reports gone no longer loads its pod.
+			s.maybeReleaseVideoJobHoldOnStatus(ctx, routerCtx, code)
 			// A DELETE that the backend honored (or that found nothing to delete) is
 			// the point at which the registry record becomes garbage. Failing to
 			// remove it is reported to the client so the DELETE can be retried.

@@ -15,6 +15,7 @@ Variables of type `duration` are parsed with Go's [`time.ParseDuration`](https:/
 | `AIBRIX_GATEWAY_NAMESPACE` | string | `aibrix-system` | Namespace of the Gateway and model HTTPRoutes, shared with ModelRouter. Read once at startup; absent or empty uses the default independently of `POD_NAMESPACE`. | [pkg/config/config.go](../../config/config.go), [gateway.go](gateway.go) |
 | `ROUTING_ALGORITHM` | string | _(none)_ | Default routing algorithm when no per-request override is set. | [types.go](types.go), [util.go](util.go) |
 | `AIBRIX_PRIORITY_TIER_ENABLED` | bool | `false` | Forward the priority tier declared by the `x-aibrix-priority-tier` request header as the upstream vLLM request priority. | [cmd/plugins/main.go](../../../cmd/plugins/main.go), [gateway_req_priority.go](gateway_req_priority.go) |
+| `AIBRIX_ASYNC_JOB_ACTIVE_HOLD_TIMEOUT` | duration | `30m` | How long an async video job that the gateway never sees end (no terminal status poll, `DELETE`, or `404`) keeps counting as load on its pod, capped by the job record's expiry. Creates add these active jobs to each pod's running-request count and to its `requestsInflight` usage. Any non-positive or unparseable value falls back to the default. | [gateway_video_active_jobs.go](gateway_video_active_jobs.go) |
 
 Set `AIBRIX_GATEWAY_NAMESPACE` to the same value in the controller manager and
 plugin. ModelRouter creates, resyncs, and deletes model HTTPRoutes in that

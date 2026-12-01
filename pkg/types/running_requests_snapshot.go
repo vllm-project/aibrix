@@ -72,6 +72,9 @@ func (r *RoutingContext) RunningRequests(pods []*v1.Pod, read func(pods []*v1.Po
 	if r == nil {
 		return read(pods)
 	}
+	if r.ActiveJobCounts != nil {
+		read = withActiveJobs(read, r.ActiveJobCounts)
+	}
 	s := r.runningRequests.Load()
 	if s == nil {
 		return read(pods)
@@ -90,6 +93,29 @@ func (r *RoutingContext) RunningRequests(pods []*v1.Pod, read func(pods []*v1.Po
 		return read(pods)
 	}
 	return s.counts, nil
+}
+
+// withActiveJobs adds the active jobs of each pod to the running-request counts read returns.
+// Only a pod with a running-request count gets one, so a pod the read could not count stays
+// unknown to its callers. A failed jobs read leaves the counts as read returned them: routing
+// on running requests alone is what the gateway did before it counted jobs.
+func withActiveJobs(read, jobs func(pods []*v1.Pod) (map[string]int64, error)) func(pods []*v1.Pod) (map[string]int64, error) {
+	return func(pods []*v1.Pod) (map[string]int64, error) {
+		counts, err := read(pods)
+		if err != nil || len(counts) == 0 {
+			return counts, err
+		}
+		active, err := jobs(pods)
+		if err != nil || len(active) == 0 {
+			return counts, nil
+		}
+		// read's result may be shared, so sum into a new map.
+		sum := make(map[string]int64, len(counts))
+		for key, n := range counts {
+			sum[key] = n + active[key]
+		}
+		return sum, nil
+	}
 }
 
 // CachedRunningRequests returns the running-request counts from an active,

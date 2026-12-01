@@ -423,7 +423,7 @@ Endpoints are grouped by modality. An endpoint that exists for only one engine i
 
 ### Video
 - `/v1/video/generations` - Video generation (OpenAI/Sora format)
-- `/v1/videos` - Video generation (vLLM-Omni/Wan2.2 format, multipart/form-data, synchronous `b64_json` response, supports `input_reference` for I2V)
+- `/v1/videos` - Video generation (vLLM-Omni/Wan2.2 format, multipart/form-data, supports `input_reference` for I2V). Creates a job in this mock process; follow with `GET`/`DELETE /v1/videos/{id}` and `GET /v1/videos/{id}/content`. Jobs complete at create unless `MOCK_VIDEO_GENERATION_SECONDS` is above 0: then a job is `queued` at create, `in_progress` while it runs, and `completed` after that many seconds
 
 ### Models and LoRA Adapters
 - `/v1/models` - List available models
