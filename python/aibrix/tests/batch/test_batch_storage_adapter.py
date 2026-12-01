@@ -16,8 +16,10 @@
 
 import json
 import logging
+import time
 import uuid
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -36,7 +38,11 @@ from aibrix.batch.job_entity import (
     RequestCountStats,
     TypeMeta,
 )
+from aibrix.batch.storage import adapter as adapter_module
+from aibrix.batch.storage import batch_metastore
 from aibrix.batch.storage.adapter import BatchStorageAdapter
+from aibrix.metadata.core import JsonProfiler
+from aibrix.metadata.core.metrics import metrics_names
 from aibrix.storage import create_storage
 from aibrix.storage.base import (
     LOCAL_PART_PROVIDER_MARKER,
@@ -44,6 +50,8 @@ from aibrix.storage.base import (
     BaseStorage,
     StorageType,
 )
+from aibrix.storage.redis import RedisStorage
+from tests.fake.redis import FakeRedisClient
 
 
 def create_test_batch_job(
@@ -266,6 +274,180 @@ async def test_read_job_next_input_data_resumes_after_blank_line(
 
 
 @pytest.mark.asyncio
+async def test_read_job_next_input_data_profiles_json_line_decode(
+    mock_storage, monkeypatch
+):
+    adapter = BatchStorageAdapter(mock_storage)
+    job = create_test_batch_job(total=1)
+    mock_storage.readline_iter.side_effect = _readline_iter_from_lines(
+        ['{"custom_id":"a","body":{"i":0}}']
+    )
+    profiler = JsonProfiler(
+        purpose="test-batch-json-storage",
+        telemetry_enabled=True,
+        telemetry_interval_seconds=0,
+    )
+    monkeypatch.setattr("aibrix.batch.storage.adapter.JSON_PROFILER", profiler)
+
+    with (
+        patch(
+            "aibrix.batch.storage.adapter.is_request_locking_supported",
+            return_value=False,
+        ),
+    ):
+        requests = [
+            item async for item in adapter.read_job_next_input_data(job, start_index=0)
+        ]
+
+    assert requests[0]["custom_id"] == "a"
+    snapshot = profiler.snapshot(reset_window=False)
+    assert snapshot.started == 1
+    assert snapshot.failed == 0
+    assert snapshot.operations[0].operation == "batch.input.json_loads"
+
+
+@pytest.mark.asyncio
+async def test_finalize_job_output_data_emits_stage_metrics(mock_storage, monkeypatch):
+    adapter = BatchStorageAdapter(mock_storage)
+    batch_job = create_test_batch_job(job_id="job-stage-metrics")
+    expected_keys = [
+        f"batch:{batch_job.job_id}:done/0",
+        f"batch:{batch_job.job_id}:done/1",
+    ]
+    timers = []
+    gauges = []
+
+    monkeypatch.setattr(adapter_module.envs, "BATCH_FINALIZE_TELEMETRY_ENABLED", True)
+    monkeypatch.setattr(
+        adapter_module,
+        "Emitter",
+        SimpleNamespace(
+            timer=lambda name, value, *tags: timers.append((name, value, tags)),
+            gauge=lambda name, value, *tags: gauges.append((name, value, tags)),
+        ),
+        raising=False,
+    )
+
+    with (
+        patch(
+            "aibrix.batch.storage.adapter.list_metastore_keys",
+            new_callable=AsyncMock,
+        ) as mock_list_keys,
+        patch(
+            "aibrix.batch.storage.adapter.get_metadata",
+            new_callable=AsyncMock,
+        ) as mock_get_metadata,
+        patch(
+            "aibrix.batch.storage.adapter.delete_metadata",
+            new_callable=AsyncMock,
+        ),
+    ):
+        mock_list_keys.return_value = (expected_keys, None)
+        mock_get_metadata.side_effect = [
+            ("output:etag0", True),
+            ("error:etag1", True),
+        ]
+        mock_storage.complete_multipart_upload.return_value = None
+
+        finalized_job = await adapter.finalize_job_output_data(batch_job)
+
+    assert finalized_job is batch_job
+    assert any(
+        name == metrics_names.METRIC_METADATA_BATCH_FINALIZE_STAGE_DURATION
+        for name, _, _ in timers
+    )
+    assert any(
+        name == metrics_names.METRIC_METADATA_BATCH_FINALIZE_JOB_TOTAL_DURATION
+        for name, _, _ in timers
+    )
+    assert any(
+        any(tag.name == "job_id" and tag.value == batch_job.job_id for tag in tags)
+        for name, _, tags in timers
+        if name == metrics_names.METRIC_METADATA_BATCH_FINALIZE_JOB_TOTAL_DURATION
+    )
+    assert any(
+        any(tag.name == "stage" and tag.value == "assemble_parts" for tag in tags)
+        for name, _, tags in timers
+        if name == metrics_names.METRIC_METADATA_BATCH_FINALIZE_STAGE_DURATION
+    )
+    assert any(
+        any(tag.name == "log_map" and tag.value == "stage_duration_ms" for tag in tags)
+        for name, _, tags in timers
+        if name == metrics_names.METRIC_METADATA_BATCH_FINALIZE_STAGE_DURATION
+    )
+    assert any(
+        any(tag.name == "stage" and tag.value == "total" for tag in tags)
+        for name, _, tags in timers
+        if name == metrics_names.METRIC_METADATA_BATCH_FINALIZE_STAGE_DURATION
+    )
+    assert any(
+        name == metrics_names.METRIC_METADATA_BATCH_FINALIZE_STAGE_ITEMS
+        for name, _, _ in gauges
+    )
+    assert any(
+        any(tag.name == "log_nested_map" and tag.value == "stage_items" for tag in tags)
+        for name, _, tags in gauges
+        if name == metrics_names.METRIC_METADATA_BATCH_FINALIZE_STAGE_ITEMS
+    )
+    assert any(
+        any(
+            tag.name == "log_nested_map" and tag.value == "stage_fields" for tag in tags
+        )
+        for name, _, tags in gauges
+        if name == metrics_names.METRIC_METADATA_BATCH_FINALIZE_STAGE_FIELD
+    )
+    summary_gauges = [
+        tags
+        for name, _, tags in gauges
+        if name == metrics_names.METRIC_METADATA_BATCH_FINALIZE_JOB_SUMMARY
+    ]
+    assert len(summary_gauges) == 1
+    assert any(tag.name == "flush" and tag.value == "true" for tag in summary_gauges[0])
+    assert any(
+        tag.name == "event" and tag.value == "Batch finalize telemetry summary"
+        for tag in summary_gauges[0]
+    )
+
+
+def test_finalize_telemetry_env_gate_suppresses_emits(mock_storage, monkeypatch):
+    adapter = BatchStorageAdapter(mock_storage)
+    timers = []
+    gauges = []
+
+    monkeypatch.setattr(adapter_module.envs, "BATCH_FINALIZE_TELEMETRY_ENABLED", False)
+    monkeypatch.setattr(
+        adapter_module,
+        "Emitter",
+        SimpleNamespace(
+            timer=lambda name, value, *tags: timers.append((name, value, tags)),
+            gauge=lambda name, value, *tags: gauges.append((name, value, tags)),
+        ),
+        raising=False,
+    )
+
+    adapter._emit_finalize_stage_duration(
+        "job-finalize-disabled",
+        "list_metastore_keys",
+        time.perf_counter(),
+        keys=1,
+    )
+    adapter._emit_finalize_stage_items(
+        "job-finalize-disabled",
+        "read_completed_parts",
+        "requests",
+        1,
+    )
+    adapter._emit_finalize_job_total_duration(
+        "job-finalize-disabled",
+        time.perf_counter(),
+        failed_finalize=False,
+    )
+
+    assert timers == []
+    assert gauges == []
+
+
+@pytest.mark.asyncio
 async def test_finalize_job_output_data_corrects_counts_from_metastore(mock_storage):
     """Test that finalize_job_output_data correctly calculates counts from metastore keys."""
     adapter = BatchStorageAdapter(mock_storage)
@@ -316,6 +498,7 @@ async def test_finalize_job_output_data_corrects_counts_from_metastore(mock_stor
                 # Verify list_metastore_keys was called with correct prefix
                 mock_list_keys.assert_called_once_with(
                     f"batch:{batch_job.job_id}:done/",
+                    delimiter="/",
                     limit=1000,
                     continuation_token=None,
                 )
@@ -490,10 +673,12 @@ async def test_finalize_job_output_data_handles_paginated_key_batches(mock_stora
                     f"batch:{batch_job.job_id}:done/",
                 )
                 assert mock_list_keys.await_args_list[0].kwargs == {
+                    "delimiter": "/",
                     "limit": 1000,
                     "continuation_token": None,
                 }
                 assert mock_list_keys.await_args_list[1].kwargs == {
+                    "delimiter": "/",
                     "limit": 1000,
                     "continuation_token": "page-2",
                 }
@@ -517,6 +702,64 @@ async def test_finalize_job_output_data_handles_paginated_key_batches(mock_stora
                 error_parts = error_call[0][2]
                 assert error_parts == [{"etag": "etag10", "part_number": 10}]
                 assert mock_delete_metadata.call_count == 4
+
+
+class _RangeRecordingRedis(FakeRedisClient):
+    """Fake Redis that records which sorted sets were read by range."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ranged_keys: list[str] = []
+
+    async def zrange(self, key, *args, **kwargs):
+        self.ranged_keys.append(key)
+        return await super().zrange(key, *args, **kwargs)
+
+    async def zrevrange(self, key, *args, **kwargs):
+        self.ranged_keys.append(key)
+        return await super().zrevrange(key, *args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_finalize_job_output_data_lists_redis_markers_from_job_index(
+    mock_storage, monkeypatch
+):
+    """Finalize must find a job's markers through that job's index, not by
+    reading timestamps:all, which holds every key in the metastore."""
+    fake_redis = _RangeRecordingRedis()
+    metastore = RedisStorage()
+
+    async def fake_get_redis():
+        return fake_redis
+
+    monkeypatch.setattr(metastore, "_get_redis", fake_get_redis)
+    monkeypatch.setattr(batch_metastore, "p_metastore", metastore)
+
+    adapter = BatchStorageAdapter(mock_storage)
+    batch_job = create_test_batch_job(job_id="job-redis", total=2)
+    other_job = create_test_batch_job(job_id="job-other")
+    for job, index, is_error in [
+        (batch_job, 0, False),
+        (batch_job, 1, True),
+        (other_job, 0, False),
+    ]:
+        await batch_metastore.set_metadata(
+            adapter._get_request_meta_output_key(job, index),
+            adapter._get_request_meta_output_val(is_error, f"etag-{index}"),
+        )
+    fake_redis.ranged_keys.clear()
+    mock_storage.complete_multipart_upload.return_value = None
+
+    await adapter.finalize_job_output_data(batch_job)
+
+    assert "timestamps:all" not in fake_redis.ranged_keys
+    assert "timestamps:batch:job-redis:done" in fake_redis.ranged_keys
+    assert batch_job.status.request_counts.completed == 1
+    assert batch_job.status.request_counts.failed == 1
+    # Finalize consumes this job's markers and leaves the other job's alone.
+    assert "batch:job-redis:done/0" not in fake_redis.objects
+    assert "batch:job-redis:done/1" not in fake_redis.objects
+    assert "batch:job-other:done/0" in fake_redis.objects
 
 
 @pytest.mark.asyncio

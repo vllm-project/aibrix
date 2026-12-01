@@ -66,7 +66,7 @@ func TestPDRouter_RejectedRequestCreditsNoPrefillPod(t *testing.T) {
 	_, err := r.Route(ctx, prefixCreditPodList())
 	require.ErrorIs(t, err, types.ErrTargetReplicaInflightExceeded)
 	assert.Empty(t, queuedPrefixCredits(r), "a rejected request must not credit a prefill pod")
-	_, pending := r.pendingPrefixCredits.Load(ctx.RequestID)
+	_, pending := r.pendingPrefixCredits.Load(ctx.TrackerKey())
 	assert.False(t, pending, "Route must take the request's pending credit")
 }
 

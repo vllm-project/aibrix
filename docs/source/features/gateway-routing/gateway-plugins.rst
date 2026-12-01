@@ -46,7 +46,7 @@ In most Kubernetes setups, ``LoadBalancer`` is supported by default. Capture the
 Verify the route
 ^^^^^^^^^^^^^^^^
 
-Verify that the ``HTTPRoute`` status is ``Accepted`` before sending traffic:
+Before sending traffic through a model's ``HTTPRoute``, check that one entry in ``status.parents`` reports both ``Accepted=True`` and ``ResolvedRefs=True``. While a new route is pending, the gateway plugin returns HTTP 503 for inference requests with no routing strategy selected.
 
 .. code-block:: bash
 
@@ -211,24 +211,24 @@ General load balancing
 * ``least-latency``: routes to the pod with the lowest average processing latency.
 * ``least-kv-cache``: routes to the pod with the smallest KV cache occupancy (least VRAM used).
 * ``least-utilization``: routes to the pod with the lowest overall utilization score.
-* ``load-balance``: capacity-aware weighted least-request routing. Faster hardware is learned dynamically and receives proportionally more traffic. See ``pkg/plugins/gateway/algorithms/load_balance.md`` for details.
+* ``load-balance``: capacity-aware weighted least-request routing. Faster hardware is learned dynamically and receives more traffic. See ``pkg/plugins/gateway/algorithms/load_balance.md`` for details.
 
   Each pod is scored, and the pod with the lowest score is selected:
 
   .. code-block:: text
 
-      score = (running_requests + λ·queued_requests) / EWMA(output_tokens_per_second) × (1 + α·(1 − kv_free)²)
+      score = (running_requests + λ·queued_requests) / EWMA(output_tokens_per_request_second)^β × (1 + α·(1 − kv_free)²)
 
-  - ``EWMA(output_tokens_per_second)`` is the gateway-observed rate at which the pod completes output tokens.
+  - ``EWMA(output_tokens_per_request_second)`` is the gateway-measured rate at which one request produces output tokens on the pod: completed output tokens divided by the time those requests spent on the pod. It does not grow with the share of traffic a pod receives.
   - ``kv_free`` is the pod's free KV-cache fraction.
-  - ``λ`` defaults to ``0`` (the running count already includes requests queued in the engine) and ``α`` to ``2``.
-  - **Tuning:** ``λ``, ``α`` and the free-KV-cache threshold below are set with ``AIBRIX_LOAD_BALANCE_QUEUED_WEIGHT``, ``AIBRIX_LOAD_BALANCE_KV_PRESSURE_ALPHA`` and ``AIBRIX_LOAD_BALANCE_KV_CRITICAL_FREE``, respectively.
+  - ``λ`` defaults to ``0`` (the running count already includes requests queued in the engine), ``α`` to ``2`` and ``β`` to ``2``.
+  - **Tuning:** ``λ``, ``α`` and the free-KV-cache threshold below are set with ``AIBRIX_LOAD_BALANCE_QUEUED_WEIGHT``, ``AIBRIX_LOAD_BALANCE_KV_PRESSURE_ALPHA`` and ``AIBRIX_LOAD_BALANCE_KV_CRITICAL_FREE``, respectively. ``β`` is set with ``AIBRIX_LOAD_BALANCE_CAPACITY_EXPONENT``, and ``AIBRIX_LOAD_BALANCE_CAPACITY_SIGNAL=total`` scores on the pod's total output-token rate as earlier releases did.
 
   Edge cases:
 
-  - **KV guardrail:** a pod with less than 10% free KV cache scores ``+Inf`` and is skipped. If every pod is below that threshold, the request still routes to the pod with the most KV headroom.
+  - **KV guardrail:** a pod scores ``+Inf`` and is skipped when its free KV-cache fraction falls below 10%. If every pod is below that threshold, the request still routes to the pod with the most KV headroom.
   - **Missing KV metrics:** a pod whose engine reports no KV-cache usage, or reports ``NaN``, is treated as fully free (no penalty and no guardrail).
-  - **No token-rate estimate yet:** the pod is scored at the mean estimate of the others (uniform capacity when none has one).
+  - **No usable token-rate estimate** (none yet, or not updated for 3 minutes): the pod is scored at the mean estimate of the others (uniform capacity when none has one).
   - **Ties:** broken using least combined GPU+CPU KV-cache usage, falling back to a random pick if cache metrics are unavailable for the tied pods.
 
 * ``throughput``: routes to the pod that has processed the fewest total weighted tokens, favoring underloaded pods.
@@ -438,9 +438,9 @@ Profile fields
    * - ``routingStrategy``
      - The routing algorithm for this profile (e.g. ``least-latency``, ``prefix-cache``, ``pd``). See the Routing Strategies section above for the full list.
    * - ``requestsPerSecondPerReplica``
-     - Per-replica RPS cap for this profile. The gateway multiplies it by the model's current routable replica count to derive the effective model-wide limit, so the cap scales automatically as replicas are added or removed. Supports fractional values (e.g. ``0.5`` for one request every two seconds). Requests that exceed the limit are rejected with HTTP 429. Also sets the profile's routing strategy to ``least-request``, so traffic is balanced evenly enough for the per-replica figure to hold in aggregate. Omit or set to ``0`` for no limit. It has no environment-variable form. See :doc:`Production Model Deployments <../../production/model-deployment>` for details.
+     - Per-replica RPS cap for this profile. The gateway multiplies it by the model's current routable replica count to derive the profile's effective limit, so the cap scales automatically as replicas are added or removed. Supports fractional values (e.g. ``0.5`` for one request every two seconds). Requests that exceed the limit are rejected with HTTP 429. Also sets the profile's routing strategy to ``least-request``, so traffic is balanced evenly enough for the per-replica figure to hold in aggregate. Omit or set to ``0`` for no limit. It has no environment-variable form. See :doc:`Production Model Deployments <../../production/model-deployment>` for details.
    * - ``requestsInflight``
-     - Per-replica concurrency cap: the maximum number of in-flight requests allowed on a single replica. It is enforced per pod, so it needs no replica-count scaling. When every routable replica is at the cap, the request is rejected with HTTP 429 and the ``x-error-model-replica-inflight-exceeded`` header. Also sets the profile's routing strategy to ``least-request``. Independent of ``requestsPerSecondPerReplica``, and the two can be set together. Omit or set to ``0`` for no limit. It has no environment-variable form. See :doc:`Production Model Deployments <../../production/model-deployment>` for details.
+     - Per-replica concurrency cap: the maximum number of in-flight requests allowed on a single replica. It is enforced per pod, so it needs no replica-count scaling. When every routable replica is at the cap, the request is rejected with HTTP 429 and the ``x-error-model-replica-inflight-exceeded`` header; when ``AIBRIX_ROUTING_CANDIDATE_K`` narrows the ready pods, the cap is checked on that candidate set instead, so the request is rejected once every candidate pod is at the cap. Also sets the profile's routing strategy to ``least-request``. Independent of ``requestsPerSecondPerReplica``, and the two can be set together. Omit or set to ``0`` for no limit. It has no environment-variable form. See :doc:`Production Model Deployments <../../production/model-deployment>` for details.
    * - ``ttftThresholdS``
      - Time-to-first-token threshold in seconds for this profile's responses, overriding ``AIBRIX_TTFT_THRESHOLD_S``. A first token arriving above this value is classified as delayed in the gateway's first-token-delay metric. Omit it or set ``0`` to keep the process-wide default; ``0`` counts as unset, so a profile cannot set the threshold to zero, only to another positive value. This affects response classification only, not routing.
    * - ``routingConfig``
@@ -695,7 +695,7 @@ Candidate stage
      - Description
    * - ``candidate.k``
      - ``AIBRIX_ROUTING_CANDIDATE_K``
-     - Number of ready pods the load-imbalance gate and the router score, so each request reads per-pod load for ``k`` pods instead of all of them. The strategies pick them: ``4k`` random ready pods, plus the pods holding the prompt's longest cached prefix, are scored from in-memory estimates (prefix index, local and snapshot running counts, scraped metrics) with the router's blend weights; the best half are kept and the rest are drawn at random. ``0`` scores every ready pod. Applies only when every resolved strategy is candidate-safe (see ``pkg/plugins/gateway/ENV_VARS.md``). Checks that compare a pod with the rest of its pool, such as the gate's spread, the prefix-cache standard-deviation check and blend normalization, then compare it with the candidates. Use at least ``2``: with ``1``, the one candidate is routed to without scoring.
+     - Number of ready pods the load-imbalance gate and the router score, so each request reads per-pod load for ``k`` pods instead of all of them. The strategies pick them: ``4k`` random ready pods, plus the pods holding the prompt's longest cached prefix, are scored from in-memory estimates (prefix index, local and snapshot running counts, scraped metrics) with the router's blend weights; the best half are kept and the rest are drawn at random. Defaults to ``64`` (evaluated per model, per request: models with 64 or fewer routable pods are unaffected); ``0`` disables the stage and scores every ready pod. Applies only when every resolved strategy is candidate-safe (see ``pkg/plugins/gateway/ENV_VARS.md``). Checks that compare a pod with the rest of its pool, such as the gate's spread, the prefix-cache standard-deviation check and blend normalization, then compare it with the candidates. Use at least ``2``: with ``1``, the one candidate is routed to without scoring.
 
 VTC fairness
 ~~~~~~~~~~~~
@@ -1189,11 +1189,11 @@ Routing and Error Debugging Headers
    * - ``x-error-pd-decode``
      - Marks a gateway-generated error because the decode watchdog fired after a successful prefill. See :doc:`pd-disaggregation`.
    * - ``x-error-model-rps-exceeded``
-     - The request exceeded the model's ``requestsPerSecondPerReplica`` cap. See :doc:`../../production/model-deployment`.
+     - The request exceeded the profile's ``requestsPerSecond`` or ``requestsPerSecondPerReplica`` cap. See :doc:`../../production/model-deployment`.
    * - ``x-error-incr-model-rps``
      - Error encountered while incrementing the model RPS counter.
    * - ``x-error-model-replica-inflight-exceeded``
-     - Every routable replica is at the profile's ``requestsInflight`` cap.
+     - Every pod considered is at the profile's ``requestsInflight`` cap: every routable replica, or the candidate set when ``AIBRIX_ROUTING_CANDIDATE_K`` narrows it.
    * - ``x-error-multipart-parsing``
      - The multipart/form-data body could not be parsed, typically on image, audio, or video endpoints. See :doc:`omni`.
    * - ``x-error-video-not-found``

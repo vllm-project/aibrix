@@ -15,7 +15,7 @@ AIBRIX_IMAGES := $(foreach img,$(IMAGES),$(AIBRIX_CONTAINER_REGISTRY_NAMESPACE)/
 IMG ?= ${AIBRIX_CONTAINER_REGISTRY_NAMESPACE}/controller-manager:${IMAGE_TAG}
 
 # ENVTEST_K8S_VERSION refers to the version of kubebuilder assets to be downloaded by envtest binary.
-ENVTEST_K8S_VERSION = 1.29.0
+ENVTEST_K8S_VERSION = 1.31.0
 
 # Get the currently used golang install path (in GOPATH/bin, unless GOBIN is set)
 ifeq (,$(shell go env GOBIN))
@@ -239,7 +239,7 @@ python-ci:
 .PHONY: build
 build: manifests generate fmt vet ## Build manager and gateway-plugins binaries.
 	go build -o bin/manager cmd/controllers/main.go
-	go build -o bin/gateway-plugins cmd/plugins/main.go
+	go build -o bin/gateway-plugins ./cmd/plugins
 
 .PHONY: build-controller-manager
 build-controller-manager: manifests generate fmt vet ## Build controller-manager binary without ZMQ.
@@ -251,11 +251,11 @@ build-gateway-plugins: manifests generate fmt vet ## Build gateway-plugins binar
 	CGO_LDFLAGS='-lzmq -lsodium -lpthread -lm -lstdc++' \
 	go build -tags="zmq" \
 		-ldflags='-extldflags "$(CGO_LDFLAGS)"' \
-		-o bin/gateway-plugins cmd/plugins/main.go
+		-o bin/gateway-plugins ./cmd/plugins
 
 .PHONY: build-gateway-plugins-nozmq
 build-gateway-plugins-nozmq: manifests generate fmt vet ## Build gateway-plugins binary without ZMQ (for standalone mode).
-	CGO_ENABLED=0 go build -tags="nozmq" -o bin/gateway-plugins cmd/plugins/main.go
+	CGO_ENABLED=0 go build -tags="nozmq" -o bin/gateway-plugins ./cmd/plugins
 
 .PHONY: build-console
 build-console: ## Build console API server binary.

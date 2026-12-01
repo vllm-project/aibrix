@@ -113,6 +113,15 @@ type PrefillScorer interface {
 	PrefixHashes() []uint64
 }
 
+// KeyedPrefillScorer is an optional PrefillScorer capability that accepts a
+// precomputed pod key (namespace/name, see utils.GeneratePodKey) so callers
+// scoring many pods do not recompute GeneratePodKey on every pod inside the
+// selection critical section.
+type KeyedPrefillScorer interface {
+	PrefillScorer
+	ScorePodByKey(pod *v1.Pod, podKey string, reqCnt, maxRequestCount float64) float64
+}
+
 // PrefillScorePolicy is the stateless factory for per-request PrefillScorers.
 // The policy itself holds only immutable config (e.g. tokenizer and cache index
 // handles). All per-request state is captured inside the PrefillScorer returned
@@ -131,6 +140,94 @@ type PrefillScorePolicy interface {
 
 	// Name returns the policy identifier used in log lines and metrics.
 	Name() string
+}
+
+// PrefixSeedablePrefillPolicy is implemented by prefix-aware PrefillScorePolicy
+// implementations so the PD candidate stage can discover prefix-cache holders
+// using the exact same tokenizer and prefix-cache index instance that Prepare
+// will later score with. SeedPrefixMatch publishes the raw match on routingCtx
+// (via SetPrefixTokens + SetSeededPrefixMatch) so Prepare can project it onto
+// the narrowed prefill subset without a second tokenization or index lookup.
+type PrefixSeedablePrefillPolicy interface {
+	PrefillScorePolicy
+	SeedPrefixMatch(routingCtx *types.RoutingContext, readyPodsMap map[string]struct{}) (matchedPods map[string]int, hashes []uint64, ok bool)
+}
+
+const pdSeededPrefixLoRAID int64 = -1
+
+// seedPDPrefixMatch tokenizes routingCtx.PrefixText() with tok, queries indexer
+// over readyPodsMap, and publishes an immutable SeededPrefixMatch on routingCtx.
+// SetPrefixTokens is called before SetSeededPrefixMatch because SetPrefixTokens
+// invalidates any prior SeededPrefixMatch.
+func seedPDPrefixMatch(
+	routingCtx *types.RoutingContext,
+	tok tokenizer.Tokenizer,
+	indexer *prefixcacheindexer.PrefixHashTable,
+	readyPodsMap map[string]struct{},
+) (map[string]int, []uint64, bool) {
+	if routingCtx == nil || tok == nil || indexer == nil || len(readyPodsMap) == 0 {
+		return nil, nil, false
+	}
+	tokens, err := tok.TokenizeInputText(routingCtx.PrefixText())
+	if err != nil {
+		return nil, nil, false
+	}
+	matchedPods, hashes := indexer.MatchPrefix(tokens, routingCtx.Model, readyPodsMap)
+	hashes = hashes[:len(hashes):len(hashes)]
+	routingCtx.SetPrefixTokens(tokens)
+	routingCtx.SetSeededPrefixMatch(&types.SeededPrefixMatch{
+		Index:   indexer,
+		Model:   routingCtx.Model,
+		LoRAID:  pdSeededPrefixLoRAID,
+		Pods:    readyPodsMap,
+		Matches: matchedPods,
+		Hashes:  hashes,
+	})
+	return matchedPods, hashes, true
+}
+
+// matchPDPrefix reuses routingCtx.SeededPrefixMatch() when it came from the
+// exact same indexer pointer and model and covers every key in readyPodsMap
+// (plus PrefixTokens when needTokenCount is true). Otherwise it falls back to
+// tokenizing with tok and calling indexer.MatchPrefix.
+func matchPDPrefix(
+	routingCtx *types.RoutingContext,
+	tok tokenizer.Tokenizer,
+	indexer *prefixcacheindexer.PrefixHashTable,
+	readyPodsMap map[string]struct{},
+	needTokenCount bool,
+) (matchedPods map[string]int, hashes []uint64, tokenCount int, err error) {
+	if routingCtx == nil || tok == nil || indexer == nil {
+		return nil, nil, 0, fmt.Errorf("prefix match requires non-nil routing context, tokenizer, and indexer")
+	}
+	if snap := routingCtx.SeededPrefixMatch(); snap != nil &&
+		snap.Index == indexer &&
+		snap.Model == routingCtx.Model &&
+		snap.LoRAID == pdSeededPrefixLoRAID {
+		tokens := routingCtx.PrefixTokens()
+		if !needTokenCount || len(tokens) > 0 || routingCtx.PrefixText() == "" {
+			covered := true
+			projected := make(map[string]int, min(len(readyPodsMap), len(snap.Matches)))
+			for key := range readyPodsMap {
+				if _, ok := snap.Pods[key]; !ok {
+					covered = false
+					break
+				}
+				if pct, ok := snap.Matches[key]; ok {
+					projected[key] = pct
+				}
+			}
+			if covered {
+				return projected, snap.Hashes[:len(snap.Hashes):len(snap.Hashes)], len(tokens), nil
+			}
+		}
+	}
+	tokens, err := tok.TokenizeInputText(routingCtx.PrefixText())
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	matchedPods, hashes = indexer.MatchPrefix(tokens, routingCtx.Model, readyPodsMap)
+	return matchedPods, hashes, len(tokens), nil
 }
 
 // prefixCachePrefillPolicy scores prefill pods by prefix-cache hit percentage
@@ -170,15 +267,21 @@ func NewPrefixCachePrefillPolicy(tok tokenizer.Tokenizer, prefixCacheIndexer *pr
 	}
 }
 
+// SeedPrefixMatch tokenizes with p.tok and queries p.prefixCacheIndexer so the
+// PD candidate stage and Prepare share one tokenization and index lookup.
+func (p *prefixCachePrefillPolicy) SeedPrefixMatch(routingCtx *types.RoutingContext, readyPodsMap map[string]struct{}) (map[string]int, []uint64, bool) {
+	return seedPDPrefixMatch(routingCtx, p.tok, p.prefixCacheIndexer, readyPodsMap)
+}
+
 // Prepare tokenizes routingCtx.PrefixText(), performs a prefix-cache lookup against
-// the ready-pod set, and returns a prefixCacheScorer populated with the match
-// percentages and prefix hashes for the request.
+// the ready-pod set (reusing a matching SeededPrefixMatch when available), and
+// returns a prefixCacheScorer populated with the match percentages and prefix
+// hashes for the request.
 func (p *prefixCachePrefillPolicy) Prepare(routingCtx *types.RoutingContext, _ []*v1.Pod, readyPodsMap map[string]struct{}) (PrefillScorer, error) {
-	tokens, err := p.tok.TokenizeInputText(routingCtx.PrefixText())
+	matchedPods, hashes, _, err := matchPDPrefix(routingCtx, p.tok, p.prefixCacheIndexer, readyPodsMap, false)
 	if err != nil {
 		return nil, err
 	}
-	matchedPods, hashes := p.prefixCacheIndexer.MatchPrefix(tokens, routingCtx.Model, readyPodsMap)
 	minMatchPct := routingCtx.PDOverrides().MinMatchPct
 	return &prefixCacheScorer{matchedPods: matchedPods, hashes: hashes, minMatchPct: minMatchPct}, nil
 }
@@ -198,7 +301,11 @@ type prefixCacheScorer struct {
 func (s *prefixCacheScorer) PrefixHashes() []uint64 { return s.hashes }
 
 func (s *prefixCacheScorer) ScorePod(pod *v1.Pod, reqCnt, maxRequestCount float64) float64 {
-	rawMatch := s.matchedPods[utils.GeneratePodKey(pod.Namespace, pod.Name)]
+	return s.ScorePodByKey(pod, utils.GeneratePodKey(pod.Namespace, pod.Name), reqCnt, maxRequestCount)
+}
+
+func (s *prefixCacheScorer) ScorePodByKey(pod *v1.Pod, podKey string, reqCnt, maxRequestCount float64) float64 {
+	rawMatch := s.matchedPods[podKey]
 	matchPct := float64(ClampMinMatch(rawMatch, s.minMatchPct))
 	score := (100-matchPct)*.1 + reqCnt/maxRequestCount
 	if klog.V(4).Enabled() {
@@ -239,6 +346,10 @@ type leastRequestScorer struct{}
 func (s leastRequestScorer) PrefixHashes() []uint64 { return nil }
 
 func (s leastRequestScorer) ScorePod(pod *v1.Pod, reqCnt, _ float64) float64 {
+	return s.ScorePodByKey(pod, "", reqCnt, 0)
+}
+
+func (s leastRequestScorer) ScorePodByKey(pod *v1.Pod, _ string, reqCnt, _ float64) float64 {
 	if klog.V(4).Enabled() {
 		klog.V(4).InfoS("prefill_score", "pod_name", pod.Name,
 			"policy", PrefillScorePolicyLeastRequest,
@@ -301,22 +412,40 @@ func NewConductorPrefillPolicy(tok tokenizer.Tokenizer, prefixCacheIndexer *pref
 	}
 }
 
-// Prepare tokenizes routingCtx.PrefixText() and performs a prefix-cache lookup against the
-// ready-pod set, keeping the input token count so downstream ScorePod can derive
-// matched/unmatched lengths from the per-pod match percentage.
-func (p *conductorPrefillPolicy) Prepare(routingCtx *types.RoutingContext, _ []*v1.Pod, readyPodsMap map[string]struct{}) (PrefillScorer, error) {
-	tokens, err := p.tok.TokenizeInputText(routingCtx.PrefixText())
+// SeedPrefixMatch tokenizes with p.tok and queries p.prefixCacheIndexer so the
+// PD candidate stage and Prepare share one tokenization and index lookup.
+func (p *conductorPrefillPolicy) SeedPrefixMatch(routingCtx *types.RoutingContext, readyPodsMap map[string]struct{}) (map[string]int, []uint64, bool) {
+	return seedPDPrefixMatch(routingCtx, p.tok, p.prefixCacheIndexer, readyPodsMap)
+}
+
+// Prepare tokenizes routingCtx.PrefixText(), performs a prefix-cache lookup against the
+// ready-pod set (reusing a matching SeededPrefixMatch when available), and prefetches
+// each prefill pod's scraped RequestPrefillTimeSeconds histogram mean outside the
+// model's selection lock so ScorePod needs no cache lookups.
+func (p *conductorPrefillPolicy) Prepare(routingCtx *types.RoutingContext, prefillPods []*v1.Pod, readyPodsMap map[string]struct{}) (PrefillScorer, error) {
+	matchedPods, hashes, totalTokens, err := matchPDPrefix(routingCtx, p.tok, p.prefixCacheIndexer, readyPodsMap, true)
 	if err != nil {
 		return nil, err
 	}
-	matchedPods, hashes := p.prefixCacheIndexer.MatchPrefix(tokens, routingCtx.Model, readyPodsMap)
+	var avgPrefillTimeMs map[string]float64
+	if p.metricCache != nil && len(prefillPods) > 0 {
+		avgPrefillTimeMs = make(map[string]float64, len(prefillPods))
+		for _, pod := range prefillPods {
+			if pod == nil {
+				continue
+			}
+			podKey := utils.GeneratePodKey(pod.Namespace, pod.Name)
+			avgPrefillTimeMs[podKey] = avgPrefillTimeMsFromCache(p.metricCache, pod.Name, pod.Namespace, routingCtx.Model)
+		}
+	}
 	return &conductorScorer{
-		matchedPods: matchedPods,
-		hashes:      hashes,
-		totalTokens: len(tokens),
-		metricCache: p.metricCache,
-		modelName:   routingCtx.Model,
-		config:      p.config,
+		matchedPods:      matchedPods,
+		hashes:           hashes,
+		totalTokens:      totalTokens,
+		metricCache:      p.metricCache,
+		modelName:        routingCtx.Model,
+		config:           p.config,
+		avgPrefillTimeMs: avgPrefillTimeMs,
 	}, nil
 }
 
@@ -324,12 +453,13 @@ func (p *conductorPrefillPolicy) Name() string { return PrefillScorePolicyConduc
 
 // conductorScorer is the request-scoped scorer produced by conductorPrefillPolicy.
 type conductorScorer struct {
-	matchedPods map[string]int
-	hashes      []uint64
-	totalTokens int
-	metricCache cache.MetricCache
-	modelName   string
-	config      ConductorPrefillPolicyConfig
+	matchedPods      map[string]int
+	hashes           []uint64
+	totalTokens      int
+	metricCache      cache.MetricCache
+	modelName        string
+	config           ConductorPrefillPolicyConfig
+	avgPrefillTimeMs map[string]float64
 }
 
 func (s *conductorScorer) PrefixHashes() []uint64 { return s.hashes }
@@ -370,7 +500,14 @@ func (s *conductorScorer) estimatePrefill(unmatchedTokens float64) float64 {
 // getAvgPrefillTimeMs returns the average prefill time (in ms) for the given pod.
 // Returns -1 if the metric lookup fails for any reason.
 func (s *conductorScorer) getAvgPrefillTimeMs(podName, podNamespace, modelName string) float64 {
-	histogramMetric, err := s.metricCache.GetMetricValueByPodModel(podName, podNamespace, modelName, metrics.RequestPrefillTimeSeconds)
+	return avgPrefillTimeMsFromCache(s.metricCache, podName, podNamespace, modelName)
+}
+
+func avgPrefillTimeMsFromCache(metricCache cache.MetricCache, podName, podNamespace, modelName string) float64 {
+	if metricCache == nil {
+		return -1
+	}
+	histogramMetric, err := metricCache.GetMetricValueByPodModel(podName, podNamespace, modelName, metrics.RequestPrefillTimeSeconds)
 	if err != nil || histogramMetric == nil {
 		return -1
 	}
@@ -378,19 +515,26 @@ func (s *conductorScorer) getAvgPrefillTimeMs(podName, podNamespace, modelName s
 	if histogram == nil || histogram.Count <= 0 {
 		return -1
 	}
-	return cache.RecentHistogramMean(s.metricCache, podName, podNamespace, modelName, metrics.RequestPrefillTimeSeconds, histogram) * 1000.0
+	return cache.RecentHistogramMean(metricCache, podName, podNamespace, modelName, metrics.RequestPrefillTimeSeconds, histogram) * 1000.0
 }
 
 // ScorePod returns the estimated TTFT (in ms) for a single pod by summing the queue,
 // prefix, and prefill components. Lower scores are preferred by the router.
-func (s *conductorScorer) ScorePod(pod *v1.Pod, reqCnt, _ float64) float64 {
-	matchPct := float64(s.matchedPods[utils.GeneratePodKey(pod.Namespace, pod.Name)]) // 0..100, 0 when the pod is not in matchedPods
+func (s *conductorScorer) ScorePod(pod *v1.Pod, reqCnt, maxRequestCount float64) float64 {
+	return s.ScorePodByKey(pod, utils.GeneratePodKey(pod.Namespace, pod.Name), reqCnt, maxRequestCount)
+}
+
+func (s *conductorScorer) ScorePodByKey(pod *v1.Pod, podKey string, reqCnt, _ float64) float64 {
+	matchPct := float64(s.matchedPods[podKey]) // 0..100, 0 when the pod is not in matchedPods
 	matchedTokens := float64(s.totalTokens) * matchPct / 100.0
 	unmatchedTokens := float64(s.totalTokens) - matchedTokens
 
 	// default value applied if metric lookup fails
 	// assume it's 512 tokens' prefill time under config
-	avgPrefillTimeMs := s.getAvgPrefillTimeMs(pod.Name, pod.Namespace, s.modelName)
+	avgPrefillTimeMs, ok := s.avgPrefillTimeMs[podKey]
+	if !ok {
+		avgPrefillTimeMs = s.getAvgPrefillTimeMs(pod.Name, pod.Namespace, s.modelName)
+	}
 	if avgPrefillTimeMs < 0 {
 		klog.V(4).InfoS("failed to get RequestPrefillTimeSeconds for pod", "pod", pod.Name)
 		avgPrefillTimeMs = s.estimatePrefill(512)
@@ -478,12 +622,15 @@ type tokenLoadScorer struct {
 // PrefixHashes returns nil because this policy does not use the prefix cache.
 func (s tokenLoadScorer) PrefixHashes() []uint64 { return nil }
 
-func (s tokenLoadScorer) ScorePod(pod *v1.Pod, reqCnt, _ float64) float64 {
+func (s tokenLoadScorer) ScorePod(pod *v1.Pod, reqCnt, maxRequestCount float64) float64 {
+	return s.ScorePodByKey(pod, utils.GeneratePodKey(pod.Namespace, pod.Name), reqCnt, maxRequestCount)
+}
+
+func (s tokenLoadScorer) ScorePodByKey(pod *v1.Pod, podKey string, reqCnt, _ float64) float64 {
 	if s.tracker == nil {
 		// No ledger to read; every pod ties and the caller's tie-break applies.
 		return 0
 	}
-	podKey := utils.GeneratePodKey(pod.Namespace, pod.Name)
 	score := s.tracker.GetPriorityWithKVWeight(podKey, s.kvWeight)
 	if klog.V(4).Enabled() {
 		active, kv := s.tracker.GetLoad(podKey)
@@ -603,14 +750,20 @@ func NewHybridCacheLoadPrefillPolicy(tok tokenizer.Tokenizer, prefixCacheIndexer
 	}
 }
 
-// Prepare tokenizes routingCtx.PrefixText() and looks it up in the prefix cache,
-// exactly as prefix_cache does; the load side is read at ScorePod time.
+// SeedPrefixMatch tokenizes with p.tok and queries p.prefixCacheIndexer so the
+// PD candidate stage and Prepare share one tokenization and index lookup.
+func (p *hybridCacheLoadPrefillPolicy) SeedPrefixMatch(routingCtx *types.RoutingContext, readyPodsMap map[string]struct{}) (map[string]int, []uint64, bool) {
+	return seedPDPrefixMatch(routingCtx, p.tok, p.prefixCacheIndexer, readyPodsMap)
+}
+
+// Prepare tokenizes routingCtx.PrefixText() and looks it up in the prefix cache
+// (reusing a matching SeededPrefixMatch when available), exactly as prefix_cache
+// does; the load side is read at ScorePod time.
 func (p *hybridCacheLoadPrefillPolicy) Prepare(routingCtx *types.RoutingContext, _ []*v1.Pod, readyPodsMap map[string]struct{}) (PrefillScorer, error) {
-	tokens, err := p.tok.TokenizeInputText(routingCtx.PrefixText())
+	matchedPods, hashes, _, err := matchPDPrefix(routingCtx, p.tok, p.prefixCacheIndexer, readyPodsMap, false)
 	if err != nil {
 		return nil, err
 	}
-	matchedPods, hashes := p.prefixCacheIndexer.MatchPrefix(tokens, routingCtx.Model, readyPodsMap)
 	overrides := routingCtx.PDOverrides()
 	return &hybridCacheLoadScorer{
 		tracker: p.tracker,
@@ -647,8 +800,11 @@ func (s *hybridCacheLoadScorer) PrefixMatchPercent(podKey string) int {
 	return ClampMinMatch(s.matchedPods[podKey], s.cfg.MinMatchPct)
 }
 
-func (s *hybridCacheLoadScorer) ScorePod(pod *v1.Pod, reqCnt, _ float64) float64 {
-	podKey := utils.GeneratePodKey(pod.Namespace, pod.Name)
+func (s *hybridCacheLoadScorer) ScorePod(pod *v1.Pod, reqCnt, maxRequestCount float64) float64 {
+	return s.ScorePodByKey(pod, utils.GeneratePodKey(pod.Namespace, pod.Name), reqCnt, maxRequestCount)
+}
+
+func (s *hybridCacheLoadScorer) ScorePodByKey(pod *v1.Pod, podKey string, reqCnt, _ float64) float64 {
 	matchPct := s.PrefixMatchPercent(podKey)
 	r := float64(matchPct) / 100
 	discount := 1 - r*r*s.cfg.Factor

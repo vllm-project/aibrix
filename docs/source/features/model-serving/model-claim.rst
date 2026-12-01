@@ -597,10 +597,11 @@ room.
 Failures
 --------
 
-Each engine is a separate process, so a crash stops only that engine. The
-runtime agent restarts it on the same port after 2, 4, 8, 16 and 32 seconds,
-up to five times over the engine's life. While it restarts, the model is off
-the route, and the other models on the Pod keep serving.
+Each engine is a separate process, so a crash stops only that engine. If an
+engine crashes while it is awake, the runtime agent restarts it on the same
+port after 2, 4, 8, 16 and 32 seconds. This happens up to five times over the
+engine's life. While it restarts, the model is off the route, and the other
+models on the Pod keep serving.
 
 A vLLM engine also counts as crashed when it fails its health check for a
 minute after it was ready. This happens, for example, when the EngineCore dies
@@ -608,12 +609,36 @@ while the API server keeps running. The runtime agent then stops all of the
 engine's processes and restarts it the same way. An engine that is still
 starting has no such limit, since loading a model can take a while.
 
+A sleeping engine is not restarted in place, since it would come back awake
+without the room that the controller makes for a wake. If its process exits
+while it sleeps, the runtime agent marks it failed. An engine can also die
+while it wakes, for example when its EngineCore runs out of memory. The wake
+then fails, and the agent checks the engine. If its process has exited, or it
+fails three health checks in a row, the agent stops all of its processes and
+marks it failed.
+
 An engine that crashes again after its fifth restart has failed permanently,
-and its claim gets an ``EngineFailed`` Event. If another Pod has room, the
-controller stops the engine and starts the claim there at once. Otherwise, the
-claim reads ``Failed`` with ``EngineFailed``, and its ``Scheduled`` condition
-says why it cannot move. The engine's ``last_error`` in the runtime snapshot
-says why it crashed.
+and so has a sleeping or waking engine that died. Its claim gets an
+``EngineFailed`` Event. If another Pod has room, the controller stops the
+engine and starts the claim there at once. Otherwise, the claim reads
+``Failed`` with ``EngineFailed``, and its ``Scheduled`` condition says why it
+cannot move. The engine's ``last_error`` in the runtime snapshot says why it
+crashed.
+
+An engine can also stay off the route without crashing, because it never gets
+ready or its KV limit does not take. The controller gives such an engine 30
+minutes, and it measures that time in two ways. One count starts at the
+engine's last change of state, such as its start, getting ready or a restart,
+as the runtime agent reports it. The other starts when the controller first
+sees the engine off the route. The shorter count decides, so an engine that
+served for hours and then lost its route still gets the full 30 minutes. The
+controller keeps the second count in memory. A restart of the controller starts
+it over, which can only delay a timeout.
+
+When the time is up, the claim reads ``Failed`` and gets an
+``ActivationTimedOut`` Event. The controller then stops the engine and asks
+again until the runtime agent takes the stop. After that, if another Pod has
+room, the controller starts the claim there.
 
 If the runtime agent crashes, its engines keep running. The image restarts the
 agent, which takes the engines back from ``/var/run/aibrix`` with their ports
@@ -691,7 +716,8 @@ Status
    * - ``Sleeping``
      - The engine is asleep, and a request wakes it.
    * - ``Failed``
-     - The engine failed permanently (``EngineFailed``), could not be started
+     - The engine failed permanently (``EngineFailed``), did not get on the
+       route in time (``ActivationTimedOut``), could not be started
        (``ActivateFailed``) or is moving to another Pod (``Moving``), or the
        engine arguments are invalid (``InvalidEngineConfig``).
 
@@ -907,6 +933,9 @@ A claim stays ``Activating``
 
       kubectl logs <pod> -c aibrix-runtime
       kubectl exec <pod> -c aibrix-runtime -- curl -s localhost:8080/v1/runtime/snapshot
+
+   If the engine stays off the route past its timeout, the controller stops it,
+   as `Failures`_ explains.
 
 A Pod is turned away because an engine there "answers to no claim"
    The controller cannot tell what such an engine holds on the GPU, so it

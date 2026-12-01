@@ -71,8 +71,11 @@ type fakeRuntime struct {
 	deactivateErr   error
 	deactivateErrOn map[string]error
 	deactivatedOn   []string
-	kvLimitCalls    []SetKVLimitRequest
-	sleepCalls      []SleepRequest
+	// onDeactivate, when set, runs on every stop the runtime takes, as a
+	// runtime changes what its snapshot reports.
+	onDeactivate func(podIP string)
+	kvLimitCalls []SetKVLimitRequest
+	sleepCalls   []SleepRequest
 	// onSleep, when set, runs on every sleep, as a runtime changes what its
 	// snapshot reports.
 	onSleep func(*SleepRequest)
@@ -166,6 +169,9 @@ func (f *fakeRuntime) Deactivate(_ context.Context, podIP string, _ int, req *De
 		return err
 	}
 	delete(f.models, req.ModelName)
+	if f.onDeactivate != nil {
+		f.onDeactivate(podIP)
+	}
 	return nil
 }
 
@@ -1469,6 +1475,32 @@ func TestListCandidateWarmPods(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, 1)
 	assert.Equal(t, "ready", got[0].Name)
+}
+
+func TestListCandidateWarmPodsEmptySelectorKeepsWarmPoolEligibility(t *testing.T) {
+	// Legacy claims can carry an empty selector. It broadens the pool query,
+	// but must not bypass namespace or warm-pod eligibility checks.
+	claim := sampleModelClaim()
+	claim.Spec.PodSelector = &metav1.LabelSelector{}
+	otherNamespace := warmPod("other-namespace", "pool-a", true, corev1.PodRunning)
+	otherNamespace.Namespace = "another-namespace"
+	withoutIP := warmPod("without-ip", "pool-a", true, corev1.PodRunning)
+	withoutIP.Status.PodIP = ""
+	r, _ := newReconciler(t,
+		warmPod("pool-a", "pool-a", true, corev1.PodRunning),
+		warmPod("pool-b", "pool-b", true, corev1.PodRunning),
+		warmPod("not-enabled", "pool-a", false, corev1.PodRunning),
+		warmPod("pending", "pool-a", true, corev1.PodPending),
+		otherNamespace, withoutIP,
+	)
+
+	got, err := r.listCandidateWarmPods(context.Background(), claim)
+	require.NoError(t, err)
+	names := make([]string, 0, len(got))
+	for _, pod := range got {
+		names = append(names, pod.Name)
+	}
+	assert.ElementsMatch(t, []string{"pool-a", "pool-b"}, names)
 }
 
 func TestListCandidateWarmPodsFiltersMismatchedVLLMParallelism(t *testing.T) {
