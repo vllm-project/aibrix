@@ -232,3 +232,14 @@ func TestDecodeTableFor_RefusesSeedMismatch(t *testing.T) {
 	assert.Nil(t, decodeTableFor(custom), "a prefill table with another seed must disable decode affinity")
 	assert.Nil(t, decodeTableFor(nil))
 }
+
+// With affinity off, a request its decode pod rejects credits no pod either.
+func TestDecodePrefixAffinity_RejectedRequestCreditsNoPodFlagOff(t *testing.T) {
+	r, _, _ := newHybridCacheLoadTestRouter(t, openGateClient(), pd.HybridCacheLoadConfig{Factor: 0.5})
+	ctx := hybridRequest(t, "rejected-off", 4000, "")
+	ctx.SetTargetAdmitter(func(*v1.Pod) error { return types.ErrTargetReplicaInflightExceeded })
+
+	_, err := r.Route(ctx, decodeCreditPodList())
+	require.ErrorIs(t, err, types.ErrTargetReplicaInflightExceeded)
+	assert.Empty(t, queuedPrefixJobs(r), "a rejected request must not credit any pod")
+}

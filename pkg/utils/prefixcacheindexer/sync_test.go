@@ -347,6 +347,17 @@ func TestPrefixHashTableSyncable_Namespace(t *testing.T) {
 	assert.Equal(t, prefixCacheNamespace, s.Namespace())
 }
 
+// The decode table syncs under its own namespace, and a Syncable built
+// without a constructor falls back to the prefill namespace.
+func TestPrefixHashTableSyncable_DecodeNamespaceAndFallback(t *testing.T) {
+	decode := NewDecodePrefixHashTableSyncable(NewPrefixHashTable())
+	assert.Equal(t, prefixCacheDecodeNamespace, decode.Namespace())
+	assert.NotEqual(t, prefixCacheNamespace, decode.Namespace(), "decode and prefill entries must never share a namespace")
+
+	bare := &PrefixHashTableSyncable{Table: NewPrefixHashTable()}
+	assert.Equal(t, prefixCacheNamespace, bare.Namespace())
+}
+
 func TestPrefixHashTableSyncable_GetSnapshot(t *testing.T) {
 	cache, hashes := newTableWithBlocks(t)
 	s := NewPrefixHashTableSyncable(cache)
