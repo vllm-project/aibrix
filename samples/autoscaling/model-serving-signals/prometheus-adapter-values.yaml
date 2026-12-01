@@ -1,0 +1,27 @@
+prometheus:
+  url: http://prometheus-kube-prometheus-prometheus.prometheus.svc
+  port: 9090
+
+metricsRelistInterval: 15s
+extraArguments:
+- --metrics-max-age=1m
+
+rules:
+  default: false
+  custom:
+  - seriesQuery: 'gen_ai_server_request_queued{namespace!="",pod!="",serving_role="unified"}'
+    resources:
+      overrides:
+        namespace:
+          resource: namespace
+        pod:
+          resource: pod
+    name:
+      matches: '^gen_ai_server_request_queued$'
+      as: gen_ai_server_request_queued
+    # Check raw sample age before grouping. The sample ServiceMonitor scrapes every 5s.
+    metricsQuery: >-
+      sum by (<<.GroupBy>>) (
+        <<.Series>>{<<.LabelMatchers>>,serving_role="unified"}
+        and (time() - timestamp(<<.Series>>{<<.LabelMatchers>>,serving_role="unified"}) < 20)
+      )
