@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1283,6 +1284,26 @@ python_gc_objects_collected_total{generation="0"} 12
 
 		_, err := fetcher.FetchTypedMetric(ctx, endpoint, EngineNameVLLM, "omni-pod", NumRequestsRunning)
 		require.Error(t, err)
+	})
+
+	t.Run("nil family map entries do not panic", func(t *testing.T) {
+		metricDef := Metrics[NumRequestsRunning]
+
+		assert.Equal(t, "vllm:num_requests_running", resolveRawMetricName(
+			map[string]*dto.MetricFamily{
+				"vllm:num_requests_running":      nil,
+				"vllm_omni:num_requests_running": nil,
+			},
+			NumRequestsRunning, EngineNameVLLM, "vllm:num_requests_running", metricDef,
+		))
+
+		assert.Equal(t, "vllm_omni:num_requests_running", resolveRawMetricName(
+			map[string]*dto.MetricFamily{
+				"vllm:num_requests_running":      nil,
+				"vllm_omni:num_requests_running": {Metric: []*dto.Metric{{}}},
+			},
+			NumRequestsRunning, EngineNameVLLM, "vllm:num_requests_running", metricDef,
+		))
 	})
 }
 

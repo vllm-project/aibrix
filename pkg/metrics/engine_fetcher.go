@@ -409,11 +409,11 @@ func rawMetricFallback(metricName, engineType string, metricDef Metric) (string,
 // metricName/engineType, preferring the primary mapping and falling back to
 // rawMetricFallback only when the primary family has no samples in the scrape.
 func resolveRawMetricName(allMetrics map[string]*dto.MetricFamily, metricName, engineType, primaryRawName string, metricDef Metric) string {
-	if family, exists := allMetrics[primaryRawName]; exists && len(family.Metric) > 0 {
+	if family, exists := allMetrics[primaryRawName]; exists && family != nil && len(family.Metric) > 0 {
 		return primaryRawName
 	}
 	if fallback, ok := rawMetricFallback(metricName, engineType, metricDef); ok {
-		if family, exists := allMetrics[fallback]; exists && len(family.Metric) > 0 {
+		if family, exists := allMetrics[fallback]; exists && family != nil && len(family.Metric) > 0 {
 			return fallback
 		}
 	}
