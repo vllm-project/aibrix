@@ -451,12 +451,21 @@ func (c *ModelConfigProfiles) Validate() error {
 	return nil
 }
 
-// validateSessionLimits enforces the load-time session-limit bounds: when both
-// the session and model fields are set, the session limit must be <= the model
-// limit. Either session field may be set alone. requestsPerSecondPerReplica is
-// not checked here because the effective model RPS depends on replica count.
+// validateSessionLimits enforces the load-time session-limit bounds: a
+// negative session limit is rejected, and when both the session and model
+// fields are set, the session limit must be <= the model limit. Either
+// session field may be set alone. requestsPerSecondPerReplica is not checked
+// here because the effective model RPS depends on replica count.
 func (p *ModelConfigProfile) validateSessionLimits(profileName string) error {
 	var errs []string
+	if p.RequestsPerSecondPerSession < 0 {
+		errs = append(errs, fmt.Sprintf("profile %q: requestsPerSecondPerSession (%g) must be >= 0",
+			profileName, p.RequestsPerSecondPerSession))
+	}
+	if p.RequestsInflightPerSession < 0 {
+		errs = append(errs, fmt.Sprintf("profile %q: requestsInflightPerSession (%d) must be >= 0",
+			profileName, p.RequestsInflightPerSession))
+	}
 	if p.RequestsPerSecondPerSession > 0 && p.RequestsPerSecond > 0 &&
 		p.RequestsPerSecondPerSession > float64(p.RequestsPerSecond) {
 		errs = append(errs, fmt.Sprintf("profile %q: requestsPerSecondPerSession (%g) must be <= requestsPerSecond (%d)",

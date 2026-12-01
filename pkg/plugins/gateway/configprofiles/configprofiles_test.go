@@ -674,6 +674,21 @@ func TestParseModelConfigSessionLimits(t *testing.T) {
 			json:    `{"profiles":{"default":{"requestsPerSecondPerReplica":2,"requestsPerSecondPerSession":5}}}`,
 			wantRPS: 5,
 		},
+		{
+			name:    "negative session rps is rejected",
+			json:    `{"profiles":{"default":{"requestsPerSecondPerSession":-1}}}`,
+			wantErr: `profile "default": requestsPerSecondPerSession (-1) must be >= 0`,
+		},
+		{
+			name:    "negative session inflight is rejected",
+			json:    `{"profiles":{"default":{"requestsInflightPerSession":-1}}}`,
+			wantErr: `profile "default": requestsInflightPerSession (-1) must be >= 0`,
+		},
+		{
+			name:    "one invalid profile rejects the whole config",
+			json:    `{"profiles":{"default":{"requestsPerSecondPerSession":5},"strict":{"requestsInflightPerSession":-1}}}`,
+			wantErr: `profile "strict": requestsInflightPerSession (-1) must be >= 0`,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
