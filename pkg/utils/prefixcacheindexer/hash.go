@@ -59,6 +59,30 @@ func GetSharedPrefixHashTable() *PrefixHashTable {
 	return sharedInstance
 }
 
+var (
+	sharedDecodeOnce     sync.Once
+	sharedDecodeInstance *PrefixHashTable
+)
+
+// GetSharedDecodePrefixHashTable returns the process-wide decode-side prefix
+// table (issue #3696): it records what each decode pod likely holds, so a
+// decode pick can prefer the pod already holding a session's prefix. It is a
+// separate table from the prefill one so prefill and decode matches never mix.
+func GetSharedDecodePrefixHashTable() *PrefixHashTable {
+	sharedDecodeOnce.Do(func() {
+		// Decode credits are computed by the prefill scorer with the shared
+		// prefill table's seed; the decode table must hash with the same seed
+		// or the credits it records never match.
+		sharedDecodeInstance = NewPrefixHashTableWithSeed(GetSharedPrefixHashTable().Seed())
+	})
+	return sharedDecodeInstance
+}
+
+// Seed returns the seed this table hashes prefixes with.
+func (c *PrefixHashTable) Seed() uint64 {
+	return c.seed
+}
+
 type PrefixHashTable struct {
 	mu       sync.RWMutex
 	seed     uint64
@@ -105,7 +129,13 @@ func prefixCacheHashSeed() uint64 {
 }
 
 func NewPrefixHashTable() *PrefixHashTable {
-	seed := prefixCacheHashSeed()
+	return NewPrefixHashTableWithSeed(prefixCacheHashSeed())
+}
+
+// NewPrefixHashTableWithSeed returns a table that hashes with the given seed.
+// Tables that exchange hashes, such as the prefill and decode tables credited
+// from one request, must share a seed or credits never match.
+func NewPrefixHashTableWithSeed(seed uint64) *PrefixHashTable {
 	klog.InfoS("prefix_cache_hash_table_configurations",
 		"prefix_cache_hash_seed", seed,
 		"statesync_enabled", utils.LoadEnvBool(envStateSyncEnabled, false),

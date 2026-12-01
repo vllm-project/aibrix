@@ -47,6 +47,7 @@ import (
 	"github.com/vllm-project/aibrix/pkg/metrics"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway"
 	routing "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
+	pdrouter "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/pd/router"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/drain"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/statesync"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
@@ -364,6 +365,11 @@ func runGateway() {
 		table.EnableDeltaSync()
 		syncManager = statesync.New(redisClient)
 		syncManager.Register(prefixcacheindexer.NewPrefixHashTableSyncable(table))
+		if pdrouter.DecodePrefixAffinityEnabled() {
+			decodeTable := prefixcacheindexer.GetSharedDecodePrefixHashTable()
+			decodeTable.EnableDeltaSync()
+			syncManager.Register(prefixcacheindexer.NewDecodePrefixHashTableSyncable(decodeTable))
+		}
 		syncManager.Start()
 	} else {
 		klog.InfoS("statesync disabled; set AIBRIX_STATESYNC_ENABLED=true to enable cross-replica state sync")

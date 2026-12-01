@@ -216,24 +216,35 @@ func (c *PrefixHashTable) ApplyRemoteForSync(ctx context.Context, id string, dat
 	return nil
 }
 
-const prefixCacheNamespace = "prefixcache"
+const (
+	prefixCacheNamespace       = "prefixcache"
+	prefixCacheDecodeNamespace = "prefixcache_decode"
+)
 
 // PrefixHashTableSyncable adapts PrefixHashTable to syncable.Syncable so it can
 // be registered with statesync.Manager for cross-replica sync.
 type PrefixHashTableSyncable struct {
-	Table *PrefixHashTable
+	Table     *PrefixHashTable
+	namespace string
 }
 
 // NewPrefixHashTableSyncable returns a Syncable for the given table. Register
 // it with statesync.Manager. EncodeBlockForSync supports optional write-through;
 // default integration uses periodic delta sync only.
 func NewPrefixHashTableSyncable(table *PrefixHashTable) syncable.Syncable {
-	return &PrefixHashTableSyncable{Table: table}
+	return &PrefixHashTableSyncable{Table: table, namespace: prefixCacheNamespace}
+}
+
+// NewDecodePrefixHashTableSyncable returns a Syncable for the decode-side
+// prefix table (issue #3696), under its own namespace so decode and prefill
+// entries never mix in the shared store.
+func NewDecodePrefixHashTableSyncable(table *PrefixHashTable) syncable.Syncable {
+	return &PrefixHashTableSyncable{Table: table, namespace: prefixCacheDecodeNamespace}
 }
 
 // Namespace implements syncable.Syncable.
 func (p *PrefixHashTableSyncable) Namespace() string {
-	return prefixCacheNamespace
+	return p.namespace
 }
 
 // GetSnapshot implements syncable.Syncable.

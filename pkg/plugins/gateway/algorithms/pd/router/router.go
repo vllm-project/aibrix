@@ -121,7 +121,16 @@ var (
 	aibrixPrefillScorePolicy string = utils.LoadEnv("AIBRIX_PREFILL_SCORE_POLICY", pd.PrefillScorePolicyPrefixCache)
 	// decode pod scoring strategy: "load_balancing" or "least_request"
 	aibrixDecodeScorePolicy string = utils.LoadEnv("AIBRIX_DECODE_SCORE_POLICY", pd.ScorePolicyLoadBalancing)
+	// credit the selected decode pod with the request's prefix hashes too, so a
+	// later decode pick can prefer the pod already holding a session's prefix
+	// (issue #3696); off by default, so routing is unchanged unless enabled
+	aibrixDecodePrefixAffinity = utils.LoadEnvBool("AIBRIX_DECODE_PREFIX_AFFINITY", false)
 )
+
+// DecodePrefixAffinityEnabled reports whether decode prefix crediting is on
+// (AIBRIX_DECODE_PREFIX_AFFINITY). Startup wiring uses it to decide whether to
+// sync the decode-side prefix table across replicas.
+func DecodePrefixAffinityEnabled() bool { return aibrixDecodePrefixAffinity }
 
 // loadBalancingDecodePolicy is shared for nil-policy fallback and invalid-score fallback (stateless type).
 var loadBalancingDecodePolicy = pd.LoadBalancingDecodePolicy{}
@@ -242,21 +251,25 @@ func (r *pdRouter) effectiveScorePolicies(routingCtx *types.RoutingContext) (pd.
 type pdRouter struct {
 	// sharedDecodeLedger is set when the decode ledger is shared with the other
 	// gateway replicas (see AIBRIX_TOKEN_LOAD_SHARED_LEDGER).
-	sharedDecodeLedger    sharedDecodeLedgerCache
-	cache                 cache.Cache
-	prefillPolicy         pd.PrefillScorePolicy
-	decodePolicy          pd.DecodeScorePolicy
-	prefixCacheIndexer    *prefixcacheindexer.PrefixHashTable
-	prefillRequestTracker *pd.PrefillRequestTracker
-	pendingDecodeTracker  *pd.PendingDecodeTracker
-	httpClient            *http.Client
-	prefixUpdateCh        chan prefixUpdateJob
-	countersMu            sync.RWMutex
-	selectionCounts       map[string]int64
-	podSelector           selector.PodSelector
-	prefillExecutor       prefill.PrefillExecutor
-	encodeExecutor        *encode.Executor
-	trtHandler            *engine.TRTLLMHandler
+	sharedDecodeLedger sharedDecodeLedgerCache
+	cache              cache.Cache
+	prefillPolicy      pd.PrefillScorePolicy
+	decodePolicy       pd.DecodeScorePolicy
+	prefixCacheIndexer *prefixcacheindexer.PrefixHashTable
+	// decodePrefixCacheIndexer records what each decode pod likely holds
+	// (issue #3696). It is credited post-admission only when
+	// AIBRIX_DECODE_PREFIX_AFFINITY is on; a nil table drops decode credits.
+	decodePrefixCacheIndexer *prefixcacheindexer.PrefixHashTable
+	prefillRequestTracker    *pd.PrefillRequestTracker
+	pendingDecodeTracker     *pd.PendingDecodeTracker
+	httpClient               *http.Client
+	prefixUpdateCh           chan prefixUpdateJob
+	countersMu               sync.RWMutex
+	selectionCounts          map[string]int64
+	podSelector              selector.PodSelector
+	prefillExecutor          prefill.PrefillExecutor
+	encodeExecutor           *encode.Executor
+	trtHandler               *engine.TRTLLMHandler
 
 	// pendingPrefixCredits holds the prefix-cache credit selection chose for a
 	// request's prefill pod, keyed by request ID. Selection runs under the
@@ -465,18 +478,19 @@ func NewPDRouterWithCacheAndPrefixIndexer(c cache.Cache, sharedPrefixTable *pref
 	}
 
 	r := &pdRouter{
-		trtHandler:            trtHandler,
-		cache:                 c,
-		prefillPolicy:         policy,
-		decodePolicy:          decodePol,
-		prefixCacheIndexer:    sharedPrefixTable,
-		prefillRequestTracker: pd.NewPrefillRequestTracker(),
-		pendingDecodeTracker:  pd.NewPendingDecodeTracker(),
-		tokenLoadTracker:      tokenLoadTracker,
-		bucketServe:           bucketServeTracker,
-		httpClient:            httpClient,
-		prefixUpdateCh:        make(chan prefixUpdateJob, 1024),
-		selectionCounts:       make(map[string]int64),
+		trtHandler:               trtHandler,
+		cache:                    c,
+		prefillPolicy:            policy,
+		decodePolicy:             decodePol,
+		prefixCacheIndexer:       sharedPrefixTable,
+		decodePrefixCacheIndexer: prefixcacheindexer.GetSharedDecodePrefixHashTable(),
+		prefillRequestTracker:    pd.NewPrefillRequestTracker(),
+		pendingDecodeTracker:     pd.NewPendingDecodeTracker(),
+		tokenLoadTracker:         tokenLoadTracker,
+		bucketServe:              bucketServeTracker,
+		httpClient:               httpClient,
+		prefixUpdateCh:           make(chan prefixUpdateJob, 1024),
+		selectionCounts:          make(map[string]int64),
 	}
 	r.podSelector = selector.NewDefaultSelector(r.filterPrefillDecodePods)
 	r.prefillExecutor = prefill.NewDefaultExecutor(httpClient, r.prefillRequestTracker,
@@ -658,6 +672,9 @@ func (r *pdRouter) Route(ctx *types.RoutingContext, readyPodList types.PodList) 
 	if hasCredit {
 		job := credit.(prefixUpdateJob)
 		r.enqueuePrefixUpdate(job.prefixHashes, job.model, job.pod)
+		if job.decodePod != "" {
+			r.enqueueDecodePrefixUpdate(job.prefixHashes, job.model, job.decodePod)
+		}
 	}
 
 	if prefillPod != nil {
@@ -1959,11 +1976,15 @@ func (r *pdRouter) recordPDSelection(routingCtx *types.RoutingContext, prefixHas
 	targetDecodePod *v1.Pod, targetDecodeKey string,
 ) {
 	if len(prefixHashes) > 0 {
-		r.pendingPrefixCredits.Store(routingCtx.TrackerKey(), prefixUpdateJob{
+		job := prefixUpdateJob{
 			prefixHashes: append([]uint64(nil), prefixHashes...),
 			model:        routingCtx.Model,
 			pod:          targetPrefillKey,
-		})
+		}
+		if aibrixDecodePrefixAffinity {
+			job.decodePod = targetDecodeKey
+		}
+		r.pendingPrefixCredits.Store(routingCtx.TrackerKey(), job)
 	}
 
 	r.countersMu.Lock()
@@ -1983,18 +2004,44 @@ type prefixUpdateJob struct {
 	prefixHashes []uint64
 	model        string
 	pod          string
+	// decodePod, set only when AIBRIX_DECODE_PREFIX_AFFINITY is on, is the
+	// decode pod the same prefix should be credited to in the decode table
+	// (issue #3696). It travels with the pending prefill credit so a rejected
+	// request credits neither pod.
+	decodePod string
+	// forDecode routes a queued job to the decode-side table.
+	forDecode bool
 }
 
 func (r *pdRouter) startPrefixUpdater() {
 	// single worker to serialize updates, minimizing lock contention in the indexer
 	go func() {
 		for job := range r.prefixUpdateCh {
+			if job.forDecode {
+				if r.decodePrefixCacheIndexer != nil {
+					r.decodePrefixCacheIndexer.AddPrefix(job.prefixHashes, job.model, job.pod)
+				}
+				continue
+			}
 			r.prefixCacheIndexer.AddPrefix(job.prefixHashes, job.model, job.pod)
 		}
 	}()
 }
 
 func (r *pdRouter) enqueuePrefixUpdate(prefixHashes []uint64, model, pod string) {
+	r.enqueuePrefixUpdateFor(prefixHashes, model, pod, false)
+}
+
+// enqueueDecodePrefixUpdate queues a credit for the decode-side table. It is a
+// no-op when the router has no decode table (e.g. tests that did not set one).
+func (r *pdRouter) enqueueDecodePrefixUpdate(prefixHashes []uint64, model, pod string) {
+	if r.decodePrefixCacheIndexer == nil {
+		return
+	}
+	r.enqueuePrefixUpdateFor(prefixHashes, model, pod, true)
+}
+
+func (r *pdRouter) enqueuePrefixUpdateFor(prefixHashes []uint64, model, pod string, forDecode bool) {
 	// copy slice to avoid data races if caller reuses the backing array
 	copyHashes := append([]uint64(nil), prefixHashes...)
 	select {
@@ -2002,6 +2049,7 @@ func (r *pdRouter) enqueuePrefixUpdate(prefixHashes []uint64, model, pod string)
 		prefixHashes: copyHashes,
 		model:        model,
 		pod:          pod,
+		forDecode:    forDecode,
 	}:
 		// enqueued
 	default:
