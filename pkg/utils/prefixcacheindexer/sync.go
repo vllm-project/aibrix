@@ -244,6 +244,9 @@ func NewDecodePrefixHashTableSyncable(table *PrefixHashTable) syncable.Syncable 
 
 // Namespace implements syncable.Syncable.
 func (p *PrefixHashTableSyncable) Namespace() string {
+	if p.namespace == "" {
+		return prefixCacheNamespace
+	}
 	return p.namespace
 }
 

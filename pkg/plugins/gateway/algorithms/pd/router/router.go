@@ -489,8 +489,13 @@ func NewPDRouterWithCacheAndPrefixIndexer(c cache.Cache, sharedPrefixTable *pref
 		tokenLoadTracker:         tokenLoadTracker,
 		bucketServe:              bucketServeTracker,
 		httpClient:               httpClient,
-		prefixUpdateCh:           make(chan prefixUpdateJob, 1024),
+		prefixUpdateCh:           make(chan prefixUpdateJob, 2048), // prefill + decode credits
 		selectionCounts:          make(map[string]int64),
+	}
+	if r.prefixCacheIndexer != nil && r.decodePrefixCacheIndexer != nil &&
+		r.prefixCacheIndexer.Seed() != r.decodePrefixCacheIndexer.Seed() {
+		klog.InfoS("prefix hash table seed mismatch: decode prefix affinity will never match",
+			"prefillSeed", r.prefixCacheIndexer.Seed(), "decodeSeed", r.decodePrefixCacheIndexer.Seed())
 	}
 	r.podSelector = selector.NewDefaultSelector(r.filterPrefillDecodePods)
 	r.prefillExecutor = prefill.NewDefaultExecutor(httpClient, r.prefillRequestTracker,
