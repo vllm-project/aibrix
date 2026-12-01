@@ -217,10 +217,8 @@ func TestSetupCounterMetricsForTest(t *testing.T) {
 }
 
 func TestSetHistogramMetric(t *testing.T) {
-	registry := prometheus.NewRegistry()
-	prometheus.DefaultRegisterer = registry
-	prometheus.DefaultGatherer = registry
-	customHistograms = make(map[string]*histogramCollector)
+	registry, restore := SwapDefaultRegistryForTest()
+	t.Cleanup(restore)
 
 	hv := &HistogramMetricValue{
 		Sum:   3,
@@ -304,7 +302,8 @@ func podQuantileSeries(t *testing.T, name, pod string) int {
 }
 
 func TestEmitHistogramWithoutObservationsExportsNoQuantiles(t *testing.T) {
-	prometheus.DefaultRegisterer = prometheus.NewRegistry()
+	_, restore := SwapDefaultRegistryForTest()
+	t.Cleanup(restore)
 	ctx := &types.RoutingContext{}
 	quantiles := []string{"_p50", "_p90", "_p99"}
 	empty := func() *HistogramMetricValue {
@@ -332,15 +331,8 @@ func TestEmitHistogramWithoutObservationsExportsNoQuantiles(t *testing.T) {
 }
 
 func TestEngineHistogramsWithDifferentLabelsExportAndRetireIndependently(t *testing.T) {
-	registry := prometheus.NewRegistry()
-	previousRegisterer := prometheus.DefaultRegisterer
-	previousHistograms := customHistograms
-	prometheus.DefaultRegisterer = registry
-	customHistograms = make(map[string]*histogramCollector)
-	t.Cleanup(func() {
-		prometheus.DefaultRegisterer = previousRegisterer
-		customHistograms = previousHistograms
-	})
+	registry, restore := SwapDefaultRegistryForTest()
+	t.Cleanup(restore)
 
 	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "warm", Namespace: "test"}}
 	first := &types.RoutingContext{Model: "first"}
