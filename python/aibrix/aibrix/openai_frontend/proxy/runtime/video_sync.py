@@ -110,7 +110,7 @@ class VideoSyncJob:
         self,
         *,
         query: str,
-        return_metadata: Optional[Callable[[], bool]] = None,
+        return_metadata: bool = False,
         **kwargs: Any,
     ) -> httpx.Response:
         self._create_task = asyncio.create_task(self._create(query=query, **kwargs))
@@ -175,7 +175,7 @@ class VideoSyncJob:
                         finally:
                             await await_thread_completion(response.aclose())
 
-                if return_metadata is not None and return_metadata():
+                if return_metadata:
                     return response
 
                 headers = {

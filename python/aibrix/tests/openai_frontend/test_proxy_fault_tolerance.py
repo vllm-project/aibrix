@@ -1250,7 +1250,7 @@ class TestOutputWriter:
                     asyncio.CancelledError if outcome == "cancel" else OutputWriteError
                 ):
                     await task
-                assert not uploaded
+                assert uploaded == ([b"video"] if outcome == "cancel" else [])
             assert finished.is_set() and readers[0].closed and not source.exists()
         finally:
             release.set()
@@ -1275,16 +1275,18 @@ class TestOutputWriter:
         reader_used = []
 
         async def put(key, data, **kwargs):
-            assert isinstance(data, bytes)
             if key == "out/r.json":
+                assert isinstance(data, bytes)
                 store.objects[key] = data
                 return True
+            assert not isinstance(data, bytes)
 
             def blocked():
                 started.set()
                 try:
                     assert release.wait(5)
-                    assert data == b"video"
+                    assert not data.closed
+                    assert data.read(1024) == b"video"
                     raise OSError("upload failed")
                 finally:
                     finished.set()

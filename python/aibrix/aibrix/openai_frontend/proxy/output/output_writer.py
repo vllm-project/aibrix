@@ -195,6 +195,25 @@ class OutputWriter:
         self._storage = await asyncio.to_thread(self._storage_factory)
         return self._storage
 
+    async def validate_destination(self, spec: OutputRequest) -> None:
+        """Check object-storage configuration without writing a probe object.
+
+        Schema validation already covers destination syntax. Local permissions
+        and actual PUT failures are checked when the generated output is written.
+        """
+        parsed = urlparse(spec.url)
+        scheme = parsed.scheme.lower()
+        if scheme not in object_store_schemes():
+            return
+        try:
+            await self._object_storage(scheme, parsed.netloc)
+        except OutputWriteError:
+            raise
+        except Exception as exc:
+            raise OutputWriteError(
+                f"Failed to validate output destination: {type(exc).__name__}: {exc}"
+            ) from exc
+
     async def write_bundle(
         self,
         spec: OutputRequest,
@@ -579,6 +598,17 @@ class OutputWriter:
         data: Union[bytes, BinaryIO],
         content_type: str,
     ) -> str:
+        storage = await self._object_storage(scheme, bucket)
+        key = "/".join(p for p in (prefix.strip("/"), name) if p)
+        # Let storage select multipart upload from the file size. Keep the
+        # caller's reader open until all SDK workers finish, even on cancellation.
+        if not await await_thread_completion(
+            storage.put_object(key, data, content_type=content_type)
+        ):
+            raise OutputWriteError("Object storage rejected output")
+        return f"{scheme}://{bucket}/{key}"
+
+    async def _object_storage(self, scheme: str, bucket: str):
         storage = await self._env_storage()
         expected = storage_type_for_scheme(scheme)
         actual = storage.get_type()
@@ -594,14 +624,7 @@ class OutputWriter:
                 f"output.url bucket '{bucket}' does not match the configured "
                 f"storage bucket '{configured_bucket}'"
             )
-        if not isinstance(data, bytes):
-            data = await await_thread_completion(asyncio.to_thread(data.read))
-        key = "/".join(p for p in (prefix.strip("/"), name) if p)
-        if not await await_thread_completion(
-            storage.put_object(key, data, content_type=content_type)
-        ):
-            raise OutputWriteError("Object storage rejected output")
-        return f"{scheme}://{bucket}/{key}"
+        return storage
 
     async def _write_local_entries(
         self,

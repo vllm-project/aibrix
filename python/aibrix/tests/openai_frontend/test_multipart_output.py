@@ -14,9 +14,16 @@
 
 """Credential isolation and multipart compatibility across transport chunks."""
 
+import asyncio
+import tempfile
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
 import httpx
 import pytest
 
+from aibrix.openai_frontend.proxy.output import multipart_output
 from aibrix.openai_frontend.proxy.output.multipart_output import (
     MAX_METADATA_BYTES,
     MultipartOutputFilter,
@@ -173,3 +180,73 @@ def test_truncated_native_upload_is_rejected():
     parser.feed(b'--aibrix-output-test\r\nContent-Disposition: form-data; name="model"')
     with pytest.raises(ClientError, match="Incomplete"):
         parser.finish()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["create", "write", "read"])
+async def test_spooled_upload_cancel_waits_for_disk_worker(
+    monkeypatch, tmp_path, phase
+):
+    entered, release = threading.Event(), threading.Event()
+    upload = tempfile.NamedTemporaryFile(
+        mode="w+b", prefix="aibrix-video-upload-", dir=tmp_path
+    )
+
+    def pause():
+        entered.set()
+        assert release.wait(5), "test did not release the disk worker"
+
+    class File:
+        def write(self, data):
+            if phase == "write":
+                pause()
+            return upload.write(data)
+
+        def seek(self, offset):
+            return upload.seek(offset)
+
+        def read(self, size):
+            assert size == multipart_output.UPLOAD_CHUNK_SIZE_BYTES
+            if phase == "read":
+                pause()
+            return upload.read(size)
+
+        def close(self):
+            upload.close()
+
+    def create_upload(**kwargs):
+        if phase == "create":
+            pause()
+        return File()
+
+    monkeypatch.setattr(
+        multipart_output, "tempfile", SimpleNamespace(TemporaryFile=create_upload)
+    )
+
+    async def body():
+        yield multipart([("model", (None, "minimax-h3"))])
+
+    async def consume():
+        parser = MultipartOutputFilter(CONTENT_TYPE)
+        async with parser.spool(body()) as chunks:
+            async for _ in chunks:
+                pass
+
+    task = asyncio.create_task(consume())
+    try:
+        assert await asyncio.wait_for(asyncio.to_thread(entered.wait, 2), 3)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        # The event loop remains responsive; cancellation cannot close a file
+        # while a worker is creating, writing or reading it.
+        assert not task.done() and not upload.closed
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+        assert upload.closed and not Path(upload.name).exists()
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        upload.close()

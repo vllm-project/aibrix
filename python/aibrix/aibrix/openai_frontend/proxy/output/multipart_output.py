@@ -12,12 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Remove frontend output metadata while the upload streams to the engine."""
+"""Stage synchronous video uploads without forwarding frontend output metadata."""
 
 from __future__ import annotations
 
+import asyncio
 import json
-from typing import AsyncIterator, Optional
+import tempfile
+from contextlib import asynccontextmanager
+from typing import AsyncIterator, BinaryIO, Optional
 
 from python_multipart import MultipartParser
 from python_multipart.exceptions import MultipartParseError
@@ -25,12 +28,14 @@ from python_multipart.multipart import parse_options_header
 
 from aibrix.openai_frontend.schemas.output import OutputRequest
 from aibrix.openai_frontend.utils.utils import ClientError
+from aibrix.runtime.downloaders import await_thread_completion
 
 MAX_METADATA_BYTES = 64 * 1024
+UPLOAD_CHUNK_SIZE_BYTES = 64 * 1024
 
 
 class MultipartOutputFilter:
-    """Rebuild multipart framing without output parts; never spool file data."""
+    """Rebuild multipart framing without output parts, keeping bounded metadata."""
 
     def __init__(self, content_type: str) -> None:
         self._fields: dict[bytes, Optional[bytearray]] = {}
@@ -70,13 +75,49 @@ class MultipartOutputFilter:
                 "Cannot filter video multipart upload: Missing multipart boundary"
             )
 
-    async def stream(self, body: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
-        async for chunk in body:
-            if chunk:
-                forwarded = self.feed(chunk)
-                if forwarded:
-                    yield forwarded
-        self.finish()
+    @asynccontextmanager
+    async def spool(
+        self, body: AsyncIterator[bytes]
+    ) -> AsyncIterator[AsyncIterator[bytes]]:
+        """Receive the entire filtered body on disk before yielding an upload.
+
+        Disk workers must finish before cancellation closes their file. The
+        context owner must also finish any engine reader before exiting.
+        """
+        upload: Optional[BinaryIO] = None
+
+        def create_upload() -> None:
+            nonlocal upload
+            # Use a disk file even for small requests; never buffer the full body.
+            upload = tempfile.TemporaryFile(mode="w+b", prefix="aibrix-video-upload-")
+
+        try:
+            # Assign inside the worker so cancellation cannot lose the open file.
+            await await_thread_completion(asyncio.to_thread(create_upload))
+            assert upload is not None
+            async for chunk in body:
+                for offset in range(0, len(chunk), UPLOAD_CHUNK_SIZE_BYTES):
+                    forwarded = self.feed(
+                        chunk[offset : offset + UPLOAD_CHUNK_SIZE_BYTES]
+                    )
+                    if forwarded:
+                        await await_thread_completion(
+                            asyncio.to_thread(upload.write, forwarded)
+                        )
+            self.finish()
+            await await_thread_completion(asyncio.to_thread(upload.seek, 0))
+
+            async def chunks() -> AsyncIterator[bytes]:
+                assert upload is not None
+                while chunk := await await_thread_completion(
+                    asyncio.to_thread(upload.read, UPLOAD_CHUNK_SIZE_BYTES)
+                ):
+                    yield chunk
+
+            yield chunks()
+        finally:
+            if upload is not None:
+                await await_thread_completion(asyncio.to_thread(upload.close))
 
     def feed(self, chunk: bytes) -> bytes:
         if self._parser is None:
@@ -99,7 +140,7 @@ class MultipartOutputFilter:
             raise ClientError("Incomplete video multipart upload")
 
     def output_request(self) -> Optional[OutputRequest]:
-        """Resolve the frontend extension only after the engine has succeeded."""
+        """Validate the frontend extension after the complete upload is received."""
         error = self._error or self._output_error
         if error is not None:
             raise error

@@ -117,9 +117,8 @@ async def test_video_sync_null_output_returns_native_mp4(harness):
 
 
 @pytest.mark.asyncio
-async def test_video_sync_native_error_precedes_output_validation(harness):
+async def test_video_sync_native_error_is_forwarded_after_output_validation(harness):
     h = harness
-    h.set_form("{")
     h.status = 422
     h.content = b'{"detail":"Invalid video form"}'
     response = await h.client.post(PATH, content=h.body, headers=h.headers)
@@ -127,6 +126,18 @@ async def test_video_sync_native_error_precedes_output_validation(harness):
     assert response.headers["content-type"] == "application/json"
     assert h.forwarded.content == h.expected
     assert h.forwarded.headers["content-type"] == h.headers["content-type"]
+
+
+@pytest.mark.asyncio
+async def test_video_sync_output_validation_precedes_native_error(harness):
+    h = harness
+    h.set_form("{")
+    h.status = 422
+    h.content = b'{"detail":"Invalid video form"}'
+    response = await h.client.post(PATH, content=h.body, headers=h.headers)
+    assert response.status_code == 400, response.text
+    assert "Invalid 'output'" in response.json()["detail"]
+    assert h.forwarded is None
 
 
 @pytest.mark.asyncio

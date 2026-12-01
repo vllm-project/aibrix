@@ -174,9 +174,15 @@ For S3, use `STORAGE_TYPE=s3`, `STORAGE_AWS_BUCKET`,
   WebSocket requests, or multipart endpoints other than `/v1/videos/sync`.
   Ordinary background Responses still forward; the proxy does not poll them
   for persistence.
-- Synchronous video persistence needs temporary disk space for the generated
-  MP4, but not for input uploads. Object-storage writes currently load the
-  completed video into memory.
+- Synchronous video requests need temporary disk space for input uploads and
+  generated video. Staging delays generation until the upload is complete; the
+  `--http-max-input-size` limit still applies (64 MiB by default). Temporary
+  uploads are removed on success, failure, disconnect, cancellation, and shutdown.
+  S3/TOS uploads read the completed video in parts using the storage multipart
+  threshold (5 MiB by default); smaller files use a single PUT. Upload buffers
+  scale with part size and concurrent requests, rather than total video size.
+  Actual write failures, including expired pre-signed PUT URLs and local
+  permission errors, can still occur after generation.
 - Responses persistence changes the HTTP `output` type from an array to a
   receipt object; it is an opt-in AIBrix extension, not the standard SDK shape.
 - Native results require declared schema fields. Empty results and zero values

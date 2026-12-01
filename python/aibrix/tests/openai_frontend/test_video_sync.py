@@ -56,38 +56,19 @@ def isolated_video_storage(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "setting",
-    [
-        "VLLM_OMNI_SERVER_STORAGE__PATH",
-        "VLLM_OMNI_STORAGE_PATH",
-        "VLLM_OMNI_SERVER_STORAGE",
-    ],
-)
 @pytest.mark.parametrize("source", ["inherited", "engine_env"])
-async def test_video_storage_preserves_operator_path(
-    monkeypatch, tmp_path, setting, source
-):
+async def test_video_storage_preserves_operator_path(monkeypatch, tmp_path, source):
     monkeypatch.chdir(tmp_path)
-    value = (
-        '{"path":"media/videos","file_ttl":600}'
-        if setting == "VLLM_OMNI_SERVER_STORAGE"
-        else "media/videos"
-    )
+    setting = "VLLM_OMNI_SERVER_STORAGE__PATH"
+    value = "media/videos"
+    storage = '{"path":"ignored","file_ttl":600}'
     engine_env = {setting: value} if source == "engine_env" else {}
-    if setting != "VLLM_OMNI_SERVER_STORAGE":
-        monkeypatch.setenv("VLLM_OMNI_SERVER_STORAGE", '{"path":"lower-priority"}')
-    if setting == "VLLM_OMNI_SERVER_STORAGE__PATH":
-        monkeypatch.setenv("VLLM_OMNI_STORAGE_PATH", "legacy")
+    monkeypatch.setenv("VLLM_OMNI_SERVER_STORAGE", storage)
+    monkeypatch.setenv("VLLM_OMNI_STORAGE_PATH", "legacy")
     if source == "inherited":
         monkeypatch.setenv(setting, value)
     else:
-        monkeypatch.setenv(
-            setting,
-            '{"path":"inherited"}'
-            if setting == "VLLM_OMNI_SERVER_STORAGE"
-            else "inherited",
-        )
+        monkeypatch.setenv(setting, "inherited")
     original_env = engine_env.copy()
     engine = ProxyEngine(
         ["unused"],
@@ -110,13 +91,53 @@ async def test_video_storage_preserves_operator_path(
         assert engine_env == original_env
         # Injecting only PATH must leave settings such as file_ttl intact.
         effective_env = {**os.environ, **engine._subprocess._env}
-        assert effective_env[setting] == (
-            str(media_dir) if setting == "VLLM_OMNI_SERVER_STORAGE__PATH" else value
-        )
+        assert effective_env[setting] == str(media_dir)
+        assert effective_env["VLLM_OMNI_SERVER_STORAGE"] == storage
+        assert effective_env["VLLM_OMNI_STORAGE_PATH"] == "legacy"
         (media_dir / "video_gen_existing").write_bytes(b"video")
     finally:
         await engine.aclose()
     assert (media_dir / "video_gen_existing").read_bytes() == b"video"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["inherited", "engine_env"])
+@pytest.mark.parametrize("media_dir", [None, "media/videos"])
+@pytest.mark.parametrize(
+    "storage", ['{"path":"ignored","file_ttl":600}', "not json", "[]"]
+)
+async def test_video_storage_ignores_other_storage_settings(
+    monkeypatch, tmp_path, source, media_dir, storage
+):
+    monkeypatch.chdir(tmp_path)
+    settings = {
+        "VLLM_OMNI_SERVER_STORAGE": storage,
+        "VLLM_OMNI_STORAGE_PATH": "legacy",
+    }
+    engine_env = settings if source == "engine_env" else {}
+    if source == "inherited":
+        for key, value in settings.items():
+            monkeypatch.setenv(key, value)
+    engine = ProxyEngine(
+        ["unused"],
+        spec=VLLM_OMNI_SPEC,
+        engine_env=engine_env,
+        media_dir=media_dir,
+        fetch_media=False,
+    )
+    expected = tmp_path / (media_dir or "omni")
+    try:
+        assert Path(engine._media_dir) == expected
+        assert expected.is_dir()
+        effective_env = {**os.environ, **engine._subprocess._env}
+        assert effective_env["VLLM_OMNI_SERVER_STORAGE__PATH"] == str(expected)
+        for key, value in settings.items():
+            assert effective_env[key] == value
+        assert not (tmp_path / "ignored").exists()
+        assert not (tmp_path / "legacy").exists()
+    finally:
+        await engine.aclose()
+    assert expected.is_dir()
 
 
 @pytest.mark.asyncio
@@ -150,21 +171,13 @@ async def test_video_storage_uses_explicit_media_dir(
     assert media_dir.is_dir()
 
 
-@pytest.mark.parametrize(
-    "setting",
-    [
-        {"VLLM_OMNI_SERVER_STORAGE__PATH": "storage"},
-        {"VLLM_OMNI_STORAGE_PATH": "storage"},
-        {"VLLM_OMNI_SERVER_STORAGE": '{"path":"storage"}'},
-    ],
-)
-def test_video_storage_rejects_conflicting_media_dir(monkeypatch, tmp_path, setting):
+def test_video_storage_rejects_conflicting_media_dir(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     with pytest.raises(ValueError, match="Conflicting.*--proxy-media-dir"):
         ProxyEngine(
             ["unused"],
             spec=VLLM_OMNI_SPEC,
-            engine_env=setting,
+            engine_env={"VLLM_OMNI_SERVER_STORAGE__PATH": "storage"},
             media_dir="media",
         )
     assert not (tmp_path / "media").exists()

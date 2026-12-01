@@ -21,6 +21,7 @@ from typing import BinaryIO, Optional, TextIO, Union
 import tos
 from tos.exceptions import TosClientError, TosServerError
 
+from aibrix.runtime.downloaders import await_thread_completion
 from aibrix.storage.base import PutObjectOptions, StorageConfig, StorageType
 from aibrix.storage.base2 import BaseStorage2
 from aibrix.storage.reader import Reader
@@ -109,7 +110,9 @@ class TOSStorage(BaseStorage2):
 
             # For small files, read all data and upload directly as BytesIO
             # TOS client has issues with custom file-like objects for CRC calculation
-            file_content = reader.read_all()
+            file_content = await await_thread_completion(
+                asyncio.to_thread(reader.read_all)
+            )
         finally:
             # Close only the wrapper we created, including on multipart failures.
             if not isinstance(data, Reader):

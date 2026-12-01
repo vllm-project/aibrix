@@ -24,6 +24,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import AsyncIterable, Mapping
+from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import Enum
@@ -580,16 +581,12 @@ class ProxyEngine(LLMEngine):
             self._fetch_media = True
         self._owned_media_dir: Optional[tempfile.TemporaryDirectory] = None
         if self._spec.name == "vllm-omni":
-            # Share Omni's storage without overriding operator paths or deleting
-            # engine-owned job files when the frontend stops.
+            # Share Omni's explicit storage path or the frontend media directory,
+            # preserving engine-owned job files when the frontend stops.
             env = {**os.environ, **(engine_env or {})}
-            storage = json.loads(env.get("VLLM_OMNI_SERVER_STORAGE", "{}"))
             storage_path = env.get(
                 "VLLM_OMNI_SERVER_STORAGE__PATH",
-                env.get(
-                    "VLLM_OMNI_STORAGE_PATH",
-                    storage.get("path", media_dir or DEFAULT_VIDEO_STORAGE_PATH),
-                ),
+                media_dir or DEFAULT_VIDEO_STORAGE_PATH,
             )
             if not isinstance(storage_path, str) or not storage_path:
                 raise ValueError("vLLM-Omni storage path must be a non-empty string")
@@ -1096,17 +1093,15 @@ class ProxyEngine(LLMEngine):
     async def forward_multipart(self, path: str, request: "Request") -> Response:
         """Proxy a multipart/form upload (audio transcription or video generation).
 
-        Both directions are streamed: the client's body is relayed to the
-        engine chunk by chunk as it arrives. The engine's response -- JSON,
-        SSE, or binary media -- is relayed back the same way. vLLM-Omni sync
-        video uses an internal async job so disconnect can abort generation.
+        Sync video receives the entire body into a disk temporary file, removing
+        every ``output`` part and rebuilding multipart framing. It validates
+        output options and storage configuration before forwarding from disk.
+        Other fields and file bytes retain their order and content. vLLM-Omni
+        uses an internal async job so disconnect can abort generation; with
+        ``output``, the completed video is persisted and returned as a receipt.
 
-        Sync video removes every ``output`` part while reading bounded metadata
-        and rebuilding multipart framing. Other fields and file bytes retain
-        their order and content; uploads are never spooled. With ``output``, the
-        completed video is persisted and returned as a receipt. Engine errors take
-        precedence over output options. Other multipart endpoints retain the
-        original request framing.
+        Other multipart endpoints relay the client's original framing as bytes
+        arrive. Responses remain streamed unless output persistence is requested.
         """
         kind = self._spec.require(path)
         if kind != ForwardKind.MULTIPART:
@@ -1124,16 +1119,11 @@ class ProxyEngine(LLMEngine):
         form_fields = (
             MultipartOutputFilter(content_type) if path == "/v1/videos/sync" else None
         )
-        streamed_body = _StreamedBody(
-            form_fields.stream(request.stream())
-            if form_fields is not None
-            else request.stream()
-        )
-        video_job = (
-            VideoSyncJob(self._forward_with_retry, streamed_body.upload_done)
-            if self._spec.name == "vllm-omni" and path == "/v1/videos/sync"
-            else None
-        )
+        streamed_body = _StreamedBody(request.stream())
+        received = streamed_body.upload_done
+        upload_stack = AsyncExitStack()
+        video_job: Optional[VideoSyncJob] = None
+        output: Optional[OutputRequest] = None
 
         headers: Dict[str, str] = {}
         if (
@@ -1152,7 +1142,9 @@ class ProxyEngine(LLMEngine):
 
         async def cancel_on_disconnect() -> None:
             # The upload must finish before a second coroutine reads receive().
-            await streamed_body.upload_done.wait()
+            # For sync video this tracks client reception, not the later upload
+            # from disk. A disconnect during validation must cancel before POST.
+            await received.wait()
             while True:
                 message = await request.receive()
                 if message["type"] == "http.disconnect":
@@ -1163,6 +1155,25 @@ class ProxyEngine(LLMEngine):
         try:
             try:
                 with scope:
+                    if form_fields is not None:
+                        staged_body = await upload_stack.enter_async_context(
+                            form_fields.spool(streamed_body.__aiter__())
+                        )
+                        output = form_fields.output_request()
+                        if output is not None:
+                            if self._spec.name != "vllm-omni":
+                                raise ClientError(
+                                    "Synchronous video output requires the vllm-omni proxy spec"
+                                )
+                            try:
+                                await self._output_writer.validate_destination(output)
+                            except OutputWriteError as exc:
+                                raise ServerError(str(exc)) from exc
+                        streamed_body = _StreamedBody(staged_body)
+                        if self._spec.name == "vllm-omni":
+                            video_job = VideoSyncJob(
+                                self._forward_with_retry, streamed_body.upload_done
+                            )
                     kwargs: Dict[str, Any] = dict(
                         method="POST",
                         content=streamed_body,
@@ -1173,37 +1184,29 @@ class ProxyEngine(LLMEngine):
                     raw_resp = (
                         await video_job.run(
                             query=f"?{request.url.query}" if request.url.query else "",
-                            return_metadata=lambda: (
-                                form_fields is not None
-                                and form_fields.output_request() is not None
-                            ),
+                            return_metadata=output is not None,
                             **kwargs,
                         )
                         if video_job is not None
                         else await self._forward_with_retry(url, True, **kwargs)
                     )
                     self._raise_engine_status(raw_resp)
-                    if form_fields is not None:
-                        output = form_fields.output_request()
-                        if output is not None:
-                            if video_job is None:
-                                raise ClientError(
-                                    "Synchronous video output requires the vllm-omni proxy spec"
-                                )
-                            result = await self._persist_output(
-                                req_id,
-                                output,
-                                raw_resp,
-                                video_job.local_output(Path(self._media_dir)),
-                                envelope={
-                                    "model": form_fields.model,
-                                    **raw_resp.json(),
-                                    "id": f"video-{uuid.uuid4().hex}",
-                                },
-                                # The async job body is metadata; only the
-                                # declared local video belongs in persistence.
-                                result_keys=(),
-                            )
+                    if output is not None:
+                        assert video_job is not None and form_fields is not None
+                        result = await self._persist_output(
+                            req_id,
+                            output,
+                            raw_resp,
+                            video_job.local_output(Path(self._media_dir)),
+                            envelope={
+                                "model": form_fields.model,
+                                **raw_resp.json(),
+                                "id": f"video-{uuid.uuid4().hex}",
+                            },
+                            # The async job body is metadata; only the
+                            # declared local video belongs in persistence.
+                            result_keys=(),
+                        )
                 if scope.cancel_called or raw_resp is None:
                     raise ClientDisconnect()
             except ClientDisconnect:
@@ -1231,6 +1234,7 @@ class ProxyEngine(LLMEngine):
                     asyncio.gather(disconnect_task, return_exceptions=True)
                 )
 
+            await await_thread_completion(upload_stack.aclose())
             logger.info(
                 "[req-%s] %s upload relayed (%d bytes, %d chunks)",
                 req_id,
@@ -1267,7 +1271,12 @@ class ProxyEngine(LLMEngine):
                     if video_job is not None:
                         await await_thread_completion(video_job.aclose())
                 finally:
-                    self._requests_end(req_id, t0)
+                    try:
+                        # Job creation owns the disk reader until aclose drains
+                        # it. Never close the upload before that task has stopped.
+                        await await_thread_completion(upload_stack.aclose())
+                    finally:
+                        self._requests_end(req_id, t0)
             if isinstance(exc, asyncio.CancelledError) and (
                 self._stopping or self._state != EngineState.READY
             ):

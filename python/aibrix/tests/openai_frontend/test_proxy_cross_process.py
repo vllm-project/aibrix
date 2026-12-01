@@ -24,7 +24,7 @@ Nothing runs in-process, so these cover what TestClient cannot:
   both directions, engine crash mid-session, proxy shutdown mid-session.
 * ``forward_multipart``: uploads relayed chunk by chunk (framing preserved,
   bounded proxy memory), streamed SSE responses, size limits enforced on a
-  streamed body, client aborts.
+  streamed body, client aborts; sync video uploads staged on disk before forwarding.
 """
 
 from __future__ import annotations
@@ -696,7 +696,9 @@ class TestStreamingMultipartCrossProcess:
 
 
 class TestVideoSyncMultipartCrossProcess:
-    @pytest.mark.parametrize("setting", ["VLLM_OMNI_STORAGE_PATH", "--proxy-media-dir"])
+    @pytest.mark.parametrize(
+        "setting", ["VLLM_OMNI_SERVER_STORAGE__PATH", "--proxy-media-dir"]
+    )
     def test_shared_storage_preserves_unmanaged_jobs_on_shutdown(
         self, tmp_path, setting
     ):
@@ -767,8 +769,9 @@ class TestVideoSyncMultipartCrossProcess:
         ]
         assert ready_proxy.metric("proxy_in_flight_requests") == 0
 
+    @pytest.mark.parametrize("output_position", ["first", "last"])
     def test_large_video_upload_removes_output_with_bounded_memory(
-        self, ready_proxy, tmp_path
+        self, ready_proxy, tmp_path, output_position
     ):
         output_dir = tmp_path / "videos"
         output = json.dumps({"url": str(output_dir)})
@@ -781,17 +784,22 @@ class TestVideoSyncMultipartCrossProcess:
         ).raise_for_status()
         size = 48 * MiB
         chunks, sha = _audio_chunks(size)
+        files = [
+            ("model", (None, "minimax-h3")),
+        ]
+        output_field = ("output", (None, output))
+        if output_position == "first":
+            files.insert(0, output_field)
         with (
             io.BytesIO(b"".join(chunks)) as upload,
             _PeakRSS(ready_proxy.proc.pid) as rss,
         ):
+            files.append(("input_references", ("first.png", upload, "image/png")))
+            if output_position == "last":
+                files.append(output_field)
             response = httpx.post(
                 url,
-                files=[
-                    ("output", (None, output)),
-                    ("model", (None, "minimax-h3")),
-                    ("input_references", ("first.png", upload, "image/png")),
-                ],
+                files=files,
                 timeout=120,
             )
         assert response.status_code == 200, response.text
