@@ -120,6 +120,8 @@ Both engines expose the same `le` boundaries in this example.
 With the selected inference port-forwards open, use Python 3 to drive 12
 concurrent requests per engine for about 40 seconds. The Deployments limit
 each engine to two running requests so the queue is visible across scrapes.
+The script retries transient request errors up to twice within the load window.
+An unrecovered error fails the run.
 
 ```bash
 python3 - "${engines[@]}" <<'PY'
@@ -127,6 +129,7 @@ import concurrent.futures
 import json
 import sys
 import time
+import urllib.error
 import urllib.request
 
 deadline = time.monotonic() + 40
@@ -146,8 +149,20 @@ def load(engine, port, worker):
         headers={"Content-Type": "application/json"},
     )
     while time.monotonic() < deadline:
-        with urllib.request.urlopen(request, timeout=120) as response:
-            response.read()
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(request, timeout=120) as response:
+                    response.read()
+            except (urllib.error.URLError, ConnectionError, TimeoutError) as error:
+                if isinstance(error, urllib.error.HTTPError):
+                    error.close()
+                    if error.code not in (429, 502, 503, 504):
+                        raise
+                if attempt == 2 or time.monotonic() + 0.1 >= deadline:
+                    raise
+                time.sleep(0.1)
+            else:
+                break
 
 
 ports = {"vllm": 18010, "sglang": 18011}

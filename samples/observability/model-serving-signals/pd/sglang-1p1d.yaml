@@ -153,8 +153,6 @@ spec:
               model.aibrix.ai/name: qwen-pd-sglang
               model.aibrix.ai/port: '8000'
               model.aibrix.ai/engine: sglang
-            annotations:
-              model.aibrix.ai/sglang-bootstrap-port: '8998'
           spec:
             containers:
             - name: sglang
