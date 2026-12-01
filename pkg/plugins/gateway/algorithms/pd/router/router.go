@@ -478,24 +478,28 @@ func NewPDRouterWithCacheAndPrefixIndexer(c cache.Cache, sharedPrefixTable *pref
 	}
 
 	r := &pdRouter{
-		trtHandler:               trtHandler,
-		cache:                    c,
-		prefillPolicy:            policy,
-		decodePolicy:             decodePol,
-		prefixCacheIndexer:       sharedPrefixTable,
-		decodePrefixCacheIndexer: prefixcacheindexer.GetSharedDecodePrefixHashTable(),
-		prefillRequestTracker:    pd.NewPrefillRequestTracker(),
-		pendingDecodeTracker:     pd.NewPendingDecodeTracker(),
-		tokenLoadTracker:         tokenLoadTracker,
-		bucketServe:              bucketServeTracker,
-		httpClient:               httpClient,
-		prefixUpdateCh:           make(chan prefixUpdateJob, 2048), // prefill + decode credits
-		selectionCounts:          make(map[string]int64),
+		trtHandler:            trtHandler,
+		cache:                 c,
+		prefillPolicy:         policy,
+		decodePolicy:          decodePol,
+		prefixCacheIndexer:    sharedPrefixTable,
+		prefillRequestTracker: pd.NewPrefillRequestTracker(),
+		pendingDecodeTracker:  pd.NewPendingDecodeTracker(),
+		tokenLoadTracker:      tokenLoadTracker,
+		bucketServe:           bucketServeTracker,
+		httpClient:            httpClient,
+		prefixUpdateCh:        make(chan prefixUpdateJob, 2048), // prefill + decode credits
+		selectionCounts:       make(map[string]int64),
 	}
 	if r.prefixCacheIndexer != nil && r.decodePrefixCacheIndexer != nil &&
 		r.prefixCacheIndexer.Seed() != r.decodePrefixCacheIndexer.Seed() {
 		klog.InfoS("prefix hash table seed mismatch: decode prefix affinity will never match",
 			"prefillSeed", r.prefixCacheIndexer.Seed(), "decodeSeed", r.decodePrefixCacheIndexer.Seed())
+	}
+	if aibrixDecodePrefixAffinity {
+		// Allocated only when the feature is on: the decode table owns an LRU
+		// store and an eviction goroutine that a flag-off gateway never needs.
+		r.decodePrefixCacheIndexer = prefixcacheindexer.GetSharedDecodePrefixHashTable()
 	}
 	r.podSelector = selector.NewDefaultSelector(r.filterPrefillDecodePods)
 	r.prefillExecutor = prefill.NewDefaultExecutor(httpClient, r.prefillRequestTracker,
