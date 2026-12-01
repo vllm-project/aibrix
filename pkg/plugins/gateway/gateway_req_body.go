@@ -127,19 +127,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		routingCtx.Algorithm = routingAlgorithm
 	}
 
-	// The async video job (POST /v1/videos) must always be pinned to the pod that
-	// creates it: the generated video lives on that pod's local disk, and
-	// registerVideoJobFromCreateResponse (called from HandleResponseBody) records
-	// routingCtx's target pod identity so follow-up GET/DELETE calls can be routed
-	// back to it. RouterNotSet delegates routing to the HTTPRoute/k8s Service
-	// below and never calls SetTargetPod, which would leave the job unregisterable
-	// and block that TargetPod() call until the request's context is done. Force a
-	// real algorithm here regardless of the client's routing-strategy header (or
-	// lack of one).
-	if routingAlgorithm == routing.RouterNotSet && pathWithoutQuery(requestPath) == PathVideos {
-		routingAlgorithm = routing.RouterLeastRequest
-		routingCtx.Algorithm = routingAlgorithm
-	}
+	routingAlgorithm = s.prepareVideoCreateRouting(ctx, routingCtx, requestPath, routingAlgorithm)
 
 	if err := validateRoutingStrategyForPath(requestPath, routingAlgorithm, routingCtx.Engine); err != nil {
 		klog.ErrorS(err, "unsupported routing strategy for endpoint", "requestID", requestID, "requestPath", requestPath, "routingStrategy", routingAlgorithm)

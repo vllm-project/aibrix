@@ -261,6 +261,12 @@ type asyncJobStore interface {
 	get(ctx context.Context, owner, publicJobID string) (AsyncJobRecord, error)
 	list(ctx context.Context, owner, jobType string) ([]AsyncJobRecord, error)
 	delete(ctx context.Context, owner, publicJobID string) error
+
+	// Active-job holds; see async_job_active_holds.go. activeJobCounts removes
+	// expired holds; both its maps are keyed by utils.GeneratePodKey.
+	holdActiveJob(ctx context.Context, pod AsyncJobPodTarget, publicJobID string, until time.Time) error
+	releaseActiveJob(ctx context.Context, pod AsyncJobPodTarget, publicJobID string) (bool, error)
+	activeJobCounts(ctx context.Context, pods []AsyncJobPodTarget) (active, expired map[string]int64, err error)
 }
 
 // asyncJobPageStore is deliberately separate from asyncJobStore so existing
@@ -313,6 +319,13 @@ type AsyncJobRegistry interface {
 	Get(ctx context.Context, owner, publicJobID string) (AsyncJobRecord, *v1.Pod, error)
 	List(ctx context.Context, owner, jobType string, options AsyncJobListOptions) (AsyncJobListPage, error)
 	Delete(ctx context.Context, owner, publicJobID string) error
+
+	// Active-job holds keep a job's load on its pod after the create returns.
+	// They are load accounting keyed by pod, not by owner, and never route a
+	// request. See async_job_active_holds.go.
+	HoldActiveJob(ctx context.Context, pod *v1.Pod, publicJobID string, until time.Time) error
+	ReleaseActiveJob(ctx context.Context, pod *v1.Pod, publicJobID string) (bool, error)
+	ActiveJobCounts(ctx context.Context, pods []*v1.Pod) (active, expired map[string]int64, err error)
 }
 
 // asyncJobRegistryCore contains behavior shared by the memory and Redis
@@ -555,7 +568,9 @@ func (r *asyncJobRegistryCore) resolvePin(record AsyncJobRecord) (*v1.Pod, error
 type inMemoryAsyncJobStore struct {
 	mu      sync.RWMutex
 	records map[string]AsyncJobRecord
-	now     func() time.Time
+	// holds is created on first use; see async_job_active_holds.go.
+	holds map[string]map[string]time.Time
+	now   func() time.Time
 }
 
 func newInMemoryAsyncJobStore() *inMemoryAsyncJobStore {

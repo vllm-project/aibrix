@@ -614,6 +614,18 @@ func (storeUnavailableAsyncJobRegistry) Delete(context.Context, string, string) 
 	return fmt.Errorf("%w: delete", asyncjob.ErrAsyncJobStoreUnavailable)
 }
 
+func (storeUnavailableAsyncJobRegistry) HoldActiveJob(context.Context, *v1.Pod, string, time.Time) error {
+	return fmt.Errorf("%w: hold", asyncjob.ErrAsyncJobStoreUnavailable)
+}
+
+func (storeUnavailableAsyncJobRegistry) ReleaseActiveJob(context.Context, *v1.Pod, string) (bool, error) {
+	return false, fmt.Errorf("%w: release", asyncjob.ErrAsyncJobStoreUnavailable)
+}
+
+func (storeUnavailableAsyncJobRegistry) ActiveJobCounts(context.Context, []*v1.Pod) (map[string]int64, map[string]int64, error) {
+	return nil, nil, fmt.Errorf("%w: count", asyncjob.ErrAsyncJobStoreUnavailable)
+}
+
 // TestHandleRequestHeaders_VideoStatusPoll_Bodyless drives the bodyless pin
 // through the real entry point: EndOfStream=true is Envoy's signal that no body
 // follows, so HandleRequestBody will never run for this request.

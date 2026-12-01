@@ -89,6 +89,11 @@ MAX_LOGGED_BODY_CHARS = int(os.getenv("MAX_LOGGED_BODY_CHARS", "4096"))
 MOCK_REQUEST_DURATION_SECONDS = float(
     os.getenv("MOCK_REQUEST_DURATION_SECONDS", "0.2")
 )
+# How long a /v1/videos job generates. Above 0 a job goes queued -> in_progress ->
+# completed like a vLLM-Omni job; 0 completes it at create.
+MOCK_VIDEO_GENERATION_SECONDS = float(
+    os.getenv("MOCK_VIDEO_GENERATION_SECONDS", "0")
+)
 MOCK_CAPACITY_AWARE_LATENCY = os.getenv(
     "MOCK_CAPACITY_AWARE_LATENCY", "true"
 ).lower() in ("true", "1", "yes")
@@ -2517,22 +2522,22 @@ def vllm_omni_videos():
             + POD_NAME.encode()
         )
 
+        generating = MOCK_VIDEO_GENERATION_SECONDS > 0
         job = {
             "id": video_id,
             "object": "video",
             "model": model,
-            "status": "completed",
+            "status": "queued" if generating else "completed",
             "created_at": created_at,
             "expires_at": expires_at,
             "mock_pod": POD_NAME,
             "content": video_content,
+            "done_at": time.time() + MOCK_VIDEO_GENERATION_SECONDS if generating else None,
         }
         with _mock_video_jobs_lock:
             _mock_video_jobs[video_id] = job
 
-        return jsonify(
-            {key: value for key, value in job.items() if key != "content"}
-        ), 200
+        return jsonify(_public_video_job(job, at_create=True)), 200
 
     except Exception as e:
         logger.error(f"Error in vLLM-Omni videos endpoint: {e}")
@@ -2548,6 +2553,22 @@ def _mock_video_job(video_id):
         return _mock_video_jobs.get(video_id)
 
 
+def _public_video_job(job, at_create=False):
+    """The job as the API returns it, with its status as of now."""
+    view = {
+        key: value for key, value in job.items() if key not in ("content", "done_at")
+    }
+    if job["done_at"] is not None and not at_create:
+        remaining = job["done_at"] - time.time()
+        if remaining > 0:
+            view["status"] = "in_progress"
+            view["progress"] = int(100 * (1 - remaining / MOCK_VIDEO_GENERATION_SECONDS))
+        else:
+            view["status"] = "completed"
+            view["progress"] = 100
+    return view
+
+
 @app.route("/v1/videos/<video_id>", methods=["GET"])
 @auth_required
 def vllm_omni_video_status(video_id):
@@ -2558,9 +2579,7 @@ def vllm_omni_video_status(video_id):
             code="video_not_found",
             status_code=404,
         )
-    return jsonify(
-        {key: value for key, value in job.items() if key != "content"}
-    ), 200
+    return jsonify(_public_video_job(job)), 200
 
 
 @app.route("/v1/videos/<video_id>/content", methods=["GET"])

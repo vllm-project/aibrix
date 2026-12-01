@@ -89,6 +89,13 @@ func (s *Server) enforceReplicaInflight(ctx context.Context, model string, routi
 // routingCtx. It reports false only when pod is at its cap; a pod missing from the cache
 // fails open, as described on enforceReplicaInflight.
 func (s *Server) admitReplicaInflight(routingCtx *types.RoutingContext, pod *v1.Pod, limit int64) bool {
+	// Active async jobs take slots the running-request counter no longer sees (#3652).
+	if jobs := activeJobsOnPod(routingCtx, pod); jobs > 0 {
+		if jobs >= limit {
+			return false
+		}
+		limit -= jobs
+	}
 	admitted, counted, err := s.cache.AdmitPodRunningRequest(pod.Name, pod.Namespace, limit)
 	if err != nil {
 		return true

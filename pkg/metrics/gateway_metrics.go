@@ -75,6 +75,10 @@ const (
 	// pod when async video job registration fails after the backend accepted create
 	GatewayAsyncVideoCompensatingDeleteTotal = "gateway_async_video_compensating_delete_total"
 
+	// counter to track async video jobs counted as load on their pod (hold) and
+	// no longer counted (release)
+	GatewayAsyncVideoJobHoldTotal = "gateway_async_video_job_hold_total"
+
 	// counter to track #prefill & #decode pods selected by pd
 	PDSelectedPrefillPodTotal = "pd_selected_prefill_pod_total"
 	PDSelectedDecodePodTotal  = "pd_selected_decode_pod_total"
@@ -237,6 +241,14 @@ var (
 				Raw: Counter,
 			},
 			Description: "Total number of best-effort compensating DELETE calls sent to the creating pod when async video job registration fails, by result (success, not_found, error, timeout, skipped)",
+		},
+		GatewayAsyncVideoJobHoldTotal: {
+			MetricScope:  PodMetricScope,
+			MetricSource: PodRawMetrics,
+			MetricType: MetricType{
+				Raw: Counter,
+			},
+			Description: "Total number of async video jobs the gateway started (event=hold) and stopped (event=release) counting as load on their pod, by reason (queued, in_progress; completed, failed, deleted, not_found, expired). A hold that reaches its deadline is released as expired by the next routing read of its pod; one on a pod that gets no read for 24h after that, such as a removed pod, is never released.",
 		},
 		PDTokenLoadActiveTokens: {
 			MetricScope:  PodMetricScope,

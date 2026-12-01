@@ -1518,3 +1518,43 @@ def test_deleting_a_voice_that_was_not_uploaded_is_not_found(monkeypatch, name):
     assert response.status_code == 404
     assert response.get_json() == {"success": False, "error": f"Voice '{name}' not found"}
     assert "vivian" in client.get("/v1/audio/voices").get_json()["voices"]
+
+
+def create_mock_video(client):
+    response = client.post(
+        "/v1/videos",
+        data={"model": "wan", "prompt": "a cat"},
+        content_type="multipart/form-data",
+    )
+    assert response.status_code == 200
+    return response.get_json()
+
+
+def test_video_job_completes_at_create_by_default(monkeypatch):
+    module = load_mock_module(monkeypatch)
+    client = module.app.test_client()
+
+    job = create_mock_video(client)
+    assert job["status"] == "completed"
+    assert "done_at" not in job
+    assert client.get(f"/v1/videos/{job['id']}").get_json()["status"] == "completed"
+
+
+def test_video_job_generates_for_configured_time(monkeypatch):
+    monkeypatch.setenv("MOCK_VIDEO_GENERATION_SECONDS", "60")
+    module = load_mock_module(monkeypatch)
+    client = module.app.test_client()
+    now = [1000.0]
+    monkeypatch.setattr(module.time, "time", lambda: now[0])
+
+    job = create_mock_video(client)
+    assert job["status"] == "queued"
+    assert "done_at" not in job
+
+    now[0] += 30
+    status = client.get(f"/v1/videos/{job['id']}").get_json()
+    assert (status["status"], status["progress"]) == ("in_progress", 50)
+
+    now[0] += 30
+    status = client.get(f"/v1/videos/{job['id']}").get_json()
+    assert (status["status"], status["progress"]) == ("completed", 100)

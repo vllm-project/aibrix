@@ -183,6 +183,13 @@ type RoutingContext struct {
 	// routing context so gateway error processing can replace it with the public
 	// ID in an upstream error body.
 	AsyncJobBackendID string
+	// ActiveJobCounts, when set, returns how many async jobs (#3652) each pod is
+	// still running after the requests that created them returned, keyed like
+	// the running-request counts. RunningRequests adds them to the counts it
+	// returns, so the inflight filter and the load-aware strategies weigh a pod
+	// by both. The gateway sets it on async job creates only: a poll of a job
+	// must not count that job a second time.
+	ActiveJobCounts func(pods []*v1.Pod) (map[string]int64, error)
 
 	PrefillStartTime time.Time // Time when prefill request is started.
 	PrefillEndTime   time.Time // Time consumed during prefill.
@@ -625,6 +632,7 @@ func (r *RoutingContext) reset(ctx context.Context, algorithms RoutingAlgorithm,
 	r.ModelConfig = ""
 	r.ReqBody = []byte{}
 	r.AsyncJobBackendID = ""
+	r.ActiveJobCounts = nil
 	r.PrefillStartTime = time.Time{}
 	r.PrefillEndTime = time.Time{}
 	r.FirstTokenTime = time.Time{}

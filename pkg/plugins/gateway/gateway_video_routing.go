@@ -27,7 +27,9 @@ package gateway
 //
 // The gateway deliberately stays out of the job's business: it does not poll the
 // backend, does not track status transitions, and is not an HTTP client for the
-// Videos API. It resolves, pins, rewrites ids, and nothing else.
+// Videos API. It resolves, pins, and rewrites ids. The one status it reads is the
+// one in responses it already forwards, to know when a job stops loading its pod
+// (gateway_video_active_jobs.go).
 
 import (
 	"bytes"
@@ -52,6 +54,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/vllm-project/aibrix/pkg/metrics"
+	routing "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/pd"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/asyncjob"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/errresp"
@@ -399,6 +402,33 @@ func (s *Server) handleVideoListHeaders(ctx context.Context, requestID, owner st
 	}
 }
 
+// prepareVideoCreateRouting readies an async video job create (POST /v1/videos)
+// for routing and returns the algorithm to route it with. Other requests keep
+// algorithm.
+//
+// The job must always be pinned to the pod that creates it: the generated video
+// lives on that pod's local disk, and registerVideoJobFromCreateResponse (called
+// from HandleResponseBody) records routingCtx's target pod identity so follow-up
+// GET/DELETE calls can be routed back to it. RouterNotSet delegates routing to
+// the HTTPRoute/k8s Service and never calls SetTargetPod, which would leave the
+// job unregisterable and block that TargetPod() call until the request's context
+// is done. So a real algorithm is forced regardless of the client's
+// routing-strategy header (or lack of one).
+//
+// The pod is chosen on the jobs pods are still generating as well as their open
+// requests (#3652, gateway_video_active_jobs.go).
+func (s *Server) prepareVideoCreateRouting(ctx context.Context, routingCtx *types.RoutingContext, requestPath string, algorithm types.RoutingAlgorithm) types.RoutingAlgorithm {
+	if pathWithoutQuery(requestPath) != PathVideos {
+		return algorithm
+	}
+	if algorithm == routing.RouterNotSet {
+		algorithm = routing.RouterLeastRequest
+		routingCtx.Algorithm = algorithm
+	}
+	routingCtx.ActiveJobCounts = s.videoActiveJobCounts(ctx, routingCtx)
+	return algorithm
+}
+
 // pinAsyncVideoJob resolves publicJobID for its owner, rewrites the path to the
 // backend id, and returns the header mutations that pin the request to the
 // recorded pod. Status, /content, and DELETE follow-ups skip model-level RPS;
@@ -565,6 +595,9 @@ func (s *Server) handleVideoJobResponseBody(ctx context.Context, requestID strin
 	if method == http.MethodPost {
 		return s.registerVideoJobFromCreateResponse(ctx, requestID, routerCtx, body)
 	}
+	if method == http.MethodGet {
+		s.maybeReleaseVideoJobHoldOnBody(ctx, requestID, routerCtx, body)
+	}
 	return videoJobBodyResponse(rewriteVideoJobStatusID(requestID, routerCtx, body)), true, true
 }
 
@@ -623,6 +656,7 @@ func (s *Server) registerVideoJobFromCreateResponse(ctx context.Context, request
 
 	klog.InfoS("async video job registered", "requestID", requestID, "publicJobID", record.PublicJobID,
 		"owner", owner, "podName", pod.Name, "podNamespace", pod.Namespace, "expiresAt", record.ExpiresAt)
+	s.holdVideoJob(ctx, requestID, routerCtx, pod, record, body)
 
 	return videoJobBodyResponse(rewritten), true, true
 }
