@@ -19,6 +19,7 @@ package router
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -101,22 +102,12 @@ func TestDecodePrefixAffinity_AdmittedRequestCreditsDecodePod(t *testing.T) {
 	require.NoError(t, err)
 
 	jobs := queuedPrefixJobs(r)
-	require.Len(t, jobs, 2, "admitted request must credit prefill and decode pods")
-	var prefillJob, decodeJob *prefixUpdateJob
-	for i := range jobs {
-		if jobs[i].forDecode {
-			decodeJob = &jobs[i]
-		} else {
-			prefillJob = &jobs[i]
-		}
-	}
-	require.NotNil(t, prefillJob, "prefill credit missing")
-	require.NotNil(t, decodeJob, "decode credit missing")
-	assert.Equal(t, burstPodKey(ctx.RespHeaders[HeaderPrefillTargetPod]), prefillJob.pod)
-	assert.Equal(t, decodePickKey(t, addr), decodeJob.pod,
+	require.Len(t, jobs, 1, "prefill and decode credits must travel on one job")
+	job := jobs[0]
+	assert.Equal(t, burstPodKey(ctx.RespHeaders[HeaderPrefillTargetPod]), job.pod)
+	assert.Equal(t, decodePickKey(t, addr), job.decodePod,
 		"the decode credit must name the decode pod the request was routed to")
-	assert.Equal(t, prefillJob.prefixHashes, decodeJob.prefixHashes,
-		"both pods are credited with the same prefix blocks")
+	assert.NotEmpty(t, job.prefixHashes, "both pods are credited with the same prefix blocks")
 }
 
 // With affinity on, the decode credit lands in a separate table: matching
@@ -130,14 +121,9 @@ func TestDecodePrefixAffinity_TablesStaySeparate(t *testing.T) {
 	addr, err := r.Route(ctx, decodeCreditPodList())
 	require.NoError(t, err)
 
-	// Apply the queued credits the way startPrefixUpdater would.
-	for _, job := range queuedPrefixJobs(r) {
-		if job.forDecode {
-			decodeTable.AddPrefix(job.prefixHashes, job.model, job.pod)
-		} else {
-			prefillTable.AddPrefix(job.prefixHashes, job.model, job.pod)
-		}
-	}
+	// Apply the queued credits through the real updater.
+	r.prefixCacheIndexer = prefillTable
+	applyQueuedPrefixJobs(t, r)
 
 	decodeMatches, _ := decodeTable.MatchPrefix([]byte(hybridTestMessage), ctx.Model, decodeCreditReadyPods())
 	require.NotEmpty(t, decodeMatches, "decode table must match the session prefix")
@@ -163,7 +149,7 @@ func TestDecodePrefixAffinity_DisabledCreditsPrefillOnly(t *testing.T) {
 
 	jobs := queuedPrefixJobs(r)
 	require.Len(t, jobs, 1, "with affinity off only the prefill pod is credited")
-	assert.False(t, jobs[0].forDecode)
+	assert.Empty(t, jobs[0].decodePod)
 	assert.Equal(t, burstPodKey(ctx.RespHeaders[HeaderPrefillTargetPod]), jobs[0].pod)
 }
 
@@ -177,4 +163,72 @@ func TestDecodePrefixAffinity_RejectedRequestCreditsNoPod(t *testing.T) {
 	_, err := r.Route(ctx, decodeCreditPodList())
 	require.ErrorIs(t, err, types.ErrTargetReplicaInflightExceeded)
 	assert.Empty(t, queuedPrefixJobs(r), "a rejected request must not credit any pod")
+}
+
+// applyQueuedPrefixJobs runs the queued jobs through startPrefixUpdater and
+// waits for the worker to drain them.
+func applyQueuedPrefixJobs(t *testing.T, r *pdRouter) {
+	t.Helper()
+	jobs := queuedPrefixJobs(r)
+	r.startPrefixUpdater()
+	for _, j := range jobs {
+		r.prefixUpdateCh <- j
+	}
+	require.Eventually(t, func() bool { return len(r.prefixUpdateCh) == 0 }, 2*time.Second, 5*time.Millisecond)
+	// The worker pops a job before applying it; give the last one time to land.
+	time.Sleep(50 * time.Millisecond)
+}
+
+// A full channel drops the job as a unit: neither table learns the credit, so
+// the decode index cannot drift ahead of or behind the prefill index.
+func TestDecodePrefixAffinity_FullChannelDropsBothCredits(t *testing.T) {
+	prefillTable := prefixcacheindexer.NewPrefixHashTable()
+	decodeTable := prefixcacheindexer.NewPrefixHashTableWithSeed(prefillTable.Seed())
+	r := &pdRouter{
+		prefixCacheIndexer:       prefillTable,
+		decodePrefixCacheIndexer: decodeTable,
+		prefixUpdateCh:           make(chan prefixUpdateJob, 1),
+	}
+	r.prefixUpdateCh <- prefixUpdateJob{} // fill the only slot
+	r.enqueuePrefixUpdate(prefixUpdateJob{prefixHashes: []uint64{1, 2}, model: "m", pod: "ns/p", decodePod: "ns/d"})
+	require.Len(t, r.prefixUpdateCh, 1, "the second job must be dropped, not split")
+	assert.Empty(t, (<-r.prefixUpdateCh).decodePod, "only the pre-filled job remains")
+}
+
+// The updater applies one job to both tables.
+func TestDecodePrefixAffinity_UpdaterAppliesBothTables(t *testing.T) {
+	prefillTable := prefixcacheindexer.NewPrefixHashTable()
+	decodeTable := prefixcacheindexer.NewPrefixHashTableWithSeed(prefillTable.Seed())
+	r := &pdRouter{
+		prefixCacheIndexer:       prefillTable,
+		decodePrefixCacheIndexer: decodeTable,
+		prefixUpdateCh:           make(chan prefixUpdateJob, 8),
+	}
+	r.startPrefixUpdater()
+	t.Cleanup(func() { close(r.prefixUpdateCh) })
+	text := []byte(hybridTestMessage)
+	r.enqueuePrefixUpdate(prefixUpdateJob{prefixHashes: prefillTable.GetPrefixHashes(text), model: "m", pod: "ns/p", decodePod: "ns/d"})
+	ready := map[string]struct{}{"ns/p": {}, "ns/d": {}}
+	require.Eventually(t, func() bool {
+		p, _ := prefillTable.MatchPrefix(text, "m", ready)
+		d, _ := decodeTable.MatchPrefix(text, "m", ready)
+		return p["ns/p"] > 0 && d["ns/d"] > 0
+	}, 2*time.Second, 5*time.Millisecond)
+	p, _ := prefillTable.MatchPrefix(text, "m", ready)
+	d, _ := decodeTable.MatchPrefix(text, "m", ready)
+	assert.NotContains(t, p, "ns/d")
+	assert.NotContains(t, d, "ns/p")
+}
+
+// A router built on a prefill table with a different seed than the shared
+// decode table refuses decode affinity instead of recording credits that can
+// never match.
+func TestDecodeTableFor_RefusesSeedMismatch(t *testing.T) {
+	shared := prefixcacheindexer.GetSharedPrefixHashTable()
+	assert.Same(t, prefixcacheindexer.GetSharedDecodePrefixHashTable(), decodeTableFor(shared),
+		"the shared prefill table pairs with the shared decode table")
+
+	custom := prefixcacheindexer.NewPrefixHashTableWithSeed(shared.Seed() + 1)
+	assert.Nil(t, decodeTableFor(custom), "a prefill table with another seed must disable decode affinity")
+	assert.Nil(t, decodeTableFor(nil))
 }

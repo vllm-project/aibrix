@@ -127,6 +127,26 @@ var (
 	aibrixDecodePrefixAffinity = utils.LoadEnvBool("AIBRIX_DECODE_PREFIX_AFFINITY", false)
 )
 
+// decodeTableFor returns the decode-side prefix table to credit alongside the
+// given prefill table, or nil when the two cannot match. Decode credits reuse
+// the request's prefill-side hashes, so the decode table must hash with the
+// same seed as this router's own prefill table. The process-wide decode table
+// is seeded from the process-wide prefill table; a router built on a different
+// prefill table (a fresh or custom one) would record credits that never match,
+// so decode affinity is refused for it instead of silently doing nothing.
+func decodeTableFor(prefill *prefixcacheindexer.PrefixHashTable) *prefixcacheindexer.PrefixHashTable {
+	decode := prefixcacheindexer.GetSharedDecodePrefixHashTable()
+	if prefill == nil || decode == nil {
+		return nil
+	}
+	if prefill.Seed() != decode.Seed() {
+		klog.ErrorS(nil, "AIBRIX_DECODE_PREFIX_AFFINITY is on but this router's prefill prefix table has a different hash seed than the shared decode table; decode prefix affinity is disabled for this router",
+			"prefillSeed", prefill.Seed(), "decodeSeed", decode.Seed())
+		return nil
+	}
+	return decode
+}
+
 // DecodePrefixAffinityEnabled reports whether decode prefix crediting is on
 // (AIBRIX_DECODE_PREFIX_AFFINITY). Startup wiring uses it to decide whether to
 // sync the decode-side prefix table across replicas.
@@ -488,18 +508,13 @@ func NewPDRouterWithCacheAndPrefixIndexer(c cache.Cache, sharedPrefixTable *pref
 		tokenLoadTracker:      tokenLoadTracker,
 		bucketServe:           bucketServeTracker,
 		httpClient:            httpClient,
-		prefixUpdateCh:        make(chan prefixUpdateJob, 2048), // prefill + decode credits
+		prefixUpdateCh:        make(chan prefixUpdateJob, 1024),
 		selectionCounts:       make(map[string]int64),
-	}
-	if r.prefixCacheIndexer != nil && r.decodePrefixCacheIndexer != nil &&
-		r.prefixCacheIndexer.Seed() != r.decodePrefixCacheIndexer.Seed() {
-		klog.InfoS("prefix hash table seed mismatch: decode prefix affinity will never match",
-			"prefillSeed", r.prefixCacheIndexer.Seed(), "decodeSeed", r.decodePrefixCacheIndexer.Seed())
 	}
 	if aibrixDecodePrefixAffinity {
 		// Allocated only when the feature is on: the decode table owns an LRU
 		// store and an eviction goroutine that a flag-off gateway never needs.
-		r.decodePrefixCacheIndexer = prefixcacheindexer.GetSharedDecodePrefixHashTable()
+		r.decodePrefixCacheIndexer = decodeTableFor(sharedPrefixTable)
 	}
 	r.podSelector = selector.NewDefaultSelector(r.filterPrefillDecodePods)
 	r.prefillExecutor = prefill.NewDefaultExecutor(httpClient, r.prefillRequestTracker,
@@ -680,10 +695,7 @@ func (r *pdRouter) Route(ctx *types.RoutingContext, readyPodList types.PodList) 
 	// prefill is sent, so requests with the same prefix that arrive during it follow it.
 	if hasCredit {
 		job := credit.(prefixUpdateJob)
-		r.enqueuePrefixUpdate(job.prefixHashes, job.model, job.pod)
-		if job.decodePod != "" {
-			r.enqueueDecodePrefixUpdate(job.prefixHashes, job.model, job.decodePod)
-		}
+		r.enqueuePrefixUpdate(job)
 	}
 
 	if prefillPod != nil {
@@ -2018,52 +2030,33 @@ type prefixUpdateJob struct {
 	// (issue #3696). It travels with the pending prefill credit so a rejected
 	// request credits neither pod.
 	decodePod string
-	// forDecode routes a queued job to the decode-side table.
-	forDecode bool
 }
 
 func (r *pdRouter) startPrefixUpdater() {
 	// single worker to serialize updates, minimizing lock contention in the indexer
 	go func() {
 		for job := range r.prefixUpdateCh {
-			if job.forDecode {
-				if r.decodePrefixCacheIndexer != nil {
-					r.decodePrefixCacheIndexer.AddPrefix(job.prefixHashes, job.model, job.pod)
-				}
-				continue
-			}
 			r.prefixCacheIndexer.AddPrefix(job.prefixHashes, job.model, job.pod)
+			// Both tables are applied from the same job, so a full channel drops
+			// both credits together and the two indexes never diverge.
+			if job.decodePod != "" && r.decodePrefixCacheIndexer != nil {
+				r.decodePrefixCacheIndexer.AddPrefix(job.prefixHashes, job.model, job.decodePod)
+			}
 		}
 	}()
 }
 
-func (r *pdRouter) enqueuePrefixUpdate(prefixHashes []uint64, model, pod string) {
-	r.enqueuePrefixUpdateFor(prefixHashes, model, pod, false)
-}
-
-// enqueueDecodePrefixUpdate queues a credit for the decode-side table. It is a
-// no-op when the router has no decode table (e.g. tests that did not set one).
-func (r *pdRouter) enqueueDecodePrefixUpdate(prefixHashes []uint64, model, pod string) {
-	if r.decodePrefixCacheIndexer == nil {
-		return
-	}
-	r.enqueuePrefixUpdateFor(prefixHashes, model, pod, true)
-}
-
-func (r *pdRouter) enqueuePrefixUpdateFor(prefixHashes []uint64, model, pod string, forDecode bool) {
+// enqueuePrefixUpdate queues one credit job. The prefill and decode credits
+// travel together on the job, so they are applied or dropped as a unit.
+func (r *pdRouter) enqueuePrefixUpdate(job prefixUpdateJob) {
 	// copy slice to avoid data races if caller reuses the backing array
-	copyHashes := append([]uint64(nil), prefixHashes...)
+	job.prefixHashes = append([]uint64(nil), job.prefixHashes...)
 	select {
-	case r.prefixUpdateCh <- prefixUpdateJob{
-		prefixHashes: copyHashes,
-		model:        model,
-		pod:          pod,
-		forDecode:    forDecode,
-	}:
+	case r.prefixUpdateCh <- job:
 		// enqueued
 	default:
 		// channel full; drop to keep routing path non-blocking
-		klog.Warningf("Prefix update channel full, dropping update for model %s on pod %s", model, pod)
+		klog.Warningf("Prefix update channel full, dropping update for model %s on pod %s", job.model, job.pod)
 	}
 }
 
