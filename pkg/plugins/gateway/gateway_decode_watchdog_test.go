@@ -14,6 +14,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+// This module's go.mod selects the Go 1.22 timer semantics, under which a timer
+// channel is filled by the runtime some time after the timer expires. The tie
+// tests below need a due timer to be ready at the instant processOnce's select
+// runs, which is how timer channels behave from Go 1.23. The directive applies
+// to this package's test binary only; production keeps the go.mod default.
+//go:debug asynctimerchan=0
+
 package gateway
 
 import (
@@ -1007,4 +1014,122 @@ func TestDecodeWatchdogArmedAfterNonTerminalPrefillFailure(t *testing.T) {
 	watchdog, ok := findCounter(emitted, metrics.GatewayPDDecodeWatchdogTotal)
 	require.True(t, ok, "expected %s to be emitted", metrics.GatewayPDDecodeWatchdogTotal)
 	assert.Equal(t, decodeWatchdogPhaseFirstResponse, watchdog.labels["phase"])
+}
+
+// TestDecodeWatchdogRecheckSparesAStreamWhoseDeadlineMoved covers a timer that
+// fires for a deadline the stream has since moved past: the loop is parked on
+// the first-response deadline when a decode chunk lands, so by the time the
+// timer goes off the stream is healthy and the deadline is the idle one, far
+// away. The watchdog rechecks the clock before acting and lets the stream be:
+// no abort, no response to the client, and the loop simply goes round again.
+func TestDecodeWatchdogRecheckSparesAStreamWhoseDeadlineMoved(t *testing.T) {
+	recorder, decodeAddr := newWatchdogAbortRecorder(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s, _ := newFailFastServer(t)
+	srv := newWatchdogProcessServer(ctx, 4)
+	st := newWatchdogState(ctx, watchdogTestRID, decodeAddr, types.PDWatchdogOverrides{
+		FirstResponseTimeout: 200 * time.Millisecond,
+		StreamIdleTimeout:    time.Minute,
+	})
+	leg := st.routerCtx.PDLeg()
+
+	// The prefill leg landing wakes the loop once, to arm the watchdog; that
+	// pass is not the one under test.
+	leg.MarkPrefillSucceeded()
+	require.NoError(t, s.processOnce(srv, st))
+	require.True(t, st.prefillSucceededSeen)
+
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- s.processOnce(srv, st) }()
+
+	// A chunk lands while the loop is parked on the first-response deadline.
+	time.Sleep(40 * time.Millisecond)
+	leg.MarkDecodeChunk()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err, "a healthy stream must not be ended")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the loop did not return after the first-response timer fired")
+	}
+	assert.GreaterOrEqual(t, time.Since(start), 150*time.Millisecond,
+		"the loop must have waited for the timer rather than returned for another reason")
+	assert.Empty(t, srv.sentResponses(), "the client must not be answered")
+	assert.False(t, st.completed)
+	recorder.none(t, 100*time.Millisecond)
+}
+
+// armedPastDeadline returns a stream whose first-response deadline has already
+// passed, so the watchdog timer is due the moment the loop arms it.
+func armedPastDeadline(t *testing.T, ctx context.Context, s *Server, srv *blockingProcessServer, decodeAddr string) *processState {
+	t.Helper()
+	st := newWatchdogState(ctx, watchdogTestRID, decodeAddr,
+		types.PDWatchdogOverrides{FirstResponseTimeout: time.Millisecond})
+	st.routerCtx.PDLeg().MarkPrefillSucceeded()
+	// The prefill leg landing wakes the loop once, to arm the watchdog; that
+	// pass is not the one under test.
+	require.NoError(t, s.processOnce(srv, st))
+	require.True(t, st.prefillSucceededSeen)
+	time.Sleep(5 * time.Millisecond)
+	return st
+}
+
+// TestDecodeWatchdogTieKeepsAMessageThatArrivedWithTheTimer: the decode pod
+// answered just as the timer went off. Both are ready, the select picks one at
+// random, and either way the answer wins: the stream is not killed for being
+// silent when it has just spoken. The round is repeated so that the arm that
+// took the timer first is taken with near-certainty.
+func TestDecodeWatchdogTieKeepsAMessageThatArrivedWithTheTimer(t *testing.T) {
+	const rounds = 40
+	recorder, decodeAddr := newWatchdogAbortRecorder(t)
+
+	for i := 0; i < rounds; i++ {
+		func() {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			s, _ := newFailFastServer(t)
+			srv := newWatchdogProcessServer(ctx, 4)
+			st := armedPastDeadline(t, ctx, s, srv, decodeAddr)
+
+			st.recvCh = make(chan recvResult, 1)
+			st.recvCh <- recvResult{req: responseHeadersMsg("200")}
+
+			require.NoError(t, s.processOnce(srv, st), "round %d: the answer must be handled, not the stream killed", i)
+			assert.Len(t, srv.sentResponses(), 1, "round %d: the answer must be passed on", i)
+		}()
+	}
+	recorder.none(t, 50*time.Millisecond)
+}
+
+// TestDecodeWatchdogTieReturnsARecvErrorThatArrivedWithTheTimer: what arrived
+// with the timer was the end of the stream. That is the stream's real outcome,
+// so it is returned as such rather than as a watchdog kill of a stream that is
+// already gone.
+func TestDecodeWatchdogTieReturnsARecvErrorThatArrivedWithTheTimer(t *testing.T) {
+	const rounds = 40
+	recorder, decodeAddr := newWatchdogAbortRecorder(t)
+
+	for i := 0; i < rounds; i++ {
+		func() {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			s, _ := newFailFastServer(t)
+			srv := newWatchdogProcessServer(ctx, 4)
+			st := armedPastDeadline(t, ctx, s, srv, decodeAddr)
+
+			st.recvCh = make(chan recvResult, 1)
+			st.recvCh <- recvResult{err: status.Error(codes.Internal, "envoy closed the stream")}
+
+			err := s.processOnce(srv, st)
+
+			require.Error(t, err, "round %d", i)
+			assert.Equal(t, codes.Internal, status.Code(err), "round %d: the receive error is the outcome, not a watchdog kill", i)
+			assert.Empty(t, srv.sentResponses(), "round %d: nothing may be sent on a stream that has ended", i)
+		}()
+	}
+	recorder.none(t, 50*time.Millisecond)
 }

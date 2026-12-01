@@ -12,7 +12,7 @@ unset AIBRIX_ENVOY_TEST_IMAGE
 cd "$(dirname "$0")/.."
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
-go test -json ./pkg/plugins/gateway \
+go test -json ./pkg/plugins/gateway/envoycontract \
   -run '^TestEnvoy(StreamedUpstreamErrors|GeneratedFailureCallbacks|GeneratedFailureBaseline)$' \
   -count=1 -timeout=120s | tee "$log"
 python3 - "$log" <<'PY'

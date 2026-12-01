@@ -72,7 +72,7 @@ import (
 
 	"github.com/vllm-project/aibrix/pkg/metrics"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/pd"
-	"github.com/vllm-project/aibrix/pkg/plugins/gateway/errresp"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/types"
 )
 
@@ -263,7 +263,7 @@ func (s *Server) handleDecodeWatchdog(srv extProcPb.ExternalProcessor_ProcessSer
 			what = "sent response headers but no body within "
 			closeErr = status.Errorf(codes.DeadlineExceeded, "pd decode leg sent headers but no body within %s", timeout)
 		}
-		resp := errresp.BuildErrorResponse(envoyTypePb.StatusCode_GatewayTimeout,
+		resp := util.BuildErrorResponse(envoyTypePb.StatusCode_GatewayTimeout,
 			"decode pod "+decodePod+" "+what+timeout.String(),
 			"", "",
 			HeaderErrorPDDecode, "true",

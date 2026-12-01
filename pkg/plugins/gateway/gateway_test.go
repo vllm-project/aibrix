@@ -18,22 +18,37 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/vllm-project/aibrix/pkg/cache"
+	"github.com/vllm-project/aibrix/pkg/constants"
 	"github.com/vllm-project/aibrix/pkg/metrics"
-	"github.com/vllm-project/aibrix/pkg/plugins/gateway/errresp"
+	routing "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/least"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/asyncjob"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/configprofiles"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 	"go.opentelemetry.io/otel/trace"
@@ -41,19 +56,27 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/rest"
+	k8stesting "k8s.io/client-go/testing"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+	gatewayapi "sigs.k8s.io/gateway-api/pkg/client/clientset/versioned"
+	gatewayfake "sigs.k8s.io/gateway-api/pkg/client/clientset/versioned/fake"
 )
 
 func Test_buildEnvoyProxyHeaders(t *testing.T) {
 	headers := []*configPb.HeaderValueOption{}
 
-	headers = errresp.BuildEnvoyProxyHeaders(headers, "key1", "value1", "key2")
+	headers = util.BuildEnvoyProxyHeaders(headers, "key1", "value1", "key2")
 	assert.Equal(t, 0, len(headers))
 
-	headers = errresp.BuildEnvoyProxyHeaders(headers, "key1", "value1", "key2", "value2")
+	headers = util.BuildEnvoyProxyHeaders(headers, "key1", "value1", "key2", "value2")
 	assert.Equal(t, 2, len(headers))
 
-	headers = errresp.BuildEnvoyProxyHeaders(headers, "key3", "value3")
+	headers = util.BuildEnvoyProxyHeaders(headers, "key3", "value3")
 	assert.Equal(t, 3, len(headers))
 }
 
@@ -89,6 +112,10 @@ func Test_getMetricErr(t *testing.T) {
 			},
 		}
 		assert.Equal(t, "gateway_rsp_body", getMetricErr(ir, "gateway_rsp_body"))
+	})
+
+	t.Run("returns the label when there is no response", func(t *testing.T) {
+		assert.Equal(t, "gateway_req_body", getMetricErr(nil, "gateway_req_body"))
 	})
 }
 
@@ -927,4 +954,3208 @@ func testHandleRecvErrorCanceled(t *testing.T, completed bool, wantMetric, wantS
 	assert.Equal(t, wantStatus, counters()[0].labels["status"])
 	assert.Equal(t, wantCode, counters()[0].labels["status_code"])
 	mc.AssertExpectations(t)
+}
+
+func TestNewServerWithOptionsUsesInjectedCache(t *testing.T) {
+	// The local manager captures injected for the strategies registered with
+	// explicit cache constructors. Other production providers intentionally keep
+	// their global-cache dependency and need it initialized before availability
+	// (rather than mere registration) is validated.
+	cache.InitForTest()
+	injected := &MockCache{}
+
+	server := NewServerWithOptions(nil, nil, nil, ServerOptions{Cache: injected})
+	if server.cache != injected {
+		t.Fatalf("NewServerWithOptions() cache = %p, want injected cache %p", server.cache, injected)
+	}
+	if server.routerManager == nil {
+		t.Fatal("NewServerWithOptions() with Cache-only options must create a local router manager")
+	}
+	assertProductionStrategiesRegistered(t, server)
+}
+
+func TestNewServerInitializesGlobalRouterManager(t *testing.T) {
+	cache.InitForTest()
+	server := NewServer(nil, nil, nil)
+	if server.routerManager == nil {
+		t.Fatal("NewServer() must retain the initialized global router manager")
+	}
+	assertProductionStrategiesRegistered(t, server)
+}
+
+// countingRouter is a no-op router for counting constructor calls.
+type countingRouter struct{}
+
+func (countingRouter) Route(*types.RoutingContext, types.PodList) (string, error) { return "", nil }
+
+// A server on the global router manager constructs each router once.
+// Initializing the manager twice built two PD routers, each with its own
+// token-load tracker, request-tracker registration and shared-ledger publisher.
+func TestNewServerConstructsGlobalRoutersOnce(t *testing.T) {
+	cache.InitForTest()
+	var constructed atomic.Int32
+	routing.Register(types.RoutingAlgorithm("test-construct-once"), func() (types.Router, error) {
+		constructed.Add(1)
+		return countingRouter{}, nil
+	})
+	// The router manager has no way to remove a registration; once the test is
+	// done, swap in a constructor that no longer touches this test's counter.
+	t.Cleanup(func() {
+		routing.Register(types.RoutingAlgorithm("test-construct-once"), func() (types.Router, error) {
+			return countingRouter{}, nil
+		})
+	})
+
+	NewServer(nil, nil, nil)
+
+	if got := constructed.Load(); got != 1 {
+		t.Fatalf("router constructed %d times, want 1", got)
+	}
+}
+
+func assertProductionStrategiesRegistered(t *testing.T, server *Server) {
+	t.Helper()
+	strategies := []string{
+		"pd", "slo-pack-load", "slo-least-load", "vtc-basic", "throughput",
+		"session-affinity", "least-busy-time", "least-gpu-cache", "least-utilization",
+		"least-request", "least-kv-cache", "least-latency", "load-balance", "prefix-cache",
+	}
+	for _, strategy := range strategies {
+		if _, ok := server.routerManager.Validate(strategy); !ok {
+			t.Fatalf("router manager does not validate production strategy %q", strategy)
+		}
+	}
+}
+
+// panickingContextStream stands in for a stream that is already broken: asking
+// it for its context panics, so the panic happens inside Process.
+type panickingContextStream struct {
+	extProcPb.ExternalProcessor_ProcessServer
+}
+
+func (panickingContextStream) Context() context.Context {
+	panic("stream context is gone")
+}
+
+// TestProcessRecoversPanicsRaisedOutsideTheInterceptor covers the fallback: the
+// server stream interceptor is not the only way into Process, so a panic raised
+// while Process runs has to come back as an internal status instead of taking
+// the process down.
+func TestProcessRecoversPanicsRaisedOutsideTheInterceptor(t *testing.T) {
+	err := (&Server{}).Process(panickingContextStream{})
+
+	require.Error(t, err)
+	assert.Equal(t, codes.Internal, status.Code(err))
+}
+
+func TestHTTPRouteGatewayNamespace(t *testing.T) {
+	cache.InitForTest()
+	const model = "vendor/Exact-Model.v1"
+	routeName := utils.ModelRouterName(model)
+	tests := []struct {
+		name               string
+		gatewayNamespace   string
+		inferenceNamespace string
+		unset              bool
+		wantNamespace      string
+		statusCode         int
+	}{
+		{name: "unset", unset: true, wantNamespace: "aibrix-system"},
+		{name: "empty", wantNamespace: "aibrix-system"},
+		{name: "explicit default", gatewayNamespace: "aibrix-system", wantNamespace: "aibrix-system"},
+		{name: "gateway namespace", gatewayNamespace: "gateway-test", wantNamespace: "gateway-test"},
+		{name: "different workload namespace", gatewayNamespace: "gateway-test", inferenceNamespace: "workload-test", wantNamespace: "gateway-test"},
+		{name: "missing route does not fall back", gatewayNamespace: "gateway-test", wantNamespace: "gateway-test", statusCode: http.StatusNotFound},
+		{name: "forbidden route does not fall back", gatewayNamespace: "gateway-test", wantNamespace: "gateway-test", statusCode: http.StatusForbidden},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("POD_NAMESPACE", "relocated-plugin")
+			t.Setenv("AIBRIX_GATEWAY_NAMESPACE", tt.gatewayNamespace)
+			if tt.unset {
+				require.NoError(t, os.Unsetenv("AIBRIX_GATEWAY_NAMESPACE"))
+			}
+			// Workload placement must not select the namespace of routing objects.
+			t.Setenv("AIBRIX_INFERENCE_NAMESPACE", tt.inferenceNamespace)
+			if tt.inferenceNamespace == "" {
+				require.NoError(t, os.Unsetenv("AIBRIX_INFERENCE_NAMESPACE"))
+			}
+			t.Setenv(envHTTPRouteCacheTTL, "1m")
+			wantPath := "/apis/gateway.networking.k8s.io/v1/namespaces/" + tt.wantNamespace + "/httproutes/" + routeName
+			var requests atomic.Int32
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				assert.Equal(t, http.MethodGet, r.Method)
+				assert.Equal(t, wantPath, r.URL.Path)
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == wantPath && tt.statusCode != 0 {
+					resource := schema.GroupResource{Group: "gateway.networking.k8s.io", Resource: "httproutes"}
+					apiErr := apierrors.NewNotFound(resource, routeName)
+					if tt.statusCode == http.StatusForbidden {
+						apiErr = apierrors.NewForbidden(resource, routeName, nil)
+					}
+					apiErr.ErrStatus.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}
+					w.WriteHeader(tt.statusCode)
+					assert.NoError(t, json.NewEncoder(w).Encode(apiErr.Status()))
+					return
+				}
+				// An otherwise valid route must not mask a wrong-namespace lookup.
+				route := gatewayv1.HTTPRoute{
+					TypeMeta: metav1.TypeMeta{APIVersion: "gateway.networking.k8s.io/v1", Kind: "HTTPRoute"},
+					Status: gatewayv1.HTTPRouteStatus{RouteStatus: gatewayv1.RouteStatus{
+						Parents: []gatewayv1.RouteParentStatus{{Conditions: []metav1.Condition{
+							{Type: string(gatewayv1.RouteConditionAccepted), Reason: string(gatewayv1.RouteReasonAccepted), Status: metav1.ConditionTrue},
+							{Type: string(gatewayv1.RouteConditionResolvedRefs), Reason: string(gatewayv1.RouteReasonResolvedRefs), Status: metav1.ConditionTrue},
+						}}},
+					}},
+				}
+				assert.NoError(t, json.NewEncoder(w).Encode(route))
+			}))
+			t.Cleanup(api.Close)
+			client, err := gatewayapi.NewForConfig(&rest.Config{Host: api.URL})
+			require.NoError(t, err)
+			server := NewServerWithOptions(nil, nil, client, ServerOptions{Cache: cache.NewForTest()})
+			t.Cleanup(server.Shutdown)
+			server.httprouteErrorTTL = time.Minute
+			// The server keeps the namespace resolved at construction, as it does
+			// the route cache. Changing the environment must not mix scopes.
+			t.Setenv("AIBRIX_GATEWAY_NAMESPACE", "another-gateway")
+			for range 2 {
+				err = server.validateHTTPRouteStatus(context.Background(), model)
+				switch tt.statusCode {
+				case http.StatusNotFound:
+					require.True(t, apierrors.IsNotFound(err), "expected NotFound, got %v", err)
+					require.ErrorContains(t, err, "httproute "+tt.wantNamespace+"/"+routeName+": ")
+				case http.StatusForbidden:
+					require.True(t, apierrors.IsForbidden(err), "expected Forbidden, got %v", err)
+					require.ErrorContains(t, err, "httproute "+tt.wantNamespace+"/"+routeName+": ")
+				default:
+					require.NoError(t, err)
+				}
+			}
+			assert.Equal(t, int32(1), requests.Load(), "cached lookups must not issue another request")
+		})
+	}
+}
+
+func TestHTTPRouteDefaultNamespaceForDirectServer(t *testing.T) {
+	tests := []struct {
+		name       string
+		conditions []metav1.Condition
+		wantErr    string
+	}{
+		{
+			name: "valid route",
+			conditions: []metav1.Condition{
+				{Type: string(gatewayv1.RouteConditionAccepted), Reason: string(gatewayv1.RouteReasonAccepted), Status: metav1.ConditionTrue},
+				{Type: string(gatewayv1.RouteConditionResolvedRefs), Reason: string(gatewayv1.RouteReasonResolvedRefs), Status: metav1.ConditionTrue},
+			},
+		},
+		{
+			name:    "missing conditions",
+			wantErr: "does not have valid status: no parent reports both Accepted=True and ResolvedRefs=True",
+		},
+		{
+			name: "route not accepted",
+			conditions: []metav1.Condition{
+				{Type: string(gatewayv1.RouteConditionAccepted), Reason: "InvalidReason", Status: metav1.ConditionFalse},
+			},
+			wantErr: "route is not accepted: InvalidReason",
+		},
+		{
+			name: "unresolved references",
+			conditions: []metav1.Condition{
+				{Type: string(gatewayv1.RouteConditionResolvedRefs), Reason: "InvalidRef", Status: metav1.ConditionFalse},
+			},
+			wantErr: "route's object references are not resolved: InvalidRef",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodGet, r.Method)
+				assert.Equal(t, "/apis/gateway.networking.k8s.io/v1/namespaces/aibrix-system/httproutes/test-model-router", r.URL.Path)
+				w.Header().Set("Content-Type", "application/json")
+				route := gatewayv1.HTTPRoute{
+					TypeMeta: metav1.TypeMeta{APIVersion: "gateway.networking.k8s.io/v1", Kind: "HTTPRoute"},
+					Status: gatewayv1.HTTPRouteStatus{RouteStatus: gatewayv1.RouteStatus{
+						Parents: []gatewayv1.RouteParentStatus{{Conditions: tt.conditions}},
+					}},
+				}
+				assert.NoError(t, json.NewEncoder(w).Encode(route))
+			}))
+			t.Cleanup(api.Close)
+			client, err := gatewayapi.NewForConfig(&rest.Config{Host: api.URL})
+			require.NoError(t, err)
+			server := &Server{gatewayClient: client}
+			err = server.validateHTTPRouteStatus(context.Background(), "test-model")
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				assert.EqualError(t, err, "httproute: aibrix-system/test-model-router, "+tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateHTTPRouteStatus(t *testing.T) {
+	tests := []struct {
+		name        string
+		model       string
+		setupMock   func(*MockGatewayClient, *MockGatewayV1Client, *MockHTTPRouteClient)
+		wantErr     bool
+		errContains string
+	}{
+		{
+			name:  "successful validation for path model name",
+			model: "/models/mock",
+			setupMock: func(gw *MockGatewayClient, gwv1 *MockGatewayV1Client, http *MockHTTPRouteClient) {
+				gw.On("GatewayV1").Return(gwv1)
+				gwv1.On("HTTPRoutes", "gateway-test").Return(http)
+
+				route := &gatewayv1.HTTPRoute{
+					Status: gatewayv1.HTTPRouteStatus{
+						RouteStatus: gatewayv1.RouteStatus{
+							Parents: []gatewayv1.RouteParentStatus{{
+								Conditions: []metav1.Condition{{
+									Type:   string(gatewayv1.RouteConditionAccepted),
+									Reason: string(gatewayv1.RouteReasonAccepted),
+									Status: metav1.ConditionTrue,
+								}, {
+									Type:   string(gatewayv1.RouteConditionResolvedRefs),
+									Reason: string(gatewayv1.RouteReasonResolvedRefs),
+									Status: metav1.ConditionTrue,
+								}},
+							}},
+						},
+					},
+				}
+				http.On("Get", mock.Anything, utils.ModelRouterName("/models/mock"), mock.Anything).Return(route, nil)
+			},
+			wantErr: false,
+		},
+		{
+			name:  "httproute get returns error",
+			model: "get-failed",
+			setupMock: func(gw *MockGatewayClient, gwv1 *MockGatewayV1Client, http *MockHTTPRouteClient) {
+				gw.On("GatewayV1").Return(gwv1)
+				gwv1.On("HTTPRoutes", "gateway-test").Return(http)
+				http.On("Get", mock.Anything, "get-failed-router", mock.Anything).Return((*gatewayv1.HTTPRoute)(nil), errors.New("boom"))
+			},
+			wantErr:     true,
+			errContains: "boom",
+		},
+		{
+			name:  "no valid status conditions",
+			model: "no-conditions",
+			setupMock: func(gw *MockGatewayClient, gwv1 *MockGatewayV1Client, http *MockHTTPRouteClient) {
+				gw.On("GatewayV1").Return(gwv1)
+				gwv1.On("HTTPRoutes", "gateway-test").Return(http)
+				route := &gatewayv1.HTTPRoute{
+					Status: gatewayv1.HTTPRouteStatus{
+						RouteStatus: gatewayv1.RouteStatus{
+							Parents: []gatewayv1.RouteParentStatus{{
+								Conditions: []metav1.Condition{},
+							}},
+						},
+					},
+				}
+				http.On("Get", mock.Anything, "no-conditions-router", mock.Anything).Return(route, nil)
+			},
+			wantErr:     true,
+			errContains: "httproute: gateway-test/no-conditions-router, does not have valid status",
+		},
+		{
+			name:  "resolved refs not resolved",
+			model: "refs-not-resolved",
+			setupMock: func(gw *MockGatewayClient, gwv1 *MockGatewayV1Client, http *MockHTTPRouteClient) {
+				gw.On("GatewayV1").Return(gwv1)
+				gwv1.On("HTTPRoutes", "gateway-test").Return(http)
+				route := &gatewayv1.HTTPRoute{
+					Status: gatewayv1.HTTPRouteStatus{
+						RouteStatus: gatewayv1.RouteStatus{
+							Parents: []gatewayv1.RouteParentStatus{{
+								Conditions: []metav1.Condition{{
+									Type:   string(gatewayv1.RouteConditionAccepted),
+									Reason: string(gatewayv1.RouteReasonAccepted),
+									Status: metav1.ConditionTrue,
+								}, {
+									Type:   string(gatewayv1.RouteConditionResolvedRefs),
+									Reason: "InvalidRef",
+									Status: metav1.ConditionFalse,
+								}},
+							}},
+						},
+					},
+				}
+				http.On("Get", mock.Anything, "refs-not-resolved-router", mock.Anything).Return(route, nil)
+			},
+			wantErr:     true,
+			errContains: "httproute: gateway-test/refs-not-resolved-router, route's object references are not resolved",
+		},
+		{
+			name:  "invalid route status",
+			model: "invalid-model",
+			setupMock: func(gw *MockGatewayClient, gwv1 *MockGatewayV1Client, http *MockHTTPRouteClient) {
+				gw.On("GatewayV1").Return(gwv1)
+				gwv1.On("HTTPRoutes", "gateway-test").Return(http)
+
+				route := &gatewayv1.HTTPRoute{
+					Status: gatewayv1.HTTPRouteStatus{
+						RouteStatus: gatewayv1.RouteStatus{
+							Parents: []gatewayv1.RouteParentStatus{{
+								Conditions: []metav1.Condition{{
+									Type:   string(gatewayv1.RouteConditionAccepted),
+									Reason: "InvalidReason",
+								}},
+							}},
+						},
+					},
+				}
+				http.On("Get", mock.Anything, "invalid-model-router", mock.Anything).Return(route, nil)
+			},
+			wantErr:     true,
+			errContains: "httproute: gateway-test/invalid-model-router, route is not accepted",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Setup mocks
+			mockGW := &MockGatewayClient{}
+			mockGWV1 := &MockGatewayV1Client{}
+			mockHTTP := &MockHTTPRouteClient{}
+			tt.setupMock(mockGW, mockGWV1, mockHTTP)
+
+			// Create test server with mock client
+			s := &Server{
+				gatewayClient:    mockGW,
+				gatewayNamespace: "gateway-test",
+			}
+
+			// Run test
+			err := s.validateHTTPRouteStatus(context.Background(), tt.model)
+
+			// Verify results
+			if tt.wantErr {
+				assert.Error(t, err)
+				assert.Contains(t, err.Error(), tt.errContains)
+			} else {
+				assert.NoError(t, err)
+			}
+
+			// Verify mock expectations
+			mockGW.AssertExpectations(t)
+			mockGWV1.AssertExpectations(t)
+			mockHTTP.AssertExpectations(t)
+		})
+	}
+}
+
+func TestValidateHTTPRouteStatus_ParentReadiness(t *testing.T) {
+	const model = "model"
+	parent := func(conditions ...metav1.Condition) gatewayv1.RouteParentStatus {
+		return gatewayv1.RouteParentStatus{Conditions: conditions}
+	}
+	accepted := metav1.Condition{
+		Type: string(gatewayv1.RouteConditionAccepted), Status: metav1.ConditionTrue, Reason: "ControllerAccepted",
+	}
+	resolved := metav1.Condition{
+		Type: string(gatewayv1.RouteConditionResolvedRefs), Status: metav1.ConditionTrue, Reason: "ReferencesVerified",
+	}
+	pending := metav1.Condition{Type: resolved.Type, Status: metav1.ConditionUnknown, Reason: "Pending"}
+	notFound := metav1.Condition{Type: resolved.Type, Status: metav1.ConditionFalse, Reason: "BackendNotFound"}
+	programmed := metav1.Condition{Type: "Programmed", Status: metav1.ConditionTrue, Reason: "Programmed"}
+
+	for _, tc := range []struct {
+		name    string
+		parents []gatewayv1.RouteParentStatus
+		wantErr string
+	}{
+		{name: "no parents", wantErr: "no parent reports"},
+		{
+			name:    "unrelated condition",
+			parents: []gatewayv1.RouteParentStatus{parent(programmed)},
+			wantErr: "no parent reports",
+		}, {
+			name:    "conditions on different parents",
+			parents: []gatewayv1.RouteParentStatus{parent(accepted), parent(resolved)},
+			wantErr: "no parent reports",
+		}, {
+			name:    "unknown condition",
+			parents: []gatewayv1.RouteParentStatus{parent(accepted, pending)},
+			wantErr: "Pending",
+		}, {
+			name: "one ready parent",
+			parents: []gatewayv1.RouteParentStatus{
+				parent(accepted, notFound), parent(), parent(accepted, resolved), parent(),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := &gatewayv1.HTTPRoute{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "aibrix-system", Name: utils.ModelRouterName(model)},
+			}
+			route.Status.Parents = tc.parents
+			s := &Server{gatewayClient: gatewayfake.NewSimpleClientset(route)}
+			err := s.validateHTTPRouteStatus(context.Background(), model)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestValidateHTTPRouteStatus_StandaloneModeSkipsValidation(t *testing.T) {
+	s := &Server{gatewayClient: nil}
+	assert.NoError(t, s.validateHTTPRouteStatus(context.Background(), "any-model"))
+}
+
+func TestValidateHTTPRouteStatus_CachesResult(t *testing.T) {
+	mockGW := &MockGatewayClient{}
+	mockGWV1 := &MockGatewayV1Client{}
+	mockHTTP := &MockHTTPRouteClient{}
+
+	route := &gatewayv1.HTTPRoute{
+		Status: gatewayv1.HTTPRouteStatus{
+			RouteStatus: gatewayv1.RouteStatus{
+				Parents: []gatewayv1.RouteParentStatus{{
+					Conditions: []metav1.Condition{{
+						Type:   string(gatewayv1.RouteConditionAccepted),
+						Reason: string(gatewayv1.RouteReasonAccepted),
+						Status: metav1.ConditionTrue,
+					}, {
+						Type:   string(gatewayv1.RouteConditionResolvedRefs),
+						Reason: string(gatewayv1.RouteReasonResolvedRefs),
+						Status: metav1.ConditionTrue,
+					}},
+				}},
+			},
+		},
+	}
+	// Expect only one API call despite two invocations
+	mockGW.On("GatewayV1").Return(mockGWV1).Once()
+	mockGWV1.On("HTTPRoutes", "aibrix-system").Return(mockHTTP).Once()
+	mockHTTP.On("Get", mock.Anything, "cached-model-router", mock.Anything).Return(route, nil).Once()
+
+	s := &Server{
+		gatewayClient:     mockGW,
+		gatewayNamespace:  "aibrix-system",
+		httprouteCacheTTL: 30 * time.Second,
+	}
+
+	assert.NoError(t, s.validateHTTPRouteStatus(context.Background(), "cached-model"))
+	assert.NoError(t, s.validateHTTPRouteStatus(context.Background(), "cached-model"))
+
+	mockGW.AssertExpectations(t)
+	mockGWV1.AssertExpectations(t)
+	mockHTTP.AssertExpectations(t)
+}
+
+func TestValidateHTTPRouteStatus_CacheExpiry(t *testing.T) {
+	mockGW := &MockGatewayClient{}
+	mockGWV1 := &MockGatewayV1Client{}
+	mockHTTP := &MockHTTPRouteClient{}
+
+	route := &gatewayv1.HTTPRoute{
+		Status: gatewayv1.HTTPRouteStatus{
+			RouteStatus: gatewayv1.RouteStatus{
+				Parents: []gatewayv1.RouteParentStatus{{
+					Conditions: []metav1.Condition{{
+						Type:   string(gatewayv1.RouteConditionAccepted),
+						Reason: string(gatewayv1.RouteReasonAccepted),
+						Status: metav1.ConditionTrue,
+					}, {
+						Type:   string(gatewayv1.RouteConditionResolvedRefs),
+						Reason: string(gatewayv1.RouteReasonResolvedRefs),
+						Status: metav1.ConditionTrue,
+					}},
+				}},
+			},
+		},
+	}
+	// Expect two API calls because the TTL is already expired
+	mockGW.On("GatewayV1").Return(mockGWV1).Twice()
+	mockGWV1.On("HTTPRoutes", "aibrix-system").Return(mockHTTP).Twice()
+	mockHTTP.On("Get", mock.Anything, "expire-model-router", mock.Anything).Return(route, nil).Twice()
+
+	s := &Server{
+		gatewayClient:     mockGW,
+		gatewayNamespace:  "aibrix-system",
+		httprouteCacheTTL: 1 * time.Millisecond,
+	}
+
+	assert.NoError(t, s.validateHTTPRouteStatus(context.Background(), "expire-model"))
+	time.Sleep(5 * time.Millisecond)
+	assert.NoError(t, s.validateHTTPRouteStatus(context.Background(), "expire-model"))
+
+	mockGW.AssertExpectations(t)
+	mockGWV1.AssertExpectations(t)
+	mockHTTP.AssertExpectations(t)
+}
+
+func TestValidateHTTPRouteStatus_ContextErrorNotCached(t *testing.T) {
+	for _, ctxErr := range []error{context.Canceled, context.DeadlineExceeded} {
+		t.Run(ctxErr.Error(), func(t *testing.T) {
+			mockGW := &MockGatewayClient{}
+			mockGWV1 := &MockGatewayV1Client{}
+			mockHTTP := &MockHTTPRouteClient{}
+
+			// First call returns a context error; second call succeeds.
+			// Both must hit the API — the context error must not be cached.
+			mockGW.On("GatewayV1").Return(mockGWV1).Twice()
+			mockGWV1.On("HTTPRoutes", "aibrix-system").Return(mockHTTP).Twice()
+			mockHTTP.On("Get", mock.Anything, "ctx-err-model-router", mock.Anything).
+				Return((*gatewayv1.HTTPRoute)(nil), ctxErr).Once()
+
+			route := &gatewayv1.HTTPRoute{
+				Status: gatewayv1.HTTPRouteStatus{
+					RouteStatus: gatewayv1.RouteStatus{
+						Parents: []gatewayv1.RouteParentStatus{{
+							Conditions: []metav1.Condition{{
+								Type:   string(gatewayv1.RouteConditionAccepted),
+								Reason: string(gatewayv1.RouteReasonAccepted),
+								Status: metav1.ConditionTrue,
+							}, {
+								Type:   string(gatewayv1.RouteConditionResolvedRefs),
+								Reason: string(gatewayv1.RouteReasonResolvedRefs),
+								Status: metav1.ConditionTrue,
+							}},
+						}},
+					},
+				},
+			}
+			mockHTTP.On("Get", mock.Anything, "ctx-err-model-router", mock.Anything).
+				Return(route, nil).Once()
+
+			s := &Server{
+				gatewayClient:     mockGW,
+				gatewayNamespace:  "aibrix-system",
+				httprouteCacheTTL: 30 * time.Second,
+			}
+
+			assert.ErrorIs(t, s.validateHTTPRouteStatus(context.Background(), "ctx-err-model"), ctxErr)
+			assert.NoError(t, s.validateHTTPRouteStatus(context.Background(), "ctx-err-model"))
+
+			mockGW.AssertExpectations(t)
+			mockGWV1.AssertExpectations(t)
+			mockHTTP.AssertExpectations(t)
+		})
+	}
+}
+
+func TestValidateHTTPRouteStatus_TransientRouteErrorExpires(t *testing.T) {
+	mockGW := &MockGatewayClient{}
+	mockGWV1 := &MockGatewayV1Client{}
+	mockHTTP := &MockHTTPRouteClient{}
+
+	mockGW.On("GatewayV1").Return(mockGWV1).Twice()
+	mockGWV1.On("HTTPRoutes", "aibrix-system").Return(mockHTTP).Twice()
+	mockHTTP.On("Get", mock.Anything, "transient-route-router", mock.Anything).
+		Return((*gatewayv1.HTTPRoute)(nil), errors.New("route is not ready")).Once()
+
+	route := &gatewayv1.HTTPRoute{
+		Status: gatewayv1.HTTPRouteStatus{
+			RouteStatus: gatewayv1.RouteStatus{
+				Parents: []gatewayv1.RouteParentStatus{{
+					Conditions: []metav1.Condition{{
+						Type:   string(gatewayv1.RouteConditionAccepted),
+						Reason: string(gatewayv1.RouteReasonAccepted),
+						Status: metav1.ConditionTrue,
+					}, {
+						Type:   string(gatewayv1.RouteConditionResolvedRefs),
+						Reason: string(gatewayv1.RouteReasonResolvedRefs),
+						Status: metav1.ConditionTrue,
+					}},
+				}},
+			},
+		},
+	}
+	mockHTTP.On("Get", mock.Anything, "transient-route-router", mock.Anything).
+		Return(route, nil).Once()
+
+	s := &Server{
+		gatewayClient:     mockGW,
+		gatewayNamespace:  "aibrix-system",
+		httprouteCacheTTL: 30 * time.Second,
+		httprouteErrorTTL: time.Millisecond,
+	}
+
+	assert.Error(t, s.validateHTTPRouteStatus(context.Background(), "transient-route"))
+	time.Sleep(5 * time.Millisecond)
+	assert.NoError(t, s.validateHTTPRouteStatus(context.Background(), "transient-route"))
+
+	mockGW.AssertExpectations(t)
+	mockGWV1.AssertExpectations(t)
+	mockHTTP.AssertExpectations(t)
+}
+
+func TestValidateHTTPRouteStatus_EmptyParentsRecover(t *testing.T) {
+	checkHTTPRouteErrorExpiry(t, &gatewayv1.HTTPRoute{})
+}
+
+func TestValidateHTTPRouteStatus_UnresolvedRouteErrorExpires(t *testing.T) {
+	invalidRoute := &gatewayv1.HTTPRoute{
+		Status: gatewayv1.HTTPRouteStatus{RouteStatus: gatewayv1.RouteStatus{
+			Parents: []gatewayv1.RouteParentStatus{{Conditions: []metav1.Condition{{
+				Type: string(gatewayv1.RouteConditionResolvedRefs), Status: metav1.ConditionFalse, Reason: "BackendNotFound",
+			}}}},
+		}},
+	}
+	checkHTTPRouteErrorExpiry(t, invalidRoute)
+}
+
+func makeTestHTTPRoute(model string, generation int64, parents ...gatewayv1.RouteParentStatus) *gatewayv1.HTTPRoute {
+	return &gatewayv1.HTTPRoute{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "aibrix-system", Name: utils.ModelRouterName(model), Generation: generation},
+		Status:     gatewayv1.HTTPRouteStatus{RouteStatus: gatewayv1.RouteStatus{Parents: parents}},
+	}
+}
+
+func makeRouteCond(condType gatewayv1.RouteConditionType, status metav1.ConditionStatus, reason string, gen int64) metav1.Condition {
+	return metav1.Condition{Type: string(condType), Status: status, Reason: reason, ObservedGeneration: gen}
+}
+
+func TestValidateHTTPRouteStatus_ObservedGeneration(t *testing.T) {
+	const (
+		model    = "probe"
+		cacheTTL = 30 * time.Second
+		errorTTL = 2 * time.Second
+	)
+	parent := func(conds ...metav1.Condition) gatewayv1.RouteParentStatus {
+		return gatewayv1.RouteParentStatus{Conditions: conds}
+	}
+	acc := func(gen int64) metav1.Condition {
+		return makeRouteCond(gatewayv1.RouteConditionAccepted, metav1.ConditionTrue, string(gatewayv1.RouteReasonAccepted), gen)
+	}
+	res := func(gen int64) metav1.Condition {
+		return makeRouteCond(gatewayv1.RouteConditionResolvedRefs, metav1.ConditionTrue, string(gatewayv1.RouteReasonResolvedRefs), gen)
+	}
+	resErr := func(gen int64) metav1.Condition {
+		return makeRouteCond(gatewayv1.RouteConditionResolvedRefs, metav1.ConditionFalse, "BackendNotFound", gen)
+	}
+
+	for _, tc := range []struct {
+		name         string
+		gen          int64
+		parents      []gatewayv1.RouteParentStatus
+		wantErr      string
+		wantShortTTL bool
+	}{
+		{"stale observedGeneration fails open under error TTL", 2, []gatewayv1.RouteParentStatus{parent(acc(1), res(1))}, "", true},
+		{"zero observedGeneration with generation zero", 0, []gatewayv1.RouteParentStatus{parent(acc(0), res(0))}, "", false},
+		{"zero observedGeneration with positive generation", 2, []gatewayv1.RouteParentStatus{parent(acc(0), res(0))}, "", false},
+		{"current observedGeneration", 2, []gatewayv1.RouteParentStatus{parent(acc(2), res(2))}, "", false},
+		{"higher observedGeneration than generation", 2, []gatewayv1.RouteParentStatus{parent(acc(3), res(3))}, "", false},
+		{"mixed current and stale conditions on same parent", 2, []gatewayv1.RouteParentStatus{parent(acc(2), res(1))}, "", true},
+		{"current conditions split across different parents", 2, []gatewayv1.RouteParentStatus{parent(acc(2), res(1)), parent(acc(1), res(2))}, "", true},
+		{"one stale parent and one current parent", 2, []gatewayv1.RouteParentStatus{parent(acc(1), res(1)), parent(acc(2), res(2))}, "", false},
+		{"stale False condition does not leak reason", 2, []gatewayv1.RouteParentStatus{parent(acc(2), resErr(1))}, "", true},
+		{"current failing with stale passing reports current reason", 2, []gatewayv1.RouteParentStatus{parent(acc(1), resErr(2))}, "BackendNotFound", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Server{
+				gatewayClient:     gatewayfake.NewSimpleClientset(makeTestHTTPRoute(model, tc.gen, tc.parents...)),
+				gatewayNamespace:  "aibrix-system",
+				httprouteCacheTTL: cacheTTL,
+				httprouteErrorTTL: errorTTL,
+			}
+			err := s.validateHTTPRouteStatus(context.Background(), model)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			raw, ok := s.httprouteCache.Load(model)
+			require.True(t, ok)
+			remaining := time.Until(raw.(httpRouteCacheEntry).expiresAt)
+			if tc.wantShortTTL {
+				assert.LessOrEqual(t, remaining, errorTTL+time.Second)
+			} else {
+				assert.Greater(t, remaining, cacheTTL/2)
+			}
+		})
+	}
+}
+
+func TestValidateHTTPRouteStatus_StaleGenerationTransitions(t *testing.T) {
+	const (
+		model    = "probe"
+		cacheTTL = 30 * time.Second
+		errorTTL = 2 * time.Second
+	)
+	acc := func(gen int64) metav1.Condition {
+		return makeRouteCond(gatewayv1.RouteConditionAccepted, metav1.ConditionTrue, string(gatewayv1.RouteReasonAccepted), gen)
+	}
+	res := func(status metav1.ConditionStatus, reason string, gen int64) metav1.Condition {
+		return makeRouteCond(gatewayv1.RouteConditionResolvedRefs, status, reason, gen)
+	}
+
+	for _, tc := range []struct {
+		name         string
+		nextConds    []metav1.Condition
+		wantErr      string
+		wantShortTTL bool
+	}{
+		{"stale to BackendNotFound", []metav1.Condition{acc(2), res(metav1.ConditionFalse, "BackendNotFound", 2)}, "BackendNotFound", true},
+		{"stale to healthy recovers full cache TTL", []metav1.Condition{acc(2), res(metav1.ConditionTrue, string(gatewayv1.RouteReasonResolvedRefs), 2)}, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := makeTestHTTPRoute(model, 2, gatewayv1.RouteParentStatus{
+				Conditions: []metav1.Condition{acc(1), res(metav1.ConditionTrue, string(gatewayv1.RouteReasonResolvedRefs), 1)},
+			})
+			gwClient := gatewayfake.NewSimpleClientset(route)
+			s := &Server{
+				gatewayClient:     gwClient,
+				gatewayNamespace:  "aibrix-system",
+				httprouteCacheTTL: cacheTTL,
+				httprouteErrorTTL: errorTTL,
+			}
+
+			// Cache miss on stale status fails open under short error TTL.
+			require.NoError(t, s.validateHTTPRouteStatus(context.Background(), model))
+			raw, ok := s.httprouteCache.Load(model)
+			require.True(t, ok)
+			entry := raw.(httpRouteCacheEntry)
+			assert.LessOrEqual(t, time.Until(entry.expiresAt), errorTTL+time.Second)
+			assert.False(t, s.shouldLogStaleHTTPRoute(model, 2), "stale generation should already be logged")
+
+			// Controller writes generation 2 status; expire cache without wall-clock sleep.
+			updated := route.DeepCopy()
+			updated.Status.Parents[0].Conditions = tc.nextConds
+			_, err := gwClient.GatewayV1().HTTPRoutes("aibrix-system").UpdateStatus(context.Background(), updated, metav1.UpdateOptions{})
+			require.NoError(t, err)
+			entry.expiresAt = time.Now().Add(-time.Second)
+			s.httprouteCache.Store(model, entry)
+
+			err = s.validateHTTPRouteStatus(context.Background(), model)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			_, staleLogged := s.httprouteStaleLogged.Load(model)
+			assert.False(t, staleLogged, "current status should clear the stale log marker")
+			raw, ok = s.httprouteCache.Load(model)
+			require.True(t, ok)
+			remaining := time.Until(raw.(httpRouteCacheEntry).expiresAt)
+			if tc.wantShortTTL {
+				assert.LessOrEqual(t, remaining, errorTTL+time.Second)
+			} else {
+				assert.Greater(t, remaining, cacheTTL/2)
+			}
+		})
+	}
+}
+
+func TestShouldLogStaleHTTPRoute(t *testing.T) {
+	s := &Server{}
+	assert.True(t, s.shouldLogStaleHTTPRoute("m", 2))
+	assert.False(t, s.shouldLogStaleHTTPRoute("m", 2))
+	assert.True(t, s.shouldLogStaleHTTPRoute("other", 2))
+	assert.True(t, s.shouldLogStaleHTTPRoute("m", 3))
+	assert.False(t, s.shouldLogStaleHTTPRoute("m", 3))
+}
+
+func checkHTTPRouteErrorExpiry(t *testing.T, invalidRoute *gatewayv1.HTTPRoute) {
+	t.Helper()
+	mockGW := &MockGatewayClient{}
+	mockGWV1 := &MockGatewayV1Client{}
+	mockHTTP := &MockHTTPRouteClient{}
+	mockGW.On("GatewayV1").Return(mockGWV1).Twice()
+	mockGWV1.On("HTTPRoutes", "aibrix-system").Return(mockHTTP).Twice()
+
+	validRoute := &gatewayv1.HTTPRoute{
+		Status: gatewayv1.HTTPRouteStatus{RouteStatus: gatewayv1.RouteStatus{
+			Parents: []gatewayv1.RouteParentStatus{{Conditions: []metav1.Condition{{
+				Type: string(gatewayv1.RouteConditionAccepted), Status: metav1.ConditionTrue, Reason: string(gatewayv1.RouteReasonAccepted),
+			}, {
+				Type: string(gatewayv1.RouteConditionResolvedRefs), Status: metav1.ConditionTrue, Reason: string(gatewayv1.RouteReasonResolvedRefs),
+			}}}},
+		}},
+	}
+	mockHTTP.On("Get", mock.Anything, "unresolved-route-router", mock.Anything).Return(invalidRoute, nil).Once()
+	mockHTTP.On("Get", mock.Anything, "unresolved-route-router", mock.Anything).Return(validRoute, nil).Once()
+
+	s := &Server{gatewayClient: mockGW, gatewayNamespace: "aibrix-system", httprouteCacheTTL: time.Second, httprouteErrorTTL: time.Millisecond}
+	assert.Error(t, s.validateHTTPRouteStatus(context.Background(), "unresolved-route"))
+	entry, ok := s.httprouteCache.Load("unresolved-route")
+	require.True(t, ok, "pending status should use the error cache")
+	require.Error(t, entry.(httpRouteCacheEntry).err)
+	time.Sleep(5 * time.Millisecond)
+	assert.NoError(t, s.validateHTTPRouteStatus(context.Background(), "unresolved-route"))
+
+	mockGW.AssertExpectations(t)
+	mockGWV1.AssertExpectations(t)
+	mockHTTP.AssertExpectations(t)
+}
+
+type verifiedModelListTestCache struct {
+	*cache.Store
+	models []string
+	err    error
+}
+
+func (c *verifiedModelListTestCache) ListModelsVerified(_ context.Context, _ bool) ([]string, error) {
+	return c.models, c.err
+}
+
+func TestModelListHTTPRoutes(t *testing.T) {
+	server := NewServerWithOptions(nil, nil, nil, ServerOptions{
+		Cache:         cache.NewForTest(),
+		ModelListMode: ModelListKnown,
+	})
+	t.Cleanup(server.Shutdown)
+	require.NoError(t, server.StartHTTPServer("127.0.0.1:0"))
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		status int
+	}{
+		{http.MethodGet, "/v1/models", http.StatusOK},
+		{http.MethodGet, "/v1/models/", http.StatusOK},
+		{http.MethodGet, "/v1/models?probe=1", http.StatusOK},
+		{http.MethodGet, "/v1/models/?probe=1", http.StatusOK},
+		{http.MethodPost, "/v1/models", http.StatusMethodNotAllowed},
+		{http.MethodPost, "/v1/models/", http.StatusMethodNotAllowed},
+		{http.MethodGet, "/v1/models/example", http.StatusNotFound},
+		{http.MethodGet, "/v1/models-extra", http.StatusNotFound},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			response := httptest.NewRecorder()
+			server.httpServer.Handler.ServeHTTP(response, httptest.NewRequest(tc.method, tc.path, nil))
+			require.Equal(t, tc.status, response.Code)
+			assert.Empty(t, response.Header().Get("Location"))
+			switch tc.status {
+			case http.StatusOK:
+				assert.Equal(t, "application/json", response.Header().Get("Content-Type"))
+				assert.JSONEq(t, `{"object":"list","data":[]}`, response.Body.String())
+			case http.StatusMethodNotAllowed:
+				assert.Equal(t, "application/json", response.Header().Get("Content-Type"))
+				assert.JSONEq(t, `{"error":"method not allowed"}`, response.Body.String())
+			}
+		})
+	}
+}
+
+func TestHandleListModelsVerificationFailure(t *testing.T) {
+	verified := &verifiedModelListTestCache{
+		Store: cache.NewForTest(),
+		err:   errors.New("internal Kubernetes permission details"),
+	}
+	server := NewServerWithOptions(nil, nil, nil, ServerOptions{
+		Cache: verified, VerifyModelList: true,
+	})
+	response := httptest.NewRecorder()
+	server.handleListModels(response, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	require.Equal(t, http.StatusServiceUnavailable, response.Code)
+	require.Equal(t, "application/json", response.Header().Get("Content-Type"))
+	assert.JSONEq(t, `{"error":{"message":"model discovery is unavailable","type":"overloaded_error","code":"service_unavailable","param":null}}`, response.Body.String())
+	assert.NotContains(t, response.Body.String(), "permission details")
+
+	verified.err = nil
+	verified.models = []string{"ready-model"}
+	response = httptest.NewRecorder()
+	server.handleListModels(response, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	require.Equal(t, http.StatusOK, response.Code)
+	assert.JSONEq(t, `{"object":"list","data":[{"id":"ready-model","object":"model","created":0,"owned_by":"aibrix"}]}`, response.Body.String())
+}
+
+func TestHandleListModelsMode(t *testing.T) {
+	cache.InitForTest()
+	store := cache.NewForTest()
+	ready := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "ready", Namespace: "default"},
+		Status: v1.PodStatus{
+			PodIP:      "10.0.0.1",
+			Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+		},
+	}
+	unready := ready.DeepCopy()
+	unready.Name = "unready"
+	unready.Status.Conditions[0].Status = v1.ConditionFalse
+	cache.InitWithPods(store, []*v1.Pod{ready}, "ready-model")
+	cache.InitWithPods(store, []*v1.Pod{unready}, "unready-model")
+
+	for _, tc := range []struct {
+		name string
+		mode ModelListMode
+		want []string
+	}{
+		{name: "default", want: []string{"ready-model", "unready-model"}},
+		{name: "ready pods", mode: ModelListReadyPods, want: []string{"ready-model"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := NewServerWithOptions(nil, nil, nil, ServerOptions{
+				Cache:         store,
+				ModelListMode: tc.mode,
+			})
+			response := httptest.NewRecorder()
+			server.handleListModels(response, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+			require.Equal(t, http.StatusOK, response.Code)
+			require.Equal(t, "application/json", response.Header().Get("Content-Type"))
+			var body struct {
+				Object string `json:"object"`
+				Data   []struct {
+					ID string `json:"id"`
+				} `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
+			assert.Equal(t, "list", body.Object)
+			ids := make([]string, len(body.Data))
+			for i, model := range body.Data {
+				ids[i] = model.ID
+			}
+			assert.ElementsMatch(t, tc.want, ids)
+		})
+	}
+}
+
+func TestHandleListModelsReadyPodsEmpty(t *testing.T) {
+	server := NewServerWithOptions(nil, nil, nil, ServerOptions{
+		Cache:         cache.NewForTest(),
+		ModelListMode: ModelListReadyPods,
+	})
+	response := httptest.NewRecorder()
+	server.handleListModels(response, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	require.Equal(t, http.StatusOK, response.Code)
+	assert.JSONEq(t, `{"object":"list","data":[]}`, response.Body.String())
+}
+
+// Test_selectTargetPod tests the selectTargetPod method for various pod selection scenarios
+func Test_selectTargetPod(t *testing.T) {
+	// Initialize routing algorithms for the test
+	routing.Init()
+
+	// Define test cases for different pod selection and error scenarios
+	tests := []struct {
+		name           string
+		pods           types.PodList
+		mockSetup      func(*mockRouter, types.RoutingAlgorithm)
+		expectedError  bool
+		expectedPodIP  string
+		externalFilter string
+	}{
+		{
+			name: "routing.Route returns error",
+			pods: &utils.PodArray{Pods: []*v1.Pod{{
+				Status: v1.PodStatus{
+					PodIP:      "1.2.3.4",
+					Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+				},
+			},
+				{
+					Status: v1.PodStatus{
+						PodIP:      "1.2.3.4",
+						Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+					},
+				}}},
+			mockSetup: func(mockRouter *mockRouter, algo types.RoutingAlgorithm) {
+				// Register a mock router that returns an error
+				routing.Register(algo, func() (types.Router, error) {
+					return mockRouter, nil
+				})
+				mockRouter.On("Route", mock.Anything, mock.Anything).Return("", errors.New("test error"))
+
+			},
+			expectedError: true,
+		},
+		{
+			name: "no pods available",
+			pods: &utils.PodArray{Pods: []*v1.Pod{}},
+			mockSetup: func(m *mockRouter, algo types.RoutingAlgorithm) {
+				// Register a mock router, but no pods are available
+				routing.Register(algo, func() (types.Router, error) {
+					return m, nil
+				})
+				// No expectations needed as pods.Len() == 0
+			},
+			expectedError: true,
+		},
+		{
+			name: "no ready pods available",
+			pods: &utils.PodArray{Pods: []*v1.Pod{{
+				Status: v1.PodStatus{
+					PodIP:      "1.2.3.4",
+					Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionFalse}},
+				},
+			}}},
+			mockSetup: func(mockRouter *mockRouter, algo types.RoutingAlgorithm) {
+				// Register a mock router, but no pods are ready
+				routing.Register(algo, func() (types.Router, error) {
+					return mockRouter, nil
+				})
+				// No expectations needed as no ready pods
+			},
+			expectedError: true,
+		},
+		{
+			name: "single ready pod",
+			pods: &utils.PodArray{Pods: []*v1.Pod{{
+				Status: v1.PodStatus{
+					PodIP:      "1.2.3.4",
+					Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+				},
+			}}},
+			mockSetup: func(mockRouter *mockRouter, algo types.RoutingAlgorithm) {
+				// Register a mock router, but only one pod is ready so Route should not be called
+				routing.Register(algo, func() (types.Router, error) {
+					return mockRouter, nil
+				})
+				// Explicitly set expectation that Route should not be called
+				mockRouter.On("Route", mock.Anything, mock.Anything).Unset()
+			},
+			expectedError: false,
+			expectedPodIP: "1.2.3.4:8000",
+		},
+		{
+			name: "single ready pod out of two",
+			pods: &utils.PodArray{Pods: []*v1.Pod{{
+				Status: v1.PodStatus{
+					PodIP:      "8.9.10.11",
+					Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+				},
+			},
+				{
+					Status: v1.PodStatus{
+						PodIP:      "4.5.6.7",
+						Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionFalse}},
+					},
+				}}},
+			mockSetup: func(mockRouter *mockRouter, algo types.RoutingAlgorithm) {
+				// Register a mock router, but only one pod is ready so Route should not be called
+				routing.Register(algo, func() (types.Router, error) {
+					return mockRouter, nil
+				})
+				// Explicitly set expectation that Route should not be called
+				mockRouter.On("Route", mock.Anything, mock.Anything).Unset()
+			},
+			expectedError: false,
+			expectedPodIP: "8.9.10.11:8000",
+		},
+		{
+			name: "multiple ready pods",
+			pods: &utils.PodArray{Pods: []*v1.Pod{
+				{
+					Status: v1.PodStatus{
+						PodIP:      "1.2.3.4",
+						Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+					},
+				},
+				{
+					Status: v1.PodStatus{
+						PodIP:      "5.6.7.8",
+						Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+					},
+				},
+			}},
+			mockSetup: func(mockRouter *mockRouter, algo types.RoutingAlgorithm) {
+				// Register a mock router that selects a pod from multiple ready pods
+				routing.Register(algo, func() (types.Router, error) {
+					return mockRouter, nil
+				})
+				mockRouter.On("Route", mock.Anything, mock.Anything).Return("1.2.3.4:8000", nil).Once()
+			},
+			expectedError: false,
+			expectedPodIP: "1.2.3.4:8000",
+		},
+		{
+			name: "single external filter",
+			pods: &utils.PodArray{Pods: []*v1.Pod{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{
+							"foo": "bar",
+						},
+					},
+					Status: v1.PodStatus{
+						PodIP:      "1.2.3.4",
+						Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{
+							"foo": "sad",
+						},
+					},
+					Status: v1.PodStatus{
+						PodIP:      "5.6.7.8",
+						Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+					},
+				},
+			}},
+			mockSetup: func(mockRouter *mockRouter, algo types.RoutingAlgorithm) {
+				// Register a mock router that selects a pod from multiple ready pods
+				routing.Register(algo, func() (types.Router, error) {
+					return mockRouter, nil
+				})
+				mockRouter.On("Route", mock.Anything, mock.Anything).Unset()
+			},
+			expectedError:  false,
+			expectedPodIP:  "1.2.3.4:8000",
+			externalFilter: "foo=bar",
+		},
+		{
+			name: "slice external filter",
+			pods: &utils.PodArray{Pods: []*v1.Pod{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{
+							"foo": "bar",
+						},
+					},
+					Status: v1.PodStatus{
+						PodIP:      "1.2.3.4",
+						Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{
+							"env": "prod",
+						},
+					},
+					Status: v1.PodStatus{
+						PodIP:      "5.6.7.8",
+						Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{
+							"foo": "bar",
+							"env": "prod",
+						},
+					},
+					Status: v1.PodStatus{
+						PodIP:      "2.3.4.5",
+						Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+					},
+				},
+			}},
+			mockSetup: func(mockRouter *mockRouter, algo types.RoutingAlgorithm) {
+				// Register a mock router that selects a pod from multiple ready pods
+				routing.Register(algo, func() (types.Router, error) {
+					return mockRouter, nil
+				})
+				mockRouter.On("Route", mock.Anything, mock.Anything).Unset()
+			},
+			expectedError:  false,
+			expectedPodIP:  "2.3.4.5:8000",
+			externalFilter: "foo=bar,env=prod",
+		},
+		{
+			name: "external filter and route multiple pods",
+			pods: &utils.PodArray{Pods: []*v1.Pod{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{
+							"foo": "bar",
+						},
+					},
+					Status: v1.PodStatus{
+						PodIP:      "1.2.3.4",
+						Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{
+							"foo": "bar",
+						},
+					},
+					Status: v1.PodStatus{
+						PodIP:      "5.6.7.8",
+						Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+					},
+				},
+			}},
+			mockSetup: func(mockRouter *mockRouter, algo types.RoutingAlgorithm) {
+				// Register a mock router that selects a pod from multiple ready pods
+				routing.Register(algo, func() (types.Router, error) {
+					return mockRouter, nil
+				})
+				mockRouter.On("Route", mock.Anything, mock.Anything).Return("1.2.3.4:8000", nil).Once()
+			},
+			expectedError:  false,
+			expectedPodIP:  "1.2.3.4:8000",
+			externalFilter: "foo=bar",
+		},
+		{
+			name: "external filter use 'in' and route multiple pods",
+			pods: &utils.PodArray{Pods: []*v1.Pod{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{
+							"foo": "bar",
+						},
+					},
+					Status: v1.PodStatus{
+						PodIP:      "1.2.3.4",
+						Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{
+							"foo": "bug",
+						},
+					},
+					Status: v1.PodStatus{
+						PodIP:      "5.6.7.8",
+						Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+					},
+				},
+			}},
+			mockSetup: func(mockRouter *mockRouter, algo types.RoutingAlgorithm) {
+				// Register a mock router that selects a pod from multiple ready pods
+				routing.Register(algo, func() (types.Router, error) {
+					return mockRouter, nil
+				})
+				mockRouter.On("Route", mock.Anything, mock.Anything).Return("1.2.3.4:8000", nil).Once()
+			},
+			expectedError:  false,
+			expectedPodIP:  "1.2.3.4:8000",
+			externalFilter: "foo in (bar, bug)",
+		},
+		{
+			name: "external filter use 'not in' and route multiple pods",
+			pods: &utils.PodArray{Pods: []*v1.Pod{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{
+							"foo": "bar",
+						},
+					},
+					Status: v1.PodStatus{
+						PodIP:      "1.2.3.4",
+						Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{
+							"foo": "bug",
+						},
+					},
+					Status: v1.PodStatus{
+						PodIP:      "5.6.7.8",
+						Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{
+							"foo": "par",
+						},
+					},
+					Status: v1.PodStatus{
+						PodIP:      "2.3.4.5",
+						Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+					},
+				},
+			}},
+			mockSetup: func(mockRouter *mockRouter, algo types.RoutingAlgorithm) {
+				// Register a mock router that selects a pod from multiple ready pods
+				routing.Register(algo, func() (types.Router, error) {
+					return mockRouter, nil
+				})
+				mockRouter.On("Route", mock.Anything, mock.Anything).Unset()
+			},
+			expectedError:  false,
+			expectedPodIP:  "2.3.4.5:8000",
+			externalFilter: "foo notin (bar, bug)",
+		},
+		{
+			name: "external filter use !=",
+			pods: &utils.PodArray{Pods: []*v1.Pod{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{
+							"foo": "bar",
+						},
+					},
+					Status: v1.PodStatus{
+						PodIP:      "1.2.3.4",
+						Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{
+							"foo": "bug",
+						},
+					},
+					Status: v1.PodStatus{
+						PodIP:      "5.6.7.8",
+						Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+					},
+				},
+			}},
+			mockSetup: func(mockRouter *mockRouter, algo types.RoutingAlgorithm) {
+				// Register a mock router that selects a pod from multiple ready pods
+				routing.Register(algo, func() (types.Router, error) {
+					return mockRouter, nil
+				})
+				mockRouter.On("Route", mock.Anything, mock.Anything).Unset()
+			},
+			expectedError:  false,
+			expectedPodIP:  "5.6.7.8:8000",
+			externalFilter: "foo!=bar",
+		},
+		{
+			name: "external filter with key exists",
+			pods: &utils.PodArray{Pods: []*v1.Pod{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{
+							"foo": "bar",
+						},
+					},
+					Status: v1.PodStatus{
+						PodIP:      "1.2.3.4",
+						Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{
+							"foo": "sad",
+						},
+					},
+					Status: v1.PodStatus{
+						PodIP:      "5.6.7.8",
+						Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+					},
+				},
+			}},
+			mockSetup: func(mockRouter *mockRouter, algo types.RoutingAlgorithm) {
+				// Register a mock router that selects a pod from multiple ready pods
+				routing.Register(algo, func() (types.Router, error) {
+					return mockRouter, nil
+				})
+				mockRouter.On("Route", mock.Anything, mock.Anything).Return("1.2.3.4:8000", nil).Once()
+			},
+			expectedError:  false,
+			expectedPodIP:  "1.2.3.4:8000",
+			externalFilter: "foo",
+		},
+		{
+			name: "external filter with key not exists",
+			pods: &utils.PodArray{Pods: []*v1.Pod{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{
+							"foo": "bar",
+						},
+					},
+					Status: v1.PodStatus{
+						PodIP:      "1.2.3.4",
+						Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{
+							"sad": "sad",
+						},
+					},
+					Status: v1.PodStatus{
+						PodIP:      "5.6.7.8",
+						Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+					},
+				},
+			}},
+			mockSetup: func(mockRouter *mockRouter, algo types.RoutingAlgorithm) {
+				// Register a mock router that selects a pod from multiple ready pods
+				routing.Register(algo, func() (types.Router, error) {
+					return mockRouter, nil
+				})
+				mockRouter.On("Route", mock.Anything, mock.Anything).Unset()
+			},
+			expectedError:  false,
+			expectedPodIP:  "5.6.7.8:8000",
+			externalFilter: "!foo",
+		},
+	}
+
+	for _, tt := range tests {
+		// Run each test case as a subtest
+		t.Run(tt.name, func(subtest *testing.T) {
+			subtest.Parallel() // Run subtests in parallel
+			mockRouter := new(mockRouter)
+			routingAlgo := types.RoutingAlgorithm(fmt.Sprintf("test-router-%s", tt.name))
+
+			// Set up the mock router and register the routing algorithm for this test
+			tt.mockSetup(mockRouter, routingAlgo)
+			routing.Init()
+
+			server := &Server{}
+			routeCtx := types.NewRoutingContext(context.Background(), routingAlgo, "test-model", "test-message", "test-request", "test-user")
+
+			// Call selectTargetPod and check the result
+			podIP, err := server.selectTargetPod(context.Background(), routeCtx, tt.pods, tt.externalFilter)
+
+			if tt.expectedError {
+				assert.Error(subtest, err)
+			} else {
+				assert.NoError(subtest, err)
+				assert.Equal(subtest, tt.expectedPodIP, podIP)
+			}
+
+			// Ensure all mock expectations are met
+			mockRouter.AssertExpectations(subtest)
+		})
+	}
+}
+
+type singleCandidatePolicyRouter struct {
+	bypass bool
+	called bool
+}
+
+func (r *singleCandidatePolicyRouter) BypassSingleCandidate() bool { return r.bypass }
+
+func (r *singleCandidatePolicyRouter) Route(ctx *types.RoutingContext, pods types.PodList) (string, error) {
+	r.called = true
+	ctx.SetTargetPod(pods.All()[0])
+	ctx.SetTargetPort(8000)
+	return ctx.TargetAddress(), nil
+}
+
+func TestSelectTargetPodHonorsSingleCandidatePolicy(t *testing.T) {
+	algorithm := types.RoutingAlgorithm("single-candidate-policy-test")
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "default",
+			Name:      "pod-a",
+			Labels:    map[string]string{"model.aibrix.ai/port": "8000"},
+		},
+		Status: v1.PodStatus{
+			PodIP:      "10.0.0.1",
+			Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+		},
+	}
+
+	for _, tt := range []struct {
+		name       string
+		bypass     bool
+		wantCalled bool
+	}{
+		{name: "advisory bypass", bypass: true, wantCalled: false},
+		{name: "authoritative evaluation", bypass: false, wantCalled: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			policyRouter := &singleCandidatePolicyRouter{bypass: tt.bypass}
+			manager := routing.NewRouterManager()
+			manager.RegisterProvider(algorithm, func(*types.RoutingContext) (types.Router, error) {
+				return policyRouter, nil
+			})
+			fakeCache := &MockCache{}
+			server := &Server{cache: fakeCache, routerManager: manager}
+			routeCtx := types.NewRoutingContext(context.Background(), algorithm, "model", "", "req", "")
+			address, err := server.selectTargetPod(context.Background(), routeCtx, &utils.PodArray{Pods: []*v1.Pod{pod}}, "")
+			require.NoError(t, err)
+			require.Equal(t, "10.0.0.1:8000", address)
+			require.Equal(t, tt.wantCalled, policyRouter.called)
+		})
+	}
+}
+
+func TestIsSnapshot(t *testing.T) {
+	pods := makeRoutableSnapshotPods(4, nil)
+	snap := &utils.PodArray{Pods: pods}
+
+	assert.False(t, isSnapshot(pods, nil))
+	assert.True(t, isSnapshot(pods, snap))
+	assert.False(t, isSnapshot(pods[:3], snap), "narrowed prefix slice is not the full snapshot")
+	assert.False(t, isSnapshot(pods[1:], snap), "offset suffix slice is not the full snapshot")
+	assert.False(t, isSnapshot(slices.Clone(pods), snap), "freshly allocated copy is not the snapshot")
+	assert.True(t, isSnapshot(nil, &utils.PodArray{}))
+}
+
+// TestSelectTargetPod_PreservesSharedSnapshotOrderConcurrent drives
+// selectTargetPod concurrently across all paths where upstream stages may
+// return the shared snapshot slice unchanged (K=0, N<=K, exclusive strategies,
+// non-candidate-safe session-affinity including fallbackPod's rand.Shuffle,
+// empty external-filter) as well as fresh-slice paths (non-empty
+// external-filter and K=16 narrowing) on both all-ready and mixed snapshots.
+// Run with -race.
+func TestSelectTargetPod_PreservesSharedSnapshotOrderConcurrent(t *testing.T) {
+	cases := []struct {
+		name           string
+		n              int
+		addUnready     int
+		k              int
+		algorithm      types.RoutingAlgorithm
+		externalFilter string
+	}{
+		{
+			name:      "K=0 least-request all-ready",
+			n:         24,
+			k:         0,
+			algorithm: least.RouterLeastRequest,
+		},
+		{
+			name:       "K=0 least-request mixed ready/unready",
+			n:          24,
+			addUnready: 6,
+			k:          0,
+			algorithm:  least.RouterLeastRequest,
+		},
+		{
+			name:      "N<=K least-request",
+			n:         8,
+			k:         16,
+			algorithm: least.RouterLeastRequest,
+		},
+		{
+			name:       "exclusive slo-least-load mixed ready/unready",
+			n:          20,
+			addUnready: 4,
+			k:          16,
+			algorithm:  routing.RouterSLOLeastLoad,
+		},
+		{
+			name:      "K=16 non-candidate-safe session-affinity fallbackPod",
+			n:         24,
+			k:         16,
+			algorithm: routing.RouterSessionAffinity,
+		},
+		{
+			name:       "K=0 session-affinity fallbackPod mixed snapshot",
+			n:          16,
+			addUnready: 4,
+			k:          0,
+			algorithm:  routing.RouterSessionAffinity,
+		},
+		{
+			// FilterPodsByLabelSelector allocates a fresh slice for non-empty
+			// expressions; empty-filter aliasing is exercised by the cases above.
+			name:           "fresh-slice external-filter matching all with K=0",
+			n:              20,
+			k:              0,
+			algorithm:      least.RouterLeastRequest,
+			externalFilter: "tier=gpu",
+		},
+		{
+			name:           "fresh-slice external-filter matching all with K=16",
+			n:              24,
+			k:              16,
+			algorithm:      least.RouterLeastRequest,
+			externalFilter: "tier=gpu",
+		},
+		{
+			name:           "fresh-slice external-filter matching subset with K=0",
+			n:              20,
+			k:              0,
+			algorithm:      least.RouterLeastRequest,
+			externalFilter: "subset=even",
+		},
+		{
+			name:      "K=16 least-request narrowed fresh slice",
+			n:         40,
+			k:         16,
+			algorithm: least.RouterLeastRequest,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pods := makeRoutableSnapshotPods(tc.n, map[string]string{"tier": "gpu"})
+			for i, pod := range pods {
+				if i%2 == 0 {
+					pod.Labels["subset"] = "even"
+				}
+			}
+			unreadyAddrs := make(map[string]struct{}, tc.addUnready)
+			for i := 0; i < tc.addUnready; i++ {
+				ip := fmt.Sprintf("10.99.0.%d", i+1)
+				unreadyAddrs[ip+":8000"] = struct{}{}
+				pods = append(pods, &v1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      fmt.Sprintf("unready-%02d", i),
+						Namespace: "ns",
+						Labels:    map[string]string{constants.ModelLabelPort: "8000", "tier": "gpu"},
+					},
+					Status: v1.PodStatus{
+						PodIP:      ip,
+						Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionFalse}},
+					},
+				})
+			}
+
+			store := cache.InitWithPods(cache.New(nil, nil, nil), pods, "m")
+			rm := routing.NewRouterManagerWithCache(store)
+			rm.Init()
+			if tc.algorithm == routing.RouterSLOLeastLoad {
+				// Register an exclusive router that reorders readyPodList.All() in
+				// place, mirroring PD's subset shuffles, on the local RouterManager.
+				rm.Register(routing.RouterSLOLeastLoad, func() (types.Router, error) {
+					return mutatingExclusiveRouter{}, nil
+				})
+				rm.Init()
+			}
+			s := &Server{cache: store, routerManager: rm}
+
+			podsArr, err := store.ListPodsByModel("m")
+			require.NoError(t, err)
+			arr, ok := podsArr.(*utils.PodArray)
+			require.True(t, ok, "expected *utils.PodArray from cache")
+
+			wantAll := slices.Clone(arr.All())
+			wantRoutable := slices.Clone(arr.Routable().All())
+			require.Len(t, wantRoutable, tc.n)
+
+			var profile *types.ResolvedConfigProfile
+			if tc.k > 0 {
+				raw := json.RawMessage(fmt.Sprintf(`{"candidate":{"k":%d}}`, tc.k))
+				profile = &types.ResolvedConfigProfile{
+					RoutingConfig: raw,
+					Routing:       configprofiles.ParseRoutingConfig(raw),
+				}
+			}
+
+			const workers = 8
+			const iters = 40
+			var wg sync.WaitGroup
+			start := make(chan struct{})
+			for w := 0; w < workers; w++ {
+				wg.Add(1)
+				go func(workerID int) {
+					defer wg.Done()
+					<-start
+					for i := 0; i < iters; i++ {
+						reqID := fmt.Sprintf("req-%d-%d", workerID, i)
+						ctx := types.NewRoutingContext(context.Background(), tc.algorithm, "m", "hello", reqID, "")
+						ctx.ConfigProfile = profile
+						addr, err := s.selectTargetPod(context.Background(), ctx, arr, tc.externalFilter)
+						ctx.Delete()
+						if err != nil {
+							t.Errorf("selectTargetPod failed: %v", err)
+							return
+						}
+						if addr == "" {
+							t.Errorf("selectTargetPod returned empty target address")
+							return
+						}
+						if _, bad := unreadyAddrs[addr]; bad {
+							t.Errorf("selectTargetPod routed to unready pod %s", addr)
+							return
+						}
+					}
+				}(w)
+			}
+			close(start)
+			wg.Wait()
+
+			assert.True(t, slices.Equal(arr.All(), wantAll), "shared PodArray.All() order was mutated")
+			assert.True(t, slices.Equal(arr.Routable().All(), wantRoutable), "shared PodArray.Routable().All() order was mutated")
+		})
+	}
+}
+
+type mutatingExclusiveRouter struct{}
+
+func (mutatingExclusiveRouter) Route(ctx *types.RoutingContext, readyPodList types.PodList) (string, error) {
+	pods := readyPodList.All()
+	slices.Reverse(pods)
+	ctx.SetTargetPod(pods[0])
+	return ctx.TargetAddress(), nil
+}
+
+func TestFinishRequest_FinalizesExactlyOnceAfterContextCorruption(t *testing.T) {
+	mc := &MockCache{}
+	routerCtx := types.NewRoutingContext(
+		context.Background(), "random", "m", "", "request-a", "",
+	)
+
+	st := &processState{
+		routerCtx: routerCtx,
+		requestID: "request-a",
+		model:     "m",
+		traceTerm: 7,
+	}
+
+	var recordedContextRequestID string
+	mc.On(
+		"DoneRequestTrace",
+		routerCtx,
+		"request-a",
+		"m",
+		int64(10),
+		int64(5),
+		int64(7),
+	).Run(func(args mock.Arguments) {
+		recordedContextRequestID =
+			args.Get(0).(*types.RoutingContext).RequestID
+	}).Return().Once()
+
+	server := &Server{cache: mc}
+
+	server.finishRequestTrace(st, TokenUsage{
+		PromptTokens:     10,
+		CompletionTokens: 5,
+	})
+
+	// Simulate the pointer being reset for request B.
+	routerCtx.RequestID = "request-b"
+
+	// Simulate a second finalization path later in Process.
+	server.finishRequestCount(st)
+
+	assert.Equal(t, "request-a", recordedContextRequestID)
+	mc.AssertNumberOfCalls(t, "DoneRequestTrace", 1)
+	mc.AssertNotCalled(t, "DoneRequestCount",
+		mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+	mc.AssertExpectations(t)
+}
+
+func Test_responseErrorProcessing_ErrorCodeAndMessage(t *testing.T) {
+	baseResp := &extProcPb.ProcessingResponse{
+		Response: &extProcPb.ProcessingResponse_ResponseHeaders{
+			ResponseHeaders: &extProcPb.HeadersResponse{
+				Response: &extProcPb.CommonResponse{
+					HeaderMutation: &extProcPb.HeaderMutation{
+						SetHeaders: []*configPb.HeaderValueOption{
+							{Header: &configPb.HeaderValue{Key: "x-test", RawValue: []byte("1")}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	t.Run("401 maps to invalid_api_key and appends httproute error", func(t *testing.T) {
+		mockGW := &MockGatewayClient{}
+		mockGWV1 := &MockGatewayV1Client{}
+		mockHTTP := &MockHTTPRouteClient{}
+		mockGW.On("GatewayV1").Return(mockGWV1)
+		mockGWV1.On("HTTPRoutes", "aibrix-system").Return(mockHTTP)
+		mockHTTP.On("Get", mock.Anything, "m-router", mock.Anything).Return((*gatewayv1.HTTPRoute)(nil), errors.New("httproute boom"))
+
+		s := &Server{gatewayClient: mockGW, gatewayNamespace: "aibrix-system"}
+		out := s.responseErrorProcessing(context.Background(), nil, baseResp, 401, "m", "rid", "Incorrect API key provided")
+		ir := out.GetImmediateResponse()
+		if assert.NotNil(t, ir) {
+			assert.Equal(t, envoyTypePb.StatusCode(401), ir.GetStatus().GetCode())
+			var parsed map[string]any
+			assert.NoError(t, json.Unmarshal([]byte(ir.GetBody()), &parsed))
+			errObj := parsed["error"].(map[string]any)
+			assert.Equal(t, util.ErrorTypeAuthentication, errObj["type"])
+			assert.Equal(t, ErrorCodeInvalidAPIKey, errObj["code"])
+			assert.Contains(t, errObj["message"].(string), "Incorrect API key provided")
+			assert.Contains(t, errObj["message"].(string), "httproute boom")
+			assert.Len(t, ir.GetHeaders().GetSetHeaders(), 2)
+		}
+
+		mockGW.AssertExpectations(t)
+		mockGWV1.AssertExpectations(t)
+		mockHTTP.AssertExpectations(t)
+	})
+
+	t.Run("explicit routing skips httproute on error path", func(t *testing.T) {
+		mockGW := &MockGatewayClient{}
+		s := &Server{gatewayClient: mockGW, gatewayNamespace: "aibrix-system"}
+		rctx := types.NewRoutingContext(context.Background(), routing.RouterLeastRequest, "m", "", "rid", "")
+		out := s.responseErrorProcessingWithHeaders(context.Background(), rctx, nil, 404, "m", "rid", `{"detail":"Not Found"}`)
+		ir := out.GetImmediateResponse()
+		if assert.NotNil(t, ir) {
+			var parsed map[string]any
+			assert.NoError(t, json.Unmarshal([]byte(ir.GetBody()), &parsed))
+			errObj := parsed["error"].(map[string]any)
+			assert.Equal(t, `{"detail":"Not Found"}`, errObj["message"])
+		}
+		mockGW.AssertNotCalled(t, "GatewayV1")
+	})
+
+	t.Run("503 maps to service_unavailable", func(t *testing.T) {
+		s := &Server{gatewayClient: nil}
+		out := s.responseErrorProcessing(context.Background(), nil, baseResp, 503, "m", "rid", "server shutdown")
+		ir := out.GetImmediateResponse()
+		if assert.NotNil(t, ir) {
+			assert.Equal(t, envoyTypePb.StatusCode(503), ir.GetStatus().GetCode())
+			var parsed map[string]any
+			assert.NoError(t, json.Unmarshal([]byte(ir.GetBody()), &parsed))
+			errObj := parsed["error"].(map[string]any)
+			assert.Equal(t, util.ErrorTypeOverloaded, errObj["type"])
+			assert.Equal(t, ErrorCodeServiceUnavailable, errObj["code"])
+		}
+	})
+
+	t.Run("500 keeps code null", func(t *testing.T) {
+		s := &Server{gatewayClient: nil}
+		out := s.responseErrorProcessing(context.Background(), nil, baseResp, 500, "m", "rid", "internal error")
+		ir := out.GetImmediateResponse()
+		if assert.NotNil(t, ir) {
+			assert.Equal(t, envoyTypePb.StatusCode(500), ir.GetStatus().GetCode())
+			var parsed map[string]any
+			assert.NoError(t, json.Unmarshal([]byte(ir.GetBody()), &parsed))
+			errObj := parsed["error"].(map[string]any)
+			_, hasCode := errObj["code"]
+			assert.True(t, hasCode)
+			assert.Nil(t, errObj["code"])
+		}
+	})
+
+	t.Run("400 with nested upstream error body is not double-wrapped (#2578)", func(t *testing.T) {
+		s := &Server{gatewayClient: nil}
+		body := `{"error": {"message": "top_p must be in (0, 1], got 2.0.", "type": "BadRequestError", "param": "top_p", "code": 400}}`
+		// Provide an explicit-routing ctx so validateHTTPRouteStatus is skipped.
+		rctx := types.NewRoutingContext(context.Background(), routing.RouterLeastRequest, "m", "", "rid", "")
+		out := s.responseErrorProcessingWithHeaders(context.Background(), rctx, baseResp.GetResponseHeaders().GetResponse().GetHeaderMutation().GetSetHeaders(), 400, "m", "rid", body)
+		ir := out.GetImmediateResponse()
+		if assert.NotNil(t, ir) {
+			assert.Equal(t, envoyTypePb.StatusCode(400), ir.GetStatus().GetCode())
+			var parsed map[string]any
+			require.NoError(t, json.Unmarshal([]byte(ir.GetBody()), &parsed))
+			errObj, ok := parsed["error"].(map[string]any)
+			require.True(t, ok, "expected nested error object, got: %s", ir.GetBody())
+			assert.Equal(t, "top_p must be in (0, 1], got 2.0.", errObj["message"])
+			assert.Equal(t, "BadRequestError", errObj["type"])
+			assert.Equal(t, "top_p", errObj["param"])
+			assert.EqualValues(t, 400, errObj["code"])
+		}
+	})
+
+	t.Run("400 with non-error body falls back to string wrap", func(t *testing.T) {
+		s := &Server{gatewayClient: nil}
+		rctx := types.NewRoutingContext(context.Background(), routing.RouterLeastRequest, "m", "", "rid", "")
+		out := s.responseErrorProcessingWithHeaders(context.Background(), rctx, nil, 400, "m", "rid", "plain text failure")
+		ir := out.GetImmediateResponse()
+		if assert.NotNil(t, ir) {
+			var parsed map[string]any
+			require.NoError(t, json.Unmarshal([]byte(ir.GetBody()), &parsed))
+			errObj := parsed["error"].(map[string]any)
+			assert.Equal(t, "plain text failure", errObj["message"])
+			assert.Equal(t, util.ErrorTypeInvalidRequest, errObj["type"])
+		}
+	})
+
+	// Header status wins over a semantic (string) body "code". The upstream body carries
+	// code:"invalid_api_key", but the gateway observed a 401 header status; the HTTP status
+	// must stay 401 and the string code is preserved verbatim in the body. Regression guard
+	// for the unified status-precedence rule.
+	t.Run("401 header status wins over semantic string body code", func(t *testing.T) {
+		s := &Server{gatewayClient: nil}
+		rctx := types.NewRoutingContext(context.Background(), routing.RouterLeastRequest, "m", "", "rid", "")
+		body := `{"error": {"message": "invalid api key", "type": "authentication_error", "param": null, "code": "invalid_api_key"}}`
+		out := s.responseErrorProcessingWithHeaders(context.Background(), rctx, nil, 401, "m", "rid", body)
+		ir := out.GetImmediateResponse()
+		if assert.NotNil(t, ir) {
+			assert.Equal(t, envoyTypePb.StatusCode(401), ir.GetStatus().GetCode())
+			var parsed map[string]any
+			require.NoError(t, json.Unmarshal([]byte(ir.GetBody()), &parsed))
+			errObj, ok := parsed["error"].(map[string]any)
+			require.True(t, ok, "expected nested error object, got: %s", ir.GetBody())
+			assert.Equal(t, "invalid api key", errObj["message"])
+			assert.Equal(t, "authentication_error", errObj["type"])
+			assert.Equal(t, "invalid_api_key", errObj["code"])
+		}
+	})
+}
+
+func TestHandleProcessingRequest_ResponseBody_ErrorFromPreviousStage_UsesErrorProcessor(t *testing.T) {
+	s := &Server{} // standalone mode; validateHTTPRouteStatus is skipped in error processor
+
+	st := &processState{
+		ctx:           context.Background(),
+		requestID:     "rid",
+		model:         "m",
+		isRespError:   true,
+		respErrorCode: 401,
+		lastRespHeaders: []*configPb.HeaderValueOption{
+			{Header: &configPb.HeaderValue{Key: "x-test", RawValue: []byte("1")}},
+		},
+	}
+
+	req := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{
+				Body:        []byte(`{"error":"boom"}`),
+				EndOfStream: true,
+			},
+		},
+	}
+
+	resp, err := s.handleProcessingRequest(st, req)
+
+	assert.NoError(t, err)
+	require.Nil(t, resp.GetImmediateResponse())
+	body := resp.GetResponseBody().GetResponse().GetBodyMutation().GetBody()
+	assert.Contains(t, string(body), "boom")
+	assert.Equal(t, 401, st.respErrorCode)
+	assert.True(t, st.completed)
+	// metricLabel should be set for response body processing
+	assert.Equal(t, gatewayRespBody, st.metricLabel)
+}
+
+// TestHandleProcessingRequest_Non200ResponseHeadersThenErrorBody is the end-to-end
+// reproduction for #2578: an upstream engine (vLLM / SGLang) returns a non-2xx status
+// with an OpenAI-style error body. The prior fix only normalized error bodies on the
+// 200 path (processLanguageResponse), so this non-200 path must normalize too,
+// otherwise the raw upstream JSON gets double-wrapped into error.message.
+func TestHandleProcessingRequest_Non200ResponseHeadersThenErrorBody(t *testing.T) {
+	testPod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "default"},
+		Status: v1.PodStatus{
+			PodIP:      "1.2.3.4",
+			Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+		},
+	}
+	testCache := cache.NewWithPodsForTest([]*v1.Pod{testPod}, "test-model")
+	s := &Server{cache: testCache}
+
+	requestID := "req-2578"
+	routerCtx := types.NewRoutingContext(context.Background(), "random", "test-model", "", requestID, "")
+	routerCtx.ReqPath = PathChatCompletions
+	routerCtx.RequestTime = time.Now()
+	routerCtx.SetTargetPod(testPod)
+
+	st := &processState{
+		ctx:       context.Background(),
+		routerCtx: routerCtx,
+		requestID: requestID,
+		model:     "test-model",
+		stream:    false,
+	}
+
+	// 1) Upstream returns :status 400.
+	headersReq := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extProcPb.HttpHeaders{
+				Headers: &configPb.HeaderMap{
+					Headers: []*configPb.HeaderValue{
+						{Key: ":status", RawValue: []byte("400")},
+					},
+				},
+			},
+		},
+	}
+	resp, err := s.handleProcessingRequest(st, headersReq)
+	assert.NoError(t, err)
+	assert.NotNil(t, resp)
+	assert.True(t, st.isRespError, "expected isRespError=true after non-200 response header")
+	assert.Equal(t, 400, st.respErrorCode)
+
+	// 2) Upstream error body arrives. This is the exact #2578 payload.
+	errorBody := `{"error": {"message": "top_p must be in (0, 1], got 2.0. (parameter=top_p, value=2.0)", "type": "BadRequestError", "param": "top_p", "code": 400}}`
+	bodyReq := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{
+				Body:        []byte(errorBody),
+				EndOfStream: true,
+			},
+		},
+	}
+
+	resp, err = s.handleProcessingRequest(st, bodyReq)
+	assert.NoError(t, err)
+	require.Nil(t, resp.GetImmediateResponse())
+	body := resp.GetResponseBody().GetResponse().GetBodyMutation().GetBody()
+	assert.Equal(t, 400, st.respErrorCode)
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal(body, &parsed))
+	errObj, ok := parsed["error"].(map[string]any)
+	require.True(t, ok, "expected nested error object, got: %s", body)
+	// The upstream message must not be wrapped into a stringified JSON.
+	assert.Equal(t, "top_p must be in (0, 1], got 2.0. (parameter=top_p, value=2.0)", errObj["message"])
+	assert.Equal(t, "BadRequestError", errObj["type"])
+	assert.Equal(t, "top_p", errObj["param"])
+	assert.EqualValues(t, 400, errObj["code"])
+	assert.Equal(t, gatewayRespBody, st.metricLabel)
+}
+
+func TestHandleProcessingRequest_ResponseBody_SuccessMarksCompletionAndEmitsSuccessMetric(t *testing.T) {
+	// Use real in-memory cache for underlying HandleResponseBody logic.
+	// Register a pod for "test-model" so DoneRequestTrace finds a non-nil OutputPredictor.
+	testPod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "default"},
+		Status: v1.PodStatus{
+			PodIP:      "1.2.3.4",
+			Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+		},
+	}
+	testCache := cache.NewWithPodsForTest([]*v1.Pod{testPod}, "test-model")
+	s := &Server{
+		cache: testCache,
+	}
+
+	requestID := "test-req-id"
+	routerCtx := types.NewRoutingContext(context.Background(), "random", "test-model", "", requestID, "")
+	routerCtx.ReqPath = PathChatCompletions
+	routerCtx.RequestTime = time.Now()
+
+	st := &processState{
+		ctx:       context.Background(),
+		routerCtx: routerCtx,
+		requestID: requestID,
+		model:     "test-model",
+		stream:    false,
+	}
+
+	req := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{
+				Body:        []byte(`{"model": "test-model", "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}`),
+				EndOfStream: true,
+			},
+		},
+	}
+
+	resp, err := s.handleProcessingRequest(st, req)
+
+	assert.NoError(t, err)
+	assert.NotNil(t, resp)
+	assert.NotNil(t, resp.GetResponseBody())
+	assert.True(t, st.completed, "expected processState.completed to be true")
+	assert.True(t, st.isGatewayRspDone, "expected gateway response to be marked done exactly once")
+	assert.Equal(t, gatewayRespBody, st.metricLabel)
+}
+
+// TestHandleProcessingRequest_ResponseBody_NotYetCompleted covers the ResponseBody switch
+// case when the stream is still in progress (EndOfStream=false). The response is returned
+// but completed stays false and the success metric is not emitted yet.
+func TestHandleProcessingRequest_ResponseBody_NotYetCompleted(t *testing.T) {
+	// No cache interaction expected: DoneRequestTrace is only called when complete transitions to true.
+	s := &Server{}
+
+	routerCtx := types.NewRoutingContext(context.Background(), "random", "test-model", "", "req-rb-partial", "")
+	routerCtx.ReqPath = PathChatCompletions
+	routerCtx.RequestTime = time.Now()
+
+	st := &processState{
+		ctx:       context.Background(),
+		routerCtx: routerCtx,
+		requestID: "req-rb-partial",
+		model:     "test-model",
+		stream:    false,
+		completed: false,
+	}
+
+	req := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{
+				Body:        []byte(`{"id":"chunk-1"}`),
+				EndOfStream: false,
+			},
+		},
+	}
+
+	resp, err := s.handleProcessingRequest(st, req)
+
+	assert.NoError(t, err)
+	assert.NotNil(t, resp)
+	assert.NotNil(t, resp.GetResponseBody(), "expected a body response for partial data")
+	assert.False(t, st.completed, "stream should not be marked complete before EndOfStream")
+	assert.False(t, st.isGatewayRspDone)
+	assert.Equal(t, gatewayRespBody, st.metricLabel)
+}
+
+func TestHandleProcessingRequest_ChunkedUpstreamError(t *testing.T) {
+	const nested = `{"error":{"message":"invalid parameter","type":"invalid_request_error","param":"top_p","code":400}}`
+	for _, tc := range []struct {
+		name    string
+		chunks  []string
+		message string
+	}{
+		{"single chunk", []string{nested}, "invalid parameter"},
+		{"empty end chunk", []string{nested, ""}, "invalid parameter"},
+		{"split JSON", []string{nested[:25], nested[25:70], nested[70:]}, "invalid parameter"},
+		{"empty initial chunk", []string{"", nested, ""}, "invalid parameter"},
+		{"flat error", []string{`{"message":"invalid `, `parameter","type":"invalid_request_error"}`}, "invalid parameter"},
+		{"plain text", []string{"invalid ", "parameter", ""}, "invalid parameter"},
+		{"empty body", []string{""}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			counters := captureCounters(t)
+			server := &Server{}
+			st := &processState{
+				ctx: context.Background(), requestID: "chunked-error", model: "m",
+				routerCtx:   types.NewRoutingContext(context.Background(), "random", "m", "", "chunked-error", ""),
+				isRespError: true, respErrorCode: http.StatusBadRequest,
+			}
+			defer st.routerCtx.Delete()
+			defer st.releaseModelInFlight()
+			var downstream []byte
+			for i, chunk := range tc.chunks {
+				final := i == len(tc.chunks)-1
+				resp, err := server.handleProcessingRequest(st, errorBodyChunk(chunk, final))
+				require.NoError(t, err)
+				require.Nil(t, resp.GetImmediateResponse(), "a local reply after streamed headers can reset the response")
+				body := resp.GetResponseBody().GetResponse()
+				require.NotNil(t, body)
+				mutation := body.GetBodyMutation()
+				require.NotNil(t, mutation, "unmodified chunks would leak partial upstream JSON")
+				if !mutation.GetClearBody() {
+					downstream = append(downstream, mutation.GetBody()...)
+				}
+				assert.Equal(t, final, st.completed)
+				if final {
+					assert.Nil(t, st.respErrorBody, "release the completed error buffer")
+					headers := body.GetHeaderMutation().GetSetHeaders()
+					require.NotEmpty(t, headers, "final chunk must retain buffered/empty-response header mutations")
+					foundJSON := false
+					for _, h := range headers {
+						if strings.EqualFold(h.GetHeader().GetKey(), "content-type") {
+							foundJSON = true
+							assert.Empty(t, h.Header.GetValue())
+							assert.Equal(t, []byte("application/json"), h.Header.GetRawValue())
+							assert.Equal(t, configPb.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD, h.GetAppendAction())
+						}
+					}
+					require.True(t, foundJSON, "final chunk must set JSON Content-Type through RawValue")
+				}
+				if !final {
+					assert.Empty(t, downstream)
+					assert.Empty(t, requestOutcomeCounters(counters()))
+				}
+			}
+			var parsed struct {
+				Error struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			require.NoError(t, json.Unmarshal(downstream, &parsed))
+			assert.Equal(t, tc.message, parsed.Error.Message)
+			if tc.chunks[0] == nested || tc.name == "split JSON" || tc.name == "empty initial chunk" {
+				assert.JSONEq(t, nested, string(downstream))
+			}
+			outcomes := requestOutcomeCounters(counters())
+			require.Len(t, outcomes, 1)
+			assert.Equal(t, metrics.GatewayRequestModelFailTotal, outcomes[0].name)
+			assert.Equal(t, "400", outcomes[0].labels["status_code"])
+			// A queued chunk after completion must not generate another error or metric.
+			resp, err := server.handleProcessingRequest(st, errorBodyChunk("", true))
+			require.NoError(t, err)
+			assert.Nil(t, resp.GetImmediateResponse())
+			assert.True(t, resp.GetResponseBody().GetResponse().GetBodyMutation().GetClearBody())
+			assert.Len(t, requestOutcomeCounters(counters()), 1)
+		})
+	}
+}
+
+func TestHandleProcessingRequest_ErrorBodyRetentionIsBounded(t *testing.T) {
+	counters := captureCounters(t)
+	server := &Server{}
+	st := &processState{
+		ctx: context.Background(), requestID: "large-error", model: "m",
+		routerCtx:   types.NewRoutingContext(context.Background(), "random", "m", "", "large-error", ""),
+		isRespError: true, respErrorCode: http.StatusBadGateway,
+	}
+	defer st.routerCtx.Delete()
+	defer st.releaseModelInFlight()
+	// Reuse a large incoming chunk: retention must depend on the error limit,
+	// not the total upstream response size.
+	chunk := strings.Repeat("x", 1024*1024)
+	for i := 0; i < 6; i++ {
+		resp, err := server.handleProcessingRequest(st, errorBodyChunk(chunk, false))
+		require.NoError(t, err)
+		require.True(t, resp.GetResponseBody().GetResponse().GetBodyMutation().GetClearBody())
+		require.LessOrEqual(t, len(st.respErrorBody), 64*1024)
+	}
+	resp, err := server.handleProcessingRequest(st, errorBodyChunk("", true))
+	require.NoError(t, err)
+	var result struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(resp.GetResponseBody().GetResponse().GetBodyMutation().GetBody(), &result))
+	assert.True(t, strings.HasPrefix(result.Error.Message, strings.Repeat("x", 64*1024)))
+	assert.Contains(t, result.Error.Message, "upstream error body truncated")
+	assert.Less(t, len(result.Error.Message), 64*1024+128)
+	assert.Nil(t, st.respErrorBody)
+	require.Len(t, requestOutcomeCounters(counters()), 1)
+	assert.Equal(t, "502", requestOutcomeCounters(counters())[0].labels["status_code"])
+}
+
+func TestHandleProcessingRequest_ErrorEndsOnHeaders(t *testing.T) {
+	counters := captureCounters(t)
+	ctx := types.NewRoutingContext(context.Background(), "random", "m", "", "headers-only", "")
+	defer ctx.Delete()
+	mc := &MockCache{}
+	mc.On("DoneRequestCount", ctx, "headers-only", "m", int64(0)).Return().Once()
+	server := &Server{cache: mc}
+	st := &processState{ctx: context.Background(), routerCtx: ctx, requestID: "headers-only", model: "m"}
+	defer st.releaseModelInFlight()
+	req := newVideoResponseHeadersRequest("400")
+	req.GetResponseHeaders().EndOfStream = true
+	resp, err := server.handleProcessingRequest(st, req)
+	require.NoError(t, err)
+	immediate := resp.GetImmediateResponse()
+	require.NotNil(t, immediate, "no body callback is available to finish this error")
+	assert.Equal(t, 400, int(immediate.GetStatus().GetCode()))
+	assert.JSONEq(t, `{"error":{"message":"","type":"invalid_request_error","code":null,"param":null}}`, immediate.GetBody())
+	assert.True(t, st.completed)
+	require.Len(t, requestOutcomeCounters(counters()), 1)
+	assert.Equal(t, "400", requestOutcomeCounters(counters())[0].labels["status_code"])
+	mc.AssertExpectations(t)
+}
+
+// TestHandleProcessingRequest_ResponseHeaders_200 covers the ResponseHeaders switch case
+// when the upstream returns 200 OK. No error is raised and isRespError stays false.
+func TestHandleProcessingRequest_ResponseHeaders_200(t *testing.T) {
+	s := &Server{} // no cache needed — DoneRequestCount is only called on non-200
+
+	st := &processState{
+		ctx:       context.Background(),
+		requestID: "req-rh-200",
+		model:     "test-model",
+	}
+
+	req := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extProcPb.HttpHeaders{
+				Headers: &configPb.HeaderMap{
+					Headers: []*configPb.HeaderValue{
+						{Key: ":status", RawValue: []byte("200")},
+					},
+				},
+			},
+		},
+	}
+
+	resp, err := s.handleProcessingRequest(st, req)
+
+	assert.NoError(t, err)
+	assert.NotNil(t, resp)
+	assert.Nil(t, resp.GetImmediateResponse(), "expected no ImmediateResponse for 200 OK")
+	assert.False(t, st.isRespError)
+	assert.Equal(t, gatewayRespHeaders, st.metricLabel)
+}
+
+// TestHandleProcessingRequest_ResponseHeaders_NonOK covers the ResponseHeaders switch case
+// when the upstream returns a non-200 status. HandleResponseHeaders calls DoneRequestCount
+// and handleProcessingRequest transforms the response into an ImmediateResponse.
+func TestHandleProcessingRequest_ResponseHeaders_NonOK(t *testing.T) {
+	mc := &MockCache{}
+	mc.On("DoneRequestCount", (*types.RoutingContext)(nil), "req-rh-401", "m", int64(0)).Return()
+
+	s := &Server{
+		cache:         mc,
+		gatewayClient: nil, // standalone — validateHTTPRouteStatus skipped
+	}
+
+	st := &processState{
+		ctx:       context.Background(),
+		requestID: "req-rh-401",
+		model:     "m",
+	}
+
+	req := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extProcPb.HttpHeaders{
+				Headers: &configPb.HeaderMap{
+					Headers: []*configPb.HeaderValue{
+						{Key: ":status", RawValue: []byte("401")},
+					},
+				},
+			},
+		},
+	}
+
+	resp, err := s.handleProcessingRequest(st, req)
+
+	assert.NoError(t, err)
+	if assert.NotNil(t, resp) {
+		imm := resp.GetImmediateResponse()
+		assert.NotNil(t, imm, "expected ImmediateResponse for non-200 response header")
+		assert.Equal(t, envoyTypePb.StatusCode(401), imm.GetStatus().GetCode())
+	}
+	assert.True(t, st.isRespError)
+	assert.True(t, st.completed, "header-stage local replies must finish processing")
+	assert.Equal(t, 401, st.respErrorCode)
+	assert.Equal(t, gatewayRespHeaders, st.metricLabel)
+
+	mc.AssertExpectations(t)
+}
+
+// TestHandleProcessingRequest_RequestBody_ModelNotFound covers the RequestBody switch case
+// when the model extracted from the body does not exist in the cache. The handler returns an
+// immediate 400 response and sets metricLabel to gatewayReqBody.
+func TestHandleProcessingRequest_RequestBody_ModelNotFound(t *testing.T) {
+	mc := &MockCache{}
+	mc.On("HasModel", "no-such-model").Return(false)
+
+	s := &Server{cache: mc}
+
+	routerCtx := types.NewRoutingContext(context.Background(), "random", "", "", "req-rb-1", "")
+	routerCtx.ReqPath = PathChatCompletions
+
+	st := &processState{
+		ctx:       context.Background(),
+		routerCtx: routerCtx,
+		requestID: "req-rb-1",
+		model:     "",
+	}
+
+	req := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_RequestBody{
+			RequestBody: &extProcPb.HttpBody{
+				Body: []byte(`{"model":"no-such-model","messages":[{"role":"user","content":"hi"}]}`),
+			},
+		},
+	}
+
+	resp, err := s.handleProcessingRequest(st, req)
+
+	assert.NoError(t, err)
+	if assert.NotNil(t, resp) {
+		assert.NotNil(t, resp.GetImmediateResponse(), "expected 400 ImmediateResponse for missing model")
+		assert.Equal(t, envoyTypePb.StatusCode(400), resp.GetImmediateResponse().GetStatus().GetCode())
+	}
+	assert.Equal(t, gatewayReqBody, st.metricLabel)
+	assert.Equal(t, "no-such-model", st.model)
+
+	mc.AssertExpectations(t)
+}
+
+func TestHandleProcessingRequest_RequestHeaders_SetsRoutingContext(t *testing.T) {
+	s := &Server{}
+	st := &processState{
+		ctx:       context.Background(),
+		requestID: "test-req-id",
+	}
+
+	req := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_RequestHeaders{
+			RequestHeaders: &extProcPb.HttpHeaders{
+				Headers: &configPb.HeaderMap{
+					Headers: []*configPb.HeaderValue{},
+				},
+			},
+		},
+	}
+
+	resp, err := s.handleProcessingRequest(st, req)
+
+	assert.NoError(t, err)
+	assert.NotNil(t, resp)
+	assert.Equal(t, "gateway_req_headers", st.metricLabel)
+	if assert.NotNil(t, st.routerCtx) {
+		assert.NotEqual(t, st.routerCtx, st.ctx)
+	}
+	assert.Equal(t, "", st.model)
+}
+
+func TestModelInFlightTracking(t *testing.T) {
+	var gauges []map[string]string
+	originalIncFn := metrics.IncGaugeMetricFnForTest
+	originalDecFn := metrics.DecGaugeMetricFnForTest
+	defer func() {
+		metrics.IncGaugeMetricFnForTest = originalIncFn
+		metrics.DecGaugeMetricFnForTest = originalDecFn
+	}()
+	recordFn := func(dir string) func(name string, help string, labelNames []string, labelValues ...string) {
+		return func(name string, help string, labelNames []string, labelValues ...string) {
+			if name != metrics.GatewayModelInFlight {
+				return
+			}
+			labels := make(map[string]string, len(labelNames))
+			for i, ln := range labelNames {
+				labels[ln] = labelValues[i]
+			}
+			labels["_dir"] = dir
+			gauges = append(gauges, labels)
+		}
+	}
+	metrics.IncGaugeMetricFnForTest = recordFn("inc")
+	metrics.DecGaugeMetricFnForTest = recordFn("dec")
+
+	st := &processState{model: "qwen3-8B"}
+	st.trackModelInFlight()
+	st.trackModelInFlight() // idempotent
+	require.Len(t, gauges, 1)
+	require.Equal(t, "qwen3-8B", gauges[0]["model"])
+	require.Equal(t, "inc", gauges[0]["_dir"])
+
+	st.releaseModelInFlight()
+	st.releaseModelInFlight() // idempotent
+	require.Len(t, gauges, 2)
+	require.Equal(t, "dec", gauges[1]["_dir"])
+}
+
+func TestModelInFlightTracking_LoraAdapter(t *testing.T) {
+	var gauges []map[string]string
+	originalIncFn := metrics.IncGaugeMetricFnForTest
+	originalDecFn := metrics.DecGaugeMetricFnForTest
+	defer func() {
+		metrics.IncGaugeMetricFnForTest = originalIncFn
+		metrics.DecGaugeMetricFnForTest = originalDecFn
+	}()
+	recordFn := func(dir string) func(name string, help string, labelNames []string, labelValues ...string) {
+		return func(name string, help string, labelNames []string, labelValues ...string) {
+			if name != metrics.GatewayModelInFlight {
+				return
+			}
+			labels := make(map[string]string, len(labelNames))
+			for i, ln := range labelNames {
+				labels[ln] = labelValues[i]
+			}
+			labels["_dir"] = dir
+			gauges = append(gauges, labels)
+		}
+	}
+	metrics.IncGaugeMetricFnForTest = recordFn("inc")
+	metrics.DecGaugeMetricFnForTest = recordFn("dec")
+
+	st := &processState{
+		model:     "hip-adapter",
+		routerCtx: &types.RoutingContext{Model: "hip-adapter", BaseModel: "qwen3-8b"},
+	}
+	st.trackModelInFlight()
+	require.Len(t, gauges, 1)
+	require.Equal(t, "qwen3-8b", gauges[0]["model"])
+	require.Equal(t, "hip-adapter", gauges[0]["lora_adapter"])
+
+	st.releaseModelInFlight()
+	require.Len(t, gauges, 2)
+	require.Equal(t, "qwen3-8b", gauges[1]["model"])
+	require.Equal(t, "hip-adapter", gauges[1]["lora_adapter"])
+}
+
+func TestModelInFlightTracking_ModelChange(t *testing.T) {
+	var gauges []map[string]string
+	originalIncFn := metrics.IncGaugeMetricFnForTest
+	originalDecFn := metrics.DecGaugeMetricFnForTest
+	defer func() {
+		metrics.IncGaugeMetricFnForTest = originalIncFn
+		metrics.DecGaugeMetricFnForTest = originalDecFn
+	}()
+	recordFn := func(dir string) func(name string, help string, labelNames []string, labelValues ...string) {
+		return func(name string, help string, labelNames []string, labelValues ...string) {
+			if name != metrics.GatewayModelInFlight {
+				return
+			}
+			labels := make(map[string]string, len(labelNames))
+			for i, ln := range labelNames {
+				labels[ln] = labelValues[i]
+			}
+			labels["_dir"] = dir
+			gauges = append(gauges, labels)
+		}
+	}
+	metrics.IncGaugeMetricFnForTest = recordFn("inc")
+	metrics.DecGaugeMetricFnForTest = recordFn("dec")
+
+	st := &processState{model: "inferred-model"}
+	st.trackModelInFlight()
+	require.Len(t, gauges, 1)
+	require.Equal(t, "inferred-model", gauges[0]["model"])
+	require.Equal(t, "inc", gauges[0]["_dir"])
+
+	st.model = "actual-model"
+	st.trackModelInFlight()
+	require.Len(t, gauges, 3)
+	require.Equal(t, "inferred-model", gauges[1]["model"])
+	require.Equal(t, "dec", gauges[1]["_dir"])
+	require.Equal(t, "actual-model", gauges[2]["model"])
+	require.Equal(t, "inc", gauges[2]["_dir"])
+
+	st.releaseModelInFlight()
+	require.Len(t, gauges, 4)
+	require.Equal(t, "actual-model", gauges[3]["model"])
+	require.Equal(t, "dec", gauges[3]["_dir"])
+}
+
+func TestProcessInFlightMetricLabelContract(t *testing.T) {
+	// The pod-local preStop hook requires one series, regardless of model or
+	// tenant. Check the real Process emissions so a new label cannot silently
+	// make every terminating Pod wait for the full hook timeout.
+	originalInc := metrics.IncGaugeMetricFnForTest
+	originalDec := metrics.DecGaugeMetricFnForTest
+	t.Cleanup(func() {
+		metrics.IncGaugeMetricFnForTest = originalInc
+		metrics.DecGaugeMetricFnForTest = originalDec
+	})
+	var updates []int
+	capture := func(delta int) func(string, string, []string, ...string) {
+		return func(name, help string, labels []string, values ...string) {
+			if name != metrics.GatewayInFlight {
+				return
+			}
+			require.Equal(t, []string{"gateway_pod"}, labels)
+			require.Equal(t, []string{metrics.GatewayPodName()}, values)
+			updates = append(updates, delta)
+		}
+	}
+	metrics.IncGaugeMetricFnForTest = capture(1)
+	metrics.DecGaugeMetricFnForTest = capture(-1)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := (&Server{}).Process(newBlockingProcessServer(ctx))
+	require.Error(t, err)
+	require.Equal(t, []int{1, -1}, updates)
+}
+
+func TestModelListGateDuringInitialDiscovery(t *testing.T) {
+	gate := &ModelListGate{}
+	request := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	response := httptest.NewRecorder()
+	gate.handleListModels(response, request)
+	require.Equal(t, http.StatusServiceUnavailable, response.Code)
+	assert.JSONEq(t, `{"error":{"message":"model discovery is unavailable","type":"overloaded_error","code":"service_unavailable","param":null}}`, response.Body.String())
+
+	gate.SetServer(NewServerWithOptions(nil, nil, nil, ServerOptions{Cache: cache.NewForTest()}))
+	response = httptest.NewRecorder()
+	gate.handleListModels(response, request)
+	require.Equal(t, http.StatusOK, response.Code)
+	assert.JSONEq(t, `{"object":"list","data":[]}`, response.Body.String())
+}
+
+// TestShutdown_RecordsOutcomeForRoutedRequest pins what a server shutdown does
+// to a stream that has already resolved a model: the request is counted as a
+// 503 failure, its request accounting is finished exactly once, and the stream
+// ends Unavailable. The TestProcess_*Shutdown* tests cover the same exits for
+// an idle stream, where there is no model and so nothing to record.
+func TestShutdown_RecordsOutcomeForRoutedRequest(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		run  func(t *testing.T, s *Server, st *processState, shutdown chan struct{}) error
+	}{
+		{"before the next receive", func(_ *testing.T, s *Server, st *processState, shutdown chan struct{}) error {
+			close(shutdown)
+			return s.preRecvCheck(st)
+		}},
+		{"stream closed (EOF) while draining", func(_ *testing.T, s *Server, st *processState, shutdown chan struct{}) error {
+			close(shutdown)
+			return s.handleRecvError(st, io.EOF)
+		}},
+		{"while a receive is blocked", func(t *testing.T, s *Server, st *processState, shutdown chan struct{}) error {
+			// Recv parks until the test ends, so only the shutdown case of
+			// processOnce's select can be ready.
+			unblock := make(chan struct{})
+			t.Cleanup(func() { close(unblock) })
+			srv := &mockProcessServer{ctx: st.ctx}
+			srv.On("Recv").Return((*extProcPb.ProcessingRequest)(nil), io.EOF).
+				Run(func(mock.Arguments) {
+					close(shutdown)
+					<-unblock
+				}).Once()
+			return s.processOnce(srv, st)
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			counters := captureCounters(t)
+			mc := &MockCache{}
+			mc.On("DoneRequestCount", mock.Anything, "req-1", "test-model", int64(0)).Return().Once()
+			shutdown := make(chan struct{})
+			s := newProcessTestServer(shutdown, mc)
+			st := &processState{ctx: context.Background(), requestID: "req-1", model: "test-model"}
+
+			err := tt.run(t, s, st, shutdown)
+
+			assert.Equal(t, codes.Unavailable, status.Code(err))
+			assert.Contains(t, status.Convert(err).Message(), "server shutdown in progress")
+			require.Len(t, counters(), 1)
+			assert.Equal(t, metrics.GatewayRequestModelFailTotal, counters()[0].name)
+			assert.Equal(t, "test-model", counters()[0].labels["model"])
+			assert.Equal(t, "aibrix_gateway_server_shutdown", counters()[0].labels["status"])
+			assert.Equal(t, "503", counters()[0].labels["status_code"])
+			mc.AssertExpectations(t)
+		})
+	}
+}
+
+// TestRoutablePodsFromList covers the three shapes a PodList takes: absent, a
+// *utils.PodArray whose cached routable view is reused as the snapshot, and any
+// other PodList, which is filtered afresh and has no snapshot.
+func TestRoutablePodsFromList(t *testing.T) {
+	ready := makeRoutableSnapshotPods(2, nil)
+	unready := makeRoutableSnapshotPods(1, nil)[0]
+	unready.Name = "unready"
+	unready.Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionFalse}}
+	all := []*v1.Pod{ready[0], unready, ready[1]}
+
+	t.Run("nil list", func(t *testing.T) {
+		pods, snapshot := routablePodsFromList(nil)
+		assert.Nil(t, pods)
+		assert.Nil(t, snapshot)
+	})
+
+	t.Run("PodArray reuses its routable snapshot", func(t *testing.T) {
+		arr := &utils.PodArray{Pods: all}
+		pods, snapshot := routablePodsFromList(arr)
+		require.NotNil(t, snapshot)
+		assert.Same(t, arr.Routable(), snapshot)
+		assert.Equal(t, []*v1.Pod{ready[0], ready[1]}, pods)
+		assert.True(t, isSnapshot(pods, snapshot), "the returned slice is the snapshot's own backing slice")
+	})
+
+	t.Run("other PodList is filtered without a snapshot", func(t *testing.T) {
+		pods, snapshot := routablePodsFromList(&customPodList{pods: all})
+		assert.Nil(t, snapshot)
+		assert.Equal(t, []*v1.Pod{ready[0], ready[1]}, pods)
+	})
+}
+
+func TestCountRoutablePodsFromList(t *testing.T) {
+	unready := makeRoutableSnapshotPods(1, nil)[0]
+	unready.Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionFalse}}
+	all := append(makeRoutableSnapshotPods(2, nil), unready)
+
+	assert.Equal(t, 0, countRoutablePodsFromList(nil), "an absent list has no routable pods")
+	assert.Equal(t, 2, countRoutablePodsFromList(&utils.PodArray{Pods: all}))
+	assert.Equal(t, 2, countRoutablePodsFromList(&customPodList{pods: all}))
+}
+
+// TestValidateHTTPRouteStatus_ConcurrentColdCallersShareOneLookup is the
+// thundering-herd case the singleflight and the cache re-check inside it exist
+// for: many requests for a model whose route is not cached yet cost the API
+// server one lookup, not one each.
+func TestValidateHTTPRouteStatus_ConcurrentColdCallersShareOneLookup(t *testing.T) {
+	const (
+		model   = "stampede"
+		callers = 64
+	)
+	route := makeTestHTTPRoute(model, 0, gatewayv1.RouteParentStatus{Conditions: []metav1.Condition{
+		makeRouteCond(gatewayv1.RouteConditionAccepted, metav1.ConditionTrue, string(gatewayv1.RouteReasonAccepted), 0),
+		makeRouteCond(gatewayv1.RouteConditionResolvedRefs, metav1.ConditionTrue, string(gatewayv1.RouteReasonResolvedRefs), 0),
+	}})
+	client := gatewayfake.NewSimpleClientset(route)
+	var lookups atomic.Int32
+	client.PrependReactor("get", "httproutes", func(k8stesting.Action) (bool, runtime.Object, error) {
+		lookups.Add(1)
+		time.Sleep(5 * time.Millisecond) // long enough for the others to arrive while it is in flight
+		return false, nil, nil           // fall through to the object tracker
+	})
+	s := &Server{gatewayClient: client, gatewayNamespace: "aibrix-system", httprouteCacheTTL: time.Minute}
+
+	start := make(chan struct{})
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			errs[i] = s.validateHTTPRouteStatus(context.Background(), model)
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	for i, err := range errs {
+		assert.NoError(t, err, "caller %d", i)
+	}
+	assert.Equal(t, int32(1), lookups.Load(), "%d concurrent cold callers must share one HTTPRoute lookup", callers)
+}
+
+func TestAsyncJobRegistry_BuildsOnFirstUse(t *testing.T) {
+	t.Run("a Server literal gets one registry and keeps it", func(t *testing.T) {
+		s := &Server{}
+		first := s.asyncJobRegistry()
+		require.NotNil(t, first)
+		assert.True(t, first == s.asyncJobRegistry(), "the registry is built once, not per call")
+	})
+
+	t.Run("a registry installed by the constructor is not replaced", func(t *testing.T) {
+		installed := asyncjob.NewAsyncJobRegistryForClient(nil, nil)
+		s := &Server{asyncJobs: installed}
+		assert.True(t, installed == s.asyncJobRegistry())
+	})
+}
+
+// TestNewServerWithOptions_RejectsInvalidConfiguration pins the fail-fast
+// contract of the constructor: a configuration that cannot work stops the
+// gateway at startup instead of surfacing as errors on the first request.
+func TestNewServerWithOptions_RejectsInvalidConfiguration(t *testing.T) {
+	// MockCache implements neither cache.ReadyModelCache nor cache.VerifiedModelCache.
+	plain := &MockCache{}
+	for _, tt := range []struct {
+		name    string
+		options ServerOptions
+		env     map[string]string
+		want    string
+	}{
+		{"ready-pods listing needs ready model snapshots",
+			ServerOptions{Cache: plain, ModelListMode: ModelListReadyPods}, nil,
+			"ready-pods model listing requires a cache that supports ready model snapshots"},
+		{"unsupported model-list mode",
+			ServerOptions{Cache: cache.NewForTest(), ModelListMode: "bogus"}, nil,
+			`unsupported model list mode "bogus"`},
+		{"verified listing needs discovery verification",
+			ServerOptions{Cache: plain, VerifyModelList: true}, nil,
+			"verified model listing requires a cache that supports discovery verification"},
+		{"external router configured but unusable",
+			ServerOptions{Cache: cache.NewForTest()},
+			map[string]string{routing.EnvExternalRouterEndpoint: "file:///tmp/router"},
+			"invalid external router configuration"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				NewServerWithOptions(nil, nil, nil, tt.options)
+			}()
+			require.NotNil(t, recovered, "construction must not succeed")
+			assert.Contains(t, fmt.Sprint(recovered), tt.want)
+		})
+	}
+}
+
+func TestProcess_ReportsInFlightToObserver(t *testing.T) {
+	var deltas []int
+	s := &Server{inFlightObserver: func(delta int) { deltas = append(deltas, delta) }}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	require.Error(t, s.Process(newBlockingProcessServer(ctx)))
+
+	assert.Equal(t, []int{1, -1}, deltas, "the stream is counted in when it opens and out when it ends")
+}
+
+// TestProcess_HeadersOnlySuccessRecordsSuccess drives a real request whose
+// response is complete on its headers (an empty-body 200). No body callback
+// records the outcome, so Process itself must, once, when it ends the stream.
+func TestProcess_HeadersOnlySuccessRecordsSuccess(t *testing.T) {
+	counters := captureCounters(t)
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "default"}, Status: v1.PodStatus{
+		PodIP: "1.2.3.4", Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+	}}
+	s := &Server{cache: cache.NewWithPodsForTest([]*v1.Pod{pod}, "test-model"), shutdownCh: openShutdownCh()}
+	srv := &mockProcessServer{ctx: context.Background()}
+	for _, req := range []*extProcPb.ProcessingRequest{
+		{Request: &extProcPb.ProcessingRequest_RequestHeaders{RequestHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+			{Key: ":path", RawValue: []byte(PathChatCompletions)},
+			{Key: HeaderRoutingStrategy, RawValue: []byte("random")},
+		}}}}},
+		{Request: &extProcPb.ProcessingRequest_RequestBody{RequestBody: &extProcPb.HttpBody{
+			Body: []byte(`{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`),
+		}}},
+		headersOnlyResponseHeaders("200", true),
+	} {
+		srv.On("Recv").Return(req, nil).Once()
+	}
+	srv.On("Send", mock.Anything).Return(nil)
+
+	require.NoError(t, s.Process(srv))
+
+	srv.AssertNumberOfCalls(t, "Recv", 3)
+	outcomes := requestOutcomeCounters(counters())
+	require.Len(t, outcomes, 1, "exactly one terminal outcome: %+v", outcomes)
+	assert.Equal(t, metrics.GatewayRequestModelSuccessTotal, outcomes[0].name)
+	assert.Equal(t, "gateway_request_success", outcomes[0].labels["status"])
+	assert.Equal(t, "200", outcomes[0].labels["status_code"])
+}
+
+// A receive error that is not a gRPC status ends the stream as Unknown. The
+// request's accounting is finished only when the request got far enough to
+// have a routing context, because that is what AddRequestCount needs.
+func TestHandleRecvError_NonGRPCErrorFinishesRoutedRequest(t *testing.T) {
+	for _, routed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("routed=%t", routed), func(t *testing.T) {
+			mc := &MockCache{}
+			if routed {
+				mc.On("DoneRequestCount", mock.Anything, "req-1", "test-model", int64(0)).Return().Once()
+			}
+			s := newProcessTestServer(openShutdownCh(), mc)
+			st := &processState{ctx: context.Background(), requestID: "req-1", model: "test-model"}
+			if routed {
+				st.routerCtx = types.NewRoutingContext(context.Background(), "random", "test-model", "", "req-1", "")
+				t.Cleanup(st.routerCtx.Delete)
+			}
+
+			err := s.handleRecvError(st, errors.New("transport error"))
+
+			assert.Equal(t, codes.Unknown, status.Code(err))
+			assert.Contains(t, status.Convert(err).Message(), "transport error")
+			mc.AssertExpectations(t)
+			if !routed {
+				mc.AssertNotCalled(t, "DoneRequestCount", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			}
+		})
+	}
+}
+
+// When the handler cannot answer a message, processOnce ends the stream with
+// the handler's error and sends Envoy nothing: the failure is recorded and the
+// request's accounting finished by the handler, not by a reply.
+func TestProcessOnce_ReturnsHandlerError(t *testing.T) {
+	counters := captureCounters(t)
+	mc := &MockCache{}
+	mc.On("DoneRequestCount", mock.Anything, "req-1", "test-model", int64(0)).Return().Once()
+	s := newProcessTestServer(openShutdownCh(), mc)
+	ctx := context.Background()
+	srv := &mockProcessServer{ctx: ctx}
+	// A message with no request set is one the handler cannot answer.
+	srv.On("Recv").Return(&extProcPb.ProcessingRequest{}, nil).Once()
+
+	err := s.processOnce(srv, &processState{ctx: ctx, requestID: "req-1", model: "test-model"})
+
+	assert.Equal(t, codes.Internal, status.Code(err))
+	assert.Contains(t, status.Convert(err).Message(), "no response generated")
+	srv.AssertNotCalled(t, "Send", mock.Anything)
+	require.Len(t, counters(), 1)
+	assert.Equal(t, metrics.GatewayRequestModelFailTotal, counters()[0].name)
+	assert.Equal(t, "no_response_err", counters()[0].labels["status"])
+	assert.Equal(t, "500", counters()[0].labels["status_code"])
+	mc.AssertExpectations(t)
+}
+
+// A Send that fails because the client already went away is reported to the
+// caller and accounted exactly like any other failed send; the cancellation
+// and EOF spellings only change how it is logged.
+func TestSendProcessingResponse_ClientGoneIsStillAccounted(t *testing.T) {
+	for _, sendErr := range []error{context.Canceled, io.EOF, fmt.Errorf("stream: %w", io.EOF)} {
+		t.Run(sendErr.Error(), func(t *testing.T) {
+			counters := captureCounters(t)
+			mc := &MockCache{}
+			mc.On("DoneRequestCount", mock.Anything, "req-1", "test-model", int64(0)).Return().Once()
+			s := newProcessTestServer(openShutdownCh(), mc)
+			st := &processState{ctx: context.Background(), requestID: "req-1", model: "test-model"}
+			resp := &extProcPb.ProcessingResponse{}
+			srv := &mockProcessServer{ctx: st.ctx}
+			srv.On("Send", resp).Return(sendErr).Once()
+
+			err := s.sendProcessingResponse(srv, st, resp)
+
+			assert.ErrorIs(t, err, sendErr)
+			require.Len(t, counters(), 1)
+			assert.Equal(t, metrics.GatewayRequestModelFailTotal, counters()[0].name)
+			assert.Equal(t, "send_envoy_proxy", counters()[0].labels["status"])
+			assert.Equal(t, "499", counters()[0].labels["status_code"])
+			mc.AssertExpectations(t)
+			srv.AssertExpectations(t)
+		})
+	}
+}
+
+// postRouteErrRouter is a router that has state to persist once a pod is
+// picked, and whose persistence fails. Route must not run: with one ready pod
+// the gateway skips it.
+type postRouteErrRouter struct {
+	routeFunc
+	updates int
+}
+
+func (r *postRouteErrRouter) PostRouteUpdate(*types.RoutingContext, types.PodList, *v1.Pod) error {
+	r.updates++
+	return errors.New("redis unavailable")
+}
+
+func TestSelectTargetPod_SelectionErrors(t *testing.T) {
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "pod-a", Labels: map[string]string{"model.aibrix.ai/port": "8000"}},
+		Status: v1.PodStatus{
+			PodIP:      "10.0.0.1",
+			Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+		},
+	}
+	pods := &utils.PodArray{Pods: []*v1.Pod{pod}}
+	newRouteCtx := func(algorithm types.RoutingAlgorithm) *types.RoutingContext {
+		return types.NewRoutingContext(context.Background(), algorithm, "model", "", "req", "")
+	}
+
+	t.Run("an external filter that does not parse fails the request", func(t *testing.T) {
+		s := &Server{cache: &MockCache{}, routerManager: routing.NewRouterManager()}
+		address, err := s.selectTargetPod(context.Background(), newRouteCtx("random"), pods, "env in (")
+		assert.Empty(t, address)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "filter pods by label selector failed")
+	})
+
+	t.Run("an unregistered strategy is reported rather than replaced", func(t *testing.T) {
+		s := &Server{cache: &MockCache{}, routerManager: routing.NewRouterManager()}
+		address, err := s.selectTargetPod(context.Background(), newRouteCtx("no-such-router"), pods, "")
+		assert.Empty(t, address)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "unsupported router strategy")
+	})
+
+	t.Run("a failed post-route update does not fail routing", func(t *testing.T) {
+		algorithm := types.RoutingAlgorithm("post-route-update-error-test")
+		router := &postRouteErrRouter{routeFunc: func(*types.RoutingContext, types.PodList) (string, error) {
+			return "", errors.New("Route must not run on the single-candidate path")
+		}}
+		manager := routing.NewRouterManager()
+		manager.RegisterProvider(algorithm, func(*types.RoutingContext) (types.Router, error) { return router, nil })
+		s := &Server{cache: &MockCache{}, routerManager: manager}
+		routeCtx := newRouteCtx(algorithm)
+
+		address, err := s.selectTargetPod(context.Background(), routeCtx, pods, "")
+
+		require.NoError(t, err)
+		assert.Equal(t, "10.0.0.1:8000", address)
+		assert.Same(t, pod, routeCtx.TargetPod())
+		assert.Equal(t, 1, router.updates)
+	})
+}
+
+// TargetPod blocks until routing finishes, and is nil when routing ended in an
+// error. The encode stage then has no engine to prepare media for and must not
+// reach for one.
+func TestEncodeMedia_SkipsWhenRoutingFailed(t *testing.T) {
+	s := &Server{encodeExecutor: newEncodeExecutor()}
+	routeCtx := types.NewRoutingContext(context.Background(), "random", "model", "", "req", "")
+	routeCtx.SetError(errors.New("no pod could be chosen"))
+	encoder := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "encoder", Namespace: "default"},
+		Status:     v1.PodStatus{PodIP: "10.0.0.9"},
+	}
+
+	assert.NotPanics(t, func() { s.encodeMedia(routeCtx, []*v1.Pod{encoder}) })
+	assert.Nil(t, routeCtx.TargetPod())
+}
+
+// With no routing strategy in the request, an upstream error that carries no
+// message of its own is explained by the model's HTTPRoute error.
+func TestResponseErrorProcessing_EmptyMessageUsesHTTPRouteError(t *testing.T) {
+	mockGW := &MockGatewayClient{}
+	mockGWV1 := &MockGatewayV1Client{}
+	mockHTTP := &MockHTTPRouteClient{}
+	mockGW.On("GatewayV1").Return(mockGWV1)
+	mockGWV1.On("HTTPRoutes", "aibrix-system").Return(mockHTTP)
+	mockHTTP.On("Get", mock.Anything, "m-router", mock.Anything).Return((*gatewayv1.HTTPRoute)(nil), errors.New("httproute boom"))
+	s := &Server{gatewayClient: mockGW, gatewayNamespace: "aibrix-system"}
+
+	out := s.responseErrorProcessingWithHeaders(context.Background(), nil, nil, 503, "m", "rid", "")
+
+	immediate := out.GetImmediateResponse()
+	require.NotNil(t, immediate)
+	assert.Equal(t, envoyTypePb.StatusCode(503), immediate.GetStatus().GetCode())
+	assert.Contains(t, immediate.GetBody(), "httproute boom")
+}
+
+// failingResponseWriter is a response whose client went away: every write fails.
+type failingResponseWriter struct {
+	http.ResponseWriter
+	writes int
+}
+
+func (w *failingResponseWriter) Write([]byte) (int, error) {
+	w.writes++
+	return 0, errors.New("client went away")
+}
+
+func TestHandleListModels_SurvivesAWriteFailure(t *testing.T) {
+	s := &Server{cache: cache.NewForTest()}
+	recorder := httptest.NewRecorder()
+	w := &failingResponseWriter{ResponseWriter: recorder}
+
+	assert.NotPanics(t, func() {
+		s.handleListModels(w, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	})
+
+	assert.Equal(t, 1, w.writes, "the response was attempted once and not retried")
+	assert.Equal(t, "application/json", recorder.Header().Get("Content-Type"))
+}
+
+func TestStartHTTPServer(t *testing.T) {
+	t.Run("a second start keeps the running listener", func(t *testing.T) {
+		s := NewServerWithOptions(nil, nil, nil, ServerOptions{Cache: cache.NewForTest()})
+		t.Cleanup(s.Shutdown)
+		require.NoError(t, s.StartHTTPServer("127.0.0.1:0"))
+		first := s.httpServer
+		require.NotNil(t, first)
+
+		require.NoError(t, s.StartHTTPServer("127.0.0.1:0"))
+
+		assert.Same(t, first, s.httpServer)
+	})
+
+	t.Run("an address already in use is reported and nothing is kept", func(t *testing.T) {
+		busy, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = busy.Close() })
+		s := &Server{cache: cache.NewForTest()}
+
+		err = s.StartHTTPServer(busy.Addr().String())
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to listen")
+		assert.Nil(t, s.httpServer)
+	})
+}
+
+// freeLocalAddr returns a loopback address that was free a moment ago, for a
+// listener whose bound port the code under test does not expose.
+func freeLocalAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+	return addr
+}
+
+func TestModelListGate_RejectsNonGETWhileDiscovering(t *testing.T) {
+	gate := &ModelListGate{}
+	response := httptest.NewRecorder()
+
+	gate.handleListModels(response, httptest.NewRequest(http.MethodPost, "/v1/models", nil))
+
+	assert.Equal(t, http.StatusMethodNotAllowed, response.Code)
+	assert.Equal(t, "application/json", response.Header().Get("Content-Type"))
+	assert.JSONEq(t, `{"error":"method not allowed"}`, response.Body.String())
+}
+
+func TestModelListGate_StartReportsAnAddressInUse(t *testing.T) {
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = busy.Close() })
+	gate := &ModelListGate{}
+
+	err = gate.StartHTTPServer(busy.Addr().String())
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to listen")
+	assert.Nil(t, gate.httpServer, "a listener that never started must not be kept to stop later")
+}
+
+// TestModelListGate_ListenerLifecycle follows the early listener through its
+// life: it answers 503 before discovery, serves the model list once the server
+// is published, ignores a second start, and is gone after Shutdown.
+func TestModelListGate_ListenerLifecycle(t *testing.T) {
+	addr := freeLocalAddr(t)
+	gate := &ModelListGate{}
+	require.NoError(t, gate.StartHTTPServer(addr))
+	t.Cleanup(gate.Shutdown)
+	first := gate.httpServer
+	require.NotNil(t, first)
+	require.NoError(t, gate.StartHTTPServer(addr), "a second start is a no-op")
+	assert.Same(t, first, gate.httpServer)
+
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 2 * time.Second}
+	get := func() (int, string, error) {
+		resp, err := client.Get("http://" + addr + "/v1/models")
+		if err != nil {
+			return 0, "", err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, err := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(body), err
+	}
+
+	code, _, err := get()
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusServiceUnavailable, code)
+
+	server := NewServerWithOptions(nil, nil, nil, ServerOptions{Cache: cache.NewForTest()})
+	t.Cleanup(server.Shutdown)
+	gate.SetServer(server)
+	code, body, err := get()
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, code)
+	assert.JSONEq(t, `{"object":"list","data":[]}`, body)
+
+	gate.Shutdown()
+	_, _, err = get()
+	assert.Error(t, err, "the listener must be closed after Shutdown")
+}
+
+func TestModelListGate_ShutdownWithoutAListener(t *testing.T) {
+	var absent *ModelListGate
+	assert.NotPanics(t, absent.Shutdown, "a nil gate")
+	assert.NotPanics(t, (&ModelListGate{}).Shutdown, "a gate that never started")
+}
+
+// blockingListCache parks model listing until released, so a request to the
+// model-list listener stays in flight for as long as a test wants.
+type blockingListCache struct {
+	*cache.Store
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func newBlockingListCache() *blockingListCache {
+	return &blockingListCache{Store: cache.NewForTest(), entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (c *blockingListCache) ListModels() []string {
+	c.once.Do(func() { close(c.entered) })
+	<-c.release
+	return nil
+}
+
+// TestShutdown_LogsWhenTheListenerDoesNotDrain: Shutdown gives the HTTP
+// listener five seconds to finish its in-flight requests and then gives up. It
+// must still return, and say why it stopped waiting. Both listeners are shut
+// down together, so the test waits out the deadline once.
+func TestShutdown_LogsWhenTheListenerDoesNotDrain(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits out Shutdown's five-second drain deadline")
+	}
+	logs := captureKlog(t, "0")
+	serverCache, gateCache := newBlockingListCache(), newBlockingListCache()
+	releaseAll := sync.OnceFunc(func() {
+		close(serverCache.release)
+		close(gateCache.release)
+	})
+	t.Cleanup(releaseAll)
+
+	server := NewServerWithOptions(nil, nil, nil, ServerOptions{Cache: serverCache})
+	t.Cleanup(server.Shutdown)
+	gateServer := NewServerWithOptions(nil, nil, nil, ServerOptions{Cache: gateCache})
+	t.Cleanup(gateServer.Shutdown)
+	gate := &ModelListGate{}
+	gate.SetServer(gateServer)
+
+	serverAddr, gateAddr := freeLocalAddr(t), freeLocalAddr(t)
+	require.NoError(t, server.StartHTTPServer(serverAddr))
+	require.NoError(t, gate.StartHTTPServer(gateAddr))
+
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	var inflight sync.WaitGroup
+	for _, addr := range []string{serverAddr, gateAddr} {
+		inflight.Add(1)
+		go func() {
+			defer inflight.Done()
+			if resp, err := client.Get("http://" + addr + "/v1/models"); err == nil {
+				_ = resp.Body.Close()
+			}
+		}()
+	}
+	<-serverCache.entered
+	<-gateCache.entered
+
+	start := time.Now()
+	var stopped sync.WaitGroup
+	for _, stop := range []func(){server.Shutdown, gate.Shutdown} {
+		stopped.Add(1)
+		go func() {
+			defer stopped.Done()
+			stop()
+		}()
+	}
+	stopped.Wait()
+
+	assert.GreaterOrEqual(t, time.Since(start), 4*time.Second, "Shutdown must wait for in-flight requests before giving up")
+	out := logs()
+	assert.Contains(t, out, "Error stopping HTTP server")
+	assert.Contains(t, out, "Error stopping model-list HTTP server")
+	assert.Contains(t, out, "context deadline exceeded")
+
+	releaseAll()
+	inflight.Wait()
+}
+
+const uninitializedCacheChildEnv = "AIBRIX_TEST_NEW_SERVER_UNINITIALIZED_CACHE"
+
+// TestNewServerWithOptions_PanicsWhenCacheIsNotInitialized: with no cache
+// injected the constructor takes the process-global one, and refuses to build a
+// server around a cache that was never initialized. Other tests in this binary
+// initialize the global cache and it cannot be reset, so the check runs in a
+// fresh process of this same test binary.
+func TestNewServerWithOptions_PanicsWhenCacheIsNotInitialized(t *testing.T) {
+	if os.Getenv(uninitializedCacheChildEnv) == "1" {
+		NewServerWithOptions(nil, nil, nil, ServerOptions{})
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestNewServerWithOptions_PanicsWhenCacheIsNotInitialized$", "-test.timeout=60s")
+	cmd.Env = append(os.Environ(), uninitializedCacheChildEnv+"=1")
+	out, err := cmd.CombinedOutput()
+
+	var exitErr *exec.ExitError
+	require.ErrorAs(t, err, &exitErr, "the constructor must not return when the global cache was never initialized:\n%s", out)
+	assert.Contains(t, string(out), "cache is not initialized")
 }
