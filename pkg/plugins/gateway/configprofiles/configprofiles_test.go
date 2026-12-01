@@ -623,3 +623,83 @@ func TestResolveConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestParseModelConfigSessionLimits(t *testing.T) {
+	tests := []struct {
+		name         string
+		json         string
+		wantErr      string
+		wantRPS      float64
+		wantInflight int64
+	}{
+		{
+			name:    "session rps only, including a fractional value",
+			json:    `{"profiles":{"default":{"requestsPerSecondPerSession":0.5}}}`,
+			wantRPS: 0.5,
+		},
+		{
+			name:         "session inflight only",
+			json:         `{"profiles":{"default":{"requestsInflightPerSession":2}}}`,
+			wantInflight: 2,
+		},
+		{
+			name:         "both session fields without model limits",
+			json:         `{"profiles":{"default":{"requestsPerSecondPerSession":5,"requestsInflightPerSession":3}}}`,
+			wantRPS:      5,
+			wantInflight: 3,
+		},
+		{
+			name:         "both bounds: session limits at or under the model limits",
+			json:         `{"profiles":{"default":{"requestsPerSecond":10,"requestsPerSecondPerSession":10,"requestsInflight":4,"requestsInflightPerSession":2}}}`,
+			wantRPS:      10,
+			wantInflight: 2,
+		},
+		{
+			name:    "session rps above model rps is rejected",
+			json:    `{"profiles":{"default":{"requestsPerSecond":5,"requestsPerSecondPerSession":5.1,"requestsInflight":4}}}`,
+			wantErr: `profile "default": requestsPerSecondPerSession (5.1) must be <= requestsPerSecond (5)`,
+		},
+		{
+			name:    "session inflight above model inflight is rejected",
+			json:    `{"profiles":{"default":{"requestsInflight":2,"requestsInflightPerSession":3}}}`,
+			wantErr: `profile "default": requestsInflightPerSession (3) must be <= requestsInflight (2)`,
+		},
+		{
+			name:    "both session limits above the model limits are rejected",
+			json:    `{"profiles":{"default":{"requestsPerSecond":5,"requestsPerSecondPerSession":10,"requestsInflight":2,"requestsInflightPerSession":4}}}`,
+			wantErr: `profile "default": requestsPerSecondPerSession (10) must be <= requestsPerSecond (5); profile "default": requestsInflightPerSession (4) must be <= requestsInflight (2)`,
+		},
+		{
+			name:    "replica-rps-only profile has no load-time clamp",
+			json:    `{"profiles":{"default":{"requestsPerSecondPerReplica":2,"requestsPerSecondPerSession":5}}}`,
+			wantRPS: 5,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := ParseModelConfig(tt.json)
+			if tt.wantErr != "" {
+				if err == nil || cfg != nil {
+					t.Fatalf("ParseModelConfig() expected error, got cfg=%v err=%v", cfg, err)
+				}
+				if err.Error() != tt.wantErr {
+					t.Fatalf("ParseModelConfig() err=%q, want %q", err.Error(), tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseModelConfig() err=%v", err)
+			}
+			profile := cfg.GetProfile("default")
+			if profile == nil {
+				t.Fatal("GetProfile(default) = nil")
+			}
+			if profile.RequestsPerSecondPerSession != tt.wantRPS {
+				t.Errorf("RequestsPerSecondPerSession = %g, want %g", profile.RequestsPerSecondPerSession, tt.wantRPS)
+			}
+			if profile.RequestsInflightPerSession != tt.wantInflight {
+				t.Errorf("RequestsInflightPerSession = %d, want %d", profile.RequestsInflightPerSession, tt.wantInflight)
+			}
+		})
+	}
+}
