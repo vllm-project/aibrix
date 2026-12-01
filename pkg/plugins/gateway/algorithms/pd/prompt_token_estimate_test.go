@@ -18,10 +18,12 @@ package pd
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func chatBodyWithContentParts(parts ...string) []byte {
@@ -275,6 +277,120 @@ func TestEstimatePromptTokens_ResponsesMultipleImages(t *testing.T) {
 	assert.Equal(t, want, estimatePromptTokensWithConfig(body, cfg))
 }
 
+func TestEstimatePromptTokens_ScansOneTopLevelShape(t *testing.T) {
+	cfg := promptTokenEstimateConfig{imageTokens: 100, fileTokens: 300}
+	chatImage := "data:image/png;base64,AAAA"
+	fileData := "data:application/pdf;base64,BBBB"
+	body := []byte(`{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"` + chatImage + `"}}]}],` +
+		`"input":[{"type":"input_file","file_data":"` + fileData + `"}]}`)
+
+	// A pathological body with both shapes is charged once: the chat shape wins,
+	// so the Responses file is neither subtracted nor charged.
+	want := (len(body)-len(chatImage)-2)/bytesPerTokenEstimate + cfg.imageTokens
+	assert.Equal(t, want, estimatePromptTokensWithConfig(body, cfg))
+}
+
+func TestEstimatePromptTokens_ToolSchemaMediaKeysKeepBodyFallback(t *testing.T) {
+	body := []byte(`{"model":"m","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object",` +
+		`"properties":{"input":{"type":"object","properties":{"image_url":{"type":"string"}}}}}}}]}`)
+	assert.Equal(t, len(body)/bytesPerTokenEstimate, EstimatePromptTokens(body))
+}
+
+func TestEstimatePromptTokens_ChatInputFilePart(t *testing.T) {
+	cfg := promptTokenEstimateConfig{fileTokens: 300}
+	payload := "data:application/pdf;base64,AAAA"
+
+	withData := []byte(`{"model":"m","messages":[{"role":"user","content":[{"type":"input_file","file_data":"` + payload + `"}]}]}`)
+	assert.Equal(t, (len(withData)-len(payload)-2)/bytesPerTokenEstimate+cfg.fileTokens,
+		estimatePromptTokensWithConfig(withData, cfg))
+
+	idOnly := []byte(`{"model":"m","messages":[{"role":"user","content":[{"type":"input_file","file_id":"file-123"}]}]}`)
+	assert.Equal(t, len(idOnly)/bytesPerTokenEstimate+cfg.fileTokens,
+		estimatePromptTokensWithConfig(idOnly, cfg))
+}
+
+func TestEstimatePromptTokens_ZeroSurchargeKeepsChatShape(t *testing.T) {
+	// A chat shape that saw a typed media part owns the request even when it
+	// charged nothing (file_id only, empty payload, or a zero surcharge). A
+	// dual-shape body must not also be charged from Responses input.
+	cfg := promptTokenEstimateConfig{imageTokens: 100, fileTokens: 0}
+	image := "data:image/png;base64,BBBB"
+	file := "data:application/pdf;base64,CCCC"
+	tests := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "file_id only in chat",
+			body: `{"model":"m","messages":[{"role":"user","content":[{"type":"input_file","file_id":"file-123"}]}],` +
+				`"input":[{"type":"input_image","image_url":"` + image + `"}]}`,
+		},
+		{
+			name: "empty image payload in chat",
+			body: `{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":""}}]}],` +
+				`"input":[{"type":"input_file","file_data":"` + file + `"}]}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := []byte(tt.body)
+			assert.Equal(t, len(body)/bytesPerTokenEstimate, estimatePromptTokensWithConfig(body, cfg),
+				"the chat shape owns the request, so the Responses part is not charged too")
+		})
+	}
+}
+
+func TestEstimatePromptTokens_TruncatedChatBodyKeepsWalkEstimate(t *testing.T) {
+	cfg := promptTokenEstimateConfig{imageTokens: 100}
+	payload := "data:image/png;base64,AAAA"
+	// The media part is complete; the root object is not closed.
+	body := []byte(`{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"` + payload + `"}}]}]`)
+	require.False(t, json.Valid(body), "fixture must be invalid JSON")
+
+	// Chat skips ValidBytes by design, so the walk still subtracts the payload and
+	// adds the image surcharge instead of falling back to raw body bytes.
+	want := (len(body)-len(payload)-2)/bytesPerTokenEstimate + cfg.imageTokens
+	assert.Equal(t, want, estimatePromptTokensWithConfig(body, cfg))
+	assert.Positive(t, want)
+}
+
+func TestEstimatePromptTokens_ResponsesWithDecoyMessages(t *testing.T) {
+	cfg := promptTokenEstimateConfig{imageTokens: 100, fileTokens: 300}
+	image := "data:image/png;base64,AAAA"
+	file := "data:application/pdf;base64,BBBB"
+	tests := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "empty messages array",
+			body: `{"model":"m","messages":[],"input":[{"type":"input_image","image_url":"` + image + `"}]}`,
+		},
+		{
+			name: "messages is not an array",
+			body: `{"model":"m","messages":"decoy","input":[{"type":"input_image","image_url":"` + image + `"}]}`,
+		},
+		{
+			name: "chat text and responses file",
+			body: `{"model":"m","messages":[{"role":"user","content":"hello"}],"input":[{"type":"input_file","file_data":"` + file + `"}]}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := []byte(tt.body)
+			payload, tokens := image, cfg.imageTokens
+			if strings.Contains(tt.body, `"input_file"`) {
+				payload, tokens = file, cfg.fileTokens
+			}
+			// The chat shape finds no media, so the Responses input is charged
+			// instead of the whole payload staying in the body-byte count.
+			want := (len(body)-len(payload)-2)/bytesPerTokenEstimate + tokens
+			assert.Equal(t, want, estimatePromptTokensWithConfig(body, cfg))
+		})
+	}
+}
+
 func TestEstimatePromptTokens_ResponsesTextOnlyUnchanged(t *testing.T) {
 	bodies := [][]byte{
 		[]byte(`{"model":"m","input":"hello"}`),
@@ -363,31 +479,32 @@ func TestLoadPromptTokenEstimateConfig(t *testing.T) {
 func BenchmarkEstimatePromptTokens(b *testing.B) {
 	text := []byte(`{"model":"m","messages":[{"role":"user","content":"hello"}],"max_tokens":128}`)
 	image := chatBodyWithContentParts(`{"type":"image_url","image_url":{"url":"data:image/png;base64,` + strings.Repeat("A", 1<<16) + `"}}`)
+	hugeImage := chatBodyWithContentParts(`{"type":"image_url","image_url":{"url":"data:image/png;base64,` + strings.Repeat("A", 4<<20) + `"}}`)
 	responsesImage := []byte(`{"model":"m","input":[{"type":"input_image","image_url":"data:image/png;base64,` + strings.Repeat("A", 1<<16) + `"}]}`)
 	responsesFile := []byte(`{"model":"m","input":[{"type":"input_file","file_data":"data:application/pdf;base64,` + strings.Repeat("A", 1<<16) + `"}]}`)
+	// A tool schema that declares an "input" parameter and an "image_url"
+	// property must not trigger validation or a Responses walk.
+	toolSchema := []byte(`{"model":"m","messages":[{"role":"user","content":"hello"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object",` +
+		`"properties":{"input":{"type":"object","properties":{"image_url":{"type":"string"}}}}}}}]}`)
 
-	b.Run("text", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			_ = EstimatePromptTokens(text)
-		}
-	})
-	b.Run("image", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			_ = EstimatePromptTokens(image)
-		}
-	})
-	b.Run("responses_image", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			_ = EstimatePromptTokens(responsesImage)
-		}
-	})
-	b.Run("responses_file", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			_ = EstimatePromptTokens(responsesFile)
-		}
-	})
+	cases := []struct {
+		name string
+		body []byte
+	}{
+		{"text", text},
+		{"image", image},
+		{"image_4mb", hugeImage},
+		{"responses_image", responsesImage},
+		{"responses_file", responsesFile},
+		{"tool_schema_false_positive", toolSchema},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(tc.body)))
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				_ = EstimatePromptTokens(tc.body)
+			}
+		})
+	}
 }
