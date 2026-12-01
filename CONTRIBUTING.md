@@ -93,6 +93,8 @@ automatically exempt: it must identify the real behavior or risk it protects.
     commands or manual steps performed and their results. Explain any relevant
     checks that could not be completed and what remains unverified. Never
     report an unexecuted check as passing.
+  - External contributors must follow the [live-cluster verification requirements](.github/PULL_REQUEST_TEMPLATE.md#verification)
+    for changes that affect AIBrix runtime behavior or deployment.
 - **Code Review Process**: Your PR will be reviewed by related contributors. Address feedback to improve and finalize your contribution.
   - Answer a reviewer's question before changing code in response to it. A
     question is not a request for a change.

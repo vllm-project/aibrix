@@ -41,11 +41,14 @@ AIBrix is a Kubernetes-native platform for scalable GenAI inference infrastructu
 
 Follow the [PR verification policy](.github/PULL_REQUEST_TEMPLATE.md#verification)
 for AI-assisted and other contributions. External contributors must exercise
-changes to executable code or deployable configuration on a live Kubernetes
-cluster before marking a PR ready for review. A reviewing maintainer can record
-the author-run waiver described in the template. Changes to CRDs, upgrade
-behavior, scheduling, routing, autoscaling, or inference-engine integration
-always require live-cluster evidence for the changed scenario.
+changes that affect AIBrix runtime behavior or deployment on a live Kubernetes
+cluster before marking a PR ready for review. Test-only and mechanical edits
+that leave runtime behavior and deployment unchanged use the relevant narrower
+checks. A reviewing maintainer can record the author-run waiver described in
+the template. Changes to CRDs, upgrade behavior, scheduling, routing, autoscaling,
+or inference-engine integration always require live-cluster evidence for the
+changed scenario. The [review RFC](https://github.com/vllm-project/aibrix/issues/3296)
+describes the sensitive changes that need owner review.
 
 Start with the lowest level that exercises the change and run each level
 needed for the affected behavior. Use the [test guide](test/README.md) for setup
