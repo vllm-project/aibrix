@@ -2532,7 +2532,7 @@ def vllm_omni_videos():
             "expires_at": expires_at,
             "mock_pod": POD_NAME,
             "content": video_content,
-            "done_at": time.time() + MOCK_VIDEO_GENERATION_SECONDS if generating else None,
+            "done_at": time.monotonic() + MOCK_VIDEO_GENERATION_SECONDS if generating else None,
         }
         with _mock_video_jobs_lock:
             _mock_video_jobs[video_id] = job
@@ -2559,7 +2559,7 @@ def _public_video_job(job, at_create=False):
         key: value for key, value in job.items() if key not in ("content", "done_at")
     }
     if job["done_at"] is not None and not at_create:
-        remaining = job["done_at"] - time.time()
+        remaining = job["done_at"] - time.monotonic()
         if remaining > 0:
             view["status"] = "in_progress"
             view["progress"] = int(100 * (1 - remaining / MOCK_VIDEO_GENERATION_SECONDS))

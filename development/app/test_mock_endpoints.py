@@ -1545,7 +1545,7 @@ def test_video_job_generates_for_configured_time(monkeypatch):
     module = load_mock_module(monkeypatch)
     client = module.app.test_client()
     now = [1000.0]
-    monkeypatch.setattr(module.time, "time", lambda: now[0])
+    monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
 
     job = create_mock_video(client)
     assert job["status"] == "queued"
