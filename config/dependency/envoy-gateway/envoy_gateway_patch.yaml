@@ -10,7 +10,7 @@ data:
     provider:
       kubernetes:
         shutdownManager:
-          image: envoyproxy/gateway:v1.9.4
+          image: envoyproxy/gateway:v1.9.4@sha256:defcc385af0998a5e879d56c2760825cd6f107b2ddd62002166c3731f8173164
       type: Kubernetes
     gateway:
       controllerName: gateway.envoyproxy.io/gatewayclass-controller

@@ -224,7 +224,7 @@
                   "properties": {
                     "image": {
                       "type": "string",
-                      "pattern": "^([a-zA-Z0-9.-]+(:\\d+)?/)?([a-zA-Z0-9._/-]+):([a-zA-Z0-9._-]+)$"
+                      "pattern": "^([a-zA-Z0-9.-]+(:\\d+)?/)?([a-zA-Z0-9._/-]+):([a-zA-Z0-9._-]+)(@sha256:[0-9a-f]{64})?$"
                     },
                     "resources": {
                       "$ref": "#/$defs/resourceRequirements"
@@ -236,7 +236,7 @@
                   "properties": {
                     "image": {
                       "type": "string",
-                      "pattern": "^([a-zA-Z0-9.-]+(:\\d+)?/)?([a-zA-Z0-9._/-]+):([a-zA-Z0-9._-]+)$"
+                      "pattern": "^([a-zA-Z0-9.-]+(:\\d+)?/)?([a-zA-Z0-9._/-]+):([a-zA-Z0-9._-]+)(@sha256:[0-9a-f]{64})?$"
                     },
                     "resources": {
                       "$ref": "#/$defs/resourceRequirements"

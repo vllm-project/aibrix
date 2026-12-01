@@ -41,10 +41,10 @@ tests:
     asserts:
       - equal:
           path: spec.provider.kubernetes.envoyDeployment.patch.value.spec.template.spec.containers[0].image
-          value: envoyproxy/envoy:v1.39.6
+          value: envoyproxy/envoy:v1.39.6@sha256:1fde8efee875e4e4f6a39a90fe49d9338e1caacce5762034ef9fb4bbb9ad6aed
       - equal:
           path: spec.provider.kubernetes.envoyDeployment.patch.value.spec.template.spec.containers[1].image
-          value: envoyproxy/gateway:v1.9.4
+          value: envoyproxy/gateway:v1.9.4@sha256:defcc385af0998a5e879d56c2760825cd6f107b2ddd62002166c3731f8173164
   - it: preserves the singular EnvoyPatchPolicy target reference
     template: gateway-instance/gateway.yaml
     documentSelector:

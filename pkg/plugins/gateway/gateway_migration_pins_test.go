@@ -51,6 +51,7 @@ var envoyMigrationPins = []struct {
 // unexpected version is detected rather than disappearing from the matches.
 var envoyPinPattern = regexp.MustCompile(`(?:envoyproxy|aibrix)/envoy:([^\s"']+)`)
 var gatewayPinPattern = regexp.MustCompile(`(?:(?:envoyproxy|aibrix)/gateway:([^\s"']+)|newTag:\s*([^\s#]+)|envoyproxy/gateway/releases/download/([^/\s]+)/install\.yaml)`)
+var digestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 func checkMigrationPins(raw []byte, envoyCount, gatewayCount int) error {
 	for _, component := range []struct {
@@ -67,13 +68,54 @@ func checkMigrationPins(raw []byte, envoyCount, gatewayCount int) error {
 		}
 		for _, match := range matches {
 			for _, group := range match[1:] {
-				if len(group) != 0 && string(group) != component.version {
+				if len(group) == 0 {
+					continue
+				}
+				version, digest, found := strings.Cut(string(group), "@")
+				if version != component.version {
 					return fmt.Errorf("%s: got %q, want %q", component.name, group, component.version)
+				}
+				if found && !digestPattern.MatchString(digest) {
+					return fmt.Errorf("%s: malformed digest in pin %q", component.name, group)
 				}
 			}
 		}
 	}
 	return nil
+}
+
+// The mutable-tag finding (review C6) is fixed for every manifest that pulls
+// straight from Docker Hub: those references pin the multi-arch index digest,
+// verified against the registry. The VKE mirror keeps plain tags until the
+// digest-preserving sync in hack/release/sync-dependency-images.sh has run;
+// pinning it earlier could reference a single-arch manifest the mirror never
+// served. The kustomization digest lives on its own field, checked here too.
+var envoyDigestPinnedRefs = []struct{ path, ref string }{
+	{"config/dependency/envoy-gateway/kustomization.yaml", "digest: sha256:defcc385af0998a5e879d56c2760825cd6f107b2ddd62002166c3731f8173164"},
+	{"config/dependency/envoy-gateway/envoy_gateway_patch.yaml", "envoyproxy/gateway:v1.9.4@sha256:defcc385af0998a5e879d56c2760825cd6f107b2ddd62002166c3731f8173164"},
+	{"config/gateway/gateway.yaml", "envoyproxy/envoy:v1.39.6@sha256:1fde8efee875e4e4f6a39a90fe49d9338e1caacce5762034ef9fb4bbb9ad6aed"},
+	{"config/gateway/gateway.yaml", "envoyproxy/gateway:v1.9.4@sha256:defcc385af0998a5e879d56c2760825cd6f107b2ddd62002166c3731f8173164"},
+	{"config/overlays/release/envoy_proxy_patch.yaml", "envoyproxy/envoy:v1.39.6@sha256:1fde8efee875e4e4f6a39a90fe49d9338e1caacce5762034ef9fb4bbb9ad6aed"},
+	{"config/overlays/release/envoy_proxy_patch.yaml", "envoyproxy/gateway:v1.9.4@sha256:defcc385af0998a5e879d56c2760825cd6f107b2ddd62002166c3731f8173164"},
+	{"dist/chart/values.yaml", "envoyproxy/envoy:v1.39.6@sha256:1fde8efee875e4e4f6a39a90fe49d9338e1caacce5762034ef9fb4bbb9ad6aed"},
+	{"dist/chart/values.yaml", "envoyproxy/gateway:v1.9.4@sha256:defcc385af0998a5e879d56c2760825cd6f107b2ddd62002166c3731f8173164"},
+	{"deployment/standalone/docker-compose.yml", "envoyproxy/envoy:v1.39.6@sha256:1fde8efee875e4e4f6a39a90fe49d9338e1caacce5762034ef9fb4bbb9ad6aed"},
+	{"hack/release/sync-dependency-images.sh", "envoyproxy/envoy:v1.39.6@sha256:1fde8efee875e4e4f6a39a90fe49d9338e1caacce5762034ef9fb4bbb9ad6aed"},
+	{"hack/release/sync-dependency-images.sh", "envoyproxy/gateway:v1.9.4@sha256:defcc385af0998a5e879d56c2760825cd6f107b2ddd62002166c3731f8173164"},
+}
+
+func TestEnvoyMigrationDigestPins(t *testing.T) {
+	for _, pin := range envoyDigestPinnedRefs {
+		t.Run(pin.path, func(t *testing.T) {
+			raw, err := os.ReadFile(filepath.Join("../../..", pin.path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(raw), pin.ref) {
+				t.Fatalf("%s: digest-pinned reference %q not found", pin.path, pin.ref)
+			}
+		})
+	}
 }
 
 func TestEnvoyMigrationPins(t *testing.T) {
@@ -163,7 +205,7 @@ func TestReleasedValuesKeepReleasedProxyPins(t *testing.T) {
 // released shutdown image even for Gateways without an EnvoyProxy override.
 func TestEnvoyMigrationControllerConfig(t *testing.T) {
 	for _, tc := range []struct{ path, image string }{
-		{"config/dependency/envoy-gateway/envoy_gateway_patch.yaml", "envoyproxy/gateway:v1.9.4"},
+		{"config/dependency/envoy-gateway/envoy_gateway_patch.yaml", "envoyproxy/gateway:v1.9.4@sha256:defcc385af0998a5e879d56c2760825cd6f107b2ddd62002166c3731f8173164"},
 		{"config/overlays/vke/dependency/envoy_gateway_patch.yaml", "aibrix-public-release-cn-beijing.cr.volces.com/aibrix/gateway:v1.9.4"},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
