@@ -40,12 +40,17 @@ const (
 
 	// DefaultTokenLoadVideoTokens is the default per-video-part surcharge.
 	DefaultTokenLoadVideoTokens = 2048
+
+	// DefaultTokenLoadFileTokens is the default per-file surcharge for
+	// Responses API input_file parts.
+	DefaultTokenLoadFileTokens = 2048
 )
 
 type promptTokenEstimateConfig struct {
 	imageTokens int
 	audioTokens int
 	videoTokens int
+	fileTokens  int
 }
 
 var defaultPromptTokenEstimateConfig = loadPromptTokenEstimateConfig()
@@ -55,14 +60,16 @@ func loadPromptTokenEstimateConfig() promptTokenEstimateConfig {
 		imageTokens: utils.LoadEnvNonNegativeInt("AIBRIX_TOKEN_LOAD_IMAGE_TOKENS", DefaultTokenLoadImageTokens),
 		audioTokens: utils.LoadEnvNonNegativeInt("AIBRIX_TOKEN_LOAD_AUDIO_TOKENS", DefaultTokenLoadAudioTokens),
 		videoTokens: utils.LoadEnvNonNegativeInt("AIBRIX_TOKEN_LOAD_VIDEO_TOKENS", DefaultTokenLoadVideoTokens),
+		fileTokens:  utils.LoadEnvNonNegativeInt("AIBRIX_TOKEN_LOAD_FILE_TOKENS", DefaultTokenLoadFileTokens),
 	}
 }
 
 // EstimatePromptTokens estimates the prompt length of a request from its body
 // size when no token count is available. Text-only requests keep the original
-// one-token-per-four-bytes heuristic. For chat content parts, the media URL or
-// inline payload is removed from the byte count and a configurable per-part
-// token estimate is added instead.
+// one-token-per-four-bytes heuristic. Chat media parts and Responses input_image
+// and input_file parts have their URL or inline payload removed from the byte
+// count and a configurable per-part token estimate added instead. Other media
+// shapes, such as vLLM's image_embeds / image_pil, keep the body-byte fallback.
 func EstimatePromptTokens(reqBody []byte) int {
 	return estimatePromptTokensWithConfig(reqBody, defaultPromptTokenEstimateConfig)
 }
@@ -79,36 +86,71 @@ func estimatePromptTokensWithConfig(reqBody []byte, cfg promptTokenEstimateConfi
 	if len(reqBody) == 0 {
 		return 0
 	}
-	if !hasChatMediaPayload(reqBody) {
+	if !hasMediaPayload(reqBody) {
 		return len(reqBody) / bytesPerTokenEstimate
 	}
-
-	messages := gjsonFieldNoCopy(reqBody, "messages")
-	if !messages.IsArray() {
+	if !gjson.ValidBytes(reqBody) {
 		return len(reqBody) / bytesPerTokenEstimate
 	}
 
 	mediaBytes, mediaTokens := 0, 0
-	messages.ForEach(func(_, message gjson.Result) bool {
-		content := message.Get("content")
+	addPart := func(part gjson.Result) {
+		if part.Get("type").String() == "input_file" {
+			// A typed file part costs tokens even when it references an uploaded
+			// file by id and has no inline payload. Subtract every payload field
+			// present, but apply the file surcharge only once.
+			for _, key := range []string{"file_data", "file_url"} {
+				field := part.Get(key)
+				if field.Exists() && field.Type == gjson.String && len(field.Raw) > 2 {
+					mediaBytes += len(field.Raw)
+				}
+			}
+			mediaTokens += max(cfg.fileTokens, 0)
+			return
+		}
+		field, tokens := mediaPayload(part, cfg)
+		if !field.Exists() || field.Type != gjson.String || len(field.Raw) <= 2 {
+			return
+		}
+		// Raw includes the JSON quotes and any escaping, so it is exactly
+		// the number of request-body bytes this payload occupies.
+		mediaBytes += len(field.Raw)
+		mediaTokens += tokens
+	}
+	scanContent := func(content gjson.Result) {
 		if !content.IsArray() {
-			return true
+			return
 		}
 		content.ForEach(func(_, part gjson.Result) bool {
-			field, tokens := mediaPayload(part, cfg)
-			if !field.Exists() || field.Type != gjson.String || len(field.Raw) <= 2 {
-				return true
-			}
-			// Raw includes the JSON quotes and any escaping, so it is exactly
-			// the number of request-body bytes this payload occupies.
-			mediaBytes += len(field.Raw)
-			mediaTokens += tokens
+			addPart(part)
 			return true
 		})
-		return true
-	})
+	}
 
-	if mediaBytes == 0 {
+	messages := gjsonFieldNoCopy(reqBody, "messages")
+	if messages.IsArray() {
+		messages.ForEach(func(_, message gjson.Result) bool {
+			scanContent(message.Get("content"))
+			return true
+		})
+	}
+
+	// Responses API input can be a direct content-part array or message items
+	// with their own content arrays.
+	input := gjsonFieldNoCopy(reqBody, "input")
+	if input.IsArray() {
+		input.ForEach(func(_, item gjson.Result) bool {
+			typ := item.Get("type").String()
+			if typ == "input_image" || typ == "input_file" {
+				addPart(item)
+				return true
+			}
+			scanContent(item.Get("content"))
+			return true
+		})
+	}
+
+	if mediaBytes == 0 && mediaTokens == 0 {
 		return len(reqBody) / bytesPerTokenEstimate
 	}
 	textBytes := len(reqBody) - mediaBytes
@@ -118,15 +160,19 @@ func estimatePromptTokensWithConfig(reqBody []byte, cfg promptTokenEstimateConfi
 	return textBytes/bytesPerTokenEstimate + mediaTokens
 }
 
-// hasChatMediaPayload keeps the common text-only path out of the JSON walk.
+// hasMediaPayload keeps the common text-only path out of the JSON walk.
 // A false positive only costs one parse; the walk below checks the actual
-// messages[].content[] parts, so text that merely mentions a media key is not
-// treated as media.
-func hasChatMediaPayload(body []byte) bool {
-	if !bytes.Contains(body, []byte(`"messages"`)) {
+// messages[].content[] and Responses input parts, so text that merely mentions
+// a media key is not treated as media.
+func hasMediaPayload(body []byte) bool {
+	if !bytes.Contains(body, []byte(`"messages"`)) && !bytes.Contains(body, []byte(`"input"`)) {
 		return false
 	}
 	return bytes.Contains(body, []byte(`"image_url"`)) ||
+		bytes.Contains(body, []byte(`"input_image"`)) ||
+		bytes.Contains(body, []byte(`"input_file"`)) ||
+		bytes.Contains(body, []byte(`"file_data"`)) ||
+		bytes.Contains(body, []byte(`"file_url"`)) ||
 		bytes.Contains(body, []byte(`"audio_url"`)) ||
 		bytes.Contains(body, []byte(`"input_audio"`)) ||
 		bytes.Contains(body, []byte(`"video_url"`))
@@ -135,6 +181,8 @@ func hasChatMediaPayload(body []byte) bool {
 func mediaPayload(part gjson.Result, cfg promptTokenEstimateConfig) (gjson.Result, int) {
 	switch part.Get("type").String() {
 	case "image_url":
+		return getMediaField(part, "image_url"), max(cfg.imageTokens, 0)
+	case "input_image":
 		return getMediaField(part, "image_url"), max(cfg.imageTokens, 0)
 	case "audio_url":
 		return getMediaField(part, "audio_url"), max(cfg.audioTokens, 0)
