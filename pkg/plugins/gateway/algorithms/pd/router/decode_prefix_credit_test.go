@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/pd"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
@@ -179,20 +180,32 @@ func applyQueuedPrefixJobs(t *testing.T, r *pdRouter) {
 	time.Sleep(50 * time.Millisecond)
 }
 
-// A full channel drops the job as a unit: neither table learns the credit, so
-// the decode index cannot drift ahead of or behind the prefill index.
-func TestDecodePrefixAffinity_FullChannelDropsBothCredits(t *testing.T) {
-	prefillTable := prefixcacheindexer.NewPrefixHashTable()
-	decodeTable := prefixcacheindexer.NewPrefixHashTableWithSeed(prefillTable.Seed())
-	r := &pdRouter{
-		prefixCacheIndexer:       prefillTable,
-		decodePrefixCacheIndexer: decodeTable,
-		prefixUpdateCh:           make(chan prefixUpdateJob, 1),
+// One job carries both credits, so a free slot takes both and a full channel
+// takes neither. A split send (prefill and decode as separate messages) would
+// grow the queue by two, or leave a decode credit queued without its prefill
+// credit when one slot is free.
+func TestDecodePrefixAffinity_CreditsAreEnqueuedAndDroppedAsOneJob(t *testing.T) {
+	r := &pdRouter{prefixUpdateCh: make(chan prefixUpdateJob, 2)}
+	r.prefixUpdateCh <- prefixUpdateJob{model: "m", pod: "ns/first"} // one slot left
+	job := prefixUpdateJob{prefixHashes: []uint64{1, 2}, model: "m", pod: "ns/p", decodePod: "ns/d"}
+
+	r.enqueuePrefixUpdate(job) // takes the last free slot
+	require.Len(t, r.prefixUpdateCh, 2, "one job must use exactly one slot")
+	<-r.prefixUpdateCh
+	got := <-r.prefixUpdateCh
+	assert.Equal(t, "ns/p", got.pod)
+	assert.Equal(t, "ns/d", got.decodePod, "the decode credit rides on the same job as the prefill credit")
+
+	// Full channel: the whole job is dropped, nothing is queued alone.
+	r.prefixUpdateCh <- prefixUpdateJob{model: "m", pod: "ns/a"}
+	r.prefixUpdateCh <- prefixUpdateJob{model: "m", pod: "ns/b"}
+	r.enqueuePrefixUpdate(job)
+	require.Len(t, r.prefixUpdateCh, 2)
+	for i := 0; i < 2; i++ {
+		queued := <-r.prefixUpdateCh
+		assert.NotEqual(t, "ns/d", queued.decodePod, "a dropped job must not leave its decode credit behind")
+		assert.NotEqual(t, "ns/p", queued.pod)
 	}
-	r.prefixUpdateCh <- prefixUpdateJob{} // fill the only slot
-	r.enqueuePrefixUpdate(prefixUpdateJob{prefixHashes: []uint64{1, 2}, model: "m", pod: "ns/p", decodePod: "ns/d"})
-	require.Len(t, r.prefixUpdateCh, 1, "the second job must be dropped, not split")
-	assert.Empty(t, (<-r.prefixUpdateCh).decodePod, "only the pre-filled job remains")
 }
 
 // The updater applies one job to both tables.
@@ -242,4 +255,27 @@ func TestDecodePrefixAffinity_RejectedRequestCreditsNoPodFlagOff(t *testing.T) {
 	_, err := r.Route(ctx, decodeCreditPodList())
 	require.ErrorIs(t, err, types.ErrTargetReplicaInflightExceeded)
 	assert.Empty(t, queuedPrefixJobs(r), "a rejected request must not credit any pod")
+}
+
+// Through the real constructor: with affinity on, a router built on the shared
+// prefill table gets the shared decode table, and one built on a table with a
+// different seed refuses decode affinity. With affinity off it never allocates one.
+func TestNewPDRouter_DecodeTableWiring(t *testing.T) {
+	old := aibrixDecodePrefixAffinity
+	t.Cleanup(func() { aibrixDecodePrefixAffinity = old })
+
+	build := func(prefill *prefixcacheindexer.PrefixHashTable) *pdRouter {
+		raw, err := NewPDRouterWithCacheAndPrefixIndexer(cache.NewForTest(), prefill)
+		require.NoError(t, err)
+		return raw.(*pdRouter)
+	}
+
+	aibrixDecodePrefixAffinity = true
+	shared := prefixcacheindexer.GetSharedPrefixHashTable()
+	assert.Same(t, prefixcacheindexer.GetSharedDecodePrefixHashTable(), build(shared).decodePrefixCacheIndexer)
+	assert.Nil(t, build(prefixcacheindexer.NewPrefixHashTableWithSeed(shared.Seed()+1)).decodePrefixCacheIndexer,
+		"a prefill table with another seed must leave decode affinity off")
+
+	aibrixDecodePrefixAffinity = false
+	assert.Nil(t, build(shared).decodePrefixCacheIndexer, "flag off must not wire a decode table")
 }
