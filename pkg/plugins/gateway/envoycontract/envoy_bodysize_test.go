@@ -85,21 +85,23 @@ func runEnvoyBodySizeContract(t *testing.T, version string) {
 		body     int
 		status   int
 		priority bool // send a priority tier, so the plugin rewrites the body larger
+		// overLimit marks a body Envoy 1.33.2 may serve or reject with 413.
+		overLimit bool
 	}{
 		// The fix: plugin receive limit is the body limit plus the framing margin.
-		{"at_limit", gateway.GRPCMaxRecvMsgSize(limit), limit, http.StatusOK, false},
+		{"at_limit", gateway.GRPCMaxRecvMsgSize(limit), limit, http.StatusOK, false, false},
 		// Envoy 1.39.6 rejects a buffered body over the listener's bufferLimit with
 		// 413. Envoy 1.33.2 does not enforce it reliably for buffered ext_proc
 		// request bodies (the same body got 413 on one run and passed on another),
 		// so there it may reach the plugin and, inside the framing margin, be served.
-		{"one_over_limit", gateway.GRPCMaxRecvMsgSize(limit), limit + 1, overLimitStatus(version), false},
+		{"one_over_limit", gateway.GRPCMaxRecvMsgSize(limit), limit + 1, overLimitStatus(version), false, true},
 		// The bug, kept as a control: an equal receive limit fails the same body.
-		{"at_limit_without_margin", limit, limit, http.StatusInternalServerError, false},
+		{"at_limit_without_margin", limit, limit, http.StatusInternalServerError, false, false},
 		// A body of exactly bufferLimit that the plugin enlarges (the priority
 		// tier adds a "priority" field) must not turn into a 500. Envoy 1.39.6
 		// checks the mutated body against bufferLimit again and answers 413;
 		// Envoy 1.33.2 does not enforce the limit reliably and may serve it.
-		{"at_limit_enlarged_by_plugin", gateway.GRPCMaxRecvMsgSize(limit), limit, overLimitStatus(version), true},
+		{"at_limit_enlarged_by_plugin", gateway.GRPCMaxRecvMsgSize(limit), limit, overLimitStatus(version), true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			processor := &envoyObservedProcessor{}
@@ -133,7 +135,7 @@ func runEnvoyBodySizeContract(t *testing.T, version string) {
 			require.NoError(t, resp.Body.Close())
 			require.NoError(t, err)
 			t.Logf("envoy=%s receive_limit=%d body=%d status=%d response=%q", version, tc.maxRecv, tc.body, resp.StatusCode, truncate(string(body), 200))
-			if tc.status == overLimitStatus(version) && version == "1.33.2" {
+			if tc.overLimit && version == "1.33.2" {
 				require.Contains(t, []int{http.StatusOK, http.StatusRequestEntityTooLarge}, resp.StatusCode,
 					fmt.Sprintf("response %q", truncate(string(body), 200)))
 				return

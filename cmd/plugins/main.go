@@ -398,6 +398,9 @@ func runGateway() {
 	// AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES is the largest body the plugin accepts;
 	// the receive limit adds the ext_proc framing margin on top of it (#3703).
 	grpcMaxBodyBytes := utils.LoadEnvInt(envGRPCMaxMessageSizeBytes, gateway.DefaultGRPCMaxBodyBytes)
+	if grpcMaxBodyBytes <= 0 {
+		grpcMaxBodyBytes = gateway.DefaultGRPCMaxBodyBytes
+	}
 	grpcMaxRecvMsgSize := gateway.GRPCMaxRecvMsgSize(grpcMaxBodyBytes)
 	klog.InfoS("gRPC message limits", "maxBodyBytes", grpcMaxBodyBytes,
 		"framingMarginBytes", gateway.GRPCFramingMarginBytes, "maxRecvMsgSizeBytes", grpcMaxRecvMsgSize)
