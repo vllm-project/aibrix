@@ -18,6 +18,7 @@ package routingalgorithms
 
 import (
 	"context"
+	"math"
 	"reflect"
 	"testing"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/metrics"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/least"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/routeutil"
 	"github.com/vllm-project/aibrix/pkg/types"
 	v1 "k8s.io/api/core/v1"
 )
@@ -144,4 +146,30 @@ func TestLeastRequest_AliasNeverPicksHeavilyLoadedPod(t *testing.T) {
 		require.NoError(t, err)
 		assert.Contains(t, []string{"1.1.1.1:8000", "2.2.2.2:8000", "3.3.3.3:8000"}, address)
 	}
+}
+
+// TestLeastRequestSelection_SameNamedPodsInTwoNamespaces checks that the least-loaded pod
+// is resolved by pod key, so the selected pod is the one whose count was lowest.
+func TestLeastRequestSelection_SameNamedPodsInTwoNamespaces(t *testing.T) {
+	teamA := sameNamedPod("team-a", "10.0.0.1")
+	teamB := sameNamedPod("team-b", "10.0.0.2")
+	pods := []*v1.Pod{teamB, teamA}
+	counts := map[string]int{"team-a/worker-0": 0, "team-b/worker-0": 20}
+
+	selected := routeutil.SelectTargetPodWithLeastRequestCountFromCounts(counts, pods)
+	require.NotNil(t, selected)
+	assert.Equal(t, "team-a", selected.Namespace)
+
+	leastPods, _, _, imbalanced := getTargetPodListOnLoadImbalance(counts, pods, 2, 8)
+	require.True(t, imbalanced)
+	require.Len(t, leastPods, 1)
+	assert.Equal(t, "team-a", leastPods[0].Namespace)
+}
+
+func TestLeastRequestSelection_MaxCountIsSelectable(t *testing.T) {
+	pod := sameNamedPod("team-a", "10.0.0.1")
+	counts := map[string]int{"team-a/worker-0": math.MaxInt}
+
+	selected := routeutil.SelectTargetPodWithLeastRequestCountFromCounts(counts, []*v1.Pod{pod})
+	require.Same(t, pod, selected)
 }
