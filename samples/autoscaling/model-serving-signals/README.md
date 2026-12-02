@@ -59,7 +59,9 @@ The sample Role grants `get` on just this Pod metric in the workload namespace.
 If your controller uses a different service account, set the RoleBinding subject
 to match. The Adapter rule only selects unified-serving series and filters out
 samples that are 20 seconds old or older before summing the series for each Pod.
-For SGLang, a fresh queue total takes precedence over its per-priority counts.
+For SGLang, both sources merge replicated TP, PP, and EP observations before
+summing independent DP queues. A fresh queue total takes precedence over its
+per-priority counts.
 
 ### Direct Pod scraping
 

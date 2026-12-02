@@ -127,15 +127,27 @@ gen_ai_server_request_queued{model_name="m",engine="1"} 7
 			want: 10,
 		},
 		{
+			name:   "SGLang counts replicated TP observations once",
+			engine: metrics.EngineNameSGLang,
+			target: queued,
+			body: `# TYPE gen_ai_server_request_queued gauge
+gen_ai_server_request_queued{model_name="m",tp_rank="0",pp_rank="0",moe_ep_rank="0"} 7
+gen_ai_server_request_queued{model_name="m",tp_rank="1",pp_rank="0",moe_ep_rank="0"} 7
+`,
+			want: 7,
+		},
+		{
 			name:   "SGLang prefers totals per label set",
 			engine: metrics.EngineNameSGLang,
 			target: queued,
 			body: `# TYPE gen_ai_server_request_queued gauge
-gen_ai_server_request_queued{model_name="a",dp_rank="0",priority="high"} 5
-gen_ai_server_request_queued{model_name="a",dp_rank="0",priority=""} 7
-gen_ai_server_request_queued{model_name="a",dp_rank="0",priority="low"} 2
-gen_ai_server_request_queued{model_name="a",dp_rank="1",priority="high"} 4
-gen_ai_server_request_queued{model_name="a",dp_rank="1",priority="low"} 1
+gen_ai_server_request_queued{model_name="a",dp_rank="0",tp_rank="1",priority="high"} 5
+gen_ai_server_request_queued{model_name="a",dp_rank="0",tp_rank="0",priority=""} 7
+gen_ai_server_request_queued{model_name="a",dp_rank="0",tp_rank="1",priority="low"} 2
+gen_ai_server_request_queued{model_name="a",dp_rank="1",tp_rank="2",priority="high"} 4
+gen_ai_server_request_queued{model_name="a",dp_rank="1",tp_rank="3",priority="high"} 4
+gen_ai_server_request_queued{model_name="a",dp_rank="1",tp_rank="2",priority="low"} 1
+gen_ai_server_request_queued{model_name="a",dp_rank="1",tp_rank="3",priority="low"} 1
 `,
 			want: 12,
 		},

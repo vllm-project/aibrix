@@ -19,18 +19,25 @@ rules:
     name:
       matches: '^gen_ai_server_request_queued$'
       as: gen_ai_server_request_queued
-    # SGLang can expose both a total (priority="") and per-priority counts.
-    # A fresh total suppresses its breakdown. The ServiceMonitor scrapes every 5s.
+    # Use one observation per SGLang DP queue and priority across TP/PP/EP ranks.
+    # A fresh total suppresses its breakdown across all replicas of that queue.
+    # The ServiceMonitor scrapes every 5s.
     metricsQuery: >-
       sum by (<<.GroupBy>>) (
         (
-          <<.Series>>{<<.LabelMatchers>>,serving_role="unified",priority=""}
-          or (
-            <<.Series>>{<<.LabelMatchers>>,serving_role="unified",priority!=""}
-            unless ignoring (priority) (
-              time() - timestamp(<<.Series>>{<<.LabelMatchers>>,serving_role="unified",serving_engine="sglang",priority=""}) < 20
+          <<.Series>>{<<.LabelMatchers>>,serving_role="unified",serving_engine!="sglang"}
+          and (time() - timestamp(<<.Series>>{<<.LabelMatchers>>,serving_role="unified",serving_engine!="sglang"}) < 20)
+        )
+        or max without (tp_rank, pp_rank, moe_ep_rank) (
+          (
+            <<.Series>>{<<.LabelMatchers>>,serving_role="unified",serving_engine="sglang",priority=""}
+            or (
+              <<.Series>>{<<.LabelMatchers>>,serving_role="unified",serving_engine="sglang",priority!=""}
+              unless ignoring (priority, tp_rank, pp_rank, moe_ep_rank) (
+                time() - timestamp(<<.Series>>{<<.LabelMatchers>>,serving_role="unified",serving_engine="sglang",priority=""}) < 20
+              )
             )
           )
+          and (time() - timestamp(<<.Series>>{<<.LabelMatchers>>,serving_role="unified",serving_engine="sglang"}) < 20)
         )
-        and (time() - timestamp(<<.Series>>{<<.LabelMatchers>>,serving_role="unified"}) < 20)
       )

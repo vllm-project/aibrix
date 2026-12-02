@@ -444,7 +444,7 @@ func sumModelServingPodGauge(family *dto.MetricFamily, engineType string) (Metri
 	}
 	samples := family.GetMetric()
 	if engineType == EngineNameSGLang {
-		samples = selectModelServingPrioritySamples(samples)
+		samples = selectModelServingSGLangQueueSamples(samples)
 	}
 	var total float64
 	for _, sample := range samples {
@@ -457,20 +457,35 @@ func sumModelServingPodGauge(family *dto.MetricFamily, engineType string) (Metri
 	return &SimpleMetricValue{Value: total}, nil
 }
 
-// selectModelServingPrioritySamples keeps SGLang totals and any breakdowns without a matching total.
-// Matching all other labels keeps distinct models and ranks independent, as in PromQL's ignoring(priority).
-func selectModelServingPrioritySamples(samples []*dto.Metric) []*dto.Metric {
+// selectModelServingSGLangQueueSamples keeps one observation per queue and priority.
+// TP, PP and EP ranks can report the same queue. Each DP rank owns an independent queue.
+func selectModelServingSGLangQueueSamples(samples []*dto.Metric) []*dto.Metric {
+	type seriesKey struct{ queue, priority string }
+	seriesIndexes := make(map[seriesKey]int, len(samples))
+	unique := make([]*dto.Metric, 0, len(samples))
 	totals := make(map[string]struct{})
 	for _, sample := range samples {
-		if priority, _ := GetLabelValueForKey(sample, "priority"); priority == "" {
-			totals[modelServingQueueLabelKey(sample)] = struct{}{}
+		priority, _ := GetLabelValueForKey(sample, "priority")
+		queue := modelServingQueueLabelKey(sample)
+		if priority == "" {
+			totals[queue] = struct{}{}
 		}
+		key := seriesKey{queue, priority}
+		if idx, exists := seriesIndexes[key]; exists {
+			previous := unique[idx].GetGauge().GetValue()
+			if sample.GetGauge().GetValue() > previous || math.IsNaN(previous) {
+				unique[idx] = sample
+			}
+			continue
+		}
+		seriesIndexes[key] = len(unique)
+		unique = append(unique, sample)
 	}
 	if len(totals) == 0 {
-		return samples
+		return unique
 	}
-	selected := make([]*dto.Metric, 0, len(samples))
-	for _, sample := range samples {
+	selected := unique[:0]
+	for _, sample := range unique {
 		priority, _ := GetLabelValueForKey(sample, "priority")
 		if priority != "" {
 			if _, hasTotal := totals[modelServingQueueLabelKey(sample)]; hasTotal {
@@ -485,9 +500,11 @@ func selectModelServingPrioritySamples(samples []*dto.Metric) []*dto.Metric {
 func modelServingQueueLabelKey(sample *dto.Metric) string {
 	labels := make(model.LabelSet, len(sample.GetLabel()))
 	for _, pair := range sample.GetLabel() {
-		if pair.GetName() != "priority" && pair.GetValue() != "" {
-			labels[model.LabelName(pair.GetName())] = model.LabelValue(pair.GetValue())
+		name := pair.GetName()
+		if name == "priority" || (sglangRankLabel(name) && name != "dp_rank") || pair.GetValue() == "" {
+			continue
 		}
+		labels[model.LabelName(name)] = model.LabelValue(pair.GetValue())
 	}
 	return labels.String()
 }
