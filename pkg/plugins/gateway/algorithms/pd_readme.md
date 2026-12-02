@@ -36,7 +36,7 @@ Route(ctx, readyPodList)
      │        ├─► loadImbalanceSelectDecodePod()    (fast path)
      │        ├─► scorePrefillPods()
      │        ├─► scoreDecodePods()
-     │        └─► finalPDScore()  →  (prefillPod, decodePod)
+     │        └─► selectFinalPDPair()  →  (prefillPod, decodePod)
      │
      ├─► AddPendingDecode() + defer RemovePendingDecode()  (all paths)
      │
@@ -164,7 +164,7 @@ scorePrefillPods()              (per roleset, best pod wins)
   │  Skip pods with req_count > max(c, 1) * (mean + 1)               │
   │  (c = AIBRIX_PREFILL_LOAD_CAP_FACTOR)                            │
   │  When all pods in a roleset are filtered, that roleset has no    │
-  │  entry in the output map and finalPDScore cannot select it.      │
+  │  entry in the output map and selectFinalPDPair cannot select it. │
   │                                                                  │
   │  Policy: prefix_cache (default)                                  │
   │    score = (100 - match_pct) * 0.1  +  req_cnt / max_req_cnt    │
@@ -196,7 +196,7 @@ scoreDecodePods()  →  pd.DecodeScoreRun (per roleset best pod + MaxScore + pol
   └──────────────────────────────────────────────────────────────────┘
         │
         ▼
-finalPDScore()
+selectFinalPDPair()
   ┌──────────────────────────────────────────────────────────────────┐
   │  For each roleset with both prefill and decode scores:           │
   │    final = norm_prefill_score + norm_decode_score                │
@@ -725,7 +725,7 @@ Metrics: `pd_bucket_serve_band_total` and `pd_bucket_serve_prompt_tokens_total` 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `AIBRIX_PREFILL_SCORE_POLICY` | `prefix_cache` | Prefill pod scoring: `prefix_cache`, `least_request`, `conductor`, `token_load` or `hybrid_cache_load`. Any other value logs a warning and falls back to `prefix_cache`. |
-| `AIBRIX_DECODE_SCORE_POLICY` | `load_balancing` | Decode pod scoring for `finalPDScore`: `load_balancing`, `least_request`, `conductor` or `token_load`. Any other value logs a warning and falls back to `load_balancing`. |
+| `AIBRIX_DECODE_SCORE_POLICY` | `load_balancing` | Decode pod scoring for `selectFinalPDPair`: `load_balancing`, `least_request`, `conductor` or `token_load`. Any other value logs a warning and falls back to `load_balancing`. |
 | `AIBRIX_KV_CONNECTOR_TYPE` | `shfs` | KV transfer backend: `shfs` (GPU/SHFS), `nixl` (Neuron/NIXL), or `mooncake` (Mooncake) |
 | `AIBRIX_PREFILL_REQUEST_TIMEOUT` | `30` | Prefill HTTP request timeout in seconds. Exceeding it is a terminal `timeout` prefill failure. |
 | `AIBRIX_PROMPT_LENGTH_BUCKETING` | `false` | Enable prompt-length-based pod bucketing |
@@ -829,8 +829,9 @@ SGLang uses a bootstrap mechanism for prefill/decode coordination. The port is r
 After a prefill pod is selected, its prefix hashes are enqueued asynchronously to avoid blocking the routing path:
 
 ```
-finalPDScore()
-    └─ enqueuePrefixUpdate(hashes, model, pod)
+recordPDSelection()  →  pendingPrefixCredits   (credit stored with the selection)
+    └─ Route(), once the decode pod admits the request:
+       enqueuePrefixUpdate(hashes, model, pod)
               │
               ▼  (non-blocking send; dropped if channel full)
         prefixUpdateCh  (buffered, capacity 1024)

@@ -573,20 +573,13 @@ func (r *pdRouter) chargeTokenLoadWithKeyAndTokens(routingCtx *types.RoutingCont
 	r.tokenLoadTracker.AcquirePrefillWithTTL(routingCtx.TrackerKey(), podKey, cost, overrides.TokenLoad.TTL)
 }
 
-// chargeDecodeTokenLoad charges the request's prompt to the decode pod when the
-// request is scored by the token_load decode policy. The decode pod receives
+// chargeDecodeTokenLoadWithKeyAndTokens charges the request's prompt to the decode pod
+// when the request is scored by the token_load decode policy. The decode pod receives
 // the whole prompt's KV from the prefill pod, so the charge is the full prompt,
 // not the prefix-matched remainder the prefill charge uses. It carries no fixed
 // per-request cost: AIBRIX_TOKEN_LOAD_REQUEST_COST models prefill setup work,
 // not KV on the decoder. It is released on request completion or prefill
 // failure (releaseTokenLoad, or the executor for an async prefill leg).
-func (r *pdRouter) chargeDecodeTokenLoad(routingCtx *types.RoutingContext, pod *v1.Pod, policy pd.DecodeScorePolicy) {
-	if r.tokenLoadTracker == nil || !pd.UsesDecodeTokenLoad(policy) {
-		return
-	}
-	r.chargeDecodeTokenLoadWithKeyAndTokens(routingCtx, pod, utils.GeneratePodKey(pod.Namespace, pod.Name), policy, pd.EstimatePromptTokens(routingCtx.ReqBody))
-}
-
 func (r *pdRouter) chargeDecodeTokenLoadWithKeyAndTokens(routingCtx *types.RoutingContext, pod *v1.Pod, podKey string, policy pd.DecodeScorePolicy, promptTokens int) {
 	if r.tokenLoadTracker == nil || !pd.UsesDecodeTokenLoad(policy) {
 		return
@@ -820,7 +813,7 @@ func (r *pdRouter) emitBucketServeMetric(routingCtx *types.RoutingContext, name 
 //     runs under it.
 //
 //  7. Score remaining candidates — scorePreparedPrefillPods and scoreDecodePods
-//     evaluate every roleset; finalPDScore picks the roleset with the lowest
+//     evaluate every roleset; selectFinalPDPair picks the roleset with the lowest
 //     combined score.
 //
 //  8. Register — the chosen decode pod is recorded in pendingDecodeTracker and the
@@ -1391,10 +1384,10 @@ func (r *pdRouter) loadImbalanceSelectDecodePodFromSnapshots(ctx *types.RoutingC
 // (AIBRIX_PREFIX_CACHE_STANDARD_DEVIATION_FACTOR) or the bounded-load cap
 // (see routeutil.LoadCap) are skipped as overloaded. When
 // every pod in a roleset is filtered this way, that roleset has no entry in the
-// returned map and finalPDScore will not be able to select it.
+// returned map and selectFinalPDPair will not be able to select it.
 //
 // Returns a per-roleset score map, maxPrefillScore (the maximum score among all pods
-// scored in this pass, used by finalPDScore for normalization), and prefix hashes
+// scored in this pass, used by selectFinalPDPair for normalization), and prefix hashes
 // from the policy's Prepare step for asynchronous prefix-cache updates.
 // Returns nil, 0, nil when Prepare fails (distinct from an empty map, which means
 // all pods were filtered by the stddev check).
@@ -1545,7 +1538,7 @@ func (r *pdRouter) scorePreparedPrefillPodsWithKeys(routingCtx *types.RoutingCon
 // PerRoleset. Invalid (NaN) scores from the primary policy are retried once with
 // load_balancing; FallbackUsed is set when that happens. Pods still invalid after
 // fallback are skipped. MaxScore is the maximum score among pods scored in this pass
-// (minimum 0.01), used by finalPDScore for normalization.
+// (minimum 0.01), used by selectFinalPDPair for normalization.
 func (r *pdRouter) scoreDecodePods(routingCtx *types.RoutingContext, filteredDecodePods []*v1.Pod,
 	maxRequestCount float64, maxThroughput float64, maxFreeGPUUsage float64,
 	podRequestCounts map[string]float64, podThroughputs map[string]float64, podFreeGpuUsage map[string]float64,
@@ -1856,31 +1849,6 @@ func conductorFleetMedianThroughput(
 	return (measured[n/2-1] + measured[n/2]) / 2.0
 }
 
-// finalPDScore picks the winning prefill/decode pod pair after scorePrefillPods and
-// scoreDecodePods. Only rolesets with an entry in both prefillScores and
-// decodeRun.PerRoleset are considered, so prefill and decode always come from the
-// same roleset.
-//
-// For each eligible roleset, combined score is:
-//
-//	normalizedPrefill + normalizedDecode
-//	  = prefillScore.Score / maxPrefillScore + decodePick.Score / decodeRun.MaxScore
-//
-// Lower combined score wins. Ties retain whichever roleset was last seen with that
-// score (map iteration order). Emits per-roleset final_score V(4) logs.
-//
-// Error cases:
-//   - decodeRun.Err is set: decode scoring failed upstream.
-//   - prefillScores is nil: Prepare failed in scorePrefillPods.
-//   - prefillScores is non-nil but empty: all prefill pods were filtered by the stddev
-//     check, leaving no eligible prefill candidate; targetPrefillPod stays nil.
-//   - prefillScores is non-empty but no roleset has a matching decode entry: the
-//     roleset sets are disjoint after load-imbalance alignment; targetDecodePod stays nil.
-//
-// On success, records the prefill pod's prefix-cache credit when prefixHashes is non-empty
-// (Route enqueues it once the decode pod admitted the request, see pendingPrefixCredits), increments
-// internal selection counters, and emits PDSelectedPrefillPodTotal / PDSelectedDecodePodTotal.
-// Does not update request trackers; Route registers them after pod selection returns.
 func conductorFleetMedianThroughputFromSnapshots(
 	pods []*v1.Pod,
 	snaps map[*v1.Pod]decodePodSnapshot,
@@ -1908,27 +1876,27 @@ func conductorFleetMedianThroughputFromSnapshots(
 	return (measured[n/2-1] + measured[n/2]) / 2.0
 }
 
-func (r *pdRouter) finalPDScore(routingCtx *types.RoutingContext,
-	prefixHashes []uint64,
-	prefillScores map[string]*Scores, maxPrefillScore float64,
-	decodeRun pd.DecodeScoreRun,
-) (*v1.Pod, *v1.Pod, error) {
-	targetPrefillPod, targetDecodePod, err := r.selectFinalPDPair(routingCtx, prefillScores, maxPrefillScore, decodeRun)
-	if err != nil {
-		return nil, nil, err
-	}
-	r.recordPDSelection(
-		routingCtx,
-		prefixHashes,
-		targetPrefillPod, utils.GeneratePodKey(targetPrefillPod.Namespace, targetPrefillPod.Name),
-		targetDecodePod, utils.GeneratePodKey(targetDecodePod.Namespace, targetDecodePod.Name),
-	)
-	return targetPrefillPod, targetDecodePod, nil
-}
-
-// selectFinalPDPair evaluates per-roleset combined normalized scores and picks
-// the winning prefill/decode pair without performing non-tracker side effects
-// (prefix credit storage, selection counter locks, or Prometheus emissions).
+// selectFinalPDPair picks the winning prefill/decode pod pair after scorePrefillPods and
+// scoreDecodePods, without performing non-tracker side effects (prefix credit storage,
+// selection counter locks, or Prometheus emissions); recordPDSelection does those once a
+// pair is chosen. Only rolesets with an entry in both prefillScores and
+// decodeRun.PerRoleset are considered, so prefill and decode always come from the
+// same roleset.
+//
+// For each eligible roleset, combined score is:
+//
+//	normalizedPrefill + normalizedDecode
+//	  = prefillScore.Score / maxPrefillScore + decodePick.Score / decodeRun.MaxScore
+//
+// Lower combined score wins. Ties keep the roleset seen first, and map iteration order is
+// not stable. Emits per-roleset final_score V(4) logs.
+//
+// Error cases:
+//   - decodeRun.Err is set: decode scoring failed upstream.
+//   - No roleset is eligible ("target prefill pod is nil"): prefillScores is nil (Prepare
+//     failed in scorePrefillPods), or empty (all prefill pods were filtered by the stddev
+//     check), or no roleset has a matching decode entry (the roleset sets are disjoint
+//     after load-imbalance alignment).
 func (r *pdRouter) selectFinalPDPair(routingCtx *types.RoutingContext,
 	prefillScores map[string]*Scores, maxPrefillScore float64,
 	decodeRun pd.DecodeScoreRun,

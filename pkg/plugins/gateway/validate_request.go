@@ -1306,28 +1306,6 @@ func decisionText(value []byte) (text string, blank, ok bool) {
 	}
 }
 
-// validateStreamOptions validates whether stream options to include usage is set for user request
-func validateStreamOptions(requestID string, user utils.User, stream *bool, streamOptions openai.ChatCompletionStreamOptionsParam, jsonMap map[string]json.RawMessage) *extProcPb.ProcessingResponse {
-	streamData, ok := jsonMap["stream"]
-	if !ok {
-		return nil
-	}
-
-	if err := sonic.Unmarshal(streamData, stream); err != nil {
-		klog.ErrorS(nil, "no stream option available", "requestID", requestID)
-		return util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "stream incorrectly set", "", "stream", HeaderErrorStream, "stream incorrectly set")
-	}
-
-	if *stream && user.Tpm > 0 {
-		if !streamOptions.IncludeUsage.Value {
-			klog.ErrorS(nil, "no stream with usage option available", "requestID", requestID, "streamOption", streamOptions)
-			return util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "include usage for stream options not set",
-				"", "stream_options", HeaderErrorStreamOptionsIncludeUsage, "include usage for stream options not set")
-		}
-	}
-	return nil
-}
-
 // validateEmbeddingInput validates the input according to OpenAI embedding constraints
 func validateEmbeddingInput(embeddingObj openai.EmbeddingNewParams) error {
 	inputParam := embeddingObj.Input

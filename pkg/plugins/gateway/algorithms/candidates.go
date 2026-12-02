@@ -198,13 +198,6 @@ func selectCandidates(ctx *types.RoutingContext, c cache.Cache, router types.Rou
 	return selectCandidatesWithMetric(ctx, c, router, readyPods, nil, k, nil, true)
 }
 
-func selectCandidatesFromPodList(ctx *types.RoutingContext, c cache.Cache, router types.Router, readyPodList types.PodList, k int) []*v1.Pod {
-	if readyPodList == nil {
-		return nil
-	}
-	return selectCandidatesWithMetric(ctx, c, router, readyPodList.All(), readyPodList, k, nil, true)
-}
-
 // selectCandidatesWithMetric is the stage itself. countDecision says whether a decision it
 // narrows is added to aibrix_routing_candidate_selections_total.
 func selectCandidatesWithMetric(ctx *types.RoutingContext, c cache.Cache, router types.Router, readyPods []*v1.Pod, readyPodList types.PodList, k int, filterScout func([]*v1.Pod) []*v1.Pod, countDecision bool) []*v1.Pod {
