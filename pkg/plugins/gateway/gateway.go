@@ -1127,7 +1127,11 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 			}
 		}
 		s.encodeMedia(routeCtx, encoders)
-		return routeCtx.TargetAddress(), nil
+		targetAddr := routeCtx.TargetAddress()
+		if targetAddr == "" {
+			s.releaseUnroutableAdmission(routeCtx, readyPods[0])
+		}
+		return targetAddr, nil
 	}
 	// Clone unconditionally before shuffling and routing so that every
 	// downstream mutator (utils.Shuffle and routers such as session-affinity's
@@ -1142,16 +1146,45 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 	if isPD {
 		routeCtx.Context = ctx
 	}
-	var addr string
-	if limit := replicaInflightLimit(routeCtx); limit > 0 {
-		addr, err = s.routeWithEarlyAdmission(routeCtx, router, &utils.PodArray{Pods: readyPods}, limit)
-	} else {
-		addr, err = router.Route(routeCtx, &utils.PodArray{Pods: readyPods})
-	}
+	addr, err := s.routeReadyPods(routeCtx, router, readyPods)
 	if err == nil {
 		s.encodeMedia(routeCtx, encoders)
 	}
 	return addr, err
+}
+
+// routeReadyPods runs the router over readyPods, admitting the target early when the request
+// has a replica-inflight limit. An admission whose target has no address is released.
+func (s *Server) routeReadyPods(routeCtx *types.RoutingContext, router types.Router, readyPods []*v1.Pod) (string, error) {
+	limit := replicaInflightLimit(routeCtx)
+	if limit <= 0 {
+		return router.Route(routeCtx, &utils.PodArray{Pods: readyPods})
+	}
+	addr, err := s.routeWithEarlyAdmission(routeCtx, router, &utils.PodArray{Pods: readyPods}, limit)
+	if err == nil && addr == "" {
+		s.releaseUnroutableAdmission(routeCtx, nil)
+	}
+	return addr, err
+}
+
+func (s *Server) releaseUnroutableAdmission(routeCtx *types.RoutingContext, pod *v1.Pod) {
+	if !routeCtx.ReplicaInflightAdmitted && !routeCtx.ReplicaInflightReserved {
+		return
+	}
+	if pod == nil {
+		pod = routeCtx.TargetPod()
+	}
+	if pod == nil {
+		return
+	}
+	var gen int64
+	if routeCtx.ReplicaInflightReserved {
+		gen = routeCtx.ReplicaInflightReservedGen
+	}
+	s.cache.ReleasePodRunningRequest(pod.Name, pod.Namespace, routeCtx.ReplicaInflightAdmitted, gen)
+	routeCtx.ReplicaInflightAdmitted = false
+	routeCtx.ReplicaInflightReserved = false
+	routeCtx.ReplicaInflightReservedGen = 0
 }
 
 // routablePodsFromList returns the routable pods from pods and, when pods is a

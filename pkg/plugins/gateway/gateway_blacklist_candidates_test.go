@@ -665,7 +665,7 @@ func Test_selectTargetPod_PodExcludedAfterTheFilterIsStillAdmitted(t *testing.T)
 	const limit = int64(5)
 	mockCache := &MockCache{}
 	mockCache.On("GetPodsRunningRequests", mock.Anything).Return(map[string]int64{}, nil)
-	mockCache.On("AdmitPodRunningRequest", mock.Anything, "ns", limit).Return(true, true, nil).Once()
+	mockCache.On("AdmitPodRunningRequest", mock.Anything, "ns", limit, mock.Anything).Return(true, true, nil).Once()
 	server := &Server{cache: mockCache}
 
 	var picked *v1.Pod
