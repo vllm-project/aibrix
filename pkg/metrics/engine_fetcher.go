@@ -27,6 +27,7 @@ import (
 	"time"
 
 	dto "github.com/prometheus/client_model/go"
+	"github.com/prometheus/common/model"
 	"k8s.io/klog/v2"
 )
 
@@ -140,7 +141,7 @@ func (ef *EngineMetricsFetcher) FetchTypedMetric(ctx context.Context, endpoint, 
 		}
 
 		// Parse the specific metric we need
-		metricValue, err := ef.parseMetricFromFamily(allMetrics, rawMetricName, metricDef)
+		metricValue, err := ef.parseMetricFromFamily(allMetrics, rawMetricName, engineType, metricDef)
 		if err != nil {
 			klog.V(4).InfoS("Failed to parse metric from engine endpoint",
 				"attempt", attempt+1, "identifier", identifier, "metric", metricName, "error", err)
@@ -307,7 +308,7 @@ func (ef *EngineMetricsFetcher) fetchTypedMetrics(ctx context.Context, endpoint,
 
 		// Store in appropriate scope
 		if metricDef.MetricScope == PodMetricScope && servedModel == "" {
-			metricValue, err := ef.parseMetricFromFamily(allMetrics, rawMetricName, metricDef)
+			metricValue, err := ef.parseMetricFromFamily(allMetrics, rawMetricName, result.EngineType, metricDef)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Errorf("failed to parse metric %s: %v in endpoint %s", metricName, err, identifier))
 				continue
@@ -415,16 +416,18 @@ func (ef *EngineMetricsFetcher) getAvailableMetricsForEngine(engineType string) 
 	return availableMetrics
 }
 
-// parseMetricFromFamily parses the first instance of a metric family. It is used for
-// pod-scoped metrics, which are not differentiated by model_name.
-func (ef *EngineMetricsFetcher) parseMetricFromFamily(allMetrics map[string]*dto.MetricFamily, rawMetricName string, metric Metric) (MetricValue, error) {
-	metricFamily, exists := allMetrics[rawMetricName]
-	if !exists {
+// parseMetricFromFamily reads one Pod value using the registered aggregation or label-selection rule.
+func (ef *EngineMetricsFetcher) parseMetricFromFamily(allMetrics map[string]*dto.MetricFamily, rawMetricName, engineType string, metric Metric) (MetricValue, error) {
+	metricFamily := allMetrics[rawMetricName]
+	if metricFamily == nil {
 		return nil, fmt.Errorf("raw metric %s not found", rawMetricName)
 	}
 
 	if len(metricFamily.Metric) == 0 {
 		return nil, fmt.Errorf("no metric instances found for %s", rawMetricName)
+	}
+	if metric.sumPodRequestGauge {
+		return sumModelServingPodGauge(metricFamily, engineType)
 	}
 
 	instance, err := selectMetricInstance(metricFamily.Metric, metric, rawMetricName)
@@ -432,6 +435,61 @@ func (ef *EngineMetricsFetcher) parseMetricFromFamily(allMetrics map[string]*dto
 		return nil, err
 	}
 	return ef.parseMetricInstance(instance, metricFamily, metric, rawMetricName)
+}
+
+// sumModelServingPodGauge matches the Adapter's per-Pod aggregation for the standard request gauges.
+func sumModelServingPodGauge(family *dto.MetricFamily, engineType string) (MetricValue, error) {
+	if family.GetType() != dto.MetricType_GAUGE {
+		return nil, fmt.Errorf("expected gauge for %s, got %s", family.GetName(), family.GetType())
+	}
+	samples := family.GetMetric()
+	if engineType == EngineNameSGLang {
+		samples = selectModelServingPrioritySamples(samples)
+	}
+	var total float64
+	for _, sample := range samples {
+		gauge := sample.GetGauge()
+		if gauge == nil || gauge.Value == nil {
+			return nil, fmt.Errorf("missing gauge value for %s", family.GetName())
+		}
+		total += gauge.GetValue()
+	}
+	return &SimpleMetricValue{Value: total}, nil
+}
+
+// selectModelServingPrioritySamples keeps SGLang totals and any breakdowns without a matching total.
+// Matching all other labels keeps distinct models and ranks independent, as in PromQL's ignoring(priority).
+func selectModelServingPrioritySamples(samples []*dto.Metric) []*dto.Metric {
+	totals := make(map[string]struct{})
+	for _, sample := range samples {
+		if priority, _ := GetLabelValueForKey(sample, "priority"); priority == "" {
+			totals[modelServingQueueLabelKey(sample)] = struct{}{}
+		}
+	}
+	if len(totals) == 0 {
+		return samples
+	}
+	selected := make([]*dto.Metric, 0, len(samples))
+	for _, sample := range samples {
+		priority, _ := GetLabelValueForKey(sample, "priority")
+		if priority != "" {
+			if _, hasTotal := totals[modelServingQueueLabelKey(sample)]; hasTotal {
+				continue
+			}
+		}
+		selected = append(selected, sample)
+	}
+	return selected
+}
+
+func modelServingQueueLabelKey(sample *dto.Metric) string {
+	labels := make(model.LabelSet, len(sample.GetLabel()))
+	for _, pair := range sample.GetLabel() {
+		if pair.GetName() != "priority" && pair.GetValue() != "" {
+			labels[model.LabelName(pair.GetName())] = model.LabelValue(pair.GetValue())
+		}
+	}
+	return labels.String()
 }
 
 // selectMetricInstance returns the family instance parseMetricFromFamily
