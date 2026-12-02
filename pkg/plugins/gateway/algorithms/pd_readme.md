@@ -301,7 +301,7 @@ Either side can blend several scorers, written like a multi-strategy routing str
 ```json
 "routingConfig": {
   "prefillScorePolicy": "prefix_cache:5,least_request:4",
-  "decodeScorePolicy": "load_balance:1,least_request:1"
+  "decodeScorePolicy": "load_balance:2,least_request:1"
 }
 ```
 

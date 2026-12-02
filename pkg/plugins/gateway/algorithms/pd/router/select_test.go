@@ -1481,7 +1481,7 @@ func TestPDRouter_ScorerListsPickIdlerPods(t *testing.T) {
 		burstPod("decode-busy", "decode", "127.0.0.100"),
 		burstPod("decode-idle", "decode", "127.0.0.101"),
 	}
-	const routingConfig = `{"prefillScorePolicy":"prefix_cache:5,least_request:4","decodeScorePolicy":"load_balance:1,least_request:1"}`
+	const routingConfig = `{"prefillScorePolicy":"prefix_cache:5,least_request:4","decodeScorePolicy":"load_balance:2,least_request:1"}`
 	for i := range 20 {
 		r, _ := newTokenLoadTestRouter(t, &http.Client{})
 		r.prefixCacheIndexer = prefixcacheindexer.NewPrefixHashTable()
@@ -1519,7 +1519,7 @@ func TestPDRouter_ScorerListsKeepPrefixAffinityAcrossRolesets(t *testing.T) {
 	for i, pod := range readyPods {
 		pod.Labels[PDRoleSetIdentifier] = []string{"rs-a", "rs-b"}[i%2]
 	}
-	ctx := scorerListRequest(t, "next", `{"prefillScorePolicy":"prefix_cache:5,least_request:4","decodeScorePolicy":"load_balance:1,least_request:1"}`)
+	ctx := scorerListRequest(t, "next", `{"prefillScorePolicy":"prefix_cache:5,least_request:4","decodeScorePolicy":"load_balance:2,least_request:1"}`)
 	ctx.Message = strings.Repeat("shared system prompt ", 100)
 
 	for i := range 20 {
@@ -1534,8 +1534,8 @@ func TestPDRouter_ScorerListsKeepPrefixAffinityAcrossRolesets(t *testing.T) {
 	}
 }
 
-// Within a roleset the blend decides: here least_request outweighs the first
-// listed prefix_cache, which alone would take the busier holder.
+// Within a roleset the blend decides: here prefix_cache outweighs the first
+// listed least_request, which alone would take the idle pod.
 func TestPDRouter_ScorerListBlendPicksWithinRoleset(t *testing.T) {
 	readyPods := []*v1.Pod{
 		burstPod("prefill-holder", "prefill", "127.0.0.1"),
@@ -1543,8 +1543,8 @@ func TestPDRouter_ScorerListBlendPicksWithinRoleset(t *testing.T) {
 		burstPod("decode", "decode", "127.0.0.100"),
 	}
 	for policy, want := range map[string]string{
-		"prefix_cache:4,least_request:5": "prefill-idle",
-		"prefix_cache":                   "prefill-holder",
+		"least_request:4,prefix_cache:5": "prefill-holder",
+		"least_request":                  "prefill-idle",
 	} {
 		ctx := scorerListRequest(t, "next", fmt.Sprintf(`{"prefillScorePolicy":%q}`, policy))
 		ctx.Message = strings.Repeat("shared system prompt ", 100)

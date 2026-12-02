@@ -868,7 +868,7 @@ Either side can blend several scorers, written like a multi-strategy routing str
 
     "routingConfig": {
       "prefillScorePolicy": "prefix_cache:5,least_request:4",
-      "decodeScorePolicy": "load_balance:1,least_request:1"
+      "decodeScorePolicy": "load_balance:2,least_request:1"
     }
 
 ``AIBRIX_PREFILL_SCORE_POLICY`` and ``AIBRIX_DECODE_SCORE_POLICY`` take the same values. A prefill list takes ``prefix_cache`` and ``least_request``; a decode list takes ``load_balance``, ``least_request`` and custom registered policies.

@@ -33,12 +33,14 @@ import (
 // A scorer list is a score policy value in the multi-strategy routing syntax, such as
 // "prefix_cache:5,least_request:4". Its scorers are blended the way the gateway's
 // multi-strategy router blends strategies: each one's scores are normalized across the
-// candidate pods and averaged by weight.
+// candidate pods of a roleset and averaged by weight.
 //
-// The blend picks the pod within each roleset. Rolesets are compared by the first listed
-// scorer's own scores of those pods, as when that scorer is configured alone. A blended
-// score is relative to the candidates: normalizing can turn a difference of one request
-// into the whole range, enough to outweigh a prefix-cache match on the other side.
+// The blend picks the pod within each roleset, so it normalizes each roleset's pods only
+// against each other: another roleset's load cannot change which pod a roleset picks.
+// Rolesets are compared by the first listed scorer's own scores of those pods, as when
+// that scorer is configured alone. A blended score is relative to the roleset's
+// candidates: normalizing can turn a difference of one request into the whole range,
+// enough to outweigh a prefix-cache match on the other side.
 
 // BatchPrefillScorer is a PrefillScorer whose score of a pod depends on the other
 // candidates, so the router hands it all of them in one call.
@@ -84,8 +86,40 @@ func blendScores(raw [][]float64, weights []int, pods int) []float64 {
 	return blended
 }
 
+// blendScoresPerRoleset blends raw as blendScores does, raw[i][p] being scorer i on
+// pods[p], but normalizes each roleset's pods only against each other. The blend only
+// chooses between pods of one roleset, so the scale of another roleset's scores must
+// not decide it.
+func blendScoresPerRoleset(raw [][]float64, weights []int, pods []*v1.Pod) []float64 {
+	groups := make(map[string][]int)
+	var order []string
+	for p, pod := range pods {
+		roleset := pod.Labels[RoleSetLabel]
+		if _, ok := groups[roleset]; !ok {
+			order = append(order, roleset)
+		}
+		groups[roleset] = append(groups[roleset], p)
+	}
+	blended := make([]float64, len(pods))
+	for _, roleset := range order {
+		indices := groups[roleset]
+		groupRaw := make([][]float64, len(raw))
+		for i, scores := range raw {
+			groupRaw[i] = make([]float64, len(indices))
+			for j, p := range indices {
+				groupRaw[i][j] = scores[p]
+			}
+		}
+		for j, score := range blendScores(groupRaw, weights, len(indices)) {
+			blended[indices[j]] = score
+		}
+	}
+	return blended
+}
+
 // worstForNaN replaces the NaN entries of scores, in place, with the largest other one.
-// As a pairing score a NaN would drop its roleset and become the pass maximum.
+// As a pairing score a NaN would drop its roleset and become the pass maximum, which
+// math.Max propagates and which then makes every roleset's final score NaN.
 func worstForNaN(scores []float64) []float64 {
 	worst := 0.0
 	for _, score := range scores {
@@ -214,14 +248,15 @@ func (s *scorerListPrefillScorer) ScorePods(pods []*v1.Pod, podKeys []string, re
 			}
 		}
 	}
-	blended = blendScores(raw, s.weights, len(pods))
+	blended = blendScoresPerRoleset(raw, s.weights, pods)
+	pairing = worstForNaN(raw[0])
 	if klog.V(4).Enabled() {
 		for p, pod := range pods {
 			klog.V(4).InfoS("prefill_score", "pod_name", pod.Name, "policy", s.name,
-				"score", blended[p], "pairing_score", raw[0][p], "running_reqs", reqCnts[p])
+				"score", blended[p], "pairing_score", pairing[p], "running_reqs", reqCnts[p])
 		}
 	}
-	return blended, raw[0]
+	return blended, pairing
 }
 
 // resolveDecodeScorerList builds the decode policy of a scorer list. conductor and
@@ -284,7 +319,7 @@ func (p *scorerListDecodePolicy) ScoreDecodePods(routingCtx *types.RoutingContex
 			raw[i][j] = policy.ScoreDecodePod(routingCtx, pod, inputs[j])
 		}
 	}
-	blended = blendScores(raw, p.weights, len(pods))
+	blended = blendScoresPerRoleset(raw, p.weights, pods)
 	pairing = worstForNaN(raw[0])
 	if klog.V(4).Enabled() {
 		for j, pod := range pods {

@@ -26,6 +26,7 @@ import (
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func TestBlendScores(t *testing.T) {
@@ -99,6 +100,69 @@ func TestPrefillScorerList_PrefixCache(t *testing.T) {
 		// whichever pod the weights favor.
 		assert.Equal(t, []float64{10, 1}, pairing, raw)
 	}
+}
+
+// Another roleset's pods must not change which pod a roleset picks. Alone, roleset a
+// takes the prefix holder: prefix_cache is heavier. Normalized across both rolesets,
+// roleset b's idle holder becomes the best prefix_cache score, a's holder loses most of
+// its prefix_cache lead, and least_request hands roleset a to its idle pod.
+func TestPrefillScorerList_NormalizesPerRoleset(t *testing.T) {
+	names := []string{"idle", "holder", "b-idle-holder", "b-busy-holder"}
+	f := newPrefixCacheTestFixture(t, names...)
+	keys := make([]string, len(names))
+	for i, pod := range f.pods {
+		if i > 0 {
+			f.seedPrefix(t, names[i], 100)
+		}
+		pod.Labels = map[string]string{RoleSetLabel: []string{"a", "b"}[i/2]}
+		keys[i] = utils.GeneratePodKey(testNamespace, names[i])
+	}
+
+	policy, err := ResolvePrefillScorerList("prefix_cache:5,least_request:4", func() PrefillScorePolicy { return f.policy })
+	require.NoError(t, err)
+	ctx := types.NewRoutingContext(context.Background(), "pd", testModelName, hybridTestMessage, "req", "")
+	scorer, err := policy.Prepare(ctx, f.pods, f.ready)
+	require.NoError(t, err)
+
+	blended, _ := scorer.(BatchPrefillScorer).ScorePods(f.pods, keys, []float64{0, 1, 0, 1}, 1)
+	assert.Less(t, blended[1], blended[0], "the holder wins roleset a: %v", blended)
+	// Roleset a alone gives the same blend.
+	alone, _ := scorer.(BatchPrefillScorer).ScorePods(f.pods[:2], keys[:2], []float64{0, 1}, 1)
+	assert.Equal(t, alone, blended[:2])
+}
+
+// nanPrefillScorer scores a pod by its request count, except the pod named "nan".
+type nanPrefillScorer struct{}
+
+func (nanPrefillScorer) ScorePod(pod *v1.Pod, reqCnt, _ float64) float64 {
+	if pod.Name == "nan" {
+		return math.NaN()
+	}
+	return reqCnt
+}
+
+func (nanPrefillScorer) PrefixHashes() []uint64 { return nil }
+
+// A NaN pairing score would make the router's pass maximum NaN, and with it every
+// roleset's final score, so it counts as the worst score instead.
+func TestPrefillScorerList_NaNPairingIsWorst(t *testing.T) {
+	scorer := &scorerListPrefillScorer{
+		scorers: []PrefillScorer{nanPrefillScorer{}, leastRequestScorer{}},
+		weights: []int{1, 1},
+	}
+	pods := []*v1.Pod{tokenLoadTestPod("idle"), tokenLoadTestPod("nan"), tokenLoadTestPod("busy")}
+	_, pairing := scorer.ScorePods(pods, []string{"idle", "nan", "busy"}, []float64{0, 1, 3}, 3)
+	assert.Equal(t, []float64{0, 3, 3}, pairing)
+}
+
+func TestBlendScoresPerRoleset(t *testing.T) {
+	pod := func(roleset string) *v1.Pod {
+		return &v1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{RoleSetLabel: roleset}}}
+	}
+	pods := []*v1.Pod{pod("a"), pod("b"), pod("a"), pod("b")}
+	// Across all four pods, b's 100 would put both a pods near the best end.
+	raw := [][]float64{{1, 0, 3, 100}}
+	assert.Equal(t, []float64{0, 0, 1, 1}, blendScoresPerRoleset(raw, []int{1}, pods))
 }
 
 func TestResolveDecodePolicy_LoadBalanceNames(t *testing.T) {
