@@ -39,6 +39,17 @@ msgid ""
 "Proxy** data plane."
 msgstr "生产部署中，建议同时调整 **Gateway Plugin** 和 **Envoy Proxy** 数据面的副本数与资源分配。"
 
+#: ../../source/production/gateway.rst:15
+msgid ""
+"The default manifests and chart ship a single replica with "
+"``maxUnavailable: 1`` for both components. That is a development setting: "
+"a rollout removes the old Pod as the new one starts and fails requests "
+"until the replacement is ready. Use the settings in this guide for "
+"production."
+msgstr ""
+"默认清单和 chart 为两个组件都提供单副本并设置 ``maxUnavailable: 1``。这是开发环境设置：滚动更新会在新 "
+"Pod 启动的同时移除旧 Pod，请求在替代 Pod 就绪前会失败。生产环境请使用本指南中的设置。"
+
 #: ../../source/production/gateway.rst:16
 msgid "Gateway Plugin"
 msgstr "Gateway Plugin"
@@ -191,6 +202,17 @@ msgstr ""
 "project/aibrix/blob/main/dist/chart/README.md#gateway-plugin-graceful-"
 "shutdown>`_。使用长 SSE 流分别验证插件和 Envoy 的滚动更新，包括空闲 Pod "
 "和超出预算的流；每次测试均应保持其他网关组件和模型后端可用。"
+
+#: ../../source/production/gateway.rst:119
+msgid ""
+"Even with the hook and multiple replicas, a rollout remains best-effort: a "
+"handful of requests can still fail and streams can be cut at the moment "
+"new gateway policies are applied to the running proxy, and when the old "
+"plugin Pod is removed after its replacement is ready. Budget for this in "
+"upgrade windows."
+msgstr ""
+"即使启用了该钩子并使用多个副本，滚动更新仍然是尽力而为的：在新的 gateway "
+"策略应用到运行中的代理时，以及旧插件 Pod 在其替代就绪后被移除时，仍可能有少量请求失败、流被切断。请在规划升级窗口时为此预留余量。"
 
 #: ../../source/production/gateway.rst:115
 msgid "Gateway Plugin Model Discovery and Listing"
