@@ -1471,3 +1471,122 @@ func TestPDRouter_AdmittedRequestCreditsPrefillPodBeforePrefill(t *testing.T) {
 	assert.Equal(t, []string{burstPodKey(ctx.RespHeaders[HeaderPrefillTargetPod])}, credited,
 		"the prefill pod is credited while its prefill is still running")
 }
+
+// Each side has one busier and one idler pod, too close to trip the imbalance
+// fast paths or overload filters, so the blended scores make the pick.
+func TestPDRouter_ScorerListsPickIdlerPods(t *testing.T) {
+	readyPods := []*v1.Pod{
+		burstPod("prefill-busy", "prefill", "127.0.0.1"),
+		burstPod("prefill-idle", "prefill", "127.0.0.2"),
+		burstPod("decode-busy", "decode", "127.0.0.100"),
+		burstPod("decode-idle", "decode", "127.0.0.101"),
+	}
+	const routingConfig = `{"prefillScorePolicy":"prefix_cache:5,least_request:4","decodeScorePolicy":"load_balance:1,least_request:1"}`
+	for i := range 20 {
+		r, _ := newTokenLoadTestRouter(t, &http.Client{})
+		r.prefixCacheIndexer = prefixcacheindexer.NewPrefixHashTable()
+		r.prefillRequestTracker.AddPrefillRequest("earlier", burstPodKey("prefill-busy"))
+		r.pendingDecodeTracker.AddPendingDecode("earlier", burstPodKey("decode-busy"))
+
+		prefillPod, decodePod, err := r.filterPrefillDecodePods(scorerListRequest(t, "next", routingConfig), readyPods)
+		require.NoError(t, err)
+		require.Equal(t, "prefill-idle", prefillPod.Name, "iteration %d", i)
+		require.Equal(t, "decode-idle", decodePod.Name, "iteration %d", i)
+	}
+}
+
+// prefixHolderRouter returns a router whose index says pod holds ctx's prompt.
+func prefixHolderRouter(t *testing.T, ctx *types.RoutingContext, pod string) *pdRouter {
+	t.Helper()
+	r, _ := newTokenLoadTestRouter(t, &http.Client{})
+	r.prefixCacheIndexer = prefixcacheindexer.NewPrefixHashTable()
+	tokens, err := prefixcache.NewTokenizer().TokenizeInputText(ctx.PrefixText())
+	require.NoError(t, err)
+	r.prefixCacheIndexer.AddPrefix(r.prefixCacheIndexer.GetPrefixHashes(tokens), ctx.Model, burstPodKey(pod))
+	return r
+}
+
+// Rolesets are compared by the first listed scorer, not by the blend: blended,
+// one pending decode request on the holder's roleset would outweigh the whole
+// prefix match.
+func TestPDRouter_ScorerListsKeepPrefixAffinityAcrossRolesets(t *testing.T) {
+	readyPods := []*v1.Pod{
+		burstPod("prefill-a", "prefill", "127.0.0.1"),
+		burstPod("prefill-b", "prefill", "127.0.0.2"),
+		burstPod("decode-a", "decode", "127.0.0.100"),
+		burstPod("decode-b", "decode", "127.0.0.101"),
+	}
+	for i, pod := range readyPods {
+		pod.Labels[PDRoleSetIdentifier] = []string{"rs-a", "rs-b"}[i%2]
+	}
+	ctx := scorerListRequest(t, "next", `{"prefillScorePolicy":"prefix_cache:5,least_request:4","decodeScorePolicy":"load_balance:1,least_request:1"}`)
+	ctx.Message = strings.Repeat("shared system prompt ", 100)
+
+	for i := range 20 {
+		r := prefixHolderRouter(t, ctx, "prefill-a")
+		r.pendingDecodeTracker.AddPendingDecode("earlier", burstPodKey("decode-a"))
+
+		prefillPod, decodePod, err := r.filterPrefillDecodePods(ctx, readyPods)
+		require.NoError(t, err)
+		require.Equal(t, "prefill-a", prefillPod.Name, "iteration %d", i)
+		require.Equal(t, "decode-a", decodePod.Name, "iteration %d", i)
+		r.pendingPrefixCredits.Delete(ctx.TrackerKey())
+	}
+}
+
+// Within a roleset the blend decides: here least_request outweighs the first
+// listed prefix_cache, which alone would take the busier holder.
+func TestPDRouter_ScorerListBlendPicksWithinRoleset(t *testing.T) {
+	readyPods := []*v1.Pod{
+		burstPod("prefill-holder", "prefill", "127.0.0.1"),
+		burstPod("prefill-idle", "prefill", "127.0.0.2"),
+		burstPod("decode", "decode", "127.0.0.100"),
+	}
+	for policy, want := range map[string]string{
+		"prefix_cache:4,least_request:5": "prefill-idle",
+		"prefix_cache":                   "prefill-holder",
+	} {
+		ctx := scorerListRequest(t, "next", fmt.Sprintf(`{"prefillScorePolicy":%q}`, policy))
+		ctx.Message = strings.Repeat("shared system prompt ", 100)
+		r := prefixHolderRouter(t, ctx, "prefill-holder")
+		r.prefillRequestTracker.AddPrefillRequest("earlier", burstPodKey("prefill-holder"))
+
+		prefillPod, _, err := r.filterPrefillDecodePods(ctx, readyPods)
+		require.NoError(t, err)
+		assert.Equal(t, want, prefillPod.Name, policy)
+	}
+}
+
+type tiedPrefillScorer struct{ pd.PrefillScorer }
+
+func (tiedPrefillScorer) ScorePods(pods []*v1.Pod, _ []string, _ []float64, _ float64) (blended, pairing []float64) {
+	return make([]float64, len(pods)), make([]float64, len(pods))
+}
+
+type tiedDecodePolicy struct{ pd.LeastRequestDecodePolicy }
+
+func (tiedDecodePolicy) ScoreDecodePods(_ *types.RoutingContext, pods []*v1.Pod, _ []pd.DecodePodInput) (blended, pairing []float64) {
+	return make([]float64, len(pods)), make([]float64, len(pods))
+}
+
+// Pods are shuffled before scoring, so only the load tie-break makes the pick
+// the same on every pass.
+func TestPDRouter_EqualBatchScoresGoToTheIdlerPod(t *testing.T) {
+	r, _ := newTokenLoadTestRouter(t, &http.Client{})
+	busy := burstPod("busy", "decode", "127.0.0.1")
+	idle := burstPod("idle", "decode", "127.0.0.2")
+	counts := map[string]float64{burstPodKey("busy"): 1, burstPodKey("idle"): 0}
+	leastRequest, err := pd.NewLeastRequestPrefillPolicy().Prepare(nil, nil, nil)
+	require.NoError(t, err)
+
+	for i := range 20 {
+		ctx := tokenLoadRequest(t, "tie", 400)
+		prefillScores, _, _ := r.scorePreparedPrefillPodsWithKeys(ctx, []*v1.Pod{busy, idle}, nil,
+			map[string]int32{burstPodKey("busy"): 1}, tiedPrefillScorer{leastRequest})
+		require.Equal(t, "idle", prefillScores["burst-rs"].Pod.Name, "iteration %d", i)
+
+		run := r.scoreDecodePods(ctx, []*v1.Pod{busy, idle}, 1, 1, 100, counts,
+			map[string]float64{}, map[string]float64{}, tiedDecodePolicy{})
+		require.Equal(t, "idle", run.PerRoleset["burst-rs"].Pod.Name, "iteration %d", i)
+	}
+}

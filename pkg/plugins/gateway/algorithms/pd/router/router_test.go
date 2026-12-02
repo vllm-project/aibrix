@@ -422,6 +422,57 @@ func TestEffectiveScorePoliciesUnknownDecodeScorePolicy(t *testing.T) {
 	assert.Contains(t, err.Error(), "unknown decodeScorePolicy")
 }
 
+func scorerListRequest(t *testing.T, requestID, routingConfig string) *types.RoutingContext {
+	t.Helper()
+	ctx := tokenLoadRequest(t, requestID, 400)
+	raw := json.RawMessage(routingConfig)
+	ctx.ConfigProfile = &types.ResolvedConfigProfile{RoutingConfig: raw, Routing: configprofiles.ParseRoutingConfig(raw)}
+	return ctx
+}
+
+func TestPDRouter_ScorerListsFromRoutingConfig(t *testing.T) {
+	r, _ := newTokenLoadTestRouter(t, &http.Client{})
+
+	ctx := scorerListRequest(t, "lists", `{"prefillScorePolicy":"least_request:1,prefix_cache:1","decodeScorePolicy":"load_balancing"}`)
+	prefillPol, decodePol, err := r.effectiveScorePolicies(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "least_request:1,prefix_cache:1", prefillPol.Name())
+	assert.EqualValues(t, "load_balance", decodePol.Name())
+
+	// A list that does not resolve is handled like any unknown value: prefill
+	// keeps the gateway's policy, decode fails the request.
+	ctx = scorerListRequest(t, "bad-prefill", `{"prefillScorePolicy":"load_balance,least_request"}`)
+	prefillPol, _, err = r.effectiveScorePolicies(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, r.prefillPolicy.Name(), prefillPol.Name())
+
+	ctx = scorerListRequest(t, "bad-decode", `{"decodeScorePolicy":"token_load,load_balance"}`)
+	_, _, err = r.effectiveScorePolicies(ctx)
+	assert.Error(t, err)
+}
+
+// Scorer lists are opt-in: unset and unrecognised values select the single
+// policies.
+func TestPDRouter_ScorePoliciesFromEnv(t *testing.T) {
+	assert.Equal(t, pd.PrefillScorePolicyPrefixCache, aibrixPrefillScorePolicy)
+	assert.Equal(t, pd.ScorePolicyLoadBalancing, aibrixDecodeScorePolicy)
+
+	savedPrefill, savedDecode := aibrixPrefillScorePolicy, aibrixDecodeScorePolicy
+	t.Cleanup(func() { aibrixPrefillScorePolicy, aibrixDecodeScorePolicy = savedPrefill, savedDecode })
+
+	for _, tc := range []struct{ prefill, decode, wantPrefill, wantDecode string }{
+		{"least_request:1,prefix_cache:2", "load_balance,least_request", "least_request:1,prefix_cache:2", "load_balance:1,least_request:1"},
+		{"bogus", "bogus", "prefix_cache", "load_balance"},
+		{savedPrefill, "load_balancing", "prefix_cache", "load_balance"},
+	} {
+		aibrixPrefillScorePolicy, aibrixDecodeScorePolicy = tc.prefill, tc.decode
+		r, err := NewPDRouterWithCacheAndPrefixIndexer(cache.NewForTest(), nil)
+		require.NoError(t, err)
+		assert.Equal(t, tc.wantPrefill, r.(*pdRouter).prefillPolicy.Name(), tc.prefill)
+		assert.EqualValues(t, tc.wantDecode, r.(*pdRouter).decodePolicy.Name(), tc.decode)
+	}
+}
+
 // setupTestServer starts an httptest server on an OS-assigned free port
 // (127.0.0.1:0) and returns the server along with that port (as a string).
 // Using a dynamic port instead of a hardcoded 127.0.0.1:8000 avoids

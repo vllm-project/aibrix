@@ -180,7 +180,7 @@ scoreDecodePods()  →  pd.DecodeScoreRun (per roleset best pod + MaxScore + pol
   │    score = 1.0 + pending_decode_count                            │
   │    (neutral idle-warm score; pod competes but is not favored)    │
   │                                                                  │
-  │  Policy: load_balancing (default)                                │
+  │  Policy: load_balance (default)                                  │
   │    norm_reqs     = running_reqs / max_running_reqs               │
   │    norm_thru     = 1 - throughput / max_throughput               │
   │    norm_free_gpu = free_gpu_pct / max_free_gpu_pct               │
@@ -191,7 +191,7 @@ scoreDecodePods()  →  pd.DecodeScoreRun (per roleset best pod + MaxScore + pol
   │  Policy: least_request                                           │
   │    score = running_reqs (with pending)                           │
   │                                                                  │
-  │  If primary policy yields NaN, one load_balancing retry per pod    │
+  │  If primary policy yields NaN, one load_balance retry per pod    │
   │                     lower is better                              │
   └──────────────────────────────────────────────────────────────────┘
         │
@@ -258,7 +258,9 @@ Metrics are pulled from the cache per pod (same maps as `loadImbalanceSelectDeco
 
 **Cold-start gate**: if at least one pod has `RealtimeNumRequestsRunning`, pods that lack it are given a neutral **cold-start score** (`1.0 + pending_decode_count`) rather than full policy scoring. When *no* pod has that metric yet, all pods are scored normally.
 
-### `load_balancing` (default)
+### `load_balance` (default)
+
+Formerly named `load_balancing`, which is still accepted. It is not the formula of the `load-balance` routing strategy.
 
 Balances normalized queue depth, inverse throughput, and free GPU headroom:
 
@@ -292,14 +294,38 @@ rate = AvgGenerationThroughputToksPerS / running requests   (mean of the other p
 
 Before a prefill response arrives, `prompt_tokens` is estimated as one token per four request-body bytes for text, with chat media URL/base64 payloads removed from that byte count and a configurable surcharge added per part: `AIBRIX_TOKEN_LOAD_IMAGE_TOKENS` (default `1024`), `AIBRIX_TOKEN_LOAD_AUDIO_TOKENS` (`1024`), `AIBRIX_TOKEN_LOAD_VIDEO_TOKENS` (`2048`), and `AIBRIX_TOKEN_LOAD_FILE_TOKENS` (`2048`). The recognized chat part types are `image_url`, `audio_url`, `input_audio`, and `video_url`; Responses API `input_image` and `input_file` are also supported, both as direct `input` items and inside a message's `content` array. For `input_file`, the surcharge always applies (including `file_id`-only references), and any `file_data` / `file_url` payload bytes are excluded before it is added. vLLM `image_embeds` / `image_pil` keep the original body-byte estimate. Set any surcharge to `0` to disable it. When the prefill response carries `usage.prompt_tokens`, the prefill executor replaces the decode charge with it (`TokenLoadTracker.CorrectDecodeCost`). `generated_tokens` estimates the output the pod's outstanding requests have produced so far (it sits in the decode KV too); `pd.TokenLoadTracker.DecodeGrowth` computes it in O(1) per pod from the count and the summed charge times of the outstanding charges. `AIBRIX_DECODE_TOKEN_LOAD_OUTPUT_GROWTH=false` scores prompt tokens only. The cold-start score does not apply to `token_load`: a pod without metrics is scored from the ledger like any other. The decode load-imbalance fast path is skipped under `token_load` (it still runs to fill the metric maps): it picks by request count, throughput or drain rate, and the pod holding one long prompt has the fewest requests. With Redis configured, the decode ledger is shared across gateway replicas (`AIBRIX_TOKEN_LOAD_SHARED_LEDGER`, default on): each replica publishes its per-pod charges, count and summed charge times under its instance ID (`cache.Store.PublishDecodeLedger`), and `scoreDecodePods` adds the other live replicas' values, read with the running-request counts (`GetPodsRunningRequestsAndDecodeLedger`). Without Redis the ledger is local to each replica. Each decode pod's `token_load` score is then multiplied by the candidates' mean KV capacity over its own (`decodeKVCapacities`, `AIBRIX_DECODE_TOKEN_LOAD_CAPACITY_AWARE`, default on), with capacities from the scraped `kv_cache_num_gpu_blocks` × `kv_cache_block_size` (vLLM `vllm:cache_config_info` labels) or `kv_cache_capacity_tokens` (SGLang); unknown capacities count as the mean.
 
+### Scorer lists
+
+Either side can blend several scorers, written like a multi-strategy routing string: comma-separated `name:weight` entries, the weight defaulting to `1` and a weight of `0` skipping the entry. Lists are opt-in: each side scores with a single policy unless configured otherwise. For example:
+
+```json
+"routingConfig": {
+  "prefillScorePolicy": "prefix_cache:5,least_request:4",
+  "decodeScorePolicy": "load_balance:1,least_request:1"
+}
+```
+
+The environment variables take the same values. To score with one policy, name it alone, for example `prefix_cache` or `load_balance`.
+
+Each scorer's scores are min-max normalized across the candidate pods (the multi-strategy router's normalization) and averaged by weight, and the blended score picks the pod within each roleset. Of two pods of a roleset with equal blended scores, the one with fewer requests wins. With only two candidate pods, normalization keeps just which pod each scorer prefers: when two scorers disagree, the heavier one wins, and at equal weights the two tie.
+
+**Rolesets are compared by the first listed scorer, not by the blend.** `selectFinalPDPair` uses the first scorer's own score of each roleset's picked pods, as when that scorer is configured alone. Unlike in a multi-strategy routing string, the order of a list therefore matters: list first the scorer that should decide between rolesets (an entry with weight `0` is skipped). A blended score would not do here, because normalization can turn a difference of one request into the whole range, enough to outweigh a prefix-cache match.
+
+| Side | Scorers a list takes |
+|------|----------------------|
+| Prefill | `prefix_cache`, `least_request` |
+| Decode | `load_balance`, `least_request` and policies registered via `pd.RegisterDecodePolicy` |
+
+A list naming anything else is handled like any unknown value (see below). A prefill list with `prefix_cache` seeds and warms the prefix index as `prefix_cache` alone does. A decode pod without metrics gets the cold-start score as every listed scorer's raw score.
+
 ### Config profile overrides for PD score policies
 
 When the gateway resolves a model config profile (`routingCtx.ConfigProfile` from `model.aibrix.ai/config` and the `config-profile` header), the **`routingConfig`** JSON may include:
 
 | Field | Values | Effect |
 |-------|--------|--------|
-| `prefillScorePolicy` | `prefix_cache`, `least_request`, `conductor`, `token_load`, `hybrid_cache_load` | Overrides `AIBRIX_PREFILL_SCORE_POLICY` for that request |
-| `decodeScorePolicy` | `load_balancing`, `least_request`, `conductor`, `token_load` (or any name registered via `pd.RegisterDecodePolicy`) | Overrides `AIBRIX_DECODE_SCORE_POLICY` for that request |
+| `prefillScorePolicy` | `prefix_cache`, `least_request`, `conductor`, `token_load`, `hybrid_cache_load`, or a [scorer list](#scorer-lists) | Overrides `AIBRIX_PREFILL_SCORE_POLICY` for that request |
+| `decodeScorePolicy` | `load_balance`, `least_request`, `conductor`, `token_load` (or any name registered via `pd.RegisterDecodePolicy`), or a [scorer list](#scorer-lists) | Overrides `AIBRIX_DECODE_SCORE_POLICY` for that request |
 
 Example fragment inside a profile:
 
@@ -724,8 +750,8 @@ Metrics: `pd_bucket_serve_band_total` and `pd_bucket_serve_prompt_tokens_total` 
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `AIBRIX_PREFILL_SCORE_POLICY` | `prefix_cache` | Prefill pod scoring: `prefix_cache`, `least_request`, `conductor`, `token_load` or `hybrid_cache_load`. Any other value logs a warning and falls back to `prefix_cache`. |
-| `AIBRIX_DECODE_SCORE_POLICY` | `load_balancing` | Decode pod scoring for `selectFinalPDPair`: `load_balancing`, `least_request`, `conductor` or `token_load`. Any other value logs a warning and falls back to `load_balancing`. |
+| `AIBRIX_PREFILL_SCORE_POLICY` | `prefix_cache` | Prefill pod scoring: `prefix_cache`, `least_request`, `conductor`, `token_load`, `hybrid_cache_load` or a [scorer list](#scorer-lists). Any other value logs a warning and falls back to `prefix_cache`. |
+| `AIBRIX_DECODE_SCORE_POLICY` | `load_balance` | Decode pod scoring for `selectFinalPDPair`: `load_balance` (formerly `load_balancing`, still accepted), `least_request`, `conductor`, `token_load` or a [scorer list](#scorer-lists). Any other value logs a warning and falls back to `load_balance`. |
 | `AIBRIX_KV_CONNECTOR_TYPE` | `shfs` | KV transfer backend: `shfs` (GPU/SHFS), `nixl` (Neuron/NIXL), or `mooncake` (Mooncake) |
 | `AIBRIX_PREFILL_REQUEST_TIMEOUT` | `30` | Prefill HTTP request timeout in seconds. Exceeding it is a terminal `timeout` prefill failure. |
 | `AIBRIX_PROMPT_LENGTH_BUCKETING` | `false` | Enable prompt-length-based pod bucketing |
@@ -752,8 +778,8 @@ Metrics: `pd_bucket_serve_band_total` and `pd_bucket_serve_prompt_tokens_total` 
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `AIBRIX_DECODE_LB_WEIGHT_RUNNING` | `1.0` | Multiplier on normalized running-request term in `load_balancing` numerator |
-| `AIBRIX_DECODE_LB_WEIGHT_THROUGHPUT` | `1.0` | Multiplier on normalized inverse-throughput term in `load_balancing` numerator |
+| `AIBRIX_DECODE_LB_WEIGHT_RUNNING` | `1.0` | Multiplier on normalized running-request term in `load_balance` numerator |
+| `AIBRIX_DECODE_LB_WEIGHT_THROUGHPUT` | `1.0` | Multiplier on normalized inverse-throughput term in `load_balance` numerator |
 | `AIBRIX_DECODE_LOAD_IMBALANCE_MIN_SPREAD` | `16.0` | Min `(max − min)` running request count spread to trigger decode imbalance routing |
 | `AIBRIX_DECODE_THROUGHPUT_IMBALANCE_MIN_SPREAD` | `2048.0` | Min `(max − min)` token throughput spread (tok/s) to trigger throughput-based routing |
 | `AIBRIX_DECODE_SCORE_RATIO_THRESHOLD` | `1.5` | `max_drain_score / min_drain_score` ratio threshold to trigger drain-rate routing |
@@ -852,11 +878,13 @@ NewPDRouter()
   ├─ prefillScorePolicy from AIBRIX_PREFILL_SCORE_POLICY:
   │     least_request → LeastRequestPrefillPolicy
   │     prefix_cache  → PrefixCachePrefillPolicy (shared tokenizer + PrefixHashTable)
+  │     scorer list   → pd.ResolvePrefillScorerList
   │     (other)       → log warning, same as prefix_cache
   ├─ decode score policy (package algorithms/pd, decode_scorer.go) from AIBRIX_DECODE_SCORE_POLICY:
   │     least_request   → pd.LeastRequestDecodePolicy
-  │     load_balancing  → pd.LoadBalancingDecodePolicy
-  │     (other)         → log warning, same as load_balancing
+  │     load_balance    → pd.LoadBalancingDecodePolicy
+  │     scorer list     → blend of the listed policies
+  │     (other)         → log warning, same as load_balance
   ├─ create HTTP client with connection pool
   │     MaxIdleConns=1024, MaxIdleConnsPerHost=128, IdleConnTimeout=90s
   ├─ TRT handler from AIBRIX_TRT_SCHEDULE_STYLE (immutable, router-scoped)

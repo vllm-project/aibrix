@@ -15,15 +15,17 @@ limitations under the License.
 */
 
 // Package pd contains the scoring types used by the PD (prefill-decode)
-// disaggregated-inference router. The scoring logic is split across three
+// disaggregated-inference router. The scoring logic is split across these
 // files:
 //
 //   - prefill_scorer.go  — PrefillScorePolicy / PrefillScorer interfaces and
 //     their built-in implementations (prefix_cache, least_request, conductor,
 //     token_load, hybrid_cache_load).
 //   - decode_scorer.go   — DecodeScorePolicy / DecodeScorer interfaces and
-//     their built-in implementations (load_balancing, least_request), plus the
+//     their built-in implementations (load_balance, least_request), plus the
 //     policy registry used by AIBRIX_DECODE_SCORE_POLICY.
+//   - scorer_list.go     — weighted scorer lists, which blend several of the
+//     above into one prefill or decode score.
 //   - trackers.go        — PrefillRequestTracker and PendingDecodeTracker,
 //     which bridge the gap between pod selection and actual request start.
 //   - token_load_tracker.go — TokenLoadTracker, the token-weighted prefill
