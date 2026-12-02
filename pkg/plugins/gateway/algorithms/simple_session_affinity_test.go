@@ -1204,3 +1204,371 @@ func TestSessionKeyReadBudgetOnSilentTCPConnection(t *testing.T) {
 	assert.Less(t, time.Since(start), sessionKeyRedisReadTimeout+time.Second,
 		"the request must degrade to rendezvousPod once the read budget is spent")
 }
+
+// failCommandHook fails every command named in fail (lower-case Redis command names) with err,
+// as a Redis that drops or rejects those commands would.
+type failCommandHook struct {
+	fail map[string]bool
+	err  error
+}
+
+func (h failCommandHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h failCommandHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if h.fail[cmd.Name()] {
+			cmd.SetErr(h.err)
+			return h.err
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (h failCommandHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+// scriptReplyHook replaces the reply of the refresh script (EVAL or EVALSHA) with reply, so
+// the caller's handling of replies the real script never emits can be exercised.
+type scriptReplyHook struct{ reply interface{} }
+
+func (h scriptReplyHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h scriptReplyHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		err := next(ctx, cmd)
+		if c, ok := cmd.(*redis.Cmd); ok && (cmd.Name() == "evalsha" || cmd.Name() == "eval") && err == nil {
+			c.SetVal(h.reply)
+		}
+		return err
+	}
+}
+
+func (h scriptReplyHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func TestSessionKeyRefreshReplyRejectsMalformedReplies(t *testing.T) {
+	tests := []struct {
+		name        string
+		reply       []interface{}
+		wantOK      bool
+		wantOutcome int64
+		wantWinner  string
+	}{
+		{name: "empty", reply: nil},
+		{name: "non-integer outcome", reply: []interface{}{"1"}},
+		{name: "mismatch without winner", reply: []interface{}{int64(sessionKeyRefreshMismatched)}},
+		{name: "mismatch with non-string winner", reply: []interface{}{int64(sessionKeyRefreshMismatched), int64(5)}},
+		{name: "mismatch with empty winner", reply: []interface{}{int64(sessionKeyRefreshMismatched), ""}},
+		{name: "extended", reply: []interface{}{int64(sessionKeyRefreshExtended)}, wantOK: true, wantOutcome: sessionKeyRefreshExtended},
+		{name: "mismatch with winner", reply: []interface{}{int64(sessionKeyRefreshMismatched), "10.0.0.9:8000"},
+			wantOK: true, wantOutcome: sessionKeyRefreshMismatched, wantWinner: "10.0.0.9:8000"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			outcome, winner, ok := sessionKeyRefreshReply(tt.reply)
+			assert.Equal(t, tt.wantOK, ok)
+			assert.Equal(t, tt.wantOutcome, outcome)
+			assert.Equal(t, tt.wantWinner, winner)
+		})
+	}
+}
+
+// A refresh whose script reply cannot be parsed, or carries an outcome the script never emits,
+// must fail closed: the local entry stays unconfirmed instead of being vouched for by Redis.
+func TestSessionAffinityRefreshFailsClosedOnUnexpectedReply(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reply interface{}
+	}{
+		{name: "unknown outcome", reply: []interface{}{int64(7)}},
+		{name: "malformed mismatch", reply: []interface{}{int64(sessionKeyRefreshMismatched)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router, _ := newTestSessionAffinityRedis(t)
+			router.redisClient.AddHook(scriptReplyHook{reply: tc.reply})
+			cacheKey := sessionCacheKey("model1", "unexpected-reply")
+			router.storeSessionKeyLocal(cacheKey, "10.0.0.1:8000", false)
+
+			assert.False(t, router.persistSessionKeyToRedis(cacheKey, "10.0.0.1:8000", writeRefresh, ""))
+
+			addr, confirmed, ok := router.loadCachedAddr(cacheKey)
+			require.True(t, ok)
+			assert.Equal(t, "10.0.0.1:8000", addr)
+			assert.False(t, confirmed, "Redis did not vouch for the pin, so it must stay unconfirmed")
+		})
+	}
+}
+
+// A failed refresh round trip is not a mismatch: the local entry is left as it was.
+func TestSessionAffinityRefreshRedisErrorLeavesEntry(t *testing.T) {
+	router, _ := newTestSessionAffinityRedis(t)
+	router.redisClient.AddHook(failCommandHook{fail: map[string]bool{"evalsha": true, "eval": true}, err: errors.New("boom")})
+	cacheKey := sessionCacheKey("model1", "refresh-error")
+	router.storeSessionKeyLocal(cacheKey, "10.0.0.1:8000", false)
+
+	assert.False(t, router.persistSessionKeyToRedis(cacheKey, "10.0.0.1:8000", writeRefresh, ""))
+
+	addr, confirmed, ok := router.loadCachedAddr(cacheKey)
+	require.True(t, ok)
+	assert.Equal(t, "10.0.0.1:8000", addr)
+	assert.False(t, confirmed)
+}
+
+// A lost claim whose read-back finds this replica's own address means an earlier claim from this
+// replica landed after all: the entry is confirmed and the pin's TTL slides back out.
+func TestSessionAffinityLostClaimToOwnAddressConfirmsAndSlidesTTL(t *testing.T) {
+	router, mr := newTestSessionAffinityRedis(t)
+	cacheKey := sessionCacheKey("model1", "lost-claim-own-addr")
+	key := sessionAffinityRedisKey(cacheKey)
+	require.NoError(t, mr.Set(key, "10.0.0.1:8000"))
+	mr.SetTTL(key, time.Minute)
+	router.storeSessionKeyLocal(cacheKey, "10.0.0.1:8000", false)
+
+	assert.False(t, router.persistSessionKeyToRedis(cacheKey, "10.0.0.1:8000", writeClaim, ""),
+		"SET NX must report the claim as lost when the key exists")
+
+	addr, confirmed, ok := router.loadCachedAddr(cacheKey)
+	require.True(t, ok)
+	assert.Equal(t, "10.0.0.1:8000", addr)
+	assert.True(t, confirmed, "Redis holds this replica's own address, so the entry is confirmed")
+	assert.Equal(t, sessionAffinityTTL, mr.TTL(key), "the read-back must slide the TTL back out")
+}
+
+// A lost claim leaves the local entry alone when the read-back fails: the sync pass converges it.
+func TestSessionAffinityLostClaimReadErrorLeavesEntry(t *testing.T) {
+	router, mr := newTestSessionAffinityRedis(t)
+	cacheKey := sessionCacheKey("model1", "lost-claim-read-error")
+	require.NoError(t, mr.Set(sessionAffinityRedisKey(cacheKey), "10.0.0.2:8000"))
+	router.redisClient.AddHook(failCommandHook{fail: map[string]bool{"get": true}, err: errors.New("boom")})
+	router.storeSessionKeyLocal(cacheKey, "10.0.0.1:8000", false)
+
+	assert.False(t, router.persistSessionKeyToRedis(cacheKey, "10.0.0.1:8000", writeClaim, ""))
+
+	addr, confirmed, ok := router.loadCachedAddr(cacheKey)
+	require.True(t, ok)
+	assert.Equal(t, "10.0.0.1:8000", addr, "a failed read-back must not replace the local pick")
+	assert.False(t, confirmed)
+}
+
+// A lost claim adopts the winner only while the local entry is still the exact losing pick: a
+// confirmed entry, or one for another address, is newer local state and is left alone.
+func TestSessionAffinityLostClaimLeavesNewerLocalStateAlone(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		localAddr string
+		confirmed bool
+	}{
+		{name: "different address", localAddr: "10.0.0.3:8000"},
+		{name: "already confirmed", localAddr: "10.0.0.1:8000", confirmed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router, mr := newTestSessionAffinityRedis(t)
+			cacheKey := sessionCacheKey("model1", "lost-claim-newer-local")
+			require.NoError(t, mr.Set(sessionAffinityRedisKey(cacheKey), "10.0.0.2:8000"))
+			router.storeSessionKeyLocal(cacheKey, tc.localAddr, tc.confirmed)
+
+			router.reconcileLostClaim(cacheKey, "10.0.0.1:8000")
+
+			addr, confirmed, ok := router.loadCachedAddr(cacheKey)
+			require.True(t, ok)
+			assert.Equal(t, tc.localAddr, addr)
+			assert.Equal(t, tc.confirmed, confirmed)
+		})
+	}
+
+	t.Run("no local entry", func(t *testing.T) {
+		router, mr := newTestSessionAffinityRedis(t)
+		cacheKey := sessionCacheKey("model1", "lost-claim-no-local")
+		require.NoError(t, mr.Set(sessionAffinityRedisKey(cacheKey), "10.0.0.2:8000"))
+
+		router.reconcileLostClaim(cacheKey, "10.0.0.1:8000")
+
+		_, _, ok := router.loadCachedAddr(cacheKey)
+		assert.False(t, ok, "a lost claim must not create a local entry")
+	})
+}
+
+func TestSessionAffinityObserveSessionKeyAddr(t *testing.T) {
+	cacheKey := sessionCacheKey("model1", "observe")
+
+	t.Run("confirmed local entry wins without a Redis read", func(t *testing.T) {
+		router, mr := newTestSessionAffinityRedis(t)
+		require.NoError(t, mr.Set(sessionAffinityRedisKey(cacheKey), "10.0.0.2:8000"))
+		router.storeSessionKeyLocal(cacheKey, "10.0.0.1:8000", true)
+		assert.Equal(t, "10.0.0.1:8000", router.observeSessionKeyAddr(cacheKey))
+	})
+	t.Run("unconfirmed local entry reads Redis", func(t *testing.T) {
+		router, mr := newTestSessionAffinityRedis(t)
+		require.NoError(t, mr.Set(sessionAffinityRedisKey(cacheKey), "10.0.0.2:8000"))
+		router.storeSessionKeyLocal(cacheKey, "10.0.0.1:8000", false)
+		assert.Equal(t, "10.0.0.2:8000", router.observeSessionKeyAddr(cacheKey))
+	})
+	t.Run("Redis miss", func(t *testing.T) {
+		router, _ := newTestSessionAffinityRedis(t)
+		assert.Empty(t, router.observeSessionKeyAddr(cacheKey))
+	})
+	t.Run("Redis error", func(t *testing.T) {
+		router, mr := newTestSessionAffinityRedis(t)
+		require.NoError(t, mr.Set(sessionAffinityRedisKey(cacheKey), "10.0.0.2:8000"))
+		router.redisClient.AddHook(failCommandHook{fail: map[string]bool{"get": true}, err: errors.New("boom")})
+		assert.Empty(t, router.observeSessionKeyAddr(cacheKey))
+	})
+	t.Run("no Redis", func(t *testing.T) {
+		router := &sessionAffinityRouter{}
+		assert.Empty(t, router.observeSessionKeyAddr(cacheKey))
+	})
+}
+
+// reconcileStaleRefresh and markSessionKeyConfirmed only act on the exact entry the write was
+// for; anything else is newer local state that the write must not touch.
+func TestSessionAffinityConvergenceSkipsOtherLocalState(t *testing.T) {
+	router, _ := newTestSessionAffinityRedis(t)
+	cacheKey := sessionCacheKey("model1", "convergence")
+
+	router.reconcileStaleRefresh(cacheKey, "10.0.0.1:8000", "10.0.0.2:8000")
+	router.markSessionKeyConfirmed(cacheKey, "10.0.0.1:8000")
+	_, _, ok := router.loadCachedAddr(cacheKey)
+	assert.False(t, ok, "neither may create an entry")
+
+	router.storeSessionKeyLocal(cacheKey, "10.0.0.3:8000", false)
+	router.reconcileStaleRefresh(cacheKey, "10.0.0.1:8000", "10.0.0.2:8000")
+	router.markSessionKeyConfirmed(cacheKey, "10.0.0.1:8000")
+	addr, confirmed, ok := router.loadCachedAddr(cacheKey)
+	require.True(t, ok)
+	assert.Equal(t, "10.0.0.3:8000", addr)
+	assert.False(t, confirmed)
+
+	// A stale refresh does replace a confirmed entry for the refreshed address.
+	router.storeSessionKeyLocal(cacheKey, "10.0.0.1:8000", true)
+	router.reconcileStaleRefresh(cacheKey, "10.0.0.1:8000", "10.0.0.2:8000")
+	addr, confirmed, ok = router.loadCachedAddr(cacheKey)
+	require.True(t, ok)
+	assert.Equal(t, "10.0.0.2:8000", addr)
+	assert.True(t, confirmed)
+}
+
+func TestSessionAffinityStoreSessionKeyLocal(t *testing.T) {
+	cacheKey := sessionCacheKey("model1", "store")
+
+	t.Run("same address never lowers confirmed", func(t *testing.T) {
+		router, _ := newTestSessionAffinityRedis(t)
+		router.storeSessionKeyLocal(cacheKey, "10.0.0.1:8000", true)
+		router.storeSessionKeyLocal(cacheKey, "10.0.0.1:8000", false)
+		_, confirmed, _ := router.loadCachedAddr(cacheKey)
+		assert.True(t, confirmed)
+	})
+	t.Run("a foreign value is replaced", func(t *testing.T) {
+		router, _ := newTestSessionAffinityRedis(t)
+		router.sessionKeyPods.Store(cacheKey, "not-a-cache-item")
+		router.storeSessionKeyLocal(cacheKey, "10.0.0.1:8000", false)
+		addr, _, ok := router.loadCachedAddr(cacheKey)
+		require.True(t, ok)
+		assert.Equal(t, "10.0.0.1:8000", addr)
+	})
+	t.Run("loadCachedAddr forgets a foreign value", func(t *testing.T) {
+		router, _ := newTestSessionAffinityRedis(t)
+		router.sessionKeyPods.Store(cacheKey, "not-a-cache-item")
+		atomic.AddInt64(&router.sessionKeyPodsSize, 1)
+		_, _, ok := router.loadCachedAddr(cacheKey)
+		assert.False(t, ok)
+		assert.Zero(t, atomic.LoadInt64(&router.sessionKeyPodsSize))
+	})
+	t.Run("concurrent stores keep one entry and one count", func(t *testing.T) {
+		router, _ := newTestSessionAffinityRedis(t)
+		const writers = 16
+		start := make(chan struct{})
+		done := make(chan struct{}, writers)
+		for i := 0; i < writers; i++ {
+			go func(i int) {
+				<-start
+				for j := 0; j < 100; j++ {
+					router.storeSessionKeyLocal(cacheKey, fmt.Sprintf("10.0.0.%d:8000", i%4+1), j%2 == 0)
+				}
+				done <- struct{}{}
+			}(i)
+		}
+		close(start)
+		for i := 0; i < writers; i++ {
+			<-done
+		}
+		assert.EqualValues(t, 1, atomic.LoadInt64(&router.sessionKeyPodsSize))
+		_, _, ok := router.loadCachedAddr(cacheKey)
+		assert.True(t, ok)
+	})
+}
+
+// The sync pass drops entries it cannot interpret instead of sending them to Redis.
+func TestSyncSessionKeyPodsFromRedis_DropsForeignEntries(t *testing.T) {
+	router, _ := newTestSessionAffinityRedis(t)
+	router.sessionKeyPods.Store(42, sessionKeyCacheItem{addr: "10.0.0.1:8000", storedAt: time.Now()})
+	router.sessionKeyPods.Store("foreign-value", "not-a-cache-item")
+	atomic.AddInt64(&router.sessionKeyPodsSize, 1)
+
+	router.syncSessionKeyPodsFromRedis()
+
+	_, ok := router.sessionKeyPods.Load(42)
+	assert.False(t, ok, "a non-string key is dropped")
+	_, ok = router.sessionKeyPods.Load("foreign-value")
+	assert.False(t, ok, "a non-item value is dropped")
+	assert.Zero(t, atomic.LoadInt64(&router.sessionKeyPodsSize))
+}
+
+func TestSessionAffinityRouteWithoutRoutablePod(t *testing.T) {
+	router := &sessionAffinityRouter{}
+	pods := []*v1.Pod{
+		newPod("no-ip", "", true, map[string]string{"model.aibrix.ai/port": "8000"}),
+		newPod("no-port", "10.0.0.2", true, map[string]string{"model.aibrix.ai/port": "0"}),
+	}
+	ctx := types.NewRoutingContext(context.Background(), "test", "model1", "", "", "")
+	ctx.ReqHeaders = map[string]string{constants.HeaderSessionKey: "no-routable-pod"}
+
+	_, err := router.Route(ctx, newMockPodList(pods, nil))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no fallback pod")
+}
+
+// Pods without an address are skipped by every resolution step, so a session never lands on one.
+func TestSessionAffinitySkipsPodsWithoutAddress(t *testing.T) {
+	labels := map[string]string{"model.aibrix.ai/port": "8000"}
+	good := newPod("good", "10.0.0.3", true, labels)
+	pods := []*v1.Pod{
+		newPod("no-ip", "", true, labels),
+		newPod("no-port", "10.0.0.2", true, map[string]string{"model.aibrix.ai/port": "0"}),
+		good,
+	}
+	ctx := types.NewRoutingContext(context.Background(), "test", "model1", "", "", "")
+
+	assert.Same(t, good, rendezvousPod(ctx, pods, "any-key"))
+	assert.Same(t, good, fallbackPod(ctx, append([]*v1.Pod(nil), pods...)))
+	assert.Nil(t, findReadyPodByAddr(ctx, pods, "10.0.0.2:0"), "a pod with port 0 never matches")
+
+	router := &sessionAffinityRouter{}
+	ctx.ReqHeaders = map[string]string{
+		constants.HeaderSessionID: base64.StdEncoding.EncodeToString([]byte("10.0.0.2:0")),
+	}
+	addr, err := router.Route(ctx, newMockPodList(pods, nil))
+	require.NoError(t, err)
+	assert.Equal(t, "10.0.0.3:8000", addr)
+}
+
+func TestSessionAffinityScoreAllWithoutHeaders(t *testing.T) {
+	router := &sessionAffinityRouter{}
+	pods := []*v1.Pod{newPod("pod-a", "10.0.0.1", true, map[string]string{"model.aibrix.ai/port": "8000"})}
+	ctx := types.NewRoutingContext(context.Background(), "test", "model1", "", "", "")
+
+	scores, scored, err := router.ScoreAll(ctx, newMockPodList(pods, nil))
+	require.NoError(t, err)
+	assert.Equal(t, []float64{0}, scores)
+	assert.Equal(t, []bool{true}, scored)
+}
+
+func TestSessionAffinityPostRouteUpdateSkipsPodWithoutPort(t *testing.T) {
+	router := &sessionAffinityRouter{}
+	ctx := types.NewRoutingContext(context.Background(), "test", "model1", "", "", "")
+	target := newPod("no-port", "10.0.0.2", true, map[string]string{"model.aibrix.ai/port": "0"})
+
+	require.NoError(t, router.PostRouteUpdate(ctx, newMockPodList([]*v1.Pod{target}, nil), target))
+	assert.NotContains(t, ctx.RespHeaders, constants.HeaderSessionID)
+}
