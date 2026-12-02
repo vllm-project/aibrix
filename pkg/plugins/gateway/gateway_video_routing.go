@@ -34,6 +34,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -49,8 +51,10 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 
+	"github.com/vllm-project/aibrix/pkg/metrics"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/pd"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/asyncjob"
-	"github.com/vllm-project/aibrix/pkg/plugins/gateway/errresp"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/types"
 )
 
@@ -59,6 +63,31 @@ import (
 // already decided by the registry, and this only tells Envoy to honour the
 // target-pod header instead of re-routing.
 const videoJobAffinityLabel = "video-job-affinity"
+
+const (
+	// defaultVideoCompensatingDeleteTimeout bounds the synchronous best-effort
+	// DELETE sent to the creating pod when async video job registration fails.
+	defaultVideoCompensatingDeleteTimeout = 2 * time.Second
+
+	videoCompensatingDeleteResultSuccess  = "success"
+	videoCompensatingDeleteResultNotFound = "not_found"
+	videoCompensatingDeleteResultError    = "error"
+	videoCompensatingDeleteResultTimeout  = "timeout"
+	videoCompensatingDeleteResultSkipped  = "skipped"
+)
+
+// defaultVideoCompensatingDeleteClient is the shared HTTP client for
+// registration-failure compensating DELETE calls. Timeout is applied per call
+// via context.WithTimeout so overrides are not capped by a client-level limit.
+var defaultVideoCompensatingDeleteClient = &http.Client{
+	Transport: pd.NewHTTPTransport(),
+}
+
+// setVideoCreateResponseID rewrites the top-level id field of a create response.
+// Package-level indirection lets unit tests exercise the rewrite-failure path deterministically.
+var setVideoCreateResponseID = func(body []byte, publicJobID string) ([]byte, error) {
+	return sjson.SetBytes(body, "id", publicJobID)
+}
 
 // canonicalVideoPath removes only the query string. The Videos API deliberately
 // does not accept trailing-slash aliases: accepting them in response rewriting
@@ -128,6 +157,28 @@ func isVideoListRequest(requestPath, method string) bool {
 func isUnsupportedVideoTrailingSlash(requestPath string) bool {
 	path := pathWithoutQuery(requestPath)
 	return path != "/" && strings.HasPrefix(path, PathVideos+"/") && strings.HasSuffix(path, "/")
+}
+
+// isVideoFollowUpExemptFromModelRPS reports whether a request pinned through
+// pinAsyncVideoJob is one of the three follow-ups exempt from model-level RPS:
+// GET /v1/videos/{id}, GET /v1/videos/{id}/content, and DELETE /v1/videos/{id}.
+// Other methods or sub-resources (for example POST /v1/videos/{id}/remix) keep
+// model-level RPS enforcement.
+func isVideoFollowUpExemptFromModelRPS(method, requestPath string) bool {
+	path := canonicalVideoPath(requestPath)
+	videoID, ok := extractVideoIDFromPath(path)
+	if !ok {
+		return false
+	}
+	basePath := PathVideos + "/" + videoID
+	switch method {
+	case http.MethodGet:
+		return path == basePath || path == basePath+"/content"
+	case http.MethodDelete:
+		return path == basePath
+	default:
+		return false
+	}
 }
 
 func parseVideoListOptions(requestPath string) (asyncjob.AsyncJobListOptions, error) {
@@ -205,7 +256,7 @@ func videoJobResponseNeedsBuffering(method, requestPath string) bool {
 // All of those are deliberately indistinguishable: a distinct "exists but not
 // yours" answer would turn the 404 into an id oracle.
 func videoNotFoundResponse(publicJobID string) *extProcPb.ProcessingResponse {
-	return errresp.BuildErrorResponse(envoyTypePb.StatusCode_NotFound,
+	return util.BuildErrorResponse(envoyTypePb.StatusCode_NotFound,
 		fmt.Sprintf("video %s not found", publicJobID), ErrorCodeVideoNotFound, "",
 		HeaderErrorVideoNotFound, "true")
 }
@@ -215,7 +266,7 @@ func videoNotFoundResponse(publicJobID string) *extProcPb.ProcessingResponse {
 // than confirmed gone. The record is left in place: the generated video is on
 // that pod's local disk, so pinning elsewhere is not an option.
 func videoJobPodUnavailableResponse(publicJobID string) *extProcPb.ProcessingResponse {
-	return errresp.BuildErrorResponse(envoyTypePb.StatusCode_ServiceUnavailable,
+	return util.BuildErrorResponse(envoyTypePb.StatusCode_ServiceUnavailable,
 		fmt.Sprintf("video %s's pod is temporarily unavailable, please retry", publicJobID),
 		ErrorCodeVideoJobPodUnavailable, "",
 		HeaderErrorVideoJobPodUnavailable, "true")
@@ -226,7 +277,7 @@ func videoJobPodUnavailableResponse(publicJobID string) *extProcPb.ProcessingRes
 // a 404: the job most likely still exists, and telling the client otherwise
 // would make it abandon a job it is still paying for.
 func videoJobStoreUnavailableResponse(publicJobID string) *extProcPb.ProcessingResponse {
-	return errresp.BuildErrorResponse(envoyTypePb.StatusCode_ServiceUnavailable,
+	return util.BuildErrorResponse(envoyTypePb.StatusCode_ServiceUnavailable,
 		fmt.Sprintf("video %s could not be resolved right now, please retry", publicJobID),
 		ErrorCodeServiceUnavailable, "", HeaderErrorRouting, "true")
 }
@@ -242,7 +293,7 @@ func videoJobErrorResponse(publicJobID string, err error) *extProcPb.ProcessingR
 	case errors.Is(err, asyncjob.ErrAsyncJobStoreUnavailable):
 		return videoJobStoreUnavailableResponse(publicJobID)
 	default:
-		return errresp.BuildErrorResponse(envoyTypePb.StatusCode_InternalServerError,
+		return util.BuildErrorResponse(envoyTypePb.StatusCode_InternalServerError,
 			fmt.Sprintf("video %s could not be resolved", publicJobID), "", "",
 			HeaderErrorRouting, "true")
 	}
@@ -252,7 +303,7 @@ func videoJobErrorResponse(publicJobID string, err error) *extProcPb.ProcessingR
 // not be persisted. It carries no id at all: the public id was never durable and
 // the backend id must not become the client's handle on the job.
 func videoJobRegistrationFailedResponse() *extProcPb.ProcessingResponse {
-	return errresp.BuildErrorResponse(envoyTypePb.StatusCode_ServiceUnavailable,
+	return util.BuildErrorResponse(envoyTypePb.StatusCode_ServiceUnavailable,
 		"video job could not be registered, please retry",
 		ErrorCodeServiceUnavailable, "", HeaderErrorRouting, "true")
 }
@@ -261,7 +312,7 @@ func videoJobRegistrationFailedResponse() *extProcPb.ProcessingResponse {
 // job but its record could not be removed. Reporting success would leave a
 // public id that still resolves to a job the client believes is gone.
 func videoJobCleanupFailedResponse(publicJobID string) *extProcPb.ProcessingResponse {
-	return errresp.BuildErrorResponse(envoyTypePb.StatusCode_ServiceUnavailable,
+	return util.BuildErrorResponse(envoyTypePb.StatusCode_ServiceUnavailable,
 		fmt.Sprintf("video %s was deleted but its record could not be cleaned up, please retry", publicJobID),
 		ErrorCodeServiceUnavailable, "", HeaderErrorRouting, "true")
 }
@@ -294,11 +345,11 @@ func (s *Server) handleVideoListHeaders(ctx context.Context, requestID, owner st
 	page, err := s.asyncJobRegistry().List(ctx, owner, asyncjob.AsyncJobTypeVideo, options)
 	if err != nil {
 		if errors.Is(err, asyncjob.ErrAsyncJobNotFound) || errors.Is(err, asyncjob.ErrAsyncJobInvalidRecord) {
-			return errresp.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest,
+			return util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest,
 				"invalid video list cursor or parameters", "", "", HeaderErrorRequestBodyProcessing, "true")
 		}
 		klog.ErrorS(err, "failed to list async video jobs", "requestID", requestID, "owner", owner)
-		return errresp.BuildErrorResponse(envoyTypePb.StatusCode_ServiceUnavailable,
+		return util.BuildErrorResponse(envoyTypePb.StatusCode_ServiceUnavailable,
 			"video jobs could not be listed right now, please retry",
 			ErrorCodeServiceUnavailable, "", HeaderErrorRouting, "true")
 	}
@@ -328,7 +379,7 @@ func (s *Server) handleVideoListHeaders(ctx context.Context, requestID, owner st
 	})
 	if err != nil {
 		klog.ErrorS(err, "failed to marshal video job list", "requestID", requestID, "owner", owner)
-		return errresp.BuildErrorResponse(envoyTypePb.StatusCode_InternalServerError,
+		return util.BuildErrorResponse(envoyTypePb.StatusCode_InternalServerError,
 			"failed to marshal video job list", "", "", HeaderErrorResponseUnknown, "true")
 	}
 
@@ -340,7 +391,7 @@ func (s *Server) handleVideoListHeaders(ctx context.Context, requestID, owner st
 			ImmediateResponse: &extProcPb.ImmediateResponse{
 				Status: &envoyTypePb.HttpStatus{Code: envoyTypePb.StatusCode_OK},
 				Headers: &extProcPb.HeaderMutation{
-					SetHeaders: errresp.BuildEnvoyProxyHeaders(nil, "Content-Type", "application/json"),
+					SetHeaders: util.BuildEnvoyProxyHeaders(nil, "Content-Type", "application/json"),
 				},
 				Body: string(respBody),
 			},
@@ -349,10 +400,10 @@ func (s *Server) handleVideoListHeaders(ctx context.Context, requestID, owner st
 }
 
 // pinAsyncVideoJob resolves publicJobID for its owner, rewrites the path to the
-// backend id, applies RPS, and returns the header mutations that pin the request
-// to the recorded pod. On error, RPS is rolled back if it was incremented and
-// AddRequestCount is not called. Shared by the RequestHeaders and RequestBody
-// pin paths.
+// backend id, and returns the header mutations that pin the request to the
+// recorded pod. Status, /content, and DELETE follow-ups skip model-level RPS;
+// other sub-resources (e.g. POST /v1/videos/{id}/remix) still enforce it with
+// rollback. Shared by the RequestHeaders and RequestBody pin paths.
 func (s *Server) pinAsyncVideoJob(ctx context.Context, routingCtx *types.RoutingContext, requestID, requestPath, publicJobID string) (headers []*configPb.HeaderValueOption, term int64, errResp *extProcPb.ProcessingResponse) {
 	owner := asyncJobOwnerFromRoutingContext(routingCtx)
 	record, pod, err := s.asyncJobRegistry().Get(ctx, owner, publicJobID)
@@ -389,17 +440,20 @@ func (s *Server) pinAsyncVideoJob(ctx context.Context, routingCtx *types.Routing
 	routingCtx.ModelConfig = modelConfigFromCache(s.cache, record.Model)
 	applyConfigProfile(routingCtx, []*v1.Pod{pod})
 
-	if errRes := s.enforceModelRPS(ctx, record.Model, routingCtx); errRes != nil {
-		return nil, term, errRes
-	}
-	needsRollback := true
-	defer func() {
-		if needsRollback {
-			s.decrModelRPS(ctx, record.Model, routingCtx)
+	var needsRollback bool
+	if !isVideoFollowUpExemptFromModelRPS(routingCtx.ReqHeaders[methodKey], requestPath) {
+		if errRes := s.enforceModelRPS(ctx, record.Model, routingCtx); errRes != nil {
+			return nil, term, errRes
 		}
-	}()
+		needsRollback = true
+		defer func() {
+			if needsRollback {
+				s.decrModelRPS(ctx, record.Model, routingCtx)
+			}
+		}()
+	}
 
-	headers = errresp.BuildEnvoyProxyHeaders(make([]*configPb.HeaderValueOption, 0, 4),
+	headers = util.BuildEnvoyProxyHeaders(make([]*configPb.HeaderValueOption, 0, 4),
 		HeaderRoutingStrategy, videoJobAffinityLabel,
 		HeaderTargetPod, targetPodIP,
 		pathKey, rewrittenPath,
@@ -426,7 +480,7 @@ func (s *Server) handleVideoJobSubResource(ctx context.Context, routingCtx *type
 		return errResp, routingCtx.Model, false, term
 	}
 
-	headers = errresp.BuildEnvoyProxyHeaders(headers, "content-length", strconv.Itoa(len(routingCtx.ReqBody)))
+	headers = util.BuildEnvoyProxyHeaders(headers, "content-length", strconv.Itoa(len(routingCtx.ReqBody)))
 
 	resp := &extProcPb.ProcessingResponse{
 		Response: &extProcPb.ProcessingResponse_RequestBody{
@@ -547,22 +601,23 @@ func (s *Server) registerVideoJobFromCreateResponse(ctx context.Context, request
 		ExpiresAt:    expiresAt,
 	})
 	if err != nil {
-		// The job exists on the pod but is unreachable through aibrix and stays
-		// orphaned until it expires there. That is the price of never handing out
-		// the backend id: with no record, a public id would resolve to nothing,
-		// and the backend id is not a handle the gateway is willing to expose.
+		// Persistence failed after the backend accepted the create, so issue a
+		// best-effort synchronous DELETE before returning 503 rather than leaving an
+		// orphaned generation running unreachable behind the gateway.
 		klog.ErrorS(err, "failed to register async video job", "requestID", requestID, "owner", owner, "podName", pod.Name)
+		s.compensateUnregisteredVideoJob(ctx, requestID, routerCtx, pod, backendJobID)
 		return videoJobRegistrationFailedResponse(), true, true
 	}
 
-	rewritten, err := sjson.SetBytes(body, "id", record.PublicJobID)
+	rewritten, err := setVideoCreateResponseID(body, record.PublicJobID)
 	if err != nil {
 		// The record would name a job the client can never learn the id of; drop
-		// it rather than leave an unreachable entry occupying the owner's catalog.
+		// it and ask the pod to cancel the orphaned job before returning 503.
 		if delErr := s.asyncJobRegistry().Delete(ctx, owner, record.PublicJobID); delErr != nil {
 			klog.ErrorS(delErr, "failed to drop unreachable async video job record", "requestID", requestID, "publicJobID", record.PublicJobID)
 		}
 		klog.ErrorS(err, "failed to rewrite video job id in create response", "requestID", requestID, "publicJobID", record.PublicJobID)
+		s.compensateUnregisteredVideoJob(ctx, requestID, routerCtx, pod, backendJobID)
 		return videoJobRegistrationFailedResponse(), true, true
 	}
 
@@ -570,6 +625,91 @@ func (s *Server) registerVideoJobFromCreateResponse(ctx context.Context, request
 		"owner", owner, "podName", pod.Name, "podNamespace", pod.Namespace, "expiresAt", record.ExpiresAt)
 
 	return videoJobBodyResponse(rewritten), true, true
+}
+
+func emitVideoCompensatingDeleteMetric(routerCtx *types.RoutingContext, result string) {
+	metrics.EmitMetricToPrometheus(routerCtx, nil, metrics.GatewayAsyncVideoCompensatingDeleteTotal,
+		&metrics.SimpleMetricValue{Value: 1.0}, map[string]string{"result": result})
+}
+
+// compensateUnregisteredVideoJob sends a synchronous bounded-timeout best-effort
+// DELETE /v1/videos/{backend_id} to the creating pod when the gateway fails to
+// register or rewrite a backend-accepted async video job before returning 503.
+// No client headers (including Authorization) are forwarded, matching postDecodeAbort.
+func (s *Server) compensateUnregisteredVideoJob(ctx context.Context, requestID string, routerCtx *types.RoutingContext, pod *v1.Pod, backendJobID string) {
+	targetAddr := ""
+	if routerCtx != nil {
+		targetAddr = routerCtx.TargetAddress()
+	}
+	host, _, splitErr := net.SplitHostPort(targetAddr)
+	if targetAddr == "" || splitErr != nil || host == "" || backendJobID == "" {
+		klog.InfoS("skipping compensating DELETE for unregistered async video job: missing target address or job id",
+			"requestID", requestID, "targetAddr", targetAddr, "hasBackendJobID", backendJobID != "")
+		emitVideoCompensatingDeleteMetric(routerCtx, videoCompensatingDeleteResultSkipped)
+		return
+	}
+
+	client := s.videoCompensatingDeleteClient
+	if client == nil {
+		client = defaultVideoCompensatingDeleteClient
+	}
+	timeout := s.videoCompensatingDeleteTimeout
+	if timeout <= 0 {
+		timeout = defaultVideoCompensatingDeleteTimeout
+	}
+
+	baseCtx := context.Background()
+	if ctx != nil {
+		baseCtx = context.WithoutCancel(ctx)
+	}
+	deleteCtx, cancel := context.WithTimeout(baseCtx, timeout)
+	defer cancel()
+
+	podName := ""
+	if pod != nil {
+		podName = pod.Name
+	}
+	deleteURL := fmt.Sprintf("http://%s%s/%s", targetAddr, PathVideos, url.PathEscape(backendJobID))
+	req, err := http.NewRequestWithContext(deleteCtx, http.MethodDelete, deleteURL, nil)
+	if err != nil {
+		klog.ErrorS(err, "failed to create compensating DELETE request for unregistered async video job",
+			"requestID", requestID, "targetAddr", targetAddr, "podName", podName)
+		emitVideoCompensatingDeleteMetric(routerCtx, videoCompensatingDeleteResultError)
+		return
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		result := videoCompensatingDeleteResultError
+		var netErr net.Error
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(deleteCtx.Err(), context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+			result = videoCompensatingDeleteResultTimeout
+		}
+		klog.ErrorS(err, "failed to execute compensating DELETE for unregistered async video job",
+			"requestID", requestID, "targetAddr", targetAddr, "podName", podName, "result", result)
+		emitVideoCompensatingDeleteMetric(routerCtx, result)
+		return
+	}
+	defer func() {
+		// Drain a bounded prefix so persistent connections can be reused.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+
+	switch {
+	case resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices:
+		klog.InfoS("compensating DELETE succeeded for unregistered async video job",
+			"requestID", requestID, "targetAddr", targetAddr, "podName", podName, "statusCode", resp.StatusCode)
+		emitVideoCompensatingDeleteMetric(routerCtx, videoCompensatingDeleteResultSuccess)
+	case resp.StatusCode == http.StatusNotFound:
+		klog.InfoS("compensating DELETE found job already absent",
+			"requestID", requestID, "targetAddr", targetAddr, "podName", podName, "statusCode", resp.StatusCode)
+		emitVideoCompensatingDeleteMetric(routerCtx, videoCompensatingDeleteResultNotFound)
+	default:
+		klog.ErrorS(nil, "compensating DELETE rejected by backend pod",
+			"requestID", requestID, "targetAddr", targetAddr, "podName", podName, "statusCode", resp.StatusCode)
+		emitVideoCompensatingDeleteMetric(routerCtx, videoCompensatingDeleteResultError)
+	}
 }
 
 // rewriteVideoJobStatusID translates the backend id in a status body back to the

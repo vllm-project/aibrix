@@ -309,9 +309,9 @@ msgstr "``gateway-plugins`` ：KV 事件同步的主要组件"
 msgid "``kvcache-watcher``: Optional component for cache monitoring"
 msgstr "``kvcache-watcher`` ：可选的 cache 监控组件"
 
-#: ../../source/features/scaling-performance/kv-event-sync.rst:162
-msgid "**Build commands:**"
-msgstr "**构建命令：**"
+#: ../../source/features/scaling-performance/kv-event-sync.rst:180
+msgid "**Build from the repository root:**"
+msgstr "**从仓库根目录构建：**"
 
 #: ../../source/features/scaling-performance/kv-event-sync.rst:172
 msgid "**Components that do NOT require ZMQ:**"

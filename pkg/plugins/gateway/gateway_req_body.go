@@ -37,7 +37,7 @@ import (
 	routing "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/pd"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/pd/engine"
-	"github.com/vllm-project/aibrix/pkg/plugins/gateway/errresp"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 )
@@ -67,7 +67,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 
 	// Check if this is a multipart request (audio endpoints, vLLM-Omni video generation)
 	contentType := routingCtx.ReqHeaders[contentTypeKey]
-	if isMultipartFormPath(requestPath) && isMultipartRequest(contentType) {
+	if isMultipartFormPath(requestPath) && util.IsMultipartRequest(contentType) {
 		// Parse multipart form data for audio/video endpoints
 		model, stream, errRes = parseMultipartFormData(requestID, requestPath, contentType, body.RequestBody.GetBody())
 		if errRes != nil {
@@ -122,7 +122,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		}
 		if routingAlgorithm, ok = s.routerManager.Validate(strategy); !ok {
 			klog.ErrorS(nil, "incorrect routing strategy", "requestID", requestID, "routing-strategy", strategy)
-			return errresp.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, fmt.Sprintf("incorrect routing strategy %s", strategy), "", "", HeaderErrorRouting, "true"), model, stream, term
+			return util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, fmt.Sprintf("incorrect routing strategy %s", strategy), "", "", HeaderErrorRouting, "true"), model, stream, term
 		}
 		routingCtx.Algorithm = routingAlgorithm
 	}
@@ -143,7 +143,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 
 	if err := validateRoutingStrategyForPath(requestPath, routingAlgorithm, routingCtx.Engine); err != nil {
 		klog.ErrorS(err, "unsupported routing strategy for endpoint", "requestID", requestID, "requestPath", requestPath, "routingStrategy", routingAlgorithm)
-		return errresp.BuildErrorResponseWithType(envoyTypePb.StatusCode_BadRequest, err.Error(), errresp.ErrorTypeInvalidRequest, ErrorCodeUnsupportedRoutingStrategy, "", HeaderErrorRouting, "true"), model, stream, term
+		return util.BuildErrorResponseWithType(envoyTypePb.StatusCode_BadRequest, err.Error(), util.ErrorTypeInvalidRequest, ErrorCodeUnsupportedRoutingStrategy, "", HeaderErrorRouting, "true"), model, stream, term
 	}
 
 	// The tier the caller declared is mapped onto the body that is forwarded
@@ -160,7 +160,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	// xdit engine uses /generate and /generatevideo endpoints
 	// vllm/vllm-omni uses OpenAI-compatible /v1/images/generations
 	if rewritePath := getEngineBasedPathRewrite(requestPath, podsArr.All()); rewritePath != "" {
-		headers = errresp.BuildEnvoyProxyHeaders(headers, ":path", rewritePath)
+		headers = util.BuildEnvoyProxyHeaders(headers, ":path", rewritePath)
 	}
 
 	if errRes = s.enforceModelRPS(ctx, model, routingCtx); errRes != nil {
@@ -175,14 +175,14 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 
 	if routingAlgorithm == routing.RouterNotSet {
 		if err := s.validateHTTPRouteStatus(ctx, model); err != nil {
-			return errresp.BuildErrorResponse(envoyTypePb.StatusCode_ServiceUnavailable, err.Error(), ErrorCodeServiceUnavailable, "", HeaderErrorRouting, "true"), model, stream, term
+			return util.BuildErrorResponse(envoyTypePb.StatusCode_ServiceUnavailable, err.Error(), ErrorCodeServiceUnavailable, "", HeaderErrorRouting, "true"), model, stream, term
 		}
 		// The response replaces the upstream body with routingCtx.ReqBody, and
 		// routing as well as the priority mapping above may have changed its
 		// size. Envoy validates the upstream request against this header, so it
 		// always describes the body that is actually forwarded rather than the
 		// one that arrived.
-		headers = errresp.BuildEnvoyProxyHeaders(headers,
+		headers = util.BuildEnvoyProxyHeaders(headers,
 			HeaderModel, model,
 			"content-length", strconv.Itoa(len(routingCtx.ReqBody)))
 		klog.InfoS("request_start", "request_id", requestID, "request_path", requestPath, "model", model, "stream", stream)
@@ -200,7 +200,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		if errRes = s.enforceReplicaInflight(ctx, model, routingCtx); errRes != nil {
 			return errRes, model, stream, term
 		}
-		headers = errresp.BuildEnvoyProxyHeaders(headers,
+		headers = util.BuildEnvoyProxyHeaders(headers,
 			HeaderRoutingStrategy, string(routingAlgorithm),
 			HeaderTargetPod, targetPodIP,
 			"content-length", strconv.Itoa(len(routingCtx.ReqBody)),
@@ -259,9 +259,9 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 
 	// No ModeOverride is sent: the response body mode this create needs (Buffered,
 	// so the backend job id can be replaced before anything reaches the client)
-	// comes from the Videos route's EnvoyExtensionPolicy. Envoy Gateway v1.2.8
-	// never sets ext_proc's allow_mode_override, so a per-request override here
-	// would be silently ignored and would only read as if it did something.
+	// comes from the Videos route's EnvoyExtensionPolicy. AIBrix intentionally
+	// leaves ext_proc's allow_mode_override disabled, so a per-request override
+	// here would be ignored rather than enable buffering.
 	return resp, model, stream, term
 }
 
@@ -365,7 +365,7 @@ func buildRoutingErrorResponse(
 	headers ...string,
 ) *extProcPb.ProcessingResponse {
 	return withRoutingResponseHeaders(
-		errresp.BuildErrorResponse(statusCode, errBody, errorCode, param, headers...), routingCtx, requestID)
+		util.BuildErrorResponse(statusCode, errBody, errorCode, param, headers...), routingCtx, requestID)
 }
 
 // buildRoutingErrorResponseWithBody is buildRoutingErrorResponse for a body that is
@@ -378,7 +378,7 @@ func buildRoutingErrorResponseWithBody(
 	headers ...string,
 ) *extProcPb.ProcessingResponse {
 	return withRoutingResponseHeaders(
-		errresp.BuildErrorResponseWithBody(statusCode, body, errresp.BuildEnvoyProxyHeaders(nil, headers...)), routingCtx, requestID)
+		util.BuildErrorResponseWithBody(statusCode, body, util.BuildEnvoyProxyHeaders(nil, headers...)), routingCtx, requestID)
 }
 
 // withRoutingResponseHeaders adds the request id and the target-pod headers the
@@ -389,10 +389,10 @@ func buildRoutingErrorResponseWithBody(
 // earlier would reach the 429 for a pod that was refused.
 func withRoutingResponseHeaders(response *extProcPb.ProcessingResponse, routingCtx *types.RoutingContext, requestID string) *extProcPb.ProcessingResponse {
 	setHeaders := response.GetImmediateResponse().GetHeaders().GetSetHeaders()
-	setHeaders = errresp.BuildEnvoyProxyHeaders(setHeaders, HeaderRequestID, requestID)
+	setHeaders = util.BuildEnvoyProxyHeaders(setHeaders, HeaderRequestID, requestID)
 	if routingCtx != nil {
 		for key, value := range routingCtx.RespHeaders {
-			setHeaders = errresp.BuildEnvoyProxyHeaders(setHeaders, key, value)
+			setHeaders = util.BuildEnvoyProxyHeaders(setHeaders, key, value)
 		}
 	}
 	response.GetImmediateResponse().GetHeaders().SetHeaders = setHeaders
@@ -457,7 +457,7 @@ func (s *Server) validateModelAvailability(requestID, model string) (types.PodLi
 			}
 		}
 		klog.ErrorS(nil, "model doesn't exist in cache, probably wrong model name", "requestID", requestID, "model", model)
-		return nil, errresp.GenerateErrorResponse(envoyTypePb.StatusCode_BadRequest,
+		return nil, util.GenerateErrorResponse(envoyTypePb.StatusCode_BadRequest,
 			[]*configPb.HeaderValueOption{{Header: &configPb.HeaderValue{
 				Key: HeaderErrorNoModelBackends, RawValue: []byte(model)}}},
 			fmt.Sprintf("model %s does not exist", model), ErrorCodeModelNotFound, "model")
@@ -466,7 +466,7 @@ func (s *Server) validateModelAvailability(requestID, model string) (types.PodLi
 	podsArr, err := s.cache.ListPodsByModel(model)
 	if err != nil || podsArr == nil || countRoutablePodsFromList(podsArr) == 0 {
 		klog.ErrorS(err, "no ready pod available", "requestID", requestID, "model", model)
-		return nil, errresp.GenerateErrorResponse(envoyTypePb.StatusCode_ServiceUnavailable,
+		return nil, util.GenerateErrorResponse(envoyTypePb.StatusCode_ServiceUnavailable,
 			[]*configPb.HeaderValueOption{{Header: &configPb.HeaderValue{
 				Key: HeaderErrorNoModelBackends, RawValue: []byte("true")}}},
 			fmt.Sprintf("error on getting pods for model %s", model), ErrorCodeServiceUnavailable, "")
@@ -494,7 +494,7 @@ func modelClaimRetryResponse(model, state, reason string, retry, wakeRequested b
 		})
 		message += "; retry shortly"
 	}
-	return errresp.GenerateErrorResponse(envoyTypePb.StatusCode_ServiceUnavailable, headers,
+	return util.GenerateErrorResponse(envoyTypePb.StatusCode_ServiceUnavailable, headers,
 		message,
 		ErrorCodeServiceUnavailable, "model")
 }
@@ -571,4 +571,46 @@ func getRunningRequestsByPod(s *Server, podName, namespace string) float64 {
 		return 0
 	}
 	return mv.GetSimpleValue()
+}
+
+// isMultipartFormPath returns true if requestPath is an endpoint whose request
+// body is multipart/form-data rather than JSON -- audio transcription and translation,
+// image edits, and vLLM-Omni's Videos API create endpoints (PathVideos, PathVideosSync).
+func isMultipartFormPath(requestPath string) bool {
+	switch pathWithoutQuery(requestPath) {
+	case PathAudioTranscriptions, PathAudioTranslations, PathImagesEdits, PathVideos, PathVideosSync:
+		return true
+	default:
+		return false
+	}
+}
+
+// parseMultipartFormData parses a multipart/form-data request body and extracts the model field
+// and stream flag (see util.ParseMultipartFormData). The Videos API create endpoints (PathVideos,
+// PathVideosSync) ignore the "stream" field: video creation is an async job, and a stray
+// stream=true field must not route the response down the SSE branch.
+func parseMultipartFormData(requestID, requestPath, contentType string, requestBody []byte) (model string, stream bool, errRes *extProcPb.ProcessingResponse) {
+	path := pathWithoutQuery(requestPath)
+	ignoreStream := path == PathVideos || path == PathVideosSync
+	return util.ParseMultipartFormData(requestID, contentType, requestBody, ignoreStream, HeaderErrorMultipartParsing)
+}
+
+// applyPriorityTier maps the priority tier the request declares to an upstream
+// priority (see util.ApplyPriorityTier), when the deployment opted in. A
+// /v1/decisions request is never rewritten, because neither engine accepts a
+// priority there.
+func (s *Server) applyPriorityTier(routingCtx *types.RoutingContext) {
+	if !s.priorityTier {
+		return
+	}
+
+	// The /v1/decisions request models of vLLM and SGLang declare no priority
+	// and forbid unknown fields, so a tier written there fails the request with
+	// 400. /v1/systemone is different: vLLM declares a priority and schedules by
+	// it, and SGLang ignores unknown fields.
+	if pathWithoutQuery(routingCtx.ReqPath) == PathDecisions {
+		return
+	}
+
+	util.ApplyPriorityTier(routingCtx, routingCtx.ReqHeaders[HeaderPriorityTier])
 }

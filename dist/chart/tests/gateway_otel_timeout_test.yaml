@@ -1,0 +1,91 @@
+suite: Test Gateway OTLP Export Timeout
+templates:
+  - gateway-instance/gateway.yaml
+tests:
+  - it: should set the default five-second timeout on both enabled listeners
+    release:
+      name: aibrix
+      namespace: aibrix-system
+    set:
+      gateway.http.enabled: true
+      gateway.tls.enabled: true
+      gateway.tls.secretName: aibrix-gateway-tls
+      openTelemetry.enable: true
+      openTelemetry.host: collector.monitoring
+    documentSelector:
+      path: kind
+      value: EnvoyPatchPolicy
+    asserts:
+      - contains:
+          path: spec.jsonPatches
+          content:
+            type: type.googleapis.com/envoy.config.listener.v3.Listener
+            name: aibrix-system/aibrix-eg/http
+            operation: &timeoutPatch
+              op: add
+              jsonPath: '$..filters[?(@.name == "envoy.filters.network.http_connection_manager")].typed_config.tracing.provider.typed_config.grpc_service'
+              path: /initial_metadata
+              value:
+                - key: x-envoy-upstream-rq-timeout-ms
+                  value: "5000"
+      - contains:
+          path: spec.jsonPatches
+          content:
+            type: type.googleapis.com/envoy.config.listener.v3.Listener
+            name: aibrix-system/aibrix-eg/https
+            operation: *timeoutPatch
+
+  - it: should set a custom thirty-second timeout
+    release:
+      name: aibrix
+      namespace: aibrix-system
+    set:
+      gateway.http.enabled: true
+      openTelemetry.enable: true
+      openTelemetry.host: collector.monitoring
+      openTelemetry.exportTimeoutMs: 30000
+    documentSelector:
+      path: kind
+      value: EnvoyPatchPolicy
+    asserts:
+      - contains:
+          path: spec.jsonPatches
+          content:
+            type: type.googleapis.com/envoy.config.listener.v3.Listener
+            name: aibrix-system/aibrix-eg/http
+            operation:
+              op: add
+              jsonPath: '$..filters[?(@.name == "envoy.filters.network.http_connection_manager")].typed_config.tracing.provider.typed_config.grpc_service'
+              path: /initial_metadata
+              value:
+                - key: x-envoy-upstream-rq-timeout-ms
+                  value: "30000"
+
+  - it: should omit the timeout patch when the timeout is zero
+    set:
+      gateway.http.enabled: true
+      gateway.tls.enabled: false
+      openTelemetry.enable: true
+      openTelemetry.host: collector.monitoring
+      openTelemetry.exportTimeoutMs: 0
+    documentSelector:
+      path: kind
+      value: EnvoyPatchPolicy
+    asserts:
+      - lengthEqual:
+          path: spec.jsonPatches
+          count: 3
+
+  - it: should omit the timeout patch when tracing is disabled
+    set:
+      gateway.http.enabled: true
+      gateway.tls.enabled: false
+      openTelemetry.enable: false
+      openTelemetry.exportTimeoutMs: 5000
+    documentSelector:
+      path: kind
+      value: EnvoyPatchPolicy
+    asserts:
+      - lengthEqual:
+          path: spec.jsonPatches
+          count: 3

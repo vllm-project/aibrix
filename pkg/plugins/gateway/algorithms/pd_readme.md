@@ -36,7 +36,7 @@ Route(ctx, readyPodList)
      │        ├─► loadImbalanceSelectDecodePod()    (fast path)
      │        ├─► scorePrefillPods()
      │        ├─► scoreDecodePods()
-     │        └─► finalPDScore()  →  (prefillPod, decodePod)
+     │        └─► selectFinalPDPair()  →  (prefillPod, decodePod)
      │
      ├─► AddPendingDecode() + defer RemovePendingDecode()  (all paths)
      │
@@ -164,7 +164,7 @@ scorePrefillPods()              (per roleset, best pod wins)
   │  Skip pods with req_count > max(c, 1) * (mean + 1)               │
   │  (c = AIBRIX_PREFILL_LOAD_CAP_FACTOR)                            │
   │  When all pods in a roleset are filtered, that roleset has no    │
-  │  entry in the output map and finalPDScore cannot select it.      │
+  │  entry in the output map and selectFinalPDPair cannot select it. │
   │                                                                  │
   │  Policy: prefix_cache (default)                                  │
   │    score = (100 - match_pct) * 0.1  +  req_cnt / max_req_cnt    │
@@ -196,7 +196,7 @@ scoreDecodePods()  →  pd.DecodeScoreRun (per roleset best pod + MaxScore + pol
   └──────────────────────────────────────────────────────────────────┘
         │
         ▼
-finalPDScore()
+selectFinalPDPair()
   ┌──────────────────────────────────────────────────────────────────┐
   │  For each roleset with both prefill and decode scores:           │
   │    final = norm_prefill_score + norm_decode_score                │
@@ -290,7 +290,7 @@ generated_tokens = rate × Σ over outstanding charges (now − routed_at)
 rate = AvgGenerationThroughputToksPerS / running requests   (mean of the other pods if unknown)
 ```
 
-Before a prefill response arrives, `prompt_tokens` is estimated as one token per four request-body bytes for text, with chat media URL/base64 payloads removed from that byte count and a configurable surcharge added per part: `AIBRIX_TOKEN_LOAD_IMAGE_TOKENS` (default `1024`), `AIBRIX_TOKEN_LOAD_AUDIO_TOKENS` (`1024`), and `AIBRIX_TOKEN_LOAD_VIDEO_TOKENS` (`2048`). The recognized chat part types are `image_url`, `audio_url`, `input_audio`, and `video_url`; other media shapes (for example vLLM `image_embeds` / `image_pil` or Responses-style `input_image`) keep the original body-byte estimate. Set any surcharge to `0` to disable it. When the prefill response carries `usage.prompt_tokens`, the prefill executor replaces the decode charge with it (`TokenLoadTracker.CorrectDecodeCost`). `generated_tokens` estimates the output the pod's outstanding requests have produced so far (it sits in the decode KV too); `pd.TokenLoadTracker.DecodeGrowth` computes it in O(1) per pod from the count and the summed charge times of the outstanding charges. `AIBRIX_DECODE_TOKEN_LOAD_OUTPUT_GROWTH=false` scores prompt tokens only. The cold-start score does not apply to `token_load`: a pod without metrics is scored from the ledger like any other. The decode load-imbalance fast path is skipped under `token_load` (it still runs to fill the metric maps): it picks by request count, throughput or drain rate, and the pod holding one long prompt has the fewest requests. With Redis configured, the decode ledger is shared across gateway replicas (`AIBRIX_TOKEN_LOAD_SHARED_LEDGER`, default on): each replica publishes its per-pod charges, count and summed charge times under its instance ID (`cache.Store.PublishDecodeLedger`), and `scoreDecodePods` adds the other live replicas' values, read with the running-request counts (`GetPodsRunningRequestsAndDecodeLedger`). Without Redis the ledger is local to each replica. Each decode pod's `token_load` score is then multiplied by the candidates' mean KV capacity over its own (`decodeKVCapacities`, `AIBRIX_DECODE_TOKEN_LOAD_CAPACITY_AWARE`, default on), with capacities from the scraped `kv_cache_num_gpu_blocks` × `kv_cache_block_size` (vLLM `vllm:cache_config_info` labels) or `kv_cache_capacity_tokens` (SGLang); unknown capacities count as the mean.
+Before a prefill response arrives, `prompt_tokens` is estimated as one token per four request-body bytes for text, with chat media URL/base64 payloads removed from that byte count and a configurable surcharge added per part: `AIBRIX_TOKEN_LOAD_IMAGE_TOKENS` (default `1024`), `AIBRIX_TOKEN_LOAD_AUDIO_TOKENS` (`1024`), `AIBRIX_TOKEN_LOAD_VIDEO_TOKENS` (`2048`), and `AIBRIX_TOKEN_LOAD_FILE_TOKENS` (`2048`). The recognized chat part types are `image_url`, `audio_url`, `input_audio`, and `video_url`; Responses API `input_image` and `input_file` are also supported, both as direct `input` items and inside a message's `content` array. For `input_file`, the surcharge always applies (including `file_id`-only references), and any `file_data` / `file_url` payload bytes are excluded before it is added. vLLM `image_embeds` / `image_pil` keep the original body-byte estimate. Set any surcharge to `0` to disable it. When the prefill response carries `usage.prompt_tokens`, the prefill executor replaces the decode charge with it (`TokenLoadTracker.CorrectDecodeCost`). `generated_tokens` estimates the output the pod's outstanding requests have produced so far (it sits in the decode KV too); `pd.TokenLoadTracker.DecodeGrowth` computes it in O(1) per pod from the count and the summed charge times of the outstanding charges. `AIBRIX_DECODE_TOKEN_LOAD_OUTPUT_GROWTH=false` scores prompt tokens only. The cold-start score does not apply to `token_load`: a pod without metrics is scored from the ledger like any other. The decode load-imbalance fast path is skipped under `token_load` (it still runs to fill the metric maps): it picks by request count, throughput or drain rate, and the pod holding one long prompt has the fewest requests. With Redis configured, the decode ledger is shared across gateway replicas (`AIBRIX_TOKEN_LOAD_SHARED_LEDGER`, default on): each replica publishes its per-pod charges, count and summed charge times under its instance ID (`cache.Store.PublishDecodeLedger`), and `scoreDecodePods` adds the other live replicas' values, read with the running-request counts (`GetPodsRunningRequestsAndDecodeLedger`). Without Redis the ledger is local to each replica. Each decode pod's `token_load` score is then multiplied by the candidates' mean KV capacity over its own (`decodeKVCapacities`, `AIBRIX_DECODE_TOKEN_LOAD_CAPACITY_AWARE`, default on), with capacities from the scraped `kv_cache_num_gpu_blocks` × `kv_cache_block_size` (vLLM `vllm:cache_config_info` labels) or `kv_cache_capacity_tokens` (SGLang); unknown capacities count as the mean.
 
 ### Config profile overrides for PD score policies
 
@@ -725,7 +725,7 @@ Metrics: `pd_bucket_serve_band_total` and `pd_bucket_serve_prompt_tokens_total` 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `AIBRIX_PREFILL_SCORE_POLICY` | `prefix_cache` | Prefill pod scoring: `prefix_cache`, `least_request`, `conductor`, `token_load` or `hybrid_cache_load`. Any other value logs a warning and falls back to `prefix_cache`. |
-| `AIBRIX_DECODE_SCORE_POLICY` | `load_balancing` | Decode pod scoring for `finalPDScore`: `load_balancing`, `least_request`, `conductor` or `token_load`. Any other value logs a warning and falls back to `load_balancing`. |
+| `AIBRIX_DECODE_SCORE_POLICY` | `load_balancing` | Decode pod scoring for `selectFinalPDPair`: `load_balancing`, `least_request`, `conductor` or `token_load`. Any other value logs a warning and falls back to `load_balancing`. |
 | `AIBRIX_KV_CONNECTOR_TYPE` | `shfs` | KV transfer backend: `shfs` (GPU/SHFS), `nixl` (Neuron/NIXL), or `mooncake` (Mooncake) |
 | `AIBRIX_PREFILL_REQUEST_TIMEOUT` | `30` | Prefill HTTP request timeout in seconds. Exceeding it is a terminal `timeout` prefill failure. |
 | `AIBRIX_PROMPT_LENGTH_BUCKETING` | `false` | Enable prompt-length-based pod bucketing |
@@ -739,6 +739,7 @@ Metrics: `pd_bucket_serve_band_total` and `pd_bucket_serve_prompt_tokens_total` 
 | `AIBRIX_TOKEN_LOAD_IMAGE_TOKENS` | `1024` | Per-image token estimate for `token_load`, added after the image URL or inline payload is excluded from the body-byte count. `0` disables the surcharge. Environment-only. |
 | `AIBRIX_TOKEN_LOAD_AUDIO_TOKENS` | `1024` | Per-audio-part token estimate for `token_load`. `0` disables the surcharge. Environment-only. |
 | `AIBRIX_TOKEN_LOAD_VIDEO_TOKENS` | `2048` | Per-video-part token estimate for `token_load`. `0` disables the surcharge. Environment-only. |
+| `AIBRIX_TOKEN_LOAD_FILE_TOKENS` | `2048` | Per-file token estimate for Responses `input_file`, including `file_id`-only references, added after any `file_data` / `file_url` payload bytes are excluded. `0` disables the surcharge. Environment-only. |
 
 ### Prefill Load Balancing
 
@@ -828,8 +829,9 @@ SGLang uses a bootstrap mechanism for prefill/decode coordination. The port is r
 After a prefill pod is selected, its prefix hashes are enqueued asynchronously to avoid blocking the routing path:
 
 ```
-finalPDScore()
-    └─ enqueuePrefixUpdate(hashes, model, pod)
+recordPDSelection()  →  pendingPrefixCredits   (credit stored with the selection)
+    └─ Route(), once the decode pod admits the request:
+       enqueuePrefixUpdate(hashes, model, pod)
               │
               ▼  (non-blocking send; dropped if channel full)
         prefixUpdateCh  (buffered, capacity 1024)

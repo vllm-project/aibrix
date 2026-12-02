@@ -32,7 +32,7 @@ import (
 
 	"github.com/vllm-project/aibrix/pkg/constants"
 	routing "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
-	"github.com/vllm-project/aibrix/pkg/plugins/gateway/errresp"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 )
@@ -56,7 +56,7 @@ func videoCreateRematchHeaders(reqHeaders map[string]string, requestPath string,
 		strings.TrimSpace(reqHeaders[HeaderRoutingStrategy]) != "" {
 		return nil
 	}
-	return errresp.BuildEnvoyProxyHeaders(nil, HeaderRoutingStrategy, string(routing.RouterLeastRequest))
+	return util.BuildEnvoyProxyHeaders(nil, HeaderRoutingStrategy, string(routing.RouterLeastRequest))
 }
 
 func (s *Server) HandleRequestHeaders(ctx context.Context, requestID string, rootSpan trace.Span, req *extProcPb.ProcessingRequest) (*extProcPb.ProcessingResponse, utils.User, int64, *types.RoutingContext, int64) {
@@ -98,7 +98,7 @@ func (s *Server) HandleRequestHeaders(ctx context.Context, requestID string, roo
 		case HeaderTraceParent: // Preserve the trace context for requests initiated by the gateway plugin. like PD
 			reqHeaders[HeaderTraceParent] = string(n.RawValue)
 			if !rootSpan.SpanContext().HasTraceID() { // prefers rootSpan traceID over traceparent
-				requestID = GetTraceID(string(n.RawValue), requestID)
+				requestID = util.GetTraceID(string(n.RawValue), requestID)
 			}
 		default:
 			// Preserve mock fault controls for gateway-initiated prefill and encode
@@ -120,7 +120,7 @@ func (s *Server) HandleRequestHeaders(ctx context.Context, requestID string, roo
 		}
 		if !s.apiKeyAuth.IsAuthorized(authHeaderValue) {
 			klog.V(2).InfoS("rejecting request with invalid gateway API key", "requestID", requestID, "header", "Authorization")
-			return errresp.GenerateErrorResponse(
+			return util.GenerateErrorResponse(
 				envoyTypePb.StatusCode_Unauthorized,
 				nil,
 				"Incorrect API key provided",
@@ -144,7 +144,7 @@ func (s *Server) HandleRequestHeaders(ctx context.Context, requestID string, roo
 	// alias. In particular POST /v1/videos/ must not reach response rewriting
 	// after having missed multipart parsing and create pinning.
 	if isUnsupportedVideoTrailingSlash(requestPath) {
-		return errresp.BuildErrorResponse(
+		return util.BuildErrorResponse(
 			envoyTypePb.StatusCode_NotFound,
 			"video paths do not support a trailing slash",
 			"", "", HeaderErrorRequestBodyProcessing, "true"), user, rpm, routingCtx, term
@@ -167,7 +167,7 @@ func (s *Server) HandleRequestHeaders(ctx context.Context, requestID string, roo
 		if isVideoListRequest(requestPath, reqHeaders[methodKey]) {
 			options, err := parseVideoListOptions(requestPath)
 			if err != nil {
-				return errresp.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest,
+				return util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest,
 					err.Error(), "", "", HeaderErrorRequestBodyProcessing, "true"), user, rpm, routingCtx, term
 			}
 			return s.handleVideoListHeaders(ctx, requestID, asyncJobOwnerFromRoutingContext(routingCtx), options), user, rpm, routingCtx, term
@@ -267,7 +267,7 @@ func (s *Server) resolveUserForRequest(ctx context.Context, requestID, username 
 	user, err := utils.GetUser(ctx, user, s.redisClient)
 	if err != nil {
 		klog.ErrorS(err, "unable to process user info", "requestID", requestID, "username", username)
-		return utils.User{}, 0, errresp.GenerateErrorResponse(
+		return utils.User{}, 0, util.GenerateErrorResponse(
 			envoyTypePb.StatusCode_InternalServerError,
 			[]*configPb.HeaderValueOption{{Header: &configPb.HeaderValue{
 				Key: HeaderErrorUser, RawValue: []byte("true"),

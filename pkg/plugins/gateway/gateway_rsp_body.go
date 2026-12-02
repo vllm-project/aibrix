@@ -36,7 +36,7 @@ import (
 	"github.com/vllm-project/aibrix/pkg/constants"
 	"github.com/vllm-project/aibrix/pkg/metrics"
 	routing "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
-	"github.com/vllm-project/aibrix/pkg/plugins/gateway/errresp"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 )
@@ -252,7 +252,7 @@ func processStreamingResponse(requestID string, bodyBytes []byte, endOfStream bo
 				// Guarded by the bytes.Contains pre-filter, it bypasses the hot path of streaming standard text
 				// and only executes on chunks that carry usage, ensuring strict correctness.
 				if !gjson.ValidBytes(jsonBytes) {
-					return usage, final, errresp.GenerateErrorResponse(
+					return usage, final, util.GenerateErrorResponse(
 						envoyTypePb.StatusCode_InternalServerError,
 						[]*configPb.HeaderValueOption{{Header: &configPb.HeaderValue{
 							Key: HeaderErrorStreaming, RawValue: []byte("true"),
@@ -343,7 +343,7 @@ func parseSSEUsage(jsonBytes []byte, previous TokenUsage) (usage TokenUsage, ok 
 // lifecycle and keeps the context valid until its final deferred cleanup.
 func (s *Server) HandleResponseBody(ctx context.Context, routerCtx *types.RoutingContext, requestID string, req *extProcPb.ProcessingRequest, user utils.User, rpm int64, model string, stream bool, hasCompleted bool) (*extProcPb.ProcessingResponse, bool, TokenUsage) {
 	if routerCtx == nil {
-		return errresp.GenerateErrorResponse(
+		return util.GenerateErrorResponse(
 			envoyTypePb.StatusCode_InternalServerError,
 			nil,
 			"routing context is nil", "", ""), true, TokenUsage{}
@@ -417,22 +417,22 @@ func (s *Server) HandleResponseBody(ctx context.Context, routerCtx *types.Routin
 				// a client, so the counter is what shows the uncharged tokens.
 				metrics.EmitMetricToPrometheus(routerCtx, nil, metrics.GatewayTPMIncrementFailuresTotal,
 					&metrics.SimpleMetricValue{Value: 1.0}, map[string]string{"reason": reason})
-				headers = errresp.BuildEnvoyProxyHeaders(headers, HeaderErrorIncrTPM, "true")
+				headers = util.BuildEnvoyProxyHeaders(headers, HeaderErrorIncrTPM, "true")
 			} else {
-				headers = errresp.BuildEnvoyProxyHeaders(headers,
+				headers = util.BuildEnvoyProxyHeaders(headers,
 					HeaderUpdateRPM, strconv.FormatInt(rpm, 10),
 					HeaderUpdateTPM, strconv.FormatInt(tpm, 10))
 			}
 		}
 
-		headers = errresp.BuildEnvoyProxyHeaders(headers, HeaderRequestID, routerCtx.RequestID)
+		headers = util.BuildEnvoyProxyHeaders(headers, HeaderRequestID, routerCtx.RequestID)
 		// arrival is this (final) chunk's arrival time, i.e. the true request-end time.
 		// requestEndHelper derives TTFT from routerCtx.FirstTokenTime for streaming
 		// requests, so passing the final arrival here (rather than the first chunk's)
 		// keeps decode-time/KV-transfer math, which spans first-token-to-end, correct.
 		fields := s.requestEndHelper(routerCtx, arrival, usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens)
 		if routerCtx.Span != nil {
-			routerCtx.Span.SetAttributes(fieldsToAttributes(fields)...)
+			routerCtx.Span.SetAttributes(util.FieldsToAttributes(fields)...)
 		}
 		klog.InfoS("request_end", fields...)
 	} else if b.ResponseBody.EndOfStream {
@@ -580,7 +580,7 @@ func processLanguageResponse(requestID string, b *extProcPb.ProcessingRequest_Re
 	if err := sonic.Unmarshal(finalBody, &res); err != nil {
 		klog.ErrorS(err, "error to unmarshal response", "requestID", requestID, "responseBody", string(finalBody))
 		complete = true
-		processingRes = errresp.BuildErrorResponse(envoyTypePb.StatusCode_InternalServerError, err.Error(), "", "", HeaderErrorResponseUnmarshal, "true")
+		processingRes = util.BuildErrorResponse(envoyTypePb.StatusCode_InternalServerError, err.Error(), "", "", HeaderErrorResponseUnmarshal, "true")
 		return
 	}
 
@@ -592,8 +592,8 @@ func processLanguageResponse(requestID string, b *extProcPb.ProcessingRequest_Re
 		if body, code, ok := normalizeUpstreamErrorBody(finalBody, 0); ok {
 			klog.ErrorS(ErrorUnknownResponse, "unexpected response", "requestID", requestID, "responseBody", string(finalBody))
 			complete = true
-			errHeaders := errresp.BuildEnvoyProxyHeaders(nil, HeaderErrorResponseUnknown, "true")
-			processingRes = errresp.BuildErrorResponseWithBody(code, body, errHeaders)
+			errHeaders := util.BuildEnvoyProxyHeaders(nil, HeaderErrorResponseUnknown, "true")
+			processingRes = util.BuildErrorResponseWithBody(code, body, errHeaders)
 			return
 		}
 
@@ -613,7 +613,7 @@ func processLanguageResponse(requestID string, b *extProcPb.ProcessingRequest_Re
 		}
 
 		complete = true
-		processingRes = errresp.BuildErrorResponse(code, msg, "", "", HeaderErrorResponseUnknown, "true")
+		processingRes = util.BuildErrorResponse(code, msg, "", "", HeaderErrorResponseUnknown, "true")
 		return
 	}
 

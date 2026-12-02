@@ -49,6 +49,7 @@ import (
 	routing "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/drain"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/statesync"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/utils"
 	"github.com/vllm-project/aibrix/pkg/utils/prefixcacheindexer"
 	"google.golang.org/grpc/health"
@@ -400,7 +401,7 @@ func runGateway() {
 
 	// One panicking request must not take the process down with the requests in
 	// flight on it, so recover in the stream interceptor and fail only that stream.
-	opts = append(opts, grpc.StreamInterceptor(gateway.StreamPanicRecoveryInterceptor()))
+	opts = append(opts, grpc.StreamInterceptor(util.StreamPanicRecoveryInterceptor()))
 
 	s := grpc.NewServer(opts...)
 

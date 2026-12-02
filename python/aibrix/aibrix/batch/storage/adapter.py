@@ -504,6 +504,7 @@ class BatchStorageAdapter:
                 stage_start = time.perf_counter()
                 keys, continuation_token = await list_metastore_keys(
                     prefix,
+                    delimiter="/",
                     limit=METASTORE_LIST_PAGE_SIZE,
                     continuation_token=continuation_token,
                 )
