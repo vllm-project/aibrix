@@ -35,6 +35,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/metrics"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/internal/routingtest"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/least"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/prefixcache"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/routeutil"
@@ -48,6 +49,29 @@ import (
 )
 
 const testModelName = "test-model"
+
+// The fixtures live in internal/routingtest so the tests of the least and prefixcache packages
+// can use them too. These aliases keep the test bodies in this package unchanged.
+type po2FakeCache = routingtest.FakeCache
+
+const (
+	po2TestModel = routingtest.TestModel
+	po2Namespace = routingtest.Namespace
+)
+
+var (
+	newPod         = routingtest.NewPod
+	newMockPodList = routingtest.NewMockPodList
+	po2TestPods    = routingtest.TestPods
+	po2PodKey      = routingtest.PodKey
+	newPo2PodList  = routingtest.NewPodListWithPorts
+)
+
+var (
+	sameNamedPod         = routingtest.SameNamedPod
+	defaultNamespaceKeys = routingtest.DefaultNamespaceKeys
+	getReadyPods         = routingtest.ReadyPods
+)
 
 func TestParseMultiRouterConfig(t *testing.T) {
 	tests := []struct {

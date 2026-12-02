@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"os"
 	"testing"
 	"time"
 
@@ -32,6 +33,19 @@ import (
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+func TestMain(m *testing.M) {
+	// Test caches stamp every Ready pod routable at the moment it is added, which would put every
+	// load-balance test inside the capacity warm-up and replace its capacities with 1.0. The
+	// tests that cover the warm-up turn it back on (see withCapacityWarmup), and
+	// TestLoadLoadBalanceCapacityWarmup pins the production default.
+	loadBalanceCapacityWarmup = 0
+	// The load-balance tests state their expected scores as load / capacity. The production
+	// score divides by capacity^2; TestLoadBalanceCapacityExponent covers that and pins the
+	// default.
+	loadBalanceCapacityExponent = 1
+	os.Exit(m.Run())
+}
 
 func makeLBPod(name, ip string) *v1.Pod {
 	return &v1.Pod{
