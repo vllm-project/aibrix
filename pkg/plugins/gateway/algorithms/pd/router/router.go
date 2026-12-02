@@ -689,12 +689,21 @@ func (r *pdRouter) Route(ctx *types.RoutingContext, readyPodList types.PodList) 
 	if err := ctx.AdmitTarget(decodePod); err != nil {
 		r.prefillRequestTracker.RemovePrefillRequest(ctx.TrackerKey())
 		r.releaseTokenLoad(ctx.TrackerKey())
+		if hasCredit && klog.V(4).Enabled() {
+			job := credit.(prefixUpdateJob)
+			klog.V(4).InfoS("pd_prefix_credit_skipped", "request_id", ctx.RequestID, "reason", "decode_rejected",
+				"prefill_pod", job.pod, "decode_pod", job.decodePod, "hashes", len(job.prefixHashes))
+		}
 		return "", fmt.Errorf("decode pod %s rejected request %s: %w", decodePod.Name, ctx.RequestID, err)
 	}
 	// Credit the prefill pod only now that the request was admitted, but still before its
 	// prefill is sent, so requests with the same prefix that arrive during it follow it.
 	if hasCredit {
 		job := credit.(prefixUpdateJob)
+		// decode_pod is empty when AIBRIX_DECODE_PREFIX_AFFINITY is off: only the
+		// prefill table is credited then.
+		klog.V(4).InfoS("pd_prefix_credit", "request_id", ctx.RequestID, "prefill_pod", job.pod,
+			"decode_pod", job.decodePod, "decode_credit", job.decodePod != "", "hashes", len(job.prefixHashes))
 		r.enqueuePrefixUpdate(job)
 	}
 
