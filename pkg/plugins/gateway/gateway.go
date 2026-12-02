@@ -1470,6 +1470,8 @@ func (g *ModelListGate) SetServer(server *Server) {
 
 // StartHTTPServer opens the model-list and metrics listener before discovery.
 func (g *ModelListGate) StartHTTPServer(addr string) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	if g.httpServer != nil {
 		return nil
 	}
@@ -1508,12 +1510,19 @@ func writeModelListUnavailable(w http.ResponseWriter) {
 
 // Shutdown stops the early listener after gateway shutdown.
 func (g *ModelListGate) Shutdown() {
-	if g == nil || g.httpServer == nil {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	server := g.httpServer
+	g.httpServer = nil
+	g.mu.Unlock()
+	if server == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := g.httpServer.Shutdown(ctx); err != nil {
+	if err := server.Shutdown(ctx); err != nil {
 		klog.ErrorS(err, "Error stopping model-list HTTP server")
 	}
 }
