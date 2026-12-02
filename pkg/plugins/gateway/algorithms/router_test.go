@@ -2345,3 +2345,192 @@ func TestAutoBlendPackageWeightsReadZeroFromEnv(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	assert.NoError(t, err, "child test failed:\n%s", out)
 }
+
+// erroringScorer is a PodScorer whose ScoreAll always fails.
+type erroringScorer struct{ fakeScoreableRouter }
+
+func (e *erroringScorer) ScoreAll(*types.RoutingContext, types.PodList) ([]float64, []bool, error) {
+	return nil, nil, fmt.Errorf("scorer unavailable")
+}
+
+// A strategy whose ScoreAll fails must drop out of the blend for that request, not fail the
+// request: the remaining strategies decide, however heavily the failed one is weighted.
+func TestScoreAndRankIgnoresFailingStrategy(t *testing.T) {
+	podA := newPod("pod-a", "10.0.0.1", true, nil)
+	podB := newPod("pod-b", "10.0.0.2", true, nil)
+	m := &multiStrategyRouter{
+		config: &MultiRouterConfig{Items: []RouterItem{{Name: "good", Coefficient: 1}, {Name: "bad", Coefficient: 5}}},
+		scorers: map[string]types.PodScorer{
+			"good": &fakeScorer{scores: map[*v1.Pod]float64{podA: 1, podB: 0}, polarity: types.PolarityMost},
+			"bad":  &erroringScorer{},
+		},
+	}
+	ctx := types.NewRoutingContext(context.Background(), "good:1,bad:5", testModelName, "", "req-failing-strategy", "")
+
+	winner, scores, err := m.scoreAndRank(ctx, wrapper{pods: []*v1.Pod{podA, podB}})
+	require.NoError(t, err)
+	assert.Same(t, podA, winner)
+	assert.InDelta(t, 1.0/6.0, scores[podA], 1e-9, "only the working strategy's share of the weight counts")
+	assert.Zero(t, scores[podB])
+}
+
+func TestMultiStrategyRouterRejectsZeroTotalWeight(t *testing.T) {
+	podA := newPod("pod-a", "10.0.0.1", true, nil)
+	podB := newPod("pod-b", "10.0.0.2", true, nil)
+	m := &multiStrategyRouter{
+		config:  &MultiRouterConfig{Items: []RouterItem{{Name: "s", Coefficient: 0}}},
+		scorers: map[string]types.PodScorer{"s": &fakeScorer{polarity: types.PolarityMost}},
+	}
+	ctx := types.NewRoutingContext(context.Background(), "s:0", testModelName, "", "req-zero-weight", "")
+
+	_, _, err := m.scoreAndRank(ctx, wrapper{pods: []*v1.Pod{podA, podB}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "total weight")
+
+	_, err = m.Route(ctx, wrapper{pods: []*v1.Pod{podA, podB}})
+	require.Error(t, err, "Route must surface the ranking error instead of picking a pod")
+
+	_, err = m.Route(ctx, wrapper{})
+	require.EqualError(t, err, "empty pod list")
+}
+
+func TestNewMultiStrategyRouterRejectsUnregisteredStrategy(t *testing.T) {
+	rm := NewRouterManager()
+	cfg := &MultiRouterConfig{Items: []RouterItem{{Name: "not-registered", Coefficient: 1}}}
+	ctx := types.NewRoutingContext(context.Background(), "not-registered", testModelName, "", "req-unregistered", "")
+
+	_, err := newMultiStrategyRouter(cfg, rm, ctx)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not registered")
+}
+
+// tryAutoBlend must route the primary alone, and remember that only once, when the blended
+// configuration cannot be built.
+func TestTryAutoBlendSkipsUnusableBlends(t *testing.T) {
+	ctx := types.NewRoutingContext(context.Background(), "primary", testModelName, "", "req-blend", "")
+	primaryCfg := &MultiRouterConfig{Items: []RouterItem{{Name: "primary", Coefficient: 1}}}
+
+	t.Run("blend collapses to one strategy", func(t *testing.T) {
+		rm := NewRouterManager()
+		router, ok := rm.tryAutoBlend(ctx, "primary", primaryCfg, "primary")
+		assert.False(t, ok)
+		assert.Nil(t, router)
+		assert.Contains(t, rm.unblendableLogged, "primary")
+	})
+	t.Run("blend does not parse", func(t *testing.T) {
+		rm := NewRouterManager()
+		_, ok := rm.tryAutoBlend(ctx, "primary", primaryCfg, "primary:abc,load-balance")
+		assert.False(t, ok)
+		assert.Contains(t, rm.unblendableLogged, "primary")
+	})
+	t.Run("blend strategy not registered", func(t *testing.T) {
+		rm := NewRouterManager()
+		rm.RegisterProvider("primary", func(*types.RoutingContext) (types.Router, error) {
+			return &fakeScoreableRouter{fakeScorer: fakeScorer{polarity: types.PolarityMost}}, nil
+		})
+		_, ok := rm.tryAutoBlend(ctx, "primary", primaryCfg, "primary,load-balance")
+		assert.False(t, ok)
+		assert.Contains(t, rm.unblendableLogged, "primary")
+	})
+	t.Run("primary provider is nil", func(t *testing.T) {
+		rm := NewRouterManager()
+		rm.RegisterProvider("primary", nil)
+		registerBlendScorers(rm)
+		_, ok := rm.tryAutoBlend(ctx, "primary", primaryCfg, "primary,load-balance")
+		assert.False(t, ok)
+		assert.Contains(t, rm.unblendableLogged, "primary", "a nil provider is a permanent skip")
+	})
+}
+
+func TestLookupRejectsUnknownOrUninitializedStrategy(t *testing.T) {
+	rm := NewRouterManager()
+	_, err := rm.Lookup("never-registered")
+	require.Error(t, err)
+
+	rm.RegisterProvider("failed-init", nil)
+	_, err = rm.Lookup("failed-init")
+	require.Error(t, err, "a strategy whose construction failed must not be looked up")
+}
+
+// fakeFallbackRouter records the fallback a manager hands it.
+type fakeFallbackRouter struct {
+	fakeScoreableRouter
+	fallback types.RoutingAlgorithm
+	provider types.RouterProviderFunc
+}
+
+func (f *fakeFallbackRouter) SetFallback(fallback types.RoutingAlgorithm, provider types.RouterProviderFunc) {
+	f.fallback, f.provider = fallback, provider
+}
+
+func TestRouterManagerSetFallbackErrors(t *testing.T) {
+	t.Run("router does not support fallback", func(t *testing.T) {
+		rm := NewRouterManager()
+		rm.routerDoneInit()
+		assert.ErrorIs(t, rm.SetFallback(&fakeScoreableRouter{}, RouterLeastRequest), ErrFallbackNotSupported)
+	})
+	t.Run("fallback not registered", func(t *testing.T) {
+		rm := NewRouterManager()
+		rm.routerDoneInit()
+		r := &fakeFallbackRouter{}
+		assert.ErrorIs(t, rm.SetFallback(r, RouterLeastRequest), ErrFallbackNotRegistered)
+		assert.Empty(t, r.fallback)
+	})
+	t.Run("initialization never finished", func(t *testing.T) {
+		rm := NewRouterManager()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
+		t.Cleanup(cancel)
+		rm.routerInited = ctx
+		<-ctx.Done()
+		err := rm.SetFallback(&fakeFallbackRouter{}, RouterLeastRequest)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "did not initialized")
+	})
+	t.Run("registered fallback is wired", func(t *testing.T) {
+		rm := NewRouterManager()
+		rm.RegisterProvider(RouterLeastRequest, func(*types.RoutingContext) (types.Router, error) {
+			return &fakeScoreableRouter{}, nil
+		})
+		rm.routerDoneInit()
+		r := &fakeFallbackRouter{}
+		require.NoError(t, rm.SetFallback(r, RouterLeastRequest))
+		assert.Equal(t, RouterLeastRequest, r.fallback)
+		assert.NotNil(t, r.provider)
+	})
+}
+
+// Concurrent first requests for the same multi-strategy string must all share one router, so
+// per-router state (a strategy's own bookkeeping) is not split across copies.
+func TestGetOrCreateMultiStrategyRouterIsSharedUnderConcurrency(t *testing.T) {
+	rm := NewRouterManager()
+	for _, name := range []types.RoutingAlgorithm{"conc-s1", "conc-s2"} {
+		rm.RegisterProvider(name, func(*types.RoutingContext) (types.Router, error) {
+			return &fakeScoreableRouter{fakeScorer: fakeScorer{polarity: types.PolarityMost}}, nil
+		})
+	}
+	const algStr = "conc-s1,conc-s2"
+	cfg, err := ParseMultiRouterConfig(algStr)
+	require.NoError(t, err)
+
+	const callers = 16
+	routers := make([]*multiStrategyRouter, callers)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			ctx := types.NewRoutingContext(context.Background(), algStr, testModelName, "", fmt.Sprintf("req-conc-%d", i), "")
+			r, err := rm.getOrCreateMultiStrategyRouter(algStr, cfg, ctx)
+			assert.NoError(t, err)
+			routers[i] = r
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i := 1; i < callers; i++ {
+		assert.Same(t, routers[0], routers[i])
+	}
+}

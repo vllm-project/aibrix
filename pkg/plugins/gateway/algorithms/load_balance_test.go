@@ -870,3 +870,32 @@ func TestLoadBalanceCapacityExponent_EqualCapacitiesScoreByLoad(t *testing.T) {
 		assert.InDelta(t, running/(46*46), scores[i], 1e-12, pod.Name)
 	}
 }
+
+// klog's JSON formatter cannot encode +Inf or NaN, so the logged score must be a string then.
+func TestFormatLoadBalanceScore(t *testing.T) {
+	assert.Equal(t, "+Inf", formatLoadBalanceScore(math.Inf(1)))
+	assert.Equal(t, "-Inf", formatLoadBalanceScore(math.Inf(-1)))
+	assert.Equal(t, "NaN", formatLoadBalanceScore(math.NaN()))
+	assert.Equal(t, 1.5, formatLoadBalanceScore(1.5))
+}
+
+// With the total-rate signal, a pod that reports no rate, or a zero rate, has no capacity
+// estimate: capacities then treats it as unmeasured rather than dividing by zero.
+func TestLoadBalanceCapacityEstimate_TotalSignalWithoutRate(t *testing.T) {
+	withCapacitySignal(t, capacitySignalTotal)
+	pods := []*v1.Pod{makeLBPod("no-rate", "1.1.1.1"), makeLBPod("zero-rate", "2.2.2.2"), makeLBPod("rated", "3.3.3.3")}
+	c := cache.NewWithPodsMetricsForTest(pods, "m1", map[string]map[string]metrics.MetricValue{
+		"zero-rate": {metrics.RealtimeOutputTokenRateEWMA: &metrics.SimpleMetricValue{Value: 0}},
+		"rated":     {metrics.RealtimeOutputTokenRateEWMA: &metrics.SimpleMetricValue{Value: 120}},
+	})
+	r := &loadBalanceRouter{cache: c}
+	now := time.Now()
+
+	_, ok := r.capacityEstimate(pods[0], now)
+	assert.False(t, ok, "a pod without a rate has no estimate")
+	_, ok = r.capacityEstimate(pods[1], now)
+	assert.False(t, ok, "a zero rate is not an estimate")
+	rate, ok := r.capacityEstimate(pods[2], now)
+	assert.True(t, ok)
+	assert.Equal(t, 120.0, rate)
+}

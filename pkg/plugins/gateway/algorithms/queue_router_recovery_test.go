@@ -25,8 +25,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/metrics"
 	"github.com/vllm-project/aibrix/pkg/types"
+	v1 "k8s.io/api/core/v1"
 )
 
 // errTestRouteRejected is what panicRecoveryRouter fails a request with.
@@ -397,3 +399,112 @@ func TestServeRoutesRequestsWithoutPanic(t *testing.T) {
 	assert.True(t, request.HasError(), "the router rejected the request")
 	assert.Empty(t, capture.countersFor(metrics.GatewayRequestPanicTotal))
 }
+
+// failingQueue is a RouterQueue whose Enqueue or Peek fail with a set error.
+type failingQueue struct {
+	panicRecoveryQueue
+	enqueueErr error
+	peekErr    error
+}
+
+func (q *failingQueue) Enqueue(entry *types.QueueEntry, now time.Time) error {
+	if q.enqueueErr != nil {
+		return q.enqueueErr
+	}
+	return q.panicRecoveryQueue.Enqueue(entry, now)
+}
+
+func (q *failingQueue) Peek(now time.Time, pods types.PodList) (*types.QueueEntry, error) {
+	if q.peekErr != nil {
+		return nil, q.peekErr
+	}
+	return q.panicRecoveryQueue.Peek(now, pods)
+}
+
+// A Peek that fails (other than on an empty queue) stops the drain without routing anything.
+func TestRouteNextStopsOnPeekError(t *testing.T) {
+	testQueue := &failingQueue{peekErr: errors.New("peek failed")}
+	require.NoError(t, testQueue.panicRecoveryQueue.Enqueue(newRecoveryTestEntry("req-1"), time.Now()))
+	backend := &panicRecoveryRouter{}
+	router := newRecoveryTestRouter(testQueue, backend)
+
+	assert.False(t, router.routeNext(nil))
+	assert.Empty(t, backend.routedRequests())
+	assert.Equal(t, 1, router.Len())
+}
+
+// A Dequeue that fails, or hands back a different entry than the one just routed, leaves the
+// candidate queued and reports no departure: reporting one would count it twice once the
+// candidate is dequeued for real.
+func TestRouteNextDoesNotReportDepartureWithoutVerifiedDequeue(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		queue *panicRecoveryQueue
+	}{
+		{name: "dequeue error", queue: &panicRecoveryQueue{dequeueErrors: true}},
+		{name: "dequeue mismatch", queue: &panicRecoveryQueue{dequeueMismatch: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			capture := startMetricCapture()
+			defer capture.restore()
+
+			entry := newRecoveryTestEntry("req-1")
+			require.NoError(t, tc.queue.Enqueue(entry, time.Now()))
+			backend := &panicRecoveryRouter{}
+			router := newRecoveryTestRouter(tc.queue, backend)
+
+			assert.True(t, router.routeNext(nil), "the drain loop may continue after a non-panicking dequeue failure")
+			assert.Equal(t, []string{"req-1"}, backend.routedRequests())
+			assert.Equal(t, 1, tc.queue.Len(), "the candidate stays queued")
+			assert.ErrorIs(t, entry.GetError(), errTestRouteRejected)
+			assert.Empty(t, capture.countersFor(metrics.GatewayQueueOutcomeTotal))
+		})
+	}
+}
+
+func TestQueueRouterRouteRejectsBeforeEnqueueing(t *testing.T) {
+	t.Run("no pods", func(t *testing.T) {
+		router := newRecoveryTestRouter(&panicRecoveryQueue{}, &panicRecoveryRouter{})
+		ctx := RouterSLO.NewContext(context.Background(), "test-model", "hello", "req-no-pods", "")
+		_, err := router.Route(ctx, newMockPodList(nil, nil))
+		require.Error(t, err)
+		assert.Zero(t, router.Len())
+	})
+	t.Run("nil context only triggers a drain", func(t *testing.T) {
+		router := newRecoveryTestRouter(&panicRecoveryQueue{}, &panicRecoveryRouter{})
+		pods := newMockPodList([]*v1.Pod{newQueueTestPod()}, nil)
+		addr, err := router.Route(nil, pods)
+		require.NoError(t, err)
+		assert.Empty(t, addr)
+		select {
+		case got := <-router.chRouteTrigger:
+			assert.Equal(t, pods, got)
+		default:
+			t.Fatal("a nil-context Route must trigger the serve loop")
+		}
+	})
+}
+
+func TestQueueRouterRouteReturnsEnqueueError(t *testing.T) {
+	enqueueErr := errors.New("queue full")
+	router := newRecoveryTestRouter(&failingQueue{enqueueErr: enqueueErr}, &panicRecoveryRouter{})
+	router.cache = &requestCountCache{}
+	ctx := RouterSLO.NewContext(context.Background(), "test-model", "hello", "req-full", "")
+
+	_, err := router.Route(ctx, newMockPodList([]*v1.Pod{newQueueTestPod()}, nil))
+	assert.ErrorIs(t, err, enqueueErr)
+	assert.Zero(t, router.Len())
+	select {
+	case <-router.chRouteTrigger:
+		t.Fatal("a rejected request must not trigger the serve loop")
+	default:
+	}
+}
+
+// requestCountCache accepts AddRequestCount and nothing else: any other cache call panics
+// through the nil embedded interface.
+type requestCountCache struct {
+	cache.Cache
+}
+
+func (c *requestCountCache) AddRequestCount(*types.RoutingContext, string, string) int64 { return 0 }
