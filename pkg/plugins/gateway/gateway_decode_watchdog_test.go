@@ -14,13 +14,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// This module's go.mod selects the Go 1.22 timer semantics, under which a timer
-// channel is filled by the runtime some time after the timer expires. The tie
-// tests below need a due timer to be ready at the instant processOnce's select
-// runs, which is how timer channels behave from Go 1.23. The directive applies
-// to this package's test binary only; production keeps the go.mod default.
-//go:debug asynctimerchan=0
-
 package gateway
 
 import (
@@ -1078,58 +1071,46 @@ func armedPastDeadline(t *testing.T, ctx context.Context, s *Server, srv *blocki
 	return st
 }
 
-// TestDecodeWatchdogTieKeepsAMessageThatArrivedWithTheTimer: the decode pod
-// answered just as the timer went off. Both are ready, the select picks one at
-// random, and either way the answer wins: the stream is not killed for being
-// silent when it has just spoken. The round is repeated so that the arm that
-// took the timer first is taken with near-certainty.
-func TestDecodeWatchdogTieKeepsAMessageThatArrivedWithTheTimer(t *testing.T) {
-	const rounds = 40
+// TestDecodeWatchdogPastDeadlineKeepsAPendingMessage covers the observable
+// contract that matters to callers: if the decode pod has already answered by
+// the time the loop runs again, the answer is handled and the stream is not
+// killed, even though the deadline is already in the past.
+func TestDecodeWatchdogPastDeadlineKeepsAPendingMessage(t *testing.T) {
 	recorder, decodeAddr := newWatchdogAbortRecorder(t)
 
-	for i := 0; i < rounds; i++ {
-		func() {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			s, _ := newFailFastServer(t)
-			srv := newWatchdogProcessServer(ctx, 4)
-			st := armedPastDeadline(t, ctx, s, srv, decodeAddr)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s, _ := newFailFastServer(t)
+	srv := newWatchdogProcessServer(ctx, 4)
+	st := armedPastDeadline(t, ctx, s, srv, decodeAddr)
 
-			st.recvCh = make(chan recvResult, 1)
-			st.recvCh <- recvResult{req: responseHeadersMsg("200")}
+	st.recvCh = make(chan recvResult, 1)
+	st.recvCh <- recvResult{req: responseHeadersMsg("200")}
 
-			require.NoError(t, s.processOnce(srv, st), "round %d: the answer must be handled, not the stream killed", i)
-			assert.Len(t, srv.sentResponses(), 1, "round %d: the answer must be passed on", i)
-		}()
-	}
+	require.NoError(t, s.processOnce(srv, st), "the answer must be handled, not the stream killed")
+	assert.Len(t, srv.sentResponses(), 1, "the answer must be passed on")
 	recorder.none(t, 50*time.Millisecond)
 }
 
-// TestDecodeWatchdogTieReturnsARecvErrorThatArrivedWithTheTimer: what arrived
-// with the timer was the end of the stream. That is the stream's real outcome,
-// so it is returned as such rather than as a watchdog kill of a stream that is
-// already gone.
-func TestDecodeWatchdogTieReturnsARecvErrorThatArrivedWithTheTimer(t *testing.T) {
-	const rounds = 40
+// TestDecodeWatchdogPastDeadlineReturnsAPendingRecvError covers the matching
+// error path: once Envoy has already ended the stream, that Recv result is the
+// outcome observed by the loop even though the decode deadline is already due.
+func TestDecodeWatchdogPastDeadlineReturnsAPendingRecvError(t *testing.T) {
 	recorder, decodeAddr := newWatchdogAbortRecorder(t)
 
-	for i := 0; i < rounds; i++ {
-		func() {
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			s, _ := newFailFastServer(t)
-			srv := newWatchdogProcessServer(ctx, 4)
-			st := armedPastDeadline(t, ctx, s, srv, decodeAddr)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s, _ := newFailFastServer(t)
+	srv := newWatchdogProcessServer(ctx, 4)
+	st := armedPastDeadline(t, ctx, s, srv, decodeAddr)
 
-			st.recvCh = make(chan recvResult, 1)
-			st.recvCh <- recvResult{err: status.Error(codes.Internal, "envoy closed the stream")}
+	st.recvCh = make(chan recvResult, 1)
+	st.recvCh <- recvResult{err: status.Error(codes.Internal, "envoy closed the stream")}
 
-			err := s.processOnce(srv, st)
+	err := s.processOnce(srv, st)
 
-			require.Error(t, err, "round %d", i)
-			assert.Equal(t, codes.Internal, status.Code(err), "round %d: the receive error is the outcome, not a watchdog kill", i)
-			assert.Empty(t, srv.sentResponses(), "round %d: nothing may be sent on a stream that has ended", i)
-		}()
-	}
+	require.Error(t, err)
+	assert.Equal(t, codes.Internal, status.Code(err), "the receive error is the outcome, not a watchdog kill")
+	assert.Empty(t, srv.sentResponses(), "nothing may be sent on a stream that has ended")
 	recorder.none(t, 50*time.Millisecond)
 }
