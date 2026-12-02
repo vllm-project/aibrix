@@ -19,9 +19,18 @@ rules:
     name:
       matches: '^gen_ai_server_request_queued$'
       as: gen_ai_server_request_queued
-    # Check raw sample age before grouping. The sample ServiceMonitor scrapes every 5s.
+    # SGLang can expose both a total (priority="") and per-priority counts.
+    # A fresh total suppresses its breakdown. The ServiceMonitor scrapes every 5s.
     metricsQuery: >-
       sum by (<<.GroupBy>>) (
-        <<.Series>>{<<.LabelMatchers>>,serving_role="unified"}
+        (
+          <<.Series>>{<<.LabelMatchers>>,serving_role="unified",priority=""}
+          or (
+            <<.Series>>{<<.LabelMatchers>>,serving_role="unified",priority!=""}
+            unless ignoring (priority) (
+              time() - timestamp(<<.Series>>{<<.LabelMatchers>>,serving_role="unified",serving_engine="sglang",priority=""}) < 20
+            )
+          )
+        )
         and (time() - timestamp(<<.Series>>{<<.LabelMatchers>>,serving_role="unified"}) < 20)
       )
