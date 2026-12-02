@@ -940,7 +940,7 @@ func TestScoreDecodePods(t *testing.T) {
 			check: func(t *testing.T, run pd.DecodeScoreRun) {
 				assert.Equal(t, float64(3), run.PerRoleset["rs1"].Score)
 				assert.Equal(t, "pod-a", run.PerRoleset["rs1"].Pod.Name)
-				// MaxScore is the max over all per-pod scores in this pass (for finalPDScore normalization), not the winning roleset score.
+				// MaxScore is the max over all per-pod scores in this pass (for selectFinalPDPair normalization), not the winning roleset score.
 				assert.Equal(t, float64(7), run.MaxScore)
 				assert.Nil(t, run.Err)
 			},

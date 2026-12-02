@@ -110,7 +110,7 @@ type RolesetDecodePick struct {
 //   - Err non-nil: the pass failed in a way the router should surface to the caller.
 //   - FallbackUsed true: at least one pod's primary-policy score was invalid (NaN)
 //     and was replaced by load_balancing for that pod.
-//   - MaxScore is the largest raw score produced in the pass, used by finalPDScore
+//   - MaxScore is the largest raw score produced in the pass, used by selectFinalPDPair
 //     to normalise decode scores before combining them with prefill scores.
 type DecodeScoreRun struct {
 	PerRoleset   map[string]RolesetDecodePick
