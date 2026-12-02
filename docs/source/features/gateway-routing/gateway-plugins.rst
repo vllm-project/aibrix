@@ -979,7 +979,7 @@ Two independent size limits apply to requests flowing through the gateway. Both 
 Gateway Plugin gRPC Buffer (``AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES``)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Envoy communicates with the AIBrix gateway plugin over an external-processing (ext_proc) gRPC connection. This env var controls the maximum size of a single gRPC message on that connection. Requests or responses larger than this value are rejected before they reach routing logic.
+Envoy communicates with the AIBrix gateway plugin over an external-processing (ext_proc) gRPC connection. This env var is the largest request or response body the plugin accepts on that connection. The plugin's gRPC receive limit is this value plus a fixed 64 KiB margin for the ext_proc message framing, so a body of exactly this size is accepted. Larger bodies are rejected before they reach routing logic.
 
 Configure it under ``gatewayPlugin.container.envs`` in ``values.yaml``:
 
@@ -1007,7 +1007,7 @@ Configure it under ``gateway.clientTrafficPolicy`` in ``values.yaml``:
 Keeping the two values in sync
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Because Envoy drops the connection before the gateway plugin sees it when ``bufferLimit`` is the binding limit, both values should always be set to the same size. When you need to support larger payloads (e.g. large KV-cache state-sync messages), update **both** fields together:
+Set both values to the same size. The plugin adds the framing margin on top of its own limit, so any body that fits within ``bufferLimit`` also fits within the plugin's gRPC limit. When you need to support larger payloads (e.g. large KV-cache state-sync messages), update **both** fields together:
 
 .. code-block:: yaml
 

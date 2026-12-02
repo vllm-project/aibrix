@@ -2153,12 +2153,15 @@ msgstr "网关插件 gRPC 缓冲区（``AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES`` ）
 #: ../../source/features/gateway-routing/gateway-plugins.rst:967
 msgid ""
 "Envoy communicates with the AIBrix gateway plugin over an external-"
-"processing (ext_proc) gRPC connection. This env var controls the maximum "
-"size of a single gRPC message on that connection. Requests or responses "
-"larger than this value are rejected before they reach routing logic."
+"processing (ext_proc) gRPC connection. This env var is the largest "
+"request or response body the plugin accepts on that connection. The "
+"plugin's gRPC receive limit is this value plus a fixed 64 KiB margin for "
+"the ext_proc message framing, so a body of exactly this size is accepted."
+" Larger bodies are rejected before they reach routing logic."
 msgstr ""
-"Envoy 通过外部处理（ext_proc）gRPC 连接与 AIBrix 网关插件通信。该环境变量控制该连接上单条 gRPC "
-"消息的最大大小。超过该值的请求或响应会在到达路由逻辑之前被拒绝。"
+"Envoy 通过外部处理（ext_proc）gRPC 连接与 AIBrix 网关插件通信。该环境变量是插件在该连接上接受的最大请求体或响应体大小。"
+"插件的 gRPC 接收上限为该值加上固定 64 KiB 的余量，用于 ext_proc 消息封装，因此恰好等于该大小的消息体也会被接受。"
+"更大的消息体会在到达路由逻辑之前被拒绝。"
 
 #: ../../source/features/gateway-routing/gateway-plugins.rst:969
 msgid "Configure it under ``gatewayPlugin.container.envs`` in ``values.yaml``:"
@@ -2187,14 +2190,14 @@ msgstr "保持两个值一致"
 
 #: ../../source/features/gateway-routing/gateway-plugins.rst:995
 msgid ""
-"Because Envoy drops the connection before the gateway plugin sees it when"
-" ``bufferLimit`` is the binding limit, both values should always be set "
-"to the same size. When you need to support larger payloads (e.g. large "
-"KV-cache state-sync messages), update **both** fields together:"
+"Set both values to the same size. The plugin adds the framing margin on "
+"top of its own limit, so any body that fits within ``bufferLimit`` also "
+"fits within the plugin's gRPC limit. When you need to support larger "
+"payloads (e.g. large KV-cache state-sync messages), update **both** "
+"fields together:"
 msgstr ""
-"当 ``bufferLimit`` 是约束上限时，Envoy "
-"会在网关插件看到请求之前断开连接，因此两个值应始终设为相同大小。需要支持更大负载（例如大型 KV-cache 状态同步消息）时，请**同时** "
-"更新这两个字段："
+"请将两个值设为相同大小。插件会在自身上限之上加上封装余量，因此任何不超过 ``bufferLimit`` 的消息体也不会超过插件的 gRPC "
+"上限。需要支持更大负载（例如大型 KV-cache 状态同步消息）时，请**同时** 更新这两个字段："
 
 #: ../../source/features/gateway-routing/gateway-plugins.rst:1013
 msgid "Observability & Telemetry"

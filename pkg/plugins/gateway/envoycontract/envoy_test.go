@@ -363,7 +363,19 @@ func TestEnvoyPortSetKeepsReservedPortsDistinct(t *testing.T) {
 }
 func startTestEnvoy(t *testing.T, ports *envoyPortSet, image string, extProcPort, upstreamPort int, expectedVersion string) string {
 	t.Helper()
+	return startTestEnvoyWithBufferLimit(t, ports, image, extProcPort, upstreamPort, expectedVersion, 0)
+}
+
+// startTestEnvoyWithBufferLimit is startTestEnvoy with the listener's
+// per_connection_buffer_limit_bytes set, which is what a ClientTrafficPolicy
+// connection.bufferLimit configures. 0 leaves Envoy's default.
+func startTestEnvoyWithBufferLimit(t *testing.T, ports *envoyPortSet, image string, extProcPort, upstreamPort int, expectedVersion string, bufferLimit int) string {
+	t.Helper()
 	port, admin := ports.reserve(t), ports.reserve(t)
+	listenerBufferLimit := ""
+	if bufferLimit > 0 {
+		listenerBufferLimit = fmt.Sprintf("\n    per_connection_buffer_limit_bytes: %d", bufferLimit)
+	}
 	config := fmt.Sprintf(`admin:
   address:
     socket_address: {address: 127.0.0.1, port_value: %d}
@@ -371,7 +383,7 @@ static_resources:
   listeners:
   - name: http
     address:
-      socket_address: {address: 127.0.0.1, port_value: %d}
+      socket_address: {address: 127.0.0.1, port_value: %d}%s
     filter_chains:
     - filters:
       - name: envoy.filters.network.http_connection_manager
@@ -426,7 +438,7 @@ static_resources:
         - endpoint:
             address:
               socket_address: {address: 127.0.0.1, port_value: %d}
-`, admin, port, extProcPort, upstreamPort)
+`, admin, port, listenerBufferLimit, extProcPort, upstreamPort)
 	path := filepath.Join(t.TempDir(), "envoy.yaml")
 	require.NoError(t, os.WriteFile(path, []byte(config), 0600))
 	t.Logf("Envoy probe configuration:\n%s", config)

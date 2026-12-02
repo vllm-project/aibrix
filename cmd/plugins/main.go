@@ -58,10 +58,9 @@ import (
 )
 
 const (
-	defaultGRPCMaxMessageSizeBytes = 4 * 1024 * 1024
-	envGRPCMaxMessageSizeBytes     = "AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES"
-	envDisableRateLimiting         = "AIBRIX_DISABLE_RATE_LIMITING"
-	envPriorityTierEnabled         = "AIBRIX_PRIORITY_TIER_ENABLED"
+	envGRPCMaxMessageSizeBytes = "AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES"
+	envDisableRateLimiting     = "AIBRIX_DISABLE_RATE_LIMITING"
+	envPriorityTierEnabled     = "AIBRIX_PRIORITY_TIER_ENABLED"
 )
 
 var (
@@ -396,8 +395,13 @@ func runGateway() {
 		))
 	}
 
-	grpcMaxMessageSize := utils.LoadEnvInt(envGRPCMaxMessageSizeBytes, defaultGRPCMaxMessageSizeBytes)
-	opts = append(opts, grpc.MaxRecvMsgSize(grpcMaxMessageSize))
+	// AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES is the largest body the plugin accepts;
+	// the receive limit adds the ext_proc framing margin on top of it (#3703).
+	grpcMaxBodyBytes := utils.LoadEnvInt(envGRPCMaxMessageSizeBytes, gateway.DefaultGRPCMaxBodyBytes)
+	grpcMaxRecvMsgSize := gateway.GRPCMaxRecvMsgSize(grpcMaxBodyBytes)
+	klog.InfoS("gRPC message limits", "maxBodyBytes", grpcMaxBodyBytes,
+		"framingMarginBytes", gateway.GRPCFramingMarginBytes, "maxRecvMsgSizeBytes", grpcMaxRecvMsgSize)
+	opts = append(opts, grpc.MaxRecvMsgSize(grpcMaxRecvMsgSize))
 
 	// One panicking request must not take the process down with the requests in
 	// flight on it, so recover in the stream interceptor and fail only that stream.
