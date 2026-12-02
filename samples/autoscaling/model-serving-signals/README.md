@@ -178,9 +178,11 @@ kubectl -n "$ns" patch podautoscaler "$pa" --type=json \
   -p='[{"op":"replace","path":"/spec/metricsSources/0/port","value":"9465"}]'
 ```
 
-Wait for `kubectl -n "$ns" describe podautoscaler "$pa"` to report
-`ScalingActive=False` with reason `FailedComputeScale`, then stop the load.
+Wait for a `FailedComputeScale` warning event in
+`kubectl -n "$ns" describe podautoscaler "$pa"`, then stop the load.
 Check that the replica count holds at two over multiple reconciliation cycles.
+If direct scrape retries consume the reconciliation deadline, the event can
+appear before the status condition updates.
 For the Adapter source, `read_queues` should report missing values. Prometheus
 can mark a removed target stale before the rule's 20-second cutoff. A numeric
 zero is an observed empty queue and can trigger scale-down.
