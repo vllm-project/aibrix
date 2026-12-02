@@ -55,6 +55,20 @@ UNREADABLE_FAILED_ERROR_PART_MESSAGE = (
 )
 
 
+def has_output_file_ids(job: BatchJob) -> bool:
+    """Whether the job has every file id that finalize needs to assemble.
+
+    Mirrors the check that makes ``finalize_job_output_data`` skip assembly.
+    """
+    status = job.status
+    return None not in (
+        status.output_file_id,
+        status.error_file_id,
+        status.temp_output_file_id,
+        status.temp_error_file_id,
+    )
+
+
 class BatchStorageAdapter:
     """Adapter that bridges the new async storage interface with the batch storage interface.
 
@@ -643,6 +657,7 @@ class BatchStorageAdapter:
                 job.status.temp_output_file_id,
                 output,
                 tolerate_part_get_error=True,
+                release_staging=False,
             )
             failed_output_parts = failed_output_parts or []
             self._emit_finalize_stage_duration(
@@ -759,6 +774,7 @@ class BatchStorageAdapter:
                     error,
                     tolerate_part_get_error=True,
                     local_part_provider=provide_local_error_part,
+                    release_staging=False,
                 )
             )
             unexpected_failed_error_parts = unexpected_failed_error_parts or []
@@ -786,18 +802,8 @@ class BatchStorageAdapter:
                     "Error-file completion unexpectedly returned unreadable parts "
                     "after local fallback was enabled"
                 )
-            if rerouted_output_parts:
-                stage_start = time.perf_counter()
-                await self.storage.abort_multipart_upload(
-                    job.status.output_file_id,
-                    job.status.temp_output_file_id,
-                )
-                self._emit_finalize_stage_duration(
-                    job.job_id,
-                    "abort_rerouted_output_upload",
-                    stage_start,
-                    rerouted_output_part_count=len(rerouted_output_parts),
-                )
+            # Staging is kept until the job is finalized; see
+            # release_job_temp_data().
 
             # Sum usage from the assembled output file.
             stage_start = time.perf_counter()
@@ -827,24 +833,8 @@ class BatchStorageAdapter:
                     total_tokens=job.status.usage.total_tokens,
                 )
 
-            # Delete metadata for valid keys only
-            if valid_keys:
-                stage_start = time.perf_counter()
-                for start in range(0, len(valid_keys), METASTORE_LIST_PAGE_SIZE):
-                    batch = valid_keys[start : start + METASTORE_LIST_PAGE_SIZE]
-                    await asyncio.gather(*[delete_metadata(key) for key in batch])
-                self._emit_finalize_stage_duration(
-                    job.job_id,
-                    "delete_metastore_keys",
-                    stage_start,
-                    key_count=len(valid_keys),
-                )
-                self._emit_finalize_stage_items(
-                    job.job_id,
-                    "delete_metastore_keys",
-                    "keys",
-                    len(valid_keys),
-                )
+            # Done keys are kept until the job is finalized; see
+            # release_job_temp_data().
             self._emit_finalize_stage_duration(
                 job.job_id,
                 "total",
@@ -885,6 +875,51 @@ class BatchStorageAdapter:
                     failed_finalize=True,
                 )
             raise
+
+    async def release_job_temp_data(
+        self,
+        job_id: str,
+        temp_output_file_id: Optional[str],
+        temp_error_file_id: Optional[str],
+        index_end: int,
+    ) -> None:
+        """Delete a finalized job's assembly inputs. Idempotent.
+
+        The staging metadata objects go first: a finalizer that is still
+        assembling checks for them before each final write, so it fails instead
+        of writing a partial file. Then the staged parts, then the done keys by
+        index range, so nothing has to be listed. Raises if a staging prefix is
+        not empty at the end, so the caller keeps its marker and retries.
+        """
+        upload_ids = [u for u in (temp_output_file_id, temp_error_file_id) if u]
+        await self.release_staging_metadata(temp_output_file_id, temp_error_file_id)
+        for upload_id in upload_ids:
+            await self.storage.delete_staged_parts(upload_id)
+        prefix = self._request_meta_output_prefix(job_id)
+        for start in range(0, index_end, METASTORE_LIST_PAGE_SIZE):
+            end = min(start + METASTORE_LIST_PAGE_SIZE, index_end)
+            await asyncio.gather(
+                *[delete_metadata(f"{prefix}{idx}") for idx in range(start, end)]
+            )
+        for upload_id in upload_ids:
+            if await self.storage.has_staged_objects(upload_id):
+                raise RuntimeError(
+                    f"Staging prefix of upload {upload_id} is not empty after release"
+                )
+
+    async def release_staging_metadata(
+        self,
+        temp_output_file_id: Optional[str],
+        temp_error_file_id: Optional[str],
+    ) -> None:
+        """Delete only the staging metadata objects of a job's two uploads.
+
+        A finalizer checks for them before each final write, so once they are
+        gone it fails instead of rewriting a file. Idempotent.
+        """
+        for upload_id in (temp_output_file_id, temp_error_file_id):
+            if upload_id:
+                await self.storage.delete_staging_metadata(upload_id)
 
     async def _sum_usage_from_output(self, output_file_id: str) -> BatchUsage:
         """Read the merged output JSONL and sum the per-line usage.
@@ -968,8 +1003,12 @@ class BatchStorageAdapter:
         except Exception as e:
             logger.error(f"Failed to delete data for job {file_id}: {e}")
 
+    @staticmethod
+    def _request_meta_output_prefix(job_id: str) -> str:
+        return f"batch:{job_id}:done/"
+
     def _get_request_meta_output_key(self, job: BatchJob, idx: Optional[int]) -> str:
-        prefix = f"batch:{job.job_id}:done/"
+        prefix = self._request_meta_output_prefix(job.job_id)
         if idx is None:
             return prefix
         return f"{prefix}{idx}"

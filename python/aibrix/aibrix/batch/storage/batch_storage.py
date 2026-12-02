@@ -202,6 +202,37 @@ async def finalize_job_output_data(job: BatchJob) -> BatchJob:
     return job
 
 
+async def release_job_temp_data(
+    job_id: str,
+    temp_output_file_id: Optional[str],
+    temp_error_file_id: Optional[str],
+    index_end: int,
+) -> None:
+    """Delete a finalized job's staging data and done keys.
+
+    ``index_end`` is the job's ``request_counts.total``.
+    """
+    if p_storage is None:
+        raise RuntimeError(
+            "Batch storage not initialized. Call initialize_batch_storage() first."
+        )
+    await p_storage.release_job_temp_data(
+        job_id, temp_output_file_id, temp_error_file_id, index_end
+    )
+
+
+async def release_staging_metadata(
+    temp_output_file_id: Optional[str],
+    temp_error_file_id: Optional[str],
+) -> None:
+    """Delete only the staging metadata of a finalized job's two uploads."""
+    if p_storage is None:
+        raise RuntimeError(
+            "Batch storage not initialized. Call initialize_batch_storage() first."
+        )
+    await p_storage.release_staging_metadata(temp_output_file_id, temp_error_file_id)
+
+
 async def download_output_data(file_id: str) -> List[Dict[str, Any]]:
     """Get job output data from storage.
 

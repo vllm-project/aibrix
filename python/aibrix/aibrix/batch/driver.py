@@ -20,6 +20,7 @@ from aibrix.batch.batch_manager import BatchManager
 from aibrix.batch.batch_scheduler import BatchScheduler
 from aibrix.batch.client import EndpointSource
 from aibrix.batch.constant import DEFAULT_JOB_POOL_SIZE
+from aibrix.batch.job_data_reclaimer import JobDataReclaimer
 from aibrix.batch.job_driver.driver import TerminateResult
 from aibrix.batch.job_entity import BatchJob, BatchJobSpec
 from aibrix.batch.state import JobEntityManager
@@ -76,6 +77,9 @@ class BatchDriver:
             DEFAULT_JOB_POOL_SIZE,
         )
         self._batch_manager.set_scheduler(self._scheduler)
+
+        # Releases the temp data of finalized jobs that have a cleanup marker.
+        self._reclaimer = JobDataReclaimer()
 
         # Track jobs with fail_after_n_requests for stop() validation
         self._jobs_with_fail_after: set[str] = set()
@@ -165,6 +169,8 @@ class BatchDriver:
             self._batch_manager.set_endpoint_source(self._endpoint_source)
             await self.run_coroutine(self._scheduler.start())
 
+        await self.run_coroutine(self._reclaimer.start())
+
     async def upload_job_data(self, input_file_name) -> str:
         return await self.run_coroutine(
             self._storage.upload_input_data(input_file_name)
@@ -175,6 +181,7 @@ class BatchDriver:
 
     async def stop(self):
         """Properly shutdown the driver and cancel running tasks"""
+        await self.run_coroutine(self._reclaimer.stop())
         if self._job_entity_manager is not None:
             await self.run_coroutine(self._job_entity_manager.stop())
 
@@ -205,6 +212,14 @@ class BatchDriver:
                 tasks.append(self._storage.remove_job_data(job.status.error_file_id))
 
             await asyncio.gather(*tasks)
+            # The reclaimer needs the job doc, which is gone now.
+            await self._storage.release_job_temp_data(
+                job_id,
+                job.status.temp_output_file_id,
+                job.status.temp_error_file_id,
+                job.status.request_counts.total,
+            )
+            await self._storage.delete_gc_marker(job_id)
 
     async def run_coroutine(self, coro: Coroutine[Any, Any, T]) -> T:
         """Await a coroutine on the driver's event loop.

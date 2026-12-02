@@ -1187,6 +1187,29 @@ class BatchManager(RunningJobs, SchedulableJobs):
         logger.info("Job is finalized", job_id=job.job_id)  # type: ignore[call-arg]
         return job
 
+    async def adopt_stored_terminal_state(self, job_id: str) -> Optional[BatchJob]:
+        """Apply a FINALIZED job doc that another finalizer stored.
+
+        The entity manager updates its cache and publishes ``job_updated`` so
+        the job moves to done. The originating save owns the watermark update.
+        """
+        current = await self.get_job(job_id)
+        if current is not None and current.status.finished:
+            return current
+        if self._job_entity_manager is None:
+            return None
+        adopted = await self._job_entity_manager.adopt_stored_job(job_id)
+        if adopted is None:
+            return None
+        latest = await self.get_job(job_id)
+        if latest is not None and not latest.status.finished:
+            # The entity manager had no snapshot to publish the update from.
+            await self.job_updated_handler(latest, adopted)
+            latest = await self.get_job(job_id)
+        if latest is None:
+            return adopted
+        return latest if latest.status.finished else None
+
     async def mark_job_failed(self, job_id: str, ex: BatchJobError) -> BatchJob:
         """
         Mark job failed.

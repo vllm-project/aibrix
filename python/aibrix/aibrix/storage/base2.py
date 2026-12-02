@@ -3,15 +3,45 @@ import asyncio
 from io import BytesIO
 from typing import AsyncIterator, Awaitable, Callable, Union
 
+from aibrix.logger import init_logger
 from aibrix.storage.base import (
     LOCAL_PART_PROVIDER_MARKER,
     LOCAL_PART_PROVIDER_MARKER_VALUE,
     BaseStorage,
 )
 
+logger = init_logger(__name__)
+
+
+class StagingMissingError(ValueError):
+    """The small-parts staging metadata of an upload is gone.
+
+    Raised by ``complete_multipart_upload(..., release_staging=False)`` when the
+    metadata object is missing at the start or right before a final write. A
+    releaser deletes metadata first, so a missing object means another process
+    has committed this upload and started releasing its inputs.
+    """
+
 
 class BaseStorage2(BaseStorage):
     """Alternative BaseStorage with bounded-buffer small-part aggregation."""
+
+    async def _require_staging(self, upload_id: str) -> None:
+        """Raise if the staging metadata is confirmed gone.
+
+        A failed check lets the write go ahead, as it would without the check.
+        """
+        try:
+            exists = await self.object_exists(self._multipart_upload_key(upload_id))
+        except Exception as e:
+            logger.warning(
+                "Failed to check staging metadata; writing anyway",
+                upload_id=upload_id,
+                error=str(e),
+            )  # type: ignore[call-arg]
+            return
+        if not exists:
+            raise StagingMissingError(f"Upload ID {upload_id} staging is gone")
 
     def _is_strict_multipart_min_part_size_enabled(self) -> bool:
         """Return whether native multipart uploads must avoid undersized tails."""
@@ -115,12 +145,22 @@ class BaseStorage2(BaseStorage):
             [dict[str, Union[str, int]]], Awaitable[bytes | str | None]
         ]
         | None = None,
+        release_staging: bool = True,
     ) -> list[dict[str, Union[str, int]]]:
-        """Complete small-parts uploads using bounded native multipart reassembly."""
+        """Complete small-parts uploads using bounded native multipart reassembly.
+
+        With ``release_staging=False`` the staging metadata and parts are kept,
+        a missing metadata object raises ``StagingMissingError`` (no native
+        fallback), and the metadata is re-checked right before each final write.
+        """
         try:
             metadata_data = await self.get_object(self._multipart_upload_key(upload_id))
             upload_metadata = ast.literal_eval(metadata_data.decode("utf-8"))
         except Exception:
+            if not release_staging:
+                raise StagingMissingError(
+                    f"Upload ID {upload_id} not found or corrupted"
+                )
             if self.is_native_multipart_supported():
                 await self._native_complete_multipart_upload(key, upload_id, parts)
                 return []
@@ -143,8 +183,11 @@ class BaseStorage2(BaseStorage):
         failed_parts: list[dict[str, Union[str, int]]] = []
 
         if not sorted_parts:
+            if not release_staging:
+                await self._require_staging(upload_id)
             await self.put_object(key, b"", content_type, metadata)
-            await self.abort_multipart_upload(key, upload_id)
+            if release_staging:
+                await self.abort_multipart_upload(key, upload_id)
             return []
 
         if self.is_native_multipart_supported():
@@ -190,8 +233,10 @@ class BaseStorage2(BaseStorage):
                             "Strict multipart aggregation produced an undersized "
                             "final part"
                         )
+                    if not release_staging:
+                        await self._require_staging(upload_id)
                     await self.put_object(key, bytes(buffer), content_type, metadata)
-                    if not failed_parts:
+                    if not failed_parts and release_staging:
                         await self.abort_multipart_upload(key, upload_id)
                     return failed_parts
 
@@ -210,6 +255,8 @@ class BaseStorage2(BaseStorage):
 
                 if native_upload_id is None:
                     raise ValueError("Native upload ID was not initialized")
+                if not release_staging:
+                    await self._require_staging(upload_id)
                 await self._native_complete_multipart_upload(
                     key, native_upload_id, aggregated_parts
                 )
@@ -218,7 +265,7 @@ class BaseStorage2(BaseStorage):
                     await self._native_abort_multipart_upload(key, native_upload_id)
                 raise
 
-            if not failed_parts:
+            if not failed_parts and release_staging:
                 await self.abort_multipart_upload(key, upload_id)
             return failed_parts
 
@@ -234,8 +281,10 @@ class BaseStorage2(BaseStorage):
             aggregated_data.write(part_data)
 
         aggregated_data.seek(0)
+        if not release_staging:
+            await self._require_staging(upload_id)
         await self.put_object(key, aggregated_data, content_type, metadata)
-        if not failed_parts:
+        if not failed_parts and release_staging:
             await self.abort_multipart_upload(key, upload_id)
         return failed_parts
 

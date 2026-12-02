@@ -183,6 +183,11 @@ class SingleJobRunner(RunningJobs):
         self._meta.status.state = BatchJobState.FINALIZING
         return self._meta
 
+    async def adopt_stored_terminal_state(self, job_id: str) -> Optional[BatchJob]:
+        # The worker never finalizes and has no shared job store.
+        del job_id
+        return None
+
     async def mark_job_failed(self, job_id: str, ex: BatchJobError) -> BatchJob:
         job = self._meta
         job.status.failed_at = datetime.now(timezone.utc)

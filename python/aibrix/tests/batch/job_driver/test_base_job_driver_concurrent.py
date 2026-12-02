@@ -15,6 +15,7 @@
 import asyncio
 from datetime import datetime, timezone
 from typing import Optional
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -977,6 +978,7 @@ async def test_finalize_job_persists_calibrated_counts_before_done(monkeypatch):
     worker_status = job.status.model_copy(deep=True)
     worker_status.request_counts = RequestCountStats(total=4, launched=1, completed=1)
     job.status = worker_status
+    _set_output_file_ids(job)
     job.status.status_copies = {
         driver._worker_id: BatchJobStatusCopy.from_status(worker_status)
     }
@@ -1014,8 +1016,23 @@ async def test_finalize_job_persists_calibrated_counts_before_done(monkeypatch):
 
     from aibrix.batch.job_driver import base as base_module
 
+    async def put_gc_marker(job_id):
+        lifecycle.append("marker")
+
+    async def release_staging_metadata(temp_output_file_id, temp_error_file_id):
+        lifecycle.append("release_metadata")
+
     monkeypatch.setattr(
         base_module.storage, "finalize_job_output_data", finalize_job_output_data
+    )
+    monkeypatch.setattr(
+        base_module.storage,
+        "get_stored_batch_job",
+        AsyncMock(return_value=_finalizing_copy(job)),
+    )
+    monkeypatch.setattr(base_module.storage, "put_gc_marker", put_gc_marker)
+    monkeypatch.setattr(
+        base_module.storage, "release_staging_metadata", release_staging_metadata
     )
     monkeypatch.setattr(driver._progress_manager, "mark_job_done", mark_job_done)
     monkeypatch.setattr(
@@ -1024,7 +1041,7 @@ async def test_finalize_job_persists_calibrated_counts_before_done(monkeypatch):
 
     result = await driver.finalize_job(job)
 
-    assert lifecycle == ["finalizing", "done"]
+    assert lifecycle == ["finalizing", "marker", "done", "release_metadata"]
     assert captured["job_id"] == job.job_id
     assert captured["status"].state == BatchJobState.FINALIZING
     assert captured["status"].finalizing_at is not None
@@ -1038,3 +1055,231 @@ async def test_finalize_job_persists_calibrated_counts_before_done(monkeypatch):
     assert result.status.request_counts.launched == 4
     assert result.status.request_counts.completed == 4
     assert result.status.request_counts.failed == 0
+
+
+def _finalized_copy(job: BatchJob) -> BatchJob:
+    stored = job.model_copy(deep=True)
+    stored.status.state = BatchJobState.FINALIZED
+    stored.status.finalized_at = datetime.now()
+    return stored
+
+
+def _finalizing_copy(job: BatchJob) -> BatchJob:
+    stored = job.model_copy(deep=True)
+    stored.status.state = BatchJobState.FINALIZING
+    return stored
+
+
+def _set_output_file_ids(job: BatchJob) -> None:
+    job.status.output_file_id = "output-1"
+    job.status.error_file_id = "error-1"
+    job.status.temp_output_file_id = "temp-output-1"
+    job.status.temp_error_file_id = "temp-error-1"
+
+
+def _patch_finalize(
+    monkeypatch, driver, stored_states, *, assembly_error=None, output_file_ids=True
+):
+    """Stub the stores finalize_job touches; returns the recorded lifecycle.
+
+    ``stored_states`` holds the stored job returned by each successive read of
+    the job doc; the last one repeats.
+    """
+    from aibrix.batch.job_driver import base as base_module
+
+    lifecycle: list[str] = []
+    reads = list(stored_states)
+    if output_file_ids:
+        _set_output_file_ids(driver._progress_manager._meta)
+
+    async def get_stored_batch_job(job_id):
+        return reads.pop(0) if len(reads) > 1 else reads[0]
+
+    async def mark_job_finalizing(job_id):
+        lifecycle.append("finalizing")
+        meta = driver._progress_manager._meta
+        meta.status.state = BatchJobState.FINALIZING
+        return meta
+
+    async def finalize_job_output_data(finalizing_job):
+        lifecycle.append("assembly")
+        if assembly_error is not None:
+            raise assembly_error
+        return finalizing_job
+
+    async def put_gc_marker(job_id):
+        lifecycle.append("marker")
+
+    async def release_staging_metadata(temp_output_file_id, temp_error_file_id):
+        lifecycle.append("release_metadata")
+
+    async def release_job_temp_data(job_id, temp_output, temp_error, index_end):
+        lifecycle.append("release_all")
+
+    async def adopt_stored_terminal_state(job_id):
+        lifecycle.append("adopt")
+        return reads[0]
+
+    monkeypatch.setattr(base_module, "TERMINAL_SAVE_RETRY_DELAYS", (0, 0, 0))
+    monkeypatch.setattr(
+        base_module.storage, "get_stored_batch_job", get_stored_batch_job
+    )
+    monkeypatch.setattr(
+        base_module.storage, "finalize_job_output_data", finalize_job_output_data
+    )
+    monkeypatch.setattr(base_module.storage, "put_gc_marker", put_gc_marker)
+    monkeypatch.setattr(
+        base_module.storage, "release_staging_metadata", release_staging_metadata
+    )
+    monkeypatch.setattr(
+        base_module.storage, "release_job_temp_data", release_job_temp_data
+    )
+    monkeypatch.setattr(
+        driver._progress_manager, "mark_job_finalizing", mark_job_finalizing
+    )
+    monkeypatch.setattr(
+        driver._progress_manager,
+        "adopt_stored_terminal_state",
+        adopt_stored_terminal_state,
+    )
+    return lifecycle
+
+
+@pytest.mark.asyncio
+async def test_finalize_job_adopts_stored_terminal_state_without_assembly(
+    monkeypatch,
+):
+    job = _make_job(total=2)
+    driver, _ = _driver(job)
+    stored = _finalized_copy(job)
+    lifecycle = _patch_finalize(monkeypatch, driver, [stored])
+
+    result = await driver.finalize_job(job)
+
+    assert lifecycle == ["adopt"]
+    assert result is stored
+
+
+@pytest.mark.asyncio
+async def test_finalize_job_adopts_after_assembly_error_if_another_save_landed(
+    monkeypatch,
+):
+    from aibrix.storage.base2 import StagingMissingError
+
+    job = _make_job(total=2)
+    driver, _ = _driver(job)
+    stored = _finalized_copy(job)
+    lifecycle = _patch_finalize(
+        monkeypatch,
+        driver,
+        [None, stored],
+        assembly_error=StagingMissingError("released by another finalizer"),
+    )
+
+    result = await driver.finalize_job(job)
+
+    assert lifecycle == ["finalizing", "assembly", "adopt"]
+    assert result is stored
+
+
+@pytest.mark.asyncio
+async def test_finalize_job_releases_inline_when_marker_write_fails(monkeypatch):
+    from aibrix.batch.job_driver import base as base_module
+
+    job = _make_job(total=2)
+    driver, _ = _driver(job)
+    lifecycle = _patch_finalize(monkeypatch, driver, [_finalizing_copy(job)])
+    put_gc_marker = AsyncMock(side_effect=TimeoutError())
+    monkeypatch.setattr(base_module.storage, "put_gc_marker", put_gc_marker)
+
+    result = await driver.finalize_job(job)
+
+    assert result.status.state == BatchJobState.FINALIZED
+    assert put_gc_marker.await_count == 4
+    assert lifecycle == ["finalizing", "assembly", "release_all"]
+
+
+@pytest.mark.asyncio
+async def test_finalize_job_releases_inline_without_stored_doc(monkeypatch):
+    job = _make_job(total=2)
+    driver, _ = _driver(job)
+    lifecycle = _patch_finalize(monkeypatch, driver, [None])
+
+    result = await driver.finalize_job(job)
+
+    assert result.status.state == BatchJobState.FINALIZED
+    assert lifecycle == ["finalizing", "assembly", "release_all"]
+
+
+@pytest.mark.asyncio
+async def test_finalize_job_writes_no_marker_when_assembly_is_skipped(monkeypatch):
+    job = _make_job(total=2)
+    driver, _ = _driver(job)
+    lifecycle = _patch_finalize(
+        monkeypatch, driver, [_finalizing_copy(job)], output_file_ids=False
+    )
+
+    result = await driver.finalize_job(job)
+
+    assert lifecycle == ["finalizing", "assembly"]
+    assert result.status.state == BatchJobState.FINALIZED
+
+
+@pytest.mark.asyncio
+async def test_finalize_job_continues_when_stored_state_read_fails(monkeypatch):
+    from aibrix.batch.job_driver import base as base_module
+
+    job = _make_job(total=2)
+    driver, _ = _driver(job)
+    lifecycle = _patch_finalize(monkeypatch, driver, [_finalizing_copy(job)])
+    # Reads: entry, then a failed read after assembly.
+    get_stored_batch_job = AsyncMock(
+        side_effect=[_finalizing_copy(job), TimeoutError()]
+    )
+    monkeypatch.setattr(
+        base_module.storage, "get_stored_batch_job", get_stored_batch_job
+    )
+
+    result = await driver.finalize_job(job)
+
+    assert lifecycle == ["finalizing", "assembly", "marker", "release_metadata"]
+    assert result.status.state == BatchJobState.FINALIZED
+    assert get_stored_batch_job.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("save_landed", [True, False])
+async def test_finalize_job_handles_unconfirmed_terminal_save(monkeypatch, save_landed):
+    job = _make_job(total=2)
+    driver, _ = _driver(job)
+    stored = _finalized_copy(job)
+    # Reads: entry, after assembly, then after the unconfirmed save.
+    finalizing = _finalizing_copy(job)
+    lifecycle = _patch_finalize(
+        monkeypatch,
+        driver,
+        [finalizing, finalizing, stored if save_landed else finalizing],
+    )
+    saves = []
+
+    async def mark_job_done(finalizing_job):
+        # conclude_job returned False the first time: the job comes back
+        # unfinished whether or not the doc was written.
+        saves.append(finalizing_job.status.state)
+        if len(saves) == 1:
+            return driver._progress_manager._meta
+        return _finalized_copy(finalizing_job)
+
+    monkeypatch.setattr(driver._progress_manager, "mark_job_done", mark_job_done)
+
+    result = await driver.finalize_job(job)
+
+    assert result.status.state == BatchJobState.FINALIZED
+    if save_landed:
+        assert result is stored
+        assert len(saves) == 1
+        assert lifecycle[-2:] == ["adopt", "release_metadata"]
+    else:
+        assert len(saves) == 2
+        assert "adopt" not in lifecycle
+        assert lifecycle[-1] == "release_metadata"

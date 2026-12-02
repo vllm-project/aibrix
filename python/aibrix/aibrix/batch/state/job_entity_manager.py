@@ -390,6 +390,15 @@ class JobEntityManager(ABC):
 
     # --- Command store (manager -> store): the abstract contract each backend
     #     implements. The manager calls these to mutate/read persisted jobs. ---
+    async def adopt_stored_job(self, job_id: str) -> Optional[BatchJob]:
+        """Apply a finished job doc that another writer stored.
+
+        Returns the adopted job, or None when there is nothing to adopt.
+        Managers without a shared job store keep this default.
+        """
+        del job_id
+        return None
+
     @abstractmethod
     async def submit_job(
         self, session_id: str, job: BatchJobSpec, request_count: int = 0

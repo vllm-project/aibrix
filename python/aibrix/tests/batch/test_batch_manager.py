@@ -2017,3 +2017,44 @@ async def test_recovered_overdue_job_finish_is_retried_by_next_expiry_pass(
     assert calls["n"] == 2
     assert job_id not in job_manager._in_progress_jobs
     assert job_manager._done_jobs[job_id].status.state == BatchJobState.FINALIZED
+
+
+class _NoSnapshotAdoptEntityManager(MockJobEntityManager):
+    """Adopts a stored job without publishing an update, as with no snapshot."""
+
+    def __init__(self, stored: BatchJob):
+        super().__init__(delay=0.0)
+        self.stored = stored
+
+    async def adopt_stored_job(self, job_id: str) -> Optional[BatchJob]:
+        return self.stored if job_id == self.stored.job_id else None
+
+
+@pytest.mark.asyncio
+async def test_adopt_stored_terminal_state_moves_cached_job_without_snapshot():
+    _set_current_loop_name("test_adopt_stored_terminal_state_without_snapshot")
+    meta_job = _in_progress_meta_job("test-job-id-adopt", total_requests=1)
+    meta_job.status.state = BatchJobState.FINALIZING
+    meta_job.status.finalizing_at = datetime.now(timezone.utc)
+    stored = meta_job.batch_job.model_copy(deep=True)
+    finalized_at = datetime.now(timezone.utc)
+    stored.status.state = BatchJobState.FINALIZED
+    stored.status.finalized_at = finalized_at
+    stored.status.completed_at = finalized_at
+    stored.status.add_condition(
+        Condition(
+            type=ConditionType.COMPLETED,
+            status=ConditionStatus.TRUE,
+            lastTransitionTime=finalized_at,
+        )
+    )
+    job_manager = _job_manager()
+    await job_manager.set_job_entity_manager(_NoSnapshotAdoptEntityManager(stored))
+    job_manager._in_progress_jobs[meta_job.job_id] = meta_job
+
+    adopted = await job_manager.adopt_stored_terminal_state(meta_job.job_id)
+
+    assert adopted is not None
+    assert adopted.status.state == BatchJobState.FINALIZED
+    assert meta_job.job_id not in job_manager._in_progress_jobs
+    assert meta_job.job_id in job_manager._done_jobs

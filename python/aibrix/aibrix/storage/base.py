@@ -600,12 +600,53 @@ class BaseStorage(ABC):
             [dict[str, Union[str, int]]], Awaitable[bytes | str | None]
         ]
         | None = None,
+        release_staging: bool = True,
     ) -> list[dict[str, Union[str, int]]]:
-        _ = (key, upload_id, parts, tolerate_part_get_error, local_part_provider)
+        _ = (
+            key,
+            upload_id,
+            parts,
+            tolerate_part_get_error,
+            local_part_provider,
+            release_staging,
+        )
         raise NotImplementedError(
             "BaseStorage.complete_multipart_upload() must not be called; "
             "use BaseStorage2-backed storage implementations instead."
         )
+
+    async def delete_staging_metadata(self, upload_id: str) -> None:
+        """Delete only the staging metadata object of a small-parts upload."""
+        await self.delete_object(self._multipart_upload_key(upload_id))
+
+    async def delete_staged_parts(self, upload_id: str) -> None:
+        """Delete every object under the staging prefix. Idempotent.
+
+        This deletes staged objects only. A native multipart upload interrupted
+        before completion or abort requires separate cleanup.
+        """
+        staged: list[str] = []
+        await self._collect_multipart_upload_objects(
+            self._multipart_upload_key(upload_id, ""), staged
+        )
+        if staged:
+            try:
+                await self.delete_objects(staged)
+            except Exception:
+                # Same fallback as abort_multipart_upload; the caller checks
+                # that the prefix is empty afterwards.
+                for key in staged:
+                    try:
+                        await self.delete_object(key)
+                    except Exception:
+                        pass
+
+    async def has_staged_objects(self, upload_id: str) -> bool:
+        """Return whether anything is left under the staging prefix."""
+        keys, _ = await self.list_objects(
+            self._multipart_upload_key(upload_id, ""), limit=1
+        )
+        return bool(keys)
 
     async def _collect_multipart_upload_objects(
         self, prefix: str, objects: list[str]

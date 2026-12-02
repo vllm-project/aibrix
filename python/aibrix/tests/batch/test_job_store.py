@@ -830,3 +830,40 @@ def test_batch_metastore_initialize_merges_config_and_defaults_ordering(
         == StorageListOrdering.CREATED_AT_DESC
     )
     assert config.list_ordering is None
+
+
+@pytest.mark.asyncio
+async def test_job_store_adopt_stored_job_writes_no_watermark(
+    fake_metastore, monkeypatch
+):
+    _, _ = fake_metastore
+    store = JobStore(storage_type=StorageType.LOCAL)
+    committed_jobs = []
+
+    async def committed_handler(job):
+        committed_jobs.append(job)
+        return True
+
+    store.on_job_committed(committed_handler)
+    await store.submit_job("session-adopt", _spec("input-adopt"))
+    job = committed_jobs.pop()
+    # Another process finalized the job and saved its doc.
+    stored = job.model_copy(deep=True)
+    stored.status.state = BatchJobState.FINALIZED
+    await batch_metastore.put_batch_job(job.job_id, stored)
+    watermark_writes = []
+
+    async def set_oldest_unfinished_job_created_at(value):
+        watermark_writes.append(value)
+
+    monkeypatch.setattr(
+        batch_metastore,
+        "set_oldest_unfinished_job_created_at",
+        set_oldest_unfinished_job_created_at,
+    )
+
+    adopted = await store.adopt_stored_job(job.job_id)
+
+    assert adopted is not None
+    assert adopted.status.finished
+    assert watermark_writes == []
