@@ -506,6 +506,27 @@ Start validation with text-only 1P1D using the sample under
 `samples/quickstart/tensorrt/`; its README carries the smoke test and the rollback
 command.
 
+### Decode-side prefix reuse per engine (`AIBRIX_DECODE_PREFIX_AFFINITY`)
+
+`AIBRIX_DECODE_PREFIX_AFFINITY` only makes the gateway record which decode pod a
+session's prefix hashes were credited to (issue #3696). Whether a follow-up turn
+actually reuses that KV is the engine's decision, and it differs per engine:
+
+- **vLLM**: reuses with default settings. Measured with the NixlConnector: turn 2
+  of a session scored `prefix_cache_hits +576`, and NIXL moved 786,432 bytes
+  instead of 7,077,888 (4 blocks instead of 36 at 12,288 bytes per token).
+- **SGLang**: decode-side reuse needs `--disaggregation-decode-enable-radix-cache`
+  (default off, logged as `EXPERIMENTAL`) and the NIXL KV transfer backend. The
+  samples under `samples/disaggregation/sglang/` do not set the flag, so with them
+  the gateway keeps a session on one decode pod but the decode server does not
+  reuse the cached prefix. Whether the samples should enable the flag is a
+  separate open decision; they are intentionally unchanged here. Measured through
+  the gateway (1 prefill + 1 decode, SGLang v1.0.0): prefill sent 124 prompt
+  tokens across 8 follow-up turns with the flag on, vs 7,572 with it off.
+- **TensorRT-LLM**: decode-side reuse is unverified (the plan in #3696 cites
+  NVIDIA/TensorRT-LLM#12816, but no two-turn measurement exists). Keep the flag
+  off for TensorRT-LLM deployments until reuse is measured the same way.
+
 ---
 
 ## PD Prefill Fail-Fast
