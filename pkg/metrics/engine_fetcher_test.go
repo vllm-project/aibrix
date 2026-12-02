@@ -707,7 +707,7 @@ func TestEngineMetricsFetcher_SGLangPriorityQueueTotals(t *testing.T) {
 					require.NoError(t, err)
 
 					t.Run("SingleMetric", func(t *testing.T) {
-						value, err := fetcher.parseMetricFromFamily(families, rawMetricName, metric)
+						value, err := fetcher.parseMetricFromFamily(families, rawMetricName, EngineNameSGLang, metric)
 						require.NoError(t, err)
 						assert.Equal(t, tt.expectedFirst, value.GetSimpleValue())
 					})
@@ -749,7 +749,7 @@ func TestEngineMetricsFetcher_SGLangPriorityTotalsPerModel(t *testing.T) {
 	require.Contains(t, values, "model-b")
 	assert.Equal(t, 4.0, values["model-b"].GetSimpleValue())
 
-	value, err := fetcher.parseMetricFromFamily(families, rawMetricName, metric)
+	value, err := fetcher.parseMetricFromFamily(families, rawMetricName, EngineNameSGLang, metric)
 	require.NoError(t, err)
 	assert.Equal(t, 10.0, value.GetSimpleValue())
 }
@@ -793,7 +793,7 @@ func TestEngineMetricsFetcher_ParseVllmSleepState(t *testing.T) {
 		families, err := ParseMetricsFromReader(strings.NewReader(metrics))
 		require.NoError(t, err)
 
-		value, err := fetcher.parseMetricFromFamily(families, rawMetricName, metric)
+		value, err := fetcher.parseMetricFromFamily(families, rawMetricName, EngineNameVLLM, metric)
 		require.NoError(t, err)
 		assert.Equal(t, 0.0, value.GetSimpleValue())
 
@@ -1173,7 +1173,7 @@ sglang:gen_throughput{model_name="m",dp_rank="3",tp_rank="0"} 90
 	perModel, err := ef.parseModelMetricsFromFamily(families, "sglang:gen_throughput", metric, "")
 	require.NoError(t, err)
 	assert.Equal(t, 390.0, perModel["m"].GetSimpleValue())
-	podScoped, err := ef.parseMetricFromFamily(families, "sglang:gen_throughput", metric)
+	podScoped, err := ef.parseMetricFromFamily(families, "sglang:gen_throughput", EngineNameSGLang, metric)
 	require.NoError(t, err)
 	assert.Equal(t, 390.0, podScoped.GetSimpleValue())
 }

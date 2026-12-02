@@ -177,9 +177,10 @@ var (
 			Description: "Number of waiting requests",
 		},
 		ModelServingRequestsQueued: {
-			MetricScope:  PodModelMetricScope,
-			MetricSource: PodRawMetrics,
-			MetricType:   MetricType{Raw: Gauge},
+			MetricScope:        PodModelMetricScope,
+			MetricSource:       PodRawMetrics,
+			MetricType:         MetricType{Raw: Gauge},
+			sumPodRequestGauge: true,
 			EngineMetricsNameMapping: map[string]string{
 				EngineNameVLLM:   ModelServingRequestsQueued,
 				EngineNameSGLang: ModelServingRequestsQueued,
@@ -187,9 +188,10 @@ var (
 			Description: "Number of requests admitted by the server and waiting to be scheduled",
 		},
 		ModelServingRequestsRunning: {
-			MetricScope:  PodModelMetricScope,
-			MetricSource: PodRawMetrics,
-			MetricType:   MetricType{Raw: Gauge},
+			MetricScope:        PodModelMetricScope,
+			MetricSource:       PodRawMetrics,
+			MetricType:         MetricType{Raw: Gauge},
+			sumPodRequestGauge: true,
 			EngineMetricsNameMapping: map[string]string{
 				EngineNameVLLM:   ModelServingRequestsRunning,
 				EngineNameSGLang: ModelServingRequestsRunning,

@@ -89,10 +89,11 @@ type Metric struct {
 	// family that reports several under the same metric name, distinguished
 	// only by a label (e.g. vllm:engine_sleep_state, one gauge per
 	// sleep_state value). Optional: only applicable to raw Gauge/Counter
-	// metrics. Without it, parseMetricFromFamily keeps using the family's
-	// first instance, unchanged for every metric that does not set this.
+	// metrics. Without it, selectMetricInstance uses the first eligible instance.
 	RequiredLabelKey   string
 	RequiredLabelValue string
+	// 仅在读取 Pod 的标量值时汇总请求数 Gauge，按模型读取仍保留各模型的值。
+	sumPodRequestGauge bool
 }
 
 // MetricValue is the interface for all metric values.

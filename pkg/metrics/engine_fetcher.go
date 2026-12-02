@@ -141,13 +141,7 @@ func (ef *EngineMetricsFetcher) FetchTypedMetric(ctx context.Context, endpoint, 
 		}
 
 		// Parse the specific metric we need
-		var metricValue MetricValue
-		switch metricName {
-		case ModelServingRequestsQueued, ModelServingRequestsRunning:
-			metricValue, err = sumModelServingPodGauge(allMetrics[rawMetricName], rawMetricName, engineType)
-		default:
-			metricValue, err = ef.parseMetricFromFamily(allMetrics, rawMetricName, metricDef)
-		}
+		metricValue, err := ef.parseMetricFromFamily(allMetrics, rawMetricName, engineType, metricDef)
 		if err != nil {
 			klog.V(4).InfoS("Failed to parse metric from engine endpoint",
 				"attempt", attempt+1, "identifier", identifier, "metric", metricName, "error", err)
@@ -314,7 +308,7 @@ func (ef *EngineMetricsFetcher) fetchTypedMetrics(ctx context.Context, endpoint,
 
 		// Store in appropriate scope
 		if metricDef.MetricScope == PodMetricScope && servedModel == "" {
-			metricValue, err := ef.parseMetricFromFamily(allMetrics, rawMetricName, metricDef)
+			metricValue, err := ef.parseMetricFromFamily(allMetrics, rawMetricName, result.EngineType, metricDef)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Errorf("failed to parse metric %s: %v in endpoint %s", metricName, err, identifier))
 				continue
@@ -422,9 +416,8 @@ func (ef *EngineMetricsFetcher) getAvailableMetricsForEngine(engineType string) 
 	return availableMetrics
 }
 
-// parseMetricFromFamily parses the first instance of a metric family. It is used for
-// pod-scoped metrics, which are not differentiated by model_name.
-func (ef *EngineMetricsFetcher) parseMetricFromFamily(allMetrics map[string]*dto.MetricFamily, rawMetricName string, metric Metric) (MetricValue, error) {
+// parseMetricFromFamily 返回单个 Pod 的指标值，根据注册项汇总请求数或选取一条序列。
+func (ef *EngineMetricsFetcher) parseMetricFromFamily(allMetrics map[string]*dto.MetricFamily, rawMetricName, engineType string, metric Metric) (MetricValue, error) {
 	metricFamily, exists := allMetrics[rawMetricName]
 	if !exists {
 		return nil, fmt.Errorf("raw metric %s not found", rawMetricName)
@@ -432,6 +425,9 @@ func (ef *EngineMetricsFetcher) parseMetricFromFamily(allMetrics map[string]*dto
 
 	if len(metricFamily.Metric) == 0 {
 		return nil, fmt.Errorf("no metric instances found for %s", rawMetricName)
+	}
+	if metric.sumPodRequestGauge {
+		return sumModelServingPodGauge(metricFamily, engineType)
 	}
 
 	instance, err := selectMetricInstance(metricFamily.Metric, metric, rawMetricName)
@@ -442,14 +438,11 @@ func (ef *EngineMetricsFetcher) parseMetricFromFamily(allMetrics map[string]*dto
 }
 
 // sumModelServingPodGauge matches the Adapter's per-Pod aggregation for the standard request gauges.
-func sumModelServingPodGauge(family *dto.MetricFamily, name, engineType string) (MetricValue, error) {
-	samples := family.GetMetric()
-	if len(samples) == 0 {
-		return nil, fmt.Errorf("no metric instances found for %s", name)
-	}
+func sumModelServingPodGauge(family *dto.MetricFamily, engineType string) (MetricValue, error) {
 	if family.GetType() != dto.MetricType_GAUGE {
-		return nil, fmt.Errorf("expected gauge for %s, got %s", name, family.GetType())
+		return nil, fmt.Errorf("expected gauge for %s, got %s", family.GetName(), family.GetType())
 	}
+	samples := family.GetMetric()
 	if engineType == EngineNameSGLang {
 		samples = selectModelServingPrioritySamples(samples)
 	}
@@ -457,7 +450,7 @@ func sumModelServingPodGauge(family *dto.MetricFamily, name, engineType string) 
 	for _, sample := range samples {
 		gauge := sample.GetGauge()
 		if gauge == nil || gauge.Value == nil {
-			return nil, fmt.Errorf("missing gauge value for %s", name)
+			return nil, fmt.Errorf("missing gauge value for %s", family.GetName())
 		}
 		total += gauge.GetValue()
 	}
