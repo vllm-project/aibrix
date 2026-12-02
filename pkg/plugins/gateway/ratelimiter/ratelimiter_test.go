@@ -207,6 +207,103 @@ func TestRedisRateLimiter_ConcurrentIncrements(t *testing.T) {
 	assert.Equal(t, int64(workers), got, "all concurrent increments should be reflected")
 }
 
+// TestRedisRateLimiter_RefundAfterWindowExpiryStaysAtZero reproduces #3672. enforceModelRPS
+// refunds a rejected increment with Incr(key, -1). When the window expired before the
+// refund, INCRBY created the counter with -1 and PTTL == -1 anchored a whole new window to
+// it, so the next window started negative and needed extra requests before it reached its
+// real limit. A refund now deletes a counter it drives to zero, so it can neither leave a
+// negative value nor resurrect the expired window.
+func TestRedisRateLimiter_RefundAfterWindowExpiryStaysAtZero(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+
+	window := 2 * time.Second
+	rl := NewRedisAccountRateLimiter("aibrix_model_test", client, window)
+	typed := rl.(*redisRateLimiter)
+	ctx := context.Background()
+	key := "model_x_MODEL_RPS_CURRENT"
+	redisKey := typed.genKey(key, typed.windowSize)
+
+	admitted, err := rl.Incr(ctx, key, 1)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), admitted)
+
+	// The window expires before the refund arrives.
+	mr.FastForward(window + time.Millisecond)
+	require.False(t, mr.Exists(redisKey))
+
+	refunded, err := rl.Incr(ctx, key, -1)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), refunded, "a refund must clamp at zero")
+	assert.False(t, mr.Exists(redisKey), "a refund must not recreate the expired window")
+
+	current, err := rl.Get(ctx, key)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), current)
+
+	next, err := rl.Incr(ctx, key, 1)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), next, "the next request starts a clean window")
+}
+
+// TestRedisRateLimiter_RefundsNeverGoBelowZero covers repeated refunds, which is what a
+// client retrying after a 429 produces: the counter must stay at zero instead of going
+// negative and handing the next window extra quota.
+func TestRedisRateLimiter_RefundsNeverGoBelowZero(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+
+	rl := NewRedisAccountRateLimiter("ratelimiter_test", client, time.Second)
+	typed := rl.(*redisRateLimiter)
+	ctx := context.Background()
+	key := "userA_RPM_CURRENT"
+	redisKey := typed.genKey(key, typed.windowSize)
+
+	for i := 0; i < 5; i++ {
+		val, err := rl.Incr(ctx, key, -1)
+		require.NoError(t, err)
+		assert.Equal(t, int64(0), val, "refund %d must clamp at zero", i+1)
+	}
+	assert.False(t, mr.Exists(redisKey), "refunds must not leave a counter behind")
+
+	current, err := rl.Get(ctx, key)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), current)
+}
+
+// TestRedisRateLimiter_RefundKeepsLiveWindow checks that clamping does not disturb a refund
+// inside a live window: the remaining count and the original deadline must both survive.
+func TestRedisRateLimiter_RefundKeepsLiveWindow(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+
+	rl := NewRedisAccountRateLimiter("ratelimiter_test", client, time.Minute)
+	typed := rl.(*redisRateLimiter)
+	ctx := context.Background()
+	key := "userB_RPM_CURRENT"
+	redisKey := typed.genKey(key, typed.windowSize)
+
+	val, err := rl.Incr(ctx, key, 2)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), val)
+	initialTTL := mr.TTL(redisKey)
+	require.Positive(t, initialTTL)
+
+	refunded, err := rl.Incr(ctx, key, -1)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), refunded)
+	require.True(t, mr.Exists(redisKey), "a positive count must keep the counter key")
+	assert.LessOrEqual(t, mr.TTL(redisKey), initialTTL, "the refund must not extend the window")
+
+	last, err := rl.Incr(ctx, key, -1)
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), last)
+	assert.False(t, mr.Exists(redisKey), "refunding the last request clears the counter")
+}
+
 // TestRedisRateLimiter_RejectedIncrementDoesNotExtendTTL guards against a regression where
 // a rejected request (which enforceModelRPS refunds with a matching -1 Incr) or a client
 // retrying after a 429 could keep resetting the window's expiry. incrAndExpire now uses
