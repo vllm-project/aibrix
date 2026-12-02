@@ -270,9 +270,9 @@ template falls back to `false`.
 ### Envoy OTLP export timeout
 
 With tracing enabled, `openTelemetry.exportTimeoutMs` bounds each Envoy OTLP
-gRPC export. The base chart uses `5000` (5 seconds) and the ESX profile uses
-`30000` (30 seconds). Set it to `0` to omit the override. This setting
-requires `extensionApis.enableEnvoyPatchPolicy` in Envoy Gateway.
+gRPC export. The default is `5000` (5 seconds). Set it to `0` to omit the
+override. This setting requires `extensionApis.enableEnvoyPatchPolicy` in Envoy
+Gateway.
 
 To verify recovery from a Collector restart, keep generating traces during the
 restart and check that new Envoy spans arrive after the Collector is ready.

@@ -35,12 +35,15 @@ tests:
             name: aibrix-system/aibrix-eg/https
             operation: *timeoutPatch
 
-  - it: should set a thirty-second timeout with the ESX values
+  - it: should set a custom thirty-second timeout
     release:
       name: aibrix
       namespace: aibrix-system
-    values:
-      - ../values-esx.yaml
+    set:
+      gateway.http.enabled: true
+      openTelemetry.enable: true
+      openTelemetry.host: collector.monitoring
+      openTelemetry.exportTimeoutMs: 30000
     documentSelector:
       path: kind
       value: EnvoyPatchPolicy

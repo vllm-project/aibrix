@@ -14,23 +14,6 @@
         }
       }
     },
-    "tests": {
-      "type": "object",
-      "properties": {
-        "enabled": {
-          "type": "boolean"
-        },
-        "envoyNamespace": {
-          "type": "string",
-          "minLength": 1
-        },
-        "mockImage": {
-          "type": "string",
-          "minLength": 1
-        }
-      },
-      "required": ["enabled", "envoyNamespace", "mockImage"]
-    },
     "controllerManager": {
       "type": "object",
       "properties": {
