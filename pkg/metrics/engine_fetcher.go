@@ -111,15 +111,16 @@ func (ef *EngineMetricsFetcher) FetchTypedMetric(ctx context.Context, endpoint, 
 		return nil, fmt.Errorf("metric %s is not a raw pod metric, use FetchAllTypedMetrics for complex queries", metricName)
 	}
 
-	// Get raw metric name for this engine
-	rawMetricName, exists := metricDef.EngineMetricsNameMapping[engineType]
-	if !exists {
+	// Get raw metric names for this engine
+	rawMetricNames := metricDef.RawMetricNames(engineType)
+	if rawMetricNames == nil {
 		return nil, fmt.Errorf("metric %s not supported for engine type %s", metricName, engineType)
 	}
 
 	url := fmt.Sprintf("http://%s/%s", endpoint, metricsPathForEngine(engineType))
 
 	// Fetch with retry logic
+	var lastErr error
 	for attempt := 0; attempt <= ef.config.MaxRetries; attempt++ {
 		if attempt > 0 {
 			delay := ef.calculateBackoffDelay(attempt)
@@ -136,14 +137,20 @@ func (ef *EngineMetricsFetcher) FetchTypedMetric(ctx context.Context, endpoint, 
 		if err != nil {
 			klog.V(4).InfoS("Failed to fetch metrics from engine endpoint",
 				"attempt", attempt+1, "identifier", identifier, "error", err)
+			lastErr = err
 			continue
 		}
 
-		// Parse the specific metric we need
-		metricValue, err := ef.parseMetricFromFamily(allMetrics, rawMetricName, metricDef)
+		// Parse the specific metric we need, under the first of its names the engine exports
+		var metricValue MetricValue
+		rawMetricName, err := resolveRawMetricName(allMetrics, rawMetricNames)
+		if err == nil {
+			metricValue, err = ef.parseMetricFromFamily(allMetrics, rawMetricName, metricDef)
+		}
 		if err != nil {
 			klog.V(4).InfoS("Failed to parse metric from engine endpoint",
 				"attempt", attempt+1, "identifier", identifier, "metric", metricName, "error", err)
+			lastErr = err
 			continue
 		}
 
@@ -152,8 +159,8 @@ func (ef *EngineMetricsFetcher) FetchTypedMetric(ctx context.Context, endpoint, 
 		return metricValue, nil
 	}
 
-	return nil, fmt.Errorf("failed to fetch typed metric %s from engine endpoint %s after %d attempts",
-		metricName, identifier, ef.config.MaxRetries+1)
+	return nil, fmt.Errorf("failed to fetch typed metric %s from engine endpoint %s after %d attempts: %w",
+		metricName, identifier, ef.config.MaxRetries+1, lastErr)
 }
 
 // FetchRawMetric fetches a metric by its raw Prometheus name from an explicit metrics URL,
@@ -298,16 +305,21 @@ func (ef *EngineMetricsFetcher) fetchTypedMetrics(ctx context.Context, endpoint,
 			continue
 		}
 
-		// Get raw metric name for this engine
-		rawMetricName, exists := metricDef.EngineMetricsNameMapping[result.EngineType]
-		if !exists {
+		// Get raw metric names for this engine, and the first of them the engine exports
+		rawMetricNames := metricDef.RawMetricNames(result.EngineType)
+		if rawMetricNames == nil {
 			klog.V(5).InfoS("Metric not supported for engine type", "metric", metricName, "engine", result.EngineType)
 			continue
 		}
+		rawMetricName, resolveErr := resolveRawMetricName(allMetrics, rawMetricNames)
 
 		// Store in appropriate scope
 		if metricDef.MetricScope == PodMetricScope && servedModel == "" {
-			metricValue, err := ef.parseMetricFromFamily(allMetrics, rawMetricName, metricDef)
+			var metricValue MetricValue
+			err := resolveErr
+			if err == nil {
+				metricValue, err = ef.parseMetricFromFamily(allMetrics, rawMetricName, metricDef)
+			}
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Errorf("failed to parse metric %s: %v in endpoint %s", metricName, err, identifier))
 				continue
@@ -316,7 +328,11 @@ func (ef *EngineMetricsFetcher) fetchTypedMetrics(ctx context.Context, endpoint,
 		} else if metricDef.MetricScope == PodModelMetricScope {
 			// Parse one value per model_name so models on a multi-model pod don't share a
 			// single instance taken from metricFamily.Metric[0].
-			modelMetrics, err := ef.parseModelMetricsFromFamily(allMetrics, rawMetricName, metricDef, servedModel)
+			var modelMetrics map[string]MetricValue
+			err := resolveErr
+			if err == nil {
+				modelMetrics, err = ef.parseModelMetricsFromFamily(allMetrics, rawMetricName, metricDef, servedModel)
+			}
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Errorf("failed to parse metric %s: %v in endpoint %s", metricName, err, identifier))
 				continue
@@ -395,7 +411,7 @@ func rawFamiliesToParse(metricNames []string, engineType string) map[string]stru
 		if !exists || metricDef.MetricSource != PodRawMetrics {
 			continue
 		}
-		if rawMetricName, exists := metricDef.EngineMetricsNameMapping[engineType]; exists {
+		for _, rawMetricName := range metricDef.RawMetricNames(engineType) {
 			families[rawMetricName] = struct{}{}
 		}
 	}
@@ -413,6 +429,23 @@ func (ef *EngineMetricsFetcher) getAvailableMetricsForEngine(engineType string) 
 		}
 	}
 	return availableMetrics
+}
+
+// resolveRawMetricName returns the first of names, a metric's raw names in the order
+// RawMetricNames gives, that the scrape holds, so a metric an engine renamed is read
+// under whichever name the engine version exports. When the scrape holds none of several
+// names, the error lists them all; a single name is returned as is, for the parser to
+// report as before.
+func resolveRawMetricName(allMetrics map[string]*dto.MetricFamily, names []string) (string, error) {
+	for _, name := range names {
+		if _, exists := allMetrics[name]; exists {
+			return name, nil
+		}
+	}
+	if len(names) == 1 {
+		return names[0], nil
+	}
+	return "", fmt.Errorf("none of the raw metrics %s found", strings.Join(names, ", "))
 }
 
 // parseMetricFromFamily parses the first instance of a metric family. It is used for

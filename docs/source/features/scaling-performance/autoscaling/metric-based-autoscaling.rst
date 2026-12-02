@@ -108,7 +108,7 @@ Example KPA policy with a 10-minute stable window and a 1-minute panic window:
          protocolType: http
          port: "8000"
          path: metrics
-         targetMetric: gpu_cache_usage_perc
+         targetMetric: kv_cache_usage_perc
          targetValue: "0.5"
      scaleTargetRef:
        apiVersion: apps/v1

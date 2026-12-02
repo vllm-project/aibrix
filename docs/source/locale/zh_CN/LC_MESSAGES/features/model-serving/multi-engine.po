@@ -695,8 +695,9 @@ msgid "``gpu_cache_usage_perc``"
 msgstr "``gpu_cache_usage_perc``"
 
 #: ../../source/features/model-serving/multi-engine.rst:247
-msgid "``vllm:gpu_cache_usage_perc``"
-msgstr "``vllm:gpu_cache_usage_perc``"
+#: ../../source/features/model-serving/multi-engine.rst:257
+msgid "``vllm:kv_cache_usage_perc``, then ``vllm:gpu_cache_usage_perc``"
+msgstr "``vllm:kv_cache_usage_perc``，其次是 ``vllm:gpu_cache_usage_perc``"
 
 #: ../../source/features/model-serving/multi-engine.rst:248
 #: ../../source/features/model-serving/multi-engine.rst:258
@@ -713,16 +714,12 @@ msgid "``cpu_cache_usage_perc``"
 msgstr "``cpu_cache_usage_perc``"
 
 #: ../../source/features/model-serving/multi-engine.rst:252
-msgid "``vllm:cpu_cache_usage_perc``"
-msgstr "``vllm:cpu_cache_usage_perc``"
+msgid "``vllm:cpu_cache_usage_perc`` (before v0.11 only)"
+msgstr "``vllm:cpu_cache_usage_perc`` （仅限 v0.11 之前）"
 
 #: ../../source/features/model-serving/multi-engine.rst:256
 msgid "``kv_cache_usage_perc``"
 msgstr "``kv_cache_usage_perc``"
-
-#: ../../source/features/model-serving/multi-engine.rst:257
-msgid "``vllm:kv_cache_usage_perc``"
-msgstr "``vllm:kv_cache_usage_perc``"
 
 #: ../../source/features/model-serving/multi-engine.rst:259
 msgid "``trtllm_kv_cache_utilization``"
@@ -885,12 +882,20 @@ msgstr "``sglang:max_total_num_tokens``"
 
 #: ../../source/features/model-serving/multi-engine.rst:347
 msgid ""
-"The SGLang entries for ``gpu_cache_usage_perc`` and "
+"Where an entry lists two names, AIBrix reads the first one the pod "
+"exports. vLLM renamed ``vllm:gpu_cache_usage_perc`` to "
+"``vllm:kv_cache_usage_perc`` in v0.10.0 and removed the old name in "
+"v0.12, so ``kv_cache_usage_perc`` and its legacy name "
+"``gpu_cache_usage_perc`` both work on vLLM versions before and after the"
+" rename. The SGLang entries for ``gpu_cache_usage_perc`` and "
 "``kv_cache_usage_perc`` map to ``sglang:token_usage`` [1]_. The xLLM "
 "names have no engine prefix: both cache metrics map to "
 "``kv_cache_utilization``, and ``engine_utilization`` maps to itself."
 msgstr ""
-"SGLang 的 ``gpu_cache_usage_perc`` 和 ``kv_cache_usage_perc`` 映射到 "
+"某个条目列出两个名称时，AIBrix 读取 pod 导出的第一个名称。vLLM 在 v0.10.0 中将 "
+"``vllm:gpu_cache_usage_perc`` 更名为 ``vllm:kv_cache_usage_perc`` ，并在 v0.12 "
+"中移除了旧名称，因此 ``kv_cache_usage_perc`` 及其旧名称 ``gpu_cache_usage_perc`` "
+"在更名前后的 vLLM 版本上都能使用。SGLang 的 ``gpu_cache_usage_perc`` 和 ``kv_cache_usage_perc`` 映射到 "
 "``sglang:token_usage`` [1]_。xLLM 的名称没有引擎前缀：两项缓存指标都映射到 "
 "``kv_cache_utilization``，``engine_utilization`` 映射到它自身。"
 

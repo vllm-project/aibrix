@@ -1518,3 +1518,43 @@ def test_deleting_a_voice_that_was_not_uploaded_is_not_found(monkeypatch, name):
     assert response.status_code == 404
     assert response.get_json() == {"success": False, "error": f"Voice '{name}' not found"}
     assert "vivian" in client.get("/v1/audio/voices").get_json()["voices"]
+
+
+KV_CACHE_GAUGE = "vllm:kv_cache_usage_perc"
+LEGACY_CACHE_GAUGES = ["vllm:gpu_cache_usage_perc", "vllm:cpu_cache_usage_perc"]
+
+
+@pytest.mark.parametrize(
+    "mode, served, absent",
+    [
+        (None, [KV_CACHE_GAUGE], LEGACY_CACHE_GAUGES),
+        ("current", [KV_CACHE_GAUGE], LEGACY_CACHE_GAUGES),
+        ("legacy", LEGACY_CACHE_GAUGES, [KV_CACHE_GAUGE]),
+        ("both", [KV_CACHE_GAUGE, *LEGACY_CACHE_GAUGES], []),
+    ],
+)
+def test_metrics_serve_the_kv_cache_gauges_of_the_chosen_vllm_version(
+    monkeypatch, mode, served, absent
+):
+    if mode is None:
+        monkeypatch.delenv("MOCK_VLLM_CACHE_METRICS", raising=False)
+    else:
+        monkeypatch.setenv("MOCK_VLLM_CACHE_METRICS", mode)
+    module = load_mock_module(monkeypatch)
+    monkeypatch.setattr(module, "overrides", {"gpu_cache_usage_perc": 42.0})
+
+    body = module.app.test_client().get("/metrics").get_data(as_text=True)
+
+    for name in served:
+        assert f"# TYPE {name} gauge" in body
+    for name in absent:
+        assert name not in body
+    # An override of the legacy name still sets the current gauge.
+    if KV_CACHE_GAUGE in served:
+        assert KV_CACHE_GAUGE + '{model_name="llama2-7b"} 42.0' in body
+
+
+def test_unknown_vllm_cache_metrics_mode_is_rejected(monkeypatch):
+    monkeypatch.setenv("MOCK_VLLM_CACHE_METRICS", "v0.7")
+    with pytest.raises(ValueError, match="MOCK_VLLM_CACHE_METRICS"):
+        load_mock_module(monkeypatch)

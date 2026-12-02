@@ -563,6 +563,19 @@ vllm:avg_prompt_throughput_toks_per_s{model_name="llama2-7b"} 20.0
 vllm:avg_generation_throughput_toks_per_s{model_name="llama2-7b"} 20.0
 ```
 
+#### KV cache usage gauges
+
+vLLM renamed `vllm:gpu_cache_usage_perc` to `vllm:kv_cache_usage_perc` in v0.10.0 and
+removed the old name in v0.12. `vllm:cpu_cache_usage_perc` went with the V0 engine in
+v0.11. Set
+`MOCK_VLLM_CACHE_METRICS` to choose which of these gauges `/metrics` serves:
+
+| Value | Gauges served | Like |
+|---|---|---|
+| `current` (default) | `vllm:kv_cache_usage_perc` | vLLM v0.12 and later |
+| `legacy` | `vllm:gpu_cache_usage_perc`, `vllm:cpu_cache_usage_perc` | vLLM before v0.10.0 |
+| `both` | all three | both sets at once |
+
 #### Update Override Metrics
 
 You can dynamically override specific metric values via the `/set_metrics` endpoint.
@@ -580,7 +593,8 @@ The following keys can be included in the JSON payload to override metrics:
 - `swapped` → `vllm:num_requests_swapped`
 - `avg_prompt_throughput` → `vllm:avg_prompt_throughput_toks_per_s`
 - `avg_generation_throughput` → `vllm:avg_generation_throughput_toks_per_s`
-- `gpu_cache_usage_perc` → `vllm:gpu_cache_usage_perc`
+- `gpu_cache_usage_perc` → `vllm:gpu_cache_usage_perc`, and `vllm:kv_cache_usage_perc` unless `kv_cache_usage_perc` is set
+- `kv_cache_usage_perc` → `vllm:kv_cache_usage_perc`
 - `cpu_cache_usage_perc` → `vllm:cpu_cache_usage_perc`
 - `model_name` – sets the `model_name` label on all metrics
 

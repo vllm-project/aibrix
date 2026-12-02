@@ -473,12 +473,18 @@ var (
 			MetricType: MetricType{
 				Raw: Gauge,
 			},
+			// Legacy name of KVCacheUsagePerc, kept for existing PodAutoscalers.
+			// vLLM renamed vllm:gpu_cache_usage_perc to vllm:kv_cache_usage_perc in
+			// v0.10.0 and removed the old name in v0.12.
 			EngineMetricsNameMapping: map[string]string{
-				EngineNameVLLM: "vllm:gpu_cache_usage_perc",
+				EngineNameVLLM: "vllm:kv_cache_usage_perc",
 				"sglang":       "sglang:token_usage", // Based on https://github.com/sgl-project/sglang/issues/5979
 				"xllm":         "kv_cache_utilization",
 			},
-			Description: "GPU cache usage percentage",
+			EngineMetricsFallbackNames: map[string][]string{
+				EngineNameVLLM: {"vllm:gpu_cache_usage_perc"},
+			},
+			Description: "GPU cache usage percentage. Legacy name of kv_cache_usage_perc.",
 		},
 		EngineUtilization: {
 			MetricScope:  PodModelMetricScope,
@@ -497,10 +503,12 @@ var (
 			MetricType: MetricType{
 				Raw: Gauge,
 			},
+			// Only the vLLM V0 engine exports vllm:cpu_cache_usage_perc. vLLM removed
+			// V0 in v0.11, and the V1 engine has no CPU cache usage metric.
 			EngineMetricsNameMapping: map[string]string{
 				EngineNameVLLM: "vllm:cpu_cache_usage_perc",
 			},
-			Description: "CPU cache usage percentage",
+			Description: "CPU cache usage percentage. Not exported by vLLM v0.11 and later.",
 		},
 		KVCacheUsagePerc: {
 			MetricScope:  PodModelMetricScope,
@@ -513,6 +521,10 @@ var (
 				"sglang":       "sglang:token_usage", // Based on https://github.com/sgl-project/sglang/issues/5979
 				"trtllm":       "trtllm_kv_cache_utilization",
 				"xllm":         "kv_cache_utilization",
+			},
+			// vLLM before v0.10.0 exports the same gauge as vllm:gpu_cache_usage_perc.
+			EngineMetricsFallbackNames: map[string][]string{
+				EngineNameVLLM: {"vllm:gpu_cache_usage_perc"},
 			},
 			Description: "KV-cache usage. 1 means 100 percent usage.",
 		},

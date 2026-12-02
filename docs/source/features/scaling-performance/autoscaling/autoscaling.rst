@@ -83,9 +83,13 @@ documentation and samples use are:
   HTTP at the path implied by the pod's ``model.aibrix.ai/engine`` label (``/metrics``, or
   ``/prometheus/metrics`` for ``trtllm``), and ``path`` does not override it. Set
   ``targetMetric`` to one of AIBrix's engine-neutral metric names, such as
-  ``num_requests_waiting`` or ``gpu_cache_usage_perc``. AIBrix translates the name to what the
+  ``num_requests_waiting`` or ``kv_cache_usage_perc``. AIBrix translates the name to what the
   pod's engine actually exports (``vllm:num_requests_waiting`` for vLLM, ``sglang:num_queue_reqs``
-  for SGLang), so do not use the raw engine names here.
+  for SGLang), so do not use the raw engine names here. ``gpu_cache_usage_perc`` is a legacy
+  name of ``kv_cache_usage_perc`` and still works. For vLLM, both read
+  ``vllm:kv_cache_usage_perc`` (v0.10.0 and later) or ``vllm:gpu_cache_usage_perc`` (before
+  v0.12), whichever the pod exports. ``cpu_cache_usage_perc`` has no value on vLLM v0.11 and
+  later, which export no CPU cache usage metric.
 * ``external``: read one HTTP endpoint instead of the pods. ``endpoint`` is the host and port,
   and ``path`` and ``protocolType`` are required alongside it. The fetcher requests
   ``<protocolType>://<endpoint>/<path>`` and reads ``targetMetric`` from the response by its

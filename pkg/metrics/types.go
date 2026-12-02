@@ -93,6 +93,23 @@ type Metric struct {
 	// first instance, unchanged for every metric that does not set this.
 	RequiredLabelKey   string
 	RequiredLabelValue string
+	// EngineMetricsFallbackNames lists, per engine, older raw names of the metric to read
+	// when a pod does not export the EngineMetricsNameMapping name, tried in order. It
+	// covers a metric an engine renamed, so one entry works on the engine's versions
+	// before and after the rename. Optional: an engine without an entry here reads only
+	// its EngineMetricsNameMapping name.
+	EngineMetricsFallbackNames map[string][]string
+}
+
+// RawMetricNames returns the raw names engineType may export for this metric, in the
+// order to try them: the EngineMetricsNameMapping name, then any fallback names. It
+// returns nil when the metric has no mapping for engineType.
+func (m Metric) RawMetricNames(engineType string) []string {
+	name, exists := m.EngineMetricsNameMapping[engineType]
+	if !exists {
+		return nil
+	}
+	return append([]string{name}, m.EngineMetricsFallbackNames[engineType]...)
 }
 
 // MetricValue is the interface for all metric values.

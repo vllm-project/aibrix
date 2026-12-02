@@ -244,17 +244,17 @@ Only a limited set of metrics is mapped for each engine, and more will be added 
      - N/A
      - N/A
    * - ``gpu_cache_usage_perc``
-     - ``vllm:gpu_cache_usage_perc``
+     - ``vllm:kv_cache_usage_perc``, then ``vllm:gpu_cache_usage_perc``
      - ``sglang:token_usage``
      - N/A
      - ``kv_cache_utilization``
    * - ``cpu_cache_usage_perc``
-     - ``vllm:cpu_cache_usage_perc``
+     - ``vllm:cpu_cache_usage_perc`` (before v0.11 only)
      - N/A
      - N/A
      - N/A
    * - ``kv_cache_usage_perc``
-     - ``vllm:kv_cache_usage_perc``
+     - ``vllm:kv_cache_usage_perc``, then ``vllm:gpu_cache_usage_perc``
      - ``sglang:token_usage``
      - ``trtllm_kv_cache_utilization``
      - ``kv_cache_utilization``
@@ -359,7 +359,7 @@ Only a limited set of metrics is mapped for each engine, and more will be added 
      - N/A
      - N/A
 
-The SGLang entries for ``gpu_cache_usage_perc`` and ``kv_cache_usage_perc`` map to ``sglang:token_usage`` [1]_. The xLLM names have no engine prefix: both cache metrics map to ``kv_cache_utilization``, and ``engine_utilization`` maps to itself.
+Where an entry lists two names, AIBrix reads the first one the pod exports. vLLM renamed ``vllm:gpu_cache_usage_perc`` to ``vllm:kv_cache_usage_perc`` in v0.10.0 and removed the old name in v0.12, so ``kv_cache_usage_perc`` and its legacy name ``gpu_cache_usage_perc`` both work on vLLM versions before and after the rename. The SGLang entries for ``gpu_cache_usage_perc`` and ``kv_cache_usage_perc`` map to ``sglang:token_usage`` [1]_. The xLLM names have no engine prefix: both cache metrics map to ``kv_cache_utilization``, and ``engine_utilization`` maps to itself.
 
 .. [1] `https://github.com/sgl-project/sglang/issues/5979 <https://github.com/sgl-project/sglang/issues/5979>`_
 

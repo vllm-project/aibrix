@@ -46,6 +46,13 @@ DEFAULT_REPLICAS = int(os.getenv("DEFAULT_REPLICAS", "1"))
 SERVER_PORT = int(os.getenv("SERVER_PORT", "8000"))
 SIMULATION = os.getenv("SIMULATION", "disabled")
 STANDALONE_MODE = os.getenv("STANDALONE_MODE", "false").lower() in ("true", "1", "yes")
+# Which KV cache usage gauges /metrics serves, by vLLM version:
+#   current: vllm:kv_cache_usage_perc, as vLLM v0.12 and later
+#   legacy:  vllm:gpu_cache_usage_perc and vllm:cpu_cache_usage_perc, as vLLM before v0.10.0
+#   both:    all three, to serve both sets at once
+MOCK_VLLM_CACHE_METRICS = os.getenv("MOCK_VLLM_CACHE_METRICS", "current").lower()
+if MOCK_VLLM_CACHE_METRICS not in ("current", "legacy", "both"):
+    raise ValueError("MOCK_VLLM_CACHE_METRICS must be current, legacy or both")
 
 # Optional kubernetes import (only needed in Kubernetes environment)
 if not STANDALONE_MODE:
@@ -3377,25 +3384,31 @@ def metrics():
                 "avg_generation_throughput", avg_generation_throughput
             ),
         },
-        {
-            "name": "gpu_cache_usage_perc",
-            "type": "gauge",
-            "description": "GPU KV-cache usage. 1 means 100 percent usage.",
-            "value": overrides.get("gpu_cache_usage_perc", gpu_cache_usage_perc),
-        },
-        {
-            "name": "kv_cache_usage_perc",
-            "type": "gauge",
-            "description": "KV-cache usage. 1 means 100 percent usage.",
-            "value": overrides.get("kv_cache_usage_perc", kv_cache_usage_perc),
-        },
-        {
-            "name": "cpu_cache_usage_perc",
-            "type": "gauge",
-            "description": "CPU KV-cache usage. 1 means 100 percent usage.",
-            "value": overrides.get("cpu_cache_usage_perc", cpu_cache_usage_perc),
-        },
     ]
+    if MOCK_VLLM_CACHE_METRICS in ("legacy", "both"):
+        simple_metrics += [
+            {
+                "name": "gpu_cache_usage_perc",
+                "type": "gauge",
+                "description": "GPU KV-cache usage. 1 means 100 percent usage.",
+                "value": overrides.get("gpu_cache_usage_perc", gpu_cache_usage_perc),
+            },
+            {
+                "name": "cpu_cache_usage_perc",
+                "type": "gauge",
+                "description": "CPU KV-cache usage. 1 means 100 percent usage.",
+                "value": overrides.get("cpu_cache_usage_perc", cpu_cache_usage_perc),
+            },
+        ]
+    if MOCK_VLLM_CACHE_METRICS in ("current", "both"):
+        simple_metrics.append(
+            {
+                "name": "kv_cache_usage_perc",
+                "type": "gauge",
+                "description": "KV-cache usage. 1 means 100 percent usage.",
+                "value": overrides.get("kv_cache_usage_perc", kv_cache_usage_perc),
+            }
+        )
 
     # Generate all metrics
     metrics_output = ""

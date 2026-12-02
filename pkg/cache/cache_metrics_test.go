@@ -184,6 +184,54 @@ func TestUpdatePodMetricsFromTypedResultAnnotationFallback(t *testing.T) {
 	require.True(t, ok)
 }
 
+// The gateway scrapes a pod with getAllAvailableMetrics and stores the typed result. Both
+// KV cache usage names reach the pod's records whichever of vLLM's two names for the gauge
+// the pod exports: vllm:kv_cache_usage_perc (v0.10.0 and later) or vllm:gpu_cache_usage_perc
+// (before v0.12) (#3699).
+func TestScrapedKVCacheUsageReachesPodRecordsUnderEitherVLLMName(t *testing.T) {
+	tests := []struct {
+		name   string
+		scrape string
+		want   float64
+	}{
+		{name: "vLLM v0.12 and later", want: 0.62, scrape: `# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{engine="0",model_name="m"} 0.62
+`},
+		{name: "vLLM before v0.10.0", want: 0.3, scrape: `# TYPE vllm:gpu_cache_usage_perc gauge
+vllm:gpu_cache_usage_perc{model_name="m"} 0.3
+`},
+		{name: "neither name", scrape: `# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{model_name="m"} 1
+`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, tt.scrape)
+			}))
+			defer server.Close()
+
+			store := &Store{}
+			pod := &Pod{Pod: &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "default"}}}
+			endpoint := server.Listener.Addr().String()
+			result, err := metrics.NewEngineMetricsFetcher().FetchAllTypedMetrics(context.Background(), endpoint,
+				metrics.EngineNameVLLM, "default/p1", store.getAllAvailableMetrics())
+			require.NoError(t, err)
+			store.updatePodMetricsFromTypedResult(pod, result)
+
+			for _, name := range []string{metrics.KVCacheUsagePerc, metrics.GPUCacheUsagePerc} {
+				record, ok := pod.ModelMetrics.Load(store.getPodModelMetricName("m", name))
+				if tt.want == 0 {
+					require.False(t, ok, name)
+					continue
+				}
+				require.True(t, ok, name)
+				require.InDelta(t, tt.want, record.Value.GetSimpleValue(), 1e-9, name)
+			}
+		})
+	}
+}
+
 func TestSanitizeMetricLabelsFallback(t *testing.T) {
 	pod := &Pod{
 		Pod: &v1.Pod{

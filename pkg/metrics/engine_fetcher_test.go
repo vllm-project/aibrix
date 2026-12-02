@@ -1190,3 +1190,86 @@ sglang:token_usage{model_name="m",dp_rank="1"} 0.1
 		}
 	}
 }
+
+// vLLM renamed vllm:gpu_cache_usage_perc to vllm:kv_cache_usage_perc in v0.10.0 and removed
+// the old name in v0.12 (#3699). Both registry names read whichever of the two a pod exports,
+// the new one first, on the autoscaler's FetchTypedMetric and the gateway's FetchAllTypedMetrics.
+func TestEngineMetricsFetcher_KVCacheUsageFallbackNames(t *testing.T) {
+	const (
+		newGauge = `# HELP vllm:kv_cache_usage_perc KV-cache usage. 1 means 100 percent usage.
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{engine="0",model_name="m"} 0.62
+`
+		oldGauge = `# HELP vllm:gpu_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
+# TYPE vllm:gpu_cache_usage_perc gauge
+vllm:gpu_cache_usage_perc{model_name="m"} 0.3
+`
+		waiting = `# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{engine="0",model_name="m"} 3.0
+`
+	)
+	tests := []struct {
+		name    string
+		scrape  string
+		want    float64
+		wantErr string
+	}{
+		{name: "only the new name (vLLM v0.12 and later)", scrape: newGauge + waiting, want: 0.62},
+		{name: "only the old name (vLLM before v0.10.0)", scrape: oldGauge + waiting, want: 0.3},
+		// vLLM v0.10 and v0.11 can export both, with the same value. The values differ here
+		// to show which name is read.
+		{name: "both names, the new one wins", scrape: oldGauge + newGauge + waiting, want: 0.62},
+		{name: "neither name", scrape: waiting,
+			wantErr: "none of the raw metrics vllm:kv_cache_usage_perc, vllm:gpu_cache_usage_perc found"},
+	}
+
+	config := DefaultEngineMetricsFetcherConfig()
+	config.MaxRetries = 0
+	fetcher := NewEngineMetricsFetcherWithConfig(config)
+	ctx := context.Background()
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := setupMockServer(tt.scrape, 200, 0)
+			defer server.Close()
+			endpoint := strings.TrimPrefix(server.URL, "http://")
+
+			result, err := fetcher.FetchAllTypedMetrics(ctx, endpoint, EngineNameVLLM, "test-pod",
+				[]string{NumRequestsWaiting, KVCacheUsagePerc, GPUCacheUsagePerc})
+			require.NoError(t, err)
+			assert.Equal(t, 3.0, result.ModelMetrics["m/"+NumRequestsWaiting].GetSimpleValue())
+
+			for _, name := range []string{KVCacheUsagePerc, GPUCacheUsagePerc} {
+				single, err := fetcher.FetchTypedMetric(ctx, endpoint, EngineNameVLLM, "test-pod", name)
+				if tt.wantErr != "" {
+					require.Error(t, err, name)
+					assert.Contains(t, err.Error(), tt.wantErr, name)
+					assert.NotContains(t, result.ModelMetrics, "m/"+name)
+					assert.True(t, containsError(result.Errors, tt.wantErr), "FetchAllTypedMetrics reports %s", name)
+					continue
+				}
+				require.NoError(t, err, name)
+				assert.InDelta(t, tt.want, single.GetSimpleValue(), 1e-9, name)
+				require.Contains(t, result.ModelMetrics, "m/"+name)
+				assert.InDelta(t, tt.want, result.ModelMetrics["m/"+name].GetSimpleValue(), 1e-9, name)
+			}
+		})
+	}
+}
+
+func containsError(errs []error, substr string) bool {
+	for _, err := range errs {
+		if strings.Contains(err.Error(), substr) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestMetricRawMetricNames(t *testing.T) {
+	assert.Equal(t, []string{"vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc"},
+		Metrics[GPUCacheUsagePerc].RawMetricNames(EngineNameVLLM))
+	assert.Equal(t, []string{"sglang:token_usage"}, Metrics[GPUCacheUsagePerc].RawMetricNames(EngineNameSGLang),
+		"an engine without fallback names reads only its mapped name")
+	assert.Nil(t, Metrics[GPUCacheUsagePerc].RawMetricNames(EngineNameTRTLLM), "no mapping for the engine")
+}
