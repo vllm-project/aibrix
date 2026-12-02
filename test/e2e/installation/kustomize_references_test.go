@@ -379,7 +379,7 @@ func checkGatewayComponentSettings(
 // the pinning-route drift check out of tests that read unresolved source YAML.
 func checkDefaultXDSFilters(t *testing.T, filters map[string]map[string]interface{}) {
 	t.Helper()
-	raw, err := os.ReadFile("../../../pkg/plugins/gateway/testdata/envoy_gateway_v1.9.4_xds.json")
+	raw, err := os.ReadFile("../../../pkg/plugins/gateway/envoycontract/testdata/envoy_gateway_v1.9.4_xds.json")
 	require.NoError(t, err)
 	var golden struct {
 		XDS map[string]struct {

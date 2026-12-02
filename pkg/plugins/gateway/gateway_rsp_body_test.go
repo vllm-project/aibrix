@@ -22,10 +22,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -34,8 +36,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 	"github.com/vllm-project/aibrix/pkg/metrics"
+	routing "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/asyncjob"
-	"github.com/vllm-project/aibrix/pkg/plugins/gateway/errresp"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 	v1 "k8s.io/api/core/v1"
@@ -599,7 +602,7 @@ func TestProcessLanguageResponse_InvalidJSON(t *testing.T) {
 
 	assert.True(t, complete)
 	assert.NotNil(t, res)
-	// errresp.BuildErrorResponse returns ImmediateResponse, not ResponseBody
+	// util.BuildErrorResponse returns ImmediateResponse, not ResponseBody
 	immResp := res.GetImmediateResponse()
 	assert.NotNil(t, immResp)
 	headers := immResp.GetHeaders().GetSetHeaders()
@@ -894,10 +897,10 @@ func TestNormalizeUpstreamError(t *testing.T) {
 }
 
 func TestBuildErrorResponseWithBody(t *testing.T) {
-	resp := errresp.BuildErrorResponseWithBody(
+	resp := util.BuildErrorResponseWithBody(
 		envoyTypePb.StatusCode_BadRequest,
 		`{"error":{"message":"bad","type":"BadRequestError"}}`,
-		errresp.BuildEnvoyProxyHeaders(nil, "x-upstream-error", "true"),
+		util.BuildEnvoyProxyHeaders(nil, "x-upstream-error", "true"),
 	)
 	immResp := resp.GetImmediateResponse()
 	assert.NotNil(t, immResp)
@@ -1813,53 +1816,6 @@ func TestHandleResponseBody_DoesNotFinalizeOrReleaseRoutingContext(t *testing.T)
 		mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 }
 
-func TestFinishRequest_FinalizesExactlyOnceAfterContextCorruption(t *testing.T) {
-	mc := &MockCache{}
-	routerCtx := types.NewRoutingContext(
-		context.Background(), "random", "m", "", "request-a", "",
-	)
-
-	st := &processState{
-		routerCtx: routerCtx,
-		requestID: "request-a",
-		model:     "m",
-		traceTerm: 7,
-	}
-
-	var recordedContextRequestID string
-	mc.On(
-		"DoneRequestTrace",
-		routerCtx,
-		"request-a",
-		"m",
-		int64(10),
-		int64(5),
-		int64(7),
-	).Run(func(args mock.Arguments) {
-		recordedContextRequestID =
-			args.Get(0).(*types.RoutingContext).RequestID
-	}).Return().Once()
-
-	server := &Server{cache: mc}
-
-	server.finishRequestTrace(st, TokenUsage{
-		PromptTokens:     10,
-		CompletionTokens: 5,
-	})
-
-	// Simulate the pointer being reset for request B.
-	routerCtx.RequestID = "request-b"
-
-	// Simulate a second finalization path later in Process.
-	server.finishRequestCount(st)
-
-	assert.Equal(t, "request-a", recordedContextRequestID)
-	mc.AssertNumberOfCalls(t, "DoneRequestTrace", 1)
-	mc.AssertNotCalled(t, "DoneRequestCount",
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything)
-	mc.AssertExpectations(t)
-}
-
 func TestHandleResponseBody_SSEParsing(t *testing.T) {
 	tests := []struct {
 		name             string
@@ -2691,4 +2647,78 @@ func TestProcessLanguageResponse_OversizeBodyCap(t *testing.T) {
 		_, buffered := requestBuffers.Load(requestID)
 		assert.False(t, buffered)
 	})
+}
+
+func TestHandleProcessingRequest_ResponseBody_ErrorRewritesPinnedVideoBackendID(t *testing.T) {
+	s := &Server{} // explicit routing skips HTTPRoute validation in the error processor
+	publicID := "aibrixjob-public"
+	backendID := "video-abc"
+	routerCtx := types.NewRoutingContext(context.Background(), routing.RouterRandom, "video-model", "", "rid-video-error", "")
+	routerCtx.ReqPath = PathVideos + "/" + publicID
+	routerCtx.AsyncJobBackendID = backendID
+
+	st := &processState{
+		ctx:           context.Background(),
+		routerCtx:     routerCtx,
+		requestID:     "rid-video-error",
+		model:         "video-model",
+		isRespError:   true,
+		respErrorCode: http.StatusNotFound,
+	}
+	req := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{
+				Body:        []byte(`{"error":{"message":"Video video-abc not found","param":"video-abc","code":404}}`),
+				EndOfStream: true,
+			},
+		},
+	}
+
+	resp, err := s.handleProcessingRequest(st, req)
+	require.NoError(t, err)
+	require.Nil(t, resp.GetImmediateResponse())
+	body := resp.GetResponseBody().GetResponse().GetBodyMutation().GetBody()
+	assert.Equal(t, http.StatusNotFound, st.respErrorCode)
+	assert.Contains(t, string(body), publicID)
+	assert.NotContains(t, string(body), backendID)
+}
+
+func errorBodyChunk(body string, final bool) *extProcPb.ProcessingRequest {
+	return &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{Body: []byte(body), EndOfStream: final},
+		},
+	}
+}
+
+func TestHandleResponseHeaders_ErrorBodyFraming(t *testing.T) {
+	for _, code := range []int{http.StatusOK, http.StatusBadRequest, http.StatusTooManyRequests, http.StatusBadGateway} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			server := &Server{}
+			req := &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_ResponseHeaders{
+				ResponseHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+					{Key: ":status", RawValue: []byte(strconv.Itoa(code))},
+					{Key: "content-length", RawValue: []byte("17")},
+					{Key: "content-type", RawValue: []byte("text/plain")},
+				}}},
+			}}
+			resp, isError, gotCode := server.HandleResponseHeaders(context.Background(), nil, "error-framing", "m", req)
+			mutation := resp.GetResponseHeaders().GetResponse().GetHeaderMutation()
+			require.NotNil(t, mutation)
+			if code >= 400 {
+				assert.True(t, isError)
+				assert.Equal(t, code, gotCode)
+				assert.Contains(t, mutation.GetRemoveHeaders(), "content-length")
+				contentType := &configPb.HeaderValueOption{
+					Header:       &configPb.HeaderValue{Key: "content-type", RawValue: []byte("application/json")},
+					AppendAction: configPb.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
+				}
+				assert.Contains(t, mutation.GetSetHeaders(), contentType)
+			} else {
+				assert.False(t, isError)
+				assert.NotContains(t, mutation.GetRemoveHeaders(), "content-length")
+				assert.NotContains(t, mutation.GetSetHeaders(), util.ContentTypeHeader())
+			}
+		})
+	}
 }

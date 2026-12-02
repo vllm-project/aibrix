@@ -1,6 +1,6 @@
 # Generating the ext_proc xDS golden
 
-`pkg/plugins/gateway/testdata/envoy_gateway_v1.9.4_xds.json` records the listener
+`pkg/plugins/gateway/envoycontract/testdata/envoy_gateway_v1.9.4_xds.json` records the listener
 and route configuration produced by the pinned Envoy Gateway v1.9.4 from
 `config/gateway`. The Videos API depends on response buffering and route
 precedence both before and after the plugin clears the route cache. The golden
@@ -21,10 +21,10 @@ d = json.loads(Path('/tmp/xds.json').read_text())
 configs = d['xds']['aibrix-system/aibrix-eg']['configs']
 keep = [c for c in configs if c['@type'].endswith(('ListenersConfigDump', 'RoutesConfigDump'))]
 out = {'xds': {'aibrix-system/aibrix-eg': {'configs': keep}}}
-Path('pkg/plugins/gateway/testdata/envoy_gateway_v1.9.4_xds.json').write_text(
+Path('pkg/plugins/gateway/envoycontract/testdata/envoy_gateway_v1.9.4_xds.json').write_text(
     json.dumps(out, indent=2, sort_keys=True) + '\n')
 PY
-go test ./pkg/plugins/gateway -run 'TestGatewayPluginManifest|TestGeneratedXDS'
+go test ./pkg/plugins/gateway/envoycontract -run 'TestGatewayPluginManifest|TestGeneratedXDS'
 ```
 
 `--add-missing-resources` supplies backend EndpointSlices for offline translation;
