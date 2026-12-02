@@ -307,6 +307,45 @@ func TestEngineMetricsFetcher_FetchTypedMetric(t *testing.T) {
 	}
 }
 
+func TestEngineMetricsFetcher_ModelServingSignals(t *testing.T) {
+	var exposition strings.Builder
+	gauges := []string{"gen_ai_server_request_queued", "gen_ai_server_request_running"}
+	for _, name := range gauges {
+		fmt.Fprintf(&exposition, "# TYPE %s gauge\n%s{model_name=\"m\"} 3\n", name, name)
+	}
+	histograms := []string{
+		"gen_ai_server_request_duration_seconds",
+		"gen_ai_server_time_to_first_token_seconds",
+		"gen_ai_server_time_per_output_token_seconds",
+	}
+	for _, name := range histograms {
+		fmt.Fprintf(&exposition, "# TYPE %[1]s histogram\n%[1]s_bucket{model_name=\"m\",le=\"+Inf\"} 2\n%[1]s_sum{model_name=\"m\"} 0.75\n%[1]s_count{model_name=\"m\"} 2\n", name)
+	}
+	server := setupMockServer(exposition.String(), http.StatusOK, 0)
+	t.Cleanup(server.Close)
+	endpoint := strings.TrimPrefix(server.URL, "http://")
+	fetcher := NewEngineMetricsFetcherWithConfig(EngineMetricsFetcherConfig{Timeout: time.Second})
+
+	for _, engine := range []string{EngineNameVLLM, EngineNameSGLang} {
+		t.Run(engine, func(t *testing.T) {
+			for _, name := range gauges {
+				value, err := fetcher.FetchTypedMetric(context.Background(), endpoint, engine, "test-pod", name)
+				require.NoError(t, err, name)
+				assert.Equal(t, 3.0, value.GetSimpleValue(), name)
+				assert.Nil(t, value.GetHistogramValue(), name)
+			}
+			for _, name := range histograms {
+				value, err := fetcher.FetchTypedMetric(context.Background(), endpoint, engine, "test-pod", name)
+				require.NoError(t, err, name)
+				histogram := value.GetHistogramValue()
+				require.NotNil(t, histogram, name)
+				assert.Equal(t, 2.0, histogram.Count, name)
+				assert.Equal(t, 0.75, histogram.Sum, name)
+			}
+		})
+	}
+}
+
 // TestEngineMetricsFetcher_FetchTypedMetric_SleepStateLabelFilter covers the
 // label-filtered read path (RequiredLabelKey/RequiredLabelValue) that
 // EngineSleepState relies on: vllm:engine_sleep_state reports three instances

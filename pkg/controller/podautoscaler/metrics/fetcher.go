@@ -83,6 +83,10 @@ func (f *RestMetricsFetcher) fetchFromPod(ctx context.Context, pod v1.Pod, sourc
 	if pod.Status.PodIP == "" {
 		return 0, fmt.Errorf("pod %s/%s has no IP address", pod.Namespace, pod.Name)
 	}
+	switch source.TargetMetric {
+	case metrics.ModelServingRequestDurationSeconds, metrics.ModelServingTimeToFirstTokenSeconds, metrics.ModelServingTimePerOutputTokenSeconds:
+		return 0, fmt.Errorf("histogram %s requires a scalar query for autoscaling", source.TargetMetric)
+	}
 
 	klog.V(4).InfoS("Fetching metric from pod",
 		"pod", pod.Name,
