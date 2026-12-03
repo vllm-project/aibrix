@@ -128,8 +128,7 @@ func invalidCanaryHeaderResponse(value string) *extProcPb.ProcessingResponse {
 	return util.BuildErrorResponse(
 		envoyTypePb.StatusCode_BadRequest,
 		fmt.Sprintf("invalid %s header %q: only \"true\" is accepted", HeaderCanary, value),
-		ErrorCodeInvalidCanaryHeader, HeaderCanary,
-		HeaderErrorRequestBodyProcessing, "true")
+		ErrorCodeInvalidCanaryHeader, HeaderCanary)
 }
 
 // noCanaryBackendsResponse rejects a canary request whose model has no routable

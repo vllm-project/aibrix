@@ -30,16 +30,35 @@ Pods without the label, or with any other value, are production pods.
 Mark canary requests
 --------------------
 
-Send the request header:
+Send a normal chat completions request with the canary header:
+
+.. code-block:: bash
+
+   curl -v http://${ENDPOINT}/v1/chat/completions \
+   -H "x-aibrix-canary: true" \
+   -H "Content-Type: application/json" \
+   -d '{
+       "model": "your-model-name",
+       "messages": [
+           {"role": "user", "content": "Tell me about AIBrix"}
+       ]
+   }'
+
+A routed response reports the selected pod in ``target-pod`` and its address in
+``target-pod-ip``, which confirms that the request was served by a canary pod:
 
 .. code-block:: text
 
-   x-aibrix-canary: true
+   HTTP/1.1 200 OK
+   content-type: application/json
+   target-pod: my-model-canary-6d9f7c8b5-x2k4p
+   target-pod-ip: 10.0.0.23:8000
 
 Only ``true`` is accepted. Any other value, including ``false``, is rejected
 with ``400`` and the ``invalid_canary_header`` error code, so a later meaning
 for ``false`` or for a named canary group cannot arrive silently. The match is
-exact: ``TRUE`` and values with surrounding whitespace are rejected too. A
+exact: ``TRUE`` is rejected. Optional whitespace around an HTTP field value is
+removed before the gateway sees it, so `` true `` is treated as ``true``. A
 request without the header is production traffic. While the feature is enabled,
 the header is removed before the request reaches the engine.
 
@@ -102,10 +121,10 @@ that created the job. A canary job's follow-ups stay on its canary pod, and a
 follow-up that carries the canary header for a production job still goes to the
 job's pod instead of returning the canary ``503``.
 
-**Prefill/decode (PD).** PR 1 adds no per-roleset canary rule. A canary request
-whose canary pods cannot form a complete roleset falls through to the generic
-not-ready error and never reaches a production pod; the dedicated canary ``503``
-for that case is part of PR 2.
+**Prefill/decode (PD).** Canary filtering happens before PD selection, so a
+canary request never reaches a production pod. A canary request whose canary
+pods cannot form a complete prefill/decode roleset gets the generic not-ready
+error rather than the canary ``503``.
 
 **Rate limits.** ``requestsPerSecondPerReplica`` still counts every routable
 replica, canary included.

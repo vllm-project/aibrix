@@ -251,7 +251,6 @@ func (s *Server) handleAudioVoicesHeaders(ctx context.Context, routingCtx *types
 	}, term
 }
 
-// resolveUserForRequest resolves user quota state only when rate limiting is enabled.
 // authorizeGatewayRequest enforces the optional gateway API key before any
 // request-level validation. It returns nil when the request is authorized or
 // the feature is disabled.
@@ -279,6 +278,7 @@ func (s *Server) authorizeGatewayRequest(requestID string, reqHeaders map[string
 	)
 }
 
+// resolveUserForRequest resolves user quota state only when rate limiting is enabled.
 func (s *Server) resolveUserForRequest(ctx context.Context, requestID, username string) (utils.User, int64, *extProcPb.ProcessingResponse) {
 	if s.disableRateLimiting || username == "" {
 		return utils.User{}, 0, nil
