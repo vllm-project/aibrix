@@ -155,14 +155,88 @@ func TestPrefillScorerList_NaNPairingIsWorst(t *testing.T) {
 	assert.Equal(t, []float64{0, 3, 3}, pairing)
 }
 
-func TestBlendScoresPerRoleset(t *testing.T) {
+func TestRolesetGroups(t *testing.T) {
 	pod := func(roleset string) *v1.Pod {
 		return &v1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{RoleSetLabel: roleset}}}
 	}
-	pods := []*v1.Pod{pod("a"), pod("b"), pod("a"), pod("b")}
-	// Across all four pods, b's 100 would put both a pods near the best end.
-	raw := [][]float64{{1, 0, 3, 100}}
-	assert.Equal(t, []float64{0, 0, 1, 1}, blendScoresPerRoleset(raw, []int{1}, pods))
+	assert.Equal(t, [][]int{{0, 2}, {1, 3}}, rolesetGroups([]*v1.Pod{pod("a"), pod("b"), pod("a"), pod("b")}))
+}
+
+// lowestBlended returns the index, among indices, of the pod with the lowest blended score.
+func lowestBlended(blended []float64, indices ...int) int {
+	best := indices[0]
+	for _, i := range indices[1:] {
+		if blended[i] < blended[best] {
+			best = i
+		}
+	}
+	return best
+}
+
+// Roleset b's load raises the batch-wide maximum request count, which prefix_cache
+// divides each pod's load by. Scored with it, roleset a's prefix holder would gain on
+// its idle pod and win; with roleset a's own maximum the idle pod wins however busy b is.
+// Pairing still uses the batch-wide maximum.
+func TestPrefillScorerList_RolesetPickIgnoresOtherRolesetLoad(t *testing.T) {
+	names := []string{"holder", "idle", "busy", "b"}
+	f := newPrefixCacheTestFixture(t, names...)
+	f.seedPrefix(t, "holder", 100)
+	f.seedPrefix(t, "idle", 90)
+	f.seedPrefix(t, "busy", 90)
+	keys := make([]string, len(names))
+	for i, pod := range f.pods {
+		pod.Labels = map[string]string{RoleSetLabel: []string{"a", "a", "a", "b"}[i]}
+		keys[i] = utils.GeneratePodKey(testNamespace, names[i])
+	}
+
+	policy, err := ResolvePrefillScorerList("prefix_cache:5,least_request:4", func() PrefillScorePolicy { return f.policy })
+	require.NoError(t, err)
+	ctx := types.NewRoutingContext(context.Background(), "pd", testModelName, hybridTestMessage, "req", "")
+	scorer, err := policy.Prepare(ctx, f.pods, f.ready)
+	require.NoError(t, err)
+	prefixCache, err := f.policy.Prepare(ctx, f.pods, f.ready)
+	require.NoError(t, err)
+
+	for _, bLoad := range []float64{3, 12} {
+		reqCnts := []float64{2, 0, 3, bLoad}
+		blended, pairing := scorer.(BatchPrefillScorer).ScorePods(f.pods, keys, reqCnts, bLoad)
+		assert.Equal(t, 1, lowestBlended(blended, 0, 1, 2), "b load %v: %v", bLoad, blended)
+		for i, pod := range f.pods {
+			assert.Equal(t, prefixCache.ScorePod(pod, reqCnts[i], bLoad), pairing[i], "b load %v, pod %s", bLoad, pod.Name)
+		}
+	}
+}
+
+// The reviewer's case: roleset b's throughput raises the batch-wide maximum, which
+// load_balance's throughput term is relative to. Scored with it, a1's smaller free KV
+// cache turns that term against it and a2 wins roleset a; with roleset a's own maxima a1
+// wins however fast b is. Pairing still uses the batch-wide maxima.
+func TestDecodeScorerList_RolesetPickIgnoresOtherRolesetLoad(t *testing.T) {
+	policy, _, unknown := ResolveDecodePolicy("load_balance:2,least_request:1")
+	require.False(t, unknown)
+	batch, ok := policy.(BatchDecodeScorePolicy)
+	require.True(t, ok)
+	pods := []*v1.Pod{tokenLoadTestPod("a1"), tokenLoadTestPod("a2"), tokenLoadTestPod("b1")}
+	for i, pod := range pods {
+		pod.Labels = map[string]string{RoleSetLabel: []string{"a", "a", "b"}[i]}
+	}
+	ctx := types.NewRoutingContext(context.Background(), "pd", "m", "msg", "req", "")
+
+	for _, bThroughput := range []float64{100, 110} {
+		inputs := []DecodePodInput{
+			{RunningReqs: 1, Throughput: 100, FreeGPUPercent: 26},
+			{RunningReqs: 2, Throughput: 100, FreeGPUPercent: 50},
+			{RunningReqs: 2, Throughput: bThroughput, FreeGPUPercent: 50},
+		}
+		for i := range inputs {
+			inputs[i].MaxRequestCount, inputs[i].MaxThroughput, inputs[i].MaxFreeGPUUsage = 2, bThroughput, 50
+		}
+		blended, pairing := batch.ScoreDecodePods(ctx, pods, inputs)
+		assert.Equal(t, 0, lowestBlended(blended, 0, 1), "b throughput %v: %v", bThroughput, blended)
+		for i, pod := range pods {
+			assert.Equal(t, LoadBalancingDecodePolicy{}.ScoreDecodePod(ctx, pod, inputs[i]), pairing[i], "b throughput %v, pod %s", bThroughput, pod.Name)
+		}
+	}
 }
 
 func TestResolveDecodePolicy_LoadBalanceNames(t *testing.T) {

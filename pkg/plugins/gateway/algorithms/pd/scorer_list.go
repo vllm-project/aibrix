@@ -35,10 +35,12 @@ import (
 // multi-strategy router blends strategies: each one's scores are normalized across the
 // candidate pods of a roleset and averaged by weight.
 //
-// The blend picks the pod within each roleset, so it normalizes each roleset's pods only
-// against each other: another roleset's load cannot change which pod a roleset picks.
-// Rolesets are compared by the first listed scorer's own scores of those pods, as when
-// that scorer is configured alone. A blended score is relative to the roleset's
+// The blend picks the pod within each roleset, so another roleset's load must not change
+// which pod a roleset picks. For the blend, each scorer scores a roleset's pods with that
+// roleset's own maxima (running requests, throughput, free KV cache) in place of the
+// batch-wide ones, and its scores are normalized across that roleset's pods only.
+// Rolesets are compared by the first listed scorer's scores of those pods with the
+// batch-wide maxima, as when that scorer is configured alone. A blended score is relative to the roleset's
 // candidates: normalizing can turn a difference of one request into the whole range,
 // enough to outweigh a prefix-cache match on the other side.
 
@@ -86,35 +88,32 @@ func blendScores(raw [][]float64, weights []int, pods int) []float64 {
 	return blended
 }
 
-// blendScoresPerRoleset blends raw as blendScores does, raw[i][p] being scorer i on
-// pods[p], but normalizes each roleset's pods only against each other. The blend only
-// chooses between pods of one roleset, so the scale of another roleset's scores must
-// not decide it.
-func blendScoresPerRoleset(raw [][]float64, weights []int, pods []*v1.Pod) []float64 {
-	groups := make(map[string][]int)
-	var order []string
+// rolesetGroups returns the indices of pods grouped by roleset, in the order each roleset
+// first appears.
+func rolesetGroups(pods []*v1.Pod) [][]int {
+	index := make(map[string]int)
+	var groups [][]int
 	for p, pod := range pods {
 		roleset := pod.Labels[RoleSetLabel]
-		if _, ok := groups[roleset]; !ok {
-			order = append(order, roleset)
+		g, ok := index[roleset]
+		if !ok {
+			g = len(groups)
+			index[roleset] = g
+			groups = append(groups, nil)
 		}
-		groups[roleset] = append(groups[roleset], p)
+		groups[g] = append(groups[g], p)
 	}
-	blended := make([]float64, len(pods))
-	for _, roleset := range order {
-		indices := groups[roleset]
-		groupRaw := make([][]float64, len(raw))
-		for i, scores := range raw {
-			groupRaw[i] = make([]float64, len(indices))
-			for j, p := range indices {
-				groupRaw[i][j] = scores[p]
-			}
-		}
-		for j, score := range blendScores(groupRaw, weights, len(indices)) {
-			blended[indices[j]] = score
-		}
+	return groups
+}
+
+// rolesetMax returns the largest of values at indices, floored at 1 as the router floors
+// its batch-wide maxima.
+func rolesetMax(indices []int, value func(int) float64) float64 {
+	m := 1.0
+	for _, p := range indices {
+		m = math.Max(m, value(p))
 	}
-	return blended
+	return m
 }
 
 // worstForNaN replaces the NaN entries of scores, in place, with the largest other one.
@@ -236,20 +235,32 @@ func (s *scorerListPrefillScorer) ScorePod(pod *v1.Pod, reqCnt, maxRequestCount 
 }
 
 func (s *scorerListPrefillScorer) ScorePods(pods []*v1.Pod, podKeys []string, reqCnts []float64, maxRequestCount float64) (blended, pairing []float64) {
-	raw := make([][]float64, len(s.scorers))
-	for i, scorer := range s.scorers {
-		raw[i] = make([]float64, len(pods))
-		keyed, isKeyed := scorer.(KeyedPrefillScorer)
-		for p, pod := range pods {
-			if isKeyed {
-				raw[i][p] = keyed.ScorePodByKey(pod, podKeys[p], reqCnts[p], maxRequestCount)
-			} else {
-				raw[i][p] = scorer.ScorePod(pod, reqCnts[p], maxRequestCount)
+	score := func(scorer PrefillScorer, p int, maxReqs float64) float64 {
+		if keyed, ok := scorer.(KeyedPrefillScorer); ok {
+			return keyed.ScorePodByKey(pods[p], podKeys[p], reqCnts[p], maxReqs)
+		}
+		return scorer.ScorePod(pods[p], reqCnts[p], maxReqs)
+	}
+	pairing = make([]float64, len(pods))
+	for p := range pods {
+		pairing[p] = score(s.scorers[0], p, maxRequestCount)
+	}
+	pairing = worstForNaN(pairing)
+
+	blended = make([]float64, len(pods))
+	for _, indices := range rolesetGroups(pods) {
+		maxReqs := rolesetMax(indices, func(p int) float64 { return reqCnts[p] })
+		raw := make([][]float64, len(s.scorers))
+		for i, scorer := range s.scorers {
+			raw[i] = make([]float64, len(indices))
+			for j, p := range indices {
+				raw[i][j] = score(scorer, p, maxReqs)
 			}
 		}
+		for j, b := range blendScores(raw, s.weights, len(indices)) {
+			blended[indices[j]] = b
+		}
 	}
-	blended = blendScoresPerRoleset(raw, s.weights, pods)
-	pairing = worstForNaN(raw[0])
 	if klog.V(4).Enabled() {
 		for p, pod := range pods {
 			klog.V(4).InfoS("prefill_score", "pod_name", pod.Name, "policy", s.name,
@@ -308,19 +319,36 @@ func (p *scorerListDecodePolicy) ScoreDecodePod(routingCtx *types.RoutingContext
 }
 
 func (p *scorerListDecodePolicy) ScoreDecodePods(routingCtx *types.RoutingContext, pods []*v1.Pod, inputs []DecodePodInput) (blended, pairing []float64) {
-	raw := make([][]float64, len(p.policies))
-	for i, policy := range p.policies {
-		raw[i] = make([]float64, len(pods))
-		for j, pod := range pods {
-			if cold := inputs[j].ColdStartScore; cold > 0 {
-				raw[i][j] = cold
-				continue
+	score := func(policy DecodeScorePolicy, j int, in DecodePodInput) float64 {
+		if in.ColdStartScore > 0 {
+			return in.ColdStartScore
+		}
+		return policy.ScoreDecodePod(routingCtx, pods[j], in)
+	}
+	pairing = make([]float64, len(pods))
+	for j := range pods {
+		pairing[j] = score(p.policies[0], j, inputs[j])
+	}
+	pairing = worstForNaN(pairing)
+
+	blended = make([]float64, len(pods))
+	for _, indices := range rolesetGroups(pods) {
+		maxReqs := rolesetMax(indices, func(j int) float64 { return inputs[j].RunningReqs })
+		maxThroughput := rolesetMax(indices, func(j int) float64 { return inputs[j].Throughput })
+		maxFreeGPU := rolesetMax(indices, func(j int) float64 { return inputs[j].FreeGPUPercent })
+		raw := make([][]float64, len(p.policies))
+		for i, policy := range p.policies {
+			raw[i] = make([]float64, len(indices))
+			for k, j := range indices {
+				in := inputs[j]
+				in.MaxRequestCount, in.MaxThroughput, in.MaxFreeGPUUsage = maxReqs, maxThroughput, maxFreeGPU
+				raw[i][k] = score(policy, j, in)
 			}
-			raw[i][j] = policy.ScoreDecodePod(routingCtx, pod, inputs[j])
+		}
+		for k, b := range blendScores(raw, p.weights, len(indices)) {
+			blended[indices[k]] = b
 		}
 	}
-	blended = blendScoresPerRoleset(raw, p.weights, pods)
-	pairing = worstForNaN(raw[0])
 	if klog.V(4).Enabled() {
 		for j, pod := range pods {
 			klog.V(4).InfoS("decode_score", "request_id", routingCtx.RequestID, "pod_name", pod.Name,

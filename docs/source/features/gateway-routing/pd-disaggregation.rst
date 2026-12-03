@@ -873,7 +873,7 @@ Either side can blend several scorers, written like a multi-strategy routing str
 
 ``AIBRIX_PREFILL_SCORE_POLICY`` and ``AIBRIX_DECODE_SCORE_POLICY`` take the same values. A prefill list takes ``prefix_cache`` and ``least_request``; a decode list takes ``load_balance``, ``least_request`` and custom registered policies.
 
-Each scorer's scores are normalized across the candidate pods and averaged by weight, and the blended score picks the pod within each roleset. Of two pods of a roleset with equal blended scores, the one with fewer requests wins. With only two candidate pods, normalization keeps just which pod each scorer prefers: when two scorers disagree, the heavier one wins, and at equal weights the two tie.
+Each scorer scores a roleset's pods with that roleset's own maxima (running requests, throughput, free KV cache), and its scores are normalized across that roleset's pods and averaged by weight. The blended score picks the pod within the roleset, so another roleset's load does not change which pod a roleset picks. Of two pods of a roleset with equal blended scores, the one with fewer requests wins. With only two candidate pods, normalization keeps just which pod each scorer prefers: when two scorers disagree, the heavier one wins, and at equal weights the two tie.
 
 Step 5 does not compare rolesets by the blended score: it uses the first listed scorer's own score of each roleset's picked pods, as when that scorer is configured alone. The order of a list therefore matters, unlike in a multi-strategy routing string: list first the scorer that should decide between rolesets. A blended score would not do here, because normalization can turn a difference of one request into the whole range, enough to outweigh a prefix-cache match.
 
