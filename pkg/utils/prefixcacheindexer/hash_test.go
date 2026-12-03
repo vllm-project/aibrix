@@ -17,6 +17,7 @@ limitations under the License.
 package prefixcacheindexer
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
 	"sync"
@@ -24,6 +25,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestPrefixHashTableLen(t *testing.T) {
@@ -517,4 +519,43 @@ func TestMatchPrefixInPlaceBranch(t *testing.T) {
 	assert.Equal(t, map[string]int{"ns/full": 100, "ns/late-stale": 33, "ns/one-third": 33}, matched,
 		"a holder that is stale on a later block stops matching there")
 	assert.Len(t, ready, 4, "the caller's ready-pod set must not be modified at block 0")
+}
+
+// AddPrefixPods credits several pods in one pass: every pod ends up on every
+// block, and each block is marked dirty once, so crediting a request's prefill
+// and decode pods together (issue #3696) does not double the sync delta.
+func TestAddPrefixPodsCreditsAllPodsOneDirtyMarkPerBlock(t *testing.T) {
+	cache := NewPrefixHashTable()
+	cache.EnableDeltaSync()
+	const model = "m"
+	tokens := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	hashes := cache.GetPrefixHashes(tokens)
+	require.NotEmpty(t, hashes)
+
+	cache.AddPrefixPods(hashes, model, "ns/prefill", "ns/decode")
+
+	ready := map[string]struct{}{"ns/prefill": {}, "ns/decode": {}, "ns/other": {}}
+	matched := cache.MatchPrefixHashes(hashes, model, ready)
+	assert.Equal(t, map[string]int{"ns/prefill": 100, "ns/decode": 100}, matched,
+		"both pods must hold every block after one pass")
+
+	updated, _, err := cache.GetDeltaForSync(context.Background())
+	require.NoError(t, err)
+	assert.Len(t, updated, len(hashes), "one pass must mark each block dirty once")
+}
+
+// MatchPrefixHashes matches precomputed hashes, so the router can reuse the
+// prefill scorer's hashes for the decode pod set without re-tokenizing.
+func TestMatchPrefixHashesMatchesPrecomputedHashes(t *testing.T) {
+	cache := NewPrefixHashTable()
+	const model = "m"
+	tokens := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	_, hashes := cache.MatchPrefix(tokens, model, nil)
+	require.NotEmpty(t, hashes)
+	cache.AddPrefix(hashes, model, "ns/p")
+
+	matched := cache.MatchPrefixHashes(hashes, model, map[string]struct{}{"ns/p": {}})
+	assert.Equal(t, map[string]int{"ns/p": 100}, matched)
+	assert.Empty(t, cache.MatchPrefixHashes(hashes, model, map[string]struct{}{"ns/q": {}}),
+		"a ready set without the holder matches nothing")
 }

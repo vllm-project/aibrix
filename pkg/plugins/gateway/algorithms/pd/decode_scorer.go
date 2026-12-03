@@ -50,6 +50,15 @@ const (
 	// charged to it by the gateway's decode ledger (TokenLoadTracker): the
 	// requests routed to it that have not completed, weighted by prompt size.
 	DecodePolicyTokenLoad DecodePolicyName = "token_load"
+
+	// DecodePolicyCacheLoad blends the pod's decode-side prefix match with its
+	// request load, mirroring the prefill hybrid blend, so a session's next
+	// turn prefers the decode pod already holding its KV prefix. It reads the
+	// decode pod keys credited in the shared prefix index; crediting is active
+	// when AIBRIX_DECODE_PREFIX_AFFINITY is on or this policy is selected, so
+	// with neither, every match is zero and the score degrades to the load term
+	// alone.
+	DecodePolicyCacheLoad DecodePolicyName = "cache_load"
 )
 
 const (
@@ -57,6 +66,7 @@ const (
 	ScorePolicyLeastRequest  = string(DecodePolicyLeastRequest)
 	ScorePolicyConductor     = string(DecodePolicyConductor)
 	ScorePolicyTokenLoad     = string(DecodePolicyTokenLoad)
+	ScorePolicyCacheLoad     = string(DecodePolicyCacheLoad)
 )
 
 // Default values for ConductorDecodePolicy.
@@ -94,6 +104,10 @@ type DecodePodInput struct {
 	MaxThroughput      float64 // max Throughput across the candidate decode pods
 	MaxFreeGPUUsage    float64 // max FreeGPUPercent across the candidate decode pods
 	DecodeTokens       float64 // pod decode ledger (token_load): prompt tokens + generated output
+	// PrefixMatchPct is this pod's match (0-100) in the decode prefix index
+	// for the request's prefix hashes, filled by the router for cache_load.
+	// Zero when the feature is off or the pod holds nothing.
+	PrefixMatchPct float64
 }
 
 // RolesetDecodePick is the winning decode pod for one roleset after comparing
@@ -269,6 +283,79 @@ func (TokenLoadDecodePolicy) ScoreDecodePod(routingCtx *types.RoutingContext, po
 	return in.DecodeTokens
 }
 
+// decodePrefixAffinityWeight is how much a full prefix match discounts a decode
+// pod's score in cache_load, on the same 0-1 scale as the normalized load term:
+// score = runningReqs/maxRunningReqs + (1 - matchPct/100) * weight.
+// AIBRIX_DECODE_PREFIX_AFFINITY_WEIGHT overrides the default; [0, 1].
+var decodePrefixAffinityWeight = loadEnvFloatInRange("AIBRIX_DECODE_PREFIX_AFFINITY_WEIGHT", DefaultDecodePrefixAffinityWeight, 0, 1)
+
+// DefaultDecodeMinMatchPct is the decode-side floor applied when the request's
+// effective MinMatchPct is 0 (AIBRIX_MIN_MATCH_PCT unset or 0, and no profile
+// minMatchPct). A tiny match,
+// such as a shared system prompt, would otherwise pull every session onto one
+// decode pod and the pod would snowball.
+const DefaultDecodeMinMatchPct = 10.0
+
+// decodeMinMatchPct is the decode-only floor, AIBRIX_DECODE_MIN_MATCH_PCT
+// (0 to 100); an invalid value falls back to the default. The request's
+// resolved MinMatchPct above 0 (AIBRIX_MIN_MATCH_PCT or a profile minMatchPct)
+// wins over it.
+var decodeMinMatchPct = loadEnvFloatInRange("AIBRIX_DECODE_MIN_MATCH_PCT", DefaultDecodeMinMatchPct, 0, 100)
+
+func effectiveDecodeMinMatchPct(override float64) float64 {
+	if override > 0 {
+		return override
+	}
+	return decodeMinMatchPct
+}
+
+// EffectiveDecodeMinMatchPct returns the decode match floor for a request: the
+// request's resolved MinMatchPct when it is above 0, else the decode default.
+func EffectiveDecodeMinMatchPct(routingCtx *types.RoutingContext) float64 {
+	return effectiveDecodeMinMatchPct(routingCtx.PDOverrides().MinMatchPct)
+}
+
+// DefaultDecodePrefixAffinityWeight keeps affinity a nudge, not a pin: a full
+// match is worth 0.25 of the normalized load range, so a pod holding the prefix
+// wins against a pod that is less than a quarter of the fleet maximum less
+// loaded, and loses to one that is more.
+const DefaultDecodePrefixAffinityWeight = 0.25
+
+// CacheLoadDecodePolicy scores decode pods by blending request load with their
+// decode-side prefix match:
+//
+//	score = runningReqs / maxRunningReqs + (1 - matchPct/100) * weight
+//
+// matchPct comes from the decode pod keys in the shared prefix index
+// (DecodePodInput.PrefixMatchPct),
+// clamped by the request's MinMatchPct override, or by AIBRIX_DECODE_MIN_MATCH_PCT (default 10) when none is set. Lower is better. With no
+// decode credits every match is zero and the policy ranks like least_request. Overloaded
+// and KV-full pods never get a match: the router withholds their prefix match
+// before scoring (see decodePrefixMatches), so affinity cannot choose them.
+type CacheLoadDecodePolicy struct{}
+
+func (CacheLoadDecodePolicy) Name() DecodePolicyName { return DecodePolicyCacheLoad }
+
+func (CacheLoadDecodePolicy) Describe() string {
+	return fmt.Sprintf("cache_load: normRun + (1 - matchPct/100) * %g (AIBRIX_DECODE_PREFIX_AFFINITY_WEIGHT)", decodePrefixAffinityWeight)
+}
+
+func (CacheLoadDecodePolicy) ScoreDecodePod(routingCtx *types.RoutingContext, pod *v1.Pod, in DecodePodInput) float64 {
+	matchPct := float64(ClampMinMatch(int(in.PrefixMatchPct), EffectiveDecodeMinMatchPct(routingCtx)))
+	load := in.RunningReqs / in.MaxRequestCount
+	score := load + (1-matchPct/100)*decodePrefixAffinityWeight
+
+	if klog.V(4).Enabled() {
+		klog.V(4).InfoS("decode_score", "request_id", routingCtx.RequestID, "pod_name", pod.Name,
+			"policy", DecodePolicyCacheLoad, "decode_score", score,
+			"score", fmt.Sprintf("%f / %f + (1 - %f/100) * %g", in.RunningReqs, in.MaxRequestCount, matchPct, decodePrefixAffinityWeight),
+			"prefix_match_percent", matchPct, "raw_match_percent", in.PrefixMatchPct,
+			"running_reqs", in.RunningReqs, "max_running_reqs", in.MaxRequestCount)
+	}
+
+	return score
+}
+
 // UsesDecodeTokenLoad reports whether policy scores from the decode ledger, so
 // the router must charge the ledger when it selects a decode pod.
 func UsesDecodeTokenLoad(policy DecodeScorePolicy) bool {
@@ -283,6 +370,7 @@ var decodePolicyFactories = map[string]func() DecodeScorePolicy{
 	string(DecodePolicyLeastRequest):  func() DecodeScorePolicy { return LeastRequestDecodePolicy{} },
 	string(DecodePolicyConductor):     func() DecodeScorePolicy { return ConductorDecodePolicy{} },
 	string(DecodePolicyTokenLoad):     func() DecodeScorePolicy { return TokenLoadDecodePolicy{} },
+	string(DecodePolicyCacheLoad):     func() DecodeScorePolicy { return CacheLoadDecodePolicy{} },
 }
 
 // RegisterDecodePolicy registers a custom decode scoring policy factory under
@@ -335,7 +423,7 @@ func ResolveDecodePolicy(raw string) (policy DecodeScorePolicy, canonical Decode
 // policy names, including both built-in and dynamically registered custom ones.
 // Used in log/error messages to guide operators toward valid values.
 func ValidDecodePolicyNames() []string {
-	names := []string{string(DecodePolicyLoadBalancing), string(DecodePolicyLeastRequest), string(DecodePolicyConductor), string(DecodePolicyTokenLoad)}
+	names := []string{string(DecodePolicyLoadBalancing), string(DecodePolicyLeastRequest), string(DecodePolicyConductor), string(DecodePolicyTokenLoad), string(DecodePolicyCacheLoad)}
 	decodePolicyRegistryMu.RLock()
 	defer decodePolicyRegistryMu.RUnlock()
 	for name := range decodePolicyRegistryCustom {

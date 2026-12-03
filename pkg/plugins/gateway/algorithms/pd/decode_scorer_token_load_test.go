@@ -47,5 +47,5 @@ func TestValidDecodePolicyNames_ListsBuiltinsOnce(t *testing.T) {
 		delete(decodePolicyRegistryCustom, "custom-decode-test")
 		decodePolicyRegistryMu.Unlock()
 	})
-	assert.Equal(t, []string{"conductor", "custom-decode-test", "least_request", "load_balancing", "token_load"}, ValidDecodePolicyNames())
+	assert.Equal(t, []string{"cache_load", "conductor", "custom-decode-test", "least_request", "load_balancing", "token_load"}, ValidDecodePolicyNames())
 }
