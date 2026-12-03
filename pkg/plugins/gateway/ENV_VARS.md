@@ -15,6 +15,7 @@ Variables of type `duration` are parsed with Go's [`time.ParseDuration`](https:/
 | `AIBRIX_GATEWAY_NAMESPACE` | string | `aibrix-system` | Namespace of the Gateway and model HTTPRoutes, shared with ModelRouter. Read once at startup; absent or empty uses the default independently of `POD_NAMESPACE`. | [pkg/config/config.go](../../config/config.go), [gateway.go](gateway.go) |
 | `ROUTING_ALGORITHM` | string | _(none)_ | Default routing algorithm when no per-request override is set. | [types.go](types.go), [config_profile.go](config_profile.go) |
 | `AIBRIX_PRIORITY_TIER_ENABLED` | bool | `false` | Forward the priority tier declared by the `x-aibrix-priority-tier` request header as the upstream vLLM request priority. | [cmd/plugins/main.go](../../../cmd/plugins/main.go), [util/req_priority.go](util/req_priority.go) |
+| `AIBRIX_GATEWAY_CANARY_ROUTING_ENABLED` | bool | `false` | Enable canary routing. A request carrying `x-aibrix-canary: true` is routed only to pods labeled `model.aibrix.ai/canary=true` and gets a `503` with `x-aibrix-error-no-canary-backends` when no canary pod is routable; it never falls back to production pods. Only `true` is accepted, a missing header is production traffic, and with the feature off the header is ignored. See [Canary Routing](../../../docs/source/features/gateway-routing/canary-routing.rst). | [cmd/plugins/main.go](../../../cmd/plugins/main.go), [gateway_canary.go](gateway_canary.go) |
 
 Set `AIBRIX_GATEWAY_NAMESPACE` to the same value in the controller manager and
 plugin. ModelRouter creates, resyncs, and deletes model HTTPRoutes in that
@@ -41,6 +42,22 @@ case-insensitively. `POST /v1/decisions` requests are never rewritten, because n
 SGLang accepts a `priority` field there. The deployment has to run a priority-aware vLLM scheduler
 (`--scheduling-policy=priority`). With the default `false`, the header is ignored and request
 bodies are forwarded byte for byte.
+
+When `AIBRIX_GATEWAY_CANARY_ROUTING_ENABLED=true`, canary requests (`x-aibrix-canary: true`)
+are routed against the pods labeled `model.aibrix.ai/canary=true` only. The filter runs before
+pod selection, so no routing strategy, session pin, retry, PD leg or external decision can move
+the request onto a production pod. A canary request whose model has no routable canary pod is
+rejected with `503` and `x-aibrix-error-no-canary-backends`; it is rejected before the model RPS
+charge, and it never falls back to production pods. When the request resolves to no routing
+strategy (`RouterNotSet`), the gateway routes it with `least-request` over the canary pods and logs
+it, because the HTTPRoute path would not pin a pod. Only `true` is accepted; any other value,
+including `false`, is a `400` (`invalid_canary_header`), and a missing header means production.
+Production traffic still uses every routable pod, canary included, so a model must not mix engine
+types between production and canary pods in v1. The model config profile is resolved from the full
+pod list, so a canary pod cannot carry a profile of its own. Follow-ups to asynchronous video jobs
+stay pinned to the job's pod even when they carry the canary header. While the feature is on, the
+post-routing request counters carry a `canary` label (`true`/`false`). With the default `false`,
+the header is ignored and routing is unchanged.
 
 When `AIBRIX_DISABLE_RATE_LIMITING=true`, the gateway skips AIBrix user lookup, ignores the
 `user` header as routing identity, and does not write user or model quota counters. The header

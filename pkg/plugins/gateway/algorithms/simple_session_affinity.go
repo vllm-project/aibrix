@@ -111,7 +111,16 @@ const sessionCacheKeySeparator = "\x00"
 // of racing to overwrite each other's entry. sessionKey is assumed already validated by
 // validSessionKey; the model portion is server-derived (the request's own routing target),
 // not client-controlled, so it doesn't need the same bound.
-func sessionCacheKey(model, sessionKey string) string {
+//
+// Canary requests get a separate namespace. A canary and a production request may carry the
+// same caller-owned session key, and both can be pinned at once; sharing one entry would let
+// the canary request overwrite the production pin (or the reverse) and then route the other
+// request across the canary boundary. The production key keeps its historical shape so
+// existing Redis pins survive an upgrade.
+func sessionCacheKey(model, sessionKey string, canary bool) string {
+	if canary {
+		return model + sessionCacheKeySeparator + "canary" + sessionCacheKeySeparator + sessionKey
+	}
 	return model + sessionCacheKeySeparator + sessionKey
 }
 
@@ -664,7 +673,7 @@ func (r *sessionAffinityRouter) rememberSessionKey(ctx *types.RoutingContext, se
 	if r.redisClient == nil || !validSessionKey(sessionKey) {
 		return
 	}
-	cacheKey := sessionCacheKey(ctx.Model, sessionKey)
+	cacheKey := sessionCacheKey(ctx.Model, sessionKey, ctx.Canary)
 	r.storeSessionKeyLocal(cacheKey, addr, false)
 	go r.persistSessionKeyToRedis(cacheKey, addr, mode, oldAddr)
 }
@@ -739,7 +748,7 @@ func (r *sessionAffinityRouter) resolveSessionPod(ctx *types.RoutingContext, pod
 	if !validSessionKey(sessionKey) {
 		return nil, "", "", writeClaim, ""
 	}
-	cacheKey := sessionCacheKey(ctx.Model, sessionKey)
+	cacheKey := sessionCacheKey(ctx.Model, sessionKey, ctx.Canary)
 
 	var cachedAddr string
 	if addr, confirmed, ok := r.loadCachedAddr(cacheKey); ok {
@@ -944,7 +953,7 @@ func (r *sessionAffinityRouter) PostRouteUpdate(ctx *types.RoutingContext, ready
 		return nil
 	}
 	if sessionKey := ctx.ReqHeaders[constants.HeaderSessionKey]; validSessionKey(sessionKey) && r.redisClient != nil {
-		cacheKey := sessionCacheKey(ctx.Model, sessionKey)
+		cacheKey := sessionCacheKey(ctx.Model, sessionKey, ctx.Canary)
 		r.storeSessionKeyLocal(cacheKey, addr, false)
 		go r.commitFinalTarget(cacheKey, addr)
 	}

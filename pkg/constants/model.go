@@ -28,6 +28,12 @@ const (
 	// Example: "model.aibrix.ai/engine": "vllm"
 	ModelLabelEngine = "model.aibrix.ai/engine"
 
+	// ModelLabelCanary marks a model pod as a canary replica. A canary request
+	// (x-aibrix-canary: true) is routed only to pods carrying this label; pods
+	// without it, or with any other value, are production.
+	// Example: "model.aibrix.ai/canary": "true"
+	ModelLabelCanary = "model.aibrix.ai/canary"
+
 	// ModelLabelMetricPort is the label for specifying the metrics port
 	// Example: "model.aibrix.ai/metric-port": "8000"
 	ModelLabelMetricPort = "model.aibrix.ai/metric-port"

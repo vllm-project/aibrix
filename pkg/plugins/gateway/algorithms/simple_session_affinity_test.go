@@ -290,13 +290,46 @@ func TestSessionAffinityRedisPinIsHonoredByAnotherReplica(t *testing.T) {
 	const sessionKey = "agent-run-shared"
 
 	addr := sessionAffinityRoute(t, routerA, sessionKey, pods)
-	waitSessionKeyInRedis(t, mr, sessionCacheKey("model1", sessionKey), addr)
+	waitSessionKeyInRedis(t, mr, sessionCacheKey("model1", sessionKey, false), addr)
 
 	routerB := &sessionAffinityRouter{redisClient: routerA.redisClient}
 	assert.Equal(t, addr, sessionAffinityRoute(t, routerB, sessionKey, pods))
-	cached, _, ok := routerB.loadCachedAddr(sessionCacheKey("model1", sessionKey))
+	cached, _, ok := routerB.loadCachedAddr(sessionCacheKey("model1", sessionKey, false))
 	assert.True(t, ok)
 	assert.Equal(t, addr, cached)
+}
+
+// A canary request and a production request may carry the same caller-owned session key.
+// Their server-side pins must live under separate cache keys, so one cannot overwrite the
+// other and route the other request across the canary boundary.
+func TestSessionAffinityPinsAreScopedByCanary(t *testing.T) {
+	router, mr := newTestSessionAffinityRedis(t)
+	prodPods := []*v1.Pod{newPod("pod-prod", "10.0.0.1", true, map[string]string{"model.aibrix.ai/port": "8000"})}
+	canaryPods := []*v1.Pod{newPod("pod-canary", "10.0.0.2", true, map[string]string{"model.aibrix.ai/port": "8000"})}
+	const sessionKey = "shared-session"
+
+	prodCtx := types.NewRoutingContext(context.Background(), "test", "model1", "", "", "")
+	prodCtx.ReqHeaders = map[string]string{constants.HeaderSessionKey: sessionKey}
+	prodAddr, err := router.Route(prodCtx, newMockPodList(prodPods, nil))
+	require.NoError(t, err)
+	waitSessionKeyInRedis(t, mr, sessionCacheKey("model1", sessionKey, false), prodAddr)
+
+	canaryCtx := types.NewRoutingContext(context.Background(), "test", "model1", "", "", "")
+	canaryCtx.Canary = true
+	canaryCtx.ReqHeaders = map[string]string{constants.HeaderSessionKey: sessionKey}
+	canaryAddr, err := router.Route(canaryCtx, newMockPodList(canaryPods, nil))
+	require.NoError(t, err)
+	require.NotEqual(t, prodAddr, canaryAddr)
+	waitSessionKeyInRedis(t, mr, sessionCacheKey("model1", sessionKey, true), canaryAddr)
+
+	// The canary pin must not have replaced the production pin: a production request still
+	// resolves to its own pod even though the canary pod is not in its candidate list.
+	again, err := router.Route(prodCtx, newMockPodList(prodPods, nil))
+	require.NoError(t, err)
+	assert.Equal(t, prodAddr, again)
+	redisProd, err := mr.Get(sessionAffinityRedisKey(sessionCacheKey("model1", sessionKey, false)))
+	require.NoError(t, err)
+	assert.Equal(t, prodAddr, redisProd)
 }
 
 // A request its pod has no room for is rejected by the gateway's requestsInflight cap. It
@@ -312,10 +345,10 @@ func TestSessionAffinityRouteDoesNotPinARejectedRequest(t *testing.T) {
 
 	_, err := router.Route(ctx, newMockPodList(pods, nil))
 	require.ErrorIs(t, err, types.ErrTargetReplicaInflightExceeded)
-	_, _, ok := router.loadCachedAddr(sessionCacheKey("model1", sessionKey))
+	_, _, ok := router.loadCachedAddr(sessionCacheKey("model1", sessionKey, false))
 	assert.False(t, ok, "a rejected request must not pin its session")
 	time.Sleep(50 * time.Millisecond)
-	assert.False(t, mr.Exists(sessionAffinityRedisKey(sessionCacheKey("model1", sessionKey))))
+	assert.False(t, mr.Exists(sessionAffinityRedisKey(sessionCacheKey("model1", sessionKey, false))))
 }
 
 func TestSessionAffinityRedisCacheHitSurvivesPodSetChange(t *testing.T) {
@@ -328,7 +361,7 @@ func TestSessionAffinityRedisCacheHitSurvivesPodSetChange(t *testing.T) {
 	sessionKey, original, afterScale := sessionKeyWhoseRendezvousMoves(t, ctx, []*v1.Pod{podA, podB}, podC)
 	addr := sessionAffinityRoute(t, router, sessionKey, []*v1.Pod{podA, podB})
 	assert.Equal(t, original, addr)
-	waitSessionKeyInRedis(t, mr, sessionCacheKey("model1", sessionKey), addr)
+	waitSessionKeyInRedis(t, mr, sessionCacheKey("model1", sessionKey, false), addr)
 
 	assert.Equal(t, original, sessionAffinityRoute(t, router, sessionKey, []*v1.Pod{podA, podB, podC}),
 		"local pin must survive a pod-set change that would move rendezvous to %s", afterScale)
@@ -354,13 +387,13 @@ func TestSessionAffinityScopesCacheKeyByModel(t *testing.T) {
 
 	addrA := routeFor("model-a", []*v1.Pod{modelAPod})
 	assert.Equal(t, "10.0.0.1:8000", addrA)
-	waitSessionKeyInRedis(t, mr, sessionCacheKey("model-a", sessionKey), addrA)
+	waitSessionKeyInRedis(t, mr, sessionCacheKey("model-a", sessionKey, false), addrA)
 
 	addrB := routeFor("model-b", []*v1.Pod{modelBPod})
 	assert.Equal(t, "10.0.0.2:8000", addrB)
-	waitSessionKeyInRedis(t, mr, sessionCacheKey("model-b", sessionKey), addrB)
+	waitSessionKeyInRedis(t, mr, sessionCacheKey("model-b", sessionKey, false), addrB)
 
-	got, err := mr.Get(sessionAffinityRedisKey(sessionCacheKey("model-a", sessionKey)))
+	got, err := mr.Get(sessionAffinityRedisKey(sessionCacheKey("model-a", sessionKey, false)))
 	require.NoError(t, err)
 	assert.Equal(t, addrA, got, "model-b routing must not overwrite model-a's Redis entry for the same caller session key")
 
@@ -679,7 +712,7 @@ func TestSessionAffinityClaimDoesNotOverwriteExistingPin(t *testing.T) {
 	routerA, mr := newTestSessionAffinityRedis(t)
 	routerB := &sessionAffinityRouter{redisClient: routerA.redisClient}
 	const sessionKey = "claim-race"
-	cacheKey := sessionCacheKey("model1", sessionKey)
+	cacheKey := sessionCacheKey("model1", sessionKey, false)
 
 	require.True(t, routerA.persistSessionKeyToRedis(cacheKey, "10.0.0.1:8000", writeClaim, ""))
 	assert.False(t, routerB.persistSessionKeyToRedis(cacheKey, "10.0.0.2:8000", writeClaim, ""),
@@ -698,7 +731,7 @@ func TestSessionAffinitySyncRetryDoesNotClobberAnotherReplicasPin(t *testing.T) 
 	routerA, mr := newTestSessionAffinityRedis(t)
 	routerB := &sessionAffinityRouter{redisClient: routerA.redisClient}
 	const sessionKey = "sync-retry-race"
-	cacheKey := sessionCacheKey("model1", sessionKey)
+	cacheKey := sessionCacheKey("model1", sessionKey, false)
 
 	require.True(t, routerA.persistSessionKeyToRedis(cacheKey, "10.0.0.1:8000", writeClaim, ""))
 	routerB.storeSessionKeyLocal(cacheKey, "10.0.0.2:8000", false)
@@ -724,7 +757,7 @@ func TestSessionAffinityRouteConvergesLostClaimToWinner(t *testing.T) {
 	routerA, mr := newTestSessionAffinityRedis(t)
 	routerB := &sessionAffinityRouter{redisClient: routerA.redisClient}
 	const sessionKey = "route-lost-claim"
-	cacheKey := sessionCacheKey("model1", sessionKey)
+	cacheKey := sessionCacheKey("model1", sessionKey, false)
 
 	pods := []*v1.Pod{
 		newPod("pod-a", "10.0.0.1", true, map[string]string{"model.aibrix.ai/port": "8000"}),
@@ -760,7 +793,7 @@ func TestSessionAffinityPostRouteUpdateRepinsExistingPin(t *testing.T) {
 	routerA, mr := newTestSessionAffinityRedis(t)
 	routerB := &sessionAffinityRouter{redisClient: routerA.redisClient}
 	const sessionKey = "post-route-repin"
-	cacheKey := sessionCacheKey("model1", sessionKey)
+	cacheKey := sessionCacheKey("model1", sessionKey, false)
 	require.True(t, routerA.persistSessionKeyToRedis(cacheKey, "10.0.0.1:8000", writeClaim, ""))
 
 	podB := newPod("pod-b", "10.0.0.2", true, map[string]string{"model.aibrix.ai/port": "8000"})
@@ -786,7 +819,7 @@ func TestSessionAffinityPostRouteUpdateRepinsExistingPin(t *testing.T) {
 // replica's local cache must converge onto the winner.
 func TestSessionAffinityRepinLeavesFresherConcurrentWinnerAlone(t *testing.T) {
 	router, mr := newTestSessionAffinityRedis(t)
-	cacheKey := sessionCacheKey("model1", "repin-race")
+	cacheKey := sessionCacheKey("model1", "repin-race", false)
 	key := sessionAffinityRedisKey(cacheKey)
 
 	require.NoError(t, mr.Set(key, "10.0.0.3:8000"))
@@ -812,7 +845,7 @@ func TestSessionAffinityRepinLeavesFresherConcurrentWinnerAlone(t *testing.T) {
 // instead of leaving the session unpinned.
 func TestSessionAffinityRepinAttachesExpiredKey(t *testing.T) {
 	router, mr := newTestSessionAffinityRedis(t)
-	cacheKey := sessionCacheKey("model1", "repin-expired")
+	cacheKey := sessionCacheKey("model1", "repin-expired", false)
 	key := sessionAffinityRedisKey(cacheKey)
 
 	router.storeSessionKeyLocal(cacheKey, "10.0.0.2:8000", false)
@@ -834,7 +867,7 @@ func TestSessionAffinityRepinAttachesExpiredKey(t *testing.T) {
 // observed, the repin replaces it with a fresh TTL and confirms the local entry.
 func TestSessionAffinityRepinSwapsObservedOldAddr(t *testing.T) {
 	router, mr := newTestSessionAffinityRedis(t)
-	cacheKey := sessionCacheKey("model1", "repin-swap")
+	cacheKey := sessionCacheKey("model1", "repin-swap", false)
 	key := sessionAffinityRedisKey(cacheKey)
 
 	require.NoError(t, mr.Set(key, "10.0.0.1:8000"))
@@ -860,7 +893,7 @@ func TestSessionAffinityRepinSwapsObservedOldAddr(t *testing.T) {
 func TestSessionAffinityResolveRepinDoesNotClobberFresherClaim(t *testing.T) {
 	router, mr := newTestSessionAffinityRedis(t)
 	const sessionKey = "resolve-repin-race"
-	cacheKey := sessionCacheKey("model1", sessionKey)
+	cacheKey := sessionCacheKey("model1", sessionKey, false)
 	key := sessionAffinityRedisKey(cacheKey)
 	ctx := types.NewRoutingContext(context.Background(), "test", "model1", "", "", "")
 	ctx.ReqHeaders = map[string]string{constants.HeaderSessionKey: sessionKey}
@@ -900,7 +933,7 @@ func TestSessionAffinityPostRouteUpdateSlidesTTL(t *testing.T) {
 	routerA, mr := newTestSessionAffinityRedis(t)
 	routerB := &sessionAffinityRouter{redisClient: routerA.redisClient}
 	const sessionKey = "post-route-ttl"
-	cacheKey := sessionCacheKey("model1", sessionKey)
+	cacheKey := sessionCacheKey("model1", sessionKey, false)
 
 	podA := newPod("pod-a", "10.0.0.1", true, map[string]string{"model.aibrix.ai/port": "8000"})
 	require.True(t, routerA.persistSessionKeyToRedis(cacheKey, "10.0.0.1:8000", writeClaim, ""))
@@ -924,7 +957,7 @@ func TestSessionAffinityPostRouteUpdateSlidesTTL(t *testing.T) {
 func TestSessionAffinityResolveReportsPersistIntent(t *testing.T) {
 	ctx := types.NewRoutingContext(context.Background(), "test", "model1", "", "", "")
 	ctx.ReqHeaders = map[string]string{constants.HeaderSessionKey: "write-intent"}
-	cacheKey := sessionCacheKey("model1", "write-intent")
+	cacheKey := sessionCacheKey("model1", "write-intent", false)
 
 	podA := newPod("pod-a", "10.0.0.1", true, map[string]string{"model.aibrix.ai/port": "8000"})
 	podB := newPod("pod-b", "10.0.0.2", true, map[string]string{"model.aibrix.ai/port": "8000"})
@@ -974,7 +1007,7 @@ func TestSessionAffinityResolveReportsPersistIntent(t *testing.T) {
 // newer pin instead of keeping the stale one.
 func TestSessionAffinityRefreshDoesNotRevertNewerRepin(t *testing.T) {
 	router, mr := newTestSessionAffinityRedis(t)
-	cacheKey := sessionCacheKey("model1", "refresh-repin-race")
+	cacheKey := sessionCacheKey("model1", "refresh-repin-race", false)
 	key := sessionAffinityRedisKey(cacheKey)
 
 	// This replica carries the session on pod-a and would slide its pin...
@@ -1006,7 +1039,7 @@ func TestSessionAffinityRefreshDoesNotRevertNewerRepin(t *testing.T) {
 // re-claims it. Nothing is overwritten: the attach only happens on a missing key.
 func TestSessionAffinityRefreshReattachesLostPin(t *testing.T) {
 	router, mr := newTestSessionAffinityRedis(t)
-	cacheKey := sessionCacheKey("model1", "refresh-reattach")
+	cacheKey := sessionCacheKey("model1", "refresh-reattach", false)
 	key := sessionAffinityRedisKey(cacheKey)
 
 	require.True(t, router.persistSessionKeyToRedis(cacheKey, "10.0.0.1:8000", writeClaim, ""))
@@ -1025,7 +1058,7 @@ func TestSessionAffinityRefreshReattachesLostPin(t *testing.T) {
 // pushed back out on every refresh.
 func TestSessionAffinityRefreshExtendsMatchingPin(t *testing.T) {
 	router, mr := newTestSessionAffinityRedis(t)
-	cacheKey := sessionCacheKey("model1", "refresh-extend")
+	cacheKey := sessionCacheKey("model1", "refresh-extend", false)
 	key := sessionAffinityRedisKey(cacheKey)
 
 	require.True(t, router.persistSessionKeyToRedis(cacheKey, "10.0.0.1:8000", writeClaim, ""))
@@ -1043,7 +1076,7 @@ func TestSessionAffinityRefreshExtendsMatchingPin(t *testing.T) {
 // the caller can converge on the value that rejected the refresh without a second read.
 func TestSessionAffinityRefreshScriptReply(t *testing.T) {
 	router, mr := newTestSessionAffinityRedis(t)
-	cacheKey := sessionCacheKey("model1", "refresh-script-reply")
+	cacheKey := sessionCacheKey("model1", "refresh-script-reply", false)
 	key := sessionAffinityRedisKey(cacheKey)
 	run := func() []interface{} {
 		reply, err := sessionKeyRefreshScript.Run(context.Background(), router.redisClient,
@@ -1128,7 +1161,7 @@ func pinnedAwayFromRendezvous(t *testing.T, mr *miniredis.Miniredis, sessionKey 
 	if rendezvousAddr == pinnedAddr {
 		pinnedAddr = "10.0.0.2:8000"
 	}
-	require.NoError(t, mr.Set(sessionAffinityRedisKey(sessionCacheKey("model1", sessionKey)), pinnedAddr))
+	require.NoError(t, mr.Set(sessionAffinityRedisKey(sessionCacheKey("model1", sessionKey, false)), pinnedAddr))
 	return pods, pinnedAddr, rendezvousAddr
 }
 
@@ -1288,7 +1321,7 @@ func TestSessionAffinityRefreshFailsClosedOnUnexpectedReply(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			router, _ := newTestSessionAffinityRedis(t)
 			router.redisClient.AddHook(scriptReplyHook{reply: tc.reply})
-			cacheKey := sessionCacheKey("model1", "unexpected-reply")
+			cacheKey := sessionCacheKey("model1", "unexpected-reply", false)
 			router.storeSessionKeyLocal(cacheKey, "10.0.0.1:8000", false)
 
 			assert.False(t, router.persistSessionKeyToRedis(cacheKey, "10.0.0.1:8000", writeRefresh, ""))
@@ -1305,7 +1338,7 @@ func TestSessionAffinityRefreshFailsClosedOnUnexpectedReply(t *testing.T) {
 func TestSessionAffinityRefreshRedisErrorLeavesEntry(t *testing.T) {
 	router, _ := newTestSessionAffinityRedis(t)
 	router.redisClient.AddHook(failCommandHook{fail: map[string]bool{"evalsha": true, "eval": true}, err: errors.New("boom")})
-	cacheKey := sessionCacheKey("model1", "refresh-error")
+	cacheKey := sessionCacheKey("model1", "refresh-error", false)
 	router.storeSessionKeyLocal(cacheKey, "10.0.0.1:8000", false)
 
 	assert.False(t, router.persistSessionKeyToRedis(cacheKey, "10.0.0.1:8000", writeRefresh, ""))
@@ -1320,7 +1353,7 @@ func TestSessionAffinityRefreshRedisErrorLeavesEntry(t *testing.T) {
 // replica landed after all: the entry is confirmed and the pin's TTL slides back out.
 func TestSessionAffinityLostClaimToOwnAddressConfirmsAndSlidesTTL(t *testing.T) {
 	router, mr := newTestSessionAffinityRedis(t)
-	cacheKey := sessionCacheKey("model1", "lost-claim-own-addr")
+	cacheKey := sessionCacheKey("model1", "lost-claim-own-addr", false)
 	key := sessionAffinityRedisKey(cacheKey)
 	require.NoError(t, mr.Set(key, "10.0.0.1:8000"))
 	mr.SetTTL(key, time.Minute)
@@ -1339,7 +1372,7 @@ func TestSessionAffinityLostClaimToOwnAddressConfirmsAndSlidesTTL(t *testing.T) 
 // A lost claim leaves the local entry alone when the read-back fails: the sync pass converges it.
 func TestSessionAffinityLostClaimReadErrorLeavesEntry(t *testing.T) {
 	router, mr := newTestSessionAffinityRedis(t)
-	cacheKey := sessionCacheKey("model1", "lost-claim-read-error")
+	cacheKey := sessionCacheKey("model1", "lost-claim-read-error", false)
 	require.NoError(t, mr.Set(sessionAffinityRedisKey(cacheKey), "10.0.0.2:8000"))
 	router.redisClient.AddHook(failCommandHook{fail: map[string]bool{"get": true}, err: errors.New("boom")})
 	router.storeSessionKeyLocal(cacheKey, "10.0.0.1:8000", false)
@@ -1365,7 +1398,7 @@ func TestSessionAffinityLostClaimLeavesNewerLocalStateAlone(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			router, mr := newTestSessionAffinityRedis(t)
-			cacheKey := sessionCacheKey("model1", "lost-claim-newer-local")
+			cacheKey := sessionCacheKey("model1", "lost-claim-newer-local", false)
 			require.NoError(t, mr.Set(sessionAffinityRedisKey(cacheKey), "10.0.0.2:8000"))
 			router.storeSessionKeyLocal(cacheKey, tc.localAddr, tc.confirmed)
 
@@ -1380,7 +1413,7 @@ func TestSessionAffinityLostClaimLeavesNewerLocalStateAlone(t *testing.T) {
 
 	t.Run("no local entry", func(t *testing.T) {
 		router, mr := newTestSessionAffinityRedis(t)
-		cacheKey := sessionCacheKey("model1", "lost-claim-no-local")
+		cacheKey := sessionCacheKey("model1", "lost-claim-no-local", false)
 		require.NoError(t, mr.Set(sessionAffinityRedisKey(cacheKey), "10.0.0.2:8000"))
 
 		router.reconcileLostClaim(cacheKey, "10.0.0.1:8000")
@@ -1391,7 +1424,7 @@ func TestSessionAffinityLostClaimLeavesNewerLocalStateAlone(t *testing.T) {
 }
 
 func TestSessionAffinityObserveSessionKeyAddr(t *testing.T) {
-	cacheKey := sessionCacheKey("model1", "observe")
+	cacheKey := sessionCacheKey("model1", "observe", false)
 
 	t.Run("confirmed local entry wins without a Redis read", func(t *testing.T) {
 		router, mr := newTestSessionAffinityRedis(t)
@@ -1425,7 +1458,7 @@ func TestSessionAffinityObserveSessionKeyAddr(t *testing.T) {
 // for; anything else is newer local state that the write must not touch.
 func TestSessionAffinityConvergenceSkipsOtherLocalState(t *testing.T) {
 	router, _ := newTestSessionAffinityRedis(t)
-	cacheKey := sessionCacheKey("model1", "convergence")
+	cacheKey := sessionCacheKey("model1", "convergence", false)
 
 	router.reconcileStaleRefresh(cacheKey, "10.0.0.1:8000", "10.0.0.2:8000")
 	router.markSessionKeyConfirmed(cacheKey, "10.0.0.1:8000")
@@ -1450,7 +1483,7 @@ func TestSessionAffinityConvergenceSkipsOtherLocalState(t *testing.T) {
 }
 
 func TestSessionAffinityStoreSessionKeyLocal(t *testing.T) {
-	cacheKey := sessionCacheKey("model1", "store")
+	cacheKey := sessionCacheKey("model1", "store", false)
 
 	t.Run("same address never lowers confirmed", func(t *testing.T) {
 		router, _ := newTestSessionAffinityRedis(t)
@@ -1604,7 +1637,7 @@ func TestSessionSyncPreservesConcurrentFinalTarget(t *testing.T) {
 			router, mr := newTestSessionAffinityRedis(t)
 			const key = "long-agent-session"
 			const addrA, addrB = "10.0.0.1:8000", "10.0.0.2:8000"
-			cacheKey := sessionCacheKey("model1", key)
+			cacheKey := sessionCacheKey("model1", key, false)
 			router.storeSessionKeyLocal(cacheKey, addrA, true)
 			if !redisMiss {
 				require.NoError(t, mr.Set(sessionAffinityRedisKey(cacheKey), addrA))
@@ -1660,7 +1693,7 @@ func TestSessionSyncDoesNotRestoreRemovedEntry(t *testing.T) {
 func TestSessionSyncPreservesSameAddressUpdate(t *testing.T) {
 	router, mr := newTestSessionAffinityRedis(t)
 	const key, addr = "refreshed-session", "10.0.0.1:8000"
-	cacheKey := sessionCacheKey("model1", key)
+	cacheKey := sessionCacheKey("model1", key, false)
 	router.storeSessionKeyLocal(cacheKey, addr, false)
 	// Another replica had changed Redis. The local request repins to the same
 	// local address while sync holds that other replica's older value.
