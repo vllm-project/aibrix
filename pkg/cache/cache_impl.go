@@ -42,7 +42,12 @@ import (
 //	error: Error if pod doesn't exist
 func (c *Store) GetPod(podName, podNamespace string) (*v1.Pod, error) {
 	key := utils.GeneratePodKey(podNamespace, podName)
+	// updatePod replaces a pod as a delete followed by a re-add under the write
+	// lock, so a lock-free Load can land between the two and miss a pod that never
+	// left. Holding the read lock waits that window out (#3722).
+	c.mu.RLock()
 	metaPod, ok := c.metaPods.Load(key)
+	c.mu.RUnlock()
 	if !ok {
 		return nil, fmt.Errorf("key does not exist in the cache: %s", key)
 	}
