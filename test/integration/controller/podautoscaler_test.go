@@ -346,6 +346,56 @@ var _ = ginkgo.Describe("PodAutoscaler controller test", func() {
 		}
 	}
 
+	ginkgo.DescribeTable("scales a Deployment on the Omni video queue",
+		func(strategy autoscalingv1alpha1.ScalingStrategyType) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/metrics" {
+					http.NotFound(w, r)
+					return
+				}
+				_, _ = w.Write([]byte(`# TYPE vllm_omni:num_requests_running gauge
+vllm_omni:num_requests_running{model_name="/models/Wan"} 1
+# TYPE vllm_omni:num_requests_waiting gauge
+vllm_omni:num_requests_waiting{model_name="/models/Wan"} 4
+`))
+			}))
+			ginkgo.DeferCleanup(server.Close)
+			endpoint, err := url.Parse(server.URL)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			const deploymentName = "omni-video"
+			deployment := createDeployment(deploymentName, ns.Name, 1)
+			createPodWithReadiness("wan-pod", ns.Name, deployment.Spec.Selector.MatchLabels, true, endpoint.Hostname())
+
+			pa := wrapper.MakePodAutoscaler(deploymentName).
+				Namespace(ns.Name).
+				ScalingStrategy(strategy).
+				MinReplicas(1).
+				MaxReplicas(2).
+				ScaleTargetRefWithKind("Deployment", "apps/v1", deploymentName)
+			for _, metric := range []string{"num_requests_running", "num_requests_waiting"} {
+				pa.AddMetricSource(autoscalingv1alpha1.MetricSource{
+					MetricSourceType: autoscalingv1alpha1.POD,
+					ProtocolType:     autoscalingv1alpha1.HTTP,
+					Port:             endpoint.Port(),
+					Path:             "metrics",
+					TargetMetric:     metric,
+					TargetValue:      "1",
+				})
+			}
+			gomega.Expect(k8sClient.Create(ctx, pa.Obj())).To(gomega.Succeed())
+			ginkgo.DeferCleanup(k8sClient.Delete, ctx, pa.Obj())
+
+			gomega.Eventually(func(g gomega.Gomega) {
+				var current appsv1.Deployment
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(deployment), &current)).To(gomega.Succeed())
+				g.Expect(current.Spec.Replicas).To(gomega.HaveValue(gomega.Equal(int32(2))))
+			}, 15*time.Second, 250*time.Millisecond).Should(gomega.Succeed())
+		},
+		ginkgo.Entry("with KPA", autoscalingv1alpha1.KPA),
+		ginkgo.Entry("with APA", autoscalingv1alpha1.APA),
+	)
+
 	ginkgo.DescribeTable("test PodAutoscaler creation and reconciliation",
 		func(tc *testValidatingCase) {
 			pa := tc.makePodAutoscaler()

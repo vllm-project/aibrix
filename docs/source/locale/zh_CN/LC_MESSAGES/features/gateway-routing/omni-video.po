@@ -623,3 +623,11 @@ msgstr ":doc:`../../production/gateway`"
 #: ../../source/features/gateway-routing/omni-video.rst:308
 msgid "Redis configuration required for cross-replica video job lookup."
 msgstr "跨副本查找视频任务所需的 Redis 配置。"
+
+#: ../../source/features/gateway-routing/omni-video.rst:314
+msgid ":ref:`omni-async-video-autoscaling`"
+msgstr ":ref:`omni-async-video-autoscaling`"
+
+#: ../../source/features/gateway-routing/omni-video.rst:315
+msgid "Configure PodAutoscaler with the engine's async video load metrics."
+msgstr "使用引擎的异步视频负载指标配置 PodAutoscaler。"
