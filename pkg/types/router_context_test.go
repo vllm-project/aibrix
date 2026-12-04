@@ -250,4 +250,33 @@ var _ = Describe("RouterContext", func() {
 		// nolint: errcheck
 		shouldNotBlock(func() { ctx.GetError() }, 100*time.Millisecond)
 	})
+
+	It("should track ReqBody mutation via InitReqBody/SetReqBody and reset across pool reuse", func() {
+		ctx := NewRoutingContext(context.Background(), "algorithm", "model", "message", "r1", "")
+		Expect(ctx.ReqBodyMutated()).To(BeFalse())
+
+		orig := []byte(`{"model":"m"}`)
+		ctx.InitReqBody(orig)
+		Expect(ctx.ReqBody).To(Equal(orig))
+		Expect(ctx.ReqBodyMutated()).To(BeFalse())
+
+		// Even an in-place edit that keeps the same backing array and length
+		// is reported as mutated once SetReqBody is called.
+		orig[10] = 'x'
+		ctx.SetReqBody(orig)
+		Expect(ctx.ReqBodyMutated()).To(BeTrue())
+
+		// InitReqBody clears the flag on a reused context.
+		ctx.InitReqBody([]byte(`{"model":"m2"}`))
+		Expect(ctx.ReqBodyMutated()).To(BeFalse())
+
+		// Returning a mutated context to the pool must not leak the flag.
+		ctx.SetReqBody([]byte(`{"model":"m2","priority":1}`))
+		Expect(ctx.ReqBodyMutated()).To(BeTrue())
+		ctx.Delete()
+
+		reused := NewRoutingContext(context.Background(), "algorithm", "model", "message", "r2", "")
+		Expect(reused.ReqBodyMutated()).To(BeFalse())
+		reused.Delete()
+	})
 })

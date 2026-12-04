@@ -161,7 +161,7 @@ func (h *TRTLLMHandler) AugmentPrefillRequest(
 			return nil, err
 		}
 		// Commit only after both bodies are ready, before either leg can run.
-		routingCtx.ReqBody = decodeBody
+		routingCtx.SetReqBody(decodeBody)
 		return prefillBody, nil
 	}
 	params := fmt.Sprintf(`{"request_type":"context_only","disagg_request_id":%d}`, GetDisaggRequestID(trtMachineID))
@@ -271,7 +271,7 @@ func (h *TRTLLMHandler) MergePrefillResponse(
 	if err != nil {
 		return fmt.Errorf("failed to update request body: %w", err)
 	}
-	routingCtx.ReqBody = updatedReqBody
+	routingCtx.SetReqBody(updatedReqBody)
 
 	klog.InfoS("updated routing context with disaggregated_params (TensorRT-LLM)",
 		"request_id", routingCtx.RequestID,

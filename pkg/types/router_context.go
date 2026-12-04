@@ -174,8 +174,14 @@ type RoutingContext struct {
 	// using Message. Read it through PrefixText.
 	PrefixMatchText string
 
-	ReqHeaders       map[string]string
+	ReqHeaders map[string]string
+	// ReqBody holds the request body bytes received from Envoy (initialized via
+	// InitReqBody in HandleRequestBody). Any gateway stage that modifies the
+	// forwarded request body must update it via SetReqBody so HandleRequestBody
+	// emits a BodyMutation; leaving it unmodified lets Envoy forward its
+	// buffered body without an extra gRPC echo.
 	ReqBody          []byte
+	reqBodyMutated   bool
 	ReqPath          string
 	ReqConfigProfile string
 	// ModelConfig is the model config JSON that discovery supplied for Model as
@@ -630,6 +636,7 @@ func (r *RoutingContext) reset(ctx context.Context, algorithms RoutingAlgorithm,
 	r.ReqConfigProfile = ""
 	r.ModelConfig = ""
 	r.ReqBody = []byte{}
+	r.reqBodyMutated = false
 	r.AsyncJobBackendID = ""
 	r.PrefillStartTime = time.Time{}
 	r.PrefillEndTime = time.Time{}
@@ -686,6 +693,27 @@ func (r *RoutingContext) reset(ctx context.Context, algorithms RoutingAlgorithm,
 // empty key, which is unsafe to use as a tracker key; those contexts never reach the trackers.
 func (r *RoutingContext) TrackerKey() string {
 	return r.trackerKey
+}
+
+// InitReqBody stores the original request body received from Envoy and clears
+// the mutated flag. Gateway stages that rewrite the forwarded body must call
+// SetReqBody instead.
+func (r *RoutingContext) InitReqBody(body []byte) {
+	r.ReqBody = body
+	r.reqBodyMutated = false
+}
+
+// SetReqBody replaces ReqBody and marks it as modified so the gateway emits a
+// BodyMutation when forwarding the request upstream.
+func (r *RoutingContext) SetReqBody(body []byte) {
+	r.ReqBody = body
+	r.reqBodyMutated = true
+}
+
+// ReqBodyMutated reports whether any gateway stage modified ReqBody via
+// SetReqBody since InitReqBody or reset.
+func (r *RoutingContext) ReqBodyMutated() bool {
+	return r.reqBodyMutated
 }
 
 func (r *RoutingContext) debugWait() {

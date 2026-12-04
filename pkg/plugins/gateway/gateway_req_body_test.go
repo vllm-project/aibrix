@@ -27,6 +27,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1516,7 +1517,8 @@ func TestHandleRequestBody_ScoreReachesABackendPodUnchanged(t *testing.T) {
 	assert.Equal(t, "rank these", routingCtx.Message)
 
 	common := resp.GetRequestBody().GetResponse()
-	assert.Equal(t, body, common.GetBodyMutation().GetBody())
+	assert.Nil(t, common.GetBodyMutation(), "unchanged body must pass through without a BodyMutation")
+	assert.Equal(t, body, routingCtx.ReqBody)
 	var targetPod string
 	for _, h := range common.GetHeaderMutation().GetSetHeaders() {
 		if h.Header.Key == HeaderTargetPod {
@@ -1565,7 +1567,8 @@ func TestHandleRequestBody_AudioSpeechReachesABackendPodUnchanged(t *testing.T) 
 	assert.Equal(t, "Hello world", routingCtx.Message)
 
 	common := resp.GetRequestBody().GetResponse()
-	assert.Equal(t, body, common.GetBodyMutation().GetBody())
+	assert.Nil(t, common.GetBodyMutation(), "unchanged body must pass through without a BodyMutation")
+	assert.Equal(t, body, routingCtx.ReqBody)
 	var targetPod string
 	for _, h := range common.GetHeaderMutation().GetSetHeaders() {
 		if h.Header.Key == HeaderTargetPod {
@@ -1614,7 +1617,8 @@ func TestHandleRequestBody_AudioGenerateReachesABackendPodUnchanged(t *testing.T
 	assert.Equal(t, "The sound of rain", routingCtx.Message)
 
 	common := resp.GetRequestBody().GetResponse()
-	assert.Equal(t, body, common.GetBodyMutation().GetBody())
+	assert.Nil(t, common.GetBodyMutation(), "unchanged body must pass through without a BodyMutation")
+	assert.Equal(t, body, routingCtx.ReqBody)
 	var targetPod string
 	for _, h := range common.GetHeaderMutation().GetSetHeaders() {
 		if h.Header.Key == HeaderTargetPod {
@@ -1663,7 +1667,8 @@ func TestHandleRequestBody_AudioSpeechBatchReachesABackendPodUnchanged(t *testin
 	assert.Equal(t, "First sentence.\nSecond sentence.\nUse a reference clip.", routingCtx.Message)
 
 	common := resp.GetRequestBody().GetResponse()
-	assert.Equal(t, body, common.GetBodyMutation().GetBody())
+	assert.Nil(t, common.GetBodyMutation(), "unchanged body must pass through without a BodyMutation")
+	assert.Equal(t, body, routingCtx.ReqBody)
 	var targetPod string
 	for _, h := range common.GetHeaderMutation().GetSetHeaders() {
 		if h.Header.Key == HeaderTargetPod {
@@ -1712,7 +1717,8 @@ func TestHandleRequestBody_ChatCompletionsBatchReachesABackendPodUnchanged(t *te
 	assert.Equal(t, "What is the capital of France?\nBe brief. What is the capital of Japan?", routingCtx.Message)
 
 	common := resp.GetRequestBody().GetResponse()
-	assert.Equal(t, body, common.GetBodyMutation().GetBody())
+	assert.Nil(t, common.GetBodyMutation(), "unchanged body must pass through without a BodyMutation")
+	assert.Equal(t, body, routingCtx.ReqBody)
 	var targetPod string
 	for _, h := range common.GetHeaderMutation().GetSetHeaders() {
 		if h.Header.Key == HeaderTargetPod {
@@ -2531,4 +2537,82 @@ func TestValidateRequestBody_ModelDoesNotPinRequestBody(t *testing.T) {
 				"model keeps %d bytes of the %d-byte request body reachable", retained, paddingBytes)
 		})
 	}
+}
+
+func TestHandleRequestBody_ConditionalBodyMutation(t *testing.T) {
+	cache.InitForTest()
+	routingalgorithms.Init()
+
+	podList := &utils.PodArray{
+		Pods: []*v1.Pod{
+			readyPod("pod-a", "default", "1.2.3.4"),
+			readyPod("pod-b", "default", "4.5.6.7"),
+		},
+	}
+
+	t.Run("unchanged routed request omits BodyMutation and keeps content-length", func(t *testing.T) {
+		mockCache := &MockCache{Cache: cache.NewForTest()}
+		mockCache.On("HasModel", "test-model").Return(true)
+		mockCache.On("ListPodsByModel", "test-model").Return(podList, nil)
+		mockCache.On("AddRequestCount", mock.Anything, mock.Anything, "test-model").Return(int64(1))
+		mockCache.On("GetMetricValueByPod", mock.Anything, mock.Anything, mock.Anything).
+			Return(&metrics.SimpleMetricValue{Value: 0}, nil).Maybe()
+
+		server := &Server{cache: mockCache, modelRateLimiter: ratelimiter.NewNoopRateLimiter()}
+		body := []byte(`{"model":"test-model","messages":[{"role":"user","content":"hello"}]}`)
+		req := &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_RequestBody{
+				RequestBody: &extProcPb.HttpBody{Body: body},
+			},
+		}
+		routingCtx := types.NewRoutingContext(context.Background(), "", "", "", "req-unchanged", "u")
+		routingCtx.ReqPath = PathChatCompletions
+		routingCtx.ReqHeaders[HeaderRoutingStrategy] = string(routingalgorithms.RouterRandom)
+
+		resp, _, _, _ := server.HandleRequestBody(context.Background(), routingCtx, "req-unchanged", req, utils.User{Name: "u"})
+		require.Nil(t, resp.GetImmediateResponse())
+		common := resp.GetRequestBody().GetResponse()
+		assert.Nil(t, common.GetBodyMutation())
+		assert.False(t, routingCtx.ReqBodyMutated())
+		assertHeaderRawValue(t, common.GetHeaderMutation().GetSetHeaders(), "content-length", strconv.Itoa(len(body)))
+	})
+
+	t.Run("router calling SetReqBody emits BodyMutation even for same-length in-place edit", func(t *testing.T) {
+		mockCache := &MockCache{Cache: cache.NewForTest()}
+		mockCache.On("HasModel", "test-model").Return(true)
+		mockCache.On("ListPodsByModel", "test-model").Return(podList, nil)
+		mockCache.On("AddRequestCount", mock.Anything, mock.Anything, "test-model").Return(int64(1))
+		mockCache.On("GetMetricValueByPod", mock.Anything, mock.Anything, mock.Anything).
+			Return(&metrics.SimpleMetricValue{Value: 0}, nil).Maybe()
+
+		mr := new(mockRouter)
+		mr.On("Route", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+			rc := args.Get(0).(*types.RoutingContext)
+			// Mutate in place (same backing array and length) and signal via SetReqBody.
+			idx := bytes.Index(rc.ReqBody, []byte("hello"))
+			require.GreaterOrEqual(t, idx, 0)
+			copy(rc.ReqBody[idx:idx+5], "world")
+			rc.SetReqBody(rc.ReqBody)
+		}).Return("1.2.3.4:8000", nil).Once()
+		registerTestRouter(mr)
+
+		server := &Server{cache: mockCache, modelRateLimiter: ratelimiter.NewNoopRateLimiter()}
+		body := []byte(`{"model":"test-model","messages":[{"role":"user","content":"hello"}]}`)
+		req := &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_RequestBody{
+				RequestBody: &extProcPb.HttpBody{Body: body},
+			},
+		}
+		routingCtx := types.NewRoutingContext(context.Background(), "", "", "", "req-mutated", "u")
+		routingCtx.ReqPath = PathChatCompletions
+		routingCtx.ReqHeaders[HeaderRoutingStrategy] = string(TestRouterAlgorithm)
+
+		resp, _, _, _ := server.HandleRequestBody(context.Background(), routingCtx, "req-mutated", req, utils.User{Name: "u"})
+		require.Nil(t, resp.GetImmediateResponse())
+		common := resp.GetRequestBody().GetResponse()
+		require.NotNil(t, common.GetBodyMutation())
+		assert.Contains(t, string(common.GetBodyMutation().GetBody()), `"world"`)
+		assert.True(t, routingCtx.ReqBodyMutated())
+		assertHeaderRawValue(t, common.GetHeaderMutation().GetSetHeaders(), "content-length", strconv.Itoa(len(common.GetBodyMutation().GetBody())))
+	})
 }

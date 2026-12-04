@@ -356,7 +356,8 @@ func TestHandleVideoJobSubResource_PinsAndClearsRouteCache(t *testing.T) {
 
 	common := resp.GetRequestBody().GetResponse()
 	assert.True(t, common.GetClearRouteCache(), "bodyful follow-up must rematch after applying its pin headers and rewritten path")
-	assert.Equal(t, reqBody, common.GetBodyMutation().GetBody())
+	assert.Nil(t, common.GetBodyMutation(), "unchanged follow-up body must pass through without a BodyMutation")
+	assert.Equal(t, reqBody, routingCtx.ReqBody)
 	set := common.GetHeaderMutation().GetSetHeaders()
 	assertHeaderRawValue(t, set, HeaderRoutingStrategy, videoJobAffinityLabel)
 	assertHeaderRawValue(t, set, HeaderTargetPod, "10.0.0.5:8000")

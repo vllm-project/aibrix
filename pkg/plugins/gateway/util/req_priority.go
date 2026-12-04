@@ -86,6 +86,6 @@ func ApplyPriorityTier(routingCtx *types.RoutingContext, tier string) {
 		klog.V(4).InfoS("request priority not applied", "requestID", routingCtx.RequestID, "tier", tier, "error", err)
 		return
 	}
-	routingCtx.ReqBody = rewritten
+	routingCtx.SetReqBody(rewritten)
 	klog.V(4).InfoS("request priority applied", "requestID", routingCtx.RequestID, "tier", tier, "priority", priority)
 }
