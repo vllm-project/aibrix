@@ -32,6 +32,9 @@ const (
 	// Example: "model.aibrix.ai/metric-port": "8000"
 	ModelLabelMetricPort = "model.aibrix.ai/metric-port"
 
+	// ModelLabelServingSignalsPort enables the Gateway's model-serving-signals scrape on a Pod.
+	ModelLabelServingSignalsPort = "model.aibrix.ai/serving-signals-port"
+
 	// ModelLabelPort is the label for specifying the service port
 	// Example: "model.aibrix.ai/port": "8080"
 	ModelLabelPort = "model.aibrix.ai/port"

@@ -398,7 +398,6 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 		ctx, cancel := context.WithTimeout(context.Background(), podMetricsFetchTimeout)
 		podMetricPort := getPodMetricPort(pod)
 		func() {
-			defer c.finishPodMetricsScheduling(pod)
 			defer cancel()
 
 			// Use centralized typed metrics fetcher for better engine abstraction and error handling
@@ -487,6 +486,8 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 				"modelMetrics", len(result.ModelMetrics),
 				"errors", len(result.Errors))
 		}()
+		c.scrapeServingSignals(pod)
+		c.finishPodMetricsScheduling(pod)
 	}
 }
 
@@ -713,7 +714,15 @@ func copyPodMetricInventory(source, destination *Pod) {
 		destination.Metrics.Store(metricName, record)
 		return true
 	})
+	sameServingSignalsSource := source.Labels[constants.ModelLabelServingSignalsPort] == destination.Labels[constants.ModelLabelServingSignalsPort] &&
+		metrics.GetEngineType(*source.Pod) == metrics.GetEngineType(*destination.Pod)
 	source.ModelMetrics.Range(func(key string, record MetricRecord) bool {
+		if !sameServingSignalsSource {
+			_, metricName := parseModelMetricKey(key)
+			if isServingSignal(metricName) {
+				return true
+			}
+		}
 		destination.ModelMetrics.Store(key, record)
 		return true
 	})

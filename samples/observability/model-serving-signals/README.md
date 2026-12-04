@@ -316,6 +316,27 @@ for i in "${!paused_deployments[@]}"; do
 done
 ```
 
+## Use the standard queue metric for Gateway routing
+
+For a unified, single-model vLLM or SGLang Deployment, add the exporter port to
+the Pod template to let the Gateway collect the five standard signals.
+
+```yaml
+spec:
+  template:
+    metadata:
+      labels:
+        model.aibrix.ai/serving-signals-port: "9464"
+```
+
+The Gateway continues to collect native metrics at the existing engine metrics
+port. The `load-balance` strategy uses the standard queue length when
+`loadBalance.queuedWeight` is positive and the reading is available and fresh.
+An observed queue length of zero is valid. If the exporter is unavailable or the
+queue metric is missing, invalid, or older than
+`AIBRIX_ROUTING_METRIC_STALE_THRESHOLD_MS`, the strategy uses the native queue
+length. Remove the label to return to native-only collection.
+
 ## Clean up the sample
 
 If you deployed a PD example, delete it using the steps above. Then remove
