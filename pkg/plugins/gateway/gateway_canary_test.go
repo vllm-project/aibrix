@@ -145,14 +145,15 @@ func routedTargetPod(resp *extProcPb.ProcessingResponse) string {
 }
 
 func TestHandleRequestHeaders_Canary(t *testing.T) {
-	requestWithCanary := func(value string) *extProcPb.ProcessingRequest {
+	requestWithCanary := func(values ...string) *extProcPb.ProcessingRequest {
+		headers := []*configPb.HeaderValue{{Key: pathKey, RawValue: []byte(PathChatCompletions)}}
+		for _, value := range values {
+			headers = append(headers, &configPb.HeaderValue{Key: HeaderCanary, RawValue: []byte(value)})
+		}
 		return &extProcPb.ProcessingRequest{
 			Request: &extProcPb.ProcessingRequest_RequestHeaders{
 				RequestHeaders: &extProcPb.HttpHeaders{
-					Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
-						{Key: pathKey, RawValue: []byte(PathChatCompletions)},
-						{Key: HeaderCanary, RawValue: []byte(value)},
-					}},
+					Headers: &configPb.HeaderMap{Headers: headers},
 				},
 			},
 		}
@@ -191,6 +192,18 @@ func TestHandleRequestHeaders_Canary(t *testing.T) {
 		}
 	})
 
+	t.Run("duplicate headers are rejected regardless of order", func(t *testing.T) {
+		for _, values := range [][]string{{"false", "true"}, {"true", "false"}, {"true", "true"}} {
+			server := &Server{canaryRouting: true}
+			resp, _, _, routingCtx, _ := server.HandleRequestHeaders(context.Background(), "req-dup", rootSpan, requestWithCanary(values...))
+			immediate := resp.GetImmediateResponse()
+			require.NotNil(t, immediate, "values %v", values)
+			assert.Equal(t, envoyTypePb.StatusCode_BadRequest, immediate.GetStatus().GetCode(), "values %v", values)
+			assert.Contains(t, immediate.GetBody(), ErrorCodeInvalidCanaryHeader, "values %v", values)
+			assert.Nil(t, routingCtx)
+		}
+	})
+
 	t.Run("missing header means production", func(t *testing.T) {
 		server := &Server{canaryRouting: true}
 		req := &extProcPb.ProcessingRequest{
@@ -207,6 +220,34 @@ func TestHandleRequestHeaders_Canary(t *testing.T) {
 		require.NotNil(t, routingCtx)
 		assert.False(t, routingCtx.Canary)
 	})
+}
+
+// TestHandleAudioVoicesHeaders_StripsCanaryHeader covers the bodyless voice
+// path, which routes at RequestHeaders: it must apply the same header removal
+// as the main path instead of forwarding the gateway control header upstream.
+func TestHandleAudioVoicesHeaders_StripsCanaryHeader(t *testing.T) {
+	cache.InitForTest()
+	routing.Init()
+
+	mockCache := &MockCache{Cache: cache.NewForTest()}
+	pod := canaryTestPod("voices-canary", "ns-a", "1.2.3.5", true, EngineVLLM)
+	mockCache.On("HasModel", "tts-1").Return(true)
+	mockCache.On("ListPodsByModel", "tts-1").Return(&utils.PodArray{Pods: []*v1.Pod{pod}}, nil)
+	mockCache.On("AddRequestCount", mock.Anything, mock.Anything, "tts-1").Return(int64(1))
+	mockCache.On("GetMetricValueByPod", mock.Anything, mock.Anything, mock.Anything).
+		Return(&metrics.SimpleMetricValue{Value: 0}, nil).Maybe()
+
+	server := &Server{cache: mockCache, canaryRouting: true}
+	req := voiceHeadersRequest(http.MethodGet, PathAudioVoices+"?model=tts-1", true,
+		&configPb.HeaderValue{Key: HeaderCanary, RawValue: []byte("true")},
+		&configPb.HeaderValue{Key: HeaderRoutingStrategy, RawValue: []byte(routing.RouterLeastRequest)})
+
+	resp, _, _, _, _ := server.HandleRequestHeaders(context.Background(), "req-voices-canary",
+		trace.SpanFromContext(context.Background()), req)
+	require.Nil(t, resp.GetImmediateResponse())
+	mutation := resp.GetRequestHeaders().GetResponse().GetHeaderMutation()
+	require.NotNil(t, mutation)
+	assert.Contains(t, mutation.GetRemoveHeaders(), HeaderCanary)
 }
 
 func TestHandleRequestBody_CanaryRoutesOnlyToCanaryPods(t *testing.T) {

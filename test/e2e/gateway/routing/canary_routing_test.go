@@ -69,6 +69,11 @@ func TestCanaryRouting(t *testing.T) {
 		return waitForDeploymentPods(t, ctx, client, namespace, app, 1)[0]
 	}
 	prodPod := readyPod(canaryProdApp)
+	canaryPod := readyPod(canaryApp)
+	// The gateway refreshes model pods asynchronously. Wait until it has observed
+	// the new fixture, otherwise a fast prod pod can make the first canary
+	// request fail with 503 before the canary pod is in the candidate list.
+	require.Equal(t, http.StatusOK, waitForCanaryStatus(t, http.StatusOK).StatusCode)
 
 	t.Run("canary request with an explicit strategy lands on a canary pod", func(t *testing.T) {
 		resp := doCanaryChat(t, map[string]string{
@@ -76,13 +81,13 @@ func TestCanaryRouting(t *testing.T) {
 			"routing-strategy": "least-request",
 		})
 		require.Equal(t, http.StatusOK, resp.StatusCode, "body: %s", resp.Body)
-		assert.Equal(t, readyPod(canaryApp), resp.Header.Get("target-pod"))
+		assert.Equal(t, canaryPod, resp.Header.Get("target-pod"))
 	})
 
 	t.Run("canary request without a routing strategy falls back to least-request", func(t *testing.T) {
 		resp := doCanaryChat(t, map[string]string{"x-aibrix-canary": "true"})
 		require.Equal(t, http.StatusOK, resp.StatusCode, "body: %s", resp.Body)
-		assert.Equal(t, readyPod(canaryApp), resp.Header.Get("target-pod"),
+		assert.Equal(t, canaryPod, resp.Header.Get("target-pod"),
 			"RouterNotSet must fall back to least-request over the canary pods")
 	})
 
@@ -94,7 +99,7 @@ func TestCanaryRouting(t *testing.T) {
 			seen[resp.Header.Get("target-pod")] = struct{}{}
 		}
 		assert.Contains(t, seen, prodPod, "production traffic must still reach production pods")
-		assert.Contains(t, seen, readyPod(canaryApp), "production traffic must still reach canary pods")
+		assert.Contains(t, seen, canaryPod, "production traffic must still reach canary pods")
 		t.Logf("production requests reached pods: %v", seen)
 	})
 
@@ -112,6 +117,9 @@ func TestCanaryRouting(t *testing.T) {
 		t.Cleanup(func() {
 			scaleDeployment(t, ctx, client, namespace, canaryDeployment, 1)
 			waitForDeploymentPods(t, ctx, client, namespace, canaryApp, 1)
+			// The restored pod is routable again only after the gateway refreshes
+			// its cache; wait here so the next subtest does not race it.
+			waitForCanaryStatus(t, http.StatusOK)
 		})
 
 		// The gateway's pod cache is refreshed asynchronously, so poll until the
@@ -136,6 +144,7 @@ func TestCanaryRouting(t *testing.T) {
 	t.Run("a canary session does not overwrite the production pin", func(t *testing.T) {
 		sessionKey := fmt.Sprintf("canary-e2e-%d", time.Now().UnixNano())
 		canaryPod := readyPod(canaryApp)
+		require.Equal(t, http.StatusOK, waitForCanaryStatus(t, http.StatusOK).StatusCode)
 
 		// Production traffic may legitimately land on a canary pod, so exclude
 		// canary pods on the pinning request to make the production pin
@@ -223,6 +232,25 @@ func doCanaryChat(t *testing.T, headers map[string]string) canaryHTTPResponse {
 	respBody, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	return canaryHTTPResponse{StatusCode: resp.StatusCode, Header: resp.Header, Body: respBody}
+}
+
+// waitForCanaryStatus polls a canary chat request until it returns want, which
+// absorbs the gateway's asynchronous pod-cache refresh around fixture changes.
+func waitForCanaryStatus(t *testing.T, want int) canaryHTTPResponse {
+	t.Helper()
+	var last canaryHTTPResponse
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		last = doCanaryChat(t, map[string]string{
+			"x-aibrix-canary":  "true",
+			"routing-strategy": "least-request",
+		})
+		if last.StatusCode == want {
+			return last
+		}
+		time.Sleep(time.Second)
+	}
+	return last
 }
 
 func applyCanaryFixture(t *testing.T, ctx context.Context, client *kubernetes.Clientset, namespace string) {

@@ -43,10 +43,15 @@ func canaryHeaderEnabled(v string) bool {
 
 // resolveCanaryRequest validates the request's canary header and reports whether
 // the request opted into canary routing. With the feature off the header is
-// ignored; with it on, any value other than "true" is a client error.
-func (s *Server) resolveCanaryRequest(requestID, value string, present bool) (bool, *extProcPb.ProcessingResponse) {
+// ignored; with it on, any value other than "true" is a client error, and so is
+// more than one header.
+func (s *Server) resolveCanaryRequest(requestID, value string, present, duplicate bool) (bool, *extProcPb.ProcessingResponse) {
 	if !s.canaryRouting || !present {
 		return false, nil
+	}
+	if duplicate {
+		klog.V(2).InfoS("rejecting request with duplicate canary headers", "requestID", requestID)
+		return false, duplicateCanaryHeaderResponse()
 	}
 	if !canaryHeaderEnabled(value) {
 		klog.V(2).InfoS("rejecting request with invalid canary header", "requestID", requestID)
@@ -128,6 +133,16 @@ func invalidCanaryHeaderResponse(value string) *extProcPb.ProcessingResponse {
 	return util.BuildErrorResponse(
 		envoyTypePb.StatusCode_BadRequest,
 		fmt.Sprintf("invalid %s header %q: only \"true\" is accepted", HeaderCanary, value),
+		ErrorCodeInvalidCanaryHeader, HeaderCanary)
+}
+
+// duplicateCanaryHeaderResponse rejects a request that carries more than one
+// x-aibrix-canary header. Accepting one of several values would make routing
+// depend on header order, so duplicates fail closed.
+func duplicateCanaryHeaderResponse() *extProcPb.ProcessingResponse {
+	return util.BuildErrorResponse(
+		envoyTypePb.StatusCode_BadRequest,
+		fmt.Sprintf("duplicate %s headers are not allowed", HeaderCanary),
 		ErrorCodeInvalidCanaryHeader, HeaderCanary)
 }
 

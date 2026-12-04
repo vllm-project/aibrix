@@ -66,6 +66,7 @@ func (s *Server) HandleRequestHeaders(ctx context.Context, requestID string, roo
 	var reqConfigProfile string
 	var canaryValue string
 	var canaryPresent bool
+	var canaryDuplicate bool
 
 	_, span := tracer.Start(ctx, "process.handle_request_headers")
 	defer span.End()
@@ -95,6 +96,11 @@ func (s *Server) HandleRequestHeaders(ctx context.Context, requestID string, roo
 			// Gateway control header, not part of ReqHeaders: it must not be
 			// forwarded to engines or copied onto PD legs. With canary routing
 			// off the header is ignored and costs nothing.
+			if canaryPresent {
+				// Duplicate values are ambiguous. Reject them instead of letting
+				// header order decide whether the request is canary.
+				canaryDuplicate = true
+			}
 			canaryValue = string(n.RawValue)
 			canaryPresent = true
 		case HeaderConfigProfile:
@@ -124,7 +130,7 @@ func (s *Server) HandleRequestHeaders(ctx context.Context, requestID string, roo
 	// Only "true" opts a request into canary routing; every other value is a
 	// client error rather than production traffic, so a typo cannot silently
 	// send canary traffic to production pods. A missing header means production.
-	canaryRequest, canaryErr := s.resolveCanaryRequest(requestID, canaryValue, canaryPresent)
+	canaryRequest, canaryErr := s.resolveCanaryRequest(requestID, canaryValue, canaryPresent, canaryDuplicate)
 	if canaryErr != nil {
 		return canaryErr, utils.User{}, rpm, nil, term
 	}
@@ -243,7 +249,7 @@ func (s *Server) handleAudioVoicesHeaders(ctx context.Context, routingCtx *types
 		Response: &extProcPb.ProcessingResponse_RequestHeaders{
 			RequestHeaders: &extProcPb.HeadersResponse{
 				Response: &extProcPb.CommonResponse{
-					HeaderMutation:  routed.GetResponse().GetHeaderMutation(),
+					HeaderMutation:  s.headerMutation(routed.GetResponse().GetHeaderMutation().GetSetHeaders()),
 					ClearRouteCache: true,
 				},
 			},
