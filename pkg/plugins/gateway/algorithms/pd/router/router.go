@@ -140,7 +140,7 @@ func decodePrefixCreditActive(policy pd.DecodeScorePolicy) bool {
 	if aibrixDecodePrefixAffinity {
 		return true
 	}
-	return policy != nil && policy.Name() == pd.DecodePolicyCacheLoad
+	return pd.DecodePolicyIncludes(policy, pd.DecodePolicyCacheLoad)
 }
 
 // DecodePrefixAffinityEnabled reports whether decode prefix crediting is on
@@ -1133,7 +1133,7 @@ func (r *pdRouter) decodePrefixMatches(routingCtx *types.RoutingContext, decodeP
 	if policy == nil {
 		policy = r.decodePolicy
 	}
-	if policy == nil || policy.Name() != pd.DecodePolicyCacheLoad || len(prefixHashes) == 0 {
+	if !pd.DecodePolicyIncludes(policy, pd.DecodePolicyCacheLoad) || len(prefixHashes) == 0 {
 		return nil
 	}
 	// Load guard: a pod that is overloaded (request count above the load cap)
@@ -1193,7 +1193,7 @@ func decodeFastPathPick(routingCtx *types.RoutingContext, targetPod *v1.Pod, dec
 	if targetPod == nil {
 		return targetPod
 	}
-	usesCacheLoad := decodePol != nil && decodePol.Name() == pd.DecodePolicyCacheLoad
+	usesCacheLoad := pd.DecodePolicyIncludes(decodePol, pd.DecodePolicyCacheLoad)
 	if !pd.UsesDecodeTokenLoad(decodePol) && !usesCacheLoad {
 		return targetPod
 	}
