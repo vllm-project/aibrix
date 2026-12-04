@@ -20,9 +20,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,6 +34,7 @@ import (
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -359,9 +364,8 @@ func TestHandleVideoJobSubResourceHeaders_ContentPathStaysStreaming(t *testing.T
 // TestHandleVideoJobSubResourceHeaders_SendsNoModeOverride: the response body
 // mode comes from the route's EnvoyExtensionPolicy (see
 // TestGatewayPluginManifest_VideoJSONResponsesAreBuffered), not from the plugin.
-// Envoy Gateway v1.2.8 leaves ext_proc's allow_mode_override off, so an override
-// sent here would be ignored - and asserting one would only look like buffering
-// was arranged when nothing had been.
+// AIBrix leaves ext_proc's allow_mode_override disabled, so an override sent
+// here would be ignored and would only look as if buffering had been arranged.
 func TestHandleVideoJobSubResourceHeaders_SendsNoModeOverride(t *testing.T) {
 	s, mockCache, registry := newTestVideoJobServer(t)
 	ctx := context.Background()
@@ -901,6 +905,15 @@ func TestHandleVideoJobResponseBody_RejectsElapsedBackendExpiry(t *testing.T) {
 	for _, expires := range []int64{0, time.Now().Add(-time.Hour).Unix()} {
 		t.Run(fmt.Sprintf("expires_at_%d", expires), func(t *testing.T) {
 			s, _, registry := newTestVideoJobServer(t)
+			var deletePaths []string
+			s.videoCompensatingDeleteClient = &http.Client{
+				Transport: videoCompensatingRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if req.Method == http.MethodDelete {
+						deletePaths = append(deletePaths, req.URL.Path)
+					}
+					return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+				}),
+			}
 			ctx := context.Background()
 			requestID := fmt.Sprintf("req-create-expired-%d", expires)
 			t.Cleanup(func() { requestBuffers.Delete(requestID) })
@@ -921,6 +934,7 @@ func TestHandleVideoJobResponseBody_RejectsElapsedBackendExpiry(t *testing.T) {
 			assert.Equal(t, envoyTypePb.StatusCode_ServiceUnavailable, resp.GetImmediateResponse().GetStatus().GetCode())
 			assert.NotContains(t, resp.GetImmediateResponse().GetBody(), "video_gen_abc")
 			assert.Empty(t, videoJobRecordCount(t, registry, asyncjob.AsyncJobOwnerShared), "an elapsed backend expiry must not fall back to the default TTL")
+			assert.Equal(t, []string{PathVideos + "/video_gen_abc"}, deletePaths)
 		})
 	}
 }
@@ -999,7 +1013,18 @@ func TestHandleVideoJobResponseBody_RegistrationFailureReturns503(t *testing.T) 
 		AsyncJobRegistry: asyncjob.NewAsyncJobRegistryForClient(nil, mockCache),
 		putErr:           fmt.Errorf("%w: register", asyncjob.ErrAsyncJobStoreUnavailable),
 	}
-	s := &Server{cache: mockCache, asyncJobs: store}
+	var deleteMethods, deletePaths []string
+	s := &Server{
+		cache:     mockCache,
+		asyncJobs: store,
+		videoCompensatingDeleteClient: &http.Client{
+			Transport: videoCompensatingRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				deleteMethods = append(deleteMethods, req.Method)
+				deletePaths = append(deletePaths, req.URL.Path)
+				return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+			}),
+		},
+	}
 	ctx := context.Background()
 	requestID := "req-create-fail"
 	t.Cleanup(func() { requestBuffers.Delete(requestID) })
@@ -1019,6 +1044,8 @@ func TestHandleVideoJobResponseBody_RegistrationFailureReturns503(t *testing.T) 
 	assert.Equal(t, envoyTypePb.StatusCode_ServiceUnavailable, resp.GetImmediateResponse().GetStatus().GetCode())
 	assert.NotContains(t, resp.GetImmediateResponse().GetBody(), "video_gen_abc", "a failed registration must not leak the backend id the client could not otherwise use")
 	assert.False(t, HasRequestBuffers(requestID))
+	assert.Equal(t, []string{http.MethodDelete}, deleteMethods)
+	assert.Equal(t, []string{PathVideos + "/video_gen_abc"}, deletePaths)
 }
 
 // TestHandleVideoJobResponseBody_StatusRewritesIDBackToPublic closes the loop:
@@ -1662,4 +1689,363 @@ func TestPinAsyncVideoJob_EnforcesModelRPSForNonExemptSubResources(t *testing.T)
 			mockCache.AssertExpectations(t)
 		})
 	}
+}
+
+type videoCompensatingRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f videoCompensatingRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func readyPodForHTTPServer(t *testing.T, srv *httptest.Server) *v1.Pod {
+	t.Helper()
+	parsed, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	host, port, err := net.SplitHostPort(parsed.Host)
+	require.NoError(t, err)
+	pod := readyPod("pod-a", "ns-a", host)
+	pod.Labels = map[string]string{"model.aibrix.ai/port": port}
+	return pod
+}
+
+func captureVideoCompensatingDeleteMetric(t *testing.T) (*func() []string, func(model, result string) float64) {
+	t.Helper()
+	counter, cleanup := metrics.SetupCounterMetricsForTest(metrics.GatewayAsyncVideoCompensatingDeleteTotal, []string{"model", "result"})
+	t.Cleanup(cleanup)
+
+	var mu sync.Mutex
+	var capturedNames []string
+	inner := metrics.IncrementCounterMetricFnForTest
+	metrics.IncrementCounterMetricFnForTest = func(name string, help string, value float64, gotNames []string, gotValues ...string) {
+		if name == metrics.GatewayAsyncVideoCompensatingDeleteTotal {
+			mu.Lock()
+			capturedNames = append([]string(nil), gotNames...)
+			mu.Unlock()
+		}
+		if inner != nil {
+			inner(name, help, value, gotNames, gotValues...)
+		}
+	}
+
+	getNames := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), capturedNames...)
+	}
+	getCount := func(model, result string) float64 {
+		return testutil.ToFloat64(counter.WithLabelValues(model, result))
+	}
+	return &getNames, getCount
+}
+
+func TestRegisterVideoJobFromCreateResponse_CompensatingDeleteOutcomes(t *testing.T) {
+	tests := []struct {
+		name            string
+		backendJobID    string
+		statusCode      int
+		hang            bool
+		transportErr    error
+		timeout         time.Duration
+		wantResult      string
+		wantHTTPRequest bool
+		wantEscapedPath string
+	}{
+		{
+			name:            "200 OK records success",
+			backendJobID:    "video_gen_abc",
+			statusCode:      http.StatusOK,
+			wantResult:      videoCompensatingDeleteResultSuccess,
+			wantHTTPRequest: true,
+			wantEscapedPath: PathVideos + "/video_gen_abc",
+		},
+		{
+			name:            "204 No Content records success",
+			backendJobID:    "video_gen_abc",
+			statusCode:      http.StatusNoContent,
+			wantResult:      videoCompensatingDeleteResultSuccess,
+			wantHTTPRequest: true,
+			wantEscapedPath: PathVideos + "/video_gen_abc",
+		},
+		{
+			name:            "404 Not Found records not_found",
+			backendJobID:    "video_gen_abc",
+			statusCode:      http.StatusNotFound,
+			wantResult:      videoCompensatingDeleteResultNotFound,
+			wantHTTPRequest: true,
+			wantEscapedPath: PathVideos + "/video_gen_abc",
+		},
+		{
+			name:            "500 Internal Server Error records error",
+			backendJobID:    "video_gen_abc",
+			statusCode:      http.StatusInternalServerError,
+			wantResult:      videoCompensatingDeleteResultError,
+			wantHTTPRequest: true,
+			wantEscapedPath: PathVideos + "/video_gen_abc",
+		},
+		{
+			name:            "timeout records timeout",
+			backendJobID:    "video_gen_abc",
+			hang:            true,
+			timeout:         30 * time.Millisecond,
+			wantResult:      videoCompensatingDeleteResultTimeout,
+			wantHTTPRequest: true,
+			wantEscapedPath: PathVideos + "/video_gen_abc",
+		},
+		{
+			name:            "special chars in backend id are escaped",
+			backendJobID:    "video/gen id",
+			statusCode:      http.StatusOK,
+			wantResult:      videoCompensatingDeleteResultSuccess,
+			wantHTTPRequest: true,
+			wantEscapedPath: PathVideos + "/video%2Fgen%20id",
+		},
+		{
+			name:         "transport failure records error",
+			backendJobID: "video_gen_abc",
+			transportErr: errors.New("dial refused"),
+			wantResult:   videoCompensatingDeleteResultError,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			getNames, getCount := captureVideoCompensatingDeleteMetric(t)
+
+			var mu sync.Mutex
+			var gotMethod, gotEscapedPath string
+			var gotHeaders http.Header
+			var requestCount int
+
+			var pod *v1.Pod
+			var client *http.Client
+			if tt.transportErr != nil {
+				pod = readyPod("pod-a", "ns-a", "127.0.0.1")
+				client = &http.Client{
+					Transport: videoCompensatingRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+						mu.Lock()
+						requestCount++
+						gotMethod = req.Method
+						gotEscapedPath = req.URL.EscapedPath()
+						gotHeaders = req.Header.Clone()
+						mu.Unlock()
+						return nil, tt.transportErr
+					}),
+				}
+			} else {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					mu.Lock()
+					requestCount++
+					gotMethod = r.Method
+					gotEscapedPath = r.URL.EscapedPath()
+					gotHeaders = r.Header.Clone()
+					mu.Unlock()
+					if tt.hang {
+						select {
+						case <-r.Context().Done():
+						case <-time.After(2 * time.Second):
+						}
+						return
+					}
+					w.WriteHeader(tt.statusCode)
+				}))
+				defer srv.Close()
+				pod = readyPodForHTTPServer(t, srv)
+			}
+
+			mockCache := new(MockCache)
+			store := &failingAsyncJobRegistry{
+				AsyncJobRegistry: asyncjob.NewAsyncJobRegistryForClient(nil, mockCache),
+				putErr:           fmt.Errorf("%w: register", asyncjob.ErrAsyncJobStoreUnavailable),
+			}
+			s := &Server{
+				cache:                          mockCache,
+				asyncJobs:                      store,
+				videoCompensatingDeleteClient:  client,
+				videoCompensatingDeleteTimeout: tt.timeout,
+			}
+
+			ctx := context.Background()
+			requestID := "req-compensate-outcomes"
+			t.Cleanup(func() { requestBuffers.Delete(requestID) })
+
+			routerCtx := types.NewRoutingContext(ctx, "", "wan2.1", "", requestID, "")
+			routerCtx.ReqPath = PathVideos
+			routerCtx.ReqHeaders = map[string]string{
+				methodKey:         http.MethodPost,
+				"authorization":   "Bearer secret-token",
+				"x-custom-client": "val",
+			}
+			routerCtx.SetTargetPod(pod)
+
+			respBody := fmt.Sprintf(`{"id":%q,"status":"queued"}`, tt.backendJobID)
+			resp, complete, handled := s.handleVideoJobResponseBody(ctx, requestID, routerCtx, &extProcPb.ProcessingRequest_ResponseBody{
+				ResponseBody: &extProcPb.HttpBody{Body: []byte(respBody), EndOfStream: true},
+			})
+
+			require.True(t, handled)
+			assert.True(t, complete)
+			require.NotNil(t, resp)
+			require.NotNil(t, resp.GetImmediateResponse())
+			assert.Equal(t, envoyTypePb.StatusCode_ServiceUnavailable, resp.GetImmediateResponse().GetStatus().GetCode())
+			assert.NotContains(t, resp.GetImmediateResponse().GetBody(), tt.backendJobID)
+
+			mu.Lock()
+			assert.Equal(t, 1, requestCount)
+			assert.Equal(t, http.MethodDelete, gotMethod)
+			if tt.wantHTTPRequest {
+				assert.Equal(t, tt.wantEscapedPath, gotEscapedPath)
+			}
+			assert.Empty(t, gotHeaders.Get("Authorization"))
+			assert.Empty(t, gotHeaders.Get("X-Custom-Client"))
+			mu.Unlock()
+
+			assert.Equal(t, float64(1), getCount("wan2.1", tt.wantResult))
+			emittedNames := (*getNames)()
+			assert.Contains(t, emittedNames, "model")
+			assert.Contains(t, emittedNames, "result")
+			assert.NotContains(t, emittedNames, "pod")
+			assert.NotContains(t, emittedNames, "namespace")
+		})
+	}
+}
+
+func TestRegisterVideoJobFromCreateResponse_CompensatingDeleteDetachesFromRequestCancel(t *testing.T) {
+	_, getCount := captureVideoCompensatingDeleteMetric(t)
+
+	var mu sync.Mutex
+	var gotMethod, gotPath string
+	var requestCount int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requestCount++
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	mockCache := new(MockCache)
+	store := &failingAsyncJobRegistry{
+		AsyncJobRegistry: asyncjob.NewAsyncJobRegistryForClient(nil, mockCache),
+		putErr:           fmt.Errorf("%w: register", asyncjob.ErrAsyncJobStoreUnavailable),
+	}
+	s := &Server{cache: mockCache, asyncJobs: store}
+
+	reqCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	requestID := "req-compensate-cancel"
+	t.Cleanup(func() { requestBuffers.Delete(requestID) })
+	routerCtx := types.NewRoutingContext(reqCtx, "", "wan2.1", "", requestID, "")
+	routerCtx.ReqPath = PathVideos
+	routerCtx.ReqHeaders = map[string]string{methodKey: http.MethodPost}
+	routerCtx.SetTargetPod(readyPodForHTTPServer(t, srv))
+
+	resp, complete, handled := s.handleVideoJobResponseBody(reqCtx, requestID, routerCtx, &extProcPb.ProcessingRequest_ResponseBody{
+		ResponseBody: &extProcPb.HttpBody{Body: []byte(`{"id":"video_gen_abc","status":"queued"}`), EndOfStream: true},
+	})
+
+	require.True(t, handled)
+	assert.True(t, complete)
+	require.NotNil(t, resp.GetImmediateResponse())
+	assert.Equal(t, envoyTypePb.StatusCode_ServiceUnavailable, resp.GetImmediateResponse().GetStatus().GetCode())
+
+	mu.Lock()
+	assert.Equal(t, 1, requestCount)
+	assert.Equal(t, http.MethodDelete, gotMethod)
+	assert.Equal(t, PathVideos+"/video_gen_abc", gotPath)
+	mu.Unlock()
+	assert.Equal(t, float64(1), getCount("wan2.1", videoCompensatingDeleteResultSuccess))
+}
+
+func TestRegisterVideoJobFromCreateResponse_CompensatingDeleteSkippedWithoutTargetAddress(t *testing.T) {
+	_, getCount := captureVideoCompensatingDeleteMetric(t)
+
+	roundTrips := 0
+	mockCache := new(MockCache)
+	store := &failingAsyncJobRegistry{
+		AsyncJobRegistry: asyncjob.NewAsyncJobRegistryForClient(nil, mockCache),
+		putErr:           fmt.Errorf("%w: register", asyncjob.ErrAsyncJobStoreUnavailable),
+	}
+	s := &Server{
+		cache:     mockCache,
+		asyncJobs: store,
+		videoCompensatingDeleteClient: &http.Client{
+			Transport: videoCompensatingRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				roundTrips++
+				return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody}, nil
+			}),
+		},
+	}
+
+	ctx := context.Background()
+	requestID := "req-compensate-skip"
+	t.Cleanup(func() { requestBuffers.Delete(requestID) })
+	routerCtx := types.NewRoutingContext(ctx, "", "wan2.1", "", requestID, "")
+	routerCtx.ReqPath = PathVideos
+	routerCtx.ReqHeaders = map[string]string{methodKey: http.MethodPost}
+	routerCtx.SetTargetPod(readyPod("pod-a", "ns-a", ""))
+
+	resp, complete, handled := s.handleVideoJobResponseBody(ctx, requestID, routerCtx, &extProcPb.ProcessingRequest_ResponseBody{
+		ResponseBody: &extProcPb.HttpBody{Body: []byte(`{"id":"video_gen_abc","status":"queued"}`), EndOfStream: true},
+	})
+
+	require.True(t, handled)
+	assert.True(t, complete)
+	require.NotNil(t, resp.GetImmediateResponse())
+	assert.Equal(t, envoyTypePb.StatusCode_ServiceUnavailable, resp.GetImmediateResponse().GetStatus().GetCode())
+	assert.Equal(t, 0, roundTrips)
+	assert.Equal(t, float64(1), getCount("wan2.1", videoCompensatingDeleteResultSkipped))
+}
+
+func TestRegisterVideoJobFromCreateResponse_RewriteFailureDropsRecordAndCompensatesDelete(t *testing.T) {
+	_, getCount := captureVideoCompensatingDeleteMetric(t)
+
+	origRewrite := setVideoCreateResponseID
+	setVideoCreateResponseID = func([]byte, string) ([]byte, error) {
+		return nil, errors.New("mock rewrite failure")
+	}
+	t.Cleanup(func() { setVideoCreateResponseID = origRewrite })
+
+	var mu sync.Mutex
+	var gotMethod, gotPath string
+	var requestCount int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requestCount++
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	s, _, registry := newTestVideoJobServer(t)
+	ctx := context.Background()
+	requestID := "req-rewrite-fail"
+	t.Cleanup(func() { requestBuffers.Delete(requestID) })
+
+	routerCtx := types.NewRoutingContext(ctx, "", "wan2.1", "", requestID, "")
+	routerCtx.ReqPath = PathVideos
+	routerCtx.ReqHeaders = map[string]string{methodKey: http.MethodPost}
+	routerCtx.SetTargetPod(readyPodForHTTPServer(t, srv))
+
+	resp, complete, handled := s.handleVideoJobResponseBody(ctx, requestID, routerCtx, &extProcPb.ProcessingRequest_ResponseBody{
+		ResponseBody: &extProcPb.HttpBody{Body: []byte(`{"id":"video_gen_abc","status":"queued"}`), EndOfStream: true},
+	})
+
+	require.True(t, handled)
+	assert.True(t, complete)
+	require.NotNil(t, resp.GetImmediateResponse())
+	assert.Equal(t, envoyTypePb.StatusCode_ServiceUnavailable, resp.GetImmediateResponse().GetStatus().GetCode())
+	assert.NotContains(t, resp.GetImmediateResponse().GetBody(), "video_gen_abc")
+	assert.Equal(t, 0, videoJobRecordCount(t, registry, asyncjob.AsyncJobOwnerShared))
+
+	mu.Lock()
+	assert.Equal(t, 1, requestCount)
+	assert.Equal(t, http.MethodDelete, gotMethod)
+	assert.Equal(t, PathVideos+"/video_gen_abc", gotPath)
+	mu.Unlock()
+	assert.Equal(t, float64(1), getCount("wan2.1", videoCompensatingDeleteResultSuccess))
 }

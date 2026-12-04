@@ -17,36 +17,41 @@ limitations under the License.
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
+	"mime/multipart"
 	"net/http"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/alicebob/miniredis/v2"
+	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
-
-	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
-	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
-	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
-	v1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
 	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/constants"
 	"github.com/vllm-project/aibrix/pkg/metrics"
 	routingalgorithms "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
-	"github.com/vllm-project/aibrix/pkg/plugins/gateway/errresp"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/ratelimiter"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
+	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/klog/v2"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
 // TestRouterAlgorithm is a dedicated routing algorithm for testing
@@ -313,7 +318,7 @@ func Test_handleRequestBody(t *testing.T) {
 			},
 			validate: func(t *testing.T, tt *testCase, resp *extProcPb.ProcessingResponse, model string, routingCtx *types.RoutingContext, stream bool, term int64) {
 				assert.Equal(t, tt.expected.statusCode, resp.GetImmediateResponse().GetStatus().GetCode())
-				// errresp.BuildErrorResponse returns x-error-routing: true (no Content-Type in headers)
+				// util.BuildErrorResponse returns x-error-routing: true (no Content-Type in headers)
 				headers := resp.GetImmediateResponse().GetHeaders().GetSetHeaders()
 				assert.GreaterOrEqual(t, len(headers), 1)
 				foundErrorRouting := false
@@ -361,7 +366,7 @@ func Test_handleRequestBody(t *testing.T) {
 			},
 			validate: func(t *testing.T, tt *testCase, resp *extProcPb.ProcessingResponse, model string, routingCtx *types.RoutingContext, stream bool, term int64) {
 				assert.Equal(t, tt.expected.statusCode, resp.GetImmediateResponse().GetStatus().GetCode())
-				// errresp.BuildErrorResponse returns x-error-routing: true (no Content-Type in headers)
+				// util.BuildErrorResponse returns x-error-routing: true (no Content-Type in headers)
 				headers := resp.GetImmediateResponse().GetHeaders().GetSetHeaders()
 				assert.GreaterOrEqual(t, len(headers), 1)
 				foundErrorRouting := false
@@ -1335,10 +1340,9 @@ func TestHandleRequestBody_AsyncVideoJobWithoutRoutingStrategyGetsPinned(t *test
 
 // TestHandleRequestBody_AsyncVideoJobSendsNoModeOverride: the create response has
 // to be held whole so its backend id can be replaced, but that is arranged by the
-// Videos route's EnvoyExtensionPolicy (response body Buffered). Envoy Gateway
-// v1.2.8 never enables ext_proc's allow_mode_override, so an override sent from
-// here would be dropped on the floor - and would read as if buffering had been
-// taken care of.
+// Videos route's EnvoyExtensionPolicy (response body Buffered). AIBrix leaves
+// ext_proc's allow_mode_override disabled, so an override sent from here would
+// be ignored and would only look as if buffering had been arranged.
 func TestHandleRequestBody_AsyncVideoJobSendsNoModeOverride(t *testing.T) {
 	cache.InitForTest()
 	routingalgorithms.Init()
@@ -1999,7 +2003,7 @@ func TestHandleRequestBody_RejectPDRouting(t *testing.T) {
 			ingressEngine: EngineTRTLLM,
 			wantReject:    true,
 			wantErrCode:   ErrorCodeUnsupportedRoutingStrategy,
-			wantErrType:   errresp.ErrorTypeInvalidRequest,
+			wantErrType:   util.ErrorTypeInvalidRequest,
 			wantErrMsg:    "routing strategy 'pd' is not supported for endpoint '/v1/responses' with engine 'trtllm'",
 		},
 		{
@@ -2009,7 +2013,7 @@ func TestHandleRequestBody_RejectPDRouting(t *testing.T) {
 			headerValue: "pd",
 			wantReject:  true,
 			wantErrCode: ErrorCodeUnsupportedRoutingStrategy,
-			wantErrType: errresp.ErrorTypeInvalidRequest,
+			wantErrType: util.ErrorTypeInvalidRequest,
 			wantErrMsg:  "routing strategy 'pd' is not supported for endpoint '/v1/messages'",
 		},
 		{
@@ -2019,7 +2023,7 @@ func TestHandleRequestBody_RejectPDRouting(t *testing.T) {
 			headerValue: "pd",
 			wantReject:  true,
 			wantErrCode: ErrorCodeUnsupportedRoutingStrategy,
-			wantErrType: errresp.ErrorTypeInvalidRequest,
+			wantErrType: util.ErrorTypeInvalidRequest,
 			wantErrMsg:  "routing strategy 'pd' is not supported for endpoint '/v1/embeddings'",
 		},
 		{
@@ -2037,7 +2041,7 @@ func TestHandleRequestBody_RejectPDRouting(t *testing.T) {
 			profileJSON:   `{"defaultProfile":"default","profiles":{"pd-profile":{"routingStrategy":"pd"},"default":{"routingStrategy":"test-router"}}}`,
 			wantReject:    true,
 			wantErrCode:   ErrorCodeUnsupportedRoutingStrategy,
-			wantErrType:   errresp.ErrorTypeInvalidRequest,
+			wantErrType:   util.ErrorTypeInvalidRequest,
 			wantErrMsg:    "routing strategy 'pd' is not supported for endpoint '/v1/embeddings'",
 		},
 		{
@@ -2048,7 +2052,7 @@ func TestHandleRequestBody_RejectPDRouting(t *testing.T) {
 			profileJSON: `{"lockedRoutingStrategy":"pd","defaultProfile":"default","profiles":{"default":{"routingStrategy":"test-router"}}}`,
 			wantReject:  true,
 			wantErrCode: ErrorCodeUnsupportedRoutingStrategy,
-			wantErrType: errresp.ErrorTypeInvalidRequest,
+			wantErrType: util.ErrorTypeInvalidRequest,
 			wantErrMsg:  "routing strategy 'pd' is not supported for endpoint '/v1/rerank'",
 		},
 		{
@@ -2227,4 +2231,304 @@ type recordingModelWakeRequester struct {
 func (r *recordingModelWakeRequester) RequestWake(pod *v1.Pod, binding utils.ModelClaimBinding) bool {
 	r.calls = append(r.calls, modelWakeCall{pod: pod, model: binding.Model, binding: binding})
 	return true
+}
+
+// buildMultipartForm encodes fields as a multipart/form-data body and returns
+// the body along with the Content-Type header (including boundary).
+func buildMultipartForm(t *testing.T, fields map[string]string) (body []byte, contentType string) {
+	t.Helper()
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	for k, v := range fields {
+		require.NoError(t, w.WriteField(k, v))
+	}
+	require.NoError(t, w.Close())
+	return buf.Bytes(), w.FormDataContentType()
+}
+
+// buildMultipartFormWithFile is buildMultipartForm plus one file part, as an image edit
+// request carries its source image.
+func buildMultipartFormWithFile(t *testing.T, fields map[string]string, fileField, fileName string, content []byte) (body []byte, contentType string) {
+	t.Helper()
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	for k, v := range fields {
+		require.NoError(t, w.WriteField(k, v))
+	}
+	part, err := w.CreateFormFile(fileField, fileName)
+	require.NoError(t, err)
+	_, err = part.Write(content)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	return buf.Bytes(), w.FormDataContentType()
+}
+
+// TestParseMultipartFormData_IgnoresStreamForVideoPaths guards against a
+// client (or an SDK reusing a generic multipart helper across audio/video
+// calls) sending stream=true on the async, never-streamed Videos API. If that
+// field were honored, HandleResponseBody would take the SSE branch instead of
+// calling handleVideoJobResponseBody, and the job would never be registered --
+// breaking follow-up GET/DELETE calls with a spurious "video not found".
+func TestParseMultipartFormData_IgnoresStreamForVideoPaths(t *testing.T) {
+	tests := []struct {
+		name       string
+		path       string
+		wantStream bool
+	}{
+		{"videos create ignores stream field", PathVideos, false},
+		{"videos sync create ignores stream field", PathVideosSync, false},
+		{"videos create with query string still ignores stream field", PathVideos + "?foo=bar", false},
+		{"audio transcription honors stream field", PathAudioTranscriptions, true},
+		// Multi-stage image edit pipelines answer stream=true with SSE, so the flag has to
+		// reach HandleResponseBody.
+		{"image edits honors stream field", PathImagesEdits, true},
+		{"image edits with query string honors stream field", PathImagesEdits + "?foo=bar", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body, contentType := buildMultipartForm(t, map[string]string{
+				"model":  "test-model",
+				"stream": "true",
+			})
+
+			model, stream, errRes := parseMultipartFormData("req-1", tt.path, contentType, body)
+
+			assert.Nil(t, errRes)
+			assert.Equal(t, "test-model", model)
+			assert.Equal(t, tt.wantStream, stream)
+		})
+	}
+}
+
+// captureKlog raises klog's -v to level and collects its output for one test,
+// restoring both in t.Cleanup. Verbosity and output are process-wide, so a test
+// using this must not run in parallel. The returned func flushes and returns what
+// was logged so far.
+func captureKlog(t *testing.T, level string) func() string {
+	t.Helper()
+
+	fs := flag.NewFlagSet("klog-capture", flag.ContinueOnError)
+	klog.InitFlags(fs)
+	vFlag := fs.Lookup("v")
+	require.NotNil(t, vFlag)
+	previous := vFlag.Value.String()
+	require.NoError(t, vFlag.Value.Set(level))
+
+	var logs bytes.Buffer
+	klog.LogToStderr(false)
+	klog.SetOutput(&logs)
+	t.Cleanup(func() {
+		klog.Flush()
+		klog.SetOutput(io.Discard)
+		klog.LogToStderr(true)
+		require.NoError(t, vFlag.Value.Set(previous))
+	})
+
+	return func() string {
+		klog.Flush()
+		return logs.String()
+	}
+}
+
+// requestLogSecret sits next to the syntax error, inside the excerpt sonic quotes.
+const requestLogSecret = "SECRET-PROMPT"
+
+const unparsableRequestBody = `{"model":"m","prompt":"` + requestLogSecret + `" "oops":1}`
+
+// Every JSON validator keeps the body out of the normal log levels, including out
+// of the parse error text, which quotes the bytes around the failure.
+func TestValidateRequestBody_ParseFailureLogsMetadataOnly(t *testing.T) {
+	for _, path := range []string{
+		PathChatCompletions, PathMessages, PathResponses, PathCompletions, PathEmbeddings,
+		PathImagesGenerations, PathVideoGenerations, PathRerank, PathClassify,
+		PathDecisions, PathSystemOne, PathTokenize, PathPooling, PathNativeClassify, PathMessagesCountTokens,
+	} {
+		t.Run(path, func(t *testing.T) {
+			logs := captureKlog(t, "0")
+
+			_, _, _, _, errRes := validateRequestBody("req-log", path, []byte(unparsableRequestBody), utils.User{})
+
+			require.NotNil(t, errRes)
+			assert.Equal(t, envoyTypePb.StatusCode_BadRequest, errRes.GetImmediateResponse().GetStatus().GetCode())
+			assert.Contains(t, errRes.GetImmediateResponse().GetBody(), "error processing request body")
+
+			out := logs()
+			assert.Contains(t, out, `requestID="req-log"`)
+			assert.Contains(t, out, `endpoint="`+path+`"`)
+			assert.Contains(t, out, "requestBodyBytes=")
+			assert.NotContains(t, out, requestLogSecret)
+		})
+	}
+}
+
+func TestValidateRequestBody_ParseFailureBodyOnlyAtV6(t *testing.T) {
+	logs := captureKlog(t, "6")
+
+	_, _, _, _, errRes := validateRequestBody("req-log", PathChatCompletions, []byte(unparsableRequestBody), utils.User{})
+
+	require.NotNil(t, errRes)
+	out := logs()
+	assert.Contains(t, out, requestLogSecret)
+	assert.Contains(t, out, "requestBodyTruncated=false")
+}
+
+func TestValidateRequestBody_ParseFailureBodyIsCappedAtV6(t *testing.T) {
+	logs := captureKlog(t, "6")
+	const tail = "TAIL-PAST-THE-CAP"
+	body := `{"model":"m","prompt":"` + strings.Repeat("a", maxLoggedRequestBytes) + `" "oops":"` + tail + `"}`
+
+	validateRequestBody("req-log", PathChatCompletions, []byte(body), utils.User{})
+
+	out := logs()
+	assert.Contains(t, out, "requestBodyTruncated=true")
+	assert.NotContains(t, out, tail)
+}
+
+func TestTruncateForLog_CutsOnARuneBoundary(t *testing.T) {
+	b := append(bytes.Repeat([]byte("a"), maxLoggedRequestBytes-1), "é"...)
+
+	text, truncated := truncateForLog(b)
+
+	assert.True(t, truncated)
+	assert.Len(t, text, maxLoggedRequestBytes-1)
+	assert.True(t, utf8.ValidString(text))
+}
+
+// The parsed prompt is customer text too: its size is logged at V(4), the text
+// only at V(6).
+func TestValidateRequestBody_PromptOnlyAtV6(t *testing.T) {
+	body := []byte(`{"model":"m","messages":[{"role":"user","content":"` + requestLogSecret + `"}]}`)
+
+	t.Run("v4", func(t *testing.T) {
+		logs := captureKlog(t, "4")
+		_, _, _, _, errRes := validateRequestBody("req-log", PathChatCompletions, body, utils.User{})
+		require.Nil(t, errRes)
+
+		out := logs()
+		assert.Contains(t, out, "messageBytes=")
+		assert.NotContains(t, out, requestLogSecret)
+	})
+
+	t.Run("v6", func(t *testing.T) {
+		logs := captureKlog(t, "6")
+		_, _, _, _, errRes := validateRequestBody("req-log", PathChatCompletions, body, utils.User{})
+		require.Nil(t, errRes)
+
+		out := logs()
+		assert.Contains(t, out, requestLogSecret)
+		assert.Contains(t, out, "messageTruncated=false")
+	})
+
+	t.Run("v6 capped", func(t *testing.T) {
+		logs := captureKlog(t, "6")
+		const tail = "TAIL-PAST-THE-CAP"
+		long := []byte(`{"model":"m","messages":[{"role":"user","content":"` + strings.Repeat("a", maxLoggedRequestBytes) + tail + `"}]}`)
+		_, _, _, _, errRes := validateRequestBody("req-log", PathChatCompletions, long, utils.User{})
+		require.Nil(t, errRes)
+
+		out := logs()
+		assert.Contains(t, out, "messageTruncated=true")
+		assert.NotContains(t, out, tail)
+	})
+}
+
+// buildMultipartUpload encodes an audio-style upload: a model field, a form value
+// and a file part, each carrying its own marker.
+func buildMultipartUpload(t *testing.T) (body []byte, contentType string) {
+	t.Helper()
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	require.NoError(t, w.WriteField("model", "m"))
+	require.NoError(t, w.WriteField("language", "SECRET-FORM-VALUE"))
+	part, err := w.CreateFormFile("file", "SECRET-FILENAME.wav")
+	require.NoError(t, err)
+	_, err = part.Write([]byte("SECRET-FILE-CONTENT"))
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	return buf.Bytes(), w.FormDataContentType()
+}
+
+func TestMultipartContentsAreNeverLogged(t *testing.T) {
+	body, contentType := buildMultipartUpload(t)
+	secrets := []string{"SECRET-FORM-VALUE", "SECRET-FILENAME", "SECRET-FILE-CONTENT"}
+
+	t.Run("multipart parser", func(t *testing.T) {
+		logs := captureKlog(t, "6")
+		model, _, errRes := parseMultipartFormData("req-log", PathAudioTranscriptions, contentType, body)
+		require.Nil(t, errRes)
+		assert.Equal(t, "m", model)
+
+		out := logs()
+		for _, secret := range secrets {
+			assert.NotContains(t, out, secret)
+		}
+	})
+
+	// A multipart upload sent to a JSON endpoint fails JSON parsing, which must not
+	// turn the verbose parse-failure diagnostics into a dump of the upload.
+	t.Run("sent to a JSON endpoint", func(t *testing.T) {
+		logs := captureKlog(t, "6")
+		_, _, _, _, errRes := validateRequestBody("req-log", PathChatCompletions, body, utils.User{})
+		require.NotNil(t, errRes)
+
+		out := logs()
+		assert.Contains(t, out, "requestBodyBytes=")
+		for _, secret := range secrets {
+			assert.NotContains(t, out, secret)
+		}
+	})
+}
+
+// liveHeapBytes returns the heap still reachable after a full collection.
+func liveHeapBytes() int64 {
+	runtime.GC()
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	return int64(ms.HeapAlloc)
+}
+
+// TestValidateRequestBody_ModelDoesNotPinRequestBody guards a production memory
+// leak. sonic.Unmarshal copies the whole request body into a private string and,
+// with its default config, decodes strings as slices of that copy. The model name
+// outlives the request (routing context, in-flight gauges, log fields), so if it
+// still pointed into the copy, every request that left its model behind would pin
+// a full request body -- hundreds of KB for agent traffic.
+//
+// The body carries a large unknown field so the only thing that can keep the
+// copy reachable is the returned model.
+func TestValidateRequestBody_ModelDoesNotPinRequestBody(t *testing.T) {
+	const paddingBytes = 8 << 20
+	padding := strings.Repeat("x", paddingBytes)
+
+	tests := []struct {
+		name string
+		path string
+		body string
+	}{
+		{"responses", PathResponses, `{"model":"m","input":"hi","padding":"` + padding + `"}`},
+		{"chat completions", PathChatCompletions, `{"model":"m","messages":[{"role":"user","content":"hi"}],"padding":"` + padding + `"}`},
+		{"messages", PathMessages, `{"model":"m","messages":[{"role":"user","content":"hi"}],"padding":"` + padding + `"}`},
+		{"completions", PathCompletions, `{"model":"m","prompt":"hi","padding":"` + padding + `"}`},
+		{"embeddings", PathEmbeddings, `{"model":"m","input":"hi","padding":"` + padding + `"}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := []byte(tt.body)
+			before := liveHeapBytes()
+
+			model, _, _, _, errRes := validateRequestBody("test-request-id", tt.path, body, utils.User{})
+			require.Nil(t, errRes)
+			require.Equal(t, "m", model)
+
+			// Holding model must not hold the decoder's copy of the body.
+			retained := liveHeapBytes() - before
+			runtime.KeepAlive(model)
+			runtime.KeepAlive(body)
+			require.Less(t, retained, int64(paddingBytes/4),
+				"model keeps %d bytes of the %d-byte request body reachable", retained, paddingBytes)
+		})
+	}
 }

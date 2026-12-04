@@ -101,7 +101,8 @@ const (
 	// of one request's time on the pod, at which a pod decodes (pod-scoped, gateway-tracked):
 	// completed output tokens divided by the time those requests spent on the pod. Unlike
 	// RealtimeOutputTokenRateEWMA it does not grow with the share of traffic a pod receives, and it
-	// falls when requests queue on a saturated pod (#3450). No router reads it yet. It is exported
+	// falls when requests queue on a saturated pod (#3450). load-balance reads it as a pod's
+	// capacity, and ignores a value older than 3 minutes. It is exported
 	// as gateway_pod_output_tokens_per_request_second.
 	// The time is the whole request, from routing to the end of the response, so it includes
 	// prompt processing. Under prefill/decode disaggregation a request is counted on its decode
@@ -139,6 +140,15 @@ const (
 	EngineNameTRTLLM = "trtllm"
 )
 
+// Model-serving-signals names as exposed by the Prometheus exporter.
+const (
+	ModelServingRequestsQueued            = "gen_ai_server_request_queued"
+	ModelServingRequestsRunning           = "gen_ai_server_request_running"
+	ModelServingRequestDurationSeconds    = "gen_ai_server_request_duration_seconds"
+	ModelServingTimeToFirstTokenSeconds   = "gen_ai_server_time_to_first_token_seconds"
+	ModelServingTimePerOutputTokenSeconds = "gen_ai_server_time_per_output_token_seconds"
+)
+
 var (
 	// Metrics defines all available metrics, including raw and query-based metrics.
 	Metrics = map[string]Metric{
@@ -165,6 +175,58 @@ var (
 				"sglang":       "sglang:num_queue_reqs",
 			},
 			Description: "Number of waiting requests",
+		},
+		ModelServingRequestsQueued: {
+			MetricScope:        PodModelMetricScope,
+			MetricSource:       PodRawMetrics,
+			MetricType:         MetricType{Raw: Gauge},
+			sumPodRequestGauge: true,
+			EngineMetricsNameMapping: map[string]string{
+				EngineNameVLLM:   ModelServingRequestsQueued,
+				EngineNameSGLang: ModelServingRequestsQueued,
+			},
+			Description: "Number of requests admitted by the server and waiting to be scheduled",
+		},
+		ModelServingRequestsRunning: {
+			MetricScope:        PodModelMetricScope,
+			MetricSource:       PodRawMetrics,
+			MetricType:         MetricType{Raw: Gauge},
+			sumPodRequestGauge: true,
+			EngineMetricsNameMapping: map[string]string{
+				EngineNameVLLM:   ModelServingRequestsRunning,
+				EngineNameSGLang: ModelServingRequestsRunning,
+			},
+			Description: "Number of requests executing forward passes",
+		},
+		ModelServingRequestDurationSeconds: {
+			MetricScope:  PodModelMetricScope,
+			MetricSource: PodRawMetrics,
+			MetricType:   MetricType{Raw: Histogram},
+			EngineMetricsNameMapping: map[string]string{
+				EngineNameVLLM:   ModelServingRequestDurationSeconds,
+				EngineNameSGLang: ModelServingRequestDurationSeconds,
+			},
+			Description: "Request duration until the last byte or output token in seconds",
+		},
+		ModelServingTimeToFirstTokenSeconds: {
+			MetricScope:  PodModelMetricScope,
+			MetricSource: PodRawMetrics,
+			MetricType:   MetricType{Raw: Histogram},
+			EngineMetricsNameMapping: map[string]string{
+				EngineNameVLLM:   ModelServingTimeToFirstTokenSeconds,
+				EngineNameSGLang: ModelServingTimeToFirstTokenSeconds,
+			},
+			Description: "Time to the first output token in seconds, including queue and prefill time",
+		},
+		ModelServingTimePerOutputTokenSeconds: {
+			MetricScope:  PodModelMetricScope,
+			MetricSource: PodRawMetrics,
+			MetricType:   MetricType{Raw: Histogram},
+			EngineMetricsNameMapping: map[string]string{
+				EngineNameVLLM:   ModelServingTimePerOutputTokenSeconds,
+				EngineNameSGLang: ModelServingTimePerOutputTokenSeconds,
+			},
+			Description: "Per-request average time per output token after the first token in seconds",
 		},
 		NumRequestsSwapped: {
 			MetricScope:  PodModelMetricScope,

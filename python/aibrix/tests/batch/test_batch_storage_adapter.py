@@ -39,6 +39,7 @@ from aibrix.batch.job_entity import (
     TypeMeta,
 )
 from aibrix.batch.storage import adapter as adapter_module
+from aibrix.batch.storage import batch_metastore
 from aibrix.batch.storage.adapter import BatchStorageAdapter
 from aibrix.metadata.core import JsonProfiler
 from aibrix.metadata.core.metrics import metrics_names
@@ -49,6 +50,8 @@ from aibrix.storage.base import (
     BaseStorage,
     StorageType,
 )
+from aibrix.storage.redis import RedisStorage
+from tests.fake.redis import FakeRedisClient
 
 
 def create_test_batch_job(
@@ -495,6 +498,7 @@ async def test_finalize_job_output_data_corrects_counts_from_metastore(mock_stor
                 # Verify list_metastore_keys was called with correct prefix
                 mock_list_keys.assert_called_once_with(
                     f"batch:{batch_job.job_id}:done/",
+                    delimiter="/",
                     limit=1000,
                     continuation_token=None,
                 )
@@ -580,7 +584,40 @@ async def test_finalize_job_output_data_handles_missing_metadata(mock_storage):
                     batch_job.status.request_counts.failed == 1
                 )  # only idx 2 had error
 
-                # Should only delete metadata for existing keys (idx 0 and 2)
+                # Should delete metadata for all listed keys, including idx 1
+                assert mock_delete_metadata.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_finalize_job_output_data_deletes_pending_markers(mock_storage):
+    """A marker still holding the lock is left out of the output but deleted."""
+    adapter = BatchStorageAdapter(mock_storage)
+    batch_job = create_test_batch_job(job_id="job-pending", total=2)
+
+    expected_keys = [
+        f"batch:{batch_job.job_id}:done/0",
+        f"batch:{batch_job.job_id}:done/1",
+    ]
+
+    with patch(
+        "aibrix.batch.storage.adapter.list_metastore_keys", new_callable=AsyncMock
+    ) as mock_list_keys:
+        with patch(
+            "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
+        ) as mock_get_metadata:
+            with patch(
+                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
+            ) as mock_delete_metadata:
+                mock_list_keys.return_value = (expected_keys, None)
+                mock_get_metadata.side_effect = [
+                    ("output:etag0", True),  # idx 0: done
+                    ("processing", True),  # idx 1: still locked
+                ]
+                mock_storage.complete_multipart_upload.return_value = None
+
+                await adapter.finalize_job_output_data(batch_job)
+
+                assert batch_job.status.request_counts.completed == 1
                 assert mock_delete_metadata.call_count == 2
 
 
@@ -669,10 +706,12 @@ async def test_finalize_job_output_data_handles_paginated_key_batches(mock_stora
                     f"batch:{batch_job.job_id}:done/",
                 )
                 assert mock_list_keys.await_args_list[0].kwargs == {
+                    "delimiter": "/",
                     "limit": 1000,
                     "continuation_token": None,
                 }
                 assert mock_list_keys.await_args_list[1].kwargs == {
+                    "delimiter": "/",
                     "limit": 1000,
                     "continuation_token": "page-2",
                 }
@@ -696,6 +735,64 @@ async def test_finalize_job_output_data_handles_paginated_key_batches(mock_stora
                 error_parts = error_call[0][2]
                 assert error_parts == [{"etag": "etag10", "part_number": 10}]
                 assert mock_delete_metadata.call_count == 4
+
+
+class _RangeRecordingRedis(FakeRedisClient):
+    """Fake Redis that records which sorted sets were read by range."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ranged_keys: list[str] = []
+
+    async def zrange(self, key, *args, **kwargs):
+        self.ranged_keys.append(key)
+        return await super().zrange(key, *args, **kwargs)
+
+    async def zrevrange(self, key, *args, **kwargs):
+        self.ranged_keys.append(key)
+        return await super().zrevrange(key, *args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_finalize_job_output_data_lists_redis_markers_from_job_index(
+    mock_storage, monkeypatch
+):
+    """Finalize must find a job's markers through that job's index, not by
+    reading timestamps:all, which holds every key in the metastore."""
+    fake_redis = _RangeRecordingRedis()
+    metastore = RedisStorage()
+
+    async def fake_get_redis():
+        return fake_redis
+
+    monkeypatch.setattr(metastore, "_get_redis", fake_get_redis)
+    monkeypatch.setattr(batch_metastore, "p_metastore", metastore)
+
+    adapter = BatchStorageAdapter(mock_storage)
+    batch_job = create_test_batch_job(job_id="job-redis", total=2)
+    other_job = create_test_batch_job(job_id="job-other")
+    for job, index, is_error in [
+        (batch_job, 0, False),
+        (batch_job, 1, True),
+        (other_job, 0, False),
+    ]:
+        await batch_metastore.set_metadata(
+            adapter._get_request_meta_output_key(job, index),
+            adapter._get_request_meta_output_val(is_error, f"etag-{index}"),
+        )
+    fake_redis.ranged_keys.clear()
+    mock_storage.complete_multipart_upload.return_value = None
+
+    await adapter.finalize_job_output_data(batch_job)
+
+    assert "timestamps:all" not in fake_redis.ranged_keys
+    assert "timestamps:batch:job-redis:done" in fake_redis.ranged_keys
+    assert batch_job.status.request_counts.completed == 1
+    assert batch_job.status.request_counts.failed == 1
+    # Finalize consumes this job's markers and leaves the other job's alone.
+    assert "batch:job-redis:done/0" not in fake_redis.objects
+    assert "batch:job-redis:done/1" not in fake_redis.objects
+    assert "batch:job-other:done/0" in fake_redis.objects
 
 
 @pytest.mark.asyncio

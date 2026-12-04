@@ -488,6 +488,7 @@ class BatchStorageAdapter:
         completed = 0
         failed = 0
         valid_keys: List[str] = []
+        marker_keys: List[str] = []
         launched = 0
         max_index = -1
         continuation_token = None
@@ -504,6 +505,7 @@ class BatchStorageAdapter:
                 stage_start = time.perf_counter()
                 keys, continuation_token = await list_metastore_keys(
                     prefix,
+                    delimiter="/",
                     limit=METASTORE_LIST_PAGE_SIZE,
                     continuation_token=continuation_token,
                 )
@@ -546,6 +548,7 @@ class BatchStorageAdapter:
                     indexed_keys.sort(key=lambda item: item[0])
                     launched += len(indexed_keys)
                     max_index = max(max_index, indexed_keys[-1][0])
+                    marker_keys.extend(key for _, key in indexed_keys)
 
                     stage_start = time.perf_counter()
                     etag_results = await asyncio.gather(
@@ -826,23 +829,23 @@ class BatchStorageAdapter:
                     total_tokens=job.status.usage.total_tokens,
                 )
 
-            # Delete metadata for valid keys only
-            if valid_keys:
+            # Delete metadata for all listed markers
+            if marker_keys:
                 stage_start = time.perf_counter()
-                for start in range(0, len(valid_keys), METASTORE_LIST_PAGE_SIZE):
-                    batch = valid_keys[start : start + METASTORE_LIST_PAGE_SIZE]
+                for start in range(0, len(marker_keys), METASTORE_LIST_PAGE_SIZE):
+                    batch = marker_keys[start : start + METASTORE_LIST_PAGE_SIZE]
                     await asyncio.gather(*[delete_metadata(key) for key in batch])
                 self._emit_finalize_stage_duration(
                     job.job_id,
                     "delete_metastore_keys",
                     stage_start,
-                    key_count=len(valid_keys),
+                    key_count=len(marker_keys),
                 )
                 self._emit_finalize_stage_items(
                     job.job_id,
                     "delete_metastore_keys",
                     "keys",
-                    len(valid_keys),
+                    len(marker_keys),
                 )
             self._emit_finalize_stage_duration(
                 job.job_id,
