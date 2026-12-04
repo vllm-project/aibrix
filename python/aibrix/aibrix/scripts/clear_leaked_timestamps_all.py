@@ -28,7 +28,7 @@ from collections import Counter
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Iterable, Optional, Sequence
+from typing import Any, Iterable, Optional, Sequence, TypedDict
 
 from aibrix import envs
 from aibrix.batch.storage import batch_metastore
@@ -38,6 +38,7 @@ from aibrix.batch.storage.batch_metastore import (
     list_batch_jobs,
     list_metastore_all_keys,
 )
+from aibrix.client.redis import AsyncRedis
 from aibrix.logger import init_logger
 from aibrix.metadata.setting import settings
 from aibrix.storage import BaseStorage, StorageType, create_storage
@@ -92,7 +93,16 @@ class FinalizedJobCleanupStats:
     metastore_keys_removed: int
     multipart_objects_found: int
     multipart_objects_removed: int
+    timestamps_all_candidate_keys: frozenset[str]
     sample_jobs: list[str]
+
+
+class FinalizedJobCleanupResult(TypedDict):
+    metastore_keys_found: int
+    metastore_keys_removed: int
+    multipart_objects_found: int
+    multipart_objects_removed: int
+    timestamps_all_candidate_keys: set[str]
 
 
 @dataclass
@@ -295,11 +305,13 @@ def _decode_storage_key(raw_member: Any) -> str:
     return str(raw_member)
 
 
-async def _lookup_exists(redis_client: Any, storage_keys: Sequence[str]) -> list[bool]:
-    async with redis_client.pipeline(transaction=False) as pipeline:
-        for storage_key in storage_keys:
-            pipeline.exists(storage_key)
-        raw_results = await pipeline.execute()
+async def _lookup_exists(
+    redis_client: AsyncRedis, storage_keys: Sequence[str]
+) -> list[bool]:
+    pipeline = redis_client.pipeline(transaction=False)
+    for storage_key in storage_keys:
+        pipeline.exists(storage_key)
+    raw_results = await pipeline.execute()
     return [bool(result) for result in raw_results]
 
 
@@ -379,7 +391,7 @@ async def clear_leaked_timestamps_all_entries(
     batch_size: int,
     sample_limit: int,
     apply_changes: bool,
-    redis_client: Any,
+    redis_client: AsyncRedis,
     checkpoint_store: CheckpointStore,
     checkpoint: CleanupCheckpoint,
     stop_controller: StopController,
@@ -491,7 +503,7 @@ async def clear_leaked_timestamps_all_entries(
 
 
 async def _collect_leaks(
-    redis_client: Any, storage_keys: Sequence[str]
+    redis_client: AsyncRedis, storage_keys: Sequence[str]
 ) -> list[LeakRecord]:
     exists_results = await _lookup_exists(redis_client, storage_keys)
     leak_records: list[LeakRecord] = []
@@ -516,7 +528,7 @@ async def _collect_leaks(
 
 
 async def _revalidate_leak_records(
-    redis_client: Any, leak_records: Sequence[LeakRecord]
+    redis_client: AsyncRedis, leak_records: Sequence[LeakRecord]
 ) -> list[LeakRecord]:
     if not leak_records:
         return []
@@ -542,7 +554,7 @@ async def _revalidate_leak_records(
 
 
 async def _process_leak_batch(
-    redis_client: Any,
+    redis_client: AsyncRedis,
     *,
     timestamps_all_key: str,
     leak_records: Sequence[LeakRecord],
@@ -564,23 +576,34 @@ async def _process_leak_batch(
     return removed_members
 
 
+def _load_all_leak_logical_keys(
+    checkpoint_store: CheckpointStore, *, batch_size: int
+) -> set[str]:
+    leak_keys: set[str] = set()
+    for batch in checkpoint_store.iter_leak_record_batches(
+        start_offset=0, batch_size=batch_size
+    ):
+        for record in batch:
+            leak_keys.add(record.logical_key)
+    return leak_keys
+
+
 def build_finalized_job_cleanup_plan(job: Any) -> Optional[FinalizedJobCleanupPlan]:
-    if not getattr(job, "finished", False):
+    status = getattr(job, "status", None)
+    if status is None or not getattr(status, "finished", False):
         return None
 
     job_id = getattr(job, "job_id", None)
     if not isinstance(job_id, str) or not job_id:
         return None
 
-    status = getattr(job, "status", None)
     upload_ids: list[str] = []
-    if status is not None:
-        for upload_id in (
-            getattr(status, "temp_output_file_id", None),
-            getattr(status, "temp_error_file_id", None),
-        ):
-            if isinstance(upload_id, str) and upload_id and upload_id not in upload_ids:
-                upload_ids.append(upload_id)
+    for upload_id in (
+        getattr(status, "temp_output_file_id", None),
+        getattr(status, "temp_error_file_id", None),
+    ):
+        if isinstance(upload_id, str) and upload_id and upload_id not in upload_ids:
+            upload_ids.append(upload_id)
 
     return FinalizedJobCleanupPlan(
         job_id=job_id,
@@ -661,6 +684,8 @@ async def _iter_all_jobs(*, limit: int):
 async def clear_finalized_job_intermediate_data(
     *,
     storage: BaseStorage,
+    metastore_updates_timestamps_all: bool,
+    storage_updates_timestamps_all: bool,
     batch_size: int,
     sample_limit: int,
     apply_changes: bool,
@@ -674,6 +699,7 @@ async def clear_finalized_job_intermediate_data(
     metastore_keys_removed = 0
     multipart_objects_found = 0
     multipart_objects_removed = 0
+    timestamps_all_candidate_keys: set[str] = set()
     sample_jobs: list[str] = []
     completed_jobs = checkpoint_store.load_completed_jobs() if apply_changes else set()
 
@@ -687,6 +713,8 @@ async def clear_finalized_job_intermediate_data(
         resumed_stats = await _apply_finalized_job_cleanup_plan(
             resumed_plan,
             storage=storage,
+            metastore_updates_timestamps_all=metastore_updates_timestamps_all,
+            storage_updates_timestamps_all=storage_updates_timestamps_all,
             apply_changes=True,
             checkpoint_store=checkpoint_store,
             checkpoint=checkpoint,
@@ -696,6 +724,9 @@ async def clear_finalized_job_intermediate_data(
         metastore_keys_removed += resumed_stats["metastore_keys_removed"]
         multipart_objects_found += resumed_stats["multipart_objects_found"]
         multipart_objects_removed += resumed_stats["multipart_objects_removed"]
+        timestamps_all_candidate_keys.update(
+            resumed_stats["timestamps_all_candidate_keys"]
+        )
         finalized_jobs += 1
         scanned_jobs += 1
         if len(sample_jobs) < sample_limit:
@@ -716,6 +747,8 @@ async def clear_finalized_job_intermediate_data(
         job_stats = await _apply_finalized_job_cleanup_plan(
             plan,
             storage=storage,
+            metastore_updates_timestamps_all=metastore_updates_timestamps_all,
+            storage_updates_timestamps_all=storage_updates_timestamps_all,
             apply_changes=apply_changes,
             checkpoint_store=checkpoint_store,
             checkpoint=checkpoint,
@@ -725,6 +758,7 @@ async def clear_finalized_job_intermediate_data(
         metastore_keys_removed += job_stats["metastore_keys_removed"]
         multipart_objects_found += job_stats["multipart_objects_found"]
         multipart_objects_removed += job_stats["multipart_objects_removed"]
+        timestamps_all_candidate_keys.update(job_stats["timestamps_all_candidate_keys"])
         logger.info(
             "Finalized job cleanup progress",
             apply_changes=apply_changes,
@@ -747,6 +781,7 @@ async def clear_finalized_job_intermediate_data(
         metastore_keys_removed=metastore_keys_removed,
         multipart_objects_found=multipart_objects_found,
         multipart_objects_removed=multipart_objects_removed,
+        timestamps_all_candidate_keys=frozenset(timestamps_all_candidate_keys),
         sample_jobs=sample_jobs,
     )
 
@@ -755,11 +790,13 @@ async def _apply_finalized_job_cleanup_plan(
     plan: FinalizedJobCleanupPlan,
     *,
     storage: BaseStorage,
+    metastore_updates_timestamps_all: bool,
+    storage_updates_timestamps_all: bool,
     apply_changes: bool,
     checkpoint_store: CheckpointStore,
     checkpoint: CleanupCheckpoint,
     stop_controller: StopController,
-) -> dict[str, int]:
+) -> FinalizedJobCleanupResult:
     if apply_changes and checkpoint.current_job is None:
         checkpoint.current_job = _serialize_plan(plan)
         checkpoint_store.save(checkpoint)
@@ -774,6 +811,7 @@ async def _apply_finalized_job_cleanup_plan(
     metastore_keys_removed = 0
     multipart_objects_found = 0
     multipart_objects_removed = 0
+    timestamps_all_candidate_keys: set[str] = set()
 
     metastore_done = bool(current_job and current_job.get("metastore_done"))
     if not metastore_done:
@@ -781,6 +819,8 @@ async def _apply_finalized_job_cleanup_plan(
         for prefix in (plan.status_copy_prefix, plan.done_prefix):
             metastore_keys.extend(await list_metastore_all_keys(prefix, delimiter="/"))
         metastore_keys_found = len(metastore_keys)
+        if metastore_updates_timestamps_all:
+            timestamps_all_candidate_keys.update(metastore_keys)
         if apply_changes and metastore_keys:
             for chunk in _chunked(metastore_keys, size=METASTORE_DELETE_CHUNK_SIZE):
                 delete_results = await asyncio.gather(
@@ -815,6 +855,8 @@ async def _apply_finalized_job_cleanup_plan(
                 )
             )
         multipart_objects_found = len(multipart_keys)
+        if storage_updates_timestamps_all:
+            timestamps_all_candidate_keys.update(multipart_keys)
         if apply_changes and multipart_keys:
             for chunk in _chunked(multipart_keys, size=STORAGE_DELETE_CHUNK_SIZE):
                 chunk_removed = await _delete_storage_keys(
@@ -851,12 +893,13 @@ async def _apply_finalized_job_cleanup_plan(
             completed_jobs=checkpoint.finalized_jobs_completed,
         )
 
-    return {
-        "metastore_keys_found": metastore_keys_found,
-        "metastore_keys_removed": metastore_keys_removed,
-        "multipart_objects_found": multipart_objects_found,
-        "multipart_objects_removed": multipart_objects_removed,
-    }
+    return FinalizedJobCleanupResult(
+        metastore_keys_found=metastore_keys_found,
+        metastore_keys_removed=metastore_keys_removed,
+        multipart_objects_found=multipart_objects_found,
+        multipart_objects_removed=multipart_objects_removed,
+        timestamps_all_candidate_keys=timestamps_all_candidate_keys,
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -953,8 +996,10 @@ async def _run(args: argparse.Namespace) -> int:
         metastore = batch_metastore.p_metastore
         if metastore is None:
             raise RuntimeError("Batch metastore did not initialize")
+        resolved_storage_type = storage.get_type()
+        resolved_metastore_type = metastore.get_type()
 
-        if metastore.get_type() == StorageType.REDIS:
+        if resolved_metastore_type == StorageType.REDIS:
             redis_client = await metastore._get_redis()  # type: ignore[attr-defined]
             timestamps_stats = await clear_leaked_timestamps_all_entries(
                 batch_size=args.batch_size,
@@ -967,11 +1012,14 @@ async def _run(args: argparse.Namespace) -> int:
             )
         else:
             timestamps_skipped_reason = (
-                f"metastore backend is {metastore.get_type().value}, not redis"
+                f"metastore backend is {resolved_metastore_type.value}, not redis"
             )
 
         finalized_stats = await clear_finalized_job_intermediate_data(
             storage=storage,
+            metastore_updates_timestamps_all=resolved_metastore_type
+            == StorageType.REDIS,
+            storage_updates_timestamps_all=resolved_storage_type == StorageType.REDIS,
             batch_size=args.batch_size,
             sample_limit=args.sample_limit,
             apply_changes=args.apply,
@@ -996,9 +1044,20 @@ async def _run(args: argparse.Namespace) -> int:
         )
 
     mode = "apply" if args.apply else "dry-run"
+    leak_logical_keys = (
+        _load_all_leak_logical_keys(checkpoint_store, batch_size=args.batch_size)
+        if timestamps_stats is not None
+        else set()
+    )
+    assert finalized_stats is not None
+    estimated_all_cleanup_removed_members = len(
+        leak_logical_keys | set(finalized_stats.timestamps_all_candidate_keys)
+    )
     print(f"mode={mode}")
     print(f"storage_type={settings.STORAGE_TYPE.value}")
     print(f"metastore_type={settings.METASTORE_TYPE.value}")
+    print(f"resolved_storage_type={resolved_storage_type.value}")
+    print(f"resolved_metastore_type={resolved_metastore_type.value}")
     print(f"checkpoint_file={checkpoint_store.checkpoint_path}")
     print(f"resumed_from_checkpoint={resumed_from_checkpoint}")
     print("timestamps_all_cleanup:")
@@ -1015,6 +1074,10 @@ async def _run(args: argparse.Namespace) -> int:
             timestamps_stats.original_members - estimated_removed_members,
             0,
         )
+        estimated_all_cleanup_remaining_members = max(
+            timestamps_stats.original_members - estimated_all_cleanup_removed_members,
+            0,
+        )
         print("  skipped=false")
         print(f"  timestamps_all_key={_prefixed_key(TIMESTAMPS_ALL_KEY)}")
         print(f"  original_members={timestamps_stats.original_members}")
@@ -1024,8 +1087,24 @@ async def _run(args: argparse.Namespace) -> int:
         print(f"  estimated_removed_members={estimated_removed_members}")
         print(f"  estimated_remaining_members={estimated_remaining_members}")
         print(
+            "  estimated_removed_members_after_all_cleanup="
+            f"{estimated_all_cleanup_removed_members}"
+        )
+        print(
+            "  estimated_additional_removed_members_from_finalized_cleanup="
+            f"{max(estimated_all_cleanup_removed_members - estimated_removed_members, 0)}"
+        )
+        print(
+            "  estimated_remaining_members_after_all_cleanup="
+            f"{estimated_all_cleanup_remaining_members}"
+        )
+        print(
             "  estimated_reduction_percent="
             f"{_format_ratio(estimated_removed_members, timestamps_stats.original_members)}"
+        )
+        print(
+            "  estimated_reduction_percent_after_all_cleanup="
+            f"{_format_ratio(estimated_all_cleanup_removed_members, timestamps_stats.original_members)}"
         )
         if timestamps_stats.leaked_by_reason:
             print("  leaked_by_reason:")
@@ -1035,7 +1114,6 @@ async def _run(args: argparse.Namespace) -> int:
             print("  sample_leaks:")
             for record in timestamps_stats.samples:
                 print(f"    - {record.logical_key} ({record.reason})")
-    assert finalized_stats is not None
     print("finalized_job_cleanup:")
     print(f"  scanned_jobs={finalized_stats.scanned_jobs}")
     print(f"  finalized_jobs={finalized_stats.finalized_jobs}")
@@ -1043,6 +1121,10 @@ async def _run(args: argparse.Namespace) -> int:
     print(f"  metastore_keys_removed={finalized_stats.metastore_keys_removed}")
     print(f"  multipart_objects_found={finalized_stats.multipart_objects_found}")
     print(f"  multipart_objects_removed={finalized_stats.multipart_objects_removed}")
+    print(
+        "  timestamps_all_candidate_members="
+        f"{len(finalized_stats.timestamps_all_candidate_keys)}"
+    )
     if finalized_stats.sample_jobs:
         print("  sample_jobs:")
         for job_id in finalized_stats.sample_jobs:
