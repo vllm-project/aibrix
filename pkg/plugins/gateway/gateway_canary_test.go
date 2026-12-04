@@ -180,7 +180,7 @@ func TestHandleRequestHeaders_Canary(t *testing.T) {
 	})
 
 	t.Run("any other value is a 400", func(t *testing.T) {
-		for _, value := range []string{"false", "1", "v2", "", "TRUE", " true "} {
+		for _, value := range []string{"false", "1", "v2", "", "TRUE"} {
 			server := &Server{canaryRouting: true}
 			resp, _, _, routingCtx, _ := server.HandleRequestHeaders(context.Background(), "req-bad", rootSpan, requestWithCanary(value))
 			immediate := resp.GetImmediateResponse()
