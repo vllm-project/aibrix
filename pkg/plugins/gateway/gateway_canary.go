@@ -32,12 +32,12 @@ import (
 	"github.com/vllm-project/aibrix/pkg/utils"
 )
 
-// canaryHeaderEnabled reports whether v opts a request into canary routing.
-// Only the exact value "true" is accepted; the caller rejects every other value,
-// including "false", so a future meaning for either cannot arrive silently.
-// The same rule marks canary pods: Kubernetes label values are case-sensitive,
-// so a pod labelled "True" stays a production pod.
-func canaryHeaderEnabled(v string) bool {
+// canaryValueEnabled reports whether v opts a request into canary routing. It
+// is shared by the request header and the pod label: only the exact string
+// "true" is accepted, and the caller rejects every other header value,
+// including "false". Kubernetes label values are case-sensitive, so a pod
+// labelled "True" stays a production pod.
+func canaryValueEnabled(v string) bool {
 	return v == "true"
 }
 
@@ -53,7 +53,7 @@ func (s *Server) resolveCanaryRequest(requestID, value string, present, duplicat
 		klog.V(2).InfoS("rejecting request with duplicate canary headers", "requestID", requestID)
 		return false, duplicateCanaryHeaderResponse()
 	}
-	if !canaryHeaderEnabled(value) {
+	if !canaryValueEnabled(value) {
 		klog.V(2).InfoS("rejecting request with invalid canary header", "requestID", requestID)
 		return false, invalidCanaryHeaderResponse(value)
 	}
@@ -125,7 +125,7 @@ func isCanaryPod(pod *v1.Pod) bool {
 	if pod == nil {
 		return false
 	}
-	return canaryHeaderEnabled(pod.Labels[constants.ModelLabelCanary])
+	return canaryValueEnabled(pod.Labels[constants.ModelLabelCanary])
 }
 
 // invalidCanaryHeaderResponse rejects a canary header value other than "true".
