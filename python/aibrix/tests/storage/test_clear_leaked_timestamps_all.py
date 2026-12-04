@@ -13,10 +13,11 @@
 # limitations under the License.
 
 import json
-from types import SimpleNamespace
+from datetime import datetime, timezone
 
 import pytest
 
+from aibrix.batch.job_entity import BatchJob, BatchJobEndpoint, BatchJobState
 from aibrix.scripts.clear_leaked_timestamps_all import (
     CheckpointStore,
     CleanupCheckpoint,
@@ -25,6 +26,21 @@ from aibrix.scripts.clear_leaked_timestamps_all import (
     build_finalized_job_cleanup_plan,
     classify_timestamps_all_member,
 )
+
+
+def _make_batch_job(*, finalized: bool) -> BatchJob:
+    job = BatchJob.new(
+        name="test-job",
+        namespace="default",
+        input_file_id="input-file",
+        endpoint=BatchJobEndpoint.CHAT_COMPLETIONS,
+    )
+    if finalized:
+        job.status.state = BatchJobState.FINALIZED
+        job.status.finalized_at = datetime.now(timezone.utc)
+    job.status.temp_output_file_id = "upload-output"
+    job.status.temp_error_file_id = "upload-error"
+    return job
 
 
 def test_classify_timestamps_all_member_keeps_existing_payload() -> None:
@@ -54,20 +70,13 @@ def test_classify_timestamps_all_member_flags_internal_indexes() -> None:
 
 
 def test_build_finalized_job_cleanup_plan_for_finalized_job() -> None:
-    job = SimpleNamespace(
-        job_id="job-1",
-        finished=True,
-        status=SimpleNamespace(
-            temp_output_file_id="upload-output",
-            temp_error_file_id="upload-error",
-        ),
-    )
+    job = _make_batch_job(finalized=True)
 
     plan = build_finalized_job_cleanup_plan(job)
 
     assert plan is not None
-    assert plan.status_copy_prefix == "batchstatus_copies:job-1/"
-    assert plan.done_prefix == "batch:job-1:done/"
+    assert plan.status_copy_prefix == f"batchstatus_copies:{job.job_id}/"
+    assert plan.done_prefix == f"batch:{job.job_id}:done/"
     assert plan.multipart_prefixes == (
         ".multipart/upload-output/",
         ".multipart/upload-error/",
@@ -75,14 +84,7 @@ def test_build_finalized_job_cleanup_plan_for_finalized_job() -> None:
 
 
 def test_build_finalized_job_cleanup_plan_skips_unfinished_jobs() -> None:
-    job = SimpleNamespace(
-        job_id="job-1",
-        finished=False,
-        status=SimpleNamespace(
-            temp_output_file_id="upload-output",
-            temp_error_file_id="upload-error",
-        ),
-    )
+    job = _make_batch_job(finalized=False)
 
     assert build_finalized_job_cleanup_plan(job) is None
 
