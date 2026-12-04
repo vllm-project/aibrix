@@ -833,25 +833,21 @@ msgstr "``true`` = 该 Pod 是标准推理 Pod（同时运行 prefill 和 decode
 msgid "``prefillScorePolicy``"
 msgstr "``prefillScorePolicy``"
 
-#: ../../source/features/gateway-routing/pd-disaggregation.rst:369
-msgid ""
-"How to score prefill pods. ``prefix_cache`` (default), ``least_request``,"
-" ``conductor``, ``token_load``, or ``hybrid_cache_load``."
-msgstr ""
-"如何给 prefill Pod 打分。``prefix_cache`` （默认）、``least_request`` 、``conductor``"
-" 、``token_load`` 或 ``hybrid_cache_load`` 。"
+#: ../../source/features/gateway-routing/pd-disaggregation.rst:442
+msgid "How to score prefill pods. ``prefix_cache`` (default), ``least_request``, ``conductor``, ``token_load``, ``hybrid_cache_load``, or a scorer list."
+msgstr "如何给 prefill Pod 打分。``prefix_cache`` （默认）、``least_request`` 、``conductor`` 、``token_load`` 、``hybrid_cache_load`` 或一个打分器列表。"
 
 #: ../../source/features/gateway-routing/pd-disaggregation.rst:370
 msgid "``decodeScorePolicy``"
 msgstr "``decodeScorePolicy``"
 
-#: ../../source/features/gateway-routing/pd-disaggregation.rst:371
+#: ../../source/features/gateway-routing/pd-disaggregation.rst:444
 msgid ""
-"How to score decode pods. ``load_balancing`` (default), "
-"``least_request``, ``conductor``, ``token_load``, or ``cache_load``."
+"How to score decode pods. ``load_balance`` (default), "
+"``least_request``, ``conductor``, ``token_load``, ``cache_load``, or a scorer list."
 msgstr ""
-"如何给 decode Pod 打分。``load_balancing`` （默认）、``least_request`` 、``conductor``、"
-"``token_load`` 或 ``cache_load``。"
+"如何给 decode Pod 打分。``load_balance`` （默认）、``least_request`` 、``conductor``、"
+"``token_load`` 、``cache_load`` 或一个打分器列表。"
 
 #: ../../source/features/gateway-routing/pd-disaggregation.rst:373
 msgid ""
@@ -1824,32 +1820,13 @@ msgstr ""
 msgid "**Step 3 — Prefill scoring**"
 msgstr "**步骤 3 — Prefill 打分**"
 
-#: ../../source/features/gateway-routing/pd-disaggregation.rst:757
-msgid ""
-"Each prefill pod is scored by the selected policy. Pods with a request "
-"count more than ``N`` standard deviations above the mean are skipped (``N"
-" = AIBRIX_PREFIX_CACHE_STANDARD_DEVIATION_FACTOR``), and so are pods with "
-"a request count above ``c × (mean + 1)`` (``c = "
-"AIBRIX_PREFILL_LOAD_CAP_FACTOR``). The standard-deviation check cannot "
-"skip any pod in a pool of five or fewer prefill pods at ``N = 2``; the cap"
-" applies at any pool size. The lowest-scoring pod per roleset is kept as "
-"the roleset's prefill candidate."
-msgstr ""
-"每个 prefill Pod 按所选策略打分。请求数高于均值超过 ``N`` 个标准差的 Pod 会被跳过（``N = "
-"AIBRIX_PREFIX_CACHE_STANDARD_DEVIATION_FACTOR`` ），请求数高于 ``c × (mean + 1)`` "
-"的 Pod 也会被跳过（``c = AIBRIX_PREFILL_LOAD_CAP_FACTOR`` ）。在 ``N = 2`` 时，标准差检查"
-"无法在 prefill Pod 不超过五个的池中跳过任何 Pod；该上限对任意规模的池都生效。每个 roleset "
-"保留分数最低的 Pod 作为该 roleset 的 prefill 候选。"
+#: ../../source/features/gateway-routing/pd-disaggregation.rst:846
+msgid "Each prefill pod is scored by the selected policy. Pods with a request count more than ``N`` standard deviations above the mean are skipped (``N = AIBRIX_PREFIX_CACHE_STANDARD_DEVIATION_FACTOR``), and so are pods with a request count above ``c × (mean + 1)`` (``c = AIBRIX_PREFILL_LOAD_CAP_FACTOR``). The standard-deviation check cannot skip any pod in a pool of five or fewer prefill pods at ``N = 2``; the cap applies at any pool size. The lowest-scoring pod per roleset is kept as the roleset's prefill candidate."
+msgstr "每个 prefill Pod 按所选策略打分。请求数高于均值超过 ``N`` 个标准差的 Pod 会被跳过（``N = AIBRIX_PREFIX_CACHE_STANDARD_DEVIATION_FACTOR`` ），请求数高于 ``c × (mean + 1)`` 的 Pod 也会被跳过（``c = AIBRIX_PREFILL_LOAD_CAP_FACTOR`` ）。在 ``N = 2`` 时，标准差检查无法在 prefill Pod 不超过五个的池中跳过任何 Pod；该上限对任意规模的池都生效。每个 roleset 保留分数最低的 Pod 作为该 roleset 的 prefill 候选。"
 
-#: ../../source/features/gateway-routing/pd-disaggregation.rst:759
-msgid ""
-"``prefix_cache`` (default): ``score = (100 − prefix_match_percent) × 0.1 "
-"+ req_count / max_req_count`` — lower score means more cache hits and "
-"less load. Matches below ``AIBRIX_MIN_MATCH_PCT`` count as ``0``."
-msgstr ""
-"``prefix_cache`` （默认）：``score = (100 − prefix_match_percent) × 0.1 + "
-"req_count / max_req_count`` — 分数越低表示 cache 命中越多、负载越低。低于 "
-"``AIBRIX_MIN_MATCH_PCT`` 的匹配计为 ``0`` 。"
+#: ../../source/features/gateway-routing/pd-disaggregation.rst:848
+msgid "``prefix_cache`` (default): ``score = (100 − prefix_match_percent) × 0.1 + req_count / max_req_count`` — lower score means more cache hits and less load. Matches below ``AIBRIX_MIN_MATCH_PCT`` count as ``0``."
+msgstr "``prefix_cache`` （默认）：``score = (100 − prefix_match_percent) × 0.1 + req_count / max_req_count`` — 分数越低表示 cache 命中越多、负载越低。低于 ``AIBRIX_MIN_MATCH_PCT`` 的匹配计为 ``0`` 。"
 
 #: ../../source/features/gateway-routing/pd-disaggregation.rst:760
 msgid "``least_request``: ``score = req_count``."
@@ -1888,25 +1865,13 @@ msgstr ""
 msgid "**Step 4 — Decode scoring**"
 msgstr "**步骤 4 — Decode 打分**"
 
-#: ../../source/features/gateway-routing/pd-disaggregation.rst:767
-msgid ""
-"Each decode pod is scored by the selected policy. Pods without "
-"``RealtimeNumRequestsRunning`` receive a cold-start score (``1.0 + "
-"pending_decode_count``) when at least one sibling pod already has "
-"metrics, so they compete fairly without attracting all traffic "
-"immediately."
-msgstr ""
-"每个 decode Pod 按所选策略打分。没有 ``RealtimeNumRequestsRunning`` 的 Pod，在至少一个兄弟 Pod"
-" 已有指标时，会得到冷启动分数（``1.0 + pending_decode_count`` ），从而能公平竞争，又不会立刻吸走全部流量。"
+#: ../../source/features/gateway-routing/pd-disaggregation.rst:856
+msgid "Each decode pod is scored by the selected policy. Pods without ``RealtimeNumRequestsRunning`` receive a cold-start score (``1.0 + pending_decode_count``) when at least one sibling pod already has metrics, so they compete fairly without attracting all traffic immediately."
+msgstr "每个 decode Pod 按所选策略打分。没有 ``RealtimeNumRequestsRunning`` 的 Pod，在至少一个兄弟 Pod 已有指标时，会得到冷启动分数（``1.0 + pending_decode_count`` ），从而能公平竞争，又不会立刻吸走全部流量。"
 
-#: ../../source/features/gateway-routing/pd-disaggregation.rst:769
-msgid ""
-"``load_balancing`` (default): ``score = (w_run × norm_reqs + w_thru × (1 "
-"− norm_throughput)) / norm_free_gpu``, where norms are relative to the "
-"batch maximum; lower is better."
-msgstr ""
-"``load_balancing`` （默认）：``score = (w_run × norm_reqs + w_thru × (1 − "
-"norm_throughput)) / norm_free_gpu`` ，其中归一化相对本批最大值；越低越好。"
+#: ../../source/features/gateway-routing/pd-disaggregation.rst:858
+msgid "``load_balance`` (default): ``score = (w_run × norm_reqs + w_thru × (1 − norm_throughput)) / norm_free_gpu``, where norms are relative to the batch maximum; lower is better. Its former name, ``load_balancing``, is still accepted."
+msgstr "``load_balance`` （默认）：``score = (w_run × norm_reqs + w_thru × (1 − norm_throughput)) / norm_free_gpu`` ，其中归一化相对本批最大值；越低越好。仍接受它的旧名称 ``load_balancing`` 。"
 
 #: ../../source/features/gateway-routing/pd-disaggregation.rst:770
 msgid "``least_request``: ``score = running_reqs + pending_decode_count``."
@@ -1926,6 +1891,26 @@ msgid ""
 msgstr ""
 "``token_load``：``score = decode_tokens + generated_tokens``；见 :ref:`Token "
 "Load Scoring Policy <pd-token-load-policy>`。"
+
+#: ../../source/features/gateway-routing/pd-disaggregation.rst:864
+msgid "**Scorer lists**"
+msgstr "**打分器列表**"
+
+#: ../../source/features/gateway-routing/pd-disaggregation.rst:865
+msgid "Either side can blend several scorers, written like a multi-strategy routing string: comma-separated ``name:weight`` entries, with the weight defaulting to ``1``. Lists are opt-in: each side scores with a single policy unless configured otherwise. For example:"
+msgstr "任一侧都可以混合多个打分器，写法与多策略路由字符串相同：逗号分隔的 ``name:weight`` 条目，权重默认为 ``1`` 。打分器列表需显式启用：除非另行配置，每一侧都只用一个策略打分。例如："
+
+#: ../../source/features/gateway-routing/pd-disaggregation.rst:874
+msgid "``AIBRIX_PREFILL_SCORE_POLICY`` and ``AIBRIX_DECODE_SCORE_POLICY`` take the same values. A prefill list takes ``prefix_cache`` and ``least_request``; a decode list takes ``load_balance``, ``least_request`` and custom registered policies."
+msgstr "``AIBRIX_PREFILL_SCORE_POLICY`` 与 ``AIBRIX_DECODE_SCORE_POLICY`` 接受同样的取值。prefill 列表可包含 ``prefix_cache`` 和 ``least_request`` ；decode 列表可包含 ``load_balance`` 、``least_request`` 和自定义注册的策略。"
+
+#: ../../source/features/gateway-routing/pd-disaggregation.rst:876
+msgid "Each scorer scores a roleset's pods with that roleset's own maxima (running requests, throughput, free KV cache), and its scores are normalized across that roleset's pods and averaged by weight. The blended score picks the pod within the roleset, so another roleset's load does not change which pod a roleset picks. Of two pods of a roleset with equal blended scores, the one with fewer requests wins. With only two candidate pods, normalization keeps just which pod each scorer prefers: when two scorers disagree, the heavier one wins, and at equal weights the two tie."
+msgstr "每个打分器按该 roleset 自身的最大值（运行中请求数、吞吐量、空闲 KV 缓存）为该 roleset 的 Pod 打分，分数在该 roleset 的 Pod 间归一化，再按权重取平均。混合分数用于在该 roleset 内部挑选 Pod，因此其他 roleset 的负载不会改变某个 roleset 选中的 Pod。同一 roleset 中混合分数相等的两个 Pod，请求数较少者胜出。当只有两个候选 Pod 时，归一化后只保留每个打分器偏向哪个 Pod：两个打分器意见不一致时权重较大者胜出，权重相等时则打平。"
+
+#: ../../source/features/gateway-routing/pd-disaggregation.rst:878
+msgid "Step 5 does not compare rolesets by the blended score: it uses the first listed scorer's own score of each roleset's picked pods, as when that scorer is configured alone. The order of a list therefore matters, unlike in a multi-strategy routing string: list first the scorer that should decide between rolesets. A blended score would not do here, because normalization can turn a difference of one request into the whole range, enough to outweigh a prefix-cache match."
+msgstr "第 5 步不用混合分数比较各个 roleset，而是用列表中第一个打分器对每个 roleset 所选 Pod 打出的分数，与单独配置该打分器时一致。因此与多策略路由字符串不同，列表的顺序是有意义的：应把用于在 roleset 之间做决定的打分器列在最前面。这里不能用混合分数，因为归一化可能把一个请求的差异放大到整个取值范围，足以盖过前缀缓存命中。"
 
 #: ../../source/features/gateway-routing/pd-disaggregation.rst:774
 msgid "**Step 5 — Final pair selection**"
@@ -2021,18 +2006,13 @@ msgstr "发往 prefill Pod 的 prefill 请求超时秒数。"
 msgid "``AIBRIX_PREFILL_SCORE_POLICY``"
 msgstr "``AIBRIX_PREFILL_SCORE_POLICY``"
 
-#: ../../source/features/gateway-routing/pd-disaggregation.rst:810
+#: ../../source/features/gateway-routing/pd-disaggregation.rst:919
 msgid "``prefix_cache``"
 msgstr "``prefix_cache``"
 
-#: ../../source/features/gateway-routing/pd-disaggregation.rst:811
-msgid ""
-"Default scoring policy for selecting prefill pods. ``prefix_cache``, "
-"``least_request``, ``conductor``, ``token_load``, or "
-"``hybrid_cache_load``."
-msgstr ""
-"选择 prefill Pod 的默认打分策略。``prefix_cache`` 、``least_request`` 、``conductor``"
-" 、``token_load`` 或 ``hybrid_cache_load`` 。"
+#: ../../source/features/gateway-routing/pd-disaggregation.rst:918
+msgid "Default scoring policy for selecting prefill pods. ``prefix_cache``, ``least_request``, ``conductor``, ``token_load``, ``hybrid_cache_load``, or a scorer list."
+msgstr "选择 prefill Pod 的默认打分策略。``prefix_cache`` 、``least_request`` 、``conductor`` 、``token_load`` 、``hybrid_cache_load`` 或一个打分器列表。"
 
 #: ../../source/features/gateway-routing/pd-disaggregation.rst:814
 msgid ""
@@ -2139,17 +2119,13 @@ msgstr ""
 msgid "``AIBRIX_DECODE_SCORE_POLICY``"
 msgstr "``AIBRIX_DECODE_SCORE_POLICY``"
 
-#: ../../source/features/gateway-routing/pd-disaggregation.rst:840
-msgid "``load_balancing``"
-msgstr "``load_balancing``"
+#: ../../source/features/gateway-routing/pd-disaggregation.rst:952
+msgid "``load_balance``"
+msgstr "``load_balance``"
 
-#: ../../source/features/gateway-routing/pd-disaggregation.rst:841
-msgid ""
-"Default scoring policy for selecting decode pods. ``load_balancing``, "
-"``least_request``, ``conductor``, or ``token_load``."
-msgstr ""
-"选择 decode Pod 的默认打分策略。``load_balancing``、``least_request``、``conductor`` 或 "
-"``token_load``。"
+#: ../../source/features/gateway-routing/pd-disaggregation.rst:950
+msgid "Default scoring policy for selecting decode pods. ``load_balance``, ``least_request``, ``conductor``, ``token_load``, or a scorer list."
+msgstr "选择 decode Pod 的默认打分策略。``load_balance`` 、``least_request`` 、``conductor`` 、``token_load`` 或一个打分器列表。"
 
 #: ../../source/features/gateway-routing/pd-disaggregation.rst:842
 msgid "``AIBRIX_KV_CONNECTOR_TYPE``"
@@ -2251,21 +2227,17 @@ msgstr "``AIBRIX_DECODE_LB_WEIGHT_RUNNING``"
 msgid "``1.0``"
 msgstr "``1.0``"
 
-#: ../../source/features/gateway-routing/pd-disaggregation.rst:859
-msgid ""
-"Weight applied to the normalized running-request term in the "
-"``load_balancing`` decode score numerator."
-msgstr "``load_balancing`` decode 分数分子中，归一化运行请求项的权重。"
+#: ../../source/features/gateway-routing/pd-disaggregation.rst:972
+msgid "Weight applied to the normalized running-request term in the ``load_balance`` decode score numerator."
+msgstr "``load_balance`` decode 分数分子中，归一化运行请求项的权重。"
 
 #: ../../source/features/gateway-routing/pd-disaggregation.rst:860
 msgid "``AIBRIX_DECODE_LB_WEIGHT_THROUGHPUT``"
 msgstr "``AIBRIX_DECODE_LB_WEIGHT_THROUGHPUT``"
 
-#: ../../source/features/gateway-routing/pd-disaggregation.rst:862
-msgid ""
-"Weight applied to the normalized inverse-throughput term in the "
-"``load_balancing`` decode score numerator."
-msgstr "``load_balancing`` decode 分数分子中，归一化逆吞吐项的权重。"
+#: ../../source/features/gateway-routing/pd-disaggregation.rst:974
+msgid "Weight applied to the normalized inverse-throughput term in the ``load_balance`` decode score numerator."
+msgstr "``load_balance`` decode 分数分子中，归一化逆吞吐项的权重。"
 
 #: ../../source/features/gateway-routing/pd-disaggregation.rst:863
 msgid "``AIBRIX_TRT_MACHINE_ID``"

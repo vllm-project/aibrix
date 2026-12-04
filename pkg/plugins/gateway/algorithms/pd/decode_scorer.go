@@ -34,7 +34,9 @@ type DecodePolicyName string
 const (
 	// DecodePolicyLoadBalancing routes to the pod with the best balance of
 	// running-request count, generation throughput, and free GPU headroom.
-	DecodePolicyLoadBalancing DecodePolicyName = "load_balancing"
+	// The load-balance routing strategy has its own formula, unrelated to this
+	// one. The former name, load_balancing, is still accepted.
+	DecodePolicyLoadBalancing DecodePolicyName = "load_balance"
 
 	// DecodePolicyLeastRequest routes to the pod with the fewest active decode
 	// requests (including pending requests not yet reflected in metrics).
@@ -69,6 +71,20 @@ const (
 	ScorePolicyCacheLoad     = string(DecodePolicyCacheLoad)
 )
 
+// legacyDecodePolicyLoadBalancing is the former name of DecodePolicyLoadBalancing.
+// Deployed configuration uses it.
+const legacyDecodePolicyLoadBalancing = "load_balancing"
+
+// canonicalDecodePolicyName lower-cases and trims name and maps a former
+// built-in policy name to the current one.
+func canonicalDecodePolicyName(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == legacyDecodePolicyLoadBalancing {
+		return string(DecodePolicyLoadBalancing)
+	}
+	return name
+}
+
 // Default values for ConductorDecodePolicy.
 const (
 	DefaultGPUCachePressureThreshold = 0.9
@@ -76,7 +92,7 @@ const (
 	DefaultDecodeTBTFallbackMs       = 20.0
 )
 
-// Weights for the load_balancing score numerator:
+// Weights for the load_balance score numerator:
 //
 //	score = (wRun*normRunningReqs + wThru*normInverseThroughput) / normFreeGPU
 //
@@ -108,6 +124,10 @@ type DecodePodInput struct {
 	// for the request's prefix hashes, filled by the router for cache_load.
 	// Zero when the feature is off or the pod holds nothing.
 	PrefixMatchPct float64
+	// ColdStartScore is set (> 0) for a pod without metrics yet, only on the
+	// inputs of a BatchDecodeScorePolicy: a scorer list uses it as every
+	// scorer's raw score of that pod.
+	ColdStartScore float64
 }
 
 // RolesetDecodePick is the winning decode pod for one roleset after comparing
@@ -123,7 +143,7 @@ type RolesetDecodePick struct {
 //     (e.g. the input list was empty or every score was NaN after fallback).
 //   - Err non-nil: the pass failed in a way the router should surface to the caller.
 //   - FallbackUsed true: at least one pod's primary-policy score was invalid (NaN)
-//     and was replaced by load_balancing for that pod.
+//     and was replaced by load_balance for that pod.
 //   - MaxScore is the largest raw score produced in the pass, used by selectFinalPDPair
 //     to normalise decode scores before combining them with prefill scores.
 type DecodeScoreRun struct {
@@ -162,7 +182,7 @@ type LoadBalancingDecodePolicy struct{}
 func (LoadBalancingDecodePolicy) Name() DecodePolicyName { return DecodePolicyLoadBalancing }
 
 func (LoadBalancingDecodePolicy) Describe() string {
-	return fmt.Sprintf("load_balancing: (wRun*normRun + wThru*normThru) / normFreeGPU; wRun=%g wThru=%g (AIBRIX_DECODE_LB_WEIGHT_*)",
+	return fmt.Sprintf("load_balance: (wRun*normRun + wThru*normThru) / normFreeGPU; wRun=%g wThru=%g (AIBRIX_DECODE_LB_WEIGHT_*)",
 		decodeLBWeightRunningReq, decodeLBWeightThroughput)
 }
 
@@ -374,10 +394,11 @@ var decodePolicyFactories = map[string]func() DecodeScorePolicy{
 }
 
 // RegisterDecodePolicy registers a custom decode scoring policy factory under
-// name (case-insensitive, trimmed). Calling this with a name that already
-// exists replaces the previous factory. Nil factories are rejected with a
-// warning. Must be called before ResolveDecodePolicy is invoked for the same
-// name; safe for concurrent use.
+// name (case-insensitive, trimmed, aliases resolved as in
+// canonicalDecodePolicyName). Calling this with a name that already exists
+// replaces the previous factory. Nil factories are rejected with a warning.
+// Must be called before ResolveDecodePolicy is invoked for the same name; safe
+// for concurrent use.
 func RegisterDecodePolicy(name string, factory func() DecodeScorePolicy) {
 	if factory == nil {
 		klog.Warningf("RegisterDecodePolicy ignored: nil factory for name %q", name)
@@ -385,38 +406,47 @@ func RegisterDecodePolicy(name string, factory func() DecodeScorePolicy) {
 	}
 	decodePolicyRegistryMu.Lock()
 	defer decodePolicyRegistryMu.Unlock()
-	decodePolicyRegistryCustom[strings.ToLower(strings.TrimSpace(name))] = factory
+	decodePolicyRegistryCustom[canonicalDecodePolicyName(name)] = factory
 }
 
 // ResolveDecodePolicy resolves raw (e.g. from AIBRIX_DECODE_SCORE_POLICY) to a
-// DecodeScorePolicy. It checks the custom registry first, then the built-in
-// factory map, both after lower-casing and trimming raw. An empty raw string
-// resolves to load_balancing. Returns unknown=true when raw is not recognised,
-// in which case policy is load_balancing and canonical is DecodePolicyLoadBalancing.
+// DecodeScorePolicy. The default is load_balance on its own, and an empty raw
+// string resolves to it. raw may otherwise name one policy or, to opt in to
+// blending, a scorer list (see scorer_list.go). Names are lower-cased, trimmed
+// and de-aliased, then looked up in the custom registry first and the built-in
+// factory map second. Returns unknown=true when raw is not recognised, in which
+// case policy is load_balance and canonical is DecodePolicyLoadBalancing.
 func ResolveDecodePolicy(raw string) (policy DecodeScorePolicy, canonical DecodePolicyName, unknown bool) {
-	key := strings.ToLower(strings.TrimSpace(raw))
+	key := canonicalDecodePolicyName(raw)
 	if key == "" {
 		key = string(DecodePolicyLoadBalancing)
 	}
+	if p, ok := lookupDecodePolicy(key); ok {
+		return p, p.Name(), false
+	}
+	if strings.ContainsAny(key, ",:") {
+		p, err := resolveDecodeScorerList(key)
+		if err == nil {
+			return p, p.Name(), false
+		}
+		klog.Warningf("invalid decode scorer list %q: %v", raw, err)
+	}
+	return LoadBalancingDecodePolicy{}, DecodePolicyLoadBalancing, true
+}
+
+// lookupDecodePolicy builds the policy registered under the canonical name key.
+func lookupDecodePolicy(key string) (DecodeScorePolicy, bool) {
 	decodePolicyRegistryMu.RLock()
 	f, ok := decodePolicyRegistryCustom[key]
 	decodePolicyRegistryMu.RUnlock()
-	if ok {
-		if f == nil {
-			return LoadBalancingDecodePolicy{}, DecodePolicyLoadBalancing, true
-		}
-		p := f()
-		if p == nil {
-			return LoadBalancingDecodePolicy{}, DecodePolicyLoadBalancing, true
-		}
-		return p, p.Name(), false
-	}
-	f, ok = decodePolicyFactories[key]
 	if !ok {
-		return LoadBalancingDecodePolicy{}, DecodePolicyLoadBalancing, true
+		f, ok = decodePolicyFactories[key]
+	}
+	if !ok || f == nil {
+		return nil, false
 	}
 	p := f()
-	return p, p.Name(), false
+	return p, p != nil
 }
 
 // ValidDecodePolicyNames returns the sorted list of all recognised decode
@@ -437,7 +467,7 @@ func ValidDecodePolicyNames() []string {
 
 // InvalidDecodeScore reports whether score s cannot be used for routing.
 // Only NaN is treated as invalid; +Inf is allowed so that a pod with zero free
-// GPU headroom (causing division by zero in load_balancing) is routed last
+// GPU headroom (causing division by zero in load_balance) is routed last
 // rather than skipped, preserving historical behaviour.
 func InvalidDecodeScore(s float64) bool {
 	return math.IsNaN(s)
