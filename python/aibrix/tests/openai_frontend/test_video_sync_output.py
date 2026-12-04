@@ -264,6 +264,9 @@ async def test_video_sync_persists_declared_video_format(
     assert receipt["output"]["url"] == output
     (artifact,) = receipt["output"]["artifacts"]
     assert artifact == f"{receipt['id']}-0{suffix}"
+    assert receipt["url"] == f"{output}/{artifact}"
+    assert receipt["urls"] == [receipt["url"]]
+    assert "file_path" not in receipt and "file_paths" not in receipt
     if destination == "local":
         assert (tmp_path / "out" / artifact).read_bytes() == content
         assert h.storage_calls == 0
@@ -292,17 +295,26 @@ async def test_video_sync_receipt_preserves_completed_job_metadata(
         "error": None,
         "data": {"vendor_metadata": [None, False, 0]},
         "extension": {"nested": ["kept", {"value": 1.2345678901234567}]},
+        "file_path": str(h.source),
+        "file_paths": [str(h.source)],
+        "url": h.source.as_uri(),
+        "urls": [h.source.as_uri()],
     }
     response = await h.client.post(PATH, content=h.body, headers=h.headers)
     assert response.status_code == 200, response.text
     receipt = response.json()
+    artifact = f"{receipt['id']}-0.mp4"
+    location = f"tos://bucket/run/{artifact}"
     assert receipt == {
         **h.completed_job,
         "id": receipt["id"],
         "output": receipt["output"],
+        "file_path": location,
+        "file_paths": [location],
+        "url": location,
+        "urls": [location],
     }
     assert receipt["id"].startswith("video-") and receipt["id"] != h.video_id
-    artifact = f"{receipt['id']}-0.mp4"
     assert receipt["output"] == {"url": "tos://bucket/run", "artifacts": [artifact]}
     # Completed-job metadata stays in HTTP; persistence contains only the video.
     assert h.objects == {f"run/{artifact}": (VIDEO, "video/mp4")}
@@ -362,6 +374,8 @@ async def test_video_sync_presigned_url_only_reaches_output_writer(
     assert response.status_code == 200, response.text
     assert uploads == [("PUT", url, content, media_type)]
     assert response.json()["output"] == {"url": url, "artifacts": [url]}
+    assert response.json()["url"] == url
+    assert response.json()["urls"] == [url]
     assert h.forwarded == h.expected
     assert "content-length" not in h.forwarded_headers
     assert h.forwarded_headers["transfer-encoding"] == "chunked"

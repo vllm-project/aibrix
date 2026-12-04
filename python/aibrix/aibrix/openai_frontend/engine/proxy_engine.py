@@ -2458,13 +2458,16 @@ class ProxyEngine(LLMEngine):
         if isinstance(parsed, VideoSyncResult):
             # Sync IDs identify saved artifacts; the internal job is deleted
             # after upload rather than exposed for subsequent retrieval.
-            receipt = VideoResponse.model_validate(
+            receipt = VideoResponse.output_receipt(
                 {
                     "status": VideoStatus.COMPLETED.value,
                     "created_at": int(time.time()),
                     **envelope,
-                    "output": result,
-                }
+                },
+                spec,
+                result,
+                has_payload=content is not None,
+                has_media=bool(media_paths),
             )
             return JSONResponse(
                 receipt.model_dump(mode="json", exclude_unset=True),
