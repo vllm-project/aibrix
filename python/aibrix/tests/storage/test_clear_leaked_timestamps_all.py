@@ -12,9 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 from types import SimpleNamespace
 
+import pytest
+
 from aibrix.scripts.clear_leaked_timestamps_all import (
+    CheckpointStore,
+    CleanupCheckpoint,
+    LeakRecord,
+    _close_storage_if_supported,
     build_finalized_job_cleanup_plan,
     classify_timestamps_all_member,
 )
@@ -78,3 +85,94 @@ def test_build_finalized_job_cleanup_plan_skips_unfinished_jobs() -> None:
     )
 
     assert build_finalized_job_cleanup_plan(job) is None
+
+
+@pytest.mark.asyncio
+async def test_close_storage_if_supported_accepts_sync_close() -> None:
+    closed = False
+
+    class SyncClosable:
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    await _close_storage_if_supported(SyncClosable())
+
+    assert closed
+
+
+@pytest.mark.asyncio
+async def test_close_storage_if_supported_accepts_async_close() -> None:
+    closed = False
+
+    class AsyncClosable:
+        async def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    await _close_storage_if_supported(AsyncClosable())
+
+    assert closed
+
+
+def test_checkpoint_store_round_trips_state_and_candidates(tmp_path) -> None:
+    store = CheckpointStore(tmp_path, "fingerprint")
+    checkpoint = CleanupCheckpoint(
+        config_fingerprint="fingerprint",
+        timestamps_scan_cursor=42,
+        timestamps_candidates_written=1,
+    )
+
+    store.save(checkpoint)
+    store.append_leak_records(
+        [
+            LeakRecord(
+                storage_key="prefix:batchjob/job-1",
+                logical_key="batchjob/job-1",
+                reason="missing_payload",
+            )
+        ]
+    )
+    store.append_completed_job("job-1")
+
+    loaded_checkpoint, resumed = store.load()
+
+    assert resumed is True
+    assert loaded_checkpoint.timestamps_scan_cursor == 42
+    assert loaded_checkpoint.timestamps_candidates_written == 1
+    assert list(store.iter_leak_record_batches(start_offset=0, batch_size=10)) == [
+        [
+            LeakRecord(
+                storage_key="prefix:batchjob/job-1",
+                logical_key="batchjob/job-1",
+                reason="missing_payload",
+            )
+        ]
+    ]
+    assert store.load_completed_jobs() == {"job-1"}
+
+
+def test_checkpoint_store_ignores_incomplete_json_line(tmp_path) -> None:
+    store = CheckpointStore(tmp_path, "fingerprint")
+    store.leaks_path.write_text(
+        json.dumps(
+            {
+                "storage_key": "prefix:batchjob/job-1",
+                "logical_key": "batchjob/job-1",
+                "reason": "missing_payload",
+            }
+        )
+        + "\n"
+        + "{",
+        encoding="utf-8",
+    )
+
+    assert list(store.iter_leak_record_batches(start_offset=0, batch_size=10)) == [
+        [
+            LeakRecord(
+                storage_key="prefix:batchjob/job-1",
+                logical_key="batchjob/job-1",
+                reason="missing_payload",
+            )
+        ]
+    ]
