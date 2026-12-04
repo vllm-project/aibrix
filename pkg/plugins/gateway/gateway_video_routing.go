@@ -519,9 +519,7 @@ func (s *Server) handleVideoJobSubResourceHeaders(ctx context.Context, routingCt
 		Response: &extProcPb.ProcessingResponse_RequestHeaders{
 			RequestHeaders: &extProcPb.HeadersResponse{
 				Response: &extProcPb.CommonResponse{
-					HeaderMutation: &extProcPb.HeaderMutation{
-						SetHeaders: headers,
-					},
+					HeaderMutation: s.headerMutation(headers),
 					// The rewritten :path must be re-evaluated by Envoy, along
 					// with the routing-strategy header match.
 					ClearRouteCache: true,

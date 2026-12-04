@@ -147,6 +147,11 @@ type RoutingContext struct {
 	// Empty for base-model requests.
 	BaseModel string
 	Engine    string
+	// Canary records that the request asked for canary routing
+	// (x-aibrix-canary: true) while canary routing is enabled on this gateway.
+	// The gateway then routes it against canary pods only, and never falls back
+	// to production pods.
+	Canary    bool
 	Stream    bool
 	Message   string
 	RequestID string
@@ -602,6 +607,7 @@ func (r *RoutingContext) reset(ctx context.Context, algorithms RoutingAlgorithm,
 	r.Model = model
 	r.BaseModel = ""
 	r.Engine = ""
+	r.Canary = false
 	r.Stream = false
 	r.Message = message
 	r.PrefixMatchText = ""

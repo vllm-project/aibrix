@@ -1,0 +1,43 @@
+prometheus:
+  url: http://prometheus-kube-prometheus-prometheus.prometheus.svc
+  port: 9090
+
+metricsRelistInterval: 15s
+extraArguments:
+- --metrics-max-age=1m
+
+rules:
+  default: false
+  custom:
+  - seriesQuery: 'gen_ai_server_request_queued{namespace!="",pod!="",serving_role="unified"}'
+    resources:
+      overrides:
+        namespace:
+          resource: namespace
+        pod:
+          resource: pod
+    name:
+      matches: '^gen_ai_server_request_queued$'
+      as: gen_ai_server_request_queued
+    # Use one observation per SGLang DP queue and priority across TP/PP/EP ranks.
+    # A fresh total suppresses its breakdown across all replicas of that queue.
+    # The ServiceMonitor scrapes every 5s.
+    metricsQuery: >-
+      sum by (<<.GroupBy>>) (
+        (
+          <<.Series>>{<<.LabelMatchers>>,serving_role="unified",serving_engine!="sglang"}
+          and (time() - timestamp(<<.Series>>{<<.LabelMatchers>>,serving_role="unified",serving_engine!="sglang"}) < 20)
+        )
+        or max without (tp_rank, pp_rank, moe_ep_rank) (
+          (
+            <<.Series>>{<<.LabelMatchers>>,serving_role="unified",serving_engine="sglang",priority=""}
+            or (
+              <<.Series>>{<<.LabelMatchers>>,serving_role="unified",serving_engine="sglang",priority!=""}
+              unless ignoring (priority, tp_rank, pp_rank, moe_ep_rank) (
+                time() - timestamp(<<.Series>>{<<.LabelMatchers>>,serving_role="unified",serving_engine="sglang",priority=""}) < 20
+              )
+            )
+          )
+          and (time() - timestamp(<<.Series>>{<<.LabelMatchers>>,serving_role="unified",serving_engine="sglang"}) < 20)
+        )
+      )

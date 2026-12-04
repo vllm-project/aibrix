@@ -138,6 +138,10 @@ msgstr "HPA yaml 配置示例"
 msgid "Example KPA yaml config"
 msgstr "KPA yaml 配置示例"
 
+#: ../../source/features/scaling-performance/autoscaling/metric-based-autoscaling.rst:57
+msgid "The opt-in `model-serving-signals example <https://github.com/vllm-project/aibrix/tree/main/samples/autoscaling/model-serving-signals>`_ scales vLLM with KPA and SGLang with APA on the same standard queue-depth metric. Both strategies can use Prometheus Adapter or scrape the exporter directly from each Pod."
+msgstr "可选的 `model-serving-signals 示例 <https://github.com/vllm-project/aibrix/tree/main/samples/autoscaling/model-serving-signals>`_ 使用同一个标准队列深度指标，分别通过 KPA 和 APA 对 vLLM 和 SGLang 执行自动扩缩容。两种策略都可以使用 Prometheus Adapter，或直接抓取每个 Pod 的 exporter。"
+
 #: ../../source/features/scaling-performance/autoscaling/metric-based-autoscaling.rst:59
 msgid "Configurable metric windows"
 msgstr "可配置的指标窗口"

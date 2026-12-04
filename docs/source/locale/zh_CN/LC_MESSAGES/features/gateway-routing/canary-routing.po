@@ -1,0 +1,255 @@
+# Simplified Chinese translations for AIBrix documentation.
+# Copyright (C) 2024, AIBrix Team
+# This file is distributed under the same license as the AIBrix package.
+#
+msgid ""
+msgstr ""
+"Project-Id-Version:  AIBrix\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-04 22:14+0800\n"
+"PO-Revision-Date: 2026-12-04 22:20+0800\n"
+"Last-Translator: AIBrix Team\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.19.0\n"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:5
+msgid "Canary Routing"
+msgstr "Canary 路由"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:7
+msgid ""
+"Canary routing sends a controlled slice of traffic to pods that run a new"
+" model version, engine version, or engine flags, and guarantees that this"
+" traffic never lands on a production pod. Production traffic keeps using "
+"every healthy pod, canary pods included, so canary capacity is not "
+"wasted."
+msgstr ""
+"Canary 路由将受控的一部分流量发送到运行新模型版本、新引擎版本或新引擎参数的 Pod，"
+"并保证这部分流量永远不会落到生产 Pod 上。生产流量仍会使用所有健康 Pod（包括 canary "
+"Pod），因此 canary 容量不会被浪费。"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:12
+msgid ""
+"v1 supports one canary group per model. Weighted splitting of production "
+"traffic, automatic promotion or rollback, and production-only exclusion "
+"are not supported."
+msgstr ""
+"v1 中每个模型只支持一个 canary 组。不支持按权重拆分生产流量、自动晋升或回滚，"
+"以及仅排除生产 Pod 的能力。"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:17
+msgid "Mark canary pods"
+msgstr "标记 canary Pod"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:19
+msgid "Label the pods of the canary deployment:"
+msgstr "为 canary Deployment 的 Pod 添加标签："
+
+#: ../../source/features/gateway-routing/canary-routing.rst:28
+msgid "Pods without the label, or with any other value, are production pods."
+msgstr "没有该标签或使用其他取值的 Pod 均为生产 Pod。"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:31
+msgid "Mark canary requests"
+msgstr "标记 canary 请求"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:33
+msgid "Send a normal chat completions request with the canary header:"
+msgstr "发送普通的 chat completions 请求，并带上 canary 头："
+
+#: ../../source/features/gateway-routing/canary-routing.rst:47
+msgid ""
+"A routed response reports the selected pod in ``target-pod`` and its "
+"address in ``target-pod-ip``, which confirms that the request was served "
+"by a canary pod:"
+msgstr ""
+"路由成功后，响应会通过 ``target-pod`` 报告选中的 Pod，并通过 ``target-pod-ip`` "
+"报告其地址，从而确认该请求由 canary Pod 处理："
+
+#: ../../source/features/gateway-routing/canary-routing.rst:57
+msgid ""
+"Only ``true`` is accepted. Any other value, including ``false``, is "
+"rejected with ``400`` and the ``invalid_canary_header`` error code, so a "
+"later meaning for ``false`` or for a named canary group cannot arrive "
+"silently. The match is exact: ``TRUE`` is rejected. Optional whitespace "
+"around an HTTP field value is removed before the gateway sees it, so `` "
+"true `` is treated as ``true``. A request without the header is "
+"production traffic. While the feature is enabled, the header is removed "
+"before the request reaches the engine."
+msgstr ""
+"仅接受 ``true``。其他任何取值（包括 ``false``）都会返回 ``400`` 及 "
+"``invalid_canary_header`` 错误码，这样 ``false`` 或具名 canary 组将来获得新语义时"
+"不会悄无声息地生效。匹配是精确的：``TRUE`` 会被拒绝。HTTP 字段值两端的可选空白会在"
+"网关读取前被移除，因此 `` true `` 会被当作 ``true``。不带该头的请求属于生产流量。"
+"功能启用期间，该头会在请求到达引擎前被移除。"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:66
+msgid "Enable the feature"
+msgstr "启用该功能"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:72
+msgid ""
+"The feature defaults to ``false``. While it is off the header is ignored "
+"and routing costs nothing extra."
+msgstr ""
+"该功能默认关闭（``false``）。关闭时该头会被忽略，路由也不会产生额外开销。"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:76
+msgid "Routing rules"
+msgstr "路由规则"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:82
+msgid "Request"
+msgstr "请求"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:83
+msgid "Candidate pods"
+msgstr "候选 Pod"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:84
+msgid "Production (no header)"
+msgstr "生产请求（无该头）"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:85
+msgid "All routable pods for the model"
+msgstr "该模型的所有可路由 Pod"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:86
+msgid "Canary (``x-aibrix-canary: true``)"
+msgstr "Canary 请求（``x-aibrix-canary: true``）"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:87
+msgid "Routable pods carrying ``model.aibrix.ai/canary: \"true\"`` only"
+msgstr "仅带有 ``model.aibrix.ai/canary: \"true\"`` 标签的可路由 Pod"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:88
+msgid "Canary, no routable canary pod"
+msgstr "Canary 请求，但没有可路由的 canary Pod"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:89
+msgid "``503`` with the ``x-aibrix-error-no-canary-backends`` header"
+msgstr "返回 ``503`` 及 ``x-aibrix-error-no-canary-backends`` 头"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:91
+msgid ""
+"A canary request never falls back to a production pod. The filter is "
+"applied before pod selection, so session affinity, prefix-cache and "
+"least-request scoring, the replica-inflight filter, PD selection and "
+"retries all see canary pods only. A rejected canary request is answered "
+"before the model RPS charge, so it does not consume an RPS slot."
+msgstr ""
+"Canary 请求永远不会回退到生产 Pod。过滤发生在 Pod 选择之前，因此会话亲和性、"
+"前缀缓存与 least-request 打分、副本 inflight 过滤、PD 选择以及重试都只会看到 canary "
+"Pod。被拒绝的 canary 请求会在扣减模型 RPS 之前返回，因此不会占用 RPS 配额。"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:97
+msgid ""
+"When a canary request resolves to no routing strategy (``RouterNotSet``, "
+"the default of many deployments), the gateway routes it with ``least-"
+"request`` over the canary pods and logs that it did so. Without this, the"
+" request would be delegated to the HTTPRoute, which does not pin a pod."
+msgstr ""
+"当 canary 请求没有可用的路由策略（``RouterNotSet``，也是许多部署的默认值）时，"
+"网关会在 canary Pod 上使用 ``least-request`` 进行路由，并记录日志。否则，请求会被"
+"交给 HTTPRoute，而 HTTPRoute 不会固定到具体 Pod。"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:103
+msgid "Interaction with existing features"
+msgstr "与现有功能的交互"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:105
+msgid ""
+"**Engine detection and path rewriting.** For a canary request, the engine"
+" label and any engine-specific path rewrite are read from the canary "
+"pods, so a canary that changes the engine behaves as that engine. "
+"Production traffic can land on canary pods, so a model must not mix "
+"engine types between production and canary pods in v1."
+msgstr ""
+"**引擎探测与路径改写。** 对于 canary 请求，引擎标签以及引擎相关的路径改写都从 canary "
+"Pod 读取，因此更换引擎的 canary 会按该引擎的行为处理。生产流量也可能落到 canary Pod，"
+"因此在 v1 中，同一模型的生产 Pod 与 canary Pod 不能混用不同引擎类型。"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:111
+msgid ""
+"**Config profiles.** The model config profile is resolved from the full "
+"pod list, before the canary filter. A canary pod cannot carry a config "
+"profile of its own in v1; use the model-wide profile."
+msgstr ""
+"**配置 Profile。** 模型级配置 Profile 在 canary 过滤之前从完整 Pod 列表解析。"
+"v1 中 canary Pod 不能携带自己的配置 Profile，请使用模型级的 Profile。"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:115
+msgid ""
+"**External routing.** The ``external`` strategy receives the canary-"
+"filtered candidate list, and a decision that names a pod outside it is "
+"rejected. When the external router falls back, the fallback router "
+"receives the same filtered list."
+msgstr ""
+"**外部路由。** ``external`` 策略接收到的是经过 canary 过滤的候选列表，如果决策结果"
+"指向列表之外的 Pod，该决策会被拒绝。外部路由器回退时，回退路由器也会收到同一份"
+"过滤后的列表。"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:119
+msgid ""
+"**Video jobs.** A follow-up to an asynchronous video job is pinned to the"
+" pod that created the job. A canary job's follow-ups stay on its canary "
+"pod, and a follow-up that carries the canary header for a production job "
+"still goes to the job's pod instead of returning the canary ``503``."
+msgstr ""
+"**视频任务。** 异步视频任务的后续请求会固定到创建该任务的 Pod。Canary 任务的后续请求"
+"会留在其 canary Pod 上；即使生产任务的后续请求带了 canary 头，也仍会发往该任务原本的"
+"Pod，而不会返回 canary ``503``。"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:124
+msgid ""
+"**Prefill/decode (PD).** Canary filtering happens before PD selection, so"
+" a canary request never reaches a production pod. A canary request whose "
+"canary pods cannot form a complete prefill/decode roleset gets the "
+"generic not-ready error rather than the canary ``503``."
+msgstr ""
+"**Prefill/decode（PD）。** Canary 过滤发生在 PD 选择之前，因此 canary 请求永远不会"
+"到达生产 Pod。如果 canary 请求的 canary Pod 无法组成完整的 prefill/decode roleset，"
+"它会收到通用的 not-ready 错误，而不是 canary ``503``。"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:129
+msgid ""
+"**Rate limits.** ``requestsPerSecondPerReplica`` still counts every "
+"routable replica, canary included."
+msgstr ""
+"**限流。** ``requestsPerSecondPerReplica`` 仍会统计所有可路由副本，包括 canary。"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:132
+msgid ""
+"**Session affinity.** ``x-session-id`` stays a single header: a canary "
+"request that carries a production pod's session id does not find that pod"
+" in the canary-filtered list, so affinity re-routes it to a canary pod "
+"and rewrites the header. The server-side pin for ``x-aibrix-session-key``"
+" is scoped by the canary marker, so a canary request never overwrites the"
+" production pin (or the reverse) and the production key keeps its "
+"historical shape."
+msgstr ""
+"**会话亲和性。** ``x-session-id`` 仍是单个头：携带生产 Pod 会话 ID 的 canary 请求"
+"在 canary 过滤后的列表中找不到该 Pod，因此亲和性会将其重新路由到 canary Pod 并重写"
+"该头。``x-aibrix-session-key`` 的服务端固定记录按 canary 标记隔离，因此 canary 请求"
+"不会覆盖生产固定记录（反之亦然），生产侧的键也保持原有形态。"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:140
+msgid "Metrics"
+msgstr "指标"
+
+#: ../../source/features/gateway-routing/canary-routing.rst:142
+msgid ""
+"While the feature is enabled, the post-routing request counters "
+"``gateway_request_model_success_total`` and "
+"``gateway_request_model_fail_total`` carry a ``canary`` label with the "
+"value ``true`` or ``false``, so canary and production outcomes can be "
+"compared."
+msgstr ""
+"功能启用期间，路由后的请求计数 ``gateway_request_model_success_total`` 与 "
+"``gateway_request_model_fail_total`` 会带一个 ``canary`` 标签，取值为 ``true`` 或 "
+"``false``，便于对比 canary 与生产的结果。"

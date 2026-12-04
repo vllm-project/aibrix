@@ -130,7 +130,7 @@ func TestEngineMetricsFetcher_VLLMOmniNilFamilyIsMissing(t *testing.T) {
 	metric := Metrics[NumRequestsWaiting]
 
 	require.NotPanics(t, func() {
-		_, err := fetcher.parseMetricFromFamily(families, primary, metric)
+		_, err := fetcher.parseMetricFromFamily(families, primary, EngineNameVLLM, metric)
 		assert.ErrorContains(t, err, "not found")
 	})
 	require.NotPanics(t, func() {
@@ -414,6 +414,53 @@ func TestEngineMetricsFetcher_FetchTypedMetric(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEngineMetricsFetcher_ModelServingSignals(t *testing.T) {
+	var exposition strings.Builder
+	gauges := []string{"gen_ai_server_request_queued", "gen_ai_server_request_running"}
+	for _, name := range gauges {
+		fmt.Fprintf(&exposition, "# TYPE %s gauge\n%s{model_name=\"m\"} 3\n", name, name)
+	}
+	histograms := []string{
+		"gen_ai_server_request_duration_seconds",
+		"gen_ai_server_time_to_first_token_seconds",
+		"gen_ai_server_time_per_output_token_seconds",
+	}
+	for _, name := range histograms {
+		fmt.Fprintf(&exposition, "# TYPE %[1]s histogram\n%[1]s_bucket{model_name=\"m\",le=\"+Inf\"} 2\n%[1]s_sum{model_name=\"m\"} 0.75\n%[1]s_count{model_name=\"m\"} 2\n", name)
+	}
+	server := setupMockServer(exposition.String(), http.StatusOK, 0)
+	t.Cleanup(server.Close)
+	endpoint := strings.TrimPrefix(server.URL, "http://")
+	fetcher := NewEngineMetricsFetcherWithConfig(EngineMetricsFetcherConfig{Timeout: time.Second})
+
+	for _, engine := range []string{EngineNameVLLM, EngineNameSGLang} {
+		t.Run(engine, func(t *testing.T) {
+			for _, name := range gauges {
+				value, err := fetcher.FetchTypedMetric(context.Background(), endpoint, engine, "test-pod", name)
+				require.NoError(t, err, name)
+				assert.Equal(t, 3.0, value.GetSimpleValue(), name)
+				assert.Nil(t, value.GetHistogramValue(), name)
+			}
+			for _, name := range histograms {
+				value, err := fetcher.FetchTypedMetric(context.Background(), endpoint, engine, "test-pod", name)
+				require.NoError(t, err, name)
+				histogram := value.GetHistogramValue()
+				require.NotNil(t, histogram, name)
+				assert.Equal(t, 2.0, histogram.Count, name)
+				assert.Equal(t, 0.75, histogram.Sum, name)
+			}
+		})
+	}
+}
+
+func TestEngineMetricsFetcher_ModelServingSignalsNilFamily(t *testing.T) {
+	name := ModelServingRequestsQueued
+	families := map[string]*dto.MetricFamily{name: nil}
+	value, err := NewEngineMetricsFetcher().parseMetricFromFamily(families, name, EngineNameSGLang, Metrics[name])
+	require.ErrorContains(t, err, "raw metric "+name+" not found")
+	assert.Nil(t, value)
 }
 
 // TestEngineMetricsFetcher_FetchTypedMetric_SleepStateLabelFilter covers the
@@ -777,7 +824,7 @@ func TestEngineMetricsFetcher_SGLangPriorityQueueTotals(t *testing.T) {
 					require.NoError(t, err)
 
 					t.Run("SingleMetric", func(t *testing.T) {
-						value, err := fetcher.parseMetricFromFamily(families, rawMetricName, metric)
+						value, err := fetcher.parseMetricFromFamily(families, rawMetricName, EngineNameSGLang, metric)
 						require.NoError(t, err)
 						assert.Equal(t, tt.expectedFirst, value.GetSimpleValue())
 					})
@@ -819,7 +866,7 @@ func TestEngineMetricsFetcher_SGLangPriorityTotalsPerModel(t *testing.T) {
 	require.Contains(t, values, "model-b")
 	assert.Equal(t, 4.0, values["model-b"].GetSimpleValue())
 
-	value, err := fetcher.parseMetricFromFamily(families, rawMetricName, metric)
+	value, err := fetcher.parseMetricFromFamily(families, rawMetricName, EngineNameSGLang, metric)
 	require.NoError(t, err)
 	assert.Equal(t, 10.0, value.GetSimpleValue())
 }
@@ -863,7 +910,7 @@ func TestEngineMetricsFetcher_ParseVllmSleepState(t *testing.T) {
 		families, err := ParseMetricsFromReader(strings.NewReader(metrics))
 		require.NoError(t, err)
 
-		value, err := fetcher.parseMetricFromFamily(families, rawMetricName, metric)
+		value, err := fetcher.parseMetricFromFamily(families, rawMetricName, EngineNameVLLM, metric)
 		require.NoError(t, err)
 		assert.Equal(t, 0.0, value.GetSimpleValue())
 
@@ -1243,7 +1290,7 @@ sglang:gen_throughput{model_name="m",dp_rank="3",tp_rank="0"} 90
 	perModel, err := ef.parseModelMetricsFromFamily(families, "sglang:gen_throughput", metric, "")
 	require.NoError(t, err)
 	assert.Equal(t, 390.0, perModel["m"].GetSimpleValue())
-	podScoped, err := ef.parseMetricFromFamily(families, "sglang:gen_throughput", metric)
+	podScoped, err := ef.parseMetricFromFamily(families, "sglang:gen_throughput", EngineNameSGLang, metric)
 	require.NoError(t, err)
 	assert.Equal(t, 390.0, podScoped.GetSimpleValue())
 }

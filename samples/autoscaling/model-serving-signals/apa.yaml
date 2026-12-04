@@ -1,0 +1,20 @@
+apiVersion: autoscaling.aibrix.ai/v1alpha1
+kind: PodAutoscaler
+metadata:
+  name: qwen-signals-sglang-apa
+  annotations:
+    autoscaling.aibrix.ai/scale-down-cooldown-window: 15s
+spec:
+  scalingStrategy: APA
+  minReplicas: 1
+  maxReplicas: 2
+  observeWindowSeconds: 20
+  panicWindowSeconds: 10
+  metricsSources:
+  - metricSourceType: custom
+    targetMetric: gen_ai_server_request_queued
+    targetValue: "2"
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: qwen-signals-sglang
