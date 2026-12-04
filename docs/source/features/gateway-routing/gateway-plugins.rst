@@ -352,7 +352,7 @@ Add the ``model.aibrix.ai/config`` annotation to the pod template of your ``Depl
                 "promptLenBucketMinLength": 8192,
                 "promptTokensGte": 8192,
                 "prefillScorePolicy": "prefix_cache",
-                "decodeScorePolicy": "load_balancing"
+                "decodeScorePolicy": "load_balance"
               }
             },
             "cache-friendly": {
@@ -510,7 +510,7 @@ For platform-managed models whose routing policy must be authoritative, also set
               "routingStrategy": "pd",
               "routingConfig": {
                 "prefillScorePolicy": "prefix_cache",
-                "decodeScorePolicy": "load_balancing"
+                "decodeScorePolicy": "load_balance"
               }
             }
           }

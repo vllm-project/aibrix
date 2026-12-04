@@ -720,3 +720,714 @@ func TestFilterPrefillDecodePods_BucketServeOffKeepsThePlannerIdle(t *testing.T)
 	assert.Empty(t, metricsSeen().counters, "with the switch off the planner records nothing")
 	assert.Empty(t, metricsSeen().gauges, "with the switch off the planner publishes nothing")
 }
+
+func TestFilterPrefillDecodePods(t *testing.T) {
+	tests := []struct {
+		name          string
+		pods          []*v1.Pod
+		expectPrefill string
+		expectDecode  string
+		expectError   bool
+		errorContains string
+	}{
+		{
+			name: "basic successful filtering",
+			pods: []*v1.Pod{
+				{ObjectMeta: metav1.ObjectMeta{Name: "prefill-test", Labels: map[string]string{"roleset-name": "test", "role-name": "prefill"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "decode-test", Labels: map[string]string{"roleset-name": "test", "role-name": "decode"}}},
+			},
+			expectPrefill: "prefill-test",
+			expectDecode:  "decode-test",
+			expectError:   false,
+		},
+		{
+			name: "pods without roleset-name label are ignored",
+			pods: []*v1.Pod{
+				{ObjectMeta: metav1.ObjectMeta{Name: "no-roleset", Labels: map[string]string{"role-name": "prefill"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "prefill-test", Labels: map[string]string{"roleset-name": "test", "role-name": "prefill"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "decode-test", Labels: map[string]string{"roleset-name": "test", "role-name": "decode"}}},
+			},
+			expectPrefill: "prefill-test",
+			expectDecode:  "decode-test",
+			expectError:   false,
+		},
+		{
+			name: "pods without role-name label are ignored",
+			pods: []*v1.Pod{
+				{ObjectMeta: metav1.ObjectMeta{Name: "no-role", Labels: map[string]string{"roleset-name": "test"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "prefill-test", Labels: map[string]string{"roleset-name": "test", "role-name": "prefill"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "decode-test", Labels: map[string]string{"roleset-name": "test", "role-name": "decode"}}},
+			},
+			expectPrefill: "prefill-test",
+			expectDecode:  "decode-test",
+			expectError:   false,
+		},
+		{
+			name: "pods with empty labels are ignored",
+			pods: []*v1.Pod{
+				{ObjectMeta: metav1.ObjectMeta{Name: "no-labels"}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "prefill-test", Labels: map[string]string{"roleset-name": "test", "role-name": "prefill"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "decode-test", Labels: map[string]string{"roleset-name": "test", "role-name": "decode"}}},
+			},
+			expectPrefill: "prefill-test",
+			expectDecode:  "decode-test",
+			expectError:   false,
+		},
+		{
+			name: "pods with unknown roles are ignored",
+			pods: []*v1.Pod{
+				{ObjectMeta: metav1.ObjectMeta{Name: "unknown-role", Labels: map[string]string{"roleset-name": "test", "role-name": "unknown"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "prefill-test", Labels: map[string]string{"roleset-name": "test", "role-name": "prefill"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "decode-test", Labels: map[string]string{"roleset-name": "test", "role-name": "decode"}}},
+			},
+			expectPrefill: "prefill-test",
+			expectDecode:  "decode-test",
+			expectError:   false,
+		},
+		{
+			name: "multi-node setup - only pods with PodGroupIndex=0 are selected",
+			pods: []*v1.Pod{
+				{ObjectMeta: metav1.ObjectMeta{Name: "prefill-node0", Labels: map[string]string{"roleset-name": "test", "role-name": "prefill", "stormservice.orchestration.aibrix.ai/pod-group-index": "0"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "prefill-node1", Labels: map[string]string{"roleset-name": "test", "role-name": "prefill", "stormservice.orchestration.aibrix.ai/pod-group-index": "1"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "decode-node0", Labels: map[string]string{"roleset-name": "test", "role-name": "decode", "stormservice.orchestration.aibrix.ai/pod-group-index": "0"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "decode-node1", Labels: map[string]string{"roleset-name": "test", "role-name": "decode", "stormservice.orchestration.aibrix.ai/pod-group-index": "1"}}},
+			},
+			expectPrefill: "prefill-node0",
+			expectDecode:  "decode-node0",
+			expectError:   false,
+		},
+		{
+			name: "backward compatibility - pods without PodGroupIndex are included",
+			pods: []*v1.Pod{
+				{ObjectMeta: metav1.ObjectMeta{Name: "prefill-legacy", Labels: map[string]string{"roleset-name": "test", "role-name": "prefill"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "decode-legacy", Labels: map[string]string{"roleset-name": "test", "role-name": "decode"}}},
+			},
+			expectPrefill: "prefill-legacy",
+			expectDecode:  "decode-legacy",
+			expectError:   false,
+		},
+		{
+			name: "error - no prefill pods",
+			pods: []*v1.Pod{
+				{ObjectMeta: metav1.ObjectMeta{Name: "decode-test", Labels: map[string]string{"roleset-name": "test", "role-name": "decode"}}},
+			},
+			expectError:   true,
+			errorContains: "prefill pods are not ready: prefill=0, decode=0",
+		},
+		{
+			name: "error - no decode pods",
+			pods: []*v1.Pod{
+				{ObjectMeta: metav1.ObjectMeta{Name: "prefill-test", Labels: map[string]string{"roleset-name": "test", "role-name": "prefill"}}},
+			},
+			expectError:   true,
+			errorContains: "prefill pods are not ready: prefill=0, decode=0",
+		},
+		{
+			name: "error - no valid pods at all",
+			pods: []*v1.Pod{
+				{ObjectMeta: metav1.ObjectMeta{Name: "invalid1", Labels: map[string]string{"role-name": "other"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "invalid2", Labels: map[string]string{"roleset-name": "test"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "invalid3"}},
+			},
+			expectError:   true,
+			errorContains: "prefill pods are not ready: prefill=0, decode=0",
+		},
+		{
+			name: "error - only multi-node pods with PodGroupIndex=1 (no HTTP server)",
+			pods: []*v1.Pod{
+				{ObjectMeta: metav1.ObjectMeta{Name: "prefill-node1", Labels: map[string]string{"roleset-name": "test", "role-name": "prefill", "stormservice.orchestration.aibrix.ai/pod-group-index": "1"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "decode-node1", Labels: map[string]string{"roleset-name": "test", "role-name": "decode", "stormservice.orchestration.aibrix.ai/pod-group-index": "1"}}},
+			},
+			expectError:   true,
+			errorContains: "prefill pods are not ready: prefill=0, decode=0",
+		},
+		{
+			name: "edge case - PodGroupIndex with invalid values",
+			pods: []*v1.Pod{
+				{ObjectMeta: metav1.ObjectMeta{Name: "prefill-invalid", Labels: map[string]string{"roleset-name": "test", "role-name": "prefill", "stormservice.orchestration.aibrix.ai/pod-group-index": "invalid"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "prefill-valid", Labels: map[string]string{"roleset-name": "test", "role-name": "prefill", "stormservice.orchestration.aibrix.ai/pod-group-index": "0"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "decode-valid", Labels: map[string]string{"roleset-name": "test", "role-name": "decode", "stormservice.orchestration.aibrix.ai/pod-group-index": "0"}}},
+			},
+			expectPrefill: "prefill-valid",
+			expectDecode:  "decode-valid",
+			expectError:   false,
+		},
+		{
+			name: "edge case - empty PodGroupIndex value",
+			pods: []*v1.Pod{
+				{ObjectMeta: metav1.ObjectMeta{Name: "prefill-empty", Labels: map[string]string{"roleset-name": "test", "role-name": "prefill", "stormservice.orchestration.aibrix.ai/pod-group-index": ""}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "prefill-valid", Labels: map[string]string{"roleset-name": "test", "role-name": "prefill", "stormservice.orchestration.aibrix.ai/pod-group-index": "0"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "decode-valid", Labels: map[string]string{"roleset-name": "test", "role-name": "decode", "stormservice.orchestration.aibrix.ai/pod-group-index": "0"}}},
+			},
+			expectPrefill: "prefill-valid",
+			expectDecode:  "decode-valid",
+			expectError:   false,
+		},
+		{
+			name: "edge case - negative PodGroupIndex",
+			pods: []*v1.Pod{
+				{ObjectMeta: metav1.ObjectMeta{Name: "prefill-negative", Labels: map[string]string{"roleset-name": "test", "role-name": "prefill", "stormservice.orchestration.aibrix.ai/pod-group-index": "-1"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "prefill-valid", Labels: map[string]string{"roleset-name": "test", "role-name": "prefill", "stormservice.orchestration.aibrix.ai/pod-group-index": "0"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "decode-valid", Labels: map[string]string{"roleset-name": "test", "role-name": "decode", "stormservice.orchestration.aibrix.ai/pod-group-index": "0"}}},
+			},
+			expectPrefill: "prefill-valid",
+			expectDecode:  "decode-valid",
+			expectError:   false,
+		},
+		{
+			name:          "empty pod list",
+			pods:          []*v1.Pod{},
+			expectError:   true,
+			errorContains: "prefill pods are not ready: prefill=0, decode=0",
+		},
+		{
+			name:          "nil pod list",
+			pods:          nil,
+			expectError:   true,
+			errorContains: "prefill pods are not ready: prefill=0, decode=0",
+		},
+	}
+
+	r := pdRouter{
+		cache:                 cache.NewForTest(),
+		prefillPolicy:         pd.NewPrefixCachePrefillPolicy(tokenizer.NewCharacterTokenizer(), prefixcacheindexer.NewPrefixHashTable()),
+		prefixCacheIndexer:    prefixcacheindexer.NewPrefixHashTable(),
+		prefillRequestTracker: pd.NewPrefillRequestTracker(),
+		selectionCounts:       map[string]int64{},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := types.NewRoutingContext(context.Background(), "test", "model", "message", "test-request", "user")
+			prefill, decode, err := r.filterPrefillDecodePods(ctx, tt.pods)
+
+			if tt.expectError {
+				assert.Error(t, err)
+				if tt.errorContains != "" {
+					assert.Contains(t, err.Error(), tt.errorContains)
+				}
+				assert.Nil(t, prefill)
+				assert.Nil(t, decode)
+			} else {
+				assert.NoError(t, err)
+				assert.NotNil(t, prefill)
+				assert.NotNil(t, decode)
+				assert.Equal(t, tt.expectPrefill, prefill.Name)
+				assert.Equal(t, tt.expectDecode, decode.Name)
+			}
+		})
+	}
+}
+
+func TestIsPodSuitableForPromptLength(t *testing.T) {
+	tests := []struct {
+		name         string
+		minLen       int
+		maxLen       int
+		promptLength int
+		expected     bool
+	}{
+		{
+			name:         "no prompt length range configured",
+			minLen:       0,
+			maxLen:       math.MaxInt32,
+			promptLength: 1000,
+			expected:     true,
+		},
+		{
+			name:         "prompt length exactly at min",
+			minLen:       1000,
+			maxLen:       2000,
+			promptLength: 1000,
+			expected:     true,
+		},
+		{
+			name:         "prompt length exactly at max",
+			minLen:       1000,
+			maxLen:       2000,
+			promptLength: 2000,
+			expected:     true,
+		},
+		{
+			name:         "prompt length in middle of range",
+			minLen:       1000,
+			maxLen:       2000,
+			promptLength: 1500,
+			expected:     true,
+		},
+		{
+			name:         "prompt length below min",
+			minLen:       1000,
+			maxLen:       2000,
+			promptLength: 900,
+			expected:     false,
+		},
+		{
+			name:         "prompt length above max",
+			minLen:       1000,
+			maxLen:       2000,
+			promptLength: 2100,
+			expected:     false,
+		},
+		{
+			name:         "prompt length min larger than max",
+			minLen:       2000,
+			maxLen:       1000,
+			promptLength: 1000,
+			expected:     false,
+		},
+	}
+
+	router := &pdRouter{
+		cache:                 cache.NewForTest(),
+		prefillPolicy:         pd.NewPrefixCachePrefillPolicy(tokenizer.NewCharacterTokenizer(), prefixcacheindexer.NewPrefixHashTable()),
+		prefixCacheIndexer:    prefixcacheindexer.NewPrefixHashTable(),
+		prefillRequestTracker: pd.NewPrefillRequestTracker(),
+		httpClient:            &http.Client{},
+	}
+	ctx := types.NewRoutingContext(context.Background(), "pd", "test-model", "", "req", "user")
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config := pdConfigAnnotation(tt.minLen, tt.maxLen, false)
+			pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Annotations: map[string]string{constants.ModelAnnoConfig: config}}}
+			result := router.isPodSuitableForPromptLength(ctx, pod, tt.promptLength)
+			assert.Equal(t, tt.expected, result)
+		})
+	}
+}
+
+func podNames(pods []*v1.Pod) []string {
+	names := make([]string, len(pods))
+	for i, p := range pods {
+		names[i] = p.Name
+	}
+	return names
+}
+
+func TestCollectAndBucketPods(t *testing.T) {
+	ctx := types.NewRoutingContext(context.Background(), "pd", "test-model", "hello world", "req-1", "user")
+	router := &pdRouter{
+		cache:                 cache.NewForTest(),
+		prefillPolicy:         pd.NewPrefixCachePrefillPolicy(tokenizer.NewCharacterTokenizer(), prefixcacheindexer.NewPrefixHashTable()),
+		prefixCacheIndexer:    prefixcacheindexer.NewPrefixHashTable(),
+		prefillRequestTracker: pd.NewPrefillRequestTracker(),
+		httpClient:            &http.Client{},
+	}
+
+	// Annotations for prompt-length bucketing tests.
+	// promptLength for "hello world" (11 chars with character tokenizer) = 11.
+	annoShort := pdConfigAnnotation(0, 100, false)    // suitable for promptLength=11
+	annoLong := pdConfigAnnotation(1000, 9999, false) // not suitable for promptLength=11
+
+	t.Run("complete roleset included", func(t *testing.T) {
+		withPromptLengthBucketing(t, false)
+
+		pods := []*v1.Pod{
+			makePDPod("prefill-1", "rs1", "prefill", nil),
+			makePDPod("decode-1", "rs1", "decode", nil),
+		}
+		prefills, decodes, bucketPrefills, bucketDecodes, combined := router.collectAndBucketPods(ctx, pods, 11)
+
+		assert.ElementsMatch(t, []string{"prefill-1"}, podNames(prefills))
+		assert.ElementsMatch(t, []string{"decode-1"}, podNames(decodes))
+		assert.Empty(t, bucketPrefills)
+		assert.Empty(t, bucketDecodes)
+		assert.Empty(t, combined)
+	})
+
+	t.Run("incomplete roleset - only prefill - excluded", func(t *testing.T) {
+		withPromptLengthBucketing(t, false)
+
+		pods := []*v1.Pod{
+			makePDPod("prefill-only", "rs1", "prefill", nil),
+		}
+		prefills, decodes, _, _, _ := router.collectAndBucketPods(ctx, pods, 11)
+		assert.Empty(t, prefills)
+		assert.Empty(t, decodes)
+	})
+
+	t.Run("incomplete roleset - only decode - excluded", func(t *testing.T) {
+		withPromptLengthBucketing(t, false)
+
+		pods := []*v1.Pod{
+			makePDPod("decode-only", "rs1", "decode", nil),
+		}
+		prefills, decodes, _, _, _ := router.collectAndBucketPods(ctx, pods, 11)
+		assert.Empty(t, prefills)
+		assert.Empty(t, decodes)
+	})
+
+	t.Run("multiple rolesets - complete ones included, incomplete excluded", func(t *testing.T) {
+		withPromptLengthBucketing(t, false)
+
+		pods := []*v1.Pod{
+			makePDPod("prefill-rs1", "rs1", "prefill", nil),
+			makePDPod("decode-rs1", "rs1", "decode", nil),
+			makePDPod("prefill-rs2", "rs2", "prefill", nil),
+			makePDPod("decode-rs2", "rs2", "decode", nil),
+			makePDPod("orphan-prefill", "rs3", "prefill", nil), // no matching decode
+		}
+		prefills, decodes, _, _, _ := router.collectAndBucketPods(ctx, pods, 11)
+		assert.ElementsMatch(t, []string{"prefill-rs1", "prefill-rs2"}, podNames(prefills))
+		assert.ElementsMatch(t, []string{"decode-rs1", "decode-rs2"}, podNames(decodes))
+	})
+
+	t.Run("partial decode replicas still eligible when peer roleset has more decodes", func(t *testing.T) {
+		withPromptLengthBucketing(t, false)
+
+		pods := []*v1.Pod{
+			pdPodWithReplica("prefill-rs1", "rs1", "prefill", "0", nil),
+			pdPodWithReplica("decode-rs1", "rs1", "decode", "0", nil),
+			pdPodWithReplica("prefill-rs2", "rs2", "prefill", "0", nil),
+			pdPodWithReplica("decode-rs2-a", "rs2", "decode", "0", nil),
+			pdPodWithReplica("decode-rs2-b", "rs2", "decode", "1", nil),
+		}
+		prefills, decodes, _, _, _ := router.collectAndBucketPods(ctx, pods, 11)
+		assert.ElementsMatch(t, []string{"prefill-rs1", "prefill-rs2"}, podNames(prefills))
+		assert.ElementsMatch(t, []string{"decode-rs1", "decode-rs2-a", "decode-rs2-b"}, podNames(decodes))
+	})
+
+	t.Run("bucketing: both sides suitable - roleset included in bucketed slices", func(t *testing.T) {
+		withPromptLengthBucketing(t, true)
+
+		pods := []*v1.Pod{
+			makePDPod("prefill-1", "rs1", "prefill", map[string]string{constants.ModelAnnoConfig: annoShort}),
+			makePDPod("decode-1", "rs1", "decode", map[string]string{constants.ModelAnnoConfig: annoShort}),
+		}
+		_, _, bucketPrefills, bucketDecodes, _ := router.collectAndBucketPods(ctx, pods, 11)
+		assert.ElementsMatch(t, []string{"prefill-1"}, podNames(bucketPrefills))
+		assert.ElementsMatch(t, []string{"decode-1"}, podNames(bucketDecodes))
+	})
+
+	t.Run("bucketing: prefill suitable but decode not - roleset excluded from bucketed slices", func(t *testing.T) {
+		withPromptLengthBucketing(t, true)
+
+		pods := []*v1.Pod{
+			makePDPod("prefill-1", "rs1", "prefill", map[string]string{constants.ModelAnnoConfig: annoShort}),
+			makePDPod("decode-1", "rs1", "decode", map[string]string{constants.ModelAnnoConfig: annoLong}),
+		}
+		prefills, decodes, bucketPrefills, bucketDecodes, _ := router.collectAndBucketPods(ctx, pods, 11)
+		// Base slices still contain the complete roleset.
+		assert.ElementsMatch(t, []string{"prefill-1"}, podNames(prefills))
+		assert.ElementsMatch(t, []string{"decode-1"}, podNames(decodes))
+		// Bucketed slices must be empty: decode is not suitable so the pair is rejected.
+		assert.Empty(t, bucketPrefills, "half-pair must not appear in bucketed prefills")
+		assert.Empty(t, bucketDecodes, "half-pair must not appear in bucketed decodes")
+	})
+
+	t.Run("bucketing: decode suitable but prefill not - roleset excluded from bucketed slices", func(t *testing.T) {
+		withPromptLengthBucketing(t, true)
+
+		pods := []*v1.Pod{
+			makePDPod("prefill-1", "rs1", "prefill", map[string]string{constants.ModelAnnoConfig: annoLong}),
+			makePDPod("decode-1", "rs1", "decode", map[string]string{constants.ModelAnnoConfig: annoShort}),
+		}
+		_, _, bucketPrefills, bucketDecodes, _ := router.collectAndBucketPods(ctx, pods, 11)
+		assert.Empty(t, bucketPrefills, "half-pair must not appear in bucketed prefills")
+		assert.Empty(t, bucketDecodes, "half-pair must not appear in bucketed decodes")
+	})
+
+	t.Run("bucketing: neither side suitable - roleset excluded from bucketed slices", func(t *testing.T) {
+		withPromptLengthBucketing(t, true)
+
+		pods := []*v1.Pod{
+			makePDPod("prefill-1", "rs1", "prefill", map[string]string{constants.ModelAnnoConfig: annoLong}),
+			makePDPod("decode-1", "rs1", "decode", map[string]string{constants.ModelAnnoConfig: annoLong}),
+		}
+		_, _, bucketPrefills, bucketDecodes, _ := router.collectAndBucketPods(ctx, pods, 11)
+		assert.Empty(t, bucketPrefills)
+		assert.Empty(t, bucketDecodes)
+	})
+
+	t.Run("bucketing: multiple rolesets - only fully-suitable roleset enters bucketed slices", func(t *testing.T) {
+		withPromptLengthBucketing(t, true)
+
+		pods := []*v1.Pod{
+			// rs1: both suitable
+			makePDPod("prefill-rs1", "rs1", "prefill", map[string]string{constants.ModelAnnoConfig: annoShort}),
+			makePDPod("decode-rs1", "rs1", "decode", map[string]string{constants.ModelAnnoConfig: annoShort}),
+			// rs2: prefill suitable, decode not
+			makePDPod("prefill-rs2", "rs2", "prefill", map[string]string{constants.ModelAnnoConfig: annoShort}),
+			makePDPod("decode-rs2", "rs2", "decode", map[string]string{constants.ModelAnnoConfig: annoLong}),
+		}
+		prefills, decodes, bucketPrefills, bucketDecodes, _ := router.collectAndBucketPods(ctx, pods, 11)
+
+		// Only rs1 is fully suitable for the bucket.
+		assert.ElementsMatch(t, []string{"prefill-rs1"}, podNames(bucketPrefills))
+		assert.ElementsMatch(t, []string{"decode-rs1"}, podNames(bucketDecodes))
+		// Because bucketed slices are non-empty, the base slices are overridden with them.
+		assert.ElementsMatch(t, []string{"prefill-rs1"}, podNames(prefills))
+		assert.ElementsMatch(t, []string{"decode-rs1"}, podNames(decodes))
+	})
+
+	t.Run("bucketing disabled: annotations ignored, bucketed slices always empty", func(t *testing.T) {
+		withPromptLengthBucketing(t, false)
+
+		pods := []*v1.Pod{
+			makePDPod("prefill-1", "rs1", "prefill", map[string]string{constants.ModelAnnoConfig: annoShort}),
+			makePDPod("decode-1", "rs1", "decode", map[string]string{constants.ModelAnnoConfig: annoShort}),
+		}
+		prefills, decodes, bucketPrefills, bucketDecodes, _ := router.collectAndBucketPods(ctx, pods, 11)
+		assert.ElementsMatch(t, []string{"prefill-1"}, podNames(prefills))
+		assert.ElementsMatch(t, []string{"decode-1"}, podNames(decodes))
+		assert.Empty(t, bucketPrefills)
+		assert.Empty(t, bucketDecodes)
+	})
+
+	t.Run("bucketing: combined pods collected", func(t *testing.T) {
+		withPromptLengthBucketing(t, true)
+
+		annoCombined := pdConfigAnnotation(0, 100, true)
+		pods := []*v1.Pod{
+			makePDPod("prefill-1", "rs1", "prefill", map[string]string{constants.ModelAnnoConfig: annoShort}),
+			makePDPod("decode-1", "rs1", "decode", map[string]string{constants.ModelAnnoConfig: annoShort}),
+			makePDPod("combined-1", "rs2", "combined", map[string]string{constants.ModelAnnoConfig: annoCombined}),
+		}
+		_, _, _, _, combinedPods := router.collectAndBucketPods(ctx, pods, 11)
+		assert.ElementsMatch(t, []string{"combined-1"}, podNames(combinedPods))
+	})
+
+	t.Run("pods missing roleset label are ignored entirely", func(t *testing.T) {
+		withPromptLengthBucketing(t, false)
+
+		pods := []*v1.Pod{
+			{ObjectMeta: metav1.ObjectMeta{Name: "no-roleset", Labels: map[string]string{PDRoleIdentifier: "prefill"}}},
+			makePDPod("prefill-1", "rs1", "prefill", nil),
+			makePDPod("decode-1", "rs1", "decode", nil),
+		}
+		prefills, decodes, _, _, _ := router.collectAndBucketPods(ctx, pods, 11)
+		assert.ElementsMatch(t, []string{"prefill-1"}, podNames(prefills))
+		assert.ElementsMatch(t, []string{"decode-1"}, podNames(decodes))
+	})
+}
+
+func TestFilterPrefillDecodePods_SelectCorrectBucketPods(t *testing.T) {
+	withPromptLengthBucketing(t, true)
+
+	r := pdRouter{
+		cache:                 cache.NewForTest(),
+		prefillPolicy:         pd.NewPrefixCachePrefillPolicy(tokenizer.NewCharacterTokenizer(), prefixcacheindexer.NewPrefixHashTable()),
+		prefixCacheIndexer:    prefixcacheindexer.NewPrefixHashTable(),
+		prefillRequestTracker: pd.NewPrefillRequestTracker(),
+		pendingDecodeTracker:  pd.NewPendingDecodeTracker(),
+		httpClient:            &http.Client{},
+		selectionCounts:       map[string]int64{},
+	}
+
+	// Pods use model.aibrix.ai/config annotation (not labels) for prompt length bucketing.
+	configOK := pdConfigAnnotation(0, 1000000, false)
+	configBlocked := pdConfigAnnotation(1000000, 2000000, false)
+	prefillOK := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "prefill-ok", Labels: map[string]string{PDRoleSetIdentifier: "rs1", PDRoleIdentifier: "prefill"}, Annotations: map[string]string{constants.ModelAnnoConfig: configOK}}}
+	prefillBlocked := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "prefill-blocked", Labels: map[string]string{PDRoleSetIdentifier: "rs1", PDRoleIdentifier: "prefill"}, Annotations: map[string]string{constants.ModelAnnoConfig: configBlocked}}}
+	decodeOK := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "decode-ok", Labels: map[string]string{PDRoleSetIdentifier: "rs1", PDRoleIdentifier: "decode"}, Annotations: map[string]string{constants.ModelAnnoConfig: configOK}}}
+	decodeBlocked := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "decode-blocked", Labels: map[string]string{PDRoleSetIdentifier: "rs1", PDRoleIdentifier: "decode"}, Annotations: map[string]string{constants.ModelAnnoConfig: configBlocked}}}
+
+	ctx := types.NewRoutingContext(context.Background(), "pd", "test-model", "short", "req-bucket", "user")
+	prefill, decode, err := r.filterPrefillDecodePods(ctx, []*v1.Pod{prefillOK, prefillBlocked, decodeOK, decodeBlocked})
+	assert.NoError(t, err)
+	assert.NotNil(t, prefill)
+	assert.NotNil(t, decode)
+	assert.Equal(t, "prefill-ok", prefill.Name)
+	assert.Equal(t, "decode-ok", decode.Name)
+}
+
+func TestFilterPrefillDecodePods_CombinedFallbackBucketing(t *testing.T) {
+	withPromptLengthBucketing(t, true)
+
+	r := pdRouter{
+		cache:                 cache.NewForTest(),
+		prefillPolicy:         pd.NewPrefixCachePrefillPolicy(tokenizer.NewCharacterTokenizer(), prefixcacheindexer.NewPrefixHashTable()),
+		prefixCacheIndexer:    prefixcacheindexer.NewPrefixHashTable(),
+		prefillRequestTracker: pd.NewPrefillRequestTracker(),
+		pendingDecodeTracker:  pd.NewPendingDecodeTracker(),
+		httpClient:            &http.Client{},
+		selectionCounts:       map[string]int64{},
+	}
+
+	// prefill/decode with 0-1 range: blocked for "say test" (prompt length > 1)
+	// combined with 0-1000000 + combined:true: suitable for fallback
+	configBlocked := pdConfigAnnotation(0, 1, false)
+	configCombined := pdConfigAnnotation(0, 1000000, true)
+	combined := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "combined-1", Labels: map[string]string{PDRoleSetIdentifier: "rs1", PDRoleIdentifier: "combined"}, Annotations: map[string]string{constants.ModelAnnoConfig: configCombined}}}
+	prefillOK := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "prefill-ok", Labels: map[string]string{PDRoleSetIdentifier: "rs1", PDRoleIdentifier: "prefill"}, Annotations: map[string]string{constants.ModelAnnoConfig: configBlocked}}}
+	decodeOK := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "decode-ok", Labels: map[string]string{PDRoleSetIdentifier: "rs1", PDRoleIdentifier: "decode"}, Annotations: map[string]string{constants.ModelAnnoConfig: configBlocked}}}
+
+	ctx := types.NewRoutingContext(context.Background(), "pd", "test-model", "say test", "req-combined", "user")
+	prefill, decode, err := r.filterPrefillDecodePods(ctx, []*v1.Pod{prefillOK, decodeOK, combined})
+	assert.NoError(t, err)
+	assert.Nil(t, prefill)
+	assert.NotNil(t, decode)
+	assert.Equal(t, "combined-1", decode.Name)
+	assert.Equal(t, 0, r.prefillRequestTracker.GetPrefillRequestCountsForPod(utils.GeneratePodKey(prefillOK.Namespace, prefillOK.Name)))
+}
+
+func TestFilterPrefillDecodePods_BucketDecodeDownFallbackToCombined(t *testing.T) {
+	withPromptLengthBucketing(t, true)
+
+	r := pdRouter{
+		cache:                 cache.NewForTest(),
+		prefillPolicy:         pd.NewPrefixCachePrefillPolicy(tokenizer.NewCharacterTokenizer(), prefixcacheindexer.NewPrefixHashTable()),
+		prefixCacheIndexer:    prefixcacheindexer.NewPrefixHashTable(),
+		prefillRequestTracker: pd.NewPrefillRequestTracker(),
+		pendingDecodeTracker:  pd.NewPendingDecodeTracker(),
+		httpClient:            &http.Client{},
+		selectionCounts:       map[string]int64{},
+	}
+
+	// Build a prompt that tokenizes to exactly 20 tokens (medium bucket: 16–32).
+	mediumPrompt := ""
+	for len(mediumPrompt) < 4096 {
+		tokens, err := utils.TokenizeInputText(mediumPrompt)
+		if err != nil {
+			t.Fatalf("tokenize: %v", err)
+		}
+		if len(tokens) == 20 {
+			break
+		}
+		mediumPrompt += "a"
+	}
+	tokens, err := utils.TokenizeInputText(mediumPrompt)
+	if err != nil {
+		t.Fatalf("tokenize: %v", err)
+	}
+	if len(tokens) != 20 {
+		t.Fatalf("expected 20 tokens, got %d", len(tokens))
+	}
+
+	configShort := pdConfigAnnotation(0, 15, false)
+	configMedium := pdConfigAnnotation(16, 32, false)
+	configCombined := pdConfigAnnotation(0, 0, true)
+
+	shortPrefill := makePDPod("prefill-short", "rs-short", "prefill", map[string]string{constants.ModelAnnoConfig: configShort})
+	shortDecode := makePDPod("decode-short", "rs-short", "decode", map[string]string{constants.ModelAnnoConfig: configShort})
+	medPrefill := makePDPod("prefill-med", "rs-med", "prefill", map[string]string{constants.ModelAnnoConfig: configMedium})
+	// Medium decode is down — only prefill remains.
+	combined := makePDPod("combined-1", "rs-comb", "combined", map[string]string{constants.ModelAnnoConfig: configCombined})
+
+	ctx := types.NewRoutingContext(context.Background(), "pd", "test-model", mediumPrompt, "req-decode-down", "user")
+	prefill, decode, err := r.filterPrefillDecodePods(ctx, []*v1.Pod{shortPrefill, shortDecode, medPrefill, combined})
+	assert.NoError(t, err)
+	assert.Nil(t, prefill, "combined routing should not set a prefill pod")
+	assert.NotNil(t, decode)
+	assert.Equal(t, "combined-1", decode.Name)
+}
+
+func TestFilterPrefillDecodePods_NoBucketMatchNoCombined(t *testing.T) {
+	withPromptLengthBucketing(t, true)
+
+	r := pdRouter{
+		cache:                 cache.NewForTest(),
+		prefillPolicy:         pd.NewPrefixCachePrefillPolicy(tokenizer.NewCharacterTokenizer(), prefixcacheindexer.NewPrefixHashTable()),
+		prefixCacheIndexer:    prefixcacheindexer.NewPrefixHashTable(),
+		prefillRequestTracker: pd.NewPrefillRequestTracker(),
+		pendingDecodeTracker:  pd.NewPendingDecodeTracker(),
+		httpClient:            &http.Client{},
+		selectionCounts:       map[string]int64{},
+	}
+
+	configBlocked := pdConfigAnnotation(0, 1, false)
+	prefillOK := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "prefill-ok", Labels: map[string]string{PDRoleSetIdentifier: "rs1", PDRoleIdentifier: "prefill"}, Annotations: map[string]string{constants.ModelAnnoConfig: configBlocked}}}
+	decodeOK := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "decode-ok", Labels: map[string]string{PDRoleSetIdentifier: "rs1", PDRoleIdentifier: "decode"}, Annotations: map[string]string{constants.ModelAnnoConfig: configBlocked}}}
+
+	ctx := types.NewRoutingContext(context.Background(), "pd", "test-model", "say test", "req-no-bucket", "user")
+	prefill, decode, err := r.filterPrefillDecodePods(ctx, []*v1.Pod{prefillOK, decodeOK})
+	assert.Error(t, err)
+	assert.Nil(t, prefill)
+	assert.Nil(t, decode)
+	assert.Contains(t, err.Error(), "no prompt-length bucket matches")
+}
+
+func TestFilterPrefillDecodePods_CombinedPickImbalance(t *testing.T) {
+	withPromptLengthBucketing(t, true)
+
+	tests := []struct {
+		name           string
+		prefillWait    float64
+		decodeWait     float64
+		combinedWait   float64
+		combinedDrain  float64
+		expectCombined bool
+	}{
+		{
+			name:           "combined low load -> pick combined",
+			prefillWait:    200,
+			decodeWait:     30,
+			combinedWait:   0,
+			combinedDrain:  200,
+			expectCombined: true,
+		},
+		{
+			name:           "combined high load -> do not pick combined",
+			prefillWait:    200,
+			decodeWait:     30,
+			combinedWait:   100,
+			combinedDrain:  100,
+			expectCombined: false,
+		},
+	}
+
+	configPrefillDecode := pdConfigAnnotation(0, 1000000, false)
+	configCombined := pdConfigAnnotation(0, 1000000, true)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prefill := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "prefill-high", Namespace: "default", Labels: map[string]string{PDRoleSetIdentifier: "rs1", PDRoleIdentifier: "prefill", constants.ModelLabelName: "test-model"}, Annotations: map[string]string{constants.ModelAnnoConfig: configPrefillDecode}}}
+			decode := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "decode-mid", Namespace: "default", Labels: map[string]string{PDRoleSetIdentifier: "rs1", PDRoleIdentifier: "decode", constants.ModelLabelName: "test-model"}, Annotations: map[string]string{constants.ModelAnnoConfig: configPrefillDecode}}}
+			combined := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "combined-low", Namespace: "default", Labels: map[string]string{PDRoleSetIdentifier: "rs1", PDRoleIdentifier: "combined", constants.ModelLabelName: "test-model"}, Annotations: map[string]string{constants.ModelAnnoConfig: configCombined}}}
+
+			metricsMap := map[string]map[string]metrics.MetricValue{}
+			vecDrain100 := model.Vector{&model.Sample{Metric: model.Metric{"__name__": "drain_rate_1m"}, Value: model.SampleValue(100)}}
+			var drain100 model.Value = vecDrain100
+			vecDrainComb := model.Vector{&model.Sample{Metric: model.Metric{"__name__": "drain_rate_1m"}, Value: model.SampleValue(tt.combinedDrain)}}
+			var drainComb model.Value = vecDrainComb
+
+			metricsMap[prefill.Name] = map[string]metrics.MetricValue{
+				metrics.NumRequestsWaiting:          &metrics.SimpleMetricValue{Value: tt.prefillWait},
+				metrics.NumPrefillPreallocQueueReqs: &metrics.SimpleMetricValue{Value: 0},
+				metrics.NumDecodePreallocQueueReqs:  &metrics.SimpleMetricValue{Value: 0},
+				metrics.DrainRate1m:                 &metrics.PrometheusMetricValue{Result: &drain100},
+			}
+			metricsMap[decode.Name] = map[string]metrics.MetricValue{
+				metrics.NumRequestsWaiting:              &metrics.SimpleMetricValue{Value: tt.decodeWait},
+				metrics.NumPrefillPreallocQueueReqs:     &metrics.SimpleMetricValue{Value: 0},
+				metrics.NumDecodePreallocQueueReqs:      &metrics.SimpleMetricValue{Value: 0},
+				metrics.DrainRate1m:                     &metrics.PrometheusMetricValue{Result: &drain100},
+				metrics.RealtimeNumRequestsRunning:      &metrics.SimpleMetricValue{Value: 1},
+				metrics.AvgGenerationThroughputToksPerS: &metrics.SimpleMetricValue{Value: 100},
+				metrics.KVCacheUsagePerc:                &metrics.SimpleMetricValue{Value: 0.5},
+			}
+			metricsMap[combined.Name] = map[string]metrics.MetricValue{
+				metrics.NumRequestsWaiting:          &metrics.SimpleMetricValue{Value: tt.combinedWait},
+				metrics.NumPrefillPreallocQueueReqs: &metrics.SimpleMetricValue{Value: 0},
+				metrics.NumDecodePreallocQueueReqs:  &metrics.SimpleMetricValue{Value: 0},
+				metrics.DrainRate1m:                 &metrics.PrometheusMetricValue{Result: &drainComb},
+			}
+
+			cacheStore := cache.NewWithPodsMetricsForTest([]*v1.Pod{prefill, decode, combined}, "test-model", metricsMap)
+			r := pdRouter{
+				cache:                 cacheStore,
+				prefillPolicy:         pd.NewPrefixCachePrefillPolicy(tokenizer.NewCharacterTokenizer(), prefixcacheindexer.NewPrefixHashTable()),
+				prefixCacheIndexer:    prefixcacheindexer.NewPrefixHashTable(),
+				prefillRequestTracker: pd.NewPrefillRequestTracker(),
+				httpClient:            &http.Client{},
+				selectionCounts:       map[string]int64{},
+			}
+
+			ctx := types.NewRoutingContext(context.Background(), "pd", "test-model", "short", "req-combined-pick", "user")
+			p, d, err := r.filterPrefillDecodePods(ctx, []*v1.Pod{prefill, decode, combined})
+			assert.NoError(t, err)
+
+			if tt.expectCombined {
+				assert.Nil(t, p)
+				assert.NotNil(t, d)
+				assert.Equal(t, "combined-low", d.Name)
+			} else {
+				assert.NotNil(t, p)
+				assert.NotNil(t, d)
+				assert.Equal(t, "decode-mid", d.Name)
+				assert.NotEqual(t, "combined-low", d.Name)
+			}
+		})
+	}
+}

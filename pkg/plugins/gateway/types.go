@@ -70,7 +70,7 @@ const (
 	HeaderAIBrixConfigProfile = "x-aibrix-config-profile"
 	// HeaderPriorityTier declares the priority tier of the request (for
 	// example batch or background) so the gateway can map it to the upstream
-	// vLLM request priority. See gateway_req_priority.go.
+	// vLLM request priority. See util/req_priority.go.
 	HeaderPriorityTier = "x-aibrix-priority-tier"
 	// HeaderSessionID aliases the shared session-affinity header used by request parsing and routing.
 	HeaderSessionID = constants.HeaderSessionID
