@@ -45,6 +45,9 @@ const (
 	// Model & Deployment Headers
 	HeaderErrorNoModelInRequest = "x-error-no-model-in-request"
 	HeaderErrorNoModelBackends  = "x-error-no-model-backends"
+	// HeaderErrorNoCanaryBackends marks a canary request that found no routable
+	// canary pod for its model. It never falls back to production pods.
+	HeaderErrorNoCanaryBackends = "x-aibrix-error-no-canary-backends"
 
 	// Streaming Headers
 	HeaderErrorStream                    = "x-error-stream"
@@ -68,6 +71,9 @@ const (
 	HeaderExternalFilter      = "external-filter"
 	HeaderConfigProfile       = "config-profile"
 	HeaderAIBrixConfigProfile = "x-aibrix-config-profile"
+	// HeaderCanary marks a request as canary traffic. Only the value "true" is
+	// accepted; the header is ignored entirely when canary routing is disabled.
+	HeaderCanary = "x-aibrix-canary"
 	// HeaderPriorityTier declares the priority tier of the request (for
 	// example batch or background) so the gateway can map it to the upstream
 	// vLLM request priority. See util/req_priority.go.
@@ -117,6 +123,8 @@ const (
 	ErrorCodeVideoJobPodUnavailable     = "video_job_pod_unavailable"
 	ErrorCodeReplicaInflightExceeded    = "replica_inflight_exceeded"
 	ErrorCodeUnsupportedRoutingStrategy = "unsupported_routing_strategy"
+	ErrorCodeInvalidCanaryHeader        = "invalid_canary_header"
+	ErrorCodeNoCanaryBackends           = "no_canary_backends"
 
 	// Embedding Constraints
 	// https://github.com/openai/openai-go/blob/main/embedding.go#L126
