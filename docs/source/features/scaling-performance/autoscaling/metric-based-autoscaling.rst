@@ -54,6 +54,11 @@ Example KPA yaml config
 .. literalinclude:: ../../../../../samples/autoscaling/kpa.yaml
    :language: yaml
 
+The opt-in `model-serving-signals example <https://github.com/vllm-project/aibrix/tree/main/samples/autoscaling/model-serving-signals>`_
+scales vLLM with KPA and SGLang with APA on the same standard queue-depth
+metric. Both strategies can use Prometheus Adapter or scrape the exporter
+directly from each Pod.
+
 
 Configurable metric windows
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
