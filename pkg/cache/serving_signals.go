@@ -46,6 +46,17 @@ func isServingSignal(name string) bool {
 	return slices.Contains(servingSignalNames, name)
 }
 
+func (c *Store) clearServingSignals(pod *Pod) {
+	modelName, ok := constants.ModelNameFromMetadata(pod.Labels, pod.Annotations)
+	if !ok {
+		return
+	}
+	store := pod.modelMetricStore(modelName)
+	for _, name := range servingSignalNames {
+		store.Delete(c.getPodModelMetricName(modelName, name))
+	}
+}
+
 func (c *Store) scrapeServingSignals(pod *Pod) {
 	rawPort := pod.Labels[constants.ModelLabelServingSignalsPort]
 	if rawPort == "" || pod.Models.Len() != 1 || pdRole(pod.Pod) != "" {
@@ -74,7 +85,8 @@ func (c *Store) scrapeServingSignals(pod *Pod) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	current, ok := c.metaPods.Load(podMetricsBackoffKey(pod))
-	if !ok || current != pod {
+	// A ModelAdapter can change the model count in place during the scrape.
+	if !ok || current != pod || pod.Models.Len() != 1 {
 		return
 	}
 

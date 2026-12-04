@@ -357,7 +357,7 @@ func sumBoundRequestGauge(family *dto.MetricFamily, engineType, servedModel stri
 	for _, sample := range instances {
 		gauge := sample.GetGauge()
 		if gauge == nil || gauge.Value == nil || gauge.GetValue() < 0 || math.IsNaN(gauge.GetValue()) || math.IsInf(gauge.GetValue(), 0) {
-			return nil, fmt.Errorf("invalid queue sample for model %q", servedModel)
+			return nil, fmt.Errorf("invalid gauge sample for model %q", servedModel)
 		}
 	}
 	return sumModelServingPodGauge(&dto.MetricFamily{Name: family.Name, Type: family.Type, Metric: instances}, engineType)
