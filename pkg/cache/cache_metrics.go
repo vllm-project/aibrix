@@ -486,7 +486,9 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 				"modelMetrics", len(result.ModelMetrics),
 				"errors", len(result.Errors))
 		}()
-		c.scrapeServingSignals(pod)
+		if c.enableServingSignals {
+			c.scrapeServingSignals(pod)
+		}
 		c.finishPodMetricsScheduling(pod)
 	}
 }

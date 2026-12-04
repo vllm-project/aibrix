@@ -204,6 +204,9 @@ gen_ai_server_request_running 4
 	configured.Labels["model.aibrix.ai/serving-signals-port"] = exporterPort
 	c.updatePod(pod.Pod, configured)
 	scrape()
+	require.Zero(t, calls.Load(), "non-gateway caches must not scrape the exporter")
+	c.enableServingSignals = true
+	scrape()
 	require.Equal(t, int32(1), calls.Load())
 	queue, err := get(metrics.ModelServingRequestsQueued)
 	require.NoError(t, err)
