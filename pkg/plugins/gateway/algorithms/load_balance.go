@@ -215,19 +215,9 @@ func (r *loadBalanceRouter) scoreWithCounts(ctx *types.RoutingContext, pods []*v
 }
 
 func (r *loadBalanceRouter) queuedRequests(pod *v1.Pod, modelName string, now time.Time) float64 {
-	if pod.Labels[constants.ModelLabelServingSignalsPort] != "" {
-		if records, ok := r.cache.(cache.MetricRecordCache); ok {
-			record, err := records.GetMetricRecordByPodModel(pod.Name, pod.Namespace, modelName, metrics.ModelServingRequestsQueued)
-			if err == nil && record.Value != nil && !record.Timestamp.IsZero() &&
-				now.Sub(record.Timestamp) <= cache.RoutingMetricStaleThreshold() {
-				value := record.Value.GetSimpleValue()
-				if value >= 0 && !math.IsInf(value, 0) {
-					return value
-				}
-			}
-		}
-	}
-	return routeutil.GetPodModelMetricsSimpleValue(r.cache, pod.Name, pod.Namespace, modelName, metrics.NumRequestsWaiting)
+	queued, _ := routeutil.GetPodModelGaugeWithFallback(r.cache, pod, modelName,
+		metrics.ModelServingRequestsQueued, metrics.NumRequestsWaiting, now)
+	return queued
 }
 
 // loadBalanceScore is the effective load of a replica: the work already committed to it, divided by
