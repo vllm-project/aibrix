@@ -86,7 +86,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	routingCtx.Message = message
 	routingCtx.PrefixMatchText = prefixText
 	routingCtx.Stream = stream
-	routingCtx.ReqBody = body.RequestBody.GetBody()
+	routingCtx.InitReqBody(body.RequestBody.GetBody())
 	if base, ok := s.cache.ModelBaseModel(model); ok {
 		routingCtx.BaseModel = base
 	}
@@ -191,11 +191,10 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		if err := s.validateHTTPRouteStatus(ctx, model); err != nil {
 			return util.BuildErrorResponse(envoyTypePb.StatusCode_ServiceUnavailable, err.Error(), ErrorCodeServiceUnavailable, "", HeaderErrorRouting, "true"), model, stream, term
 		}
-		// The response replaces the upstream body with routingCtx.ReqBody, and
-		// routing as well as the priority mapping above may have changed its
-		// size. Envoy validates the upstream request against this header, so it
-		// always describes the body that is actually forwarded rather than the
-		// one that arrived.
+		// When routing or priority mapping rewrites routingCtx.ReqBody, the
+		// response replaces the upstream body with it and may change its size.
+		// Envoy validates the upstream request against this header, so it
+		// always describes the body that is actually forwarded.
 		headers = util.BuildEnvoyProxyHeaders(headers,
 			HeaderModel, model,
 			"content-length", strconv.Itoa(len(routingCtx.ReqBody)))
@@ -254,29 +253,37 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	routingCtx.RequestEndTime = time.Now()
 	term = s.cache.AddRequestCount(routingCtx, requestID, model)
 
-	resp := &extProcPb.ProcessingResponse{
-		Response: &extProcPb.ProcessingResponse_RequestBody{
-			RequestBody: &extProcPb.BodyResponse{
-				Response: &extProcPb.CommonResponse{
-					HeaderMutation: &extProcPb.HeaderMutation{
-						SetHeaders: headers,
-					},
-					BodyMutation: &extProcPb.BodyMutation{
-						Mutation: &extProcPb.BodyMutation_Body{
-							Body: routingCtx.ReqBody,
-						},
-					},
-				},
-			},
-		},
-	}
-
 	// No ModeOverride is sent: the response body mode this create needs (Buffered,
 	// so the backend job id can be replaced before anything reaches the client)
 	// comes from the Videos route's EnvoyExtensionPolicy. AIBrix intentionally
 	// leaves ext_proc's allow_mode_override disabled, so a per-request override
 	// here would be ignored rather than enable buffering.
-	return resp, model, stream, term
+	return buildRequestBodyResponse(headers, routingCtx), model, stream, term
+}
+
+func buildRequestBodyResponse(headers []*configPb.HeaderValueOption, routingCtx *types.RoutingContext) *extProcPb.ProcessingResponse {
+	commonResp := &extProcPb.CommonResponse{
+		HeaderMutation: &extProcPb.HeaderMutation{
+			SetHeaders: headers,
+		},
+	}
+	// Only echo the request body back to Envoy when a gateway stage modified
+	// routingCtx.ReqBody (via SetReqBody). Leaving BodyMutation nil lets Envoy
+	// forward its buffered body unchanged without an extra gRPC copy.
+	if routingCtx.ReqBodyMutated() {
+		commonResp.BodyMutation = &extProcPb.BodyMutation{
+			Mutation: &extProcPb.BodyMutation_Body{
+				Body: routingCtx.ReqBody,
+			},
+		}
+	}
+	return &extProcPb.ProcessingResponse{
+		Response: &extProcPb.ProcessingResponse_RequestBody{
+			RequestBody: &extProcPb.BodyResponse{
+				Response: commonResp,
+			},
+		},
+	}
 }
 
 // applyEnginePathRewrite rewrites the upstream path when the engine that will

@@ -92,7 +92,7 @@ func (a *SHFSAgent) MergePrefillResponse(
 	if err != nil {
 		return fmt.Errorf("failed to update request body: %w", err)
 	}
-	routingCtx.ReqBody = updatedReqBody
+	routingCtx.SetReqBody(updatedReqBody)
 
 	klog.InfoS("updated routing context with kv_transfer_params (SHFS)",
 		"request_id", routingCtx.RequestID,

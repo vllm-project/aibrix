@@ -102,10 +102,10 @@ func (e *Executor) EncodeMedia(ctx *types.RoutingContext, pods []*v1.Pod, target
 		return
 	}
 	params, err := e.Execute(ctx, encoders, items, timeout)
-	if body, setErr := setTransferParams(ctx.ReqBody, params); setErr != nil {
+	if body, changed, setErr := setTransferParams(ctx.ReqBody, params); setErr != nil {
 		klog.V(2).InfoS("encode_transfer_params_failed", "error", setErr, "request_id", ctx.RequestID)
-	} else {
-		ctx.ReqBody = body
+	} else if changed {
+		ctx.SetReqBody(body)
 	}
 	if err != nil {
 		klog.V(2).InfoS("encode_request_failed", "error", err, "request_id", ctx.RequestID,
@@ -119,7 +119,7 @@ func (e *Executor) EncodeMedia(ctx *types.RoutingContext, pods []*v1.Pod, target
 // vLLM reads the producer's address from these params, so they can't come from
 // the client. A body this can't rewrite isn't valid JSON, and vLLM rejects it.
 func dropTransferParams(ctx *types.RoutingContext) {
-	if body, err := setTransferParams(ctx.ReqBody, nil); err == nil {
-		ctx.ReqBody = body
+	if body, changed, err := setTransferParams(ctx.ReqBody, nil); err == nil && changed {
+		ctx.SetReqBody(body)
 	}
 }

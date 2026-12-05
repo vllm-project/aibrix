@@ -124,6 +124,7 @@ func TestTRTGenerationFirstAugment(t *testing.T) {
 	ctx := &types.RoutingContext{Context: context.Background(), ReqBody: []byte(trtClientBody)}
 	p, err := h.AugmentPrefillRequest(ctx, pod, ctx.ReqBody)
 	require.NoError(t, err)
+	assert.True(t, ctx.ReqBodyMutated())
 	id := gjson.GetBytes(p, "disaggregated_params.disagg_request_id")
 	assert.GreaterOrEqual(t, id.Int(), TRTMinGlobalID)
 	assert.Equal(t, id.Raw, gjson.GetBytes(ctx.ReqBody, "disaggregated_params.disagg_request_id").Raw)
@@ -146,5 +147,6 @@ func TestTRTGenerationFirstPreparationFailureIsAtomic(t *testing.T) {
 		_, err = h.AugmentPrefillRequest(ctx, &v1.Pod{}, ctx.ReqBody)
 		require.Error(t, err)
 		assert.Equal(t, trtClientBody, string(ctx.ReqBody))
+		assert.False(t, ctx.ReqBodyMutated())
 	}
 }
