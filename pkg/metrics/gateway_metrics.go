@@ -78,6 +78,13 @@ const (
 	// counter to track #prefill & #decode pods selected by pd
 	PDSelectedPrefillPodTotal = "pd_selected_prefill_pod_total"
 	PDSelectedDecodePodTotal  = "pd_selected_decode_pod_total"
+	// PDDecodePrefixMatchTotal counts decode picks made while decode prefix
+	// affinity was active, labelled result=hit|miss by whether the selected pod
+	// held a prefix match.
+	PDDecodePrefixMatchTotal = "pd_decode_prefix_match_total"
+	// PDPrefixUpdateDroppedTotal counts prefix credits the PD router dropped
+	// because its update channel was full.
+	PDPrefixUpdateDroppedTotal = "pd_prefix_update_dropped_total"
 
 	// gauges to track the token-weighted prefill load the pd router has
 	// charged to each prefill pod (token_load prefill score policy)
@@ -400,6 +407,22 @@ var (
 				Raw: Counter,
 			},
 			Description: "Total selections of decode pods by the PD router",
+		},
+		PDDecodePrefixMatchTotal: {
+			MetricScope:  PodMetricScope,
+			MetricSource: PodRawMetrics,
+			MetricType: MetricType{
+				Raw: Counter,
+			},
+			Description: "Decode picks made with decode prefix affinity active, by result (hit when the selected decode pod held a prefix match, miss otherwise)",
+		},
+		PDPrefixUpdateDroppedTotal: {
+			MetricScope:  PodMetricScope,
+			MetricSource: PodRawMetrics,
+			MetricType: MetricType{
+				Raw: Counter,
+			},
+			Description: "Prefix credits dropped by the PD router because the update channel was full (the prefill and decode credits drop together)",
 		},
 		// Duration bucket counters
 		GatewayRoutingTimeBucketTotal: {
