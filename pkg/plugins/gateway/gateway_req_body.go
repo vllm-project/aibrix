@@ -64,6 +64,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	var stream bool
 	var routingAlgorithm types.RoutingAlgorithm
 	var errRes *extProcPb.ProcessingResponse
+	var podsArr, candidatePods types.PodList
 
 	// Check if this is a multipart request (audio endpoints, vLLM-Omni video generation)
 	contentType := routingCtx.ReqHeaders[contentTypeKey]
@@ -75,13 +76,17 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		}
 		message = "" // Audio/video requests don't have a text message for token counting
 	} else {
-		// Use existing JSON validation for other endpoints
-		model, message, prefixText, stream, errRes = validateRequestBody(requestID, requestPath, body.RequestBody.GetBody(), user)
+		allowMediaOnlyChat := func(model string) bool {
+			podsArr, candidatePods = s.mediaOnlyChatBackends(routingCtx, model)
+			return candidatePods != nil
+		}
+		model, message, prefixText, stream, errRes = validateRequestBody(requestID, requestPath, body.RequestBody.GetBody(), user, allowMediaOnlyChat)
 		if errRes != nil {
 			return errRes, model, stream, term
 		}
 	}
 
+	mediaOnlyChat := candidatePods != nil
 	routingCtx.Model = model
 	routingCtx.Message = message
 	routingCtx.PrefixMatchText = prefixText
@@ -91,19 +96,16 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		routingCtx.BaseModel = base
 	}
 
-	// early reject if model doesn't exist or no pods are ready
-	var podsArr types.PodList
-	podsArr, errRes = s.validateModelAvailability(requestID, model)
-	if errRes != nil {
-		return errRes, model, stream, term
+	// Media-only chat already checked availability and engine labels against one
+	// snapshot. The other requests use the usual model availability checks.
+	if !mediaOnlyChat {
+		podsArr, errRes = s.validateModelAvailability(requestID, model)
+		if errRes != nil {
+			return errRes, model, stream, term
+		}
+		// Resolve the canary pool before reading the engine used for path rewrites.
+		candidatePods = s.canaryCandidatePods(routingCtx, podsArr)
 	}
-
-	// A canary request is routed against canary pods only. Resolve that list
-	// before the engine label and the path rewrite below, which have to describe
-	// the pods the request can actually reach: a canary that changes the engine
-	// is a case this feature exists for. The empty-list rejection is deferred
-	// until after strategy validation and before the model-RPS charge.
-	candidatePods := s.canaryCandidatePods(routingCtx, podsArr)
 
 	// Read engine label from pods and assign to routing context
 	if pods := candidatePods.All(); len(pods) > 0 {
@@ -143,7 +145,9 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	// and block that TargetPod() call until the request's context is done. Force a
 	// real algorithm here regardless of the client's routing-strategy header (or
 	// lack of one).
-	if routingAlgorithm == routing.RouterNotSet && pathWithoutQuery(requestPath) == PathVideos {
+	// Media-only chat also needs a specific pod, so the request stays within
+	// the snapshot whose engine labels were checked instead of using the Service.
+	if routingAlgorithm == routing.RouterNotSet && (mediaOnlyChat || pathWithoutQuery(requestPath) == PathVideos) {
 		routingAlgorithm = routing.RouterLeastRequest
 		routingCtx.Algorithm = routingAlgorithm
 	}
@@ -258,11 +262,12 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	// comes from the Videos route's EnvoyExtensionPolicy. AIBrix intentionally
 	// leaves ext_proc's allow_mode_override disabled, so a per-request override
 	// here would be ignored rather than enable buffering.
-	return buildRequestBodyResponse(headers, routingCtx), model, stream, term
+	return buildRequestBodyResponse(headers, routingCtx, mediaOnlyChat), model, stream, term
 }
 
-func buildRequestBodyResponse(headers []*configPb.HeaderValueOption, routingCtx *types.RoutingContext) *extProcPb.ProcessingResponse {
+func buildRequestBodyResponse(headers []*configPb.HeaderValueOption, routingCtx *types.RoutingContext, clearRouteCache bool) *extProcPb.ProcessingResponse {
 	commonResp := &extProcPb.CommonResponse{
+		ClearRouteCache: clearRouteCache,
 		HeaderMutation: &extProcPb.HeaderMutation{
 			SetHeaders: headers,
 		},
@@ -458,6 +463,26 @@ func getEngineBasedPathRewrite(requestPath string, pods []*v1.Pod) string {
 
 	// vllm, vllm-omni, sglang, and other engines use OpenAI-compatible paths
 	return ""
+}
+
+// mediaOnlyChatBackends authorizes the exception using the candidate pool
+// for this request. The caller reuses the same snapshot for routing.
+func (s *Server) mediaOnlyChatBackends(routingCtx *types.RoutingContext, model string) (types.PodList, types.PodList) {
+	pods, err := s.cache.ListPodsByModel(model)
+	if err != nil || pods == nil {
+		return nil, nil
+	}
+	ready, _ := routablePodsFromList(s.canaryCandidatePods(routingCtx, pods))
+	candidates, err := utils.FilterPodsByLabelSelector(ready, routingCtx.ReqHeaders[HeaderExternalFilter])
+	if err != nil || len(candidates) == 0 {
+		return nil, nil
+	}
+	for _, pod := range candidates {
+		if pod.Labels[constants.ModelLabelEngine] != EngineSGLangOmni {
+			return nil, nil
+		}
+	}
+	return pods, &utils.PodArray{Pods: candidates}
 }
 
 // validateModelAvailability checks that the model exists in cache and has routable pods.

@@ -249,12 +249,12 @@ func rawFunctionCall(name, arguments json.RawMessage) json.RawMessage {
 // prefixText is the text prefix-matching policies should hash when it differs from
 // message (see RoutingContext.PrefixMatchText); it is empty otherwise.
 // nolint:nakedret
-func validateRequestBody(requestID, requestPath string, requestBody []byte, user utils.User) (model, message, prefixText string, stream bool, errRes *extProcPb.ProcessingResponse) {
+func validateRequestBody(requestID, requestPath string, requestBody []byte, user utils.User, allowMediaOnlyChat func(string) bool) (model, message, prefixText string, stream bool, errRes *extProcPb.ProcessingResponse) {
 	path := pathWithoutQuery(requestPath)
 	switch path {
 	// Text generation
 	case PathChatCompletions, PathMessages, PathMessagesCountTokens:
-		model, message, prefixText, stream, errRes = validateChatRequest(requestID, path, requestBody, user)
+		model, message, prefixText, stream, errRes = validateChatRequest(requestID, path, requestBody, user, allowMediaOnlyChat)
 	case PathChatCompletionsBatch:
 		model, message, errRes = validateChatBatchRequest(requestID, requestBody)
 	case PathResponses:
@@ -331,7 +331,7 @@ func validateRequestBody(requestID, requestPath string, requestBody []byte, user
 
 // validateChatRequest parses and validates a chat completions (or Anthropic-style messages) request body.
 // nolint:nakedret
-func validateChatRequest(requestID, requestPath string, requestBody []byte, user utils.User) (model, message, prefixText string, stream bool, errRes *extProcPb.ProcessingResponse) {
+func validateChatRequest(requestID, requestPath string, requestBody []byte, user utils.User, allowMediaOnlyChat func(string) bool) (model, message, prefixText string, stream bool, errRes *extProcPb.ProcessingResponse) {
 	// Single-pass minimal unmarshal: avoids the openai SDK's reflection-heavy
 	// apijson decoder and gjson parsing, and eliminates the previous redundant
 	// map[string]json.RawMessage unmarshal used only for stream-field detection.
@@ -342,8 +342,15 @@ func validateChatRequest(requestID, requestPath string, requestBody []byte, user
 		return
 	}
 	model = req.Model
-	if message, errRes = parseChatMessages(requestID, req.Messages); errRes != nil {
-		return
+	// An explicit empty messages array can carry input through the top-level
+	// media fields used by SGLang-Omni. This check leaves the body intact.
+	mediaOnly := requestPath == PathChatCompletions && req.Messages != nil &&
+		len(req.Messages) == 0 && allowMediaOnlyChat != nil &&
+		hasTopLevelChatMedia(requestBody) && allowMediaOnlyChat(model)
+	if !mediaOnly {
+		if message, errRes = parseChatMessages(requestID, req.Messages); errRes != nil {
+			return
+		}
 	}
 	systemText := ""
 	if requestPath == PathMessages || requestPath == PathMessagesCountTokens {
@@ -362,6 +369,25 @@ func validateChatRequest(requestID, requestPath string, requestBody []byte, user
 		}
 	}
 	return
+}
+
+func hasTopLevelChatMedia(body []byte) bool {
+	var media struct {
+		Audios []string `json:"audios"`
+		Images []string `json:"images"`
+		Videos []string `json:"videos"`
+	}
+	if err := sonic.Unmarshal(body, &media); err != nil {
+		return false
+	}
+	for _, entries := range [][]string{media.Audios, media.Images, media.Videos} {
+		for _, entry := range entries {
+			if strings.TrimSpace(entry) == "" {
+				return false
+			}
+		}
+	}
+	return len(media.Audios)+len(media.Images)+len(media.Videos) > 0
 }
 
 // validateChatBatchRequest parses and validates a /v1/chat/completions/batch request body.

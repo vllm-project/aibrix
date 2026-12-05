@@ -208,10 +208,11 @@ const (
 	PathXditGenerateVideo = "/generatevideo"
 
 	// Engine Types
-	EngineXdit   = "xdit"
-	EngineVLLM   = "vllm"
-	EngineSGLang = "sglang"
-	EngineTRTLLM = "trtllm"
+	EngineXdit       = "xdit"
+	EngineVLLM       = "vllm"
+	EngineSGLang     = "sglang"
+	EngineSGLangOmni = "sglang-omni"
+	EngineTRTLLM     = "trtllm"
 )
 
 var (

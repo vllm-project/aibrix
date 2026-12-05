@@ -633,7 +633,7 @@ func TestResolveUserForRequestAppliesDefaultLimits(t *testing.T) {
 	assert.EqualValues(t, 1, rpm)
 
 	body := []byte(`{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-	_, _, _, _, errRes = validateChatRequest("req", PathChatCompletions, body, user)
+	_, _, _, _, errRes = validateChatRequest("req", PathChatCompletions, body, user, nil)
 	require.NotNil(t, errRes)
 	assert.Equal(t, envoyTypePb.StatusCode_BadRequest, errRes.GetImmediateResponse().GetStatus().GetCode())
 }
@@ -647,7 +647,7 @@ func TestDefaultTPMRequiresStreamUsage(t *testing.T) {
 
 	t.Run("chat completions", func(t *testing.T) {
 		body := []byte(`{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-		_, _, _, _, errRes := validateChatRequest("req", PathChatCompletions, body, user)
+		_, _, _, _, errRes := validateChatRequest("req", PathChatCompletions, body, user, nil)
 		require.NotNil(t, errRes)
 		assert.Equal(t, envoyTypePb.StatusCode_BadRequest, errRes.GetImmediateResponse().GetStatus().GetCode())
 		assert.Equal(t, HeaderErrorStreamOptionsIncludeUsage, errRes.GetImmediateResponse().GetHeaders().GetSetHeaders()[0].GetHeader().GetKey())
