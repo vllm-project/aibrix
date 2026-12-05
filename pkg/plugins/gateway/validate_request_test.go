@@ -3169,7 +3169,7 @@ func TestValidateChatRequest_EmptyMessagesWithTopLevelMedia(t *testing.T) {
 				require.NotNil(t, response.GetImmediateResponse())
 				assert.Equal(t, tt.status, response.GetImmediateResponse().GetStatus().GetCode())
 				if tt.user.Tpm > 0 {
-					assert.Contains(t, string(response.GetImmediateResponse().GetBody()), "include usage")
+					assert.Contains(t, response.GetImmediateResponse().GetBody(), "include usage")
 				}
 				return
 			}

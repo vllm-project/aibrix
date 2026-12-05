@@ -136,21 +136,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		routingCtx.Algorithm = routingAlgorithm
 	}
 
-	// The async video job (POST /v1/videos) must always be pinned to the pod that
-	// creates it: the generated video lives on that pod's local disk, and
-	// registerVideoJobFromCreateResponse (called from HandleResponseBody) records
-	// routingCtx's target pod identity so follow-up GET/DELETE calls can be routed
-	// back to it. RouterNotSet delegates routing to the HTTPRoute/k8s Service
-	// below and never calls SetTargetPod, which would leave the job unregisterable
-	// and block that TargetPod() call until the request's context is done. Force a
-	// real algorithm here regardless of the client's routing-strategy header (or
-	// lack of one).
-	// Media-only chat also needs a specific pod, so the request stays within
-	// the snapshot whose engine labels were checked instead of using the Service.
-	if routingAlgorithm == routing.RouterNotSet && (mediaOnlyChat || pathWithoutQuery(requestPath) == PathVideos) {
-		routingAlgorithm = routing.RouterLeastRequest
-		routingCtx.Algorithm = routingAlgorithm
-	}
+	routingAlgorithm = defaultPinnedPodStrategy(routingCtx, routingAlgorithm, mediaOnlyChat)
 
 	if err := validateRoutingStrategyForPath(requestPath, routingAlgorithm, routingCtx.Engine); err != nil {
 		klog.ErrorS(err, "unsupported routing strategy for endpoint", "requestID", requestID, "requestPath", requestPath, "routingStrategy", routingAlgorithm)
@@ -263,6 +249,17 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	// leaves ext_proc's allow_mode_override disabled, so a per-request override
 	// here would be ignored rather than enable buffering.
 	return buildRequestBodyResponse(headers, routingCtx, mediaOnlyChat), model, stream, term
+}
+
+// defaultPinnedPodStrategy makes the gateway choose a concrete pod when the
+// request needs one. Video jobs use that pod for follow-ups, and media-only
+// chat uses the candidate pool whose engine labels passed validation.
+func defaultPinnedPodStrategy(routingCtx *types.RoutingContext, strategy types.RoutingAlgorithm, mediaOnlyChat bool) types.RoutingAlgorithm {
+	if strategy == routing.RouterNotSet && (mediaOnlyChat || pathWithoutQuery(routingCtx.ReqPath) == PathVideos) {
+		routingCtx.Algorithm = routing.RouterLeastRequest
+		return routing.RouterLeastRequest
+	}
+	return strategy
 }
 
 func buildRequestBodyResponse(headers []*configPb.HeaderValueOption, routingCtx *types.RoutingContext, clearRouteCache bool) *extProcPb.ProcessingResponse {
