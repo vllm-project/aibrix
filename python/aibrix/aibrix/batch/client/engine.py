@@ -236,6 +236,7 @@ class _CapacityScaledConcurrencyController:
         self._full_max_limit = max(int(full_max_limit), 1)
         self._capacity = capacity
         self._capacity_limit = 0
+        self._available: Optional[int] = None
         self._apply_capacity(capacity.count)
 
     @property
@@ -275,6 +276,24 @@ class _CapacityScaledConcurrencyController:
         )
         self._capacity_limit = scaled_limit
         self._controller.set_max_limit(scaled_limit)
+        previous_available = self._available
+        self._available = available
+        if (
+            isinstance(self._controller, LLMAdaptiveConcurrencyController)
+            and previous_available is not None
+            and available > previous_available
+        ):
+            # Readiness arrives one replica at a time, so the initial limit is
+            # often the first replica count. Scale the limit with the added
+            # capacity instead of probing back up from it.
+            current_limit = self._controller.limit()
+            floor_limit = max(current_limit, available)
+            if previous_available > 0:
+                floor_limit = max(
+                    floor_limit,
+                    -(-current_limit * available // previous_available),
+                )
+            self._controller.raise_limit_floor(floor_limit)
 
 
 class DispatchEngine:
