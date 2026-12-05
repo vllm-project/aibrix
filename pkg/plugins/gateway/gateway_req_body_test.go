@@ -23,9 +23,15 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
+	"io/fs"
 	"mime/multipart"
 	"net/http"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -2615,4 +2621,83 @@ func TestHandleRequestBody_ConditionalBodyMutation(t *testing.T) {
 		assert.True(t, routingCtx.ReqBodyMutated())
 		assertHeaderRawValue(t, common.GetHeaderMutation().GetSetHeaders(), "content-length", strconv.Itoa(len(common.GetBodyMutation().GetBody())))
 	})
+}
+
+// TestNoDirectReqBodyAssignment guards the InitReqBody/SetReqBody contract
+// across pkg/ (outside pkg/types): assigning to .ReqBody directly would leave
+// reqBodyMutated false and cause HandleRequestBody to omit BodyMutation.
+func TestNoDirectReqBodyAssignment(t *testing.T) {
+	findDirectReqBodyWrites := func(fset *token.FileSet, file *ast.File) []string {
+		var violations []string
+		isReqBodySelector := func(expr ast.Expr) bool {
+			sel, ok := expr.(*ast.SelectorExpr)
+			return ok && sel.Sel.Name == "ReqBody"
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			assign, ok := n.(*ast.AssignStmt)
+			if !ok {
+				return true
+			}
+			for _, lhs := range assign.Lhs {
+				if isReqBodySelector(lhs) {
+					violations = append(violations, fset.Position(lhs.Pos()).String())
+					continue
+				}
+				if idx, ok := lhs.(*ast.IndexExpr); ok && isReqBodySelector(idx.X) {
+					violations = append(violations, fset.Position(lhs.Pos()).String())
+				}
+			}
+			return true
+		})
+		return violations
+	}
+
+	// Sanity check that the AST matcher actually flags direct writes.
+	probeFset := token.NewFileSet()
+	probeSrc := `package p
+func f(ctx *C, b []byte) {
+	ctx.ReqBody = b
+	ctx.ReqBody[0] = 'x'
+}
+`
+	probeFile, err := parser.ParseFile(probeFset, "probe.go", probeSrc, 0)
+	require.NoError(t, err)
+	require.Len(t, findDirectReqBodyWrites(probeFset, probeFile), 2)
+
+	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	require.NoError(t, err)
+	_, err = os.Stat(filepath.Join(repoRoot, "go.mod"))
+	require.NoError(t, err, "expected repo root containing go.mod at %s", repoRoot)
+
+	pkgDir := filepath.Join(repoRoot, "pkg")
+	typesDir := filepath.Join(pkgDir, "types")
+	fset := token.NewFileSet()
+	var violations []string
+	var scanned int
+
+	err = filepath.WalkDir(pkgDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if path == typesDir {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		file, parseErr := parser.ParseFile(fset, path, nil, 0)
+		if parseErr != nil {
+			return parseErr
+		}
+		scanned++
+		violations = append(violations, findDirectReqBodyWrites(fset, file)...)
+		return nil
+	})
+	require.NoError(t, err)
+	require.Greater(t, scanned, 100, "guard must scan non-test files under pkg/")
+	assert.Empty(t, violations,
+		"non-test files outside pkg/types must use InitReqBody/SetReqBody instead of assigning .ReqBody directly")
 }
