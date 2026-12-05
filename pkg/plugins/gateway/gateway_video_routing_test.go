@@ -41,6 +41,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
@@ -54,6 +56,28 @@ import (
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 )
+
+func asyncVideoMetricLabels(counters []capturedCounter, name string) []map[string]string {
+	var labels []map[string]string
+	for _, counter := range counters {
+		if counter.name == name {
+			labels = append(labels, counter.labels)
+		}
+	}
+	return labels
+}
+
+func requireAsyncVideoOutcome(t *testing.T, counters []capturedCounter, name, model, result string) {
+	t.Helper()
+	got := asyncVideoMetricLabels(counters, name)
+	require.Len(t, got, 1)
+	assert.Equal(t, map[string]string{
+		"gateway_pod":  metrics.DefaultMetricLabels(nil, nil)["gateway_pod"],
+		"model":        model,
+		"lora_adapter": "",
+		"result":       result,
+	}, got[0])
+}
 
 func TestExtractVideoIDFromPath(t *testing.T) {
 	tests := []struct {
@@ -262,6 +286,7 @@ func listTestAsyncJobs(ctx context.Context, registry asyncjob.AsyncJobRegistry, 
 // at RequestHeaders, because ext_proc never sends a RequestBody message for a
 // request with no body.
 func TestHandleVideoJobSubResourceHeaders_PinsAndRewritesPath(t *testing.T) {
+	counters := captureCounters(t)
 	s, mockCache, registry := newTestVideoJobServer(t)
 	ctx := context.Background()
 
@@ -290,6 +315,7 @@ func TestHandleVideoJobSubResourceHeaders_PinsAndRewritesPath(t *testing.T) {
 	assertHeaderRawValue(t, set, HeaderTargetPod, "10.0.0.5:8000")
 	assertHeaderRawValue(t, set, pathKey, PathVideos+"/video_gen_abc?variant=mp4")
 	assert.Equal(t, "wan2.1-vace-1.3b", routingCtx.Model)
+	requireAsyncVideoOutcome(t, counters(), metrics.GatewayAsyncVideoPinTotal, "wan2.1-vace-1.3b", "success")
 
 	mockCache.AssertExpectations(t)
 }
@@ -331,6 +357,7 @@ func TestHandleVideoJobSubResourceHeaders_CanaryStaysPinned(t *testing.T) {
 // rewrite arrive after Envoy's initial route selection, so the response must
 // explicitly request a rematch onto the ORIGINAL_DST route.
 func TestHandleVideoJobSubResource_PinsAndClearsRouteCache(t *testing.T) {
+	counters := captureCounters(t)
 	s, mockCache, registry := newTestVideoJobServer(t)
 	ctx := context.Background()
 
@@ -363,6 +390,7 @@ func TestHandleVideoJobSubResource_PinsAndClearsRouteCache(t *testing.T) {
 	assertHeaderRawValue(t, set, HeaderTargetPod, "10.0.0.5:8000")
 	assertHeaderRawValue(t, set, pathKey, PathVideos+"/video_gen_abc")
 	assertHeaderRawValue(t, set, "content-length", strconv.Itoa(len(reqBody)))
+	requireAsyncVideoOutcome(t, counters(), metrics.GatewayAsyncVideoPinTotal, "wan2.1", "success")
 
 	mockCache.AssertExpectations(t)
 }
@@ -426,6 +454,7 @@ func TestHandleVideoJobSubResourceHeaders_SendsNoModeOverride(t *testing.T) {
 // unknown or expired public id gets a proper 404 rather than a hang or a bare
 // route-not-found from Envoy.
 func TestHandleVideoJobSubResourceHeaders_UnknownPublicIDReturns404(t *testing.T) {
+	counters := captureCounters(t)
 	s, _, _ := newTestVideoJobServer(t)
 	ctx := context.Background()
 
@@ -439,6 +468,7 @@ func TestHandleVideoJobSubResourceHeaders_UnknownPublicIDReturns404(t *testing.T
 	require.NotNil(t, resp.GetImmediateResponse())
 	assert.Equal(t, envoyTypePb.StatusCode_NotFound, resp.GetImmediateResponse().GetStatus().GetCode())
 	assert.EqualValues(t, 0, term)
+	requireAsyncVideoOutcome(t, counters(), metrics.GatewayAsyncVideoPinTotal, "", "not_found")
 }
 
 // TestHandleVideoJobSubResourceHeaders_ForeignOwnerReturns404 is the scope
@@ -578,6 +608,7 @@ func TestHandleVideoJobSubResourceHeaders_TerminatingPodReturns404AndDeletesReco
 // still pending). The generated video lives on that pod's disk, so the record
 // must survive for a retry instead of collapsing into a permanent-looking 404.
 func TestHandleVideoJobSubResourceHeaders_NotReadyPodReturns503AndKeepsRecord(t *testing.T) {
+	counters := captureCounters(t)
 	s, mockCache, registry := newTestVideoJobServer(t)
 	ctx := context.Background()
 
@@ -600,6 +631,7 @@ func TestHandleVideoJobSubResourceHeaders_NotReadyPodReturns503AndKeepsRecord(t 
 	assert.EqualValues(t, 0, term)
 	assert.Equal(t, 1, videoJobRecordCount(t, registry, asyncjob.AsyncJobOwnerShared), "record must survive a transient NotReady pod so a retry can still resolve it")
 	assert.Equal(t, "wan2.1-vace-1.3b", routingCtx.Model)
+	requireAsyncVideoOutcome(t, counters(), metrics.GatewayAsyncVideoPinTotal, "wan2.1-vace-1.3b", "pod_unavailable")
 
 	mockCache.AssertExpectations(t)
 }
@@ -608,6 +640,7 @@ func TestHandleVideoJobSubResourceHeaders_NotReadyPodReturns503AndKeepsRecord(t 
 // exhausted-retry Redis failure surfaces as a retryable 503, not as a 404 that
 // would tell the client its job is gone.
 func TestHandleVideoJobSubResourceHeaders_StoreUnavailableReturns503(t *testing.T) {
+	counters := captureCounters(t)
 	mockCache := new(MockCache)
 	store := &failingAsyncJobRegistry{AsyncJobRegistry: asyncjob.NewAsyncJobRegistryForClient(nil, mockCache)}
 	s := &Server{cache: mockCache, asyncJobs: store}
@@ -626,6 +659,7 @@ func TestHandleVideoJobSubResourceHeaders_StoreUnavailableReturns503(t *testing.
 
 	require.NotNil(t, resp.GetImmediateResponse())
 	assert.Equal(t, envoyTypePb.StatusCode_ServiceUnavailable, resp.GetImmediateResponse().GetStatus().GetCode())
+	requireAsyncVideoOutcome(t, counters(), metrics.GatewayAsyncVideoPinTotal, "", "store_unavailable")
 }
 
 // storeUnavailableAsyncJobRegistry reports an exhausted transient store failure.
@@ -856,6 +890,7 @@ func TestHandleRequestHeaders_RejectsVideoTrailingSlash(t *testing.T) {
 // replaced in the response by the opaque public id, so the client never learns
 // the backend id in the first place.
 func TestHandleVideoJobResponseBody_RegistersCreateAndRewritesID(t *testing.T) {
+	counters := captureCounters(t)
 	s, _, registry := newTestVideoJobServer(t)
 	ctx := context.Background()
 	requestID := "req-create-1"
@@ -877,6 +912,7 @@ func TestHandleVideoJobResponseBody_RegistersCreateAndRewritesID(t *testing.T) {
 	assert.False(t, complete)
 	assert.Empty(t, resp.GetResponseBody().GetResponse().GetBodyMutation().GetBody(), "a partial chunk must be held back, not forwarded with a backend id in it")
 	assert.Equal(t, 0, videoJobRecordCount(t, registry, "scope:user:alice"), "nothing is registered until the whole body has arrived")
+	assert.Empty(t, asyncVideoMetricLabels(counters(), metrics.GatewayAsyncVideoRegisterTotal))
 
 	resp, complete, handled = s.handleVideoJobResponseBody(ctx, requestID, routerCtx, &extProcPb.ProcessingRequest_ResponseBody{
 		ResponseBody: &extProcPb.HttpBody{Body: []byte(full[mid:]), EndOfStream: true},
@@ -900,6 +936,7 @@ func TestHandleVideoJobResponseBody_RegistersCreateAndRewritesID(t *testing.T) {
 	assert.Equal(t, "ns-a", records[0].RoutingTarget.Pod.Namespace)
 	assert.EqualValues(t, pod.UID, records[0].RoutingTarget.Pod.UID)
 	assert.False(t, HasRequestBuffers(requestID), "the buffer must be released once the body is complete")
+	requireAsyncVideoOutcome(t, counters(), metrics.GatewayAsyncVideoRegisterTotal, "wan2.1", "success")
 }
 
 // TestHandleVideoJobResponseBody_AppliesBackendExpiry checks the backend's own
@@ -976,6 +1013,7 @@ func TestHandleVideoJobResponseBody_RejectsElapsedBackendExpiry(t *testing.T) {
 // non-JSON create responses intact: there is nothing to register and nothing to
 // rewrite, and corrupting them would hide the backend's own error from the client.
 func TestHandleVideoJobResponseBody_ForwardsBodyWithoutIDUntouched(t *testing.T) {
+	counters := captureCounters(t)
 	s, _, registry := newTestVideoJobServer(t)
 	ctx := context.Background()
 	requestID := "req-create-err"
@@ -996,6 +1034,7 @@ func TestHandleVideoJobResponseBody_ForwardsBodyWithoutIDUntouched(t *testing.T)
 	assert.Nil(t, resp.GetImmediateResponse())
 	assert.Equal(t, body, string(resp.GetResponseBody().GetResponse().GetBodyMutation().GetBody()))
 	assert.Equal(t, 0, videoJobRecordCount(t, registry, asyncjob.AsyncJobOwnerShared))
+	assert.Empty(t, asyncVideoMetricLabels(counters(), metrics.GatewayAsyncVideoRegisterTotal))
 }
 
 func TestRewriteVideoJobErrorBody_CreateFailureWithoutPublicIDIsUnchanged(t *testing.T) {
@@ -1041,6 +1080,7 @@ func TestRewriteVideoJobErrorBody_RewritesOnlyKnownJSONFields(t *testing.T) {
 // write cannot complete, the client gets a retryable 503 and -- crucially --
 // not the backend id it would otherwise have to keep polling with.
 func TestHandleVideoJobResponseBody_RegistrationFailureReturns503(t *testing.T) {
+	counters := captureCounters(t)
 	mockCache := new(MockCache)
 	store := &failingAsyncJobRegistry{
 		AsyncJobRegistry: asyncjob.NewAsyncJobRegistryForClient(nil, mockCache),
@@ -1079,6 +1119,95 @@ func TestHandleVideoJobResponseBody_RegistrationFailureReturns503(t *testing.T) 
 	assert.False(t, HasRequestBuffers(requestID))
 	assert.Equal(t, []string{http.MethodDelete}, deleteMethods)
 	assert.Equal(t, []string{PathVideos + "/video_gen_abc"}, deletePaths)
+	requireAsyncVideoOutcome(t, counters(), metrics.GatewayAsyncVideoRegisterTotal, "wan2.1", "registry_error")
+	requireAsyncVideoOutcome(t, counters(), metrics.GatewayAsyncVideoCompensatingDeleteTotal, "wan2.1", videoCompensatingDeleteResultSuccess)
+}
+
+func TestProcess_AsyncVideoHTTPMetrics(t *testing.T) {
+	const model = "wan2.1"
+	const job = "{id}"
+	const metricName = metrics.GatewayAsyncVideoHTTPTimeBucketTotal
+	tests := []struct {
+		name, method, path, upstreamStatus string
+		responseChunks                     []string
+	}{
+		{"create", http.MethodPost, PathVideos, "200", []string{`{"id":"new-job","status":"queued"}`}},
+		{"list", http.MethodGet, PathVideos + "?limit=1", "", nil},
+		{"status", http.MethodGet, PathVideos + "/" + job + "?variant=1", "200", []string{`{"id":"backend-job","status":"completed"}`}},
+		{"content", http.MethodGet, PathVideos + "/" + job + "/content?variant=mp4", "200", []string{"chunk1", "chunk2"}},
+		{"delete", http.MethodDelete, PathVideos + "/" + job, "204", nil},
+		{"sync", http.MethodPost, PathVideosSync, "200", []string{"video"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			counters := captureCounters(t)
+			pod := readyPod("pod-a", "ns-a", "10.0.0.5")
+			s := &Server{cache: cache.NewWithPodsForTest([]*v1.Pod{pod}, model)}
+			path := tt.path
+			if strings.Contains(path, job) {
+				record := registerTestVideoJob(t, s.asyncJobRegistry(), asyncjob.AsyncJobOwnerShared, model, "backend-job", pod)
+				path = strings.Replace(path, job, record.PublicJobID, 1)
+			}
+			headers := &extProcPb.HttpHeaders{EndOfStream: tt.method != http.MethodPost, Headers: &configPb.HeaderMap{
+				Headers: []*configPb.HeaderValue{
+					{Key: pathKey, RawValue: []byte(path)},
+					{Key: methodKey, RawValue: []byte(tt.method)},
+				},
+			}}
+			request := &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_RequestHeaders{RequestHeaders: headers}}
+			srv := &mockProcessServer{ctx: context.Background()}
+			srv.On("Recv").Return(request, nil).Once()
+			if !headers.EndOfStream {
+				body, contentType := buildMultipartForm(t, map[string]string{"model": model})
+				headers.Headers.Headers = append(headers.Headers.Headers,
+					&configPb.HeaderValue{Key: contentTypeKey, RawValue: []byte(contentType)},
+					&configPb.HeaderValue{Key: HeaderRoutingStrategy, RawValue: []byte("random")},
+				)
+				srv.On("Recv").Return(&extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_RequestBody{
+					RequestBody: &extProcPb.HttpBody{Body: body, EndOfStream: true},
+				}}, nil).Once()
+			}
+			if tt.upstreamStatus != "" {
+				srv.On("Recv").Return(headersOnlyResponseHeaders(tt.upstreamStatus, len(tt.responseChunks) == 0), nil).Once()
+				for i, body := range tt.responseChunks {
+					chunk := responseBodyChunk(body)
+					chunk.GetResponseBody().EndOfStream = i == len(tt.responseChunks)-1
+					srv.On("Recv").Return(chunk, nil).Once()
+				}
+			} else {
+				srv.On("Recv").Return((*extProcPb.ProcessingRequest)(nil), status.Error(codes.Canceled, "Envoy closed after gateway reply")).Once()
+			}
+			srv.On("Send", mock.Anything).Return(nil).Run(func(args mock.Arguments) {
+				assert.Empty(t, asyncVideoMetricLabels(counters(), metricName), "wait for the final Send to succeed")
+				reply := args.Get(0).(*extProcPb.ProcessingResponse).GetImmediateResponse()
+				if tt.name == "list" {
+					require.NotNil(t, reply)
+					assert.Equal(t, envoyTypePb.StatusCode_OK, reply.GetStatus().GetCode())
+				} else {
+					assert.Nil(t, reply)
+				}
+			})
+
+			err := s.Process(srv)
+			if tt.name == "list" {
+				require.Equal(t, codes.Canceled, status.Code(err))
+			} else {
+				require.NoError(t, err)
+			}
+			srv.AssertExpectations(t)
+			got := asyncVideoMetricLabels(counters(), metricName)
+			if tt.name == "sync" {
+				assert.Empty(t, got)
+				return
+			}
+			require.Len(t, got, 1)
+			assert.Equal(t, tt.name, got[0]["operation"])
+			assert.NotEmpty(t, got[0]["bucket"])
+			if tt.name == "list" {
+				assert.Empty(t, got[0]["model"], "the catalog has no model")
+			}
+		})
+	}
 }
 
 // TestHandleVideoJobResponseBody_StatusRewritesIDBackToPublic closes the loop:
@@ -1675,6 +1804,7 @@ func TestPinAsyncVideoJob_EnforcesModelRPSForNonExemptSubResources(t *testing.T)
 		})
 
 		t.Run(tt.name+"/rate_limited", func(t *testing.T) {
+			counters := captureCounters(t)
 			rl := &mockRateLimiter{}
 			s, mockCache, registry := newTestVideoJobServerWithRPS(t, rl)
 			ctx := context.Background()
@@ -1717,6 +1847,7 @@ func TestPinAsyncVideoJob_EnforcesModelRPSForNonExemptSubResources(t *testing.T)
 			require.NotNil(t, resp.GetImmediateResponse())
 			assert.Equal(t, envoyTypePb.StatusCode_TooManyRequests, resp.GetImmediateResponse().GetStatus().GetCode())
 			assertHasHeaderKey(t, resp.GetImmediateResponse().GetHeaders().GetSetHeaders(), HeaderErrorModelRPSExceeded, true)
+			requireAsyncVideoOutcome(t, counters(), metrics.GatewayAsyncVideoPinTotal, model, "policy_rejected")
 			mockCache.AssertNotCalled(t, "AddRequestCount", mock.Anything, mock.Anything, mock.Anything)
 			rl.AssertExpectations(t)
 			mockCache.AssertExpectations(t)

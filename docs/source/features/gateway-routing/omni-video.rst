@@ -257,6 +257,21 @@ Endpoint Reference
      - DELETE
      - Delete a job and its stored video. Pinned to the pod that created it; the record is removed after a 2xx or 404 response so a failed delete can still be retried.
 
+Async video metrics
+-------------------
+
+* ``gateway_async_video_register_total`` counts attempts to register a job from a
+  create response by ``result`` (``success``, ``registry_error``, ``rewrite_error``).
+* ``gateway_async_video_pin_total`` counts attempts to route follow-ups to the
+  owning pod by ``result`` (``success``, ``not_found``, ``pod_unavailable``,
+  ``store_unavailable``, ``policy_rejected``, ``error``).
+* ``gateway_async_video_http_time_bucket_total`` counts replies by ``operation``
+  (``create``, ``list``, ``status``, ``content``, ``delete``) and duration ``bucket``.
+  Timing runs from creation of the routing context until the gateway hands
+  the final reply to Envoy, including local catalog replies and the last chunk
+  of a streamed download. A create is timed through its HTTP acknowledgment.
+  Sum across the non-cumulative buckets to count replies per operation.
+
 ----
 
 Troubleshooting

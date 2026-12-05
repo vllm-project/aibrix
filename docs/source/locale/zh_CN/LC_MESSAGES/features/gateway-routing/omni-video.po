@@ -407,6 +407,42 @@ msgid ""
 "still be retried."
 msgstr "删除任务及其存储的视频。钉到创建它的 Pod；在 2xx 或 404 响应后移除记录，以便失败的删除仍可重试。"
 
+#: ../../source/features/gateway-routing/omni-video.rst:260
+msgid "Async video metrics"
+msgstr "异步视频指标"
+
+#: ../../source/features/gateway-routing/omni-video.rst:262
+msgid ""
+"``gateway_async_video_register_total`` counts attempts to register a job from a "
+"create response by ``result`` (``success``, ``registry_error``, ``rewrite_error``)."
+msgstr ""
+"``gateway_async_video_register_total`` 按 ``result`` 统计根据创建响应登记任务的尝试次数。"
+"结果包括 ``success``、``registry_error`` 和 ``rewrite_error``。"
+
+#: ../../source/features/gateway-routing/omni-video.rst:264
+msgid ""
+"``gateway_async_video_pin_total`` counts attempts to route follow-ups to the "
+"owning pod by ``result`` (``success``, ``not_found``, ``pod_unavailable``, "
+"``store_unavailable``, ``policy_rejected``, ``error``)."
+msgstr ""
+"``gateway_async_video_pin_total`` 按 ``result`` 统计将后续请求路由到任务所属 Pod 的尝试次数。"
+"结果包括 ``success``、``not_found``、``pod_unavailable``、``store_unavailable``、"
+"``policy_rejected`` 和 ``error``。"
+
+#: ../../source/features/gateway-routing/omni-video.rst:267
+msgid ""
+"``gateway_async_video_http_time_bucket_total`` counts replies by ``operation`` "
+"(``create``, ``list``, ``status``, ``content``, ``delete``) and duration ``bucket``. "
+"Timing runs from creation of the routing context until the gateway hands "
+"the final reply to Envoy, including local catalog replies and the last chunk "
+"of a streamed download. A create is timed through its HTTP acknowledgment. "
+"Sum across the non-cumulative buckets to count replies per operation."
+msgstr ""
+"``gateway_async_video_http_time_bucket_total`` 按 ``operation``（``create``、``list``、"
+"``status``、``content``、``delete``）和耗时 ``bucket`` 统计响应次数。"
+"从创建路由上下文开始计时，直到网关将最终响应交给 Envoy。目录查询的本地响应和流式下载的最后一个数据块均计入。"
+"异步创建请求计时至返回 HTTP 确认响应。对非累积的耗时桶求和可得到每种操作的响应次数。"
+
 #: ../../source/features/gateway-routing/omni-video.rst:254
 msgid "Troubleshooting"
 msgstr "故障排查"
