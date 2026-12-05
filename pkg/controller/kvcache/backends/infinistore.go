@@ -241,9 +241,7 @@ func buildCacheStatefulSetForInfiniStore(kvCache *orchestrationv1alpha1.KVCache)
 
 	envs := append(fieldRefEnvVars, metadataEnvVars...)
 	envs = append(envs, kvCacheServerEnvVars...)
-	if len(kvCache.Spec.Cache.Env) == 0 {
-		envs = append(envs, kvCache.Spec.Cache.Env...)
-	}
+	envs = append(envs, kvCache.Spec.Cache.Env...)
 
 	annotations := map[string]string{
 		"prometheus.io/scrape": "true",

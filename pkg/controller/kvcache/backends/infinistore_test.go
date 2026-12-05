@@ -76,6 +76,9 @@ func TestBuildCacheStatefulSetForInfiniStore(t *testing.T) {
 				Replicas:        replicas,
 				Image:           "aibrix/infinistore:nightly",
 				ImagePullPolicy: "Always",
+				Env: []corev1.EnvVar{
+					{Name: "USER_ENV", Value: "1"},
+				},
 				Resources: corev1.ResourceRequirements{
 					Limits: corev1.ResourceList{
 						corev1.ResourceCPU:                             resource.MustParse("2"),
@@ -110,6 +113,7 @@ func TestBuildCacheStatefulSetForInfiniStore(t *testing.T) {
 	assert.False(t, *container.SecurityContext.Privileged)
 	assert.NotEmpty(t, container.Command)
 	assert.NotEmpty(t, container.Env)
+	assert.Contains(t, container.Env, corev1.EnvVar{Name: "USER_ENV", Value: "1"})
 
 	// resource validation
 	res := container.Resources
