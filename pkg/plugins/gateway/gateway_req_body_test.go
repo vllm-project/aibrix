@@ -1534,6 +1534,137 @@ func TestHandleRequestBody_ScoreReachesABackendPodUnchanged(t *testing.T) {
 	assert.Equal(t, "1.2.3.4:8000", targetPod)
 }
 
+func TestHandleRequestBody_MediaOnlyChatReachesBackendUnchanged(t *testing.T) {
+	cache.InitForTest()
+	routingalgorithms.Init()
+
+	mockCache := &MockCache{Cache: cache.NewForTest()}
+	pod := readyPod("pod-a", "ns-a", "1.2.3.4")
+	pod.Labels = map[string]string{constants.ModelLabelEngine: "sglang-omni"}
+	mockCache.On("HasModel", "omni").Return(true)
+	mockCache.On("ListPodsByModel", "omni").Return(&utils.PodArray{Pods: []*v1.Pod{pod}}, nil)
+	mockCache.On("AddRequestCount", mock.Anything, mock.Anything, "omni").Return(int64(1))
+	mockCache.On("GetMetricValueByPod", mock.Anything, mock.Anything, mock.Anything).
+		Return(&metrics.SimpleMetricValue{Value: 0}, nil).Maybe()
+
+	server := &Server{cache: mockCache}
+	body := []byte(`{"model":"omni","messages":[],"audios":["data:audio/wav;base64,AA=="],"stream":true,"modalities":["text"]}`)
+	req := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_RequestBody{
+			RequestBody: &extProcPb.HttpBody{Body: body},
+		},
+	}
+	ctx := context.Background()
+	routingCtx := types.NewRoutingContext(ctx, "", "", "", "test-request-id", "test-user")
+	routingCtx.ReqPath = PathChatCompletions + "?api-version=1"
+	routingCtx.ReqHeaders[contentTypeKey] = "application/json"
+	routingCtx.ReqHeaders[methodKey] = http.MethodPost
+
+	resp, model, stream, _ := server.HandleRequestBody(ctx, routingCtx, "test-request-id", req, utils.User{Name: "test-user"})
+	require.NotNil(t, resp)
+	require.Nil(t, resp.GetImmediateResponse())
+	assert.Equal(t, "omni", model)
+	assert.True(t, stream)
+	assert.Empty(t, routingCtx.Message)
+	assert.Equal(t, body, routingCtx.ReqBody)
+
+	common := resp.GetRequestBody().GetResponse()
+	require.NotNil(t, common)
+	assert.Nil(t, common.GetBodyMutation())
+	assert.True(t, common.GetClearRouteCache(), "Envoy must rematch the route after the target headers are set")
+	headers := map[string]string{}
+	for _, header := range common.GetHeaderMutation().GetSetHeaders() {
+		headers[header.GetHeader().GetKey()] = string(header.GetHeader().GetRawValue())
+	}
+	assert.Equal(t, "1.2.3.4:8000", headers[HeaderTargetPod])
+	assert.Equal(t, fmt.Sprint(len(body)), headers["content-length"])
+}
+
+func TestHandleRequestBody_MediaOnlyChatRequiresSGLangOmni(t *testing.T) {
+	cache.InitForTest()
+	routingalgorithms.Init()
+
+	tests := []struct {
+		name       string
+		engines    []string
+		canary     bool
+		annotation string
+		filter     string
+		unready    bool
+		wantPod    string
+	}{
+		{name: "vllm", engines: []string{"vllm"}},
+		{name: "sglang", engines: []string{"sglang"}},
+		{name: "vllm-omni", engines: []string{"vllm-omni"}},
+		{name: "unlabeled", engines: []string{""}},
+		{name: "annotation alone", engines: []string{""}, annotation: "sglang-omni"},
+		{name: "mixed backends", engines: []string{"sglang-omni", "vllm"}},
+		{name: "vllm canary with omni production", engines: []string{"sglang-omni", "vllm"}, canary: true},
+		{name: "omni canary with vllm production", engines: []string{"vllm", "sglang-omni"}, canary: true, wantPod: "pod-1"},
+		{name: "unready vllm pod", engines: []string{"vllm", "sglang-omni"}, unready: true, wantPod: "pod-1"},
+		{name: "filter selects omni", engines: []string{"vllm", "sglang-omni"}, filter: constants.ModelLabelEngine + "=sglang-omni", wantPod: "pod-1"},
+		{name: "filter selects vllm", engines: []string{"vllm", "sglang-omni"}, filter: constants.ModelLabelEngine + "=vllm"},
+		{name: "missing backend"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pods := make([]*v1.Pod, 0, len(tt.engines))
+			for i, engine := range tt.engines {
+				pod := readyPod(fmt.Sprintf("pod-%d", i), "ns-a", fmt.Sprintf("10.0.0.%d", i+1))
+				if tt.unready && i == 0 {
+					pod.Status.Conditions[0].Status = v1.ConditionFalse
+				}
+				pod.Labels = map[string]string{constants.ModelLabelEngine: engine}
+				if tt.canary && i == 1 {
+					pod.Labels[constants.ModelLabelCanary] = "true"
+				}
+				if tt.annotation != "" {
+					pod.Annotations = map[string]string{constants.ModelLabelEngine: tt.annotation}
+				}
+				pods = append(pods, pod)
+			}
+			mockCache := &MockCache{Cache: cache.NewForTest()}
+			mockCache.On("ListPodsByModel", "omni").Return(&utils.PodArray{Pods: pods}, nil)
+			if tt.wantPod != "" {
+				mockCache.On("AddRequestCount", mock.Anything, mock.Anything, "omni").Return(int64(1))
+			}
+			mockCache.On("GetMetricValueByPod", mock.Anything, mock.Anything, mock.Anything).
+				Return(&metrics.SimpleMetricValue{Value: 0}, nil).Maybe()
+
+			ctx := context.Background()
+			routingCtx := types.NewRoutingContext(ctx, "", "", "", "test-request-id", "test-user")
+			routingCtx.ReqPath = PathChatCompletions
+			routingCtx.ReqHeaders[contentTypeKey] = "application/json"
+			routingCtx.ReqHeaders[methodKey] = http.MethodPost
+			routingCtx.ReqHeaders[HeaderExternalFilter] = tt.filter
+			routingCtx.Canary = tt.canary
+			req := &extProcPb.ProcessingRequest{
+				Request: &extProcPb.ProcessingRequest_RequestBody{
+					RequestBody: &extProcPb.HttpBody{
+						Body: []byte(`{"model":"omni","messages":[],"images":["image.png"],"stream":true}`),
+					},
+				},
+			}
+			server := &Server{cache: mockCache, canaryRouting: true}
+			user := utils.User{Name: "test-user", Tpm: 1}
+			if tt.wantPod != "" {
+				user.Tpm = 0
+			}
+			resp, _, _, _ := server.HandleRequestBody(ctx, routingCtx, "test-request-id", req, user)
+			if tt.wantPod != "" {
+				require.Nil(t, resp.GetImmediateResponse())
+				assert.Equal(t, tt.wantPod, routingCtx.TargetPod().Name)
+				return
+			}
+			immediate := resp.GetImmediateResponse()
+			require.NotNil(t, immediate)
+			assert.Equal(t, envoyTypePb.StatusCode_BadRequest, immediate.GetStatus().GetCode())
+			assert.Contains(t, immediate.GetBody(), "no messages in the request body")
+			mockCache.AssertNotCalled(t, "AddRequestCount", mock.Anything, mock.Anything, "omni")
+		})
+	}
+}
+
 // TestHandleRequestBody_AudioSpeechReachesABackendPodUnchanged: a /v1/audio/speech request is
 // routed on its model like any other JSON request, and the body is forwarded byte for byte, so
 // the engine's speech options and any field the gateway does not know reach the engine.
@@ -2359,7 +2490,7 @@ func TestValidateRequestBody_ParseFailureLogsMetadataOnly(t *testing.T) {
 		t.Run(path, func(t *testing.T) {
 			logs := captureKlog(t, "0")
 
-			_, _, _, _, errRes := validateRequestBody("req-log", path, []byte(unparsableRequestBody), utils.User{})
+			_, _, _, _, errRes := validateRequestBody("req-log", path, []byte(unparsableRequestBody), utils.User{}, nil)
 
 			require.NotNil(t, errRes)
 			assert.Equal(t, envoyTypePb.StatusCode_BadRequest, errRes.GetImmediateResponse().GetStatus().GetCode())
@@ -2377,7 +2508,7 @@ func TestValidateRequestBody_ParseFailureLogsMetadataOnly(t *testing.T) {
 func TestValidateRequestBody_ParseFailureBodyOnlyAtV6(t *testing.T) {
 	logs := captureKlog(t, "6")
 
-	_, _, _, _, errRes := validateRequestBody("req-log", PathChatCompletions, []byte(unparsableRequestBody), utils.User{})
+	_, _, _, _, errRes := validateRequestBody("req-log", PathChatCompletions, []byte(unparsableRequestBody), utils.User{}, nil)
 
 	require.NotNil(t, errRes)
 	out := logs()
@@ -2390,7 +2521,7 @@ func TestValidateRequestBody_ParseFailureBodyIsCappedAtV6(t *testing.T) {
 	const tail = "TAIL-PAST-THE-CAP"
 	body := `{"model":"m","prompt":"` + strings.Repeat("a", maxLoggedRequestBytes) + `" "oops":"` + tail + `"}`
 
-	validateRequestBody("req-log", PathChatCompletions, []byte(body), utils.User{})
+	validateRequestBody("req-log", PathChatCompletions, []byte(body), utils.User{}, nil)
 
 	out := logs()
 	assert.Contains(t, out, "requestBodyTruncated=true")
@@ -2414,7 +2545,7 @@ func TestValidateRequestBody_PromptOnlyAtV6(t *testing.T) {
 
 	t.Run("v4", func(t *testing.T) {
 		logs := captureKlog(t, "4")
-		_, _, _, _, errRes := validateRequestBody("req-log", PathChatCompletions, body, utils.User{})
+		_, _, _, _, errRes := validateRequestBody("req-log", PathChatCompletions, body, utils.User{}, nil)
 		require.Nil(t, errRes)
 
 		out := logs()
@@ -2424,7 +2555,7 @@ func TestValidateRequestBody_PromptOnlyAtV6(t *testing.T) {
 
 	t.Run("v6", func(t *testing.T) {
 		logs := captureKlog(t, "6")
-		_, _, _, _, errRes := validateRequestBody("req-log", PathChatCompletions, body, utils.User{})
+		_, _, _, _, errRes := validateRequestBody("req-log", PathChatCompletions, body, utils.User{}, nil)
 		require.Nil(t, errRes)
 
 		out := logs()
@@ -2436,7 +2567,7 @@ func TestValidateRequestBody_PromptOnlyAtV6(t *testing.T) {
 		logs := captureKlog(t, "6")
 		const tail = "TAIL-PAST-THE-CAP"
 		long := []byte(`{"model":"m","messages":[{"role":"user","content":"` + strings.Repeat("a", maxLoggedRequestBytes) + tail + `"}]}`)
-		_, _, _, _, errRes := validateRequestBody("req-log", PathChatCompletions, long, utils.User{})
+		_, _, _, _, errRes := validateRequestBody("req-log", PathChatCompletions, long, utils.User{}, nil)
 		require.Nil(t, errRes)
 
 		out := logs()
@@ -2481,7 +2612,7 @@ func TestMultipartContentsAreNeverLogged(t *testing.T) {
 	// turn the verbose parse-failure diagnostics into a dump of the upload.
 	t.Run("sent to a JSON endpoint", func(t *testing.T) {
 		logs := captureKlog(t, "6")
-		_, _, _, _, errRes := validateRequestBody("req-log", PathChatCompletions, body, utils.User{})
+		_, _, _, _, errRes := validateRequestBody("req-log", PathChatCompletions, body, utils.User{}, nil)
 		require.NotNil(t, errRes)
 
 		out := logs()
@@ -2531,7 +2662,7 @@ func TestValidateRequestBody_ModelDoesNotPinRequestBody(t *testing.T) {
 			body := []byte(tt.body)
 			before := liveHeapBytes()
 
-			model, _, _, _, errRes := validateRequestBody("test-request-id", tt.path, body, utils.User{})
+			model, _, _, _, errRes := validateRequestBody("test-request-id", tt.path, body, utils.User{}, nil)
 			require.Nil(t, errRes)
 			require.Equal(t, "m", model)
 
