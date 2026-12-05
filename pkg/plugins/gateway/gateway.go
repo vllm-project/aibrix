@@ -121,6 +121,9 @@ type Server struct {
 	// asyncJobRegistry() when not injected.
 	asyncJobs     asyncjob.AsyncJobRegistry
 	asyncJobsOnce sync.Once
+	// sharedVideoScopeWarnOnce limits the shared-scope async video job warning
+	// to the first such job this process registers.
+	sharedVideoScopeWarnOnce sync.Once
 	// videoCompensatingDeleteClient sends best-effort DELETE requests to the
 	// creating pod when async video job registration fails. Nil falls back to
 	// defaultVideoCompensatingDeleteClient.
@@ -416,6 +419,11 @@ func NewServerWithOptions(redisClient *redis.Client, client kubernetes.Interface
 	}
 	klog.InfoS("HTTPRoute lookup namespace configured", "namespace", s.gatewayNamespace)
 	s.asyncJobs = asyncjob.NewAsyncJobRegistryForClient(redisClient, c)
+	if options.DisableRateLimiting {
+		klog.Warning("rate limiting is disabled (AIBRIX_DISABLE_RATE_LIMITING), so the gateway ignores the user header: " +
+			"if this gateway serves the async Videos API, every video job shares one scope and any caller can list, poll, " +
+			"download and delete every other caller's jobs. Do not expose the Videos API to multiple tenants in this mode.")
+	}
 	s.startBlacklistSweeps(shutdown)
 	if sar, err := routerManager.Lookup(routing.RouterSessionAffinity); err == nil {
 		if rb, ok := sar.(routing.RedisBackedRouter); ok {

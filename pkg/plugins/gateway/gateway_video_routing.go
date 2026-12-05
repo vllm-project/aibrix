@@ -224,6 +224,23 @@ func asyncJobOwnerFromRoutingContext(routingCtx *types.RoutingContext) string {
 	return asyncjob.AsyncJobOwnerFromUserName(*routingCtx.User)
 }
 
+// warnSharedVideoJobScope warns on the first async video job registered in the
+// shared scope rather than at startup: until a create arrives without a user
+// header, the gateway cannot tell whether clients will scope their jobs.
+func (s *Server) warnSharedVideoJobScope() {
+	s.sharedVideoScopeWarnOnce.Do(func() {
+		if s.disableRateLimiting {
+			klog.Warning("async video job registered in the shared scope because rate limiting is disabled (AIBRIX_DISABLE_RATE_LIMITING): " +
+				"the user header is ignored, so every video job shares one scope and any caller can list, poll, download and delete " +
+				"every other caller's jobs. Do not expose the Videos API to multiple tenants in this mode.")
+			return
+		}
+		klog.Warning("async video job registered in the shared scope because the request had no user header: " +
+			"every caller without a user header can list, poll, download and delete these jobs. " +
+			"Send a user header per tenant to separate them; it is client-supplied and not an authenticated identity.")
+	})
+}
+
 // videoJobResponseNeedsBuffering reports whether a response body must be held
 // and mutated. The finite JSON create, status, and delete responses can carry a
 // job id that must be translated before it reaches the client. A /content
@@ -614,6 +631,10 @@ func (s *Server) registerVideoJobFromCreateResponse(ctx context.Context, request
 		klog.ErrorS(err, "failed to rewrite video job id in create response", "requestID", requestID, "publicJobID", record.PublicJobID)
 		s.compensateUnregisteredVideoJob(ctx, requestID, routerCtx, pod, backendJobID)
 		return videoJobRegistrationFailedResponse(), true, true
+	}
+
+	if owner == asyncjob.AsyncJobOwnerShared {
+		s.warnSharedVideoJobScope()
 	}
 
 	klog.InfoS("async video job registered", "requestID", requestID, "publicJobID", record.PublicJobID,
