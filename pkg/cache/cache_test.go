@@ -537,6 +537,53 @@ var _ = Describe("Cache", func() {
 		Expect(actual).To(BeIdenticalTo(pod))
 	})
 
+	// #3722: updatePod replaces a pod as a delete followed by a re-add. GetPod must not
+	// report a pod that is only being updated as missing, or the async job registry
+	// treats it as gone and deletes jobs pinned to it.
+	It("should GetPod keep finding a pod while updatePod replaces it", func() {
+		pod := getReadyPod("p1", "default", "m1", 0)
+		pod.UID = "uid-p1"
+		pod.ResourceVersion = "1"
+		cache.addPod(pod)
+
+		var misses atomic.Int64
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		for r := 0; r < 4; r++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					if _, err := cache.GetPod("p1", "default"); err != nil {
+						misses.Add(1)
+					}
+				}
+			}()
+		}
+
+		// Same pod and UID, still ready: only the resourceVersion changes, as it does
+		// on any status or metadata update.
+		prev := pod
+		for i := 2; i < 2002; i++ {
+			next := prev.DeepCopy()
+			next.ResourceVersion = fmt.Sprint(i)
+			cache.updatePod(prev, next)
+			prev = next
+		}
+		close(stop)
+		wg.Wait()
+
+		Expect(misses.Load()).To(BeZero())
+		actual, err := cache.GetPod("p1", "default")
+		Expect(err).To(BeNil())
+		Expect(actual).To(BeIdenticalTo(prev))
+	})
+
 	It("should GetPods return k8s pod slice", func() {
 		pod1 := getReadyPod("p1", "default", "m1", 0)
 		pod2 := getReadyPod("p2", "default", "m2", 0)
