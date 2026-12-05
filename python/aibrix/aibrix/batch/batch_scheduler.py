@@ -80,6 +80,8 @@ class BatchScheduler:
         self._jobs_running_task: Optional[asyncio.Task] = None
         self._jobs_cleanup_task: Optional[asyncio.Task] = None
         self._job_execution_tasks: dict[str, asyncio.Task[None]] = {}
+        # Drivers of admitted jobs, so shutdown can detach their runtimes.
+        self._job_drivers: dict[str, "JobDriver"] = {}
 
     def append_job(self, job_id: str):
         # Enqueue a job for scheduling; the policy owns the ordering. Expiry is
@@ -153,7 +155,11 @@ class BatchScheduler:
                 job_id=job_id,
             )  # type: ignore[call-arg]
             return
-        await self._execute_scheduled_job(job_id, driver)
+        self._job_drivers[job_id] = driver
+        try:
+            await self._execute_scheduled_job(job_id, driver)
+        finally:
+            self._job_drivers.pop(job_id, None)
 
     async def expire_jobs(self):
         # Derive past-due jobs from schedulable pools rather than a duplicated
@@ -289,6 +295,13 @@ class BatchScheduler:
             except asyncio.CancelledError:
                 pass
 
+        # Shutdown cancels the job tasks below. Detach their runtimes first so
+        # session cleanup leaves provisioned workloads for the next metadata
+        # service to reconnect, instead of deleting them.
+        for driver in list(self._job_drivers.values()):
+            detach = getattr(driver, "detach_runtime_on_cancel", None)
+            if detach is not None:
+                detach()
         running_tasks = list(self._job_execution_tasks.values())
         for task in running_tasks:
             if not task.done():
@@ -300,3 +313,4 @@ class BatchScheduler:
     def reset_runtime_state(self) -> None:
         self._policy.reset_runtime_state()
         self._job_execution_tasks.clear()
+        self._job_drivers.clear()

@@ -327,6 +327,7 @@ class RuntimeBase:
         self._stopped = asyncio.Event()
         self._stop_job_id: Optional[str] = None
         self._stopped_job_id: Optional[str] = None
+        self._detach_on_cancel = False
 
     @property
     def context(self) -> InfrastructureContext:
@@ -455,6 +456,15 @@ class RuntimeBase:
             "await_completion is only valid for self-hosting runtimes "
             "(Endpoint(source=None) + provisions=True)"
         )
+
+    def detach_on_cancel(self) -> None:
+        """Keep the provisioned runtime when the session is cancelled.
+
+        Process shutdown calls this before cancelling the job task, so the
+        runtime survives for the next metadata service to reconnect. A job
+        stop requested through terminate() still tears the runtime down.
+        """
+        self._detach_on_cancel = True
 
     async def terminate(
         self,
@@ -794,6 +804,18 @@ class RuntimeBase:
         error_injection: JobDriverErrorInjector,
     ) -> tuple[BatchJob, Optional[BaseException]]:
         """Run final session teardown while preserving the primary error."""
+        if (
+            self._detach_on_cancel
+            and not self._stop_requested.is_set()
+            and isinstance(error, asyncio.CancelledError)
+        ):
+            logger.info(
+                "Detaching runtime on shutdown; leaving workload for reconnect",
+                job_id=job_id,
+                runtime_type=self._get_runtime_key(job),
+                handle=repr(handle),
+            )  # type: ignore[call-arg]
+            return job, error
         await error_injection.raise_for_breakpoint(
             self._context, job, BREAKPOINT_BEFORE_FINALIZE_SHUTDOWN
         )

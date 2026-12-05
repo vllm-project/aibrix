@@ -468,6 +468,12 @@ class BaseJobDriver:
                 failed_condition.message or "Job failed with an unspecified error"
             )
 
+    def detach_runtime_on_cancel(self) -> None:
+        """Keep this job's runtime alive if its task is cancelled by shutdown."""
+        detach = getattr(self._runtime, "detach_on_cancel", None)
+        if detach is not None:
+            detach()
+
     async def terminate(self, deleted_job: BatchJob) -> TerminateResult:
         if (
             deleted_job.status.finished
