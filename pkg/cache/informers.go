@@ -583,6 +583,9 @@ func (c *Store) addPodAndModelMappingLocked(metaPod *Pod, modelName string) {
 	}
 
 	metaPod.Models.Store(modelName, modelName)
+	if c.enableServingSignals && metaPod.Labels[constants.ModelLabelServingSignalsPort] != "" && metaPod.Models.Len() == 2 {
+		c.clearServingSignals(metaPod)
+	}
 	podKey := utils.GeneratePodKey(metaPod.Namespace, metaPod.Name)
 	metaModel.Pods.Store(podKey, metaPod.Pod)
 

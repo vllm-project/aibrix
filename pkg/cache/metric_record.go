@@ -45,7 +45,7 @@ var _ MetricRecordCache = (*Store)(nil)
 
 var routingMetricStaleThreshold = loadRoutingMetricStaleThreshold()
 
-// RoutingMetricStaleThreshold returns the gateway-local KV scoring age limit,
+// RoutingMetricStaleThreshold returns the gateway-local scoring age limit,
 // configured at process startup, like the collection refresh interval.
 func RoutingMetricStaleThreshold() time.Duration { return routingMetricStaleThreshold }
 

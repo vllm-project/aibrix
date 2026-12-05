@@ -315,6 +315,15 @@ func (ef *EngineMetricsFetcher) fetchTypedMetrics(ctx context.Context, endpoint,
 			}
 			result.Metrics[metricName] = metricValue
 		} else if metricDef.MetricScope == PodModelMetricScope {
+			if servedModel != "" && metricDef.sumPodRequestGauge {
+				value, err := sumBoundRequestGauge(allMetrics[rawMetricName], result.EngineType, servedModel)
+				if err != nil {
+					result.Errors = append(result.Errors, fmt.Errorf("failed to parse metric %s: %w", metricName, err))
+					continue
+				}
+				result.ModelMetrics[servedModel+"/"+metricName] = value
+				continue
+			}
 			// Parse one value per model_name so models on a multi-model pod don't share a
 			// single instance taken from metricFamily.Metric[0].
 			modelMetrics, err := ef.parseModelMetricsFromFamily(allMetrics, rawMetricName, metricDef, servedModel)
@@ -338,6 +347,20 @@ func (ef *EngineMetricsFetcher) fetchTypedMetrics(ctx context.Context, endpoint,
 		"errors", len(result.Errors))
 
 	return result, nil
+}
+
+func sumBoundRequestGauge(family *dto.MetricFamily, engineType, servedModel string) (MetricValue, error) {
+	instances := selectBoundModelInstances(family.GetMetric(), servedModel)
+	if len(instances) == 0 {
+		return nil, fmt.Errorf("no gauge samples for model %q", servedModel)
+	}
+	for _, sample := range instances {
+		gauge := sample.GetGauge()
+		if gauge == nil || gauge.Value == nil || gauge.GetValue() < 0 || math.IsNaN(gauge.GetValue()) || math.IsInf(gauge.GetValue(), 0) {
+			return nil, fmt.Errorf("invalid gauge sample for model %q", servedModel)
+		}
+	}
+	return sumModelServingPodGauge(&dto.MetricFamily{Name: family.Name, Type: family.Type, Metric: instances}, engineType)
 }
 
 // modelClaimEngineType resolves the engine from its own exposition. The hint
