@@ -165,6 +165,15 @@ func (r *RayClusterReplicaSetReconciler) Reconcile(ctx context.Context, req ctrl
 		return reconcile.Result{}, err
 	}
 
+	// A ready cluster only becomes available after minReadySeconds, and nothing
+	// else wakes the controller then: the RayClusters stop changing once ready.
+	// Like the upstream ReplicaSet controller, come back after minReadySeconds.
+	if scaleError == nil && replicaset.Spec.MinReadySeconds > 0 &&
+		newStatus.ReadyReplicas == *replicaset.Spec.Replicas &&
+		newStatus.AvailableReplicas != *replicaset.Spec.Replicas {
+		return ctrl.Result{RequeueAfter: time.Duration(replicaset.Spec.MinReadySeconds) * time.Second}, nil
+	}
+
 	return ctrl.Result{}, scaleError
 }
 
