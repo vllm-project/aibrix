@@ -1624,6 +1624,119 @@ async def test_discovery_source_uses_cache_until_refresh_interval():
         await source.aclose()
 
 
+class _HoldingHTTPServers:
+    """Local HTTP servers that hold requests until ``target`` are open.
+
+    A request held for ``hold_seconds`` is answered anyway, so a client that
+    never reaches ``target`` still finishes and reports its own errors.
+    """
+
+    def __init__(self, count: int, target: int, hold_seconds: float) -> None:
+        self._count = count
+        self._target = target
+        self._hold_seconds = hold_seconds
+        self._servers: list[asyncio.AbstractServer] = []
+        self.urls: list[str] = []
+        self.open_requests = 0
+        self.max_open_requests = 0
+        self.release = asyncio.Event()
+
+    async def __aenter__(self) -> "_HoldingHTTPServers":
+        for _ in range(self._count):
+            server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+            port = server.sockets[0].getsockname()[1]
+            self._servers.append(server)
+            self.urls.append(f"http://127.0.0.1:{port}")
+        return self
+
+    async def __aexit__(self, *exc_info) -> None:
+        self.release.set()
+        for server in self._servers:
+            server.close()
+            await server.wait_closed()
+
+    async def _handle(self, reader, writer) -> None:
+        try:
+            while True:
+                head = await reader.readuntil(b"\r\n\r\n")
+                length = 0
+                for line in head.decode().split("\r\n"):
+                    name, _, value = line.partition(":")
+                    if name.lower() == "content-length":
+                        length = int(value.strip())
+                await reader.readexactly(length)
+                self.open_requests += 1
+                self.max_open_requests = max(self.max_open_requests, self.open_requests)
+                if self.open_requests >= self._target:
+                    self.release.set()
+                try:
+                    await asyncio.wait_for(self.release.wait(), self._hold_seconds)
+                except asyncio.TimeoutError:
+                    pass
+                self.open_requests -= 1
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    b"Content-Length: 2\r\n\r\n{}"
+                )
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+
+
+@pytest.mark.asyncio
+async def test_discovery_source_pool_grows_past_first_endpoint_count(monkeypatch):
+    from aibrix.batch.client import channel as channel_module
+    from aibrix.batch.client.sources import DiscoveryEndpointSource
+
+    # Fail fast if a request waits for a pool connection.
+    monkeypatch.setattr(channel_module, "_POOL_TIMEOUT_SECONDS", 1.0)
+    in_flight = 150  # More than the 100 connections sized for one endpoint.
+    async with _HoldingHTTPServers(
+        count=3, target=in_flight, hold_seconds=3.0
+    ) as servers:
+        now = 0.0
+        discovery = _SequenceDiscovery(
+            [
+                _DiscoverySnapshot(1, [_DiscoveredEndpoint(servers.urls[0])]),
+                _DiscoverySnapshot(
+                    2, [_DiscoveredEndpoint(url) for url in servers.urls]
+                ),
+            ]
+        )
+        source = DiscoveryEndpointSource(
+            discovery,
+            "model",
+            refresh_interval_seconds=20.0,
+            clock=lambda: now,
+        )
+        try:
+            assert len(await source.channels()) == 1
+            now = 21.0
+            channels = await source.channels()
+            assert len(channels) == 3
+
+            results = await asyncio.wait_for(
+                asyncio.gather(
+                    *(
+                        channels[i % len(channels)].send(
+                            InferenceRequest("/v1/x", {"i": i})
+                        )
+                        for i in range(in_flight)
+                    ),
+                    return_exceptions=True,
+                ),
+                timeout=10,
+            )
+        finally:
+            await source.aclose()
+
+    errors = [result for result in results if isinstance(result, BaseException)]
+    assert errors == []
+    assert servers.max_open_requests == in_flight
+
+
 @pytest.mark.asyncio
 async def test_discovery_source_refreshes_but_keeps_failed_channel():
     from aibrix.batch.client.sources import DiscoveryEndpointSource
@@ -1853,7 +1966,8 @@ async def test_discovery_source_shares_one_http_client_across_channels(monkeypat
             "http://two",
         ]
         assert len(shared_clients) == 1
-        assert shared_clients[0].max_connections == 200
+        # Dispatch concurrency bounds in-flight requests; the pool is uncapped.
+        assert shared_clients[0].max_connections is None
         assert shared_clients[0].limit_per_host == 100
         assert {channel.client for channel in created} == {shared_clients[0]}
         first_channels = await source.channels()
