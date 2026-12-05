@@ -18,6 +18,7 @@ import copy
 import inspect
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -793,6 +794,104 @@ async def test_runtime_base_session_retries_wait_ready_batch_job_not_found(
     ]
 
 
+_SESSION_ATTEMPT_FAILED = "Batch runtime session attempt failed"
+
+
+def _session_attempt_failure_logs(fake_logger: MagicMock) -> list[dict]:
+    return [
+        c.kwargs
+        for c in fake_logger.warning.call_args_list
+        if c.args == (_SESSION_ATTEMPT_FAILED,)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_session_attempt_failure_logged_before_successful_retry(monkeypatch):
+    sleeps: list[float] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(runtime_base_mod.asyncio, "sleep", _fake_sleep)
+    fake_logger = MagicMock()
+    monkeypatch.setattr(runtime_base_mod, "logger", fake_logger)
+
+    attempt = 0
+
+    async def _provision(job, job_id):
+        nonlocal attempt
+        del job, job_id
+        attempt += 1
+        return f"handle-{attempt}"
+
+    async def _wait_ready(handle):
+        if handle == "handle-1":
+            raise TimeoutError("runtime not ready after 1800s " + "x" * 400)
+
+    runtime = _R(provision=_provision, wait_ready=_wait_ready)
+    async with runtime.session(
+        job=_make_test_job(),
+        job_id="j",
+        progress_manager=_FakeProgressManager(),
+        worker_id_generator=_fake_worker_id_generator,
+    ) as endpoint:
+        assert endpoint.model_name == "m"
+
+    logs = _session_attempt_failure_logs(fake_logger)
+    assert len(logs) == 1
+    fields = logs[0]
+    assert fields == {
+        "job_id": "j",
+        "attempt": 1,
+        "max_attempts": runtime.session_retry_attempts + 1,
+        "phase": "wait_ready",
+        "runtime_type": "base",
+        "error_type": "TimeoutError",
+        "error": fields["error"],
+        "will_retry": True,
+        "should_teardown": True,
+        "retry_delay_s": 2.0,
+    }
+    assert fields["error"].startswith("runtime not ready after 1800s")
+    assert len(fields["error"]) == 300
+    assert sleeps == [2.0]
+
+
+@pytest.mark.asyncio
+async def test_session_attempt_failure_logged_when_retries_exhausted(monkeypatch):
+    async def _fake_sleep(delay: float) -> None:
+        del delay
+
+    monkeypatch.setattr(runtime_base_mod.asyncio, "sleep", _fake_sleep)
+    fake_logger = MagicMock()
+    monkeypatch.setattr(runtime_base_mod, "logger", fake_logger)
+
+    async def _provision(job, job_id):
+        del job, job_id
+        raise RuntimeError("no capacity")
+
+    runtime = _R(provision=_provision)
+    runtime.session_retry_attempts = 1
+
+    with pytest.raises(RuntimeError, match="no capacity"):
+        async with runtime.session(
+            job=_make_test_job(),
+            job_id="j",
+            progress_manager=_FakeProgressManager(),
+            worker_id_generator=_fake_worker_id_generator,
+        ):
+            pytest.fail("session body should not run")
+
+    logs = _session_attempt_failure_logs(fake_logger)
+    assert [
+        (f["attempt"], f["max_attempts"], f["will_retry"], f["retry_delay_s"])
+        for f in logs
+    ] == [(1, 2, True, 2.0), (2, 2, False, None)]
+    assert {f["phase"] for f in logs} == {"provision"}
+    assert {f["error_type"] for f in logs} == {"RuntimeError"}
+    assert {f["should_teardown"] for f in logs} == {False}
+
+
 @pytest.mark.asyncio
 async def test_runtime_base_session_ignores_teardown_failure_during_retry(
     monkeypatch,
@@ -867,12 +966,25 @@ async def test_runtime_base_session_ignores_teardown_failure_during_retry(
     ]
     assert warnings == [
         {
+            "message": _SESSION_ATTEMPT_FAILED,
+            "job_id": "job-1",
+            "attempt": 1,
+            "max_attempts": runtime.session_retry_attempts + 1,
+            "phase": "wait_ready",
+            "runtime_type": "base",
+            "error_type": "_RetryableReadyError",
+            "error": "try again",
+            "will_retry": True,
+            "should_teardown": True,
+            "retry_delay_s": 2.0,
+        },
+        {
             "message": "Runtime teardown failed during retry recovery; continuing with retry",
             "job_id": "job-1",
             "phase": "wait_ready",
             "handle": "'handle-1'",
             "error": "teardown failed",
-        }
+        },
     ]
 
 

@@ -83,6 +83,9 @@ from aibrix.metadata.core.metrics import Emitter, T, metrics_names
 
 logger = init_logger(__name__)
 
+# Bound for the "Batch runtime session attempt failed" log line.
+_SESSION_ATTEMPT_ERROR_MAX_CHARS = 300
+
 
 def _emit_runtime_torn_down(runtime_type: str) -> None:
     Emitter.counter(
@@ -1149,9 +1152,7 @@ class RuntimeBase:
             exc.args = (*exc.args, suffix)
         return exc
 
-    async def _sleep_before_session_error_retry(
-        self, attempt: int, exc: Exception
-    ) -> None:
+    def _get_session_error_retry_delay_s(self, attempt: int, exc: Exception) -> float:
         delay = self._get_session_retry_delay_s(attempt)
         if isinstance(
             exc, (RuntimeOwnershipConflictError, RuntimeDeleteInProgressError)
@@ -1160,7 +1161,12 @@ class RuntimeBase:
                 max(delay, exc.retry_after_s),
                 self.session_retry_max_delay_s,
             )
-        await asyncio.sleep(delay)
+        return delay
+
+    async def _sleep_before_session_error_retry(
+        self, attempt: int, exc: Exception
+    ) -> None:
+        await asyncio.sleep(self._get_session_error_retry_delay_s(attempt, exc))
 
     def _should_run_session_liveness_checks(self, handle: Any) -> bool:
         return handle is not None and self.session_liveness_check_interval_s > 0
@@ -1384,6 +1390,24 @@ class RuntimeBase:
                         should_teardown = False
                     if phase == "wait_ready":
                         should_teardown = self._should_teardown_failed_wait_ready(exc)
+                    logger.warning(
+                        "Batch runtime session attempt failed",
+                        job_id=job_id,
+                        attempt=attempt + 1,
+                        max_attempts=max_attempts,
+                        phase=phase,
+                        runtime_type=runtime_type,
+                        error_type=type(exc).__name__,
+                        error=str(exc)[:_SESSION_ATTEMPT_ERROR_MAX_CHARS],
+                        will_retry=should_retry,
+                        should_teardown=should_teardown,
+                        retry_delay_s=(
+                            self._get_session_error_retry_delay_s(attempt, exc)
+                            if should_retry
+                            else None
+                        ),
+                    )  # type: ignore[call-arg]
+                    if phase == "wait_ready":
                         if (
                             not should_teardown
                             and progress_manager is not None
