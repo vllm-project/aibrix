@@ -3,12 +3,12 @@
 These examples use the same AIBrix Gateway to route transcription, speech,
 multimodal chat, and music requests by model name.
 
-| Manifest | Served model name | GPUs per Pod | Smoke case |
-| --- | --- | --- | --- |
-| [Qwen3-ASR 1.7B](qwen3-asr-1.7b.yaml) | `qwen3-asr` | 1 | `asr` |
-| [Qwen3-TTS 0.6B Base](qwen3-tts-0.6b-base.yaml) | `qwen3-tts` | 1 | `tts` |
-| [Qwen3-Omni 30B-A3B](qwen3-omni-30b-a3b.yaml) | `qwen3-omni` | 2 | `omni` |
-| [MiniMax Music 3](minimax-music3.yaml) | `minimax-music3` | 2 | `music` |
+| Manifest | Served model name | GPUs per Pod |
+| --- | --- | --- |
+| [Qwen3-ASR 1.7B](qwen3-asr-1.7b.yaml) | `qwen3-asr` | 1 |
+| [Qwen3-TTS 0.6B Base](qwen3-tts-0.6b-base.yaml) | `qwen3-tts` | 1 |
+| [Qwen3-Omni 30B-A3B](qwen3-omni-30b-a3b.yaml) | `qwen3-omni` | 2 |
+| [MiniMax Music 3](minimax-music3.yaml) | `minimax-music3` | 2 |
 
 ## Prepare the cluster
 
@@ -27,7 +27,7 @@ node disk for weights, installed packages, and compiled kernels. The examples
 use `/root/models` on each GPU node to retain those caches between runs. Use
 these manifests in a test namespace and allow up to an hour for the startup
 probe while the engine installs its dependencies, downloads weights, and
-warms up. Python 3.10 or later runs the client smoke tests.
+warms up. The smoke commands use Bash, curl, jq, base64, and FFmpeg.
 
 Qwen3-Omni uses TP=2 for its BF16 thinker and uses a separate talker process
 on the second GPU. The example caps the input context at 8192 tokens and
@@ -38,7 +38,7 @@ Qwen3-TTS uses its deterministic inference configuration for this hardware.
 ## Deploy a sample and compare both request paths
 
 Run these commands from the repository root. The table above gives the
-`manifest`, `model`, and `case` values for the other examples. On a
+`manifest` and `model` values for the other examples. On a
 two-GPU cluster, run the single-GPU workloads together and the dual-GPU
 workloads separately.
 
@@ -47,7 +47,6 @@ ns=default
 sample=samples/sglang-omni
 manifest=qwen3-omni-30b-a3b.yaml
 model=qwen3-omni
-case=omni
 results="$(mktemp -d)"
 
 kubectl -n "$ns" apply -f "$sample/$manifest"
@@ -68,30 +67,102 @@ kubectl -n envoy-gateway-system get svc
 kubectl -n envoy-gateway-system port-forward service/envoy-aibrix-system-aibrix-eg-903790dc 18888:80
 ```
 
-In the original terminal, run the same case against each URL. If your Gateway requires a bearer token,
-set `AIBRIX_API_KEY` only for the Gateway invocation.
+In the original terminal, run the section for your model against the Service
+port-forward first. Repeat it with `base=http://127.0.0.1:18888` and
+`target=gateway`. If your Gateway requires authentication, add the bearer
+token header to the Gateway request.
 
 ```bash
-python3 "$sample/smoke.py" "$case" --base-url http://127.0.0.1:18000 --output-dir "$results/direct"
-python3 "$sample/smoke.py" "$case" --base-url http://127.0.0.1:18888 --output-dir "$results/gateway"
+base=http://127.0.0.1:18000
+target=direct
 ```
 
-The ASR case checks the transcription of a fixed clip. The TTS case uses a
-fixed text and a reference recording, then writes a 24 kHz mono WAV. The
-Omni case sends a red image with a text prompt and checks the returned text,
-non-streaming WAV, and text and audio SSE chunks through the terminal
-`[DONE]` event. The music case sends short lyrics, a style description, and
-a fixed seed, then checks a nonempty 32 kHz stereo WAV. The script verifies
-the audio fixtures against SHA-256 checksums before sending requests.
+### Qwen3-ASR
+
+Download the fixed audio clip. The transcript should mention cars and a picture.
+
+```bash
+curl -fsSL --connect-timeout 10 --max-time 45 'https://raw.githubusercontent.com/sgl-project/sglang-omni/7fc1a31850efbc1138e1895b5a3bcbeecf3a8481/tests/data/query_to_cars.wav' -o "$results/cars.wav"
+curl -fsS --max-time 300 "$base/v1/audio/transcriptions" \
+  -F model=qwen3-asr -F response_format=json -F "file=@$results/cars.wav" |
+  jq -er '.text | select(test("cars.*picture"; "i"))'
+```
+
+### Qwen3-TTS
+
+Use the fixed recording and its transcript as the reference. The output should
+be a playable 24 kHz mono WAV.
+
+```bash
+curl -fsSL --connect-timeout 10 --max-time 45 'https://huggingface.co/datasets/zhaochenyang20/seed-tts-eval-mini/resolve/0df0b57b45253d5a9fa0b0e98846642f235f828e/en/prompt-wavs/common_voice_en_10119832.wav' -o "$results/reference.wav"
+reference="data:audio/wav;base64,$(base64 < "$results/reference.wav" | tr -d '\r\n')"
+jq -n --arg reference "$reference" '{
+  model: "qwen3-tts",
+  input: "This is a speech synthesis test for A I Brix.",
+  references: [{audio_path: $reference, text: "We asked over twenty different people, and they all said it was his."}],
+  response_format: "wav"
+}' | curl -fsS --max-time 300 "$base/v1/audio/speech" -H 'Content-Type: application/json' \
+  --data-binary @- -o "$results/$target-tts.wav"
+```
+
+### Qwen3-Omni
+
+Send a red PNG with a text prompt. The model should describe the color and
+return playable speech. The streaming request should deliver text and audio
+deltas and end with `data: [DONE]`.
+
+```bash
+image='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAb0lEQVR4nO3PAQkAAAyEwO9feoshgnABdLep8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3IPanc8OLDQitxAAAAAElFTkSuQmCC'
+jq -n --arg image "$image" '{
+  model: "qwen3-omni", messages: [{role: "user", content: "What color is the image?"}],
+  images: [$image], modalities: ["text", "audio"], audio: {format: "wav"}, max_tokens: 40
+}' > "$results/chat.json"
+
+curl -fsS --max-time 300 "$base/v1/chat/completions" -H 'Content-Type: application/json' \
+  --data-binary "@$results/chat.json" -o "$results/$target-chat.json"
+jq -er '.choices[0].message.content' "$results/$target-chat.json"
+jq -er '.choices[0].message.audio.data' "$results/$target-chat.json" |
+  base64 -d > "$results/$target-omni.wav"
+
+jq '.stream = true' "$results/chat.json" |
+  curl -fsSN --max-time 300 "$base/v1/chat/completions" -H 'Content-Type: application/json' --data-binary @-
+```
+
+### MiniMax Music 3
+
+Send fixed lyrics and a style description. The output should be a nonempty
+32 kHz stereo WAV.
+
+```bash
+curl -fsS --max-time 300 "$base/v1/audio/speech" -H 'Content-Type: application/json' \
+  --data '{
+    "model":"minimax-music3",
+    "input":"[Verse]\nClouds above, and stars below\nFollow where the evening goes",
+    "instructions":"Gentle folk with acoustic guitar",
+    "seed":42, "max_new_tokens":100, "response_format":"wav"
+  }' -o "$results/$target-music.wav"
+```
+
+Use `ffprobe` to inspect the audio properties and `ffmpeg` to verify complete
+decoding. Substitute the WAV path for the case you ran.
+
+```bash
+wav="$results/$target-music.wav"
+ffprobe -v error -select_streams a:0 -show_entries stream=sample_rate,channels,duration "$wav"
+ffmpeg -v error -xerror -i "$wav" -f null -
+```
 
 ### Check media-only chat on an engine that serves it
 
-When qualifying an engine version that supports `messages: []` with top-level
-media, run `omni-empty` first against the backend and then against the Gateway.
+When qualifying an engine that supports `messages: []` with top-level media,
+use the clip from the ASR example. Send the following request directly first,
+then through the Gateway. Set `stream` to `true` and repeat to verify SSE.
 
 ```bash
-python3 "$sample/smoke.py" omni-empty --base-url http://127.0.0.1:18000
-python3 "$sample/smoke.py" omni-empty --base-url http://127.0.0.1:18888
+audio="data:audio/wav;base64,$(base64 < "$results/cars.wav" | tr -d '\r\n')"
+jq -n --arg audio "$audio" '{
+  model: "qwen3-omni", messages: [], audios: [$audio], modalities: ["text"], stream: false
+}' | curl -sSN -i --max-time 300 "$base/v1/chat/completions" -H 'Content-Type: application/json' --data-binary @-
 ```
 
 AIBrix accepts an explicit empty messages array with a populated `audios`,
