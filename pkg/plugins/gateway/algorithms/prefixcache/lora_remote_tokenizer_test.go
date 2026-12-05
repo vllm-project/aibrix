@@ -35,36 +35,60 @@ import (
 	v1 "k8s.io/api/core/v1"
 )
 
-func TestKVSyncLoRAUsesBaseModelRemoteTokenizer(t *testing.T) {
-	bpeTokens := []int{1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014, 1015, 1016}
-	var tokenizeCalls atomic.Int32
-	var lastRequestedModel atomic.Value
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func newMockVLLMTokenizeServer(t *testing.T, tokens []int, healthCalls, tokenizeCalls *atomic.Int32, lastModel *atomic.Value) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Model string `json:"model"`
+			Model  string `json:"model"`
+			Prompt string `json:"prompt"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		if body.Model != "" {
-			lastRequestedModel.Store(body.Model)
+			lastModel.Store(body.Model)
 		}
-		tokenizeCalls.Add(1)
+		if body.Prompt == "" {
+			healthCalls.Add(1)
+		} else {
+			tokenizeCalls.Add(1)
+		}
 		resp, _ := json.Marshal(map[string]any{
-			"tokens": bpeTokens,
-			"count":  len(bpeTokens),
+			"tokens": tokens,
+			"count":  len(tokens),
 		})
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(resp)
 	}))
-	defer server.Close()
+}
 
-	pod1 := createTestPod("pod1", "base-model", "vllm", true)
-	pod1.Namespace = "default"
-	pod1.Status.PodIP = server.URL
-	pod2 := createTestPod("pod2", "base-model", "vllm", true)
-	pod2.Namespace = "default"
-	pod2.Status.PodIP = server.URL
-	readyPods := []*v1.Pod{&pod1, &pod2}
+func TestKVSyncLoRAUsesBaseModelRemoteTokenizer(t *testing.T) {
+	bpeTokensA := []int{1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014, 1015, 1016}
+	bpeTokensB := []int{2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009, 2010, 2011, 2012, 2013, 2014, 2015, 2016}
+
+	var healthCallsA, tokenizeCallsA atomic.Int32
+	var healthCallsB, tokenizeCallsB atomic.Int32
+	var lastModelA, lastModelB atomic.Value
+
+	serverA := newMockVLLMTokenizeServer(t, bpeTokensA, &healthCallsA, &tokenizeCallsA, &lastModelA)
+	defer serverA.Close()
+	serverB := newMockVLLMTokenizeServer(t, bpeTokensB, &healthCallsB, &tokenizeCallsB, &lastModelB)
+	defer serverB.Close()
+
+	// sql-lora is hosted on podA and code-lora is hosted on podB; both pods carry base-model labels.
+	podA := createTestPod("pod-a", "base-model", "vllm", true)
+	podA.Namespace = "default"
+	podA.Status.PodIP = serverA.URL
+	podB := createTestPod("pod-b", "base-model", "vllm", true)
+	podB.Namespace = "default"
+	podB.Status.PodIP = serverB.URL
+	allPods := []*v1.Pod{&podA, &podB}
+
+	adapterCache := adapterBaseCache{
+		Cache: cache.NewWithPodsForTest(allPods, "base-model"),
+		bases: map[string]string{
+			"sql-lora":  "base-model",
+			"code-lora": "base-model",
+		},
+	}
 
 	pool := NewTokenizerPool(TokenizerPoolConfig{
 		EnableVLLMRemote:     true,
@@ -72,16 +96,8 @@ func TestKVSyncLoRAUsesBaseModelRemoteTokenizer(t *testing.T) {
 		MaxTokenizersPerPool: 10,
 		DefaultTokenizer:     tokenizer.NewCharacterTokenizer(),
 		Timeout:              time.Second,
-	}, nil)
+	}, adapterCache)
 	defer func() { assert.NoError(t, pool.Close()) }()
-
-	adapterCache := adapterBaseCache{
-		Cache: cache.NewWithPodsForTest(readyPods, "base-model"),
-		bases: map[string]string{
-			"sql-lora":  "base-model",
-			"code-lora": "base-model",
-		},
-	}
 
 	k := &kvSyncPrefixCacheRouter{
 		cache:         adapterCache,
@@ -90,42 +106,117 @@ func TestKVSyncLoRAUsesBaseModelRemoteTokenizer(t *testing.T) {
 	}
 	t.Cleanup(k.syncIndexer.Close)
 
-	// Index a real vLLM BPE block for sql-lora on pod1.
-	blockBytes := tokenizer.IntToByteArray(bpeTokens)
+	// Index BPE blocks for sql-lora on pod-a and code-lora on pod-b.
 	require.NoError(t, k.syncIndexer.ProcessBlockStored(syncindexer.BlockStored{
 		BlockHashes: []int64{7777},
-		Tokens:      [][]byte{blockBytes},
+		Tokens:      [][]byte{tokenizer.IntToByteArray(bpeTokensA)},
 		ModelName:   "base-model",
 		LoraID:      -1,
 		LoraName:    "sql-lora",
-		SourcePod:   "default/pod1",
+		SourcePod:   "default/pod-a",
+	}))
+	require.NoError(t, k.syncIndexer.ProcessBlockStored(syncindexer.BlockStored{
+		BlockHashes: []int64{8888},
+		Tokens:      [][]byte{tokenizer.IntToByteArray(bpeTokensB)},
+		ModelName:   "base-model",
+		LoraID:      -1,
+		LoraName:    "code-lora",
+		SourcePod:   "default/pod-b",
 	}))
 
-	ctx := types.NewRoutingContext(context.Background(), RouterPrefixCache, "sql-lora", "select top 5 orders", "req-1", "")
-	scores, _, err := k.ScoreAll(ctx, &utils.PodArray{Pods: readyPods})
-	require.NoError(t, err)
+	// Alternate requests across disjoint adapter pods: neither adapter should evict the other's tokenizer.
+	for i := 0; i < 4; i++ {
+		sqlCtx := types.NewRoutingContext(context.Background(), RouterPrefixCache, "sql-lora", "select top 5 orders", "req-sql", "")
+		scoresA, _, err := k.ScoreAll(sqlCtx, &utils.PodArray{Pods: []*v1.Pod{&podA}})
+		require.NoError(t, err)
+		assert.Equal(t, 100.0, scoresA[0], "pod-a holds the BPE block for sql-lora and must get a 100% prefix-cache match")
 
-	assert.Greater(t, tokenizeCalls.Load(), int32(0), "LoRA request must call remote vLLM /tokenize instead of falling back to character tokenizer")
-	assert.Equal(t, "base-model", lastRequestedModel.Load(), "remote tokenizer must resolve LoRA adapter to its base model")
-	assert.Equal(t, 100.0, scores[0], "pod1 holds the BPE block for sql-lora and must get a 100% prefix-cache match")
-	assert.Equal(t, 0.0, scores[1], "pod2 does not hold the block")
+		codeCtx := types.NewRoutingContext(context.Background(), RouterPrefixCache, "code-lora", "write a go function", "req-code", "")
+		scoresB, _, err := k.ScoreAll(codeCtx, &utils.PodArray{Pods: []*v1.Pod{&podB}})
+		require.NoError(t, err)
+		assert.Equal(t, 100.0, scoresB[0], "pod-b holds the BPE block for code-lora and must get a 100% prefix-cache match")
+	}
 
-	// A second LoRA adapter on the same base model must reuse the single cached base-model tokenizer entry.
-	ctx2 := types.NewRoutingContext(context.Background(), RouterPrefixCache, "code-lora", "write a go function", "req-2", "")
-	tok2 := k.getTokenizerForRequest(ctx2, &utils.PodArray{Pods: readyPods})
-	require.NotNil(t, tok2)
+	assert.Equal(t, "base-model", lastModelA.Load(), "remote tokenizer must send base model name in /tokenize")
+	assert.Equal(t, "base-model", lastModelB.Load(), "remote tokenizer must send base model name in /tokenize")
+	assert.Equal(t, int32(1), healthCallsA.Load(), "alternating requests must not recreate sql-lora tokenizer or re-probe pod-a")
+	assert.Equal(t, int32(1), healthCallsB.Load(), "alternating requests must not recreate code-lora tokenizer or re-probe pod-b")
+
 	pool.mu.RLock()
 	poolSize := len(pool.tokenizers)
-	_, hasBase := pool.tokenizers["base-model"]
+	entryA := pool.tokenizers["sql-lora"]
+	entryB := pool.tokenizers["code-lora"]
 	pool.mu.RUnlock()
-	assert.Equal(t, 1, poolSize, "multiple LoRA adapters on the same base model should share one TokenizerPool entry")
-	assert.True(t, hasBase)
+	assert.Equal(t, 2, poolSize, "pod-discovered LoRA adapters must be keyed per adapter to avoid thrashing across disjoint pods")
+	require.NotNil(t, entryA)
+	require.NotNil(t, entryB)
+	assert.Equal(t, serverA.URL, entryA.endpoint)
+	assert.Equal(t, serverB.URL, entryB.endpoint)
 
-	// Non-KV-sync prefixCacheRouter with remote TokenizerPool must also resolve LoRA to base model.
+	// Non-KV-sync prefixCacheRouter must reuse the same adapter-keyed remote tokenizer without re-probing.
 	p := &prefixCacheRouter{
 		cache:         adapterCache,
 		tokenizerPool: pool,
 	}
-	tokFromPrefixRouter := p.getTokenizerForRequest(ctx, &utils.PodArray{Pods: readyPods})
-	assert.Equal(t, tok2, tokFromPrefixRouter, "prefixCacheRouter must also reuse the base-model remote tokenizer for LoRA adapters")
+	sqlCtx := types.NewRoutingContext(context.Background(), RouterPrefixCache, "sql-lora", "select top 5 orders", "req-sql-prefix", "")
+	tokFromPrefixRouter := p.getTokenizerForRequest(sqlCtx, &utils.PodArray{Pods: []*v1.Pod{&podA}})
+	assert.Equal(t, entryA.tokenizer, tokFromPrefixRouter)
+	assert.Equal(t, int32(1), healthCallsA.Load())
+}
+
+func TestLoRASharesTokenizerWithFixedOrServiceEndpoint(t *testing.T) {
+	bpeTokens := []int{1001, 1002, 1003, 1004}
+	var healthCalls, tokenizeCalls atomic.Int32
+	var lastModel atomic.Value
+
+	server := newMockVLLMTokenizeServer(t, bpeTokens, &healthCalls, &tokenizeCalls, &lastModel)
+	defer server.Close()
+
+	adapterCache := adapterBaseCache{
+		Cache: cache.NewWithPodsForTest(nil, "base-model"),
+		bases: map[string]string{
+			"sql-lora":  "base-model",
+			"code-lora": "base-model",
+		},
+	}
+
+	t.Run("FixedEndpoint", func(t *testing.T) {
+		healthCalls.Store(0)
+		pool := NewTokenizerPool(TokenizerPoolConfig{
+			EnableVLLMRemote:     true,
+			FixedEndpoint:        server.URL,
+			MaxTokenizersPerPool: 10,
+			DefaultTokenizer:     tokenizer.NewCharacterTokenizer(),
+			Timeout:              time.Second,
+		}, adapterCache)
+		defer func() { assert.NoError(t, pool.Close()) }()
+
+		tok1 := pool.GetTokenizer("sql-lora", nil)
+		tok2 := pool.GetTokenizer("code-lora", nil)
+		assert.Same(t, tok1, tok2, "LoRA adapters sharing FixedEndpoint should share one base-model pool entry")
+		assert.Equal(t, int32(1), healthCalls.Load())
+		pool.mu.RLock()
+		_, hasBase := pool.tokenizers["base-model"]
+		poolSize := len(pool.tokenizers)
+		pool.mu.RUnlock()
+		assert.Equal(t, 1, poolSize)
+		assert.True(t, hasBase)
+	})
+
+	t.Run("BaseModelServiceMap", func(t *testing.T) {
+		healthCalls.Store(0)
+		pool := NewTokenizerPool(TokenizerPoolConfig{
+			EnableVLLMRemote:     true,
+			ModelServiceMap:      map[string]string{"base-model": server.URL},
+			MaxTokenizersPerPool: 10,
+			DefaultTokenizer:     tokenizer.NewCharacterTokenizer(),
+			Timeout:              time.Second,
+		}, adapterCache)
+		defer func() { assert.NoError(t, pool.Close()) }()
+
+		tok1 := pool.GetTokenizer("sql-lora", nil)
+		tok2 := pool.GetTokenizer("code-lora", nil)
+		assert.Same(t, tok1, tok2, "LoRA adapters sharing a base-model ModelServiceMap entry should share one pool entry")
+		assert.Equal(t, int32(1), healthCalls.Load())
+	})
 }
