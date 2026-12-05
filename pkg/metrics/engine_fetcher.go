@@ -117,6 +117,7 @@ func (ef *EngineMetricsFetcher) FetchTypedMetric(ctx context.Context, endpoint, 
 	if !exists {
 		return nil, fmt.Errorf("metric %s not supported for engine type %s", metricName, engineType)
 	}
+	omniName := omniRequestMetricName(metricName, engineType, metricDef)
 
 	url := fmt.Sprintf("http://%s/%s", endpoint, metricsPathForEngine(engineType))
 
@@ -141,7 +142,8 @@ func (ef *EngineMetricsFetcher) FetchTypedMetric(ctx context.Context, endpoint, 
 		}
 
 		// Parse the specific metric we need
-		metricValue, err := ef.parseMetricFromFamily(allMetrics, rawMetricName, engineType, metricDef)
+		resolvedName := resolveRawMetricName(allMetrics, rawMetricName, omniName)
+		metricValue, err := ef.parseMetricFromFamily(allMetrics, resolvedName, engineType, metricDef)
 		if err != nil {
 			klog.V(4).InfoS("Failed to parse metric from engine endpoint",
 				"attempt", attempt+1, "identifier", identifier, "metric", metricName, "error", err)
@@ -233,7 +235,9 @@ func (ef *EngineMetricsFetcher) fetchTypedMetrics(ctx context.Context, endpoint,
 		// Get all available metrics for this engine type
 		metricsToProcess = ef.getAvailableMetricsForEngine(result.EngineType)
 	}
-	families := rawFamiliesToParse(metricsToProcess, result.EngineType)
+	// A bound ModelClaim scrape selects between vLLM and SGLang for its own endpoint.
+	preferOmni := servedModel == ""
+	families := rawFamiliesToParse(metricsToProcess, result.EngineType, preferOmni)
 	if servedModel != "" {
 		// Engines on one warm Pod may be different types. Parse both supported
 		// sets of families from this request and select the engine per endpoint.
@@ -245,7 +249,7 @@ func (ef *EngineMetricsFetcher) fetchTypedMetrics(ctx context.Context, endpoint,
 		if len(otherMetrics) == 0 {
 			otherMetrics = ef.getAvailableMetricsForEngine(otherEngine)
 		}
-		maps.Copy(families, rawFamiliesToParse(otherMetrics, otherEngine))
+		maps.Copy(families, rawFamiliesToParse(otherMetrics, otherEngine, false))
 	}
 
 	// Fetch raw metrics with retry logic
@@ -304,6 +308,10 @@ func (ef *EngineMetricsFetcher) fetchTypedMetrics(ctx context.Context, endpoint,
 		if !exists {
 			klog.V(5).InfoS("Metric not supported for engine type", "metric", metricName, "engine", result.EngineType)
 			continue
+		}
+		if preferOmni {
+			omniName := omniRequestMetricName(metricName, result.EngineType, metricDef)
+			rawMetricName = resolveRawMetricName(allMetrics, rawMetricName, omniName)
 		}
 
 		// Store in appropriate scope
@@ -384,9 +392,25 @@ func sleepWithContext(ctx context.Context, delay time.Duration) error {
 	}
 }
 
+// Unlabeled Omni pods default to vLLM in GetEngineType. Prefer the pipeline
+// request gauges when the scrape has samples for them.
+func omniRequestMetricName(metricName, engineType string, metric Metric) string {
+	if engineType == EngineNameVLLM && (metricName == NumRequestsRunning || metricName == NumRequestsWaiting) {
+		return metric.EngineMetricsNameMapping[EngineNameVLLMOmni]
+	}
+	return ""
+}
+
+func resolveRawMetricName(families map[string]*dto.MetricFamily, defaultName, preferredName string) string {
+	if preferredName != "" && len(families[preferredName].GetMetric()) > 0 {
+		return preferredName
+	}
+	return defaultName
+}
+
 // rawFamiliesToParse returns the engine's raw metric families that FetchAllTypedMetrics
 // reads for metricNames, so a scrape parses only those.
-func rawFamiliesToParse(metricNames []string, engineType string) map[string]struct{} {
+func rawFamiliesToParse(metricNames []string, engineType string, preferOmni bool) map[string]struct{} {
 	families := map[string]struct{}{
 		// mergeSGLangDPSeries weights sglang:token_usage by this family.
 		"sglang:max_total_num_tokens": {},
@@ -398,6 +422,11 @@ func rawFamiliesToParse(metricNames []string, engineType string) map[string]stru
 		}
 		if rawMetricName, exists := metricDef.EngineMetricsNameMapping[engineType]; exists {
 			families[rawMetricName] = struct{}{}
+		}
+		if preferOmni {
+			if omniName := omniRequestMetricName(metricName, engineType, metricDef); omniName != "" {
+				families[omniName] = struct{}{}
+			}
 		}
 	}
 	return families
@@ -582,8 +611,8 @@ func filterPriorityMetricInstances(instances []*dto.Metric, rawMetricName string
 // multi-model pod no longer share a single instance. Instances that repeat a model_name (differing
 // only by a non-model label) are folded together by aggregateModelMetric.
 func (ef *EngineMetricsFetcher) parseModelMetricsFromFamily(allMetrics map[string]*dto.MetricFamily, rawMetricName string, metric Metric, servedModel string) (map[string]MetricValue, error) {
-	metricFamily, exists := allMetrics[rawMetricName]
-	if !exists {
+	metricFamily := allMetrics[rawMetricName]
+	if metricFamily == nil {
 		return nil, fmt.Errorf("raw metric %s not found", rawMetricName)
 	}
 

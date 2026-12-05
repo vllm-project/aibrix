@@ -224,6 +224,56 @@ vllm:time_to_first_token_seconds_count{model_name="m"} 2
 	}
 }
 
+func TestRestMetricsFetcher_FetchPodMetrics_VLLMOmni(t *testing.T) {
+	const omni = "# TYPE vllm_omni:num_requests_waiting gauge\nvllm_omni:num_requests_waiting{model_name=\"wan21-vace-13b\"} 4\n"
+	const vllm = "# TYPE vllm:num_requests_waiting gauge\nvllm:num_requests_waiting{model_name=\"wan21-vace-13b\"} 0\n"
+	tests := []struct {
+		name, engine, payload string
+		want                  float64
+		wantError             bool
+	}{
+		{name: "unlabeled pure diffusion", payload: omni, want: 4},
+		{name: "unlabeled mixed pipeline prefers Omni", payload: vllm + omni, want: 4},
+		{name: "explicit Omni mixed pipeline", engine: "vllm-omni", payload: vllm + omni, want: 4},
+		{name: "absent queue gauge", payload: "process_start_time_seconds 42\n", wantError: true},
+	}
+	fetcher := NewRestMetricsFetcherWithConfig(metrics.EngineMetricsFetcherConfig{Timeout: time.Second})
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/metrics" {
+					http.NotFound(w, r)
+					return
+				}
+				_, _ = w.Write([]byte(tc.payload))
+			}))
+			defer server.Close()
+			ip, port := parseURL(server.URL)
+			pod := corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "omni-pod"},
+				Status:     corev1.PodStatus{PodIP: ip},
+			}
+			if tc.engine != "" {
+				pod.Labels = map[string]string{constants.ModelLabelEngine: tc.engine}
+			}
+			source := autoscalingv1alpha1.MetricSource{
+				MetricSourceType: autoscalingv1alpha1.POD,
+				ProtocolType:     autoscalingv1alpha1.HTTP,
+				Port:             port,
+				Path:             "metrics",
+				TargetMetric:     metrics.NumRequestsWaiting,
+			}
+			got, err := fetcher.FetchPodMetrics(context.Background(), pod, source)
+			if tc.wantError {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
 func TestRestMetricsFetcher_FetchPodMetricsIPv6(t *testing.T) {
 	listener, err := net.Listen("tcp", "[::1]:0")
 	if err != nil {

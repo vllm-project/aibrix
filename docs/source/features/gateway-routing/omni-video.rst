@@ -311,6 +311,8 @@ Sample Files
 
 .. seealso::
 
+   :ref:`omni-async-video-autoscaling`
+       Configure PodAutoscaler with the engine's async video load metrics.
    :doc:`gateway-plugins`
        Gateway routing, the ``user`` header used for job ownership, and message-size limits.
    :doc:`../../production/gateway`
