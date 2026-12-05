@@ -78,6 +78,24 @@ make test-race-condition
 go test ./pkg/controller/...
 ```
 
+> Ginkgo-based suites (for example `pkg/plugins/gateway/algorithms` and
+> `pkg/plugins/gateway/queue`) build their spec tree once per process. A second
+> in-process run rejects the first `BeforeEach` with `You may only call
+> BeforeEach from within a Describe, Context or When`, so `go test -count=N`
+> with `N > 1` is not supported for them. Repeat them with a fresh process per
+> iteration instead:
+>
+> ```bash
+> for i in 1 2 3; do
+>   go test -count=1 ./pkg/plugins/gateway/algorithms ./pkg/plugins/gateway/queue || break
+> done
+> ```
+>
+> The Ginkgo CLI that `make ginkgo` installs is v2, while these packages use
+> Ginkgo v1. It cannot drive them: `./bin/ginkgo --repeat=2 ./pkg/plugins/gateway/queue`
+> fails with `flag provided but not defined: -ginkgo.timeout`, because the v2
+> CLI passes v2 flags to the v1 test binary.
+
 ### Real Envoy contracts
 
 The default Go test run skips real-Envoy checks. To execute them without allowing
