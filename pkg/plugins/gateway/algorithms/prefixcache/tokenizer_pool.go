@@ -53,6 +53,7 @@ type TokenizerPoolConfig struct {
 type tokenizerEntry struct {
 	tokenizer    tokenizer.Tokenizer
 	endpoint     string
+	targetModel  string // model name sent to /tokenize; entry is replaced if base-model resolution changes
 	podIP        string // set when the endpoint is a pod rather than a ModelServiceMap entry
 	lastUsed     time.Time
 	lastHealthy  time.Time
@@ -62,8 +63,13 @@ type tokenizerEntry struct {
 // usable reports whether the entry can serve a request routed among pods. A
 // tokenizer found through pod discovery is pinned to that pod and has to move
 // once the pod leaves the ready set, as it does in every rollout or scale-down.
-func (e *tokenizerEntry) usable(pods []*v1.Pod) bool {
+// An entry also becomes unusable if the resolved /tokenize model changes (e.g.
+// after a ModelAdapter's base-model mapping syncs into the cache).
+func (e *tokenizerEntry) usable(pods []*v1.Pod, targetModel string) bool {
 	if !e.healthStatus {
+		return false
+	}
+	if e.targetModel != "" && e.targetModel != targetModel {
 		return false
 	}
 	if e.podIP == "" {
@@ -317,7 +323,7 @@ func (p *TokenizerPool) GetTokenizer(model string, pods []*v1.Pod) tokenizer.Tok
 	// to improve concurrency performance while maintaining thread safety
 	p.mu.Lock()
 	entry, exists := p.tokenizers[poolKey]
-	if exists && entry.usable(pods) {
+	if exists && entry.usable(pods, targetModel) {
 		// Update lastUsed while still holding the lock
 		entry.lastUsed = time.Now()
 		tok := entry.tokenizer
@@ -344,7 +350,7 @@ func (p *TokenizerPool) createOrUpdateTokenizer(poolKey, targetModel string, pod
 		p.mu.Lock()
 
 		// Double-check after acquiring write lock
-		if entry, exists := p.tokenizers[poolKey]; exists && entry.usable(pods) {
+		if entry, exists := p.tokenizers[poolKey]; exists && entry.usable(pods, targetModel) {
 			entry.lastUsed = time.Now()
 			p.mu.Unlock()
 			return entry.tokenizer
@@ -357,8 +363,9 @@ func (p *TokenizerPool) createOrUpdateTokenizer(poolKey, targetModel string, pod
 			return p.config.DefaultTokenizer
 		}
 
-		// Find endpoint for model
-		endpoint, podIP := p.findVLLMEndpointForModel(poolKey, pods)
+		// Find endpoint for model using the already-resolved (poolKey, targetModel)
+		// snapshot so pod matching and /tokenize always see the same model name.
+		endpoint, podIP := p.findVLLMEndpoint(poolKey, targetModel, pods)
 		if endpoint == "" {
 			p.mu.Unlock()
 			klog.V(4).Infof("No vLLM endpoint found for model %s, using default tokenizer", poolKey)
@@ -395,7 +402,7 @@ func (p *TokenizerPool) createOrUpdateTokenizer(poolKey, targetModel string, pod
 			return p.config.DefaultTokenizer
 		}
 		delete(p.retryAt, endpoint)
-		tok, outcome := p.addTokenizerLocked(poolKey, endpoint, podIP, tok, pods)
+		tok, outcome := p.addTokenizerLocked(poolKey, targetModel, endpoint, podIP, tok, pods)
 		p.mu.Unlock()
 		switch outcome {
 		case tokenizerAdded:
@@ -462,10 +469,10 @@ const (
 
 // addTokenizerLocked puts a newly created tokenizer in the pool and returns
 // the tokenizer the caller should use. The caller must hold the pool lock.
-func (p *TokenizerPool) addTokenizerLocked(model, endpoint, podIP string, tok tokenizer.Tokenizer, pods []*v1.Pod) (tokenizer.Tokenizer, addTokenizerOutcome) {
+func (p *TokenizerPool) addTokenizerLocked(model, targetModel, endpoint, podIP string, tok tokenizer.Tokenizer, pods []*v1.Pod) (tokenizer.Tokenizer, addTokenizerOutcome) {
 	// Double-check: another goroutine might have created it while we were checking health
 	entry, exists := p.tokenizers[model]
-	if exists && entry.usable(pods) {
+	if exists && entry.usable(pods, targetModel) {
 		// Another goroutine beat us to it, use theirs and discard ours
 		entry.lastUsed = time.Now()
 		// Close the tokenizer we just created since we won't use it
@@ -494,6 +501,7 @@ func (p *TokenizerPool) addTokenizerLocked(model, endpoint, podIP string, tok to
 	p.tokenizers[model] = &tokenizerEntry{
 		tokenizer:    tok,
 		endpoint:     endpoint,
+		targetModel:  targetModel,
 		podIP:        podIP,
 		lastUsed:     now,
 		lastHealthy:  now,
@@ -517,8 +525,11 @@ func (p *TokenizerPool) createRetryBackoff() time.Duration {
 
 // findVLLMEndpointForModel finds the vLLM endpoint for a specific model
 func (p *TokenizerPool) findVLLMEndpointForModel(model string, pods []*v1.Pod) (endpoint, podIP string) {
-	_, targetModel := p.resolveTokenizerKey(model)
+	poolKey, targetModel := p.resolveTokenizerKey(model)
+	return p.findVLLMEndpoint(poolKey, targetModel, pods)
+}
 
+func (p *TokenizerPool) findVLLMEndpoint(poolKey, targetModel string, pods []*v1.Pod) (endpoint, podIP string) {
 	// Priority order for endpoint discovery:
 	// 1. Fixed endpoint (AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT), e.g. a
 	// Service that load-balances tokenize calls across replicas.
@@ -527,10 +538,10 @@ func (p *TokenizerPool) findVLLMEndpointForModel(model string, pods []*v1.Pod) (
 	}
 
 	// 2. Service endpoint (if configured)
-	if service, exists := p.config.ModelServiceMap[model]; exists {
+	if service, exists := p.config.ModelServiceMap[poolKey]; exists {
 		return service, ""
 	}
-	if targetModel != model {
+	if targetModel != poolKey {
 		if service, exists := p.config.ModelServiceMap[targetModel]; exists {
 			return service, ""
 		}

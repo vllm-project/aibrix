@@ -220,3 +220,42 @@ func TestLoRASharesTokenizerWithFixedOrServiceEndpoint(t *testing.T) {
 		assert.Equal(t, int32(1), healthCalls.Load())
 	})
 }
+
+func TestLoRAReplacesTokenizerWhenBaseModelMappingAppears(t *testing.T) {
+	bpeTokens := []int{1001, 1002, 1003, 1004}
+	var healthCalls, tokenizeCalls atomic.Int32
+	var lastModel atomic.Value
+
+	server := newMockVLLMTokenizeServer(t, bpeTokens, &healthCalls, &tokenizeCalls, &lastModel)
+	defer server.Close()
+
+	bases := map[string]string{}
+	adapterCache := adapterBaseCache{
+		Cache: cache.NewWithPodsForTest(nil, "base-model"),
+		bases: bases,
+	}
+
+	pool := NewTokenizerPool(TokenizerPoolConfig{
+		EnableVLLMRemote:     true,
+		ModelServiceMap:      map[string]string{"sql-lora": server.URL},
+		MaxTokenizersPerPool: 10,
+		DefaultTokenizer:     tokenizer.NewCharacterTokenizer(),
+		Timeout:              time.Second,
+	}, adapterCache)
+	defer func() { assert.NoError(t, pool.Close()) }()
+
+	// First request before ModelAdapter base-model mapping syncs: client is created with model="sql-lora".
+	tok1 := pool.GetTokenizer("sql-lora", nil)
+	_, err := tok1.TokenizeInputText("select 1")
+	require.NoError(t, err)
+	assert.Equal(t, "sql-lora", lastModel.Load())
+
+	// Once ModelAdapter syncs sql-lora -> base-model, pool must replace the stale client instead of reusing it.
+	bases["sql-lora"] = "base-model"
+	tok2 := pool.GetTokenizer("sql-lora", nil)
+	assert.NotSame(t, tok1, tok2, "cached tokenizer with stale /tokenize model must be replaced when base-model mapping updates")
+	_, err = tok2.TokenizeInputText("select 1")
+	require.NoError(t, err)
+	assert.Equal(t, "base-model", lastModel.Load())
+	assert.Equal(t, int32(2), healthCalls.Load())
+}
