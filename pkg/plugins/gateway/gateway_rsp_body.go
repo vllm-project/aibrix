@@ -338,10 +338,37 @@ func parseSSEUsage(jsonBytes []byte, previous TokenUsage) (usage TokenUsage, ok 
 	return usage, true, final
 }
 
+func newEmptyResponseBodyResponse() *extProcPb.ProcessingResponse {
+	return &extProcPb.ProcessingResponse{
+		Response: &extProcPb.ProcessingResponse_ResponseBody{
+			ResponseBody: &extProcPb.BodyResponse{
+				Response: &extProcPb.CommonResponse{},
+			},
+		},
+	}
+}
+
+func reuseOrNewEmptyResponseBody(slot **extProcPb.ProcessingResponse) *extProcPb.ProcessingResponse {
+	if slot == nil {
+		return newEmptyResponseBodyResponse()
+	}
+	if *slot == nil {
+		*slot = newEmptyResponseBodyResponse()
+	}
+	return *slot
+}
+
 // HandleResponseBody parses and accounts for a response body but deliberately
 // does not finalize cache bookkeeping or release routerCtx. Process owns that
 // lifecycle and keeps the context valid until its final deferred cleanup.
 func (s *Server) HandleResponseBody(ctx context.Context, routerCtx *types.RoutingContext, requestID string, req *extProcPb.ProcessingRequest, user utils.User, rpm int64, model string, stream bool, hasCompleted bool) (*extProcPb.ProcessingResponse, bool, TokenUsage) {
+	return s.handleResponseBody(ctx, routerCtx, requestID, req, user, rpm, model, stream, hasCompleted, nil)
+}
+
+// handleResponseBody implements HandleResponseBody, lazily initializing and
+// reusing *passThroughSlot (when passThroughSlot is non-nil) for unchanged
+// pass-through chunks that emit no headers or body edits.
+func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.RoutingContext, requestID string, req *extProcPb.ProcessingRequest, user utils.User, rpm int64, model string, stream bool, hasCompleted bool, passThroughSlot **extProcPb.ProcessingResponse) (*extProcPb.ProcessingResponse, bool, TokenUsage) {
 	if routerCtx == nil {
 		return util.GenerateErrorResponse(
 			envoyTypePb.StatusCode_InternalServerError,
@@ -382,7 +409,7 @@ func (s *Server) HandleResponseBody(ctx context.Context, routerCtx *types.Routin
 		}
 	} else {
 		if isLanguageRequest(routerCtx.ReqPath) {
-			processingRes, complete, usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens = processLanguageResponse(requestID, b)
+			processingRes, complete, usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens = processLanguageResponseWithPassThrough(requestID, b, passThroughSlot)
 			if processingRes != nil {
 				return processingRes, complete, usage
 			}
@@ -437,6 +464,10 @@ func (s *Server) HandleResponseBody(ctx context.Context, routerCtx *types.Routin
 		klog.InfoS("request_end", fields...)
 	} else if b.ResponseBody.EndOfStream {
 		complete = true
+	}
+
+	if len(headers) == 0 {
+		return reuseOrNewEmptyResponseBody(passThroughSlot), complete, usage
 	}
 
 	return &extProcPb.ProcessingResponse{
@@ -497,25 +528,23 @@ func isLanguageRequest(requestPath string) bool {
 // marker and finalizes the request with zero usage (it therefore goes uncharged -- see the
 // gateway_response_buffer_overflow_total counter emitted when the cap is first crossed).
 // nolint:nakedret
-func passThroughOversizeResponse(requestID string, b *extProcPb.ProcessingRequest_ResponseBody) (processingRes *extProcPb.ProcessingResponse, complete bool, promptTokens, completionTokens, totalTokens int64) {
+func passThroughOversizeResponse(requestID string, b *extProcPb.ProcessingRequest_ResponseBody, passThroughSlot **extProcPb.ProcessingResponse) (processingRes *extProcPb.ProcessingResponse, complete bool, promptTokens, completionTokens, totalTokens int64) {
 	if b.ResponseBody.EndOfStream {
 		requestBuffers.Delete(requestID)
 		complete = true
 		return
 	}
-	processingRes = &extProcPb.ProcessingResponse{
-		Response: &extProcPb.ProcessingResponse_ResponseBody{
-			ResponseBody: &extProcPb.BodyResponse{
-				Response: &extProcPb.CommonResponse{},
-			},
-		},
-	}
+	processingRes = reuseOrNewEmptyResponseBody(passThroughSlot)
 	return
 }
 
 // processLanguageResponse processes output response for /chatcompletions, /completions, /responses and /embedding endpoints.
-// nolint:nakedret
 func processLanguageResponse(requestID string, b *extProcPb.ProcessingRequest_ResponseBody) (processingRes *extProcPb.ProcessingResponse, complete bool, promptTokens, completionTokens, totalTokens int64) {
+	return processLanguageResponseWithPassThrough(requestID, b, nil)
+}
+
+// nolint:nakedret
+func processLanguageResponseWithPassThrough(requestID string, b *extProcPb.ProcessingRequest_ResponseBody, passThroughSlot **extProcPb.ProcessingResponse) (processingRes *extProcPb.ProcessingResponse, complete bool, promptTokens, completionTokens, totalTokens int64) {
 	var res *OpenAIResponse
 	// Retrieve or create the per-request buffer, keyed by request ID. Load first so a fresh
 	// &bytes.Buffer{} is not allocated and immediately discarded on every chunk after the first:
@@ -532,7 +561,7 @@ func processLanguageResponse(requestID string, b *extProcPb.ProcessingRequest_Re
 	// If this response already exceeded the cap on an earlier chunk, it is in pass-through
 	// mode: do not buffer or parse it again, just forward the rest and finalize with zero usage.
 	if buffer == requestBufferOverflow {
-		return passThroughOversizeResponse(requestID, b)
+		return passThroughOversizeResponse(requestID, b, passThroughSlot)
 	}
 
 	// Bound the per-request buffer *before* appending, so an over-cap chunk is never copied or
@@ -554,7 +583,7 @@ func processLanguageResponse(requestID string, b *extProcPb.ProcessingRequest_Re
 		// tolerates a nil one, but pass an empty context to match the convention used elsewhere (e.g.
 		// gateway.go's GatewayRequestTotal emit) and stay safe against future label additions.
 		metrics.EmitMetricToPrometheus(&types.RoutingContext{}, nil, metrics.GatewayResponseBufferOverflowTotal, &metrics.SimpleMetricValue{Value: 1.0}, nil)
-		return passThroughOversizeResponse(requestID, b)
+		return passThroughOversizeResponse(requestID, b, passThroughSlot)
 	}
 
 	// Append data to per-request buffer
@@ -562,13 +591,7 @@ func processLanguageResponse(requestID string, b *extProcPb.ProcessingRequest_Re
 
 	if !b.ResponseBody.EndOfStream {
 		// Partial data received, wait for more chunks, we just return a common response here.
-		processingRes = &extProcPb.ProcessingResponse{
-			Response: &extProcPb.ProcessingResponse_ResponseBody{
-				ResponseBody: &extProcPb.BodyResponse{
-					Response: &extProcPb.CommonResponse{},
-				},
-			},
-		}
+		processingRes = reuseOrNewEmptyResponseBody(passThroughSlot)
 		return
 	}
 

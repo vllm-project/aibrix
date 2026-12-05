@@ -206,6 +206,11 @@ type processState struct {
 	// every pass of the loop from decodeWatchdogDeadline. Nil until a stream
 	// arms one, which only an SGLang PD request ever does.
 	watchdog *time.Timer
+	// emptyRespBodyResp is this stream's reusable pass-through ProcessingResponse
+	// for ResponseBody chunks that require no header or body mutations. Kept per
+	// stream (never shared across streams) and initialized lazily on first
+	// pass-through chunk.
+	emptyRespBodyResp *extProcPb.ProcessingResponse
 }
 
 var podName = os.Getenv("POD_NAME")
@@ -844,7 +849,7 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 			resp = s.handleErrorResponseBody(st, req.GetResponseBody())
 		} else {
 			var usage TokenUsage
-			resp, st.completed, usage = s.HandleResponseBody(st.ctx, st.routerCtx, st.requestID, req, st.user, st.rpm, st.model, st.stream, st.completed)
+			resp, st.completed, usage = s.handleResponseBody(st.ctx, st.routerCtx, st.requestID, req, st.user, st.rpm, st.model, st.stream, st.completed, &st.emptyRespBodyResp)
 			if st.completed {
 				s.finishRequestTrace(st, usage)
 			}
