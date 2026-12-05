@@ -72,10 +72,10 @@ returns its job ID. Leave engine statistics enabled by omitting
 including job creation and polling.
 
 Use ``num_requests_running`` and ``num_requests_waiting`` as the PodAutoscaler
-metric names. A Pod that defaults to ``vllm`` uses each matching ``vllm:*`` family
-when it has samples, including samples with value zero. A family with no
-samples falls back to the corresponding ``vllm_omni:*`` family. For a mixed
-AR and diffusion pipeline, set ``model.aibrix.ai/engine: vllm-omni`` in
+metric names. A Pod using the ``vllm`` engine type prefers the corresponding
+``vllm_omni:*`` family for each metric when it has samples, including samples
+with value zero. If an Omni family has no samples, AIBrix reads the matching
+``vllm:*`` family. Set ``model.aibrix.ai/engine: vllm-omni`` in
 ``spec.template.metadata.labels`` to select the pipeline-wide Omni gauges
 explicitly. Point the PodAutoscaler at the engine container's port. An
 ``aibrix-runtime`` sidecar uses its own engine configuration.

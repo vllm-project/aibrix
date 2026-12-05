@@ -233,7 +233,7 @@ func TestRestMetricsFetcher_FetchPodMetrics_VLLMOmni(t *testing.T) {
 		wantError             bool
 	}{
 		{name: "unlabeled pure diffusion", payload: omni, want: 4},
-		{name: "unlabeled mixed pipeline", payload: vllm + omni, want: 0},
+		{name: "unlabeled mixed pipeline prefers Omni", payload: vllm + omni, want: 4},
 		{name: "explicit Omni mixed pipeline", engine: "vllm-omni", payload: vllm + omni, want: 4},
 		{name: "absent queue gauge", payload: "process_start_time_seconds 42\n", wantError: true},
 	}

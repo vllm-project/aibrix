@@ -45,16 +45,20 @@ vllm:num_requests_running{model_name="/models/Wan"} 0
 	const vllmWaiting = `# TYPE vllm:num_requests_waiting gauge
 vllm:num_requests_waiting{model_name="/models/Wan"} 2
 `
+	const omniWaitingZero = `# TYPE vllm_omni:num_requests_waiting gauge
+vllm_omni:num_requests_waiting{model_name="/models/Wan"} 0
+`
 	tests := []struct {
 		name, engine, payload string
 		want                  map[string]float64
 	}{
 		{"explicit Omni", "vllm-omni", omniRequestGauges, map[string]float64{NumRequestsRunning: 1, NumRequestsWaiting: 4}},
-		{"default vLLM falls back", EngineNameVLLM, omniRequestGauges, map[string]float64{NumRequestsRunning: 1, NumRequestsWaiting: 4}},
-		{"default vLLM prefers present zero", EngineNameVLLM, vllmRunning + vllmWaiting + omniRequestGauges, map[string]float64{NumRequestsRunning: 0, NumRequestsWaiting: 2}},
+		{"default vLLM reads Omni-only scrape", EngineNameVLLM, omniRequestGauges, map[string]float64{NumRequestsRunning: 1, NumRequestsWaiting: 4}},
+		{"default vLLM prefers Omni when both families are present", EngineNameVLLM, vllmRunning + vllmWaiting + omniRequestGauges, map[string]float64{NumRequestsRunning: 1, NumRequestsWaiting: 4}},
 		{"explicit Omni prefers pipeline metrics", "vllm-omni", vllmRunning + vllmWaiting + omniRequestGauges, map[string]float64{NumRequestsRunning: 1, NumRequestsWaiting: 4}},
-		{"default vLLM resolves each family separately", EngineNameVLLM, vllmRunning + omniRequestGauges, map[string]float64{NumRequestsRunning: 0, NumRequestsWaiting: 4}},
-		{"header alone does not supply a sample", EngineNameVLLM, "# TYPE vllm:num_requests_running gauge\n" + omniRequestGauges, map[string]float64{NumRequestsRunning: 1, NumRequestsWaiting: 4}},
+		{"default vLLM resolves each family separately and keeps an Omni zero", EngineNameVLLM, vllmRunning + vllmWaiting + omniWaitingZero, map[string]float64{NumRequestsRunning: 0, NumRequestsWaiting: 0}},
+		{"Omni header alone falls back to vLLM", EngineNameVLLM, vllmRunning + vllmWaiting + "# TYPE vllm_omni:num_requests_waiting gauge\n", map[string]float64{NumRequestsRunning: 0, NumRequestsWaiting: 2}},
+		{"vLLM-only scrape keeps vLLM samples", EngineNameVLLM, vllmRunning + vllmWaiting, map[string]float64{NumRequestsRunning: 0, NumRequestsWaiting: 2}},
 		{"both request families missing", EngineNameVLLM, "process_start_time_seconds 42\n", nil},
 		{"explicit Omni does not read vLLM", "vllm-omni", vllmRunning + vllmWaiting, nil},
 		{"SGLang does not read Omni", EngineNameSGLang, omniRequestGauges, nil},
@@ -93,7 +97,7 @@ vllm:num_requests_waiting{model_name="/models/Wan"} 2
 	}
 }
 
-func TestEngineMetricsFetcher_VLLMOmniBulkKeepsFallbackFamilies(t *testing.T) {
+func TestEngineMetricsFetcher_VLLMOmniBulkKeepsOmniFamilies(t *testing.T) {
 	payload := omniRequestGauges + "# TYPE unrelated gauge\nunrelated not-a-number\n"
 	server := setupMockServer(payload, http.StatusOK, 0)
 	defer server.Close()
@@ -109,7 +113,7 @@ func TestEngineMetricsFetcher_VLLMOmniBulkKeepsFallbackFamilies(t *testing.T) {
 	}
 }
 
-func TestEngineMetricsFetcher_VLLMOmniFallbackDoesNotApplyToModelClaim(t *testing.T) {
+func TestEngineMetricsFetcher_VLLMOmniPreferenceDoesNotApplyToModelClaim(t *testing.T) {
 	server := setupMockServer(omniRequestGauges, http.StatusOK, 0)
 	defer server.Close()
 	endpoint := strings.TrimPrefix(server.URL, "http://")
