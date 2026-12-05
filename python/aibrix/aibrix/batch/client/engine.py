@@ -57,6 +57,9 @@ logger = init_logger(__name__)
 _CAPACITY_WATCH_RETRY_SECONDS = 1.0
 _NO_ENDPOINT_MIN_RETRY_DELAY_SECONDS = 1.0
 _NO_ENDPOINT_LOG_INTERVAL = 120
+# Bounds for the final "failed on all endpoints" log line.
+_FAILURE_LOG_MAX_CAUSES = 6
+_FAILURE_CAUSE_MAX_CHARS = 200
 
 # Called once per request with (request, response, error). Exactly one of
 # response / error is non-None. May be sync or async.
@@ -595,6 +598,8 @@ class DispatchEngine:
         causes: list[str] = []
         last_error: Optional[InferenceError] = None
         attempted_channel = False
+        attempted_channels: list[str] = []
+        started = asyncio.get_running_loop().time()
         endpoint_attempt = 0
         send_attempt = 0
         while True:
@@ -647,6 +652,7 @@ class DispatchEngine:
             if channel is None:
                 break
             attempted_channel = True
+            attempted_channels.append(channel.id)
             try:
                 return await channel.send(request)
             except InferenceError as ex:
@@ -679,6 +685,23 @@ class DispatchEngine:
                     send_attempt += 1
                     continue
                 break
+        # Repeated ids in attempted_channels show a failed endpoint being picked
+        # again before discovery removed it.
+        logger.warning(
+            "Inference request failed on all endpoints",
+            job_id=self._job_id,
+            ref=request.ref,
+            send_attempts=len(attempted_channels),
+            endpoint_attempts=endpoint_attempt,
+            attempted_channels=attempted_channels,
+            distinct_channels=len(set(attempted_channels)),
+            active_channels=len(channels),
+            causes=[
+                cause[:_FAILURE_CAUSE_MAX_CHARS]
+                for cause in causes[-_FAILURE_LOG_MAX_CAUSES:]
+            ],
+            elapsed_s=round(asyncio.get_running_loop().time() - started, 3),
+        )  # type: ignore[call-arg]
         raise InferenceError(
             InferenceErrorCode.ALL_ENDPOINTS_FAILED,
             "all endpoints failed",

@@ -18,6 +18,7 @@ import pkgutil
 from dataclasses import dataclass
 from http import HTTPStatus
 from time import monotonic, time
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -2001,3 +2002,82 @@ def test_client_layer_has_zero_batch_dependency():
         if leaks:
             offenders.append((mod.name, leaks))
     assert offenders == [], f"client layer leaked aibrix.batch import: {offenders}"
+
+
+def _all_endpoints_failed_logs(fake_logger):
+    return [
+        call.kwargs
+        for call in fake_logger.warning.call_args_list
+        if call.args == ("Inference request failed on all endpoints",)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_all_endpoints_failed_log_shows_same_channel_reused(monkeypatch):
+    fake_logger = MagicMock()
+    monkeypatch.setattr("aibrix.batch.client.engine.logger", fake_logger)
+    bad = _ErrorChannel(
+        "evicted",
+        InferenceError(InferenceErrorCode.TRANSPORT_ERROR, "x" * 300, retryable=True),
+    )
+    engine = DispatchEngine(_FakeSource([bad]), max_retries=2, job_id="job-1")
+
+    with pytest.raises(InferenceError) as raised:
+        await engine.send_one(InferenceRequest("/v1/x", {}, ref="r1"))
+
+    assert raised.value.code == InferenceErrorCode.ALL_ENDPOINTS_FAILED
+    logs = _all_endpoints_failed_logs(fake_logger)
+    assert len(logs) == 1
+    fields = logs[0]
+    assert fields["job_id"] == "job-1"
+    assert fields["ref"] == "r1"
+    assert fields["send_attempts"] == 3
+    assert fields["endpoint_attempts"] == 0
+    assert fields["attempted_channels"] == ["evicted", "evicted", "evicted"]
+    assert fields["distinct_channels"] == 1
+    assert fields["active_channels"] == 1
+    assert len(fields["causes"]) == 3
+    assert all(len(cause) == 200 for cause in fields["causes"])
+    assert fields["elapsed_s"] >= 0
+
+
+@pytest.mark.asyncio
+async def test_all_endpoints_failed_log_shows_rotation_across_channels(monkeypatch):
+    fake_logger = MagicMock()
+    monkeypatch.setattr("aibrix.batch.client.engine.logger", fake_logger)
+    channels = [_FakeChannel(cid, fail_times=99) for cid in ("a", "b", "c")]
+    engine = DispatchEngine(_FakeSource(channels), max_retries=6, job_id="job-2")
+
+    with pytest.raises(InferenceError) as raised:
+        await engine.send_one(InferenceRequest("/v1/x", {}, ref="r2"))
+
+    assert raised.value.code == InferenceErrorCode.ALL_ENDPOINTS_FAILED
+    logs = _all_endpoints_failed_logs(fake_logger)
+    assert len(logs) == 1
+    fields = logs[0]
+    assert fields["send_attempts"] == 7
+    assert fields["attempted_channels"] == ["a", "b", "c", "a", "b", "c", "a"]
+    assert fields["distinct_channels"] == 3
+    assert fields["active_channels"] == 3
+    # Only the last six causes are kept.
+    assert fields["causes"] == [
+        "[transport_error] b boom",
+        "[transport_error] c boom",
+        "[transport_error] a boom",
+        "[transport_error] b boom",
+        "[transport_error] c boom",
+        "[transport_error] a boom",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_successful_failover_does_not_log_all_endpoints_failed(monkeypatch):
+    fake_logger = MagicMock()
+    monkeypatch.setattr("aibrix.batch.client.engine.logger", fake_logger)
+    bad, good = _FakeChannel("bad", fail_times=1), _FakeChannel("good")
+    engine = DispatchEngine(_FakeSource([bad, good]), max_retries=2)
+
+    result = await engine.send_one(InferenceRequest("/v1/x", {}, ref="r3"))
+
+    assert result["by"] == "good"
+    assert _all_endpoints_failed_logs(fake_logger) == []
