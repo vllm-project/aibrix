@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"fmt"
 	"math"
 	"strings"
 	"time"
@@ -1248,11 +1249,13 @@ var _ = ginkgo.Describe("ModelClaim controller test", func() {
 		fixture.Runtime().SetDefaultState("active", true)
 		pod := fixture.CreateWarmPod(ns.Name, "warm-delete", "pool-a")
 		claim := fixture.CreateClaim(ns.Name, "claim-delete", "pool-a", nil, nil)
+		var instanceID string
 
 		gomega.Eventually(func(g gomega.Gomega) {
 			latest := fixture.GetClaim(g, claim)
 			g.Expect(latest.Status.Phase).To(gomega.Equal(modelapi.ModelClaimActive))
 			g.Expect(latest.Status.Instances).To(gomega.HaveLen(1))
+			instanceID = fmt.Sprintf("engine-%d", latest.Status.Instances[0].Port)
 			g.Expect(latest.Finalizers).To(gomega.ContainElement(modelclaimcontroller.ModelClaimFinalizer))
 			fixture.ExpectRoute(
 				g, ns.Name, pod.Name, claim.Name,
@@ -1267,8 +1270,9 @@ var _ = ginkgo.Describe("ModelClaim controller test", func() {
 			err := k8sClient.Get(ctx, client.ObjectKeyFromObject(claim), &modelapi.ModelClaim{})
 			g.Expect(apierrors.IsNotFound(err)).To(gomega.BeTrue(), "expected claim deletion to finish, got %v", err)
 			g.Expect(fixture.Runtime().DeactivateRequests()).To(gomega.ContainElement(modelclaimcontroller.DeactivateRequest{
-				ModelName: claim.Name,
-				Mode:      modelclaimcontroller.DeactivateStop,
+				ModelName:  claim.Name,
+				Mode:       modelclaimcontroller.DeactivateStop,
+				InstanceID: instanceID,
 			}))
 			latestPod := &corev1.Pod{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), latestPod)).To(gomega.Succeed())
@@ -1372,14 +1376,17 @@ var _ = ginkgo.Describe("ModelClaim controller test", func() {
 		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(claim), latest)).To(gomega.Succeed())
 		gomega.Expect(latest.DeletionTimestamp.IsZero()).To(gomega.BeFalse())
 		gomega.Expect(latest.Finalizers).To(gomega.ContainElement(modelclaimcontroller.ModelClaimFinalizer))
+		gomega.Expect(latest.Status.Instances).To(gomega.HaveLen(1))
+		instanceID := fmt.Sprintf("engine-%d", latest.Status.Instances[0].Port)
 		gomega.Expect(fixture.Runtime().DeactivateRequests()).To(gomega.BeEmpty())
 
 		fixture.Runtime().SetClaimRequests(string(claim.UID), 0, 0)
 		gomega.Eventually(func(g gomega.Gomega) {
 			g.Expect(fixture.Runtime().DeactivateRequests()).To(gomega.ContainElement(
 				modelclaimcontroller.DeactivateRequest{
-					ModelName: claim.Name,
-					Mode:      modelclaimcontroller.DeactivateStop,
+					ModelName:  claim.Name,
+					Mode:       modelclaimcontroller.DeactivateStop,
+					InstanceID: instanceID,
 				},
 			))
 			err := k8sClient.Get(ctx, client.ObjectKeyFromObject(claim), &modelapi.ModelClaim{})

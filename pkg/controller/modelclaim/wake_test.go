@@ -152,7 +152,7 @@ func TestReconcileMovesAnEngineTheRuntimeCouldNotWake(t *testing.T) {
 	sleeper.Annotations = map[string]string{constants.ModelClaimWakeAnnotationPrefix + pm.Name: "2026-10-01T08:00:00Z"}
 	sleeperSnapshot.Models = []RuntimeSnapshotModel{{
 		ModelName: servedModelName(pm), Port: 9001, Phase: runtimePhaseSleeping, Alive: true,
-		KVUsedBytes: 100, KVCapacityBytes: 100,
+		KVUsedBytes: 100, KVCapacityBytes: 100, InstanceID: "sleeping-engine",
 		ClaimRef: &ModelClaimRef{Namespace: pm.Namespace, Name: pm.Name, UID: string(pm.UID)},
 	}}
 	roomy, roomySnapshot := sizedWarmPod("warm-2", testPeerIP, 1000)
@@ -177,6 +177,164 @@ func TestReconcileMovesAnEngineTheRuntimeCouldNotWake(t *testing.T) {
 	assert.Contains(t, events, "Moving")
 	assert.Contains(t, events, "because it could not be woken there")
 	assert.NotContains(t, events, "WakeFailed")
+}
+
+func TestReconcileKeepsSourceUntilPendingStopIsRecorded(t *testing.T) {
+	for _, scenario := range []string{"Pod patch conflict", "older runtime", "source snapshot failed"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			claim := claimWithCost(300, 100)
+			claim.UID = "claim-uid"
+			claim.Status.Instances = []modelv1alpha1.ModelClaimInstance{{
+				Pod: "warm-1", Port: 9001, Phase: modelv1alpha1.ModelClaimFailed,
+				Reason: instanceReasonWakeFailed, KVLimitBytes: 100,
+			}}
+			source, snapshot := sizedWarmPod("warm-1", "10.0.0.1", 1000)
+			target, targetSnapshot := sizedWarmPod("warm-2", testPeerIP, 1000)
+			snapshot.Models = []RuntimeSnapshotModel{{
+				ModelName: servedModelName(claim), Port: 9001, Phase: runtimePhaseSleeping, Alive: true,
+				InstanceID: "old-engine", KVCapacityBytes: 100,
+				ClaimRef: &ModelClaimRef{Namespace: claim.Namespace, Name: claim.Name, UID: string(claim.UID)},
+			}}
+			r, runtime := newReconciler(t, claim, source, target)
+			runtime.snapshots = map[string]*RuntimeSnapshot{
+				source.Status.PodIP: snapshot, target.Status.PodIP: targetSnapshot,
+			}
+			switch scenario {
+			case "Pod patch conflict":
+				r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						if _, ok := obj.GetAnnotations()[pendingStopPrefix+string(claim.UID)]; ok {
+							return apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, obj.GetName(), fmt.Errorf("Pod updated"))
+						}
+						return c.Patch(ctx, obj, patch, opts...)
+					},
+				})
+			case "older runtime":
+				snapshot.Models[0].InstanceID = ""
+			case "source snapshot failed":
+				runtime.snapshotErrOn = map[string]error{source.Status.PodIP: fmt.Errorf("source unavailable")}
+			}
+
+			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(claim)})
+			require.NoError(t, err)
+			got := getModel(t, r, claim.Name)
+			require.Len(t, got.Status.Instances, 1)
+			assert.Equal(t, source.Name, got.Status.Instances[0].Pod)
+			assert.NotContains(t, podNamed(t, r, source.Name).Annotations, pendingStopPrefix+string(claim.UID))
+			assert.Empty(t, runtime.activateCalls)
+			assert.Empty(t, runtime.deactivateCalls)
+		})
+	}
+}
+
+func TestReconcileRetriesSourceCleanupAfterMovingAClaim(t *testing.T) {
+	pm := claimWithCost(300, 100)
+	pm.UID = types.UID("claim-uid")
+	pm.Status.Phase = modelv1alpha1.ModelClaimSleeping
+	// Asleep, the engine is held to its floor, as a division leaves it.
+	pm.Status.Instances = []modelv1alpha1.ModelClaimInstance{{
+		Pod: "warm-1", Port: 9001, Phase: modelv1alpha1.ModelClaimSleeping, KVLimitBytes: 100,
+	}}
+	sleeper, sleeperSnapshot := sizedWarmPod("warm-1", "10.0.0.1", 1000)
+	sleeper.Annotations = map[string]string{constants.ModelClaimWakeAnnotationPrefix + pm.Name: "2026-10-01T08:00:00Z"}
+	sleeperSnapshot.Models = []RuntimeSnapshotModel{{
+		ModelName: servedModelName(pm), Port: 9001, Phase: runtimePhaseSleeping, Alive: true,
+		KVUsedBytes: 100, KVCapacityBytes: 100, InstanceID: "sleeping-engine",
+		ClaimRef: &ModelClaimRef{Namespace: pm.Namespace, Name: pm.Name, UID: string(pm.UID)},
+	}}
+	roomy, roomySnapshot := sizedWarmPod("warm-2", testPeerIP, 1000)
+	sleeper.UID = "source-uid"
+	roomy.UID = "target-uid"
+	r, runtime := newReconciler(t, pm, sleeper, roomy)
+	runtime.snapshots = map[string]*RuntimeSnapshot{
+		sleeper.Status.PodIP: sleeperSnapshot,
+		roomy.Status.PodIP:   roomySnapshot,
+	}
+	runtime.failWake = true
+	now := time.Date(2026, time.October, 1, 8, 0, 5, 0, time.UTC)
+	r.Now = func() time.Time { return now }
+	r.Backoff = newPlacementBackoff(r.Now)
+	runtime.deactivateErrOn = map[string]error{
+		sleeper.Status.PodIP: &runtimeRefusal{"source stop failed"},
+	}
+
+	reconcileOnce(t, r, pm.Name)
+
+	relocated := getModel(t, r, pm.Name)
+	require.Len(t, relocated.Status.Instances, 1)
+	require.Equal(t, roomy.Name, relocated.Status.Instances[0].Pod)
+	key := pendingStopPrefix + string(pm.UID)
+	require.Equal(t, "sleeping-engine", podNamed(t, r, sleeper.Name).Annotations[key])
+	require.Equal(t, []string{sleeper.Status.PodIP}, runtime.deactivatedOn)
+	require.Equal(t, "sleeping-engine", runtime.deactivateCalls[0].InstanceID)
+	roomySnapshot.Models = []RuntimeSnapshotModel{{
+		ModelName: servedModelName(pm), Port: runtime.portSeq + 9000,
+		Phase: "active", Alive: true, Ready: true, KVUsedBytes: 100,
+		KVCapacityBytes: relocated.Status.Instances[0].KVLimitBytes,
+		ClaimRef:        sleeperSnapshot.Models[0].ClaimRef,
+	}}
+
+	now = now.Add(time.Second)
+	reconcileOnce(t, r, pm.Name)
+	require.Equal(t, modelv1alpha1.ModelClaimActive, getModel(t, r, pm.Name).Status.Phase)
+	require.Equal(t, []string{sleeper.Status.PodIP, sleeper.Status.PodIP}, runtime.deactivatedOn)
+	require.Equal(t, modelv1alpha1.ModelClaimActive, getModel(t, r, pm.Name).Status.Phase)
+
+	delete(runtime.deactivateErrOn, sleeper.Status.PodIP)
+	restarted, _ := newReconciler(t)
+	restarted.Client, restarted.Runtime, restarted.Now = r.Client, runtime, r.Now
+	restarted.Backoff = newPlacementBackoff(r.Now)
+	r = restarted
+	now = now.Add(time.Minute)
+	reconcileOnce(t, r, pm.Name)
+	require.Equal(t, []string{sleeper.Status.PodIP, sleeper.Status.PodIP, sleeper.Status.PodIP}, runtime.deactivatedOn)
+
+	// A successful asynchronous stop still holds the card until the old engine exits.
+	sleeperSnapshot.Models[0].Phase = runtimePhaseStopping
+	waiting := claimWithCost(300, 100)
+	waiting.Name = "waiting"
+	waiting.Spec.PodSelector.MatchLabels["cleanup-test-source"] = "true"
+	source := podNamed(t, r, sleeper.Name)
+	source.Labels["cleanup-test-source"] = "true"
+	require.NoError(t, r.Update(context.Background(), source))
+	require.NoError(t, r.Create(context.Background(), waiting))
+	reconcileOnce(t, r, waiting.Name)
+	reconcileOnce(t, r, waiting.Name)
+	require.Empty(t, getModel(t, r, waiting.Name).Status.Instances)
+
+	sleeperSnapshot.Models = nil
+	now = now.Add(5 * time.Minute)
+	reconcileOnce(t, r, pm.Name)
+	reconcileOnce(t, r, waiting.Name)
+	assert.NotContains(t, podNamed(t, r, sleeper.Name).Annotations, key)
+	placed := getModel(t, r, waiting.Name)
+	require.Len(t, placed.Status.Instances, 1)
+	assert.Equal(t, sleeper.Name, placed.Status.Instances[0].Pod)
+}
+
+func TestRelocationCleanupPreservesAnnotationsForRecreatedClaim(t *testing.T) {
+	claim := claimWithCost(300, 100)
+	claim.UID = "new-claim-uid"
+	oldModel, newModel := servedModelName(claim), "new-model"
+	claim.Spec.ModelName = &newModel
+	pod, snapshot := sizedWarmPod("warm-source", "10.0.0.1", 1000)
+	pod.UID = "source-uid"
+	claim.Status.Instances = []modelv1alpha1.ModelClaimInstance{{Pod: pod.Name, Port: 9002, Phase: modelv1alpha1.ModelClaimActive}}
+	snapshot.Models = []RuntimeSnapshotModel{{
+		ModelName: oldModel, Port: 9001, Phase: runtimePhaseSleeping, Alive: true, InstanceID: "old-engine",
+		ClaimRef: &ModelClaimRef{Namespace: claim.Namespace, Name: claim.Name, UID: "old-claim-uid"},
+	}}
+	pod.Annotations = map[string]string{
+		pendingStopPrefix + "old-claim-uid":                   "old-engine",
+		constants.ModelClaimPodAnnotationPrefix + claim.Name:  `{"model":"new-model","port":9002,"state":"active"}`,
+		constants.ModelClaimWakeAnnotationPrefix + claim.Name: "2026-10-01T08:00:00Z",
+	}
+	r, runtime := newReconciler(t, claim, pod)
+	runtime.snapshots = map[string]*RuntimeSnapshot{pod.Status.PodIP: snapshot}
+	require.NoError(t, r.retrySourceStops(context.Background(), claim))
+	assert.Empty(t, runtime.deactivateCalls)
+	assert.Equal(t, pod.Annotations, podNamed(t, r, pod.Name).Annotations)
 }
 
 func TestReconcileSaysWakingOnlyForTheCallThatWokeTheEngine(t *testing.T) {
@@ -239,7 +397,7 @@ func overcommittedSleeper(t *testing.T, others ...client.Object) (*ModelClaimRec
 	pod, snapshot := sizedWarmPod("warm-1", "10.0.0.1", 1000)
 	pod.Annotations = map[string]string{constants.ModelClaimWakeAnnotationPrefix + pm.Name: "2026-10-01T08:00:00Z"}
 	snapshot.Models = []RuntimeSnapshotModel{{
-		ModelName: servedModelName(pm), Port: 9001, Phase: runtimePhaseSleeping, Alive: true,
+		ModelName: servedModelName(pm), Port: 9001, InstanceID: "sleeping-engine", Phase: runtimePhaseSleeping, Alive: true,
 		KVUsedBytes: 100, KVCapacityBytes: 200,
 		ClaimRef: &ModelClaimRef{Namespace: pm.Namespace, Name: pm.Name, UID: string(pm.UID)},
 	}}
@@ -438,7 +596,7 @@ func aMoveThatDoesNotLand(t *testing.T, crowded bool) (*ModelClaimReconciler, *f
 	home.Annotations = map[string]string{constants.ModelClaimWakeAnnotationPrefix + pm.Name: "2026-10-01T08:00:00Z"}
 	homeSnapshot.Models = []RuntimeSnapshotModel{{
 		ModelName: servedModelName(pm), Port: 9001, Phase: runtimePhaseSleeping, Alive: true,
-		KVUsedBytes: 100, KVCapacityBytes: 100,
+		KVUsedBytes: 100, KVCapacityBytes: 100, InstanceID: "sleeping-engine",
 		ClaimRef: &ModelClaimRef{Namespace: pm.Namespace, Name: pm.Name, UID: string(pm.UID)},
 	}}
 	away, awaySnapshot := sizedWarmPod("warm-2", testPeerIP, 1000)
