@@ -14,6 +14,7 @@
 
 """Unit tests for BatchStorageAdapter.finalize_job_output_data metastore-based behavior"""
 
+import asyncio
 import json
 import logging
 import time
@@ -230,6 +231,126 @@ async def test_read_job_next_input_data_keeps_locking_behavior(mock_storage):
     assert mock_lock.await_count == 2
     assert mock_lock.await_args_list[0].kwargs["expiration_seconds"] == 45
     assert mock_lock.await_args_list[1].kwargs["expiration_seconds"] == 45
+
+
+class _FakeRequestLocks:
+    """Lock state keyed by request index, behind adapter lock keys."""
+
+    def __init__(self, adapter, job, *, done=(), held=(), errors=(), delay_s=0.0):
+        self._index_by_key = {
+            adapter._get_request_meta_output_key(job, i): i for i in range(128)
+        }
+        self.done = set(done)
+        self.held = set(held) | self.done
+        self.errors = set(errors)
+        self.delay_s = delay_s
+        self.lock_calls: list[int] = []
+        self.done_calls: list[int] = []
+        self.in_flight = 0
+        self.max_in_flight = 0
+
+    async def lock_request(self, key, expiration_seconds):
+        del expiration_seconds
+        index = self._index_by_key[key]
+        self.lock_calls.append(index)
+        self.in_flight += 1
+        self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        try:
+            if self.delay_s:
+                await asyncio.sleep(self.delay_s)
+            if index in self.errors:
+                raise RuntimeError("lock backend down")
+            if index in self.held:
+                return False
+            self.held.add(index)
+            return True
+        finally:
+            self.in_flight -= 1
+
+    async def is_request_done(self, key):
+        index = self._index_by_key[key]
+        self.done_calls.append(index)
+        return index in self.done
+
+
+async def _read_with_fake_locks(adapter, job, locks, start_index, prefetch):
+    with (
+        patch.object(adapter_module.envs, "BATCH_INPUT_LOCK_PREFETCH", prefetch),
+        patch(
+            "aibrix.batch.storage.adapter.is_request_locking_supported",
+            return_value=True,
+        ),
+        patch("aibrix.batch.storage.adapter.lock_request", locks.lock_request),
+        patch("aibrix.batch.storage.adapter.is_request_done", locks.is_request_done),
+    ):
+        return [
+            item
+            async for item in adapter.read_job_next_input_data(
+                job, start_index=start_index
+            )
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefetch", [0, 1, 2, 3, 32])
+async def test_read_job_next_input_data_prefetch_keeps_per_line_semantics(
+    mock_storage, prefetch
+):
+    adapter = BatchStorageAdapter(mock_storage)
+    job = create_test_batch_job(total=7)
+    mock_storage.readline_iter.side_effect = _readline_iter_from_lines(
+        [
+            '{"custom_id":"r0"}',
+            "",
+            '{"custom_id":"r1"}',
+            '{"custom_id":"r2"}',
+            "  ",
+            '{"custom_id":"r3"}',
+            '{"custom_id":"r4"}',
+            "",
+            '{"custom_id":"r5"}',
+            '{"custom_id":"r6"}',
+        ]
+    )
+    # r1 and r5 are done, r2 is held by another worker, locking r3 errors.
+    locks = _FakeRequestLocks(adapter, job, done={1, 5}, held={2}, errors={3})
+
+    requests = await _read_with_fake_locks(
+        adapter, job, locks, start_index=1, prefetch=prefetch
+    )
+
+    assert [(r["_request_index"], r["custom_id"], r["_done"]) for r in requests] == [
+        (3, "r3", 1),
+        (4, "r4", 1),
+        (6, "r6", 2),
+    ]
+    assert sorted(locks.lock_calls) == [1, 2, 3, 4, 5, 6]
+    assert locks.done_calls == [1, 2, 5]
+    if prefetch <= 1:
+        assert locks.max_in_flight == 1
+        assert locks.lock_calls == [1, 2, 3, 4, 5, 6]
+
+
+@pytest.mark.asyncio
+async def test_read_job_next_input_data_prefetch_overlaps_lock_round_trips(
+    mock_storage,
+):
+    adapter = BatchStorageAdapter(mock_storage)
+    job = create_test_batch_job(total=64)
+    mock_storage.readline_iter.side_effect = _readline_iter_from_lines(
+        [json.dumps({"custom_id": f"r{i}"}) for i in range(64)]
+    )
+    locks = _FakeRequestLocks(adapter, job, delay_s=0.05)
+
+    started = time.monotonic()
+    requests = await _read_with_fake_locks(
+        adapter, job, locks, start_index=0, prefetch=32
+    )
+    elapsed = time.monotonic() - started
+
+    assert [r["_request_index"] for r in requests] == list(range(64))
+    assert elapsed < 1.0  # Serial locking takes 64 x 50 ms = 3.2 s.
+    assert locks.max_in_flight == 32
 
 
 @pytest.mark.asyncio

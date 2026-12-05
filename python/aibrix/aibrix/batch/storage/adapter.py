@@ -220,7 +220,6 @@ class BatchStorageAdapter:
         Returns:
             AsyncIterator of lines that were successfully locked for processing
         """
-        idx = 0
         done = 0  # Track done requests so far
         # Locking relies on TTL + set-if-not-exists, which some metastore
         # backends (e.g. the LOCAL dev/test metastore) do not support. Probe
@@ -233,63 +232,93 @@ class BatchStorageAdapter:
                 "processing all requests without dedup",
                 job_id=job.job_id,
             )  # type:ignore[call-arg]
-        # Request indices count non-blank lines, as input validation does, so
-        # read from the first line and skip the requests before start_index.
+        # Lock up to `prefetch` requests concurrently, then handle them in
+        # line order. A prefetch of 1 locks one request at a time.
+        prefetch = max(1, envs.BATCH_INPUT_LOCK_PREFETCH) if locking_supported else 1
+        async for pending in self._iter_input_requests(job, start_index, prefetch):
+            if len(pending) == 1:
+                locks = [
+                    await self._try_lock_request(job, pending[0][0], locking_supported)
+                ]
+            else:
+                locks = await asyncio.gather(
+                    *(
+                        self._try_lock_request(job, line_no, locking_supported)
+                        for line_no, _ in pending
+                    )
+                )
+            for (line_no, line), locked in zip(pending, locks):
+                if locked:
+                    request_data = JSON_PROFILER.profile(
+                        "batch.input.json_loads",
+                        json.loads,
+                        line,
+                    )
+                    request_data["_request_index"] = line_no  # Add index for tracking
+                    request_data["_done"] = done  # return done requests so far
+                    logger.debug(
+                        "Locked and will processing request in the job",
+                        job_id=job.job_id,
+                        line_no=line_no,
+                    )  # type:ignore[call-arg]
+                    yield request_data
+                elif await is_request_done(
+                    self._get_request_meta_output_key(job, line_no)
+                ):
+                    done += 1
+                else:
+                    logger.debug(
+                        "Skipping already locked request in the job",
+                        job_id=job.job_id,
+                        line_no=line_no,
+                    )  # type:ignore[call-arg]
+
+    async def _iter_input_requests(
+        self, job: BatchJob, start_index: int, batch_size: int
+    ) -> AsyncIterator[List[Tuple[int, str]]]:
+        """Yield (request index, line) pairs from start_index in batches.
+
+        Request indices count non-blank lines, as input validation does, so
+        read from the first line and skip the requests before start_index.
+        """
+        idx = 0
+        pending: List[Tuple[int, str]] = []
         async for line in self.storage.readline_iter(job.spec.input_file_id):
             line = line.strip()
             if len(line) == 0:
                 continue
-            if idx < start_index:
-                idx += 1
-                continue
-
-            # Try to lock this request before processing.
-            lock_key = self._get_request_meta_output_key(job, idx)
-            if not locking_supported:
-                # Locking is unavailable on this backend; process every request
-                # without dedup, preserving the previous behavior (minus the
-                # per-request warning, which we already logged once above).
-                locked = True
-            else:
-                try:
-                    # Try to acquire lock with configurable expiration
-                    locked = await lock_request(
-                        lock_key,
-                        expiration_seconds=self._request_lock_timeout_seconds(job),
-                    )
-                except Exception as e:
-                    logger.warning(
-                        "Error on locking request in the job, assuming locking not supported",
-                        job_id=job.job_id,
-                        line_no=idx,
-                        error=e,
-                    )  # type:ignore[call-arg]
-                    locked = True
-
-            if locked:
-                request_data = JSON_PROFILER.profile(
-                    "batch.input.json_loads",
-                    json.loads,
-                    line,
-                )
-                request_data["_request_index"] = idx  # Add index for tracking
-                request_data["_done"] = done  # return done requests so far
-                logger.debug(
-                    "Locked and will processing request in the job",
-                    job_id=job.job_id,
-                    line_no=idx,
-                )  # type:ignore[call-arg]
-                yield request_data
-            elif await is_request_done(lock_key):
-                done += 1
-            else:
-                logger.debug(
-                    "Skipping already locked request in the job",
-                    job_id=job.job_id,
-                    line_no=idx,
-                )  # type:ignore[call-arg]
-
+            if idx >= start_index:
+                pending.append((idx, line))
+                if len(pending) >= batch_size:
+                    yield pending
+                    pending = []
             idx += 1
+        if pending:
+            yield pending
+
+    async def _try_lock_request(
+        self, job: BatchJob, line_no: int, locking_supported: bool
+    ) -> bool:
+        """Try to lock one request before processing it."""
+        if not locking_supported:
+            # Locking is unavailable on this backend; process every request
+            # without dedup, preserving the previous behavior (minus the
+            # per-request warning, which we already logged once above).
+            return True
+        try:
+            # Try to acquire lock with configurable expiration
+            return await lock_request(
+                self._get_request_meta_output_key(job, line_no),
+                expiration_seconds=self._request_lock_timeout_seconds(job),
+            )
+        except Exception as e:
+            logger.warning(
+                "Error on locking request in the job, assuming locking not supported",
+                job_id=job.job_id,
+                line_no=line_no,
+                error=e,
+            )  # type:ignore[call-arg]
+            return True
 
     async def is_request_done(self, job: BatchJob, request_index: int) -> bool:
         """Check if a request is done.

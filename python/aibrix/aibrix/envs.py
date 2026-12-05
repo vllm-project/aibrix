@@ -139,6 +139,9 @@ BATCH_JOB_POOL_SIZE = int(os.getenv("AIBRIX_BATCH_JOB_POOL_SIZE", "10"))
 BATCH_ERROR_INJECTION_ENABLED = _is_true(
     os.getenv("AIBRIX_BATCH_ERROR_INJECTION_ENABLED", "0")
 )
+# Number of job input requests whose locks are acquired concurrently ahead of
+# processing. Values <= 1 lock one request at a time.
+BATCH_INPUT_LOCK_PREFETCH = int(os.getenv("AIBRIX_BATCH_INPUT_LOCK_PREFETCH", "32"))
 # Controls how many additional times a batch job runtime session retries the
 # provision/reconnect bracket after a session setup failure.
 BATCH_SESSION_RETRY_ATTEMPTS = int(
