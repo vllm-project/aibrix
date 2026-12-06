@@ -56,8 +56,10 @@ For the single-GPU run, deploy the TTS model as `qwen3-tts` and set
    kubectl port-forward "deployment/$deployment" 18000:8000
    ```
 
-   In another terminal, confirm both raw gauges show zero at idle and share
-   the expected `stage` label. Verify this before creating a policy.
+   In another terminal, confirm both raw gauges share the expected `stage`
+   label and the waiting gauge is zero at idle before creating these
+   queue-based policies. Verify the running gauge's idle behavior separately
+   before using it as a scaling target.
 
    ```sh
    curl -fsS http://localhost:18000/metrics |
