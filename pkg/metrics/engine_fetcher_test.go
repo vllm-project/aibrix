@@ -459,6 +459,118 @@ func TestEngineMetricsFetcher_ModelServingSignals(t *testing.T) {
 	}
 }
 
+func TestEngineMetricsFetcher_SGLangOmniStageRequestGauges(t *testing.T) {
+	const queue = "# TYPE sglang:num_queue_reqs gauge\n"
+	const running = "# TYPE sglang:num_running_reqs gauge\n"
+	const thinker = `{model_name="omni",stage="thinker"}`
+	const talker = `{model_name="omni",stage="talker"}`
+	tests := []struct {
+		name       string
+		metric     string
+		exposition string
+		want       float64
+		wantError  string
+	}{
+		{
+			name:       "queue for one stage",
+			metric:     NumRequestsWaiting,
+			exposition: queue + "sglang:num_queue_reqs" + thinker + " 4\n",
+			want:       4,
+		},
+		{
+			name:       "idle running count",
+			metric:     NumRequestsRunning,
+			exposition: running + "sglang:num_running_reqs" + thinker + " 0\n",
+		},
+		{
+			name:   "priority total for one stage",
+			metric: NumRequestsWaiting,
+			exposition: queue +
+				"sglang:num_queue_reqs{model_name=\"omni\",stage=\"thinker\",priority=\"high\"} 5\n" +
+				"sglang:num_queue_reqs{model_name=\"omni\",stage=\"thinker\",priority=\"\"} 7\n",
+			want: 7,
+		},
+		{
+			name:   "independent DP queues count once across TP ranks",
+			metric: NumRequestsWaiting,
+			exposition: queue +
+				"sglang:num_queue_reqs{model_name=\"omni\",stage=\"thinker\",dp_rank=\"0\",tp_rank=\"0\"} 4\n" +
+				"sglang:num_queue_reqs{model_name=\"omni\",stage=\"thinker\",dp_rank=\"0\",tp_rank=\"1\"} 4\n" +
+				"sglang:num_queue_reqs{model_name=\"omni\",stage=\"thinker\",dp_rank=\"1\",tp_rank=\"0\"} 3\n",
+			want: 7,
+		},
+		{
+			name:   "do not combine the stages of one request",
+			metric: NumRequestsWaiting,
+			exposition: queue +
+				"sglang:num_queue_reqs" + thinker + " 4\n" +
+				"sglang:num_queue_reqs" + talker + " 3\n",
+			wantError: "expected one SGLang-Omni stage and model",
+		},
+		{
+			name:       "missing stage label",
+			metric:     NumRequestsWaiting,
+			exposition: queue + "sglang:num_queue_reqs{model_name=\"omni\"} 2\n",
+			wantError:  "expected stage and model_name labels",
+		},
+		{
+			name:       "priority breakdown without total",
+			metric:     NumRequestsWaiting,
+			exposition: queue + "sglang:num_queue_reqs{model_name=\"omni\",stage=\"thinker\",priority=\"high\"} 2\n",
+			wantError:  "missing stage total",
+		},
+		{
+			name:   "multiple scheduler totals for the same stage",
+			metric: NumRequestsWaiting,
+			exposition: queue +
+				"sglang:num_queue_reqs{model_name=\"omni\",stage=\"thinker\",replica=\"0\"} 2\n" +
+				"sglang:num_queue_reqs{model_name=\"omni\",stage=\"thinker\",replica=\"1\"} 3\n",
+			wantError: "multiple stage totals",
+		},
+		{
+			name:       "unexpected counter",
+			metric:     NumRequestsWaiting,
+			exposition: "# TYPE sglang:num_queue_reqs counter\nsglang:num_queue_reqs" + thinker + " 2\n",
+			wantError:  "expected gauge",
+		},
+		{
+			name:       "queue missing",
+			metric:     NumRequestsWaiting,
+			exposition: running + "sglang:num_running_reqs" + thinker + " 0\n",
+			wantError:  "raw metric sglang:num_queue_reqs not found",
+		},
+		{
+			name:       "invalid gauge value",
+			metric:     NumRequestsWaiting,
+			exposition: queue + "sglang:num_queue_reqs" + thinker + " NaN\n",
+			wantError:  "expected finite nonnegative stage total",
+		},
+	}
+
+	fetcher := NewEngineMetricsFetcherWithConfig(EngineMetricsFetcherConfig{Timeout: time.Second})
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := setupMockServer(test.exposition, http.StatusOK, 0)
+			t.Cleanup(server.Close)
+			endpoint := strings.TrimPrefix(server.URL, "http://")
+
+			value, err := fetcher.FetchTypedMetric(context.Background(), endpoint, "sglang-omni", "test-pod", test.metric)
+			bulk, bulkErr := fetcher.FetchAllTypedMetrics(context.Background(), endpoint, "sglang-omni", "test-pod", []string{test.metric})
+			require.NoError(t, bulkErr)
+			assert.Empty(t, bulk.Errors)
+			assert.Empty(t, bulk.Metrics)
+			assert.Empty(t, bulk.ModelMetrics, "Gateway scrapes must skip native Omni stage gauges")
+			if test.wantError != "" {
+				require.ErrorContains(t, err, test.wantError)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, test.want, value.GetSimpleValue())
+			assert.Equal(t, "thinker", value.GetLabelValues()["stage"])
+		})
+	}
+}
+
 func TestEngineMetricsFetcher_ModelServingSignalsNilFamily(t *testing.T) {
 	name := ModelServingRequestsQueued
 	families := map[string]*dto.MetricFamily{name: nil}

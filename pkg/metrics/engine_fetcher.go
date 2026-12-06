@@ -112,8 +112,15 @@ func (ef *EngineMetricsFetcher) FetchTypedMetric(ctx context.Context, endpoint, 
 		return nil, fmt.Errorf("metric %s is not a raw pod metric, use FetchAllTypedMetrics for complex queries", metricName)
 	}
 
-	// Get raw metric name for this engine
-	rawMetricName, exists := metricDef.EngineMetricsNameMapping[engineType]
+	mappingEngine := engineType
+	omniStageGauge := engineType == EngineNameSGLangOmni &&
+		(metricName == NumRequestsWaiting || metricName == NumRequestsRunning)
+	if omniStageGauge {
+		// AIBrix PodAutoscaler can use one SGLang-Omni stage. The Gateway
+		// bulk scraper uses the engine mappings in the registry.
+		mappingEngine = EngineNameSGLang
+	}
+	rawMetricName, exists := metricDef.EngineMetricsNameMapping[mappingEngine]
 	if !exists {
 		return nil, fmt.Errorf("metric %s not supported for engine type %s", metricName, engineType)
 	}
@@ -121,7 +128,7 @@ func (ef *EngineMetricsFetcher) FetchTypedMetric(ctx context.Context, endpoint, 
 
 	url := fmt.Sprintf("http://%s/%s", endpoint, metricsPathForEngine(engineType))
 
-	// Fetch with retry logic
+	var lastErr error
 	for attempt := 0; attempt <= ef.config.MaxRetries; attempt++ {
 		if attempt > 0 {
 			delay := ef.calculateBackoffDelay(attempt)
@@ -136,6 +143,7 @@ func (ef *EngineMetricsFetcher) FetchTypedMetric(ctx context.Context, endpoint, 
 		// Fetch all metrics and parse the one we need
 		allMetrics, err := ef.fetchAllMetricsFromURL(ctx, url)
 		if err != nil {
+			lastErr = err
 			klog.V(4).InfoS("Failed to fetch metrics from engine endpoint",
 				"attempt", attempt+1, "identifier", identifier, "error", err)
 			continue
@@ -145,6 +153,7 @@ func (ef *EngineMetricsFetcher) FetchTypedMetric(ctx context.Context, endpoint, 
 		resolvedName := resolveRawMetricName(allMetrics, rawMetricName, omniName)
 		metricValue, err := ef.parseMetricFromFamily(allMetrics, resolvedName, engineType, metricDef)
 		if err != nil {
+			lastErr = err
 			klog.V(4).InfoS("Failed to parse metric from engine endpoint",
 				"attempt", attempt+1, "identifier", identifier, "metric", metricName, "error", err)
 			continue
@@ -155,6 +164,10 @@ func (ef *EngineMetricsFetcher) FetchTypedMetric(ctx context.Context, endpoint, 
 		return metricValue, nil
 	}
 
+	if omniStageGauge && lastErr != nil {
+		return nil, fmt.Errorf("failed to fetch typed metric %s from engine endpoint %s after %d attempts: %w",
+			metricName, identifier, ef.config.MaxRetries+1, lastErr)
+	}
 	return nil, fmt.Errorf("failed to fetch typed metric %s from engine endpoint %s after %d attempts",
 		metricName, identifier, ef.config.MaxRetries+1)
 }
@@ -455,6 +468,9 @@ func (ef *EngineMetricsFetcher) parseMetricFromFamily(allMetrics map[string]*dto
 	if len(metricFamily.Metric) == 0 {
 		return nil, fmt.Errorf("no metric instances found for %s", rawMetricName)
 	}
+	if isSGLangOmniStageRequestGauge(engineType, rawMetricName) {
+		return readSGLangOmniStageRequestGauge(metricFamily)
+	}
 	if metric.sumPodRequestGauge {
 		return sumModelServingPodGauge(metricFamily, engineType)
 	}
@@ -464,6 +480,48 @@ func (ef *EngineMetricsFetcher) parseMetricFromFamily(allMetrics map[string]*dto
 		return nil, err
 	}
 	return ef.parseMetricInstance(instance, metricFamily, metric, rawMetricName)
+}
+
+func isSGLangOmniStageRequestGauge(engineType, rawMetricName string) bool {
+	return engineType == EngineNameSGLangOmni &&
+		(rawMetricName == "sglang:num_queue_reqs" || rawMetricName == "sglang:num_running_reqs")
+}
+
+// A stage is the unit of observation. One logical request can appear in several stages.
+func readSGLangOmniStageRequestGauge(family *dto.MetricFamily) (MetricValue, error) {
+	if family.GetType() != dto.MetricType_GAUGE {
+		return nil, fmt.Errorf("expected gauge for %s, got %s", family.GetName(), family.GetType())
+	}
+
+	var total *dto.Metric
+	var stage, modelName string
+	for _, sample := range family.GetMetric() {
+		sampleStage, _ := GetLabelValueForKey(sample, "stage")
+		sampleModel, _ := GetLabelValueForKey(sample, "model_name")
+		if sampleStage == "" || sampleModel == "" {
+			return nil, fmt.Errorf("expected stage and model_name labels for %s", family.GetName())
+		}
+		if stage != "" && (stage != sampleStage || modelName != sampleModel) {
+			return nil, fmt.Errorf("expected one SGLang-Omni stage and model for %s", family.GetName())
+		}
+		stage, modelName = sampleStage, sampleModel
+		if priority, _ := GetLabelValueForKey(sample, "priority"); priority != "" {
+			continue
+		}
+		if total != nil {
+			return nil, fmt.Errorf("multiple stage totals for %s", family.GetName())
+		}
+		total = sample
+	}
+
+	if total == nil || total.GetGauge() == nil || total.GetGauge().Value == nil {
+		return nil, fmt.Errorf("missing stage total for %s", family.GetName())
+	}
+	value := total.GetGauge().GetValue()
+	if value < 0 || math.IsNaN(value) || math.IsInf(value, 0) {
+		return nil, fmt.Errorf("expected finite nonnegative stage total for %s, got %v", family.GetName(), value)
+	}
+	return GetCounterGaugeValue(total, family.GetType())
 }
 
 // sumModelServingPodGauge matches the Adapter's per-Pod aggregation for the standard request gauges.

@@ -83,6 +83,9 @@ histogram type in the registry. Use a scalar query for latency-based scaling.
 See the [upstream metric contract](https://github.com/kubernetes-sigs/model-serving-signals/blob/v0.0.0/model-server-contract.md)
 for the five signal definitions and their engine mappings.
 
+For SGLang-Omni's native stage gauges, see the
+[SGLang-Omni autoscaling example](../sglang-omni/README.md).
+
 ## Verify KPA and APA
 
 Use `engine=vllm` and `strategy=kpa` for the first run. For the second, delete
