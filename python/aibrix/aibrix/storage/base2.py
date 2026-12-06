@@ -1,8 +1,10 @@
 import ast
 import asyncio
+from collections import deque
 from io import BytesIO
 from typing import AsyncIterator, Awaitable, Callable, Union
 
+from aibrix import envs
 from aibrix.storage.base import (
     LOCAL_PART_PROVIDER_MARKER,
     LOCAL_PART_PROVIDER_MARKER_VALUE,
@@ -30,13 +32,7 @@ class BaseStorage2(BaseStorage):
         ]
         | None = None,
     ) -> AsyncIterator[tuple[dict[str, Union[str, int]], bytes]]:
-        prefetch_concurrency = max(
-            1,
-            min(
-                self.config.max_session_concurrency,
-                len(parts),
-            ),
-        )
+        prefetch_concurrency = self._staged_part_prefetch_concurrency(len(parts))
 
         async def _load_part(
             part: dict[str, Union[str, int]], staged_part_key: str
@@ -69,40 +65,55 @@ class BaseStorage2(BaseStorage):
                     f"Failed to retrieve part {part_number} for upload {upload_id}"
                 ) from exc
 
-        for chunk_start in range(0, len(parts), prefetch_concurrency):
-            chunk_parts = parts[chunk_start : chunk_start + prefetch_concurrency]
-            chunk_keys = staged_part_keys[
-                chunk_start : chunk_start + prefetch_concurrency
+        # Sliding window: keep ``prefetch_concurrency`` reads in flight and
+        # yield in part order. A fixed-size chunk would instead stall on the
+        # slowest read in every chunk before starting the next one.
+        pending: deque[
+            tuple[
+                dict[str, Union[str, int]],
+                asyncio.Task[tuple[dict[str, Union[str, int]], bytes]],
             ]
-            tasks = [
-                asyncio.create_task(_load_part(part, staged_part_key))
-                for part, staged_part_key in zip(chunk_parts, chunk_keys)
-            ]
-            if tolerate_part_get_error:
-                chunk_results = await asyncio.gather(*tasks, return_exceptions=True)
-                for part, result in zip(chunk_parts, chunk_results):
-                    if isinstance(result, BaseException):
-                        if failed_parts is not None:
-                            failed_parts.append(dict(part))
-                        continue
-                    yield result
-                continue
-            try:
-                chunk_results = await asyncio.gather(*tasks)
-            except Exception:
-                # TODO: Add a config option to allow faulty aggregation so callers
-                # can choose whether failed staged-part reads should fail the
-                # whole chunk or be tolerated best-effort.
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                # Drain cancelled sibling tasks so they do not keep running or
-                # surface unhandled exceptions after we re-raise the first error.
-                await asyncio.gather(*tasks, return_exceptions=True)
-                raise
+        ] = deque()
+        next_index = 0
+        try:
+            while pending or next_index < len(parts):
+                while len(pending) < prefetch_concurrency and next_index < len(parts):
+                    part = parts[next_index]
+                    pending.append(
+                        (
+                            part,
+                            asyncio.create_task(
+                                _load_part(part, staged_part_keys[next_index])
+                            ),
+                        )
+                    )
+                    next_index += 1
+                part, task = pending.popleft()
+                try:
+                    loaded_part = await task
+                except Exception:
+                    # TODO: Add a config option to allow faulty aggregation so
+                    # callers can choose whether failed staged-part reads should
+                    # fail the whole upload or be tolerated best-effort.
+                    if not tolerate_part_get_error:
+                        raise
+                    if failed_parts is not None:
+                        failed_parts.append(dict(part))
+                    continue
+                yield loaded_part
+        finally:
+            for _, task in pending:
+                if not task.done():
+                    task.cancel()
+            # Drain cancelled siblings so they do not keep running or surface
+            # unhandled exceptions after the first error is re-raised.
+            await asyncio.gather(*(task for _, task in pending), return_exceptions=True)
+            pending.clear()
 
-            for part, part_data in await asyncio.gather(*tasks):
-                yield part, part_data
+    def _staged_part_prefetch_concurrency(self, part_count: int) -> int:
+        """How many staged part reads may be in flight while completing."""
+        configured = max(1, int(envs.STORAGE_PART_PREFETCH_CONCURRENCY))
+        return max(1, min(configured, part_count))
 
     async def complete_multipart_upload(
         self,
