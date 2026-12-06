@@ -18,6 +18,7 @@ package rayclusterreplicaset
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -34,21 +36,27 @@ import (
 )
 
 // TestReconcileRequeuesUntilReadyClustersAreAvailable checks that a replica set
-// whose clusters are ready but not yet ready for minReadySeconds asks to be
-// reconciled again after minReadySeconds. Once a RayCluster is ready nothing
-// else changes, so without the requeue availableReplicas stays below replicas
-// until some unrelated event.
+// with a cluster that is ready but not yet ready for minReadySeconds asks to be
+// reconciled again after minReadySeconds, even while other clusters are still
+// starting. Once a RayCluster is ready nothing else changes, so without the
+// requeue availableReplicas stays below readyReplicas until some unrelated event.
 func TestReconcileRequeuesUntilReadyClustersAreAvailable(t *testing.T) {
+	// readyFor < 0 marks a cluster that is not ready yet.
+	const notReady = time.Duration(-1)
 	for _, tt := range []struct {
 		name            string
 		minReadySeconds int32
-		readyFor        time.Duration
+		readyFor        []time.Duration
+		wantReady       int32
 		wantAvailable   int32
 		wantRequeue     time.Duration
 	}{
-		{name: "ready just now", minReadySeconds: 30, readyFor: 0, wantAvailable: 0, wantRequeue: 30 * time.Second},
-		{name: "ready for longer than minReadySeconds", minReadySeconds: 30, readyFor: time.Minute, wantAvailable: 1},
-		{name: "no minReadySeconds", minReadySeconds: 0, readyFor: 0, wantAvailable: 1},
+		{name: "ready just now", minReadySeconds: 30, readyFor: []time.Duration{0}, wantReady: 1, wantAvailable: 0, wantRequeue: 30 * time.Second},
+		{name: "ready for longer than minReadySeconds", minReadySeconds: 30, readyFor: []time.Duration{time.Minute}, wantReady: 1, wantAvailable: 1},
+		{name: "no minReadySeconds", minReadySeconds: 0, readyFor: []time.Duration{0}, wantReady: 1, wantAvailable: 1},
+		{name: "one of two ready just now, the other starting", minReadySeconds: 30, readyFor: []time.Duration{0, notReady}, wantReady: 1, wantAvailable: 0, wantRequeue: 30 * time.Second},
+		{name: "one of two available, the other starting", minReadySeconds: 30, readyFor: []time.Duration{time.Minute, notReady}, wantReady: 1, wantAvailable: 1},
+		{name: "one of two available, the other ready just now", minReadySeconds: 30, readyFor: []time.Duration{time.Minute, 0}, wantReady: 2, wantAvailable: 1, wantRequeue: 30 * time.Second},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			scheme := runtime.NewScheme()
@@ -58,21 +66,31 @@ func TestReconcileRequeuesUntilReadyClustersAreAvailable(t *testing.T) {
 			rs := &orchestrationv1alpha1.RayClusterReplicaSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "rs", Namespace: "default", UID: "rs-uid", Generation: 1},
 				Spec: orchestrationv1alpha1.RayClusterReplicaSetSpec{
-					Replicas:        ptr.To(int32(1)),
+					Replicas:        ptr.To(int32(len(tt.readyFor))),
 					MinReadySeconds: tt.minReadySeconds,
 					Selector:        &metav1.LabelSelector{MatchLabels: labels},
 					Template:        orchestrationv1alpha1.RayClusterTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels}},
 				},
 			}
-			cluster := readyRayCluster("c1", "default", "0", time.Unix(1, 0))
-			cluster.Labels = labels
-			cluster.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(rs, controllerKind)}
-			readySince := metav1.NewTime(time.Now().Add(-tt.readyFor))
-			for i := range cluster.Status.Conditions {
-				cluster.Status.Conditions[i].LastTransitionTime = readySince
+			objects := []client.Object{rs}
+			for i, readyFor := range tt.readyFor {
+				name := fmt.Sprintf("c%d", i)
+				var cluster rayclusterv1.RayCluster
+				if readyFor == notReady {
+					cluster = notReadyRayCluster(name, "default", "0", time.Unix(1, 0))
+				} else {
+					cluster = readyRayCluster(name, "default", "0", time.Unix(1, 0))
+					readySince := metav1.NewTime(time.Now().Add(-readyFor))
+					for j := range cluster.Status.Conditions {
+						cluster.Status.Conditions[j].LastTransitionTime = readySince
+					}
+				}
+				cluster.Labels = labels
+				cluster.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(rs, controllerKind)}
+				objects = append(objects, &cluster)
 			}
 			r := &RayClusterReplicaSetReconciler{
-				Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(rs, &cluster).
+				Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).
 					WithStatusSubresource(&orchestrationv1alpha1.RayClusterReplicaSet{}).Build(),
 				Scheme:       scheme,
 				Expectations: expectation.NewControllerExpectations(),
@@ -88,9 +106,9 @@ func TestReconcileRequeuesUntilReadyClustersAreAvailable(t *testing.T) {
 			if err := r.Get(context.Background(), key, got); err != nil {
 				t.Fatalf("get replica set: %v", err)
 			}
-			if got.Status.ReadyReplicas != 1 || got.Status.AvailableReplicas != tt.wantAvailable {
-				t.Fatalf("ready=%d available=%d, want ready=1 available=%d",
-					got.Status.ReadyReplicas, got.Status.AvailableReplicas, tt.wantAvailable)
+			if got.Status.ReadyReplicas != tt.wantReady || got.Status.AvailableReplicas != tt.wantAvailable {
+				t.Fatalf("ready=%d available=%d, want ready=%d available=%d",
+					got.Status.ReadyReplicas, got.Status.AvailableReplicas, tt.wantReady, tt.wantAvailable)
 			}
 			if result.RequeueAfter != tt.wantRequeue {
 				t.Fatalf("RequeueAfter = %v, want %v", result.RequeueAfter, tt.wantRequeue)
