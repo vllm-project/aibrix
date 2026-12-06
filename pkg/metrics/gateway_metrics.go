@@ -110,6 +110,11 @@ const (
 	GatewayQueuePendingRequests     = "gateway_queue_pending_requests"
 	GatewayQueueOutcomeTotal        = "gateway_queue_outcome_total"
 	GatewayQueueFIFOFallbackTotal   = "gateway_queue_fifo_fallback_total"
+	// EstimatedWait counts arriving requests by the wait the deadline-aware admission
+	// rule would estimate for them, before anything is rejected on that estimate
+	// (see issue #3189). Same labels and bucket strings as WaitTimeBucketTotal so the
+	// two series can be compared for estimator bias.
+	GatewayQueueEstimatedWaitBucketTotal = "gateway_queue_estimated_wait_bucket_total"
 
 	// Pod blacklist (see pkg/plugins/gateway/blacklist). Low-cardinality on purpose: model,
 	// adapter and the gateway pod, plus the reason or verdict, never the pod.
@@ -449,6 +454,12 @@ var (
 			MetricSource: PodRawMetrics,
 			MetricType:   MetricType{Raw: Counter},
 			Description:  "Requests counted by time spent waiting in the gateway SLO queue before dispatch",
+		},
+		GatewayQueueEstimatedWaitBucketTotal: {
+			MetricScope:  PodMetricScope,
+			MetricSource: PodRawMetrics,
+			MetricType:   MetricType{Raw: Counter},
+			Description:  "Requests counted on arrival by the queue wait the admission rule would estimate, (queued + 1) / drain rate",
 		},
 		GatewayQueuePendingRequests: {
 			MetricScope:  PodMetricScope,

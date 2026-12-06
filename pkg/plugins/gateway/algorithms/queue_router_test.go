@@ -294,6 +294,7 @@ func TestQueueMetricsRegistered(t *testing.T) {
 		metrics.GatewayQueuePendingRequests,
 		metrics.GatewayQueueOutcomeTotal,
 		metrics.GatewayQueueFIFOFallbackTotal,
+		metrics.GatewayQueueEstimatedWaitBucketTotal,
 	} {
 		if _, ok := metrics.Metrics[name]; !ok {
 			t.Errorf("gateway queue metric %s is not registered", name)
@@ -1117,3 +1118,184 @@ type requestCountCache struct {
 }
 
 func (c *requestCountCache) AddRequestCount(*types.RoutingContext, string, string) int64 { return 0 }
+
+// newQueuedTestEntry builds a queued entry the way Route does, so tests can preload a
+// queue before an arrival without going through the router.
+func newQueuedTestEntry(requestID string) *types.QueueEntry {
+	ctx := types.NewRoutingContext(context.Background(), types.RoutingAlgorithm("slo"), "test-model", "hello world", requestID, "")
+	return types.NewQueueEntry(ctx, time.Now())
+}
+
+func TestDrainRateTracker(t *testing.T) {
+	now := time.Now()
+	tracker := &drainRateTracker{}
+
+	if rate, ok := tracker.rate(now); ok || rate != 0 {
+		t.Fatalf("rate() = (%v, %v) with no departures, want (0, false)", rate, ok)
+	}
+
+	// Departures must be recorded oldest-first: record assumes appends arrive in
+	// time order so the slice stays sorted and prune can cut from the front.
+	for i := 4; i >= 0; i-- {
+		tracker.record(now.Add(-time.Duration(i) * time.Second))
+	}
+	rate, ok := tracker.rate(now)
+	if !ok {
+		t.Fatal("rate() reported no departures after 5 records")
+	}
+	want := 5.0 / estimatedWaitWindow.Seconds()
+	if rate != want {
+		t.Fatalf("rate() = %v, want %v", rate, want)
+	}
+
+	// A departure older than the window must not count.
+	stale := &drainRateTracker{}
+	stale.record(now.Add(-estimatedWaitWindow - time.Second))
+	if rate, ok := stale.rate(now); ok || rate != 0 {
+		t.Fatalf("rate() = (%v, %v) with only an expired departure, want (0, false)", rate, ok)
+	}
+}
+
+// TestQueueEstimatedWaitMetricEmptyQueue pins that an arrival at an empty queue counts
+// as no wait, whatever the drain rate would say.
+func TestQueueEstimatedWaitMetricEmptyQueue(t *testing.T) {
+	cache.InitForTest()
+	capture := startMetricCapture()
+	defer capture.restore()
+
+	router, err := NewQueueRouter(fakeBackendRouter{}, &fakeRouterQueue{})
+	if err != nil {
+		t.Fatalf("NewQueueRouter() error = %v", err)
+	}
+
+	ctx := types.NewRoutingContext(context.Background(), types.RoutingAlgorithm("slo"), "test-model", "hello world", "req-empty", "")
+	if _, err := router.Route(ctx, newMockPodList([]*v1.Pod{newQueueTestPod()}, nil)); err != nil {
+		t.Fatalf("Route() error = %v", err)
+	}
+
+	estimates := capture.countersFor(metrics.GatewayQueueEstimatedWaitBucketTotal)
+	if len(estimates) != 1 {
+		t.Fatalf("expected 1 estimated-wait emission, got %d", len(estimates))
+	}
+	if got := labelValue(estimates[0], "bucket"); got != "0-10ms" {
+		t.Fatalf("bucket = %q, want %q for an empty queue", got, "0-10ms")
+	}
+	if got := labelValue(estimates[0], "model"); got != "test-model" {
+		t.Fatalf("model label = %q, want %q", got, "test-model")
+	}
+}
+
+// estimatedWaitBucketForPreload routes one request against a queue preloaded with
+// ahead entries and returns the estimated-wait bucket it was counted under. seed
+// controls how many successful departures the drain tracker is primed with.
+func estimatedWaitBucketForPreload(t *testing.T, ahead int, seed int, backendErr error) string {
+	t.Helper()
+	queue := &fakeRouterQueue{}
+	for i := 0; i < ahead; i++ {
+		if err := queue.Enqueue(newQueuedTestEntry(fmt.Sprintf("req-pre-%d", i)), time.Now()); err != nil {
+			t.Fatalf("preload Enqueue() error = %v", err)
+		}
+	}
+
+	router, err := NewQueueRouter(fakeBackendRouter{err: backendErr}, queue)
+	if err != nil {
+		t.Fatalf("NewQueueRouter() error = %v", err)
+	}
+	tracker := &router.(*queueRouter).drain
+	for i := 0; i < seed; i++ {
+		tracker.record(time.Now())
+	}
+
+	ctx := types.NewRoutingContext(context.Background(), types.RoutingAlgorithm("slo"), "test-model", "hello world", "req-arrive", "")
+	if _, err := router.Route(ctx, newMockPodList([]*v1.Pod{newQueueTestPod()}, nil)); !errors.Is(err, backendErr) {
+		t.Fatalf("Route() error = %v, want %v", err, backendErr)
+	}
+	return ""
+}
+
+// TestQueueEstimatedWaitMetricUnknownWithoutDepartures pins that a queued arrival with
+// no observed departure in the window goes to the unknown bucket instead of getting a
+// fabricated wait.
+func TestQueueEstimatedWaitMetricUnknownWithoutDepartures(t *testing.T) {
+	cache.InitForTest()
+	capture := startMetricCapture()
+	defer capture.restore()
+
+	estimatedWaitBucketForPreload(t, 1, 0, nil)
+
+	estimates := capture.countersFor(metrics.GatewayQueueEstimatedWaitBucketTotal)
+	if len(estimates) != 1 {
+		t.Fatalf("expected 1 estimated-wait emission, got %d", len(estimates))
+	}
+	if got := labelValue(estimates[0], "bucket"); got != queueEstimatedWaitUnknownBucket {
+		t.Fatalf("bucket = %q, want %q with no departures in the window", got, queueEstimatedWaitUnknownBucket)
+	}
+}
+
+// TestQueueEstimatedWaitMetricWithDrainRate pins that a queued arrival is bucketed by
+// (queued + 1) / drain rate once departures have been observed, with the same bucket
+// strings as the actual-wait series.
+func TestQueueEstimatedWaitMetricWithDrainRate(t *testing.T) {
+	cache.InitForTest()
+	capture := startMetricCapture()
+	defer capture.restore()
+
+	estimatedWaitBucketForPreload(t, 1, 5, nil)
+
+	estimates := capture.countersFor(metrics.GatewayQueueEstimatedWaitBucketTotal)
+	if len(estimates) != 1 {
+		t.Fatalf("expected 1 estimated-wait emission, got %d", len(estimates))
+	}
+	bucket := labelValue(estimates[0], "bucket")
+	if !queueWaitBucketPattern.MatchString(bucket) {
+		t.Fatalf("bucket = %q, want a low-highms bucket like the actual-wait series", bucket)
+	}
+	// 2 requests ahead-inclusive at 0.5 departures/sec estimates a 4s wait.
+	if bucket != "1000-5000ms" {
+		t.Fatalf("bucket = %q, want %q for (1+1) / 0.5 per second", bucket, "1000-5000ms")
+	}
+}
+
+// TestQueueEstimatedWaitMetricErrorDeparturesExcluded pins that a request leaving the
+// queue with a routing error does not feed the drain rate: it never occupied a
+// backend, so counting it would overstate served capacity.
+func TestQueueEstimatedWaitMetricErrorDeparturesExcluded(t *testing.T) {
+	cache.InitForTest()
+	capture := startMetricCapture()
+	defer capture.restore()
+
+	routeErr := errors.New("backend selection failed")
+	queue := &fakeRouterQueue{}
+	router, err := NewQueueRouter(fakeBackendRouter{err: routeErr}, queue)
+	if err != nil {
+		t.Fatalf("NewQueueRouter() error = %v", err)
+	}
+	pods := newMockPodList([]*v1.Pod{newQueueTestPod()}, nil)
+
+	// The first request arrives at an empty queue and leaves with a routing error.
+	// If that error departure fed the drain rate, the second, queued arrival below
+	// would be bucketed by it instead of reporting unknown.
+	ctx1 := types.NewRoutingContext(context.Background(), types.RoutingAlgorithm("slo"), "test-model", "hello world", "req-err", "")
+	if _, err := router.Route(ctx1, pods); !errors.Is(err, routeErr) {
+		t.Fatalf("Route() error = %v, want %v", err, routeErr)
+	}
+
+	if err := queue.Enqueue(newQueuedTestEntry("req-pre"), time.Now()); err != nil {
+		t.Fatalf("preload Enqueue() error = %v", err)
+	}
+	ctx2 := types.NewRoutingContext(context.Background(), types.RoutingAlgorithm("slo"), "test-model", "hello world", "req-queued", "")
+	if _, err := router.Route(ctx2, pods); !errors.Is(err, routeErr) {
+		t.Fatalf("Route() error = %v, want %v", err, routeErr)
+	}
+
+	estimates := capture.countersFor(metrics.GatewayQueueEstimatedWaitBucketTotal)
+	if len(estimates) != 2 {
+		t.Fatalf("expected 2 estimated-wait emissions, got %d", len(estimates))
+	}
+	if got := labelValue(estimates[0], "bucket"); got != "0-10ms" {
+		t.Fatalf("first bucket = %q, want %q for an empty queue", got, "0-10ms")
+	}
+	if got := labelValue(estimates[1], "bucket"); got != queueEstimatedWaitUnknownBucket {
+		t.Fatalf("second bucket = %q, want %q: the error departure must not feed the drain rate", got, queueEstimatedWaitUnknownBucket)
+	}
+}
