@@ -389,11 +389,20 @@ func (r *StormServiceReconciler) updateStatus(ctx context.Context, stormService 
 	ready, notReady := filterReadyRoleSets(activeRoleSets)
 	stormService.Status.ReadyReplicas = int32(len(ready))
 	stormService.Status.NotReadyReplicas = int32(len(notReady) + len(terminatingRoleSets))
+	// Readiness compares only the active RoleSets with the spec: a RoleSet that
+	// drains after a scale-in is still counted in Replicas and UpdatedReplicas, but
+	// nothing waits for it to be replaced.
+	var activeUpdated int32
+	for _, rs := range activeRoleSets {
+		if isRoleSetMatchRevision(rs, updateRevision.Name) && isAllRoleUpdated(rs) {
+			activeUpdated++
+		}
+	}
 	// set conditions
 	specReplica := stormService.Spec.ResolvedReplicas()
 	stormServiceReady := stormService.Status.ReadyReplicas >= specReplica &&
-		stormService.Status.UpdatedReplicas == specReplica &&
-		stormService.Status.Replicas == specReplica &&
+		activeUpdated == specReplica &&
+		int32(len(activeRoleSets)) == specReplica &&
 		stormService.Status.CurrentRevision == stormService.Status.UpdateRevision
 	if stormServiceReady {
 		setStormServiceAvailabilityCondition(&stormService.Status, true)
