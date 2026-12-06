@@ -41,11 +41,12 @@ type fakeRouterQueue struct {
 	items []*types.QueueEntry
 }
 
-func (q *fakeRouterQueue) Enqueue(entry *types.QueueEntry, _ time.Time) error {
+func (q *fakeRouterQueue) Enqueue(entry *types.QueueEntry, _ time.Time) (int, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	ahead := len(q.items)
 	q.items = append(q.items, entry)
-	return nil
+	return ahead, nil
 }
 
 func (q *fakeRouterQueue) Peek(_ time.Time, _ types.PodList) (*types.QueueEntry, error) {
@@ -86,6 +87,36 @@ func (r fakeBackendRouter) Route(ctx *types.RoutingContext, _ types.PodList) (st
 	}
 	ctx.SetTargetPod(newQueueTestPod())
 	return "10.0.0.1:8000", nil
+}
+
+// gatedBackendRouter fails every request with err, but holds the second Route
+// call until releaseAll: a test can pin a queued entry mid-drain while an arrival
+// behind it is bucketed.
+type gatedBackendRouter struct {
+	err     error
+	calls   atomic.Int32
+	release chan struct{}
+}
+
+func newGatedBackendRouter(err error) *gatedBackendRouter {
+	return &gatedBackendRouter{err: err, release: make(chan struct{})}
+}
+
+func (r *gatedBackendRouter) Route(_ *types.RoutingContext, _ types.PodList) (string, error) {
+	if r.calls.Add(1) == 2 {
+		<-r.release
+	}
+	return "", r.err
+}
+
+// releaseAll unblocks the held Route call; idempotent so a deferred call after a
+// failed assertion cannot hang the serve goroutine.
+func (r *gatedBackendRouter) releaseAll() {
+	select {
+	case <-r.release:
+	default:
+		close(r.release)
+	}
 }
 
 func newQueueTestPod() *v1.Pod {
@@ -661,11 +692,12 @@ type panicRecoveryQueue struct {
 	dequeueMismatch bool
 }
 
-func (q *panicRecoveryQueue) Enqueue(entry *types.QueueEntry, _ time.Time) error {
+func (q *panicRecoveryQueue) Enqueue(entry *types.QueueEntry, _ time.Time) (int, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	ahead := len(q.entries)
 	q.entries = append(q.entries, entry)
-	return nil
+	return ahead, nil
 }
 
 func (q *panicRecoveryQueue) Peek(_ time.Time, _ types.PodList) (*types.QueueEntry, error) {
@@ -772,8 +804,10 @@ func TestServeRecoversRoutePanicAndKeepsDraining(t *testing.T) {
 	testQueue := &panicRecoveryQueue{}
 	poisoned := newRecoveryTestEntry("req-poisoned")
 	followUp := newRecoveryTestEntry("req-follow-up")
-	require.NoError(t, testQueue.Enqueue(poisoned, time.Now()))
-	require.NoError(t, testQueue.Enqueue(followUp, time.Now()))
+	_, err := testQueue.Enqueue(poisoned, time.Now())
+	require.NoError(t, err)
+	_, err = testQueue.Enqueue(followUp, time.Now())
+	require.NoError(t, err)
 
 	backend := &panicRecoveryRouter{panicRequestID: "req-poisoned"}
 	router := newRecoveryTestRouter(testQueue, backend)
@@ -819,7 +853,8 @@ func TestServeRecoversDequeuePanicWithoutRetrying(t *testing.T) {
 
 	testQueue := &panicRecoveryQueue{dequeuePanics: true}
 	request := newRecoveryTestEntry("req-1")
-	require.NoError(t, testQueue.Enqueue(request, time.Now()))
+	_, err := testQueue.Enqueue(request, time.Now())
+	require.NoError(t, err)
 
 	router := newRecoveryTestRouter(testQueue, &panicRecoveryRouter{})
 	go router.serve()
@@ -850,7 +885,7 @@ func TestServeRecoversPeekPanicAndStopsDraining(t *testing.T) {
 
 	testQueue := &panicRecoveryQueue{peekPanics: true}
 	request := newRecoveryTestEntry("req-1")
-	require.NoError(t, testQueue.Enqueue(request, time.Now()))
+	require.NoError(t, enqueueNoErr(testQueue, request, time.Now()))
 
 	backend := &panicRecoveryRouter{}
 	router := newRecoveryTestRouter(testQueue, backend)
@@ -896,7 +931,7 @@ func TestServeStopsDrainingWhenTheCandidateCannotBeDropped(t *testing.T) {
 			defer capture.restore()
 
 			poisoned := newRecoveryTestEntry("req-poisoned")
-			require.NoError(t, tc.queue.Enqueue(poisoned, time.Now()))
+			require.NoError(t, enqueueNoErr(tc.queue, poisoned, time.Now()))
 
 			backend := &panicRecoveryRouter{panicRequestID: "req-poisoned"}
 			router := newRecoveryTestRouter(tc.queue, backend)
@@ -930,7 +965,7 @@ func TestServeStopsDrainingWhenTheQueueHandsBackAnotherEntry(t *testing.T) {
 
 	testQueue := &panicRecoveryQueue{dequeueMismatch: true}
 	poisoned := newRecoveryTestEntry("req-poisoned")
-	require.NoError(t, testQueue.Enqueue(poisoned, time.Now()))
+	require.NoError(t, enqueueNoErr(testQueue, poisoned, time.Now()))
 
 	backend := &panicRecoveryRouter{panicRequestID: "req-poisoned"}
 	router := newRecoveryTestRouter(testQueue, backend)
@@ -967,7 +1002,7 @@ func TestServeRecoversPanicOnAnEntryWithoutRoutingContext(t *testing.T) {
 
 	testQueue := &panicRecoveryQueue{}
 	entry := &types.QueueEntry{EnqueuedAt: time.Now()}
-	require.NoError(t, testQueue.Enqueue(entry, time.Now()))
+	require.NoError(t, enqueueNoErr(testQueue, entry, time.Now()))
 
 	// The stub router reads the context it is handed, so an entry without one raises the
 	// panic this test recovers from.
@@ -996,7 +1031,7 @@ func TestServeRoutesRequestsWithoutPanic(t *testing.T) {
 
 	testQueue := &panicRecoveryQueue{}
 	request := newRecoveryTestEntry("req-1")
-	require.NoError(t, testQueue.Enqueue(request, time.Now()))
+	require.NoError(t, enqueueNoErr(testQueue, request, time.Now()))
 
 	backend := &panicRecoveryRouter{}
 	router := newRecoveryTestRouter(testQueue, backend)
@@ -1017,9 +1052,9 @@ type failingQueue struct {
 	peekErr    error
 }
 
-func (q *failingQueue) Enqueue(entry *types.QueueEntry, now time.Time) error {
+func (q *failingQueue) Enqueue(entry *types.QueueEntry, now time.Time) (int, error) {
 	if q.enqueueErr != nil {
-		return q.enqueueErr
+		return 0, q.enqueueErr
 	}
 	return q.panicRecoveryQueue.Enqueue(entry, now)
 }
@@ -1034,7 +1069,7 @@ func (q *failingQueue) Peek(now time.Time, pods types.PodList) (*types.QueueEntr
 // A Peek that fails (other than on an empty queue) stops the drain without routing anything.
 func TestRouteNextStopsOnPeekError(t *testing.T) {
 	testQueue := &failingQueue{peekErr: errors.New("peek failed")}
-	require.NoError(t, testQueue.panicRecoveryQueue.Enqueue(newRecoveryTestEntry("req-1"), time.Now()))
+	require.NoError(t, enqueueNoErr(&testQueue.panicRecoveryQueue, newRecoveryTestEntry("req-1"), time.Now()))
 	backend := &panicRecoveryRouter{}
 	router := newRecoveryTestRouter(testQueue, backend)
 
@@ -1059,7 +1094,7 @@ func TestRouteNextDoesNotReportDepartureWithoutVerifiedDequeue(t *testing.T) {
 			defer capture.restore()
 
 			entry := newRecoveryTestEntry("req-1")
-			require.NoError(t, tc.queue.Enqueue(entry, time.Now()))
+			require.NoError(t, enqueueNoErr(tc.queue, entry, time.Now()))
 			backend := &panicRecoveryRouter{}
 			router := newRecoveryTestRouter(tc.queue, backend)
 
@@ -1119,6 +1154,12 @@ type requestCountCache struct {
 
 func (c *requestCountCache) AddRequestCount(*types.RoutingContext, string, string) int64 { return 0 }
 
+// enqueueNoErr adapts the two-value Enqueue for require.NoError call sites.
+func enqueueNoErr(q types.RouterQueue[*types.QueueEntry], entry *types.QueueEntry, now time.Time) error {
+	_, err := q.Enqueue(entry, now)
+	return err
+}
+
 // newQueuedTestEntry builds a queued entry the way Route does, so tests can preload a
 // queue before an arrival without going through the router.
 func newQueuedTestEntry(requestID string) *types.QueueEntry {
@@ -1134,18 +1175,35 @@ func TestDrainRateTracker(t *testing.T) {
 		t.Fatalf("rate() = (%v, %v) with no departures, want (0, false)", rate, ok)
 	}
 
+	// One departure is a point, not a rate: no interval has been observed, so the
+	// estimate stays unknown instead of being fabricated from the fixed window.
+	single := &drainRateTracker{}
+	single.record(now)
+	if rate, ok := single.rate(now); ok || rate != 0 {
+		t.Fatalf("rate() = (%v, %v) with one departure, want (0, false)", rate, ok)
+	}
+
 	// Departures must be recorded oldest-first: record assumes appends arrive in
 	// time order so the slice stays sorted and prune can cut from the front.
 	for i := 4; i >= 0; i-- {
 		tracker.record(now.Add(-time.Duration(i) * time.Second))
 	}
+	// 5 departures spanning 4s carry 4 intervals: the rate is 4/4s = 1 per second,
+	// measured over the observed span rather than the fixed window.
 	rate, ok := tracker.rate(now)
 	if !ok {
 		t.Fatal("rate() reported no departures after 5 records")
 	}
-	want := 5.0 / estimatedWaitWindow.Seconds()
-	if rate != want {
+	if want := 1.0; rate != want {
 		t.Fatalf("rate() = %v, want %v", rate, want)
+	}
+
+	// Departures at the same instant have no span between them: still unknown.
+	flat := &drainRateTracker{}
+	flat.record(now)
+	flat.record(now)
+	if rate, ok := flat.rate(now); ok || rate != 0 {
+		t.Fatalf("rate() = (%v, %v) with a zero span, want (0, false)", rate, ok)
 	}
 
 	// A departure older than the window must not count.
@@ -1153,6 +1211,43 @@ func TestDrainRateTracker(t *testing.T) {
 	stale.record(now.Add(-estimatedWaitWindow - time.Second))
 	if rate, ok := stale.rate(now); ok || rate != 0 {
 		t.Fatalf("rate() = (%v, %v) with only an expired departure, want (0, false)", rate, ok)
+	}
+}
+
+// TestDrainRateTrackerPruneReleasesBuffer pins that once every departure has
+// expired, prune drops the backing array instead of pinning the peak a burst grew.
+func TestDrainRateTrackerPruneReleasesBuffer(t *testing.T) {
+	now := time.Now()
+	tracker := &drainRateTracker{}
+	for i := 0; i < 8; i++ {
+		tracker.record(now.Add(-estimatedWaitWindow - time.Minute + time.Duration(i)*time.Second))
+	}
+	if cap(tracker.departures) == 0 {
+		t.Fatal("expected a backing array while departures are tracked")
+	}
+	if _, ok := tracker.rate(now); ok {
+		t.Fatal("rate() reported departures after all of them expired")
+	}
+	if tracker.departures != nil {
+		t.Fatalf("departures = %v after full expiry, want nil so the peak array is released", tracker.departures)
+	}
+
+	// A partial prune keeps the live entries in order.
+	live := &drainRateTracker{}
+	live.record(now.Add(-estimatedWaitWindow - time.Second)) // expires
+	for i := 2; i >= 0; i-- {
+		live.record(now.Add(-time.Duration(i) * time.Second))
+	}
+	rate, ok := live.rate(now)
+	if !ok {
+		t.Fatal("rate() reported no departures after a partial prune")
+	}
+	// 3 live departures spanning 2s: 2 intervals / 2s = 1 per second.
+	if want := 1.0; rate != want {
+		t.Fatalf("rate() = %v, want %v", rate, want)
+	}
+	if len(live.departures) != 3 || live.departures[0] != now.Add(-2*time.Second) {
+		t.Fatalf("departures = %v after partial prune, want the 3 live entries oldest-first", live.departures)
 	}
 }
 
@@ -1192,7 +1287,7 @@ func estimatedWaitBucketForPreload(t *testing.T, ahead int, seed int, backendErr
 	t.Helper()
 	queue := &fakeRouterQueue{}
 	for i := 0; i < ahead; i++ {
-		if err := queue.Enqueue(newQueuedTestEntry(fmt.Sprintf("req-pre-%d", i)), time.Now()); err != nil {
+		if _, err := queue.Enqueue(newQueuedTestEntry(fmt.Sprintf("req-pre-%d", i)), time.Now()); err != nil {
 			t.Fatalf("preload Enqueue() error = %v", err)
 		}
 	}
@@ -1202,8 +1297,11 @@ func estimatedWaitBucketForPreload(t *testing.T, ahead int, seed int, backendErr
 		t.Fatalf("NewQueueRouter() error = %v", err)
 	}
 	tracker := &router.(*queueRouter).drain
+	// The drain rate is measured over the observed departure span, so seed records
+	// 2s apart: any seed > 1 yields a 0.5 departures/sec rate.
+	seedStart := time.Now().Add(-time.Duration(seed-1) * 2 * time.Second)
 	for i := 0; i < seed; i++ {
-		tracker.record(time.Now())
+		tracker.record(seedStart.Add(time.Duration(i) * 2 * time.Second))
 	}
 
 	ctx := types.NewRoutingContext(context.Background(), types.RoutingAlgorithm("slo"), "test-model", "hello world", "req-arrive", "")
@@ -1266,7 +1364,14 @@ func TestQueueEstimatedWaitMetricErrorDeparturesExcluded(t *testing.T) {
 
 	routeErr := errors.New("backend selection failed")
 	queue := &fakeRouterQueue{}
-	router, err := NewQueueRouter(fakeBackendRouter{err: routeErr}, queue)
+	// The backend holds its second Route call until the test releases it: serve()
+	// unblocks Route(ctx1) via SetError before it finishes Dequeue, so without the
+	// gate the drain loop can already have routed and dequeued the preloaded entry
+	// by the time ctx2 snapshots its queue position, and the second bucket below
+	// flakes to the empty-queue bucket.
+	backend := newGatedBackendRouter(routeErr)
+	defer backend.releaseAll()
+	router, err := NewQueueRouter(backend, queue)
 	if err != nil {
 		t.Fatalf("NewQueueRouter() error = %v", err)
 	}
@@ -1280,11 +1385,25 @@ func TestQueueEstimatedWaitMetricErrorDeparturesExcluded(t *testing.T) {
 		t.Fatalf("Route() error = %v, want %v", err, routeErr)
 	}
 
-	if err := queue.Enqueue(newQueuedTestEntry("req-pre"), time.Now()); err != nil {
+	if _, err := queue.Enqueue(newQueuedTestEntry("req-pre"), time.Now()); err != nil {
 		t.Fatalf("preload Enqueue() error = %v", err)
 	}
+	// While the gate holds, the preloaded entry cannot leave the queue: whether or
+	// not serve() has finished dequeuing ctx1, at least req-pre is ahead of ctx2.
+	// Route blocks until the request is routed, so it runs in a goroutine; its
+	// estimated-wait emission happens synchronously before that wait, and once it
+	// has landed the drain can be released.
 	ctx2 := types.NewRoutingContext(context.Background(), types.RoutingAlgorithm("slo"), "test-model", "hello world", "req-queued", "")
-	if _, err := router.Route(ctx2, pods); !errors.Is(err, routeErr) {
+	route2Err := make(chan error, 1)
+	go func() {
+		_, err := router.Route(ctx2, pods)
+		route2Err <- err
+	}()
+	waitForEmissions(t, func() []metricEmission {
+		return capture.countersFor(metrics.GatewayQueueEstimatedWaitBucketTotal)
+	}, 2)
+	backend.releaseAll()
+	if err := <-route2Err; !errors.Is(err, routeErr) {
 		t.Fatalf("Route() error = %v, want %v", err, routeErr)
 	}
 

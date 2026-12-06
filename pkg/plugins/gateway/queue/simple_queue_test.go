@@ -253,7 +253,7 @@ var _ = Describe("SimpleQueue", func() {
 				for i := 0; i < total; i++ {
 					// Enqueue values starting at 1: the zero value is rejected
 					// with ErrZeroValueNotSupported.
-					if queue.Enqueue(i+1, time.Now()) == nil {
+					if _, err := queue.Enqueue(i+1, time.Now()); err == nil {
 						atomic.AddInt32(&enqOK, 1)
 					}
 				}
@@ -282,11 +282,44 @@ var _ = Describe("SimpleQueue", func() {
 		})
 	})
 
+	It("should report each entry's exact queue position under concurrent enqueues", func() {
+		// The ahead count is captured inside the same critical section as the
+		// insertion, so N concurrent enqueues report a permutation of 0..N-1:
+		// a depth sampled after the fact (Len() - 1) would pile every arrival
+		// into the deepest bucket instead.
+		queue := NewSimpleQueue[int](1)
+		const total = 12
+		aheads := make([]int, total)
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for g := 0; g < total; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				ahead, err := queue.Enqueue(g+1, time.Now())
+				Expect(err).NotTo(HaveOccurred())
+				aheads[g] = ahead
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		seen := make(map[int]bool, total)
+		for _, ahead := range aheads {
+			Expect(ahead).To(BeNumerically(">=", 0))
+			Expect(ahead).To(BeNumerically("<", total))
+			Expect(seen[ahead]).To(BeFalse(), "ahead count %d was reported twice", ahead)
+			seen[ahead] = true
+		}
+		Expect(queue.Len()).To(Equal(total))
+	})
+
 	Describe("Edge Cases", func() {
 		It("should not handle nil values", func() {
 			q := NewSimpleQueue[*int](2)
 			// nolint: errcheck
-			err := q.Enqueue(nil, time.Now())
+			_, err := q.Enqueue(nil, time.Now())
 			Expect(err).To(BeIdenticalTo(ErrZeroValueNotSupported))
 		})
 
