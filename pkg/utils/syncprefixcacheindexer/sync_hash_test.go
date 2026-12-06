@@ -380,6 +380,32 @@ func TestMatchPrefixUsesEngineBlockSize(t *testing.T) {
 	}
 }
 
+// SGLang keys an EAGLE page by its tokens plus the next page's first token,
+// while the KV event decoder indexes the page by its own tokens. A request that
+// differs from the stored chain exactly at that next token therefore still
+// matches the page, which SGLang cannot reuse. This pins that bounded
+// over-credit, documented in kv-event-sync.rst; crediting the page only when
+// the request also matches the next token (a follow-up in #3490) flips it.
+func TestMatchPrefixCreditsEaglePageAtBoundary(t *testing.T) {
+	table := NewSyncPrefixHashTable()
+	defer table.Close()
+	// The decoded EAGLE page [(11, 12), (12, 13)] of size 2: tokens 11 and 12
+	// as 4-byte big-endian ids. The stored chain continues with token 13.
+	page := []byte{0, 0, 0, 11, 0, 0, 0, 12}
+	if err := table.ProcessBlockStored(BlockStored{
+		BlockHashes: []int64{106}, Tokens: [][]byte{page}, Medium: MediumGPU,
+		ModelName: testModelName, LoraID: -1, SourcePod: testPod1Name,
+	}); err != nil {
+		t.Fatalf("failed to process block stored: %v", err)
+	}
+
+	request := append(append([]byte{}, page...), 0, 0, 0, 99, 0, 0, 0, 100)
+	matches, hashes := table.MatchPrefix(testModelName, -1, request, map[string]struct{}{testPod1Name: {}})
+	if len(hashes) != 2 || matches[testPod1Name] != 50 {
+		t.Errorf("expected the first of 2 blocks credited (50%%), got %d%% over %d blocks", matches[testPod1Name], len(hashes))
+	}
+}
+
 func TestProcessBlockStoredUnknownParent(t *testing.T) {
 	table := NewSyncPrefixHashTable()
 	defer table.Close()

@@ -100,15 +100,16 @@ func decodeEventArray(arr []interface{}, modelName, podName string) (*EventBatch
 
 // decodeBatchArray parses the [ts, events] batch wrapper.
 func decodeBatchArray(arr []interface{}, modelName, podName string) (*EventBatch, error) {
-	// if size of rawBatch is 3, the third element is the data parallel rank
+	// if size of rawBatch is 3, the third element is the data parallel rank;
+	// a nil rank is read as no rank
 	// data_parallel_rank is not used in aibrix now
-	if len(arr) == 3 {
+	if len(arr) == 3 && arr[2] != nil {
 		if data_parallel_rank, err := parseInt(arr[2]); err != nil {
 			return nil, fmt.Errorf("data_parallel_rank is not an int: %T", arr[2])
 		} else {
 			klog.V(4).Infof("event has data_parallel_rank: %d", data_parallel_rank)
 		}
-	} else if len(arr) != 2 {
+	} else if len(arr) != 2 && len(arr) != 3 {
 		return nil, fmt.Errorf("expected 2 elements in batch (ts, events), got %d", len(arr))
 	}
 
@@ -283,19 +284,9 @@ func parseBlockStored(fields eventFields) (KVEvent, error) {
 		return nil, fmt.Errorf("invalid block_size: %w", err)
 	}
 
-	// Flatten tokenIDs into []uint32
-	tokenIDs := make([]uint32, len(rawTokenIDs))
-	for i, v := range rawTokenIDs {
-		// SGLang with EAGLE keys its radix tree by bigrams and sends each
-		// position as [token, next token].
-		if pair, ok := v.([]interface{}); ok && len(pair) == 2 {
-			v = pair[0]
-		}
-		n, err := parseUint32(v)
-		if err != nil {
-			return nil, fmt.Errorf("token_ids[%d]: %w", i, err)
-		}
-		tokenIDs[i] = n
+	tokenIDs, err := parseTokenIDs(rawTokenIDs)
+	if err != nil {
+		return nil, err
 	}
 
 	// Convert directly to [][]byte grouped by blockSize
@@ -313,7 +304,7 @@ func parseBlockStored(fields eventFields) (KVEvent, error) {
 
 	err = setOptionalFields(fields, []optionalField{
 		{"lora_id", 5, func(v any) (err error) { ev.LoraID, err = toInt64Ptr(v); return }},
-		{"medium", 6, func(v any) (err error) { ev.Medium, err = toStringPtr(v); return }},
+		{"medium", 6, func(v any) (err error) { ev.Medium, err = toMediumPtr(v); return }},
 		{"lora_name", 7, func(v any) (err error) { ev.LoraName, err = toStringPtr(v); return }},
 		{"extra_keys", 8, func(v any) (err error) { ev.ExtraKeys, err = toExtraKeys(v); return }},
 		{"group_idx", 9, func(v any) (err error) { ev.GroupIdx, err = toInt64Ptr(v); return }},
@@ -331,6 +322,61 @@ func parseBlockStored(fields eventFields) (KVEvent, error) {
 	return ev, nil
 }
 
+// parseTokenIDs flattens BlockStored token_ids into one token per position.
+//
+// SGLang with EAGLE keys its radix tree by bigrams and sends each position as
+// [token, next token], so consecutive pairs chain: each starts with the token
+// the previous one ends with. Pairs are taken all or nothing. If the first
+// element is an array, every element must be a two-element array of integers
+// that chains to the one before, and a position's token is the first element
+// of its pair. Any other shape, such as pairs mixed with single tokens or a
+// nested page like [[t0, t1], [t2, t3]], is an error, which drops the batch
+// instead of indexing the wrong tokens.
+//
+// SGLang keys an EAGLE page by its own tokens plus the next page's first
+// token, and the index keys it by its own tokens alone, so a request that
+// diverges exactly at that next token, or ends before it, is credited one page
+// SGLang cannot reuse: at most one page per match, the same for every pod
+// holding the prefix. Crediting such a page only when the request also matches
+// that token is a follow-up in #3490.
+func parseTokenIDs(raw []interface{}) ([]uint32, error) {
+	tokenIDs := make([]uint32, len(raw))
+	paired := false
+	if len(raw) > 0 {
+		_, paired = raw[0].([]interface{})
+	}
+	var next uint32
+	for i, v := range raw {
+		pair, isPair := v.([]interface{})
+		if isPair != paired {
+			return nil, fmt.Errorf("token_ids[%d]: token pairs mixed with single tokens", i)
+		}
+		if !paired {
+			n, err := parseUint32(v)
+			if err != nil {
+				return nil, fmt.Errorf("token_ids[%d]: %w", i, err)
+			}
+			tokenIDs[i] = n
+			continue
+		}
+		if len(pair) != 2 {
+			return nil, fmt.Errorf("token_ids[%d]: token pair has %d elements", i, len(pair))
+		}
+		first, err := parseUint32(pair[0])
+		if err != nil {
+			return nil, fmt.Errorf("token_ids[%d][0]: %w", i, err)
+		}
+		if i > 0 && first != next {
+			return nil, fmt.Errorf("token_ids[%d]: pair starts with %d, not the previous pair's %d", i, first, next)
+		}
+		if next, err = parseUint32(pair[1]); err != nil {
+			return nil, fmt.Errorf("token_ids[%d][1]: %w", i, err)
+		}
+		tokenIDs[i] = first
+	}
+	return tokenIDs, nil
+}
+
 // parseBlockRemoved parses a BlockRemoved event:
 // [tag, block_hashes, medium, group_idx, locality].
 func parseBlockRemoved(fields eventFields) (KVEvent, error) {
@@ -346,7 +392,7 @@ func parseBlockRemoved(fields eventFields) (KVEvent, error) {
 	}
 
 	err = setOptionalFields(fields, []optionalField{
-		{"medium", 2, func(v any) (err error) { ev.Medium, err = toStringPtr(v); return }},
+		{"medium", 2, func(v any) (err error) { ev.Medium, err = toMediumPtr(v); return }},
 		{"group_idx", 3, func(v any) (err error) { ev.GroupIdx, err = toInt64Ptr(v); return }},
 		{"locality", 4, func(v any) (err error) { ev.Locality, err = toStringPtr(v); return }},
 	})
@@ -568,6 +614,34 @@ func toStringPtr(v any) (*string, error) {
 	default:
 		return nil, fmt.Errorf("expected string, got %T", v)
 	}
+}
+
+// SGLang names two storage tiers differently from vLLM (its StorageMedium),
+// and the decoder reports them under vLLM's names, so every consumer sees one
+// name per tier: a check for "CPU" also holds for SGLang's host memory.
+// EXTERNAL, which has no vLLM name, passes through unchanged until #3490
+// decides how it scores.
+const (
+	sglangMediumCPUPinned = "CPU_PINNED"
+	sglangMediumDisk      = "DISK"
+	mediumCPU             = "CPU"     // vLLM's MEDIUM_CPU
+	mediumStorage         = "STORAGE" // vLLM's MEDIUM_STORAGE
+)
+
+// toMediumPtr reads a medium as toStringPtr does and maps SGLang's host-memory
+// and disk tiers to vLLM's names.
+func toMediumPtr(v any) (*string, error) {
+	medium, err := toStringPtr(v)
+	if err != nil || medium == nil {
+		return medium, err
+	}
+	switch *medium {
+	case sglangMediumCPUPinned:
+		*medium = mediumCPU
+	case sglangMediumDisk:
+		*medium = mediumStorage
+	}
+	return medium, nil
 }
 
 func parseUint32(v any) (uint32, error) {

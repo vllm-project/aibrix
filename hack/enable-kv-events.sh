@@ -50,6 +50,10 @@ if [ "$ENGINE" = "sglang" ]; then
     ]'
     echo "SGLang reads these settings from its command line. Add these flags to the launch command:"
     echo "  --kv-events-config '{\"publisher\":\"zmq\",\"endpoint\":\"tcp://*:5557\",\"replay_endpoint\":\"tcp://*:$REPLAY_PORT\"}' --page-size 16"
+    if [ "$DP_SIZE" -gt 1 ]; then
+        echo "Warning: with dp-size $DP_SIZE the gateway subscribes to rank 0's event port (5557) only, and its" \
+            "replay requests to port 5558 reach rank 1's event port and time out, until per-rank subscription exists." >&2
+    fi
     exit 0
 fi
 

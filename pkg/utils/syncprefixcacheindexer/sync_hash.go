@@ -815,15 +815,16 @@ func (s *SyncPrefixHashTable) addPrefixToPodLocked(prefixStore *PrefixStore, pre
 }
 
 // tierBit returns the PodInfo.tiers bit of a storage tier in a KV-cache
-// group. An unspecified group (-1) is group 0.
+// group. An unspecified group (-1) is group 0. Media arrive with vLLM's names:
+// the KV event decoder reports SGLang's CPU_PINNED and DISK as CPU and STORAGE.
 func tierBit(medium string, groupIdx int64) uint64 {
 	tier := tierOther
 	switch medium {
 	case "", MediumGPU:
 		tier = tierGPU
-	case MediumCPU, "CPU_PINNED": // SGLang's name for host memory
+	case MediumCPU:
 		tier = tierCPU
-	case MediumStorage, "DISK": // SGLang's name for its disk tier
+	case MediumStorage:
 		tier = tierStorage
 	}
 	var group int64
