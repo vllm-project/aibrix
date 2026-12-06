@@ -18,7 +18,7 @@ import json
 import math
 import time
 import uuid
-from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, cast
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, Union, cast
 
 from aibrix import envs
 from aibrix.batch.job_entity import BatchJob, BatchJobError, BatchJobErrorCode
@@ -53,6 +53,12 @@ UNREADABLE_COMPLETED_OUTPUT_PART_MESSAGE = (
 UNREADABLE_FAILED_ERROR_PART_MESSAGE = (
     "Failed to read failed request error part during batch finalization"
 )
+
+
+def _raise_if_error(result: Union[bool, BaseException]) -> bool:
+    if isinstance(result, BaseException):
+        raise result
+    return result
 
 
 class BatchStorageAdapter:
@@ -247,6 +253,30 @@ class BatchStorageAdapter:
                         for line_no, _ in pending
                     )
                 )
+            # Requests that did not lock are either done or held by another
+            # worker. Check them concurrently too, so a range of done requests
+            # (e.g. after a takeover) is not read one round trip at a time.
+            # A failed check is raised at its own line, as in the serial path,
+            # so the locked requests before it are still yielded first.
+            unlocked = [
+                line_no for (line_no, _), locked in zip(pending, locks) if not locked
+            ]
+            done_by_line: Dict[int, Union[bool, BaseException]] = {}
+            if len(pending) == 1:
+                # One request per batch keeps the serial path's call order.
+                if unlocked:
+                    done_by_line[unlocked[0]] = await is_request_done(
+                        self._get_request_meta_output_key(job, unlocked[0])
+                    )
+            elif unlocked:
+                done_flags = await asyncio.gather(
+                    *(
+                        is_request_done(self._get_request_meta_output_key(job, line_no))
+                        for line_no in unlocked
+                    ),
+                    return_exceptions=True,
+                )
+                done_by_line = dict(zip(unlocked, done_flags))
             for (line_no, line), locked in zip(pending, locks):
                 if locked:
                     request_data = JSON_PROFILER.profile(
@@ -262,9 +292,7 @@ class BatchStorageAdapter:
                         line_no=line_no,
                     )  # type:ignore[call-arg]
                     yield request_data
-                elif await is_request_done(
-                    self._get_request_meta_output_key(job, line_no)
-                ):
+                elif _raise_if_error(done_by_line[line_no]):
                     done += 1
                 else:
                     logger.debug(

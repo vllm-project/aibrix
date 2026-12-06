@@ -236,7 +236,18 @@ async def test_read_job_next_input_data_keeps_locking_behavior(mock_storage):
 class _FakeRequestLocks:
     """Lock state keyed by request index, behind adapter lock keys."""
 
-    def __init__(self, adapter, job, *, done=(), held=(), errors=(), delay_s=0.0):
+    def __init__(
+        self,
+        adapter,
+        job,
+        *,
+        done=(),
+        held=(),
+        errors=(),
+        delay_s=0.0,
+        done_errors=(),
+        done_delay_s=0.0,
+    ):
         self._index_by_key = {
             adapter._get_request_meta_output_key(job, i): i for i in range(128)
         }
@@ -244,6 +255,10 @@ class _FakeRequestLocks:
         self.held = set(held) | self.done
         self.errors = set(errors)
         self.delay_s = delay_s
+        self.done_errors = set(done_errors)
+        self.done_delay_s = done_delay_s
+        self.done_in_flight = 0
+        self.max_done_in_flight = 0
         self.lock_calls: list[int] = []
         self.done_calls: list[int] = []
         self.in_flight = 0
@@ -270,7 +285,16 @@ class _FakeRequestLocks:
     async def is_request_done(self, key):
         index = self._index_by_key[key]
         self.done_calls.append(index)
-        return index in self.done
+        self.done_in_flight += 1
+        self.max_done_in_flight = max(self.max_done_in_flight, self.done_in_flight)
+        try:
+            if self.done_delay_s:
+                await asyncio.sleep(self.done_delay_s)
+            if index in self.done_errors:
+                raise RuntimeError("metastore read failed")
+            return index in self.done
+        finally:
+            self.done_in_flight -= 1
 
 
 async def _read_with_fake_locks(adapter, job, locks, start_index, prefetch):
@@ -351,6 +375,64 @@ async def test_read_job_next_input_data_prefetch_overlaps_lock_round_trips(
     assert [r["_request_index"] for r in requests] == list(range(64))
     assert elapsed < 1.0  # Serial locking takes 64 x 50 ms = 3.2 s.
     assert locks.max_in_flight == 32
+
+
+@pytest.mark.asyncio
+async def test_read_job_next_input_data_prefetch_checks_done_requests_concurrently(
+    mock_storage,
+):
+    adapter = BatchStorageAdapter(mock_storage)
+    job = create_test_batch_job(total=64)
+    mock_storage.readline_iter.side_effect = _readline_iter_from_lines(
+        [json.dumps({"custom_id": f"r{i}"}) for i in range(64)]
+    )
+    # A takeover-like range: every request but the last is already done.
+    locks = _FakeRequestLocks(adapter, job, done=set(range(63)), done_delay_s=0.05)
+
+    started = time.monotonic()
+    requests = await _read_with_fake_locks(
+        adapter, job, locks, start_index=0, prefetch=32
+    )
+    elapsed = time.monotonic() - started
+
+    assert [(r["_request_index"], r["_done"]) for r in requests] == [(63, 63)]
+    assert locks.done_calls == list(range(63))
+    assert elapsed < 1.0  # Serial checks take 63 x 50 ms = 3.15 s.
+    assert locks.max_done_in_flight == 32
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefetch", [1, 32])
+async def test_read_job_next_input_data_done_check_error_keeps_line_order(
+    mock_storage, prefetch
+):
+    adapter = BatchStorageAdapter(mock_storage)
+    job = create_test_batch_job(total=6)
+    mock_storage.readline_iter.side_effect = _readline_iter_from_lines(
+        [json.dumps({"custom_id": f"r{i}"}) for i in range(6)]
+    )
+    # r1 is done, r3 is held and checking it fails; r4 and r5 are free.
+    locks = _FakeRequestLocks(adapter, job, done={1}, held={3}, done_errors={3})
+    yielded = []
+
+    with pytest.raises(RuntimeError, match="metastore read failed"):
+        with (
+            patch.object(adapter_module.envs, "BATCH_INPUT_LOCK_PREFETCH", prefetch),
+            patch(
+                "aibrix.batch.storage.adapter.is_request_locking_supported",
+                return_value=True,
+            ),
+            patch("aibrix.batch.storage.adapter.lock_request", locks.lock_request),
+            patch(
+                "aibrix.batch.storage.adapter.is_request_done", locks.is_request_done
+            ),
+        ):
+            async for item in adapter.read_job_next_input_data(job, start_index=0):
+                yielded.append((item["_request_index"], item["_done"]))
+
+    # Same as the serial path: requests before the failed line are yielded,
+    # requests after it are not.
+    assert yielded == [(0, 0), (2, 1)]
 
 
 @pytest.mark.asyncio
