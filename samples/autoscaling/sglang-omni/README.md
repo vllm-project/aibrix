@@ -25,8 +25,8 @@ stage for the scheduler whose load should drive scaling.
 
 | Deployment | Stage | Server argument |
 | --- | --- | --- |
-| `qwen3-omni` | `thinker` | `--stages.thinker.engine.enable_metrics=true` |
-| `qwen3-tts` | `tts_engine` | `--stages.tts_engine.engine.enable_metrics=true` |
+| `qwen3-omni` | `thinker` | `--thinker.engine.enable_metrics=true` |
+| `qwen3-tts` | `tts_engine` | `--tts_engine.engine.enable_metrics=true` |
 
 Enable metrics for only the chosen scheduler stage. Use one instance of that
 stage per Pod and keep SGLang's default reporting ranks. The direct `pod`
@@ -70,7 +70,7 @@ For the single-GPU run, deploy the TTS model as `qwen3-tts` and set
 3. Send concurrent requests through the Gateway using the model's serving
    example. For a controlled backlog, set `max_running_requests` to one on the
    chosen stage for this test (for TTS, use
-   `--stages.tts_engine.engine.max_running_requests=1`). Save the serving
+   `--tts_engine.engine.max_running_requests=1`). Save the serving
    example's request body as `request.json`. For TTS, with `base` set to the
    Gateway URL, run the following burst. Repeat while the second replica
    starts, check the responses, and confirm that the new replica serves
