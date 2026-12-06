@@ -27,6 +27,10 @@ from aibrix.storage.utils import ObjectMetadata
 
 # Internal multipart part flag: only parts carrying this marker may source their
 # bytes from a caller-provided local callback instead of remote staged storage.
+# Uploads whose mode is remembered at once. One bool per upload, so this only
+# has to outlast the uploads actually running; past it the oldest goes first.
+_MULTIPART_MODE_MEMORY = 256
+
 LOCAL_PART_PROVIDER_MARKER = "__aibrix_local_part__"
 LOCAL_PART_PROVIDER_MARKER_VALUE = 1
 
@@ -132,6 +136,9 @@ class BaseStorage(ABC):
                 f"{self.get_type().value} storage"
             )
         self._selected_list_ordering = selected_ordering
+        # upload_id -> whether its parts are stored as objects; see
+        # _is_emulated_multipart_upload.
+        self._multipart_modes: dict[str, bool] = {}
 
     @abstractmethod
     def get_type(self) -> StorageType:
@@ -550,6 +557,37 @@ class BaseStorage(ABC):
 
         return upload_id
 
+    async def _is_emulated_multipart_upload(self, upload_id: str) -> bool:
+        """Whether this upload keeps its parts as objects rather than natively.
+
+        Asked once per upload, not once per part. The answer cannot change
+        while an upload lives: ``create_multipart_upload`` writes the marker
+        object before it hands the upload_id out, the native path never writes
+        one, and it is removed only when the upload is completed or aborted,
+        after which no part may follow. A batch request is one part, so this
+        used to be a HEAD per request -- a thread hop, a loop wakeup and about
+        a tenth of a second of latency, for an answer that never moves.
+        """
+        remembered = self._multipart_modes.get(upload_id)
+        if remembered is not None:
+            return remembered
+        emulated = await self.object_exists(self._multipart_upload_key(upload_id))
+        if len(self._multipart_modes) >= _MULTIPART_MODE_MEMORY:
+            # Oldest first; a dict keeps insertion order.
+            del self._multipart_modes[next(iter(self._multipart_modes))]
+        self._multipart_modes[upload_id] = emulated
+        return emulated
+
+    def _forget_multipart_mode(self, upload_id: str) -> None:
+        """Drop what ``_is_emulated_multipart_upload`` remembers for an upload.
+
+        Called where an upload is cleaned up. An upload_id is a uuid4 or comes
+        from the backend, so it is never handed out twice and a stale entry
+        could not be read anyway; this keeps the memory honest rather than the
+        answer.
+        """
+        self._multipart_modes.pop(upload_id, None)
+
     async def upload_part(
         self,
         key: str,
@@ -572,8 +610,9 @@ class BaseStorage(ABC):
             ETag for the uploaded part
         """
         # Use native_upload_part if metadata object doesn't exist
-        if self.is_native_multipart_supported() and not await self.object_exists(
-            self._multipart_upload_key(upload_id)
+        if (
+            self.is_native_multipart_supported()
+            and not await self._is_emulated_multipart_upload(upload_id)
         ):
             return await self._native_upload_part(key, upload_id, part_number, data)
 
@@ -637,6 +676,7 @@ class BaseStorage(ABC):
             key: Object key/path
             upload_id: Upload ID from create_multipart_upload
         """
+        self._forget_multipart_mode(upload_id)
         # List and delete all objects related to this upload
         prefix = self._multipart_upload_key(upload_id, "")
         no_multipart_data = True

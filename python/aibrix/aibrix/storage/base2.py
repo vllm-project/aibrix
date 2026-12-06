@@ -256,6 +256,7 @@ class BaseStorage2(BaseStorage):
         upload_id: str,
     ) -> None:
         """Abort multipart upload with best-effort cleanup for base2 small parts."""
+        self._forget_multipart_mode(upload_id)
         prefix = self._multipart_upload_key(upload_id, "")
         no_multipart_data = True
         objects_to_delete: list[str] = []

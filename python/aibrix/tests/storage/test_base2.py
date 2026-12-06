@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import tos
 
+from aibrix.storage import base as base_module
 from aibrix.storage import base2 as base2_module
 from aibrix.storage.base import (
     LOCAL_PART_PROVIDER_MARKER,
@@ -1004,3 +1005,97 @@ class TestBackendBulkDelete:
 
         with pytest.raises(ValueError, match="Failed to delete TOS objects"):
             await storage.delete_objects(["a", "b"])
+
+
+class CountingExistsStorage(NativeMultipartTestStorage):
+    """Records every existence check, which is what upload_part used to repeat."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.object_exists_calls: list[str] = []
+
+    async def object_exists(self, key: str) -> bool:
+        self.object_exists_calls.append(key)
+        return await super().object_exists(key)
+
+
+def _marker_checks(storage: CountingExistsStorage, upload_id: str) -> list[str]:
+    return [
+        key
+        for key in storage.object_exists_calls
+        if key == storage._multipart_upload_key(upload_id)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_upload_part_asks_once_which_mode_an_upload_is_in():
+    """One part per batch request, so this check used to be a HEAD per request."""
+    storage = CountingExistsStorage(multipart_threshold=1024)
+    upload_id = await storage.create_multipart_upload("out.jsonl", small_parts=True)
+
+    for part_number in range(1, 9):
+        await storage.upload_part("out.jsonl", upload_id, part_number, b"line\n")
+
+    assert len(_marker_checks(storage, upload_id)) == 1
+    # Every part still landed as its own object, which is the emulated path.
+    assert storage.native_upload_part_calls == []
+    for part_number in range(1, 9):
+        assert (
+            storage._multipart_upload_part_key(upload_id, part_number)
+            in storage.objects
+        )
+
+
+@pytest.mark.asyncio
+async def test_upload_part_remembers_a_native_upload_too():
+    storage = CountingExistsStorage(multipart_threshold=1024)
+    upload_id = await storage.create_multipart_upload("out.jsonl")
+
+    for part_number in range(1, 5):
+        await storage.upload_part("out.jsonl", upload_id, part_number, b"line\n")
+
+    assert len(_marker_checks(storage, upload_id)) == 1
+    # Remembering the answer must not move the upload off the native path.
+    assert len(storage.native_upload_part_calls) == 4
+
+
+@pytest.mark.asyncio
+async def test_two_uploads_do_not_share_a_remembered_mode():
+    storage = CountingExistsStorage(multipart_threshold=1024)
+    emulated = await storage.create_multipart_upload("a.jsonl", small_parts=True)
+    native = await storage.create_multipart_upload("b.jsonl")
+
+    await storage.upload_part("a.jsonl", emulated, 1, b"a\n")
+    await storage.upload_part("b.jsonl", native, 1, b"b\n")
+    await storage.upload_part("a.jsonl", emulated, 2, b"a\n")
+    await storage.upload_part("b.jsonl", native, 2, b"b\n")
+
+    assert len(_marker_checks(storage, emulated)) == 1
+    assert len(_marker_checks(storage, native)) == 1
+    assert storage._multipart_upload_part_key(emulated, 2) in storage.objects
+    assert len(storage.native_upload_part_calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_aborting_an_upload_forgets_its_mode():
+    storage = CountingExistsStorage(multipart_threshold=1024)
+    upload_id = await storage.create_multipart_upload("out.jsonl", small_parts=True)
+    await storage.upload_part("out.jsonl", upload_id, 1, b"line\n")
+
+    await storage.abort_multipart_upload("out.jsonl", upload_id)
+
+    assert upload_id not in storage._multipart_modes
+
+
+@pytest.mark.asyncio
+async def test_remembered_modes_stay_bounded():
+    storage = CountingExistsStorage(multipart_threshold=1024)
+    limit = base_module._MULTIPART_MODE_MEMORY
+
+    for index in range(limit + 10):
+        await storage._is_emulated_multipart_upload(f"upload-{index}")
+
+    assert len(storage._multipart_modes) == limit
+    # The oldest went first.
+    assert "upload-0" not in storage._multipart_modes
+    assert f"upload-{limit + 9}" in storage._multipart_modes
