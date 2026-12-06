@@ -33,7 +33,7 @@ spec:
               . /opt/aibrix-omni/bin/activate
               uv pip install --prerelease=allow "sglang-omni==0.2.0"
               uv pip install --no-deps sox einops qwen-tts==0.1.1
-              model_path="$(hf download "$MODEL_ID" --revision "$MODEL_REVISION")"
+              model_path="$(hf download --quiet "$MODEL_ID" --revision "$MODEL_REVISION")"
               exec sgl-omni serve \
                 --model-path "$model_path" \
                 --model-name qwen3-tts \

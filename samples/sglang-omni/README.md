@@ -95,8 +95,8 @@ be a playable 24 kHz mono WAV.
 
 ```bash
 curl -fsSL --connect-timeout 10 --max-time 45 'https://huggingface.co/datasets/zhaochenyang20/seed-tts-eval-mini/resolve/0df0b57b45253d5a9fa0b0e98846642f235f828e/en/prompt-wavs/common_voice_en_10119832.wav' -o "$results/reference.wav"
-reference="data:audio/wav;base64,$(base64 < "$results/reference.wav" | tr -d '\r\n')"
-jq -n --arg reference "$reference" '{
+{ printf 'data:audio/wav;base64,'; base64 < "$results/reference.wav" | tr -d '\r\n'; } > "$results/reference-data-url.txt"
+jq -n --rawfile reference "$results/reference-data-url.txt" '{
   model: "qwen3-tts",
   input: "This is a speech synthesis test for A I Brix.",
   references: [{audio_path: $reference, text: "We asked over twenty different people, and they all said it was his."}],
@@ -159,8 +159,8 @@ use the clip from the ASR example. Send the following request directly first,
 then through the Gateway. Set `stream` to `true` and repeat to verify SSE.
 
 ```bash
-audio="data:audio/wav;base64,$(base64 < "$results/cars.wav" | tr -d '\r\n')"
-jq -n --arg audio "$audio" '{
+{ printf 'data:audio/wav;base64,'; base64 < "$results/cars.wav" | tr -d '\r\n'; } > "$results/audio-data-url.txt"
+jq -n --rawfile audio "$results/audio-data-url.txt" '{
   model: "qwen3-omni", messages: [], audios: [$audio], modalities: ["text"], stream: false
 }' | curl -sSN -i --max-time 300 "$base/v1/chat/completions" -H 'Content-Type: application/json' --data-binary @-
 ```
