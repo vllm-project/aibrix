@@ -155,14 +155,22 @@ for example on ``.metadata.annotations.api-approved.kubernetes.io``,
 directory, which Helm never upgrades or deletes, and the documented
 ``helm upgrade eg`` runs with ``crds.enabled=false``, so taking the
 conflicting fields over with a dedicated field manager is safe for this file
-only. Verify the managers first, and abort if anything else manages these
-CRDs:
+only. This recipe is only needed on a Helm-installed Envoy Gateway: a
+Kustomize install owns these CRDs through kubectl (the ``kubectl`` or
+``kubectl-client-side-apply`` managers) and does not need this step. Verify
+the managers first, and abort if anything else manages these CRDs:
 
 .. code:: bash
 
+    # Run both steps inside ( ... ) so an abort exits the subshell only:
+    # the recipe stops, step 2 does not run, and your interactive shell
+    # stays open.
+    (
     # 1. List the field managers of every CRD in the bundle. CRDs that are new
     #    in the target release do not exist yet, so skip them. Continue only
-    #    if every listed manager is "helm" or "kube-apiserver" (status).
+    #    if every listed manager is "helm", "kube-apiserver" (status) or
+    #    "envoy-gateway-crds" (this recipe already applied here, so a re-run
+    #    is safe).
     MANAGERS=$(kubectl get -f gateway-crds-v1.9.4.yaml -o name --ignore-not-found \
       | grep '^customresourcedefinition.apiextensions.k8s.io/' \
       | xargs -I{} kubectl get {} \
@@ -171,7 +179,7 @@ CRDs:
     echo "$MANAGERS"
     for M in $MANAGERS; do
       case "$M" in
-        helm|kube-apiserver) ;;
+        helm|kube-apiserver|envoy-gateway-crds) ;;
         *) echo "unexpected field manager: $M"; \
            echo "aborting: coordinate the CRD upgrade with its owner"; exit 1 ;;
       esac
@@ -181,8 +189,10 @@ CRDs:
     #    scoped to this file only.
     kubectl apply --server-side --force-conflicts \
       --field-manager=envoy-gateway-crds -f gateway-crds-v1.9.4.yaml
+    )
 
-If step 1 aborts, do not run step 2 and do not retry with plain
+If step 1 aborts, the subshell exits before step 2 runs and your interactive
+shell stays open. Do not run step 2 by hand and do not retry with plain
 ``--force-conflicts``: the upgrade must then be coordinated with the other
 manager's owner. After a successful apply,
 ``gateways.gateway.networking.k8s.io`` reports the new bundle version and the
