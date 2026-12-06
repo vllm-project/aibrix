@@ -307,12 +307,13 @@ func (r *RayClusterFleetReconciler) getNewReplicaSet(ctx context.Context, d *orc
 }
 
 // updateRevisionAndStatus saves the revision annotation set by
-// SetDeploymentRevision, then the status. Unlike a Deployment's status update,
-// a CRD's status subresource keeps only .status, so the annotation is saved
-// with a merge patch of that one annotation. A full update would also write
-// back the spec as the controller decoded it, dropping explicit zero values
-// such as minReadySeconds: 0 and bumping the generation. The patch returns the
-// stored status, so the in-memory status is restored before it is written.
+// SetDeploymentRevision, then the status if it changed. Unlike a Deployment's
+// status update, a CRD's status subresource keeps only .status, so the
+// annotation is saved with a merge patch of that one annotation. A full update
+// would also write back the spec as the controller decoded it, dropping
+// explicit zero values such as minReadySeconds: 0 and bumping the generation.
+// The patch returns the stored status, so the in-memory status is restored
+// before it is written.
 func (r *RayClusterFleetReconciler) updateRevisionAndStatus(ctx context.Context, d *orchestrationv1alpha1.RayClusterFleet, revisionChanged, statusChanged bool) error {
 	if revisionChanged {
 		patch, err := json.Marshal(map[string]any{
@@ -329,7 +330,7 @@ func (r *RayClusterFleetReconciler) updateRevisionAndStatus(ctx context.Context,
 		}
 		d.Status = *status
 	}
-	if revisionChanged || statusChanged {
+	if statusChanged {
 		return r.Status().Update(ctx, d)
 	}
 	return nil
