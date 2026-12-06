@@ -112,14 +112,7 @@ func (ef *EngineMetricsFetcher) FetchTypedMetric(ctx context.Context, endpoint, 
 		return nil, fmt.Errorf("metric %s is not a raw pod metric, use FetchAllTypedMetrics for complex queries", metricName)
 	}
 
-	mappingEngine := engineType
-	omniStageGauge := engineType == EngineNameSGLangOmni &&
-		(metricName == NumRequestsWaiting || metricName == NumRequestsRunning)
-	if omniStageGauge {
-		// AIBrix PodAutoscaler can use one SGLang-Omni stage. The Gateway
-		// bulk scraper uses the engine mappings in the registry.
-		mappingEngine = EngineNameSGLang
-	}
+	mappingEngine := directPodMetricMappingEngine(engineType, metricName)
 	rawMetricName, exists := metricDef.EngineMetricsNameMapping[mappingEngine]
 	if !exists {
 		return nil, fmt.Errorf("metric %s not supported for engine type %s", metricName, engineType)
@@ -164,12 +157,22 @@ func (ef *EngineMetricsFetcher) FetchTypedMetric(ctx context.Context, endpoint, 
 		return metricValue, nil
 	}
 
-	if omniStageGauge && lastErr != nil {
+	if mappingEngine != engineType && lastErr != nil {
 		return nil, fmt.Errorf("failed to fetch typed metric %s from engine endpoint %s after %d attempts: %w",
 			metricName, identifier, ef.config.MaxRetries+1, lastErr)
 	}
 	return nil, fmt.Errorf("failed to fetch typed metric %s from engine endpoint %s after %d attempts",
 		metricName, identifier, ef.config.MaxRetries+1)
+}
+
+// directPodMetricMappingEngine selects the registry key for a direct Pod scrape.
+// SGLang-Omni reuses the SGLang metric names for its validated stage request gauges.
+func directPodMetricMappingEngine(engineType, metricName string) string {
+	if engineType == EngineNameSGLangOmni &&
+		(metricName == NumRequestsWaiting || metricName == NumRequestsRunning) {
+		return EngineNameSGLang
+	}
+	return engineType
 }
 
 // FetchRawMetric fetches a metric by its raw Prometheus name from an explicit metrics URL,
