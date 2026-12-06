@@ -329,3 +329,107 @@ func TestManagerStartWaitsForReady(t *testing.T) {
 		t.Fatalf("pod turned Ready after Start: subscribed=%v, starts=%d; want a subscription", exists, *starts)
 	}
 }
+
+// TestManagerPodUpdateContainerRestart checks that a container restart inside a
+// pod that keeps its IP is handled as a new pod: the old subscription ends, the
+// pod's prefixes are purged once, and a new subscription starts when the pod is
+// Ready again (issue #3728). Updates without a restart keep both.
+func TestManagerPodUpdateContainerRestart(t *testing.T) {
+	engine := func(restarts int32) v1.ContainerStatus {
+		return v1.ContainerStatus{Name: "vllm", RestartCount: restarts}
+	}
+	sidecar := func(restarts int32) v1.ContainerStatus {
+		return v1.ContainerStatus{Name: "sidecar", RestartCount: restarts}
+	}
+	// All containers share the pod's readiness; a pod is Ready only when all its
+	// containers are.
+	pod := func(isReady bool, statuses []v1.ContainerStatus) *v1.Pod {
+		p := updateTestPod()
+		setPodReady(p, isReady)
+		for i := range statuses {
+			statuses[i].Ready = isReady
+		}
+		p.Status.ContainerStatuses = statuses
+		return p
+	}
+	ready := func(statuses ...v1.ContainerStatus) *v1.Pod { return pod(true, statuses) }
+	notReady := func(statuses ...v1.ContainerStatus) *v1.Pod { return pod(false, statuses) }
+
+	tests := []struct {
+		name string
+		// The subscribed pod, then the updates the gateway receives, in order.
+		pods []*v1.Pod
+		// Whether a container restarted: the pod's prefixes are purged once and
+		// its subscription replaced, or neither happens.
+		restart bool
+	}{
+		{
+			// As the kubelet reports an engine container that exits: it
+			// terminates, starts again with a higher count while the pod is not
+			// Ready, then the pod turns Ready.
+			name:    "engine restarts in place",
+			pods:    []*v1.Pod{ready(engine(0)), notReady(engine(0)), notReady(engine(1)), ready(engine(1))},
+			restart: true,
+		},
+		{
+			name:    "readiness flap without a restart",
+			pods:    []*v1.Pod{ready(engine(0)), notReady(engine(0)), ready(engine(0))},
+			restart: false,
+		},
+		{
+			// Every container counts: which one runs the engine is not known.
+			name:    "another container restarts",
+			pods:    []*v1.Pod{ready(engine(0), sidecar(0)), notReady(engine(0), sidecar(0)), ready(engine(0), sidecar(1))},
+			restart: true,
+		},
+		{
+			// The count may be reset to 0 when a node restart clears the
+			// container runtime's state.
+			name:    "restart count reset to 0",
+			pods:    []*v1.Pod{ready(engine(2)), notReady(engine(0)), ready(engine(0))},
+			restart: true,
+		},
+		{
+			// A container is compared only when both updates carry its status.
+			// A Ready pod without statuses does not occur; it isolates the rule.
+			// The count is 1 so that a missing status read as 0 would differ.
+			name:    "container statuses appear",
+			pods:    []*v1.Pod{ready(), ready(engine(1))},
+			restart: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m, indexer := newUpdateTestManager(t)
+			starts := countSubscriberStarts(m)
+			key := "default/relabeled"
+			if err := m.subscribeToPod(m.ctx, key, podInfoFromPod(tt.pods[0])); err != nil {
+				t.Fatal(err)
+			}
+			oldClient, _ := m.subscribers.Load(key)
+			for i := 1; i < len(tt.pods); i++ {
+				m.OnPodUpdate(tt.pods[i-1], tt.pods[i])
+			}
+			client, exists := m.subscribers.Load(key)
+			if !exists {
+				t.Fatal("the pod is Ready again but not subscribed")
+			}
+			if !tt.restart {
+				if len(indexer.removePrefixCalls) != 0 {
+					t.Fatalf("purges = %+v, want none", indexer.removePrefixCalls)
+				}
+				if client != oldClient || *starts != 1 || !client.IsConnected() {
+					t.Fatalf("the subscription was replaced or stopped (starts=%d)", *starts)
+				}
+				return
+			}
+			wantPurge := []removePrefixCall{{"old-model", 11, key}}
+			if !reflect.DeepEqual(indexer.removePrefixCalls, wantPurge) {
+				t.Fatalf("purges = %+v, want %+v", indexer.removePrefixCalls, wantPurge)
+			}
+			if client == oldClient || *starts != 2 || oldClient.IsConnected() {
+				t.Fatalf("the subscription was not replaced (starts=%d)", *starts)
+			}
+		})
+	}
+}
