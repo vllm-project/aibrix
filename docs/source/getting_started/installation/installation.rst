@@ -147,7 +147,58 @@ requirements before upgrading.
       | xargs kubectl wait --for=condition=Established --timeout=5m
 
 Resolve any field-ownership conflict before continuing; do not blindly force
-ownership away from another controller. Then choose the matching controller path.
+ownership away from another controller. On a Helm-installed Envoy Gateway the
+CRD apply above can stop with conflicts against the ``helm`` field manager,
+for example on ``.metadata.annotations.api-approved.kubernetes.io``,
+``.metadata.annotations.gateway.networking.k8s.io/bundle-version`` and
+``.spec.versions``. The v1.2.8 chart installed these CRDs from its ``crds/``
+directory, which Helm never upgrades or deletes, and the documented
+``helm upgrade eg`` runs with ``crds.enabled=false``, so taking the
+conflicting fields over with a dedicated field manager is safe for this file
+only. This recipe is only needed on a Helm-installed Envoy Gateway: a
+Kustomize install owns these CRDs through kubectl (the ``kubectl`` or
+``kubectl-client-side-apply`` managers) and does not need this step. Verify
+the managers first, and abort if anything else manages these CRDs:
+
+.. code:: bash
+
+    # Run both steps inside ( ... ) so an abort exits the subshell only:
+    # the recipe stops, step 2 does not run, and your interactive shell
+    # stays open.
+    (
+    # 1. List the field managers of every CRD in the bundle. CRDs that are new
+    #    in the target release do not exist yet, so skip them. Continue only
+    #    if every listed manager is "helm", "kube-apiserver" (status) or
+    #    "envoy-gateway-crds" (this recipe already applied here, so a re-run
+    #    is safe).
+    MANAGERS=$(kubectl get -f gateway-crds-v1.9.4.yaml -o name --ignore-not-found \
+      | grep '^customresourcedefinition.apiextensions.k8s.io/' \
+      | xargs -I{} kubectl get {} \
+        -o jsonpath='{range .metadata.managedFields[*]}{.manager}{"\n"}{end}' \
+      | sort -u)
+    echo "$MANAGERS"
+    for M in $MANAGERS; do
+      case "$M" in
+        helm|kube-apiserver|envoy-gateway-crds) ;;
+        *) echo "unexpected field manager: $M"; \
+           echo "aborting: coordinate the CRD upgrade with its owner"; exit 1 ;;
+      esac
+    done
+
+    # 2. Take over the conflicting fields with a dedicated field manager,
+    #    scoped to this file only.
+    kubectl apply --server-side --force-conflicts \
+      --field-manager=envoy-gateway-crds -f gateway-crds-v1.9.4.yaml
+    )
+
+If step 1 aborts, the subshell exits before step 2 runs and your interactive
+shell stays open. Do not run step 2 by hand and do not retry with plain
+``--force-conflicts``: the upgrade must then be coordinated with the other
+manager's owner. After a successful apply,
+``gateways.gateway.networking.k8s.io`` reports the new bundle version and the
+``safe-upgrades.gateway.networking.k8s.io`` admission policy is present.
+
+Then choose the matching controller path.
 
 For a **Helm-owned Envoy Gateway**, keep its actual release name and namespace
 (the example uses ``eg`` in ``envoy-gateway-system``). Save explicit user values,
@@ -189,6 +240,20 @@ the checkout's dependency and wait for its controller:
     proxy is refusing the new controller's configuration: a Ready Pod or
     passing traffic then proves only the previously accepted configuration,
     so complete the proxy roll promptly instead of leaving the window open.
+
+Expect the rollout itself to be best-effort, not zero-downtime. The default
+manifests and chart run one gateway-plugins replica and one proxy replica with
+``maxUnavailable: 1``, so the old Pod is removed as the new one starts and
+requests fail until the replacement is ready. In a measured kind upgrade this
+caused several seconds of HTTP 500s, plus connection refusals while no proxy
+Pod was ready (`#3719 <https://github.com/vllm-project/aibrix/issues/3719>`_,
+closed because the single-replica default is a development setting). For
+upgrades that must not drop traffic, use the production settings in
+:ref:`deploying-gateway`: multiple replicas, ``gatewayPlugin.gracefulShutdown``
+and ``gateway.envoyProxy.gracefulShutdown``. Even with those, expect a handful
+of failed requests and cut streams at the moment the new gateway policies are
+applied to the running proxy, and when the old gateway-plugins Pod is removed
+after its replacement is ready.
 
 Only after the target controller is available, update AIBrix CRDs and upgrade
 the AIBrix chart. Preserve your own reviewed AIBrix values, including image
