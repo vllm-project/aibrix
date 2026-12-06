@@ -540,9 +540,14 @@ async def test_put_object_preserves_parent_timestamp_order_on_hierarchical_overw
     monkeypatch.setattr("aibrix.storage.redis.time.time", lambda: next(times))
 
     await storage.put_object("batchjob/job-a", b"v1")
+    trips_for_insert = fake_redis.round_trips
     await storage.put_object("batchjob/job-a", b"v2")
 
-    assert fake_redis.zscore_calls == 1
+    # The score is read back in the same pipeline as the write, so an
+    # overwrite costs no more trips than the insert.
+    assert fake_redis.zscore_calls == 2
+    assert trips_for_insert == 2
+    assert fake_redis.round_trips == 4
     assert fake_redis.zsets["timestamps:all"] == {"batchjob/job-a": 100.0}
     assert fake_redis.sets["batchjob:index"] == {"job-a"}
     assert fake_redis.zsets["timestamps:batchjob"] == {"job-a": 100.0}
@@ -551,7 +556,7 @@ async def test_put_object_preserves_parent_timestamp_order_on_hierarchical_overw
 
 
 @pytest.mark.asyncio
-async def test_put_object_skips_zscore_on_first_insert(monkeypatch):
+async def test_put_object_pipelines_hierarchical_first_insert(monkeypatch):
     storage = RedisStorage()
     fake_redis = _build_upgrade_fake()
     fake_redis.zsets = {"timestamps:all": {}}
@@ -564,7 +569,9 @@ async def test_put_object_skips_zscore_on_first_insert(monkeypatch):
 
     await storage.put_object("batchjob/job-a", b"v1")
 
-    assert fake_redis.zscore_calls == 0
+    # SET, ZADD, ZSCORE and SADD share one trip; the parent score needs the
+    # ZSCORE reply, so it takes a second.
+    assert fake_redis.round_trips == 2
     assert fake_redis.zsets["timestamps:all"] == {"batchjob/job-a": 123.0}
     assert fake_redis.sets["batchjob:index"] == {"job-a"}
     assert fake_redis.zsets["timestamps:batchjob"] == {"job-a": 123.0}
