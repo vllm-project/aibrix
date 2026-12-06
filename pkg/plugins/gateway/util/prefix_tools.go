@@ -81,20 +81,25 @@ func RequestPromptText(requestID string, field json.RawMessage) string {
 		return text
 	}
 
-	if text, ok := TextPartsText(raw); ok {
+	// An empty array has no prompt text.
+	if raw[0] == '[' && raw[len(raw)-1] == ']' && len(bytes.TrimSpace(raw[1:len(raw)-1])) == 0 {
+		return ""
+	}
+	if text, ok := TextPartsText(raw, ' '); ok {
 		return text
 	}
 	return canonicalRequestFieldText(requestID, raw)
 }
 
-// TextPartsText joins the texts of a content-part array made only of "text" parts, which
-// chat templates render like the same text sent as a string. ok is false for anything else.
-func TextPartsText(raw json.RawMessage) (text string, ok bool) {
+// TextPartsText joins the texts of a content-part array made only of "text" parts with sep,
+// which chat templates render like the same text sent as a string. ok is false for anything
+// else, including an empty array.
+func TextPartsText(raw json.RawMessage, sep byte) (text string, ok bool) {
 	if len(raw) == 0 || raw[0] != '[' {
 		return "", false
 	}
 	// Content parts are objects; skip decoding anything else, such as a token-id array.
-	if rest := bytes.TrimLeft(raw[1:], " \t\r\n"); len(rest) == 0 || (rest[0] != '{' && rest[0] != ']') {
+	if rest := bytes.TrimLeft(raw[1:], " \t\r\n"); len(rest) == 0 || rest[0] != '{' {
 		return "", false
 	}
 	var blocks []struct {
@@ -114,7 +119,7 @@ func TextPartsText(raw json.RawMessage) (text string, ok bool) {
 			continue
 		}
 		if hasText {
-			builder.WriteByte(' ')
+			builder.WriteByte(sep)
 		}
 		builder.WriteString(block.Text)
 		hasText = true

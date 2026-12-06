@@ -144,8 +144,8 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: "/v1/chat/completions",
 			requestBody: []byte(`{"model": "llama2-7b", "messages": [{"role": "system", "content": "this is system"},{"role": "user", "content": [{"type": "text", "text": "say this is test"}, {"type": "text", "text": "say this is test"}]}]}`),
 			model:       "llama2-7b",
-			// Text-only parts are joined like a string, so they match the same prompt sent as a string (#3657).
-			messages:   "this is system say this is test say this is test",
+			// Text-only parts are joined with "\n" like vLLM does, so they match the same prompt sent as a string (#3657).
+			messages:   "this is system say this is test\nsay this is test",
 			statusCode: envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -3393,10 +3393,17 @@ func TestChatPrefixText_TextPartsMatchString(t *testing.T) {
 		"parts":         `[{"type":"text","text":"you are a helpful assistant"}]`,
 		"keys reversed": `[{"text":"you are a helpful assistant","type":"text"}]`,
 		"spaces":        "[ {\"type\": \"text\",\n \"text\": \"you are a helpful assistant\"} ]",
-		"split parts":   `[{"type":"text","text":"you are a"},{"type":"text","text":"helpful assistant"}]`,
 	} {
 		assert.Equal(t, want, chatPrefixText(t, body(content)), name)
 	}
+
+	// vLLM joins split parts with "\n", so they match that string, not the one with a space.
+	split := chatPrefixText(t, body(`[{"type":"text","text":"you are a"},{"type":"text","text":"helpful assistant"}]`))
+	assert.Equal(t, chatPrefixText(t, body(`"you are a\nhelpful assistant"`)), split)
+	assert.NotEqual(t, want, split)
+
+	// An empty array has no parts: it keeps its raw bytes.
+	assert.Equal(t, "[ ] hi", chatPrefixText(t, body(`[ ]`)))
 
 	// A non-text part keeps the raw bytes: decoding large images or token-id arrays per
 	// request would cost milliseconds.
