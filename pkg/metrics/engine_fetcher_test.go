@@ -31,6 +31,118 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Match the model path reported by Omni when the engine is started with local weights.
+const omniRequestGauges = `# TYPE vllm_omni:num_requests_running gauge
+vllm_omni:num_requests_running{model_name="/models/Wan"} 1
+# TYPE vllm_omni:num_requests_waiting gauge
+vllm_omni:num_requests_waiting{model_name="/models/Wan"} 4
+`
+
+func TestEngineMetricsFetcher_VLLMOmniRequestGauges(t *testing.T) {
+	const vllmRunning = `# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{model_name="/models/Wan"} 0
+`
+	const vllmWaiting = `# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{model_name="/models/Wan"} 2
+`
+	const omniWaitingZero = `# TYPE vllm_omni:num_requests_waiting gauge
+vllm_omni:num_requests_waiting{model_name="/models/Wan"} 0
+`
+	tests := []struct {
+		name, engine, payload string
+		want                  map[string]float64
+	}{
+		{"explicit Omni", "vllm-omni", omniRequestGauges, map[string]float64{NumRequestsRunning: 1, NumRequestsWaiting: 4}},
+		{"default vLLM reads Omni-only scrape", EngineNameVLLM, omniRequestGauges, map[string]float64{NumRequestsRunning: 1, NumRequestsWaiting: 4}},
+		{"default vLLM prefers Omni when both families are present", EngineNameVLLM, vllmRunning + vllmWaiting + omniRequestGauges, map[string]float64{NumRequestsRunning: 1, NumRequestsWaiting: 4}},
+		{"explicit Omni prefers pipeline metrics", "vllm-omni", vllmRunning + vllmWaiting + omniRequestGauges, map[string]float64{NumRequestsRunning: 1, NumRequestsWaiting: 4}},
+		{"default vLLM resolves each family separately and keeps an Omni zero", EngineNameVLLM, vllmRunning + vllmWaiting + omniWaitingZero, map[string]float64{NumRequestsRunning: 0, NumRequestsWaiting: 0}},
+		{"Omni header alone falls back to vLLM", EngineNameVLLM, vllmRunning + vllmWaiting + "# TYPE vllm_omni:num_requests_waiting gauge\n", map[string]float64{NumRequestsRunning: 0, NumRequestsWaiting: 2}},
+		{"vLLM-only scrape keeps vLLM samples", EngineNameVLLM, vllmRunning + vllmWaiting, map[string]float64{NumRequestsRunning: 0, NumRequestsWaiting: 2}},
+		{"both request families missing", EngineNameVLLM, "process_start_time_seconds 42\n", nil},
+		{"explicit Omni does not read vLLM", "vllm-omni", vllmRunning + vllmWaiting, nil},
+		{"SGLang does not read Omni", EngineNameSGLang, omniRequestGauges, nil},
+	}
+	fetcher := NewEngineMetricsFetcherWithConfig(EngineMetricsFetcherConfig{Timeout: time.Second})
+	requested := []string{NumRequestsRunning, NumRequestsWaiting}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server := setupMockServer(tc.payload, http.StatusOK, 0)
+			defer server.Close()
+			endpoint := strings.TrimPrefix(server.URL, "http://")
+
+			bulk, err := fetcher.FetchAllTypedMetrics(context.Background(), endpoint, tc.engine, "omni-pod", requested)
+			require.NoError(t, err)
+			assert.Len(t, bulk.ModelMetrics, len(tc.want))
+			assert.Len(t, bulk.Errors, len(requested)-len(tc.want))
+
+			for _, metric := range requested {
+				single, err := fetcher.FetchTypedMetric(context.Background(), endpoint, tc.engine, "omni-pod", metric)
+				batch := bulk.ModelMetrics["/models/Wan/"+metric]
+				want, present := tc.want[metric]
+				if !present {
+					assert.Error(t, err, metric)
+					assert.Nil(t, batch, metric)
+					continue
+				}
+				if assert.NoError(t, err, metric) {
+					assert.Equal(t, want, single.GetSimpleValue(), metric)
+				}
+				if assert.NotNil(t, batch, metric) {
+					assert.Equal(t, want, batch.GetSimpleValue(), metric)
+				}
+			}
+		})
+	}
+}
+
+func TestEngineMetricsFetcher_VLLMOmniBulkKeepsOmniFamilies(t *testing.T) {
+	payload := omniRequestGauges + "# TYPE unrelated gauge\nunrelated not-a-number\n"
+	server := setupMockServer(payload, http.StatusOK, 0)
+	defer server.Close()
+	endpoint := strings.TrimPrefix(server.URL, "http://")
+	fetcher := NewEngineMetricsFetcherWithConfig(EngineMetricsFetcherConfig{Timeout: time.Second})
+
+	for _, engine := range []string{EngineNameVLLM, "vllm-omni"} {
+		result, err := fetcher.FetchAllTypedMetrics(context.Background(), endpoint, engine, "omni-pod", []string{NumRequestsWaiting})
+		require.NoError(t, err)
+		require.Empty(t, result.Errors)
+		require.Contains(t, result.ModelMetrics, "/models/Wan/"+NumRequestsWaiting)
+		assert.Equal(t, 4.0, result.ModelMetrics["/models/Wan/"+NumRequestsWaiting].GetSimpleValue())
+	}
+}
+
+func TestEngineMetricsFetcher_VLLMOmniPreferenceDoesNotApplyToModelClaim(t *testing.T) {
+	server := setupMockServer(omniRequestGauges, http.StatusOK, 0)
+	defer server.Close()
+	endpoint := strings.TrimPrefix(server.URL, "http://")
+	fetcher := NewEngineMetricsFetcherWithConfig(EngineMetricsFetcherConfig{Timeout: time.Second})
+
+	result, err := fetcher.FetchModelTypedMetrics(context.Background(), endpoint, EngineNameVLLM, "claim-pod", "/models/Wan", []string{NumRequestsWaiting})
+	require.NoError(t, err)
+	assert.Equal(t, EngineNameVLLM, result.EngineType)
+	assert.Empty(t, result.ModelMetrics)
+	require.Len(t, result.Errors, 1)
+	assert.ErrorContains(t, result.Errors[0], "vllm:num_requests_waiting")
+}
+
+func TestEngineMetricsFetcher_VLLMOmniNilFamilyIsMissing(t *testing.T) {
+	const primary = "vllm:num_requests_waiting"
+	fetcher := NewEngineMetricsFetcher()
+	families := map[string]*dto.MetricFamily{primary: nil}
+	metric := Metrics[NumRequestsWaiting]
+
+	require.NotPanics(t, func() {
+		_, err := fetcher.parseMetricFromFamily(families, primary, EngineNameVLLM, metric)
+		assert.ErrorContains(t, err, "not found")
+	})
+	require.NotPanics(t, func() {
+		_, err := fetcher.parseModelMetricsFromFamily(families, primary, metric, "")
+		assert.ErrorContains(t, err, "not found")
+	})
+}
+
 // Mock Prometheus metrics response
 const mockVllmMetrics = `# HELP vllm_num_requests_running Number of requests currently running on GPU.
 # TYPE vllm_num_requests_running gauge
