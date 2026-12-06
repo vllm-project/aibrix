@@ -1,13 +1,16 @@
 # Scale SGLang-Omni on scheduler queue depth
 
-The PodAutoscaler reads native SGLang-Omni request gauges from the model
-server's `/metrics`.
+The PodAutoscaler's `pod` source reads registered native SGLang gauges from
+the model server's `/metrics` when the server exposes them for one SGLang-Omni
+scheduler stage.
 Set `model.aibrix.ai/engine: sglang-omni` on the Deployment's Pods.
 
 | PodAutoscaler target | SGLang-Omni gauge | Measurement |
 | --- | --- | --- |
 | `num_requests_waiting` | `sglang:num_queue_reqs` | Waiting requests at the selected scheduler stage |
 | `num_requests_running` | `sglang:num_running_reqs` | Running requests at the selected scheduler stage |
+| `kv_cache_usage_perc` | `sglang:token_usage` | KV cache fraction at the selected stage, where 1 means 100 percent |
+| `avg_generation_throughput_toks_per_s` | `sglang:gen_throughput` | Tokens generated per second at the selected stage |
 
 ## Enable one scheduler stage
 
@@ -27,10 +30,10 @@ stage for the scheduler whose load should drive scaling.
 
 Enable metrics for only the chosen scheduler stage. Use one instance of that
 stage per Pod and keep SGLang's default reporting ranks. The direct `pod`
-source expects one stage and one total per gauge after independent SGLang
-DP queues are aggregated. A sample of zero means an empty queue or an idle
-scheduler. A missing gauge or multiple stage totals produces a collection
-error. The selected stage counts its own requests.
+source expects one stage and one value per gauge after SGLang rank
+aggregation. For queue depth, zero means an empty queue. A missing gauge or
+several stage values produce a collection error. The selected stage counts
+its own requests.
 Whole-pipeline queue depth would require request deduplication across stages
 at the model server. To monitor several stages and scale on just one,
 configure Prometheus Adapter to expose a scalar per Pod for that stage and

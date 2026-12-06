@@ -112,7 +112,7 @@ func (ef *EngineMetricsFetcher) FetchTypedMetric(ctx context.Context, endpoint, 
 		return nil, fmt.Errorf("metric %s is not a raw pod metric, use FetchAllTypedMetrics for complex queries", metricName)
 	}
 
-	mappingEngine := directPodMetricMappingEngine(engineType, metricName)
+	mappingEngine := directPodMetricMappingEngine(engineType, metricDef)
 	rawMetricName, exists := metricDef.EngineMetricsNameMapping[mappingEngine]
 	if !exists {
 		return nil, fmt.Errorf("metric %s not supported for engine type %s", metricName, engineType)
@@ -166,11 +166,23 @@ func (ef *EngineMetricsFetcher) FetchTypedMetric(ctx context.Context, endpoint, 
 }
 
 // directPodMetricMappingEngine selects the registry key for a direct Pod scrape.
-// SGLang-Omni reuses the SGLang metric names for its validated stage request gauges.
-func directPodMetricMappingEngine(engineType, metricName string) string {
-	if engineType == EngineNameSGLangOmni &&
-		(metricName == NumRequestsWaiting || metricName == NumRequestsRunning) {
-		return EngineNameSGLang
+// Omni engines can reuse native backend gauges as stage metrics.
+func directPodMetricMappingEngine(engineType string, metric Metric) string {
+	if _, exists := metric.EngineMetricsNameMapping[engineType]; exists || metric.MetricType.Raw != Gauge {
+		return engineType
+	}
+
+	var backend string
+	switch engineType {
+	case EngineNameSGLangOmni:
+		backend = EngineNameSGLang
+	case EngineNameVLLMOmni:
+		backend = EngineNameVLLM
+	default:
+		return engineType
+	}
+	if strings.HasPrefix(metric.EngineMetricsNameMapping[backend], backend+":") {
+		return backend
 	}
 	return engineType
 }
@@ -471,8 +483,8 @@ func (ef *EngineMetricsFetcher) parseMetricFromFamily(allMetrics map[string]*dto
 	if len(metricFamily.Metric) == 0 {
 		return nil, fmt.Errorf("no metric instances found for %s", rawMetricName)
 	}
-	if isSGLangOmniStageRequestGauge(engineType, rawMetricName) {
-		return readSGLangOmniStageRequestGauge(metricFamily)
+	if directPodMetricMappingEngine(engineType, metric) != engineType {
+		return readOmniStageGauge(metricFamily, engineType, metric)
 	}
 	if metric.sumPodRequestGauge {
 		return sumModelServingPodGauge(metricFamily, engineType)
@@ -485,19 +497,15 @@ func (ef *EngineMetricsFetcher) parseMetricFromFamily(allMetrics map[string]*dto
 	return ef.parseMetricInstance(instance, metricFamily, metric, rawMetricName)
 }
 
-func isSGLangOmniStageRequestGauge(engineType, rawMetricName string) bool {
-	return engineType == EngineNameSGLangOmni &&
-		(rawMetricName == "sglang:num_queue_reqs" || rawMetricName == "sglang:num_running_reqs")
-}
-
 // A stage is the unit of observation. One logical request can appear in several stages.
-func readSGLangOmniStageRequestGauge(family *dto.MetricFamily) (MetricValue, error) {
+func readOmniStageGauge(family *dto.MetricFamily, engineType string, metric Metric) (MetricValue, error) {
 	if family.GetType() != dto.MetricType_GAUGE {
 		return nil, fmt.Errorf("expected gauge for %s, got %s", family.GetName(), family.GetType())
 	}
 
 	var total *dto.Metric
-	var stage, modelName string
+	var stage, modelName, replica string
+	usesPriorityTotals := sglangPriorityQueueGauges[family.GetName()]
 	for _, sample := range family.GetMetric() {
 		sampleStage, _ := GetLabelValueForKey(sample, "stage")
 		sampleModel, _ := GetLabelValueForKey(sample, "model_name")
@@ -505,11 +513,27 @@ func readSGLangOmniStageRequestGauge(family *dto.MetricFamily) (MetricValue, err
 			return nil, fmt.Errorf("expected stage and model_name labels for %s", family.GetName())
 		}
 		if stage != "" && (stage != sampleStage || modelName != sampleModel) {
-			return nil, fmt.Errorf("expected one SGLang-Omni stage and model for %s", family.GetName())
+			return nil, fmt.Errorf("expected one %s stage and model for %s", engineType, family.GetName())
 		}
 		stage, modelName = sampleStage, sampleModel
-		if priority, _ := GetLabelValueForKey(sample, "priority"); priority != "" {
+		if engineType == EngineNameVLLMOmni {
+			sampleReplica, _ := GetLabelValueForKey(sample, "replica")
+			if sampleReplica == "" {
+				return nil, fmt.Errorf("expected replica label for %s", family.GetName())
+			}
+			if replica != "" && replica != sampleReplica {
+				return nil, fmt.Errorf("expected one vllm-omni replica for %s", family.GetName())
+			}
+			replica = sampleReplica
+		}
+		if priority, _ := GetLabelValueForKey(sample, "priority"); usesPriorityTotals && priority != "" {
 			continue
+		}
+		if metric.RequiredLabelKey != "" {
+			value, err := GetLabelValueForKey(sample, metric.RequiredLabelKey)
+			if err != nil || value != metric.RequiredLabelValue {
+				continue
+			}
 		}
 		if total != nil {
 			return nil, fmt.Errorf("multiple stage totals for %s", family.GetName())

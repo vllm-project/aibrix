@@ -83,8 +83,19 @@ histogram type in the registry. Use a scalar query for latency-based scaling.
 See the [upstream metric contract](https://github.com/kubernetes-sigs/model-serving-signals/blob/v0.0.0/model-server-contract.md)
 for the five signal definitions and their engine mappings.
 
-For SGLang-Omni's native stage gauges, see the
+## Native Omni gauges
+
+For SGLang-Omni deployments that expose native stage gauges, see the
 [SGLang-Omni autoscaling example](../sglang-omni/README.md).
+
+For Pods labeled `model.aibrix.ai/engine: vllm-omni`, direct `pod` scraping
+reads the pipeline waiting and running gauges under `vllm_omni:`. It can
+also read native backend gauges such as `kv_cache_usage_perc` from
+`vllm:kv_cache_usage_perc`. Use a build that exposes the requested gauge.
+Backend gauge samples must identify one model, stage, and replica and yield
+one value after any registered label filtering. For a Deployment with
+multiple reporting stages or replicas, configure Prometheus Adapter to
+select a scalar per Pod and use the `custom` source.
 
 ## Verify KPA and APA
 
