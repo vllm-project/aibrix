@@ -37,6 +37,12 @@ logger = init_logger(__name__)
 p_metastore: Optional[BaseStorage] = None
 NUM_REQUESTS_PER_READ = 1024
 STATUS_REQUEST_LOCKING = "processing"
+
+# A completion marker is normally deleted when the job finalizes. A job that
+# never gets there used to leave one undated marker per request behind for
+# good. This TTL is the backstop for that case, and 7x the longest completion
+# window the API offers, so no running job can lose a marker it still needs.
+REQUEST_RESULT_TTL_SECONDS = 7 * 24 * 3600
 METASTORE_LIST_PAGE_SIZE = 1000
 JOB_KEY_PREFIX = "batchjob"
 JOB_STATUS_COPIES_PREFIX = "batchstatus_copies:%s"
@@ -302,7 +308,15 @@ async def unlock_request(key: str, status: str) -> bool:
     Returns:
         True if status was set successfully
     """
-    return await set_metadata(key, status)
+    if p_metastore is None:
+        raise RuntimeError(
+            "Batch metastore not initialized. Call initialize_batch_metastore() first."
+        )
+    # Backends without TTLs keep writing the marker undated, as before.
+    expiration_seconds = (
+        REQUEST_RESULT_TTL_SECONDS if p_metastore.is_ttl_supported() else None
+    )
+    return await set_metadata(key, status, expiration_seconds=expiration_seconds)
 
 
 async def put_batch_job(batch_id: str, job: BatchJob) -> None:
