@@ -435,6 +435,40 @@ def test_capacity_shrink_only_clamps_limit_as_before():
     assert scaled.limit() == 20  # ceil(8 * 5 / 2) = 20 regains the loss.
 
 
+def test_capacity_flap_returns_limit_to_its_earlier_value():
+    # 40 sits below the scaled max of 64, so dropping to 7 of 8 endpoints does
+    # not clamp it. The recovery must not scale it up as though it had.
+    _, scaled = _capacity_scaled(
+        initial_capacity=8,
+        initial_limit=40,
+        full_max_limit=64,
+        configured_capacity=8,
+    )
+    assert scaled.limit() == 40
+
+    scaled.update_capacity(CapacitySignal(count=7, version=1))
+    assert scaled.limit() == 35  # 40 * 7 / 8
+
+    scaled.update_capacity(CapacitySignal(count=8, version=2))
+    assert scaled.limit() == 40  # ceil(35 * 8 / 7), back where it started
+
+
+def test_repeated_capacity_flaps_do_not_drift_the_limit():
+    _, scaled = _capacity_scaled(
+        initial_capacity=8,
+        initial_limit=40,
+        full_max_limit=64,
+        configured_capacity=8,
+    )
+
+    for version in range(1, 7):
+        scaled.update_capacity(
+            CapacitySignal(count=7 if version % 2 else 8, version=version)
+        )
+
+    assert scaled.limit() == 40
+
+
 def test_capacity_growth_from_zero_raises_to_endpoint_count():
     _, scaled = _capacity_scaled(
         initial_capacity=0, initial_limit=1, full_max_limit=384
