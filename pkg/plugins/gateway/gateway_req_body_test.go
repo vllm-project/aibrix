@@ -1520,7 +1520,8 @@ func TestHandleRequestBody_ScoreReachesABackendPodUnchanged(t *testing.T) {
 	require.Nil(t, resp.GetImmediateResponse(), "the request must not be rejected")
 	assert.Equal(t, "scorer", model)
 	assert.False(t, stream)
-	assert.Equal(t, "rank these", routingCtx.Message)
+	// The plain prompt text holds every string and number of the prompt fields, in key order.
+	assert.Equal(t, "9454\n2753\nrank these\na<sep>b<sep>", routingCtx.Message)
 
 	common := resp.GetRequestBody().GetResponse()
 	assert.Nil(t, common.GetBodyMutation(), "unchanged body must pass through without a BodyMutation")
@@ -1570,7 +1571,7 @@ func TestHandleRequestBody_AudioSpeechReachesABackendPodUnchanged(t *testing.T) 
 	require.Nil(t, resp.GetImmediateResponse(), "the request must not be rejected")
 	assert.Equal(t, "tts-1", model)
 	assert.False(t, stream)
-	assert.Equal(t, "Hello world", routingCtx.Message)
+	assert.Equal(t, "excited\nHello world", routingCtx.Message)
 
 	common := resp.GetRequestBody().GetResponse()
 	assert.Nil(t, common.GetBodyMutation(), "unchanged body must pass through without a BodyMutation")
@@ -1670,7 +1671,7 @@ func TestHandleRequestBody_AudioSpeechBatchReachesABackendPodUnchanged(t *testin
 	require.Nil(t, resp.GetImmediateResponse(), "the request must not be rejected")
 	assert.Equal(t, "tts-1", model)
 	assert.False(t, stream)
-	assert.Equal(t, "First sentence.\nSecond sentence.\nUse a reference clip.", routingCtx.Message)
+	assert.Equal(t, "First sentence.\nSecond sentence.\n1.1\nUse a reference clip.\nhttps://example.com/prompt.wav\nWe asked twenty people.", routingCtx.Message)
 
 	common := resp.GetRequestBody().GetResponse()
 	assert.Nil(t, common.GetBodyMutation(), "unchanged body must pass through without a BodyMutation")
@@ -1720,7 +1721,7 @@ func TestHandleRequestBody_ChatCompletionsBatchReachesABackendPodUnchanged(t *te
 	require.Nil(t, resp.GetImmediateResponse(), "the request must not be rejected")
 	assert.Equal(t, "chat-model", model)
 	assert.False(t, stream)
-	assert.Equal(t, "What is the capital of France?\nBe brief. What is the capital of Japan?", routingCtx.Message)
+	assert.Equal(t, "What is the capital of France?\nuser\nBe brief.\nsystem\nWhat is the capital of Japan?\nuser", routingCtx.Message)
 
 	common := resp.GetRequestBody().GetResponse()
 	assert.Nil(t, common.GetBodyMutation(), "unchanged body must pass through without a BodyMutation")
@@ -2359,7 +2360,7 @@ func TestValidateRequestBody_ParseFailureLogsMetadataOnly(t *testing.T) {
 		t.Run(path, func(t *testing.T) {
 			logs := captureKlog(t, "0")
 
-			_, _, _, _, errRes := validateRequestBody("req-log", path, []byte(unparsableRequestBody), utils.User{})
+			_, _, errRes := validateRequestBody("req-log", path, []byte(unparsableRequestBody), utils.User{})
 
 			require.NotNil(t, errRes)
 			assert.Equal(t, envoyTypePb.StatusCode_BadRequest, errRes.GetImmediateResponse().GetStatus().GetCode())
@@ -2377,7 +2378,7 @@ func TestValidateRequestBody_ParseFailureLogsMetadataOnly(t *testing.T) {
 func TestValidateRequestBody_ParseFailureBodyOnlyAtV6(t *testing.T) {
 	logs := captureKlog(t, "6")
 
-	_, _, _, _, errRes := validateRequestBody("req-log", PathChatCompletions, []byte(unparsableRequestBody), utils.User{})
+	_, _, errRes := validateRequestBody("req-log", PathChatCompletions, []byte(unparsableRequestBody), utils.User{})
 
 	require.NotNil(t, errRes)
 	out := logs()
@@ -2412,20 +2413,25 @@ func TestTruncateForLog_CutsOnARuneBoundary(t *testing.T) {
 func TestValidateRequestBody_PromptOnlyAtV6(t *testing.T) {
 	body := []byte(`{"model":"m","messages":[{"role":"user","content":"` + requestLogSecret + `"}]}`)
 
+	logPrompt := func(body []byte) {
+		_, _, errRes := validateRequestBody("req-log", PathChatCompletions, body, utils.User{})
+		require.Nil(t, errRes)
+		logRequestPrompt("req-log", util.BuildPromptText("req-log", body).Plain)
+	}
+
 	t.Run("v4", func(t *testing.T) {
 		logs := captureKlog(t, "4")
-		_, _, _, _, errRes := validateRequestBody("req-log", PathChatCompletions, body, utils.User{})
-		require.Nil(t, errRes)
+		logPrompt(body)
 
 		out := logs()
 		assert.Contains(t, out, "messageBytes=")
+		assert.Contains(t, out, "requestBodyBytes=")
 		assert.NotContains(t, out, requestLogSecret)
 	})
 
 	t.Run("v6", func(t *testing.T) {
 		logs := captureKlog(t, "6")
-		_, _, _, _, errRes := validateRequestBody("req-log", PathChatCompletions, body, utils.User{})
-		require.Nil(t, errRes)
+		logPrompt(body)
 
 		out := logs()
 		assert.Contains(t, out, requestLogSecret)
@@ -2436,8 +2442,7 @@ func TestValidateRequestBody_PromptOnlyAtV6(t *testing.T) {
 		logs := captureKlog(t, "6")
 		const tail = "TAIL-PAST-THE-CAP"
 		long := []byte(`{"model":"m","messages":[{"role":"user","content":"` + strings.Repeat("a", maxLoggedRequestBytes) + tail + `"}]}`)
-		_, _, _, _, errRes := validateRequestBody("req-log", PathChatCompletions, long, utils.User{})
-		require.Nil(t, errRes)
+		logPrompt(long)
 
 		out := logs()
 		assert.Contains(t, out, "messageTruncated=true")
@@ -2481,7 +2486,7 @@ func TestMultipartContentsAreNeverLogged(t *testing.T) {
 	// turn the verbose parse-failure diagnostics into a dump of the upload.
 	t.Run("sent to a JSON endpoint", func(t *testing.T) {
 		logs := captureKlog(t, "6")
-		_, _, _, _, errRes := validateRequestBody("req-log", PathChatCompletions, body, utils.User{})
+		_, _, errRes := validateRequestBody("req-log", PathChatCompletions, body, utils.User{})
 		require.NotNil(t, errRes)
 
 		out := logs()
@@ -2531,7 +2536,7 @@ func TestValidateRequestBody_ModelDoesNotPinRequestBody(t *testing.T) {
 			body := []byte(tt.body)
 			before := liveHeapBytes()
 
-			model, _, _, _, errRes := validateRequestBody("test-request-id", tt.path, body, utils.User{})
+			model, _, errRes := validateRequestBody("test-request-id", tt.path, body, utils.User{})
 			require.Nil(t, errRes)
 			require.Equal(t, "m", model)
 

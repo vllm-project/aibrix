@@ -17,7 +17,7 @@ How it works
 
 For each request, the gateway does the following:
 
-1. Builds the prompt text. For chat requests this is the message text, preceded by the request's ``tools`` when present (see ``AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS``).
+1. Builds the prompt text from the request body by its shape, the same way for every API. It keeps the prompt fields, such as ``messages``, ``input``, ``prompt``, ``system``, ``instructions`` and ``tools``, and drops sampling parameters and identifiers. It writes them in a canonical form with the conversation last, so a later turn extends an earlier one, and it replaces images and other binary data with a short hash.
 2. Tokenizes the text and splits the result into fixed-size blocks. Each block's hash includes the hash of the block before it, so a block matches only when everything before it matches too. A trailing partial block is ignored.
 3. Looks the blocks up in a per-model prefix index, in order, and stops at the first block that no ready pod holds. A pod's prefix match is the percentage of the request's blocks, counted from the start, that it holds.
 4. Chooses a pod from the prefix match and the pods' load, as described in :ref:`Choosing the pod <prefix_cache_choosing_pod>`.
@@ -114,7 +114,16 @@ Set these variables on the gateway plugin deployment. The defaults are the built
      - Matched pods with more than ``max(c, 1) × (mean + 1)`` running requests are skipped, where ``c`` is this factor. Applies only when ``prefix-cache`` routes on its own, with the auto-blend off (``AIBRIX_ROUTING_AUTO_BLEND_LOAD_BALANCE_WEIGHT=0``). Unlike the standard-deviation check, it applies to pools of any size. A factor between ``0`` and ``1`` is treated as ``1``; ``0``, negative or unparsable values use the default ``1.5``. To effectively disable the cap, set a large value such as ``100``. Lower values give up more prefix-cache affinity for a more even load. Set by environment only.
    * - ``AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS``
      - ``true``
-     - Include the chat request's ``tools`` in the hashed text, so requests with the same messages but different tools do not look like a full match.
+     - Include the request's ``tools`` in the hashed text, so requests with the same messages but different tools do not look like a full match.
+   * - ``AIBRIX_PREFIX_CACHE_ROUTING_PROMPT_FIELDS``
+     - ``messages,input,prompt,contents,system,instructions,query,documents,questions,state,items``
+     - Comma-separated top-level fields kept in the prompt text whatever their size. Other fields are kept only when they are an array, or a string of at least 256 bytes.
+   * - ``AIBRIX_PREFIX_CACHE_ROUTING_TRAILING_FIELDS``
+     - ``messages,input,prompt,contents,state,query,documents,questions,items``
+     - Comma-separated top-level fields placed last in the prompt text, in this order: the conversation fields that grow with every turn, then the parts an engine renders after them.
+   * - ``AIBRIX_PREFIX_CACHE_ROUTING_IGNORED_FIELDS``
+     - ``stop,stop_sequences,include,modalities``
+     - Comma-separated top-level array fields left out of the prompt text, such as sampling parameters.
    * - ``AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER``
      - ``false``
      - Tokenize with the engines' own tokenizer service instead of a local tokenizer.

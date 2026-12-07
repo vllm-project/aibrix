@@ -1,0 +1,247 @@
+/*
+Copyright 2026 The Aibrix Team.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package util
+
+import (
+	"encoding/base64"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func buildPrompt(body string) PromptText {
+	return NewPromptTextBuilder(DefaultPromptTextConfig()).Build("test", []byte(body))
+}
+
+// commonPrefix returns how many leading bytes a and b share.
+func commonPrefix(a, b string) int {
+	n := 0
+	for n < len(a) && n < len(b) && a[n] == b[n] {
+		n++
+	}
+	return n
+}
+
+func TestPromptText_ParametersDoNotChangeTheKey(t *testing.T) {
+	base := buildPrompt(`{"model":"m","messages":[{"role":"user","content":"hello"}]}`)
+	require.NotEmpty(t, base.Key)
+	for name, body := range map[string]string{
+		"sampling":       `{"model":"m","temperature":0.7,"top_p":0.9,"max_tokens":64,"seed":3,"n":2,"messages":[{"role":"user","content":"hello"}]}`,
+		"stream":         `{"model":"m","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hello"}]}`,
+		"identifiers":    `{"model":"other","user":"alice","metadata":{"trace":"x"},"messages":[{"role":"user","content":"hello"}]}`,
+		"ignored arrays": `{"model":"m","stop":["\n"],"messages":[{"role":"user","content":"hello"}]}`,
+		"key order":      `{"messages":[{"content":"hello","role":"user"}],"model":"m"}`,
+		"whitespace":     "{ \"model\" : \"m\" ,\n \"messages\" : [ { \"role\" : \"user\" , \"content\" : \"hello\" } ] }",
+		"escapes":        `{"model":"m","messages":[{"role":"user","content":"hello"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, base.Key, buildPrompt(body).Key)
+		})
+	}
+}
+
+func TestPromptText_TurnsExtendTheKey(t *testing.T) {
+	cases := map[string][2]string{
+		"chat": {
+			`{"model":"m","tools":[{"type":"function","function":{"name":"f"}}],"messages":[{"role":"user","content":"A"}]}`,
+			`{"model":"m","tools":[{"type":"function","function":{"name":"f"}}],"messages":[{"role":"user","content":"A"},{"role":"assistant","content":"B","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c1","content":"ok"},{"role":"user","content":"C"}]}`,
+		},
+		"messages": {
+			`{"model":"m","system":"Be brief.","messages":[{"role":"user","content":[{"type":"text","text":"A"}]}]}`,
+			`{"model":"m","system":"Be brief.","messages":[{"role":"user","content":[{"type":"text","text":"A"}]},{"role":"assistant","content":[{"type":"text","text":"B"}]},{"role":"user","content":"C"}]}`,
+		},
+		"responses": {
+			`{"model":"m","instructions":"Be brief.","input":[{"role":"user","content":"A"}]}`,
+			`{"model":"m","instructions":"Be brief.","input":[{"role":"user","content":"A"},{"type":"function_call","call_id":"c1","name":"f","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"ok"}]}`,
+		},
+		"completions": {
+			`{"model":"m","prompt":"Once upon a time"}`,
+			`{"model":"m","prompt":"Once upon a time there was a gateway"}`,
+		},
+		// Anthropic-style clients move cache_control to the newest block every turn.
+		"moving cache_control": {
+			`{"model":"m","messages":[{"role":"user","content":"go"},{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"ls","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"x","cache_control":{"type":"ephemeral"}}]}]}`,
+			`{"model":"m","messages":[{"role":"user","content":"go"},{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"ls","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"x"}]},{"role":"assistant","content":[{"type":"tool_use","id":"t2","name":"cat","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"y","cache_control":{"type":"ephemeral"}}]}]}`,
+		},
+	}
+	for name, turns := range cases {
+		t.Run(name, func(t *testing.T) {
+			first, later := buildPrompt(turns[0]).Key, buildPrompt(turns[1]).Key
+			require.NotEmpty(t, first)
+			assert.True(t, strings.HasPrefix(later, first), "common prefix %d of %d\n first: %s\n later: %s",
+				commonPrefix(first, later), len(first), first, later)
+		})
+	}
+}
+
+func TestPromptText_EquivalentFormsShareAKey(t *testing.T) {
+	str := buildPrompt(`{"model":"m","messages":[{"role":"user","content":"hello world"}]}`)
+	for name, body := range map[string]string{
+		"one text part":       `{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hello world"}]}]}`,
+		"text part keys":      `{"model":"m","messages":[{"role":"user","content":[{"text":"hello world","type":"text"}]}]}`,
+		"text part siblings":  `{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hello world","cache_control":{"type":"ephemeral"}}]}]}`,
+		"responses part type": `{"model":"m","messages":[{"role":"user","content":[{"type":"input_text","text":"hello world"}]}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, str.Key, buildPrompt(body).Key)
+		})
+	}
+
+	// Several text parts read as the string they make joined with newlines.
+	joined := buildPrompt(`{"model":"m","messages":[{"role":"user","content":"A\nB"}]}`)
+	parts := buildPrompt(`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"A"},{"type":"text","text":"B"}]}]}`)
+	assert.Equal(t, joined.Key, parts.Key)
+}
+
+func TestPromptText_DifferentPromptsDiffer(t *testing.T) {
+	image := func(data string) string {
+		return `{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"what is this?"},{"type":"image_url","image_url":{"url":"data:image/png;base64,` + data + `"}}]}]}`
+	}
+	blob := func(seed byte) string {
+		b := make([]byte, 2048)
+		for i := range b {
+			b[i] = seed + byte(i)
+		}
+		return base64.StdEncoding.EncodeToString(b)
+	}
+	imageA, imageB := buildPrompt(image(blob(1))), buildPrompt(image(blob(2)))
+	assert.NotEqual(t, imageA.Key, imageB.Key, "different images must not share a key")
+	assert.Less(t, len(imageA.Key), 300, "an image is a short hash, not its bytes")
+	assert.Contains(t, imageA.Plain, "[blob]")
+	assert.NotContains(t, imageA.Plain, "base64")
+
+	for name, pair := range map[string][2]string{
+		"role": {
+			`{"model":"m","messages":[{"role":"user","content":"A"},{"role":"assistant","content":"B"}]}`,
+			`{"model":"m","messages":[{"role":"user","content":"A B"}]}`,
+		},
+		"tool call arguments": {
+			`{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{\"x\":1}"}}]}]}`,
+			`{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{\"x\":2}"}}]}]}`,
+		},
+		"unknown item type": {
+			`{"model":"m","input":[{"type":"custom_tool_call","call_id":"c","name":"apply_patch","input":"patch A"}]}`,
+			`{"model":"m","input":[{"type":"custom_tool_call","call_id":"c","name":"apply_patch","input":"patch B"}]}`,
+		},
+		"rerank query": {
+			`{"model":"m","query":"cats","documents":["a","b"]}`,
+			`{"model":"m","query":"dogs","documents":["a","b"]}`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.NotEqual(t, buildPrompt(pair[0]).Key, buildPrompt(pair[1]).Key)
+		})
+	}
+}
+
+func TestPromptText_FieldRules(t *testing.T) {
+	// The parts an engine renders first come first: a decisions input, then its questions.
+	decisions := buildPrompt(`{"model":"m","questions":[{"id":"q"}],"input":"shared context"}`)
+	assert.True(t, strings.HasPrefix(decisions.Key, `"input":"shared context",`), decisions.Key)
+
+	// A long unlisted string is kept; a short one is a parameter.
+	long := strings.Repeat("context ", 40)
+	kept := buildPrompt(`{"model":"m","extra":"` + long + `","prompt":"x"}`)
+	assert.Contains(t, kept.Key, `"extra":`)
+	dropped := buildPrompt(`{"model":"m","user":"alice","prompt":"x"}`)
+	assert.Equal(t, `"prompt":"x`, dropped.Key)
+
+	// Plain text of a plain completions prompt is that prompt, for KV-sync tokenization.
+	assert.Equal(t, "Once upon a time", buildPrompt(`{"model":"m","max_tokens":5,"prompt":"Once upon a time"}`).Plain)
+
+	// Nothing to keep, or not an object: no prompt text, never an error.
+	for _, body := range []string{``, `{}`, `{"model":"m","max_tokens":5}`, `[1,2]`, `"text"`, `{"model":`, `not json`} {
+		assert.Equal(t, PromptText{}, buildPrompt(body), "body %q", body)
+	}
+}
+
+func TestPromptText_IncludeToolsFlag(t *testing.T) {
+	previous := PrefixCacheIncludeTools.Load()
+	t.Cleanup(func() { PrefixCacheIncludeTools.Store(previous) })
+
+	body := `{"model":"m","tools":[{"name":"f"}],"messages":[{"role":"user","content":"A"}]}`
+	PrefixCacheIncludeTools.Store(true)
+	assert.Contains(t, buildPrompt(body).Key, `"tools":`)
+	PrefixCacheIncludeTools.Store(false)
+	assert.NotContains(t, buildPrompt(body).Key, `"tools":`)
+}
+
+func TestIsBlob(t *testing.T) {
+	raw := make([]byte, 1024)
+	for i := range raw {
+		raw[i] = byte(i * 7)
+	}
+	b64 := base64.StdEncoding.EncodeToString(raw)
+	assert.True(t, isBlob(b64))
+	assert.True(t, isBlob("data:image/png;base64,"+b64[:300]))
+	assert.False(t, isBlob(strings.Repeat("a", 4096)), "one kind of character is not encoded binary")
+	assert.False(t, isBlob(strings.Repeat("ACGT", 1024)), "a DNA sequence is text")
+	assert.False(t, isBlob(strings.Repeat("0123456789abcdef", 256)), "a hex dump is text")
+	assert.False(t, isBlob(strings.Repeat("hello world ", 200)))
+	assert.False(t, isBlob("data:short"))
+}
+
+// FuzzPromptText checks that any body is read without a panic, and that a turn appended to a
+// conversation only extends the key.
+func FuzzPromptText(f *testing.F) {
+	f.Add(`{"role":"user","content":"hi"}`, `{"role":"assistant","content":[{"type":"text","text":"yo"}]}`)
+	f.Add(`{"type":"function_call","name":"f","arguments":"{}"}`, `{"type":"x","y":[1,2,{"z":null}]}`)
+	f.Add(`{"content":[{"type":"image_url","image_url":{"url":"data:,x"}}]}`, `{"a":"é"}`)
+	b := NewPromptTextBuilder(DefaultPromptTextConfig())
+	f.Fuzz(func(t *testing.T, first, second string) {
+		one := fmt.Sprintf(`{"model":"m","temperature":1,"messages":[%s]}`, first)
+		two := fmt.Sprintf(`{"model":"m","temperature":1,"messages":[%s,%s]}`, first, second)
+		keyOne := b.Build("fuzz", []byte(one)).Key
+		keyTwo := b.Build("fuzz", []byte(two)).Key
+		_ = b.Build("fuzz", []byte(first))
+		if keyOne == "" || keyTwo == "" {
+			return // not valid JSON
+		}
+		if !strings.HasPrefix(keyTwo, keyOne) {
+			t.Fatalf("appending a turn changed the key prefix:\n one: %s\n two: %s", keyOne, keyTwo)
+		}
+	})
+}
+
+func benchmarkBodies() map[string][]byte {
+	turn := `{"role":"user","content":"Summarize the design of the gateway's prefix cache in three sentences."},` +
+		`{"role":"assistant","content":"The gateway hashes each request's prompt in blocks and routes to the pod holding the longest matching prefix."},`
+	image := base64.StdEncoding.EncodeToString(make([]byte, 512<<10))
+	tools := `[{"type":"function","function":{"name":"get_weather","description":"Get the weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]`
+	return map[string][]byte{
+		"chat-short":   []byte(`{"model":"m","temperature":0.2,"messages":[{"role":"system","content":"You are helpful."},{"role":"user","content":"hello"}]}`),
+		"chat-50turns": []byte(`{"model":"m","tools":` + tools + `,"messages":[` + strings.Repeat(turn, 50) + `{"role":"user","content":"and then?"}]}`),
+		"chat-image":   []byte(`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"what is this?"},{"type":"image_url","image_url":{"url":"data:image/png;base64,` + image + `"}}]}]}`),
+		"completions":  []byte(`{"model":"m","max_tokens":16,"prompt":"` + strings.Repeat("lorem ipsum dolor sit amet ", 4000) + `"}`),
+	}
+}
+
+func BenchmarkBuildPromptText(b *testing.B) {
+	builder := NewPromptTextBuilder(DefaultPromptTextConfig())
+	for name, body := range benchmarkBodies() {
+		b.Run(name, func(b *testing.B) {
+			b.SetBytes(int64(len(body)))
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				_ = builder.Build("bench", body)
+			}
+		})
+	}
+}

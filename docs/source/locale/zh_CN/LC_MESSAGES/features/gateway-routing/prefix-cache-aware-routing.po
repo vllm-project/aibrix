@@ -57,12 +57,16 @@ msgstr "对每个请求，网关会执行以下步骤："
 
 #: ../../source/features/gateway-routing/prefix-cache-aware-routing.rst:20
 msgid ""
-"Builds the prompt text. For chat requests this is the message text, "
-"preceded by the request's ``tools`` when present (see "
-"``AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS``)."
+"Builds the prompt text from the request body by its shape, the same way "
+"for every API. It keeps the prompt fields, such as ``messages``, "
+"``input``, ``prompt``, ``system``, ``instructions`` and ``tools``, and "
+"drops sampling parameters and identifiers. It writes them in a canonical "
+"form with the conversation last, so a later turn extends an earlier one, "
+"and it replaces images and other binary data with a short hash."
 msgstr ""
-"构建 prompt 文本。对于聊天请求，这是消息文本；如果请求带有 ``tools`` ，则 ``tools`` 会放在消息文本之前（见 "
-"``AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS`` ）。"
+"按请求体的结构构建 prompt 文本，所有 API 的处理方式相同。保留 prompt 字段（例如 ``messages`` 、 ``input`` 、 "
+"``prompt`` 、 ``system`` 、 ``instructions`` 和 ``tools`` ），丢弃采样参数和标识符。以规范形式写出这些字段，"
+"并把对话放在最后，使后一轮对话延续前一轮；图片等二进制数据会被替换为一个简短的哈希。"
 
 #: ../../source/features/gateway-routing/prefix-cache-aware-routing.rst:21
 msgid ""
@@ -390,9 +394,46 @@ msgstr "``true``"
 
 #: ../../source/features/gateway-routing/prefix-cache-aware-routing.rst:114
 msgid ""
-"Include the chat request's ``tools`` in the hashed text, so requests with"
-" the same messages but different tools do not look like a full match."
-msgstr "把聊天请求的 ``tools`` 纳入被哈希的文本，使消息相同但 tools 不同的请求不会被当作完全匹配。"
+"Include the request's ``tools`` in the hashed text, so requests with the "
+"same messages but different tools do not look like a full match."
+msgstr "把请求的 ``tools`` 纳入被哈希的文本，使消息相同但 tools 不同的请求不会被当作完全匹配。"
+
+msgid "``AIBRIX_PREFIX_CACHE_ROUTING_PROMPT_FIELDS``"
+msgstr "``AIBRIX_PREFIX_CACHE_ROUTING_PROMPT_FIELDS``"
+
+msgid ""
+"``messages,input,prompt,contents,system,instructions,query,documents,questions,state,items``"
+msgstr ""
+"``messages,input,prompt,contents,system,instructions,query,documents,questions,state,items``"
+
+msgid ""
+"Comma-separated top-level fields kept in the prompt text whatever their "
+"size. Other fields are kept only when they are an array, or a string of "
+"at least 256 bytes."
+msgstr "以逗号分隔的顶层字段，无论大小都保留在 prompt 文本中。其他字段只有在是数组，或是至少 256 字节的字符串时才会保留。"
+
+msgid "``AIBRIX_PREFIX_CACHE_ROUTING_TRAILING_FIELDS``"
+msgstr "``AIBRIX_PREFIX_CACHE_ROUTING_TRAILING_FIELDS``"
+
+msgid "``messages,input,prompt,contents,state,query,documents,questions,items``"
+msgstr "``messages,input,prompt,contents,state,query,documents,questions,items``"
+
+msgid ""
+"Comma-separated top-level fields placed last in the prompt text, in this "
+"order: the conversation fields that grow with every turn, then the parts "
+"an engine renders after them."
+msgstr "以逗号分隔的顶层字段，按此顺序放在 prompt 文本的最后：先是每轮对话都会增长的对话字段，然后是引擎在其后渲染的部分。"
+
+msgid "``AIBRIX_PREFIX_CACHE_ROUTING_IGNORED_FIELDS``"
+msgstr "``AIBRIX_PREFIX_CACHE_ROUTING_IGNORED_FIELDS``"
+
+msgid "``stop,stop_sequences,include,modalities``"
+msgstr "``stop,stop_sequences,include,modalities``"
+
+msgid ""
+"Comma-separated top-level array fields left out of the prompt text, such "
+"as sampling parameters."
+msgstr "以逗号分隔的顶层数组字段，不纳入 prompt 文本，例如采样参数。"
 
 #: ../../source/features/gateway-routing/prefix-cache-aware-routing.rst:115
 msgid "``AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER``"
