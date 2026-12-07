@@ -371,9 +371,28 @@ func isPodReadyToSubscribe(pod *v1.Pod) bool {
 	return isPodSubscribable(pod) && utils.IsPodReady(pod)
 }
 
+// isSamePod reports whether two updates of a pod show the same engine, whose KV
+// cache the index still describes. A container that restarts in place keeps
+// the pod and its IP, but the restarted engine starts with an empty KV cache
+// (issue #3728), so each container's restart count must match too. Every
+// container counts, since none is known to be the engine, and a change in
+// either direction counts: the count may be reset to 0 when a node restart
+// clears the container runtime's state. A container is compared only when both
+// updates carry its status.
 func isSamePod(pod1 *v1.Pod, pod2 *v1.Pod) bool {
-	// For now, we just check if PodIP is the same. Other conditions may be added if needed.
-	return pod1.Status.PodIP == pod2.Status.PodIP
+	if pod1.Status.PodIP != pod2.Status.PodIP {
+		return false
+	}
+	restarts := make(map[string]int32, len(pod1.Status.ContainerStatuses))
+	for _, status := range pod1.Status.ContainerStatuses {
+		restarts[status.Name] = status.RestartCount
+	}
+	for _, status := range pod2.Status.ContainerStatuses {
+		if count, ok := restarts[status.Name]; ok && count != status.RestartCount {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *Manager) subscribeToPod(ctx context.Context, podKey string, podInfo *PodInfo) error {
