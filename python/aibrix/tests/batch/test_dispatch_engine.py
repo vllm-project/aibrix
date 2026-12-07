@@ -1316,6 +1316,11 @@ def test_dispatch_stats_tracks_stage_latencies():
         limit=4,
         inflight=0,
     )
+    stats.record_persistence(
+        storage_persistence_seconds=0.15,
+        metastore_operation_seconds=0.05,
+    )
+    stats.record_timer_drift(drift_seconds=0.02)
 
     snapshot = stats.snapshot(reset_window=True)
 
@@ -1325,6 +1330,58 @@ def test_dispatch_stats_tracks_stage_latencies():
     assert snapshot.p90_qps_wait_seconds == 0.2
     assert snapshot.avg_send_latency_seconds == 0.7
     assert snapshot.p90_send_latency_seconds == 0.7
+    assert snapshot.avg_storage_persistence_seconds == 0.15
+    assert snapshot.p90_storage_persistence_seconds == 0.15
+    assert snapshot.avg_metastore_operation_seconds == 0.05
+    assert snapshot.p90_metastore_operation_seconds == 0.05
+    assert snapshot.avg_timer_drift_seconds == 0.02
+    assert snapshot.p90_timer_drift_seconds == 0.02
+    assert snapshot.max_timer_drift_seconds == 0.02
+
+
+def test_dispatch_stats_reset_window_preserves_totals_and_swaps_buffers():
+    stats = DispatchStats()
+
+    stats.record_start(limit=2, inflight=1, queue_wait_seconds=0.1)
+    stats.record_complete(
+        success=True,
+        latency_seconds=0.5,
+        send_latency_seconds=0.2,
+        limit=2,
+        inflight=0,
+    )
+
+    first = stats.snapshot(reset_window=True)
+    assert first.started == 1
+    assert first.completed == 1
+    assert first.window_started == 1
+    assert first.window_completed == 1
+    assert first.avg_latency_seconds == 0.5
+
+    second = stats.snapshot()
+    assert second.started == 1
+    assert second.completed == 1
+    assert second.window_started == 0
+    assert second.window_completed == 0
+    assert second.avg_latency_seconds is None
+
+    stats.record_start(limit=3, inflight=1, queue_wait_seconds=0.3)
+    stats.record_complete(
+        success=False,
+        latency_seconds=1.0,
+        send_latency_seconds=0.4,
+        limit=3,
+        inflight=0,
+    )
+
+    third = stats.snapshot()
+    assert third.started == 2
+    assert third.completed == 2
+    assert third.failed == 1
+    assert third.window_started == 1
+    assert third.window_completed == 1
+    assert third.window_failed == 1
+    assert third.avg_latency_seconds == 1.0
 
 
 @pytest.mark.asyncio

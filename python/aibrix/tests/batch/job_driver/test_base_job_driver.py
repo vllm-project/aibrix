@@ -603,6 +603,13 @@ def test_emit_dispatch_telemetry_emits_overview_gauges(monkeypatch):
             p90_qps_wait_seconds=0.02,
             avg_send_latency_seconds=0.04,
             p90_send_latency_seconds=0.05,
+            avg_storage_persistence_seconds=0.06,
+            p90_storage_persistence_seconds=0.07,
+            avg_metastore_operation_seconds=0.008,
+            p90_metastore_operation_seconds=0.009,
+            avg_timer_drift_seconds=0.003,
+            p90_timer_drift_seconds=0.004,
+            max_timer_drift_seconds=0.01,
         ),
         1.0,
         final=False,
@@ -625,6 +632,18 @@ def test_emit_dispatch_telemetry_emits_overview_gauges(monkeypatch):
     assert queue_value == 0.33
     assert queue_tags["job_id"] == job.job_id
     assert queue_tags["log_field"] == "p90_queue_wait_seconds"
+
+    storage_value, storage_tags = metric_map[
+        "metadata.batch.dispatch.telemetry.avg_storage_persistence_seconds"
+    ]
+    assert storage_value == 0.06
+    assert storage_tags["log_field"] == "avg_storage_persistence_seconds"
+
+    drift_value, drift_tags = metric_map[
+        "metadata.batch.dispatch.telemetry.max_timer_drift_seconds"
+    ]
+    assert drift_value == 0.01
+    assert drift_tags["log_field"] == "max_timer_drift_seconds"
 
     summary_value, summary_tags = metric_map[
         "metadata.batch.dispatch.telemetry.summary"

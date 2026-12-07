@@ -195,10 +195,23 @@ METRICS_DOGSTATSD_TAGS = [
 ]
 METRICS_LOG_ENABLED = _is_true(os.getenv("METRICS_LOG_ENABLED", "0"))
 DEFAULT_METRICS_LOG_INCLUDE = [
+    # Controlled by METADATA_SERVICE_TELEMETRY_ENABLE and
+    # METADATA_SERVICE_TELEMETRY_INTERVAL_SECONDS.
     "metadata.metrics.emit.*",
+    "metadata.process.*",
+    "metadata.gc.*",
+    "metadata.loop.lag.telemetry.*",
+    # Controlled by AIBRIX_HTTPX_CLIENT_TELEMETRY_ENABLED and
+    # AIBRIX_HTTPX_CLIENT_TELEMETRY_INTERVAL_SECONDS.
     "metadata.http.client.telemetry.*",
+    # Controlled by AIBRIX_BATCH_DISPATCH_TELEMETRY_ENABLED and
+    # AIBRIX_BATCH_DISPATCH_TELEMETRY_INTERVAL_SECONDS.
     "metadata.batch.dispatch.telemetry.*",
+    # "metadata.batch.job.running",
+    # Controlled by AIBRIX_JSON_PROFILER_TELEMETRY_ENABLED and
+    # AIBRIX_JSON_PROFILER_TELEMETRY_INTERVAL_SECONDS.
     "metadata.json.telemetry.*",
+    # Controlled by BATCH_FINALIZE_TELEMETRY_ENABLED.
     "metadata.batch.finalize.*",
 ]
 METRICS_LOG_INCLUDE = [

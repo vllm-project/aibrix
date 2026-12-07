@@ -197,7 +197,9 @@ async def test_write_job_output_data_logs_persistence_failure(
 
 
 @pytest.mark.asyncio
-async def test_read_job_next_input_data_keeps_locking_behavior(mock_storage):
+async def test_read_job_next_input_data_keeps_locking_behavior(
+    mock_storage, monkeypatch
+):
     adapter = BatchStorageAdapter(mock_storage)
     job = create_test_batch_job(total=2)
     job.spec.aibrix = AibrixMetadata(client=ClientConfig(request_timeout_seconds=45))
@@ -206,6 +208,18 @@ async def test_read_job_next_input_data_keeps_locking_behavior(mock_storage):
             '{"custom_id":"a","body":{"i":0}}',
             '{"custom_id":"b","body":{"i":1}}',
         ]
+    )
+    counters = []
+    timers = []
+
+    monkeypatch.setattr(
+        adapter_module,
+        "Emitter",
+        SimpleNamespace(
+            counter=lambda name, value, *tags: counters.append((name, value, tags)),
+            timer=lambda name, value, *tags: timers.append((name, value, tags)),
+        ),
+        raising=False,
     )
 
     # read_job_next_input_data probes is_request_locking_supported() once up
@@ -222,6 +236,10 @@ async def test_read_job_next_input_data_keeps_locking_behavior(mock_storage):
             "aibrix.batch.storage.adapter.lock_request",
             AsyncMock(return_value=True),
         ) as mock_lock,
+        patch(
+            "aibrix.batch.storage.adapter.get_metastore_type",
+            return_value=StorageType.REDIS,
+        ),
     ):
         requests = [
             item async for item in adapter.read_job_next_input_data(job, start_index=0)
@@ -231,6 +249,90 @@ async def test_read_job_next_input_data_keeps_locking_behavior(mock_storage):
     assert mock_lock.await_count == 2
     assert mock_lock.await_args_list[0].kwargs["expiration_seconds"] == 45
     assert mock_lock.await_args_list[1].kwargs["expiration_seconds"] == 45
+    assert any(
+        name == metrics_names.METRIC_METADATA_BATCH_METASTORE_OPERATION
+        and value == 1
+        and {tag.name: tag.value for tag in tags}
+        == {
+            "metastore_type": "redis",
+            "operation": "lock_request",
+            "status": "success",
+        }
+        for name, value, tags in counters
+    )
+    assert any(
+        name == f"{metrics_names.METRIC_METADATA_BATCH_METASTORE_DURATION}.ms"
+        for name, _, _ in timers
+    )
+
+
+@pytest.mark.asyncio
+async def test_write_job_output_data_emits_breakdown_metrics(mock_storage, monkeypatch):
+    adapter = BatchStorageAdapter(mock_storage)
+    job = create_test_batch_job(job_id="job-output-breakdown")
+    counters = []
+    timers = []
+
+    mock_storage.get_type.return_value = StorageType.TOS
+    mock_storage.upload_part.return_value = "etag-0"
+    monkeypatch.setattr(
+        adapter_module,
+        "Emitter",
+        SimpleNamespace(
+            counter=lambda name, value, *tags: counters.append((name, value, tags)),
+            timer=lambda name, value, *tags: timers.append((name, value, tags)),
+        ),
+        raising=False,
+    )
+
+    with (
+        patch(
+            "aibrix.batch.storage.adapter.get_metastore_type",
+            return_value=StorageType.REDIS,
+        ),
+        patch(
+            "aibrix.batch.storage.adapter.unlock_request",
+            AsyncMock(return_value=True),
+        ),
+    ):
+        timing = await adapter.write_job_output_data(
+            job,
+            0,
+            {"custom_id": "request-0", "response": {"status_code": 200}},
+        )
+
+    assert timing.storage_persistence_seconds >= 0
+    assert timing.metastore_operation_seconds >= 0
+    assert any(
+        name == metrics_names.METRIC_METADATA_BATCH_STORAGE_OPERATION
+        and value == 1
+        and {tag.name: tag.value for tag in tags}
+        == {
+            "operation": "upload_part",
+            "status": "success",
+            "storage_type": "tos",
+        }
+        for name, value, tags in counters
+    )
+    assert any(
+        name == metrics_names.METRIC_METADATA_BATCH_METASTORE_OPERATION
+        and value == 1
+        and {tag.name: tag.value for tag in tags}
+        == {
+            "metastore_type": "redis",
+            "operation": "unlock_request",
+            "status": "success",
+        }
+        for name, value, tags in counters
+    )
+    assert any(
+        name == f"{metrics_names.METRIC_METADATA_BATCH_STORAGE_DURATION}.ms"
+        for name, _, _ in timers
+    )
+    assert any(
+        name == f"{metrics_names.METRIC_METADATA_BATCH_METASTORE_DURATION}.ms"
+        for name, _, _ in timers
+    )
 
 
 class _FakeRequestLocks:

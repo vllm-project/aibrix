@@ -37,6 +37,7 @@ from aibrix.context import InfrastructureContext
 from aibrix.logger import init_logger, logging_basic_config
 from aibrix.metadata.api.v1 import batch, files, models, users
 from aibrix.metadata.core import HTTPClient
+from aibrix.metadata.core.loop_lag import EventLoopLagMonitor
 from aibrix.metadata.core.metrics import (
     Emitter,
     T,
@@ -203,10 +204,14 @@ async def lifespan(app: FastAPI):
         app.state.httpx_client_wrapper.start()
     if hasattr(app.state, "batch_driver"):
         await app.state.batch_driver.start()
+    app.state.loop_lag_monitor = EventLoopLagMonitor()
+    app.state.loop_lag_monitor.start()
     yield
 
     # Code executed on shutdown
     logger.info("Finalizing FastAPI app...")
+    if hasattr(app.state, "loop_lag_monitor"):
+        await app.state.loop_lag_monitor.stop()
     if hasattr(app.state, "batch_driver"):
         await app.state.batch_driver.stop()
     if hasattr(app.state, "httpx_client_wrapper"):
