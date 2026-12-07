@@ -294,6 +294,38 @@ func TestHandleVideoJobSubResourceHeaders_PinsAndRewritesPath(t *testing.T) {
 	mockCache.AssertExpectations(t)
 }
 
+// TestHandleVideoJobSubResourceHeaders_CanaryStaysPinned covers the documented
+// PR 1 behaviour for asynchronous video follow-ups: the canary header must not
+// re-route the request to the canary list or turn it into a canary 503, because
+// the generated artifact only exists on the pod that created the job.
+func TestHandleVideoJobSubResourceHeaders_CanaryStaysPinned(t *testing.T) {
+	s, mockCache, registry := newTestVideoJobServer(t)
+	s.canaryRouting = true
+	ctx := context.Background()
+
+	pod := readyPod("prod-a", "ns-a", "10.0.0.5")
+	record := registerTestVideoJob(t, registry, asyncjob.AsyncJobOwnerShared, "wan2.1-vace-1.3b", "video_gen_abc", pod)
+
+	mockCache.On("GetPod", "prod-a", "ns-a").Return(pod, nil)
+	mockCache.On("AddRequestCount", mock.Anything, "req-1", "wan2.1-vace-1.3b").Return(int64(1))
+
+	routingCtx := types.NewRoutingContext(ctx, "", "", "", "req-1", "")
+	routingCtx.ReqHeaders = map[string]string{methodKey: http.MethodGet}
+	requestPath := PathVideos + "/" + record.PublicJobID
+	routingCtx.ReqPath = requestPath
+	routingCtx.Canary = true
+
+	resp, _ := s.handleVideoJobSubResourceHeaders(ctx, routingCtx, "req-1", requestPath, record.PublicJobID)
+
+	require.NotNil(t, resp.GetRequestHeaders())
+	assert.Nil(t, resp.GetImmediateResponse(), "a canary follow-up must not be rejected")
+	headersResp := resp.GetRequestHeaders().GetResponse()
+	assertHeaderRawValue(t, headersResp.GetHeaderMutation().GetSetHeaders(), HeaderTargetPod, "10.0.0.5:8000")
+	assert.Contains(t, headersResp.GetHeaderMutation().GetRemoveHeaders(), HeaderCanary)
+
+	mockCache.AssertExpectations(t)
+}
+
 // TestHandleVideoJobSubResource_PinsAndClearsRouteCache covers the RequestBody
 // variant used when a video follow-up carries a body. The pin headers and path
 // rewrite arrive after Envoy's initial route selection, so the response must
@@ -324,7 +356,8 @@ func TestHandleVideoJobSubResource_PinsAndClearsRouteCache(t *testing.T) {
 
 	common := resp.GetRequestBody().GetResponse()
 	assert.True(t, common.GetClearRouteCache(), "bodyful follow-up must rematch after applying its pin headers and rewritten path")
-	assert.Equal(t, reqBody, common.GetBodyMutation().GetBody())
+	assert.Nil(t, common.GetBodyMutation(), "unchanged follow-up body must pass through without a BodyMutation")
+	assert.Equal(t, reqBody, routingCtx.ReqBody)
 	set := common.GetHeaderMutation().GetSetHeaders()
 	assertHeaderRawValue(t, set, HeaderRoutingStrategy, videoJobAffinityLabel)
 	assertHeaderRawValue(t, set, HeaderTargetPod, "10.0.0.5:8000")

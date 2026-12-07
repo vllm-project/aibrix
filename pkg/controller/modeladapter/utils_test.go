@@ -326,7 +326,7 @@ func TestBuildURLs(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			urls := BuildURLs(tt.podIP, tt.config, tt.useSidecar, tt.engineType)
+			urls := BuildURLs(tt.podIP, DefaultInferenceEnginePort, tt.config, tt.useSidecar, tt.engineType)
 
 			if tt.expectError {
 				t.Fatalf("Expected error but got none")

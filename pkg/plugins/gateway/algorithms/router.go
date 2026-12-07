@@ -392,7 +392,7 @@ func (m *multiStrategyRouter) Route(ctx *types.RoutingContext, readyPodList type
 	topPod := pods[0]
 	if len(pods) > 1 {
 		var err error
-		if topPod, _, err = m.scoreAndRank(ctx, readyPodList); err != nil {
+		if topPod, _, err = m.scoreAndRankSlice(ctx, readyPodList); err != nil {
 			return "", err
 		}
 	}
@@ -474,10 +474,23 @@ func (m *multiStrategyRouter) runPostRouteUpdates(ctx *types.RoutingContext, rea
 	}
 }
 
-// scoreAndRank calculates final scores for all pods and returns the winner
+// scoreAndRank exposes the per-pod scores by pointer for tests.
 func (m *multiStrategyRouter) scoreAndRank(ctx *types.RoutingContext, readyPodList types.PodList) (*v1.Pod, map[*v1.Pod]float64, error) {
+	winner, scores, err := m.scoreAndRankSlice(ctx, readyPodList)
+	if err != nil {
+		return nil, nil, err
+	}
+	byPod := make(map[*v1.Pod]float64, len(scores))
+	for i, pod := range readyPodList.All() {
+		byPod[pod] = scores[i]
+	}
+	return winner, byPod, nil
+}
+
+// scoreAndRankSlice returns the winner and the final scores in pod-list order.
+func (m *multiStrategyRouter) scoreAndRankSlice(ctx *types.RoutingContext, readyPodList types.PodList) (*v1.Pod, []float64, error) {
 	pods := readyPodList.All()
-	finalScores := make(map[*v1.Pod]float64)
+	finalScores := make([]float64, len(pods))
 	logEnabled := klog.V(4).Enabled()
 
 	// To collect diagnostic info for klog
@@ -521,7 +534,7 @@ func (m *multiStrategyRouter) scoreAndRank(ctx *types.RoutingContext, readyPodLi
 		weightFraction := float64(item.Coefficient) / totalWeight
 		for i, pod := range pods {
 			weightedScore := normScores[i] * weightFraction
-			finalScores[pod] += weightedScore
+			finalScores[i] += weightedScore
 
 			if logEnabled {
 				// Record diagnostic information for this pod and strategy
@@ -539,8 +552,8 @@ func (m *multiStrategyRouter) scoreAndRank(ctx *types.RoutingContext, readyPodLi
 	var topPods []*v1.Pod
 	maxScore := -1.0
 
-	for _, pod := range pods {
-		score := finalScores[pod]
+	for i, pod := range pods {
+		score := finalScores[i]
 		// handle floating point precision
 		if math.Abs(score-maxScore) < 1e-9 {
 			topPods = append(topPods, pod)
@@ -601,7 +614,7 @@ func (m *multiStrategyRouter) scoreAndRank(ctx *types.RoutingContext, readyPodLi
 		c, cacheErr := cache.Get()
 		var logBuilder strings.Builder
 		fmt.Fprintf(&logBuilder, "Multi-strategy routing decision for request [%s]. Selected target pod: [%s]. Candidate pod details:\n", ctx.RequestID, winner.Name)
-		for _, pod := range pods {
+		for i, pod := range pods {
 			winnerFlag := " "
 			if pod.Name == winner.Name {
 				winnerFlag = "*"
@@ -613,7 +626,7 @@ func (m *multiStrategyRouter) scoreAndRank(ctx *types.RoutingContext, readyPodLi
 				}
 			}
 			fmt.Fprintf(&logBuilder, "  [%s] Pod: %-30s | FinalScore: %.4f | Outstanding: %-4s | Details: %s\n",
-				winnerFlag, pod.Name, finalScores[pod], outstandingStr, strings.Join(diags[pod].StrategyLog, ", "))
+				winnerFlag, pod.Name, finalScores[i], outstandingStr, strings.Join(diags[pod].StrategyLog, ", "))
 		}
 		klog.Info(logBuilder.String())
 	}

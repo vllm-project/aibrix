@@ -86,7 +86,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	routingCtx.Message = message
 	routingCtx.PrefixMatchText = prefixText
 	routingCtx.Stream = stream
-	routingCtx.ReqBody = body.RequestBody.GetBody()
+	routingCtx.InitReqBody(body.RequestBody.GetBody())
 	if base, ok := s.cache.ModelBaseModel(model); ok {
 		routingCtx.BaseModel = base
 	}
@@ -98,8 +98,15 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		return errRes, model, stream, term
 	}
 
+	// A canary request is routed against canary pods only. Resolve that list
+	// before the engine label and the path rewrite below, which have to describe
+	// the pods the request can actually reach: a canary that changes the engine
+	// is a case this feature exists for. The empty-list rejection is deferred
+	// until after strategy validation and before the model-RPS charge.
+	candidatePods := s.canaryCandidatePods(routingCtx, podsArr)
+
 	// Read engine label from pods and assign to routing context
-	if pods := podsArr.All(); len(pods) > 0 {
+	if pods := candidatePods.All(); len(pods) > 0 {
 		routingCtx.Engine = pods[0].Labels[constants.ModelLabelEngine]
 		if routingCtx.Engine == "" {
 			routingCtx.Engine = pods[0].Annotations[constants.ModelLabelEngine]
@@ -146,6 +153,15 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		return util.BuildErrorResponseWithType(envoyTypePb.StatusCode_BadRequest, err.Error(), util.ErrorTypeInvalidRequest, ErrorCodeUnsupportedRoutingStrategy, "", HeaderErrorRouting, "true"), model, stream, term
 	}
 
+	// A canary request must never reach a production pod. Reject it before
+	// enforceModelRPS charges the model, so a request that cannot be served does
+	// not consume a model-RPS slot.
+	var canaryErr *extProcPb.ProcessingResponse
+	routingAlgorithm, canaryErr = s.applyCanaryPolicy(requestID, model, routingCtx, routingAlgorithm, candidatePods)
+	if canaryErr != nil {
+		return canaryErr, model, stream, term
+	}
+
 	// The tier the caller declared is mapped onto the body that is forwarded
 	// upstream. This runs before a pod is chosen because the PD router builds the
 	// prefill leg out of the routing context while it routes (see
@@ -159,9 +175,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	// Path rewriting for image/video generation based on engine type
 	// xdit engine uses /generate and /generatevideo endpoints
 	// vllm/vllm-omni uses OpenAI-compatible /v1/images/generations
-	if rewritePath := getEngineBasedPathRewrite(requestPath, podsArr.All()); rewritePath != "" {
-		headers = util.BuildEnvoyProxyHeaders(headers, ":path", rewritePath)
-	}
+	headers = s.applyEnginePathRewrite(headers, requestPath, candidatePods)
 
 	if errRes = s.enforceModelRPS(ctx, model, routingCtx); errRes != nil {
 		return errRes, model, stream, term
@@ -177,18 +191,17 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		if err := s.validateHTTPRouteStatus(ctx, model); err != nil {
 			return util.BuildErrorResponse(envoyTypePb.StatusCode_ServiceUnavailable, err.Error(), ErrorCodeServiceUnavailable, "", HeaderErrorRouting, "true"), model, stream, term
 		}
-		// The response replaces the upstream body with routingCtx.ReqBody, and
-		// routing as well as the priority mapping above may have changed its
-		// size. Envoy validates the upstream request against this header, so it
-		// always describes the body that is actually forwarded rather than the
-		// one that arrived.
+		// When routing or priority mapping rewrites routingCtx.ReqBody, the
+		// response replaces the upstream body with it and may change its size.
+		// Envoy validates the upstream request against this header, so it
+		// always describes the body that is actually forwarded.
 		headers = util.BuildEnvoyProxyHeaders(headers,
 			HeaderModel, model,
 			"content-length", strconv.Itoa(len(routingCtx.ReqBody)))
 		klog.InfoS("request_start", "request_id", requestID, "request_path", requestPath, "model", model, "stream", stream)
 	} else {
 		externalFilter := routingCtx.ReqHeaders[HeaderExternalFilter]
-		targetPodIP, err := s.selectTargetPod(ctx, routingCtx, podsArr, externalFilter)
+		targetPodIP, err := s.selectTargetPod(ctx, routingCtx, candidatePods, externalFilter)
 		if targetPodIP == "" || err != nil {
 			if selectionResponse := buildTargetSelectionErrorResponse(routingCtx, requestID, model, err); selectionResponse != nil {
 				return selectionResponse, model, stream, term
@@ -240,29 +253,48 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	routingCtx.RequestEndTime = time.Now()
 	term = s.cache.AddRequestCount(routingCtx, requestID, model)
 
-	resp := &extProcPb.ProcessingResponse{
-		Response: &extProcPb.ProcessingResponse_RequestBody{
-			RequestBody: &extProcPb.BodyResponse{
-				Response: &extProcPb.CommonResponse{
-					HeaderMutation: &extProcPb.HeaderMutation{
-						SetHeaders: headers,
-					},
-					BodyMutation: &extProcPb.BodyMutation{
-						Mutation: &extProcPb.BodyMutation_Body{
-							Body: routingCtx.ReqBody,
-						},
-					},
-				},
-			},
-		},
-	}
-
 	// No ModeOverride is sent: the response body mode this create needs (Buffered,
 	// so the backend job id can be replaced before anything reaches the client)
 	// comes from the Videos route's EnvoyExtensionPolicy. AIBrix intentionally
 	// leaves ext_proc's allow_mode_override disabled, so a per-request override
 	// here would be ignored rather than enable buffering.
-	return resp, model, stream, term
+	return buildRequestBodyResponse(headers, routingCtx), model, stream, term
+}
+
+func buildRequestBodyResponse(headers []*configPb.HeaderValueOption, routingCtx *types.RoutingContext) *extProcPb.ProcessingResponse {
+	commonResp := &extProcPb.CommonResponse{
+		HeaderMutation: &extProcPb.HeaderMutation{
+			SetHeaders: headers,
+		},
+	}
+	// Only echo the request body back to Envoy when a gateway stage modified
+	// routingCtx.ReqBody (via SetReqBody). Leaving BodyMutation nil lets Envoy
+	// forward its buffered body unchanged without an extra gRPC copy.
+	if routingCtx.ReqBodyMutated() {
+		commonResp.BodyMutation = &extProcPb.BodyMutation{
+			Mutation: &extProcPb.BodyMutation_Body{
+				Body: routingCtx.ReqBody,
+			},
+		}
+	}
+	return &extProcPb.ProcessingResponse{
+		Response: &extProcPb.ProcessingResponse_RequestBody{
+			RequestBody: &extProcPb.BodyResponse{
+				Response: commonResp,
+			},
+		},
+	}
+}
+
+// applyEnginePathRewrite rewrites the upstream path when the engine that will
+// serve the request uses a different endpoint, for example xdit's /generate.
+// The pod list is the one the request can actually route over, so a canary
+// request follows the canary engine.
+func (s *Server) applyEnginePathRewrite(headers []*configPb.HeaderValueOption, requestPath string, pods types.PodList) []*configPb.HeaderValueOption {
+	if rewritePath := getEngineBasedPathRewrite(requestPath, pods.All()); rewritePath != "" {
+		return util.BuildEnvoyProxyHeaders(headers, ":path", rewritePath)
+	}
+	return headers
 }
 
 func buildTargetSelectionErrorResponse(routingCtx *types.RoutingContext, requestID, model string, err error) *extProcPb.ProcessingResponse {

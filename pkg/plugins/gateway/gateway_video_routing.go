@@ -473,7 +473,7 @@ func (s *Server) pinAsyncVideoJob(ctx context.Context, routingCtx *types.Routing
 // phase. Bodyless GET/DELETE never reach here; those are pinned in
 // handleVideoJobSubResourceHeaders.
 func (s *Server) handleVideoJobSubResource(ctx context.Context, routingCtx *types.RoutingContext, requestID, requestPath, publicJobID string, reqBody []byte) (*extProcPb.ProcessingResponse, string, bool, int64) {
-	routingCtx.ReqBody = reqBody
+	routingCtx.InitReqBody(reqBody)
 
 	headers, term, errResp := s.pinAsyncVideoJob(ctx, routingCtx, requestID, requestPath, publicJobID)
 	if errResp != nil {
@@ -482,6 +482,8 @@ func (s *Server) handleVideoJobSubResource(ctx context.Context, routingCtx *type
 
 	headers = util.BuildEnvoyProxyHeaders(headers, "content-length", strconv.Itoa(len(routingCtx.ReqBody)))
 
+	// pinAsyncVideoJob does not modify the request body; leaving BodyMutation nil
+	// lets Envoy forward its buffered body unchanged.
 	resp := &extProcPb.ProcessingResponse{
 		Response: &extProcPb.ProcessingResponse_RequestBody{
 			RequestBody: &extProcPb.BodyResponse{
@@ -493,11 +495,6 @@ func (s *Server) handleVideoJobSubResource(ctx context.Context, routingCtx *type
 					// initial route selection, so bodyful follow-ups must rematch just
 					// like their bodyless RequestHeaders counterparts.
 					ClearRouteCache: true,
-					BodyMutation: &extProcPb.BodyMutation{
-						Mutation: &extProcPb.BodyMutation_Body{
-							Body: routingCtx.ReqBody,
-						},
-					},
 				},
 			},
 		},
@@ -519,9 +516,7 @@ func (s *Server) handleVideoJobSubResourceHeaders(ctx context.Context, routingCt
 		Response: &extProcPb.ProcessingResponse_RequestHeaders{
 			RequestHeaders: &extProcPb.HeadersResponse{
 				Response: &extProcPb.CommonResponse{
-					HeaderMutation: &extProcPb.HeaderMutation{
-						SetHeaders: headers,
-					},
+					HeaderMutation: s.headerMutation(headers),
 					// The rewritten :path must be re-evaluated by Envoy, along
 					// with the routing-strategy header match.
 					ClearRouteCache: true,

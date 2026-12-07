@@ -105,6 +105,13 @@ DOWNLOADER_AWS_SECRET_ACCESS_KEY = os.getenv("AWS_SECRET_ACCESS_KEY")
 DOWNLOADER_AWS_ENDPOINT_URL = os.getenv("AWS_ENDPOINT_URL")
 DOWNLOADER_AWS_REGION = os.getenv("AWS_REGION")
 
+# Staged parts read ahead while completing a small-parts multipart upload.
+# Separate from StorageConfig.max_session_concurrency, which bounds a storage
+# session's own operations. Values <= 1 read one staged part at a time.
+STORAGE_PART_PREFETCH_CONCURRENCY = int(
+    os.getenv("AIBRIX_STORAGE_PART_PREFETCH_CONCURRENCY", "64")
+)
+
 # Storage TOS Envs
 STORAGE_TOS_VERSION = os.getenv("STORAGE_TOS_VERSION", "v2")
 STORAGE_TOS_ACCESS_KEY = os.getenv("STORAGE_TOS_ACCESS_KEY")

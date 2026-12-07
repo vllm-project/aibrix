@@ -18,9 +18,11 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync/atomic"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
@@ -345,6 +347,145 @@ var _ = ginkgo.Describe("PodAutoscaler controller test", func() {
 			},
 		}
 	}
+
+	ginkgo.DescribeTable("scales a Deployment on the Omni video queue",
+		func(strategy autoscalingv1alpha1.ScalingStrategyType) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/metrics" {
+					http.NotFound(w, r)
+					return
+				}
+				_, _ = w.Write([]byte(`# TYPE vllm_omni:num_requests_running gauge
+vllm_omni:num_requests_running{model_name="/models/Wan"} 1
+# TYPE vllm_omni:num_requests_waiting gauge
+vllm_omni:num_requests_waiting{model_name="/models/Wan"} 4
+`))
+			}))
+			ginkgo.DeferCleanup(server.Close)
+			endpoint, err := url.Parse(server.URL)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			const deploymentName = "omni-video"
+			deployment := createDeployment(deploymentName, ns.Name, 1)
+			createPodWithReadiness("wan-pod", ns.Name, deployment.Spec.Selector.MatchLabels, true, endpoint.Hostname())
+
+			pa := wrapper.MakePodAutoscaler(deploymentName).
+				Namespace(ns.Name).
+				ScalingStrategy(strategy).
+				MinReplicas(1).
+				MaxReplicas(2).
+				ScaleTargetRefWithKind("Deployment", "apps/v1", deploymentName)
+			for _, metric := range []string{"num_requests_running", "num_requests_waiting"} {
+				pa.AddMetricSource(autoscalingv1alpha1.MetricSource{
+					MetricSourceType: autoscalingv1alpha1.POD,
+					ProtocolType:     autoscalingv1alpha1.HTTP,
+					Port:             endpoint.Port(),
+					Path:             "metrics",
+					TargetMetric:     metric,
+					TargetValue:      "1",
+				})
+			}
+			gomega.Expect(k8sClient.Create(ctx, pa.Obj())).To(gomega.Succeed())
+			ginkgo.DeferCleanup(k8sClient.Delete, ctx, pa.Obj())
+
+			gomega.Eventually(func(g gomega.Gomega) {
+				var current appsv1.Deployment
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(deployment), &current)).To(gomega.Succeed())
+				g.Expect(current.Spec.Replicas).To(gomega.HaveValue(gomega.Equal(int32(2))))
+			}, 15*time.Second, 250*time.Millisecond).Should(gomega.Succeed())
+		},
+		ginkgo.Entry("with KPA", autoscalingv1alpha1.KPA),
+		ginkgo.Entry("with APA", autoscalingv1alpha1.APA),
+	)
+
+	ginkgo.DescribeTable("scales on the SGLang-Omni stage queue and recovers from a metric outage",
+		func(strategy autoscalingv1alpha1.ScalingStrategyType) {
+			var queue atomic.Int64
+			queue.Store(-1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/metrics" {
+					http.NotFound(w, r)
+					return
+				}
+				value := queue.Load()
+				if value < 0 {
+					http.Error(w, "queue unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = fmt.Fprintf(w, `# TYPE sglang:num_queue_reqs gauge
+sglang:num_queue_reqs{model_name="omni",stage="thinker"} %d
+`, value)
+			}))
+			ginkgo.DeferCleanup(server.Close)
+			endpoint, err := url.Parse(server.URL)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			const deploymentName = "sglang-omni-queue"
+			deployment := createDeployment(deploymentName, ns.Name, 1)
+			podLabels := map[string]string{
+				"app":                      deploymentName,
+				constants.ModelLabelEngine: "sglang-omni",
+			}
+			createPodWithReadiness("sglang-omni-pod", ns.Name, podLabels, true, endpoint.Hostname())
+
+			pa := wrapper.MakePodAutoscaler(deploymentName).
+				Namespace(ns.Name).
+				ScalingStrategy(strategy).
+				MinReplicas(1).
+				MaxReplicas(2).
+				ScaleTargetRefWithKind("Deployment", "apps/v1", deploymentName).
+				MetricSource(wrapper.MakeMetricSourcePod(
+					autoscalingv1alpha1.HTTP, endpoint.Port(), "/metrics",
+					"num_requests_waiting", "1")).
+				Obj()
+			pa.Annotations = map[string]string{"autoscaling.aibrix.ai/scale-down-cooldown-window": "0s"}
+			pa.Spec.ObserveWindowSeconds = ptr.To(int64(8))
+			pa.Spec.PanicWindowSeconds = ptr.To(int64(3))
+			gomega.Expect(k8sClient.Create(ctx, pa)).To(gomega.Succeed())
+			ginkgo.DeferCleanup(k8sClient.Delete, ctx, pa)
+
+			expectReplicas := func(g gomega.Gomega, replicas int32) {
+				var current appsv1.Deployment
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(deployment), &current)).To(gomega.Succeed())
+				g.Expect(current.Spec.Replicas).To(gomega.HaveValue(gomega.Equal(replicas)))
+			}
+			failedScrapes := func(g gomega.Gomega) int32 {
+				var events corev1.EventList
+				g.Expect(k8sClient.List(ctx, &events, client.InNamespace(ns.Name))).To(gomega.Succeed())
+				var count int32
+				for _, event := range events.Items {
+					if event.InvolvedObject.UID == pa.UID && event.Reason == "FailedComputeScale" {
+						count += event.Count
+					}
+				}
+				return count
+			}
+			waitForUnavailableQueue := func(replicas, previousFailures int32) {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(failedScrapes(g)).To(gomega.BeNumerically(">", previousFailures))
+					expectReplicas(g, replicas)
+				}, 30*time.Second, 250*time.Millisecond).Should(gomega.Succeed())
+			}
+			waitForReplicas := func(replicas int32) {
+				gomega.Eventually(func(g gomega.Gomega) {
+					expectReplicas(g, replicas)
+				}, 35*time.Second, 250*time.Millisecond).Should(gomega.Succeed())
+			}
+
+			waitForUnavailableQueue(1, 0)
+			queue.Store(4)
+			waitForReplicas(2)
+			createPodWithReadiness("sglang-omni-pod-2", ns.Name, podLabels, true, endpoint.Hostname())
+
+			previousFailures := failedScrapes(gomega.Default)
+			queue.Store(-1)
+			waitForUnavailableQueue(2, previousFailures)
+			queue.Store(0)
+			waitForReplicas(1)
+		},
+		ginkgo.Entry("with KPA", autoscalingv1alpha1.KPA),
+		ginkgo.Entry("with APA", autoscalingv1alpha1.APA),
+	)
 
 	ginkgo.DescribeTable("test PodAutoscaler creation and reconciliation",
 		func(tc *testValidatingCase) {

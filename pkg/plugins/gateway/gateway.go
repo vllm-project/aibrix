@@ -92,6 +92,9 @@ type Server struct {
 	modelRateLimiter    ratelimiter.RateLimiter
 	disableRateLimiting bool
 	priorityTier        bool
+	// canaryRouting enables the x-aibrix-canary contract: canary requests are
+	// routed only to pods labeled model.aibrix.ai/canary=true. Off by default.
+	canaryRouting       bool
 	apiKeyAuth          *auth.APIKeyAuthConfig
 	client              kubernetes.Interface
 	gatewayClient       gatewayapi.Interface
@@ -203,6 +206,11 @@ type processState struct {
 	// every pass of the loop from decodeWatchdogDeadline. Nil until a stream
 	// arms one, which only an SGLang PD request ever does.
 	watchdog *time.Timer
+	// emptyRespBodyResp is this stream's reusable pass-through ProcessingResponse
+	// for ResponseBody chunks that require no header or body mutations. Kept per
+	// stream (never shared across streams) and initialized lazily on first
+	// pass-through chunk.
+	emptyRespBodyResp *extProcPb.ProcessingResponse
 }
 
 var podName = os.Getenv("POD_NAME")
@@ -316,6 +324,11 @@ type ServerOptions struct {
 	// request. Off by default: requests are forwarded unchanged unless a
 	// deployment opts in. See util/req_priority.go.
 	PriorityTier bool
+	// CanaryRouting enables canary routing: a request carrying
+	// x-aibrix-canary: true is routed only to pods labeled
+	// model.aibrix.ai/canary=true, and gets a 503 instead of falling back to
+	// production pods. Off by default, and then the header is ignored.
+	CanaryRouting bool
 	// InFlightObserver receives test/diagnostic lifecycle deltas (+1/-1). The
 	// callback must be non-blocking and non-panicking because it runs on the
 	// request processing path and is not recovered by Gateway.
@@ -388,6 +401,7 @@ func NewServerWithOptions(redisClient *redis.Client, client kubernetes.Interface
 		modelRateLimiter:    mr,
 		disableRateLimiting: options.DisableRateLimiting,
 		priorityTier:        options.PriorityTier,
+		canaryRouting:       options.CanaryRouting,
 		apiKeyAuth:          auth.LoadAPIKeyAuthConfig(),
 		client:              client,
 		gatewayClient:       gatewayClient,
@@ -835,7 +849,7 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 			resp = s.handleErrorResponseBody(st, req.GetResponseBody())
 		} else {
 			var usage TokenUsage
-			resp, st.completed, usage = s.HandleResponseBody(st.ctx, st.routerCtx, st.requestID, req, st.user, st.rpm, st.model, st.stream, st.completed)
+			resp, st.completed, usage = s.handleResponseBody(st.ctx, st.routerCtx, st.requestID, req, st.user, st.rpm, st.model, st.stream, st.completed, &st.emptyRespBodyResp)
 			if st.completed {
 				s.finishRequestTrace(st, usage)
 			}
@@ -1599,6 +1613,11 @@ func (s *Server) emitMetricsCounterHelper(metricName, model, status, statusCode 
 		routingCtx = &types.RoutingContext{Model: model}
 	}
 	labels := util.BuildGatewayPodMetricLabels(model, status, statusCode)
+	if s.canaryRouting {
+		// Same label set for every request while the feature is on, so the
+		// counter's label schema never depends on which request arrives first.
+		labels["canary"] = strconv.FormatBool(routingCtx.Canary)
+	}
 	metrics.EmitMetricToPrometheus(routingCtx, nil, metricName, &metrics.SimpleMetricValue{Value: 1.0}, labels)
 }
 

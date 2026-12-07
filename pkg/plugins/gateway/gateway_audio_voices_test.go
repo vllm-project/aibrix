@@ -346,7 +346,8 @@ func TestHandleRequestBody_AudioVoiceUploadReachesABackendPodUnchanged(t *testin
 	assert.False(t, stream)
 
 	common := resp.GetRequestBody().GetResponse()
-	assert.Equal(t, body, common.GetBodyMutation().GetBody())
+	assert.Nil(t, common.GetBodyMutation(), "unchanged body must pass through without a BodyMutation")
+	assert.Equal(t, body, routingCtx.ReqBody)
 	assertHeaderRawValue(t, common.GetHeaderMutation().GetSetHeaders(), HeaderTargetPod, "1.2.3.4:8000")
 }
 

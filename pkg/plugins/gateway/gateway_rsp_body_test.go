@@ -2722,3 +2722,197 @@ func TestHandleResponseHeaders_ErrorBodyFraming(t *testing.T) {
 		})
 	}
 }
+
+func TestHandleResponseBody_ReusesPassThroughPerStream(t *testing.T) {
+	mockCache := &MockCache{}
+	mockCache.On("DoneRequestTrace", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return()
+	server := &Server{cache: mockCache}
+
+	makeState := func(reqID string) *processState {
+		rc := types.NewRoutingContext(context.Background(), "", "test-model", "", reqID, "")
+		rc.ReqPath = PathChatCompletions
+		rc.Stream = true
+		return &processState{
+			ctx:       context.Background(),
+			requestID: reqID,
+			model:     "test-model",
+			routerCtx: rc,
+			stream:    true,
+		}
+	}
+
+	deltaReq := func(tok string) *extProcPb.ProcessingRequest {
+		return &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_ResponseBody{
+				ResponseBody: &extProcPb.HttpBody{
+					Body: []byte(`data: {"id":"cmpl-1","object":"chat.completion.chunk","model":"test-model","choices":[{"index":0,"delta":{"content":"` + tok + `"}}]}` + "\n\n"),
+				},
+			},
+		}
+	}
+
+	finalReq := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{
+				Body:        []byte(`data: {"id":"cmpl-1","object":"chat.completion.chunk","model":"test-model","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}` + "\n\ndata: [DONE]\n\n"),
+				EndOfStream: true,
+			},
+		},
+	}
+
+	st1 := makeState("stream-reuse-1")
+	defer func() {
+		streamBuffers.Delete(st1.requestID)
+		streamUsage.Delete(st1.requestID)
+		st1.routerCtx.Delete()
+	}()
+	st2 := makeState("stream-reuse-2")
+	defer func() {
+		streamBuffers.Delete(st2.requestID)
+		streamUsage.Delete(st2.requestID)
+		st2.routerCtx.Delete()
+	}()
+
+	// Intermediate chunks on the same stream reuse the exact same pass-through response
+	// with nil HeaderMutation and nil BodyMutation.
+	resp1a, err := server.handleProcessingRequest(st1, deltaReq("a"))
+	require.NoError(t, err)
+	resp1b, err := server.handleProcessingRequest(st1, deltaReq("b"))
+	require.NoError(t, err)
+	assert.Same(t, resp1a, resp1b, "pass-through chunks on the same stream must reuse the same ProcessingResponse")
+	assert.Nil(t, resp1a.GetResponseBody().GetResponse().GetHeaderMutation(), "empty pass-through response must omit HeaderMutation")
+	assert.Nil(t, resp1a.GetResponseBody().GetResponse().GetBodyMutation(), "empty pass-through response must omit BodyMutation")
+
+	// A separate stream gets its own isolated pass-through response.
+	resp2a, err := server.handleProcessingRequest(st2, deltaReq("x"))
+	require.NoError(t, err)
+	assert.NotSame(t, resp1a, resp2a, "pass-through responses must be per-stream, never shared across streams")
+
+	// The final chunk carrying usage emits headers in a fresh response without mutating st1's reusable response.
+	resp1Final, err := server.handleProcessingRequest(st1, finalReq)
+	require.NoError(t, err)
+	assert.True(t, st1.completed)
+	assert.NotSame(t, resp1a, resp1Final, "final chunk with headers must return a fresh ProcessingResponse")
+	require.NotNil(t, resp1Final.GetResponseBody().GetResponse().GetHeaderMutation())
+	assert.Nil(t, resp1a.GetResponseBody().GetResponse().GetHeaderMutation(), "reused pass-through response must remain untouched")
+
+	// Direct callers of the exported HandleResponseBody get fresh empty responses with nil HeaderMutation.
+	directCtx := types.NewRoutingContext(context.Background(), "", "test-model", "", "direct-call", "")
+	defer func() {
+		streamBuffers.Delete("direct-call")
+		streamUsage.Delete("direct-call")
+		directCtx.Delete()
+	}()
+	d1, _, _ := server.HandleResponseBody(context.Background(), directCtx, "direct-call", deltaReq("1"), utils.User{}, 0, "test-model", true, false)
+	d2, _, _ := server.HandleResponseBody(context.Background(), directCtx, "direct-call", deltaReq("2"), utils.User{}, 0, "test-model", true, false)
+	assert.NotSame(t, d1, d2, "direct HandleResponseBody callers must not share response pointers")
+	assert.Nil(t, d1.GetResponseBody().GetResponse().GetHeaderMutation())
+
+	// Non-streaming multi-chunk language responses and oversize pass-through also reuse the stream's pass-through response.
+	nonStreamSt := makeState("non-stream-reuse")
+	nonStreamSt.stream = false
+	nonStreamSt.routerCtx.Stream = false
+	defer func() {
+		requestBuffers.Delete(nonStreamSt.requestID)
+		nonStreamSt.routerCtx.Delete()
+	}()
+	part1 := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{Body: []byte(`{"id":"cmpl-2","model":"test-model",`)},
+		},
+	}
+	part2 := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{Body: []byte(`"choices":[]}`), EndOfStream: false},
+		},
+	}
+	nr1, err := server.handleProcessingRequest(nonStreamSt, part1)
+	require.NoError(t, err)
+	nr2, err := server.handleProcessingRequest(nonStreamSt, part2)
+	require.NoError(t, err)
+	assert.Same(t, nr1, nr2, "non-final language chunks on the same stream must reuse the stream pass-through response")
+
+	// Oversize non-streaming pass-through chunks also reuse the stream's pass-through response.
+	func() {
+		origCap := maxResponseBodySize
+		maxResponseBodySize = 16
+		defer func() { maxResponseBodySize = origCap }()
+		oversizeSt := makeState("oversize-reuse")
+		oversizeSt.stream = false
+		oversizeSt.routerCtx.Stream = false
+		defer func() {
+			requestBuffers.Delete(oversizeSt.requestID)
+			oversizeSt.routerCtx.Delete()
+		}()
+		bigChunk := &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_ResponseBody{
+				ResponseBody: &extProcPb.HttpBody{Body: []byte(`{"id":"oversize-payload-exceeding-16-bytes"}`)},
+			},
+		}
+		or1, err := server.handleProcessingRequest(oversizeSt, bigChunk)
+		require.NoError(t, err)
+		or2, err := server.handleProcessingRequest(oversizeSt, bigChunk)
+		require.NoError(t, err)
+		assert.Same(t, or1, or2, "oversize pass-through chunks on the same stream must reuse the stream pass-through response")
+		assert.Nil(t, or1.GetResponseBody().GetResponse().GetHeaderMutation())
+
+		bigFinalChunk := &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_ResponseBody{
+				ResponseBody: &extProcPb.HttpBody{Body: []byte(`}`), EndOfStream: true},
+			},
+		}
+		orFinal, err := server.handleProcessingRequest(oversizeSt, bigFinalChunk)
+		require.NoError(t, err)
+		assert.Same(t, or1, orFinal, "final oversize pass-through chunk must reuse the stream pass-through response")
+		assert.True(t, oversizeSt.completed)
+		_, stillBuffered := requestBuffers.Load(oversizeSt.requestID)
+		assert.False(t, stillBuffered, "final oversize pass-through chunk must clean up requestBuffers")
+	}()
+
+	// Single-chunk non-streaming responses that emit usage headers must leave
+	// emptyRespBodyResp nil (truly lazy, zero wasted allocation).
+	singleSt := makeState("single-chunk-non-stream")
+	singleSt.stream = false
+	singleSt.routerCtx.Stream = false
+	defer func() {
+		requestBuffers.Delete(singleSt.requestID)
+		singleSt.routerCtx.Delete()
+	}()
+	singleChunk := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{
+				Body:        []byte(`{"id":"cmpl-3","model":"test-model","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}`),
+				EndOfStream: true,
+			},
+		},
+	}
+	singleResp, err := server.handleProcessingRequest(singleSt, singleChunk)
+	require.NoError(t, err)
+	assert.True(t, singleSt.completed)
+	require.NotNil(t, singleResp.GetResponseBody().GetResponse().GetHeaderMutation())
+	assert.Nil(t, singleSt.emptyRespBodyResp, "single-chunk response emitting headers must not allocate an unused pass-through response")
+
+	// Multi-chunk non-language responses (e.g. /v1/audio/speech) also reuse the
+	// stream's pass-through response across chunks.
+	audioSt := makeState("audio-speech-reuse")
+	audioSt.stream = false
+	audioSt.routerCtx.Stream = false
+	audioSt.routerCtx.ReqPath = PathAudioSpeech
+	defer audioSt.routerCtx.Delete()
+	audioChunk1 := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{Body: []byte{0x01, 0x02}},
+		},
+	}
+	audioChunk2 := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{Body: []byte{0x03, 0x04}, EndOfStream: true},
+		},
+	}
+	ar1, err := server.handleProcessingRequest(audioSt, audioChunk1)
+	require.NoError(t, err)
+	ar2, err := server.handleProcessingRequest(audioSt, audioChunk2)
+	require.NoError(t, err)
+	assert.Same(t, ar1, ar2, "non-language pass-through chunks on the same stream must reuse the stream pass-through response")
+	assert.True(t, audioSt.completed)
+}

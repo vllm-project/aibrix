@@ -2811,6 +2811,15 @@ msgstr ":doc:`../../production/gateway`"
 msgid "Production replica counts, Redis, timeouts, and traffic policies."
 msgstr "生产环境副本数、Redis、超时和流量策略。"
 
+#: ../../source/features/gateway-routing/gateway-plugins.rst:17
+#: ../../source/features/gateway-routing/gateway-plugins.rst:1319
+msgid ":doc:`canary-routing`"
+msgstr ":doc:`canary-routing`"
+
+#: ../../source/features/gateway-routing/gateway-plugins.rst:1320
+msgid "Routing canary-marked traffic to canary pods only."
+msgstr "仅将带有 canary 标记的流量路由到 canary Pod。"
+
 #~ msgid "Sequential requests with ``x-session-id``:"
 #~ msgstr "使用 ``x-session-id`` 的顺序请求："
 

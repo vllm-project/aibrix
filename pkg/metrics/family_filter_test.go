@@ -87,7 +87,7 @@ sglang:cache_hit_rate{model_name="m",dp_rank="0"} 0.5
 		t.Run(tc.name, func(t *testing.T) {
 			server := setupMockServer(tc.text, 200, 0)
 			defer server.Close()
-			keep := rawFamiliesToParse(tc.metricNames, tc.engine)
+			keep := rawFamiliesToParse(tc.metricNames, tc.engine, true)
 			full, err := ef.fetchMetricsFromURL(context.Background(), server.URL, "", nil)
 			require.NoError(t, err)
 			filtered, err := ef.fetchMetricsFromURL(context.Background(), server.URL, "", keep)

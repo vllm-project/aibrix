@@ -19,6 +19,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -38,7 +39,9 @@ var _ = Describe("Gateway request and response boundary", Label("gateway", "inte
 		response := findRequestBodyResponse(fixture.stream.responses())
 		expectHeader(response.GetHeaderMutation().GetSetHeaders(), "target-pod", "10.0.0.2:8000")
 		expectHeader(response.GetHeaderMutation().GetSetHeaders(), "routing-strategy", "random")
-		Expect(response.GetBodyMutation().GetBody()).To(Equal(fixture.stream.inputs[1].GetRequestBody().GetBody()))
+		bodyLen := strconv.Itoa(len(fixture.stream.inputs[1].GetRequestBody().GetBody()))
+		expectHeader(response.GetHeaderMutation().GetSetHeaders(), "content-length", bodyLen)
+		Expect(response.GetBodyMutation()).To(BeNil())
 	})
 
 	It("does not forward the user header in request mutations", func() {

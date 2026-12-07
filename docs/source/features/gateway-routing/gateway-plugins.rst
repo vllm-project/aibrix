@@ -14,6 +14,7 @@ This page is the gateway routing reference. Dedicated guides cover the strategie
 - :doc:`semantic-router`
 - :doc:`omni`
 - :doc:`external-replica-routing`
+- :doc:`canary-routing`
 
 .. contents:: On this page
    :local:
@@ -1315,6 +1316,8 @@ Collect logs from the Envoy proxy and the gateway plugin for deeper investigatio
        Multi-modal serving and sticky video job routing.
    :doc:`external-replica-routing`
        Delegating replica selection to an operator-run decision service.
+   :doc:`canary-routing`
+       Routing canary-marked traffic to canary pods only.
    :doc:`../../designs/aibrix-gateway`
        Gateway architecture and how to add a routing algorithm.
    :doc:`../../production/gateway`
