@@ -135,10 +135,11 @@ const (
 	AvgGenerationThroughputToksPerS = "avg_generation_throughput_toks_per_s"
 
 	// Engine names
-	EngineNameVLLM     = "vllm"
-	EngineNameVLLMOmni = "vllm-omni"
-	EngineNameSGLang   = "sglang"
-	EngineNameTRTLLM   = "trtllm"
+	EngineNameVLLM       = "vllm"
+	EngineNameVLLMOmni   = "vllm-omni"
+	EngineNameSGLang     = "sglang"
+	EngineNameSGLangOmni = "sglang-omni"
+	EngineNameTRTLLM     = "trtllm"
 )
 
 // Model-serving-signals names as exposed by the Prometheus exporter.

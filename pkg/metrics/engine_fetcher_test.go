@@ -459,6 +459,250 @@ func TestEngineMetricsFetcher_ModelServingSignals(t *testing.T) {
 	}
 }
 
+func TestEngineMetricsFetcher_SGLangOmniStageGauges(t *testing.T) {
+	const queue = "# TYPE sglang:num_queue_reqs gauge\n"
+	const running = "# TYPE sglang:num_running_reqs gauge\n"
+	const kvCache = "# TYPE sglang:token_usage gauge\n"
+	const throughput = "# TYPE sglang:gen_throughput gauge\n"
+	const thinker = `{model_name="omni",stage="thinker"}`
+	const talker = `{model_name="omni",stage="talker"}`
+	const thinkerKV = "sglang:token_usage" + thinker + " 0.8\n"
+	const talkerKV = "sglang:token_usage" + talker + " 0.2\n"
+	tests := []struct {
+		name       string
+		metric     string
+		exposition string
+		want       float64
+		wantError  string
+	}{
+		{
+			name:       "queue for one stage",
+			metric:     NumRequestsWaiting,
+			exposition: queue + "sglang:num_queue_reqs" + thinker + " 4\n",
+			want:       4,
+		},
+		{
+			name:       "idle running count",
+			metric:     NumRequestsRunning,
+			exposition: running + "sglang:num_running_reqs" + thinker + " 0\n",
+		},
+		{
+			name:       "KV cache usage for one stage",
+			metric:     KVCacheUsagePerc,
+			exposition: kvCache + thinkerKV,
+			want:       0.8,
+		},
+		{
+			name:   "KV cache usage is weighted by DP capacity within a stage",
+			metric: KVCacheUsagePerc,
+			exposition: kvCache +
+				"sglang:token_usage{model_name=\"omni\",stage=\"thinker\",dp_rank=\"0\"} 0.5\n" +
+				"sglang:token_usage{model_name=\"omni\",stage=\"thinker\",dp_rank=\"1\"} 1\n" +
+				"# TYPE sglang:max_total_num_tokens gauge\n" +
+				"sglang:max_total_num_tokens{model_name=\"omni\",stage=\"thinker\",dp_rank=\"0\"} 100\n" +
+				"sglang:max_total_num_tokens{model_name=\"omni\",stage=\"thinker\",dp_rank=\"1\"} 300\n",
+			want: 0.875,
+		},
+		{
+			name:       "generation throughput for one stage",
+			metric:     AvgGenerationThroughputToksPerS,
+			exposition: throughput + "sglang:gen_throughput" + thinker + " 42\n",
+			want:       42,
+		},
+		{
+			name:       "KV cache usage from two stages",
+			metric:     KVCacheUsagePerc,
+			exposition: kvCache + thinkerKV + talkerKV,
+			wantError:  "expected one sglang-omni stage and model",
+		},
+		{
+			name:       "KV cache usage from two stages in reverse order",
+			metric:     KVCacheUsagePerc,
+			exposition: kvCache + talkerKV + thinkerKV,
+			wantError:  "expected one sglang-omni stage and model",
+		},
+		{
+			name:       "native counter does not fall back",
+			metric:     RequestSuccessTotal,
+			exposition: "# TYPE sglang:num_requests_total counter\nsglang:num_requests_total" + thinker + " 5\n",
+			wantError:  "not supported for engine type sglang-omni",
+		},
+		{
+			name:       "normalized gauge does not fall back",
+			metric:     ModelServingRequestsQueued,
+			exposition: "# TYPE gen_ai_server_request_queued gauge\ngen_ai_server_request_queued" + thinker + " 5\n",
+			wantError:  "not supported for engine type sglang-omni",
+		},
+		{
+			name:   "priority total for one stage",
+			metric: NumRequestsWaiting,
+			exposition: queue +
+				"sglang:num_queue_reqs{model_name=\"omni\",stage=\"thinker\",priority=\"high\"} 5\n" +
+				"sglang:num_queue_reqs{model_name=\"omni\",stage=\"thinker\",priority=\"\"} 7\n",
+			want: 7,
+		},
+		{
+			name:   "independent DP queues count once across TP ranks",
+			metric: NumRequestsWaiting,
+			exposition: queue +
+				"sglang:num_queue_reqs{model_name=\"omni\",stage=\"thinker\",dp_rank=\"0\",tp_rank=\"0\"} 4\n" +
+				"sglang:num_queue_reqs{model_name=\"omni\",stage=\"thinker\",dp_rank=\"0\",tp_rank=\"1\"} 4\n" +
+				"sglang:num_queue_reqs{model_name=\"omni\",stage=\"thinker\",dp_rank=\"1\",tp_rank=\"0\"} 3\n",
+			want: 7,
+		},
+		{
+			name:   "do not combine the stages of one request",
+			metric: NumRequestsWaiting,
+			exposition: queue +
+				"sglang:num_queue_reqs" + thinker + " 4\n" +
+				"sglang:num_queue_reqs" + talker + " 3\n",
+			wantError: "expected one sglang-omni stage and model",
+		},
+		{
+			name:       "missing stage label",
+			metric:     NumRequestsWaiting,
+			exposition: queue + "sglang:num_queue_reqs{model_name=\"omni\"} 2\n",
+			wantError:  "expected stage and model_name labels",
+		},
+		{
+			name:       "priority breakdown without total",
+			metric:     NumRequestsWaiting,
+			exposition: queue + "sglang:num_queue_reqs{model_name=\"omni\",stage=\"thinker\",priority=\"high\"} 2\n",
+			wantError:  "missing stage total",
+		},
+		{
+			name:   "multiple scheduler totals for the same stage",
+			metric: NumRequestsWaiting,
+			exposition: queue +
+				"sglang:num_queue_reqs{model_name=\"omni\",stage=\"thinker\",replica=\"0\"} 2\n" +
+				"sglang:num_queue_reqs{model_name=\"omni\",stage=\"thinker\",replica=\"1\"} 3\n",
+			wantError: "multiple stage totals",
+		},
+		{
+			name:       "unexpected counter",
+			metric:     NumRequestsWaiting,
+			exposition: "# TYPE sglang:num_queue_reqs counter\nsglang:num_queue_reqs" + thinker + " 2\n",
+			wantError:  "expected gauge",
+		},
+		{
+			name:       "queue missing",
+			metric:     NumRequestsWaiting,
+			exposition: running + "sglang:num_running_reqs" + thinker + " 0\n",
+			wantError:  "raw metric sglang:num_queue_reqs not found",
+		},
+		{
+			name:       "invalid gauge value",
+			metric:     NumRequestsWaiting,
+			exposition: queue + "sglang:num_queue_reqs" + thinker + " NaN\n",
+			wantError:  "expected finite nonnegative stage total",
+		},
+	}
+
+	fetcher := NewEngineMetricsFetcherWithConfig(EngineMetricsFetcherConfig{Timeout: time.Second})
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := setupMockServer(test.exposition, http.StatusOK, 0)
+			t.Cleanup(server.Close)
+			endpoint := strings.TrimPrefix(server.URL, "http://")
+
+			value, err := fetcher.FetchTypedMetric(context.Background(), endpoint, "sglang-omni", "test-pod", test.metric)
+			bulk, bulkErr := fetcher.FetchAllTypedMetrics(context.Background(), endpoint, "sglang-omni", "test-pod", []string{test.metric})
+			require.NoError(t, bulkErr)
+			assert.Empty(t, bulk.Errors)
+			assert.Empty(t, bulk.Metrics)
+			assert.Empty(t, bulk.ModelMetrics, "Gateway scrapes must skip native Omni stage gauges")
+			if test.wantError != "" {
+				require.ErrorContains(t, err, test.wantError)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, test.want, value.GetSimpleValue())
+			assert.Equal(t, "thinker", value.GetLabelValues()["stage"])
+		})
+	}
+}
+
+func TestEngineMetricsFetcher_VLLMOmniStageGaugeFallback(t *testing.T) {
+	const kv = "# TYPE vllm:kv_cache_usage_perc gauge\n"
+	const stage0 = `{model_name="omni",stage="0",replica="0"}`
+	const stage1 = `{model_name="omni",stage="1",replica="0"}`
+	const replica1 = `{model_name="omni",stage="0",replica="1"}`
+
+	tests := []struct {
+		name       string
+		metric     string
+		exposition string
+		want       float64
+		wantError  string
+	}{
+		{
+			name:       "KV cache usage for one stage replica",
+			metric:     KVCacheUsagePerc,
+			exposition: kv + "vllm:kv_cache_usage_perc" + stage0 + " 0.8\n",
+			want:       0.8,
+		},
+		{
+			name:   "ambiguous stages",
+			metric: KVCacheUsagePerc,
+			exposition: kv +
+				"vllm:kv_cache_usage_perc" + stage0 + " 0.8\n" +
+				"vllm:kv_cache_usage_perc" + stage1 + " 0.2\n",
+			wantError: "expected one vllm-omni stage and model",
+		},
+		{
+			name:   "ambiguous replicas",
+			metric: KVCacheUsagePerc,
+			exposition: kv +
+				"vllm:kv_cache_usage_perc" + replica1 + " 0.2\n" +
+				"vllm:kv_cache_usage_perc" + stage0 + " 0.8\n",
+			wantError: "expected one vllm-omni replica",
+		},
+		{
+			name:       "missing replica label",
+			metric:     KVCacheUsagePerc,
+			exposition: kv + "vllm:kv_cache_usage_perc{model_name=\"omni\",stage=\"0\"} 0.8\n",
+			wantError:  "expected replica label",
+		},
+		{
+			name:   "keep the registered sleep state label filter",
+			metric: EngineSleepState,
+			exposition: "# TYPE vllm:engine_sleep_state gauge\n" +
+				"vllm:engine_sleep_state{model_name=\"omni\",stage=\"0\",replica=\"0\",sleep_state=\"weights_offloaded\"} 1\n" +
+				"vllm:engine_sleep_state{model_name=\"omni\",stage=\"0\",replica=\"0\",sleep_state=\"awake\"} 0\n",
+		},
+		{
+			name:       "counter does not fall back",
+			metric:     RequestSuccessTotal,
+			exposition: "# TYPE vllm:num_requests_success_total counter\nvllm:num_requests_success_total" + stage0 + " 5\n",
+			wantError:  "not supported for engine type vllm-omni",
+		},
+	}
+
+	fetcher := NewEngineMetricsFetcherWithConfig(EngineMetricsFetcherConfig{Timeout: time.Second})
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := setupMockServer(test.exposition, http.StatusOK, 0)
+			t.Cleanup(server.Close)
+			endpoint := strings.TrimPrefix(server.URL, "http://")
+
+			value, err := fetcher.FetchTypedMetric(context.Background(), endpoint, "vllm-omni", "test-pod", test.metric)
+			bulk, bulkErr := fetcher.FetchAllTypedMetrics(context.Background(), endpoint, "vllm-omni", "test-pod", []string{test.metric})
+			require.NoError(t, bulkErr)
+			assert.Empty(t, bulk.Errors)
+			assert.Empty(t, bulk.Metrics)
+			assert.Empty(t, bulk.ModelMetrics, "Gateway scrapes must skip vLLM-Omni stage gauge fallbacks")
+			if test.wantError != "" {
+				require.ErrorContains(t, err, test.wantError)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, test.want, value.GetSimpleValue())
+			assert.Equal(t, "0", value.GetLabelValues()["stage"])
+			assert.Equal(t, "0", value.GetLabelValues()["replica"])
+		})
+	}
+}
+
 func TestEngineMetricsFetcher_ModelServingSignalsNilFamily(t *testing.T) {
 	name := ModelServingRequestsQueued
 	families := map[string]*dto.MetricFamily{name: nil}
