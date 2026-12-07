@@ -312,13 +312,17 @@ func (r *RayClusterFleetReconciler) getNewReplicaSet(ctx context.Context, d *orc
 // annotation is saved with a merge patch of that one annotation. A full update
 // would also write back the spec as the controller decoded it, dropping
 // explicit zero values such as minReadySeconds: 0 and bumping the generation.
-// The patch returns the stored status, so the in-memory status is restored
-// before it is written.
+// The patch carries the fleet's resourceVersion so that, like the status
+// update it replaces, it fails with a conflict if the fleet changed since it
+// was read (for example, it was paused), and the next reconcile sees the
+// change. The patch returns the stored status, so the in-memory status is
+// restored before it is written.
 func (r *RayClusterFleetReconciler) updateRevisionAndStatus(ctx context.Context, d *orchestrationv1alpha1.RayClusterFleet, revisionChanged, statusChanged bool) error {
 	if revisionChanged {
 		patch, err := json.Marshal(map[string]any{
 			"metadata": map[string]any{
-				"annotations": map[string]string{util.RevisionAnnotation: d.Annotations[util.RevisionAnnotation]},
+				"annotations":     map[string]string{util.RevisionAnnotation: d.Annotations[util.RevisionAnnotation]},
+				"resourceVersion": d.ResourceVersion,
 			},
 		})
 		if err != nil {
