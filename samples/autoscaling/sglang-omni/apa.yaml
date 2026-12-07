@@ -3,21 +3,21 @@ kind: PodAutoscaler
 metadata:
   name: sglang-omni
   annotations:
-    autoscaling.aibrix.ai/scale-down-cooldown-window: 15s
+    autoscaling.aibrix.ai/scale-down-cooldown-window: 12s
 spec:
   scalingStrategy: APA
   minReplicas: 1
   maxReplicas: 2
-  observeWindowSeconds: 20
-  panicWindowSeconds: 10
+  observeWindowSeconds: 12
+  panicWindowSeconds: 5
   metricsSources:
   - metricSourceType: pod
     protocolType: http
     port: "8000"
     path: /metrics
     targetMetric: num_requests_waiting
-    targetValue: "2"
+    targetValue: "1"
   scaleTargetRef:
     apiVersion: apps/v1
     kind: Deployment
-    name: qwen3-omni
+    name: qwen3-tts

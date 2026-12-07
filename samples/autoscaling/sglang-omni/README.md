@@ -12,21 +12,47 @@ Set `model.aibrix.ai/engine: sglang-omni` on the Deployment's Pods.
 | `kv_cache_usage_perc` | `sglang:token_usage` | KV cache fraction at the selected stage, where 1 means 100 percent |
 | `avg_generation_throughput_toks_per_s` | `sglang:gen_throughput` | Tokens generated per second at the selected stage |
 
-## Enable one scheduler stage
+## Deploy Qwen3-TTS CustomVoice
 
-Use a SGLang-Omni build with
-[stage-labeled Prometheus export](https://github.com/sgl-project/sglang-omni/blob/de9722c4062643c59e9ca06d4d600692d86008d0/tests/unit_test/cli/test_serve_metrics.py#L24-L54).
-Pin the engine build and model revision when collecting results. The
-`sglang-omni==0.2.0` serving configuration used in the deployment example needs
-a metrics-capable build for this test.
+The [Deployment](qwen3-tts.yaml) uses
+`Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice` at revision
+`85e237c12c027371202489a0ec509ded67b5e4b5`. It serves on port `8000` and
+enables metrics on `tts_engine` with one running request at a time to create
+a backlog during the test. Allow one GPU allocation per replica. The live
+KPA and APA runs used two time-sliced allocations on one A100.
 
-Add the dotted stage setting to the existing model server arguments. Use the
-stage for the scheduler whose load should drive scaling.
+The stable PyPI release `sglang-omni==0.2.0` does not export these
+[stage-labeled gauges](https://github.com/sgl-project/sglang-omni/blob/de9722c4062643c59e9ca06d4d600692d86008d0/tests/unit_test/cli/test_serve_metrics.py#L24-L54).
+Build a CUDA image on Linux amd64 from the tested source revision
+`de9722c4062643c59e9ca06d4d600692d86008d0`. The tag below identifies that
+checkout. Use its Dockerfile for the runtime dependencies and install the
+pinned source into the image.
 
-| Deployment | Stage | Server argument |
-| --- | --- | --- |
-| `qwen3-omni` | `thinker` | `--thinker.engine.enable_metrics=true` |
-| `qwen3-tts` | `tts_engine` | `--tts_engine.engine.enable_metrics=true` |
+```sh
+omni_source="$(mktemp -d)/sglang-omni"
+git clone --depth 1 --branch voxt-v2.1.5-beta.20261206.183 \
+  https://github.com/sgl-project/sglang-omni.git "$omni_source"
+docker build -f "$omni_source/docker/Dockerfile" \
+  -t sglang-omni-runtime:de9722c4 "$omni_source"
+docker build -f - -t sglang-omni:de9722c4 "$omni_source" <<'DOCKERFILE'
+FROM sglang-omni-runtime:de9722c4
+ENV SGLANG_OMNI_AUTO_CLONE=0
+COPY . /opt/sglang-omni
+RUN uv pip install --python /opt/sglang/bin/python3 --no-deps /opt/sglang-omni
+DOCKERFILE
+```
+
+Make the image available on the GPU nodes. If using a registry, replace the
+image in `qwen3-tts.yaml` with the pushed digest. From this sample directory,
+apply the Deployment, Service, and policy in a test namespace with no existing
+`qwen3-tts` resources.
+
+```sh
+kubectl apply -f qwen3-tts.yaml
+kubectl rollout status deployment/qwen3-tts --timeout=30m
+```
+
+## Stage and metric requirements
 
 Enable metrics for only the chosen scheduler stage. Use one instance of that
 stage per Pod and keep SGLang's default reporting ranks. The direct `pod`
@@ -39,21 +65,33 @@ at the model server. To monitor several stages and scale on just one,
 configure Prometheus Adapter to expose a scalar per Pod for that stage and
 use a `custom` metric source.
 
+The [dual-GPU Qwen3-Omni serving example](../../sglang-omni/qwen3-omni-30b-a3b.yaml)
+is an alternative pending autoscaling verification. For that experiment,
+replace the serving sample's `sglang-omni==0.2.0` installation with a
+metrics-capable build. Add `--thinker.engine.enable_metrics=true`, label the
+Pods `model.aibrix.ai/engine: sglang-omni`, and set the policy's
+`spec.scaleTargetRef.name` to `qwen3-omni`. Allow two GPUs per replica and use
+the Qwen3-Omni chat request for load.
+
 ## Verify collection and scaling
 
-Run on a GPU cluster with enough free GPUs for two Ready replicas. Use one
-GPU per replica for [Qwen3-TTS](https://github.com/sgl-project/sglang-omni/blob/de9722c4062643c59e9ca06d4d600692d86008d0/docs/cookbook/qwen3_tts.md)
-and two for the [Qwen3-Omni speech example](../../sglang-omni/qwen3-omni-30b-a3b.yaml).
-These policies target the sample Deployment `qwen3-omni` on port `8000`.
-For the single-GPU run, deploy the TTS model as `qwen3-tts` and set
-`spec.scaleTargetRef.name` to that name.
-
-1. Start with one Ready replica. Send a warm-up request through the Gateway
-   and wait for it to finish. Port-forward the model server.
+1. Start with one Ready replica. Set `base` to the Gateway URL or the
+   Service URL from inside the cluster. Send one warm-up request and confirm
+   it returns a WAV. Port-forward the model server to inspect its metrics.
 
    ```sh
-   deployment=qwen3-omni # Use qwen3-tts for the single-GPU run.
-   kubectl port-forward "deployment/$deployment" 18000:8000
+   cat >request.json <<'JSON'
+   {
+     "model": "qwen3-tts",
+     "input": "This is a scheduler validation request. The queue grows while concurrent requests wait for the speech model.",
+     "voice": "vivian",
+     "language": "English",
+     "response_format": "wav"
+   }
+   JSON
+   curl -fsS --max-time 180 "$base/v1/audio/speech" \
+     -H 'Content-Type: application/json' --data-binary @request.json -o warmup.wav
+   kubectl port-forward deployment/qwen3-tts 18000:8000
    ```
 
    In another terminal, confirm both raw gauges share the expected `stage`
@@ -66,26 +104,19 @@ For the single-GPU run, deploy the TTS model as `qwen3-tts` and set
      grep -E '^sglang:num_(queue|running)_reqs\{'
    ```
 
-2. Apply `kpa.yaml` or `apa.yaml`. The examples target an average of two waiting
-   requests per replica. Wait for the Deployment and the autoscaler to report
+2. Apply `kpa.yaml` or `apa.yaml`. Both target an average of one waiting
+   request per replica. Wait for the Deployment and the autoscaler to report
    one replica.
-3. Send concurrent requests through the Gateway using the model's serving
-   example. For a controlled backlog, set `max_running_requests` to one on the
-   chosen stage for this test (for TTS, use
-   `--tts_engine.engine.max_running_requests=1`). Save the serving
-   example's request body as `request.json`. For TTS, with `base` set to the
-   Gateway URL, run the following burst. Repeat while the second replica
-   starts, check the responses, and confirm that the new replica serves
-   requests.
+3. Send concurrent requests. Repeat the burst while the second replica
+   starts. Check that `sglang:num_queue_reqs` rises above the policy target,
+   both replicas become Ready, and the responses contain playable audio.
 
    ```sh
-   seq 1 12 | xargs -P 6 -I '{}' curl -fsS --max-time 300 \
+   seq 1 16 | xargs -P 8 -I '{}' curl -fsS --max-time 300 \
      "$base/v1/audio/speech" -H 'Content-Type: application/json' \
      --data-binary @request.json -o "response-{}.wav"
    ```
 
-   Use the matching Gateway endpoint and request body for the dual-GPU run.
-   Check that `sglang:num_queue_reqs` rises above the policy target.
 4. Stop the load. Confirm the raw stage queue returns to zero and the
    Deployment returns to one Ready replica after the scale-down window.
    If the raw gauge is missing or retains its last value after the queue
