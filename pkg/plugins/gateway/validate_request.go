@@ -107,7 +107,8 @@ type embeddingReqMinimal struct {
 
 // parseChatMessages extracts a single concatenated text string from the minimal
 // chat request messages. For simple string content it unquotes the JSON string
-// directly; for array/object content it writes the raw JSON bytes. A null content
+// directly; text-only content parts are joined like a string (see writeChatContent),
+// and other array/object content is written as raw JSON bytes. A null content
 // contributes nothing. An assistant message's tool_calls, or its deprecated
 // function_call, are written as raw JSON after its content: the engine renders them
 // into the prompt, so they belong in the text used for prefix matching and
@@ -169,7 +170,14 @@ func writeChatContent(builder *strings.Builder, content json.RawMessage) {
 			return
 		}
 	}
-	// Array or object content parts: write raw JSON.
+	// Text-only parts render like a string in the chat template, so they must match one
+	// (#3657). vLLM joins them with "\n" (parse_chat_message_content_parts).
+	if text, ok := util.TextPartsText(content, '\n'); ok {
+		builder.WriteString(text)
+		return
+	}
+	// Other content parts (images, token ids): raw JSON. Canonicalizing them costs
+	// milliseconds per request for large images and token-id prompts.
 	builder.Write(content)
 }
 
