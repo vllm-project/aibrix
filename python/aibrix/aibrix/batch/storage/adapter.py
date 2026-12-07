@@ -37,7 +37,7 @@ from aibrix.batch.storage.batch_metastore import (
 )
 from aibrix.logger import init_logger
 from aibrix.metadata.core import JsonProfiler
-from aibrix.metadata.core.metrics import Emitter, T, duration_ms, metrics_names
+from aibrix.metadata.core.metrics import Emitter, T, metrics_names
 from aibrix.storage.base import (
     LOCAL_PART_PROVIDER_MARKER,
     LOCAL_PART_PROVIDER_MARKER_VALUE,
@@ -206,52 +206,6 @@ class BatchStorageAdapter:
             else str(metastore_type)
         )
 
-    def _emit_storage_operation(
-        self,
-        operation: str,
-        storage_type: str,
-        start: float,
-        *,
-        status: str,
-    ) -> None:
-        tags = (
-            T("operation", operation),
-            T("status", status),
-            T("storage_type", storage_type),
-        )
-        Emitter.counter(metrics_names.METRIC_METADATA_BATCH_STORAGE_OPERATION, 1, *tags)
-        duration_ms(
-            Emitter,
-            metrics_names.METRIC_METADATA_BATCH_STORAGE_DURATION,
-            start,
-            *tags,
-        )
-
-    def _emit_metastore_operation(
-        self,
-        operation: str,
-        metastore_type: str,
-        start: float,
-        *,
-        status: str,
-    ) -> None:
-        tags = (
-            T("metastore_type", metastore_type),
-            T("operation", operation),
-            T("status", status),
-        )
-        Emitter.counter(
-            metrics_names.METRIC_METADATA_BATCH_METASTORE_OPERATION,
-            1,
-            *tags,
-        )
-        duration_ms(
-            Emitter,
-            metrics_names.METRIC_METADATA_BATCH_METASTORE_DURATION,
-            start,
-            *tags,
-        )
-
     async def write_job_input_data(
         self, file_id: str, input_data_file_name: str
     ) -> None:
@@ -404,36 +358,20 @@ class BatchStorageAdapter:
             # per-request warning, which we already logged once above).
             return True
 
-        metastore_type = self._metastore_type_value()
-        lock_started = time.perf_counter()
         try:
             # Try to acquire lock with configurable expiration
-            locked = await lock_request(
+            return await lock_request(
                 self._get_request_meta_output_key(job, line_no),
                 expiration_seconds=self._request_lock_timeout_seconds(job),
             )
         except Exception as e:
-            self._emit_metastore_operation(
-                "lock_request",
-                metastore_type,
-                lock_started,
-                status="error",
-            )
             logger.warning(
                 "Error on locking request in the job, assuming locking not supported",
                 job_id=job.job_id,
                 line_no=line_no,
                 error=e,
             )  # type:ignore[call-arg]
-            locked = True
-        else:
-            self._emit_metastore_operation(
-                "lock_request",
-                metastore_type,
-                lock_started,
-                status="success",
-            )
-        return locked
+            return True
 
     async def is_request_done(self, job: BatchJob, request_index: int) -> bool:
         """Check if a request is done.
@@ -560,12 +498,6 @@ class BatchStorageAdapter:
                 json_str,
             )
         except Exception as e:
-            self._emit_storage_operation(
-                "upload_part",
-                storage_type,
-                upload_started,
-                status="error",
-            )
             logger.error(
                 "Failed to persist batch request result",
                 job_id=job.job_id,
@@ -581,12 +513,6 @@ class BatchStorageAdapter:
                 exc_info=True,
             )  # type: ignore[call-arg]
             raise
-        self._emit_storage_operation(
-            "upload_part",
-            storage_type,
-            upload_started,
-            status="success",
-        )
         storage_persistence_seconds = time.perf_counter() - upload_started
 
         # Unlock the request by setting completion status.
@@ -597,12 +523,6 @@ class BatchStorageAdapter:
         try:
             await unlock_request(unlock_key, completion_status)
         except Exception as e:
-            self._emit_metastore_operation(
-                "unlock_request",
-                metastore_type,
-                unlock_started,
-                status="error",
-            )
             logger.error(
                 "Failed to persist batch request result",
                 job_id=job.job_id,
@@ -617,12 +537,6 @@ class BatchStorageAdapter:
                 exc_info=True,
             )  # type: ignore[call-arg]
             raise
-        self._emit_metastore_operation(
-            "unlock_request",
-            metastore_type,
-            unlock_started,
-            status="success",
-        )
         metastore_operation_seconds = time.perf_counter() - unlock_started
 
         logger.debug(

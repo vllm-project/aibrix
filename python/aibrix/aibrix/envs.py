@@ -260,8 +260,12 @@ INFERENCE_TASK_TIMEOUT = int(os.getenv("INFERENCE_TASK_TIMEOUT", "600"))
 METADATA_SERVICE_TELEMETRY_ENABLE = _is_true(
     os.getenv("METADATA_SERVICE_TELEMETRY_ENABLE", "0")
 )
-METADATA_SERVICE_TELEMETRY_INTERVAL_SECONDS = float(
-    os.getenv("METADATA_SERVICE_TELEMETRY_INTERVAL_SECONDS", "10")
+METADATA_SERVICE_TELEMETRY_INTERVAL_SECONDS = max(
+    _parse_float(
+        os.getenv("METADATA_SERVICE_TELEMETRY_INTERVAL_SECONDS"),
+        15.0,
+    ),
+    15.0,
 )
 
 # Metadata service HTTPX client config.
@@ -287,7 +291,7 @@ CORE_HTTPX_ASYNC_CLIENT_TELEMETRY_ENABLED = _is_true(
 CORE_HTTPX_ASYNC_CLIENT_TELEMETRY_INTERVAL_SECONDS = max(
     _parse_float(
         os.getenv("AIBRIX_HTTPX_CLIENT_TELEMETRY_INTERVAL_SECONDS"),
-        60.0,
+        15.0,
     ),
     15.0,
 )
@@ -306,7 +310,7 @@ JSON_PROFILER_TELEMETRY_INTERVAL_SECONDS = max(
         os.getenv("AIBRIX_JSON_PROFILER_TELEMETRY_INTERVAL_SECONDS"),
         60.0,
     ),
-    1.0,
+    15.0,
 )
 
 # Batch dispatch engine telemetry used by stress experiments. It emits
@@ -321,9 +325,9 @@ BATCH_DISPATCH_TELEMETRY_INTERVAL_SECONDS = max(
             "AIBRIX_BATCH_DISPATCH_TELEMETRY_INTERVAL_SECONDS",
             os.getenv("AIBRIX_BATCH_TELEMETRY_INTERVAL_SECONDS", "5.0"),
         ),
-        5.0,
+        15.0,
     ),
-    0.0,
+    15.0,
 )
 
 # Batch finalization telemetry config.

@@ -114,18 +114,6 @@ METRIC_METADATA_BATCH_RUNTIME_TORN_DOWN = "metadata.batch.runtime.torn_down"
 # by runtime type.
 METRIC_METADATA_BATCH_RUNTIME_RUNNING = "metadata.batch.runtime.running"
 
-# Count of batch metastore operations such as request lock and unlock.
-METRIC_METADATA_BATCH_METASTORE_OPERATION = "metadata.batch.metastore.operation"
-
-# Latency of batch metastore operations, emitted in milliseconds.
-METRIC_METADATA_BATCH_METASTORE_DURATION = "metadata.batch.metastore.duration"
-
-# Count of batch storage operations such as multipart upload part writes.
-METRIC_METADATA_BATCH_STORAGE_OPERATION = "metadata.batch.storage.operation"
-
-# Latency of batch storage operations, emitted in milliseconds.
-METRIC_METADATA_BATCH_STORAGE_DURATION = "metadata.batch.storage.duration"
-
 # Latency of top-level JobStore operations, emitted in milliseconds.
 METRIC_METADATA_JOB_STORE_DURATION = "metadata.job_store.duration"
 
