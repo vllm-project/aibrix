@@ -145,7 +145,7 @@ func Test_ValidateRequestBody_AudioVoices(t *testing.T) {
 	for _, tt := range testCases {
 		t.Run(tt.message, func(t *testing.T) {
 			// Whatever the engine is sent as the body (a voice sample, or nothing) is not read.
-			model, message, prefixText, stream, errRes := validateRequestBody("test-request-id", tt.requestPath, []byte("not json"), utils.User{}, nil)
+			model, message, prefixText, stream, errRes := validateRequestBody("test-request-id", tt.requestPath, []byte("not json"), utils.User{})
 
 			assert.False(t, stream)
 			assert.Empty(t, message)

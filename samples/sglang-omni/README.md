@@ -128,6 +128,10 @@ jq '.stream = true' "$results/chat.json" |
   curl -fsSN --max-time 300 "$base/v1/chat/completions" -H 'Content-Type: application/json' --data-binary @-
 ```
 
+When the media carries the whole question, use
+`"messages": [{"role": "user", "content": ""}]` and include the media in
+`audios`, `images`, or `videos`.
+
 ### MiniMax Music 3
 
 Send fixed lyrics and a style description. The output should be a nonempty
@@ -151,30 +155,6 @@ wav="$results/$target-music.wav"
 ffprobe -v error -select_streams a:0 -show_entries stream=sample_rate,channels,duration "$wav"
 ffmpeg -v error -xerror -i "$wav" -f null -
 ```
-
-### Check media-only chat on an engine that serves it
-
-When qualifying an engine that supports `messages: []` with top-level media,
-use the clip from the ASR example. Send the following request directly first,
-then through the Gateway. Set `stream` to `true` and repeat to verify SSE.
-
-```bash
-{ printf 'data:audio/wav;base64,'; base64 < "$results/cars.wav" | tr -d '\r\n'; } > "$results/audio-data-url.txt"
-jq -n --rawfile audio "$results/audio-data-url.txt" '{
-  model: "qwen3-omni", messages: [], audios: [$audio], modalities: ["text"], stream: false
-}' | curl -sSN -i --max-time 300 "$base/v1/chat/completions" -H 'Content-Type: application/json' --data-binary @-
-```
-
-AIBrix accepts an explicit empty messages array with a populated `audios`,
-`images`, or `videos` list on the single chat endpoint when each candidate
-Pod for the request is labeled `model.aibrix.ai/engine: sglang-omni`.
-The Qwen3-Omni example sets this label on its Pods. AIBrix sends these
-requests to a Pod from that candidate list. In the
-pinned SGLang-Omni 0.2.0 trial, the Qwen3-Omni pipeline returned 500 on the
-direct empty-messages audio request. Its streaming form returned an error
-event. For that version, use a user message with empty content when the
-question is carried by the audio, such as
-`"messages": [{"role": "user", "content": ""}]`.
 
 ### Clean up after testing
 
