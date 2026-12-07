@@ -436,3 +436,25 @@ func TestLoadAdapterUsesModelPortLabel(t *testing.T) {
 
 	assert.NoError(t, loraClient.UnloadAdapter(ma, pod))
 }
+
+// GetModelPortForPod passes "0" and out-of-range labels through (the
+// session-affinity router relies on the 0), so the controller must not dial
+// them: anything outside 1-65535 falls back to the default engine port.
+func TestEnginePortForPod(t *testing.T) {
+	tests := []struct {
+		label string
+		want  string
+	}{
+		{label: "30000", want: "30000"},
+		{label: "0", want: DefaultInferenceEnginePort},
+		{label: "70000", want: DefaultInferenceEnginePort},
+		{label: "-1", want: DefaultInferenceEnginePort},
+	}
+	for _, tt := range tests {
+		t.Run(tt.label, func(t *testing.T) {
+			pod := newPod("127.0.0.1", SGLangEngine, false)
+			pod.Labels[constants.ModelLabelPort] = tt.label
+			assert.Equal(t, tt.want, enginePortForPod(pod))
+		})
+	}
+}
