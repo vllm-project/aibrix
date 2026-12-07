@@ -42,7 +42,7 @@ How it works
   ``INFERENCE_ENGINE_ENDPOINT`` (``http://localhost:8000`` by default).
 * The controller manager flag ``--enable-runtime-sidecar`` only affects the ModelAdapter
   (LoRA) controller. With it on, that controller uses the runtime API on ``8080`` when a
-  container named ``aibrix-runtime`` is present and the engine's own API on ``8000`` otherwise.
+  container named ``aibrix-runtime`` is present and the engine's own API on its ``model.aibrix.ai/port`` label (``8000`` if unset) otherwise.
   The flag defaults to off in the binary. A standard install passes it, so the installed
   controller uses the runtime when the sidecar is present. The ModelClaim controller always
   uses the runtime on ``8080``, regardless of the flag.
@@ -150,9 +150,9 @@ The flag only changes how the ModelAdapter controller talks to a pod. A standard
 
     ./bin/controller-manager --enable-runtime-sidecar=true
 
-- Flag off: the ModelAdapter controller always calls the engine on port 8000, even if the sidecar is injected.
+- Flag off: the ModelAdapter controller always calls the engine on its ``model.aibrix.ai/port`` label (8000 if unset), even if the sidecar is injected.
 - Flag on, and the pod has an ``aibrix-runtime`` container: the controller calls the runtime on port 8080.
-- Flag on, and the sidecar is absent: the controller calls the engine on port 8000.
+- Flag on, and the sidecar is absent: the controller calls the engine on its ``model.aibrix.ai/port`` label (8000 if unset).
 
 ModelClaim does not consult this flag. It always calls the runtime on port 8080.
 

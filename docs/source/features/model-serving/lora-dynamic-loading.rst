@@ -605,7 +605,7 @@ You need to send the request with ``--header 'Authorization: Bearer your-api-key
 Runtime Support Sidecar
 ^^^^^^^^^^^^^^^^^^^^^^^
 
-A standard install starts the controller manager with ``--enable-runtime-sidecar``. With that flag, the ModelAdapter controller calls the runtime on port 8080 when the pod has an ``aibrix-runtime`` container, and calls the engine on port 8000 otherwise. The runtime then registers the adapter with the engine. See :doc:`runtime`.
+A standard install starts the controller manager with ``--enable-runtime-sidecar``. With that flag, the ModelAdapter controller calls the runtime on port 8080 when the pod has an ``aibrix-runtime`` container, and calls the engine on the port in the pod's ``model.aibrix.ai/port`` label (8000 if unset) otherwise. The runtime then registers the adapter with the engine. See :doc:`runtime`.
 
 The flag's default in the binary is off. The install manifest turns it on. To load adapters by calling vLLM directly, remove ``--enable-runtime-sidecar`` from the controller manager:
 
@@ -640,7 +640,7 @@ AIBrix supports loading LoRA adapters from private cloud storage backends includ
 .. code-block:: text
 
     Without Runtime (Direct Mode):
-    Controller → Inference Engine (port 8000)
+    Controller → Inference Engine (model.aibrix.ai/port, default 8000)
     ✓ Public HTTP(S), public HuggingFace
     ✗ Private S3, GCS (not supported)
 
