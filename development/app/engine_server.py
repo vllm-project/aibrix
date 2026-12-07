@@ -133,7 +133,10 @@ def _input_tokens(body, chat):
     if body.get("input_tokens") is not None:
         return int(body["input_tokens"])
     if chat:
-        text = "".join(str(m.get("content", "")) for m in body.get("messages") or [])
+        messages = body.get("messages") or []
+        if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+            raise ValueError("messages must be a list of message objects")
+        text = "".join(str(m.get("content", "")) for m in messages)
         return max(1, len(text) // 4)
     prompt = body.get("prompt")
     if isinstance(prompt, list) and prompt and all(isinstance(t, int) for t in prompt):

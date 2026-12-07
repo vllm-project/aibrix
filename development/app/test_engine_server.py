@@ -135,6 +135,13 @@ def test_chat_non_stream_with_explicit_length(server):
     assert data["timing"]["ttft_s"] == pytest.approx(C0 + A * 300, rel=0.05)
 
 
+@pytest.mark.parametrize("messages", ["hi", ["hi"]])
+def test_chat_rejects_malformed_messages(server, messages):
+    base, session = server
+    body = {"model": "m", "messages": messages, "max_tokens": 5}
+    assert session.post(base + "/v1/chat/completions", json=body, timeout=30).status_code == 400
+
+
 def _session():
     s = requests.Session()
     s.trust_env = False
