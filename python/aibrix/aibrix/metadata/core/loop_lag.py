@@ -74,6 +74,8 @@ class EventLoopLagMonitor:
                 window_start = now
 
     def _emit(self, samples: list[float], window_s: float) -> None:
+        if not samples:
+            return
         ordered = sorted(samples)
         max_ms = ordered[-1]
         log = logger.warning if max_ms > self._warn_ms else logger.info

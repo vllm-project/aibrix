@@ -80,6 +80,16 @@ async def test_idle_loop_logs_info_with_small_p99(fake_logger):
         assert fields["p99_ms"] < IDLE_P99_BOUND_MS
 
 
+def test_emit_without_samples_logs_nothing(fake_logger):
+    # _run always appends a sample before it checks the window, so this only
+    # guards a future caller: an empty window is nothing to report, not a crash
+    # on ordered[-1].
+    EventLoopLagMonitor()._emit([], 30.0)
+
+    fake_logger.info.assert_not_called()
+    fake_logger.warning.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_stop_cancels_task_and_is_idempotent(fake_logger):
     monitor = EventLoopLagMonitor(interval_s=0.1, window_s=30.0)
