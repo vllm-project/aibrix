@@ -119,7 +119,7 @@ Set these variables on the gateway plugin deployment. The defaults are the built
      - Include the request's ``tools``, and the legacy ``functions``, in the hashed text, so requests with the same messages but different tools do not look like a full match.
    * - ``AIBRIX_PREFIX_CACHE_ROUTING_PROMPT_FIELDS``
      - ``messages,input,prompt,contents,system,instructions,query,documents,questions,state,items,images,audio,videos``
-     - Comma-separated top-level fields kept in the prompt text whatever their size. Other fields are kept only when they are a string of at least 256 bytes, so an unlisted array, such as a sampling parameter, is dropped.
+     - Comma-separated top-level fields kept in the prompt text whatever their size. Every other field is dropped, whatever its type or size, so a parameter that only later turns carry, such as ``stop_token_ids`` or ``guided_grammar``, cannot break the prefix between turns.
    * - ``AIBRIX_PREFIX_CACHE_ROUTING_TRAILING_FIELDS``
      - ``messages,input,prompt,contents,state,query,documents,questions,items``
      - Comma-separated top-level fields placed last in the prompt text, in this order: the conversation fields that grow with every turn, then the parts an engine renders after them.

@@ -157,12 +157,13 @@ func TestPromptText_FieldRules(t *testing.T) {
 	decisions := buildPrompt(`{"model":"m","questions":[{"id":"q"}],"input":"shared context"}`)
 	assert.True(t, strings.HasPrefix(decisions.Key, `"input":"shared context",`), decisions.Key)
 
-	// A long unlisted string is kept; a short one is a parameter.
+	// Only listed fields are kept: an unlisted field is dropped whatever its type or size.
 	long := strings.Repeat("context ", 40)
-	kept := buildPrompt(`{"model":"m","extra":"` + long + `","prompt":"x"}`)
-	assert.Contains(t, kept.Key, `"extra":`)
-	dropped := buildPrompt(`{"model":"m","user":"alice","prompt":"x"}`)
-	assert.Equal(t, `"prompt":"x`, dropped.Key)
+	for _, extra := range []string{`"user":"alice"`, `"extra":"` + long + `"`, `"extra":["` + long + `"]`, `"extra":{"k":"` + long + `"}`} {
+		assert.Equal(t, `"prompt":"x`, buildPrompt(`{"model":"m",`+extra+`,"prompt":"x"}`).Key, extra)
+	}
+	// A prompt in an unlisted field gives no prompt text.
+	assert.Equal(t, PromptText{}, buildPrompt(`{"model":"m","text":"`+long+`"}`))
 
 	// Plain text of a plain completions prompt is that prompt, for KV-sync tokenization.
 	assert.Equal(t, "Once upon a time", buildPrompt(`{"model":"m","max_tokens":5,"prompt":"Once upon a time"}`).Plain)
@@ -191,20 +192,28 @@ func TestPromptText_IncludeToolsFlag(t *testing.T) {
 	assert.Equal(t, `"messages":[{"content":"A","role":"user"}`, buildPrompt(legacy).Key)
 }
 
-// An unlisted array that only some turns carry, such as an engine sampling parameter, must not
-// move the conversation: the earlier turn's key stays a prefix of the later one.
-func TestPromptText_UnlistedArrayDoesNotBreakTheTurnPrefix(t *testing.T) {
+// An unlisted field that only some turns carry, such as an engine sampling parameter or a long
+// grammar, must not move the conversation: the earlier turn's key stays a prefix of the later
+// one, whatever the field's type or size.
+func TestPromptText_UnlistedFieldDoesNotBreakTheTurnPrefix(t *testing.T) {
 	first := buildPrompt(`{"model":"m","messages":[{"role":"user","content":"A"}]}`)
+	grammar := strings.Repeat(`root ::= \"x\" ws `, 40) // well over any size cutoff
 	for name, extra := range map[string]string{
 		"stop_token_ids":    `"stop_token_ids":[7,9]`,
 		"bad_words":         `"bad_words":["x"]`,
 		"allowed_token_ids": `"allowed_token_ids":[1,2,3]`,
 		"guided_choice":     `"guided_choice":["yes","no"]`,
-		"unknown":           `"x_vendor_option":[{"k":1}]`,
+		"unknown array":     `"x_vendor_option":[{"k":1}]`,
+		"guided_grammar":    `"guided_grammar":"` + grammar + `"`,
+		"guided_regex":      `"guided_regex":"` + grammar + `"`,
+		"guided_json":       `"guided_json":"{\"type\":\"object\",\"description\":\"` + grammar + `\"}"`,
+		"chat_template":     `"chat_template":"` + grammar + `"`,
+		"unknown string":    `"x_vendor_option":"` + grammar + `"`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			later := buildPrompt(`{"model":"m",` + extra + `,"messages":[{"role":"user","content":"A"},{"role":"assistant","content":"B"}]}`)
 			assert.True(t, strings.HasPrefix(later.Key, first.Key), "first %q\nlater %q", first.Key, later.Key)
+			assert.NotContains(t, later.Plain, "root ::=")
 		})
 	}
 }

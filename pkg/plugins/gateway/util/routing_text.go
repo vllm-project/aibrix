@@ -78,11 +78,11 @@ type PromptText struct {
 // PromptTextConfig tunes PromptTextBuilder. It holds the only knowledge of field names;
 // everything else is decided by the shape of the JSON.
 type PromptTextConfig struct {
-	// PromptFields are the top-level fields kept whatever their size or type (except null and
-	// an empty array or string). Fields not listed are kept only when they are a string of at
-	// least MinStringBytes. An unlisted array is dropped: a field that only some turns carry,
-	// such as an engine sampling parameter, would otherwise sort ahead of the conversation and
-	// break the prefix between turns.
+	// PromptFields are the top-level fields kept whatever their type (except null and an empty
+	// array or string). Every other field is dropped, whatever its type or size: a field that
+	// only some turns carry, such as an engine option ("stop_token_ids", "guided_grammar",
+	// "chat_template"), would otherwise sort ahead of the conversation and break the prefix
+	// between turns.
 	PromptFields []string
 	// ToolFields are the tool definitions an engine renders ahead of the conversation: "tools"
 	// and its legacy form "functions". A non-empty array in one of them is kept while
@@ -99,8 +99,6 @@ type PromptTextConfig struct {
 	// IgnoredNestedKeys are object keys dropped at every depth: markers that clients move from
 	// block to block between turns without changing the prompt, such as "cache_control".
 	IgnoredNestedKeys []string
-	// MinStringBytes is the size from which an unlisted top-level string is kept.
-	MinStringBytes int
 }
 
 // DefaultPromptTextConfig returns the configuration used when the environment sets none.
@@ -114,7 +112,6 @@ func DefaultPromptTextConfig() PromptTextConfig {
 		TrailingFields:    []string{"messages", "input", "prompt", "contents", "state", "query", "documents", "questions", "items"},
 		IgnoredFields:     []string{"stop", "stop_sequences", "include", "modalities"},
 		IgnoredNestedKeys: []string{"cache_control"},
-		MinStringBytes:    256,
 	}
 }
 
@@ -153,7 +150,6 @@ type PromptTextBuilder struct {
 	ignored     map[string]struct{}
 	ignoredKeys map[string]struct{}
 	trailing    map[string]int // field -> 1-based position in TrailingFields
-	minString   int
 }
 
 // NewPromptTextBuilder compiles cfg.
@@ -164,7 +160,6 @@ func NewPromptTextBuilder(cfg PromptTextConfig) *PromptTextBuilder {
 		ignored:     make(map[string]struct{}, len(cfg.IgnoredFields)),
 		ignoredKeys: make(map[string]struct{}, len(cfg.IgnoredNestedKeys)),
 		trailing:    make(map[string]int, len(cfg.TrailingFields)),
-		minString:   cfg.MinStringBytes,
 	}
 	for _, field := range cfg.PromptFields {
 		b.prompt[field] = struct{}{}
@@ -207,12 +202,12 @@ func BuildPromptText(requestID string, body []byte) PromptText {
 //   - A field is dropped when it is null, an empty array or string, or in IgnoredFields.
 //   - A field in PromptFields is kept whatever its type. A field in ToolFields ("tools" and
 //     "functions") is kept when it is an array and AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS is on.
-//   - Any other field is kept only when it is a string of at least MinStringBytes. That drops
-//     every sampling parameter and identifier ("temperature", "max_tokens", "stream", "seed",
-//     "model", "user", "metadata", "stop_token_ids", ...) without naming them. An unlisted array
-//     is dropped too, so a parameter array that appears on a later turn cannot sort ahead of
-//     the conversation and break the prefix. A prompt nested in an unlisted object, or in an
-//     unlisted array, is not seen.
+//   - Every other field is dropped, whatever its type or size: sampling parameters,
+//     identifiers and engine options ("temperature", "model", "user", "stop_token_ids",
+//     "guided_grammar", "chat_template", ...). A parameter that appears on a later turn cannot
+//     sort ahead of the conversation and break the prefix. A request whose prompt is in an
+//     unlisted field gives no prompt text, which aibrix_prefix_cache_routing_text_fallback_total
+//     counts; add the field to AIBRIX_PREFIX_CACHE_ROUTING_PROMPT_FIELDS.
 //
 // Order: kept fields sort by name, except TrailingFields, which go last in their listed order,
 // so a new turn adds to the end and the parts an engine renders first come first.
@@ -302,20 +297,19 @@ func (b *PromptTextBuilder) keep(key string, value span, includeTools bool) (pro
 		}
 		listed = true
 	}
+	if !listed {
+		return promptField{}, false
+	}
 	switch value.kind {
 	case kindArray:
-		if !listed || isEmptyContainer(value.raw) {
+		if isEmptyContainer(value.raw) {
 			return promptField{}, false
 		}
 	case kindString:
-		size := len(value.raw) - 2 // the quotes
-		if size <= 0 || (!listed && size < b.minString) {
+		if len(value.raw) <= 2 { // ""
 			return promptField{}, false
 		}
 	case kindObject, kindNumber, kindTrue, kindFalse:
-		if !listed {
-			return promptField{}, false
-		}
 	default: // null
 		return promptField{}, false
 	}
