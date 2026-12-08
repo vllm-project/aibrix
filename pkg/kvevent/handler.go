@@ -20,6 +20,7 @@ package kvevent
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"k8s.io/klog/v2"
@@ -65,7 +66,36 @@ func (h *eventHandler) HandleEvent(event kvcache.KVEvent) error {
 	}
 }
 
+// publishedByBackend reports whether a storage backend, not the engine's own
+// GPU and host memory, published the event: an SGLang L3 storage backend or a
+// vLLM secondary offload tier, which name themselves in ownership. The index
+// tracks only the engine's own copies, so these events are skipped: a backend
+// store would be credited as the pod's host memory, and a backend removal
+// would clear the pod's own host copy.
+func publishedByBackend(ownership *string) bool {
+	return ownership != nil && strings.TrimSpace(*ownership) != ""
+}
+
+// eventMedium returns the storage tier the index records for an event. Blocks
+// a vLLM offload tier holds in REMOTE storage, outside the publishing pod, are
+// credited to that pod like its storage tier, whatever medium they name.
+func eventMedium(medium, locality *string) string {
+	if locality != nil && strings.EqualFold(strings.TrimSpace(*locality), "REMOTE") {
+		return "STORAGE"
+	}
+	if medium != nil {
+		return *medium
+	}
+	return ""
+}
+
 func (h *eventHandler) handleBlockStored(ctx context.Context, event *kvcache.BlockStoredEvent) error {
+	if publishedByBackend(event.Ownership) {
+		klog.V(5).Infof("Skipping BlockStored event published by storage backend %s for pod %s",
+			*event.Ownership, h.podKey)
+		return nil
+	}
+
 	// Get sync indexer
 	syncIndexer, err := h.manager.syncProvider.GetSyncIndexer(ctx)
 	if err != nil {
@@ -82,10 +112,7 @@ func (h *eventHandler) handleBlockStored(ctx context.Context, event *kvcache.Blo
 	if event.GroupIdx != nil {
 		groupIdx = *event.GroupIdx
 	}
-	var medium string
-	if event.Medium != nil {
-		medium = *event.Medium
-	}
+	medium := eventMedium(event.Medium, event.Locality)
 	var loraName string
 	if event.LoraName != nil {
 		loraName = *event.LoraName
@@ -115,6 +142,12 @@ func (h *eventHandler) handleBlockStored(ctx context.Context, event *kvcache.Blo
 }
 
 func (h *eventHandler) handleBlockRemoved(ctx context.Context, event *kvcache.BlockRemovedEvent) error {
+	if publishedByBackend(event.Ownership) {
+		klog.V(5).Infof("Skipping BlockRemoved event published by storage backend %s for pod %s",
+			*event.Ownership, h.podKey)
+		return nil
+	}
+
 	// Get sync indexer
 	syncIndexer, err := h.manager.syncProvider.GetSyncIndexer(ctx)
 	if err != nil {
@@ -131,10 +164,7 @@ func (h *eventHandler) handleBlockRemoved(ctx context.Context, event *kvcache.Bl
 	if event.GroupIdx != nil {
 		groupIdx = *event.GroupIdx
 	}
-	var medium string
-	if event.Medium != nil {
-		medium = *event.Medium
-	}
+	medium := eventMedium(event.Medium, event.Locality)
 	syncEvent := BlockRemovedEvent{
 		BlockHashes: event.BlockHashes,
 		ModelName:   h.modelName,

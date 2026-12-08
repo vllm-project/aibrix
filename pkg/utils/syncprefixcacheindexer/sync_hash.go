@@ -897,7 +897,7 @@ func tierOf(medium string) int {
 		return tierGPU
 	case MediumCPU, "CPU_PINNED": // SGLang's name for host memory
 		return tierCPU
-	case MediumStorage, "DISK": // SGLang's name for its disk tier
+	case MediumStorage, "DISK", "EXTERNAL": // SGLang's disk tier and its shared/remote pool
 		return tierStorage
 	}
 	return tierOther

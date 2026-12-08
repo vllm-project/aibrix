@@ -398,6 +398,7 @@ func TestTierPlaceholderLoraContext(t *testing.T) {
 func TestMediumIgnoresCase(t *testing.T) {
 	for medium, want := range map[string]float64{
 		"gpu": 1.0, "cpu": 0.5, "Cpu_Pinned": 0.5, "storage": 0.25, "disk": 0.25, " CPU ": 0.5,
+		"EXTERNAL": 0.25, // SGLang's shared or remote pool
 	} {
 		assert.Equal(t, want, mediumWeight(medium), medium)
 	}

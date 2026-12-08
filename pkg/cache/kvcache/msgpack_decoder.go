@@ -257,7 +257,7 @@ func parseEvent(tag EventType, fields eventFields) (KVEvent, error) {
 // parseBlockStored parses a BlockStored event:
 // [tag, block_hashes, parent_block_hash, token_ids, block_size, lora_id,
 // medium, lora_name, extra_keys, group_idx, kv_cache_spec_kind,
-// kv_cache_spec_sliding_window, locality].
+// kv_cache_spec_sliding_window, locality, ownership].
 func parseBlockStored(fields eventFields) (KVEvent, error) {
 	v, _ := fields("block_hashes", 1)
 	blockHashes, err := toBlockHashSlice(v)
@@ -323,6 +323,7 @@ func parseBlockStored(fields eventFields) (KVEvent, error) {
 			return
 		}},
 		{"locality", 12, func(v any) (err error) { ev.Locality, err = toStringPtr(v); return }},
+		{"ownership", 13, func(v any) (err error) { ev.Ownership, err = toStringPtr(v); return }},
 	})
 	if err != nil {
 		return nil, err
@@ -332,7 +333,7 @@ func parseBlockStored(fields eventFields) (KVEvent, error) {
 }
 
 // parseBlockRemoved parses a BlockRemoved event:
-// [tag, block_hashes, medium, group_idx, locality].
+// [tag, block_hashes, medium, group_idx, locality, ownership].
 func parseBlockRemoved(fields eventFields) (KVEvent, error) {
 	v, _ := fields("block_hashes", 1)
 	blockHashes, err := toBlockHashSlice(v)
@@ -349,6 +350,7 @@ func parseBlockRemoved(fields eventFields) (KVEvent, error) {
 		{"medium", 2, func(v any) (err error) { ev.Medium, err = toStringPtr(v); return }},
 		{"group_idx", 3, func(v any) (err error) { ev.GroupIdx, err = toInt64Ptr(v); return }},
 		{"locality", 4, func(v any) (err error) { ev.Locality, err = toStringPtr(v); return }},
+		{"ownership", 5, func(v any) (err error) { ev.Ownership, err = toStringPtr(v); return }},
 	})
 	if err != nil {
 		return nil, err

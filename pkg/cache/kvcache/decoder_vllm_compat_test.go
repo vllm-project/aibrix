@@ -241,3 +241,40 @@ func TestDecodeVLLMOffloadPlaceholderBlockStored(t *testing.T) {
 	require.NotNil(t, ev.Medium)
 	assert.Equal(t, "CPU", *ev.Medium)
 }
+
+// ownership and locality are decoded from map-encoded events (vLLM, SGLang)
+// and from their positions in array-encoded vLLM events.
+func TestDecodeOwnershipAndLocality(t *testing.T) {
+	payload, err := msgpack.Marshal([]interface{}{1760000000.5, []interface{}{
+		map[string]interface{}{
+			"type": "BlockStored", "block_hashes": []interface{}{int64(1)}, "parent_block_hash": nil,
+			"token_ids": []interface{}{1, 2}, "block_size": 2, "lora_id": nil, "medium": "CPU_PINNED",
+			"lora_name": nil, "ownership": "mooncake",
+		},
+		map[string]interface{}{
+			"type": "BlockRemoved", "block_hashes": []interface{}{int64(1)}, "medium": "CPU",
+			"locality": "REMOTE", "ownership": "tier-2",
+		},
+		[]interface{}{"BlockStored", []interface{}{int64(2)}, nil, []interface{}{1, 2}, 2,
+			nil, "CPU", nil, nil, 0, nil, nil, "REMOTE", "tier-3"},
+		[]interface{}{"BlockRemoved", []interface{}{int64(2)}, "CPU", 0, "LOCAL", "tier-4"},
+	}})
+	require.NoError(t, err)
+
+	batch, err := DecodeEventBatch(payload, "m", "p")
+	require.NoError(t, err)
+	require.Len(t, batch.Events, 4)
+
+	s0 := batch.Events[0].(*BlockStoredEvent)
+	require.NotNil(t, s0.Ownership)
+	assert.Equal(t, "mooncake", *s0.Ownership)
+	r1 := batch.Events[1].(*BlockRemovedEvent)
+	assert.Equal(t, "REMOTE", *r1.Locality)
+	assert.Equal(t, "tier-2", *r1.Ownership)
+	s2 := batch.Events[2].(*BlockStoredEvent)
+	assert.Equal(t, "REMOTE", *s2.Locality)
+	assert.Equal(t, "tier-3", *s2.Ownership)
+	r3 := batch.Events[3].(*BlockRemovedEvent)
+	assert.Equal(t, "LOCAL", *r3.Locality)
+	assert.Equal(t, "tier-4", *r3.Ownership)
+}
