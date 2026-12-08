@@ -168,10 +168,12 @@ type RoutingContext struct {
 	TraceTerm      int64      // Trace term identifier, available after AddRequestCount call.
 	RoutedTime     time.Time  // Time consumed during routing.
 
-	// PrefixMatchText, when set, replaces Message as the text prefix-matching policies
-	// hash. The gateway sets it when request-level system/instructions or tools
-	// contribute to the prompt before the conversation. Prompt-size estimates keep
-	// using Message. Read it through PrefixText.
+	// PrefixMatchText is the prefix-match key prefix-matching policies hash: the
+	// prompt fields of a JSON body as canonical text (util.PromptText.Key). The gateway
+	// sets it for every JSON request, alongside Message, which holds the same prompt as
+	// plain text (util.PromptText.Plain) for prompt-size estimates. Both are empty for a
+	// multipart upload or a body with no prompt text. Read it through PrefixText, which
+	// falls back to Message when it is empty.
 	PrefixMatchText string
 
 	ReqHeaders map[string]string

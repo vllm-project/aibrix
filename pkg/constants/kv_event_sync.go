@@ -57,9 +57,23 @@ const (
 	// Format: "http://service:port" - required when using remote tokenizer
 	EnvPrefixCacheRemoteTokenizerEndpoint = "AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT"
 
-	// EnvPrefixCacheIncludeTools controls whether the chat request "tools" field is part
-	// of the text used for prefix matching. Defaults to true.
+	// EnvPrefixCacheIncludeTools controls whether a request's "tools" field is part of
+	// the prompt text used for prefix matching. Defaults to true.
 	EnvPrefixCacheIncludeTools = "AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS"
+
+	// EnvPrefixCacheRoutingPromptFields lists the top-level request fields the prompt text
+	// keeps. Setting it replaces the default list. Comma-separated.
+	EnvPrefixCacheRoutingPromptFields = "AIBRIX_PREFIX_CACHE_ROUTING_PROMPT_FIELDS"
+
+	// EnvPrefixCacheRoutingTrailingFields lists the top-level fields the prompt text places
+	// after all others, in this order: the conversation fields that grow with every turn and
+	// the parts an engine renders after them. Comma-separated.
+	EnvPrefixCacheRoutingTrailingFields = "AIBRIX_PREFIX_CACHE_ROUTING_TRAILING_FIELDS"
+
+	// EnvPrefixCacheRoutingIgnoredFields lists top-level fields the prompt text drops even
+	// when a prompt, trailing or media list would keep them. The default is empty.
+	// Comma-separated.
+	EnvPrefixCacheRoutingIgnoredFields = "AIBRIX_PREFIX_CACHE_ROUTING_IGNORED_FIELDS"
 )
 
 // Helper functions for KV Event Sync labels

@@ -60,31 +60,30 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		return s.handleVideoJobSubResource(ctx, routingCtx, requestID, requestPath, publicJobID, body.RequestBody.GetBody())
 	}
 
-	var model, message, prefixText string
+	var model string
 	var stream bool
 	var routingAlgorithm types.RoutingAlgorithm
 	var errRes *extProcPb.ProcessingResponse
 
 	// Check if this is a multipart request (audio endpoints, vLLM-Omni video generation)
 	contentType := routingCtx.ReqHeaders[contentTypeKey]
-	if isMultipartFormPath(requestPath) && util.IsMultipartRequest(contentType) {
+	multipart := isMultipartFormPath(requestPath) && util.IsMultipartRequest(contentType)
+	if multipart {
 		// Parse multipart form data for audio/video endpoints
 		model, stream, errRes = parseMultipartFormData(requestID, requestPath, contentType, body.RequestBody.GetBody())
 		if errRes != nil {
 			return errRes, model, stream, term
 		}
-		message = "" // Audio/video requests don't have a text message for token counting
 	} else {
 		// Use existing JSON validation for other endpoints
-		model, message, prefixText, stream, errRes = validateRequestBody(requestID, requestPath, body.RequestBody.GetBody(), user)
+		model, stream, errRes = validateRequestBody(requestID, requestPath, body.RequestBody.GetBody(), user)
 		if errRes != nil {
 			return errRes, model, stream, term
 		}
+		// The prompt text is built below, once the engine serving the request is known.
 	}
 
 	routingCtx.Model = model
-	routingCtx.Message = message
-	routingCtx.PrefixMatchText = prefixText
 	routingCtx.Stream = stream
 	routingCtx.InitReqBody(body.RequestBody.GetBody())
 	if base, ok := s.cache.ModelBaseModel(model); ok {
@@ -112,6 +111,8 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 			routingCtx.Engine = pods[0].Annotations[constants.ModelLabelEngine]
 		}
 	}
+
+	setPromptText(routingCtx, requestID, body.RequestBody.GetBody(), multipart)
 
 	// Resolve the model config profile and apply overrides. A config that
 	// discovery supplied for the model is used ahead of pod annotations.
@@ -645,4 +646,29 @@ func (s *Server) applyPriorityTier(routingCtx *types.RoutingContext) {
 	}
 
 	util.ApplyPriorityTier(routingCtx, routingCtx.ReqHeaders[HeaderPriorityTier])
+}
+
+// setPromptText sets the request's prompt text: the plain text for prompt-size estimates and
+// logs, and the key for prefix matching. The prompt is read from the body by shape, the same way
+// for every path. It depends on the engine only where the engine renders a different prompt from
+// the same body (SGLang applies tool_choice to the tools it renders), so it is set once
+// routingCtx.Engine is known. Audio and video uploads carry no prompt text.
+func setPromptText(routingCtx *types.RoutingContext, requestID string, body []byte, multipart bool) {
+	if multipart {
+		routingCtx.Message, routingCtx.PrefixMatchText = "", ""
+		return
+	}
+	prompt := util.BuildPromptTextForEngine(requestID, body, routingCtx.Engine)
+	routingCtx.Message, routingCtx.PrefixMatchText = prompt.Plain, prompt.Key
+	logRequestPrompt(requestID, prompt.Plain)
+}
+
+// logRequestPrompt logs the size of a request's prompt text, and the text itself, capped,
+// only at V(6): it is customer content.
+func logRequestPrompt(requestID, plain string) {
+	klog.V(4).InfoS("request prompt text", "requestID", requestID, "messageBytes", len(plain))
+	if v := klog.V(6); v.Enabled() {
+		text, truncated := truncateForLog([]byte(plain))
+		v.InfoS("request prompt text", "requestID", requestID, "message", text, "messageTruncated", truncated)
+	}
 }
