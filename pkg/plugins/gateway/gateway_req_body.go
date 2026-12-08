@@ -67,25 +67,20 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 
 	// Check if this is a multipart request (audio endpoints, vLLM-Omni video generation)
 	contentType := routingCtx.ReqHeaders[contentTypeKey]
-	if isMultipartFormPath(requestPath) && util.IsMultipartRequest(contentType) {
+	multipart := isMultipartFormPath(requestPath) && util.IsMultipartRequest(contentType)
+	if multipart {
 		// Parse multipart form data for audio/video endpoints
 		model, stream, errRes = parseMultipartFormData(requestID, requestPath, contentType, body.RequestBody.GetBody())
 		if errRes != nil {
 			return errRes, model, stream, term
 		}
-		// Audio/video uploads carry no prompt text for token counting or prefix matching.
-		routingCtx.Message, routingCtx.PrefixMatchText = "", ""
 	} else {
 		// Use existing JSON validation for other endpoints
 		model, stream, errRes = validateRequestBody(requestID, requestPath, body.RequestBody.GetBody(), user)
 		if errRes != nil {
 			return errRes, model, stream, term
 		}
-		// The prompt is read from the body by shape, the same way for every path: the plain
-		// text serves prompt-size estimates and logs, the key prefix matching.
-		prompt := util.BuildPromptText(requestID, body.RequestBody.GetBody())
-		routingCtx.Message, routingCtx.PrefixMatchText = prompt.Plain, prompt.Key
-		logRequestPrompt(requestID, prompt.Plain)
+		// The prompt text is built below, once the engine serving the request is known.
 	}
 
 	routingCtx.Model = model
@@ -116,6 +111,8 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 			routingCtx.Engine = pods[0].Annotations[constants.ModelLabelEngine]
 		}
 	}
+
+	setPromptText(routingCtx, requestID, body.RequestBody.GetBody(), multipart)
 
 	// Resolve the model config profile and apply overrides. A config that
 	// discovery supplied for the model is used ahead of pod annotations.
@@ -653,6 +650,21 @@ func (s *Server) applyPriorityTier(routingCtx *types.RoutingContext) {
 
 // logRequestPrompt logs the size of a request's prompt text, and the text itself, capped,
 // only at V(6): it is customer content.
+// setPromptText sets the request's prompt text: the plain text for prompt-size estimates and
+// logs, and the key for prefix matching. The prompt is read from the body by shape, the same way
+// for every path. It depends on the engine only where the engine renders a different prompt from
+// the same body (SGLang applies tool_choice to the tools it renders), so it is set once
+// routingCtx.Engine is known. Audio and video uploads carry no prompt text.
+func setPromptText(routingCtx *types.RoutingContext, requestID string, body []byte, multipart bool) {
+	if multipart {
+		routingCtx.Message, routingCtx.PrefixMatchText = "", ""
+		return
+	}
+	prompt := util.BuildPromptTextForEngine(requestID, body, routingCtx.Engine)
+	routingCtx.Message, routingCtx.PrefixMatchText = prompt.Plain, prompt.Key
+	logRequestPrompt(requestID, prompt.Plain)
+}
+
 func logRequestPrompt(requestID, plain string) {
 	klog.V(4).InfoS("request prompt text", "requestID", requestID, "messageBytes", len(plain))
 	if v := klog.V(6); v.Enabled() {

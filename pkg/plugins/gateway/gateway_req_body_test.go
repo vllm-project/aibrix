@@ -1484,6 +1484,61 @@ func TestHandleRequestBody_MessagesAndAudioReachABackendPod(t *testing.T) {
 	}
 }
 
+// TestHandleRequestBody_ToolChoiceShapesThePromptTextOnSGLang: SGLang renders no tools for
+// tool_choice "none" and only the named tool for a named choice, so the gateway applies the same
+// rule when the model's pods are SGLang. vLLM renders every tool, so its prompt text keeps them.
+func TestHandleRequestBody_ToolChoiceShapesThePromptTextOnSGLang(t *testing.T) {
+	cache.InitForTest()
+	routingalgorithms.Init()
+
+	const (
+		tools    = `"tools":[{"type":"function","function":{"name":"f"}},{"type":"function","function":{"name":"g"}}]`
+		messages = `"messages":[{"role":"user","content":"A"}]`
+	)
+	for _, tc := range []struct {
+		name, engine, choice string
+		wantTools            string // the tools the prompt text keeps; "" for none
+	}{
+		{"sglang none", "sglang", `"none"`, ""},
+		{"sglang named", "sglang", `{"type":"function","function":{"name":"g"}}`, `"tools":[{"function":{"name":"g"},"type":"function"}]`},
+		{"sglang auto", "sglang", `"auto"`, `"tools":[{"function":{"name":"f"},"type":"function"},{"function":{"name":"g"},"type":"function"}]`},
+		{"vllm none", "vllm", `"none"`, `"tools":[{"function":{"name":"f"},"type":"function"},{"function":{"name":"g"},"type":"function"}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockCache := &MockCache{Cache: cache.NewForTest()}
+			pod := readyPod("pod-a", "ns-a", "1.2.3.4")
+			pod.Labels = map[string]string{constants.ModelLabelEngine: tc.engine}
+			mockCache.On("HasModel", "chat").Return(true)
+			mockCache.On("ListPodsByModel", "chat").Return(&utils.PodArray{Pods: []*v1.Pod{pod}}, nil)
+			mockCache.On("AddRequestCount", mock.Anything, mock.Anything, "chat").Return(int64(1))
+			mockCache.On("GetMetricValueByPod", mock.Anything, mock.Anything, mock.Anything).
+				Return(&metrics.SimpleMetricValue{Value: 0}, nil).Maybe()
+			server := &Server{cache: mockCache}
+
+			body := []byte(`{"model":"chat",` + messages + `,` + tools + `,"tool_choice":` + tc.choice + `}`)
+			req := &extProcPb.ProcessingRequest{
+				Request: &extProcPb.ProcessingRequest_RequestBody{RequestBody: &extProcPb.HttpBody{Body: body}},
+			}
+			routingCtx := types.NewRoutingContext(context.Background(), "", "", "", "test-request-id", "test-user")
+			routingCtx.ReqPath = PathChatCompletions
+			routingCtx.ReqHeaders[contentTypeKey] = "application/json"
+			routingCtx.ReqHeaders[methodKey] = http.MethodPost
+			routingCtx.ReqHeaders[HeaderRoutingStrategy] = string(routingalgorithms.RouterLeastRequest)
+
+			resp, _, _, _ := server.HandleRequestBody(context.Background(), routingCtx, "test-request-id", req, utils.User{Name: "test-user"})
+			require.NotNil(t, resp)
+			require.Nil(t, resp.GetImmediateResponse(), "the request must not be rejected")
+			assert.Equal(t, tc.engine, routingCtx.Engine)
+
+			want := `"messages":[{"content":"A","role":"user"}`
+			if tc.wantTools != "" {
+				want = tc.wantTools + "," + want
+			}
+			assert.Equal(t, want, routingCtx.PrefixMatchText)
+		})
+	}
+}
+
 // TestHandleRequestBody_ScoreReachesABackendPodUnchanged: a /v1/score request is routed
 // on its model like any other, and the body is forwarded byte for byte, so SGLang's
 // scoring options and any field the gateway does not know reach the engine.

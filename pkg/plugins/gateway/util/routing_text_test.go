@@ -309,6 +309,62 @@ func TestPromptText_DocumentsBeforeTheConversation(t *testing.T) {
 	assert.True(t, strings.HasPrefix(rerank.Key, `"query":"q","documents":`), rerank.Key)
 }
 
+// SGLang's rerank renders "instruct" as a leading system message, so it is prompt text and comes
+// before the query and documents.
+func TestPromptText_RerankInstruct(t *testing.T) {
+	body := func(instruct string) string {
+		return `{"model":"m","query":"q","documents":["d1","d2"]` + instruct + `}`
+	}
+	withInstruct := buildPrompt(body(`,"instruct":"Judge relevance for a support ticket."`))
+	assert.True(t, strings.HasPrefix(withInstruct.Key, `"instruct":"Judge relevance for a support ticket.","query":"q","documents":`), withInstruct.Key)
+	assert.NotEqual(t, withInstruct.Key, buildPrompt(body(`,"instruct":"Judge relevance for a sales lead."`)).Key)
+	assert.Equal(t, `"query":"q","documents":["d1","d2"`, buildPrompt(body(``)).Key)
+}
+
+// SGLang renders only the tools tool_choice allows: none for "none", and only the named tool for a
+// named choice. vLLM renders every tool by default, so the filter applies only when asked for.
+func TestPromptText_ToolChoiceFiltersToolsForSGLang(t *testing.T) {
+	const (
+		toolF    = `{"type":"function","function":{"name":"f","description":"first"}}`
+		toolG    = `{"type":"function","function":{"name":"g","description":"second"}}`
+		messages = `"messages":[{"role":"user","content":"A"}]`
+	)
+	body := func(tools, choice string) string {
+		b := `{"model":"m",` + messages
+		if tools != "" {
+			b += `,"tools":[` + tools + `]`
+		}
+		if choice != "" {
+			b += `,"tool_choice":` + choice
+		}
+		return b + `}`
+	}
+	sglang := func(b string) string {
+		return NewPromptTextBuilder(DefaultPromptTextConfig()).BuildWith("test", []byte(b), PromptTextOptions{ToolChoiceFiltersTools: true}).Key
+	}
+
+	noTools := sglang(body("", ""))
+	assert.Equal(t, noTools, sglang(body(toolF+","+toolG, `"none"`)), "none renders no tools")
+	assert.Equal(t, sglang(body(toolG, "")), sglang(body(toolF+","+toolG, `{"type":"function","function":{"name":"g"}}`)),
+		"a named tool renders only that tool")
+	assert.Equal(t, noTools, sglang(body(toolF, `{"type":"function","function":{"name":"missing"}}`)),
+		"a named tool that is not declared renders no tools")
+	all := sglang(body(toolF+","+toolG, ""))
+	for _, choice := range []string{`"auto"`, `"required"`} {
+		assert.Equal(t, all, sglang(body(toolF+","+toolG, choice)), choice)
+	}
+	// An agent loop whose last call sets tool_choice "none" no longer matches the turns that had tools.
+	assert.False(t, strings.HasPrefix(sglang(body(toolF, `"none"`)), sglang(body(toolF, ""))))
+
+	// Without the option, as for vLLM, tool_choice does not change the key.
+	assert.Equal(t, buildPrompt(body(toolF+","+toolG, "")).Key, buildPrompt(body(toolF+","+toolG, `"none"`)).Key)
+	assert.Equal(t, buildPrompt(body(toolF+","+toolG, "")).Key,
+		buildPrompt(body(toolF+","+toolG, `{"type":"function","function":{"name":"g"}}`)).Key)
+	// The engine choice reaches the builder through BuildPromptTextForEngine.
+	assert.Equal(t, noTools, BuildPromptTextForEngine("test", []byte(body(toolF, `"none"`)), "sglang").Key)
+	assert.Contains(t, BuildPromptTextForEngine("test", []byte(body(toolF, `"none"`)), "vllm").Key, `"tools":`)
+}
+
 // One builder serves every request, so Build must be safe to call concurrently. Run with -race.
 func TestPromptText_ConcurrentBuild(t *testing.T) {
 	b := NewPromptTextBuilder(DefaultPromptTextConfig())

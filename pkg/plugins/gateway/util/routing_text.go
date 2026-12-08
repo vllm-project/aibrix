@@ -122,7 +122,7 @@ type PromptTextConfig struct {
 func DefaultPromptTextConfig() PromptTextConfig {
 	return PromptTextConfig{
 		PromptFields: []string{
-			"messages", "input", "prompt", "contents", "system", "instructions",
+			"messages", "input", "prompt", "contents", "system", "instructions", "instruct",
 			"query", "documents", "questions", "state", "items",
 		},
 		ToolFields:        []string{"tools", "functions"},
@@ -222,6 +222,26 @@ func BuildPromptText(requestID string, body []byte) PromptText {
 	return defaultPromptTextBuilder().Build(requestID, body)
 }
 
+// PromptTextOptions are the per-request choices that depend on the engine serving the request.
+type PromptTextOptions struct {
+	// ToolChoiceFiltersTools applies "tool_choice" to "tools" the way SGLang does before it
+	// renders the chat template: "none" renders no tools, and a named function renders only that
+	// tool. vLLM renders every tool whatever tool_choice says (unless it is started with
+	// exclude_tools_when_tool_choice_none), so it leaves this off.
+	ToolChoiceFiltersTools bool
+}
+
+// engineSGLang is the model.aibrix.ai/engine label value of SGLang pods.
+const engineSGLang = "sglang"
+
+// BuildPromptTextForEngine is BuildPromptText for a request served by engine, the
+// model.aibrix.ai/engine label of the model's pods.
+func BuildPromptTextForEngine(requestID string, body []byte, engine string) PromptText {
+	return defaultPromptTextBuilder().BuildWith(requestID, body, PromptTextOptions{
+		ToolChoiceFiltersTools: strings.EqualFold(engine, engineSGLang),
+	})
+}
+
 // Build reads the prompt of a JSON request body by the shape of the data instead of by
 // endpoint, so a new API or a new message, item or content type needs no new code. Prefix
 // matching needs one property of the key: requests that share a prompt prefix produce keys
@@ -269,6 +289,11 @@ func BuildPromptText(requestID string, body []byte) PromptText {
 // Nothing here fails: a body that is not a JSON object, or that keeps no field, gives an empty
 // PromptText.
 func (b *PromptTextBuilder) Build(requestID string, body []byte) PromptText {
+	return b.BuildWith(requestID, body, PromptTextOptions{})
+}
+
+// BuildWith is Build with the options of the engine serving the request.
+func (b *PromptTextBuilder) BuildWith(requestID string, body []byte, opts PromptTextOptions) PromptText {
 	root, end := scanValue(body, 0, 0)
 	if root.kind != kindObject || skipSpace(body, end) != len(body) {
 		klog.V(4).InfoS("request body is not a JSON object, no prompt text", "requestID", requestID)
@@ -278,11 +303,18 @@ func (b *PromptTextBuilder) Build(requestID string, body []byte) PromptText {
 	includeTools := PrefixCacheIncludeTools.Load()
 	var fieldBuf [16]promptField
 	fields := fieldBuf[:0]
+	var toolChoice span
 	eachPair(root.raw, func(key string, value span) {
+		if key == "tool_choice" {
+			toolChoice = value
+		}
 		if field, ok := b.keep(key, value, includeTools); ok {
 			fields = append(fields, field)
 		}
 	})
+	if opts.ToolChoiceFiltersTools && toolChoice.kind != kindInvalid {
+		fields = filterToolsByChoice(fields, toolChoice)
+	}
 	if len(fields) == 0 {
 		return PromptText{}
 	}
@@ -311,6 +343,72 @@ func (b *PromptTextBuilder) Build(requestID string, body []byte) PromptText {
 	}
 	// The buffers are not written again, so they become the strings without a copy.
 	return PromptText{Key: bytesToString(w.key), Plain: bytesToString(w.plain)}
+}
+
+// filterToolsByChoice keeps the tools a tool_choice lets the engine render: none for "none",
+// only the named one for a named choice ({"type":"function","function":{"name":...}}, or
+// {"type":"function","name":...} in the Responses API). Any other choice keeps every tool.
+func filterToolsByChoice(fields []promptField, choice span) []promptField {
+	var name string
+	switch choice.kind {
+	case kindString:
+		if decodeString(choice.raw) != "none" {
+			return fields
+		}
+	case kindObject:
+		var ok bool
+		if name, ok = functionName(choice); !ok {
+			return fields
+		}
+	default:
+		return fields
+	}
+	out := fields[:0]
+	for _, f := range fields {
+		if f.key == "tools" {
+			if name == "" { // "none"
+				continue
+			}
+			kept := []byte{'['}
+			eachElem(f.value.raw, func(tool span) {
+				if n, ok := functionName(tool); ok && n == name {
+					if len(kept) > 1 {
+						kept = append(kept, ',')
+					}
+					kept = append(kept, tool.raw...)
+				}
+			})
+			if len(kept) == 1 {
+				continue
+			}
+			f.value = span{kind: kindArray, raw: append(kept, ']')}
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
+// functionName returns the function name of a tool or a tool choice: function.name, or a name
+// at the top of the object.
+func functionName(value span) (string, bool) {
+	if value.kind != kindObject {
+		return "", false
+	}
+	var name string
+	var ok bool
+	eachPair(value.raw, func(key string, member span) {
+		switch {
+		case key == "function" && member.kind == kindObject:
+			eachPair(member.raw, func(k string, v span) {
+				if k == "name" && v.kind == kindString {
+					name, ok = decodeString(v.raw), true
+				}
+			})
+		case key == "name" && member.kind == kindString && !ok:
+			name, ok = decodeString(member.raw), true
+		}
+	})
+	return name, ok
 }
 
 // promptField is a top-level field that made it into the prompt text.

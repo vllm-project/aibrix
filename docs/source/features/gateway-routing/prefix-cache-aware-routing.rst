@@ -116,9 +116,9 @@ Set these variables on the gateway plugin deployment. The defaults are the built
      - Matched pods with more than ``max(c, 1) × (mean + 1)`` running requests are skipped, where ``c`` is this factor. Applies only when ``prefix-cache`` routes on its own, with the auto-blend off (``AIBRIX_ROUTING_AUTO_BLEND_LOAD_BALANCE_WEIGHT=0``). Unlike the standard-deviation check, it applies to pools of any size. A factor between ``0`` and ``1`` is treated as ``1``; ``0``, negative or unparsable values use the default ``1.5``. To effectively disable the cap, set a large value such as ``100``. Lower values give up more prefix-cache affinity for a more even load. Set by environment only.
    * - ``AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS``
      - ``true``
-     - Include the request's ``tools``, and the legacy ``functions``, in the hashed text, so requests with the same messages but different tools do not look like a full match.
+     - Include the request's ``tools``, and the legacy ``functions``, in the hashed text, so requests with the same messages but different tools do not look like a full match. On SGLang pods (``model.aibrix.ai/engine: sglang``), ``tool_choice`` is applied the way SGLang renders it: ``"none"`` leaves the tools out and a named function keeps only that tool. vLLM renders every tool, so its requests keep them all.
    * - ``AIBRIX_PREFIX_CACHE_ROUTING_PROMPT_FIELDS``
-     - ``messages,input,prompt,contents,system,instructions,query,documents,questions,state,items``
+     - ``messages,input,prompt,contents,system,instructions,instruct,query,documents,questions,state,items``
      - Comma-separated top-level fields kept in the prompt text whatever their size. Every other field is dropped, whatever its type or size, so a parameter that only later turns carry, such as ``stop_token_ids`` or ``guided_grammar``, cannot break the prefix between turns. ``images``, ``audio`` and ``videos`` are kept as prompt media when they hold an array or a string; an object there, such as OpenAI chat's ``audio`` voice settings, is dropped.
    * - ``AIBRIX_PREFIX_CACHE_ROUTING_TRAILING_FIELDS``
      - ``query,documents,messages,input,prompt,contents,state,questions,items``
