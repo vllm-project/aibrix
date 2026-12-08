@@ -105,14 +105,15 @@ type PromptTextConfig struct {
 	IgnoredFields []string
 	// IgnoredNestedKeys are object keys dropped at every depth: markers that clients move from
 	// block to block between turns without changing the prompt, such as "cache_control", and
-	// the reasoning of earlier assistant turns, which clients often send for the latest turn
-	// only and which most chat templates leave out of the history anyway.
+	// the reasoning of earlier assistant turns ("reasoning", as vLLM returns it, and the older
+	// "reasoning_content"), which clients often send for the latest turn only and which most
+	// chat templates leave out of the history anyway.
 	IgnoredNestedKeys []string
 	// JSONStringKeys are object keys whose string value is itself JSON, such as tool-call
 	// "arguments". When the string parses as a JSON object or array it is written as that value,
 	// canonically, so a client that re-serializes it with other spacing or key order between
 	// turns keeps the same key; the engine parses it before rendering the template too. Inside
-	// it every member counts as sent: IgnoredNestedKeys, null and "" members are kept, and an
+	// it every member counts as sent: IgnoredNestedKeys, null, "" and [] members are kept, and an
 	// object shaped like a text part stays an object, because the template renders the value.
 	JSONStringKeys []string
 }
@@ -128,7 +129,7 @@ func DefaultPromptTextConfig() PromptTextConfig {
 		MediaFields:       []string{"images", "audio", "videos"},
 		TrailingFields:    []string{"query", "documents", "messages", "input", "prompt", "contents", "state", "questions", "items"},
 		IgnoredFields:     []string{"stop", "stop_sequences", "include", "modalities"},
-		IgnoredNestedKeys: []string{"cache_control", "reasoning_content"},
+		IgnoredNestedKeys: []string{"cache_control", "reasoning", "reasoning_content"},
 		JSONStringKeys:    []string{"arguments"},
 	}
 }
@@ -245,10 +246,11 @@ func BuildPromptText(requestID string, body []byte) PromptText {
 // The key writes values as JSON with object keys sorted at every level, compact, numbers as
 // sent, strings with only the escapes JSON requires (so the text does not depend on how the
 // client escaped it), and IgnoredNestedKeys dropped at every depth. Nested object members whose
-// value is null or "" are dropped too, so "content":null, "content":"" and no content are the
-// same, and a client that adds "refusal":null to a message it resends keeps the key. A string
-// under one of JSONStringKeys that parses as a JSON object or array is written as that value,
-// with every member kept.
+// value is null, "" or [] are dropped too, so "content":null, "content":"" and no content are
+// the same, as are "tool_calls":[] and no tool calls (vLLM drops an empty tool_calls before
+// rendering), and a client that adds "refusal":null to a message it resends keeps the key. A
+// string under one of JSONStringKeys that parses as a JSON object or array is written as that
+// value, with every member kept.
 // Two rules recognise equivalent forms by shape:
 //   - A text part, an object whose "type" is text, input_text or output_text and whose "text"
 //     is a string, becomes that string alone, so sibling keys do not count. An array whose
@@ -462,7 +464,7 @@ type objectMember struct {
 }
 
 // object writes an object with sorted keys. A text part is written as its text alone. Members
-// that are ignored, null or "" are left out (a text part's own "text" is read before that),
+// that are ignored, null, "" or [] are left out (a text part's own "text" is read before that),
 // except inside a parsed JSON string, where every member counts.
 func (w *promptWriter) object(raw []byte, depth int) {
 	verbatim := w.verbatim > 0
@@ -482,7 +484,13 @@ func (w *promptWriter) object(raw []byte, depth int) {
 			return
 		}
 		members = slices.DeleteFunc(members, func(m objectMember) bool {
-			return m.value.kind == kindString && len(m.value.raw) == 2 // ""
+			switch m.value.kind {
+			case kindString:
+				return len(m.value.raw) == 2 // ""
+			case kindArray:
+				return isEmptyContainer(m.value.raw)
+			}
+			return false
 		})
 	}
 	slices.SortStableFunc(members, func(a, c objectMember) int { return strings.Compare(a.key, c.key) })

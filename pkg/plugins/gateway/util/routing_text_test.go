@@ -258,6 +258,16 @@ func TestPromptText_HistoryRebuildKeepsTheKey(t *testing.T) {
 			`{"role":"assistant","content":"B"}`,
 			`{"role":"assistant","content":"B","reasoning_content":"thinking about B"}`,
 		},
+		// vLLM returns the reasoning as "reasoning"; "reasoning_content" is its deprecated name.
+		"vLLM reasoning dropped from history": {
+			`{"role":"assistant","content":"B"}`,
+			`{"role":"assistant","content":"B","reasoning":"thinking about B"}`,
+		},
+		// vLLM drops an empty tool_calls before rendering the template.
+		"empty tool_calls or none": {
+			`{"role":"assistant","content":"B"}`,
+			`{"role":"assistant","content":"B","tool_calls":[]}`,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			body := func(msg string) string {
@@ -276,7 +286,7 @@ func TestPromptText_HistoryRebuildKeepsTheKey(t *testing.T) {
 	// Arguments that differ, or that are not a JSON object or array, still count as sent. Inside
 	// parsed arguments every member counts: the template renders them.
 	assert.NotEqual(t, buildPrompt(item(`{\"a\":1}`)).Key, buildPrompt(item(`{\"a\":2}`)).Key)
-	for _, args := range []string{`{\"a\":\"\"}`, `{\"a\":null}`, `{\"reasoning_content\":\"r\"}`, `{\"type\":\"text\",\"text\":\"x\"}`} {
+	for _, args := range []string{`{\"a\":\"\"}`, `{\"a\":null}`, `{\"a\":[]}`, `{\"reasoning\":\"r\"}`, `{\"reasoning_content\":\"r\"}`, `{\"type\":\"text\",\"text\":\"x\"}`} {
 		assert.NotEqual(t, buildPrompt(item(`{}`)).Key, buildPrompt(item(args)).Key, args)
 		assert.Contains(t, buildPrompt(item(args)).Key, `"arguments":{`, args)
 	}
