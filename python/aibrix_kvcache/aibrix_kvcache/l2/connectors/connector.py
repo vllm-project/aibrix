@@ -213,8 +213,9 @@ class Connector(Generic[K, V]):
         """
         raise NotImplementedError
 
-    async def get_bytes(self, key: K) -> Status[bytes | memoryview]:
-        """Get a variable-length payload; requires variable_payload."""
+    async def get_bytes(self, key: K) -> Status[bytes]:
+        """Get an owned copy of a variable-length payload; requires
+        variable_payload."""
         raise NotImplementedError
 
     async def put_bytes(self, key: K, payload: bytes | memoryview) -> Status:

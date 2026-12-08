@@ -32,15 +32,24 @@ class _Entry:
 class MemoryConnector(Connector[bytes, torch.Tensor]):
     """Process-local LRU byte store with reader-safe eviction.
 
-    Capacity counts payload bytes, not Python object overhead. A contiguous
-    read-only memoryview is borrowed without copying: its owner keeps the
-    backing buffer unchanged while the record is stored or read. Other
-    inputs are copied. Set AIBRIX_KV_CACHE_OL_MEMORY_CAPACITY_BYTES for the
-    factory; the default is 10 GiB per connector instance.
+    Capacity counts payload bytes, not Python object overhead. AIBRIX
+    MemoryRegion ``put()`` calls overwrite existing keys to match the L2
+    connector contract, whereas ``put_bytes()`` enforces write-once conflict
+    rejection for variable-length records. ``get_bytes()`` always returns an
+    owned ``bytes`` copy that survives concurrent eviction without pinning;
+    ``lease_bytes()`` pins the entry against eviction/deletion/close and yields
+    a ``Status`` wrapping the stored payload (borrowing contiguous read-only
+    ``memoryview`` inputs without copying while the owner keeps the backing
+    buffer unchanged). Set AIBRIX_KV_CACHE_OL_MEMORY_CAPACITY_BYTES for the
+    factory; the default is 64 MiB per connector instance.
     """
 
     def __init__(self, capacity_bytes: int):
-        if type(capacity_bytes) is not int or capacity_bytes <= 0:
+        if (
+            isinstance(capacity_bytes, bool)
+            or not isinstance(capacity_bytes, int)
+            or capacity_bytes <= 0
+        ):
             raise ValueError("memory connector capacity must be positive")
         self.capacity_bytes = capacity_bytes
         self._entries: OrderedDict[bytes, _Entry] | None = None
@@ -95,20 +104,69 @@ class MemoryConnector(Connector[bytes, torch.Tensor]):
                 Status.ok() if key in store else Status(StatusCodes.NOT_FOUND)
             )
 
-    async def get_bytes(self, key: bytes) -> Status[bytes | memoryview]:
+    async def get_bytes(self, key: bytes) -> Status[bytes]:
         with self._lock:
             store = self._store()
             entry = store.get(key)
             if entry is None:
                 return Status(StatusCodes.NOT_FOUND)
             store.move_to_end(key)
-            return Status.ok(entry.payload)
+            payload = entry.payload
+        return Status.ok(
+            payload if isinstance(payload, bytes) else bytes(payload)
+        )
+
+    def _put_payload(
+        self,
+        key: bytes,
+        immutable: bytes | memoryview,
+        *,
+        overwrite: bool,
+    ) -> Status:
+        with self._lock:
+            store = self._store()
+            current = store.get(key)
+            if current is not None:
+                if current.payload == immutable:
+                    store.move_to_end(key)
+                    return Status.ok()
+                if not overwrite:
+                    return Status(StatusCodes.INVALID)
+                if current.readers:
+                    return Status(StatusCodes.DENIED)
+            if len(immutable) > self.capacity_bytes:
+                return Status(StatusCodes.OUT_OF_MEMORY)
+            current_len = len(current.payload) if current is not None else 0
+            needed = (
+                self._used_bytes
+                - current_len
+                + len(immutable)
+                - self.capacity_bytes
+            )
+            victims: list[bytes] = []
+            for victim_key, entry in store.items():
+                if needed <= 0:
+                    break
+                if victim_key != key and entry.readers == 0:
+                    victims.append(victim_key)
+                    needed -= len(entry.payload)
+            if needed > 0:
+                return Status(StatusCodes.OUT_OF_MEMORY)
+            for victim in victims:
+                removed = store.pop(victim)
+                self._used_bytes -= len(removed.payload)
+            store[key] = _Entry(immutable)
+            if current is not None:
+                store.move_to_end(key)
+            self._used_bytes += len(immutable) - current_len
+        return Status.ok()
 
     async def put_bytes(
         self, key: bytes, payload: bytes | memoryview
     ) -> Status:
-        # Borrow contiguous read-only buffers as byte views. Copy strided
-        # buffers so capacity and storage always use contiguous byte lengths.
+        # Borrow contiguous read-only buffers as byte views for lease_bytes.
+        # Copy strided or writable buffers so capacity and storage always use
+        # contiguous byte lengths.
         immutable: bytes | memoryview
         if (
             isinstance(payload, memoryview)
@@ -122,52 +180,35 @@ class MemoryConnector(Connector[bytes, torch.Tensor]):
             )
         else:
             immutable = bytes(payload)
-        with self._lock:
-            store = self._store()
-            current = store.get(key)
-            if current is not None:
-                if current.payload != immutable:
-                    return Status(StatusCodes.INVALID)
-                store.move_to_end(key)
-                return Status.ok()
-            if len(immutable) > self.capacity_bytes:
-                return Status(StatusCodes.OUT_OF_MEMORY)
-            needed = self._used_bytes + len(immutable) - self.capacity_bytes
-            victims: list[bytes] = []
-            for victim_key, entry in store.items():
-                if needed <= 0:
-                    break
-                if entry.readers == 0:
-                    victims.append(victim_key)
-                    needed -= len(entry.payload)
-            if needed > 0:
-                return Status(StatusCodes.OUT_OF_MEMORY)
-            for victim in victims:
-                removed = store.pop(victim)
-                self._used_bytes -= len(removed.payload)
-            store[key] = _Entry(immutable)
-            self._used_bytes += len(immutable)
-        return Status.ok()
+        return self._put_payload(key, immutable, overwrite=False)
 
     @asynccontextmanager
     async def lease_bytes(
         self, key: bytes
-    ) -> AsyncIterator[bytes | memoryview]:
+    ) -> AsyncIterator[Status[bytes | memoryview]]:
+        """Pin an entry against eviction or deletion and yield its Status."""
         with self._lock:
             store = self._store()
             entry = store.get(key)
             if entry is None:
-                raise KeyError(key)
-            entry.readers += 1
-            store.move_to_end(key)
-            payload = entry.payload
+                lease_status: Status[bytes | memoryview] = Status(
+                    StatusCodes.NOT_FOUND
+                )
+            else:
+                entry.readers += 1
+                store.move_to_end(key)
+                lease_status = Status.ok(entry.payload)
+        if entry is None:
+            yield lease_status
+            return
         try:
-            yield payload
+            yield lease_status
         finally:
             with self._lock:
-                current = self._store().get(key)
-                if current is entry:
-                    current.readers -= 1
+                if self._entries is not None:
+                    current = self._entries.get(key)
+                    if current is entry:
+                        current.readers -= 1
 
     async def delete(self, key: bytes) -> Status:
         with self._lock:
@@ -188,8 +229,8 @@ class MemoryConnector(Connector[bytes, torch.Tensor]):
             return Status(StatusCodes.INVALID)
         status = await self.get_bytes(key)
         if not status.is_ok():
-            return Status(status)
-        payload = bytes(status.get())
+            return status
+        payload = status.get()
         if len(payload) != mr.length:
             return Status(StatusCodes.INVALID)
         if payload:
@@ -201,7 +242,7 @@ class MemoryConnector(Connector[bytes, torch.Tensor]):
     ) -> Status:
         if not isinstance(mr, MemoryRegion):
             return Status(StatusCodes.INVALID)
-        return await self.put_bytes(key, mr.tobytes())
+        return self._put_payload(key, mr.tobytes(), overwrite=True)
 
     def register_slabs(self, slabs: list[torch.Tensor]) -> Status:
         del slabs
