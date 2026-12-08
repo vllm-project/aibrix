@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math/rand"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -138,6 +139,31 @@ func CacheSaltedLoraID(loraID int64, salt string) int64 {
 	_, _ = digest.WriteString("\x00cache_salt\x00")
 	_, _ = digest.WriteString(salt)
 	return int64(digest.Sum64() >> 1)
+}
+
+// dpRankSeparator joins a pod key and an engine data-parallel rank in an index
+// source. Pod keys are "namespace/name", and Kubernetes names cannot hold "@".
+const dpRankSeparator = "@dp"
+
+// DPRankSource returns the source the index attributes the blocks of one
+// data-parallel rank of a pod to. SGLang with --dp or --enable-dp-attention runs
+// a KV cache per rank and publishes each rank's events on its own port, so each
+// rank is a source of its own: a rank evicting a block must not clear the
+// credit of another rank that still holds it. Rank 0 is the pod itself.
+// MatchPrefix and RemovePrefix fold a pod's ranks back into the pod.
+func DPRankSource(podKey string, rank int) string {
+	if rank <= 0 {
+		return podKey
+	}
+	return podKey + dpRankSeparator + strconv.Itoa(rank)
+}
+
+// PodOfSource returns the pod key of an index source (see DPRankSource).
+func PodOfSource(source string) string {
+	if i := strings.LastIndex(source, dpRankSeparator); i >= 0 {
+		return source[:i]
+	}
+	return source
 }
 
 // PodInfo stores pod access information
@@ -321,7 +347,7 @@ func (s *SyncPrefixHashTable) MatchPrefix(modelName string, loraID int64, tokens
 			// ready pods that reached this block, and a pod absent from it at a
 			// later block reads back as zero blocks, so the check below skips it.
 			if i == 0 {
-				if _, isReady := readyPods[podName]; !isReady {
+				if _, isReady := readyPods[PodOfSource(podName)]; !isReady {
 					continue
 				}
 			}
@@ -350,9 +376,15 @@ func (s *SyncPrefixHashTable) MatchPrefix(modelName string, loraID int64, tokens
 	// Update access time (lock-free)
 	prefixStore.lastAccess.Store(now)
 
+	// A pod scores its best data-parallel rank (see DPRankSource). The engine
+	// picks the rank, so this is the score of the rank that holds the most.
 	prefixMatchPods := make(map[string]int, len(matches))
-	for podName, match := range matches {
-		prefixMatchPods[podName] = int(match.weight * 100 / float64(len(prefixHashes)))
+	for source, match := range matches {
+		pod := PodOfSource(source)
+		score := int(match.weight * 100 / float64(len(prefixHashes)))
+		if current, seen := prefixMatchPods[pod]; !seen || score > current {
+			prefixMatchPods[pod] = score
+		}
 	}
 
 	return prefixMatchPods, prefixHashes
@@ -708,8 +740,9 @@ func (s *SyncPrefixHashTable) RemovePrefix(modelName string, loraID int64, podNa
 	return nil
 }
 
-// prunePodFromContext removes podName from every prefix of one context and
-// drops the engine-block mappings of the prefixes it was the last holder of.
+// prunePodFromContext removes podName, and each of its data-parallel ranks,
+// from every prefix of one context and drops the engine-block mappings of the
+// prefixes it was the last holder of.
 // The mapping and reverse index are part of the same invariant as
 // ProcessBlockRemoved: once no pod holds a block, no context block entry may
 // keep referencing it.
@@ -721,10 +754,17 @@ func (s *SyncPrefixHashTable) prunePodFromContext(ctx ModelContext, contextData 
 	contextData.prefixMu.Lock()
 	prefixStore := contextData.prefixStore
 	for prefixHash, pods := range prefixStore.prefixMap {
-		if _, held := pods[podName]; !held {
+		// The pod and each of its data-parallel ranks (see DPRankSource).
+		held := false
+		for source := range pods {
+			if PodOfSource(source) == podName {
+				delete(pods, source)
+				held = true
+			}
+		}
+		if !held {
 			continue
 		}
-		delete(pods, podName)
 		if len(pods) == 0 {
 			delete(prefixStore.prefixMap, prefixHash)
 			prefixStore.totalPrefixes--

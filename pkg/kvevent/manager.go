@@ -32,6 +32,7 @@ import (
 	"github.com/vllm-project/aibrix/pkg/cache/kvcache"
 	"github.com/vllm-project/aibrix/pkg/constants"
 	"github.com/vllm-project/aibrix/pkg/utils"
+	syncindexer "github.com/vllm-project/aibrix/pkg/utils/syncprefixcacheindexer"
 )
 
 // Manager manages KV event subscriptions for vLLM pods
@@ -217,7 +218,9 @@ func (m *Manager) OnPodUpdate(oldPod, newPod *v1.Pod) {
 	newSubscribable := isPodSubscribable(newPod)
 	oldModel, oldLora := podEventIdentity(oldPod)
 	newModel, newLora := podEventIdentity(newPod)
-	identityChanged := oldModel != newModel || oldLora != newLora
+	// A new rank layout changes which sources the index holds for the pod.
+	identityChanged := oldModel != newModel || oldLora != newLora ||
+		podDPLayout(oldPod.Labels) != podDPLayout(newPod.Labels)
 	cacheMoved := !isSamePod(oldPod, newPod)
 
 	// A subscription is stale when the pod, its KV attribution (model/lora), or
@@ -401,32 +404,82 @@ func (m *Manager) subscribeToPod(ctx context.Context, podKey string, podInfo *Po
 		return nil
 	}
 
-	// Create event handler
-	handler := &eventHandler{
-		manager:   m,
-		podKey:    podKey,
-		modelName: podInfo.ModelName,
-		loraID:    extractLoraID(podInfo.Labels),
-	}
-
-	// Create ZMQ client
-	config := kvcache.DefaultZMQClientConfig(podKey, podInfo.PodIP, podInfo.ModelName)
 	start := m.startSubscriber
 	if start == nil {
 		start = startZMQSubscriber
 	}
-	client, err := start(config, handler)
-	if err != nil {
-		return fmt.Errorf("failed to start ZMQ client: %w", err)
+
+	// One subscription per data-parallel rank, each attributing its blocks to
+	// its own index source (see syncindexer.DPRankSource). Rank 0's source and
+	// subscriber key are the pod key itself.
+	layout := podDPLayout(podInfo.Labels)
+	for rank := 0; rank < layout.size; rank++ {
+		source := syncindexer.DPRankSource(podKey, rank)
+		handler := &eventHandler{
+			manager:   m,
+			podKey:    source,
+			modelName: podInfo.ModelName,
+			loraID:    extractLoraID(podInfo.Labels),
+		}
+		config := kvcache.DefaultZMQClientConfig(source, podInfo.PodIP, podInfo.ModelName)
+		config.PubPort = kvcache.DefaultPubPort + rank
+		config.RouterPort = layout.replayBase + rank
+		client, err := start(config, handler)
+		if err != nil {
+			// All or nothing: rank 0 stored would mark the pod subscribed, and
+			// the next attempt would skip the ranks that failed.
+			m.unsubscribeFromPod(podKey)
+			return fmt.Errorf("failed to start ZMQ client for rank %d: %w", rank, err)
+		}
+		m.subscribers.Store(source, client)
 	}
 
-	// Store subscriber
-	m.subscribers.Store(podKey, client)
-
-	klog.Infof("Subscribed to KV events for pod %s (model: %s, IP: %s)",
-		podKey, podInfo.ModelName, podInfo.PodIP)
+	klog.Infof("Subscribed to KV events for pod %s (model: %s, IP: %s, dp ranks: %d)",
+		podKey, podInfo.ModelName, podInfo.PodIP, layout.size)
 
 	return nil
+}
+
+// dpLayout is how a pod's data-parallel ranks publish KV events.
+type dpLayout struct {
+	size       int // ranks, each on publisher port 5557 + rank
+	replayBase int // replay port of rank 0; rank r uses replayBase + r
+}
+
+// podDPLayout reads a pod's rank layout from its labels (see
+// constants.KVEventsDPSizeLabel). A layout whose publisher and replay port
+// ranges overlap cannot be what the engine bound, so the pod is then read as a
+// single rank on the default ports, with a warning.
+func podDPLayout(labels map[string]string) dpLayout {
+	layout := dpLayout{size: 1, replayBase: kvcache.DefaultRouterPort}
+	if v := labels[constants.KVEventsReplayPortLabel]; v != "" {
+		port, err := strconv.Atoi(v)
+		if err != nil || port <= 0 || port > 65535 {
+			klog.Warningf("Ignoring %s=%q: not a port", constants.KVEventsReplayPortLabel, v)
+		} else {
+			layout.replayBase = port
+		}
+	}
+	if v := labels[constants.KVEventsDPSizeLabel]; v != "" {
+		size, err := strconv.Atoi(v)
+		if err != nil || size < 1 {
+			klog.Warningf("Ignoring %s=%q: not a positive integer", constants.KVEventsDPSizeLabel, v)
+		} else {
+			layout.size = size
+		}
+	}
+	pub := kvcache.DefaultPubPort
+	overlap := pub < layout.replayBase+layout.size && layout.replayBase < pub+layout.size
+	if overlap || layout.replayBase+layout.size-1 > 65535 || pub+layout.size-1 > 65535 {
+		klog.Warningf("KV event ports of %d ranks overlap or overflow (publisher from %d, replay from %d); "+
+			"set %s to the engine's replay port. Subscribing to rank 0 only.",
+			layout.size, pub, layout.replayBase, constants.KVEventsReplayPortLabel)
+		layout.size = 1
+		if layout.replayBase == pub {
+			layout.replayBase = kvcache.DefaultRouterPort
+		}
+	}
+	return layout
 }
 
 func startZMQSubscriber(config *kvcache.ZMQClientConfig, handler kvcache.EventHandler) (*kvcache.ZMQClient, error) {
@@ -537,11 +590,27 @@ func (m *Manager) forgetSleepState(podKey string) {
 
 func (m *Manager) unsubscribeFromPod(podKey string) {
 	client, exists := m.subscribers.LoadAndDelete(podKey)
+	if exists {
+		client.Stop()
+	}
+	// The pod's other data-parallel ranks, which the labels may no longer list.
+	var ranks []string
+	m.subscribers.Range(func(key string, _ *kvcache.ZMQClient) bool {
+		if key != podKey && syncindexer.PodOfSource(key) == podKey {
+			ranks = append(ranks, key)
+		}
+		return true
+	})
+	for _, key := range ranks {
+		if rankClient, ok := m.subscribers.LoadAndDelete(key); ok {
+			rankClient.Stop()
+			exists = true
+		}
+	}
 	if !exists {
 		return
 	}
 
-	client.Stop()
 	m.forgetSleepState(podKey)
 	klog.Infof("Unsubscribed from KV events for pod %s", podKey)
 }

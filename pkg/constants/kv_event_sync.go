@@ -29,6 +29,20 @@ const (
 	// This label is used by KV Event Sync to track LoRA-specific caches
 	// Example: "model.aibrix.ai/lora-id": "123"
 	LoraIDLabel = "model.aibrix.ai/lora-id"
+
+	// KVEventsDPSizeLabel is the number of data-parallel ranks that publish KV
+	// events, each with its own KV cache: SGLang with --dp or
+	// --enable-dp-attention binds rank r's publisher on the base port + r and its
+	// replay endpoint on the replay base port + r. Unset means 1.
+	// Example: "model.aibrix.ai/kv-events-dp-size": "8"
+	KVEventsDPSizeLabel = "model.aibrix.ai/kv-events-dp-size"
+
+	// KVEventsReplayPortLabel is the base port of the engine's replay endpoint
+	// when it is not the default 5558. With more than one data-parallel rank it
+	// must be set: the ranks' publisher ports start at 5557, so a replay range
+	// from 5558 would overlap them.
+	// Example: "model.aibrix.ai/kv-events-replay-port": "5600"
+	KVEventsReplayPortLabel = "model.aibrix.ai/kv-events-replay-port"
 )
 
 // Environment variable names for KV Event Sync
