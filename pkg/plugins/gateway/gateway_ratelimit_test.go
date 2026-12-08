@@ -789,28 +789,6 @@ func TestNewServerWithOptionsConfiguresRateLimiting(t *testing.T) {
 	}
 }
 
-func TestNewServerWithOptionsWarnsSharedVideoScopeWhenRateLimitingDisabled(t *testing.T) {
-	for _, tt := range []struct {
-		name                string
-		disableRateLimiting bool
-	}{
-		{name: "enabled"},
-		{name: "disabled", disableRateLimiting: true},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			logs := captureKlogOutput(t)
-			server := NewServerWithOptions(nil, nil, nil, ServerOptions{
-				Cache:               &MockCache{},
-				DisableRateLimiting: tt.disableRateLimiting,
-			})
-			t.Cleanup(server.Shutdown)
-
-			warned := strings.Contains(logs(), "every video job shares one scope")
-			assert.Equal(t, tt.disableRateLimiting, warned)
-		})
-	}
-}
-
 func TestHandleRequestHeadersSkipsUnknownUserWhenRateLimitingDisabled(t *testing.T) {
 	redisServer := miniredis.RunT(t)
 	redisClient := redis.NewClient(&redis.Options{Addr: redisServer.Addr()})

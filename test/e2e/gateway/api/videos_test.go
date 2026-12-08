@@ -144,4 +144,26 @@ func TestAsyncVideoLifecycle(t *testing.T) {
 
 	resp, payload = doVideoE2ERequest(t, http.MethodGet, "/v1/videos/"+created.ID, owner, "", nil)
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode, string(payload))
+
+	// A create without a user header lands in scope:shared and triggers the
+	// gateway's one-time shared-scope warning. Delete it so it does not linger.
+	var sharedBody bytes.Buffer
+	sharedWriter := multipart.NewWriter(&sharedBody)
+	require.NoError(t, sharedWriter.WriteField("model", modelName))
+	require.NoError(t, sharedWriter.WriteField("prompt", "A small robot waves at the camera"))
+	require.NoError(t, sharedWriter.Close())
+	resp, payload = doVideoE2ERequest(t, http.MethodPost, "/v1/videos", "", sharedWriter.FormDataContentType(), &sharedBody)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(payload))
+	var shared videoE2EResponse
+	require.NoError(t, json.Unmarshal(payload, &shared))
+	require.True(t, strings.HasPrefix(shared.ID, asyncVideoPublicIDPrefix), "gateway returned a backend video id: %s", payload)
+
+	resp, payload = doVideoE2ERequest(t, http.MethodGet, "/v1/videos/"+shared.ID, owner, "", nil)
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode, string(payload))
+
+	resp, payload = doVideoE2ERequest(t, http.MethodDelete, "/v1/videos/"+shared.ID, "", "", nil)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(payload))
+
+	resp, payload = doVideoE2ERequest(t, http.MethodGet, "/v1/videos/"+shared.ID, "", "", nil)
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode, string(payload))
 }
