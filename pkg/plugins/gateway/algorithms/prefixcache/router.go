@@ -395,25 +395,13 @@ func NewPrefixCacheRouterWithOptions(c cache.Cache, indexer *prefixcacheindexer.
 	return router, nil
 }
 
-// tokenizerModelForRequest resolves the model name used for TokenizerPool
-// discovery. LoRA adapters share their base model's tokenizer and pods are
-// labeled with the base model, so GetTokenizer must look up the base name.
-func tokenizerModelForRequest(c cache.Cache, model string) string {
-	if c != nil {
-		if base, ok := c.ModelBaseModel(model); ok && base != "" {
-			return base
-		}
-	}
-	return model
-}
-
 // getTokenizerForRequest returns the appropriate tokenizer for the current request.
 // This method encapsulates the conditional logic for choosing between the pool
 // and the local tokenizer, ensuring model-aware tokenization when available.
 func (p *prefixCacheRouter) getTokenizerForRequest(ctx *types.RoutingContext, readyPodList types.PodList) tokenizer.Tokenizer {
 	// If pool exists, use model-specific tokenizer
 	if p.tokenizerPool != nil {
-		return p.tokenizerPool.GetTokenizer(tokenizerModelForRequest(p.cache, ctx.Model), readyPodList.All())
+		return p.tokenizerPool.GetTokenizer(ctx.Model, readyPodList.All())
 	}
 
 	// When pool is nil, return p.tokenizer
@@ -425,7 +413,7 @@ func (p *prefixCacheRouter) getTokenizerForRequest(ctx *types.RoutingContext, re
 
 func (k *kvSyncPrefixCacheRouter) getTokenizerForRequest(ctx *types.RoutingContext, readyPodList types.PodList) tokenizer.Tokenizer {
 	if k.tokenizerPool != nil {
-		return k.tokenizerPool.GetTokenizer(tokenizerModelForRequest(k.cache, ctx.Model), readyPodList.All())
+		return k.tokenizerPool.GetTokenizer(ctx.Model, readyPodList.All())
 	}
 	// This shouldn't happen as kvSyncRouter requires TokenizerPool
 	return nil
