@@ -88,6 +88,8 @@ var (
 		metrics.IterationTokensTotal,
 		metrics.TimeToFirstTokenSeconds,
 		metrics.TimePerOutputTokenSeconds,
+		metrics.InterTokenLatencySeconds,
+		metrics.RequestTimePerOutputTokenSeconds,
 		metrics.E2ERequestLatencySeconds,
 		metrics.RequestQueueTimeSeconds,
 		metrics.RequestInferenceTimeSeconds,
@@ -468,6 +470,7 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 					}
 				}
 			}
+			c.updateRecentPrefixCacheHitRatio(pod, result.ModelMetrics, fetchedAt, true)
 			// Update pod metrics using typed results
 			c.updatePodMetricsFromTypedResultAt(pod, result, fetchedAt)
 

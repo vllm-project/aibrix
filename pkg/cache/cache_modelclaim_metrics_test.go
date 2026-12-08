@@ -565,3 +565,117 @@ func TestModelClaimMetricsRejectsOrdinaryResultAfterBindingAppears(t *testing.T)
 	require.Error(t, err)
 	assertMetricsTestGauge(t, pod, "resident", nil)
 }
+
+func TestModelClaimMetricsPrefixCacheRatioAndSGLangDedup(t *testing.T) {
+	t.Run("vllm binding tracks PrefixCacheHitRatio1m and purges history on retirement", func(t *testing.T) {
+		const model = "org/vllm-claim"
+		port := modelClaimMetricsTestPort(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+			_, _ = fmt.Fprintf(w,
+				"# TYPE vllm:prefix_cache_hits_total counter\n"+
+					"vllm:prefix_cache_hits_total{model_name=%[1]q} 1500\n"+
+					"# TYPE vllm:prefix_cache_queries_total counter\n"+
+					"vllm:prefix_cache_queries_total{model_name=%[1]q} 2500\n"+
+					"# TYPE vllm:inter_token_latency_seconds histogram\n"+
+					"vllm:inter_token_latency_seconds_bucket{model_name=%[1]q,le=\"1.0\"} 110\n"+
+					"vllm:inter_token_latency_seconds_bucket{model_name=%[1]q,le=\"+Inf\"} 110\n"+
+					"vllm:inter_token_latency_seconds_sum{model_name=%[1]q} 120\n"+
+					"vllm:inter_token_latency_seconds_count{model_name=%[1]q} 110\n",
+				model)
+		})
+
+		store := newModelClaimMetricsTestStore()
+		pod := newModelClaimMetricsTestPod("claim-vllm-prefix")
+		setMetricsTestBinding(pod, "claim-a", model, port, constants.ModelClaimRoutingStateActive)
+		store.addPod(pod)
+		defer store.deletePod(pod)
+
+		meta, ok := store.metaPods.Load(utils.GeneratePodKey(pod.Namespace, pod.Name))
+		require.True(t, ok)
+		purgeRateHistory(t, meta)
+		seedPrefixCacheRatio1mAt(meta, model, 1000, 1500, time.Now().Add(-time.Minute))
+		seedMean1m(meta, model, metrics.InterTokenLatencySeconds, 100, 100, time.Minute)
+
+		store.updatePodMetrics()
+		close(store.podMetricsJobs)
+		store.worker(store.podMetricsJobs)
+
+		ratio, ok := RecentPrefixCacheHitRatio(store, pod.Name, pod.Namespace, model)
+		require.True(t, ok)
+		require.InDelta(t, 0.5, ratio, 1e-9)
+
+		itlMean, err := store.GetMetricValueByPodModel(pod.Name, pod.Namespace, model, RecentMeanMetricName(metrics.InterTokenLatencySeconds))
+		require.NoError(t, err)
+		require.InDelta(t, 2.0, itlMean.GetSimpleValue(), 1e-9)
+
+		// Retire binding and confirm both cache records and rate history are purged.
+		retired := pod.DeepCopy()
+		delete(retired.Annotations, constants.ModelClaimPodAnnotationPrefix+"claim-a")
+		store.updatePod(pod, retired)
+
+		_, ok = RecentPrefixCacheHitRatio(store, pod.Name, pod.Namespace, model)
+		require.False(t, ok)
+		rateCalculator.mu.Lock()
+		_, hasPrefixHist := rateCalculator.history[rateHistoryKey(meta, model, PrefixCacheHitRatio1m)]
+		_, hasITLHist := rateCalculator.history[rateHistoryKey(meta, model, RecentMeanMetricName(metrics.InterTokenLatencySeconds))]
+		rateCalculator.mu.Unlock()
+		require.False(t, hasPrefixHist, "retiring ModelClaim must purge PrefixCacheHitRatio1m history")
+		require.False(t, hasITLHist, "retiring ModelClaim must purge new 1m histogram history")
+	})
+
+	t.Run("sglang binding deduplicates inter_token_latency_seconds on first scrape with vllm hint", func(t *testing.T) {
+		const model = "org/sglang-claim"
+		port := modelClaimMetricsTestPort(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+			_, _ = fmt.Fprintf(w,
+				"# TYPE sglang:inter_token_latency_seconds histogram\n"+
+					"sglang:inter_token_latency_seconds_bucket{model_name=%[1]q,le=\"0.1\"} 110\n"+
+					"sglang:inter_token_latency_seconds_bucket{model_name=%[1]q,le=\"+Inf\"} 110\n"+
+					"sglang:inter_token_latency_seconds_sum{model_name=%[1]q} 120\n"+
+					"sglang:inter_token_latency_seconds_count{model_name=%[1]q} 110\n",
+				model)
+		})
+
+		store := newModelClaimMetricsTestStore()
+		pod := newModelClaimMetricsTestPod("claim-sglang-dedup")
+		// No engine label -> GetEngineType defaults to vllm on first scrape.
+		setMetricsTestBinding(pod, "claim-s", model, port, constants.ModelClaimRoutingStateActive)
+		store.addPod(pod)
+		defer store.deletePod(pod)
+
+		meta, ok := store.metaPods.Load(utils.GeneratePodKey(pod.Namespace, pod.Name))
+		require.True(t, ok)
+		purgeRateHistory(t, meta)
+
+		// First scrape auto-detects sglang from the default vllm hint and deduplicates immediately.
+		store.updatePodMetrics()
+		close(store.podMetricsJobs)
+		store.worker(store.podMetricsJobs)
+
+		_, err := store.GetMetricRecordByPodModel(pod.Name, pod.Namespace, model, metrics.TimePerOutputTokenSeconds)
+		require.NoError(t, err)
+		_, err = store.GetMetricRecordByPodModel(pod.Name, pod.Namespace, model, metrics.InterTokenLatencySeconds)
+		require.Error(t, err, "sglang ModelClaim must not store duplicate inter_token_latency_seconds")
+		require.NotNil(t, findMetricsTestSample(t, pod, model, metrics.TimePerOutputTokenSeconds))
+		require.Nil(t, findMetricsTestSample(t, pod, model, metrics.InterTokenLatencySeconds))
+
+		// Second scrape after 1m of history computes 1m mean only for TimePerOutputTokenSeconds.
+		purgeRateHistoryNow(meta)
+		seedMean1m(meta, model, metrics.TimePerOutputTokenSeconds, 100, 100, time.Minute)
+		seedMean1m(meta, model, metrics.InterTokenLatencySeconds, 100, 100, time.Minute)
+		store.podMetricsJobs = make(chan podMetricsJob, 8)
+		store.updatePodMetrics()
+		close(store.podMetricsJobs)
+		store.worker(store.podMetricsJobs)
+
+		tpotMean, err := store.GetMetricValueByPodModel(pod.Name, pod.Namespace, model, RecentMeanMetricName(metrics.TimePerOutputTokenSeconds))
+		require.NoError(t, err)
+		require.InDelta(t, 2.0, tpotMean.GetSimpleValue(), 1e-9)
+
+		_, err = store.GetMetricRecordByPodModel(pod.Name, pod.Namespace, model, metrics.InterTokenLatencySeconds)
+		require.Error(t, err, "sglang ModelClaim must not store duplicate inter_token_latency_seconds")
+		_, err = store.GetMetricValueByPodModel(pod.Name, pod.Namespace, model, RecentMeanMetricName(metrics.InterTokenLatencySeconds))
+		require.Error(t, err, "sglang ModelClaim must not store duplicate 1m mean for inter_token_latency_seconds")
+		require.Nil(t, findMetricsTestSample(t, pod, model, metrics.InterTokenLatencySeconds))
+	})
+}

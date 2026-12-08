@@ -137,6 +137,7 @@ func (target *modelClaimMetricsTarget) clearMetrics() {
 	for name := range recentMeanHistograms {
 		delete(rateCalculator.history, prefix+RecentMeanMetricName(name))
 	}
+	delete(rateCalculator.history, prefix+PrefixCacheHitRatio1m)
 	delete(rateCalculator.history, prefix+metrics.PromptTokenTotal)
 	delete(rateCalculator.history, prefix+metrics.GenerationTokenTotal)
 	rateCalculator.mu.Unlock()
@@ -254,6 +255,7 @@ func (c *Store) scrapeModelClaimMetrics(queuedPod *Pod, target *modelClaimMetric
 		}
 		target.records.Store(key, MetricRecord{Value: value, Timestamp: fetchedAt})
 	}
+	c.updateRecentPrefixCacheHitRatio(pod, result.ModelMetrics, fetchedAt, false)
 	for _, err := range result.Errors {
 		klog.V(4).InfoS("ModelClaim metric parsing error", "pod", klog.KObj(pod.Pod),
 			"model", target.binding.Model, "error", err)
