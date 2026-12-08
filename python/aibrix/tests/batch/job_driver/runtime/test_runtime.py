@@ -808,7 +808,7 @@ class _RuntimeRefProgressManager:
     """Keeps the last persisted job so delete_started writes are visible."""
 
     def __init__(self) -> None:
-        self.current_job: object | None = None
+        self.current_job: SimpleNamespace | None = None
 
     async def get_job(self, job_id: str):
         del job_id
