@@ -162,6 +162,12 @@ func TestPromptText_FieldRules(t *testing.T) {
 	for _, extra := range []string{`"user":"alice"`, `"extra":"` + long + `"`, `"extra":["` + long + `"]`, `"extra":{"k":"` + long + `"}`} {
 		assert.Equal(t, `"prompt":"x`, buildPrompt(`{"model":"m",`+extra+`,"prompt":"x"}`).Key, extra)
 	}
+	// Media fields hold prompt media as an array or a string; an object there is an option.
+	for _, media := range []string{`"audio":["data:audio/wav;base64,AAAA"]`, `"images":"https://x/a.png"`, `"videos":["https://x/a.mp4"]`} {
+		assert.Contains(t, buildPrompt(`{"model":"m",`+media+`,"prompt":"x"}`).Key, media, media)
+	}
+	assert.Equal(t, `"prompt":"x`, buildPrompt(`{"model":"m","audio":{"voice":"alloy"},"prompt":"x"}`).Key)
+
 	// A prompt in an unlisted field gives no prompt text.
 	assert.Equal(t, PromptText{}, buildPrompt(`{"model":"m","text":"`+long+`"}`))
 
@@ -209,6 +215,9 @@ func TestPromptText_UnlistedFieldDoesNotBreakTheTurnPrefix(t *testing.T) {
 		"guided_json":       `"guided_json":"{\"type\":\"object\",\"description\":\"` + grammar + `\"}"`,
 		"chat_template":     `"chat_template":"` + grammar + `"`,
 		"unknown string":    `"x_vendor_option":"` + grammar + `"`,
+		// OpenAI chat's "audio" object sets the reply voice; it is not prompt media.
+		"chat audio options": `"audio":{"voice":"alloy","format":"wav"}`,
+		"chat image options": `"images":{"size":"1024x1024"}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			later := buildPrompt(`{"model":"m",` + extra + `,"messages":[{"role":"user","content":"A"},{"role":"assistant","content":"B"}]}`)

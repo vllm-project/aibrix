@@ -88,6 +88,11 @@ type PromptTextConfig struct {
 	// and its legacy form "functions". A non-empty array in one of them is kept while
 	// AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS is on; they are dropped together while it is off.
 	ToolFields []string
+	// MediaFields carry prompt media beside the conversation, such as the images, audio clips
+	// and videos of a decisions request. They are kept only as an array or a string: an object
+	// under the same name is an option, such as OpenAI chat's "audio" reply-voice settings, and
+	// a client may add it on a later turn.
+	MediaFields []string
 	// TrailingFields are placed after every other kept field, in this order: the fields that
 	// grow with every turn ("messages", "input", "prompt"), and the parts an engine renders
 	// after them ("questions" after a decisions input, "items" after a score query). The last
@@ -106,9 +111,10 @@ func DefaultPromptTextConfig() PromptTextConfig {
 	return PromptTextConfig{
 		PromptFields: []string{
 			"messages", "input", "prompt", "contents", "system", "instructions",
-			"query", "documents", "questions", "state", "items", "images", "audio", "videos",
+			"query", "documents", "questions", "state", "items",
 		},
 		ToolFields:        []string{"tools", "functions"},
+		MediaFields:       []string{"images", "audio", "videos"},
 		TrailingFields:    []string{"messages", "input", "prompt", "contents", "state", "query", "documents", "questions", "items"},
 		IgnoredFields:     []string{"stop", "stop_sequences", "include", "modalities"},
 		IgnoredNestedKeys: []string{"cache_control"},
@@ -147,6 +153,7 @@ func fieldListFromEnv(name string) []string {
 type PromptTextBuilder struct {
 	prompt      map[string]struct{}
 	tools       map[string]struct{}
+	media       map[string]struct{}
 	ignored     map[string]struct{}
 	ignoredKeys map[string]struct{}
 	trailing    map[string]int // field -> 1-based position in TrailingFields
@@ -157,6 +164,7 @@ func NewPromptTextBuilder(cfg PromptTextConfig) *PromptTextBuilder {
 	b := &PromptTextBuilder{
 		prompt:      make(map[string]struct{}, len(cfg.PromptFields)+len(cfg.TrailingFields)),
 		tools:       make(map[string]struct{}, len(cfg.ToolFields)),
+		media:       make(map[string]struct{}, len(cfg.MediaFields)),
 		ignored:     make(map[string]struct{}, len(cfg.IgnoredFields)),
 		ignoredKeys: make(map[string]struct{}, len(cfg.IgnoredNestedKeys)),
 		trailing:    make(map[string]int, len(cfg.TrailingFields)),
@@ -166,6 +174,9 @@ func NewPromptTextBuilder(cfg PromptTextConfig) *PromptTextBuilder {
 	}
 	for _, field := range cfg.ToolFields {
 		b.tools[field] = struct{}{}
+	}
+	for _, field := range cfg.MediaFields {
+		b.media[field] = struct{}{}
 	}
 	for _, field := range cfg.IgnoredFields {
 		b.ignored[field] = struct{}{}
@@ -201,7 +212,9 @@ func BuildPromptText(requestID string, body []byte) PromptText {
 // Fields (top level only):
 //   - A field is dropped when it is null, an empty array or string, or in IgnoredFields.
 //   - A field in PromptFields is kept whatever its type. A field in ToolFields ("tools" and
-//     "functions") is kept when it is an array and AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS is on.
+//     "functions") is kept when it is an array and AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS is on. A
+//     field in MediaFields ("images", "audio", "videos") is kept when it is an array or a
+//     string; an object there, such as OpenAI chat's "audio" voice settings, is an option.
 //   - Every other field is dropped, whatever its type or size: sampling parameters,
 //     identifiers and engine options ("temperature", "model", "user", "stop_token_ids",
 //     "guided_grammar", "chat_template", ...). A parameter that appears on a later turn cannot
@@ -293,6 +306,13 @@ func (b *PromptTextBuilder) keep(key string, value span, includeTools bool) (pro
 	if _, tool := b.tools[key]; tool {
 		// Tool definitions are an array; any other value is not a tool list.
 		if !includeTools || value.kind != kindArray {
+			return promptField{}, false
+		}
+		listed = true
+	}
+	if _, media := b.media[key]; media {
+		// Prompt media is a list or a single URI; an object under the same name is an option.
+		if value.kind != kindArray && value.kind != kindString {
 			return promptField{}, false
 		}
 		listed = true

@@ -118,8 +118,8 @@ Set these variables on the gateway plugin deployment. The defaults are the built
      - ``true``
      - Include the request's ``tools``, and the legacy ``functions``, in the hashed text, so requests with the same messages but different tools do not look like a full match.
    * - ``AIBRIX_PREFIX_CACHE_ROUTING_PROMPT_FIELDS``
-     - ``messages,input,prompt,contents,system,instructions,query,documents,questions,state,items,images,audio,videos``
-     - Comma-separated top-level fields kept in the prompt text whatever their size. Every other field is dropped, whatever its type or size, so a parameter that only later turns carry, such as ``stop_token_ids`` or ``guided_grammar``, cannot break the prefix between turns.
+     - ``messages,input,prompt,contents,system,instructions,query,documents,questions,state,items``
+     - Comma-separated top-level fields kept in the prompt text whatever their size. Every other field is dropped, whatever its type or size, so a parameter that only later turns carry, such as ``stop_token_ids`` or ``guided_grammar``, cannot break the prefix between turns. ``images``, ``audio`` and ``videos`` are kept as prompt media when they hold an array or a string; an object there, such as OpenAI chat's ``audio`` voice settings, is dropped.
    * - ``AIBRIX_PREFIX_CACHE_ROUTING_TRAILING_FIELDS``
      - ``messages,input,prompt,contents,state,query,documents,questions,items``
      - Comma-separated top-level fields placed last in the prompt text, in this order: the conversation fields that grow with every turn, then the parts an engine renders after them.
