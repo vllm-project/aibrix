@@ -204,7 +204,8 @@ type eventFields func(name string, pos int) (any, bool)
 
 func arrayFields(arr []interface{}) eventFields {
 	return func(_ string, pos int) (any, bool) {
-		if pos < len(arr) {
+		// A negative position marks a field only map-encoded events carry.
+		if pos >= 0 && pos < len(arr) {
 			return arr[pos], true
 		}
 		return nil, false
@@ -324,6 +325,8 @@ func parseBlockStored(fields eventFields) (KVEvent, error) {
 		}},
 		{"locality", 12, func(v any) (err error) { ev.Locality, err = toStringPtr(v); return }},
 		{"ownership", 13, func(v any) (err error) { ev.Ownership, err = toStringPtr(v); return }},
+		// SGLang only, map-encoded.
+		{"cache_salt", -1, func(v any) (err error) { ev.CacheSalt, err = toStringPtr(v); return }},
 	})
 	if err != nil {
 		return nil, err

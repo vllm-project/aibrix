@@ -185,6 +185,7 @@ func (a *syncIndexerAdapter) ProcessBlockStored(ctx context.Context, event kveve
 		Tokens:          event.Tokens,
 		Medium:          event.Medium,
 		LoraName:        event.LoraName,
+		CacheSalt:       event.CacheSalt,
 		GroupIdx:        event.GroupIdx,
 	}
 

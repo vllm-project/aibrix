@@ -121,6 +121,25 @@ func LoraIDFromName(name string) int64 {
 	return int64(xxhash.Sum64String(name) >> 1)
 }
 
+// CacheSaltedLoraID returns the LoraID that indexes blocks an engine cached
+// under a cache_salt. SGLang keys its radix tree by the request's cache_salt and
+// names it in each BlockStored event, so a prefix stored under one salt is not
+// reusable by requests with another salt or none. Folding the salt into the
+// LoraID gives each (adapter, salt) pair its own context, on the event side and
+// on the routing side alike. An empty salt keeps loraID unchanged.
+func CacheSaltedLoraID(loraID int64, salt string) int64 {
+	if salt == "" {
+		return loraID
+	}
+	var id [8]byte
+	binary.LittleEndian.PutUint64(id[:], uint64(loraID))
+	digest := xxhash.New()
+	_, _ = digest.Write(id[:])
+	_, _ = digest.WriteString("\x00cache_salt\x00")
+	_, _ = digest.WriteString(salt)
+	return int64(digest.Sum64() >> 1)
+}
+
 // PodInfo stores pod access information
 type PodInfo struct {
 	LastAccessTime atomic.Int64 // Unix timestamp (lock-free update)
@@ -360,6 +379,7 @@ func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 	if event.LoraName != "" {
 		ctx.LoraID = LoraIDFromName(event.LoraName)
 	}
+	ctx.LoraID = CacheSaltedLoraID(ctx.LoraID, event.CacheSalt)
 
 	// Get or create context data
 	contextData := s.getOrCreateContextData(ctx)

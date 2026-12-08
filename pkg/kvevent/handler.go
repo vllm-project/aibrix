@@ -117,6 +117,10 @@ func (h *eventHandler) handleBlockStored(ctx context.Context, event *kvcache.Blo
 	if event.LoraName != nil {
 		loraName = *event.LoraName
 	}
+	var cacheSalt string
+	if event.CacheSalt != nil {
+		cacheSalt = *event.CacheSalt
+	}
 	syncEvent := BlockStoredEvent{
 		BlockHashes:     event.BlockHashes,
 		ModelName:       h.modelName,
@@ -126,6 +130,7 @@ func (h *eventHandler) handleBlockStored(ctx context.Context, event *kvcache.Blo
 		Tokens:          event.TokenIDs,
 		Medium:          medium,
 		LoraName:        loraName,
+		CacheSalt:       cacheSalt,
 		GroupIdx:        groupIdx,
 	}
 

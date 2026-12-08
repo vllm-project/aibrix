@@ -92,6 +92,9 @@ type BlockStoredEvent struct {
 	// LoraName is the canonical adapter id ("" = base model). When set, the
 	// blocks are indexed under the adapter, not LoraID.
 	LoraName string
+	// CacheSalt is the cache namespace the engine stored the blocks under (""
+	// = none); the blocks are indexed under it.
+	CacheSalt string
 	// GroupIdx is the KV-cache group for hybrid-attention models (-1 when
 	// unspecified). The index tracks each group separately.
 	GroupIdx int64

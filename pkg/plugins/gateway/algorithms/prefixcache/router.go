@@ -29,6 +29,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bytedance/sonic"
 	"github.com/prometheus/client_golang/prometheus"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
@@ -635,6 +636,52 @@ func (k *kvSyncPrefixCacheRouter) indexContext(model string) (string, int64) {
 	return model, -1
 }
 
+// requestIndexContext is indexContext for one request: it also scopes the
+// context by the request's cache_salt when the model's pods run SGLang, which
+// keys its radix tree by the salt and names it in each BlockStored event (see
+// syncindexer.CacheSaltedLoraID). vLLM carries the salt only inside its
+// extra_keys, which the index does not read yet, so its requests keep the
+// unsalted context rather than never matching.
+func (k *kvSyncPrefixCacheRouter) requestIndexContext(ctx *types.RoutingContext, model string, readyPodList types.PodList) (string, int64) {
+	indexModel, loraID := k.indexContext(model)
+	if salt := requestCacheSalt(ctx.ReqBody); salt != "" && runsOnSGLang(readyPodList.All()) {
+		loraID = syncindexer.CacheSaltedLoraID(loraID, salt)
+	}
+	return indexModel, loraID
+}
+
+// requestCacheSalt returns the top-level "cache_salt" string of a request body,
+// or "" when it has none.
+func requestCacheSalt(body []byte) string {
+	if len(body) == 0 || !bytes.Contains(body, []byte(`"cache_salt"`)) {
+		return ""
+	}
+	node, err := sonic.Get(body, "cache_salt")
+	if err != nil {
+		return ""
+	}
+	salt, err := node.StrictString()
+	if err != nil {
+		return ""
+	}
+	return salt
+}
+
+// runsOnSGLang reports whether most of the pods that run a known engine run
+// SGLang, the same rule the tokenizer pool uses to pick the tokenize API.
+func runsOnSGLang(pods []*v1.Pod) bool {
+	var sglang, vllm int
+	for _, pod := range pods {
+		switch podEngine(pod) {
+		case sglangEngine:
+			sglang++
+		case vllmEngine:
+			vllm++
+		}
+	}
+	return sglang > vllm
+}
+
 func (k *kvSyncPrefixCacheRouter) PostRouteUpdate(ctx *types.RoutingContext, readyPodList types.PodList, targetPod *v1.Pod) error {
 	pods := readyPodList.All()
 	modelName := ctx.Model
@@ -650,7 +697,7 @@ func (k *kvSyncPrefixCacheRouter) PostRouteUpdate(ctx *types.RoutingContext, rea
 	if k.syncIndexer == nil {
 		return fmt.Errorf("sync indexer not available for KV sync routing")
 	}
-	indexModel, loraID := k.indexContext(modelName)
+	indexModel, loraID := k.requestIndexContext(ctx, modelName, readyPodList)
 	_, prefixHashes := k.matchPrefixList(ctx, readyPodList, tokens, indexModel, loraID, false)
 	if len(prefixHashes) == 0 {
 		return nil
@@ -795,7 +842,7 @@ func (k *kvSyncPrefixCacheRouter) matchForCandidates(ctx *types.RoutingContext, 
 		modelName, _ = constants.ModelNameFromMetadata(pods[0].Labels, pods[0].Annotations)
 	}
 
-	indexModel, loraID := k.indexContext(modelName)
+	indexModel, loraID := k.requestIndexContext(ctx, modelName, readyPodList)
 
 	tokens, err := k.tokenize(ctx, readyPodList)
 	if err != nil {
@@ -819,7 +866,7 @@ func (k *kvSyncPrefixCacheRouter) scoreAll(ctx *types.RoutingContext, readyPodLi
 		modelName, _ = constants.ModelNameFromMetadata(pods[0].Labels, pods[0].Annotations)
 	}
 
-	indexModel, loraID := k.indexContext(modelName)
+	indexModel, loraID := k.requestIndexContext(ctx, modelName, readyPodList)
 
 	tokens, err := k.tokenize(ctx, readyPodList)
 	if err != nil {
@@ -1134,7 +1181,7 @@ func (k *kvSyncPrefixCacheRouter) Route(ctx *types.RoutingContext, readyPodList 
 		}
 	}()
 
-	indexModel, loraID := k.indexContext(modelName)
+	indexModel, loraID := k.requestIndexContext(ctx, modelName, readyPodList)
 
 	tokens, err := k.tokenize(ctx, readyPodList)
 	if err != nil {

@@ -107,6 +107,9 @@ type BlockStoredEvent struct {
 	LoraID   *int64  // deprecated upstream in favor of LoraName
 	Medium   *string // storage tier, e.g. "GPU"/"CPU"/"STORAGE" (nil = unspecified)
 	LoraName *string // canonical adapter id
+	// CacheSalt is the cache namespace SGLang stored the blocks under (nil =
+	// none). Only map-encoded events carry it.
+	CacheSalt *string
 	// ExtraKeys carries one entry per block in BlockHashes (may be nil per
 	// block). It is used for block-hash reconstruction on the KV-event
 	// consumer side; retained here instead of being dropped at decode time.
