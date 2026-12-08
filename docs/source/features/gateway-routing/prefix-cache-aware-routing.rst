@@ -119,13 +119,13 @@ Set these variables on the gateway plugin deployment. The defaults are the built
      - Include the request's ``tools``, and the legacy ``functions``, in the hashed text, so requests with the same messages but different tools do not look like a full match. On SGLang pods (``model.aibrix.ai/engine: sglang``), ``tool_choice`` is applied the way SGLang renders it: ``"none"`` leaves the tools out and a named function keeps only that tool. vLLM renders every tool, so its requests keep them all.
    * - ``AIBRIX_PREFIX_CACHE_ROUTING_PROMPT_FIELDS``
      - ``messages,input,prompt,contents,system,instructions,instruct,query,documents,questions,state,items``
-     - Comma-separated top-level fields kept in the prompt text whatever their size. Every other field is dropped, whatever its type or size, so a parameter that only later turns carry, such as ``stop_token_ids`` or ``guided_grammar``, cannot break the prefix between turns. ``images``, ``audio`` and ``videos`` are kept as prompt media when they hold an array or a string; an object there, such as OpenAI chat's ``audio`` voice settings, is dropped.
+     - Comma-separated top-level fields kept in the prompt text whatever their size. Setting this variable replaces the default list. Fields in ``AIBRIX_PREFIX_CACHE_ROUTING_TRAILING_FIELDS`` are kept as well, and that list defaults to the conversation (``messages``, ``input``, ``prompt`` and the rest), so a custom prompt list still keeps those and drops ``system``, ``instructions`` and ``instruct`` unless they are named. Every other field is dropped, whatever its type or size, so a parameter that only later turns carry, such as ``stop_token_ids`` or ``guided_grammar``, cannot break the prefix between turns. ``images``, ``audio`` and ``videos`` are kept as prompt media when they hold an array or a string; an object there, such as OpenAI chat's ``audio`` voice settings, is dropped.
    * - ``AIBRIX_PREFIX_CACHE_ROUTING_TRAILING_FIELDS``
      - ``query,documents,messages,input,prompt,contents,state,questions,items``
      - Comma-separated top-level fields placed last in the prompt text, in this order: the parts an engine renders ahead of the conversation, such as chat ``documents``, then the conversation fields that grow with every turn, then the parts an engine renders after them.
    * - ``AIBRIX_PREFIX_CACHE_ROUTING_IGNORED_FIELDS``
-     - ``stop,stop_sequences,include,modalities``
-     - Comma-separated top-level fields always left out of the prompt text, such as sampling parameters. For this and the other two field lists, an unset or empty value keeps the default: a list can be replaced, not cleared.
+     - ``(empty)``
+     - Comma-separated top-level fields left out even when a prompt, trailing or media list would keep them. Unlisted fields are already dropped, so the default is empty. For this and the other two field lists, an unset or empty value keeps the default: a list can be replaced, not cleared.
    * - ``AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER``
      - ``false``
      - Tokenize with the engines' own tokenizer service instead of a local tokenizer.
@@ -159,8 +159,9 @@ The strategy exports these Prometheus metrics:
 * ``aibrix_prefix_cache_routing_latency_seconds``
 * ``aibrix_prefix_cache_routing_errors_total``
 * ``aibrix_prefix_cache_indexer_status``
+* ``aibrix_prefix_cache_routing_text_fallback_total``, by reason ``empty_routing_text``: a prefix-cache route whose JSON body gave no prompt text. Multipart uploads are not counted.
 
-The decision, selection, latency and error series are recorded by the standalone selection described above. While the default auto-blend is active, only ``aibrix_prefix_cache_indexer_status`` is updated.
+The decision, selection, latency and error series are recorded by the standalone selection described above. While the default auto-blend is active, those series stay unchanged. ``aibrix_prefix_cache_indexer_status`` and ``aibrix_prefix_cache_routing_text_fallback_total`` are still updated, because scoring tokenizes the prompt.
 
 Related pages
 -------------

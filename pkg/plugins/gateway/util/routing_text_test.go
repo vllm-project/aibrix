@@ -50,7 +50,7 @@ func TestPromptText_ParametersDoNotChangeTheKey(t *testing.T) {
 		"ignored arrays": `{"model":"m","stop":["\n"],"messages":[{"role":"user","content":"hello"}]}`,
 		"key order":      `{"messages":[{"content":"hello","role":"user"}],"model":"m"}`,
 		"whitespace":     "{ \"model\" : \"m\" ,\n \"messages\" : [ { \"role\" : \"user\" , \"content\" : \"hello\" } ] }",
-		"escapes":        `{"model":"m","messages":[{"role":"user","content":"hello"}]}`,
+		"escapes":        `{"model":"m","messages":[{"role":"user","content":"\u0068\u0065\u006c\u006c\u006f"}]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.Equal(t, base.Key, buildPrompt(body).Key)
@@ -97,7 +97,7 @@ func TestPromptText_EquivalentFormsShareAKey(t *testing.T) {
 	for name, body := range map[string]string{
 		"one text part":       `{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hello world"}]}]}`,
 		"text part keys":      `{"model":"m","messages":[{"role":"user","content":[{"text":"hello world","type":"text"}]}]}`,
-		"text part siblings":  `{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hello world","cache_control":{"type":"ephemeral"}}]}]}`,
+		"text part siblings":  `{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hello world","cache_control":{"type":"ephemeral"},"annotations":[{"type":"file_citation"}],"logprobs":null}]}]}`,
 		"responses part type": `{"model":"m","messages":[{"role":"user","content":[{"type":"input_text","text":"hello world"}]}]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -109,6 +109,19 @@ func TestPromptText_EquivalentFormsShareAKey(t *testing.T) {
 	joined := buildPrompt(`{"model":"m","messages":[{"role":"user","content":"A\nB"}]}`)
 	parts := buildPrompt(`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"A"},{"type":"text","text":"B"}]}]}`)
 	assert.Equal(t, joined.Key, parts.Key)
+
+	// An empty text part renders like an empty content string, which is dropped.
+	empty := buildPrompt(`{"model":"m","messages":[{"role":"user","content":""}]}`)
+	emptyPart := buildPrompt(`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":""}]}]}`)
+	assert.Equal(t, empty.Key, emptyPart.Key)
+
+	// A document that carries an id or a title is not a text part: the sibling stays in the key.
+	billing := buildPrompt(`{"model":"m","documents":[{"id":"d1","type":"text","title":"Billing","text":"See policy"}]}`)
+	security := buildPrompt(`{"model":"m","documents":[{"id":"d2","type":"text","title":"Security","text":"See policy"}]}`)
+	assert.NotEqual(t, billing.Key, security.Key)
+	assert.Contains(t, billing.Key, `"id":"d1"`)
+	assert.Contains(t, billing.Key, `"title":"Billing"`)
+	assert.Contains(t, security.Key, `"title":"Security"`)
 }
 
 func TestPromptText_DifferentPromptsDiffer(t *testing.T) {
@@ -290,6 +303,17 @@ func TestPromptText_HistoryRebuildKeepsTheKey(t *testing.T) {
 		assert.NotEqual(t, buildPrompt(item(`{}`)).Key, buildPrompt(item(args)).Key, args)
 		assert.Contains(t, buildPrompt(item(args)).Key, `"arguments":{`, args)
 	}
+	// An array of text-shaped objects inside arguments keeps every sibling. Collapsing it would
+	// make bold and italic, and a bare string, the same key.
+	blocks := func(style string) string {
+		return `{\"blocks\":[{\"type\":\"text\",\"text\":\"hi\",\"style\":\"` + style + `\"}]}`
+	}
+	bold := buildPrompt(item(blocks("bold"))).Key
+	italic := buildPrompt(item(blocks("italic"))).Key
+	assert.NotEqual(t, bold, italic)
+	assert.Contains(t, bold, `"style":"bold"`)
+	assert.Contains(t, italic, `"style":"italic"`)
+	assert.NotEqual(t, bold, buildPrompt(item(`{\"blocks\":\"hi\"}`)).Key)
 	for _, args := range []string{`not json`, `{\"a\":`, `42`, `\"text\"`} {
 		assert.Contains(t, buildPrompt(item(args)).Key, `"arguments":"`, args)
 	}
@@ -345,6 +369,9 @@ func TestPromptText_ToolChoiceFiltersToolsForSGLang(t *testing.T) {
 
 	noTools := sglang(body("", ""))
 	assert.Equal(t, noTools, sglang(body(toolF+","+toolG, `"none"`)), "none renders no tools")
+	assert.Equal(t, noTools, sglang(body(toolF+","+toolG, `{"type":"none"}`)), "Anthropic type none renders no tools")
+	assert.Equal(t, sglang(body(toolG, "")), sglang(body(toolF+","+toolG, `{"type":"tool","name":"g"}`)),
+		"Anthropic named tool renders only that tool")
 	assert.Equal(t, sglang(body(toolG, "")), sglang(body(toolF+","+toolG, `{"type":"function","function":{"name":"g"}}`)),
 		"a named tool renders only that tool")
 	assert.Equal(t, noTools, sglang(body(toolF, `{"type":"function","function":{"name":"missing"}}`)),
@@ -400,7 +427,14 @@ func TestIsBlob(t *testing.T) {
 	b64 := base64.StdEncoding.EncodeToString(raw)
 	assert.True(t, isBlob(b64))
 	assert.True(t, isBlob("data:image/png;base64,"+b64[:300]))
+	assert.True(t, isBlob("data:;base64,"+b64[:300]))
+	assert.True(t, isBlob(mimeWrap(b64)), "RFC 2045 line wrapping is still a blob")
 	assert.False(t, isBlob(strings.Repeat("a", 4096)), "one kind of character is not encoded binary")
+	sse := "data:{\"id\":\"cmpl-1\",\"choices\":[{\"text\":\"hi\"}]}\n" + strings.Repeat("token ", 40)
+	assert.GreaterOrEqual(t, len(sse), dataURIMinBytes)
+	assert.False(t, isBlob(sse), "an SSE line that starts with data: is text")
+	assert.False(t, isBlob("data:,"+strings.Repeat("hello world ", 30)), "a data: payload of prose is text")
+	assert.False(t, isBlob(strings.Repeat("Ab1\n", 400)), "short newline-delimited ids are text")
 	assert.False(t, isBlob(strings.Repeat("ACGT", 1024)), "a DNA sequence is text")
 	assert.False(t, isBlob(strings.Repeat("0123456789abcdef", 256)), "a hex dump is text")
 	assert.False(t, isBlob(strings.Repeat("hello world ", 200)))
@@ -412,6 +446,41 @@ func TestIsBlob(t *testing.T) {
 	assert.True(t, isBlob(long[:base64BlobScanBytes]+" then prose"), "a base64 head decides")
 	assert.False(t, isBlob(long[:base64BlobScanBytes-1]+" then prose"))
 	assert.False(t, isBlob(strings.Repeat("0123456789abcdef", 1<<16)), "a long hex dump is text")
+}
+
+// mimeWrap inserts a newline every 76 characters, as Python's base64.encodebytes does, and
+// ends with a newline so the final line may be shorter than a MIME line.
+func mimeWrap(s string) string {
+	var b strings.Builder
+	for len(s) > 76 {
+		b.WriteString(s[:76])
+		b.WriteByte('\n')
+		s = s[76:]
+	}
+	b.WriteString(s)
+	b.WriteByte('\n')
+	return b.String()
+}
+
+func TestPromptText_IgnoredFieldDropsAListedField(t *testing.T) {
+	cfg := DefaultPromptTextConfig()
+	cfg.IgnoredFields = []string{"prompt"}
+	got := NewPromptTextBuilder(cfg).Build("test", []byte(`{"prompt":"hello","messages":[{"role":"user","content":"A"}]}`))
+	assert.NotContains(t, got.Key, `"prompt"`)
+	assert.Contains(t, got.Key, `"content":"A"`)
+}
+
+func TestPromptText_DeepPayloadIsCopiedPastTheScanBudget(t *testing.T) {
+	// A value wrapped many times is copied as sent once the scan budget is spent, so the
+	// unsorted leaf survives. Canonicalizing every level would sort "a" ahead of "b".
+	pad := strings.TrimSuffix(strings.Repeat("1,", 80000), ",")
+	cur := `{"b":[` + pad + `],"a":2}`
+	for range 30 {
+		cur = `{"a":` + cur + `}`
+	}
+	got := buildPrompt(`{"model":"m","prompt":` + cur + `}`)
+	assert.Contains(t, got.Key, `"b":[1,`)
+	assert.NotContains(t, got.Key, `"a":2,"b":`)
 }
 
 // FuzzPromptText checks that any body is read without a panic, and that a turn appended to a

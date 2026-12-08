@@ -648,8 +648,6 @@ func (s *Server) applyPriorityTier(routingCtx *types.RoutingContext) {
 	util.ApplyPriorityTier(routingCtx, routingCtx.ReqHeaders[HeaderPriorityTier])
 }
 
-// logRequestPrompt logs the size of a request's prompt text, and the text itself, capped,
-// only at V(6): it is customer content.
 // setPromptText sets the request's prompt text: the plain text for prompt-size estimates and
 // logs, and the key for prefix matching. The prompt is read from the body by shape, the same way
 // for every path. It depends on the engine only where the engine renders a different prompt from
@@ -665,6 +663,8 @@ func setPromptText(routingCtx *types.RoutingContext, requestID string, body []by
 	logRequestPrompt(requestID, prompt.Plain)
 }
 
+// logRequestPrompt logs the size of a request's prompt text, and the text itself, capped,
+// only at V(6): it is customer content.
 func logRequestPrompt(requestID, plain string) {
 	klog.V(4).InfoS("request prompt text", "requestID", requestID, "messageBytes", len(plain))
 	if v := klog.V(6); v.Enabled() {

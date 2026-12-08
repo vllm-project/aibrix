@@ -45,6 +45,19 @@ func init() {
 const (
 	// promptTextMaxDepth bounds the recursion on hostile nesting; deeper values are copied as sent.
 	promptTextMaxDepth = 64
+	// promptTextScanBudgetPerByte bounds how many times the writer re-walks the body. Each
+	// container scans its contents again, so a value wrapped many times would otherwise take
+	// time proportional to its size times its depth. Past the budget a large container is
+	// copied as sent.
+	promptTextScanBudgetPerByte = 8
+	// promptTextScanBudgetMin is the smallest budget, so a short body is still canonicalized.
+	promptTextScanBudgetMin = 1 << 20
+	// promptTextRawCopyMinBytes is the smallest container the budget may copy as sent. Smaller
+	// ones are always canonicalized.
+	promptTextRawCopyMinBytes = 4096
+	// mimeLineMin is the shortest non-final line accepted as wrapped base64. Standard MIME
+	// lines are 76 characters; shorter newline-delimited text is not a blob.
+	mimeLineMin = 64
 
 	// A data URI is a blob from this size on. Short ones are ordinary text that happens to
 	// start with "data:".
@@ -100,14 +113,16 @@ type PromptTextConfig struct {
 	// decisions input, "items" after a score query). The last kept field of all is left open in
 	// the key (see Build).
 	TrailingFields []string
-	// IgnoredFields are top-level fields always dropped, even when listed or long: parameters
-	// such as "stop".
+	// IgnoredFields are top-level fields dropped even when a prompt, trailing or media list
+	// would keep them. The default is empty: a field that is not in those lists is already
+	// dropped.
 	IgnoredFields []string
-	// IgnoredNestedKeys are object keys dropped at every depth: markers that clients move from
-	// block to block between turns without changing the prompt, such as "cache_control", and
-	// the reasoning of earlier assistant turns ("reasoning", as vLLM returns it, and the older
-	// "reasoning_content"), which clients often send for the latest turn only and which most
-	// chat templates leave out of the history anyway.
+	// IgnoredNestedKeys are object keys dropped at every depth. They are markers that do not
+	// change the rendered prompt: "cache_control", which clients move from block to block
+	// between turns; the reasoning of earlier assistant turns ("reasoning", as vLLM returns
+	// it, and the older "reasoning_content"); and text-part metadata ("annotations",
+	// "logprobs"). A text part collapses to its text only when every other member is one of
+	// these or empty, so a document "id" or "title" stays in the key.
 	IgnoredNestedKeys []string
 	// JSONStringKeys are object keys whose string value is itself JSON, such as tool-call
 	// "arguments". When the string parses as a JSON object or array it is written as that value,
@@ -128,8 +143,7 @@ func DefaultPromptTextConfig() PromptTextConfig {
 		ToolFields:        []string{"tools", "functions"},
 		MediaFields:       []string{"images", "audio", "videos"},
 		TrailingFields:    []string{"query", "documents", "messages", "input", "prompt", "contents", "state", "questions", "items"},
-		IgnoredFields:     []string{"stop", "stop_sequences", "include", "modalities"},
-		IgnoredNestedKeys: []string{"cache_control", "reasoning", "reasoning_content"},
+		IgnoredNestedKeys: []string{"cache_control", "reasoning", "reasoning_content", "annotations", "logprobs"},
 		JSONStringKeys:    []string{"arguments"},
 	}
 }
@@ -258,7 +272,9 @@ func BuildPromptTextForEngine(requestID string, body []byte, engine string) Prom
 //     "guided_grammar", "chat_template", ...). A parameter that appears on a later turn cannot
 //     sort ahead of the conversation and break the prefix. A request whose prompt is in an
 //     unlisted field gives no prompt text, which aibrix_prefix_cache_routing_text_fallback_total
-//     counts; add the field to AIBRIX_PREFIX_CACHE_ROUTING_PROMPT_FIELDS.
+//     counts. AIBRIX_PREFIX_CACHE_ROUTING_PROMPT_FIELDS replaces the default list; it does not
+//     add to it. Trailing fields are kept anyway, so the default conversation fields stay while
+//     system, instructions and instruct are dropped unless the new list names them.
 //
 // Order: kept fields sort by name, except TrailingFields, which go last in their listed order,
 // so a new turn adds to the end and the parts an engine renders first come first.
@@ -273,9 +289,11 @@ func BuildPromptTextForEngine(requestID string, body []byte, engine string) Prom
 // value, with every member kept.
 // Two rules recognise equivalent forms by shape:
 //   - A text part, an object whose "type" is text, input_text or output_text and whose "text"
-//     is a string, becomes that string alone, so sibling keys do not count. An array whose
-//     elements are all text parts becomes one string joined with "\n". `"content":"A"` and
-//     `[{"type":"text","text":"A"}]` render the same in chat, messages and Responses requests.
+//     is a string, becomes that string alone when every other member is empty or in
+//     IgnoredNestedKeys. Any other non-empty sibling, such as a document "id" or "title",
+//     keeps the object. An array whose elements are all text parts becomes one string joined
+//     with "\n". `"content":"A"` and `[{"type":"text","text":"A"}]` render the same in chat,
+//     messages and Responses requests. An empty text part renders like "content":"".
 //   - A blob, a data: URI or a long string of base64 characters, becomes a short hash, so an
 //     image or audio clip is a stable, compact key. Ordinary text is never hashed.
 //
@@ -328,10 +346,15 @@ func (b *PromptTextBuilder) BuildWith(requestID string, body []byte, opts Prompt
 	// The key and the plain text are usually about as long as the body, but a blob shrinks to
 	// a hash, so a large body starts from a bounded buffer that grows as needed.
 	initial := min(len(body), 64<<10)
+	budget := promptTextScanBudgetPerByte * len(body)
+	if budget < promptTextScanBudgetMin {
+		budget = promptTextScanBudgetMin
+	}
 	w := promptWriter{
-		b:     b,
-		key:   make([]byte, 0, initial),
-		plain: make([]byte, 0, initial),
+		b:          b,
+		key:        make([]byte, 0, initial),
+		plain:      make([]byte, 0, initial),
+		scanBudget: budget,
 	}
 	for i := range fields {
 		if i > 0 {
@@ -345,22 +368,13 @@ func (b *PromptTextBuilder) BuildWith(requestID string, body []byte, opts Prompt
 	return PromptText{Key: bytesToString(w.key), Plain: bytesToString(w.plain)}
 }
 
-// filterToolsByChoice keeps the tools a tool_choice lets the engine render: none for "none",
-// only the named one for a named choice ({"type":"function","function":{"name":...}}, or
-// {"type":"function","name":...} in the Responses API). Any other choice keeps every tool.
+// filterToolsByChoice keeps the tools a tool_choice lets the engine render: none for "none"
+// or {"type":"none"} (Anthropic), only the named one for a named choice
+// ({"type":"function","function":{"name":...}}, {"type":"function","name":...} in the Responses
+// API, or {"type":"tool","name":...}). Any other choice keeps every tool.
 func filterToolsByChoice(fields []promptField, choice span) []promptField {
-	var name string
-	switch choice.kind {
-	case kindString:
-		if decodeString(choice.raw) != "none" {
-			return fields
-		}
-	case kindObject:
-		var ok bool
-		if name, ok = functionName(choice); !ok {
-			return fields
-		}
-	default:
+	name, drop := selectedTool(choice)
+	if !drop {
 		return fields
 	}
 	out := fields[:0]
@@ -386,6 +400,38 @@ func filterToolsByChoice(fields []promptField, choice span) []promptField {
 		out = append(out, f)
 	}
 	return out
+}
+
+// selectedTool reports whether tool_choice drops tools, and the only tool it keeps. drop is
+// false when the choice keeps every tool. name is empty when it keeps none.
+func selectedTool(choice span) (name string, drop bool) {
+	switch choice.kind {
+	case kindString:
+		return "", decodeString(choice.raw) == "none"
+	case kindObject:
+		if typ, ok := objectString(choice, "type"); ok && typ == "none" {
+			return "", true
+		}
+		name, ok := functionName(choice)
+		return name, ok
+	default:
+		return "", false
+	}
+}
+
+// objectString returns the string stored at key.
+func objectString(value span, want string) (string, bool) {
+	if value.kind != kindObject {
+		return "", false
+	}
+	var s string
+	var ok bool
+	eachPair(value.raw, func(key string, member span) {
+		if key == want && member.kind == kindString {
+			s, ok = decodeString(member.raw), true
+		}
+	})
+	return s, ok
 }
 
 // functionName returns the function name of a tool or a tool choice: function.name, or a name
@@ -464,6 +510,10 @@ type promptWriter struct {
 	plain []byte
 	// verbatim is above zero while a parsed JSON string is written: its members all count.
 	verbatim int
+	// scanned counts container bytes the writer has re-walked. scanBudget stops a deeply
+	// wrapped payload from being scanned once per nesting level.
+	scanned    int
+	scanBudget int
 }
 
 // plainValue appends one value to the plain text, on its own line.
@@ -563,8 +613,12 @@ type objectMember struct {
 
 // object writes an object with sorted keys. A text part is written as its text alone. Members
 // that are ignored, null, "" or [] are left out (a text part's own "text" is read before that),
-// except inside a parsed JSON string, where every member counts.
-func (w *promptWriter) object(raw []byte, depth int) {
+// except inside a parsed JSON string, where every member counts. text is set when the object
+// collapsed to a text part, so an array can join several of them without walking each one twice.
+func (w *promptWriter) object(raw []byte, depth int) (text string, collapsed bool) {
+	if w.copyRaw(raw) {
+		return "", false
+	}
 	verbatim := w.verbatim > 0
 	var memberBuf [8]objectMember
 	members := memberBuf[:0]
@@ -577,39 +631,88 @@ func (w *promptWriter) object(raw []byte, depth int) {
 		members = append(members, objectMember{key: key, value: value})
 	})
 	if !verbatim {
-		if text, ok := textPartOfMembers(members); ok {
-			w.str(text)
-			return
+		if part, ok := textPartOfMembers(members); ok {
+			w.str(part)
+			return part, true
 		}
-		members = slices.DeleteFunc(members, func(m objectMember) bool {
-			switch m.value.kind {
-			case kindString:
-				return len(m.value.raw) == 2 // ""
-			case kindArray:
-				return isEmptyContainer(m.value.raw)
-			}
-			return false
-		})
+		members = slices.DeleteFunc(members, isEmptyMember)
 	}
 	slices.SortStableFunc(members, func(a, c objectMember) int { return strings.Compare(a.key, c.key) })
 	w.key = append(w.key, '{')
+	first := true
 	for i := range members {
-		if i > 0 {
-			w.key = append(w.key, ',')
-		}
-		w.key = appendQuoted(w.key, members[i].key)
-		w.key = append(w.key, ':')
-		if _, isJSON := w.b.jsonKeys[members[i].key]; isJSON && !verbatim {
-			if parsed, ok := parsedJSONString(members[i].value); ok {
-				w.verbatim++
-				w.value(parsed, depth+1)
-				w.verbatim--
-				continue
-			}
-		}
-		w.value(members[i].value, depth+1)
+		w.writeMember(members[i], depth+1, &first, verbatim)
 	}
 	w.key = append(w.key, '}')
+	return "", false
+}
+
+// copyRaw reports whether raw was written unchanged. A large container past the scan budget is
+// copied as sent, so a deeply wrapped payload is not scanned once per level. Its plain text is
+// left out; ordinary requests stay under the budget and are canonicalized.
+func (w *promptWriter) copyRaw(raw []byte) bool {
+	n := len(raw)
+	if n < promptTextRawCopyMinBytes {
+		w.scanned += n
+		return false
+	}
+	if w.scanned+n > w.scanBudget {
+		w.key = append(w.key, raw...)
+		return true
+	}
+	w.scanned += n
+	return false
+}
+
+func isEmptyMember(m objectMember) bool {
+	switch m.value.kind {
+	case kindString:
+		return len(m.value.raw) == 2 // ""
+	case kindArray:
+		return isEmptyContainer(m.value.raw)
+	default:
+		return false
+	}
+}
+
+// writeMember writes one object member. A value that canonicalizes to "" is omitted, so an
+// empty text part matches a missing or empty content field. Inside a parsed JSON string every
+// member is kept.
+func (w *promptWriter) writeMember(m objectMember, depth int, first *bool, verbatim bool) {
+	markK, markP := len(w.key), len(w.plain)
+	if !*first {
+		w.key = append(w.key, ',')
+	}
+	w.key = appendQuoted(w.key, m.key)
+	w.key = append(w.key, ':')
+	valStart := len(w.key)
+	if _, isJSON := w.b.jsonKeys[m.key]; isJSON && !verbatim {
+		if parsed, ok := parsedJSONString(m.value); ok {
+			w.verbatim++
+			w.value(parsed, depth)
+			w.verbatim--
+			if w.omitEmptyValue(markK, markP, valStart, verbatim) {
+				return
+			}
+			*first = false
+			return
+		}
+	}
+	w.value(m.value, depth)
+	if w.omitEmptyValue(markK, markP, valStart, verbatim) {
+		return
+	}
+	*first = false
+}
+
+// omitEmptyValue drops a member whose canonical value is "". It returns whether it did.
+func (w *promptWriter) omitEmptyValue(markK, markP, valStart int, verbatim bool) bool {
+	if verbatim || valStart > len(w.key)-2 || w.key[valStart] != '"' || w.key[valStart+1] != '"' || valStart+2 != len(w.key) {
+		return false
+	}
+	w.key = w.key[:markK]
+	w.plain = w.plain[:markP]
+	return true
 }
 
 // parsedJSONString returns the JSON object or array a string value holds, and false when it
@@ -627,81 +730,121 @@ func parsedJSONString(value span) (span, bool) {
 	return parsed, true
 }
 
-// array writes an array in one pass. While every element seen is a text part their texts are
-// held back; if the array ends that way it is one string joined with "\n". At the first other
-// element the held texts are written as strings, which is what a text part renders as inside a
-// mixed array, and the rest follow.
+// array writes an array. While every element seen is a text part their texts are held back; if
+// the array ends that way it is one string joined with "\n". At the first other element the
+// held texts are written as strings, which is what a text part renders as inside a mixed array,
+// and the rest follow. Inside a parsed JSON string nothing is collapsed: an array of text-shaped
+// objects keeps every sibling. Each object is walked once, in object.
 func (w *promptWriter) array(raw []byte, depth int) {
+	if w.copyRaw(raw) {
+		return
+	}
 	var textBuf [4]string
 	texts := textBuf[:0]
-	mixed := false
+	opened := false
+	verbatim := w.verbatim > 0
 	eachElem(raw, func(elem span) {
-		if !mixed {
-			if text, ok := textPartOf(elem); ok {
-				texts = append(texts, text)
-				return
-			}
-			mixed = true
+		if !opened && !verbatim && elem.kind == kindObject {
+			w.holdOrOpenObject(elem, depth, &texts, &opened)
+			return
+		}
+		if !opened {
 			w.key = append(w.key, '[')
-			for i, text := range texts {
-				if i > 0 {
-					w.key = append(w.key, ',')
-				}
-				w.str(text)
-			}
+			opened = true
 			if len(texts) > 0 {
+				w.writeHeldTexts(texts)
 				w.key = append(w.key, ',')
+				texts = nil
 			}
 		} else {
 			w.key = append(w.key, ',')
 		}
 		w.value(elem, depth+1)
 	})
-	switch {
-	case mixed:
+	if opened {
 		w.key = append(w.key, ']')
-	case len(texts) == 1:
-		w.str(texts[0])
-	case len(texts) > 1:
-		w.str(strings.Join(texts, "\n"))
-	default:
+		return
+	}
+	switch len(texts) {
+	case 0:
 		w.key = append(w.key, "[]"...)
+	case 1:
+		w.str(texts[0])
+	default:
+		w.str(strings.Join(texts, "\n"))
 	}
 }
 
-// textPartOf returns the text of a text part: an object whose "type" is a text type and whose
-// "text" is a string.
-func textPartOf(value span) (string, bool) {
-	if value.kind != kindObject {
-		return "", false
-	}
-	var text string
-	var textType, hasText bool
-	eachPair(value.raw, func(key string, member span) {
-		switch key {
-		case "type":
-			textType = isTextType(member)
-		case "text":
-			if member.kind == kindString {
-				text, hasText = decodeString(member.raw), true
-			}
+// holdOrOpenObject writes an array element that may be a text part. A text part is held so the
+// array can still collapse; anything else opens the array in front of it.
+func (w *promptWriter) holdOrOpenObject(elem span, depth int, texts *[]string, opened *bool) {
+	if len(*texts) == 0 {
+		w.key = append(w.key, '[')
+		markK, markP := len(w.key), len(w.plain)
+		text, collapsed := w.object(elem.raw, depth+1)
+		if !collapsed {
+			*opened = true
+			return
 		}
-	})
-	return text, textType && hasText
+		*texts = append(*texts, text)
+		w.key = w.key[:markK-1]
+		w.plain = w.plain[:markP]
+		return
+	}
+	markK, markP := len(w.key), len(w.plain)
+	text, collapsed := w.object(elem.raw, depth+1)
+	if collapsed {
+		*texts = append(*texts, text)
+		w.key = w.key[:markK]
+		w.plain = w.plain[:markP]
+		return
+	}
+	obj := append([]byte(nil), w.key[markK:]...)
+	objPlain := append([]byte(nil), w.plain[markP:]...)
+	w.key = w.key[:markK]
+	w.plain = w.plain[:markP]
+	w.key = append(w.key, '[')
+	w.writeHeldTexts(*texts)
+	w.key = append(w.key, ',')
+	w.key = append(w.key, obj...)
+	w.plain = append(w.plain, objPlain...)
+	*texts = nil
+	*opened = true
 }
 
-// textPartOfMembers is textPartOf for an object whose members are already collected.
+func (w *promptWriter) writeHeldTexts(texts []string) {
+	for i, text := range texts {
+		if i > 0 {
+			w.key = append(w.key, ',')
+		}
+		w.str(text)
+	}
+}
+
+// textPartOfMembers returns the text of an object whose members are already collected, when it
+// is a text part with no other non-empty sibling. Ignored and empty members were not all
+// removed yet: empty siblings are skipped here, and anything else keeps the object.
 func textPartOfMembers(members []objectMember) (string, bool) {
 	var text string
 	var textType, hasText bool
 	for i := range members {
-		switch members[i].key {
+		m := members[i]
+		if m.key != "type" && m.key != "text" && isEmptyMember(m) {
+			continue
+		}
+		switch m.key {
 		case "type":
-			textType = isTextType(members[i].value)
-		case "text":
-			if members[i].value.kind == kindString {
-				text, hasText = decodeString(members[i].value.raw), true
+			if !isTextType(m.value) {
+				return "", false
 			}
+			textType = true
+		case "text":
+			if m.value.kind != kindString {
+				return "", false
+			}
+			text, hasText = decodeString(m.value.raw), true
+		default:
+			return "", false
 		}
 	}
 	return text, textType && hasText
@@ -716,38 +859,129 @@ func isTextType(value span) bool {
 }
 
 // isBlob reports whether s is binary data carried as text: a data: URI, or a long string whose
-// first base64BlobScanBytes are only base64 characters (so it has no spaces) that mix upper
-// case, lower case and digits, as encoded binary does. Ordinary text, however long, is not,
-// and neither are long runs of one kind of character such as a DNA sequence or a hex dump.
+// first base64BlobScanBytes are only base64 characters (newlines allowed at MIME line width)
+// that mix upper case, lower case and digits, as encoded binary does. Ordinary text, however
+// long, is not, and neither are long runs of one kind of character such as a DNA sequence or
+// a hex dump.
 func isBlob(s string) bool {
+	if isDataURI(s) {
+		return true
+	}
+	return isBase64Blob(s)
+}
+
+// isDataURI reports whether s is a data: URI rather than text that happens to start with
+// "data:". The header has to be a media type (data:;base64, and data:, included). A payload
+// whose head is whitespace-separated prose is text, as is an SSE line such as data:{...}.
+func isDataURI(s string) bool {
 	n := len(s)
-	if n >= dataURIMinBytes && strings.HasPrefix(s, "data:") {
-		if comma := strings.IndexByte(s[:min(n, dataURIMaxHeaderBytes)], ','); comma > 0 &&
-			!strings.ContainsAny(s[:comma], " \t\r\n") {
-			return true
+	if n < dataURIMinBytes || !strings.HasPrefix(s, "data:") {
+		return false
+	}
+	head := s[:min(n, dataURIMaxHeaderBytes)]
+	comma := strings.IndexByte(head, ',')
+	if comma < len("data:") {
+		return false
+	}
+	if !validDataHeader(s[len("data:"):comma]) {
+		return false
+	}
+	return !payloadIsProse(s[comma+1:])
+}
+
+// validDataHeader reports whether header (the bytes between "data:" and the comma) is a media
+// type. An empty header is data:,. JSON punctuation is rejected so a log line is not a blob.
+func validDataHeader(header string) bool {
+	for i := 0; i < len(header); i++ {
+		c := header[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '/' || c == ';' || c == '=' || c == '+' || c == '-' || c == '.' || c == '_':
+		default:
+			return false
 		}
 	}
+	return true
+}
+
+// payloadIsProse reports whether the start of a data: payload is words separated by whitespace.
+func payloadIsProse(payload string) bool {
+	head := payload
+	if len(head) > dataURIMaxHeaderBytes {
+		head = head[:dataURIMaxHeaderBytes]
+	}
+	seenToken := false
+	for i := 0; i < len(head); i++ {
+		if !isSpace(head[i]) {
+			seenToken = true
+			continue
+		}
+		if !seenToken {
+			continue
+		}
+		for j := i + 1; j < len(head); j++ {
+			if !isSpace(head[j]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isBase64Blob reports whether s is a long base64 string, including RFC 2045 line wrapping.
+// A newline is a wrap only when the line it ends is at least mimeLineMin characters, so a
+// newline-delimited list of short ids is text. The final line may be shorter.
+func isBase64Blob(s string) bool {
+	n := len(s)
 	if n < base64BlobMinBytes {
 		return false
 	}
-	// Text fails on its first space or punctuation mark, so this stops early for anything but
-	// data, and data stops at base64BlobScanBytes.
 	var lower, upper, digit bool
-	for i := range min(n, base64BlobScanBytes) {
+	lineLen := 0
+	limit := min(n, base64BlobScanBytes)
+scan:
+	for i := 0; i < limit; i++ {
 		c := s[i]
 		switch {
 		case c >= 'a' && c <= 'z':
 			lower = true
+			lineLen++
 		case c >= 'A' && c <= 'Z':
 			upper = true
+			lineLen++
 		case c >= '0' && c <= '9':
 			digit = true
-		case c == '+', c == '/', c == '=', c == '-', c == '_':
+			lineLen++
+		case c == '+' || c == '/' || c == '=' || c == '-' || c == '_':
+			lineLen++
+		case c == '\r' || c == '\n':
+			next := i + 1
+			if c == '\r' && next < n && s[next] == '\n' {
+				next++
+			}
+			if lineLen >= mimeLineMin {
+				lineLen = 0
+				i = next - 1
+				continue
+			}
+			if onlyLineBreaks(s[next:]) {
+				break scan
+			}
+			return false
 		default:
 			return false
 		}
 	}
 	return lower && upper && digit
+}
+
+func onlyLineBreaks(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\n' && s[i] != '\r' {
+			return false
+		}
+	}
+	return true
 }
 
 func appendQuoted(dst []byte, s string) []byte {

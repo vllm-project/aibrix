@@ -442,14 +442,32 @@ func tokenizeText(ctx *types.RoutingContext, tok tokenizer.Tokenizer, text strin
 // had nothing to hash. It shows a request shape the prompt-text rules miss.
 const routingFallbackEmptyText = "empty_routing_text"
 
-// recordEmptyPromptText counts a request with a body but no prompt text.
+// recordEmptyPromptText counts a JSON body that kept no prompt field. A multipart upload
+// (audio, image edits, videos) is not JSON and has no prompt text on purpose, so it is not
+// counted: the metric is for a request shape the prompt-text rules miss.
 func recordEmptyPromptText(ctx *types.RoutingContext) {
-	if ctx.PrefixText() != "" || len(ctx.ReqBody) == 0 {
+	if ctx.PrefixText() != "" || len(ctx.ReqBody) == 0 || !jsonBody(ctx.ReqBody) {
 		return
 	}
 	if metrics := getPrefixCacheMetrics(); metrics != nil {
 		metrics.prefixCacheRoutingTextFallbacks.WithLabelValues(ctx.Model, routingFallbackEmptyText).Inc()
 	}
+}
+
+// jsonBody reports whether body is a JSON value. Multipart form bodies open with the boundary
+// delimiter, not with '{' or '['.
+func jsonBody(body []byte) bool {
+	for _, c := range body {
+		switch c {
+		case ' ', '\t', '\n', '\r':
+			continue
+		case '{', '[':
+			return true
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // cachedPrefixTokens tokenizes a request at most once. A blended route calls

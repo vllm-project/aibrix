@@ -62,7 +62,7 @@ const (
 	EnvPrefixCacheIncludeTools = "AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS"
 
 	// EnvPrefixCacheRoutingPromptFields lists the top-level request fields the prompt text
-	// keeps at any size. Comma-separated.
+	// keeps. Setting it replaces the default list. Comma-separated.
 	EnvPrefixCacheRoutingPromptFields = "AIBRIX_PREFIX_CACHE_ROUTING_PROMPT_FIELDS"
 
 	// EnvPrefixCacheRoutingTrailingFields lists the top-level fields the prompt text places
@@ -70,8 +70,9 @@ const (
 	// the parts an engine renders after them. Comma-separated.
 	EnvPrefixCacheRoutingTrailingFields = "AIBRIX_PREFIX_CACHE_ROUTING_TRAILING_FIELDS"
 
-	// EnvPrefixCacheRoutingIgnoredFields lists top-level fields the prompt text
-	// drops even though their value is an array (for example "stop"). Comma-separated.
+	// EnvPrefixCacheRoutingIgnoredFields lists top-level fields the prompt text drops even
+	// when a prompt, trailing or media list would keep them. The default is empty.
+	// Comma-separated.
 	EnvPrefixCacheRoutingIgnoredFields = "AIBRIX_PREFIX_CACHE_ROUTING_IGNORED_FIELDS"
 )
 

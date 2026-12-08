@@ -342,6 +342,17 @@ func TestPrefixCacheTokenizeCountsEmptyPromptText(t *testing.T) {
 				_, _ = r.tokenize(ctx, pods)
 			}
 			assert.Equal(t, before+1, testutil.ToFloat64(counter))
+
+			// A multipart upload has no JSON prompt text, and that is not a missed shape.
+			ctx = types.NewRoutingContext(context.Background(), RouterPrefixCache, model, "", "multipart", "")
+			ctx.ReqPath = "/v1/audio/transcriptions"
+			ctx.ReqBody = []byte("--boundary\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n" + model + "\r\n--boundary--\r\n")
+			if kvSync {
+				_, _ = r.kvSyncRouter.tokenize(ctx, pods)
+			} else {
+				_, _ = r.tokenize(ctx, pods)
+			}
+			assert.Equal(t, before+1, testutil.ToFloat64(counter))
 		})
 	}
 }
