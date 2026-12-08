@@ -264,7 +264,9 @@ func prefixCacheMoreStyles(t *testing.T, nonce string) []prefixCacheStyle {
 	// Systemone keeps state ahead of its question map. An unlisted field must not sort first.
 	{
 		// The same question map the systemone API test sends, which the mock accepts.
-		const questionsJSON = `{"team":{"type":"choice","instructions":"Which team?","criteria":{"billing":null,"support":"Bugs or integration problems"}},"urgent":{"type":"noul","instructions":"The customer needs an answer today."}}`
+		const questionsJSON = `{"team":{"type":"choice","instructions":"Which team?",` +
+			`"criteria":{"billing":null,"support":"Bugs or integration problems"}},` +
+			`"urgent":{"type":"noul","instructions":"The customer needs an answer today."}}`
 		var questions map[string]any
 		require.NoError(t, json.Unmarshal([]byte(questionsJSON), &questions))
 		state := systemPrompt("systemone")
