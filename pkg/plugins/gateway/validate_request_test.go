@@ -3151,7 +3151,8 @@ func TestResponsesPrefixText_FunctionCallItemsDiffer(t *testing.T) {
 	// different output of the same call, give different routing text.
 	assert.NotEqual(t, promptA.Key, requestPrompt(t, PathResponses, body(`{"id":2}`, "shipped")).Key)
 	assert.NotEqual(t, promptA.Key, requestPrompt(t, PathResponses, body(`{"id":1}`, "cancelled")).Key)
-	assert.Contains(t, promptA.Key, `{"arguments":"{\"id\":1}","call_id":"c1","name":"lookup","type":"function_call"},{"call_id":"c1","output":"shipped","type":"function_call_output"}`)
+	// Arguments that are a JSON string are written as the value they hold, canonically.
+	assert.Contains(t, promptA.Key, `{"arguments":{"id":1},"call_id":"c1","name":"lookup","type":"function_call"},{"call_id":"c1","output":"shipped","type":"function_call_output"}`)
 
 	// The next turn of the same loop still extends the previous turn's prefix.
 	next := strings.TrimSuffix(body(`{"id":1}`, "shipped"), "]}") + `,{"role":"user","content":"thanks"}]}`

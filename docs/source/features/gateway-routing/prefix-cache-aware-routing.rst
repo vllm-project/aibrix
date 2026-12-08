@@ -17,7 +17,7 @@ How it works
 
 For each request, the gateway does the following:
 
-1. Builds the prompt text from the request body by its shape, the same way for every API. It keeps the prompt fields, such as ``messages``, ``input``, ``prompt``, ``system``, ``instructions`` and ``tools``, and drops sampling parameters and identifiers. It writes them in a canonical form with the conversation last, so a later turn extends an earlier one, and it replaces images and other binary data with a short hash.
+1. Builds the prompt text from the request body by its shape, the same way for every API. It keeps the prompt fields, such as ``messages``, ``input``, ``prompt``, ``system``, ``instructions`` and ``tools``, and drops sampling parameters and identifiers. It writes them in a canonical form with the conversation last, so a later turn extends an earlier one, and it replaces images and other binary data with a short hash. The canonical form ignores how a client rebuilds the history it resends: null or empty members, the spacing and key order of tool-call ``arguments``, and the ``reasoning_content`` of earlier turns.
 2. Tokenizes the text and splits the result into fixed-size blocks. Each block's hash includes the hash of the block before it, so a block matches only when everything before it matches too. A trailing partial block is ignored.
 3. Looks the blocks up in a per-model prefix index, in order, and stops at the first block that no ready pod holds. A pod's prefix match is the percentage of the request's blocks, counted from the start, that it holds.
 4. Chooses a pod from the prefix match and the pods' load, as described in :ref:`Choosing the pod <prefix_cache_choosing_pod>`.
@@ -121,8 +121,8 @@ Set these variables on the gateway plugin deployment. The defaults are the built
      - ``messages,input,prompt,contents,system,instructions,query,documents,questions,state,items``
      - Comma-separated top-level fields kept in the prompt text whatever their size. Every other field is dropped, whatever its type or size, so a parameter that only later turns carry, such as ``stop_token_ids`` or ``guided_grammar``, cannot break the prefix between turns. ``images``, ``audio`` and ``videos`` are kept as prompt media when they hold an array or a string; an object there, such as OpenAI chat's ``audio`` voice settings, is dropped.
    * - ``AIBRIX_PREFIX_CACHE_ROUTING_TRAILING_FIELDS``
-     - ``messages,input,prompt,contents,state,query,documents,questions,items``
-     - Comma-separated top-level fields placed last in the prompt text, in this order: the conversation fields that grow with every turn, then the parts an engine renders after them.
+     - ``query,documents,messages,input,prompt,contents,state,questions,items``
+     - Comma-separated top-level fields placed last in the prompt text, in this order: the parts an engine renders ahead of the conversation, such as chat ``documents``, then the conversation fields that grow with every turn, then the parts an engine renders after them.
    * - ``AIBRIX_PREFIX_CACHE_ROUTING_IGNORED_FIELDS``
      - ``stop,stop_sequences,include,modalities``
      - Comma-separated top-level fields always left out of the prompt text, such as sampling parameters. For this and the other two field lists, an unset or empty value keeps the default: a list can be replaced, not cleared.

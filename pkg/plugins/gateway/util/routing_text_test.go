@@ -227,6 +227,78 @@ func TestPromptText_UnlistedFieldDoesNotBreakTheTurnPrefix(t *testing.T) {
 	}
 }
 
+// Clients rebuild the history they send each turn, and some rebuild the same message differently
+// from one turn to the next without changing what the engine renders: a null or empty member
+// added or dropped, tool-call arguments re-serialized, reasoning dropped from older turns. The
+// key must not change with them.
+func TestPromptText_HistoryRebuildKeepsTheKey(t *testing.T) {
+	const call = `{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{\"a\":1,\"b\":[\"x\"]}"}}]}`
+	for name, pair := range map[string][2]string{
+		"null member added": {
+			`{"role":"assistant","content":"B"}`,
+			`{"role":"assistant","content":"B","refusal":null,"audio":null,"name":null}`,
+		},
+		"content null, empty or absent": {
+			call,
+			strings.Replace(call, `"content":null,`, `"content":"",`, 1),
+		},
+		"content absent": {
+			call,
+			strings.Replace(call, `"content":null,`, ``, 1),
+		},
+		"arguments re-serialized with spaces": {
+			call,
+			strings.Replace(call, `{\"a\":1,\"b\":[\"x\"]}`, `{\"a\": 1, \"b\": [\"x\"]}`, 1),
+		},
+		"arguments re-serialized in another key order": {
+			call,
+			strings.Replace(call, `{\"a\":1,\"b\":[\"x\"]}`, `{ \"b\" : [ \"x\" ], \"a\" : 1 }`, 1),
+		},
+		"reasoning dropped from history": {
+			`{"role":"assistant","content":"B"}`,
+			`{"role":"assistant","content":"B","reasoning_content":"thinking about B"}`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := func(msg string) string {
+				return `{"model":"m","messages":[{"role":"user","content":"A"},` + msg + `,{"role":"user","content":"C"}]}`
+			}
+			assert.Equal(t, buildPrompt(body(pair[0])).Key, buildPrompt(body(pair[1])).Key)
+		})
+	}
+
+	// Responses function_call items carry their arguments as a JSON string too.
+	item := func(args string) string {
+		return `{"model":"m","input":[{"role":"user","content":"A"},{"type":"function_call","call_id":"c1","name":"f","arguments":"` + args + `"}]}`
+	}
+	assert.Equal(t, buildPrompt(item(`{\"a\":1}`)).Key, buildPrompt(item(`{\"a\": 1}`)).Key)
+
+	// Arguments that differ, or that are not a JSON object or array, still count as sent. Inside
+	// parsed arguments every member counts: the template renders them.
+	assert.NotEqual(t, buildPrompt(item(`{\"a\":1}`)).Key, buildPrompt(item(`{\"a\":2}`)).Key)
+	for _, args := range []string{`{\"a\":\"\"}`, `{\"a\":null}`, `{\"reasoning_content\":\"r\"}`, `{\"type\":\"text\",\"text\":\"x\"}`} {
+		assert.NotEqual(t, buildPrompt(item(`{}`)).Key, buildPrompt(item(args)).Key, args)
+		assert.Contains(t, buildPrompt(item(args)).Key, `"arguments":{`, args)
+	}
+	for _, args := range []string{`not json`, `{\"a\":`, `42`, `\"text\"`} {
+		assert.Contains(t, buildPrompt(item(args)).Key, `"arguments":"`, args)
+	}
+}
+
+// RAG chat templates render documents ahead of the conversation, so a chat request's documents
+// come before its messages and a later turn still extends the key. A rerank request keeps its
+// query before its documents.
+func TestPromptText_DocumentsBeforeTheConversation(t *testing.T) {
+	docs := `"documents":[{"title":"runbook","text":"restart the pod"}]`
+	first := buildPrompt(`{"model":"m",` + docs + `,"messages":[{"role":"user","content":"A"}]}`)
+	later := buildPrompt(`{"model":"m",` + docs + `,"messages":[{"role":"user","content":"A"},{"role":"assistant","content":"B"}]}`)
+	assert.True(t, strings.HasPrefix(later.Key, first.Key), "first %q\nlater %q", first.Key, later.Key)
+	assert.True(t, strings.HasPrefix(first.Key, `"documents":`), first.Key)
+
+	rerank := buildPrompt(`{"model":"m","documents":["d1","d2"],"query":"q"}`)
+	assert.True(t, strings.HasPrefix(rerank.Key, `"query":"q","documents":`), rerank.Key)
+}
+
 // One builder serves every request, so Build must be safe to call concurrently. Run with -race.
 func TestPromptText_ConcurrentBuild(t *testing.T) {
 	b := NewPromptTextBuilder(DefaultPromptTextConfig())

@@ -93,17 +93,28 @@ type PromptTextConfig struct {
 	// under the same name is an option, such as OpenAI chat's "audio" reply-voice settings, and
 	// a client may add it on a later turn.
 	MediaFields []string
-	// TrailingFields are placed after every other kept field, in this order: the fields that
-	// grow with every turn ("messages", "input", "prompt"), and the parts an engine renders
-	// after them ("questions" after a decisions input, "items" after a score query). The last
-	// kept field of all is left open in the key (see Build).
+	// TrailingFields are placed after every other kept field, in this order: the parts an engine
+	// renders ahead of the conversation ("query" before rerank documents, "documents" before chat
+	// messages, as RAG templates place them), the fields that grow with every turn ("messages",
+	// "input", "prompt"), and the parts an engine renders after them ("questions" after a
+	// decisions input, "items" after a score query). The last kept field of all is left open in
+	// the key (see Build).
 	TrailingFields []string
 	// IgnoredFields are top-level fields always dropped, even when listed or long: parameters
 	// such as "stop".
 	IgnoredFields []string
 	// IgnoredNestedKeys are object keys dropped at every depth: markers that clients move from
-	// block to block between turns without changing the prompt, such as "cache_control".
+	// block to block between turns without changing the prompt, such as "cache_control", and
+	// the reasoning of earlier assistant turns, which clients often send for the latest turn
+	// only and which most chat templates leave out of the history anyway.
 	IgnoredNestedKeys []string
+	// JSONStringKeys are object keys whose string value is itself JSON, such as tool-call
+	// "arguments". When the string parses as a JSON object or array it is written as that value,
+	// canonically, so a client that re-serializes it with other spacing or key order between
+	// turns keeps the same key; the engine parses it before rendering the template too. Inside
+	// it every member counts as sent: IgnoredNestedKeys, null and "" members are kept, and an
+	// object shaped like a text part stays an object, because the template renders the value.
+	JSONStringKeys []string
 }
 
 // DefaultPromptTextConfig returns the configuration used when the environment sets none.
@@ -115,9 +126,10 @@ func DefaultPromptTextConfig() PromptTextConfig {
 		},
 		ToolFields:        []string{"tools", "functions"},
 		MediaFields:       []string{"images", "audio", "videos"},
-		TrailingFields:    []string{"messages", "input", "prompt", "contents", "state", "query", "documents", "questions", "items"},
+		TrailingFields:    []string{"query", "documents", "messages", "input", "prompt", "contents", "state", "questions", "items"},
 		IgnoredFields:     []string{"stop", "stop_sequences", "include", "modalities"},
-		IgnoredNestedKeys: []string{"cache_control"},
+		IgnoredNestedKeys: []string{"cache_control", "reasoning_content"},
+		JSONStringKeys:    []string{"arguments"},
 	}
 }
 
@@ -156,6 +168,7 @@ type PromptTextBuilder struct {
 	media       map[string]struct{}
 	ignored     map[string]struct{}
 	ignoredKeys map[string]struct{}
+	jsonKeys    map[string]struct{}
 	trailing    map[string]int // field -> 1-based position in TrailingFields
 }
 
@@ -167,6 +180,7 @@ func NewPromptTextBuilder(cfg PromptTextConfig) *PromptTextBuilder {
 		media:       make(map[string]struct{}, len(cfg.MediaFields)),
 		ignored:     make(map[string]struct{}, len(cfg.IgnoredFields)),
 		ignoredKeys: make(map[string]struct{}, len(cfg.IgnoredNestedKeys)),
+		jsonKeys:    make(map[string]struct{}, len(cfg.JSONStringKeys)),
 		trailing:    make(map[string]int, len(cfg.TrailingFields)),
 	}
 	for _, field := range cfg.PromptFields {
@@ -183,6 +197,9 @@ func NewPromptTextBuilder(cfg PromptTextConfig) *PromptTextBuilder {
 	}
 	for _, key := range cfg.IgnoredNestedKeys {
 		b.ignoredKeys[key] = struct{}{}
+	}
+	for _, key := range cfg.JSONStringKeys {
+		b.jsonKeys[key] = struct{}{}
 	}
 	for i, field := range cfg.TrailingFields {
 		if _, seen := b.trailing[field]; !seen {
@@ -227,8 +244,12 @@ func BuildPromptText(requestID string, body []byte) PromptText {
 //
 // The key writes values as JSON with object keys sorted at every level, compact, numbers as
 // sent, strings with only the escapes JSON requires (so the text does not depend on how the
-// client escaped it), and IgnoredNestedKeys dropped at every depth. Two rules recognise
-// equivalent forms by shape:
+// client escaped it), and IgnoredNestedKeys dropped at every depth. Nested object members whose
+// value is null or "" are dropped too, so "content":null, "content":"" and no content are the
+// same, and a client that adds "refusal":null to a message it resends keeps the key. A string
+// under one of JSONStringKeys that parses as a JSON object or array is written as that value,
+// with every member kept.
+// Two rules recognise equivalent forms by shape:
 //   - A text part, an object whose "type" is text, input_text or output_text and whose "text"
 //     is a string, becomes that string alone, so sibling keys do not count. An array whose
 //     elements are all text parts becomes one string joined with "\n". `"content":"A"` and
@@ -341,6 +362,8 @@ type promptWriter struct {
 	b     *PromptTextBuilder
 	key   []byte
 	plain []byte
+	// verbatim is above zero while a parsed JSON string is written: its members all count.
+	verbatim int
 }
 
 // plainValue appends one value to the plain text, on its own line.
@@ -438,19 +461,29 @@ type objectMember struct {
 	value span
 }
 
-// object writes an object with sorted keys. A text part is written as its text alone.
+// object writes an object with sorted keys. A text part is written as its text alone. Members
+// that are ignored, null or "" are left out (a text part's own "text" is read before that),
+// except inside a parsed JSON string, where every member counts.
 func (w *promptWriter) object(raw []byte, depth int) {
+	verbatim := w.verbatim > 0
 	var memberBuf [8]objectMember
 	members := memberBuf[:0]
 	eachPair(raw, func(key string, value span) {
-		if _, ignored := w.b.ignoredKeys[key]; ignored {
-			return
+		if !verbatim {
+			if _, ignored := w.b.ignoredKeys[key]; ignored || value.kind == kindNull {
+				return
+			}
 		}
 		members = append(members, objectMember{key: key, value: value})
 	})
-	if text, ok := textPartOfMembers(members); ok {
-		w.str(text)
-		return
+	if !verbatim {
+		if text, ok := textPartOfMembers(members); ok {
+			w.str(text)
+			return
+		}
+		members = slices.DeleteFunc(members, func(m objectMember) bool {
+			return m.value.kind == kindString && len(m.value.raw) == 2 // ""
+		})
 	}
 	slices.SortStableFunc(members, func(a, c objectMember) int { return strings.Compare(a.key, c.key) })
 	w.key = append(w.key, '{')
@@ -460,9 +493,32 @@ func (w *promptWriter) object(raw []byte, depth int) {
 		}
 		w.key = appendQuoted(w.key, members[i].key)
 		w.key = append(w.key, ':')
+		if _, isJSON := w.b.jsonKeys[members[i].key]; isJSON && !verbatim {
+			if parsed, ok := parsedJSONString(members[i].value); ok {
+				w.verbatim++
+				w.value(parsed, depth+1)
+				w.verbatim--
+				continue
+			}
+		}
 		w.value(members[i].value, depth+1)
 	}
 	w.key = append(w.key, '}')
+}
+
+// parsedJSONString returns the JSON object or array a string value holds, and false when it
+// holds anything else. The returned span reads from the decoded string, which outlives the write.
+func parsedJSONString(value span) (span, bool) {
+	if value.kind != kindString {
+		return span{}, false
+	}
+	s := decodeString(value.raw)
+	d := unsafe.Slice(unsafe.StringData(s), len(s))
+	parsed, end := scanValue(d, 0, 0)
+	if (parsed.kind != kindObject && parsed.kind != kindArray) || skipSpace(d, end) != len(d) {
+		return span{}, false
+	}
+	return parsed, true
 }
 
 // array writes an array in one pass. While every element seen is a text part their texts are
