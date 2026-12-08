@@ -221,8 +221,10 @@ func (c *ZMQClient) watchPublisherLocked(sub *zmq.Socket) error {
 				return
 			default:
 			}
+			// pebbe/zmq4 retries EINTR itself, so an error here is final.
 			polled, err := poller.Poll(monitorPollInterval)
 			if err != nil {
+				klog.Warningf("Stopped monitoring the KV event connection to %s: %v", c.config.PodKey, err)
 				return
 			}
 			if len(polled) == 0 {
@@ -230,6 +232,7 @@ func (c *ZMQClient) watchPublisherLocked(sub *zmq.Socket) error {
 			}
 			event, _, _, err := monitor.RecvEvent(0)
 			if err != nil {
+				klog.Warningf("Stopped monitoring the KV event connection to %s: %v", c.config.PodKey, err)
 				return
 			}
 			if event&zmq.EVENT_DISCONNECTED != 0 {
