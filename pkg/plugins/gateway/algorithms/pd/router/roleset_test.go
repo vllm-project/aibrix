@@ -17,11 +17,15 @@ limitations under the License.
 package router
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/vllm-project/aibrix/pkg/constants"
+	"github.com/vllm-project/aibrix/pkg/types"
 )
 
 func pdPod(name, roleset, role, replicaIndex string) *v1.Pod {
@@ -106,4 +110,41 @@ func TestPrefillPodsFromEligibleRolesets(t *testing.T) {
 	assert.Len(t, out, 2)
 	names := []string{out[0].Name, out[1].Name}
 	assert.ElementsMatch(t, []string{"prefill-rs1", "prefill-rs2"}, names)
+}
+
+// CanRoute answers what filterPrefillDecodePods would: whether the pods hold a roleset with a
+// prefill and a decode pod, or, under prompt-length bucketing, a roleset that covers the
+// prompt or a combined pod that does. The gateway asks it of the pods the blacklist left.
+func TestCanRoute(t *testing.T) {
+	// "hello world" is a prompt of 11.
+	ctx := types.NewRoutingContext(context.Background(), "pd", "test-model", "hello world", "req-1", "user")
+	anno := func(minLen, maxLen int, combined bool) map[string]string {
+		return map[string]string{constants.ModelAnnoConfig: pdConfigAnnotation(minLen, maxLen, combined)}
+	}
+
+	t.Run("without bucketing a complete roleset is enough", func(t *testing.T) {
+		withPromptLengthBucketing(t, false)
+		assert.True(t, CanRoute(ctx, []*v1.Pod{makePDPod("p", "rs1", "prefill", nil), makePDPod("d", "rs1", "decode", nil)}))
+		assert.False(t, CanRoute(ctx, []*v1.Pod{makePDPod("p", "rs1", "prefill", nil), makePDPod("d", "rs2", "decode", nil)}),
+			"a prefill and a decode pod of different rolesets cannot be paired")
+		assert.False(t, CanRoute(ctx, []*v1.Pod{makePDPod("d", "rs1", "decode", nil), makePDPod("c", "rs2", "combined", anno(0, 100, true))}),
+			"a combined pod is only routed to under bucketing")
+		assert.False(t, CanRoute(ctx, nil))
+	})
+
+	t.Run("with bucketing the roleset must cover the prompt", func(t *testing.T) {
+		withPromptLengthBucketing(t, true)
+		assert.True(t, CanRoute(ctx, []*v1.Pod{
+			makePDPod("p", "rs1", "prefill", anno(0, 100, false)), makePDPod("d", "rs1", "decode", anno(0, 100, false)),
+		}))
+		assert.False(t, CanRoute(ctx, []*v1.Pod{
+			makePDPod("p", "rs1", "prefill", anno(1000, 9999, false)), makePDPod("d", "rs1", "decode", anno(1000, 9999, false)),
+		}), "a complete roleset sized for longer prompts does not serve this one")
+	})
+
+	t.Run("with bucketing a combined pod covering the prompt is enough", func(t *testing.T) {
+		withPromptLengthBucketing(t, true)
+		assert.True(t, CanRoute(ctx, []*v1.Pod{makePDPod("c", "rs1", "combined", anno(0, 100, true))}))
+		assert.False(t, CanRoute(ctx, []*v1.Pod{makePDPod("c", "rs1", "combined", anno(1000, 9999, true))}))
+	})
 }

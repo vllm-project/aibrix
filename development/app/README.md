@@ -67,6 +67,7 @@ are test-only and do not change the gateway implementation. When
 | `MOCK_PD_ROLE` | `prefill`, `decode` | Identifies the current mock pod role |
 | `POD_NAME` | pod name | Adds a stable pod name to responses and recorder entries |
 | `LLM_ENGINE` | `vllm`, `sglang`, `trtllm` | Identifies the mock engine |
+| `SERVED_MODEL_NAME` | model name | Listed first in `GET /v1/models`, like vLLM's `--served-model-name`; the gateway's pod blacklist probe requires the pod's `model.aibrix.ai/name` there |
 
 A standalone process represents one pod, so start separate processes if you
 want to test both prefill and decode legs. Use `127.0.0.1` for local curl
@@ -151,6 +152,23 @@ curl -sS -i -X POST http://127.0.0.1:8000/v1/chat/completions \
   -H 'x-aibrix-mock-delay-role: decode' \
   -d '{"model":"llama2-7b","messages":[{"role":"user","content":"wait"}]}'
 ```
+
+A pod can also be made to fail and stay failed, whoever sends it requests,
+with `/debug/fault`. It does not touch `/ready`, so Kubernetes keeps the pod
+Ready and routable while the gateway's pod blacklist is what has to notice:
+
+```bash
+# GET /health answers 503, and every completion request answers 503.
+curl -sS -X POST http://127.0.0.1:8000/debug/fault \
+  -H 'Content-Type: application/json' \
+  -d '{"health_status":503,"request_status":503}'
+curl -sS http://127.0.0.1:8000/debug/fault       # read the fault
+curl -sS -X DELETE http://127.0.0.1:8000/debug/fault  # healthy again
+```
+
+Each field is optional, `null` clears it alone, and a status must be from 400
+to 599. The completion fault takes precedence over the `x-aibrix-mock-*`
+request headers.
 
 Matching `fail` requests return HTTP 500 and invalid delay values return HTTP
 400. Both outcomes are recorded. Use `x-aibrix-mock-fail: backend` for a non-PD

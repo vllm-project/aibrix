@@ -1028,9 +1028,13 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 
 	// Encoder pods only run the encode stage. The PD router picks them from
 	// the roleset it routes to; every other strategy must not route to them.
+	// The blacklist drops excluded encoders here with no fallback: with none
+	// left, the serving pod encodes the media itself. The PD strategy filters
+	// its encoders with the rest of its list (excludeBlacklistedPD).
 	var encoders []*v1.Pod
 	if !isPD {
 		readyPods, encoders = encode.SplitEncoders(readyPods)
+		encoders = s.podBlacklist.FilterBlacklisted(encoders)
 	}
 
 	if len(readyPods) == 0 {
@@ -1040,7 +1044,9 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 	// Drop pods the blacklist currently excludes (a pod the probe sweep found dead or
 	// degraded, a load outlier, or one that just flapped back in). If that empties the list,
 	// route anyway rather than fail every request outright -- a blacklist is a
-	// soft preference, not a hard exclusion.
+	// soft preference, not a hard exclusion. For PD the same holds per RoleSet: when no
+	// RoleSet is left that the PD router can route to, the blacklist is ignored for the
+	// request (excludeBlacklistedPD).
 	//
 	// The exclusive strategies see every ready pod, so the whole list is filtered here. Every
 	// other request is filtered after the candidate stage, on its K candidates only (below):
@@ -1048,7 +1054,7 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 	// replica-inflight limit too, since its filter also runs on the candidates, after the
 	// blacklist's (narrowToInflightCapacity).
 	if isExclusive {
-		readyPods = s.excludeBlacklisted(routeCtx, readyPods)
+		readyPods = s.excludeBlacklistedExclusive(routeCtx, readyPods, isPD)
 	}
 
 	routerManager := s.routerManager

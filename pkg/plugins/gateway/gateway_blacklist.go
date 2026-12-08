@@ -27,6 +27,8 @@ import (
 	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/metrics"
 	routing "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/pd/encode"
+	pdrouter "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/pd/router"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/blacklist"
 	"github.com/vllm-project/aibrix/pkg/types"
 )
@@ -220,6 +222,10 @@ func (t *allBlacklistedLogThrottle) allow(model string, now time.Time) (suppress
 const (
 	fallbackAllExcluded = "all_excluded"
 	fallbackOverCap     = "over_cap"
+	// fallbackRolesetIncomplete: a PD request whose non-excluded pods leave the PD router
+	// nothing to route to (no RoleSet with a prefill and a decode pod, or, under prompt-length
+	// bucketing, none that covers the prompt and no combined pod), while the pods as a whole do.
+	fallbackRolesetIncomplete = "roleset_incomplete"
 )
 
 // blacklistFallbackReason says why the kept pods of total that FilterBlacklisted returned cannot
@@ -249,6 +255,54 @@ func (s *Server) excludeBlacklisted(routeCtx *types.RoutingContext, pods []*v1.P
 	}
 	s.logBlacklistFallback(routeCtx, pods, len(filtered), reason)
 	return pods
+}
+
+// excludeBlacklistedExclusive filters the ready pods of a request routed by an exclusive
+// strategy, which sees every ready pod: excludeBlacklistedPD for PD, excludeBlacklisted for
+// the others.
+func (s *Server) excludeBlacklistedExclusive(routeCtx *types.RoutingContext, pods []*v1.Pod, isPD bool) []*v1.Pod {
+	if isPD {
+		return s.excludeBlacklistedPD(routeCtx, pods)
+	}
+	return s.excludeBlacklisted(routeCtx, pods)
+}
+
+// excludeBlacklistedPD is excludeBlacklisted for a PD request, whose ready pods mix the
+// prefill, decode and combined pods the PD router pairs with the encoders it runs the encode
+// stage on.
+//
+// Encoders are filtered on their own and never put back: a RoleSet left with no encoder is
+// still served, with the serving pod encoding the media itself (encode.Executor.EncodeMedia),
+// so an excluded encoder costs latency, never the request.
+//
+// The serving pods are filtered as excludeBlacklisted filters any list, with its all-excluded
+// and over-cap fallbacks. On top of that, when the pods left would give the PD router nothing
+// to route to (pdrouter.CanRoute: no RoleSet with both a prefill and a decode pod, or under
+// prompt-length bucketing none covering the prompt and no combined pod) while the unfiltered
+// pods would, the blacklist is ignored for every serving pod of the request. Pairing a healthy
+// pod of one role with an excluded pod of the other is no better than that, and failing the
+// request outright would turn a blacklist, a soft preference, into an outage.
+func (s *Server) excludeBlacklistedPD(routeCtx *types.RoutingContext, pods []*v1.Pod) []*v1.Pod {
+	if !s.podBlacklist.HasExcluded() {
+		return pods
+	}
+	serving, encoders := encode.SplitEncoders(pods)
+	keptEncoders := s.podBlacklist.FilterBlacklisted(encoders)
+	kept := s.podBlacklist.FilterBlacklisted(serving)
+	reason := blacklistFallbackReason(len(kept), len(serving))
+	if reason == "" && !pdrouter.CanRoute(routeCtx, kept) && pdrouter.CanRoute(routeCtx, serving) {
+		reason = fallbackRolesetIncomplete
+	}
+	if reason != "" {
+		s.logBlacklistFallback(routeCtx, serving, len(kept), reason)
+		kept = serving
+	}
+	if len(encoders) == len(keptEncoders) && len(serving) == len(kept) {
+		return pods
+	}
+	out := make([]*v1.Pod, 0, len(kept)+len(keptEncoders))
+	out = append(out, kept...)
+	return append(out, keptEncoders...)
 }
 
 // scoutBlacklistFilter returns a cap-aware blacklist filter for the candidate stage's bounded
@@ -326,8 +380,14 @@ func (s *Server) logBlacklistFallback(routeCtx *types.RoutingContext, pods []*v1
 		s.logAllPodsBlacklisted(routeCtx, pods)
 		return
 	}
-	suppressed, ok := s.allBlacklistedLog.allow(routeCtx.Model+"/"+fallbackOverCap, time.Now())
+	suppressed, ok := s.allBlacklistedLog.allow(routeCtx.Model+"/"+reason, time.Now())
 	if !ok {
+		return
+	}
+	if reason == fallbackRolesetIncomplete {
+		klog.InfoS("no PD RoleSet is complete without blacklisted pods; ignoring the blacklist for this request",
+			"requestID", routeCtx.RequestID, "model", routeCtx.Model, "pods", len(pods), "excluded", len(pods)-kept,
+			"reasons", s.podBlacklist.BlacklistReasons(pods), "suppressedSinceLast", suppressed)
 		return
 	}
 	klog.InfoS("too many pods are blacklisted; ignoring the blacklist for this request",

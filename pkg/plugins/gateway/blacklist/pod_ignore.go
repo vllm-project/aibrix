@@ -28,38 +28,36 @@ import (
 )
 
 // ignoredPod reports whether the blacklist leaves pod alone. Three kinds of pod
-// are handled by something that has its own view of their health, and the
-// blacklist's pod-level verdict does not fit them:
+// are left alone, because a pod-level verdict about them would be wrong:
 //
-//   - A pod created by a StormService (the storm-service-name label the
-//     StormService controller puts on every pod it renders). These are the
-//     prefill, decode and encode pods of a disaggregated deployment, whose
-//     failures are handled per role and RoleSet by the PD router rather than
-//     by excluding one pod.
-//   - A prefill, decode or encode pod of a disaggregated deployment by its role
-//     label, whoever created it. The PD router pairs the roles within a RoleSet,
-//     and excluding every pod of one role would leave it with nothing to pair
-//     while ready pods exist: the blacklist's all-excluded fallback only covers
-//     the case where nothing is left at all. An encoder is also split off before
-//     the blacklist filter on every strategy but PD, so ignoring it here is what
-//     makes the PD strategy, which does filter the list an encoder is in, treat
-//     it the same way.
+//   - A pod with no HTTP server: a worker of a multi-node tensor-parallel group
+//     (a stormservice.orchestration.aibrix.ai/pod-group-index other than "0").
+//     Nothing is routed to it, and a probe would find it dead.
 //   - A pod that carries a ModelClaim binding (a route.claim.model.aibrix.ai/
 //     annotation). A warm pod runs one engine per claimed model, each on its
 //     own port, so a verdict about the pod would mix engines: one dead engine
 //     would take the healthy ones on the same pod out of routing.
+//   - A pod created by a StormService (the storm-service-name label the
+//     StormService controller puts on every pod it renders) that is not a
+//     prefill, decode or encode pod.
 //
-// The blacklist never records a verdict for such a pod, never creates an entry
-// for it, and the background sweeps neither probe nor score it. Allow therefore
-// always admits it. A nil pod is not ignored; callers guard nil themselves.
+// The prefill, decode and encode pods of a disaggregated deployment (PD or
+// E+PD) are tracked, whoever created them, but only by the probe sweep and the
+// request-failure source: the load-outlier sweep and the flaky re-add hold leave
+// them alone (loadScored, OnPodFlakyReAdd). Routing keeps the RoleSets whole:
+// a PD request ignores the blacklist when the pods it leaves give the PD router
+// no RoleSet to route to (the gateway's excludeBlacklistedPD), and an excluded
+// encoder only means the serving pod encodes the media itself.
+//
+// The blacklist never records a verdict for an ignored pod, never creates an
+// entry for it, and the background sweeps neither probe nor score it. Allow
+// therefore always admits it. A nil pod is not ignored; callers guard nil
+// themselves.
 func ignoredPod(pod *v1.Pod) bool {
 	if pod == nil {
 		return false
 	}
-	if _, ok := pod.Labels[ctrlconstants.StormServiceNameLabelKey]; ok {
-		return true
-	}
-	if isPDRolePod(pod) {
+	if !pd.IsPodWithHTTPServer(pod) {
 		return true
 	}
 	for key := range pod.Annotations {
@@ -67,7 +65,11 @@ func ignoredPod(pod *v1.Pod) bool {
 			return true
 		}
 	}
-	return false
+	if isPDRolePod(pod) {
+		return false
+	}
+	_, storm := pod.Labels[ctrlconstants.StormServiceNameLabelKey]
+	return storm
 }
 
 // isPDRolePod reports whether pod is the prefill, decode or encode leg of a
@@ -91,6 +93,27 @@ func withoutIgnored(pods []*v1.Pod) []*v1.Pod {
 	kept := pods[:0]
 	for _, pod := range pods {
 		if !ignoredPod(pod) {
+			kept = append(kept, pod)
+		}
+	}
+	return kept
+}
+
+// loadScored reports whether the load-outlier sweep scores pod: every pod the
+// blacklist tracks except the prefill, decode and encode pods of a disaggregated
+// deployment. Their loads follow their role and the prompt-length bucket their
+// RoleSet is sized for, not their health, so a running+waiting count well above
+// their peers is not a sign of a sick pod. They are not peers either.
+func loadScored(pod *v1.Pod) bool {
+	return !ignoredPod(pod) && !isPDRolePod(pod)
+}
+
+// withoutLoadUnscored drops the pods loadScored rejects. The result shares pods'
+// backing array, as withoutIgnored's does.
+func withoutLoadUnscored(pods []*v1.Pod) []*v1.Pod {
+	kept := pods[:0]
+	for _, pod := range pods {
+		if loadScored(pod) {
 			kept = append(kept, pod)
 		}
 	}
