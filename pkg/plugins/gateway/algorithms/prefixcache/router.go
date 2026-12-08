@@ -993,9 +993,12 @@ func buildTokenizeInputFromChatRequest(chatReq *types.ChatCompletionRequest, raw
 		addSpecialTokens = *chatReq.AddSpecialTokens
 	}
 
-	addGenerationPrompt := true
-	if chatReq != nil && chatReq.AddGenerationPrompt != nil {
-		addGenerationPrompt = *chatReq.AddGenerationPrompt
+	// Left unset when the request leaves it unset, so the engine defaults it as
+	// it does for the request: vLLM rejects an explicit true next to
+	// continue_final_message, but not its own default.
+	var addGenerationPrompt *bool
+	if chatReq != nil {
+		addGenerationPrompt = chatReq.AddGenerationPrompt
 	}
 
 	returnTokenStrings := false
@@ -1019,6 +1022,14 @@ func buildTokenizeInputFromChatRequest(chatReq *types.ChatCompletionRequest, raw
 		ResponseFormat:       extras.ResponseFormat,
 		ContinueFinalMessage: extras.ContinueFinalMessage,
 	}, nil
+}
+
+// optionalBool renders an optional request flag for logging.
+func optionalBool(v *bool) string {
+	if v == nil {
+		return "unset"
+	}
+	return strconv.FormatBool(*v)
 }
 
 // rawChatTokenizePayload extracts the "messages" and "tools" arrays of a chat
@@ -1133,7 +1144,7 @@ func (k *kvSyncPrefixCacheRouter) tokenizeChatRequest(ctx *types.RoutingContext,
 		"message_count", len(chatReq.Messages),
 		"tools_included", len(input.Tools) > 0,
 		"token_count", len(result.Tokens),
-		"add_generation_prompt", input.AddGenerationPrompt,
+		"add_generation_prompt", optionalBool(input.AddGenerationPrompt),
 		"add_special_tokens", input.AddSpecialTokens)
 	return tokens
 }

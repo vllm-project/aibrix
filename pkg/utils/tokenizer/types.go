@@ -38,7 +38,7 @@ type TokenizeInput struct {
 	Messages            json.RawMessage // For chat input only: the request's raw "messages" array
 	AddSpecialTokens    bool
 	ReturnTokenStrings  bool
-	AddGenerationPrompt bool            // For chat input only
+	AddGenerationPrompt *bool           // For chat input only: sent to vLLM only when the request sets it
 	Tools               json.RawMessage // For chat input only: the request's raw "tools" array
 	// Optional chat-template fields that change the rendered prompt when present.
 	ChatTemplate       *string         // For chat input only

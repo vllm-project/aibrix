@@ -53,6 +53,7 @@ func TestSGLangAdapterPrepareTokenizeRequest(t *testing.T) {
 
 	t.Run("chat", func(t *testing.T) {
 		continueFinal := true
+		addGenerationPrompt := true
 		tmpl := "{{ messages }}"
 		req, err := adapter.PrepareTokenizeRequest(TokenizeInput{
 			Type:                 ChatInput,
@@ -64,7 +65,7 @@ func TestSGLangAdapterPrepareTokenizeRequest(t *testing.T) {
 			ContinueFinalMessage: &continueFinal,
 			ChatTemplateKwargs:   json.RawMessage(`{"enable_thinking":false}`),
 			AddSpecialTokens:     true,
-			AddGenerationPrompt:  true,
+			AddGenerationPrompt:  &addGenerationPrompt,
 			ReturnTokenStrings:   true,
 			ChatTemplate:         &tmpl,
 			MMProcessorKwargs:    json.RawMessage(`{"max_pixels":1}`),

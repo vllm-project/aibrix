@@ -155,7 +155,7 @@ func TestTokenizeChatRequest_VLLMForwardsChatTemplateFields(t *testing.T) {
 	assert.JSONEq(t, `"{{ messages }}"`, string(call.body["chat_template"]))
 	assert.JSONEq(t, `{"enable_thinking":false}`, string(call.body["chat_template_kwargs"]))
 	assert.JSONEq(t, `{"max_pixels":1024}`, string(call.body["mm_processor_kwargs"]))
-	assert.JSONEq(t, `true`, string(call.body["add_generation_prompt"]))
+	assert.NotContains(t, call.body, "add_generation_prompt", "unset in the request, vLLM defaults it")
 	assert.JSONEq(t, `"low"`, string(call.body["reasoning_effort"]))
 	assert.JSONEq(t, `[{"title":"runbook","text":"restart the pod"}]`, string(call.body["documents"]))
 	for _, key := range []string{"tool_choice", "response_format"} {
@@ -270,4 +270,22 @@ func TestTokenizeChatRequest_VLLMForwardsExactKwargsAndContinueFinalMessage(t *t
 	assert.JSONEq(t, `false`, string(call.body["add_generation_prompt"]))
 	assert.NotContains(t, call.body, "mm_processor_kwargs", "a non-object value is not forwarded")
 	assert.NotContains(t, call.body, "documents", "a non-array value is not forwarded")
+}
+
+// A request that sets continue_final_message alone reaches vLLM without an
+// add_generation_prompt, which vLLM would reject next to it if sent as true.
+func TestTokenizeChatRequest_VLLMOmitsUnsetAddGenerationPrompt(t *testing.T) {
+	server, calls := newTokenizeServer(t, []int{7, 8})
+	tok := newEngineTokenizer(t, "vllm", server.URL)
+
+	router, _ := newPrefixContextRouter(t, tok, true)
+	ctx := newChatRoutingContext(t)
+	ctx.ReqBody = []byte(`{"model":"test-model","messages":[{"role":"user","content":"hi"},` +
+		`{"role":"assistant","content":"Hel"}],"continue_final_message":true}`)
+
+	require.NotNil(t, router.kvSyncRouter.tokenizeChatRequest(ctx, tok))
+
+	call := lastChatCall(t, calls)
+	assert.JSONEq(t, `true`, string(call.body["continue_final_message"]))
+	assert.NotContains(t, call.body, "add_generation_prompt")
 }
