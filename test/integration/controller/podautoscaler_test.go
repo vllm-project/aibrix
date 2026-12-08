@@ -22,11 +22,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"sync/atomic"
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	dto "github.com/prometheus/client_model/go"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -34,10 +36,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	autoscalingv1alpha1 "github.com/vllm-project/aibrix/api/autoscaling/v1alpha1"
 	orchestrationapi "github.com/vllm-project/aibrix/api/orchestration/v1alpha1"
 	"github.com/vllm-project/aibrix/pkg/constants"
+	"github.com/vllm-project/aibrix/pkg/controller/podautoscaler"
 	controllerutils "github.com/vllm-project/aibrix/test/utils/controller"
 	"github.com/vllm-project/aibrix/test/utils/validation"
 	"github.com/vllm-project/aibrix/test/utils/wrapper"
@@ -57,6 +61,30 @@ const (
 	ReasonMissingTargetRef       = "MissingScaleTargetRef"
 	ReasonMetricsConfigError     = "MetricsConfigError"
 )
+
+func podAutoscalerWorkersIdle() error {
+	families, err := ctrlmetrics.Registry.Gather()
+	if err != nil {
+		return err
+	}
+	for _, family := range families {
+		if family.GetName() != "controller_runtime_active_workers" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			if !slices.ContainsFunc(metric.GetLabel(), func(label *dto.LabelPair) bool {
+				return label.GetName() == "controller" && label.GetValue() == "podautoscaler"
+			}) {
+				continue
+			}
+			if workers := metric.GetGauge().GetValue(); workers != 0 {
+				return fmt.Errorf("PodAutoscaler still has %g active reconcile workers", workers)
+			}
+			return nil
+		}
+	}
+	return fmt.Errorf("PodAutoscaler active workers metric is missing")
+}
 
 var _ = ginkgo.Describe("PodAutoscaler controller test", func() {
 	var ns *corev1.Namespace
@@ -348,6 +376,17 @@ var _ = ginkgo.Describe("PodAutoscaler controller test", func() {
 		}
 	}
 
+	deleteOmniPodAutoscaler := func(pa *autoscalingv1alpha1.PodAutoscaler) {
+		ginkgo.GinkgoHelper()
+		gomega.Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pa))).To(gomega.Succeed())
+		validation.WaitForPodAutoscalerDeleted(ctx, cachedClient, pa)
+
+		// After cache eviction, only a reconcile that already read the PA can
+		// still scrape it. Keep the metrics server up until that worker exits.
+		gomega.Eventually(podAutoscalerWorkersIdle,
+			podautoscaler.DefaultReconcileTimeoutDuration+time.Second, 100*time.Millisecond).Should(gomega.Succeed())
+	}
+
 	ginkgo.DescribeTable("scales a Deployment on the Omni video queue",
 		func(strategy autoscalingv1alpha1.ScalingStrategyType) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -386,7 +425,7 @@ vllm_omni:num_requests_waiting{model_name="/models/Wan"} 4
 				})
 			}
 			gomega.Expect(k8sClient.Create(ctx, pa.Obj())).To(gomega.Succeed())
-			ginkgo.DeferCleanup(k8sClient.Delete, ctx, pa.Obj())
+			ginkgo.DeferCleanup(deleteOmniPodAutoscaler, pa.Obj())
 
 			gomega.Eventually(func(g gomega.Gomega) {
 				var current appsv1.Deployment
@@ -402,6 +441,21 @@ vllm_omni:num_requests_waiting{model_name="/models/Wan"} 4
 		func(strategy autoscalingv1alpha1.ScalingStrategyType) {
 			var queue atomic.Int64
 			queue.Store(-1)
+			const (
+				failNextScrape = iota + 1
+				awaitRetry
+				retryServed
+			)
+			var cleanupScrape atomic.Int32
+			scrapeFailed := make(chan struct{})
+			scrapeRetried := make(chan struct{})
+			ginkgo.DeferCleanup(func() {
+				if cleanupScrape.Load() != 0 {
+					gomega.Expect(scrapeRetried).To(
+						gomega.BeClosed(), "the in-flight scrape should be able to retry before the metrics server closes",
+					)
+				}
+			})
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path != "/metrics" {
 					http.NotFound(w, r)
@@ -412,9 +466,17 @@ vllm_omni:num_requests_waiting{model_name="/models/Wan"} 4
 					http.Error(w, "queue unavailable", http.StatusServiceUnavailable)
 					return
 				}
+				if cleanupScrape.CompareAndSwap(failNextScrape, awaitRetry) {
+					http.Error(w, "retry during cleanup", http.StatusServiceUnavailable)
+					close(scrapeFailed)
+					return
+				}
 				_, _ = fmt.Fprintf(w, `# TYPE sglang:num_queue_reqs gauge
 sglang:num_queue_reqs{model_name="omni",stage="thinker"} %d
 `, value)
+				if cleanupScrape.CompareAndSwap(awaitRetry, retryServed) {
+					close(scrapeRetried)
+				}
 			}))
 			ginkgo.DeferCleanup(server.Close)
 			endpoint, err := url.Parse(server.URL)
@@ -442,7 +504,7 @@ sglang:num_queue_reqs{model_name="omni",stage="thinker"} %d
 			pa.Spec.ObserveWindowSeconds = ptr.To(int64(8))
 			pa.Spec.PanicWindowSeconds = ptr.To(int64(3))
 			gomega.Expect(k8sClient.Create(ctx, pa)).To(gomega.Succeed())
-			ginkgo.DeferCleanup(k8sClient.Delete, ctx, pa)
+			ginkgo.DeferCleanup(deleteOmniPodAutoscaler, pa)
 
 			expectReplicas := func(g gomega.Gomega, replicas int32) {
 				var current appsv1.Deployment
@@ -482,6 +544,12 @@ sglang:num_queue_reqs{model_name="omni",stage="thinker"} %d
 			waitForUnavailableQueue(2, previousFailures)
 			queue.Store(0)
 			waitForReplicas(1)
+
+			if strategy == autoscalingv1alpha1.APA {
+				// Enter teardown while the controller is retrying a scrape of this fixture.
+				cleanupScrape.Store(failNextScrape)
+				gomega.Eventually(scrapeFailed, 15*time.Second).Should(gomega.BeClosed())
+			}
 		},
 		ginkgo.Entry("with KPA", autoscalingv1alpha1.KPA),
 		ginkgo.Entry("with APA", autoscalingv1alpha1.APA),
