@@ -406,7 +406,7 @@ When ``config-profile: auto`` is used, the gateway evaluates the supported reque
 
 * A profile matches only when all of its supported hints match the request.
 * If no profile matches, the gateway uses ``defaultProfile`` (or ``"default"``).
-* ``promptTokens*`` uses the gateway's existing prompt text extraction and local token estimation.
+* ``promptTokens*`` estimates tokens locally from the request's plain prompt text, which counts the system prompt, instructions, role names and, unless ``AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS=false``, tool definitions as well as the messages (see :ref:`prefix_cache_aware_routing`).
 * ``maxTokens*`` reads ``max_tokens`` first, then ``max_completion_tokens`` when ``max_tokens`` is absent.
 
 Top-level fields

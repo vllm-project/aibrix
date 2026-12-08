@@ -1034,6 +1034,7 @@ func (k *kvSyncPrefixCacheRouter) tokenizeChatRequest(ctx *types.RoutingContext,
 // and PostRouteUpdate must all tokenize this way.
 func (k *kvSyncPrefixCacheRouter) tokenize(ctx *types.RoutingContext, readyPodList types.PodList) ([]byte, error) {
 	return cachedPrefixTokens(ctx, func() ([]byte, error) {
+		recordEmptyPromptText(ctx)
 		tok := k.getTokenizerForRequest(ctx, readyPodList)
 		if tok == nil {
 			return nil, fmt.Errorf("TokenizerPool not initialized for KV sync router")

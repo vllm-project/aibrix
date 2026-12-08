@@ -20,6 +20,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -206,6 +207,33 @@ func TestPromptText_UnlistedArrayDoesNotBreakTheTurnPrefix(t *testing.T) {
 			assert.True(t, strings.HasPrefix(later.Key, first.Key), "first %q\nlater %q", first.Key, later.Key)
 		})
 	}
+}
+
+// One builder serves every request, so Build must be safe to call concurrently. Run with -race.
+func TestPromptText_ConcurrentBuild(t *testing.T) {
+	b := NewPromptTextBuilder(DefaultPromptTextConfig())
+	bodies := benchmarkBodies()
+	want := make(map[string]PromptText, len(bodies))
+	for name, body := range bodies {
+		want[name] = b.Build("seq", body)
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				for name, body := range bodies {
+					got := b.Build("concurrent", body)
+					if got != want[name] {
+						t.Errorf("%s: concurrent Build differs from sequential", name)
+						return
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func TestIsBlob(t *testing.T) {

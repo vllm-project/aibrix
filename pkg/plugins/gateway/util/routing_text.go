@@ -134,7 +134,8 @@ func PromptTextConfigFromEnv() PromptTextConfig {
 }
 
 // fieldListFromEnv reads a comma-separated list, or nil when the variable is unset or empty.
-// The lists are optional, so it reads the environment directly: utils.LoadEnv warns when unset.
+// A nil list keeps the default, so the environment can replace a list with a non-empty one
+// but cannot clear it. The lists are optional, so it reads the environment directly: utils.LoadEnv warns when unset.
 func fieldListFromEnv(name string) []string {
 	var fields []string
 	for _, field := range strings.Split(strings.TrimSpace(os.Getenv(name)), ",") {
@@ -580,8 +581,9 @@ func appendQuoted(dst []byte, s string) []byte {
 const hexDigits = "0123456789abcdef"
 
 // appendEscaped writes s with only the JSON escapes that are required, so the text of a string
-// does not depend on how the client escaped it (a Python client writes é as é, others as
-// the character).
+// does not depend on how the client escaped it. Python's json module sends a non-ASCII
+// character such as é as a \u escape, most other clients send the character itself, and both
+// are written here as the character.
 func appendEscaped(dst []byte, s string) []byte {
 	start := 0
 	for i := 0; i < len(s); i++ {

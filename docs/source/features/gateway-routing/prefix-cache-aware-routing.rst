@@ -23,6 +23,8 @@ For each request, the gateway does the following:
 4. Chooses a pod from the prefix match and the pods' load, as described in :ref:`Choosing the pod <prefix_cache_choosing_pod>`.
 5. Records the chosen pod as holding the request's blocks, so later requests with the same prefix follow it.
 
+The gateway also writes the same prompt fields as plain text, without JSON syntax, for prompt-size estimates: VTC, the ``promptTokens*`` hints of config profiles, and the prompt length used by the SLO queue, in-flight tracking and PD routing. These estimates count the system prompt, instructions, role names and, while ``AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS`` is on, tool definitions, as well as the messages. In KV event sync mode, requests other than chat completions are tokenized from this plain text.
+
 Routing modes
 -------------
 
@@ -123,7 +125,7 @@ Set these variables on the gateway plugin deployment. The defaults are the built
      - Comma-separated top-level fields placed last in the prompt text, in this order: the conversation fields that grow with every turn, then the parts an engine renders after them.
    * - ``AIBRIX_PREFIX_CACHE_ROUTING_IGNORED_FIELDS``
      - ``stop,stop_sequences,include,modalities``
-     - Comma-separated top-level fields always left out of the prompt text, such as sampling parameters.
+     - Comma-separated top-level fields always left out of the prompt text, such as sampling parameters. For this and the other two field lists, an unset or empty value keeps the default: a list can be replaced, not cleared.
    * - ``AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER``
      - ``false``
      - Tokenize with the engines' own tokenizer service instead of a local tokenizer.

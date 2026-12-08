@@ -396,13 +396,12 @@ msgstr ""
 msgid ""
 "**Prompt text:** the matched text is read from the request body by its "
 "shape, the same way for every API, and includes the request's ``tools`` "
-"when present. Set ``AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS=false`` to leave "
-"tools out. In KV sync mode, chat requests are tokenized through the remote"
-" chat template, which places their ``tools``."
+"(or legacy ``functions``) when present. Set "
+"``AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS=false`` to leave them out. In KV "
+"sync mode, chat requests are tokenized through the remote chat "
+"template, which places their ``tools``."
 msgstr ""
-"**Prompt 文本：** 匹配文本按请求体的结构读取，所有 API 的处理方式相同；若请求带有 ``tools`` ，也会包含在内。设置 "
-"``AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS=false`` 可排除 tools。在 KV sync 模式下，chat "
-"请求经远程 chat 模板分词，由模板决定其 ``tools`` 的位置。"
+"**Prompt 文本：** 匹配文本按请求体的结构读取，所有 API 的处理方式相同；若请求带有 ``tools`` （或旧版的 ``functions`` ），也会包含在内。设置 ``AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS=false`` 可将其排除。在 KV sync 模式下，chat 请求经远程 chat 模板分词，由模板决定其 ``tools`` 的位置。"
 
 #: ../../source/features/gateway-routing/gateway-plugins.rst:246
 msgid ""
@@ -741,9 +740,13 @@ msgstr "若没有 profile 匹配，网关使用 ``defaultProfile`` （或 ``\"de
 
 #: ../../source/features/gateway-routing/gateway-plugins.rst:408
 msgid ""
-"``promptTokens*`` uses the gateway's existing prompt text extraction and "
-"local token estimation."
-msgstr "``promptTokens*`` 使用网关现有的 prompt 文本提取和本地 token 估算。"
+"``promptTokens*`` estimates tokens locally from the request's plain "
+"prompt text, which counts the system prompt, instructions, role names "
+"and, unless ``AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS=false``, tool "
+"definitions as well as the messages (see "
+":ref:`prefix_cache_aware_routing`)."
+msgstr ""
+"``promptTokens*`` 在本地根据请求的纯文本 prompt 估算 token 数。除了消息，它还会计入 system prompt、instructions、角色名，以及工具定义（ ``AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS=false`` 时除外）；参见 :ref:`prefix_cache_aware_routing` 。"
 
 #: ../../source/features/gateway-routing/gateway-plugins.rst:409
 msgid ""
