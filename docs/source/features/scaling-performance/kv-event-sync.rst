@@ -112,7 +112,7 @@ Add corresponding ports:
        containerPort: 5558
        protocol: TCP
 
-With ``--data-parallel-size`` above 1, vLLM rank ``r`` publishes on the event port plus ``r`` and serves replays on the replay port plus ``r``. Set the replay port to 5557 plus the number of ranks so that the two ranges do not overlap. The gateway subscribes to port 5557 and requests replays from port 5558, so with more than one rank it receives only rank 0's events.
+With ``--data-parallel-size`` above 1, vLLM rank ``r`` publishes on the event port plus ``r`` and serves replays on the replay port plus ``r``. Set the replay port to 5557 plus the number of ranks or more, so that the two ranges do not overlap, and give the pod the labels in :ref:`kv-event-sync-dp-ranks`.
 
 SGLang Configuration
 ~~~~~~~~~~~~~~~~~~~~
@@ -128,9 +128,27 @@ SGLang takes the publisher settings as one JSON argument. Use the same ports, an
 
 SGLang publishes one KV block per page, and the gateway indexes and matches prefixes in blocks of the size the events carry. With a page size of 1, SGLang's default on CUDA, every token becomes its own block in the index. Pods that serve the same model should use the same block or page size.
 
-With ``--dp-size`` or ``--attn-dp-size`` above 1, rank ``r`` binds the event port plus ``r`` and the replay port plus ``r``. Set the replay port to 5557 plus the number of ranks so that the two ranges do not overlap. The gateway subscribes to port 5557 and requests replays from port 5558, so with more than one rank it receives only rank 0's events, without replay.
+With ``--dp-size`` or ``--attn-dp-size`` above 1, rank ``r`` binds the event port plus ``r`` and the replay port plus ``r``. Set the replay port to 5557 plus the number of ranks or more, so that the two ranges do not overlap, and give the pod the labels in :ref:`kv-event-sync-dp-ranks`.
 
-The gateway tokenizes a model's requests with the engine its ready pods run. Label SGLang pods ``model.aibrix.ai/engine: sglang``, or set ``INFERENCE_ENGINE=sglang`` in the container, and set ``model.aibrix.ai/port`` to the SGLang port; without that label the gateway uses port 8000. Without ``AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT``, the gateway calls SGLang's ``/tokenize`` on that port of one of the model's pods. You can instead set that variable to the SGLang Service, for example ``http://sglang-service:30000``. The gateway sends a chat request's ``messages``, ``tools``, ``tool_choice``, ``reasoning_effort`` and ``chat_template_kwargs``, so SGLang renders them as it does for the request itself. Chat requests match SGLang's blocks only if SGLang's ``/tokenize`` accepts ``messages``. A model with no SGLang or vLLM pod and no configured endpoint gets the gateway's local tokenizer, whose tokens never match SGLang's blocks. If a model's ready pods run both engines, the gateway tokenizes with the engine that has more of them.
+.. _kv-event-sync-dp-ranks:
+
+Data-parallel ranks
+^^^^^^^^^^^^^^^^^^^
+
+Each data-parallel rank keeps its own KV cache and publishes its own events. Tell the gateway how many ranks a pod runs and where their replay ports start:
+
+.. code-block:: yaml
+
+   metadata:
+     labels:
+       model.aibrix.ai/kv-events-dp-size: "8"
+       model.aibrix.ai/kv-events-replay-port: "5600"
+
+The gateway then subscribes to ports 5557 to 5557 plus the number of ranks minus one, and requests replays from the replay port plus the rank. It indexes each rank's blocks separately, so a rank that evicts a block does not clear the copy another rank holds, and scores the pod by the rank that holds the longest prefix. The engine, not the gateway, picks the rank that serves a request. Without the labels, or when the two port ranges overlap, the gateway subscribes to rank 0 only.
+
+The gateway tokenizes a model's requests with the engine its ready pods run. Label SGLang pods ``model.aibrix.ai/engine: sglang``, or set ``INFERENCE_ENGINE=sglang`` in the container, and set ``model.aibrix.ai/port`` to the SGLang port; without that label the gateway uses port 8000. Without ``AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT``, the gateway calls SGLang's ``/tokenize`` on that port of one of the model's pods. You can instead set that variable to the SGLang Service, for example ``http://sglang-service:30000``. The gateway sends a chat request's ``messages``, ``tools``, ``tool_choice``, ``reasoning_effort``, ``response_format`` and ``chat_template_kwargs``, so SGLang renders them as it does for the request itself. Chat requests match SGLang's blocks only if SGLang's ``/tokenize`` accepts ``messages``. A model with no SGLang or vLLM pod and no configured endpoint gets the gateway's local tokenizer, whose tokens never match SGLang's blocks. If a model's ready pods run both engines, the gateway tokenizes with the engine that has more of them.
+
+SGLang caches a request that sets ``cache_salt`` apart from requests with another salt or none, and names the salt in its events. The gateway indexes SGLang's blocks under their salt and matches a request only against blocks of its own salt. vLLM requests are matched without their salt for now.
 
 For vLLM pods, the gateway sends a chat request's ``messages``, ``tools``, ``chat_template``, ``chat_template_kwargs``, ``mm_processor_kwargs``, ``continue_final_message``, ``reasoning_effort`` and ``documents``, so vLLM renders them as it does for the request itself. vLLM's ``/tokenize`` renders ``reasoning_effort`` and ``documents`` from v0.35.0. Earlier versions ignore them, so a request whose template renders them, such as gpt-oss with a non-default ``reasoning_effort`` or a RAG template with ``documents``, does not match vLLM's blocks.
 
