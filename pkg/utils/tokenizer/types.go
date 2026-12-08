@@ -53,6 +53,10 @@ type TokenizeInput struct {
 	// ReasoningEffort is sent to both engines. vLLM renders it from v0.35.0 and
 	// earlier versions ignore it.
 	ReasoningEffort json.RawMessage // For chat input only: the request's raw "reasoning_effort"
+	// ResponseFormat is the request's raw "response_format" object. SGLang renders
+	// it into the prompt for some models (gpt-oss's native encoder, Mistral
+	// templates), so the prompt it caches depends on it.
+	ResponseFormat json.RawMessage // For chat input only
 	// ContinueFinalMessage is sent to both engines when the request sets it.
 	ContinueFinalMessage *bool // For chat input only
 }
@@ -129,6 +133,7 @@ type sglangTokenizeChatRequest struct {
 	Tools                json.RawMessage `json:"tools,omitempty"`
 	ToolChoice           json.RawMessage `json:"tool_choice,omitempty"`
 	ReasoningEffort      json.RawMessage `json:"reasoning_effort,omitempty"`
+	ResponseFormat       json.RawMessage `json:"response_format,omitempty"`
 	ContinueFinalMessage *bool           `json:"continue_final_message,omitempty"`
 	ChatTemplateKwargs   json.RawMessage `json:"chat_template_kwargs,omitempty"`
 }

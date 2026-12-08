@@ -891,6 +891,7 @@ func hasPayload(raw json.RawMessage, isContainer bool, open, close byte) bool {
 type chatTokenizeExtras struct {
 	ToolChoice           json.RawMessage
 	ReasoningEffort      json.RawMessage
+	ResponseFormat       json.RawMessage
 	ContinueFinalMessage *bool
 	ChatTemplate         *string
 	ChatTemplateKwargs   json.RawMessage
@@ -968,6 +969,7 @@ func buildTokenizeInputFromChatRequest(chatReq *types.ChatCompletionRequest, raw
 		Documents:            extras.Documents,
 		ToolChoice:           extras.ToolChoice,
 		ReasoningEffort:      extras.ReasoningEffort,
+		ResponseFormat:       extras.ResponseFormat,
 		ContinueFinalMessage: extras.ContinueFinalMessage,
 	}, nil
 }
@@ -986,6 +988,7 @@ func rawChatTokenizePayload(body []byte) (messages json.RawMessage, tools json.R
 		Tools                json.RawMessage `json:"tools"`
 		ToolChoice           json.RawMessage `json:"tool_choice"`
 		ReasoningEffort      json.RawMessage `json:"reasoning_effort"`
+		ResponseFormat       json.RawMessage `json:"response_format"`
 		ContinueFinalMessage *bool           `json:"continue_final_message"`
 		ChatTemplate         *string         `json:"chat_template"`
 		ChatTemplateKwargs   json.RawMessage `json:"chat_template_kwargs"`
@@ -1000,6 +1003,7 @@ func rawChatTokenizePayload(body []byte) (messages json.RawMessage, tools json.R
 	extras.Documents = rawJSONArray(req.Documents)
 	extras.ToolChoice = bytes.TrimSpace(req.ToolChoice)
 	extras.ReasoningEffort = bytes.TrimSpace(req.ReasoningEffort)
+	extras.ResponseFormat = rawJSONObject(req.ResponseFormat)
 	extras.ContinueFinalMessage = req.ContinueFinalMessage
 	extras.ChatTemplate = req.ChatTemplate
 	// The kwargs objects are forwarded as sent: decoding them into Go values

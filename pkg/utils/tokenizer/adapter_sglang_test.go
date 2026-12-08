@@ -60,6 +60,7 @@ func TestSGLangAdapterPrepareTokenizeRequest(t *testing.T) {
 			Tools:                json.RawMessage(`[{"type":"function","function":{"name":"f"}}]`),
 			ToolChoice:           json.RawMessage(`"none"`),
 			ReasoningEffort:      json.RawMessage(`"high"`),
+			ResponseFormat:       json.RawMessage(`{"type":"json_schema","json_schema":{"name":"r","schema":{"type":"object"}}}`),
 			ContinueFinalMessage: &continueFinal,
 			ChatTemplateKwargs:   json.RawMessage(`{"enable_thinking":false}`),
 			AddSpecialTokens:     true,
@@ -72,7 +73,9 @@ func TestSGLangAdapterPrepareTokenizeRequest(t *testing.T) {
 		got := marshalRequest(t, req)
 		assert.JSONEq(t, `{"model":"m","messages":[{"role":"user","content":"hi"}],`+
 			`"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":"none",`+
-			`"reasoning_effort":"high","continue_final_message":true,`+
+			`"reasoning_effort":"high",`+
+			`"response_format":{"type":"json_schema","json_schema":{"name":"r","schema":{"type":"object"}}},`+
+			`"continue_final_message":true,`+
 			`"chat_template_kwargs":{"enable_thinking":false}}`, mustJSON(t, got))
 	})
 

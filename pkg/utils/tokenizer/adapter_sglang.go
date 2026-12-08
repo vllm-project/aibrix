@@ -89,6 +89,7 @@ func (a *sglangAdapter) PrepareTokenizeRequest(input TokenizeInput) (interface{}
 			Tools:                input.Tools,
 			ToolChoice:           input.ToolChoice,
 			ReasoningEffort:      input.ReasoningEffort,
+			ResponseFormat:       input.ResponseFormat,
 			ContinueFinalMessage: input.ContinueFinalMessage,
 			ChatTemplateKwargs:   input.ChatTemplateKwargs,
 		}, nil

@@ -98,6 +98,7 @@ const toolChoiceChatBody = `{"model":"test-model","messages":[{"role":"user","co
 	`{"type":"function","function":{"name":"g","description":"second"}}],` +
 	`"tool_choice":{"type":"function","function":{"name":"g"}},` +
 	`"reasoning_effort":"low","continue_final_message":false,` +
+	`"response_format":{"type":"json_object"},` +
 	`"chat_template":"{{ messages }}","chat_template_kwargs":{"enable_thinking":false},` +
 	`"mm_processor_kwargs":{"max_pixels":1024},` +
 	`"documents":[{"title":"runbook","text":"restart the pod"}]}`
@@ -123,6 +124,8 @@ func TestTokenizeChatRequest_SGLangForwardsChatFields(t *testing.T) {
 	assert.JSONEq(t, bothTools, string(call.body["tools"]))
 	assert.JSONEq(t, `{"type":"function","function":{"name":"g"}}`, string(call.body["tool_choice"]))
 	assert.JSONEq(t, `"low"`, string(call.body["reasoning_effort"]))
+	// SGLang renders response_format into the prompt for some models.
+	assert.JSONEq(t, `{"type":"json_object"}`, string(call.body["response_format"]))
 	assert.JSONEq(t, `false`, string(call.body["continue_final_message"]))
 	assert.JSONEq(t, `{"enable_thinking":false}`, string(call.body["chat_template_kwargs"]))
 	// Omitted so SGLang renders the messages as for a chat completion, and
@@ -155,7 +158,9 @@ func TestTokenizeChatRequest_VLLMForwardsChatTemplateFields(t *testing.T) {
 	assert.JSONEq(t, `true`, string(call.body["add_generation_prompt"]))
 	assert.JSONEq(t, `"low"`, string(call.body["reasoning_effort"]))
 	assert.JSONEq(t, `[{"title":"runbook","text":"restart the pod"}]`, string(call.body["documents"]))
-	assert.NotContains(t, call.body, "tool_choice")
+	for _, key := range []string{"tool_choice", "response_format"} {
+		assert.NotContains(t, call.body, key)
+	}
 }
 
 // TestKVSyncSGLangUsesSGLangTokenizer checks the whole KV sync path for an
