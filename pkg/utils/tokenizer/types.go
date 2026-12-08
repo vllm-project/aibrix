@@ -44,6 +44,9 @@ type TokenizeInput struct {
 	ChatTemplate       *string         // For chat input only
 	ChatTemplateKwargs json.RawMessage // For chat input only: the request's raw "chat_template_kwargs" object
 	MMProcessorKwargs  json.RawMessage // For chat input only: the request's raw "mm_processor_kwargs" object
+	// Documents is sent only to vLLM, which renders them for RAG templates from
+	// v0.35.0; SGLang's tokenize endpoint does not take them.
+	Documents json.RawMessage // For chat input only: the request's raw "documents" array
 	// ToolChoice is sent only to SGLang, whose tokenize endpoint applies it the way
 	// its chat completions do; vLLM's tokenize endpoint does not take it.
 	ToolChoice json.RawMessage // For chat input only: the request's raw "tool_choice"
@@ -99,6 +102,7 @@ type vllmTokenizeChatRequest struct {
 	ChatTemplate         *string         `json:"chat_template,omitempty"`
 	ChatTemplateKwargs   json.RawMessage `json:"chat_template_kwargs,omitempty"`
 	ReasoningEffort      json.RawMessage `json:"reasoning_effort,omitempty"`
+	Documents            json.RawMessage `json:"documents,omitempty"`
 	Tools                json.RawMessage `json:"tools,omitempty"`
 	MMProcessorKwargs    json.RawMessage `json:"mm_processor_kwargs,omitempty"`
 }

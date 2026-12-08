@@ -73,7 +73,9 @@ func TestVLLMAdapterPrepareChatTokenizeRequestTools(t *testing.T) {
 			MMProcessorKwargs:  json.RawMessage(`{"max_pixels":1024}`),
 			// gpt-oss renders it in its system header.
 			ReasoningEffort: json.RawMessage(`"high"`),
-			ToolChoice:      json.RawMessage(`"auto"`),
+			// RAG templates render them.
+			Documents:  json.RawMessage(`[{"title":"runbook","text":"restart the pod"}]`),
+			ToolChoice: json.RawMessage(`"auto"`),
 		})
 		require.NoError(t, err)
 		body, err := json.Marshal(req)
@@ -85,6 +87,7 @@ func TestVLLMAdapterPrepareChatTokenizeRequestTools(t *testing.T) {
 		assert.JSONEq(t, `{"enable_thinking":false}`, string(got["chat_template_kwargs"]))
 		assert.JSONEq(t, `{"max_pixels":1024}`, string(got["mm_processor_kwargs"]))
 		assert.JSONEq(t, `"high"`, string(got["reasoning_effort"]))
+		assert.JSONEq(t, `[{"title":"runbook","text":"restart the pod"}]`, string(got["documents"]))
 		// vLLM's tokenize endpoint does not take tool_choice.
 		assert.NotContains(t, got, "tool_choice")
 	})
@@ -101,5 +104,6 @@ func TestVLLMAdapterPrepareChatTokenizeRequestTools(t *testing.T) {
 		assert.NotContains(t, got, "chat_template_kwargs")
 		assert.NotContains(t, got, "mm_processor_kwargs")
 		assert.NotContains(t, got, "reasoning_effort")
+		assert.NotContains(t, got, "documents")
 	})
 }

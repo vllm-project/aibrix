@@ -99,7 +99,8 @@ const toolChoiceChatBody = `{"model":"test-model","messages":[{"role":"user","co
 	`"tool_choice":{"type":"function","function":{"name":"g"}},` +
 	`"reasoning_effort":"low","continue_final_message":false,` +
 	`"chat_template":"{{ messages }}","chat_template_kwargs":{"enable_thinking":false},` +
-	`"mm_processor_kwargs":{"max_pixels":1024}}`
+	`"mm_processor_kwargs":{"max_pixels":1024},` +
+	`"documents":[{"title":"runbook","text":"restart the pod"}]}`
 
 const bothTools = `[{"type":"function","function":{"name":"f","description":"first"}},` +
 	`{"type":"function","function":{"name":"g","description":"second"}}]`
@@ -126,14 +127,15 @@ func TestTokenizeChatRequest_SGLangForwardsChatFields(t *testing.T) {
 	assert.JSONEq(t, `{"enable_thinking":false}`, string(call.body["chat_template_kwargs"]))
 	// Omitted so SGLang renders the messages as for a chat completion, and
 	// fields its tokenize request does not define are not sent.
-	for _, key := range []string{"add_generation_prompt", "add_special_tokens", "chat_template", "mm_processor_kwargs", "return_token_strs"} {
+	for _, key := range []string{"add_generation_prompt", "add_special_tokens", "chat_template", "mm_processor_kwargs", "return_token_strs", "documents"} {
 		assert.NotContains(t, call.body, key)
 	}
 }
 
 // vLLM's /tokenize renders the request's tools whatever tool_choice is, as its
 // chat completions do by default; it takes the chat template fields and, from
-// v0.35.0, reasoning_effort, which gpt-oss renders in its system header.
+// v0.35.0, reasoning_effort, which gpt-oss renders in its system header, and the
+// documents RAG templates render.
 func TestTokenizeChatRequest_VLLMForwardsChatTemplateFields(t *testing.T) {
 	server, calls := newTokenizeServer(t, []int{7, 8})
 	tok := newEngineTokenizer(t, "vllm", server.URL)
@@ -152,6 +154,7 @@ func TestTokenizeChatRequest_VLLMForwardsChatTemplateFields(t *testing.T) {
 	assert.JSONEq(t, `{"max_pixels":1024}`, string(call.body["mm_processor_kwargs"]))
 	assert.JSONEq(t, `true`, string(call.body["add_generation_prompt"]))
 	assert.JSONEq(t, `"low"`, string(call.body["reasoning_effort"]))
+	assert.JSONEq(t, `[{"title":"runbook","text":"restart the pod"}]`, string(call.body["documents"]))
 	assert.NotContains(t, call.body, "tool_choice")
 }
 
@@ -251,7 +254,8 @@ func TestTokenizeChatRequest_VLLMForwardsExactKwargsAndContinueFinalMessage(t *t
 	ctx := newChatRoutingContext(t)
 	ctx.ReqBody = []byte(`{"model":"test-model","messages":[{"role":"user","content":"hi"},` +
 		`{"role":"assistant","content":"Hel"}],"add_generation_prompt":false,"continue_final_message":true,` +
-		`"chat_template_kwargs":{"seed":9007199254740993},"mm_processor_kwargs":"not-an-object"}`)
+		`"chat_template_kwargs":{"seed":9007199254740993},"mm_processor_kwargs":"not-an-object",` +
+		`"documents":{"text":"not an array"}}`)
 
 	require.NotNil(t, router.kvSyncRouter.tokenizeChatRequest(ctx, tok))
 
@@ -260,4 +264,5 @@ func TestTokenizeChatRequest_VLLMForwardsExactKwargsAndContinueFinalMessage(t *t
 	assert.JSONEq(t, `true`, string(call.body["continue_final_message"]))
 	assert.JSONEq(t, `false`, string(call.body["add_generation_prompt"]))
 	assert.NotContains(t, call.body, "mm_processor_kwargs", "a non-object value is not forwarded")
+	assert.NotContains(t, call.body, "documents", "a non-array value is not forwarded")
 }

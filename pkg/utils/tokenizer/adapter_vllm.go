@@ -88,6 +88,7 @@ func (va *vllmAdapter) PrepareTokenizeRequest(input TokenizeInput) (interface{},
 			ChatTemplate:        input.ChatTemplate,
 			ChatTemplateKwargs:  input.ChatTemplateKwargs,
 			ReasoningEffort:     input.ReasoningEffort,
+			Documents:           input.Documents,
 			MMProcessorKwargs:   input.MMProcessorKwargs,
 			// vLLM rejects it together with an explicit add_generation_prompt,
 			// as its chat completions do, so it is sent as the request set it.

@@ -907,6 +907,7 @@ type chatTokenizeExtras struct {
 	ChatTemplate         *string
 	ChatTemplateKwargs   json.RawMessage
 	MMProcessorKwargs    json.RawMessage
+	Documents            json.RawMessage
 }
 
 // buildTokenizeInputFromChatRequest converts ChatCompletionRequest to TokenizeInput
@@ -976,6 +977,7 @@ func buildTokenizeInputFromChatRequest(chatReq *types.ChatCompletionRequest, raw
 		ChatTemplate:         extras.ChatTemplate,
 		ChatTemplateKwargs:   extras.ChatTemplateKwargs,
 		MMProcessorKwargs:    extras.MMProcessorKwargs,
+		Documents:            extras.Documents,
 		ToolChoice:           extras.ToolChoice,
 		ReasoningEffort:      extras.ReasoningEffort,
 		ContinueFinalMessage: extras.ContinueFinalMessage,
@@ -1000,18 +1002,14 @@ func rawChatTokenizePayload(body []byte) (messages json.RawMessage, tools json.R
 		ChatTemplate         *string         `json:"chat_template"`
 		ChatTemplateKwargs   json.RawMessage `json:"chat_template_kwargs"`
 		MMProcessorKwargs    json.RawMessage `json:"mm_processor_kwargs"`
+		Documents            json.RawMessage `json:"documents"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		return nil, nil, extras
 	}
-	m := bytes.TrimSpace(req.Messages)
-	if len(m) > 0 && m[0] == '[' {
-		messages = m
-	}
-	t := bytes.TrimSpace(req.Tools)
-	if len(t) > 0 && t[0] == '[' {
-		tools = t
-	}
+	messages = rawJSONArray(req.Messages)
+	tools = rawJSONArray(req.Tools)
+	extras.Documents = rawJSONArray(req.Documents)
 	extras.ToolChoice = bytes.TrimSpace(req.ToolChoice)
 	extras.ReasoningEffort = bytes.TrimSpace(req.ReasoningEffort)
 	extras.ContinueFinalMessage = req.ContinueFinalMessage
@@ -1025,8 +1023,17 @@ func rawChatTokenizePayload(body []byte) (messages json.RawMessage, tools json.R
 
 // rawJSONObject returns raw if it is a JSON object, and nil otherwise.
 func rawJSONObject(raw json.RawMessage) json.RawMessage {
+	return rawJSONOpenedBy(raw, '{')
+}
+
+// rawJSONArray returns raw if it is a JSON array, and nil otherwise.
+func rawJSONArray(raw json.RawMessage) json.RawMessage {
+	return rawJSONOpenedBy(raw, '[')
+}
+
+func rawJSONOpenedBy(raw json.RawMessage, open byte) json.RawMessage {
 	raw = bytes.TrimSpace(raw)
-	if len(raw) > 0 && raw[0] == '{' {
+	if len(raw) > 0 && raw[0] == open {
 		return raw
 	}
 	return nil
