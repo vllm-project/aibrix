@@ -414,6 +414,46 @@ msgstr ""
 "数或无法解析的值使用默认值 ``1.5``。如需实际关闭该上限，可设置一个较大的值，例如 ``100``。系数越小，牺牲"
 "的前缀缓存亲和性越多，负载也越均衡。仅可通过环境变量设置。"
 
+#: ../../source/features/scaling-performance/kv-event-sync.rst:235
+msgid "Restarts and Replay"
+msgstr "重启与重放"
+
+#: ../../source/features/scaling-performance/kv-event-sync.rst:237
+msgid ""
+"The gateway keeps the sync index in memory. When the gateway starts, or "
+"another gateway replica starts, it subscribes to each Ready pod and asks "
+"the engine's replay endpoint for every batch the engine still buffers. "
+"The engine keeps only its last ``buffer_steps`` batches, 10000 by default"
+" in vLLM. After a gateway restart, the index therefore lacks the blocks "
+"stored before that window, and every block stored under one of them, "
+"until the engine stores them again. Requests for those prefixes are "
+"routed as misses. Configure the replay endpoint, and size the buffer to "
+"cover how long blocks stay in the engine's cache. "
+"``aibrix_kvcache_sync_blocks_skipped_unknown_parent_total``, labeled by "
+"``model``, counts the blocks left out because their parent block is not "
+"in the index. It rises after a gateway restart whose replay could not "
+"reach back far enough, and when events are lost."
+msgstr ""
+"网关将 sync 索引保存在内存中。网关启动或另一个网关副本启动时，它会订阅每个就绪 Pod，并向引擎的 replay "
+"端点请求引擎仍缓存的所有批次。引擎只保留最近 ``buffer_steps`` 个批次，vLLM 默认为 10000 "
+"个。因此网关重启后，索引中缺少在该窗口之前存储的 block，以及存储在其中任一 block "
+"之下的所有 block，直到引擎再次存储它们为止。这些前缀的请求会按未命中进行路由。请配置 replay "
+"端点，并让缓冲区大小足以覆盖 block 在引擎 cache 中停留的时长。 "
+"``aibrix_kvcache_sync_blocks_skipped_unknown_parent_total`` （以 ``model`` "
+"为标签）统计因父 block 不在索引中而未被加入的 block 数。当网关重启后的重放无法追溯到足够早的批次，或事件丢失时，该指标会上升。"
+
+#: ../../source/features/scaling-performance/kv-event-sync.rst:239
+msgid ""
+"When an engine restarts, the gateway drops the pod's entries and "
+"rebuilds them from the new engine's events. It detects a container "
+"restart from the pod's restart count, and an engine restart within the "
+"container from the engine's batch numbering starting over: a batch "
+"numbered 0, or one more than 1024 batches behind the last one received."
+msgstr ""
+"引擎重启时，网关会删除该 Pod 的条目，并根据新引擎的事件重新构建。网关通过 Pod "
+"的重启次数检测容器重启，并通过引擎的批次编号重新开始来检测容器内的引擎重启：即编号为 0 "
+"的批次，或比最近收到的批次落后超过 1024 个的批次。"
+
 #: ../../source/features/scaling-performance/kv-event-sync.rst:213
 msgid "Event Types"
 msgstr "事件类型"
@@ -568,6 +608,14 @@ msgid ""
 "``pod_key``, such as ``aibrix_kvcache_zmq_connection_status`` and "
 "``aibrix_kvcache_zmq_replay_failures_total``"
 msgstr "关注网关的 ``aibrix_kvcache_zmq_*`` 指标（以 ``pod_key`` 为标签），例如 ``aibrix_kvcache_zmq_connection_status`` 和 ``aibrix_kvcache_zmq_replay_failures_total``"
+
+#: ../../source/features/scaling-performance/kv-event-sync.rst:368
+msgid ""
+"Watch ``aibrix_kvcache_sync_blocks_skipped_unknown_parent_total`` after a"
+" gateway restart, as described in Restarts and Replay"
+msgstr ""
+"网关重启后关注 ``aibrix_kvcache_sync_blocks_skipped_unknown_parent_total`` "
+"，详见“重启与重放”一节"
 
 #: ../../source/features/scaling-performance/kv-event-sync.rst:339
 msgid "Track prefix cache hit rates in Grafana"

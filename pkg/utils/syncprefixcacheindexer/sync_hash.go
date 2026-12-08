@@ -26,9 +26,22 @@ import (
 	"time"
 
 	"github.com/cespare/xxhash/v2"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/vllm-project/aibrix/pkg/utils"
 	"k8s.io/klog/v2"
 )
+
+// blocksSkippedUnknownParent counts the stored blocks the index could not add
+// because their parent block was never indexed. The index hashes each block
+// from its parent's hash, so such a block, and every block chained under it,
+// stays out of the index until the engine stores it again. It rises after a
+// gateway restart whose replay could not reach back to the parents, and when
+// events are lost.
+var blocksSkippedUnknownParent = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "aibrix_kvcache_sync_blocks_skipped_unknown_parent_total",
+	Help: "Stored KV blocks not indexed because their parent block is not in the sync index.",
+}, []string{"model"})
 
 const (
 	defaultMaxContexts             = 1000
@@ -391,8 +404,9 @@ func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 		ph, exists := hashMapping.engineToAibrix[*event.ParentBlockHash]
 		if !exists {
 			// Chaining from the seed would index this suffix as a full prefix, so skip it.
-			klog.Warningf("block stored event has unknown parent, skipping: model=%s, lora_id=%d, parent=%d, blocks=%d",
-				event.ModelName, event.LoraID, *event.ParentBlockHash, len(event.BlockHashes))
+			blocksSkippedUnknownParent.WithLabelValues(event.ModelName).Add(float64(len(event.BlockHashes)))
+			klog.Warningf("block stored event has unknown parent, skipping: model=%s, lora_id=%d, pod=%s, parent=%d, blocks=%d",
+				event.ModelName, event.LoraID, event.SourcePod, *event.ParentBlockHash, len(event.BlockHashes))
 			return nil
 		}
 		parentAibrixHash = ph

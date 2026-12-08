@@ -393,8 +393,10 @@ func (c *ZMQClient) processMessage() error {
 //
 // The apply is guarded so the event view stays consistent with the publisher:
 // a replayed batch at or below lastSeq is a duplicate and is dropped, a live
-// batch at sequence 0 after prior traffic conservatively resets the view,
-// and a live batch beyond lastSeq+1 asks for the missing batches, including
+// batch at sequence 0 after prior traffic, or further below the last live
+// sequence than the pending window, means the publisher restarted and resets
+// the view, and a live batch beyond
+// lastSeq+1 asks for the missing batches, including
 // at cold start. Replay can begin at the publisher buffer's oldest batch when
 // no batch has been applied yet. Sequence numbers advance within each stream.
 func (c *ZMQClient) applyEventBatch(seq int64, payload []byte, replay bool) (int, error) {
@@ -402,11 +404,7 @@ func (c *ZMQClient) applyEventBatch(seq int64, payload []byte, replay bool) (int
 	defer c.applyMu.Unlock()
 
 	lastSeq := c.GetLastSequence()
-	if !replay && seq == 0 && (lastSeq >= 0 || c.lastLiveSeq >= 0) {
-		// vLLM uses count() starting at zero. Without a publisher epoch,
-		// a duplicated live zero cannot be distinguished from a restart;
-		// clearing is safer than retaining the previous engine's view.
-		// Prior traffic includes cold-start batches held pending replay.
+	if !replay && c.publisherRestartedLocked(seq, lastSeq) {
 		c.resetEventStreamLocked()
 		lastSeq = -1
 	} else if lastSeq >= 0 && seq <= lastSeq {
@@ -446,6 +444,24 @@ func (c *ZMQClient) applyEventBatch(seq int64, payload []byte, replay bool) (int
 	c.setLastSequence(seq)
 	numEvents += c.drainPendingLocked()
 	return numEvents, nil
+}
+
+// publisherRestartedLocked reports whether a live batch at seq shows that the
+// publisher restarted and began a new sequence space. Callers hold applyMu.
+//
+// vLLM and SGLang number batches with count() from zero. Without a publisher
+// epoch, a duplicated live zero cannot be distinguished from a restart;
+// clearing is safer than retaining the previous engine's view. Prior traffic
+// includes cold-start batches held pending replay. A subscriber can also miss
+// the restarted publisher's first batches, which ZMQ drops while it
+// reconnects, and see a later one first. A live batch slightly behind the last
+// one is handled as stale or out of order, as within the window gap repair
+// buffers; one further behind than that window comes from a new sequence space.
+func (c *ZMQClient) publisherRestartedLocked(seq, lastSeq int64) bool {
+	if seq == 0 {
+		return lastSeq >= 0 || c.lastLiveSeq >= 0
+	}
+	return c.lastLiveSeq >= 0 && seq+int64(maxPendingBatches) < c.lastLiveSeq
 }
 
 // bufferPendingLocked holds an out-of-order batch until the missing sequences

@@ -231,6 +231,13 @@ Relevant environment variables:
      - ``1.5``
      - Matched pods with more than ``max(c, 1) × (mean + 1)`` running requests are skipped, where ``c`` is this factor. Applies only when ``prefix-cache`` routes on its own, with the auto-blend off (``AIBRIX_ROUTING_AUTO_BLEND_LOAD_BALANCE_WEIGHT=0``). Unlike the standard-deviation check, it applies to pools of any size. A factor between ``0`` and ``1`` is treated as ``1``; ``0``, negative or unparsable values use the default ``1.5``. To effectively disable the cap, set a large value such as ``100``. Lower values give up more prefix-cache affinity for a more even load. Set by environment only.
 
+Restarts and Replay
+-------------------
+
+The gateway keeps the sync index in memory. When the gateway starts, or another gateway replica starts, it subscribes to each Ready pod and asks the engine's replay endpoint for every batch the engine still buffers. The engine keeps only its last ``buffer_steps`` batches, 10000 by default in vLLM. After a gateway restart, the index therefore lacks the blocks stored before that window, and every block stored under one of them, until the engine stores them again. Requests for those prefixes are routed as misses. Configure the replay endpoint, and size the buffer to cover how long blocks stay in the engine's cache. ``aibrix_kvcache_sync_blocks_skipped_unknown_parent_total``, labeled by ``model``, counts the blocks left out because their parent block is not in the index. It rises after a gateway restart whose replay could not reach back far enough, and when events are lost.
+
+When an engine restarts, the gateway drops the pod's entries and rebuilds them from the new engine's events. It detects a container restart from the pod's restart count, and an engine restart within the container from the engine's batch numbering starting over: a batch numbered 0, or one more than 1024 batches behind the last one received.
+
 Event Types
 -----------
 
@@ -358,6 +365,7 @@ Best Practices
    
    - Enable prefix cache metrics for visibility
    - Watch the gateway's ``aibrix_kvcache_zmq_*`` metrics, labeled by ``pod_key``, such as ``aibrix_kvcache_zmq_connection_status`` and ``aibrix_kvcache_zmq_replay_failures_total``
+   - Watch ``aibrix_kvcache_sync_blocks_skipped_unknown_parent_total`` after a gateway restart, as described in Restarts and Replay
    - Track prefix cache hit rates in Grafana
 
 3. **Resource Planning**:

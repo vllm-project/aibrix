@@ -1469,3 +1469,57 @@ func TestZMQClientRecoversAfterPublisherRestart(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, []int64{300}, stored.BlockHashes)
 }
+
+// TestZMQClientDetectsRestartAfterMissedFirstBatches covers a publisher that
+// restarted while the subscription stayed up, whose first batches were dropped
+// while the subscriber reconnected: a live batch further below the last live
+// sequence than the pending window starts a new sequence space, clears the
+// stale view and asks for the batches before it. A batch within the window is
+// still handled as stale.
+func TestZMQClientDetectsRestartAfterMissedFirstBatches(t *testing.T) {
+	oldLimit := maxPendingBatches
+	maxPendingBatches = 2
+	defer func() { maxPendingBatches = oldLimit }()
+
+	handler := NewMockEventHandler()
+	client := NewZMQClient(&ZMQClientConfig{
+		PodKey:         "test-pod",
+		ModelName:      "test-model",
+		ReconnectDelay: 10 * time.Millisecond,
+	}, handler)
+	defer client.Stop()
+
+	apply := func(seq int64, hash int64, replay bool) {
+		t.Helper()
+		_, err := client.applyEventBatch(seq, encodeBlockStored(t, hash), replay)
+		require.NoError(t, err)
+	}
+
+	for seq := int64(0); seq <= 5; seq++ {
+		apply(seq, 100+seq, false)
+	}
+	// Within the window below the last live batch: stale, not a restart.
+	apply(3, 999, false)
+	require.Len(t, handler.GetEvents(), 6)
+	require.Equal(t, int64(5), client.GetLastSequence())
+
+	// The restarted publisher's batches 0 and 1 were missed.
+	apply(2, 300, false)
+	events := handler.GetEvents()
+	require.Len(t, events, 7, "only the clear: batch 2 waits for batches 0 and 1")
+	_, cleared := events[6].(*AllBlocksClearedEvent)
+	require.True(t, cleared, "the stale pod view must be cleared on restart")
+	require.Equal(t, int64(-1), client.GetLastSequence())
+
+	// The replay from the new publisher fills in 0 and 1, then 2 applies.
+	apply(0, 301, true)
+	apply(1, 302, true)
+	require.Equal(t, int64(2), client.GetLastSequence())
+	var hashes []int64
+	for _, event := range handler.GetEvents()[7:] {
+		stored, ok := event.(*BlockStoredEvent)
+		require.True(t, ok)
+		hashes = append(hashes, stored.BlockHashes...)
+	}
+	require.Equal(t, []int64{301, 302, 300}, hashes)
+}
