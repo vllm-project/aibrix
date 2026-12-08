@@ -155,13 +155,12 @@ func newRoleSetIndexAllocator(existing []*orchestrationv1alpha1.RoleSet) *roleSe
 
 func (a *roleSetIndexAllocator) Next() int {
 	for {
-		if _, occupied := a.used[a.next]; !occupied {
-			idx := a.next
+		idx := a.next
+		a.next++
+		if _, occupied := a.used[idx]; !occupied {
 			a.used[idx] = struct{}{}
-			a.next++
 			return idx
 		}
-		a.next++
 	}
 }
 
