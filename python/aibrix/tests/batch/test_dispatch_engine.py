@@ -1011,10 +1011,13 @@ async def test_adaptive_concurrency_max_scales_with_source_capacity():
     controller.update_capacity(CapacitySignal(count=1, version=1))
     assert controller.limit() == 10
 
+    # Growth from 1 to 5 endpoints raises the limit to ceil(10 * 5 / 1) = 50,
+    # the max limit scaled to 5 of 10 endpoints, instead of probing up from 10.
     controller.update_capacity(CapacitySignal(count=5, version=2))
+    assert controller.limit() == 50
     for _ in range(8):
         controller.on_complete(healthy)
-    assert controller.limit() == 13
+    assert controller.limit() == 50
 
 
 @pytest.mark.asyncio
