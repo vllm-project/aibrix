@@ -33,7 +33,8 @@ const (
 	// KVEventsDPSizeLabel is the number of data-parallel ranks that publish KV
 	// events, each with its own KV cache: SGLang with --dp or
 	// --enable-dp-attention binds rank r's publisher on the base port + r and its
-	// replay endpoint on the replay base port + r. Unset means 1.
+	// replay endpoint on the replay base port + r. Unset means 1; above 64, the
+	// gateway subscribes to rank 0 only.
 	// Example: "model.aibrix.ai/kv-events-dp-size": "8"
 	KVEventsDPSizeLabel = "model.aibrix.ai/kv-events-dp-size"
 

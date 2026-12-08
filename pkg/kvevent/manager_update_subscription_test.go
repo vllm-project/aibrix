@@ -449,10 +449,13 @@ func TestPodDPLayout(t *testing.T) {
 		"ranks overlap 5558":  {map[string]string{constants.KVEventsDPSizeLabel: "2"}, dpLayout{size: 1, replayBase: 5558}},
 		"replay inside range": {map[string]string{constants.KVEventsDPSizeLabel: "8", constants.KVEventsReplayPortLabel: "5560"}, dpLayout{size: 1, replayBase: 5560}},
 		"bad size":            {map[string]string{constants.KVEventsDPSizeLabel: "zero"}, dpLayout{size: 1, replayBase: 5558}},
+		"largest size":        {map[string]string{constants.KVEventsDPSizeLabel: "64", constants.KVEventsReplayPortLabel: "5700"}, dpLayout{size: 64, replayBase: 5700}},
+		"size above cap":      {map[string]string{constants.KVEventsDPSizeLabel: "65", constants.KVEventsReplayPortLabel: "5700"}, dpLayout{size: 1, replayBase: 5700}},
+		"size wraps ports":    {map[string]string{constants.KVEventsDPSizeLabel: "9223372036854775807", constants.KVEventsReplayPortLabel: "5700"}, dpLayout{size: 1, replayBase: 5700}},
 		"bad port":            {map[string]string{constants.KVEventsReplayPortLabel: "70000"}, dpLayout{size: 1, replayBase: 5558}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			assert.Equal(t, tc.want, podDPLayout(tc.labels))
+			assert.Equal(t, tc.want, podDPLayout("default/pod", tc.labels))
 		})
 	}
 }
