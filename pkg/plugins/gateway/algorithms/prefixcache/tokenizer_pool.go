@@ -82,7 +82,9 @@ func (e *tokenizerEntry) usable(pods []*v1.Pod) bool {
 	}
 	for _, pod := range pods {
 		if pod.Status.PodIP == e.podIP {
-			return true
+			// A pod relabeled to another engine keeps its IP, but the tokenizer
+			// speaks the tokenize API of the engine it was created for.
+			return podEngine(pod) == e.engine
 		}
 	}
 	return false
@@ -601,8 +603,8 @@ func isVLLMPod(pod *v1.Pod) bool {
 
 // podEngine returns the engine with a tokenize API that a pod runs, vllm or
 // sglang, or "" if it runs neither. An engine label, annotation or
-// INFERENCE_ENGINE value of vllm or sglang decides; otherwise a container port
-// of 8000 is taken to mean vLLM.
+// INFERENCE_ENGINE value of vllm or sglang, in any case, decides; otherwise a
+// container port of 8000 is taken to mean vLLM.
 func podEngine(pod *v1.Pod) string {
 	// Check labels
 	// Only KV Event Sync constants are defined in pkg/constants
@@ -655,9 +657,10 @@ func configuredEndpointEngine(value string) string {
 	return ""
 }
 
-// tokenizeEngine returns value if it names an engine the pool can tokenize
-// with, and "" otherwise.
+// tokenizeEngine returns the engine value names, ignoring case, if the pool can
+// tokenize with it, and "" otherwise.
 func tokenizeEngine(value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
 	switch value {
 	case vllmEngine, sglangEngine:
 		return value

@@ -19,8 +19,10 @@ package prefixcache
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -544,6 +546,38 @@ func TestTokenizerPoolMovesOffAPodThatLeft(t *testing.T) {
 	assert.Len(t, pool.tokenizers, 1)
 }
 
+// A pod relabeled to another engine keeps its IP, but its cached tokenizer
+// speaks the old engine's API: the pool replaces it with one for the new engine.
+func TestTokenizerPoolRebuildsOnEngineRelabel(t *testing.T) {
+	resetPrometheusRegistry()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"tokens":[],"count":0}`))
+	}))
+	defer server.Close()
+	host, port, err := net.SplitHostPort(strings.TrimPrefix(server.URL, "http://"))
+	require.NoError(t, err)
+
+	pod := createTestPod("pod-a", "m", "vllm", true)
+	pod.Status.PodIP = host
+	pod.Labels[constants.ModelLabelPort] = port
+	pool := NewTokenizerPool(TokenizerPoolConfig{
+		EnableVLLMRemote: true, MaxTokenizersPerPool: 10, DefaultTokenizer: &mockTokenizer{},
+		EndpointTemplate: "http://%s:" + port,
+	}, nil)
+	defer func() { assert.NoError(t, pool.Close()) }()
+
+	first := pool.GetTokenizer("m", []*v1.Pod{&pod})
+	require.Equal(t, vllmEngine, pool.tokenizers["m"].engine)
+	assert.Same(t, first, pool.GetTokenizer("m", []*v1.Pod{&pod}), "an unchanged pod keeps its tokenizer")
+
+	relabeled := pod.DeepCopy()
+	relabeled.Labels[constants.ModelLabelEngine] = "sglang"
+	second := pool.GetTokenizer("m", []*v1.Pod{relabeled})
+	assert.NotSame(t, first, second)
+	assert.Equal(t, sglangEngine, pool.tokenizers["m"].engine)
+	assert.Len(t, pool.tokenizers, 1)
+}
+
 func TestTokenizerPoolMaxSize(t *testing.T) {
 	resetPrometheusRegistry()
 
@@ -1053,6 +1087,8 @@ func TestPodEngine(t *testing.T) {
 
 	assert.Equal(t, vllmEngine, podEngine(withLabel("vllm", 0)))
 	assert.Equal(t, sglangEngine, podEngine(withLabel("sglang", 0)))
+	assert.Equal(t, sglangEngine, podEngine(withLabel("SGLang", 8000)), "the label is matched ignoring case")
+	assert.Equal(t, vllmEngine, podEngine(withLabel("vLLM", 0)))
 	assert.Equal(t, sglangEngine, podEngine(withLabel("sglang", 8000)), "an sglang label wins over the vLLM port default")
 	assert.Equal(t, sglangEngine, podEngine(&sglangEnv), "INFERENCE_ENGINE=sglang wins over the vLLM port default")
 	assert.Equal(t, vllmEngine, podEngine(withLabel("other", 8000)), "port 8000 still defaults to vLLM")
