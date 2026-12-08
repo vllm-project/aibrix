@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math/rand"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -344,6 +345,10 @@ func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 	if len(event.BlockHashes) == 0 {
 		return nil
 	}
+	if len(event.Tokens) == 0 {
+		s.addTierToKnownBlocks(event)
+		return nil
+	}
 	if len(event.BlockHashes) != len(event.Tokens) {
 		return fmt.Errorf("block hashes and tokens length mismatch: %d vs %d", len(event.BlockHashes), len(event.Tokens))
 	}
@@ -376,7 +381,7 @@ func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 	// events (vLLM hybrid models) carry a single short block, so a multi-block
 	// event's size wins, and the smaller one if groups differ. Until then the
 	// longest single block wins, as a partial block is never the longer one.
-	if size := int64(len(event.Tokens[0])); size > 0 && (event.Medium == "" || event.Medium == MediumGPU) {
+	if size := int64(len(event.Tokens[0])); size > 0 && tierOf(event.Medium) == tierGPU {
 		current := contextData.blockSize.Load()
 		multi := len(event.Tokens) > 1
 		fromMulti := contextData.blockSizeFromMulti
@@ -460,6 +465,51 @@ func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 	}
 
 	return nil
+}
+
+// addTierToKnownBlocks handles a BlockStored event that carries no tokens, as
+// vLLM's offloading connector sends for a block it copies to CPU or storage
+// unless self_describing_kv_events is set: only the block hash and the tier.
+// Without tokens the block's prefix hash cannot be computed, so the tier is
+// added only to blocks the index already holds, typically from the GPU store
+// of the same block; other blocks are left out. Like BlockRemoved, the event
+// does not name the adapter, so each block is found in every context of the
+// model that indexed it.
+func (s *SyncPrefixHashTable) addTierToKnownBlocks(event BlockStored) {
+	byContext := make(map[ModelContext][]int64)
+	s.blockIndexMu.RLock()
+	for _, engineBlockHash := range event.BlockHashes {
+		for _, ctx := range s.blockIndex[engineBlockHash] {
+			if ctx.ModelName == event.ModelName {
+				byContext[ctx] = append(byContext[ctx], engineBlockHash)
+			}
+		}
+	}
+	s.blockIndexMu.RUnlock()
+
+	tier := tierBit(event.Medium, event.GroupIdx)
+	for ctx, blockHashes := range byContext {
+		value, exists := s.contextMap.Load(ctx)
+		if !exists {
+			continue
+		}
+		contextData := value.(*ContextData)
+		if contextData.markedForEviction.Load() {
+			continue
+		}
+
+		contextData.mappingMu.Lock()
+		contextData.prefixMu.Lock()
+		prefixStore := contextData.prefixStore
+		for _, engineBlockHash := range blockHashes {
+			if aibrixHash, ok := contextData.hashMapping.engineToAibrix[engineBlockHash]; ok {
+				s.addPrefixToPodLocked(prefixStore, aibrixHash, event.SourcePod, tier)
+			}
+		}
+		prefixStore.lastAccess.Store(time.Now().Unix())
+		contextData.prefixMu.Unlock()
+		contextData.mappingMu.Unlock()
+	}
 }
 
 // ProcessBlockRemoved handles BlockRemoved events
@@ -831,20 +881,26 @@ func (s *SyncPrefixHashTable) addPrefixToPodLocked(prefixStore *PrefixStore, pre
 // tierBit returns the PodInfo.tiers bit of a storage tier in a KV-cache
 // group. An unspecified group (-1) is group 0.
 func tierBit(medium string, groupIdx int64) uint64 {
-	tier := tierOther
-	switch medium {
-	case "", MediumGPU:
-		tier = tierGPU
-	case MediumCPU, "CPU_PINNED": // SGLang's name for host memory
-		tier = tierCPU
-	case MediumStorage, "DISK": // SGLang's name for its disk tier
-		tier = tierStorage
-	}
+	tier := tierOf(medium)
 	var group int64
 	if groupIdx > 0 {
 		group = groupIdx % maxTrackedGroups
 	}
 	return uint64(1) << (uint(group)*numTiers + uint(tier))
+}
+
+// tierOf returns the tier of a medium name, ignoring case: publishers do not
+// all spell it in upper case.
+func tierOf(medium string) int {
+	switch strings.ToUpper(strings.TrimSpace(medium)) {
+	case "", MediumGPU:
+		return tierGPU
+	case MediumCPU, "CPU_PINNED": // SGLang's name for host memory
+		return tierCPU
+	case MediumStorage, "DISK": // SGLang's name for its disk tier
+		return tierStorage
+	}
+	return tierOther
 }
 
 // weight returns the routing score weight of the fastest tier holding the
@@ -866,12 +922,10 @@ func (p *PodInfo) weight() float64 {
 // without tier information (empty medium, e.g. from older vLLM or the plain
 // AddPrefix path) score at full strength to preserve legacy behavior.
 func mediumWeight(medium string) float64 {
-	switch medium {
-	case MediumGPU:
-		return 1.0
-	case MediumCPU:
+	switch tierOf(medium) {
+	case tierCPU:
 		return 0.5
-	case MediumStorage:
+	case tierStorage:
 		return 0.25
 	default:
 		return 1.0

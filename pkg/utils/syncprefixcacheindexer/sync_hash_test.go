@@ -1065,6 +1065,8 @@ func TestEventValidation(t *testing.T) {
 			wantError: true,
 		},
 		{
+			// vLLM's offloading connector sends only hashes and the tier;
+			// the tier is added to blocks already indexed, not an error.
 			name: "nil tokens",
 			event: BlockStored{
 				BlockHashes: []int64{1, 2},
@@ -1073,7 +1075,7 @@ func TestEventValidation(t *testing.T) {
 				LoraID:      -1,
 				SourcePod:   "pod1",
 			},
-			wantError: true,
+			wantError: false,
 		},
 	}
 

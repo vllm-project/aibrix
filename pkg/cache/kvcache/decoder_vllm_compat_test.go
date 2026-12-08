@@ -16,6 +16,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	msgpack "github.com/vmihailenco/msgpack/v5"
 )
 
 // Map-encoded events (vLLM >= #42892), each outside a batch.
@@ -211,4 +212,32 @@ func TestDecodeVLLMEventBatch(t *testing.T) {
 
 	_, ok = batch.Events[3].(*AllBlocksClearedEvent)
 	assert.True(t, ok, "event 3: got %T", batch.Events[3])
+}
+
+// vLLM's offloading connector without self_describing_kv_events publishes a
+// BlockStored that carries the hash and tier but no tokens (block_size 0). It
+// decodes with no token blocks, which the sync index takes as a tier update.
+func TestDecodeVLLMOffloadPlaceholderBlockStored(t *testing.T) {
+	hash := make([]byte, 32)
+	for i := range hash {
+		hash[i] = byte(i)
+	}
+	payload, err := msgpack.Marshal([]interface{}{1760000000.5, []interface{}{
+		map[string]interface{}{
+			"type": "BlockStored", "block_hashes": []interface{}{hash}, "parent_block_hash": nil,
+			"token_ids": []interface{}{}, "block_size": 0, "lora_id": nil, "medium": "CPU",
+			"lora_name": nil, "group_idx": 0, "locality": "LOCAL",
+		},
+	}})
+	require.NoError(t, err)
+
+	batch, err := DecodeEventBatch(payload, "m", "p")
+	require.NoError(t, err)
+	require.Len(t, batch.Events, 1)
+	ev, ok := batch.Events[0].(*BlockStoredEvent)
+	require.True(t, ok)
+	assert.Len(t, ev.BlockHashes, 1)
+	assert.Empty(t, ev.TokenIDs)
+	require.NotNil(t, ev.Medium)
+	assert.Equal(t, "CPU", *ev.Medium)
 }

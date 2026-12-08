@@ -320,3 +320,92 @@ func TestPodInfoWeight(t *testing.T) {
 		})
 	}
 }
+
+// storeTierPlaceholder sends what vLLM's offloading connector publishes for
+// block i without self_describing_kv_events: the hash and the tier, no tokens.
+func storeTierPlaceholder(t *testing.T, table *SyncPrefixHashTable, pod, medium string, i int) {
+	t.Helper()
+	require.NoError(t, table.ProcessBlockStored(BlockStored{
+		BlockHashes: []int64{int64(1000 + i)},
+		ModelName:   tierTestModel,
+		LoraID:      -1,
+		SourcePod:   pod,
+		Medium:      medium,
+		GroupIdx:    -1,
+	}))
+}
+
+// TestTierPlaceholderFollowsOffload tests that a token-less offload event adds
+// its tier to a block indexed from its GPU store, so the pod keeps the prefix
+// once the GPU copy is evicted.
+func TestTierPlaceholderFollowsOffload(t *testing.T) {
+	table := NewSyncPrefixHashTable()
+	defer table.Close()
+
+	storeTierBlock(t, table, "p1", MediumGPU, 0, 0)
+	storeTierBlock(t, table, "p1", MediumGPU, 0, 1)
+	storeTierPlaceholder(t, table, "p1", MediumCPU, 0)
+	storeTierPlaceholder(t, table, "p1", MediumStorage, 1)
+	assert.Equal(t, 100, matchTierBlocks(table, 2)["p1"], "the GPU copies are still cached")
+
+	removeTierBlock(t, table, "p1", MediumGPU, 0, 0)
+	removeTierBlock(t, table, "p1", MediumGPU, 0, 1)
+	assert.Equal(t, 37, matchTierBlocks(table, 2)["p1"], "block 0 on CPU (0.5) and block 1 on storage (0.25)")
+
+	removeTierBlock(t, table, "p1", MediumCPU, -1, 0)
+	assert.NotContains(t, matchTierBlocks(table, 2), "p1")
+}
+
+// TestTierPlaceholderOtherPod tests that a token-less offload event from
+// another pod adds that pod, as its block hash is the same, and that one for
+// a block the index never saw is ignored.
+func TestTierPlaceholderOtherPod(t *testing.T) {
+	table := NewSyncPrefixHashTable()
+	defer table.Close()
+
+	storeTierBlock(t, table, "p1", MediumGPU, 0, 0)
+	storeTierPlaceholder(t, table, "p2", MediumCPU, 0)
+	storeTierPlaceholder(t, table, "p2", MediumCPU, 7)
+
+	matched := matchTierBlocks(table, 1)
+	assert.Equal(t, 100, matched["p1"])
+	assert.Equal(t, 50, matched["p2"])
+}
+
+// TestTierPlaceholderLoraContext tests that a token-less offload event, which
+// does not name the adapter, finds the block in the adapter's context.
+func TestTierPlaceholderLoraContext(t *testing.T) {
+	table := NewSyncPrefixHashTable()
+	defer table.Close()
+
+	require.NoError(t, table.ProcessBlockStored(BlockStored{
+		BlockHashes: []int64{1000},
+		Tokens:      [][]byte{tierTestBlock(0)},
+		ModelName:   tierTestModel,
+		LoraID:      -1,
+		LoraName:    "adapter-a",
+		SourcePod:   "p1",
+		Medium:      MediumGPU,
+	}))
+	storeTierPlaceholder(t, table, "p1", MediumCPU, 0)
+	removeTierBlock(t, table, "p1", MediumGPU, 0, 0)
+
+	matched, _ := table.MatchPrefix(tierTestModel, LoraIDFromName("adapter-a"), tierTestBlock(0), map[string]struct{}{"p1": {}})
+	assert.Equal(t, 50, matched["p1"], "the CPU copy is left in the adapter's context")
+}
+
+// TestMediumIgnoresCase tests that a medium spelled in lower case gets its tier.
+func TestMediumIgnoresCase(t *testing.T) {
+	for medium, want := range map[string]float64{
+		"gpu": 1.0, "cpu": 0.5, "Cpu_Pinned": 0.5, "storage": 0.25, "disk": 0.25, " CPU ": 0.5,
+	} {
+		assert.Equal(t, want, mediumWeight(medium), medium)
+	}
+
+	table := NewSyncPrefixHashTable()
+	defer table.Close()
+	storeTierBlock(t, table, "p1", "cpu", -1, 0)
+	assert.Equal(t, 50, matchTierBlocks(table, 1)["p1"])
+	removeTierBlock(t, table, "p1", "CPU", -1, 0)
+	assert.NotContains(t, matchTierBlocks(table, 1), "p1", "a removal spelled differently clears the same tier")
+}
