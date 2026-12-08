@@ -273,6 +273,8 @@ func loadTokenizerPoolConfigFromEnv() TokenizerPoolConfig {
 		// that load-balances tokenize calls across replicas. It is optional, so
 		// read it with os.Getenv: LoadEnv would log a warning when unset.
 		FixedEndpoint: strings.TrimSpace(os.Getenv(constants.EnvPrefixCacheRemoteTokenizerEndpoint)),
+		// Optional too: the tokenize API of the configured endpoints.
+		ConfiguredEndpointEngine: configuredEndpointEngine(os.Getenv(constants.EnvPrefixCacheRemoteTokenizerEngine)),
 	}
 }
 
@@ -903,18 +905,14 @@ type chatTokenizeExtras struct {
 	ReasoningEffort      json.RawMessage
 	ContinueFinalMessage *bool
 	ChatTemplate         *string
-	ChatTemplateKwargs   map[string]interface{}
-	MMProcessorKwargs    map[string]interface{}
+	ChatTemplateKwargs   json.RawMessage
+	MMProcessorKwargs    json.RawMessage
 }
 
 // buildTokenizeInputFromChatRequest converts ChatCompletionRequest to TokenizeInput
 // using rawMsgs and tools byte slices when available to forward unmodelled fields verbatim
 // and preserve wire fidelity (#3307).
-func buildTokenizeInputFromChatRequest(chatReq *types.ChatCompletionRequest, rawMsgs json.RawMessage, tools json.RawMessage) (*tokenizer.TokenizeInput, error) {
-	return buildTokenizeInputFromChatRequestWithExtras(chatReq, rawMsgs, tools, chatTokenizeExtras{})
-}
-
-func buildTokenizeInputFromChatRequestWithExtras(chatReq *types.ChatCompletionRequest, rawMsgs json.RawMessage, tools json.RawMessage, extras chatTokenizeExtras) (*tokenizer.TokenizeInput, error) {
+func buildTokenizeInputFromChatRequest(chatReq *types.ChatCompletionRequest, rawMsgs json.RawMessage, tools json.RawMessage, extras chatTokenizeExtras) (*tokenizer.TokenizeInput, error) {
 	if len(rawMsgs) == 0 && (chatReq == nil || len(chatReq.Messages) == 0) {
 		return nil, fmt.Errorf("no messages in chat completion request")
 	}
@@ -984,28 +982,24 @@ func buildTokenizeInputFromChatRequestWithExtras(chatReq *types.ChatCompletionRe
 	}, nil
 }
 
-// rawChatPayload extracts the "messages" and "tools" arrays of a chat request body
-// in a single unmarshal pass, preserving unmodelled fields and exact wire bytes (#3307).
-func rawChatPayload(body []byte) (messages json.RawMessage, tools json.RawMessage) {
-	messages, tools, _ = rawChatTokenizePayload(body)
-	return messages, tools
-}
-
-// rawChatTokenizePayload extracts messages, tools, and optional chat-template
-// fields that change the tokens the engine produces for a chat request.
+// rawChatTokenizePayload extracts the "messages" and "tools" arrays of a chat
+// request body, and the optional fields that change the tokens the engine
+// produces for it, in a single unmarshal pass, preserving unmodelled fields and
+// exact wire bytes (#3307). messages and tools are nil when absent, null or not
+// an array.
 func rawChatTokenizePayload(body []byte) (messages json.RawMessage, tools json.RawMessage, extras chatTokenizeExtras) {
 	if len(body) == 0 {
 		return nil, nil, extras
 	}
 	var req struct {
-		Messages             json.RawMessage        `json:"messages"`
-		Tools                json.RawMessage        `json:"tools"`
-		ToolChoice           json.RawMessage        `json:"tool_choice"`
-		ReasoningEffort      json.RawMessage        `json:"reasoning_effort"`
-		ContinueFinalMessage *bool                  `json:"continue_final_message"`
-		ChatTemplate         *string                `json:"chat_template"`
-		ChatTemplateKwargs   map[string]interface{} `json:"chat_template_kwargs"`
-		MMProcessorKwargs    map[string]interface{} `json:"mm_processor_kwargs"`
+		Messages             json.RawMessage `json:"messages"`
+		Tools                json.RawMessage `json:"tools"`
+		ToolChoice           json.RawMessage `json:"tool_choice"`
+		ReasoningEffort      json.RawMessage `json:"reasoning_effort"`
+		ContinueFinalMessage *bool           `json:"continue_final_message"`
+		ChatTemplate         *string         `json:"chat_template"`
+		ChatTemplateKwargs   json.RawMessage `json:"chat_template_kwargs"`
+		MMProcessorKwargs    json.RawMessage `json:"mm_processor_kwargs"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		return nil, nil, extras
@@ -1022,24 +1016,20 @@ func rawChatTokenizePayload(body []byte) (messages json.RawMessage, tools json.R
 	extras.ReasoningEffort = bytes.TrimSpace(req.ReasoningEffort)
 	extras.ContinueFinalMessage = req.ContinueFinalMessage
 	extras.ChatTemplate = req.ChatTemplate
-	extras.ChatTemplateKwargs = req.ChatTemplateKwargs
-	extras.MMProcessorKwargs = req.MMProcessorKwargs
+	// The kwargs objects are forwarded as sent: decoding them into Go values
+	// would turn integers above 2^53 into floats.
+	extras.ChatTemplateKwargs = rawJSONObject(req.ChatTemplateKwargs)
+	extras.MMProcessorKwargs = rawJSONObject(req.MMProcessorKwargs)
 	return messages, tools, extras
 }
 
-// rawChatMessages returns the "messages" array of a chat request body exactly as sent, or nil
-// when the field is absent, null or not an array.
-func rawChatMessages(body []byte) json.RawMessage {
-	msgs, _ := rawChatPayload(body)
-	return msgs
-}
-
-// rawChatTools returns the "tools" array of a chat request body exactly as sent, or nil
-// when the field is absent, null or not an array. The raw bytes are forwarded instead of
-// re-encoding the parsed request, which would drop fields the OpenAI types do not model.
-func rawChatTools(body []byte) json.RawMessage {
-	_, tools := rawChatPayload(body)
-	return tools
+// rawJSONObject returns raw if it is a JSON object, and nil otherwise.
+func rawJSONObject(raw json.RawMessage) json.RawMessage {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) > 0 && raw[0] == '{' {
+		return raw
+	}
+	return nil
 }
 
 // tokenizeChatRequest attempts to tokenize a chat completion request using chat template.
@@ -1073,7 +1063,7 @@ func (k *kvSyncPrefixCacheRouter) tokenizeChatRequest(ctx *types.RoutingContext,
 	// the fields its tokenize API takes, so the engine renders the chat template
 	// as it does for the request itself (SGLang applies tool_choice there).
 	rawMsgs, tools, extras := rawChatTokenizePayload(ctx.ReqBody)
-	input, err := buildTokenizeInputFromChatRequestWithExtras(&chatReq, rawMsgs, tools, extras)
+	input, err := buildTokenizeInputFromChatRequest(&chatReq, rawMsgs, tools, extras)
 	if err != nil {
 		klog.V(4).InfoS("failed to build tokenize input, falling back to text",
 			"request_id", ctx.RequestID,

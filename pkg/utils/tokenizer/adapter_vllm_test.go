@@ -69,8 +69,8 @@ func TestVLLMAdapterPrepareChatTokenizeRequestTools(t *testing.T) {
 			Type:               ChatInput,
 			Messages:           messages,
 			ChatTemplate:       &tmpl,
-			ChatTemplateKwargs: map[string]interface{}{"enable_thinking": false},
-			MMProcessorKwargs:  map[string]interface{}{"max_pixels": float64(1024)},
+			ChatTemplateKwargs: json.RawMessage(`{"enable_thinking":false}`),
+			MMProcessorKwargs:  json.RawMessage(`{"max_pixels":1024}`),
 		})
 		require.NoError(t, err)
 		body, err := json.Marshal(req)

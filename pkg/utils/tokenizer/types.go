@@ -41,14 +41,15 @@ type TokenizeInput struct {
 	AddGenerationPrompt bool            // For chat input only
 	Tools               json.RawMessage // For chat input only: the request's raw "tools" array
 	// Optional chat-template fields that change the rendered prompt when present.
-	ChatTemplate       *string                // For chat input only
-	ChatTemplateKwargs map[string]interface{} // For chat input only
-	MMProcessorKwargs  map[string]interface{} // For chat input only
+	ChatTemplate       *string         // For chat input only
+	ChatTemplateKwargs json.RawMessage // For chat input only: the request's raw "chat_template_kwargs" object
+	MMProcessorKwargs  json.RawMessage // For chat input only: the request's raw "mm_processor_kwargs" object
 	// Chat request fields only SGLang's tokenize endpoint takes: it applies them
 	// the way its chat completions do. The vLLM adapter does not send them.
-	ToolChoice           json.RawMessage // For chat input only: the request's raw "tool_choice"
-	ReasoningEffort      json.RawMessage // For chat input only: the request's raw "reasoning_effort"
-	ContinueFinalMessage *bool           // For chat input only
+	ToolChoice      json.RawMessage // For chat input only: the request's raw "tool_choice"
+	ReasoningEffort json.RawMessage // For chat input only: the request's raw "reasoning_effort"
+	// ContinueFinalMessage is sent to both engines when the request sets it.
+	ContinueFinalMessage *bool // For chat input only
 }
 
 // TokenizeResult represents the result of tokenization
@@ -87,16 +88,16 @@ type vllmTokenizeCompletionRequest struct {
 
 // vllmTokenizeChatRequest represents a request to tokenize chat messages
 type vllmTokenizeChatRequest struct {
-	Model                string                 `json:"model,omitempty"`
-	Messages             json.RawMessage        `json:"messages"`
-	AddSpecialTokens     *bool                  `json:"add_special_tokens,omitempty"`
-	AddGenerationPrompt  *bool                  `json:"add_generation_prompt,omitempty"`
-	ContinueFinalMessage *bool                  `json:"continue_final_message,omitempty"`
-	ReturnTokenStrs      *bool                  `json:"return_token_strs,omitempty"`
-	ChatTemplate         *string                `json:"chat_template,omitempty"`
-	ChatTemplateKwargs   map[string]interface{} `json:"chat_template_kwargs,omitempty"`
-	Tools                json.RawMessage        `json:"tools,omitempty"`
-	MMProcessorKwargs    map[string]interface{} `json:"mm_processor_kwargs,omitempty"`
+	Model                string          `json:"model,omitempty"`
+	Messages             json.RawMessage `json:"messages"`
+	AddSpecialTokens     *bool           `json:"add_special_tokens,omitempty"`
+	AddGenerationPrompt  *bool           `json:"add_generation_prompt,omitempty"`
+	ContinueFinalMessage *bool           `json:"continue_final_message,omitempty"`
+	ReturnTokenStrs      *bool           `json:"return_token_strs,omitempty"`
+	ChatTemplate         *string         `json:"chat_template,omitempty"`
+	ChatTemplateKwargs   json.RawMessage `json:"chat_template_kwargs,omitempty"`
+	Tools                json.RawMessage `json:"tools,omitempty"`
+	MMProcessorKwargs    json.RawMessage `json:"mm_processor_kwargs,omitempty"`
 }
 
 // vllmTokenizeResponse represents the response from tokenization endpoints
@@ -116,13 +117,13 @@ type sglangTokenizeCompletionRequest struct {
 
 // sglangTokenizeChatRequest is SGLang's /tokenize request for chat messages
 type sglangTokenizeChatRequest struct {
-	Model                string                 `json:"model,omitempty"`
-	Messages             json.RawMessage        `json:"messages"`
-	Tools                json.RawMessage        `json:"tools,omitempty"`
-	ToolChoice           json.RawMessage        `json:"tool_choice,omitempty"`
-	ReasoningEffort      json.RawMessage        `json:"reasoning_effort,omitempty"`
-	ContinueFinalMessage *bool                  `json:"continue_final_message,omitempty"`
-	ChatTemplateKwargs   map[string]interface{} `json:"chat_template_kwargs,omitempty"`
+	Model                string          `json:"model,omitempty"`
+	Messages             json.RawMessage `json:"messages"`
+	Tools                json.RawMessage `json:"tools,omitempty"`
+	ToolChoice           json.RawMessage `json:"tool_choice,omitempty"`
+	ReasoningEffort      json.RawMessage `json:"reasoning_effort,omitempty"`
+	ContinueFinalMessage *bool           `json:"continue_final_message,omitempty"`
+	ChatTemplateKwargs   json.RawMessage `json:"chat_template_kwargs,omitempty"`
 }
 
 // sglangTokenizeResponse is SGLang's /tokenize response

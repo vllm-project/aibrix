@@ -61,12 +61,12 @@ func TestSGLangAdapterPrepareTokenizeRequest(t *testing.T) {
 			ToolChoice:           json.RawMessage(`"none"`),
 			ReasoningEffort:      json.RawMessage(`"high"`),
 			ContinueFinalMessage: &continueFinal,
-			ChatTemplateKwargs:   map[string]interface{}{"enable_thinking": false},
+			ChatTemplateKwargs:   json.RawMessage(`{"enable_thinking":false}`),
 			AddSpecialTokens:     true,
 			AddGenerationPrompt:  true,
 			ReturnTokenStrings:   true,
 			ChatTemplate:         &tmpl,
-			MMProcessorKwargs:    map[string]interface{}{"max_pixels": float64(1)},
+			MMProcessorKwargs:    json.RawMessage(`{"max_pixels":1}`),
 		})
 		require.NoError(t, err)
 		got := marshalRequest(t, req)

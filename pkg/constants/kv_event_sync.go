@@ -57,6 +57,11 @@ const (
 	// Format: "http://service:port" - required when using remote tokenizer
 	EnvPrefixCacheRemoteTokenizerEndpoint = "AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT"
 
+	// EnvPrefixCacheRemoteTokenizerEngine sets the tokenize API, "vllm" or
+	// "sglang", used with the fixed remote tokenizer endpoint and per-model
+	// service endpoints. Unset, they follow the engine of the model's pods.
+	EnvPrefixCacheRemoteTokenizerEngine = "AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENGINE"
+
 	// EnvPrefixCacheIncludeTools controls whether a request's "tools" field is part of
 	// the prompt text used for prefix matching. Defaults to true.
 	EnvPrefixCacheIncludeTools = "AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS"

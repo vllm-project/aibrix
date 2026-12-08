@@ -22,6 +22,7 @@ import (
 	"math/rand"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -51,7 +52,11 @@ type TokenizerPoolConfig struct {
 	DefaultTokenizer     tokenizer.Tokenizer // Default when remote fails
 	FixedEndpoint        string              // Used for every model, ahead of ModelServiceMap and pod discovery
 	ModelServiceMap      map[string]string   // Model -> Service endpoint mapping
-	Timeout              time.Duration       // Request timeout
+	// ConfiguredEndpointEngine is the tokenize API, vllm or sglang, used with
+	// FixedEndpoint and ModelServiceMap entries. Empty, they follow the engine
+	// of the model's ready pods.
+	ConfiguredEndpointEngine string
+	Timeout                  time.Duration // Request timeout
 }
 
 // tokenizerEntry represents a cached tokenizer with metadata
@@ -487,8 +492,8 @@ func (p *TokenizerPool) createRetryBackoff() time.Duration {
 // A model is expected to run on one engine. If its ready pods run both vLLM and
 // SGLang, the engine with more ready pods is used (vLLM on a tie), so every
 // request of the model is tokenized the same way. A configured endpoint is
-// spoken to with the API of that engine too, and with vLLM's when no ready pod
-// of the model shows its engine.
+// spoken to with the API of ConfiguredEndpointEngine when set, and otherwise
+// of that engine too, vLLM's when no ready pod of the model shows its engine.
 func (p *TokenizerPool) findEndpointForModel(model string, pods []*v1.Pod) (endpoint, podIP, engine string) {
 	candidates := tokenizeCandidates(model, pods)
 	engine = vllmEngine
@@ -503,13 +508,17 @@ func (p *TokenizerPool) findEndpointForModel(model string, pods []*v1.Pod) (endp
 	// Priority order for endpoint discovery:
 	// 1. Fixed endpoint (AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT), e.g. a
 	// Service that load-balances tokenize calls across replicas.
+	configuredEngine := engine
+	if p.config.ConfiguredEndpointEngine != "" {
+		configuredEngine = p.config.ConfiguredEndpointEngine
+	}
 	if p.config.FixedEndpoint != "" {
-		return p.config.FixedEndpoint, "", engine
+		return p.config.FixedEndpoint, "", configuredEngine
 	}
 
 	// 2. Service endpoint (if configured)
 	if service, exists := p.config.ModelServiceMap[model]; exists {
-		return service, "", engine
+		return service, "", configuredEngine
 	}
 
 	// 3. Direct pod endpoint. Pick a random candidate rather than the first
@@ -627,6 +636,22 @@ func podEngine(pod *v1.Pod) string {
 		}
 	}
 
+	return ""
+}
+
+// configuredEndpointEngine reads the engine set for configured tokenizer
+// endpoints from value, ignoring case. An unknown value is ignored with a
+// warning, so configured endpoints follow the engine of the model's pods.
+func configuredEndpointEngine(value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	if value == "" {
+		return ""
+	}
+	if engine := tokenizeEngine(value); engine != "" {
+		return engine
+	}
+	klog.Warningf("Ignoring %s=%q: must be %q or %q", constants.EnvPrefixCacheRemoteTokenizerEngine,
+		value, vllmEngine, sglangEngine)
 	return ""
 }
 

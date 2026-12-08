@@ -240,3 +240,24 @@ func sglangPod(name, ip, port string) *v1.Pod {
 		},
 	}
 }
+
+// The kwargs objects are forwarded byte for byte, so integers above 2^53 keep
+// their value, and continue_final_message reaches vLLM as the request set it.
+func TestTokenizeChatRequest_VLLMForwardsExactKwargsAndContinueFinalMessage(t *testing.T) {
+	server, calls := newTokenizeServer(t, []int{7, 8})
+	tok := newEngineTokenizer(t, "vllm", server.URL)
+
+	router, _ := newPrefixContextRouter(t, tok, true)
+	ctx := newChatRoutingContext(t)
+	ctx.ReqBody = []byte(`{"model":"test-model","messages":[{"role":"user","content":"hi"},` +
+		`{"role":"assistant","content":"Hel"}],"add_generation_prompt":false,"continue_final_message":true,` +
+		`"chat_template_kwargs":{"seed":9007199254740993},"mm_processor_kwargs":"not-an-object"}`)
+
+	require.NotNil(t, router.kvSyncRouter.tokenizeChatRequest(ctx, tok))
+
+	call := lastChatCall(t, calls)
+	assert.Equal(t, `{"seed":9007199254740993}`, string(call.body["chat_template_kwargs"]))
+	assert.JSONEq(t, `true`, string(call.body["continue_final_message"]))
+	assert.JSONEq(t, `false`, string(call.body["add_generation_prompt"]))
+	assert.NotContains(t, call.body, "mm_processor_kwargs", "a non-object value is not forwarded")
+}

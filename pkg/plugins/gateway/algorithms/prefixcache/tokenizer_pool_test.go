@@ -1120,3 +1120,35 @@ func TestFindEndpointForModelConfiguredEndpointEngine(t *testing.T) {
 	assert.Equal(t, "http://llama-sglang:30000", endpoint)
 	assert.Equal(t, sglangEngine, engine)
 }
+
+func TestConfiguredEndpointEngineOverride(t *testing.T) {
+	sglangPod := createTestPod("sglang-a", "llama2-7b", "sglang", true)
+	vllmPod := createTestPod("vllm-1", "llama2-7b", "vllm", true)
+
+	pool := &TokenizerPool{config: TokenizerPoolConfig{
+		FixedEndpoint:            "http://tokenizer:8000",
+		ConfiguredEndpointEngine: vllmEngine,
+	}}
+	_, _, engine := pool.findEndpointForModel("llama2-7b", []*v1.Pod{&sglangPod})
+	assert.Equal(t, vllmEngine, engine, "the override wins over the pods' engine")
+
+	pool = &TokenizerPool{config: TokenizerPoolConfig{
+		ModelServiceMap:          map[string]string{"llama2-7b": "http://llama:30000"},
+		ConfiguredEndpointEngine: sglangEngine,
+	}}
+	_, _, engine = pool.findEndpointForModel("llama2-7b", []*v1.Pod{&vllmPod})
+	assert.Equal(t, sglangEngine, engine)
+
+	// Pod discovery is not affected.
+	pool = &TokenizerPool{config: TokenizerPoolConfig{
+		EndpointTemplate:         "http://%s:8000",
+		ConfiguredEndpointEngine: vllmEngine,
+	}}
+	_, _, engine = pool.findEndpointForModel("llama2-7b", []*v1.Pod{&sglangPod})
+	assert.Equal(t, sglangEngine, engine)
+
+	assert.Equal(t, sglangEngine, configuredEndpointEngine(" SGLang "))
+	assert.Equal(t, vllmEngine, configuredEndpointEngine("vllm"))
+	assert.Equal(t, "", configuredEndpointEngine(""))
+	assert.Equal(t, "", configuredEndpointEngine("trtllm"))
+}
