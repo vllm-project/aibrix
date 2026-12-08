@@ -85,6 +85,9 @@ func (va *vllmAdapter) PrepareTokenizeRequest(input TokenizeInput) (interface{},
 			AddGenerationPrompt: &input.AddGenerationPrompt,
 			ReturnTokenStrs:     &input.ReturnTokenStrings,
 			Tools:               input.Tools,
+			ChatTemplate:        input.ChatTemplate,
+			ChatTemplateKwargs:  input.ChatTemplateKwargs,
+			MMProcessorKwargs:   input.MMProcessorKwargs,
 		}
 		if va.model != "" {
 			req.Model = va.model

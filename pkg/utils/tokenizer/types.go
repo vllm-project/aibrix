@@ -40,6 +40,10 @@ type TokenizeInput struct {
 	ReturnTokenStrings  bool
 	AddGenerationPrompt bool            // For chat input only
 	Tools               json.RawMessage // For chat input only: the request's raw "tools" array
+	// Optional chat-template fields that change the rendered prompt when present.
+	ChatTemplate       *string                // For chat input only
+	ChatTemplateKwargs map[string]interface{} // For chat input only
+	MMProcessorKwargs  map[string]interface{} // For chat input only
 }
 
 // TokenizeResult represents the result of tokenization

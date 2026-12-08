@@ -62,4 +62,37 @@ func TestVLLMAdapterPrepareChatTokenizeRequestTools(t *testing.T) {
 		require.NoError(t, json.Unmarshal(body, &got))
 		assert.JSONEq(t, string(rawMsgs), string(got["messages"]))
 	})
+
+	t.Run("chat template fields forwarded when set", func(t *testing.T) {
+		tmpl := "{{ messages }}"
+		req, err := adapter.PrepareTokenizeRequest(TokenizeInput{
+			Type:               ChatInput,
+			Messages:           messages,
+			ChatTemplate:       &tmpl,
+			ChatTemplateKwargs: map[string]interface{}{"enable_thinking": false},
+			MMProcessorKwargs:  map[string]interface{}{"max_pixels": float64(1024)},
+		})
+		require.NoError(t, err)
+		body, err := json.Marshal(req)
+		require.NoError(t, err)
+
+		var got map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(body, &got))
+		assert.JSONEq(t, `"{{ messages }}"`, string(got["chat_template"]))
+		assert.JSONEq(t, `{"enable_thinking":false}`, string(got["chat_template_kwargs"]))
+		assert.JSONEq(t, `{"max_pixels":1024}`, string(got["mm_processor_kwargs"]))
+	})
+
+	t.Run("chat template fields omitted when unset", func(t *testing.T) {
+		req, err := adapter.PrepareTokenizeRequest(TokenizeInput{Type: ChatInput, Messages: messages})
+		require.NoError(t, err)
+		body, err := json.Marshal(req)
+		require.NoError(t, err)
+
+		var got map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(body, &got))
+		assert.NotContains(t, got, "chat_template")
+		assert.NotContains(t, got, "chat_template_kwargs")
+		assert.NotContains(t, got, "mm_processor_kwargs")
+	})
 }
