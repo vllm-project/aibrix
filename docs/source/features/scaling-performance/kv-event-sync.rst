@@ -65,6 +65,9 @@ Environment Variables
    * - ``AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT``
      - -
      - Optional fixed remote tokenizer endpoint for all models. Takes precedence over per-pod discovery; point it at a Service to load-balance tokenize calls across replicas. Global: only set when all models share one tokenizer endpoint.
+   * - ``AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENGINE``
+     - -
+     - Optional tokenize API, ``vllm`` or ``sglang``, of the fixed endpoint and per-model service endpoints. Unset, they use the engine of the model's ready pods, and ``vllm`` when no ready pod shows its engine.
 
 Pod Labels
 ~~~~~~~~~~
@@ -108,6 +111,8 @@ Add corresponding ports:
      - name: kv-replay
        containerPort: 5558
        protocol: TCP
+
+With ``--data-parallel-size`` above 1, vLLM rank ``r`` publishes on the event port plus ``r`` and serves replays on the replay port plus ``r``. Set the replay port to 5557 plus the number of ranks so that the two ranges do not overlap. The gateway subscribes to port 5557 and requests replays from port 5558, so with more than one rank it receives only rank 0's events.
 
 SGLang Configuration
 ~~~~~~~~~~~~~~~~~~~~
@@ -236,10 +241,15 @@ Restarts and Replay
 
 The gateway keeps the sync index in memory. When the gateway starts, or another gateway replica starts, it subscribes to each Ready pod and asks the engine's replay endpoint for every batch the engine still buffers. The engine keeps only its last ``buffer_steps`` batches, 10000 by default in vLLM. After a gateway restart, the index therefore lacks the blocks stored before that window, and every block stored under one of them, until the engine stores them again. Requests for those prefixes are routed as misses. Configure the replay endpoint, and size the buffer to cover how long blocks stay in the engine's cache. ``aibrix_kvcache_sync_blocks_skipped_unknown_parent_total``, labeled by ``model``, counts the blocks left out because their parent block is not in the index. It rises after a gateway restart whose replay could not reach back far enough, and when events are lost.
 
-When an engine restarts, the gateway drops the pod's entries and rebuilds them from the new engine's events. It detects a container restart from the pod's restart count, and an engine restart within the container from the engine's batch numbering starting over: a batch numbered 0, or one more than 1024 batches behind the last one received.
+When an engine restarts, the gateway drops the pod's entries and rebuilds them from the new engine's events. It detects a container restart from the pod's restart count. It detects an engine restart within the container from its connection to the engine's event port closing, after which a batch numbered at or below the last one received starts a new stream, and from a batch numbered 0 or more than 1024 batches behind the last one received.
 
-Event Types
------------
+Offloaded Blocks
+----------------
+
+Engines report blocks they copy out of GPU memory with the storage tier, the ``medium`` of the event. A pod's match on a block counts fully on GPU, half in host memory (``CPU``, or SGLang's ``CPU_PINNED``), and a quarter in storage (``STORAGE``, or SGLang's ``DISK`` and ``EXTERNAL``). Tier names are matched ignoring case; an unknown tier counts like GPU. A block vLLM reports in ``REMOTE`` storage counts as storage for the pod that reported it. Events a storage backend publishes about its own copies, which name the backend in ``ownership``, such as SGLang's L3 storage backends, are ignored.
+
+vLLM's offloading connector reports an offloaded block with its tokens only when ``self_describing_kv_events`` is set in ``kv_connector_extra_config``. Without it, an event carries one block hash per offloaded chunk, and the gateway can record the tier only for a block it already indexed from its GPU event. When a chunk spans several GPU blocks, that is the chunk's last block alone, so the pod's match stops at the chunk's first block once its GPU copies are evicted. Set ``self_describing_kv_events`` to ``true`` when the offloaded block size is larger than the GPU block size.
+
 
 BlockStoredEvent
 ~~~~~~~~~~~~~~~~

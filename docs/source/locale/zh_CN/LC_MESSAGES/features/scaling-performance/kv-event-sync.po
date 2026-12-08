@@ -165,6 +165,14 @@ msgstr "``AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT``"
 msgid "Optional fixed remote tokenizer endpoint for all models. Takes precedence over per-pod discovery; point it at a Service to load-balance tokenize calls across replicas. Global: only set when all models share one tokenizer endpoint."
 msgstr "所有模型共用的可选固定远程 tokenizer 端点。优先级高于按 pod 自动发现；可将其指向一个 Service，以便在各副本之间负载均衡 tokenize 调用。该配置是全局的：仅当所有模型共用一个 tokenizer 端点时才应设置。"
 
+#: ../../source/features/scaling-performance/kv-event-sync.rst:68
+msgid "``AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENGINE``"
+msgstr "``AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENGINE``"
+
+#: ../../source/features/scaling-performance/kv-event-sync.rst:70
+msgid "Optional tokenize API, ``vllm`` or ``sglang``, of the fixed endpoint and per-model service endpoints. Unset, they use the engine of the model's ready pods, and ``vllm`` when no ready pod shows its engine."
+msgstr "可选，固定端点和按模型配置的 Service 端点所使用的 tokenize API， ``vllm`` 或 ``sglang`` 。未设置时，使用该模型就绪 Pod 所运行的引擎；没有就绪 Pod 能表明引擎时使用 ``vllm`` 。"
+
 #: ../../source/features/scaling-performance/kv-event-sync.rst:70
 msgid "Pod Labels"
 msgstr "Pod 标签"
@@ -212,6 +220,10 @@ msgstr "向 vLLM 容器添加以下参数："
 #: ../../source/features/scaling-performance/kv-event-sync.rst:100
 msgid "Add corresponding ports:"
 msgstr "添加对应端口："
+
+#: ../../source/features/scaling-performance/kv-event-sync.rst:113
+msgid "With ``--data-parallel-size`` above 1, vLLM rank ``r`` publishes on the event port plus ``r`` and serves replays on the replay port plus ``r``. Set the replay port to 5557 plus the number of ranks so that the two ranges do not overlap. The gateway subscribes to port 5557 and requests replays from port 5558, so with more than one rank it receives only rank 0's events."
+msgstr "当 ``--data-parallel-size`` 大于 1 时，vLLM 的第 ``r`` 个 rank 在事件端口加 ``r`` 上发布事件，并在 replay 端口加 ``r`` 上提供重放。请将 replay 端口设置为 5557 加 rank 数量，使两个端口范围不重叠。网关订阅 5557 端口并从 5558 端口请求重放，因此有多个 rank 时只能收到 rank 0 的事件。"
 
 #: ../../source/features/scaling-performance/kv-event-sync.rst:113
 msgid "SGLang Configuration"
@@ -446,13 +458,27 @@ msgstr ""
 msgid ""
 "When an engine restarts, the gateway drops the pod's entries and "
 "rebuilds them from the new engine's events. It detects a container "
-"restart from the pod's restart count, and an engine restart within the "
-"container from the engine's batch numbering starting over: a batch "
-"numbered 0, or one more than 1024 batches behind the last one received."
+"restart from the pod's restart count. It detects an engine restart within"
+" the container from its connection to the engine's event port closing, "
+"after which a batch numbered at or below the last one received starts a "
+"new stream, and from a batch numbered 0 or more than 1024 batches behind "
+"the last one received."
 msgstr ""
 "引擎重启时，网关会删除该 Pod 的条目，并根据新引擎的事件重新构建。网关通过 Pod "
-"的重启次数检测容器重启，并通过引擎的批次编号重新开始来检测容器内的引擎重启：即编号为 0 "
-"的批次，或比最近收到的批次落后超过 1024 个的批次。"
+"的重启次数检测容器重启。对于容器内的引擎重启，网关通过与引擎事件端口的连接断开来检测：断开后，编号不大于最近收到批次的批次即表示新的事件流；"
+"此外，编号为 0 的批次，或比最近收到的批次落后超过 1024 个的批次，也表示引擎已重启。"
+
+#: ../../source/features/scaling-performance/kv-event-sync.rst:243
+msgid "Offloaded Blocks"
+msgstr "卸载的 block"
+
+#: ../../source/features/scaling-performance/kv-event-sync.rst:245
+msgid "Engines report blocks they copy out of GPU memory with the storage tier, the ``medium`` of the event. A pod's match on a block counts fully on GPU, half in host memory (``CPU``, or SGLang's ``CPU_PINNED``), and a quarter in storage (``STORAGE``, or SGLang's ``DISK`` and ``EXTERNAL``). Tier names are matched ignoring case; an unknown tier counts like GPU. A block vLLM reports in ``REMOTE`` storage counts as storage for the pod that reported it. Events a storage backend publishes about its own copies, which name the backend in ``ownership``, such as SGLang's L3 storage backends, are ignored."
+msgstr "引擎在上报复制出 GPU 显存的 block 时会附带存储层级，即事件的 ``medium`` 。Pod 对某个 block 的匹配在 GPU 上计满分，在主机内存（ ``CPU`` ，或 SGLang 的 ``CPU_PINNED`` ）中计一半，在存储（ ``STORAGE`` ，或 SGLang 的 ``DISK`` 和 ``EXTERNAL`` ）中计四分之一。层级名称匹配时不区分大小写；未知层级按 GPU 计算。vLLM 上报位于 ``REMOTE`` 存储中的 block，对上报它的 Pod 按存储计算。存储后端针对自身副本发布、并在 ``ownership`` 中写明该后端的事件（例如 SGLang 的 L3 存储后端）会被忽略。"
+
+#: ../../source/features/scaling-performance/kv-event-sync.rst:247
+msgid "vLLM's offloading connector reports an offloaded block with its tokens only when ``self_describing_kv_events`` is set in ``kv_connector_extra_config``. Without it, an event carries one block hash per offloaded chunk, and the gateway can record the tier only for a block it already indexed from its GPU event. When a chunk spans several GPU blocks, that is the chunk's last block alone, so the pod's match stops at the chunk's first block once its GPU copies are evicted. Set ``self_describing_kv_events`` to ``true`` when the offloaded block size is larger than the GPU block size."
+msgstr "只有在 ``kv_connector_extra_config`` 中设置了 ``self_describing_kv_events`` 时，vLLM 的 offloading connector 才会连同 token 一起上报卸载的 block。未设置时，每个卸载 chunk 的事件只携带一个 block 哈希，网关只能为已根据 GPU 事件建立索引的 block 记录层级。当一个 chunk 跨越多个 GPU block 时，记录的只是该 chunk 的最后一个 block，因此在 GPU 副本被驱逐后，Pod 的匹配会停在该 chunk 的第一个 block。当卸载 block 大小大于 GPU block 大小时，请将 ``self_describing_kv_events`` 设置为 ``true`` 。"
 
 #: ../../source/features/scaling-performance/kv-event-sync.rst:213
 msgid "Event Types"
