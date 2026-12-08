@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -41,6 +42,12 @@ var maxPendingBatches = 1024
 // startupReplayAttempts is how often the replay from seq 0 is tried after
 // Start: once right away, then up to three times ReconnectDelay apart.
 const startupReplayAttempts = 4
+
+// monitorPollInterval is how often the publisher monitor checks for shutdown.
+const monitorPollInterval = 100 * time.Millisecond
+
+// monitorSeq numbers the inproc endpoints of publisher monitors.
+var monitorSeq atomic.Uint64
 
 // ZMQClient manages ZMQ connections to vLLM KV event publishers
 type ZMQClient struct {
@@ -82,6 +89,17 @@ type ZMQClient struct {
 	// missing sequences are replayed or the gap is declared unrecoverable.
 	// Guarded by applyMu.
 	pending map[int64][]byte
+
+	// publisherDropped is set when the SUB socket's connection to the
+	// publisher closed, which a publisher restart causes, and cleared by the
+	// next live batch. After it, a live batch at or below the last live
+	// sequence comes from a new sequence space: the same publisher only sends
+	// newer batches over a new connection.
+	publisherDropped atomic.Bool
+	// monitorStop and monitorDone stop and wait for the goroutine watching
+	// the current SUB socket's connection. Guarded by mu.
+	monitorStop chan struct{}
+	monitorDone chan struct{}
 
 	// Lifecycle
 	ctx    context.Context
@@ -155,6 +173,12 @@ func (c *ZMQClient) Connect() error {
 	c.replaySocket = replaySocket
 	c.connected = true
 
+	// Watch the connection for publisher restarts. Without the monitor, a
+	// restart is still detected from sequence numbers alone.
+	if err := c.watchPublisherLocked(subSocket); err != nil {
+		klog.Warningf("Failed to monitor the KV event connection to %s: %v", c.config.PodKey, err)
+	}
+
 	// Reset reconnect delay on successful connection
 	c.reconnectDelay = c.config.ReconnectDelay
 
@@ -162,6 +186,70 @@ func (c *ZMQClient) Connect() error {
 	c.metrics.IncrementConnectionCount()
 
 	return nil
+}
+
+// watchPublisherLocked starts a goroutine that sets publisherDropped whenever
+// sub's connection to the publisher closes. The goroutine owns its monitor
+// socket, as ZMQ sockets are not safe to share across goroutines, and exits
+// when stopMonitorLocked closes monitorStop. Callers hold mu.
+func (c *ZMQClient) watchPublisherLocked(sub *zmq.Socket) error {
+	addr := fmt.Sprintf("inproc://aibrix-kvevents-monitor-%d", monitorSeq.Add(1))
+	if err := sub.Monitor(addr, zmq.EVENT_DISCONNECTED); err != nil {
+		return fmt.Errorf("failed to start socket monitor: %w", err)
+	}
+	monitor, err := zmq.NewSocket(zmq.PAIR)
+	if err != nil {
+		_ = sub.Monitor("", 0)
+		return fmt.Errorf("failed to create monitor socket: %w", err)
+	}
+	if err := monitor.Connect(addr); err != nil {
+		_ = monitor.Close()
+		_ = sub.Monitor("", 0)
+		return fmt.Errorf("failed to connect monitor socket: %w", err)
+	}
+
+	stop, done := make(chan struct{}), make(chan struct{})
+	c.monitorStop, c.monitorDone = stop, done
+	go func() {
+		defer close(done)
+		defer func() { _ = monitor.Close() }()
+		poller := zmq.NewPoller()
+		poller.Add(monitor, zmq.POLLIN)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			polled, err := poller.Poll(monitorPollInterval)
+			if err != nil {
+				return
+			}
+			if len(polled) == 0 {
+				continue
+			}
+			event, _, _, err := monitor.RecvEvent(0)
+			if err != nil {
+				return
+			}
+			if event&zmq.EVENT_DISCONNECTED != 0 {
+				klog.V(4).Infof("KV event connection to %s closed", c.config.PodKey)
+				c.publisherDropped.Store(true)
+			}
+		}
+	}()
+	return nil
+}
+
+// stopMonitorLocked stops the goroutine watching the SUB socket and waits for
+// it to close its monitor socket. Callers hold mu.
+func (c *ZMQClient) stopMonitorLocked() {
+	if c.monitorStop == nil {
+		return
+	}
+	close(c.monitorStop)
+	<-c.monitorDone
+	c.monitorStop, c.monitorDone = nil, nil
 }
 
 // newReplaySocket creates the DEALER socket for replay requests and connects
@@ -404,7 +492,13 @@ func (c *ZMQClient) applyEventBatch(seq int64, payload []byte, replay bool) (int
 	defer c.applyMu.Unlock()
 
 	lastSeq := c.GetLastSequence()
-	if !replay && c.publisherRestartedLocked(seq, lastSeq) {
+	restarted := !replay && c.publisherRestartedLocked(seq, lastSeq)
+	if !replay {
+		// A live batch shows the current connection delivers; a later drop
+		// is a new one.
+		c.publisherDropped.Store(false)
+	}
+	if restarted {
 		c.resetEventStreamLocked()
 		lastSeq = -1
 	} else if lastSeq >= 0 && seq <= lastSeq {
@@ -457,11 +551,21 @@ func (c *ZMQClient) applyEventBatch(seq int64, payload []byte, replay bool) (int
 // reconnects, and see a later one first. A live batch slightly behind the last
 // one is handled as stale or out of order, as within the window gap repair
 // buffers; one further behind than that window comes from a new sequence space.
+//
+// Once the connection to the publisher has closed, which a restart causes,
+// the same publisher only sends newer batches, so any live batch at or below
+// the last live one comes from a new sequence space.
 func (c *ZMQClient) publisherRestartedLocked(seq, lastSeq int64) bool {
 	if seq == 0 {
 		return lastSeq >= 0 || c.lastLiveSeq >= 0
 	}
-	return c.lastLiveSeq >= 0 && seq+int64(maxPendingBatches) < c.lastLiveSeq
+	if c.lastLiveSeq < 0 {
+		return false
+	}
+	if c.publisherDropped.Load() && seq <= c.lastLiveSeq {
+		return true
+	}
+	return seq+int64(maxPendingBatches) < c.lastLiveSeq
 }
 
 // bufferPendingLocked holds an out-of-order batch until the missing sequences
@@ -859,6 +963,7 @@ func (c *ZMQClient) markDisconnected() {
 
 // cleanupSocketsLocked closes and cleans up sockets (must be called with lock held)
 func (c *ZMQClient) cleanupSocketsLocked() {
+	c.stopMonitorLocked()
 	if c.subSocket != nil {
 		_ = c.subSocket.Close()
 		c.subSocket = nil
