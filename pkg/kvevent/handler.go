@@ -199,6 +199,11 @@ func (h *eventHandler) handleAllBlocksCleared(ctx context.Context, event *kvcach
 	// preferring this pod for prefixes whose blocks are now gone, turning every
 	// such match into a cold miss. See issue #2287.
 	//
+	// h.podKey is the source of the one data-parallel rank this handler
+	// subscribes to, so only that rank's entries are purged: the event, or the
+	// client's reset of a view it can no longer trust, says nothing about the
+	// pod's other ranks.
+	//
 	// Note: events alone are not a complete fix (vLLM only flushes queued KV
 	// events from inside a scheduler step, so an idle/sleeping engine may never
 	// emit this, and ZMQ delivery is lossy). Manager.CheckSleepStateBackstop

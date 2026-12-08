@@ -73,6 +73,11 @@ type SyncIndexer interface {
 	// contexts included, whatever loraID is passed. Callers use it when the
 	// pod's whole cache is gone.
 	RemovePrefix(ctx context.Context, modelName string, loraID int64, podKey string) error
+	// RemoveSource drops one index source, a single data-parallel rank of a
+	// pod, from every context of the model, as RemovePrefix does for the whole
+	// pod. Rank 0's source is the pod key and means rank 0 alone here. Callers
+	// use it when that one rank's cache is gone.
+	RemoveSource(ctx context.Context, modelName string, loraID int64, source string) error
 }
 
 // Event types for sync indexer

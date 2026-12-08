@@ -490,13 +490,16 @@ func startZMQSubscriber(config *kvcache.ZMQClientConfig, handler kvcache.EventHa
 	return client, nil
 }
 
-// PurgePodPrefixCache removes podKey's cached prefix entries for
-// (modelName, loraID) from the sync indexer, so a pod that wiped its KV cache
-// stops being preferred by the prefix router (see issue #2287). The
-// AllBlocksCleared event handler calls it; CheckSleepStateBackstop does not,
-// see its comment. A temporary sync-indexer error is swallowed as nil, since
-// the event path has nothing to retry with.
-func (m *Manager) PurgePodPrefixCache(ctx context.Context, modelName string, loraID int64, podKey string) error {
+// PurgePodPrefixCache removes the cached prefix entries of source, one
+// data-parallel rank of a pod (see syncindexer.DPRankSource), for
+// (modelName, loraID) from the sync indexer, so a rank that wiped its KV cache
+// stops being preferred by the prefix router (see issue #2287). The pod's other
+// ranks keep theirs: each publishes its own AllBlocksCleared, and a client
+// resets the view of its own rank alone. The AllBlocksCleared event handler
+// calls it; CheckSleepStateBackstop does not, see its comment. A temporary
+// sync-indexer error is swallowed as nil, since the event path has nothing to
+// retry with.
+func (m *Manager) PurgePodPrefixCache(ctx context.Context, modelName string, loraID int64, source string) error {
 	syncIndexer, err := m.syncProvider.GetSyncIndexer(ctx)
 	if err != nil {
 		if IsTemporaryError(err) {
@@ -505,7 +508,7 @@ func (m *Manager) PurgePodPrefixCache(ctx context.Context, modelName string, lor
 		}
 		return fmt.Errorf("failed to get sync indexer: %w", err)
 	}
-	return syncIndexer.RemovePrefix(ctx, modelName, loraID, podKey)
+	return syncIndexer.RemoveSource(ctx, modelName, loraID, source)
 }
 
 // sleepStateAwakeKey builds the CheckSleepStateBackstop tracker key. A pod

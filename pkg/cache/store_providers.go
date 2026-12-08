@@ -211,3 +211,8 @@ func (a *syncIndexerAdapter) ProcessBlockRemoved(ctx context.Context, event kvev
 func (a *syncIndexerAdapter) RemovePrefix(ctx context.Context, modelName string, loraID int64, podKey string) error {
 	return a.indexer.RemovePrefix(modelName, loraID, podKey)
 }
+
+// RemoveSource implements kvevent.SyncIndexer interface
+func (a *syncIndexerAdapter) RemoveSource(ctx context.Context, modelName string, loraID int64, source string) error {
+	return a.indexer.RemoveSource(modelName, loraID, source)
+}

@@ -49,10 +49,11 @@ type removePrefixCall struct {
 type mockSyncIndexerWithErrors struct {
 	blockStoredErr    error
 	blockRemovedErr   error
-	removePrefixErr   error
+	removePrefixErr   error // returned by RemovePrefix and RemoveSource
 	storedEvents      []BlockStoredEvent
 	removedEvents     []BlockRemovedEvent
 	removePrefixCalls []removePrefixCall
+	removeSourceCalls []removePrefixCall
 }
 
 func (m *mockSyncIndexerWithErrors) ProcessBlockStored(ctx context.Context, event BlockStoredEvent) error {
@@ -67,6 +68,11 @@ func (m *mockSyncIndexerWithErrors) ProcessBlockRemoved(ctx context.Context, eve
 
 func (m *mockSyncIndexerWithErrors) RemovePrefix(ctx context.Context, modelName string, loraID int64, podKey string) error {
 	m.removePrefixCalls = append(m.removePrefixCalls, removePrefixCall{modelName, loraID, podKey})
+	return m.removePrefixErr
+}
+
+func (m *mockSyncIndexerWithErrors) RemoveSource(ctx context.Context, modelName string, loraID int64, source string) error {
+	m.removeSourceCalls = append(m.removeSourceCalls, removePrefixCall{modelName, loraID, source})
 	return m.removePrefixErr
 }
 
@@ -187,51 +193,59 @@ func TestHandleBlockRemovedEvent(t *testing.T) {
 // /sleep), so the pod must be purged from the cross-pod prefix index. Otherwise
 // the prefix router keeps routing to a pod whose cache is now cold (#2287).
 func TestHandleAllBlocksClearedEvent(t *testing.T) {
-	syncIndexer := &mockSyncIndexerWithErrors{}
-	syncProvider := &mockSyncProvider{
-		indexer: syncIndexer,
-	}
+	// Rank 0's source is the pod key; rank 1's is its own.
+	for _, source := range []string{"default/test-pod", "default/test-pod@dp1"} {
+		t.Run(source, func(t *testing.T) {
+			syncIndexer := &mockSyncIndexerWithErrors{}
+			syncProvider := &mockSyncProvider{
+				indexer: syncIndexer,
+			}
 
-	manager := &Manager{
-		syncProvider: syncProvider,
-		ctx:          context.Background(),
-	}
+			manager := &Manager{
+				syncProvider: syncProvider,
+				ctx:          context.Background(),
+			}
 
-	handler := &eventHandler{
-		manager:   manager,
-		podKey:    "default/test-pod",
-		modelName: "test-model",
-		loraID:    789,
-	}
+			handler := &eventHandler{
+				manager:   manager,
+				podKey:    source,
+				modelName: "test-model",
+				loraID:    789,
+			}
 
-	event := &kvcache.AllBlocksClearedEvent{
-		ModelName: "test-model",
-	}
+			event := &kvcache.AllBlocksClearedEvent{
+				ModelName: "test-model",
+			}
 
-	err := handler.HandleEvent(event)
-	if err != nil {
-		t.Errorf("HandleEvent failed: %v", err)
-	}
+			err := handler.HandleEvent(event)
+			if err != nil {
+				t.Errorf("HandleEvent failed: %v", err)
+			}
 
-	// The pod's prefix entries must be removed exactly once, scoped to the
-	// handler's model/lora/pod.
-	if len(syncIndexer.removePrefixCalls) != 1 {
-		t.Fatalf("Expected 1 RemovePrefix call, got %d", len(syncIndexer.removePrefixCalls))
-	}
-	call := syncIndexer.removePrefixCalls[0]
-	if call.modelName != "test-model" {
-		t.Errorf("Expected model name 'test-model', got %s", call.modelName)
-	}
-	if call.loraID != 789 {
-		t.Errorf("Expected LoraID 789, got %d", call.loraID)
-	}
-	if call.podKey != "default/test-pod" {
-		t.Errorf("Expected pod key 'default/test-pod', got %s", call.podKey)
+			// The rank's prefix entries must be removed exactly once, scoped to
+			// the handler's model/lora/source, and the pod's other ranks kept.
+			if len(syncIndexer.removePrefixCalls) != 0 {
+				t.Errorf("Expected no pod-wide RemovePrefix call, got %v", syncIndexer.removePrefixCalls)
+			}
+			if len(syncIndexer.removeSourceCalls) != 1 {
+				t.Fatalf("Expected 1 RemoveSource call, got %d", len(syncIndexer.removeSourceCalls))
+			}
+			call := syncIndexer.removeSourceCalls[0]
+			if call.modelName != "test-model" {
+				t.Errorf("Expected model name 'test-model', got %s", call.modelName)
+			}
+			if call.loraID != 789 {
+				t.Errorf("Expected LoraID 789, got %d", call.loraID)
+			}
+			if call.podKey != source {
+				t.Errorf("Expected source %q, got %s", source, call.podKey)
+			}
+		})
 	}
 }
 
 // A temporary error fetching the sync indexer must be swallowed (no error
-// returned, no RemovePrefix call), matching the BlockStored/BlockRemoved paths.
+// returned, no RemoveSource call), matching the BlockStored/BlockRemoved paths.
 func TestHandleAllBlocksClearedTemporaryError(t *testing.T) {
 	syncIndexer := &mockSyncIndexerWithErrors{}
 	syncProvider := &mockSyncProvider{
@@ -255,12 +269,12 @@ func TestHandleAllBlocksClearedTemporaryError(t *testing.T) {
 	if err != nil {
 		t.Errorf("Expected nil on temporary error, got %v", err)
 	}
-	if len(syncIndexer.removePrefixCalls) != 0 {
-		t.Errorf("Expected no RemovePrefix calls on temporary error, got %d", len(syncIndexer.removePrefixCalls))
+	if len(syncIndexer.removeSourceCalls) != 0 {
+		t.Errorf("Expected no RemoveSource calls on temporary error, got %d", len(syncIndexer.removeSourceCalls))
 	}
 }
 
-// A RemovePrefix failure must propagate so the subscriber can react.
+// A RemoveSource failure must propagate so the subscriber can react.
 func TestHandleAllBlocksClearedProcessingError(t *testing.T) {
 	syncIndexer := &mockSyncIndexerWithErrors{
 		removePrefixErr: errors.New("indexer down"),
@@ -283,7 +297,7 @@ func TestHandleAllBlocksClearedProcessingError(t *testing.T) {
 
 	err := handler.HandleEvent(&kvcache.AllBlocksClearedEvent{ModelName: "test-model"})
 	if err == nil {
-		t.Error("Expected error to propagate from RemovePrefix, got nil")
+		t.Error("Expected error to propagate from RemoveSource, got nil")
 	}
 }
 

@@ -150,7 +150,8 @@ const dpRankSeparator = "@dp"
 // a KV cache per rank and publishes each rank's events on its own port, so each
 // rank is a source of its own: a rank evicting a block must not clear the
 // credit of another rank that still holds it. Rank 0 is the pod itself.
-// MatchPrefix and RemovePrefix fold a pod's ranks back into the pod.
+// MatchPrefix and RemovePrefix fold a pod's ranks back into the pod;
+// RemoveSource drops one rank alone.
 func DPRankSource(podKey string, rank int) string {
 	if rank <= 0 {
 		return podKey
@@ -726,27 +727,43 @@ func (s *SyncPrefixHashTable) AddPrefixWithMedium(modelName string, loraID int64
 	return nil
 }
 
-// RemovePrefix removes a specific pod from all prefix entries of the model.
-// Callers drop a pod whose whole cache is gone, so the pod is removed from the
-// model's adapter contexts too, whatever loraID is passed.
+// RemovePrefix removes a pod, and each of its data-parallel ranks (see
+// DPRankSource), from all prefix entries of the model. Callers drop a pod whose
+// whole cache is gone, so the pod is removed from the model's adapter contexts
+// too, whatever loraID is passed.
 func (s *SyncPrefixHashTable) RemovePrefix(modelName string, loraID int64, podName string) error {
-	s.contextMap.Range(func(key, value any) bool {
-		ctx := key.(ModelContext)
-		if ctx.ModelName == modelName {
-			s.prunePodFromContext(ctx, value.(*ContextData), podName)
-		}
-		return true
-	})
+	s.pruneModel(modelName, func(source string) bool { return PodOfSource(source) == podName })
 	return nil
 }
 
-// prunePodFromContext removes podName, and each of its data-parallel ranks,
-// from every prefix of one context and drops the engine-block mappings of the
-// prefixes it was the last holder of.
+// RemoveSource removes one index source, a pod's data-parallel rank (see
+// DPRankSource), from all prefix entries of the model, as RemovePrefix does for
+// a whole pod. The pod's other ranks keep their entries, so a rank that cleared
+// its cache does not take the credit of its siblings with it. Rank 0's source
+// is the pod key, which here means rank 0 alone.
+func (s *SyncPrefixHashTable) RemoveSource(modelName string, loraID int64, source string) error {
+	s.pruneModel(modelName, func(held string) bool { return held == source })
+	return nil
+}
+
+// pruneModel runs pruneSourcesFromContext on every context of the model.
+func (s *SyncPrefixHashTable) pruneModel(modelName string, drop func(source string) bool) {
+	s.contextMap.Range(func(key, value any) bool {
+		ctx := key.(ModelContext)
+		if ctx.ModelName == modelName {
+			s.pruneSourcesFromContext(ctx, value.(*ContextData), drop)
+		}
+		return true
+	})
+}
+
+// pruneSourcesFromContext removes the sources drop selects from every prefix of
+// one context and drops the engine-block mappings of the prefixes they were the
+// last holders of.
 // The mapping and reverse index are part of the same invariant as
 // ProcessBlockRemoved: once no pod holds a block, no context block entry may
 // keep referencing it.
-func (s *SyncPrefixHashTable) prunePodFromContext(ctx ModelContext, contextData *ContextData, podName string) {
+func (s *SyncPrefixHashTable) pruneSourcesFromContext(ctx ModelContext, contextData *ContextData, drop func(source string) bool) {
 	contextData.mappingMu.Lock()
 	defer contextData.mappingMu.Unlock()
 
@@ -754,10 +771,9 @@ func (s *SyncPrefixHashTable) prunePodFromContext(ctx ModelContext, contextData 
 	contextData.prefixMu.Lock()
 	prefixStore := contextData.prefixStore
 	for prefixHash, pods := range prefixStore.prefixMap {
-		// The pod and each of its data-parallel ranks (see DPRankSource).
 		held := false
 		for source := range pods {
-			if PodOfSource(source) == podName {
+			if drop(source) {
 				delete(pods, source)
 				held = true
 			}

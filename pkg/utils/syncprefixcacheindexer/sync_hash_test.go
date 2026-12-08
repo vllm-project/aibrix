@@ -1821,6 +1821,29 @@ func TestRemovePrefixDropsAllRanks(t *testing.T) {
 	assert.Equal(t, map[string]int{"p2": 100}, matchRanks(table, 1))
 }
 
+// RemoveSource of a rank drops that rank alone: neither the pod's other ranks
+// nor another pod.
+func TestRemoveSourceDropsOneRank(t *testing.T) {
+	table := NewSyncPrefixHashTable()
+	defer table.Close()
+
+	rank1 := DPRankSource("p1", 1)
+	storeTierBlock(t, table, rank1, MediumGPU, -1, 0)
+	storeTierBlock(t, table, "p2", MediumGPU, -1, 0)
+	require.NoError(t, table.RemoveSource(tierTestModel, -1, rank1))
+	assert.Equal(t, map[string]int{"p2": 100}, matchRanks(table, 1))
+
+	// Rank 0's source is the pod key, and clears rank 0 alone.
+	storeTierBlock(t, table, "p1", MediumGPU, -1, 0)
+	storeTierBlock(t, table, rank1, MediumGPU, -1, 0)
+	storeTierBlock(t, table, rank1, MediumGPU, -1, 1)
+	require.NoError(t, table.RemoveSource(tierTestModel, -1, "p1"))
+	assert.Equal(t, map[string]int{"p1": 100, "p2": 50}, matchRanks(table, 2), "rank 1 keeps both blocks")
+
+	require.NoError(t, table.RemoveSource(tierTestModel, -1, rank1))
+	assert.Equal(t, map[string]int{"p2": 50}, matchRanks(table, 2))
+}
+
 // A replay that starts after a block's parent was stored, as after a gateway
 // restart, cannot index the block; the skipped blocks are counted per model.
 func TestProcessBlockStoredCountsUnknownParentBlocks(t *testing.T) {
