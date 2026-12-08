@@ -290,6 +290,23 @@ msgstr ""
 "没有 SGLang 或 vLLM Pod 且未配置端点的模型会使用网关的本地 tokenizer，其 token 永远无法匹配 "
 "SGLang 的 block。若模型的就绪 Pod 同时运行两种引擎，网关使用 Pod 数量较多的那个引擎进行 tokenize。"
 
+#: ../../source/features/scaling-performance/kv-event-sync.rst:135
+msgid ""
+"For vLLM pods, the gateway sends a chat request's ``messages``, "
+"``tools``, ``chat_template``, ``chat_template_kwargs``, "
+"``mm_processor_kwargs``, ``continue_final_message`` and "
+"``reasoning_effort``, so vLLM renders them as it does for the request "
+"itself. vLLM's ``/tokenize`` renders ``reasoning_effort`` from v0.35.0. "
+"Earlier versions ignore it, so with a template that renders it, such as "
+"gpt-oss's, a request that sets a non-default value does not match vLLM's "
+"blocks."
+msgstr ""
+"对于 vLLM Pod，网关会发送聊天请求的 ``messages`` 、 ``tools`` 、 ``chat_template`` 、 "
+"``chat_template_kwargs`` 、 ``mm_processor_kwargs`` 、 ``continue_final_message`` 和 "
+"``reasoning_effort`` ，使 vLLM 按处理该请求本身的方式进行渲染。vLLM 的 ``/tokenize`` 从 v0.35.0 "
+"起渲染 ``reasoning_effort`` 。更早的版本会忽略该字段，因此对于会渲染该字段的模板（例如 gpt-oss "
+"的模板），设置了非默认值的请求无法匹配 vLLM 的 block。"
+
 #: ../../source/features/scaling-performance/kv-event-sync.rst:113
 msgid "Deployment"
 msgstr "部署"

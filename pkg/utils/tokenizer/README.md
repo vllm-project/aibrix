@@ -222,7 +222,7 @@ The package currently supports the following remote tokenizer engines:
 
 1. **vLLM** (`vllm`)
    - Full support for tokenization and detokenization
-   - Chat template support
+   - Chat template support: chat messages are rendered with `tools`, `chat_template`, `chat_template_kwargs`, `reasoning_effort` and `continue_final_message`; vLLM renders `reasoning_effort` from v0.35.0 and earlier versions ignore it
    - Special tokens handling
    - Multimodal support (via `mm_processor_kwargs`)
 

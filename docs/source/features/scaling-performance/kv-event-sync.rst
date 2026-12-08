@@ -132,6 +132,8 @@ With ``--dp-size`` or ``--attn-dp-size`` above 1, rank ``r`` binds the event por
 
 The gateway tokenizes a model's requests with the engine its ready pods run. Label SGLang pods ``model.aibrix.ai/engine: sglang``, or set ``INFERENCE_ENGINE=sglang`` in the container, and set ``model.aibrix.ai/port`` to the SGLang port; without that label the gateway uses port 8000. Without ``AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT``, the gateway calls SGLang's ``/tokenize`` on that port of one of the model's pods. You can instead set that variable to the SGLang Service, for example ``http://sglang-service:30000``. The gateway sends a chat request's ``messages``, ``tools``, ``tool_choice``, ``reasoning_effort`` and ``chat_template_kwargs``, so SGLang renders them as it does for the request itself. Chat requests match SGLang's blocks only if SGLang's ``/tokenize`` accepts ``messages``. A model with no SGLang or vLLM pod and no configured endpoint gets the gateway's local tokenizer, whose tokens never match SGLang's blocks. If a model's ready pods run both engines, the gateway tokenizes with the engine that has more of them.
 
+For vLLM pods, the gateway sends a chat request's ``messages``, ``tools``, ``chat_template``, ``chat_template_kwargs``, ``mm_processor_kwargs``, ``continue_final_message`` and ``reasoning_effort``, so vLLM renders them as it does for the request itself. vLLM's ``/tokenize`` renders ``reasoning_effort`` from v0.35.0. Earlier versions ignore it, so with a template that renders it, such as gpt-oss's, a request that sets a non-default value does not match vLLM's blocks.
+
 Deployment
 ----------
 

@@ -44,9 +44,11 @@ type TokenizeInput struct {
 	ChatTemplate       *string         // For chat input only
 	ChatTemplateKwargs json.RawMessage // For chat input only: the request's raw "chat_template_kwargs" object
 	MMProcessorKwargs  json.RawMessage // For chat input only: the request's raw "mm_processor_kwargs" object
-	// Chat request fields only SGLang's tokenize endpoint takes: it applies them
-	// the way its chat completions do. The vLLM adapter does not send them.
-	ToolChoice      json.RawMessage // For chat input only: the request's raw "tool_choice"
+	// ToolChoice is sent only to SGLang, whose tokenize endpoint applies it the way
+	// its chat completions do; vLLM's tokenize endpoint does not take it.
+	ToolChoice json.RawMessage // For chat input only: the request's raw "tool_choice"
+	// ReasoningEffort is sent to both engines. vLLM renders it from v0.35.0 and
+	// earlier versions ignore it.
 	ReasoningEffort json.RawMessage // For chat input only: the request's raw "reasoning_effort"
 	// ContinueFinalMessage is sent to both engines when the request sets it.
 	ContinueFinalMessage *bool // For chat input only
@@ -96,6 +98,7 @@ type vllmTokenizeChatRequest struct {
 	ReturnTokenStrs      *bool           `json:"return_token_strs,omitempty"`
 	ChatTemplate         *string         `json:"chat_template,omitempty"`
 	ChatTemplateKwargs   json.RawMessage `json:"chat_template_kwargs,omitempty"`
+	ReasoningEffort      json.RawMessage `json:"reasoning_effort,omitempty"`
 	Tools                json.RawMessage `json:"tools,omitempty"`
 	MMProcessorKwargs    json.RawMessage `json:"mm_processor_kwargs,omitempty"`
 }

@@ -132,7 +132,8 @@ func TestTokenizeChatRequest_SGLangForwardsChatFields(t *testing.T) {
 }
 
 // vLLM's /tokenize renders the request's tools whatever tool_choice is, as its
-// chat completions do by default; it takes the chat template fields.
+// chat completions do by default; it takes the chat template fields and, from
+// v0.35.0, reasoning_effort, which gpt-oss renders in its system header.
 func TestTokenizeChatRequest_VLLMForwardsChatTemplateFields(t *testing.T) {
 	server, calls := newTokenizeServer(t, []int{7, 8})
 	tok := newEngineTokenizer(t, "vllm", server.URL)
@@ -150,9 +151,8 @@ func TestTokenizeChatRequest_VLLMForwardsChatTemplateFields(t *testing.T) {
 	assert.JSONEq(t, `{"enable_thinking":false}`, string(call.body["chat_template_kwargs"]))
 	assert.JSONEq(t, `{"max_pixels":1024}`, string(call.body["mm_processor_kwargs"]))
 	assert.JSONEq(t, `true`, string(call.body["add_generation_prompt"]))
-	for _, key := range []string{"tool_choice", "reasoning_effort"} {
-		assert.NotContains(t, call.body, key)
-	}
+	assert.JSONEq(t, `"low"`, string(call.body["reasoning_effort"]))
+	assert.NotContains(t, call.body, "tool_choice")
 }
 
 // TestKVSyncSGLangUsesSGLangTokenizer checks the whole KV sync path for an
