@@ -181,6 +181,31 @@ func TestPromptText_IncludeToolsFlag(t *testing.T) {
 	assert.Contains(t, buildPrompt(body).Key, `"tools":`)
 	PrefixCacheIncludeTools.Store(false)
 	assert.NotContains(t, buildPrompt(body).Key, `"tools":`)
+
+	// "functions" is the legacy form of "tools": the flag covers both.
+	legacy := `{"model":"m","functions":[{"name":"f"}],"messages":[{"role":"user","content":"A"}]}`
+	PrefixCacheIncludeTools.Store(true)
+	assert.Contains(t, buildPrompt(legacy).Key, `"functions":`)
+	PrefixCacheIncludeTools.Store(false)
+	assert.Equal(t, `"messages":[{"content":"A","role":"user"}`, buildPrompt(legacy).Key)
+}
+
+// An unlisted array that only some turns carry, such as an engine sampling parameter, must not
+// move the conversation: the earlier turn's key stays a prefix of the later one.
+func TestPromptText_UnlistedArrayDoesNotBreakTheTurnPrefix(t *testing.T) {
+	first := buildPrompt(`{"model":"m","messages":[{"role":"user","content":"A"}]}`)
+	for name, extra := range map[string]string{
+		"stop_token_ids":    `"stop_token_ids":[7,9]`,
+		"bad_words":         `"bad_words":["x"]`,
+		"allowed_token_ids": `"allowed_token_ids":[1,2,3]`,
+		"guided_choice":     `"guided_choice":["yes","no"]`,
+		"unknown":           `"x_vendor_option":[{"k":1}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			later := buildPrompt(`{"model":"m",` + extra + `,"messages":[{"role":"user","content":"A"},{"role":"assistant","content":"B"}]}`)
+			assert.True(t, strings.HasPrefix(later.Key, first.Key), "first %q\nlater %q", first.Key, later.Key)
+		})
+	}
 }
 
 func TestIsBlob(t *testing.T) {
@@ -196,6 +221,13 @@ func TestIsBlob(t *testing.T) {
 	assert.False(t, isBlob(strings.Repeat("0123456789abcdef", 256)), "a hex dump is text")
 	assert.False(t, isBlob(strings.Repeat("hello world ", 200)))
 	assert.False(t, isBlob("data:short"))
+
+	// Only the first base64BlobScanBytes are checked, so a large blob is not scanned in full.
+	long := strings.Repeat(b64, (base64BlobScanBytes/len(b64))+2)
+	assert.True(t, isBlob(long))
+	assert.True(t, isBlob(long[:base64BlobScanBytes]+" then prose"), "a base64 head decides")
+	assert.False(t, isBlob(long[:base64BlobScanBytes-1]+" then prose"))
+	assert.False(t, isBlob(strings.Repeat("0123456789abcdef", 1<<16)), "a long hex dump is text")
 }
 
 // FuzzPromptText checks that any body is read without a panic, and that a turn appended to a

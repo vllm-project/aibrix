@@ -53,6 +53,10 @@ const (
 	dataURIMaxHeaderBytes = 128
 	// A string made only of base64 characters is a blob from this size on.
 	base64BlobMinBytes = 1024
+	// Only this many leading bytes are checked for base64 characters, so a long string is not
+	// scanned twice (here, then again to hash or copy it). Encoded binary this long does not
+	// turn into text later on.
+	base64BlobScanBytes = 4096
 
 	// plainBlob stands in for a blob in the plain text, so a base64 image does not count as
 	// thousands of prompt tokens.
@@ -75,16 +79,22 @@ type PromptText struct {
 // everything else is decided by the shape of the JSON.
 type PromptTextConfig struct {
 	// PromptFields are the top-level fields kept whatever their size or type (except null and
-	// an empty array or string). Fields not listed are kept only when they are an array, or a
-	// string of at least MinStringBytes.
+	// an empty array or string). Fields not listed are kept only when they are a string of at
+	// least MinStringBytes. An unlisted array is dropped: a field that only some turns carry,
+	// such as an engine sampling parameter, would otherwise sort ahead of the conversation and
+	// break the prefix between turns.
 	PromptFields []string
+	// ToolFields are the tool definitions an engine renders ahead of the conversation: "tools"
+	// and its legacy form "functions". A non-empty array in one of them is kept while
+	// AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS is on; they are dropped together while it is off.
+	ToolFields []string
 	// TrailingFields are placed after every other kept field, in this order: the fields that
 	// grow with every turn ("messages", "input", "prompt"), and the parts an engine renders
 	// after them ("questions" after a decisions input, "items" after a score query). The last
 	// kept field of all is left open in the key (see Build).
 	TrailingFields []string
-	// IgnoredFields are top-level fields dropped even though their value is an array:
-	// parameters such as "stop".
+	// IgnoredFields are top-level fields always dropped, even when listed or long: parameters
+	// such as "stop".
 	IgnoredFields []string
 	// IgnoredNestedKeys are object keys dropped at every depth: markers that clients move from
 	// block to block between turns without changing the prompt, such as "cache_control".
@@ -98,8 +108,9 @@ func DefaultPromptTextConfig() PromptTextConfig {
 	return PromptTextConfig{
 		PromptFields: []string{
 			"messages", "input", "prompt", "contents", "system", "instructions",
-			"query", "documents", "questions", "state", "items",
+			"query", "documents", "questions", "state", "items", "images", "audio", "videos",
 		},
+		ToolFields:        []string{"tools", "functions"},
 		TrailingFields:    []string{"messages", "input", "prompt", "contents", "state", "query", "documents", "questions", "items"},
 		IgnoredFields:     []string{"stop", "stop_sequences", "include", "modalities"},
 		IgnoredNestedKeys: []string{"cache_control"},
@@ -137,6 +148,7 @@ func fieldListFromEnv(name string) []string {
 // PromptTextBuilder builds prompt text for one configuration. It is safe for concurrent use.
 type PromptTextBuilder struct {
 	prompt      map[string]struct{}
+	tools       map[string]struct{}
 	ignored     map[string]struct{}
 	ignoredKeys map[string]struct{}
 	trailing    map[string]int // field -> 1-based position in TrailingFields
@@ -147,6 +159,7 @@ type PromptTextBuilder struct {
 func NewPromptTextBuilder(cfg PromptTextConfig) *PromptTextBuilder {
 	b := &PromptTextBuilder{
 		prompt:      make(map[string]struct{}, len(cfg.PromptFields)+len(cfg.TrailingFields)),
+		tools:       make(map[string]struct{}, len(cfg.ToolFields)),
 		ignored:     make(map[string]struct{}, len(cfg.IgnoredFields)),
 		ignoredKeys: make(map[string]struct{}, len(cfg.IgnoredNestedKeys)),
 		trailing:    make(map[string]int, len(cfg.TrailingFields)),
@@ -154,6 +167,9 @@ func NewPromptTextBuilder(cfg PromptTextConfig) *PromptTextBuilder {
 	}
 	for _, field := range cfg.PromptFields {
 		b.prompt[field] = struct{}{}
+	}
+	for _, field := range cfg.ToolFields {
+		b.tools[field] = struct{}{}
 	}
 	for _, field := range cfg.IgnoredFields {
 		b.ignored[field] = struct{}{}
@@ -187,13 +203,15 @@ func BuildPromptText(requestID string, body []byte) PromptText {
 // that share a prefix, and requests that do not share one produce different keys.
 //
 // Fields (top level only):
-//   - A field is dropped when it is null, an empty array or string, or in IgnoredFields
-//     ("tools" too when AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS is off).
-//   - A field in PromptFields is kept whatever its type.
-//   - Any other field is kept when it is an array, or a string of at least MinStringBytes.
-//     That drops every sampling parameter and identifier ("temperature", "max_tokens",
-//     "stream", "seed", "model", "user", "metadata", ...) without naming them. A prompt nested
-//     in an unlisted object is not seen.
+//   - A field is dropped when it is null, an empty array or string, or in IgnoredFields.
+//   - A field in PromptFields is kept whatever its type. A field in ToolFields ("tools" and
+//     "functions") is kept when it is an array and AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS is on.
+//   - Any other field is kept only when it is a string of at least MinStringBytes. That drops
+//     every sampling parameter and identifier ("temperature", "max_tokens", "stream", "seed",
+//     "model", "user", "metadata", "stop_token_ids", ...) without naming them. An unlisted array
+//     is dropped too, so a parameter array that appears on a later turn cannot sort ahead of
+//     the conversation and break the prefix. A prompt nested in an unlisted object, or in an
+//     unlisted array, is not seen.
 //
 // Order: kept fields sort by name, except TrailingFields, which go last in their listed order,
 // so a new turn adds to the end and the parts an engine renders first come first.
@@ -229,10 +247,7 @@ func (b *PromptTextBuilder) Build(requestID string, body []byte) PromptText {
 	var fieldBuf [16]promptField
 	fields := fieldBuf[:0]
 	eachPair(root.raw, func(key string, value span) {
-		if key == "tools" && !includeTools {
-			return
-		}
-		if field, ok := b.keep(key, value); ok {
+		if field, ok := b.keep(key, value, includeTools); ok {
 			fields = append(fields, field)
 		}
 	})
@@ -274,14 +289,21 @@ type promptField struct {
 }
 
 // keep applies the top-level field rules.
-func (b *PromptTextBuilder) keep(key string, value span) (promptField, bool) {
+func (b *PromptTextBuilder) keep(key string, value span, includeTools bool) (promptField, bool) {
 	if _, ignored := b.ignored[key]; ignored {
 		return promptField{}, false
 	}
 	_, listed := b.prompt[key]
+	if _, tool := b.tools[key]; tool {
+		// Tool definitions are an array; any other value is not a tool list.
+		if !includeTools || value.kind != kindArray {
+			return promptField{}, false
+		}
+		listed = true
+	}
 	switch value.kind {
 	case kindArray:
-		if isEmptyContainer(value.raw) {
+		if !listed || isEmptyContainer(value.raw) {
 			return promptField{}, false
 		}
 	case kindString:
@@ -516,10 +538,10 @@ func isTextType(value span) bool {
 	return s == "text" || s == "input_text" || s == "output_text"
 }
 
-// isBlob reports whether s is binary data carried as text: a data: URI, or a long string made
-// only of base64 characters (so it has no spaces) that mixes upper case, lower case and digits,
-// as encoded binary does. Ordinary text, however long, is not, and neither are long runs of one
-// kind of character such as a DNA sequence or a hex dump.
+// isBlob reports whether s is binary data carried as text: a data: URI, or a long string whose
+// first base64BlobScanBytes are only base64 characters (so it has no spaces) that mix upper
+// case, lower case and digits, as encoded binary does. Ordinary text, however long, is not,
+// and neither are long runs of one kind of character such as a DNA sequence or a hex dump.
 func isBlob(s string) bool {
 	n := len(s)
 	if n >= dataURIMinBytes && strings.HasPrefix(s, "data:") {
@@ -531,9 +553,10 @@ func isBlob(s string) bool {
 	if n < base64BlobMinBytes {
 		return false
 	}
-	// Text fails on its first space or punctuation mark, so this stops early for anything but data.
+	// Text fails on its first space or punctuation mark, so this stops early for anything but
+	// data, and data stops at base64BlobScanBytes.
 	var lower, upper, digit bool
-	for i := 0; i < n; i++ {
+	for i := range min(n, base64BlobScanBytes) {
 		c := s[i]
 		switch {
 		case c >= 'a' && c <= 'z':

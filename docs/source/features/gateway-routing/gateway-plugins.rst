@@ -242,7 +242,7 @@ KV-cache aware
 
   - **Load:** it is purely about prefix caching and does not itself gate on cluster-wide load imbalance; the gateway applies the :ref:`load-imbalance gate <load_imbalance_gate>` centrally ahead of it.
   - **Modes:** standard (local hash table) or KV sync (real-time distributed index, enabled with ``AIBRIX_PREFIX_CACHE_KV_EVENT_SYNC_ENABLED=true``).
-  - **Prompt text:** the matched text is read from the request body by its shape, the same way for every API, and includes the request's ``tools`` when present. Set ``AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS=false`` to leave tools out. In KV sync mode, chat requests are tokenized through the remote chat template, which places their ``tools``.
+  - **Prompt text:** the matched text is read from the request body by its shape, the same way for every API, and includes the request's ``tools`` (or legacy ``functions``) when present. Set ``AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS=false`` to leave them out. In KV sync mode, chat requests are tokenized through the remote chat template, which places their ``tools``.
 
 * ``prefix-cache-preble``: routes considering both prefix cache hits and pod load, based on `Preble: Efficient Distributed Prompt Scheduling for LLM Serving <https://arxiv.org/abs/2407.00023>`_.
 

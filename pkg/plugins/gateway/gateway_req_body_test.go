@@ -1521,7 +1521,8 @@ func TestHandleRequestBody_ScoreReachesABackendPodUnchanged(t *testing.T) {
 	assert.Equal(t, "scorer", model)
 	assert.False(t, stream)
 	// The plain prompt text holds every string and number of the prompt fields, in key order.
-	assert.Equal(t, "9454\n2753\nrank these\na<sep>b<sep>", routingCtx.Message)
+	// "label_token_ids" is a parameter (the tokens whose logits are read), not prompt text.
+	assert.Equal(t, "rank these\na<sep>b<sep>", routingCtx.Message)
 
 	common := resp.GetRequestBody().GetResponse()
 	assert.Nil(t, common.GetBodyMutation(), "unchanged body must pass through without a BodyMutation")
