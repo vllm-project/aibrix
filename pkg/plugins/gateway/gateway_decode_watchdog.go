@@ -274,6 +274,9 @@ func (s *Server) handleDecodeWatchdog(srv extProcPb.ExternalProcessor_ProcessSer
 	// A chunk went through, so the response is already on its way to the client
 	// and there is nothing to send - only the same terminal bookkeeping every
 	// failed stream does, and the close that resets both connections.
+	if st.routerCtx != nil {
+		st.routerCtx.RespError = true
+	}
 	s.emitStreamFailureCounters(st, envoyTypePb.StatusCode_GatewayTimeout, decodeWatchdogStatus)
 	s.finishRequestCount(st)
 	return status.Errorf(codes.DeadlineExceeded, "pd decode leg stopped sending for %s", timeout)

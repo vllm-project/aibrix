@@ -132,6 +132,7 @@ func (s *Server) handlePrefillFailFast(srv extProcPb.ExternalProcessor_ProcessSe
 			// must remain false), which the engine turns into a cancellation.
 			// Conservatively reset even if some tokens have already arrived: a
 			// terminal CTX failure must not leave an unbounded GEN waiter.
+			st.routerCtx.RespError = true
 			s.emitPrefillFailFastCounters(st, statusCode)
 			s.finishRequestCount(st)
 			return status.Errorf(codes.Aborted, "prefill leg failed after decode headers (%s): %s",
@@ -221,6 +222,9 @@ func (s *Server) failStreamWithResponse(srv extProcPb.ExternalProcessor_ProcessS
 		return err
 	}
 
+	if st.routerCtx != nil {
+		st.routerCtx.RespError = true
+	}
 	s.emitStreamFailureCounters(st, statusCode, reason)
 
 	// Same terminal bookkeeping as every other early return in the loop:

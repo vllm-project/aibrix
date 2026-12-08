@@ -291,6 +291,13 @@ type RequestTrackerRegistry interface {
 	RegisterRequestTracker(tracker RequestTracker)
 }
 
+// RequestTrackerUnregistry is an optional extension of RequestTrackerRegistry that
+// allows callers to remove a previously registered RequestTracker. Kept separate from
+// RequestTrackerRegistry so existing Cache implementations and test doubles do not break.
+type RequestTrackerUnregistry interface {
+	UnregisterRequestTracker(tracker RequestTracker)
+}
+
 // PodLifecycleListener receives narrow, single-purpose notifications about pod
 // lifecycle transitions that matter to routing but don't fit any existing
 // PodCache/MetricCache operation -- mirrors the RequestTracker/RequestTrackerRegistry

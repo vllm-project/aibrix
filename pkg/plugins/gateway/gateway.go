@@ -653,6 +653,9 @@ func (s *Server) processOnce(srv extProcPb.ExternalProcessor_ProcessServer, st *
 			return s.handleDecodeWatchdog(srv, st, freshPhase)
 		}
 	case <-s.shutdownCh:
+		if st.routerCtx != nil {
+			st.routerCtx.RespError = true
+		}
 		if st.model != "" {
 			s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, "aibrix_gateway_server_shutdown", "503", st.routerCtx)
 			s.finishRequestCount(st)
@@ -671,6 +674,9 @@ func (s *Server) processOnce(srv extProcPb.ExternalProcessor_ProcessServer, st *
 func (s *Server) preRecvCheck(st *processState) error {
 	select {
 	case <-s.shutdownCh:
+		if st.routerCtx != nil {
+			st.routerCtx.RespError = true
+		}
 		if st.model != "" {
 			s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, "aibrix_gateway_server_shutdown", "503", st.routerCtx)
 			s.finishRequestCount(st)
@@ -700,6 +706,9 @@ func (s *Server) handleRecvError(st *processState, err error) error {
 		select {
 		// check for shutdown
 		case <-s.shutdownCh:
+			if st.routerCtx != nil {
+				st.routerCtx.RespError = true
+			}
 			if st.model != "" {
 				s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, "aibrix_gateway_server_shutdown", "503", st.routerCtx)
 				s.finishRequestCount(st)
@@ -748,6 +757,9 @@ func (s *Server) handleRecvError(st *processState, err error) error {
 
 	// Record failed request metric for other gRPC errors
 	if ok {
+		if st.routerCtx != nil && !st.completed {
+			st.routerCtx.RespError = true
+		}
 		if st.model != "" && !st.isGatewayRspDone {
 			st.isGatewayRspDone = true
 			s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, "gateway_request_fail", strconv.FormatUint(uint64(stErr.Code()), 10), st.routerCtx)
@@ -757,6 +769,9 @@ func (s *Server) handleRecvError(st *processState, err error) error {
 		return stErr.Err()
 	}
 
+	if st.routerCtx != nil && !st.completed {
+		st.routerCtx.RespError = true
+	}
 	if st.model != "" && st.routerCtx != nil {
 		s.finishRequestCount(st)
 	}
@@ -863,6 +878,9 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 	st.trackModelInFlight()
 
 	if resp == nil {
+		if st.routerCtx != nil {
+			st.routerCtx.RespError = true
+		}
 		klog.ErrorS(nil, "no ProcessingResponse generated for message", "requestID", st.requestID, "msg_type", fmt.Sprintf("%T", req.Request))
 		s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, "no_response_err", "500", st.routerCtx)
 		s.finishRequestCount(st)

@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -400,6 +401,9 @@ func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.Routin
 		var final bool
 		usage, final, streamRes = processStreamingResponse(requestID, b.ResponseBody.GetBody(), b.ResponseBody.EndOfStream)
 		if streamRes != nil {
+			if streamRes.GetImmediateResponse() != nil {
+				routerCtx.RespError = true
+			}
 			complete = true
 			return streamRes, complete, usage
 		}
@@ -409,14 +413,24 @@ func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.Routin
 		}
 	} else {
 		if isLanguageRequest(routerCtx.ReqPath) {
-			processingRes, complete, usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens = processLanguageResponseWithPassThrough(requestID, b, passThroughSlot)
+			var overflowed bool
+			processingRes, complete, overflowed, usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens = processLanguageResponseWithPassThrough(requestID, b, passThroughSlot)
+			if overflowed {
+				routerCtx.ResponseOverflowed = true
+			}
 			if processingRes != nil {
+				if processingRes.GetImmediateResponse() != nil {
+					routerCtx.RespError = true
+				}
 				return processingRes, complete, usage
 			}
 		} else if videoResp, videoComplete, handled := s.handleVideoJobResponseBody(ctx, requestID, routerCtx, b); handled {
 			// Video create/status responses carry ids the client must never see, so
 			// they are held and rewritten instead of forwarded as-is. /content and
 			// /v1/videos/sync are not handled here: they keep streaming untouched.
+			if isErrorImmediateResponse(videoResp) {
+				routerCtx.RespError = true
+			}
 			return videoResp, videoComplete, usage
 		}
 	}
@@ -522,13 +536,19 @@ func isLanguageRequest(requestPath string) bool {
 	return true
 }
 
+func isErrorImmediateResponse(resp *extProcPb.ProcessingResponse) bool {
+	imm := resp.GetImmediateResponse()
+	return imm != nil && int(imm.GetStatus().GetCode()) >= http.StatusBadRequest
+}
+
 // passThroughOversizeResponse forwards an over-cap non-streamed response body unchanged. The
 // body was never fully buffered, so usage cannot be read: a non-final chunk returns CONTINUE
 // (empty CommonResponse) so Envoy forwards it, and the final chunk clears the pass-through
 // marker and finalizes the request with zero usage (it therefore goes uncharged -- see the
 // gateway_response_buffer_overflow_total counter emitted when the cap is first crossed).
 // nolint:nakedret
-func passThroughOversizeResponse(requestID string, b *extProcPb.ProcessingRequest_ResponseBody, passThroughSlot **extProcPb.ProcessingResponse) (processingRes *extProcPb.ProcessingResponse, complete bool, promptTokens, completionTokens, totalTokens int64) {
+func passThroughOversizeResponse(requestID string, b *extProcPb.ProcessingRequest_ResponseBody, passThroughSlot **extProcPb.ProcessingResponse) (processingRes *extProcPb.ProcessingResponse, complete bool, overflowed bool, promptTokens, completionTokens, totalTokens int64) {
+	overflowed = true
 	if b.ResponseBody.EndOfStream {
 		requestBuffers.Delete(requestID)
 		complete = true
@@ -540,11 +560,12 @@ func passThroughOversizeResponse(requestID string, b *extProcPb.ProcessingReques
 
 // processLanguageResponse processes output response for /chatcompletions, /completions, /responses and /embedding endpoints.
 func processLanguageResponse(requestID string, b *extProcPb.ProcessingRequest_ResponseBody) (processingRes *extProcPb.ProcessingResponse, complete bool, promptTokens, completionTokens, totalTokens int64) {
-	return processLanguageResponseWithPassThrough(requestID, b, nil)
+	processingRes, complete, _, promptTokens, completionTokens, totalTokens = processLanguageResponseWithPassThrough(requestID, b, nil)
+	return
 }
 
 // nolint:nakedret
-func processLanguageResponseWithPassThrough(requestID string, b *extProcPb.ProcessingRequest_ResponseBody, passThroughSlot **extProcPb.ProcessingResponse) (processingRes *extProcPb.ProcessingResponse, complete bool, promptTokens, completionTokens, totalTokens int64) {
+func processLanguageResponseWithPassThrough(requestID string, b *extProcPb.ProcessingRequest_ResponseBody, passThroughSlot **extProcPb.ProcessingResponse) (processingRes *extProcPb.ProcessingResponse, complete bool, overflowed bool, promptTokens, completionTokens, totalTokens int64) {
 	var res *OpenAIResponse
 	// Retrieve or create the per-request buffer, keyed by request ID. Load first so a fresh
 	// &bytes.Buffer{} is not allocated and immediately discarded on every chunk after the first:
