@@ -36,7 +36,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// maxPrefixStyleMisses is how many follow-up requests in TestPrefixCacheInputStyles may route
+// maxPrefixStyleMisses is how many follow-up requests in one prefix-cache style test may route
 // away from their warm pod. A single reroute is tolerated for the reasons TestMultiTurnConversation
 // gives (the load-imbalance gate and the stddev filter can override a match). With three mock pods,
 // a router that ignored the prefix would send about two thirds of the follow-ups elsewhere.
@@ -66,7 +66,13 @@ type prefixCacheStyle struct {
 // All warm-ups are sent first and the follow-ups after one prefixCacheWarmUpDelay, so the gateway
 // replicas have synced their prefix-cache state before any follow-up is routed.
 func TestPrefixCacheInputStyles(t *testing.T) {
-	styles := prefixCacheStyles(t, uuid.NewString()[:8])
+	runPrefixCacheStyles(t, prefixCacheStyles(t, uuid.NewString()[:8]))
+}
+
+// runPrefixCacheStyles warms every style, waits for the gateway replicas to sync, then checks
+// that each follow-up returns to its warm pod.
+func runPrefixCacheStyles(t *testing.T, styles []prefixCacheStyle) {
+	t.Helper()
 
 	warmPods := make([]string, len(styles))
 	for i, style := range styles {
@@ -243,16 +249,23 @@ func prefixCacheStyles(t *testing.T, nonce string) []prefixCacheStyle {
 	return styles
 }
 
+// prefixStyleBody is the JSON a style sends. A []byte is the body as written.
+func prefixStyleBody(t *testing.T, body any) []byte {
+	t.Helper()
+	raw, ok := body.([]byte)
+	if ok {
+		return raw
+	}
+	raw, err := json.Marshal(body)
+	require.NoError(t, err)
+	return raw
+}
+
 // postForTargetPod sends body to path with the prefix-cache strategy and returns the pod the
 // gateway routed it to.
 func postForTargetPod(t *testing.T, path string, body any) string {
 	t.Helper()
-	raw, ok := body.([]byte)
-	if !ok {
-		var err error
-		raw, err = json.Marshal(body)
-		require.NoError(t, err)
-	}
+	raw := prefixStyleBody(t, body)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, gatewayURL+path, bytes.NewReader(raw))
