@@ -17,140 +17,226 @@ limitations under the License.
 package prefixcache
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/vllm-project/aibrix/pkg/cache"
+	"github.com/vllm-project/aibrix/pkg/constants"
+	"github.com/vllm-project/aibrix/pkg/types"
+	"github.com/vllm-project/aibrix/pkg/utils"
+	syncindexer "github.com/vllm-project/aibrix/pkg/utils/syncprefixcacheindexer"
 	"github.com/vllm-project/aibrix/pkg/utils/tokenizer"
+	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-func TestFilterToolsByToolChoice(t *testing.T) {
-	toolF := json.RawMessage(`{"type":"function","function":{"name":"f","description":"first"}}`)
-	toolG := json.RawMessage(`{"type":"function","function":{"name":"g","description":"second"}}`)
-	both, err := json.Marshal([]json.RawMessage{toolF, toolG})
-	require.NoError(t, err)
-
-	assert.Nil(t, filterToolsByToolChoice(both, json.RawMessage(`"none"`)))
-	assert.Nil(t, filterToolsByToolChoice(both, json.RawMessage(`{"type":"none"}`)))
-
-	got := filterToolsByToolChoice(both, json.RawMessage(`{"type":"function","function":{"name":"g"}}`))
-	assert.JSONEq(t, `[{"type":"function","function":{"name":"g","description":"second"}}]`, string(got))
-
-	got = filterToolsByToolChoice(both, json.RawMessage(`{"type":"tool","name":"g"}`))
-	assert.JSONEq(t, `[{"type":"function","function":{"name":"g","description":"second"}}]`, string(got))
-
-	assert.Nil(t, filterToolsByToolChoice(both, json.RawMessage(`{"type":"function","function":{"name":"missing"}}`)))
-	assert.JSONEq(t, string(both), string(filterToolsByToolChoice(both, json.RawMessage(`"auto"`))))
-	assert.JSONEq(t, string(both), string(filterToolsByToolChoice(both, json.RawMessage(`"required"`))))
-	assert.JSONEq(t, string(both), string(filterToolsByToolChoice(both, nil)))
+// tokenizeCall is one request a mock tokenize server received.
+type tokenizeCall struct {
+	path string
+	body map[string]json.RawMessage
 }
 
-func TestTokenizeChatRequest_SGLangToolChoiceFiltersTools(t *testing.T) {
-	cases := []struct {
-		name       string
-		engine     string
-		toolChoice string
-		wantTools  string // empty means tools key absent / nil
-	}{
-		{name: "sglang_none", engine: "sglang", toolChoice: `"none"`, wantTools: ""},
-		{name: "sglang_named", engine: "sglang", toolChoice: `{"type":"function","function":{"name":"g"}}`,
-			wantTools: `[{"type":"function","function":{"name":"g","description":"second"}}]`},
-		{name: "vllm_keeps_all", engine: "vllm", toolChoice: `"none"`,
-			wantTools: `[{"type":"function","function":{"name":"f","description":"first"}},{"type":"function","function":{"name":"g","description":"second"}}]`},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			captured := make(chan []byte, 1)
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				body, err := io.ReadAll(r.Body)
-				require.NoError(t, err)
-				captured <- body
-				_ = json.NewEncoder(w).Encode(map[string]any{"tokens": []int{1, 2, 3}, "count": 3})
-			}))
-			t.Cleanup(server.Close)
-
-			tok, err := tokenizer.NewRemoteTokenizer(tokenizer.RemoteTokenizerConfig{
-				Engine: "vllm", Endpoint: server.URL, Model: "test-model", Timeout: time.Second,
-			})
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = tok.(interface{ Close() error }).Close() })
-
-			router, _ := newPrefixContextRouter(t, tok, true)
-			ctx := newChatRoutingContext(t)
-			ctx.Engine = tc.engine
-			ctx.ReqBody = []byte(`{"model":"test-model","messages":[{"role":"user","content":"A"}],` +
-				`"tools":[{"type":"function","function":{"name":"f","description":"first"}},` +
-				`{"type":"function","function":{"name":"g","description":"second"}}],` +
-				`"tool_choice":` + tc.toolChoice + `}`)
-
-			tokens := router.kvSyncRouter.tokenizeChatRequest(ctx, tok)
-			require.NotNil(t, tokens)
-
-			var body []byte
-			select {
-			case body = <-captured:
-			case <-time.After(time.Second):
-				t.Fatal("no tokenizer HTTP request recorded")
-			}
-			var got struct {
-				Tools json.RawMessage `json:"tools"`
-			}
-			require.NoError(t, json.Unmarshal(body, &got))
-			if tc.wantTools == "" {
-				assert.True(t, len(bytesTrimSpaceNil(got.Tools)) == 0, "tools must be omitted for tool_choice none, got %s", got.Tools)
-			} else {
-				assert.JSONEq(t, tc.wantTools, string(got.Tools))
-			}
-		})
-	}
-}
-
-func TestTokenizeChatRequest_ForwardsChatTemplateFields(t *testing.T) {
-	captured := make(chan []byte, 1)
+// newTokenizeServer serves tokens for every POST and records each request.
+func newTokenizeServer(t *testing.T, tokens []int) (*httptest.Server, chan tokenizeCall) {
+	t.Helper()
+	calls := make(chan tokenizeCall, 16)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
-		require.NoError(t, err)
-		captured <- body
-		_ = json.NewEncoder(w).Encode(map[string]any{"tokens": []int{7, 8}, "count": 2})
+		raw, err := io.ReadAll(r.Body)
+		var body map[string]json.RawMessage
+		if err == nil {
+			err = json.Unmarshal(raw, &body)
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		calls <- tokenizeCall{path: r.URL.Path, body: body}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"tokens": tokens, "count": len(tokens), "max_model_len": 4096})
 	}))
 	t.Cleanup(server.Close)
+	return server, calls
+}
 
+// lastChatCall returns the last recorded request that carried chat messages.
+func lastChatCall(t *testing.T, calls chan tokenizeCall) tokenizeCall {
+	t.Helper()
+	var chat *tokenizeCall
+	for {
+		select {
+		case c := <-calls:
+			if _, ok := c.body["messages"]; ok {
+				chat = &c
+			}
+		case <-time.After(100 * time.Millisecond):
+			require.NotNil(t, chat, "no chat tokenize request recorded")
+			return *chat
+		}
+	}
+}
+
+func newEngineTokenizer(t *testing.T, engine, endpoint string) tokenizer.Tokenizer {
+	t.Helper()
 	tok, err := tokenizer.NewRemoteTokenizer(tokenizer.RemoteTokenizerConfig{
-		Engine: "vllm", Endpoint: server.URL, Model: "test-model", Timeout: time.Second,
+		Engine: engine, Endpoint: endpoint, Model: "test-model", Timeout: time.Second,
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = tok.(interface{ Close() error }).Close() })
+	return tok
+}
+
+const toolChoiceChatBody = `{"model":"test-model","messages":[{"role":"user","content":"A"}],` +
+	`"tools":[{"type":"function","function":{"name":"f","description":"first"}},` +
+	`{"type":"function","function":{"name":"g","description":"second"}}],` +
+	`"tool_choice":{"type":"function","function":{"name":"g"}},` +
+	`"reasoning_effort":"low","continue_final_message":false,` +
+	`"chat_template":"{{ messages }}","chat_template_kwargs":{"enable_thinking":false},` +
+	`"mm_processor_kwargs":{"max_pixels":1024}}`
+
+const bothTools = `[{"type":"function","function":{"name":"f","description":"first"}},` +
+	`{"type":"function","function":{"name":"g","description":"second"}}]`
+
+// SGLang applies tool_choice itself in /tokenize, as in chat completions, so
+// the gateway forwards the full tools array and tool_choice unchanged.
+func TestTokenizeChatRequest_SGLangForwardsChatFields(t *testing.T) {
+	server, calls := newTokenizeServer(t, []int{1, 2, 3})
+	tok := newEngineTokenizer(t, "sglang", server.URL)
 
 	router, _ := newPrefixContextRouter(t, tok, true)
 	ctx := newChatRoutingContext(t)
-	ctx.ReqBody = []byte(`{"model":"test-model","messages":[{"role":"user","content":"hi"}],` +
-		`"chat_template":"{{ messages }}","chat_template_kwargs":{"enable_thinking":false},` +
-		`"mm_processor_kwargs":{"max_pixels":1024}}`)
+	ctx.ReqBody = []byte(toolChoiceChatBody)
 
 	require.NotNil(t, router.kvSyncRouter.tokenizeChatRequest(ctx, tok))
 
-	var body []byte
-	select {
-	case body = <-captured:
-	case <-time.After(time.Second):
-		t.Fatal("no tokenizer HTTP request recorded")
+	call := lastChatCall(t, calls)
+	assert.Equal(t, "/tokenize", call.path)
+	assert.JSONEq(t, `[{"role":"user","content":"A"}]`, string(call.body["messages"]))
+	assert.JSONEq(t, bothTools, string(call.body["tools"]))
+	assert.JSONEq(t, `{"type":"function","function":{"name":"g"}}`, string(call.body["tool_choice"]))
+	assert.JSONEq(t, `"low"`, string(call.body["reasoning_effort"]))
+	assert.JSONEq(t, `false`, string(call.body["continue_final_message"]))
+	assert.JSONEq(t, `{"enable_thinking":false}`, string(call.body["chat_template_kwargs"]))
+	// Omitted so SGLang renders the messages as for a chat completion, and
+	// fields its tokenize request does not define are not sent.
+	for _, key := range []string{"add_generation_prompt", "add_special_tokens", "chat_template", "mm_processor_kwargs", "return_token_strs"} {
+		assert.NotContains(t, call.body, key)
 	}
-	var got map[string]json.RawMessage
-	require.NoError(t, json.Unmarshal(body, &got))
-	assert.JSONEq(t, `"{{ messages }}"`, string(got["chat_template"]))
-	assert.JSONEq(t, `{"enable_thinking":false}`, string(got["chat_template_kwargs"]))
-	assert.JSONEq(t, `{"max_pixels":1024}`, string(got["mm_processor_kwargs"]))
 }
 
-func bytesTrimSpaceNil(b []byte) []byte {
-	if len(b) == 0 || string(b) == "null" {
-		return nil
+// vLLM's /tokenize renders the request's tools whatever tool_choice is, as its
+// chat completions do by default; it takes the chat template fields.
+func TestTokenizeChatRequest_VLLMForwardsChatTemplateFields(t *testing.T) {
+	server, calls := newTokenizeServer(t, []int{7, 8})
+	tok := newEngineTokenizer(t, "vllm", server.URL)
+
+	router, _ := newPrefixContextRouter(t, tok, true)
+	ctx := newChatRoutingContext(t)
+	ctx.ReqBody = []byte(toolChoiceChatBody)
+
+	require.NotNil(t, router.kvSyncRouter.tokenizeChatRequest(ctx, tok))
+
+	call := lastChatCall(t, calls)
+	assert.Equal(t, "/tokenize", call.path)
+	assert.JSONEq(t, bothTools, string(call.body["tools"]))
+	assert.JSONEq(t, `"{{ messages }}"`, string(call.body["chat_template"]))
+	assert.JSONEq(t, `{"enable_thinking":false}`, string(call.body["chat_template_kwargs"]))
+	assert.JSONEq(t, `{"max_pixels":1024}`, string(call.body["mm_processor_kwargs"]))
+	assert.JSONEq(t, `true`, string(call.body["add_generation_prompt"]))
+	for _, key := range []string{"tool_choice", "reasoning_effort"} {
+		assert.NotContains(t, call.body, key)
 	}
-	return b
+}
+
+// TestKVSyncSGLangUsesSGLangTokenizer checks the whole KV sync path for an
+// SGLang model: the pool discovers the SGLang pod, tokenizes the chat request
+// through SGLang's /tokenize on the pod's model port, and the tokens match
+// the blocks the SGLang pod reported in KV events.
+func TestKVSyncSGLangUsesSGLangTokenizer(t *testing.T) {
+	chatIDs := make([]int, 16)
+	for i := range chatIDs {
+		chatIDs[i] = 2001 + i
+	}
+	server, calls := newTokenizeServer(t, chatIDs)
+	u, err := url.Parse(server.URL)
+	require.NoError(t, err)
+
+	readyPods := []*v1.Pod{
+		sglangPod("pod1", u.Hostname(), u.Port()),
+		sglangPod("pod2", u.Hostname(), u.Port()),
+	}
+	store := cache.NewWithPodsForTest(readyPods, "sglang-model")
+
+	pool := NewTokenizerPool(TokenizerPoolConfig{
+		EnableVLLMRemote: true,
+		// vLLM's template; SGLang pods must not use it.
+		EndpointTemplate:     "http://%s:1",
+		TokenizerTTL:         time.Minute,
+		MaxTokenizersPerPool: 100,
+		DefaultTokenizer:     tokenizer.NewCharacterTokenizer(),
+		Timeout:              2 * time.Second,
+	}, store)
+	t.Cleanup(func() { _ = pool.Close() })
+
+	syncIndexer := syncindexer.NewSyncPrefixHashTable()
+	t.Cleanup(syncIndexer.Close)
+	chatTokens := tokenizer.IntToByteArray(chatIDs)
+	require.NoError(t, syncIndexer.ProcessBlockStored(syncindexer.BlockStored{
+		BlockHashes: []int64{9000},
+		Tokens:      [][]byte{chatTokens},
+		ModelName:   "sglang-model",
+		LoraID:      -1,
+		SourcePod:   "default/pod1",
+	}))
+
+	k := &kvSyncPrefixCacheRouter{cache: store, tokenizerPool: pool, syncIndexer: syncIndexer}
+
+	ctx := types.NewRoutingContext(context.Background(), RouterPrefixCache, "sglang-model", "hello", "req-sglang", "")
+	t.Cleanup(ctx.Delete)
+	ctx.ReqPath = "/v1/chat/completions"
+	ctx.ReqBody = []byte(`{"model":"sglang-model","messages":[{"role":"user","content":"hello"}],"tool_choice":"none"}`)
+
+	scores, _, err := k.ScoreAll(ctx, &utils.PodArray{Pods: readyPods})
+	require.NoError(t, err)
+
+	call := lastChatCall(t, calls)
+	assert.Equal(t, "/tokenize", call.path)
+	assert.JSONEq(t, `"none"`, string(call.body["tool_choice"]))
+	pool.mu.RLock()
+	entry := pool.tokenizers["sglang-model"]
+	pool.mu.RUnlock()
+	require.NotNil(t, entry)
+	assert.Equal(t, sglangEngine, entry.engine)
+	assert.Equal(t, "http://"+u.Host, entry.endpoint)
+	assert.InDelta(t, 100.0, scores[0], 0.01, "warm pod must fully match the SGLang blocks")
+	assert.Equal(t, 0.0, scores[1])
+}
+
+func sglangPod(name, ip, port string) *v1.Pod {
+	return &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: "default",
+			Labels: map[string]string{
+				constants.ModelLabelName:   "sglang-model",
+				constants.ModelLabelEngine: "sglang",
+				constants.ModelLabelPort:   port,
+			},
+		},
+		Spec: v1.PodSpec{Containers: []v1.Container{{Name: "sglang"}}},
+		Status: v1.PodStatus{
+			Phase: v1.PodRunning,
+			PodIP: ip,
+			Conditions: []v1.PodCondition{
+				{Type: v1.PodReady, Status: v1.ConditionTrue},
+			},
+		},
+	}
 }

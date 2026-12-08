@@ -58,7 +58,7 @@ func TestKVSyncLoRAUsesRemoteTokenizerViaBaseModel(t *testing.T) {
 	}
 	var tokenizeCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, "/tokenize", r.URL.Path)
+		assert.Equal(t, "/tokenize", r.URL.Path)
 		tokenizeCalls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{

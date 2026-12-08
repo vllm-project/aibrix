@@ -896,12 +896,15 @@ func hasPayload(raw json.RawMessage, isContainer bool, open, close byte) bool {
 }
 
 // chatTokenizeExtras carries optional request fields that change the chat
-// template rendering when forwarded to the engine's /tokenize endpoint.
+// template rendering when forwarded to the engine's tokenize endpoint. Each
+// engine adapter sends the ones its tokenize API takes.
 type chatTokenizeExtras struct {
-	ToolChoice         json.RawMessage
-	ChatTemplate       *string
-	ChatTemplateKwargs map[string]interface{}
-	MMProcessorKwargs  map[string]interface{}
+	ToolChoice           json.RawMessage
+	ReasoningEffort      json.RawMessage
+	ContinueFinalMessage *bool
+	ChatTemplate         *string
+	ChatTemplateKwargs   map[string]interface{}
+	MMProcessorKwargs    map[string]interface{}
 }
 
 // buildTokenizeInputFromChatRequest converts ChatCompletionRequest to TokenizeInput
@@ -966,15 +969,18 @@ func buildTokenizeInputFromChatRequestWithExtras(chatReq *types.ChatCompletionRe
 	}
 
 	return &tokenizer.TokenizeInput{
-		Type:                tokenizer.ChatInput,
-		Messages:            rawMsgs,
-		AddSpecialTokens:    addSpecialTokens,
-		AddGenerationPrompt: addGenerationPrompt,
-		ReturnTokenStrings:  returnTokenStrings,
-		Tools:               tools,
-		ChatTemplate:        extras.ChatTemplate,
-		ChatTemplateKwargs:  extras.ChatTemplateKwargs,
-		MMProcessorKwargs:   extras.MMProcessorKwargs,
+		Type:                 tokenizer.ChatInput,
+		Messages:             rawMsgs,
+		AddSpecialTokens:     addSpecialTokens,
+		AddGenerationPrompt:  addGenerationPrompt,
+		ReturnTokenStrings:   returnTokenStrings,
+		Tools:                tools,
+		ChatTemplate:         extras.ChatTemplate,
+		ChatTemplateKwargs:   extras.ChatTemplateKwargs,
+		MMProcessorKwargs:    extras.MMProcessorKwargs,
+		ToolChoice:           extras.ToolChoice,
+		ReasoningEffort:      extras.ReasoningEffort,
+		ContinueFinalMessage: extras.ContinueFinalMessage,
 	}, nil
 }
 
@@ -992,12 +998,14 @@ func rawChatTokenizePayload(body []byte) (messages json.RawMessage, tools json.R
 		return nil, nil, extras
 	}
 	var req struct {
-		Messages           json.RawMessage        `json:"messages"`
-		Tools              json.RawMessage        `json:"tools"`
-		ToolChoice         json.RawMessage        `json:"tool_choice"`
-		ChatTemplate       *string                `json:"chat_template"`
-		ChatTemplateKwargs map[string]interface{} `json:"chat_template_kwargs"`
-		MMProcessorKwargs  map[string]interface{} `json:"mm_processor_kwargs"`
+		Messages             json.RawMessage        `json:"messages"`
+		Tools                json.RawMessage        `json:"tools"`
+		ToolChoice           json.RawMessage        `json:"tool_choice"`
+		ReasoningEffort      json.RawMessage        `json:"reasoning_effort"`
+		ContinueFinalMessage *bool                  `json:"continue_final_message"`
+		ChatTemplate         *string                `json:"chat_template"`
+		ChatTemplateKwargs   map[string]interface{} `json:"chat_template_kwargs"`
+		MMProcessorKwargs    map[string]interface{} `json:"mm_processor_kwargs"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		return nil, nil, extras
@@ -1011,101 +1019,12 @@ func rawChatTokenizePayload(body []byte) (messages json.RawMessage, tools json.R
 		tools = t
 	}
 	extras.ToolChoice = bytes.TrimSpace(req.ToolChoice)
+	extras.ReasoningEffort = bytes.TrimSpace(req.ReasoningEffort)
+	extras.ContinueFinalMessage = req.ContinueFinalMessage
 	extras.ChatTemplate = req.ChatTemplate
 	extras.ChatTemplateKwargs = req.ChatTemplateKwargs
 	extras.MMProcessorKwargs = req.MMProcessorKwargs
 	return messages, tools, extras
-}
-
-// filterToolsByToolChoice applies SGLang's tool_choice rules to the raw tools
-// array before chat-template tokenization: "none" (or {"type":"none"}) drops
-// tools, a named function keeps only that tool, and any other choice keeps all.
-// Legacy "functions" are not filtered. This is a minimal local filter for the
-// KV chat path until util.BuildPromptTextForEngine (#3783) lands on main.
-func filterToolsByToolChoice(tools json.RawMessage, toolChoice json.RawMessage) json.RawMessage {
-	if len(tools) == 0 || len(toolChoice) == 0 {
-		return tools
-	}
-	name, drop := selectedToolName(toolChoice)
-	if !drop {
-		return tools
-	}
-	if name == "" {
-		return nil
-	}
-	var items []json.RawMessage
-	if err := json.Unmarshal(tools, &items); err != nil {
-		return tools
-	}
-	kept := make([]json.RawMessage, 0, len(items))
-	for _, item := range items {
-		if n, ok := toolFunctionName(item); ok && n == name {
-			kept = append(kept, item)
-		}
-	}
-	if len(kept) == 0 {
-		return nil
-	}
-	out, err := json.Marshal(kept)
-	if err != nil {
-		return tools
-	}
-	return out
-}
-
-// selectedToolName reports whether tool_choice drops tools, and the only tool
-// name it keeps. drop is false when every tool is kept; name is empty for none.
-func selectedToolName(toolChoice json.RawMessage) (name string, drop bool) {
-	trimmed := bytes.TrimSpace(toolChoice)
-	if len(trimmed) == 0 {
-		return "", false
-	}
-	switch trimmed[0] {
-	case '"':
-		var s string
-		if err := json.Unmarshal(trimmed, &s); err != nil {
-			return "", false
-		}
-		return "", s == "none"
-	case '{':
-		var obj map[string]json.RawMessage
-		if err := json.Unmarshal(trimmed, &obj); err != nil {
-			return "", false
-		}
-		if typRaw, ok := obj["type"]; ok {
-			var typ string
-			if err := json.Unmarshal(typRaw, &typ); err == nil && typ == "none" {
-				return "", true
-			}
-		}
-		if n, ok := toolFunctionName(trimmed); ok {
-			return n, true
-		}
-		return "", false
-	default:
-		return "", false
-	}
-}
-
-// toolFunctionName returns the function name of a tool or tool_choice object:
-// function.name, or a top-level name (Anthropic / Responses-style).
-func toolFunctionName(raw json.RawMessage) (string, bool) {
-	var obj struct {
-		Name     string `json:"name"`
-		Function *struct {
-			Name string `json:"name"`
-		} `json:"function"`
-	}
-	if err := json.Unmarshal(raw, &obj); err != nil {
-		return "", false
-	}
-	if obj.Function != nil && obj.Function.Name != "" {
-		return obj.Function.Name, true
-	}
-	if obj.Name != "" {
-		return obj.Name, true
-	}
-	return "", false
 }
 
 // rawChatMessages returns the "messages" array of a chat request body exactly as sent, or nil
@@ -1150,12 +1069,10 @@ func (k *kvSyncPrefixCacheRouter) tokenizeChatRequest(ctx *types.RoutingContext,
 		return nil
 	}
 
-	// Build TokenizeInput from request. SGLang applies tool_choice before
-	// rendering tools into the chat template; match that so KV hashes align.
+	// Build TokenizeInput from request. The tokenizer's engine adapter forwards
+	// the fields its tokenize API takes, so the engine renders the chat template
+	// as it does for the request itself (SGLang applies tool_choice there).
 	rawMsgs, tools, extras := rawChatTokenizePayload(ctx.ReqBody)
-	if strings.EqualFold(ctx.Engine, "sglang") {
-		tools = filterToolsByToolChoice(tools, extras.ToolChoice)
-	}
 	input, err := buildTokenizeInputFromChatRequestWithExtras(&chatReq, rawMsgs, tools, extras)
 	if err != nil {
 		klog.V(4).InfoS("failed to build tokenize input, falling back to text",

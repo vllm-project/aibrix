@@ -44,6 +44,11 @@ type TokenizeInput struct {
 	ChatTemplate       *string                // For chat input only
 	ChatTemplateKwargs map[string]interface{} // For chat input only
 	MMProcessorKwargs  map[string]interface{} // For chat input only
+	// Chat request fields only SGLang's tokenize endpoint takes: it applies them
+	// the way its chat completions do. The vLLM adapter does not send them.
+	ToolChoice           json.RawMessage // For chat input only: the request's raw "tool_choice"
+	ReasoningEffort      json.RawMessage // For chat input only: the request's raw "reasoning_effort"
+	ContinueFinalMessage *bool           // For chat input only
 }
 
 // TokenizeResult represents the result of tokenization
@@ -100,6 +105,31 @@ type vllmTokenizeResponse struct {
 	MaxModelLen int      `json:"max_model_len"`
 	Tokens      []int    `json:"tokens"`
 	TokenStrs   []string `json:"token_strs,omitempty"`
+}
+
+// sglangTokenizeCompletionRequest is SGLang's /tokenize request for text
+type sglangTokenizeCompletionRequest struct {
+	Model            string `json:"model,omitempty"`
+	Prompt           string `json:"prompt"`
+	AddSpecialTokens *bool  `json:"add_special_tokens,omitempty"`
+}
+
+// sglangTokenizeChatRequest is SGLang's /tokenize request for chat messages
+type sglangTokenizeChatRequest struct {
+	Model                string                 `json:"model,omitempty"`
+	Messages             json.RawMessage        `json:"messages"`
+	Tools                json.RawMessage        `json:"tools,omitempty"`
+	ToolChoice           json.RawMessage        `json:"tool_choice,omitempty"`
+	ReasoningEffort      json.RawMessage        `json:"reasoning_effort,omitempty"`
+	ContinueFinalMessage *bool                  `json:"continue_final_message,omitempty"`
+	ChatTemplateKwargs   map[string]interface{} `json:"chat_template_kwargs,omitempty"`
+}
+
+// sglangTokenizeResponse is SGLang's /tokenize response
+type sglangTokenizeResponse struct {
+	Count       int   `json:"count"`
+	MaxModelLen int   `json:"max_model_len"`
+	Tokens      []int `json:"tokens"`
 }
 
 // vllmDetokenizeRequest represents a request to detokenize tokens

@@ -384,7 +384,7 @@ func TestTokenizerPoolGetTokenizer(t *testing.T) {
 
 		// Since we can't create actual remote tokenizers in unit tests,
 		// just verify the endpoint discovery works
-		endpoint, _ := pool.findVLLMEndpointForModel("llama2-7b", pods)
+		endpoint, _, _ := pool.findEndpointForModel("llama2-7b", pods)
 		assert.Equal(t, "http://llama-service:8000", endpoint)
 	})
 
@@ -393,7 +393,7 @@ func TestTokenizerPoolGetTokenizer(t *testing.T) {
 		defer func() { pool.config.FixedEndpoint = "" }()
 
 		pod := createTestPod("pod1", "llama2-7b", "vllm", true)
-		endpoint, podIP := pool.findVLLMEndpointForModel("llama2-7b", []*v1.Pod{&pod})
+		endpoint, podIP, _ := pool.findEndpointForModel("llama2-7b", []*v1.Pod{&pod})
 		assert.Equal(t, "http://tokenizer-service:8000", endpoint)
 		assert.Empty(t, podIP, "a fixed endpoint is not pinned to a pod, so pod churn must not replace it")
 	})
@@ -959,7 +959,7 @@ func TestFindVLLMEndpointPicksARandomCandidatePod(t *testing.T) {
 
 	seen := map[string]bool{}
 	for i := 0; i < 50; i++ {
-		_, podIP := pool.findVLLMEndpointForModel("llama2-7b", pods)
+		_, podIP, _ := pool.findEndpointForModel("llama2-7b", pods)
 		assert.NotEmpty(t, podIP)
 		seen[podIP] = true
 	}
@@ -1037,4 +1037,86 @@ func TestTokenizerPoolProbesAnEndpointOnce(t *testing.T) {
 		assert.Same(t, first, <-got)
 	}
 	assert.Equal(t, int32(1), calls.Load())
+}
+
+func TestPodEngine(t *testing.T) {
+	withLabel := func(engine string, port int32) *v1.Pod {
+		pod := &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{constants.ModelLabelEngine: engine}},
+		}
+		if port != 0 {
+			pod.Spec.Containers = []v1.Container{{Ports: []v1.ContainerPort{{ContainerPort: port}}}}
+		}
+		return pod
+	}
+	sglangEnv := createTestPod("pod", "m", "sglang", true)
+
+	assert.Equal(t, vllmEngine, podEngine(withLabel("vllm", 0)))
+	assert.Equal(t, sglangEngine, podEngine(withLabel("sglang", 0)))
+	assert.Equal(t, sglangEngine, podEngine(withLabel("sglang", 8000)), "an sglang label wins over the vLLM port default")
+	assert.Equal(t, sglangEngine, podEngine(&sglangEnv), "INFERENCE_ENGINE=sglang wins over the vLLM port default")
+	assert.Equal(t, vllmEngine, podEngine(withLabel("other", 8000)), "port 8000 still defaults to vLLM")
+	assert.Equal(t, "", podEngine(withLabel("other", 0)))
+}
+
+func TestFindEndpointForModelEngines(t *testing.T) {
+	pool := &TokenizerPool{config: TokenizerPoolConfig{EndpointTemplate: "http://%s:8000"}}
+
+	vllmPod := createTestPod("vllm-1", "llama2-7b", "vllm", true)
+	sglangA := createTestPod("sglang-a", "llama2-7b", "sglang", true)
+	sglangA.Labels[constants.ModelLabelPort] = "30000"
+	sglangB := createTestPod("sglang-bb", "llama2-7b", "sglang", true)
+	sglangB.Labels[constants.ModelLabelPort] = "30000"
+
+	t.Run("sglang pod uses its model port", func(t *testing.T) {
+		endpoint, podIP, engine := pool.findEndpointForModel("llama2-7b", []*v1.Pod{&sglangA})
+		assert.Equal(t, sglangEngine, engine)
+		assert.Equal(t, sglangA.Status.PodIP, podIP)
+		assert.Equal(t, "http://"+sglangA.Status.PodIP+":30000", endpoint)
+	})
+
+	t.Run("vllm pod uses the endpoint template", func(t *testing.T) {
+		endpoint, _, engine := pool.findEndpointForModel("llama2-7b", []*v1.Pod{&vllmPod})
+		assert.Equal(t, vllmEngine, engine)
+		assert.Equal(t, "http://"+vllmPod.Status.PodIP+":8000", endpoint)
+	})
+
+	t.Run("mixed pods use the engine with more ready pods", func(t *testing.T) {
+		for i := 0; i < 20; i++ {
+			_, podIP, engine := pool.findEndpointForModel("llama2-7b", []*v1.Pod{&vllmPod, &sglangA, &sglangB})
+			assert.Equal(t, sglangEngine, engine)
+			assert.NotEqual(t, vllmPod.Status.PodIP, podIP)
+		}
+	})
+
+	t.Run("a tie uses vllm", func(t *testing.T) {
+		_, podIP, engine := pool.findEndpointForModel("llama2-7b", []*v1.Pod{&sglangA, &vllmPod})
+		assert.Equal(t, vllmEngine, engine)
+		assert.Equal(t, vllmPod.Status.PodIP, podIP)
+	})
+}
+
+func TestFindEndpointForModelConfiguredEndpointEngine(t *testing.T) {
+	sglangPod := createTestPod("sglang-a", "llama2-7b", "sglang", true)
+	vllmPod := createTestPod("vllm-1", "llama2-7b", "vllm", true)
+
+	pool := &TokenizerPool{config: TokenizerPoolConfig{
+		FixedEndpoint: "http://sglang-service:30000",
+	}}
+	endpoint, podIP, engine := pool.findEndpointForModel("llama2-7b", []*v1.Pod{&sglangPod})
+	assert.Equal(t, "http://sglang-service:30000", endpoint)
+	assert.Empty(t, podIP)
+	assert.Equal(t, sglangEngine, engine, "a fixed endpoint for an SGLang model speaks SGLang's API")
+
+	_, _, engine = pool.findEndpointForModel("llama2-7b", []*v1.Pod{&vllmPod})
+	assert.Equal(t, vllmEngine, engine)
+	_, _, engine = pool.findEndpointForModel("llama2-7b", nil)
+	assert.Equal(t, vllmEngine, engine, "with no ready pod to show the engine, a configured endpoint speaks vLLM's API")
+
+	pool = &TokenizerPool{config: TokenizerPoolConfig{
+		ModelServiceMap: map[string]string{"llama2-7b": "http://llama-sglang:30000"},
+	}}
+	endpoint, _, engine = pool.findEndpointForModel("llama2-7b", []*v1.Pod{&sglangPod})
+	assert.Equal(t, "http://llama-sglang:30000", endpoint)
+	assert.Equal(t, sglangEngine, engine)
 }

@@ -227,14 +227,9 @@ The package currently supports the following remote tokenizer engines:
    - Multimodal support (via `mm_processor_kwargs`)
 
 2. **SGLang** (`sglang`)
-   - Limited support (no tokenize/detokenize endpoints)
-   - As of 2025-07-18, SGLang Runtime's HTTP service does not expose `/tokenize` or `/detokenize` endpoints
-   - Official documentation only lists endpoints like `/generate`, `/encode`, `/v1/chat/completions`, `/v1/embeddings`, etc.
-   - Community has requested tokenizer endpoints (Issues #5653 and #7068) for RL/Agent frameworks, but these remain in discussion/planning phase
-   - **Workarounds if you need tokenization with SGLang**:
-     - **Client-side tokenization**: Use HuggingFace Tokenizer or similar tools to convert text to `input_ids` before calling SGLang endpoints
-     - **Skip server tokenization**: Start SGLang with `--skip-tokenizer-init` flag and pass `input_ids` arrays directly in requests
-   - The adapter is included as a placeholder for future implementation when/if SGLang adds tokenizer endpoints
+   - Tokenization through `/tokenize` (also served as `/v1/tokenize`), for text prompts and chat messages
+   - Chat messages are rendered as for `/v1/chat/completions`, with `tools`, `tool_choice`, `reasoning_effort`, `continue_final_message` and `chat_template_kwargs`; `add_generation_prompt` is not sent
+   - No detokenization
 
 ## Extending the Package
 

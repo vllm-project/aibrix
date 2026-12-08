@@ -16,8 +16,21 @@ limitations under the License.
 
 package tokenizer
 
-// sglangAdapter implements engineAdapter for SGLang inference engine
-// Note: SGLang does not provide tokenize/detokenize endpoints
+import (
+	"fmt"
+
+	"github.com/bytedance/sonic"
+)
+
+const sglangTokenizePath = "/tokenize"
+
+// sglangAdapter implements engineAdapter for the SGLang inference engine.
+//
+// SGLang's /tokenize (also served as /v1/tokenize) takes either a "prompt" or chat "messages". Messages go
+// through the same message processing as /v1/chat/completions, so the chat
+// template, the tools it renders and tool_choice filtering all match what the
+// engine does for the real request. Detokenization is not used by the gateway
+// and is left unsupported.
 type sglangAdapter struct {
 	model string
 }
@@ -29,40 +42,63 @@ func newSGLangAdapter(model string) *sglangAdapter {
 	}
 }
 
-// GetTokenizePath returns empty as SGLang doesn't support tokenization
+// GetTokenizePath returns the tokenize endpoint path for SGLang
 func (a *sglangAdapter) GetTokenizePath() string {
-	return ""
+	return sglangTokenizePath
 }
 
-// GetDetokenizePath returns empty as SGLang doesn't support detokenization
+// GetDetokenizePath returns empty as detokenization is not supported
 func (a *sglangAdapter) GetDetokenizePath() string {
 	return ""
 }
 
-// SupportsTokenization returns false as SGLang doesn't support tokenization
+// SupportsTokenization returns true as SGLang serves /tokenize
 func (a *sglangAdapter) SupportsTokenization() bool {
-	return false
+	return true
 }
 
-// SupportsDetokenization returns false as SGLang doesn't support detokenization
+// SupportsDetokenization returns false as detokenization is not supported
 func (a *sglangAdapter) SupportsDetokenization() bool {
 	return false
 }
 
-// SupportsChat returns false as SGLang doesn't support chat tokenization
+// SupportsChat returns true as SGLang's /tokenize accepts chat messages
 func (a *sglangAdapter) SupportsChat() bool {
-	return false
+	return true
 }
 
-// PrepareTokenizeRequest is not supported by SGLang
+// PrepareTokenizeRequest prepares a tokenize request for SGLang.
+//
+// For chat input it leaves out add_generation_prompt, so SGLang renders the
+// messages exactly as for a chat completion, and add_special_tokens, which
+// SGLang does not use for messages. Fields SGLang's tokenize request does not
+// define (chat_template, mm_processor_kwargs, return_token_strs) are not sent.
 func (a *sglangAdapter) PrepareTokenizeRequest(input TokenizeInput) (interface{}, error) {
-	return nil, ErrUnsupportedOperation{
-		Engine:    "sglang",
-		Operation: "tokenization",
+	switch input.Type {
+	case CompletionInput:
+		return &sglangTokenizeCompletionRequest{
+			Model:            a.model,
+			Prompt:           input.Text,
+			AddSpecialTokens: &input.AddSpecialTokens,
+		}, nil
+
+	case ChatInput:
+		return &sglangTokenizeChatRequest{
+			Model:                a.model,
+			Messages:             input.Messages,
+			Tools:                input.Tools,
+			ToolChoice:           input.ToolChoice,
+			ReasoningEffort:      input.ReasoningEffort,
+			ContinueFinalMessage: input.ContinueFinalMessage,
+			ChatTemplateKwargs:   input.ChatTemplateKwargs,
+		}, nil
+
+	default:
+		return nil, fmt.Errorf("unsupported input type: %s", input.Type)
 	}
 }
 
-// PrepareDetokenizeRequest is not supported by SGLang
+// PrepareDetokenizeRequest is not supported for SGLang
 func (a *sglangAdapter) PrepareDetokenizeRequest(tokens []int) (interface{}, error) {
 	return nil, ErrUnsupportedOperation{
 		Engine:    "sglang",
@@ -70,15 +106,21 @@ func (a *sglangAdapter) PrepareDetokenizeRequest(tokens []int) (interface{}, err
 	}
 }
 
-// ParseTokenizeResponse is not supported by SGLang
+// ParseTokenizeResponse parses an SGLang tokenize response, which has the same
+// tokens/count/max_model_len shape as vLLM's.
 func (a *sglangAdapter) ParseTokenizeResponse(data []byte) (*TokenizeResult, error) {
-	return nil, ErrUnsupportedOperation{
-		Engine:    "sglang",
-		Operation: "tokenize response parsing",
+	var resp sglangTokenizeResponse
+	if err := sonic.Unmarshal(data, &resp); err != nil {
+		return nil, fmt.Errorf("failed to parse tokenize response: %w", err)
 	}
+	return &TokenizeResult{
+		Count:       resp.Count,
+		MaxModelLen: resp.MaxModelLen,
+		Tokens:      resp.Tokens,
+	}, nil
 }
 
-// ParseDetokenizeResponse is not supported by SGLang
+// ParseDetokenizeResponse is not supported for SGLang
 func (a *sglangAdapter) ParseDetokenizeResponse(data []byte) (string, error) {
 	return "", ErrUnsupportedOperation{
 		Engine:    "sglang",
