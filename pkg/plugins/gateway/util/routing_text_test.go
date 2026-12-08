@@ -138,8 +138,17 @@ func TestPromptText_DifferentPromptsDiffer(t *testing.T) {
 	imageA, imageB := buildPrompt(image(blob(1))), buildPrompt(image(blob(2)))
 	assert.NotEqual(t, imageA.Key, imageB.Key, "different images must not share a key")
 	assert.Less(t, len(imageA.Key), 300, "an image is a short hash, not its bytes")
-	assert.Contains(t, imageA.Plain, "[blob]")
+	assert.Equal(t, "what is this?\n[blob]\nimage_url\nuser", imageA.Plain)
 	assert.NotContains(t, imageA.Plain, "base64")
+
+	// "content" sorts before "role", so the text part is held and rewound before the image
+	// object is written. The image still starts on its own line.
+	linked := buildPrompt(`{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"what is this?"},{"type":"text","text":"again"},{"type":"image_url","image_url":{"url":"https://x/a.png"}}]}]}`)
+	assert.Equal(t, "what is this?\nagain\nhttps://x/a.png\nimage_url\nuser", linked.Plain)
+	assert.Contains(t, linked.Key, `"url":"https://x/a.png"`)
+	// A later message already has plain text, so the image object's own leading newline stands.
+	follow := buildPrompt(`{"model":"m","messages":[{"role":"user","content":"A"},{"role":"user","content":[{"type":"text","text":"what is this?"},{"type":"image_url","image_url":{"url":"https://x/a.png"}}]}]}`)
+	assert.Equal(t, "A\nuser\nwhat is this?\nhttps://x/a.png\nimage_url\nuser", follow.Plain)
 
 	for name, pair := range map[string][2]string{
 		"role": {
@@ -429,6 +438,18 @@ func TestIsBlob(t *testing.T) {
 	assert.True(t, isBlob("data:image/png;base64,"+b64[:300]))
 	assert.True(t, isBlob("data:;base64,"+b64[:300]))
 	assert.True(t, isBlob(mimeWrap(b64)), "RFC 2045 line wrapping is still a blob")
+	assert.True(t, isBlob("data:image/png;base64,"+mimeWrap(b64)), "a line-wrapped data URI is a blob")
+	assert.True(t, isBlob("data:image/png;base64,"+strings.ReplaceAll(mimeWrap(b64), "\n", "\r\n")), "CRLF-wrapped data URI is a blob")
+	shortLines := "data:," + strings.Repeat("short\n", 50)
+	assert.GreaterOrEqual(t, len(shortLines), dataURIMinBytes)
+	assert.False(t, isBlob(shortLines), "a data: payload of short lines is text")
+	// The break is prose below mimeLineMin and wrapping at that width.
+	under := strings.Repeat("Ab1", 21) + "\n" + strings.Repeat("Ab1", 80)
+	atMin := "x" + under
+	assert.Equal(t, mimeLineMin-1, strings.IndexByte(under, '\n'))
+	assert.Equal(t, mimeLineMin, strings.IndexByte(atMin, '\n'))
+	assert.False(t, isBlob("data:,"+under), "a short first line is prose")
+	assert.True(t, isBlob("data:,"+atMin), "a first line of mimeLineMin is wrapping")
 	assert.False(t, isBlob(strings.Repeat("a", 4096)), "one kind of character is not encoded binary")
 	sse := "data:{\"id\":\"cmpl-1\",\"choices\":[{\"text\":\"hi\"}]}\n" + strings.Repeat("token ", 40)
 	assert.GreaterOrEqual(t, len(sse), dataURIMinBytes)

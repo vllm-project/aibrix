@@ -807,6 +807,12 @@ func (w *promptWriter) holdOrOpenObject(elem span, depth int, texts *[]string, o
 	w.writeHeldTexts(*texts)
 	w.key = append(w.key, ',')
 	w.key = append(w.key, obj...)
+	// The object's plain text was written while the held parts were rewound. Written
+	// against an empty buffer, it has no leading newline, so put one back once the held
+	// text is in front of it. Written against text already there, it already starts with one.
+	if markP == 0 && len(w.plain) > 0 && len(objPlain) > 0 {
+		w.plain = append(w.plain, '\n')
+	}
 	w.plain = append(w.plain, objPlain...)
 	*texts = nil
 	*opened = true
@@ -905,22 +911,42 @@ func validDataHeader(header string) bool {
 }
 
 // payloadIsProse reports whether the start of a data: payload is words separated by whitespace.
+// Space and tab are always a word break. A carriage return or line feed is one only when the
+// line it ends is shorter than mimeLineMin, so RFC 2045 wrapping inside a data URI stays a
+// blob while a payload of short lines stays text.
 func payloadIsProse(payload string) bool {
 	head := payload
 	if len(head) > dataURIMaxHeaderBytes {
 		head = head[:dataURIMaxHeaderBytes]
 	}
+	lineLen := 0
 	seenToken := false
 	for i := 0; i < len(head); i++ {
-		if !isSpace(head[i]) {
+		c := head[i]
+		if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
 			seenToken = true
+			lineLen++
 			continue
+		}
+		next := i + 1
+		if c == '\r' || c == '\n' {
+			if c == '\r' && next < len(head) && head[next] == '\n' {
+				next++
+			}
+			// A long line's break is MIME wrapping, and a leading break is not a word yet.
+			if lineLen >= mimeLineMin || !seenToken {
+				lineLen = 0
+				i = next - 1
+				continue
+			}
+			i = next - 1
 		}
 		if !seenToken {
 			continue
 		}
 		for j := i + 1; j < len(head); j++ {
-			if !isSpace(head[j]) {
+			d := head[j]
+			if d != ' ' && d != '\t' && d != '\r' && d != '\n' {
 				return true
 			}
 		}
