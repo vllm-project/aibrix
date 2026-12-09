@@ -749,12 +749,14 @@ func TestFinalizeOnlyDeletesOwnedRoleSets(t *testing.T) {
 // report Ready from the RoleSet's last Ready condition.
 func TestUpdateStatusExcludesTerminatingRoleSetFromReadiness(t *testing.T) {
 	const revision = "pooled-storm-rev1"
+	const oldRevision = "pooled-storm-rev0"
 	tests := []struct {
 		name             string
 		replicaMode      bool
 		specReplicas     int32
 		active           int
 		terminating      int
+		oldTerminating   bool
 		wantReady        bool
 		wantReadyCount   int32
 		wantNotReady     int32
@@ -766,6 +768,9 @@ func TestUpdateStatusExcludesTerminatingRoleSetFromReadiness(t *testing.T) {
 		// A replica-mode scale-in from 3 to 2: the removed RoleSet drains, and the
 		// two that remain are all the spec asks for.
 		{name: "replica-mode scale-in with a draining roleset", replicaMode: true, specReplicas: 2, active: 2, terminating: 1, wantReady: true, wantReadyCount: 2, wantNotReady: 1, wantUpdatedReady: 2, wantRoleReady: 2},
+		// A replica-mode rolling update: the outdated RoleSet drains on the old
+		// revision while the two replacements on the update revision are ready.
+		{name: "replica-mode rolling update with a draining old roleset", replicaMode: true, specReplicas: 2, active: 2, terminating: 1, oldTerminating: true, wantReady: true, wantReadyCount: 2, wantNotReady: 1, wantUpdatedReady: 2, wantRoleReady: 2},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -784,7 +789,11 @@ func TestUpdateStatusExcludesTerminatingRoleSetFromReadiness(t *testing.T) {
 			}
 			objects := []client.Object{stormService}
 			for k := 0; k < tt.active+tt.terminating; k++ {
-				roleSet := pooledRoleSet(stormService, fmt.Sprintf("pooled-storm-roleset-%d", k), revision, k >= tt.active)
+				rsRevision := revision
+				if tt.oldTerminating && k >= tt.active {
+					rsRevision = oldRevision
+				}
+				roleSet := pooledRoleSet(stormService, fmt.Sprintf("pooled-storm-roleset-%d", k), rsRevision, k >= tt.active)
 				roleSet.Status.Conditions = orchestrationv1alpha1.Conditions{
 					*ctrlutils.NewCondition(orchestrationv1alpha1.RoleSetReady, corev1.ConditionTrue, "Ready", ""),
 				}
@@ -799,13 +808,17 @@ func TestUpdateStatusExcludesTerminatingRoleSetFromReadiness(t *testing.T) {
 				WithObjects(objects...).
 				Build()
 			r := &StormServiceReconciler{Client: fakeClient, Scheme: scheme}
-			cr := &appsv1.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: revision, Namespace: "default"}}
+			updateCR := &appsv1.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: revision, Namespace: "default"}}
+			currentCR := updateCR
+			if tt.oldTerminating {
+				currentCR = &appsv1.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: oldRevision, Namespace: "default"}}
+			}
 
 			current := &orchestrationv1alpha1.StormService{}
 			if err := fakeClient.Get(context.Background(), client.ObjectKeyFromObject(stormService), current); err != nil {
 				t.Fatalf("get StormService: %v", err)
 			}
-			ready, err := r.updateStatus(context.Background(), current, nil, cr, cr, 0)
+			ready, err := r.updateStatus(context.Background(), current, nil, currentCR, updateCR, 0)
 			if err != nil {
 				t.Fatalf("updateStatus() error = %v", err)
 			}
@@ -813,7 +826,13 @@ func TestUpdateStatusExcludesTerminatingRoleSetFromReadiness(t *testing.T) {
 			assert.Equal(t, tt.wantReady, ready)
 			// The status fields still count the draining RoleSet.
 			assert.Equal(t, total, current.Status.Replicas)
-			assert.Equal(t, total, current.Status.UpdatedReplicas)
+			if tt.oldTerminating {
+				assert.Equal(t, int32(tt.active), current.Status.UpdatedReplicas)
+				assert.Equal(t, int32(tt.terminating), current.Status.CurrentReplicas)
+				assert.Equal(t, oldRevision, current.Status.CurrentRevision)
+			} else {
+				assert.Equal(t, total, current.Status.UpdatedReplicas)
+			}
 			assert.Equal(t, tt.wantReadyCount, current.Status.ReadyReplicas)
 			assert.Equal(t, tt.wantNotReady, current.Status.NotReadyReplicas)
 			assert.Equal(t, tt.wantUpdatedReady, current.Status.UpdatedReadyReplicas)

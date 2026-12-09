@@ -390,8 +390,10 @@ func (r *StormServiceReconciler) updateStatus(ctx context.Context, stormService 
 	stormService.Status.ReadyReplicas = int32(len(ready))
 	stormService.Status.NotReadyReplicas = int32(len(notReady) + len(terminatingRoleSets))
 	// Readiness compares only the active RoleSets with the spec: a RoleSet that
-	// drains after a scale-in is still counted in Replicas and UpdatedReplicas, but
-	// nothing waits for it to be replaced.
+	// drains after a scale-in or a rolling update is still counted in Replicas,
+	// UpdatedReplicas and CurrentReplicas, but nothing waits for it to be replaced.
+	// The revision check is on the active RoleSets for the same reason: a draining
+	// RoleSet on the old revision keeps CurrentRevision behind until it is gone.
 	var activeUpdated int32
 	for _, rs := range activeRoleSets {
 		if isRoleSetMatchRevision(rs, updateRevision.Name) && isAllRoleUpdated(rs) {
@@ -402,8 +404,7 @@ func (r *StormServiceReconciler) updateStatus(ctx context.Context, stormService 
 	specReplica := stormService.Spec.ResolvedReplicas()
 	stormServiceReady := stormService.Status.ReadyReplicas >= specReplica &&
 		activeUpdated == specReplica &&
-		int32(len(activeRoleSets)) == specReplica &&
-		stormService.Status.CurrentRevision == stormService.Status.UpdateRevision
+		int32(len(activeRoleSets)) == specReplica
 	if stormServiceReady {
 		setStormServiceAvailabilityCondition(&stormService.Status, true)
 	} else {
