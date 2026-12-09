@@ -34,20 +34,20 @@ from aibrix.storage.utils import ObjectMetadata
 
 logger = init_logger(__name__)
 
-# Members per grouped index command, so one batch cannot build a command of
-# unbounded size out of a job with a million request markers.
+# Members per grouped index command, so a huge batch cannot build a command
+# of unbounded size.
 _INDEX_REMOVAL_CHUNK = 500
-# Data deletes in flight, matching the per-key fan-out this replaced.
-_DELETE_FANOUT_CONCURRENCY = 64
+# Data deletes in flight. Keep in step with ``METASTORE_FANOUT_CONCURRENCY``,
+# which caps the read fan-out of the same finalize. Not imported: storage
+# must not depend on batch.
+_DELETE_FANOUT_CONCURRENCY = 128
 
 
 class _TrackedRedisPipelineProxy:
     """Counts the commands a pipeline carries, not the pipeline itself.
 
-    A pipeline is one round trip, but this counter measures the commands a
-    request sends to the backend, and that is how its dashboards read it. So a
-    batch of commands still counts once per command: pipelining a put must not
-    read as the put having got cheaper in work, only in round trips.
+    Pipelining saves round trips, not work, so the counter must not read as
+    if the put got cheaper.
     """
 
     def __init__(self, pipeline: redis.RedisPipeline) -> None:
