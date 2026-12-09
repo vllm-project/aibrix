@@ -51,6 +51,7 @@ aibrix_openai_frontend = 'aibrix.openai_frontend.main:main'
 aibrix_benchmark = "aibrix.gpu_optimizer.optimizer.profiling.benchmark:main"
 aibrix_gen_profile = 'aibrix.gpu_optimizer.optimizer.profiling.gen_profile:main'
 aibrix_gen_secrets = 'scripts.generate_secrets:main'
+aibrix_cleanup_timestamps_all_leaks = 'aibrix.scripts.clear_leaked_timestamps_all:main'
 
 [tool.poetry.dependencies]
 python = ">=3.10,<3.13"

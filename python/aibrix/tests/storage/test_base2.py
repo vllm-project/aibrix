@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import tos
 
+from aibrix.storage import base2 as base2_module
 from aibrix.storage.base import (
     LOCAL_PART_PROVIDER_MARKER,
     LOCAL_PART_PROVIDER_MARKER_VALUE,
@@ -60,12 +61,20 @@ class DelayedMultipartTestStorage(NativeMultipartTestStorage):
     """Storage double that delays staged part reads to expose concurrency."""
 
     def __init__(
-        self, multipart_threshold: int = 8, max_session_concurrency: int = 3
+        self,
+        multipart_threshold: int = 8,
+        max_session_concurrency: int = 3,
+        part_delays: dict[int, float] | None = None,
     ) -> None:
         super().__init__(multipart_threshold=multipart_threshold)
         self.config.max_session_concurrency = max_session_concurrency
+        # Per part-number read delay; parts without an entry use 0.01s.
+        self.part_delays = part_delays or {}
         self.active_part_gets = 0
         self.max_parallel_part_gets = 0
+        # Part numbers in the order their reads started and finished.
+        self.part_get_starts: list[int] = []
+        self.part_get_finishes: list[int] = []
 
     async def get_object(
         self,
@@ -74,17 +83,20 @@ class DelayedMultipartTestStorage(NativeMultipartTestStorage):
         range_end: int | None = None,
     ) -> bytes:
         is_staged_part = ".multipart/" in key and "/part_" in key
+        part_number = int(key.rsplit("/part_", 1)[1]) if is_staged_part else 0
         if is_staged_part:
+            self.part_get_starts.append(part_number)
             self.active_part_gets += 1
             self.max_parallel_part_gets = max(
                 self.max_parallel_part_gets, self.active_part_gets
             )
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(self.part_delays.get(part_number, 0.01))
         try:
             return await super().get_object(key, range_start, range_end)
         finally:
             if is_staged_part:
                 self.active_part_gets -= 1
+                self.part_get_finishes.append(part_number)
 
 
 class TestBaseStorage2:
@@ -336,9 +348,13 @@ class TestBaseStorage2:
         )
 
     @pytest.mark.asyncio
-    async def test_small_parts_completion_prefetches_staged_part_reads(self):
+    async def test_small_parts_completion_prefetches_staged_part_reads(
+        self, monkeypatch
+    ):
+        # Prefetch is bounded by its own setting, not max_session_concurrency.
+        monkeypatch.setattr(base2_module.envs, "STORAGE_PART_PREFETCH_CONCURRENCY", 3)
         storage = DelayedMultipartTestStorage(
-            multipart_threshold=64, max_session_concurrency=3
+            multipart_threshold=64, max_session_concurrency=1
         )
         key = "test/native_small_parts_prefetch.txt"
 
@@ -357,8 +373,118 @@ class TestBaseStorage2:
         await storage.complete_multipart_upload(key, upload_id, parts)
 
         assert await storage.get_object(key) == b"abcdefgh"
-        assert storage.max_parallel_part_gets >= 2
-        assert storage.max_parallel_part_gets <= storage.config.max_session_concurrency
+        assert storage.max_parallel_part_gets == 3
+
+    async def _stage_parts(self, storage, key, payloads):
+        upload_id = await storage.create_multipart_upload(
+            key,
+            content_type="text/plain",
+            metadata={"source": "batch"},
+            small_parts=True,
+        )
+        parts: list[dict[str, Union[str, int]]] = []
+        for part_number, payload in enumerate(payloads, start=1):
+            etag = await storage.upload_part(key, upload_id, part_number, payload)
+            parts.append({"part_number": part_number, "etag": etag})
+        return upload_id, parts
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("prefetch", [1, 3, 64])
+    async def test_staged_part_prefetch_concurrency_follows_its_own_setting(
+        self, monkeypatch, prefetch
+    ):
+        monkeypatch.setattr(
+            base2_module.envs, "STORAGE_PART_PREFETCH_CONCURRENCY", prefetch
+        )
+        storage = DelayedMultipartTestStorage(
+            multipart_threshold=1024, max_session_concurrency=10
+        )
+        key = f"test/native_small_parts_window_{prefetch}.txt"
+        payloads = [f"p{index:02d};".encode() for index in range(12)]
+        upload_id, parts = await self._stage_parts(storage, key, payloads)
+
+        await storage.complete_multipart_upload(key, upload_id, parts)
+
+        assert await storage.get_object(key) == b"".join(payloads)
+        assert storage.max_parallel_part_gets == min(prefetch, len(parts))
+        # Reads start in part order whatever the window size.
+        assert storage.part_get_starts == list(range(1, len(parts) + 1))
+
+    @pytest.mark.asyncio
+    async def test_staged_part_prefetch_of_one_reads_parts_serially(self, monkeypatch):
+        monkeypatch.setattr(base2_module.envs, "STORAGE_PART_PREFETCH_CONCURRENCY", 1)
+        storage = DelayedMultipartTestStorage(
+            multipart_threshold=1024, max_session_concurrency=10
+        )
+        key = "test/native_small_parts_serial.txt"
+        payloads = [b"aa", b"bb", b"cc", b"dd"]
+        upload_id, parts = await self._stage_parts(storage, key, payloads)
+
+        await storage.complete_multipart_upload(key, upload_id, parts)
+
+        assert await storage.get_object(key) == b"aabbccdd"
+        assert storage.max_parallel_part_gets == 1
+        # One read at a time, each finishing before the next starts.
+        assert storage.part_get_starts == [1, 2, 3, 4]
+        assert storage.part_get_finishes == [1, 2, 3, 4]
+
+    @pytest.mark.asyncio
+    async def test_staged_part_prefetch_keeps_order_when_reads_finish_out_of_order(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(base2_module.envs, "STORAGE_PART_PREFETCH_CONCURRENCY", 4)
+        # Part 1 is the slowest, so parts 2-4 finish before it.
+        storage = DelayedMultipartTestStorage(
+            multipart_threshold=1024,
+            part_delays={1: 0.08, 2: 0.04, 3: 0.02, 4: 0.01},
+        )
+        key = "test/native_small_parts_out_of_order.txt"
+        payloads = [b"one;", b"two;", b"three;", b"four;"]
+        upload_id, parts = await self._stage_parts(storage, key, payloads)
+
+        await storage.complete_multipart_upload(key, upload_id, parts)
+
+        assert storage.part_get_finishes == [4, 3, 2, 1]
+        assert await storage.get_object(key) == b"one;two;three;four;"
+
+    @pytest.mark.asyncio
+    async def test_staged_part_prefetch_tolerates_unreadable_part_in_window(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(base2_module.envs, "STORAGE_PART_PREFETCH_CONCURRENCY", 4)
+        storage = DelayedMultipartTestStorage(multipart_threshold=1024)
+        key = "test/native_small_parts_window_tolerant.txt"
+        payloads = [b"aa", b"bb", b"cc", b"dd", b"ee"]
+        upload_id, parts = await self._stage_parts(storage, key, payloads)
+        await storage.delete_object(storage._multipart_upload_part_key(upload_id, 3))
+
+        failed_parts = await storage.complete_multipart_upload(
+            key,
+            upload_id,
+            parts,
+            tolerate_part_get_error=True,
+        )
+
+        assert failed_parts == [{"part_number": 3, "etag": parts[2]["etag"]}]
+        assert await storage.get_object(key) == b"aabbddee"
+
+    @pytest.mark.asyncio
+    async def test_staged_part_prefetch_stops_reading_after_fatal_part_error(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(base2_module.envs, "STORAGE_PART_PREFETCH_CONCURRENCY", 2)
+        storage = DelayedMultipartTestStorage(multipart_threshold=1024)
+        key = "test/native_small_parts_window_fatal.txt"
+        payloads = [b"aa", b"bb", b"cc", b"dd", b"ee", b"ff"]
+        upload_id, parts = await self._stage_parts(storage, key, payloads)
+        await storage.delete_object(storage._multipart_upload_part_key(upload_id, 2))
+
+        with pytest.raises(ValueError, match="Failed to retrieve part 2"):
+            await storage.complete_multipart_upload(key, upload_id, parts)
+
+        # The window never ran ahead to the parts after the failure.
+        assert storage.part_get_starts == [1, 2]
+        assert storage.active_part_gets == 0
 
     @pytest.mark.asyncio
     async def test_strict_small_parts_completion_avoids_small_final_native_part(self):

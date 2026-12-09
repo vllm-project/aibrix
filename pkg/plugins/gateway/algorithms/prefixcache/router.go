@@ -29,6 +29,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bytedance/sonic"
 	"github.com/prometheus/client_golang/prometheus"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
@@ -66,12 +67,13 @@ var (
 
 // PrefixCacheMetrics holds all prefix cache metrics
 type PrefixCacheMetrics struct {
-	prefixCacheRoutingDecisions *prometheus.CounterVec
-	prefixCacheIndexerStatus    *prometheus.GaugeVec
-	prefixCacheRoutingLatency   *prometheus.HistogramVec
-	prefixCacheRoutingSelection *prometheus.CounterVec
-	prefixCacheRoutingErrors    *prometheus.CounterVec
-	prefixCacheMatchOperations  *prometheus.CounterVec
+	prefixCacheRoutingDecisions     *prometheus.CounterVec
+	prefixCacheIndexerStatus        *prometheus.GaugeVec
+	prefixCacheRoutingLatency       *prometheus.HistogramVec
+	prefixCacheRoutingSelection     *prometheus.CounterVec
+	prefixCacheRoutingErrors        *prometheus.CounterVec
+	prefixCacheMatchOperations      *prometheus.CounterVec
+	prefixCacheRoutingTextFallbacks *prometheus.CounterVec
 }
 
 // Global metrics instance
@@ -133,6 +135,14 @@ func createPrefixCacheMetrics() *PrefixCacheMetrics {
 			},
 			[]string{"model", "result"},
 		),
+		prefixCacheRoutingTextFallbacks: prometheus.NewCounterVec(
+			prometheus.CounterOpts{
+				Subsystem: constants.AibrixSubsystemName,
+				Name:      "prefix_cache_routing_text_fallback_total",
+				Help:      "Requests with a body that gave no prompt text, so prefix matching had nothing to hash",
+			},
+			[]string{"model", "reason"},
+		),
 	}
 }
 
@@ -145,6 +155,7 @@ func (m *PrefixCacheMetrics) register() error {
 		m.prefixCacheRoutingSelection,
 		m.prefixCacheRoutingErrors,
 		m.prefixCacheMatchOperations,
+		m.prefixCacheRoutingTextFallbacks,
 	}
 
 	for _, collector := range collectors {
@@ -263,6 +274,8 @@ func loadTokenizerPoolConfigFromEnv() TokenizerPoolConfig {
 		// that load-balances tokenize calls across replicas. It is optional, so
 		// read it with os.Getenv: LoadEnv would log a warning when unset.
 		FixedEndpoint: strings.TrimSpace(os.Getenv(constants.EnvPrefixCacheRemoteTokenizerEndpoint)),
+		// Optional too: the tokenize API of the configured endpoints.
+		ConfiguredEndpointEngine: configuredEndpointEngine(os.Getenv(constants.EnvPrefixCacheRemoteTokenizerEngine)),
 	}
 }
 
@@ -407,19 +420,57 @@ func (k *kvSyncPrefixCacheRouter) getTokenizerForRequest(ctx *types.RoutingConte
 	return nil
 }
 
-// tokenizeInputText preserves local and legacy tokenizers while allowing remote
+// tokenizeInputText tokenizes the request's prefix-match key (ctx.PrefixText()). It preserves
+// local and legacy tokenizers while allowing remote
 // tokenization to follow the request lifetime. The parent check also prevents a
 // canceled chat-template attempt from starting the ordinary text fallback.
 func tokenizeInputText(ctx *types.RoutingContext, tok tokenizer.Tokenizer) ([]byte, error) {
+	return tokenizeText(ctx, tok, ctx.PrefixText())
+}
+
+// tokenizeText is tokenizeInputText for a text the caller chose.
+func tokenizeText(ctx *types.RoutingContext, tok tokenizer.Tokenizer, text string) ([]byte, error) {
 	if ctx.Context != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		if contextual, ok := tok.(tokenizer.ContextTokenizer); ok {
-			return contextual.TokenizeInputTextWithContext(ctx.Context, ctx.PrefixText())
+			return contextual.TokenizeInputTextWithContext(ctx.Context, text)
 		}
 	}
-	return tok.TokenizeInputText(ctx.PrefixText())
+	return tok.TokenizeInputText(text)
+}
+
+// routingFallbackEmptyText labels a request whose body gave no prompt text, so prefix matching
+// had nothing to hash. It shows a request shape the prompt-text rules miss.
+const routingFallbackEmptyText = "empty_routing_text"
+
+// recordEmptyPromptText counts a JSON body that kept no prompt field. A multipart upload
+// (audio, image edits, videos) is not JSON and has no prompt text on purpose, so it is not
+// counted: the metric is for a request shape the prompt-text rules miss.
+func recordEmptyPromptText(ctx *types.RoutingContext) {
+	if ctx.PrefixText() != "" || len(ctx.ReqBody) == 0 || !jsonBody(ctx.ReqBody) {
+		return
+	}
+	if metrics := getPrefixCacheMetrics(); metrics != nil {
+		metrics.prefixCacheRoutingTextFallbacks.WithLabelValues(ctx.Model, routingFallbackEmptyText).Inc()
+	}
+}
+
+// jsonBody reports whether body is a JSON value. Multipart form bodies open with the boundary
+// delimiter, not with '{' or '['.
+func jsonBody(body []byte) bool {
+	for _, c := range body {
+		switch c {
+		case ' ', '\t', '\n', '\r':
+			continue
+		case '{', '[':
+			return true
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // cachedPrefixTokens tokenizes a request at most once. A blended route calls
@@ -442,6 +493,7 @@ func cachedPrefixTokens(ctx *types.RoutingContext, tokenize func() ([]byte, erro
 
 func (p *prefixCacheRouter) tokenize(ctx *types.RoutingContext, readyPodList types.PodList) ([]byte, error) {
 	return cachedPrefixTokens(ctx, func() ([]byte, error) {
+		recordEmptyPromptText(ctx)
 		return tokenizeInputText(ctx, p.getTokenizerForRequest(ctx, readyPodList))
 	})
 }
@@ -584,6 +636,65 @@ func (k *kvSyncPrefixCacheRouter) indexContext(model string) (string, int64) {
 	return model, -1
 }
 
+// requestIndexContext is indexContext for one request: it also scopes the
+// context by the request's cache_salt when the model's pods run SGLang, which
+// keys its radix tree by the salt and names it in each BlockStored event (see
+// syncindexer.CacheSaltedLoraID). vLLM carries the salt only inside its
+// extra_keys, which the index does not read yet, so its requests keep the
+// unsalted context rather than never matching.
+func (k *kvSyncPrefixCacheRouter) requestIndexContext(ctx *types.RoutingContext, model string, readyPodList types.PodList) (string, int64) {
+	indexModel, loraID := k.indexContext(model)
+	if salt := requestCacheSalt(ctx.ReqBody); salt != "" && k.runsOnSGLang(ctx.Model, readyPodList.All()) {
+		loraID = syncindexer.CacheSaltedLoraID(loraID, salt)
+	}
+	return indexModel, loraID
+}
+
+// runsOnSGLang reports whether model runs on SGLang. A configured tokenizer
+// endpoint with AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENGINE set names the
+// engine for the model, as it does for the tokenizer pool; otherwise the
+// pods' engines decide (see runsOnSGLang).
+func (k *kvSyncPrefixCacheRouter) runsOnSGLang(model string, pods []*v1.Pod) bool {
+	if pool, ok := k.tokenizerPool.(interface{ ConfiguredEngine(string) string }); ok {
+		if engine := pool.ConfiguredEngine(model); engine != "" {
+			return engine == sglangEngine
+		}
+	}
+	return runsOnSGLang(pods)
+}
+
+// requestCacheSalt returns the top-level "cache_salt" string of a request body,
+// or "" when it has none.
+func requestCacheSalt(body []byte) string {
+	if len(body) == 0 || !bytes.Contains(body, []byte(`"cache_salt"`)) {
+		return ""
+	}
+	node, err := sonic.Get(body, "cache_salt")
+	if err != nil {
+		return ""
+	}
+	salt, err := node.StrictString()
+	if err != nil {
+		return ""
+	}
+	return salt
+}
+
+// runsOnSGLang reports whether most of the pods that run a known engine run
+// SGLang, the same rule the tokenizer pool uses to pick the tokenize API.
+func runsOnSGLang(pods []*v1.Pod) bool {
+	var sglang, vllm int
+	for _, pod := range pods {
+		switch podEngine(pod) {
+		case sglangEngine:
+			sglang++
+		case vllmEngine:
+			vllm++
+		}
+	}
+	return sglang > vllm
+}
+
 func (k *kvSyncPrefixCacheRouter) PostRouteUpdate(ctx *types.RoutingContext, readyPodList types.PodList, targetPod *v1.Pod) error {
 	pods := readyPodList.All()
 	modelName := ctx.Model
@@ -599,13 +710,32 @@ func (k *kvSyncPrefixCacheRouter) PostRouteUpdate(ctx *types.RoutingContext, rea
 	if k.syncIndexer == nil {
 		return fmt.Errorf("sync indexer not available for KV sync routing")
 	}
-	indexModel, loraID := k.indexContext(modelName)
+	indexModel, loraID := k.requestIndexContext(ctx, modelName, readyPodList)
 	_, prefixHashes := k.matchPrefixList(ctx, readyPodList, tokens, indexModel, loraID, false)
 	if len(prefixHashes) == 0 {
 		return nil
 	}
+	if publishesPerDPRank(targetPod) {
+		return nil
+	}
 	selectedPodKey := fmt.Sprintf("%s/%s", targetPod.Namespace, targetPod.Name)
 	return k.syncIndexer.AddPrefix(indexModel, loraID, selectedPodKey, prefixHashes)
+}
+
+// publishesPerDPRank reports whether pod's KV events come from more than one
+// data-parallel rank (constants.KVEventsDPSizeLabel). The engine, not the
+// gateway, picks the rank that serves a request, so the gateway cannot credit
+// the right rank's source (syncindexer.DPRankSource) when it routes. Crediting
+// the pod itself would leave an entry that only rank 0's events can clear: when
+// another rank evicts or offloads the block, or clears its cache, the pod would
+// still score as holding it on GPU. The ranks' own BlockStored events index
+// such a pod instead.
+func publishesPerDPRank(pod *v1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	size, err := strconv.Atoi(pod.Labels[constants.KVEventsDPSizeLabel])
+	return err == nil && size > 1
 }
 
 // ScoreAll traverses the Radix Tree to calculate the prefix match ratio (matched tokens / total tokens) for all ready pods.
@@ -744,7 +874,7 @@ func (k *kvSyncPrefixCacheRouter) matchForCandidates(ctx *types.RoutingContext, 
 		modelName, _ = constants.ModelNameFromMetadata(pods[0].Labels, pods[0].Annotations)
 	}
 
-	indexModel, loraID := k.indexContext(modelName)
+	indexModel, loraID := k.requestIndexContext(ctx, modelName, readyPodList)
 
 	tokens, err := k.tokenize(ctx, readyPodList)
 	if err != nil {
@@ -768,7 +898,7 @@ func (k *kvSyncPrefixCacheRouter) scoreAll(ctx *types.RoutingContext, readyPodLi
 		modelName, _ = constants.ModelNameFromMetadata(pods[0].Labels, pods[0].Annotations)
 	}
 
-	indexModel, loraID := k.indexContext(modelName)
+	indexModel, loraID := k.requestIndexContext(ctx, modelName, readyPodList)
 
 	tokens, err := k.tokenize(ctx, readyPodList)
 	if err != nil {
@@ -834,10 +964,24 @@ func hasPayload(raw json.RawMessage, isContainer bool, open, close byte) bool {
 	return true
 }
 
+// chatTokenizeExtras carries optional request fields that change the chat
+// template rendering when forwarded to the engine's tokenize endpoint. Each
+// engine adapter sends the ones its tokenize API takes.
+type chatTokenizeExtras struct {
+	ToolChoice           json.RawMessage
+	ReasoningEffort      json.RawMessage
+	ResponseFormat       json.RawMessage
+	ContinueFinalMessage *bool
+	ChatTemplate         *string
+	ChatTemplateKwargs   json.RawMessage
+	MMProcessorKwargs    json.RawMessage
+	Documents            json.RawMessage
+}
+
 // buildTokenizeInputFromChatRequest converts ChatCompletionRequest to TokenizeInput
 // using rawMsgs and tools byte slices when available to forward unmodelled fields verbatim
 // and preserve wire fidelity (#3307).
-func buildTokenizeInputFromChatRequest(chatReq *types.ChatCompletionRequest, rawMsgs json.RawMessage, tools json.RawMessage) (*tokenizer.TokenizeInput, error) {
+func buildTokenizeInputFromChatRequest(chatReq *types.ChatCompletionRequest, rawMsgs json.RawMessage, tools json.RawMessage, extras chatTokenizeExtras) (*tokenizer.TokenizeInput, error) {
 	if len(rawMsgs) == 0 && (chatReq == nil || len(chatReq.Messages) == 0) {
 		return nil, fmt.Errorf("no messages in chat completion request")
 	}
@@ -881,9 +1025,12 @@ func buildTokenizeInputFromChatRequest(chatReq *types.ChatCompletionRequest, raw
 		addSpecialTokens = *chatReq.AddSpecialTokens
 	}
 
-	addGenerationPrompt := true
-	if chatReq != nil && chatReq.AddGenerationPrompt != nil {
-		addGenerationPrompt = *chatReq.AddGenerationPrompt
+	// Left unset when the request leaves it unset, so the engine defaults it as
+	// it does for the request: vLLM rejects an explicit true next to
+	// continue_final_message, but not its own default.
+	var addGenerationPrompt *bool
+	if chatReq != nil {
+		addGenerationPrompt = chatReq.AddGenerationPrompt
 	}
 
 	returnTokenStrings := false
@@ -892,52 +1039,86 @@ func buildTokenizeInputFromChatRequest(chatReq *types.ChatCompletionRequest, raw
 	}
 
 	return &tokenizer.TokenizeInput{
-		Type:                tokenizer.ChatInput,
-		Messages:            rawMsgs,
-		AddSpecialTokens:    addSpecialTokens,
-		AddGenerationPrompt: addGenerationPrompt,
-		ReturnTokenStrings:  returnTokenStrings,
-		Tools:               tools,
+		Type:                 tokenizer.ChatInput,
+		Messages:             rawMsgs,
+		AddSpecialTokens:     addSpecialTokens,
+		AddGenerationPrompt:  addGenerationPrompt,
+		ReturnTokenStrings:   returnTokenStrings,
+		Tools:                tools,
+		ChatTemplate:         extras.ChatTemplate,
+		ChatTemplateKwargs:   extras.ChatTemplateKwargs,
+		MMProcessorKwargs:    extras.MMProcessorKwargs,
+		Documents:            extras.Documents,
+		ToolChoice:           extras.ToolChoice,
+		ReasoningEffort:      extras.ReasoningEffort,
+		ResponseFormat:       extras.ResponseFormat,
+		ContinueFinalMessage: extras.ContinueFinalMessage,
 	}, nil
 }
 
-// rawChatPayload extracts the "messages" and "tools" arrays of a chat request body
-// in a single unmarshal pass, preserving unmodelled fields and exact wire bytes (#3307).
-func rawChatPayload(body []byte) (messages json.RawMessage, tools json.RawMessage) {
-	if !bytes.Contains(body, []byte(`"messages"`)) && !bytes.Contains(body, []byte(`"tools"`)) {
-		return nil, nil
+// optionalBool renders an optional request flag for logging.
+func optionalBool(v *bool) string {
+	if v == nil {
+		return "unset"
+	}
+	return strconv.FormatBool(*v)
+}
+
+// rawChatTokenizePayload extracts the "messages" and "tools" arrays of a chat
+// request body, and the optional fields that change the tokens the engine
+// produces for it, in a single unmarshal pass, preserving unmodelled fields and
+// exact wire bytes (#3307). messages and tools are nil when absent, null or not
+// an array.
+func rawChatTokenizePayload(body []byte) (messages json.RawMessage, tools json.RawMessage, extras chatTokenizeExtras) {
+	if len(body) == 0 {
+		return nil, nil, extras
 	}
 	var req struct {
-		Messages json.RawMessage `json:"messages"`
-		Tools    json.RawMessage `json:"tools"`
+		Messages             json.RawMessage `json:"messages"`
+		Tools                json.RawMessage `json:"tools"`
+		ToolChoice           json.RawMessage `json:"tool_choice"`
+		ReasoningEffort      json.RawMessage `json:"reasoning_effort"`
+		ResponseFormat       json.RawMessage `json:"response_format"`
+		ContinueFinalMessage *bool           `json:"continue_final_message"`
+		ChatTemplate         *string         `json:"chat_template"`
+		ChatTemplateKwargs   json.RawMessage `json:"chat_template_kwargs"`
+		MMProcessorKwargs    json.RawMessage `json:"mm_processor_kwargs"`
+		Documents            json.RawMessage `json:"documents"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
-		return nil, nil
+		return nil, nil, extras
 	}
-	m := bytes.TrimSpace(req.Messages)
-	if len(m) > 0 && m[0] == '[' {
-		messages = m
-	}
-	t := bytes.TrimSpace(req.Tools)
-	if len(t) > 0 && t[0] == '[' {
-		tools = t
-	}
-	return messages, tools
+	messages = rawJSONArray(req.Messages)
+	tools = rawJSONArray(req.Tools)
+	extras.Documents = rawJSONArray(req.Documents)
+	extras.ToolChoice = bytes.TrimSpace(req.ToolChoice)
+	extras.ReasoningEffort = bytes.TrimSpace(req.ReasoningEffort)
+	extras.ResponseFormat = rawJSONObject(req.ResponseFormat)
+	extras.ContinueFinalMessage = req.ContinueFinalMessage
+	extras.ChatTemplate = req.ChatTemplate
+	// The kwargs objects are forwarded as sent: decoding them into Go values
+	// would turn integers above 2^53 into floats.
+	extras.ChatTemplateKwargs = rawJSONObject(req.ChatTemplateKwargs)
+	extras.MMProcessorKwargs = rawJSONObject(req.MMProcessorKwargs)
+	return messages, tools, extras
 }
 
-// rawChatMessages returns the "messages" array of a chat request body exactly as sent, or nil
-// when the field is absent, null or not an array.
-func rawChatMessages(body []byte) json.RawMessage {
-	msgs, _ := rawChatPayload(body)
-	return msgs
+// rawJSONObject returns raw if it is a JSON object, and nil otherwise.
+func rawJSONObject(raw json.RawMessage) json.RawMessage {
+	return rawJSONOpenedBy(raw, '{')
 }
 
-// rawChatTools returns the "tools" array of a chat request body exactly as sent, or nil
-// when the field is absent, null or not an array. The raw bytes are forwarded instead of
-// re-encoding the parsed request, which would drop fields the OpenAI types do not model.
-func rawChatTools(body []byte) json.RawMessage {
-	_, tools := rawChatPayload(body)
-	return tools
+// rawJSONArray returns raw if it is a JSON array, and nil otherwise.
+func rawJSONArray(raw json.RawMessage) json.RawMessage {
+	return rawJSONOpenedBy(raw, '[')
+}
+
+func rawJSONOpenedBy(raw json.RawMessage, open byte) json.RawMessage {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) > 0 && raw[0] == open {
+		return raw
+	}
+	return nil
 }
 
 // tokenizeChatRequest attempts to tokenize a chat completion request using chat template.
@@ -967,9 +1148,11 @@ func (k *kvSyncPrefixCacheRouter) tokenizeChatRequest(ctx *types.RoutingContext,
 		return nil
 	}
 
-	// Build TokenizeInput from request
-	rawMsgs, tools := rawChatPayload(ctx.ReqBody)
-	input, err := buildTokenizeInputFromChatRequest(&chatReq, rawMsgs, tools)
+	// Build TokenizeInput from request. The tokenizer's engine adapter forwards
+	// the fields its tokenize API takes, so the engine renders the chat template
+	// as it does for the request itself (SGLang applies tool_choice there).
+	rawMsgs, tools, extras := rawChatTokenizePayload(ctx.ReqBody)
+	input, err := buildTokenizeInputFromChatRequest(&chatReq, rawMsgs, tools, extras)
 	if err != nil {
 		klog.V(4).InfoS("failed to build tokenize input, falling back to text",
 			"request_id", ctx.RequestID,
@@ -993,7 +1176,7 @@ func (k *kvSyncPrefixCacheRouter) tokenizeChatRequest(ctx *types.RoutingContext,
 		"message_count", len(chatReq.Messages),
 		"tools_included", len(input.Tools) > 0,
 		"token_count", len(result.Tokens),
-		"add_generation_prompt", input.AddGenerationPrompt,
+		"add_generation_prompt", optionalBool(input.AddGenerationPrompt),
 		"add_special_tokens", input.AddSpecialTokens)
 	return tokens
 }
@@ -1003,6 +1186,7 @@ func (k *kvSyncPrefixCacheRouter) tokenizeChatRequest(ctx *types.RoutingContext,
 // and PostRouteUpdate must all tokenize this way.
 func (k *kvSyncPrefixCacheRouter) tokenize(ctx *types.RoutingContext, readyPodList types.PodList) ([]byte, error) {
 	return cachedPrefixTokens(ctx, func() ([]byte, error) {
+		recordEmptyPromptText(ctx)
 		tok := k.getTokenizerForRequest(ctx, readyPodList)
 		if tok == nil {
 			return nil, fmt.Errorf("TokenizerPool not initialized for KV sync router")
@@ -1012,7 +1196,10 @@ func (k *kvSyncPrefixCacheRouter) tokenize(ctx *types.RoutingContext, readyPodLi
 				return tokens, nil
 			}
 		}
-		return tokenizeInputText(ctx, tok)
+		// Other paths tokenize the plain prompt text, not the prefix-match key: the engine
+		// reports blocks of the prompt it tokenized, which has no JSON syntax. For a plain
+		// completions prompt the two are the same text.
+		return tokenizeText(ctx, tok, ctx.Message)
 	})
 }
 
@@ -1037,7 +1224,7 @@ func (k *kvSyncPrefixCacheRouter) Route(ctx *types.RoutingContext, readyPodList 
 		}
 	}()
 
-	indexModel, loraID := k.indexContext(modelName)
+	indexModel, loraID := k.requestIndexContext(ctx, modelName, readyPodList)
 
 	tokens, err := k.tokenize(ctx, readyPodList)
 	if err != nil {
@@ -1116,8 +1303,10 @@ func (k *kvSyncPrefixCacheRouter) Route(ctx *types.RoutingContext, readyPodList 
 
 	selectedPodKey := fmt.Sprintf("%s/%s", targetPod.Namespace, targetPod.Name)
 
-	// Add prefix to sync indexer if we have prefixes
-	if len(prefixHashes) > 0 {
+	// Add prefix to sync indexer if we have prefixes. A pod whose data-parallel
+	// ranks publish their own events is indexed from those events only
+	// (publishesPerDPRank).
+	if len(prefixHashes) > 0 && !publishesPerDPRank(targetPod) {
 		_ = k.syncIndexer.AddPrefix(indexModel, loraID, selectedPodKey, prefixHashes)
 	}
 

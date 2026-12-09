@@ -82,6 +82,9 @@ func (s *Server) HandleResponseHeaders(ctx context.Context, routerCtx *types.Rou
 			// the point at which the registry record becomes garbage. Failing to
 			// remove it is reported to the client so the DELETE can be retried.
 			if delResp := s.maybeDeleteVideoJobAfterDelete(ctx, routerCtx, code); delResp != nil {
+				if routerCtx != nil && (isProcessingError || isErrorImmediateResponse(delResp)) {
+					routerCtx.RespError = true
+				}
 				return delResp, isProcessingError, processingErrorCode
 			}
 			headers = util.BuildEnvoyProxyHeaders(headers, headerValue.Key, string(headerValue.RawValue))
@@ -97,6 +100,9 @@ func (s *Server) HandleResponseHeaders(ctx context.Context, routerCtx *types.Rou
 		removeHeaders = []string{"content-length"}
 	}
 	if isProcessingError {
+		if routerCtx != nil {
+			routerCtx.RespError = true
+		}
 		// Error normalization can change the body length. In Streamed mode these
 		// headers are already downstream when the final body chunk is processed.
 		removeHeaders = []string{"content-length"}

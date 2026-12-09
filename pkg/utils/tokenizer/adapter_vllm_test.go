@@ -62,4 +62,48 @@ func TestVLLMAdapterPrepareChatTokenizeRequestTools(t *testing.T) {
 		require.NoError(t, json.Unmarshal(body, &got))
 		assert.JSONEq(t, string(rawMsgs), string(got["messages"]))
 	})
+
+	t.Run("chat template fields forwarded when set", func(t *testing.T) {
+		tmpl := "{{ messages }}"
+		req, err := adapter.PrepareTokenizeRequest(TokenizeInput{
+			Type:               ChatInput,
+			Messages:           messages,
+			ChatTemplate:       &tmpl,
+			ChatTemplateKwargs: json.RawMessage(`{"enable_thinking":false}`),
+			MMProcessorKwargs:  json.RawMessage(`{"max_pixels":1024}`),
+			// gpt-oss renders it in its system header.
+			ReasoningEffort: json.RawMessage(`"high"`),
+			// RAG templates render them.
+			Documents:  json.RawMessage(`[{"title":"runbook","text":"restart the pod"}]`),
+			ToolChoice: json.RawMessage(`"auto"`),
+		})
+		require.NoError(t, err)
+		body, err := json.Marshal(req)
+		require.NoError(t, err)
+
+		var got map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(body, &got))
+		assert.JSONEq(t, `"{{ messages }}"`, string(got["chat_template"]))
+		assert.JSONEq(t, `{"enable_thinking":false}`, string(got["chat_template_kwargs"]))
+		assert.JSONEq(t, `{"max_pixels":1024}`, string(got["mm_processor_kwargs"]))
+		assert.JSONEq(t, `"high"`, string(got["reasoning_effort"]))
+		assert.JSONEq(t, `[{"title":"runbook","text":"restart the pod"}]`, string(got["documents"]))
+		// vLLM's tokenize endpoint does not take tool_choice.
+		assert.NotContains(t, got, "tool_choice")
+	})
+
+	t.Run("chat template fields omitted when unset", func(t *testing.T) {
+		req, err := adapter.PrepareTokenizeRequest(TokenizeInput{Type: ChatInput, Messages: messages})
+		require.NoError(t, err)
+		body, err := json.Marshal(req)
+		require.NoError(t, err)
+
+		var got map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(body, &got))
+		assert.NotContains(t, got, "chat_template")
+		assert.NotContains(t, got, "chat_template_kwargs")
+		assert.NotContains(t, got, "mm_processor_kwargs")
+		assert.NotContains(t, got, "reasoning_effort")
+		assert.NotContains(t, got, "documents")
+	})
 }

@@ -30,6 +30,7 @@ import (
 	"github.com/openai/openai-go/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/constants"
 	routing "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
@@ -37,6 +38,8 @@ import (
 	"github.com/vllm-project/aibrix/pkg/utils"
 	"github.com/vllm-project/aibrix/pkg/utils/prefixcacheindexer"
 	"github.com/vllm-project/aibrix/pkg/utils/tokenizer"
+	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func Test_ValidateRequestBody(t *testing.T) {
@@ -45,7 +48,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 		requestPath string
 		requestBody []byte
 		model       string
-		messages    string
 		stream      bool
 		user        utils.User
 		statusCode  envoyTypePb.StatusCode
@@ -71,7 +73,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: PathCompletions,
 			requestBody: []byte(`{"model":"llama2-7b","prompt":"hello"}`),
 			model:       "llama2-7b",
-			messages:    "hello",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -79,7 +80,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: PathCompletions,
 			requestBody: []byte(`{"model":"llama2-7b","prompt":["hello","world"]}`),
 			model:       "llama2-7b",
-			messages:    "hello world",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -87,7 +87,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: PathCompletions,
 			requestBody: []byte(`{"model":"llama2-7b","prompt":[  "hello","world"]}`),
 			model:       "llama2-7b",
-			messages:    "hello world",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -95,7 +94,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: PathCompletions,
 			requestBody: []byte(`{"model":"llama2-7b","prompt":[1,2,3]}`),
 			model:       "llama2-7b",
-			messages:    "[1,2,3]",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -103,7 +101,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: PathCompletions,
 			requestBody: []byte(`{"model":"llama2-7b","prompt":[[1,2],[3]],"stream":true}`),
 			model:       "llama2-7b",
-			messages:    "[[1,2],[3]]",
 			stream:      true,
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
@@ -130,7 +127,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: "/v1/chat/completions",
 			requestBody: []byte(`{"model": "llama2-7b", "messages": [{"role": "system", "content": "this is system"},{"role": "user", "content": "say this is test"}]}`),
 			model:       "llama2-7b",
-			messages:    "this is system say this is test",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -144,9 +140,7 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: "/v1/chat/completions",
 			requestBody: []byte(`{"model": "llama2-7b", "messages": [{"role": "system", "content": "this is system"},{"role": "user", "content": [{"type": "text", "text": "say this is test"}, {"type": "text", "text": "say this is test"}]}]}`),
 			model:       "llama2-7b",
-			// parseChatMessages writes raw JSON bytes directly, preserving the original field order from the request.
-			messages:   "this is system [{\"type\": \"text\", \"text\": \"say this is test\"}, {\"type\": \"text\", \"text\": \"say this is test\"}]",
-			statusCode: envoyTypePb.StatusCode_OK,
+			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/chat/completions assistant tool_calls with null content",
@@ -154,7 +148,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestBody: []byte(`{"model": "llama2-7b", "messages": [{"role": "user", "content": "hi"},{"role": "assistant", "content": null, "tool_calls": [{"id":"c1","type":"function","function":{"name":"f","arguments":"{\"x\":1}"}}]}]}`),
 			model:       "llama2-7b",
 			// A null content adds nothing; the tool calls are written as raw JSON.
-			messages:   "hi [{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"x\\\":1}\"}}]",
 			statusCode: envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -162,7 +155,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: "/v1/chat/completions",
 			requestBody: []byte(`{"model": "llama2-7b", "messages": [{"role": "assistant", "content": "calling f", "tool_calls": [{"id":"c1"}]},{"role": "tool", "content": "done"}]}`),
 			model:       "llama2-7b",
-			messages:    "calling f [{\"id\":\"c1\"}] done",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -171,7 +163,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestBody: []byte(`{"model": "llama2-7b", "messages": [{"role": "user", "content": "hi"},{"role": "assistant", "content": null, "tool_calls": []},{"role": "assistant", "content": null, "tool_calls": null}]}`),
 			model:       "llama2-7b",
 			// Each message keeps its separator, as an empty string content does.
-			messages:   "hi  ",
 			statusCode: envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -179,7 +170,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: "/v1/chat/completions",
 			requestBody: []byte(`{"model": "llama2-7b", "messages": [{"role": "user", "content": "hi"},{"role": "assistant", "content": null, "function_call": {"name":"f","arguments":"{}"}}]}`),
 			model:       "llama2-7b",
-			messages:    "hi {\"name\":\"f\",\"arguments\":\"{}\"}",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -187,7 +177,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: "/v1/chat/completions",
 			requestBody: []byte(`{"model": "llama2-7b", "messages": [{"role": "assistant", "content": "a", "tool_calls": [{"id":"c1"}], "function_call": {"name":"f"}},{"role": "assistant", "content": "b", "function_call": null}]}`),
 			model:       "llama2-7b",
-			messages:    "a [{\"id\":\"c1\"}] b",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -195,7 +184,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: "/v1/chat/completions",
 			requestBody: []byte(`{"model": "llama2-7b", "messages": [{"role": "user", "content": "hi"},{"role": "assistant", "content": "ok", "tool_calls": [ ]}]}`),
 			model:       "llama2-7b",
-			messages:    "hi ok",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -203,7 +191,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: "/v1/chat/completions",
 			requestBody: []byte(`{"model": "llama2-7b", "messages": [{"role": "system", "content": "this is system"},{"role": "user", "content": "say this is test"}], "stop": "stop"}`),
 			model:       "llama2-7b",
-			messages:    "this is system say this is test",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -211,7 +198,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: "/v1/chat/completions",
 			requestBody: []byte(`{"model": "llama2-7b", "messages": [{"role": "system", "content": "this is system"},{"role": "user", "content": "say this is test"}], "stop": ["stop"]}`),
 			model:       "llama2-7b",
-			messages:    "this is system say this is test",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -247,7 +233,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestBody: []byte(`{"model": "llama2-7b", "stream": true, "stream_options": {"include_usage": true}, "messages": [{"role": "system", "content": "this is system"},{"role": "user", "content": "say this is test"}]}`),
 			stream:      true,
 			model:       "llama2-7b",
-			messages:    "this is system say this is test",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -258,7 +243,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: "/v1/chat/completions?beta=true",
 			requestBody: []byte(`{"model": "llama2-7b", "messages": [{"role": "system", "content": "this is system"},{"role": "user", "content": "say this is test"}]}`),
 			model:       "llama2-7b",
-			messages:    "this is system say this is test",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -316,7 +300,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: "/tokenize",
 			requestBody: []byte(`{"model": "llama2-7b", "prompt": "say this is test"}`),
 			model:       "llama2-7b",
-			messages:    "say this is test",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -324,7 +307,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: "/tokenize",
 			requestBody: []byte(`{"model": "llama2-7b", "messages": [{"role": "system", "content": "this is system"},{"role": "user", "content": "say this is test"}], "add_generation_prompt": true}`),
 			model:       "llama2-7b",
-			messages:    "this is system say this is test",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -339,7 +321,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: "/tokenize",
 			requestBody: []byte(`{"model": "llama2-7b", "prompt": [1, 2, 3]}`),
 			model:       "llama2-7b",
-			messages:    "[1, 2, 3]",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -359,7 +340,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: "/pooling",
 			requestBody: []byte(`{"model": "llama2-7b", "input": "say this is test"}`),
 			model:       "llama2-7b",
-			messages:    "say this is test",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -367,7 +347,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: "/pooling",
 			requestBody: []byte(`{"model": "llama2-7b", "input": ["say this is test", "and again"]}`),
 			model:       "llama2-7b",
-			messages:    `["say this is test", "and again"]`,
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -375,7 +354,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: "/pooling",
 			requestBody: []byte(`{"model": "llama2-7b", "input": [1, 2, 3]}`),
 			model:       "llama2-7b",
-			messages:    "[1, 2, 3]",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -390,7 +368,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: "/pooling",
 			requestBody: []byte(`{"model": "llama2-7b", "messages": [{"role": "user", "content": "say this is test"}]}`),
 			model:       "llama2-7b",
-			messages:    "say this is test",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -398,7 +375,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: "/pooling",
 			requestBody: []byte(`{"model": "llama2-7b", "input": "say this is test", "messages": [{"role": "user", "content": "ignored"}]}`),
 			model:       "llama2-7b",
-			messages:    "say this is test",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -406,7 +382,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: "/pooling",
 			requestBody: []byte(`{"model": "llama2-7b", "prompt": "wrong text", "input": "say this is test"}`),
 			model:       "llama2-7b",
-			messages:    "say this is test",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -414,7 +389,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: "/pooling",
 			requestBody: []byte(`{"model": "llama2-7b", "input": "say this is test", "messages": "nope"}`),
 			model:       "llama2-7b",
-			messages:    "say this is test",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -434,7 +408,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: "/pooling",
 			requestBody: []byte(`{"model": "llama2-7b", "input": "say this is test", "encoding_format": "float"}`),
 			model:       "llama2-7b",
-			messages:    "say this is test",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -449,7 +422,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: "/pooling",
 			requestBody: []byte(`{"model": "llama2-7b", "input": "say this is test", "stream": false}`),
 			model:       "llama2-7b",
-			messages:    "say this is test",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -477,7 +449,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestBody: []byte(`{"model": "llama2-7b", "stream": true, "stream_options": {"include_usage": true}, "messages": [{"role": "system", "content": "this is system"},{"role": "user", "content": "say this is test"}]}`),
 			stream:      true,
 			model:       "llama2-7b",
-			messages:    "this is system say this is test",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -492,7 +463,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestBody: []byte(`{"model": "llama2-7b", "stream": true, "stream_options": {"include_usage": false}, "messages": [{"role": "system", "content": "this is system"},{"role": "user", "content": "say this is test"}]}`),
 			stream:      true,
 			model:       "llama2-7b",
-			messages:    "this is system say this is test",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -500,7 +470,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: "/v1/messages/count_tokens",
 			requestBody: []byte(`{"model": "llama2-7b", "system": "this is system", "messages": [{"role": "user", "content": "say this is test"}]}`),
 			model:       "llama2-7b",
-			messages:    "say this is test",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -508,7 +477,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 			requestPath: "/v1/messages/count_tokens?beta=true",
 			requestBody: []byte(`{"model": "llama2-7b", "messages": [{"role": "user", "content": "say this is test"}]}`),
 			model:       "llama2-7b",
-			messages:    "say this is test",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -520,7 +488,7 @@ func Test_ValidateRequestBody(t *testing.T) {
 	}
 
 	for _, tt := range testCases {
-		model, messages, _, stream, errRes := validateRequestBody("1", tt.requestPath, tt.requestBody, tt.user)
+		model, stream, errRes := validateRequestBody("1", tt.requestPath, tt.requestBody, tt.user)
 
 		if tt.statusCode == 200 {
 			assert.Equal(t, (*extProcPb.ProcessingResponse)(nil), errRes, tt.message)
@@ -531,9 +499,6 @@ func Test_ValidateRequestBody(t *testing.T) {
 
 		if tt.model != "" {
 			assert.Equal(t, tt.model, model, tt.message, tt.message)
-		}
-		if tt.messages != "" {
-			assert.Equal(t, tt.messages, messages, tt.message, tt.message)
 		}
 		if tt.stream {
 			assert.Equal(t, tt.stream, stream, tt.message, tt.message)
@@ -547,7 +512,6 @@ func Test_ValidateRequestBody_Embeddings(t *testing.T) {
 		requestPath string
 		requestBody []byte
 		model       string
-		messages    string
 		stream      bool
 		user        utils.User
 		statusCode  envoyTypePb.StatusCode
@@ -558,7 +522,6 @@ func Test_ValidateRequestBody_Embeddings(t *testing.T) {
 			requestPath: "/v1/embeddings",
 			requestBody: []byte(`{"model": "text-embedding-ada-002", "input": "Hello world"}`),
 			model:       "text-embedding-ada-002",
-			messages:    "",
 			stream:      false,
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
@@ -567,7 +530,6 @@ func Test_ValidateRequestBody_Embeddings(t *testing.T) {
 			requestPath: "/v1/embeddings",
 			requestBody: []byte(`{"model": "text-embedding-ada-002", "input": ["Hello", "world", "test"]}`),
 			model:       "text-embedding-ada-002",
-			messages:    "",
 			stream:      false,
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
@@ -576,7 +538,6 @@ func Test_ValidateRequestBody_Embeddings(t *testing.T) {
 			requestPath: "/v1/embeddings",
 			requestBody: []byte(`{"model": "text-embedding-ada-002", "input": [1, 2, 3, 4, 5]}`),
 			model:       "text-embedding-ada-002",
-			messages:    "",
 			stream:      false,
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
@@ -585,7 +546,6 @@ func Test_ValidateRequestBody_Embeddings(t *testing.T) {
 			requestPath: "/v1/embeddings",
 			requestBody: []byte(`{"model": "text-embedding-ada-002", "input": [[1, 2, 3], [4, 5, 6], [7, 8, 9]]}`),
 			model:       "text-embedding-ada-002",
-			messages:    "",
 			stream:      false,
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
@@ -594,7 +554,6 @@ func Test_ValidateRequestBody_Embeddings(t *testing.T) {
 			requestPath: "/v1/embeddings",
 			requestBody: []byte(`{"model": "text-embedding-ada-002", "input": "Hello world", "stream": false}`),
 			model:       "text-embedding-ada-002",
-			messages:    "",
 			stream:      false,
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
@@ -660,7 +619,6 @@ func Test_ValidateRequestBody_Embeddings(t *testing.T) {
 			requestPath: "/v1/embeddings",
 			requestBody: []byte(`{"model": "text-embedding-ada-002", "input": "` + strings.Repeat("word ", 9000) + `"}`),
 			model:       "text-embedding-ada-002",
-			messages:    "",
 			stream:      false,
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
@@ -669,7 +627,6 @@ func Test_ValidateRequestBody_Embeddings(t *testing.T) {
 			requestPath: "/v1/embeddings",
 			requestBody: []byte(`{"model": "text-embedding-ada-002", "truncate_prompt_tokens": -1, "input": "` + strings.Repeat("word ", 9000) + `"}`),
 			model:       "text-embedding-ada-002",
-			messages:    "",
 			stream:      false,
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
@@ -678,7 +635,6 @@ func Test_ValidateRequestBody_Embeddings(t *testing.T) {
 			requestPath: "/v1/embeddings",
 			requestBody: []byte(`{"model": "text-embedding-ada-002", "truncate_prompt_tokens": 400, "input": "` + strings.Repeat("word ", 9000) + `"}`),
 			model:       "text-embedding-ada-002",
-			messages:    "",
 			stream:      false,
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
@@ -703,7 +659,6 @@ func Test_ValidateRequestBody_Embeddings(t *testing.T) {
 			requestPath: "/v1/embeddings",
 			requestBody: []byte(`{"model": "text-embedding-ada-002", "input": "a"}`),
 			model:       "text-embedding-ada-002",
-			messages:    "",
 			stream:      false,
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
@@ -712,7 +667,6 @@ func Test_ValidateRequestBody_Embeddings(t *testing.T) {
 			requestPath: "/v1/embeddings",
 			requestBody: []byte(`{"model": "text-embedding-ada-002", "input": "Hello world", "encoding_format": "float", "dimensions": 1536}`),
 			model:       "text-embedding-ada-002",
-			messages:    "",
 			stream:      false,
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
@@ -796,7 +750,7 @@ func Test_ValidateRequestBody_Embeddings(t *testing.T) {
 	}
 
 	for _, tt := range testCases {
-		model, messages, _, stream, errRes := validateRequestBody("test-request-id", tt.requestPath, tt.requestBody, tt.user)
+		model, stream, errRes := validateRequestBody("test-request-id", tt.requestPath, tt.requestBody, tt.user)
 		t.Log(tt.message)
 		if tt.statusCode == 200 {
 			assert.Equal(t, (*extProcPb.ProcessingResponse)(nil), errRes, tt.message)
@@ -807,9 +761,6 @@ func Test_ValidateRequestBody_Embeddings(t *testing.T) {
 
 		if tt.model != "" {
 			assert.Equal(t, tt.model, model, tt.message)
-		}
-		if tt.messages != "" {
-			assert.Equal(t, tt.messages, messages, tt.message)
 		}
 		if tt.stream {
 			assert.Equal(t, tt.stream, stream, tt.message)
@@ -823,7 +774,6 @@ func Test_ValidateRequestBody_Rerank(t *testing.T) {
 		requestPath string
 		requestBody []byte
 		model       string
-		messages    string
 		stream      bool
 		user        utils.User
 		statusCode  envoyTypePb.StatusCode
@@ -833,7 +783,6 @@ func Test_ValidateRequestBody_Rerank(t *testing.T) {
 			requestPath: "/v1/rerank",
 			requestBody: []byte(`{"model": "bge-reranker-base", "query": "what is panda?", "documents": ["hi", "panda is a bear"]}`),
 			model:       "bge-reranker-base",
-			messages:    "what is panda? hi panda is a bear",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -869,7 +818,7 @@ func Test_ValidateRequestBody_Rerank(t *testing.T) {
 	}
 
 	for _, tt := range testCases {
-		model, messages, _, stream, errRes := validateRequestBody("test-request-id", tt.requestPath, tt.requestBody, tt.user)
+		model, stream, errRes := validateRequestBody("test-request-id", tt.requestPath, tt.requestBody, tt.user)
 		t.Log(tt.message)
 		if tt.statusCode == 200 {
 			assert.Equal(t, (*extProcPb.ProcessingResponse)(nil), errRes, tt.message)
@@ -880,9 +829,6 @@ func Test_ValidateRequestBody_Rerank(t *testing.T) {
 
 		if tt.model != "" {
 			assert.Equal(t, tt.model, model, tt.message)
-		}
-		if tt.messages != "" {
-			assert.Equal(t, tt.messages, messages, tt.message)
 		}
 		if tt.stream {
 			assert.Equal(t, tt.stream, stream, tt.message)
@@ -1306,7 +1252,6 @@ func Test_ValidateRequestBody_Classify(t *testing.T) {
 		requestPath string
 		requestBody []byte
 		model       string
-		messages    string
 		stream      bool
 		user        utils.User
 		statusCode  envoyTypePb.StatusCode
@@ -1316,7 +1261,6 @@ func Test_ValidateRequestBody_Classify(t *testing.T) {
 			requestPath: "/v1/classify",
 			requestBody: []byte(`{"model": "classifier-model", "input": "text to classify"}`),
 			model:       "classifier-model",
-			messages:    "text to classify",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -1324,7 +1268,6 @@ func Test_ValidateRequestBody_Classify(t *testing.T) {
 			requestPath: "/v1/classify",
 			requestBody: []byte(`{"model": "classifier-model", "input": ["text1", "text2"]}`),
 			model:       "classifier-model",
-			messages:    "text1 text2",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -1386,7 +1329,6 @@ func Test_ValidateRequestBody_Classify(t *testing.T) {
 			requestPath: "/classify",
 			requestBody: []byte(`{"model": "classifier-model", "input": "text to classify"}`),
 			model:       "classifier-model",
-			messages:    "text to classify",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -1394,7 +1336,6 @@ func Test_ValidateRequestBody_Classify(t *testing.T) {
 			requestPath: "/classify",
 			requestBody: []byte(`{"model": "classifier-model", "input": ["text1", "text2"]}`),
 			model:       "classifier-model",
-			messages:    `["text1", "text2"]`,
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -1402,7 +1343,6 @@ func Test_ValidateRequestBody_Classify(t *testing.T) {
 			requestPath: "/classify",
 			requestBody: []byte(`{"model": "classifier-model", "messages": [{"role": "user", "content": "text to classify"}]}`),
 			model:       "classifier-model",
-			messages:    "text to classify",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -1410,7 +1350,6 @@ func Test_ValidateRequestBody_Classify(t *testing.T) {
 			requestPath: "/classify",
 			requestBody: []byte(`{"model": "classifier-model", "prompt": "ignored", "input": "text to classify"}`),
 			model:       "classifier-model",
-			messages:    "text to classify",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -1418,7 +1357,6 @@ func Test_ValidateRequestBody_Classify(t *testing.T) {
 			requestPath: "/classify",
 			requestBody: []byte(`{"model": "classifier-model", "input": "text to classify", "stream": true}`),
 			model:       "classifier-model",
-			messages:    "text to classify",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -1426,7 +1364,6 @@ func Test_ValidateRequestBody_Classify(t *testing.T) {
 			requestPath: "/classify?foo=bar",
 			requestBody: []byte(`{"model": "classifier-model", "input": "text to classify"}`),
 			model:       "classifier-model",
-			messages:    "text to classify",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -1444,7 +1381,7 @@ func Test_ValidateRequestBody_Classify(t *testing.T) {
 	}
 
 	for _, tt := range testCases {
-		model, messages, _, stream, errRes := validateRequestBody("test-request-id", tt.requestPath, tt.requestBody, tt.user)
+		model, stream, errRes := validateRequestBody("test-request-id", tt.requestPath, tt.requestBody, tt.user)
 		t.Log(tt.message)
 		if tt.statusCode == 200 {
 			assert.Equal(t, (*extProcPb.ProcessingResponse)(nil), errRes, tt.message)
@@ -1455,9 +1392,6 @@ func Test_ValidateRequestBody_Classify(t *testing.T) {
 
 		if tt.model != "" {
 			assert.Equal(t, tt.model, model, tt.message)
-		}
-		if tt.messages != "" {
-			assert.Equal(t, tt.messages, messages, tt.message)
 		}
 		if tt.stream {
 			assert.Equal(t, tt.stream, stream, tt.message)
@@ -1476,7 +1410,6 @@ func Test_ValidateRequestBody_Decisions(t *testing.T) {
 		requestPath string // defaults to PathDecisions
 		requestBody string
 		model       string
-		messages    string
 		statusCode  envoyTypePb.StatusCode
 		param       string
 	}{
@@ -1484,42 +1417,36 @@ func Test_ValidateRequestBody_Decisions(t *testing.T) {
 			message:     "/v1/decisions string input",
 			requestBody: `{"model": "decider", "input": "pick a replica", "questions": ` + questions + `}`,
 			model:       "decider",
-			messages:    "pick a replica",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/decisions object input is compacted to JSON text",
 			requestBody: `{"model": "decider", "input": {"a": 1,  "b": ["x", "y"]}, "questions": ` + questions + `}`,
 			model:       "decider",
-			messages:    `{"a":1,"b":["x","y"]}`,
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/decisions array input is compacted to JSON text",
 			requestBody: `{"model": "decider", "input": [ {"role": "user"}, "text" ], "questions": ` + questions + `}`,
 			model:       "decider",
-			messages:    `[{"role":"user"},"text"]`,
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/decisions object input is rendered like SGLang: escapes decoded, floats normalized",
 			requestBody: `{"model": "decider", "input": {"text": "你", "n": 1e0}, "questions": ` + questions + `}`,
 			model:       "decider",
-			messages:    `{"text":"你","n":1.0}`,
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/decisions routes on input, not on question text",
 			requestBody: `{"model": "decider", "input": "shared prefix", "questions": [{"id": "q", "type": "yes_no", "question": "Is it?"}]}`,
 			model:       "decider",
-			messages:    "shared prefix",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/decisions images are forwarded, not inspected",
 			requestBody: `{"model": "decider", "input": "describe", "images": ["data:image/png;base64,AAAA", {"url": "https://example.com/a.png"}], "questions": ` + questions + `}`,
 			model:       "decider",
-			messages:    "describe",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -1528,14 +1455,12 @@ func Test_ValidateRequestBody_Decisions(t *testing.T) {
 			message:     "/v1/decisions OpenAI format: input as user messages with input_text parts",
 			requestBody: `{"model": "decider", "input": [ {"role": "user", "content": [{"type": "input_text", "text": "Charged twice"}]} ], "questions": ` + questionsOpenAI + `}`,
 			model:       "decider",
-			messages:    `[{"role":"user","content":[{"type":"input_text","text":"Charged twice"}]}]`,
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/decisions OpenAI format: string input with named predicate, choice and score questions",
 			requestBody: `{"model": "decider", "input": "Charged twice", "safety_identifier": "user-1", "questions": ` + questionsOpenAI + `}`,
 			model:       "decider",
-			messages:    "Charged twice",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -1555,7 +1480,6 @@ func Test_ValidateRequestBody_Decisions(t *testing.T) {
 			requestPath: PathDecisions + "?api-version=1",
 			requestBody: `{"model": "decider", "input": "pick", "questions": ` + questions + `}`,
 			model:       "decider",
-			messages:    "pick",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -1649,16 +1573,14 @@ func Test_ValidateRequestBody_Decisions(t *testing.T) {
 			if requestPath == "" {
 				requestPath = PathDecisions
 			}
-			model, messages, prefixText, stream, errRes := validateRequestBody("test-request-id", requestPath, []byte(tt.requestBody), utils.User{})
+			model, stream, errRes := validateRequestBody("test-request-id", requestPath, []byte(tt.requestBody), utils.User{})
 
-			// Decisions never stream and never carry a separate prefix text.
+			// Decisions never stream.
 			assert.False(t, stream)
-			assert.Empty(t, prefixText)
 
 			if tt.statusCode == envoyTypePb.StatusCode_OK {
 				assert.Nil(t, errRes)
 				assert.Equal(t, tt.model, model)
-				assert.Equal(t, tt.messages, messages)
 				return
 			}
 
@@ -1667,7 +1589,6 @@ func Test_ValidateRequestBody_Decisions(t *testing.T) {
 			}
 			assert.Equal(t, tt.statusCode, errRes.GetImmediateResponse().GetStatus().GetCode())
 			assert.Empty(t, model)
-			assert.Empty(t, messages)
 
 			var errResponse map[string]any
 			require.NoError(t, sonic.Unmarshal([]byte(errRes.GetImmediateResponse().GetBody()), &errResponse))
@@ -1688,7 +1609,6 @@ func Test_ValidateRequestBody_SystemOne(t *testing.T) {
 		requestPath string // defaults to PathSystemOne
 		requestBody string
 		model       string
-		messages    string
 		statusCode  envoyTypePb.StatusCode
 		param       string
 	}{
@@ -1696,63 +1616,54 @@ func Test_ValidateRequestBody_SystemOne(t *testing.T) {
 			message:     "/v1/systemone string state",
 			requestBody: `{"model": "decider", "state": "stripe integration keeps failing", "questions": ` + questions + `}`,
 			model:       "decider",
-			messages:    "stripe integration keeps failing",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/systemone object state is compacted to JSON text",
 			requestBody: `{"model": "decider", "state": {"a": 1,  "b": ["x", "y"]}, "questions": ` + questions + `}`,
 			model:       "decider",
-			messages:    `{"a":1,"b":["x","y"]}`,
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/systemone array state is compacted to JSON text",
 			requestBody: `{"model": "decider", "state": [ {"role": "user"}, "text" ], "questions": ` + questions + `}`,
 			model:       "decider",
-			messages:    `[{"role":"user"},"text"]`,
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/systemone object state is rendered like SGLang: escapes decoded, floats normalized",
 			requestBody: `{"model": "decider", "state": {"text": "你", "n": 1e0}, "questions": ` + questions + `}`,
 			model:       "decider",
-			messages:    `{"text":"你","n":1.0}`,
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/systemone routes on state, not on question text",
 			requestBody: `{"model": "decider", "state": "shared prefix", "questions": {"q": {"type": "noul", "instructions": "Is it urgent?"}}}`,
 			model:       "decider",
-			messages:    "shared prefix",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/systemone empty string state is accepted, as SGLang accepts it",
 			requestBody: `{"model": "decider", "state": "", "questions": ` + questions + `}`,
 			model:       "decider",
-			messages:    "",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/systemone empty object state is accepted",
 			requestBody: `{"model": "decider", "state": {}, "questions": ` + questions + `}`,
 			model:       "decider",
-			messages:    "{}",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/systemone blank question id is accepted",
 			requestBody: `{"model": "decider", "state": "x", "questions": {"": {"type": "noul", "instructions": "Is it?"}}}`,
 			model:       "decider",
-			messages:    "x",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/systemone images and unknown top-level fields are forwarded, not inspected",
 			requestBody: `{"model": "decider", "state": "describe", "images": ["data:image/png;base64,AAAA", {"url": "https://example.com/a.png"}], "chat_template_kwargs": {"enable_thinking": false}, "extra": 1, "questions": ` + questions + `}`,
 			model:       "decider",
-			messages:    "describe",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -1760,7 +1671,6 @@ func Test_ValidateRequestBody_SystemOne(t *testing.T) {
 			message:     "/v1/systemone vLLM fields are forwarded, not inspected",
 			requestBody: `{"model": "decider", "state": {"ticket": "Charged twice"}, "instructions": "Be brief", "priority": 3, "cache_salt": "tenant-a", "joint": false, "audio": ["data:audio/wav;base64,AAAA"], "videos": ["https://example.com/a.mp4"], "chat_template_kwargs": {"enable_thinking": false}, "questions": ` + questions + `}`,
 			model:       "decider",
-			messages:    `{"ticket":"Charged twice"}`,
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -1776,7 +1686,6 @@ func Test_ValidateRequestBody_SystemOne(t *testing.T) {
 			requestPath: PathSystemOne + "?api-version=1",
 			requestBody: `{"model": "decider", "state": "pick", "questions": ` + questions + `}`,
 			model:       "decider",
-			messages:    "pick",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -1858,16 +1767,14 @@ func Test_ValidateRequestBody_SystemOne(t *testing.T) {
 			if requestPath == "" {
 				requestPath = PathSystemOne
 			}
-			model, messages, prefixText, stream, errRes := validateRequestBody("test-request-id", requestPath, []byte(tt.requestBody), utils.User{})
+			model, stream, errRes := validateRequestBody("test-request-id", requestPath, []byte(tt.requestBody), utils.User{})
 
 			// System One never streams and never carries a separate prefix text.
 			assert.False(t, stream)
-			assert.Empty(t, prefixText)
 
 			if tt.statusCode == envoyTypePb.StatusCode_OK {
 				assert.Nil(t, errRes)
 				assert.Equal(t, tt.model, model)
-				assert.Equal(t, tt.messages, messages)
 				return
 			}
 
@@ -1876,7 +1783,6 @@ func Test_ValidateRequestBody_SystemOne(t *testing.T) {
 			}
 			assert.Equal(t, tt.statusCode, errRes.GetImmediateResponse().GetStatus().GetCode())
 			assert.Empty(t, model)
-			assert.Empty(t, messages)
 
 			var errResponse map[string]any
 			require.NoError(t, sonic.Unmarshal([]byte(errRes.GetImmediateResponse().GetBody()), &errResponse))
@@ -1895,7 +1801,6 @@ func Test_ValidateRequestBody_Responses(t *testing.T) {
 		requestPath string
 		requestBody []byte
 		model       string
-		messages    string
 		stream      bool
 		user        utils.User
 		statusCode  envoyTypePb.StatusCode
@@ -1905,7 +1810,6 @@ func Test_ValidateRequestBody_Responses(t *testing.T) {
 			requestPath: "/v1/responses",
 			requestBody: []byte(`{"model": "llama2-7b", "input": "say this is test"}`),
 			model:       "llama2-7b",
-			messages:    "say this is test",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -1913,7 +1817,6 @@ func Test_ValidateRequestBody_Responses(t *testing.T) {
 			requestPath: "/v1/responses",
 			requestBody: []byte(`{"model": "llama2-7b", "input": [{"role": "system", "content": "this is system"},{"role": "user", "content": "say this is test"}]}`),
 			model:       "llama2-7b",
-			messages:    "this is system say this is test",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -1921,7 +1824,6 @@ func Test_ValidateRequestBody_Responses(t *testing.T) {
 			requestPath: "/v1/responses",
 			requestBody: []byte(`{"model": "llama2-7b", "input": [{"role": "user", "content": [{"type": "input_text", "text": "say this is test"}]}]}`),
 			model:       "llama2-7b",
-			messages:    `[{"type": "input_text", "text": "say this is test"}]`,
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -1930,7 +1832,6 @@ func Test_ValidateRequestBody_Responses(t *testing.T) {
 			user:        utils.User{Tpm: 1},
 			requestBody: []byte(`{"model": "llama2-7b", "stream": true, "input": "say this is test"}`),
 			model:       "llama2-7b",
-			messages:    "say this is test",
 			stream:      true,
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
@@ -1967,7 +1868,7 @@ func Test_ValidateRequestBody_Responses(t *testing.T) {
 	}
 
 	for _, tt := range testCases {
-		model, messages, _, stream, errRes := validateRequestBody("test-request-id", tt.requestPath, tt.requestBody, tt.user)
+		model, stream, errRes := validateRequestBody("test-request-id", tt.requestPath, tt.requestBody, tt.user)
 		t.Log(tt.message)
 		if tt.statusCode == 200 {
 			assert.Equal(t, (*extProcPb.ProcessingResponse)(nil), errRes, tt.message)
@@ -1978,9 +1879,6 @@ func Test_ValidateRequestBody_Responses(t *testing.T) {
 
 		if tt.model != "" {
 			assert.Equal(t, tt.model, model, tt.message)
-		}
-		if tt.messages != "" {
-			assert.Equal(t, tt.messages, messages, tt.message)
 		}
 		if tt.stream {
 			assert.Equal(t, tt.stream, stream, tt.message)
@@ -2227,69 +2125,58 @@ func Test_ValidateRequestBody_Score(t *testing.T) {
 		message     string
 		requestPath string // defaults to PathScore
 		requestBody string
-		messages    string
 		statusCode  envoyTypePb.StatusCode
 		param       string
 	}{
 		{
 			message:     "/v1/score pointwise routes on the query",
 			requestBody: `{"model": "scorer", "query": "Is this relevant?", "items": ["doc a", "doc b"], "label_token_ids": [9454, 2753]}`,
-			messages:    "Is this relevant?",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/score setwise fields are forwarded, not inspected",
 			requestBody: `{"model": "scorer", "query": "rank these", "items": ["a<sep>b<sep>"], "score_extraction_token": "<sep>", "return_pooled_hidden_states": true, "item_first": false, "apply_softmax": true}`,
-			messages:    "rank these",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/score unknown fields are accepted",
 			requestBody: `{"model": "scorer", "query": "q", "items": "one item", "x_future_option": {"k": 1}}`,
-			messages:    "q",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/score without a query routes on the first item",
 			requestBody: `{"model": "scorer", "items": ["first item", "second item"]}`,
-			messages:    "first item",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/score a blank query falls back to the first item",
 			requestBody: `{"model": "scorer", "query": "  ", "items": ["first item"]}`,
-			messages:    "first item",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/score a single string item",
 			requestBody: `{"model": "scorer", "items": "only item"}`,
-			messages:    "only item",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/score token-id query and items give no routing text",
 			requestBody: `{"model": "scorer", "query": [101, 2054], "items": [[2023, 2003], [2008]]}`,
-			messages:    "",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/score text query with token-id items routes on the query",
 			requestBody: `{"model": "scorer", "query": "q", "items": [[2023, 2003]]}`,
-			messages:    "q",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/score stream false is accepted",
 			requestBody: `{"model": "scorer", "items": ["a"], "stream": false}`,
-			messages:    "a",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/score query string does not break path matching",
 			requestPath: PathScore + "?api-version=1",
 			requestBody: `{"model": "scorer", "query": "q", "items": ["a"]}`,
-			messages:    "q",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -2362,16 +2249,14 @@ func Test_ValidateRequestBody_Score(t *testing.T) {
 			if requestPath == "" {
 				requestPath = PathScore
 			}
-			model, messages, prefixText, stream, errRes := validateRequestBody("test-request-id", requestPath, []byte(tt.requestBody), utils.User{})
+			model, stream, errRes := validateRequestBody("test-request-id", requestPath, []byte(tt.requestBody), utils.User{})
 
 			// Score never streams and never carries a separate prefix text.
 			assert.False(t, stream)
-			assert.Empty(t, prefixText)
 
 			if tt.statusCode == envoyTypePb.StatusCode_OK {
 				assert.Nil(t, errRes)
 				assert.Equal(t, "scorer", model)
-				assert.Equal(t, tt.messages, messages)
 				return
 			}
 
@@ -2380,7 +2265,6 @@ func Test_ValidateRequestBody_Score(t *testing.T) {
 			}
 			assert.Equal(t, tt.statusCode, errRes.GetImmediateResponse().GetStatus().GetCode())
 			assert.Empty(t, model)
-			assert.Empty(t, messages)
 
 			var errResponse map[string]any
 			require.NoError(t, sonic.Unmarshal([]byte(errRes.GetImmediateResponse().GetBody()), &errResponse))
@@ -2398,39 +2282,33 @@ func Test_ValidateRequestBody_ChatCompletionsBatch(t *testing.T) {
 		message     string
 		requestPath string // defaults to PathChatCompletionsBatch
 		requestBody string
-		text        string
 		statusCode  envoyTypePb.StatusCode
 		param       string
 	}{
 		{
 			message:     "/v1/chat/completions/batch routes on the model and joins the conversation texts",
 			requestBody: `{"model": "chat-model", "messages": [[{"role": "user", "content": "What is the capital of France?"}], [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "What is the capital of Japan?"}]]}`,
-			text:        "What is the capital of France?\nBe brief. What is the capital of Japan?",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/chat/completions/batch multimodal content parts reach the routing text like a single chat request",
 			requestBody: `{"model": "chat-model", "messages": [[{"role": "user", "content": [{"type": "text", "text": "Describe it"}]}]]}`,
-			text:        `[{"type": "text", "text": "Describe it"}]`,
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/chat/completions/batch sampling options are forwarded, not inspected",
 			requestBody: `{"model": "chat-model", "n": 4, "tools": [{"type": "function"}], "temperature": "hot", "messages": [[{"role": "user", "content": "Hi"}]]}`,
-			text:        "Hi",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/chat/completions/batch a request-level stream field does not make it an SSE stream",
 			requestBody: `{"model": "chat-model", "stream": true, "messages": [[{"role": "user", "content": "Hi"}]]}`,
-			text:        "Hi",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/chat/completions/batch query string does not break path matching",
 			requestPath: PathChatCompletionsBatch + "?api-version=1",
 			requestBody: `{"model": "chat-model", "messages": [[{"role": "user", "content": "Hi"}]]}`,
-			text:        "Hi",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -2538,16 +2416,14 @@ func Test_ValidateRequestBody_ChatCompletionsBatch(t *testing.T) {
 				requestPath = PathChatCompletionsBatch
 			}
 			// A TPM-limited user must not be asked for stream_options: a batch is never streamed.
-			model, messages, prefixText, stream, errRes := validateRequestBody("test-request-id", requestPath, []byte(tt.requestBody), utils.User{Tpm: 100})
+			model, stream, errRes := validateRequestBody("test-request-id", requestPath, []byte(tt.requestBody), utils.User{Tpm: 100})
 
-			// The batch response is one JSON document, never an SSE stream, and has no separate prefix text.
+			// The batch response is one JSON document, never an SSE stream.
 			assert.False(t, stream)
-			assert.Empty(t, prefixText)
 
 			if tt.statusCode == envoyTypePb.StatusCode_OK {
 				assert.Nil(t, errRes)
 				assert.Equal(t, "chat-model", model)
-				assert.Equal(t, tt.text, messages)
 				return
 			}
 
@@ -2556,7 +2432,6 @@ func Test_ValidateRequestBody_ChatCompletionsBatch(t *testing.T) {
 			}
 			assert.Equal(t, tt.statusCode, errRes.GetImmediateResponse().GetStatus().GetCode())
 			assert.Empty(t, model)
-			assert.Empty(t, messages)
 
 			var errResponse map[string]any
 			require.NoError(t, sonic.Unmarshal([]byte(errRes.GetImmediateResponse().GetBody()), &errResponse))
@@ -2574,45 +2449,38 @@ func Test_ValidateRequestBody_AudioSpeechBatch(t *testing.T) {
 		message     string
 		requestPath string // defaults to PathAudioSpeechBatch
 		requestBody string
-		input       string
 		statusCode  envoyTypePb.StatusCode
 		param       string
 	}{
 		{
 			message:     "/v1/audio/speech/batch routes on the model and joins the item inputs",
 			requestBody: `{"model": "tts-1", "items": [{"input": "First sentence."}, {"input": "Second sentence.", "speed": 1.1}]}`,
-			input:       "First sentence.\nSecond sentence.",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/audio/speech/batch shared defaults and a reference clip item are forwarded, not inspected",
 			requestBody: `{"model": "tts-1", "voice": "default", "response_format": "wav", "items": [{"input": "First sentence."}, {"input": "Use a reference clip.", "ref_audio": "https://example.com/prompt.wav", "ref_text": "We asked over twenty people."}]}`,
-			input:       "First sentence.\nUse a reference clip.",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/audio/speech/batch item problems are left to the engine to report per item",
 			requestBody: `{"model": "tts-1", "items": [{"input": ""}, {"voice": "alloy"}, {"input": 5}, {"input": "  "}, {"input": "kept", "stream": true, "x_future_option": {"k": 1}}]}`,
-			input:       "kept",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/audio/speech/batch an item model is forwarded, not compared",
 			requestBody: `{"model": "tts-1", "items": [{"model": "another-model", "input": "Hi"}]}`,
-			input:       "Hi",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/audio/speech/batch a request-level stream field does not make it an SSE stream",
 			requestBody: `{"model": "tts-1", "stream": true, "items": [{"input": "Hi"}]}`,
-			input:       "Hi",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/audio/speech/batch query string does not break path matching",
 			requestPath: PathAudioSpeechBatch + "?api-version=1",
 			requestBody: `{"model": "tts-1", "items": [{"input": "Hi"}]}`,
-			input:       "Hi",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -2713,16 +2581,14 @@ func Test_ValidateRequestBody_AudioSpeechBatch(t *testing.T) {
 			if requestPath == "" {
 				requestPath = PathAudioSpeechBatch
 			}
-			model, messages, prefixText, stream, errRes := validateRequestBody("test-request-id", requestPath, []byte(tt.requestBody), utils.User{})
+			model, stream, errRes := validateRequestBody("test-request-id", requestPath, []byte(tt.requestBody), utils.User{})
 
-			// The batch response is one JSON document, never an SSE stream, and has no separate prefix text.
+			// The batch response is one JSON document, never an SSE stream.
 			assert.False(t, stream)
-			assert.Empty(t, prefixText)
 
 			if tt.statusCode == envoyTypePb.StatusCode_OK {
 				assert.Nil(t, errRes)
 				assert.Equal(t, "tts-1", model)
-				assert.Equal(t, tt.input, messages)
 				return
 			}
 
@@ -2731,7 +2597,6 @@ func Test_ValidateRequestBody_AudioSpeechBatch(t *testing.T) {
 			}
 			assert.Equal(t, tt.statusCode, errRes.GetImmediateResponse().GetStatus().GetCode())
 			assert.Empty(t, model)
-			assert.Empty(t, messages)
 
 			var errResponse map[string]any
 			require.NoError(t, sonic.Unmarshal([]byte(errRes.GetImmediateResponse().GetBody()), &errResponse))
@@ -2749,39 +2614,33 @@ func Test_ValidateRequestBody_AudioSpeech(t *testing.T) {
 		message     string
 		requestPath string // defaults to PathAudioSpeech
 		requestBody string
-		input       string
 		statusCode  envoyTypePb.StatusCode
 		param       string
 	}{
 		{
 			message:     "/v1/audio/speech routes on the model and speaks the input",
 			requestBody: `{"model": "tts-1", "input": "Hello world", "voice": "alloy"}`,
-			input:       "Hello world",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/audio/speech speech options are forwarded, not inspected",
 			requestBody: `{"model": "tts-1", "input": "Hi", "voice": "verse", "response_format": "wav", "speed": 1.25, "instructions": "excited", "language": "en", "stream_format": "audio", "task_type": "Base", "x_future_option": {"k": 1}}`,
-			input:       "Hi",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/audio/speech unknown fields are accepted",
 			requestBody: `{"model": "tts-1", "input": "Hi", "x_future_option": {"k": 1}}`,
-			input:       "Hi",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/audio/speech a request-level stream field does not make it an SSE stream",
 			requestBody: `{"model": "tts-1", "input": "Hi", "stream": true}`,
-			input:       "Hi",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/audio/speech query string does not break path matching",
 			requestPath: PathAudioSpeech + "?api-version=1",
 			requestBody: `{"model": "tts-1", "input": "Hi"}`,
-			input:       "Hi",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -2852,16 +2711,14 @@ func Test_ValidateRequestBody_AudioSpeech(t *testing.T) {
 			if requestPath == "" {
 				requestPath = PathAudioSpeech
 			}
-			model, messages, prefixText, stream, errRes := validateRequestBody("test-request-id", requestPath, []byte(tt.requestBody), utils.User{})
+			model, stream, errRes := validateRequestBody("test-request-id", requestPath, []byte(tt.requestBody), utils.User{})
 
 			// Binary audio is never treated as an SSE stream and carries no separate prefix text.
 			assert.False(t, stream)
-			assert.Empty(t, prefixText)
 
 			if tt.statusCode == envoyTypePb.StatusCode_OK {
 				assert.Nil(t, errRes)
 				assert.Equal(t, "tts-1", model)
-				assert.Equal(t, tt.input, messages)
 				return
 			}
 
@@ -2870,7 +2727,6 @@ func Test_ValidateRequestBody_AudioSpeech(t *testing.T) {
 			}
 			assert.Equal(t, tt.statusCode, errRes.GetImmediateResponse().GetStatus().GetCode())
 			assert.Empty(t, model)
-			assert.Empty(t, messages)
 
 			var errResponse map[string]any
 			require.NoError(t, sonic.Unmarshal([]byte(errRes.GetImmediateResponse().GetBody()), &errResponse))
@@ -2891,33 +2747,28 @@ func Test_ValidateRequestBody_AudioGenerate(t *testing.T) {
 		message     string
 		requestPath string // defaults to PathAudioGenerate
 		requestBody string
-		input       string
 		statusCode  envoyTypePb.StatusCode
 		param       string
 	}{
 		{
 			message:     "/v1/audio/generate routes on the model and generates from the input",
 			requestBody: `{"model": "stable-audio", "input": "The sound of a hammer hitting a wooden surface", "audio_length": 10.0}`,
-			input:       "The sound of a hammer hitting a wooden surface",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/audio/generate generation options are forwarded, not inspected",
 			requestBody: `{"model": "stable-audio", "input": "Rain", "audio_length": 5, "negative_prompt": "low quality", "guidance_scale": 7.0, "num_inference_steps": 100, "seed": 42, "response_format": "wav", "x_future_option": {"k": 1}}`,
-			input:       "Rain",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/audio/generate a request-level stream field does not make it an SSE stream",
 			requestBody: `{"model": "stable-audio", "input": "Rain", "stream": true}`,
-			input:       "Rain",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
 			message:     "/v1/audio/generate query string does not break path matching",
 			requestPath: PathAudioGenerate + "?api-version=1",
 			requestBody: `{"model": "stable-audio", "input": "Rain"}`,
-			input:       "Rain",
 			statusCode:  envoyTypePb.StatusCode_OK,
 		},
 		{
@@ -2972,16 +2823,14 @@ func Test_ValidateRequestBody_AudioGenerate(t *testing.T) {
 			if requestPath == "" {
 				requestPath = PathAudioGenerate
 			}
-			model, messages, prefixText, stream, errRes := validateRequestBody("test-request-id", requestPath, []byte(tt.requestBody), utils.User{})
+			model, stream, errRes := validateRequestBody("test-request-id", requestPath, []byte(tt.requestBody), utils.User{})
 
 			// Binary audio is never treated as an SSE stream and carries no separate prefix text.
 			assert.False(t, stream)
-			assert.Empty(t, prefixText)
 
 			if tt.statusCode == envoyTypePb.StatusCode_OK {
 				assert.Nil(t, errRes)
 				assert.Equal(t, "stable-audio", model)
-				assert.Equal(t, tt.input, messages)
 				return
 			}
 
@@ -2990,7 +2839,6 @@ func Test_ValidateRequestBody_AudioGenerate(t *testing.T) {
 			}
 			assert.Equal(t, tt.statusCode, errRes.GetImmediateResponse().GetStatus().GetCode())
 			assert.Empty(t, model)
-			assert.Empty(t, messages)
 
 			var errResponse map[string]any
 			require.NoError(t, sonic.Unmarshal([]byte(errRes.GetImmediateResponse().GetBody()), &errResponse))
@@ -3037,30 +2885,45 @@ func setIncludeTools(t *testing.T, enabled bool) {
 	t.Cleanup(func() { util.PrefixCacheIncludeTools.Store(previous) })
 }
 
-// chatRoutingTexts returns the routing message and the prefix-match text of a chat request.
-func chatRoutingTexts(t *testing.T, path, body string) (message, prefixText string) {
+// requestPrompt validates a request and returns its prompt text, as HandleRequestBody builds it.
+func requestPrompt(t *testing.T, path, body string) util.PromptText {
 	t.Helper()
-	_, message, prefixText, _, errRes := validateRequestBody("test-request-id", path, []byte(body), utils.User{})
+	_, _, errRes := validateRequestBody("test-request-id", path, []byte(body), utils.User{})
 	require.Nil(t, errRes, "unexpected error response for body: %s", body)
-	return message, prefixText
+	return util.BuildPromptText("test-request-id", []byte(body))
 }
 
 // chatPrefixText returns the text prefix-matching policies hash for a chat request, as
 // RoutingContext.PrefixText resolves it.
 func chatPrefixText(t *testing.T, body string) string {
 	t.Helper()
-	message, prefixText := chatRoutingTexts(t, PathChatCompletions, body)
-	ctx := types.NewRoutingContext(context.Background(), "", "m", message, "test-request-id", "")
+	prompt := requestPrompt(t, PathChatCompletions, body)
+	ctx := types.NewRoutingContext(context.Background(), "", "m", prompt.Plain, "test-request-id", "")
 	defer ctx.Delete()
-	ctx.PrefixMatchText = prefixText
+	ctx.PrefixMatchText = prompt.Key
 	return ctx.PrefixText()
+}
+
+// matchPercent indexes key on one pod and returns how much of other matches it.
+func matchPercent(t *testing.T, key, other string) int {
+	t.Helper()
+	tok := tokenizer.NewCharacterTokenizer()
+	keyTokens, err := tok.TokenizeInputText(key)
+	require.NoError(t, err)
+	otherTokens, err := tok.TokenizeInputText(other)
+	require.NoError(t, err)
+	indexer := prefixcacheindexer.NewPrefixHashTable()
+	indexer.AddPrefix(indexer.GetPrefixHashes(keyTokens), "m", "pod-a")
+	matched, _ := indexer.MatchPrefix(otherTokens, "m", map[string]struct{}{"pod-a": {}})
+	return matched["pod-a"]
 }
 
 const (
 	toolsTestMessages = `"messages":[{"role":"system","content":"you are a helpful assistant"},{"role":"user","content":[{"type":"text","text":"what is the weather?"}]}]`
-	// toolsTestMessagesText is the routing message built from toolsTestMessages alone.
-	toolsTestMessagesText = `you are a helpful assistant [{"type":"text","text":"what is the weather?"}]`
-	toolsTestWeather      = `[{"type":"function","function":{"name":"get_weather","description":"Get the weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer","maximum":1e1}}}}}]`
+	// toolsTestMessagesKey is the key of toolsTestMessages: sorted keys, the text part as its
+	// text, and the conversation left open.
+	toolsTestMessagesKey = `"messages":[{"content":"you are a helpful assistant","role":"system"},{"content":"what is the weather?","role":"user"}`
+	toolsTestWeather     = `[{"type":"function","function":{"name":"get_weather","description":"Get the weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer","maximum":1e1}}}}}]`
 	// toolsTestWeatherCanonical is toolsTestWeather with keys sorted at every level.
 	toolsTestWeatherCanonical = `[{"function":{"description":"Get the weather","name":"get_weather","parameters":{"properties":{"city":{"type":"string"},"days":{"maximum":1e1,"type":"integer"}},"type":"object"}},"type":"function"}]`
 )
@@ -3079,10 +2942,8 @@ func TestChatPrefixText_NoToolsUnchanged(t *testing.T) {
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
-			message, prefixText := chatRoutingTexts(t, PathChatCompletions, body)
-			assert.Equal(t, toolsTestMessagesText, message)
-			assert.Empty(t, prefixText)
-			assert.Equal(t, toolsTestMessagesText, chatPrefixText(t, body))
+			assert.Equal(t, toolsTestMessagesKey, chatPrefixText(t, body))
+			assert.Equal(t, "you are a helpful assistant\nsystem\nwhat is the weather?\nuser", requestPrompt(t, PathChatCompletions, body).Plain)
 		})
 	}
 }
@@ -3091,18 +2952,13 @@ func TestChatPrefixText_ToolsPrecedeMessages(t *testing.T) {
 	setIncludeTools(t, true)
 
 	body := `{"model":"m",` + toolsTestMessages + `,"tools":` + toolsTestWeather + `}`
-	message, prefixText := chatRoutingTexts(t, PathChatCompletions, body)
-	// The routing message feeds size estimates and stays messages-only.
-	assert.Equal(t, toolsTestMessagesText, message)
-	assert.Equal(t, toolsTestWeatherCanonical+" "+toolsTestMessagesText, prefixText)
-	assert.Equal(t, prefixText, chatPrefixText(t, body))
+	assert.Equal(t, `"tools":`+toolsTestWeatherCanonical+`,`+toolsTestMessagesKey, chatPrefixText(t, body))
 
-	// Anthropic-style /v1/messages requests share the chat parser; the rendering does not
+	// Anthropic-style /v1/messages requests are read the same way; the rendering does not
 	// depend on the tool schema.
 	anthropic := `{"model":"m",` + toolsTestMessages + `,"tools":[{"name":"get_weather","input_schema":{"type":"object"},"description":"Get the weather"}]}`
-	message, prefixText = chatRoutingTexts(t, PathMessages, anthropic)
-	assert.Equal(t, toolsTestMessagesText, message)
-	assert.Equal(t, `[{"description":"Get the weather","input_schema":{"type":"object"},"name":"get_weather"}] `+toolsTestMessagesText, prefixText)
+	assert.Equal(t, `"tools":[{"description":"Get the weather","input_schema":{"type":"object"},"name":"get_weather"}],`+toolsTestMessagesKey,
+		requestPrompt(t, PathMessages, anthropic).Key)
 }
 
 func TestRequestPrefixText_IncludesPromptFields(t *testing.T) {
@@ -3111,103 +2967,64 @@ func TestRequestPrefixText_IncludesPromptFields(t *testing.T) {
 	messages := `{"role":"user","content":"hello"}`
 	systemA := `{"model":"m","system":"You are concise.","messages":[` + messages + `],"tools":[{"type":"function","name":"weather"}]}`
 	systemB := `{"model":"m","system":"You are verbose.","messages":[` + messages + `],"tools":[{"type":"function","name":"weather"}]}`
-	_, messageA, prefixA, _, errA := validateRequestBody("test-request-id", PathMessages, []byte(systemA), utils.User{})
-	_, messageB, prefixB, _, errB := validateRequestBody("test-request-id", PathMessages, []byte(systemB), utils.User{})
-	require.Nil(t, errA)
-	require.Nil(t, errB)
-	assert.Equal(t, messageA, messageB)
-	assert.Equal(t, `You are concise. [{"name":"weather","type":"function"}] hello`, prefixA)
-	assert.NotEqual(t, prefixA, prefixB)
+	keyA := requestPrompt(t, PathMessages, systemA).Key
+	keyB := requestPrompt(t, PathMessages, systemB).Key
+	assert.Equal(t, `"system":"You are concise.","tools":[{"name":"weather","type":"function"}],"messages":[{"content":"hello","role":"user"}`, keyA)
+	assert.NotEqual(t, keyA, keyB)
 
+	// A system block with cache_control is the same prompt as the plain string.
 	systemArray := `{"model":"m","system":[{"cache_control":{"type":"ephemeral"},"text":"You are concise.","type":"text"}],"messages":[` + messages + `],"tools":[{"type":"function","name":"weather"}]}`
-	_, _, arrayPrefix, _, err := validateRequestBody("test-request-id", PathMessages, []byte(systemArray), utils.User{})
-	require.Nil(t, err)
-	assert.Equal(t, prefixA, arrayPrefix)
-
-	tok := tokenizer.NewCharacterTokenizer()
-	systemTokens, tokenErr := tok.TokenizeInputText(prefixA)
-	require.NoError(t, tokenErr)
-	arrayTokens, tokenErr := tok.TokenizeInputText(arrayPrefix)
-	require.NoError(t, tokenErr)
-	verboseTokens, tokenErr := tok.TokenizeInputText(prefixB)
-	require.NoError(t, tokenErr)
-	indexer := prefixcacheindexer.NewPrefixHashTable()
-	indexer.AddPrefix(indexer.GetPrefixHashes(systemTokens), "m", "pod-a")
-	matched, _ := indexer.MatchPrefix(arrayTokens, "m", map[string]struct{}{"pod-a": {}})
-	assert.Equal(t, 100, matched["pod-a"])
-	matched, _ = indexer.MatchPrefix(verboseTokens, "m", map[string]struct{}{"pod-a": {}})
-	assert.Less(t, matched["pod-a"], 100)
+	arrayKey := requestPrompt(t, PathMessages, systemArray).Key
+	assert.Equal(t, keyA, arrayKey)
+	assert.Equal(t, 100, matchPercent(t, keyA, arrayKey))
+	assert.Less(t, matchPercent(t, keyA, keyB), 100)
 
 	systemBlocks := `{"model":"m","system":[{"type":"text","text":"You are concise."},{"type":"text","text":"Use short answers."}],"messages":[` + messages + `]}`
-	_, _, arrayPrefix, _, err = validateRequestBody("test-request-id", PathMessages, []byte(systemBlocks), utils.User{})
-	require.Nil(t, err)
-	assert.Equal(t, "You are concise. Use short answers. hello", arrayPrefix)
+	assert.Equal(t, `"system":"You are concise.\nUse short answers.","messages":[{"content":"hello","role":"user"}`, requestPrompt(t, PathMessages, systemBlocks).Key)
 
-	escapedInstructions := `{"model":"m","instructions":"Be \u003cbrief\u003e.","input":"hello"}`
-	_, _, prefixA, _, err = validateRequestBody("test-request-id", PathResponses, []byte(escapedInstructions), utils.User{})
-	require.Nil(t, err)
-	assert.Equal(t, "Be <brief>. hello", prefixA)
+	escapedInstructions := `{"model":"m","instructions":"Be <brief>.","input":"hello"}`
+	assert.Equal(t, `"instructions":"Be <brief>.","input":"hello`, requestPrompt(t, PathResponses, escapedInstructions).Key)
 
 	instructionsA := `{"model":"m","instructions":"Be brief.","input":"hello","tools":[{"type":"function","name":"weather"}]}`
 	instructionsB := `{"model":"m","instructions":"Be detailed.","input":"hello","tools":[{"type":"function","name":"weather"}]}`
-	_, messageA, prefixA, _, errA = validateRequestBody("test-request-id", PathResponses, []byte(instructionsA), utils.User{})
-	_, messageB, prefixB, _, errB = validateRequestBody("test-request-id", PathResponses, []byte(instructionsB), utils.User{})
-	require.Nil(t, errA)
-	require.Nil(t, errB)
-	assert.Equal(t, messageA, messageB)
-	assert.Equal(t, `Be brief. [{"name":"weather","type":"function"}] hello`, prefixA)
-	assert.NotEqual(t, prefixA, prefixB)
+	keyA = requestPrompt(t, PathResponses, instructionsA).Key
+	keyB = requestPrompt(t, PathResponses, instructionsB).Key
+	assert.Equal(t, `"instructions":"Be brief.","tools":[{"name":"weather","type":"function"}],"input":"hello`, keyA)
+	assert.NotEqual(t, keyA, keyB)
 
 	toolsA := `{"model":"m","instructions":"Be brief.","input":"hello","tools":[{"type":"function","name":"weather"}]}`
 	toolsB := `{"model":"m","instructions":"Be brief.","input":"hello","tools":[{"type":"function","name":"calendar"}]}`
-	_, _, prefixA, _, errA = validateRequestBody("test-request-id", PathResponses, []byte(toolsA), utils.User{})
-	_, _, prefixB, _, errB = validateRequestBody("test-request-id", PathResponses, []byte(toolsB), utils.User{})
-	require.Nil(t, errA)
-	require.Nil(t, errB)
-	assert.NotEqual(t, prefixA, prefixB)
+	assert.NotEqual(t, requestPrompt(t, PathResponses, toolsA).Key, requestPrompt(t, PathResponses, toolsB).Key)
 }
 
 func TestRequestPrefixText_EmptyPromptFields(t *testing.T) {
 	setIncludeTools(t, true)
 
 	messages := `"messages":[{"role":"user","content":"hello"}]`
-	for _, system := range []string{"", `,"system":null`, `,"system":""`, `,"system":[]`, `,"system":[{"type":"text","text":""}]`} {
+	const messagesKey = `"messages":[{"content":"hello","role":"user"}`
+	for _, system := range []string{"", `,"system":null`, `,"system":""`, `,"system":[]`} {
 		t.Run(system, func(t *testing.T) {
 			body := `{"model":"m",` + messages + system + `}`
-			_, _, prefixText, _, err := validateRequestBody("test-request-id", PathMessages, []byte(body), utils.User{})
-			require.Nil(t, err)
-			assert.Empty(t, prefixText, "system field %q should use Message as the prefix fallback", system)
+			assert.Equal(t, messagesKey, requestPrompt(t, PathMessages, body).Key)
 
 			bodyWithTools := `{"model":"m",` + messages + system + `,"tools":[{"type":"function","name":"weather"}]}`
-			_, _, prefixText, _, err = validateRequestBody("test-request-id", PathMessages, []byte(bodyWithTools), utils.User{})
-			require.Nil(t, err)
-			assert.Equal(t, `[{"name":"weather","type":"function"}] hello`, prefixText)
+			assert.Equal(t, `"tools":[{"name":"weather","type":"function"}],`+messagesKey, requestPrompt(t, PathMessages, bodyWithTools).Key)
 		})
 	}
 
-	completions := `{"model":"m",` + messages + `,"system":"ignored","tools":[{"type":"function","name":"weather"}]}`
-	_, _, prefixText, _, err := validateRequestBody("test-request-id", PathChatCompletions, []byte(completions), utils.User{})
-	require.Nil(t, err)
-	assert.Equal(t, `[{"name":"weather","type":"function"}] hello`, prefixText, "chat completions must ignore Anthropic's top-level system field")
-
 	responses := `{"model":"m","input":"hello"}`
-	_, _, prefixText, _, err = validateRequestBody("test-request-id", PathResponses, []byte(responses), utils.User{})
-	require.Nil(t, err)
-	assert.Empty(t, prefixText, "responses without instructions or tools should use Message as the prefix fallback")
+	assert.Equal(t, `"input":"hello`, requestPrompt(t, PathResponses, responses).Key)
+	assert.Equal(t, "hello", requestPrompt(t, PathResponses, responses).Plain)
 }
 
 func TestRequestPrefixText_ToolsFlagAppliesToPromptFields(t *testing.T) {
 	setIncludeTools(t, false)
 
 	messages := `{"model":"m","system":"Be concise.","messages":[{"role":"user","content":"hello"}],"tools":[{"name":"weather"}]}`
-	_, _, prefixText, _, err := validateRequestBody("test-request-id", PathMessages, []byte(messages), utils.User{})
-	require.Nil(t, err)
-	assert.Equal(t, "Be concise. hello", prefixText)
+	assert.Equal(t, `"system":"Be concise.","messages":[{"content":"hello","role":"user"}`, requestPrompt(t, PathMessages, messages).Key)
 
 	responses := `{"model":"m","instructions":"Be concise.","input":"hello","tools":[{"type":"function","name":"weather"}]}`
-	_, _, prefixText, _, err = validateRequestBody("test-request-id", PathResponses, []byte(responses), utils.User{})
-	require.Nil(t, err)
-	assert.Equal(t, "Be concise. hello", prefixText)
+	assert.Equal(t, `"instructions":"Be concise.","input":"hello`, requestPrompt(t, PathResponses, responses).Key)
 }
 
 func TestChatPrefixText_DifferentToolsDiffer(t *testing.T) {
@@ -3221,18 +3038,8 @@ func TestChatPrefixText_DifferentToolsDiffer(t *testing.T) {
 
 	// The two texts diverge early inside the tools block, so only the few blocks
 	// ahead of the differing description match. Without tools they would be identical.
-	tok := tokenizer.NewCharacterTokenizer()
-	indexer := prefixcacheindexer.NewPrefixHashTable()
-	tokensA, err := tok.TokenizeInputText(textA)
-	require.NoError(t, err)
-	tokensB, err := tok.TokenizeInputText(textB)
-	require.NoError(t, err)
-	indexer.AddPrefix(indexer.GetPrefixHashes(tokensA), "m", "pod-a")
-	matched, _ := indexer.MatchPrefix(tokensB, "m", map[string]struct{}{"pod-a": {}})
-	assert.Less(t, matched["pod-a"], 50, "requests with different tools must not look like a full prefix match")
-
-	matched, _ = indexer.MatchPrefix(tokensA, "m", map[string]struct{}{"pod-a": {}})
-	assert.Equal(t, 100, matched["pod-a"], "an identical request must still fully match")
+	assert.Less(t, matchPercent(t, textA, textB), 50, "requests with different tools must not look like a full prefix match")
+	assert.Equal(t, 100, matchPercent(t, textA, textA), "an identical request must still fully match")
 }
 
 func TestChatPrefixText_ToolsHTMLNotEscaped(t *testing.T) {
@@ -3305,7 +3112,7 @@ func TestChatPrefixText_ToolsKeyOrderIndependent(t *testing.T) {
 	require.NoError(t, d.Decode(&parsed))
 
 	expected := chatPrefixText(t, `{"model":"m",`+toolsTestMessages+`,"tools":`+tools+`}`)
-	require.True(t, strings.HasSuffix(expected, " "+toolsTestMessagesText))
+	require.True(t, strings.HasSuffix(expected, ","+toolsTestMessagesKey))
 
 	r := rand.New(rand.NewSource(1))
 	seen := map[string]struct{}{}
@@ -3323,16 +3130,7 @@ func TestChatPrefixText_ToolsDisabled(t *testing.T) {
 	setIncludeTools(t, false)
 
 	body := `{"model":"m",` + toolsTestMessages + `,"tools":` + toolsTestWeather + `}`
-	message, prefixText := chatRoutingTexts(t, PathChatCompletions, body)
-	assert.Equal(t, toolsTestMessagesText, message)
-	assert.Empty(t, prefixText)
-	assert.Equal(t, "", util.CanonicalToolsText("test-request-id", json.RawMessage(toolsTestWeather)))
-}
-
-func TestCanonicalToolsText_InvalidFallsBackToRaw(t *testing.T) {
-	setIncludeTools(t, true)
-
-	assert.Equal(t, `[{"type":`, util.CanonicalToolsText("test-request-id", json.RawMessage(` [{"type": `)))
+	assert.Equal(t, toolsTestMessagesKey, chatPrefixText(t, body))
 }
 
 func TestResponsesPrefixText_FunctionCallItemsDiffer(t *testing.T) {
@@ -3347,36 +3145,140 @@ func TestResponsesPrefixText_FunctionCallItemsDiffer(t *testing.T) {
 			`{"type":"function_call_output","call_id":"c1","output":` + strconv.Quote(output) + `},` +
 			`{"role":"user","content":"and then?"}]}`
 	}
-	_, messageA, prefixA, _, errA := validateRequestBody("test-request-id", PathResponses, []byte(body(`{"id":1}`, "shipped")), utils.User{})
-	_, messageB, prefixB, _, errB := validateRequestBody("test-request-id", PathResponses, []byte(body(`{"id":2}`, "cancelled")), utils.User{})
-	require.Nil(t, errA)
-	require.Nil(t, errB)
-	assert.NotEqual(t, messageA, messageB)
-	assert.NotEqual(t, prefixA, prefixB)
+	promptA := requestPrompt(t, PathResponses, body(`{"id":1}`, "shipped"))
+	promptB := requestPrompt(t, PathResponses, body(`{"id":2}`, "cancelled"))
+	assert.NotEqual(t, promptA.Plain, promptB.Plain)
+	assert.NotEqual(t, promptA.Key, promptB.Key)
 
 	// Each item matters on its own: a different call with the same output, and a
 	// different output of the same call, give different routing text.
-	_, _, prefixArgs, _, errArgs := validateRequestBody("test-request-id", PathResponses, []byte(body(`{"id":2}`, "shipped")), utils.User{})
-	_, _, prefixOut, _, errOut := validateRequestBody("test-request-id", PathResponses, []byte(body(`{"id":1}`, "cancelled")), utils.User{})
-	require.Nil(t, errArgs)
-	require.Nil(t, errOut)
-	assert.NotEqual(t, prefixA, prefixArgs)
-	assert.NotEqual(t, prefixA, prefixOut)
-	assert.Contains(t, prefixA, `{"name":"lookup","arguments":"{\"id\":1}"} shipped`)
+	assert.NotEqual(t, promptA.Key, requestPrompt(t, PathResponses, body(`{"id":2}`, "shipped")).Key)
+	assert.NotEqual(t, promptA.Key, requestPrompt(t, PathResponses, body(`{"id":1}`, "cancelled")).Key)
+	// Arguments that are a JSON string are written as the value they hold, canonically.
+	assert.Contains(t, promptA.Key, `{"arguments":{"id":1},"call_id":"c1","name":"lookup","type":"function_call"},{"call_id":"c1","output":"shipped","type":"function_call_output"}`)
 
 	// The next turn of the same loop still extends the previous turn's prefix.
 	next := strings.TrimSuffix(body(`{"id":1}`, "shipped"), "]}") + `,{"role":"user","content":"thanks"}]}`
-	_, _, prefixNext, _, errNext := validateRequestBody("test-request-id", PathResponses, []byte(next), utils.User{})
-	require.Nil(t, errNext)
-	assert.True(t, strings.HasPrefix(prefixNext, prefixA))
+	assert.True(t, strings.HasPrefix(requestPrompt(t, PathResponses, next).Key, promptA.Key))
 
-	tok := tokenizer.NewCharacterTokenizer()
-	tokensA, err := tok.TokenizeInputText(prefixA)
-	require.NoError(t, err)
-	tokensB, err := tok.TokenizeInputText(prefixB)
-	require.NoError(t, err)
-	indexer := prefixcacheindexer.NewPrefixHashTable()
-	indexer.AddPrefix(indexer.GetPrefixHashes(tokensA), "m", "pod-a")
-	matched, _ := indexer.MatchPrefix(tokensB, "m", map[string]struct{}{"pod-a": {}})
-	assert.Less(t, matched["pod-a"], 100)
+	assert.Less(t, matchPercent(t, promptA.Key, promptB.Key), 100)
+}
+
+func TestParseOptionalPositiveInt(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want int
+	}{
+		{"empty", "", 0},
+		{"null", "null", 0},
+		{"zero", "0", 0},
+		{"negative", "-2", 0},
+		{"leading zero", "02", 0},
+		{"plus sign", "+2", 0},
+		{"float", "1.5", 0},
+		{"scientific", "1e2", 0},
+		{"string", `"2"`, 0},
+		{"bool", "true", 0},
+		{"overflow", "99999999999999999999999999", 0},
+		{"one", "1", 1},
+		{"positive with spaces", "  4 ", 4},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, parseOptionalPositiveInt(json.RawMessage(tc.raw)))
+		})
+	}
+
+	for _, sample := range []string{"4", "1.5", "1e2", "99999999999999999999999999"} {
+		raw := json.RawMessage(sample)
+		allocs := testing.AllocsPerRun(100, func() {
+			_ = parseOptionalPositiveInt(raw)
+		})
+		require.Zero(t, allocs, "parseOptionalPositiveInt(%s) must be zero-alloc", sample)
+	}
+}
+
+func TestHandleRequestBody_PopulatesNAndBestOf(t *testing.T) {
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "default"},
+		Status: v1.PodStatus{
+			PodIP:      "10.0.0.1",
+			Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+		},
+	}
+	s := &Server{cache: cache.NewWithPodsForTest([]*v1.Pod{pod}, "m1")}
+	rctx := types.NewRoutingContext(context.Background(), "random", "", "", "req-nb", "")
+	defer rctx.Delete()
+	rctx.ReqPath = PathChatCompletions
+	rctx.ReqHeaders = map[string]string{contentTypeKey: "application/json"}
+
+	req := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_RequestBody{
+			RequestBody: &extProcPb.HttpBody{
+				Body: []byte(`{"model":"m1","messages":[{"role":"user","content":"hi"}],"n":2,"best_of":3}`),
+			},
+		},
+	}
+	resp, model, _, _ := s.HandleRequestBody(context.Background(), rctx, "req-nb", req, utils.User{})
+	require.NotNil(t, resp)
+	require.Equal(t, "m1", model)
+	require.Equal(t, 2, rctx.N)
+	require.Equal(t, 3, rctx.BestOf)
+}
+
+func TestValidateRequestBodyWithMeta_NAndBestOf(t *testing.T) {
+	tests := []struct {
+		name       string
+		path       string
+		body       string
+		wantN      int
+		wantBestOf int
+	}{
+		{
+			name:       "chat completions parses n and best_of",
+			path:       PathChatCompletions,
+			body:       `{"model":"m1","messages":[{"role":"user","content":"hi"}],"n":2,"best_of":4}`,
+			wantN:      2,
+			wantBestOf: 4,
+		},
+		{
+			name:       "chat completions lenient on null and malformed types",
+			path:       PathChatCompletions,
+			body:       `{"model":"m1","messages":[{"role":"user","content":"hi"}],"n":null,"best_of":"bad"}`,
+			wantN:      0,
+			wantBestOf: 0,
+		},
+		{
+			name:       "completions parses n and best_of",
+			path:       PathCompletions,
+			body:       `{"model":"m1","prompt":"hi","n":3,"best_of":5}`,
+			wantN:      3,
+			wantBestOf: 5,
+		},
+		{
+			name:       "anthropic messages ignores n and best_of",
+			path:       PathMessages,
+			body:       `{"model":"m1","messages":[{"role":"user","content":"hi"}],"n":2,"best_of":4}`,
+			wantN:      0,
+			wantBestOf: 0,
+		},
+		{
+			name:       "anthropic count_tokens ignores n and best_of",
+			path:       PathMessagesCountTokens,
+			body:       `{"model":"m1","messages":[{"role":"user","content":"hi"}],"n":2,"best_of":4}`,
+			wantN:      0,
+			wantBestOf: 0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			model, _, meta, errRes := validateRequestBodyWithMeta("req-meta", tc.path, []byte(tc.body), utils.User{})
+			require.Nil(t, errRes)
+			require.Equal(t, "m1", model)
+			require.Equal(t, tc.wantN, meta.n)
+			require.Equal(t, tc.wantBestOf, meta.bestOf)
+		})
+	}
 }
