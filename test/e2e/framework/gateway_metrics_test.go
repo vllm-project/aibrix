@@ -23,12 +23,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const exclusionsExposition = `# HELP gateway_pod_blacklist_exclusions_total Times the pod blacklist excluded a pod, by reason
+const exclusionsExposition = `# HELP gateway_pod_blacklist_exclusions_total Pod blacklist exclusions by reason
 # TYPE gateway_pod_blacklist_exclusions_total counter
-gateway_pod_blacklist_exclusions_total{gateway_pod="gw",lora_adapter="",model="llama2-7b",reason="request_failures"} 2
-gateway_pod_blacklist_exclusions_total{gateway_pod="gw",lora_adapter="a1",model="llama2-7b",reason="request_failures"} 1
-gateway_pod_blacklist_exclusions_total{gateway_pod="gw",lora_adapter="",model="llama2-7b",reason="probe_dead"} 5
-gateway_pod_blacklist_exclusions_total{gateway_pod="gw",lora_adapter="",model="llama2-7b-vllm",reason="request_failures"} 7
+gateway_pod_blacklist_exclusions_total{lora_adapter="",model="llama2-7b",reason="request_failures"} 2
+gateway_pod_blacklist_exclusions_total{lora_adapter="a1",model="llama2-7b",reason="request_failures"} 1
+gateway_pod_blacklist_exclusions_total{lora_adapter="",model="llama2-7b",reason="probe_dead"} 5
+gateway_pod_blacklist_exclusions_total{lora_adapter="",model="llama2-7b-vllm",reason="request_failures"} 7
 `
 
 func TestCounterSum(t *testing.T) {

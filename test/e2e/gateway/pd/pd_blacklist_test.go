@@ -192,7 +192,8 @@ func TestPDBlacklistVLLM(t *testing.T) {
 		}
 		after := gatewayCounters(t, ctx, k8sClient, gateways,
 			metrics.GatewayPodBlacklistFallbackTotal, "reason", "roleset_incomplete")
-		require.GreaterOrEqual(t, framework.SumCounters(after)-framework.SumCounters(fallbacks), float64(blacklistCheckRequests),
+		routed := framework.SumCounters(after) - framework.SumCounters(fallbacks)
+		require.GreaterOrEqual(t, routed, float64(blacklistCheckRequests),
 			"every request was routed with the blacklist ignored as roleset_incomplete")
 	})
 }
