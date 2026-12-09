@@ -47,15 +47,9 @@ concurrency:
 
 jobs:
   installation-test:
-    name: Installation E2E Tests (${{ matrix.suite }})
+    name: Installation E2E Tests
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    # Each suite runs on its own cluster. Packages within a suite still run one
-    # at a time.
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [ gateway, controller ]
     env:
       # Envoy Gateway v1.9 supports Kubernetes v1.33-v1.36; its CRDs use the CEL
       # format library, which older API servers reject. The digest pins the image
@@ -255,29 +249,21 @@ jobs:
       # The installation smoke suite runs on the cluster installed above, so
       # the Kustomize installation is not set up again in a job of its own.
       - name: Run installation smoke test
-        if: matrix.suite == 'gateway'
         run: |
           kind get kubeconfig --name installation-test > /tmp/admin.conf
           export KUBECONFIG=/tmp/admin.conf
           make test-install-smoke
 
-      - name: Run ${{ matrix.suite }} e2e tests
+      - name: Run installation e2e tests
         run: |
           kind get kubeconfig --name installation-test > /tmp/admin.conf
           export KUBECONFIG=/tmp/admin.conf
-          export AIBRIX_E2E_SUITE=${{ matrix.suite }}
           export AIBRIX_ROLESET_INPLACE_E2E=true
           export AIBRIX_ROLESET_HISTORICAL_NODE_E2E=true
           export AIBRIX_ROLESET_DRAIN_E2E=true
           export AIBRIX_SCHEDULED_BOUNDS_E2E=true
           export AIBRIX_ROLESET_CONTROLLER_DEPLOYMENT=aibrix-controller-manager
           make test-e2e
-
-      - name: Run external metrics e2e test
-        if: matrix.suite == 'controller'
-        run: |
-          kind get kubeconfig --name installation-test > /tmp/admin.conf
-          export KUBECONFIG=/tmp/admin.conf
           export EXTERNAL_METRICS_E2E_CLUSTER=kind
           export EXTERNAL_METRICS_E2E_USE_EXISTING_CONTROLLER=true
           export KIND_CLUSTER_NAME=installation-test
@@ -311,13 +297,13 @@ jobs:
           kubectl logs -n aibrix-system -l control-plane=controller-manager --all-containers --since=20m || true
 
       - name: Set up Python
-        if: ${{ !cancelled() && matrix.suite == 'gateway' }}
+        if: ${{ !cancelled() }}
         uses: actions/setup-python@v6
         with:
           python-version: '3.10'
 
       - name: Run mock app tests
-        if: ${{ !cancelled() && matrix.suite == 'gateway' }}
+        if: ${{ !cancelled() }}
         run: |
           python -m pip install --upgrade pip
           pip install -r development/app/requirements.txt pytest
