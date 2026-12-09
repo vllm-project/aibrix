@@ -695,6 +695,11 @@ async def test_readline_iter_streams_instead_of_reading_the_whole_file(
     )
 
 
+async def _wait_for_event(event: threading.Event, timeout: float = 10.0) -> None:
+    loop = asyncio.get_running_loop()
+    assert await loop.run_in_executor(None, event.wait, timeout), "timed out waiting"
+
+
 @pytest.mark.asyncio
 async def test_cancelling_readline_iter_while_open_is_in_flight_closes_the_file(
     tmp_path, monkeypatch
@@ -711,6 +716,7 @@ async def test_cancelling_readline_iter_while_open_is_in_flight_closes_the_file(
     real_open = builtins.open
     started = threading.Event()
     release = threading.Event()
+    closed = threading.Event()
     handles = []
 
     class _BlockingFile:
@@ -722,6 +728,10 @@ async def test_cancelling_readline_iter_while_open_is_in_flight_closes_the_file(
 
         def __next__(self):
             return next(self._f)
+
+        def close(self):
+            self._f.close()
+            closed.set()
 
         def __getattr__(self, name):
             return getattr(self._f, name)
@@ -745,25 +755,98 @@ async def test_cancelling_readline_iter_while_open_is_in_flight_closes_the_file(
 
     task = asyncio.ensure_future(_first_line())
     try:
-        for _ in range(1000):
-            if started.is_set():
-                break
-            await asyncio.sleep(0.01)
-        assert started.is_set(), "readline_iter never reached the open"
-
+        await _wait_for_event(started)
         task.cancel()
         release.set()
 
         with pytest.raises(asyncio.CancelledError):
             await task
 
-        for _ in range(1000):
-            if handles and handles[0]._f.closed:
-                break
-            await asyncio.sleep(0.01)
+        await _wait_for_event(closed)
         assert handles, "the open never completed"
         assert handles[0]._f.closed, "the descriptor opened in flight was leaked"
     finally:
         release.set()
+        if not task.done():
+            task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_cancelling_readline_iter_mid_read_closes_after_the_read_finishes(
+    tmp_path, monkeypatch
+):
+    """The close must not land while a batch read is still using the handle.
+
+    File objects are not thread safe, so closing on another worker while
+    islice is still reading raises ValueError in a future nobody collects.
+    """
+    storage = LocalStorage(base_path=str(tmp_path))
+    await storage.put_object("input.jsonl", b'{"custom_id":"r0"}\n{"custom_id":"r1"}\n')
+
+    real_open = builtins.open
+    reading = threading.Event()
+    release = threading.Event()
+    closed = threading.Event()
+    state = {"reading": False, "closed_while_reading": False, "reads": 0}
+
+    class _BlockingReadFile:
+        def __init__(self, f):
+            self._f = f
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            state["reading"] = True
+            reading.set()
+            try:
+                assert release.wait(timeout=10)
+                return next(self._f)
+            finally:
+                state["reading"] = False
+                state["reads"] += 1
+
+        def close(self):
+            if state["reading"]:
+                state["closed_while_reading"] = True
+            self._f.close()
+            closed.set()
+
+        def __getattr__(self, name):
+            return getattr(self._f, name)
+
+    def blocking_open(file, *args, **kwargs):
+        if not str(file).endswith("input.jsonl"):
+            return real_open(file, *args, **kwargs)
+        return _BlockingReadFile(real_open(file, *args, **kwargs))
+
+    monkeypatch.setattr(local_storage_module, "open", blocking_open, raising=False)
+
+    loop = asyncio.get_running_loop()
+    unretrieved = []
+    loop.set_exception_handler(lambda _loop, context: unretrieved.append(context))
+
+    async def _first_line():
+        async for line in storage.readline_iter("input.jsonl"):
+            return line
+
+    task = asyncio.ensure_future(_first_line())
+    try:
+        await _wait_for_event(reading)
+        task.cancel()
+        release.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        await _wait_for_event(closed)
+        assert state["reads"] >= 1, "the read never ran"
+        assert not state["closed_while_reading"], (
+            "the handle was closed while a read was still in flight"
+        )
+        assert unretrieved == [], unretrieved
+    finally:
+        release.set()
+        loop.set_exception_handler(None)
         if not task.done():
             task.cancel()
