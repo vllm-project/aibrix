@@ -99,7 +99,7 @@ jobs:
           cache: false
       - name: Verify Codegen
         if: ${{ !cancelled() }}
-        run: bash ${GITHUB_WORKSPACE}/hack/verify-codegen.sh
+        run: make verify-codegen
       - name: Generate CRDs
         if: ${{ !cancelled() }}
         run: make manifests
@@ -111,12 +111,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: sudo apt-get update && sudo apt-get install -y pkg-config libkrb5-dev libzmq3-dev
 
-      # One pass with -race also writes cover.out, so the unit tests no longer
-      # run twice over the same packages.
+      # One pass with -race also writes cover.out. Skip manifests/generate; the
+      # steps above already verified codegen and regenerated CRD bases.
       - name: Run Unit Tests with Race Detection
         id: unit-test
         if: ${{ !cancelled() }}
-        run: make test-race-condition
+        run: make test-race-condition-ci
 
       - name: Run ZMQ Tests
         if: ${{ !cancelled() }}

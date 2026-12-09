@@ -126,8 +126,12 @@ verify-crd:
 	hack/verify-crd-sync.sh
 
 .PHONY: verify-codegen
-verify-codegen:
-	sh ./hack/verify-codegen.sh
+verify-codegen: controller-gen ## Verify pkg/client and api DeepCopy match generation.
+	CONTROLLER_GEN=$(CONTROLLER_GEN) sh ./hack/verify-codegen.sh
+
+.PHONY: stage-crd-bases
+stage-crd-bases: ## Copy checked-in Helm CRDs into config/crd/bases for envtest.
+	./hack/stage-crd-bases.sh
 
 .PHONY: fmt
 fmt: ## Run go fmt against code.
@@ -154,6 +158,11 @@ test-code-coverage: test
 test-race-condition: manifests generate fmt vet envtest ## Run unit tests with race detection enabled and write cover.out.
 	CGO_ENABLED=1 KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test -race $$(go list ./... | grep -v '/e2e\|/integration') -coverprofile cover.out
 
+# CI already ran verify-codegen and make manifests; skip regenerating them here.
+.PHONY: test-race-condition-ci
+test-race-condition-ci: fmt vet envtest ## CI unit/race tests without regenerating manifests or codegen.
+	CGO_ENABLED=1 KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test -race $$(go list ./... | grep -v '/e2e\|/integration') -coverprofile cover.out
+
 .PHONY: test-integration test-integration-webhook test-integration-controller test-integration-gateway
 test-integration: manifests fmt vet envtest ginkgo
 	@echo "Running all integration tests..."
@@ -175,12 +184,12 @@ test-integration-gateway: manifests fmt vet envtest ginkgo
 	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" \
 	$(GINKGO) --junit-report=junit.gateway.xml --output-dir=$(ARTIFACTS) -v $(INTEGRATION_GATEWAY_TARGET)
 
-# CI skips fmt/vet (the lint/unit job already ran them), generates manifests once,
-# and runs the controller suite alongside gateway then webhook. Specs stay serial
-# within each package; do not use the per-suite Make targets concurrently — they
-# would race on manifest and tool writes.
+# CI skips fmt/vet/manifests (lint job already verified codegen and CRD sync).
+# Stage checked-in Helm CRDs into bases for envtest, then run the controller suite
+# alongside gateway then webhook. Specs stay serial within each package; do not use
+# the per-suite Make targets concurrently — they would race on tool writes.
 .PHONY: test-integration-ci
-test-integration-ci: manifests envtest ginkgo ## CI integration: skip fmt/vet; overlap controller with gateway+webhook.
+test-integration-ci: stage-crd-bases envtest ginkgo ## CI integration: stage CRDs; overlap controller with gateway+webhook.
 	@echo "Running CI integration tests (controller || gateway+webhook, then tagged)..."
 	@KUBEBUILDER_ASSETS="$$($(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)"; \
 	export KUBEBUILDER_ASSETS; \
@@ -562,8 +571,24 @@ $(KUSTOMIZE): $(LOCALBIN)
 
 .PHONY: controller-gen
 controller-gen: $(CONTROLLER_GEN) ## Download controller-gen locally if necessary.
+# Install the pinned GitHub release binary instead of `go install`, so CI does not
+# download controller-tools' module graph on every run.
 $(CONTROLLER_GEN): $(LOCALBIN)
-	$(call go-install-tool,$(CONTROLLER_GEN),sigs.k8s.io/controller-tools/cmd/controller-gen,$(CONTROLLER_TOOLS_VERSION))
+	@{ \
+	set -e ;\
+	os="$$(go env GOOS)" ;\
+	arch="$$(go env GOARCH)" ;\
+	ext="" ;\
+	if [ "$${os}" = "windows" ]; then ext=".exe"; fi ;\
+	url="https://github.com/kubernetes-sigs/controller-tools/releases/download/$(CONTROLLER_TOOLS_VERSION)/controller-gen-$${os}-$${arch}$${ext}" ;\
+	echo "Downloading $${url}" ;\
+	tmp="$$(mktemp)" ;\
+	trap 'rm -f "$${tmp}"' EXIT ;\
+	curl -sSfL "$${url}" -o "$${tmp}" ;\
+	chmod +x "$${tmp}" ;\
+	mv "$${tmp}" "$(CONTROLLER_GEN)" ;\
+	trap - EXIT ;\
+	}
 
 .PHONY: envtest
 envtest: $(ENVTEST) ## Download setup-envtest locally if necessary.
@@ -572,8 +597,24 @@ $(ENVTEST): $(LOCALBIN)
 
 .PHONY: golangci-lint
 golangci-lint: $(GOLANGCI_LINT) ## Download golangci-lint locally if necessary.
+# Install the pinned GitHub release binary instead of `go install`, so CI does not
+# download golangci-lint's large module graph on every run.
 $(GOLANGCI_LINT): $(LOCALBIN)
-	$(call go-install-tool,$(GOLANGCI_LINT),github.com/golangci/golangci-lint/v2/cmd/golangci-lint,${GOLANGCI_LINT_VERSION})
+	@{ \
+	set -e ;\
+	version="$(GOLANGCI_LINT_VERSION)" ;\
+	version_no_v="$${version#v}" ;\
+	os="$$(go env GOOS)" ;\
+	arch="$$(go env GOARCH)" ;\
+	archive="golangci-lint-$${version_no_v}-$${os}-$${arch}.tar.gz" ;\
+	url="https://github.com/golangci/golangci-lint/releases/download/$${version}/$${archive}" ;\
+	echo "Downloading $${url}" ;\
+	tmp="$$(mktemp -d)" ;\
+	trap 'rm -rf "$${tmp}"' EXIT ;\
+	curl -sSfL "$${url}" -o "$${tmp}/$${archive}" ;\
+	tar -xzf "$${tmp}/$${archive}" -C "$${tmp}" --strip-components=1 ;\
+	mv "$${tmp}/golangci-lint" "$(GOLANGCI_LINT)" ;\
+	}
 
 .PHONY: go-test-coverage
 go-test-coverage: $(GO_TEST_COVERAGE) ## Download go-test-coverage locally if necessary.
