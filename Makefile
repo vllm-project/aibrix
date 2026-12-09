@@ -127,7 +127,7 @@ verify-crd:
 
 .PHONY: verify-codegen
 verify-codegen: controller-gen ## Verify pkg/client and api DeepCopy match generation.
-	CONTROLLER_GEN=$(CONTROLLER_GEN) sh ./hack/verify-codegen.sh
+	CONTROLLER_GEN=$(CONTROLLER_GEN) bash ./hack/verify-codegen.sh
 
 .PHONY: stage-crd-bases
 stage-crd-bases: ## Copy checked-in Helm CRDs into config/crd/bases for envtest.
@@ -571,24 +571,11 @@ $(KUSTOMIZE): $(LOCALBIN)
 
 .PHONY: controller-gen
 controller-gen: $(CONTROLLER_GEN) ## Download controller-gen locally if necessary.
-# Install the pinned GitHub release binary instead of `go install`, so CI does not
-# download controller-tools' module graph on every run.
+# Keep `go install` (not the GitHub release binary). Release builds stamp CRDs with
+# controller-gen.kubebuilder.io/version: (devel), which breaks verify-crd-sync against
+# checked-in CRDs that expect the pinned tag (e.g. v0.16.1).
 $(CONTROLLER_GEN): $(LOCALBIN)
-	@{ \
-	set -e ;\
-	os="$$(go env GOOS)" ;\
-	arch="$$(go env GOARCH)" ;\
-	ext="" ;\
-	if [ "$${os}" = "windows" ]; then ext=".exe"; fi ;\
-	url="https://github.com/kubernetes-sigs/controller-tools/releases/download/$(CONTROLLER_TOOLS_VERSION)/controller-gen-$${os}-$${arch}$${ext}" ;\
-	echo "Downloading $${url}" ;\
-	tmp="$$(mktemp)" ;\
-	trap 'rm -f "$${tmp}"' EXIT ;\
-	curl -sSfL "$${url}" -o "$${tmp}" ;\
-	chmod +x "$${tmp}" ;\
-	mv "$${tmp}" "$(CONTROLLER_GEN)" ;\
-	trap - EXIT ;\
-	}
+	$(call go-install-tool,$(CONTROLLER_GEN),sigs.k8s.io/controller-tools/cmd/controller-gen,$(CONTROLLER_TOOLS_VERSION))
 
 .PHONY: envtest
 envtest: $(ENVTEST) ## Download setup-envtest locally if necessary.
