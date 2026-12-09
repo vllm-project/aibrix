@@ -383,7 +383,15 @@ class BatchWorker:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max_wait
         while True:
-            stored = await get_batch_job(job.job_id)
+            try:
+                stored = await get_batch_job(job.job_id)
+            except Exception as e:
+                logger.warning(
+                    "Failed to retrieve batch job from metastore, retrying...",
+                    job_id=job.job_id,
+                    error=str(e),
+                )  # type: ignore[call-arg]
+                stored = None
             if stored is not None:
                 status = stored.status
                 if (
