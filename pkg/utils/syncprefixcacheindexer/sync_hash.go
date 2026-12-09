@@ -21,14 +21,29 @@ import (
 	"fmt"
 	"math/rand"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/cespare/xxhash/v2"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/vllm-project/aibrix/pkg/utils"
 	"k8s.io/klog/v2"
 )
+
+// blocksSkippedUnknownParent counts the stored blocks the index could not add
+// because their parent block was never indexed. The index hashes each block
+// from its parent's hash, so such a block, and every block chained under it,
+// stays out of the index until the engine stores it again. It rises after a
+// gateway restart whose replay could not reach back to the parents, and when
+// events are lost.
+var blocksSkippedUnknownParent = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "aibrix_kvcache_sync_blocks_skipped_unknown_parent_total",
+	Help: "Stored KV blocks not indexed because their parent block is not in the sync index.",
+}, []string{"model"})
 
 const (
 	defaultMaxContexts             = 1000
@@ -105,6 +120,51 @@ func LoraIDFromName(name string) int64 {
 		return -1
 	}
 	return int64(xxhash.Sum64String(name) >> 1)
+}
+
+// CacheSaltedLoraID returns the LoraID that indexes blocks an engine cached
+// under a cache_salt. SGLang keys its radix tree by the request's cache_salt and
+// names it in each BlockStored event, so a prefix stored under one salt is not
+// reusable by requests with another salt or none. Folding the salt into the
+// LoraID gives each (adapter, salt) pair its own context, on the event side and
+// on the routing side alike. An empty salt keeps loraID unchanged.
+func CacheSaltedLoraID(loraID int64, salt string) int64 {
+	if salt == "" {
+		return loraID
+	}
+	var id [8]byte
+	binary.LittleEndian.PutUint64(id[:], uint64(loraID))
+	digest := xxhash.New()
+	_, _ = digest.Write(id[:])
+	_, _ = digest.WriteString("\x00cache_salt\x00")
+	_, _ = digest.WriteString(salt)
+	return int64(digest.Sum64() >> 1)
+}
+
+// dpRankSeparator joins a pod key and an engine data-parallel rank in an index
+// source. Pod keys are "namespace/name", and Kubernetes names cannot hold "@".
+const dpRankSeparator = "@dp"
+
+// DPRankSource returns the source the index attributes the blocks of one
+// data-parallel rank of a pod to. SGLang with --dp or --enable-dp-attention runs
+// a KV cache per rank and publishes each rank's events on its own port, so each
+// rank is a source of its own: a rank evicting a block must not clear the
+// credit of another rank that still holds it. Rank 0 is the pod itself.
+// MatchPrefix and RemovePrefix fold a pod's ranks back into the pod;
+// RemoveSource drops one rank alone.
+func DPRankSource(podKey string, rank int) string {
+	if rank <= 0 {
+		return podKey
+	}
+	return podKey + dpRankSeparator + strconv.Itoa(rank)
+}
+
+// PodOfSource returns the pod key of an index source (see DPRankSource).
+func PodOfSource(source string) string {
+	if i := strings.LastIndex(source, dpRankSeparator); i >= 0 {
+		return source[:i]
+	}
+	return source
 }
 
 // PodInfo stores pod access information
@@ -288,7 +348,7 @@ func (s *SyncPrefixHashTable) MatchPrefix(modelName string, loraID int64, tokens
 			// ready pods that reached this block, and a pod absent from it at a
 			// later block reads back as zero blocks, so the check below skips it.
 			if i == 0 {
-				if _, isReady := readyPods[podName]; !isReady {
+				if _, isReady := readyPods[PodOfSource(podName)]; !isReady {
 					continue
 				}
 			}
@@ -317,9 +377,15 @@ func (s *SyncPrefixHashTable) MatchPrefix(modelName string, loraID int64, tokens
 	// Update access time (lock-free)
 	prefixStore.lastAccess.Store(now)
 
+	// A pod scores its best data-parallel rank (see DPRankSource). The engine
+	// picks the rank, so this is the score of the rank that holds the most.
 	prefixMatchPods := make(map[string]int, len(matches))
-	for podName, match := range matches {
-		prefixMatchPods[podName] = int(match.weight * 100 / float64(len(prefixHashes)))
+	for source, match := range matches {
+		pod := PodOfSource(source)
+		score := int(match.weight * 100 / float64(len(prefixHashes)))
+		if current, seen := prefixMatchPods[pod]; !seen || score > current {
+			prefixMatchPods[pod] = score
+		}
 	}
 
 	return prefixMatchPods, prefixHashes
@@ -329,6 +395,10 @@ func (s *SyncPrefixHashTable) MatchPrefix(modelName string, loraID int64, tokens
 func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 	// Validate input
 	if len(event.BlockHashes) == 0 {
+		return nil
+	}
+	if len(event.Tokens) == 0 {
+		s.addTierToKnownBlocks(event)
 		return nil
 	}
 	if len(event.BlockHashes) != len(event.Tokens) {
@@ -342,6 +412,7 @@ func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 	if event.LoraName != "" {
 		ctx.LoraID = LoraIDFromName(event.LoraName)
 	}
+	ctx.LoraID = CacheSaltedLoraID(ctx.LoraID, event.CacheSalt)
 
 	// Get or create context data
 	contextData := s.getOrCreateContextData(ctx)
@@ -363,7 +434,7 @@ func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 	// events (vLLM hybrid models) carry a single short block, so a multi-block
 	// event's size wins, and the smaller one if groups differ. Until then the
 	// longest single block wins, as a partial block is never the longer one.
-	if size := int64(len(event.Tokens[0])); size > 0 && (event.Medium == "" || event.Medium == MediumGPU) {
+	if size := int64(len(event.Tokens[0])); size > 0 && tierOf(event.Medium) == tierGPU {
 		current := contextData.blockSize.Load()
 		multi := len(event.Tokens) > 1
 		fromMulti := contextData.blockSizeFromMulti
@@ -391,8 +462,9 @@ func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 		ph, exists := hashMapping.engineToAibrix[*event.ParentBlockHash]
 		if !exists {
 			// Chaining from the seed would index this suffix as a full prefix, so skip it.
-			klog.Warningf("block stored event has unknown parent, skipping: model=%s, lora_id=%d, parent=%d, blocks=%d",
-				event.ModelName, event.LoraID, *event.ParentBlockHash, len(event.BlockHashes))
+			blocksSkippedUnknownParent.WithLabelValues(event.ModelName).Add(float64(len(event.BlockHashes)))
+			klog.Warningf("block stored event has unknown parent, skipping: model=%s, lora_id=%d, pod=%s, parent=%d, blocks=%d",
+				event.ModelName, event.LoraID, event.SourcePod, *event.ParentBlockHash, len(event.BlockHashes))
 			return nil
 		}
 		parentAibrixHash = ph
@@ -446,6 +518,51 @@ func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 	}
 
 	return nil
+}
+
+// addTierToKnownBlocks handles a BlockStored event that carries no tokens, as
+// vLLM's offloading connector sends for a block it copies to CPU or storage
+// unless self_describing_kv_events is set: only the block hash and the tier.
+// Without tokens the block's prefix hash cannot be computed, so the tier is
+// added only to blocks the index already holds, typically from the GPU store
+// of the same block; other blocks are left out. Like BlockRemoved, the event
+// does not name the adapter, so each block is found in every context of the
+// model that indexed it.
+func (s *SyncPrefixHashTable) addTierToKnownBlocks(event BlockStored) {
+	byContext := make(map[ModelContext][]int64)
+	s.blockIndexMu.RLock()
+	for _, engineBlockHash := range event.BlockHashes {
+		for _, ctx := range s.blockIndex[engineBlockHash] {
+			if ctx.ModelName == event.ModelName {
+				byContext[ctx] = append(byContext[ctx], engineBlockHash)
+			}
+		}
+	}
+	s.blockIndexMu.RUnlock()
+
+	tier := tierBit(event.Medium, event.GroupIdx)
+	for ctx, blockHashes := range byContext {
+		value, exists := s.contextMap.Load(ctx)
+		if !exists {
+			continue
+		}
+		contextData := value.(*ContextData)
+		if contextData.markedForEviction.Load() {
+			continue
+		}
+
+		contextData.mappingMu.Lock()
+		contextData.prefixMu.Lock()
+		prefixStore := contextData.prefixStore
+		for _, engineBlockHash := range blockHashes {
+			if aibrixHash, ok := contextData.hashMapping.engineToAibrix[engineBlockHash]; ok {
+				s.addPrefixToPodLocked(prefixStore, aibrixHash, event.SourcePod, tier)
+			}
+		}
+		prefixStore.lastAccess.Store(time.Now().Unix())
+		contextData.prefixMu.Unlock()
+		contextData.mappingMu.Unlock()
+	}
 }
 
 // ProcessBlockRemoved handles BlockRemoved events
@@ -610,26 +727,43 @@ func (s *SyncPrefixHashTable) AddPrefixWithMedium(modelName string, loraID int64
 	return nil
 }
 
-// RemovePrefix removes a specific pod from all prefix entries of the model.
-// Callers drop a pod whose whole cache is gone, so the pod is removed from the
-// model's adapter contexts too, whatever loraID is passed.
+// RemovePrefix removes a pod, and each of its data-parallel ranks (see
+// DPRankSource), from all prefix entries of the model. Callers drop a pod whose
+// whole cache is gone, so the pod is removed from the model's adapter contexts
+// too, whatever loraID is passed.
 func (s *SyncPrefixHashTable) RemovePrefix(modelName string, loraID int64, podName string) error {
-	s.contextMap.Range(func(key, value any) bool {
-		ctx := key.(ModelContext)
-		if ctx.ModelName == modelName {
-			s.prunePodFromContext(ctx, value.(*ContextData), podName)
-		}
-		return true
-	})
+	s.pruneModel(modelName, func(source string) bool { return PodOfSource(source) == podName })
 	return nil
 }
 
-// prunePodFromContext removes podName from every prefix of one context and
-// drops the engine-block mappings of the prefixes it was the last holder of.
+// RemoveSource removes one index source, a pod's data-parallel rank (see
+// DPRankSource), from all prefix entries of the model, as RemovePrefix does for
+// a whole pod. The pod's other ranks keep their entries, so a rank that cleared
+// its cache does not take the credit of its siblings with it. Rank 0's source
+// is the pod key, which here means rank 0 alone.
+func (s *SyncPrefixHashTable) RemoveSource(modelName string, loraID int64, source string) error {
+	s.pruneModel(modelName, func(held string) bool { return held == source })
+	return nil
+}
+
+// pruneModel runs pruneSourcesFromContext on every context of the model.
+func (s *SyncPrefixHashTable) pruneModel(modelName string, drop func(source string) bool) {
+	s.contextMap.Range(func(key, value any) bool {
+		ctx := key.(ModelContext)
+		if ctx.ModelName == modelName {
+			s.pruneSourcesFromContext(ctx, value.(*ContextData), drop)
+		}
+		return true
+	})
+}
+
+// pruneSourcesFromContext removes the sources drop selects from every prefix of
+// one context and drops the engine-block mappings of the prefixes they were the
+// last holders of.
 // The mapping and reverse index are part of the same invariant as
 // ProcessBlockRemoved: once no pod holds a block, no context block entry may
 // keep referencing it.
-func (s *SyncPrefixHashTable) prunePodFromContext(ctx ModelContext, contextData *ContextData, podName string) {
+func (s *SyncPrefixHashTable) pruneSourcesFromContext(ctx ModelContext, contextData *ContextData, drop func(source string) bool) {
 	contextData.mappingMu.Lock()
 	defer contextData.mappingMu.Unlock()
 
@@ -637,10 +771,16 @@ func (s *SyncPrefixHashTable) prunePodFromContext(ctx ModelContext, contextData 
 	contextData.prefixMu.Lock()
 	prefixStore := contextData.prefixStore
 	for prefixHash, pods := range prefixStore.prefixMap {
-		if _, held := pods[podName]; !held {
+		held := false
+		for source := range pods {
+			if drop(source) {
+				delete(pods, source)
+				held = true
+			}
+		}
+		if !held {
 			continue
 		}
-		delete(pods, podName)
 		if len(pods) == 0 {
 			delete(prefixStore.prefixMap, prefixHash)
 			prefixStore.totalPrefixes--
@@ -817,20 +957,26 @@ func (s *SyncPrefixHashTable) addPrefixToPodLocked(prefixStore *PrefixStore, pre
 // tierBit returns the PodInfo.tiers bit of a storage tier in a KV-cache
 // group. An unspecified group (-1) is group 0.
 func tierBit(medium string, groupIdx int64) uint64 {
-	tier := tierOther
-	switch medium {
-	case "", MediumGPU:
-		tier = tierGPU
-	case MediumCPU, "CPU_PINNED": // SGLang's name for host memory
-		tier = tierCPU
-	case MediumStorage, "DISK": // SGLang's name for its disk tier
-		tier = tierStorage
-	}
+	tier := tierOf(medium)
 	var group int64
 	if groupIdx > 0 {
 		group = groupIdx % maxTrackedGroups
 	}
 	return uint64(1) << (uint(group)*numTiers + uint(tier))
+}
+
+// tierOf returns the tier of a medium name, ignoring case: publishers do not
+// all spell it in upper case.
+func tierOf(medium string) int {
+	switch strings.ToUpper(strings.TrimSpace(medium)) {
+	case "", MediumGPU:
+		return tierGPU
+	case MediumCPU, "CPU_PINNED": // SGLang's name for host memory
+		return tierCPU
+	case MediumStorage, "DISK", "EXTERNAL": // SGLang's disk tier and its shared/remote pool
+		return tierStorage
+	}
+	return tierOther
 }
 
 // weight returns the routing score weight of the fastest tier holding the
@@ -852,12 +998,10 @@ func (p *PodInfo) weight() float64 {
 // without tier information (empty medium, e.g. from older vLLM or the plain
 // AddPrefix path) score at full strength to preserve legacy behavior.
 func mediumWeight(medium string) float64 {
-	switch medium {
-	case MediumGPU:
-		return 1.0
-	case MediumCPU:
+	switch tierOf(medium) {
+	case tierCPU:
 		return 0.5
-	case MediumStorage:
+	case tierStorage:
 		return 0.25
 	default:
 		return 1.0
