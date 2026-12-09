@@ -11,12 +11,20 @@ on:
       - 'benchmarks/**'
       - '**/*.md'
       - '**/*.rst'
+  # A pull request that changes this workflow builds the images without
+  # pushing them.
+  pull_request:
+    branches: [ "main", "release-*" ]
+    paths:
+      - '.github/workflows/docker-push-images.yml'
+      - 'hack/ci/docker-push-images.hcl'
 
 # When merges land close together, build only the newest one: the running
 # build finishes, and a newer push replaces any build still waiting to start.
+# On a pull request, a new commit cancels the running build.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # An x86 runner and an ARM runner each build all the images in
@@ -37,11 +45,13 @@ jobs:
         with:
           submodules: 'true'
       - name: Login to DockerHub
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
       - name: Login to Github Container registry
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -50,18 +60,34 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
       - name: Build and push images
-        run: docker buildx bake --file hack/ci/docker-push-images.hcl --metadata-file "${RUNNER_TEMP}/metadata.json"
+        id: bake
+        if: github.event_name != 'pull_request'
+        uses: docker/bake-action@v7
+        with:
+          source: .
+          files: hack/ci/docker-push-images.hcl
+      - name: Build images without pushing
+        if: github.event_name == 'pull_request'
+        uses: docker/bake-action@v7
+        with:
+          source: .
+          files: hack/ci/docker-push-images.hcl
+          set: '*.output=type=cacheonly'
       # One directory per image, holding an empty file named after its digest.
       - name: Save the image digests
+        if: github.event_name != 'pull_request'
+        env:
+          METADATA: ${{ steps.bake.outputs.metadata }}
         run: |
           jq -r 'to_entries[]
               | select(.value | type == "object" and has("containerimage.digest"))
-              | "\(.key) \(.value["containerimage.digest"])"' "${RUNNER_TEMP}/metadata.json" |
+              | "\(.key) \(.value["containerimage.digest"])"' <<< "${METADATA}" |
             while read -r image digest; do
               mkdir -p "${RUNNER_TEMP}/digests/${image}"
               touch "${RUNNER_TEMP}/digests/${image}/${digest#sha256:}"
             done
       - name: Upload the image digests
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v7
         with:
           name: digests-${{ runner.arch }}
@@ -72,6 +98,7 @@ jobs:
   # Runs only after every image has built for both architectures.
   publish:
     needs: build
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       packages: write

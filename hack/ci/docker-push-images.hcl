@@ -1,5 +1,8 @@
 # Images published by the Docker Push Images workflow. Bake builds them in
 # parallel for the architecture of the runner.
+#
+# cache-from reads the build cache that Warm CI Caches saves from
+# docker-bake.hcl. That cache is amd64 only. Nothing here writes to it.
 
 group "default" {
   targets = ["controller-manager", "gateway-plugins", "metadata-service", "runtime", "kvcache-watcher", "vllm-mock"]
@@ -16,12 +19,14 @@ target "controller-manager" {
   context    = "."
   dockerfile = "build/container/Dockerfile"
   output     = push_by_digest("controller-manager")
+  cache-from = ["type=gha,scope=controller-manager"]
 }
 
 target "gateway-plugins" {
   context    = "."
   dockerfile = "build/container/Dockerfile.gateway"
   output     = push_by_digest("gateway-plugins")
+  cache-from = ["type=gha,scope=gateway-plugins"]
 }
 
 target "metadata-service" {
@@ -29,6 +34,7 @@ target "metadata-service" {
   dockerfile = "build/container/Dockerfile.python"
   target     = "metadata-service"
   output     = push_by_digest("metadata-service")
+  cache-from = ["type=gha,scope=metadata-service"]
 }
 
 target "runtime" {
@@ -36,6 +42,7 @@ target "runtime" {
   dockerfile = "build/container/Dockerfile.python"
   target     = "runtime"
   output     = push_by_digest("runtime")
+  cache-from = ["type=gha,scope=runtime"]
 }
 
 target "kvcache-watcher" {
@@ -48,4 +55,5 @@ target "vllm-mock" {
   context    = "development/app"
   dockerfile = "Dockerfile"
   output     = push_by_digest("vllm-mock")
+  cache-from = ["type=gha,scope=vllm-mock"]
 }
