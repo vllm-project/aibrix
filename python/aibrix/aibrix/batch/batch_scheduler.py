@@ -309,6 +309,7 @@ class BatchScheduler:
         if running_tasks:
             await asyncio.gather(*running_tasks, return_exceptions=True)
         self._job_execution_tasks.clear()
+        self._job_drivers.clear()
 
     def reset_runtime_state(self) -> None:
         self._policy.reset_runtime_state()

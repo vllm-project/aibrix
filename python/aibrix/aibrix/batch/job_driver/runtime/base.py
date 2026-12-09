@@ -526,6 +526,7 @@ class RuntimeBase:
         self._stopped.clear()
         self._stop_job_id = None
         self._stopped_job_id = None
+        self._detach_on_cancel = False
 
     def _bind_active_session(
         self, job_id: str, progress_manager: Optional[RunningJobs] = None
@@ -792,6 +793,52 @@ class RuntimeBase:
             )  # type: ignore[call-arg]
         return job
 
+    async def _release_runtime_ref_ownership(
+        self,
+        job: BatchJob,
+        *,
+        progress_manager: Optional[RunningJobs],
+        worker_id: Optional[str],
+    ) -> BatchJob:
+        """Best-effort release of runtime ownership on graceful detach.
+
+        Clears ``owner_worker_id`` to ``""`` (the explicit unowned marker) only
+        if this worker still owns the ref, so a replacement metadata service can
+        reclaim the runtime immediately without waiting for lease expiry and
+        without overwriting a newer worker's claim.
+        """
+        if progress_manager is None or worker_id is None:
+            return job
+        try:
+            latest_job, execution_ref = await self._reload_job_runtime_ref(
+                job,
+                progress_manager=progress_manager,
+            )
+            if (
+                execution_ref is None
+                or execution_ref.owner_worker_id != worker_id
+                or execution_ref.delete_started()
+            ):
+                return latest_job
+            released_ref = copy.deepcopy(execution_ref)
+            released_ref.owner_worker_id = ""
+            status = self._execution_update_status(latest_job)
+            status.set_runtime_ref(self._get_runtime_key(latest_job), released_ref)
+            return await progress_manager.update_job_local_status(
+                latest_job.job_id,
+                worker_id,
+                status,
+                update_keys={"execution"},
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to release runtime_ref ownership on shutdown; continuing detach",
+                job_id=job.job_id,
+                worker_id=worker_id,
+                error=str(exc),
+            )  # type: ignore[call-arg]
+            return job
+
     async def _teardown_handle_during_session_cleanup(
         self,
         job: BatchJob,
@@ -808,7 +855,14 @@ class RuntimeBase:
             self._detach_on_cancel
             and not self._stop_requested.is_set()
             and isinstance(error, asyncio.CancelledError)
+            and worker_id is not None
+            and self._load_runtime_ref(job) is not None
         ):
+            job = await self._release_runtime_ref_ownership(
+                job,
+                progress_manager=progress_manager,
+                worker_id=worker_id,
+            )
             logger.info(
                 "Detaching runtime on shutdown; leaving workload for reconnect",
                 job_id=job_id,
