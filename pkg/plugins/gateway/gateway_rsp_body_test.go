@@ -2916,3 +2916,132 @@ func TestHandleResponseBody_ReusesPassThroughPerStream(t *testing.T) {
 	assert.Same(t, ar1, ar2, "non-language pass-through chunks on the same stream must reuse the stream pass-through response")
 	assert.True(t, audioSt.completed)
 }
+
+func TestRoutingContext_RespError(t *testing.T) {
+	t.Run("HandleResponseHeaders marks RespError on non-2xx and tolerates nil routerCtx", func(t *testing.T) {
+		s := &Server{}
+		mkReq := func(status string) *extProcPb.ProcessingRequest {
+			return &extProcPb.ProcessingRequest{
+				Request: &extProcPb.ProcessingRequest_ResponseHeaders{
+					ResponseHeaders: &extProcPb.HttpHeaders{
+						Headers: &configPb.HeaderMap{
+							Headers: []*configPb.HeaderValue{
+								{Key: ":status", RawValue: []byte(status)},
+							},
+						},
+					},
+				},
+			}
+		}
+
+		// 200 leaves RespError false.
+		okCtx := types.NewRoutingContext(context.Background(), "random", "m1", "", "req-200", "")
+		defer okCtx.Delete()
+		_, isErr, _ := s.HandleResponseHeaders(context.Background(), okCtx, "req-200", "m1", mkReq("200"))
+		require.False(t, isErr)
+		require.False(t, okCtx.RespError)
+
+		// 503 sets RespError true.
+		errCtx := types.NewRoutingContext(context.Background(), "random", "m1", "", "req-503", "")
+		defer errCtx.Delete()
+		_, isErr, code := s.HandleResponseHeaders(context.Background(), errCtx, "req-503", "m1", mkReq("503"))
+		require.True(t, isErr)
+		require.Equal(t, 503, code)
+		require.True(t, errCtx.RespError)
+
+		// nil routerCtx must not panic.
+		_, isErr, _ = s.HandleResponseHeaders(context.Background(), nil, "req-nil", "m1", mkReq("500"))
+		require.True(t, isErr)
+	})
+
+	t.Run("handleResponseBody marks RespError on non-stream error bodies and leaves intermediate 200 clean", func(t *testing.T) {
+		s := &Server{}
+
+		// Intermediate chunk must leave RespError false.
+		midCtx := types.NewRoutingContext(context.Background(), "random", "m1", "", "req-mid", "")
+		defer midCtx.Delete()
+		midCtx.ReqPath = PathChatCompletions
+		t.Cleanup(func() { requestBuffers.Delete("req-mid") })
+		var slot *extProcPb.ProcessingResponse
+		midReq := &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_ResponseBody{
+				ResponseBody: &extProcPb.HttpBody{Body: []byte(`{"model":"m1"`), EndOfStream: false},
+			},
+		}
+		midResp, complete, _ := s.handleResponseBody(context.Background(), midCtx, "req-mid", midReq, utils.User{}, 0, "m1", false, false, &slot)
+		require.NotNil(t, midResp)
+		require.Nil(t, midResp.GetImmediateResponse())
+		require.False(t, complete)
+		require.False(t, midCtx.RespError)
+
+		// Unmarshal failure (500 ImmediateResponse) sets RespError=true.
+		badJSONCtx := types.NewRoutingContext(context.Background(), "random", "m1", "", "req-badjson", "")
+		defer badJSONCtx.Delete()
+		badJSONCtx.ReqPath = PathChatCompletions
+		badReq := &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_ResponseBody{
+				ResponseBody: &extProcPb.HttpBody{Body: []byte(`not-json`), EndOfStream: true},
+			},
+		}
+		badResp, complete, _ := s.handleResponseBody(context.Background(), badJSONCtx, "req-badjson", badReq, utils.User{}, 0, "m1", false, false, nil)
+		require.NotNil(t, badResp.GetImmediateResponse())
+		require.True(t, complete)
+		require.True(t, badJSONCtx.RespError)
+
+		// Fake-200 error body with numeric code < 400 still produces ImmediateResponse and sets RespError=true.
+		fake200Ctx := types.NewRoutingContext(context.Background(), "random", "m1", "", "req-fake200", "")
+		defer fake200Ctx.Delete()
+		fake200Ctx.ReqPath = PathChatCompletions
+		fakeReq := &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_ResponseBody{
+				ResponseBody: &extProcPb.HttpBody{
+					Body:        []byte(`{"error":{"message":"upstream failure","type":"server_error","code":200}}`),
+					EndOfStream: true,
+				},
+			},
+		}
+		fakeResp, complete, _ := s.handleResponseBody(context.Background(), fake200Ctx, "req-fake200", fakeReq, utils.User{}, 0, "m1", false, false, nil)
+		require.NotNil(t, fakeResp.GetImmediateResponse())
+		require.True(t, complete)
+		require.True(t, fake200Ctx.RespError)
+	})
+
+	t.Run("handleResponseBody marks RespError on streaming error payload", func(t *testing.T) {
+		s := &Server{}
+		rctx := types.NewRoutingContext(context.Background(), "random", "m1", "", "req-sse-err", "")
+		defer rctx.Delete()
+		rctx.ReqPath = PathChatCompletions
+
+		errChunk := &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_ResponseBody{
+				ResponseBody: &extProcPb.HttpBody{
+					Body:        []byte(`data: {"usage": {broken}` + "\n\n"),
+					EndOfStream: true,
+				},
+			},
+		}
+		resp, complete, _ := s.handleResponseBody(context.Background(), rctx, "req-sse-err", errChunk, utils.User{}, 0, "m1", true, false, nil)
+		require.NotNil(t, resp.GetImmediateResponse())
+		require.True(t, complete)
+		require.True(t, rctx.RespError)
+	})
+
+	t.Run("isErrorImmediateResponse distinguishes >=400 from 2xx and nil", func(t *testing.T) {
+		require.False(t, isErrorImmediateResponse(nil))
+		require.False(t, isErrorImmediateResponse(newEmptyResponseBodyResponse()))
+		require.False(t, isErrorImmediateResponse(&extProcPb.ProcessingResponse{
+			Response: &extProcPb.ProcessingResponse_ImmediateResponse{
+				ImmediateResponse: &extProcPb.ImmediateResponse{
+					Status: &envoyTypePb.HttpStatus{Code: envoyTypePb.StatusCode_OK},
+				},
+			},
+		}))
+		require.True(t, isErrorImmediateResponse(&extProcPb.ProcessingResponse{
+			Response: &extProcPb.ProcessingResponse_ImmediateResponse{
+				ImmediateResponse: &extProcPb.ImmediateResponse{
+					Status: &envoyTypePb.HttpStatus{Code: envoyTypePb.StatusCode_ServiceUnavailable},
+				},
+			},
+		}))
+	})
+}

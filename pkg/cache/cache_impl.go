@@ -504,11 +504,12 @@ func (c *Store) DoneRequestTrace(ctx *types.RoutingContext, requestID string, mo
 		klog.V(5).Infof("inputTokens: %v, outputTokens: %v, trace key: %s", inputTokens, outputTokens, traceKey)
 	}
 
-	// Only update OutputPredictor on successful completions with positive input and
-	// output token counts; streaming requests without include_usage, overflowed
-	// responses, non-generation calls, and mid-stream errors report zero or partial
-	// usage that would otherwise poison bucket 0.
-	if meta != nil && meta.OutputPredictor != nil && (ctx == nil || !ctx.RespError) && inputTokens > 0 && outputTokens > 0 {
+	// Only update OutputPredictor on single-candidate successful completions with
+	// positive input and output token counts; streaming requests without
+	// include_usage, overflowed responses, non-generation calls, mid-stream errors,
+	// and multi-candidate requests (n > 1 or best_of > 1, whose completion_tokens
+	// sum across all choices) would otherwise skew the output-length distribution.
+	if meta != nil && meta.OutputPredictor != nil && (ctx == nil || (!ctx.RespError && ctx.N <= 1 && ctx.BestOf <= 1)) && inputTokens > 0 && outputTokens > 0 {
 		meta.OutputPredictor.AddTrace(int(inputTokens), int(outputTokens), 1)
 	}
 }
@@ -577,8 +578,6 @@ func (c *Store) GetRouter(ctx *types.RoutingContext) (types.Router, error) {
 	}
 }
 
-var _ RequestTrackerUnregistry = (*Store)(nil)
-
 func (c *Store) loadRequestTrackers() []RequestTracker {
 	if p := c.requestTrackers.Load(); p != nil {
 		return *p
@@ -596,36 +595,6 @@ func (c *Store) RegisterRequestTracker(tracker RequestTracker) {
 	next := make([]RequestTracker, len(cur)+1)
 	copy(next, cur)
 	next[len(cur)] = tracker
-	c.requestTrackers.Store(&next)
-}
-
-// UnregisterRequestTracker implements RequestTrackerUnregistry.
-func (c *Store) UnregisterRequestTracker(tracker RequestTracker) {
-	if tracker == nil {
-		return
-	}
-	c.requestTrackersMu.Lock()
-	defer c.requestTrackersMu.Unlock()
-	cur := c.loadRequestTrackers()
-	if len(cur) == 0 {
-		return
-	}
-	next := make([]RequestTracker, 0, len(cur))
-	removed := false
-	for _, existing := range cur {
-		if sameRegistration(existing, tracker) {
-			removed = true
-			continue
-		}
-		next = append(next, existing)
-	}
-	if !removed {
-		return
-	}
-	if len(next) == 0 {
-		c.requestTrackers.Store(nil)
-		return
-	}
 	c.requestTrackers.Store(&next)
 }
 

@@ -30,6 +30,7 @@ import (
 	"github.com/openai/openai-go/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/constants"
 	routing "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
@@ -37,6 +38,8 @@ import (
 	"github.com/vllm-project/aibrix/pkg/utils"
 	"github.com/vllm-project/aibrix/pkg/utils/prefixcacheindexer"
 	"github.com/vllm-project/aibrix/pkg/utils/tokenizer"
+	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func Test_ValidateRequestBody(t *testing.T) {
@@ -3159,4 +3162,123 @@ func TestResponsesPrefixText_FunctionCallItemsDiffer(t *testing.T) {
 	assert.True(t, strings.HasPrefix(requestPrompt(t, PathResponses, next).Key, promptA.Key))
 
 	assert.Less(t, matchPercent(t, promptA.Key, promptB.Key), 100)
+}
+
+func TestParseOptionalPositiveInt(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want int
+	}{
+		{"empty", "", 0},
+		{"null", "null", 0},
+		{"zero", "0", 0},
+		{"negative", "-2", 0},
+		{"leading zero", "02", 0},
+		{"plus sign", "+2", 0},
+		{"float", "1.5", 0},
+		{"scientific", "1e2", 0},
+		{"string", `"2"`, 0},
+		{"bool", "true", 0},
+		{"overflow", "99999999999999999999999999", 0},
+		{"one", "1", 1},
+		{"positive with spaces", "  4 ", 4},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, parseOptionalPositiveInt(json.RawMessage(tc.raw)))
+		})
+	}
+
+	for _, sample := range []string{"4", "1.5", "1e2", "99999999999999999999999999"} {
+		raw := json.RawMessage(sample)
+		allocs := testing.AllocsPerRun(100, func() {
+			_ = parseOptionalPositiveInt(raw)
+		})
+		require.Zero(t, allocs, "parseOptionalPositiveInt(%s) must be zero-alloc", sample)
+	}
+}
+
+func TestHandleRequestBody_PopulatesNAndBestOf(t *testing.T) {
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "default"},
+		Status: v1.PodStatus{
+			PodIP:      "10.0.0.1",
+			Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+		},
+	}
+	s := &Server{cache: cache.NewWithPodsForTest([]*v1.Pod{pod}, "m1")}
+	rctx := types.NewRoutingContext(context.Background(), "random", "", "", "req-nb", "")
+	defer rctx.Delete()
+	rctx.ReqPath = PathChatCompletions
+	rctx.ReqHeaders = map[string]string{contentTypeKey: "application/json"}
+
+	req := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_RequestBody{
+			RequestBody: &extProcPb.HttpBody{
+				Body: []byte(`{"model":"m1","messages":[{"role":"user","content":"hi"}],"n":2,"best_of":3}`),
+			},
+		},
+	}
+	resp, model, _, _ := s.HandleRequestBody(context.Background(), rctx, "req-nb", req, utils.User{})
+	require.NotNil(t, resp)
+	require.Equal(t, "m1", model)
+	require.Equal(t, 2, rctx.N)
+	require.Equal(t, 3, rctx.BestOf)
+}
+
+func TestValidateRequestBodyWithMeta_NAndBestOf(t *testing.T) {
+	tests := []struct {
+		name       string
+		path       string
+		body       string
+		wantN      int
+		wantBestOf int
+	}{
+		{
+			name:       "chat completions parses n and best_of",
+			path:       PathChatCompletions,
+			body:       `{"model":"m1","messages":[{"role":"user","content":"hi"}],"n":2,"best_of":4}`,
+			wantN:      2,
+			wantBestOf: 4,
+		},
+		{
+			name:       "chat completions lenient on null and malformed types",
+			path:       PathChatCompletions,
+			body:       `{"model":"m1","messages":[{"role":"user","content":"hi"}],"n":null,"best_of":"bad"}`,
+			wantN:      0,
+			wantBestOf: 0,
+		},
+		{
+			name:       "completions parses n and best_of",
+			path:       PathCompletions,
+			body:       `{"model":"m1","prompt":"hi","n":3,"best_of":5}`,
+			wantN:      3,
+			wantBestOf: 5,
+		},
+		{
+			name:       "anthropic messages ignores n and best_of",
+			path:       PathMessages,
+			body:       `{"model":"m1","messages":[{"role":"user","content":"hi"}],"n":2,"best_of":4}`,
+			wantN:      0,
+			wantBestOf: 0,
+		},
+		{
+			name:       "anthropic count_tokens ignores n and best_of",
+			path:       PathMessagesCountTokens,
+			body:       `{"model":"m1","messages":[{"role":"user","content":"hi"}],"n":2,"best_of":4}`,
+			wantN:      0,
+			wantBestOf: 0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			model, _, meta, errRes := validateRequestBodyWithMeta("req-meta", tc.path, []byte(tc.body), utils.User{})
+			require.Nil(t, errRes)
+			require.Equal(t, "m1", model)
+			require.Equal(t, tc.wantN, meta.n)
+			require.Equal(t, tc.wantBestOf, meta.bestOf)
+		})
+	}
 }

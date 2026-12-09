@@ -413,11 +413,7 @@ func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.Routin
 		}
 	} else {
 		if isLanguageRequest(routerCtx.ReqPath) {
-			var overflowed bool
-			processingRes, complete, overflowed, usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens = processLanguageResponseWithPassThrough(requestID, b, passThroughSlot)
-			if overflowed {
-				routerCtx.ResponseOverflowed = true
-			}
+			processingRes, complete, usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens = processLanguageResponseWithPassThrough(requestID, b, passThroughSlot)
 			if processingRes != nil {
 				if processingRes.GetImmediateResponse() != nil {
 					routerCtx.RespError = true
@@ -547,8 +543,7 @@ func isErrorImmediateResponse(resp *extProcPb.ProcessingResponse) bool {
 // marker and finalizes the request with zero usage (it therefore goes uncharged -- see the
 // gateway_response_buffer_overflow_total counter emitted when the cap is first crossed).
 // nolint:nakedret
-func passThroughOversizeResponse(requestID string, b *extProcPb.ProcessingRequest_ResponseBody, passThroughSlot **extProcPb.ProcessingResponse) (processingRes *extProcPb.ProcessingResponse, complete bool, overflowed bool, promptTokens, completionTokens, totalTokens int64) {
-	overflowed = true
+func passThroughOversizeResponse(requestID string, b *extProcPb.ProcessingRequest_ResponseBody, passThroughSlot **extProcPb.ProcessingResponse) (processingRes *extProcPb.ProcessingResponse, complete bool, promptTokens, completionTokens, totalTokens int64) {
 	if b.ResponseBody.EndOfStream {
 		requestBuffers.Delete(requestID)
 		complete = true
@@ -560,12 +555,11 @@ func passThroughOversizeResponse(requestID string, b *extProcPb.ProcessingReques
 
 // processLanguageResponse processes output response for /chatcompletions, /completions, /responses and /embedding endpoints.
 func processLanguageResponse(requestID string, b *extProcPb.ProcessingRequest_ResponseBody) (processingRes *extProcPb.ProcessingResponse, complete bool, promptTokens, completionTokens, totalTokens int64) {
-	processingRes, complete, _, promptTokens, completionTokens, totalTokens = processLanguageResponseWithPassThrough(requestID, b, nil)
-	return
+	return processLanguageResponseWithPassThrough(requestID, b, nil)
 }
 
 // nolint:nakedret
-func processLanguageResponseWithPassThrough(requestID string, b *extProcPb.ProcessingRequest_ResponseBody, passThroughSlot **extProcPb.ProcessingResponse) (processingRes *extProcPb.ProcessingResponse, complete bool, overflowed bool, promptTokens, completionTokens, totalTokens int64) {
+func processLanguageResponseWithPassThrough(requestID string, b *extProcPb.ProcessingRequest_ResponseBody, passThroughSlot **extProcPb.ProcessingResponse) (processingRes *extProcPb.ProcessingResponse, complete bool, promptTokens, completionTokens, totalTokens int64) {
 	var res *OpenAIResponse
 	// Retrieve or create the per-request buffer, keyed by request ID. Load first so a fresh
 	// &bytes.Buffer{} is not allocated and immediately discarded on every chunk after the first:

@@ -182,8 +182,8 @@ type Store struct {
 	// Prometheus event queue
 	promqlJobs chan *Pod
 
-	// Copy-on-write list of registered request trackers: Register/Unregister
-	// serialize mutations under requestTrackersMu while request hot paths read
+	// Copy-on-write list of registered request trackers: RegisterRequestTracker
+	// serializes mutations under requestTrackersMu while request hot paths read
 	// requestTrackers lock-free.
 	requestTrackersMu sync.Mutex
 	requestTrackers   atomic.Pointer[[]RequestTracker]

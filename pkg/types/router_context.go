@@ -160,14 +160,16 @@ type RoutingContext struct {
 	// Unlike RequestID (which equals the client traceparent trace id when one is sent), it is
 	// always unique, so a shared trace id cannot collide one request's load accounting with
 	// another's. Set once in reset; read via TrackerKey.
-	trackerKey       string
-	User             *string
-	Span             trace.Span   // record attrs for main span
-	RequestTime      time.Time    // Time when the routing context is created.
-	RequestEndTime   time.Time    // Time when the routing is done and sent to inference engine.
-	PendingLoad      float64      // Normalized pending load of request, available after AddRequestCount call. See cache.PendingLoadProvider
-	TraceTerm        int64        // Trace term identifier, available after AddRequestCount call.
-	RoutedTime       time.Time    // Time when routing completed; kept for compatibility. Readers should use GetRoutingDelay.
+	trackerKey     string
+	User           *string
+	Span           trace.Span // record attrs for main span
+	RequestTime    time.Time  // Time when the routing context is created.
+	RequestEndTime time.Time  // Time when the routing is done and sent to inference engine.
+	PendingLoad    float64    // Normalized pending load of request, available after AddRequestCount call. See cache.PendingLoadProvider
+	TraceTerm      int64      // Trace term identifier, available after AddRequestCount call.
+	// Deprecated: use GetRoutingDelay instead; RoutedTime is written without
+	// synchronization in SetTargetPod and kept only for struct compatibility.
+	RoutedTime       time.Time
 	routedDelayNanos atomic.Int64 // Encoded routing delay: 0 = unset, v > 0 = time.Duration(v - 1).
 
 	// N and BestOf capture the request's optional candidate-count parameters (`n`,
@@ -175,12 +177,13 @@ type RoutingContext struct {
 	N      int
 	BestOf int
 
-	// RespError is true when upstream response headers, response-body processing, or
-	// a terminal post-routing gateway failure ended the request in an error state.
+	// RespError is true when upstream response headers or response-body processing
+	// failed. Kept on RoutingContext (in addition to gateway-private
+	// processState.isRespError) because cache/RequestTracker callbacks such as
+	// DoneRequestTrace only receive *RoutingContext, and body-phase errors after
+	// 200 headers (malformed SSE, fake-200 error payloads) set RespError without
+	// flipping processState.isRespError.
 	RespError bool
-	// ResponseOverflowed is true when a non-streamed response body exceeded the
-	// gateway's buffer cap and was forwarded in pass-through mode without usage.
-	ResponseOverflowed bool
 
 	// PrefixMatchText is the prefix-match key prefix-matching policies hash: the
 	// prompt fields of a JSON body as canonical text (util.PromptText.Key). The gateway
@@ -696,7 +699,6 @@ func (r *RoutingContext) reset(ctx context.Context, algorithms RoutingAlgorithm,
 	r.N = 0
 	r.BestOf = 0
 	r.RespError = false
-	r.ResponseOverflowed = false
 
 	r.Span = nil
 	r.RespHeaders = map[string]string{}
