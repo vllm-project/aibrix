@@ -18,6 +18,7 @@ import os
 import shutil
 import tempfile
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
 from typing import AsyncIterator, BinaryIO, Optional, TextIO, Union
 from urllib.parse import unquote
@@ -31,6 +32,10 @@ from aibrix.storage.base2 import BaseStorage2
 from aibrix.storage.reader import Reader
 from aibrix.storage.types import StorageListOrdering
 from aibrix.storage.utils import ObjectMetadata, _sanitize_key, generate_filename
+
+# Lines pulled from disk per readline_iter step: bounds memory for large
+# batch input files without a round trip per line.
+_READLINE_BATCH_LINES = 1024
 
 LOCAL_STORAGE_PATH_VAR = "STORAGE_LOCAL_PATH"
 
@@ -592,24 +597,33 @@ class LocalStorage(BaseStorage2):
         if not full_path.exists():
             return
 
-        def _read_lines():
-            """Generator that reads lines from file."""
-            try:
-                with open(full_path, "r", encoding="utf-8") as f:
-                    for line in f:
+        loop = asyncio.get_event_loop()
+
+        def _open_text():
+            # Undecodable bytes are replaced rather than raised: a single bad
+            # byte used to abort the whole read, and the binary fallback it
+            # triggered produced the same replacement characters.
+            return open(full_path, "r", encoding="utf-8", errors="replace")
+
+        def _read_batch(f, size):
+            return list(islice(f, size))
+
+        # Read in bounded batches: the previous version materialized the whole
+        # file with list() before yielding the first line, so a large batch
+        # input was fully resident in memory and the first line could not be
+        # produced until the last one had been read.
+        f = await loop.run_in_executor(None, _open_text)
+        try:
+            line_no = -1
+            while True:
+                batch = await loop.run_in_executor(
+                    None, _read_batch, f, _READLINE_BATCH_LINES
+                )
+                if not batch:
+                    return
+                for line in batch:
+                    line_no += 1
+                    if line_no >= start_index:
                         yield line
-
-            except UnicodeDecodeError:
-                # Fallback to binary mode for non-UTF8 files
-                with open(full_path, "rb") as f:
-                    for b_line in f:
-                        yield b_line.decode("utf-8", errors="replace")
-
-        # Use thread pool to avoid blocking the event loop
-        line_no = -1
-        for line in await asyncio.get_event_loop().run_in_executor(
-            None, list, _read_lines()
-        ):
-            line_no += 1
-            if line_no >= start_index:
-                yield line
+        finally:
+            f.close()

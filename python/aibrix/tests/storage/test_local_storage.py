@@ -18,6 +18,7 @@ LocalStorage specific tests.
 Tests functionality specific to the local filesystem storage implementation.
 """
 
+import builtins
 import json
 import os
 import shutil
@@ -28,6 +29,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+import aibrix.storage.local as local_storage_module
 from aibrix.batch.job_entity.batch_job import BatchJob, BatchJobSpec, BatchJobState
 from aibrix.batch.state.job_store import JobStore
 from aibrix.batch.storage import batch_metastore
@@ -635,3 +637,57 @@ class TestLocalStorage:
 
             # Cleanup
             await local_storage.delete_object(key)
+
+
+@pytest.mark.asyncio
+async def test_readline_iter_streams_instead_of_reading_the_whole_file(
+    tmp_path, monkeypatch
+):
+    """The first line must not wait for the whole file to be read.
+
+    A batch input file can hold millions of requests. Materializing it before
+    yielding the first line holds the whole file in memory and delays the first
+    request until the last line has been read from disk.
+    """
+    storage = LocalStorage(base_path=str(tmp_path))
+    total = 50_000
+    body = "".join('{"custom_id":"r%d"}\n' % i for i in range(total)).encode()
+    await storage.put_object("input.jsonl", body)
+
+    pulled = {"lines": 0}
+    real_open = builtins.open
+
+    class _CountingFile:
+        def __init__(self, f):
+            self._f = f
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            line = next(self._f)
+            pulled["lines"] += 1
+            return line
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return self._f.__exit__(*args)
+
+        def __getattr__(self, name):
+            return getattr(self._f, name)
+
+    def counting_open(*args, **kwargs):
+        return _CountingFile(real_open(*args, **kwargs))
+
+    monkeypatch.setattr(local_storage_module, "open", counting_open, raising=False)
+
+    async for line in storage.readline_iter("input.jsonl"):
+        assert json.loads(line)["custom_id"] == "r0"
+        break
+
+    assert pulled["lines"] < total, (
+        "readline_iter pulled %d of %d lines before yielding the first line"
+        % (pulled["lines"], total)
+    )
