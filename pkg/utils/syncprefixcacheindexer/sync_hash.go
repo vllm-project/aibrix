@@ -41,7 +41,9 @@ const (
 
 // Storage tier constants mirroring vLLM's kv_events.py (MEDIUM_GPU/CPU/STORAGE).
 // A prefix held only on a slower tier is a weaker routing signal than one on
-// GPU, so match scores are weighted by tier (see mediumWeight).
+// GPU, so match scores are weighted by tier (see mediumWeight). SGLang's
+// CPU_PINNED and DISK arrive here as CPU and STORAGE: the decoder maps them
+// (toMediumPtr in pkg/cache/kvcache).
 const (
 	MediumGPU     = "GPU"
 	MediumCPU     = "CPU"

@@ -637,9 +637,11 @@ func toMediumPtr(v any) (*string, error) {
 	}
 	switch *medium {
 	case sglangMediumCPUPinned:
-		*medium = mediumCPU
+		normalized := mediumCPU
+		return &normalized, nil
 	case sglangMediumDisk:
-		*medium = mediumStorage
+		normalized := mediumStorage
+		return &normalized, nil
 	}
 	return medium, nil
 }
