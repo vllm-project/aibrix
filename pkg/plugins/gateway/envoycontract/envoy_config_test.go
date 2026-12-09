@@ -250,6 +250,7 @@ func TestEnvoyConfigStripsClientDestinationHeader(t *testing.T) {
 				Listeners []struct {
 					FilterChains []struct {
 						Filters []struct {
+							Name        string `json:"name"`
 							TypedConfig struct {
 								EarlyHeaderMutations []struct {
 									TypedConfig struct {
@@ -281,6 +282,10 @@ func TestEnvoyConfigStripsClientDestinationHeader(t *testing.T) {
 			for _, listener := range cfg.StaticResources.Listeners {
 				for _, chain := range listener.FilterChains {
 					for _, filter := range chain.Filters {
+						// Only the HTTP connection manager takes request headers.
+						if filter.Name != "envoy.filters.network.http_connection_manager" {
+							continue
+						}
 						var removed []string
 						for _, extension := range filter.TypedConfig.EarlyHeaderMutations {
 							for _, mutation := range extension.TypedConfig.Mutations {
