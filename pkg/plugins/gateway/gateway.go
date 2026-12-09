@@ -152,9 +152,8 @@ func HasRequestBuffers(requestID string) bool {
 	found := false
 	match := func(key, _ any) bool {
 		k, _ := key.(string)
-		// A state key is the request ID, "-", and a suffix without dashes.
-		suffix := strings.LastIndexByte(k, '-')
-		found = k == requestID || (suffix >= 0 && k[:suffix] == requestID)
+		// A state key is the request ID, "-", and a per-request suffix.
+		found = k == requestID || strings.HasPrefix(k, requestID+"-")
 		return !found
 	}
 	for _, state := range []*sync.Map{&requestBuffers, &streamBuffers, &streamUsage} {
