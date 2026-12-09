@@ -40,11 +40,24 @@ import (
 // so a pod is found dead in about 10 s (3 sweeps) and recovers in about 6 s (2 sweeps); a
 // decode pod is blocked after 3 failing responses on a gateway replica; and the exclusion cap
 // is off, so the RoleSet-incomplete fallback is not hidden behind the over-cap one.
+//
+// A pod found dead is blocked for 30 s, not the default hour, and each further 3 dead sweeps
+// renew that, so it stays out while it fails. Failing responses count as in a row when no two
+// are more than 5 s apart (the default is a minute), so a few seconds of other traffic ends a streak.
+//
+// Prefill scoring is least_request. The default prefix_cache policy hashes a canonical prompt
+// key that, for every request here, starts with `"messages":[{"content":"`. At the e2e block
+// size of 4 that shared stem is several blocks, and any such match outranks load, so after a
+// prefill pod recovers the gateway would keep the RoleSet that served the earlier requests.
+// least_request scores in-flight count only, so where a request goes says which pods are eligible.
 var blacklistGatewayEnv = map[string]string{
-	"AIBRIX_POD_BLACKLIST_ENABLED":                   "true",
-	"AIBRIX_POD_BLACKLIST_PROBE_INTERVAL":            "3s",
-	"AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_THRESHOLD": "3",
-	"AIBRIX_POD_BLACKLIST_MAX_EXCLUDED_PERCENT":      "100",
+	"AIBRIX_POD_BLACKLIST_ENABLED":                    "true",
+	"AIBRIX_POD_BLACKLIST_PROBE_INTERVAL":             "3s",
+	"AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_THRESHOLD":  "3",
+	"AIBRIX_POD_BLACKLIST_MAX_EXCLUDED_PERCENT":       "100",
+	"AIBRIX_POD_BLACKLIST_PROBE_DEAD_DURATION":        "30s",
+	"AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_STREAK_GAP": "5s",
+	"AIBRIX_PREFILL_SCORE_POLICY":                     "least_request",
 }
 
 const (
@@ -53,9 +66,8 @@ const (
 	blacklistCheckRequests = 10
 )
 
-// blacklistRequestBody is a PD request whose prompt starts with requestID. No two requests share
-// a prefix, so prefix-cache routing does not keep sending them to the prefill pod that served the
-// last one, and where a request goes says which pods the gateway considers.
+// blacklistRequestBody is a PD chat request. The request id is in the prompt so logs can be
+// joined to the request; routing does not use it (see blacklistGatewayEnv).
 func blacklistRequestBody(requestID string) []byte {
 	return []byte(fmt.Sprintf(`{
 	"model":%q,
@@ -113,10 +125,14 @@ func TestPDBlacklistVLLM(t *testing.T) {
 
 	t.Run("a prefill pod found dead by the probe sweep is avoided until it recovers", func(t *testing.T) {
 		gateways := currentGatewayPods(t, ctx, k8sClient)
-		dead := gatewayCounters(t, ctx, k8sClient, gateways, metrics.GatewayPodBlacklistExclusionsTotal, "reason", "probe_dead")
-		recovered := gatewayCounters(t, ctx, k8sClient, gateways, metrics.GatewayPodBlacklistRecoveriesTotal, "reason", "probe_healthy")
+		dead := gatewayCounters(t, ctx, k8sClient, gateways,
+			metrics.GatewayPodBlacklistExclusionsTotal, "reason", "probe_dead")
+		recovered := gatewayCounters(t, ctx, k8sClient, gateways,
+			metrics.GatewayPodBlacklistRecoveriesTotal, "reason", "probe_healthy")
 
-		setFault(t, ctx, k8sClient, pods.prefillA, framework.MockFault{HealthStatus: framework.Status(http.StatusServiceUnavailable)})
+		setFault(t, ctx, k8sClient, pods.prefillA, framework.MockFault{
+			HealthStatus: framework.Status(http.StatusServiceUnavailable),
+		})
 		waitForCounterOnEveryReplica(t, ctx, k8sClient, gateways, metrics.GatewayPodBlacklistExclusionsTotal,
 			"reason", "probe_dead", dead, 1, nil)
 
@@ -134,9 +150,12 @@ func TestPDBlacklistVLLM(t *testing.T) {
 
 	t.Run("a decode pod answering requests with 503 is blocked", func(t *testing.T) {
 		gateways := currentGatewayPods(t, ctx, k8sClient)
-		blocked := gatewayCounters(t, ctx, k8sClient, gateways, metrics.GatewayPodBlacklistExclusionsTotal, "reason", "request_failures")
+		blocked := gatewayCounters(t, ctx, k8sClient, gateways,
+			metrics.GatewayPodBlacklistExclusionsTotal, "reason", "request_failures")
 
-		setFault(t, ctx, k8sClient, pods.decodeA, framework.MockFault{RequestStatus: framework.Status(http.StatusServiceUnavailable)})
+		setFault(t, ctx, k8sClient, pods.decodeA, framework.MockFault{
+			RequestStatus: framework.Status(http.StatusServiceUnavailable),
+		})
 		// Each replica blocks the pod on its own traffic, so keep sending until all of them have.
 		waitForCounterOnEveryReplica(t, ctx, k8sClient, gateways, metrics.GatewayPodBlacklistExclusionsTotal,
 			"reason", "request_failures", blocked, 1, func() {
@@ -156,11 +175,15 @@ func TestPDBlacklistVLLM(t *testing.T) {
 
 	t.Run("with no RoleSet complete the blacklist is ignored", func(t *testing.T) {
 		gateways := currentGatewayPods(t, ctx, k8sClient)
-		dead := gatewayCounters(t, ctx, k8sClient, gateways, metrics.GatewayPodBlacklistExclusionsTotal, "reason", "probe_dead")
-		fallbacks := gatewayCounters(t, ctx, k8sClient, gateways, metrics.GatewayPodBlacklistFallbackTotal, "reason", "roleset_incomplete")
+		dead := gatewayCounters(t, ctx, k8sClient, gateways,
+			metrics.GatewayPodBlacklistExclusionsTotal, "reason", "probe_dead")
+		fallbacks := gatewayCounters(t, ctx, k8sClient, gateways,
+			metrics.GatewayPodBlacklistFallbackTotal, "reason", "roleset_incomplete")
 
 		for _, pod := range []string{pods.prefillA, pods.prefillB} {
-			setFault(t, ctx, k8sClient, pod, framework.MockFault{HealthStatus: framework.Status(http.StatusServiceUnavailable)})
+			setFault(t, ctx, k8sClient, pod, framework.MockFault{
+				HealthStatus: framework.Status(http.StatusServiceUnavailable),
+			})
 		}
 		waitForCounterOnEveryReplica(t, ctx, k8sClient, gateways, metrics.GatewayPodBlacklistExclusionsTotal,
 			"reason", "probe_dead", dead, 2, nil)
@@ -169,7 +192,8 @@ func TestPDBlacklistVLLM(t *testing.T) {
 		for i := 0; i < blacklistCheckRequests; i++ {
 			sendBlacklistPDRequest(t, ctx, "no-complete-roleset", true)
 		}
-		after := gatewayCounters(t, ctx, k8sClient, gateways, metrics.GatewayPodBlacklistFallbackTotal, "reason", "roleset_incomplete")
+		after := gatewayCounters(t, ctx, k8sClient, gateways,
+			metrics.GatewayPodBlacklistFallbackTotal, "reason", "roleset_incomplete")
 		require.GreaterOrEqual(t, sumCounters(after)-sumCounters(fallbacks), float64(blacklistCheckRequests),
 			"every request was routed with the blacklist ignored as roleset_incomplete")
 	})
@@ -219,7 +243,9 @@ func setFault(t *testing.T, ctx context.Context, client kubernetes.Interface, po
 // sendBlacklistPDRequest sends one PD request and returns the prefill and decode pods it went
 // to. With mustSucceed it fails the test on an error; otherwise the error is only logged, for a
 // request sent to drive the request-failure source.
-func sendBlacklistPDRequest(t *testing.T, ctx context.Context, prefix string, mustSucceed bool) (prefill, decode string) {
+func sendBlacklistPDRequest(
+	t *testing.T, ctx context.Context, prefix string, mustSucceed bool,
+) (prefill, decode string) {
 	t.Helper()
 	requestID := newRequestID("blacklist-" + prefix)
 	result, err := sendPDRequest(ctx, e2eConfig, "pd", requestID, blacklistRequestBody(requestID))

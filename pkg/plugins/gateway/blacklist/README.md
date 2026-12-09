@@ -234,9 +234,9 @@ stateDiagram-v2
 | `podProbeSweepInterval` | 300 s | Background sweep period; `AIBRIX_POD_BLACKLIST_PROBE_INTERVAL` sets it |
 | `podProbeFailureIterations` | 3 | Consecutive failed (or dead) sweeps before the sweep acts |
 | `podProbeRecoveryIterations` | 2 | Consecutive healthy sweeps that lift a block that is still running |
-| `podProbeDeadBlacklistDuration` | 1 h | How long the sweep blacklists a pod it found dead |
+| `podProbeDeadBlacklistDuration` | 1 h | How long the sweep blacklists a pod it found dead; `AIBRIX_POD_BLACKLIST_PROBE_DEAD_DURATION` sets it |
 | `podRequestRecoverySuccesses` | 10 | Responses in a row that are not failures that end a pod's probation after a request-failure block |
-| `requestFailureStreakGap` | 1 min | Longest pause between two failures that still count as in a row; a longer one starts the count over |
+| `requestFailureStreakGap` | 1 min | Longest pause between two failures that still count as in a row; a longer one starts the count over; `AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_STREAK_GAP` sets it |
 | `requestTripDecay` | 20 min | How long after a request block ends its trip count is kept; past it the pod is off probation and the backoff starts over |
 | `podProbeConcurrency` | 16 | Probes in flight during one sweep |
 | `flakyReAddOpenDuration` | 3 s | Hold after a flaky re-add |

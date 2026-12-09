@@ -643,6 +643,31 @@ func TestRecordResponse_APauseBetweenFailuresStartsTheCountOver(t *testing.T) {
 	assert.True(t, b.RecordResponse(pod, 503), "five in a row, none further than the gap from the one before")
 }
 
+// AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_STREAK_GAP sets how long a pause may be before it ends a
+// streak, in place of the minute.
+func TestRecordResponse_StreakGapFollowsTheConfiguredValue(t *testing.T) {
+	configured := requestFailureStreakGap
+	requestFailureStreakGap = 10 * time.Second
+	t.Cleanup(func() { requestFailureStreakGap = configured })
+
+	var b PodBlacklist
+	b.SetRequestFailureThreshold(5)
+	pod := blacklistTestPod("1")
+
+	require.Zero(t, failTimes(&b, pod, 503, 4))
+	state := failureStateFor(t, &b, pod)
+	state.mu.Lock()
+	// Past the configured 10 s, but well inside the default minute: only the setting ends it.
+	state.lastRequestFailure = time.Now().Add(-15 * time.Second)
+	state.mu.Unlock()
+
+	assert.False(t, b.RecordResponse(pod, 503), "the fifth failure, but the fourth was past the gap")
+	state.mu.RLock()
+	assert.Equal(t, 1, state.requestFailures, "it is the first of a new streak")
+	state.mu.RUnlock()
+	assert.True(t, b.Allow(pod))
+}
+
 // The load-outlier sweep calls SetLoadExcluded(pod, false) on every healthy pod it evaluates, and
 // that refreshes the entry's lastUpdated. A streak or a probation left over from long ago must not
 // ride on it: the request state goes by its own timestamps.

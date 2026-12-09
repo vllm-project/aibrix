@@ -74,6 +74,21 @@ const (
 	// a longer interval could never blacklist a pod.
 	maxPodProbeSweepInterval = podBlacklistEntryTTL / 2
 
+	// EnvPodBlacklistProbeDeadDuration is how long the probe sweep blacklists a pod it found
+	// dead (see podProbeDeadBlacklistDuration), as a Go duration ("1h", "90s"). It must be
+	// positive; any other value falls back to the default. A value shorter than
+	// podProbeFailureIterations sweeps lets the block lapse before the next dead verdict
+	// renews it.
+	EnvPodBlacklistProbeDeadDuration     = "AIBRIX_POD_BLACKLIST_PROBE_DEAD_DURATION"
+	defaultPodProbeDeadBlacklistDuration = time.Hour
+
+	// EnvPodBlacklistRequestFailureStreakGap is the longest pause between two upstream failures
+	// that still count as in a row (see requestFailureStreakGap), as a Go duration ("1m", "10s").
+	// It must be positive; any other value falls back to the default. Only consulted when
+	// EnvPodBlacklistRequestFailureThreshold is above 0.
+	EnvPodBlacklistRequestFailureStreakGap = "AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_STREAK_GAP"
+	defaultRequestFailureStreakGap         = 1 * time.Minute
+
 	podBlacklistBaseDuration = 1 * time.Minute
 	podBlacklistMaxDuration  = 10 * time.Minute
 	// An entry is pruned once it has been untouched this long, counted from the
@@ -102,24 +117,12 @@ const (
 	// pod that has been answering correctly. More than one, so a pod that flaps
 	// does not leave on a single lucky probe.
 	podProbeRecoveryIterations = 2
-	// podProbeDeadBlacklistDuration is how long the sweep blacklists a pod it
-	// found dead: GET /health failing, or GET /v1/models answering 2xx with a
-	// body that is not a JSON model list (see ProbeDead). It is deliberately
-	// far longer than the degraded-pod backoff, so a stale registration is not
-	// handed real traffic every few minutes. Every further
-	// podProbeFailureIterations dead sweeps renew the hour, so a pod that stays
-	// dead stays out.
-	podProbeDeadBlacklistDuration = time.Hour
 	// podRequestRecoverySuccesses is how many responses that are not failures, in a row, end a
 	// pod's probation after a request-failure block: until then one more failure blocks it again
 	// at once, with the next backoff, instead of needing the full threshold. Only responses
 	// count, never a healthy probe sweep: a pod that passes /health and fails inference is the
 	// case the request source exists for.
 	podRequestRecoverySuccesses = 10
-	// requestFailureStreakGap is the longest pause between two failures that still count as in
-	// a row. A failure that arrives later than this after the previous one starts a new count,
-	// so failures minutes apart on a pod with little traffic never add up to a block.
-	requestFailureStreakGap = 1 * time.Minute
 	// requestTripDecay is how long after a request block ends its trip count is kept. Past it the
 	// pod is off probation and the backoff starts over, whether or not enough responses have come
 	// to end the probation: at low traffic podRequestRecoverySuccesses can take a long time, and a
@@ -154,6 +157,20 @@ var requestFailureThreshold = utils.LoadEnvNonNegativeInt(EnvPodBlacklistRequest
 // podProbeSweepInterval is how often the background sweep probes every routable pod (see
 // StartProbeSweep), loaded once from AIBRIX_POD_BLACKLIST_PROBE_INTERVAL (default 300s).
 var podProbeSweepInterval = loadProbeSweepInterval()
+
+// podProbeDeadBlacklistDuration is how long the sweep blacklists a pod it found dead: GET
+// /health failing, or GET /v1/models answering 2xx with a body that is not a JSON model list
+// (see ProbeDead). Loaded once from AIBRIX_POD_BLACKLIST_PROBE_DEAD_DURATION (default one hour).
+// The default is deliberately far longer than the degraded-pod backoff, so a stale registration
+// is not handed real traffic every few minutes. Every further podProbeFailureIterations dead
+// sweeps renew the block, so a pod that stays dead stays out.
+var podProbeDeadBlacklistDuration = utils.LoadEnvDuration(EnvPodBlacklistProbeDeadDuration, defaultPodProbeDeadBlacklistDuration)
+
+// requestFailureStreakGap is the longest pause between two failures that still count as in a
+// row. A failure that arrives later than this after the previous one starts a new count, so
+// failures minutes apart on a pod with little traffic never add up to a block. Loaded once from
+// AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_STREAK_GAP (default one minute).
+var requestFailureStreakGap = utils.LoadEnvDuration(EnvPodBlacklistRequestFailureStreakGap, defaultRequestFailureStreakGap)
 
 // loadProbeSweepInterval reads AIBRIX_POD_BLACKLIST_PROBE_INTERVAL, falling back to the
 // default for a value that is not a positive duration or is above maxPodProbeSweepInterval.

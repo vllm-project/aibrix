@@ -50,9 +50,10 @@ const (
 func SetGatewayEnvForTest(t *testing.T, client kubernetes.Interface, env map[string]string) {
 	t.Helper()
 	namespace := LoadConfig().GatewayNamespace
-	original, err := updateGatewayEnv(context.Background(), client, namespace, func(current []corev1.EnvVar) []corev1.EnvVar {
-		return MergeEnv(current, env)
-	})
+	original, err := updateGatewayEnv(context.Background(), client, namespace,
+		func(current []corev1.EnvVar) []corev1.EnvVar {
+			return MergeEnv(current, env)
+		})
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		_, err := updateGatewayEnv(context.Background(), client, namespace, func([]corev1.EnvVar) []corev1.EnvVar {

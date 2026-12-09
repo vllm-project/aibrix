@@ -78,6 +78,22 @@ func TestRecordProbeResult_DeadPodIsBlacklistedForAnHour(t *testing.T) {
 	assert.Equal(t, 0, state.probeDeadSweeps)
 }
 
+// AIBRIX_POD_BLACKLIST_PROBE_DEAD_DURATION sets how long a dead pod is blacklisted, in place of
+// the hour.
+func TestRecordProbeResult_DeadBlockFollowsTheConfiguredDuration(t *testing.T) {
+	configured := podProbeDeadBlacklistDuration
+	podProbeDeadBlacklistDuration = 30 * time.Second
+	t.Cleanup(func() { podProbeDeadBlacklistDuration = configured })
+
+	var b PodBlacklist
+	pod := blacklistTestPod("1")
+	failDead(&b, pod, podProbeFailureIterations)
+
+	assert.True(t, b.IsBlacklisted(pod))
+	assert.InDelta(t, 30, blacklistedFor(t, &b, pod).Seconds(), 5)
+	assert.Contains(t, b.BlacklistReason(pod), "blacklisted for 30s")
+}
+
 func TestRecordProbeResult_DegradedPodGetsTheOrdinaryBackoff(t *testing.T) {
 	var b PodBlacklist
 	pod := blacklistTestPod("1")
