@@ -19,31 +19,19 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Each image is built once and pushed to both Docker Hub and GHCR.
-  build-push:
+  # An x86 runner and an ARM runner each build all the images in
+  # hack/ci/docker-push-images.hcl natively, so nothing is emulated. The images
+  # are pushed by digest, without tags. The publish job combines the two
+  # architectures and adds the tags.
+  build:
     if: github.repository == 'vllm-project/aibrix'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     permissions:
       packages: write
       contents: read
     strategy:
       matrix:
-        component:
-          - name: controller-manager
-            file: build/container/Dockerfile
-          - name: gateway-plugins
-            file: build/container/Dockerfile.gateway
-          - name: metadata-service
-            file: build/container/Dockerfile.python
-            target: metadata-service
-          - name: runtime
-            file: build/container/Dockerfile.python
-            target: runtime
-          - name: kvcache-watcher
-            file: build/container/Dockerfile.kvcache
-          - name: vllm-mock
-            file: development/app/Dockerfile
-            context: development/app
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -61,18 +49,64 @@ jobs:
           password: ${{ secrets.AIBRIX_ORG_PACKAGE_UPDATE_GITHUB_TOKEN }}
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-      - name: Build and push ${{ matrix.component.name }}
-        uses: docker/build-push-action@v7
+      - name: Build and push images
+        run: docker buildx bake --file hack/ci/docker-push-images.hcl --metadata-file "${RUNNER_TEMP}/metadata.json"
+      # One directory per image, holding an empty file named after its digest.
+      - name: Save the image digests
+        run: |
+          jq -r 'to_entries[]
+              | select(.value | type == "object" and has("containerimage.digest"))
+              | "\(.key) \(.value["containerimage.digest"])"' "${RUNNER_TEMP}/metadata.json" |
+            while read -r image digest; do
+              mkdir -p "${RUNNER_TEMP}/digests/${image}"
+              touch "${RUNNER_TEMP}/digests/${image}/${digest#sha256:}"
+            done
+      - name: Upload the image digests
+        uses: actions/upload-artifact@v7
         with:
-          platforms: linux/amd64,linux/arm64
-          context: ${{ matrix.component.context || '.' }}
-          file: ${{ matrix.component.file }}
-          target: ${{ matrix.component.target || '' }}
-          push: true
-          tags: |
-            aibrix/${{ matrix.component.name }}:${{ github.sha }}
-            aibrix/${{ matrix.component.name }}:nightly
-            ghcr.io/aibrix/${{ matrix.component.name }}:${{ github.sha }}
-            ghcr.io/aibrix/${{ matrix.component.name }}:nightly
+          name: digests-${{ runner.arch }}
+          path: ${{ runner.temp }}/digests
+          if-no-files-found: error
+          retention-days: 1
+
+  # Runs only after every image has built for both architectures.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      contents: read
+    steps:
+      - name: Download the image digests
+        uses: actions/download-artifact@v8
+        with:
+          pattern: digests-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+      - name: Login to DockerHub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
+      - name: Login to Github Container registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.AIBRIX_ORG_PACKAGE_UPDATE_GITHUB_TOKEN }}
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      # There is one directory per component, holding a digest per architecture.
+      - name: Tag the multi-arch images
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          for component in *; do
+            files=("${component}"/*)
+            digests=("${files[@]##*/}")
+            for image in "aibrix/${component}" "ghcr.io/aibrix/${component}"; do
+              docker buildx imagetools create \
+                --tag "${image}:${GITHUB_SHA}" \
+                --tag "${image}:nightly" \
+                "${digests[@]/#/${image}@sha256:}"
+            done
+          done
