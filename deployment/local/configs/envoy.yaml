@@ -34,6 +34,16 @@ static_resources:
                 stream_idle_timeout: 300s
                 request_timeout: 600s
 
+                # original_destination_cluster connects to whatever address target-pod
+                # holds, so only the gateway plugin may set it. Drop any client-sent
+                # value before routing; the plugin adds its own afterwards.
+                early_header_mutation_extensions:
+                  - name: envoy.http.early_header_mutation.header_mutation
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.http.early_header_mutation.header_mutation.v3.HeaderMutation
+                      mutations:
+                        - remove: target-pod
+
                 access_log:
                   - name: envoy.access_loggers.stdout
                     typed_config:
