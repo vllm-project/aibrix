@@ -86,6 +86,12 @@ jobs:
           df -h /
           before=$(avail_gb)
 
+          # The cleanup takes a while, so skip it when there is already room.
+          if ((before > 75)); then
+            echo "Skipping cleanup: ${before} GB available, more than 75 GB."
+            exit 0
+          fi
+
           sudo rm -rf \
             /opt/google/chrome \
             /opt/microsoft/msedge \
