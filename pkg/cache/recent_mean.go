@@ -304,6 +304,7 @@ func (c *Store) calculatePrefixCacheHitRatio1mAt(pod *Pod, modelName string, hit
 	if now.Sub(base.Timestamp).Seconds() < window1mMinElapsed {
 		return 0, false
 	}
+	// Defensive guard against any non-monotonic history already present before this sample.
 	if counterWentBackwards(history, base, hits, queries) {
 		return 0, false
 	}

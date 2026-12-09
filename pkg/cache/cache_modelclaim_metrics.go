@@ -251,7 +251,9 @@ func (c *Store) scrapeModelClaimMetrics(queuedPod *Pod, target *modelClaimMetric
 		if !shouldSkipMetric(pod.Pod, name) {
 			c.updateThroughputToksPerS(pod, model, name, value)
 			c.updateRecentMean(pod, model, name, value)
-			target.emitMetric(name, value, value.GetLabelValues())
+			if !shouldSkipPrometheusExport(name) {
+				target.emitMetric(name, value, value.GetLabelValues())
+			}
 		}
 		target.records.Store(key, MetricRecord{Value: value, Timestamp: fetchedAt})
 	}

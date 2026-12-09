@@ -92,6 +92,11 @@ func TestWorkerStoresRecentMeanOfLatencyHistograms(t *testing.T) {
 		require.InDelta(t, 2.0, stored.Value.GetSimpleValue(), 1e-9,
 			"%s: recent mean, not the lifetime mean %.4f", name, lifetimeSum/lifetimeCount)
 	}
+	// RequestTimePerOutputTokenSeconds is cached (with its 1m mean) without being
+	// re-exported to gateway /metrics, whereas InterTokenLatencySeconds is exported.
+	require.NotNil(t, findMetricsTestSample(t, pod.Pod, model, metrics.InterTokenLatencySeconds))
+	require.Nil(t, findMetricsTestSample(t, pod.Pod, model, metrics.RequestTimePerOutputTokenSeconds))
+	require.Nil(t, findMetricsTestSample(t, pod.Pod, model, metrics.RequestTimePerOutputTokenSeconds+"_p50"))
 }
 
 func TestWorkerStoresPrefixCacheHitRatio1m(t *testing.T) {

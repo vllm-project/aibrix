@@ -580,7 +580,12 @@ func TestModelClaimMetricsPrefixCacheRatioAndSGLangDedup(t *testing.T) {
 					"vllm:inter_token_latency_seconds_bucket{model_name=%[1]q,le=\"1.0\"} 110\n"+
 					"vllm:inter_token_latency_seconds_bucket{model_name=%[1]q,le=\"+Inf\"} 110\n"+
 					"vllm:inter_token_latency_seconds_sum{model_name=%[1]q} 120\n"+
-					"vllm:inter_token_latency_seconds_count{model_name=%[1]q} 110\n",
+					"vllm:inter_token_latency_seconds_count{model_name=%[1]q} 110\n"+
+					"# TYPE vllm:request_time_per_output_token_seconds histogram\n"+
+					"vllm:request_time_per_output_token_seconds_bucket{model_name=%[1]q,le=\"1.0\"} 110\n"+
+					"vllm:request_time_per_output_token_seconds_bucket{model_name=%[1]q,le=\"+Inf\"} 110\n"+
+					"vllm:request_time_per_output_token_seconds_sum{model_name=%[1]q} 120\n"+
+					"vllm:request_time_per_output_token_seconds_count{model_name=%[1]q} 110\n",
 				model)
 		})
 
@@ -595,6 +600,7 @@ func TestModelClaimMetricsPrefixCacheRatioAndSGLangDedup(t *testing.T) {
 		purgeRateHistory(t, meta)
 		seedPrefixCacheRatio1mAt(meta, model, 1000, 1500, time.Now().Add(-time.Minute))
 		seedMean1m(meta, model, metrics.InterTokenLatencySeconds, 100, 100, time.Minute)
+		seedMean1m(meta, model, metrics.RequestTimePerOutputTokenSeconds, 100, 100, time.Minute)
 
 		store.updatePodMetrics()
 		close(store.podMetricsJobs)
@@ -607,6 +613,12 @@ func TestModelClaimMetricsPrefixCacheRatioAndSGLangDedup(t *testing.T) {
 		itlMean, err := store.GetMetricValueByPodModel(pod.Name, pod.Namespace, model, RecentMeanMetricName(metrics.InterTokenLatencySeconds))
 		require.NoError(t, err)
 		require.InDelta(t, 2.0, itlMean.GetSimpleValue(), 1e-9)
+
+		reqTPOTMean, err := store.GetMetricValueByPodModel(pod.Name, pod.Namespace, model, RecentMeanMetricName(metrics.RequestTimePerOutputTokenSeconds))
+		require.NoError(t, err)
+		require.InDelta(t, 2.0, reqTPOTMean.GetSimpleValue(), 1e-9)
+		require.NotNil(t, findMetricsTestSample(t, pod, model, metrics.InterTokenLatencySeconds))
+		require.Nil(t, findMetricsTestSample(t, pod, model, metrics.RequestTimePerOutputTokenSeconds))
 
 		// Retire binding and confirm both cache records and rate history are purged.
 		retired := pod.DeepCopy()
