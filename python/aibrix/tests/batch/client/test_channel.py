@@ -45,11 +45,37 @@ def test_http_channel_honours_an_explicit_uncapped_pool():
     assert _limits(channel._ensure_client()).max_connections is None
 
 
+def test_uncapped_pool_does_not_keep_the_small_keepalive_pool():
+    """A 20-connection keep-alive pool under an uncapped pool churns connections."""
+    channel = HttpChannel("http://127.0.0.1:1", timeout=1.0, max_connections=None)
+
+    assert _limits(channel._ensure_client()).max_keepalive_connections is None
+
+
+def test_capped_pool_keeps_its_keepalive_default():
+    channel = HttpChannel("http://127.0.0.1:1", timeout=1.0)
+
+    assert _limits(channel._ensure_client()).max_keepalive_connections == 20
+
+
+def test_explicit_keepalive_limit_is_honoured():
+    channel = HttpChannel(
+        "http://127.0.0.1:1",
+        timeout=1.0,
+        max_connections=None,
+        max_keepalive_connections=64,
+    )
+
+    assert _limits(channel._ensure_client()).max_keepalive_connections == 64
+
+
 async def test_static_endpoint_source_is_not_capped():
     source = StaticEndpointSource("http://engine:8000")
 
     channels = await source.channels()
-    assert _limits(channels[0]._ensure_client()).max_connections is None
+    limits = _limits(channels[0]._ensure_client())
+    assert limits.max_connections is None
+    assert limits.max_keepalive_connections is None
 
 
 async def test_gateway_endpoint_source_is_not_capped():

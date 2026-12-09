@@ -110,6 +110,7 @@ class HttpChannel:
         timeout: float = 30.0,
         client: Optional[HTTPClient] = None,
         max_connections: Optional[int] = _DEFAULT_MAX_CONNECTIONS,
+        max_keepalive_connections: Optional[int] = None,
     ) -> None:
         self._base_url = base_url
         self._timeout = timeout
@@ -117,6 +118,7 @@ class HttpChannel:
         self._client = client
         self._owns_client = client is None
         self._max_connections = max_connections
+        self._max_keepalive_connections = max_keepalive_connections
 
     @property
     def id(self) -> str:
@@ -187,6 +189,7 @@ class HttpChannel:
             self._client = create_batch_runtime_http_client(
                 f"http-channel-{self._base_url}",
                 max_connections=self._max_connections,
+                max_keepalive_connections=self._max_keepalive_connections,
             )
         return self._client
 
@@ -200,9 +203,15 @@ def create_batch_runtime_http_client(
     client_id: str,
     *,
     max_connections: Optional[int] = _DEFAULT_MAX_CONNECTIONS,
-    max_keepalive_connections: int = _MAX_KEEPALIVE_CONNECTIONS,
+    max_keepalive_connections: Optional[int] = None,
     limit_per_host: int = 100,
 ) -> HTTPClient:
+    # An uncapped pool with a small keep-alive pool churns connections: past 20
+    # idle keep-alives every released connection is closed and reopened, which
+    # is the cost an uncapped source was trying to avoid. Keep the old 20 only
+    # while the connection pool itself is capped.
+    if max_keepalive_connections is None and max_connections is not None:
+        max_keepalive_connections = _MAX_KEEPALIVE_CONNECTIONS
     return HTTPClient(
         client_id=client_id,
         purpose="batch_runtime_http",
