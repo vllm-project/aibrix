@@ -34,6 +34,9 @@ AIBRIX_E2E_KEEP_RESOURCES_ON_FAILURE=${AIBRIX_E2E_KEEP_RESOURCES_ON_FAILURE:-fal
 # The go test output of the e2e suite, set once the suite runs, so a failed test can be named again at
 # the end of the log (see report_failed_tests).
 E2E_TEST_LOG=
+# Bash's SECONDS when the e2e test binaries started building, and how long that build took.
+E2E_START_SECONDS=0
+E2E_BUILD_SECONDS=0
 
 # setup kind cluster
 if [ -n "$KIND_E2E" ]; then
@@ -140,9 +143,30 @@ report_failed_tests() {
   fi
 }
 
+format_duration() {
+  printf '%dm%02ds' $(($1 / 60)) $(($1 % 60))
+}
+
+# Summarize where the time went, since go test prints each duration next to its test, spread over
+# thousands of lines. The body is a subshell so that turning off tracing does not leak to the caller.
+report_test_timings() (
+  set +x
+  export LC_ALL=C
+  if [ -z "$E2E_TEST_LOG" ] || [ ! -s "$E2E_TEST_LOG" ]; then
+    return 0
+  fi
+  echo "E2E timing: $(format_duration $((SECONDS - E2E_START_SECONDS))) total," \
+    "including $(format_duration "$E2E_BUILD_SECONDS") to build the test binaries"
+  echo "Time per package:"
+  awk '($1 == "ok" || $1 == "FAIL") && $3 ~ /^[0-9.]+s$/ { print "  " $3 "\t" $2 }' "$E2E_TEST_LOG" | sort -rn
+  echo "Slowest 20 tests:"
+  awk '/^--- (PASS|FAIL):/ { gsub(/[()]/, "", $4); print "  " $4 "\t" $3 }' "$E2E_TEST_LOG" | sort -rn | awk 'NR <= 20'
+)
+
 # Comprehensive cleanup function that handles both k8s resources and port forwards
 function cleanup {
   exit_code=$?
+  report_test_timings || true
   if [ "$exit_code" -ne 0 ]; then
     report_failed_tests
   fi
@@ -215,7 +239,9 @@ esac
 # -p also limits concurrent compile actions, so building under -p 1 is serial. Build every
 # test binary in parallel first; -run='^$' matches no tests.
 echo "Building $AIBRIX_E2E_SUITE e2e test binaries..."
+E2E_START_SECONDS=$SECONDS
 go test -count=1 -run='^$' "${E2E_PACKAGES[@]}"
+E2E_BUILD_SECONDS=$((SECONDS - E2E_START_SECONDS))
 
 echo "Running $AIBRIX_E2E_SUITE e2e suite..."
 E2E_TEST_LOG=$(mktemp "${TMPDIR:-/tmp}/aibrix-e2e-go-test.XXXXXX")
