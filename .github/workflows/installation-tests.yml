@@ -81,6 +81,11 @@ jobs:
         run: |-
           # https://github.com/actions/runner-images/issues/2840#issuecomment-2272410832
           # Remove software and language runtimes we're not using
+          avail_gb() { df -BG --output=avail / | tail -n 1 | tr -dc '0-9'; }
+          echo "=== Before cleanup ==="
+          df -h /
+          before=$(avail_gb)
+
           sudo rm -rf \
             /opt/google/chrome \
             /opt/microsoft/msedge \
@@ -94,7 +99,11 @@ jobs:
             /usr/local/share/powershell \
             /usr/share/dotnet \
             /usr/share/swift
+
+          echo "=== After cleanup ==="
           df -h /
+          after=$(avail_gb)
+          echo "Available: ${before} GB before, ${after} GB after ($((after - before)) GB freed)"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4

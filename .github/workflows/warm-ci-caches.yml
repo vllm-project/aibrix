@@ -5,25 +5,28 @@ name: Warm CI Caches
 # installation workflows only restore them.
 on:
   workflow_dispatch:  # Allows manual trigger
+  # Once a day, to pick up code merged since the last run and to restore any
+  # cache that GitHub has evicted. Ordinary merges don't trigger this.
+  schedule:
+    - cron: '0 9 * * *'
+  # Also right after dependencies or build files change. Otherwise every pull
+  # request would download the new dependencies itself until the next day.
   push:
     branches: [ "main" ]
     paths:
       - '.github/workflows/warm-ci-caches.yml'
-      - 'api/**'
       - 'build/container/**'
-      - 'cmd/**'
-      - 'development/app/**'
+      - 'development/app/Dockerfile'
+      - 'development/app/requirements.txt'
       - 'hack/ci/docker-bake.hcl'
-      - 'pkg/**'
-      - 'python/**'
-      - 'test/**'
+      - 'python/aibrix/poetry.lock'
+      - 'python/aibrix/pyproject.toml'
       - 'go.mod'
       - 'go.sum'
       - '!**/*.md'
       - '!**/*.rst'
 
-# One run at a time. A newer merge replaces a run that is still waiting, so a
-# burst of merges doesn't queue a build for each one.
+# One run at a time.
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
