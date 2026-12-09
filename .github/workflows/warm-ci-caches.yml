@@ -1,7 +1,7 @@
 name: Warm CI Caches
 
 # A pull request can only read caches saved by its own runs or by its base
-# branch. This saves the Go and image build caches from main, and the
+# branch. This saves the Go, lint, and image build caches from main, and the
 # installation, lint, and integration workflows only restore them.
 on:
   workflow_dispatch:  # Allows manual trigger
@@ -35,6 +35,36 @@ permissions:
   contents: read
 
 jobs:
+  warm-lint-cache:
+    name: Warm Lint Cache
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v6
+
+      - name: Set up Go
+        id: setup-go-lint
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.26'
+          cache: false
+
+      # lint-and-tests.yml restores this cache. Keep its paths and key the same
+      # as these.
+      - name: Cache lint results and build output
+        id: lint-cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cache/golangci-lint
+            ~/.cache/go-build-lint
+          key: lint-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go-lint.outputs.go-version }}-${{ hashFiles('go.sum', '.golangci.yml', 'Makefile') }}
+
+      - name: Lint
+        if: steps.lint-cache.outputs.cache-hit != 'true'
+        run: GOCACHE="$HOME/.cache/go-build-lint" make lint
+
   warm-caches:
     name: Warm CI Caches
     runs-on: ubuntu-latest

@@ -82,12 +82,26 @@ jobs:
 
       # golangci-lint needs a newer Go than the rest of the build.
       - name: Set up Go for lint
+        id: setup-go-lint
         uses: actions/setup-go@v6
         with:
           go-version: '1.26'
           cache: false
+
+      # Saved from main by warm-ci-caches.yml. Without it, golangci-lint
+      # compiles and analyzes the whole repo from scratch. It has its own
+      # GOCACHE so it doesn't mix with the build output of the tests' Go.
+      - name: Restore lint cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.cache/golangci-lint
+            ~/.cache/go-build-lint
+          key: lint-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go-lint.outputs.go-version }}-${{ hashFiles('go.sum', '.golangci.yml', 'Makefile') }}
+          restore-keys: |
+            lint-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go-lint.outputs.go-version }}-
       - name: Lint
-        run: make lint-all
+        run: GOCACHE="$HOME/.cache/go-build-lint" make lint-all
 
       # The steps below run even if an earlier one failed, so one run still
       # reports every lint, codegen and test failure.
