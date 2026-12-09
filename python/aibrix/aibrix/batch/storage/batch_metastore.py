@@ -38,6 +38,13 @@ p_metastore: Optional[BaseStorage] = None
 NUM_REQUESTS_PER_READ = 1024
 STATUS_REQUEST_LOCKING = "processing"
 METASTORE_LIST_PAGE_SIZE = 1000
+# Per-request metastore calls in flight at once during finalize. A job's request
+# count comes from the workload, so a fan-out of one task per request is a fan-out
+# of however many requests the job has: tens of thousands of tasks on the loop and
+# as many calls queued on the thread pool, which stalls whatever else that process
+# is dispatching. The page size used to cap it by accident; this caps it on purpose,
+# and below the page size, so paging no longer decides the fan-out.
+METASTORE_FANOUT_CONCURRENCY = 64
 JOB_KEY_PREFIX = "batchjob"
 JOB_STATUS_COPIES_PREFIX = "batchstatus_copies:%s"
 OLDEST_UNFINISHED_JOB_CREATED_AT_KEY = "batchjob_meta:oldest_unfinished_created_at"

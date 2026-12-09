@@ -42,6 +42,7 @@ from aibrix.batch.job_entity import (
 from aibrix.batch.storage import adapter as adapter_module
 from aibrix.batch.storage import batch_metastore
 from aibrix.batch.storage.adapter import BatchStorageAdapter
+from aibrix.batch.storage.batch_metastore import METASTORE_FANOUT_CONCURRENCY
 from aibrix.metadata.core import JsonProfiler
 from aibrix.metadata.core.metrics import metrics_names
 from aibrix.storage import create_storage
@@ -1524,3 +1525,55 @@ async def test_sum_usage_returns_zero_when_output_missing(mock_storage):
     assert usage.input_tokens == 0
     assert usage.output_tokens == 0
     assert usage.total_tokens == 0
+
+
+@pytest.mark.asyncio
+async def test_finalize_job_output_data_bounds_per_request_fanout(mock_storage):
+    """Finalize's per-request metastore calls stay inside a fixed window.
+
+    The number of requests comes from the workload, so without a bound the
+    fan-out is one task per request -- the whole job at once on the loop and on
+    the thread pool.
+    """
+    adapter = BatchStorageAdapter(mock_storage)
+    request_count = METASTORE_FANOUT_CONCURRENCY * 3 + 7
+    batch_job = create_test_batch_job(job_id="job-fanout", total=request_count)
+    expected_keys = [
+        f"batch:{batch_job.job_id}:done/{index}" for index in range(request_count)
+    ]
+
+    class _Window:
+        def __init__(self) -> None:
+            self.in_flight = 0
+            self.peak = 0
+            self.calls = 0
+
+        async def __call__(self, key: str):
+            self.calls += 1
+            self.in_flight += 1
+            self.peak = max(self.peak, self.in_flight)
+            try:
+                await asyncio.sleep(0)
+                return (f"output:etag{key.rsplit('/', 1)[1]}", True)
+            finally:
+                self.in_flight -= 1
+
+    reads = _Window()
+    deletes = _Window()
+
+    with patch(
+        "aibrix.batch.storage.adapter.list_metastore_keys", new_callable=AsyncMock
+    ) as mock_list_keys:
+        with patch("aibrix.batch.storage.adapter.get_metadata", reads):
+            with patch("aibrix.batch.storage.adapter.delete_metadata", deletes):
+                mock_list_keys.return_value = (expected_keys, None)
+                mock_storage.complete_multipart_upload.return_value = None
+
+                await adapter.finalize_job_output_data(batch_job)
+
+    # Every request is still read and every marker still deleted.
+    assert reads.calls == request_count
+    assert deletes.calls == request_count
+    assert batch_job.status.request_counts.completed == request_count
+    assert reads.peak == METASTORE_FANOUT_CONCURRENCY
+    assert deletes.peak == METASTORE_FANOUT_CONCURRENCY
