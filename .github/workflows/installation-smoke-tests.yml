@@ -48,9 +48,22 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Set up Go
+        id: setup-go
         uses: actions/setup-go@v6
         with:
           go-version: '1.22'
+          cache: false
+
+      # Saved from main by warm-ci-caches.yml.
+      - name: Restore Go cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-e2e-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-e2e-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-
 
       - name: Install kubectl
         uses: azure/setup-kubectl@v4
@@ -98,7 +111,8 @@ jobs:
         uses: docker/setup-buildx-action@v4
 
       # The images are built one after another on this runner and loaded
-      # straight into Docker. They share build caches with Installation Tests.
+      # straight into Docker. The build cache is read-only here;
+      # warm-ci-caches.yml writes it.
       - name: Build controller-manager
         uses: docker/build-push-action@v7
         with:
@@ -106,7 +120,6 @@ jobs:
           file: build/container/Dockerfile
           tags: aibrix/controller-manager:${{ github.sha }}
           cache-from: type=gha,scope=controller-manager
-          cache-to: type=gha,mode=max,scope=controller-manager
           load: true
 
       - name: Build gateway-plugins
@@ -116,7 +129,6 @@ jobs:
           file: build/container/Dockerfile.gateway
           tags: aibrix/gateway-plugins:${{ github.sha }}
           cache-from: type=gha,scope=gateway-plugins
-          cache-to: type=gha,mode=max,scope=gateway-plugins
           load: true
 
       - name: Build runtime
@@ -127,7 +139,6 @@ jobs:
           target: runtime
           tags: aibrix/runtime:${{ github.sha }}
           cache-from: type=gha,scope=runtime
-          cache-to: type=gha,mode=max,scope=runtime
           load: true
 
       - name: Build metadata-service
@@ -138,7 +149,6 @@ jobs:
           target: metadata-service
           tags: aibrix/metadata-service:${{ github.sha }}
           cache-from: type=gha,scope=metadata-service
-          cache-to: type=gha,mode=max,scope=metadata-service
           load: true
 
       - name: Build vllm-mock
@@ -148,7 +158,6 @@ jobs:
           file: development/app/Dockerfile
           tags: aibrix/vllm-mock:${{ github.sha }}
           cache-from: type=gha,scope=vllm-mock
-          cache-to: type=gha,mode=max,scope=vllm-mock
           load: true
 
       - name: Create isolated Kind cluster

@@ -1,0 +1,77 @@
+name: Warm CI Caches
+
+# A pull request can only read caches saved by its own runs or by its base
+# branch. This saves the Go and image build caches from main, and the
+# installation workflows only restore them.
+on:
+  workflow_dispatch:  # Allows manual trigger
+  push:
+    branches: [ "main" ]
+    paths:
+      - '.github/workflows/warm-ci-caches.yml'
+      - 'api/**'
+      - 'build/container/**'
+      - 'cmd/**'
+      - 'development/app/**'
+      - 'hack/ci/docker-bake.hcl'
+      - 'pkg/**'
+      - 'python/**'
+      - 'test/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '!**/*.md'
+      - '!**/*.rst'
+
+# One run at a time. A newer merge replaces a run that is still waiting, so a
+# burst of merges doesn't queue a build for each one.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  warm-caches:
+    name: Warm CI Caches
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v6
+
+      - name: Set up Go
+        id: setup-go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.22'
+          cache: false
+
+      # The installation workflows restore this cache. Keep their paths and key
+      # the same as these.
+      - name: Cache Go modules and build output
+        id: go-cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-e2e-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+
+      # -exec=true builds every test binary without running any of them.
+      - name: Compile e2e tests
+        if: steps.go-cache.outputs.cache-hit != 'true'
+        run: |
+          go test -exec=true ./test/e2e/...
+          CGO_ENABLED=0 go build -o /dev/null ./test/e2e/controller/autoscaling/external-metrics-adapter
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build images and save the build cache
+        uses: docker/bake-action@v7
+        env:
+          CACHE_WRITE: "true"
+        with:
+          source: .
+          files: hack/ci/docker-bake.hcl
