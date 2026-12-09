@@ -18,11 +18,13 @@ LocalStorage specific tests.
 Tests functionality specific to the local filesystem storage implementation.
 """
 
+import asyncio
 import builtins
 import json
 import os
 import shutil
 import tempfile
+import threading
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -691,3 +693,77 @@ async def test_readline_iter_streams_instead_of_reading_the_whole_file(
         "readline_iter pulled %d of %d lines before yielding the first line"
         % (pulled["lines"], total)
     )
+
+
+@pytest.mark.asyncio
+async def test_cancelling_readline_iter_while_open_is_in_flight_closes_the_file(
+    tmp_path, monkeypatch
+):
+    """A cancel during the open must not leak the descriptor.
+
+    The open runs on a worker thread, so a cancellation can land after the
+    thread opened the file but before the iterator holds the handle. The handle
+    is published before the open returns, so cleanup still closes it.
+    """
+    storage = LocalStorage(base_path=str(tmp_path))
+    await storage.put_object("input.jsonl", b'{"custom_id":"r0"}\n{"custom_id":"r1"}\n')
+
+    real_open = builtins.open
+    started = threading.Event()
+    release = threading.Event()
+    handles = []
+
+    class _BlockingFile:
+        def __init__(self, f):
+            self._f = f
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return next(self._f)
+
+        def __getattr__(self, name):
+            return getattr(self._f, name)
+
+    def blocking_open(file, *args, **kwargs):
+        # Metadata reads happen first and must not be held up; only the input
+        # object open is blocked so the cancellation lands while it is in flight.
+        if not str(file).endswith("input.jsonl"):
+            return real_open(file, *args, **kwargs)
+        started.set()
+        assert release.wait(timeout=10)
+        handle = _BlockingFile(real_open(file, *args, **kwargs))
+        handles.append(handle)
+        return handle
+
+    monkeypatch.setattr(local_storage_module, "open", blocking_open, raising=False)
+
+    async def _first_line():
+        async for line in storage.readline_iter("input.jsonl"):
+            return line
+
+    task = asyncio.ensure_future(_first_line())
+    try:
+        for _ in range(1000):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert started.is_set(), "readline_iter never reached the open"
+
+        task.cancel()
+        release.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        for _ in range(1000):
+            if handles and handles[0]._f.closed:
+                break
+            await asyncio.sleep(0.01)
+        assert handles, "the open never completed"
+        assert handles[0]._f.closed, "the descriptor opened in flight was leaked"
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()

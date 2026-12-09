@@ -17,6 +17,7 @@ import hashlib
 import os
 import shutil
 import tempfile
+import threading
 from datetime import datetime, timezone
 from itertools import islice
 from pathlib import Path
@@ -599,21 +600,39 @@ class LocalStorage(BaseStorage2):
 
         loop = asyncio.get_event_loop()
 
+        # The handle is published here so it can be closed even when the open
+        # is still in flight: cancelling during the open leaves nobody holding
+        # the descriptor the worker thread is about to produce.
+        opened: dict = {"handle": None, "abandoned": False}
+        open_lock = threading.Lock()
+
         def _open_text():
             # Undecodable bytes are replaced rather than raised: a single bad
             # byte used to abort the whole read, and the binary fallback it
             # triggered produced the same replacement characters.
-            return open(full_path, "r", encoding="utf-8", errors="replace")
+            handle = open(full_path, "r", encoding="utf-8", errors="replace")
+            with open_lock:
+                if opened["abandoned"]:
+                    handle.close()
+                    return None
+                opened["handle"] = handle
+            return handle
 
         def _read_batch(f, size):
             return list(islice(f, size))
+
+        def _close(f) -> None:
+            f.close()
 
         # Read in bounded batches: the previous version materialized the whole
         # file with list() before yielding the first line, so a large batch
         # input was fully resident in memory and the first line could not be
         # produced until the last one had been read.
-        f = await loop.run_in_executor(None, _open_text)
+        f = None
         try:
+            f = await loop.run_in_executor(None, _open_text)
+            if f is None:
+                return
             line_no = -1
             while True:
                 batch = await loop.run_in_executor(
@@ -626,4 +645,12 @@ class LocalStorage(BaseStorage2):
                     if line_no >= start_index:
                         yield line
         finally:
-            f.close()
+            with open_lock:
+                handle = opened["handle"]
+                opened["handle"] = None
+                opened["abandoned"] = True
+            if handle is not None:
+                # Close on the worker thread rather than the event loop, and
+                # shield the wait so a cancellation raised while closing cannot
+                # replace the CancelledError the caller is already handling.
+                await asyncio.shield(loop.run_in_executor(None, _close, handle))
