@@ -1,4 +1,5 @@
 import csv
+import json
 import math
 import os
 import random
@@ -77,7 +78,7 @@ class LengthMixTest(unittest.TestCase):
 
 
 def write_trace(arrivals, path, input_tokens=400, output_tokens=120):
-    with open(path, "w", newline="") as f:
+    with open(path, "w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(["timestamp", "input_tokens", "output_tokens"])
         for t in arrivals:
@@ -114,8 +115,9 @@ class RoundTripTest(unittest.TestCase):
                     return peak
             return base
 
-        cls.dir = tempfile.mkdtemp()
-        path = os.path.join(cls.dir, "rt.csv")
+        cls.temp_dir = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.temp_dir.cleanup)
+        path = os.path.join(cls.temp_dir.name, "rt.csv")
         write_trace(poisson_arrivals(rate_fn, 7200.0, seed=11), path)
         cls.profile = tp.profile(path, name="rt", hours=None, bin_s=30.0)
         cls.expected = dict(base=base, peak=peak, hold=hold, count=count)
@@ -141,11 +143,28 @@ class RoundTripTest(unittest.TestCase):
         self.assertAlmostEqual(self.profile.arrival_cv, 1.0, delta=0.3)
 
 
+class JsonlTest(unittest.TestCase):
+    def test_blank_and_trailing_lines_do_not_raise(self):
+        """Published jsonl traces routinely end with a newline."""
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        path = os.path.join(temp_dir.name, "t.jsonl")
+        with open(path, "w", encoding="utf-8") as f:
+            for i in range(0, 600, 2):
+                f.write(json.dumps({"timestamp": float(i), "input_tokens": 400,
+                                    "output_tokens": 120}) + "\n")
+            f.write("\n   \n")
+        p = tp.profile(path, hours=None, bin_s=10.0)
+        self.assertEqual(p.n_requests, 300)
+
+
 class TruncationTest(unittest.TestCase):
     """A window is not a characterisation of the trace, and the profile must say so."""
 
     def setUp(self):
-        self.path = os.path.join(tempfile.mkdtemp(), "long.csv")
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.path = os.path.join(temp_dir.name, "long.csv")
         write_trace([float(i) for i in range(0, 7200, 2)], self.path)
 
     def test_a_window_shorter_than_the_trace_is_flagged(self):
@@ -165,7 +184,9 @@ class RateConditionalCvTest(unittest.TestCase):
         throughout, so the burstiness estimate must not pick up the rate change."""
         def rate_fn(t):
             return 2.0 if t < 1800 else 12.0
-        path = os.path.join(tempfile.mkdtemp(), "two.csv")
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        path = os.path.join(temp_dir.name, "two.csv")
         write_trace(poisson_arrivals(rate_fn, 3600.0, seed=5), path)
         p = tp.profile(path, hours=None, bin_s=30.0)
         self.assertAlmostEqual(p.arrival_cv, 1.0, delta=0.3)
@@ -253,7 +274,7 @@ class TrafficConfigTest(unittest.TestCase):
         example = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(tp.__file__))),
                                "workload_generator", "config", "examples", "traffic-config.json")
         import json
-        with open(example) as f:
+        with open(example, encoding="utf-8") as f:
             keys = set(json.load(f))
         self.assertEqual(set(tp.to_traffic_config(make_profile())["traffic_config"]), keys)
 

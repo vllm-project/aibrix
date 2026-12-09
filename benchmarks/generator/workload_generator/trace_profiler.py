@@ -87,7 +87,9 @@ def parse_timestamp(value: str) -> float:
 
 
 def _open(path: str):
-    return gzip.open(path, "rt", newline="") if path.endswith(".gz") else open(path, newline="")
+    if path.endswith(".gz"):
+        return gzip.open(path, "rt", encoding="utf-8", newline="")
+    return open(path, encoding="utf-8", newline="")
 
 
 def read_arrivals(path: str, hours: Optional[float] = None, skip_hours: float = 0.0
@@ -104,7 +106,10 @@ def read_arrivals(path: str, hours: Optional[float] = None, skip_hours: float = 
     truncated = False
     is_jsonl = path.endswith(".jsonl") or path.endswith(".jsonl.gz")
     with _open(path) as handle:
-        rows = (json.loads(line) for line in handle) if is_jsonl else csv.DictReader(handle)
+        # A trailing or blank line is common in published jsonl traces, and
+        # json.loads would raise on it.
+        rows = ((json.loads(line) for line in handle if line.strip()) if is_jsonl
+                else csv.DictReader(handle))
         cols = None
         milliseconds = False
         for row in rows:
@@ -491,12 +496,12 @@ def main(argv=None) -> int:
             print(f"    * {reason}")
         print("    a fitted config is still written, but it is smoother than the trace.")
     if args.emit:
-        with open(args.emit, "w") as f:
+        with open(args.emit, "w", encoding="utf-8") as f:
             json.dump(config["traffic_config"], f, indent=4)
         print(f"\nwrote {args.emit}")
         print(json.dumps(config["traffic_config"], indent=4))
     if args.json:
-        with open(args.json, "w") as f:
+        with open(args.json, "w", encoding="utf-8") as f:
             json.dump({**asdict(p), **config}, f, indent=1)
         print(f"wrote {args.json}")
     return 0
