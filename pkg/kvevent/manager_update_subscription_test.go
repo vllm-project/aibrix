@@ -507,6 +507,35 @@ func TestManagerSubscribesEachDPRank(t *testing.T) {
 	})
 }
 
+// Unsubscribing runs in the pod informer's handlers, so a pod with many ranks
+// must not take a stop per rank in a row: the rank clients stop together.
+func TestManagerUnsubscribesDPRanksConcurrently(t *testing.T) {
+	m, _ := newUpdateTestManager(t)
+	pod := updateTestPod()
+	pod.Labels[constants.KVEventsDPSizeLabel] = "16"
+	pod.Labels[constants.KVEventsReplayPortLabel] = "5600"
+	var pollTimeout time.Duration
+	m.startSubscriber = func(c *kvcache.ZMQClientConfig, h kvcache.EventHandler) (*kvcache.ZMQClient, error) {
+		c.ReplayTimeout = time.Millisecond
+		pollTimeout = c.PollTimeout
+		return startZMQSubscriber(c, h)
+	}
+	key := "default/relabeled"
+	require.NoError(t, m.subscribeToPod(m.ctx, key, podInfoFromPod(pod)))
+	require.Positive(t, pollTimeout)
+
+	start := time.Now()
+	m.unsubscribeFromPod(key)
+	elapsed := time.Since(start)
+	m.subscribers.Range(func(k string, _ *kvcache.ZMQClient) bool {
+		t.Errorf("subscriber %s left after unsubscribe", k)
+		return true
+	})
+	// One rank's stop waits up to a poll interval for its event loop; sixteen in
+	// a row would take at least eight of them.
+	assert.Less(t, elapsed, 8*pollTimeout, "the rank clients must stop concurrently")
+}
+
 // A rank that fails to start leaves no subscriber behind, so the next attempt
 // subscribes every rank again.
 func TestManagerDPRankSubscriptionIsAllOrNothing(t *testing.T) {

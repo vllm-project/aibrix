@@ -270,6 +270,8 @@ Engines report blocks they copy out of GPU memory with the storage tier, the ``m
 
 vLLM's offloading connector reports an offloaded block with its tokens only when ``self_describing_kv_events`` is set in ``kv_connector_extra_config``. Without it, an event carries one block hash per offloaded chunk, and the gateway can record the tier only for a block it already indexed from its GPU event. When a chunk spans several GPU blocks, that is the chunk's last block alone, so the pod's match stops at the chunk's first block once its GPU copies are evicted. Set ``self_describing_kv_events`` to ``true`` when the offloaded block size is larger than the GPU block size.
 
+Event Types
+-----------
 
 BlockStoredEvent
 ~~~~~~~~~~~~~~~~

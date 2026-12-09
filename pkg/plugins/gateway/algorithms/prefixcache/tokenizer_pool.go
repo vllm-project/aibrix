@@ -61,13 +61,19 @@ type TokenizerPoolConfig struct {
 
 // tokenizerEntry represents a cached tokenizer with metadata
 type tokenizerEntry struct {
-	tokenizer    tokenizer.Tokenizer
-	endpoint     string
-	engine       string // inference engine whose tokenize API the tokenizer speaks
-	podIP        string // set when the endpoint is a pod rather than a ModelServiceMap entry
-	lastUsed     time.Time
-	lastHealthy  time.Time
-	healthStatus bool
+	tokenizer tokenizer.Tokenizer
+	endpoint  string
+	engine    string // inference engine whose tokenize API the tokenizer speaks
+	podIP     string // set when the endpoint is a pod rather than a ModelServiceMap entry
+	// model and enginePerPods are set for a configured endpoint (FixedEndpoint
+	// or ModelServiceMap) whose engine was taken from the model's ready pods,
+	// as no ConfiguredEndpointEngine was set: the entry is good only while the
+	// pods still run that engine.
+	model         string
+	enginePerPods bool
+	lastUsed      time.Time
+	lastHealthy   time.Time
+	healthStatus  bool
 }
 
 // usable reports whether the entry can serve a request routed among pods. A
@@ -78,7 +84,14 @@ func (e *tokenizerEntry) usable(pods []*v1.Pod) bool {
 		return false
 	}
 	if e.podIP == "" {
-		return true
+		if !e.enginePerPods {
+			return true
+		}
+		// A configured endpoint created before the pods were labeled with
+		// their engine was given vLLM's API. Once they show another engine,
+		// the tokenizer is rebuilt for it. Pods that show no engine keep it.
+		engine, known := podsTokenizeEngine(e.model, pods)
+		return !known || engine == e.engine
 	}
 	for _, pod := range pods {
 		if pod.Status.PodIP == e.podIP {
@@ -464,13 +477,15 @@ func (p *TokenizerPool) addTokenizerLocked(model, endpoint, podIP, engine string
 	// Add to pool
 	now := time.Now()
 	p.tokenizers[model] = &tokenizerEntry{
-		tokenizer:    tok,
-		endpoint:     endpoint,
-		engine:       engine,
-		podIP:        podIP,
-		lastUsed:     now,
-		lastHealthy:  now,
-		healthStatus: true,
+		tokenizer:     tok,
+		endpoint:      endpoint,
+		engine:        engine,
+		podIP:         podIP,
+		model:         model,
+		enginePerPods: podIP == "" && p.config.ConfiguredEndpointEngine == "",
+		lastUsed:      now,
+		lastHealthy:   now,
+		healthStatus:  true,
 	}
 
 	p.setActiveTokenizers(float64(len(p.tokenizers)))
@@ -532,6 +547,45 @@ func (p *TokenizerPool) findEndpointForModel(model string, pods []*v1.Pod) (endp
 	}
 	pod := candidates[engine][rand.Intn(len(candidates[engine]))]
 	return p.podEndpoint(pod, engine), pod.Status.PodIP, engine
+}
+
+// ConfiguredEngine returns ConfiguredEndpointEngine when a configured endpoint
+// (FixedEndpoint, or a ModelServiceMap entry for model) tokenizes model, and ""
+// otherwise. The model then runs on that engine, whatever its pods' labels say.
+func (p *TokenizerPool) ConfiguredEngine(model string) string {
+	if p.config.ConfiguredEndpointEngine == "" {
+		return ""
+	}
+	if p.config.FixedEndpoint != "" {
+		return p.config.ConfiguredEndpointEngine
+	}
+	if _, ok := p.config.ModelServiceMap[model]; ok {
+		return p.config.ConfiguredEndpointEngine
+	}
+	return ""
+}
+
+// podsTokenizeEngine returns the engine findEndpointForModel picks from the
+// ready pods of model, SGLang when more of them run it than vLLM and vLLM
+// otherwise, and whether any of them shows an engine at all. It does not
+// allocate, as usable calls it on every request.
+func podsTokenizeEngine(model string, pods []*v1.Pod) (engine string, known bool) {
+	var sglang, vllm int
+	for _, pod := range pods {
+		if !isPodReady(pod) || pod.Status.PodIP == "" || getModelFromPod(pod) != model {
+			continue
+		}
+		switch podEngine(pod) {
+		case sglangEngine:
+			sglang++
+		case vllmEngine:
+			vllm++
+		}
+	}
+	if sglang > vllm {
+		return sglangEngine, true
+	}
+	return vllmEngine, sglang+vllm > 0
 }
 
 // tokenizeCandidates groups by engine the ready pods of model that run an

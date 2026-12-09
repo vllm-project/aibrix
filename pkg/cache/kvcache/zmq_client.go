@@ -96,6 +96,21 @@ type ZMQClient struct {
 	// sequence comes from a new sequence space: the same publisher only sends
 	// newer batches over a new connection.
 	publisherDropped atomic.Bool
+	// dropSeq is the newest sequence the client had seen, applied or live,
+	// when publisherDropped was last set (see markPublisherDropped). The same
+	// publisher only sends batches newer than that over its next connection,
+	// so a live batch at or below it comes from a new sequence space. It is
+	// taken at the drop, not when the next live batch arrives: a replay after
+	// the reconnect can apply batches the live stream has not delivered yet.
+	dropSeq atomic.Int64
+	// seenSeq mirrors max(lastSeq, lastLiveSeq) for the monitor goroutine,
+	// which does not hold applyMu. Written under applyMu.
+	seenSeq atomic.Int64
+	// streamEpoch counts the sequence spaces this client has applied:
+	// resetEventStreamLocked advances it. A replay applies only batches of
+	// the epoch it was requested in, so one still in flight when the
+	// publisher restarted cannot fill the new stream with the old one's.
+	streamEpoch atomic.Int64
 	// monitorStop and monitorDone stop and wait for the goroutine watching
 	// the current SUB socket's connection. Guarded by mu.
 	monitorStop chan struct{}
@@ -114,7 +129,7 @@ type ZMQClient struct {
 func NewZMQClient(config *ZMQClientConfig, handler EventHandler) *ZMQClient {
 	ctx, cancel := context.WithCancel(context.Background())
 
-	return &ZMQClient{
+	c := &ZMQClient{
 		config:         config,
 		eventHandler:   handler,
 		lastSeq:        -1,
@@ -124,6 +139,16 @@ func NewZMQClient(config *ZMQClientConfig, handler EventHandler) *ZMQClient {
 		cancel:         cancel,
 		metrics:        NewZMQClientMetrics(config.PodKey),
 	}
+	c.seenSeq.Store(-1)
+	c.dropSeq.Store(-1)
+	return c
+}
+
+// markPublisherDropped records that the connection to the publisher closed,
+// with the newest sequence seen until then (see dropSeq).
+func (c *ZMQClient) markPublisherDropped() {
+	c.dropSeq.Store(c.seenSeq.Load())
+	c.publisherDropped.Store(true)
 }
 
 // Connect establishes ZMQ connections
@@ -210,6 +235,7 @@ func (c *ZMQClient) watchPublisherLocked(sub *zmq.Socket) error {
 
 	stop, done := make(chan struct{}), make(chan struct{})
 	c.monitorStop, c.monitorDone = stop, done
+	cancelled := c.ctx.Done()
 	go func() {
 		defer close(done)
 		defer func() { _ = monitor.Close() }()
@@ -218,6 +244,10 @@ func (c *ZMQClient) watchPublisherLocked(sub *zmq.Socket) error {
 		for {
 			select {
 			case <-stop:
+				return
+			case <-cancelled:
+				// Stop cancelled the client: exit now, alongside the event
+				// loop, rather than after it when the sockets are cleaned up.
 				return
 			default:
 			}
@@ -237,7 +267,7 @@ func (c *ZMQClient) watchPublisherLocked(sub *zmq.Socket) error {
 			}
 			if event&zmq.EVENT_DISCONNECTED != 0 {
 				klog.V(4).Infof("KV event connection to %s closed", c.config.PodKey)
-				c.publisherDropped.Store(true)
+				c.markPublisherDropped()
 			}
 		}
 	}()
@@ -389,6 +419,14 @@ func (c *ZMQClient) handleReconnect() {
 		return
 	}
 
+	// The new SUB socket may reach a publisher that restarted during the
+	// backoff. Its monitor reports no drop for that, as it connects to the new
+	// publisher directly, so record the drop here when there is a sequence
+	// state to compare the next live batch with.
+	if c.seenSeq.Load() >= 0 {
+		c.markPublisherDropped()
+	}
+
 	// Replay from the next missing sequence. This also retries a first replay
 	// that failed at startup, when lastSeq is still -1.
 	from := c.GetLastSequence() + 1
@@ -493,7 +531,27 @@ func (c *ZMQClient) processMessage() error {
 func (c *ZMQClient) applyEventBatch(seq int64, payload []byte, replay bool) (int, error) {
 	c.applyMu.Lock()
 	defer c.applyMu.Unlock()
+	return c.applyEventBatchLocked(seq, payload, replay)
+}
 
+// errStaleReplay stops a replay requested before the publisher restarted: its
+// batches belong to the old sequence space.
+var errStaleReplay = errors.New("the publisher restarted during the replay")
+
+// applyReplayBatch applies a replayed batch, as applyEventBatch does, if the
+// stream is still in epoch, the one the replay was requested in. Otherwise it
+// returns errStaleReplay and applies nothing.
+func (c *ZMQClient) applyReplayBatch(seq int64, payload []byte, epoch int64) (int, error) {
+	c.applyMu.Lock()
+	defer c.applyMu.Unlock()
+	if c.streamEpoch.Load() != epoch {
+		return 0, errStaleReplay
+	}
+	return c.applyEventBatchLocked(seq, payload, true)
+}
+
+// applyEventBatchLocked is applyEventBatch for callers that hold applyMu.
+func (c *ZMQClient) applyEventBatchLocked(seq int64, payload []byte, replay bool) (int, error) {
 	lastSeq := c.GetLastSequence()
 	restarted := !replay && c.publisherRestartedLocked(seq, lastSeq)
 	if !replay {
@@ -518,6 +576,7 @@ func (c *ZMQClient) applyEventBatch(seq int64, payload []byte, replay bool) (int
 			c.metrics.IncrementMissedEvents(missedCount)
 		}
 		c.lastLiveSeq = max(c.lastLiveSeq, seq)
+		c.seenSeq.Store(max(c.seenSeq.Load(), seq))
 	}
 	if seq > lastSeq+1 && (!replay || lastSeq >= 0) {
 		if !c.bufferPendingLocked(seq, payload) {
@@ -557,18 +616,25 @@ func (c *ZMQClient) applyEventBatch(seq int64, payload []byte, replay bool) (int
 //
 // Once the connection to the publisher has closed, which a restart causes,
 // the same publisher only sends newer batches, so any live batch at or below
-// the last live one comes from a new sequence space.
+// the newest one seen before the drop (dropSeq), live or replayed, comes from
+// a new sequence space. The comparison uses that sequence and not the current
+// one: a replay after the reconnect can apply batches the live stream then
+// delivers again, and those are duplicates, not a restart.
+//
+// The window check compares with the newest batch applied or seen live, so it
+// also covers a view the startup replay filled before any live batch arrived.
 func (c *ZMQClient) publisherRestartedLocked(seq, lastSeq int64) bool {
+	observed := max(lastSeq, c.lastLiveSeq)
 	if seq == 0 {
-		return lastSeq >= 0 || c.lastLiveSeq >= 0
+		return observed >= 0
 	}
-	if c.lastLiveSeq < 0 {
+	if observed < 0 {
 		return false
 	}
-	if c.publisherDropped.Load() && seq <= c.lastLiveSeq {
+	if c.publisherDropped.Load() && seq <= c.dropSeq.Load() {
 		return true
 	}
-	return seq+int64(maxPendingBatches) < c.lastLiveSeq
+	return seq+int64(maxPendingBatches) < observed
 }
 
 // bufferPendingLocked holds an out-of-order batch until the missing sequences
@@ -663,8 +729,10 @@ func (c *ZMQClient) resetEventStreamLocked() {
 		c.config.PodKey)
 	c.pending = nil
 	c.lastLiveSeq = -1
+	c.streamEpoch.Add(1)
 	c.clearCachedViewLocked()
 	c.setLastSequence(-1)
+	c.seenSeq.Store(-1)
 }
 
 // handleEventBatch decodes one batch and hands its events to the handler
@@ -693,6 +761,7 @@ func (c *ZMQClient) setLastSequence(seq int64) {
 	c.mu.Lock()
 	c.lastSeq = seq
 	c.mu.Unlock()
+	c.seenSeq.Store(max(c.seenSeq.Load(), seq))
 }
 
 // requestReplayAsync asks the publisher for the batches missing after fromSeq
@@ -712,6 +781,13 @@ func (c *ZMQClient) requestReplayAsync(fromSeq int64) {
 		if errors.Is(err, context.Canceled) {
 			// Stop interrupted the replay. It did not fail, and the gap it
 			// was filling must not be cleared as unrecoverable.
+			return
+		}
+		if errors.Is(err, errStaleReplay) {
+			// The publisher restarted while the replay ran. Ask the new one
+			// for the batches before its first live batch instead of
+			// treating that gap as unrecoverable.
+			c.requestReplayAsync(max(c.GetLastSequence()+1, 0))
 			return
 		}
 		if err != nil {
@@ -805,6 +881,12 @@ func (c *ZMQClient) retryReplay(fromSeq int64, attempts int) {
 		if errors.Is(err, context.Canceled) {
 			return
 		}
+		if errors.Is(err, errStaleReplay) {
+			// The publisher restarted during this attempt: replay the new
+			// sequence space instead of retrying the old request.
+			c.requestReplayAsync(max(c.GetLastSequence()+1, 0))
+			return
+		}
 		if err != nil {
 			klog.Warningf("Replay retry %d/%d from seq %d failed for %s: %v",
 				i+1, attempts, fromSeq, c.config.PodKey, err)
@@ -836,6 +918,10 @@ func (c *ZMQClient) requestReplay(fromSeq int64) (int, error) {
 		return 0, fmt.Errorf("replay socket is nil")
 	}
 
+	// The replay belongs to the current sequence space: a restart detected
+	// while it runs makes its batches stale (see applyReplayBatch).
+	epoch := c.streamEpoch.Load()
+
 	// Prepare replay request
 	// DEALER-ROUTER pattern requires: [empty_delimiter, payload]
 	// The DEALER socket will automatically prepend the identity frame
@@ -849,7 +935,7 @@ func (c *ZMQClient) requestReplay(fromSeq int64) (int, error) {
 	}
 	c.metrics.IncrementReplayCount()
 
-	applied, err := c.receiveReplay(socket)
+	applied, err := c.receiveReplay(socket, epoch)
 	if errors.Is(err, context.Canceled) {
 		// Stop cancelled the client and closes this socket once the replay
 		// goroutines are done, so there is no failure to count and no socket
@@ -875,7 +961,7 @@ func (c *ZMQClient) requestReplay(fromSeq int64) (int, error) {
 // loop, and returns the context's error once the client is cancelled, so Stop
 // does not wait out an unanswered replay. It returns the number of batches
 // applied.
-func (c *ZMQClient) receiveReplay(socket *zmq.Socket) (int, error) {
+func (c *ZMQClient) receiveReplay(socket *zmq.Socket, epoch int64) (int, error) {
 	deadline := time.Now().Add(c.config.ReplayTimeout)
 	step := c.config.PollTimeout
 	if step <= 0 {
@@ -923,7 +1009,7 @@ func (c *ZMQClient) receiveReplay(socket *zmq.Socket) (int, error) {
 			continue
 		}
 
-		if _, err := c.applyEventBatch(seq, payload, true); err != nil {
+		if _, err := c.applyReplayBatch(seq, payload, epoch); err != nil {
 			return applied, err
 		}
 		applied++

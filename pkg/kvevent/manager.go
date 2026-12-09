@@ -601,9 +601,9 @@ func (m *Manager) forgetSleepState(podKey string) {
 }
 
 func (m *Manager) unsubscribeFromPod(podKey string) {
-	client, exists := m.subscribers.LoadAndDelete(podKey)
-	if exists {
-		client.Stop()
+	var clients []*kvcache.ZMQClient
+	if client, ok := m.subscribers.LoadAndDelete(podKey); ok {
+		clients = append(clients, client)
 	}
 	// The pod's other data-parallel ranks, which the labels may no longer list.
 	var ranks []string
@@ -615,16 +615,37 @@ func (m *Manager) unsubscribeFromPod(podKey string) {
 	})
 	for _, key := range ranks {
 		if rankClient, ok := m.subscribers.LoadAndDelete(key); ok {
-			rankClient.Stop()
-			exists = true
+			clients = append(clients, rankClient)
 		}
 	}
-	if !exists {
+	if len(clients) == 0 {
 		return
 	}
+	// This runs in the pod informer's handlers, ahead of removing the pod
+	// from routing. Each Stop waits up to a poll interval for its event loop,
+	// so the clients of a pod's ranks, up to maxKVEventsDPSize, are stopped
+	// together rather than one after another.
+	stopClients(clients)
 
 	m.forgetSleepState(podKey)
 	klog.Infof("Unsubscribed from KV events for pod %s", podKey)
+}
+
+// stopClients stops clients concurrently and returns once all have stopped.
+func stopClients(clients []*kvcache.ZMQClient) {
+	if len(clients) == 1 {
+		clients[0].Stop()
+		return
+	}
+	var wg sync.WaitGroup
+	for _, client := range clients {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			client.Stop()
+		}()
+	}
+	wg.Wait()
 }
 
 func validateConfiguration() bool {

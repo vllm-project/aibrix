@@ -644,10 +644,23 @@ func (k *kvSyncPrefixCacheRouter) indexContext(model string) (string, int64) {
 // unsalted context rather than never matching.
 func (k *kvSyncPrefixCacheRouter) requestIndexContext(ctx *types.RoutingContext, model string, readyPodList types.PodList) (string, int64) {
 	indexModel, loraID := k.indexContext(model)
-	if salt := requestCacheSalt(ctx.ReqBody); salt != "" && runsOnSGLang(readyPodList.All()) {
+	if salt := requestCacheSalt(ctx.ReqBody); salt != "" && k.runsOnSGLang(ctx.Model, readyPodList.All()) {
 		loraID = syncindexer.CacheSaltedLoraID(loraID, salt)
 	}
 	return indexModel, loraID
+}
+
+// runsOnSGLang reports whether model runs on SGLang. A configured tokenizer
+// endpoint with AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENGINE set names the
+// engine for the model, as it does for the tokenizer pool; otherwise the
+// pods' engines decide (see runsOnSGLang).
+func (k *kvSyncPrefixCacheRouter) runsOnSGLang(model string, pods []*v1.Pod) bool {
+	if pool, ok := k.tokenizerPool.(interface{ ConfiguredEngine(string) string }); ok {
+		if engine := pool.ConfiguredEngine(model); engine != "" {
+			return engine == sglangEngine
+		}
+	}
+	return runsOnSGLang(pods)
 }
 
 // requestCacheSalt returns the top-level "cache_salt" string of a request body,
@@ -702,8 +715,27 @@ func (k *kvSyncPrefixCacheRouter) PostRouteUpdate(ctx *types.RoutingContext, rea
 	if len(prefixHashes) == 0 {
 		return nil
 	}
+	if publishesPerDPRank(targetPod) {
+		return nil
+	}
 	selectedPodKey := fmt.Sprintf("%s/%s", targetPod.Namespace, targetPod.Name)
 	return k.syncIndexer.AddPrefix(indexModel, loraID, selectedPodKey, prefixHashes)
+}
+
+// publishesPerDPRank reports whether pod's KV events come from more than one
+// data-parallel rank (constants.KVEventsDPSizeLabel). The engine, not the
+// gateway, picks the rank that serves a request, so the gateway cannot credit
+// the right rank's source (syncindexer.DPRankSource) when it routes. Crediting
+// the pod itself would leave an entry that only rank 0's events can clear: when
+// another rank evicts or offloads the block, or clears its cache, the pod would
+// still score as holding it on GPU. The ranks' own BlockStored events index
+// such a pod instead.
+func publishesPerDPRank(pod *v1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	size, err := strconv.Atoi(pod.Labels[constants.KVEventsDPSizeLabel])
+	return err == nil && size > 1
 }
 
 // ScoreAll traverses the Radix Tree to calculate the prefix match ratio (matched tokens / total tokens) for all ready pods.
@@ -1271,8 +1303,10 @@ func (k *kvSyncPrefixCacheRouter) Route(ctx *types.RoutingContext, readyPodList 
 
 	selectedPodKey := fmt.Sprintf("%s/%s", targetPod.Namespace, targetPod.Name)
 
-	// Add prefix to sync indexer if we have prefixes
-	if len(prefixHashes) > 0 {
+	// Add prefix to sync indexer if we have prefixes. A pod whose data-parallel
+	// ranks publish their own events is indexed from those events only
+	// (publishesPerDPRank).
+	if len(prefixHashes) > 0 && !publishesPerDPRank(targetPod) {
 		_ = k.syncIndexer.AddPrefix(indexModel, loraID, selectedPodKey, prefixHashes)
 	}
 
