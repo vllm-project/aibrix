@@ -55,6 +55,12 @@ _WRITE_TIMEOUT_SECONDS = 60.0
 _POOL_TIMEOUT_SECONDS = 30.0
 _MAX_KEEPALIVE_CONNECTIONS = 20
 
+# Default connection pool for a batch runtime channel. Sources that can carry
+# more in-flight requests than this pass max_connections=None instead: dispatch
+# concurrency already bounds them, and a fixed pool only turns the extra
+# concurrency into PoolTimeouts.
+_DEFAULT_MAX_CONNECTIONS = 100
+
 
 def _build_timeout(read_timeout: float) -> httpx.Timeout:
     return httpx.Timeout(
@@ -103,12 +109,14 @@ class HttpChannel:
         *,
         timeout: float = 30.0,
         client: Optional[HTTPClient] = None,
+        max_connections: Optional[int] = _DEFAULT_MAX_CONNECTIONS,
     ) -> None:
         self._base_url = base_url
         self._timeout = timeout
         self._timeout_config = _build_timeout(timeout)
         self._client = client
         self._owns_client = client is None
+        self._max_connections = max_connections
 
     @property
     def id(self) -> str:
@@ -177,7 +185,8 @@ class HttpChannel:
     def _ensure_client(self) -> HTTPClient:
         if self._client is None:
             self._client = create_batch_runtime_http_client(
-                f"http-channel-{self._base_url}"
+                f"http-channel-{self._base_url}",
+                max_connections=self._max_connections,
             )
         return self._client
 
@@ -190,7 +199,7 @@ class HttpChannel:
 def create_batch_runtime_http_client(
     client_id: str,
     *,
-    max_connections: Optional[int] = 100,
+    max_connections: Optional[int] = _DEFAULT_MAX_CONNECTIONS,
     max_keepalive_connections: int = _MAX_KEEPALIVE_CONNECTIONS,
     limit_per_host: int = 100,
 ) -> HTTPClient:
