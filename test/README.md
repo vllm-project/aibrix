@@ -142,6 +142,10 @@ make test-integration-webhook
 # Run Go tests behind the integration build tag (envtest)
 make test-integration-tagged
 
+# CI path: skip fmt/vet, generate manifests once, run controller alongside
+# gateway+webhook, then the tagged Go tests
+make test-integration-ci
+
 ```
 
 

@@ -2,7 +2,7 @@ name: Warm CI Caches
 
 # A pull request can only read caches saved by its own runs or by its base
 # branch. This saves the Go and image build caches from main, and the
-# installation workflows only restore them.
+# installation, lint, and integration workflows only restore them.
 on:
   workflow_dispatch:  # Allows manual trigger
   # Once a day, to pick up code merged since the last run and to restore any
@@ -50,8 +50,8 @@ jobs:
           go-version: '1.22'
           cache: false
 
-      # The installation workflows restore this cache. Keep their paths and key
-      # the same as these.
+      # The installation, lint, and integration workflows restore this cache.
+      # Keep their paths and key the same as these.
       - name: Cache Go modules and build output
         id: go-cache
         uses: actions/cache@v5
@@ -61,10 +61,12 @@ jobs:
             ~/.cache/go-build
           key: go-e2e-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.sum') }}
 
-      # -exec=true builds every test binary without running any of them.
-      - name: Compile e2e tests
+      # Populate the module cache for every go.sum entry, then build the e2e
+      # binaries. Lint and integration restore this cache read-only.
+      - name: Download modules and compile e2e tests
         if: steps.go-cache.outputs.cache-hit != 'true'
         run: |
+          go mod download
           go test -exec=true ./test/e2e/...
           CGO_ENABLED=0 go build -o /dev/null ./test/e2e/controller/autoscaling/external-metrics-adapter
 

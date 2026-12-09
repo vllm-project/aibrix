@@ -175,6 +175,29 @@ test-integration-gateway: manifests fmt vet envtest ginkgo
 	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" \
 	$(GINKGO) --junit-report=junit.gateway.xml --output-dir=$(ARTIFACTS) -v $(INTEGRATION_GATEWAY_TARGET)
 
+# CI skips fmt/vet (the lint/unit job already ran them), generates manifests once,
+# and runs the controller suite alongside gateway then webhook. Specs stay serial
+# within each package; do not use the per-suite Make targets concurrently — they
+# would race on manifest and tool writes.
+.PHONY: test-integration-ci
+test-integration-ci: manifests envtest ginkgo ## CI integration: skip fmt/vet; overlap controller with gateway+webhook.
+	@echo "Running CI integration tests (controller || gateway+webhook, then tagged)..."
+	@KUBEBUILDER_ASSETS="$$($(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)"; \
+	export KUBEBUILDER_ASSETS; \
+	controller_status=0; gateway_status=0; webhook_status=0; \
+	$(GINKGO) --junit-report=junit.controller.xml --output-dir=$(ARTIFACTS) -v $(INTEGRATION_CONTROLLER_TARGET) & \
+	controller_pid=$$!; \
+	trap 'kill $$controller_pid 2>/dev/null || true; wait $$controller_pid 2>/dev/null || true' EXIT; \
+	$(GINKGO) --junit-report=junit.gateway.xml --output-dir=$(ARTIFACTS) -v $(INTEGRATION_GATEWAY_TARGET) || gateway_status=$$?; \
+	$(GINKGO) --junit-report=junit.webhook.xml --output-dir=$(ARTIFACTS) -v $(INTEGRATION_WEBHOOK_TARGET) || webhook_status=$$?; \
+	wait $$controller_pid || controller_status=$$?; \
+	trap - EXIT; \
+	if [ $$controller_status -ne 0 ] || [ $$gateway_status -ne 0 ] || [ $$webhook_status -ne 0 ]; then \
+		echo "integration suites failed: controller=$$controller_status gateway=$$gateway_status webhook=$$webhook_status"; \
+		exit 1; \
+	fi; \
+	go test -tags=integration ./pkg/controller/modelclaim/... ./pkg/controller/kvcache/backends/... -count=1
+
 .PHONY: test-integration-tagged
 test-integration-tagged: manifests envtest ## Run Go tests behind the integration build tag.
 	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" \
