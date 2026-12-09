@@ -1,13 +1,15 @@
 # Images used by the CI end-to-end jobs. Bake builds them in parallel.
 
 variable "TAG" {
+  type    = string
   default = "nightly"
 }
 
 # Only the cache warming run on main sets this to "true". Every other run just
 # reads the cache, so pull requests don't fill the repository's cache quota.
 variable "CACHE_WRITE" {
-  default = ""
+  type    = string
+  default = "false"
 }
 
 function "gha_cache_to" {
