@@ -160,6 +160,39 @@ type recvResult struct {
 	err error
 }
 
+// streamReader runs every srv.Recv() of one ext_proc stream on a single
+// goroutine, so the processing loop can wait for a message alongside its other
+// wakeups without starting a goroutine per message. It receives only when asked
+// and never reads ahead of the loop.
+type streamReader struct {
+	next    chan struct{}
+	results chan recvResult
+}
+
+// Both channels hold one element, which with one Recv outstanding at a time
+// means neither side ever blocks on a send. In particular the goroutine can
+// deliver a result after the loop has stopped listening, and then exit.
+func newStreamReader(srv extProcPb.ExternalProcessor_ProcessServer) *streamReader {
+	r := &streamReader{
+		next:    make(chan struct{}, 1),
+		results: make(chan recvResult, 1),
+	}
+	go func() {
+		for range r.next {
+			req, err := srv.Recv()
+			r.results <- recvResult{req, err}
+		}
+	}()
+	return r
+}
+
+// receive starts the next Recv and returns the channel its result arrives on.
+// That result must be consumed before receive is called again.
+func (r *streamReader) receive() chan recvResult {
+	r.next <- struct{}{}
+	return r.results
+}
+
 type processState struct {
 	ctx                context.Context
 	requestID          string
@@ -178,6 +211,8 @@ type processState struct {
 	isGatewayRspDone   bool // A response outcome was recorded, including an ImmediateResponse failure.
 	completed          bool
 	trackedModel       string
+	// reader receives this stream's messages. Nil until the first receive.
+	reader *streamReader
 	// recvCh carries the result of the srv.Recv() this stream already has in
 	// flight. It is kept across processOnce calls because a call can return
 	// without consuming its message (PD fail-fast), and ext_proc requires that
@@ -215,6 +250,16 @@ type processState struct {
 
 var podName = os.Getenv("POD_NAME")
 var tracer = otel.Tracer("envoy-ext-proc-server")
+
+// stopReader lets the stream's reader goroutine exit. If a Recv is still
+// blocked, it exits once gRPC fails that Recv, which happens when the stream
+// handler returns.
+func (st *processState) stopReader() {
+	if st.reader != nil {
+		close(st.reader.next)
+		st.reader = nil
+	}
+}
 
 func (st *processState) trackModelInFlight() {
 	if st.model == "" || st.trackedModel == st.model {
@@ -504,6 +549,8 @@ func (s *Server) Process(srv extProcPb.ExternalProcessor_ProcessServer) (err err
 	// runtime's timer heap until it fires. Idempotent and nil-safe, so streams
 	// that never armed one pay nothing.
 	defer st.stopDecodeWatchdog()
+	// The reader goroutine must not outlive the stream.
+	defer st.stopReader()
 
 	klog.InfoS("processing request", "requestID", st.requestID)
 	labels := map[string]string{"pod_name": podName}
@@ -536,21 +583,19 @@ func (s *Server) processOnce(srv extProcPb.ExternalProcessor_ProcessServer, st *
 		return err
 	}
 
-	// Run Recv in a goroutine so we can interrupt it if shutdown or context
-	// cancellation arrives while the stream is idle. Envoy keeps ext_proc
-	// streams open indefinitely between requests, so a bare srv.Recv() would
-	// block GracefulStop() forever on rollout.
+	// Recv runs on the stream's reader goroutine so we can stop waiting if
+	// shutdown or context cancellation arrives while the stream is idle. Envoy
+	// keeps ext_proc streams open indefinitely between requests, so a bare
+	// srv.Recv() would block GracefulStop() forever on rollout.
 	//
-	// The channel outlives the call: a PD fail-fast that decides not to end the
+	// recvCh outlives the call: a PD fail-fast that decides not to end the
 	// stream returns without consuming the message, and the next iteration must
 	// wait on the same in-flight Recv rather than start a second one.
 	if st.recvCh == nil {
-		ch := make(chan recvResult, 1)
-		st.recvCh = ch
-		go func() {
-			req, err := srv.Recv()
-			ch <- recvResult{req, err}
-		}()
+		if st.reader == nil {
+			st.reader = newStreamReader(srv)
+		}
+		st.recvCh = st.reader.receive()
 	}
 
 	// Arm the PD prefill-failure wakeup only once the routing context exists -
@@ -589,7 +634,7 @@ func (s *Server) processOnce(srv extProcPb.ExternalProcessor_ProcessServer, st *
 
 	// ctx.Done() is intentionally omitted here: gRPC unblocks Recv when the
 	// stream context is cancelled, so handleRecvError handles that path.
-	// preRecvCheck covers the case where ctx is already done before we spawn.
+	// preRecvCheck covers the case where ctx is already done before we receive.
 	var req *extProcPb.ProcessingRequest
 	select {
 	case r := <-st.recvCh:

@@ -20,13 +20,18 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"net"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/mock"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/test/bufconn"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"google.golang.org/protobuf/proto"
 	v1 "k8s.io/api/core/v1"
@@ -452,4 +457,112 @@ func BenchmarkHandleRequestBody_Marshal(b *testing.B) {
 			}
 		})
 	}
+}
+
+// benchProcessStream replays one streaming request whose response arrives in
+// the given number of chunks. The embedded interface covers the methods Process
+// does not call.
+type benchProcessStream struct {
+	extProcPb.ExternalProcessor_ProcessServer
+	head        []*extProcPb.ProcessingRequest
+	chunk, last *extProcPb.ProcessingRequest
+	chunks      int
+	received    int
+}
+
+func (s *benchProcessStream) Context() context.Context                 { return context.Background() }
+func (s *benchProcessStream) Send(*extProcPb.ProcessingResponse) error { return nil }
+
+func (s *benchProcessStream) Recv() (*extProcPb.ProcessingRequest, error) {
+	i := s.received
+	s.received++
+	switch {
+	case i < len(s.head):
+		return s.head[i], nil
+	case i < len(s.head)+s.chunks:
+		return s.chunk, nil
+	default:
+		return s.last, nil
+	}
+}
+
+// BenchmarkProcess_ResponseChunk measures what one streamed response chunk costs
+// in the ext_proc loop: receive, handle, reply. InMemory isolates the gateway's
+// own work; GRPC adds a real stream, including the client's side of it.
+func BenchmarkProcess_ResponseChunk(b *testing.B) {
+	routingalgorithms.Init()
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "default"},
+		Status:     v1.PodStatus{PodIP: "1.2.3.4", Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}},
+	}
+	newServer := func() *Server {
+		return &Server{cache: cache.NewWithPodsForTest([]*v1.Pod{pod}, "test-model"), shutdownCh: openShutdownCh()}
+	}
+	head := []*extProcPb.ProcessingRequest{
+		{Request: &extProcPb.ProcessingRequest_RequestHeaders{RequestHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+			{Key: ":path", RawValue: []byte(PathChatCompletions)},
+			{Key: HeaderRoutingStrategy, RawValue: []byte("random")},
+		}}}}},
+		{Request: &extProcPb.ProcessingRequest_RequestBody{RequestBody: &extProcPb.HttpBody{
+			Body: []byte(`{"model":"test-model","messages":[{"role":"user","content":"hi"}],"stream":true}`),
+		}}},
+		{Request: &extProcPb.ProcessingRequest_ResponseHeaders{ResponseHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+			{Key: ":status", RawValue: []byte("200")},
+		}}}}},
+	}
+	chunk := &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_ResponseBody{ResponseBody: &extProcPb.HttpBody{
+		Body: []byte(`data: {"id":"cmpl-bench","object":"chat.completion.chunk","model":"test-model","choices":[{"index":0,"delta":{"content":"tok"}}]}` + "\n\n"),
+	}}}
+	last := &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_ResponseBody{ResponseBody: &extProcPb.HttpBody{
+		Body: []byte("data: [DONE]\n\n"), EndOfStream: true,
+	}}}
+
+	b.Run("InMemory", func(b *testing.B) {
+		silenceGatewayBenchKlog(b)
+		s := newServer()
+		srv := &benchProcessStream{head: head, chunk: chunk, last: last, chunks: b.N}
+		b.ReportAllocs()
+		b.ResetTimer()
+		if err := s.Process(srv); err != nil {
+			b.Fatalf("Process failed: %v", err)
+		}
+	})
+
+	b.Run("GRPC", func(b *testing.B) {
+		silenceGatewayBenchKlog(b)
+		lis := bufconn.Listen(1 << 20)
+		g := grpc.NewServer()
+		extProcPb.RegisterExternalProcessorServer(g, newServer())
+		go func() { _ = g.Serve(lis) }()
+		defer g.Stop()
+		conn, err := grpc.NewClient("passthrough:///bufconn",
+			grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+			grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			b.Fatalf("dial failed: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+		stream, err := extProcPb.NewExternalProcessorClient(conn).Process(context.Background())
+		if err != nil {
+			b.Fatalf("open stream failed: %v", err)
+		}
+		exchange := func(req *extProcPb.ProcessingRequest) {
+			if err := stream.Send(req); err != nil {
+				b.Fatalf("send failed: %v", err)
+			}
+			if _, err := stream.Recv(); err != nil {
+				b.Fatalf("recv failed: %v", err)
+			}
+		}
+		for _, req := range head {
+			exchange(req)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			exchange(chunk)
+		}
+		b.StopTimer()
+		exchange(last)
+	})
 }

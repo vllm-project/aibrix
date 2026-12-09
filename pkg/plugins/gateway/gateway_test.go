@@ -27,6 +27,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -655,6 +656,51 @@ func TestProcess_ShutdownWhileRecvBlocked(t *testing.T) {
 	}
 
 	mc.AssertExpectations(t)
+}
+
+// TestProcess_ReaderGoroutineExits checks that the stream's reader goroutine
+// ends with its stream, whether it is idle or still blocked in Recv when Process
+// returns.
+func TestProcess_ReaderGoroutineExits(t *testing.T) {
+	readers := func() int {
+		buf := make([]byte, 1<<22)
+		stacks := string(buf[:goruntime.Stack(buf, true)])
+		return strings.Count(stacks, "created by github.com/vllm-project/aibrix/pkg/plugins/gateway.newStreamReader")
+	}
+	for _, tt := range []struct {
+		name     string
+		messages []*extProcPb.ProcessingRequest
+	}{
+		// A message the handler cannot answer ends the stream between receives.
+		{"idle", []*extProcPb.ProcessingRequest{{}}},
+		{"blocked in Recv", nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			before := readers()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			s, _ := newFailFastServer(t)
+			shutdown := make(chan struct{})
+			s.shutdownCh = shutdown
+
+			done := make(chan error, 1)
+			go func() { done <- s.Process(newBlockingProcessServer(ctx, tt.messages...)) }()
+			if tt.messages == nil {
+				require.Eventually(t, func() bool { return readers() > before }, time.Second, time.Millisecond)
+				close(shutdown)
+			}
+			select {
+			case err := <-done:
+				require.Error(t, err)
+			case <-time.After(2 * time.Second):
+				t.Fatal("Process did not return")
+			}
+			cancel() // gRPC cancels the stream context once the handler returns.
+
+			assert.Eventually(t, func() bool { return readers() <= before }, time.Second, time.Millisecond,
+				"the reader goroutine outlived its stream")
+		})
+	}
 }
 
 func TestProcess_RequestIDFromSpanContext(t *testing.T) {

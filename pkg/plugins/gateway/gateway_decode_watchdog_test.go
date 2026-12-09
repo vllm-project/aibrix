@@ -929,8 +929,10 @@ func TestDecodeWatchdogDoesNotLeakAcrossStreams(t *testing.T) {
 		recorder.wait(t, 5*time.Second)
 		awaitAbortsCounted(t, counters, i+1)
 
-		// What Process's defer does, which is also the timer's only stop.
+		// What Process's defers do, which are also the only stops for the timer
+		// and the reader goroutine.
 		st.stopDecodeWatchdog()
+		st.stopReader()
 		select {
 		case <-st.watchdog.C:
 			t.Fatalf("stream %d: the fired timer must be left drained", i)
