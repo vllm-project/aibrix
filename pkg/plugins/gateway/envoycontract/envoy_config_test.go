@@ -235,3 +235,65 @@ func TestEnvoyConfigHealthzRoute(t *testing.T) {
 		})
 	}
 }
+
+// An ORIGINAL_DST cluster with use_http_header connects to whatever address that
+// header holds. The header is the gateway plugin's to set, and the plugin does not
+// set it on every request, so Envoy has to drop a client-sent value before routing.
+func TestEnvoyConfigStripsClientDestinationHeader(t *testing.T) {
+	checked := 0
+	for _, path := range envoyConfigPaths {
+		raw, err := os.ReadFile(path)
+		require.NoError(t, err)
+
+		var cfg struct {
+			StaticResources struct {
+				Listeners []struct {
+					FilterChains []struct {
+						Filters []struct {
+							TypedConfig struct {
+								EarlyHeaderMutations []struct {
+									TypedConfig struct {
+										Mutations []struct {
+											Remove string `json:"remove"`
+										} `json:"mutations"`
+									} `json:"typed_config"`
+								} `json:"early_header_mutation_extensions"`
+							} `json:"typed_config"`
+						} `json:"filters"`
+					} `json:"filter_chains"`
+				} `json:"listeners"`
+				Clusters []struct {
+					Name                string `json:"name"`
+					OriginalDstLbConfig struct {
+						UseHTTPHeader  bool   `json:"use_http_header"`
+						HTTPHeaderName string `json:"http_header_name"`
+					} `json:"original_dst_lb_config"`
+				} `json:"clusters"`
+			} `json:"static_resources"`
+		}
+		require.NoError(t, yaml.Unmarshal(raw, &cfg))
+
+		for _, cluster := range cfg.StaticResources.Clusters {
+			if !cluster.OriginalDstLbConfig.UseHTTPHeader {
+				continue
+			}
+			header := cluster.OriginalDstLbConfig.HTTPHeaderName
+			for _, listener := range cfg.StaticResources.Listeners {
+				for _, chain := range listener.FilterChains {
+					for _, filter := range chain.Filters {
+						var removed []string
+						for _, extension := range filter.TypedConfig.EarlyHeaderMutations {
+							for _, mutation := range extension.TypedConfig.Mutations {
+								removed = append(removed, mutation.Remove)
+							}
+						}
+						assert.Contains(t, removed, header,
+							"%s: cluster %s takes its destination from a header that clients can send", path, cluster.Name)
+						checked++
+					}
+				}
+			}
+		}
+	}
+	require.NotZero(t, checked, "no config with a header-selected destination was checked")
+}
