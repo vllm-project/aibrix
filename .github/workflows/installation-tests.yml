@@ -60,14 +60,32 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Set up Go
+        id: setup-go
         uses: actions/setup-go@v6
         with:
           go-version: '1.22'
+          cache: false
+
+      # Saved from main by warm-ci-caches.yml.
+      - name: Restore Go cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-e2e-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-e2e-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-
 
       - name: Free disk space
         run: |-
           # https://github.com/actions/runner-images/issues/2840#issuecomment-2272410832
           # Remove software and language runtimes we're not using
+          avail_gb() { df -BG --output=avail / | tail -n 1 | tr -dc '0-9'; }
+          echo "=== Before cleanup ==="
+          df -h /
+          before=$(avail_gb)
+
           sudo rm -rf \
             /opt/google/chrome \
             /opt/microsoft/msedge \
@@ -81,64 +99,25 @@ jobs:
             /usr/local/share/powershell \
             /usr/share/dotnet \
             /usr/share/swift
+
+          echo "=== After cleanup ==="
           df -h /
+          after=$(avail_gb)
+          echo "Available: ${before} GB before, ${after} GB after ($((after - before)) GB freed)"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      # The images are built one after another on this runner and loaded
-      # straight into Docker, instead of in separate jobs that hand tarballs
-      # over as artifacts.
-      - name: Build controller-manager
-        uses: docker/build-push-action@v7
+      # The images are built in parallel on this runner and loaded straight into
+      # Docker, instead of in separate jobs that hand tarballs over as artifacts.
+      # The build cache is read-only here; warm-ci-caches.yml writes it.
+      - name: Build images
+        uses: docker/bake-action@v7
+        env:
+          TAG: ${{ github.sha }}
         with:
-          context: .
-          file: build/container/Dockerfile
-          tags: aibrix/controller-manager:${{ github.sha }}
-          cache-from: type=gha,scope=controller-manager
-          cache-to: type=gha,mode=max,scope=controller-manager
-          load: true
-
-      - name: Build gateway-plugins
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: build/container/Dockerfile.gateway
-          tags: aibrix/gateway-plugins:${{ github.sha }}
-          cache-from: type=gha,scope=gateway-plugins
-          cache-to: type=gha,mode=max,scope=gateway-plugins
-          load: true
-
-      - name: Build runtime
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: build/container/Dockerfile.python
-          target: runtime
-          tags: aibrix/runtime:${{ github.sha }}
-          cache-from: type=gha,scope=runtime
-          cache-to: type=gha,mode=max,scope=runtime
-          load: true
-
-      - name: Build metadata-service
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: build/container/Dockerfile.python
-          target: metadata-service
-          tags: aibrix/metadata-service:${{ github.sha }}
-          cache-from: type=gha,scope=metadata-service
-          cache-to: type=gha,mode=max,scope=metadata-service
-          load: true
-
-      - name: Build vllm-mock
-        uses: docker/build-push-action@v7
-        with:
-          context: development/app
-          file: development/app/Dockerfile
-          tags: aibrix/vllm-mock:${{ github.sha }}
-          cache-from: type=gha,scope=vllm-mock
-          cache-to: type=gha,mode=max,scope=vllm-mock
+          source: .
+          files: hack/ci/docker-bake.hcl
           load: true
 
       - name: Cache kind
@@ -240,22 +219,41 @@ jobs:
           kustomize edit set image aibrix/runtime=aibrix/runtime:${{ github.sha }}
           kubectl apply -k .
 
-      - name: Wait for pods and open port forwards
+      - name: Wait for the cluster and open port forwards
         run: |
-          sleep 60s
-          
-          # Verify the mock deployment status.
-          # This pod runs two containers: `llm-engine` (app) and `aibrix-runtime` (sidecar).
-          # We iterate on the runtime often; missing Poetry deps or startup errors
-          # can cause CrashLoopBackOff. Make CI failures self-diagnosable by:
-          #  1) describing the pod to capture conditions/events, and
-          #  2) dumping the *previous* crash logs from `aibrix-runtime`.
+          set -euo pipefail
+
+          # Envoy Gateway creates the proxy Deployment only after it reconciles the
+          # Gateway, so it may not exist yet.
+          envoy="envoy-aibrix-system-aibrix-eg-903790dc"
+          kubectl -n envoy-gateway-system wait --for=create "deployment/${envoy}" --timeout=300s
+
+          # Wait on Deployments rather than all pods: the completed pod of Envoy
+          # Gateway's certgen Job lingers for 30s and never becomes ready.
+          kubectl get deployments --all-namespaces --no-headers \
+            -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name |
+            while read -r namespace name; do
+              kubectl -n "${namespace}" rollout status "deployment/${name}" --timeout=600s
+            done
           kubectl get pods --all-namespaces
-          kubectl wait pod --all --for=condition=ready --all-namespaces --timeout=600s
 
           kubectl port-forward svc/llama2-7b 8000:8000 &
-          kubectl -n envoy-gateway-system port-forward service/envoy-aibrix-system-aibrix-eg-903790dc  8888:80 &
+          kubectl -n envoy-gateway-system port-forward "service/${envoy}" 8888:80 &
           kubectl -n aibrix-system port-forward service/aibrix-redis-master 6379:6379 &
+
+          # Ready pods don't mean the model is routable yet, so send requests
+          # through the gateway until one succeeds.
+          deadline=$((SECONDS + 300))
+          until curl -sf --max-time 10 -o /dev/null http://127.0.0.1:8888/v1/chat/completions \
+            -H "Authorization: Bearer test-key-1234567890" \
+            -H "Content-Type: application/json" \
+            -d '{"model": "llama2-7b", "messages": [{"role": "user", "content": "ready?"}]}'; do
+            if ((SECONDS >= deadline)); then
+              echo "::error::llama2-7b did not become routable through the gateway within 5 minutes"
+              exit 1
+            fi
+            sleep 2
+          done
 
       # The installation smoke suite runs on the cluster installed above, so
       # the Kustomize installation is not set up again in a job of its own.
@@ -306,11 +304,6 @@ jobs:
 
           echo "=== Controller logs ==="
           kubectl logs -n aibrix-system -l control-plane=controller-manager --all-containers --since=20m || true
-
-      - name: Clean up
-        if: always()
-        continue-on-error: true
-        run: kind delete cluster --name installation-test || true
 
       - name: Set up Python
         if: ${{ !cancelled() }}
