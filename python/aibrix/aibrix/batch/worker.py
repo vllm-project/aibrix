@@ -538,7 +538,11 @@ async def worker_main() -> int:
     # singletons the metadata service initializes in BatchDriver are not set
     # here. Initialize them from the pod env (STORAGE_*, REDIS_*), which the
     # metadata service renders to mirror its own backends.
-    initialize_worker_storage()
+    try:
+        initialize_worker_storage()
+    except Exception as e:
+        logger.error(f"Failed to initialize worker storage: {e}")
+        return 1
     worker = BatchWorker()
     worker_task = asyncio.create_task(worker.run())
 
