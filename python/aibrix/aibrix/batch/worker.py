@@ -47,6 +47,7 @@ from aibrix.batch.job_entity import (
     ConditionType,
 )
 from aibrix.batch.state import JobMetaInfo
+from aibrix.batch.storage.batch_metastore import get_batch_job
 from aibrix.context.infra import InfrastructureContext
 from aibrix.logger import init_logger
 from aibrix.metadata.core import HTTPClient
@@ -213,6 +214,7 @@ class BatchWorker:
     def __init__(self) -> None:
         self.health_checker: Optional[LLMHealthChecker] = None
         self.llm_engine_base_url: Optional[str] = None
+        self.metastore_poll_interval: float = 1.0
 
     def load_job_from_env(self) -> BatchJob:
         """Generate BatchJob from environment variables set by pod annotations."""
@@ -245,11 +247,14 @@ class BatchWorker:
             )
         # Expiration window is set on Job spec: activeDeadlineSeconds
 
-        # Get file IDs
-        output_file_id = os.getenv("BATCH_OUTPUT_FILE_ID")
-        temp_output_file_id = os.getenv("BATCH_TEMP_OUTPUT_FILE_ID")
-        error_file_id = os.getenv("BATCH_ERROR_FILE_ID")
-        temp_error_file_id = os.getenv("BATCH_TEMP_ERROR_FILE_ID")
+        # Get file IDs. The downward API renders a missing annotation as an
+        # empty string, so treat empty values as absent. When they are absent
+        # the job starts as CREATED and wait_for_in_progress reads the
+        # prepared IDs from the metastore.
+        output_file_id = os.getenv("BATCH_OUTPUT_FILE_ID") or None
+        temp_output_file_id = os.getenv("BATCH_TEMP_OUTPUT_FILE_ID") or None
+        error_file_id = os.getenv("BATCH_ERROR_FILE_ID") or None
+        temp_error_file_id = os.getenv("BATCH_TEMP_ERROR_FILE_ID") or None
 
         if not input_file_id:
             raise ValueError("BATCH_INPUT_FILE_ID environment variable is required")
@@ -343,10 +348,17 @@ class BatchWorker:
     async def wait_for_in_progress(
         self, job: BatchJob, max_wait: int = 300
     ) -> BatchJob:
-        """Wait for job to reach IN_PROGRESS state by watching Kubernetes job updates.
+        """Wait for the metadata service to prepare the job's output files.
 
-        Raises:
-            ReadTimeoutError if job does not reach IN_PROGRESS state within max_wait seconds.
+        The metadata service creates the k8s Job before it prepares the output
+        files, so the file IDs are not in the pod annotations. It stores them
+        in the metastore under the batch job ID (JOB_UID) and un-suspends the
+        Job afterwards. Poll the metastore until the stored job is IN_PROGRESS
+        with all four file IDs, and copy them into ``job``.
+
+        Returns ``job`` unchanged (still CREATED) if the stored job finishes
+        first or the IDs do not appear within ``max_wait`` seconds; the caller
+        treats that as a failure.
         """
         if job.status.state != BatchJobState.CREATED:
             logger.info(
@@ -368,10 +380,49 @@ class BatchWorker:
             max_wait=max_wait,
         )  # type: ignore[call-arg]
 
-        # [TODO][NOW] Use metestore to watch in_progress status.
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max_wait
+        while True:
+            stored = await get_batch_job(job.job_id)
+            if stored is not None:
+                status = stored.status
+                if (
+                    status.state == BatchJobState.IN_PROGRESS
+                    and status.output_file_id
+                    and status.temp_output_file_id
+                    and status.error_file_id
+                    and status.temp_error_file_id
+                ):
+                    job.status.output_file_id = status.output_file_id
+                    job.status.temp_output_file_id = status.temp_output_file_id
+                    job.status.error_file_id = status.error_file_id
+                    job.status.temp_error_file_id = status.temp_error_file_id
+                    job.status.state = BatchJobState.IN_PROGRESS
+                    logger.info(
+                        "Loaded prepared output files from metastore",
+                        job_id=job.job_id,
+                        output_file_id=job.status.output_file_id,
+                        temp_output_file_id=job.status.temp_output_file_id,
+                        error_file_id=job.status.error_file_id,
+                        temp_error_file_id=job.status.temp_error_file_id,
+                    )  # type: ignore[call-arg]
+                    return job
+                if status.finished:
+                    logger.error(
+                        "Job finished before it reached IN_PROGRESS",
+                        job_id=job.job_id,
+                        state=status.state.value,
+                    )  # type: ignore[call-arg]
+                    return job
 
-        # Unlikely, should raise ReadTimeoutError
-        return job
+            if loop.time() >= deadline:
+                logger.error(
+                    "Timed out waiting for prepared output files in metastore",
+                    job_id=job.job_id,
+                    max_wait=max_wait,
+                )  # type: ignore[call-arg]
+                return job
+            await asyncio.sleep(self.metastore_poll_interval)
 
     async def run(self) -> int:
         """Main worker execution flow."""
