@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import json
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeoutError
 
@@ -1056,3 +1057,137 @@ async def test_redis_put_object_combined_options():
 
     finally:
         await storage.close()
+
+
+async def _fake_backed_storage(monkeypatch, fake_redis):
+    storage = RedisStorage()
+
+    async def fake_get_redis():
+        return fake_redis
+
+    monkeypatch.setattr(storage, "_get_redis", fake_get_redis)
+    return storage
+
+
+@pytest.mark.asyncio
+async def test_delete_objects_groups_the_index_cleanups_per_parent(monkeypatch):
+    """3N round trips become N plus two per parent, with the same end state."""
+    storage = await _fake_backed_storage(
+        monkeypatch,
+        FakeRedisClient(
+            objects={
+                f"p{parent}/k{index}": b"v" for parent in (1, 2) for index in (1, 2)
+            },
+            sets={"p1:index": {"k1", "k2"}, "p2:index": {"k1", "k2"}},
+            zsets={
+                "timestamps:all": {
+                    f"p{parent}/k{index}": 1.0 for parent in (1, 2) for index in (1, 2)
+                },
+                "timestamps:p1": {"k1": 1.0, "k2": 2.0},
+                "timestamps:p2": {"k1": 3.0, "k2": 4.0},
+            },
+        ),
+    )
+    fake_redis = await storage._get_redis()
+
+    await storage.delete_objects(["p1/k1", "p1/k2", "p2/k1", "p2/k2"])
+
+    # 4 DELs, one global ZREM, then SREM + ZREM per parent: 9, not 12.
+    assert fake_redis.round_trips == 9
+    assert fake_redis.objects == {}
+    assert fake_redis.sets == {"p1:index": set(), "p2:index": set()}
+    assert fake_redis.zsets["timestamps:all"] == {}
+    assert fake_redis.zsets["timestamps:p1"] == {}
+    assert fake_redis.zsets["timestamps:p2"] == {}
+
+
+@pytest.mark.asyncio
+async def test_delete_objects_names_the_batch_and_retries_member_by_member(
+    monkeypatch, caplog
+):
+    """A grouped failure must not read as "the count came up short".
+
+    The grouped command says how many members it removed, not which, so on
+    failure this falls back to exactly the per-key commands -- and says in the
+    log which index and how many members it is retrying.
+    """
+    fake_redis = FakeRedisClient(
+        objects={"p1/k1": b"v", "p1/k2": b"v"},
+        sets={"p1:index": {"k1", "k2"}},
+        zsets={"timestamps:all": {}, "timestamps:p1": {"k1": 1.0, "k2": 2.0}},
+    )
+    original_srem = fake_redis.srem
+    attempts: list[tuple[str, ...]] = []
+
+    async def failing_srem(key, *values):
+        attempts.append(values)
+        if len(values) > 1:
+            raise RuntimeError("CROSSSLOT-ish refusal")
+        return await original_srem(key, *values)
+
+    monkeypatch.setattr(fake_redis, "srem", failing_srem)
+    storage = await _fake_backed_storage(monkeypatch, fake_redis)
+
+    with caplog.at_level("WARNING"):
+        await storage.delete_objects(["p1/k1", "p1/k2"])
+
+    assert attempts == [("k1", "k2"), ("k1",), ("k2",)]
+    assert fake_redis.sets["p1:index"] == set()
+    # The ZREM after it still groups: one member's failure is not the batch's.
+    assert fake_redis.zsets["timestamps:p1"] == {}
+    warning = next(
+        json.loads(str(record.msg))
+        for record in caplog.records
+        if "Grouped index removal failed" in str(record.msg)
+    )
+    assert warning["index"] == "p1:index"
+    assert warning["members"] == 2
+
+
+@pytest.mark.asyncio
+async def test_delete_objects_chunks_a_long_member_list(monkeypatch):
+    from aibrix.storage.redis import _INDEX_REMOVAL_CHUNK
+
+    count = _INDEX_REMOVAL_CHUNK + 1
+    keys = [f"p1/k{index}" for index in range(count)]
+    fake_redis = FakeRedisClient(
+        objects={key: b"v" for key in keys},
+        sets={"p1:index": {f"k{index}" for index in range(count)}},
+        zsets={"timestamps:all": {}, "timestamps:p1": {}},
+    )
+    srem_sizes: list[int] = []
+    original_srem = fake_redis.srem
+
+    async def sized_srem(key, *values):
+        srem_sizes.append(len(values))
+        return await original_srem(key, *values)
+
+    monkeypatch.setattr(fake_redis, "srem", sized_srem)
+    storage = await _fake_backed_storage(monkeypatch, fake_redis)
+
+    await storage.delete_objects(keys)
+
+    assert srem_sizes == [_INDEX_REMOVAL_CHUNK, 1]
+    assert fake_redis.sets["p1:index"] == set()
+
+
+@pytest.mark.asyncio
+async def test_delete_objects_elsewhere_is_still_one_delete_per_key(monkeypatch):
+    """The default stays exactly the per-key path, in order, for every backend."""
+    from aibrix.storage.base import BaseStorage
+    from aibrix.storage.local import LocalStorage
+
+    # Only Redis groups anything; the shared default is the sequential loop.
+    assert "delete_objects" not in vars(LocalStorage)
+    assert "delete_objects" in vars(BaseStorage)
+
+    storage = LocalStorage(base_path="/tmp/aibrix-delete-objects-default")
+    deleted: list[str] = []
+
+    async def recording_delete(key: str) -> None:
+        deleted.append(key)
+
+    monkeypatch.setattr(storage, "delete_object", recording_delete)
+    await storage.delete_objects(["a", "b", "c"])
+
+    assert deleted == ["a", "b", "c"]

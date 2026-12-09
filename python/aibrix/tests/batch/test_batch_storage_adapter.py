@@ -130,6 +130,15 @@ def _structured_log_events(caplog) -> list[dict]:
     return [json.loads(record.getMessage()) for record in caplog.records]
 
 
+def _deleted_keys(mock) -> list[str]:
+    """Every marker key finalize deleted, however many calls it took.
+
+    ``delete_metadata_many`` takes the whole batch, so the old per-key call
+    count is now a length -- the same number, read off the keys themselves.
+    """
+    return [key for call in mock.call_args_list for key in call.args[0]]
+
+
 @pytest.mark.asyncio
 async def test_write_job_output_data_exposes_missing_output_file_ids(mock_storage):
     adapter = BatchStorageAdapter(mock_storage)
@@ -542,7 +551,7 @@ async def test_finalize_job_output_data_emits_stage_metrics(mock_storage, monkey
             new_callable=AsyncMock,
         ) as mock_get_metadata,
         patch(
-            "aibrix.batch.storage.adapter.delete_metadata",
+            "aibrix.batch.storage.adapter.delete_metadata_many",
             new_callable=AsyncMock,
         ),
     ):
@@ -681,8 +690,9 @@ async def test_finalize_job_output_data_corrects_counts_from_metastore(mock_stor
             "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
         ) as mock_get_metadata:
             with patch(
-                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
-            ) as mock_delete_metadata:
+                "aibrix.batch.storage.adapter.delete_metadata_many",
+                new_callable=AsyncMock,
+            ) as mock_delete_many:
                 # Setup mocks
                 mock_list_keys.return_value = (expected_keys, None)
 
@@ -739,7 +749,7 @@ async def test_finalize_job_output_data_corrects_counts_from_metastore(mock_stor
                 assert error_parts == expected_error_parts
 
                 # Verify cleanup - metadata should be deleted for all valid keys
-                assert mock_delete_metadata.call_count == 3
+                assert len(_deleted_keys(mock_delete_many)) == 3
 
 
 @pytest.mark.asyncio
@@ -761,8 +771,9 @@ async def test_finalize_job_output_data_handles_missing_metadata(mock_storage):
             "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
         ) as mock_get_metadata:
             with patch(
-                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
-            ) as mock_delete_metadata:
+                "aibrix.batch.storage.adapter.delete_metadata_many",
+                new_callable=AsyncMock,
+            ) as mock_delete_many:
                 mock_list_keys.return_value = (expected_keys, None)
 
                 # Mock metadata: idx 0 exists, idx 1 missing, idx 2 exists
@@ -789,7 +800,7 @@ async def test_finalize_job_output_data_handles_missing_metadata(mock_storage):
                 )  # only idx 2 had error
 
                 # Should delete metadata for all listed keys, including idx 1
-                assert mock_delete_metadata.call_count == 3
+                assert len(_deleted_keys(mock_delete_many)) == 3
 
 
 @pytest.mark.asyncio
@@ -810,8 +821,9 @@ async def test_finalize_job_output_data_deletes_pending_markers(mock_storage):
             "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
         ) as mock_get_metadata:
             with patch(
-                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
-            ) as mock_delete_metadata:
+                "aibrix.batch.storage.adapter.delete_metadata_many",
+                new_callable=AsyncMock,
+            ) as mock_delete_many:
                 mock_list_keys.return_value = (expected_keys, None)
                 mock_get_metadata.side_effect = [
                     ("output:etag0", True),  # idx 0: done
@@ -822,7 +834,7 @@ async def test_finalize_job_output_data_deletes_pending_markers(mock_storage):
                 await adapter.finalize_job_output_data(batch_job)
 
                 assert batch_job.status.request_counts.completed == 1
-                assert mock_delete_metadata.call_count == 2
+                assert len(_deleted_keys(mock_delete_many)) == 2
 
 
 @pytest.mark.asyncio
@@ -840,8 +852,9 @@ async def test_finalize_job_output_data_handles_empty_metastore(mock_storage):
             "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
         ) as mock_get_metadata:
             with patch(
-                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
-            ) as mock_delete_metadata:
+                "aibrix.batch.storage.adapter.delete_metadata_many",
+                new_callable=AsyncMock,
+            ) as mock_delete_many:
                 # No keys found in metastore
                 mock_list_keys.return_value = ([], None)
 
@@ -859,7 +872,7 @@ async def test_finalize_job_output_data_handles_empty_metastore(mock_storage):
                 mock_get_metadata.assert_not_called()
 
                 # delete_metadata should not be called
-                mock_delete_metadata.assert_not_called()
+                mock_delete_many.assert_not_called()
 
                 # Storage operations should still be called with empty lists
                 assert mock_storage.complete_multipart_upload.call_count == 2
@@ -886,8 +899,9 @@ async def test_finalize_job_output_data_handles_paginated_key_batches(mock_stora
             "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
         ) as mock_get_metadata:
             with patch(
-                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
-            ) as mock_delete_metadata:
+                "aibrix.batch.storage.adapter.delete_metadata_many",
+                new_callable=AsyncMock,
+            ) as mock_delete_many:
                 mock_list_keys.side_effect = [
                     (page_one, "page-2"),
                     (page_two, None),
@@ -938,7 +952,7 @@ async def test_finalize_job_output_data_handles_paginated_key_batches(mock_stora
                 error_call = mock_storage.complete_multipart_upload.call_args_list[1]
                 error_parts = error_call[0][2]
                 assert error_parts == [{"etag": "etag10", "part_number": 10}]
-                assert mock_delete_metadata.call_count == 4
+                assert len(_deleted_keys(mock_delete_many)) == 4
 
 
 class _RangeRecordingRedis(FakeRedisClient):
@@ -1021,8 +1035,9 @@ async def test_finalize_job_output_data_handles_invalid_key_formats(mock_storage
             "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
         ) as mock_get_metadata:
             with patch(
-                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
-            ) as mock_delete_metadata:
+                "aibrix.batch.storage.adapter.delete_metadata_many",
+                new_callable=AsyncMock,
+            ) as mock_delete_many:
                 mock_list_keys.return_value = (keys_with_invalid, None)
 
                 # Only valid keys should get metadata calls
@@ -1047,7 +1062,7 @@ async def test_finalize_job_output_data_handles_invalid_key_formats(mock_storage
 
                 # Should only call metadata operations for valid keys
                 assert mock_get_metadata.call_count == 2
-                assert mock_delete_metadata.call_count == 2
+                assert len(_deleted_keys(mock_delete_many)) == 2
 
 
 @pytest.mark.asyncio
@@ -1076,7 +1091,8 @@ async def test_finalize_job_output_data_no_update_when_counts_match(mock_storage
             "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
         ) as mock_get_metadata:
             with patch(
-                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
+                "aibrix.batch.storage.adapter.delete_metadata_many",
+                new_callable=AsyncMock,
             ):
                 mock_list_keys.return_value = (expected_keys, None)
                 mock_get_metadata.side_effect = [
@@ -1132,7 +1148,8 @@ async def test_finalize_job_output_data_sequential_indices_calculation(mock_stor
             "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
         ) as mock_get_metadata:
             with patch(
-                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
+                "aibrix.batch.storage.adapter.delete_metadata_many",
+                new_callable=AsyncMock,
             ):
                 mock_list_keys.return_value = (expected_keys, None)
                 mock_get_metadata.side_effect = [
@@ -1174,7 +1191,8 @@ async def test_finalize_job_output_data_single_request(mock_storage):
             "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
         ) as mock_get_metadata:
             with patch(
-                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
+                "aibrix.batch.storage.adapter.delete_metadata_many",
+                new_callable=AsyncMock,
             ):
                 mock_list_keys.return_value = (expected_keys, None)
                 mock_get_metadata.side_effect = [("output:etag0", True)]
@@ -1209,7 +1227,8 @@ async def test_finalize_job_output_data_preserves_part_numbers(mock_storage):
             "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
         ) as mock_get_metadata:
             with patch(
-                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
+                "aibrix.batch.storage.adapter.delete_metadata_many",
+                new_callable=AsyncMock,
             ):
                 mock_list_keys.return_value = (expected_keys, None)
                 mock_get_metadata.side_effect = [
@@ -1262,8 +1281,9 @@ async def test_finalize_job_output_data_reroutes_unreadable_output_parts(
             "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
         ) as mock_get_metadata:
             with patch(
-                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
-            ) as mock_delete_metadata:
+                "aibrix.batch.storage.adapter.delete_metadata_many",
+                new_callable=AsyncMock,
+            ) as mock_delete_many:
                 with patch.object(
                     adapter,
                     "_sum_usage_from_output",
@@ -1318,7 +1338,7 @@ async def test_finalize_job_output_data_reroutes_unreadable_output_parts(
         batch_job.status.output_file_id,
         batch_job.status.temp_output_file_id,
     )
-    assert mock_delete_metadata.call_count == 2
+    assert len(_deleted_keys(mock_delete_many)) == 2
 
 
 @pytest.mark.asyncio
@@ -1342,7 +1362,8 @@ async def test_finalize_job_output_data_merges_rerouted_parts_by_part_number(
             "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
         ) as mock_get_metadata:
             with patch(
-                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
+                "aibrix.batch.storage.adapter.delete_metadata_many",
+                new_callable=AsyncMock,
             ):
                 with patch.object(
                     adapter,
@@ -1418,7 +1439,8 @@ async def test_finalize_job_output_data_synthesizes_unreadable_error_parts(
             "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
         ) as mock_get_metadata:
             with patch(
-                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
+                "aibrix.batch.storage.adapter.delete_metadata_many",
+                new_callable=AsyncMock,
             ):
                 with patch.object(
                     adapter,
@@ -1559,13 +1581,18 @@ async def test_finalize_job_output_data_bounds_per_request_fanout(mock_storage):
                 self.in_flight -= 1
 
     reads = _Window()
-    deletes = _Window()
+    deleted: list[list[str]] = []
+
+    async def record_deletes(keys: list[str]) -> None:
+        deleted.append(list(keys))
 
     with patch(
         "aibrix.batch.storage.adapter.list_metastore_keys", new_callable=AsyncMock
     ) as mock_list_keys:
         with patch("aibrix.batch.storage.adapter.get_metadata", reads):
-            with patch("aibrix.batch.storage.adapter.delete_metadata", deletes):
+            with patch(
+                "aibrix.batch.storage.adapter.delete_metadata_many", record_deletes
+            ):
                 mock_list_keys.return_value = (expected_keys, None)
                 mock_storage.complete_multipart_upload.return_value = None
 
@@ -1573,7 +1600,7 @@ async def test_finalize_job_output_data_bounds_per_request_fanout(mock_storage):
 
     # Every request is still read and every marker still deleted.
     assert reads.calls == request_count
-    assert deletes.calls == request_count
     assert batch_job.status.request_counts.completed == request_count
     assert reads.peak == METASTORE_FANOUT_CONCURRENCY
-    assert deletes.peak == METASTORE_FANOUT_CONCURRENCY
+    # Deletes are handed over whole, once: the fan-out is the backend's now.
+    assert deleted == [expected_keys]

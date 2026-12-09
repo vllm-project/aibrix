@@ -15,10 +15,11 @@
 import asyncio
 import time
 from functools import wraps
-from typing import BinaryIO, Optional, TextIO, Union
+from typing import Any, BinaryIO, Optional, TextIO, Union
 
 import aibrix.client.redis as redis
 from aibrix import envs
+from aibrix.logger import init_logger
 from aibrix.metadata.core.metrics.tracking import record_backend_operation
 from aibrix.storage.base import (
     PutObjectOptions,
@@ -26,9 +27,18 @@ from aibrix.storage.base import (
     StorageType,
 )
 from aibrix.storage.base2 import BaseStorage2
+from aibrix.storage.concurrency import gather_bounded
 from aibrix.storage.reader import Reader
 from aibrix.storage.types import StorageListOrdering
 from aibrix.storage.utils import ObjectMetadata
+
+logger = init_logger(__name__)
+
+# Members per grouped index command, so one batch cannot build a command of
+# unbounded size out of a job with a million request markers.
+_INDEX_REMOVAL_CHUNK = 500
+# Data deletes in flight, matching the per-key fan-out this replaced.
+_DELETE_FANOUT_CONCURRENCY = 64
 
 
 class _TrackedRedisPipelineProxy:
@@ -397,6 +407,80 @@ class RedisStorage(BaseStorage2):
             await redis_client.zrem(
                 self._prefixed_key(f"timestamps:{parent_key}"), item_key
             )
+
+    async def delete_objects(self, keys: list[str]) -> None:
+        """Delete many objects, with the index cleanups grouped per parent.
+
+        ``delete_object`` costs three round trips per key (DEL, SREM, ZREM).
+        SREM and ZREM name one key and many members, so a batch collapses
+        into one of each per parent; the DEL stays per key, because a
+        multi-key DEL can be refused when the keys span slots. Order matches
+        ``delete_object``, data before indexes, so the inconsistency a reader
+        can see is the same in kind over a wider window.
+
+        Note that the backend-operation counter counts commands, so it drops
+        here by definition: a grouped SREM is one command, not one per member.
+        """
+        if not keys:
+            return
+        redis_client = await self._get_redis()
+        global_members: list[str] = []
+        members_by_parent: dict[str, list[str]] = {}
+        for key in keys:
+            parent_key, item_key = self._parse_hierarchical_key(key)
+            global_members.append(self._prefixed_key(key))
+            if parent_key is not None:
+                members_by_parent.setdefault(parent_key, []).append(item_key)
+
+        await gather_bounded(
+            [
+                lambda key=key: redis_client.delete(  # type: ignore[misc]
+                    self._prefixed_key(key)
+                )
+                for key in keys
+            ],
+            _DELETE_FANOUT_CONCURRENCY,
+        )
+
+        if global_members:
+            await self._remove_index_members(
+                redis_client.zrem,
+                self._prefixed_key("timestamps:all"),
+                global_members,
+            )
+        for parent_key, item_keys in members_by_parent.items():
+            storage_parent_key = self._prefixed_key(parent_key)
+            await self._remove_index_members(
+                redis_client.srem, f"{storage_parent_key}:index", item_keys
+            )
+            await self._remove_index_members(
+                redis_client.zrem,
+                self._prefixed_key(f"timestamps:{parent_key}"),
+                item_keys,
+            )
+
+    @staticmethod
+    async def _remove_index_members(remove: Any, name: str, members: list[str]) -> None:
+        """One command per chunk; one per member if a chunk fails.
+
+        A grouped command reports how many members it removed, not which, so
+        a failure has nothing to attribute itself to. Retrying member by
+        member raises what a per-key delete would have.
+        """
+        for start in range(0, len(members), _INDEX_REMOVAL_CHUNK):
+            chunk = members[start : start + _INDEX_REMOVAL_CHUNK]
+            try:
+                await remove(name, *chunk)
+                continue
+            except Exception as exc:
+                logger.warning(
+                    "Grouped index removal failed, retrying member by member",
+                    index=name,
+                    members=len(chunk),
+                    error=str(exc),
+                )  # type: ignore[call-arg]
+            for member in chunk:
+                await remove(name, member)
 
     async def list_objects(
         self,

@@ -241,6 +241,21 @@ async def delete_metadata(key: str) -> None:
     await p_metastore.delete_object(key)
 
 
+async def delete_metadata_many(keys: list[str]) -> None:
+    """Delete many metadata keys, letting the backend batch what it can.
+
+    Same keys, order and errors as ``delete_metadata`` on each. Not a fan-out
+    helper: only the backend knows which of its round trips can be grouped.
+    """
+    if p_metastore is None:
+        raise RuntimeError(
+            "Batch metastore not initialized. Call initialize_batch_metastore() first."
+        )
+    if not keys:
+        return
+    await p_metastore.delete_objects(keys)
+
+
 async def lock_request(key: str, expiration_seconds: int = 3600) -> bool:
     """Lock a request for processing.
 

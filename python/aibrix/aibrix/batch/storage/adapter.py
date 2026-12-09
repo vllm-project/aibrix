@@ -26,7 +26,7 @@ from aibrix.batch.job_entity.batch_job import BatchUsage
 from aibrix.batch.storage.batch_metastore import (
     METASTORE_FANOUT_CONCURRENCY,
     METASTORE_LIST_PAGE_SIZE,
-    delete_metadata,
+    delete_metadata_many,
     get_metadata,
     get_metastore_type,
     is_request_done,
@@ -895,13 +895,7 @@ class BatchStorageAdapter:
             # Delete metadata for all listed markers
             if marker_keys:
                 stage_start = time.perf_counter()
-                await gather_bounded(
-                    [
-                        lambda key=key: delete_metadata(key)  # type: ignore[misc]
-                        for key in marker_keys
-                    ],
-                    METASTORE_FANOUT_CONCURRENCY,
-                )
+                await delete_metadata_many(marker_keys)
                 self._emit_finalize_stage_duration(
                     job.job_id,
                     "delete_metastore_keys",
