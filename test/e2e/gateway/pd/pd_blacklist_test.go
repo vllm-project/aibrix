@@ -17,7 +17,6 @@ limitations under the License.
 package e2e
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -25,7 +24,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/prometheus/common/expfmt"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -124,7 +122,7 @@ func TestPDBlacklistVLLM(t *testing.T) {
 	waitForPDDisaggregationRouting(t, modelNameVLLM)
 
 	t.Run("a prefill pod found dead by the probe sweep is avoided until it recovers", func(t *testing.T) {
-		gateways := currentGatewayPods(t, ctx, k8sClient)
+		gateways := framework.GatewayPluginPods(t, ctx, k8sClient)
 		dead := gatewayCounters(t, ctx, k8sClient, gateways,
 			metrics.GatewayPodBlacklistExclusionsTotal, "reason", "probe_dead")
 		recovered := gatewayCounters(t, ctx, k8sClient, gateways,
@@ -149,7 +147,7 @@ func TestPDBlacklistVLLM(t *testing.T) {
 	})
 
 	t.Run("a decode pod answering requests with 503 is blocked", func(t *testing.T) {
-		gateways := currentGatewayPods(t, ctx, k8sClient)
+		gateways := framework.GatewayPluginPods(t, ctx, k8sClient)
 		blocked := gatewayCounters(t, ctx, k8sClient, gateways,
 			metrics.GatewayPodBlacklistExclusionsTotal, "reason", "request_failures")
 
@@ -174,7 +172,7 @@ func TestPDBlacklistVLLM(t *testing.T) {
 	})
 
 	t.Run("with no RoleSet complete the blacklist is ignored", func(t *testing.T) {
-		gateways := currentGatewayPods(t, ctx, k8sClient)
+		gateways := framework.GatewayPluginPods(t, ctx, k8sClient)
 		dead := gatewayCounters(t, ctx, k8sClient, gateways,
 			metrics.GatewayPodBlacklistExclusionsTotal, "reason", "probe_dead")
 		fallbacks := gatewayCounters(t, ctx, k8sClient, gateways,
@@ -194,7 +192,7 @@ func TestPDBlacklistVLLM(t *testing.T) {
 		}
 		after := gatewayCounters(t, ctx, k8sClient, gateways,
 			metrics.GatewayPodBlacklistFallbackTotal, "reason", "roleset_incomplete")
-		require.GreaterOrEqual(t, sumCounters(after)-sumCounters(fallbacks), float64(blacklistCheckRequests),
+		require.GreaterOrEqual(t, framework.SumCounters(after)-framework.SumCounters(fallbacks), float64(blacklistCheckRequests),
 			"every request was routed with the blacklist ignored as roleset_incomplete")
 	})
 }
@@ -274,62 +272,13 @@ func waitForPrefillPod(t *testing.T, ctx context.Context, pod string) {
 	require.NoError(t, err, "the gateway never routed to prefill pod %s again", pod)
 }
 
-// currentGatewayPods is the gateway-plugins pods that are running and not on their way out, as
-// after a rollout an old replica can still be terminating.
-func currentGatewayPods(t *testing.T, ctx context.Context, client *kubernetes.Clientset) []corev1.Pod {
-	t.Helper()
-	var current []corev1.Pod
-	for _, pod := range listGatewayPluginPods(t, ctx, client) {
-		if pod.DeletionTimestamp == nil {
-			current = append(current, pod)
-		}
-	}
-	require.NotEmpty(t, current)
-	return current
-}
-
 // gatewayCounters reads, on each gateway replica, the sum of the counter's series for the vLLM
 // PD model whose label has the given value. A series not emitted yet reads as 0.
 func gatewayCounters(
 	t *testing.T, ctx context.Context, client *kubernetes.Clientset, gateways []corev1.Pod, metric, label, value string,
 ) map[string]float64 {
 	t.Helper()
-	counters, err := scrapeGatewayCounters(ctx, client, gateways, metric, label, value)
-	require.NoError(t, err)
-	return counters
-}
-
-func scrapeGatewayCounters(
-	ctx context.Context, client *kubernetes.Clientset, gateways []corev1.Pod, metric, label, value string,
-) (map[string]float64, error) {
-	counters := make(map[string]float64, len(gateways))
-	for _, gw := range gateways {
-		raw, err := client.CoreV1().Pods(gatewayNamespace).ProxyGet(
-			"http", gw.Name, gatewayPluginsMetricsPort, gatewayPluginsMetricsPath, nil,
-		).DoRaw(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("scrape %s: %w", gw.Name, err)
-		}
-		var parser expfmt.TextParser
-		families, err := parser.TextToMetricFamilies(bytes.NewReader(raw))
-		if err != nil {
-			return nil, fmt.Errorf("parse metrics from %s: %w", gw.Name, err)
-		}
-		var sum float64
-		if family, ok := families[metric]; ok {
-			for _, m := range family.GetMetric() {
-				labels := map[string]string{}
-				for _, l := range m.GetLabel() {
-					labels[l.GetName()] = l.GetValue()
-				}
-				if labels["model"] == modelNameVLLM && labels[label] == value {
-					sum += m.GetCounter().GetValue()
-				}
-			}
-		}
-		counters[gw.Name] = sum
-	}
-	return counters, nil
+	return framework.GatewayCounters(t, ctx, client, gateways, blacklistCounterSeries(metric, label, value))
 }
 
 // waitForCounterOnEveryReplica polls until the counter has grown by at least delta from
@@ -339,33 +288,10 @@ func waitForCounterOnEveryReplica(
 	metric, label, value string, baseline map[string]float64, delta float64, tick func(),
 ) {
 	t.Helper()
-	var last map[string]float64
-	err := wait.PollUntilContextTimeout(ctx, time.Second, blacklistWaitTimeout, true,
-		func(ctx context.Context) (bool, error) {
-			if tick != nil {
-				tick()
-			}
-			counters, err := scrapeGatewayCounters(ctx, client, gateways, metric, label, value)
-			if err != nil {
-				t.Logf("%v", err)
-				return false, nil
-			}
-			last = counters
-			for _, gw := range gateways {
-				if counters[gw.Name]-baseline[gw.Name] < delta {
-					return false, nil
-				}
-			}
-			return true, nil
-		})
-	require.NoError(t, err, "%s{%s=%q} did not grow by %v on every gateway replica: baseline %v, last %v",
-		metric, label, value, delta, baseline, last)
+	framework.WaitForCounterOnEveryReplica(t, ctx, client, gateways, blacklistCounterSeries(metric, label, value),
+		baseline, delta, blacklistWaitTimeout, tick)
 }
 
-func sumCounters(counters map[string]float64) float64 {
-	var sum float64
-	for _, v := range counters {
-		sum += v
-	}
-	return sum
+func blacklistCounterSeries(metric, label, value string) framework.CounterSeries {
+	return framework.CounterSeries{Metric: metric, Model: modelNameVLLM, Label: label, Value: value}
 }
