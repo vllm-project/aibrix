@@ -1640,3 +1640,132 @@ func TestAddRequestCountLoserWaitsForWinner(t *testing.T) {
 
 	waitFor(winnerDone, "winning AddRequestCount did not return")
 }
+
+type countingRequestTracker struct {
+	addCalls   atomic.Int64
+	doneCalls  atomic.Int64
+	traceCalls atomic.Int64
+}
+
+func (c *countingRequestTracker) AddRequestCount(*types.RoutingContext, string, string) int64 {
+	c.addCalls.Add(1)
+	return 0
+}
+
+func (c *countingRequestTracker) DoneRequestCount(*types.RoutingContext, string, string, int64) {
+	c.doneCalls.Add(1)
+}
+
+func (c *countingRequestTracker) DoneRequestTrace(*types.RoutingContext, string, string, int64, int64, int64) {
+	c.traceCalls.Add(1)
+}
+
+type recordingOutputPredictor struct {
+	mu     sync.Mutex
+	traces [][2]int
+}
+
+func (p *recordingOutputPredictor) Predict(int) int { return 1 }
+
+func (p *recordingOutputPredictor) AddTrace(inputTokens, outputTokens int, _ int32) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.traces = append(p.traces, [2]int{inputTokens, outputTokens})
+}
+
+func TestStore_RequestTrackers_RegisterAndConcurrency(t *testing.T) {
+	store := &Store{}
+
+	t1 := &countingRequestTracker{}
+	t2 := &countingRequestTracker{}
+
+	// Nil registrations are safe no-ops.
+	store.RegisterRequestTracker(nil)
+
+	store.RegisterRequestTracker(t1)
+	store.RegisterRequestTracker(t2)
+
+	store.AddRequestCount(nil, "r1", "m1")
+	store.DoneRequestCount(nil, "r1", "m1", 0)
+	store.DoneRequestTrace(nil, "r2", "m1", 10, 20, 0)
+	require.Equal(t, int64(1), t1.addCalls.Load())
+	require.Equal(t, int64(1), t1.doneCalls.Load())
+	require.Equal(t, int64(1), t1.traceCalls.Load())
+	require.Equal(t, int64(1), t2.addCalls.Load())
+	require.Equal(t, int64(1), t2.doneCalls.Load())
+	require.Equal(t, int64(1), t2.traceCalls.Load())
+
+	// Concurrent RegisterRequestTracker alongside hot-path Add/Done/Trace calls must be -race clean.
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			store.RegisterRequestTracker(&countingRequestTracker{})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 400; i++ {
+			store.AddRequestCount(nil, "r-conc", "m1")
+			store.DoneRequestCount(nil, "r-conc", "m1", 0)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 400; i++ {
+			store.DoneRequestTrace(nil, "r-trace", "m1", 10, 20, 0)
+		}
+	}()
+	wg.Wait()
+}
+
+func TestStore_DoneRequestTrace_OutputPredictorGuard(t *testing.T) {
+	store := &Store{}
+	predictor := &recordingOutputPredictor{}
+	store.metaModels.Store("m1", &Model{OutputPredictor: predictor})
+
+	// (0, 0): streaming without include_usage / overflowed response -> skipped.
+	store.DoneRequestTrace(nil, "r-zero", "m1", 0, 0, 0)
+	// Embeddings / zero output -> skipped.
+	store.DoneRequestTrace(nil, "r-no-out", "m1", 120, 0, 0)
+	// Missing input / partial Anthropic delta -> skipped.
+	store.DoneRequestTrace(nil, "r-no-in", "m1", 0, 40, 0)
+	// Bogus negative usage -> skipped.
+	store.DoneRequestTrace(nil, "r-neg-out", "m1", 50, -5, 0)
+	store.DoneRequestTrace(nil, "r-neg-in", "m1", -1, 50, 0)
+
+	// Mid-stream SSE error with partial usage (RespError == true) -> skipped.
+	errCtx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "r-err", "")
+	errCtx.RespError = true
+	store.DoneRequestTrace(errCtx, "r-err", "m1", 100, 25, 0)
+	errCtx.Delete()
+
+	// Multi-candidate requests (N > 1 or BestOf > 1) sum completion tokens across choices -> skipped.
+	multiNCtx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "r-n", "")
+	multiNCtx.N = 4
+	store.DoneRequestTrace(multiNCtx, "r-n", "m1", 100, 400, 0)
+	multiNCtx.Delete()
+
+	bestOfCtx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "r-bestof", "")
+	bestOfCtx.BestOf = 2
+	store.DoneRequestTrace(bestOfCtx, "r-bestof", "m1", 100, 200, 0)
+	bestOfCtx.Delete()
+
+	require.Empty(t, predictor.traces, "zero, negative, partial, errored, or multi-candidate traces must not poison OutputPredictor")
+
+	// Valid single-candidate positive usage (default 0, explicit 1, or nil context) -> recorded.
+	okCtx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "r-ok", "")
+	store.DoneRequestTrace(okCtx, "r-ok", "m1", 128, 64, 0)
+	okCtx.Delete()
+
+	singleCtx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "r-single", "")
+	singleCtx.N = 1
+	singleCtx.BestOf = 1
+	store.DoneRequestTrace(singleCtx, "r-single", "m1", 64, 32, 0)
+	singleCtx.Delete()
+
+	store.DoneRequestTrace(nil, "r-ok-nil", "m1", 32, 16, 0)
+
+	require.Equal(t, [][2]int{{128, 64}, {64, 32}, {32, 16}}, predictor.traces)
+}

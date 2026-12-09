@@ -62,6 +62,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 
 	var model string
 	var stream bool
+	var bodyMeta requestBodyMeta
 	var routingAlgorithm types.RoutingAlgorithm
 	var errRes *extProcPb.ProcessingResponse
 
@@ -76,7 +77,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		}
 	} else {
 		// Use existing JSON validation for other endpoints
-		model, stream, errRes = validateRequestBody(requestID, requestPath, body.RequestBody.GetBody(), user)
+		model, stream, bodyMeta, errRes = validateRequestBodyWithMeta(requestID, requestPath, body.RequestBody.GetBody(), user)
 		if errRes != nil {
 			return errRes, model, stream, term
 		}
@@ -85,6 +86,8 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 
 	routingCtx.Model = model
 	routingCtx.Stream = stream
+	routingCtx.N = bodyMeta.n
+	routingCtx.BestOf = bodyMeta.bestOf
 	routingCtx.InitReqBody(body.RequestBody.GetBody())
 	if base, ok := s.cache.ModelBaseModel(model); ok {
 		routingCtx.BaseModel = base

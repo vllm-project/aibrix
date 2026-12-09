@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -400,6 +401,9 @@ func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.Routin
 		var final bool
 		usage, final, streamRes = processStreamingResponse(requestID, b.ResponseBody.GetBody(), b.ResponseBody.EndOfStream)
 		if streamRes != nil {
+			if streamRes.GetImmediateResponse() != nil {
+				routerCtx.RespError = true
+			}
 			complete = true
 			return streamRes, complete, usage
 		}
@@ -411,12 +415,18 @@ func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.Routin
 		if isLanguageRequest(routerCtx.ReqPath) {
 			processingRes, complete, usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens = processLanguageResponseWithPassThrough(requestID, b, passThroughSlot)
 			if processingRes != nil {
+				if processingRes.GetImmediateResponse() != nil {
+					routerCtx.RespError = true
+				}
 				return processingRes, complete, usage
 			}
 		} else if videoResp, videoComplete, handled := s.handleVideoJobResponseBody(ctx, requestID, routerCtx, b); handled {
 			// Video create/status responses carry ids the client must never see, so
 			// they are held and rewritten instead of forwarded as-is. /content and
 			// /v1/videos/sync are not handled here: they keep streaming untouched.
+			if isErrorImmediateResponse(videoResp) {
+				routerCtx.RespError = true
+			}
 			return videoResp, videoComplete, usage
 		}
 	}
@@ -520,6 +530,11 @@ func isLanguageRequest(requestPath string) bool {
 		}
 	}
 	return true
+}
+
+func isErrorImmediateResponse(resp *extProcPb.ProcessingResponse) bool {
+	imm := resp.GetImmediateResponse()
+	return imm != nil && int(imm.GetStatus().GetCode()) >= http.StatusBadRequest
 }
 
 // passThroughOversizeResponse forwards an over-cap non-streamed response body unchanged. The
