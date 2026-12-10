@@ -37,9 +37,14 @@ from aibrix.batch.job_entity import (
     RequestCountStats,
     TypeMeta,
 )
+from aibrix.batch.storage.adapter import RequestPersistenceTiming
 from aibrix.batch.worker import SingleJobRunner
 from aibrix.context.infra import InfrastructureContext
 from aibrix.metadata.core.metrics import Emitter, metrics_names
+
+
+def _persistence_timing() -> RequestPersistenceTiming:
+    return RequestPersistenceTiming()
 
 
 def _make_job(total: int) -> BatchJob:
@@ -513,6 +518,7 @@ def _patch_storage(monkeypatch, requests, done: Optional[set[int]] = None):
     async def write_job_output_data(_job, request_index, output_data):
         outputs[request_index] = output_data
         done.add(request_index)
+        return _persistence_timing()
 
     async def is_request_done(_job, request_index):
         return request_index in done
@@ -615,7 +621,7 @@ async def test_execute_request_sends_client_request_timeout(monkeypatch):
         return await send(request)
 
     async def write_job_output_data(_job, _request_index, _output_data):
-        return None
+        return _persistence_timing()
 
     channel.send = recording_send
     monkeypatch.setattr(
@@ -694,6 +700,7 @@ async def test_execute_worker_reconciles_storage_done_requests(monkeypatch):
     async def write_job_output_data(_job, request_index, output_data):
         done.add(request_index)
         outputs[request_index] = output_data
+        return _persistence_timing()
 
     monkeypatch.setattr(
         base_module.storage, "write_job_output_data", write_job_output_data
@@ -746,7 +753,7 @@ async def test_execute_worker_emits_usage_metrics_in_concurrent_path(monkeypatch
             yield dict(request)
 
     async def write_job_output_data(_job, _request_index, _output_data):
-        return None
+        return _persistence_timing()
 
     async def is_request_done(_job, _request_index):
         return False
