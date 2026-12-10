@@ -178,7 +178,7 @@ func TestCreateRoleSetNilTemplate(t *testing.T) {
 
 	reconciler := &StormServiceReconciler{}
 
-	_, err := reconciler.createRoleSet(stormService, 1, "test-revision", nil)
+	_, err := reconciler.createRoleSet(stormService, 1, "test-revision", nil, nil)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "bad stormService template: nil")
 }
@@ -499,7 +499,7 @@ func TestCreateRoleSet(t *testing.T) {
 		},
 	}
 
-	created, err := reconciler.createRoleSet(stormService, 2, "test-revision", nil)
+	created, err := reconciler.createRoleSet(stormService, 2, "test-revision", nil, nil)
 	assert.NoError(t, err)
 	assert.Equal(t, 2, created)
 
