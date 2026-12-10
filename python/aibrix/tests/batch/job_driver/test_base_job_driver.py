@@ -671,7 +671,7 @@ def test_dispatch_telemetry_enabled_uses_env_switch(monkeypatch):
     assert base_module._telemetry_interval_seconds() == 12.5
 
 
-def test_request_usage_metrics_emit_when_request_finishes(monkeypatch):
+def test_request_usage_metrics_emit_deltas_once_per_flush(monkeypatch):
     job = _make_job()
     driver = _make_driver(job)
     metric_calls: list[tuple[str, float, tuple[str, ...]]] = []
@@ -687,7 +687,7 @@ def test_request_usage_metrics_emit_when_request_finishes(monkeypatch):
 
     monkeypatch.setattr(Emitter, "counter", _record_counter)
 
-    emitted_usage = driver._accumulate_usage(
+    driver._accumulate_usage(
         job.job_id,
         "req-1",
         {
@@ -697,9 +697,11 @@ def test_request_usage_metrics_emit_when_request_finishes(monkeypatch):
             "completion_tokens_details": {"reasoning_tokens": 3},
         },
     )
-    driver._emit_request_usage_metrics(job, emitted_usage)
+    driver._emit_request_usage_metrics(job)
 
-    duplicate_usage = driver._accumulate_usage(
+    # A retried custom_id is already deduped by _accumulate_usage, so the
+    # totals do not move and a second flush must emit nothing at all.
+    driver._accumulate_usage(
         job.job_id,
         "req-1",
         {
@@ -707,7 +709,7 @@ def test_request_usage_metrics_emit_when_request_finishes(monkeypatch):
             "completion_tokens": 7,
         },
     )
-    driver._emit_request_usage_metrics(job, duplicate_usage)
+    driver._emit_request_usage_metrics(job)
 
     assert metric_calls == [
         (
@@ -731,6 +733,29 @@ def test_request_usage_metrics_emit_when_request_finishes(monkeypatch):
             base_tags,
         ),
     ]
+
+    # Two more requests, then one flush: the counters carry the batch's delta,
+    # not the job's running total, so summing them downstream still lands on
+    # the job total however coarsely the flush happens.
+    metric_calls.clear()
+    for custom_id in ("req-2", "req-3"):
+        driver._accumulate_usage(
+            job.job_id,
+            custom_id,
+            {"prompt_tokens": 2, "completion_tokens": 1},
+        )
+    driver._emit_request_usage_metrics(job)
+
+    assert [(call[0], call[1]) for call in metric_calls] == [
+        (metrics_names.METRIC_METADATA_BATCH_JOBDRIVER_REQUEST_USAGE_TOKENS, 4),
+        (metrics_names.METRIC_METADATA_BATCH_JOBDRIVER_REQUEST_USAGE_TOKENS, 2),
+        (metrics_names.METRIC_METADATA_BATCH_JOBDRIVER_REQUEST_CACHED_TOKENS, 0),
+        (metrics_names.METRIC_METADATA_BATCH_JOBDRIVER_REQUEST_REASONING_TOKENS, 0),
+    ]
+    # Emitted totals across every flush equal the job's own running total.
+    usage = driver._usage
+    assert usage is not None
+    assert (usage.input_tokens, usage.output_tokens) == (11 + 4, 7 + 2)
 
 
 @pytest.mark.asyncio

@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"strings"
 	"unicode/utf8"
@@ -54,7 +55,39 @@ type chatReqMinimal struct {
 	StreamOptions struct {
 		IncludeUsage bool `json:"include_usage"`
 	} `json:"stream_options"`
-	Messages []chatMessage `json:"messages"`
+	Messages []chatMessage   `json:"messages"`
+	N        json.RawMessage `json:"n"`
+	BestOf   json.RawMessage `json:"best_of"`
+}
+
+// requestBodyMeta carries optional per-request parameters parsed during
+// validateRequestBodyWithMeta without requiring a second JSON pass.
+type requestBodyMeta struct {
+	n      int
+	bestOf int
+}
+
+// parseOptionalPositiveInt parses a JSON positive integer token (e.g. "2") with
+// zero allocations on all inputs (valid or malformed), returning 0 on absent, null,
+// non-integer (floats, strings, booleans), non-positive, or overflowing values so
+// gateway validation never rejects payloads the engine handles.
+func parseOptionalPositiveInt(raw json.RawMessage) int {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] < '1' || trimmed[0] > '9' {
+		return 0
+	}
+	var v int
+	for _, b := range trimmed {
+		if b < '0' || b > '9' {
+			return 0
+		}
+		d := int(b - '0')
+		if v > (math.MaxInt-d)/10 {
+			return 0
+		}
+		v = v*10 + d
+	}
+	return v
 }
 
 // responsesReqMinimal captures the fields needed to route and validate an OpenAI
@@ -144,17 +177,23 @@ type responsesInputItem struct {
 // (see util.BuildPromptText), the same way for every path.
 // nolint:nakedret
 func validateRequestBody(requestID, requestPath string, requestBody []byte, user utils.User) (model string, stream bool, errRes *extProcPb.ProcessingResponse) {
+	model, stream, _, errRes = validateRequestBodyWithMeta(requestID, requestPath, requestBody, user)
+	return
+}
+
+// nolint:nakedret
+func validateRequestBodyWithMeta(requestID, requestPath string, requestBody []byte, user utils.User) (model string, stream bool, meta requestBodyMeta, errRes *extProcPb.ProcessingResponse) {
 	path := pathWithoutQuery(requestPath)
 	switch path {
 	// Text generation
 	case PathChatCompletions, PathMessages, PathMessagesCountTokens:
-		model, stream, errRes = validateChatRequest(requestID, path, requestBody, user)
+		model, stream, meta, errRes = validateChatRequestWithMeta(requestID, path, requestBody, user)
 	case PathChatCompletionsBatch:
 		model, errRes = validateChatBatchRequest(requestID, requestBody)
 	case PathResponses:
 		model, stream, errRes = validateResponsesRequest(requestID, requestBody)
 	case PathCompletions:
-		model, stream, errRes = validateCompletionRequest(requestID, requestBody, user)
+		model, stream, meta, errRes = validateCompletionRequestWithMeta(requestID, requestBody, user)
 
 	// Embeddings, ranking, classification and scoring
 	case PathEmbeddings:
@@ -222,6 +261,12 @@ func validateRequestBody(requestID, requestPath string, requestBody []byte, user
 // validateChatRequest parses and validates a chat completions (or Anthropic-style messages) request body.
 // nolint:nakedret
 func validateChatRequest(requestID, requestPath string, requestBody []byte, user utils.User) (model string, stream bool, errRes *extProcPb.ProcessingResponse) {
+	model, stream, _, errRes = validateChatRequestWithMeta(requestID, requestPath, requestBody, user)
+	return
+}
+
+// nolint:nakedret
+func validateChatRequestWithMeta(requestID, requestPath string, requestBody []byte, user utils.User) (model string, stream bool, meta requestBodyMeta, errRes *extProcPb.ProcessingResponse) {
 	// Single-pass minimal unmarshal: avoids the openai SDK's reflection-heavy
 	// apijson decoder and gjson parsing, and eliminates the previous redundant
 	// map[string]json.RawMessage unmarshal used only for stream-field detection.
@@ -234,6 +279,10 @@ func validateChatRequest(requestID, requestPath string, requestBody []byte, user
 	model = req.Model
 	if errRes = validateChatMessages(requestID, req.Messages); errRes != nil {
 		return
+	}
+	if requestPath == PathChatCompletions {
+		meta.n = parseOptionalPositiveInt(req.N)
+		meta.bestOf = parseOptionalPositiveInt(req.BestOf)
 	}
 	if req.Stream != nil {
 		stream = *req.Stream
@@ -337,12 +386,20 @@ func validateResponsesRequest(requestID string, requestBody []byte) (model strin
 // validateCompletionRequest parses and validates a legacy completions request body.
 // nolint:nakedret
 func validateCompletionRequest(requestID string, requestBody []byte, user utils.User) (model string, stream bool, errRes *extProcPb.ProcessingResponse) {
+	model, stream, _, errRes = validateCompletionRequestWithMeta(requestID, requestBody, user)
+	return
+}
+
+// nolint:nakedret
+func validateCompletionRequestWithMeta(requestID string, requestBody []byte, user utils.User) (model string, stream bool, meta requestBodyMeta, errRes *extProcPb.ProcessingResponse) {
 	var req struct {
 		Model         string `json:"model"`
 		Stream        bool   `json:"stream"`
 		StreamOptions struct {
 			IncludeUsage bool `json:"include_usage"`
 		} `json:"stream_options"`
+		N      json.RawMessage `json:"n"`
+		BestOf json.RawMessage `json:"best_of"`
 	}
 	if err := sonic.Unmarshal(requestBody, &req); err != nil {
 		logRequestBodyParseFailure(requestID, PathCompletions, "error to unmarshal completions object", err, requestBody)
@@ -351,6 +408,8 @@ func validateCompletionRequest(requestID string, requestBody []byte, user utils.
 	}
 	model = req.Model
 	stream = req.Stream
+	meta.n = parseOptionalPositiveInt(req.N)
+	meta.bestOf = parseOptionalPositiveInt(req.BestOf)
 	// Without stream_options.include_usage the engine sends no usage chunk, so a
 	// TPM-limited user's streamed tokens would never be metered. Mirror the check
 	// validateChatRequest applies to /v1/chat/completions.

@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"sync"
 	"sync/atomic"
@@ -166,7 +167,23 @@ type RoutingContext struct {
 	RequestEndTime time.Time  // Time when the routing is done and sent to inference engine.
 	PendingLoad    float64    // Normalized pending load of request, available after AddRequestCount call. See cache.PendingLoadProvider
 	TraceTerm      int64      // Trace term identifier, available after AddRequestCount call.
-	RoutedTime     time.Time  // Time consumed during routing.
+	// Deprecated: use GetRoutingDelay instead; RoutedTime is written without
+	// synchronization in SetTargetPod and kept only for struct compatibility.
+	RoutedTime       time.Time
+	routedDelayNanos atomic.Int64 // Encoded routing delay: 0 = unset, v > 0 = time.Duration(v - 1).
+
+	// N and BestOf capture the request's optional candidate-count parameters (`n`,
+	// `best_of`) for text-generation endpoints, or 0 when omitted/invalid.
+	N      int
+	BestOf int
+
+	// RespError is true when upstream response headers or response-body processing
+	// failed. Kept on RoutingContext (in addition to gateway-private
+	// processState.isRespError) because cache/RequestTracker callbacks such as
+	// DoneRequestTrace only receive *RoutingContext, and body-phase errors after
+	// 200 headers (malformed SSE, fake-200 error payloads) set RespError without
+	// flipping processState.isRespError.
+	RespError bool
 
 	// PrefixMatchText is the prefix-match key prefix-matching policies hash: the
 	// prompt fields of a JSON body as canonical text (util.PromptText.Key). The gateway
@@ -308,6 +325,11 @@ func (r *RoutingContext) SetOutputPredictor(predictor OutputPredictor) (old Outp
 // Delete resolves all waiting TargetPod() calls and releases the RoutingContext to the pool.
 func (r *RoutingContext) Delete() {
 	r.SetTargetPod(nil) // Unblock waiting TargetPod() call
+	if r.targetPodSet != nil {
+		// Wait for any concurrent SetTargetPod that won the CAS to finish
+		// publishing RoutedTime and routedDelayNanos before recycling to the pool.
+		<-r.targetPodSet
+	}
 	requestPool.Put(r)
 }
 
@@ -438,7 +460,18 @@ func (r *RoutingContext) AdmitTarget(pod *v1.Pod) error {
 // SetTargetPod sets the target pod of the routing context. All routers call this to set the target pod.
 func (r *RoutingContext) SetTargetPod(pod *v1.Pod) {
 	if r.targetPod.CompareAndSwap(nilPod, pod) { // Use CompareAndSwap to ensure close channel only once
-		r.RoutedTime = time.Now()
+		now := time.Now()
+		r.RoutedTime = now
+		var delay time.Duration
+		if !r.RequestTime.IsZero() {
+			delay = now.Sub(r.RequestTime)
+			if delay < 0 {
+				delay = 0
+			} else if delay == math.MaxInt64 {
+				delay = math.MaxInt64 - 1
+			}
+		}
+		r.routedDelayNanos.Store(int64(delay) + 1)
 		close(r.targetPodSet)
 	}
 }
@@ -465,10 +498,13 @@ func (r *RoutingContext) TargetPod() *v1.Pod {
 			r.SetError(r.Err())
 		case <-r.targetPodSet: // No blocking if targetPod is set after last "targetPod == nil"
 		}
-		targetPod = r.targetPod.Load()
 	}
-
-	return targetPod
+	if r.targetPodSet != nil {
+		// Synchronize with SetTargetPod so RoutedTime and routedDelayNanos are
+		// visible once TargetPod returns even on the fast path or CAS-loss path.
+		<-r.targetPodSet
+	}
+	return r.targetPod.Load()
 }
 
 func (r *RoutingContext) TargetPort() int {
@@ -547,10 +583,25 @@ func (r *RoutingContext) CanDoneTrace() bool {
 // GetRoutingDelay returns the time duration used for routing the request.
 // Returns 0 if routing did not complete (e.g., prefill failure before SetTargetPod was called).
 func (r *RoutingContext) GetRoutingDelay() time.Duration {
+	if r == nil {
+		return 0
+	}
+	if encoded := r.routedDelayNanos.Load(); encoded > 0 {
+		return time.Duration(encoded - 1)
+	}
+	// Contexts initialized by NewRoutingContext/reset publish routing delay via
+	// routedDelayNanos; avoid reading RoutedTime there so concurrent SetTargetPod
+	// cannot race with GetRoutingDelay.
+	if r.targetPodSet != nil {
+		return 0
+	}
 	if r.RoutedTime.IsZero() {
 		return 0
 	}
-	return r.RoutedTime.Sub(r.RequestTime)
+	if d := r.RoutedTime.Sub(r.RequestTime); d > 0 {
+		return d
+	}
+	return 0
 }
 
 func (r *RoutingContext) targetAddress(pod *v1.Pod) string {
@@ -643,7 +694,11 @@ func (r *RoutingContext) reset(ctx context.Context, algorithms RoutingAlgorithm,
 	r.PrefillStartTime = time.Time{}
 	r.PrefillEndTime = time.Time{}
 	r.FirstTokenTime = time.Time{}
-	// RoutedTime will not be reset, it must before ReqeustTime at this time.
+	r.RoutedTime = time.Time{}
+	r.routedDelayNanos.Store(0)
+	r.N = 0
+	r.BestOf = 0
+	r.RespError = false
 
 	r.Span = nil
 	r.RespHeaders = map[string]string{}

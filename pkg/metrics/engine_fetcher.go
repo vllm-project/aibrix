@@ -23,6 +23,7 @@ import (
 	"maps"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -320,6 +321,9 @@ func (ef *EngineMetricsFetcher) fetchTypedMetrics(ctx context.Context, endpoint,
 
 	// Process each requested metric
 	for _, metricName := range metricsToProcess {
+		if skipAliasedEngineMetric(metricName, result.EngineType, metricsToProcess) {
+			continue
+		}
 		metricDef, exists := Metrics[metricName]
 		if !exists {
 			result.Errors = append(result.Errors, fmt.Errorf("metric %s not found in central registry", metricName))
@@ -434,6 +438,30 @@ func resolveRawMetricName(families map[string]*dto.MetricFamily, defaultName, pr
 		return preferredName
 	}
 	return defaultName
+}
+
+// skipAliasedEngineMetric reports whether metricName is a redundant alias of another
+// metric already present in requested on engineType. InterTokenLatencySeconds and
+// TimePerOutputTokenSeconds are distinct histograms on vLLM (per-token ITL vs legacy
+// TPOT), but map to the same raw histogram on SGLang and TensorRT-LLM; skipping the
+// alias in bulk scrapes prevents duplicate parsing, cache storage, 1m mean history,
+// and Prometheus emission while preserving single-metric callers that request only
+// InterTokenLatencySeconds.
+func skipAliasedEngineMetric(metricName, engineType string, requested []string) bool {
+	if metricName != InterTokenLatencySeconds {
+		return false
+	}
+	itlDef, ok1 := Metrics[InterTokenLatencySeconds]
+	tpotDef, ok2 := Metrics[TimePerOutputTokenSeconds]
+	if !ok1 || !ok2 {
+		return false
+	}
+	itlRaw, ok1 := itlDef.EngineMetricsNameMapping[engineType]
+	tpotRaw, ok2 := tpotDef.EngineMetricsNameMapping[engineType]
+	if !ok1 || !ok2 || itlRaw != tpotRaw {
+		return false
+	}
+	return slices.Contains(requested, TimePerOutputTokenSeconds)
 }
 
 // rawFamiliesToParse returns the engine's raw metric families that FetchAllTypedMetrics
