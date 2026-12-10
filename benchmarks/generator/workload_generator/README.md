@@ -283,6 +283,43 @@ Use [client](../../client/README.md) to test the generated trace locally.
 
 
 
+## Fit a traffic pattern to a real trace
+
+The synthetic patterns above are chosen by hand, so the burstiness of a synthetic workload is an assumption. `trace_profiler` measures it instead: point it at a real trace and it reports the arrival shape and emits the `--traffic-pattern-config` that fits it.
+
+```shell
+python -m generator.workload_generator.trace_profiler $TRACE_FILE --hours 24 --emit traffic-config.json
+```
+
+Then feed the emitted file back in:
+
+```shell
+python -m generator.workload_generator.workload_generator \
+    --prompt-file $PROMPT_FILE \
+    --interval-ms 1000 \
+    --duration-ms 300000 \
+    --trace-type synthetic \
+    --traffic-pattern-config traffic-config.json \
+    --tokenizer "Qwen/Qwen2.5-Coder-7B-Instruct" \
+    --output-dir "./output" --output-format jsonl
+```
+
+Trace layouts are detected from the header, so Azure LLM/LMM (`TIMESTAMP,ContextTokens,GeneratedTokens`), BurstGPT (`Timestamp,Request tokens,Response tokens`), Mooncake jsonl (`timestamp,input_length,output_length`) and this generator's own jsonl output all work. Reading streams and stops at `--hours`, so one day of a multi-GB trace costs one day of parsing; pass `--hours 0` for the whole file.
+
+### What it reports
+
+Besides the measured rates and length mix, it names the arrival shape — `flat`, `diurnal`, `micro_bursty`, `bursty`, `spiky`, `plateau`, `onoff`, or `too_few_bursts` — and explains the consequence. Three of the measurements are worth knowing about:
+
+- **The bin width adapts.** A trace averaging 0.04 req/s puts about one arrival in a 30 s bin, so every bin is noise and burst detection returns one "burst" per active bin; a trace averaging 29 req/s puts 900 in the same bin and smooths real bursts away. `--bin` is a lower bound, widened until a typical bin holds enough arrivals.
+- **Burstiness is measured conditional on the local rate.** The CV of raw inter-arrival times over a varying trace mixes a slow stretch with a fast one and reads above 1 even when every stretch is Poisson. Putting that number into `noise` would count the same variance twice, once as noise and again as the pattern.
+- **A window is not the trace.** When the read stops at `--hours`, the profile says so. The first day of a two-month trace can have a different shape from the rest of it.
+
+### When the synthetic model cannot reproduce the trace
+
+`--trace-type synthetic` generates `rate(t) = A·sin(ωt) + B + N(0, σ²)` (see [distribution.py](distribution.py)). Staying non-negative requires `A ≤ B`, which bounds the peak at twice the mean, and a sine is above its own mean half the time. A trace whose peak is 10× its mean, or which is idle 80% of the time, is not a sine at any `(A, B, period)`.
+
+The profiler checks both properties against the trace and prints the mismatch. It still writes a fitted config, but the fit is smoother than the trace — which is the optimistic direction for whatever is being benchmarked, so the mismatch is worth reading. For example, BurstGPT over its full extent is above its own mean 20% of the time and goes fully idle; a fitted sine reproduces neither.
+
 ## Utility for workload manipulation
 ### Concatenate workload files
 ```bash

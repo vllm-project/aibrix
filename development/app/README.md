@@ -383,13 +383,14 @@ closed-form step. Tests check that this matches stepping one at a time.
 
 ### Profiles
 
-Every coefficient is an estimate, not a measurement:
+Unless the Basis column says the profile was measured, every coefficient is an estimate:
 
 | Profile | Use | Basis |
 |---|---|---|
 | `toy` | Unit tests | Round numbers that are easy to check by hand |
 | `fast` | HTTP functional tests | Small coefficients, so tests run quickly |
 | `dense-8b-h100-roofline` | 8B dense model, GQA (32 layers, 8 KV heads), one 80 GB H100 | Roofline estimate, below |
+| `qwen3-8b-a100-measured` | Qwen3-8B bf16 on one A100-SXM4-40GB, vLLM v0.32.0 | Measured: fitted to a per-request ITL sweep of 7804 requests, mean relative error 12% |
 | `dense-70b-4xh100-roofline` | 70B dense model, GQA (80 layers, 8 KV heads), TP=4 on 80 GB H100s | Roofline estimate |
 
 How the `dense-8b-h100-roofline` values were estimated:
