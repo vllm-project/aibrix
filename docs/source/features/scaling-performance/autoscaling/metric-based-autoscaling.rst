@@ -48,6 +48,20 @@ Example HPA yaml config
 .. literalinclude:: ../../../../../samples/autoscaling/hpa.yaml
    :language: yaml
 
+The companion deployment sample uses vLLM v0.7.1, which reports
+``gpu_cache_usage_perc`` as a fraction: ``1.0`` means 100% KV cache usage.
+The HPA sample therefore sets ``targetValue: '0.5'`` for a 50% threshold.
+Kubernetes represents this target as ``500m`` in the generated HPA's
+``spec.metrics[].pods.target.averageValue``. The target must use the same
+units as the metric published by your metrics adapter.
+
+For this custom per-pod metric, native HPA requires a metrics adapter, such
+as Prometheus Adapter, to publish ``gpu_cache_usage_perc`` through
+``custom.metrics.k8s.io`` for the target Deployment's Pods. The HPA strategy
+does not scrape the engine's ``/metrics`` endpoint directly; setting
+``protocolType``, ``port``, and ``path`` in the PodAutoscaler does not
+configure the adapter.
+
 Example KPA yaml config
 ^^^^^^^^^^^^^^^^^^^^^^^
 
