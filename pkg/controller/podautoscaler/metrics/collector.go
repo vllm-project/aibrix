@@ -18,6 +18,7 @@ package metrics
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ import (
 
 	autoscalingv1alpha1 "github.com/vllm-project/aibrix/api/autoscaling/v1alpha1"
 	"github.com/vllm-project/aibrix/pkg/controller/podautoscaler/types"
+	"github.com/vllm-project/aibrix/pkg/metrics"
 	"github.com/vllm-project/aibrix/pkg/utils"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -202,11 +204,13 @@ func collectFromPods(ctx context.Context, spec types.CollectionSpec, fetcher Met
 		go func(i int) {
 			defer wg.Done()
 			value, err := scrapeOnePod(collectCtx, sem, fetcher, spec.Pods[i], spec.MetricSource)
-			// Classify the drop by the collection context, not the returned error: a deadline that
-			// fires mid-scrape comes back wrapped with %v (the engine fetcher), so an
-			// errors.Is(context.DeadlineExceeded) check would miss it. A non-timeout error (a 500, a
-			// parse failure) returns while collectCtx is still live, so timedOut stays false.
-			results[i] = podResult{value: value, err: err, timedOut: err != nil && collectCtx.Err() != nil}
+			// Classify the drop by the collection context, not by matching context.DeadlineExceeded:
+			// a deadline that fires mid-scrape comes back wrapped with %v (the engine fetcher), so an
+			// errors.Is(context.DeadlineExceeded) check would miss it. But a pod that answered (a 500,
+			// or a 200 we could not parse) is not a deadline drop even if the deadline later cut one of
+			// the engine fetcher's retries: the fetcher tags those with ErrEngineResponseReceived, so
+			// exclude them. Only a pod that never answered in time counts as timed out.
+			results[i] = podResult{value: value, err: err, timedOut: err != nil && collectCtx.Err() != nil && !errors.Is(err, metrics.ErrEngineResponseReceived)}
 		}(idx)
 	}
 	wg.Wait()

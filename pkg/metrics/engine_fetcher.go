@@ -19,6 +19,7 @@ package metrics
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -33,6 +34,15 @@ import (
 )
 
 // EngineMetricsFetcherConfig holds configuration for engine metrics fetching
+// ErrEngineResponseReceived marks a fetch that failed even though the engine returned an HTTP
+// response (a non-200 status, or a 200 whose body could not be parsed / lacked the metric), as
+// opposed to a connection failure or a context deadline where no response was received at all.
+// Callers that bound a batch of scrapes by one overall deadline use this to tell a pod that
+// answered (just not usefully) from a pod that never answered in time: the engine fetcher retries
+// with backoff, so a pod that keeps returning 500 can have its final attempt cut by the deadline,
+// and without this the error would look identical to an unreachable pod.
+var ErrEngineResponseReceived = errors.New("engine responded but no usable metric was available")
+
 type EngineMetricsFetcherConfig struct {
 	Timeout     time.Duration
 	MaxRetries  int
@@ -123,6 +133,10 @@ func (ef *EngineMetricsFetcher) FetchTypedMetric(ctx context.Context, endpoint, 
 	url := fmt.Sprintf("http://%s/%s", endpoint, metricsPathForEngine(engineType))
 
 	var lastErr error
+	// responded records whether any attempt reached the engine (a non-200, or a 200 we could not
+	// parse). If the deadline later cuts a retry, we surface that so a deadline-bounded caller can
+	// tell a pod that answered from one that never did.
+	responded := false
 	for attempt := 0; attempt <= ef.config.MaxRetries; attempt++ {
 		if attempt > 0 {
 			delay := ef.calculateBackoffDelay(attempt)
@@ -130,6 +144,9 @@ func (ef *EngineMetricsFetcher) FetchTypedMetric(ctx context.Context, endpoint, 
 				"attempt", attempt, "delay", delay, "identifier", identifier, "metric", metricName)
 
 			if err := sleepWithContext(ctx, delay); err != nil {
+				if responded {
+					return nil, fmt.Errorf("%w: %v", ErrEngineResponseReceived, err)
+				}
 				return nil, err
 			}
 		}
@@ -138,6 +155,9 @@ func (ef *EngineMetricsFetcher) FetchTypedMetric(ctx context.Context, endpoint, 
 		allMetrics, err := ef.fetchAllMetricsFromURL(ctx, url)
 		if err != nil {
 			lastErr = err
+			if errors.Is(err, ErrEngineResponseReceived) {
+				responded = true
+			}
 			klog.V(4).InfoS("Failed to fetch metrics from engine endpoint",
 				"attempt", attempt+1, "identifier", identifier, "error", err)
 			continue
@@ -148,6 +168,8 @@ func (ef *EngineMetricsFetcher) FetchTypedMetric(ctx context.Context, endpoint, 
 		metricValue, err := ef.parseMetricFromFamily(allMetrics, resolvedName, engineType, metricDef)
 		if err != nil {
 			lastErr = err
+			// A 200 body was fetched; the metric just was not present / usable in it.
+			responded = true
 			klog.V(4).InfoS("Failed to parse metric from engine endpoint",
 				"attempt", attempt+1, "identifier", identifier, "metric", metricName, "error", err)
 			continue
@@ -158,6 +180,10 @@ func (ef *EngineMetricsFetcher) FetchTypedMetric(ctx context.Context, endpoint, 
 		return metricValue, nil
 	}
 
+	if responded {
+		return nil, fmt.Errorf("%w: failed to fetch typed metric %s from engine endpoint %s after %d attempts: %v",
+			ErrEngineResponseReceived, metricName, identifier, ef.config.MaxRetries+1, lastErr)
+	}
 	if mappingEngine != engineType && lastErr != nil {
 		return nil, fmt.Errorf("failed to fetch typed metric %s from engine endpoint %s after %d attempts: %w",
 			metricName, identifier, ef.config.MaxRetries+1, lastErr)
@@ -915,7 +941,9 @@ func (ef *EngineMetricsFetcher) fetchMetricsFromURL(ctx context.Context, url, fa
 	}()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("bad status code while fetching metrics from %s: %d", url, resp.StatusCode)
+		// The engine answered, just not with 200; mark it so a deadline-bounded caller does not
+		// treat a responding pod as unreachable.
+		return nil, fmt.Errorf("bad status code while fetching metrics from %s: %d: %w", url, resp.StatusCode, ErrEngineResponseReceived)
 	}
 
 	// Parse using existing Prometheus parser logic
@@ -926,7 +954,14 @@ func (ef *EngineMetricsFetcher) fetchMetricsFromURL(ctx context.Context, url, fa
 		parsed, err = parseFamilies(resp.Body, families)
 	}
 	if err != nil {
-		return nil, err
+		// A body was received but could not be parsed. Treat it as a response from the engine
+		// (a malformed body is the engine's own answer) UNLESS our own context deadline cut the
+		// body mid-stream: then the sample was genuinely dropped by the deadline, so leave it
+		// untagged and let the caller count it as a timed-out drop.
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("failed to parse metrics from %s: %w", url, err)
+		}
+		return nil, fmt.Errorf("failed to parse metrics from %s (%v): %w", url, err, ErrEngineResponseReceived)
 	}
 	mergeEngineSeries(parsed)
 	mergeSGLangDPSeries(parsed)

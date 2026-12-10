@@ -28,6 +28,7 @@ import (
 
 	autoscalingv1alpha1 "github.com/vllm-project/aibrix/api/autoscaling/v1alpha1"
 	patypes "github.com/vllm-project/aibrix/pkg/controller/podautoscaler/types"
+	"github.com/vllm-project/aibrix/pkg/metrics"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -88,7 +89,12 @@ type reachabilityFetcher struct {
 	// erroring pods return an immediate non-timeout error (e.g. an HTTP 500 or a parse failure),
 	// as opposed to unreachable pods, which block until the collection deadline.
 	erroring map[string]bool
-	value    float64
+	// respondedLate pods answered the engine (a 500, or an unparseable body) but the engine
+	// fetcher's retry backoff was still running when the collection deadline fired, so the final
+	// error is tagged ErrEngineResponseReceived AND the context is already cancelled. They must
+	// not count as deadline drops: the pod answered, it just never gave a usable value.
+	respondedLate map[string]bool
+	value         float64
 }
 
 func (f *reachabilityFetcher) FetchPodMetrics(ctx context.Context, pod corev1.Pod, _ autoscalingv1alpha1.MetricSource) (float64, error) {
@@ -99,9 +105,16 @@ func (f *reachabilityFetcher) FetchPodMetrics(ctx context.Context, pod corev1.Po
 	f.scraped[pod.Name]++
 	block := f.unreachable[pod.Name]
 	fail := f.erroring[pod.Name]
+	lateResp := f.respondedLate[pod.Name]
 	f.mu.Unlock()
 	if fail {
 		return 0, fmt.Errorf("pod %s returned an error", pod.Name)
+	}
+	if lateResp {
+		// Answered, but the deadline cut a retry: context is cancelled yet the error is tagged
+		// as a response, exactly as the engine fetcher returns for a pod stuck on 500s.
+		<-ctx.Done()
+		return 0, fmt.Errorf("pod %s returned 500: %w", pod.Name, metrics.ErrEngineResponseReceived)
 	}
 	if block {
 		<-ctx.Done()
@@ -354,6 +367,31 @@ func TestCollectFromPodsCountsOnlyDeadlineDropsAsDroppedReady(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, 1, snapshot.DroppedReadyPods, "only the deadline-dropped Ready pod counts, not the one that returned a 500")
+	assert.Equal(t, []float64{5}, snapshot.Values, "the reachable Ready pod reported")
+	assert.NoError(t, snapshot.Error, "partial success is not a total failure")
+}
+
+// A Ready pod that keeps answering with a 500 has its final retry cut by the collection deadline,
+// so it returns an ErrEngineResponseReceived error while the context is already cancelled. It
+// answered, so it must not count as a deadline drop (otherwise it pins scale-down forever, the
+// exact case a real engine fetcher's 1s/2s/4s retry backoff produces under a 6s budget).
+func TestCollectFromPodsDoesNotCountRespondingPodCutByDeadline(t *testing.T) {
+	pods := []corev1.Pod{
+		readyPodForScrape("ready-timeout", "10.0.0.1"),  // Ready, never answers -> counted
+		readyPodForScrape("ready-500-late", "10.0.0.2"), // Ready, answered 500 then deadline -> not counted
+		readyPodForScrape("ready-ok", "10.0.0.3"),       // Ready, reachable -> reported
+	}
+	fetcher := &reachabilityFetcher{
+		unreachable:   map[string]bool{"ready-timeout": true},
+		respondedLate: map[string]bool{"ready-500-late": true},
+		value:         5,
+	}
+	bounds := collectBounds{overallTimeout: 100 * time.Millisecond, maxConcurrency: 16}
+
+	snapshot, err := collectFromPods(context.Background(), podCollectionSpec(pods), fetcher, bounds)
+
+	require.NoError(t, err)
+	assert.Equal(t, 1, snapshot.DroppedReadyPods, "the responding 500 pod cut by the deadline must not count, only the pod that never answered")
 	assert.Equal(t, []float64{5}, snapshot.Values, "the reachable Ready pod reported")
 	assert.NoError(t, snapshot.Error, "partial success is not a total failure")
 }
