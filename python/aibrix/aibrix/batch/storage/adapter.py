@@ -24,8 +24,9 @@ from aibrix import envs
 from aibrix.batch.job_entity import BatchJob, BatchJobError, BatchJobErrorCode
 from aibrix.batch.job_entity.batch_job import BatchUsage
 from aibrix.batch.storage.batch_metastore import (
+    METASTORE_FANOUT_CONCURRENCY,
     METASTORE_LIST_PAGE_SIZE,
-    delete_metadata,
+    delete_metadata_many,
     get_metadata,
     get_metastore_type,
     is_request_done,
@@ -42,6 +43,7 @@ from aibrix.storage.base import (
     LOCAL_PART_PROVIDER_MARKER_VALUE,
     BaseStorage,
 )
+from aibrix.storage.concurrency import gather_bounded
 
 logger = init_logger(__name__)
 JSON_PROFILER = JsonProfiler(purpose="batch_json")
@@ -608,8 +610,12 @@ class BatchStorageAdapter:
                     marker_keys.extend(key for _, key in indexed_keys)
 
                     stage_start = time.perf_counter()
-                    etag_results = await asyncio.gather(
-                        *[get_metadata(key) for _, key in indexed_keys]
+                    etag_results = await gather_bounded(
+                        [
+                            lambda key=key: get_metadata(key)  # type: ignore[misc]
+                            for _, key in indexed_keys
+                        ],
+                        METASTORE_FANOUT_CONCURRENCY,
                     )
                     self._emit_finalize_stage_duration(
                         job.job_id,
@@ -889,9 +895,7 @@ class BatchStorageAdapter:
             # Delete metadata for all listed markers
             if marker_keys:
                 stage_start = time.perf_counter()
-                for start in range(0, len(marker_keys), METASTORE_LIST_PAGE_SIZE):
-                    batch = marker_keys[start : start + METASTORE_LIST_PAGE_SIZE]
-                    await asyncio.gather(*[delete_metadata(key) for key in batch])
+                await delete_metadata_many(marker_keys)
                 self._emit_finalize_stage_duration(
                     job.job_id,
                     "delete_metastore_keys",
