@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 
 import aibrix.batch.constant as constant
+from aibrix import envs
 from aibrix.batch.job_entity import BatchJobState
 from aibrix.batch.metrics import (
     tags_for_execution_phase,
@@ -295,13 +296,15 @@ class BatchScheduler:
             except asyncio.CancelledError:
                 pass
 
-        # Shutdown cancels the job tasks below. Detach their runtimes first so
-        # session cleanup leaves provisioned workloads for the next metadata
-        # service to reconnect, instead of deleting them.
-        for driver in list(self._job_drivers.values()):
-            detach = getattr(driver, "detach_runtime_on_cancel", None)
-            if detach is not None:
-                detach()
+        # When opt-in detach-on-shutdown is enabled, detach active runtimes
+        # before cancelling job tasks so session cleanup releases the lease
+        # and leaves provisioned workloads for the next metadata service to
+        # reconnect, instead of deleting them.
+        if envs.BATCH_DETACH_RUNTIME_ON_SHUTDOWN:
+            for driver in list(self._job_drivers.values()):
+                detach = getattr(driver, "detach_runtime_on_cancel", None)
+                if detach is not None:
+                    detach()
         running_tasks = list(self._job_execution_tasks.values())
         for task in running_tasks:
             if not task.done():

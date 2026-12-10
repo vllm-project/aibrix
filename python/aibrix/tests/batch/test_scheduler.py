@@ -332,7 +332,13 @@ async def test_jobs_running_loop_skips_duplicate_active_job():
 
 
 @pytest.mark.asyncio
-async def test_stop_detaches_driver_runtimes_before_cancelling_jobs():
+@pytest.mark.parametrize("detach_enabled", [False, True])
+async def test_stop_detaches_driver_runtimes_only_when_enabled(
+    monkeypatch, detach_enabled: bool
+):
+    from aibrix import envs
+
+    monkeypatch.setattr(envs, "BATCH_DETACH_RUNTIME_ON_SHUTDOWN", detach_enabled)
     progress_manager = FakeProgressManager(
         job_id_status={"job-1": BatchJobState.CREATED}
     )
@@ -361,7 +367,7 @@ async def test_stop_detaches_driver_runtimes_before_cancelling_jobs():
         progress_manager.validated_job_ids.append(job_id)
         return driver
 
-    progress_manager.admit = _admit
+    monkeypatch.setattr(progress_manager, "admit", _admit)
     scheduler = _make_scheduler(progress_manager)
     scheduler._serve_loop = asyncio.get_running_loop()
     task = asyncio.create_task(scheduler._admit_and_execute_scheduled_job("job-1"))
@@ -371,6 +377,6 @@ async def test_stop_detaches_driver_runtimes_before_cancelling_jobs():
 
     await scheduler.stop()
 
-    assert driver.detached_when_cancelled is True
+    assert driver.detached_when_cancelled is detach_enabled
     assert task.cancelled()
     assert scheduler._job_drivers == {}
