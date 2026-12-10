@@ -289,7 +289,21 @@ func SetHistogramMetric(name string, help string, value *HistogramMetricValue, l
 	if value == nil {
 		return
 	}
+	collector, orderedValues := getOrCreateHistogramCollector(name, help, labelNames, labelValues)
+	collector.Set(value, orderedValues...)
+}
 
+// setParsedHistogramMetric is SetHistogramMetric for a value whose buckets
+// parseHistogramBuckets has already parsed, so that the export parses them once.
+func setParsedHistogramMetric(name string, help string, value *HistogramMetricValue, buckets []histogramBucket, labelNames []string, labelValues ...string) {
+	collector, orderedValues := getOrCreateHistogramCollector(name, help, labelNames, labelValues)
+	collector.setParsed(value, buckets, orderedValues...)
+}
+
+// getOrCreateHistogramCollector returns the collector registered for the
+// histogram family name, and labelValues in the order of that collector's
+// label names.
+func getOrCreateHistogramCollector(name string, help string, labelNames []string, labelValues []string) (*histogramCollector, []string) {
 	customHistogramsMu.RLock()
 	collector, ok := customHistograms[name]
 	customHistogramsMu.RUnlock()
@@ -310,7 +324,7 @@ func SetHistogramMetric(name string, help string, value *HistogramMetricValue, l
 	if !slices.Equal(collector.labelNames, labelNames) {
 		labelValues = orderedGaugeLabelValues(collector.labelNames, labelNames, labelValues)
 	}
-	collector.Set(value, labelValues...)
+	return collector, labelValues
 }
 
 type histogramSnapshot struct {
@@ -375,7 +389,29 @@ func (c *histogramCollector) Set(value *HistogramMetricValue, labelValues ...str
 		}
 		buckets[upper] = uint64(cumulativeCount)
 	}
+	c.store(value, buckets, labelValues)
+}
 
+// setParsed is Set for buckets that parseHistogramBuckets has parsed. Set's own
+// parse gives the same number for every bound parseHistogramBuckets accepts, so
+// the two store the same buckets, unless two keys parse to the same bound and
+// which count is kept depends on map order in both.
+func (c *histogramCollector) setParsed(value *HistogramMetricValue, parsed []histogramBucket, labelValues ...string) {
+	if value == nil || len(labelValues) != len(c.labelNames) {
+		return
+	}
+
+	buckets := make(map[float64]uint64, len(parsed))
+	for _, b := range parsed {
+		if b.count < 0 {
+			continue
+		}
+		buckets[b.upper] = uint64(b.count)
+	}
+	c.store(value, buckets, labelValues)
+}
+
+func (c *histogramCollector) store(value *HistogramMetricValue, buckets map[float64]uint64, labelValues []string) {
 	snapshot := &histogramSnapshot{
 		labelValues: append([]string(nil), labelValues...),
 		count:       uint64(value.Count),
@@ -478,12 +514,24 @@ func EmitMetricToPrometheus(routingCtx *types.RoutingContext, pod *v1.Pod, metri
 	default:
 		labelNames, labelValues := buildMetricLabels(pod, routingCtx, extra)
 		if hv := metricValue.GetHistogramValue(); hv != nil {
-			SetHistogramMetric(metricName, GetMetricHelp(metricName), hv, labelNames, labelValues...)
+			buckets, parseErr := parseHistogramBuckets(hv.Buckets)
+			if parseErr == nil {
+				setParsedHistogramMetric(metricName, GetMetricHelp(metricName), hv, buckets, labelNames, labelValues...)
+			} else {
+				// Only a value built by hand has a bound that GetPercentile cannot
+				// parse. It gets no percentiles, but SetHistogramMetric still
+				// exports it, trimming such a bound or skipping its bucket.
+				SetHistogramMetric(metricName, GetMetricHelp(metricName), hv, labelNames, labelValues...)
+			}
 			for _, q := range []struct {
 				suffix     string
 				percentile float64
 			}{{"_p50", 50}, {"_p90", 90}, {"_p99", 99}} {
-				value, err := hv.GetPercentile(q.percentile)
+				var value float64
+				err := parseErr
+				if err == nil {
+					value, err = histogramPercentile(buckets, hv.Count, q.percentile)
+				}
 				if err != nil {
 					// The percentile cannot be computed, for example with no observations
 					// yet or none since the engine restarted: drop the series instead of
