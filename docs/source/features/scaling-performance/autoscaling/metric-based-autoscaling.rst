@@ -13,7 +13,7 @@ In the following sections, we will demonstrate how users can create various type
 Supported Autoscaling Mechanism
 -------------------------------
 
-- HPA: it is same as vanilla K8s HPA. HPA, the native Kubernetes autoscaler, is utilized when users deploy a specification with AIBrix that calls for an HPA. This setup scales the replicas of a demo deployment based on CPU utilization.
+- HPA: it is same as vanilla K8s HPA. HPA, the native Kubernetes autoscaler, is utilized when users deploy a specification with AIBrix that calls for an HPA. The example scales the Deployment based on average KV cache usage across its Pods.
 - KPA: it is from Knative. KPA has panic mode which scales up more quickly based on short term history. More rapid scaling is possible. The KPA, inspired by Knative, maintains two time windows: a longer ``stable window`` and a shorter ``panic window``. It rapidly scales up resources in response to sudden spikes in traffic based on the panic window measurements. Unlike other solutions that might rely on Prometheus for gathering deployment metrics, AIBrix fetches and maintains metrics internally, enabling faster response times. Example of a KPA scaling operation using a mocked vllm-based Llama2-7b deployment
 - APA: similar as HPA but it has fluctuation parameter which acts as minimum buffer before triggering scaling up and down to prevent oscillation.
 
@@ -48,19 +48,18 @@ Example HPA yaml config
 .. literalinclude:: ../../../../../samples/autoscaling/hpa.yaml
    :language: yaml
 
-The companion deployment sample uses vLLM v0.7.1, which reports
-``gpu_cache_usage_perc`` as a fraction: ``1.0`` means 100% KV cache usage.
-The HPA sample therefore sets ``targetValue: '0.5'`` for a 50% threshold.
-Kubernetes represents this target as ``500m`` in the generated HPA's
-``spec.metrics[].pods.target.averageValue``. The target must use the same
-units as the metric published by your metrics adapter.
+The companion deployment sample uses vLLM v0.7.1, which exposes
+``vllm:gpu_cache_usage_perc`` on ``/metrics``. A value of ``1.0`` means
+100% KV cache usage. The HPA sample sets ``targetValue: '0.5'`` for a 50%
+threshold. Kubernetes represents this target as ``500m`` in the generated
+HPA's ``spec.metrics[].pods.target.averageValue``.
 
-For this custom per-pod metric, native HPA requires a metrics adapter, such
-as Prometheus Adapter, to publish ``gpu_cache_usage_perc`` through
-``custom.metrics.k8s.io`` for the target Deployment's Pods. The HPA strategy
-does not scrape the engine's ``/metrics`` endpoint directly; setting
-``protocolType``, ``port``, and ``path`` in the PodAutoscaler does not
-configure the adapter.
+Configure a metrics adapter such as Prometheus Adapter to publish
+``vllm:gpu_cache_usage_perc`` as ``gpu_cache_usage_perc`` for each Pod in
+the target Deployment, preserving the 0–1 scale. The native HPA reads these
+values through ``custom.metrics.k8s.io``. Configure scraping and adapter
+rules independently of the PodAutoscaler's ``protocolType``, ``port``, and
+``path`` settings.
 
 Example KPA yaml config
 ^^^^^^^^^^^^^^^^^^^^^^^

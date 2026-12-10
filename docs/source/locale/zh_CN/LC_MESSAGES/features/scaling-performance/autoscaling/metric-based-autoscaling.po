@@ -48,11 +48,11 @@ msgstr "支持的自动扩缩容机制"
 msgid ""
 "HPA: it is same as vanilla K8s HPA. HPA, the native Kubernetes "
 "autoscaler, is utilized when users deploy a specification with AIBrix "
-"that calls for an HPA. This setup scales the replicas of a demo "
-"deployment based on CPU utilization."
+"that calls for an HPA. The example scales the Deployment based on average "
+"KV cache usage across its Pods."
 msgstr ""
 "HPA：与原生 K8s HPA 相同。当用户通过 AIBrix 部署需要 HPA 的规范时，会使用该原生 Kubernetes "
-"自动扩缩容器。此配置根据 CPU 利用率扩缩 demo deployment 的副本数。"
+"自动扩缩容器。本示例根据该 Deployment 各 Pod 的平均 KV 缓存使用率调整副本数。"
 
 #: ../../source/features/scaling-performance/autoscaling/metric-based-autoscaling.rst:17
 msgid ""
@@ -135,12 +135,12 @@ msgid "Example HPA yaml config"
 msgstr "HPA yaml 配置示例"
 
 #: ../../source/features/scaling-performance/autoscaling/metric-based-autoscaling.rst:51
-msgid "The companion deployment sample uses vLLM v0.7.1, which reports ``gpu_cache_usage_perc`` as a fraction: ``1.0`` means 100% KV cache usage. The HPA sample therefore sets ``targetValue: '0.5'`` for a 50% threshold. Kubernetes represents this target as ``500m`` in the generated HPA's ``spec.metrics[].pods.target.averageValue``. The target must use the same units as the metric published by your metrics adapter."
-msgstr "配套的部署示例使用 vLLM v0.7.1，其 ``gpu_cache_usage_perc`` 指标以小数比例表示：``1.0`` 表示 KV 缓存使用率为 100%。因此，HPA 示例将 ``targetValue: '0.5'`` 设为 50% 的阈值。Kubernetes 在生成的 HPA 的 ``spec.metrics[].pods.target.averageValue`` 中将此目标表示为 ``500m``。目标值必须与指标适配器发布的指标使用相同的单位。"
+msgid "The companion deployment sample uses vLLM v0.7.1, which exposes ``vllm:gpu_cache_usage_perc`` on ``/metrics``. A value of ``1.0`` means 100% KV cache usage. The HPA sample sets ``targetValue: '0.5'`` for a 50% threshold. Kubernetes represents this target as ``500m`` in the generated HPA's ``spec.metrics[].pods.target.averageValue``."
+msgstr "配套的部署示例使用 vLLM v0.7.1。该版本在 ``/metrics`` 端点公开 ``vllm:gpu_cache_usage_perc`` 指标，值为 ``1.0`` 表示 KV 缓存使用率为 100%。HPA 示例将 ``targetValue: '0.5'`` 设为 50% 的阈值。Kubernetes 在生成的 HPA 的 ``spec.metrics[].pods.target.averageValue`` 字段中将此目标表示为 ``500m``。"
 
-#: ../../source/features/scaling-performance/autoscaling/metric-based-autoscaling.rst:58
-msgid "For this custom per-pod metric, native HPA requires a metrics adapter, such as Prometheus Adapter, to publish ``gpu_cache_usage_perc`` through ``custom.metrics.k8s.io`` for the target Deployment's Pods. The HPA strategy does not scrape the engine's ``/metrics`` endpoint directly; setting ``protocolType``, ``port``, and ``path`` in the PodAutoscaler does not configure the adapter."
-msgstr "对于此类自定义的逐 Pod 指标，原生 HPA 需要指标适配器（如 Prometheus Adapter）通过 ``custom.metrics.k8s.io`` 发布目标 Deployment 的 Pod 的 ``gpu_cache_usage_perc`` 指标。HPA 策略不会直接抓取引擎的 ``/metrics`` 端点；在 PodAutoscaler 中设置 ``protocolType``、``port`` 和 ``path`` 并不会配置适配器。"
+#: ../../source/features/scaling-performance/autoscaling/metric-based-autoscaling.rst:57
+msgid "Configure a metrics adapter such as Prometheus Adapter to publish ``vllm:gpu_cache_usage_perc`` as ``gpu_cache_usage_perc`` for each Pod in the target Deployment, preserving the 0–1 scale. The native HPA reads these values through ``custom.metrics.k8s.io``. Configure scraping and adapter rules independently of the PodAutoscaler's ``protocolType``, ``port``, and ``path`` settings."
+msgstr "配置指标适配器（如 Prometheus Adapter），将目标 Deployment 中每个 Pod 的 ``vllm:gpu_cache_usage_perc`` 指标以 ``gpu_cache_usage_perc`` 的名称发布，并保留 0 到 1 的取值范围。原生 HPA 通过 ``custom.metrics.k8s.io`` 读取这些值。指标抓取和适配器规则需要单独配置，与 PodAutoscaler 的 ``protocolType``、``port`` 和 ``path`` 设置相互独立。"
 
 #: ../../source/features/scaling-performance/autoscaling/metric-based-autoscaling.rst:52
 msgid "Example KPA yaml config"
