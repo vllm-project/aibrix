@@ -255,6 +255,37 @@ var _ = Describe("ModelWarmup controller", func() {
 		}, timeout, interval).Should(Succeed())
 	})
 
+	It("revokes an active Once warmup when only the Namespace pool changes", func() {
+		ns := newModelWarmupNamespace("once-namespace-pool")
+		node := newModelWarmupNode("once-namespace-pool", nil)
+		warmup := controllerutils.NewModelWarmup(ns.Name, "once-namespace-pool", node.Name)
+		Expect(k8sClient.Create(ctx, warmup)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			jobs := controllerutils.ListModelWarmupJobs(g, ctx, k8sClient, ns.Name, warmup.Name)
+			g.Expect(jobs).To(HaveLen(1))
+			latest := getModelWarmup(g, warmup)
+			g.Expect(latest.Status.Phase).To(Equal(modelapi.ModelWarmupRunning))
+			g.Expect(latest.Status.ActiveNodes).To(Equal(int32(1)))
+		}, timeout, interval).Should(Succeed())
+
+		latestNamespace := &corev1.Namespace{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ns), latestNamespace)).To(Succeed())
+		latestNamespace.Labels[modelwarmup.ResourcePoolLabelKey] = "other-pool"
+		Expect(k8sClient.Update(ctx, latestNamespace)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			latest := getModelWarmup(g, warmup)
+			g.Expect(latest.Status.Phase).To(Equal(modelapi.ModelWarmupFailed))
+			g.Expect(latest.Status.DesiredNodes).To(Equal(int32(1)))
+			g.Expect(latest.Status.ActiveNodes).To(BeZero())
+			g.Expect(latest.Status.FailedNodes).To(Equal(int32(1)))
+			g.Expect(latest.Status.Targets).To(HaveLen(1))
+			g.Expect(latest.Status.Targets[0].Reason).To(Equal("NodeNotAuthorized"))
+			g.Expect(controllerutils.ListModelWarmupJobs(g, ctx, k8sClient, ns.Name, warmup.Name)).To(BeEmpty())
+		}, timeout, interval).Should(Succeed())
+	})
+
 	It("aggregates partial success and failure with target diagnostics", func() {
 		ns := newModelWarmupNamespace("status")
 		successNode := newModelWarmupNode("status-success", nil)

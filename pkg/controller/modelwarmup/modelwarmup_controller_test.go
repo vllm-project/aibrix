@@ -1783,21 +1783,28 @@ func TestNodeEventsEnqueueOnlyActiveWarmupsAndIgnoreHeartbeats(t *testing.T) {
 	require.True(t, predicate.Update(event.UpdateEvent{ObjectOld: oldNode, ObjectNew: labelUpdate}))
 }
 
-func TestNamespacePoolEventsEnqueueOnlyContinuousWarmups(t *testing.T) {
+func TestNamespacePoolEventsEnqueueActiveWarmups(t *testing.T) {
 	continuous := validWarmupForControllerTest("tenant", "continuous")
 	continuous.Spec.Mode = modelv1alpha1.ModelWarmupModeContinuous
 	continuous.Status.Phase = modelv1alpha1.ModelWarmupReady
 	once := validWarmupForControllerTest("tenant", "once")
+	terminalOnce := validWarmupForControllerTest("tenant", "terminal-once")
+	terminalOnce.Status.Phase = modelv1alpha1.ModelWarmupSucceeded
 	otherNamespace := validWarmupForControllerTest("other", "continuous")
 	otherNamespace.Spec.Mode = modelv1alpha1.ModelWarmupModeContinuous
 	scheme := runtime.NewScheme()
 	require.NoError(t, modelv1alpha1.AddToScheme(scheme))
 	require.NoError(t, corev1.AddToScheme(scheme))
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(continuous, once, otherNamespace).Build()
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(continuous, once, terminalOnce, otherNamespace).
+		Build()
 	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant"}}
 
-	requests := enqueueContinuousModelWarmupsForNamespace(c)(context.Background(), namespace)
-	require.Equal(t, []ctrl.Request{{NamespacedName: client.ObjectKeyFromObject(continuous)}}, requests)
+	requests := enqueueActiveModelWarmupsForNamespace(c)(context.Background(), namespace)
+	require.ElementsMatch(t, []ctrl.Request{
+		{NamespacedName: client.ObjectKeyFromObject(continuous)},
+		{NamespacedName: client.ObjectKeyFromObject(once)},
+	}, requests)
 
 	predicate := namespaceResourcePoolChanged()
 	oldNamespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
