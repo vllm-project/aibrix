@@ -5,6 +5,7 @@ on:
   pull_request:
     paths:
       - 'dist/chart/**'
+      - '.github/workflows/chart-ci.yml'
 
 # Cancel superseded pull-request runs so the newest push starts first.
 concurrency:
