@@ -93,18 +93,18 @@ func TestBuildTokenizeInputFromChatRequestTools(t *testing.T) {
 	// The raw bytes are kept, including fields the OpenAI types do not model.
 	assert.Equal(t, `[{"type":"function","function":{"name":"f","x-extra":1}}]`, string(tools))
 
-	input, err := buildTokenizeInputFromChatRequest(&chatReq, rawMsgs, tools)
+	input, err := buildTokenizeInputFromChatRequest(&chatReq, rawMsgs, tools, chatTokenizeExtras{})
 	require.NoError(t, err)
 	assert.Equal(t, rawMsgs, input.Messages)
 	assert.Equal(t, tools, input.Tools)
 
 	// Fallback to chatReq.Messages when rawMsgs is nil
-	input, err = buildTokenizeInputFromChatRequest(&chatReq, nil, tools)
+	input, err = buildTokenizeInputFromChatRequest(&chatReq, nil, tools, chatTokenizeExtras{})
 	require.NoError(t, err)
 	assert.JSONEq(t, string(rawMsgs), string(input.Messages))
 	assert.Equal(t, tools, input.Tools)
 
-	input, err = buildTokenizeInputFromChatRequest(&chatReq, rawMsgs, nil)
+	input, err = buildTokenizeInputFromChatRequest(&chatReq, rawMsgs, nil, chatTokenizeExtras{})
 	require.NoError(t, err)
 	assert.Nil(t, input.Tools)
 }
@@ -112,7 +112,7 @@ func TestBuildTokenizeInputFromChatRequestTools(t *testing.T) {
 func TestBuildTokenizeInputFromChatRequest_Validation(t *testing.T) {
 	t.Run("empty messages", func(t *testing.T) {
 		var chatReq types.ChatCompletionRequest
-		_, err := buildTokenizeInputFromChatRequest(&chatReq, nil, nil)
+		_, err := buildTokenizeInputFromChatRequest(&chatReq, nil, nil, chatTokenizeExtras{})
 		require.ErrorContains(t, err, "no messages in chat completion request")
 	})
 
@@ -120,7 +120,7 @@ func TestBuildTokenizeInputFromChatRequest_Validation(t *testing.T) {
 		body := []byte(`{"messages":[{"content":"hi"}]}`)
 		var chatReq types.ChatCompletionRequest
 		require.NoError(t, json.Unmarshal(body, &chatReq))
-		_, err := buildTokenizeInputFromChatRequest(&chatReq, rawChatMessages(body), nil)
+		_, err := buildTokenizeInputFromChatRequest(&chatReq, rawChatMessages(body), nil, chatTokenizeExtras{})
 		require.ErrorContains(t, err, "message at index 0 has no role")
 	})
 
@@ -128,7 +128,7 @@ func TestBuildTokenizeInputFromChatRequest_Validation(t *testing.T) {
 		body := []byte(`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null}]}`)
 		var chatReq types.ChatCompletionRequest
 		require.NoError(t, json.Unmarshal(body, &chatReq))
-		_, err := buildTokenizeInputFromChatRequest(&chatReq, rawChatMessages(body), nil)
+		_, err := buildTokenizeInputFromChatRequest(&chatReq, rawChatMessages(body), nil, chatTokenizeExtras{})
 		require.ErrorContains(t, err, "message at index 1 has nil content")
 	})
 
@@ -136,7 +136,7 @@ func TestBuildTokenizeInputFromChatRequest_Validation(t *testing.T) {
 		body := []byte(`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[]}]}`)
 		var chatReq types.ChatCompletionRequest
 		require.NoError(t, json.Unmarshal(body, &chatReq))
-		_, err := buildTokenizeInputFromChatRequest(&chatReq, rawChatMessages(body), nil)
+		_, err := buildTokenizeInputFromChatRequest(&chatReq, rawChatMessages(body), nil, chatTokenizeExtras{})
 		require.ErrorContains(t, err, "message at index 1 has nil content")
 	})
 
@@ -144,7 +144,7 @@ func TestBuildTokenizeInputFromChatRequest_Validation(t *testing.T) {
 		body := []byte(`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"function_call":{}}]}`)
 		var chatReq types.ChatCompletionRequest
 		require.NoError(t, json.Unmarshal(body, &chatReq))
-		_, err := buildTokenizeInputFromChatRequest(&chatReq, rawChatMessages(body), nil)
+		_, err := buildTokenizeInputFromChatRequest(&chatReq, rawChatMessages(body), nil, chatTokenizeExtras{})
 		require.ErrorContains(t, err, "message at index 1 has nil content")
 	})
 
@@ -152,7 +152,7 @@ func TestBuildTokenizeInputFromChatRequest_Validation(t *testing.T) {
 		body := []byte(`{"messages":[{"role":"user","content":"hi"},{"role":"assistant"}]}`)
 		var chatReq types.ChatCompletionRequest
 		require.NoError(t, json.Unmarshal(body, &chatReq))
-		_, err := buildTokenizeInputFromChatRequest(&chatReq, rawChatMessages(body), nil)
+		_, err := buildTokenizeInputFromChatRequest(&chatReq, rawChatMessages(body), nil, chatTokenizeExtras{})
 		require.ErrorContains(t, err, "message at index 1 has nil content")
 	})
 
@@ -160,7 +160,7 @@ func TestBuildTokenizeInputFromChatRequest_Validation(t *testing.T) {
 		body := []byte(`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"f"}}]}]}`)
 		var chatReq types.ChatCompletionRequest
 		require.NoError(t, json.Unmarshal(body, &chatReq))
-		input, err := buildTokenizeInputFromChatRequest(&chatReq, rawChatMessages(body), nil)
+		input, err := buildTokenizeInputFromChatRequest(&chatReq, rawChatMessages(body), nil, chatTokenizeExtras{})
 		require.NoError(t, err)
 		assert.NotEmpty(t, input.Messages)
 	})
@@ -169,7 +169,7 @@ func TestBuildTokenizeInputFromChatRequest_Validation(t *testing.T) {
 		body := []byte(`{"messages":[{"role":"assistant","content":null,"function_call":{"name":"f","arguments":"{}"}}]}`)
 		var chatReq types.ChatCompletionRequest
 		require.NoError(t, json.Unmarshal(body, &chatReq))
-		input, err := buildTokenizeInputFromChatRequest(&chatReq, rawChatMessages(body), nil)
+		input, err := buildTokenizeInputFromChatRequest(&chatReq, rawChatMessages(body), nil, chatTokenizeExtras{})
 		require.NoError(t, err)
 		assert.NotEmpty(t, input.Messages)
 	})
@@ -178,7 +178,7 @@ func TestBuildTokenizeInputFromChatRequest_Validation(t *testing.T) {
 		body := []byte(`{"messages":[{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"f"}}]}]}`)
 		var chatReq types.ChatCompletionRequest
 		require.NoError(t, json.Unmarshal(body, &chatReq))
-		input, err := buildTokenizeInputFromChatRequest(&chatReq, rawChatMessages(body), nil)
+		input, err := buildTokenizeInputFromChatRequest(&chatReq, rawChatMessages(body), nil, chatTokenizeExtras{})
 		require.NoError(t, err)
 		assert.NotEmpty(t, input.Messages)
 	})
@@ -212,4 +212,18 @@ func TestRawChatTools(t *testing.T) {
 		})
 	}
 	assert.Equal(t, `[]`, string(rawChatTools([]byte(`{"tools": [] }`))))
+}
+
+// rawChatMessages returns the "messages" array of a chat request body exactly
+// as sent, or nil when the field is absent, null or not an array.
+func rawChatMessages(body []byte) json.RawMessage {
+	msgs, _, _ := rawChatTokenizePayload(body)
+	return msgs
+}
+
+// rawChatTools returns the "tools" array of a chat request body exactly as
+// sent, or nil when the field is absent, null or not an array.
+func rawChatTools(body []byte) json.RawMessage {
+	_, tools, _ := rawChatTokenizePayload(body)
+	return tools
 }

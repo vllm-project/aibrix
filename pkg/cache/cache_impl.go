@@ -394,7 +394,7 @@ var _ PodReadySinceProvider = (*Store)(nil)
 //
 //	int64: Trace term identifier
 func (c *Store) AddRequestCount(ctx *types.RoutingContext, requestID string, modelName string) (traceTerm int64) {
-	for _, tracker := range c.requestTrackers {
+	for _, tracker := range c.loadRequestTrackers() {
 		// ignore traceTerm
 		tracker.AddRequestCount(ctx, requestID, modelName)
 	}
@@ -449,7 +449,7 @@ func (c *Store) AddRequestCount(ctx *types.RoutingContext, requestID string, mod
 func (c *Store) DoneRequestCount(ctx *types.RoutingContext, requestID string, modelName string, traceTerm int64) {
 	// Defensive check: ctx can be nil when request is cancelled before routing completes
 	// In this case, we still need to clean up model-level state but skip pod-level tracking
-	for _, tracker := range c.requestTrackers {
+	for _, tracker := range c.loadRequestTrackers() {
 		// ignore traceTerm
 		tracker.DoneRequestCount(ctx, requestID, modelName, traceTerm)
 	}
@@ -478,7 +478,7 @@ func (c *Store) DoneRequestCount(ctx *types.RoutingContext, requestID string, mo
 //	outputTokens: Output tokens count
 //	traceTerm: Trace term identifier
 func (c *Store) DoneRequestTrace(ctx *types.RoutingContext, requestID string, modelName string, inputTokens, outputTokens, traceTerm int64) {
-	for _, tracker := range c.requestTrackers {
+	for _, tracker := range c.loadRequestTrackers() {
 		// ignore traceTerm
 		tracker.DoneRequestTrace(ctx, requestID, modelName, inputTokens, outputTokens, traceTerm)
 	}
@@ -504,8 +504,12 @@ func (c *Store) DoneRequestTrace(ctx *types.RoutingContext, requestID string, mo
 		klog.V(5).Infof("inputTokens: %v, outputTokens: %v, trace key: %s", inputTokens, outputTokens, traceKey)
 	}
 
-	// Only update OutputPredictor if model metadata and predictor exist
-	if meta != nil && meta.OutputPredictor != nil {
+	// Only update OutputPredictor on single-candidate successful completions with
+	// positive input and output token counts; streaming requests without
+	// include_usage, overflowed responses, non-generation calls, mid-stream errors,
+	// and multi-candidate requests (n > 1 or best_of > 1, whose completion_tokens
+	// sum across all choices) would otherwise skew the output-length distribution.
+	if meta != nil && meta.OutputPredictor != nil && (ctx == nil || (!ctx.RespError && ctx.N <= 1 && ctx.BestOf <= 1)) && inputTokens > 0 && outputTokens > 0 {
 		meta.OutputPredictor.AddTrace(int(inputTokens), int(outputTokens), 1)
 	}
 }
@@ -574,8 +578,24 @@ func (c *Store) GetRouter(ctx *types.RoutingContext) (types.Router, error) {
 	}
 }
 
+func (c *Store) loadRequestTrackers() []RequestTracker {
+	if p := c.requestTrackers.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
 func (c *Store) RegisterRequestTracker(tracker RequestTracker) {
-	c.requestTrackers = append(c.requestTrackers, tracker)
+	if tracker == nil {
+		return
+	}
+	c.requestTrackersMu.Lock()
+	defer c.requestTrackersMu.Unlock()
+	cur := c.loadRequestTrackers()
+	next := make([]RequestTracker, len(cur)+1)
+	copy(next, cur)
+	next[len(cur)] = tracker
+	c.requestTrackers.Store(&next)
 }
 
 // RegisterPodLifecycleListener implements PodLifecycleRegistry.

@@ -1594,3 +1594,107 @@ sglang:token_usage{model_name="m",dp_rank="1"} 0.1
 		}
 	}
 }
+
+func TestFetchTypedMetrics_AliasedInterTokenLatencyDedup(t *testing.T) {
+	vllmExposition := `# TYPE vllm:time_per_output_token_seconds histogram
+vllm:time_per_output_token_seconds_bucket{model_name="org/model",le="0.05"} 10
+vllm:time_per_output_token_seconds_bucket{model_name="org/model",le="+Inf"} 10
+vllm:time_per_output_token_seconds_sum{model_name="org/model"} 0.2
+vllm:time_per_output_token_seconds_count{model_name="org/model"} 10
+# TYPE vllm:inter_token_latency_seconds histogram
+vllm:inter_token_latency_seconds_bucket{model_name="org/model",le="0.05"} 20
+vllm:inter_token_latency_seconds_bucket{model_name="org/model",le="+Inf"} 20
+vllm:inter_token_latency_seconds_sum{model_name="org/model"} 0.4
+vllm:inter_token_latency_seconds_count{model_name="org/model"} 20
+# TYPE vllm:request_time_per_output_token_seconds histogram
+vllm:request_time_per_output_token_seconds_bucket{model_name="org/model",le="0.05"} 5
+vllm:request_time_per_output_token_seconds_bucket{model_name="org/model",le="+Inf"} 5
+vllm:request_time_per_output_token_seconds_sum{model_name="org/model"} 0.15
+vllm:request_time_per_output_token_seconds_count{model_name="org/model"} 5
+`
+	sglangExposition := `# TYPE sglang:inter_token_latency_seconds histogram
+sglang:inter_token_latency_seconds_bucket{model_name="org/model",le="0.05"} 12
+sglang:inter_token_latency_seconds_bucket{model_name="org/model",le="+Inf"} 12
+sglang:inter_token_latency_seconds_sum{model_name="org/model"} 0.36
+sglang:inter_token_latency_seconds_count{model_name="org/model"} 12
+`
+	trtllmExposition := `# TYPE trtllm_time_per_output_token_seconds histogram
+trtllm_time_per_output_token_seconds_bucket{model_name="org/model",le="0.05"} 8
+trtllm_time_per_output_token_seconds_bucket{model_name="org/model",le="+Inf"} 8
+trtllm_time_per_output_token_seconds_sum{model_name="org/model"} 0.16
+trtllm_time_per_output_token_seconds_count{model_name="org/model"} 8
+`
+
+	fetcher := NewEngineMetricsFetcher()
+	bulk := []string{TimePerOutputTokenSeconds, InterTokenLatencySeconds, RequestTimePerOutputTokenSeconds}
+
+	t.Run("vllm keeps distinct TPOT, ITL, and V1 request TPOT histograms", func(t *testing.T) {
+		srv := setupMockServer(vllmExposition, 200, 0)
+		defer srv.Close()
+		ep := strings.TrimPrefix(srv.URL, "http://")
+
+		res, err := fetcher.FetchAllTypedMetrics(context.Background(), ep, EngineNameVLLM, "vllm-pod", bulk)
+		require.NoError(t, err)
+		assert.Contains(t, res.ModelMetrics, "org/model/"+TimePerOutputTokenSeconds)
+		assert.Contains(t, res.ModelMetrics, "org/model/"+InterTokenLatencySeconds)
+		assert.Contains(t, res.ModelMetrics, "org/model/"+RequestTimePerOutputTokenSeconds)
+	})
+
+	for _, tc := range []struct {
+		name       string
+		engine     string
+		exposition string
+	}{
+		{name: "sglang", engine: EngineNameSGLang, exposition: sglangExposition},
+		{name: "trtllm", engine: EngineNameTRTLLM, exposition: trtllmExposition},
+	} {
+		t.Run(tc.name+" bulk scrape deduplicates ITL alias", func(t *testing.T) {
+			srv := setupMockServer(tc.exposition, 200, 0)
+			defer srv.Close()
+			ep := strings.TrimPrefix(srv.URL, "http://")
+
+			for _, req := range [][]string{bulk, {InterTokenLatencySeconds, TimePerOutputTokenSeconds}, nil} {
+				res, err := fetcher.FetchAllTypedMetrics(context.Background(), ep, tc.engine, tc.name+"-pod", req)
+				require.NoError(t, err)
+				assert.Contains(t, res.ModelMetrics, "org/model/"+TimePerOutputTokenSeconds)
+				assert.NotContains(t, res.ModelMetrics, "org/model/"+InterTokenLatencySeconds)
+			}
+		})
+
+		t.Run(tc.name+" explicit single-metric ITL request still succeeds", func(t *testing.T) {
+			srv := setupMockServer(tc.exposition, 200, 0)
+			defer srv.Close()
+			ep := strings.TrimPrefix(srv.URL, "http://")
+
+			res, err := fetcher.FetchAllTypedMetrics(context.Background(), ep, tc.engine, tc.name+"-pod", []string{InterTokenLatencySeconds})
+			require.NoError(t, err)
+			assert.Contains(t, res.ModelMetrics, "org/model/"+InterTokenLatencySeconds)
+			assert.NotContains(t, res.ModelMetrics, "org/model/"+TimePerOutputTokenSeconds)
+		})
+	}
+
+	t.Run("ModelClaim auto-detects sglang from vllm hint and deduplicates on first scrape", func(t *testing.T) {
+		srv := setupMockServer(sglangExposition, 200, 0)
+		defer srv.Close()
+		ep := strings.TrimPrefix(srv.URL, "http://")
+
+		res, err := fetcher.FetchModelTypedMetrics(context.Background(), ep, EngineNameVLLM, "claim-pod", "org/model", bulk)
+		require.NoError(t, err)
+		assert.Equal(t, EngineNameSGLang, res.EngineType)
+		assert.Contains(t, res.ModelMetrics, "org/model/"+TimePerOutputTokenSeconds)
+		assert.NotContains(t, res.ModelMetrics, "org/model/"+InterTokenLatencySeconds)
+	})
+
+	t.Run("ModelClaim auto-detects vllm from sglang hint and keeps ITL and V1 request TPOT", func(t *testing.T) {
+		srv := setupMockServer(vllmExposition, 200, 0)
+		defer srv.Close()
+		ep := strings.TrimPrefix(srv.URL, "http://")
+
+		res, err := fetcher.FetchModelTypedMetrics(context.Background(), ep, EngineNameSGLang, "claim-pod", "org/model", bulk)
+		require.NoError(t, err)
+		assert.Equal(t, EngineNameVLLM, res.EngineType)
+		assert.Contains(t, res.ModelMetrics, "org/model/"+TimePerOutputTokenSeconds)
+		assert.Contains(t, res.ModelMetrics, "org/model/"+InterTokenLatencySeconds)
+		assert.Contains(t, res.ModelMetrics, "org/model/"+RequestTimePerOutputTokenSeconds)
+	})
+}

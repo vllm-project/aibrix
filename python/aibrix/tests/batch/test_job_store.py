@@ -327,13 +327,15 @@ async def test_job_store_redis_emits_tracked_storage_operation_metrics(monkeypat
         assert runtime.registry is not None
         metrics_text = generate_latest(runtime.registry).decode()
         redis_labels = {"operation": "submit_job", "storage_type": "redis"}
+        # SET, ZADD timestamps:all, ZSCORE, SADD, ZADD timestamps:{parent}.
+        # The ZSCORE rides in the pipeline: a command, but no round trip.
         assert (
             _metric_value(
                 metrics_text,
                 "metadata_job_store_storage_operations_total",
                 redis_labels,
             )
-            == 4.0
+            == 5.0
         )
         assert (
             _metric_value(

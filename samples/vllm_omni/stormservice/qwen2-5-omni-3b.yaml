@@ -1,0 +1,172 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: qwen2-5-omni-master
+spec:
+  publishNotReadyAddresses: true
+  selector:
+    storm-service-name: qwen2-5-omni-stages
+    role-name: thinker
+  ports:
+    - name: master
+      port: 26000
+      targetPort: master
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: qwen2-5-omni-3b
+  labels:
+    model.aibrix.ai/name: qwen2-5-omni-3b
+spec:
+  selector:
+    storm-service-name: qwen2-5-omni-stages
+    role-name: thinker
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+---
+apiVersion: orchestration.aibrix.ai/v1alpha1
+kind: StormService
+metadata:
+  name: qwen2-5-omni-stages
+spec:
+  mode: Pooled
+  replicas: 1
+  selector:
+    matchLabels:
+      app: qwen2-5-omni-stages
+  template:
+    metadata:
+      labels:
+        app: qwen2-5-omni-stages
+    spec:
+      roles:
+        - name: thinker
+          replicas: 1
+          template:
+            metadata:
+              labels:
+                app: qwen2-5-omni-stages
+                model.aibrix.ai/name: qwen2-5-omni-3b
+                model.aibrix.ai/port: "8000"
+            spec:
+              hostIPC: true
+              affinity:
+                podAffinity:
+                  requiredDuringSchedulingIgnoredDuringExecution:
+                    - labelSelector:
+                        matchLabels:
+                          app: qwen2-5-omni-stages
+                      topologyKey: kubernetes.io/hostname
+              containers:
+                - name: omni
+                  image: vllm/vllm-omni:v0.32.0@sha256:f713b909f16cf8c7901f17c3aee3f471cbee5fbde5603b7dbe2631630887d7c2
+                  command: [vllm, serve, Qwen/Qwen2.5-Omni-3B]
+                  args:
+                    - --omni
+                    - --revision=f75b40e3da2003cdd6e1829b1f420ca70797c34e
+                    - --stage-id=0
+                    - --omni-master-address=$(POD_IP)
+                    - --omni-master-port=26000
+                    - --host=0.0.0.0
+                    - --port=8000
+                    - --served-model-name=qwen2-5-omni-3b
+                    - --init-timeout=1800
+                    - --stage-init-timeout=900
+                    - --stage-overrides={"0":{"devices":"0","gpu_memory_utilization":0.40,"max_model_len":4096,"max_num_batched_tokens":4096}}
+                  env:
+                    - name: POD_IP
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: status.podIP
+                  ports:
+                    - name: http
+                      containerPort: 8000
+                    - name: master
+                      containerPort: 26000
+                  resources:
+                    limits:
+                      nvidia.com/gpu: "1"
+                  startupProbe:
+                    httpGet:
+                      path: /health
+                      port: http
+                    periodSeconds: 5
+                    failureThreshold: 360
+                  readinessProbe:
+                    httpGet:
+                      path: /health
+                      port: http
+                    periodSeconds: 5
+        - name: talker
+          replicas: 1
+          template:
+            metadata:
+              labels:
+                app: qwen2-5-omni-stages
+            spec:
+              hostIPC: true
+              affinity:
+                podAffinity:
+                  requiredDuringSchedulingIgnoredDuringExecution:
+                    - labelSelector:
+                        matchLabels:
+                          app: qwen2-5-omni-stages
+                      topologyKey: kubernetes.io/hostname
+              initContainers:
+                - name: wait-for-master
+                  image: busybox:1.37.0
+                  command: [sh, -ec, 'until nc -w 2 qwen2-5-omni-master 26000 </dev/null; do sleep 2; done']
+              containers:
+                - name: omni
+                  image: vllm/vllm-omni:v0.32.0@sha256:f713b909f16cf8c7901f17c3aee3f471cbee5fbde5603b7dbe2631630887d7c2
+                  command: [vllm, serve, Qwen/Qwen2.5-Omni-3B]
+                  args:
+                    - --omni
+                    - --revision=f75b40e3da2003cdd6e1829b1f420ca70797c34e
+                    - --headless
+                    - --stage-id=1
+                    - --omni-master-address=qwen2-5-omni-master
+                    - --omni-master-port=26000
+                    - --stage-init-timeout=900
+                    - --stage-overrides={"1":{"devices":"0","gpu_memory_utilization":0.20,"max_model_len":4096,"max_num_batched_tokens":4096}}
+                  resources:
+                    limits:
+                      nvidia.com/gpu: "1"
+        - name: code2wav
+          replicas: 1
+          template:
+            metadata:
+              labels:
+                app: qwen2-5-omni-stages
+            spec:
+              hostIPC: true
+              affinity:
+                podAffinity:
+                  requiredDuringSchedulingIgnoredDuringExecution:
+                    - labelSelector:
+                        matchLabels:
+                          app: qwen2-5-omni-stages
+                      topologyKey: kubernetes.io/hostname
+              initContainers:
+                - name: wait-for-master
+                  image: busybox:1.37.0
+                  command: [sh, -ec, 'until nc -w 2 qwen2-5-omni-master 26000 </dev/null; do sleep 2; done']
+              containers:
+                - name: omni
+                  image: vllm/vllm-omni:v0.32.0@sha256:f713b909f16cf8c7901f17c3aee3f471cbee5fbde5603b7dbe2631630887d7c2
+                  command: [vllm, serve, Qwen/Qwen2.5-Omni-3B]
+                  args:
+                    - --omni
+                    - --revision=f75b40e3da2003cdd6e1829b1f420ca70797c34e
+                    - --headless
+                    - --stage-id=2
+                    - --omni-master-address=qwen2-5-omni-master
+                    - --omni-master-port=26000
+                    - --stage-init-timeout=900
+                    - --stage-overrides={"2":{"devices":"0","gpu_memory_utilization":0.15,"max_num_batched_tokens":4096}}
+                  resources:
+                    limits:
+                      nvidia.com/gpu: "1"

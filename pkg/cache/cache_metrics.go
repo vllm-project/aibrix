@@ -88,6 +88,8 @@ var (
 		metrics.IterationTokensTotal,
 		metrics.TimeToFirstTokenSeconds,
 		metrics.TimePerOutputTokenSeconds,
+		metrics.InterTokenLatencySeconds,
+		metrics.RequestTimePerOutputTokenSeconds,
 		metrics.E2ERequestLatencySeconds,
 		metrics.RequestQueueTimeSeconds,
 		metrics.RequestInferenceTimeSeconds,
@@ -453,7 +455,9 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 
 				c.updateThroughputToksPerS(pod, model, metric, metricValue)
 				c.updateRecentMean(pod, model, metric, metricValue)
-				metrics.EmitMetricToPrometheus(&types.RoutingContext{Model: model}, pod.Pod, metric, metricValue, metricValue.GetLabelValues())
+				if !shouldSkipPrometheusExport(metric) {
+					metrics.EmitMetricToPrometheus(&types.RoutingContext{Model: model}, pod.Pod, metric, metricValue, metricValue.GetLabelValues())
+				}
 
 				if metric == metrics.EngineSleepState && c.kvEventManager != nil {
 					// The prefix router and the KV-event subscription both key
@@ -468,6 +472,7 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 					}
 				}
 			}
+			c.updateRecentPrefixCacheHitRatio(pod, result.ModelMetrics, fetchedAt, true)
 			// Update pod metrics using typed results
 			c.updatePodMetricsFromTypedResultAt(pod, result, fetchedAt)
 
@@ -734,7 +739,20 @@ func (c *Store) deletePodGaugeMetrics(pod *Pod) {
 	})
 }
 
+// shouldSkipPrometheusExport reports whether a scraped engine metric is kept
+// only in the in-memory routing cache (and its 1m rolling mean) without being
+// re-exported on the gateway's /metrics endpoint. RequestTimePerOutputTokenSeconds
+// is cached for cost estimation; re-exporting its full histogram and percentiles
+// per pod/model would inflate /metrics cardinality on top of
+// InterTokenLatencySeconds (which already replaces deprecated vLLM TPOT).
+func shouldSkipPrometheusExport(metricName string) bool {
+	return metricName == metrics.RequestTimePerOutputTokenSeconds
+}
+
 func deletePodGaugeMetric(pod *v1.Pod, modelName, metricName string, extra map[string]string) {
+	if shouldSkipPrometheusExport(metricName) {
+		return
+	}
 	definition, ok := metrics.Metrics[metricName]
 	if !ok || definition.MetricType.Raw == metrics.Counter {
 		return
