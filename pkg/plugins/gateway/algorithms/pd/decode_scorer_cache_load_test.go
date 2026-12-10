@@ -75,9 +75,14 @@ func TestCacheLoadDecodePolicy_NudgeNotPin(t *testing.T) {
 	assert.Less(t,
 		policy.ScoreDecodePod(ctx, pod, cacheLoadInput(100, 2, 10)),
 		policy.ScoreDecodePod(ctx, pod, cacheLoadInput(0, 1, 10)))
-	// Full match, 60% of max load more: load wins.
-	assert.Greater(t,
+	// Full match, 60% of max load more: the match still wins at the default
+	// weight (0.8), which is the boundary the cluster runs on #3696 measured.
+	assert.Less(t,
 		policy.ScoreDecodePod(ctx, pod, cacheLoadInput(100, 7, 10)),
+		policy.ScoreDecodePod(ctx, pod, cacheLoadInput(0, 1, 10)))
+	// Full match, 90% of max load more: load wins.
+	assert.Greater(t,
+		policy.ScoreDecodePod(ctx, pod, cacheLoadInput(100, 10, 10)),
 		policy.ScoreDecodePod(ctx, pod, cacheLoadInput(0, 1, 10)))
 	// 10% match never beats a pod 30% less loaded.
 	assert.Greater(t,
@@ -99,4 +104,24 @@ func TestCacheLoadDecodePolicy_MinMatchClamp(t *testing.T) {
 	assert.InDelta(t, none, below, 1e-9, "a match under the minimum is ignored")
 	assert.Less(t, above, none, "a match over the minimum discounts the score")
 	require.NotEmpty(t, policy.Describe())
+}
+
+// The default weight is the measured one: at 0.8 a full match beats a 60% load
+// gap, which is the pick 0.25 used to lose.
+func TestCacheLoadDecodePolicy_DefaultWeightBinds(t *testing.T) {
+	assert.InDelta(t, 0.8, DefaultDecodePrefixAffinityWeight, 1e-9)
+
+	policy := CacheLoadDecodePolicy{}
+	ctx := cacheLoadCtx()
+	pod := &v1.Pod{}
+	matched := policy.ScoreDecodePod(ctx, pod, cacheLoadInput(100, 7, 10))
+	unmatched := policy.ScoreDecodePod(ctx, pod, cacheLoadInput(0, 1, 10))
+	assert.Less(t, matched, unmatched, "a full match outweighs a 60% load gap at the default")
+
+	// Same pair of pods scored with the weight this PR replaces: the matched pod
+	// loses, which is why the cluster runs showed no effect at 0.25.
+	const oldWeight = 0.25
+	matchedAtOld := 0.7 + (1-1.0)*oldWeight
+	unmatchedAtOld := 0.1 + (1-0.0)*oldWeight
+	assert.Greater(t, matchedAtOld, unmatchedAtOld, "the old weight lost the same pick")
 }

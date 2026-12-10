@@ -335,11 +335,18 @@ func EffectiveDecodeMinMatchPct(routingCtx *types.RoutingContext) float64 {
 	return effectiveDecodeMinMatchPct(routingCtx.PDOverrides().MinMatchPct)
 }
 
-// DefaultDecodePrefixAffinityWeight keeps affinity a nudge, not a pin: a full
-// match is worth 0.25 of the normalized load range, so a pod holding the prefix
-// wins against a pod that is less than a quarter of the fleet maximum less
-// loaded, and loses to one that is more.
-const DefaultDecodePrefixAffinityWeight = 0.25
+// DefaultDecodePrefixAffinityWeight is the weight the affinity was measured to
+// bind at. A full match is worth 0.8 of the normalized load range, so a pod
+// holding the prefix wins against a pod up to 80% of the fleet maximum less
+// loaded, and loses to one that is more loaded than that.
+//
+// The 0.25 this started at showed no clear effect in the cluster runs reviewed
+// on #3696: the discount rarely changed the pick. At 0.8 the kind 1P2D vLLM
+// runs on #3696 measured 33 of 36 follow-up turns sticky against 13 of 36 with
+// affinity off, and 25.7% less NIXL transfer. The load cap, the 10% free-KV
+// withhold and the min-match floor are what keep affinity from choosing an
+// overloaded pod, not a small weight.
+const DefaultDecodePrefixAffinityWeight = 0.8
 
 // CacheLoadDecodePolicy scores decode pods by blending request load with their
 // decode-side prefix match:
