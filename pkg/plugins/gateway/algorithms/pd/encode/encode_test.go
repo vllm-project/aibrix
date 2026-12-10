@@ -236,6 +236,7 @@ func TestEncodeMediaSetsEncoderTransferParams(t *testing.T) {
 			assert.Equal(t, copies, strings.Count(string(ctx.ReqBody), `"ec_transfer_params"`))
 			assert.Equal(t, tc.want, gjson.GetBytes(ctx.ReqBody, "ec_transfer_params").Raw)
 			assert.Len(t, MediaItems(ctx.ReqBody), 2)
+			assert.Equal(t, string(ctx.ReqBody) != tc.body, ctx.ReqBodyMutated())
 		})
 	}
 }
@@ -267,6 +268,7 @@ func TestEncodeMediaKeepsBodyWhenParamsCannotBeSet(t *testing.T) {
 
 	assert.EqualValues(t, 1, stub.calls.Load())
 	assert.Equal(t, body, string(ctx.ReqBody))
+	assert.False(t, ctx.ReqBodyMutated())
 }
 
 func TestEncodeMediaDropsClientParamsWithoutEncoders(t *testing.T) {
@@ -287,6 +289,7 @@ func TestEncodeMediaDropsClientParamsWithoutEncoders(t *testing.T) {
 
 			assert.False(t, gjson.GetBytes(ctx.ReqBody, "ec_transfer_params").Exists())
 			assert.Len(t, MediaItems(ctx.ReqBody), 1)
+			assert.True(t, ctx.ReqBodyMutated())
 		})
 	}
 }
@@ -300,17 +303,20 @@ func TestSetTransferParamsDropsEveryClientCopy(t *testing.T) {
 	b.WriteString(`,"messages":[{"role":"user", "content":"hi"}]}`)
 
 	start := time.Now()
-	out, err := setTransferParams([]byte(b.String()), []byte(`{"a":{}}`))
+	out, changed, err := setTransferParams([]byte(b.String()), []byte(`{"a":{}}`))
 	require.NoError(t, err)
+	assert.True(t, changed)
 	assert.Less(t, time.Since(start), time.Second)
 	assert.Equal(t, `{"model":"m","messages":[{"role":"user", "content":"hi"}],"ec_transfer_params":{"a":{}}}`, string(out))
 
-	out, err = setTransferParams([]byte(`{"ec_transfer_params":{"x":1}}`), nil)
+	out, changed, err = setTransferParams([]byte(`{"ec_transfer_params":{"x":1}}`), nil)
 	require.NoError(t, err)
+	assert.True(t, changed)
 	assert.Equal(t, `{}`, string(out))
 
 	untouched := []byte(`{ "model": "m" }`)
-	out, err = setTransferParams(untouched, nil)
+	out, changed, err = setTransferParams(untouched, nil)
 	require.NoError(t, err)
+	assert.False(t, changed)
 	assert.Equal(t, untouched, out)
 }

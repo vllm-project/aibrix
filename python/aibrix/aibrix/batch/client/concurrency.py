@@ -186,6 +186,26 @@ class LLMAdaptiveConcurrencyController:
         self._overload_errors = 0
         self._overload_window_size = 0
 
+    def raise_limit_floor(self, floor_limit: int) -> None:
+        """Raise the current limit to at least ``floor_limit``, up to max_limit.
+
+        Only the limit moves. Probing state, counters and EWMAs are unchanged,
+        so a controller that has already decreased keeps additive growth.
+        """
+        self._limit = max(self._limit, min(int(floor_limit), self._max_limit))
+
+    def lower_limit_ceiling(self, ceiling_limit: int) -> None:
+        """Lower the current limit to at most ``ceiling_limit``, down to min_limit.
+
+        The counterpart of ``raise_limit_floor``, and subject to the same rule:
+        only the limit moves. A caller that scales the limit with capacity needs
+        both directions, or a capacity drop followed by a recovery would end
+        above where it started.
+        """
+        self._limit = min(
+            self._limit, max(int(ceiling_limit), self._settings.min_limit)
+        )
+
     def admission_delay_seconds(self) -> float:
         if self._backoff_error_count < self._settings.failure_backoff_after:
             return 0.0

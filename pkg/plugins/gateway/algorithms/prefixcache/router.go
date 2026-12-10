@@ -66,12 +66,13 @@ var (
 
 // PrefixCacheMetrics holds all prefix cache metrics
 type PrefixCacheMetrics struct {
-	prefixCacheRoutingDecisions *prometheus.CounterVec
-	prefixCacheIndexerStatus    *prometheus.GaugeVec
-	prefixCacheRoutingLatency   *prometheus.HistogramVec
-	prefixCacheRoutingSelection *prometheus.CounterVec
-	prefixCacheRoutingErrors    *prometheus.CounterVec
-	prefixCacheMatchOperations  *prometheus.CounterVec
+	prefixCacheRoutingDecisions     *prometheus.CounterVec
+	prefixCacheIndexerStatus        *prometheus.GaugeVec
+	prefixCacheRoutingLatency       *prometheus.HistogramVec
+	prefixCacheRoutingSelection     *prometheus.CounterVec
+	prefixCacheRoutingErrors        *prometheus.CounterVec
+	prefixCacheMatchOperations      *prometheus.CounterVec
+	prefixCacheRoutingTextFallbacks *prometheus.CounterVec
 }
 
 // Global metrics instance
@@ -133,6 +134,14 @@ func createPrefixCacheMetrics() *PrefixCacheMetrics {
 			},
 			[]string{"model", "result"},
 		),
+		prefixCacheRoutingTextFallbacks: prometheus.NewCounterVec(
+			prometheus.CounterOpts{
+				Subsystem: constants.AibrixSubsystemName,
+				Name:      "prefix_cache_routing_text_fallback_total",
+				Help:      "Requests with a body that gave no prompt text, so prefix matching had nothing to hash",
+			},
+			[]string{"model", "reason"},
+		),
 	}
 }
 
@@ -145,6 +154,7 @@ func (m *PrefixCacheMetrics) register() error {
 		m.prefixCacheRoutingSelection,
 		m.prefixCacheRoutingErrors,
 		m.prefixCacheMatchOperations,
+		m.prefixCacheRoutingTextFallbacks,
 	}
 
 	for _, collector := range collectors {
@@ -407,19 +417,57 @@ func (k *kvSyncPrefixCacheRouter) getTokenizerForRequest(ctx *types.RoutingConte
 	return nil
 }
 
-// tokenizeInputText preserves local and legacy tokenizers while allowing remote
+// tokenizeInputText tokenizes the request's prefix-match key (ctx.PrefixText()). It preserves
+// local and legacy tokenizers while allowing remote
 // tokenization to follow the request lifetime. The parent check also prevents a
 // canceled chat-template attempt from starting the ordinary text fallback.
 func tokenizeInputText(ctx *types.RoutingContext, tok tokenizer.Tokenizer) ([]byte, error) {
+	return tokenizeText(ctx, tok, ctx.PrefixText())
+}
+
+// tokenizeText is tokenizeInputText for a text the caller chose.
+func tokenizeText(ctx *types.RoutingContext, tok tokenizer.Tokenizer, text string) ([]byte, error) {
 	if ctx.Context != nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		if contextual, ok := tok.(tokenizer.ContextTokenizer); ok {
-			return contextual.TokenizeInputTextWithContext(ctx.Context, ctx.PrefixText())
+			return contextual.TokenizeInputTextWithContext(ctx.Context, text)
 		}
 	}
-	return tok.TokenizeInputText(ctx.PrefixText())
+	return tok.TokenizeInputText(text)
+}
+
+// routingFallbackEmptyText labels a request whose body gave no prompt text, so prefix matching
+// had nothing to hash. It shows a request shape the prompt-text rules miss.
+const routingFallbackEmptyText = "empty_routing_text"
+
+// recordEmptyPromptText counts a JSON body that kept no prompt field. A multipart upload
+// (audio, image edits, videos) is not JSON and has no prompt text on purpose, so it is not
+// counted: the metric is for a request shape the prompt-text rules miss.
+func recordEmptyPromptText(ctx *types.RoutingContext) {
+	if ctx.PrefixText() != "" || len(ctx.ReqBody) == 0 || !jsonBody(ctx.ReqBody) {
+		return
+	}
+	if metrics := getPrefixCacheMetrics(); metrics != nil {
+		metrics.prefixCacheRoutingTextFallbacks.WithLabelValues(ctx.Model, routingFallbackEmptyText).Inc()
+	}
+}
+
+// jsonBody reports whether body is a JSON value. Multipart form bodies open with the boundary
+// delimiter, not with '{' or '['.
+func jsonBody(body []byte) bool {
+	for _, c := range body {
+		switch c {
+		case ' ', '\t', '\n', '\r':
+			continue
+		case '{', '[':
+			return true
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // cachedPrefixTokens tokenizes a request at most once. A blended route calls
@@ -442,6 +490,7 @@ func cachedPrefixTokens(ctx *types.RoutingContext, tokenize func() ([]byte, erro
 
 func (p *prefixCacheRouter) tokenize(ctx *types.RoutingContext, readyPodList types.PodList) ([]byte, error) {
 	return cachedPrefixTokens(ctx, func() ([]byte, error) {
+		recordEmptyPromptText(ctx)
 		return tokenizeInputText(ctx, p.getTokenizerForRequest(ctx, readyPodList))
 	})
 }
@@ -1003,6 +1052,7 @@ func (k *kvSyncPrefixCacheRouter) tokenizeChatRequest(ctx *types.RoutingContext,
 // and PostRouteUpdate must all tokenize this way.
 func (k *kvSyncPrefixCacheRouter) tokenize(ctx *types.RoutingContext, readyPodList types.PodList) ([]byte, error) {
 	return cachedPrefixTokens(ctx, func() ([]byte, error) {
+		recordEmptyPromptText(ctx)
 		tok := k.getTokenizerForRequest(ctx, readyPodList)
 		if tok == nil {
 			return nil, fmt.Errorf("TokenizerPool not initialized for KV sync router")
@@ -1012,7 +1062,10 @@ func (k *kvSyncPrefixCacheRouter) tokenize(ctx *types.RoutingContext, readyPodLi
 				return tokens, nil
 			}
 		}
-		return tokenizeInputText(ctx, tok)
+		// Other paths tokenize the plain prompt text, not the prefix-match key: the engine
+		// reports blocks of the prompt it tokenized, which has no JSON syntax. For a plain
+		// completions prompt the two are the same text.
+		return tokenizeText(ctx, tok, ctx.Message)
 	})
 }
 

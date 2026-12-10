@@ -17,11 +17,13 @@ How it works
 
 For each request, the gateway does the following:
 
-1. Builds the prompt text. For chat requests this is the message text, preceded by the request's ``tools`` when present (see ``AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS``).
+1. Builds the prompt text from the request body by its shape, the same way for every API. It keeps the prompt fields, such as ``messages``, ``input``, ``prompt``, ``system``, ``instructions`` and ``tools``, and drops sampling parameters and identifiers. It writes them in a canonical form with the conversation last, so a later turn extends an earlier one, and it replaces images and other binary data with a short hash. The canonical form ignores how a client rebuilds the history it resends: null members, empty strings and empty arrays, the spacing and key order of tool-call ``arguments``, and the ``reasoning`` or ``reasoning_content`` of earlier turns.
 2. Tokenizes the text and splits the result into fixed-size blocks. Each block's hash includes the hash of the block before it, so a block matches only when everything before it matches too. A trailing partial block is ignored.
 3. Looks the blocks up in a per-model prefix index, in order, and stops at the first block that no ready pod holds. A pod's prefix match is the percentage of the request's blocks, counted from the start, that it holds.
 4. Chooses a pod from the prefix match and the pods' load, as described in :ref:`Choosing the pod <prefix_cache_choosing_pod>`.
 5. Records the chosen pod as holding the request's blocks, so later requests with the same prefix follow it.
+
+The gateway also writes the same prompt fields as plain text, without JSON syntax, for prompt-size estimates: VTC, the ``promptTokens*`` hints of config profiles, and the prompt length used by the SLO queue, in-flight tracking and PD routing. These estimates count the system prompt, instructions, role names and, while ``AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS`` is on, tool definitions, as well as the messages. In KV event sync mode, requests other than chat completions are tokenized from this plain text.
 
 Routing modes
 -------------
@@ -114,7 +116,16 @@ Set these variables on the gateway plugin deployment. The defaults are the built
      - Matched pods with more than ``max(c, 1) × (mean + 1)`` running requests are skipped, where ``c`` is this factor. Applies only when ``prefix-cache`` routes on its own, with the auto-blend off (``AIBRIX_ROUTING_AUTO_BLEND_LOAD_BALANCE_WEIGHT=0``). Unlike the standard-deviation check, it applies to pools of any size. A factor between ``0`` and ``1`` is treated as ``1``; ``0``, negative or unparsable values use the default ``1.5``. To effectively disable the cap, set a large value such as ``100``. Lower values give up more prefix-cache affinity for a more even load. Set by environment only.
    * - ``AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS``
      - ``true``
-     - Include the chat request's ``tools`` in the hashed text, so requests with the same messages but different tools do not look like a full match.
+     - Include the request's ``tools``, and the legacy ``functions``, in the hashed text, so requests with the same messages but different tools do not look like a full match. On SGLang pods (``model.aibrix.ai/engine: sglang``), ``tool_choice`` is applied the way SGLang renders it: ``"none"`` leaves the tools out and a named function keeps only that tool. vLLM renders every tool, so its requests keep them all.
+   * - ``AIBRIX_PREFIX_CACHE_ROUTING_PROMPT_FIELDS``
+     - ``messages,input,prompt,contents,system,instructions,instruct,query,documents,questions,state,items``
+     - Comma-separated top-level fields kept in the prompt text whatever their size. Setting this variable replaces the default list. Fields in ``AIBRIX_PREFIX_CACHE_ROUTING_TRAILING_FIELDS`` are kept as well, and that list defaults to the conversation (``messages``, ``input``, ``prompt`` and the rest), so a custom prompt list still keeps those and drops ``system``, ``instructions`` and ``instruct`` unless they are named. Every other field is dropped, whatever its type or size, so a parameter that only later turns carry, such as ``stop_token_ids`` or ``guided_grammar``, cannot break the prefix between turns. ``images``, ``audio`` and ``videos`` are kept as prompt media when they hold an array or a string; an object there, such as OpenAI chat's ``audio`` voice settings, is dropped.
+   * - ``AIBRIX_PREFIX_CACHE_ROUTING_TRAILING_FIELDS``
+     - ``query,documents,messages,input,prompt,contents,state,questions,items``
+     - Comma-separated top-level fields placed last in the prompt text, in this order: the parts an engine renders ahead of the conversation, such as chat ``documents``, then the conversation fields that grow with every turn, then the parts an engine renders after them.
+   * - ``AIBRIX_PREFIX_CACHE_ROUTING_IGNORED_FIELDS``
+     - ``(empty)``
+     - Comma-separated top-level fields left out even when a prompt, trailing or media list would keep them. Unlisted fields are already dropped, so the default is empty. For this and the other two field lists, an unset or empty value keeps the default: a list can be replaced, not cleared.
    * - ``AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER``
      - ``false``
      - Tokenize with the engines' own tokenizer service instead of a local tokenizer.
@@ -148,8 +159,9 @@ The strategy exports these Prometheus metrics:
 * ``aibrix_prefix_cache_routing_latency_seconds``
 * ``aibrix_prefix_cache_routing_errors_total``
 * ``aibrix_prefix_cache_indexer_status``
+* ``aibrix_prefix_cache_routing_text_fallback_total``, by reason ``empty_routing_text``: a prefix-cache route whose JSON body gave no prompt text. Multipart uploads are not counted.
 
-The decision, selection, latency and error series are recorded by the standalone selection described above. While the default auto-blend is active, only ``aibrix_prefix_cache_indexer_status`` is updated.
+The decision, selection, latency and error series are recorded by the standalone selection described above. While the default auto-blend is active, those series stay unchanged. ``aibrix_prefix_cache_indexer_status`` and ``aibrix_prefix_cache_routing_text_fallback_total`` are still updated, because scoring tokenizes the prompt.
 
 Related pages
 -------------

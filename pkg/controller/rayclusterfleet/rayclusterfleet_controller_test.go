@@ -970,3 +970,113 @@ func TestRecreateOperationErrors(t *testing.T) {
 		})
 	}
 }
+
+// TestSyncRevisionSavesTheFleetRevisionAnnotation checks that a rollout saves
+// the new revision in the fleet's revision annotation, as a Deployment does.
+// The status subresource of a CRD keeps only .status, so the annotation must
+// not be written with the status update, and the status written alongside it
+// must survive the annotation update. The annotation is saved with a patch of
+// that annotation alone, guarded by the fleet's resourceVersion, so the
+// fleet's spec is never written back.
+func TestSyncRevisionSavesTheFleetRevisionAnnotation(t *testing.T) {
+	ctx := context.Background()
+	var fleetUpdates int
+	var fleetPatches []string
+	f := newFleetTestFixture(t, interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if _, ok := obj.(*orchestrationv1alpha1.RayClusterFleet); ok {
+				fleetUpdates++
+			}
+			return c.Update(ctx, obj, opts...)
+		},
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*orchestrationv1alpha1.RayClusterFleet); ok {
+				data, err := patch.Data(obj)
+				if err != nil {
+					return err
+				}
+				fleetPatches = append(fleetPatches, string(data))
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	d := f.getFleet(t)
+	d.Spec.Template.Spec.HeadGroupSpec.RayStartParams = map[string]string{"num-cpus": "1"}
+	if err := f.reconciler.Update(ctx, d); err != nil {
+		t.Fatalf("update fleet template: %v", err)
+	}
+	d = f.getFleet(t)
+	rsList, err := f.reconciler.getReplicaSetsForFleet(ctx, d)
+	if err != nil {
+		t.Fatalf("list replica sets: %v", err)
+	}
+
+	fleetUpdates = 0
+	readVersion := d.ResourceVersion
+	newRS, _, err := f.reconciler.getAllReplicaSetsAndSyncRevision(ctx, d, rsList, true)
+
+	if err != nil {
+		t.Fatalf("sync revision: %v", err)
+	}
+	if got := newRS.Annotations[util.RevisionAnnotation]; got != "2" {
+		t.Fatalf("new replica set revision = %q, want \"2\"", got)
+	}
+	stored := &orchestrationv1alpha1.RayClusterFleet{}
+	if err := f.reconciler.Get(ctx, client.ObjectKeyFromObject(d), stored); err != nil {
+		t.Fatalf("get fleet: %v", err)
+	}
+	if got := stored.Annotations[util.RevisionAnnotation]; got != "2" {
+		t.Fatalf("stored fleet revision = %q, want \"2\"", got)
+	}
+	if fleetUpdates != 0 {
+		t.Fatalf("the fleet was updated %d time(s); only its revision annotation should be patched", fleetUpdates)
+	}
+	want, _ := json.Marshal(map[string]any{"metadata": map[string]any{
+		"annotations":     map[string]string{util.RevisionAnnotation: "2"},
+		"resourceVersion": readVersion,
+	}})
+	if len(fleetPatches) != 1 || fleetPatches[0] != string(want) {
+		t.Fatalf("fleet patches = %q, want one patch %s", fleetPatches, want)
+	}
+	cond := util.GetDeploymentCondition(stored.Status, orchestrationv1alpha1.RayClusterFleetProgressing)
+	if cond == nil || cond.Reason != util.NewReplicaSetReason {
+		t.Fatalf("Progressing condition = %+v, want reason %s", cond, util.NewReplicaSetReason)
+	}
+}
+
+// TestSyncRevisionConflictsWhenTheFleetChanged checks that the revision patch,
+// like the status update it replaced, fails with a conflict when the fleet
+// changed after the controller read it, so a pause set in between is not
+// overrun by the rest of the reconcile.
+func TestSyncRevisionConflictsWhenTheFleetChanged(t *testing.T) {
+	ctx := context.Background()
+	f := newFleetTestFixture(t, interceptor.Funcs{})
+	d := f.getFleet(t)
+	d.Spec.Template.Spec.HeadGroupSpec.RayStartParams = map[string]string{"num-cpus": "1"}
+	if err := f.reconciler.Update(ctx, d); err != nil {
+		t.Fatalf("update fleet template: %v", err)
+	}
+	d = f.getFleet(t)
+	rsList, err := f.reconciler.getReplicaSetsForFleet(ctx, d)
+	if err != nil {
+		t.Fatalf("list replica sets: %v", err)
+	}
+	paused := f.getFleet(t)
+	paused.Spec.Paused = true
+	if err := f.reconciler.Update(ctx, paused); err != nil {
+		t.Fatalf("pause fleet: %v", err)
+	}
+
+	_, _, err = f.reconciler.getAllReplicaSetsAndSyncRevision(ctx, d, rsList, true)
+
+	if !errors.IsConflict(err) {
+		t.Fatalf("sync revision with a stale fleet: err = %v, want a conflict", err)
+	}
+	stored := f.getFleet(t)
+	if !stored.Spec.Paused {
+		t.Fatalf("the stored fleet is no longer paused")
+	}
+	if got := stored.Annotations[util.RevisionAnnotation]; got != "1" {
+		t.Fatalf("stored fleet revision = %q, want \"1\" (unchanged)", got)
+	}
+}

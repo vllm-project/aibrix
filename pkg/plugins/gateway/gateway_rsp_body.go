@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -36,7 +37,7 @@ import (
 	"github.com/vllm-project/aibrix/pkg/constants"
 	"github.com/vllm-project/aibrix/pkg/metrics"
 	routing "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
-	"github.com/vllm-project/aibrix/pkg/plugins/gateway/errresp"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 )
@@ -252,7 +253,7 @@ func processStreamingResponse(requestID string, bodyBytes []byte, endOfStream bo
 				// Guarded by the bytes.Contains pre-filter, it bypasses the hot path of streaming standard text
 				// and only executes on chunks that carry usage, ensuring strict correctness.
 				if !gjson.ValidBytes(jsonBytes) {
-					return usage, final, errresp.GenerateErrorResponse(
+					return usage, final, util.GenerateErrorResponse(
 						envoyTypePb.StatusCode_InternalServerError,
 						[]*configPb.HeaderValueOption{{Header: &configPb.HeaderValue{
 							Key: HeaderErrorStreaming, RawValue: []byte("true"),
@@ -338,12 +339,39 @@ func parseSSEUsage(jsonBytes []byte, previous TokenUsage) (usage TokenUsage, ok 
 	return usage, true, final
 }
 
+func newEmptyResponseBodyResponse() *extProcPb.ProcessingResponse {
+	return &extProcPb.ProcessingResponse{
+		Response: &extProcPb.ProcessingResponse_ResponseBody{
+			ResponseBody: &extProcPb.BodyResponse{
+				Response: &extProcPb.CommonResponse{},
+			},
+		},
+	}
+}
+
+func reuseOrNewEmptyResponseBody(slot **extProcPb.ProcessingResponse) *extProcPb.ProcessingResponse {
+	if slot == nil {
+		return newEmptyResponseBodyResponse()
+	}
+	if *slot == nil {
+		*slot = newEmptyResponseBodyResponse()
+	}
+	return *slot
+}
+
 // HandleResponseBody parses and accounts for a response body but deliberately
 // does not finalize cache bookkeeping or release routerCtx. Process owns that
 // lifecycle and keeps the context valid until its final deferred cleanup.
 func (s *Server) HandleResponseBody(ctx context.Context, routerCtx *types.RoutingContext, requestID string, req *extProcPb.ProcessingRequest, user utils.User, rpm int64, model string, stream bool, hasCompleted bool) (*extProcPb.ProcessingResponse, bool, TokenUsage) {
+	return s.handleResponseBody(ctx, routerCtx, requestID, req, user, rpm, model, stream, hasCompleted, nil)
+}
+
+// handleResponseBody implements HandleResponseBody, lazily initializing and
+// reusing *passThroughSlot (when passThroughSlot is non-nil) for unchanged
+// pass-through chunks that emit no headers or body edits.
+func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.RoutingContext, requestID string, req *extProcPb.ProcessingRequest, user utils.User, rpm int64, model string, stream bool, hasCompleted bool, passThroughSlot **extProcPb.ProcessingResponse) (*extProcPb.ProcessingResponse, bool, TokenUsage) {
 	if routerCtx == nil {
-		return errresp.GenerateErrorResponse(
+		return util.GenerateErrorResponse(
 			envoyTypePb.StatusCode_InternalServerError,
 			nil,
 			"routing context is nil", "", ""), true, TokenUsage{}
@@ -373,6 +401,9 @@ func (s *Server) HandleResponseBody(ctx context.Context, routerCtx *types.Routin
 		var final bool
 		usage, final, streamRes = processStreamingResponse(requestID, b.ResponseBody.GetBody(), b.ResponseBody.EndOfStream)
 		if streamRes != nil {
+			if streamRes.GetImmediateResponse() != nil {
+				routerCtx.RespError = true
+			}
 			complete = true
 			return streamRes, complete, usage
 		}
@@ -382,14 +413,20 @@ func (s *Server) HandleResponseBody(ctx context.Context, routerCtx *types.Routin
 		}
 	} else {
 		if isLanguageRequest(routerCtx.ReqPath) {
-			processingRes, complete, usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens = processLanguageResponse(requestID, b)
+			processingRes, complete, usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens = processLanguageResponseWithPassThrough(requestID, b, passThroughSlot)
 			if processingRes != nil {
+				if processingRes.GetImmediateResponse() != nil {
+					routerCtx.RespError = true
+				}
 				return processingRes, complete, usage
 			}
 		} else if videoResp, videoComplete, handled := s.handleVideoJobResponseBody(ctx, requestID, routerCtx, b); handled {
 			// Video create/status responses carry ids the client must never see, so
 			// they are held and rewritten instead of forwarded as-is. /content and
 			// /v1/videos/sync are not handled here: they keep streaming untouched.
+			if isErrorImmediateResponse(videoResp) {
+				routerCtx.RespError = true
+			}
 			return videoResp, videoComplete, usage
 		}
 	}
@@ -417,26 +454,30 @@ func (s *Server) HandleResponseBody(ctx context.Context, routerCtx *types.Routin
 				// a client, so the counter is what shows the uncharged tokens.
 				metrics.EmitMetricToPrometheus(routerCtx, nil, metrics.GatewayTPMIncrementFailuresTotal,
 					&metrics.SimpleMetricValue{Value: 1.0}, map[string]string{"reason": reason})
-				headers = errresp.BuildEnvoyProxyHeaders(headers, HeaderErrorIncrTPM, "true")
+				headers = util.BuildEnvoyProxyHeaders(headers, HeaderErrorIncrTPM, "true")
 			} else {
-				headers = errresp.BuildEnvoyProxyHeaders(headers,
+				headers = util.BuildEnvoyProxyHeaders(headers,
 					HeaderUpdateRPM, strconv.FormatInt(rpm, 10),
 					HeaderUpdateTPM, strconv.FormatInt(tpm, 10))
 			}
 		}
 
-		headers = errresp.BuildEnvoyProxyHeaders(headers, HeaderRequestID, routerCtx.RequestID)
+		headers = util.BuildEnvoyProxyHeaders(headers, HeaderRequestID, routerCtx.RequestID)
 		// arrival is this (final) chunk's arrival time, i.e. the true request-end time.
 		// requestEndHelper derives TTFT from routerCtx.FirstTokenTime for streaming
 		// requests, so passing the final arrival here (rather than the first chunk's)
 		// keeps decode-time/KV-transfer math, which spans first-token-to-end, correct.
 		fields := s.requestEndHelper(routerCtx, arrival, usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens)
 		if routerCtx.Span != nil {
-			routerCtx.Span.SetAttributes(fieldsToAttributes(fields)...)
+			routerCtx.Span.SetAttributes(util.FieldsToAttributes(fields)...)
 		}
 		klog.InfoS("request_end", fields...)
 	} else if b.ResponseBody.EndOfStream {
 		complete = true
+	}
+
+	if len(headers) == 0 {
+		return reuseOrNewEmptyResponseBody(passThroughSlot), complete, usage
 	}
 
 	return &extProcPb.ProcessingResponse{
@@ -491,31 +532,34 @@ func isLanguageRequest(requestPath string) bool {
 	return true
 }
 
+func isErrorImmediateResponse(resp *extProcPb.ProcessingResponse) bool {
+	imm := resp.GetImmediateResponse()
+	return imm != nil && int(imm.GetStatus().GetCode()) >= http.StatusBadRequest
+}
+
 // passThroughOversizeResponse forwards an over-cap non-streamed response body unchanged. The
 // body was never fully buffered, so usage cannot be read: a non-final chunk returns CONTINUE
 // (empty CommonResponse) so Envoy forwards it, and the final chunk clears the pass-through
 // marker and finalizes the request with zero usage (it therefore goes uncharged -- see the
 // gateway_response_buffer_overflow_total counter emitted when the cap is first crossed).
 // nolint:nakedret
-func passThroughOversizeResponse(requestID string, b *extProcPb.ProcessingRequest_ResponseBody) (processingRes *extProcPb.ProcessingResponse, complete bool, promptTokens, completionTokens, totalTokens int64) {
+func passThroughOversizeResponse(requestID string, b *extProcPb.ProcessingRequest_ResponseBody, passThroughSlot **extProcPb.ProcessingResponse) (processingRes *extProcPb.ProcessingResponse, complete bool, promptTokens, completionTokens, totalTokens int64) {
 	if b.ResponseBody.EndOfStream {
 		requestBuffers.Delete(requestID)
 		complete = true
 		return
 	}
-	processingRes = &extProcPb.ProcessingResponse{
-		Response: &extProcPb.ProcessingResponse_ResponseBody{
-			ResponseBody: &extProcPb.BodyResponse{
-				Response: &extProcPb.CommonResponse{},
-			},
-		},
-	}
+	processingRes = reuseOrNewEmptyResponseBody(passThroughSlot)
 	return
 }
 
 // processLanguageResponse processes output response for /chatcompletions, /completions, /responses and /embedding endpoints.
-// nolint:nakedret
 func processLanguageResponse(requestID string, b *extProcPb.ProcessingRequest_ResponseBody) (processingRes *extProcPb.ProcessingResponse, complete bool, promptTokens, completionTokens, totalTokens int64) {
+	return processLanguageResponseWithPassThrough(requestID, b, nil)
+}
+
+// nolint:nakedret
+func processLanguageResponseWithPassThrough(requestID string, b *extProcPb.ProcessingRequest_ResponseBody, passThroughSlot **extProcPb.ProcessingResponse) (processingRes *extProcPb.ProcessingResponse, complete bool, promptTokens, completionTokens, totalTokens int64) {
 	var res *OpenAIResponse
 	// Retrieve or create the per-request buffer, keyed by request ID. Load first so a fresh
 	// &bytes.Buffer{} is not allocated and immediately discarded on every chunk after the first:
@@ -532,7 +576,7 @@ func processLanguageResponse(requestID string, b *extProcPb.ProcessingRequest_Re
 	// If this response already exceeded the cap on an earlier chunk, it is in pass-through
 	// mode: do not buffer or parse it again, just forward the rest and finalize with zero usage.
 	if buffer == requestBufferOverflow {
-		return passThroughOversizeResponse(requestID, b)
+		return passThroughOversizeResponse(requestID, b, passThroughSlot)
 	}
 
 	// Bound the per-request buffer *before* appending, so an over-cap chunk is never copied or
@@ -554,7 +598,7 @@ func processLanguageResponse(requestID string, b *extProcPb.ProcessingRequest_Re
 		// tolerates a nil one, but pass an empty context to match the convention used elsewhere (e.g.
 		// gateway.go's GatewayRequestTotal emit) and stay safe against future label additions.
 		metrics.EmitMetricToPrometheus(&types.RoutingContext{}, nil, metrics.GatewayResponseBufferOverflowTotal, &metrics.SimpleMetricValue{Value: 1.0}, nil)
-		return passThroughOversizeResponse(requestID, b)
+		return passThroughOversizeResponse(requestID, b, passThroughSlot)
 	}
 
 	// Append data to per-request buffer
@@ -562,13 +606,7 @@ func processLanguageResponse(requestID string, b *extProcPb.ProcessingRequest_Re
 
 	if !b.ResponseBody.EndOfStream {
 		// Partial data received, wait for more chunks, we just return a common response here.
-		processingRes = &extProcPb.ProcessingResponse{
-			Response: &extProcPb.ProcessingResponse_ResponseBody{
-				ResponseBody: &extProcPb.BodyResponse{
-					Response: &extProcPb.CommonResponse{},
-				},
-			},
-		}
+		processingRes = reuseOrNewEmptyResponseBody(passThroughSlot)
 		return
 	}
 
@@ -580,7 +618,7 @@ func processLanguageResponse(requestID string, b *extProcPb.ProcessingRequest_Re
 	if err := sonic.Unmarshal(finalBody, &res); err != nil {
 		klog.ErrorS(err, "error to unmarshal response", "requestID", requestID, "responseBody", string(finalBody))
 		complete = true
-		processingRes = errresp.BuildErrorResponse(envoyTypePb.StatusCode_InternalServerError, err.Error(), "", "", HeaderErrorResponseUnmarshal, "true")
+		processingRes = util.BuildErrorResponse(envoyTypePb.StatusCode_InternalServerError, err.Error(), "", "", HeaderErrorResponseUnmarshal, "true")
 		return
 	}
 
@@ -592,8 +630,8 @@ func processLanguageResponse(requestID string, b *extProcPb.ProcessingRequest_Re
 		if body, code, ok := normalizeUpstreamErrorBody(finalBody, 0); ok {
 			klog.ErrorS(ErrorUnknownResponse, "unexpected response", "requestID", requestID, "responseBody", string(finalBody))
 			complete = true
-			errHeaders := errresp.BuildEnvoyProxyHeaders(nil, HeaderErrorResponseUnknown, "true")
-			processingRes = errresp.BuildErrorResponseWithBody(code, body, errHeaders)
+			errHeaders := util.BuildEnvoyProxyHeaders(nil, HeaderErrorResponseUnknown, "true")
+			processingRes = util.BuildErrorResponseWithBody(code, body, errHeaders)
 			return
 		}
 
@@ -613,7 +651,7 @@ func processLanguageResponse(requestID string, b *extProcPb.ProcessingRequest_Re
 		}
 
 		complete = true
-		processingRes = errresp.BuildErrorResponse(code, msg, "", "", HeaderErrorResponseUnknown, "true")
+		processingRes = util.BuildErrorResponse(code, msg, "", "", HeaderErrorResponseUnknown, "true")
 		return
 	}
 

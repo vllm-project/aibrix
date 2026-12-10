@@ -62,6 +62,15 @@ To activate metric collection for each component:
 .. literalinclude:: ../../../observability/monitor/service_monitor_modelclaim_runtime.yaml
    :language: yaml
 
+Model-serving signals (opt-in)
+------------------------------
+
+The `model-serving-signals sample <https://github.com/vllm-project/aibrix/tree/main/samples/observability/model-serving-signals>`_
+uses the upstream exporter and a shared ``ServiceMonitor`` to collect queue
+depth and time to first token (TTFT) from vLLM and SGLang with the same Prometheus
+queries. It includes installation and validation steps and shows how to scrape
+the prefill and decode roles separately for both engines.
+
 Import Grafana Dashboard
 ------------------------
 

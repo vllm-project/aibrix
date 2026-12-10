@@ -26,15 +26,19 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
+	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	routing "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/ratelimiter"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
+	"go.opentelemetry.io/otel/trace"
+	v1 "k8s.io/api/core/v1"
 )
 
 func TestCheckRPM(t *testing.T) {
@@ -560,4 +564,294 @@ func TestDecrModelRPS(t *testing.T) {
 		s.decrModelRPS(context.Background(), "llama", rc)
 		rl.AssertExpectations(t)
 	})
+}
+
+func TestApplyDefaultUserLimits(t *testing.T) {
+	tests := []struct {
+		name    string
+		user    utils.User
+		wantRPM int64
+		wantTPM int64
+	}{
+		{
+			name:    "no stored limits",
+			user:    utils.User{Name: "alice"},
+			wantRPM: int64(DefaultRPM),
+			wantTPM: int64(DefaultRPM) * int64(DefaultTPMMultiplier),
+		},
+		{
+			name:    "rpm only",
+			user:    utils.User{Name: "bob", Rpm: 10},
+			wantRPM: 10,
+			wantTPM: 10 * int64(DefaultTPMMultiplier),
+		},
+		{
+			name:    "tpm only",
+			user:    utils.User{Name: "carol", Tpm: 500},
+			wantRPM: int64(DefaultRPM),
+			wantTPM: 500,
+		},
+		{
+			name:    "explicit limits",
+			user:    utils.User{Name: "dave", Rpm: 5, Tpm: 2000},
+			wantRPM: 5,
+			wantTPM: 2000,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := applyDefaultUserLimits(tt.user)
+			assert.EqualValues(t, tt.wantRPM, got.Rpm)
+			assert.EqualValues(t, tt.wantTPM, got.Tpm)
+		})
+	}
+}
+
+// TestResolveUserForRequestAppliesDefaultLimits is the end-to-end regression:
+// the user record has no rpm or tpm, but the resolved user must carry the
+// quotas checkLimits enforces, so the streaming validator rejects a request
+// that would never report usage.
+func TestResolveUserForRequestAppliesDefaultLimits(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	ctx := context.Background()
+	require.NoError(t, client.Ping(ctx).Err())
+
+	require.NoError(t, utils.SetUser(ctx, utils.User{Name: "alice"}, client))
+
+	server := &Server{
+		redisClient: client,
+		ratelimiter: ratelimiter.NewRedisAccountRateLimiter("aibrix_default_limits_test", client, time.Minute),
+	}
+
+	user, rpm, errRes := server.resolveUserForRequest(ctx, "req", "alice")
+	require.Nil(t, errRes)
+	assert.EqualValues(t, DefaultRPM, user.Rpm)
+	assert.EqualValues(t, DefaultRPM*DefaultTPMMultiplier, user.Tpm)
+	assert.EqualValues(t, 1, rpm)
+
+	body := []byte(`{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	_, _, errRes = validateChatRequest("req", PathChatCompletions, body, user)
+	require.NotNil(t, errRes)
+	assert.Equal(t, envoyTypePb.StatusCode_BadRequest, errRes.GetImmediateResponse().GetStatus().GetCode())
+}
+
+// Users whose stored record omits tpm are still subject to the default TPM.
+// The request-body validation must see that effective limit, otherwise a
+// stream without stream_options.include_usage is accepted and never metered.
+func TestDefaultTPMRequiresStreamUsage(t *testing.T) {
+	user := applyDefaultUserLimits(utils.User{Name: "alice"})
+	require.Positive(t, user.Tpm)
+
+	t.Run("chat completions", func(t *testing.T) {
+		body := []byte(`{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+		_, _, errRes := validateChatRequest("req", PathChatCompletions, body, user)
+		require.NotNil(t, errRes)
+		assert.Equal(t, envoyTypePb.StatusCode_BadRequest, errRes.GetImmediateResponse().GetStatus().GetCode())
+		assert.Equal(t, HeaderErrorStreamOptionsIncludeUsage, errRes.GetImmediateResponse().GetHeaders().GetSetHeaders()[0].GetHeader().GetKey())
+	})
+
+	t.Run("completions", func(t *testing.T) {
+		body := []byte(`{"model":"m","stream":true,"prompt":"hi"}`)
+		_, _, errRes := validateCompletionRequest("req", body, user)
+		require.NotNil(t, errRes)
+		assert.Equal(t, envoyTypePb.StatusCode_BadRequest, errRes.GetImmediateResponse().GetStatus().GetCode())
+		assert.Equal(t, HeaderErrorStreamOptionsIncludeUsage, errRes.GetImmediateResponse().GetHeaders().GetSetHeaders()[0].GetHeader().GetKey())
+	})
+}
+
+func TestRpsToLimitWindow(t *testing.T) {
+	tests := []struct {
+		name          string
+		rps           float64
+		wantLimit     int64
+		wantWindowSec int64
+	}{
+		{"zero disables", 0, 0, 0},
+		{"negative disables", -5, 0, 0},
+		{"rps at or above 1 uses a 1s window", 5, 5, 1},
+		{"exactly 1 rps uses a 1s window", 1, 1, 1},
+		{"1.6 rps floors down to 1 request per second, never up to 2", 1.6, 1, 1},
+		{"0.18 rps ceils to 1 request every 6s, never the faster every-5s", 0.18, 1, 6},
+		{"0.5 rps ceils to 1 request every 2s", 0.5, 1, 2},
+		{"0.99 rps ceils to 1 request every 2s, never the faster every-1s", 0.99, 1, 2},
+		{"tiny rps clamps to the max window", 0.0001, 1, maxRateWindowSeconds},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			limit, window := rpsToLimitWindow(tt.rps)
+			assert.Equal(t, tt.wantLimit, limit)
+			assert.Equal(t, tt.wantWindowSec, window)
+		})
+	}
+}
+
+// podWithReplicaRPS returns a pod whose model.aibrix.ai/config annotation sets
+// requestsPerSecondPerReplica on its default profile.
+func podWithReplicaRPS(name string, rps float64) *v1.Pod {
+	return podWithReplicaLimits(name, rps, 0)
+}
+
+func TestApplyConfigProfile_FractionalModelReplicaRPS(t *testing.T) {
+	// 0.18 replica rps * 1 routable replica = 0.18 aggregate rps -> 1 request every 6s
+	// (ceil, not floor, so the derived rate never exceeds the configured 0.18 rps).
+	pods := []*v1.Pod{podWithReplicaRPS("a", 0.18)}
+	routingCtx := &types.RoutingContext{}
+
+	applyConfigProfile(routingCtx, pods)
+
+	assert.Equal(t, int64(1), routingCtx.ConfigProfile.RequestsPerSecond)
+	assert.Equal(t, int64(6), routingCtx.ConfigProfile.RateWindowSeconds)
+	assert.Equal(t, string(routing.RouterLeastRequest), routingCtx.ConfigProfile.RoutingStrategy)
+}
+
+func TestApplyConfigProfile_IntegerModelReplicaRPSUnchanged(t *testing.T) {
+	// 5 replica rps * 2 routable replicas = 10 aggregate rps, still a 1s window.
+	pods := []*v1.Pod{podWithReplicaRPS("a", 5), podWithReplicaRPS("b", 5)}
+	routingCtx := &types.RoutingContext{}
+
+	applyConfigProfile(routingCtx, pods)
+
+	assert.Equal(t, int64(10), routingCtx.ConfigProfile.RequestsPerSecond)
+	assert.Equal(t, int64(1), routingCtx.ConfigProfile.RateWindowSeconds)
+}
+
+// TestModelReplicaRPS_Half_AllowsOneRequestEveryTwoSeconds exercises the full
+// requestsPerSecondPerReplica=0.5 path end to end against a real (miniredis-backed) rate
+// limiter: applyConfigProfile resolves it to "1 request per 2s", and enforceModelRPS should
+// then admit one request, reject an immediate second one, and admit a third only once the
+// 2-second window has actually elapsed.
+func TestModelReplicaRPS_Half_AllowsOneRequestEveryTwoSeconds(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+
+	pods := []*v1.Pod{podWithReplicaRPS("a", 0.5)}
+	routingCtx := &types.RoutingContext{}
+	applyConfigProfile(routingCtx, pods)
+	require.Equal(t, int64(1), routingCtx.ConfigProfile.RequestsPerSecond)
+	require.Equal(t, int64(2), routingCtx.ConfigProfile.RateWindowSeconds)
+
+	s := &Server{modelRateLimiter: ratelimiter.NewRedisAccountRateLimiter("aibrix_model_test", client, time.Second)}
+	ctx := context.Background()
+	const model = "half-rps-model"
+
+	assert.Nil(t, s.enforceModelRPS(ctx, model, routingCtx), "first request in the window should be allowed")
+
+	resp := s.enforceModelRPS(ctx, model, routingCtx)
+	if assert.NotNil(t, resp, "a second request within the same 2s window should be rejected") {
+		imm := resp.GetImmediateResponse()
+		require.NotNil(t, imm)
+		assert.Equal(t, envoyTypePb.StatusCode_TooManyRequests, imm.GetStatus().GetCode())
+	}
+
+	// miniredis TTLs advance only when its clock is fast-forwarded.
+	mr.FastForward(2100 * time.Millisecond)
+	assert.Nil(t, s.enforceModelRPS(ctx, model, routingCtx), "a request after the 2s window elapses should be allowed again")
+}
+
+func TestNewServerWithOptionsConfiguresRateLimiting(t *testing.T) {
+	for _, tt := range []struct {
+		name                string
+		disableRateLimiting bool
+		wantUsage           int64
+		wantKeys            int
+	}{
+		{name: "enabled by default", wantUsage: 1, wantKeys: 2},
+		{name: "disabled", disableRateLimiting: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			redisServer := miniredis.RunT(t)
+			redisClient := redis.NewClient(&redis.Options{Addr: redisServer.Addr()})
+			t.Cleanup(func() { _ = redisClient.Close() })
+
+			server := NewServerWithOptions(redisClient, nil, nil, ServerOptions{
+				Cache:               &MockCache{},
+				DisableRateLimiting: tt.disableRateLimiting,
+			})
+			t.Cleanup(server.Shutdown)
+
+			assert.Same(t, redisClient, server.redisClient)
+			assert.Equal(t, tt.disableRateLimiting, server.disableRateLimiting)
+			_, routingAvailable := server.routerManager.Validate("least-request")
+			assert.True(t, routingAvailable)
+
+			userUsage, err := server.ratelimiter.Incr(context.Background(), "user_RPM_CURRENT", 1)
+			require.NoError(t, err)
+			modelUsage, err := server.modelRateLimiter.Incr(context.Background(), "model_MODEL_RPS_CURRENT", 1)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantUsage, userUsage)
+			assert.Equal(t, tt.wantUsage, modelUsage)
+			assert.Len(t, redisServer.Keys(), tt.wantKeys)
+		})
+	}
+}
+
+func TestHandleRequestHeadersSkipsUnknownUserWhenRateLimitingDisabled(t *testing.T) {
+	redisServer := miniredis.RunT(t)
+	redisClient := redis.NewClient(&redis.Options{Addr: redisServer.Addr()})
+	t.Cleanup(func() { _ = redisClient.Close() })
+	server := NewServerWithOptions(redisClient, nil, nil, ServerOptions{
+		Cache:               &MockCache{},
+		DisableRateLimiting: true,
+	})
+	t.Cleanup(server.Shutdown)
+
+	userHeader := &configPb.HeaderValue{Key: userKey, RawValue: []byte("unknown-user")}
+	req := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_RequestHeaders{
+			RequestHeaders: &extProcPb.HttpHeaders{
+				Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+					userHeader,
+					{Key: pathKey, RawValue: []byte(PathChatCompletions)},
+				}},
+			},
+		},
+	}
+
+	resp, user, rpm, routingCtx, _ := server.HandleRequestHeaders(
+		context.Background(), "request-1", trace.SpanFromContext(context.Background()), req,
+	)
+
+	require.NotNil(t, resp.GetRequestHeaders())
+	assert.Nil(t, resp.GetImmediateResponse())
+	assert.Equal(t, utils.User{}, user)
+	assert.Zero(t, rpm)
+	require.NotNil(t, routingCtx)
+	assert.Nil(t, routingCtx.User)
+	assert.Equal(t, "unknown-user", string(userHeader.RawValue))
+	assert.Empty(t, redisServer.Keys())
+}
+
+func TestRateLimitingDisabledKeepsReplicaInflight(t *testing.T) {
+	redisServer := miniredis.RunT(t)
+	redisClient := redis.NewClient(&redis.Options{Addr: redisServer.Addr()})
+	t.Cleanup(func() { _ = redisClient.Close() })
+	mockCache := &MockCache{}
+	server := NewServerWithOptions(redisClient, nil, nil, ServerOptions{
+		Cache:               mockCache,
+		DisableRateLimiting: true,
+	})
+	t.Cleanup(server.Shutdown)
+
+	pod := podWithReplicaLimits("a", 1, 1)
+	routingCtx := types.NewRoutingContext(context.Background(), "", "model", "", "request-1", "")
+	applyConfigProfile(routingCtx, []*v1.Pod{pod})
+	require.NotNil(t, routingCtx.ConfigProfile)
+	assert.Equal(t, int64(1), routingCtx.ConfigProfile.RequestsPerSecond)
+	assert.Equal(t, int64(1), routingCtx.ConfigProfile.RequestsInflight)
+
+	assert.Nil(t, server.enforceModelRPS(context.Background(), "model", routingCtx))
+	assert.Nil(t, server.enforceModelRPS(context.Background(), "model", routingCtx))
+	assert.Empty(t, redisServer.Keys())
+
+	mockCache.On("AdmitPodRunningRequest", "a", "ns", int64(1)).Return(false, false, nil).Once()
+	routingCtx.SetTargetPod(pod)
+	resp := server.enforceReplicaInflight(context.Background(), "model", routingCtx)
+	require.NotNil(t, resp.GetImmediateResponse())
+	assert.Equal(t, envoyTypePb.StatusCode_TooManyRequests, resp.GetImmediateResponse().GetStatus().GetCode())
+	assert.Contains(t, resp.GetImmediateResponse().GetBody(), ErrorCodeReplicaInflightExceeded)
+	mockCache.AssertExpectations(t)
 }

@@ -18,6 +18,7 @@ package gateway
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"testing"
 
@@ -26,15 +27,15 @@ import (
 	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/testing/protocmp"
-	v1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
 	"github.com/vllm-project/aibrix/pkg/cache"
 	routingalgorithms "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/asyncjob"
 	"github.com/vllm-project/aibrix/pkg/types"
+	"google.golang.org/protobuf/testing/protocmp"
+	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func Test_HandleResponseHeaders(t *testing.T) {
@@ -329,4 +330,65 @@ func TestHandleResponseHeaders_VideoJSONDropsContentLength(t *testing.T) {
 			}
 		})
 	}
+}
+
+// headersOnlyState is the processState of a request already routed to a pod, and a
+// server that accepts the request-count release every exit path performs.
+func headersOnlyState(t *testing.T) (*Server, *processState) {
+	t.Helper()
+	ctx := context.Background()
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "1", Namespace: "ns"},
+		Status:     v1.PodStatus{PodIP: "10.0.0.1"},
+	}
+	routerCtx := types.NewRoutingContext(ctx, "random", "test-model", "", "req-headers-only", "test-user")
+	routerCtx.SetTargetPod(pod)
+
+	cache := &MockCache{}
+	cache.On("DoneRequestCount", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return()
+	server := &Server{cache: cache, requestCountTracker: map[string]int{}}
+	st := &processState{ctx: ctx, requestID: "req-headers-only", model: "test-model", routerCtx: routerCtx}
+	return server, st
+}
+
+func headersOnlyResponseHeaders(status string, endOfStream bool) *extProcPb.ProcessingRequest {
+	return &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_ResponseHeaders{
+			ResponseHeaders: &extProcPb.HttpHeaders{
+				EndOfStream: endOfStream,
+				Headers: &configPb.HeaderMap{
+					Headers: []*configPb.HeaderValue{
+						{Key: ":status", RawValue: []byte(status)},
+					},
+				},
+			},
+		},
+	}
+}
+
+// A success whose response headers end the message (a 204, an empty-body 200) has no body
+// callback to mark it complete. It must complete on the headers, or the stream closing
+// afterwards is counted as a cancelled request (499) for a request that was answered correctly.
+func Test_HeadersOnlySuccess_IsComplete(t *testing.T) {
+	for _, statusCode := range []string{"200", "204"} {
+		t.Run(statusCode, func(t *testing.T) {
+			server, st := headersOnlyState(t)
+
+			_, err := server.handleProcessingRequest(st, headersOnlyResponseHeaders(statusCode, true))
+
+			require.NoError(t, err)
+			assert.True(t, st.completed, "a headers-only success is complete: no body callback will follow")
+			assert.NoError(t, server.handleRecvError(st, io.EOF), "the stream closing afterwards is a normal end")
+		})
+	}
+}
+
+// With a body still to come, the response headers alone do not complete the request.
+func Test_ResponseHeaders_WithBodyToFollowIsNotComplete(t *testing.T) {
+	server, st := headersOnlyState(t)
+
+	_, err := server.handleProcessingRequest(st, headersOnlyResponseHeaders("200", false))
+
+	require.NoError(t, err)
+	assert.False(t, st.completed)
 }

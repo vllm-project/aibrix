@@ -441,11 +441,13 @@ What differs from the other endpoints:
 - ``model`` is required. SGLang treats it as optional and echoes a default, but the gateway needs
   it to select a pod, so a request without one is rejected with ``400``.
 - ``input`` is required. In SGLang's format it may be a string, an object or an array; in OpenAI's
-  format it is a string or an array of user messages. The gateway accepts both, and uses it, with
-  objects and arrays compacted to JSON text, as the routing text for prefix-cache-aware routing.
-  For user messages that text is the JSON of the array, not the prompt the engine renders, so the
-  cache-affinity estimate is only approximate. ``questions`` must be a non-empty array in both
-  formats. The question schema itself is validated by the engine.
+  format it is a string or an array of user messages. The gateway accepts both. The routing text for
+  prefix-cache-aware routing is read from the body by its shape, as for every request:
+  ``instructions`` and any media in ``images``, ``audio`` or ``videos`` come first, then ``input``,
+  then ``questions``. Objects and arrays are written as compact JSON with sorted keys, so for user
+  messages the text is not the prompt the engine renders, and the cache-affinity estimate is only
+  approximate. ``questions`` must be a non-empty array in both formats. The question schema itself
+  is validated by the engine.
 - There is no streaming and no generation. SGLang reports ``prompt_tokens`` and ``total_tokens``
   only, with ``completion_tokens`` at ``0``. vLLM reports ``input_tokens``, ``output_tokens`` and
   ``total_tokens``. The gateway meters both.
@@ -497,12 +499,12 @@ What differs from ``/v1/decisions``:
   library that sends a default model name, such as the TypeSafe SDKs' ``jev-latest``, has to be
   told to send your model's name instead.
 - ``state`` is required and may be a string, an object or an array. Unlike a decisions ``input`` it
-  may be empty, because SGLang accepts an empty state. The gateway uses it, with objects and arrays
-  compacted to JSON text, as the routing text for prefix-cache-aware routing: both engines put the
-  state at the head of every question's prompt, so it is the part the questions share. An SGLang pod
-  serving a decision checkpoint renders an object state with spaces after the JSON separators, so
-  the routing text then differs from the prompt by whitespace; this only affects the cache-affinity
-  estimate.
+  may be empty, because SGLang accepts an empty state. The routing text for prefix-cache-aware
+  routing puts ``state`` before ``questions``, with objects and arrays as compact JSON with sorted
+  keys: both engines put the state at the head of every question's prompt, so it is the part the
+  questions share. An SGLang pod serving a decision checkpoint renders an object state with spaces
+  after the JSON separators, so the routing text then differs from the prompt in whitespace, and in
+  key order when the state's keys are not sorted; this only affects the cache-affinity estimate.
 - ``questions`` must be a non-empty object keyed by your ids. An array, the ``/v1/decisions``
   shape, is rejected with ``400``. The question schema itself is validated by the engine.
 - There is no streaming and no generation. Usage reports ``input_tokens`` and ``output_tokens``.
@@ -556,8 +558,8 @@ What differs from the other endpoints:
   of token-ID arrays. ``query`` is optional and takes text or token IDs.
 - Every other field, such as ``label_token_ids``, ``apply_softmax``, ``item_first`` and the
   setwise ``score_extraction_token``, is forwarded as sent and validated by SGLang.
-- The routing text for prefix-cache-aware routing is the ``query`` when it is text, otherwise the
-  first item when the items are text. Token-ID input gives no routing text.
+- The routing text for prefix-cache-aware routing holds the ``query`` followed by the ``items``,
+  whether they are text or token IDs. Parameters such as ``label_token_ids`` are not part of it.
 - There is no streaming, and ``stream: true`` is rejected with ``400``. The response, including
   nested setwise ``scores`` and ``pooled_hidden_states``, is forwarded unchanged. Usage is counted
   when SGLang reports it.

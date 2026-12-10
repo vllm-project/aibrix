@@ -54,6 +54,76 @@ Example KPA yaml config
 .. literalinclude:: ../../../../../samples/autoscaling/kpa.yaml
    :language: yaml
 
+The opt-in `model-serving-signals example <https://github.com/vllm-project/aibrix/tree/main/samples/autoscaling/model-serving-signals>`_
+scales vLLM with KPA and SGLang with APA on the same standard queue-depth
+metric. Both strategies can use Prometheus Adapter or scrape the exporter
+directly from each Pod.
+
+.. _omni-async-video-autoscaling:
+
+Autoscaling async video
+^^^^^^^^^^^^^^^^^^^^^^^
+
+vLLM-Omni v0.28.0 exposes ``vllm_omni:num_requests_running`` and
+``vllm_omni:num_requests_waiting`` on the engine's ``/metrics`` endpoint.
+These gauges include background generation after an asynchronous video create
+returns its job ID. Leave engine statistics enabled by omitting
+``--disable-log-stats``. Gateway request counts and RPS measure HTTP traffic,
+including job creation and polling.
+
+Use ``num_requests_running`` and ``num_requests_waiting`` as the PodAutoscaler
+metric names. A Pod using the ``vllm`` engine type prefers the corresponding
+``vllm_omni:*`` family for each metric when it has samples, including samples
+with value zero. If an Omni family has no samples, AIBrix reads the matching
+``vllm:*`` family. Set ``model.aibrix.ai/engine: vllm-omni`` in
+``spec.template.metadata.labels`` to select the pipeline-wide Omni gauges
+explicitly. Point the PodAutoscaler at the engine container's port. An
+``aibrix-runtime`` sidecar uses its own engine configuration.
+
+For a single-concurrency diffusion Pod, the running gauge can stay at one
+while waiting work builds up. KPA and APA use the larger of the replica
+recommendations from the two metrics. The following KPA example targets the
+``wan21-vace-13b`` Deployment from the :ref:`video serving guide <omni-video>`.
+Apply it in the same namespace as the Deployment and tune the thresholds
+and replica limits for your workload.
+
+.. code-block:: yaml
+
+   apiVersion: autoscaling.aibrix.ai/v1alpha1
+   kind: PodAutoscaler
+   metadata:
+     name: wan21-vace-13b-kpa
+     annotations:
+       autoscaling.aibrix.ai/scale-down-cooldown-window: "10m"
+       autoscaling.aibrix.ai/hold-scale-down-on-metric-failure: "true"
+   spec:
+     scaleTargetRef:
+       apiVersion: apps/v1
+       kind: Deployment
+       name: wan21-vace-13b
+     scalingStrategy: KPA
+     minReplicas: 1
+     maxReplicas: 2
+     metricsSources:
+       - metricSourceType: pod
+         protocolType: http
+         port: "8000"
+         path: metrics
+         targetMetric: num_requests_running
+         targetValue: "1"
+       - metricSourceType: pod
+         protocolType: http
+         port: "8000"
+         path: metrics
+         targetMetric: num_requests_waiting
+         targetValue: "1"
+
+Each job and its generated video stay on the creating Pod. Choose a
+scale-down cooldown that accounts for generation and download time. The
+cooldown delays scale-down, and the hold annotation protects against
+scale-down on partial metric failure. When a Pod is removed, its unfinished
+jobs and local video files can be lost.
+
 
 Configurable metric windows
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^

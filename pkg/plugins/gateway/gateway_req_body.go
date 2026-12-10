@@ -37,7 +37,7 @@ import (
 	routing "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/pd"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/pd/engine"
-	"github.com/vllm-project/aibrix/pkg/plugins/gateway/errresp"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 )
@@ -60,33 +60,35 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		return s.handleVideoJobSubResource(ctx, routingCtx, requestID, requestPath, publicJobID, body.RequestBody.GetBody())
 	}
 
-	var model, message, prefixText string
+	var model string
 	var stream bool
+	var bodyMeta requestBodyMeta
 	var routingAlgorithm types.RoutingAlgorithm
 	var errRes *extProcPb.ProcessingResponse
 
 	// Check if this is a multipart request (audio endpoints, vLLM-Omni video generation)
 	contentType := routingCtx.ReqHeaders[contentTypeKey]
-	if isMultipartFormPath(requestPath) && isMultipartRequest(contentType) {
+	multipart := isMultipartFormPath(requestPath) && util.IsMultipartRequest(contentType)
+	if multipart {
 		// Parse multipart form data for audio/video endpoints
 		model, stream, errRes = parseMultipartFormData(requestID, requestPath, contentType, body.RequestBody.GetBody())
 		if errRes != nil {
 			return errRes, model, stream, term
 		}
-		message = "" // Audio/video requests don't have a text message for token counting
 	} else {
 		// Use existing JSON validation for other endpoints
-		model, message, prefixText, stream, errRes = validateRequestBody(requestID, requestPath, body.RequestBody.GetBody(), user)
+		model, stream, bodyMeta, errRes = validateRequestBodyWithMeta(requestID, requestPath, body.RequestBody.GetBody(), user)
 		if errRes != nil {
 			return errRes, model, stream, term
 		}
+		// The prompt text is built below, once the engine serving the request is known.
 	}
 
 	routingCtx.Model = model
-	routingCtx.Message = message
-	routingCtx.PrefixMatchText = prefixText
 	routingCtx.Stream = stream
-	routingCtx.ReqBody = body.RequestBody.GetBody()
+	routingCtx.N = bodyMeta.n
+	routingCtx.BestOf = bodyMeta.bestOf
+	routingCtx.InitReqBody(body.RequestBody.GetBody())
 	if base, ok := s.cache.ModelBaseModel(model); ok {
 		routingCtx.BaseModel = base
 	}
@@ -98,13 +100,22 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		return errRes, model, stream, term
 	}
 
+	// A canary request is routed against canary pods only. Resolve that list
+	// before the engine label and the path rewrite below, which have to describe
+	// the pods the request can actually reach: a canary that changes the engine
+	// is a case this feature exists for. The empty-list rejection is deferred
+	// until after strategy validation and before the model-RPS charge.
+	candidatePods := s.canaryCandidatePods(routingCtx, podsArr)
+
 	// Read engine label from pods and assign to routing context
-	if pods := podsArr.All(); len(pods) > 0 {
+	if pods := candidatePods.All(); len(pods) > 0 {
 		routingCtx.Engine = pods[0].Labels[constants.ModelLabelEngine]
 		if routingCtx.Engine == "" {
 			routingCtx.Engine = pods[0].Annotations[constants.ModelLabelEngine]
 		}
 	}
+
+	setPromptText(routingCtx, requestID, body.RequestBody.GetBody(), multipart)
 
 	// Resolve the model config profile and apply overrides. A config that
 	// discovery supplied for the model is used ahead of pod annotations.
@@ -122,7 +133,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		}
 		if routingAlgorithm, ok = s.routerManager.Validate(strategy); !ok {
 			klog.ErrorS(nil, "incorrect routing strategy", "requestID", requestID, "routing-strategy", strategy)
-			return errresp.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, fmt.Sprintf("incorrect routing strategy %s", strategy), "", "", HeaderErrorRouting, "true"), model, stream, term
+			return util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, fmt.Sprintf("incorrect routing strategy %s", strategy), "", "", HeaderErrorRouting, "true"), model, stream, term
 		}
 		routingCtx.Algorithm = routingAlgorithm
 	}
@@ -143,7 +154,16 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 
 	if err := validateRoutingStrategyForPath(requestPath, routingAlgorithm, routingCtx.Engine); err != nil {
 		klog.ErrorS(err, "unsupported routing strategy for endpoint", "requestID", requestID, "requestPath", requestPath, "routingStrategy", routingAlgorithm)
-		return errresp.BuildErrorResponseWithType(envoyTypePb.StatusCode_BadRequest, err.Error(), errresp.ErrorTypeInvalidRequest, ErrorCodeUnsupportedRoutingStrategy, "", HeaderErrorRouting, "true"), model, stream, term
+		return util.BuildErrorResponseWithType(envoyTypePb.StatusCode_BadRequest, err.Error(), util.ErrorTypeInvalidRequest, ErrorCodeUnsupportedRoutingStrategy, "", HeaderErrorRouting, "true"), model, stream, term
+	}
+
+	// A canary request must never reach a production pod. Reject it before
+	// enforceModelRPS charges the model, so a request that cannot be served does
+	// not consume a model-RPS slot.
+	var canaryErr *extProcPb.ProcessingResponse
+	routingAlgorithm, canaryErr = s.applyCanaryPolicy(requestID, model, routingCtx, routingAlgorithm, candidatePods)
+	if canaryErr != nil {
+		return canaryErr, model, stream, term
 	}
 
 	// The tier the caller declared is mapped onto the body that is forwarded
@@ -159,9 +179,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	// Path rewriting for image/video generation based on engine type
 	// xdit engine uses /generate and /generatevideo endpoints
 	// vllm/vllm-omni uses OpenAI-compatible /v1/images/generations
-	if rewritePath := getEngineBasedPathRewrite(requestPath, podsArr.All()); rewritePath != "" {
-		headers = errresp.BuildEnvoyProxyHeaders(headers, ":path", rewritePath)
-	}
+	headers = s.applyEnginePathRewrite(headers, requestPath, candidatePods)
 
 	if errRes = s.enforceModelRPS(ctx, model, routingCtx); errRes != nil {
 		return errRes, model, stream, term
@@ -175,20 +193,19 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 
 	if routingAlgorithm == routing.RouterNotSet {
 		if err := s.validateHTTPRouteStatus(ctx, model); err != nil {
-			return errresp.BuildErrorResponse(envoyTypePb.StatusCode_ServiceUnavailable, err.Error(), ErrorCodeServiceUnavailable, "", HeaderErrorRouting, "true"), model, stream, term
+			return util.BuildErrorResponse(envoyTypePb.StatusCode_ServiceUnavailable, err.Error(), ErrorCodeServiceUnavailable, "", HeaderErrorRouting, "true"), model, stream, term
 		}
-		// The response replaces the upstream body with routingCtx.ReqBody, and
-		// routing as well as the priority mapping above may have changed its
-		// size. Envoy validates the upstream request against this header, so it
-		// always describes the body that is actually forwarded rather than the
-		// one that arrived.
-		headers = errresp.BuildEnvoyProxyHeaders(headers,
+		// When routing or priority mapping rewrites routingCtx.ReqBody, the
+		// response replaces the upstream body with it and may change its size.
+		// Envoy validates the upstream request against this header, so it
+		// always describes the body that is actually forwarded.
+		headers = util.BuildEnvoyProxyHeaders(headers,
 			HeaderModel, model,
 			"content-length", strconv.Itoa(len(routingCtx.ReqBody)))
 		klog.InfoS("request_start", "request_id", requestID, "request_path", requestPath, "model", model, "stream", stream)
 	} else {
 		externalFilter := routingCtx.ReqHeaders[HeaderExternalFilter]
-		targetPodIP, err := s.selectTargetPod(ctx, routingCtx, podsArr, externalFilter)
+		targetPodIP, err := s.selectTargetPod(ctx, routingCtx, candidatePods, externalFilter)
 		if targetPodIP == "" || err != nil {
 			if selectionResponse := buildTargetSelectionErrorResponse(routingCtx, requestID, model, err); selectionResponse != nil {
 				return selectionResponse, model, stream, term
@@ -200,7 +217,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		if errRes = s.enforceReplicaInflight(ctx, model, routingCtx); errRes != nil {
 			return errRes, model, stream, term
 		}
-		headers = errresp.BuildEnvoyProxyHeaders(headers,
+		headers = util.BuildEnvoyProxyHeaders(headers,
 			HeaderRoutingStrategy, string(routingAlgorithm),
 			HeaderTargetPod, targetPodIP,
 			"content-length", strconv.Itoa(len(routingCtx.ReqBody)),
@@ -240,29 +257,48 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	routingCtx.RequestEndTime = time.Now()
 	term = s.cache.AddRequestCount(routingCtx, requestID, model)
 
-	resp := &extProcPb.ProcessingResponse{
+	// No ModeOverride is sent: the response body mode this create needs (Buffered,
+	// so the backend job id can be replaced before anything reaches the client)
+	// comes from the Videos route's EnvoyExtensionPolicy. AIBrix intentionally
+	// leaves ext_proc's allow_mode_override disabled, so a per-request override
+	// here would be ignored rather than enable buffering.
+	return buildRequestBodyResponse(headers, routingCtx), model, stream, term
+}
+
+func buildRequestBodyResponse(headers []*configPb.HeaderValueOption, routingCtx *types.RoutingContext) *extProcPb.ProcessingResponse {
+	commonResp := &extProcPb.CommonResponse{
+		HeaderMutation: &extProcPb.HeaderMutation{
+			SetHeaders: headers,
+		},
+	}
+	// Only echo the request body back to Envoy when a gateway stage modified
+	// routingCtx.ReqBody (via SetReqBody). Leaving BodyMutation nil lets Envoy
+	// forward its buffered body unchanged without an extra gRPC copy.
+	if routingCtx.ReqBodyMutated() {
+		commonResp.BodyMutation = &extProcPb.BodyMutation{
+			Mutation: &extProcPb.BodyMutation_Body{
+				Body: routingCtx.ReqBody,
+			},
+		}
+	}
+	return &extProcPb.ProcessingResponse{
 		Response: &extProcPb.ProcessingResponse_RequestBody{
 			RequestBody: &extProcPb.BodyResponse{
-				Response: &extProcPb.CommonResponse{
-					HeaderMutation: &extProcPb.HeaderMutation{
-						SetHeaders: headers,
-					},
-					BodyMutation: &extProcPb.BodyMutation{
-						Mutation: &extProcPb.BodyMutation_Body{
-							Body: routingCtx.ReqBody,
-						},
-					},
-				},
+				Response: commonResp,
 			},
 		},
 	}
+}
 
-	// No ModeOverride is sent: the response body mode this create needs (Buffered,
-	// so the backend job id can be replaced before anything reaches the client)
-	// comes from the Videos route's EnvoyExtensionPolicy. Envoy Gateway v1.2.8
-	// never sets ext_proc's allow_mode_override, so a per-request override here
-	// would be silently ignored and would only read as if it did something.
-	return resp, model, stream, term
+// applyEnginePathRewrite rewrites the upstream path when the engine that will
+// serve the request uses a different endpoint, for example xdit's /generate.
+// The pod list is the one the request can actually route over, so a canary
+// request follows the canary engine.
+func (s *Server) applyEnginePathRewrite(headers []*configPb.HeaderValueOption, requestPath string, pods types.PodList) []*configPb.HeaderValueOption {
+	if rewritePath := getEngineBasedPathRewrite(requestPath, pods.All()); rewritePath != "" {
+		return util.BuildEnvoyProxyHeaders(headers, ":path", rewritePath)
+	}
+	return headers
 }
 
 func buildTargetSelectionErrorResponse(routingCtx *types.RoutingContext, requestID, model string, err error) *extProcPb.ProcessingResponse {
@@ -365,7 +401,7 @@ func buildRoutingErrorResponse(
 	headers ...string,
 ) *extProcPb.ProcessingResponse {
 	return withRoutingResponseHeaders(
-		errresp.BuildErrorResponse(statusCode, errBody, errorCode, param, headers...), routingCtx, requestID)
+		util.BuildErrorResponse(statusCode, errBody, errorCode, param, headers...), routingCtx, requestID)
 }
 
 // buildRoutingErrorResponseWithBody is buildRoutingErrorResponse for a body that is
@@ -378,7 +414,7 @@ func buildRoutingErrorResponseWithBody(
 	headers ...string,
 ) *extProcPb.ProcessingResponse {
 	return withRoutingResponseHeaders(
-		errresp.BuildErrorResponseWithBody(statusCode, body, errresp.BuildEnvoyProxyHeaders(nil, headers...)), routingCtx, requestID)
+		util.BuildErrorResponseWithBody(statusCode, body, util.BuildEnvoyProxyHeaders(nil, headers...)), routingCtx, requestID)
 }
 
 // withRoutingResponseHeaders adds the request id and the target-pod headers the
@@ -389,10 +425,10 @@ func buildRoutingErrorResponseWithBody(
 // earlier would reach the 429 for a pod that was refused.
 func withRoutingResponseHeaders(response *extProcPb.ProcessingResponse, routingCtx *types.RoutingContext, requestID string) *extProcPb.ProcessingResponse {
 	setHeaders := response.GetImmediateResponse().GetHeaders().GetSetHeaders()
-	setHeaders = errresp.BuildEnvoyProxyHeaders(setHeaders, HeaderRequestID, requestID)
+	setHeaders = util.BuildEnvoyProxyHeaders(setHeaders, HeaderRequestID, requestID)
 	if routingCtx != nil {
 		for key, value := range routingCtx.RespHeaders {
-			setHeaders = errresp.BuildEnvoyProxyHeaders(setHeaders, key, value)
+			setHeaders = util.BuildEnvoyProxyHeaders(setHeaders, key, value)
 		}
 	}
 	response.GetImmediateResponse().GetHeaders().SetHeaders = setHeaders
@@ -457,7 +493,7 @@ func (s *Server) validateModelAvailability(requestID, model string) (types.PodLi
 			}
 		}
 		klog.ErrorS(nil, "model doesn't exist in cache, probably wrong model name", "requestID", requestID, "model", model)
-		return nil, errresp.GenerateErrorResponse(envoyTypePb.StatusCode_BadRequest,
+		return nil, util.GenerateErrorResponse(envoyTypePb.StatusCode_BadRequest,
 			[]*configPb.HeaderValueOption{{Header: &configPb.HeaderValue{
 				Key: HeaderErrorNoModelBackends, RawValue: []byte(model)}}},
 			fmt.Sprintf("model %s does not exist", model), ErrorCodeModelNotFound, "model")
@@ -466,7 +502,7 @@ func (s *Server) validateModelAvailability(requestID, model string) (types.PodLi
 	podsArr, err := s.cache.ListPodsByModel(model)
 	if err != nil || podsArr == nil || countRoutablePodsFromList(podsArr) == 0 {
 		klog.ErrorS(err, "no ready pod available", "requestID", requestID, "model", model)
-		return nil, errresp.GenerateErrorResponse(envoyTypePb.StatusCode_ServiceUnavailable,
+		return nil, util.GenerateErrorResponse(envoyTypePb.StatusCode_ServiceUnavailable,
 			[]*configPb.HeaderValueOption{{Header: &configPb.HeaderValue{
 				Key: HeaderErrorNoModelBackends, RawValue: []byte("true")}}},
 			fmt.Sprintf("error on getting pods for model %s", model), ErrorCodeServiceUnavailable, "")
@@ -494,7 +530,7 @@ func modelClaimRetryResponse(model, state, reason string, retry, wakeRequested b
 		})
 		message += "; retry shortly"
 	}
-	return errresp.GenerateErrorResponse(envoyTypePb.StatusCode_ServiceUnavailable, headers,
+	return util.GenerateErrorResponse(envoyTypePb.StatusCode_ServiceUnavailable, headers,
 		message,
 		ErrorCodeServiceUnavailable, "model")
 }
@@ -571,4 +607,71 @@ func getRunningRequestsByPod(s *Server, podName, namespace string) float64 {
 		return 0
 	}
 	return mv.GetSimpleValue()
+}
+
+// isMultipartFormPath returns true if requestPath is an endpoint whose request
+// body is multipart/form-data rather than JSON -- audio transcription and translation,
+// image edits, and vLLM-Omni's Videos API create endpoints (PathVideos, PathVideosSync).
+func isMultipartFormPath(requestPath string) bool {
+	switch pathWithoutQuery(requestPath) {
+	case PathAudioTranscriptions, PathAudioTranslations, PathImagesEdits, PathVideos, PathVideosSync:
+		return true
+	default:
+		return false
+	}
+}
+
+// parseMultipartFormData parses a multipart/form-data request body and extracts the model field
+// and stream flag (see util.ParseMultipartFormData). The Videos API create endpoints (PathVideos,
+// PathVideosSync) ignore the "stream" field: video creation is an async job, and a stray
+// stream=true field must not route the response down the SSE branch.
+func parseMultipartFormData(requestID, requestPath, contentType string, requestBody []byte) (model string, stream bool, errRes *extProcPb.ProcessingResponse) {
+	path := pathWithoutQuery(requestPath)
+	ignoreStream := path == PathVideos || path == PathVideosSync
+	return util.ParseMultipartFormData(requestID, contentType, requestBody, ignoreStream, HeaderErrorMultipartParsing)
+}
+
+// applyPriorityTier maps the priority tier the request declares to an upstream
+// priority (see util.ApplyPriorityTier), when the deployment opted in. A
+// /v1/decisions request is never rewritten, because neither engine accepts a
+// priority there.
+func (s *Server) applyPriorityTier(routingCtx *types.RoutingContext) {
+	if !s.priorityTier {
+		return
+	}
+
+	// The /v1/decisions request models of vLLM and SGLang declare no priority
+	// and forbid unknown fields, so a tier written there fails the request with
+	// 400. /v1/systemone is different: vLLM declares a priority and schedules by
+	// it, and SGLang ignores unknown fields.
+	if pathWithoutQuery(routingCtx.ReqPath) == PathDecisions {
+		return
+	}
+
+	util.ApplyPriorityTier(routingCtx, routingCtx.ReqHeaders[HeaderPriorityTier])
+}
+
+// setPromptText sets the request's prompt text: the plain text for prompt-size estimates and
+// logs, and the key for prefix matching. The prompt is read from the body by shape, the same way
+// for every path. It depends on the engine only where the engine renders a different prompt from
+// the same body (SGLang applies tool_choice to the tools it renders), so it is set once
+// routingCtx.Engine is known. Audio and video uploads carry no prompt text.
+func setPromptText(routingCtx *types.RoutingContext, requestID string, body []byte, multipart bool) {
+	if multipart {
+		routingCtx.Message, routingCtx.PrefixMatchText = "", ""
+		return
+	}
+	prompt := util.BuildPromptTextForEngine(requestID, body, routingCtx.Engine)
+	routingCtx.Message, routingCtx.PrefixMatchText = prompt.Plain, prompt.Key
+	logRequestPrompt(requestID, prompt.Plain)
+}
+
+// logRequestPrompt logs the size of a request's prompt text, and the text itself, capped,
+// only at V(6): it is customer content.
+func logRequestPrompt(requestID, plain string) {
+	klog.V(4).InfoS("request prompt text", "requestID", requestID, "messageBytes", len(plain))
+	if v := klog.V(6); v.Enabled() {
+		text, truncated := truncateForLog([]byte(plain))
+		v.InfoS("request prompt text", "requestID", requestID, "message", text, "messageTruncated", truncated)
+	}
 }

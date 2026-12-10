@@ -126,7 +126,23 @@ msgstr ""
 "端点。Service 必须带有标签 ``aibrix.ai/metrics: modelclaim-runtime`` （参见 ``samples/modelclaim/warm-runtime-pool.yaml`` "
 "）。该 monitor 会从 ``claim.model.aibrix.ai/pool`` 附加有界的 ``pool`` 标签。"
 
-#: ../../source/production/observability.rst:66
+#: ../../source/production/observability.rst:65
+msgid "Model-serving signals (opt-in)"
+msgstr "模型服务指标（按需启用）"
+
+#: ../../source/production/observability.rst:68
+msgid ""
+"The `model-serving-signals sample <https://github.com/vllm-project/aibrix/tree/main/samples/observability/model-serving-signals>`_ "
+"uses the upstream exporter and a shared ``ServiceMonitor`` to collect queue "
+"depth and time to first token (TTFT) from vLLM and SGLang with the same Prometheus "
+"queries. It includes installation and validation steps and shows how to scrape "
+"the prefill and decode roles separately for both engines."
+msgstr ""
+"`model-serving-signals 示例 <https://github.com/vllm-project/aibrix/tree/main/samples/observability/model-serving-signals>`_ "
+"使用上游 exporter 和一个共用的 ``ServiceMonitor``，让 Prometheus 通过同一套查询查看 "
+"vLLM 和 SGLang 的排队请求数和首 token 延迟（TTFT）。示例包含安装与验证步骤，并展示如何分别抓取两个引擎的 prefill 和 decode 角色的指标。"
+
+#: ../../source/production/observability.rst:74
 msgid "Import Grafana Dashboard"
 msgstr "导入 Grafana 仪表盘"
 

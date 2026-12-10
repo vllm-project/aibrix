@@ -37,36 +37,6 @@ import (
 	"github.com/vllm-project/aibrix/pkg/utils"
 )
 
-// TestPriorityForTier covers the tier table lookup: only the tiers the gateway
-// maps resolve, and the match ignores case. The RequestHeaders phase trims the
-// header value, so the lookup itself only normalizes case.
-func TestPriorityForTier(t *testing.T) {
-	tests := []struct {
-		name     string
-		tier     string
-		want     int
-		wantMaps bool
-	}{
-		{name: "batch", tier: "batch", want: 100, wantMaps: true},
-		{name: "background", tier: "background", want: 1000, wantMaps: true},
-		{name: "upper case", tier: "BATCH", want: 100, wantMaps: true},
-		{name: "mixed case", tier: "Background", want: 1000, wantMaps: true},
-		{name: "unknown tier", tier: "realtime", wantMaps: false},
-		{name: "empty tier", tier: "", wantMaps: false},
-		{name: "whitespace only", tier: "   ", wantMaps: false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			priority, ok := priorityForTier(tt.tier)
-			assert.Equal(t, tt.wantMaps, ok)
-			if tt.wantMaps {
-				assert.Equal(t, tt.want, priority)
-			}
-		})
-	}
-}
-
 // Request bodies of the decision APIs as the engines define them. systemOneTierBody
 // is the TypeSafe shape both engines serve; the two decisions bodies are OpenAI's
 // format, which vLLM serves, and SGLang's own format.
@@ -76,8 +46,10 @@ const (
 	decisionsSGLangTierBody = `{"model":"test-model","input":"Charged twice","questions":[{"id":"urgent","type":"yes_no","question":"Is it urgent?"}]}`
 )
 
-// TestApplyPriorityTier covers the injection rules on the routing context
-// alone, without going through the ext_proc handler.
+// TestApplyPriorityTier covers the gateway's policy around the priority tier on the routing
+// context alone, without going through the ext_proc handler: the opt-in flag, the header the
+// tier is read from, and which request paths may carry a priority. The body rewrite itself is
+// tested in util.
 func TestApplyPriorityTier(t *testing.T) {
 	const body = `{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`
 
@@ -96,44 +68,11 @@ func TestApplyPriorityTier(t *testing.T) {
 			body:    body,
 		},
 		{
-			name:    "opt-in without tier forwards the body byte for byte",
-			enabled: true,
-			headers: map[string]string{},
-			body:    body,
-		},
-		{
-			name:    "opt-in with an unmapped tier forwards the body byte for byte",
-			enabled: true,
-			headers: map[string]string{HeaderPriorityTier: "realtime"},
-			body:    body,
-		},
-		{
 			name:         "opt-in with batch sets priority 100",
 			enabled:      true,
 			headers:      map[string]string{HeaderPriorityTier: "batch"},
 			body:         body,
 			wantPriority: intPtr(100),
-		},
-		{
-			name:         "opt-in with background sets priority 1000",
-			enabled:      true,
-			headers:      map[string]string{HeaderPriorityTier: "background"},
-			body:         body,
-			wantPriority: intPtr(1000),
-		},
-		{
-			name:         "a priority the caller set is not overwritten",
-			enabled:      true,
-			headers:      map[string]string{HeaderPriorityTier: "batch"},
-			body:         `{"model":"test-model","priority":7,"messages":[]}`,
-			wantPriority: intPtr(7),
-		},
-		{
-			name:         "a caller priority of zero is not overwritten either",
-			enabled:      true,
-			headers:      map[string]string{HeaderPriorityTier: "background"},
-			body:         `{"model":"test-model","priority":0,"messages":[]}`,
-			wantPriority: intPtr(0),
 		},
 		{
 			// vLLM declares a priority on /v1/systemone and schedules by it.
@@ -182,32 +121,6 @@ func TestApplyPriorityTier(t *testing.T) {
 			headers: map[string]string{HeaderPriorityTier: "batch"},
 			path:    PathDecisions + "?api-version=1",
 			body:    decisionsOpenAITierBody,
-		},
-		{
-			// sjson turns a JSON array into an object instead of failing, so
-			// the guard has to reject it before the rewrite is attempted.
-			name:    "a JSON array body is forwarded untouched",
-			enabled: true,
-			headers: map[string]string{HeaderPriorityTier: "batch"},
-			body:    `[1,2,3]`,
-		},
-		{
-			name:    "a JSON null body is forwarded untouched",
-			enabled: true,
-			headers: map[string]string{HeaderPriorityTier: "batch"},
-			body:    `null`,
-		},
-		{
-			name:    "a JSON string body is forwarded untouched",
-			enabled: true,
-			headers: map[string]string{HeaderPriorityTier: "batch"},
-			body:    `"hi"`,
-		},
-		{
-			name:    "a truncated body is forwarded untouched",
-			enabled: true,
-			headers: map[string]string{HeaderPriorityTier: "batch"},
-			body:    `{"model":"test-model"`,
 		},
 	}
 
@@ -278,6 +191,7 @@ func TestHandleRequestBody_PriorityTier(t *testing.T) {
 		requestBody  string
 		unrouted     bool
 		wantPriority *int
+		wantMutated  bool
 	}{
 		{
 			name:         "opt-in maps batch to priority 100",
@@ -285,6 +199,7 @@ func TestHandleRequestBody_PriorityTier(t *testing.T) {
 			tier:         "batch",
 			requestBody:  body,
 			wantPriority: intPtr(100),
+			wantMutated:  true,
 		},
 		{
 			name:         "opt-in maps a mixed-case tier",
@@ -292,6 +207,7 @@ func TestHandleRequestBody_PriorityTier(t *testing.T) {
 			tier:         "Background",
 			requestBody:  body,
 			wantPriority: intPtr(1000),
+			wantMutated:  true,
 		},
 		{
 			name:         "opt-in leaves an unmapped tier alone",
@@ -321,6 +237,7 @@ func TestHandleRequestBody_PriorityTier(t *testing.T) {
 			path:         PathSystemOne,
 			requestBody:  systemOneTierBody,
 			wantPriority: intPtr(100),
+			wantMutated:  true,
 		},
 		{
 			name:         "opt-in keeps an OpenAI-shaped decisions request as sent",
@@ -354,6 +271,7 @@ func TestHandleRequestBody_PriorityTier(t *testing.T) {
 			requestBody:  body,
 			unrouted:     true,
 			wantPriority: intPtr(100),
+			wantMutated:  true,
 		},
 		{
 			name:         "an unrouted request without a tier keeps the body size",
@@ -410,7 +328,15 @@ func TestHandleRequestBody_PriorityTier(t *testing.T) {
 			assert.Equal(t, int64(1), term)
 
 			common := resp.GetRequestBody().GetResponse()
-			forwarded := common.GetBodyMutation().GetBody()
+			var forwarded []byte
+			if tt.wantMutated {
+				require.NotNil(t, common.GetBodyMutation(), "a rewritten request body must emit a BodyMutation")
+				forwarded = common.GetBodyMutation().GetBody()
+			} else {
+				assert.Nil(t, common.GetBodyMutation(), "an unchanged request body must pass through without a BodyMutation")
+				assert.Equal(t, tt.requestBody, string(routingCtx.ReqBody), "a request without a rewrite must keep its body byte for byte")
+				forwarded = []byte(tt.requestBody)
+			}
 
 			var decoded map[string]any
 			require.NoError(t, json.Unmarshal(forwarded, &decoded))

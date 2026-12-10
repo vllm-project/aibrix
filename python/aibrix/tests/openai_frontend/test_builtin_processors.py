@@ -588,7 +588,10 @@ def test_archive_destinations_preserve_bytes_and_mime(tmp_path, monkeypatch, sch
             return StorageType.S3
 
         async def put_object(self, key, data, content_type):
-            seen[key] = (data, content_type)
+            content = (
+                data if isinstance(data, bytes) else await asyncio.to_thread(data.read)
+            )
+            seen[key] = (content, content_type)
             return True
 
     def upload(request):
