@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 
 import aibrix.batch.constant as constant
+from aibrix import envs
 from aibrix.batch.job_entity import BatchJobState
 from aibrix.batch.metrics import (
     tags_for_execution_phase,
@@ -80,6 +81,8 @@ class BatchScheduler:
         self._jobs_running_task: Optional[asyncio.Task] = None
         self._jobs_cleanup_task: Optional[asyncio.Task] = None
         self._job_execution_tasks: dict[str, asyncio.Task[None]] = {}
+        # Drivers of admitted jobs, so shutdown can detach their runtimes.
+        self._job_drivers: dict[str, "JobDriver"] = {}
 
     def append_job(self, job_id: str):
         # Enqueue a job for scheduling; the policy owns the ordering. Expiry is
@@ -153,7 +156,11 @@ class BatchScheduler:
                 job_id=job_id,
             )  # type: ignore[call-arg]
             return
-        await self._execute_scheduled_job(job_id, driver)
+        self._job_drivers[job_id] = driver
+        try:
+            await self._execute_scheduled_job(job_id, driver)
+        finally:
+            self._job_drivers.pop(job_id, None)
 
     async def expire_jobs(self):
         # Derive past-due jobs from schedulable pools rather than a duplicated
@@ -289,6 +296,15 @@ class BatchScheduler:
             except asyncio.CancelledError:
                 pass
 
+        # When opt-in detach-on-shutdown is enabled, detach active runtimes
+        # before cancelling job tasks so session cleanup releases the lease
+        # and leaves provisioned workloads for the next metadata service to
+        # reconnect, instead of deleting them.
+        if envs.BATCH_DETACH_RUNTIME_ON_SHUTDOWN:
+            for driver in list(self._job_drivers.values()):
+                detach = getattr(driver, "detach_runtime_on_cancel", None)
+                if detach is not None:
+                    detach()
         running_tasks = list(self._job_execution_tasks.values())
         for task in running_tasks:
             if not task.done():
@@ -296,7 +312,9 @@ class BatchScheduler:
         if running_tasks:
             await asyncio.gather(*running_tasks, return_exceptions=True)
         self._job_execution_tasks.clear()
+        self._job_drivers.clear()
 
     def reset_runtime_state(self) -> None:
         self._policy.reset_runtime_state()
         self._job_execution_tasks.clear()
+        self._job_drivers.clear()

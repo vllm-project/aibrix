@@ -167,6 +167,13 @@ BATCH_SESSION_RETRY_MAX_DELAY_S = float(
 BATCH_SESSION_LIVENESS_FAILURE_THRESHOLD = int(
     os.getenv("AIBRIX_BATCH_SESSION_LIVENESS_FAILURE_THRESHOLD", "5")
 )
+# When enabled, graceful metadata service shutdown detaches active job runtimes
+# (and releases their ownership lease) instead of tearing them down, so a
+# replacement metadata service can reconnect without a cold start. Disabled by
+# default to avoid leaking provisioned workloads on permanent shutdown.
+BATCH_DETACH_RUNTIME_ON_SHUTDOWN = _is_true(
+    os.getenv("AIBRIX_BATCH_DETACH_RUNTIME_ON_SHUTDOWN", "0")
+)
 
 # Metric Standardizing Related Config
 # Scrape config
