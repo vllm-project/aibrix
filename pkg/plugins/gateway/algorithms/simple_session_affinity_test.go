@@ -256,6 +256,85 @@ func TestSessionAffinityRejectsOversizedOpaqueKey(t *testing.T) {
 	assert.Nil(t, rendezvousPod(ctx, []*v1.Pod{pod}, string(make([]byte, maxSessionKeyLen+1))))
 }
 
+// rendezvousSplit counts how many of keys sessions each pod wins.
+func rendezvousSplit(t *testing.T, pods []*v1.Pod, keys int) map[string]int {
+	t.Helper()
+	ctx := types.NewRoutingContext(context.Background(), "test", "model1", "", "", "")
+	wins := make(map[string]int, len(pods))
+	for i := 0; i < keys; i++ {
+		pod := rendezvousPod(ctx, pods, fmt.Sprintf("agent-session-%d", i))
+		require.NotNil(t, pod)
+		wins[pod.Name]++
+	}
+	return wins
+}
+
+// Addresses that differ only in their last character must still share sessions
+// evenly. Consecutive ports on one host (a local or standalone setup) used to
+// give a 25/12.5/12.5/50 percent split across four pods.
+func TestRendezvousPodSpreadsConsecutiveAddresses(t *testing.T) {
+	const (
+		keys = 20000
+		// A uniform hash varies by about 0.3 points over this many keys.
+		tolerance = 0.02
+	)
+	portPod := func(name string, port int) *v1.Pod {
+		return newPod(name, "127.0.0.1", true, map[string]string{"model.aibrix.ai/port": fmt.Sprint(port)})
+	}
+	ipPod := func(name, ip string) *v1.Pod {
+		return newPod(name, ip, true, map[string]string{"model.aibrix.ai/port": "8000"})
+	}
+	tests := []struct {
+		name string
+		pods []*v1.Pod
+	}{
+		{"four consecutive ports on one host", []*v1.Pod{
+			portPod("pod-0", 8001), portPod("pod-1", 8002), portPod("pod-2", 8003), portPod("pod-3", 8004),
+		}},
+		{"four consecutive pod IPs", []*v1.Pod{
+			ipPod("pod-0", "10.244.1.17"), ipPod("pod-1", "10.244.1.18"),
+			ipPod("pod-2", "10.244.1.19"), ipPod("pod-3", "10.244.1.20"),
+		}},
+		{"two consecutive ports on one host", []*v1.Pod{
+			portPod("pod-0", 8001), portPod("pod-1", 8002),
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wins := rendezvousSplit(t, tt.pods, keys)
+			want := 1 / float64(len(tt.pods))
+			for _, pod := range tt.pods {
+				share := float64(wins[pod.Name]) / keys
+				assert.InDelta(t, want, share, tolerance, "%s took %.1f%% of sessions", pod.Name, share*100)
+			}
+		})
+	}
+}
+
+// Removing a pod must only move the sessions that were on it.
+func TestRendezvousPodRemovalOnlyMovesItsSessions(t *testing.T) {
+	pods := make([]*v1.Pod, 0, 4)
+	for i := 0; i < 4; i++ {
+		pods = append(pods, newPod(fmt.Sprintf("pod-%d", i), "127.0.0.1", true,
+			map[string]string{"model.aibrix.ai/port": fmt.Sprint(8001 + i)}))
+	}
+	removed := pods[1]
+	remaining := []*v1.Pod{pods[0], pods[2], pods[3]}
+	ctx := types.NewRoutingContext(context.Background(), "test", "model1", "", "", "")
+	for i := 0; i < 2000; i++ {
+		key := fmt.Sprintf("agent-session-%d", i)
+		before := rendezvousPod(ctx, pods, key)
+		after := rendezvousPod(ctx, remaining, key)
+		require.NotNil(t, before)
+		require.NotNil(t, after)
+		if before == removed {
+			assert.NotEqual(t, removed, after, "key %s must leave the removed pod", key)
+			continue
+		}
+		assert.Equal(t, before.Name, after.Name, "key %s moved although its pod stayed", key)
+	}
+}
+
 func newTestSessionAffinityRedis(t testing.TB) (*sessionAffinityRouter, *miniredis.Miniredis) {
 	t.Helper()
 	mr := miniredis.RunT(t)
