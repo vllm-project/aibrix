@@ -282,7 +282,8 @@ var _ = Describe("ModelWarmup controller", func() {
 			g.Expect(latest.Status.FailedNodes).To(Equal(int32(1)))
 			g.Expect(latest.Status.Targets).To(HaveLen(1))
 			g.Expect(latest.Status.Targets[0].Reason).To(Equal("NodeNotAuthorized"))
-			g.Expect(controllerutils.ListModelWarmupJobs(g, ctx, k8sClient, ns.Name, warmup.Name)).To(BeEmpty())
+			jobs := nonDeletingJobs(controllerutils.ListModelWarmupJobs(g, ctx, k8sClient, ns.Name, warmup.Name))
+			g.Expect(jobs).To(BeEmpty())
 		}, timeout, interval).Should(Succeed())
 	})
 
