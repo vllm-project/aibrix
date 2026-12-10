@@ -526,6 +526,9 @@ func InitWithOptions(config *rest.Config, stopCh <-chan struct{}, opts InitOptio
 			if err := initPodOutputRateCollector(store, prometheus.DefaultRegisterer, stopCh); err != nil {
 				klog.ErrorS(err, "Failed to register pod output rate collector")
 			}
+			if err := initReadyReplicasCollector(store, prometheus.DefaultRegisterer, stopCh); err != nil {
+				klog.ErrorS(err, "Failed to register ready replicas collector")
+			}
 		}
 		initMetricsCache(store, stopCh)
 
