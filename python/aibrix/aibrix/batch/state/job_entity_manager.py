@@ -13,11 +13,13 @@
 # limitations under the License.
 import asyncio
 from abc import ABC, abstractmethod
+from collections import Counter
 from datetime import datetime
 from typing import Any, Callable, Coroutine, Optional
 
 from aibrix.batch.job_entity.batch_job import BatchJob, BatchJobSpec
 from aibrix.logger import init_logger
+from aibrix.metadata.core.metrics import Emitter, T, Tag, metrics_names
 
 logger = init_logger(__name__)
 
@@ -42,6 +44,43 @@ def _has_older_resource_version(old: BatchJob, new: BatchJob) -> bool:
         return int(new_version) < int(old_version)
     except ValueError:
         return False
+
+
+def _running_job_template_name(job: BatchJob) -> str:
+    aibrix_metadata = job.spec.aibrix
+    if (
+        aibrix_metadata is None
+        or aibrix_metadata.model_template is None
+        or not aibrix_metadata.model_template.name
+    ):
+        return "none"
+    return aibrix_metadata.model_template.name
+
+
+def _running_job_gpu_type(job: BatchJob) -> str:
+    aibrix_metadata = job.spec.aibrix
+    resource_allocation = (
+        aibrix_metadata.resource_allocation if aibrix_metadata is not None else None
+    )
+    resource_details = (
+        resource_allocation.resource_details
+        if resource_allocation is not None
+        else None
+    )
+    if not resource_details:
+        return "none"
+    gpu_types = sorted(
+        {
+            resource_detail.gpu_type
+            for resource_detail in resource_details
+            if resource_detail.gpu_type
+        }
+    )
+    if not gpu_types:
+        return "none"
+    if len(gpu_types) == 1:
+        return gpu_types[0]
+    return "mixed"
 
 
 class JobEntityManager(ABC):
@@ -72,6 +111,7 @@ class JobEntityManager(ABC):
     #     subscriber's loop, since a backend may fire from another thread). ---
     def __init__(self):
         self.active_jobs: dict[str, BatchJob] = {}
+        self._running_job_metric_series: set[tuple[str, str, str]] = set()
         self._job_committed_handler: Optional[
             Callable[[BatchJob], Coroutine[Any, Any, bool]]
         ] = None
@@ -278,6 +318,8 @@ class JobEntityManager(ABC):
                 continue
             await self.job_updated(previous_job, latest_job, source="refresh")
 
+        self._emit_running_job_metrics()
+
     async def _bootstrap_jobs(self) -> None:
         for job in await self._list_active_jobs():
             job_id = job.job_id
@@ -293,8 +335,8 @@ class JobEntityManager(ABC):
     async def _refresh_loop(self) -> None:
         while True:
             try:
-                await asyncio.sleep(self._refresh_interval_seconds)
                 await self.refresh()
+                await asyncio.sleep(self._refresh_interval_seconds)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -379,6 +421,47 @@ class JobEntityManager(ABC):
         if job_id is None:
             return
         self.active_jobs.pop(job_id, None)
+
+    def _emit_running_job_metrics(self) -> None:
+        counts: Counter[tuple[str, str, str]] = Counter(
+            (
+                job.status.state.value,
+                _running_job_template_name(job),
+                _running_job_gpu_type(job),
+            )
+            for job in self.active_jobs.values()
+            if job.job_id is not None and not job.status.finished
+        )
+        current_series = set(counts)
+        for state, template_name, gpu_type in (
+            self._running_job_metric_series - current_series
+        ):
+            counts[(state, template_name, gpu_type)] = 0
+        sorted_counts = sorted(counts.items())
+        base_tags = (
+            T("event", "Batch running job summary"),
+            T("log_context", ""),
+            T("log_group", "batch_running_jobs"),
+        )
+        for index, ((state, template_name, gpu_type), count) in enumerate(
+            sorted_counts
+        ):
+            log_tags: tuple[Tag, ...] = (
+                T("log_map", "running_jobs"),
+                T("log_key", f"{state}|{template_name}|{gpu_type}"),
+            )
+            if index == len(sorted_counts) - 1:
+                log_tags = (*log_tags, T("flush", "true"))
+            Emitter.gauge(
+                metrics_names.METRIC_METADATA_BATCH_JOB_RUNNING,
+                float(count),
+                *base_tags,
+                T("gpu_type", gpu_type),
+                T("state", state),
+                T("template_name", template_name),
+                *log_tags,
+            )
+        self._running_job_metric_series = current_series
 
     def _jobs_equal(self, old_job: BatchJob, new_job: BatchJob) -> bool:
         return old_job.model_dump(

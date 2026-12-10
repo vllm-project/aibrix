@@ -311,6 +311,96 @@ def test_log_sink_aggregates_batch_finalize_numeric_metrics_once(caplog):
     assert payload["job_total_duration_ms"] == 20.0
 
 
+def test_log_sink_aggregates_batch_running_jobs_once(caplog):
+    sink = LogSink(include_patterns=("metadata.batch.job.running",))
+    base_tags = (
+        T("event", "Batch running job summary"),
+        T("log_context", ""),
+        T("log_group", "batch_running_jobs"),
+    )
+
+    with caplog.at_level(logging.INFO):
+        sink.gauge(
+            metrics_names.METRIC_METADATA_BATCH_JOB_RUNNING,
+            3.0,
+            *base_tags,
+            T("state", "in_progress"),
+            T("template_name", "gpu-h100"),
+            T("gpu_type", "h100"),
+            T("log_map", "running_jobs"),
+            T("log_key", "in_progress|gpu-h100|h100"),
+        )
+        sink.gauge(
+            metrics_names.METRIC_METADATA_BATCH_JOB_RUNNING,
+            1.0,
+            *base_tags,
+            T("state", "validating"),
+            T("template_name", "gpu-h100"),
+            T("gpu_type", "h100"),
+            T("log_map", "running_jobs"),
+            T("log_key", "validating|gpu-h100|h100"),
+            T("flush", "true"),
+        )
+
+    assert len(caplog.records) == 1
+    payload = json.loads(caplog.records[0].message)
+    assert payload["event"] == "Batch running job summary"
+    assert payload["metric_name"] == metrics_names.METRIC_METADATA_BATCH_JOB_RUNNING
+    assert payload["running_jobs"] == {
+        "in_progress|gpu-h100|h100": 3.0,
+        "validating|gpu-h100|h100": 1.0,
+    }
+
+
+def test_log_sink_aggregates_loop_lag_metrics_once(caplog):
+    sink = LogSink(include_patterns=("metadata.loop.lag.telemetry.*",))
+    base_tags = (
+        T("event", "Metadata event loop lag summary"),
+        T("warn_threshold_exceeded", "true"),
+        T("log_context", "warn_threshold_exceeded"),
+        T("log_context_bool", "warn_threshold_exceeded"),
+        T("log_group", "metadata_event_loop_lag"),
+    )
+
+    with caplog.at_level(logging.INFO):
+        sink.gauge(
+            "metadata.loop.lag.telemetry.window_s",
+            30.0,
+            *base_tags,
+            T("log_field", "window_s"),
+        )
+        sink.gauge(
+            "metadata.loop.lag.telemetry.samples",
+            297.0,
+            *base_tags,
+            T("log_field", "samples"),
+        )
+        sink.gauge(
+            "metadata.loop.lag.telemetry.p99_lag_ms",
+            30.0,
+            *base_tags,
+            T("log_field", "p99_lag_ms"),
+        )
+        sink.gauge(
+            metrics_names.METRIC_METADATA_LOOP_LAG_TELEMETRY_SUMMARY,
+            1.0,
+            *base_tags,
+            T("flush", "true"),
+        )
+
+    assert len(caplog.records) == 1
+    payload = json.loads(caplog.records[0].message)
+    assert payload["event"] == "Metadata event loop lag summary"
+    assert payload["warn_threshold_exceeded"] is True
+    assert (
+        payload["metric_name"]
+        == metrics_names.METRIC_METADATA_LOOP_LAG_TELEMETRY_SUMMARY
+    )
+    assert payload["window_s"] == 30.0
+    assert payload["samples"] == 297.0
+    assert payload["p99_lag_ms"] == 30.0
+
+
 def test_log_sink_accumulates_repeated_batch_finalize_pages(caplog):
     sink = LogSink(include_patterns=("metadata.batch.finalize.*",))
     base_tags = (

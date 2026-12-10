@@ -18,6 +18,7 @@ import json
 import math
 import time
 import uuid
+from dataclasses import dataclass
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, Union, cast
 
 from aibrix import envs
@@ -61,6 +62,12 @@ def _raise_if_error(result: Union[bool, BaseException]) -> bool:
     if isinstance(result, BaseException):
         raise result
     return result
+
+
+@dataclass(frozen=True, slots=True)
+class RequestPersistenceTiming:
+    storage_persistence_seconds: float = 0.0
+    metastore_operation_seconds: float = 0.0
 
 
 class BatchStorageAdapter:
@@ -183,6 +190,23 @@ class BatchStorageAdapter:
         if isinstance(value, bool):
             return 1.0 if value else 0.0
         return float(value)
+
+    def _storage_type_value(self) -> str:
+        storage_type = self.storage.get_type()
+        return (
+            storage_type.value if hasattr(storage_type, "value") else str(storage_type)
+        )
+
+    def _metastore_type_value(self) -> str:
+        try:
+            metastore_type = get_metastore_type()
+        except Exception:
+            return "unknown"
+        return (
+            metastore_type.value
+            if hasattr(metastore_type, "value")
+            else str(metastore_type)
+        )
 
     async def write_job_input_data(
         self, file_id: str, input_data_file_name: str
@@ -335,6 +359,7 @@ class BatchStorageAdapter:
             # without dedup, preserving the previous behavior (minus the
             # per-request warning, which we already logged once above).
             return True
+
         try:
             # Try to acquire lock with configurable expiration
             return await lock_request(
@@ -421,7 +446,7 @@ class BatchStorageAdapter:
 
     async def write_job_output_data(
         self, job: BatchJob, request_index: int, output_data: Dict[str, Any]
-    ) -> None:
+    ) -> RequestPersistenceTiming:
         """Write job result to storage and unlock the request.
 
         Args:
@@ -465,7 +490,8 @@ class BatchStorageAdapter:
                 else job.status.temp_output_file_id
             ),
         )
-        storage_type = self.storage.get_type().value
+        storage_type = self._storage_type_value()
+        upload_started = time.perf_counter()
         try:
             etag = await self.storage.upload_part(
                 file_id,
@@ -489,14 +515,13 @@ class BatchStorageAdapter:
                 exc_info=True,
             )  # type: ignore[call-arg]
             raise
+        storage_persistence_seconds = time.perf_counter() - upload_started
 
         # Unlock the request by setting completion status.
         unlock_key = self._get_request_meta_output_key(job, request_index)
         completion_status = self._get_request_meta_output_val(is_error, etag, custom_id)
-        try:
-            metastore_type = get_metastore_type().value
-        except Exception:
-            metastore_type = "unknown"
+        metastore_type = self._metastore_type_value()
+        unlock_started = time.perf_counter()
         try:
             await unlock_request(unlock_key, completion_status)
         except Exception as e:
@@ -514,9 +539,14 @@ class BatchStorageAdapter:
                 exc_info=True,
             )  # type: ignore[call-arg]
             raise
+        metastore_operation_seconds = time.perf_counter() - unlock_started
 
         logger.debug(
             f"Stored result for job {job.job_id} request {request_index}, status: {completion_status}"
+        )
+        return RequestPersistenceTiming(
+            storage_persistence_seconds=storage_persistence_seconds,
+            metastore_operation_seconds=metastore_operation_seconds,
         )
 
     async def finalize_job_output_data(self, job: BatchJob) -> BatchJob:

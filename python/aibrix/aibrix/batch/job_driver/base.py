@@ -1797,7 +1797,11 @@ class BaseJobDriver:
                     request_payload=request.payload,
                 )
                 try:
-                    await storage.write_job_output_data(job, request_id, record)
+                    persistence_timing = await storage.write_job_output_data(
+                        job,
+                        request_id,
+                        record,
+                    )
                 except Exception as exc:
                     if self._should_defer_output_persistence_failure(
                         job_id=job_id,
@@ -1810,6 +1814,15 @@ class BaseJobDriver:
                             round_drained.set()
                         return
                     raise
+                if stats is not None:
+                    stats.record_persistence(
+                        storage_persistence_seconds=(
+                            persistence_timing.storage_persistence_seconds
+                        ),
+                        metastore_operation_seconds=(
+                            persistence_timing.metastore_operation_seconds
+                        ),
+                    )
                 self._record_output_persistence_success()
                 await completed_request_ids.put(
                     (
@@ -1900,6 +1913,7 @@ class BaseJobDriver:
             started = asyncio.get_running_loop().time()
             await asyncio.sleep(interval)
             elapsed = max(asyncio.get_running_loop().time() - started, 1e-9)
+            stats.record_timer_drift(drift_seconds=max(elapsed - interval, 0.0))
             self._emit_dispatch_telemetry(
                 job_id,
                 stats.snapshot(reset_window=True),
@@ -1945,6 +1959,21 @@ class BaseJobDriver:
             "p90_qps_wait_seconds": snapshot.p90_qps_wait_seconds,
             "avg_send_latency_seconds": snapshot.avg_send_latency_seconds,
             "p90_send_latency_seconds": snapshot.p90_send_latency_seconds,
+            "avg_storage_persistence_seconds": (
+                snapshot.avg_storage_persistence_seconds
+            ),
+            "p90_storage_persistence_seconds": (
+                snapshot.p90_storage_persistence_seconds
+            ),
+            "avg_metastore_operation_seconds": (
+                snapshot.avg_metastore_operation_seconds
+            ),
+            "p90_metastore_operation_seconds": (
+                snapshot.p90_metastore_operation_seconds
+            ),
+            "avg_timer_drift_seconds": snapshot.avg_timer_drift_seconds,
+            "p90_timer_drift_seconds": snapshot.p90_timer_drift_seconds,
+            "max_timer_drift_seconds": snapshot.max_timer_drift_seconds,
         }
         for metric_field, value in optional_fields.items():
             if value is not None:

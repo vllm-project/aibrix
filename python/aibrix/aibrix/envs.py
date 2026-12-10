@@ -195,10 +195,23 @@ METRICS_DOGSTATSD_TAGS = [
 ]
 METRICS_LOG_ENABLED = _is_true(os.getenv("METRICS_LOG_ENABLED", "0"))
 DEFAULT_METRICS_LOG_INCLUDE = [
+    # Controlled by METADATA_SERVICE_TELEMETRY_ENABLE and
+    # METADATA_SERVICE_TELEMETRY_INTERVAL_SECONDS.
     "metadata.metrics.emit.*",
+    "metadata.process.*",
+    "metadata.gc.*",
+    "metadata.loop.lag.telemetry.*",
+    # Controlled by AIBRIX_HTTPX_CLIENT_TELEMETRY_ENABLED and
+    # AIBRIX_HTTPX_CLIENT_TELEMETRY_INTERVAL_SECONDS.
     "metadata.http.client.telemetry.*",
+    # Controlled by AIBRIX_BATCH_DISPATCH_TELEMETRY_ENABLED and
+    # AIBRIX_BATCH_DISPATCH_TELEMETRY_INTERVAL_SECONDS.
     "metadata.batch.dispatch.telemetry.*",
+    # "metadata.batch.job.running",
+    # Controlled by AIBRIX_JSON_PROFILER_TELEMETRY_ENABLED and
+    # AIBRIX_JSON_PROFILER_TELEMETRY_INTERVAL_SECONDS.
     "metadata.json.telemetry.*",
+    # Controlled by BATCH_FINALIZE_TELEMETRY_ENABLED.
     "metadata.batch.finalize.*",
 ]
 METRICS_LOG_INCLUDE = [
@@ -247,8 +260,12 @@ INFERENCE_TASK_TIMEOUT = int(os.getenv("INFERENCE_TASK_TIMEOUT", "600"))
 METADATA_SERVICE_TELEMETRY_ENABLE = _is_true(
     os.getenv("METADATA_SERVICE_TELEMETRY_ENABLE", "0")
 )
-METADATA_SERVICE_TELEMETRY_INTERVAL_SECONDS = float(
-    os.getenv("METADATA_SERVICE_TELEMETRY_INTERVAL_SECONDS", "10")
+METADATA_SERVICE_TELEMETRY_INTERVAL_SECONDS = max(
+    _parse_float(
+        os.getenv("METADATA_SERVICE_TELEMETRY_INTERVAL_SECONDS"),
+        15.0,
+    ),
+    15.0,
 )
 
 # Metadata service HTTPX client config.
@@ -274,7 +291,7 @@ CORE_HTTPX_ASYNC_CLIENT_TELEMETRY_ENABLED = _is_true(
 CORE_HTTPX_ASYNC_CLIENT_TELEMETRY_INTERVAL_SECONDS = max(
     _parse_float(
         os.getenv("AIBRIX_HTTPX_CLIENT_TELEMETRY_INTERVAL_SECONDS"),
-        60.0,
+        15.0,
     ),
     15.0,
 )
@@ -293,7 +310,7 @@ JSON_PROFILER_TELEMETRY_INTERVAL_SECONDS = max(
         os.getenv("AIBRIX_JSON_PROFILER_TELEMETRY_INTERVAL_SECONDS"),
         60.0,
     ),
-    1.0,
+    15.0,
 )
 
 # Batch dispatch engine telemetry used by stress experiments. It emits
@@ -308,9 +325,9 @@ BATCH_DISPATCH_TELEMETRY_INTERVAL_SECONDS = max(
             "AIBRIX_BATCH_DISPATCH_TELEMETRY_INTERVAL_SECONDS",
             os.getenv("AIBRIX_BATCH_TELEMETRY_INTERVAL_SECONDS", "5.0"),
         ),
-        5.0,
+        15.0,
     ),
-    0.0,
+    15.0,
 )
 
 # Batch finalization telemetry config.
