@@ -18,6 +18,7 @@ package metrics
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -1697,4 +1698,70 @@ trtllm_time_per_output_token_seconds_count{model_name="org/model"} 8
 		assert.Contains(t, res.ModelMetrics, "org/model/"+InterTokenLatencySeconds)
 		assert.Contains(t, res.ModelMetrics, "org/model/"+RequestTimePerOutputTokenSeconds)
 	})
+}
+
+// TestEngineMetricsFetcher_ResponseReceivedTagging checks that a failure where the engine
+// actually answered (a non-200, or a 200 whose body lacked the metric) is tagged with
+// ErrEngineResponseReceived, while a connection failure (no response) is not. A deadline-bounded
+// caller relies on this to avoid treating a pod that keeps returning 500 as an unreachable one.
+func TestEngineMetricsFetcher_ResponseReceivedTagging(t *testing.T) {
+	setupMockMetrics()
+	cfg := EngineMetricsFetcherConfig{Timeout: 2 * time.Second, MaxRetries: 1, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond}
+
+	t.Run("non-200 is tagged as responded", func(t *testing.T) {
+		server := setupMockServer("", 500, 0)
+		defer server.Close()
+		fetcher := NewEngineMetricsFetcherWithConfig(cfg)
+		_, err := fetcher.FetchTypedMetric(context.Background(), strings.TrimPrefix(server.URL, "http://"), "vllm", "p", "running_requests")
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, ErrEngineResponseReceived), "a 500 means the engine responded: %v", err)
+	})
+
+	t.Run("200 without the metric is tagged as responded", func(t *testing.T) {
+		server := setupMockServer("some_other_metric 1\n", 200, 0)
+		defer server.Close()
+		fetcher := NewEngineMetricsFetcherWithConfig(cfg)
+		_, err := fetcher.FetchTypedMetric(context.Background(), strings.TrimPrefix(server.URL, "http://"), "vllm", "p", "running_requests")
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, ErrEngineResponseReceived), "a 200 body is a response even if the metric is absent: %v", err)
+	})
+
+	t.Run("connection failure is not tagged as responded", func(t *testing.T) {
+		server := setupMockServer("", 200, 0)
+		endpoint := strings.TrimPrefix(server.URL, "http://")
+		server.Close() // nothing listening now -> connection refused
+		fetcher := NewEngineMetricsFetcherWithConfig(cfg)
+		_, err := fetcher.FetchTypedMetric(context.Background(), endpoint, "vllm", "p", "running_requests")
+		require.Error(t, err)
+		assert.False(t, errors.Is(err, ErrEngineResponseReceived), "a connection failure is not a response: %v", err)
+	})
+}
+
+// TestEngineMetricsFetcher_DeadlineTruncatedBodyNotResponded checks the narrow case the audit
+// flagged: a pod returns 200 and starts streaming, but OUR collection deadline cuts the body
+// mid-read. The sample was dropped by the deadline, so the error must NOT carry
+// ErrEngineResponseReceived (otherwise a genuinely deadline-dropped Ready pod would wrongly let
+// scale-down proceed). A non-200 is still "responded" (the engine gave a complete answer).
+func TestEngineMetricsFetcher_DeadlineTruncatedBodyNotResponded(t *testing.T) {
+	setupMockMetrics()
+	// 200 + partial body, then hang until the client's context cancels.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("vllm_num_requests_running "))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+
+	cfg := EngineMetricsFetcherConfig{Timeout: 5 * time.Second, MaxRetries: 0, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond}
+	fetcher := NewEngineMetricsFetcherWithConfig(cfg)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	_, err := fetcher.FetchTypedMetric(ctx, strings.TrimPrefix(server.URL, "http://"), "vllm", "p", "running_requests")
+	require.Error(t, err)
+	assert.False(t, errors.Is(err, ErrEngineResponseReceived),
+		"a 200 body cut by our own deadline is a deadline drop, not a responded error: %v", err)
 }
