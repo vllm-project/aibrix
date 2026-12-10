@@ -28,17 +28,6 @@ const (
 	// Example: "model.aibrix.ai/engine": "vllm"
 	ModelLabelEngine = "model.aibrix.ai/engine"
 
-	// ModelLabelServingConfig is the bounded label identifying a replica's serving
-	// configuration (quantization, parallelism, speculative decoding, etc.) for
-	// performance telemetry and capacity grouping.
-	// Example: "model.aibrix.ai/serving-config": "awq-tp2"
-	ModelLabelServingConfig = "model.aibrix.ai/serving-config"
-
-	// ModelLabelGPUSKU is the bounded label identifying the accelerator SKU serving
-	// the replica for heterogeneous performance telemetry and capacity grouping.
-	// Example: "model.aibrix.ai/gpu-sku": "h100-80gb"
-	ModelLabelGPUSKU = "model.aibrix.ai/gpu-sku"
-
 	// ModelLabelCanary marks a model pod as a canary replica. A canary request
 	// (x-aibrix-canary: true) is routed only to pods carrying this label; pods
 	// without it, or with any other value, are production.

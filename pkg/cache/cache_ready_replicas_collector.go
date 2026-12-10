@@ -17,16 +17,24 @@ limitations under the License.
 package cache
 
 import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"time"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/vllm-project/aibrix/pkg/constants"
 	"github.com/vllm-project/aibrix/pkg/utils"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/klog/v2"
 )
 
 const (
-	// TelemetryUnattributedServingConfig is used when a pod carries neither an
-	// explicit serving-config label nor a recognized workload owner name, or when
-	// a request completed under RouterNotSet with no attributed target pod.
+	// TelemetryUnattributedServingConfig is used when neither engine flags nor a
+	// recognized workload owner name can be derived for a pod.
 	TelemetryUnattributedServingConfig = "unattributed"
 	// TelemetryUnknownLabel is the bounded fallback for unknown gpu_type or engine.
 	TelemetryUnknownLabel = "unknown"
@@ -34,17 +42,29 @@ const (
 	TelemetryDeploymentModeAggregated = "aggregated"
 
 	stormServiceNameLabel = "storm-service-name"
+
+	nodeGPUTypeCacheTTL       = 30 * time.Minute
+	nodeGPUTypeErrorBackoff   = 2 * time.Minute
+	nodeGPUTypeFetchTimeout   = 5 * time.Second
+	nodeGPUTypeMaxConcurrency = 4
 )
 
 // PodServingConfig resolves the bounded serving_config label for a pod:
-// model.aibrix.ai/serving-config -> Deployment/RayCluster workload name ->
-// StormService name -> "unattributed".
-func PodServingConfig(pod *v1.Pod) string {
+// canonical allowlisted engine flags from container command/args ->
+// Deployment/RayCluster workload name -> StormService name -> "unattributed".
+func PodServingConfig(pod *v1.Pod, engine string) string {
 	if pod == nil {
 		return TelemetryUnattributedServingConfig
 	}
-	if cfg := pod.Labels[constants.ModelLabelServingConfig]; cfg != "" {
+	if cfg, ok := utils.ServingConfigFromPod(pod, engine); ok {
 		return cfg
+	}
+	return podServingConfigFallback(pod)
+}
+
+func podServingConfigFallback(pod *v1.Pod) string {
+	if pod == nil {
+		return TelemetryUnattributedServingConfig
 	}
 	if cfg := utils.DeploymentNameFromPod(pod); cfg != "" {
 		return cfg
@@ -55,14 +75,13 @@ func PodServingConfig(pod *v1.Pod) string {
 	return TelemetryUnattributedServingConfig
 }
 
-// PodGPUType resolves the bounded gpu_type label for a pod:
-// model.aibrix.ai/gpu-sku -> "unknown".
+// PodGPUType resolves the bounded gpu_type label from a pod's own scheduling
+// spec (NodeSelector / required NodeAffinity standard GPU keys), falling back
+// to "unknown". Callers with a *Store should prefer (*Store).ResolvedPodGPUType
+// to also resolve the scheduled Node's standard GPU product labels.
 func PodGPUType(pod *v1.Pod) string {
-	if pod == nil {
-		return TelemetryUnknownLabel
-	}
-	if sku := pod.Labels[constants.ModelLabelGPUSKU]; sku != "" {
-		return sku
+	if gpu := utils.PodGPUTypeFromSpec(pod); gpu != "" {
+		return gpu
 	}
 	return TelemetryUnknownLabel
 }
@@ -107,6 +126,215 @@ func (c *Store) ResolvedPodEngine(pod *v1.Pod, modelName string) string {
 		}
 	}
 	return PodEngineType(pod, override)
+}
+
+// ResolvedPodServingConfig returns the bounded serving_config label for
+// (pod, modelName, engine). For a ModelClaim pod whose bound claim is watched,
+// it derives serving_config from the claim's spec.engineConfig.args; otherwise
+// it uses the value precomputed on pod add/update (recomputing if the resolved
+// engine changed to sglang) with the workload -> StormService -> unattributed
+// fallback chain.
+func (c *Store) ResolvedPodServingConfig(pod *v1.Pod, modelName, engine string) string {
+	if pod == nil {
+		return TelemetryUnattributedServingConfig
+	}
+	if metaPod, ok := c.metaPods.Load(utils.GeneratePodKey(pod.Namespace, pod.Name)); ok && metaPod != nil {
+		if modelName != "" {
+			if target := metaPod.claimMetrics[modelName]; target != nil && target.binding.Claim != "" {
+				claimKey := pod.Namespace + "/" + target.binding.Claim
+				if claimEngine, args, watched := c.modelClaims.claimEngineConfig(claimKey); watched {
+					effectiveEngine := engine
+					if effectiveEngine == "" || effectiveEngine == TelemetryUnknownLabel {
+						effectiveEngine = claimEngine
+					}
+					if cfg, ok := utils.ServingConfigFromArgsMap(args, effectiveEngine); ok {
+						return cfg
+					}
+				}
+			}
+		}
+		// Reuse the value computed on add/update when the engine matches what
+		// addPodLocked saw (or is unspecified); otherwise recompute.
+		if metaPod.servingConfig != "" && (engine == "" || engine == PodEngineType(pod, "")) {
+			return metaPod.servingConfig
+		}
+	}
+	return PodServingConfig(pod, engine)
+}
+
+// ResolvedPodGPUType resolves the bounded gpu_type label for pod:
+// 1. Standard GPU label on pod.Spec.NodeName via lazy cached Nodes().Get (when enabled).
+// 2. Standard GPU label in pod.Spec.NodeSelector / required NodeAffinity (cached on Pod).
+// 3. "unknown".
+func (c *Store) ResolvedPodGPUType(pod *v1.Pod) string {
+	if pod == nil {
+		return TelemetryUnknownLabel
+	}
+	if pod.Spec.NodeName != "" && c.nodeGPUTypes != nil {
+		if gpu := c.nodeGPUTypes.Lookup(pod.Spec.NodeName); gpu != "" {
+			return gpu
+		}
+	}
+	if metaPod, ok := c.metaPods.Load(utils.GeneratePodKey(pod.Namespace, pod.Name)); ok && metaPod != nil {
+		if metaPod.specGPUType != "" {
+			return metaPod.specGPUType
+		}
+		return TelemetryUnknownLabel
+	}
+	return PodGPUType(pod)
+}
+
+func (c *Store) prefetchNodeGPUType(nodeName string) {
+	if c == nil || c.nodeGPUTypes == nil || nodeName == "" {
+		return
+	}
+	c.nodeGPUTypes.Prefetch(nodeName)
+}
+
+type nodeGPUEntry struct {
+	gpuType   string
+	expiresAt time.Time
+}
+
+// nodeGPUTypeResolver lazily fetches and caches standard GPU SKU labels from
+// Kubernetes Nodes hosting discovered model pods using least-privilege
+// Nodes().Get(nodeName) — avoiding a cluster-wide Node watch over unrelated
+// CPU nodes. On 403 Forbidden it logs once and disables further lookups so
+// clusters without Node RBAC degrade cleanly to Pod spec / "unknown".
+type nodeGPUTypeResolver struct {
+	client   kubernetes.Interface
+	stopCh   <-chan struct{}
+	now      func() time.Time
+	sem      chan struct{}
+	disabled atomic.Bool
+
+	mu       sync.RWMutex
+	entries  map[string]nodeGPUEntry
+	inFlight map[string]struct{}
+}
+
+func newNodeGPUTypeResolver(client kubernetes.Interface, stopCh <-chan struct{}) *nodeGPUTypeResolver {
+	if client == nil {
+		return nil
+	}
+	return &nodeGPUTypeResolver{
+		client:   client,
+		stopCh:   stopCh,
+		now:      time.Now,
+		sem:      make(chan struct{}, nodeGPUTypeMaxConcurrency),
+		entries:  make(map[string]nodeGPUEntry),
+		inFlight: make(map[string]struct{}),
+	}
+}
+
+// Lookup returns the cached GPU type for nodeName if known and triggers an
+// asynchronous refresh when uncached or expired. Never blocks on network I/O.
+func (r *nodeGPUTypeResolver) Lookup(nodeName string) string {
+	if r == nil || nodeName == "" {
+		return ""
+	}
+	now := r.now()
+	r.mu.RLock()
+	entry, found := r.entries[nodeName]
+	r.mu.RUnlock()
+
+	if !found || !now.Before(entry.expiresAt) {
+		r.Prefetch(nodeName)
+	}
+	return entry.gpuType
+}
+
+// Prefetch schedules a non-blocking Nodes().Get(nodeName) if the node is not
+// freshly cached and no fetch is already in flight for it.
+func (r *nodeGPUTypeResolver) Prefetch(nodeName string) {
+	if r == nil || nodeName == "" || r.disabled.Load() {
+		return
+	}
+	if r.stopCh != nil {
+		select {
+		case <-r.stopCh:
+			return
+		default:
+		}
+	}
+
+	now := r.now()
+	r.mu.Lock()
+	if entry, found := r.entries[nodeName]; found && now.Before(entry.expiresAt) {
+		r.mu.Unlock()
+		return
+	}
+	if _, busy := r.inFlight[nodeName]; busy {
+		r.mu.Unlock()
+		return
+	}
+	r.inFlight[nodeName] = struct{}{}
+	r.mu.Unlock()
+
+	go r.fetch(nodeName)
+}
+
+func (r *nodeGPUTypeResolver) fetch(nodeName string) {
+	defer func() {
+		r.mu.Lock()
+		delete(r.inFlight, nodeName)
+		r.mu.Unlock()
+	}()
+
+	// Bound concurrent API calls without blocking shutdown.
+	if r.stopCh != nil {
+		select {
+		case r.sem <- struct{}{}:
+		case <-r.stopCh:
+			return
+		}
+	} else {
+		r.sem <- struct{}{}
+	}
+	defer func() { <-r.sem }()
+
+	if r.disabled.Load() {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), nodeGPUTypeFetchTimeout)
+	defer cancel()
+	if r.stopCh != nil {
+		go func() {
+			select {
+			case <-r.stopCh:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
+
+	node, err := r.client.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsForbidden(err) {
+			if r.disabled.CompareAndSwap(false, true) {
+				klog.InfoS("Disabling Node GPU SKU lookup: service account lacks nodes get permission; falling back to Pod spec / unknown", "err", err)
+			}
+			return
+		}
+		klog.V(4).InfoS("Failed to fetch Node for GPU SKU lookup", "node", nodeName, "err", err)
+		r.mu.Lock()
+		prev := r.entries[nodeName]
+		r.entries[nodeName] = nodeGPUEntry{
+			gpuType:   prev.gpuType,
+			expiresAt: r.now().Add(nodeGPUTypeErrorBackoff),
+		}
+		r.mu.Unlock()
+		return
+	}
+
+	gpuType := utils.GPUTypeFromLabels(node.Labels)
+	r.mu.Lock()
+	r.entries[nodeName] = nodeGPUEntry{
+		gpuType:   gpuType,
+		expiresAt: r.now().Add(nodeGPUTypeCacheTTL),
+	}
+	r.mu.Unlock()
 }
 
 type readyReplicasKey struct {
@@ -155,11 +383,12 @@ func (c *readyReplicasCollector) Collect(ch chan<- prometheus.Metric) {
 			if pod == nil || !isPodWithHTTPServer(pod) {
 				continue
 			}
+			engine := c.store.ResolvedPodEngine(pod, modelName)
 			key := readyReplicasKey{
 				model:          modelName,
-				servingConfig:  PodServingConfig(pod),
-				gpuType:        PodGPUType(pod),
-				engine:         c.store.ResolvedPodEngine(pod, modelName),
+				servingConfig:  c.store.ResolvedPodServingConfig(pod, modelName, engine),
+				gpuType:        c.store.ResolvedPodGPUType(pod),
+				engine:         engine,
 				deploymentMode: PodReplicaDeploymentMode(pod),
 			}
 			if _, exists := counts[key]; !exists {

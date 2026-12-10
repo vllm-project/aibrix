@@ -260,7 +260,7 @@ func (c *Store) scrapeModelClaimMetrics(queuedPod *Pod, target *modelClaimMetric
 	if result.EngineType != "" {
 		target.detectedEngine = result.EngineType
 	}
-	if result.EngineType != engineType {
+	if result.EngineType != "" && result.EngineType != engineType {
 		target.clearMetrics()
 		target.metricPod = target.pod.DeepCopy()
 		if target.metricPod.Labels == nil {
