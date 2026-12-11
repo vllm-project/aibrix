@@ -4,6 +4,8 @@ This example scales the Talker role of the [Qwen2.5-Omni-3B StormService](../sto
 
 The overlay enables scheduler statistics on the headless Talker and sets its `max_num_seqs` to 1 so the load below creates a backlog. The metrics Service reads the Head's `vllm:num_requests_waiting{stage="1"}` samples and publishes their sum as one external gauge. KPA scales the `talker` role on that gauge, with a range of one to two replicas.
 
+This sample assumes a single Ready Thinker (Head). The exporter scrapes it through the model Service and expects one `vllm:num_requests_waiting` series with `stage="1"` per Talker `replica` and rejects duplicate series for a replica.
+
 ## Deploy
 
 From the repository root, deploy the example to the `default` namespace in a cluster with AIBrix and Gateway installed.
@@ -68,6 +70,8 @@ kubectl -n default get podautoscaler qwen2-5-omni-talker \
 ```
 
 The queue gauge is the input to this example. An unavailable scrape or absent Talker series makes the exporter return an error. The KPA policy uses a 60-second scale-down cooldown.
+
+In the live vLLM-Omni v0.32.0 run, the Head kept the removed Talker's metric series after scale-down. Its waiting value was zero after the queue drained. A retained nonzero waiting value would still count toward the total.
 
 ## Clean up
 

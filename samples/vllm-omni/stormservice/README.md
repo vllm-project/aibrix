@@ -4,6 +4,8 @@ This example runs a `Pooled` StormService with one RoleSet and three roles. Thin
 
 Use an [AIBrix installation](https://aibrix.readthedocs.io/latest/getting_started/installation/installation.html) with StormService enabled and a GPU node that can accommodate all three Pods. Each Pod requests one `nvidia.com/gpu`, and Pod affinity places all roles on the same node. If your cluster exposes GPU support through a RuntimeClass, set `runtimeClassName` in each role's Pod template. The namespace must allow `hostIPC: true` because the stages exchange payloads through `/dev/shm`. The Pods download the pinned model revision when they first start.
 
+For queue-based Talker scaling, see the [Talker autoscaling example](../autoscaling/README.md).
+
 ## Deploy the pipeline
 
 From the repository root, apply the StormService and its Services in the `default` namespace.
