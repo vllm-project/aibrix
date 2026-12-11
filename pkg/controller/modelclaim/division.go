@@ -115,6 +115,9 @@ type cardDivisionState struct {
 	// asked holds the cards that were asked about since the last prune.
 	asked      map[types.NamespacedName]bool
 	lastPruned time.Time
+	// period is how often a card may be divided. Zero keeps
+	// DefaultRequeueDuration.
+	period time.Duration
 }
 
 func newCardDivisionState(now func() time.Time) *cardDivisionState {
@@ -161,7 +164,7 @@ func (s *cardDivisionState) due(card types.NamespacedName, composition string) (
 		s.lastRound[card] = now
 		return true, true
 	}
-	if last, found := s.lastRound[card]; found && now.Sub(last) < DefaultRequeueDuration {
+	if last, found := s.lastRound[card]; found && now.Sub(last) < paceOf(s.period) {
 		return false, false
 	}
 	s.attemptedFor[card] = composition
@@ -180,7 +183,7 @@ func (s *cardDivisionState) mayBeDue(card types.NamespacedName, composition stri
 		return true
 	}
 	last, found := s.lastRound[card]
-	return !found || s.now().Sub(last) >= DefaultRequeueDuration
+	return !found || s.now().Sub(last) >= paceOf(s.period)
 }
 
 // noted reports whether the controller has divided the card since it started,
@@ -365,6 +368,7 @@ func (r *ModelClaimReconciler) divisions() *cardDivisionState {
 		// Production and the reconciler tests set this. A reconciler that is
 		// built by hand gets its state on the first call, and keeps it.
 		r.Divisions = newCardDivisionState(time.Now)
+		r.Divisions.period = r.RequeueDuration
 	}
 	return r.Divisions
 }

@@ -2633,11 +2633,12 @@ func TestDeletionStopDeadlineRetainsClaimAndRecovers(t *testing.T) {
 	r, _ := newReconciler(t, pm, pod)
 	r.Runtime = runtime
 	r.Now = func() time.Time { return now }
+	r.DeletionStopTimeout = 100 * time.Millisecond
 	key := types.NamespacedName{Namespace: testNamespace, Name: pm.Name}
 	start := time.Now()
 	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	assert.Less(t, time.Since(start), 13*time.Second)
+	assert.Less(t, time.Since(start), 5*time.Second)
 	got := getModel(t, r, pm.Name)
 	assert.True(t, controllerutil.ContainsFinalizer(got, ModelClaimFinalizer))
 	assert.Equal(t, pm.Status.Instances, got.Status.Instances)

@@ -45,6 +45,9 @@ type poolPolicyManager struct {
 	activity  map[string]poolActivityRecord
 	config    map[types.NamespacedName]poolConfigRecord
 	lastSweep time.Time
+	// period is how often a pool's policy may run. Zero keeps
+	// DefaultRequeueDuration.
+	period time.Duration
 }
 
 type poolActivityRecord struct {
@@ -113,7 +116,7 @@ func (m *poolPolicyManager) begin(pool types.NamespacedName) bool {
 	defer m.mu.Unlock()
 	now := m.now()
 	m.sweepActivityLocked(now)
-	if last, found := m.lastRun[pool]; found && now.Sub(last) < DefaultRequeueDuration {
+	if last, found := m.lastRun[pool]; found && now.Sub(last) < paceOf(m.period) {
 		return false
 	}
 	m.lastRun[pool] = now
@@ -190,7 +193,9 @@ func (r *ModelClaimReconciler) poolPolicyManager() *poolPolicyManager {
 	// Production and normal tests initialize the manager. Keeping this fallback
 	// makes narrow reconciler unit tests safe without turning policy into a
 	// persistent or globally shared singleton.
-	return newPoolPolicyManager(time.Now)
+	manager := newPoolPolicyManager(time.Now)
+	manager.period = r.RequeueDuration
+	return manager
 }
 
 type poolPolicySource struct {

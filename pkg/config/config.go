@@ -16,7 +16,11 @@ limitations under the License.
 
 package config
 
-import "github.com/vllm-project/aibrix/pkg/utils"
+import (
+	"time"
+
+	"github.com/vllm-project/aibrix/pkg/utils"
+)
 
 const DefaultGatewayNamespace = "aibrix-system"
 
@@ -36,6 +40,12 @@ type RuntimeConfig struct {
 	ModelAdapterOpt      ModelAdapterOpt
 	GatewayNamespace     string
 	GatewayName          string
+	// ModelClaimRequeueDuration and ModelClaimDeletionDrainGrace replace
+	// the ModelClaim controller's requeue duration and deletion drain grace
+	// when positive. Only tests set them, so that the controller runs faster
+	// than in production.
+	ModelClaimRequeueDuration    time.Duration
+	ModelClaimDeletionDrainGrace time.Duration
 }
 
 // ModelAdapterOpt contains options for model adapter controller.

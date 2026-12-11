@@ -164,6 +164,8 @@ var _ = BeforeSuite(func() {
 	features.InitControllers("*")
 	Expect(controller.Initialize(mgr)).To(Succeed())
 	runtimeConfig := config.NewRuntimeConfig(false, false, "leastAdapters")
+	runtimeConfig.ModelClaimRequeueDuration = modelClaimRequeueDuration
+	runtimeConfig.ModelClaimDeletionDrainGrace = modelClaimDeletionDrainGrace
 	Expect(controller.SetupWithManager(mgr, runtimeConfig)).To(Succeed())
 
 	By("starting controller manager")
