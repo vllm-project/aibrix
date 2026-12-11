@@ -16,8 +16,10 @@ limitations under the License.
 package utils
 
 import (
+	"bytes"
 	"fmt"
 	"math/rand"
+	"os"
 	"testing"
 	"time"
 
@@ -27,6 +29,7 @@ import (
 	"github.com/vllm-project/aibrix/pkg/constants"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/klog/v2"
 )
 
 func genPods(cnt int, readyCnt int) []*v1.Pod {
@@ -269,6 +272,29 @@ func TestModePortForPod(t *testing.T) {
 	for _, tt := range testcases {
 		assert.Equal(t, tt.expectedPort, GetModelPortForPod("1", tt.pod), tt.message)
 	}
+}
+
+// The gateway resolves the model port on every request, so a pod without the
+// label falls back to the default port without warning each time.
+func TestModelPortForPodLogging(t *testing.T) {
+	var logs bytes.Buffer
+	klog.LogToStderr(false)
+	klog.SetOutput(&logs)
+	t.Cleanup(func() {
+		klog.SetOutput(os.Stderr)
+		klog.LogToStderr(true)
+	})
+
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p1"}}
+	assert.Equal(t, int64(8000), GetModelPortForPod("1", pod))
+	assert.Empty(t, logs.String(), "a missing port label must not warn")
+
+	// An invalid value is a real misconfiguration: it keeps its warning, which
+	// also shows that the capture above is wired up.
+	logs.Reset()
+	pod.Labels = map[string]string{constants.ModelLabelPort: "port"}
+	assert.Equal(t, int64(8000), GetModelPortForPod("1", pod))
+	assert.Contains(t, logs.String(), "has incorrect value")
 }
 
 func TestFilterPodsByLabelSelector(t *testing.T) {
