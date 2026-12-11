@@ -276,7 +276,8 @@ func rendezvousSplit(t *testing.T, pods []*v1.Pod, keys int) map[string]int {
 func TestRendezvousPodSpreadsConsecutiveAddresses(t *testing.T) {
 	const (
 		keys = 20000
-		// A uniform hash varies by about 0.3 points over this many keys.
+		// A uniform hash varies by about 0.3 points over this many keys. The
+		// bound is loose on purpose: the old hash was off by 4 to 37 points.
 		tolerance = 0.02
 	)
 	portPod := func(name string, port int) *v1.Pod {
