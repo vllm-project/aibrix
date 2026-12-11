@@ -87,6 +87,9 @@ func TestModelClaimLifecycleAndRequestWake(t *testing.T) {
 
 	cleanupLifecycleResources(t, k8sClient, aibrixClient, false)
 	deployment := lifecyclePoolDeployment()
+	// This test waits for the idle engine to fall asleep, so its pool sleeps an
+	// engine after one idle second. The other tests on this pool keep five.
+	deployment.Annotations[constants.ModelPoolPolicyAnnotationKey] = `{"lifecycle":{"sleepAfterSeconds":1}}`
 	_, err := k8sClient.AppsV1().Deployments(lifecycleNamespace).Create(
 		ctx, deployment, metav1.CreateOptions{},
 	)
