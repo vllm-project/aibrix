@@ -157,7 +157,8 @@ async def test_refresh_skips_pydantic_eq_when_same_object_identity():
         eq_calls += 1
         return orig_eq(self, other)
 
-    same_obj = mgr.active_jobs["job-1"]
+    same_obj = mgr._monitored_job_snapshots["job-1"]
+    assert mgr.active_jobs["job-1"] is not same_obj
     with (
         patch.object(mgr, "_list_active_jobs", return_value=[same_obj]),
         patch.object(BatchJob, "__eq__", counting_eq),

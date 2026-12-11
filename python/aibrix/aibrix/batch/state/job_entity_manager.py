@@ -163,8 +163,8 @@ class JobEntityManager(ABC):
                 )
             )
         if success:
-            snapshot = self._remember_job(committed)
-            self._sync_active_job(snapshot)
+            self._remember_job(committed)
+            self._sync_active_job(committed)
         return success
 
     def on_job_updated(
@@ -216,8 +216,8 @@ class JobEntityManager(ABC):
                 )
             )
         if success:
-            snapshot = self._remember_job(new)
-            self._sync_active_job(snapshot)
+            self._remember_job(new)
+            self._sync_active_job(new)
         return success
 
     def on_job_deleted(
@@ -383,15 +383,13 @@ class JobEntityManager(ABC):
         """
         return False
 
-    def _remember_job(self, job: BatchJob) -> BatchJob:
+    def _remember_job(self, job: BatchJob) -> None:
         if job.job_id is None:
-            return job
+            return
         if job.status.finished:
             self._monitored_job_snapshots.pop(job.job_id, None)
-            return job
-        snapshot = job.model_copy(deep=True)
-        self._monitored_job_snapshots[job.job_id] = snapshot
-        return snapshot
+            return
+        self._monitored_job_snapshots[job.job_id] = job.model_copy(deep=True)
 
     async def _publish_active_job_on_cache_miss(self, job: Optional[BatchJob]) -> None:
         """Republish an active job discovered outside bootstrap/refresh.
