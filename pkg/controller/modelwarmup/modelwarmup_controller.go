@@ -108,7 +108,7 @@ func Add(mgr manager.Manager, _ config.RuntimeConfig) error {
 		).
 		Watches(
 			&corev1.Namespace{},
-			handler.EnqueueRequestsFromMapFunc(enqueueContinuousModelWarmupsForNamespace(mgr.GetClient())),
+			handler.EnqueueRequestsFromMapFunc(enqueueActiveModelWarmupsForNamespace(mgr.GetClient())),
 			builder.WithPredicates(namespaceResourcePoolChanged()),
 		).
 		Complete(&ModelWarmupReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Scheme: mgr.GetScheme()})
@@ -161,18 +161,18 @@ func namespaceResourcePoolChanged() predicate.Predicate {
 	}
 }
 
-func enqueueContinuousModelWarmupsForNamespace(c client.Client) handler.MapFunc {
+func enqueueActiveModelWarmupsForNamespace(c client.Client) handler.MapFunc {
 	return func(ctx context.Context, namespace client.Object) []reconcile.Request {
 		var warmups modelv1alpha1.ModelWarmupList
 		if err := c.List(ctx, &warmups, client.InNamespace(namespace.GetName())); err != nil {
-			klog.ErrorS(err, "unable to list Continuous ModelWarmups for Namespace event",
+			klog.ErrorS(err, "unable to list active ModelWarmups for Namespace event",
 				"namespace", namespace.GetName())
 			return nil
 		}
 		requests := make([]reconcile.Request, 0, len(warmups.Items))
 		for i := range warmups.Items {
 			warmup := &warmups.Items[i]
-			if effectiveMode(warmup) != modelv1alpha1.ModelWarmupModeContinuous {
+			if effectiveMode(warmup) == modelv1alpha1.ModelWarmupModeOnce && isTerminalPhase(warmup.Status.Phase) {
 				continue
 			}
 			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(warmup)})
