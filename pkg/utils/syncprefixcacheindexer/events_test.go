@@ -1,5 +1,5 @@
 /*
-Copyright 2025 The Aibrix Team.
+Copyright 2026 The Aibrix Team.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -179,6 +179,29 @@ func TestExtraKeysUnencodableKeyFailsEvent(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Equal(t, 0, score(table, -1, "ns/pod-a", extraKeysBlock(1)))
+}
+
+// A key that cannot be encoded in a later block fails the whole event before
+// anything is indexed, so the blocks before it are not left half-applied.
+func TestExtraKeysUnencodableLaterKeyIndexesNothing(t *testing.T) {
+	table := NewSyncPrefixHashTable()
+	defer table.Close()
+	b0, b1 := extraKeysBlock(1), extraKeysBlock(2)
+
+	err := table.ProcessBlockStored(BlockStored{
+		BlockHashes: []int64{100, 101}, Tokens: [][]byte{b0, b1},
+		ExtraKeys: [][]interface{}{nil, {math.NaN()}},
+		ModelName: extraKeysModel, LoraID: -1, SourcePod: "ns/pod-a", GroupIdx: -1,
+	})
+
+	require.Error(t, err)
+	assert.Equal(t, 0, score(table, -1, "ns/pod-a", b0))
+	value, ok := table.contextMap.Load(ModelContext{ModelName: extraKeysModel, LoraID: -1})
+	require.True(t, ok)
+	assert.Empty(t, value.(*ContextData).hashMapping.engineToAibrix)
+	table.blockIndexMu.RLock()
+	defer table.blockIndexMu.RUnlock()
+	assert.Empty(t, table.blockIndex)
 }
 
 func scoreSalted(table *SyncPrefixHashTable, loraID int64, salt, pod string, blocks ...[]byte) int {
