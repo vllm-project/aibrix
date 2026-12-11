@@ -349,10 +349,12 @@ func (r *ModelClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	// or route-health convergence for this claim.
 	r.reconcilePoolPolicies(ctx, candidates, readings)
 	// Cards whose engines all declare what they cost are divided again by the
-	// planner that placement uses. Each share then follows load, and does not
-	// stay what it was when the last model landed. It runs last, after anything
-	// this pass changed on the cards.
+	// planner that placement uses. Each share then follows load after the
+	// placement and pool-policy changes in this pass.
 	r.divideCards(ctx, candidates, readings)
+	if err := r.retrySourceStops(ctx, pm); err != nil {
+		klog.V(2).InfoS("retry pending source stops", "claim", klog.KObj(pm), "err", err)
+	}
 	// A booting engine is looked at again soon, so it is routed within a few
 	// seconds of being ready. A pass that ended before the health check, as
 	// after a start that failed, keeps its own pace.
@@ -849,9 +851,8 @@ func (r *ModelClaimReconciler) ensureActivated(
 		// being placed against the same memory while this engine loads. It also
 		// carries the KV limit the engine will be held to.
 		//
-		// A replacement takes the place of the failed instance. Its engine is
-		// stopped and its route taken back first; the other engines on that
-		// pod are left as they are.
+		// A move leaves a pending stop on the source before replacing its
+		// record. The old engine can then be stopped after placement.
 		record := modelv1alpha1.ModelClaimInstance{
 			Pod:          pod.Name,
 			Phase:        modelv1alpha1.ModelClaimActivating,
@@ -864,7 +865,13 @@ func (r *ModelClaimReconciler) ensureActivated(
 			previous := pm.Status.Instances[slot]
 			replaced = &previous
 			if !stopped[previous.Pod] {
-				r.stopFailedEngine(ctx, pm, previous.Pod, readings)
+				if movingReason(previous.Reason) {
+					if err := r.recordPendingStop(ctx, pm, previous.Pod); err != nil {
+						return 0, fmt.Errorf("record pending stop on %s: %w", previous.Pod, err)
+					}
+				} else {
+					r.stopFailedEngine(ctx, pm, previous.Pod, readings)
+				}
 				stopped[previous.Pod] = true
 			}
 			pm.Status.Instances[slot] = record
@@ -2204,7 +2211,7 @@ func (r *ModelClaimReconciler) finalize(
 	if wait := r.drainBeforeStop(ctx, pm); wait > 0 {
 		return ctrl.Result{RequeueAfter: wait}, nil
 	}
-	if err := r.deactivateInstances(ctx, pm); err != nil {
+	if err := errors.Join(r.deactivateInstances(ctx, pm), r.retrySourceStops(ctx, pm)); err != nil {
 		return ctrl.Result{}, err
 	}
 	clearClaimMetrics(pm.Namespace, servedModelName(pm))
@@ -2290,15 +2297,24 @@ func (r *ModelClaimReconciler) deactivateInstances(ctx context.Context, pm *mode
 		}
 		// Deletion retries must respect the client's silence window. Stop itself
 		// bypasses it because one-shot callers such as scale-down still need it.
-		if _, err := r.Runtime.Snapshot(ctx, ip, DefaultRuntimePort); err != nil {
-			errs = append(errs, fmt.Errorf("read runtime before deactivating model %s on pod %s: %w", servedModelName(pm), inst.Pod, err))
+		snapshot, err := r.Runtime.Snapshot(ctx, ip, DefaultRuntimePort)
+		modelName := servedModelName(pm)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("read runtime before deactivating model %s on pod %s: %w", modelName, inst.Pod, err))
 			continue
 		}
+		request := DeactivateRequest{ModelName: modelName, Mode: DeactivateStop}
+		// The source cleanup can keep the finalizer after a target is freed.
+		// A newer Claim serving the same name on this Pod owns its own engine.
+		if snapshot != nil && snapshot.Models != nil {
+			current := snapshotModelByName(snapshot, modelName)
+			if current == nil || (current.ClaimRef != nil && current.ClaimRef.UID != "" && current.ClaimRef.UID != string(pm.UID)) {
+				continue
+			}
+			request.InstanceID = current.InstanceID
+		}
 		stopCtx, cancel := context.WithTimeout(ctx, deletionStopTimeout)
-		err := r.Runtime.Deactivate(stopCtx, ip, DefaultRuntimePort, &DeactivateRequest{
-			ModelName: servedModelName(pm),
-			Mode:      DeactivateStop,
-		})
+		err = r.Runtime.Deactivate(stopCtx, ip, DefaultRuntimePort, &request)
 		cancel()
 		if err != nil {
 			errs = append(errs, fmt.Errorf("deactivate model %s on pod %s: %w", servedModelName(pm), inst.Pod, err))
