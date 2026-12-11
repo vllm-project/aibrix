@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -1588,5 +1589,70 @@ func TestPDRouter_EqualBatchScoresGoToTheIdlerPod(t *testing.T) {
 		run := r.scoreDecodePods(ctx, []*v1.Pod{busy, idle}, 1, 1, 100, counts,
 			map[string]float64{}, map[string]float64{}, tiedDecodePolicy{})
 		require.Equal(t, "idle", run.PerRoleset["burst-rs"].Pod.Name, "iteration %d", i)
+	}
+}
+
+// A NaN gauge on one decode pod must not take the healthy decode pods out of
+// routing. If the NaN reached the shared maxima, every decode score would be
+// NaN and Route would fail.
+func TestRouteWithNaNDecodeMetric(t *testing.T) {
+	for name, bad := range map[string]struct {
+		metric string
+		value  float64
+	}{
+		"kv usage NaN":    {metrics.KVCacheUsagePerc, math.NaN()},
+		"kv usage +Inf":   {metrics.KVCacheUsagePerc, math.Inf(1)},
+		"kv usage -Inf":   {metrics.KVCacheUsagePerc, math.Inf(-1)},
+		"throughput NaN":  {metrics.AvgGenerationThroughputToksPerS, math.NaN()},
+		"throughput +Inf": {metrics.AvgGenerationThroughputToksPerS, math.Inf(1)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			prefillPod := burstPod("prefill-0", "prefill", "127.0.0.1")
+			decodeNaN := burstPod("decode-nan", "decode", "127.0.0.2")
+			decodeOK := burstPod("decode-ok", "decode", "127.0.0.3")
+			readyPods := []*v1.Pod{prefillPod, decodeNaN, decodeOK}
+
+			model := "nan-model"
+			healthy := func() map[string]metrics.MetricValue {
+				return map[string]metrics.MetricValue{
+					metrics.RealtimeNumRequestsRunning:      &metrics.SimpleMetricValue{Value: 1},
+					metrics.AvgGenerationThroughputToksPerS: &metrics.SimpleMetricValue{Value: 100},
+					metrics.KVCacheUsagePerc:                &metrics.SimpleMetricValue{Value: 0.3},
+				}
+			}
+			nanMetrics := healthy()
+			nanMetrics[bad.metric] = &metrics.SimpleMetricValue{Value: bad.value}
+			metricsMap := map[string]map[string]metrics.MetricValue{
+				decodeNaN.Name: nanMetrics,
+				decodeOK.Name:  healthy(),
+			}
+
+			gate := make(chan struct{})
+			close(gate)
+			client := &http.Client{Transport: &gatedTransport{gate: gate}}
+			tracker := pd.NewPrefillRequestTracker()
+			r := &pdRouter{
+				cache:                 cache.NewWithPodsMetricsForTest(readyPods, model, metricsMap),
+				prefillPolicy:         pd.NewLeastRequestPrefillPolicy(),
+				prefillRequestTracker: tracker,
+				pendingDecodeTracker:  pd.NewPendingDecodeTracker(),
+				httpClient:            client,
+				prefixUpdateCh:        make(chan prefixUpdateJob, 16),
+				selectionCounts:       map[string]int64{},
+			}
+			r.podSelector = selector.NewDefaultSelector(r.filterPrefillDecodePods)
+			r.prefillExecutor = prefill.NewDefaultExecutor(client, tracker)
+
+			for i := 0; i < 10; i++ {
+				ctx := types.NewRoutingContext(context.Background(), "pd", model, "hello", "nan-req", "user")
+				ctx.Engine = "vllm"
+				ctx.ReqPath = testChatCompletionsPath
+				ctx.ReqBody = []byte(`{"messages":[{"role":"user","content":"hello"}]}`)
+				_, err := r.Route(ctx, &utils.PodArray{Pods: readyPods})
+				require.NoError(t, err)
+				require.NotNil(t, ctx.TargetPod())
+				ctx.Delete()
+			}
+		})
 	}
 }
