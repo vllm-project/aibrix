@@ -260,6 +260,7 @@ func TestSessionAffinityRejectsOversizedOpaqueKey(t *testing.T) {
 func rendezvousSplit(t *testing.T, pods []*v1.Pod, keys int) map[string]int {
 	t.Helper()
 	ctx := types.NewRoutingContext(context.Background(), "test", "model1", "", "", "")
+	defer ctx.Delete()
 	wins := make(map[string]int, len(pods))
 	for i := 0; i < keys; i++ {
 		pod := rendezvousPod(ctx, pods, fmt.Sprintf("agent-session-%d", i))
@@ -321,6 +322,7 @@ func TestRendezvousPodRemovalOnlyMovesItsSessions(t *testing.T) {
 	removed := pods[1]
 	remaining := []*v1.Pod{pods[0], pods[2], pods[3]}
 	ctx := types.NewRoutingContext(context.Background(), "test", "model1", "", "", "")
+	defer ctx.Delete()
 	for i := 0; i < 2000; i++ {
 		key := fmt.Sprintf("agent-session-%d", i)
 		before := rendezvousPod(ctx, pods, key)
