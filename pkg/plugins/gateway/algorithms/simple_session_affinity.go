@@ -840,6 +840,22 @@ func findReadyPodByAddr(ctx *types.RoutingContext, pods []*v1.Pod, targetAddr st
 	return nil
 }
 
+// mix64 is the murmur3 64-bit finalizer. It is a bijection, so distinct scores
+// stay distinct, and it spreads every input bit over the whole word.
+//
+// FNV-1a ends on the last address byte. Without mixing, the order of two
+// addresses that differ only there depends on a few low bits of the key hash,
+// which hands one pod far too many sessions: four consecutive ports on one
+// host split 25/12.5/12.5/50 percent.
+func mix64(x uint64) uint64 {
+	x ^= x >> 33
+	x *= 0xff51afd7ed558ccd
+	x ^= x >> 33
+	x *= 0xc4ceb9fe1a85ec53
+	x ^= x >> 33
+	return x
+}
+
 // rendezvousPod maps an opaque caller-owned session key to a ready pod without
 // keeping gateway-side session state. Ties are broken by address so selection
 // does not depend on the PodList order.
@@ -874,6 +890,7 @@ func rendezvousPod(ctx *types.RoutingContext, pods []*v1.Pod, sessionKey string)
 			score ^= uint64(addr[i])
 			score *= fnvPrime64
 		}
+		score = mix64(score)
 		if selected == nil || score > bestScore || (score == bestScore && addr < bestAddr) {
 			selected = pod
 			bestScore = score
