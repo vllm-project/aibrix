@@ -131,6 +131,13 @@ type ModelClaimReconciler struct {
 	// Activating, for the activation timeout. It is made on first use when
 	// unset.
 	StuckActivations *stuckActivations
+	// RequeueDuration paces the periodic passes, and DeletionDrainGrace and
+	// DeletionStopTimeout bound the deletion of a claim. Zero keeps
+	// DefaultRequeueDuration, deletionDrainGrace and deletionStopTimeout.
+	// Only tests set them.
+	RequeueDuration     time.Duration
+	DeletionDrainGrace  time.Duration
+	DeletionStopTimeout time.Duration
 }
 
 func (r *ModelClaimReconciler) now() time.Time {
@@ -140,8 +147,21 @@ func (r *ModelClaimReconciler) now() time.Time {
 	return time.Now()
 }
 
+// period is how long a claim waits for its next pass when nothing happens.
+func (r *ModelClaimReconciler) period() time.Duration {
+	return paceOf(r.RequeueDuration)
+}
+
+// paceOf is the requeue duration, or DefaultRequeueDuration when it is unset.
+func paceOf(period time.Duration) time.Duration {
+	if period > 0 {
+		return period
+	}
+	return DefaultRequeueDuration
+}
+
 // Add creates a new ModelClaim controller and registers it with the Manager.
-func Add(mgr manager.Manager, _ config.RuntimeConfig) error {
+func Add(mgr manager.Manager, cfg config.RuntimeConfig) error {
 	r := &ModelClaimReconciler{
 		Client:       mgr.GetClient(),
 		Scheme:       mgr.GetScheme(),
@@ -155,6 +175,11 @@ func Add(mgr manager.Manager, _ config.RuntimeConfig) error {
 		Footprints:   newSleepingFootprints(),
 		APIReader:    mgr.GetAPIReader(),
 	}
+	r.RequeueDuration = cfg.ModelClaimRequeueDuration
+	r.DeletionDrainGrace = cfg.ModelClaimDeletionDrainGrace
+	r.PoolPolicy.period = r.RequeueDuration
+	r.Divisions.period = r.RequeueDuration
+	r.Backoff.period = r.RequeueDuration
 
 	err := ctrl.NewControllerManagedBy(mgr).
 		Named(controllerName).
@@ -269,7 +294,7 @@ func (r *ModelClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	// Drive the model towards its desired number of active instances by
 	// bin-packing onto warm pods and asking the runtime sidecar to activate it.
-	requeueAfter := DefaultRequeueDuration
+	requeueAfter := r.period()
 	switch {
 	case desiredReplicas(pm) > int32(len(pm.Status.Instances)):
 		wait, err := r.ensureActivated(ctx, pm, candidates, readings)
@@ -407,7 +432,7 @@ func (r *ModelClaimReconciler) handleActivationError(
 	wait := r.backoff().failedToStart(claimKey, pm.Generation,
 		r.roomAsCached(ctx, pm.Namespace, candidates))
 	if len(pm.Status.Instances) > 0 {
-		wait = DefaultRequeueDuration
+		wait = r.period()
 	}
 	return ctrl.Result{RequeueAfter: wait}, nil
 }
@@ -745,7 +770,7 @@ func (r *ModelClaimReconciler) ensureActivated(
 			}) {
 				r.Recorder.Event(pm, corev1.EventTypeNormal, scheduledReasonWaitingForPlacementTurn, message)
 			}
-			return DefaultRequeueDuration, nil
+			return r.period(), nil
 		}
 	}
 	admissible, refusals := admissibleCandidates(candidates, ledgers, perGPU.minimumReserveBytes(), instanceGPUCount(pm))
@@ -983,7 +1008,7 @@ func placementRefusalWait(
 	case reason == scheduledReasonMakingRoom &&
 		preemptionPolicyOf(pm) == modelv1alpha1.ModelClaimPreemptionSleepLowerPriority:
 		backoff.placed(claim)
-		return DefaultRequeueDuration
+		return paceOf(backoff.period)
 	}
 	if roomMayHaveAppeared(before, refusedOn, anyRoom) {
 		backoff.startOver(claim)
@@ -2232,6 +2257,22 @@ const (
 	deletionDrainPoll = time.Second
 )
 
+// drainGrace is deletionDrainGrace, unless the reconciler sets its own.
+func (r *ModelClaimReconciler) drainGrace() time.Duration {
+	if r.DeletionDrainGrace > 0 {
+		return r.DeletionDrainGrace
+	}
+	return deletionDrainGrace
+}
+
+// stopTimeout is deletionStopTimeout, unless the reconciler sets its own.
+func (r *ModelClaimReconciler) stopTimeout() time.Duration {
+	if r.DeletionStopTimeout > 0 {
+		return r.DeletionStopTimeout
+	}
+	return deletionStopTimeout
+}
+
 // drainBeforeStop takes the routes of a deleted claim back, and reports how long
 // to wait before its engines are stopped, or zero when they may be stopped now.
 // An engine that served goes on for deletionDrainGrace, so that the gateway
@@ -2249,8 +2290,8 @@ func (r *ModelClaimReconciler) drainBeforeStop(ctx context.Context, pm *modelv1a
 		return 0
 	}
 	since := r.now().Sub(pm.DeletionTimestamp.Time)
-	if since < deletionDrainGrace {
-		return deletionDrainGrace - since
+	if grace := r.drainGrace(); since < grace {
+		return grace - since
 	}
 	for _, inst := range pm.Status.Instances {
 		if inst.Phase != modelv1alpha1.ModelClaimActive {
@@ -2294,7 +2335,7 @@ func (r *ModelClaimReconciler) deactivateInstances(ctx context.Context, pm *mode
 			errs = append(errs, fmt.Errorf("read runtime before deactivating model %s on pod %s: %w", servedModelName(pm), inst.Pod, err))
 			continue
 		}
-		stopCtx, cancel := context.WithTimeout(ctx, deletionStopTimeout)
+		stopCtx, cancel := context.WithTimeout(ctx, r.stopTimeout())
 		err := r.Runtime.Deactivate(stopCtx, ip, DefaultRuntimePort, &DeactivateRequest{
 			ModelName: servedModelName(pm),
 			Mode:      DeactivateStop,
