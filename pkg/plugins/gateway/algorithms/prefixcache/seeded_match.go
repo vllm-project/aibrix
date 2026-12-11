@@ -57,13 +57,13 @@ func (p prefixCacheRouter) matchPrefixList(ctx *types.RoutingContext, readyPodLi
 
 func (k *kvSyncPrefixCacheRouter) matchPrefix(ctx *types.RoutingContext, pods []*v1.Pod, tokens []byte, model string, loraID int64, remember bool) (map[string]int, []uint64) {
 	return matchPrefixWithKeySet(ctx, pods, nil, k.syncIndexer, model, loraID, remember, func(ready map[string]struct{}) (map[string]int, []uint64) {
-		return k.syncIndexer.MatchPrefix(model, loraID, tokens, ready)
+		return k.syncIndexer.MatchPrefixWithCacheSalt(model, loraID, k.hashedCacheSalt(ctx, pods), tokens, ready)
 	})
 }
 
 func (k *kvSyncPrefixCacheRouter) matchPrefixList(ctx *types.RoutingContext, readyPodList types.PodList, tokens []byte, model string, loraID int64, remember bool) (map[string]int, []uint64) {
 	return matchPrefixWithKeySet(ctx, readyPodList.All(), keySetFromPodList(readyPodList), k.syncIndexer, model, loraID, remember, func(ready map[string]struct{}) (map[string]int, []uint64) {
-		return k.syncIndexer.MatchPrefix(model, loraID, tokens, ready)
+		return k.syncIndexer.MatchPrefixWithCacheSalt(model, loraID, k.hashedCacheSalt(ctx, readyPodList.All()), tokens, ready)
 	})
 }
 

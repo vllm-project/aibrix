@@ -639,15 +639,26 @@ func (k *kvSyncPrefixCacheRouter) indexContext(model string) (string, int64) {
 // requestIndexContext is indexContext for one request: it also scopes the
 // context by the request's cache_salt when the model's pods run SGLang, which
 // keys its radix tree by the salt and names it in each BlockStored event (see
-// syncindexer.CacheSaltedLoraID). vLLM carries the salt only inside its
-// extra_keys, which the index does not read yet, so its requests keep the
-// unsalted context rather than never matching.
+// syncindexer.CacheSaltedLoraID). vLLM's salt is handled in the hash instead
+// (see hashedCacheSalt), so its requests keep the unsalted context.
 func (k *kvSyncPrefixCacheRouter) requestIndexContext(ctx *types.RoutingContext, model string, readyPodList types.PodList) (string, int64) {
 	indexModel, loraID := k.indexContext(model)
 	if salt := requestCacheSalt(ctx.ReqBody); salt != "" && k.runsOnSGLang(ctx.Model, readyPodList.All()) {
 		loraID = syncindexer.CacheSaltedLoraID(loraID, salt)
 	}
 	return indexModel, loraID
+}
+
+// hashedCacheSalt returns the request's cache_salt when the model's pods are not
+// SGLang, else "". vLLM keys a prompt's first block by the salt and publishes it
+// in that block's extra_keys, where the index folds it into the block's hash, so
+// the request's first block must be hashed with it too.
+func (k *kvSyncPrefixCacheRouter) hashedCacheSalt(ctx *types.RoutingContext, pods []*v1.Pod) string {
+	salt := requestCacheSalt(ctx.ReqBody)
+	if salt == "" || k.runsOnSGLang(ctx.Model, pods) {
+		return ""
+	}
+	return salt
 }
 
 // runsOnSGLang reports whether model runs on SGLang. A configured tokenizer

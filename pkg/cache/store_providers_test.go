@@ -304,3 +304,42 @@ func TestSyncIndexerAdapterWithRealIndexer(t *testing.T) {
 		t.Errorf("RemovePrefix failed with real indexer: %v", err)
 	}
 }
+
+// The adapter hands the index each block's extra keys, so a block the engine
+// keyed by an image is not found by its tokens alone.
+func TestSyncIndexerAdapterForwardsExtraKeys(t *testing.T) {
+	store := cache.NewForTest()
+	realIndexer := syncindexer.NewSyncPrefixHashTable()
+	cache.SetSyncIndexerForTest(store, realIndexer)
+	_, syncProvider := cache.NewStoreProviderAdapter(store)
+	syncIndexer, err := syncProvider.GetSyncIndexer(context.Background())
+	if err != nil {
+		t.Fatalf("Failed to get sync indexer: %v", err)
+	}
+
+	block := []byte{0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4}
+	pod := "test-ns/test-pod"
+	store1 := func(engineHash int64, extraKeys [][]interface{}) {
+		t.Helper()
+		err := syncIndexer.ProcessBlockStored(context.Background(), kvevent.BlockStoredEvent{
+			BlockHashes: []int64{engineHash}, ModelName: "extra-keys-model", LoraID: -1, SourcePod: pod,
+			Tokens: [][]byte{block}, ExtraKeys: extraKeys, GroupIdx: -1,
+		})
+		if err != nil {
+			t.Fatalf("ProcessBlockStored failed: %v", err)
+		}
+	}
+	scoreOf := func() int {
+		matches, _ := realIndexer.MatchPrefix("extra-keys-model", -1, block, map[string]struct{}{pod: {}})
+		return matches[pod]
+	}
+
+	store1(1, [][]interface{}{{[]interface{}{"img-a", int8(0)}}})
+	if got := scoreOf(); got != 0 {
+		t.Errorf("block keyed by an image matched by tokens alone: score %d", got)
+	}
+	store1(2, nil)
+	if got := scoreOf(); got != 100 {
+		t.Errorf("block without extra keys: score %d, want 100", got)
+	}
+}
