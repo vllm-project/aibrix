@@ -6,19 +6,17 @@ Use an [AIBrix installation](https://aibrix.readthedocs.io/latest/getting_starte
 
 ## Deploy the pipeline
 
-From the repository root, apply the StormService and its Services.
+From the repository root, apply the StormService and its Services in the `default` namespace.
 
 ```bash
-NS=omni-storm-poc
 SAMPLE=samples/vllm-omni/stormservice
 
-kubectl create namespace "$NS"
-kubectl -n "$NS" apply --dry-run=server -f "$SAMPLE/qwen2-5-omni-3b.yaml"
-kubectl -n "$NS" apply -f "$SAMPLE/qwen2-5-omni-3b.yaml"
-kubectl -n "$NS" get stormservice,roleset,pod,svc
+kubectl apply --dry-run=server -f "$SAMPLE/qwen2-5-omni-3b.yaml"
+kubectl apply -f "$SAMPLE/qwen2-5-omni-3b.yaml"
+kubectl -n default get stormservice,roleset,pod,svc
 ```
 
-For Gateway access, apply the model route and its cross-namespace grant. AIBrix v0.8.0 does not generate this route for a StormService. Keep the workload namespace `omni-storm-poc` or update both workload namespace references in `gateway.yaml`.
+For Gateway access, apply the model route and its cross-namespace grant. AIBrix v0.8.0 does not generate this route for a StormService. The route runs in `aibrix-system` and points to the model Service in `default`.
 
 ```bash
 kubectl apply --dry-run=server -f "$SAMPLE/gateway.yaml"
@@ -30,8 +28,8 @@ Once the Thinker Pod exists, wait for its HTTP readiness probe and confirm that 
 
 ```bash
 HEAD_SELECTOR='storm-service-name=qwen2-5-omni-stages,role-name=thinker'
-kubectl -n "$NS" wait --for=condition=Ready pod -l "$HEAD_SELECTOR" --timeout=35m
-kubectl -n "$NS" logs -l "$HEAD_SELECTOR" -c omni --tail=250 \
+kubectl -n default wait --for=condition=Ready pod -l "$HEAD_SELECTOR" --timeout=35m
+kubectl -n default logs -l "$HEAD_SELECTOR" -c omni --tail=250 \
   | grep -E 'OmniMasterServer|Orchestrator ready'
 ```
 
@@ -40,7 +38,7 @@ kubectl -n "$NS" logs -l "$HEAD_SELECTOR" -c omni --tail=250 \
 In separate terminals, start port forwards for the model Service and AIBrix Gateway. The Gateway command finds the proxy Service for the default `aibrix-eg` Gateway.
 
 ```bash
-kubectl -n omni-storm-poc port-forward svc/qwen2-5-omni-3b 18000:8000
+kubectl -n default port-forward svc/qwen2-5-omni-3b 18000:8000
 ```
 
 ```bash
@@ -125,5 +123,5 @@ Delete the Gateway routing objects if you applied them, then delete the workload
 
 ```bash
 kubectl delete -f "$SAMPLE/gateway.yaml" --ignore-not-found
-kubectl -n "$NS" delete -f "$SAMPLE/qwen2-5-omni-3b.yaml"
+kubectl delete -f "$SAMPLE/qwen2-5-omni-3b.yaml"
 ```

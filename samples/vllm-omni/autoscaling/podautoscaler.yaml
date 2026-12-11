@@ -2,6 +2,7 @@ apiVersion: autoscaling.aibrix.ai/v1alpha1
 kind: PodAutoscaler
 metadata:
   name: qwen2-5-omni-talker
+  namespace: default
   annotations:
     autoscaling.aibrix.ai/scale-down-cooldown-window: "60s"
 spec:
@@ -19,7 +20,7 @@ spec:
   metricsSources:
     - metricSourceType: external
       protocolType: http
-      endpoint: omni-stage-metrics.omni-storm-poc.svc:9090
+      endpoint: omni-stage-metrics.default.svc:9090
       path: /metrics
       targetMetric: omni_poc_talker_waiting
       targetValue: "1"
