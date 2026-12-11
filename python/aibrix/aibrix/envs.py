@@ -304,7 +304,7 @@ CORE_HTTPX_ASYNC_CLIENT_TELEMETRY_INTERVAL_SECONDS = max(
 )
 BATCH_RUNTIME_HTTP_CLIENT = os.getenv(
     "AIBRIX_BATCH_RUNTIME_HTTP_CLIENT",
-    "httpx_client",
+    "aiohttp_client",
 )
 
 # Lightweight JSON CPU-cost profiler used by batch stress experiments. It is
