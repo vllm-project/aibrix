@@ -40,12 +40,13 @@ type RuntimeConfig struct {
 	ModelAdapterOpt      ModelAdapterOpt
 	GatewayNamespace     string
 	GatewayName          string
-	// ModelClaimRequeueDuration and ModelClaimDeletionDrainGrace replace
-	// the ModelClaim controller's requeue duration and deletion drain grace
-	// when positive. Only tests set them, so that the controller runs faster
-	// than in production.
-	ModelClaimRequeueDuration    time.Duration
-	ModelClaimDeletionDrainGrace time.Duration
+	// ModelClaimRequeueDuration, ModelClaimDeletionDrainGrace and
+	// ModelClaimDeletionStopTimeout replace the ModelClaim controller's
+	// requeue duration, deletion drain grace and deletion stop timeout when
+	// positive. The controller's flags set them, and tests set shorter ones.
+	ModelClaimRequeueDuration     time.Duration
+	ModelClaimDeletionDrainGrace  time.Duration
+	ModelClaimDeletionStopTimeout time.Duration
 }
 
 // ModelAdapterOpt contains options for model adapter controller.

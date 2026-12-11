@@ -26,3 +26,8 @@ patches:
     kind: Deployment
     name: aibrix-metadata-service
     namespace: aibrix-system
+- path: controller/modelclaim-timers-patch.yaml
+  target:
+    kind: Deployment
+    name: aibrix-controller-manager
+    namespace: aibrix-system

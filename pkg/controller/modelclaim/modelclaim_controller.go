@@ -133,8 +133,8 @@ type ModelClaimReconciler struct {
 	StuckActivations *stuckActivations
 	// RequeueDuration paces the periodic passes, and DeletionDrainGrace and
 	// DeletionStopTimeout bound the deletion of a claim. Zero keeps
-	// DefaultRequeueDuration, deletionDrainGrace and deletionStopTimeout.
-	// Only tests set them.
+	// DefaultRequeueDuration, DefaultDeletionDrainGrace and
+	// DefaultDeletionStopTimeout. Add sets them from config.RuntimeConfig.
 	RequeueDuration     time.Duration
 	DeletionDrainGrace  time.Duration
 	DeletionStopTimeout time.Duration
@@ -177,6 +177,7 @@ func Add(mgr manager.Manager, cfg config.RuntimeConfig) error {
 	}
 	r.RequeueDuration = cfg.ModelClaimRequeueDuration
 	r.DeletionDrainGrace = cfg.ModelClaimDeletionDrainGrace
+	r.DeletionStopTimeout = cfg.ModelClaimDeletionStopTimeout
 	r.PoolPolicy.period = r.RequeueDuration
 	r.Divisions.period = r.RequeueDuration
 	r.Backoff.period = r.RequeueDuration
@@ -2242,14 +2243,15 @@ func (r *ModelClaimReconciler) finalize(
 }
 
 const (
-	// deletionStopTimeout bounds each stop on the controller's only worker.
-	// Deletion retains the finalizer and retries when the answer times out.
-	deletionStopTimeout = 10 * time.Second
+	// DefaultDeletionStopTimeout bounds each stop on the controller's only
+	// worker. Deletion retains the finalizer and retries when the answer times
+	// out.
+	DefaultDeletionStopTimeout = 10 * time.Second
 
-	// deletionDrainGrace is how long the engine of a deleted claim that served
-	// keeps running after its route is taken back, before it may be stopped:
-	// the time the gateway takes to stop sending it requests.
-	deletionDrainGrace = 5 * time.Second
+	// DefaultDeletionDrainGrace is how long the engine of a deleted claim that
+	// served keeps running after its route is taken back, before it may be
+	// stopped: the time the gateway takes to stop sending it requests.
+	DefaultDeletionDrainGrace = 5 * time.Second
 	// deletionDrainTimeout is how long after the deletion the engine is given
 	// to finish the requests it serves.
 	deletionDrainTimeout = 90 * time.Second
@@ -2257,29 +2259,29 @@ const (
 	deletionDrainPoll = time.Second
 )
 
-// drainGrace is deletionDrainGrace, unless the reconciler sets its own.
+// drainGrace is DefaultDeletionDrainGrace, unless the reconciler sets its own.
 func (r *ModelClaimReconciler) drainGrace() time.Duration {
 	if r.DeletionDrainGrace > 0 {
 		return r.DeletionDrainGrace
 	}
-	return deletionDrainGrace
+	return DefaultDeletionDrainGrace
 }
 
-// stopTimeout is deletionStopTimeout, unless the reconciler sets its own.
+// stopTimeout is DefaultDeletionStopTimeout, unless the reconciler sets its own.
 func (r *ModelClaimReconciler) stopTimeout() time.Duration {
 	if r.DeletionStopTimeout > 0 {
 		return r.DeletionStopTimeout
 	}
-	return deletionStopTimeout
+	return DefaultDeletionStopTimeout
 }
 
 // drainBeforeStop takes the routes of a deleted claim back, and reports how long
 // to wait before its engines are stopped, or zero when they may be stopped now.
-// An engine that served goes on for deletionDrainGrace, so that the gateway
+// An engine that served goes on for the drain grace, so that the gateway
 // stops sending it requests, and then for as long as it has a request running
 // or waiting, up to deletionDrainTimeout after the deletion. One whose runtime
 // cannot be read, or shows no request metrics for it, is stopped after
-// deletionDrainGrace. An engine that did not serve is stopped at once.
+// the drain grace. An engine that did not serve is stopped at once.
 func (r *ModelClaimReconciler) drainBeforeStop(ctx context.Context, pm *modelv1alpha1.ModelClaim) time.Duration {
 	served := false
 	for _, inst := range pm.Status.Instances {

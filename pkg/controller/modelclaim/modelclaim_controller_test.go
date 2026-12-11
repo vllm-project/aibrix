@@ -2403,7 +2403,7 @@ func TestReconcileDeletionRemovesRoutingAnnotation(t *testing.T) {
 // TestReconcileDeletionDeactivates verifies deletion stops instances and drops
 // the finalizer, once the gateway has had time to stop routing.
 func TestReconcileDeletionDeactivates(t *testing.T) {
-	deleted := metav1.NewTime(time.Now().Add(-deletionDrainGrace))
+	deleted := metav1.NewTime(time.Now().Add(-DefaultDeletionDrainGrace))
 	pm := withFinalizer(sampleModelClaim())
 	pm.DeletionTimestamp = &deleted
 	pm.Status.Instances = []modelv1alpha1.ModelClaimInstance{
@@ -2679,7 +2679,7 @@ func TestReconcileDeletionGivesTheGatewayTimeToStopRouting(t *testing.T) {
 	r, runtime := newReconciler(t, pm, pod)
 	r.Now = func() time.Time { return now }
 
-	assert.Equal(t, deletionDrainGrace, reconcileFor(t, r, pm.Name))
+	assert.Equal(t, DefaultDeletionDrainGrace, reconcileFor(t, r, pm.Name))
 
 	assert.Empty(t, runtime.deactivateCalls, "the engine may still get what the gateway sent it")
 	got := &corev1.Pod{}
@@ -2691,7 +2691,7 @@ func TestReconcileDeletionGivesTheGatewayTimeToStopRouting(t *testing.T) {
 
 func TestReconcileDeletionWaitsForTheRequestsAnEngineServes(t *testing.T) {
 	now := time.Date(2026, time.October, 6, 2, 0, 0, 0, time.UTC)
-	pm := deletingClaim(now.Add(-deletionDrainGrace))
+	pm := deletingClaim(now.Add(-DefaultDeletionDrainGrace))
 	pod := warmPod("warm-1", "b300-pool-a", true, corev1.PodRunning)
 	r, runtime := newReconciler(t, pm, pod)
 	r.Now = func() time.Time { return now }
@@ -2746,7 +2746,7 @@ func TestReconcileDeletionStopsAnEngineThatDidNotServeAtOnce(t *testing.T) {
 // and its finalizer goes without a drain or a stop.
 func TestReconcileDeletionLeavesAPodBeingDeletedAlone(t *testing.T) {
 	now := time.Date(2026, time.October, 6, 2, 0, 0, 0, time.UTC)
-	pm := deletingClaim(now.Add(-deletionDrainGrace))
+	pm := deletingClaim(now.Add(-DefaultDeletionDrainGrace))
 	pod := warmPod("warm-1", "b300-pool-a", true, corev1.PodRunning)
 	podDeleted := metav1.NewTime(now.Add(-time.Second))
 	pod.DeletionTimestamp = &podDeleted
