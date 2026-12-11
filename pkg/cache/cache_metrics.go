@@ -342,8 +342,10 @@ func (c *Store) updatePodMetrics() {
 			return true
 		}
 		if c.isPodQuarantined(metaPod.Pod) {
-			klog.V(4).InfoS("Pod is quarantined, skipping pod metrics update",
-				"pod", metaPod.Name, "namespace", metaPod.Namespace)
+			if klog.V(4).Enabled() {
+				klog.V(4).InfoS("Pod is quarantined, skipping pod metrics update",
+					"pod", metaPod.Name, "namespace", metaPod.Namespace)
+			}
 			return true
 		}
 		if metaPod.claimMetrics != nil {
@@ -357,14 +359,18 @@ func (c *Store) updatePodMetrics() {
 		}
 		if c.shouldSkipPodMetricsFetch(metaPod, now) {
 			metrics.IncrementPodMetricsEnqueueDropped(metrics.PodMetricsDropReasonBackoff)
-			klog.V(4).InfoS("Pod metrics fetch is in backoff, skipping pod metrics update",
-				"pod", metaPod.Name, "namespace", metaPod.Namespace)
+			if klog.V(4).Enabled() {
+				klog.V(4).InfoS("Pod metrics fetch is in backoff, skipping pod metrics update",
+					"pod", metaPod.Name, "namespace", metaPod.Namespace)
+			}
 			return true
 		}
 		if !c.tryMarkPodMetricsQueued(metaPod) {
 			metrics.IncrementPodMetricsEnqueueDropped(metrics.PodMetricsDropReasonAlreadyQueued)
-			klog.V(4).InfoS("Pod metrics fetch is already queued or in flight, skipping duplicate pod metrics update",
-				"pod", metaPod.Name, "namespace", metaPod.Namespace)
+			if klog.V(4).Enabled() {
+				klog.V(4).InfoS("Pod metrics fetch is already queued or in flight, skipping duplicate pod metrics update",
+					"pod", metaPod.Name, "namespace", metaPod.Namespace)
+			}
 			return true
 		}
 		// Non-blocking send: if the worker pool is saturated (all workers busy
@@ -377,8 +383,10 @@ func (c *Store) updatePodMetrics() {
 		default:
 			c.finishPodMetricsScheduling(metaPod)
 			metrics.IncrementPodMetricsEnqueueDropped(metrics.PodMetricsDropReasonQueueFull)
-			klog.V(4).InfoS("Metrics worker pool saturated, skipping pod metrics update",
-				"pod", metaPod.Name)
+			if klog.V(4).Enabled() {
+				klog.V(4).InfoS("Metrics worker pool saturated, skipping pod metrics update",
+					"pod", metaPod.Name)
+			}
 		}
 		return true
 	})
@@ -420,8 +428,10 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 			if err != nil {
 				metrics.IncrementPodMetricsFetchFailure(engineType, metrics.PodMetricsFetchFailureReasonFetchError)
 				c.recordPodMetricsFetchFailure(pod, time.Now())
-				klog.V(4).InfoS("Failed to fetch typed metrics from engine pod",
-					"pod", pod.Name, "podIP", pod.Status.PodIP, "port", podMetricPort, "error", err)
+				if klog.V(4).Enabled() {
+					klog.V(4).InfoS("Failed to fetch typed metrics from engine pod",
+						"pod", pod.Name, "podIP", pod.Status.PodIP, "port", podMetricPort, "error", err)
+				}
 				return
 			}
 			fetchedAt := time.Now()
@@ -481,16 +491,18 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 			// Handle Prometheus-based metrics separately (these require PromQL queries)
 			if c.prometheusApi != nil {
 				c.enqueuePromQL(pod)
-			} else {
+			} else if klog.V(4).Enabled() {
 				klog.V(4).InfoS("Prometheus API not initialized, skipping PromQL metrics", "pod", pod.Name)
 			}
 
 			// Log successful processing
-			klog.V(5).InfoS("Successfully processed metrics for pod",
-				"pod", pod.Name,
-				"podMetrics", len(result.Metrics),
-				"modelMetrics", len(result.ModelMetrics),
-				"errors", len(result.Errors))
+			if klog.V(5).Enabled() {
+				klog.V(5).InfoS("Successfully processed metrics for pod",
+					"pod", pod.Name,
+					"podMetrics", len(result.Metrics),
+					"modelMetrics", len(result.ModelMetrics),
+					"errors", len(result.Errors))
+			}
 		}()
 	}
 }
@@ -960,8 +972,10 @@ func (c *Store) updateRealtimeRunningRequestsDrainRate1m(pod *Pod) {
 		// its model label from the pod's own metadata: the model.aibrix.ai/name label, or the
 		// annotation of the same name for model names a label cannot carry (#3501).
 		_ = c.updatePodRecord(pod, "", metrics.RealtimeRunningRequestsDrainRate1m, metrics.PodMetricScope, rateValue)
-		klog.V(4).InfoS("Updating drain rate metric", "pod", pod.Name,
-			"completed_requests", completed, metrics.RealtimeRunningRequestsDrainRate1m, drainRate)
+		if klog.V(4).Enabled() {
+			klog.V(4).InfoS("Updating drain rate metric", "pod", pod.Name,
+				"completed_requests", completed, metrics.RealtimeRunningRequestsDrainRate1m, drainRate)
+		}
 	}
 }
 
@@ -992,8 +1006,10 @@ func (c *Store) updateRealtimeOutputTokenRateEWMA(pod *Pod) {
 		ewma = alpha*rate + (1-alpha)*prev.Value.GetSimpleValue()
 	}
 	_ = c.updatePodRecord(pod, "", metrics.RealtimeOutputTokenRateEWMA, metrics.PodMetricScope, &metrics.SimpleMetricValue{Value: ewma})
-	klog.V(4).InfoS("Updating output token rate metric", "pod", pod.Name,
-		"completed_output_tokens", completed, "rate_1m", rate, metrics.RealtimeOutputTokenRateEWMA, ewma)
+	if klog.V(4).Enabled() {
+		klog.V(4).InfoS("Updating output token rate metric", "pod", pod.Name,
+			"completed_output_tokens", completed, "rate_1m", rate, metrics.RealtimeOutputTokenRateEWMA, ewma)
+	}
 }
 
 const (
@@ -1145,8 +1161,10 @@ func (c *Store) updatePodMetricsFromTypedResultAt(pod *Pod, result *metrics.Engi
 	}
 
 	// Log any errors from the fetching process
-	for _, err := range result.Errors {
-		klog.V(4).InfoS("Metric fetching error", "pod", pod.Name, "error", err)
+	if len(result.Errors) > 0 && klog.V(4).Enabled() {
+		for _, err := range result.Errors {
+			klog.V(4).InfoS("Metric fetching error", "pod", pod.Name, "error", err)
+		}
 	}
 }
 

@@ -669,7 +669,9 @@ func setPromptText(routingCtx *types.RoutingContext, requestID string, body []by
 // logRequestPrompt logs the size of a request's prompt text, and the text itself, capped,
 // only at V(6): it is customer content.
 func logRequestPrompt(requestID, plain string) {
-	klog.V(4).InfoS("request prompt text", "requestID", requestID, "messageBytes", len(plain))
+	if klog.V(4).Enabled() {
+		klog.V(4).InfoS("request prompt text", "requestID", requestID, "messageBytes", len(plain))
+	}
 	if v := klog.V(6); v.Enabled() {
 		text, truncated := truncateForLog([]byte(plain))
 		v.InfoS("request prompt text", "requestID", requestID, "message", text, "messageTruncated", truncated)

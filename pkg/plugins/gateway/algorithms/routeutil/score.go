@@ -88,6 +88,8 @@ func RouteByScore(ctx *types.RoutingContext, readyPodList types.PodList, scorer 
 		return SelectRandomPodAsFallback(ctx, pods, rand.Intn)
 	}
 
-	klog.V(4).InfoS("route_by_score", "request_id", ctx.RequestID, "target_pod", targetPod.Name)
+	if klog.V(4).Enabled() {
+		klog.V(4).InfoS("route_by_score", "request_id", ctx.RequestID, "target_pod", targetPod.Name)
+	}
 	return targetPod, nil
 }

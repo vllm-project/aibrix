@@ -254,7 +254,9 @@ func validateRequestBodyWithMeta(requestID, requestPath string, requestBody []by
 	// slice of sonic's private copy of the entire request body and keep it alive.
 	model = strings.Clone(model)
 
-	klog.V(4).InfoS("validateRequestBody", "requestID", requestID, "requestPath", requestPath, "model", model, "requestBodyBytes", len(requestBody), "stream", stream)
+	if klog.V(4).Enabled() {
+		klog.V(4).InfoS("validateRequestBody", "requestID", requestID, "requestPath", requestPath, "model", model, "requestBodyBytes", len(requestBody), "stream", stream)
+	}
 	return
 }
 
