@@ -479,6 +479,22 @@ func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 		parentAibrixHash = ph
 	}
 
+	// Encode the extra keys of the blocks to index before changing any state, so a
+	// key that cannot be encoded fails the event without indexing part of it.
+	encodedExtraKeys := make([][]byte, len(event.BlockHashes))
+	for i, engineBlockHash := range event.BlockHashes {
+		if _, exists := hashMapping.engineToAibrix[engineBlockHash]; exists {
+			continue
+		}
+		if extraKeys := blockExtraKeys(event, i); len(extraKeys) > 0 {
+			encoded, err := json.Marshal(extraKeys)
+			if err != nil {
+				return fmt.Errorf("encode extra keys of engine block %d: %w", engineBlockHash, err)
+			}
+			encodedExtraKeys[i] = encoded
+		}
+	}
+
 	for i, engineBlockHash := range event.BlockHashes {
 		// Check if already exists (idempotent)
 		if existingHash, exists := hashMapping.engineToAibrix[engineBlockHash]; exists {
@@ -494,11 +510,8 @@ func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 		// Compute AIBrix hash
 		blockTokens := s.getBlockTokens(event, i)
 		aibrixHash := s.computeHash(parentAibrixHash, blockTokens)
-		if extraKeys := blockExtraKeys(event, i); len(extraKeys) > 0 {
-			var err error
-			if aibrixHash, err = s.computeExtraKeysHash(aibrixHash, extraKeys); err != nil {
-				return fmt.Errorf("hash extra keys of engine block %d: %w", engineBlockHash, err)
-			}
+		if encoded := encodedExtraKeys[i]; encoded != nil {
+			aibrixHash = s.computeExtraKeysHash(aibrixHash, encoded)
 		}
 		parentAibrixHash = aibrixHash
 
@@ -890,8 +903,8 @@ func (s *SyncPrefixHashTable) prefixHashes(tokens []byte, blockSize int, cacheSa
 		// Compute hash for this block
 		currentHash := digest.Sum64()
 		if i == 0 && cacheSalt != "" {
-			// A string always encodes.
-			currentHash, _ = s.computeExtraKeysHash(currentHash, []interface{}{cacheSalt})
+			encoded, _ := json.Marshal([]interface{}{cacheSalt}) // a string always encodes
+			currentHash = s.computeExtraKeysHash(currentHash, encoded)
 		}
 		prefixHashes = append(prefixHashes, currentHash)
 
@@ -963,20 +976,17 @@ func blockExtraKeys(event BlockStored, i int) []interface{} {
 	return keys
 }
 
-// computeExtraKeysHash folds a block's extra keys into its hash, so blocks the
-// engine keyed by a multimodal item, cache_salt or prompt embeds are not found
-// by tokens alone. Later blocks chain from the result, as they do in the engine.
-func (s *SyncPrefixHashTable) computeExtraKeysHash(blockHash uint64, extraKeys []interface{}) (uint64, error) {
-	encoded, err := json.Marshal(extraKeys)
-	if err != nil {
-		return 0, err
-	}
+// computeExtraKeysHash folds a block's JSON-encoded extra keys into its hash, so
+// blocks the engine keyed by a multimodal item, cache_salt or prompt embeds are
+// not found by tokens alone. Later blocks chain from the result, as they do in
+// the engine.
+func (s *SyncPrefixHashTable) computeExtraKeysHash(blockHash uint64, encodedExtraKeys []byte) uint64 {
 	digest := xxhash.NewWithSeed(s.seed)
 	var blockHashBytes [8]byte
 	binary.LittleEndian.PutUint64(blockHashBytes[:], blockHash)
 	_, _ = digest.Write(blockHashBytes[:])
-	_, _ = digest.Write(encoded)
-	return digest.Sum64(), nil
+	_, _ = digest.Write(encodedExtraKeys)
+	return digest.Sum64()
 }
 
 // addPrefixToPodLocked adds or updates pod info for a prefix and records that
