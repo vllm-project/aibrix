@@ -285,6 +285,12 @@ func TestRendezvousPodSpreadsConsecutiveAddresses(t *testing.T) {
 	ipPod := func(name, ip string) *v1.Pod {
 		return newPod(name, ip, true, map[string]string{"model.aibrix.ai/port": "8000"})
 	}
+	// 8001 to 8008 cross a bit boundary in the last character. 8000 to 8007 do
+	// not and were already even, so only this range fails without the mixing.
+	eightPorts := make([]*v1.Pod, 0, 8)
+	for i := 0; i < 8; i++ {
+		eightPorts = append(eightPorts, portPod(fmt.Sprintf("pod-%d", i), 8001+i))
+	}
 	tests := []struct {
 		name string
 		pods []*v1.Pod
@@ -292,6 +298,7 @@ func TestRendezvousPodSpreadsConsecutiveAddresses(t *testing.T) {
 		{"four consecutive ports on one host", []*v1.Pod{
 			portPod("pod-0", 8001), portPod("pod-1", 8002), portPod("pod-2", 8003), portPod("pod-3", 8004),
 		}},
+		{"eight consecutive ports on one host, 8001 to 8008", eightPorts},
 		{"four consecutive pod IPs", []*v1.Pod{
 			ipPod("pod-0", "10.244.1.17"), ipPod("pod-1", "10.244.1.18"),
 			ipPod("pod-2", "10.244.1.19"), ipPod("pod-3", "10.244.1.20"),
