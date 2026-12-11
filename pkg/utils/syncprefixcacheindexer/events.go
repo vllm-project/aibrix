@@ -44,6 +44,11 @@ type BlockStored struct {
 	// = none). SGLang names it in every BlockStored; the blocks are indexed
 	// under it (see CacheSaltedLoraID).
 	CacheSalt string
+	// ExtraKeys holds, per block, the inputs vLLM hashed besides the tokens:
+	// the adapter name, multimodal items, the cache_salt and prompt-embeds
+	// digests. A block with keys other than the adapter name is indexed apart
+	// from a tokens-only block (nil = none).
+	ExtraKeys [][]interface{}
 	// GroupIdx is the KV-cache group for hybrid-attention models (-1 when
 	// unspecified). The index tracks each group separately.
 	GroupIdx int64

@@ -582,3 +582,66 @@ func TestKVSyncPostRouteUpdateAddsToAdapterContext(t *testing.T) {
 	matched, _ = k.syncIndexer.MatchPrefix("sql-lora", -1, tokens, pod2)
 	assert.Empty(t, matched, "nothing should be indexed under the adapter's own name")
 }
+
+func vllmPod(name, ip string) *v1.Pod {
+	pod := sglangPod(name, ip, "8000")
+	pod.Labels[constants.ModelLabelName] = "vllm-model"
+	pod.Labels[constants.ModelLabelEngine] = "vllm"
+	return pod
+}
+
+// vLLM salts the hash of a prompt's first block, which the index mirrors, so the
+// salt goes to the index with the tokens and the SGLang context scoping is left
+// to SGLang.
+func TestHashedCacheSalt(t *testing.T) {
+	k := &kvSyncPrefixCacheRouter{}
+	vllm := []*v1.Pod{vllmPod("a", "10.0.0.1")}
+	sglang := []*v1.Pod{sglangPod("b", "10.0.0.2", "30000")}
+	salt := func(body string, pods []*v1.Pod) string {
+		ctx := types.NewRoutingContext(context.Background(), RouterPrefixCache, "m", "", "req", "")
+		t.Cleanup(ctx.Delete)
+		ctx.ReqBody = []byte(body)
+		return k.hashedCacheSalt(ctx, pods)
+	}
+
+	assert.Equal(t, "tenant-a", salt(`{"model":"m","cache_salt":"tenant-a"}`, vllm))
+	assert.Equal(t, "", salt(`{"model":"m"}`, vllm))
+	assert.Equal(t, "", salt(`{"model":"m","cache_salt":"tenant-a"}`, sglang))
+}
+
+// A vLLM pod that cached a prompt under a cache_salt scores only for requests
+// with that salt, and a pod that cached it without one only for requests with
+// none.
+func TestKVSyncVLLMCacheSalt(t *testing.T) {
+	ids := []int{2001, 2002, 2003, 2004}
+	readyPods := []*v1.Pod{vllmPod("pod1", "10.0.0.1"), vllmPod("pod2", "10.0.0.2")}
+	store := cache.NewWithPodsForTest(readyPods, "vllm-model")
+
+	syncIndexer := syncindexer.NewSyncPrefixHashTable()
+	t.Cleanup(syncIndexer.Close)
+	for _, event := range []syncindexer.BlockStored{
+		{BlockHashes: []int64{9000}, SourcePod: "default/pod1", ExtraKeys: [][]interface{}{{"tenant-a"}}},
+		{BlockHashes: []int64{9001}, SourcePod: "default/pod2"},
+	} {
+		event.Tokens = [][]byte{tokenizer.IntToByteArray(ids)}
+		event.ModelName, event.LoraID, event.GroupIdx = "vllm-model", -1, -1
+		require.NoError(t, syncIndexer.ProcessBlockStored(event))
+	}
+
+	k := &kvSyncPrefixCacheRouter{cache: store, syncIndexer: syncIndexer}
+	scores := func(body string) []float64 {
+		ctx := types.NewRoutingContext(context.Background(), RouterPrefixCache, "vllm-model", "", "req", "")
+		t.Cleanup(ctx.Delete)
+		ctx.ReqPath = "/v1/completions"
+		ctx.ReqBody = []byte(body)
+		// The tokens are given, as the tokenizer pool is not under test here.
+		ctx.SetPrefixTokens(tokenizer.IntToByteArray(ids))
+		scores, _, err := k.ScoreAll(ctx, &utils.PodArray{Pods: readyPods})
+		require.NoError(t, err)
+		return scores
+	}
+
+	assert.InDeltaSlice(t, []float64{100, 0}, scores(`{"model":"vllm-model","prompt":"x","cache_salt":"tenant-a"}`), 0.01)
+	assert.InDeltaSlice(t, []float64{0, 100}, scores(`{"model":"vllm-model","prompt":"x"}`), 0.01)
+	assert.InDeltaSlice(t, []float64{0, 0}, scores(`{"model":"vllm-model","prompt":"x","cache_salt":"tenant-b"}`), 0.01)
+}
