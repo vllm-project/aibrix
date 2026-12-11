@@ -220,3 +220,73 @@ async def test_aiohttp_wrapper_preserves_caller_task_cancellation():
         gate.set()
         await wrapper.stop()
         await runner.cleanup()
+
+
+def test_to_aiohttp_timeout_supports_tuple():
+    from aibrix.metadata.core.aiohttp_client import _to_aiohttp_timeout
+
+    two_tuple = _to_aiohttp_timeout((5.0, 10.0))
+    assert two_tuple is not None
+    assert two_tuple.sock_connect == 5.0
+    assert two_tuple.sock_read == 10.0
+    assert two_tuple.total is None
+
+    four_tuple = _to_aiohttp_timeout((5.0, 10.0, 3.0, 2.0))
+    assert four_tuple is not None
+    assert four_tuple.sock_connect == 5.0
+    assert four_tuple.connect == 7.0
+    assert four_tuple.sock_read == 10.0
+
+
+@pytest.mark.asyncio
+async def test_aiohttp_wrapper_limit_per_host_and_ssl_verify(monkeypatch):
+    import ssl
+
+    wrapper = AIOHTTPClientWrapper(
+        client_id="test-aiohttp-limit-fallback",
+        limit_per_host=12,
+    )
+    wrapper.start()
+    try:
+        assert wrapper.async_client is not None
+        connector = wrapper.async_client.connector
+        assert connector is not None
+        assert connector.limit_per_host == 12
+    finally:
+        await wrapper.stop()
+
+    custom_ctx = ssl.create_default_context()
+    wrapper_ctx = AIOHTTPClientWrapper(
+        client_id="test-aiohttp-ssl-ctx",
+        verify=custom_ctx,
+    )
+    wrapper_ctx.start()
+    try:
+        assert wrapper_ctx.async_client is not None
+        connector = wrapper_ctx.async_client.connector
+        assert connector is not None
+        assert getattr(connector, "_ssl", None) is custom_ctx
+    finally:
+        await wrapper_ctx.stop()
+
+    sentinel_ctx = ssl.create_default_context()
+    captured_cafile: list[str] = []
+
+    def fake_create_default_context(*, cafile=None, **kwargs):
+        captured_cafile.append(cafile)
+        return sentinel_ctx
+
+    monkeypatch.setattr(ssl, "create_default_context", fake_create_default_context)
+    wrapper_path = AIOHTTPClientWrapper(
+        client_id="test-aiohttp-ssl-path",
+        verify="/etc/ssl/custom-ca.pem",
+    )
+    wrapper_path.start()
+    try:
+        assert captured_cafile == ["/etc/ssl/custom-ca.pem"]
+        assert wrapper_path.async_client is not None
+        connector = wrapper_path.async_client.connector
+        assert connector is not None
+        assert getattr(connector, "_ssl", None) is sentinel_ctx
+    finally:
+        await wrapper_path.stop()

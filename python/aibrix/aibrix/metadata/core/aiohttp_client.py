@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import ssl
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Mapping, Optional
 
@@ -32,6 +33,8 @@ def _to_aiohttp_timeout(timeout: Any) -> Optional[aiohttp.ClientTimeout]:
         return None
     if isinstance(timeout, aiohttp.ClientTimeout):
         return timeout
+    if isinstance(timeout, tuple):
+        timeout = httpx.Timeout(timeout)
     if isinstance(timeout, httpx.Timeout):
         # httpx separates pool-wait (pool), TCP connect (connect), and socket
         # read (read). aiohttp's `connect` covers pool-wait + connect,
@@ -158,11 +161,11 @@ class AIOHTTPClientWrapper(HTTPClient):
 
     def __init__(self, **client_kwargs: Any) -> None:
         self._aiohttp_limit_per_host: Optional[int] = client_kwargs.get(
-            "aiohttp_limit_per_host"
+            "aiohttp_limit_per_host", client_kwargs.get("limit_per_host")
         )
         self._limits: Optional[httpx.Limits] = client_kwargs.get("limits")
         self._default_timeout = _to_aiohttp_timeout(client_kwargs.get("timeout"))
-        self._verify: Optional[bool] = client_kwargs.get("verify")
+        self._verify: Any = client_kwargs.get("verify")
         self._base_url: Optional[str] = client_kwargs.get("base_url")
         self._headers: Optional[Mapping[str, str]] = client_kwargs.get("headers")
         super().__init__(**client_kwargs)
@@ -193,6 +196,10 @@ class AIOHTTPClientWrapper(HTTPClient):
         }
         if self._verify is False:
             connector_kwargs["ssl"] = False
+        elif isinstance(self._verify, str):
+            connector_kwargs["ssl"] = ssl.create_default_context(cafile=self._verify)
+        elif isinstance(self._verify, ssl.SSLContext):
+            connector_kwargs["ssl"] = self._verify
 
         connector = aiohttp.TCPConnector(**connector_kwargs)
         session_kwargs: dict[str, Any] = {

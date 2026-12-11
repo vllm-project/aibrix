@@ -40,7 +40,9 @@ class _FakeJobEntityManager(JobEntityManager):
             return []
         return [j.model_copy(deep=True) for j in self._store_jobs]
 
-    async def get_job(self, job_id: str) -> Optional[BatchJob]:
+    async def get_job(
+        self, job_id: str, force_reload: bool = False
+    ) -> Optional[BatchJob]:
         for j in self._store_jobs:
             if j.job_id == job_id:
                 return j.model_copy(deep=True)
@@ -60,14 +62,18 @@ class _FakeJobEntityManager(JobEntityManager):
     async def cancel_job(self, job: BatchJob):
         raise NotImplementedError
 
-    async def delete_job(self, job_id: str):
+    async def delete_job(self, job: BatchJob):
         raise NotImplementedError
 
 
 def _make_job(job_id: str, resource_version: str = "1") -> BatchJob:
     return BatchJob(
         typeMeta=TypeMeta(apiVersion="v1", kind="BatchJob"),
-        metadata=ObjectMeta(resourceVersion=resource_version),
+        metadata=ObjectMeta(
+            resourceVersion=resource_version,
+            creationTimestamp=None,
+            deletionTimestamp=None,
+        ),
         spec=BatchJobSpec(
             input_file_id="file-1",
             endpoint="/v1/chat/completions",
