@@ -7,7 +7,7 @@ Audio
 This guide covers the audio endpoints exposed through AIBrix's gateway: text-to-speech, in single and batch form, audio generation, the custom voices it can speak with, and speech-to-text through transcription and translation. The :ref:`supported endpoints <multimodal-supported-endpoints>` table shows which audio endpoints each engine offers and which of them AIBrix supports. Before you start, finish the :ref:`prerequisites <omni-prerequisites>` and :ref:`gateway access <omni-access-gateway>` steps on the Multi-Modal Serving page, and deploy your model the way the :ref:`video guide <omni-video-deploy>` describes, swapping in an audio model.
 
 .. note::
-    A text+audio example (`Qwen/Qwen2.5-Omni-7B <https://huggingface.co/Qwen/Qwen2.5-Omni-7B>`_) lives at `samples/vllm_omni/qwen2-5-omni-7b.yaml <https://github.com/vllm-project/aibrix/blob/main/samples/vllm_omni/qwen2-5-omni-7b.yaml>`_ in the AIBrix repository.
+    A text+audio example (`Qwen/Qwen2.5-Omni-7B <https://huggingface.co/Qwen/Qwen2.5-Omni-7B>`_) lives at `samples/vllm-omni/qwen2-5-omni-7b.yaml <https://github.com/vllm-project/aibrix/blob/main/samples/vllm-omni/qwen2-5-omni-7b.yaml>`_ in the AIBrix repository.
 
 ----
 
@@ -219,7 +219,7 @@ Endpoint Reference
 Sample Files
 ------------
 
-- `samples/vllm_omni/qwen2-5-omni-7b.yaml <https://github.com/vllm-project/aibrix/blob/main/samples/vllm_omni/qwen2-5-omni-7b.yaml>`_ — text+audio vLLM-Omni example
+- `samples/vllm-omni/qwen2-5-omni-7b.yaml <https://github.com/vllm-project/aibrix/blob/main/samples/vllm-omni/qwen2-5-omni-7b.yaml>`_ — text+audio vLLM-Omni example
 
 .. seealso::
 

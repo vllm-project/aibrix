@@ -45,13 +45,13 @@ msgstr ""
 #: ../../source/features/gateway-routing/omni-video.rst:10
 msgid ""
 "The sample manifest referenced in this guide lives at "
-"`samples/vllm_omni/wan2.1-vace-1.3b.yaml <https://github.com/vllm-"
-"project/aibrix/blob/main/samples/vllm_omni/wan2.1-vace-1.3b.yaml>`_ in "
+"`samples/vllm-omni/wan2.1-vace-1.3b.yaml <https://github.com/vllm-"
+"project/aibrix/blob/main/samples/vllm-omni/wan2.1-vace-1.3b.yaml>`_ in "
 "the AIBrix repository."
 msgstr ""
-"本指南引用的示例清单位于 AIBrix 仓库的 `samples/vllm_omni/wan2.1-vace-1.3b.yaml "
+"本指南引用的示例清单位于 AIBrix 仓库的 `samples/vllm-omni/wan2.1-vace-1.3b.yaml "
 "<https://github.com/vllm-"
-"project/aibrix/blob/main/samples/vllm_omni/wan2.1-vace-1.3b.yaml>`_ 。"
+"project/aibrix/blob/main/samples/vllm-omni/wan2.1-vace-1.3b.yaml>`_ 。"
 
 #: ../../source/features/gateway-routing/omni-video.rst:15
 msgid "How It Works"
@@ -597,13 +597,13 @@ msgstr "示例文件"
 
 #: ../../source/features/gateway-routing/omni-video.rst:301
 msgid ""
-"`samples/vllm_omni/wan2.1-vace-1.3b.yaml <https://github.com/vllm-"
-"project/aibrix/blob/main/samples/vllm_omni/wan2.1-vace-1.3b.yaml>`_ — "
+"`samples/vllm-omni/wan2.1-vace-1.3b.yaml <https://github.com/vllm-"
+"project/aibrix/blob/main/samples/vllm-omni/wan2.1-vace-1.3b.yaml>`_ — "
 "Deployment and Service for the video generation example used in this "
 "guide"
 msgstr ""
-"`samples/vllm_omni/wan2.1-vace-1.3b.yaml <https://github.com/vllm-"
-"project/aibrix/blob/main/samples/vllm_omni/wan2.1-vace-1.3b.yaml>`_ — "
+"`samples/vllm-omni/wan2.1-vace-1.3b.yaml <https://github.com/vllm-"
+"project/aibrix/blob/main/samples/vllm-omni/wan2.1-vace-1.3b.yaml>`_ — "
 "本指南视频生成示例所用的 Deployment 和 Service"
 
 #: ../../source/features/gateway-routing/omni-video.rst:305

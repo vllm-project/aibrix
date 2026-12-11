@@ -109,7 +109,7 @@ examples use; `--omni-master-port` has no default, so the Service port has to
 match whatever the stage processes are started with.
 
 The role list creates independent Pods, and `upgradeOrder` orders upgrades.
-The [Qwen2.5-Omni StormService sample](../../vllm_omni/stormservice/)
+The [Qwen2.5-Omni StormService sample](../../vllm-omni/stormservice/)
 shows the master Service and startup wait in a three-stage deployment.
 
 One caveat: this Service assumes one head replica. With several, the Service

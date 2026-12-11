@@ -10,7 +10,7 @@ From the repository root, apply the StormService and its Services.
 
 ```bash
 NS=omni-storm-poc
-SAMPLE=samples/vllm_omni/stormservice
+SAMPLE=samples/vllm-omni/stormservice
 
 kubectl create namespace "$NS"
 kubectl -n "$NS" apply --dry-run=server -f "$SAMPLE/qwen2-5-omni-3b.yaml"

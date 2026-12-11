@@ -1,0 +1,25 @@
+apiVersion: autoscaling.aibrix.ai/v1alpha1
+kind: PodAutoscaler
+metadata:
+  name: qwen2-5-omni-talker
+  annotations:
+    autoscaling.aibrix.ai/scale-down-cooldown-window: "60s"
+spec:
+  scaleTargetRef:
+    apiVersion: orchestration.aibrix.ai/v1alpha1
+    kind: StormService
+    name: qwen2-5-omni-stages
+  subTargetSelector:
+    roleName: talker
+  minReplicas: 1
+  maxReplicas: 2
+  scalingStrategy: KPA
+  observeWindowSeconds: 30
+  panicWindowSeconds: 6
+  metricsSources:
+    - metricSourceType: external
+      protocolType: http
+      endpoint: omni-stage-metrics.omni-storm-poc.svc:9090
+      path: /metrics
+      targetMetric: omni_poc_talker_waiting
+      targetValue: "1"
