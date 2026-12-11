@@ -1,0 +1,15 @@
+- op: test
+  path: /spec/template/spec/roles/1/name
+  value: talker
+- op: test
+  path: /spec/template/spec/roles/1/template/spec/containers/0/name
+  value: omni
+- op: test
+  path: /spec/template/spec/roles/1/template/spec/containers/0/args/7
+  value: '--stage-overrides={"1":{"devices":"0","gpu_memory_utilization":0.20,"max_model_len":4096,"max_num_batched_tokens":4096}}'
+- op: replace
+  path: /spec/template/spec/roles/1/template/spec/containers/0/args/7
+  value: '--stage-overrides={"1":{"devices":"0","gpu_memory_utilization":0.20,"max_num_seqs":1,"max_model_len":4096,"max_num_batched_tokens":4096}}'
+- op: add
+  path: /spec/template/spec/roles/1/template/spec/containers/0/args/-
+  value: --log-stats
