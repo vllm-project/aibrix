@@ -655,3 +655,29 @@ func TestLoadProbeSweepInterval(t *testing.T) {
 		})
 	}
 }
+
+// AIBRIX_POD_BLACKLIST_BASE_DURATION sets how long a pod's first block lasts, as a Go duration.
+// A value that is not a positive duration, or is above the cap the backoff doubles up to, falls
+// back to the default.
+func TestLoadBaseDuration(t *testing.T) {
+	cases := []struct {
+		value string
+		want  time.Duration
+	}{
+		{"", defaultPodBlacklistBaseDuration},
+		{"5s", 5 * time.Second},
+		{"5m", 5 * time.Minute},
+		{"10m", podBlacklistMaxDuration},
+		{"11m", defaultPodBlacklistBaseDuration},
+		{"0s", defaultPodBlacklistBaseDuration},
+		{"-1m", defaultPodBlacklistBaseDuration},
+		{"60", defaultPodBlacklistBaseDuration},
+		{"soon", defaultPodBlacklistBaseDuration},
+	}
+	for _, tc := range cases {
+		t.Run(tc.value, func(t *testing.T) {
+			t.Setenv(EnvPodBlacklistBaseDuration, tc.value)
+			assert.Equal(t, tc.want, loadBaseDuration())
+		})
+	}
+}

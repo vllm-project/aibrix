@@ -228,7 +228,7 @@ stateDiagram-v2
 
 | Constant | Value | Meaning |
 |---|---|---|
-| `podBlacklistBaseDuration` / `podBlacklistMaxDuration` | 1 min / 10 min | Backoff start and cap |
+| `podBlacklistBaseDuration` / `podBlacklistMaxDuration` | 1 min / 10 min | Backoff start and cap; `AIBRIX_POD_BLACKLIST_BASE_DURATION` sets the start, up to the cap |
 | `podProbeTimeout` | 5 s | Timeout per request of a sweep probe. Nothing waits on the sweep and a slow pod is not a dead one: `/health` on the sglang pods takes 1.4-1.7 s |
 | `podHealthCheckPath` / `podModelsCheckPath` | `/health` / `/v1/models` | Probe paths |
 | `podProbeSweepInterval` | 300 s | Background sweep period; `AIBRIX_POD_BLACKLIST_PROBE_INTERVAL` sets it |

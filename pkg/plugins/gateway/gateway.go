@@ -1032,8 +1032,12 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 	// left, the serving pod encodes the media itself. The PD strategy filters
 	// its encoders with the rest of its list (excludeBlacklistedPD).
 	var encoders []*v1.Pod
+	// hadEncoders: the deployment has encoders, whether or not the blacklist leaves any. The
+	// encode stage still has to run without them, to drop the client's ec_transfer_params.
+	var hadEncoders bool
 	if !isPD {
 		readyPods, encoders = encode.SplitEncoders(readyPods)
+		hadEncoders = len(encoders) > 0
 		encoders = s.podBlacklist.FilterBlacklisted(encoders)
 	}
 
@@ -1146,7 +1150,7 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 				klog.Warningf("post-route update failed for request %s: %v", routeCtx.RequestID, err)
 			}
 		}
-		s.encodeMedia(routeCtx, encoders)
+		s.encodeMedia(routeCtx, encoders, hadEncoders)
 		return routeCtx.TargetAddress(), nil
 	}
 	// Clone unconditionally before shuffling and routing so that every
@@ -1169,7 +1173,7 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 		addr, err = router.Route(routeCtx, &utils.PodArray{Pods: readyPods})
 	}
 	if err == nil {
-		s.encodeMedia(routeCtx, encoders)
+		s.encodeMedia(routeCtx, encoders, hadEncoders)
 	}
 	return addr, err
 }
@@ -1235,8 +1239,13 @@ func newEncodeExecutor() *encode.Executor {
 // encodeMedia runs the encode stage for E+PD: when the pod picked to serve a
 // vLLM request has encoders in its roleset, the request's media items are
 // encoded on them first. The PD router runs the stage itself.
-func (s *Server) encodeMedia(routeCtx *types.RoutingContext, encoders []*v1.Pod) {
-	if len(encoders) == 0 || s.encodeExecutor == nil {
+//
+// hadEncoders says the deployment has encoders even if encoders, what the blacklist left of
+// them, is empty. The stage then still runs, as it does in the PD router: with no encoder to
+// send the media to, it drops the ec_transfer_params the client sent, which vLLM would
+// otherwise read the producer's address from.
+func (s *Server) encodeMedia(routeCtx *types.RoutingContext, encoders []*v1.Pod, hadEncoders bool) {
+	if (len(encoders) == 0 && !hadEncoders) || s.encodeExecutor == nil {
 		return
 	}
 	target := routeCtx.TargetPod()

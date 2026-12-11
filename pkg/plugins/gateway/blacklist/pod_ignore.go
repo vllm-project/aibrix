@@ -86,19 +86,6 @@ func isPDRolePod(pod *v1.Pod) bool {
 	return false
 }
 
-// withoutIgnored drops the pods ignoredPod reports. The result shares pods'
-// backing array; pods must not be used afterwards, and must not be a slice
-// another reader holds (the sweeps pass a freshly filtered copy).
-func withoutIgnored(pods []*v1.Pod) []*v1.Pod {
-	kept := pods[:0]
-	for _, pod := range pods {
-		if !ignoredPod(pod) {
-			kept = append(kept, pod)
-		}
-	}
-	return kept
-}
-
 // loadScored reports whether the load-outlier sweep scores pod: every pod the
 // blacklist tracks except the prefill, decode and encode pods of a disaggregated
 // deployment. Their loads follow their role and the prompt-length bucket their
@@ -109,7 +96,8 @@ func loadScored(pod *v1.Pod) bool {
 }
 
 // withoutLoadUnscored drops the pods loadScored rejects. The result shares pods'
-// backing array, as withoutIgnored's does.
+// backing array; pods must not be used afterwards, and must not be a slice
+// another reader holds (the sweeps pass a freshly filtered copy).
 func withoutLoadUnscored(pods []*v1.Pod) []*v1.Pod {
 	kept := pods[:0]
 	for _, pod := range pods {

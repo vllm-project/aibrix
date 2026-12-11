@@ -35,6 +35,11 @@ import (
 // responses in a row block a pod on a gateway replica, and the exclusion cap is spelled out, so
 // the over-cap scenario does not follow a change of its default.
 //
+// A block lasts 10 minutes, the longest there is, so the first pod's block from one subtest is
+// still in place when a later one checks it: a request-failure block is not renewed by the
+// failures a blocked pod answers with, and at the default minute a slow runner could see it run
+// out between two subtests.
+//
 // The load-outlier sweep is turned off, by a minimum gap no pod can reach. The mock reports random
 // running and waiting counts for its llama2-7b pods, so left on the sweep would exclude pods the
 // test did not fail, and that changes how many of the three are excluded.
@@ -42,6 +47,7 @@ var podBlacklistGatewayEnv = map[string]string{
 	"AIBRIX_POD_BLACKLIST_ENABLED":                   "true",
 	"AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_THRESHOLD": "3",
 	"AIBRIX_POD_BLACKLIST_MAX_EXCLUDED_PERCENT":      "50",
+	"AIBRIX_POD_BLACKLIST_BASE_DURATION":             "10m",
 	"AIBRIX_LOAD_OUTLIER_MIN_GAP":                    "100000",
 }
 
@@ -83,6 +89,9 @@ func TestPodBlacklistRouting(t *testing.T) {
 		"is already half of them, and with four, two excluded are not over the cap")
 	t.Logf("llama2-7b pods: %v", pods)
 
+	// Registered before the gateway env, so it runs after the env is restored: the tests that
+	// follow in the package send requests without a warmup of their own.
+	t.Cleanup(func() { waitForBlacklistRouting(t, ctx) })
 	framework.SetGatewayEnvForTest(t, k8sClient, podBlacklistGatewayEnv)
 	clearFaults := func() {
 		for _, pod := range pods {
@@ -141,8 +150,8 @@ func TestPodBlacklistRouting(t *testing.T) {
 		allExcluded := blacklistSeries(metrics.GatewayPodBlacklistFallbackTotal, "all_excluded")
 		before := framework.GatewayCounters(t, ctx, k8sClient, gateways, allExcluded)
 
-		// Fail all three, the first two again: a block lasts a minute, and one that has run out
-		// since is put back by the first failure the pod answers with.
+		// Fail all three, the first two again: they are still blocked, and the failures the
+		// blocked pods answer with leave those blocks as they are.
 		failRequests(t, ctx, k8sClient, pods...)
 		framework.WaitForCounterOnEveryReplica(t, ctx, k8sClient, gateways, allExcluded,
 			before, 1, blacklistWaitTimeout, driveRequests(ctx))

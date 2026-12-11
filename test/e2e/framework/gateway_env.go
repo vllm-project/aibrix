@@ -42,8 +42,10 @@ const (
 
 // SetGatewayEnvForTest sets env on the gateway-plugins container for the rest of the test and
 // waits for the rollout. When the test ends it puts the container's env back as it was and
-// waits for that rollout too, so the gateway's in-memory state (a pod blacklist, say) does not
-// outlive the test.
+// waits for that rollout too, including the old replicas' exit, so the gateway's in-memory state
+// (a pod blacklist, say) does not outlive the test. The new replicas may still be warming up their
+// pod caches and routes when it returns: a test that is followed by one with no warmup of its own
+// registers a routing wait with t.Cleanup before calling this, so it runs after the restore.
 //
 // It restarts every gateway replica, so it must not run alongside another e2e test: the suite
 // runs its packages one at a time, and a test that calls it must not be parallel.
@@ -116,16 +118,29 @@ func updateGatewayEnv(
 }
 
 // waitForDeploymentRollout waits until every replica of the deployment runs its current pod
-// template and is available, and no pod of an older template is left.
+// template and is available, and no pod of an older template is left, not even one that is
+// still terminating: a pod stops counting in the deployment's status as soon as its deletion
+// starts, but it goes on serving, and holding its own state, until it is gone.
 func waitForDeploymentRollout(ctx context.Context, client kubernetes.Interface, namespace, name string) error {
 	return wait.PollUntilContextTimeout(ctx, 2*time.Second, gatewayRolloutTimeout, true,
 		func(ctx context.Context) (bool, error) {
 			deployment, err := client.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
+			if err != nil || !deploymentRolledOut(deployment) {
+				return false, nil
+			}
+			pods, err := client.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
+				LabelSelector: metav1.FormatLabelSelector(deployment.Spec.Selector),
+			})
 			if err != nil {
 				return false, nil
 			}
-			return deploymentRolledOut(deployment), nil
+			return !anyTerminating(pods.Items), nil
 		})
+}
+
+// anyTerminating reports whether a pod has been deleted but is not gone yet.
+func anyTerminating(pods []corev1.Pod) bool {
+	return slices.ContainsFunc(pods, func(p corev1.Pod) bool { return p.DeletionTimestamp != nil })
 }
 
 func deploymentRolledOut(d *appsv1.Deployment) bool {

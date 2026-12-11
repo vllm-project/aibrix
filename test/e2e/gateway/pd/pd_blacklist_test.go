@@ -107,6 +107,9 @@ func TestPDBlacklistVLLM(t *testing.T) {
 	t.Logf("RoleSet a: prefill %s, decode %s; RoleSet b: prefill %s, decode %s",
 		pods.prefillA, pods.decodeA, pods.prefillB, pods.decodeB)
 
+	// Registered before the gateway env, so it runs after the env is restored: the tests that
+	// follow in the package send requests without a warmup of their own.
+	t.Cleanup(func() { waitForPDDisaggregationRouting(t, modelNameVLLM) })
 	framework.SetGatewayEnvForTest(t, k8sClient, blacklistGatewayEnv)
 	clearFaults := func() {
 		for _, pod := range pods.all() {

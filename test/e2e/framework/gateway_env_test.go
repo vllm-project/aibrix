@@ -62,3 +62,14 @@ func TestDeploymentRolledOut(t *testing.T) {
 	notAvailable.Status.AvailableReplicas = 1
 	assert.False(t, deploymentRolledOut(&notAvailable))
 }
+
+func TestAnyTerminating(t *testing.T) {
+	now := metav1.Now()
+	running := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "new"}}
+	terminating := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "old", DeletionTimestamp: &now}}
+
+	assert.False(t, anyTerminating(nil))
+	assert.False(t, anyTerminating([]corev1.Pod{running}))
+	assert.True(t, anyTerminating([]corev1.Pod{running, terminating}),
+		"an old pod that is still draining is not rolled out yet")
+}

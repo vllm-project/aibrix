@@ -232,9 +232,12 @@ const (
 // be routed across, or "" when they can. None are left when every pod is excluded, and too few
 // are when more than AIBRIX_POD_BLACKLIST_MAX_EXCLUDED_PERCENT of the pods are: the few that
 // remain would carry the whole model's traffic, on the word of verdicts that are more likely
-// wrong when they are that many.
+// wrong when they are that many. With no pods at all (total == 0) nothing was excluded, so
+// there is nothing to fall back from.
 func blacklistFallbackReason(kept, total int) string {
 	switch {
+	case total == 0:
+		return ""
 	case kept == 0:
 		return fallbackAllExcluded
 	case blacklist.ExclusionOverCap(kept, total):
@@ -287,6 +290,12 @@ func (s *Server) excludeBlacklistedPD(routeCtx *types.RoutingContext, pods []*v1
 		return pods
 	}
 	serving, encoders := encode.SplitEncoders(pods)
+	if len(serving) == 0 {
+		// Only encoders are ready: there is no serving pod to filter or fall back for, and the
+		// PD router reports that no prefill pod is ready, which dropping the encoders too
+		// would turn into "no pods provided".
+		return pods
+	}
 	keptEncoders := s.podBlacklist.FilterBlacklisted(encoders)
 	kept := s.podBlacklist.FilterBlacklisted(serving)
 	reason := blacklistFallbackReason(len(kept), len(serving))

@@ -89,8 +89,14 @@ const (
 	EnvPodBlacklistRequestFailureStreakGap = "AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_STREAK_GAP"
 	defaultRequestFailureStreakGap         = 1 * time.Minute
 
-	podBlacklistBaseDuration = 1 * time.Minute
-	podBlacklistMaxDuration  = 10 * time.Minute
+	// EnvPodBlacklistBaseDuration is how long the first block of a pod lasts (see
+	// podBlacklistBaseDuration), as a Go duration ("1m", "5m"); each further block doubles it, up
+	// to the 10-minute cap. It must be positive and at most the cap; any other value falls back
+	// to the default.
+	EnvPodBlacklistBaseDuration     = "AIBRIX_POD_BLACKLIST_BASE_DURATION"
+	defaultPodBlacklistBaseDuration = 1 * time.Minute
+
+	podBlacklistMaxDuration = 10 * time.Minute
 	// An entry is pruned once it has been untouched this long, counted from the
 	// later of its last update and its openUntil (sweepStale), so a live backoff
 	// or one-hour block is never pruned however quiet the pod is.
@@ -171,6 +177,25 @@ var podProbeDeadBlacklistDuration = utils.LoadEnvDuration(EnvPodBlacklistProbeDe
 // failures minutes apart on a pod with little traffic never add up to a block. Loaded once from
 // AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_STREAK_GAP (default one minute).
 var requestFailureStreakGap = utils.LoadEnvDuration(EnvPodBlacklistRequestFailureStreakGap, defaultRequestFailureStreakGap)
+
+// podBlacklistBaseDuration is how long the first block of a pod lasts, whether the request-failure
+// source or a degraded probe put it, and the unit of the backoff: each further block doubles it, up
+// to podBlacklistMaxDuration. Loaded once from AIBRIX_POD_BLACKLIST_BASE_DURATION (default one
+// minute). A request-failure block is not extended by the failures a pod answers with while it
+// lasts, so a test that needs one to outlast its checks sets this longer.
+var podBlacklistBaseDuration = loadBaseDuration()
+
+// loadBaseDuration reads AIBRIX_POD_BLACKLIST_BASE_DURATION, falling back to the default for a
+// value that is not a positive duration or is above podBlacklistMaxDuration.
+func loadBaseDuration() time.Duration {
+	d := utils.LoadEnvDuration(EnvPodBlacklistBaseDuration, defaultPodBlacklistBaseDuration)
+	if d > podBlacklistMaxDuration {
+		klog.Warningf("invalid %s: %v is above the maximum %v, falling back to default: %v",
+			EnvPodBlacklistBaseDuration, d, podBlacklistMaxDuration, defaultPodBlacklistBaseDuration)
+		return defaultPodBlacklistBaseDuration
+	}
+	return d
+}
 
 // loadProbeSweepInterval reads AIBRIX_POD_BLACKLIST_PROBE_INTERVAL, falling back to the
 // default for a value that is not a positive duration or is above maxPodProbeSweepInterval.

@@ -25,12 +25,15 @@ import (
 )
 
 // MockFault is the persistent fault a mock engine pod answers with until it is cleared
-// (POST /debug/fault in development/app/app.py). A nil status leaves that part healthy.
+// (POST /debug/fault in development/app/app.py). A nil status leaves that part healthy: it is
+// sent as null, which clears the field there. omitempty would drop it instead, and the endpoint
+// merges what it is sent into the fault already set, so a status set earlier would stay, and a
+// fault with no status at all would be rejected as an empty body.
 type MockFault struct {
 	// HealthStatus is what GET /health answers, as the gateway's pod blacklist probe sees it.
-	HealthStatus *int `json:"health_status,omitempty"`
+	HealthStatus *int `json:"health_status"`
 	// RequestStatus is what every completion request answers, whoever sent it.
-	RequestStatus *int `json:"request_status,omitempty"`
+	RequestStatus *int `json:"request_status"`
 }
 
 // Status returns a pointer to code, for MockFault's fields.

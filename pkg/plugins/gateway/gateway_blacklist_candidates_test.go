@@ -30,6 +30,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/constants"
 	"github.com/vllm-project/aibrix/pkg/metrics"
@@ -728,6 +729,27 @@ func Test_selectTargetPod_PDEncodersAreFilteredWithoutFallback(t *testing.T) {
 	assert.Zero(t, fallbacks.get(fallbackAllExcluded))
 }
 
+// With no serving pod ready, only encoders, there is nothing to fall back from: the pods reach
+// the PD router untouched, so it reports that no prefill pod is ready, and no fallback is
+// counted for a request that excluded nothing.
+func Test_selectTargetPod_PDWithOnlyEncodersReadyCountsNoFallback(t *testing.T) {
+	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(100))
+	fallbacks := captureFallbackCounts(t)
+	f := newPDBlacklistFleet(t, "encode-a0:encode@rs-a", "prefill-a0:prefill@rs-a")
+	f.blacklist("prefill-a0") // so the blacklist has something excluded, as on a live gateway
+	f.pods = []*v1.Pod{f.byName["encode-a0"]}
+
+	assert.Equal(t, []string{"encode-a0"}, f.route())
+	assert.Zero(t, fallbacks.get(fallbackAllExcluded))
+	assert.Zero(t, fallbacks.get(fallbackOverCap))
+	assert.Zero(t, fallbacks.get(fallbackRolesetIncomplete))
+}
+
+func Test_blacklistFallbackReason_NoPodsHasNothingToFallBackFrom(t *testing.T) {
+	assert.Empty(t, blacklistFallbackReason(0, 0))
+	assert.Equal(t, fallbackAllExcluded, blacklistFallbackReason(0, 3))
+}
+
 // The cap still applies to the serving pods of a PD request: past it the blacklist is ignored
 // for them even though a RoleSet is complete.
 func Test_selectTargetPod_PDOverTheCapIgnoresTheBlacklist(t *testing.T) {
@@ -817,10 +839,11 @@ func Test_selectTargetPod_EPlusPDWithBlacklist(t *testing.T) {
 }
 
 // With every encoder excluded, a non-PD request is still served: the encode stage has no
-// encoder to run on, and the serving pod encodes the media itself.
+// encoder to run on, and the serving pod encodes the media itself. The stage still drops the
+// ec_transfer_params the client sent, as it does with no encoder at all in the roleset.
 func Test_selectTargetPod_EPlusPDWithEveryEncoderBlacklisted(t *testing.T) {
 	const image = `{"type":"image_url","image_url":{"url":"https://x/a.png"}}`
-	body := `{"model":"qwen-vl","messages":[{"role":"user","content":[{"type":"text","text":"what is this?"},` + image + `]}]}`
+	body := `{"model":"qwen-vl","ec_transfer_params":{"k":{"peer_host":"169.254.169.254"}},"messages":[{"role":"user","content":[{"type":"text","text":"what is this?"},` + image + `]}]}`
 
 	encoders := &encodeRecorder{}
 	encodeSrv, workerSrv := encoders.server(t), (&encodeRecorder{}).server(t)
@@ -845,6 +868,8 @@ func Test_selectTargetPod_EPlusPDWithEveryEncoderBlacklisted(t *testing.T) {
 	require.NotNil(t, routeCtx.TargetPod())
 	assert.Equal(t, "worker-0", routeCtx.TargetPod().Name)
 	assert.Zero(t, encoders.count(), "no media is sent to the excluded encoder")
+	assert.False(t, gjson.GetBytes(routeCtx.ReqBody, "ec_transfer_params").Exists(),
+		"the client's ec_transfer_params are dropped")
 }
 
 // A pod can be excluded between the filter and the router's pick, since the sweep runs
