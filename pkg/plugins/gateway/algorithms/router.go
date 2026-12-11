@@ -81,7 +81,9 @@ func ParseMultiRouterConfig(routerStr string) (*MultiRouterConfig, error) {
 	// If multiple exclusive strategies are found, the first one encountered wins
 	for _, item := range items {
 		if isExclusiveStrategyName(item.Name) {
-			klog.V(4).Infof("Exclusive routing strategy '%s' found in multi-strategy config. Other strategies will be ignored.", item.Name)
+			if klog.V(4).Enabled() {
+				klog.V(4).Infof("Exclusive routing strategy '%s' found in multi-strategy config. Other strategies will be ignored.", item.Name)
+			}
 			return &MultiRouterConfig{Items: []RouterItem{{Name: item.Name, Coefficient: 1}}}, nil
 		}
 	}
