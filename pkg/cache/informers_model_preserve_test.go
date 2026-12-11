@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -141,7 +142,7 @@ func TestPreserveServedModel_OnModelAdapterUpdate(t *testing.T) {
 	atomic.StoreInt32(&beforeModel.pendingRequests, 5)
 	beforePredictor := beforeModel.OutputPredictor
 	beforeRouter := beforeModel.QueueRouter
-	assert.Equal(t, "base-m", beforeModel.BaseModel)
+	assert.Equal(t, "base-m", beforeModel.GetBaseModel())
 
 	// Update adapter instances from [p1] to [p2] (rolling replacement) or [p1, p2].
 	adapterV2 := adapterV1.DeepCopy()
@@ -154,7 +155,7 @@ func TestPreserveServedModel_OnModelAdapterUpdate(t *testing.T) {
 	assert.Equal(t, int32(5), atomic.LoadInt32(&afterModel.pendingRequests), "pendingRequests must be preserved across updateModelAdapter")
 	assert.Same(t, beforePredictor, afterModel.OutputPredictor, "OutputPredictor must be preserved across updateModelAdapter")
 	assert.Same(t, beforeRouter, afterModel.QueueRouter, "QueueRouter must be preserved across updateModelAdapter")
-	assert.Equal(t, "base-m", afterModel.BaseModel)
+	assert.Equal(t, "base-m", afterModel.GetBaseModel())
 	_, hasP1 := afterModel.Pods.Load("default/p1")
 	_, hasP2 := afterModel.Pods.Load("default/p2")
 	assert.False(t, hasP1, "removed instance p1 must be unmapped")
@@ -281,4 +282,52 @@ func TestModelBaseModelConcurrentWithUpdateModelAdapter(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+func TestModelBaseModelDoesNotBlockOnStoreWriteLock(t *testing.T) {
+	st := NewForTest()
+	p1 := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "p1",
+			Namespace: "default",
+			Labels: map[string]string{
+				constants.ModelLabelName: "base-m",
+			},
+		},
+	}
+	st.addPod(p1)
+	st.addModelAdapter(&modelv1alpha1.ModelAdapter{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "lora-1",
+			Namespace: "default",
+		},
+		Spec: modelv1alpha1.ModelAdapterSpec{
+			BaseModel: ptr.To("base-m"),
+		},
+		Status: modelv1alpha1.ModelAdapterStatus{
+			Instances: []string{"p1"},
+		},
+	})
+
+	// Hold Store.mu exclusively (as updatePod does during ZMQ teardown) and verify
+	// ModelBaseModel returns immediately without blocking on the write lock.
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	done := make(chan string, 1)
+	go func() {
+		base, ok := st.ModelBaseModel("lora-1")
+		if ok {
+			done <- base
+		} else {
+			done <- ""
+		}
+	}()
+
+	select {
+	case got := <-done:
+		assert.Equal(t, "base-m", got)
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("ModelBaseModel blocked while Store.mu write lock was held")
+	}
 }
