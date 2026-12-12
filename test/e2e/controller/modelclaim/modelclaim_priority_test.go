@@ -36,6 +36,7 @@ import (
 
 	modelv1alpha1 "github.com/vllm-project/aibrix/api/model/v1alpha1"
 	"github.com/vllm-project/aibrix/pkg/constants"
+	modelclaimcontroller "github.com/vllm-project/aibrix/pkg/controller/modelclaim"
 )
 
 func TestModelClaimPriorityControlsPodEventPlacementOrder(t *testing.T) {
@@ -180,10 +181,10 @@ func TestModelClaimPriorityControlsPodEventPlacementOrder(t *testing.T) {
 	// starts at the requeue duration and doubles, so the retries come one,
 	// three, seven and more requeue durations after the refusal. The Pod must
 	// join, and a claim must be placed, between two retries, so take the first
-	// gap that is long enough for a Pod to start. With the default requeue
-	// duration, that is the gap before the first retry.
+	// gap at least as long as the default requeue duration. With the default,
+	// that is the gap before the first retry.
 	gapStart, gapEnd := time.Duration(0), requeue
-	for step := requeue; gapEnd-gapStart < 8*time.Second; {
+	for step := requeue; gapEnd-gapStart < modelclaimcontroller.DefaultRequeueDuration; {
 		step *= 2
 		gapStart, gapEnd = gapEnd, gapEnd+step
 	}
