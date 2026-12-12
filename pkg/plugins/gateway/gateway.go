@@ -193,8 +193,8 @@ type processState struct {
 	prefillFailFastDone bool
 	requestDone         sync.Once
 	rootSpan            trace.Span // main span
-	inferenceSpan       trace.Span // routing completion to final response body
-	firstRespSpan       trace.Span // routing completion to first response body chunk
+	inferenceSpan       trace.Span // inference start to request completion
+	firstRespSpan       trace.Span // inference start to first response body chunk
 	toLastRespSpan      trace.Span // first response body chunk to stream completion
 
 	// prefillSucceededSeen records that the PD prefill-success wakeup has been
@@ -780,12 +780,18 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 	case *extProcPb.ProcessingRequest_RequestBody:
 		resp, st.model, st.stream, st.traceTerm = s.HandleRequestBody(st.ctx, st.routerCtx, st.requestID, req, st.user)
 		st.metricLabel = gatewayReqBody
-		// ImmediateResponse means the request was rejected locally and never
-		// entered the inference stage.
+		// Start inference spans only for requests that Envoy will forward upstream.
 		if resp != nil && resp.GetImmediateResponse() == nil {
-			_, st.inferenceSpan = tracer.Start(st.ctx, "llm.inference")
+			routeCtx := st.routerCtx
+			var startOpts []trace.SpanStartOption
+			// PD starts prefill inside Route for both synchronous and asynchronous dispatch.
+			// Combined pods leave PrefillStartTime unset.
+			if routeCtx.ResolvedStrategy == string(routing.RouterPD) && !routeCtx.PrefillStartTime.IsZero() {
+				startOpts = []trace.SpanStartOption{trace.WithTimestamp(routeCtx.PrefillStartTime)}
+			}
+			_, st.inferenceSpan = tracer.Start(st.ctx, "llm.inference", startOpts...)
 			if st.stream {
-				_, st.firstRespSpan = tracer.Start(st.ctx, "llm.time_to_first_response_chunk")
+				_, st.firstRespSpan = tracer.Start(st.ctx, "llm.time_to_first_response_chunk", startOpts...)
 			}
 		}
 

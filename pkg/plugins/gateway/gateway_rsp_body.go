@@ -837,7 +837,11 @@ func (s *Server) requestEndHelper(routingCtx *types.RoutingContext, arrival time
 	}
 
 	if resolved, _ := routing.ResolveExclusiveStrategy(string(routingCtx.Algorithm)); resolved == string(routing.RouterPD) {
-		routingTime := routingCtx.PrefillStartTime.Sub(routingCtx.RequestTime)
+		// Combined pods have no separate prefill leg, so routing ends at pod selection.
+		routingTime := routingCtx.GetRoutingDelay()
+		if !routingCtx.PrefillStartTime.IsZero() {
+			routingTime = routingCtx.PrefillStartTime.Sub(routingCtx.RequestTime)
+		}
 		fields = append(fields,
 			"routing_time_taken", routingTime,
 			"ttft", ttft,
