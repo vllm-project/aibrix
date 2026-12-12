@@ -21,6 +21,12 @@ group "default" {
   targets = ["controller-manager", "gateway-plugins", "runtime", "metadata-service", "vllm-mock"]
 }
 
+# The installation e2e job also needs the test-only images, built here so they
+# share the parallel build, the cache and the single kind load.
+group "e2e" {
+  targets = ["default", "inplace-e2e-v1", "inplace-e2e-v2", "external-router-e2e"]
+}
+
 target "controller-manager" {
   context    = "."
   dockerfile = "build/container/Dockerfile"
@@ -61,4 +67,24 @@ target "vllm-mock" {
   tags       = ["aibrix/vllm-mock:${TAG}"]
   cache-from = ["type=gha,scope=vllm-mock"]
   cache-to   = gha_cache_to("vllm-mock")
+}
+
+# The RoleSet in-place update e2e rolls a pod from v1 to v2 of this image.
+target "inplace-e2e-v1" {
+  context = "test/e2e/controller/roleset/inplace-image"
+  args    = { INPLACE_E2E_VERSION = "v1" }
+  tags    = ["aibrix/inplace-e2e:v1"]
+}
+
+target "inplace-e2e-v2" {
+  inherits = ["inplace-e2e-v1"]
+  args     = { INPLACE_E2E_VERSION = "v2" }
+  tags     = ["aibrix/inplace-e2e:v2"]
+}
+
+target "external-router-e2e" {
+  context    = "test/e2e/gateway/routing/testdata/external-router"
+  tags       = ["aibrix/external-router-e2e:nightly"]
+  cache-from = ["type=gha,scope=external-router-e2e"]
+  cache-to   = gha_cache_to("external-router-e2e")
 }
