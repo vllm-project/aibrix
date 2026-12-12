@@ -17,6 +17,7 @@ limitations under the License.
 package metrics
 
 import (
+	"math"
 	"os"
 	"slices"
 	"sort"
@@ -33,15 +34,17 @@ import (
 )
 
 var (
-	customGauges            = make(map[string]*prometheus.GaugeVec)
-	customGaugeLabelNames   = make(map[string][]string)
-	customGaugesMu          sync.RWMutex
-	customCounters          = make(map[string]*prometheus.CounterVec)
-	customCounterLabelNames = make(map[string][]string)
-	customCountersMu        sync.RWMutex
-	customHistograms        = make(map[string]*histogramCollector)
-	customHistogramsMu      sync.RWMutex
-	gatewayPodName          = os.Getenv("POD_NAME")
+	customGauges             = make(map[string]*prometheus.GaugeVec)
+	customGaugeLabelNames    = make(map[string][]string)
+	customGaugesMu           sync.RWMutex
+	customCounters           = make(map[string]*prometheus.CounterVec)
+	customCounterLabelNames  = make(map[string][]string)
+	customCountersMu         sync.RWMutex
+	customCounterSnapshots   = make(map[string]*counterCollector)
+	customCounterSnapshotsMu sync.RWMutex
+	customHistograms         = make(map[string]*histogramCollector)
+	customHistogramsMu       sync.RWMutex
+	gatewayPodName           = os.Getenv("POD_NAME")
 
 	// Function variables that can be overridden for testing
 	SetGaugeMetricFnForTest         = defaultSetGaugeMetric
@@ -285,6 +288,103 @@ func defaultIncrementCounterMetric(name string, help string, value float64, labe
 	counter.WithLabelValues(orderedValues...).Add(value)
 }
 
+// SetCounterSnapshotMetric atomically publishes a cumulative counter snapshot
+// without deleting and re-creating the Prometheus series.
+func SetCounterSnapshotMetric(name string, help string, value float64, labelNames []string, labelValues ...string) {
+	if len(labelNames) != len(labelValues) || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
+		return
+	}
+
+	customCounterSnapshotsMu.RLock()
+	collector, ok := customCounterSnapshots[name]
+	customCounterSnapshotsMu.RUnlock()
+
+	if !ok {
+		customCounterSnapshotsMu.Lock()
+		collector, ok = customCounterSnapshots[name]
+		if !ok {
+			namesCopy := append([]string(nil), labelNames...)
+			collector = newCounterCollector(name, help, namesCopy)
+			prometheus.MustRegister(collector)
+			customCounterSnapshots[name] = collector
+		}
+		customCounterSnapshotsMu.Unlock()
+	}
+
+	if !slices.Equal(collector.labelNames, labelNames) {
+		labelValues = orderedGaugeLabelValues(collector.labelNames, labelNames, labelValues)
+	}
+	collector.Set(value, labelValues...)
+}
+
+type counterSnapshot struct {
+	labelValues []string
+	value       float64
+}
+
+type counterCollector struct {
+	desc       *prometheus.Desc
+	labelNames []string
+	mu         sync.RWMutex
+	data       map[string]*counterSnapshot
+}
+
+func newCounterCollector(name string, help string, labelNames []string) *counterCollector {
+	return &counterCollector{
+		desc:       prometheus.NewDesc(name, help, labelNames, nil),
+		labelNames: labelNames,
+		data:       make(map[string]*counterSnapshot),
+	}
+}
+
+func (c *counterCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.desc
+}
+
+func (c *counterCollector) Collect(ch chan<- prometheus.Metric) {
+	c.mu.RLock()
+	snapshots := make([]*counterSnapshot, 0, len(c.data))
+	for _, snapshot := range c.data {
+		snapshots = append(snapshots, snapshot)
+	}
+	c.mu.RUnlock()
+
+	for _, snapshot := range snapshots {
+		ch <- prometheus.MustNewConstMetric(
+			c.desc,
+			prometheus.CounterValue,
+			snapshot.value,
+			snapshot.labelValues...,
+		)
+	}
+}
+
+func (c *counterCollector) Set(value float64, labelValues ...string) {
+	if len(labelValues) != len(c.labelNames) || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
+		return
+	}
+	snapshot := &counterSnapshot{
+		labelValues: append([]string(nil), labelValues...),
+		value:       value,
+	}
+	key := strings.Join(labelValues, "\xff")
+
+	c.mu.Lock()
+	c.data[key] = snapshot
+	c.mu.Unlock()
+}
+
+func (c *counterCollector) Delete(labelValues ...string) {
+	if len(labelValues) != len(c.labelNames) {
+		return
+	}
+	key := strings.Join(labelValues, "\xff")
+
+	c.mu.Lock()
+	delete(c.data, key)
+	c.mu.Unlock()
+}
+
 func SetHistogramMetric(name string, help string, value *HistogramMetricValue, labelNames []string, labelValues ...string) {
 	if value == nil {
 		return
@@ -497,6 +597,28 @@ func EmitMetricToPrometheus(routingCtx *types.RoutingContext, pod *v1.Pod, metri
 	}
 }
 
+// EmitEngineMetricToPrometheus exports an engine-scraped metric snapshot.
+// Engine counters are cumulative snapshots and are published atomically via
+// counterCollector so repeated scrapes do not overcount or expose transient
+// zero values during concurrent /metrics scrapes.
+func EmitEngineMetricToPrometheus(routingCtx *types.RoutingContext, pod *v1.Pod, metricName string, metricValue MetricValue, extra map[string]string) {
+	metricDef, exists := Metrics[metricName]
+	if !exists {
+		IncrementMetricsEmitDropped(metricName)
+		klog.V(4).InfoS("dropping metric emit: metric has no definition entry", "metric", metricName)
+		return
+	}
+	if metricDef.MetricType.Raw == Counter {
+		if metricValue == nil {
+			return
+		}
+		labelNames, labelValues := buildMetricLabels(pod, routingCtx, extra)
+		SetCounterSnapshotMetric(metricName, GetMetricHelp(metricName), metricValue.GetSimpleValue(), labelNames, labelValues...)
+		return
+	}
+	EmitMetricToPrometheus(routingCtx, pod, metricName, metricValue, extra)
+}
+
 // DeleteEngineMetricFromPrometheus removes one retired engine series and any
 // percentile gauges emitted alongside it.
 func DeleteEngineMetricFromPrometheus(ctx *types.RoutingContext, pod *v1.Pod, name string, extra map[string]string) {
@@ -509,6 +631,12 @@ func DeleteEngineMetricFromPrometheus(ctx *types.RoutingContext, pod *v1.Pod, na
 	case Gauge:
 		DeleteGaugeMetric(name, labelNames, labelValues...)
 	case Counter:
+		customCounterSnapshotsMu.RLock()
+		collector := customCounterSnapshots[name]
+		customCounterSnapshotsMu.RUnlock()
+		if collector != nil {
+			collector.Delete(orderedGaugeLabelValues(collector.labelNames, labelNames, labelValues)...)
+		}
 		customCountersMu.RLock()
 		counter := customCounters[name]
 		canonicalNames := customCounterLabelNames[name]

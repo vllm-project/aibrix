@@ -145,26 +145,10 @@ func (target *modelClaimMetricsTarget) clearMetrics() {
 
 func (target *modelClaimMetricsTarget) emitMetric(name string, value metrics.MetricValue, labels map[string]string) {
 	ctx := &types.RoutingContext{Model: target.binding.Model}
-	previousLabels, emitted := target.emitted[name]
-	sameSeries := emitted && maps.Equal(previousLabels, labels)
-	if emitted && !sameSeries {
+	if previousLabels, emitted := target.emitted[name]; emitted && !maps.Equal(previousLabels, labels) {
 		metrics.DeleteEngineMetricFromPrometheus(ctx, target.metricPod, name, previousLabels)
 	}
-	if metrics.Metrics[name].MetricType.Raw == metrics.Counter {
-		// Engine counters are snapshots. The exporter adds increments, so use
-		// the previous raw sample from this binding before the cache is updated.
-		increment := value.GetSimpleValue()
-		previous, sampled := target.records.Load(target.binding.Model + "/" + name)
-		if sameSeries && sampled && increment >= previous.Value.GetSimpleValue() {
-			increment -= previous.Value.GetSimpleValue()
-		} else {
-			// Start the series at the current value after a counter reset or
-			// when the binding first publishes this series.
-			metrics.DeleteEngineMetricFromPrometheus(ctx, target.metricPod, name, labels)
-		}
-		value = &metrics.SimpleMetricValue{Value: increment}
-	}
-	metrics.EmitMetricToPrometheus(ctx, target.metricPod, name, value, labels)
+	metrics.EmitEngineMetricToPrometheus(ctx, target.metricPod, name, value, labels)
 	target.emitted[name] = labels
 }
 

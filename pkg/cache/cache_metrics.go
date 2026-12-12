@@ -442,7 +442,7 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 				if shouldSkipMetric(pod.Pod, metricName) {
 					continue
 				}
-				metrics.EmitMetricToPrometheus(&types.RoutingContext{Model: ""}, pod.Pod, metricName, metricValue, metricValue.GetLabelValues())
+				metrics.EmitEngineMetricToPrometheus(&types.RoutingContext{Model: ""}, pod.Pod, metricName, metricValue, metricValue.GetLabelValues())
 			}
 
 			for metricName, metricValue := range result.ModelMetrics {
@@ -466,7 +466,7 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 				c.updateThroughputToksPerS(pod, model, metric, metricValue)
 				c.updateRecentMean(pod, model, metric, metricValue)
 				if !shouldSkipPrometheusExport(metric) {
-					metrics.EmitMetricToPrometheus(&types.RoutingContext{Model: model}, pod.Pod, metric, metricValue, metricValue.GetLabelValues())
+					metrics.EmitEngineMetricToPrometheus(&types.RoutingContext{Model: model}, pod.Pod, metric, metricValue, metricValue.GetLabelValues())
 				}
 
 				if metric == metrics.EngineSleepState && c.kvEventManager != nil {
@@ -765,8 +765,7 @@ func deletePodGaugeMetric(pod *v1.Pod, modelName, metricName string, extra map[s
 	if shouldSkipPrometheusExport(metricName) {
 		return
 	}
-	definition, ok := metrics.Metrics[metricName]
-	if !ok || definition.MetricType.Raw == metrics.Counter {
+	if _, ok := metrics.Metrics[metricName]; !ok {
 		return
 	}
 	metrics.DeleteEngineMetricFromPrometheus(&types.RoutingContext{Model: modelName}, pod, metricName, extra)
