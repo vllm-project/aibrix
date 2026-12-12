@@ -1,11 +1,9 @@
-# Shorter ModelClaim controller timers for the e2e tests. The flags default to
-# 10s, 5s and 10s, so other installs keep the production values.
+# A shorter ModelClaim requeue duration and deletion drain grace for the e2e
+# tests. The flags default to 10s and 5s, so other installs keep the production
+# values.
 - op: add
   path: /spec/template/spec/containers/0/args/-
   value: --model-claim-requeue-duration=2s
 - op: add
   path: /spec/template/spec/containers/0/args/-
   value: --model-claim-deletion-drain-grace=1s
-- op: add
-  path: /spec/template/spec/containers/0/args/-
-  value: --model-claim-deletion-stop-timeout=100ms
