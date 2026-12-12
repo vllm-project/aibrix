@@ -484,3 +484,19 @@ func TestHandlerRecordsRemoteLocalityAsStorage(t *testing.T) {
 	require.Len(t, syncIndexer.removedEvents, 1)
 	assert.Equal(t, "STORAGE", syncIndexer.removedEvents[0].Medium)
 }
+
+// The index keeps blocks the engine keyed by an image, cache_salt or prompt
+// embeds apart, so the handler hands it each block's extra keys.
+func TestHandlerForwardsExtraKeys(t *testing.T) {
+	handler, syncIndexer := newTierTestHandler()
+	extraKeys := [][]interface{}{nil, {"tenant-a"}}
+
+	require.NoError(t, handler.HandleEvent(&kvcache.BlockStoredEvent{
+		BlockHashes: []int64{1, 2},
+		TokenIDs:    [][]byte{int32SliceToBytes([]int32{1}), int32SliceToBytes([]int32{2})},
+		ExtraKeys:   extraKeys,
+	}))
+
+	require.Len(t, syncIndexer.storedEvents, 1)
+	assert.Equal(t, extraKeys, syncIndexer.storedEvents[0].ExtraKeys)
+}

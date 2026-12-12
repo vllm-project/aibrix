@@ -100,6 +100,9 @@ type BlockStoredEvent struct {
 	// CacheSalt is the cache namespace the engine stored the blocks under (""
 	// = none); the blocks are indexed under it.
 	CacheSalt string
+	// ExtraKeys holds, per block, the inputs the engine hashed besides the
+	// tokens (nil = none); the index keeps keyed blocks apart.
+	ExtraKeys [][]interface{}
 	// GroupIdx is the KV-cache group for hybrid-attention models (-1 when
 	// unspecified). The index tracks each group separately.
 	GroupIdx int64

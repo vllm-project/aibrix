@@ -131,6 +131,7 @@ func (h *eventHandler) handleBlockStored(ctx context.Context, event *kvcache.Blo
 		Medium:          medium,
 		LoraName:        loraName,
 		CacheSalt:       cacheSalt,
+		ExtraKeys:       event.ExtraKeys,
 		GroupIdx:        groupIdx,
 	}
 
