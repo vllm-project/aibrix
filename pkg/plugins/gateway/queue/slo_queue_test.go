@@ -102,7 +102,10 @@ var _ = Describe("SLOQueue", func() {
 		q := &SLOQueue{}
 		sub := NewSimpleQueue[*types.QueueEntry](4)
 		req := newTestRequest("req-1", predictor)
-		Expect(sub.Enqueue(types.NewQueueEntry(req, time.Now()), time.Now())).To(Succeed())
+		func() {
+			_, err := sub.Enqueue(types.NewQueueEntry(req, time.Now()), time.Now())
+			Expect(err).To(Succeed())
+		}()
 		rank, err := q.queueRank(time.Now(), req, sub, zeroTputProfile)
 		Expect(err).To(MatchError(cache.ErrorSLOFailureRequest))
 		Expect(rank).To(BeZero())
@@ -113,10 +116,16 @@ var _ = Describe("SLOQueue", func() {
 		sub := NewSimpleQueue[*types.QueueEntry](4)
 
 		req := newTestRequest("req-1", predictor)
-		Expect(sub.Enqueue(types.NewQueueEntry(req, time.Now()), time.Now())).To(Succeed())
+		func() {
+			_, err := sub.Enqueue(types.NewQueueEntry(req, time.Now()), time.Now())
+			Expect(err).To(Succeed())
+		}()
 
 		req1 := newTestRequest("req-2", predictor)
-		Expect(sub.Enqueue(types.NewQueueEntry(req1, time.Now()), time.Now())).To(Succeed())
+		func() {
+			_, err := sub.Enqueue(types.NewQueueEntry(req1, time.Now()), time.Now())
+			Expect(err).To(Succeed())
+		}()
 		rank1, err := q.queueRank(req.RequestTime, req, sub, nonZeroTputProfile)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(rank1).To(BeNumerically("~", -3.9, 0.01))

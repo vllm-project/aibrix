@@ -58,6 +58,9 @@ type queueRouter struct {
 	// it a sample taken before a drain can be published after the drain's own, leaving
 	// the gauge stuck at the stale depth.
 	pendingMu sync.Mutex
+	// drain tracks successful departures over a sliding window so an arriving
+	// request's queue wait can be estimated as (queued + 1) / drain rate.
+	drain drainRateTracker
 }
 
 func NewQueueRouter(backend types.Router, queue types.RouterQueue[*types.QueueEntry]) (types.QueueRouter, error) {
@@ -99,10 +102,12 @@ func (r *queueRouter) Route(ctx *types.RoutingContext, pods types.PodList) (stri
 	// the entry is still queued. The departure metrics therefore read the entry, not
 	// the context.
 	entry := types.NewQueueEntry(ctx, now)
-	if err := r.queue.Enqueue(entry, now); err != nil {
+	ahead, err := r.queue.Enqueue(entry, now)
+	if err != nil {
 		return "", err
 	}
 	r.updateQueuePendingMetric(entry)
+	r.emitEstimatedWaitMetric(entry, now, ahead)
 
 	r.tryRoute(pods) // Simply trigger a possible dequeue
 
@@ -218,6 +223,12 @@ func (r *queueRouter) routeNext(pods types.PodList) (advance bool) {
 		// have been unblocked, and its context recycled, by the time the router
 		// above set the target pod.
 		emitQueueOutcomeMetrics(entry, routeErr)
+		if routeErr == nil {
+			// Only a request routed to a pod reflects served capacity; a request
+			// leaving with a routing error never occupied a backend, so counting it
+			// would overstate the drain rate.
+			r.drain.record(time.Now())
+		}
 	}
 	r.updateQueuePendingMetric(entry)
 	return true
@@ -386,4 +397,102 @@ func (r *queueRouter) updateQueuePendingMetric(entry *types.QueueEntry) {
 	r.pendingMu.Lock()
 	defer r.pendingMu.Unlock()
 	emitQueuePendingMetric(entry, r.queue.Len())
+}
+
+// estimatedWaitWindow is the sliding window the queue drain rate is measured over.
+// The estimate only matters once requests queue, which is when departures reflect
+// serving capacity.
+const estimatedWaitWindow = 10 * time.Second
+
+// queueEstimatedWaitUnknownBucket is the bucket for requests that arrive while the
+// queue is non-empty but no departure was seen in the window: with no observed drain
+// rate there is no honest estimate, so they are counted apart instead of being
+// assigned a fabricated wait.
+const queueEstimatedWaitUnknownBucket = "unknown"
+
+// drainRateTracker counts queue departures over a sliding window. The serve goroutine
+// records and the request path reads, so all access is serialized.
+type drainRateTracker struct {
+	mu         sync.Mutex
+	departures []time.Time
+}
+
+// record notes one departure at now. Departures arrive in time order, so the slice
+// stays sorted and prune can cut from the front.
+func (t *drainRateTracker) record(now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.departures = append(t.departures, now)
+	t.prune(now)
+}
+
+// rate returns departures per second measured over the observed span between the
+// first and last departure in the window, and whether that measurement exists at
+// all. Dividing by the fixed window instead would treat sparse, unqueued
+// dispatches as serving capacity and overestimate waits at burst onset; n
+// departures over their span contain n-1 intervals, so (n-1)/span is the observed
+// rate. With fewer than two departures, or no positive span between them, no
+// interval has been observed and the caller reports the estimate as unknown
+// rather than fabricating one.
+func (t *drainRateTracker) rate(now time.Time) (float64, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.prune(now)
+	if len(t.departures) < 2 {
+		return 0, false
+	}
+	span := t.departures[len(t.departures)-1].Sub(t.departures[0])
+	if span <= 0 {
+		return 0, false
+	}
+	return float64(len(t.departures)-1) / span.Seconds(), true
+}
+
+func (t *drainRateTracker) prune(now time.Time) {
+	cutoff := now.Add(-estimatedWaitWindow)
+	n := 0
+	for n < len(t.departures) && t.departures[n].Before(cutoff) {
+		n++
+	}
+	if n == len(t.departures) {
+		// Everything expired: drop the reference so an idle tracker does not pin
+		// the backing array a burst grew (t.departures[n:] would keep it live).
+		t.departures = nil
+		return
+	}
+	if n > 0 {
+		// Compact instead of reslicing, for the same reason: a resliced prefix
+		// keeps the peak array pinned, while a copied-down slice lets a later
+		// append reallocate past it.
+		copy(t.departures, t.departures[n:])
+		clear(t.departures[len(t.departures)-n:])
+		t.departures = t.departures[:len(t.departures)-n]
+	}
+}
+
+// emitEstimatedWaitMetric counts an arriving request by the wait the deadline-aware
+// admission rule proposed in issue #3189 would estimate for it: (queued + 1) / drain
+// rate. Nothing is rejected on the estimate; comparing this series against
+// gateway_queue_wait_time_bucket_total shows whether the estimator is biased before
+// any admission behavior is built on it.
+//
+// An arrival at an empty queue counts as no wait: it dispatches immediately, whatever
+// the drain rate says. The emission is one counter increment under a short lock, the
+// same cost profile as the other queue metrics.
+// ahead is the entry's position captured atomically by Enqueue: a Len() sampled
+// after the fact would race with concurrent arrivals and drains and could pile
+// simultaneous arrivals into one bucket.
+func (r *queueRouter) emitEstimatedWaitMetric(entry *types.QueueEntry, now time.Time, ahead int) {
+	bucket := queueWaitBucketLabel(0)
+	if ahead > 0 {
+		rate, ok := r.drain.rate(now)
+		if !ok {
+			bucket = queueEstimatedWaitUnknownBucket
+		} else {
+			bucket = queueWaitBucketLabel(time.Duration(float64(ahead+1) / rate * float64(time.Second)))
+		}
+	}
+	metrics.EmitMetricToPrometheus(entryMetricLabels(entry), nil, metrics.GatewayQueueEstimatedWaitBucketTotal,
+		&metrics.SimpleMetricValue{Value: 1.0},
+		map[string]string{"bucket": bucket})
 }
