@@ -1376,9 +1376,9 @@ func TestProcessStreamingResponse_MessagesUsageFields(t *testing.T) {
 			body := messagesStreamBody(tt.delta)
 			// Exercise every possible transport split, including inside usage keys.
 			for split := 0; split <= len(body); split++ {
-				firstUsage, firstFinal, response := processStreamingResponse(requestID, []byte(body[:split]), false)
+				firstUsage, firstFinal, response := processStreamingResponse(requestID, requestID, []byte(body[:split]), false)
 				require.Nil(t, response)
-				got, final, response := processStreamingResponse(requestID, []byte(body[split:]), true)
+				got, final, response := processStreamingResponse(requestID, requestID, []byte(body[split:]), true)
 				require.Nil(t, response)
 				require.True(t, final)
 				if firstFinal {
@@ -1396,11 +1396,11 @@ func TestProcessStreamingResponse_OpenAIUsageStillReplaces(t *testing.T) {
 	requestID := "openai-usage-replaces"
 	t.Cleanup(func() { streamUsage.Delete(requestID); streamBuffers.Delete(requestID) })
 	running := `data: {"choices":[{"delta":{"content":"hi"}}],"usage":{"input_tokens":25,"output_tokens":5}}` + "\n\n"
-	_, final, response := processStreamingResponse(requestID, []byte(running), false)
+	_, final, response := processStreamingResponse(requestID, requestID, []byte(running), false)
 	require.Nil(t, response)
 	require.False(t, final)
 	terminal := `data: {"choices":[],"usage":{"output_tokens":15}}` + "\n\n"
-	usage, final, response := processStreamingResponse(requestID, []byte(terminal), true)
+	usage, final, response := processStreamingResponse(requestID, requestID, []byte(terminal), true)
 	require.Nil(t, response)
 	require.True(t, final)
 	assert.Equal(t, TokenUsage{PromptTokens: 0, CompletionTokens: 15, TotalTokens: 15}, usage)
@@ -1564,8 +1564,7 @@ func TestHandleResponseBody_AudioSpeechBatchPassesThrough(t *testing.T) {
 		assert.Equal(t, TokenUsage{}, usage, "a speech batch carries no token usage")
 	}
 
-	_, buffered := requestBuffers.Load(requestID)
-	assert.False(t, buffered, "the response must not be held in the language-response buffer")
+	assert.False(t, HasRequestBuffers(requestID), "the response must not be held in the language-response buffer")
 }
 
 // TestHandleResponseBody_ChatCompletionsBatchIsMetered: the engine answers a batch with one
@@ -2523,8 +2522,7 @@ func TestHandleResponseBody_ContinuousUsageStatsFinalizesAtStreamEnd(t *testing.
 				assert.Equal(t, final, usage)
 			}
 			mockRL.AssertExpectations(t)
-			_, pending := streamUsage.Load(requestID)
-			assert.False(t, pending, "the running usage is dropped once the request is finalized")
+			assert.False(t, HasRequestBuffers(requestID), "the running usage is dropped once the request is finalized")
 		})
 	}
 }
@@ -2906,8 +2904,7 @@ func TestHandleResponseBody_ReusesPassThroughPerStream(t *testing.T) {
 		require.NoError(t, err)
 		assert.Same(t, or1, orFinal, "final oversize pass-through chunk must reuse the stream pass-through response")
 		assert.True(t, oversizeSt.completed)
-		_, stillBuffered := requestBuffers.Load(oversizeSt.requestID)
-		assert.False(t, stillBuffered, "final oversize pass-through chunk must clean up requestBuffers")
+		assert.False(t, HasRequestBuffers(oversizeSt.requestID), "final oversize pass-through chunk must clean up requestBuffers")
 	}()
 
 	// Single-chunk non-streaming responses that emit usage headers must leave

@@ -359,8 +359,7 @@ func TestProcess_CleansRequestBufferOnExitBeforeResponseEnd(t *testing.T) {
 	err := s.Process(srv)
 
 	assert.Equal(t, io.EOF, err)
-	_, ok := requestBuffers.Load(requestID)
-	assert.False(t, ok, "expected request buffer to be removed when Process exits before response end")
+	assert.False(t, HasRequestBuffers(requestID), "expected request buffer to be removed when Process exits before response end")
 
 	srv.AssertExpectations(t)
 	mc.AssertExpectations(t)
@@ -426,11 +425,17 @@ func TestProcess_CleansStreamUsageWhenStreamIsCutOff(t *testing.T) {
 	}).Times(3)
 	// The client goes away before the stream ends.
 	srv.On("Recv").Return((*extProcPb.ProcessingRequest)(nil), io.EOF).Run(func(args mock.Arguments) {
-		_, kept := streamUsage.Load(requestID)
-		assert.True(t, kept, "the running usage should be held until the stream ends")
-		_, requestBuffered := requestBuffers.Load(requestID)
-		_, streamBuffered := streamBuffers.Load(requestID)
-		assert.True(t, !requestBuffered && !streamBuffered && HasRequestBuffers(requestID),
+		// State is keyed per request, with the request ID as the key's prefix.
+		held := func(state *sync.Map) bool {
+			found := false
+			state.Range(func(key, _ any) bool {
+				found = strings.HasPrefix(key.(string), requestID+"-")
+				return !found
+			})
+			return found
+		}
+		assert.True(t, held(&streamUsage), "the running usage should be held until the stream ends")
+		assert.True(t, !held(&requestBuffers) && !held(&streamBuffers) && HasRequestBuffers(requestID),
 			"HasRequestBuffers should report the running usage on its own")
 	}).Once()
 	srv.On("Send", mock.Anything).Return(nil)
