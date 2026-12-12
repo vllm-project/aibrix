@@ -34,7 +34,6 @@ os.environ.setdefault("SECRET_KEY", "test-secret-key-for-testing")
 try:
     from aibrix.metadata.api.v1.models import K8sModelDiscovery
     from aibrix.metadata.app import build_app, build_app_args
-    from tests.metadata.conftest import create_test_app
 
     DEPENDENCIES_AVAILABLE = True
 except ModuleNotFoundError as e:
@@ -305,7 +304,12 @@ class TestModelsAPI:
         self, mock_get_all_models
     ):
         """Disabled K8s support should short-circuit model discovery."""
-        app = create_test_app(disable_batch_api=True, disable_file_api=True)
+        args = build_app_args(
+            disable_batch_api=True,
+            disable_file_api=True,
+            enable_k8s_support=False,
+        )
+        app = build_app(args)
         client = TestClient(app)
 
         response = client.get("/v1/models/")
@@ -369,11 +373,15 @@ class TestModelsAPI:
     async def test_list_models_runs_off_event_loop_with_request_timeout(self):
         """list_models must not block the asyncio event loop on sync k8s calls."""
         import threading
+        from types import SimpleNamespace
 
         from aibrix.metadata.api.v1 import models as models_module
 
         loop_thread_id = threading.get_ident()
         observed_thread_ids: list[int] = []
+        request = SimpleNamespace(
+            app=SimpleNamespace(state=SimpleNamespace(enable_k8s_support=True))
+        )
 
         def fake_get_all_models() -> list[str]:
             observed_thread_ids.append(threading.get_ident())
@@ -384,7 +392,7 @@ class TestModelsAPI:
             "get_all_models",
             side_effect=fake_get_all_models,
         ):
-            resp = await models_module.list_models(request=None)  # type: ignore[arg-type]
+            resp = await models_module.list_models(request=request)  # type: ignore[arg-type]
 
         assert [m.id for m in resp.data] == ["qwen2.5-0.5b"]
         assert observed_thread_ids and observed_thread_ids[0] != loop_thread_id
