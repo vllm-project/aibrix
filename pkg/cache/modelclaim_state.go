@@ -17,6 +17,7 @@ limitations under the License.
 package cache
 
 import (
+	"maps"
 	"sort"
 	"sync"
 
@@ -35,11 +36,13 @@ type modelClaimBinding struct {
 }
 
 // modelClaimRecord is what the gateway knows of one ModelClaim object: the
-// name it serves, its phase, and why it does not serve yet.
+// name it serves, its phase, why it does not serve yet, its engine, and args.
 type modelClaimRecord struct {
-	model  string
-	phase  string
-	reason string
+	model      string
+	phase      string
+	reason     string
+	engine     string
+	engineArgs map[string]string
 }
 
 // modelClaimState tracks all ModelClaim advertisements, including port-0
@@ -130,6 +133,16 @@ func (s *modelClaimState) clearClaim(key string) {
 	delete(s.claims, key)
 }
 
+func (s *modelClaimState) claimEngineConfig(claimKey string) (engine string, args map[string]string, found bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	record, ok := s.claims[claimKey]
+	if !ok {
+		return "", nil, false
+	}
+	return record.engine, record.engineArgs, true
+}
+
 // claim returns the record of the first claim, by namespace and name, that
 // serves a model. It walks every claim. It is asked only about a model that no
 // pod advertises.
@@ -172,10 +185,16 @@ func (c *Store) setModelClaim(claim *modelv1alpha1.ModelClaim) {
 		c.modelClaims.clearClaim(key)
 		return
 	}
+	var engineArgs map[string]string
+	if claim.Spec.EngineConfig != nil && len(claim.Spec.EngineConfig.Args) > 0 {
+		engineArgs = maps.Clone(claim.Spec.EngineConfig.Args)
+	}
 	c.modelClaims.setClaim(key, modelClaimRecord{
-		model:  modelClaimServedName(claim),
-		phase:  string(claim.Status.Phase),
-		reason: modelClaimReason(claim),
+		model:      modelClaimServedName(claim),
+		phase:      string(claim.Status.Phase),
+		reason:     modelClaimReason(claim),
+		engine:     claim.Spec.Engine,
+		engineArgs: engineArgs,
 	})
 }
 

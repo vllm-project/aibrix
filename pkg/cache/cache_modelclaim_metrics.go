@@ -39,13 +39,37 @@ type modelClaimMetricsTarget struct {
 	binding utils.ModelClaimBinding
 	records utils.SyncMap[string, MetricRecord]
 
-	mu          sync.Mutex // Serializes publication with retirement. Never held during a scrape.
-	retired     bool
-	scheduled   bool
-	failures    int
-	nextFetchAt time.Time
-	metricPod   *v1.Pod // Pod metadata with the engine type resolved for this binding.
-	emitted     map[string]map[string]string
+	mu             sync.Mutex // Serializes publication with retirement. Never held during a scrape.
+	retired        bool
+	scheduled      bool
+	failures       int
+	nextFetchAt    time.Time
+	metricPod      *v1.Pod // Pod metadata with the engine type resolved for this binding.
+	detectedEngine string  // Last engine type reported by a successful metrics scrape.
+	emitted        map[string]map[string]string
+}
+
+// resolvedEngineType returns the resolved engine type for this ModelClaim
+// binding, preferring the last scrape-detected engine and falling back to
+// explicit pod metadata when available.
+func (target *modelClaimMetricsTarget) resolvedEngineType() string {
+	if target == nil {
+		return ""
+	}
+	target.mu.Lock()
+	defer target.mu.Unlock()
+	if target.detectedEngine != "" {
+		return target.detectedEngine
+	}
+	if target.metricPod != nil {
+		if engine := target.metricPod.Labels[constants.ModelLabelEngine]; engine != "" {
+			return engine
+		}
+		if engine := target.metricPod.Annotations[constants.ModelLabelEngine]; engine != "" {
+			return engine
+		}
+	}
+	return ""
 }
 
 func (pod *Pod) modelMetricStore(model string) *utils.SyncMap[string, MetricRecord] {
@@ -233,7 +257,10 @@ func (c *Store) scrapeModelClaimMetrics(queuedPod *Pod, target *modelClaimMetric
 	}
 	target.failures = 0
 	target.nextFetchAt = time.Time{}
-	if result.EngineType != engineType {
+	if result.EngineType != "" {
+		target.detectedEngine = result.EngineType
+	}
+	if result.EngineType != "" && result.EngineType != engineType {
 		target.clearMetrics()
 		target.metricPod = target.pod.DeepCopy()
 		if target.metricPod.Labels == nil {

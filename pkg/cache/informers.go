@@ -142,6 +142,9 @@ func (c *Store) addPod(obj interface{}) {
 		for _, l := range listeners {
 			l.OnPodFlakyReAdd(pod)
 		}
+		if pod.Spec.NodeName != "" {
+			c.prefetchNodeGPUType(pod.Spec.NodeName)
+		}
 	}()
 
 	c.mu.Lock()
@@ -207,6 +210,9 @@ func (c *Store) updatePod(oldObj interface{}, newObj interface{}) {
 	defer func() {
 		for _, l := range listeners {
 			l.OnPodFlakyReAdd(newPod)
+		}
+		if newHasModelInfo && !newIsWorker && newPod.Spec.NodeName != "" {
+			c.prefetchNodeGPUType(newPod.Spec.NodeName)
 		}
 	}()
 
@@ -457,6 +463,8 @@ func (c *Store) addPodLocked(pod *v1.Pod, claimMetrics map[string]*modelClaimMet
 	}
 
 	c.bufferPod.claimMetrics = claimMetrics
+	c.bufferPod.servingConfig = PodServingConfig(pod, PodEngineType(pod, ""))
+	c.bufferPod.specGPUType = utils.PodGPUTypeFromSpec(pod)
 
 	// A pod key that was deleted moments ago (a transient health-check flap on a
 	// busy pod, or the delete+re-add updatePod does for every in-place K8s pod

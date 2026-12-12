@@ -173,6 +173,10 @@ type Store struct {
 	// podMetricsScheduling tracks queued or in-flight pod metrics jobs.
 	podMetricsScheduling utils.SyncMap[string, *podMetricsSchedulingState]
 
+	// nodeGPUTypes lazily resolves and caches standard GPU SKU labels from
+	// scheduled Kubernetes Nodes via least-privilege Nodes().Get(nodeName).
+	nodeGPUTypes *nodeGPUTypeResolver
+
 	// Sync prefix indexer - only created when KV sync is enabled
 	syncPrefixIndexer *syncindexer.SyncPrefixHashTable
 
@@ -511,6 +515,15 @@ func InitWithOptions(config *rest.Config, stopCh <-chan struct{}, opts InitOptio
 				klog.Fatalf("Model-list verification is unsupported by discovery provider %q", provider.Type())
 			}
 		}
+		if opts.IsGateway && config != nil {
+			if kubeClient, err := kubernetes.NewForConfig(config); err != nil {
+				klog.V(2).InfoS("Skipping node GPU SKU resolver: failed to create Kubernetes client", "err", err)
+			} else {
+				// Initialize before initDiscoveryProvider so initial informer pod
+				// callbacks see nodeGPUTypes without racing and prefetch GPU SKUs.
+				store.nodeGPUTypes = newNodeGPUTypeResolver(kubeClient, stopCh)
+			}
+		}
 		if err := initDiscoveryProvider(store, provider, stopCh); err != nil {
 			klog.Fatalf("Failed to initialize discovery provider: %v", err)
 		}
@@ -525,6 +538,9 @@ func InitWithOptions(config *rest.Config, stopCh <-chan struct{}, opts InitOptio
 			}
 			if err := initPodOutputRateCollector(store, prometheus.DefaultRegisterer, stopCh); err != nil {
 				klog.ErrorS(err, "Failed to register pod output rate collector")
+			}
+			if err := initReadyReplicasCollector(store, prometheus.DefaultRegisterer, stopCh); err != nil {
+				klog.ErrorS(err, "Failed to register ready replicas collector")
 			}
 		}
 		initMetricsCache(store, stopCh)
