@@ -55,6 +55,12 @@ _WRITE_TIMEOUT_SECONDS = 60.0
 _POOL_TIMEOUT_SECONDS = 30.0
 _MAX_KEEPALIVE_CONNECTIONS = 20
 
+# Default connection pool for a batch runtime channel. Sources that can carry
+# more in-flight requests than this pass max_connections=None instead: dispatch
+# concurrency already bounds them, and a fixed pool only turns the extra
+# concurrency into PoolTimeouts.
+_DEFAULT_MAX_CONNECTIONS = 100
+
 
 def _build_timeout(read_timeout: float) -> httpx.Timeout:
     return httpx.Timeout(
@@ -103,12 +109,16 @@ class HttpChannel:
         *,
         timeout: float = 30.0,
         client: Optional[HTTPClient] = None,
+        max_connections: Optional[int] = _DEFAULT_MAX_CONNECTIONS,
+        max_keepalive_connections: Optional[int] = None,
     ) -> None:
         self._base_url = base_url
         self._timeout = timeout
         self._timeout_config = _build_timeout(timeout)
         self._client = client
         self._owns_client = client is None
+        self._max_connections = max_connections
+        self._max_keepalive_connections = max_keepalive_connections
 
     @property
     def id(self) -> str:
@@ -177,7 +187,9 @@ class HttpChannel:
     def _ensure_client(self) -> HTTPClient:
         if self._client is None:
             self._client = create_batch_runtime_http_client(
-                f"http-channel-{self._base_url}"
+                f"http-channel-{self._base_url}",
+                max_connections=self._max_connections,
+                max_keepalive_connections=self._max_keepalive_connections,
             )
         return self._client
 
@@ -190,10 +202,16 @@ class HttpChannel:
 def create_batch_runtime_http_client(
     client_id: str,
     *,
-    max_connections: Optional[int] = 100,
-    max_keepalive_connections: int = _MAX_KEEPALIVE_CONNECTIONS,
+    max_connections: Optional[int] = _DEFAULT_MAX_CONNECTIONS,
+    max_keepalive_connections: Optional[int] = None,
     limit_per_host: int = 100,
 ) -> HTTPClient:
+    # An uncapped pool with a small keep-alive pool churns connections: past 20
+    # idle keep-alives every released connection is closed and reopened, which
+    # is the cost an uncapped source was trying to avoid. Keep the old 20 only
+    # while the connection pool itself is capped.
+    if max_keepalive_connections is None and max_connections is not None:
+        max_keepalive_connections = _MAX_KEEPALIVE_CONNECTIONS
     return HTTPClient(
         client_id=client_id,
         purpose="batch_runtime_http",
