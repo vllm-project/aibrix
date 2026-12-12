@@ -287,9 +287,14 @@ class JobEntityManager(ABC):
             job_id = job.job_id
             if job_id is None:
                 continue
+            old_job = self._monitored_job_snapshots.get(job_id)
+            if old_job is not None and (old_job is job or old_job == job):
+                current_jobs[job_id] = old_job
+                if job_id not in self.active_jobs and not old_job.status.finished:
+                    self._sync_active_job(old_job)
+                continue
             snapshot = job.model_copy(deep=True)
             current_jobs[job_id] = snapshot
-            old_job = self._monitored_job_snapshots.get(job_id)
             if old_job is None:
                 self._monitored_job_snapshots[job_id] = snapshot
                 if self._should_publish_committed(snapshot):
@@ -464,6 +469,8 @@ class JobEntityManager(ABC):
         self._running_job_metric_series = current_series
 
     def _jobs_equal(self, old_job: BatchJob, new_job: BatchJob) -> bool:
+        if old_job == new_job:
+            return True
         return old_job.model_dump(
             mode="json", by_alias=True, exclude_none=True
         ) == new_job.model_dump(mode="json", by_alias=True, exclude_none=True)

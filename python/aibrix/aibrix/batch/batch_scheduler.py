@@ -141,6 +141,10 @@ class BatchScheduler:
             )
             driver = await self._job_progress_manager.admit(job_id)
         except asyncio.CancelledError:
+            logger.warning(
+                "Scheduled batch job task cancelled",
+                job_id=job_id,
+            )  # type: ignore[call-arg]
             raise
         except Exception as e:
             logger.error(
@@ -205,6 +209,10 @@ class BatchScheduler:
         try:
             await job_driver.execute(job_id)
         except asyncio.CancelledError:
+            logger.warning(
+                "Scheduled batch job task cancelled",
+                job_id=job_id,
+            )  # type: ignore[call-arg]
             raise
         except Exception as e:
             # Since _job_progress_manager(SchedulableJobs) not support mark_job_failed anymore,

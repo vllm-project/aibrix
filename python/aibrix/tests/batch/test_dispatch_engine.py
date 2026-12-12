@@ -316,7 +316,7 @@ async def test_http_channel_default_connection_pool_allows_100_connections():
         assert limits.max_keepalive_connections == 20
         client.start()
         assert client.async_client is not None
-        assert client.async_client.is_closed is False
+        assert client.is_closed is False
     finally:
         await channel.aclose()
 
@@ -2028,7 +2028,7 @@ async def test_discovery_source_shares_one_http_client_across_channels(monkeypat
         assert len(shared_clients) == 1
         # Dispatch concurrency bounds in-flight requests; the pool is uncapped.
         assert shared_clients[0].max_connections is None
-        assert shared_clients[0].limit_per_host == 100
+        assert shared_clients[0].limit_per_host == 0
         assert {channel.client for channel in created} == {shared_clients[0]}
         first_channels = await source.channels()
 

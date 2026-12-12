@@ -346,3 +346,28 @@ class TestModelsAPI:
         resp_slash = client.get("/v1/models/")
         assert resp_slash.status_code == 200
         assert resp_no_slash.json() == resp_slash.json()
+
+    @pytest.mark.asyncio
+    async def test_list_models_runs_off_event_loop_with_request_timeout(self):
+        """list_models must not block the asyncio event loop on sync k8s calls."""
+        import threading
+
+        from aibrix.metadata.api.v1 import models as models_module
+
+        loop_thread_id = threading.get_ident()
+        observed_thread_ids: list[int] = []
+
+        def fake_get_all_models() -> list[str]:
+            observed_thread_ids.append(threading.get_ident())
+            return ["qwen2.5-0.5b"]
+
+        with patch.object(
+            models_module.k8s_discovery,
+            "get_all_models",
+            side_effect=fake_get_all_models,
+        ):
+            resp = await models_module.list_models(request=None)  # type: ignore[arg-type]
+
+        assert [m.id for m in resp.data] == ["qwen2.5-0.5b"]
+        assert observed_thread_ids and observed_thread_ids[0] != loop_thread_id
+        assert models_module.K8sModelDiscovery.REQUEST_TIMEOUT == (5, 10)

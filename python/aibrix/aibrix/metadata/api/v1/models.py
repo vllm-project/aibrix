@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
+import threading
 from typing import List, Set
 
 from fastapi import APIRouter, Request
@@ -51,27 +53,34 @@ class K8sModelDiscovery:
     MODEL_LABEL = "model.aibrix.ai/name"
     NODE_TYPE_LABEL = "ray.io/node-type"
     NODE_WORKER_VALUE = "worker"
+    # Bounded (connect, read) timeout so an unreachable apiserver never stalls
+    # a worker thread indefinitely on Linux's default multi-minute SYN retries.
+    REQUEST_TIMEOUT = (5, 10)
 
     def __init__(self):
         self.core_api = None
         self.custom_api = None
+        self._init_lock = threading.Lock()
 
     def init_k8s_clients(self):
         """Initialize Kubernetes clients lazily."""
-        if self.core_api is None:
-            from kubernetes import client, config
+        if self.core_api is not None:
+            return
+        with self._init_lock:
+            if self.core_api is None:
+                from kubernetes import client, config
 
-            try:
-                # Try in-cluster config first
-                config.load_incluster_config()
-                logger.info("Using in-cluster Kubernetes configuration")
-            except config.ConfigException:
-                # Fall back to kubeconfig
-                config.load_kube_config()
-                logger.info("Using kubeconfig for Kubernetes configuration")
+                try:
+                    # Try in-cluster config first
+                    config.load_incluster_config()
+                    logger.info("Using in-cluster Kubernetes configuration")
+                except config.ConfigException:
+                    # Fall back to kubeconfig
+                    config.load_kube_config()
+                    logger.info("Using kubeconfig for Kubernetes configuration")
 
-            self.core_api = client.CoreV1Api()
-            self.custom_api = client.CustomObjectsApi()
+                self.core_api = client.CoreV1Api()
+                self.custom_api = client.CustomObjectsApi()
 
     def get_base_models_from_pods(self) -> Set[str]:
         """Get base model names from pod labels.
@@ -88,7 +97,8 @@ class K8sModelDiscovery:
 
         # List pods with model.aibrix.ai/name label
         pods = self.core_api.list_pod_for_all_namespaces(
-            label_selector=self.MODEL_LABEL
+            label_selector=self.MODEL_LABEL,
+            _request_timeout=self.REQUEST_TIMEOUT,
         )
 
         models = set()
@@ -136,7 +146,10 @@ class K8sModelDiscovery:
         try:
             # List ModelAdapter CRDs across all namespaces
             model_adapters = self.custom_api.list_cluster_custom_object(
-                group="model.aibrix.ai", version="v1alpha1", plural="modeladapters"
+                group="model.aibrix.ai",
+                version="v1alpha1",
+                plural="modeladapters",
+                _request_timeout=self.REQUEST_TIMEOUT,
             )
 
             for adapter in model_adapters.get("items", []):
@@ -189,8 +202,9 @@ async def list_models(request: Request) -> ModelListResponse:
         ModelListResponse with list of models in OpenAI format
     """
     try:
-        # Get fresh model list from K8s
-        model_names = k8s_discovery.get_all_models()
+        # Offload synchronous Kubernetes client calls so an unreachable
+        # apiserver cannot stall the asyncio event loop.
+        model_names = await asyncio.to_thread(k8s_discovery.get_all_models)
 
         # Build response
         model_list = [

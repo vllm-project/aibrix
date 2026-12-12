@@ -1414,6 +1414,14 @@ class BaseJobDriver:
                     next_pass_start=next_pass_start,
                 )
             except asyncio.CancelledError:
+                if (
+                    not getattr(runtime, "_detach_on_cancel", False)
+                    and not runtime.cancelled()
+                ):
+                    logger.warning(
+                        "Batch job execution interrupted by unexpected CancelledError",
+                        job_id=job.job_id,
+                    )  # type: ignore[call-arg]
                 raise
             except Exception as ex:  # noqa: BLE001 - finalize must still run
                 normalized_error = self._make_failure_error(
