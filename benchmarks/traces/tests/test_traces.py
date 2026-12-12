@@ -1,0 +1,291 @@
+"""Tests for the trace analysis tools.
+
+No trace files are stored in the repository. Each test synthesises a trace with
+a known arrival pattern, then asserts the reported statistics against values
+derived from that pattern by hand, so a regression in the binning, the quantile
+definition or the ramp metric fails here rather than silently changing a number
+in a report.
+
+Run:
+    python -m unittest discover -s benchmarks/traces -t .
+    python -m pytest benchmarks/traces/tests
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+TOOLS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# Requests per 60 s bin. Chosen so that every quantity asserted below has one
+# unambiguous answer: a run of empty bins, a sharp rise, a sharper fall, and
+# non-zero counts in both the first and the last bin so the span is well defined.
+BIN_COUNTS = [3, 0, 0, 0, 5, 1, 7, 7, 0, 2, 4, 4]
+BIN_S = 60
+N_REQUESTS = sum(BIN_COUNTS)                       # 33
+N_BINS = len(BIN_COUNTS)                           # 12
+
+# Derived by hand from BIN_COUNTS, not from the implementation:
+MAX_PER_BIN = 7
+ZERO_BINS = 4
+LONGEST_QUIET_BINS = 3                             # bins 1, 2, 3
+MAX_RISE = 6                                       # bin 5 -> 6, 1 -> 7
+MAX_FALL = -7                                      # bin 7 -> 8, 7 -> 0
+# sum(c^2) / sum(c) = 169 / 33, the arrival rate the average request sees
+REQUEST_WEIGHTED_MEAN = 5.12
+
+# Token values, one per request in file order. Inputs are 33 distinct values so
+# the nearest-rank quantiles are pinned exactly; outputs repeat so the integer
+# histogram path is exercised with ties.
+INPUT_TOKENS = [100 * (i + 1) for i in range(N_REQUESTS)]       # 100 .. 3300
+OUTPUT_TOKENS = [(i % 4) + 1 for i in range(N_REQUESTS)]        # 1,2,3,4 ...
+
+# Nearest-rank: rank = ceil(q * n), value = sorted[rank - 1].
+INPUT_EXPECT = {"min": 100, "max": 3300, "mean": 1700.0,
+                "p1": 100, "p50": 1700, "p99": 3300}
+# sorted outputs are 1x9, 2x8, 3x8, 4x8; cumulative 9, 17, 25, 33
+OUTPUT_EXPECT = {"min": 1, "max": 4, "mean": 2.45,
+                 "p1": 1, "p50": 2, "p99": 4}
+
+
+def arrival_times() -> list[float]:
+    """Timestamps in seconds, spread inside each bin so none lands on an edge."""
+    out = []
+    for b, count in enumerate(BIN_COUNTS):
+        for j in range(count):
+            out.append(b * BIN_S + BIN_S * (j + 1) / (count + 1))
+    return out
+
+
+TIMES = arrival_times()
+DURATION = TIMES[-1] - TIMES[0]                    # 708 - 15 = 693 s
+
+
+def write_burstgpt(path: str) -> None:
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("Timestamp,Model,Request tokens,Response tokens,Total tokens,Log Type\n")
+        for i, t in enumerate(TIMES):
+            fh.write(f"{t:g},test-model,{INPUT_TOKENS[i]},{OUTPUT_TOKENS[i]},"
+                     f"{INPUT_TOKENS[i] + OUTPUT_TOKENS[i]},Conversation log\n")
+
+
+def write_mooncake(path: str) -> None:
+    """Same arrivals as the CSV, in Mooncake JSONL with millisecond timestamps."""
+    with open(path, "w", encoding="utf-8") as fh:
+        for i, t in enumerate(TIMES):
+            fh.write(json.dumps({"timestamp": round(t * 1000),
+                                 "input_length": INPUT_TOKENS[i],
+                                 "output_length": OUTPUT_TOKENS[i],
+                                 "hash_ids": [i]}) + "\n")
+
+
+def run(script: str, *args: str) -> subprocess.CompletedProcess:
+    cmd = [sys.executable, os.path.join(TOOLS, script), *args]
+    return subprocess.run(cmd, capture_output=True, text=True, check=True)
+
+
+class AnalyzeTraceTest(unittest.TestCase):
+    """analyze_trace.py: one trace in, one JSON of statistics out."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def analyse(self, filename: str, writer, *extra: str) -> dict:
+        trace = os.path.join(self.tmp.name, filename)
+        writer(trace)
+        out = os.path.join(self.tmp.name, "stats.json")
+        run("analyze_trace.py", trace, "--json", out, *extra)
+        with open(out, encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_burstgpt_format_is_detected(self) -> None:
+        res = self.analyse("trace.csv", write_burstgpt)
+        self.assertEqual(res["format"], "burstgpt")
+
+    def test_mooncake_format_is_detected(self) -> None:
+        res = self.analyse("trace.jsonl", write_mooncake)
+        self.assertEqual(res["format"], "mooncake_jsonl")
+
+    def test_output_carries_no_local_path(self) -> None:
+        """The JSON is meant to be shared; it must not leak the caller's paths."""
+        res = self.analyse("trace.csv", write_burstgpt)
+        self.assertEqual(res["file"], "trace.csv")
+        self.assertNotIn(self.tmp.name, json.dumps(res))
+
+    def test_span_and_request_count(self) -> None:
+        res = self.analyse("trace.csv", write_burstgpt)
+        self.assertEqual(res["requests"], N_REQUESTS)
+        self.assertAlmostEqual(res["duration_seconds"], DURATION, places=3)
+        self.assertAlmostEqual(res["mean_rps"], N_REQUESTS / DURATION, places=4)
+        self.assertEqual(res["out_of_order_rows"], 0)
+
+    def test_arrival_rate_per_bin(self) -> None:
+        res = self.analyse("trace.csv", write_burstgpt)
+        rate = res["requests_per_bin"]
+        self.assertEqual(rate["bins"], N_BINS)
+        self.assertEqual(rate["max"], MAX_PER_BIN)
+        self.assertEqual(rate["min"], 0)
+        self.assertEqual(rate["min_nonzero"], 1)
+        self.assertAlmostEqual(rate["mean"], round(N_REQUESTS / N_BINS, 2), places=2)
+        self.assertAlmostEqual(rate["request_weighted_mean"],
+                               REQUEST_WEIGHTED_MEAN, places=2)
+
+    def test_quiet_stretch_and_zero_bins(self) -> None:
+        res = self.analyse("trace.csv", write_burstgpt)
+        self.assertEqual(res["peak_to_trough"]["zero_bins"], ZERO_BINS)
+        self.assertEqual(res["longest_quiet_bins"], LONGEST_QUIET_BINS)
+        self.assertAlmostEqual(res["longest_quiet_minutes"],
+                               LONGEST_QUIET_BINS * BIN_S / 60, places=2)
+
+    def test_first_difference(self) -> None:
+        res = self.analyse("trace.csv", write_burstgpt)
+        diff = res["first_difference"]
+        self.assertEqual(diff["max_rise"], MAX_RISE)
+        self.assertEqual(diff["max_fall"], MAX_FALL)
+
+    def test_token_quantiles_are_nearest_rank(self) -> None:
+        res = self.analyse("trace.csv", write_burstgpt)
+        for field, expect in (("input_tokens", INPUT_EXPECT),
+                              ("output_tokens", OUTPUT_EXPECT)):
+            with self.subTest(field=field):
+                got = res[field]
+                self.assertEqual(got["count"], N_REQUESTS)
+                for name, want in expect.items():
+                    self.assertAlmostEqual(got[name], want, places=2,
+                                           msg=f"{field}.{name}")
+
+    def test_same_arrivals_give_same_statistics_in_either_format(self) -> None:
+        """A CSV in seconds and a JSONL in milliseconds describe one trace."""
+        csv = self.analyse("trace.csv", write_burstgpt)
+        jsonl = self.analyse("trace.jsonl", write_mooncake)
+        for field in ("requests", "duration_seconds", "mean_rps",
+                      "longest_quiet_bins", "requests_per_bin",
+                      "first_difference", "input_tokens", "output_tokens"):
+            with self.subTest(field=field):
+                self.assertEqual(csv[field], jsonl[field])
+
+    def test_bin_width_changes_the_measured_peak(self) -> None:
+        """The headline point of these tools: a peak ratio needs its window."""
+        coarse = self.analyse("trace.csv", write_burstgpt, "--bin", "120")
+        fine = self.analyse("trace.csv", write_burstgpt, "--bin", "10")
+        self.assertEqual(coarse["requests_per_bin"]["bins"], 6)
+        self.assertGreater(coarse["requests_per_bin"]["max"], MAX_PER_BIN)
+        self.assertLessEqual(fine["requests_per_bin"]["max"], MAX_PER_BIN)
+
+    def test_limit_stops_early(self) -> None:
+        res = self.analyse("trace.csv", write_burstgpt, "--limit", "10")
+        self.assertEqual(res["requests"], 10)
+
+
+class PlotTracesTest(unittest.TestCase):
+    """plot_traces.py: several traces in, figures and one JSON out."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cache = os.path.join(self.tmp.name, "cache")
+        self.out = os.path.join(self.tmp.name, "figures")
+        self.csv = os.path.join(self.tmp.name, "a.csv")
+        self.jsonl = os.path.join(self.tmp.name, "b.jsonl")
+        write_burstgpt(self.csv)
+        write_mooncake(self.jsonl)
+
+    def plot(self, *extra: str) -> dict:
+        run("plot_traces.py",
+            "--trace", f"CSV trace={self.csv}",
+            "--trace", f"JSONL trace={self.jsonl}",
+            "--out-dir", self.out, "--cache-dir", self.cache, *extra)
+        with open(os.path.join(self.out, "trace_stats.json"), encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_statistics_only(self) -> None:
+        res = self.plot("--no-plots")
+        self.assertEqual(sorted(res["traces"]), ["csv_trace", "jsonl_trace"])
+        for key in ("csv_trace", "jsonl_trace"):
+            with self.subTest(trace=key):
+                s = res["traces"][key]
+                self.assertEqual(s["requests"], N_REQUESTS)
+                self.assertAlmostEqual(s["duration_seconds"], DURATION, places=3)
+                # Relative timestamps: no absolute origin to fold a day onto.
+                self.assertFalse(s["absolute_time"])
+        self.assertFalse(os.path.exists(os.path.join(self.out, "fig01_arrival_aligned_1h.png")))
+
+    def test_agrees_with_analyze_trace(self) -> None:
+        """Both tools import the same readers, so the basics must not diverge."""
+        stats = os.path.join(self.tmp.name, "single.json")
+        run("analyze_trace.py", self.csv, "--json", stats)
+        with open(stats, encoding="utf-8") as fh:
+            single = json.load(fh)
+        both = self.plot("--no-plots")["traces"]["csv_trace"]
+        self.assertEqual(both["requests"], single["requests"])
+        self.assertAlmostEqual(both["duration_seconds"], single["duration_seconds"], places=3)
+        self.assertAlmostEqual(both["mean_rps"], single["mean_rps"], places=4)
+        self.assertEqual(both["first_difference"]["60"]["max_rise"],
+                         single["first_difference"]["max_rise"])
+
+    def test_figures_are_written(self) -> None:
+        self.plot()
+        pngs = sorted(f for f in os.listdir(self.out) if f.endswith(".png"))
+        self.assertIn("fig01_arrival_aligned_1h.png", pngs)
+        self.assertIn("fig03_peak_ratios_vs_window.png", pngs)
+        # One full-span panel per trace, named after its label.
+        self.assertIn("fig02a_csv_trace_full_span.png", pngs)
+        self.assertIn("fig02b_jsonl_trace_full_span.png", pngs)
+        for name in pngs:
+            with self.subTest(figure=name):
+                self.assertGreater(os.path.getsize(os.path.join(self.out, name)), 1000)
+
+    def test_output_carries_no_local_path(self) -> None:
+        res = self.plot("--no-plots")
+        self.assertNotIn(self.tmp.name, json.dumps(res))
+        self.assertEqual(res["traces"]["csv_trace"]["file"], "a.csv")
+
+    def test_cache_is_reused_then_invalidated(self) -> None:
+        self.plot("--no-plots")
+        cached = sorted(os.listdir(self.cache))
+        self.assertEqual(len(cached), 2, cached)
+        self.plot("--no-plots")
+        self.assertEqual(sorted(os.listdir(self.cache)), cached,
+                         "an unchanged trace must reuse its cache entry")
+        # A changed trace must not be served from the stale entry.
+        with open(self.csv, "a", encoding="utf-8") as fh:
+            fh.write("800,test-model,100,1,101,Conversation log\n")
+        os.utime(self.csv, (0, 0))   # mtime granularity can be coarse
+        res = self.plot("--no-plots")
+        self.assertEqual(len(os.listdir(self.cache)), 3,
+                         "a changed trace must get a new cache entry")
+        self.assertEqual(res["traces"]["csv_trace"]["requests"], N_REQUESTS + 1)
+
+    def test_a_trace_argument_is_required(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, os.path.join(TOOLS, "plot_traces.py")],
+            capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("--trace", proc.stderr)
+
+    def test_duplicate_labels_are_rejected(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, os.path.join(TOOLS, "plot_traces.py"),
+             "--trace", f"same={self.csv}", "--trace", f"SAME={self.jsonl}",
+             "--out-dir", self.out, "--cache-dir", self.cache, "--no-plots"],
+            capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+
+    def test_missing_file_is_reported(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, os.path.join(TOOLS, "plot_traces.py"),
+             "--trace", f"gone={os.path.join(self.tmp.name, 'nope.csv')}",
+             "--out-dir", self.out, "--cache-dir", self.cache, "--no-plots"],
+            capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("not found", proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
