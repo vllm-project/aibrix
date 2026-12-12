@@ -202,6 +202,10 @@ async def list_models(request: Request) -> ModelListResponse:
         ModelListResponse with list of models in OpenAI format
     """
     try:
+        if not getattr(request.app.state, "enable_k8s_support", False):
+            logger.info("Kubernetes support disabled; returning empty model list")
+            return ModelListResponse(data=[])
+
         # Offload synchronous Kubernetes client calls so an unreachable
         # apiserver cannot stall the asyncio event loop.
         model_names = await asyncio.to_thread(k8s_discovery.get_all_models)

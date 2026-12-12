@@ -271,7 +271,12 @@ class TestModelsAPI:
             mock_adapters
         )
 
-        app = create_test_app(disable_batch_api=True, disable_file_api=True)
+        args = build_app_args(
+            disable_batch_api=True,
+            disable_file_api=True,
+            enable_k8s_support=True,
+        )
+        app = build_app(args)
         client = TestClient(app)
 
         # Test endpoint (note: API_V1_STR = "/v1" so endpoint is /v1/models/)
@@ -294,6 +299,19 @@ class TestModelsAPI:
             assert "created" in model
             assert "owned_by" in model
             assert model["owned_by"] == "aibrix"
+
+    @patch("aibrix.metadata.api.v1.models.k8s_discovery.get_all_models")
+    def test_list_models_returns_empty_when_k8s_support_disabled(
+        self, mock_get_all_models
+    ):
+        """Disabled K8s support should short-circuit model discovery."""
+        app = create_test_app(disable_batch_api=True, disable_file_api=True)
+        client = TestClient(app)
+
+        response = client.get("/v1/models/")
+        assert response.status_code == 200
+        assert response.json() == {"object": "list", "data": []}
+        mock_get_all_models.assert_not_called()
 
     @patch("kubernetes.config.load_kube_config")
     @patch("kubernetes.config.load_incluster_config")
