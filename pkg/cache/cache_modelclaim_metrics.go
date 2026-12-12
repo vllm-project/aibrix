@@ -45,31 +45,19 @@ type modelClaimMetricsTarget struct {
 	failures       int
 	nextFetchAt    time.Time
 	metricPod      *v1.Pod // Pod metadata with the engine type resolved for this binding.
-	detectedEngine string  // Last engine type reported by a successful metrics scrape.
+	detectedEngine string  // Last engine unambiguously identified by a /metrics scrape (vllm: or sglang:).
 	emitted        map[string]map[string]string
 }
 
-// resolvedEngineType returns the resolved engine type for this ModelClaim
-// binding, preferring the last scrape-detected engine and falling back to
-// explicit pod metadata when available.
-func (target *modelClaimMetricsTarget) resolvedEngineType() string {
+// detectedEngineType returns the last engine type unambiguously identified by a
+// /metrics scrape for this ModelClaim binding, or "" if none has been observed.
+func (target *modelClaimMetricsTarget) detectedEngineType() string {
 	if target == nil {
 		return ""
 	}
 	target.mu.Lock()
 	defer target.mu.Unlock()
-	if target.detectedEngine != "" {
-		return target.detectedEngine
-	}
-	if target.metricPod != nil {
-		if engine := target.metricPod.Labels[constants.ModelLabelEngine]; engine != "" {
-			return engine
-		}
-		if engine := target.metricPod.Annotations[constants.ModelLabelEngine]; engine != "" {
-			return engine
-		}
-	}
-	return ""
+	return target.detectedEngine
 }
 
 func (pod *Pod) modelMetricStore(model string) *utils.SyncMap[string, MetricRecord] {
@@ -226,13 +214,28 @@ func (c *Store) scrapeModelClaimMetrics(queuedPod *Pod, target *modelClaimMetric
 	var result *metrics.EngineMetricsResult
 	var err error
 	target.mu.Lock()
-	engineType := metrics.GetEngineType(*target.metricPod)
+	metricPod := target.metricPod
+	metricPodEngine := metrics.GetEngineType(*metricPod)
+	detected := target.detectedEngine
 	target.mu.Unlock()
+	engineHint := detected
+	if engineHint == "" && target.binding.Claim != "" && target.pod != nil {
+		claimKey := target.pod.Namespace + "/" + target.binding.Claim
+		if claimEngine, _, watched := c.modelClaims.claimEngineConfig(claimKey); watched && claimEngine != "" {
+			engineHint = claimEngine
+		}
+	}
+	if engineHint == "" {
+		engineHint = explicitPodEngine(metricPod)
+	}
+	if engineHint == "" {
+		engineHint = metricPodEngine
+	}
 	if c.currentModelClaimMetricsPod(target) != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), podMetricsFetchTimeout)
 		defer cancel()
 		endpoint := net.JoinHostPort(queuedPod.Status.PodIP, strconv.Itoa(target.binding.Port))
-		result, err = c.engineMetricsFetcher.FetchModelTypedMetrics(ctx, endpoint, engineType, queuedPod.Name,
+		result, err = c.engineMetricsFetcher.FetchModelTypedMetrics(ctx, endpoint, engineHint, queuedPod.Name,
 			target.binding.Model, c.getAllAvailableMetrics())
 	}
 	fetchedAt := time.Now()
@@ -247,7 +250,7 @@ func (c *Store) scrapeModelClaimMetrics(queuedPod *Pod, target *modelClaimMetric
 	if err != nil {
 		target.failures++
 		target.nextFetchAt = fetchedAt.Add(podMetricsBackoffDelay(target.failures))
-		metrics.IncrementPodMetricsFetchFailure(engineType, metrics.PodMetricsFetchFailureReasonFetchError)
+		metrics.IncrementPodMetricsFetchFailure(engineHint, metrics.PodMetricsFetchFailureReasonFetchError)
 		klog.V(4).InfoS("Failed to fetch ModelClaim engine metrics", "pod", klog.KObj(pod.Pod),
 			"model", target.binding.Model, "port", target.binding.Port, "error", err)
 		return
@@ -257,10 +260,10 @@ func (c *Store) scrapeModelClaimMetrics(queuedPod *Pod, target *modelClaimMetric
 	}
 	target.failures = 0
 	target.nextFetchAt = time.Time{}
-	if result.EngineType != "" {
+	if result.EngineDetected && result.EngineType != "" {
 		target.detectedEngine = result.EngineType
 	}
-	if result.EngineType != "" && result.EngineType != engineType {
+	if result.EngineType != "" && result.EngineType != metricPodEngine {
 		target.clearMetrics()
 		target.metricPod = target.pod.DeepCopy()
 		if target.metricPod.Labels == nil {

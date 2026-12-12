@@ -17,6 +17,8 @@ limitations under the License.
 package cache
 
 import (
+	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -177,7 +179,7 @@ func TestReadyReplicasCollector_DerivedServingConfigNodeGPUTypeRolesQuarantineAn
 	registry := prometheus.NewPedanticRegistry()
 	registry.MustRegister(newReadyReplicasCollector(store))
 
-	expected := `# HELP aibrix_gateway_ready_replicas Number of ready, non-quarantined HTTP-serving backend replicas per model, serving config, GPU type, engine, and deployment mode as observed by this gateway.
+	expected := `# HELP aibrix_gateway_ready_replicas Pre-aggregated count of ready, non-quarantined HTTP-serving backend replicas per model, serving config, GPU type, engine, and deployment mode (no per-pod label; use model_replicas for per-pod joins).
 # TYPE aibrix_gateway_ready_replicas gauge
 aibrix_gateway_ready_replicas{deployment_mode="aggregated",engine="unknown",gpu_type="nvidia-tesla-t4",model="text-encoder",serving_config="default"} 1
 aibrix_gateway_ready_replicas{deployment_mode="aggregated",engine="unknown",gpu_type="unknown",model="down-model",serving_config="unattributed"} 0
@@ -190,8 +192,8 @@ aibrix_gateway_ready_replicas{deployment_mode="prefill",engine="sglang",gpu_type
 	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(expected)))
 }
 
-func TestReadyReplicasCollector_ModelClaimWatchedEngineArgsAndResolvedEngine(t *testing.T) {
-	store := NewForTest()
+func TestReadyReplicasCollector_ModelClaimRealScrapeAndEngineResolution(t *testing.T) {
+	store := newModelClaimMetricsTestStore()
 	stop := make(chan struct{})
 	defer close(stop)
 
@@ -203,105 +205,129 @@ func TestReadyReplicasCollector_ModelClaimWatchedEngineArgsAndResolvedEngine(t *
 	})
 	store.nodeGPUTypes = newNodeGPUTypeResolver(kubeClient, stop)
 
-	// Watched ModelClaim supplies engineConfig.args.
-	served := "claimed-llm"
+	// 1. Real vLLM /metrics scrape detects engine="vllm" on an unlabeled ModelClaim pod.
+	vllmPort := modelClaimMetricsTestPort(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, "# TYPE vllm:num_requests_running gauge\nvllm:num_requests_running{model_name=\"claimed-vllm\"} 1\n")
+	})
+	// 2. Empty /metrics on a watched SGLang ModelClaim preserves Spec.Engine="sglang" and serving_config="tp4".
+	emptyPort := modelClaimMetricsTestPort(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	// 3. Real SGLang /metrics on a watched SGLang ModelClaim detects engine="sglang" on first scrape.
+	sglangPort := modelClaimMetricsTestPort(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, "# TYPE sglang:num_running_reqs gauge\nsglang:num_running_reqs{model_name=\"claimed-sglang-live\"} 2\n")
+	})
+
+	vllmModel := "claimed-vllm"
 	store.setModelClaim(&modelv1alpha1.ModelClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: "claim-a", Namespace: "inference"},
+		ObjectMeta: metav1.ObjectMeta{Name: "claim-vllm", Namespace: "default"},
 		Spec: modelv1alpha1.ModelClaimSpec{
-			ModelName: &served,
+			ModelName: &vllmModel,
 			EngineConfig: &modelv1alpha1.ModelClaimEngineConfig{
-				Args: map[string]string{
-					"-tp":            "2",
-					"--quantization": "fp8",
-				},
+				Args: map[string]string{"-tp": "2", "--quantization": "fp8"},
 			},
 		},
 	})
-
-	claimPod := &v1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pool-pod-0",
-			Namespace: "inference",
-			Labels: map[string]string{
-				constants.ModelPoolLabelEnabled: constants.ModelPoolLabelEnabledValue,
-			},
-			Annotations: map[string]string{
-				constants.ModelClaimPodAnnotationPrefix + "claim-a": `{"model":"claimed-llm","port":9001,"state":"active"}`,
-			},
-		},
-		Spec: v1.PodSpec{
-			NodeName: "pool-node-0",
-		},
-		Status: v1.PodStatus{
-			Phase: v1.PodRunning,
-			PodIP: "10.0.9.1",
-			Conditions: []v1.PodCondition{
-				{Type: v1.PodReady, Status: v1.ConditionTrue},
-			},
-		},
-	}
-	store.addPod(claimPod)
-
-	metaPod, ok := store.metaPods.Load(utils.GeneratePodKey(claimPod.Namespace, claimPod.Name))
-	require.True(t, ok)
-	target := metaPod.claimMetrics["claimed-llm"]
-	require.NotNil(t, target)
-
-	// Before first scrape, unlabeled ModelClaim reports "unknown" engine.
-	require.Equal(t, TelemetryUnknownLabel, store.ResolvedPodEngine(claimPod, "claimed-llm"))
-
-	// Simulate scrape detecting vllm.
-	target.mu.Lock()
-	target.detectedEngine = "vllm"
-	target.mu.Unlock()
-
-	require.Equal(t, "vllm", store.ResolvedPodEngine(claimPod, "claimed-llm"))
-	require.Eventually(t, func() bool {
-		return store.nodeGPUTypes.Lookup("pool-node-0") == "nvidia-h100"
-	}, 2*time.Second, 10*time.Millisecond)
-
-	registry := prometheus.NewPedanticRegistry()
-	registry.MustRegister(newReadyReplicasCollector(store))
-	expected := `# HELP aibrix_gateway_ready_replicas Number of ready, non-quarantined HTTP-serving backend replicas per model, serving config, GPU type, engine, and deployment mode as observed by this gateway.
-# TYPE aibrix_gateway_ready_replicas gauge
-aibrix_gateway_ready_replicas{deployment_mode="aggregated",engine="vllm",gpu_type="nvidia-h100",model="claimed-llm",serving_config="tp2-fp8"} 1
-`
-	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(expected)))
-
-	// Watched SGLang ModelClaim uses Spec.Engine ("sglang") before first scrape
-	// so SGLang-specific "--tp" is parsed without waiting for scrape detection.
-	sglangModel := "claimed-sglang"
+	sglangEmptyModel := "claimed-sglang-empty"
 	store.setModelClaim(&modelv1alpha1.ModelClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: "claim-sglang", Namespace: "inference"},
+		ObjectMeta: metav1.ObjectMeta{Name: "claim-sglang-empty", Namespace: "default"},
 		Spec: modelv1alpha1.ModelClaimSpec{
-			ModelName: &sglangModel,
+			ModelName: &sglangEmptyModel,
 			Engine:    "sglang",
 			EngineConfig: &modelv1alpha1.ModelClaimEngineConfig{
 				Args: map[string]string{"--tp": "4"},
 			},
 		},
 	})
-	sglangPod := &v1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pool-pod-sglang",
-			Namespace: "inference",
-			Labels: map[string]string{
-				constants.ModelPoolLabelEnabled: constants.ModelPoolLabelEnabledValue,
-			},
-			Annotations: map[string]string{
-				constants.ModelClaimPodAnnotationPrefix + "claim-sglang": `{"model":"claimed-sglang","port":9002,"state":"active"}`,
-			},
-		},
-		Status: v1.PodStatus{
-			Phase: v1.PodRunning,
-			PodIP: "10.0.9.2",
-			Conditions: []v1.PodCondition{
-				{Type: v1.PodReady, Status: v1.ConditionTrue},
+	sglangLiveModel := "claimed-sglang-live"
+	store.setModelClaim(&modelv1alpha1.ModelClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "claim-sglang-live", Namespace: "default"},
+		Spec: modelv1alpha1.ModelClaimSpec{
+			ModelName: &sglangLiveModel,
+			Engine:    "sglang",
+			EngineConfig: &modelv1alpha1.ModelClaimEngineConfig{
+				Args: map[string]string{"--tp": "8"},
 			},
 		},
+	})
+
+	claimPod := newModelClaimMetricsTestPod("pool-pod-0")
+	claimPod.Spec.NodeName = "pool-node-0"
+	setMetricsTestBinding(claimPod, "claim-vllm", vllmModel, vllmPort, "active")
+	setMetricsTestBinding(claimPod, "claim-sglang-empty", sglangEmptyModel, emptyPort, "active")
+	setMetricsTestBinding(claimPod, "claim-sglang-live", sglangLiveModel, sglangPort, "active")
+	setMetricsTestBinding(claimPod, "claim-unwatched", "unwatched-empty", emptyPort, "active")
+	store.addPod(claimPod)
+
+	metaPod, ok := store.metaPods.Load(utils.GeneratePodKey(claimPod.Namespace, claimPod.Name))
+	require.True(t, ok)
+
+	// Before first scrape: watched SGLang claims already resolve engine="sglang" and "tp4"/"tp8";
+	// claims without Spec.Engine resolve "unknown".
+	require.Equal(t, TelemetryUnknownLabel, store.ResolvedPodEngine(claimPod, vllmModel))
+	require.Equal(t, "sglang", store.ResolvedPodEngine(claimPod, sglangEmptyModel))
+	require.Equal(t, "tp4", store.ResolvedPodServingConfig(claimPod, sglangEmptyModel, store.ResolvedPodEngine(claimPod, sglangEmptyModel)))
+	require.Equal(t, TelemetryUnknownLabel, store.ResolvedPodEngine(claimPod, "unwatched-empty"))
+
+	// Execute real HTTP scrapes through scrapeModelClaimMetrics.
+	for _, model := range []string{vllmModel, sglangEmptyModel, sglangLiveModel, "unwatched-empty"} {
+		target := metaPod.claimMetrics[model]
+		require.NotNil(t, target)
+		store.scrapeModelClaimMetrics(metaPod, target)
 	}
-	store.addPod(sglangPod)
-	require.Equal(t, "tp4", store.ResolvedPodServingConfig(sglangPod, "claimed-sglang", TelemetryUnknownLabel))
+
+	// After real scrapes:
+	// - vLLM /metrics detected engine="vllm"
+	// - empty /metrics on watched SGLang claim kept engine="sglang" and serving_config="tp4" (never corrupted to "vllm"/"default")
+	// - SGLang /metrics detected engine="sglang"
+	// - empty /metrics on unwatched claim stayed engine="unknown" (consistent with regular unlabeled pods)
+	require.Equal(t, "vllm", store.ResolvedPodEngine(claimPod, vllmModel))
+	require.Equal(t, "sglang", store.ResolvedPodEngine(claimPod, sglangEmptyModel))
+	require.Equal(t, "tp4", store.ResolvedPodServingConfig(claimPod, sglangEmptyModel, store.ResolvedPodEngine(claimPod, sglangEmptyModel)))
+	require.Equal(t, "sglang", store.ResolvedPodEngine(claimPod, sglangLiveModel))
+	require.Equal(t, TelemetryUnknownLabel, store.ResolvedPodEngine(claimPod, "unwatched-empty"))
+
+	require.Eventually(t, func() bool {
+		return store.nodeGPUTypes.Lookup("pool-node-0") == "nvidia-h100"
+	}, 2*time.Second, 10*time.Millisecond)
+
+	registry := prometheus.NewPedanticRegistry()
+	registry.MustRegister(newReadyReplicasCollector(store))
+	expected := `# HELP aibrix_gateway_ready_replicas Pre-aggregated count of ready, non-quarantined HTTP-serving backend replicas per model, serving config, GPU type, engine, and deployment mode (no per-pod label; use model_replicas for per-pod joins).
+# TYPE aibrix_gateway_ready_replicas gauge
+aibrix_gateway_ready_replicas{deployment_mode="aggregated",engine="sglang",gpu_type="nvidia-h100",model="claimed-sglang-empty",serving_config="tp4"} 1
+aibrix_gateway_ready_replicas{deployment_mode="aggregated",engine="sglang",gpu_type="nvidia-h100",model="claimed-sglang-live",serving_config="tp8"} 1
+aibrix_gateway_ready_replicas{deployment_mode="aggregated",engine="unknown",gpu_type="nvidia-h100",model="unwatched-empty",serving_config="unattributed"} 1
+aibrix_gateway_ready_replicas{deployment_mode="aggregated",engine="vllm",gpu_type="nvidia-h100",model="claimed-vllm",serving_config="tp2-fp8"} 1
+`
+	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(expected)))
+
+	// Mixed-engine warm pool pod carrying pod-level model.aibrix.ai/engine=vllm while
+	// serving an SGLang ModelClaim binding must resolve engine="sglang" and "tp4"
+	// rather than letting the pod-level label mask the per-binding claim engine.
+	mixedModel := "mixed-sglang"
+	store.setModelClaim(&modelv1alpha1.ModelClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "claim-mixed-sglang", Namespace: "default"},
+		Spec: modelv1alpha1.ModelClaimSpec{
+			ModelName: &mixedModel,
+			Engine:    "sglang",
+			EngineConfig: &modelv1alpha1.ModelClaimEngineConfig{
+				Args: map[string]string{"--tp": "4"},
+			},
+		},
+	})
+	mixedPod := newModelClaimMetricsTestPod("mixed-pool-pod")
+	mixedPod.Labels[constants.ModelLabelEngine] = "vllm"
+	setMetricsTestBinding(mixedPod, "claim-mixed-sglang", mixedModel, emptyPort, "active")
+	store.addPod(mixedPod)
+
+	mixedMeta, ok := store.metaPods.Load(utils.GeneratePodKey(mixedPod.Namespace, mixedPod.Name))
+	require.True(t, ok)
+	require.Equal(t, "sglang", store.ResolvedPodEngine(mixedPod, mixedModel))
+	require.Equal(t, "tp4", store.ResolvedPodServingConfig(mixedPod, mixedModel, store.ResolvedPodEngine(mixedPod, mixedModel)))
+	store.scrapeModelClaimMetrics(mixedMeta, mixedMeta.claimMetrics[mixedModel])
+	require.Equal(t, "sglang", store.ResolvedPodEngine(mixedPod, mixedModel))
+	require.Equal(t, "tp4", store.ResolvedPodServingConfig(mixedPod, mixedModel, store.ResolvedPodEngine(mixedPod, mixedModel)))
 }
 
 func TestNodeGPUTypeResolver_ForbiddenDisablesAndFallsBackToPodSpec(t *testing.T) {
@@ -406,9 +432,9 @@ func TestReadyReplicasCollector_InitUnregisterAndConcurrentBaseModelRace(t *test
 		Spec:       modelv1alpha1.ModelAdapterSpec{BaseModel: &baseName},
 		Status:     modelv1alpha1.ModelAdapterStatus{Instances: []string{"p-0"}},
 	})
-	// Exercise concurrent Collect(), ModelBaseModel(), and ModelAdapter BaseModel writes under -race.
+	// Exercise concurrent Collect() and ModelAdapter BaseModel writes under -race.
 	var wg sync.WaitGroup
-	wg.Add(3)
+	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 100; i++ {
@@ -426,12 +452,6 @@ func TestReadyReplicasCollector_InitUnregisterAndConcurrentBaseModelRace(t *test
 				Spec:       modelv1alpha1.ModelAdapterSpec{BaseModel: &baseName},
 			})
 			store.mu.Unlock()
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 100; i++ {
-			_, _ = store.ModelBaseModel("lora-race")
 		}
 	}()
 	wg.Wait()

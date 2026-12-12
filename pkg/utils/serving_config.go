@@ -115,16 +115,21 @@ var knownSidecarContainerNames = map[string]struct{}{
 	"telegraf":       {},
 }
 
-// standardGPUTypeLabelKeys lists standard Kubernetes / cloud / device-plugin
-// node and scheduling label keys carrying accelerator SKU identity in priority
-// order.
-var standardGPUTypeLabelKeys = []string{
+// explicitAcceleratorLabelKeys lists standard Kubernetes / cloud / device-plugin
+// label keys that unambiguously identify an accelerator SKU.
+var explicitAcceleratorLabelKeys = []string{
 	"nvidia.com/gpu.product",
 	"cloud.google.com/gke-accelerator",
 	"karpenter.k8s.aws/instance-gpu-name",
 	"amd.com/gpu.product-name",
 	"alibabacloud.com/gpu-model",
 	"accelerator/huawei-npu",
+}
+
+// instanceTypeLabelKeys are cloud instance-type labels used as a secondary GPU
+// fallback only when the node or pod explicitly advertises/requests an
+// accelerator resource (so CPU nodes like m5.large are never reported as GPU SKUs).
+var instanceTypeLabelKeys = []string{
 	"node.kubernetes.io/instance-type",
 	"beta.kubernetes.io/instance-type",
 }
@@ -538,14 +543,35 @@ func splitShellWords(s string) []string {
 	return words
 }
 
-// GPUTypeFromLabels extracts and normalizes the accelerator SKU from standard
-// Kubernetes / cloud / device-plugin labels (Node labels or Pod NodeSelector).
-// Returns "" when none of the standard keys are present.
+// GPUTypeFromLabels extracts and normalizes the accelerator SKU from explicit
+// standard Kubernetes / cloud / device-plugin accelerator labels. Returns ""
+// when none of the explicit accelerator keys are present.
 func GPUTypeFromLabels(labels map[string]string) string {
+	return firstNormalizedLabelValue(labels, explicitAcceleratorLabelKeys)
+}
+
+// GPUTypeFromNode extracts the accelerator SKU from a Kubernetes Node. It
+// prefers explicit accelerator labels and only falls back to instance-type
+// labels when the Node advertises an accelerator resource in Allocatable or
+// Capacity, preventing CPU nodes (e.g. m5.large) from being labeled as GPU SKUs.
+func GPUTypeFromNode(node *v1.Node) string {
+	if node == nil {
+		return ""
+	}
+	if gpu := firstNormalizedLabelValue(node.Labels, explicitAcceleratorLabelKeys); gpu != "" {
+		return gpu
+	}
+	if nodeHasAcceleratorResource(node) {
+		return firstNormalizedLabelValue(node.Labels, instanceTypeLabelKeys)
+	}
+	return ""
+}
+
+func firstNormalizedLabelValue(labels map[string]string, keys []string) string {
 	if len(labels) == 0 {
 		return ""
 	}
-	for _, key := range standardGPUTypeLabelKeys {
+	for _, key := range keys {
 		if raw := strings.TrimSpace(labels[key]); raw != "" {
 			if normalized := NormalizeGPUType(raw); normalized != "" {
 				return normalized
@@ -555,14 +581,89 @@ func GPUTypeFromLabels(labels map[string]string) string {
 	return ""
 }
 
+func nodeHasAcceleratorResource(node *v1.Node) bool {
+	if node == nil {
+		return false
+	}
+	return resourceListHasAccelerator(node.Status.Allocatable) ||
+		resourceListHasAccelerator(node.Status.Capacity)
+}
+
+func podRequestsAccelerator(pod *v1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	for i := range pod.Spec.Containers {
+		res := pod.Spec.Containers[i].Resources
+		if resourceListHasAccelerator(res.Limits) || resourceListHasAccelerator(res.Requests) {
+			return true
+		}
+	}
+	return false
+}
+
+// acceleratorResourceSubstrings matches standard Kubernetes extended resource
+// names advertising GPU/NPU/TPU/MIG accelerators.
+var acceleratorResourceSubstrings = []string{
+	"/gpu",
+	"/mig-",
+	"/tpu",
+	"/neuron",
+	"/gaudi",
+	"/ascend",
+	"/npu",
+	"/xpu",
+	"/mlu",
+	"/dcu",
+	"/vgpu",
+}
+
+func resourceListHasAccelerator(list v1.ResourceList) bool {
+	for name, qty := range list {
+		if qty.Sign() <= 0 {
+			continue
+		}
+		if isAcceleratorResourceName(string(name)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAcceleratorResourceName(name string) bool {
+	lower := strings.ToLower(name)
+	if strings.HasPrefix(lower, "gpu.") {
+		return true
+	}
+	for _, token := range acceleratorResourceSubstrings {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
+}
+
 // PodGPUTypeFromSpec derives the accelerator SKU from a pod's NodeSelector or
 // required NodeAffinity terms without requiring any custom AIBrix pod label.
-// Returns "" when the pod spec does not pin a single GPU type.
+// Explicit accelerator keys are checked across both NodeSelector and required
+// NodeAffinity before falling back to instance-type keys (and instance-type
+// keys are only consulted when the pod requests an accelerator resource).
+// Returns "" when no single GPU type is pinned.
 func PodGPUTypeFromSpec(pod *v1.Pod) string {
 	if pod == nil {
 		return ""
 	}
-	if gpu := GPUTypeFromLabels(pod.Spec.NodeSelector); gpu != "" {
+	if gpu := podGPUTypeForKeys(pod, explicitAcceleratorLabelKeys); gpu != "" {
+		return gpu
+	}
+	if podRequestsAccelerator(pod) {
+		return podGPUTypeForKeys(pod, instanceTypeLabelKeys)
+	}
+	return ""
+}
+
+func podGPUTypeForKeys(pod *v1.Pod, keys []string) string {
+	if gpu := firstNormalizedLabelValue(pod.Spec.NodeSelector, keys); gpu != "" {
 		return gpu
 	}
 	if pod.Spec.Affinity == nil ||
@@ -574,7 +675,7 @@ func PodGPUTypeFromSpec(pod *v1.Pod) string {
 	if len(terms) == 0 {
 		return ""
 	}
-	for _, key := range standardGPUTypeLabelKeys {
+	for _, key := range keys {
 		agreed := ""
 		allAgree := true
 		for _, term := range terms {

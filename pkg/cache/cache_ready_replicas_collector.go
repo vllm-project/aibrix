@@ -86,20 +86,28 @@ func PodGPUType(pod *v1.Pod) string {
 	return TelemetryUnknownLabel
 }
 
-// PodEngineType resolves the bounded engine label for a pod, preferring a
-// caller-supplied resolved engine (e.g. from ModelClaim scrape detection), then
-// pod label/annotation model.aibrix.ai/engine, falling back to "unknown".
-func PodEngineType(pod *v1.Pod, resolvedOverride string) string {
-	if resolvedOverride != "" {
-		return resolvedOverride
-	}
+func explicitPodEngine(pod *v1.Pod) string {
 	if pod == nil {
-		return TelemetryUnknownLabel
+		return ""
 	}
 	if engine := pod.Labels[constants.ModelLabelEngine]; engine != "" {
 		return engine
 	}
 	if engine := pod.Annotations[constants.ModelLabelEngine]; engine != "" {
+		return engine
+	}
+	return ""
+}
+
+// PodEngineType resolves the bounded engine label for a pod, preferring a
+// caller-supplied resolved engine (e.g. from ModelClaim Spec.Engine or a
+// confirmed /metrics exposition), then pod label/annotation
+// model.aibrix.ai/engine, falling back to "unknown".
+func PodEngineType(pod *v1.Pod, resolvedOverride string) string {
+	if resolvedOverride != "" {
+		return resolvedOverride
+	}
+	if engine := explicitPodEngine(pod); engine != "" {
 		return engine
 	}
 	return TelemetryUnknownLabel
@@ -114,18 +122,33 @@ func PodReplicaDeploymentMode(pod *v1.Pod) string {
 	return TelemetryDeploymentModeAggregated
 }
 
-// ResolvedPodEngine returns the resolved engine type for (pod, modelName),
-// including scrape-detected engines on ModelClaim pods.
+// ResolvedPodEngine returns the resolved engine type for (pod, modelName):
+//  1. For a ModelClaim binding: scrape-confirmed engine (only when /metrics
+//     unambiguously exposed vllm: or sglang: families), else the watched
+//     ModelClaim's Spec.Engine (taking precedence over any pod-level engine
+//     label on mixed-engine warm pool pods).
+//  2. Explicit pod label/annotation model.aibrix.ai/engine.
+//  3. "unknown" (never the backward-compatibility "vllm" scrape hint default).
 func (c *Store) ResolvedPodEngine(pod *v1.Pod, modelName string) string {
-	var override string
 	if pod != nil && modelName != "" {
 		if metaPod, ok := c.metaPods.Load(utils.GeneratePodKey(pod.Namespace, pod.Name)); ok && metaPod != nil {
 			if target := metaPod.claimMetrics[modelName]; target != nil {
-				override = target.resolvedEngineType()
+				if detected := target.detectedEngineType(); detected != "" {
+					return detected
+				}
+				if target.binding.Claim != "" {
+					claimKey := pod.Namespace + "/" + target.binding.Claim
+					if claimEngine, _, watched := c.modelClaims.claimEngineConfig(claimKey); watched && claimEngine != "" {
+						return claimEngine
+					}
+				}
 			}
 		}
 	}
-	return PodEngineType(pod, override)
+	if engine := explicitPodEngine(pod); engine != "" {
+		return engine
+	}
+	return TelemetryUnknownLabel
 }
 
 // ResolvedPodServingConfig returns the bounded serving_config label for
@@ -313,7 +336,8 @@ func (r *nodeGPUTypeResolver) fetch(nodeName string) {
 	if err != nil {
 		if apierrors.IsForbidden(err) {
 			if r.disabled.CompareAndSwap(false, true) {
-				klog.InfoS("Disabling Node GPU SKU lookup: service account lacks nodes get permission; falling back to Pod spec / unknown", "err", err)
+				klog.InfoS("Disabling Node GPU SKU lookup: service account lacks nodes get permission; "+
+					"falling back to Pod spec / unknown", "err", err)
 			}
 			return
 		}
@@ -328,7 +352,7 @@ func (r *nodeGPUTypeResolver) fetch(nodeName string) {
 		return
 	}
 
-	gpuType := utils.GPUTypeFromLabels(node.Labels)
+	gpuType := utils.GPUTypeFromNode(node)
 	r.mu.Lock()
 	r.entries[nodeName] = nodeGPUEntry{
 		gpuType:   gpuType,
@@ -358,7 +382,9 @@ func newReadyReplicasCollector(store *Store) *readyReplicasCollector {
 		store: store,
 		desc: prometheus.NewDesc(
 			"aibrix_gateway_ready_replicas",
-			"Number of ready, non-quarantined HTTP-serving backend replicas per model, serving config, GPU type, engine, and deployment mode as observed by this gateway.",
+			"Pre-aggregated count of ready, non-quarantined HTTP-serving backend replicas per model, "+
+				"serving config, GPU type, engine, and deployment mode "+
+				"(no per-pod label; use model_replicas for per-pod joins).",
 			[]string{"model", "serving_config", "gpu_type", "engine", "deployment_mode"},
 			nil,
 		),

@@ -21,6 +21,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -260,7 +261,7 @@ func TestServingConfigFromPod_MultiContainerShellAndNoArgs(t *testing.T) {
 	})
 }
 
-func TestGPUTypeFromLabelsAndPodSpec(t *testing.T) {
+func TestGPUTypeFromLabelsNodeAndPodSpec(t *testing.T) {
 	require.Equal(t, "nvidia-h100-80gb-hbm3", GPUTypeFromLabels(map[string]string{
 		"nvidia.com/gpu.product":           "NVIDIA-H100-80GB-HBM3",
 		"node.kubernetes.io/instance-type": "p5.48xlarge",
@@ -268,18 +269,114 @@ func TestGPUTypeFromLabelsAndPodSpec(t *testing.T) {
 	require.Equal(t, "nvidia-l4", GPUTypeFromLabels(map[string]string{
 		"cloud.google.com/gke-accelerator": "nvidia-l4",
 	}))
-	require.Equal(t, "g2-standard-8", GPUTypeFromLabels(map[string]string{
-		"node.kubernetes.io/instance-type": "g2-standard-8",
+	// Explicit-only GPUTypeFromLabels does not treat bare instance-type as a GPU SKU.
+	require.Equal(t, "", GPUTypeFromLabels(map[string]string{
+		"node.kubernetes.io/instance-type": "m5.large",
 	}))
 	require.Equal(t, "", GPUTypeFromLabels(map[string]string{"kubernetes.io/os": "linux"}))
 
-	// Pod NodeSelector fallback.
+	// CPU node with instance-type only -> "" (never mislabeled as a GPU SKU).
+	cpuNode := &v1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "cpu-node",
+			Labels: map[string]string{"node.kubernetes.io/instance-type": "m5.large"},
+		},
+		Status: v1.NodeStatus{
+			Allocatable: v1.ResourceList{
+				v1.ResourceCPU: resource.MustParse("4"),
+			},
+		},
+	}
+	require.Equal(t, "", GPUTypeFromNode(cpuNode))
+
+	// GPU node without NFD/GFD labels falls back to instance-type because it advertises nvidia.com/gpu.
+	gpuInstanceNode := &v1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "gpu-node",
+			Labels: map[string]string{"node.kubernetes.io/instance-type": "g2-standard-8"},
+		},
+		Status: v1.NodeStatus{
+			Allocatable: v1.ResourceList{
+				v1.ResourceName("nvidia.com/gpu"): resource.MustParse("1"),
+			},
+		},
+	}
+	require.Equal(t, "g2-standard-8", GPUTypeFromNode(gpuInstanceNode))
+
+	// NVIDIA MIG node without GFD labels also advertises an accelerator resource.
+	migNode := &v1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "mig-node",
+			Labels: map[string]string{"node.kubernetes.io/instance-type": "a3-highgpu-8g"},
+		},
+		Status: v1.NodeStatus{
+			Allocatable: v1.ResourceList{
+				v1.ResourceName("nvidia.com/mig-3g.40gb"): resource.MustParse("2"),
+			},
+		},
+	}
+	require.Equal(t, "a3-highgpu-8g", GPUTypeFromNode(migNode))
+
+	// Pod NodeSelector fallback: explicit GPU key works without resource request;
+	// instance-type selector only applies when the pod requests an accelerator.
 	podSel := &v1.Pod{
 		Spec: v1.PodSpec{
 			NodeSelector: map[string]string{"cloud.google.com/gke-accelerator": "nvidia-tesla-t4"},
 		},
 	}
 	require.Equal(t, "nvidia-tesla-t4", PodGPUTypeFromSpec(podSel))
+
+	cpuPodSel := &v1.Pod{
+		Spec: v1.PodSpec{
+			NodeSelector: map[string]string{"node.kubernetes.io/instance-type": "m5.large"},
+			Containers:   []v1.Container{{Name: "app"}},
+		},
+	}
+	require.Equal(t, "", PodGPUTypeFromSpec(cpuPodSel))
+
+	gpuPodSel := &v1.Pod{
+		Spec: v1.PodSpec{
+			NodeSelector: map[string]string{"node.kubernetes.io/instance-type": "p5.48xlarge"},
+			Containers: []v1.Container{{
+				Name: "vllm",
+				Resources: v1.ResourceRequirements{
+					Limits: v1.ResourceList{v1.ResourceName("nvidia.com/gpu"): resource.MustParse("8")},
+				},
+			}},
+		},
+	}
+	require.Equal(t, "p5.48xlarge", PodGPUTypeFromSpec(gpuPodSel))
+
+	// Explicit GPU key in required NodeAffinity beats instance-type in NodeSelector.
+	migPodBoth := &v1.Pod{
+		Spec: v1.PodSpec{
+			NodeSelector: map[string]string{"node.kubernetes.io/instance-type": "a3-highgpu-8g"},
+			Affinity: &v1.Affinity{
+				NodeAffinity: &v1.NodeAffinity{
+					RequiredDuringSchedulingIgnoredDuringExecution: &v1.NodeSelector{
+						NodeSelectorTerms: []v1.NodeSelectorTerm{
+							{
+								MatchExpressions: []v1.NodeSelectorRequirement{
+									{
+										Key:      "nvidia.com/gpu.product",
+										Operator: v1.NodeSelectorOpIn,
+										Values:   []string{"NVIDIA-H100-80GB-HBM3"},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			Containers: []v1.Container{{
+				Name: "vllm",
+				Resources: v1.ResourceRequirements{
+					Limits: v1.ResourceList{v1.ResourceName("nvidia.com/mig-1g.5gb"): resource.MustParse("1")},
+				},
+			}},
+		},
+	}
+	require.Equal(t, "nvidia-h100-80gb-hbm3", PodGPUTypeFromSpec(migPodBoth))
 
 	// Pod required NodeAffinity single-value In term.
 	podAff := &v1.Pod{
