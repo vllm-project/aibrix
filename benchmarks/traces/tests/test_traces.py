@@ -84,6 +84,32 @@ def write_mooncake(path: str) -> None:
                                  "hash_ids": [i]}) + "\n")
 
 
+# analyze_trace.Hist keeps a dense array for values below this and a list above
+# it, so a trace whose tokens all exceed it exercises only the overflow path.
+TOKEN_CAP = 1 << 18
+
+
+def write_over_cap(path: str) -> None:
+    """Three requests whose token counts all sit above the histogram cap."""
+    big = [TOKEN_CAP + 500, TOKEN_CAP + 100, TOKEN_CAP + 900]
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("Timestamp,Model,Request tokens,Response tokens,Total tokens,Log Type\n")
+        for i, v in enumerate(big):
+            fh.write(f"{i * 10},test-model,{v},{v},{2 * v},Conversation log\n")
+
+
+def write_empty_middle_hour(path: str) -> None:
+    """One request in hour 0 and one in hour 2, nothing in hour 1.
+
+    At a 3600 s window the only fully covered bin is that empty hour, which is
+    the case that made request_weighted_mean divide by a zero request count.
+    """
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("Timestamp,Model,Request tokens,Response tokens,Total tokens,Log Type\n")
+        for t in (3500, 7300):
+            fh.write(f"{t},test-model,100,10,110,Conversation log\n")
+
+
 def run(script: str, *args: str) -> subprocess.CompletedProcess:
     cmd = [sys.executable, os.path.join(TOOLS, script), *args]
     return subprocess.run(cmd, capture_output=True, text=True, check=True)
@@ -178,6 +204,55 @@ class AnalyzeTraceTest(unittest.TestCase):
         self.assertGreater(coarse["requests_per_bin"]["max"], MAX_PER_BIN)
         self.assertLessEqual(fine["requests_per_bin"]["max"], MAX_PER_BIN)
 
+    def test_unparsable_rows_are_skipped_and_counted(self) -> None:
+        """A bad line must not abort the run, nor vanish from the accounting.
+
+        Silently dropping rows would leave every statistic computed over an
+        unknown subset, so the count is part of the output.
+        """
+        trace = os.path.join(self.tmp.name, "trace.jsonl")
+        write_mooncake(trace)
+        with open(trace, "a", encoding="utf-8") as fh:
+            fh.write('{"timestamp": 999000, "input_length": 5\n')       # truncated
+            fh.write('{"input_length": 7, "output_length": 1}\n')       # no timestamp
+            fh.write('{"timestamp": "not-a-number"}\n')                 # unusable
+            fh.write("\n")                                              # blank, not a row
+        out = os.path.join(self.tmp.name, "stats.json")
+        run("analyze_trace.py", trace, "--json", out)
+        with open(out, encoding="utf-8") as fh:
+            res = json.load(fh)
+        self.assertEqual(res["requests"], N_REQUESTS)
+        self.assertEqual(res["skipped_rows"], 3)
+
+    def test_unparsable_csv_rows_are_skipped_and_counted(self) -> None:
+        trace = os.path.join(self.tmp.name, "trace.csv")
+        write_burstgpt(trace)
+        with open(trace, "a", encoding="utf-8") as fh:
+            fh.write("not-a-timestamp,test-model,1,1,2,Conversation log\n")
+            fh.write("too,few\n")
+            fh.write("\n")                                              # blank, not a row
+        out = os.path.join(self.tmp.name, "stats.json")
+        run("analyze_trace.py", trace, "--json", out)
+        with open(out, encoding="utf-8") as fh:
+            res = json.load(fh)
+        self.assertEqual(res["requests"], N_REQUESTS)
+        self.assertEqual(res["skipped_rows"], 2)
+
+    def test_clean_trace_reports_no_skips(self) -> None:
+        self.assertEqual(self.analyse("trace.csv", write_burstgpt)["skipped_rows"], 0)
+
+    def test_token_minimum_when_every_value_exceeds_the_cap(self) -> None:
+        """With nothing under the cap the minimum comes from the overflow list.
+
+        It has to be the smallest of those values; reporting the largest would
+        make min exceed p1 and read as a wider spread than the trace has.
+        """
+        res = self.analyse("trace.csv", write_over_cap)
+        tok = res["input_tokens"]
+        self.assertEqual(tok["min"], TOKEN_CAP + 100)
+        self.assertEqual(tok["max"], TOKEN_CAP + 900)
+        self.assertLessEqual(tok["min"], tok["p1"])
+
     def test_limit_stops_early(self) -> None:
         res = self.analyse("trace.csv", write_burstgpt, "--limit", "10")
         self.assertEqual(res["requests"], 10)
@@ -261,6 +336,20 @@ class PlotTracesTest(unittest.TestCase):
         self.assertEqual(len(os.listdir(self.cache)), 3,
                          "a changed trace must get a new cache entry")
         self.assertEqual(res["traces"]["csv_trace"]["requests"], N_REQUESTS + 1)
+
+    def test_window_whose_complete_bins_hold_no_requests(self) -> None:
+        """An all-empty span of complete bins must not divide by zero."""
+        trace = os.path.join(self.tmp.name, "gap.csv")
+        write_empty_middle_hour(trace)
+        run("plot_traces.py", "--trace", f"gap={trace}",
+            "--out-dir", self.out, "--cache-dir", self.cache, "--no-plots")
+        with open(os.path.join(self.out, "trace_stats.json"), encoding="utf-8") as fh:
+            s = json.load(fh)["traces"]["gap"]
+        hour = s["by_window_complete_bins"]["3600"]
+        self.assertEqual(hour["bins"], 1)
+        self.assertEqual(hour["requests"], 0)
+        # None rather than 0.0: with no requests there is no rate to report.
+        self.assertIsNone(hour["request_weighted_mean"])
 
     def test_a_trace_argument_is_required(self) -> None:
         proc = subprocess.run(

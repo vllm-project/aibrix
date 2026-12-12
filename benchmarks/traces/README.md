@@ -123,6 +123,8 @@ A few conventions decide whether two people's numbers can be compared at all. Th
 
 **Where `*` marks a ratio, the reference quantile was 0 req/bin** and the ratio is a floor taken against 1, not a measurement.
 
+**Check `skipped_rows` before quoting anything.** A row that cannot be parsed is skipped rather than being made fatal, because one truncated line should not make a 27 M-row trace unusable. Both tools report how many rows that was, and on the three traces above it is 0. A non-zero count means every statistic was computed over a subset, so find out why before using the numbers. `out_of_order_rows` is reported the same way: these traces are sorted by timestamp, and a non-zero count means the file you have is not.
+
 ## Reference measurements
 
 Measured with the commands above over each full file, no slicing or filtering. Reproduce with `plot_traces.py --no-plots` and read `trace_stats.json`.

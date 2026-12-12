@@ -125,8 +125,20 @@ def _open(path: str):
     return open(path, "r", encoding="utf-8", errors="replace")
 
 
-def iter_rows(path: str, fmt: str, args):
-    """Yield (timestamp_seconds, input_tokens_or_None, output_tokens_or_None)."""
+def iter_rows(path: str, fmt: str, args, counters: dict | None = None):
+    """Yield (timestamp_seconds, input_tokens_or_None, output_tokens_or_None).
+
+    A row that cannot be parsed is skipped, not fatal: a trace of tens of
+    millions of rows should not be unusable because one line is truncated.
+    Skipping silently would be worse than crashing, though, because every
+    statistic would then be computed over an unknown subset. So each skip is
+    counted in `counters["skipped"]` and both CLIs report the total, which is
+    what makes the rest of the numbers safe to quote.
+    """
+    def skip():
+        if counters is not None:
+            counters["skipped"] = counters.get("skipped", 0) + 1
+
     with _open(path) as fh:
         if fmt == "mooncake_jsonl":
             scale = 0.001 if args.time_unit == "ms" else 1.0
@@ -134,11 +146,14 @@ def iter_rows(path: str, fmt: str, args):
                 line = line.strip()
                 if not line:
                     continue
-                r = json.loads(line)
-                ts = r.get("timestamp")
-                if ts is None:
+                try:
+                    r = json.loads(line)
+                    ts = r["timestamp"]
+                    ts = float(ts) * scale
+                except (ValueError, TypeError, KeyError):
+                    skip()
                     continue
-                yield float(ts) * scale, r.get("input_length"), r.get("output_length")
+                yield ts, r.get("input_length"), r.get("output_length")
             return
 
         header = fh.readline().rstrip("\n").rstrip("\r")
@@ -167,10 +182,13 @@ def iter_rows(path: str, fmt: str, args):
         for line in fh:
             f = line.rstrip("\n").rstrip("\r").split(",")
             if len(f) <= need:
+                if f != [""]:
+                    skip()
                 continue
             try:
                 ts = conv(f[ti])
             except (ValueError, IndexError):
+                skip()
                 continue
             inp = out = None
             if ii is not None:
@@ -248,7 +266,9 @@ class Hist:
         for v in range(CAP):
             if self.h[v]:
                 return v
-        return max(self.over) if self.over else 0
+        # Nothing landed under CAP, so every value is in `over` and the
+        # smallest of those is the minimum.
+        return min(self.over) if self.over else 0
 
 
 def quantiles_of(sorted_vals, qs) -> dict:
@@ -278,9 +298,10 @@ def analyze(path: str, args) -> dict:
     prev = None
     out_of_order = 0
     max_gap = 0.0
+    counters: dict = {}
 
     t_first = None
-    for ts, inp, out in iter_rows(path, fmt, args):
+    for ts, inp, out in iter_rows(path, fmt, args, counters):
         if t_first is None:
             t_first = ts
         if args.from_offset or args.to_offset is not None:
@@ -387,6 +408,7 @@ def analyze(path: str, args) -> dict:
         "duration_days": round(duration / 86400, 3),
         "mean_rps": round(n / duration, 4) if duration > 0 else None,
         "out_of_order_rows": out_of_order,
+        "skipped_rows": counters.get("skipped", 0),
         "max_interarrival_gap_s": round(max_gap, 3),
         "requests_per_bin": rate,
         "peak_to_trough": peak,

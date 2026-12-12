@@ -128,9 +128,10 @@ def extract(spec: dict) -> dict:
     prev = None
     out_of_order = 0
     max_gap = 0.0
+    counters: dict = {}
 
     t0 = time.time()
-    for ts, inp, out in at.iter_rows(path, spec["fmt"], args):
+    for ts, inp, out in at.iter_rows(path, spec["fmt"], args, counters):
         n += 1
         if ts < t_min:
             t_min = ts
@@ -180,6 +181,7 @@ def extract(spec: dict) -> dict:
         requests=np.int64(n),
         t_min=np.float64(t_min), t_max=np.float64(t_max),
         out_of_order=np.int64(out_of_order),
+        skipped=np.int64(counters.get("skipped", 0)),
         max_gap=np.float64(max_gap),
         in_hist=trim_hist(hin), out_hist=trim_hist(hout),
         in_n=np.int64(in_n), in_sum=np.int64(in_sum),
@@ -257,7 +259,10 @@ def window_stats(a: np.ndarray, width: int) -> dict:
     return dict(
         window_s=width, bins=nb, requests=n,
         mean=round(mean, 4),
-        request_weighted_mean=round(float((a.astype(float) ** 2).sum()) / n, 2),
+        # None, not 0.0: with no requests there is no "rate the average
+        # request sees", and 0.0 would read as a measured zero.
+        request_weighted_mean=(round(float((a.astype(float) ** 2).sum()) / n, 2)
+                               if n else None),
         max=mx, min=mn, min_nonzero=nzmin, **p,
         peak_over_mean=round(mx / mean, 3) if mean else None,
         peak_over_p50=round(mx / p50, 3),
@@ -351,6 +356,8 @@ def compute(d: dict, spec: dict) -> dict:
         # is a real epoch, anything smaller is an offset from an unknown origin.
         absolute_time=bool(float(d["t_min"]) > 1e8),
         out_of_order_rows=int(d["out_of_order"]),
+        # .get: a cache written before this field existed is still usable.
+        skipped_rows=int(d.get("skipped", 0)),
         max_interarrival_gap_s=round(float(d["max_gap"]), 3),
         by_window={}, first_difference={}, cold_start_ramp={},
     )
