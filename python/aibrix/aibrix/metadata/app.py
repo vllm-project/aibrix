@@ -280,6 +280,7 @@ def build_app(args: argparse.Namespace, params={}):
             # Local debug
             config.load_kube_config()
 
+    app.state.enable_k8s_support = args.enable_k8s_support
     app.state.httpx_client_wrapper = HTTPClient(
         client_id="app_shared_httpx_client",
         timeout=envs.CORE_HTTPX_ASYNC_CLIENT_TIMEOUT_SECOND,
