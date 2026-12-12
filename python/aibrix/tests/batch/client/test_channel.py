@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import httpx
+import pytest
 
 from aibrix.batch.client.channel import HttpChannel, create_batch_runtime_http_client
 from aibrix.batch.client.sources.kubernetes import InClusterEndpointSource
@@ -69,6 +70,7 @@ def test_explicit_keepalive_limit_is_honoured():
     assert _limits(channel._ensure_client()).max_keepalive_connections == 64
 
 
+@pytest.mark.asyncio
 async def test_static_endpoint_source_is_not_capped():
     source = StaticEndpointSource("http://engine:8000")
 
@@ -78,6 +80,7 @@ async def test_static_endpoint_source_is_not_capped():
     assert limits.max_keepalive_connections is None
 
 
+@pytest.mark.asyncio
 async def test_gateway_endpoint_source_is_not_capped():
     source = GatewayEndpointSource("http://gateway:8000")
 
@@ -85,6 +88,7 @@ async def test_gateway_endpoint_source_is_not_capped():
     assert _limits(channels[0]._ensure_client()).max_connections is None
 
 
+@pytest.mark.asyncio
 async def test_in_cluster_endpoint_source_is_not_capped():
     source = InClusterEndpointSource(["http://svc:8000"])
 
