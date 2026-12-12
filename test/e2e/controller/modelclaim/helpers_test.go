@@ -42,7 +42,8 @@ var (
 )
 
 // controllerRequeueDuration is the requeue duration of the deployed ModelClaim
-// controller: its --model-claim-requeue-duration flag, or the default without it.
+// controller: its --model-claim-requeue-duration flag when positive, or the
+// default, as the controller itself falls back.
 func controllerRequeueDuration(t *testing.T, ctx context.Context, client kubernetes.Interface) time.Duration {
 	t.Helper()
 	deployment, err := client.AppsV1().Deployments("aibrix-system").Get(
@@ -54,6 +55,9 @@ func controllerRequeueDuration(t *testing.T, ctx context.Context, client kuberne
 			if value, found := strings.CutPrefix(arg, "--model-claim-requeue-duration="); found {
 				duration, err := time.ParseDuration(value)
 				require.NoError(t, err)
+				if duration <= 0 {
+					return modelclaimcontroller.DefaultRequeueDuration
+				}
 				return duration
 			}
 		}
