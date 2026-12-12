@@ -18,16 +18,20 @@ LocalStorage specific tests.
 Tests functionality specific to the local filesystem storage implementation.
 """
 
+import asyncio
+import builtins
 import json
 import os
 import shutil
 import tempfile
+import threading
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
 
+import aibrix.storage.local as local_storage_module
 from aibrix.batch.job_entity.batch_job import BatchJob, BatchJobSpec, BatchJobState
 from aibrix.batch.state.job_store import JobStore
 from aibrix.batch.storage import batch_metastore
@@ -635,3 +639,214 @@ class TestLocalStorage:
 
             # Cleanup
             await local_storage.delete_object(key)
+
+
+@pytest.mark.asyncio
+async def test_readline_iter_streams_instead_of_reading_the_whole_file(
+    tmp_path, monkeypatch
+):
+    """The first line must not wait for the whole file to be read.
+
+    A batch input file can hold millions of requests. Materializing it before
+    yielding the first line holds the whole file in memory and delays the first
+    request until the last line has been read from disk.
+    """
+    storage = LocalStorage(base_path=str(tmp_path))
+    total = 50_000
+    body = "".join('{"custom_id":"r%d"}\n' % i for i in range(total)).encode()
+    await storage.put_object("input.jsonl", body)
+
+    pulled = {"lines": 0}
+    real_open = builtins.open
+
+    class _CountingFile:
+        def __init__(self, f):
+            self._f = f
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            line = next(self._f)
+            pulled["lines"] += 1
+            return line
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return self._f.__exit__(*args)
+
+        def __getattr__(self, name):
+            return getattr(self._f, name)
+
+    def counting_open(*args, **kwargs):
+        return _CountingFile(real_open(*args, **kwargs))
+
+    monkeypatch.setattr(local_storage_module, "open", counting_open, raising=False)
+
+    async for line in storage.readline_iter("input.jsonl"):
+        assert json.loads(line)["custom_id"] == "r0"
+        break
+
+    assert pulled["lines"] < total, (
+        "readline_iter pulled %d of %d lines before yielding the first line"
+        % (pulled["lines"], total)
+    )
+
+
+async def _wait_for_event(event: threading.Event, timeout: float = 10.0) -> None:
+    loop = asyncio.get_running_loop()
+    assert await loop.run_in_executor(None, event.wait, timeout), "timed out waiting"
+
+
+@pytest.mark.asyncio
+async def test_cancelling_readline_iter_while_open_is_in_flight_closes_the_file(
+    tmp_path, monkeypatch
+):
+    """A cancel during the open must not leak the descriptor.
+
+    The open runs on a worker thread, so a cancellation can land after the
+    thread opened the file but before the iterator holds the handle. The handle
+    is published before the open returns, so cleanup still closes it.
+    """
+    storage = LocalStorage(base_path=str(tmp_path))
+    await storage.put_object("input.jsonl", b'{"custom_id":"r0"}\n{"custom_id":"r1"}\n')
+
+    real_open = builtins.open
+    started = threading.Event()
+    release = threading.Event()
+    closed = threading.Event()
+    handles = []
+
+    class _BlockingFile:
+        def __init__(self, f):
+            self._f = f
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return next(self._f)
+
+        def close(self):
+            self._f.close()
+            closed.set()
+
+        def __getattr__(self, name):
+            return getattr(self._f, name)
+
+    def blocking_open(file, *args, **kwargs):
+        # Metadata reads happen first and must not be held up; only the input
+        # object open is blocked so the cancellation lands while it is in flight.
+        if not str(file).endswith("input.jsonl"):
+            return real_open(file, *args, **kwargs)
+        started.set()
+        assert release.wait(timeout=10)
+        handle = _BlockingFile(real_open(file, *args, **kwargs))
+        handles.append(handle)
+        return handle
+
+    monkeypatch.setattr(local_storage_module, "open", blocking_open, raising=False)
+
+    async def _first_line():
+        async for line in storage.readline_iter("input.jsonl"):
+            return line
+
+    task = asyncio.ensure_future(_first_line())
+    try:
+        await _wait_for_event(started)
+        task.cancel()
+        release.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        await _wait_for_event(closed)
+        assert handles, "the open never completed"
+        assert handles[0]._f.closed, "the descriptor opened in flight was leaked"
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_cancelling_readline_iter_mid_read_closes_after_the_read_finishes(
+    tmp_path, monkeypatch
+):
+    """The close must not land while a batch read is still using the handle.
+
+    File objects are not thread safe, so closing on another worker while
+    islice is still reading raises ValueError in a future nobody collects.
+    """
+    storage = LocalStorage(base_path=str(tmp_path))
+    await storage.put_object("input.jsonl", b'{"custom_id":"r0"}\n{"custom_id":"r1"}\n')
+
+    real_open = builtins.open
+    reading = threading.Event()
+    release = threading.Event()
+    closed = threading.Event()
+    state = {"reading": False, "closed_while_reading": False, "reads": 0}
+
+    class _BlockingReadFile:
+        def __init__(self, f):
+            self._f = f
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            state["reading"] = True
+            reading.set()
+            try:
+                assert release.wait(timeout=10)
+                return next(self._f)
+            finally:
+                state["reading"] = False
+                state["reads"] += 1
+
+        def close(self):
+            if state["reading"]:
+                state["closed_while_reading"] = True
+            self._f.close()
+            closed.set()
+
+        def __getattr__(self, name):
+            return getattr(self._f, name)
+
+    def blocking_open(file, *args, **kwargs):
+        if not str(file).endswith("input.jsonl"):
+            return real_open(file, *args, **kwargs)
+        return _BlockingReadFile(real_open(file, *args, **kwargs))
+
+    monkeypatch.setattr(local_storage_module, "open", blocking_open, raising=False)
+
+    loop = asyncio.get_running_loop()
+    unretrieved = []
+    loop.set_exception_handler(lambda _loop, context: unretrieved.append(context))
+
+    async def _first_line():
+        async for line in storage.readline_iter("input.jsonl"):
+            return line
+
+    task = asyncio.ensure_future(_first_line())
+    try:
+        await _wait_for_event(reading)
+        task.cancel()
+        release.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        await _wait_for_event(closed)
+        assert state["reads"] >= 1, "the read never ran"
+        assert not state["closed_while_reading"], (
+            "the handle was closed while a read was still in flight"
+        )
+        assert unretrieved == [], unretrieved
+    finally:
+        release.set()
+        loop.set_exception_handler(None)
+        if not task.done():
+            task.cancel()
