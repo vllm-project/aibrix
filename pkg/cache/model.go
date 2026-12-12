@@ -16,6 +16,8 @@ limitations under the License.
 package cache
 
 import (
+	"sync/atomic"
+
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 	v1 "k8s.io/api/core/v1"
@@ -37,9 +39,32 @@ type Model struct {
 	// QueueRouter maintains a local request queue, enabling flexible request reordering.
 	QueueRouter types.QueueRouter
 
-	// BaseModel is the served base-model name a LoRA adapter is attached to
-	// (ModelAdapter spec.baseModel). Empty for base models.
-	BaseModel string
+	// baseModel stores the served base-model name a LoRA adapter is attached to
+	// (ModelAdapter spec.baseModel). Nil/empty for base models. Stored atomically
+	// so request-path reads stay lock-free even while Store.mu is held by pod
+	// lifecycle updates (e.g. ZMQ subscriber teardown).
+	baseModel atomic.Pointer[string]
 
 	pendingRequests int32
+}
+
+// GetBaseModel returns the served base-model name for a LoRA adapter, or "" for base models.
+func (m *Model) GetBaseModel() string {
+	if p := m.baseModel.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+// SetBaseModel atomically updates the served base-model name for a LoRA adapter.
+func (m *Model) SetBaseModel(base string) {
+	if base == "" {
+		m.baseModel.Store(nil)
+		return
+	}
+	if cur := m.baseModel.Load(); cur != nil && *cur == base {
+		return
+	}
+	b := base
+	m.baseModel.Store(&b)
 }

@@ -148,10 +148,14 @@ func (c *Store) ListModelsByPod(podName, podNamespace string) ([]string, error) 
 // ModelBaseModel returns the base-model name a LoRA adapter is attached to.
 func (c *Store) ModelBaseModel(modelName string) (string, bool) {
 	meta, ok := c.metaModels.Load(modelName)
-	if !ok || meta.BaseModel == "" {
+	if !ok {
 		return "", false
 	}
-	return meta.BaseModel, true
+	base := meta.GetBaseModel()
+	if base == "" {
+		return "", false
+	}
+	return base, true
 }
 
 // GetMetricValueByPod retrieves metric value for a Pod
