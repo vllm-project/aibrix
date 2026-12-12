@@ -113,6 +113,7 @@ type Store struct {
 	pendingLoadProvider  CappedLoadProvider            // Provider that defines load in terms of pending requests.
 	numRequestsTraces    int32                         // Request trace counter
 	engineMetricsFetcher *metrics.EngineMetricsFetcher // Centralized typed metrics fetcher
+	enableServingSignals bool
 
 	// Request trace fields
 	enableTracing bool                                   // Default to load from enableGPUOptimizerTracing, can be configured.
@@ -488,6 +489,7 @@ func InitWithOptions(config *rest.Config, stopCh <-chan struct{}, opts InitOptio
 		// Create store with provided dependencies
 		store = New(opts.RedisClient, initPrometheusAPI(config), opts.ModelRouterProvider)
 		store.disableModelClaimBindings = opts.DisableModelClaimPodBindings
+		store.enableServingSignals = opts.IsGateway
 
 		// Initialize service discovery — all modes go through the Provider interface
 		provider := opts.DiscoveryProvider

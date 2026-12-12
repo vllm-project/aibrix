@@ -22,9 +22,11 @@ import (
 	"math"
 	"math/rand"
 	"slices"
+	"time"
 
 	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/metrics"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/routeutil"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 	v1 "k8s.io/api/core/v1"
@@ -190,6 +192,7 @@ func (r *BasicVTCRouter) Route(ctx *types.RoutingContext, readyPodList types.Pod
 
 	// Calculate scores for each pod
 	ranks := stablePodRanks(readyPods)
+	now := time.Now()
 	for _, pod := range readyPods {
 
 		// 1. Dynamically calculate a reasonable "step size" for mapping user tokens onto pod indices, ensuring the mapping is
@@ -222,16 +225,14 @@ func (r *BasicVTCRouter) Route(ctx *types.RoutingContext, readyPodList types.Pod
 		// 2. Get pod load for utilization score
 		var podLoad float64
 		if r.cache != nil {
-			reqCount, err := r.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, ctx.Model, metrics.NumRequestsRunning)
+			var err error
+			podLoad, err = routeutil.GetPodModelGaugeWithFallback(r.cache, pod, ctx.Model,
+				metrics.ModelServingRequestsRunning, metrics.NumRequestsRunning, now)
 			if err != nil {
 				klog.ErrorS(err, "failed to get pod metrics, using default value", "pod", pod.Name)
-				podLoad = 0
-			} else {
-				podLoad = reqCount.GetSimpleValue()
 			}
 		} else {
 			klog.Info("Cache is nil, using default pod load value")
-			podLoad = 0
 		}
 
 		// 3. Calculate utilization score (normalized between 0-1)
@@ -340,6 +341,7 @@ func (r *BasicVTCRouter) ScoreAll(ctx *types.RoutingContext, readyPodList types.
 	}
 
 	ranks := stablePodRanks(readyPods)
+	now := time.Now()
 	for i, pod := range readyPods {
 		adaptiveBucketSize := math.Max(trackerKnobs.MinTokens, (minTokens+maxTokens)/2)
 		normalizedTokens := math.Min(float64(userTokens)/adaptiveBucketSize, float64(len(readyPods)-1))
@@ -347,14 +349,8 @@ func (r *BasicVTCRouter) ScoreAll(ctx *types.RoutingContext, readyPodList types.
 
 		var podLoad float64
 		if r.cache != nil {
-			reqCount, err := r.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, ctx.Model, metrics.NumRequestsRunning)
-			if err != nil {
-				podLoad = 0
-			} else {
-				podLoad = reqCount.GetSimpleValue()
-			}
-		} else {
-			podLoad = 0
+			podLoad, _ = routeutil.GetPodModelGaugeWithFallback(r.cache, pod, ctx.Model,
+				metrics.ModelServingRequestsRunning, metrics.NumRequestsRunning, now)
 		}
 
 		utilizationScore := min(podLoad/maxPodLoad, 1.0)
