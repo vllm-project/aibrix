@@ -188,6 +188,19 @@ func main() {
 		setupLog.Error(err, "unable to validate the controllers, please type the right controller names through --controllers")
 		os.Exit(1)
 	}
+	for _, duration := range []struct {
+		flag  string
+		value time.Duration
+	}{
+		{"model-claim-requeue-duration", modelClaimRequeueDuration},
+		{"model-claim-deletion-drain-grace", modelClaimDeletionDrainGrace},
+		{"model-claim-deletion-stop-timeout", modelClaimDeletionStopTimeout},
+	} {
+		if duration.value <= 0 {
+			setupLog.Error(fmt.Errorf("--%s must be positive, got %s", duration.flag, duration.value), "invalid flag")
+			os.Exit(1)
+		}
+	}
 
 	features.InitControllers(controllers)
 
