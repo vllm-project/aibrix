@@ -441,7 +441,7 @@ Configure the range in the pod's ``routingConfig``:
    * - ``prefillScorePolicy``
      - How to score prefill pods. ``prefix_cache`` (default), ``least_request``, ``conductor``, ``token_load``, ``hybrid_cache_load``, or a scorer list.
    * - ``decodeScorePolicy``
-     - How to score decode pods. ``load_balance`` (default), ``least_request``, ``conductor``, ``token_load``, or a scorer list.
+     - How to score decode pods. ``load_balance`` (default), ``least_request``, ``conductor``, ``token_load``, ``cache_load``, or a scorer list.
 
 The same ``routingConfig`` object also carries the prefill/decode routing thresholds of a
 profile's requests, flat under ``pd``: ``prefillRequestTimeout``, the spread thresholds
@@ -659,6 +659,45 @@ Or set gateway-wide via ``AIBRIX_PREFILL_SCORE_POLICY=token_load``. The tunables
 - Prefix-cache locality matters less than balancing prefill compute, or your prefix cache hit rate is low
 
 If prefix-cache locality does matter, use :ref:`hybrid_cache_load <pd-hybrid-cache-load-policy>` instead, which keeps this ledger and adds the cache lookup on top.
+
+.. _pd-decode-prefix-affinity:
+
+Decode Prefix Affinity (``cache_load``)
+---------------------------------------
+
+Multi-turn sessions resend a growing prompt. When a decode pod already holds the KV for an earlier turn, sending the next turn to the same pod saves KV transfer and decode-side recompute. The ``cache_load`` decode policy adds that preference on top of least-loaded scoring. It is opt-in and changes nothing unless you select it.
+
+1. Select the policy with ``decodeScorePolicy: "cache_load"`` in ``routingConfig``, or gateway-wide with ``AIBRIX_DECODE_SCORE_POLICY=cache_load``.
+2. Optionally set ``AIBRIX_DECODE_PREFIX_AFFINITY=true`` to start crediting decode pods before you select the policy. Selecting ``cache_load`` turns the crediting on by itself, so the flag is only a pre-warm switch.
+
+.. code-block:: yaml
+
+    annotations:
+      model.aibrix.ai/config: |
+        {
+          "profiles": {
+            "default": {
+              "routingStrategy": "pd",
+              "routingConfig": {
+                "decodeScorePolicy": "cache_load"
+              }
+            }
+          }
+        }
+
+When crediting is active, the gateway records each admitted request's prefix hashes against its selected decode pod in the shared prefix index, on the same queued job as the prefill credit, applied in one pass. The two roles share one index; the ready-pod set each lookup already filters by keeps a decode pod key out of prefill scoring and a prefill pod key out of decode matching. A rejected request credits neither pod. A combined-role pod (one pod running both prefill and decode) is in both ready sets, so its credits are visible to both lookups. With crediting off, blocks carry no decode pod key and nothing extra is allocated.
+
+Each decode pod is scored by load, discounted by how much of the prompt prefix it likely holds:
+
+.. code-block:: text
+
+    score = running_requests / max_running_requests + (1 - match_pct / 100) * weight
+
+The lowest score wins. ``weight`` is ``AIBRIX_DECODE_PREFIX_AFFINITY_WEIGHT`` (default ``0.25``, range 0 to 1). With the default, a full prefix match beats a 10% load gap but loses to a 60% gap, so affinity nudges the choice and never overrides a hot pod. A decode match below ``AIBRIX_DECODE_MIN_MATCH_PCT`` (default ``10``, 0 disables, invalid values fall back to 10) counts as no match, unless the effective ``MinMatchPct`` (``AIBRIX_MIN_MATCH_PCT`` or a profile ``minMatchPct``) is above 0, which then replaces it, so a small shared prefix cannot pull every session onto one pod. A pod above the load cap, with under 10% free KV cache, or without a scraped KV usage metric gets no match credit. Under ``cache_load`` the decode load-imbalance fast path is skipped so the prefix match is always scored. The gateway exports ``pd_decode_prefix_match_total{result="hit|miss"}`` for decode picks made under affinity, and ``pd_prefix_update_dropped_total`` for prefix credits dropped when the update channel is full.
+
+With ``AIBRIX_STATESYNC_ENABLED=true`` the decode credits replicate through the existing ``prefixcache`` sync; no extra namespace or wiring is needed. Every gateway replica should run with the same crediting setting; a replica with crediting off still ingests the decode keys but never matches against them.
+
+For SGLang decode pods to actually reuse the prefix the gateway steered back to them, the decode server must run with ``--disaggregation-decode-enable-radix-cache`` (SGLang v1.0.0, default off); the sample manifests under ``samples/disaggregation/sglang/`` do not set it.
 
 .. _pd-hybrid-cache-load-policy:
 
