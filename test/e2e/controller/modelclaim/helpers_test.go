@@ -43,23 +43,32 @@ var (
 
 // controllerRequeueDuration is the requeue duration of the deployed ModelClaim
 // controller: its --model-claim-requeue-duration flag when positive, or the
-// default, as the controller itself falls back.
+// default, as the controller itself falls back. It reads the flag as one arg
+// with "=" or as two args, and fails on any other arg that names it.
 func controllerRequeueDuration(t *testing.T, ctx context.Context, client kubernetes.Interface) time.Duration {
 	t.Helper()
 	deployment, err := client.AppsV1().Deployments("aibrix-system").Get(
 		ctx, "aibrix-controller-manager", metav1.GetOptions{},
 	)
 	require.NoError(t, err)
+	const flagName = "model-claim-requeue-duration"
 	for _, container := range deployment.Spec.Template.Spec.Containers {
-		for _, arg := range container.Args {
-			if value, found := strings.CutPrefix(arg, "--model-claim-requeue-duration="); found {
-				duration, err := time.ParseDuration(value)
-				require.NoError(t, err)
-				if duration <= 0 {
-					return modelclaimcontroller.DefaultRequeueDuration
-				}
-				return duration
+		for i, arg := range container.Args {
+			name, value, hasValue := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+			if name != flagName || !strings.HasPrefix(arg, "-") {
+				require.NotContains(t, arg, flagName, "cannot read the requeue duration from this arg")
+				continue
 			}
+			if !hasValue {
+				require.Less(t, i+1, len(container.Args), "--%s has no value", flagName)
+				value = container.Args[i+1]
+			}
+			duration, err := time.ParseDuration(value)
+			require.NoError(t, err)
+			if duration <= 0 {
+				return modelclaimcontroller.DefaultRequeueDuration
+			}
+			return duration
 		}
 	}
 	return modelclaimcontroller.DefaultRequeueDuration
