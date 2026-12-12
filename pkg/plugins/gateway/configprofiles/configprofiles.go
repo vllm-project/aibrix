@@ -55,6 +55,15 @@ type ModelConfigProfile struct {
 	// single replica. Unlike RequestsPerSecond this is enforced per pod, not as an
 	// aggregate, so it needs no replica-count scaling.
 	RequestsInflight int64 `json:"requestsInflight,omitempty"`
+	// RequestsPerSecondPerSession caps the request rate of a single session key
+	// for this model and profile. Zero means unset. Supports fractional values
+	// (e.g. 0.5), like RequestsPerSecondPerReplica. When RequestsPerSecond is also
+	// set, this must be <= RequestsPerSecond at config load.
+	RequestsPerSecondPerSession float64 `json:"requestsPerSecondPerSession,omitempty"`
+	// RequestsInflightPerSession caps the number of concurrent (in-flight) requests
+	// a single session key may have for this model and profile. Zero means unset.
+	// When RequestsInflight is also set, this must be <= RequestsInflight at config load.
+	RequestsInflightPerSession int64 `json:"requestsInflightPerSession,omitempty"`
 	// TTFTThresholdS overrides AIBRIX_TTFT_THRESHOLD_S for requests routed with this
 	// profile: the time-to-first-token threshold, in seconds, above which the gateway
 	// classifies the first token as delayed. Zero or unset keeps the env default.
@@ -416,7 +425,61 @@ func ParseModelConfig(jsonStr string) (*ModelConfigProfiles, error) {
 	if len(cfg.Profiles) == 0 {
 		return nil, fmt.Errorf("model config has no profiles")
 	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
 	return &cfg, nil
+}
+
+// Validate checks load-time invariants on every profile. An invalid session
+// limit rejects the whole config, the same way empty or invalid JSON does.
+func (c *ModelConfigProfiles) Validate() error {
+	if c == nil {
+		return nil
+	}
+	names := make([]string, 0, len(c.Profiles))
+	for name := range c.Profiles {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		p := c.Profiles[name]
+		if err := p.validateSessionLimits(name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateSessionLimits enforces the load-time session-limit bounds: a
+// negative session limit is rejected, and when both the session and model
+// fields are set, the session limit must be <= the model limit. Either
+// session field may be set alone. requestsPerSecondPerReplica is not checked
+// here because the effective model RPS depends on replica count.
+func (p *ModelConfigProfile) validateSessionLimits(profileName string) error {
+	var errs []string
+	if p.RequestsPerSecondPerSession < 0 {
+		errs = append(errs, fmt.Sprintf("profile %q: requestsPerSecondPerSession (%g) must be >= 0",
+			profileName, p.RequestsPerSecondPerSession))
+	}
+	if p.RequestsInflightPerSession < 0 {
+		errs = append(errs, fmt.Sprintf("profile %q: requestsInflightPerSession (%d) must be >= 0",
+			profileName, p.RequestsInflightPerSession))
+	}
+	if p.RequestsPerSecondPerSession > 0 && p.RequestsPerSecond > 0 &&
+		p.RequestsPerSecondPerSession > float64(p.RequestsPerSecond) {
+		errs = append(errs, fmt.Sprintf("profile %q: requestsPerSecondPerSession (%g) must be <= requestsPerSecond (%d)",
+			profileName, p.RequestsPerSecondPerSession, p.RequestsPerSecond))
+	}
+	if p.RequestsInflightPerSession > 0 && p.RequestsInflight > 0 &&
+		p.RequestsInflightPerSession > p.RequestsInflight {
+		errs = append(errs, fmt.Sprintf("profile %q: requestsInflightPerSession (%d) must be <= requestsInflight (%d)",
+			profileName, p.RequestsInflightPerSession, p.RequestsInflight))
+	}
+	if len(errs) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%s", strings.Join(errs, "; "))
 }
 
 // ParseRoutingConfig parses a profile's routingConfig into its typed form. It

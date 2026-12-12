@@ -98,6 +98,14 @@ type ResolvedConfigProfile struct {
 	// RequestsInflight is the maximum number of concurrent (in-flight) requests allowed on
 	// a single replica, enforced per pod rather than as an aggregate. Zero means unset.
 	RequestsInflight int64
+	// RequestsPerSecondPerSession is the per-session request-rate cap copied from the
+	// resolved profile. Zero means unset. Enforcement is applied by a later change;
+	// a zero value must not change request-path behavior.
+	RequestsPerSecondPerSession float64
+	// RequestsInflightPerSession is the per-session in-flight cap copied from the
+	// resolved profile. Zero means unset. Enforcement is applied by a later change;
+	// a zero value must not change request-path behavior.
+	RequestsInflightPerSession int64
 	// TTFTThresholdS is the per-model time-to-first-token threshold in seconds, resolved
 	// from the profile's ttftThresholdS. Zero means unset, in which case the response-body
 	// path keeps using the process-wide AIBRIX_TTFT_THRESHOLD_S default.
