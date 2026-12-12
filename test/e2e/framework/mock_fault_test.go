@@ -34,7 +34,11 @@ func TestMockFault_NilStatusIsSentAsNull(t *testing.T) {
 	}{
 		{"health only", MockFault{HealthStatus: Status(503)}, `{"health_status":503,"request_status":null}`},
 		{"request only", MockFault{RequestStatus: Status(500)}, `{"health_status":null,"request_status":500}`},
-		{"both", MockFault{HealthStatus: Status(503), RequestStatus: Status(500)}, `{"health_status":503,"request_status":500}`},
+		{
+			"both",
+			MockFault{HealthStatus: Status(503), RequestStatus: Status(500)},
+			`{"health_status":503,"request_status":500}`,
+		},
 		{"neither", MockFault{}, `{"health_status":null,"request_status":null}`},
 	}
 	for _, tc := range cases {
