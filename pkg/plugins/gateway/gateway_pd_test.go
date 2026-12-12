@@ -417,11 +417,12 @@ func TestInferenceSpanStartTimes(t *testing.T) {
 			prefillDone := make(chan struct{})
 			if tc.asyncPrefill {
 				// Wait until the prefill goroutine finishes using the metric hooks.
+				signalPrefillDone := sync.OnceFunc(func() { close(prefillDone) })
 				decGauge := metrics.DecGaugeMetricFnForTest
 				metrics.DecGaugeMetricFnForTest = func(name, help string, labelNames []string, labelValues ...string) {
 					decGauge(name, help, labelNames, labelValues...)
 					if name == metrics.GatewayPrefillOutstandingRequests {
-						close(prefillDone)
+						signalPrefillDone()
 					}
 				}
 				t.Cleanup(func() { metrics.DecGaugeMetricFnForTest = decGauge })
