@@ -182,7 +182,9 @@ func TestModelClaimPriorityControlsPodEventPlacementOrder(t *testing.T) {
 	// three, seven and more requeue durations after the refusal. The Pod must
 	// join, and a claim must be placed, between two retries, so take the first
 	// gap at least as long as the default requeue duration. With the default,
-	// that is the gap before the first retry.
+	// that is the gap before the first retry. This mirrors refuseLocked in
+	// pkg/controller/modelclaim/backoff.go. Its one-minute cap does not matter
+	// here, since no step needs to pass 20s.
 	gapStart, gapEnd := time.Duration(0), requeue
 	for step := requeue; gapEnd-gapStart < modelclaimcontroller.DefaultRequeueDuration; {
 		step *= 2
