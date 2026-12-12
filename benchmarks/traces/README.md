@@ -85,7 +85,7 @@ Each trace is given as `LABEL=PATH`. The label appears in legends and names the 
 ```bash
 T=~/.cache/aibrix-traces
 python benchmarks/traces/plot_traces.py \
-  --trace "Azure 2024 conv=$T/AzureLLMInferenceTrace_conv.csv" \
+  --trace "Azure 2024 conv=$T/AzureLLMInferenceTrace_conv_1week.csv" \
   --trace "BurstGPT=$T/BurstGPT_1.csv" \
   --trace "Mooncake arxiv=$T/mooncake_trace.jsonl" \
   --out-dir /tmp/trace-figures
