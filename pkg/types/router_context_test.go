@@ -458,3 +458,27 @@ func TestDeferredPromptText(t *testing.T) {
 	require.Equal(t, "next", ctx.PrefixText())
 	require.Equal(t, "next", ctx.PromptText())
 }
+
+func TestDeleteDropsRequestReferences(t *testing.T) {
+	ctx := NewRoutingContext(context.Background(), "", "model", "prompt", "test", "")
+	ctx.ReqBody = []byte("body")
+	ctx.ReqHeaders["x"] = "y"
+	ctx.RespHeaders["x"] = "y"
+	ctx.ConfigProfile = &ResolvedConfigProfile{}
+	ctx.SetTrustedPolicyAttribute("tier", "gold")
+	ctx.Delete()
+	// Nothing else uses the pool between Delete and these reads.
+	require.Nil(t, ctx.ReqBody)
+	require.Nil(t, ctx.ReqHeaders)
+	require.Nil(t, ctx.RespHeaders)
+	require.Nil(t, ctx.ConfigProfile)
+	require.Nil(t, ctx.trustedPolicyAttributes)
+	require.Empty(t, ctx.Message)
+
+	// A reused context starts with usable maps and no leftover policy attributes.
+	next := NewRoutingContext(context.Background(), "", "model", "prompt", "next", "")
+	defer next.Delete()
+	next.ReqHeaders["x"] = "y"
+	next.RespHeaders["x"] = "y"
+	require.Empty(t, next.TrustedPolicyAttributes([]string{"tier"}))
+}

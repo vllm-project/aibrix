@@ -334,6 +334,11 @@ func (r *RoutingContext) Delete() {
 	r.promptText = nil
 	r.tokens = nil
 	r.prefixTokens = nil
+	// reset reinitializes these for the next request.
+	r.ReqHeaders = nil
+	r.RespHeaders = nil
+	r.ConfigProfile = nil
+	r.trustedPolicyAttributes = nil
 	requestPool.Put(r)
 }
 
