@@ -532,9 +532,9 @@ func (r *RoutingContext) TargetAddress() string {
 
 	port := r.TargetPort()
 	if port != 0 {
-		return r.targetAddressWithPort(pod.Status.PodIP, port)
+		return utils.ResolvePodEndpoint(pod, int64(port))
 	}
-	return r.targetAddress(r.TargetPod())
+	return r.targetAddress(pod)
 }
 
 // HasRouted returns true if the request has been routed or an error has been set.
@@ -615,13 +615,13 @@ func (r *RoutingContext) targetAddress(pod *v1.Pod) string {
 func PodTargetAddress(pod *v1.Pod, model, requestID string) string {
 	if port, ok := utils.ModelClaimPortForPod(pod, model); ok {
 		if port > 0 {
-			return fmt.Sprintf("%v:%v", pod.Status.PodIP, port)
+			return utils.ResolvePodEndpoint(pod, int64(port))
 		}
 		// Known ModelClaim model that is not yet routable (port 0). Do not fall
 		// back to the default deployment port on this warm pool pod.
 		return ""
 	}
-	return fmt.Sprintf("%v:%v", pod.Status.PodIP, utils.GetModelPortForPod(requestID, pod))
+	return utils.ResolvePodEndpoint(pod, utils.GetModelPortForPod(requestID, pod))
 }
 
 func (r *RoutingContext) targetAddressWithPort(podIP string, port int) string {

@@ -18,8 +18,6 @@ package cache
 import (
 	"context"
 	"maps"
-	"net"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -80,6 +78,7 @@ func (c *Store) reconcileModelClaimMetrics(old *Pod, pod *v1.Pod, bindings map[s
 	if c.isModelClaimMetricsPod(pod) {
 		targets = make(map[string]*modelClaimMetricsTarget, len(bindings))
 		samePod := old != nil && old.UID == pod.UID && old.Status.PodIP == pod.Status.PodIP &&
+			old.Annotations["cloud.aibrix.ai/endpoints"] == pod.Annotations["cloud.aibrix.ai/endpoints"] &&
 			maps.Equal(metrics.DefaultMetricLabels(old.Pod, nil), metrics.DefaultMetricLabels(pod, nil))
 		for model, binding := range bindings {
 			if binding.State != constants.ModelClaimRoutingStateActive || binding.Port <= 0 {
@@ -204,11 +203,11 @@ func (c *Store) scrapeModelClaimMetrics(queuedPod *Pod, target *modelClaimMetric
 	target.mu.Lock()
 	engineType := metrics.GetEngineType(*target.metricPod)
 	target.mu.Unlock()
-	if c.currentModelClaimMetricsPod(target) != nil {
+	if currentPod := c.currentModelClaimMetricsPod(target); currentPod != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), podMetricsFetchTimeout)
 		defer cancel()
-		endpoint := net.JoinHostPort(queuedPod.Status.PodIP, strconv.Itoa(target.binding.Port))
-		result, err = c.engineMetricsFetcher.FetchModelTypedMetrics(ctx, endpoint, engineType, queuedPod.Name,
+		endpoint := utils.ResolvePodEndpoint(currentPod.Pod, int64(target.binding.Port))
+		result, err = c.engineMetricsFetcher.FetchModelTypedMetrics(ctx, endpoint, engineType, currentPod.Name,
 			target.binding.Model, c.getAllAvailableMetrics())
 	}
 	fetchedAt := time.Now()

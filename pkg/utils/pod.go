@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"regexp"
 	"strconv"
 	"strings"
@@ -201,7 +202,7 @@ func CountReadyPods(podList *v1.PodList) (int64, error) {
 }
 
 func FilterReadyPod(pod *v1.Pod) bool {
-	return pod.Status.PodIP != "" && !IsPodTerminating(pod) && !IsPodDraining(pod) && IsPodReady(pod)
+	return pod.Status.PodIP != "" && !IsPodTerminating(pod) && !IsPodDraining(pod) && IsPodReady(pod) && HasRoutableEndpoint(pod)
 }
 
 // CountRoutablePods filters and returns the number of pods that are routable.
@@ -366,6 +367,120 @@ func GetModelPortForPod(requestID string, pod *v1.Pod) int64 {
 		modelPort = defaultPodMetricPort
 	}
 	return modelPort
+}
+
+const (
+	neocloudEndpointsAnnotation = "cloud.aibrix.ai/endpoints"
+	neocloudProviderAnnotation  = "cloud.aibrix.ai/provider"
+)
+
+type neocloudEndpoint struct {
+	ContainerPort int    `json:"containerPort"`
+	Protocol      string `json:"protocol"`
+	Host          string `json:"host"`
+	Port          int    `json:"port"`
+}
+
+func isNeocloudPod(pod *v1.Pod) bool {
+	return pod != nil && strings.TrimSpace(pod.Annotations[neocloudProviderAnnotation]) != ""
+}
+
+func parseNeocloudEndpoints(pod *v1.Pod) []neocloudEndpoint {
+	if pod == nil {
+		return nil
+	}
+	raw := strings.TrimSpace(pod.Annotations[neocloudEndpointsAnnotation])
+	if raw == "" {
+		return nil
+	}
+	var endpoints []neocloudEndpoint
+	if err := json.Unmarshal([]byte(raw), &endpoints); err != nil {
+		return nil
+	}
+	return endpoints
+}
+
+// HasRoutableEndpoint reports whether pod has a directly dialable endpoint.
+// Standard Kubernetes Pods are always routable once PodIP is assigned;
+// neocloud-node Pods (annotated/labeled with cloud.aibrix.ai/provider) require
+// a published TCP mapping in cloud.aibrix.ai/endpoints matching either an
+// active ModelClaim route port or the Pod's model port (default 8000).
+func HasRoutableEndpoint(pod *v1.Pod) bool {
+	if !isNeocloudPod(pod) {
+		return true
+	}
+	endpoints := parseNeocloudEndpoints(pod)
+	if len(endpoints) == 0 {
+		return false
+	}
+	mappedPorts := make(map[int64]struct{}, len(endpoints))
+	for _, ep := range endpoints {
+		proto := strings.ToUpper(strings.TrimSpace(ep.Protocol))
+		if proto != "" && proto != "TCP" {
+			continue
+		}
+		if strings.TrimSpace(ep.Host) == "" || ep.Port <= 0 || ep.Port > 65535 {
+			continue
+		}
+		if ep.ContainerPort > 0 && ep.ContainerPort <= 65535 {
+			mappedPorts[int64(ep.ContainerPort)] = struct{}{}
+		}
+	}
+	if len(mappedPorts) == 0 {
+		return false
+	}
+
+	// If the Pod carries any active ModelClaim route annotations, accept if at
+	// least one claimed route port has a published TCP mapping.
+	hasClaimRoutes := false
+	for key, value := range pod.Annotations {
+		if !strings.HasPrefix(key, constants.ModelClaimPodAnnotationPrefix) {
+			continue
+		}
+		var entry ModelClaimRoute
+		if err := json.Unmarshal([]byte(value), &entry); err == nil && entry.Port > 0 {
+			hasClaimRoutes = true
+			if _, ok := mappedPorts[int64(entry.Port)]; ok {
+				return true
+			}
+		}
+	}
+	if hasClaimRoutes {
+		return false
+	}
+
+	// Standard serving Pod: require a mapping for model.aibrix.ai/port (or default 8000).
+	wantPort := int64(defaultPodMetricPort)
+	if rawPort, ok := pod.Labels[modelPortIdentifier]; ok {
+		if parsed, err := strconv.ParseInt(strings.TrimSpace(rawPort), 10, 32); err == nil && parsed > 0 && parsed <= 65535 {
+			wantPort = parsed
+		}
+	}
+	_, ok := mappedPorts[wantPort]
+	return ok
+}
+
+// ResolvePodEndpoint returns the host:port for containerPort on pod.
+// When pod carries the neocloud-node cloud.aibrix.ai/endpoints annotation with
+// a valid TCP mapping for containerPort, the remapped public host:port is
+// returned; otherwise it falls back to pod.Status.PodIP:containerPort.
+func ResolvePodEndpoint(pod *v1.Pod, containerPort int64) string {
+	if pod != nil && containerPort > 0 && containerPort <= 65535 {
+		for _, ep := range parseNeocloudEndpoints(pod) {
+			proto := strings.ToUpper(strings.TrimSpace(ep.Protocol))
+			if proto != "" && proto != "TCP" {
+				continue
+			}
+			host := strings.TrimSpace(ep.Host)
+			if int64(ep.ContainerPort) == containerPort && host != "" && ep.Port > 0 && ep.Port <= 65535 {
+				return net.JoinHostPort(host, strconv.Itoa(ep.Port))
+			}
+		}
+	}
+	if pod == nil {
+		return fmt.Sprintf(":%v", containerPort)
+	}
+	return net.JoinHostPort(pod.Status.PodIP, strconv.FormatInt(containerPort, 10))
 }
 
 // ModelClaimRoute is the value of a warm pod's annotation for one claim, as

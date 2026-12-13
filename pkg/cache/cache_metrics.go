@@ -413,7 +413,7 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 
 			// Use centralized typed metrics fetcher for better engine abstraction and error handling
 			metricsToFetch := c.getAllAvailableMetrics()
-			endpoint := fmt.Sprintf("%s:%d", pod.Status.PodIP, podMetricPort)
+			endpoint := utils.ResolvePodEndpoint(pod.Pod, int64(podMetricPort))
 			engineType := metrics.GetEngineType(*pod.Pod)
 			identifier := pod.Name
 			result, err := c.engineMetricsFetcher.FetchAllTypedMetrics(ctx, endpoint, engineType, identifier, metricsToFetch)
