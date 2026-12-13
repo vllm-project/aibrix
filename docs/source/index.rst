@@ -150,6 +150,12 @@ Documentation
 
 .. toctree::
    :maxdepth: 1
+   :caption: Integrations
+
+   integrations/index.rst
+
+.. toctree::
+   :maxdepth: 1
    :caption: Community
 
    community/community.rst
