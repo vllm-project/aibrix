@@ -40,6 +40,10 @@ type Pod struct {
 	gatewayMetricLabelsOnce sync.Once
 	gatewayMetricLabels     []string
 
+	// Telemetry metadata derived once from the Pod spec on add/update.
+	servingConfig string
+	specGPUType   string
+
 	// Realtime statstistic
 	runningRequests        int32 // Realtime running requests counter.
 	completedRequests      int64 // Monotonically increasing count of finished requests (gateway-tracked).
