@@ -42,8 +42,39 @@ func relocationCleanupContext(parent context.Context) (context.Context, context.
 	}
 }
 
-// Record the old activation and withdraw its route in the same Pod patch,
-// before replacing the instance in Claim status.
+// Remember the activation while the wake path still has a verified snapshot.
+// A marker stays on the original Pod and can survive a controller restart or
+// a source Runtime outage. Re-evaluate it each time a new move is marked.
+func (r *ModelClaimReconciler) rememberMovingSource(
+	ctx context.Context, claim *modelv1alpha1.ModelClaim, pod *corev1.Pod, port int32, snapshot *RuntimeSnapshot,
+) error {
+	key := pendingStopPrefix + string(claim.UID)
+	var instanceID string
+	if snapshot != nil {
+		model := snapshotModelByName(snapshot, servedModelName(claim))
+		if model != nil && model.Port == port && model.ClaimRef != nil &&
+			model.ClaimRef.Namespace == claim.Namespace && model.ClaimRef.UID != "" &&
+			model.ClaimRef.UID == string(claim.UID) {
+			instanceID = model.InstanceID
+		}
+	}
+	if pod.Annotations[key] == instanceID {
+		return nil
+	}
+	patch := client.MergeFromWithOptions(pod.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	if instanceID == "" {
+		delete(pod.Annotations, key)
+	} else {
+		if pod.Annotations == nil {
+			pod.Annotations = make(map[string]string)
+		}
+		pod.Annotations[key] = instanceID
+	}
+	return r.Patch(ctx, pod, patch)
+}
+
+// Ensure the original activation is recorded and withdraw its route before
+// replacing the instance in Claim status.
 func (r *ModelClaimReconciler) recordPendingStop(ctx context.Context, claim *modelv1alpha1.ModelClaim, podName string) error {
 	budget, cancel := relocationCleanupContext(ctx)
 	defer cancel()
@@ -54,34 +85,46 @@ func (r *ModelClaimReconciler) recordPendingStop(ctx context.Context, claim *mod
 	if !pod.DeletionTimestamp.IsZero() {
 		return nil
 	}
-	if pod.Status.PodIP == "" {
-		return fmt.Errorf("source Pod has no runtime address")
-	}
-	snapshot, err := r.Runtime.Snapshot(budget, pod.Status.PodIP, DefaultRuntimePort)
-	if err != nil {
-		return err
-	}
-	if snapshot == nil {
-		return fmt.Errorf("source runtime returned no snapshot")
-	}
-	model := snapshotModelByName(snapshot, servedModelName(claim))
 	patch := client.MergeFromWithOptions(pod.DeepCopy(), client.MergeFromWithOptimisticLock{})
-	key := pendingStopPrefix + string(claim.UID)
-	if model == nil || (model.ClaimRef != nil && model.ClaimRef.UID != "" && model.ClaimRef.UID != string(claim.UID)) {
-		delete(pod.Annotations, key)
-	} else {
-		if model.InstanceID == "" || model.ClaimRef == nil || model.ClaimRef.Namespace != claim.Namespace ||
-			model.ClaimRef.UID == "" {
-			return fmt.Errorf("source runtime could not verify the old instance for %s", model.ModelName)
+	if key := pendingStopPrefix + string(claim.UID); pod.Annotations[key] == "" {
+		instanceID, err := r.findSourceActivation(budget, claim, pod)
+		if err != nil {
+			return err
 		}
-		if pod.Annotations == nil {
-			pod.Annotations = make(map[string]string)
+		if instanceID != "" {
+			if pod.Annotations == nil {
+				pod.Annotations = make(map[string]string)
+			}
+			pod.Annotations[key] = instanceID
 		}
-		pod.Annotations[key] = model.InstanceID
 	}
 	delete(pod.Annotations, constants.ModelClaimPodAnnotationPrefix+claim.Name)
 	delete(pod.Annotations, constants.ModelClaimWakeAnnotationPrefix+claim.Name)
 	return r.Patch(budget, pod, patch)
+}
+
+func (r *ModelClaimReconciler) findSourceActivation(
+	ctx context.Context, claim *modelv1alpha1.ModelClaim, pod *corev1.Pod,
+) (string, error) {
+	if pod.Status.PodIP == "" {
+		return "", fmt.Errorf("source Pod has no runtime address")
+	}
+	snapshot, err := r.Runtime.Snapshot(ctx, pod.Status.PodIP, DefaultRuntimePort)
+	if err != nil {
+		return "", err
+	}
+	if snapshot == nil {
+		return "", fmt.Errorf("source runtime returned no snapshot")
+	}
+	model := snapshotModelByName(snapshot, servedModelName(claim))
+	if model == nil || (model.ClaimRef != nil && model.ClaimRef.UID != "" && model.ClaimRef.UID != string(claim.UID)) {
+		return "", nil
+	}
+	if model.InstanceID == "" || model.ClaimRef == nil || model.ClaimRef.Namespace != claim.Namespace ||
+		model.ClaimRef.UID == "" {
+		return "", fmt.Errorf("source runtime could not verify the old instance for %s", model.ModelName)
+	}
+	return model.InstanceID, nil
 }
 
 // Only inspect markers for this Claim, including source Pods that no longer

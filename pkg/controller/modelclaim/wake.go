@@ -192,6 +192,9 @@ func (r *ModelClaimReconciler) wakeRequested(
 		if ledger.judgeable {
 			turn, ledger = r.wakeTurnOn(ctx, pm, pod, ledger, claims, readings)
 		}
+		// Keep the observation used to decide the wake. The wake call
+		// invalidates the reading, and the Runtime might go away afterwards.
+		sourceSnapshot, _ := readings.of(ctx, pod)
 		if turn != wakeNow {
 			// The card has no room for it. Its neighbours' floors leave none,
 			// or they hold KV beyond their floors, which the card lent them
@@ -209,7 +212,7 @@ func (r *ModelClaimReconciler) wakeRequested(
 				continue
 			}
 			if canPlaceElsewhere(pm, candidates, ledgersOf) {
-				if err := r.markMoving(ctx, pm, i, pod, instanceReasonNoRoomToWake,
+				if err := r.markMoving(ctx, pm, i, pod, sourceSnapshot, instanceReasonNoRoomToWake,
 					fmt.Sprintf("its card on pod %s is promised more than it has", pod.Name)); err != nil {
 					return woke, err
 				}
@@ -241,7 +244,7 @@ func (r *ModelClaimReconciler) wakeRequested(
 		}
 		if err != nil {
 			if canPlaceElsewhere(pm, candidates, ledgersOf) {
-				if err := r.markMoving(ctx, pm, i, pod, instanceReasonWakeFailed,
+				if err := r.markMoving(ctx, pm, i, pod, sourceSnapshot, instanceReasonWakeFailed,
 					fmt.Sprintf("the runtime on pod %s could not wake it: %v", pod.Name, err)); err != nil {
 					return woke, err
 				}
@@ -718,9 +721,13 @@ func (r *ModelClaimReconciler) markMoving(
 	pm *modelv1alpha1.ModelClaim,
 	slot int,
 	pod *corev1.Pod,
+	sourceSnapshot *RuntimeSnapshot,
 	reason, why string,
 ) error {
 	was := pm.Status.Instances[slot]
+	if err := r.rememberMovingSource(ctx, pm, pod, was.Port, sourceSnapshot); err != nil {
+		return err
+	}
 	pm.Status.Instances[slot].Phase = modelv1alpha1.ModelClaimFailed
 	pm.Status.Instances[slot].Reason = reason
 	if err := r.Status().Update(ctx, pm); err != nil {

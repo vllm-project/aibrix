@@ -193,6 +193,8 @@ belongs in the relevant API or gateway layer.
 
 Before moving a Claim, the controller records the source engine's activation
 ID in a `model.aibrix.ai/pending-stop.<claim-uid>` annotation on the source Pod.
+When it marks a move, it saves any verified ID from the wake check, so a source
+Runtime outage after that check cannot block placement on the destination.
 The Claim's regular reconcile retries cleanup for this marker, including after
 a controller restart. On Claim deletion, the finalizer retries pending stops
 until the source Runtime accepts them or the old instance is gone.

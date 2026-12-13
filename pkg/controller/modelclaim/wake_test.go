@@ -162,6 +162,19 @@ func TestReconcileMovesAnEngineTheRuntimeCouldNotWake(t *testing.T) {
 		roomy.Status.PodIP:   roomySnapshot,
 	}
 	runtime.failWake = true
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object,
+			opts ...client.SubResourceUpdateOption) error {
+			if err := c.SubResource(sub).Update(ctx, obj, opts...); err != nil {
+				return err
+			}
+			claim, ok := obj.(*modelv1alpha1.ModelClaim)
+			if ok && len(claim.Status.Instances) == 1 && claim.Status.Instances[0].Reason == instanceReasonWakeFailed {
+				runtime.snapshotErrOn = map[string]error{sleeper.Status.PodIP: fmt.Errorf("source unavailable")}
+			}
+			return nil
+		},
+	})
 	r.Now = func() time.Time { return time.Date(2026, time.October, 1, 8, 0, 5, 0, time.UTC) }
 
 	reconcileOnce(t, r, pm.Name)
@@ -171,8 +184,13 @@ func TestReconcileMovesAnEngineTheRuntimeCouldNotWake(t *testing.T) {
 	require.Len(t, got.Status.Instances, 1)
 	assert.Equal(t, "warm-2", got.Status.Instances[0].Pod)
 	assert.Equal(t, modelv1alpha1.ModelClaimActivating, got.Status.Instances[0].Phase)
-	require.Len(t, runtime.deactivateCalls, 1, "the engine that could not wake is stopped")
 	assert.Equal(t, []string{roomy.Status.PodIP}, runtime.activatedOn)
+	assert.Empty(t, runtime.deactivateCalls, "cleanup waits while the source Runtime is unavailable")
+	assert.Equal(t, "sleeping-engine", podNamed(t, r, sleeper.Name).Annotations[pendingStopPrefix+string(pm.UID)])
+	delete(runtime.snapshotErrOn, sleeper.Status.PodIP)
+	reconcileOnce(t, r, pm.Name)
+	require.Len(t, runtime.deactivateCalls, 1, "cleanup resumes once the source Runtime answers")
+	assert.Equal(t, "sleeping-engine", runtime.deactivateCalls[0].InstanceID)
 	events := strings.Join(drainEvents(t, r), "\n")
 	assert.Contains(t, events, "Moving")
 	assert.Contains(t, events, "because it could not be woken there")
@@ -729,7 +747,7 @@ func TestMarkingAMoveWritesItAndSaysItOnTheRoute(t *testing.T) {
 	r, runtime, pm := overcommittedSleeper(t)
 	claim := getModel(t, r, pm.Name)
 
-	require.NoError(t, r.markMoving(context.Background(), claim, 0, podNamed(t, r, "warm-1"),
+	require.NoError(t, r.markMoving(context.Background(), claim, 0, podNamed(t, r, "warm-1"), nil,
 		instanceReasonNoRoomToWake, "its card on pod warm-1 is promised more than it has"))
 
 	assert.Empty(t, runtime.deactivateCalls, "marking a move does nothing to the engine")
