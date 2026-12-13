@@ -66,6 +66,12 @@ def build_storage_env() -> List[Dict[str, Any]]:
             storage_type = StorageType.TOS.value
         elif envs.STORAGE_AWS_ACCESS_KEY_ID and envs.STORAGE_AWS_SECRET_ACCESS_KEY:
             storage_type = StorageType.S3.value
+        elif envs.STORAGE_AZURE_CONTAINER and (
+            envs.STORAGE_AZURE_CONNECTION_STRING
+            or envs.STORAGE_AZURE_ACCOUNT_NAME
+            or envs.STORAGE_AZURE_ACCOUNT_URL
+        ):
+            storage_type = StorageType.AZURE.value
         else:
             storage_type = StorageType.LOCAL.value
     storage_type = storage_type.lower()
@@ -86,6 +92,24 @@ def build_storage_env() -> List[Dict[str, Any]]:
         )
         if endpoint:
             env.append({"name": "STORAGE_AWS_ENDPOINT_URL", "value": endpoint})
+    elif storage_type == StorageType.AZURE.value:
+        passthrough = {
+            "STORAGE_AZURE_CONTAINER": envs.STORAGE_AZURE_CONTAINER,
+            "STORAGE_AZURE_ACCOUNT_NAME": envs.STORAGE_AZURE_ACCOUNT_NAME,
+            "STORAGE_AZURE_ENDPOINT_SUFFIX": envs.STORAGE_AZURE_ENDPOINT_SUFFIX,
+            "STORAGE_AZURE_CONNECTION_STRING": envs.STORAGE_AZURE_CONNECTION_STRING,
+            "STORAGE_AZURE_ACCOUNT_KEY": envs.STORAGE_AZURE_ACCOUNT_KEY,
+            "STORAGE_AZURE_SAS_TOKEN": envs.STORAGE_AZURE_SAS_TOKEN,
+        }
+        for name, val in passthrough.items():
+            if val:
+                env.append({"name": name, "value": val})
+        account_url = (
+            os.getenv("WORKER_STORAGE_AZURE_ACCOUNT_URL")
+            or envs.STORAGE_AZURE_ACCOUNT_URL
+        )
+        if account_url:
+            env.append({"name": "STORAGE_AZURE_ACCOUNT_URL", "value": account_url})
     elif storage_type == StorageType.TOS.value:
         passthrough = {
             "STORAGE_TOS_VERSION": envs.STORAGE_TOS_VERSION,
