@@ -753,7 +753,7 @@ func (r *ModelClaimReconciler) ensureActivated(
 	// for that name. No runtime is read for it, since it waits for a claim, not
 	// for room.
 	if r.waitsForModelName(pm, claims, listErr) {
-		return DefaultRequeueDuration, nil
+		return r.period(), nil
 	}
 	load := podLoadFrom(cached)
 	// The account and the ranking are made from the same reading of each
