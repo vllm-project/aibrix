@@ -14,6 +14,7 @@
 
 """Unit tests for BatchStorageAdapter.finalize_job_output_data metastore-based behavior"""
 
+import asyncio
 import json
 import logging
 import time
@@ -39,6 +40,7 @@ from aibrix.batch.job_entity import (
     TypeMeta,
 )
 from aibrix.batch.storage import adapter as adapter_module
+from aibrix.batch.storage import batch_metastore
 from aibrix.batch.storage.adapter import BatchStorageAdapter
 from aibrix.metadata.core import JsonProfiler
 from aibrix.metadata.core.metrics import metrics_names
@@ -49,6 +51,8 @@ from aibrix.storage.base import (
     BaseStorage,
     StorageType,
 )
+from aibrix.storage.redis import RedisStorage
+from tests.fake.redis import FakeRedisClient
 
 
 def create_test_batch_job(
@@ -227,6 +231,208 @@ async def test_read_job_next_input_data_keeps_locking_behavior(mock_storage):
     assert mock_lock.await_count == 2
     assert mock_lock.await_args_list[0].kwargs["expiration_seconds"] == 45
     assert mock_lock.await_args_list[1].kwargs["expiration_seconds"] == 45
+
+
+class _FakeRequestLocks:
+    """Lock state keyed by request index, behind adapter lock keys."""
+
+    def __init__(
+        self,
+        adapter,
+        job,
+        *,
+        done=(),
+        held=(),
+        errors=(),
+        delay_s=0.0,
+        done_errors=(),
+        done_delay_s=0.0,
+    ):
+        self._index_by_key = {
+            adapter._get_request_meta_output_key(job, i): i for i in range(128)
+        }
+        self.done = set(done)
+        self.held = set(held) | self.done
+        self.errors = set(errors)
+        self.delay_s = delay_s
+        self.done_errors = set(done_errors)
+        self.done_delay_s = done_delay_s
+        self.done_in_flight = 0
+        self.max_done_in_flight = 0
+        self.lock_calls: list[int] = []
+        self.done_calls: list[int] = []
+        self.in_flight = 0
+        self.max_in_flight = 0
+
+    async def lock_request(self, key, expiration_seconds):
+        del expiration_seconds
+        index = self._index_by_key[key]
+        self.lock_calls.append(index)
+        self.in_flight += 1
+        self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        try:
+            if self.delay_s:
+                await asyncio.sleep(self.delay_s)
+            if index in self.errors:
+                raise RuntimeError("lock backend down")
+            if index in self.held:
+                return False
+            self.held.add(index)
+            return True
+        finally:
+            self.in_flight -= 1
+
+    async def is_request_done(self, key):
+        index = self._index_by_key[key]
+        self.done_calls.append(index)
+        self.done_in_flight += 1
+        self.max_done_in_flight = max(self.max_done_in_flight, self.done_in_flight)
+        try:
+            if self.done_delay_s:
+                await asyncio.sleep(self.done_delay_s)
+            if index in self.done_errors:
+                raise RuntimeError("metastore read failed")
+            return index in self.done
+        finally:
+            self.done_in_flight -= 1
+
+
+async def _read_with_fake_locks(adapter, job, locks, start_index, prefetch):
+    with (
+        patch.object(adapter_module.envs, "BATCH_INPUT_LOCK_PREFETCH", prefetch),
+        patch(
+            "aibrix.batch.storage.adapter.is_request_locking_supported",
+            return_value=True,
+        ),
+        patch("aibrix.batch.storage.adapter.lock_request", locks.lock_request),
+        patch("aibrix.batch.storage.adapter.is_request_done", locks.is_request_done),
+    ):
+        return [
+            item
+            async for item in adapter.read_job_next_input_data(
+                job, start_index=start_index
+            )
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefetch", [0, 1, 2, 3, 32])
+async def test_read_job_next_input_data_prefetch_keeps_per_line_semantics(
+    mock_storage, prefetch
+):
+    adapter = BatchStorageAdapter(mock_storage)
+    job = create_test_batch_job(total=7)
+    mock_storage.readline_iter.side_effect = _readline_iter_from_lines(
+        [
+            '{"custom_id":"r0"}',
+            "",
+            '{"custom_id":"r1"}',
+            '{"custom_id":"r2"}',
+            "  ",
+            '{"custom_id":"r3"}',
+            '{"custom_id":"r4"}',
+            "",
+            '{"custom_id":"r5"}',
+            '{"custom_id":"r6"}',
+        ]
+    )
+    # r1 and r5 are done, r2 is held by another worker, locking r3 errors.
+    locks = _FakeRequestLocks(adapter, job, done={1, 5}, held={2}, errors={3})
+
+    requests = await _read_with_fake_locks(
+        adapter, job, locks, start_index=1, prefetch=prefetch
+    )
+
+    assert [(r["_request_index"], r["custom_id"], r["_done"]) for r in requests] == [
+        (3, "r3", 1),
+        (4, "r4", 1),
+        (6, "r6", 2),
+    ]
+    assert sorted(locks.lock_calls) == [1, 2, 3, 4, 5, 6]
+    assert locks.done_calls == [1, 2, 5]
+    if prefetch <= 1:
+        assert locks.max_in_flight == 1
+        assert locks.lock_calls == [1, 2, 3, 4, 5, 6]
+
+
+@pytest.mark.asyncio
+async def test_read_job_next_input_data_prefetch_overlaps_lock_round_trips(
+    mock_storage,
+):
+    adapter = BatchStorageAdapter(mock_storage)
+    job = create_test_batch_job(total=64)
+    mock_storage.readline_iter.side_effect = _readline_iter_from_lines(
+        [json.dumps({"custom_id": f"r{i}"}) for i in range(64)]
+    )
+    locks = _FakeRequestLocks(adapter, job, delay_s=0.05)
+
+    started = time.monotonic()
+    requests = await _read_with_fake_locks(
+        adapter, job, locks, start_index=0, prefetch=32
+    )
+    elapsed = time.monotonic() - started
+
+    assert [r["_request_index"] for r in requests] == list(range(64))
+    assert elapsed < 1.0  # Serial locking takes 64 x 50 ms = 3.2 s.
+    assert locks.max_in_flight == 32
+
+
+@pytest.mark.asyncio
+async def test_read_job_next_input_data_prefetch_checks_done_requests_concurrently(
+    mock_storage,
+):
+    adapter = BatchStorageAdapter(mock_storage)
+    job = create_test_batch_job(total=64)
+    mock_storage.readline_iter.side_effect = _readline_iter_from_lines(
+        [json.dumps({"custom_id": f"r{i}"}) for i in range(64)]
+    )
+    # A takeover-like range: every request but the last is already done.
+    locks = _FakeRequestLocks(adapter, job, done=set(range(63)), done_delay_s=0.05)
+
+    started = time.monotonic()
+    requests = await _read_with_fake_locks(
+        adapter, job, locks, start_index=0, prefetch=32
+    )
+    elapsed = time.monotonic() - started
+
+    assert [(r["_request_index"], r["_done"]) for r in requests] == [(63, 63)]
+    assert locks.done_calls == list(range(63))
+    assert elapsed < 1.0  # Serial checks take 63 x 50 ms = 3.15 s.
+    assert locks.max_done_in_flight == 32
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefetch", [1, 32])
+async def test_read_job_next_input_data_done_check_error_keeps_line_order(
+    mock_storage, prefetch
+):
+    adapter = BatchStorageAdapter(mock_storage)
+    job = create_test_batch_job(total=6)
+    mock_storage.readline_iter.side_effect = _readline_iter_from_lines(
+        [json.dumps({"custom_id": f"r{i}"}) for i in range(6)]
+    )
+    # r1 is done, r3 is held and checking it fails; r4 and r5 are free.
+    locks = _FakeRequestLocks(adapter, job, done={1}, held={3}, done_errors={3})
+    yielded = []
+
+    with pytest.raises(RuntimeError, match="metastore read failed"):
+        with (
+            patch.object(adapter_module.envs, "BATCH_INPUT_LOCK_PREFETCH", prefetch),
+            patch(
+                "aibrix.batch.storage.adapter.is_request_locking_supported",
+                return_value=True,
+            ),
+            patch("aibrix.batch.storage.adapter.lock_request", locks.lock_request),
+            patch(
+                "aibrix.batch.storage.adapter.is_request_done", locks.is_request_done
+            ),
+        ):
+            async for item in adapter.read_job_next_input_data(job, start_index=0):
+                yielded.append((item["_request_index"], item["_done"]))
+
+    # Same as the serial path: requests before the failed line are yielded,
+    # requests after it are not.
+    assert yielded == [(0, 0), (2, 1)]
 
 
 @pytest.mark.asyncio
@@ -495,6 +701,7 @@ async def test_finalize_job_output_data_corrects_counts_from_metastore(mock_stor
                 # Verify list_metastore_keys was called with correct prefix
                 mock_list_keys.assert_called_once_with(
                     f"batch:{batch_job.job_id}:done/",
+                    delimiter="/",
                     limit=1000,
                     continuation_token=None,
                 )
@@ -580,7 +787,40 @@ async def test_finalize_job_output_data_handles_missing_metadata(mock_storage):
                     batch_job.status.request_counts.failed == 1
                 )  # only idx 2 had error
 
-                # Should only delete metadata for existing keys (idx 0 and 2)
+                # Should delete metadata for all listed keys, including idx 1
+                assert mock_delete_metadata.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_finalize_job_output_data_deletes_pending_markers(mock_storage):
+    """A marker still holding the lock is left out of the output but deleted."""
+    adapter = BatchStorageAdapter(mock_storage)
+    batch_job = create_test_batch_job(job_id="job-pending", total=2)
+
+    expected_keys = [
+        f"batch:{batch_job.job_id}:done/0",
+        f"batch:{batch_job.job_id}:done/1",
+    ]
+
+    with patch(
+        "aibrix.batch.storage.adapter.list_metastore_keys", new_callable=AsyncMock
+    ) as mock_list_keys:
+        with patch(
+            "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
+        ) as mock_get_metadata:
+            with patch(
+                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
+            ) as mock_delete_metadata:
+                mock_list_keys.return_value = (expected_keys, None)
+                mock_get_metadata.side_effect = [
+                    ("output:etag0", True),  # idx 0: done
+                    ("processing", True),  # idx 1: still locked
+                ]
+                mock_storage.complete_multipart_upload.return_value = None
+
+                await adapter.finalize_job_output_data(batch_job)
+
+                assert batch_job.status.request_counts.completed == 1
                 assert mock_delete_metadata.call_count == 2
 
 
@@ -669,10 +909,12 @@ async def test_finalize_job_output_data_handles_paginated_key_batches(mock_stora
                     f"batch:{batch_job.job_id}:done/",
                 )
                 assert mock_list_keys.await_args_list[0].kwargs == {
+                    "delimiter": "/",
                     "limit": 1000,
                     "continuation_token": None,
                 }
                 assert mock_list_keys.await_args_list[1].kwargs == {
+                    "delimiter": "/",
                     "limit": 1000,
                     "continuation_token": "page-2",
                 }
@@ -696,6 +938,64 @@ async def test_finalize_job_output_data_handles_paginated_key_batches(mock_stora
                 error_parts = error_call[0][2]
                 assert error_parts == [{"etag": "etag10", "part_number": 10}]
                 assert mock_delete_metadata.call_count == 4
+
+
+class _RangeRecordingRedis(FakeRedisClient):
+    """Fake Redis that records which sorted sets were read by range."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ranged_keys: list[str] = []
+
+    async def zrange(self, key, *args, **kwargs):
+        self.ranged_keys.append(key)
+        return await super().zrange(key, *args, **kwargs)
+
+    async def zrevrange(self, key, *args, **kwargs):
+        self.ranged_keys.append(key)
+        return await super().zrevrange(key, *args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_finalize_job_output_data_lists_redis_markers_from_job_index(
+    mock_storage, monkeypatch
+):
+    """Finalize must find a job's markers through that job's index, not by
+    reading timestamps:all, which holds every key in the metastore."""
+    fake_redis = _RangeRecordingRedis()
+    metastore = RedisStorage()
+
+    async def fake_get_redis():
+        return fake_redis
+
+    monkeypatch.setattr(metastore, "_get_redis", fake_get_redis)
+    monkeypatch.setattr(batch_metastore, "p_metastore", metastore)
+
+    adapter = BatchStorageAdapter(mock_storage)
+    batch_job = create_test_batch_job(job_id="job-redis", total=2)
+    other_job = create_test_batch_job(job_id="job-other")
+    for job, index, is_error in [
+        (batch_job, 0, False),
+        (batch_job, 1, True),
+        (other_job, 0, False),
+    ]:
+        await batch_metastore.set_metadata(
+            adapter._get_request_meta_output_key(job, index),
+            adapter._get_request_meta_output_val(is_error, f"etag-{index}"),
+        )
+    fake_redis.ranged_keys.clear()
+    mock_storage.complete_multipart_upload.return_value = None
+
+    await adapter.finalize_job_output_data(batch_job)
+
+    assert "timestamps:all" not in fake_redis.ranged_keys
+    assert "timestamps:batch:job-redis:done" in fake_redis.ranged_keys
+    assert batch_job.status.request_counts.completed == 1
+    assert batch_job.status.request_counts.failed == 1
+    # Finalize consumes this job's markers and leaves the other job's alone.
+    assert "batch:job-redis:done/0" not in fake_redis.objects
+    assert "batch:job-redis:done/1" not in fake_redis.objects
+    assert "batch:job-other:done/0" in fake_redis.objects
 
 
 @pytest.mark.asyncio

@@ -249,7 +249,13 @@ func TestMetricRoleFilters(t *testing.T) {
 	require.True(t, isPrefillOnlyMetric(metrics.TimeToFirstTokenSeconds))
 	require.False(t, isPrefillOnlyMetric(metrics.GenerationTokenTotal))
 	require.True(t, isDecodeOnlyMetric(metrics.TimePerOutputTokenSeconds))
+	require.True(t, isDecodeOnlyMetric(metrics.InterTokenLatencySeconds))
+	require.True(t, isDecodeOnlyMetric(metrics.RequestTimePerOutputTokenSeconds))
 	require.False(t, isDecodeOnlyMetric(metrics.PromptTokenTotal))
+
+	all := (&Store{}).getAllAvailableMetrics()
+	require.Contains(t, all, metrics.InterTokenLatencySeconds)
+	require.Contains(t, all, metrics.RequestTimePerOutputTokenSeconds)
 }
 
 func TestShouldSkipMetric(t *testing.T) {
@@ -259,9 +265,13 @@ func TestShouldSkipMetric(t *testing.T) {
 	}
 
 	require.True(t, shouldSkipMetric(named("llm-prefill-0"), metrics.TimePerOutputTokenSeconds))
+	require.True(t, shouldSkipMetric(named("llm-prefill-0"), metrics.InterTokenLatencySeconds))
+	require.True(t, shouldSkipMetric(named("llm-prefill-0"), metrics.RequestTimePerOutputTokenSeconds))
 	require.True(t, shouldSkipMetric(named("llm-decode-0"), metrics.TimeToFirstTokenSeconds))
 	require.False(t, shouldSkipMetric(named("llm-prefill-0"), metrics.TimeToFirstTokenSeconds))
 	require.False(t, shouldSkipMetric(named("llm-decode-0"), metrics.TimePerOutputTokenSeconds))
+	require.False(t, shouldSkipMetric(named("llm-decode-0"), metrics.InterTokenLatencySeconds))
+	require.False(t, shouldSkipMetric(named("llm-decode-0"), metrics.RequestTimePerOutputTokenSeconds))
 
 	// Static-discovery pods carry the role only in the label.
 	require.True(t, shouldSkipMetric(labeled("prefill"), metrics.TimePerOutputTokenSeconds))
@@ -481,15 +491,8 @@ func TestSyncRunningRequestsGloballyExportsGaugeRemoteReader(t *testing.T) {
 }
 
 func TestEmitMetricToPrometheus_HistogramAlsoEmitsQuantiles(t *testing.T) {
-	registry := prometheus.NewRegistry()
-	originalRegisterer := prometheus.DefaultRegisterer
-	originalGatherer := prometheus.DefaultGatherer
-	prometheus.DefaultRegisterer = registry
-	prometheus.DefaultGatherer = registry
-	t.Cleanup(func() {
-		prometheus.DefaultRegisterer = originalRegisterer
-		prometheus.DefaultGatherer = originalGatherer
-	})
+	registry, restore := metrics.SwapDefaultRegistryForTest()
+	t.Cleanup(restore)
 
 	var gaugeMetricNames []string
 	originalGaugeFn := metrics.SetGaugeMetricFnForTest
@@ -1805,6 +1808,119 @@ func TestUpdateThroughputToksPerS_UsesRoleLabel(t *testing.T) {
 	require.False(t, ok)
 }
 
+func seedPodGaugeLifecycleMetrics(t *testing.T, store *Store, pod *Pod, model, sourceMetric, derivedMetric string) {
+	t.Helper()
+	extra := map[string]string{"model_name": model}
+	rawValue := &metrics.SimpleMetricValue{Value: 3, Labels: extra}
+	metrics.EmitMetricToPrometheus(&types.RoutingContext{Model: model}, pod.Pod, metrics.NumRequestsRunning, rawValue, extra)
+	require.NoError(t, store.updatePodRecord(pod, model, metrics.NumRequestsRunning, metrics.PodModelMetricScope, rawValue))
+
+	rateCalculator.mu.Lock()
+	rateCalculator.history[rateHistoryKey(pod, model, sourceMetric)] = []MetricSnapshot{{Value: 1000, Timestamp: time.Now().Add(-time.Second)}}
+	rateCalculator.mu.Unlock()
+	sourceValue := &metrics.SimpleMetricValue{Value: 1100, Labels: extra}
+	store.updateThroughputToksPerS(pod, model, sourceMetric, sourceValue)
+	require.NoError(t, store.updatePodRecord(pod, model, sourceMetric, metrics.PodModelMetricScope, sourceValue))
+	derived, ok := pod.ModelMetrics.Load(store.getPodModelMetricName(model, derivedMetric))
+	require.True(t, ok)
+	require.Equal(t, extra, derived.Value.GetLabelValues())
+
+	histogramValue := &metrics.HistogramMetricValue{
+		Sum: 1.2, Count: 2, Buckets: map[string]float64{"0.300000": 0, "0.800000": 2, "+Inf": 2}, Labels: extra,
+	}
+	metrics.EmitMetricToPrometheus(&types.RoutingContext{Model: model}, pod.Pod, metrics.TimeToFirstTokenSeconds, histogramValue, extra)
+	require.NoError(t, store.updatePodRecord(pod, model, metrics.TimeToFirstTokenSeconds, metrics.PodModelMetricScope, histogramValue))
+
+	for _, metricName := range []string{metrics.NumRequestsRunning, derivedMetric, metrics.TimeToFirstTokenSeconds + "_p50"} {
+		family := metricFamilyFromHTTP(t, scrapeGatewayMetrics(t).Body, metricName)
+		_, ok := gaugeValueForLabels(family, map[string]string{
+			"namespace": pod.Namespace, "pod": pod.Name, "model": model,
+		})
+		require.True(t, ok, "%s must be exported before the pod lifecycle event", metricName)
+	}
+}
+
+func TestDeletePodRemovesRawAndDerivedGauges(t *testing.T) {
+	store := NewForTest()
+	original := requestTrackerTestPod("prefill-gauge-delete", "inference", "old-model", "10.0.0.1")
+	original.Status.Phase = v1.PodRunning
+	store.addPod(original)
+	pod, ok := store.metaPods.Load(utils.GeneratePodKey(original.Namespace, original.Name))
+	require.True(t, ok)
+	purgeRateHistory(t, pod)
+	seedPodGaugeLifecycleMetrics(t, store, pod, "old-model", metrics.PromptTokenTotal, metrics.AvgPromptThroughputToksPerS)
+
+	store.deletePod(original)
+
+	for _, metricName := range []string{metrics.NumRequestsRunning, metrics.AvgPromptThroughputToksPerS, metrics.TimeToFirstTokenSeconds + "_p50"} {
+		family := metricFamilyFromHTTP(t, scrapeGatewayMetrics(t).Body, metricName)
+		_, ok := gaugeValueForLabels(family, map[string]string{
+			"namespace": original.Namespace, "pod": original.Name, "model": "old-model",
+		})
+		require.False(t, ok, "%s must not survive pod deletion", metricName)
+	}
+}
+
+func TestUpdatePodRemovesRelabeledRawAndDerivedGauges(t *testing.T) {
+	store := NewForTest()
+	original := requestTrackerTestPod("decode-gauge-relabel", "inference", "old-model", "10.0.0.1")
+	original.Status.Phase = v1.PodRunning
+	store.addPod(original)
+	pod, ok := store.metaPods.Load(utils.GeneratePodKey(original.Namespace, original.Name))
+	require.True(t, ok)
+	purgeRateHistory(t, pod)
+	seedPodGaugeLifecycleMetrics(t, store, pod, "old-model", metrics.GenerationTokenTotal, metrics.AvgGenerationThroughputToksPerS)
+
+	updated := original.DeepCopy()
+	updated.Labels[constants.ModelLabelName] = "new-model"
+	store.updatePod(original, updated)
+
+	for _, metricName := range []string{metrics.NumRequestsRunning, metrics.AvgGenerationThroughputToksPerS, metrics.TimeToFirstTokenSeconds + "_p50"} {
+		family := metricFamilyFromHTTP(t, scrapeGatewayMetrics(t).Body, metricName)
+		_, ok := gaugeValueForLabels(family, map[string]string{
+			"namespace": original.Namespace, "pod": original.Name, "model": "old-model",
+		})
+		require.False(t, ok, "%s must not survive a model relabel", metricName)
+	}
+
+	pod, ok = store.metaPods.Load(utils.GeneratePodKey(updated.Namespace, updated.Name))
+	require.True(t, ok)
+	seedPodGaugeLifecycleMetrics(t, store, pod, "new-model", metrics.GenerationTokenTotal, metrics.AvgGenerationThroughputToksPerS)
+}
+
+func TestUpdatePodKeepsGaugesWhenModelUnchanged(t *testing.T) {
+	store := NewForTest()
+	original := requestTrackerTestPod("prefill-gauge-update", "inference", "model", "10.0.0.1")
+	original.Status.Phase = v1.PodRunning
+	store.addPod(original)
+	pod, ok := store.metaPods.Load(utils.GeneratePodKey(original.Namespace, original.Name))
+	require.True(t, ok)
+	purgeRateHistory(t, pod)
+	seedPodGaugeLifecycleMetrics(t, store, pod, "model", metrics.PromptTokenTotal, metrics.AvgPromptThroughputToksPerS)
+
+	updated := original.DeepCopy()
+	updated.Status.PodIP = "10.0.0.2"
+	store.updatePod(original, updated)
+
+	metricNames := []string{metrics.NumRequestsRunning, metrics.AvgPromptThroughputToksPerS, metrics.TimeToFirstTokenSeconds + "_p50"}
+	for _, metricName := range metricNames {
+		family := metricFamilyFromHTTP(t, scrapeGatewayMetrics(t).Body, metricName)
+		_, ok := gaugeValueForLabels(family, map[string]string{
+			"namespace": original.Namespace, "pod": original.Name, "model": "model",
+		})
+		require.True(t, ok, "%s must survive an unrelated pod update", metricName)
+	}
+
+	store.deletePod(updated)
+	for _, metricName := range metricNames {
+		family := metricFamilyFromHTTP(t, scrapeGatewayMetrics(t).Body, metricName)
+		_, ok := gaugeValueForLabels(family, map[string]string{
+			"namespace": original.Namespace, "pod": original.Name, "model": "model",
+		})
+		require.False(t, ok, "%s must be removed when the updated pod is deleted before another scrape", metricName)
+	}
+}
+
 // fakeQuarantine quarantines the pods named in the set.
 type fakeQuarantine map[string]bool
 
@@ -1939,6 +2055,15 @@ func scrapeGatewayMetrics(t *testing.T) *httptest.ResponseRecorder {
 	return recorder
 }
 
+// scrapeHandler renders a /metrics response from an isolated test registry.
+func scrapeHandler(t *testing.T, handler http.Handler) *httptest.ResponseRecorder {
+	t.Helper()
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	require.Equal(t, http.StatusOK, recorder.Code)
+	return recorder
+}
+
 // metricFamilyFromHTTP parses a /metrics response and returns the named family,
 // nil when the endpoint does not export it at all.
 func metricFamilyFromHTTP(t *testing.T, body io.Reader, metricName string) *dto.MetricFamily {
@@ -2014,13 +2139,17 @@ func TestUpdateRealtimeRunningRequestsDrainRate1m_ExportsDrainRateGauge(t *testi
 			pod := namespacedTestPod(testNamespace, tt.podName)
 			pod.Labels = tt.labels
 			pod.Annotations = tt.annotations
+			pod.Status.PodIP = "10.0.0.1"
+			pod.Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}
+			store.metaPods.Store(utils.GeneratePodKey(pod.Namespace, pod.Name), pod)
 
 			seedCompletedRequestsHistory(t, pod, 0, 30*time.Second)
 			atomic.StoreInt64(&pod.completedRequests, 30) // 30 completions over the ~30s window
 
 			store.updateRealtimeRunningRequestsDrainRate1m(pod)
+			handler := runningRequestsMetricsHandler(t, store)
 
-			family := metricFamilyFromHTTP(t, scrapeGatewayMetrics(t).Body, metrics.RealtimeRunningRequestsDrainRate1m)
+			family := metricFamilyFromHTTP(t, scrapeHandler(t, handler).Body, metrics.RealtimeRunningRequestsDrainRate1m)
 			require.NotNil(t, family, "the gateway /metrics response must export %s", metrics.RealtimeRunningRequestsDrainRate1m)
 			require.Equal(t, dto.MetricType_GAUGE, family.GetType())
 
@@ -2043,6 +2172,9 @@ func TestUpdateRealtimeRunningRequestsDrainRate1m_ZeroRateReportsZeroOnSameSerie
 	store := &Store{}
 	pod := namespacedTestPod(testNamespace, "drain-gauge-zero")
 	pod.Labels = map[string]string{constants.ModelLabelName: "test-model-zero"}
+	pod.Status.PodIP = "10.0.0.1"
+	pod.Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}
+	store.metaPods.Store(utils.GeneratePodKey(pod.Namespace, pod.Name), pod)
 
 	wantLabels := map[string]string{
 		"namespace":   testNamespace,
@@ -2055,8 +2187,9 @@ func TestUpdateRealtimeRunningRequestsDrainRate1m_ZeroRateReportsZeroOnSameSerie
 	seedCompletedRequestsHistory(t, pod, 0, 30*time.Second)
 	atomic.StoreInt64(&pod.completedRequests, 30)
 	store.updateRealtimeRunningRequestsDrainRate1m(pod)
+	handler := runningRequestsMetricsHandler(t, store)
 
-	family := metricFamilyFromHTTP(t, scrapeGatewayMetrics(t).Body, metrics.RealtimeRunningRequestsDrainRate1m)
+	family := metricFamilyFromHTTP(t, scrapeHandler(t, handler).Body, metrics.RealtimeRunningRequestsDrainRate1m)
 	value, ok := gaugeValueForLabels(family, wantLabels)
 	require.True(t, ok, "the series must be exported before the rate reaches zero")
 	require.InDelta(t, 1.0, value, 0.05)
@@ -2065,7 +2198,7 @@ func TestUpdateRealtimeRunningRequestsDrainRate1m_ZeroRateReportsZeroOnSameSerie
 	seedCompletedRequestsHistory(t, pod, 30, 30*time.Second)
 	store.updateRealtimeRunningRequestsDrainRate1m(pod)
 
-	family = metricFamilyFromHTTP(t, scrapeGatewayMetrics(t).Body, metrics.RealtimeRunningRequestsDrainRate1m)
+	family = metricFamilyFromHTTP(t, scrapeHandler(t, handler).Body, metrics.RealtimeRunningRequestsDrainRate1m)
 	value, ok = gaugeValueForLabels(family, wantLabels)
 	require.True(t, ok, "the series must stay exported when the rate reaches zero")
 	require.Equal(t, 0.0, value)

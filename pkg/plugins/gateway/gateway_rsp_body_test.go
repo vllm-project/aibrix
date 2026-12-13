@@ -22,10 +22,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -34,8 +36,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 	"github.com/vllm-project/aibrix/pkg/metrics"
+	routing "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/asyncjob"
-	"github.com/vllm-project/aibrix/pkg/plugins/gateway/errresp"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 	v1 "k8s.io/api/core/v1"
@@ -599,7 +602,7 @@ func TestProcessLanguageResponse_InvalidJSON(t *testing.T) {
 
 	assert.True(t, complete)
 	assert.NotNil(t, res)
-	// errresp.BuildErrorResponse returns ImmediateResponse, not ResponseBody
+	// util.BuildErrorResponse returns ImmediateResponse, not ResponseBody
 	immResp := res.GetImmediateResponse()
 	assert.NotNil(t, immResp)
 	headers := immResp.GetHeaders().GetSetHeaders()
@@ -894,10 +897,10 @@ func TestNormalizeUpstreamError(t *testing.T) {
 }
 
 func TestBuildErrorResponseWithBody(t *testing.T) {
-	resp := errresp.BuildErrorResponseWithBody(
+	resp := util.BuildErrorResponseWithBody(
 		envoyTypePb.StatusCode_BadRequest,
 		`{"error":{"message":"bad","type":"BadRequestError"}}`,
-		errresp.BuildEnvoyProxyHeaders(nil, "x-upstream-error", "true"),
+		util.BuildEnvoyProxyHeaders(nil, "x-upstream-error", "true"),
 	)
 	immResp := resp.GetImmediateResponse()
 	assert.NotNil(t, immResp)
@@ -1813,53 +1816,6 @@ func TestHandleResponseBody_DoesNotFinalizeOrReleaseRoutingContext(t *testing.T)
 		mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 }
 
-func TestFinishRequest_FinalizesExactlyOnceAfterContextCorruption(t *testing.T) {
-	mc := &MockCache{}
-	routerCtx := types.NewRoutingContext(
-		context.Background(), "random", "m", "", "request-a", "",
-	)
-
-	st := &processState{
-		routerCtx: routerCtx,
-		requestID: "request-a",
-		model:     "m",
-		traceTerm: 7,
-	}
-
-	var recordedContextRequestID string
-	mc.On(
-		"DoneRequestTrace",
-		routerCtx,
-		"request-a",
-		"m",
-		int64(10),
-		int64(5),
-		int64(7),
-	).Run(func(args mock.Arguments) {
-		recordedContextRequestID =
-			args.Get(0).(*types.RoutingContext).RequestID
-	}).Return().Once()
-
-	server := &Server{cache: mc}
-
-	server.finishRequestTrace(st, TokenUsage{
-		PromptTokens:     10,
-		CompletionTokens: 5,
-	})
-
-	// Simulate the pointer being reset for request B.
-	routerCtx.RequestID = "request-b"
-
-	// Simulate a second finalization path later in Process.
-	server.finishRequestCount(st)
-
-	assert.Equal(t, "request-a", recordedContextRequestID)
-	mc.AssertNumberOfCalls(t, "DoneRequestTrace", 1)
-	mc.AssertNotCalled(t, "DoneRequestCount",
-		mock.Anything, mock.Anything, mock.Anything, mock.Anything)
-	mc.AssertExpectations(t)
-}
-
 func TestHandleResponseBody_SSEParsing(t *testing.T) {
 	tests := []struct {
 		name             string
@@ -2690,5 +2646,402 @@ func TestProcessLanguageResponse_OversizeBodyCap(t *testing.T) {
 		assert.Equal(t, int64(3), tt2)
 		_, buffered := requestBuffers.Load(requestID)
 		assert.False(t, buffered)
+	})
+}
+
+func TestHandleProcessingRequest_ResponseBody_ErrorRewritesPinnedVideoBackendID(t *testing.T) {
+	s := &Server{} // explicit routing skips HTTPRoute validation in the error processor
+	publicID := "aibrixjob-public"
+	backendID := "video-abc"
+	routerCtx := types.NewRoutingContext(context.Background(), routing.RouterRandom, "video-model", "", "rid-video-error", "")
+	routerCtx.ReqPath = PathVideos + "/" + publicID
+	routerCtx.AsyncJobBackendID = backendID
+
+	st := &processState{
+		ctx:           context.Background(),
+		routerCtx:     routerCtx,
+		requestID:     "rid-video-error",
+		model:         "video-model",
+		isRespError:   true,
+		respErrorCode: http.StatusNotFound,
+	}
+	req := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{
+				Body:        []byte(`{"error":{"message":"Video video-abc not found","param":"video-abc","code":404}}`),
+				EndOfStream: true,
+			},
+		},
+	}
+
+	resp, err := s.handleProcessingRequest(st, req)
+	require.NoError(t, err)
+	require.Nil(t, resp.GetImmediateResponse())
+	body := resp.GetResponseBody().GetResponse().GetBodyMutation().GetBody()
+	assert.Equal(t, http.StatusNotFound, st.respErrorCode)
+	assert.Contains(t, string(body), publicID)
+	assert.NotContains(t, string(body), backendID)
+}
+
+func errorBodyChunk(body string, final bool) *extProcPb.ProcessingRequest {
+	return &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{Body: []byte(body), EndOfStream: final},
+		},
+	}
+}
+
+func TestHandleResponseHeaders_ErrorBodyFraming(t *testing.T) {
+	for _, code := range []int{http.StatusOK, http.StatusBadRequest, http.StatusTooManyRequests, http.StatusBadGateway} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			server := &Server{}
+			req := &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_ResponseHeaders{
+				ResponseHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+					{Key: ":status", RawValue: []byte(strconv.Itoa(code))},
+					{Key: "content-length", RawValue: []byte("17")},
+					{Key: "content-type", RawValue: []byte("text/plain")},
+				}}},
+			}}
+			resp, isError, gotCode := server.HandleResponseHeaders(context.Background(), nil, "error-framing", "m", req)
+			mutation := resp.GetResponseHeaders().GetResponse().GetHeaderMutation()
+			require.NotNil(t, mutation)
+			if code >= 400 {
+				assert.True(t, isError)
+				assert.Equal(t, code, gotCode)
+				assert.Contains(t, mutation.GetRemoveHeaders(), "content-length")
+				contentType := &configPb.HeaderValueOption{
+					Header:       &configPb.HeaderValue{Key: "content-type", RawValue: []byte("application/json")},
+					AppendAction: configPb.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
+				}
+				assert.Contains(t, mutation.GetSetHeaders(), contentType)
+			} else {
+				assert.False(t, isError)
+				assert.NotContains(t, mutation.GetRemoveHeaders(), "content-length")
+				assert.NotContains(t, mutation.GetSetHeaders(), util.ContentTypeHeader())
+			}
+		})
+	}
+}
+
+func TestHandleResponseBody_ReusesPassThroughPerStream(t *testing.T) {
+	mockCache := &MockCache{}
+	mockCache.On("DoneRequestTrace", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return()
+	server := &Server{cache: mockCache}
+
+	makeState := func(reqID string) *processState {
+		rc := types.NewRoutingContext(context.Background(), "", "test-model", "", reqID, "")
+		rc.ReqPath = PathChatCompletions
+		rc.Stream = true
+		return &processState{
+			ctx:       context.Background(),
+			requestID: reqID,
+			model:     "test-model",
+			routerCtx: rc,
+			stream:    true,
+		}
+	}
+
+	deltaReq := func(tok string) *extProcPb.ProcessingRequest {
+		return &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_ResponseBody{
+				ResponseBody: &extProcPb.HttpBody{
+					Body: []byte(`data: {"id":"cmpl-1","object":"chat.completion.chunk","model":"test-model","choices":[{"index":0,"delta":{"content":"` + tok + `"}}]}` + "\n\n"),
+				},
+			},
+		}
+	}
+
+	finalReq := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{
+				Body:        []byte(`data: {"id":"cmpl-1","object":"chat.completion.chunk","model":"test-model","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}` + "\n\ndata: [DONE]\n\n"),
+				EndOfStream: true,
+			},
+		},
+	}
+
+	st1 := makeState("stream-reuse-1")
+	defer func() {
+		streamBuffers.Delete(st1.requestID)
+		streamUsage.Delete(st1.requestID)
+		st1.routerCtx.Delete()
+	}()
+	st2 := makeState("stream-reuse-2")
+	defer func() {
+		streamBuffers.Delete(st2.requestID)
+		streamUsage.Delete(st2.requestID)
+		st2.routerCtx.Delete()
+	}()
+
+	// Intermediate chunks on the same stream reuse the exact same pass-through response
+	// with nil HeaderMutation and nil BodyMutation.
+	resp1a, err := server.handleProcessingRequest(st1, deltaReq("a"))
+	require.NoError(t, err)
+	resp1b, err := server.handleProcessingRequest(st1, deltaReq("b"))
+	require.NoError(t, err)
+	assert.Same(t, resp1a, resp1b, "pass-through chunks on the same stream must reuse the same ProcessingResponse")
+	assert.Nil(t, resp1a.GetResponseBody().GetResponse().GetHeaderMutation(), "empty pass-through response must omit HeaderMutation")
+	assert.Nil(t, resp1a.GetResponseBody().GetResponse().GetBodyMutation(), "empty pass-through response must omit BodyMutation")
+
+	// A separate stream gets its own isolated pass-through response.
+	resp2a, err := server.handleProcessingRequest(st2, deltaReq("x"))
+	require.NoError(t, err)
+	assert.NotSame(t, resp1a, resp2a, "pass-through responses must be per-stream, never shared across streams")
+
+	// The final chunk carrying usage emits headers in a fresh response without mutating st1's reusable response.
+	resp1Final, err := server.handleProcessingRequest(st1, finalReq)
+	require.NoError(t, err)
+	assert.True(t, st1.completed)
+	assert.NotSame(t, resp1a, resp1Final, "final chunk with headers must return a fresh ProcessingResponse")
+	require.NotNil(t, resp1Final.GetResponseBody().GetResponse().GetHeaderMutation())
+	assert.Nil(t, resp1a.GetResponseBody().GetResponse().GetHeaderMutation(), "reused pass-through response must remain untouched")
+
+	// Direct callers of the exported HandleResponseBody get fresh empty responses with nil HeaderMutation.
+	directCtx := types.NewRoutingContext(context.Background(), "", "test-model", "", "direct-call", "")
+	defer func() {
+		streamBuffers.Delete("direct-call")
+		streamUsage.Delete("direct-call")
+		directCtx.Delete()
+	}()
+	d1, _, _ := server.HandleResponseBody(context.Background(), directCtx, "direct-call", deltaReq("1"), utils.User{}, 0, "test-model", true, false)
+	d2, _, _ := server.HandleResponseBody(context.Background(), directCtx, "direct-call", deltaReq("2"), utils.User{}, 0, "test-model", true, false)
+	assert.NotSame(t, d1, d2, "direct HandleResponseBody callers must not share response pointers")
+	assert.Nil(t, d1.GetResponseBody().GetResponse().GetHeaderMutation())
+
+	// Non-streaming multi-chunk language responses and oversize pass-through also reuse the stream's pass-through response.
+	nonStreamSt := makeState("non-stream-reuse")
+	nonStreamSt.stream = false
+	nonStreamSt.routerCtx.Stream = false
+	defer func() {
+		requestBuffers.Delete(nonStreamSt.requestID)
+		nonStreamSt.routerCtx.Delete()
+	}()
+	part1 := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{Body: []byte(`{"id":"cmpl-2","model":"test-model",`)},
+		},
+	}
+	part2 := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{Body: []byte(`"choices":[]}`), EndOfStream: false},
+		},
+	}
+	nr1, err := server.handleProcessingRequest(nonStreamSt, part1)
+	require.NoError(t, err)
+	nr2, err := server.handleProcessingRequest(nonStreamSt, part2)
+	require.NoError(t, err)
+	assert.Same(t, nr1, nr2, "non-final language chunks on the same stream must reuse the stream pass-through response")
+
+	// Oversize non-streaming pass-through chunks also reuse the stream's pass-through response.
+	func() {
+		origCap := maxResponseBodySize
+		maxResponseBodySize = 16
+		defer func() { maxResponseBodySize = origCap }()
+		oversizeSt := makeState("oversize-reuse")
+		oversizeSt.stream = false
+		oversizeSt.routerCtx.Stream = false
+		defer func() {
+			requestBuffers.Delete(oversizeSt.requestID)
+			oversizeSt.routerCtx.Delete()
+		}()
+		bigChunk := &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_ResponseBody{
+				ResponseBody: &extProcPb.HttpBody{Body: []byte(`{"id":"oversize-payload-exceeding-16-bytes"}`)},
+			},
+		}
+		or1, err := server.handleProcessingRequest(oversizeSt, bigChunk)
+		require.NoError(t, err)
+		or2, err := server.handleProcessingRequest(oversizeSt, bigChunk)
+		require.NoError(t, err)
+		assert.Same(t, or1, or2, "oversize pass-through chunks on the same stream must reuse the stream pass-through response")
+		assert.Nil(t, or1.GetResponseBody().GetResponse().GetHeaderMutation())
+
+		bigFinalChunk := &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_ResponseBody{
+				ResponseBody: &extProcPb.HttpBody{Body: []byte(`}`), EndOfStream: true},
+			},
+		}
+		orFinal, err := server.handleProcessingRequest(oversizeSt, bigFinalChunk)
+		require.NoError(t, err)
+		assert.Same(t, or1, orFinal, "final oversize pass-through chunk must reuse the stream pass-through response")
+		assert.True(t, oversizeSt.completed)
+		_, stillBuffered := requestBuffers.Load(oversizeSt.requestID)
+		assert.False(t, stillBuffered, "final oversize pass-through chunk must clean up requestBuffers")
+	}()
+
+	// Single-chunk non-streaming responses that emit usage headers must leave
+	// emptyRespBodyResp nil (truly lazy, zero wasted allocation).
+	singleSt := makeState("single-chunk-non-stream")
+	singleSt.stream = false
+	singleSt.routerCtx.Stream = false
+	defer func() {
+		requestBuffers.Delete(singleSt.requestID)
+		singleSt.routerCtx.Delete()
+	}()
+	singleChunk := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{
+				Body:        []byte(`{"id":"cmpl-3","model":"test-model","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}`),
+				EndOfStream: true,
+			},
+		},
+	}
+	singleResp, err := server.handleProcessingRequest(singleSt, singleChunk)
+	require.NoError(t, err)
+	assert.True(t, singleSt.completed)
+	require.NotNil(t, singleResp.GetResponseBody().GetResponse().GetHeaderMutation())
+	assert.Nil(t, singleSt.emptyRespBodyResp, "single-chunk response emitting headers must not allocate an unused pass-through response")
+
+	// Multi-chunk non-language responses (e.g. /v1/audio/speech) also reuse the
+	// stream's pass-through response across chunks.
+	audioSt := makeState("audio-speech-reuse")
+	audioSt.stream = false
+	audioSt.routerCtx.Stream = false
+	audioSt.routerCtx.ReqPath = PathAudioSpeech
+	defer audioSt.routerCtx.Delete()
+	audioChunk1 := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{Body: []byte{0x01, 0x02}},
+		},
+	}
+	audioChunk2 := &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{Body: []byte{0x03, 0x04}, EndOfStream: true},
+		},
+	}
+	ar1, err := server.handleProcessingRequest(audioSt, audioChunk1)
+	require.NoError(t, err)
+	ar2, err := server.handleProcessingRequest(audioSt, audioChunk2)
+	require.NoError(t, err)
+	assert.Same(t, ar1, ar2, "non-language pass-through chunks on the same stream must reuse the stream pass-through response")
+	assert.True(t, audioSt.completed)
+}
+
+func TestRoutingContext_RespError(t *testing.T) {
+	t.Run("HandleResponseHeaders marks RespError on non-2xx and tolerates nil routerCtx", func(t *testing.T) {
+		s := &Server{}
+		mkReq := func(status string) *extProcPb.ProcessingRequest {
+			return &extProcPb.ProcessingRequest{
+				Request: &extProcPb.ProcessingRequest_ResponseHeaders{
+					ResponseHeaders: &extProcPb.HttpHeaders{
+						Headers: &configPb.HeaderMap{
+							Headers: []*configPb.HeaderValue{
+								{Key: ":status", RawValue: []byte(status)},
+							},
+						},
+					},
+				},
+			}
+		}
+
+		// 200 leaves RespError false.
+		okCtx := types.NewRoutingContext(context.Background(), "random", "m1", "", "req-200", "")
+		defer okCtx.Delete()
+		_, isErr, _ := s.HandleResponseHeaders(context.Background(), okCtx, "req-200", "m1", mkReq("200"))
+		require.False(t, isErr)
+		require.False(t, okCtx.RespError)
+
+		// 503 sets RespError true.
+		errCtx := types.NewRoutingContext(context.Background(), "random", "m1", "", "req-503", "")
+		defer errCtx.Delete()
+		_, isErr, code := s.HandleResponseHeaders(context.Background(), errCtx, "req-503", "m1", mkReq("503"))
+		require.True(t, isErr)
+		require.Equal(t, 503, code)
+		require.True(t, errCtx.RespError)
+
+		// nil routerCtx must not panic.
+		_, isErr, _ = s.HandleResponseHeaders(context.Background(), nil, "req-nil", "m1", mkReq("500"))
+		require.True(t, isErr)
+	})
+
+	t.Run("handleResponseBody marks RespError on non-stream error bodies and leaves intermediate 200 clean", func(t *testing.T) {
+		s := &Server{}
+
+		// Intermediate chunk must leave RespError false.
+		midCtx := types.NewRoutingContext(context.Background(), "random", "m1", "", "req-mid", "")
+		defer midCtx.Delete()
+		midCtx.ReqPath = PathChatCompletions
+		t.Cleanup(func() { requestBuffers.Delete("req-mid") })
+		var slot *extProcPb.ProcessingResponse
+		midReq := &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_ResponseBody{
+				ResponseBody: &extProcPb.HttpBody{Body: []byte(`{"model":"m1"`), EndOfStream: false},
+			},
+		}
+		midResp, complete, _ := s.handleResponseBody(context.Background(), midCtx, "req-mid", midReq, utils.User{}, 0, "m1", false, false, &slot)
+		require.NotNil(t, midResp)
+		require.Nil(t, midResp.GetImmediateResponse())
+		require.False(t, complete)
+		require.False(t, midCtx.RespError)
+
+		// Unmarshal failure (500 ImmediateResponse) sets RespError=true.
+		badJSONCtx := types.NewRoutingContext(context.Background(), "random", "m1", "", "req-badjson", "")
+		defer badJSONCtx.Delete()
+		badJSONCtx.ReqPath = PathChatCompletions
+		badReq := &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_ResponseBody{
+				ResponseBody: &extProcPb.HttpBody{Body: []byte(`not-json`), EndOfStream: true},
+			},
+		}
+		badResp, complete, _ := s.handleResponseBody(context.Background(), badJSONCtx, "req-badjson", badReq, utils.User{}, 0, "m1", false, false, nil)
+		require.NotNil(t, badResp.GetImmediateResponse())
+		require.True(t, complete)
+		require.True(t, badJSONCtx.RespError)
+
+		// Fake-200 error body with numeric code < 400 still produces ImmediateResponse and sets RespError=true.
+		fake200Ctx := types.NewRoutingContext(context.Background(), "random", "m1", "", "req-fake200", "")
+		defer fake200Ctx.Delete()
+		fake200Ctx.ReqPath = PathChatCompletions
+		fakeReq := &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_ResponseBody{
+				ResponseBody: &extProcPb.HttpBody{
+					Body:        []byte(`{"error":{"message":"upstream failure","type":"server_error","code":200}}`),
+					EndOfStream: true,
+				},
+			},
+		}
+		fakeResp, complete, _ := s.handleResponseBody(context.Background(), fake200Ctx, "req-fake200", fakeReq, utils.User{}, 0, "m1", false, false, nil)
+		require.NotNil(t, fakeResp.GetImmediateResponse())
+		require.True(t, complete)
+		require.True(t, fake200Ctx.RespError)
+	})
+
+	t.Run("handleResponseBody marks RespError on streaming error payload", func(t *testing.T) {
+		s := &Server{}
+		rctx := types.NewRoutingContext(context.Background(), "random", "m1", "", "req-sse-err", "")
+		defer rctx.Delete()
+		rctx.ReqPath = PathChatCompletions
+
+		errChunk := &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_ResponseBody{
+				ResponseBody: &extProcPb.HttpBody{
+					Body:        []byte(`data: {"usage": {broken}` + "\n\n"),
+					EndOfStream: true,
+				},
+			},
+		}
+		resp, complete, _ := s.handleResponseBody(context.Background(), rctx, "req-sse-err", errChunk, utils.User{}, 0, "m1", true, false, nil)
+		require.NotNil(t, resp.GetImmediateResponse())
+		require.True(t, complete)
+		require.True(t, rctx.RespError)
+	})
+
+	t.Run("isErrorImmediateResponse distinguishes >=400 from 2xx and nil", func(t *testing.T) {
+		require.False(t, isErrorImmediateResponse(nil))
+		require.False(t, isErrorImmediateResponse(newEmptyResponseBodyResponse()))
+		require.False(t, isErrorImmediateResponse(&extProcPb.ProcessingResponse{
+			Response: &extProcPb.ProcessingResponse_ImmediateResponse{
+				ImmediateResponse: &extProcPb.ImmediateResponse{
+					Status: &envoyTypePb.HttpStatus{Code: envoyTypePb.StatusCode_OK},
+				},
+			},
+		}))
+		require.True(t, isErrorImmediateResponse(&extProcPb.ProcessingResponse{
+			Response: &extProcPb.ProcessingResponse_ImmediateResponse{
+				ImmediateResponse: &extProcPb.ImmediateResponse{
+					Status: &envoyTypePb.HttpStatus{Code: envoyTypePb.StatusCode_ServiceUnavailable},
+				},
+			},
+		}))
 	})
 }

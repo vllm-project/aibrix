@@ -4,6 +4,16 @@
   "title": "AIBrix Helm Chart Values Schema",
   "description": "Schema for validating AIBrix Helm chart values",
   "properties": {
+    "openTelemetry": {
+      "type": "object",
+      "properties": {
+        "exportTimeoutMs": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Envoy OTLP gRPC export timeout in milliseconds. Zero omits the override."
+        }
+      }
+    },
     "controllerManager": {
       "type": "object",
       "properties": {
@@ -224,7 +234,7 @@
                   "properties": {
                     "image": {
                       "type": "string",
-                      "pattern": "^([a-zA-Z0-9.-]+(:\\d+)?/)?([a-zA-Z0-9._/-]+):([a-zA-Z0-9._-]+)$"
+                      "pattern": "^([a-zA-Z0-9.-]+(:\\d+)?/)?([a-zA-Z0-9._/-]+):([a-zA-Z0-9._-]+)(@sha256:[0-9a-f]{64})?$"
                     },
                     "resources": {
                       "$ref": "#/$defs/resourceRequirements"
@@ -236,7 +246,7 @@
                   "properties": {
                     "image": {
                       "type": "string",
-                      "pattern": "^([a-zA-Z0-9.-]+(:\\d+)?/)?([a-zA-Z0-9._/-]+):([a-zA-Z0-9._-]+)$"
+                      "pattern": "^([a-zA-Z0-9.-]+(:\\d+)?/)?([a-zA-Z0-9._/-]+):([a-zA-Z0-9._-]+)(@sha256:[0-9a-f]{64})?$"
                     },
                     "resources": {
                       "$ref": "#/$defs/resourceRequirements"

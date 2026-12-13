@@ -552,3 +552,41 @@ func TestProcessFailsFastAfterBufferedMessageWinsTheTie(t *testing.T) {
 		}()
 	}
 }
+
+// TestProcessOnceReturnsRecvErrorBufferedBesideAPrefillFailure is the other
+// half of the tie: what Envoy already delivered is not a message but the end
+// of the stream. The error is the stream's real outcome, so it wins over the
+// fail-fast wakeup, which must not answer a stream that is already gone.
+//
+// As in the test above both cases of the outer select are ready and the choice
+// between them is random, so the round is repeated: either arm must end the
+// stream with the receive error and send nothing.
+func TestProcessOnceReturnsRecvErrorBufferedBesideAPrefillFailure(t *testing.T) {
+	const rounds = 20
+
+	for i := 0; i < rounds; i++ {
+		func() {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			s, _ := newFailFastServer(t)
+			srv := newBlockingProcessServer(ctx)
+			st := newFailFastState(ctx)
+
+			st.recvCh = make(chan recvResult, 1)
+			st.recvCh <- recvResult{err: status.Error(codes.Internal, "envoy closed the stream")}
+			st.routerCtx.SetPrefillFailure(&types.PrefillFailure{
+				Class:   pd.PrefillFailureTransport,
+				Message: "dial tcp: connect: connection refused",
+				At:      time.Now(),
+			})
+
+			err := s.processOnce(srv, st)
+
+			require.Error(t, err, "round %d", i)
+			assert.Equal(t, codes.Internal, status.Code(err), "round %d: the receive error must be the outcome", i)
+			assert.Empty(t, srv.sentResponses(), "round %d: nothing may be sent on a stream that has ended", i)
+			assert.False(t, st.prefillFailFastDone, "round %d: the failure was never acted on", i)
+		}()
+	}
+}

@@ -236,6 +236,7 @@ class _CapacityScaledConcurrencyController:
         self._full_max_limit = max(int(full_max_limit), 1)
         self._capacity = capacity
         self._capacity_limit = 0
+        self._available: Optional[int] = None
         self._apply_capacity(capacity.count)
 
     @property
@@ -273,8 +274,44 @@ class _CapacityScaledConcurrencyController:
             (self._full_max_limit * available + self._configured_capacity - 1)
             // self._configured_capacity,
         )
+        # Read before set_max_limit, which clamps the limit to the new maximum.
+        # Scaling a limit that clamping has already lowered would apply the
+        # capacity ratio twice.
+        previous_limit = self._controller.limit()
         self._capacity_limit = scaled_limit
         self._controller.set_max_limit(scaled_limit)
+        previous_available = self._available
+        self._available = available
+        if (
+            not isinstance(self._controller, LLMAdaptiveConcurrencyController)
+            or previous_available is None
+            or available == previous_available
+        ):
+            return
+        # The limit tracks concurrency per available endpoint, so it has to move
+        # in both directions. Scaling only on a rise would ratchet: a drop
+        # leaves the limit alone whenever it already sits below the scaled max,
+        # and the recovery then multiplies that same limit by
+        # available / previous_available. Each readiness flap would add about
+        # 1 / N, pushing an overloaded engine back toward its cap.
+        if available > previous_available:
+            # Readiness arrives one replica at a time, so the initial limit is
+            # often the first replica count. Scale the limit with the added
+            # capacity instead of probing back up from it.
+            floor_limit = max(previous_limit, available)
+            if previous_available > 0:
+                floor_limit = max(
+                    floor_limit,
+                    (previous_limit * available + previous_available - 1)
+                    // previous_available,
+                )
+            self._controller.raise_limit_floor(floor_limit)
+        elif previous_available > 0:
+            # Round the decrease down and the increase up, so a flap settles
+            # instead of drifting a request per cycle in either direction.
+            self._controller.lower_limit_ceiling(
+                previous_limit * available // previous_available
+            )
 
 
 class DispatchEngine:

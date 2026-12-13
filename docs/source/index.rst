@@ -95,6 +95,7 @@ Documentation
    features/gateway-routing/semantic-router.rst
    features/gateway-routing/omni.rst
    features/gateway-routing/external-replica-routing.rst
+   features/gateway-routing/canary-routing.rst
 
 .. toctree::
    :maxdepth: 1

@@ -59,8 +59,13 @@ const (
 	asyncJobTargetKindPod = "pod"
 
 	// defaultAsyncJobTTL bounds how long a pinned pod identity is remembered
-	// when the backend does not report an expiry of its own.
+	// when the backend does not report an expiry of its own. Operators can
+	// override it with envAsyncJobDefaultTTL.
 	defaultAsyncJobTTL = 7 * 24 * time.Hour
+
+	// envAsyncJobDefaultTTL overrides defaultAsyncJobTTL, as a Go duration
+	// (e.g. "24h"). A backend-reported expires_at is still used as given.
+	envAsyncJobDefaultTTL = "AIBRIX_ASYNC_JOB_DEFAULT_TTL"
 
 	// AsyncJobOwnerShared is the scope of requests that carry no user identity.
 	// The gateway's static bearer token names no principal, so those requests
@@ -208,7 +213,8 @@ type AsyncJobRegistration struct {
 	BackendJobID string
 	Pod          *v1.Pod
 	// ExpiresAt is the backend's own expiry when it reported one, and is used
-	// exactly as reported. Only an absent expiry gets defaultAsyncJobTTL; an
+	// exactly as reported. Only an absent expiry gets the registry's default
+	// TTL (defaultAsyncJobTTL unless envAsyncJobDefaultTTL overrides it); an
 	// expiry that has already elapsed is refused rather than extended.
 	ExpiresAt time.Time
 }
@@ -318,6 +324,7 @@ type asyncJobRegistryCore struct {
 	pods        podResolver
 	now         func() time.Time
 	newPublicID func() (string, error)
+	defaultTTL  time.Duration
 }
 
 func newAsyncJobRegistryCore(store asyncJobStore, pods podResolver) *asyncJobRegistryCore {
@@ -326,6 +333,7 @@ func newAsyncJobRegistryCore(store asyncJobStore, pods podResolver) *asyncJobReg
 		pods:        pods,
 		now:         time.Now,
 		newPublicID: newAsyncJobPublicID,
+		defaultTTL:  defaultAsyncJobTTL,
 	}
 }
 
@@ -333,6 +341,7 @@ func newAsyncJobRegistryCore(store asyncJobStore, pods podResolver) *asyncJobReg
 // and standalone development. It must not be used by a multi-replica gateway.
 type memoryAsyncJobRegistry struct {
 	*asyncJobRegistryCore
+	warnOnce sync.Once
 }
 
 func newMemoryAsyncJobRegistry(pods podResolver) *memoryAsyncJobRegistry {
@@ -359,6 +368,12 @@ var (
 )
 
 func (r *memoryAsyncJobRegistry) Register(ctx context.Context, reg AsyncJobRegistration) (AsyncJobRecord, error) {
+	// Warn on first use rather than at startup: a gateway without Redis that
+	// never serves the Videos API has nothing to warn about.
+	r.warnOnce.Do(func() {
+		klog.Warning("async jobs are registered in process-local memory because the gateway has no Redis: " +
+			"jobs are visible only to this gateway replica and are lost when it restarts. Configure Redis for multi-replica or durable use.")
+	})
 	return r.register(ctx, reg)
 }
 
@@ -402,7 +417,7 @@ func (r *asyncJobRegistryCore) register(ctx context.Context, reg AsyncJobRegistr
 	now := r.now()
 	expiresAt := reg.ExpiresAt
 	if expiresAt.IsZero() {
-		expiresAt = now.Add(defaultAsyncJobTTL)
+		expiresAt = now.Add(r.defaultTTL)
 	}
 	// A backend expiry is applied as reported, never stretched: a job the backend
 	// says is already over has no output left to route to, and giving it the
@@ -855,10 +870,15 @@ func newRedisAsyncJobStore(client redis.Cmdable) *redisAsyncJobStore {
 // only. Production gateways use the Redis implementation so every replica sees
 // the same records.
 func NewAsyncJobRegistryForClient(client *redis.Client, pods podResolver) AsyncJobRegistry {
+	ttl := utils.LoadEnvDuration(envAsyncJobDefaultTTL, defaultAsyncJobTTL)
 	if client == nil {
-		return newMemoryAsyncJobRegistry(pods)
+		r := newMemoryAsyncJobRegistry(pods)
+		r.defaultTTL = ttl
+		return r
 	}
-	return newRedisAsyncJobRegistry(asyncJobStoreClient(client), pods)
+	r := newRedisAsyncJobRegistry(asyncJobStoreClient(client), pods)
+	r.defaultTTL = ttl
+	return r
 }
 
 // asyncJobStoreClient derives the client the store uses from the gateway's

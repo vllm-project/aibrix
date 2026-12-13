@@ -473,10 +473,11 @@ def install_request_lock_retry_harness(
 
     async def fake_list_metastore_keys(
         prefix: str,
+        delimiter=None,
         limit: int = 1000,
         continuation_token=None,
     ):
-        del continuation_token
+        del delimiter, continuation_token
         purge_all_expired()
         keys = sorted(key for key in lock_state if key.startswith(prefix))
         return keys[:limit], None

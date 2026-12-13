@@ -70,7 +70,14 @@ type runtimeModelWakeRequester struct {
 	now   func() time.Time
 }
 
-func NewRuntimeModelWakeRequester(client *http.Client, port int, pods kubernetes.Interface) *runtimeModelWakeRequester {
+// NewRuntimeModelWakeRequester returns a ModelWakeRequester that wakes engines
+// through the runtime, or through a request written on the pod when the
+// engine's controller wakes engines itself.
+func NewRuntimeModelWakeRequester(client *http.Client, port int, pods kubernetes.Interface) ModelWakeRequester {
+	return newRuntimeModelWakeRequester(client, port, pods)
+}
+
+func newRuntimeModelWakeRequester(client *http.Client, port int, pods kubernetes.Interface) *runtimeModelWakeRequester {
 	if client == nil {
 		client = &http.Client{Timeout: modelClaimWakeTimeout}
 	}

@@ -230,9 +230,12 @@ class DiscoveryEndpointSource:
                 return
 
             if new_urls and self._shared_client is None:
+                # The pool is built once, on first discovery, while endpoints
+                # keep growing. Dispatch concurrency already bounds in-flight
+                # requests, so a fixed connection cap only adds PoolTimeouts.
                 self._shared_client = create_batch_runtime_http_client(
                     f"discovery-source-{self._model}-batch-runtime-http",
-                    max_connections=max(len(new_urls), 1) * 100,
+                    max_connections=None,
                     limit_per_host=100,
                 )
 

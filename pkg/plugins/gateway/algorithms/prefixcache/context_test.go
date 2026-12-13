@@ -28,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vllm-project/aibrix/pkg/cache"
@@ -301,5 +302,57 @@ func TestPrefixCacheLocalTokenizationCompatibility(t *testing.T) {
 				ctx.Delete()
 			}
 		}
+	}
+}
+
+// Both modes count a request whose body gave no prompt text, so a request shape the prompt-text
+// rules miss is visible whichever index the router uses.
+func TestPrefixCacheTokenizeCountsEmptyPromptText(t *testing.T) {
+	require.NoError(t, initializePrefixCacheMetrics())
+	metrics := getPrefixCacheMetrics()
+	require.NotNil(t, metrics)
+	for _, kvSync := range []bool{false, true} {
+		mode := "local-index"
+		if kvSync {
+			mode = "kv-sync"
+		}
+		t.Run(mode, func(t *testing.T) {
+			r, pods := newPrefixContextRouter(t, tokenizer.NewCharacterTokenizer(), kvSync)
+			model := "empty-prompt-" + mode
+			counter := metrics.prefixCacheRoutingTextFallbacks.WithLabelValues(model, routingFallbackEmptyText)
+			before := testutil.ToFloat64(counter)
+
+			ctx := types.NewRoutingContext(context.Background(), RouterPrefixCache, model, "", "empty-prompt", "")
+			ctx.ReqPath = "/v1/completions"
+			ctx.ReqBody = []byte(`{"model":"` + model + `","max_tokens":5}`)
+			if kvSync {
+				_, _ = r.kvSyncRouter.tokenize(ctx, pods)
+			} else {
+				_, _ = r.tokenize(ctx, pods)
+			}
+			assert.Equal(t, before+1, testutil.ToFloat64(counter))
+
+			// A request with prompt text is not counted.
+			ctx = types.NewRoutingContext(context.Background(), RouterPrefixCache, model, "hello", "with-prompt", "")
+			ctx.ReqPath = "/v1/completions"
+			ctx.ReqBody = []byte(`{"model":"` + model + `","prompt":"hello"}`)
+			if kvSync {
+				_, _ = r.kvSyncRouter.tokenize(ctx, pods)
+			} else {
+				_, _ = r.tokenize(ctx, pods)
+			}
+			assert.Equal(t, before+1, testutil.ToFloat64(counter))
+
+			// A multipart upload has no JSON prompt text, and that is not a missed shape.
+			ctx = types.NewRoutingContext(context.Background(), RouterPrefixCache, model, "", "multipart", "")
+			ctx.ReqPath = "/v1/audio/transcriptions"
+			ctx.ReqBody = []byte("--boundary\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n" + model + "\r\n--boundary--\r\n")
+			if kvSync {
+				_, _ = r.kvSyncRouter.tokenize(ctx, pods)
+			} else {
+				_, _ = r.tokenize(ctx, pods)
+			}
+			assert.Equal(t, before+1, testutil.ToFloat64(counter))
+		})
 	}
 }

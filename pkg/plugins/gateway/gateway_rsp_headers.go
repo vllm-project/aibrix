@@ -23,7 +23,7 @@ import (
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
-	"github.com/vllm-project/aibrix/pkg/plugins/gateway/errresp"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/types"
 )
 
@@ -39,10 +39,10 @@ func (s *Server) HandleResponseHeaders(ctx context.Context, routerCtx *types.Rou
 	var processingErrorCode int
 
 	headers := []*configPb.HeaderValueOption{}
-	headers = errresp.BuildEnvoyProxyHeaders(headers, HeaderWentIntoReqHeaders, "true", HeaderRequestID, requestID)
+	headers = util.BuildEnvoyProxyHeaders(headers, HeaderWentIntoReqHeaders, "true", HeaderRequestID, requestID)
 	suppressRoutingDiagnostics := routerCtx != nil && routerCtx.ConfigProfile != nil && routerCtx.ConfigProfile.AuthoritativeRoutingPolicy
 	if routerCtx != nil && routerCtx.HasRouted() && !suppressRoutingDiagnostics {
-		headers = errresp.BuildEnvoyProxyHeaders(headers,
+		headers = util.BuildEnvoyProxyHeaders(headers,
 			HeaderRoutingStrategy, string(routerCtx.Algorithm),
 			HeaderTargetPod, routerCtx.TargetPod().Name,
 			HeaderTargetPodIP, routerCtx.TargetAddress())
@@ -82,9 +82,12 @@ func (s *Server) HandleResponseHeaders(ctx context.Context, routerCtx *types.Rou
 			// the point at which the registry record becomes garbage. Failing to
 			// remove it is reported to the client so the DELETE can be retried.
 			if delResp := s.maybeDeleteVideoJobAfterDelete(ctx, routerCtx, code); delResp != nil {
+				if routerCtx != nil && (isProcessingError || isErrorImmediateResponse(delResp)) {
+					routerCtx.RespError = true
+				}
 				return delResp, isProcessingError, processingErrorCode
 			}
-			headers = errresp.BuildEnvoyProxyHeaders(headers, headerValue.Key, string(headerValue.RawValue))
+			headers = util.BuildEnvoyProxyHeaders(headers, headerValue.Key, string(headerValue.RawValue))
 			break
 		}
 	}
@@ -97,6 +100,9 @@ func (s *Server) HandleResponseHeaders(ctx context.Context, routerCtx *types.Rou
 		removeHeaders = []string{"content-length"}
 	}
 	if isProcessingError {
+		if routerCtx != nil {
+			routerCtx.RespError = true
+		}
 		// Error normalization can change the body length. In Streamed mode these
 		// headers are already downstream when the final body chunk is processed.
 		removeHeaders = []string{"content-length"}

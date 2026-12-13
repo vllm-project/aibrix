@@ -250,4 +250,22 @@ spec:
         path: /filter_chains/0/filters/{{- if gt (int .Values.gateway.clientTrafficPolicy.connection.connectionLimit.value) 0 }}1{{- else }}0{{- end }}/typed_config/preserve_external_request_id
         value: {{ .Values.gateway.envoyPatchPolicy.preserveExternalRequestID }}
     {{- end }}
+    {{- $exportTimeoutMs := int (.Values.openTelemetry.exportTimeoutMs | default 0) }}
+    {{- if and .Values.openTelemetry.enable (gt $exportTimeoutMs 0) }}
+    {{- /* Envoy v1.37.2's OTLP gRPC exporter does not pass grpc_service.timeout
+    to its async client. The internal router consumes this metadata instead. */}}
+    {{- range $listener, $enabled := dict "http" .Values.gateway.http.enabled "https" .Values.gateway.tls.enabled }}
+    {{- if $enabled }}
+    - type: type.googleapis.com/envoy.config.listener.v3.Listener
+      name: {{ $.Release.Namespace }}/{{ include "aibrix.fullname" $ }}-eg/{{ $listener }}
+      operation:
+        op: add
+        jsonPath: '$..filters[?(@.name == "envoy.filters.network.http_connection_manager")].typed_config.tracing.provider.typed_config.grpc_service'
+        path: /initial_metadata
+        value:
+          - key: x-envoy-upstream-rq-timeout-ms
+            value: {{ $exportTimeoutMs | quote }}
+    {{- end }}
+    {{- end }}
+    {{- end }}
 {{- end }}

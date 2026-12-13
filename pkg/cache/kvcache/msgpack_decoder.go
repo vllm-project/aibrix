@@ -205,7 +205,8 @@ type eventFields func(name string, pos int) (any, bool)
 
 func arrayFields(arr []interface{}) eventFields {
 	return func(_ string, pos int) (any, bool) {
-		if pos < len(arr) {
+		// A negative position marks a field only map-encoded events carry.
+		if pos >= 0 && pos < len(arr) {
 			return arr[pos], true
 		}
 		return nil, false
@@ -258,7 +259,7 @@ func parseEvent(tag EventType, fields eventFields) (KVEvent, error) {
 // parseBlockStored parses a BlockStored event:
 // [tag, block_hashes, parent_block_hash, token_ids, block_size, lora_id,
 // medium, lora_name, extra_keys, group_idx, kv_cache_spec_kind,
-// kv_cache_spec_sliding_window, locality].
+// kv_cache_spec_sliding_window, locality, ownership].
 func parseBlockStored(fields eventFields) (KVEvent, error) {
 	v, _ := fields("block_hashes", 1)
 	blockHashes, err := toBlockHashSlice(v)
@@ -304,7 +305,7 @@ func parseBlockStored(fields eventFields) (KVEvent, error) {
 
 	err = setOptionalFields(fields, []optionalField{
 		{"lora_id", 5, func(v any) (err error) { ev.LoraID, err = toInt64Ptr(v); return }},
-		{"medium", 6, func(v any) (err error) { ev.Medium, err = toMediumPtr(v); return }},
+		{"medium", 6, func(v any) (err error) { ev.Medium, err = toStringPtr(v); return }},
 		{"lora_name", 7, func(v any) (err error) { ev.LoraName, err = toStringPtr(v); return }},
 		{"extra_keys", 8, func(v any) (err error) { ev.ExtraKeys, err = toExtraKeys(v); return }},
 		{"group_idx", 9, func(v any) (err error) { ev.GroupIdx, err = toInt64Ptr(v); return }},
@@ -314,6 +315,9 @@ func parseBlockStored(fields eventFields) (KVEvent, error) {
 			return
 		}},
 		{"locality", 12, func(v any) (err error) { ev.Locality, err = toStringPtr(v); return }},
+		{"ownership", 13, func(v any) (err error) { ev.Ownership, err = toStringPtr(v); return }},
+		// SGLang only, map-encoded.
+		{"cache_salt", -1, func(v any) (err error) { ev.CacheSalt, err = toStringPtr(v); return }},
 	})
 	if err != nil {
 		return nil, err
@@ -378,7 +382,7 @@ func parseTokenIDs(raw []interface{}) ([]uint32, error) {
 }
 
 // parseBlockRemoved parses a BlockRemoved event:
-// [tag, block_hashes, medium, group_idx, locality].
+// [tag, block_hashes, medium, group_idx, locality, ownership].
 func parseBlockRemoved(fields eventFields) (KVEvent, error) {
 	v, _ := fields("block_hashes", 1)
 	blockHashes, err := toBlockHashSlice(v)
@@ -392,9 +396,10 @@ func parseBlockRemoved(fields eventFields) (KVEvent, error) {
 	}
 
 	err = setOptionalFields(fields, []optionalField{
-		{"medium", 2, func(v any) (err error) { ev.Medium, err = toMediumPtr(v); return }},
+		{"medium", 2, func(v any) (err error) { ev.Medium, err = toStringPtr(v); return }},
 		{"group_idx", 3, func(v any) (err error) { ev.GroupIdx, err = toInt64Ptr(v); return }},
 		{"locality", 4, func(v any) (err error) { ev.Locality, err = toStringPtr(v); return }},
+		{"ownership", 5, func(v any) (err error) { ev.Ownership, err = toStringPtr(v); return }},
 	})
 	if err != nil {
 		return nil, err
@@ -614,36 +619,6 @@ func toStringPtr(v any) (*string, error) {
 	default:
 		return nil, fmt.Errorf("expected string, got %T", v)
 	}
-}
-
-// SGLang names two storage tiers differently from vLLM (its StorageMedium),
-// and the decoder reports them under vLLM's names, so every consumer sees one
-// name per tier: a check for "CPU" also holds for SGLang's host memory.
-// EXTERNAL, which has no vLLM name, passes through unchanged until #3490
-// decides how it scores.
-const (
-	sglangMediumCPUPinned = "CPU_PINNED"
-	sglangMediumDisk      = "DISK"
-	mediumCPU             = "CPU"     // vLLM's MEDIUM_CPU
-	mediumStorage         = "STORAGE" // vLLM's MEDIUM_STORAGE
-)
-
-// toMediumPtr reads a medium as toStringPtr does and maps SGLang's host-memory
-// and disk tiers to vLLM's names.
-func toMediumPtr(v any) (*string, error) {
-	medium, err := toStringPtr(v)
-	if err != nil || medium == nil {
-		return medium, err
-	}
-	switch *medium {
-	case sglangMediumCPUPinned:
-		normalized := mediumCPU
-		return &normalized, nil
-	case sglangMediumDisk:
-		normalized := mediumStorage
-		return &normalized, nil
-	}
-	return medium, nil
 }
 
 func parseUint32(v any) (uint32, error) {

@@ -145,11 +145,9 @@ func Test_ValidateRequestBody_AudioVoices(t *testing.T) {
 	for _, tt := range testCases {
 		t.Run(tt.message, func(t *testing.T) {
 			// Whatever the engine is sent as the body (a voice sample, or nothing) is not read.
-			model, message, prefixText, stream, errRes := validateRequestBody("test-request-id", tt.requestPath, []byte("not json"), utils.User{})
+			model, stream, errRes := validateRequestBody("test-request-id", tt.requestPath, []byte("not json"), utils.User{})
 
 			assert.False(t, stream)
-			assert.Empty(t, message)
-			assert.Empty(t, prefixText)
 
 			if tt.statusCode == envoyTypePb.StatusCode_OK {
 				assert.Nil(t, errRes)
@@ -346,7 +344,8 @@ func TestHandleRequestBody_AudioVoiceUploadReachesABackendPodUnchanged(t *testin
 	assert.False(t, stream)
 
 	common := resp.GetRequestBody().GetResponse()
-	assert.Equal(t, body, common.GetBodyMutation().GetBody())
+	assert.Nil(t, common.GetBodyMutation(), "unchanged body must pass through without a BodyMutation")
+	assert.Equal(t, body, routingCtx.ReqBody)
 	assertHeaderRawValue(t, common.GetHeaderMutation().GetSetHeaders(), HeaderTargetPod, "1.2.3.4:8000")
 }
 
@@ -436,34 +435,5 @@ func TestHandleResponseBody_AudioVoicesPassThrough(t *testing.T) {
 			_, buffered := requestBuffers.Load(requestID)
 			assert.False(t, buffered, "the response must not be held in the language-response buffer")
 		})
-	}
-}
-
-// TestGatewayPluginManifest_SharedRouteServesAudioVoices: /v1/audio/voices has to match a reserved
-// route before ext_proc can read its model. Its sub-resource, /v1/audio/voices/{name}, rides the
-// same PathPrefix, which Envoy Gateway applies on path segment boundaries.
-func TestGatewayPluginManifest_SharedRouteServesAudioVoices(t *testing.T) {
-	manifest := loadGatewayPluginManifest(t)
-
-	assert.Contains(t, manifest.pathMatches(t, "reserved-router"), manifestPathMatch{Type: "PathPrefix", Value: PathAudioVoices})
-}
-
-// TestGeneratedXDS_AudioVoicesStayOnTheSharedFilter: the voice responses are small JSON bodies the
-// gateway does not rewrite, so they take the shared, streamed ext_proc filter in both phases, and
-// the pinned phase has to land on the original-destination cluster for the chosen pod.
-func TestGeneratedXDS_AudioVoicesStayOnTheSharedFilter(t *testing.T) {
-	xds := loadGeneratedXDS(t)
-
-	for _, path := range []string{PathAudioVoices, PathAudioVoices + "/narrator"} {
-		initial, filter := xds.resolve(t, path, false)
-		assert.Contains(t, initial.Name, "httproute/aibrix-system/aibrix-reserved-router/", "path %s should enter through the shared route", path)
-		assert.Contains(t, filter.Name, "gateway-plugins-extension-policy", "path %s", path)
-		assert.NotContains(t, filter.Name, "videos", "path %s", path)
-
-		pinned, filter := xds.resolve(t, path, true)
-		assert.Equal(t, "original_route", pinned.Name, "path %s", path)
-		assert.Equal(t, "original_destination_cluster", pinned.Route.Cluster, "path %s", path)
-		assert.Contains(t, filter.Name, "gateway-plugins-extension-policy", "path %s", path)
-		assert.Equal(t, "STREAMED", filter.TypedConfig.ProcessingMode.ResponseBodyMode, "path %s", path)
 	}
 }

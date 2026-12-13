@@ -105,6 +105,13 @@ DOWNLOADER_AWS_SECRET_ACCESS_KEY = os.getenv("AWS_SECRET_ACCESS_KEY")
 DOWNLOADER_AWS_ENDPOINT_URL = os.getenv("AWS_ENDPOINT_URL")
 DOWNLOADER_AWS_REGION = os.getenv("AWS_REGION")
 
+# Staged parts read ahead while completing a small-parts multipart upload.
+# Separate from StorageConfig.max_session_concurrency, which bounds a storage
+# session's own operations. Values <= 1 read one staged part at a time.
+STORAGE_PART_PREFETCH_CONCURRENCY = int(
+    os.getenv("AIBRIX_STORAGE_PART_PREFETCH_CONCURRENCY", "64")
+)
+
 # Storage TOS Envs
 STORAGE_TOS_VERSION = os.getenv("STORAGE_TOS_VERSION", "v2")
 STORAGE_TOS_ACCESS_KEY = os.getenv("STORAGE_TOS_ACCESS_KEY")
@@ -139,6 +146,9 @@ BATCH_JOB_POOL_SIZE = int(os.getenv("AIBRIX_BATCH_JOB_POOL_SIZE", "10"))
 BATCH_ERROR_INJECTION_ENABLED = _is_true(
     os.getenv("AIBRIX_BATCH_ERROR_INJECTION_ENABLED", "0")
 )
+# Number of job input requests whose locks are acquired concurrently ahead of
+# processing. Values <= 1 lock one request at a time.
+BATCH_INPUT_LOCK_PREFETCH = int(os.getenv("AIBRIX_BATCH_INPUT_LOCK_PREFETCH", "32"))
 # Controls how many additional times a batch job runtime session retries the
 # provision/reconnect bracket after a session setup failure.
 BATCH_SESSION_RETRY_ATTEMPTS = int(

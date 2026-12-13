@@ -26,6 +26,8 @@ logger = init_logger(__name__)
 class RedisPipeline(Protocol):
     def get(self, name: bytes | str | memoryview) -> Any: ...
 
+    def exists(self, *names: bytes | str | memoryview) -> Any: ...
+
     def smembers(self, name: bytes | str | memoryview) -> Any: ...
 
     def set(
@@ -160,6 +162,16 @@ class AsyncRedis(Protocol):
         name: bytes | str | memoryview,
         value: bytes | bytearray | memoryview | str | int | float,
     ) -> Optional[float]: ...
+
+    async def zcard(self, name: bytes | str | memoryview) -> Any: ...
+
+    async def zscan(
+        self,
+        name: bytes | str | memoryview,
+        cursor: int = 0,
+        match: str | None = None,
+        count: int | None = None,
+    ) -> tuple[int, list[tuple[Any, Any]]]: ...
 
     async def zrem(
         self,

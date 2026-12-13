@@ -21,13 +21,25 @@ kubectl label deployment -n $NAMESPACE $DEPLOYMENT \
 
 if [ "$ENGINE" = "sglang" ]; then
     # Each SGLang DP rank binds the event and replay ports plus its rank, so
-    # the replay range starts after the DP_SIZE event ports.
+    # the replay range starts after the DP_SIZE event ports. The pod labels
+    # tell the gateway how many ranks to subscribe to and where their replay
+    # ports start.
     REPLAY_PORT=$((5557 + DP_SIZE))
     kubectl patch deployment -n "$NAMESPACE" "$DEPLOYMENT" --type='json' -p='[
       {
         "op": "add",
         "path": "/spec/template/metadata/labels/model.aibrix.ai~1kv-events-enabled",
         "value": "true"
+      },
+      {
+        "op": "add",
+        "path": "/spec/template/metadata/labels/model.aibrix.ai~1kv-events-dp-size",
+        "value": "'"$DP_SIZE"'"
+      },
+      {
+        "op": "add",
+        "path": "/spec/template/metadata/labels/model.aibrix.ai~1kv-events-replay-port",
+        "value": "'"$REPLAY_PORT"'"
       },
       {
         "op": "add",
@@ -50,10 +62,6 @@ if [ "$ENGINE" = "sglang" ]; then
     ]'
     echo "SGLang reads these settings from its command line. Add these flags to the launch command:"
     echo "  --kv-events-config '{\"publisher\":\"zmq\",\"endpoint\":\"tcp://*:5557\",\"replay_endpoint\":\"tcp://*:$REPLAY_PORT\"}' --page-size 16"
-    if [ "$DP_SIZE" -gt 1 ]; then
-        echo "Warning: with dp-size $DP_SIZE the gateway subscribes to rank 0's event port (5557) only, and its" \
-            "replay requests to port 5558 reach rank 1's event port and time out, until per-rank subscription exists." >&2
-    fi
     exit 0
 fi
 

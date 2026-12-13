@@ -301,6 +301,142 @@ upstream HTTP schema
 The detailed evidence and version notes are maintained in
 [`PD_CONTRACT_TRACE.md`](./PD_CONTRACT_TRACE.md).
 
+## Batching mock engine
+
+`app.py` answers each request after a latency that does not depend on load.
+`engine_server.py` serves the same OpenAI routes from `mock_engine.py`, a
+step-level model of a continuous-batching engine, so latency and metrics
+respond to load the way a real engine's do: queueing, batching, prefix-cache
+hits and KV-cache pressure all show up in TTFT, inter-token latency and
+`/metrics`. Use it for autoscaling, routing and capacity tests. It runs on CPU
+and needs no model. It is a separate entry point; `app.py` is unchanged.
+
+```bash
+pip install -r requirements.txt
+ENGINE_PROFILE=dense-8b-h100-roofline python engine_server.py
+curl http://localhost:8000/v1/completions -H 'Content-Type: application/json' \
+  -d '{"model": "mock-model", "prompt": [1, 2, 3, 4], "max_tokens": 32}'
+```
+
+Routes: `/v1/completions`, `/v1/chat/completions` (both accept `stream`),
+`/v1/models`, `/health`, `/ready` and `/metrics`. Each response carries a
+`timing` object with the request's TTFT, inter-token latency, queue time,
+cached tokens and preemptions as the engine computed them.
+
+Request lengths are exact; there is no tokenizer:
+
+| Field | Meaning |
+|---|---|
+| `input_tokens` | Optional, either route: the input length. Overrides the two rows below. |
+| `prompt` (completions) | A list of token ids: its length is the input length. A string counts as `len // 4` tokens. |
+| `messages` (chat) | Message text counts as `len // 4` tokens. |
+| `max_tokens` / `max_completion_tokens` | Output length. Generation never stops early, as with `ignore_eos`. |
+| `prefix_group`, `prefix_len` | Optional. Requests in the same group share their first `prefix_len` tokens in the prefix cache. |
+
+Environment variables:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ENGINE_PROFILE` | `fast` | Profile name in `mock_engine.PROFILES` |
+| `ENGINE_PROFILE_OVERRIDES` | none | JSON object that overrides profile fields, e.g. `{"num_kv_blocks": 2000}` |
+| `ENGINE_INIT_SECONDS` | `0` | Seconds before `/ready` succeeds, to model engine start-up |
+| `TIME_SCALE` | `1.0` | Engine seconds per wall-clock second |
+| `DEFAULT_MAX_TOKENS` | `16` | Output length when the request sets none |
+| `MODEL_NAME`, `SERVER_PORT`, `ENGINE_SEED` | `mock-model`, `8000`, `0` | |
+
+### Engine model
+
+Each step follows the vLLM v1 scheduler at the level that matters for latency:
+
+1. Running requests go first: one token per decoding request, and the next
+   prompt chunk for each request still in prefill, within the
+   `max_num_batched_tokens` budget.
+2. With budget left and fewer than `max_num_seqs` running, waiting requests are
+   admitted in FCFS order. Prefix-cache hits skip compute. Admission stops at
+   the first request that does not fit.
+3. KV blocks are allocated on demand, not reserved for `max_tokens`. When
+   blocks run out, the most recently admitted request is preempted: its blocks
+   are freed and it is recomputed from the start later.
+4. When the step ends, requests that finished prefill emit their first token,
+   decoding requests emit one token each, and finished requests free their
+   blocks. Prefix blocks stay cached until LRU eviction.
+
+Step time:
+
+```
+t_step = c0
+       + a * (prefill tokens computed this step)
+       + b * sum over prefill chunks of n * (ctx + (n + 1) / 2)
+       + c1 * (decoding requests)
+       + c2 * (context tokens read by decoding requests)
+```
+
+where `n` is the chunk length and `ctx` the tokens already computed for that
+request. Prefill and decode share a step, so a long prompt chunk raises the
+inter-token latency of the requests decoding beside it. TTFT is measured from
+arrival at the engine to the end of the step that emits the first token.
+Inter-token latency is the sum of step times between two tokens of a request.
+
+When only decoding remains and no allocation can fail, consecutive step times
+form an arithmetic series, and the engine advances to the next event in one
+closed-form step. Tests check that this matches stepping one at a time.
+
+### Profiles
+
+Every coefficient is an estimate, not a measurement:
+
+| Profile | Use | Basis |
+|---|---|---|
+| `toy` | Unit tests | Round numbers that are easy to check by hand |
+| `fast` | HTTP functional tests | Small coefficients, so tests run quickly |
+| `dense-8b-h100-roofline` | 8B dense model, GQA (32 layers, 8 KV heads), one 80 GB H100 | Roofline estimate, below |
+| `dense-70b-4xh100-roofline` | 70B dense model, GQA (80 layers, 8 KV heads), TP=4 on 80 GB H100s | Roofline estimate |
+
+How the `dense-8b-h100-roofline` values were estimated:
+
+| Field | Value | Estimate |
+|---|---:|---|
+| `c0` | 6 ms | One read of about 16 GB of weights at about 3.3 TB/s is 4.8 ms, plus scheduling overhead |
+| `a` | 27 µs/token | About 16 GFLOP per token at an effective 600 TFLOPS |
+| `b` | 0.9 ns/token² | Attention FLOPs per token pair at the same effective rate |
+| `c1` | 0.05 ms/request | Sampling and scheduling per request |
+| `c2` | 0.04 µs/context token | About 128 KB of KV per token read at memory bandwidth |
+| `num_kv_blocks` | 25,000 (400k tokens) | (80 GB × 0.9 − weights − activations) / KV bytes per token |
+| `max_num_seqs` / `max_num_batched_tokens` | 256 / 8192 | Common vLLM defaults |
+
+To calibrate a profile for a deployment, run the vLLM benchmark over a grid of
+input length, output length, prefix-hit rate and concurrency; fit `c0`, `a`,
+`b`, `c1` and `c2` by least squares from per-step timings; and read the KV
+capacity from the vLLM start-up log. Until then, treat results as relative
+comparisons under assumed parameters. MoE, speculative decoding and P/D
+disaggregation may not follow this step model.
+
+### Metrics
+
+`/metrics` exports the vLLM metric names that autoscalers and the gateway read:
+
+- Gauges: `vllm:num_requests_running`, `vllm:num_requests_waiting`,
+  `vllm:kv_cache_usage_perc` (also as `vllm:gpu_cache_usage_perc`)
+- Counters: `vllm:prompt_tokens_total`, `vllm:generation_tokens_total`,
+  `vllm:request_success_total`, `vllm:num_preemptions_total`,
+  `vllm:prefix_cache_queries_total`, `vllm:prefix_cache_hits_total`
+- Histograms: `vllm:iteration_tokens_total`,
+  `vllm:time_to_first_token_seconds`, `vllm:inter_token_latency_seconds`,
+  `vllm:e2e_request_latency_seconds`, `vllm:request_queue_time_seconds`
+
+### Tests
+
+```bash
+pip install pytest
+pytest test_mock_engine.py test_engine_server.py -q
+```
+
+`test_mock_engine.py` checks TTFT and inter-token latency against the step-time
+formula, and the scheduler's batching, preemption and prefix-cache behaviour.
+`test_engine_server.py` starts the server and checks the readiness gate,
+streamed latency against the model, batching of concurrent streams, and
+metrics.
+
 ## Mocked vLLM Basic Deployment
 
 ### Deploy the mocked app

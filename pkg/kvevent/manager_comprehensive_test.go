@@ -57,6 +57,10 @@ func (m *mockSyncIndexerWithCallbacks) RemovePrefix(ctx context.Context, modelNa
 	return nil
 }
 
+func (m *mockSyncIndexerWithCallbacks) RemoveSource(ctx context.Context, modelName string, loraID int64, source string) error {
+	return nil
+}
+
 // readyConditions is the Ready condition the kubelet reports once a pod's
 // readiness probe passes; the manager subscribes to a pod only when it is Ready.
 func readyConditions() []v1.PodCondition {

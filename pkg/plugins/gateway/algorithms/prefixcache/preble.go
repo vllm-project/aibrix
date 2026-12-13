@@ -358,18 +358,7 @@ func (p *prefixCacheAndLoadRouter) maintain() {
 	p.histogram.removeOldEntries(time.Now())
 }
 
-func (h *SlidingWindowHistogram) getSimplePrefillCost(node *prefixcacheindexer.TreeNode) float64 {
-	missRate := 1.0
-	if h.promptTokens[node] > 0 {
-		missRate = 1.0 - (float64(h.hitTokens[node]) / float64(h.promptTokens[node]))
-	}
-	// Simplified prefill time calculation - you may want to use a more sophisticated model
-	prefillTime := float64(node.NumTokens()) * float64(node.ContextLength()) * 0.001
-	return missRate * float64(h.nodeToCount[node]) * prefillTime
-}
-
 func (h *SlidingWindowHistogram) getNodeCost(node *prefixcacheindexer.TreeNode, podKey string, gpu string, numHolderPods int) float64 {
-	// prefillCost := h.getSimplePrefillCost(node)
 	prefillCost := h.getPrefillCost(node, gpu, numHolderPods)
 	// Get median time per token for the pod
 	timePerToken := 0.15 // default value

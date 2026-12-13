@@ -56,6 +56,14 @@ const (
 	// BlockRemoved(block_hashes=[h1], medium="DISK"),
 	// AllBlocksCleared()
 	sglangHiCache = "93cb41da39de002000009587a474797065ab426c6f636b53746f726564ac626c6f636b5f6861736865739265d39e3779b97f4a7c15b1706172656e745f626c6f636b5f68617368c0a9746f6b656e5f696473dc00200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20aa626c6f636b5f73697a6510a76c6f72615f6964c0a66d656469756daa4350555f50494e4e454483a474797065ac426c6f636b52656d6f766564ac626c6f636b5f6861736865739265d39e3779b97f4a7c15a66d656469756da347505583a474797065ac426c6f636b52656d6f766564ac626c6f636b5f68617368657391d39e3779b97f4a7c15a66d656469756daa4350555f50494e4e454483a474797065ac426c6f636b52656d6f766564ac626c6f636b5f6861736865739165a66d656469756da44449534b81a474797065b0416c6c426c6f636b73436c656172656400"
+	// cache_salt on a BlockStored, generated with msgspec from
+	// sglang/srt/disaggregation/kv_events.py:
+	// KVEventBatch(ts=1760000000.5, attn_dp_rank=0, events=[
+	//   BlockStored(block_hashes=[11, 12], parent_block_hash=None,
+	//     token_ids=[1, 2, 3, 4], block_size=2, lora_id=None, medium="GPU",
+	//     cache_salt="tenant-a"),
+	// ])
+	sglangSaltedBatch = "93cb41da39de002000009188a474797065ab426c6f636b53746f726564ac626c6f636b5f686173686573920b0cb1706172656e745f626c6f636b5f68617368c0a9746f6b656e5f6964739401020304aa626c6f636b5f73697a6502a76c6f72615f6964c0a66d656469756da3475055aa63616368655f73616c74a874656e616e742d6100"
 )
 
 // sglangTokens returns tokens from..to-1 as one block of big-endian uint32s.
@@ -155,8 +163,6 @@ func TestDecodeSGLangEaglePairShapes(t *testing.T) {
 	}
 }
 
-// HiCache's tiers arrive under vLLM's names, CPU_PINNED as CPU and DISK as
-// STORAGE, in stores and removals alike.
 func TestDecodeSGLangHiCacheEvents(t *testing.T) {
 	batch, err := DecodeEventBatch(decodeHex(t, sglangHiCache), "m", "p")
 	require.NoError(t, err)
@@ -165,15 +171,15 @@ func TestDecodeSGLangHiCacheEvents(t *testing.T) {
 	stored, ok := batch.Events[0].(*BlockStoredEvent)
 	require.True(t, ok, "event 0: got %T", batch.Events[0])
 	require.NotNil(t, stored.Medium)
-	assert.Equal(t, "CPU", *stored.Medium)
+	assert.Equal(t, "CPU_PINNED", *stored.Medium)
 
 	removals := []struct {
 		hashes []int64
 		medium string
 	}{
 		{[]int64{101, -7046029254386353131}, "GPU"},
-		{[]int64{-7046029254386353131}, "CPU"},
-		{[]int64{101}, "STORAGE"},
+		{[]int64{-7046029254386353131}, "CPU_PINNED"},
+		{[]int64{101}, "DISK"},
 	}
 	for i, want := range removals {
 		removed, ok := batch.Events[i+1].(*BlockRemovedEvent)
@@ -187,28 +193,25 @@ func TestDecodeSGLangHiCacheEvents(t *testing.T) {
 	assert.True(t, ok, "event 4: got %T", batch.Events[4])
 }
 
-// EXTERNAL has no vLLM name and passes through unchanged until #3490 decides
-// how it scores.
-func TestDecodeSGLangExternalMediumPassesThrough(t *testing.T) {
-	batch, err := DecodeEventBatch(sglangBatch(t, int64(0),
-		map[string]interface{}{
-			"type": "BlockStored", "block_hashes": []interface{}{int64(106)}, "parent_block_hash": nil,
-			"token_ids": []interface{}{int64(11), int64(12)}, "block_size": int64(2), "medium": "EXTERNAL",
-		},
-		map[string]interface{}{"type": "BlockRemoved", "block_hashes": []interface{}{int64(106)}, "medium": "EXTERNAL"},
-	), "m", "p")
-	require.NoError(t, err)
-	require.Len(t, batch.Events, 2)
+func TestDecodeSGLangCacheSalt(t *testing.T) {
+	ev := requireSingleBlockStored(t, decodeHex(t, sglangSaltedBatch))
+	require.NotNil(t, ev.CacheSalt)
+	assert.Equal(t, "tenant-a", *ev.CacheSalt)
+	assert.Equal(t, []int64{11, 12}, ev.BlockHashes)
+	assert.Len(t, ev.TokenIDs, 2)
+}
 
-	stored, ok := batch.Events[0].(*BlockStoredEvent)
-	require.True(t, ok, "event 0: got %T", batch.Events[0])
-	require.NotNil(t, stored.Medium)
-	assert.Equal(t, "EXTERNAL", *stored.Medium)
+// Array-encoded events have no position for cache_salt, so it stays unset
+// whatever their length.
+func TestDecodeArrayEventHasNoCacheSalt(t *testing.T) {
+	for _, fixture := range []string{legacyArrayHybrid, legacyArrayShort} {
+		ev := requireSingleBlockStored(t, decodeHex(t, fixture))
+		assert.Nil(t, ev.CacheSalt)
+	}
+}
 
-	removed, ok := batch.Events[1].(*BlockRemovedEvent)
-	require.True(t, ok, "event 1: got %T", batch.Events[1])
-	require.NotNil(t, removed.Medium)
-	assert.Equal(t, "EXTERNAL", *removed.Medium)
+func TestDecodeVLLMMapEventHasNoCacheSalt(t *testing.T) {
+	assert.Nil(t, requireSingleBlockStored(t, decodeHex(t, vllmMapMaximal)).CacheSalt)
 }
 
 // A nil attn_dp_rank reads as no rank; a rank of any other non-integer type
