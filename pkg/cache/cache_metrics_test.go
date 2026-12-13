@@ -249,7 +249,13 @@ func TestMetricRoleFilters(t *testing.T) {
 	require.True(t, isPrefillOnlyMetric(metrics.TimeToFirstTokenSeconds))
 	require.False(t, isPrefillOnlyMetric(metrics.GenerationTokenTotal))
 	require.True(t, isDecodeOnlyMetric(metrics.TimePerOutputTokenSeconds))
+	require.True(t, isDecodeOnlyMetric(metrics.InterTokenLatencySeconds))
+	require.True(t, isDecodeOnlyMetric(metrics.RequestTimePerOutputTokenSeconds))
 	require.False(t, isDecodeOnlyMetric(metrics.PromptTokenTotal))
+
+	all := (&Store{}).getAllAvailableMetrics()
+	require.Contains(t, all, metrics.InterTokenLatencySeconds)
+	require.Contains(t, all, metrics.RequestTimePerOutputTokenSeconds)
 }
 
 func TestShouldSkipMetric(t *testing.T) {
@@ -259,9 +265,13 @@ func TestShouldSkipMetric(t *testing.T) {
 	}
 
 	require.True(t, shouldSkipMetric(named("llm-prefill-0"), metrics.TimePerOutputTokenSeconds))
+	require.True(t, shouldSkipMetric(named("llm-prefill-0"), metrics.InterTokenLatencySeconds))
+	require.True(t, shouldSkipMetric(named("llm-prefill-0"), metrics.RequestTimePerOutputTokenSeconds))
 	require.True(t, shouldSkipMetric(named("llm-decode-0"), metrics.TimeToFirstTokenSeconds))
 	require.False(t, shouldSkipMetric(named("llm-prefill-0"), metrics.TimeToFirstTokenSeconds))
 	require.False(t, shouldSkipMetric(named("llm-decode-0"), metrics.TimePerOutputTokenSeconds))
+	require.False(t, shouldSkipMetric(named("llm-decode-0"), metrics.InterTokenLatencySeconds))
+	require.False(t, shouldSkipMetric(named("llm-decode-0"), metrics.RequestTimePerOutputTokenSeconds))
 
 	// Static-discovery pods carry the role only in the label.
 	require.True(t, shouldSkipMetric(labeled("prefill"), metrics.TimePerOutputTokenSeconds))

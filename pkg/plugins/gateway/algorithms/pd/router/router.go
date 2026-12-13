@@ -2147,7 +2147,13 @@ func (r *pdRouter) isPodSuitableForPromptLength(routingCtx *types.RoutingContext
 // Returns (prefillPods, decodePods, promptLengthBucketingPrefillPods,
 // promptLengthBucketingDecodePods, combinedPods).
 func (r *pdRouter) collectAndBucketPods(routingCtx *types.RoutingContext, readyPods []*v1.Pod, promptLength int) ([]*v1.Pod, []*v1.Pod, []*v1.Pod, []*v1.Pod, []*v1.Pod) {
-	bucketingEnabled := effectivePromptLengthBucketing(routingCtx)
+	return bucketPDPods(routingCtx, readyPods, promptLength, effectivePromptLengthBucketing(routingCtx))
+}
+
+// bucketPDPods is collectAndBucketPods with the bucketing switch passed in, so a
+// caller that runs before Route has parked the request's PD overrides (see
+// CanRoute) partitions the pods the same way.
+func bucketPDPods(routingCtx *types.RoutingContext, readyPods []*v1.Pod, promptLength int, bucketingEnabled bool) ([]*v1.Pod, []*v1.Pod, []*v1.Pod, []*v1.Pod, []*v1.Pod) {
 	var cfgCache pd.RoutingConfigCache
 
 	var combinedPods []*v1.Pod

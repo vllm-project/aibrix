@@ -152,6 +152,7 @@ func (r *StormServiceReconciler) scaling(ctx context.Context, stormService, curr
 	if diff < 0 {
 		// 1. scale out
 		diff = -diff
+		indexAlloc := newRoleSetIndexAllocator(allRoleSets)
 		if currentRevision == updatedRevision || !stormService.Spec.Paused {
 			// 1.1: Two cases fall into this branch:
 			// 1.1.1 Only one revision exists, and the number of RoleSets is insufficient — scale out the difference directly.
@@ -161,7 +162,7 @@ func (r *StormServiceReconciler) scaling(ctx context.Context, stormService, curr
 			klog.Infof("scaling out stormservice %s/%s, diff: %d, minAvailable: %d, maxSurge: %d, using revision %s, createBudget %d", stormService.Namespace, stormService.Name, diff, minAvailable, maxSurge, updatedRevision, createBudget)
 			// Compute per-role revisions for creating new RoleSets
 			roleRevisions := computeRoleRevisions(current, stormService, currentCR, updateCR)
-			count, err := r.createRoleSet(stormService, createBudget, updatedRevision, roleRevisions)
+			count, err := r.createRoleSet(stormService, createBudget, updatedRevision, roleRevisions, indexAlloc)
 			if err != nil {
 				return false, err
 			}
@@ -176,13 +177,13 @@ func (r *StormServiceReconciler) scaling(ctx context.Context, stormService, curr
 			klog.Infof("scaling out stormservice %s/%s, current revision %s, updated revision %s, currentReplica %d, updatedReplica %d, expectCurrentReplica: %d, expectUpdatedReplica: %d", stormService.Namespace, stormService.Name, currentRevision, updatedRevision, len(currentRevisionSets), len(updatedRevisionSets), expectCurrentReplica, expectUpdatedReplica)
 			// For current revision, all roles use currentCR
 			currentRoleRevisions := computeRoleRevisions(current, current, currentCR, currentCR)
-			currentCreated, err := r.createRoleSet(current, int(expectCurrentReplica)-len(currentRevisionSets), currentRevision, currentRoleRevisions)
+			currentCreated, err := r.createRoleSet(current, int(expectCurrentReplica)-len(currentRevisionSets), currentRevision, currentRoleRevisions, indexAlloc)
 			if err != nil {
 				return false, err
 			}
 			// For updated revision, compute per-role revisions
 			updatedRoleRevisions := computeRoleRevisions(current, stormService, currentCR, updateCR)
-			updatedCreated, err := r.createRoleSet(stormService, int(expectUpdatedReplica)-len(updatedRevisionSets), updatedRevision, updatedRoleRevisions)
+			updatedCreated, err := r.createRoleSet(stormService, int(expectUpdatedReplica)-len(updatedRevisionSets), updatedRevision, updatedRoleRevisions, indexAlloc)
 			if err != nil {
 				return false, err
 			}
@@ -319,7 +320,7 @@ func (r *StormServiceReconciler) rollingUpdate(allRoleSets []*orchestrationv1alp
 	}
 	// Compute per-role revisions for rolling update (for consistency with InPlaceUpdate)
 	roleRevisions := computeRoleRevisions(current, stormService, currentCR, updateCR)
-	_, err = r.createRoleSet(stormService, surge, updatedRevision, roleRevisions)
+	_, err = r.createRoleSet(stormService, surge, updatedRevision, roleRevisions, newRoleSetIndexAllocator(allRoleSets))
 	if err != nil {
 		return err
 	}

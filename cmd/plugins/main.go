@@ -62,6 +62,7 @@ const (
 	envGRPCMaxMessageSizeBytes     = "AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES"
 	envDisableRateLimiting         = "AIBRIX_DISABLE_RATE_LIMITING"
 	envPriorityTierEnabled         = "AIBRIX_PRIORITY_TIER_ENABLED"
+	envCanaryRoutingEnabled        = "AIBRIX_GATEWAY_CANARY_ROUTING_ENABLED"
 )
 
 var (
@@ -352,6 +353,7 @@ func runGateway() {
 	gatewayServer := gateway.NewServerWithOptions(redisClient, k8sClient, gatewayK8sClient, gateway.ServerOptions{
 		DisableRateLimiting: utils.LoadEnvBool(envDisableRateLimiting, false),
 		PriorityTier:        utils.LoadEnvBool(envPriorityTierEnabled, false),
+		CanaryRouting:       utils.LoadEnvBool(envCanaryRoutingEnabled, false),
 		ModelListMode:       gateway.ModelListMode(modelDiscovery.listMode),
 		VerifyModelList:     modelDiscovery.maxAge > 0,
 	})

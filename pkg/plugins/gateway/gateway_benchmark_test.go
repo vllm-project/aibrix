@@ -28,10 +28,13 @@ import (
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"google.golang.org/protobuf/proto"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/vllm-project/aibrix/pkg/cache"
+	"github.com/vllm-project/aibrix/pkg/constants"
+	"github.com/vllm-project/aibrix/pkg/metrics"
 	routingalgorithms "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
@@ -382,5 +385,71 @@ func BenchmarkHandleRequestBody_StreamRequest(b *testing.B) {
 		routingCtx.ReqPath = PathChatCompletions
 
 		server.HandleRequestBody(context.Background(), routingCtx, "bench-request-id", req, user)
+	}
+}
+
+// BenchmarkHandleRequestBody_Marshal measures HandleRequestBody plus protobuf
+// serialization of the returned ProcessingResponse across prompt sizes to
+// capture the wire-encoding cost of BodyMutation.
+func BenchmarkHandleRequestBody_Marshal(b *testing.B) {
+	cache.InitForTest()
+	routingalgorithms.Init()
+
+	podList := &utils.PodArray{
+		Pods: []*v1.Pod{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod-1", Namespace: "default", Labels: map[string]string{constants.ModelLabelPort: "8000"}},
+				Status:     v1.PodStatus{PodIP: "1.2.3.4", Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod-2", Namespace: "default", Labels: map[string]string{constants.ModelLabelPort: "8000"}},
+				Status:     v1.PodStatus{PodIP: "4.5.6.7", Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}},
+			},
+		},
+	}
+
+	sizes := []struct {
+		name  string
+		bytes int
+	}{
+		{"4KB", 4 * 1024},
+		{"32KB", 32 * 1024},
+		{"256KB", 256 * 1024},
+		{"1MB", 1024 * 1024},
+	}
+
+	for _, sz := range sizes {
+		b.Run(sz.name, func(b *testing.B) {
+			// Use a multimodal base64 image payload so validateRequestBody does not
+			// spend the benchmark tokenizing a single 1 MB text string, keeping
+			// the measurement focused on HandleRequestBody + response marshaling.
+			body := `{"model":"test-model","messages":[{"role":"user","content":[{"type":"text","content":"describe"},{"type":"image_url","image_url":{"url":"data:image/png;base64,` + strings.Repeat("A", sz.bytes) + `"}}]}]}`
+			server, req, _, user := newBenchmarkServer(b, body, routingalgorithms.RouterRandom,
+				func(mc *MockCache, _ *mockRouter) {
+					mc.On("HasModel", "test-model").Return(true)
+					mc.On("ListPodsByModel", "test-model").Return(podList, nil)
+					mc.On("AddRequestCount", mock.Anything, mock.Anything, "test-model").Return(int64(1))
+					mc.On("GetMetricValueByPod", mock.Anything, mock.Anything, mock.Anything).
+						Return(&metrics.SimpleMetricValue{Value: 0}, nil).Maybe()
+				},
+			)
+
+			// Measure response protobuf marshaling of the ProcessingResponse returned
+			// by HandleRequestBody, matching what gRPC serializes back to Envoy.
+			routingCtx := types.NewRoutingContext(context.Background(), routingalgorithms.RouterRandom, "test-model", "", "bench-request-id", user.Name)
+			routingCtx.ReqPath = PathChatCompletions
+			routingCtx.ReqHeaders[HeaderRoutingStrategy] = string(routingalgorithms.RouterRandom)
+			resp, _, _, _ := server.HandleRequestBody(context.Background(), routingCtx, "bench-request-id", req, user)
+			routingCtx.Delete()
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				out, err := proto.Marshal(resp)
+				if err != nil || len(out) == 0 {
+					b.Fatalf("marshal failed: err=%v len=%d", err, len(out))
+				}
+			}
+		})
 	}
 }

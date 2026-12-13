@@ -135,9 +135,11 @@ const (
 	AvgGenerationThroughputToksPerS = "avg_generation_throughput_toks_per_s"
 
 	// Engine names
-	EngineNameVLLM   = "vllm"
-	EngineNameSGLang = "sglang"
-	EngineNameTRTLLM = "trtllm"
+	EngineNameVLLM       = "vllm"
+	EngineNameVLLMOmni   = "vllm-omni"
+	EngineNameSGLang     = "sglang"
+	EngineNameSGLangOmni = "sglang-omni"
+	EngineNameTRTLLM     = "trtllm"
 )
 
 // Model-serving-signals names as exposed by the Prometheus exporter.
@@ -159,8 +161,9 @@ var (
 				Raw: Gauge,
 			},
 			EngineMetricsNameMapping: map[string]string{
-				EngineNameVLLM: "vllm:num_requests_running",
-				"sglang":       "sglang:num_running_reqs",
+				EngineNameVLLM:     "vllm:num_requests_running",
+				EngineNameVLLMOmni: "vllm_omni:num_requests_running",
+				"sglang":           "sglang:num_running_reqs",
 			},
 			Description: "Number of running requests",
 		},
@@ -171,8 +174,9 @@ var (
 				Raw: Gauge,
 			},
 			EngineMetricsNameMapping: map[string]string{
-				EngineNameVLLM: "vllm:num_requests_waiting",
-				"sglang":       "sglang:num_queue_reqs",
+				EngineNameVLLM:     "vllm:num_requests_waiting",
+				EngineNameVLLMOmni: "vllm_omni:num_requests_waiting",
+				"sglang":           "sglang:num_queue_reqs",
 			},
 			Description: "Number of waiting requests",
 		},

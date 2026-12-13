@@ -87,7 +87,7 @@ func (h *SGLangHandler) AugmentPrefillRequest(
 	if err != nil {
 		return nil, fmt.Errorf("failed to prepare SGLang request bodies: %w", err)
 	}
-	routingCtx.ReqBody = decodeBody
+	routingCtx.SetReqBody(decodeBody)
 	// Recorded only once the bodies were produced successfully, so the gateway
 	// never holds a rid that no engine leg has seen.
 	routingCtx.SetPDRequestID(rid)

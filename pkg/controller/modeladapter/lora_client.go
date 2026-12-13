@@ -23,13 +23,16 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/bytedance/sonic"
 	modelv1alpha1 "github.com/vllm-project/aibrix/api/model/v1alpha1"
 	"github.com/vllm-project/aibrix/pkg/config"
+	"github.com/vllm-project/aibrix/pkg/constants"
 	"github.com/vllm-project/aibrix/pkg/metrics"
+	"github.com/vllm-project/aibrix/pkg/utils"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -96,7 +99,7 @@ func (c *loraClient) LoadAdapter(ctx context.Context, instance *modelv1alpha1.Mo
 		}
 	}
 
-	urls := BuildURLs(targetPod.Status.PodIP, c.runtimeConfig, useSidecar, metrics.GetEngineType(*targetPod))
+	urls := BuildURLs(targetPod.Status.PodIP, enginePortForPod(targetPod), c.runtimeConfig, useSidecar, metrics.GetEngineType(*targetPod))
 
 	models, err := c.getModels(ctx, urls.ListModelsURL, instance)
 	if err != nil {
@@ -111,6 +114,19 @@ func (c *loraClient) LoadAdapter(ctx context.Context, instance *modelv1alpha1.Mo
 		return false, false, err
 	}
 	return true, false, nil
+}
+
+// enginePortForPod returns the port to dial the pod's inference engine on: its
+// model.aibrix.ai/port label, or DefaultInferenceEnginePort when the label is
+// missing or not a usable port. utils.GetModelPortForPod passes 0 and
+// out-of-range values through, so they are rejected here.
+func enginePortForPod(pod *corev1.Pod) string {
+	port := utils.GetModelPortForPod("", pod)
+	if port < 1 || port > 65535 {
+		klog.Warningf("pod %s has invalid port %d in its %s label, using port %s", pod.Name, port, constants.ModelLabelPort, DefaultInferenceEnginePort)
+		return DefaultInferenceEnginePort
+	}
+	return strconv.FormatInt(port, 10)
 }
 
 // UnloadAdapter unloads the loras from inference engines, ignores http error.
@@ -131,7 +147,7 @@ func (c *loraClient) UnloadAdapter(instance *modelv1alpha1.ModelAdapter, targetP
 		return err
 	}
 
-	urls := BuildURLs(targetPod.Status.PodIP, c.runtimeConfig, useSidecar, metrics.GetEngineType(*targetPod))
+	urls := BuildURLs(targetPod.Status.PodIP, enginePortForPod(targetPod), c.runtimeConfig, useSidecar, metrics.GetEngineType(*targetPod))
 	req, err := http.NewRequest("POST", urls.UnloadAdapterURL, bytes.NewBuffer(payloadBytes))
 	if err != nil {
 		return err

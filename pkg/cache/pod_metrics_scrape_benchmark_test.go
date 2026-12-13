@@ -17,6 +17,7 @@ limitations under the License.
 package cache
 
 import (
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -57,5 +58,26 @@ func BenchmarkPodMetricsScrape(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		scrape()
+	}
+}
+
+// BenchmarkUpdatePodMetricsSaturated runs one tick of the scrape dispatcher
+// (updatePodMetrics) over 1000 ready pods with a zero-capacity job queue, so
+// every pod hits the "pool saturated" skip path every tick -- the regime a
+// cluster with more pods than the worker pool can keep up with is in on most
+// ticks (see AIBRIX_POD_METRICS_WORKER_COUNT, AIBRIX_POD_METRIC_REFRESH_INTERVAL_MS).
+func BenchmarkUpdatePodMetricsSaturated(b *testing.B) {
+	const numPods = 1000
+	c := NewForTest()
+	c.podMetricsJobs = make(chan podMetricsJob) // zero-capacity: every send is dropped, never blocks
+	for i := 0; i < numPods; i++ {
+		pod := newReadyMetricsPod(fmt.Sprintf("bench-pod-%d", i), fmt.Sprintf("uid-bench-%d", i))
+		c.metaPods.Store(utils.GeneratePodKey(pod.Namespace, pod.Name), pod)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		c.updatePodMetrics()
 	}
 }

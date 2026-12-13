@@ -92,6 +92,9 @@ type Server struct {
 	modelRateLimiter    ratelimiter.RateLimiter
 	disableRateLimiting bool
 	priorityTier        bool
+	// canaryRouting enables the x-aibrix-canary contract: canary requests are
+	// routed only to pods labeled model.aibrix.ai/canary=true. Off by default.
+	canaryRouting       bool
 	apiKeyAuth          *auth.APIKeyAuthConfig
 	client              kubernetes.Interface
 	gatewayClient       gatewayapi.Interface
@@ -190,8 +193,8 @@ type processState struct {
 	prefillFailFastDone bool
 	requestDone         sync.Once
 	rootSpan            trace.Span // main span
-	inferenceSpan       trace.Span // routing completion to final response body
-	firstRespSpan       trace.Span // routing completion to first response body chunk
+	inferenceSpan       trace.Span // inference start to request completion
+	firstRespSpan       trace.Span // inference start to first response body chunk
 	toLastRespSpan      trace.Span // first response body chunk to stream completion
 
 	// prefillSucceededSeen records that the PD prefill-success wakeup has been
@@ -203,6 +206,11 @@ type processState struct {
 	// every pass of the loop from decodeWatchdogDeadline. Nil until a stream
 	// arms one, which only an SGLang PD request ever does.
 	watchdog *time.Timer
+	// emptyRespBodyResp is this stream's reusable pass-through ProcessingResponse
+	// for ResponseBody chunks that require no header or body mutations. Kept per
+	// stream (never shared across streams) and initialized lazily on first
+	// pass-through chunk.
+	emptyRespBodyResp *extProcPb.ProcessingResponse
 }
 
 var podName = os.Getenv("POD_NAME")
@@ -316,6 +324,11 @@ type ServerOptions struct {
 	// request. Off by default: requests are forwarded unchanged unless a
 	// deployment opts in. See util/req_priority.go.
 	PriorityTier bool
+	// CanaryRouting enables canary routing: a request carrying
+	// x-aibrix-canary: true is routed only to pods labeled
+	// model.aibrix.ai/canary=true, and gets a 503 instead of falling back to
+	// production pods. Off by default, and then the header is ignored.
+	CanaryRouting bool
 	// InFlightObserver receives test/diagnostic lifecycle deltas (+1/-1). The
 	// callback must be non-blocking and non-panicking because it runs on the
 	// request processing path and is not recovered by Gateway.
@@ -388,6 +401,7 @@ func NewServerWithOptions(redisClient *redis.Client, client kubernetes.Interface
 		modelRateLimiter:    mr,
 		disableRateLimiting: options.DisableRateLimiting,
 		priorityTier:        options.PriorityTier,
+		canaryRouting:       options.CanaryRouting,
 		apiKeyAuth:          auth.LoadAPIKeyAuthConfig(),
 		client:              client,
 		gatewayClient:       gatewayClient,
@@ -766,12 +780,18 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 	case *extProcPb.ProcessingRequest_RequestBody:
 		resp, st.model, st.stream, st.traceTerm = s.HandleRequestBody(st.ctx, st.routerCtx, st.requestID, req, st.user)
 		st.metricLabel = gatewayReqBody
-		// ImmediateResponse means the request was rejected locally and never
-		// entered the inference stage.
+		// Start inference spans only for requests that Envoy will forward upstream.
 		if resp != nil && resp.GetImmediateResponse() == nil {
-			_, st.inferenceSpan = tracer.Start(st.ctx, "llm.inference")
+			routeCtx := st.routerCtx
+			var startOpts []trace.SpanStartOption
+			// PD starts prefill inside Route for both synchronous and asynchronous dispatch.
+			// Combined pods leave PrefillStartTime unset.
+			if routeCtx.ResolvedStrategy == string(routing.RouterPD) && !routeCtx.PrefillStartTime.IsZero() {
+				startOpts = []trace.SpanStartOption{trace.WithTimestamp(routeCtx.PrefillStartTime)}
+			}
+			_, st.inferenceSpan = tracer.Start(st.ctx, "llm.inference", startOpts...)
 			if st.stream {
-				_, st.firstRespSpan = tracer.Start(st.ctx, "llm.time_to_first_response_chunk")
+				_, st.firstRespSpan = tracer.Start(st.ctx, "llm.time_to_first_response_chunk", startOpts...)
 			}
 		}
 
@@ -835,7 +855,7 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 			resp = s.handleErrorResponseBody(st, req.GetResponseBody())
 		} else {
 			var usage TokenUsage
-			resp, st.completed, usage = s.HandleResponseBody(st.ctx, st.routerCtx, st.requestID, req, st.user, st.rpm, st.model, st.stream, st.completed)
+			resp, st.completed, usage = s.handleResponseBody(st.ctx, st.routerCtx, st.requestID, req, st.user, st.rpm, st.model, st.stream, st.completed, &st.emptyRespBodyResp)
 			if st.completed {
 				s.finishRequestTrace(st, usage)
 			}
@@ -1014,9 +1034,17 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 
 	// Encoder pods only run the encode stage. The PD router picks them from
 	// the roleset it routes to; every other strategy must not route to them.
+	// The blacklist drops excluded encoders here with no fallback: with none
+	// left, the serving pod encodes the media itself. The PD strategy filters
+	// its encoders with the rest of its list (excludeBlacklistedPD).
 	var encoders []*v1.Pod
+	// hadEncoders: the deployment has encoders, whether or not the blacklist leaves any. The
+	// encode stage still has to run without them, to drop the client's ec_transfer_params.
+	var hadEncoders bool
 	if !isPD {
 		readyPods, encoders = encode.SplitEncoders(readyPods)
+		hadEncoders = len(encoders) > 0
+		encoders = s.podBlacklist.FilterBlacklisted(encoders)
 	}
 
 	if len(readyPods) == 0 {
@@ -1026,7 +1054,9 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 	// Drop pods the blacklist currently excludes (a pod the probe sweep found dead or
 	// degraded, a load outlier, or one that just flapped back in). If that empties the list,
 	// route anyway rather than fail every request outright -- a blacklist is a
-	// soft preference, not a hard exclusion.
+	// soft preference, not a hard exclusion. For PD the same holds per RoleSet: when no
+	// RoleSet is left that the PD router can route to, the blacklist is ignored for the
+	// request (excludeBlacklistedPD).
 	//
 	// The exclusive strategies see every ready pod, so the whole list is filtered here. Every
 	// other request is filtered after the candidate stage, on its K candidates only (below):
@@ -1034,7 +1064,7 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 	// replica-inflight limit too, since its filter also runs on the candidates, after the
 	// blacklist's (narrowToInflightCapacity).
 	if isExclusive {
-		readyPods = s.excludeBlacklisted(routeCtx, readyPods)
+		readyPods = s.excludeBlacklistedExclusive(routeCtx, readyPods, isPD)
 	}
 
 	routerManager := s.routerManager
@@ -1126,7 +1156,7 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 				klog.Warningf("post-route update failed for request %s: %v", routeCtx.RequestID, err)
 			}
 		}
-		s.encodeMedia(routeCtx, encoders)
+		s.encodeMedia(routeCtx, encoders, hadEncoders)
 		return routeCtx.TargetAddress(), nil
 	}
 	// Clone unconditionally before shuffling and routing so that every
@@ -1149,7 +1179,7 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 		addr, err = router.Route(routeCtx, &utils.PodArray{Pods: readyPods})
 	}
 	if err == nil {
-		s.encodeMedia(routeCtx, encoders)
+		s.encodeMedia(routeCtx, encoders, hadEncoders)
 	}
 	return addr, err
 }
@@ -1215,8 +1245,13 @@ func newEncodeExecutor() *encode.Executor {
 // encodeMedia runs the encode stage for E+PD: when the pod picked to serve a
 // vLLM request has encoders in its roleset, the request's media items are
 // encoded on them first. The PD router runs the stage itself.
-func (s *Server) encodeMedia(routeCtx *types.RoutingContext, encoders []*v1.Pod) {
-	if len(encoders) == 0 || s.encodeExecutor == nil {
+//
+// hadEncoders says the deployment has encoders even if encoders, what the blacklist left of
+// them, is empty. The stage then still runs, as it does in the PD router: with no encoder to
+// send the media to, it drops the ec_transfer_params the client sent, which vLLM would
+// otherwise read the producer's address from.
+func (s *Server) encodeMedia(routeCtx *types.RoutingContext, encoders []*v1.Pod, hadEncoders bool) {
+	if (len(encoders) == 0 && !hadEncoders) || s.encodeExecutor == nil {
 		return
 	}
 	target := routeCtx.TargetPod()
@@ -1599,6 +1634,11 @@ func (s *Server) emitMetricsCounterHelper(metricName, model, status, statusCode 
 		routingCtx = &types.RoutingContext{Model: model}
 	}
 	labels := util.BuildGatewayPodMetricLabels(model, status, statusCode)
+	if s.canaryRouting {
+		// Same label set for every request while the feature is on, so the
+		// counter's label schema never depends on which request arrives first.
+		labels["canary"] = strconv.FormatBool(routingCtx.Canary)
+	}
 	metrics.EmitMetricToPrometheus(routingCtx, nil, metricName, &metrics.SimpleMetricValue{Value: 1.0}, labels)
 }
 

@@ -18,6 +18,7 @@ package metrics
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -30,6 +31,118 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// Match the model path reported by Omni when the engine is started with local weights.
+const omniRequestGauges = `# TYPE vllm_omni:num_requests_running gauge
+vllm_omni:num_requests_running{model_name="/models/Wan"} 1
+# TYPE vllm_omni:num_requests_waiting gauge
+vllm_omni:num_requests_waiting{model_name="/models/Wan"} 4
+`
+
+func TestEngineMetricsFetcher_VLLMOmniRequestGauges(t *testing.T) {
+	const vllmRunning = `# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{model_name="/models/Wan"} 0
+`
+	const vllmWaiting = `# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{model_name="/models/Wan"} 2
+`
+	const omniWaitingZero = `# TYPE vllm_omni:num_requests_waiting gauge
+vllm_omni:num_requests_waiting{model_name="/models/Wan"} 0
+`
+	tests := []struct {
+		name, engine, payload string
+		want                  map[string]float64
+	}{
+		{"explicit Omni", "vllm-omni", omniRequestGauges, map[string]float64{NumRequestsRunning: 1, NumRequestsWaiting: 4}},
+		{"default vLLM reads Omni-only scrape", EngineNameVLLM, omniRequestGauges, map[string]float64{NumRequestsRunning: 1, NumRequestsWaiting: 4}},
+		{"default vLLM prefers Omni when both families are present", EngineNameVLLM, vllmRunning + vllmWaiting + omniRequestGauges, map[string]float64{NumRequestsRunning: 1, NumRequestsWaiting: 4}},
+		{"explicit Omni prefers pipeline metrics", "vllm-omni", vllmRunning + vllmWaiting + omniRequestGauges, map[string]float64{NumRequestsRunning: 1, NumRequestsWaiting: 4}},
+		{"default vLLM resolves each family separately and keeps an Omni zero", EngineNameVLLM, vllmRunning + vllmWaiting + omniWaitingZero, map[string]float64{NumRequestsRunning: 0, NumRequestsWaiting: 0}},
+		{"Omni header alone falls back to vLLM", EngineNameVLLM, vllmRunning + vllmWaiting + "# TYPE vllm_omni:num_requests_waiting gauge\n", map[string]float64{NumRequestsRunning: 0, NumRequestsWaiting: 2}},
+		{"vLLM-only scrape keeps vLLM samples", EngineNameVLLM, vllmRunning + vllmWaiting, map[string]float64{NumRequestsRunning: 0, NumRequestsWaiting: 2}},
+		{"both request families missing", EngineNameVLLM, "process_start_time_seconds 42\n", nil},
+		{"explicit Omni does not read vLLM", "vllm-omni", vllmRunning + vllmWaiting, nil},
+		{"SGLang does not read Omni", EngineNameSGLang, omniRequestGauges, nil},
+	}
+	fetcher := NewEngineMetricsFetcherWithConfig(EngineMetricsFetcherConfig{Timeout: time.Second})
+	requested := []string{NumRequestsRunning, NumRequestsWaiting}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server := setupMockServer(tc.payload, http.StatusOK, 0)
+			defer server.Close()
+			endpoint := strings.TrimPrefix(server.URL, "http://")
+
+			bulk, err := fetcher.FetchAllTypedMetrics(context.Background(), endpoint, tc.engine, "omni-pod", requested)
+			require.NoError(t, err)
+			assert.Len(t, bulk.ModelMetrics, len(tc.want))
+			assert.Len(t, bulk.Errors, len(requested)-len(tc.want))
+
+			for _, metric := range requested {
+				single, err := fetcher.FetchTypedMetric(context.Background(), endpoint, tc.engine, "omni-pod", metric)
+				batch := bulk.ModelMetrics["/models/Wan/"+metric]
+				want, present := tc.want[metric]
+				if !present {
+					assert.Error(t, err, metric)
+					assert.Nil(t, batch, metric)
+					continue
+				}
+				if assert.NoError(t, err, metric) {
+					assert.Equal(t, want, single.GetSimpleValue(), metric)
+				}
+				if assert.NotNil(t, batch, metric) {
+					assert.Equal(t, want, batch.GetSimpleValue(), metric)
+				}
+			}
+		})
+	}
+}
+
+func TestEngineMetricsFetcher_VLLMOmniBulkKeepsOmniFamilies(t *testing.T) {
+	payload := omniRequestGauges + "# TYPE unrelated gauge\nunrelated not-a-number\n"
+	server := setupMockServer(payload, http.StatusOK, 0)
+	defer server.Close()
+	endpoint := strings.TrimPrefix(server.URL, "http://")
+	fetcher := NewEngineMetricsFetcherWithConfig(EngineMetricsFetcherConfig{Timeout: time.Second})
+
+	for _, engine := range []string{EngineNameVLLM, "vllm-omni"} {
+		result, err := fetcher.FetchAllTypedMetrics(context.Background(), endpoint, engine, "omni-pod", []string{NumRequestsWaiting})
+		require.NoError(t, err)
+		require.Empty(t, result.Errors)
+		require.Contains(t, result.ModelMetrics, "/models/Wan/"+NumRequestsWaiting)
+		assert.Equal(t, 4.0, result.ModelMetrics["/models/Wan/"+NumRequestsWaiting].GetSimpleValue())
+	}
+}
+
+func TestEngineMetricsFetcher_VLLMOmniPreferenceDoesNotApplyToModelClaim(t *testing.T) {
+	server := setupMockServer(omniRequestGauges, http.StatusOK, 0)
+	defer server.Close()
+	endpoint := strings.TrimPrefix(server.URL, "http://")
+	fetcher := NewEngineMetricsFetcherWithConfig(EngineMetricsFetcherConfig{Timeout: time.Second})
+
+	result, err := fetcher.FetchModelTypedMetrics(context.Background(), endpoint, EngineNameVLLM, "claim-pod", "/models/Wan", []string{NumRequestsWaiting})
+	require.NoError(t, err)
+	assert.Equal(t, EngineNameVLLM, result.EngineType)
+	assert.Empty(t, result.ModelMetrics)
+	require.Len(t, result.Errors, 1)
+	assert.ErrorContains(t, result.Errors[0], "vllm:num_requests_waiting")
+}
+
+func TestEngineMetricsFetcher_VLLMOmniNilFamilyIsMissing(t *testing.T) {
+	const primary = "vllm:num_requests_waiting"
+	fetcher := NewEngineMetricsFetcher()
+	families := map[string]*dto.MetricFamily{primary: nil}
+	metric := Metrics[NumRequestsWaiting]
+
+	require.NotPanics(t, func() {
+		_, err := fetcher.parseMetricFromFamily(families, primary, EngineNameVLLM, metric)
+		assert.ErrorContains(t, err, "not found")
+	})
+	require.NotPanics(t, func() {
+		_, err := fetcher.parseModelMetricsFromFamily(families, primary, metric, "")
+		assert.ErrorContains(t, err, "not found")
+	})
+}
 
 // Mock Prometheus metrics response
 const mockVllmMetrics = `# HELP vllm_num_requests_running Number of requests currently running on GPU.
@@ -343,6 +456,250 @@ func TestEngineMetricsFetcher_ModelServingSignals(t *testing.T) {
 				assert.Equal(t, 2.0, histogram.Count, name)
 				assert.Equal(t, 0.75, histogram.Sum, name)
 			}
+		})
+	}
+}
+
+func TestEngineMetricsFetcher_SGLangOmniStageGauges(t *testing.T) {
+	const queue = "# TYPE sglang:num_queue_reqs gauge\n"
+	const running = "# TYPE sglang:num_running_reqs gauge\n"
+	const kvCache = "# TYPE sglang:token_usage gauge\n"
+	const throughput = "# TYPE sglang:gen_throughput gauge\n"
+	const thinker = `{model_name="omni",stage="thinker"}`
+	const talker = `{model_name="omni",stage="talker"}`
+	const thinkerKV = "sglang:token_usage" + thinker + " 0.8\n"
+	const talkerKV = "sglang:token_usage" + talker + " 0.2\n"
+	tests := []struct {
+		name       string
+		metric     string
+		exposition string
+		want       float64
+		wantError  string
+	}{
+		{
+			name:       "queue for one stage",
+			metric:     NumRequestsWaiting,
+			exposition: queue + "sglang:num_queue_reqs" + thinker + " 4\n",
+			want:       4,
+		},
+		{
+			name:       "idle running count",
+			metric:     NumRequestsRunning,
+			exposition: running + "sglang:num_running_reqs" + thinker + " 0\n",
+		},
+		{
+			name:       "KV cache usage for one stage",
+			metric:     KVCacheUsagePerc,
+			exposition: kvCache + thinkerKV,
+			want:       0.8,
+		},
+		{
+			name:   "KV cache usage is weighted by DP capacity within a stage",
+			metric: KVCacheUsagePerc,
+			exposition: kvCache +
+				"sglang:token_usage{model_name=\"omni\",stage=\"thinker\",dp_rank=\"0\"} 0.5\n" +
+				"sglang:token_usage{model_name=\"omni\",stage=\"thinker\",dp_rank=\"1\"} 1\n" +
+				"# TYPE sglang:max_total_num_tokens gauge\n" +
+				"sglang:max_total_num_tokens{model_name=\"omni\",stage=\"thinker\",dp_rank=\"0\"} 100\n" +
+				"sglang:max_total_num_tokens{model_name=\"omni\",stage=\"thinker\",dp_rank=\"1\"} 300\n",
+			want: 0.875,
+		},
+		{
+			name:       "generation throughput for one stage",
+			metric:     AvgGenerationThroughputToksPerS,
+			exposition: throughput + "sglang:gen_throughput" + thinker + " 42\n",
+			want:       42,
+		},
+		{
+			name:       "KV cache usage from two stages",
+			metric:     KVCacheUsagePerc,
+			exposition: kvCache + thinkerKV + talkerKV,
+			wantError:  "expected one sglang-omni stage and model",
+		},
+		{
+			name:       "KV cache usage from two stages in reverse order",
+			metric:     KVCacheUsagePerc,
+			exposition: kvCache + talkerKV + thinkerKV,
+			wantError:  "expected one sglang-omni stage and model",
+		},
+		{
+			name:       "native counter does not fall back",
+			metric:     RequestSuccessTotal,
+			exposition: "# TYPE sglang:num_requests_total counter\nsglang:num_requests_total" + thinker + " 5\n",
+			wantError:  "not supported for engine type sglang-omni",
+		},
+		{
+			name:       "normalized gauge does not fall back",
+			metric:     ModelServingRequestsQueued,
+			exposition: "# TYPE gen_ai_server_request_queued gauge\ngen_ai_server_request_queued" + thinker + " 5\n",
+			wantError:  "not supported for engine type sglang-omni",
+		},
+		{
+			name:   "priority total for one stage",
+			metric: NumRequestsWaiting,
+			exposition: queue +
+				"sglang:num_queue_reqs{model_name=\"omni\",stage=\"thinker\",priority=\"high\"} 5\n" +
+				"sglang:num_queue_reqs{model_name=\"omni\",stage=\"thinker\",priority=\"\"} 7\n",
+			want: 7,
+		},
+		{
+			name:   "independent DP queues count once across TP ranks",
+			metric: NumRequestsWaiting,
+			exposition: queue +
+				"sglang:num_queue_reqs{model_name=\"omni\",stage=\"thinker\",dp_rank=\"0\",tp_rank=\"0\"} 4\n" +
+				"sglang:num_queue_reqs{model_name=\"omni\",stage=\"thinker\",dp_rank=\"0\",tp_rank=\"1\"} 4\n" +
+				"sglang:num_queue_reqs{model_name=\"omni\",stage=\"thinker\",dp_rank=\"1\",tp_rank=\"0\"} 3\n",
+			want: 7,
+		},
+		{
+			name:   "do not combine the stages of one request",
+			metric: NumRequestsWaiting,
+			exposition: queue +
+				"sglang:num_queue_reqs" + thinker + " 4\n" +
+				"sglang:num_queue_reqs" + talker + " 3\n",
+			wantError: "expected one sglang-omni stage and model",
+		},
+		{
+			name:       "missing stage label",
+			metric:     NumRequestsWaiting,
+			exposition: queue + "sglang:num_queue_reqs{model_name=\"omni\"} 2\n",
+			wantError:  "expected stage and model_name labels",
+		},
+		{
+			name:       "priority breakdown without total",
+			metric:     NumRequestsWaiting,
+			exposition: queue + "sglang:num_queue_reqs{model_name=\"omni\",stage=\"thinker\",priority=\"high\"} 2\n",
+			wantError:  "missing stage total",
+		},
+		{
+			name:   "multiple scheduler totals for the same stage",
+			metric: NumRequestsWaiting,
+			exposition: queue +
+				"sglang:num_queue_reqs{model_name=\"omni\",stage=\"thinker\",replica=\"0\"} 2\n" +
+				"sglang:num_queue_reqs{model_name=\"omni\",stage=\"thinker\",replica=\"1\"} 3\n",
+			wantError: "multiple stage totals",
+		},
+		{
+			name:       "unexpected counter",
+			metric:     NumRequestsWaiting,
+			exposition: "# TYPE sglang:num_queue_reqs counter\nsglang:num_queue_reqs" + thinker + " 2\n",
+			wantError:  "expected gauge",
+		},
+		{
+			name:       "queue missing",
+			metric:     NumRequestsWaiting,
+			exposition: running + "sglang:num_running_reqs" + thinker + " 0\n",
+			wantError:  "raw metric sglang:num_queue_reqs not found",
+		},
+		{
+			name:       "invalid gauge value",
+			metric:     NumRequestsWaiting,
+			exposition: queue + "sglang:num_queue_reqs" + thinker + " NaN\n",
+			wantError:  "expected finite nonnegative stage total",
+		},
+	}
+
+	fetcher := NewEngineMetricsFetcherWithConfig(EngineMetricsFetcherConfig{Timeout: time.Second})
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := setupMockServer(test.exposition, http.StatusOK, 0)
+			t.Cleanup(server.Close)
+			endpoint := strings.TrimPrefix(server.URL, "http://")
+
+			value, err := fetcher.FetchTypedMetric(context.Background(), endpoint, "sglang-omni", "test-pod", test.metric)
+			bulk, bulkErr := fetcher.FetchAllTypedMetrics(context.Background(), endpoint, "sglang-omni", "test-pod", []string{test.metric})
+			require.NoError(t, bulkErr)
+			assert.Empty(t, bulk.Errors)
+			assert.Empty(t, bulk.Metrics)
+			assert.Empty(t, bulk.ModelMetrics, "Gateway scrapes must skip native Omni stage gauges")
+			if test.wantError != "" {
+				require.ErrorContains(t, err, test.wantError)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, test.want, value.GetSimpleValue())
+			assert.Equal(t, "thinker", value.GetLabelValues()["stage"])
+		})
+	}
+}
+
+func TestEngineMetricsFetcher_VLLMOmniStageGaugeFallback(t *testing.T) {
+	const kv = "# TYPE vllm:kv_cache_usage_perc gauge\n"
+	const stage0 = `{model_name="omni",stage="0",replica="0"}`
+	const stage1 = `{model_name="omni",stage="1",replica="0"}`
+	const replica1 = `{model_name="omni",stage="0",replica="1"}`
+
+	tests := []struct {
+		name       string
+		metric     string
+		exposition string
+		want       float64
+		wantError  string
+	}{
+		{
+			name:       "KV cache usage for one stage replica",
+			metric:     KVCacheUsagePerc,
+			exposition: kv + "vllm:kv_cache_usage_perc" + stage0 + " 0.8\n",
+			want:       0.8,
+		},
+		{
+			name:   "ambiguous stages",
+			metric: KVCacheUsagePerc,
+			exposition: kv +
+				"vllm:kv_cache_usage_perc" + stage0 + " 0.8\n" +
+				"vllm:kv_cache_usage_perc" + stage1 + " 0.2\n",
+			wantError: "expected one vllm-omni stage and model",
+		},
+		{
+			name:   "ambiguous replicas",
+			metric: KVCacheUsagePerc,
+			exposition: kv +
+				"vllm:kv_cache_usage_perc" + replica1 + " 0.2\n" +
+				"vllm:kv_cache_usage_perc" + stage0 + " 0.8\n",
+			wantError: "expected one vllm-omni replica",
+		},
+		{
+			name:       "missing replica label",
+			metric:     KVCacheUsagePerc,
+			exposition: kv + "vllm:kv_cache_usage_perc{model_name=\"omni\",stage=\"0\"} 0.8\n",
+			wantError:  "expected replica label",
+		},
+		{
+			name:   "keep the registered sleep state label filter",
+			metric: EngineSleepState,
+			exposition: "# TYPE vllm:engine_sleep_state gauge\n" +
+				"vllm:engine_sleep_state{model_name=\"omni\",stage=\"0\",replica=\"0\",sleep_state=\"weights_offloaded\"} 1\n" +
+				"vllm:engine_sleep_state{model_name=\"omni\",stage=\"0\",replica=\"0\",sleep_state=\"awake\"} 0\n",
+		},
+		{
+			name:       "counter does not fall back",
+			metric:     RequestSuccessTotal,
+			exposition: "# TYPE vllm:num_requests_success_total counter\nvllm:num_requests_success_total" + stage0 + " 5\n",
+			wantError:  "not supported for engine type vllm-omni",
+		},
+	}
+
+	fetcher := NewEngineMetricsFetcherWithConfig(EngineMetricsFetcherConfig{Timeout: time.Second})
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server := setupMockServer(test.exposition, http.StatusOK, 0)
+			t.Cleanup(server.Close)
+			endpoint := strings.TrimPrefix(server.URL, "http://")
+
+			value, err := fetcher.FetchTypedMetric(context.Background(), endpoint, "vllm-omni", "test-pod", test.metric)
+			bulk, bulkErr := fetcher.FetchAllTypedMetrics(context.Background(), endpoint, "vllm-omni", "test-pod", []string{test.metric})
+			require.NoError(t, bulkErr)
+			assert.Empty(t, bulk.Errors)
+			assert.Empty(t, bulk.Metrics)
+			assert.Empty(t, bulk.ModelMetrics, "Gateway scrapes must skip vLLM-Omni stage gauge fallbacks")
+			if test.wantError != "" {
+				require.ErrorContains(t, err, test.wantError)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, test.want, value.GetSimpleValue())
+			assert.Equal(t, "0", value.GetLabelValues()["stage"])
+			assert.Equal(t, "0", value.GetLabelValues()["replica"])
 		})
 	}
 }
@@ -1237,4 +1594,174 @@ sglang:token_usage{model_name="m",dp_rank="1"} 0.1
 			assert.ElementsMatch(t, original, families["sglang:token_usage"].Metric)
 		}
 	}
+}
+
+func TestFetchTypedMetrics_AliasedInterTokenLatencyDedup(t *testing.T) {
+	vllmExposition := `# TYPE vllm:time_per_output_token_seconds histogram
+vllm:time_per_output_token_seconds_bucket{model_name="org/model",le="0.05"} 10
+vllm:time_per_output_token_seconds_bucket{model_name="org/model",le="+Inf"} 10
+vllm:time_per_output_token_seconds_sum{model_name="org/model"} 0.2
+vllm:time_per_output_token_seconds_count{model_name="org/model"} 10
+# TYPE vllm:inter_token_latency_seconds histogram
+vllm:inter_token_latency_seconds_bucket{model_name="org/model",le="0.05"} 20
+vllm:inter_token_latency_seconds_bucket{model_name="org/model",le="+Inf"} 20
+vllm:inter_token_latency_seconds_sum{model_name="org/model"} 0.4
+vllm:inter_token_latency_seconds_count{model_name="org/model"} 20
+# TYPE vllm:request_time_per_output_token_seconds histogram
+vllm:request_time_per_output_token_seconds_bucket{model_name="org/model",le="0.05"} 5
+vllm:request_time_per_output_token_seconds_bucket{model_name="org/model",le="+Inf"} 5
+vllm:request_time_per_output_token_seconds_sum{model_name="org/model"} 0.15
+vllm:request_time_per_output_token_seconds_count{model_name="org/model"} 5
+`
+	sglangExposition := `# TYPE sglang:inter_token_latency_seconds histogram
+sglang:inter_token_latency_seconds_bucket{model_name="org/model",le="0.05"} 12
+sglang:inter_token_latency_seconds_bucket{model_name="org/model",le="+Inf"} 12
+sglang:inter_token_latency_seconds_sum{model_name="org/model"} 0.36
+sglang:inter_token_latency_seconds_count{model_name="org/model"} 12
+`
+	trtllmExposition := `# TYPE trtllm_time_per_output_token_seconds histogram
+trtllm_time_per_output_token_seconds_bucket{model_name="org/model",le="0.05"} 8
+trtllm_time_per_output_token_seconds_bucket{model_name="org/model",le="+Inf"} 8
+trtllm_time_per_output_token_seconds_sum{model_name="org/model"} 0.16
+trtllm_time_per_output_token_seconds_count{model_name="org/model"} 8
+`
+
+	fetcher := NewEngineMetricsFetcher()
+	bulk := []string{TimePerOutputTokenSeconds, InterTokenLatencySeconds, RequestTimePerOutputTokenSeconds}
+
+	t.Run("vllm keeps distinct TPOT, ITL, and V1 request TPOT histograms", func(t *testing.T) {
+		srv := setupMockServer(vllmExposition, 200, 0)
+		defer srv.Close()
+		ep := strings.TrimPrefix(srv.URL, "http://")
+
+		res, err := fetcher.FetchAllTypedMetrics(context.Background(), ep, EngineNameVLLM, "vllm-pod", bulk)
+		require.NoError(t, err)
+		assert.Contains(t, res.ModelMetrics, "org/model/"+TimePerOutputTokenSeconds)
+		assert.Contains(t, res.ModelMetrics, "org/model/"+InterTokenLatencySeconds)
+		assert.Contains(t, res.ModelMetrics, "org/model/"+RequestTimePerOutputTokenSeconds)
+	})
+
+	for _, tc := range []struct {
+		name       string
+		engine     string
+		exposition string
+	}{
+		{name: "sglang", engine: EngineNameSGLang, exposition: sglangExposition},
+		{name: "trtllm", engine: EngineNameTRTLLM, exposition: trtllmExposition},
+	} {
+		t.Run(tc.name+" bulk scrape deduplicates ITL alias", func(t *testing.T) {
+			srv := setupMockServer(tc.exposition, 200, 0)
+			defer srv.Close()
+			ep := strings.TrimPrefix(srv.URL, "http://")
+
+			for _, req := range [][]string{bulk, {InterTokenLatencySeconds, TimePerOutputTokenSeconds}, nil} {
+				res, err := fetcher.FetchAllTypedMetrics(context.Background(), ep, tc.engine, tc.name+"-pod", req)
+				require.NoError(t, err)
+				assert.Contains(t, res.ModelMetrics, "org/model/"+TimePerOutputTokenSeconds)
+				assert.NotContains(t, res.ModelMetrics, "org/model/"+InterTokenLatencySeconds)
+			}
+		})
+
+		t.Run(tc.name+" explicit single-metric ITL request still succeeds", func(t *testing.T) {
+			srv := setupMockServer(tc.exposition, 200, 0)
+			defer srv.Close()
+			ep := strings.TrimPrefix(srv.URL, "http://")
+
+			res, err := fetcher.FetchAllTypedMetrics(context.Background(), ep, tc.engine, tc.name+"-pod", []string{InterTokenLatencySeconds})
+			require.NoError(t, err)
+			assert.Contains(t, res.ModelMetrics, "org/model/"+InterTokenLatencySeconds)
+			assert.NotContains(t, res.ModelMetrics, "org/model/"+TimePerOutputTokenSeconds)
+		})
+	}
+
+	t.Run("ModelClaim auto-detects sglang from vllm hint and deduplicates on first scrape", func(t *testing.T) {
+		srv := setupMockServer(sglangExposition, 200, 0)
+		defer srv.Close()
+		ep := strings.TrimPrefix(srv.URL, "http://")
+
+		res, err := fetcher.FetchModelTypedMetrics(context.Background(), ep, EngineNameVLLM, "claim-pod", "org/model", bulk)
+		require.NoError(t, err)
+		assert.Equal(t, EngineNameSGLang, res.EngineType)
+		assert.Contains(t, res.ModelMetrics, "org/model/"+TimePerOutputTokenSeconds)
+		assert.NotContains(t, res.ModelMetrics, "org/model/"+InterTokenLatencySeconds)
+	})
+
+	t.Run("ModelClaim auto-detects vllm from sglang hint and keeps ITL and V1 request TPOT", func(t *testing.T) {
+		srv := setupMockServer(vllmExposition, 200, 0)
+		defer srv.Close()
+		ep := strings.TrimPrefix(srv.URL, "http://")
+
+		res, err := fetcher.FetchModelTypedMetrics(context.Background(), ep, EngineNameSGLang, "claim-pod", "org/model", bulk)
+		require.NoError(t, err)
+		assert.Equal(t, EngineNameVLLM, res.EngineType)
+		assert.Contains(t, res.ModelMetrics, "org/model/"+TimePerOutputTokenSeconds)
+		assert.Contains(t, res.ModelMetrics, "org/model/"+InterTokenLatencySeconds)
+		assert.Contains(t, res.ModelMetrics, "org/model/"+RequestTimePerOutputTokenSeconds)
+	})
+}
+
+// TestEngineMetricsFetcher_ResponseReceivedTagging checks that a failure where the engine
+// actually answered (a non-200, or a 200 whose body lacked the metric) is tagged with
+// ErrEngineResponseReceived, while a connection failure (no response) is not. A deadline-bounded
+// caller relies on this to avoid treating a pod that keeps returning 500 as an unreachable one.
+func TestEngineMetricsFetcher_ResponseReceivedTagging(t *testing.T) {
+	setupMockMetrics()
+	cfg := EngineMetricsFetcherConfig{Timeout: 2 * time.Second, MaxRetries: 1, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond}
+
+	t.Run("non-200 is tagged as responded", func(t *testing.T) {
+		server := setupMockServer("", 500, 0)
+		defer server.Close()
+		fetcher := NewEngineMetricsFetcherWithConfig(cfg)
+		_, err := fetcher.FetchTypedMetric(context.Background(), strings.TrimPrefix(server.URL, "http://"), "vllm", "p", "running_requests")
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, ErrEngineResponseReceived), "a 500 means the engine responded: %v", err)
+	})
+
+	t.Run("200 without the metric is tagged as responded", func(t *testing.T) {
+		server := setupMockServer("some_other_metric 1\n", 200, 0)
+		defer server.Close()
+		fetcher := NewEngineMetricsFetcherWithConfig(cfg)
+		_, err := fetcher.FetchTypedMetric(context.Background(), strings.TrimPrefix(server.URL, "http://"), "vllm", "p", "running_requests")
+		require.Error(t, err)
+		assert.True(t, errors.Is(err, ErrEngineResponseReceived), "a 200 body is a response even if the metric is absent: %v", err)
+	})
+
+	t.Run("connection failure is not tagged as responded", func(t *testing.T) {
+		server := setupMockServer("", 200, 0)
+		endpoint := strings.TrimPrefix(server.URL, "http://")
+		server.Close() // nothing listening now -> connection refused
+		fetcher := NewEngineMetricsFetcherWithConfig(cfg)
+		_, err := fetcher.FetchTypedMetric(context.Background(), endpoint, "vllm", "p", "running_requests")
+		require.Error(t, err)
+		assert.False(t, errors.Is(err, ErrEngineResponseReceived), "a connection failure is not a response: %v", err)
+	})
+}
+
+// TestEngineMetricsFetcher_DeadlineTruncatedBodyNotResponded checks the narrow case the audit
+// flagged: a pod returns 200 and starts streaming, but OUR collection deadline cuts the body
+// mid-read. The sample was dropped by the deadline, so the error must NOT carry
+// ErrEngineResponseReceived (otherwise a genuinely deadline-dropped Ready pod would wrongly let
+// scale-down proceed). A non-200 is still "responded" (the engine gave a complete answer).
+func TestEngineMetricsFetcher_DeadlineTruncatedBodyNotResponded(t *testing.T) {
+	setupMockMetrics()
+	// 200 + partial body, then hang until the client's context cancels.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("vllm_num_requests_running "))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+
+	cfg := EngineMetricsFetcherConfig{Timeout: 5 * time.Second, MaxRetries: 0, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond}
+	fetcher := NewEngineMetricsFetcherWithConfig(cfg)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	_, err := fetcher.FetchTypedMetric(ctx, strings.TrimPrefix(server.URL, "http://"), "vllm", "p", "running_requests")
+	require.Error(t, err)
+	assert.False(t, errors.Is(err, ErrEngineResponseReceived),
+		"a 200 body cut by our own deadline is a deadline drop, not a responded error: %v", err)
 }

@@ -206,8 +206,7 @@ func matchPDPrefix(
 		snap.Index == indexer &&
 		snap.Model == routingCtx.Model &&
 		snap.LoRAID == pdSeededPrefixLoRAID {
-		tokens := routingCtx.PrefixTokens()
-		if !needTokenCount || len(tokens) > 0 || routingCtx.PrefixText() == "" {
+		if tokens := routingCtx.PrefixTokens(); !needTokenCount || len(tokens) > 0 || routingCtx.PrefixText() == "" {
 			covered := true
 			projected := make(map[string]int, min(len(readyPodsMap), len(snap.Matches)))
 			for key := range readyPodsMap {
@@ -220,7 +219,7 @@ func matchPDPrefix(
 				}
 			}
 			if covered {
-				return projected, snap.Hashes[:len(snap.Hashes):len(snap.Hashes)], len(tokens), nil
+				return projected, snap.Hashes[:len(snap.Hashes):len(snap.Hashes)], promptTokenCount(routingCtx, len(tokens), needTokenCount), nil
 			}
 		}
 	}
@@ -229,7 +228,23 @@ func matchPDPrefix(
 		return nil, nil, 0, err
 	}
 	matchedPods, hashes = indexer.MatchPrefix(tokens, routingCtx.Model, readyPodsMap)
-	return matchedPods, hashes, len(tokens), nil
+	return matchedPods, hashes, promptTokenCount(routingCtx, len(tokens), needTokenCount), nil
+}
+
+// promptTokenCount is the prompt length the prefill cost uses. keyTokens counts the tokens of
+// the prefix-match key, whose JSON syntax is not prompt, so the count is scaled by the ratio of
+// the plain prompt text (routingCtx.Message) to the key. That keeps one tokenization per
+// request. It is 0 when the caller does not need a count.
+func promptTokenCount(routingCtx *types.RoutingContext, keyTokens int, needTokenCount bool) int {
+	key := routingCtx.PrefixText()
+	if !needTokenCount || keyTokens == 0 || key == "" {
+		return 0
+	}
+	plain := len(routingCtx.Message)
+	if plain >= len(key) {
+		return keyTokens
+	}
+	return int(int64(keyTokens) * int64(plain) / int64(len(key)))
 }
 
 // prefixCachePrefillPolicy scores prefill pods by prefix-cache hit percentage

@@ -73,6 +73,11 @@ type SyncIndexer interface {
 	// contexts included, whatever loraID is passed. Callers use it when the
 	// pod's whole cache is gone.
 	RemovePrefix(ctx context.Context, modelName string, loraID int64, podKey string) error
+	// RemoveSource drops one index source, a single data-parallel rank of a
+	// pod, from every context of the model, as RemovePrefix does for the whole
+	// pod. Rank 0's source is the pod key and means rank 0 alone here. Callers
+	// use it when that one rank's cache is gone.
+	RemoveSource(ctx context.Context, modelName string, loraID int64, source string) error
 }
 
 // Event types for sync indexer
@@ -92,6 +97,9 @@ type BlockStoredEvent struct {
 	// LoraName is the canonical adapter id ("" = base model). When set, the
 	// blocks are indexed under the adapter, not LoraID.
 	LoraName string
+	// CacheSalt is the cache namespace the engine stored the blocks under (""
+	// = none); the blocks are indexed under it.
+	CacheSalt string
 	// GroupIdx is the KV-cache group for hybrid-attention models (-1 when
 	// unspecified). The index tracks each group separately.
 	GroupIdx int64

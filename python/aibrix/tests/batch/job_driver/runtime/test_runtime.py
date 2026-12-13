@@ -18,6 +18,7 @@ import copy
 import inspect
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -791,6 +792,209 @@ async def test_runtime_base_session_retries_wait_ready_batch_job_not_found(
         ("connect", "handle-2"),
         ("teardown", "handle-2"),
     ]
+
+
+class _ShutdownTrackingRuntime(_R):
+    def __init__(self, **kwargs) -> None:
+        self.torn_down: list[str] = []
+        super().__init__(teardown=self.torn_down.append, **kwargs)
+
+    def _build_runtime_ref(self, job):
+        del job
+        return JobRuntimeRef(driverType="base", ownerRef="owner-ref")
+
+
+class _RuntimeRefProgressManager:
+    """Keeps the last persisted job so delete_started writes are visible."""
+
+    def __init__(self) -> None:
+        self.current_job: SimpleNamespace | None = None
+
+    async def get_job(self, job_id: str):
+        del job_id
+        return self.current_job
+
+    async def update_job_local_status(
+        self, job_id: str, worker_id: str, status, update_keys=None
+    ):
+        del worker_id, update_keys
+        self.current_job = SimpleNamespace(
+            job_id=job_id, status=status.model_copy(deep=True)
+        )
+        return self.current_job
+
+    def runtime_ref(self) -> JobRuntimeRef:
+        assert self.current_job is not None
+        ref = self.current_job.status.get_runtime_ref("base")
+        assert ref is not None
+        return ref
+
+
+async def _start_session_in_body(runtime, progress_manager) -> asyncio.Task:
+    in_body = asyncio.Event()
+
+    async def _run_session():
+        async with runtime.session(
+            job=_make_test_job(job_id="job-1"),
+            job_id="job-1",
+            progress_manager=progress_manager,
+            worker_id_generator=_fake_worker_id_generator,
+        ):
+            in_body.set()
+            await asyncio.Event().wait()
+
+    task = asyncio.create_task(_run_session())
+    await asyncio.wait_for(in_body.wait(), timeout=1)
+    return task
+
+
+@pytest.mark.asyncio
+async def test_session_cancel_after_detach_keeps_runtime(monkeypatch):
+    fake_logger = MagicMock()
+    monkeypatch.setattr(runtime_base_mod, "logger", fake_logger)
+    runtime = _ShutdownTrackingRuntime()
+    progress_manager = _RuntimeRefProgressManager()
+    task = await _start_session_in_body(runtime, progress_manager)
+
+    runtime.detach_on_cancel()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert runtime.torn_down == []
+    ref = progress_manager.runtime_ref()
+    assert ref.delete_started_at is None
+    assert ref.owner_worker_id == ""
+    assert runtime._runtime_ref_owned_by_other_live_worker(ref, "other-worker") == (
+        "",
+        0.0,
+        False,
+    )
+    detach_logs = [
+        c.kwargs
+        for c in fake_logger.info.call_args_list
+        if c.args == ("Detaching runtime on shutdown; leaving workload for reconnect",)
+    ]
+    assert detach_logs == [
+        {"job_id": "job-1", "runtime_type": "base", "handle": "'handle'"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_session_cancel_after_detach_does_not_overwrite_new_owner():
+    runtime = _ShutdownTrackingRuntime()
+    progress_manager = _RuntimeRefProgressManager()
+    task = await _start_session_in_body(runtime, progress_manager)
+
+    assert progress_manager.current_job is not None
+    stolen_status = progress_manager.current_job.status.model_copy(deep=True)
+    stolen_ref = stolen_status.get_runtime_ref("base")
+    assert stolen_ref is not None
+    stolen_ref.owner_worker_id = "other-worker"
+    stolen_status.set_runtime_ref("base", stolen_ref)
+    await progress_manager.update_job_local_status(
+        "job-1", "other-worker", stolen_status, update_keys={"execution"}
+    )
+
+    runtime.detach_on_cancel()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert runtime.torn_down == []
+    ref = progress_manager.runtime_ref()
+    assert ref.owner_worker_id == "other-worker"
+    assert ref.delete_started_at is None
+
+
+@pytest.mark.asyncio
+async def test_session_cancel_after_detach_before_runtime_ref_persisted_tears_down():
+    persisting = asyncio.Event()
+
+    class _BlockingPersistProgressManager(_RuntimeRefProgressManager):
+        async def update_job_local_status(
+            self, job_id: str, worker_id: str, status, update_keys=None
+        ):
+            del job_id, worker_id, status, update_keys
+            persisting.set()
+            await asyncio.Event().wait()
+
+    runtime = _ShutdownTrackingRuntime()
+    progress_manager = _BlockingPersistProgressManager()
+
+    async def _run_session():
+        async with runtime.session(
+            job=_make_test_job(job_id="job-1"),
+            job_id="job-1",
+            progress_manager=progress_manager,
+            worker_id_generator=_fake_worker_id_generator,
+        ):
+            pytest.fail("session body should not be reached")
+
+    task = asyncio.create_task(_run_session())
+    await asyncio.wait_for(persisting.wait(), timeout=1)
+
+    runtime.detach_on_cancel()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert runtime.torn_down == ["handle"]
+    assert progress_manager.current_job is None
+
+
+@pytest.mark.asyncio
+async def test_session_cancel_after_detach_keeps_runtime_when_lease_release_fails():
+    runtime = _ShutdownTrackingRuntime()
+    progress_manager = _RuntimeRefProgressManager()
+    task = await _start_session_in_body(runtime, progress_manager)
+
+    async def _failing_update(*args, **kwargs):
+        del args, kwargs
+        raise RuntimeError("redis unavailable")
+
+    progress_manager.update_job_local_status = _failing_update  # type: ignore[method-assign]
+
+    runtime.detach_on_cancel()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert runtime.torn_down == []
+    assert progress_manager.runtime_ref().delete_started_at is None
+
+
+@pytest.mark.asyncio
+async def test_session_cancel_without_detach_tears_down_runtime():
+    runtime = _ShutdownTrackingRuntime()
+    progress_manager = _RuntimeRefProgressManager()
+    task = await _start_session_in_body(runtime, progress_manager)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert runtime.torn_down == ["handle"]
+    assert progress_manager.runtime_ref().delete_started_at is not None
+
+
+@pytest.mark.asyncio
+async def test_session_terminate_after_detach_still_tears_down_runtime():
+    runtime = _ShutdownTrackingRuntime()
+    progress_manager = _RuntimeRefProgressManager()
+    task = await _start_session_in_body(runtime, progress_manager)
+
+    runtime.detach_on_cancel()
+    assert await runtime.terminate(_make_deleted_job("job-1")) == (
+        TerminateResult.ACCEPTED
+    )
+    if not task.done():
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert runtime.torn_down == ["handle"]
+    assert progress_manager.runtime_ref().delete_started_at is not None
 
 
 @pytest.mark.asyncio
