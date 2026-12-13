@@ -433,3 +433,28 @@ func TestRoutingContext_ConcurrentCancelAndSetTargetPodTargetPodSync(t *testing.
 		rctx.Delete()
 	}
 }
+
+func TestDeferredPromptText(t *testing.T) {
+	ctx := NewRoutingContext(context.Background(), "", "", "", "test", "")
+	defer ctx.Delete()
+	calls := 0
+	ctx.DeferPromptText(func() (string, string) {
+		calls++
+		return "plain", "key"
+	})
+	require.Zero(t, calls)
+	var readers sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			assert.Equal(t, "key", ctx.PrefixText())
+			assert.Equal(t, "plain", ctx.PromptText())
+		}()
+	}
+	readers.Wait()
+	require.Equal(t, 1, calls)
+	ctx.reset(context.Background(), "", "", "next", "next-id", "")
+	require.Equal(t, "next", ctx.PrefixText())
+	require.Equal(t, "next", ctx.PromptText())
+}
