@@ -317,9 +317,10 @@ The sample claims:
        override the runtime container's defaults for this engine only and are
        reused after an engine restart or reschedule.
 
-       Use this field after updating the ModelClaim CRD and upgrading the runtime
-       in the warm pool. Names must be non-empty and cannot contain ``=`` or NUL.
-       Values cannot contain NUL. This field accepts up to 24 entries.
+       Use this field after updating the ModelClaim CRD and upgrading both the
+       controller-manager and the runtime in the target warm pool. Names must be
+       non-empty and cannot contain ``=`` or NUL. Values cannot contain NUL.
+       This field accepts up to 24 entries.
 
        Kubernetes rejects the runtime-managed ``ENABLE_KVCACHED``,
        ``KVCACHED_AUTOPATCH`` and ``KVCACHED_IPC_NAME`` keys.
