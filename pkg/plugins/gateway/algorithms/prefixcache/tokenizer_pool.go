@@ -311,29 +311,31 @@ func podTokenizerKey(baseModel, podIP string) string {
 	return baseModel + "@" + podIP
 }
 
-// resolveTokenizerMode returns the cache key, target /tokenize model, and
-// whether pod-discovered LoRA adapters should be keyed by (baseModel, podIP).
+// resolveTokenizerMode returns the cache key, target /tokenize model, whether
+// the request uses pod discovery, and whether new entries should be keyed by
+// (baseModel, podIP).
 //
 // Fixed endpoints and base-model service mappings are not pinned to a single
-// pod, so LoRA adapters on the same base model share one pool entry. When
-// discovering endpoints directly from pods for a LoRA adapter, keying by
-// (baseModel, podIP) avoids both cross-pod adapter thrashing and exhausting
-// MaxTokenizersPerPool when many adapters share a base model.
-func (p *TokenizerPool) resolveTokenizerMode(model string) (poolKey, targetModel string, perPodKey bool) {
+// pod, so LoRA adapters on the same base model share one pool entry. In pod
+// discovery mode, both base-model and LoRA requests reuse any healthy entry
+// keyed by baseModel or (baseModel, podIP) among their ready pods, while LoRA
+// adapters create (baseModel, podIP) entries to avoid cross-pod adapter
+// thrashing and exhausting MaxTokenizersPerPool.
+func (p *TokenizerPool) resolveTokenizerMode(model string) (poolKey, targetModel string, podDiscovery, perPodKey bool) {
 	targetModel = p.resolveBaseModel(model)
 	if p.config.FixedEndpoint != "" {
-		return targetModel, targetModel, false
+		return targetModel, targetModel, false, false
 	}
 	if _, exists := p.config.ModelServiceMap[model]; exists {
-		return model, targetModel, false
+		return model, targetModel, false, false
 	}
 	if targetModel != model {
 		if _, exists := p.config.ModelServiceMap[targetModel]; exists {
-			return targetModel, targetModel, false
+			return targetModel, targetModel, false, false
 		}
-		return "", targetModel, true
+		return "", targetModel, true, true
 	}
-	return model, targetModel, false
+	return model, targetModel, true, false
 }
 
 // lookupPodDiscoveryTokenizerLocked returns any healthy cached tokenizer for
@@ -359,7 +361,7 @@ func (p *TokenizerPool) lookupPodDiscoveryTokenizerLocked(targetModel string, po
 // GetTokenizer returns a tokenizer for the specified model. Pass all of the
 // model's ready pods: a tokenizer whose pod isn't in the list gets replaced.
 func (p *TokenizerPool) GetTokenizer(model string, pods []*v1.Pod) tokenizer.Tokenizer {
-	poolKey, targetModel, perPodKey := p.resolveTokenizerMode(model)
+	poolKey, targetModel, podDiscovery, perPodKey := p.resolveTokenizerMode(model)
 
 	// Safe metric increment
 	p.incTokenizerRequests(targetModel)
@@ -377,7 +379,7 @@ func (p *TokenizerPool) GetTokenizer(model string, pods []*v1.Pod) tokenizer.Tok
 	// TODO: Consider implementing reference counting or double-checked locking
 	// to improve concurrency performance while maintaining thread safety
 	p.mu.Lock()
-	if perPodKey {
+	if podDiscovery {
 		if tok, ok := p.lookupPodDiscoveryTokenizerLocked(targetModel, pods); ok {
 			p.mu.Unlock()
 			return tok
@@ -392,7 +394,7 @@ func (p *TokenizerPool) GetTokenizer(model string, pods []*v1.Pod) tokenizer.Tok
 	p.mu.Unlock()
 
 	// Slow path: create new tokenizer
-	return p.createOrUpdateTokenizer(model, poolKey, targetModel, perPodKey, pods)
+	return p.createOrUpdateTokenizer(model, poolKey, targetModel, podDiscovery, perPodKey, pods)
 }
 
 // createOrUpdateTokenizer creates or updates a tokenizer for the model
@@ -404,12 +406,12 @@ func (p *TokenizerPool) GetTokenizer(model string, pods []*v1.Pod) tokenizer.Tok
 // model gets the default tokenizer at once. An existing entry for it is still
 // probed by the background health check, which brings it back when the
 // endpoint recovers.
-func (p *TokenizerPool) createOrUpdateTokenizer(model, poolKey, targetModel string, perPodKey bool, pods []*v1.Pod) tokenizer.Tokenizer {
+func (p *TokenizerPool) createOrUpdateTokenizer(model, poolKey, targetModel string, podDiscovery, perPodKey bool, pods []*v1.Pod) tokenizer.Tokenizer {
 	for {
 		p.mu.Lock()
 
 		// Double-check after acquiring write lock
-		if perPodKey {
+		if podDiscovery {
 			if tok, ok := p.lookupPodDiscoveryTokenizerLocked(targetModel, pods); ok {
 				p.mu.Unlock()
 				return tok
@@ -475,7 +477,7 @@ func (p *TokenizerPool) createOrUpdateTokenizer(model, poolKey, targetModel stri
 			return p.config.DefaultTokenizer
 		}
 		delete(p.retryAt, endpoint)
-		tok, outcome := p.addTokenizerEntryLocked(entryKey, targetModel, endpoint, podIP, engine, tok, pods)
+		tok, outcome := p.addTokenizerEntryLocked(entryKey, targetModel, endpoint, podIP, engine, podDiscovery, tok, pods)
 		p.mu.Unlock()
 		switch outcome {
 		case tokenizerAdded:
@@ -543,11 +545,19 @@ const (
 // addTokenizerLocked puts a newly created tokenizer in the pool and returns
 // the tokenizer the caller should use. The caller must hold the pool lock.
 func (p *TokenizerPool) addTokenizerLocked(model, endpoint, podIP, engine string, tok tokenizer.Tokenizer, pods []*v1.Pod) (tokenizer.Tokenizer, addTokenizerOutcome) {
-	return p.addTokenizerEntryLocked(model, model, endpoint, podIP, engine, tok, pods)
+	return p.addTokenizerEntryLocked(model, model, endpoint, podIP, engine, podIP != "", tok, pods)
 }
 
-func (p *TokenizerPool) addTokenizerEntryLocked(poolKey, targetModel, endpoint, podIP, engine string, tok tokenizer.Tokenizer, pods []*v1.Pod) (tokenizer.Tokenizer, addTokenizerOutcome) {
+func (p *TokenizerPool) addTokenizerEntryLocked(poolKey, targetModel, endpoint, podIP, engine string, podDiscovery bool, tok tokenizer.Tokenizer, pods []*v1.Pod) (tokenizer.Tokenizer, addTokenizerOutcome) {
 	// Double-check: another goroutine might have created it while we were checking health
+	if podDiscovery {
+		if existing, ok := p.lookupPodDiscoveryTokenizerLocked(targetModel, pods); ok {
+			if closer, ok := tok.(interface{ Close() error }); ok {
+				_ = closer.Close()
+			}
+			return existing, tokenizerAlreadyPresent
+		}
+	}
 	entry, exists := p.tokenizers[poolKey]
 	if exists && entry.usableForTarget(pods, targetModel) {
 		// Another goroutine beat us to it, use theirs and discard ours
@@ -611,7 +621,7 @@ func (p *TokenizerPool) createRetryBackoff() time.Duration {
 // spoken to with the API of ConfiguredEndpointEngine when set, and otherwise
 // of that engine too, vLLM's when no ready pod of the model shows its engine.
 func (p *TokenizerPool) findEndpointForModel(model string, pods []*v1.Pod) (endpoint, podIP, engine string) {
-	_, targetModel, _ := p.resolveTokenizerMode(model)
+	_, targetModel, _, _ := p.resolveTokenizerMode(model)
 	return p.findEndpoint(model, targetModel, pods)
 }
 

@@ -318,3 +318,91 @@ func TestLoRAPodDiscoveryScalesWithPodsNotAdapters(t *testing.T) {
 	assert.Equal(t, int32(1), healthCallsA.Load())
 	assert.Equal(t, int32(1), healthCallsB.Load())
 }
+
+func TestBaseModelAndLoRASymmetricalReuseInPodDiscovery(t *testing.T) {
+	bpeTokens := []int{1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014, 1015, 1016}
+
+	cases := []struct {
+		name      string
+		maxPool   int
+		firstReq  string
+		secondReq string
+	}{
+		{name: "cap1_lora_then_base", maxPool: 1, firstReq: "sql-lora", secondReq: "base-model"},
+		{name: "cap1_base_then_lora", maxPool: 1, firstReq: "base-model", secondReq: "sql-lora"},
+		{name: "cap2_lora_then_base", maxPool: 2, firstReq: "sql-lora", secondReq: "base-model"},
+		{name: "cap2_base_then_lora", maxPool: 2, firstReq: "base-model", secondReq: "sql-lora"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var healthCallsA, tokenizeCallsA atomic.Int32
+			var healthCallsB, tokenizeCallsB atomic.Int32
+			var lastModelA, lastModelB atomic.Value
+
+			serverA := newMockVLLMTokenizeServer(t, bpeTokens, &healthCallsA, &tokenizeCallsA, &lastModelA)
+			defer serverA.Close()
+			serverB := newMockVLLMTokenizeServer(t, bpeTokens, &healthCallsB, &tokenizeCallsB, &lastModelB)
+			defer serverB.Close()
+
+			podA := createTestPod("pod-a", "base-model", "vllm", true)
+			podA.Namespace = "default"
+			podA.Status.PodIP = serverA.URL
+			podB := createTestPod("pod-b", "base-model", "vllm", true)
+			podB.Namespace = "default"
+			podB.Status.PodIP = serverB.URL
+			pods := []*v1.Pod{&podA, &podB}
+
+			adapterCache := adapterBaseCache{
+				Cache: cache.NewWithPodsForTest(pods, "base-model"),
+				bases: map[string]string{"sql-lora": "base-model"},
+			}
+
+			fallback := tokenizer.NewCharacterTokenizer()
+			pool := NewTokenizerPool(TokenizerPoolConfig{
+				EnableVLLMRemote:     true,
+				EndpointTemplate:     "%s",
+				MaxTokenizersPerPool: tc.maxPool,
+				DefaultTokenizer:     fallback,
+				Timeout:              time.Second,
+			}, adapterCache)
+			defer func() { assert.NoError(t, pool.Close()) }()
+
+			router := &kvSyncPrefixCacheRouter{
+				syncIndexer:   syncindexer.NewSyncPrefixHashTable(),
+				cache:         adapterCache,
+				tokenizerPool: pool,
+			}
+			t.Cleanup(router.syncIndexer.Close)
+
+			// Index a base-model BPE block on pod-a only.
+			require.NoError(t, router.syncIndexer.ProcessBlockStored(syncindexer.BlockStored{
+				BlockHashes: []int64{9999},
+				Tokens:      [][]byte{tokenizer.IntToByteArray(bpeTokens)},
+				ModelName:   "base-model",
+				LoraID:      -1,
+				SourcePod:   "default/pod-a",
+			}))
+
+			podList := &utils.PodArray{Pods: pods}
+
+			firstTok := pool.GetTokenizer(tc.firstReq, pods)
+			require.NotSame(t, fallback, firstTok)
+			secondTok := pool.GetTokenizer(tc.secondReq, pods)
+			require.NotSame(t, fallback, secondTok)
+			assert.Same(t, firstTok, secondTok, "second request must reuse the same remote tokenizer")
+
+			pool.mu.RLock()
+			poolSize := len(pool.tokenizers)
+			pool.mu.RUnlock()
+			assert.Equal(t, 1, poolSize, "both orders must occupy only 1 pool slot")
+			assert.Equal(t, int32(1), healthCallsA.Load()+healthCallsB.Load(), "only 1 health probe should run")
+
+			// Verify base-model KV-sync ScoreAll hits pod-a (100) and not pod-b (0).
+			baseCtx := types.NewRoutingContext(context.Background(), RouterPrefixCache, "base-model", "hello world", "req-base", "")
+			scores, _, err := router.ScoreAll(baseCtx, podList)
+			require.NoError(t, err)
+			assert.Equal(t, []float64{100.0, 0.0}, scores)
+		})
+	}
+}
