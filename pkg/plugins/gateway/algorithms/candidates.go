@@ -43,8 +43,23 @@ import (
 // compete for the same K slots, as they compete in the router's blend. Estimating only a scout
 // keeps the stage's own work bounded by K too: estimating every ready pod costs about a
 // microsecond per pod and strategy, which at 2,000 pods is as much as full scoring in process.
-// Off by default; a model config profile can set K through routingConfig.candidate.k.
-var routingCandidateK = utils.LoadEnvInt("AIBRIX_ROUTING_CANDIDATE_K", 0)
+
+// defaultRoutingCandidateK is the default candidate set size when AIBRIX_ROUTING_CANDIDATE_K
+// is unset (Refs #3188). Models with at most K routable pods bypass the stage unchanged;
+// set AIBRIX_ROUTING_CANDIDATE_K=0 (or routingConfig.candidate.k=0) to disable it.
+const defaultRoutingCandidateK = 64
+
+// loadRoutingCandidateK reads AIBRIX_ROUTING_CANDIDATE_K, accepting an explicit 0 as the
+// process-wide opt-out while falling back to defaultRoutingCandidateK on unset, negative,
+// or unparseable values.
+func loadRoutingCandidateK() int {
+	return utils.LoadEnvNonNegativeInt("AIBRIX_ROUTING_CANDIDATE_K", defaultRoutingCandidateK)
+}
+
+// routingCandidateK is the process default for the candidate stage (defaultRoutingCandidateK);
+// set AIBRIX_ROUTING_CANDIDATE_K=0 to opt out, or override per request via
+// routingConfig.candidate.k.
+var routingCandidateK = loadRoutingCandidateK()
 
 // candidateScoutFactor sets the random scout to candidateScoutFactor*K ready pods. Ranking K
 // of 4K random pods already keeps most of the gain of ranking every pod (the
@@ -68,7 +83,9 @@ func candidateRankedSlots(k int) int { return k / 2 }
 // standard-deviation check, the blend's normalization) then compare it with the sample, not the
 // fleet. A new strategy is kept off the candidate stage until it is added here.
 // Strategies that keep a global view (vtc's fairness, the queue router, session pins, external
-// and throughput routers, and the exclusive pd and slo routers) always see every ready pod.
+// and throughput routers, and the exclusive slo routers) always see every ready pod. The
+// exclusive pd router runs its own RoleSet-aligned candidate stage via types.CandidateSelector
+// (SelectRouterCandidates, RFC #3620).
 var candidateSafeStrategies = map[string]bool{
 	string(RouterLoadBalance):            true,
 	string(RouterPrefixCache):            true,
@@ -120,7 +137,53 @@ func candidateStageApplies(ctx *types.RoutingContext) bool {
 // Redis filter is about to drop. That read is process memory only and bounded by the scout; the
 // Redis filter stays the source of truth for the 429 (see excludeInflightSaturated).
 func SelectCandidates(ctx *types.RoutingContext, c cache.Cache, router types.Router, readyPods []*v1.Pod, filterScout func([]*v1.Pod) []*v1.Pod) []*v1.Pod {
-	return selectCandidatesWithMetric(ctx, c, router, readyPods, ctx.RoutingOverrides().Candidate.K, filterScout, true)
+	return selectCandidatesWithMetric(ctx, c, router, readyPods, nil, ctx.RoutingOverrides().Candidate.K, filterScout, true)
+}
+
+// SelectCandidatesFromPodList behaves like SelectCandidates while preserving
+// readyPodList (for example a cached *utils.PodArray snapshot) for
+// CandidateFinder.FindCandidates and full-fleet CandidateScores calls so they
+// can reuse snapshot-level indexes such as PodArray.KeySet and PodArray.ByKey.
+// Callers must pass readyPodList only when its pods are the exact ready set
+// entering the stage (no external filter, encoder split, or blacklist
+// narrowing has modified the set).
+func SelectCandidatesFromPodList(ctx *types.RoutingContext, c cache.Cache, router types.Router, readyPodList types.PodList, filterScout func([]*v1.Pod) []*v1.Pod) []*v1.Pod {
+	if readyPodList == nil {
+		return nil
+	}
+	return selectCandidatesWithMetric(ctx, c, router, readyPodList.All(), readyPodList, ctx.RoutingOverrides().Candidate.K, filterScout, true)
+}
+
+// SelectRouterCandidates runs router's own topology-aware candidate stage when
+// router implements types.CandidateSelector and AIBRIX_ROUTING_CANDIDATE_K (or
+// routingConfig.candidate.k) is positive. It records
+// aibrix_routing_candidate_selections_total{model,path} whenever the router
+// narrows readyPods (len(candidates) < len(readyPods)).
+func SelectRouterCandidates(ctx *types.RoutingContext, router types.Router, readyPods []*v1.Pod) []*v1.Pod {
+	if ctx == nil {
+		return readyPods
+	}
+	selector, ok := router.(types.CandidateSelector)
+	if !ok {
+		return readyPods
+	}
+	k := ctx.RoutingOverrides().Candidate.K
+	if k <= 0 {
+		return readyPods
+	}
+	candidates, path := selector.SelectCandidates(ctx, readyPods, k)
+	if len(candidates) < len(readyPods) {
+		if path == "" {
+			path = candidatePathNoEstimate
+		}
+		recordCandidateSelection(ctx.Model, path)
+		if klog.V(5).Enabled() {
+			klog.V(5).InfoS("router candidate stage", "request_id", ctx.RequestID,
+				"ready_pods", len(readyPods), "candidates", len(candidates),
+				"path", path, "strategy", ctx.ResolvedStrategy)
+		}
+	}
+	return candidates
 }
 
 // ReselectCandidates is SelectCandidates for a second pass over the same decision, such as the
@@ -128,16 +191,16 @@ func SelectCandidates(ctx *types.RoutingContext, c cache.Cache, router types.Rou
 // way, but does not count the decision again: aibrix_routing_candidate_selections_total counts
 // one narrowing per request.
 func ReselectCandidates(ctx *types.RoutingContext, c cache.Cache, router types.Router, readyPods []*v1.Pod) []*v1.Pod {
-	return selectCandidatesWithMetric(ctx, c, router, readyPods, ctx.RoutingOverrides().Candidate.K, nil, false)
+	return selectCandidatesWithMetric(ctx, c, router, readyPods, nil, ctx.RoutingOverrides().Candidate.K, nil, false)
 }
 
 func selectCandidates(ctx *types.RoutingContext, c cache.Cache, router types.Router, readyPods []*v1.Pod, k int) []*v1.Pod {
-	return selectCandidatesWithMetric(ctx, c, router, readyPods, k, nil, true)
+	return selectCandidatesWithMetric(ctx, c, router, readyPods, nil, k, nil, true)
 }
 
 // selectCandidatesWithMetric is the stage itself. countDecision says whether a decision it
 // narrows is added to aibrix_routing_candidate_selections_total.
-func selectCandidatesWithMetric(ctx *types.RoutingContext, c cache.Cache, router types.Router, readyPods []*v1.Pod, k int, filterScout func([]*v1.Pod) []*v1.Pod, countDecision bool) []*v1.Pod {
+func selectCandidatesWithMetric(ctx *types.RoutingContext, c cache.Cache, router types.Router, readyPods []*v1.Pod, readyPodList types.PodList, k int, filterScout func([]*v1.Pod) []*v1.Pod, countDecision bool) []*v1.Pod {
 	if k <= 0 || len(readyPods) <= k || !candidateStageApplies(ctx) {
 		return readyPods
 	}
@@ -152,7 +215,7 @@ func selectCandidatesWithMetric(ctx *types.RoutingContext, c cache.Cache, router
 		path = candidatePathNoRankedSlot
 	} else if hasEstimate(parts) {
 		path = candidatePathEstimateFailed
-		scout := candidateScout(ctx, parts, readyPods, k)
+		scout, scoutIsFullReady := candidateScout(ctx, parts, readyPods, readyPodList, k)
 		scouted = len(scout)
 		// Run the caller's scout filter (e.g. cap-aware pod blacklist) before
 		// excludeInflightSaturated: inflight filtering drops loaded healthy pods, not drained
@@ -165,7 +228,11 @@ func selectCandidatesWithMetric(ctx *types.RoutingContext, c cache.Cache, router
 			}
 		}
 		scout, excluded = excludeInflightSaturated(ctx, c, scout)
-		if estimates, ok := candidateEstimates(ctx, parts, scout); ok {
+		var scoutPodList types.PodList
+		if scoutIsFullReady && excludedByFilter == 0 && excluded == 0 {
+			scoutPodList = readyPodList
+		}
+		if estimates, ok := candidateEstimates(ctx, parts, scout, scoutPodList); ok {
 			path = candidatePathRanked
 			ranked = candidateRankedSlots(k)
 			for _, i := range bestIndices(estimates, ranked) {
@@ -266,15 +333,19 @@ func hasEstimate(parts []weightedScorer) bool {
 
 // candidateScout returns the ready pods the stage estimates: up to K pods each finder among
 // parts returns, best first, then candidateScoutFactor*K pods drawn at random, without
-// duplicates. When that would cover most of the fleet, it is the whole fleet.
-func candidateScout(ctx *types.RoutingContext, parts []weightedScorer, readyPods []*v1.Pod, k int) []*v1.Pod {
+// duplicates. When that would cover most of the fleet, it returns the whole fleet and
+// fullReady=true.
+func candidateScout(ctx *types.RoutingContext, parts []weightedScorer, readyPods []*v1.Pod, readyPodList types.PodList, k int) ([]*v1.Pod, bool) {
 	size := candidateScoutFactor * k
 	if 2*size >= len(readyPods) {
-		return readyPods
+		return readyPods, true
 	}
 	scout := make([]*v1.Pod, 0, size+k)
 	seen := make(map[*v1.Pod]struct{}, size+k)
-	podList := &utils.PodArray{Pods: readyPods}
+	podList := readyPodList
+	if podList == nil {
+		podList = &utils.PodArray{Pods: readyPods}
+	}
 	for _, part := range parts {
 		finder, ok := part.scorer.(types.CandidateFinder)
 		if !ok {
@@ -292,7 +363,7 @@ func candidateScout(ctx *types.RoutingContext, parts []weightedScorer, readyPods
 		}
 	}
 	sampleCandidates(readyPods, len(scout)+size, seen, &scout)
-	return scout
+	return scout, false
 }
 
 // candidateEstimates blends the in-memory estimates of the strategies in parts into one score
@@ -301,7 +372,7 @@ func candidateScout(ctx *types.RoutingContext, parts []weightedScorer, readyPods
 // share of the total weight. A strategy without an estimate (no types.CandidateScorer, or an
 // error) counts as 0 for every pod, so it shifts no pod ahead of another. ok is false when no
 // strategy has an estimate.
-func candidateEstimates(ctx *types.RoutingContext, parts []weightedScorer, pods []*v1.Pod) ([]float64, bool) {
+func candidateEstimates(ctx *types.RoutingContext, parts []weightedScorer, pods []*v1.Pod, podList types.PodList) ([]float64, bool) {
 	total := 0.0
 	for _, part := range parts {
 		total += part.weight
@@ -309,7 +380,9 @@ func candidateEstimates(ctx *types.RoutingContext, parts []weightedScorer, pods 
 	if total <= 0 {
 		return nil, false
 	}
-	podList := &utils.PodArray{Pods: pods}
+	if podList == nil {
+		podList = &utils.PodArray{Pods: pods}
+	}
 	var blended []float64
 	for _, part := range parts {
 		estimator, ok := part.scorer.(types.CandidateScorer)

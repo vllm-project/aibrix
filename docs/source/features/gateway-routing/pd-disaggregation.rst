@@ -439,9 +439,9 @@ Configure the range in the pod's ``routingConfig``:
    * - ``combined``
      - ``true`` = this pod is a standard inference pod (runs both prefill and decode). Default: ``false``.
    * - ``prefillScorePolicy``
-     - How to score prefill pods. ``prefix_cache`` (default), ``least_request``, ``conductor``, ``token_load``, or ``hybrid_cache_load``.
+     - How to score prefill pods. ``prefix_cache`` (default), ``least_request``, ``conductor``, ``token_load``, ``hybrid_cache_load``, or a scorer list.
    * - ``decodeScorePolicy``
-     - How to score decode pods. ``load_balancing`` (default), ``least_request``, ``conductor``, or ``token_load``.
+     - How to score decode pods. ``load_balance`` (default), ``least_request``, ``conductor``, ``token_load``, or a scorer list.
 
 The same ``routingConfig`` object also carries the prefill/decode routing thresholds of a
 profile's requests, flat under ``pd``: ``prefillRequestTimeout``, the spread thresholds
@@ -552,11 +552,13 @@ The router keeps two per-pod counters and scores each prefill pod as (lower is b
 - ``active_tokens`` — prompt tokens of the prefill requests the pod is computing right now.
 - ``kv_tokens`` — prompt tokens whose KV cache is still resident on the pod because the decode pod has not finished with the request yet. Weighted by ``kv_weight`` (``AIBRIX_TOKEN_LOAD_KV_WEIGHT``, default ``0.3``) since resident KV costs the pod less than active compute.
 
-Each request is charged ``request_cost + new_tokens``, where ``request_cost`` (``AIBRIX_TOKEN_LOAD_REQUEST_COST``, default ``3500``) models the fixed scheduling and KV-transfer work that does not scale with prompt length, and ``new_tokens`` is the part of the prompt the pod actually has to compute. ``prompt_tokens`` is estimated as one token per four bytes of request body; ``new_tokens`` is derived from it by the first rule that applies:
+Each request is charged ``request_cost + new_tokens``, where ``request_cost`` (``AIBRIX_TOKEN_LOAD_REQUEST_COST``, default ``3500``) models the fixed scheduling and KV-transfer work that does not scale with prompt length, and ``new_tokens`` is the part of the prompt the pod actually has to compute. For text-only requests, ``prompt_tokens`` is estimated as one token per four bytes of request body. For chat content parts, the media URL or inline payload is removed from that byte count and a configurable per-part estimate is added instead: ``AIBRIX_TOKEN_LOAD_IMAGE_TOKENS`` (default ``1024``) per image, ``AIBRIX_TOKEN_LOAD_AUDIO_TOKENS`` (default ``1024``) per audio part, and ``AIBRIX_TOKEN_LOAD_VIDEO_TOKENS`` (default ``2048``) per video part. ``new_tokens`` is derived from it by the first rule that applies:
 
 1. **Session delta.** If the request carries an ``x-aibrix-session-key`` header (the caller-owned opaque key also used by ``session-affinity`` routing; not the gateway-issued ``x-session-id``) and the gateway has seen a shorter prompt for that key (and model) recently, the charge is the growth since that prompt. Each turn of a chat resends the whole history, but an engine that still holds the conversation's KV cache only computes the new turn: charging the whole prompt again would make a long conversation look several times more expensive than it is. The rule assumes the earlier turns are reachable from whichever prefill pod is selected, through a shared or tiered KV store, sticky routing or the pod's own prefix cache; if your prefill pods only have a local prefix cache and the router may move a conversation between them, do not send the key, or set ``AIBRIX_TOKEN_LOAD_SESSION_TTL_SECONDS=0`` to turn the rule off, and rely on rule 2. The last prompt size of a key is kept for ``AIBRIX_TOKEN_LOAD_SESSION_TTL_SECONDS`` (default ``1800``); keys longer than 256 bytes are ignored, and at most ``AIBRIX_TOKEN_LOAD_MAX_SESSIONS`` (default ``100000``) keys are remembered at once, so a client cannot grow the table without bound. Once the table is full, new keys are charged by rules 2 and 3 until the janitor forgets idle ones.
 2. **Prefix match.** If the scoring policy looked the prompt up in the prefix cache (``hybrid_cache_load``), the charge is ``prompt_tokens × (1 − match_percent / 100)``.
 3. **Whole prompt.** Otherwise the whole prompt is charged. ``token_load`` itself does not consult the prefix cache, so without a session header this is what it charges.
+
+The media-aware estimate recognizes the chat content-part types ``image_url``, ``audio_url``, ``input_audio``, and ``video_url``, plus Responses API ``input_image`` and ``input_file`` parts (both direct ``input`` items and message-wrapped ``content`` arrays). ``input_file`` always adds ``AIBRIX_TOKEN_LOAD_FILE_TOKENS`` (default ``2048``), including when it references an uploaded file only by ``file_id``; any ``file_data`` / ``file_url`` payload bytes are excluded before the surcharge is applied. vLLM's ``image_embeds`` / ``image_pil`` keep the original body-byte estimate until explicit support is added.
 
 **Charge lifecycle**
 
@@ -587,7 +589,7 @@ Setting ``decodeScorePolicy`` (or ``AIBRIX_DECODE_SCORE_POLICY``) to ``token_loa
 
     score = decode_tokens + generated_tokens
 
-Each request is charged its ``prompt_tokens`` to its decode pod: the whole prompt, not the prefix-matched remainder, since the decode pod receives all of the prompt's KV. When the prefill response reports ``usage.prompt_tokens``, the decode charge is replaced with that count once prefill returns; the estimate from the request body is far off for requests with media, which count inline images as their base64 text and images given by URL not at all. There is no fixed per-request cost; ``AIBRIX_TOKEN_LOAD_REQUEST_COST`` applies to the prefill charge only. The charge is made in the same critical section as the selection and released when the request completes or its prefill call fails terminally, with the same TTL, janitor and ``namespace/name`` keying as the prefill ledger. Decode pods whose metrics have not arrived yet are scored from the ledger like any other rather than given the cold-start score. The decode load-imbalance fast path is skipped under ``token_load``: it picks by request count, throughput or drain rate, which is what this policy replaces, and a pod holding one long prompt has the fewest requests. Other decode policies keep it.
+Each request is charged its ``prompt_tokens`` to its decode pod: the whole prompt, not the prefix-matched remainder, since the decode pod receives all of the prompt's KV. When the prefill response reports ``usage.prompt_tokens``, the decode charge is replaced with that count once prefill returns. Before that response arrives, the body estimate excludes media payloads and adds the per-part estimates above, so inline images are no longer charged by their base64 size and URL-referenced media is not treated as free. There is no fixed per-request cost; ``AIBRIX_TOKEN_LOAD_REQUEST_COST`` applies to the prefill charge only. The charge is made in the same critical section as the selection and released when the request completes or its prefill call fails terminally, with the same TTL, janitor and ``namespace/name`` keying as the prefill ledger. Decode pods whose metrics have not arrived yet are scored from the ledger like any other rather than given the cold-start score. The decode load-imbalance fast path is skipped under ``token_load``: it picks by request count, throughput or drain rate, which is what this policy replaces, and a pod holding one long prompt has the fewest requests. Other decode policies keep it.
 
 ``generated_tokens`` estimates the output the pod's outstanding requests have produced so far, which also sits in its KV cache: every outstanding request adds ``rate × (now − routed_at)``, where ``rate`` is the pod's scraped generation throughput divided by its running requests, or the mean of the other decode pods' rates when the pod has none yet. The router does not need to know a request's output length; the term grows while the request decodes and goes away when it completes. Without it the score counts prompts only, which suits short outputs but undercounts decode pods serving long outputs (reasoning models, long-form generation), where most of the KV is output. Set ``AIBRIX_DECODE_TOKEN_LOAD_OUTPUT_GROWTH=false`` to score prompts only. A decode pod's own prefix reuse is not modelled.
 
@@ -629,6 +631,18 @@ Or set gateway-wide via ``AIBRIX_PREFILL_SCORE_POLICY=token_load``. The tunables
    * - ``AIBRIX_TOKEN_LOAD_REQUEST_COST``
      - ``3500``
      - Fixed per-request cost added to every charge, in tokens.
+   * - ``AIBRIX_TOKEN_LOAD_IMAGE_TOKENS``
+     - ``1024``
+     - Per-image token estimate added after the image URL or inline payload is excluded from the body-byte count. ``0`` disables the surcharge.
+   * - ``AIBRIX_TOKEN_LOAD_AUDIO_TOKENS``
+     - ``1024``
+     - Per-audio-part token estimate. ``0`` disables the surcharge.
+   * - ``AIBRIX_TOKEN_LOAD_VIDEO_TOKENS``
+     - ``2048``
+     - Per-video-part token estimate. ``0`` disables the surcharge.
+   * - ``AIBRIX_TOKEN_LOAD_FILE_TOKENS``
+     - ``2048``
+     - Per-file token estimate for Responses ``input_file`` after ``file_data`` / ``file_url`` payload bytes are excluded from the body count. ``0`` disables the surcharge.
    * - ``AIBRIX_TOKEN_LOAD_TTL_SECONDS``
      - ``3600``
      - Maximum age of an outstanding charge before it is force-released.
@@ -841,10 +855,27 @@ Each prefill pod is scored by the selected policy. Pods with a request count mor
 
 Each decode pod is scored by the selected policy. Pods without ``RealtimeNumRequestsRunning`` receive a cold-start score (``1.0 + pending_decode_count``) when at least one sibling pod already has metrics, so they compete fairly without attracting all traffic immediately.
 
-- ``load_balancing`` (default): ``score = (w_run × norm_reqs + w_thru × (1 − norm_throughput)) / norm_free_gpu``, where norms are relative to the batch maximum; lower is better.
+- ``load_balance`` (default): ``score = (w_run × norm_reqs + w_thru × (1 − norm_throughput)) / norm_free_gpu``, where norms are relative to the batch maximum; lower is better. Its former name, ``load_balancing``, is still accepted.
 - ``least_request``: ``score = running_reqs + pending_decode_count``.
 - ``conductor``: estimates TBT from current throughput, batch scaling, and GPU pressure; see `Conductor Scoring Policy`_.
 - ``token_load``: ``score = decode_tokens + generated_tokens``; see :ref:`Token Load Scoring Policy <pd-token-load-policy>`.
+
+**Scorer lists**
+
+Either side can blend several scorers, written like a multi-strategy routing string: comma-separated ``name:weight`` entries, with the weight defaulting to ``1``. Lists are opt-in: each side scores with a single policy unless configured otherwise. For example:
+
+.. code-block:: json
+
+    "routingConfig": {
+      "prefillScorePolicy": "prefix_cache:5,least_request:4",
+      "decodeScorePolicy": "load_balance:2,least_request:1"
+    }
+
+``AIBRIX_PREFILL_SCORE_POLICY`` and ``AIBRIX_DECODE_SCORE_POLICY`` take the same values. A prefill list takes ``prefix_cache`` and ``least_request``; a decode list takes ``load_balance``, ``least_request`` and custom registered policies.
+
+Each scorer scores a roleset's pods with that roleset's own maxima (running requests, throughput, free KV cache), and its scores are normalized across that roleset's pods and averaged by weight. The blended score picks the pod within the roleset, so another roleset's load does not change which pod a roleset picks. Of two pods of a roleset with equal blended scores, the one with fewer requests wins. With only two candidate pods, normalization keeps just which pod each scorer prefers: when two scorers disagree, the heavier one wins, and at equal weights the two tie.
+
+Step 5 does not compare rolesets by the blended score: it uses the first listed scorer's own score of each roleset's picked pods, as when that scorer is configured alone. The order of a list therefore matters, unlike in a multi-strategy routing string: list first the scorer that should decide between rolesets. A blended score would not do here, because normalization can turn a difference of one request into the whole range, enough to outweigh a prefix-cache match.
 
 **Step 5 — Final pair selection**
 
@@ -886,7 +917,7 @@ These are set on the **gateway plugin** deployment.
      - Seconds before a prefill request to a prefill pod times out.
    * - ``AIBRIX_PREFILL_SCORE_POLICY``
      - ``prefix_cache``
-     - Default scoring policy for selecting prefill pods. ``prefix_cache``, ``least_request``, ``conductor``, ``token_load``, or ``hybrid_cache_load``.
+     - Default scoring policy for selecting prefill pods. ``prefix_cache``, ``least_request``, ``conductor``, ``token_load``, ``hybrid_cache_load``, or a scorer list.
    * - ``AIBRIX_TOKEN_LOAD_KV_WEIGHT``
      - ``0.3``
      - ``token_load`` and ``hybrid_cache_load``. Weight of resident KV tokens in the prefill score. Must be positive.
@@ -918,8 +949,8 @@ These are set on the **gateway plugin** deployment.
      - ``true``
      - ``token_load`` decode policy only. Scales each decode pod's score by its KV capacity, read from the engine metrics, so pods of different sizes are compared by how full they are. ``false`` compares token counts.
    * - ``AIBRIX_DECODE_SCORE_POLICY``
-     - ``load_balancing``
-     - Default scoring policy for selecting decode pods. ``load_balancing``, ``least_request``, ``conductor``, or ``token_load``.
+     - ``load_balance``
+     - Default scoring policy for selecting decode pods. ``load_balance``, ``least_request``, ``conductor``, ``token_load``, or a scorer list.
    * - ``AIBRIX_KV_CONNECTOR_TYPE``
      - ``shfs``
      - vLLM KV transfer adapter. ``shfs`` for GPU (SHFS/KVCacheManager), ``nixl`` for Neuron. TRT-LLM transfer backends are configured on the workers.
@@ -940,10 +971,10 @@ These are set on the **gateway plugin** deployment.
      - ``max_drain_score / min_drain_score`` ratio above which the drain-rate routing fast path is triggered. Score for each pod is ``effective_running_reqs / drain_rate``.
    * - ``AIBRIX_DECODE_LB_WEIGHT_RUNNING``
      - ``1.0``
-     - Weight applied to the normalized running-request term in the ``load_balancing`` decode score numerator.
+     - Weight applied to the normalized running-request term in the ``load_balance`` decode score numerator.
    * - ``AIBRIX_DECODE_LB_WEIGHT_THROUGHPUT``
      - ``1.0``
-     - Weight applied to the normalized inverse-throughput term in the ``load_balancing`` decode score numerator.
+     - Weight applied to the normalized inverse-throughput term in the ``load_balance`` decode score numerator.
    * - ``AIBRIX_TRT_MACHINE_ID``
      - ``0``
      - 10-bit machine ID used in Snowflake-style ``disagg_request_id`` generation for TensorRT-LLM (valid range: ``[0, 1024)``). Must differ between gateway processes sharing TRT workers.

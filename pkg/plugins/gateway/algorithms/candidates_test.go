@@ -18,19 +18,21 @@ package routingalgorithms
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	v1 "k8s.io/api/core/v1"
-
 	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/least"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/configprofiles"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
+	v1 "k8s.io/api/core/v1"
 )
 
 func candidatePods(n int) []*v1.Pod {
@@ -695,4 +697,195 @@ func TestSelectCandidates_ScoutFilterEmptyFallbackKeepsScout(t *testing.T) {
 
 	require.Len(t, got, 4)
 	assert.Equal(t, []*v1.Pod{pods[19], pods[18]}, got[:2], "empty filter falls back to the unfiltered scout")
+}
+
+// fakeCandidateSelector is a router that runs its own candidate stage, returning the first
+// keep ready pods and path.
+type fakeCandidateSelector struct {
+	plainRouter
+	keep  int
+	path  string
+	calls int
+}
+
+func (s *fakeCandidateSelector) SelectCandidates(_ *types.RoutingContext, readyPods []*v1.Pod, _ int) ([]*v1.Pod, string) {
+	s.calls++
+	return readyPods[:min(s.keep, len(readyPods))], s.path
+}
+
+func candidateCtxWithK(t *testing.T, k int) *types.RoutingContext {
+	ctx := candidateCtx(t, "pd")
+	overrides := *types.DefaultRoutingOverrides()
+	overrides.Candidate.K = k
+	ctx.SetRoutingOverrides(&overrides)
+	return ctx
+}
+
+func TestSelectRouterCandidates(t *testing.T) {
+	pods := candidatePods(8)
+
+	t.Run("nil context keeps every pod", func(t *testing.T) {
+		selector := &fakeCandidateSelector{keep: 2}
+		assert.Equal(t, pods, SelectRouterCandidates(nil, selector, pods))
+		assert.Zero(t, selector.calls)
+	})
+	t.Run("router without its own stage keeps every pod", func(t *testing.T) {
+		assert.Equal(t, pods, SelectRouterCandidates(candidateCtxWithK(t, 2), plainRouter{}, pods))
+	})
+	t.Run("K of zero disables the stage", func(t *testing.T) {
+		selector := &fakeCandidateSelector{keep: 2}
+		assert.Equal(t, pods, SelectRouterCandidates(candidateCtxWithK(t, 0), selector, pods))
+		assert.Zero(t, selector.calls)
+	})
+	t.Run("narrowing without a path is counted as no estimate", func(t *testing.T) {
+		selector := &fakeCandidateSelector{keep: 2}
+		ctx := candidateCtxWithK(t, 2)
+		before := selectionCount(t, ctx.Model, candidatePathNoEstimate)
+		got := SelectRouterCandidates(ctx, selector, pods)
+		assert.Equal(t, pods[:2], got)
+		assert.Equal(t, before+1, selectionCount(t, ctx.Model, candidatePathNoEstimate))
+	})
+	t.Run("narrowing is counted under the router's path", func(t *testing.T) {
+		selector := &fakeCandidateSelector{keep: 3, path: candidatePathRanked}
+		ctx := candidateCtxWithK(t, 3)
+		before := selectionCount(t, ctx.Model, candidatePathRanked)
+		assert.Len(t, SelectRouterCandidates(ctx, selector, pods), 3)
+		assert.Equal(t, before+1, selectionCount(t, ctx.Model, candidatePathRanked))
+	})
+	t.Run("a stage that keeps every pod is not counted", func(t *testing.T) {
+		selector := &fakeCandidateSelector{keep: len(pods), path: candidatePathRanked}
+		ctx := candidateCtxWithK(t, 4)
+		before := selectionCount(t, ctx.Model, candidatePathRanked)
+		assert.Equal(t, pods, SelectRouterCandidates(ctx, selector, pods))
+		assert.Equal(t, before, selectionCount(t, ctx.Model, candidatePathRanked))
+	})
+}
+
+// greedyFinder returns every pod it was asked about, whatever the limit.
+type greedyFinder struct {
+	*estimator
+	found []*v1.Pod
+}
+
+func (f greedyFinder) FindCandidates(*types.RoutingContext, types.PodList, int) []*v1.Pod {
+	return f.found
+}
+
+// A finder that returns more than K pods must not widen the scout past K found pods: the
+// stage's work stays bounded by K whatever a strategy returns.
+func TestCandidateScoutCapsFinderResults(t *testing.T) {
+	pods := candidatePods(200)
+	const k = 4
+	f := greedyFinder{estimator: scoreByIndex(pods, types.PolarityMost), found: pods[100:150]}
+
+	scout, full := candidateScout(candidateCtx(t, "prefix-cache"), []weightedScorer{{scorer: f, weight: 1}}, pods, nil, k)
+	require.False(t, full)
+	requireDistinctSubset(t, scout, pods)
+	assert.Len(t, scout, k+candidateScoutFactor*k, "K found pods plus the random scout")
+	for _, pod := range pods[100 : 100+k] {
+		assert.Contains(t, scout, pod, "the first K found pods are kept")
+	}
+}
+
+func TestCandidateEstimatesWithoutWeight(t *testing.T) {
+	pods := candidatePods(4)
+	e := scoreByIndex(pods, types.PolarityMost)
+	scores, ok := candidateEstimates(candidateCtx(t, "a"), []weightedScorer{{scorer: e, weight: 0}}, pods, nil)
+	assert.False(t, ok)
+	assert.Nil(t, scores)
+	assert.Zero(t, e.calls, "no estimate is computed when no strategy carries weight")
+}
+
+// A second registration of the candidate-selection counter, as after a test or a restart of
+// the once, must adopt the registered collector instead of losing its counts.
+func TestRecordCandidateSelectionAdoptsRegisteredCollector(t *testing.T) {
+	const model, path = "metric-adopt-model", candidatePathRanked
+	recordCandidateSelection(model, path)
+	before := selectionCount(t, model, path)
+	registered := candidateSelections
+
+	candidateSelectionsOnce = sync.Once{}
+	candidateSelections = nil
+	recordCandidateSelection(model, path)
+
+	assert.Same(t, registered, candidateSelections)
+	assert.Equal(t, before+1, selectionCount(t, model, path))
+}
+
+type spyCandidateFinder struct {
+	plainRouter
+	findList  types.PodList
+	scoreList types.PodList
+}
+
+func (s *spyCandidateFinder) Polarity() types.Polarity { return types.PolarityMost }
+func (s *spyCandidateFinder) ScoreAll(_ *types.RoutingContext, ready types.PodList) ([]float64, []bool, error) {
+	return s.CandidateScores(nil, ready)
+}
+func (s *spyCandidateFinder) CandidateScores(_ *types.RoutingContext, ready types.PodList) ([]float64, []bool, error) {
+	s.scoreList = ready
+	n := ready.Len()
+	scores := make([]float64, n)
+	scored := make([]bool, n)
+	for i := range scored {
+		scored[i] = true
+	}
+	return scores, scored, nil
+}
+func (s *spyCandidateFinder) FindCandidates(_ *types.RoutingContext, ready types.PodList, max int) []*v1.Pod {
+	s.findList = ready
+	return nil
+}
+
+func TestSelectCandidatesFromPodList_PreservesSnapshotSafely(t *testing.T) {
+	raw := json.RawMessage(`{"candidate":{"k":8}}`)
+	profile := &types.ResolvedConfigProfile{
+		RoutingConfig: raw,
+		Routing:       configprofiles.ParseRoutingConfig(raw),
+	}
+	newCtx := func() *types.RoutingContext {
+		ctx := candidateCtx(t, "prefix-cache")
+		ctx.ConfigProfile = profile
+		ResolveRoutingOverrides(ctx)
+		return ctx
+	}
+
+	t.Run("nil PodList returns nil", func(t *testing.T) {
+		assert.Nil(t, SelectCandidatesFromPodList(newCtx(), nil, &spyCandidateFinder{}, nil, nil))
+	})
+
+	t.Run("large fleet hands cached PodArray to FindCandidates and fresh scout to CandidateScores", func(t *testing.T) {
+		// K=8 -> 2*4K = 64; N=80 > 64 invokes FindCandidates.
+		podArr := &utils.PodArray{Pods: candidatePods(80)}
+		spy := &spyCandidateFinder{}
+		got := SelectCandidatesFromPodList(newCtx(), nil, spy, podArr, nil)
+		require.Len(t, got, 8)
+		assert.Same(t, podArr, spy.findList, "FindCandidates must receive the cached *utils.PodArray snapshot")
+		require.NotNil(t, spy.scoreList)
+		assert.NotSame(t, podArr, spy.scoreList, "CandidateScores on a 4K scout must see only the scout")
+		assert.Equal(t, 4*8, spy.scoreList.Len())
+	})
+
+	t.Run("small fleet hands cached PodArray to CandidateScores when unfiltered", func(t *testing.T) {
+		// K=8 -> 2*4K = 64; N=20 <= 64 skips FindCandidates and scores the full fleet.
+		podArr := &utils.PodArray{Pods: candidatePods(20)}
+		spy := &spyCandidateFinder{}
+		got := SelectCandidatesFromPodList(newCtx(), nil, spy, podArr, nil)
+		require.Len(t, got, 8)
+		assert.Nil(t, spy.findList)
+		assert.Same(t, podArr, spy.scoreList, "unfiltered full-fleet CandidateScores should reuse cached *PodArray")
+	})
+
+	t.Run("small fleet drops PodArray reuse when filterScout excludes pods", func(t *testing.T) {
+		podArr := &utils.PodArray{Pods: candidatePods(20)}
+		spy := &spyCandidateFinder{}
+		dropFirst := func(scout []*v1.Pod) []*v1.Pod {
+			return scout[1:]
+		}
+		got := SelectCandidatesFromPodList(newCtx(), nil, spy, podArr, dropFirst)
+		require.Len(t, got, 8)
+		require.NotNil(t, spy.scoreList)
+		assert.NotSame(t, podArr, spy.scoreList, "filtered scout must not hand the full cached PodArray to CandidateScores")
+		assert.Equal(t, 19, spy.scoreList.Len())
+	})
 }

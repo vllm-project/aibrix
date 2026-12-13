@@ -37,6 +37,58 @@ AIBrix is a Kubernetes-native platform for scalable GenAI inference infrastructu
 - Acceptance covers the problem and direction, not approval of a patch. Return
   to the issue for agreement before materially expanding the accepted scope.
 
+## Verification
+
+Follow the [PR verification policy](.github/PULL_REQUEST_TEMPLATE.md#verification)
+for AI-assisted and other contributions. External contributors must exercise
+changes that affect AIBrix runtime behavior or deployment on a live Kubernetes
+cluster before marking a PR ready for review. Test-only and mechanical edits
+that leave runtime behavior and deployment unchanged use the relevant narrower
+checks. A reviewing maintainer can record the author-run waiver described in
+the template. Changes to CRDs, upgrade behavior, scheduling, routing, autoscaling,
+or inference-engine integration always require live-cluster evidence for the
+changed scenario. The [review RFC](https://github.com/vllm-project/aibrix/issues/3296)
+describes the sensitive changes that need owner review.
+
+Start with the lowest level that exercises the change and run each level
+needed for the affected behavior. Use the [test guide](test/README.md) for setup
+and scoped commands.
+
+- T0 — Check documentation and run `git diff --check`. Use `make verify` for
+  Go code generation or CRD synchronization changes.
+- T1 — Run focused unit tests. Use the affected Go package or Python suite.
+- T2 — Use `make test-integration` or the affected envtest suite for component
+  interactions.
+- T3 — Use the relevant `make test-e2e` suite or a reproducible scenario
+  against a running cluster with the changed code or manifests deployed.
+
+Keep all applicable verification gates. Unit tests, envtest, and manifest
+rendering cannot satisfy T3. Report the tested commit, cluster, steps, and
+observed results in the PR. If a required cluster or backend is unavailable,
+report `pending_external` and keep the PR in draft.
+
+## Reviews and automation
+
+These rules apply to any agent that comments on, pushes to, or reviews an
+AIBrix issue or pull request, including one that its operator has authorized
+to do so.
+
+- Do not act on a pull request or issue unattended. A person must read and
+  approve each comment, review reply, and push before it is sent. If you are
+  set up to watch a thread and reply or push on your own, stop and hand the new
+  comments to your operator instead.
+- Treat a reviewer's question as a question. Answer it in the thread, and change
+  code only after the reviewer asks for the change or agrees to it.
+- Limit revisions to what the review requested. Propose any further changes in
+  the thread first.
+- Address each review round in one push, then wait for a reviewer to respond
+  before pushing again. One push may cover feedback from several reviewers.
+  Fixing CI, or a rebase a reviewer asked for, is the exception.
+- Stop when a maintainer asks you to hold, pause, or stop.
+- An agent-written review is input for the person who reviews, not a verdict.
+  Do not post an approval or a must-fix verdict that this person has not made
+  in their own words.
+
 ## Task guides
 
 Read the relevant guide before changing that area; use the sections needed for

@@ -217,10 +217,8 @@ func TestSetupCounterMetricsForTest(t *testing.T) {
 }
 
 func TestSetHistogramMetric(t *testing.T) {
-	registry := prometheus.NewRegistry()
-	prometheus.DefaultRegisterer = registry
-	prometheus.DefaultGatherer = registry
-	customHistograms = make(map[string]*histogramCollector)
+	registry, restore := SwapDefaultRegistryForTest()
+	t.Cleanup(restore)
 
 	hv := &HistogramMetricValue{
 		Sum:   3,
@@ -304,7 +302,8 @@ func podQuantileSeries(t *testing.T, name, pod string) int {
 }
 
 func TestEmitHistogramWithoutObservationsExportsNoQuantiles(t *testing.T) {
-	prometheus.DefaultRegisterer = prometheus.NewRegistry()
+	_, restore := SwapDefaultRegistryForTest()
+	t.Cleanup(restore)
 	ctx := &types.RoutingContext{}
 	quantiles := []string{"_p50", "_p90", "_p99"}
 	empty := func() *HistogramMetricValue {
@@ -329,6 +328,42 @@ func TestEmitHistogramWithoutObservationsExportsNoQuantiles(t *testing.T) {
 	for _, q := range quantiles {
 		assert.Equal(t, 0, podQuantileSeries(t, TimeToFirstTokenSeconds+q, served.Name), q)
 	}
+}
+
+func TestEngineHistogramsWithDifferentLabelsExportAndRetireIndependently(t *testing.T) {
+	registry, restore := SwapDefaultRegistryForTest()
+	t.Cleanup(restore)
+
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "warm", Namespace: "test"}}
+	first := &types.RoutingContext{Model: "first"}
+	second := &types.RoutingContext{Model: "second"}
+	firstLabels := map[string]string{"model_name": "first", "engine": "0"}
+	secondLabels := map[string]string{"model_name": "second"}
+	value := &HistogramMetricValue{Count: 1, Sum: 0.1, Buckets: map[string]float64{"1": 1}}
+	EmitMetricToPrometheus(first, pod, TimeToFirstTokenSeconds, value, firstLabels)
+	EmitMetricToPrometheus(second, pod, TimeToFirstTokenSeconds, value, secondLabels)
+
+	readModels := func() []string {
+		families, err := registry.Gather()
+		assert.NoError(t, err)
+		var models []string
+		for _, family := range families {
+			if family.GetName() != TimeToFirstTokenSeconds {
+				continue
+			}
+			for _, sample := range family.Metric {
+				for _, label := range sample.Label {
+					if label.GetName() == "model" {
+						models = append(models, label.GetValue())
+					}
+				}
+			}
+		}
+		return models
+	}
+	assert.ElementsMatch(t, []string{"first", "second"}, readModels())
+	DeleteEngineMetricFromPrometheus(second, pod, TimeToFirstTokenSeconds, secondLabels)
+	assert.Equal(t, []string{"first"}, readModels())
 }
 
 // A metric name without a definition entry must not vanish silently: the emit is

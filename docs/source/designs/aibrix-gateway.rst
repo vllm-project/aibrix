@@ -141,7 +141,7 @@ The routing framework is designed to be highly pluggable. All routing logic is e
 
   - ``Algorithm`` — the active routing strategy name.
   - ``Model`` — the model name extracted from the request body.
-  - ``Message`` — the raw prompt text (available for token-level decisions).
+  - ``Message`` — the prompt as plain text, read from the request body by its shape (available for token-level decisions).
   - ``User`` — the optional user identifier (used by fairness-based algorithms).
   - ``ReqHeaders`` — a copy of the incoming HTTP request headers.
   - ``ConfigProfile`` — resolved model config profile (strategy override, RPS limit, etc.), or ``nil`` if not set.

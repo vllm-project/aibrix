@@ -125,6 +125,8 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: AIBRIX_GATEWAY_NAMESPACE
+              value: $(AIBRIX_GATEWAY_NAMESPACE)
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:
@@ -139,7 +141,7 @@ spec:
               port: 50052
             initialDelaySeconds: 5
             periodSeconds: 10
-      serviceAccountName: aibrix-gateway-plugins
+      serviceAccountName: gateway-plugins
 ---
 # this is a dummy route for incoming request to list models registered to aibrix-control-plane
 # TODO (varun): check if this dummy route can be removed in future
@@ -150,7 +152,7 @@ metadata:
   namespace: system
 spec:
   parentRefs:
-    - name: aibrix-eg
+    - name: eg
   rules:
     - matches:
         - path:
@@ -163,7 +165,7 @@ spec:
             type: PathPrefix
             value: /v1/batches
       backendRefs:
-        - name: aibrix-metadata-service
+        - name: metadata-service
           port: 8090
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1
@@ -172,10 +174,10 @@ metadata:
   name: skip-ext-proc
   namespace: system
 spec:
-  targetRef:
-    group: gateway.networking.k8s.io
-    kind: HTTPRoute
-    name: aibrix-reserved-router-metadata-endpoint
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: reserved-router-metadata-endpoint
 ---
 # this is a dummy route for incoming request and,
 # then request is routed to httproute using model name OR
@@ -188,7 +190,7 @@ metadata:
   namespace: system
 spec:
   parentRefs:
-    - name: aibrix-eg
+    - name: eg
   rules:
     - matches:
         # Text generation
@@ -261,7 +263,7 @@ spec:
             type: PathPrefix
             value: /v1/video/generations
       backendRefs:
-        - name: aibrix-gateway-plugins
+        - name: gateway-plugins
           port: 50052
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1
@@ -270,13 +272,13 @@ metadata:
   name: gateway-plugins-extension-policy
   namespace: system
 spec:
-  targetRef:
-    group: gateway.networking.k8s.io
-    kind: HTTPRoute
-    name: aibrix-reserved-router
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: reserved-router
   extProc:
     - backendRefs:
-        - name: aibrix-gateway-plugins
+        - name: gateway-plugins
           port: 50052
       processingMode:
         request:
@@ -296,9 +298,9 @@ spec:
 # Buffered response bodies are what makes that hold real. Envoy's ext_proc stops
 # the response at its headers until the buffered body has been processed, so an
 # upstream 201 cannot reach the client before registration succeeded -- which is
-# what lets a failed registration still answer 503. Envoy Gateway v1.2.8 has no
-# allowModeOverride field, so a per-request ModeOverride from the plugin would be
-# ignored (ext_proc's allow_mode_override stays off): the mode has to come from
+# what lets a failed registration still answer 503. AIBrix intentionally leaves
+# allowModeOverride disabled, so per-request ModeOverride from the plugin is
+# ignored (ext_proc's allow_mode_override stays off): the mode comes from
 # configuration, and therefore from a route of its own.
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
@@ -307,14 +309,14 @@ metadata:
   namespace: system
 spec:
   parentRefs:
-    - name: aibrix-eg
+    - name: eg
   rules:
     - matches:
         - path:
             type: PathPrefix
             value: /v1/videos
       backendRefs:
-        - name: aibrix-gateway-plugins
+        - name: gateway-plugins
           port: 50052
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1
@@ -323,13 +325,13 @@ metadata:
   name: gateway-plugins-videos-extension-policy
   namespace: system
 spec:
-  targetRef:
-    group: gateway.networking.k8s.io
-    kind: HTTPRoute
-    name: aibrix-reserved-router-videos
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: reserved-router-videos
   extProc:
     - backendRefs:
-        - name: aibrix-gateway-plugins
+        - name: gateway-plugins
           port: 50052
       processingMode:
         request:
@@ -342,7 +344,7 @@ spec:
 # /v1/videos/{id}/content download is the rendered video itself, and
 # /v1/videos/sync returns its result inline. Neither carries a job id to rewrite.
 #
-# Envoy Gateway v1.2.8 ranks route matches Exact > RegularExpression > PathPrefix
+# Envoy Gateway ranks route matches Exact > RegularExpression > PathPrefix
 # (internal/gatewayapi/sort.go), so both of these win over the PathPrefix
 # /v1/videos route above and keep their streaming response mode.
 apiVersion: gateway.networking.k8s.io/v1
@@ -352,7 +354,7 @@ metadata:
   namespace: system
 spec:
   parentRefs:
-    - name: aibrix-eg
+    - name: eg
   rules:
     - matches:
         - path:
@@ -362,7 +364,7 @@ spec:
             type: RegularExpression
             value: /v1/videos/[^/]+/content
       backendRefs:
-        - name: aibrix-gateway-plugins
+        - name: gateway-plugins
           port: 50052
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1
@@ -371,13 +373,13 @@ metadata:
   name: gateway-plugins-videos-streaming-extension-policy
   namespace: system
 spec:
-  targetRef:
-    group: gateway.networking.k8s.io
-    kind: HTTPRoute
-    name: aibrix-reserved-router-videos-streaming
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: reserved-router-videos-streaming
   extProc:
     - backendRefs:
-        - name: aibrix-gateway-plugins
+        - name: gateway-plugins
           port: 50052
       processingMode:
         request:

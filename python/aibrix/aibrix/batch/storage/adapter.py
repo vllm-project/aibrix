@@ -18,14 +18,16 @@ import json
 import math
 import time
 import uuid
-from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, cast
+from dataclasses import dataclass
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, Union, cast
 
 from aibrix import envs
 from aibrix.batch.job_entity import BatchJob, BatchJobError, BatchJobErrorCode
 from aibrix.batch.job_entity.batch_job import BatchUsage
 from aibrix.batch.storage.batch_metastore import (
+    METASTORE_FANOUT_CONCURRENCY,
     METASTORE_LIST_PAGE_SIZE,
-    delete_metadata,
+    delete_metadata_many,
     get_metadata,
     get_metastore_type,
     is_request_done,
@@ -42,6 +44,7 @@ from aibrix.storage.base import (
     LOCAL_PART_PROVIDER_MARKER_VALUE,
     BaseStorage,
 )
+from aibrix.storage.concurrency import gather_bounded
 
 logger = init_logger(__name__)
 JSON_PROFILER = JsonProfiler(purpose="batch_json")
@@ -53,6 +56,18 @@ UNREADABLE_COMPLETED_OUTPUT_PART_MESSAGE = (
 UNREADABLE_FAILED_ERROR_PART_MESSAGE = (
     "Failed to read failed request error part during batch finalization"
 )
+
+
+def _raise_if_error(result: Union[bool, BaseException]) -> bool:
+    if isinstance(result, BaseException):
+        raise result
+    return result
+
+
+@dataclass(frozen=True, slots=True)
+class RequestPersistenceTiming:
+    storage_persistence_seconds: float = 0.0
+    metastore_operation_seconds: float = 0.0
 
 
 class BatchStorageAdapter:
@@ -176,6 +191,23 @@ class BatchStorageAdapter:
             return 1.0 if value else 0.0
         return float(value)
 
+    def _storage_type_value(self) -> str:
+        storage_type = self.storage.get_type()
+        return (
+            storage_type.value if hasattr(storage_type, "value") else str(storage_type)
+        )
+
+    def _metastore_type_value(self) -> str:
+        try:
+            metastore_type = get_metastore_type()
+        except Exception:
+            return "unknown"
+        return (
+            metastore_type.value
+            if hasattr(metastore_type, "value")
+            else str(metastore_type)
+        )
+
     async def write_job_input_data(
         self, file_id: str, input_data_file_name: str
     ) -> None:
@@ -220,7 +252,6 @@ class BatchStorageAdapter:
         Returns:
             AsyncIterator of lines that were successfully locked for processing
         """
-        idx = 0
         done = 0  # Track done requests so far
         # Locking relies on TTL + set-if-not-exists, which some metastore
         # backends (e.g. the LOCAL dev/test metastore) do not support. Probe
@@ -233,63 +264,116 @@ class BatchStorageAdapter:
                 "processing all requests without dedup",
                 job_id=job.job_id,
             )  # type:ignore[call-arg]
-        # Request indices count non-blank lines, as input validation does, so
-        # read from the first line and skip the requests before start_index.
+        # Lock up to `prefetch` requests concurrently, then handle them in
+        # line order. A prefetch of 1 locks one request at a time.
+        prefetch = max(1, envs.BATCH_INPUT_LOCK_PREFETCH) if locking_supported else 1
+        async for pending in self._iter_input_requests(job, start_index, prefetch):
+            if len(pending) == 1:
+                locks = [
+                    await self._try_lock_request(job, pending[0][0], locking_supported)
+                ]
+            else:
+                locks = await asyncio.gather(
+                    *(
+                        self._try_lock_request(job, line_no, locking_supported)
+                        for line_no, _ in pending
+                    )
+                )
+            # Requests that did not lock are either done or held by another
+            # worker. Check them concurrently too, so a range of done requests
+            # (e.g. after a takeover) is not read one round trip at a time.
+            # A failed check is raised at its own line, as in the serial path,
+            # so the locked requests before it are still yielded first.
+            unlocked = [
+                line_no for (line_no, _), locked in zip(pending, locks) if not locked
+            ]
+            done_by_line: Dict[int, Union[bool, BaseException]] = {}
+            if len(pending) == 1:
+                # One request per batch keeps the serial path's call order.
+                if unlocked:
+                    done_by_line[unlocked[0]] = await is_request_done(
+                        self._get_request_meta_output_key(job, unlocked[0])
+                    )
+            elif unlocked:
+                done_flags = await asyncio.gather(
+                    *(
+                        is_request_done(self._get_request_meta_output_key(job, line_no))
+                        for line_no in unlocked
+                    ),
+                    return_exceptions=True,
+                )
+                done_by_line = dict(zip(unlocked, done_flags))
+            for (line_no, line), locked in zip(pending, locks):
+                if locked:
+                    request_data = JSON_PROFILER.profile(
+                        "batch.input.json_loads",
+                        json.loads,
+                        line,
+                    )
+                    request_data["_request_index"] = line_no  # Add index for tracking
+                    request_data["_done"] = done  # return done requests so far
+                    logger.debug(
+                        "Locked and will processing request in the job",
+                        job_id=job.job_id,
+                        line_no=line_no,
+                    )  # type:ignore[call-arg]
+                    yield request_data
+                elif _raise_if_error(done_by_line[line_no]):
+                    done += 1
+                else:
+                    logger.debug(
+                        "Skipping already locked request in the job",
+                        job_id=job.job_id,
+                        line_no=line_no,
+                    )  # type:ignore[call-arg]
+
+    async def _iter_input_requests(
+        self, job: BatchJob, start_index: int, batch_size: int
+    ) -> AsyncIterator[List[Tuple[int, str]]]:
+        """Yield (request index, line) pairs from start_index in batches.
+
+        Request indices count non-blank lines, as input validation does, so
+        read from the first line and skip the requests before start_index.
+        """
+        idx = 0
+        pending: List[Tuple[int, str]] = []
         async for line in self.storage.readline_iter(job.spec.input_file_id):
             line = line.strip()
             if len(line) == 0:
                 continue
-            if idx < start_index:
-                idx += 1
-                continue
-
-            # Try to lock this request before processing.
-            lock_key = self._get_request_meta_output_key(job, idx)
-            if not locking_supported:
-                # Locking is unavailable on this backend; process every request
-                # without dedup, preserving the previous behavior (minus the
-                # per-request warning, which we already logged once above).
-                locked = True
-            else:
-                try:
-                    # Try to acquire lock with configurable expiration
-                    locked = await lock_request(
-                        lock_key,
-                        expiration_seconds=self._request_lock_timeout_seconds(job),
-                    )
-                except Exception as e:
-                    logger.warning(
-                        "Error on locking request in the job, assuming locking not supported",
-                        job_id=job.job_id,
-                        line_no=idx,
-                        error=e,
-                    )  # type:ignore[call-arg]
-                    locked = True
-
-            if locked:
-                request_data = JSON_PROFILER.profile(
-                    "batch.input.json_loads",
-                    json.loads,
-                    line,
-                )
-                request_data["_request_index"] = idx  # Add index for tracking
-                request_data["_done"] = done  # return done requests so far
-                logger.debug(
-                    "Locked and will processing request in the job",
-                    job_id=job.job_id,
-                    line_no=idx,
-                )  # type:ignore[call-arg]
-                yield request_data
-            elif await is_request_done(lock_key):
-                done += 1
-            else:
-                logger.debug(
-                    "Skipping already locked request in the job",
-                    job_id=job.job_id,
-                    line_no=idx,
-                )  # type:ignore[call-arg]
-
+            if idx >= start_index:
+                pending.append((idx, line))
+                if len(pending) >= batch_size:
+                    yield pending
+                    pending = []
             idx += 1
+        if pending:
+            yield pending
+
+    async def _try_lock_request(
+        self, job: BatchJob, line_no: int, locking_supported: bool
+    ) -> bool:
+        """Try to lock one request before processing it."""
+        if not locking_supported:
+            # Locking is unavailable on this backend; process every request
+            # without dedup, preserving the previous behavior (minus the
+            # per-request warning, which we already logged once above).
+            return True
+
+        try:
+            # Try to acquire lock with configurable expiration
+            return await lock_request(
+                self._get_request_meta_output_key(job, line_no),
+                expiration_seconds=self._request_lock_timeout_seconds(job),
+            )
+        except Exception as e:
+            logger.warning(
+                "Error on locking request in the job, assuming locking not supported",
+                job_id=job.job_id,
+                line_no=line_no,
+                error=e,
+            )  # type:ignore[call-arg]
+            return True
 
     async def is_request_done(self, job: BatchJob, request_index: int) -> bool:
         """Check if a request is done.
@@ -362,7 +446,7 @@ class BatchStorageAdapter:
 
     async def write_job_output_data(
         self, job: BatchJob, request_index: int, output_data: Dict[str, Any]
-    ) -> None:
+    ) -> RequestPersistenceTiming:
         """Write job result to storage and unlock the request.
 
         Args:
@@ -406,7 +490,8 @@ class BatchStorageAdapter:
                 else job.status.temp_output_file_id
             ),
         )
-        storage_type = self.storage.get_type().value
+        storage_type = self._storage_type_value()
+        upload_started = time.perf_counter()
         try:
             etag = await self.storage.upload_part(
                 file_id,
@@ -430,14 +515,13 @@ class BatchStorageAdapter:
                 exc_info=True,
             )  # type: ignore[call-arg]
             raise
+        storage_persistence_seconds = time.perf_counter() - upload_started
 
         # Unlock the request by setting completion status.
         unlock_key = self._get_request_meta_output_key(job, request_index)
         completion_status = self._get_request_meta_output_val(is_error, etag, custom_id)
-        try:
-            metastore_type = get_metastore_type().value
-        except Exception:
-            metastore_type = "unknown"
+        metastore_type = self._metastore_type_value()
+        unlock_started = time.perf_counter()
         try:
             await unlock_request(unlock_key, completion_status)
         except Exception as e:
@@ -455,9 +539,14 @@ class BatchStorageAdapter:
                 exc_info=True,
             )  # type: ignore[call-arg]
             raise
+        metastore_operation_seconds = time.perf_counter() - unlock_started
 
         logger.debug(
             f"Stored result for job {job.job_id} request {request_index}, status: {completion_status}"
+        )
+        return RequestPersistenceTiming(
+            storage_persistence_seconds=storage_persistence_seconds,
+            metastore_operation_seconds=metastore_operation_seconds,
         )
 
     async def finalize_job_output_data(self, job: BatchJob) -> BatchJob:
@@ -488,6 +577,7 @@ class BatchStorageAdapter:
         completed = 0
         failed = 0
         valid_keys: List[str] = []
+        marker_keys: List[str] = []
         launched = 0
         max_index = -1
         continuation_token = None
@@ -504,6 +594,7 @@ class BatchStorageAdapter:
                 stage_start = time.perf_counter()
                 keys, continuation_token = await list_metastore_keys(
                     prefix,
+                    delimiter="/",
                     limit=METASTORE_LIST_PAGE_SIZE,
                     continuation_token=continuation_token,
                 )
@@ -546,10 +637,15 @@ class BatchStorageAdapter:
                     indexed_keys.sort(key=lambda item: item[0])
                     launched += len(indexed_keys)
                     max_index = max(max_index, indexed_keys[-1][0])
+                    marker_keys.extend(key for _, key in indexed_keys)
 
                     stage_start = time.perf_counter()
-                    etag_results = await asyncio.gather(
-                        *[get_metadata(key) for _, key in indexed_keys]
+                    etag_results = await gather_bounded(
+                        [
+                            lambda key=key: get_metadata(key)  # type: ignore[misc]
+                            for _, key in indexed_keys
+                        ],
+                        METASTORE_FANOUT_CONCURRENCY,
                     )
                     self._emit_finalize_stage_duration(
                         job.job_id,
@@ -826,23 +922,21 @@ class BatchStorageAdapter:
                     total_tokens=job.status.usage.total_tokens,
                 )
 
-            # Delete metadata for valid keys only
-            if valid_keys:
+            # Delete metadata for all listed markers
+            if marker_keys:
                 stage_start = time.perf_counter()
-                for start in range(0, len(valid_keys), METASTORE_LIST_PAGE_SIZE):
-                    batch = valid_keys[start : start + METASTORE_LIST_PAGE_SIZE]
-                    await asyncio.gather(*[delete_metadata(key) for key in batch])
+                await delete_metadata_many(marker_keys)
                 self._emit_finalize_stage_duration(
                     job.job_id,
                     "delete_metastore_keys",
                     stage_start,
-                    key_count=len(valid_keys),
+                    key_count=len(marker_keys),
                 )
                 self._emit_finalize_stage_items(
                     job.job_id,
                     "delete_metastore_keys",
                     "keys",
-                    len(valid_keys),
+                    len(marker_keys),
                 )
             self._emit_finalize_stage_duration(
                 job.job_id,

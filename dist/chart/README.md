@@ -267,6 +267,18 @@ circuit breakers open. Set it to `false` to disable these gauges. This boolean
 option does not change circuit breaker limits; if the key is absent, the
 template falls back to `false`.
 
+### Envoy OTLP export timeout
+
+With tracing enabled, `openTelemetry.exportTimeoutMs` bounds each Envoy OTLP
+gRPC export. The default is `5000` (5 seconds). Set it to `0` to omit the
+override. This setting requires `extensionApis.enableEnvoyPatchPolicy` in Envoy
+Gateway.
+
+To verify recovery from a Collector restart, keep generating traces during the
+restart and check that new Envoy spans arrive after the Collector is ready.
+For an Export that stalls, check that `cluster.tracing.upstream_rq_timeout`
+increases and the active request count drops as timed-out streams are released.
+
 ### Helm Lint
 
 Run the following to validate the chart, If you encounter errors such as:
@@ -379,6 +391,26 @@ Or use a custom values file:
 helm install aibrix dist/chart -f my-values.yaml -n aibrix-system --create-namespace
 ```
 
+
+### Gateway and model HTTPRoute namespace
+
+The chart sets `AIBRIX_GATEWAY_NAMESPACE` to `.Release.Namespace` in both the
+controller manager and gateway plugin. It also sets the controller manager's
+`AIBRIX_GATEWAY_NAME` to the rendered Gateway name, using the same
+`aibrix.fullname` helper and `-eg` suffix as the Gateway template. For example,
+`helm install myrel dist/chart -n gateway-system --create-namespace` configures
+both components to create and read model HTTPRoutes in `gateway-system`, with
+ModelRouter attaching them to Gateway `myrel-aibrix-eg`. `nameOverride` and
+`fullnameOverride` also update this Gateway reference.
+
+Both variables are managed by the chart. Overrides through either component's
+`container.envs`, including empty values, are rejected to keep the route writer,
+reader, and Gateway references consistent. These settings cover routing objects;
+other component naming and namespace requirements and workload discovery are
+unchanged. They do not establish support for renaming the entire installation.
+See the
+[gateway configuration reference](../../pkg/plugins/gateway/ENV_VARS.md#general-gateway)
+for defaults and manually managed deployments.
 
 ### Verification
 

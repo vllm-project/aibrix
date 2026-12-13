@@ -1,0 +1,129 @@
+# Serve Qwen2.5-Omni with StormService
+
+This example runs a `Pooled` StormService with one RoleSet and three roles. Thinker hosts the HTTP API and OmniMaster. Talker and Code2Wav run as headless workers. A dedicated master Service publishes the Thinker address during startup, while the HTTP Service selects a Ready Thinker. The workers wait for the master port before starting.
+
+Use an [AIBrix installation](https://aibrix.readthedocs.io/latest/getting_started/installation/installation.html) with StormService enabled and a GPU node that can accommodate all three Pods. Each Pod requests one `nvidia.com/gpu`, and Pod affinity places all roles on the same node. If your cluster exposes GPU support through a RuntimeClass, set `runtimeClassName` in each role's Pod template. The namespace must allow `hostIPC: true` because the stages exchange payloads through `/dev/shm`. The Pods download the pinned model revision when they first start.
+
+## Deploy the pipeline
+
+From the repository root, apply the StormService and its Services.
+
+```bash
+NS=omni-storm-poc
+SAMPLE=samples/vllm_omni/stormservice
+
+kubectl create namespace "$NS"
+kubectl -n "$NS" apply --dry-run=server -f "$SAMPLE/qwen2-5-omni-3b.yaml"
+kubectl -n "$NS" apply -f "$SAMPLE/qwen2-5-omni-3b.yaml"
+kubectl -n "$NS" get stormservice,roleset,pod,svc
+```
+
+For Gateway access, apply the model route and its cross-namespace grant. AIBrix v0.8.0 does not generate this route for a StormService. Keep the workload namespace `omni-storm-poc` or update both workload namespace references in `gateway.yaml`.
+
+```bash
+kubectl apply --dry-run=server -f "$SAMPLE/gateway.yaml"
+kubectl apply -f "$SAMPLE/gateway.yaml"
+kubectl -n aibrix-system describe httproute qwen2-5-omni-3b-router
+```
+
+Once the Thinker Pod exists, wait for its HTTP readiness probe and confirm that its logs show both remote stage registrations. The two workers have no HTTP server. Their Pod status indicates that the container is running, and the registration logs and successful audio request verify pipeline availability.
+
+```bash
+HEAD_SELECTOR='storm-service-name=qwen2-5-omni-stages,role-name=thinker'
+kubectl -n "$NS" wait --for=condition=Ready pod -l "$HEAD_SELECTOR" --timeout=35m
+kubectl -n "$NS" logs -l "$HEAD_SELECTOR" -c omni --tail=250 \
+  | grep -E 'OmniMasterServer|Orchestrator ready'
+```
+
+## Call the OpenAI-compatible API
+
+In separate terminals, start port forwards for the model Service and AIBrix Gateway. The Gateway command finds the proxy Service for the default `aibrix-eg` Gateway.
+
+```bash
+kubectl -n omni-storm-poc port-forward svc/qwen2-5-omni-3b 18000:8000
+```
+
+```bash
+GATEWAY_SELECTOR='gateway.envoyproxy.io/owning-gateway-name=aibrix-eg,gateway.envoyproxy.io/owning-gateway-namespace=aibrix-system'
+GATEWAY_SERVICE=$(kubectl -n envoy-gateway-system get svc -l "$GATEWAY_SELECTOR" \
+  -o jsonpath='{.items[0].metadata.name}')
+kubectl -n envoy-gateway-system port-forward "svc/$GATEWAY_SERVICE" 18888:80
+```
+
+Send a chat request with `modalities: ["audio"]`. Run it with `BASE=http://127.0.0.1:18000` to call the head directly, or `BASE=http://127.0.0.1:18888` to use the Gateway. Use an authorization header when required by your Gateway.
+
+```bash
+BASE=http://127.0.0.1:18888
+curl --fail-with-body --silent --show-error --max-time 90 \
+  "$BASE/v1/chat/completions" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "qwen2-5-omni-3b",
+    "messages": [{"role": "user", "content": "In one sentence, what is speech synthesis?"}],
+    "modalities": ["audio"],
+    "stream": false
+  }' -o response.json
+
+python3 - <<'PY'
+import base64
+import json
+from pathlib import Path
+
+response = json.loads(Path("response.json").read_text())
+audio = response["choices"][0]["message"]["audio"]["data"]
+Path("audio.wav").write_bytes(base64.b64decode(audio, validate=True))
+PY
+```
+
+Run the smoke check against each address to save both JSON responses and verify the returned WAV frames. Set `AIBRIX_API_KEY` in the environment if the Gateway expects a bearer token.
+
+```bash
+RESULTS=$(mktemp -d)
+python3 "$SAMPLE/smoke.py" http://127.0.0.1:18000 "$RESULTS/direct"
+python3 "$SAMPLE/smoke.py" http://127.0.0.1:18888 "$RESULTS/gateway"
+```
+
+### Python OpenAI SDK
+
+Install the `openai` package in the same Python environment that runs your client script. If you need a new environment, create one locally.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install openai
+```
+
+Point `base_url` at the Gateway with the `/v1` suffix. Set `AIBRIX_API_KEY` if your Gateway requires authentication.
+
+```python
+import base64
+import os
+from pathlib import Path
+
+from openai import OpenAI
+
+client = OpenAI(
+    base_url=os.environ.get("AIBRIX_BASE_URL", "http://127.0.0.1:18888/v1"),
+    api_key=os.environ.get("AIBRIX_API_KEY", "unused"),
+    timeout=90,
+    max_retries=0,
+)
+response = client.chat.completions.create(
+    model="qwen2-5-omni-3b",
+    messages=[{"role": "user", "content": "In one sentence, what is speech synthesis?"}],
+    extra_body={"modalities": ["audio"]},
+)
+audio = response.choices[0].message.audio
+Path("audio.wav").write_bytes(base64.b64decode(audio.data, validate=True))
+```
+
+Use `extra_body={"modalities": ["text"]}` and read `response.choices[0].message.content` for text output.
+
+## Clean up
+
+Delete the Gateway routing objects if you applied them, then delete the workload and its two explicit Services. The controller removes its RoleSet and Pods.
+
+```bash
+kubectl delete -f "$SAMPLE/gateway.yaml" --ignore-not-found
+kubectl -n "$NS" delete -f "$SAMPLE/qwen2-5-omni-3b.yaml"
+```

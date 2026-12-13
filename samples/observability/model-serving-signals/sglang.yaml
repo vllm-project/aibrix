@@ -1,0 +1,138 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: qwen-signals-sglang
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: qwen-signals-sglang
+  template:
+    metadata:
+      labels:
+        app: qwen-signals-sglang
+        model.aibrix.ai/name: qwen-signals-sglang
+        model.aibrix.ai/port: "8000"
+        model.aibrix.ai/engine: sglang
+    spec:
+      containers:
+      - name: sglang
+        image: lmsysorg/sglang:v0.5.23-cu130@sha256:f832b5c39559c9caa900b22ad37c76fcce66470676855c42052102c537812f1f
+        command: ["sglang", "serve"]
+        args:
+        - --model-path=Qwen/Qwen2.5-0.5B-Instruct
+        - --revision=7ae557604adf67be50417f59c2c2f167def9a775
+        - --served-model-name=qwen-signals-sglang
+        - --host=0.0.0.0
+        - --port=8000
+        - --context-length=4096
+        - --mem-fraction-static=0.5
+        - --max-running-requests=2
+        - --cuda-graph-backend-decode=disabled
+        - --cuda-graph-backend-prefill=disabled
+        - --enable-metrics
+        # Match the TTFT histogram boundaries in vLLM v0.34.0.
+        - --bucket-time-to-first-token
+        - "0.001"
+        - "0.005"
+        - "0.01"
+        - "0.02"
+        - "0.04"
+        - "0.06"
+        - "0.08"
+        - "0.1"
+        - "0.25"
+        - "0.5"
+        - "0.75"
+        - "1"
+        - "2.5"
+        - "5"
+        - "7.5"
+        - "10"
+        - "20"
+        - "40"
+        - "80"
+        - "160"
+        - "640"
+        - "2560"
+        ports:
+        - name: http
+          containerPort: 8000
+        startupProbe:
+          httpGet:
+            path: /health
+            port: http
+          periodSeconds: 5
+          timeoutSeconds: 5
+          failureThreshold: 120
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: http
+          timeoutSeconds: 5
+        resources:
+          requests:
+            cpu: "2"
+            memory: 6Gi
+          limits:
+            nvidia.com/gpu: "1"
+        volumeMounts:
+        - name: shm
+          mountPath: /dev/shm
+      - name: metrics-exporter
+        image: registry.k8s.io/model-serving-signals/metrics-exporter:v0.0.0@sha256:b07ed68457937dedca2da5fc48aa97d62166d211faefebe5ad40272785b737da
+        args:
+        - --profile=/catalog/profiles/sglang.yaml
+        - --engine-metrics-port=8000
+        - --scrape-timeout=3s
+        ports:
+        - name: contract
+          containerPort: 9464
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: contract
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+      volumes:
+      - name: shm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 4Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: qwen-signals-sglang
+  labels:
+    model.aibrix.ai/name: qwen-signals-sglang
+spec:
+  selector:
+    app: qwen-signals-sglang
+  ports:
+  - name: http
+    port: 8000
+    targetPort: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: qwen-signals-sglang-metrics
+  labels:
+    aibrix.ai/metrics: model-serving-signals
+    serving_engine: sglang
+    serving_role: unified
+spec:
+  selector:
+    app: qwen-signals-sglang
+  ports:
+  - name: contract
+    port: 9464
+    targetPort: contract

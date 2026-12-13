@@ -78,6 +78,55 @@ make test-race-condition
 go test ./pkg/controller/...
 ```
 
+> The **Ginkgo v1** suites — `pkg/cache`, `pkg/types`, `pkg/utils`,
+> `pkg/plugins/gateway/algorithms` and `pkg/plugins/gateway/queue` — build their
+> spec tree once per process. A second in-process run rejects the first
+> `BeforeEach` with `You may only call BeforeEach from within a Describe,
+> Context or When`, so `go test -count=N` with `N > 1` is not supported for them.
+> The Ginkgo v2 integration and e2e suites are not affected. Repeat the v1 suites
+> with a fresh process per iteration instead:
+>
+> ```bash
+> for i in 1 2 3; do
+>   go test -count=1 ./pkg/plugins/gateway/algorithms ./pkg/plugins/gateway/queue || break
+> done
+> ```
+>
+> The Ginkgo CLI that `make ginkgo` installs is v2, while these packages use
+> Ginkgo v1. It cannot drive them: `./bin/ginkgo --repeat=2 ./pkg/plugins/gateway/queue`
+> fails with `flag provided but not defined: -ginkgo.timeout`, because the v2
+> CLI passes v2 flags to the v1 test binary.
+
+### Real Envoy contracts
+
+The default Go test run skips real-Envoy checks. To execute them without allowing
+skipped tests to count as a pass, download and independently verify the official
+Linux Envoy 1.39.6 and 1.33.2 executables, then run:
+
+```bash
+AIBRIX_ENVOY_TEST_BINARY=/path/to/envoy-1.39.6 \
+AIBRIX_ENVOY_BASELINE_TEST_BINARY=/path/to/envoy-1.33.2 \
+  bash test/run-envoy-contract-tests.sh
+```
+
+This runs native Envoy processes with the current source's actual Gateway
+`Process` handler and a local mock upstream. It does not use a Kubernetes
+cluster, a released plugin image, or an Envoy Gateway-generated configuration.
+The runner requires both executables and rejects failed, missing or skipped
+contract tests. Each failure probe checks the actual Envoy admin version.
+
+The direct harness records a client-visible change between the previous default
+Envoy 1.33.2 and the target 1.39.6. Refused connections, pre-header resets and
+route timeouts return the same HTTP status (503, 503 and 504), but their local
+replies bypass response processing on 1.33.2 and reach it on 1.39.6. On 1.33.2
+they remain `text/plain`; on 1.39.6 the Gateway returns an `application/json`
+error envelope. The 503 envelope has type `overloaded_error` and code
+`service_unavailable`; the 504 envelope has type `api_error` and a null code.
+A backend HTTP 503 control becomes a JSON error on both versions. The probes
+assert the body, Content-Type, callbacks and request accounting returning to its
+baseline after first observing an increment. This is not a guarantee for every
+Gateway-managed processing mode or a test of the separate blacklist change.
+
 ### Integration Tests
 
 Integration tests use Ginkgo framework to test component interactions.
@@ -92,6 +141,13 @@ make test-integration-webhook
 
 # Run Go tests behind the integration build tag (envtest)
 make test-integration-tagged
+
+# CI path: stage checked-in CRDs into bases/, skip fmt/vet/manifests, run
+# controller alongside gateway+webhook, then the tagged Go tests
+make test-integration-ci
+
+# CI unit/race path after verify-codegen + manifests (no second regenerate)
+make test-race-condition-ci
 
 ```
 
@@ -144,6 +200,29 @@ failed tests again under `Failed e2e tests:`, just before the cleanup output.
 - `AIBRIX_E2E_KEEP_RESOURCES_ON_FAILURE=true` - Preserves installed e2e resources after a failed local run
 - `SKIP_KUBECTL_INSTALL=true` - Skip kubectl installation (default: true)
 - `SKIP_KIND_INSTALL=true` - Skip Kind installation (default: true)
+
+#### ModelRouter and gateway namespace integration
+
+The producer/consumer regression uses envtest to run ModelRouter and the
+gateway against the same API server. It covers the default namespace, a
+relocated plugin Pod with default routes, and an explicitly configured route
+namespace. The request uses no routing algorithm override. Envoy status and
+ready backend Pods are supplied by the test because envtest does not run Envoy
+or a kubelet.
+
+```sh
+# Set KUBEBUILDER_ASSETS to the assets installed by make envtest.
+go test -tags=integration ./pkg/plugins/gateway \
+  -run '^TestModelRouterGatewayNamespace$' -count=1
+# Requires Helm; checks the route namespace and rendered Gateway name.
+go test ./test/e2e/installation \
+  -run '^TestGatewayNamespaceManifests$' -count=1
+```
+
+For Kustomize namespace and name transformations, see
+[Customizing the gateway manifests](../config/gateway/README.md).
+Its render regression checks resource references and the resolved Envoy patches
+without requiring a running cluster.
 
 #### ModelRouter Controller E2E
 

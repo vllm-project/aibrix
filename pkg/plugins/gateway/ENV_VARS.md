@@ -11,9 +11,26 @@ Variables of type `duration` are parsed with Go's [`time.ParseDuration`](https:/
 | Variable | Type | Default | Description | Source |
 |---|---|---|---|---|
 | `AIBRIX_DISABLE_RATE_LIMITING` | bool | `false` | Disable AIBrix user RPM/TPM and model RPS quota enforcement. Redis and `requestsInflight` remain active. | [cmd/plugins/main.go](../../../cmd/plugins/main.go), [gateway.go](gateway.go) |
-| `POD_NAME` | string | `""` | Kubernetes pod name. Used for logging and metric label tagging. | [gateway.go](gateway.go), [util.go](util.go) |
-| `ROUTING_ALGORITHM` | string | _(none)_ | Default routing algorithm when no per-request override is set. | [types.go](types.go), [util.go](util.go) |
-| `AIBRIX_PRIORITY_TIER_ENABLED` | bool | `false` | Forward the priority tier declared by the `x-aibrix-priority-tier` request header as the upstream vLLM request priority. | [cmd/plugins/main.go](../../../cmd/plugins/main.go), [gateway_req_priority.go](gateway_req_priority.go) |
+| `POD_NAME` | string | `""` | Kubernetes pod name. Used for logging and metric label tagging. | [gateway.go](gateway.go), [util/tracing.go](util/tracing.go) |
+| `AIBRIX_GATEWAY_NAMESPACE` | string | `aibrix-system` | Namespace of the Gateway and model HTTPRoutes, shared with ModelRouter. Read once at startup; absent or empty uses the default independently of `POD_NAMESPACE`. | [pkg/config/config.go](../../config/config.go), [gateway.go](gateway.go) |
+| `ROUTING_ALGORITHM` | string | _(none)_ | Default routing algorithm when no per-request override is set. | [types.go](types.go), [config_profile.go](config_profile.go) |
+| `AIBRIX_PRIORITY_TIER_ENABLED` | bool | `false` | Forward the priority tier declared by the `x-aibrix-priority-tier` request header as the upstream vLLM request priority. | [cmd/plugins/main.go](../../../cmd/plugins/main.go), [util/req_priority.go](util/req_priority.go) |
+| `AIBRIX_GATEWAY_CANARY_ROUTING_ENABLED` | bool | `false` | Enable canary routing. A request carrying `x-aibrix-canary: true` is routed only to pods labeled `model.aibrix.ai/canary=true` and gets a `503` with `x-aibrix-error-no-canary-backends` when no canary pod is routable; it never falls back to production pods. Only `true` is accepted, a missing header is production traffic, and with the feature off the header is ignored. See [Canary Routing](../../../docs/source/features/gateway-routing/canary-routing.rst). | [cmd/plugins/main.go](../../../cmd/plugins/main.go), [gateway_canary.go](gateway_canary.go) |
+
+Set `AIBRIX_GATEWAY_NAMESPACE` to the same value in the controller manager and
+plugin. ModelRouter creates, resyncs, and deletes model HTTPRoutes in that
+namespace, attaches them to `aibrix-eg` there, and creates cross-namespace
+ReferenceGrants for workload Services. The plugin validates those same routes.
+Moving only the plugin Pod leaves this setting unchanged; `POD_NAMESPACE`
+remains Pod metadata.
+
+The Helm chart supplies its release namespace to both components. For
+deployments managed directly or with Kustomize, configure both components
+explicitly when the Gateway is outside `aibrix-system`; changing Pod metadata
+alone is insufficient. Provision the Gateway and required API permissions in
+the selected namespace. Changing this setting requires restarting both
+components and does not migrate existing routes, change workload discovery, or
+make other components namespace-scoped.
 
 When `AIBRIX_PRIORITY_TIER_ENABLED=true`, the gateway maps the `x-aibrix-priority-tier`
 request header to the `priority` field of the backend request body: `batch` becomes `100` and
@@ -25,6 +42,22 @@ case-insensitively. `POST /v1/decisions` requests are never rewritten, because n
 SGLang accepts a `priority` field there. The deployment has to run a priority-aware vLLM scheduler
 (`--scheduling-policy=priority`). With the default `false`, the header is ignored and request
 bodies are forwarded byte for byte.
+
+When `AIBRIX_GATEWAY_CANARY_ROUTING_ENABLED=true`, canary requests (`x-aibrix-canary: true`)
+are routed against the pods labeled `model.aibrix.ai/canary=true` only. The filter runs before
+pod selection, so no routing strategy, session pin, retry, PD leg or external decision can move
+the request onto a production pod. A canary request whose model has no routable canary pod is
+rejected with `503` and `x-aibrix-error-no-canary-backends`; it is rejected before the model RPS
+charge, and it never falls back to production pods. When the request resolves to no routing
+strategy (`RouterNotSet`), the gateway routes it with `least-request` over the canary pods and logs
+it, because the HTTPRoute path would not pin a pod. Only `true` is accepted; any other value,
+including `false`, is a `400` (`invalid_canary_header`), and a missing header means production.
+Production traffic still uses every routable pod, canary included, so a model must not mix engine
+types between production and canary pods in v1. The model config profile is resolved from the full
+pod list, so a canary pod cannot carry a profile of its own. Follow-ups to asynchronous video jobs
+stay pinned to the job's pod even when they carry the canary header. While the feature is on, the
+post-routing request counters carry a `canary` label (`true`/`false`). With the default `false`,
+the header is ignored and routing is unchanged.
 
 When `AIBRIX_DISABLE_RATE_LIMITING=true`, the gateway skips AIBrix user lookup, ignores the
 `user` header as routing identity, and does not write user or model quota counters. The header
@@ -40,7 +73,7 @@ between callers in this mode.
 
 | Variable | Type | Default | Description | Source |
 |---|---|---|---|---|
-| `AIBRIX_OUTPUT_RATE_MIN_SAMPLES` | int | `8` | Requests with known output tokens that must complete on a pod within one ~1-minute rate window before that window updates the pod's per-request output-token rate (`gateway_pod_output_tokens_per_request_second`). A window with fewer keeps the previous value, so a pod that completes fewer requests than this per minute keeps an old estimate; `gateway_pod_output_rate_age_seconds` shows its age. No router reads the rate, so this does not affect routing. `0` lets a window with one completed request update it. Negative or unparseable values fall back to the default. Environment-only. | [../../cache/cache_metrics.go](../../cache/cache_metrics.go) |
+| `AIBRIX_OUTPUT_RATE_MIN_SAMPLES` | int | `8` | Requests with known output tokens that must complete on a pod within one ~1-minute rate window before that window updates the pod's per-request output-token rate (`gateway_pod_output_tokens_per_request_second`). A window with fewer keeps the previous value, so a pod that completes fewer requests than this per minute keeps an old estimate; `gateway_pod_output_rate_age_seconds` shows its age. `load-balance` reads the rate as a pod's capacity and ignores an estimate older than 3 minutes. `0` lets a window with one completed request update it. Negative or unparseable values fall back to the default. Environment-only. | [../../cache/cache_metrics.go](../../cache/cache_metrics.go) |
 
 ---
 
@@ -83,7 +116,10 @@ How the gateway stops routing to a broken or overloaded pod is described in [bla
 | `AIBRIX_PREFIX_CACHE_TOKENIZER_TYPE` | string | `"character"` | Tokenizer type for prefix cache hashing. Options: `character`, `tiktoken`, `remote`. | [algorithms/prefixcache/router.go](algorithms/prefixcache/router.go) |
 | `AIBRIX_PREFIX_CACHE_STANDARD_DEVIATION_FACTOR` | int | `1` | Factor multiplied by the standard deviation of pod loads when selecting among prefix-matched pods (`pod.req ≤ mean + factor × σ`). | [algorithms/prefixcache/router.go](algorithms/prefixcache/router.go) |
 | `AIBRIX_PREFIX_CACHE_LOAD_CAP_FACTOR` | float64 | `1.5` | Prefix-matched pods with more than `max(c, 1) × (mean + 1)` running requests are skipped, where `c` is this factor. Applies only when `prefix-cache` routes on its own, with the auto-blend off (`AIBRIX_ROUTING_AUTO_BLEND_LOAD_BALANCE_WEIGHT=0`). Unlike the `AIBRIX_PREFIX_CACHE_STANDARD_DEVIATION_FACTOR` check, which cannot skip any pod in a pool of five or fewer at a factor of `2`, it applies to pools of any size. Values between `0` and `1` are treated as `1`; `0`, negative or unparsable values use the default `1.5`. To effectively disable the cap, set a large value such as `100`. Environment-only. | [algorithms/prefixcache/router.go](algorithms/prefixcache/router.go) |
-| `AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS` | bool | `true` | Prepend a canonical rendering of the chat request `tools` (keys sorted, compact) to the text used for prefix matching, since chat templates commonly render tools ahead of the messages. For templates that render tools later in the prompt (e.g. near the last user turn), requests sharing tools but not messages can see a partial match the engine does not have; such deployments can set this to `false`. Requests without tools (absent, `null`, `[]` or not an array) are unaffected. Set to `false` to match on messages only. The tools text goes into a separate prefix-match text (`RoutingContext.PrefixText()`), which feeds prefix matching in `prefix-cache`, `prefix-cache-preble` and the PD prefill policies `prefix_cache`, `conductor` (including its matched/unmatched token estimate) and `hybrid_cache_load`. The routing message (`routingCtx.Message`) stays messages-only, so token estimates (VTC, `PromptTokens`/`PromptLength`, config-profile `promptTokensGte`/`promptTokensLt`) are unchanged. In KV-sync mode, chat requests tokenized through the remote chat template always forward the raw `tools` to the tokenizer, independent of this flag, since the template itself decides where tools go. | [prefix_tools.go](prefix_tools.go) |
+| `AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS` | bool | `true` | Keep the request's `tools`, and the legacy `functions`, in the prompt text used for prefix matching, since chat templates commonly render tools ahead of the messages. Set to `false` to leave both out. On SGLang pods (`model.aibrix.ai/engine: sglang`), `tool_choice` is applied the way SGLang renders it: `"none"` leaves the tools out and a named function keeps only that tool; vLLM renders every tool, so its requests keep them all. In KV-sync mode, chat requests tokenized through the remote chat template always forward the raw `tools` to the tokenizer, independent of this flag, since the template itself decides where tools go. | [util/routing_text.go](util/routing_text.go) |
+| `AIBRIX_PREFIX_CACHE_ROUTING_PROMPT_FIELDS` | string | `messages,input,prompt,contents,system,instructions,instruct,query,documents,questions,state,items` | Comma-separated top-level request fields kept in the prompt text whatever their size or type. The prompt text is read from every request body by shape. Every other field is dropped, whatever its type or size, so a parameter that only later turns carry (`stop_token_ids`, `guided_grammar`, `chat_template`, ...) cannot break the prefix between turns. Setting this variable replaces the default list; it does not add to it. Fields named in `AIBRIX_PREFIX_CACHE_ROUTING_TRAILING_FIELDS` are kept anyway, and that list defaults to the conversation fields (`messages`, `input`, `prompt`, and the rest of the trailing default), so a custom prompt list still keeps those while dropping `system`, `instructions` and `instruct` unless it names them. A request whose prompt is in a field that is in neither list gives no prompt text and is counted by `aibrix_prefix_cache_routing_text_fallback_total`. `images`, `audio` and `videos` are always kept when they hold an array or a string, as prompt media; an object there, such as OpenAI chat's `audio` reply-voice settings, is dropped. The prompt text has two forms: a canonical key for prefix matching (`RoutingContext.PrefixText()`), and plain text (`routingCtx.Message`) for prompt-size estimates (VTC, `PromptTokens`, config-profile `promptTokensGte`/`promptTokensLt`), logs, and KV-sync tokenization off the chat path. Because the plain text holds every prompt field, these estimates count more than the conversation: the text of `system`, `instructions`, role names and, while `AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS` is on, every string in the `tools`/`functions` definitions. A request with large tool schemas estimates noticeably more prompt tokens than with the per-API extraction this replaced, which counted the message text only, so review VTC and `promptTokensGte`/`promptTokensLt` thresholds set against the old estimates. `RoutingContext.PromptLength`, which the SLO queue, in-flight tracking and PD routing read, counts the same text. | [util/routing_text.go](util/routing_text.go) |
+| `AIBRIX_PREFIX_CACHE_ROUTING_TRAILING_FIELDS` | string | `query,documents,messages,input,prompt,contents,state,questions,items` | Comma-separated top-level fields placed last in the prompt text, in this order: the parts an engine renders ahead of the conversation (a rerank query before its documents, chat documents before the messages, as RAG templates place them), then the conversation fields that grow with every turn, then the parts an engine renders after them. The last field is left open in the key, so a later turn of a conversation extends the key of an earlier one. | [util/routing_text.go](util/routing_text.go) |
+| `AIBRIX_PREFIX_CACHE_ROUTING_IGNORED_FIELDS` | string | `(empty)` | Comma-separated top-level fields left out of the prompt text even when a prompt, trailing or media list would keep them. Unlisted fields are already dropped, so the default is empty. For this and the other two field lists, an unset or empty value keeps the default: a list can be replaced, not cleared. Requests whose JSON body gives no prompt text are counted by `aibrix_prefix_cache_routing_text_fallback_total`; multipart uploads are not. | [util/routing_text.go](util/routing_text.go) |
 | `AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER` | bool | `false` | Use a remote HTTP tokenizer service instead of the local tokenizer. Requires `AIBRIX_PREFIX_CACHE_TOKENIZER_TYPE=remote`. | [algorithms/prefixcache/router.go](algorithms/prefixcache/router.go) |
 | `AIBRIX_PREFIX_CACHE_KV_EVENT_SYNC_ENABLED` | bool | `false` | Enable KV cache event synchronization across gateway replicas. When `true`, also requires `AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER=true`. | [algorithms/prefixcache/router.go](algorithms/prefixcache/router.go) |
 | `AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT` | string | `""` | Optional fixed remote tokenizer endpoint URL (e.g. a Service in front of the inference pods) that every model's tokenizer uses, taking precedence over per-pod discovery. Global: only set when all models share one tokenizer endpoint. | [pkg/constants/kv_event_sync.go](../../constants/kv_event_sync.go) |
@@ -144,7 +180,9 @@ prefix-match percentage via request count.
 | `AIBRIX_LOAD_BALANCE_QUEUED_WEIGHT` | float64 | `0` | Weight λ of engine-queued requests (`num_requests_waiting`) added to the running count in the score: `(running + λ·queued) / capacity × …`. The default `0` scores on running requests only, since the gateway's running count already includes requests queued inside the engine; raise it only if you want queued work to count extra. Non-positive values fall back to the default. | [algorithms/load_balance.go](algorithms/load_balance.go) |
 | `AIBRIX_LOAD_BALANCE_KV_PRESSURE_ALPHA` | float64 | `2.0` | Strength α of the KV-pressure penalty: the score is multiplied by `1 + α·(1 − kv_free)²`. Non-positive values fall back to the default. | [algorithms/load_balance.go](algorithms/load_balance.go) |
 | `AIBRIX_LOAD_BALANCE_KV_CRITICAL_FREE` | float64 | `0.10` | Free-KV-cache fraction below which a pod scores `+Inf` from `load-balance`. When `load-balance` is the sole routing strategy this excludes the pod outright (falling back to the pod with the most KV headroom if every pod is below the threshold, instead of failing the request). When `load-balance` is blended with other strategies (the default for most requests — see "Router Selection / Auto-Blend" below), a `+Inf` score is only a strong penalty, not an exclusion: another strategy can still select the pod. Non-positive values fall back to the default. | [algorithms/load_balance.go](algorithms/load_balance.go) |
-| `AIBRIX_LOAD_BALANCE_CAPACITY_WARMUP` | duration | `60s` | While any candidate pod became routable less than this long ago, `load-balance` gives every candidate the same capacity (`1.0`), so the score is load × KV penalty. A pod's capacity estimate is not comparable with the others' until it covers one full rate window (see [load_balance.md](algorithms/load_balance.md)). The window stays on for a whole rolling update or scale-up plus this duration. `0` disables it. Any other non-positive or unparseable value falls back to the default. Environment-only. | [algorithms/load_balance.go](algorithms/load_balance.go) |
+| `AIBRIX_LOAD_BALANCE_CAPACITY_SIGNAL` | string | `per-request` | The metric `load-balance` divides a pod's load by. `per-request`: output tokens per second of one request's time on the pod (`gateway_pod_output_tokens_per_request_second`), which does not grow with the share of traffic a pod receives; an estimate last updated more than 3 minutes ago is not used. `total`: the pod's total output tokens per second, the signal before #3491, which below saturation follows the traffic a pod receives (#3450). Any other value is logged and treated as `per-request`. Environment-only. | [algorithms/load_balance.go](algorithms/load_balance.go) |
+| `AIBRIX_LOAD_BALANCE_CAPACITY_EXPONENT` | float64 | `2.0` | Exponent β of the capacity in the score, `load / capacity^β`, with the `per-request` signal. `2` prefers faster replicas as strongly as the total-rate signal did; `1` sends slower replicas more of the load (see [load_balance.md](algorithms/load_balance.md#why-the-capacity-is-squared)). Replicas with equal capacity score by load alone at any value. Not applied to `AIBRIX_LOAD_BALANCE_CAPACITY_SIGNAL=total`. Non-positive values fall back to the default. Environment-only. | [algorithms/load_balance.go](algorithms/load_balance.go) |
+| `AIBRIX_LOAD_BALANCE_CAPACITY_WARMUP` | duration | `60s` | While any candidate pod became routable less than this long ago, `load-balance` gives every candidate the same capacity (`1.0`), so the score is load × KV penalty. A new pod's first capacity estimates are not comparable with the others' (see [load_balance.md](algorithms/load_balance.md)). The window stays on for a whole rolling update or scale-up plus this duration. `0` disables it. Any other non-positive or unparseable value falls back to the default. Environment-only. | [algorithms/load_balance.go](algorithms/load_balance.go) |
 
 The five `AIBRIX_LOAD_BALANCE_*` gate and score variables can also be set per request by the model config profile (`routingConfig.loadBalance.*`); see [Model Config Profile Overrides](#model-config-profile-overrides).
 
@@ -211,7 +249,9 @@ The four `AIBRIX_ROUTING_AUTO_BLEND_*` weights can also be set per request by th
 
 ## Candidate Stage (`algorithms/candidates.go`)
 
-Off by default. When `AIBRIX_ROUTING_CANDIDATE_K` is above 0, `selectTargetPod` narrows the ready
+Defaults to `64` (evaluated per model, per request on routable pods: models with 64 or fewer
+routable pods are unaffected; a model autoscaling across 64 replicas switches paths mid-traffic,
+visible in `aibrix_routing_candidate_selections_total`; set `0` to disable). When `AIBRIX_ROUTING_CANDIDATE_K` is above 0, `selectTargetPod` narrows the ready
 pods to K pods before the load-imbalance gate and the router run. The gate and every strategy then
 read running counts, from Redis when it is configured, for those K pods only, which bounds the
 per-request routing work by K instead of the number of ready pods (RFC #3188). When the
@@ -226,8 +266,10 @@ The K pods are chosen by the strategies themselves, from a scout: 4K ready pods 
 directly, which for `prefix-cache` are the holders of the request's longest cached prefix. Each
 strategy that can estimate its score from memory (`types.CandidateScorer`) scores the scout
 without Redis: `prefix-cache` from its prefix index, `load-balance` and `least-request` from this
-gateway's own running counts plus the other gateways' counts in the last gateway snapshot
-(refreshed every 100 ms), and the `least-*` strategies from the scraped metrics they already read.
+gateway's own running counts plus the other gateways' counts from the remote running reader
+(`AIBRIX_REMOTE_RUNNING_READER_ENABLED=true`, default `1s` sweep of `aibrix:rrq:*`; or the gateway
+snapshot refreshed every 100 ms when the reader is disabled), and the `least-*` strategies from
+the scraped metrics they already read.
 These estimates are normalized and weighted exactly as the router blends its scores, the best
 `K/2` scouted pods are kept, ties broken at random, and the other slots go to pods drawn at random
 from the whole fleet. The random half keeps lagging estimates from offering the router the same
@@ -235,14 +277,26 @@ few pods on every request, and keeps the candidates representative of the fleet 
 that compare a pod with its pool (with three quarters ranked, the gate fires against hot prefix
 holders in simulation). A request's prefix holders, its least-loaded pods and the pods with
 the most KV headroom therefore compete for the same K slots. Estimating only the scout keeps the
-stage's own work bounded by K (estimating every pod costs about a microsecond per pod and
-strategy). Strategies without an estimate (`random`, `power-of-two`) get K pods drawn at random.
+stage's own work bounded by K once N > 8K. For K < N <= 8K (such as 64 < N <= 512 at the default
+K=64), the whole-fleet scout still estimates every ready pod in memory, so the stage narrows
+per-request Redis reads rather than gateway CPU or allocations (estimating every pod costs about a
+microsecond per pod and strategy, and single-gateway or no-Redis setups see little benefit below 8K
+pods); in simulation (`algorithms/candidatesim/RESULTS.md`), `K=64` with `prefix-cache` and 1 s
+remote-running refresh also carries roughly 7–16% mean/median latency overhead in that mid-size
+band (more under heavy-tailed load, while `prefix=false` stays within 1–4%). Strategies without an estimate (`random`, `power-of-two`) get K pods drawn at random.
 
-The stage applies only when every strategy in the resolved strategy, including the auto-blend,
+The flat candidate stage applies only when every strategy in the resolved strategy, including the auto-blend,
 is candidate-safe: it judges pods only by the pods it is given, with no fleet-wide state of its
 own. These are `least-request`, `least-request-top-k`, `load-balance`, `prefix-cache`, `random`,
-`power-of-two` and the other `least-*` strategies. Any other strategy, such as `vtc-basic`,
-`session-affinity`, the queue router, `external`, `throughput`, `pd` or `slo*`, keeps every ready
+`power-of-two` and the other `least-*` strategies. The exclusive `pd` router runs its own
+RoleSet-aligned two-level candidate stage (`algorithms/pd/router/candidate_stage.go`, RFC #3620)
+using the same `AIBRIX_ROUTING_CANDIDATE_K` knob: it bypasses fleets with `N_p ≤ K && N_d + N_c ≤ K`
+or when `AIBRIX_BUCKET_SERVE` is enabled, guarantees RoleSet pairing (≥1 prefill and ≥1 decode per
+kept RoleSet) and encoder preservation, and bounds `|P_cand| ≤ K` and `|D_cand| + |C_cand| ≤ K` so
+downstream Redis `aibrix:rrq:*` reads and scoring stay `O(K)` (note: prefix-cache seeding still
+builds an eligible-prefill key set in `O(N_p)` so `MatchPrefix` can find holders across the fleet
+without leaking filtered or blacklisted pods). Any other strategy, such as `vtc-basic`,
+`session-affinity`, the queue router, `external`, `throughput` or `slo*`, keeps every ready
 pod. It also does nothing when there are K ready pods or fewer. When a per-replica inflight cap is
 set, its saturation filter runs on the candidate set, not on every ready pod, so the capped
 deployment keeps the bounded read; if every candidate is at the cap, the request returns the usual
@@ -318,7 +372,7 @@ published).
 
 | Variable | Type | Default | Description | Source |
 |---|---|---|---|---|
-| `AIBRIX_ROUTING_CANDIDATE_K` | int | `0` | Number of ready pods the gate and the router consider: the best half of a 4K-pod scout (plus prefix holders) on the strategies' in-memory estimates, and half drawn at random. `0` disables the candidate stage. | [algorithms/candidates.go](algorithms/candidates.go) |
+| `AIBRIX_ROUTING_CANDIDATE_K` | int | `64` | Number of ready pods the gate and the router consider: the best half of a 4K-pod scout (plus prefix holders, or the whole ready set when 8K >= N) on the strategies' in-memory estimates, and half drawn at random. Evaluated per model, per request on routable pods (models with K or fewer routable pods bypass the stage unchanged; autoscaling across K switches paths mid-traffic, visible in `aibrix_routing_candidate_selections_total`). Set `0` to disable the candidate stage (opt-out). | [algorithms/candidates.go](algorithms/candidates.go) |
 | `AIBRIX_REMOTE_RUNNING_READER_ENABLED` | bool | `true` | Read the other gateways' running counts for the candidate stage's estimates and the `realtime_num_requests_running` gauge from `aibrix:rrq:*` instead of the gateway snapshot (skipping snapshot `SCAN`/reads while keeping `aibrix:pod:*` writes for mixed rollouts and rollbacks; until stage (c) removes those writes, this provides fresh remote counts rather than lower Redis write load at scale). Accepts the case-insensitive spellings above with surrounding whitespace trimmed; unset or empty uses the default (`true`). Set `false`/`0`/`off`/`no`/`disabled` to roll back to snapshot reads (note: at G=8, N >= 2000 fleet scale, snapshot sync may time out before publishing, falling back to local-only estimates and withholding `realtime_num_requests_running`). Invalid values, including whitespace-only values, log an error and fail closed to disabled (with the same large-scale local-only consequence). Needs Redis. Read at gateway startup. | [cache_remote_running_reader.go](../../cache/cache_remote_running_reader.go) |
 | `AIBRIX_REMOTE_RUNNING_READER_INTERVAL` | duration | `1s` | How often the reader sweeps known ready pods (`utils.FilterReadyPod`) when `AIBRIX_REMOTE_RUNNING_READER_ENABLED=true`; also each sweep's Redis-phase time budget. Clamped to a minimum of `100ms` (with a warning). Pods refreshed within the last half interval are skipped, and a pod's count is used for 3 × this interval after it was read. Read at gateway startup. | [cache_remote_running_reader.go](../../cache/cache_remote_running_reader.go) |
 
@@ -410,15 +464,19 @@ Scoring formula: `score = (fairnessWeight * normFairness + utilizationWeight * n
 | `AIBRIX_BUCKET_SERVE` | bool | `false` | Adaptive bucket serving: band the prompt-length range that several rolesets declare in common and prefer the roleset a request length is banded to. Requires `AIBRIX_PROMPT_LENGTH_BUCKETING=true`. |
 | `AIBRIX_BUCKET_SERVE_MODE` | string | `"throughput"` | The unit the adaptive cut points are measured in: `throughput` (prompt token mass) or `rps` (request counts). An unknown value keeps the default. |
 | `AIBRIX_KV_CONNECTOR_TYPE` | string | `"shfs"` | KV cache transfer backend. Options: `shfs` (GPU shared memory), `nixl` (Neuron), `mooncake` (Mooncake). |
-| `AIBRIX_PREFILL_SCORE_POLICY` | string | `"prefix_cache"` | Strategy for selecting the prefill pod. Options: `prefix_cache`, `least_request`, `conductor`, `token_load`, `hybrid_cache_load`. |
-| `AIBRIX_DECODE_SCORE_POLICY` | string | `"load_balancing"` | Strategy for selecting the decode pod. Options: `load_balancing`, `least_request`, `conductor`, `token_load`. |
+| `AIBRIX_PREFILL_SCORE_POLICY` | string | `"prefix_cache"` | Strategy for selecting the prefill pod. Options: `prefix_cache`, `least_request`, `conductor`, `token_load`, `hybrid_cache_load`, or a weighted list of `prefix_cache` and `least_request`. |
+| `AIBRIX_DECODE_SCORE_POLICY` | string | `"load_balance"` | Strategy for selecting the decode pod. Options: `load_balance` (formerly `load_balancing`, still accepted), `least_request`, `conductor`, `token_load`, or a weighted list of `load_balance`, `least_request` and policies registered via `pd.RegisterDecodePolicy` (`conductor` and `token_load` cannot be listed). |
+| `AIBRIX_TOKEN_LOAD_IMAGE_TOKENS` | int | `1024` | `token_load` prompt estimate: add this many tokens per image content part after excluding its URL or inline payload from the four-bytes-per-token body count. `0` disables the surcharge. Environment-only. |
+| `AIBRIX_TOKEN_LOAD_AUDIO_TOKENS` | int | `1024` | `token_load` prompt estimate: add this many tokens per audio content part after excluding its URL or inline payload from the body count. `0` disables the surcharge. Environment-only. |
+| `AIBRIX_TOKEN_LOAD_VIDEO_TOKENS` | int | `2048` | `token_load` prompt estimate: add this many tokens per video content part after excluding its URL or inline payload from the body count. `0` disables the surcharge. Environment-only. |
+| `AIBRIX_TOKEN_LOAD_FILE_TOKENS` | int | `2048` | `token_load` prompt estimate: add this many tokens per Responses `input_file` part, including `file_id`-only references, after excluding any `file_data` / `file_url` payload bytes from the body count. `0` disables the surcharge. Environment-only. |
 | `AIBRIX_DECODE_TOKEN_LOAD_OUTPUT_GROWTH` | bool | `true` | `token_load` decode policy only: add an estimate of the output generated so far (per-request decode rate × time since routing) to the decode score. `false` scores prompt tokens only. |
 | `AIBRIX_DECODE_TOKEN_LOAD_CAPACITY_AWARE` | bool | `true` | `token_load` decode policy only: multiply each decode pod's score by the candidates' mean KV capacity divided by the pod's own (`num_gpu_blocks` × `block_size` from vLLM's `vllm:cache_config_info`, or SGLang's `sglang:max_total_num_tokens`), so pods of different sizes are compared by how full they are. Unknown capacities count as the mean; with none known, or `false`, scores are token counts. |
 | `AIBRIX_TOKEN_LOAD_SHARED_LEDGER` | bool | `true` | `token_load` decode policy only, with Redis configured: share the decode ledger across gateway replicas, so each replica adds the other live replicas' charges to its decode score. `false` keeps the ledger local to each replica. |
 
 The prefill/decode routing thresholds (`AIBRIX_PREFILL_*`, `AIBRIX_DECODE_*`, `AIBRIX_TOKEN_LOAD_*`, `AIBRIX_HYBRID_CACHE_LOAD_FACTOR`, `AIBRIX_MIN_MATCH_PCT`, `AIBRIX_PROMPT_LENGTH_BUCKETING`, `AIBRIX_BUCKET_SERVE`,
-`AIBRIX_BUCKET_SERVE_MODE`), except `AIBRIX_PREFILL_LOAD_CAP_FACTOR`, can also be set per request by the model config profile
-(`routingConfig.pd.*`, `routingConfig.promptLengthBucketing` and `routingConfig.bucketServe*`); see [Model Config Profile Overrides](#model-config-profile-overrides). `AIBRIX_PREFILL_LOAD_CAP_FACTOR` is environment-only.
+`AIBRIX_BUCKET_SERVE_MODE`) can also be set per request by the model config profile
+(`routingConfig.pd.*`, `routingConfig.promptLengthBucketing` and `routingConfig.bucketServe*`); see [Model Config Profile Overrides](#model-config-profile-overrides). Environment-only exceptions include `AIBRIX_PREFILL_LOAD_CAP_FACTOR`, `AIBRIX_TOKEN_LOAD_MAX_SESSIONS`, `AIBRIX_TOKEN_LOAD_IMAGE_TOKENS`, `AIBRIX_TOKEN_LOAD_AUDIO_TOKENS`, and `AIBRIX_TOKEN_LOAD_VIDEO_TOKENS`.
 
 ### PD Prefill Fail-Fast (`algorithms/pd/abort.go`)
 

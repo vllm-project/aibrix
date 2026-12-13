@@ -21,6 +21,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"math/rand"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,6 +31,22 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	v1 "k8s.io/api/core/v1"
 )
+
+var (
+	// trackerKeyNonceBase/Seq produce the per-request suffix for TrackerKey. See newTrackerKey.
+	trackerKeyNonceBase = rand.Uint32()
+	trackerKeyNonceSeq  atomic.Uint32
+)
+
+// newTrackerKey derives a process-unique key for a request's gateway-internal load trackers from
+// its requestID. requestID is NOT guaranteed unique: when the client sends a traceparent,
+// RequestID is the 32-hex trace id, which a retrying or fan-out client reuses, so two concurrent
+// requests can share it. A fixed-width nonce suffix (process-random high half, monotonic counter
+// low half) makes every request distinct while keeping requestID as the human-readable, greppable
+// prefix. This mirrors the engine rid hardening in algorithms/pd/engine/request_id.go.
+func newTrackerKey(requestID string) string {
+	return fmt.Sprintf("%s-%08x%08x", requestID, trackerKeyNonceBase, trackerKeyNonceSeq.Add(1))
+}
 
 var (
 	nilPod     = &v1.Pod{}
@@ -128,27 +146,61 @@ type RoutingContext struct {
 	Model            string
 	// BaseModel is the served base-model name when Model is a LoRA adapter.
 	// Empty for base-model requests.
-	BaseModel      string
-	Engine         string
-	Stream         bool
-	Message        string
-	RequestID      string
+	BaseModel string
+	Engine    string
+	// Canary records that the request asked for canary routing
+	// (x-aibrix-canary: true) while canary routing is enabled on this gateway.
+	// The gateway then routes it against canary pods only, and never falls back
+	// to production pods.
+	Canary    bool
+	Stream    bool
+	Message   string
+	RequestID string
+	// trackerKey is a process-unique key for this request's gateway-internal PD load trackers.
+	// Unlike RequestID (which equals the client traceparent trace id when one is sent), it is
+	// always unique, so a shared trace id cannot collide one request's load accounting with
+	// another's. Set once in reset; read via TrackerKey.
+	trackerKey     string
 	User           *string
 	Span           trace.Span // record attrs for main span
 	RequestTime    time.Time  // Time when the routing context is created.
 	RequestEndTime time.Time  // Time when the routing is done and sent to inference engine.
 	PendingLoad    float64    // Normalized pending load of request, available after AddRequestCount call. See cache.PendingLoadProvider
 	TraceTerm      int64      // Trace term identifier, available after AddRequestCount call.
-	RoutedTime     time.Time  // Time consumed during routing.
+	// Deprecated: use GetRoutingDelay instead; RoutedTime is written without
+	// synchronization in SetTargetPod and kept only for struct compatibility.
+	RoutedTime       time.Time
+	routedDelayNanos atomic.Int64 // Encoded routing delay: 0 = unset, v > 0 = time.Duration(v - 1).
 
-	// PrefixMatchText, when set, replaces Message as the text prefix-matching policies
-	// hash. The gateway sets it when request-level system/instructions or tools
-	// contribute to the prompt before the conversation. Prompt-size estimates keep
-	// using Message. Read it through PrefixText.
+	// N and BestOf capture the request's optional candidate-count parameters (`n`,
+	// `best_of`) for text-generation endpoints, or 0 when omitted/invalid.
+	N      int
+	BestOf int
+
+	// RespError is true when upstream response headers or response-body processing
+	// failed. Kept on RoutingContext (in addition to gateway-private
+	// processState.isRespError) because cache/RequestTracker callbacks such as
+	// DoneRequestTrace only receive *RoutingContext, and body-phase errors after
+	// 200 headers (malformed SSE, fake-200 error payloads) set RespError without
+	// flipping processState.isRespError.
+	RespError bool
+
+	// PrefixMatchText is the prefix-match key prefix-matching policies hash: the
+	// prompt fields of a JSON body as canonical text (util.PromptText.Key). The gateway
+	// sets it for every JSON request, alongside Message, which holds the same prompt as
+	// plain text (util.PromptText.Plain) for prompt-size estimates. Both are empty for a
+	// multipart upload or a body with no prompt text. Read it through PrefixText, which
+	// falls back to Message when it is empty.
 	PrefixMatchText string
 
-	ReqHeaders       map[string]string
+	ReqHeaders map[string]string
+	// ReqBody holds the request body bytes received from Envoy (initialized via
+	// InitReqBody in HandleRequestBody). Any gateway stage that modifies the
+	// forwarded request body must update it via SetReqBody so HandleRequestBody
+	// emits a BodyMutation; leaving it unmodified lets Envoy forward its
+	// buffered body without an extra gRPC echo.
 	ReqBody          []byte
+	reqBodyMutated   bool
 	ReqPath          string
 	ReqConfigProfile string
 	// ModelConfig is the model config JSON that discovery supplied for Model as
@@ -273,6 +325,11 @@ func (r *RoutingContext) SetOutputPredictor(predictor OutputPredictor) (old Outp
 // Delete resolves all waiting TargetPod() calls and releases the RoutingContext to the pool.
 func (r *RoutingContext) Delete() {
 	r.SetTargetPod(nil) // Unblock waiting TargetPod() call
+	if r.targetPodSet != nil {
+		// Wait for any concurrent SetTargetPod that won the CAS to finish
+		// publishing RoutedTime and routedDelayNanos before recycling to the pool.
+		<-r.targetPodSet
+	}
 	requestPool.Put(r)
 }
 
@@ -403,7 +460,18 @@ func (r *RoutingContext) AdmitTarget(pod *v1.Pod) error {
 // SetTargetPod sets the target pod of the routing context. All routers call this to set the target pod.
 func (r *RoutingContext) SetTargetPod(pod *v1.Pod) {
 	if r.targetPod.CompareAndSwap(nilPod, pod) { // Use CompareAndSwap to ensure close channel only once
-		r.RoutedTime = time.Now()
+		now := time.Now()
+		r.RoutedTime = now
+		var delay time.Duration
+		if !r.RequestTime.IsZero() {
+			delay = now.Sub(r.RequestTime)
+			if delay < 0 {
+				delay = 0
+			} else if delay == math.MaxInt64 {
+				delay = math.MaxInt64 - 1
+			}
+		}
+		r.routedDelayNanos.Store(int64(delay) + 1)
 		close(r.targetPodSet)
 	}
 }
@@ -430,10 +498,13 @@ func (r *RoutingContext) TargetPod() *v1.Pod {
 			r.SetError(r.Err())
 		case <-r.targetPodSet: // No blocking if targetPod is set after last "targetPod == nil"
 		}
-		targetPod = r.targetPod.Load()
 	}
-
-	return targetPod
+	if r.targetPodSet != nil {
+		// Synchronize with SetTargetPod so RoutedTime and routedDelayNanos are
+		// visible once TargetPod returns even on the fast path or CAS-loss path.
+		<-r.targetPodSet
+	}
+	return r.targetPod.Load()
 }
 
 func (r *RoutingContext) TargetPort() int {
@@ -512,10 +583,25 @@ func (r *RoutingContext) CanDoneTrace() bool {
 // GetRoutingDelay returns the time duration used for routing the request.
 // Returns 0 if routing did not complete (e.g., prefill failure before SetTargetPod was called).
 func (r *RoutingContext) GetRoutingDelay() time.Duration {
+	if r == nil {
+		return 0
+	}
+	if encoded := r.routedDelayNanos.Load(); encoded > 0 {
+		return time.Duration(encoded - 1)
+	}
+	// Contexts initialized by NewRoutingContext/reset publish routing delay via
+	// routedDelayNanos; avoid reading RoutedTime there so concurrent SetTargetPod
+	// cannot race with GetRoutingDelay.
+	if r.targetPodSet != nil {
+		return 0
+	}
 	if r.RoutedTime.IsZero() {
 		return 0
 	}
-	return r.RoutedTime.Sub(r.RequestTime)
+	if d := r.RoutedTime.Sub(r.RequestTime); d > 0 {
+		return d
+	}
+	return 0
 }
 
 func (r *RoutingContext) targetAddress(pod *v1.Pod) string {
@@ -580,10 +666,14 @@ func (r *RoutingContext) reset(ctx context.Context, algorithms RoutingAlgorithm,
 	r.Model = model
 	r.BaseModel = ""
 	r.Engine = ""
+	r.Canary = false
 	r.Stream = false
 	r.Message = message
 	r.PrefixMatchText = ""
 	r.RequestID = requestID
+	// Mint a process-unique tracker key from the (now final) requestID. Done here, after
+	// RequestID is set and on every pool reuse, so each request gets its own key.
+	r.trackerKey = newTrackerKey(requestID)
 	if user != "" {
 		r.User = &user
 	} else {
@@ -599,11 +689,16 @@ func (r *RoutingContext) reset(ctx context.Context, algorithms RoutingAlgorithm,
 	r.ReqConfigProfile = ""
 	r.ModelConfig = ""
 	r.ReqBody = []byte{}
+	r.reqBodyMutated = false
 	r.AsyncJobBackendID = ""
 	r.PrefillStartTime = time.Time{}
 	r.PrefillEndTime = time.Time{}
 	r.FirstTokenTime = time.Time{}
-	// RoutedTime will not be reset, it must before ReqeustTime at this time.
+	r.RoutedTime = time.Time{}
+	r.routedDelayNanos.Store(0)
+	r.N = 0
+	r.BestOf = 0
+	r.RespError = false
 
 	r.Span = nil
 	r.RespHeaders = map[string]string{}
@@ -642,6 +737,40 @@ func (r *RoutingContext) reset(ctx context.Context, algorithms RoutingAlgorithm,
 	// are bounded, and the goroutine releases the leg's abort context when it
 	// exits (PDLegState.FinishDecodeAbort).
 	r.pdLeg.Store(newPDLegState())
+}
+
+// TrackerKey returns a process-unique key for this request's gateway-internal PD load trackers
+// (the prefill/decode request trackers, the token-load ledger and the prefix credits). Callers
+// must key those maps by this, not by RequestID: RequestID equals the client traceparent trace
+// id when one is sent, so concurrent or retried requests can share it and corrupt one pod's load
+// accounting. RequestID stays the client-facing/propagated id for logs, headers and the engine rid.
+//
+// It is valid only on a context built via NewRoutingContext (which mints the key in reset). A
+// bare &RoutingContext{} -- e.g. the model-less contexts the metrics helpers construct -- has an
+// empty key, which is unsafe to use as a tracker key; those contexts never reach the trackers.
+func (r *RoutingContext) TrackerKey() string {
+	return r.trackerKey
+}
+
+// InitReqBody stores the original request body received from Envoy and clears
+// the mutated flag. Gateway stages that rewrite the forwarded body must call
+// SetReqBody instead.
+func (r *RoutingContext) InitReqBody(body []byte) {
+	r.ReqBody = body
+	r.reqBodyMutated = false
+}
+
+// SetReqBody replaces ReqBody and marks it as modified so the gateway emits a
+// BodyMutation when forwarding the request upstream.
+func (r *RoutingContext) SetReqBody(body []byte) {
+	r.ReqBody = body
+	r.reqBodyMutated = true
+}
+
+// ReqBodyMutated reports whether any gateway stage modified ReqBody via
+// SetReqBody since InitReqBody or reset.
+func (r *RoutingContext) ReqBodyMutated() bool {
+	return r.reqBodyMutated
 }
 
 func (r *RoutingContext) debugWait() {

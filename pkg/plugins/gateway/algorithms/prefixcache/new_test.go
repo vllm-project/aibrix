@@ -605,6 +605,53 @@ func TestPrefixCachePostRouteUpdateUpdatesKVSyncIndexer(t *testing.T) {
 	assert.NotContains(t, matchedPods, "/pod-1")
 }
 
+// A pod whose data-parallel ranks publish their own KV events is not credited
+// when routed: the engine picks the rank, so a credit on the pod itself would be
+// a rank-0 entry no other rank's eviction, offload or cache clear can remove.
+// The ranks' events index it instead.
+func TestPrefixCachePostRouteUpdateSkipsDPRankPods(t *testing.T) {
+	for _, tc := range []struct {
+		dpSize   string
+		credited bool
+	}{
+		{dpSize: "", credited: true},
+		{dpSize: "1", credited: true},
+		{dpSize: "2", credited: false},
+		{dpSize: "8", credited: false},
+		{dpSize: "not-a-number", credited: true},
+	} {
+		t.Run("dp-size="+tc.dpSize, func(t *testing.T) {
+			syncIndexer := syncindexer.NewSyncPrefixHashTable()
+			router := prefixCacheRouter{
+				kvSyncRouter: &kvSyncPrefixCacheRouter{
+					tokenizerPool: &mockTokenizerPool{tokenizer: &mockRemoteTokenizer{}},
+					syncIndexer:   syncIndexer,
+				},
+			}
+			labels := map[string]string{
+				constants.ModelLabelName: "test-model",
+				constants.ModelLabelPort: "8000",
+			}
+			if tc.dpSize != "" {
+				labels[constants.KVEventsDPSizeLabel] = tc.dpSize
+			}
+			pod := newPod("pod-1", "10.0.0.1", true, labels)
+			ctx := types.NewRoutingContext(context.Background(), RouterPrefixCache, "test-model",
+				"hello kv sync prefix cache update", "req-kv-dp-"+tc.dpSize, "")
+			require.NoError(t, router.PostRouteUpdate(ctx, newMockPodList([]*v1.Pod{pod}, nil), pod))
+
+			tokens, err := (&mockRemoteTokenizer{}).TokenizeInputText(ctx.Message)
+			require.NoError(t, err)
+			matched, _ := syncIndexer.MatchPrefix("test-model", -1, tokens, map[string]struct{}{"/pod-1": {}})
+			if tc.credited {
+				assert.Equal(t, 100, matched["/pod-1"])
+			} else {
+				assert.NotContains(t, matched, "/pod-1")
+			}
+		})
+	}
+}
+
 // TestPrefixCacheRouterWithRemoteTokenizer tests remote tokenizer integration
 func TestPrefixCacheRouterWithRemoteTokenizer(t *testing.T) {
 	// Create test pods

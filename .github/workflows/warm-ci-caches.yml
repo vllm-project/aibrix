@@ -1,0 +1,112 @@
+name: Warm CI Caches
+
+# A pull request can only read caches saved by its own runs or by its base
+# branch. This saves the Go, lint, and image build caches from main, and the
+# installation, lint, and integration workflows only restore them.
+on:
+  workflow_dispatch:  # Allows manual trigger
+  # Once a day, to pick up code merged since the last run and to restore any
+  # cache that GitHub has evicted. Ordinary merges don't trigger this.
+  schedule:
+    - cron: '0 9 * * *'
+  # Also right after dependencies or build files change. Otherwise every pull
+  # request would download the new dependencies itself until the next day.
+  push:
+    branches: [ "main" ]
+    paths:
+      - '.github/workflows/warm-ci-caches.yml'
+      - 'build/container/**'
+      - 'development/app/Dockerfile'
+      - 'development/app/requirements.txt'
+      - 'hack/ci/docker-bake.hcl'
+      - 'python/aibrix/poetry.lock'
+      - 'python/aibrix/pyproject.toml'
+      - 'go.mod'
+      - 'go.sum'
+      - '!**/*.md'
+      - '!**/*.rst'
+
+# One run at a time.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  warm-lint-cache:
+    name: Warm Lint Cache
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v6
+
+      - name: Set up Go
+        id: setup-go-lint
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.26'
+          cache: false
+
+      # lint-and-tests.yml restores this cache. Keep its paths and key the same
+      # as these.
+      - name: Cache lint results and build output
+        id: lint-cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cache/golangci-lint
+            ~/.cache/go-build-lint
+          key: lint-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go-lint.outputs.go-version }}-${{ hashFiles('go.sum', '.golangci.yml', 'Makefile') }}
+
+      - name: Lint
+        if: steps.lint-cache.outputs.cache-hit != 'true'
+        run: GOCACHE="$HOME/.cache/go-build-lint" make lint
+
+  warm-caches:
+    name: Warm CI Caches
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v6
+
+      - name: Set up Go
+        id: setup-go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.22'
+          cache: false
+
+      # The installation, lint, and integration workflows restore this cache.
+      # Keep their paths and key the same as these.
+      - name: Cache Go modules and build output
+        id: go-cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-e2e-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+
+      # Populate the module cache for every go.sum entry, then build the e2e
+      # binaries. Lint and integration restore this cache read-only.
+      - name: Download modules and compile e2e tests
+        if: steps.go-cache.outputs.cache-hit != 'true'
+        run: |
+          go mod download
+          go test -exec=true ./test/e2e/...
+          CGO_ENABLED=0 go build -o /dev/null ./test/e2e/controller/autoscaling/external-metrics-adapter
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build images and save the build cache
+        uses: docker/bake-action@v7
+        env:
+          CACHE_WRITE: "true"
+        with:
+          source: .
+          files: hack/ci/docker-bake.hcl

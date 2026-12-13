@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -102,6 +103,175 @@ func TestRestMetricsFetcher_FetchPodMetrics(t *testing.T) {
 
 	assert.NoError(t, err)
 	assert.Equal(t, expectedMetricValue, actualMetricValue)
+}
+
+func TestRestMetricsFetcher_ModelServingSignals(t *testing.T) {
+	const queued = "gen_ai_server_request_queued"
+	const running = "gen_ai_server_request_running"
+	tests := []struct {
+		name    string
+		engine  string
+		target  string
+		body    string
+		want    float64
+		wantErr string
+	}{
+		{
+			name:   "vLLM sums independent engines",
+			engine: metrics.EngineNameVLLM,
+			target: queued,
+			body: `# TYPE gen_ai_server_request_queued gauge
+gen_ai_server_request_queued{model_name="m",engine="0"} 3
+gen_ai_server_request_queued{model_name="m",engine="1"} 7
+`,
+			want: 10,
+		},
+		{
+			name:   "SGLang counts replicated TP observations once",
+			engine: metrics.EngineNameSGLang,
+			target: queued,
+			body: `# TYPE gen_ai_server_request_queued gauge
+gen_ai_server_request_queued{model_name="m",tp_rank="0",pp_rank="0",moe_ep_rank="0"} 7
+gen_ai_server_request_queued{model_name="m",tp_rank="1",pp_rank="0",moe_ep_rank="0"} 7
+`,
+			want: 7,
+		},
+		{
+			name:   "SGLang prefers totals per label set",
+			engine: metrics.EngineNameSGLang,
+			target: queued,
+			body: `# TYPE gen_ai_server_request_queued gauge
+gen_ai_server_request_queued{model_name="a",dp_rank="0",tp_rank="1",priority="high"} 5
+gen_ai_server_request_queued{model_name="a",dp_rank="0",tp_rank="0",priority=""} 7
+gen_ai_server_request_queued{model_name="a",dp_rank="0",tp_rank="1",priority="low"} 2
+gen_ai_server_request_queued{model_name="a",dp_rank="1",tp_rank="2",priority="high"} 4
+gen_ai_server_request_queued{model_name="a",dp_rank="1",tp_rank="3",priority="high"} 4
+gen_ai_server_request_queued{model_name="a",dp_rank="1",tp_rank="2",priority="low"} 1
+gen_ai_server_request_queued{model_name="a",dp_rank="1",tp_rank="3",priority="low"} 1
+`,
+			want: 12,
+		},
+		{
+			name:   "SGLang running total handles omitted priority",
+			engine: metrics.EngineNameSGLang,
+			target: running,
+			body: `# TYPE gen_ai_server_request_running gauge
+gen_ai_server_request_running{model_name="m",priority="high"} 1
+gen_ai_server_request_running{model_name="m"} 3
+gen_ai_server_request_running{model_name="m",priority="low"} 2
+`,
+			want: 3,
+		},
+		{
+			name:   "zero queue is a valid observation",
+			engine: metrics.EngineNameVLLM,
+			target: queued,
+			body:   "# TYPE gen_ai_server_request_queued gauge\ngen_ai_server_request_queued 0\n",
+		},
+		{
+			name:    "missing queue is a failed observation",
+			engine:  metrics.EngineNameSGLang,
+			target:  queued,
+			body:    "# TYPE gen_ai_server_request_running gauge\ngen_ai_server_request_running 0\n",
+			wantErr: "after 1 attempts",
+		},
+		{
+			name:    "histogram requires a scalar query for autoscaling",
+			engine:  metrics.EngineNameVLLM,
+			target:  "gen_ai_server_time_to_first_token_seconds",
+			wantErr: "histogram",
+		},
+		{
+			name:   "native histogram also requires a scalar query",
+			engine: metrics.EngineNameVLLM,
+			target: metrics.TimeToFirstTokenSeconds,
+			body: `# TYPE vllm:time_to_first_token_seconds histogram
+vllm:time_to_first_token_seconds_bucket{model_name="m",le="+Inf"} 2
+vllm:time_to_first_token_seconds_sum{model_name="m"} 0.75
+vllm:time_to_first_token_seconds_count{model_name="m"} 2
+`,
+			wantErr: "histogram",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/metrics" {
+					http.NotFound(w, r)
+					return
+				}
+				_, _ = fmt.Fprint(w, tt.body)
+			}))
+			t.Cleanup(server.Close)
+			ip, port := parseURL(server.URL)
+			pod := corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{constants.ModelLabelEngine: tt.engine}},
+				Status:     corev1.PodStatus{PodIP: ip},
+			}
+			fetcher := NewRestMetricsFetcherWithConfig(metrics.EngineMetricsFetcherConfig{Timeout: time.Second})
+			value, err := fetcher.FetchPodMetrics(context.Background(), pod, autoscalingv1alpha1.MetricSource{
+				MetricSourceType: autoscalingv1alpha1.POD,
+				TargetMetric:     tt.target,
+				Port:             port,
+			})
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, value)
+		})
+	}
+}
+
+func TestRestMetricsFetcher_FetchPodMetrics_VLLMOmni(t *testing.T) {
+	const omni = "# TYPE vllm_omni:num_requests_waiting gauge\nvllm_omni:num_requests_waiting{model_name=\"wan21-vace-13b\"} 4\n"
+	const vllm = "# TYPE vllm:num_requests_waiting gauge\nvllm:num_requests_waiting{model_name=\"wan21-vace-13b\"} 0\n"
+	tests := []struct {
+		name, engine, payload string
+		want                  float64
+		wantError             bool
+	}{
+		{name: "unlabeled pure diffusion", payload: omni, want: 4},
+		{name: "unlabeled mixed pipeline prefers Omni", payload: vllm + omni, want: 4},
+		{name: "explicit Omni mixed pipeline", engine: "vllm-omni", payload: vllm + omni, want: 4},
+		{name: "absent queue gauge", payload: "process_start_time_seconds 42\n", wantError: true},
+	}
+	fetcher := NewRestMetricsFetcherWithConfig(metrics.EngineMetricsFetcherConfig{Timeout: time.Second})
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/metrics" {
+					http.NotFound(w, r)
+					return
+				}
+				_, _ = w.Write([]byte(tc.payload))
+			}))
+			defer server.Close()
+			ip, port := parseURL(server.URL)
+			pod := corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "omni-pod"},
+				Status:     corev1.PodStatus{PodIP: ip},
+			}
+			if tc.engine != "" {
+				pod.Labels = map[string]string{constants.ModelLabelEngine: tc.engine}
+			}
+			source := autoscalingv1alpha1.MetricSource{
+				MetricSourceType: autoscalingv1alpha1.POD,
+				ProtocolType:     autoscalingv1alpha1.HTTP,
+				Port:             port,
+				Path:             "metrics",
+				TargetMetric:     metrics.NumRequestsWaiting,
+			}
+			got, err := fetcher.FetchPodMetrics(context.Background(), pod, source)
+			if tc.wantError {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
 }
 
 func TestRestMetricsFetcher_FetchPodMetricsIPv6(t *testing.T) {

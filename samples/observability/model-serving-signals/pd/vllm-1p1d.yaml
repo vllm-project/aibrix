@@ -1,0 +1,256 @@
+# Each prefill/decode role uses one GPU and exposes standard metrics.
+# NIXL uses TCP on the same node.
+apiVersion: orchestration.aibrix.ai/v1alpha1
+kind: StormService
+metadata:
+  name: qwen-pd-vllm
+  labels:
+    app: qwen-pd-vllm
+spec:
+  replicas: 1
+  updateStrategy:
+    type: InPlaceUpdate
+  stateful: true
+  selector:
+    matchLabels:
+      app: qwen-pd-vllm
+  template:
+    metadata:
+      labels:
+        app: qwen-pd-vllm
+    spec:
+      roles:
+      - name: prefill
+        replicas: 1
+        stateful: true
+        template:
+          metadata:
+            labels:
+              app: qwen-pd-vllm
+              model.aibrix.ai/name: qwen-pd-vllm
+              model.aibrix.ai/port: '8000'
+              model.aibrix.ai/engine: vllm
+              model.aibrix.ai/kv-connector-type: shfs
+          spec:
+            containers:
+            - name: vllm
+              image: vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
+              command:
+              - vllm
+              - serve
+              args:
+              - Qwen/Qwen2.5-0.5B-Instruct
+              - --revision
+              - 7ae557604adf67be50417f59c2c2f167def9a775
+              - --served-model-name
+              - qwen-pd-vllm
+              - --host
+              - 0.0.0.0
+              - --port
+              - '8000'
+              - --max-model-len
+              - '4096'
+              - --gpu-memory-utilization
+              - '0.5'
+              - --max-num-seqs
+              - '2'
+              - --enforce-eager
+              - --kv-transfer-config
+              - '{"kv_connector":"NixlConnector","kv_role":"kv_both"}'
+              ports:
+              - name: http
+                containerPort: 8000
+              - name: nixl
+                containerPort: 5558
+              env:
+              - name: NCCL_IB_DISABLE
+                value: '1'
+              - name: UCX_TLS
+                value: tcp,cuda_copy
+              - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.podIP
+              - name: VLLM_NIXL_SIDE_CHANNEL_PORT
+                value: '5558'
+              startupProbe:
+                httpGet:
+                  path: /health
+                  port: http
+                periodSeconds: 5
+                failureThreshold: 120
+                timeoutSeconds: 5
+              readinessProbe:
+                httpGet:
+                  path: /health
+                  port: http
+                periodSeconds: 5
+                timeoutSeconds: 3
+              resources:
+                requests:
+                  cpu: '2'
+                  memory: 6Gi
+                limits:
+                  nvidia.com/gpu: '1'
+              volumeMounts:
+              - name: shm
+                mountPath: /dev/shm
+            - name: metrics-exporter
+              image: registry.k8s.io/model-serving-signals/metrics-exporter:v0.0.0@sha256:b07ed68457937dedca2da5fc48aa97d62166d211faefebe5ad40272785b737da
+              args:
+              - --profile=/catalog/profiles/vllm.yaml
+              - --engine-metrics-port=8000
+              - --scrape-timeout=3s
+              ports:
+              - name: contract
+                containerPort: 9464
+              readinessProbe:
+                httpGet:
+                  path: /healthz
+                  port: contract
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 200m
+                  memory: 128Mi
+            volumes:
+            - name: shm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 4Gi
+      - name: decode
+        replicas: 1
+        stateful: true
+        template:
+          metadata:
+            labels:
+              app: qwen-pd-vllm
+              model.aibrix.ai/name: qwen-pd-vllm
+              model.aibrix.ai/port: '8000'
+              model.aibrix.ai/engine: vllm
+              model.aibrix.ai/kv-connector-type: shfs
+          spec:
+            containers:
+            - name: vllm
+              image: vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1
+              command:
+              - vllm
+              - serve
+              args:
+              - Qwen/Qwen2.5-0.5B-Instruct
+              - --revision
+              - 7ae557604adf67be50417f59c2c2f167def9a775
+              - --served-model-name
+              - qwen-pd-vllm
+              - --host
+              - 0.0.0.0
+              - --port
+              - '8000'
+              - --max-model-len
+              - '4096'
+              - --gpu-memory-utilization
+              - '0.5'
+              - --max-num-seqs
+              - '2'
+              - --enforce-eager
+              - --kv-transfer-config
+              - '{"kv_connector":"NixlConnector","kv_role":"kv_both"}'
+              ports:
+              - name: http
+                containerPort: 8000
+              - name: nixl
+                containerPort: 5558
+              env:
+              - name: NCCL_IB_DISABLE
+                value: '1'
+              - name: UCX_TLS
+                value: tcp,cuda_copy
+              - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+                valueFrom:
+                  fieldRef:
+                    fieldPath: status.podIP
+              - name: VLLM_NIXL_SIDE_CHANNEL_PORT
+                value: '5558'
+              startupProbe:
+                httpGet:
+                  path: /health
+                  port: http
+                periodSeconds: 5
+                failureThreshold: 120
+                timeoutSeconds: 5
+              readinessProbe:
+                httpGet:
+                  path: /health
+                  port: http
+                periodSeconds: 5
+                timeoutSeconds: 3
+              resources:
+                requests:
+                  cpu: '2'
+                  memory: 6Gi
+                limits:
+                  nvidia.com/gpu: '1'
+              volumeMounts:
+              - name: shm
+                mountPath: /dev/shm
+            - name: metrics-exporter
+              image: registry.k8s.io/model-serving-signals/metrics-exporter:v0.0.0@sha256:b07ed68457937dedca2da5fc48aa97d62166d211faefebe5ad40272785b737da
+              args:
+              - --profile=/catalog/profiles/vllm.yaml
+              - --engine-metrics-port=8000
+              - --scrape-timeout=3s
+              ports:
+              - name: contract
+                containerPort: 9464
+              readinessProbe:
+                httpGet:
+                  path: /healthz
+                  port: contract
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 200m
+                  memory: 128Mi
+            volumes:
+            - name: shm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 4Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: qwen-pd-vllm-prefill-metrics
+  labels:
+    aibrix.ai/metrics: model-serving-signals
+    serving_engine: vllm
+    serving_role: prefill
+spec:
+  selector:
+    app: qwen-pd-vllm
+    role-name: prefill
+  ports:
+  - name: contract
+    port: 9464
+    targetPort: contract
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: qwen-pd-vllm-decode-metrics
+  labels:
+    aibrix.ai/metrics: model-serving-signals
+    serving_engine: vllm
+    serving_role: decode
+spec:
+  selector:
+    app: qwen-pd-vllm
+    role-name: decode
+  ports:
+  - name: contract
+    port: 9464
+    targetPort: contract
