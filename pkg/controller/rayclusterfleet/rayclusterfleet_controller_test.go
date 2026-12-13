@@ -805,18 +805,19 @@ func (f *fleetTestFixture) assertDeadlineScheduling(t *testing.T, tt deadlineSch
 }
 
 func TestDeadlineOperationErrors(t *testing.T) {
-	for _, op := range []string{"get", "list", "cancel", "create", "update", "cleanup", "cleanup notfound", "swallow unhealthy", "swallow scale"} {
+	for _, op := range []string{"get", "list", "cancel", "create", "update", "cleanup", "cleanup notfound", "rolling unhealthy", "rolling scale"} {
 		t.Run(op, func(t *testing.T) {
 			g, f := NewWithT(t), newFleetTestFixture(t, interceptor.Funcs{})
 			ctx, rs := context.Background(), &orchestrationv1alpha1.RayClusterReplicaSet{}
 			g.Expect(f.reconciler.Get(ctx, client.ObjectKey{Namespace: "default", Name: "fleet-rs"}, rs)).To(Succeed())
+			rolling := strings.HasPrefix(op, "rolling ")
 			if op == "create" {
 				f.fleet.Spec.Template.Spec.RayVersion = "new"
 			}
 			if op == "update" {
 				rs.Spec.Replicas = ptr.To(int32(0))
 			}
-			if strings.HasPrefix(op, "cleanup") || strings.HasPrefix(op, "swallow") {
+			if strings.HasPrefix(op, "cleanup") || rolling {
 				old := rs.DeepCopy()
 				old.Name, old.UID, old.ResourceVersion = "old", "old-uid", ""
 				old.Spec.Template.Spec.RayVersion, old.Annotations[util.RevisionAnnotation] = "old", "0"
@@ -826,23 +827,24 @@ func TestDeadlineOperationErrors(t *testing.T) {
 					f.fleet.Status = calculateStatus([]*orchestrationv1alpha1.RayClusterReplicaSet{rs}, rs, f.fleet)
 					f.fleet.Spec.RevisionHistoryLimit = ptr.To(int32(0))
 				}
-				if op == "swallow scale" {
-					old.Status.AvailableReplicas = 1
+				if op == "rolling scale" {
+					old.Status.ReadyReplicas, old.Status.AvailableReplicas = 1, 1
 				}
 				g.Expect(f.reconciler.Create(ctx, old)).To(Succeed())
 				f.fleet.Spec.Strategy.RollingUpdate.MaxUnavailable = ptr.To(intstr.FromInt(1))
+				if rolling {
+					// Start with both ReplicaSets reflected in status so failed writes cannot look like progress.
+					f.fleet.Status = calculateStatus([]*orchestrationv1alpha1.RayClusterReplicaSet{rs, old}, rs, f.fleet)
+				}
 			}
 			f.save(t, rs)
 			injected := error(errors.NewServiceUnavailable("operation failure"))
-			wantErr, want := injected, time.Duration(0)
+			wantErr := injected
 			if op == "cancel" {
 				cancelCtx, cancel := context.WithCancel(ctx)
 				cancel()
 				ctx = cancelCtx
 				wantErr, injected = context.Canceled, context.Canceled
-			}
-			if strings.HasPrefix(op, "swallow") {
-				wantErr, want = nil, 600*time.Second
 			}
 			if op == "cleanup notfound" {
 				wantErr, injected = nil, errors.NewNotFound(orchestrationv1alpha1.GroupVersion.WithResource("rayclusterreplicasets").GroupResource(), "old")
@@ -862,19 +864,44 @@ func TestDeadlineOperationErrors(t *testing.T) {
 				funcs.List = func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error { return fail() }
 			case "create":
 				funcs.Create = func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error { return fail() }
-			case "update", "swallow unhealthy", "swallow scale":
+			case "update":
 				funcs.Update = func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error { return fail() }
+			case "rolling unhealthy", "rolling scale":
+				funcs.Update = func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if old, ok := obj.(*orchestrationv1alpha1.RayClusterReplicaSet); ok && old.Name == "old" {
+						return fail()
+					}
+					return c.Update(ctx, obj, opts...)
+				}
 			case "cleanup", "cleanup notfound":
 				funcs.Delete = func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error { return fail() }
 			}
 			f.reconciler.Client = interceptor.NewClient(f.reconciler.Client.(client.WithWatch), funcs)
-			result, err := f.reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(f.fleet)})
+			request := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(f.fleet)}
+			result, err := f.reconciler.Reconcile(ctx, request)
 			g.Expect(err == wantErr).To(BeTrue(), "original operation error")
-			g.Expect(result).To(Equal(reconcile.Result{RequeueAfter: want}))
+			g.Expect(result).To(Equal(reconcile.Result{}))
 			g.Expect(calls).To(BeNumerically(">", 0))
 			if op == "create" {
 				g.Expect(util.GetDeploymentCondition(f.getFleet(t).Status, orchestrationv1alpha1.RayClusterFleetProgressing).Reason).To(Equal(util.FailedRSCreateReason))
 				g.Expect(f.reconciler.Recorder.(*record.FakeRecorder).Events).To(Receive(ContainSubstring("Warning " + util.FailedRSCreateReason)))
+			}
+			if rolling {
+				g.Expect(calls).To(Equal(1))
+				condition := util.GetDeploymentCondition(f.getFleet(t).Status, orchestrationv1alpha1.RayClusterFleetProgressing)
+				g.Expect(condition).NotTo(BeNil())
+				g.Expect(condition.Status).To(Equal(corev1.ConditionTrue))
+
+				deadline := time.Duration(*f.fleet.Spec.ProgressDeadlineSeconds) * time.Second
+				f.now = f.now.Add(deadline + time.Second)
+				result, err = f.reconciler.Reconcile(ctx, request)
+				g.Expect(calls).To(Equal(2))
+				g.Expect(err == injected).To(BeTrue(), "original scale-down error after the deadline")
+				g.Expect(result).To(Equal(reconcile.Result{}))
+				condition = util.GetDeploymentCondition(f.getFleet(t).Status, orchestrationv1alpha1.RayClusterFleetProgressing)
+				g.Expect(condition).NotTo(BeNil())
+				g.Expect(condition.Status).To(Equal(corev1.ConditionFalse))
+				g.Expect(condition.Reason).To(Equal(util.TimedOutReason))
 			}
 		})
 	}
@@ -941,5 +968,115 @@ func TestRecreateOperationErrors(t *testing.T) {
 				g.Expect(util.GetDeploymentCondition(f.getFleet(t).Status, orchestrationv1alpha1.RayClusterFleetProgressing).Reason).To(Equal(util.FailedRSCreateReason))
 			}
 		})
+	}
+}
+
+// TestSyncRevisionSavesTheFleetRevisionAnnotation checks that a rollout saves
+// the new revision in the fleet's revision annotation, as a Deployment does.
+// The status subresource of a CRD keeps only .status, so the annotation must
+// not be written with the status update, and the status written alongside it
+// must survive the annotation update. The annotation is saved with a patch of
+// that annotation alone, guarded by the fleet's resourceVersion, so the
+// fleet's spec is never written back.
+func TestSyncRevisionSavesTheFleetRevisionAnnotation(t *testing.T) {
+	ctx := context.Background()
+	var fleetUpdates int
+	var fleetPatches []string
+	f := newFleetTestFixture(t, interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if _, ok := obj.(*orchestrationv1alpha1.RayClusterFleet); ok {
+				fleetUpdates++
+			}
+			return c.Update(ctx, obj, opts...)
+		},
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*orchestrationv1alpha1.RayClusterFleet); ok {
+				data, err := patch.Data(obj)
+				if err != nil {
+					return err
+				}
+				fleetPatches = append(fleetPatches, string(data))
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	d := f.getFleet(t)
+	d.Spec.Template.Spec.HeadGroupSpec.RayStartParams = map[string]string{"num-cpus": "1"}
+	if err := f.reconciler.Update(ctx, d); err != nil {
+		t.Fatalf("update fleet template: %v", err)
+	}
+	d = f.getFleet(t)
+	rsList, err := f.reconciler.getReplicaSetsForFleet(ctx, d)
+	if err != nil {
+		t.Fatalf("list replica sets: %v", err)
+	}
+
+	fleetUpdates = 0
+	readVersion := d.ResourceVersion
+	newRS, _, err := f.reconciler.getAllReplicaSetsAndSyncRevision(ctx, d, rsList, true)
+
+	if err != nil {
+		t.Fatalf("sync revision: %v", err)
+	}
+	if got := newRS.Annotations[util.RevisionAnnotation]; got != "2" {
+		t.Fatalf("new replica set revision = %q, want \"2\"", got)
+	}
+	stored := &orchestrationv1alpha1.RayClusterFleet{}
+	if err := f.reconciler.Get(ctx, client.ObjectKeyFromObject(d), stored); err != nil {
+		t.Fatalf("get fleet: %v", err)
+	}
+	if got := stored.Annotations[util.RevisionAnnotation]; got != "2" {
+		t.Fatalf("stored fleet revision = %q, want \"2\"", got)
+	}
+	if fleetUpdates != 0 {
+		t.Fatalf("the fleet was updated %d time(s); only its revision annotation should be patched", fleetUpdates)
+	}
+	want, _ := json.Marshal(map[string]any{"metadata": map[string]any{
+		"annotations":     map[string]string{util.RevisionAnnotation: "2"},
+		"resourceVersion": readVersion,
+	}})
+	if len(fleetPatches) != 1 || fleetPatches[0] != string(want) {
+		t.Fatalf("fleet patches = %q, want one patch %s", fleetPatches, want)
+	}
+	cond := util.GetDeploymentCondition(stored.Status, orchestrationv1alpha1.RayClusterFleetProgressing)
+	if cond == nil || cond.Reason != util.NewReplicaSetReason {
+		t.Fatalf("Progressing condition = %+v, want reason %s", cond, util.NewReplicaSetReason)
+	}
+}
+
+// TestSyncRevisionConflictsWhenTheFleetChanged checks that the revision patch,
+// like the status update it replaced, fails with a conflict when the fleet
+// changed after the controller read it, so a pause set in between is not
+// overrun by the rest of the reconcile.
+func TestSyncRevisionConflictsWhenTheFleetChanged(t *testing.T) {
+	ctx := context.Background()
+	f := newFleetTestFixture(t, interceptor.Funcs{})
+	d := f.getFleet(t)
+	d.Spec.Template.Spec.HeadGroupSpec.RayStartParams = map[string]string{"num-cpus": "1"}
+	if err := f.reconciler.Update(ctx, d); err != nil {
+		t.Fatalf("update fleet template: %v", err)
+	}
+	d = f.getFleet(t)
+	rsList, err := f.reconciler.getReplicaSetsForFleet(ctx, d)
+	if err != nil {
+		t.Fatalf("list replica sets: %v", err)
+	}
+	paused := f.getFleet(t)
+	paused.Spec.Paused = true
+	if err := f.reconciler.Update(ctx, paused); err != nil {
+		t.Fatalf("pause fleet: %v", err)
+	}
+
+	_, _, err = f.reconciler.getAllReplicaSetsAndSyncRevision(ctx, d, rsList, true)
+
+	if !errors.IsConflict(err) {
+		t.Fatalf("sync revision with a stale fleet: err = %v, want a conflict", err)
+	}
+	stored := f.getFleet(t)
+	if !stored.Spec.Paused {
+		t.Fatalf("the stored fleet is no longer paused")
+	}
+	if got := stored.Annotations[util.RevisionAnnotation]; got != "1" {
+		t.Fatalf("stored fleet revision = %q, want \"1\" (unchanged)", got)
 	}
 }

@@ -71,6 +71,12 @@ from aibrix.batch.job_entity import (
     ConditionType,
     JobRuntimeRef,
 )
+from aibrix.batch.metrics import (
+    metric_duration_ms,
+    tags_for_execution_phase,
+    tags_for_job_latency_log,
+    tags_from_job,
+)
 from aibrix.context import InfrastructureContext
 from aibrix.logger import init_logger
 from aibrix.metadata.core.metrics import Emitter, T, metrics_names
@@ -321,6 +327,7 @@ class RuntimeBase:
         self._stopped = asyncio.Event()
         self._stop_job_id: Optional[str] = None
         self._stopped_job_id: Optional[str] = None
+        self._detach_on_cancel = False
 
     @property
     def context(self) -> InfrastructureContext:
@@ -450,6 +457,15 @@ class RuntimeBase:
             "(Endpoint(source=None) + provisions=True)"
         )
 
+    def detach_on_cancel(self) -> None:
+        """Keep the provisioned runtime when the session is cancelled.
+
+        Process shutdown calls this before cancelling the job task, so the
+        runtime survives for the next metadata service to reconnect. A job
+        stop requested through terminate() still tears the runtime down.
+        """
+        self._detach_on_cancel = True
+
     async def terminate(
         self,
         deleted_job: BatchJob,
@@ -510,6 +526,7 @@ class RuntimeBase:
         self._stopped.clear()
         self._stop_job_id = None
         self._stopped_job_id = None
+        self._detach_on_cancel = False
 
     def _bind_active_session(
         self, job_id: str, progress_manager: Optional[RunningJobs] = None
@@ -558,12 +575,19 @@ class RuntimeBase:
             raise ValueError("owner_ref and reconnect_payload must be provided")
 
         now = datetime.now(timezone.utc)
+        connected_at = None
+        if (
+            existing is not None
+            and not existing.delete_started()
+            and not existing.deleted()
+        ):
+            connected_at = existing.connected_at
         return JobRuntimeRef(
             driverType=self._get_runtime_key(job),
             attempt=existing.attempt if existing is not None else 1,
             ownerRef=owner_ref,
             reconnectPayload=reconnect_payload,
-            connectedAt=existing.connected_at if existing is not None else now,
+            connectedAt=connected_at or now,
             heartbeatAt=now,
         )
 
@@ -769,6 +793,52 @@ class RuntimeBase:
             )  # type: ignore[call-arg]
         return job
 
+    async def _release_runtime_ref_ownership(
+        self,
+        job: BatchJob,
+        *,
+        progress_manager: Optional[RunningJobs],
+        worker_id: Optional[str],
+    ) -> BatchJob:
+        """Best-effort release of runtime ownership on graceful detach.
+
+        Clears ``owner_worker_id`` to ``""`` (the explicit unowned marker) only
+        if this worker still owns the ref, so a replacement metadata service can
+        reclaim the runtime immediately without waiting for lease expiry and
+        without overwriting a newer worker's claim.
+        """
+        if progress_manager is None or worker_id is None:
+            return job
+        try:
+            latest_job, execution_ref = await self._reload_job_runtime_ref(
+                job,
+                progress_manager=progress_manager,
+            )
+            if (
+                execution_ref is None
+                or execution_ref.owner_worker_id != worker_id
+                or execution_ref.delete_started()
+            ):
+                return latest_job
+            released_ref = copy.deepcopy(execution_ref)
+            released_ref.owner_worker_id = ""
+            status = self._execution_update_status(latest_job)
+            status.set_runtime_ref(self._get_runtime_key(latest_job), released_ref)
+            return await progress_manager.update_job_local_status(
+                latest_job.job_id,
+                worker_id,
+                status,
+                update_keys={"execution"},
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to release runtime_ref ownership on shutdown; continuing detach",
+                job_id=job.job_id,
+                worker_id=worker_id,
+                error=str(exc),
+            )  # type: ignore[call-arg]
+            return job
+
     async def _teardown_handle_during_session_cleanup(
         self,
         job: BatchJob,
@@ -781,6 +851,25 @@ class RuntimeBase:
         error_injection: JobDriverErrorInjector,
     ) -> tuple[BatchJob, Optional[BaseException]]:
         """Run final session teardown while preserving the primary error."""
+        if (
+            self._detach_on_cancel
+            and not self._stop_requested.is_set()
+            and isinstance(error, asyncio.CancelledError)
+            and worker_id is not None
+            and self._load_runtime_ref(job) is not None
+        ):
+            job = await self._release_runtime_ref_ownership(
+                job,
+                progress_manager=progress_manager,
+                worker_id=worker_id,
+            )
+            logger.info(
+                "Detaching runtime on shutdown; leaving workload for reconnect",
+                job_id=job_id,
+                runtime_type=self._get_runtime_key(job),
+                handle=repr(handle),
+            )  # type: ignore[call-arg]
+            return job, error
         await error_injection.raise_for_breakpoint(
             self._context, job, BREAKPOINT_BEFORE_FINALIZE_SHUTDOWN
         )
@@ -1043,6 +1132,70 @@ class RuntimeBase:
         # meaningful left to tear down; retry by provisioning a fresh resource.
         return not self._is_not_found_error(exc)
 
+    def _emit_runtime_ready_metric(self, job: BatchJob) -> None:
+        runtime_ref = self._load_runtime_ref(job)
+        self._emit_runtime_phase_metric(
+            job,
+            phase="runtime_ready",
+            start_at=runtime_ref.connected_at if runtime_ref is not None else None,
+            end_at=datetime.now(timezone.utc),
+        )
+
+    def _emit_runtime_phase_metric(
+        self,
+        job: BatchJob,
+        *,
+        phase: str,
+        start_at: Optional[datetime],
+        end_at: Optional[datetime],
+    ) -> None:
+        try:
+            phase_ms = metric_duration_ms(start_at, end_at)
+            if phase_ms is None or phase_ms < 0:
+                return
+            Emitter.timer(
+                f"{metrics_names.METRIC_METADATA_BATCH_API_JOB_EXECUTION_PHASE_TIME}.ms",
+                phase_ms,
+                *tags_from_job(job),
+                *tags_for_job_latency_log(job),
+                *tags_for_execution_phase(phase),
+                T("log_map", "phase_duration_ms"),
+                T("log_key", phase),
+            )
+        except Exception:
+            logger.warning(
+                "Failed to emit runtime phase metric",
+                job_id=job.job_id,
+                phase=phase,
+                exc_info=True,
+            )  # type: ignore[call-arg]
+
+    def _emit_runtime_provision_metric(
+        self,
+        job: BatchJob,
+        *,
+        previous_runtime_ref: Optional[JobRuntimeRef],
+        provision_started_at: Optional[datetime],
+    ) -> None:
+        runtime_ref = self._load_runtime_ref(job)
+        if (
+            runtime_ref is None
+            or runtime_ref.connected_at is None
+            or (
+                previous_runtime_ref is not None
+                and previous_runtime_ref.connected_at is not None
+                and not previous_runtime_ref.delete_started()
+                and not previous_runtime_ref.deleted()
+            )
+        ):
+            return
+        self._emit_runtime_phase_metric(
+            job,
+            phase="runtime_provision",
+            start_at=provision_started_at,
+            end_at=runtime_ref.connected_at,
+        )
+
     def _get_session_retry_delay_s(self, attempt: int) -> float:
         # set a hard-coded cap for avoiding OverflowError
         safe_attempt = min(attempt, 10)
@@ -1264,11 +1417,19 @@ class RuntimeBase:
                     # persists the active runtime ref; on reconnect it refreshes
                     # the worker-local execution binding so the recovered/live
                     # session continues updating the correct owner_ref slot.
+                    previous_runtime_ref = self._load_runtime_ref(job)
+                    provision_started_at = job.status.in_progress_at
                     job, session_worker_id = await self._persist_runtime_ref(
                         job,
                         progress_manager=progress_manager,
                         worker_id_generator=worker_id_generator,
                     )
+                    if phase == "provision":
+                        self._emit_runtime_provision_metric(
+                            job,
+                            previous_runtime_ref=previous_runtime_ref,
+                            provision_started_at=provision_started_at,
+                        )
                     wait_mode = (
                         RUNTIME_WAIT_MODE_PROVISION
                         if phase == "provision"
@@ -1276,6 +1437,8 @@ class RuntimeBase:
                     )
                     phase = "wait_ready"
                     await self._invoke_wait_ready(handle, wait_mode)
+                    if wait_mode == RUNTIME_WAIT_MODE_PROVISION:
+                        self._emit_runtime_ready_metric(job)
                     # Only yield a connected endpoint after both startup phases
                     # succeed within the same attempt.
                     break

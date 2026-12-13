@@ -18,6 +18,7 @@ package cache
 
 import (
 	"fmt"
+	"math"
 	"reflect"
 	"sort"
 	"sync/atomic"
@@ -205,7 +206,7 @@ func (c *Store) GetMetricRecordByPodModel(podName, podNamespace, modelName, metr
 		return MetricRecord{}, fmt.Errorf("key does not exist in the cache: %s", key)
 	}
 
-	return c.getPodMetricImpl(podName, &metaPod.ModelMetrics, c.getPodModelMetricName(modelName, metricName))
+	return c.getPodMetricImpl(podName, metaPod.modelMetricStore(modelName), c.getPodModelMetricName(modelName, metricName))
 }
 
 // AdmitPodRunningRequest is the hard-cap counterpart of GetPodRunningRequests: instead of
@@ -319,7 +320,10 @@ func (c *Store) runningRequestsWithLocalFallback(pods []*v1.Pod, live map[string
 // With the remote running reader on, the other gateways' counts come from it instead.
 func (c *Store) GetPodsRunningRequestsApprox(pods []*v1.Pod) map[string]int64 {
 	reader := c.remoteRunningReader.Load()
-	snap := c.gatewayRemoteRunning.Load()
+	var snap *remoteRunningSnapshot
+	if reader == nil {
+		snap = c.gatewayRemoteRunning.Load()
+	}
 	now := c.snapshotNow()
 	result := make(map[string]int64, len(pods))
 	for _, pod := range pods {
@@ -334,13 +338,20 @@ func (c *Store) GetPodsRunningRequestsApprox(pods []*v1.Pod) map[string]int64 {
 		count := int64(atomic.LoadInt32(&metaPod.runningRequests))
 		if reader != nil {
 			remote, _ := reader.freshCount(podKey, now)
-			count += remote
+			count = addSaturatedInt64(count, remote)
 		} else if snap != nil {
-			count += snap.freshCount(podKey, now)
+			count = addSaturatedInt64(count, snap.freshCount(podKey, now))
 		}
 		result[podKey] = count
 	}
 	return result
+}
+
+func addSaturatedInt64(base, add int64) int64 {
+	if add > 0 && base > math.MaxInt64-add {
+		return math.MaxInt64
+	}
+	return base + add
 }
 
 // GetPodsReadySince implements PodReadySinceProvider. It is a local read with no Redis: ramp
@@ -383,7 +394,7 @@ var _ PodReadySinceProvider = (*Store)(nil)
 //
 //	int64: Trace term identifier
 func (c *Store) AddRequestCount(ctx *types.RoutingContext, requestID string, modelName string) (traceTerm int64) {
-	for _, tracker := range c.requestTrackers {
+	for _, tracker := range c.loadRequestTrackers() {
 		// ignore traceTerm
 		tracker.AddRequestCount(ctx, requestID, modelName)
 	}
@@ -438,7 +449,7 @@ func (c *Store) AddRequestCount(ctx *types.RoutingContext, requestID string, mod
 func (c *Store) DoneRequestCount(ctx *types.RoutingContext, requestID string, modelName string, traceTerm int64) {
 	// Defensive check: ctx can be nil when request is cancelled before routing completes
 	// In this case, we still need to clean up model-level state but skip pod-level tracking
-	for _, tracker := range c.requestTrackers {
+	for _, tracker := range c.loadRequestTrackers() {
 		// ignore traceTerm
 		tracker.DoneRequestCount(ctx, requestID, modelName, traceTerm)
 	}
@@ -467,7 +478,7 @@ func (c *Store) DoneRequestCount(ctx *types.RoutingContext, requestID string, mo
 //	outputTokens: Output tokens count
 //	traceTerm: Trace term identifier
 func (c *Store) DoneRequestTrace(ctx *types.RoutingContext, requestID string, modelName string, inputTokens, outputTokens, traceTerm int64) {
-	for _, tracker := range c.requestTrackers {
+	for _, tracker := range c.loadRequestTrackers() {
 		// ignore traceTerm
 		tracker.DoneRequestTrace(ctx, requestID, modelName, inputTokens, outputTokens, traceTerm)
 	}
@@ -493,8 +504,12 @@ func (c *Store) DoneRequestTrace(ctx *types.RoutingContext, requestID string, mo
 		klog.V(5).Infof("inputTokens: %v, outputTokens: %v, trace key: %s", inputTokens, outputTokens, traceKey)
 	}
 
-	// Only update OutputPredictor if model metadata and predictor exist
-	if meta != nil && meta.OutputPredictor != nil {
+	// Only update OutputPredictor on single-candidate successful completions with
+	// positive input and output token counts; streaming requests without
+	// include_usage, overflowed responses, non-generation calls, mid-stream errors,
+	// and multi-candidate requests (n > 1 or best_of > 1, whose completion_tokens
+	// sum across all choices) would otherwise skew the output-length distribution.
+	if meta != nil && meta.OutputPredictor != nil && (ctx == nil || (!ctx.RespError && ctx.N <= 1 && ctx.BestOf <= 1)) && inputTokens > 0 && outputTokens > 0 {
 		meta.OutputPredictor.AddTrace(int(inputTokens), int(outputTokens), 1)
 	}
 }
@@ -563,8 +578,24 @@ func (c *Store) GetRouter(ctx *types.RoutingContext) (types.Router, error) {
 	}
 }
 
+func (c *Store) loadRequestTrackers() []RequestTracker {
+	if p := c.requestTrackers.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
 func (c *Store) RegisterRequestTracker(tracker RequestTracker) {
-	c.requestTrackers = append(c.requestTrackers, tracker)
+	if tracker == nil {
+		return
+	}
+	c.requestTrackersMu.Lock()
+	defer c.requestTrackersMu.Unlock()
+	cur := c.loadRequestTrackers()
+	next := make([]RequestTracker, len(cur)+1)
+	copy(next, cur)
+	next[len(cur)] = tracker
+	c.requestTrackers.Store(&next)
 }
 
 // RegisterPodLifecycleListener implements PodLifecycleRegistry.

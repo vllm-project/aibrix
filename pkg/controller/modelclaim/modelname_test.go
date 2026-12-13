@@ -274,7 +274,7 @@ func TestDeletingAClaimLeavesAnEngineThatRunsForAnotherClaim(t *testing.T) {
 		{Pod: "warm-1", Port: 9001, Phase: modelv1alpha1.ModelClaimActive},
 	}
 	gone := modelNameClaim("team-b", at0759)
-	deleted := metav1.NewTime(time.Now().Add(-deletionDrainGrace))
+	deleted := metav1.NewTime(time.Now().Add(-DefaultDeletionDrainGrace))
 	gone.DeletionTimestamp = &deleted
 	gone.Status.Instances = []modelv1alpha1.ModelClaimInstance{
 		{Pod: "warm-1", Port: 9001, Phase: modelv1alpha1.ModelClaimActive},
@@ -305,7 +305,7 @@ func TestDeletingAClaimLeavesAnEngineThatRunsForAnotherClaim(t *testing.T) {
 // is not started there.
 func TestDeletingTheClaimAnEngineRunsForStopsIt(t *testing.T) {
 	gone := modelNameClaim("team-a", at0758)
-	deleted := metav1.NewTime(time.Now().Add(-deletionDrainGrace))
+	deleted := metav1.NewTime(time.Now().Add(-DefaultDeletionDrainGrace))
 	gone.DeletionTimestamp = &deleted
 	gone.Status.Instances = []modelv1alpha1.ModelClaimInstance{
 		{Pod: "warm-1", Port: 9001, Phase: modelv1alpha1.ModelClaimActive},
@@ -347,7 +347,7 @@ func TestDeletingTheClaimAnEngineRunsForStopsIt(t *testing.T) {
 // is placed.
 func TestAClaimTakesOverAModelNameOnceTheOtherClaimAndItsEngineAreGone(t *testing.T) {
 	gone := modelNameClaim("team-a", at0758)
-	deleted := metav1.NewTime(time.Now().Add(-deletionDrainGrace))
+	deleted := metav1.NewTime(time.Now().Add(-DefaultDeletionDrainGrace))
 	gone.DeletionTimestamp = &deleted
 	gone.Status.Instances = []modelv1alpha1.ModelClaimInstance{
 		{Pod: "warm-1", Port: 9001, Phase: modelv1alpha1.ModelClaimActive},

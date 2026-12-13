@@ -34,7 +34,9 @@ type DecodePolicyName string
 const (
 	// DecodePolicyLoadBalancing routes to the pod with the best balance of
 	// running-request count, generation throughput, and free GPU headroom.
-	DecodePolicyLoadBalancing DecodePolicyName = "load_balancing"
+	// The load-balance routing strategy has its own formula, unrelated to this
+	// one. The former name, load_balancing, is still accepted.
+	DecodePolicyLoadBalancing DecodePolicyName = "load_balance"
 
 	// DecodePolicyLeastRequest routes to the pod with the fewest active decode
 	// requests (including pending requests not yet reflected in metrics).
@@ -59,6 +61,20 @@ const (
 	ScorePolicyTokenLoad     = string(DecodePolicyTokenLoad)
 )
 
+// legacyDecodePolicyLoadBalancing is the former name of DecodePolicyLoadBalancing.
+// Deployed configuration uses it.
+const legacyDecodePolicyLoadBalancing = "load_balancing"
+
+// canonicalDecodePolicyName lower-cases and trims name and maps a former
+// built-in policy name to the current one.
+func canonicalDecodePolicyName(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == legacyDecodePolicyLoadBalancing {
+		return string(DecodePolicyLoadBalancing)
+	}
+	return name
+}
+
 // Default values for ConductorDecodePolicy.
 const (
 	DefaultGPUCachePressureThreshold = 0.9
@@ -66,7 +82,7 @@ const (
 	DefaultDecodeTBTFallbackMs       = 20.0
 )
 
-// Weights for the load_balancing score numerator:
+// Weights for the load_balance score numerator:
 //
 //	score = (wRun*normRunningReqs + wThru*normInverseThroughput) / normFreeGPU
 //
@@ -86,13 +102,18 @@ var (
 // one decode scoring pass. Maxima are enforced to be positive by the PD router
 // (typically floored at 1.0) so that normalisation denominators are never zero.
 type DecodePodInput struct {
-	RunningReqs     float64 // active decode requests on this pod (incl. pending)
-	Throughput      float64 // AvgGenerationThroughputToksPerS for the model
-	FreeGPUPercent  float64 // 100 - KVCacheUsagePerc*100, floored at 0.1
-	MaxRequestCount float64 // max RunningReqs across the candidate decode pods
-	MaxThroughput   float64 // max Throughput across the candidate decode pods
-	MaxFreeGPUUsage float64 // max FreeGPUPercent across the candidate decode pods
-	DecodeTokens    float64 // decode ledger of this pod (token_load): charged prompt tokens plus estimated generated output
+	RunningReqs        float64 // active decode requests on this pod (incl. pending)
+	Throughput         float64 // AvgGenerationThroughputToksPerS for the model
+	ThroughputFallback bool    // true when Throughput came from a fleet default (not measured on pod)
+	FreeGPUPercent     float64 // 100 - KVCacheUsagePerc*100, floored at 0.1
+	MaxRequestCount    float64 // max RunningReqs across the candidate decode pods
+	MaxThroughput      float64 // max Throughput across the candidate decode pods
+	MaxFreeGPUUsage    float64 // max FreeGPUPercent across the candidate decode pods
+	DecodeTokens       float64 // pod decode ledger (token_load): prompt tokens + generated output
+	// ColdStartScore is set (> 0) for a pod without metrics yet, only on the
+	// inputs of a BatchDecodeScorePolicy: a scorer list uses it as every
+	// scorer's raw score of that pod.
+	ColdStartScore float64
 }
 
 // RolesetDecodePick is the winning decode pod for one roleset after comparing
@@ -108,8 +129,8 @@ type RolesetDecodePick struct {
 //     (e.g. the input list was empty or every score was NaN after fallback).
 //   - Err non-nil: the pass failed in a way the router should surface to the caller.
 //   - FallbackUsed true: at least one pod's primary-policy score was invalid (NaN)
-//     and was replaced by load_balancing for that pod.
-//   - MaxScore is the largest raw score produced in the pass, used by finalPDScore
+//     and was replaced by load_balance for that pod.
+//   - MaxScore is the largest raw score produced in the pass, used by selectFinalPDPair
 //     to normalise decode scores before combining them with prefill scores.
 type DecodeScoreRun struct {
 	PerRoleset   map[string]RolesetDecodePick
@@ -147,7 +168,7 @@ type LoadBalancingDecodePolicy struct{}
 func (LoadBalancingDecodePolicy) Name() DecodePolicyName { return DecodePolicyLoadBalancing }
 
 func (LoadBalancingDecodePolicy) Describe() string {
-	return fmt.Sprintf("load_balancing: (wRun*normRun + wThru*normThru) / normFreeGPU; wRun=%g wThru=%g (AIBRIX_DECODE_LB_WEIGHT_*)",
+	return fmt.Sprintf("load_balance: (wRun*normRun + wThru*normThru) / normFreeGPU; wRun=%g wThru=%g (AIBRIX_DECODE_LB_WEIGHT_*)",
 		decodeLBWeightRunningReq, decodeLBWeightThroughput)
 }
 
@@ -196,12 +217,16 @@ func (LeastRequestDecodePolicy) ScoreDecodePod(routingCtx *types.RoutingContext,
 	return in.RunningReqs
 }
 
-// ConductorDecodePolicy scores decode pods by estimated TBT
-// after adding the request, with a GPU-cache pressure penalty.
+// ConductorDecodePolicy scores decode pods by an estimated per-request TBT
+// ranking proxy after adding the request, with a GPU-cache pressure penalty.
 //
-//	estimated_TBT = current_TBT * (1 + 1 / max(running_reqs, 1))
+//	token_gap_ms = 1000 / Throughput (or DefaultDecodeTBTFallbackMs when unmeasured)
+//	estimated_TBT = (max(running_reqs, 1) + 1) * token_gap_ms
 //	if gpu_cache_usage > threshold: estimated_TBT *= penalty
 //
+// Note: this proxy holds aggregate Throughput constant when adding one request
+// (overestimating marginal TBT on large batches only in proportion, preserving rank
+// order); scrape-window mismatch amplification is tracked separately.
 // Lower score is better.
 type ConductorDecodePolicy struct{}
 
@@ -213,14 +238,15 @@ func (ConductorDecodePolicy) Describe() string {
 }
 
 func (ConductorDecodePolicy) ScoreDecodePod(routingCtx *types.RoutingContext, pod *v1.Pod, in DecodePodInput) float64 {
-	currentTBTMs := DefaultDecodeTBTFallbackMs
-	if in.Throughput > 0 {
-		currentTBTMs = 1000.0 / in.Throughput
-	}
-
-	// TBT after adding one request to a decode pod.
+	// Throughput is the aggregate generation throughput across all running requests on the pod.
+	// Per-request TBT scales with batch size: (runningReqs + 1) * (1000 / Throughput).
 	runningReqs := math.Max(in.RunningReqs, 1.0)
-	estimatedTBT := currentTBTMs * (1.0 + 1.0/runningReqs)
+	tokenGapMs := DefaultDecodeTBTFallbackMs
+	if in.Throughput > 0 {
+		tokenGapMs = 1000.0 / in.Throughput
+	}
+	throughputMeasured := in.Throughput > 0 && !in.ThroughputFallback
+	estimatedTBT := (runningReqs + 1.0) * tokenGapMs
 
 	// GPU-cache pressure penalty.
 	gpuCacheUsage := 1.0 - in.FreeGPUPercent/100.0
@@ -231,9 +257,9 @@ func (ConductorDecodePolicy) ScoreDecodePod(routingCtx *types.RoutingContext, po
 	if klog.V(4).Enabled() {
 		klog.V(4).InfoS("decode_score", "request_id", routingCtx.RequestID, "pod_name", pod.Name,
 			"policy", DecodePolicyConductor, "decode_score", estimatedTBT,
-			"current_tbt_ms", currentTBTMs, "running_reqs", in.RunningReqs,
-			"gpu_cache_usage", gpuCacheUsage, "throughput", in.Throughput,
-			"free_gpu_percent", in.FreeGPUPercent)
+			"token_gap_ms", tokenGapMs, "throughput_measured", throughputMeasured,
+			"running_reqs", in.RunningReqs, "gpu_cache_usage", gpuCacheUsage,
+			"throughput", in.Throughput, "free_gpu_percent", in.FreeGPUPercent)
 	}
 
 	return estimatedTBT
@@ -280,10 +306,11 @@ var decodePolicyFactories = map[string]func() DecodeScorePolicy{
 }
 
 // RegisterDecodePolicy registers a custom decode scoring policy factory under
-// name (case-insensitive, trimmed). Calling this with a name that already
-// exists replaces the previous factory. Nil factories are rejected with a
-// warning. Must be called before ResolveDecodePolicy is invoked for the same
-// name; safe for concurrent use.
+// name (case-insensitive, trimmed, aliases resolved as in
+// canonicalDecodePolicyName). Calling this with a name that already exists
+// replaces the previous factory. Nil factories are rejected with a warning.
+// Must be called before ResolveDecodePolicy is invoked for the same name; safe
+// for concurrent use.
 func RegisterDecodePolicy(name string, factory func() DecodeScorePolicy) {
 	if factory == nil {
 		klog.Warningf("RegisterDecodePolicy ignored: nil factory for name %q", name)
@@ -291,38 +318,47 @@ func RegisterDecodePolicy(name string, factory func() DecodeScorePolicy) {
 	}
 	decodePolicyRegistryMu.Lock()
 	defer decodePolicyRegistryMu.Unlock()
-	decodePolicyRegistryCustom[strings.ToLower(strings.TrimSpace(name))] = factory
+	decodePolicyRegistryCustom[canonicalDecodePolicyName(name)] = factory
 }
 
 // ResolveDecodePolicy resolves raw (e.g. from AIBRIX_DECODE_SCORE_POLICY) to a
-// DecodeScorePolicy. It checks the custom registry first, then the built-in
-// factory map, both after lower-casing and trimming raw. An empty raw string
-// resolves to load_balancing. Returns unknown=true when raw is not recognised,
-// in which case policy is load_balancing and canonical is DecodePolicyLoadBalancing.
+// DecodeScorePolicy. The default is load_balance on its own, and an empty raw
+// string resolves to it. raw may otherwise name one policy or, to opt in to
+// blending, a scorer list (see scorer_list.go). Names are lower-cased, trimmed
+// and de-aliased, then looked up in the custom registry first and the built-in
+// factory map second. Returns unknown=true when raw is not recognised, in which
+// case policy is load_balance and canonical is DecodePolicyLoadBalancing.
 func ResolveDecodePolicy(raw string) (policy DecodeScorePolicy, canonical DecodePolicyName, unknown bool) {
-	key := strings.ToLower(strings.TrimSpace(raw))
+	key := canonicalDecodePolicyName(raw)
 	if key == "" {
 		key = string(DecodePolicyLoadBalancing)
 	}
+	if p, ok := lookupDecodePolicy(key); ok {
+		return p, p.Name(), false
+	}
+	if strings.ContainsAny(key, ",:") {
+		p, err := resolveDecodeScorerList(key)
+		if err == nil {
+			return p, p.Name(), false
+		}
+		klog.Warningf("invalid decode scorer list %q: %v", raw, err)
+	}
+	return LoadBalancingDecodePolicy{}, DecodePolicyLoadBalancing, true
+}
+
+// lookupDecodePolicy builds the policy registered under the canonical name key.
+func lookupDecodePolicy(key string) (DecodeScorePolicy, bool) {
 	decodePolicyRegistryMu.RLock()
 	f, ok := decodePolicyRegistryCustom[key]
 	decodePolicyRegistryMu.RUnlock()
-	if ok {
-		if f == nil {
-			return LoadBalancingDecodePolicy{}, DecodePolicyLoadBalancing, true
-		}
-		p := f()
-		if p == nil {
-			return LoadBalancingDecodePolicy{}, DecodePolicyLoadBalancing, true
-		}
-		return p, p.Name(), false
-	}
-	f, ok = decodePolicyFactories[key]
 	if !ok {
-		return LoadBalancingDecodePolicy{}, DecodePolicyLoadBalancing, true
+		f, ok = decodePolicyFactories[key]
+	}
+	if !ok || f == nil {
+		return nil, false
 	}
 	p := f()
-	return p, p.Name(), false
+	return p, p != nil
 }
 
 // ValidDecodePolicyNames returns the sorted list of all recognised decode
@@ -343,7 +379,7 @@ func ValidDecodePolicyNames() []string {
 
 // InvalidDecodeScore reports whether score s cannot be used for routing.
 // Only NaN is treated as invalid; +Inf is allowed so that a pod with zero free
-// GPU headroom (causing division by zero in load_balancing) is routed last
+// GPU headroom (causing division by zero in load_balance) is routed last
 // rather than skipped, preserving historical behaviour.
 func InvalidDecodeScore(s float64) bool {
 	return math.IsNaN(s)

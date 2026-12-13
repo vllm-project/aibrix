@@ -52,6 +52,7 @@ import (
 
 	"github.com/vllm-project/aibrix/pkg/constants"
 	"github.com/vllm-project/aibrix/pkg/kvevent"
+	"github.com/vllm-project/aibrix/pkg/utils"
 	syncindexer "github.com/vllm-project/aibrix/pkg/utils/syncprefixcacheindexer"
 )
 
@@ -98,6 +99,7 @@ func (a *storeProviderAdapter) GetPod(ctx context.Context, podKey string) (*kvev
 		ModelName: modelName,
 		Labels:    metaPod.Pod.Labels, // Shallow copy - labels are read-only
 		Models:    metaPod.Models.Array(),
+		Ready:     utils.IsPodReady(metaPod.Pod),
 	}, true
 }
 
@@ -124,6 +126,7 @@ func (a *storeProviderAdapter) RangePods(ctx context.Context, f func(key string,
 			ModelName: modelName,
 			Labels:    metaPod.Pod.Labels,
 			Models:    metaPod.Models.Array(),
+			Ready:     utils.IsPodReady(metaPod.Pod),
 		}
 
 		return f(key, podInfo)
@@ -182,6 +185,7 @@ func (a *syncIndexerAdapter) ProcessBlockStored(ctx context.Context, event kveve
 		Tokens:          event.Tokens,
 		Medium:          event.Medium,
 		LoraName:        event.LoraName,
+		CacheSalt:       event.CacheSalt,
 		GroupIdx:        event.GroupIdx,
 	}
 
@@ -206,4 +210,9 @@ func (a *syncIndexerAdapter) ProcessBlockRemoved(ctx context.Context, event kvev
 // RemovePrefix implements kvevent.SyncIndexer interface
 func (a *syncIndexerAdapter) RemovePrefix(ctx context.Context, modelName string, loraID int64, podKey string) error {
 	return a.indexer.RemovePrefix(modelName, loraID, podKey)
+}
+
+// RemoveSource implements kvevent.SyncIndexer interface
+func (a *syncIndexerAdapter) RemoveSource(ctx context.Context, modelName string, loraID int64, source string) error {
+	return a.indexer.RemoveSource(modelName, loraID, source)
 }

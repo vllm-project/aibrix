@@ -161,10 +161,10 @@ if extended, ok := tok.(interface {
     
     chatInput := tokenizer.TokenizeInput{
         Type: tokenizer.ChatInput,
-        Messages: []tokenizer.ChatMessage{
-            {Role: "system", Content: json.RawMessage(`"You are a helpful assistant."`)},
-            {Role: "user", Content: json.RawMessage(`"What is the weather today?"`)},
-        },
+        Messages: json.RawMessage(`[
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "What is the weather today?"}
+        ]`),
         AddGenerationPrompt: true,
     }
     
@@ -222,19 +222,14 @@ The package currently supports the following remote tokenizer engines:
 
 1. **vLLM** (`vllm`)
    - Full support for tokenization and detokenization
-   - Chat template support
+   - Chat template support: chat messages are rendered with `tools`, `chat_template`, `chat_template_kwargs`, `reasoning_effort`, `documents` and `continue_final_message`; vLLM renders `reasoning_effort` and `documents` from v0.35.0 and earlier versions ignore them
    - Special tokens handling
    - Multimodal support (via `mm_processor_kwargs`)
 
 2. **SGLang** (`sglang`)
-   - Limited support (no tokenize/detokenize endpoints)
-   - As of 2025-07-18, SGLang Runtime's HTTP service does not expose `/tokenize` or `/detokenize` endpoints
-   - Official documentation only lists endpoints like `/generate`, `/encode`, `/v1/chat/completions`, `/v1/embeddings`, etc.
-   - Community has requested tokenizer endpoints (Issues #5653 and #7068) for RL/Agent frameworks, but these remain in discussion/planning phase
-   - **Workarounds if you need tokenization with SGLang**:
-     - **Client-side tokenization**: Use HuggingFace Tokenizer or similar tools to convert text to `input_ids` before calling SGLang endpoints
-     - **Skip server tokenization**: Start SGLang with `--skip-tokenizer-init` flag and pass `input_ids` arrays directly in requests
-   - The adapter is included as a placeholder for future implementation when/if SGLang adds tokenizer endpoints
+   - Tokenization through `/tokenize` (also served as `/v1/tokenize`), for text prompts and chat messages
+   - Chat messages are rendered as for `/v1/chat/completions`, with `tools`, `tool_choice`, `reasoning_effort`, `continue_final_message` and `chat_template_kwargs`; `add_generation_prompt` is not sent
+   - No detokenization
 
 ## Extending the Package
 
@@ -313,10 +308,11 @@ interface {
 type TokenizeInput struct {
     Type                TokenizeInputType     // "completion" or "chat"
     Text                string                // For completion input
-    Messages            []ChatMessage         // For chat input
+    Messages            json.RawMessage       // For chat input
     AddSpecialTokens    bool                 // Add special tokens
     ReturnTokenStrings  bool                 // Return token strings
     AddGenerationPrompt bool                 // For chat only
+    Tools               json.RawMessage       // For chat input (optional)
 }
 ```
 

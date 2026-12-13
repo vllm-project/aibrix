@@ -25,6 +25,7 @@ import (
 	"os"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 
 	rayclusterv1 "github.com/ray-project/kuberay/ray-operator/apis/ray/v1"
@@ -52,6 +53,7 @@ import (
 	cfg "github.com/vllm-project/aibrix/pkg/config"
 	"github.com/vllm-project/aibrix/pkg/controller"
 	"github.com/vllm-project/aibrix/pkg/controller/modeladapter"
+	"github.com/vllm-project/aibrix/pkg/controller/modelclaim"
 	apiwebhook "github.com/vllm-project/aibrix/pkg/webhook"
 	//+kubebuilder:scaffold:imports
 )
@@ -80,9 +82,13 @@ func init() {
 
 func RegisterSchemas(scheme *runtime.Scheme) error {
 	podAutoscalerEnabled := features.IsControllerEnabled(features.PodAutoscalerController)
+	// The model route controller watches ModelAdapter and RayClusterFleet, so it needs both the
+	// model and orchestration groups.
+	modelRouteEnabled := features.IsControllerEnabled(features.ModelRouteController)
 	modelAPIEnabled := features.IsControllerEnabled(features.ModelAdapterController) ||
 		features.IsControllerEnabled(features.ModelClaimController) ||
-		features.IsControllerEnabled(features.ModelWarmupController)
+		features.IsControllerEnabled(features.ModelWarmupController) ||
+		modelRouteEnabled
 	distributedInferenceEnabled := features.IsControllerEnabled(features.DistributedInferenceController)
 	kvCacheEnabled := features.IsControllerEnabled(features.KVCacheController)
 	stormServiceEnabled := features.IsControllerEnabled(features.StormServiceController)
@@ -101,7 +107,8 @@ func RegisterSchemas(scheme *runtime.Scheme) error {
 		utilruntime.Must(rayclusterv1.AddToScheme(scheme))
 	}
 
-	if distributedInferenceEnabled || kvCacheEnabled || stormServiceEnabled {
+	if distributedInferenceEnabled || kvCacheEnabled || stormServiceEnabled || modelRouteEnabled || podAutoscalerEnabled {
+		// pod-autoscaler-controller reads and patches StormService objects via WorkloadScale.
 		utilruntime.Must(orchestrationv1alpha1.AddToScheme(scheme))
 	}
 
@@ -124,6 +131,9 @@ func main() {
 	var leaderElectionId string
 	var controllers string
 	var modeladapterSchedulerPolicy string
+	var modelClaimRequeueDuration time.Duration
+	var modelClaimDeletionDrainGrace time.Duration
+	var modelClaimDeletionStopTimeout time.Duration
 	var enableRuntimeSidecar bool
 	var disableWebhook bool
 	var debugMode bool
@@ -152,6 +162,12 @@ func main() {
 		"leader-election-id determines the name of the resource that leader election will use for holding the leader lock, Default is aibrix-controller-manager.")
 	flag.StringVar(&controllers, "controllers", "*", "Comma-separated list of controllers to enable or disable, default value is * which indicates all controllers should be started.")
 	flag.StringVar(&modeladapterSchedulerPolicy, "model-adapter-scheduler-policy", modeladapter.DefaultModelAdapterSchedulerPolicy, "model-adapter-scheduler-policy is the name of the scheduler policy to use for model adapter controller.")
+	flag.DurationVar(&modelClaimRequeueDuration, "model-claim-requeue-duration", modelclaim.DefaultRequeueDuration,
+		"model-claim-requeue-duration is how long the ModelClaim controller waits before it looks at a claim again when nothing changes.")
+	flag.DurationVar(&modelClaimDeletionDrainGrace, "model-claim-deletion-drain-grace", modelclaim.DefaultDeletionDrainGrace,
+		"model-claim-deletion-drain-grace is how long the engine of a deleted ModelClaim that served keeps running after its route is taken back.")
+	flag.DurationVar(&modelClaimDeletionStopTimeout, "model-claim-deletion-stop-timeout", modelclaim.DefaultDeletionStopTimeout,
+		"model-claim-deletion-stop-timeout bounds each engine stop when a ModelClaim is deleted.")
 	flag.BoolVar(&enableRuntimeSidecar, "enable-runtime-sidecar", false,
 		"If set, Runtime management API will be enabled for the metrics, model adapter and model downloading interactions, control plane will not talk to engine directly anymore")
 	flag.BoolVar(&disableWebhook, "disable-webhook", false,
@@ -171,6 +187,19 @@ func main() {
 	if err := features.ValidateControllers(controllers); err != nil {
 		setupLog.Error(err, "unable to validate the controllers, please type the right controller names through --controllers")
 		os.Exit(1)
+	}
+	for _, duration := range []struct {
+		flag  string
+		value time.Duration
+	}{
+		{"model-claim-requeue-duration", modelClaimRequeueDuration},
+		{"model-claim-deletion-drain-grace", modelClaimDeletionDrainGrace},
+		{"model-claim-deletion-stop-timeout", modelClaimDeletionStopTimeout},
+	} {
+		if duration.value <= 0 {
+			setupLog.Error(fmt.Errorf("--%s must be positive, got %s", duration.flag, duration.value), "invalid flag")
+			os.Exit(1)
+		}
 	}
 
 	features.InitControllers(controllers)
@@ -218,6 +247,9 @@ func main() {
 	}
 
 	runtimeConfig := cfg.NewRuntimeConfig(enableRuntimeSidecar, debugMode, modeladapterSchedulerPolicy)
+	runtimeConfig.ModelClaimRequeueDuration = modelClaimRequeueDuration
+	runtimeConfig.ModelClaimDeletionDrainGrace = modelClaimDeletionDrainGrace
+	runtimeConfig.ModelClaimDeletionStopTimeout = modelClaimDeletionStopTimeout
 
 	var webhookServer webhook.Server
 	if !disableWebhook {
@@ -320,6 +352,45 @@ func main() {
 	}
 }
 
+// webhookRegistration pairs an admission webhook with the API type it serves.
+type webhookRegistration struct {
+	name  string
+	obj   runtime.Object
+	setup func(ctrl.Manager) error
+}
+
+var webhookRegistrations = []webhookRegistration{
+	{name: "ModelAdapter", obj: &modelv1alpha1.ModelAdapter{}, setup: apiwebhook.SetupModelAdapterWebhook},
+	{name: "ModelClaim", obj: &modelv1alpha1.ModelClaim{}, setup: apiwebhook.SetupModelClaimWebhook},
+	{name: "ModelWarmup", obj: &modelv1alpha1.ModelWarmup{}, setup: apiwebhook.SetupModelWarmupWebhook},
+	{name: "KVCache", obj: &orchestrationv1alpha1.KVCache{}, setup: apiwebhook.SetupKVCacheWebhookWithManager},
+	{name: "StormService", obj: &orchestrationv1alpha1.StormService{}, setup: apiwebhook.SetupStormServiceWebhookWithManager},
+	{name: "Deployment", obj: &appsv1.Deployment{}, setup: apiwebhook.SetupDeploymentWebhookWithManager},
+	{name: "PodAutoscaler", obj: &autoscalingv1alpha1.PodAutoscaler{}, setup: apiwebhook.SetupPodAutoscalerWebhookWithManager},
+	{name: "RayClusterFleet", obj: &orchestrationv1alpha1.RayClusterFleet{}, setup: apiwebhook.SetupRayClusterFleetWebhookWithManager},
+}
+
+// setupWebhooks registers the admission webhooks whose API types are in the manager's scheme.
+// RegisterSchemas adds an API group only when one of its controllers is enabled, so a webhook
+// for any other group is skipped rather than failing manager startup.
+func setupWebhooks(mgr ctrl.Manager, registrations []webhookRegistration) error {
+	for _, w := range registrations {
+		_, _, err := mgr.GetScheme().ObjectKinds(w.obj)
+		if runtime.IsNotRegisteredError(err) {
+			setupLog.Info("skipping webhook: none of the controllers for its API group is enabled", "webhook", w.name)
+			continue
+		}
+		if err == nil {
+			err = w.setup(mgr)
+		}
+		if err != nil {
+			setupLog.Error(err, "unable to setup webhook", "webhook", w.name)
+			return err
+		}
+	}
+	return nil
+}
+
 // TODO: if the argument list will grow, we should create a ControllerSetupOptions struct instead.
 func setupControllers(mgr ctrl.Manager, runtimeConfig cfg.RuntimeConfig, certsReady chan struct{}, disableWebhook bool) {
 	// The controllers won't work until the webhooks are operating,
@@ -330,36 +401,7 @@ func setupControllers(mgr ctrl.Manager, runtimeConfig cfg.RuntimeConfig, certsRe
 		setupLog.Info("waiting for the cert generation to complete")
 		<-certsReady
 		setupLog.Info("certs ready")
-		if err := apiwebhook.SetupModelAdapterWebhook(mgr); err != nil {
-			setupLog.Error(err, "unable to setup webhook", "webhook", "ModelAdapter")
-			os.Exit(1)
-		}
-		if err := apiwebhook.SetupModelClaimWebhook(mgr); err != nil {
-			setupLog.Error(err, "unable to setup webhook", "webhook", "ModelClaim")
-			os.Exit(1)
-		}
-		if err := apiwebhook.SetupModelWarmupWebhook(mgr); err != nil {
-			setupLog.Error(err, "unable to setup webhook", "webhook", "ModelWarmup")
-			os.Exit(1)
-		}
-		if err := apiwebhook.SetupKVCacheWebhookWithManager(mgr); err != nil {
-			setupLog.Error(err, "unable to setup webhook", "webhook", "KVCache")
-			os.Exit(1)
-		}
-		if err := apiwebhook.SetupStormServiceWebhookWithManager(mgr); err != nil {
-			setupLog.Error(err, "unable to setup webhook", "webhook", "StormService")
-			os.Exit(1)
-		}
-		if err := apiwebhook.SetupDeploymentWebhookWithManager(mgr); err != nil {
-			setupLog.Error(err, "unable to setup webhook", "webhook", "Deployment")
-			os.Exit(1)
-		}
-		if err := apiwebhook.SetupPodAutoscalerWebhookWithManager(mgr); err != nil {
-			setupLog.Error(err, "unable to setup webhook", "webhook", "PodAutoscaler")
-			os.Exit(1)
-		}
-		if err := apiwebhook.SetupRayClusterFleetWebhookWithManager(mgr); err != nil {
-			setupLog.Error(err, "unable to setup webhook", "webhook", "RayClusterFleet")
+		if err := setupWebhooks(mgr, webhookRegistrations); err != nil {
 			os.Exit(1)
 		}
 	}

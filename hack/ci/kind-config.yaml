@@ -1,5 +1,13 @@
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
+# The controller-manager is not ready until its generated webhook certificate
+# shows up in its Secret volume, and the kubelet only refreshes that volume on
+# its periodic sync (default 1m). A shorter sync makes the certificate appear
+# within seconds of the controller writing it.
+kubeadmConfigPatches:
+  - |
+    kind: KubeletConfiguration
+    syncFrequency: 10s
 nodes:
   - role: control-plane
   - role: worker

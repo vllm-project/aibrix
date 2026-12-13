@@ -66,12 +66,13 @@ import (
 // http://onsi.github.io/ginkgo/ to learn more about Ginkgo.
 
 var (
-	cfg       *rest.Config         // Config for connecting to the test control plane (API server)
-	k8sClient client.Client        // Client for interacting with Kubernetes resources
-	testEnv   *envtest.Environment // Test environment that spins up etcd and kube-apiserver
-	ctx       context.Context      // Context to control the lifecycle of the controller manager
-	cancel    context.CancelFunc   // Function to cancel the context and stop the manager
-	stopCh    chan struct{}        // Channel to signal shutdown of custom caches (e.g., informers)
+	cfg          *rest.Config         // Config for connecting to the test control plane (API server)
+	k8sClient    client.Client        // Client for interacting with Kubernetes resources
+	cachedClient client.Client        // Manager client with the same cached reads as the controllers
+	testEnv      *envtest.Environment // Test environment that spins up etcd and kube-apiserver
+	ctx          context.Context      // Context to control the lifecycle of the controller manager
+	cancel       context.CancelFunc   // Function to cancel the context and stop the manager
+	stopCh       chan struct{}        // Channel to signal shutdown of custom caches (e.g., informers)
 )
 
 func TestAPIs(t *testing.T) {
@@ -112,7 +113,7 @@ var _ = BeforeSuite(func() {
 		// Note that you must have the required binaries setup under the bin directory to perform
 		// the tests directly. When we run make test it will be setup and used automatically.
 		BinaryAssetsDirectory: filepath.Join("..", "..", "..", "bin", "k8s",
-			fmt.Sprintf("1.30.0-%s-%s", runtime.GOOS, runtime.GOARCH)),
+			fmt.Sprintf("1.31.0-%s-%s", runtime.GOOS, runtime.GOARCH)),
 	}
 
 	var err error
@@ -152,6 +153,7 @@ var _ = BeforeSuite(func() {
 		Metrics:        metricsserver.Options{BindAddress: "0"},
 	})
 	Expect(err).NotTo(HaveOccurred(), "Failed to create controller manager")
+	cachedClient = mgr.GetClient()
 
 	// Initialize custom cache layer (e.g., informers) with a stop channel
 	By("initializing custom cache layer")
@@ -162,6 +164,8 @@ var _ = BeforeSuite(func() {
 	features.InitControllers("*")
 	Expect(controller.Initialize(mgr)).To(Succeed())
 	runtimeConfig := config.NewRuntimeConfig(false, false, "leastAdapters")
+	runtimeConfig.ModelClaimRequeueDuration = modelClaimRequeueDuration
+	runtimeConfig.ModelClaimDeletionDrainGrace = modelClaimDeletionDrainGrace
 	Expect(controller.SetupWithManager(mgr, runtimeConfig)).To(Succeed())
 
 	By("starting controller manager")

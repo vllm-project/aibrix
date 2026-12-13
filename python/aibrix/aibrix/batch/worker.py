@@ -26,6 +26,7 @@ from urllib.parse import urlparse
 import httpx
 
 import aibrix.batch.constant as constant
+import aibrix.batch.storage as _storage
 from aibrix.batch.client import GatewayEndpointSource
 from aibrix.batch.job_driver.base import BaseJobDriver
 from aibrix.batch.job_driver.running_jobs import (
@@ -48,7 +49,8 @@ from aibrix.batch.job_entity import (
 from aibrix.batch.state import JobMetaInfo
 from aibrix.context.infra import InfrastructureContext
 from aibrix.logger import init_logger
-from aibrix.metadata.core import HTTPXClientWrapper
+from aibrix.metadata.core import HTTPClient
+from aibrix.metadata.setting import settings
 
 logger = init_logger(__name__)
 
@@ -75,7 +77,7 @@ class LLMHealthChecker:
         start_time = time.time()
         # Since wait_for_ready is a one-off startup polling loop for in-pod execution,
         # enabling telemetry for this ephemeral client is unnecessary.
-        async with HTTPXClientWrapper(
+        async with HTTPClient(
             client_id="batch-worker-health", telemetry_enabled=False
         ) as client:
             while time.time() - start_time < self.timeout:
@@ -514,6 +516,13 @@ def kill_llm_engine():
         logger.error(f"Error while terminating server process: {e}")
 
 
+def initialize_worker_storage() -> None:
+    """Initialize the batch storage and metastore singletons for this process,
+    the same way BatchDriver does in the metadata service."""
+    _storage.initialize_batch_storage(settings.STORAGE_TYPE)
+    _storage.initialize_batch_metastore(settings.METASTORE_TYPE)
+
+
 async def worker_main() -> int:
     """Main entry point for the batch worker."""
     loop = asyncio.get_running_loop()
@@ -525,6 +534,15 @@ async def worker_main() -> int:
 
     # --- Run your main logic ---
     logger.info("Worker starting...")
+    # The worker runs in its own pod, so the batch storage and metastore
+    # singletons the metadata service initializes in BatchDriver are not set
+    # here. Initialize them from the pod env (STORAGE_*, REDIS_*), which the
+    # metadata service renders to mirror its own backends.
+    try:
+        initialize_worker_storage()
+    except Exception as e:
+        logger.error(f"Failed to initialize worker storage: {e}")
+        return 1
     worker = BatchWorker()
     worker_task = asyncio.create_task(worker.run())
 

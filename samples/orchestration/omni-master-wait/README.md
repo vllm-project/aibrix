@@ -108,12 +108,9 @@ and the same `publishNotReadyAddresses` flag. In a real deployment the wait in
 examples use; `--omni-master-port` has no default, so the Service port has to
 match whatever the stage processes are started with.
 
-The roles are independent objects: the role list carries no startup dependency,
-and `upgradeOrder` orders upgrades, not stages. The stage placement comes from
-the vLLM-Omni deploy config. The pipeline manifest is not duplicated here: the
-#3305 thread carries it (v0.30.0, `stage-id` annotations, `--headless` and
-`--omni-master-*` on the stage processes), and a GPU manifest that cannot run
-today would be an apply hazard in this directory.
+The role list creates independent Pods, and `upgradeOrder` orders upgrades.
+The [Qwen2.5-Omni StormService sample](../../vllm_omni/stormservice/)
+shows the master Service and startup wait in a three-stage deployment.
 
 One caveat: this Service assumes one head replica. With several, the Service
 name load-balances across all of them, and a worker has to reach the specific
@@ -133,8 +130,7 @@ master replica it belongs to; that mapping is out of scope here.
   vLLM-Omni uses its default shared-memory connector, which relies on a common
   `/dev/shm`; separate Pods do not have one. `topologyPolicy` only places Pods
   together and does not share IPC, so a multi-Pod split has to set
-  `hostIPC: true`. The CRD passes `hostIPC` through the Pod template, but there
-  is no sample or validation for it yet, and this sample does not exercise it.
+  `hostIPC: true`. The Qwen2.5-Omni sample sets it on each role's Pod template.
 
 [#9357]: https://github.com/vllm-project/vllm-omni/issues/9357
 [#9358]: https://github.com/vllm-project/vllm-omni/issues/9358

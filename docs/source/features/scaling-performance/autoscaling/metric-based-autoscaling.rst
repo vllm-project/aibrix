@@ -13,7 +13,7 @@ In the following sections, we will demonstrate how users can create various type
 Supported Autoscaling Mechanism
 -------------------------------
 
-- HPA: it is same as vanilla K8s HPA. HPA, the native Kubernetes autoscaler, is utilized when users deploy a specification with AIBrix that calls for an HPA. This setup scales the replicas of a demo deployment based on CPU utilization.
+- HPA: it is same as vanilla K8s HPA. HPA, the native Kubernetes autoscaler, is utilized when users deploy a specification with AIBrix that calls for an HPA. The example scales the Deployment based on average KV cache usage across its Pods.
 - KPA: it is from Knative. KPA has panic mode which scales up more quickly based on short term history. More rapid scaling is possible. The KPA, inspired by Knative, maintains two time windows: a longer ``stable window`` and a shorter ``panic window``. It rapidly scales up resources in response to sudden spikes in traffic based on the panic window measurements. Unlike other solutions that might rely on Prometheus for gathering deployment metrics, AIBrix fetches and maintains metrics internally, enabling faster response times. Example of a KPA scaling operation using a mocked vllm-based Llama2-7b deployment
 - APA: similar as HPA but it has fluctuation parameter which acts as minimum buffer before triggering scaling up and down to prevent oscillation.
 
@@ -48,11 +48,94 @@ Example HPA yaml config
 .. literalinclude:: ../../../../../samples/autoscaling/hpa.yaml
    :language: yaml
 
+The companion deployment sample uses vLLM v0.7.1, which exposes
+``vllm:gpu_cache_usage_perc`` on ``/metrics``. A value of ``1.0`` means
+100% KV cache usage. The HPA sample sets ``targetValue: '0.5'`` for a 50%
+threshold. Kubernetes represents this target as ``500m`` in the generated
+HPA's ``spec.metrics[].pods.target.averageValue``.
+
+Configure a metrics adapter such as Prometheus Adapter to publish
+``vllm:gpu_cache_usage_perc`` as ``gpu_cache_usage_perc`` for each Pod in
+the target Deployment, preserving the 0–1 scale. The native HPA reads these
+values through ``custom.metrics.k8s.io``. Configure scraping and adapter
+rules independently of the PodAutoscaler's ``protocolType``, ``port``, and
+``path`` settings.
+
 Example KPA yaml config
 ^^^^^^^^^^^^^^^^^^^^^^^
 
 .. literalinclude:: ../../../../../samples/autoscaling/kpa.yaml
    :language: yaml
+
+The opt-in `model-serving-signals example <https://github.com/vllm-project/aibrix/tree/main/samples/autoscaling/model-serving-signals>`_
+scales vLLM with KPA and SGLang with APA on the same standard queue-depth
+metric. Both strategies can use Prometheus Adapter or scrape the exporter
+directly from each Pod.
+
+.. _omni-async-video-autoscaling:
+
+Autoscaling async video
+^^^^^^^^^^^^^^^^^^^^^^^
+
+vLLM-Omni v0.28.0 exposes ``vllm_omni:num_requests_running`` and
+``vllm_omni:num_requests_waiting`` on the engine's ``/metrics`` endpoint.
+These gauges include background generation after an asynchronous video create
+returns its job ID. Leave engine statistics enabled by omitting
+``--disable-log-stats``. Gateway request counts and RPS measure HTTP traffic,
+including job creation and polling.
+
+Use ``num_requests_running`` and ``num_requests_waiting`` as the PodAutoscaler
+metric names. A Pod using the ``vllm`` engine type prefers the corresponding
+``vllm_omni:*`` family for each metric when it has samples, including samples
+with value zero. If an Omni family has no samples, AIBrix reads the matching
+``vllm:*`` family. Set ``model.aibrix.ai/engine: vllm-omni`` in
+``spec.template.metadata.labels`` to select the pipeline-wide Omni gauges
+explicitly. Point the PodAutoscaler at the engine container's port. An
+``aibrix-runtime`` sidecar uses its own engine configuration.
+
+For a single-concurrency diffusion Pod, the running gauge can stay at one
+while waiting work builds up. KPA and APA use the larger of the replica
+recommendations from the two metrics. The following KPA example targets the
+``wan21-vace-13b`` Deployment from the :ref:`video serving guide <omni-video>`.
+Apply it in the same namespace as the Deployment and tune the thresholds
+and replica limits for your workload.
+
+.. code-block:: yaml
+
+   apiVersion: autoscaling.aibrix.ai/v1alpha1
+   kind: PodAutoscaler
+   metadata:
+     name: wan21-vace-13b-kpa
+     annotations:
+       autoscaling.aibrix.ai/scale-down-cooldown-window: "10m"
+       autoscaling.aibrix.ai/hold-scale-down-on-metric-failure: "true"
+   spec:
+     scaleTargetRef:
+       apiVersion: apps/v1
+       kind: Deployment
+       name: wan21-vace-13b
+     scalingStrategy: KPA
+     minReplicas: 1
+     maxReplicas: 2
+     metricsSources:
+       - metricSourceType: pod
+         protocolType: http
+         port: "8000"
+         path: metrics
+         targetMetric: num_requests_running
+         targetValue: "1"
+       - metricSourceType: pod
+         protocolType: http
+         port: "8000"
+         path: metrics
+         targetMetric: num_requests_waiting
+         targetValue: "1"
+
+Each job and its generated video stay on the creating Pod. Choose a
+scale-down cooldown that accounts for generation and download time. The
+cooldown delays scale-down, and the hold annotation protects against
+scale-down on partial metric failure. When a Pod is removed, its unfinished
+jobs and local video files can be lost.
 
 
 Configurable metric windows
@@ -298,6 +381,11 @@ reason. The other annotations still apply.
      - ``false``
      - KPA, APA
      - Enables the scaling context's scale-to-zero flag. The final replica count is still bounded by ``spec.minReplicas``.
+   * - ``autoscaling.aibrix.ai/hold-scale-down-on-metric-failure``
+     - bool
+     - ``false``
+     - KPA, APA
+     - Holds a metric-driven scale-down while any metric source fails, instead of scaling down on the sources that remain. A scale-up from the healthy sources still goes ahead, and ``spec.minReplicas`` and ``spec.maxReplicas`` still apply. See :ref:`metric-source-failures`.
 
 Example:
 
@@ -319,6 +407,14 @@ Example:
    spec:
      scalingStrategy: KPA
 
+.. _metric-source-failures:
+
+When a metric source fails
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+When some metric sources of a KPA or APA PodAutoscaler fail and the others are read, the recommendation is made from the sources that remain. The PodAutoscaler raises a ``FailedGetMetrics`` warning event naming the failed sources when the set of failed sources changes, and a ``RecoveredMetrics`` event once they are read again. A scale-down made on the remaining sources is reported as ``Available metrics below target (<sources> could not be read)``. The ``aibrix_autoscaler_failed_metric_sources`` gauge counts the failed sources of each PodAutoscaler, including when every source fails.
+
+With ``autoscaling.aibrix.ai/hold-scale-down-on-metric-failure: "true"``, a scale-down is held instead, as Kubernetes HPA does: the ScalingActive condition reports ``ScaleDownHeld``, a ``ScaleDownHeld`` warning event is raised when the hold starts, and the ``aibrix_autoscaler_scale_down_held`` gauge is 1. Held recommendations are not recorded for the cooldown windows, so they cannot delay a later scale-up. The hold has no time limit: while a source keeps failing, including one whose endpoint never worked, the replicas stay at their current count, which can keep idle capacity running. Alert on the gauges to catch a long outage.
 
 StormService Role-Level Autoscaling
 ------------------------------------

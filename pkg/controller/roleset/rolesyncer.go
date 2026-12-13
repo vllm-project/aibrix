@@ -125,11 +125,17 @@ func (s *StatefulRoleSyncer) Scale(ctx context.Context, roleSet *orchestrationv1
 	if err != nil {
 		return controllerdrain.Result{}, err
 	}
+	revertResult, err := controllerdrain.CancelPods(ctx, s.cli, s.recorder, roleSet,
+		revertedRolloutDrainingPods(activePods, podsToDelete, s.computeHashFunc(&role.Template, nil)), aibrixconst.PodDrainReasonRollout)
+	if err != nil {
+		return controllerdrain.Result{}, err
+	}
 	result, err := controllerdrain.DeletePods(ctx, s.cli, s.recorder, roleSet, podsToDelete, role.Drain, aibrixconst.PodDrainReasonScaleIn, time.Now())
 	if err != nil {
 		return controllerdrain.Result{}, err
 	}
 	result.Merge(cancelResult)
+	result.Merge(revertResult)
 	result.Changed = result.Changed || created > 0
 	s.printLog(roleSet, role, podsToCreate, podsToDelete)
 	return result, nil
@@ -544,13 +550,62 @@ func (s *StatelessRoleSyncer) Scale(ctx context.Context, roleSet *orchestrationv
 	if err != nil {
 		return controllerdrain.Result{}, err
 	}
+	revertResult, err := controllerdrain.CancelPods(ctx, s.cli, s.recorder, roleSet,
+		revertedRolloutDrainingPods(activePods, toDelete, s.computeHashFunc(&role.Template, nil)), aibrixconst.PodDrainReasonRollout)
+	if err != nil {
+		return controllerdrain.Result{}, err
+	}
 	result, err := controllerdrain.DeletePods(ctx, s.cli, s.recorder, roleSet, toDelete, role.Drain, aibrixconst.PodDrainReasonScaleIn, time.Now())
 	if err != nil {
 		return controllerdrain.Result{}, err
 	}
 	result.Merge(cancelResult)
+	result.Merge(revertResult)
 	result.Changed = result.Changed || created > 0
 	return result, nil
+}
+
+// revertedRolloutDrainingPods returns the active pods that are draining for a
+// rollout but match the current template again: the template was changed back
+// before their drain completed. A rollout only processes outdated pods, so
+// nothing else would clear these drains, and the pods would stay out of
+// routing while counting as Ready. This runs from Scale because every rolling
+// manager calls Scale on each pass, while the interleave manager skips
+// RolloutByStep for a role whose pods are all updated and ready. Pods this
+// pass deletes anyway are left alone.
+func revertedRolloutDrainingPods(activePods, toDelete []*v1.Pod, templateHash string) []*v1.Pod {
+	// In steady state there is nothing to delete and nothing reverted, so avoid
+	// allocating the lookup map and the result slice unless they are needed.
+	var deleteSet map[string]struct{}
+	if len(toDelete) > 0 {
+		deleteSet = make(map[string]struct{}, len(toDelete))
+		for _, pod := range toDelete {
+			if pod == nil {
+				continue
+			}
+			deleteSet[podutil.GeneratePodKey(pod.Namespace, pod.Name)] = struct{}{}
+		}
+	}
+	var reverted []*v1.Pod
+	for _, pod := range activePods {
+		// IsPodDraining guards nil, so no separate nil check is needed here.
+		if !podutil.IsPodDraining(pod) {
+			continue
+		}
+		if pod.Annotations[aibrixconst.PodDrainReasonAnnotationKey] != aibrixconst.PodDrainReasonRollout {
+			continue
+		}
+		if pod.Labels[constants.RoleTemplateHashLabelKey] != templateHash {
+			continue
+		}
+		if deleteSet != nil {
+			if _, deleting := deleteSet[podutil.GeneratePodKey(pod.Namespace, pod.Name)]; deleting {
+				continue
+			}
+		}
+		reverted = append(reverted, pod)
+	}
+	return reverted
 }
 
 func staleScaleInDrainingPods(activePods, toDelete []*v1.Pod) []*v1.Pod {
@@ -589,6 +644,50 @@ func deletePodsForRollout(ctx context.Context, cli client.Client, recorder recor
 	}
 	result.Merge(readyResult)
 	return result, nil
+}
+
+// outdatedPodsToDelete chooses the outdated pods that a rollout pass deletes,
+// given the pass's delete budget. outdated must be in sortPodsByActive order.
+//
+// Pods that are already draining come first. Each one stays selected until its
+// drain completes, and a ready one counts against the budget: a draining pod
+// stays Ready, so the budget computed from ready pods doesn't account for it,
+// and each pass could otherwise start draining one more pod. The other pods
+// follow as before: not-ready pods are always deleted, ready ones only while
+// the budget lasts.
+func outdatedPodsToDelete(outdated []*v1.Pod, deleteBudget int32) []*v1.Pod {
+	var toDelete []*v1.Pod
+	for _, pod := range outdated {
+		if pod == nil {
+			continue
+		}
+		if !podutil.IsPodDraining(pod) {
+			continue
+		}
+		toDelete = append(toDelete, pod)
+		if podutil.IsPodReady(pod) {
+			deleteBudget--
+		}
+	}
+	for _, pod := range outdated {
+		if pod == nil {
+			continue
+		}
+		if podutil.IsPodDraining(pod) {
+			continue
+		}
+		// A not-ready outdated pod serves no traffic, so delete it regardless of
+		// the budget; spend the budget only on ready ones. Use continue, not break,
+		// so this does not depend on outdated being sorted not-ready before ready.
+		if podutil.IsPodReady(pod) {
+			if deleteBudget <= 0 {
+				continue
+			}
+			deleteBudget--
+		}
+		toDelete = append(toDelete, pod)
+	}
+	return toDelete
 }
 
 func splitPodsByReady(pods []*v1.Pod) (readyPods, notReadyPods []*v1.Pod) {
@@ -631,15 +730,7 @@ func (s *StatelessRoleSyncer) Rollout(ctx context.Context, roleSet *orchestratio
 	}
 	sortPodsByActive(outdated)
 	// 1. delete outdated pods
-	for i := 0; i < len(outdated); i++ {
-		if podutil.IsPodReady(outdated[i]) {
-			if deleteBudget <= 0 {
-				break
-			}
-			deleteBudget--
-		}
-		toDelete = append(toDelete, outdated[i])
-	}
+	toDelete = outdatedPodsToDelete(outdated, deleteBudget)
 	// 2. created new pods
 	terminatingPods, _ := filterTerminatingPods(allPods)
 	terminatingPodCount := len(terminatingPods)
@@ -801,15 +892,7 @@ func (s *StatelessRoleSyncer) RolloutByStep(ctx context.Context, roleSet *orches
 		recordInPlaceFallback(s.recorder, roleSet, role, reason)
 	}
 	// 1. delete outdated pods
-	for i := 0; i < len(outdated); i++ {
-		if podutil.IsPodReady(outdated[i]) {
-			if deleteBudget <= 0 {
-				break
-			}
-			deleteBudget--
-		}
-		toDelete = append(toDelete, outdated[i])
-	}
+	toDelete = outdatedPodsToDelete(outdated, deleteBudget)
 	// 2. created new pods
 	terminatingPods, _ := filterTerminatingPods(allPods)
 	terminatingPodCount := len(terminatingPods)

@@ -35,6 +35,8 @@ from aibrix.batch.client import (
     RetryConfig,
 )
 from aibrix.batch.client.engine import _ConcurrencyAdmission
+from aibrix.metadata.core import JsonProfiler
+from aibrix.metadata.core.httpx_client import HTTPXClientWrapper
 
 
 class _FakeChannel:
@@ -215,7 +217,7 @@ async def test_http_channel_preserves_status_body_and_retryable_hint():
     async def handler(request):
         return httpx.Response(400, json={"error": "bad request"})
 
-    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = HTTPXClientWrapper(transport=httpx.MockTransport(handler))
     channel = HttpChannel("http://engine", client=client)
     try:
         with pytest.raises(InferenceError) as excinfo:
@@ -238,7 +240,7 @@ async def test_http_channel_truncates_large_error_body():
     async def handler(request):
         return httpx.Response(503, text=body)
 
-    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = HTTPXClientWrapper(transport=httpx.MockTransport(handler))
     channel = HttpChannel("http://engine", client=client)
     try:
         with pytest.raises(InferenceError) as excinfo:
@@ -263,18 +265,60 @@ async def test_http_channel_uses_request_timeout_for_read():
         timeouts.append(request.extensions["timeout"])
         return httpx.Response(200, json={})
 
-    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = HTTPXClientWrapper(transport=httpx.MockTransport(handler))
     channel = HttpChannel("http://engine", timeout=30.0, client=client)
     try:
         await channel.send(InferenceRequest("/v1/x", {}))
         await channel.send(InferenceRequest("/v1/x", {}, read_timeout=1.5))
     finally:
         await channel.aclose()
-        await client.aclose()
 
     # Only the read timeout follows the request; fractions are kept.
     other = {"connect": 10.0, "write": 60.0, "pool": 30.0}
     assert timeouts == [{**other, "read": 30.0}, {**other, "read": 1.5}]
+
+
+@pytest.mark.asyncio
+async def test_http_channel_profiles_success_response_json_decode(monkeypatch):
+    async def handler(request):
+        return httpx.Response(200, json={"ok": True})
+
+    profiler = JsonProfiler(
+        purpose="test-batch-json-channel",
+        telemetry_enabled=True,
+        telemetry_interval_seconds=0,
+    )
+    monkeypatch.setattr("aibrix.batch.client.channel.JSON_PROFILER", profiler)
+    client = HTTPXClientWrapper(transport=httpx.MockTransport(handler))
+    channel = HttpChannel("http://engine", client=client)
+    try:
+        response = await channel.send(InferenceRequest("/v1/x", {}))
+    finally:
+        await channel.aclose()
+        await client.aclose()
+
+    assert response == {"ok": True}
+    snapshot = profiler.snapshot(reset_window=False)
+    assert snapshot.started == 1
+    assert snapshot.failed == 0
+    assert snapshot.operations[0].operation == "batch.runtime.response_json"
+
+
+@pytest.mark.asyncio
+async def test_http_channel_default_connection_pool_allows_100_connections():
+    channel = HttpChannel("http://engine")
+    try:
+        client = channel._ensure_client()
+        assert client.purpose == "batch_runtime_http"
+        limits = client._client_kwargs["limits"]
+        assert isinstance(limits, httpx.Limits)
+        assert limits.max_connections == 100
+        assert limits.max_keepalive_connections == 20
+        client.start()
+        assert client.async_client is not None
+        assert client.is_closed is False
+    finally:
+        await channel.aclose()
 
 
 def test_retry_config_rejects_invalid_values():
@@ -967,10 +1011,13 @@ async def test_adaptive_concurrency_max_scales_with_source_capacity():
     controller.update_capacity(CapacitySignal(count=1, version=1))
     assert controller.limit() == 10
 
+    # Growth from 1 to 5 endpoints raises the limit to ceil(10 * 5 / 1) = 50,
+    # the max limit scaled to 5 of 10 endpoints, instead of probing up from 10.
     controller.update_capacity(CapacitySignal(count=5, version=2))
+    assert controller.limit() == 50
     for _ in range(8):
         controller.on_complete(healthy)
-    assert controller.limit() == 13
+    assert controller.limit() == 50
 
 
 @pytest.mark.asyncio
@@ -1253,6 +1300,118 @@ async def test_dispatch_stats_tracks_qps_inputs_and_limit():
     assert final.avg_latency_seconds is not None
 
 
+def test_dispatch_stats_tracks_stage_latencies():
+    stats = DispatchStats()
+
+    stats.record_start(
+        limit=4,
+        inflight=1,
+        queue_wait_seconds=0.1,
+        qps_wait_seconds=0.2,
+    )
+    stats.record_complete(
+        success=True,
+        latency_seconds=1.0,
+        send_latency_seconds=0.7,
+        limit=4,
+        inflight=0,
+    )
+    stats.record_persistence(
+        storage_persistence_seconds=0.15,
+        metastore_operation_seconds=0.05,
+    )
+    stats.record_timer_drift(drift_seconds=0.02)
+
+    snapshot = stats.snapshot(reset_window=True)
+
+    assert snapshot.avg_queue_wait_seconds == 0.1
+    assert snapshot.p90_queue_wait_seconds == 0.1
+    assert snapshot.avg_qps_wait_seconds == 0.2
+    assert snapshot.p90_qps_wait_seconds == 0.2
+    assert snapshot.avg_send_latency_seconds == 0.7
+    assert snapshot.p90_send_latency_seconds == 0.7
+    assert snapshot.avg_storage_persistence_seconds == 0.15
+    assert snapshot.p90_storage_persistence_seconds == 0.15
+    assert snapshot.avg_metastore_operation_seconds == 0.05
+    assert snapshot.p90_metastore_operation_seconds == 0.05
+    assert snapshot.avg_timer_drift_seconds == 0.02
+    assert snapshot.p90_timer_drift_seconds == 0.02
+    assert snapshot.max_timer_drift_seconds == 0.02
+
+
+def test_dispatch_stats_reset_window_preserves_totals_and_swaps_buffers():
+    stats = DispatchStats()
+
+    stats.record_start(limit=2, inflight=1, queue_wait_seconds=0.1)
+    stats.record_complete(
+        success=True,
+        latency_seconds=0.5,
+        send_latency_seconds=0.2,
+        limit=2,
+        inflight=0,
+    )
+
+    first = stats.snapshot(reset_window=True)
+    assert first.started == 1
+    assert first.completed == 1
+    assert first.window_started == 1
+    assert first.window_completed == 1
+    assert first.avg_latency_seconds == 0.5
+
+    second = stats.snapshot()
+    assert second.started == 1
+    assert second.completed == 1
+    assert second.window_started == 0
+    assert second.window_completed == 0
+    assert second.avg_latency_seconds is None
+
+    stats.record_start(limit=3, inflight=1, queue_wait_seconds=0.3)
+    stats.record_complete(
+        success=False,
+        latency_seconds=1.0,
+        send_latency_seconds=0.4,
+        limit=3,
+        inflight=0,
+    )
+
+    third = stats.snapshot()
+    assert third.started == 2
+    assert third.completed == 2
+    assert third.failed == 1
+    assert third.window_started == 1
+    assert third.window_completed == 1
+    assert third.window_failed == 1
+    assert third.avg_latency_seconds == 1.0
+
+
+@pytest.mark.asyncio
+async def test_dispatch_stats_records_admission_queue_wait_from_run_loop():
+    class _SlowChannel(_FakeChannel):
+        async def send(self, request):
+            await asyncio.sleep(0.05)
+            return await super().send(request)
+
+    stats = DispatchStats()
+    engine = DispatchEngine(_FakeSource([_SlowChannel("s")]), max_retries=0)
+    results = []
+
+    async def feed():
+        for request in _reqs(2):
+            yield request
+
+    async def on_result(req, resp, err):
+        results.append((req.ref, resp, err))
+
+    await engine.run(feed(), on_result, max_concurrency=1, stats=stats)
+
+    snapshot = stats.snapshot()
+    assert len(results) == 2
+    assert snapshot.avg_queue_wait_seconds is not None
+    assert snapshot.avg_queue_wait_seconds > 0
+    assert snapshot.p90_send_latency_seconds is not None
+    assert snapshot.p90_send_latency_seconds >= 0.05
+
+
 @pytest.mark.asyncio
 async def test_noop_source_echoes_payload():
     source = NoopEndpointSource()
@@ -1525,6 +1684,119 @@ async def test_discovery_source_uses_cache_until_refresh_interval():
         await source.aclose()
 
 
+class _HoldingHTTPServers:
+    """Local HTTP servers that hold requests until ``target`` are open.
+
+    A request held for ``hold_seconds`` is answered anyway, so a client that
+    never reaches ``target`` still finishes and reports its own errors.
+    """
+
+    def __init__(self, count: int, target: int, hold_seconds: float) -> None:
+        self._count = count
+        self._target = target
+        self._hold_seconds = hold_seconds
+        self._servers: list[asyncio.AbstractServer] = []
+        self.urls: list[str] = []
+        self.open_requests = 0
+        self.max_open_requests = 0
+        self.release = asyncio.Event()
+
+    async def __aenter__(self) -> "_HoldingHTTPServers":
+        for _ in range(self._count):
+            server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+            port = server.sockets[0].getsockname()[1]
+            self._servers.append(server)
+            self.urls.append(f"http://127.0.0.1:{port}")
+        return self
+
+    async def __aexit__(self, *exc_info) -> None:
+        self.release.set()
+        for server in self._servers:
+            server.close()
+            await server.wait_closed()
+
+    async def _handle(self, reader, writer) -> None:
+        try:
+            while True:
+                head = await reader.readuntil(b"\r\n\r\n")
+                length = 0
+                for line in head.decode().split("\r\n"):
+                    name, _, value = line.partition(":")
+                    if name.lower() == "content-length":
+                        length = int(value.strip())
+                await reader.readexactly(length)
+                self.open_requests += 1
+                self.max_open_requests = max(self.max_open_requests, self.open_requests)
+                if self.open_requests >= self._target:
+                    self.release.set()
+                try:
+                    await asyncio.wait_for(self.release.wait(), self._hold_seconds)
+                except asyncio.TimeoutError:
+                    pass
+                self.open_requests -= 1
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    b"Content-Length: 2\r\n\r\n{}"
+                )
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+
+
+@pytest.mark.asyncio
+async def test_discovery_source_pool_grows_past_first_endpoint_count(monkeypatch):
+    from aibrix.batch.client import channel as channel_module
+    from aibrix.batch.client.sources import DiscoveryEndpointSource
+
+    # Fail fast if a request waits for a pool connection.
+    monkeypatch.setattr(channel_module, "_POOL_TIMEOUT_SECONDS", 1.0)
+    in_flight = 150  # More than the 100 connections sized for one endpoint.
+    async with _HoldingHTTPServers(
+        count=3, target=in_flight, hold_seconds=3.0
+    ) as servers:
+        now = 0.0
+        discovery = _SequenceDiscovery(
+            [
+                _DiscoverySnapshot(1, [_DiscoveredEndpoint(servers.urls[0])]),
+                _DiscoverySnapshot(
+                    2, [_DiscoveredEndpoint(url) for url in servers.urls]
+                ),
+            ]
+        )
+        source = DiscoveryEndpointSource(
+            discovery,
+            "model",
+            refresh_interval_seconds=20.0,
+            clock=lambda: now,
+        )
+        try:
+            assert len(await source.channels()) == 1
+            now = 21.0
+            channels = await source.channels()
+            assert len(channels) == 3
+
+            results = await asyncio.wait_for(
+                asyncio.gather(
+                    *(
+                        channels[i % len(channels)].send(
+                            InferenceRequest("/v1/x", {"i": i})
+                        )
+                        for i in range(in_flight)
+                    ),
+                    return_exceptions=True,
+                ),
+                timeout=10,
+            )
+        finally:
+            await source.aclose()
+
+    errors = [result for result in results if isinstance(result, BaseException)]
+    assert errors == []
+    assert servers.max_open_requests == in_flight
+
+
 @pytest.mark.asyncio
 async def test_discovery_source_refreshes_but_keeps_failed_channel():
     from aibrix.batch.client.sources import DiscoveryEndpointSource
@@ -1632,7 +1904,7 @@ async def test_discovery_source_defers_closing_removed_channels(monkeypatch):
 
     created = []
 
-    def make_channel(url, timeout):
+    def make_channel(url, timeout, **kwargs):
         channel = _FakeChannel(url)
         created.append(channel)
         return channel
@@ -1679,6 +1951,104 @@ async def test_discovery_source_defers_closing_removed_channels(monkeypatch):
 
     assert bad.closed == 1
     assert good.closed == 1
+
+
+@pytest.mark.asyncio
+async def test_discovery_source_shares_one_http_client_across_channels(monkeypatch):
+    from aibrix.batch.client.sources import DiscoveryEndpointSource
+    from aibrix.batch.client.sources import discovery as discovery_module
+
+    class _FakeClient:
+        def __init__(self, max_connections, limit_per_host):
+            self.max_connections = max_connections
+            self.limit_per_host = limit_per_host
+            self.closed = 0
+
+        async def aclose(self):
+            self.closed += 1
+
+    class _FakeHttpChannel(_FakeChannel):
+        def __init__(self, url, timeout, client=None):
+            super().__init__(url)
+            self.timeout = timeout
+            self.client = client
+
+    created = []
+    shared_clients = []
+
+    def make_client(client_id, *, max_connections=None, limit_per_host=None):
+        assert client_id == "discovery-source-model-batch-runtime-http"
+        client = _FakeClient(max_connections, limit_per_host)
+        shared_clients.append(client)
+        return client
+
+    def make_channel(url, timeout, client=None):
+        channel = _FakeHttpChannel(url, timeout, client=client)
+        created.append(channel)
+        return channel
+
+    monkeypatch.setattr(
+        discovery_module,
+        "create_batch_runtime_http_client",
+        make_client,
+        raising=False,
+    )
+    monkeypatch.setattr(discovery_module, "HttpChannel", make_channel)
+    discovery = _SequenceDiscovery(
+        [
+            _DiscoverySnapshot(
+                1,
+                [
+                    _DiscoveredEndpoint("http://one"),
+                    _DiscoveredEndpoint("http://two"),
+                ],
+            ),
+            _DiscoverySnapshot(
+                2,
+                [
+                    _DiscoveredEndpoint("http://one"),
+                    _DiscoveredEndpoint("http://two"),
+                    _DiscoveredEndpoint("http://three"),
+                ],
+            ),
+        ]
+    )
+    source = DiscoveryEndpointSource(
+        discovery,
+        "model",
+        refresh_interval_seconds=20.0,
+        clock=lambda: 100.0,
+    )
+
+    try:
+        assert [channel.id for channel in await source.channels()] == [
+            "http://one",
+            "http://two",
+        ]
+        assert len(shared_clients) == 1
+        # Dispatch concurrency bounds in-flight requests; the pool is uncapped.
+        assert shared_clients[0].max_connections is None
+        assert shared_clients[0].limit_per_host == 0
+        assert {channel.client for channel in created} == {shared_clients[0]}
+        first_channels = await source.channels()
+
+        await source.refresh()
+
+        second_channels = await source.channels()
+        assert [channel.id for channel in second_channels] == [
+            "http://one",
+            "http://two",
+            "http://three",
+        ]
+        assert second_channels[:2] == first_channels
+        assert len(created) == 3
+        assert len(shared_clients) == 1
+        assert {channel.client for channel in created} == {shared_clients[0]}
+        assert [client.closed for client in shared_clients] == [0]
+    finally:
+        await source.aclose()
+
+    assert [client.closed for client in shared_clients] == [1]
 
 
 @pytest.mark.asyncio

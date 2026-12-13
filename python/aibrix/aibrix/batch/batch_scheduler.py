@@ -25,14 +25,23 @@ like an OS scheduler); the per-job execution itself lives in the JobDriver.
 
 import asyncio
 import time
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 
 import aibrix.batch.constant as constant
+from aibrix import envs
 from aibrix.batch.job_entity import BatchJobState
+from aibrix.batch.metrics import (
+    tags_for_execution_phase,
+    tags_for_job_latency_log,
+    tags_from_job,
+)
+from aibrix.batch.metrics.common import metric_duration_ms
 from aibrix.batch.scheduling_policy import FIFOScheduling, SchedulingPolicy
 from aibrix.batch.state import SchedulableJobs
 from aibrix.context import InfrastructureContext
 from aibrix.logger import init_logger
+from aibrix.metadata.core.metrics import Emitter, T, metrics_names
 
 if TYPE_CHECKING:
     from aibrix.batch.job_driver import JobDriver
@@ -72,11 +81,44 @@ class BatchScheduler:
         self._jobs_running_task: Optional[asyncio.Task] = None
         self._jobs_cleanup_task: Optional[asyncio.Task] = None
         self._job_execution_tasks: dict[str, asyncio.Task[None]] = {}
+        # Drivers of admitted jobs, so shutdown can detach their runtimes.
+        self._job_drivers: dict[str, "JobDriver"] = {}
 
     def append_job(self, job_id: str):
         # Enqueue a job for scheduling; the policy owns the ordering. Expiry is
         # derived from the registry's pending pool, so no due-time is tracked.
         self._policy.add(job_id)
+
+    async def _emit_scheduling_metric(
+        self,
+        job_id: str,
+        *,
+        scheduling_ended_at: datetime,
+    ) -> None:
+        try:
+            job = await self._job_progress_manager.get_job(job_id)
+            if job is None:
+                return
+            scheduling_started_at = getattr(job, "scheduling_started_at", None)
+            phase_ms = metric_duration_ms(scheduling_started_at, scheduling_ended_at)
+            if phase_ms is None or phase_ms < 0:
+                return
+            phase = "scheduling"
+            Emitter.timer(
+                f"{metrics_names.METRIC_METADATA_BATCH_API_JOB_EXECUTION_PHASE_TIME}.ms",
+                phase_ms,
+                *tags_from_job(job),
+                *tags_for_job_latency_log(job),
+                *tags_for_execution_phase(phase),
+                T("log_map", "phase_duration_ms"),
+                T("log_key", phase),
+            )
+        except Exception:
+            logger.warning(
+                "Failed to emit scheduling phase metric",
+                job_id=job_id,
+                exc_info=True,
+            )  # type: ignore[call-arg]
 
     async def schedule_next_job(self) -> Optional[str]:
         # Pop the next job without awaiting admission so validation can run in
@@ -92,8 +134,17 @@ class BatchScheduler:
 
     async def _admit_and_execute_scheduled_job(self, job_id: str) -> None:
         try:
+            scheduling_ended_at = datetime.now(timezone.utc)
+            await self._emit_scheduling_metric(
+                job_id,
+                scheduling_ended_at=scheduling_ended_at,
+            )
             driver = await self._job_progress_manager.admit(job_id)
         except asyncio.CancelledError:
+            logger.warning(
+                "Scheduled batch job task cancelled",
+                job_id=job_id,
+            )  # type: ignore[call-arg]
             raise
         except Exception as e:
             logger.error(
@@ -109,7 +160,11 @@ class BatchScheduler:
                 job_id=job_id,
             )  # type: ignore[call-arg]
             return
-        await self._execute_scheduled_job(job_id, driver)
+        self._job_drivers[job_id] = driver
+        try:
+            await self._execute_scheduled_job(job_id, driver)
+        finally:
+            self._job_drivers.pop(job_id, None)
 
     async def expire_jobs(self):
         # Derive past-due jobs from schedulable pools rather than a duplicated
@@ -154,6 +209,10 @@ class BatchScheduler:
         try:
             await job_driver.execute(job_id)
         except asyncio.CancelledError:
+            logger.warning(
+                "Scheduled batch job task cancelled",
+                job_id=job_id,
+            )  # type: ignore[call-arg]
             raise
         except Exception as e:
             # Since _job_progress_manager(SchedulableJobs) not support mark_job_failed anymore,
@@ -245,6 +304,15 @@ class BatchScheduler:
             except asyncio.CancelledError:
                 pass
 
+        # When opt-in detach-on-shutdown is enabled, detach active runtimes
+        # before cancelling job tasks so session cleanup releases the lease
+        # and leaves provisioned workloads for the next metadata service to
+        # reconnect, instead of deleting them.
+        if envs.BATCH_DETACH_RUNTIME_ON_SHUTDOWN:
+            for driver in list(self._job_drivers.values()):
+                detach = getattr(driver, "detach_runtime_on_cancel", None)
+                if detach is not None:
+                    detach()
         running_tasks = list(self._job_execution_tasks.values())
         for task in running_tasks:
             if not task.done():
@@ -252,7 +320,9 @@ class BatchScheduler:
         if running_tasks:
             await asyncio.gather(*running_tasks, return_exceptions=True)
         self._job_execution_tasks.clear()
+        self._job_drivers.clear()
 
     def reset_runtime_state(self) -> None:
         self._policy.reset_runtime_state()
         self._job_execution_tasks.clear()
+        self._job_drivers.clear()

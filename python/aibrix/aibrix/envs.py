@@ -39,7 +39,10 @@ def _parse_int_or_none(value: Optional[str]) -> Optional[int]:
 def _parse_float(value: Optional[str], default: float) -> float:
     if value is None:
         return default
-    return float(value)
+    try:
+        return float(value)
+    except ValueError:
+        return default
 
 
 # Model Download Related Config
@@ -102,6 +105,13 @@ DOWNLOADER_AWS_SECRET_ACCESS_KEY = os.getenv("AWS_SECRET_ACCESS_KEY")
 DOWNLOADER_AWS_ENDPOINT_URL = os.getenv("AWS_ENDPOINT_URL")
 DOWNLOADER_AWS_REGION = os.getenv("AWS_REGION")
 
+# Staged parts read ahead while completing a small-parts multipart upload.
+# Separate from StorageConfig.max_session_concurrency, which bounds a storage
+# session's own operations. Values <= 1 read one staged part at a time.
+STORAGE_PART_PREFETCH_CONCURRENCY = int(
+    os.getenv("AIBRIX_STORAGE_PART_PREFETCH_CONCURRENCY", "64")
+)
+
 # Storage TOS Envs
 STORAGE_TOS_VERSION = os.getenv("STORAGE_TOS_VERSION", "v2")
 STORAGE_TOS_ACCESS_KEY = os.getenv("STORAGE_TOS_ACCESS_KEY")
@@ -136,6 +146,9 @@ BATCH_JOB_POOL_SIZE = int(os.getenv("AIBRIX_BATCH_JOB_POOL_SIZE", "10"))
 BATCH_ERROR_INJECTION_ENABLED = _is_true(
     os.getenv("AIBRIX_BATCH_ERROR_INJECTION_ENABLED", "0")
 )
+# Number of job input requests whose locks are acquired concurrently ahead of
+# processing. Values <= 1 lock one request at a time.
+BATCH_INPUT_LOCK_PREFETCH = int(os.getenv("AIBRIX_BATCH_INPUT_LOCK_PREFETCH", "32"))
 # Controls how many additional times a batch job runtime session retries the
 # provision/reconnect bracket after a session setup failure.
 BATCH_SESSION_RETRY_ATTEMPTS = int(
@@ -154,6 +167,13 @@ BATCH_SESSION_RETRY_MAX_DELAY_S = float(
 BATCH_SESSION_LIVENESS_FAILURE_THRESHOLD = int(
     os.getenv("AIBRIX_BATCH_SESSION_LIVENESS_FAILURE_THRESHOLD", "5")
 )
+# When enabled, graceful metadata service shutdown detaches active job runtimes
+# (and releases their ownership lease) instead of tearing them down, so a
+# replacement metadata service can reconnect without a cold start. Disabled by
+# default to avoid leaking provisioned workloads on permanent shutdown.
+BATCH_DETACH_RUNTIME_ON_SHUTDOWN = _is_true(
+    os.getenv("AIBRIX_BATCH_DETACH_RUNTIME_ON_SHUTDOWN", "0")
+)
 
 # Metric Standardizing Related Config
 # Scrape config
@@ -167,16 +187,65 @@ METRICS_PROMETHEUS_ENABLED = _is_true(os.getenv("METRICS_PROMETHEUS_ENABLED", "0
 METRICS_STATSD_ADDR = os.getenv("METRICS_STATSD_ADDR", "")
 METRICS_STATSITE_ADDR = os.getenv("METRICS_STATSITE_ADDR", "")
 METRICS_DOGSTATSD_ADDR = os.getenv("METRICS_DOGSTATSD_ADDR", "")
+# OpenTSDB deployments must allow at least 8 tags per data point
+# (`tsd.storage.max_tags >= 8`) for AIBrix metadata telemetry.
+METRICS_OPENTSDB_ADDR = os.getenv("METRICS_OPENTSDB_ADDR", "")
+METRICS_OPENTSDB_PREFIX = os.getenv("METRICS_OPENTSDB_PREFIX", "")
+METRICS_OPENTSDB_TIMEOUT_SECONDS = _parse_float(
+    os.getenv("METRICS_OPENTSDB_TIMEOUT_SECONDS"),
+    0.2,
+)
 METRICS_DOGSTATSD_TAGS = [
     item
     for item in (_parse_list_str(os.getenv("METRICS_DOGSTATSD_TAGS")) or [])
     if item
 ]
+METRICS_LOG_ENABLED = _is_true(os.getenv("METRICS_LOG_ENABLED", "0"))
+DEFAULT_METRICS_LOG_INCLUDE = [
+    # Controlled by METADATA_SERVICE_TELEMETRY_ENABLE and
+    # METADATA_SERVICE_TELEMETRY_INTERVAL_SECONDS.
+    "metadata.metrics.emit.*",
+    "metadata.process.*",
+    "metadata.gc.*",
+    "metadata.loop.lag.telemetry.*",
+    # Controlled by AIBRIX_HTTPX_CLIENT_TELEMETRY_ENABLED and
+    # AIBRIX_HTTPX_CLIENT_TELEMETRY_INTERVAL_SECONDS.
+    "metadata.http.client.telemetry.*",
+    # Controlled by AIBRIX_BATCH_DISPATCH_TELEMETRY_ENABLED and
+    # AIBRIX_BATCH_DISPATCH_TELEMETRY_INTERVAL_SECONDS.
+    "metadata.batch.dispatch.telemetry.*",
+    # "metadata.batch.job.running",
+    # Controlled by AIBRIX_JSON_PROFILER_TELEMETRY_ENABLED and
+    # AIBRIX_JSON_PROFILER_TELEMETRY_INTERVAL_SECONDS.
+    "metadata.json.telemetry.*",
+    # Controlled by BATCH_FINALIZE_TELEMETRY_ENABLED.
+    "metadata.batch.finalize.*",
+]
+METRICS_LOG_INCLUDE = [
+    item
+    for item in (
+        _parse_list_str(
+            os.getenv("METRICS_LOG_INCLUDE", ",".join(DEFAULT_METRICS_LOG_INCLUDE))
+        )
+        or []
+    )
+    if item
+]
+METRICS_LOG_EXCLUDE = [
+    item for item in (_parse_list_str(os.getenv("METRICS_LOG_EXCLUDE")) or []) if item
+]
 
-# Metrics transformation config
+# HTTP metrics collector transformation config.
+#
+# When enabled, HTTPCollector applies the configured standardization rules to
+# scraped Prometheus text before exposing metrics. When disabled, HTTPCollector
+# forces raw passthrough and returns scraped metrics unchanged.
 METRICS_ENABLE_TRANSFORMATION = _is_true(
     os.getenv("METRICS_ENABLE_TRANSFORMATION", "1")
 )
+# Explicit raw passthrough bypasses transformation even when transformation is
+# globally enabled. This is useful when scraping endpoints that already expose
+# the desired metric names/labels or when debugging transformation rules.
 METRICS_RAW_PASSTHROUGH_MODE = _is_true(os.getenv("METRICS_RAW_PASSTHROUGH_MODE", "0"))
 
 # Inference Engine Config
@@ -188,13 +257,31 @@ INFERENCE_ENGINE_ENDPOINT = os.getenv(
 INFERENCE_ENGINE_API_KEY = os.getenv("INFERENCE_ENGINE_API_KEY")
 INFERENCE_TASK_TIMEOUT = int(os.getenv("INFERENCE_TASK_TIMEOUT", "600"))
 
+# Metadata service telemetry config.
+#
+# When enabled, metadata metrics are wrapped by SystemTelemetry. Each emitted
+# metric records metric-pipeline cost, and periodic snapshots are sent through
+# the configured metrics sinks. With METRICS_LOG_ENABLED, those snapshots become
+# structured log records that can be collected into CSV artifacts. With
+# Prometheus/OpenTSDB enabled, the same samples are exported as dashboard metrics.
+METADATA_SERVICE_TELEMETRY_ENABLE = _is_true(
+    os.getenv("METADATA_SERVICE_TELEMETRY_ENABLE", "0")
+)
+METADATA_SERVICE_TELEMETRY_INTERVAL_SECONDS = max(
+    _parse_float(
+        os.getenv("METADATA_SERVICE_TELEMETRY_INTERVAL_SECONDS"),
+        15.0,
+    ),
+    15.0,
+)
+
 # Metadata service HTTPX client config.
 #
 # Telemetry helps diagnose client-side load and failure modes in the shared
 # metadata HTTPX AsyncClient: request volume, concurrency, latency, and
 # exception spikes become visible in logs without requiring a separate metrics
 # backend. These settings are referenced when `metadata.app.build_app()`
-# instantiates the shared `HTTPXClientWrapper`, when
+# instantiates the shared `HTTPClient`, when
 # `metadata.app.build_app_arg_parser()` exposes CLI defaults, and when
 # `metadata.core.httpx_client` falls back to env-backed telemetry defaults.
 #
@@ -211,7 +298,46 @@ CORE_HTTPX_ASYNC_CLIENT_TELEMETRY_ENABLED = _is_true(
 CORE_HTTPX_ASYNC_CLIENT_TELEMETRY_INTERVAL_SECONDS = max(
     _parse_float(
         os.getenv("AIBRIX_HTTPX_CLIENT_TELEMETRY_INTERVAL_SECONDS"),
+        15.0,
+    ),
+    15.0,
+)
+BATCH_RUNTIME_HTTP_CLIENT = os.getenv(
+    "AIBRIX_BATCH_RUNTIME_HTTP_CLIENT",
+    "aiohttp_client",
+)
+
+# Lightweight JSON CPU-cost profiler used by batch stress experiments. It is
+# disabled by default and only logs aggregated latency windows when enabled.
+JSON_PROFILER_TELEMETRY_ENABLED = _is_true(
+    os.getenv("AIBRIX_JSON_PROFILER_TELEMETRY_ENABLED", "0")
+)
+JSON_PROFILER_TELEMETRY_INTERVAL_SECONDS = max(
+    _parse_float(
+        os.getenv("AIBRIX_JSON_PROFILER_TELEMETRY_INTERVAL_SECONDS"),
         60.0,
     ),
     15.0,
+)
+
+# Batch dispatch engine telemetry used by stress experiments. It emits
+# aggregated dispatch windows through the metrics sink, which can also be logged
+# into CSV artifacts.
+BATCH_DISPATCH_TELEMETRY_ENABLED = _is_true(
+    os.getenv("AIBRIX_BATCH_DISPATCH_TELEMETRY_ENABLED", "0")
+)
+BATCH_DISPATCH_TELEMETRY_INTERVAL_SECONDS = max(
+    _parse_float(
+        os.getenv(
+            "AIBRIX_BATCH_DISPATCH_TELEMETRY_INTERVAL_SECONDS",
+            os.getenv("AIBRIX_BATCH_TELEMETRY_INTERVAL_SECONDS", "5.0"),
+        ),
+        15.0,
+    ),
+    15.0,
+)
+
+# Batch finalization telemetry config.
+BATCH_FINALIZE_TELEMETRY_ENABLED = _is_true(
+    os.getenv("BATCH_FINALIZE_TELEMETRY_ENABLED", "0")
 )

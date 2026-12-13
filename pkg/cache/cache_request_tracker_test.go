@@ -1388,6 +1388,114 @@ func TestDonePodStatsAccumulatesOutputTokens(t *testing.T) {
 	assert.Equal(t, int64(20), atomic.LoadInt64(&metaPod.completedOutputTokens))
 }
 
+// The busy time behind the per-request decode rate covers the same requests as the tokens:
+// a request whose usage is unknown adds neither, or it would bias the rate down.
+func TestDonePodStatsAccumulatesBusyTimeOnlyWithKnownTokens(t *testing.T) {
+	const (
+		modelName = "test-model"
+		namespace = "default"
+		podName   = "decode-0"
+	)
+
+	cache := NewForTest()
+	pod := requestTrackerTestPod(podName, namespace, modelName, "10.0.0.1")
+	cache.addPod(pod)
+	metaPod, ok := cache.metaPods.Load(namespace + "/" + podName)
+	assert.True(t, ok)
+
+	run := func(requestID string, hold time.Duration, done func(ctx *types.RoutingContext, traceTerm int64)) {
+		ctx := types.NewRoutingContext(context.Background(), "least-request", modelName, "", requestID, "")
+		ctx.SetTargetPod(pod)
+		traceTerm := cache.AddRequestCount(ctx, requestID, modelName)
+		time.Sleep(hold)
+		done(ctx, traceTerm)
+	}
+
+	run("with-usage", 30*time.Millisecond, func(ctx *types.RoutingContext, term int64) {
+		cache.DoneRequestTrace(ctx, "with-usage", modelName, 10, 20, term)
+	})
+	busy := atomic.LoadInt64(&metaPod.completedOutputBusyNanos)
+	assert.GreaterOrEqual(t, busy, int64(30*time.Millisecond), "the request's time on the pod is added")
+	assert.Less(t, busy, int64(5*time.Second))
+	assert.Equal(t, int64(1), atomic.LoadInt64(&metaPod.completedOutputRequests), "and it counts as one sample")
+
+	run("without-usage", 30*time.Millisecond, func(ctx *types.RoutingContext, term int64) {
+		cache.DoneRequestCount(ctx, "without-usage", modelName, term)
+	})
+	run("bogus-usage", 30*time.Millisecond, func(ctx *types.RoutingContext, term int64) {
+		cache.DoneRequestTrace(ctx, "bogus-usage", modelName, 10, -5, term)
+	})
+	assert.Equal(t, busy, atomic.LoadInt64(&metaPod.completedOutputBusyNanos), "no tokens counted, no time counted")
+	assert.Equal(t, int64(1), atomic.LoadInt64(&metaPod.completedOutputRequests), "and no sample counted")
+}
+
+// A pod that serves several models on different ports has one set of completion counters: a
+// request routed to a port is credited to the pod like any other.
+func TestDonePodStatsCreditsOutputCountersOnMultiPortPods(t *testing.T) {
+	cache := NewForTest()
+	pod := warmModelClaimPod("multi-0", "default", map[string]int{"model-a": 9001, "model-b": 9002})
+	cache.addPod(pod)
+	metaPod, ok := cache.metaPods.Load("default/multi-0")
+	require.True(t, ok)
+
+	for i, target := range []struct {
+		model string
+		port  int
+	}{{"model-a", 9001}, {"model-b", 9002}} {
+		requestID := fmt.Sprintf("req-%d", i)
+		ctx := types.NewRoutingContext(context.Background(), "least-request", target.model, "", requestID, "")
+		ctx.SetTargetPod(pod)
+		ctx.SetTargetPort(target.port)
+		term := cache.AddRequestCount(ctx, requestID, target.model)
+		time.Sleep(5 * time.Millisecond)
+		cache.DoneRequestTrace(ctx, requestID, target.model, 10, 20, term)
+	}
+
+	counters := cache.readOutputRateCounters(metaPod)
+	require.Equal(t, 40.0, counters.tokens)
+	require.Equal(t, 2.0, counters.requests)
+	require.Equal(t, 2.0, counters.finished)
+	require.GreaterOrEqual(t, counters.busySeconds, 0.010)
+}
+
+// A request that finishes while its pod is briefly out of the cache (a same-IP flap) is credited
+// to the pending snapshot. The tokens, the time on the pod and the sample must all land there,
+// or the pod would resume with tokens that have no time behind them and read as faster than it is.
+func TestDonePodStatsDuringFlapGapCreditsOutputCounters(t *testing.T) {
+	const (
+		modelName = "test-model"
+		namespace = "default"
+		podName   = "decode-0"
+		requestID = "request-during-gap"
+		podIP     = "10.0.0.1"
+	)
+
+	cache := NewForTest()
+	pod := requestTrackerTestPod(podName, namespace, modelName, podIP)
+	cache.addPod(pod)
+
+	ctx := types.NewRoutingContext(context.Background(), "least-request", modelName, "", requestID, "")
+	ctx.SetTargetPod(pod)
+	traceTerm := cache.AddRequestCount(ctx, requestID, modelName)
+	time.Sleep(30 * time.Millisecond)
+
+	cache.deletePod(pod)
+	snap, ok := cache.recentlyDeletedPods.Load(namespace + "/" + podName)
+	require.True(t, ok)
+
+	cache.DoneRequestTrace(ctx, requestID, modelName, 10, 20, traceTerm)
+	assert.Equal(t, int64(20), atomic.LoadInt64(&snap.completedOutputTokens))
+	assert.GreaterOrEqual(t, atomic.LoadInt64(&snap.completedOutputBusyNanos), int64(30*time.Millisecond))
+	assert.Equal(t, int64(1), atomic.LoadInt64(&snap.completedOutputRequests))
+
+	cache.addPod(requestTrackerTestPod(podName, namespace, modelName, podIP))
+	resumed, ok := cache.metaPods.Load(namespace + "/" + podName)
+	require.True(t, ok)
+	assert.Equal(t, int64(20), atomic.LoadInt64(&resumed.completedOutputTokens))
+	assert.GreaterOrEqual(t, atomic.LoadInt64(&resumed.completedOutputBusyNanos), int64(30*time.Millisecond))
+	assert.Equal(t, int64(1), atomic.LoadInt64(&resumed.completedOutputRequests))
+}
+
 // A brief delete/re-add of the same pod (same IP, within the grace period) must carry the
 // completed-output-token counter over, exactly like completedRequests; a bare re-add after the
 // pod was never deleted must not reset it either.
@@ -1405,6 +1513,8 @@ func TestPodFlapPreservesCompletedOutputTokens(t *testing.T) {
 	assert.True(t, ok)
 	atomic.StoreInt64(&metaPod.completedRequests, 3)
 	atomic.StoreInt64(&metaPod.completedOutputTokens, 450)
+	atomic.StoreInt64(&metaPod.completedOutputBusyNanos, int64(9*time.Second))
+	atomic.StoreInt64(&metaPod.completedOutputRequests, 12)
 
 	cache.deletePod(pod)
 	cache.addPod(requestTrackerTestPod(podName, namespace, modelName, "10.0.0.1"))
@@ -1413,6 +1523,8 @@ func TestPodFlapPreservesCompletedOutputTokens(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, int64(3), atomic.LoadInt64(&resumed.completedRequests))
 	assert.Equal(t, int64(450), atomic.LoadInt64(&resumed.completedOutputTokens))
+	assert.Equal(t, int64(9*time.Second), atomic.LoadInt64(&resumed.completedOutputBusyNanos))
+	assert.Equal(t, int64(12), atomic.LoadInt64(&resumed.completedOutputRequests))
 }
 
 // blockingTestLoadProvider holds GetConsumption until release is closed, so a test can
@@ -1527,4 +1639,133 @@ func TestAddRequestCountLoserWaitsForWinner(t *testing.T) {
 	assert.Equal(t, pendingLoad, pending.GetSimpleValue())
 
 	waitFor(winnerDone, "winning AddRequestCount did not return")
+}
+
+type countingRequestTracker struct {
+	addCalls   atomic.Int64
+	doneCalls  atomic.Int64
+	traceCalls atomic.Int64
+}
+
+func (c *countingRequestTracker) AddRequestCount(*types.RoutingContext, string, string) int64 {
+	c.addCalls.Add(1)
+	return 0
+}
+
+func (c *countingRequestTracker) DoneRequestCount(*types.RoutingContext, string, string, int64) {
+	c.doneCalls.Add(1)
+}
+
+func (c *countingRequestTracker) DoneRequestTrace(*types.RoutingContext, string, string, int64, int64, int64) {
+	c.traceCalls.Add(1)
+}
+
+type recordingOutputPredictor struct {
+	mu     sync.Mutex
+	traces [][2]int
+}
+
+func (p *recordingOutputPredictor) Predict(int) int { return 1 }
+
+func (p *recordingOutputPredictor) AddTrace(inputTokens, outputTokens int, _ int32) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.traces = append(p.traces, [2]int{inputTokens, outputTokens})
+}
+
+func TestStore_RequestTrackers_RegisterAndConcurrency(t *testing.T) {
+	store := &Store{}
+
+	t1 := &countingRequestTracker{}
+	t2 := &countingRequestTracker{}
+
+	// Nil registrations are safe no-ops.
+	store.RegisterRequestTracker(nil)
+
+	store.RegisterRequestTracker(t1)
+	store.RegisterRequestTracker(t2)
+
+	store.AddRequestCount(nil, "r1", "m1")
+	store.DoneRequestCount(nil, "r1", "m1", 0)
+	store.DoneRequestTrace(nil, "r2", "m1", 10, 20, 0)
+	require.Equal(t, int64(1), t1.addCalls.Load())
+	require.Equal(t, int64(1), t1.doneCalls.Load())
+	require.Equal(t, int64(1), t1.traceCalls.Load())
+	require.Equal(t, int64(1), t2.addCalls.Load())
+	require.Equal(t, int64(1), t2.doneCalls.Load())
+	require.Equal(t, int64(1), t2.traceCalls.Load())
+
+	// Concurrent RegisterRequestTracker alongside hot-path Add/Done/Trace calls must be -race clean.
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			store.RegisterRequestTracker(&countingRequestTracker{})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 400; i++ {
+			store.AddRequestCount(nil, "r-conc", "m1")
+			store.DoneRequestCount(nil, "r-conc", "m1", 0)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 400; i++ {
+			store.DoneRequestTrace(nil, "r-trace", "m1", 10, 20, 0)
+		}
+	}()
+	wg.Wait()
+}
+
+func TestStore_DoneRequestTrace_OutputPredictorGuard(t *testing.T) {
+	store := &Store{}
+	predictor := &recordingOutputPredictor{}
+	store.metaModels.Store("m1", &Model{OutputPredictor: predictor})
+
+	// (0, 0): streaming without include_usage / overflowed response -> skipped.
+	store.DoneRequestTrace(nil, "r-zero", "m1", 0, 0, 0)
+	// Embeddings / zero output -> skipped.
+	store.DoneRequestTrace(nil, "r-no-out", "m1", 120, 0, 0)
+	// Missing input / partial Anthropic delta -> skipped.
+	store.DoneRequestTrace(nil, "r-no-in", "m1", 0, 40, 0)
+	// Bogus negative usage -> skipped.
+	store.DoneRequestTrace(nil, "r-neg-out", "m1", 50, -5, 0)
+	store.DoneRequestTrace(nil, "r-neg-in", "m1", -1, 50, 0)
+
+	// Mid-stream SSE error with partial usage (RespError == true) -> skipped.
+	errCtx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "r-err", "")
+	errCtx.RespError = true
+	store.DoneRequestTrace(errCtx, "r-err", "m1", 100, 25, 0)
+	errCtx.Delete()
+
+	// Multi-candidate requests (N > 1 or BestOf > 1) sum completion tokens across choices -> skipped.
+	multiNCtx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "r-n", "")
+	multiNCtx.N = 4
+	store.DoneRequestTrace(multiNCtx, "r-n", "m1", 100, 400, 0)
+	multiNCtx.Delete()
+
+	bestOfCtx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "r-bestof", "")
+	bestOfCtx.BestOf = 2
+	store.DoneRequestTrace(bestOfCtx, "r-bestof", "m1", 100, 200, 0)
+	bestOfCtx.Delete()
+
+	require.Empty(t, predictor.traces, "zero, negative, partial, errored, or multi-candidate traces must not poison OutputPredictor")
+
+	// Valid single-candidate positive usage (default 0, explicit 1, or nil context) -> recorded.
+	okCtx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "r-ok", "")
+	store.DoneRequestTrace(okCtx, "r-ok", "m1", 128, 64, 0)
+	okCtx.Delete()
+
+	singleCtx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "r-single", "")
+	singleCtx.N = 1
+	singleCtx.BestOf = 1
+	store.DoneRequestTrace(singleCtx, "r-single", "m1", 64, 32, 0)
+	singleCtx.Delete()
+
+	store.DoneRequestTrace(nil, "r-ok-nil", "m1", 32, 16, 0)
+
+	require.Equal(t, [][2]int{{128, 64}, {64, 32}, {32, 16}}, predictor.traces)
 }

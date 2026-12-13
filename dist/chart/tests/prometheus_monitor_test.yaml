@@ -1,0 +1,53 @@
+suite: Controller manager ServiceMonitor
+templates:
+  - templates/controller-manager/service.yaml
+  - templates/prometheus/monitor.yaml
+set:
+  prometheus.enable: true
+tests:
+  - it: should select the controller manager metrics Service
+    asserts:
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            control-plane: controller-manager
+        template: templates/prometheus/monitor.yaml
+      - isSubset:
+          path: metadata.labels
+          content:
+            control-plane: controller-manager
+        template: templates/controller-manager/service.yaml
+
+  - it: should scrape the Service's http port over plain HTTP
+    asserts:
+      - equal:
+          path: spec.ports[0].name
+          value: http
+        template: templates/controller-manager/service.yaml
+      - equal:
+          path: spec.endpoints
+          value:
+            - path: /metrics
+              port: http
+              scheme: http
+        template: templates/prometheus/monitor.yaml
+
+  - it: should not reference a TLS Secret the chart doesn't create when cert-manager is on
+    set:
+      certmanager.enable: true
+    asserts:
+      - equal:
+          path: spec.endpoints
+          value:
+            - path: /metrics
+              port: http
+              scheme: http
+        template: templates/prometheus/monitor.yaml
+
+  - it: should not render the ServiceMonitor when prometheus is off
+    set:
+      prometheus.enable: false
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/prometheus/monitor.yaml

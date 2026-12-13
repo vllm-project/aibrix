@@ -16,15 +16,18 @@ import asyncio
 import hashlib
 import json
 import math
+import time
 import uuid
-from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, cast
+from dataclasses import dataclass
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, Union, cast
 
 from aibrix import envs
 from aibrix.batch.job_entity import BatchJob, BatchJobError, BatchJobErrorCode
 from aibrix.batch.job_entity.batch_job import BatchUsage
 from aibrix.batch.storage.batch_metastore import (
+    METASTORE_FANOUT_CONCURRENCY,
     METASTORE_LIST_PAGE_SIZE,
-    delete_metadata,
+    delete_metadata_many,
     get_metadata,
     get_metastore_type,
     is_request_done,
@@ -34,20 +37,37 @@ from aibrix.batch.storage.batch_metastore import (
     unlock_request,
 )
 from aibrix.logger import init_logger
+from aibrix.metadata.core import JsonProfiler
+from aibrix.metadata.core.metrics import Emitter, T, metrics_names
 from aibrix.storage.base import (
     LOCAL_PART_PROVIDER_MARKER,
     LOCAL_PART_PROVIDER_MARKER_VALUE,
     BaseStorage,
 )
+from aibrix.storage.concurrency import gather_bounded
 
 logger = init_logger(__name__)
+JSON_PROFILER = JsonProfiler(purpose="batch_json")
 
+BATCH_FINALIZE_TELEMETRY_EVENT = "Batch finalize telemetry summary"
 UNREADABLE_COMPLETED_OUTPUT_PART_MESSAGE = (
     "Failed to read completed request output part during batch finalization"
 )
 UNREADABLE_FAILED_ERROR_PART_MESSAGE = (
     "Failed to read failed request error part during batch finalization"
 )
+
+
+def _raise_if_error(result: Union[bool, BaseException]) -> bool:
+    if isinstance(result, BaseException):
+        raise result
+    return result
+
+
+@dataclass(frozen=True, slots=True)
+class RequestPersistenceTiming:
+    storage_persistence_seconds: float = 0.0
+    metastore_operation_seconds: float = 0.0
 
 
 class BatchStorageAdapter:
@@ -68,6 +88,125 @@ class BatchStorageAdapter:
         if request_timeout_seconds is None:
             return timeout_seconds
         return max(1, math.ceil(float(request_timeout_seconds)))
+
+    def _emit_finalize_stage_duration(
+        self,
+        job_id: str,
+        stage: str,
+        start: float,
+        **fields: int | float | str | bool | None,
+    ) -> None:
+        if not envs.BATCH_FINALIZE_TELEMETRY_ENABLED:
+            return
+        duration_ms = (time.perf_counter() - start) * 1000.0
+        base_tags = (
+            T("event", BATCH_FINALIZE_TELEMETRY_EVENT),
+            T("job_id", job_id),
+            T("stage", stage),
+            T("log_context", "job_id"),
+            T("log_group", job_id),
+        )
+        Emitter.timer(
+            metrics_names.METRIC_METADATA_BATCH_FINALIZE_STAGE_DURATION,
+            duration_ms,
+            *base_tags,
+            T("log_map", "stage_duration_ms"),
+            T("log_key", stage),
+        )
+        for field_name, field_value in fields.items():
+            numeric_value = self._numeric_metric_value(field_value)
+            if numeric_value is None:
+                continue
+            Emitter.gauge(
+                metrics_names.METRIC_METADATA_BATCH_FINALIZE_STAGE_FIELD,
+                numeric_value,
+                *base_tags,
+                T("log_nested_map", "stage_fields"),
+                T("log_outer", stage),
+                T("log_inner", field_name),
+                T("field", field_name),
+            )
+
+    def _emit_finalize_stage_items(
+        self,
+        job_id: str,
+        stage: str,
+        item_name: str,
+        value: int,
+    ) -> None:
+        if not envs.BATCH_FINALIZE_TELEMETRY_ENABLED:
+            return
+        Emitter.gauge(
+            metrics_names.METRIC_METADATA_BATCH_FINALIZE_STAGE_ITEMS,
+            float(value),
+            T("event", BATCH_FINALIZE_TELEMETRY_EVENT),
+            T("job_id", job_id),
+            T("stage", stage),
+            T("item", item_name),
+            T("log_context", "job_id"),
+            T("log_group", job_id),
+            T("log_nested_map", "stage_items"),
+            T("log_outer", stage),
+            T("log_inner", item_name),
+        )
+
+    def _emit_finalize_job_total_duration(
+        self,
+        job_id: str,
+        start: float,
+        *,
+        failed_finalize: bool,
+    ) -> None:
+        if not envs.BATCH_FINALIZE_TELEMETRY_ENABLED:
+            return
+        failed_finalize_tag = T("failed_finalize", str(failed_finalize).lower())
+        Emitter.timer(
+            metrics_names.METRIC_METADATA_BATCH_FINALIZE_JOB_TOTAL_DURATION,
+            (time.perf_counter() - start) * 1000.0,
+            T("event", BATCH_FINALIZE_TELEMETRY_EVENT),
+            T("job_id", job_id),
+            failed_finalize_tag,
+            T("log_context", "job_id"),
+            T("log_group", job_id),
+            T("log_field", "job_total_duration_ms"),
+        )
+        Emitter.gauge(
+            metrics_names.METRIC_METADATA_BATCH_FINALIZE_JOB_SUMMARY,
+            1.0,
+            T("event", BATCH_FINALIZE_TELEMETRY_EVENT),
+            T("job_id", job_id),
+            failed_finalize_tag,
+            T("log_context", "job_id,failed_finalize"),
+            T("log_group", job_id),
+            T("flush", "true"),
+        )
+
+    def _numeric_metric_value(
+        self,
+        value: int | float | str | bool | None,
+    ) -> float | None:
+        if value is None or isinstance(value, str):
+            return None
+        if isinstance(value, bool):
+            return 1.0 if value else 0.0
+        return float(value)
+
+    def _storage_type_value(self) -> str:
+        storage_type = self.storage.get_type()
+        return (
+            storage_type.value if hasattr(storage_type, "value") else str(storage_type)
+        )
+
+    def _metastore_type_value(self) -> str:
+        try:
+            metastore_type = get_metastore_type()
+        except Exception:
+            return "unknown"
+        return (
+            metastore_type.value
+            if hasattr(metastore_type, "value")
+            else str(metastore_type)
+        )
 
     async def write_job_input_data(
         self, file_id: str, input_data_file_name: str
@@ -113,7 +252,6 @@ class BatchStorageAdapter:
         Returns:
             AsyncIterator of lines that were successfully locked for processing
         """
-        idx = 0
         done = 0  # Track done requests so far
         # Locking relies on TTL + set-if-not-exists, which some metastore
         # backends (e.g. the LOCAL dev/test metastore) do not support. Probe
@@ -126,59 +264,116 @@ class BatchStorageAdapter:
                 "processing all requests without dedup",
                 job_id=job.job_id,
             )  # type:ignore[call-arg]
-        # Request indices count non-blank lines, as input validation does, so
-        # read from the first line and skip the requests before start_index.
+        # Lock up to `prefetch` requests concurrently, then handle them in
+        # line order. A prefetch of 1 locks one request at a time.
+        prefetch = max(1, envs.BATCH_INPUT_LOCK_PREFETCH) if locking_supported else 1
+        async for pending in self._iter_input_requests(job, start_index, prefetch):
+            if len(pending) == 1:
+                locks = [
+                    await self._try_lock_request(job, pending[0][0], locking_supported)
+                ]
+            else:
+                locks = await asyncio.gather(
+                    *(
+                        self._try_lock_request(job, line_no, locking_supported)
+                        for line_no, _ in pending
+                    )
+                )
+            # Requests that did not lock are either done or held by another
+            # worker. Check them concurrently too, so a range of done requests
+            # (e.g. after a takeover) is not read one round trip at a time.
+            # A failed check is raised at its own line, as in the serial path,
+            # so the locked requests before it are still yielded first.
+            unlocked = [
+                line_no for (line_no, _), locked in zip(pending, locks) if not locked
+            ]
+            done_by_line: Dict[int, Union[bool, BaseException]] = {}
+            if len(pending) == 1:
+                # One request per batch keeps the serial path's call order.
+                if unlocked:
+                    done_by_line[unlocked[0]] = await is_request_done(
+                        self._get_request_meta_output_key(job, unlocked[0])
+                    )
+            elif unlocked:
+                done_flags = await asyncio.gather(
+                    *(
+                        is_request_done(self._get_request_meta_output_key(job, line_no))
+                        for line_no in unlocked
+                    ),
+                    return_exceptions=True,
+                )
+                done_by_line = dict(zip(unlocked, done_flags))
+            for (line_no, line), locked in zip(pending, locks):
+                if locked:
+                    request_data = JSON_PROFILER.profile(
+                        "batch.input.json_loads",
+                        json.loads,
+                        line,
+                    )
+                    request_data["_request_index"] = line_no  # Add index for tracking
+                    request_data["_done"] = done  # return done requests so far
+                    logger.debug(
+                        "Locked and will processing request in the job",
+                        job_id=job.job_id,
+                        line_no=line_no,
+                    )  # type:ignore[call-arg]
+                    yield request_data
+                elif _raise_if_error(done_by_line[line_no]):
+                    done += 1
+                else:
+                    logger.debug(
+                        "Skipping already locked request in the job",
+                        job_id=job.job_id,
+                        line_no=line_no,
+                    )  # type:ignore[call-arg]
+
+    async def _iter_input_requests(
+        self, job: BatchJob, start_index: int, batch_size: int
+    ) -> AsyncIterator[List[Tuple[int, str]]]:
+        """Yield (request index, line) pairs from start_index in batches.
+
+        Request indices count non-blank lines, as input validation does, so
+        read from the first line and skip the requests before start_index.
+        """
+        idx = 0
+        pending: List[Tuple[int, str]] = []
         async for line in self.storage.readline_iter(job.spec.input_file_id):
             line = line.strip()
             if len(line) == 0:
                 continue
-            if idx < start_index:
-                idx += 1
-                continue
-
-            # Try to lock this request before processing.
-            lock_key = self._get_request_meta_output_key(job, idx)
-            if not locking_supported:
-                # Locking is unavailable on this backend; process every request
-                # without dedup, preserving the previous behavior (minus the
-                # per-request warning, which we already logged once above).
-                locked = True
-            else:
-                try:
-                    # Try to acquire lock with configurable expiration
-                    locked = await lock_request(
-                        lock_key,
-                        expiration_seconds=self._request_lock_timeout_seconds(job),
-                    )
-                except Exception as e:
-                    logger.warning(
-                        "Error on locking request in the job, assuming locking not supported",
-                        job_id=job.job_id,
-                        line_no=idx,
-                        error=e,
-                    )  # type:ignore[call-arg]
-                    locked = True
-
-            if locked:
-                request_data = json.loads(line)
-                request_data["_request_index"] = idx  # Add index for tracking
-                request_data["_done"] = done  # return done requests so far
-                logger.debug(
-                    "Locked and will processing request in the job",
-                    job_id=job.job_id,
-                    line_no=idx,
-                )  # type:ignore[call-arg]
-                yield request_data
-            elif await is_request_done(lock_key):
-                done += 1
-            else:
-                logger.debug(
-                    "Skipping already locked request in the job",
-                    job_id=job.job_id,
-                    line_no=idx,
-                )  # type:ignore[call-arg]
-
+            if idx >= start_index:
+                pending.append((idx, line))
+                if len(pending) >= batch_size:
+                    yield pending
+                    pending = []
             idx += 1
+        if pending:
+            yield pending
+
+    async def _try_lock_request(
+        self, job: BatchJob, line_no: int, locking_supported: bool
+    ) -> bool:
+        """Try to lock one request before processing it."""
+        if not locking_supported:
+            # Locking is unavailable on this backend; process every request
+            # without dedup, preserving the previous behavior (minus the
+            # per-request warning, which we already logged once above).
+            return True
+
+        try:
+            # Try to acquire lock with configurable expiration
+            return await lock_request(
+                self._get_request_meta_output_key(job, line_no),
+                expiration_seconds=self._request_lock_timeout_seconds(job),
+            )
+        except Exception as e:
+            logger.warning(
+                "Error on locking request in the job, assuming locking not supported",
+                job_id=job.job_id,
+                line_no=line_no,
+                error=e,
+            )  # type:ignore[call-arg]
+            return True
 
     async def is_request_done(self, job: BatchJob, request_index: int) -> bool:
         """Check if a request is done.
@@ -251,7 +446,7 @@ class BatchStorageAdapter:
 
     async def write_job_output_data(
         self, job: BatchJob, request_index: int, output_data: Dict[str, Any]
-    ) -> None:
+    ) -> RequestPersistenceTiming:
         """Write job result to storage and unlock the request.
 
         Args:
@@ -295,7 +490,8 @@ class BatchStorageAdapter:
                 else job.status.temp_output_file_id
             ),
         )
-        storage_type = self.storage.get_type().value
+        storage_type = self._storage_type_value()
+        upload_started = time.perf_counter()
         try:
             etag = await self.storage.upload_part(
                 file_id,
@@ -319,14 +515,13 @@ class BatchStorageAdapter:
                 exc_info=True,
             )  # type: ignore[call-arg]
             raise
+        storage_persistence_seconds = time.perf_counter() - upload_started
 
         # Unlock the request by setting completion status.
         unlock_key = self._get_request_meta_output_key(job, request_index)
         completion_status = self._get_request_meta_output_val(is_error, etag, custom_id)
-        try:
-            metastore_type = get_metastore_type().value
-        except Exception:
-            metastore_type = "unknown"
+        metastore_type = self._metastore_type_value()
+        unlock_started = time.perf_counter()
         try:
             await unlock_request(unlock_key, completion_status)
         except Exception as e:
@@ -344,9 +539,14 @@ class BatchStorageAdapter:
                 exc_info=True,
             )  # type: ignore[call-arg]
             raise
+        metastore_operation_seconds = time.perf_counter() - unlock_started
 
         logger.debug(
             f"Stored result for job {job.job_id} request {request_index}, status: {completion_status}"
+        )
+        return RequestPersistenceTiming(
+            storage_persistence_seconds=storage_persistence_seconds,
+            metastore_operation_seconds=metastore_operation_seconds,
         )
 
     async def finalize_job_output_data(self, job: BatchJob) -> BatchJob:
@@ -370,12 +570,14 @@ class BatchStorageAdapter:
             )  # type: ignore[call-arg]
             return job
 
+        total_start = time.perf_counter()
         prefix = self._get_request_meta_output_key(job, None)
         output: List[Dict[str, str | int]] = []
         error: List[Dict[str, str | int]] = []
         completed = 0
         failed = 0
         valid_keys: List[str] = []
+        marker_keys: List[str] = []
         launched = 0
         max_index = -1
         continuation_token = None
@@ -385,212 +587,397 @@ class BatchStorageAdapter:
         missing_keys = 0
         pending_keys = 0
 
-        while True:
-            # 1. Get keys
-            keys, continuation_token = await list_metastore_keys(
-                prefix,
-                limit=METASTORE_LIST_PAGE_SIZE,
-                continuation_token=continuation_token,
-            )
-
-            logger.debug(
-                "Metastore key batch found during job finalizing",
-                job_id=job.job_id,
-                prefix=prefix,
-                key_count=len(keys),
-                continuation_token=continuation_token,
-            )  # type: ignore[call-arg]
-
-            # 2. Extract indices from keys and determine maximum index for total count
-            indexed_keys: List[Tuple[int, str]] = []
-            for key in keys:
-                try:
-                    idx = int(key[len(prefix) :])
-                    indexed_keys.append((idx, key))
-                except ValueError:
-                    logger.warning(
-                        "Invalid key format found in metastore",
-                        key=key,
-                        job_id=job.job_id,
-                    )  # type: ignore[call-arg]
-
-            if indexed_keys:
-                indexed_keys.sort(key=lambda item: item[0])
-                launched += len(indexed_keys)
-                max_index = max(max_index, indexed_keys[-1][0])
-
-                etag_results = await asyncio.gather(
-                    *[get_metadata(key) for _, key in indexed_keys]
+        total_emitted = False
+        try:
+            while True:
+                # 1. Get keys
+                stage_start = time.perf_counter()
+                keys, continuation_token = await list_metastore_keys(
+                    prefix,
+                    delimiter="/",
+                    limit=METASTORE_LIST_PAGE_SIZE,
+                    continuation_token=continuation_token,
+                )
+                self._emit_finalize_stage_duration(
+                    job.job_id,
+                    "list_metastore_keys",
+                    stage_start,
+                    key_count=len(keys),
+                    has_continuation_token=continuation_token is not None,
+                )
+                self._emit_finalize_stage_items(
+                    job.job_id,
+                    "list_metastore_keys",
+                    "keys",
+                    len(keys),
                 )
 
-                # 3. Calculate actual counts based on metastore keys
-                for (idx, key), (meta_val, exist) in zip(indexed_keys, etag_results):
-                    if not exist:
-                        missing_keys += 1
-                        continue
+                logger.debug(
+                    "Metastore key batch found during job finalizing",
+                    job_id=job.job_id,
+                    prefix=prefix,
+                    key_count=len(keys),
+                    continuation_token=continuation_token,
+                )  # type: ignore[call-arg]
 
-                    etag, is_error, custom_id = self._parse_request_meta_output_val(
-                        meta_val
+                # 2. Extract indices from keys and determine maximum index for total count
+                indexed_keys: List[Tuple[int, str]] = []
+                for key in keys:
+                    try:
+                        idx = int(key[len(prefix) :])
+                        indexed_keys.append((idx, key))
+                    except ValueError:
+                        logger.warning(
+                            "Invalid key format found in metastore",
+                            key=key,
+                            job_id=job.job_id,
+                        )  # type: ignore[call-arg]
+
+                if indexed_keys:
+                    indexed_keys.sort(key=lambda item: item[0])
+                    launched += len(indexed_keys)
+                    max_index = max(max_index, indexed_keys[-1][0])
+                    marker_keys.extend(key for _, key in indexed_keys)
+
+                    stage_start = time.perf_counter()
+                    etag_results = await gather_bounded(
+                        [
+                            lambda key=key: get_metadata(key)  # type: ignore[misc]
+                            for _, key in indexed_keys
+                        ],
+                        METASTORE_FANOUT_CONCURRENCY,
                     )
-                    if etag == "":
-                        pending_keys += 1
-                        continue
+                    self._emit_finalize_stage_duration(
+                        job.job_id,
+                        "get_metastore_values",
+                        stage_start,
+                        key_count=len(indexed_keys),
+                    )
+                    self._emit_finalize_stage_items(
+                        job.job_id,
+                        "get_metastore_values",
+                        "keys",
+                        len(indexed_keys),
+                    )
 
-                    valid_keys.append(key)
-                    val: Dict[str, str | int] = {"etag": etag, "part_number": idx}
-                    if custom_id is not None:
-                        val["custom_id"] = custom_id
+                    # 3. Calculate actual counts based on metastore keys
+                    stage_start = time.perf_counter()
+                    for (idx, key), (meta_val, exist) in zip(
+                        indexed_keys, etag_results
+                    ):
+                        if not exist:
+                            missing_keys += 1
+                            continue
 
-                    if is_error:
-                        error.append(val)
-                        failed += 1
-                    else:
-                        output.append(val)
-                        completed += 1
+                        etag, is_error, custom_id = self._parse_request_meta_output_val(
+                            meta_val
+                        )
+                        if etag == "":
+                            pending_keys += 1
+                            continue
 
-            if continuation_token is None:
-                break
+                        valid_keys.append(key)
+                        val: Dict[str, str | int] = {"etag": etag, "part_number": idx}
+                        if custom_id is not None:
+                            val["custom_id"] = custom_id
 
-        metastore_total = max_index + 1 if launched > 0 else 0
-        total = max(authoritative_total, metastore_total)
+                        if is_error:
+                            error.append(val)
+                            failed += 1
+                        else:
+                            output.append(val)
+                            completed += 1
+                    self._emit_finalize_stage_duration(
+                        job.job_id,
+                        "assemble_parts",
+                        stage_start,
+                        key_count=len(indexed_keys),
+                        output_parts=len(output),
+                        error_parts=len(error),
+                        valid_key_count=len(valid_keys),
+                        missing_keys=missing_keys,
+                        pending_keys=pending_keys,
+                    )
 
-        logger.info(
-            "Finalizing job output data using metastore keys",
-            job_id=job.job_id,
-            launched=launched,
-            total=total,
-            metastore_total=metastore_total,
-            authoritative_total=authoritative_total,
-            missing_keys=missing_keys,
-            pending_keys=pending_keys,
-        )  # type: ignore[call-arg]
+                if continuation_token is None:
+                    break
 
-        if missing_keys or pending_keys:
-            # These requests are absent from the assembled output file and from
-            # the counts written below, so total will exceed completed + failed.
-            logger.warning(
-                "Dropped requests while assembling job output",
+            metastore_total = max_index + 1 if launched > 0 else 0
+            total = max(authoritative_total, metastore_total)
+
+            logger.info(
+                "Finalizing job output data using metastore keys",
                 job_id=job.job_id,
+                launched=launched,
+                total=total,
+                metastore_total=metastore_total,
+                authoritative_total=authoritative_total,
                 missing_keys=missing_keys,
                 pending_keys=pending_keys,
-                total=total,
-                completed=completed,
-                failed=failed,
             )  # type: ignore[call-arg]
 
-        # Aggregate results sequentially: parallel completes hammer
-        # MinIO bucket-level locks under small_parts mode (each complete
-        # does N list/delete/put_object calls under .multipart/).
-        failed_output_parts = await self.storage.complete_multipart_upload(
-            job.status.output_file_id,
-            job.status.temp_output_file_id,
-            output,
-            tolerate_part_get_error=True,
-        )
-        rerouted_output_parts: List[Dict[str, str | int]] = []
-        if failed_output_parts:
-            rerouted_output_parts, skipped_rerouted_parts = (
-                self._filter_rerouted_output_parts(error, failed_output_parts)
-            )
-            synthesized_error_parts = self._synthesize_unreadable_error_parts(
-                rerouted_output_parts,
-                message=UNREADABLE_COMPLETED_OUTPUT_PART_MESSAGE,
-            )
-            error, inserted_rerouted_parts, duplicate_rerouted_parts = (
-                self._merge_error_parts_by_part_number(error, synthesized_error_parts)
-            )
-            completed -= inserted_rerouted_parts
-            failed += inserted_rerouted_parts
-            logger.warning(
-                "Synthesizing error records for unreadable output parts",
-                job_id=job.job_id,
-                failed_output_part_count=len(rerouted_output_parts),
-                skipped_rerouted_part_count=skipped_rerouted_parts,
-                inserted_rerouted_part_count=inserted_rerouted_parts,
-                duplicate_rerouted_part_count=duplicate_rerouted_parts,
-                completed=completed,
-                failed=failed,
-            )  # type: ignore[call-arg]
+            if missing_keys or pending_keys:
+                # These requests are absent from the assembled output file and from
+                # the counts written below, so total will exceed completed + failed.
+                logger.warning(
+                    "Dropped requests while assembling job output",
+                    job_id=job.job_id,
+                    missing_keys=missing_keys,
+                    pending_keys=pending_keys,
+                    total=total,
+                    completed=completed,
+                    failed=failed,
+                )  # type: ignore[call-arg]
 
-        # 4. Update job object with calculated request counts if they differ.
-        # Preserve the validated input total when it is larger, but allow
-        # metastore truth to grow a stale lower total after restart recovery.
-        if (
-            job.status.request_counts.total != total
-            or job.status.request_counts.launched != launched
-            or job.status.request_counts.completed != completed
-            or job.status.request_counts.failed != failed
-        ):
-            logger.info(
-                "Updating job request counts based on metastore data",
-                job_id=job.job_id,
-                old_total=job.status.request_counts.total,
-                new_total=total,
-                old_launched=job.status.request_counts.launched,
-                new_launched=launched,
-                old_completed=job.status.request_counts.completed,
-                new_completed=completed,
-                old_failed=job.status.request_counts.failed,
-                new_failed=failed,
-            )  # type: ignore[call-arg]
-
-            if total > job.status.request_counts.total:
-                job.status.request_counts.total = total
-            job.status.request_counts.launched = launched
-            job.status.request_counts.completed = completed
-            job.status.request_counts.failed = failed
-
-        async def provide_local_error_part(
-            part: Dict[str, str | int],
-        ) -> bytes | None:
-            if part.get(LOCAL_PART_PROVIDER_MARKER) == LOCAL_PART_PROVIDER_MARKER_VALUE:
-                return self._build_unreadable_error_part_body(
-                    part,
-                    message=UNREADABLE_COMPLETED_OUTPUT_PART_MESSAGE,
-                )
-            return self._build_unreadable_error_part_body(
-                part,
-                message=UNREADABLE_FAILED_ERROR_PART_MESSAGE,
-            )
-
-        # The local provider is consulted only for parts carrying
-        # LOCAL_PART_PROVIDER_MARKER=LOCAL_PART_PROVIDER_MARKER_VALUE for the
-        # local-only rerouted output records. During tolerant reads, BaseStorage2
-        # also asks the provider for an unmarked error part if its staged object
-        # cannot be loaded, so unreadable original error records are synthesized
-        # in the same pass instead of requiring a second completion attempt.
-        unexpected_failed_error_parts = await self.storage.complete_multipart_upload(
-            job.status.error_file_id,
-            job.status.temp_error_file_id,
-            error,
-            tolerate_part_get_error=True,
-            local_part_provider=provide_local_error_part,
-        )
-        if unexpected_failed_error_parts:
-            raise RuntimeError(
-                "Error-file completion unexpectedly returned unreadable parts "
-                "after local fallback was enabled"
-            )
-        if rerouted_output_parts:
-            await self.storage.abort_multipart_upload(
+            # Aggregate results sequentially: parallel completes hammer
+            # MinIO bucket-level locks under small_parts mode (each complete
+            # does N list/delete/put_object calls under .multipart/).
+            stage_start = time.perf_counter()
+            failed_output_parts = await self.storage.complete_multipart_upload(
                 job.status.output_file_id,
                 job.status.temp_output_file_id,
+                output,
+                tolerate_part_get_error=True,
             )
-
-        # Sum usage from the assembled output file.
-        job.status.usage = await self._sum_usage_from_output(job.status.output_file_id)
-        if rerouted_output_parts:
-            self._merge_usage(
-                job.status.usage,
-                await self._sum_usage_from_output(job.status.error_file_id),
+            failed_output_parts = failed_output_parts or []
+            self._emit_finalize_stage_duration(
+                job.job_id,
+                "complete_output_upload",
+                stage_start,
+                output_parts=len(output),
+                failed_output_part_count=len(failed_output_parts),
             )
+            self._emit_finalize_stage_items(
+                job.job_id,
+                "complete_output_upload",
+                "output_parts",
+                len(output),
+            )
+            self._emit_finalize_stage_items(
+                job.job_id,
+                "complete_output_upload",
+                "failed_output_parts",
+                len(failed_output_parts),
+            )
+            rerouted_output_parts: List[Dict[str, str | int]] = []
+            if failed_output_parts:
+                rerouted_output_parts, skipped_rerouted_parts = (
+                    self._filter_rerouted_output_parts(error, failed_output_parts)
+                )
+                stage_start = time.perf_counter()
+                synthesized_error_parts = self._synthesize_unreadable_error_parts(
+                    rerouted_output_parts,
+                    message=UNREADABLE_COMPLETED_OUTPUT_PART_MESSAGE,
+                )
+                error, inserted_rerouted_parts, duplicate_rerouted_parts = (
+                    self._merge_error_parts_by_part_number(
+                        error, synthesized_error_parts
+                    )
+                )
+                self._emit_finalize_stage_duration(
+                    job.job_id,
+                    "assemble_parts",
+                    stage_start,
+                    rerouted_output_part_count=len(rerouted_output_parts),
+                    inserted_rerouted_part_count=inserted_rerouted_parts,
+                    duplicate_rerouted_part_count=duplicate_rerouted_parts,
+                    skipped_rerouted_part_count=skipped_rerouted_parts,
+                )
+                completed -= inserted_rerouted_parts
+                failed += inserted_rerouted_parts
+                logger.warning(
+                    "Synthesizing error records for unreadable output parts",
+                    job_id=job.job_id,
+                    failed_output_part_count=len(rerouted_output_parts),
+                    skipped_rerouted_part_count=skipped_rerouted_parts,
+                    inserted_rerouted_part_count=inserted_rerouted_parts,
+                    duplicate_rerouted_part_count=duplicate_rerouted_parts,
+                    completed=completed,
+                    failed=failed,
+                )  # type: ignore[call-arg]
 
-        # Delete metadata for valid keys only
-        if valid_keys:
-            for start in range(0, len(valid_keys), METASTORE_LIST_PAGE_SIZE):
-                batch = valid_keys[start : start + METASTORE_LIST_PAGE_SIZE]
-                await asyncio.gather(*[delete_metadata(key) for key in batch])
-        return job
+            # 4. Update job object with calculated request counts if they differ.
+            # Preserve the validated input total when it is larger, but allow
+            # metastore truth to grow a stale lower total after restart recovery.
+            if (
+                job.status.request_counts.total != total
+                or job.status.request_counts.launched != launched
+                or job.status.request_counts.completed != completed
+                or job.status.request_counts.failed != failed
+            ):
+                logger.info(
+                    "Updating job request counts based on metastore data",
+                    job_id=job.job_id,
+                    old_total=job.status.request_counts.total,
+                    new_total=total,
+                    old_launched=job.status.request_counts.launched,
+                    new_launched=launched,
+                    old_completed=job.status.request_counts.completed,
+                    new_completed=completed,
+                    old_failed=job.status.request_counts.failed,
+                    new_failed=failed,
+                )  # type: ignore[call-arg]
+
+                if total > job.status.request_counts.total:
+                    job.status.request_counts.total = total
+                job.status.request_counts.launched = launched
+                job.status.request_counts.completed = completed
+                job.status.request_counts.failed = failed
+
+            async def provide_local_error_part(
+                part: Dict[str, str | int],
+            ) -> bytes | None:
+                if (
+                    part.get(LOCAL_PART_PROVIDER_MARKER)
+                    == LOCAL_PART_PROVIDER_MARKER_VALUE
+                ):
+                    return self._build_unreadable_error_part_body(
+                        part,
+                        message=UNREADABLE_COMPLETED_OUTPUT_PART_MESSAGE,
+                    )
+                return self._build_unreadable_error_part_body(
+                    part,
+                    message=UNREADABLE_FAILED_ERROR_PART_MESSAGE,
+                )
+
+            # The local provider is consulted only for parts carrying
+            # LOCAL_PART_PROVIDER_MARKER=LOCAL_PART_PROVIDER_MARKER_VALUE for the
+            # local-only rerouted output records. During tolerant reads, BaseStorage2
+            # also asks the provider for an unmarked error part if its staged object
+            # cannot be loaded, so unreadable original error records are synthesized
+            # in the same pass instead of requiring a second completion attempt.
+            stage_start = time.perf_counter()
+            unexpected_failed_error_parts = (
+                await self.storage.complete_multipart_upload(
+                    job.status.error_file_id,
+                    job.status.temp_error_file_id,
+                    error,
+                    tolerate_part_get_error=True,
+                    local_part_provider=provide_local_error_part,
+                )
+            )
+            unexpected_failed_error_parts = unexpected_failed_error_parts or []
+            self._emit_finalize_stage_duration(
+                job.job_id,
+                "complete_error_upload",
+                stage_start,
+                error_parts=len(error),
+                unexpected_failed_error_part_count=len(unexpected_failed_error_parts),
+            )
+            self._emit_finalize_stage_items(
+                job.job_id,
+                "complete_error_upload",
+                "error_parts",
+                len(error),
+            )
+            self._emit_finalize_stage_items(
+                job.job_id,
+                "complete_error_upload",
+                "unexpected_failed_error_parts",
+                len(unexpected_failed_error_parts),
+            )
+            if unexpected_failed_error_parts:
+                raise RuntimeError(
+                    "Error-file completion unexpectedly returned unreadable parts "
+                    "after local fallback was enabled"
+                )
+            if rerouted_output_parts:
+                stage_start = time.perf_counter()
+                await self.storage.abort_multipart_upload(
+                    job.status.output_file_id,
+                    job.status.temp_output_file_id,
+                )
+                self._emit_finalize_stage_duration(
+                    job.job_id,
+                    "abort_rerouted_output_upload",
+                    stage_start,
+                    rerouted_output_part_count=len(rerouted_output_parts),
+                )
+
+            # Sum usage from the assembled output file.
+            stage_start = time.perf_counter()
+            job.status.usage = await self._sum_usage_from_output(
+                job.status.output_file_id
+            )
+            self._emit_finalize_stage_duration(
+                job.job_id,
+                "sum_usage_output",
+                stage_start,
+                input_tokens=job.status.usage.input_tokens,
+                output_tokens=job.status.usage.output_tokens,
+                total_tokens=job.status.usage.total_tokens,
+            )
+            if rerouted_output_parts:
+                stage_start = time.perf_counter()
+                self._merge_usage(
+                    job.status.usage,
+                    await self._sum_usage_from_output(job.status.error_file_id),
+                )
+                self._emit_finalize_stage_duration(
+                    job.job_id,
+                    "sum_usage_error",
+                    stage_start,
+                    input_tokens=job.status.usage.input_tokens,
+                    output_tokens=job.status.usage.output_tokens,
+                    total_tokens=job.status.usage.total_tokens,
+                )
+
+            # Delete metadata for all listed markers
+            if marker_keys:
+                stage_start = time.perf_counter()
+                await delete_metadata_many(marker_keys)
+                self._emit_finalize_stage_duration(
+                    job.job_id,
+                    "delete_metastore_keys",
+                    stage_start,
+                    key_count=len(marker_keys),
+                )
+                self._emit_finalize_stage_items(
+                    job.job_id,
+                    "delete_metastore_keys",
+                    "keys",
+                    len(marker_keys),
+                )
+            self._emit_finalize_stage_duration(
+                job.job_id,
+                "total",
+                total_start,
+                launched=launched,
+                completed=completed,
+                failed=failed,
+                total=total,
+                missing_keys=missing_keys,
+                pending_keys=pending_keys,
+                failed_finalize=False,
+            )
+            self._emit_finalize_job_total_duration(
+                job.job_id,
+                total_start,
+                failed_finalize=False,
+            )
+            total_emitted = True
+            return job
+        except Exception:
+            if not total_emitted:
+                metastore_total = max_index + 1 if launched > 0 else 0
+                self._emit_finalize_stage_duration(
+                    job.job_id,
+                    "total",
+                    total_start,
+                    launched=launched,
+                    completed=completed,
+                    failed=failed,
+                    total=max(authoritative_total, metastore_total),
+                    missing_keys=missing_keys,
+                    pending_keys=pending_keys,
+                    failed_finalize=True,
+                )
+                self._emit_finalize_job_total_duration(
+                    job.job_id,
+                    total_start,
+                    failed_finalize=True,
+                )
+            raise
 
     async def _sum_usage_from_output(self, output_file_id: str) -> BatchUsage:
         """Read the merged output JSONL and sum the per-line usage.
