@@ -625,12 +625,13 @@ The flag's default in the binary is off. The install manifest turns it on. To lo
 Private Artifact Storage Support
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-AIBrix supports loading LoRA adapters from private cloud storage backends including AWS S3, Google Cloud Storage (GCS), and Volcano Engine TOS. This feature requires the AIBrix runtime sidecar to handle artifact delegation - downloading artifacts from private storage and forwarding them to the inference engine.
+AIBrix supports loading LoRA adapters from private cloud storage backends including AWS S3, Google Cloud Storage (GCS), Azure Blob Storage, and Volcano Engine TOS. This feature requires the AIBrix runtime sidecar to handle artifact delegation - downloading artifacts from private storage and forwarding them to the inference engine.
 
 **Supported Storage Backends:**
 
 - **AWS S3**: ``s3://bucket/path/to/adapter``
 - **Google Cloud Storage**: ``gs://bucket/path/to/adapter``
+- **Azure Blob Storage**: ``az://container/path/to/adapter``
 - **Volcano Engine TOS**: ``tos://bucket/path/to/adapter``
 - **Private HuggingFace**: ``huggingface://org/private-model`` (with token)
 - **HTTP(S) with Authentication**: Any URL with custom headers
@@ -642,11 +643,11 @@ AIBrix supports loading LoRA adapters from private cloud storage backends includ
     Without Runtime (Direct Mode):
     Controller → Inference Engine (model.aibrix.ai/port, default 8000)
     ✓ Public HTTP(S), public HuggingFace
-    ✗ Private S3, GCS (not supported)
+    ✗ Private S3, GCS, Azure Blob (not supported)
 
     With Runtime (Artifact Delegation):
     Controller → Runtime (port 8080) → Downloads Artifact → Engine
-    ✓ S3, GCS, private HuggingFace, all storage types
+    ✓ S3, GCS, Azure Blob, private HuggingFace, all storage types
 
 The runtime sidecar:
 
@@ -923,6 +924,10 @@ Troubleshooting Artifact Delegation
      - ``gs://bucket/path/``
      - Yes
      - Yes
+   * - ``az://``
+     - ``az://container/path/``
+     - Yes
+     - Optional (Workload Identity)
    * - ``huggingface://`` (private)
      - ``huggingface://org/model``
      - Yes

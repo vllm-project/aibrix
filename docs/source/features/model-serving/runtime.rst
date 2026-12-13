@@ -460,6 +460,31 @@ Then use AI Runtime to download the model from GCS:
         --local-dir /tmp/aibrix/models_gcs/
 
 
+Download From Azure Blob Storage
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Azure Blob Storage uses ``az://`` URIs and authenticates via
+``DefaultAzureCredential`` (for example Azure Kubernetes Service Workload
+Identity or Managed Identity), ``AZURE_STORAGE_SAS_TOKEN``,
+``AZURE_STORAGE_ACCOUNT_KEY``, or ``AZURE_STORAGE_CONNECTION_STRING``.
+
+.. code-block:: bash
+
+    # General settings
+    export DOWNLOADER_ALLOW_FILE_SUFFIX="json, safetensors"
+    export DOWNLOADER_NUM_THREADS=16
+    # Azure Blob Storage settings (credentials optional with AKS Workload Identity)
+    export AZURE_STORAGE_ACCOUNT_NAME="myaccount"
+
+
+Then use AI Runtime to download the model from Azure Blob Storage:
+
+.. code-block:: bash
+
+    python -m aibrix.downloader \
+        --model-uri az://aibrix-model-artifacts/deepseek-coder-6.7b-instruct/ \
+        --local-dir /tmp/aibrix/models_azure/
+
+
 Model Configuration API
 -----------------------
 
