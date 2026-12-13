@@ -433,3 +433,21 @@ func TestRoutingContext_ConcurrentCancelAndSetTargetPodTargetPodSync(t *testing.
 		rctx.Delete()
 	}
 }
+
+func TestRoutingContext_TelemetryFieldsResetOnDelete(t *testing.T) {
+	rctx := NewRoutingContext(context.Background(), "queue", "m1", "hi", "req-reset", "")
+	rctx.ResponseOverflowed = true
+	rctx.HasInputTokens = true
+	rctx.HasOutputTokens = true
+	rctx.GatewayQueueWait = 25 * time.Millisecond
+	rctx.HasGatewayQueueWait = true
+	rctx.Delete()
+
+	reused := NewRoutingContext(context.Background(), "queue", "m2", "hi", "req-reused", "")
+	assert.False(t, reused.ResponseOverflowed)
+	assert.False(t, reused.HasInputTokens)
+	assert.False(t, reused.HasOutputTokens)
+	assert.Equal(t, time.Duration(0), reused.GatewayQueueWait)
+	assert.False(t, reused.HasGatewayQueueWait)
+	reused.Delete()
+}

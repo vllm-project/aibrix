@@ -1,0 +1,427 @@
+/*
+Copyright 2026 The Aibrix Team.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package telemetry
+
+import (
+	"context"
+	"math"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/require"
+	"github.com/vllm-project/aibrix/pkg/cache"
+	"github.com/vllm-project/aibrix/pkg/constants"
+	"github.com/vllm-project/aibrix/pkg/types"
+	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+type stubTelemetryResolverCache struct {
+	*cache.Store
+	engine        string
+	servingConfig string
+	gpuType       string
+}
+
+func (s *stubTelemetryResolverCache) ResolvedPodEngine(_ *v1.Pod, _ string) string {
+	return s.engine
+}
+
+func (s *stubTelemetryResolverCache) ResolvedPodServingConfig(_ *v1.Pod, _, _ string) string {
+	return s.servingConfig
+}
+
+func (s *stubTelemetryResolverCache) ResolvedPodGPUType(_ *v1.Pod) string {
+	return s.gpuType
+}
+
+func TestNewPerformanceCollector_DisabledRegistersZeroSeries(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	cfg := defaultConfig()
+	cfg.Registerer = reg
+
+	pc := NewPerformanceCollector(cfg, nil)
+	require.Nil(t, pc)
+
+	// Nil-safe calls must be no-ops.
+	pc.RecordArrival("llama-8b", "")
+	pc.RecordCompletion(CompletionInput{Model: "llama-8b", Status: CompletionSuccess})
+	pc.Close()
+
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	require.Empty(t, mfs)
+}
+
+func TestLoadConfigFromEnv(t *testing.T) {
+	t.Setenv(constants.EnvPerfCollectorEnabled, "")
+	require.False(t, LoadConfigFromEnv().Enabled)
+
+	t.Setenv(constants.EnvPerfCollectorEnabled, "true")
+	require.True(t, LoadConfigFromEnv().Enabled)
+
+	t.Setenv(constants.EnvPerfCollectorEnabled, "invalid")
+	require.False(t, LoadConfigFromEnv().Enabled)
+}
+
+func TestOptionalHelpers_MissingNeqZero(t *testing.T) {
+	require.False(t, newOptionalFloat64(math.NaN()).Valid)
+	require.False(t, newOptionalFloat64(math.Inf(1)).Valid)
+	zeroF := newOptionalFloat64(0)
+	require.True(t, zeroF.Valid)
+	require.Equal(t, 0.0, zeroF.Value)
+
+	zeroI := newOptionalInt64(0)
+	require.True(t, zeroI.Valid)
+	require.Equal(t, int64(0), zeroI.Value)
+}
+
+func TestPerformanceCollector_PodTelemetryResolverLabelsAndMetrics(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	resolverCache := &stubTelemetryResolverCache{
+		Store:         cache.NewForTest(),
+		engine:        "sglang",
+		servingConfig: "tp4-spec",
+		gpuType:       "nvidia-h100-80gb-hbm3",
+	}
+	pc := NewPerformanceCollector(Config{Enabled: true, Registerer: reg}, resolverCache)
+	require.NotNil(t, pc)
+	defer pc.Close()
+
+	t0 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	pc.now = func() time.Time { return t0.Add(250 * time.Millisecond) }
+
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "qwen-prefill-0",
+			Namespace: "default",
+			Labels: map[string]string{
+				"roleset-name": "qwen-pd",
+				"role-name":    "prefill",
+			},
+		},
+	}
+
+	rctx := types.NewRoutingContext(context.Background(), "least-request", "lora-finance", "hi", "req-1", "")
+	defer rctx.Delete()
+	rctx.BaseModel = "qwen-72b"
+	rctx.ReqPath = "/v1/chat/completions?stream=false"
+	rctx.RequestTime = t0
+	rctx.RequestEndTime = t0.Add(15 * time.Millisecond)
+	rctx.GatewayQueueWait = 10 * time.Millisecond
+	rctx.HasGatewayQueueWait = true
+	rctx.SetTargetPod(pod)
+
+	pc.RecordArrival("qwen-72b", "lora-finance")
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx:       rctx,
+		Model:           "qwen-72b",
+		LoraAdapter:     "lora-finance",
+		Status:          CompletionSuccess,
+		InputTokens:     120,
+		OutputTokens:    45,
+		HasInputTokens:  true,
+		HasOutputTokens: true,
+	})
+
+	require.Equal(t, 1.0, testutil.ToFloat64(pc.metrics.requestsArrived.WithLabelValues("qwen-72b", "lora-finance")))
+	require.Equal(t, 1.0, testutil.ToFloat64(pc.metrics.requestsCompleted.WithLabelValues(
+		"qwen-72b", "lora-finance", "tp4-spec", "nvidia-h100-80gb-hbm3", "sglang", "disaggregated", "success",
+	)))
+	require.Equal(t, 120.0, testutil.ToFloat64(pc.metrics.tokensTotal.WithLabelValues(
+		"qwen-72b", "lora-finance", "tp4-spec", "nvidia-h100-80gb-hbm3", "sglang", "disaggregated", "input",
+	)))
+	require.Equal(t, 45.0, testutil.ToFloat64(pc.metrics.tokensTotal.WithLabelValues(
+		"qwen-72b", "lora-finance", "tp4-spec", "nvidia-h100-80gb-hbm3", "sglang", "disaggregated", "output",
+	)))
+	require.Equal(t, 1.0, testutil.ToFloat64(pc.metrics.fieldObservation.WithLabelValues(
+		"qwen-72b", "usage", "engine_usage", "observed",
+	)))
+
+	require.Equal(t, uint64(1), histogramSampleCount(t, reg, "aibrix_perf_gateway_e2e_ms"))
+	require.InDelta(t, 250.0, histogramSampleSum(t, reg, "aibrix_perf_gateway_e2e_ms"), 1e-6)
+	require.Equal(t, uint64(1), histogramSampleCount(t, reg, "aibrix_perf_gateway_queue_wait_ms"))
+	require.InDelta(t, 10.0, histogramSampleSum(t, reg, "aibrix_perf_gateway_queue_wait_ms"), 1e-6)
+	require.Equal(t, uint64(1), histogramSampleCount(t, reg, "aibrix_perf_input_tokens"))
+	require.InDelta(t, 120.0, histogramSampleSum(t, reg, "aibrix_perf_input_tokens"), 1e-6)
+	require.Equal(t, uint64(1), histogramSampleCount(t, reg, "aibrix_perf_output_tokens"))
+	require.InDelta(t, 45.0, histogramSampleSum(t, reg, "aibrix_perf_output_tokens"), 1e-6)
+}
+
+func TestPerformanceCollector_ZeroTokensObservedAndDuplicateRegistration(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	pc1 := NewPerformanceCollector(Config{Enabled: true, Registerer: reg}, nil)
+	require.NotNil(t, pc1)
+	defer pc1.Close()
+
+	// Duplicate registration on the same registry reuses existing collectors,
+	// and closing the non-owning second instance leaves pc1's series intact.
+	pc2 := NewPerformanceCollector(Config{Enabled: true, Registerer: reg}, nil)
+	require.NotNil(t, pc2)
+
+	t0 := time.Date(2026, 12, 13, 12, 10, 0, 0, time.UTC)
+	pc2.now = func() time.Time { return t0.Add(50 * time.Millisecond) }
+
+	rctx := types.NewRoutingContext(context.Background(), "random", "llama-8b", "hi", "req-zero", "")
+	defer rctx.Delete()
+	rctx.ReqPath = "/v1/chat/completions"
+	rctx.RequestTime = t0
+	rctx.SetTargetPod(nil)
+
+	pc2.RecordArrival("llama-8b", "")
+	pc2.RecordCompletion(CompletionInput{
+		RouterCtx:       rctx,
+		Model:           "llama-8b",
+		Status:          CompletionSuccess,
+		InputTokens:     0,
+		OutputTokens:    0,
+		HasInputTokens:  true,
+		HasOutputTokens: true,
+	})
+
+	// Explicit 0/0 tokens must be recorded as observed with histogram samples = 1 and sum = 0.
+	require.Equal(t, 1.0, testutil.ToFloat64(pc1.metrics.fieldObservation.WithLabelValues(
+		"llama-8b", "usage", "engine_usage", "observed",
+	)))
+	require.Equal(t, uint64(1), histogramSampleCount(t, reg, "aibrix_perf_input_tokens"))
+	require.InDelta(t, 0.0, histogramSampleSum(t, reg, "aibrix_perf_input_tokens"), 1e-6)
+	require.Equal(t, uint64(1), histogramSampleCount(t, reg, "aibrix_perf_output_tokens"))
+	require.InDelta(t, 0.0, histogramSampleSum(t, reg, "aibrix_perf_output_tokens"), 1e-6)
+
+	pc2.Close()
+	require.Equal(t, 1.0, testutil.ToFloat64(pc1.metrics.requestsArrived.WithLabelValues("llama-8b", "")))
+
+	pc1.Close()
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	require.Empty(t, mfs)
+}
+
+func TestPerformanceCollector_MissingUsageOverflowEmbeddingsAndPDFailure(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	pc := NewPerformanceCollector(Config{Enabled: true, Registerer: reg}, nil)
+	defer pc.Close()
+
+	t0 := time.Date(2026, 12, 13, 12, 5, 0, 0, time.UTC)
+	pc.now = func() time.Time { return t0.Add(100 * time.Millisecond) }
+
+	// 1. RouterNotSet (targetPod == nil) + missing usage on streaming chat.
+	rctxNoUsage := types.NewRoutingContext(context.Background(), "", "llama-8b", "hi", "req-no-usage", "")
+	defer rctxNoUsage.Delete()
+	rctxNoUsage.ReqPath = "/v1/chat/completions"
+	rctxNoUsage.Stream = true
+	rctxNoUsage.RequestTime = t0
+	rctxNoUsage.SetTargetPod(nil)
+
+	pc.RecordArrival("llama-8b", "")
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx: rctxNoUsage,
+		Model:     "llama-8b",
+		Status:    CompletionSuccess,
+	})
+
+	// 2. ResponseOverflowed sets usage observation source=response_overflow and drops tokens.
+	rctxOverflow := types.NewRoutingContext(context.Background(), "", "llama-8b", "hi", "req-overflow", "")
+	defer rctxOverflow.Delete()
+	rctxOverflow.ReqPath = "/v1/responses"
+	rctxOverflow.RequestTime = t0
+	rctxOverflow.ResponseOverflowed = true
+	rctxOverflow.SetTargetPod(nil)
+
+	pc.RecordArrival("llama-8b", "")
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx:       rctxOverflow,
+		Model:           "llama-8b",
+		Status:          CompletionSuccess,
+		InputTokens:     10,
+		OutputTokens:    20,
+		HasInputTokens:  true,
+		HasOutputTokens: true,
+	})
+
+	// 3. Error / rejected / cancelled do NOT emit gateway_e2e_ms or tokens or usage-missing.
+	for _, st := range []CompletionStatus{CompletionError, CompletionRejected, CompletionCancelled} {
+		rctxErr := types.NewRoutingContext(context.Background(), "least-request", "llama-8b", "hi", "req-err", "")
+		rctxErr.ReqPath = "/v1/chat/completions"
+		rctxErr.RequestTime = t0
+		pc.RecordArrival("llama-8b", "")
+		pc.RecordCompletion(CompletionInput{
+			RouterCtx:       rctxErr,
+			Model:           "llama-8b",
+			Status:          st,
+			InputTokens:     5,
+			OutputTokens:    5,
+			HasInputTokens:  true,
+			HasOutputTokens: true,
+		})
+		rctxErr.Delete()
+	}
+
+	// 4. Non-generative /v1/embeddings with prompt_tokens only records input_tokens
+	// without fabricating output_tokens=0 or polluting LLM usage-missing counts.
+	rctxEmbed := types.NewRoutingContext(context.Background(), "", "llama-8b", "", "req-embed", "")
+	defer rctxEmbed.Delete()
+	rctxEmbed.ReqPath = "/v1/embeddings"
+	rctxEmbed.RequestTime = t0
+	rctxEmbed.SetTargetPod(nil)
+	pc.RecordArrival("llama-8b", "")
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx:       rctxEmbed,
+		Model:           "llama-8b",
+		Status:          CompletionSuccess,
+		InputTokens:     16,
+		OutputTokens:    0,
+		HasInputTokens:  true,
+		HasOutputTokens: false,
+	})
+
+	// 5. PD synchronous prefill failure before SetTargetPod keeps deployment_mode="disaggregated".
+	rctxPD := types.NewRoutingContext(context.Background(), "pd", "llama-8b", "hi", "req-pd-fail", "")
+	defer rctxPD.Delete()
+	rctxPD.ReqPath = "/v1/chat/completions"
+	rctxPD.ResolvedStrategy = "pd"
+	rctxPD.PrefillStartTime = t0.Add(2 * time.Millisecond)
+	rctxPD.Engine = "vllm"
+	rctxPD.SetTargetPod(nil)
+	pc.RecordArrival("llama-8b", "")
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx: rctxPD,
+		Model:     "llama-8b",
+		Status:    CompletionError,
+	})
+
+	require.Equal(t, 7.0, testutil.ToFloat64(pc.metrics.requestsArrived.WithLabelValues("llama-8b", "")))
+	require.Equal(t, 3.0, testutil.ToFloat64(pc.metrics.requestsCompleted.WithLabelValues(
+		"llama-8b", "", "unattributed", "unknown", "unknown", "aggregated", "success",
+	)))
+	require.Equal(t, 1.0, testutil.ToFloat64(pc.metrics.requestsCompleted.WithLabelValues(
+		"llama-8b", "", "unattributed", "unknown", "unknown", "aggregated", "error",
+	)))
+	require.Equal(t, 1.0, testutil.ToFloat64(pc.metrics.requestsCompleted.WithLabelValues(
+		"llama-8b", "", "unattributed", "unknown", "unknown", "aggregated", "rejected",
+	)))
+	require.Equal(t, 1.0, testutil.ToFloat64(pc.metrics.requestsCompleted.WithLabelValues(
+		"llama-8b", "", "unattributed", "unknown", "unknown", "aggregated", "cancelled",
+	)))
+	require.Equal(t, 1.0, testutil.ToFloat64(pc.metrics.requestsCompleted.WithLabelValues(
+		"llama-8b", "", "unattributed", "unknown", "vllm", "disaggregated", "error",
+	)))
+	require.Equal(t, 16.0, testutil.ToFloat64(pc.metrics.tokensTotal.WithLabelValues(
+		"llama-8b", "", "unattributed", "unknown", "unknown", "aggregated", "input",
+	)))
+	require.Equal(t, 1.0, testutil.ToFloat64(pc.metrics.fieldObservation.WithLabelValues(
+		"llama-8b", "usage", "engine_usage", "missing",
+	)))
+	require.Equal(t, 1.0, testutil.ToFloat64(pc.metrics.fieldObservation.WithLabelValues(
+		"llama-8b", "usage", "response_overflow", "missing",
+	)))
+	require.Equal(t, uint64(3), histogramSampleCount(t, reg, "aibrix_perf_gateway_e2e_ms"))
+	require.Equal(t, uint64(1), histogramSampleCount(t, reg, "aibrix_perf_input_tokens"))
+	require.Equal(t, uint64(0), histogramSampleCount(t, reg, "aibrix_perf_output_tokens"))
+}
+
+func TestPerformanceCollector_ConcurrentRaceAndIdempotentClose(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	pc := NewPerformanceCollector(Config{Enabled: true, Registerer: reg}, nil)
+
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "vllm-0",
+			Namespace: "default",
+			Labels: map[string]string{
+				constants.ModelLabelEngine: "vllm",
+			},
+		},
+		Spec: v1.PodSpec{
+			Containers: []v1.Container{{
+				Name: "vllm",
+				Args: []string{"-tp", "2", "--quantization", "fp8"},
+			}},
+		},
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 25; i++ {
+				pc.RecordArrival("llama-8b", "")
+				rctx := types.NewRoutingContext(context.Background(), "least-request", "llama-8b", "hi", "req-race", "")
+				rctx.ReqPath = "/v1/chat/completions"
+				rctx.SetTargetPod(pod)
+				pc.RecordCompletion(CompletionInput{
+					RouterCtx:       rctx,
+					Model:           "llama-8b",
+					Status:          CompletionSuccess,
+					InputTokens:     8,
+					OutputTokens:    4,
+					HasInputTokens:  true,
+					HasOutputTokens: true,
+				})
+				rctx.Delete()
+			}
+		}()
+	}
+	wg.Wait()
+
+	require.Equal(t, 200.0, testutil.ToFloat64(pc.metrics.requestsArrived.WithLabelValues("llama-8b", "")))
+	require.Equal(t, 200.0, testutil.ToFloat64(pc.metrics.requestsCompleted.WithLabelValues(
+		"llama-8b", "", "tp2-fp8", "unknown", "vllm", "aggregated", "success",
+	)))
+
+	pc.Close()
+	pc.Close()
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	require.Empty(t, mfs)
+}
+
+func histogramSampleCount(t *testing.T, reg *prometheus.Registry, metricName string) uint64 {
+	t.Helper()
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	for _, mf := range mfs {
+		if mf.GetName() == metricName {
+			var total uint64
+			for _, m := range mf.GetMetric() {
+				total += m.GetHistogram().GetSampleCount()
+			}
+			return total
+		}
+	}
+	return 0
+}
+
+func histogramSampleSum(t *testing.T, reg *prometheus.Registry, metricName string) float64 {
+	t.Helper()
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	for _, mf := range mfs {
+		if mf.GetName() == metricName {
+			var total float64
+			for _, m := range mf.GetMetric() {
+				total += m.GetHistogram().GetSampleSum()
+			}
+			return total
+		}
+	}
+	return 0
+}

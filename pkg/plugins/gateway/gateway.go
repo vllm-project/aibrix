@@ -59,6 +59,7 @@ import (
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/blacklist"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/modelclaim"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/ratelimiter"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/telemetry"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
@@ -136,6 +137,9 @@ type Server struct {
 	podBlacklist blacklist.PodBlacklist
 	// allBlacklistedLog throttles the "every ready pod is blacklisted" line per model.
 	allBlacklistedLog allBlacklistedLogThrottle
+	// perfCollector is the optional strategy-independent Phase 0 performance
+	// telemetry collector. Nil when AIBRIX_PERF_COLLECTOR_ENABLED is false.
+	perfCollector *telemetry.PerformanceCollector
 	// Broadcast channel for server-initiated shutdown
 	shutdownCh   <-chan struct{}
 	shutdown     chan struct{}
@@ -178,6 +182,11 @@ type processState struct {
 	isGatewayRspDone   bool // A response outcome was recorded, including an ImmediateResponse failure.
 	completed          bool
 	trackedModel       string
+	arrivalRecorded    bool
+	arrivedModel       string
+	arrivedLoraAdapter string
+	completionStatus   telemetry.CompletionStatus
+	perfRecorded       bool
 	// recvCh carries the result of the srv.Recv() this stream already has in
 	// flight. It is kept across processOnce calls because a call can return
 	// without consuming its message (PD fail-fast), and ext_proc requires that
@@ -216,6 +225,19 @@ type processState struct {
 var podName = os.Getenv("POD_NAME")
 var tracer = otel.Tracer("envoy-ext-proc-server")
 
+func (st *processState) latchCompletionStatus(status telemetry.CompletionStatus) {
+	if st.completionStatus == "" {
+		st.completionStatus = status
+	}
+}
+
+func (st *processState) markError() {
+	st.latchCompletionStatus(telemetry.CompletionError)
+	if st.routerCtx != nil {
+		st.routerCtx.RespError = true
+	}
+}
+
 func (st *processState) trackModelInFlight() {
 	if st.model == "" || st.trackedModel == st.model {
 		return
@@ -231,6 +253,94 @@ func (st *processState) trackModelInFlight() {
 		labelNames,
 		labelValues...,
 	)
+}
+
+func (s *Server) trackModelInFlight(st *processState) {
+	st.trackModelInFlight()
+	if s.perfCollector != nil && st.model != "" && !st.arrivalRecorded {
+		arrivedModel, arrivedLora := s.resolveArrivalModelLabels(st)
+		if arrivedModel != "" {
+			st.arrivedModel = arrivedModel
+			st.arrivedLoraAdapter = arrivedLora
+			st.arrivalRecorded = true
+			s.perfCollector.RecordArrival(arrivedModel, arrivedLora)
+		}
+	}
+}
+
+func (s *Server) isKnownTelemetryModel(model string) bool {
+	if model == "" {
+		return false
+	}
+	if s.cache == nil {
+		return true
+	}
+	if s.cache.HasModel(model) {
+		return true
+	}
+	if base, ok := s.cache.ModelBaseModel(model); ok && base != "" {
+		return true
+	}
+	if provider, ok := s.cache.(cache.ModelClaimBindingProvider); ok {
+		if _, _, found := provider.ModelClaimBinding(model); found {
+			return true
+		}
+	}
+	if provider, ok := s.cache.(cache.ModelClaimStatusProvider); ok {
+		if _, _, found := provider.ModelClaimStatus(model); found {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) resolveArrivalModelLabels(st *processState) (model, loraAdapter string) {
+	if st.model == "" || !s.isKnownTelemetryModel(st.model) {
+		return "", ""
+	}
+	if st.routerCtx != nil {
+		if m := st.routerCtx.MetricModel(); m != "" {
+			return m, st.routerCtx.MetricLoraAdapter()
+		}
+	}
+	model = st.model
+	// Early validation errors return before HandleRequestBody sets routerCtx.BaseModel;
+	// resolve via the cache so LoRA arrival and completion labels stay conserved.
+	if s.cache != nil {
+		if base, ok := s.cache.ModelBaseModel(model); ok && base != "" && base != model {
+			return base, model
+		}
+	}
+	return model, ""
+}
+
+func (s *Server) recordPerfCompletionOnce(st *processState, usage TokenUsage, hasInputTokens, hasOutputTokens bool) {
+	if s.perfCollector == nil || !st.arrivalRecorded || st.perfRecorded {
+		return
+	}
+	st.perfRecorded = true
+
+	status := st.completionStatus
+	if status == "" {
+		if st.isRespError || (st.routerCtx != nil && st.routerCtx.RespError) {
+			status = telemetry.CompletionError
+		} else if st.completed {
+			status = telemetry.CompletionSuccess
+		} else {
+			status = telemetry.CompletionError
+		}
+	}
+
+	s.perfCollector.RecordCompletion(telemetry.CompletionInput{
+		RouterCtx:       st.routerCtx,
+		Model:           st.arrivedModel,
+		LoraAdapter:     st.arrivedLoraAdapter,
+		Status:          status,
+		InputTokens:     usage.PromptTokens,
+		OutputTokens:    usage.CompletionTokens,
+		HasInputTokens:  hasInputTokens,
+		HasOutputTokens: hasOutputTokens,
+	})
 }
 
 func (st *processState) releaseModelInFlight() {
@@ -271,12 +381,28 @@ func (st *processState) modelInFlightLabelsFor(model string) ([]string, []string
 // this processState.
 func (s *Server) finishRequestCount(st *processState) {
 	st.requestDone.Do(func() {
+		if st.completed && !st.isRespError && (st.routerCtx == nil || !st.routerCtx.RespError) {
+			st.latchCompletionStatus(telemetry.CompletionSuccess)
+		}
+		s.recordPerfCompletionOnce(st, TokenUsage{}, false, false)
 		s.cache.DoneRequestCount(st.routerCtx, st.requestID, st.model, st.traceTerm)
 	})
 }
 
 func (s *Server) finishRequestTrace(st *processState, usage TokenUsage) {
 	st.requestDone.Do(func() {
+		isErr := st.isRespError || (st.routerCtx != nil && st.routerCtx.RespError)
+		if isErr {
+			st.latchCompletionStatus(telemetry.CompletionError)
+		} else {
+			st.latchCompletionStatus(telemetry.CompletionSuccess)
+		}
+		var hasInput, hasOutput bool
+		if !isErr && st.routerCtx != nil && !st.routerCtx.ResponseOverflowed {
+			hasInput = st.routerCtx.HasInputTokens
+			hasOutput = st.routerCtx.HasOutputTokens
+		}
+		s.recordPerfCompletionOnce(st, usage, hasInput, hasOutput)
 		s.cache.DoneRequestTrace(
 			st.routerCtx,
 			st.requestID,
@@ -333,6 +459,9 @@ type ServerOptions struct {
 	// callback must be non-blocking and non-panicking because it runs on the
 	// request processing path and is not recovered by Gateway.
 	InFlightObserver func(int)
+	// PerformanceCollectorConfig enables opt-in strategy-independent Phase 0
+	// performance telemetry (default disabled).
+	PerformanceCollectorConfig telemetry.Config
 }
 
 func NewServer(redisClient *redis.Client, client kubernetes.Interface, gatewayClient gatewayapi.Interface) *Server {
@@ -416,6 +545,7 @@ func NewServerWithOptions(redisClient *redis.Client, client kubernetes.Interface
 		httprouteCacheTTL:   httpRouteCacheTTL(),
 		httprouteErrorTTL:   defaultHTTPRouteErrorTTL,
 		encodeExecutor:      newEncodeExecutor(),
+		perfCollector:       telemetry.NewPerformanceCollector(options.PerformanceCollectorConfig, c),
 		shutdownCh:          shutdown,
 		shutdown:            shutdown,
 	}
@@ -473,9 +603,15 @@ func (s *Server) Process(srv extProcPb.ExternalProcessor_ProcessServer) (err err
 		// This is a fallback for any terminal path that did not explicitly finish
 		// bookkeeping. A non-empty model and routing context mean request-body
 		// processing progressed far enough that AddRequestCount may have run.
+		if !st.completed {
+			st.latchCompletionStatus(telemetry.CompletionError)
+		}
 		if st.model != "" && st.routerCtx != nil {
 			s.finishRequestCount(st)
 		}
+		// Fallback for arrivals that ended before finishRequestCount (e.g. early
+		// rejections or nil routerCtx). Must run before st.routerCtx.Delete().
+		s.recordPerfCompletionOnce(st, TokenUsage{}, false, false)
 		requestBuffers.Delete(st.requestID)
 		streamBuffers.Delete(st.requestID)
 		streamUsage.Delete(st.requestID)
@@ -653,6 +789,7 @@ func (s *Server) processOnce(srv extProcPb.ExternalProcessor_ProcessServer, st *
 			return s.handleDecodeWatchdog(srv, st, freshPhase)
 		}
 	case <-s.shutdownCh:
+		st.markError()
 		if st.model != "" {
 			s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, "aibrix_gateway_server_shutdown", "503", st.routerCtx)
 			s.finishRequestCount(st)
@@ -671,6 +808,7 @@ func (s *Server) processOnce(srv extProcPb.ExternalProcessor_ProcessServer, st *
 func (s *Server) preRecvCheck(st *processState) error {
 	select {
 	case <-s.shutdownCh:
+		st.markError()
 		if st.model != "" {
 			s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, "aibrix_gateway_server_shutdown", "503", st.routerCtx)
 			s.finishRequestCount(st)
@@ -680,6 +818,7 @@ func (s *Server) preRecvCheck(st *processState) error {
 
 	// Client cancelled or deadline exceeded
 	case <-st.ctx.Done():
+		st.latchCompletionStatus(telemetry.CompletionCancelled)
 		if st.model != "" {
 			if !st.isGatewayRspDone {
 				st.isGatewayRspDone = true
@@ -700,6 +839,7 @@ func (s *Server) handleRecvError(st *processState, err error) error {
 		select {
 		// check for shutdown
 		case <-s.shutdownCh:
+			st.markError()
 			if st.model != "" {
 				s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, "aibrix_gateway_server_shutdown", "503", st.routerCtx)
 				s.finishRequestCount(st)
@@ -722,6 +862,7 @@ func (s *Server) handleRecvError(st *processState, err error) error {
 		}
 
 		// client closed stream (EOF)
+		st.latchCompletionStatus(telemetry.CompletionCancelled)
 		if st.model != "" && !st.isGatewayRspDone {
 			st.isGatewayRspDone = true
 			s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, "client_cancelled_eof", "499", st.routerCtx)
@@ -734,6 +875,9 @@ func (s *Server) handleRecvError(st *processState, err error) error {
 	// Envoy can also cancel after an ImmediateResponse without completing the request.
 	stErr, ok := status.FromError(err)
 	if ok && stErr.Code() == codes.Canceled {
+		if !st.completed {
+			st.latchCompletionStatus(telemetry.CompletionCancelled)
+		}
 		if st.model != "" && !st.isGatewayRspDone {
 			st.isGatewayRspDone = true
 			if st.completed {
@@ -748,6 +892,7 @@ func (s *Server) handleRecvError(st *processState, err error) error {
 
 	// Record failed request metric for other gRPC errors
 	if ok {
+		st.markError()
 		if st.model != "" && !st.isGatewayRspDone {
 			st.isGatewayRspDone = true
 			s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, "gateway_request_fail", strconv.FormatUint(uint64(stErr.Code()), 10), st.routerCtx)
@@ -757,6 +902,7 @@ func (s *Server) handleRecvError(st *processState, err error) error {
 		return stErr.Err()
 	}
 
+	st.markError()
 	if st.model != "" && st.routerCtx != nil {
 		s.finishRequestCount(st)
 	}
@@ -804,6 +950,7 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 		s.recordPodResponse(st)
 		st.lastRespHeaders = resp.GetResponseHeaders().GetResponse().GetHeaderMutation().GetSetHeaders()
 		if st.isRespError {
+			st.markError()
 			s.finishRequestCount(st)
 			resp = s.responseForResponseHeaderError(st, resp)
 			if resp.GetImmediateResponse() == nil && req.GetResponseHeaders().GetEndOfStream() && st.respErrorCode >= http.StatusBadRequest {
@@ -857,6 +1004,7 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 			var usage TokenUsage
 			resp, st.completed, usage = s.handleResponseBody(st.ctx, st.routerCtx, st.requestID, req, st.user, st.rpm, st.model, st.stream, st.completed, &st.emptyRespBodyResp)
 			if st.completed {
+				latchResponseBodyErrorStatus(st, resp)
 				s.finishRequestTrace(st, usage)
 			}
 		}
@@ -866,9 +1014,10 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 		klog.InfoS("unknown request type", "requestID", st.requestID, "msg_type", fmt.Sprintf("%T", req.Request))
 	}
 
-	st.trackModelInFlight()
+	s.trackModelInFlight(st)
 
 	if resp == nil {
+		st.markError()
 		klog.ErrorS(nil, "no ProcessingResponse generated for message", "requestID", st.requestID, "msg_type", fmt.Sprintf("%T", req.Request))
 		s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, "no_response_err", "500", st.routerCtx)
 		s.finishRequestCount(st)
@@ -894,12 +1043,48 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 		return resp, nil
 	}
 
-	statusCode := strconv.Itoa(int(resp.GetImmediateResponse().GetStatus().GetCode()))
-	metricFail := getMetricErr(resp.GetImmediateResponse(), st.metricLabel)
+	imm := resp.GetImmediateResponse()
+	immCode := int(imm.GetStatus().GetCode())
+	latchImmediateResponseStatus(st, imm, immCode)
+
+	statusCode := strconv.Itoa(immCode)
+	metricFail := getMetricErr(imm, st.metricLabel)
 	s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, metricFail+"_fail", statusCode, st.routerCtx)
 	st.isGatewayRspDone = true
 
 	return resp, nil
+}
+
+func latchResponseBodyErrorStatus(st *processState, resp *extProcPb.ProcessingResponse) {
+	if imm := resp.GetImmediateResponse(); imm != nil && int(imm.GetStatus().GetCode()) >= http.StatusBadRequest {
+		st.markError()
+	}
+}
+
+func latchImmediateResponseStatus(st *processState, imm *extProcPb.ImmediateResponse, immCode int) {
+	if immCode < http.StatusBadRequest {
+		st.latchCompletionStatus(telemetry.CompletionSuccess)
+		return
+	}
+	if st.metricLabel == gatewayRespHeaders || st.metricLabel == gatewayRespBody ||
+		hasImmediateResponseHeader(imm, HeaderErrorPDPrefill) ||
+		(st.routerCtx != nil && !st.routerCtx.PrefillStartTime.IsZero()) {
+		st.markError()
+		return
+	}
+	st.latchCompletionStatus(telemetry.CompletionRejected)
+}
+
+func hasImmediateResponseHeader(imm *extProcPb.ImmediateResponse, key string) bool {
+	if imm == nil || imm.GetHeaders() == nil {
+		return false
+	}
+	for _, h := range imm.GetHeaders().GetSetHeaders() {
+		if strings.EqualFold(h.GetHeader().GetKey(), key) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleErrorResponseBody(st *processState, chunk *extProcPb.HttpBody) *extProcPb.ProcessingResponse {
@@ -970,6 +1155,11 @@ func (s *Server) responseForResponseHeaderError(st *processState, resp *extProcP
 func (s *Server) sendProcessingResponse(srv extProcPb.ExternalProcessor_ProcessServer, st *processState, resp *extProcPb.ProcessingResponse) error {
 	if err := srv.Send(resp); err != nil {
 		klog.ErrorS(err, "gateway fail to send response to envoy-proxy", "requestID", st.requestID)
+		if errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled || strings.Contains(err.Error(), "EOF") {
+			st.latchCompletionStatus(telemetry.CompletionCancelled)
+		} else {
+			st.markError()
+		}
 		if len(st.model) > 0 {
 			s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, "send_envoy_proxy", "499", st.routerCtx)
 			s.finishRequestCount(st)
@@ -1576,6 +1766,7 @@ func (s *Server) Shutdown() {
 			klog.ErrorS(err, "Error stopping HTTP server")
 		}
 	}
+	s.perfCollector.Close()
 }
 
 func (s *Server) responseErrorProcessing(ctx context.Context, routingCtx *types.RoutingContext, resp *extProcPb.ProcessingResponse, respErrorCode int,

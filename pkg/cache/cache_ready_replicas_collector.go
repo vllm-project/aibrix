@@ -40,6 +40,8 @@ const (
 	TelemetryUnknownLabel = "unknown"
 	// TelemetryDeploymentModeAggregated marks standard non-PD replicas.
 	TelemetryDeploymentModeAggregated = "aggregated"
+	// TelemetryDeploymentModeDisaggregated marks PD / E+PD replicas on request metrics.
+	TelemetryDeploymentModeDisaggregated = "disaggregated"
 
 	stormServiceNameLabel = "storm-service-name"
 
@@ -121,6 +123,17 @@ func PodReplicaDeploymentMode(pod *v1.Pod) string {
 	}
 	return TelemetryDeploymentModeAggregated
 }
+
+// PodRequestDeploymentMode returns the request-level deployment_mode label:
+// "disaggregated" for PD/E+PD pods, or "aggregated" otherwise.
+func PodRequestDeploymentMode(pod *v1.Pod) string {
+	if pdRole(pod) != "" {
+		return TelemetryDeploymentModeDisaggregated
+	}
+	return TelemetryDeploymentModeAggregated
+}
+
+var _ PodTelemetryResolver = (*Store)(nil)
 
 // ResolvedPodEngine returns the resolved engine type for (pod, modelName):
 //  1. For a ModelClaim binding: scrape-confirmed engine (only when /metrics

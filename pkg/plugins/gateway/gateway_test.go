@@ -38,6 +38,7 @@ import (
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -48,6 +49,7 @@ import (
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/least"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/asyncjob"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/configprofiles"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/telemetry"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
@@ -4158,4 +4160,536 @@ func TestNewServerWithOptions_PanicsWhenCacheIsNotInitialized(t *testing.T) {
 	var exitErr *exec.ExitError
 	require.ErrorAs(t, err, &exitErr, "the constructor must not return when the global cache was never initialized:\n%s", out)
 	assert.Contains(t, string(out), "cache is not initialized")
+}
+
+func gatherPerfCounterSum(t *testing.T, reg *prometheus.Registry, metricName string, matchLabels map[string]string) float64 {
+	t.Helper()
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	var sum float64
+	for _, mf := range families {
+		if mf.GetName() != metricName {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			matched := true
+			for k, want := range matchLabels {
+				found := false
+				for _, lp := range m.GetLabel() {
+					if lp.GetName() == k && lp.GetValue() == want {
+						found = true
+						break
+					}
+				}
+				if !found {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				sum += m.GetCounter().GetValue()
+			}
+		}
+	}
+	return sum
+}
+
+func TestServerProcess_PerformanceCollectorConservationAndExitPaths(t *testing.T) {
+	// 1. Disabled collector registers zero aibrix_perf_* series.
+	disabledReg := prometheus.NewPedanticRegistry()
+	require.Nil(t, telemetry.NewPerformanceCollector(telemetry.Config{Enabled: false, Registerer: disabledReg}, nil))
+	mfs, err := disabledReg.Gather()
+	require.NoError(t, err)
+	require.Empty(t, mfs)
+
+	reg := prometheus.NewPedanticRegistry()
+	mockCache := new(MockCache)
+	mockCache.On("HasModel", "lora-1").Return(true)
+	mockCache.On("ModelBaseModel", "lora-1").Return("base-llm", true)
+	mockCache.On("HasModel", "m-ok").Return(true)
+	mockCache.On("ModelBaseModel", "m-ok").Return("", false)
+	mockCache.On("ListPodsByModel", mock.Anything).Return(&utils.PodArray{Pods: []*v1.Pod{
+		{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "pod-0",
+				Namespace: "default",
+				Labels: map[string]string{
+					constants.ModelLabelEngine: "vllm",
+				},
+			},
+			Spec: v1.PodSpec{
+				Containers: []v1.Container{{
+					Name: "vllm",
+					Args: []string{"-tp", "2", "--quantization", "fp8"},
+				}},
+			},
+			Status: v1.PodStatus{
+				Phase: v1.PodRunning,
+				PodIP: "10.0.0.1",
+				Conditions: []v1.PodCondition{
+					{Type: v1.PodReady, Status: v1.ConditionTrue},
+				},
+			},
+		},
+	}}, nil)
+	mockCache.On("GetMetricValueByPod", mock.Anything, mock.Anything, mock.Anything).Return(&metrics.SimpleMetricValue{Value: 1}, nil)
+	mockCache.On("GetPodRunningRequests", mock.Anything, mock.Anything).Return(int64(1), nil)
+	mockCache.On("AddRequestCount", mock.Anything, mock.Anything, mock.Anything).Return(int64(1))
+	mockCache.On("DoneRequestCount", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return()
+	mockCache.On("DoneRequestTrace", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return()
+
+	pc := telemetry.NewPerformanceCollector(telemetry.Config{
+		Enabled:    true,
+		Registerer: reg,
+	}, mockCache)
+	s := newProcessTestServer(openShutdownCh(), mockCache)
+	s.perfCollector = pc
+	s.routerManager = routing.NewRouterManagerWithCache(mockCache)
+	s.routerManager.Init()
+	defer pc.Close()
+
+	makeReqHeaders := func(path, strategy string) *extProcPb.ProcessingRequest {
+		headers := []*configPb.HeaderValue{
+			{Key: ":path", RawValue: []byte(path)},
+			{Key: ":method", RawValue: []byte("POST")},
+		}
+		if strategy != "" {
+			headers = append(headers, &configPb.HeaderValue{Key: "routing-strategy", RawValue: []byte(strategy)})
+		}
+		return &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_RequestHeaders{
+				RequestHeaders: &extProcPb.HttpHeaders{
+					Headers: &configPb.HeaderMap{Headers: headers},
+				},
+			},
+		}
+	}
+	makeReqBody := func(body string) *extProcPb.ProcessingRequest {
+		return &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_RequestBody{
+				RequestBody: &extProcPb.HttpBody{Body: []byte(body), EndOfStream: true},
+			},
+		}
+	}
+	makeRespHeaders := func(statusCode string, eos bool) *extProcPb.ProcessingRequest {
+		return &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_ResponseHeaders{
+				ResponseHeaders: &extProcPb.HttpHeaders{
+					Headers: &configPb.HeaderMap{
+						Headers: []*configPb.HeaderValue{{Key: ":status", RawValue: []byte(statusCode)}},
+					},
+					EndOfStream: eos,
+				},
+			},
+		}
+	}
+	makeRespBody := func(body string, eos bool) *extProcPb.ProcessingRequest {
+		return &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_ResponseBody{
+				ResponseBody: &extProcPb.HttpBody{Body: []byte(body), EndOfStream: eos},
+			},
+		}
+	}
+
+	// 1. 200 non-streaming with usage.
+	srv1 := &mockProcessServer{ctx: context.Background()}
+	srv1.On("Recv").Return(makeReqHeaders(PathChatCompletions, "random"), nil).Once()
+	srv1.On("Send", mock.Anything).Return(nil).Once()
+	srv1.On("Recv").Return(makeReqBody(`{"model":"m-ok","messages":[{"role":"user","content":"hi"}]}`), nil).Once()
+	srv1.On("Send", mock.Anything).Return(nil).Once()
+	srv1.On("Recv").Return(makeRespHeaders("200", false), nil).Once()
+	srv1.On("Send", mock.Anything).Return(nil).Once()
+	srv1.On("Recv").Return(makeRespBody(`{"model":"m-ok","usage":{"prompt_tokens":12,"completion_tokens":6,"total_tokens":18}}`, true), nil).Once()
+	srv1.On("Send", mock.Anything).Return(nil).Once()
+	require.NoError(t, s.Process(srv1))
+
+	// 2. Streaming without usage -> success + usage missing observation.
+	srv2 := &mockProcessServer{ctx: context.Background()}
+	srv2.On("Recv").Return(makeReqHeaders(PathChatCompletions, "random"), nil).Once()
+	srv2.On("Send", mock.Anything).Return(nil).Once()
+	srv2.On("Recv").Return(makeReqBody(`{"model":"m-ok","stream":true,"messages":[{"role":"user","content":"hi"}]}`), nil).Once()
+	srv2.On("Send", mock.Anything).Return(nil).Once()
+	srv2.On("Recv").Return(makeRespHeaders("200", false), nil).Once()
+	srv2.On("Send", mock.Anything).Return(nil).Once()
+	srv2.On("Recv").Return(makeRespBody("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n", false), nil).Once()
+	srv2.On("Send", mock.Anything).Return(nil).Once()
+	srv2.On("Recv").Return(makeRespBody("data: [DONE]\n\n", true), nil).Once()
+	srv2.On("Send", mock.Anything).Return(nil).Once()
+	require.NoError(t, s.Process(srv2))
+
+	// 3. Response buffer overflow -> success + response_overflow missing observation.
+	oldCap := maxResponseBodySize
+	maxResponseBodySize = 32
+	defer func() { maxResponseBodySize = oldCap }()
+	srv3 := &mockProcessServer{ctx: context.Background()}
+	srv3.On("Recv").Return(makeReqHeaders(PathChatCompletions, "random"), nil).Once()
+	srv3.On("Send", mock.Anything).Return(nil).Once()
+	srv3.On("Recv").Return(makeReqBody(`{"model":"m-ok","messages":[{"role":"user","content":"hi"}]}`), nil).Once()
+	srv3.On("Send", mock.Anything).Return(nil).Once()
+	srv3.On("Recv").Return(makeRespHeaders("200", false), nil).Once()
+	srv3.On("Send", mock.Anything).Return(nil).Once()
+	srv3.On("Recv").Return(makeRespBody(`{"model":"m-ok","usage":{"prompt_tokens":20,"completion_tokens":10,"total_tokens":30}}`, true), nil).Once()
+	srv3.On("Send", mock.Anything).Return(nil).Once()
+	require.NoError(t, s.Process(srv3))
+	maxResponseBodySize = oldCap
+
+	// 4. Early validation 400 on LoRA adapter -> status="rejected", BaseModel="base-llm", LoraAdapter="lora-1".
+	srv4 := &mockProcessServer{ctx: context.Background()}
+	srv4.On("Recv").Return(makeReqHeaders(PathChatCompletions, "random"), nil).Once()
+	srv4.On("Send", mock.Anything).Return(nil).Once()
+	srv4.On("Recv").Return(makeReqBody(`{"model":"lora-1","messages":[]}`), nil).Once()
+	srv4.On("Send", mock.Anything).Return(nil).Once()
+	srv4.On("Recv").Return((*extProcPb.ProcessingRequest)(nil), io.EOF).Once()
+	require.ErrorIs(t, s.Process(srv4), io.EOF)
+
+	// 5. RouterNotSet -> unattributed/unknown/aggregated.
+	srv5 := &mockProcessServer{ctx: context.Background()}
+	srv5.On("Recv").Return(makeReqHeaders(PathChatCompletions, ""), nil).Once()
+	srv5.On("Send", mock.Anything).Return(nil).Once()
+	srv5.On("Recv").Return(makeReqBody(`{"model":"m-ok","messages":[{"role":"user","content":"hi"}]}`), nil).Once()
+	srv5.On("Send", mock.Anything).Return(nil).Once()
+	srv5.On("Recv").Return(makeRespHeaders("200", false), nil).Once()
+	srv5.On("Send", mock.Anything).Return(nil).Once()
+	srv5.On("Recv").Return(makeRespBody(`{"model":"m-ok","usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}`, true), nil).Once()
+	srv5.On("Send", mock.Anything).Return(nil).Once()
+	require.NoError(t, s.Process(srv5))
+
+	// 6. Upstream 500 error in ResponseHeaders -> status="error".
+	srv6 := &mockProcessServer{ctx: context.Background()}
+	srv6.On("Recv").Return(makeReqHeaders(PathChatCompletions, "random"), nil).Once()
+	srv6.On("Send", mock.Anything).Return(nil).Once()
+	srv6.On("Recv").Return(makeReqBody(`{"model":"m-ok","messages":[{"role":"user","content":"hi"}]}`), nil).Once()
+	srv6.On("Send", mock.Anything).Return(nil).Once()
+	srv6.On("Recv").Return(makeRespHeaders("500", true), nil).Once()
+	srv6.On("Send", mock.Anything).Return(nil).Once()
+	require.NoError(t, s.Process(srv6))
+
+	// 7. Client cancel (EOF) after RequestBody dispatch -> status="cancelled".
+	srv7 := &mockProcessServer{ctx: context.Background()}
+	srv7.On("Recv").Return(makeReqHeaders(PathChatCompletions, "random"), nil).Once()
+	srv7.On("Send", mock.Anything).Return(nil).Once()
+	srv7.On("Recv").Return(makeReqBody(`{"model":"m-ok","messages":[{"role":"user","content":"hi"}]}`), nil).Once()
+	srv7.On("Send", mock.Anything).Return(nil).Once()
+	srv7.On("Recv").Return((*extProcPb.ProcessingRequest)(nil), io.EOF).Once()
+	require.ErrorIs(t, s.Process(srv7), io.EOF)
+
+	// 8. /v1/embeddings with prompt_tokens only -> records input_tokens without fabricating output_tokens=0.
+	srv9 := &mockProcessServer{ctx: context.Background()}
+	srv9.On("Recv").Return(makeReqHeaders(PathEmbeddings, "random"), nil).Once()
+	srv9.On("Send", mock.Anything).Return(nil).Once()
+	srv9.On("Recv").Return(makeReqBody(`{"model":"m-ok","input":"hello"}`), nil).Once()
+	srv9.On("Send", mock.Anything).Return(nil).Once()
+	srv9.On("Recv").Return(makeRespHeaders("200", false), nil).Once()
+	srv9.On("Send", mock.Anything).Return(nil).Once()
+	srv9.On("Recv").Return(makeRespBody(`{"model":"m-ok","usage":{"prompt_tokens":9,"total_tokens":9}}`, true), nil).Once()
+	srv9.On("Send", mock.Anything).Return(nil).Once()
+	require.NoError(t, s.Process(srv9))
+
+	// 9. Server shutdown 503 during Recv -> status="error" (must run last because shutCh closes s.shutdownCh).
+	shutCh := make(chan struct{})
+	s.shutdownCh = shutCh
+	srv8 := &mockProcessServer{ctx: context.Background()}
+	srv8.On("Recv").Return(makeReqHeaders(PathChatCompletions, "random"), nil).Once()
+	srv8.On("Send", mock.Anything).Return(nil).Once()
+	srv8.On("Recv").Return(makeReqBody(`{"model":"m-ok","messages":[{"role":"user","content":"hi"}]}`), nil).Once()
+	srv8.On("Send", mock.Anything).Return(nil).Once()
+	srv8.On("Recv").Run(func(mock.Arguments) {
+		close(shutCh)
+	}).Return((*extProcPb.ProcessingRequest)(nil), io.EOF).Once()
+	err = s.Process(srv8)
+	require.Error(t, err)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+
+	// Check exact 1:1 conservation: arrived == completed == 9 across all paths.
+	require.InDelta(t, 9.0, gatherPerfCounterSum(t, reg, "aibrix_perf_requests_arrived_total", nil), 1e-6)
+	require.InDelta(t, 9.0, gatherPerfCounterSum(t, reg, "aibrix_perf_requests_completed_total", nil), 1e-6)
+	require.InDelta(t, 8.0, gatherPerfCounterSum(t, reg, "aibrix_perf_requests_arrived_total", map[string]string{"model": "m-ok", "lora_adapter": ""}), 1e-6)
+	require.InDelta(t, 1.0, gatherPerfCounterSum(t, reg, "aibrix_perf_requests_arrived_total", map[string]string{"model": "base-llm", "lora_adapter": "lora-1"}), 1e-6)
+
+	// Routed pod uses derived serving_config="tp2-fp8", engine="vllm".
+	require.InDelta(t, 4.0, gatherPerfCounterSum(t, reg, "aibrix_perf_requests_completed_total", map[string]string{
+		"model": "m-ok", "serving_config": "tp2-fp8", "engine": "vllm", "status": "success",
+	}), 1e-6)
+	require.InDelta(t, 2.0, gatherPerfCounterSum(t, reg, "aibrix_perf_requests_completed_total", map[string]string{
+		"model": "m-ok", "serving_config": "tp2-fp8", "engine": "vllm", "status": "error",
+	}), 1e-6)
+	require.InDelta(t, 1.0, gatherPerfCounterSum(t, reg, "aibrix_perf_requests_completed_total", map[string]string{
+		"model": "m-ok", "serving_config": "tp2-fp8", "engine": "vllm", "status": "cancelled",
+	}), 1e-6)
+	// RouterNotSet -> unattributed serving_config and unknown gpu_type (ctx.Engine still carries candidate pod engine).
+	require.InDelta(t, 1.0, gatherPerfCounterSum(t, reg, "aibrix_perf_requests_completed_total", map[string]string{
+		"model": "m-ok", "serving_config": "unattributed", "gpu_type": "unknown", "engine": "vllm", "status": "success",
+	}), 1e-6)
+	// LoRA early 400 -> rejected under base-llm + lora-1.
+	require.InDelta(t, 1.0, gatherPerfCounterSum(t, reg, "aibrix_perf_requests_completed_total", map[string]string{
+		"model": "base-llm", "lora_adapter": "lora-1", "status": "rejected",
+	}), 1e-6)
+
+	// Tokens: srv1 (12/6) + srv5 (4/2) + srv9 embeddings (9/no output) => input=25, output=8.
+	require.InDelta(t, 25.0, gatherPerfCounterSum(t, reg, "aibrix_perf_tokens_total", map[string]string{
+		"model": "m-ok", "token_type": "input",
+	}), 1e-6)
+	require.InDelta(t, 8.0, gatherPerfCounterSum(t, reg, "aibrix_perf_tokens_total", map[string]string{
+		"model": "m-ok", "token_type": "output",
+	}), 1e-6)
+
+	// Data quality observations on m-ok: 2 observed (srv1 + srv5), 1 missing (srv2), 1 response_overflow (srv3);
+	// srv9 (/v1/embeddings) does not increment LLM usage observations.
+	require.InDelta(t, 2.0, gatherPerfCounterSum(t, reg, "aibrix_perf_field_observation_total", map[string]string{
+		"model": "m-ok", "field": "usage", "source": "engine_usage", "status": "observed",
+	}), 1e-6)
+	require.InDelta(t, 1.0, gatherPerfCounterSum(t, reg, "aibrix_perf_field_observation_total", map[string]string{
+		"model": "m-ok", "field": "usage", "source": "engine_usage", "status": "missing",
+	}), 1e-6)
+	require.InDelta(t, 1.0, gatherPerfCounterSum(t, reg, "aibrix_perf_field_observation_total", map[string]string{
+		"model": "m-ok", "field": "usage", "source": "response_overflow", "status": "missing",
+	}), 1e-6)
+}
+
+func gatherPerfHistogramCount(t *testing.T, reg *prometheus.Registry, metricName, model string) uint64 {
+	t.Helper()
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	var count uint64
+	for _, mf := range families {
+		if mf.GetName() != metricName {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "model" && lp.GetValue() == model {
+					count += m.GetHistogram().GetSampleCount()
+					break
+				}
+			}
+		}
+	}
+	return count
+}
+
+func TestServerProcess_PerformanceCollectorEdgeCases(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	mockCache := new(MockCache)
+	mockCache.On("HasModel", "m-ok").Return(true)
+	mockCache.On("ModelBaseModel", "m-ok").Return("", false)
+	mockCache.On("HasModel", "unknown-client-model").Return(false)
+	mockCache.On("ModelBaseModel", "unknown-client-model").Return("", false)
+	mockCache.On("ListPodsByModel", "m-ok").Return(&utils.PodArray{Pods: []*v1.Pod{
+		{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "pod-0",
+				Namespace: "default",
+				Labels: map[string]string{
+					constants.ModelLabelEngine: "vllm",
+				},
+			},
+			Spec: v1.PodSpec{
+				Containers: []v1.Container{{
+					Name: "vllm",
+					Args: []string{"-tp", "2", "--quantization", "fp8"},
+				}},
+			},
+			Status: v1.PodStatus{
+				Phase: v1.PodRunning,
+				PodIP: "10.0.0.1",
+				Conditions: []v1.PodCondition{
+					{Type: v1.PodReady, Status: v1.ConditionTrue},
+				},
+			},
+		},
+	}}, nil)
+	mockCache.On("GetMetricValueByPod", mock.Anything, mock.Anything, mock.Anything).Return(&metrics.SimpleMetricValue{Value: 1}, nil)
+	mockCache.On("GetPodRunningRequests", mock.Anything, mock.Anything).Return(int64(1), nil)
+	mockCache.On("AddRequestCount", mock.Anything, mock.Anything, mock.Anything).Return(int64(1))
+	mockCache.On("DoneRequestCount", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return()
+	mockCache.On("DoneRequestTrace", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return()
+
+	pc := telemetry.NewPerformanceCollector(telemetry.Config{
+		Enabled:    true,
+		Registerer: reg,
+	}, mockCache)
+	s := newProcessTestServer(openShutdownCh(), mockCache)
+	s.perfCollector = pc
+	s.routerManager = routing.NewRouterManagerWithCache(mockCache)
+	s.routerManager.Init()
+	defer pc.Close()
+
+	makeReqHeaders := func(path, strategy string) *extProcPb.ProcessingRequest {
+		headers := []*configPb.HeaderValue{
+			{Key: ":path", RawValue: []byte(path)},
+			{Key: ":method", RawValue: []byte("POST")},
+		}
+		if strategy != "" {
+			headers = append(headers, &configPb.HeaderValue{Key: "routing-strategy", RawValue: []byte(strategy)})
+		}
+		return &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_RequestHeaders{
+				RequestHeaders: &extProcPb.HttpHeaders{
+					Headers: &configPb.HeaderMap{Headers: headers},
+				},
+			},
+		}
+	}
+	makeReqBody := func(body string) *extProcPb.ProcessingRequest {
+		return &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_RequestBody{
+				RequestBody: &extProcPb.HttpBody{Body: []byte(body), EndOfStream: true},
+			},
+		}
+	}
+	makeRespHeaders := func(statusCode string, eos bool) *extProcPb.ProcessingRequest {
+		return &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_ResponseHeaders{
+				ResponseHeaders: &extProcPb.HttpHeaders{
+					Headers: &configPb.HeaderMap{
+						Headers: []*configPb.HeaderValue{{Key: ":status", RawValue: []byte(statusCode)}},
+					},
+					EndOfStream: eos,
+				},
+			},
+		}
+	}
+	makeRespBody := func(body string, eos bool) *extProcPb.ProcessingRequest {
+		return &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_ResponseBody{
+				ResponseBody: &extProcPb.HttpBody{Body: []byte(body), EndOfStream: eos},
+			},
+		}
+	}
+
+	// 1. Unknown client-supplied model name 400 -> zero aibrix_perf_* series created.
+	srvUnknown := &mockProcessServer{ctx: context.Background()}
+	srvUnknown.On("Recv").Return(makeReqHeaders(PathChatCompletions, "random"), nil).Once()
+	srvUnknown.On("Send", mock.Anything).Return(nil).Once()
+	srvUnknown.On("Recv").Return(makeReqBody(`{"model":"unknown-client-model","messages":[{"role":"user","content":"hi"}]}`), nil).Once()
+	var unknownResp *extProcPb.ProcessingResponse
+	srvUnknown.On("Send", mock.Anything).Run(func(args mock.Arguments) {
+		unknownResp = args.Get(0).(*extProcPb.ProcessingResponse)
+	}).Return(nil).Once()
+	srvUnknown.On("Recv").Return((*extProcPb.ProcessingRequest)(nil), io.EOF).Once()
+	require.ErrorIs(t, s.Process(srvUnknown), io.EOF)
+	require.NotNil(t, unknownResp.GetImmediateResponse())
+	require.Equal(t, envoyTypePb.StatusCode_BadRequest, unknownResp.GetImmediateResponse().GetStatus().GetCode())
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	require.Empty(t, mfs)
+
+	// 2. Explicit 0/0 tokens on non-streaming and streaming -> recorded as observed, not missing.
+	srvZeroNonStream := &mockProcessServer{ctx: context.Background()}
+	srvZeroNonStream.On("Recv").Return(makeReqHeaders(PathChatCompletions, "random"), nil).Once()
+	srvZeroNonStream.On("Send", mock.Anything).Return(nil).Once()
+	srvZeroNonStream.On("Recv").Return(makeReqBody(`{"model":"m-ok","messages":[{"role":"user","content":"hi"}]}`), nil).Once()
+	srvZeroNonStream.On("Send", mock.Anything).Return(nil).Once()
+	srvZeroNonStream.On("Recv").Return(makeRespHeaders("200", false), nil).Once()
+	srvZeroNonStream.On("Send", mock.Anything).Return(nil).Once()
+	srvZeroNonStream.On("Recv").Return(makeRespBody(`{"model":"m-ok","usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}`, true), nil).Once()
+	srvZeroNonStream.On("Send", mock.Anything).Return(nil).Once()
+	require.NoError(t, s.Process(srvZeroNonStream))
+
+	srvZeroStream := &mockProcessServer{ctx: context.Background()}
+	srvZeroStream.On("Recv").Return(makeReqHeaders(PathChatCompletions, "random"), nil).Once()
+	srvZeroStream.On("Send", mock.Anything).Return(nil).Once()
+	srvZeroStream.On("Recv").Return(makeReqBody(`{"model":"m-ok","stream":true,"messages":[{"role":"user","content":"hi"}]}`), nil).Once()
+	srvZeroStream.On("Send", mock.Anything).Return(nil).Once()
+	srvZeroStream.On("Recv").Return(makeRespHeaders("200", false), nil).Once()
+	srvZeroStream.On("Send", mock.Anything).Return(nil).Once()
+	srvZeroStream.On("Recv").Return(makeRespBody("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}\n\ndata: [DONE]\n\n", true), nil).Once()
+	srvZeroStream.On("Send", mock.Anything).Return(nil).Once()
+	require.NoError(t, s.Process(srvZeroStream))
+
+	// 3. Anthropic /v1/messages streaming: message_start + message_delta with "input_tokens": null
+	// preserves PromptTokens=25 and OutputTokens=12.
+	srvAnthropic := &mockProcessServer{ctx: context.Background()}
+	srvAnthropic.On("Recv").Return(makeReqHeaders(PathMessages, "random"), nil).Once()
+	srvAnthropic.On("Send", mock.Anything).Return(nil).Once()
+	srvAnthropic.On("Recv").Return(makeReqBody(`{"model":"m-ok","stream":true,"max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`), nil).Once()
+	srvAnthropic.On("Send", mock.Anything).Return(nil).Once()
+	srvAnthropic.On("Recv").Return(makeRespHeaders("200", false), nil).Once()
+	srvAnthropic.On("Send", mock.Anything).Return(nil).Once()
+	srvAnthropic.On("Recv").Return(makeRespBody("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":25,\"output_tokens\":1}}}\n\n", false), nil).Once()
+	srvAnthropic.On("Send", mock.Anything).Return(nil).Once()
+	srvAnthropic.On("Recv").Return(makeRespBody("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":null,\"output_tokens\":12}}\n\n", true), nil).Once()
+	srvAnthropic.On("Send", mock.Anything).Return(nil).Once()
+	require.NoError(t, s.Process(srvAnthropic))
+
+	// 4. OpenAI /v1/responses non-streaming using input_tokens / output_tokens.
+	srvResponses := &mockProcessServer{ctx: context.Background()}
+	srvResponses.On("Recv").Return(makeReqHeaders(PathResponses, "random"), nil).Once()
+	srvResponses.On("Send", mock.Anything).Return(nil).Once()
+	srvResponses.On("Recv").Return(makeReqBody(`{"model":"m-ok","input":"hi"}`), nil).Once()
+	srvResponses.On("Send", mock.Anything).Return(nil).Once()
+	srvResponses.On("Recv").Return(makeRespHeaders("200", false), nil).Once()
+	srvResponses.On("Send", mock.Anything).Return(nil).Once()
+	srvResponses.On("Recv").Return(makeRespBody(`{"id":"resp_1","model":"m-ok","usage":{"input_tokens":14,"output_tokens":7,"total_tokens":21}}`, true), nil).Once()
+	srvResponses.On("Send", mock.Anything).Return(nil).Once()
+	require.NoError(t, s.Process(srvResponses))
+
+	// 5. SSE line buffer overflow (> maxStreamBufferSize) -> response_overflow missing.
+	srvSSEOverflow := &mockProcessServer{ctx: context.Background()}
+	srvSSEOverflow.On("Recv").Return(makeReqHeaders(PathChatCompletions, "random"), nil).Once()
+	srvSSEOverflow.On("Send", mock.Anything).Return(nil).Once()
+	srvSSEOverflow.On("Recv").Return(makeReqBody(`{"model":"m-ok","stream":true,"messages":[{"role":"user","content":"hi"}]}`), nil).Once()
+	srvSSEOverflow.On("Send", mock.Anything).Return(nil).Once()
+	srvSSEOverflow.On("Recv").Return(makeRespHeaders("200", false), nil).Once()
+	srvSSEOverflow.On("Send", mock.Anything).Return(nil).Once()
+	oversizedLine := "data: " + strings.Repeat("x", maxStreamBufferSize+128)
+	srvSSEOverflow.On("Recv").Return(makeRespBody(oversizedLine, false), nil).Once()
+	srvSSEOverflow.On("Send", mock.Anything).Return(nil).Once()
+	srvSSEOverflow.On("Recv").Return(makeRespBody("data: [DONE]\n\n", true), nil).Once()
+	srvSSEOverflow.On("Send", mock.Anything).Return(nil).Once()
+	require.NoError(t, s.Process(srvSSEOverflow))
+
+	// 6. Headers-only 204 (EndOfStream=true) -> status="success", missing usage.
+	srv204 := &mockProcessServer{ctx: context.Background()}
+	srv204.On("Recv").Return(makeReqHeaders(PathChatCompletions, "random"), nil).Once()
+	srv204.On("Send", mock.Anything).Return(nil).Once()
+	srv204.On("Recv").Return(makeReqBody(`{"model":"m-ok","messages":[{"role":"user","content":"hi"}]}`), nil).Once()
+	srv204.On("Send", mock.Anything).Return(nil).Once()
+	srv204.On("Recv").Return(makeRespHeaders("204", true), nil).Once()
+	srv204.On("Send", mock.Anything).Return(nil).Once()
+	require.NoError(t, s.Process(srv204))
+
+	// 7. Panic after RequestBody tracking (on Process goroutine via srv.Send) -> Process recovers to Internal and records error completion (1:1 conservation).
+	srvPanic := &mockProcessServer{ctx: context.Background()}
+	srvPanic.On("Recv").Return(makeReqHeaders(PathChatCompletions, "random"), nil).Once()
+	srvPanic.On("Send", mock.Anything).Return(nil).Once()
+	srvPanic.On("Recv").Return(makeReqBody(`{"model":"m-ok","messages":[{"role":"user","content":"hi"}]}`), nil).Once()
+	srvPanic.On("Send", mock.Anything).Run(func(mock.Arguments) {
+		panic("boom")
+	}).Return(nil).Once()
+	err = s.Process(srvPanic)
+	require.Error(t, err)
+	require.Equal(t, codes.Internal, status.Code(err))
+
+	// Conservation: 7 valid m-ok arrivals == 7 completions; 0 unknown-client-model series.
+	require.InDelta(t, 7.0, gatherPerfCounterSum(t, reg, "aibrix_perf_requests_arrived_total", nil), 1e-6)
+	require.InDelta(t, 7.0, gatherPerfCounterSum(t, reg, "aibrix_perf_requests_completed_total", nil), 1e-6)
+	require.InDelta(t, 0.0, gatherPerfCounterSum(t, reg, "aibrix_perf_requests_arrived_total", map[string]string{"model": "unknown-client-model"}), 1e-6)
+	require.InDelta(t, 6.0, gatherPerfCounterSum(t, reg, "aibrix_perf_requests_completed_total", map[string]string{
+		"model": "m-ok", "status": "success",
+	}), 1e-6)
+	require.InDelta(t, 1.0, gatherPerfCounterSum(t, reg, "aibrix_perf_requests_completed_total", map[string]string{
+		"model": "m-ok", "status": "error",
+	}), 1e-6)
+
+	// Tokens: srvZeroNonStream (0/0) + srvZeroStream (0/0) + srvAnthropic (25/12) + srvResponses (14/7) => input=39, output=19.
+	require.InDelta(t, 39.0, gatherPerfCounterSum(t, reg, "aibrix_perf_tokens_total", map[string]string{
+		"model": "m-ok", "token_type": "input",
+	}), 1e-6)
+	require.InDelta(t, 19.0, gatherPerfCounterSum(t, reg, "aibrix_perf_tokens_total", map[string]string{
+		"model": "m-ok", "token_type": "output",
+	}), 1e-6)
+	require.Equal(t, uint64(4), gatherPerfHistogramCount(t, reg, "aibrix_perf_input_tokens", "m-ok"))
+	require.Equal(t, uint64(4), gatherPerfHistogramCount(t, reg, "aibrix_perf_output_tokens", "m-ok"))
+
+	// Data quality: 4 observed (2x zero + Anthropic + Responses), 1 missing (204), 1 response_overflow (SSE).
+	require.InDelta(t, 4.0, gatherPerfCounterSum(t, reg, "aibrix_perf_field_observation_total", map[string]string{
+		"model": "m-ok", "field": "usage", "source": "engine_usage", "status": "observed",
+	}), 1e-6)
+	require.InDelta(t, 1.0, gatherPerfCounterSum(t, reg, "aibrix_perf_field_observation_total", map[string]string{
+		"model": "m-ok", "field": "usage", "source": "engine_usage", "status": "missing",
+	}), 1e-6)
+	require.InDelta(t, 1.0, gatherPerfCounterSum(t, reg, "aibrix_perf_field_observation_total", map[string]string{
+		"model": "m-ok", "field": "usage", "source": "response_overflow", "status": "missing",
+	}), 1e-6)
 }

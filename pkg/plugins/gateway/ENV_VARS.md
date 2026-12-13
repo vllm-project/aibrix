@@ -87,6 +87,16 @@ between callers in this mode.
 
 ---
 
+## Performance Telemetry Collector (`telemetry/`)
+
+Opt-in, strategy-independent Phase 0 performance telemetry exporting low-cardinality native Prometheus metrics (`aibrix_perf_*`). Always-on scrape-time capacity (`aibrix_gateway_ready_replicas`) is exported independently by the cache with zero request-path cost.
+
+| Variable | Type | Default | Description | Source |
+|---|---|---|---|---|
+| `AIBRIX_PERF_COLLECTOR_ENABLED` | bool | `false` | Master switch for the performance telemetry collector. When `false`, the gateway registers zero `aibrix_perf_*` Prometheus series and performs zero per-request collector callbacks. | [cmd/plugins/main.go](../../../cmd/plugins/main.go), [telemetry/config.go](telemetry/config.go) |
+
+---
+
 ## Pod Blacklist (`blacklist/`)
 
 How the gateway stops routing to a broken or overloaded pod is described in [blacklist/README.md](blacklist/README.md).

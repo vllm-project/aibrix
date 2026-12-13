@@ -185,6 +185,22 @@ type RoutingContext struct {
 	// flipping processState.isRespError.
 	RespError bool
 
+	// ResponseOverflowed is true when a response exceeded its gateway buffer cap
+	// (oversized non-streamed pass-through or oversized SSE line drop) so token
+	// usage could not be extracted even though the HTTP response completed 2xx.
+	ResponseOverflowed bool
+
+	// HasInputTokens and HasOutputTokens record whether the response usage
+	// payload explicitly included prompt/input or completion/output token counts
+	// (distinguishing an omitted field on e.g. /v1/embeddings from a genuine 0).
+	HasInputTokens  bool
+	HasOutputTokens bool
+
+	// GatewayQueueWait records requester-side time spent waiting in queueRouter.Route
+	// when a queue router is active for the model.
+	GatewayQueueWait    time.Duration
+	HasGatewayQueueWait bool
+
 	// PrefixMatchText is the prefix-match key prefix-matching policies hash: the
 	// prompt fields of a JSON body as canonical text (util.PromptText.Key). The gateway
 	// sets it for every JSON request, alongside Message, which holds the same prompt as
@@ -699,6 +715,11 @@ func (r *RoutingContext) reset(ctx context.Context, algorithms RoutingAlgorithm,
 	r.N = 0
 	r.BestOf = 0
 	r.RespError = false
+	r.ResponseOverflowed = false
+	r.HasInputTokens = false
+	r.HasOutputTokens = false
+	r.GatewayQueueWait = 0
+	r.HasGatewayQueueWait = false
 
 	r.Span = nil
 	r.RespHeaders = map[string]string{}
