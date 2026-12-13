@@ -2,7 +2,7 @@ apiVersion: gateway.networking.k8s.io/v1beta1
 kind: ReferenceGrant
 metadata:
   name: qwen2-5-omni-3b-gateway
-  namespace: omni-storm-poc
+  namespace: default
 spec:
   from:
     - group: gateway.networking.k8s.io
@@ -31,7 +31,7 @@ spec:
               value: qwen2-5-omni-3b
       backendRefs:
         - name: qwen2-5-omni-3b
-          namespace: omni-storm-poc
+          namespace: default
           port: 8000
       timeouts:
         request: 120s
