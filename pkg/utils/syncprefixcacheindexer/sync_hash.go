@@ -213,6 +213,13 @@ type ContextData struct {
 	// blockSizeFromMulti is set once blockSize comes from a multi-block event.
 	// Guarded by mappingMu.
 	blockSizeFromMulti bool
+
+	// adapterLoraID is the unsalted LoraID of a context that KV events filled
+	// under a cache_salt (see CacheSaltedLoraID); hasAdapterLoraID is set once
+	// it is known. Blocks vLLM stores later for a salted request find their
+	// context through it (see parentSaltedContext).
+	adapterLoraID    atomic.Int64
+	hasAdapterLoraID atomic.Bool
 }
 
 // SyncPrefixHashTable is the main structure
@@ -413,10 +420,28 @@ func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 	if event.LoraName != "" {
 		ctx.LoraID = LoraIDFromName(event.LoraName)
 	}
-	ctx.LoraID = CacheSaltedLoraID(ctx.LoraID, event.CacheSalt)
+	adapterLoraID := ctx.LoraID
+	// SGLang names the salt in every event; vLLM only among the extra keys of
+	// a request's first block, and its later blocks inherit the salted context
+	// from their parent (see parentSaltedContext).
+	vllmSalt := vllmCacheSalt(event)
+	salt := event.CacheSalt
+	if salt == "" {
+		salt = vllmSalt
+	}
+	ctx.LoraID = CacheSaltedLoraID(ctx.LoraID, salt)
+	if salt == "" && event.ParentBlockHash != nil {
+		if inherited, ok := s.parentSaltedContext(event.ModelName, adapterLoraID, *event.ParentBlockHash); ok {
+			ctx = inherited
+		}
+	}
 
 	// Get or create context data
 	contextData := s.getOrCreateContextData(ctx)
+	if salt != "" && !contextData.hasAdapterLoraID.Load() {
+		contextData.adapterLoraID.Store(adapterLoraID)
+		contextData.hasAdapterLoraID.Store(true)
+	}
 
 	// First, acquire mapping lock to check what needs to be done
 	contextData.mappingMu.Lock()
@@ -486,10 +511,10 @@ func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 		// Compute AIBrix hash
 		blockTokens := s.getBlockTokens(event, i)
 		aibrixHash := s.computeHash(parentAibrixHash, blockTokens)
-		if extra := blockExtraKeys(event, i); extra != nil {
+		if extra := blockExtraKeys(event, i, vllmSalt); extra != nil {
 			// The gateway hashes a request's tokens only, so a block the engine
-			// keyed by an image, a cache_salt or prompt embeds must not be found
-			// by tokens alone: a request with another image renders to the same
+			// keyed by an image or prompt embeds must not be found by tokens
+			// alone: a request with another image renders to the same
 			// placeholder tokens but cannot reuse this block. The blocks that
 			// chain from it differ too.
 			aibrixHash = s.computeExtraKeysHash(aibrixHash, extra)
@@ -939,18 +964,85 @@ func (s *SyncPrefixHashTable) computeHash(parentHash uint64, blockTokens []byte)
 	return digest.Sum64()
 }
 
+// vllmCacheSalt returns the cache_salt vLLM names among the extra keys of a
+// request's first block, or "" when there is none. vLLM publishes the first
+// block's keys as the adapter name, then (mm_identifier, offset) pairs, then
+// the salt, then prompt-embeds digests, so the salt is the bare string after
+// the adapter name. A block with a parent is never a request's first block.
+func vllmCacheSalt(event BlockStored) string {
+	if event.ParentBlockHash != nil || len(event.ExtraKeys) == 0 {
+		return ""
+	}
+	skipAdapter := event.LoraName != ""
+	salt := ""
+	for _, key := range event.ExtraKeys[0] {
+		name, ok := key.(string)
+		if !ok {
+			continue
+		}
+		if skipAdapter && name == event.LoraName {
+			skipAdapter = false
+			continue
+		}
+		salt = name
+	}
+	return salt
+}
+
+// parentSaltedContext returns the salted context of adapterLoraID in model that
+// indexed the engine block parent, if parent is not in the unsalted one. vLLM
+// names a request's cache_salt only with its first block, and the blocks it
+// stores later for the request chain from a block it stored under the salt.
+func (s *SyncPrefixHashTable) parentSaltedContext(model string, adapterLoraID int64, parent int64) (ModelContext, bool) {
+	s.blockIndexMu.RLock()
+	contexts := append([]ModelContext(nil), s.blockIndex[parent]...)
+	s.blockIndexMu.RUnlock()
+
+	var salted []ModelContext
+	for _, ctx := range contexts {
+		if ctx.ModelName != model {
+			continue
+		}
+		if ctx.LoraID == adapterLoraID {
+			return ModelContext{}, false
+		}
+		salted = append(salted, ctx)
+	}
+	for _, ctx := range salted {
+		value, ok := s.contextMap.Load(ctx)
+		if !ok {
+			continue
+		}
+		data := value.(*ContextData)
+		if data.hasAdapterLoraID.Load() && data.adapterLoraID.Load() == adapterLoraID {
+			return ctx, true
+		}
+	}
+	return ModelContext{}, false
+}
+
 // blockExtraKeys returns the encoded extra keys of block i that make it a
 // different cache entry from its tokens alone, or nil when there are none.
-// The adapter name is dropped: the index already keeps adapter blocks under
-// their own context (see LoraIDFromName), and adapter requests hash tokens only.
-func blockExtraKeys(event BlockStored, i int) []byte {
+// The adapter name and the first block's cache_salt (salt, see vllmCacheSalt)
+// are dropped: the index keeps such blocks under their own context (see
+// LoraIDFromName and CacheSaltedLoraID), as requests are on the routing side.
+func blockExtraKeys(event BlockStored, i int, salt string) []byte {
 	if i >= len(event.ExtraKeys) || len(event.ExtraKeys[i]) == 0 {
 		return nil
 	}
+	skipAdapter := event.LoraName != ""
+	skipSalt := i == 0 && salt != ""
 	keys := make([]interface{}, 0, len(event.ExtraKeys[i]))
 	for _, key := range event.ExtraKeys[i] {
-		if name, ok := key.(string); ok && event.LoraName != "" && name == event.LoraName {
-			continue
+		if name, ok := key.(string); ok {
+			if skipAdapter && name == event.LoraName {
+				skipAdapter = false
+				continue
+			}
+			if skipSalt && name == salt {
+				skipSalt = false
+				continue
+			}
 		}
 		keys = append(keys, key)
 	}

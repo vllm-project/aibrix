@@ -637,30 +637,17 @@ func (k *kvSyncPrefixCacheRouter) indexContext(model string) (string, int64) {
 }
 
 // requestIndexContext is indexContext for one request: it also scopes the
-// context by the request's cache_salt when the model's pods run SGLang, which
-// keys its radix tree by the salt and names it in each BlockStored event (see
-// syncindexer.CacheSaltedLoraID). vLLM carries the salt only inside its
-// extra_keys, which the index does not read yet, so its requests keep the
-// unsalted context rather than never matching.
-func (k *kvSyncPrefixCacheRouter) requestIndexContext(ctx *types.RoutingContext, model string, readyPodList types.PodList) (string, int64) {
+// context by the request's cache_salt. SGLang names the salt in each
+// BlockStored event and vLLM among the extra keys of a request's first block;
+// the index keeps the blocks of both under the salted context (see
+// syncindexer.CacheSaltedLoraID), so a request matches only blocks cached
+// under its own salt.
+func (k *kvSyncPrefixCacheRouter) requestIndexContext(ctx *types.RoutingContext, model string) (string, int64) {
 	indexModel, loraID := k.indexContext(model)
-	if salt := requestCacheSalt(ctx.ReqBody); salt != "" && k.runsOnSGLang(ctx.Model, readyPodList.All()) {
+	if salt := requestCacheSalt(ctx.ReqBody); salt != "" {
 		loraID = syncindexer.CacheSaltedLoraID(loraID, salt)
 	}
 	return indexModel, loraID
-}
-
-// runsOnSGLang reports whether model runs on SGLang. A configured tokenizer
-// endpoint with AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENGINE set names the
-// engine for the model, as it does for the tokenizer pool; otherwise the
-// pods' engines decide (see runsOnSGLang).
-func (k *kvSyncPrefixCacheRouter) runsOnSGLang(model string, pods []*v1.Pod) bool {
-	if pool, ok := k.tokenizerPool.(interface{ ConfiguredEngine(string) string }); ok {
-		if engine := pool.ConfiguredEngine(model); engine != "" {
-			return engine == sglangEngine
-		}
-	}
-	return runsOnSGLang(pods)
 }
 
 // requestCacheSalt returns the top-level "cache_salt" string of a request body,
@@ -680,21 +667,6 @@ func requestCacheSalt(body []byte) string {
 	return salt
 }
 
-// runsOnSGLang reports whether most of the pods that run a known engine run
-// SGLang, the same rule the tokenizer pool uses to pick the tokenize API.
-func runsOnSGLang(pods []*v1.Pod) bool {
-	var sglang, vllm int
-	for _, pod := range pods {
-		switch podEngine(pod) {
-		case sglangEngine:
-			sglang++
-		case vllmEngine:
-			vllm++
-		}
-	}
-	return sglang > vllm
-}
-
 func (k *kvSyncPrefixCacheRouter) PostRouteUpdate(ctx *types.RoutingContext, readyPodList types.PodList, targetPod *v1.Pod) error {
 	pods := readyPodList.All()
 	modelName := ctx.Model
@@ -710,7 +682,7 @@ func (k *kvSyncPrefixCacheRouter) PostRouteUpdate(ctx *types.RoutingContext, rea
 	if k.syncIndexer == nil {
 		return fmt.Errorf("sync indexer not available for KV sync routing")
 	}
-	indexModel, loraID := k.requestIndexContext(ctx, modelName, readyPodList)
+	indexModel, loraID := k.requestIndexContext(ctx, modelName)
 	_, prefixHashes := k.matchPrefixList(ctx, readyPodList, tokens, indexModel, loraID, false)
 	if len(prefixHashes) == 0 {
 		return nil
@@ -874,7 +846,7 @@ func (k *kvSyncPrefixCacheRouter) matchForCandidates(ctx *types.RoutingContext, 
 		modelName, _ = constants.ModelNameFromMetadata(pods[0].Labels, pods[0].Annotations)
 	}
 
-	indexModel, loraID := k.requestIndexContext(ctx, modelName, readyPodList)
+	indexModel, loraID := k.requestIndexContext(ctx, modelName)
 
 	tokens, err := k.tokenize(ctx, readyPodList)
 	if err != nil {
@@ -898,7 +870,7 @@ func (k *kvSyncPrefixCacheRouter) scoreAll(ctx *types.RoutingContext, readyPodLi
 		modelName, _ = constants.ModelNameFromMetadata(pods[0].Labels, pods[0].Annotations)
 	}
 
-	indexModel, loraID := k.requestIndexContext(ctx, modelName, readyPodList)
+	indexModel, loraID := k.requestIndexContext(ctx, modelName)
 
 	tokens, err := k.tokenize(ctx, readyPodList)
 	if err != nil {
@@ -1224,7 +1196,7 @@ func (k *kvSyncPrefixCacheRouter) Route(ctx *types.RoutingContext, readyPodList 
 		}
 	}()
 
-	indexModel, loraID := k.requestIndexContext(ctx, modelName, readyPodList)
+	indexModel, loraID := k.requestIndexContext(ctx, modelName)
 
 	tokens, err := k.tokenize(ctx, readyPodList)
 	if err != nil {

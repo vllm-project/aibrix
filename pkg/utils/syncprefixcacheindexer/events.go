@@ -51,7 +51,9 @@ type BlockStored struct {
 	// absent): multimodal item identifiers, the request's cache_salt on the
 	// first block, prompt-embeds digests and the LoRA name. The engine folds
 	// them into the block hash, so blocks that share tokens but not extra keys
-	// are different cache entries.
+	// are different cache entries. The salt scopes the context like CacheSalt
+	// (later blocks inherit it through ParentBlockHash); the other keys, bar
+	// the LoRA name, are mixed into the block hash.
 	ExtraKeys [][]interface{}
 
 	// Source pod that stored these blocks

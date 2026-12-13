@@ -49,7 +49,6 @@ func TestExtraKeysBlocksDoNotMatchByTokensAlone(t *testing.T) {
 		{name: "no extra keys", wantMatch: true},
 		{name: "nil per block", extra: [][]interface{}{nil}, wantMatch: true},
 		{name: "image item", extra: [][]interface{}{{[]interface{}{"img-sha-a", int64(0)}}}},
-		{name: "cache salt", extra: [][]interface{}{{"tenant-a"}}},
 		{name: "prompt embeds", extra: [][]interface{}{{[]byte{0xde, 0xad}}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -62,6 +61,108 @@ func TestExtraKeysBlocksDoNotMatchByTokensAlone(t *testing.T) {
 				t.Fatalf("pod-a matched=%v (%v), want %v", got, matches, tc.wantMatch)
 			}
 		})
+	}
+}
+
+// vLLM names a request's cache_salt in the first block's extra keys. The index
+// keeps such blocks under the salted context (CacheSaltedLoraID), the same one
+// the gateway forms from a request's cache_salt, so only requests with that
+// salt match them.
+func TestExtraKeysCacheSaltScopesContext(t *testing.T) {
+	pods := map[string]struct{}{"ns/pod-a": {}}
+	for _, tc := range []struct {
+		name     string
+		loraName string
+		extra    [][]interface{}
+	}{
+		{name: "salt only", extra: [][]interface{}{{"tenant-a"}}},
+		{name: "adapter and salt", loraName: "adapter-1", extra: [][]interface{}{{"adapter-1", "tenant-a"}}},
+		{name: "salt equal to the adapter name", loraName: "tenant-a", extra: [][]interface{}{{"tenant-a", "tenant-a"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			table := NewSyncPrefixHashTable()
+			defer table.Close()
+			storeOneBlock(t, table, "ns/pod-a", 101, tc.loraName, tc.extra)
+
+			base := LoraIDFromName(tc.loraName)
+			match := func(loraID int64) int {
+				matches, _ := table.MatchPrefix("m", loraID, extraKeysTestBlock, pods)
+				return matches["ns/pod-a"]
+			}
+			if got := match(CacheSaltedLoraID(base, "tenant-a")); got != 100 {
+				t.Fatalf("same-salt request scored %d, want 100", got)
+			}
+			if got := match(CacheSaltedLoraID(base, "tenant-b")); got != 0 {
+				t.Fatalf("other-salt request scored %d, want 0", got)
+			}
+			if got := match(base); got != 0 {
+				t.Fatalf("unsalted request scored %d, want 0", got)
+			}
+		})
+	}
+}
+
+// vLLM sends the salt only with a request's first block. Blocks it stores
+// later for the same request chain from a salted block, so they belong to the
+// salted context too and extend the same-salt match.
+func TestExtraKeysCacheSaltInheritedThroughParent(t *testing.T) {
+	table := NewSyncPrefixHashTable()
+	defer table.Close()
+	second := []byte{0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0, 7, 0, 0, 0, 8}
+	storeOneBlock(t, table, "ns/pod-a", 101, "", [][]interface{}{{"tenant-a"}})
+	parent := int64(101)
+	if err := table.ProcessBlockStored(BlockStored{
+		BlockHashes:     []int64{102},
+		ParentBlockHash: &parent,
+		Tokens:          [][]byte{second},
+		ModelName:       "m",
+		LoraID:          -1,
+		GroupIdx:        -1,
+		SourcePod:       "ns/pod-a",
+	}); err != nil {
+		t.Fatalf("ProcessBlockStored: %v", err)
+	}
+
+	prompt := append(append([]byte{}, extraKeysTestBlock...), second...)
+	pods := map[string]struct{}{"ns/pod-a": {}}
+	matches, _ := table.MatchPrefix("m", CacheSaltedLoraID(-1, "tenant-a"), prompt, pods)
+	if matches["ns/pod-a"] != 100 {
+		t.Fatalf("same-salt request over both blocks: %v, want 100", matches)
+	}
+	matches, _ = table.MatchPrefix("m", -1, prompt, pods)
+	if matches["ns/pod-a"] != 0 {
+		t.Fatalf("unsalted request matched salted blocks: %v", matches)
+	}
+
+	// Removing the child finds it in the salted context it was stored under.
+	if err := table.ProcessBlockRemoved(BlockRemoved{BlockHashes: []int64{102}, ModelName: "m", SourcePod: "ns/pod-a"}); err != nil {
+		t.Fatalf("ProcessBlockRemoved: %v", err)
+	}
+	matches, _ = table.MatchPrefix("m", CacheSaltedLoraID(-1, "tenant-a"), prompt, pods)
+	if matches["ns/pod-a"] != 50 {
+		t.Fatalf("after removing the second block: %v, want 50", matches)
+	}
+}
+
+// An image in a salted first block still keeps the block apart from the same
+// tokens with another image, under the same salt.
+func TestExtraKeysCacheSaltWithImageStaysImageScoped(t *testing.T) {
+	table := NewSyncPrefixHashTable()
+	defer table.Close()
+	storeOneBlock(t, table, "ns/pod-a", 101, "", [][]interface{}{{[]interface{}{"img-a", int64(0)}, "tenant-a"}})
+
+	matches, _ := table.MatchPrefix("m", CacheSaltedLoraID(-1, "tenant-a"), extraKeysTestBlock, map[string]struct{}{"ns/pod-a": {}})
+	if matches["ns/pod-a"] != 0 {
+		t.Fatalf("image block matched by tokens alone: %v", matches)
+	}
+	storeOneBlock(t, table, "ns/pod-b", 102, "", [][]interface{}{{[]interface{}{"img-b", int64(0)}, "tenant-a"}})
+	value, ok := table.contextMap.Load(ModelContext{ModelName: "m", LoraID: CacheSaltedLoraID(-1, "tenant-a")})
+	if !ok {
+		t.Fatal("salted context not created")
+	}
+	mapping := value.(*ContextData).hashMapping.engineToAibrix
+	if mapping[101] == mapping[102] {
+		t.Fatalf("blocks for different images share index entry %d", mapping[101])
 	}
 }
 

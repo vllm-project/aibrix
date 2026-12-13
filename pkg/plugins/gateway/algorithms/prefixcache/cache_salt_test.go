@@ -45,16 +45,6 @@ func TestRequestCacheSalt(t *testing.T) {
 	}
 }
 
-func TestRunsOnSGLang(t *testing.T) {
-	sg := sglangPod("a", "10.0.0.1", "30000")
-	vl := sglangPod("b", "10.0.0.2", "8000")
-	vl.Labels = map[string]string{constants.ModelLabelEngine: "vllm"}
-	assert.True(t, runsOnSGLang([]*v1.Pod{sg}))
-	assert.False(t, runsOnSGLang([]*v1.Pod{vl}))
-	assert.False(t, runsOnSGLang(nil))
-	assert.False(t, runsOnSGLang([]*v1.Pod{sg, vl}), "a tie goes to vLLM, as in the tokenizer pool")
-}
-
 // An SGLang pod that cached a prompt under a cache_salt scores only for requests
 // with that salt.
 func TestKVSyncSGLangCacheSalt(t *testing.T) {
@@ -89,4 +79,56 @@ func TestKVSyncSGLangCacheSalt(t *testing.T) {
 	assert.InDelta(t, 100.0, score(`{"model":"sglang-model","prompt":"x","cache_salt":"tenant-a"}`), 0.01)
 	assert.Equal(t, 0.0, score(`{"model":"sglang-model","prompt":"x"}`))
 	assert.Equal(t, 0.0, score(`{"model":"sglang-model","prompt":"x","cache_salt":"tenant-b"}`))
+}
+
+// A vLLM pod names a request's cache_salt in the first block's extra keys and
+// chains later blocks from it. The pod scores only for requests with that salt,
+// over the whole prompt.
+func TestKVSyncVLLMCacheSalt(t *testing.T) {
+	ids := []int{2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008}
+	vllmPod := func(name, ip string) *v1.Pod {
+		pod := sglangPod(name, ip, "8000")
+		pod.Labels = map[string]string{constants.ModelLabelEngine: "vllm"}
+		return pod
+	}
+	readyPods := []*v1.Pod{vllmPod("pod1", "10.0.0.1"), vllmPod("pod2", "10.0.0.2")}
+	store := cache.NewWithPodsForTest(readyPods, "vllm-model")
+
+	syncIndexer := syncindexer.NewSyncPrefixHashTable()
+	t.Cleanup(syncIndexer.Close)
+	require.NoError(t, syncIndexer.ProcessBlockStored(syncindexer.BlockStored{
+		BlockHashes: []int64{9000},
+		Tokens:      [][]byte{tokenizer.IntToByteArray(ids[:4])},
+		ModelName:   "vllm-model",
+		LoraID:      -1,
+		GroupIdx:    -1,
+		SourcePod:   "default/pod1",
+		ExtraKeys:   [][]interface{}{{"tenant-a"}},
+	}))
+	parent := int64(9000)
+	require.NoError(t, syncIndexer.ProcessBlockStored(syncindexer.BlockStored{
+		BlockHashes:     []int64{9001},
+		ParentBlockHash: &parent,
+		Tokens:          [][]byte{tokenizer.IntToByteArray(ids[4:])},
+		ModelName:       "vllm-model",
+		LoraID:          -1,
+		GroupIdx:        -1,
+		SourcePod:       "default/pod1",
+	}))
+
+	k := &kvSyncPrefixCacheRouter{cache: store, syncIndexer: syncIndexer}
+	score := func(body string) float64 {
+		ctx := types.NewRoutingContext(context.Background(), RouterPrefixCache, "vllm-model", "", "req", "")
+		t.Cleanup(ctx.Delete)
+		ctx.ReqPath = "/v1/completions"
+		ctx.ReqBody = []byte(body)
+		ctx.SetPrefixTokens(tokenizer.IntToByteArray(ids))
+		scores, _, err := k.ScoreAll(ctx, &utils.PodArray{Pods: readyPods})
+		require.NoError(t, err)
+		return scores[0]
+	}
+
+	assert.InDelta(t, 100.0, score(`{"model":"vllm-model","prompt":"x","cache_salt":"tenant-a"}`), 0.01)
+	assert.Equal(t, 0.0, score(`{"model":"vllm-model","prompt":"x"}`))
+	assert.Equal(t, 0.0, score(`{"model":"vllm-model","prompt":"x","cache_salt":"tenant-b"}`))
 }

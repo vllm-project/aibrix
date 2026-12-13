@@ -1216,27 +1216,3 @@ func TestConfiguredEndpointEntryFollowsPodEngine(t *testing.T) {
 	pool.addTokenizerLocked("llama2-7b", "http://tokenizer:8000", "", vllmEngine, nil, nil)
 	assert.False(t, pool.tokenizers["llama2-7b"].enginePerPods)
 }
-
-// The cache_salt scope follows the engine the tokenizer pool speaks to: a
-// configured endpoint's engine wins over the pods' labels.
-func TestKVSyncRunsOnSGLangHonorsConfiguredEngine(t *testing.T) {
-	vllmPod := createTestPod("vllm-1", "llama2-7b", "vllm", true)
-	sglangPod := createTestPod("sglang-a", "llama2-7b", "sglang", true)
-
-	router := func(cfg TokenizerPoolConfig) *kvSyncPrefixCacheRouter {
-		return &kvSyncPrefixCacheRouter{tokenizerPool: &TokenizerPool{config: cfg}}
-	}
-	fixedSGLang := router(TokenizerPoolConfig{FixedEndpoint: "http://tok:30000", ConfiguredEndpointEngine: sglangEngine})
-	assert.True(t, fixedSGLang.runsOnSGLang("llama2-7b", []*v1.Pod{&vllmPod}))
-
-	mappedVLLM := router(TokenizerPoolConfig{
-		ModelServiceMap:          map[string]string{"llama2-7b": "http://tok:8000"},
-		ConfiguredEndpointEngine: vllmEngine,
-	})
-	assert.False(t, mappedVLLM.runsOnSGLang("llama2-7b", []*v1.Pod{&sglangPod}))
-	assert.True(t, mappedVLLM.runsOnSGLang("other-model", []*v1.Pod{&sglangPod}), "no configured endpoint for this model")
-
-	discovered := router(TokenizerPoolConfig{ConfiguredEndpointEngine: vllmEngine})
-	assert.True(t, discovered.runsOnSGLang("llama2-7b", []*v1.Pod{&sglangPod}), "pod discovery follows the pods")
-	assert.True(t, (&kvSyncPrefixCacheRouter{}).runsOnSGLang("llama2-7b", []*v1.Pod{&sglangPod}))
-}

@@ -549,22 +549,6 @@ func (p *TokenizerPool) findEndpointForModel(model string, pods []*v1.Pod) (endp
 	return p.podEndpoint(pod, engine), pod.Status.PodIP, engine
 }
 
-// ConfiguredEngine returns ConfiguredEndpointEngine when a configured endpoint
-// (FixedEndpoint, or a ModelServiceMap entry for model) tokenizes model, and ""
-// otherwise. The model then runs on that engine, whatever its pods' labels say.
-func (p *TokenizerPool) ConfiguredEngine(model string) string {
-	if p.config.ConfiguredEndpointEngine == "" {
-		return ""
-	}
-	if p.config.FixedEndpoint != "" {
-		return p.config.ConfiguredEndpointEngine
-	}
-	if _, ok := p.config.ModelServiceMap[model]; ok {
-		return p.config.ConfiguredEndpointEngine
-	}
-	return ""
-}
-
 // podsTokenizeEngine returns the engine findEndpointForModel picks from the
 // ready pods of model, SGLang when more of them run it than vLLM and vLLM
 // otherwise, and whether any of them shows an engine at all. It does not
