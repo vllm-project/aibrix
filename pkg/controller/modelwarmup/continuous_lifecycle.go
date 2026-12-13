@@ -79,7 +79,7 @@ func (r *ModelWarmupReconciler) reconcileContinuous(
 
 	created := make([]*batchv1.Job, 0, len(plan.Create))
 	for _, action := range plan.Create {
-		job := r.jobForTarget(warmup, action.Target, revision, action.Attempt)
+		job := r.jobForTarget(warmup, action.Target, revision, action.Attempt, policies)
 		if err := ctrl.SetControllerReference(warmup, job, r.Scheme); err != nil {
 			return ctrl.Result{}, fmt.Errorf("set Continuous ModelWarmup owner on Job %s/%s: %w",
 				job.Namespace, job.Name, err)
