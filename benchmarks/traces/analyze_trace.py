@@ -14,7 +14,7 @@ into exact integer histograms.
 Usage:
     python3 analyze_trace.py TRACE [options]
 
-    --format {auto,burstgpt,azure_llm,azure_lmm,alibaba_genai,mooncake_jsonl,csv}
+    --format {auto,burstgpt,azure_llm,azure_lmm,alibaba_genai,chutes,mooncake_jsonl,csv}
     --bin SECONDS        arrival bin width (default 60)
     --cold-start SECONDS cold-start time used for the ramp metric (default 250)
     --time-unit {s,ms}   only for numeric timestamps (jsonl default ms)
@@ -26,8 +26,9 @@ Usage:
     --from-offset S --to-offset S   analyse only a window, in seconds from the first row
 
 Covers: BurstGPT CSV, Azure LLM Inference 2023/2024 CSV, Azure LMM 2025
-(.csv.gz), Alibaba cluster-trace-v2026-GenAI lora_request_trace.csv, Mooncake
-JSONL, and any other CSV via explicit column names.
+(.csv.gz), Alibaba cluster-trace-v2026-GenAI lora_request_trace.csv, Chutes
+CSV slices (from harvardMadsys/chutes_metadata), Mooncake JSONL, and any other
+CSV via explicit column names.
 """
 
 from __future__ import annotations
@@ -100,7 +101,28 @@ PRESETS = {
     "azure_llm": ("TIMESTAMP", "ContextTokens", "GeneratedTokens", "iso"),
     "azure_lmm": ("TIMESTAMP", "ContextTokens", "GeneratedTokens", "iso"),
     "alibaba_genai": ("gmt_create", "prompt_length", None, "iso"),
+    "chutes": ("started_at", "it", "ot", "iso"),
 }
+
+
+def _parse_token_count(raw: str) -> int | None:
+    """Parse a non-negative token count from an integer or float string.
+
+    Most traces store integer token counts; Chutes stores float columns
+    (`it`, `ot`) that serialize as e.g. '43.0' or empty/NaN when exported.
+    """
+    try:
+        v = int(raw)
+        return v if v >= 0 else None
+    except ValueError:
+        pass
+    try:
+        f = float(raw)
+    except ValueError:
+        return None
+    if not math.isfinite(f) or f < 0:
+        return None
+    return int(f)
 
 
 def detect_format(path: str, header: str | None) -> str:
@@ -116,6 +138,8 @@ def detect_format(path: str, header: str | None) -> str:
         return "azure_lmm" if "NumImages" in cs else "azure_llm"
     if "gmt_create" in cs:
         return "alibaba_genai"
+    if {"started_at", "it", "ot"} <= cs:
+        return "chutes"
     raise SystemExit(f"cannot detect format from header: {header!r}; pass --format csv with explicit columns")
 
 
@@ -190,17 +214,8 @@ def iter_rows(path: str, fmt: str, args, counters: dict | None = None):
             except (ValueError, IndexError):
                 skip()
                 continue
-            inp = out = None
-            if ii is not None:
-                try:
-                    inp = int(f[ii])
-                except ValueError:
-                    inp = None
-            if oi is not None:
-                try:
-                    out = int(f[oi])
-                except ValueError:
-                    out = None
+            inp = _parse_token_count(f[ii]) if ii is not None else None
+            out = _parse_token_count(f[oi]) if oi is not None else None
             yield ts, inp, out
 
 
@@ -466,7 +481,7 @@ def main() -> None:
     p.add_argument(
         "--format",
         default="auto",
-        choices=["auto", "burstgpt", "azure_llm", "azure_lmm", "alibaba_genai", "mooncake_jsonl", "csv"],
+        choices=["auto", "burstgpt", "azure_llm", "azure_lmm", "alibaba_genai", "chutes", "mooncake_jsonl", "csv"],
     )
     p.add_argument("--bin", type=float, default=60.0, help="arrival bin width in seconds (default 60)")
     p.add_argument("--cold-start", type=float, default=250.0, help="cold-start seconds for the ramp metric")
