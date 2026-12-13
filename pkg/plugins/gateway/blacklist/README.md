@@ -14,10 +14,10 @@ The feature is **off by default**. Set `AIBRIX_POD_BLACKLIST_ENABLED=true` (or `
 |---|---|
 | [`pod_blacklist.go`](pod_blacklist.go) | `PodBlacklist`, the per-pod exclusion list: `Allow`, `RecordResponse`, `RecordProbeResult`, `SetLoadExcluded`, `OnPodFlakyReAdd`, `probe`; master switch `AIBRIX_POD_BLACKLIST_ENABLED`, the request-failure threshold `AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_THRESHOLD` and the exclusion cap `AIBRIX_POD_BLACKLIST_MAX_EXCLUDED_PERCENT` |
 | [`pod_blacklist_metrics.go`](pod_blacklist_metrics.go) | The Prometheus metrics (see Metrics) |
-| [`pod_ignore.go`](pod_ignore.go) | `ignoredPod`: the pods the blacklist never tracks (StormService pods, prefill, decode and encode pods, ModelClaim pods) |
-| [`pod_probe_sweep.go`](pod_probe_sweep.go) | The background probe sweep (every 300 s): `StartProbeSweep` |
+| [`pod_ignore.go`](pod_ignore.go) | `ignoredPod`: the pods the blacklist never tracks (pods with no HTTP server, ModelClaim pods, StormService pods of no PD role); `loadScored`: the pods the load-outlier sweep scores (not prefill, decode or encode pods) |
+| [`pod_probe_sweep.go`](pod_probe_sweep.go) | The background probe sweep (every 300 s by default, `AIBRIX_POD_BLACKLIST_PROBE_INTERVAL`): `StartProbeSweep` |
 | [`pod_load_blacklist.go`](pod_load_blacklist.go) | The load-outlier sweep (every 30 s): `StartLoadOutlierSweep` |
-| [`../gateway_blacklist.go`](../gateway_blacklist.go) | Server-side glue: starts the sweeps, supplies the cache and queue-depth function, forwards `OnPodFlakyReAdd`, reports a response's status to the blacklist (`recordPodResponse`), registers the blacklist as the cache's quarantine checker, applies the all-excluded and over-the-cap fallback, logs it and the un-blacklist line |
+| [`../gateway_blacklist.go`](../gateway_blacklist.go) | Server-side glue: starts the sweeps, supplies the cache and queue-depth function, forwards `OnPodFlakyReAdd`, reports a response's status to the blacklist (`recordPodResponse`), registers the blacklist as the cache's quarantine checker, applies the all-excluded, over-the-cap and, for PD, RoleSet-incomplete fallback, logs it and the un-blacklist line |
 | [`../gateway.go`](../gateway.go) | Filters candidates (`FilterBlacklisted`) in `selectTargetPod`; calls `recordPodResponse` when the response headers arrive |
 
 **Wiring.** `Server` holds a `blacklist.PodBlacklist` by value; the zero value is ready to use. The sweeps take two small interfaces instead of `Server`: `blacklist.PodSource` (`ListModels`, `ListPodsByModel`; `cache.Cache` satisfies it) and `blacklist.QueueDepthFunc`. The probe hooks `HealthCheck` and `IdentityCheck` are exported fields, so tests can replace the HTTP probes. When `AIBRIX_POD_BLACKLIST_ENABLED` is on, `NewServerWithOptions` starts the sweeps and registers the server with the cache as its pod lifecycle listener and the blacklist as its quarantine checker, each only if the cache implements the matching optional registry (`cache.PodLifecycleRegistry`, `cache.PodQuarantineRegistry`). While the switch is off those steps are skipped. `Shutdown` undoes both. The quarantine checker is a single slot shared by everything using the cache, so `Shutdown` clears it only if it still holds this server's blacklist.
@@ -26,23 +26,34 @@ The feature is **off by default**. Set `AIBRIX_POD_BLACKLIST_ENABLED=true` (or `
 
 Three kinds of pod are never tracked, whatever the probe verdicts say (`ignoredPod`):
 
-- **Pods created by a StormService**, recognised by the `storm-service-name` label the StormService controller puts on every pod it renders. They are the prefill, decode and encode pods of a disaggregated deployment, which the PD router handles per role and RoleSet instead of by excluding one pod.
-- **Prefill, decode and encode pods**, by the `role-name` label (`prefill`, `decode` or `encode`), whoever created them. The PD router pairs the roles within a RoleSet, so excluding every pod of one role leaves it nothing to pair while ready pods exist, which the blacklist's fallback (it only covers a model with nothing left, or too little) does not help with. The probe sweep never probed them either, and the load sweep and flaky re-add now leave them alone as well.
+- **Pods with no HTTP server**: the workers of a multi-node tensor-parallel group, whose `stormservice.orchestration.aibrix.ai/pod-group-index` is not `"0"`. Nothing is routed to them, and a probe would find them dead.
 - **Pods that carry a ModelClaim binding**, recognised by an annotation with the prefix `route.claim.model.aibrix.ai/`. A warm pod runs one engine per claimed model, each on its own port. A verdict about the pod would mix those engines: one dead engine would take the healthy ones on the same pod out of routing.
-
-What that means for each kind of deployment:
-
-| Pods | Protected by the blacklist | Where the filter sees them |
-|---|---|---|
-| Plain engine pods (no StormService, role or ModelClaim) | Yes, by every source | Filtered on every strategy |
-| Prefill and decode pods (PD) | No, never tracked | The PD strategy filters the whole ready list first and admits them; the PD router handles failures per role |
-| Encode pods (E+PD) | No, never tracked | Split off before the filter on every strategy except PD, and handed to the encode stage as they are; the PD strategy keeps them in the list it filters, and admits them |
-| StormService pods | No, never tracked | Filtered like any other list entry, and always admitted |
-| ModelClaim pods | No, never tracked (the blacklist does not key by endpoint) | Always admitted |
-
-A request can therefore mix both kinds. A model whose pods are all ignored behaves as if the blacklist were off. This is deliberate rather than an oversight: for a pod that is part of a RoleSet the PD router, not a per-pod verdict, decides what is still usable.
+- **StormService pods of no PD role**, recognised by the `storm-service-name` label the StormService controller puts on every pod it renders, when their `role-name` is not `prefill`, `decode` or `encode`.
 
 For such a pod `RecordResponse`, `RecordProbeResult`, `SetLoadExcluded` and `OnPodFlakyReAdd` do nothing and create no entry, so `Allow` always admits it and it is never quarantined. The probe sweep does not probe it, and the load-outlier sweep leaves it out of both the scoring and the peer baseline (it does not count toward the 3-pod minimum either). The check is made when a verdict is recorded, so a pod that gains a ModelClaim annotation later keeps any entry it already had until the 30-minute pruning removes it; warm pods are not routed to before they hold a claim, so this does not arise in practice.
+
+## Prefill, decode and encode pods
+
+The pods of a disaggregated deployment (PD, or E+PD), recognised by the `role-name` label (`prefill`, `decode` or `encode`) whoever created them, StormService included, are tracked, but only for their health:
+
+- **The probe sweep** probes them and blocks or quarantines them like any pod (section 3).
+- **Upstream failure statuses** count against the pod a request was routed to (section 5). For a PD request that is the decode pod, or the combined pod that served it whole; a prefill or encode pod is never a request's target, so only the probe sweep finds a sick one.
+- **The load-outlier sweep** does not score them and does not count them as peers (`loadScored`): their load follows their role and the prompt-length bucket their RoleSet is sized for, not their health.
+- **The flaky re-add hold** does not apply to them.
+
+Routing keeps a RoleSet usable:
+
+- **PD strategy.** The gateway filters the serving pods (prefill, decode, combined) and the encoders separately (`excludeBlacklistedPD`). The serving pods fall back like any list (all excluded, or over the cap). On top of that, when the pods left give the PD router nothing to route to, while the unfiltered pods would, the blacklist is ignored for every serving pod of the request (fallback reason `roleset_incomplete`). "Nothing to route to" is the router's own test (`pdrouter.CanRoute`): no RoleSet with both a prefill and a decode pod; under prompt-length bucketing, no RoleSet whose prefill and decode pods cover the prompt and no combined pod that does. A RoleSet is never completed by putting back one excluded pod: a pod that is excluded because it is dead would fail the request anyway.
+- **Encoders** are dropped and never put back, on every strategy: a RoleSet left with no encoder is still served, and the serving pod encodes the media itself, at a cost in latency. They do not count toward the cap on the serving pods.
+- **Other strategies** split the encoders off and filter them before the encode stage; the serving pods are filtered on the candidates as usual.
+
+| Pods | Tracked by | Routing |
+|---|---|---|
+| Plain engine pods (no StormService, role or ModelClaim) | Every source | Filtered on every strategy |
+| Prefill and decode pods (PD) | Probe sweep, upstream failure statuses | PD strategy: filtered, and the blacklist is ignored for the request when no RoleSet is left to route to |
+| Encode pods (E+PD) | Probe sweep | Dropped before the encode stage on every strategy, with no fallback |
+| Combined pods | Every source (unless a StormService pod) | Filtered with the serving pods; under bucketing a healthy one keeps a PD request routable |
+| StormService pods of no PD role, TP workers, ModelClaim pods | Nothing | Always admitted |
 
 ## The whole picture
 
@@ -122,7 +133,7 @@ Near the cap a sample can fall either side by chance, so some requests keep thei
 
 The sweep is the only thing that looks at a pod's health. It catches a pod that went bad, a stale registration whose engine is gone, and one whose address now belongs to another process, whether or not the pod is being sent traffic.
 
-Every **300 s** it probes every routable pod once, except the pods the blacklist ignores (see above: prefill, decode and encode pods among them), which the sweep never probes. A pod serving several models, such as a base model and LoRA adapters, is probed once, against its own served model. Pods that are already open are probed too. A probe (`probe`) gives one of three verdicts:
+Every **300 s** (`AIBRIX_POD_BLACKLIST_PROBE_INTERVAL`, a Go duration of at most 15 minutes) it probes every routable pod once, except the pods the blacklist ignores (see above), which the sweep never probes. Prefill, decode and encode pods are probed. A pod serving several models, such as a base model and LoRA adapters, is probed once, against its own served model. Pods that are already open are probed too. A probe (`probe`) gives one of three verdicts:
 
 | Verdict | When | After 3 sweeps in a row |
 |---|---|---|
@@ -160,16 +171,16 @@ flowchart TD
     BL --> Rec["After the hour the pod is routable again;<br/>still dead, it is blacklisted anew<br/>after 3 more dead sweeps"]
 ```
 
-- **Consecutive means consecutive.** A healthy sweep restarts both counts, and a degraded sweep restarts the dead count. Three failing sweeps that are not all dead still trip the ordinary breaker, so that pod gets one minute, not an hour. Detection takes about 10 minutes from the first failure (3 sweeps, 5 minutes apart). To act on the first failed sweep, change the `podProbeFailureIterations` constant to 1.
+- **Consecutive means consecutive.** A healthy sweep restarts both counts, and a degraded sweep restarts the dead count. Three failing sweeps that are not all dead still trip the ordinary breaker, so that pod gets one minute, not an hour. Detection takes about 10 minutes from the first failure (3 sweeps, 5 minutes apart at the default interval; `AIBRIX_POD_BLACKLIST_PROBE_INTERVAL` shortens it). To act on the first failed sweep, change the `podProbeFailureIterations` constant to 1.
 - **A dead pod stays out while it stays dead.** It keeps being probed, and every further 3 dead sweeps renew the hour.
 - **A healthy pod does not serve out the hour.** A single healthy sweep only restarts the counts (and the trip count once the block has ended), but `podProbeRecoveryIterations` (2) healthy sweeps in a row lift a block that is still running, a quarantine included, so the cache scrapes the pod again. A failing sweep in between starts that count over, so a pod that flaps does not leave on one lucky probe. A load exclusion is not a sweep block: only the load sweep clears it. The stale-entry pruning counts `podBlacklistEntryTTL` from the later of the entry's last update and its `openUntil`, so a quiet, recovered pod's block is not cut short.
 - **A pod blacklisted this way is quarantined.** `IsQuarantined(pod)` is true for exactly this one-hour block (not for an ordinary backoff, a load exclusion or a flaky re-add). The gateway registers the blacklist with the cache (`Server.registerPodQuarantine`), and the cache then, for that pod: does not scrape its `/metrics` and does not emit its `model_replicas` series (the existing stale-series cleanup removes the one already emitted). The pod stays in the cache, and the sweep still probes it (that is what renews the hour). When the hour ends the metrics loops pick it up again. The metrics last scraped stay in the cache's metric store, so routing across an all-excluded model still has a value to read for it. The per-pod engine gauges already exported (`num_requests_running` and the like) keep their last value until the pod is scraped again; nothing deletes them, so a dashboard shows them flat for the hour. The load-outlier sweep (section 4) does not read those frozen values: it leaves a quarantined pod out of its peer set.
 
 ## 4. Load-outlier flag and flaky re-add
 
-- **Load outlier.** Every 30 s, each model with at least 3 ready pods is scored on engine-reported running plus waiting requests. A pod is flagged when it is more than 2 standard deviations above the mean of its *peers* (the other pods, not the group including itself) **and** at least `AIBRIX_LOAD_OUTLIER_MIN_GAP` (default 16) above it. The flag has no backoff or probe: the first sweep that finds the pod back in range clears it. It is independent of the breaker. A pod that serves several models is flagged if any of them scores it an outlier. A pod with no measurement (it joined after the last scrape, or its metrics are missing) is left out of that model's scoring: it is not scored, is not a peer, and does not count toward the 3-pod minimum, because read as load 0 it would drag its peers' mean down and flag the one pod carrying the traffic. A pod that loses its measurement is no longer flagged. A pod that leaves the cache (deleted, scaled down, or no longer served under any model) is never scored again, so the sweep clears its flag itself, which takes it out of `excluded` and the excluded-pods gauge within a sweep; it is not reported as a recovery. A pod that is still listed but not scored (quarantined, or not ready) keeps its flag. A sweep in which some model's pods could not be listed clears nothing. A pod the blacklist ignores (see above) is left out like a quarantined one: never flagged, not a peer, and not counted toward the 3-pod minimum. A quarantined pod (section 3) is left out entirely: the cache no longer scrapes it, so its load is as old as the quarantine and would skew its peers' mean and standard deviation. It does not count toward the 3-pod minimum, and the sweep neither sets nor clears its flag until the quarantine ends. A pod that is load-excluded, or in an ordinary backoff, is still scraped and is still scored.
+- **Load outlier.** Every 30 s, each model with at least 3 ready pods is scored on engine-reported running plus waiting requests. A pod is flagged when it is more than 2 standard deviations above the mean of its *peers* (the other pods, not the group including itself) **and** at least `AIBRIX_LOAD_OUTLIER_MIN_GAP` (default 16) above it. The flag has no backoff or probe: the first sweep that finds the pod back in range clears it. It is independent of the breaker. A pod that serves several models is flagged if any of them scores it an outlier. A pod with no measurement (it joined after the last scrape, or its metrics are missing) is left out of that model's scoring: it is not scored, is not a peer, and does not count toward the 3-pod minimum, because read as load 0 it would drag its peers' mean down and flag the one pod carrying the traffic. A pod that loses its measurement is no longer flagged. A pod that leaves the cache (deleted, scaled down, or no longer served under any model) is never scored again, so the sweep clears its flag itself, which takes it out of `excluded` and the excluded-pods gauge within a sweep; it is not reported as a recovery. A pod that is still listed but not scored (quarantined, or not ready) keeps its flag. A sweep in which some model's pods could not be listed clears nothing. A pod the blacklist ignores, and a prefill, decode or encode pod (see above), is left out like a quarantined one: never flagged, not a peer, and not counted toward the 3-pod minimum. A quarantined pod (section 3) is left out entirely: the cache no longer scrapes it, so its load is as old as the quarantine and would skew its peers' mean and standard deviation. It does not count toward the 3-pod minimum, and the sweep neither sets nor clears its flag until the quarantine ends. A pod that is load-excluded, or in an ordinary backoff, is still scraped and is still scored.
 - **The load-imbalance gate is separate.** The gateway's per-request load-imbalance gate (`ApplyLoadImbalanceGate`, see [load_balance.md](../algorithms/load_balance.md)) narrows a request to the least-loaded pods from the gateway's live running counts. It runs whether or not the blacklist is on, and is not replaced by this sweep: the blacklist removes the pods it excludes first, and the gate then narrows the pods that are left. The sweep sees engine-side queueing and reacts only once per sweep; the gate reacts on every request.
-- **Flaky re-add.** When the cache sees a pod reappear at the same IP after being absent for at least 250 ms (and less than the 60 s a deleted pod's counters are kept for), `OnPodFlakyReAdd` opens the breaker for 3 s without checking anything, and the pod is routable again after that. The in-place pod update the informer handles as a delete and re-add in one call is not a flaky re-add. The trip count is left alone. A pod that is already open keeps the later deadline.
+- **Flaky re-add.** When the cache sees a pod reappear at the same IP after being absent for at least 250 ms (and less than the 60 s a deleted pod's counters are kept for), `OnPodFlakyReAdd` opens the breaker for 3 s without checking anything, and the pod is routable again after that. The in-place pod update the informer handles as a delete and re-add in one call is not a flaky re-add. The trip count is left alone. A pod that is already open keeps the later deadline. Prefill, decode and encode pods are not held.
 
 ## 5. Request failures
 
@@ -211,21 +222,21 @@ stateDiagram-v2
 - **It cannot take the fleet out.** The block is a soft preference like the others: the exclusion cap (section 2) applies, so when more than `AIBRIX_POD_BLACKLIST_MAX_EXCLUDED_PERCENT` of a model's pods are excluded, or all of them, or the model has one pod, requests are routed across all of them. A fleet-wide failure, such as an upstream dependency that every replica shares, therefore does not become an outage of the gateway's own making.
 - **Only a failure creates an entry**, and the entry ages out like any other (`podBlacklistEntryTTL` after the later of its last update and the end of its last request block), so probation state does not outlive its use.
 - **State is keyed by namespace/name** and belongs to the pod UID it was observed on (section 2). A pod recreated under the same name (a StatefulSet pod, say) starts with no request block, trip count or probation.
-- **Ignored pods** (see above) are never recorded: prefill, decode and encode pods, StormService pods and ModelClaim pods. A PD request's target is its decode pod, so a 5xx from it would otherwise blame a pod for what may be the prefill leg's failure.
+- **Ignored pods** (see above) are never recorded: pods with no HTTP server, ModelClaim pods and StormService pods of no PD role. A PD request is recorded against its target, the decode pod (or the combined pod that served it). Its 502, 503 or 504 can come from the prefill leg or the KV transfer as well as from the decode pod itself, and is counted against the decode pod either way.
 
 ## Constants
 
 | Constant | Value | Meaning |
 |---|---|---|
-| `podBlacklistBaseDuration` / `podBlacklistMaxDuration` | 1 min / 10 min | Backoff start and cap |
+| `podBlacklistBaseDuration` / `podBlacklistMaxDuration` | 1 min / 10 min | Backoff start and cap; `AIBRIX_POD_BLACKLIST_BASE_DURATION` sets the start, up to the cap |
 | `podProbeTimeout` | 5 s | Timeout per request of a sweep probe. Nothing waits on the sweep and a slow pod is not a dead one: `/health` on the sglang pods takes 1.4-1.7 s |
 | `podHealthCheckPath` / `podModelsCheckPath` | `/health` / `/v1/models` | Probe paths |
-| `podProbeSweepInterval` | 300 s | Background sweep period |
+| `podProbeSweepInterval` | 300 s | Background sweep period; `AIBRIX_POD_BLACKLIST_PROBE_INTERVAL` sets it |
 | `podProbeFailureIterations` | 3 | Consecutive failed (or dead) sweeps before the sweep acts |
 | `podProbeRecoveryIterations` | 2 | Consecutive healthy sweeps that lift a block that is still running |
-| `podProbeDeadBlacklistDuration` | 1 h | How long the sweep blacklists a pod it found dead |
+| `podProbeDeadBlacklistDuration` | 1 h | How long the sweep blacklists a pod it found dead; `AIBRIX_POD_BLACKLIST_PROBE_DEAD_DURATION` sets it |
 | `podRequestRecoverySuccesses` | 10 | Responses in a row that are not failures that end a pod's probation after a request-failure block |
-| `requestFailureStreakGap` | 1 min | Longest pause between two failures that still count as in a row; a longer one starts the count over |
+| `requestFailureStreakGap` | 1 min | Longest pause between two failures that still count as in a row; a longer one starts the count over; `AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_STREAK_GAP` sets it |
 | `requestTripDecay` | 20 min | How long after a request block ends its trip count is kept; past it the pod is off probation and the backoff starts over |
 | `podProbeConcurrency` | 16 | Probes in flight during one sweep |
 | `flakyReAddOpenDuration` | 3 s | Hold after a flaky re-add |
@@ -272,7 +283,7 @@ A block that simply ends logs nothing.
 | `gateway_pod_blacklist_recoveries_total` | counter | `reason`: `probe_healthy`, `load_recovered` | A pod's exclusion was lifted before its deadline |
 | `gateway_pod_blacklist_probe_total` | counter | `verdict`: `healthy`, `degraded`, `dead` | Every probe the sweep sends. A burst of `dead` across a whole model is more likely a fault on the gateway's side than a fleet of dead pods. |
 | `gateway_pod_blacklist_excluded_pods` | gauge | | Pods this gateway currently excludes, as of the end of the last sweep |
-| `gateway_pod_blacklist_fallback_total` | counter | `reason`: `all_excluded`, `over_cap` | A request routed with the blacklist ignored. Counted for every request, not throttled like the log line. |
+| `gateway_pod_blacklist_fallback_total` | counter | `reason`: `all_excluded`, `over_cap`, `roleset_incomplete` | A request routed with the blacklist ignored. `roleset_incomplete` is a PD request whose non-excluded pods left the PD router no RoleSet to route to. Counted for every request, not throttled like the log line. |
 | `gateway_pod_blacklist_reselect_total` | counter | `reason`: `all_excluded`, `over_cap` | A request whose candidate stage re-ran over all non-blacklisted ready pods because all or too many of its K candidates were excluded while the fleet stayed within the cap. |
 
 **Tests:**
