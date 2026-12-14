@@ -36,6 +36,7 @@ const (
 	ScalingEventType         = "Scaling"
 	RolloutEventType         = "Rollout"
 	HeadlessServiceEventType = "HeadlessServiceSynced"
+	RoleServiceEventType     = "RoleServiceSynced"
 )
 
 // SetStormServiceCondition updates the stormService to include the provided condition. If the condition that
@@ -366,6 +367,19 @@ func isServiceEqual(a, b *corev1.Service) bool {
 		apiequality.Semantic.DeepEqual(a.Spec.Selector, b.Spec.Selector) &&
 		a.Spec.ClusterIP == b.Spec.ClusterIP &&
 		a.Spec.PublishNotReadyAddresses == b.Spec.PublishNotReadyAddresses
+}
+
+// isRoleServiceEqual compares a generated per-role Service with its desired
+// state. Unlike isServiceEqual it ignores ClusterIP, which the API server
+// allocates, and compares the fields the controller owns: the selector, the
+// ports and the readiness semantics. The managed-by label is compared so a
+// removed label is restored instead of making the Service invisible to cleanup.
+func isRoleServiceEqual(a, b *corev1.Service) bool {
+	return a.Spec.Type == b.Spec.Type &&
+		apiequality.Semantic.DeepEqual(a.Spec.Selector, b.Spec.Selector) &&
+		apiequality.Semantic.DeepEqual(a.Spec.Ports, b.Spec.Ports) &&
+		a.Spec.PublishNotReadyAddresses == b.Spec.PublishNotReadyAddresses &&
+		a.Labels[constants.RoleServiceManagedByLabelKey] == b.Labels[constants.RoleServiceManagedByLabelKey]
 }
 
 // computeRoleRevisions compares roles between current and update StormService versions
