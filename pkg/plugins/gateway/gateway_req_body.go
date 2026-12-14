@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
@@ -86,8 +85,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 
 	routingCtx.Model = model
 	routingCtx.Stream = stream
-	routingCtx.N = bodyMeta.n
-	routingCtx.BestOf = bodyMeta.bestOf
+	routingCtx.MultiCandidate = bodyMeta.n > 1 || bodyMeta.bestOf > 1
 	routingCtx.InitReqBody(body.RequestBody.GetBody())
 	if base, ok := s.cache.ModelBaseModel(model); ok {
 		routingCtx.BaseModel = base
@@ -257,7 +255,6 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	}
 
 	needsRollback = false
-	routingCtx.RequestEndTime = time.Now()
 	term = s.cache.AddRequestCount(routingCtx, requestID, model)
 
 	// No ModeOverride is sent: the response body mode this create needs (Buffered,
