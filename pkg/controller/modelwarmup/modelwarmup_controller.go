@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -132,22 +133,49 @@ func nodeMembershipChanged() predicate.Predicate {
 }
 
 func enqueueActiveModelWarmups(c client.Client) handler.MapFunc {
-	return func(ctx context.Context, _ client.Object) []reconcile.Request {
+	return func(ctx context.Context, obj client.Object) []reconcile.Request {
+		node, ok := obj.(*corev1.Node)
+		if !ok {
+			return nil
+		}
 		var warmups modelv1alpha1.ModelWarmupList
 		if err := c.List(ctx, &warmups); err != nil {
 			klog.ErrorS(err, "unable to list ModelWarmups for Node event")
 			return nil
 		}
-		requests := make([]reconcile.Request, 0, len(warmups.Items))
+		var requests []reconcile.Request
 		for i := range warmups.Items {
 			warmup := &warmups.Items[i]
 			if effectiveMode(warmup) == modelv1alpha1.ModelWarmupModeOnce && isTerminalPhase(warmup.Status.Phase) {
 				continue
 			}
-			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(warmup)})
+			if warmupReferencesNode(warmup, node) {
+				requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(warmup)})
+			}
 		}
 		return requests
 	}
+}
+
+// EnqueueRequestsFromMapFunc passes both versions on update, so a Node
+// losing a matching label still triggers reconciliation via its old labels.
+func warmupReferencesNode(w *modelv1alpha1.ModelWarmup, node *corev1.Node) bool {
+	for _, target := range w.Spec.Targets {
+		if target.Nodes != nil && slices.Contains(target.Nodes.Names, node.Name) {
+			return true
+		}
+		if target.NodeSelector != nil {
+			selector, err := metav1.LabelSelectorAsSelector(target.NodeSelector)
+			if err != nil {
+				// Fail open so reconciliation can report the invalid selector.
+				return true
+			}
+			if selector.Matches(labels.Set(node.Labels)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func namespaceResourcePoolChanged() predicate.Predicate {
