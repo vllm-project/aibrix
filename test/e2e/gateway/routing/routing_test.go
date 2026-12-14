@@ -134,7 +134,13 @@ func getTargetPodFromChatCompletion(t *testing.T, message string, strategy strin
 		},
 		Model: modelName,
 	})
-	require.NoError(t, err, "chat completitions failed %v", err)
+	// Callers may run this inside require.Eventually, where the condition runs in its own
+	// goroutine: require.NoError would FailNow (runtime.Goexit) that goroutine only, leaving
+	// Eventually to time out with a misleading message. Fail via assert and return early.
+	if err != nil {
+		assert.NoError(t, err, "chat completions failed")
+		return ""
+	}
 	assert.Equal(t, modelName, chatCompletion.Model)
 
 	return dst.Header.Get("target-pod")
