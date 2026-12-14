@@ -1199,7 +1199,7 @@ func (k *kvSyncPrefixCacheRouter) tokenize(ctx *types.RoutingContext, readyPodLi
 		// Other paths tokenize the plain prompt text, not the prefix-match key: the engine
 		// reports blocks of the prompt it tokenized, which has no JSON syntax. For a plain
 		// completions prompt the two are the same text.
-		return tokenizeText(ctx, tok, ctx.Message)
+		return tokenizeText(ctx, tok, ctx.PromptText())
 	})
 }
 

@@ -185,13 +185,10 @@ type RoutingContext struct {
 	// flipping processState.isRespError.
 	RespError bool
 
-	// PrefixMatchText is the prefix-match key prefix-matching policies hash: the
-	// prompt fields of a JSON body as canonical text (util.PromptText.Key). The gateway
-	// sets it for every JSON request, alongside Message, which holds the same prompt as
-	// plain text (util.PromptText.Plain) for prompt-size estimates. Both are empty for a
-	// multipart upload or a body with no prompt text. Read it through PrefixText, which
-	// falls back to Message when it is empty.
+	// PrefixMatchText holds the canonical prefix key when materialized eagerly.
+	// Use PrefixText and PromptText for requests with deferred extraction.
 	PrefixMatchText string
+	promptText      func() (string, string)
 
 	ReqHeaders map[string]string
 	// ReqBody holds the request body bytes received from Envoy (initialized via
@@ -330,6 +327,18 @@ func (r *RoutingContext) Delete() {
 		// publishing RoutedTime and routedDelayNanos before recycling to the pool.
 		<-r.targetPodSet
 	}
+	// Drop payload-sized references before the pool can retain an idle context.
+	r.ReqBody = nil
+	r.Message = ""
+	r.PrefixMatchText = ""
+	r.promptText = nil
+	r.tokens = nil
+	r.prefixTokens = nil
+	// reset reinitializes these for the next request.
+	r.ReqHeaders = nil
+	r.RespHeaders = nil
+	r.ConfigProfile = nil
+	r.trustedPolicyAttributes = nil
 	requestPool.Put(r)
 }
 
@@ -338,9 +347,34 @@ func (r *RoutingContext) Elapsed(currentTime time.Time) time.Duration {
 	return currentTime.Sub(r.RequestTime)
 }
 
+// DeferPromptText registers a builder before routing begins. Concurrent readers
+// share one extraction of the original prompt, even if ReqBody is later rewritten.
+func (r *RoutingContext) DeferPromptText(build func() (plain, key string)) {
+	r.promptText = sync.OnceValues(func() (string, string) {
+		plain, key := build()
+		if key == "" {
+			key = plain
+		}
+		return plain, key
+	})
+}
+
+// PromptText returns the plain prompt used for token estimation.
+func (r *RoutingContext) PromptText() string {
+	if r.promptText != nil {
+		plain, _ := r.promptText()
+		return plain
+	}
+	return r.Message
+}
+
 // PrefixText returns the text prefix-matching policies should hash: PrefixMatchText
 // when set, Message otherwise.
 func (r *RoutingContext) PrefixText() string {
+	if r.promptText != nil {
+		_, key := r.promptText()
+		return key
+	}
 	if r.PrefixMatchText != "" {
 		return r.PrefixMatchText
 	}
@@ -373,7 +407,7 @@ func (r *RoutingContext) TrustedPolicyAttributes(allowlist []string) map[string]
 func (r *RoutingContext) PromptTokens() ([]int, error) {
 	if r.tokens == nil {
 		var err error
-		r.tokens, err = utils.TokenizeInputText(r.Message)
+		r.tokens, err = utils.TokenizeInputText(r.PromptText())
 		if err != nil {
 			return nil, err
 		}
@@ -668,6 +702,7 @@ func (r *RoutingContext) reset(ctx context.Context, algorithms RoutingAlgorithm,
 	r.Engine = ""
 	r.Canary = false
 	r.Stream = false
+	r.promptText = nil
 	r.Message = message
 	r.PrefixMatchText = ""
 	r.RequestID = requestID

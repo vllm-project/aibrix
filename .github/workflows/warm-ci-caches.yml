@@ -19,6 +19,7 @@ on:
       - 'development/app/Dockerfile'
       - 'development/app/requirements.txt'
       - 'hack/ci/docker-bake.hcl'
+      - 'test/e2e/gateway/routing/testdata/external-router/**'
       - 'python/aibrix/poetry.lock'
       - 'python/aibrix/pyproject.toml'
       - 'go.mod'
@@ -110,3 +111,4 @@ jobs:
         with:
           source: .
           files: hack/ci/docker-bake.hcl
+          targets: e2e

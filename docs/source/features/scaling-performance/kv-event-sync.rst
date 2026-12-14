@@ -94,11 +94,8 @@ Add these arguments to your vLLM container:
 .. code-block:: yaml
 
    args:
-     - --enable-kv-cache-events
-     - --kv-events-publisher=zmq
-     - --kv-events-endpoint=tcp://*:5557
-     - --kv-events-replay-endpoint=tcp://*:5558
-     - --kv-events-buffer-steps=10000
+     - --kv-events-config
+     - '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:5558"}'
 
 Add corresponding ports:
 
@@ -187,10 +184,8 @@ Quick Start
             containers:
             - name: vllm
               args:
-              - --enable-kv-cache-events
-              - --kv-events-publisher=zmq
-              - --kv-events-endpoint=tcp://*:5557
-              - --kv-events-replay-endpoint=tcp://*:5558
+              - --kv-events-config
+              - '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:5558"}'
 
 Build Considerations
 ~~~~~~~~~~~~~~~~~~~~

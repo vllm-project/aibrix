@@ -105,7 +105,9 @@ func matchPrefixWithKeySet(ctx *types.RoutingContext, pods []*v1.Pod, cachedKeys
 			}
 			result = prefixMatchCoverageFallback
 		}
-		klog.V(4).InfoS("seeded prefix match fallback", "request_id", ctx.RequestID, "model", ctx.Model, "reason", result, "pods", len(pods))
+		if klog.V(4).Enabled() {
+			klog.V(4).InfoS("seeded prefix match fallback", "request_id", ctx.RequestID, "model", ctx.Model, "reason", result, "pods", len(pods))
+		}
 	}
 
 	ready := cachedKeys

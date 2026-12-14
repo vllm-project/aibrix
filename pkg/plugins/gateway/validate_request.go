@@ -25,6 +25,7 @@ import (
 	"net/url"
 	"strings"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/bytedance/sonic"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
@@ -254,7 +255,9 @@ func validateRequestBodyWithMeta(requestID, requestPath string, requestBody []by
 	// slice of sonic's private copy of the entire request body and keep it alive.
 	model = strings.Clone(model)
 
-	klog.V(4).InfoS("validateRequestBody", "requestID", requestID, "requestPath", requestPath, "model", model, "requestBodyBytes", len(requestBody), "stream", stream)
+	if klog.V(4).Enabled() {
+		klog.V(4).InfoS("validateRequestBody", "requestID", requestID, "requestPath", requestPath, "model", model, "requestBodyBytes", len(requestBody), "stream", stream)
+	}
 	return
 }
 
@@ -271,12 +274,15 @@ func validateChatRequestWithMeta(requestID, requestPath string, requestBody []by
 	// apijson decoder and gjson parsing, and eliminates the previous redundant
 	// map[string]json.RawMessage unmarshal used only for stream-field detection.
 	var req chatReqMinimal
-	if err := sonic.Unmarshal(requestBody, &req); err != nil {
+	// Sonic's byte API copies the entire body into a string. Borrow the
+	// immutable input for this synchronous decode and detach the model below.
+	input := unsafe.String(unsafe.SliceData(requestBody), len(requestBody))
+	if err := sonic.ConfigDefault.UnmarshalFromString(input, &req); err != nil {
 		logRequestBodyParseFailure(requestID, requestPath, "error to unmarshal chat completions object", err, requestBody)
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "error processing request body", "", "", HeaderErrorRequestBodyProcessing, "true")
 		return
 	}
-	model = req.Model
+	model = strings.Clone(req.Model)
 	if errRes = validateChatMessages(requestID, req.Messages); errRes != nil {
 		return
 	}

@@ -92,12 +92,13 @@ func NewEngineMetricsFetcherWithConfig(config EngineMetricsFetcherConfig) *Engin
 
 // EngineMetricsResult contains the result of fetching metrics from an engine endpoint
 type EngineMetricsResult struct {
-	Identifier   string // Caller-provided identifier (e.g., pod name)
-	Endpoint     string // The endpoint that was queried
-	EngineType   string
-	Metrics      map[string]MetricValue // Pod-scoped metrics
-	ModelMetrics map[string]MetricValue // Pod+Model-scoped metrics (key format: "model/metric")
-	Errors       []error                // Any errors encountered during fetching
+	Identifier     string // Caller-provided identifier (e.g., pod name)
+	Endpoint       string // The endpoint that was queried
+	EngineType     string
+	EngineDetected bool
+	Metrics        map[string]MetricValue // Pod-scoped metrics
+	ModelMetrics   map[string]MetricValue // Pod+Model-scoped metrics (key format: "model/metric")
+	Errors         []error                // Any errors encountered during fetching
 }
 
 // metricsPathForEngine returns the Prometheus metrics path for the given engine type.
@@ -324,8 +325,10 @@ func (ef *EngineMetricsFetcher) fetchTypedMetrics(ctx context.Context, endpoint,
 
 		allMetrics, err = ef.fetchMetricsFromURL(ctx, url, LLMEngineMetricsQueryFail, families)
 		if err == nil {
-			klog.V(4).InfoS("Successfully fetched raw metrics from engine endpoint",
-				"identifier", identifier, "rawMetricsCount", len(allMetrics), "attempt", attempt+1)
+			if klog.V(4).Enabled() {
+				klog.V(4).InfoS("Successfully fetched raw metrics from engine endpoint",
+					"identifier", identifier, "rawMetricsCount", len(allMetrics), "attempt", attempt+1)
+			}
 			break
 		}
 
@@ -339,7 +342,12 @@ func (ef *EngineMetricsFetcher) fetchTypedMetrics(ctx context.Context, endpoint,
 	}
 
 	if servedModel != "" {
-		result.EngineType = modelClaimEngineType(allMetrics, engineType)
+		if detected := modelClaimEngineType(allMetrics, ""); detected != "" {
+			result.EngineType = detected
+			result.EngineDetected = true
+		} else {
+			result.EngineType = engineType
+		}
 		if len(requestedMetrics) == 0 && result.EngineType != engineType {
 			metricsToProcess = ef.getAvailableMetricsForEngine(result.EngineType)
 		}
@@ -364,7 +372,9 @@ func (ef *EngineMetricsFetcher) fetchTypedMetrics(ctx context.Context, endpoint,
 		// Get raw metric name for this engine
 		rawMetricName, exists := metricDef.EngineMetricsNameMapping[result.EngineType]
 		if !exists {
-			klog.V(5).InfoS("Metric not supported for engine type", "metric", metricName, "engine", result.EngineType)
+			if klog.V(5).Enabled() {
+				klog.V(5).InfoS("Metric not supported for engine type", "metric", metricName, "engine", result.EngineType)
+			}
 			continue
 		}
 		if preferOmni {
@@ -394,14 +404,18 @@ func (ef *EngineMetricsFetcher) fetchTypedMetrics(ctx context.Context, endpoint,
 			}
 		}
 
-		klog.V(5).InfoS("Successfully processed typed metric",
-			"identifier", identifier, "metric", metricName, "scope", metricDef.MetricScope)
+		if klog.V(5).Enabled() {
+			klog.V(5).InfoS("Successfully processed typed metric",
+				"identifier", identifier, "metric", metricName, "scope", metricDef.MetricScope)
+		}
 	}
 
-	klog.V(4).InfoS("Completed typed metrics processing for engine endpoint",
-		"identifier", identifier, "engine", result.EngineType,
-		"podMetrics", len(result.Metrics), "modelMetrics", len(result.ModelMetrics),
-		"errors", len(result.Errors))
+	if klog.V(4).Enabled() {
+		klog.V(4).InfoS("Completed typed metrics processing for engine endpoint",
+			"identifier", identifier, "engine", result.EngineType,
+			"podMetrics", len(result.Metrics), "modelMetrics", len(result.ModelMetrics),
+			"errors", len(result.Errors))
+	}
 
 	return result, nil
 }

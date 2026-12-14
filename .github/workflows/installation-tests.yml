@@ -124,6 +124,7 @@ jobs:
         with:
           source: .
           files: hack/ci/docker-bake.hcl
+          targets: e2e
           load: true
 
       - name: Cache kind
@@ -175,37 +176,24 @@ jobs:
             docker tag "aibrix/${image}:${sha}" "aibrix/${image}:nightly"
           done
 
-          # One kind load transfers all refs to the cluster nodes (two invocations duplicated work).
+          # The control-plane node keeps kind's NoSchedule taint and no AIBrix pod
+          # tolerates it, so the images only go to the workers.
+          workers=$(kind get nodes --name installation-test | grep -v -- '-control-plane$' | paste -sd, -)
+          if [ -z "${workers}" ]; then
+            echo "no worker nodes found in kind cluster installation-test" >&2
+            exit 1
+          fi
+
+          # One kind load transfers all refs to the workers (separate invocations duplicated work).
           kind load docker-image \
             "aibrix/controller-manager:${sha}" "aibrix/controller-manager:nightly" \
             "aibrix/gateway-plugins:${sha}" "aibrix/gateway-plugins:nightly" \
             "aibrix/metadata-service:${sha}" "aibrix/metadata-service:nightly" \
             "aibrix/runtime:${sha}" "aibrix/runtime:nightly" \
             "aibrix/vllm-mock:${sha}" "aibrix/vllm-mock:nightly" \
-            --name installation-test
-
-          docker build \
-            --build-arg INPLACE_E2E_VERSION=v1 \
-            -t aibrix/inplace-e2e:v1 \
-            -f test/e2e/controller/roleset/inplace-image/Dockerfile \
-            test/e2e/controller/roleset/inplace-image
-          docker build \
-            --build-arg INPLACE_E2E_VERSION=v2 \
-            -t aibrix/inplace-e2e:v2 \
-            -f test/e2e/controller/roleset/inplace-image/Dockerfile \
-            test/e2e/controller/roleset/inplace-image
-          kind load docker-image \
-            aibrix/inplace-e2e:v1 \
-            aibrix/inplace-e2e:v2 \
-            --name installation-test
-
-          docker build \
-            -t aibrix/external-router-e2e:nightly \
-            -f test/e2e/gateway/routing/testdata/external-router/Dockerfile \
-            test/e2e/gateway/routing/testdata/external-router
-          kind load docker-image \
+            aibrix/inplace-e2e:v1 aibrix/inplace-e2e:v2 \
             aibrix/external-router-e2e:nightly \
-            --name installation-test
+            --name installation-test --nodes "${workers}"
 
       - name: Deploy AIBrix control plane
         run: |

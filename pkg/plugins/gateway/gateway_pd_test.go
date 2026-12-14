@@ -45,10 +45,12 @@ import (
 	routing "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/pd"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/pd/encode"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/pd/engine"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/configprofiles"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -362,6 +364,137 @@ func newFakePrefillBackend(t *testing.T) (host, port string) {
 	u, err := url.Parse(srv.URL)
 	require.NoError(t, err)
 	return u.Hostname(), u.Port()
+}
+
+func TestInferenceSpanStartTimes(t *testing.T) {
+	previousTracer := tracer
+	tracer = sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample())).Tracer(t.Name())
+	t.Cleanup(func() { tracer = previousTracer })
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/server_info" {
+			_, _ = io.WriteString(w, `{"disaggregated_params":{"ctx_info_endpoint":"tcp://ctx:5555","ctx_dp_rank":0}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"kv_transfer_params":{},"disaggregated_params":{}}`)
+	}))
+	t.Cleanup(backend.Close)
+	u, err := url.Parse(backend.URL)
+	require.NoError(t, err)
+	host, port := u.Hostname(), u.Port()
+	pdPods := func(llmEngine string) []*v1.Pod {
+		labels := map[string]string{constants.ModelLabelEngine: llmEngine}
+		return []*v1.Pod{
+			makePDInflightTestPod("prefill", "rs", pd.RolePrefill, host, port, labels),
+			makePDInflightTestPod("decode", "rs", pd.RoleDecode, host, port, labels),
+		}
+	}
+	combined := makePDInflightTestPod("combined", "rs", "combined", host, port, nil)
+	combined.Annotations = map[string]string{constants.ModelAnnoConfig: `{"defaultProfile":"combined","profiles":{"combined":{"routingConfig":{"promptLengthBucketing":true,"combined":true}}}}`}
+	worker := readyPod("worker", "ns", host)
+	worker.Labels = map[string]string{constants.ModelLabelEngine: EngineVLLM, constants.ModelLabelPort: port}
+	for _, tc := range []struct {
+		name         string
+		strategy     string
+		stream       bool
+		pods         []*v1.Pod
+		trtSchedule  string
+		wantPrefill  bool
+		asyncPrefill bool
+	}{
+		{name: "vllm_weighted_pd", strategy: "pd:1,least-request:1", stream: true, pods: pdPods(EngineVLLM), wantPrefill: true},
+		{name: "vllm_nonstreaming", strategy: "pd", pods: pdPods(EngineVLLM), wantPrefill: true},
+		{name: "trtllm_context_first", strategy: "pd", stream: true, pods: pdPods(pd.EngineTRTLLM), trtSchedule: engine.TRTContextFirst, wantPrefill: true},
+		{name: "trtllm_generation_first", strategy: "pd", stream: true, pods: pdPods(pd.EngineTRTLLM), trtSchedule: engine.TRTGenerationFirst, wantPrefill: true, asyncPrefill: true},
+		{name: "sglang", strategy: "pd", stream: true, pods: pdPods(EngineSGLang), wantPrefill: true, asyncPrefill: true},
+		{name: "pd_combined", strategy: "pd", stream: true, pods: []*v1.Pod{combined}},
+		{name: "vllm_random", strategy: "random", stream: true, pods: []*v1.Pod{worker}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.trtSchedule != "" {
+				t.Setenv("AIBRIX_TRT_SCHEDULE_STYLE", tc.trtSchedule)
+			}
+			prefillDone := make(chan struct{})
+			if tc.asyncPrefill {
+				// Wait until the prefill goroutine finishes using the metric hooks.
+				signalPrefillDone := sync.OnceFunc(func() { close(prefillDone) })
+				decGauge := metrics.DecGaugeMetricFnForTest
+				metrics.DecGaugeMetricFnForTest = func(name, help string, labelNames []string, labelValues ...string) {
+					decGauge(name, help, labelNames, labelValues...)
+					if name == metrics.GatewayPrefillOutstandingRequests {
+						signalPrefillDone()
+					}
+				}
+				t.Cleanup(func() { metrics.DecGaugeMetricFnForTest = decGauge })
+			}
+			store := cache.NewWithPodsForTest(tc.pods, "test-model")
+			t.Cleanup(store.Close)
+			server := NewServerWithOptions(nil, nil, nil, ServerOptions{Cache: store})
+			t.Cleanup(server.Shutdown)
+			ctx := context.Background()
+			rc := types.NewRoutingContext(ctx, "", "", "", t.Name(), "")
+			t.Cleanup(rc.Delete)
+			rc.ReqPath = PathChatCompletions
+			rc.ReqHeaders[HeaderRoutingStrategy] = tc.strategy
+			st := &processState{ctx: ctx, requestID: rc.RequestID, routerCtx: rc}
+			defer st.releaseModelInFlight()
+
+			req := &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_RequestBody{
+				RequestBody: &extProcPb.HttpBody{Body: []byte(fmt.Sprintf(
+					`{"model":"test-model","messages":[{"role":"user","content":"hi"}],"stream":%t}`, tc.stream))},
+			}}
+			resp, err := server.handleProcessingRequest(st, req)
+			require.NoError(t, err)
+			require.NotNil(t, resp.GetRequestBody(), "routing failed: %v", resp.GetImmediateResponse())
+			defer server.finishRequestCount(st)
+			if tc.asyncPrefill {
+				select {
+				case <-prefillDone:
+				case <-time.After(2 * time.Second):
+					t.Fatal("async prefill did not finish")
+				}
+				require.False(t, rc.PrefillSucceededAt().IsZero(), "async prefill must succeed")
+				assert.True(t, rc.PrefillEndTime.IsZero(), "async prefill leaves the synchronous end timestamp unset")
+			}
+			inferenceSpan, ok := st.inferenceSpan.(sdktrace.ReadWriteSpan)
+			require.True(t, ok, "expected a recording inference span")
+			defer inferenceSpan.End()
+			require.Equal(t, "llm.inference", inferenceSpan.Name())
+			if tc.wantPrefill {
+				require.Equal(t, string(routing.RouterPD), rc.ResolvedStrategy)
+				require.False(t, rc.PrefillStartTime.IsZero(), "routing must start prefill")
+				if !tc.asyncPrefill {
+					require.False(t, rc.PrefillEndTime.IsZero(), "synchronous prefill must finish inside routing")
+				}
+				assert.Equal(t, rc.PrefillStartTime, inferenceSpan.StartTime())
+			} else {
+				assert.True(t, rc.PrefillStartTime.IsZero())
+				assert.False(t, inferenceSpan.StartTime().Before(rc.RequestEndTime))
+			}
+
+			if !tc.stream {
+				assert.Nil(t, st.firstRespSpan)
+				return
+			}
+			firstRespSpan, ok := st.firstRespSpan.(sdktrace.ReadWriteSpan)
+			require.True(t, ok, "expected a recording TTFT span")
+			defer firstRespSpan.End()
+			require.Equal(t, "llm.time_to_first_response_chunk", firstRespSpan.Name())
+			if tc.wantPrefill {
+				assert.Equal(t, rc.PrefillStartTime, firstRespSpan.StartTime())
+			} else {
+				assert.False(t, firstRespSpan.StartTime().Before(rc.RequestEndTime))
+			}
+			_, err = server.handleProcessingRequest(st, responseHeadersMsg("200"))
+			require.NoError(t, err)
+			require.True(t, firstRespSpan.EndTime().IsZero(), "response headers must leave TTFT running")
+			_, err = server.handleProcessingRequest(st, responseBodyChunk("data: {\"choices\":[]}\n\n"))
+			require.NoError(t, err)
+			assert.False(t, firstRespSpan.EndTime().IsZero(), "the first body chunk must end TTFT")
+			assert.True(t, inferenceSpan.EndTime().IsZero(), "the first body chunk must leave inference running")
+			defer st.toLastRespSpan.End()
+		})
+	}
 }
 
 func makeLargePDFleet(rolesets, replicas int, host, port string, anno string) []*v1.Pod {

@@ -242,7 +242,7 @@ func (r *ModelWarmupReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 				"modelWarmup", req.NamespacedName, "node", node, "parallelism", policies.parallelism)
 			break
 		}
-		job := r.jobForTarget(warmup, snapshot.Targets[node], revision, 0)
+		job := r.jobForTarget(warmup, snapshot.Targets[node], revision, 0, policies)
 		if err := ctrl.SetControllerReference(warmup, job, r.Scheme); err != nil {
 			return ctrl.Result{}, fmt.Errorf("set ModelWarmup owner on Job %s/%s: %w",
 				job.Namespace, job.Name, err)
@@ -578,8 +578,11 @@ func canonicalizeResourceQuantities(value reflect.Value) {
 	}
 }
 
-func (r *ModelWarmupReconciler) jobFor(w *modelv1alpha1.ModelWarmup, node, revision string) *batchv1.Job {
-	policies := effectiveWarmupPolicies(w)
+func (r *ModelWarmupReconciler) jobFor(
+	w *modelv1alpha1.ModelWarmup,
+	node, revision string,
+	policies warmupPolicies,
+) *batchv1.Job {
 	containers := make([]corev1.Container, 0, len(w.Spec.ImagePreload.Images))
 	for i, image := range w.Spec.ImagePreload.Images {
 		if image.ImagePullPolicy == "" {
@@ -650,8 +653,9 @@ func (r *ModelWarmupReconciler) jobForTarget(
 	target resolvedTarget,
 	revision string,
 	attempt int32,
+	policies warmupPolicies,
 ) *batchv1.Job {
-	job := r.jobFor(w, target.NodeName, revision)
+	job := r.jobFor(w, target.NodeName, revision, policies)
 	job.Annotations[TargetNodeUIDAnnotationKey] = string(target.NodeUID)
 	if attempt > 0 {
 		job.Annotations[AttemptAnnotationKey] = strconv.FormatInt(int64(attempt), 10)
