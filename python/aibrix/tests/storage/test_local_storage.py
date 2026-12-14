@@ -834,7 +834,11 @@ async def test_cancelling_readline_iter_mid_read_closes_after_the_read_finishes(
     try:
         await _wait_for_event(reading)
         task.cancel()
-        release.set()
+        # Release the read only after the loop has had a chance to process the
+        # cancel. Releasing it immediately lets the read finish before the close
+        # path runs, which hides a cancel that pre-cancels the future the close
+        # path then waits on.
+        loop.call_later(0.05, release.set)
 
         with pytest.raises(asyncio.CancelledError):
             await task

@@ -637,7 +637,11 @@ class LocalStorage(BaseStorage2):
                 read_future = loop.run_in_executor(
                     None, _read_batch, f, _READLINE_BATCH_LINES
                 )
-                batch = await read_future
+                # Shielded so a cancel reaches only this await: awaiting the future
+                # directly lets Task.cancel() cancel it too, and the wait in the
+                # finally block below then returns at once and closes the handle
+                # under a worker still inside islice.
+                batch = await asyncio.shield(read_future)
                 read_future = None
                 if not batch:
                     return
