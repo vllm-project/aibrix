@@ -3282,3 +3282,29 @@ func TestValidateRequestBodyWithMeta_NAndBestOf(t *testing.T) {
 		})
 	}
 }
+
+func TestLargeChatDeferredPrompt(t *testing.T) {
+	body := []byte(`{"model":"bench","messages":[{"role":"user","content":"` + strings.Repeat("hello ", 12000) + `"}]}`)
+	want := util.BuildPromptTextForEngine("id", body, "vllm")
+	for _, strategy := range []types.RoutingAlgorithm{routing.RouterRandom, routing.RouterLeastRequest, routing.RouterLeastRequestTopK} {
+		t.Run(string(strategy), func(t *testing.T) {
+			ctx := types.NewRoutingContext(context.Background(), strategy, "bench", "", "id", "")
+			defer ctx.Delete()
+			ctx.ReqPath = PathChatCompletions
+			ctx.Engine = "vllm"
+			ctx.InitReqBody(body)
+			setPromptText(ctx, "id", body, false, strategy)
+			ctx.SetReqBody([]byte(`{"model":"rewritten"}`))
+			require.Equal(t, want.Plain, ctx.PromptText())
+			require.Equal(t, want.Key, ctx.PrefixText())
+		})
+	}
+}
+
+func TestChatModelDetachedFromBody(t *testing.T) {
+	body := []byte(`{"model":"bench","messages":[{"role":"user","content":"hello"}]}`)
+	model, _, _, errRes := validateChatRequestWithMeta("id", PathChatCompletions, body, utils.User{})
+	require.Nil(t, errRes)
+	clear(body)
+	require.Equal(t, "bench", model)
+}
