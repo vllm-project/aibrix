@@ -575,6 +575,14 @@ func (r *RoutingContext) HasRouted() bool {
 	return pod != nilPod && pod != nil
 }
 
+// HasError returns true if the request has an error. Unlike GetError it never
+// waits for the routing decision. The gateway does not call it; the queue router
+// tests do.
+func (r *RoutingContext) HasError() bool {
+	pod := r.targetPod.Load()
+	return pod == nil && r.getError() != nil
+}
+
 // CanAddStats returns true if the first time trying update in-memory realtime statistics.
 func (r *RoutingContext) CanAddStats() bool {
 	return r.statsUpdated.CompareAndSwap(statusInitial, statusAdded)
