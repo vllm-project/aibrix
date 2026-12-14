@@ -43,9 +43,12 @@ func (r *StormServiceReconciler) syncRoleServices(ctx context.Context, stormServ
 	if stormService.Spec.ResolvedMode() != orchestrationv1alpha1.StormServicePooledMode {
 		if _, ok := stormService.Annotations[constants.RoleServicesAnnotationKey]; ok {
 			r.EventRecorder.Eventf(stormService, corev1.EventTypeWarning, RoleServiceEventType,
-				"role services are only supported for Pooled StormServices; skipping")
+				"role services are only supported for Pooled StormServices; deleting generated role services")
 		}
-		return nil
+		// A switch from Pooled to Replica leaves the Pooled-style Services behind.
+		// Their selector is not RoleSet-scoped, so they would route workers to
+		// another pipeline's head; remove them instead of returning early.
+		return r.deleteStaleRoleServices(ctx, stormService, nil)
 	}
 
 	entries, err := exposure.Parse(stormService)
@@ -55,16 +58,10 @@ func (r *StormServiceReconciler) syncRoleServices(ctx context.Context, stormServ
 		return nil
 	}
 
+	// Parse guarantees the generated names are unique.
 	expected := make(map[string]*corev1.Service, len(entries))
 	for _, entry := range entries {
 		name := exposure.ServiceName(stormService.Name, entry)
-		if _, ok := expected[name]; ok {
-			// Truncation can fold two entries with long roles or names onto the
-			// same 63-character name even though (role, name) is unique.
-			r.EventRecorder.Eventf(stormService, corev1.EventTypeWarning, RoleServiceEventType,
-				"role services for stormservice %s collide on generated Service name %s; skipping", stormService.Name, name)
-			return nil
-		}
 		expected[name] = buildRoleService(stormService, name, entry)
 	}
 
