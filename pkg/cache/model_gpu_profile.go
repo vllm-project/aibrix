@@ -17,6 +17,7 @@ limitations under the License.
 package cache
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"strconv"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/bytedance/sonic"
 	"github.com/vllm-project/aibrix/pkg/utils"
+	"k8s.io/klog/v2"
 )
 
 var (
@@ -196,4 +198,52 @@ func (pf *ModelGPUProfile) TTFTSeconds(signature ...int) (float64, error) {
 		return 0.0, ErrProfileNoTTFT
 	}
 	return pf.getValue(pf.TTFT, signature...)
+}
+
+func (c *Store) updateDeploymentProfiles(ctx context.Context) {
+	var cursor uint64
+	var keys []string
+	var err error
+	for {
+		select {
+		case <-ctx.Done():
+			klog.Errorf("quit update deployment profiles due to: %v", ctx.Err())
+			return
+		default:
+		}
+
+		keys, cursor, err = c.redisClient.Scan(ctx, cursor, "aibrix:profile_*", 10).Result() // 10 is the count, adjust as needed.  Use a larger count in production.
+		if err != nil {
+			klog.Errorf("failed to scan deploymet profileds due to: %v", err)
+			return
+		}
+
+		for _, key := range keys {
+			select {
+			case <-ctx.Done():
+				klog.Errorf("quit update deployment profiles due to: %v", ctx.Err())
+				return
+			default:
+			}
+
+			val, err := c.redisClient.Get(ctx, key).Bytes()
+			if err != nil {
+				klog.Warningf("error loading deployment profiles for %s: %v", key, err)
+				continue // Skip to the next key
+			}
+
+			var updated ModelGPUProfile
+			err = updated.Unmarshal(val)
+			if err != nil {
+				klog.Warningf("error unmarshalling deployment profiles for %s: %v, Value: %s", key, err, val)
+				continue // Skip to the next key
+			}
+
+			c.UpdateModelProfile(key, &updated, false)
+		}
+
+		if cursor == 0 {
+			break // No more keys to scan
+		}
+	}
 }
