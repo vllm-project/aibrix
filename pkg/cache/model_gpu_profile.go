@@ -201,6 +201,10 @@ func (pf *ModelGPUProfile) TTFTSeconds(signature ...int) (float64, error) {
 }
 
 func (c *Store) updateDeploymentProfiles(ctx context.Context) {
+	if c.redisClient == nil {
+		klog.Error("redis client is nil, skipping deployment profiles update")
+		return
+	}
 	var cursor uint64
 	var keys []string
 	var err error

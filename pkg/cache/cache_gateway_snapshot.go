@@ -543,7 +543,14 @@ func snapshotFreshness(raw map[string]map[string]string, readAt map[string]time.
 		if fields["namespace"] == "" || fields["pod_name"] == "" || fields["gateway_instance_id"] == self {
 			continue
 		}
-		age := start.Sub(readAt[key])
+		t, ok := readAt[key]
+		if !ok {
+			// A key without a read time would age from the zero time and set oldest
+			// to a bogus ~2000 years; count it as stale instead.
+			stale++
+			continue
+		}
+		age := start.Sub(t)
 		switch {
 		case age <= 0:
 			fresh++

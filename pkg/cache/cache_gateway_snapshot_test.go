@@ -819,6 +819,19 @@ func TestSnapshotFreshnessCountsOtherGatewaysKeysByState(t *testing.T) {
 	assert.Equal(t, [4]any{0, 0, 0, time.Duration(0)}, [4]any{fresh, carried, stale, oldest}, "no other gateways' keys")
 }
 
+// A key of raw without a read time cannot be aged: read as the zero time it would report an
+// oldest age of about two thousand years. It counts as stale and does not set the oldest age.
+func TestSnapshotFreshnessCountsKeysWithoutReadTimeAsStale(t *testing.T) {
+	start := time.Now()
+	snapshot := map[string]string{"gateway_instance_id": "gw-1", "namespace": "ns", "pod_name": "a", "requests_running": "1"}
+	raw := map[string]map[string]string{"read": snapshot, "unread": snapshot}
+	readAt := map[string]time.Time{"read": start.Add(-300 * time.Millisecond)}
+
+	fresh, carried, stale, oldest := snapshotFreshness(raw, readAt, "self", start)
+	assert.Equal(t, [4]any{0, 1, 1, 300 * time.Millisecond}, [4]any{fresh, carried, stale, oldest},
+		"the key without a read time is stale and the oldest age comes from the key that has one")
+}
+
 // These tests pin how old the other gateways' counts that GetPodsRunningRequestsApprox adds
 // may be. remoteRunningMaxAge promises that a count older than it is dropped, so the candidate
 // stage falls back to this gateway's own counts. A tick that cannot read some keys carries

@@ -64,6 +64,11 @@ func TestPendingLoadProviderGetConsumptionReportsProfileErrors(t *testing.T) {
 			profile: &ModelGPUProfile{Indexes: indexes, Tputs: tputs, E2E: [][]float64{{0.5}}},
 		},
 		{
+			// The cache reports no error and no profile: report it rather than dereference nil.
+			name:    "nil profile without an error",
+			profile: nil,
+		},
+		{
 			name:        "complete profile",
 			profile:     &ModelGPUProfile{Indexes: indexes, Tputs: tputs, E2E: [][]float64{{0.5, 0.5}, {0.5, 0.5}}},
 			wantNilErr:  true,

@@ -656,6 +656,9 @@ func (c *Store) debugInfo() {
 	}
 
 	c.metaPods.Range(func(key string, pod *Pod) bool {
+		if pod == nil || pod.Pod == nil {
+			return true
+		}
 		_, podName, ok := utils.ParsePodKey(key)
 		if !ok {
 			return true

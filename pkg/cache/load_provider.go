@@ -130,6 +130,9 @@ func (p *PendingLoadProvider) GetConsumption(ctx *types.RoutingContext, pod *v1.
 	if err != nil {
 		return 0.0, err
 	}
+	if profile == nil {
+		return 0.0, fmt.Errorf("model profile is nil")
+	}
 
 	features, err := ctx.Features()
 	if err != nil {
