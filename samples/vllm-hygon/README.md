@@ -184,6 +184,11 @@ rather than routing. The comparison used rate 2:
 
 ```bash
 REPEATS=1 ./run-compare.sh 2     # 4 rounds, about 30 minutes
+
+# The first round after the strategy check runs slower than later rounds.
+# Record a second direct round and use it as the baseline.
+./bench.sh sp-direct-r2-2 direct 2
+
 grep -h "^Failed requests" results/sp-*.log
 python3 report.py
 ```
@@ -194,7 +199,9 @@ rate of each replica.
 ## Results
 
 Rate 2 requests/s, 700 requests per round, one round per request path, plus a
-repeat of the direct path. All 3,500 requests succeeded.
+repeat of the direct path. The comparison below uses the repeat
+(`sp-direct-r2-2`): the first direct round runs right after the strategy check
+and is slower. All 3,500 requests succeeded.
 
 | Request path | Prefix-cache hit rate | TTFT mean / P50 / P99 (ms) | TPOT mean / P50 / P99 (ms) | E2E P50 / P99 (s) | Output tok/s |
 | :--- | ---: | ---: | ---: | ---: | ---: |

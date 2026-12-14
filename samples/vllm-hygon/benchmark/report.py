@@ -22,7 +22,11 @@ def hit_rate(results_dir, label):
     if not os.path.exists(path):
         return ""
     with open(path) as f:
-        return f.read().strip().splitlines()[-1].split("=")[-1].strip()
+        lines = f.read().strip().splitlines()
+    # An interrupted round can leave the file empty or truncated.
+    if not lines or "=" not in lines[-1]:
+        return ""
+    return lines[-1].split("=")[-1].strip()
 
 
 def goodput(r, ttft_ms, tpot_ms):
@@ -32,7 +36,7 @@ def goodput(r, ttft_ms, tpot_ms):
             continue
         if ttft * 1000 <= ttft_ms and sum(itls) / len(itls) * 1000 <= tpot_ms:
             good += 1
-    return good / r["duration"]
+    return good / r["duration"] if r["duration"] > 0 else 0.0
 
 
 def main():

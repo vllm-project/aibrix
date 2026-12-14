@@ -32,7 +32,8 @@ case $TARGET in
   gateway)
     GW_SVC=$(kubectl get svc -n envoy-gateway-system \
       -l gateway.envoyproxy.io/owning-gateway-name=aibrix-eg \
-      -o jsonpath='{.items[0].metadata.name}')
+      -o jsonpath='{.items[0].metadata.name}') || true
+    [ -n "$GW_SVC" ] || { echo "envoy gateway service not found in envoy-gateway-system" >&2; exit 1; }
     BASE=http://$GW_SVC.envoy-gateway-system.svc.cluster.local:80 ;;
   *) echo "unknown target $TARGET" >&2; exit 1 ;;
 esac

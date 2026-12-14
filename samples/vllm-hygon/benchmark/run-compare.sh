@@ -14,7 +14,7 @@
 #
 # Rounds that already have results are skipped, so an interrupted run can be
 # resumed by running the same command again.
-set -uo pipefail
+set -euo pipefail
 cd "$(dirname "$0")"
 
 NS=${NS:-aibrix-bench}
@@ -24,11 +24,13 @@ OUT=${OUT:-$PWD/results}
 export NS MODEL CLIENT OUT
 GW_NS=aibrix-system
 GW=deploy/aibrix-gateway-plugins
-SVC=$(kubectl get svc -n envoy-gateway-system \
-  -l gateway.envoyproxy.io/owning-gateway-name=aibrix-eg \
-  -o jsonpath='{.items[0].metadata.name}')
 
 die() { echo "ABORT: $*"; exit 1; }
+
+SVC=$(kubectl get svc -n envoy-gateway-system \
+  -l gateway.envoyproxy.io/owning-gateway-name=aibrix-eg \
+  -o jsonpath='{.items[0].metadata.name}') || die "get the envoy gateway service"
+[ -n "$SVC" ] || die "envoy gateway service not found in envoy-gateway-system"
 
 # Print "<routing-strategy header> <target-pod header>" of one gateway response.
 probe() {
@@ -45,8 +47,18 @@ set_strategy() {
   kubectl -n $GW_NS set env $GW ROUTING_ALGORITHM="$1" >/dev/null || die "set env"
   kubectl -n $GW_NS rollout restart $GW >/dev/null
   kubectl -n $GW_NS rollout status $GW --timeout=5m >/dev/null || die "gateway rollout"
-  sleep 20
-  got=$(probe) || die "probe $1"
+  # A restarted plugin can take a moment to accept requests, so retry a probe
+  # that fails. A probe that answers with another strategy is a real
+  # configuration problem and aborts immediately.
+  local got=""
+  for _ in 1 2 3 4 5 6; do
+    if got=$(probe 2>/dev/null) && [ -n "$got" ]; then
+      break
+    fi
+    echo "probe failed, retrying in 10 s"
+    sleep 10
+  done
+  [ -n "$got" ] || die "probe $1 failed after 6 attempts"
   echo "strategy=$1 probe=[$got]"
   [ "${got%% *}" = "$1" ] || die "strategy $1 not effective, got [$got]"
 }
