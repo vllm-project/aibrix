@@ -705,6 +705,55 @@ var _ = ginkgo.Describe("StormService controller test", func() {
 			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, serviceKey, &corev1.Service{}))).To(gomega.BeTrue())
 		}, time.Second*10, time.Millisecond*250).Should(gomega.Succeed())
 	})
+
+	ginkgo.It("deletes role Services when the StormService switches from Pooled to Replica mode", func() {
+		labels := map[string]string{"app": "role-services-mode"}
+		stormService := &orchestrationapi.StormService{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "role-services-mode-storm",
+				Namespace: ns.Name,
+				Annotations: map[string]string{
+					constants.RoleServicesAnnotationKey: `[{"role": "worker", "port": 8000}]`,
+				},
+			},
+			Spec: orchestrationapi.StormServiceSpec{
+				Mode:     orchestrationapi.StormServicePooledMode,
+				Replicas: ptr.To(int32(1)),
+				Selector: &metav1.LabelSelector{MatchLabels: labels},
+				Template: orchestrationapi.RoleSetTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: labels},
+					Spec: &orchestrationapi.RoleSetSpec{
+						Roles: []orchestrationapi.RoleSpec{{
+							Name:     "worker",
+							Replicas: ptr.To(int32(1)),
+							Template: corev1.PodTemplateSpec{
+								Spec: corev1.PodSpec{
+									Containers: []corev1.Container{{Name: "worker", Image: "busybox"}},
+								},
+							},
+						}},
+					},
+				},
+			},
+		}
+		gomega.Expect(k8sClient.Create(ctx, stormService)).To(gomega.Succeed())
+
+		serviceKey := client.ObjectKey{Namespace: ns.Name, Name: "role-services-mode-storm-worker"}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, serviceKey, &corev1.Service{})).To(gomega.Succeed())
+		}, time.Second*10, time.Millisecond*250).Should(gomega.Succeed())
+
+		ginkgo.By("switching to Replica mode")
+		latest := &orchestrationapi.StormService{}
+		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(stormService), latest)).To(gomega.Succeed())
+		latest.Spec.Mode = orchestrationapi.StormServiceReplicaMode
+		latest.Spec.Replicas = ptr.To(int32(2))
+		gomega.Expect(k8sClient.Update(ctx, latest)).To(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, serviceKey, &corev1.Service{}))).To(gomega.BeTrue())
+		}, time.Second*10, time.Millisecond*250).Should(gomega.Succeed())
+	})
 })
 
 func waitForSingleStormServiceRolePod(

@@ -165,14 +165,23 @@ func TestParse(t *testing.T) {
 			ss: newStormService(testStormServiceName,
 				`[{"role": "thinker", "name": "http", "port": 8000}, {"role": "thinker", "name": "http", "port": 9000}]`,
 				"thinker"),
-			wantErr: "duplicate Service",
+			wantErr: "collides with entry 0",
 		},
 		{
 			name: "duplicate role without name is rejected",
 			ss: newStormService(testStormServiceName,
 				`[{"role": "thinker", "port": 8000}, {"role": "thinker", "port": 9000}]`,
 				"thinker"),
-			wantErr: "duplicate Service",
+			wantErr: "collides with entry 0",
+		},
+		{
+			// Both names end with the same 62 characters, so shortening folds the
+			// generated Service names together even though the entries differ.
+			name: "collision after shortening is rejected",
+			ss: newStormService("s",
+				`[{"role": "thinker", "name": "x`+strings.Repeat("r", 62)+`", "port": 8000}, {"role": "thinker", "name": "y`+strings.Repeat("r", 62)+`", "port": 9000}]`,
+				"thinker"),
+			wantErr: "collides with entry 0",
 		},
 		{
 			name: "same role with different names is allowed",

@@ -79,6 +79,10 @@ func (r RoleService) ResolvedTargetPort() intstr.IntOrString {
 // invalid declaration never blocks scaling or rollout. The annotation is
 // decoded strictly, unknown fields included, so a typo such as "gateway"
 // (reserved for a later change) is reported instead of silently ignored.
+//
+// Generated Service names must also be unique within one declaration, including
+// after shortening, so that a collision is reported once here instead of failing
+// every Service create in the callers.
 func Parse(stormService *orchestrationv1alpha1.StormService) ([]RoleService, error) {
 	if stormService == nil {
 		return nil, fmt.Errorf("stormservice is nil")
@@ -107,18 +111,20 @@ func Parse(stormService *orchestrationv1alpha1.StormService) ([]RoleService, err
 	}
 
 	roles := declaredRoles(stormService)
-	seen := make(map[string]struct{}, len(entries))
+	seenNames := make(map[string]int, len(entries))
 	for i := range entries {
 		entry := &entries[i]
 		if err := validateEntry(stormService.Name, entry, roles); err != nil {
 			return nil, fmt.Errorf("annotation %s entry %d: %w", constants.RoleServicesAnnotationKey, i, err)
 		}
-		key := entry.Role + "/" + entry.Name
-		if _, ok := seen[key]; ok {
-			return nil, fmt.Errorf("annotation %s entry %d: duplicate Service for role %q and name %q",
-				constants.RoleServicesAnnotationKey, i, entry.Role, entry.Name)
+		// Comparing generated names also covers duplicate (role, name) pairs and,
+		// unlike the pair itself, catches entries that shortening folds together.
+		serviceName := ServiceName(stormService.Name, *entry)
+		if prev, ok := seenNames[serviceName]; ok {
+			return nil, fmt.Errorf("annotation %s entry %d: generated Service name %q collides with entry %d (role %q, name %q)",
+				constants.RoleServicesAnnotationKey, i, serviceName, prev, entries[prev].Role, entries[prev].Name)
 		}
-		seen[key] = struct{}{}
+		seenNames[serviceName] = i
 	}
 	return entries, nil
 }

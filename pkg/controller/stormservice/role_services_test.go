@@ -257,14 +257,30 @@ func TestSyncRoleServicesRecreatesDeletedService(t *testing.T) {
 	require.NoError(t, r.Get(context.Background(), key, &corev1.Service{}))
 }
 
-func TestSyncRoleServicesSkipsReplicaMode(t *testing.T) {
+func TestSyncRoleServicesReplicaModeDeletesRoleServices(t *testing.T) {
 	stormService := newRoleServiceTestStormService(`[{"role": "thinker", "port": 8000}]`, "thinker")
 	stormService.Spec.Mode = orchestrationv1alpha1.StormServiceReplicaMode
-	r, recorder := newRoleServiceTestReconciler(t, stormService)
+	stormService.Spec.Replicas = ptr.To(int32(3))
+	// A Service created while the StormService was still Pooled: its selector is
+	// not RoleSet-scoped, so it must not survive the switch to Replica mode.
+	leftover := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-stormservice-thinker",
+			Namespace: stormService.Namespace,
+			Labels: map[string]string{
+				constants.RoleServiceManagedByLabelKey: constants.RoleServiceManagedByLabelValue,
+			},
+			OwnerReferences: []metav1.OwnerReference{
+				*metav1.NewControllerRef(stormService, orchestrationv1alpha1.SchemeGroupVersion.WithKind(orchestrationv1alpha1.StormServiceKind)),
+			},
+		},
+	}
+	r, recorder := newRoleServiceTestReconciler(t, stormService, leftover)
 
 	require.NoError(t, r.syncRoleServices(context.Background(), stormService))
 
 	assert.Empty(t, listRoleServices(t, r, stormService.Namespace))
+	assert.True(t, apierrors.IsNotFound(r.Get(context.Background(), client.ObjectKeyFromObject(leftover), &corev1.Service{})))
 	event := <-recorder.Events
 	assert.Contains(t, event, corev1.EventTypeWarning)
 	assert.Contains(t, event, "only supported for Pooled")
