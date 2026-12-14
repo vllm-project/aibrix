@@ -27,6 +27,7 @@ import pytest
 from aibrix.runtime.model_runtime import (
     MockEngineLauncher,
     ModelRuntime,
+    kvcached_env,
 )
 
 
@@ -1125,6 +1126,21 @@ def test_endpoints_activate_list_deactivate():
 
     listed = client.get("/v1/runtime/models").json()
     assert all(m["model_name"] != "ep1" for m in listed["models"])
+
+
+def test_kvcached_env_prefers_runtime_managed_values():
+    env = kvcached_env(
+        "kvc_model",
+        extra={
+            "ENABLE_KVCACHED": "false",
+            "KVCACHED_AUTOPATCH": "0",
+            "KVCACHED_IPC_NAME": "other",
+        },
+    )
+
+    assert env["ENABLE_KVCACHED"] == "true"
+    assert env["KVCACHED_AUTOPATCH"] == "1"
+    assert env["KVCACHED_IPC_NAME"] == "kvc_model"
 
 
 def _engine_env_test_client():
