@@ -23,6 +23,8 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"net"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -562,7 +564,7 @@ func (r *RoutingContext) TargetAddress() string {
 
 	port := r.TargetPort()
 	if port != 0 {
-		return fmt.Sprintf("%v:%v", pod.Status.PodIP, port)
+		return net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(port))
 	}
 	return PodTargetAddress(pod, r.Model, r.RequestID)
 }
@@ -616,20 +618,20 @@ func (r *RoutingContext) GetRoutingDelay() time.Duration {
 	return 0
 }
 
-// PodTargetAddress is the ip:port at which pod serves model, or "" when the pod
-// is not yet routable for it. It is what RoutingContext.TargetAddress resolves
-// to, exposed so background work can reach a pod exactly as a request would.
-// requestID only tags log lines.
+// PodTargetAddress is the host:port at which pod serves model, or "" when the pod
+// is not yet routable for it. An IPv6 pod IP is bracketed ("[2001:db8::1]:8000").
+// It is what RoutingContext.TargetAddress resolves to, exposed so background work
+// can reach a pod exactly as a request would. requestID only tags log lines.
 func PodTargetAddress(pod *v1.Pod, model, requestID string) string {
 	if port, ok := utils.ModelClaimPortForPod(pod, model); ok {
 		if port > 0 {
-			return fmt.Sprintf("%v:%v", pod.Status.PodIP, port)
+			return net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(port))
 		}
 		// Known ModelClaim model that is not yet routable (port 0). Do not fall
 		// back to the default deployment port on this warm pool pod.
 		return ""
 	}
-	return fmt.Sprintf("%v:%v", pod.Status.PodIP, utils.GetModelPortForPod(requestID, pod))
+	return net.JoinHostPort(pod.Status.PodIP, strconv.FormatInt(utils.GetModelPortForPod(requestID, pod), 10))
 }
 
 // MetricModel returns the model name to emit on gateway metrics.

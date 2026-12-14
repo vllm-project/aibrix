@@ -85,7 +85,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 
 	routingCtx.Model = model
 	routingCtx.Stream = stream
-	routingCtx.MultiCandidate = bodyMeta.n > 1 || bodyMeta.bestOf > 1
+	routingCtx.MultiCandidate = bodyMeta.multiCandidate()
 	routingCtx.InitReqBody(body.RequestBody.GetBody())
 	if base, ok := s.cache.ModelBaseModel(model); ok {
 		routingCtx.BaseModel = base
