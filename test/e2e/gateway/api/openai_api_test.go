@@ -17,16 +17,120 @@ limitations under the License.
 package e2e
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
+	"net/http"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/openai/openai-go/v3"
+	"github.com/openai/openai-go/v3/option"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
+func TestBaseModelInference(t *testing.T) {
+	t.Parallel()
+	initializeClient(context.Background(), t)
+
+	client := createOpenAIClient(gatewayURL, apiKey)
+	completion, err := client.Completions.New(context.TODO(), openai.CompletionNewParams{
+		Prompt: openai.CompletionNewParamsPromptUnion{
+			OfString: openai.String("Say this is a test"),
+		},
+		Model: modelName,
+	})
+	if err != nil {
+		t.Fatalf("completions failed: %v", err)
+	}
+	assert.Equal(t, modelName, completion.Model)
+	assert.NotEmpty(t, completion.Choices, "completion has no choices returned")
+	assert.NotEmpty(t, completion.Choices[0].Text, "chat completion has no message returned")
+	assert.Greater(t, completion.Usage.CompletionTokens, int64(0), "completion tokens are more than zero")
+
+	chatCompletion, err := client.Chat.Completions.New(context.TODO(), openai.ChatCompletionNewParams{
+		Messages: []openai.ChatCompletionMessageParamUnion{
+			openai.UserMessage("Say this is a test"),
+		},
+		Model: modelName,
+	})
+	if err != nil {
+		t.Fatalf("chat completions failed: %v", err)
+	}
+	assert.Equal(t, modelName, chatCompletion.Model)
+	assert.NotEmpty(t, chatCompletion.Choices, "chat completion has no choices returned")
+	assert.NotNil(t, chatCompletion.Choices[0].Message.Content, "chat completion has no message returned")
+}
+
+func TestBaseModelInferenceFailures(t *testing.T) {
+	t.Parallel()
+	testCases := []struct {
+		name            string
+		apiKey          string
+		modelName       string
+		routingStrategy string
+		expectErrCode   int
+	}{
+		{
+			name:          "Invalid API Key",
+			apiKey:        "fake-api-key",
+			modelName:     modelName,
+			expectErrCode: 401,
+		},
+		{
+			name:          "Invalid Model Name",
+			apiKey:        apiKey,
+			modelName:     "fake-model-name",
+			expectErrCode: 400,
+		},
+		{
+			name:            "Invalid Routing Strategy",
+			apiKey:          apiKey,
+			modelName:       modelName,
+			routingStrategy: "invalid-routing-strategy",
+			expectErrCode:   400,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var client openai.Client
+			if tc.routingStrategy != "" {
+				var dst *http.Response
+				client = createOpenAIClientWithRoutingStrategy(gatewayURL, tc.apiKey,
+					tc.routingStrategy, option.WithResponseInto(&dst))
+			} else {
+				client = createOpenAIClient(gatewayURL, tc.apiKey)
+			}
+
+			_, err := client.Chat.Completions.New(context.TODO(), openai.ChatCompletionNewParams{
+				Messages: []openai.ChatCompletionMessageParamUnion{
+					openai.UserMessage("Say this is a test"),
+				},
+				Model: tc.modelName,
+			})
+
+			assert.Error(t, err)
+			var apiErr *openai.Error
+			if !errors.As(err, &apiErr) {
+				t.Fatalf("Error is not an APIError: %+v", err)
+			} else {
+				t.Logf("API Error code: %d, message: %s", apiErr.StatusCode, apiErr.Message)
+			}
+			if assert.ErrorAs(t, err, &apiErr) {
+				assert.Equal(t, tc.expectErrCode, apiErr.StatusCode, t.Name())
+			}
+		})
+	}
+}
+
 func TestCompletionStreaming(t *testing.T) {
+	t.Parallel()
 	client := createOpenAIClient(gatewayURL, apiKey)
 
 	stream := client.Completions.NewStreaming(context.TODO(), openai.CompletionNewParams{
@@ -67,6 +171,7 @@ func TestCompletionStreaming(t *testing.T) {
 }
 
 func TestChatCompletionStreaming(t *testing.T) {
+	t.Parallel()
 	client := createOpenAIClient(gatewayURL, apiKey)
 
 	stream := client.Chat.Completions.NewStreaming(context.TODO(), openai.ChatCompletionNewParams{
@@ -107,6 +212,7 @@ func TestChatCompletionStreaming(t *testing.T) {
 }
 
 func TestChatCompletionStreamingMultiTurn(t *testing.T) {
+	t.Parallel()
 	client := createOpenAIClient(gatewayURL, apiKey)
 
 	messages := []openai.ChatCompletionMessageParamUnion{
@@ -145,6 +251,7 @@ func TestChatCompletionStreamingMultiTurn(t *testing.T) {
 }
 
 func TestCompletionStreamingError(t *testing.T) {
+	t.Parallel()
 	client := createOpenAIClient(gatewayURL, "invalid-api-key")
 
 	stream := client.Completions.NewStreaming(context.TODO(), openai.CompletionNewParams{
@@ -169,6 +276,7 @@ func TestCompletionStreamingError(t *testing.T) {
 }
 
 func TestChatCompletionStreamingError(t *testing.T) {
+	t.Parallel()
 	client := createOpenAIClient(gatewayURL, "invalid-api-key")
 
 	stream := client.Chat.Completions.NewStreaming(context.TODO(), openai.ChatCompletionNewParams{
@@ -193,6 +301,7 @@ func TestChatCompletionStreamingError(t *testing.T) {
 }
 
 func TestCompletionStreamingCancellation(t *testing.T) {
+	t.Parallel()
 	client := createOpenAIClient(gatewayURL, apiKey)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -226,6 +335,7 @@ func TestCompletionStreamingCancellation(t *testing.T) {
 }
 
 func TestChatCompletionStreamingCancellation(t *testing.T) {
+	t.Parallel()
 	client := createOpenAIClient(gatewayURL, apiKey)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -260,6 +370,7 @@ func TestChatCompletionStreamingCancellation(t *testing.T) {
 
 // Test error response format compatibility
 func TestOpenAIErrorFormat401(t *testing.T) {
+	t.Parallel()
 	// Ensure model is accessible before testing authentication failure
 	validateInference(t, modelName)
 
@@ -283,6 +394,7 @@ func TestOpenAIErrorFormat401(t *testing.T) {
 }
 
 func TestOpenAIErrorFormat400MissingParams(t *testing.T) {
+	t.Parallel()
 	client := createOpenAIClient(gatewayURL, apiKey)
 
 	// Test missing model parameter
@@ -303,6 +415,7 @@ func TestOpenAIErrorFormat400MissingParams(t *testing.T) {
 
 // Test non-streaming responses match OpenAI format exactly
 func TestCompletionsResponseFormat(t *testing.T) {
+	t.Parallel()
 	client := createOpenAIClient(gatewayURL, apiKey)
 
 	completion, err := client.Completions.New(context.TODO(), openai.CompletionNewParams{
@@ -324,6 +437,7 @@ func TestCompletionsResponseFormat(t *testing.T) {
 }
 
 func TestChatCompletionsResponseFormat(t *testing.T) {
+	t.Parallel()
 	client := createOpenAIClient(gatewayURL, apiKey)
 
 	chatCompletion, err := client.Chat.Completions.New(context.TODO(), openai.ChatCompletionNewParams{
@@ -351,6 +465,7 @@ func TestChatCompletionsResponseFormat(t *testing.T) {
 // ============================================================================
 
 func TestEmbeddingsSingleInput(t *testing.T) {
+	t.Parallel()
 	client := createOpenAIClient(gatewayURL, apiKey)
 
 	embedding, err := client.Embeddings.New(context.TODO(), openai.EmbeddingNewParams{
@@ -375,6 +490,7 @@ func TestEmbeddingsSingleInput(t *testing.T) {
 }
 
 func TestEmbeddingsMultipleInputs(t *testing.T) {
+	t.Parallel()
 	client := createOpenAIClient(gatewayURL, apiKey)
 
 	inputs := []string{
@@ -407,6 +523,7 @@ func TestEmbeddingsMultipleInputs(t *testing.T) {
 }
 
 func TestEmbeddingsWithDimensions(t *testing.T) {
+	t.Parallel()
 	client := createOpenAIClient(gatewayURL, apiKey)
 
 	customDimensions := 512
@@ -428,6 +545,7 @@ func TestEmbeddingsWithDimensions(t *testing.T) {
 }
 
 func TestEmbeddingsLargeModel(t *testing.T) {
+	t.Parallel()
 	client := createOpenAIClient(gatewayURL, apiKey)
 
 	embedding, err := client.Embeddings.New(context.TODO(), openai.EmbeddingNewParams{
@@ -446,6 +564,7 @@ func TestEmbeddingsLargeModel(t *testing.T) {
 }
 
 func TestEmbeddingsError401(t *testing.T) {
+	t.Parallel()
 	// Ensure model is accessible before testing authentication failure
 	validateInference(t, modelName)
 
@@ -467,6 +586,7 @@ func TestEmbeddingsError401(t *testing.T) {
 }
 
 func TestEmbeddingsError400MissingModel(t *testing.T) {
+	t.Parallel()
 	client := createOpenAIClient(gatewayURL, apiKey)
 
 	_, err := client.Embeddings.New(context.TODO(), openai.EmbeddingNewParams{
@@ -485,6 +605,7 @@ func TestEmbeddingsError400MissingModel(t *testing.T) {
 }
 
 func TestEmbeddingsBatchProcessing(t *testing.T) {
+	t.Parallel()
 	client := createOpenAIClient(gatewayURL, apiKey)
 
 	// Test batch processing with multiple inputs
@@ -511,4 +632,47 @@ func TestEmbeddingsBatchProcessing(t *testing.T) {
 	}
 
 	t.Logf("Successfully processed batch of %d embeddings", batchSize)
+}
+
+// The shared Gateway route uses Streamed response processing even for a
+// non-streaming completion. A backend 400 must survive that filter chain as
+// a complete JSON body, rather than a late local reply resetting the response.
+// Deterministic chunk boundaries are covered by the gateway unit tests.
+func TestUpstreamErrorBodySurvivesStreamedProcessing(t *testing.T) {
+	t.Parallel()
+	for _, stream := range []bool{false, true} {
+		t.Run("stream="+strconv.FormatBool(stream), func(t *testing.T) {
+			body := fmt.Sprintf(`{
+ "model":%q,
+ "messages":[{"role":"user","content":"reject at the backend"}],
+ "max_tokens":8,"stream":%t
+}`, modelName, stream)
+			req, err := http.NewRequest(http.MethodPost, gatewayURL+"/v1/chat/completions", bytes.NewBufferString(body))
+			require.NoError(t, err)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+			req.Header.Set("routing-strategy", "random")
+			req.Header.Set("x-aibrix-mock-delay-ms", "not-a-number")
+
+			client := &http.Client{Timeout: 30 * time.Second}
+			defer client.CloseIdleConnections()
+			resp, err := client.Do(req)
+			require.NoError(t, err)
+			defer func() { _ = resp.Body.Close() }()
+			payload, err := io.ReadAll(resp.Body)
+			require.NoError(t, err, "the gateway must not reset or truncate the upstream error")
+			require.Equal(t, http.StatusBadRequest, resp.StatusCode, "response: %s", payload)
+			require.Contains(t, resp.Header.Get("Content-Type"), "application/json")
+
+			var result struct {
+				Error struct {
+					Message string `json:"message"`
+					Type    string `json:"type"`
+				} `json:"error"`
+			}
+			require.NoError(t, json.Unmarshal(payload, &result), "response: %s", payload)
+			require.Equal(t, "invalid x-aibrix-mock-delay-ms", result.Error.Message)
+			require.Equal(t, "invalid_request_error", result.Error.Type)
+		})
+	}
 }
