@@ -74,14 +74,21 @@ name. If the Pod is still initializing, inspect the preparation logs with
 
 ## Verify the gateway response
 
-Set `AIBRIX_ENDPOINT` to the gateway base URL, including its scheme and port.
-For a gateway reachable only inside the cluster, run `kubectl -n aibrix-system
-port-forward svc/aibrix-gateway-users 8090:8090` in another terminal and use
-`http://127.0.0.1:8090`. Set `VLLM_API_KEY` to your gateway token if your gateway
-requires a Bearer token.
+If the gateway is reachable only inside the cluster, forward the Envoy Gateway
+Service's HTTP port from a separate terminal. This command uses the Service
+from the [AIBrix quickstart](https://aibrix.readthedocs.io/latest/getting_started/quickstart.html).
 
 ```bash
-export AIBRIX_ENDPOINT=http://127.0.0.1:8090
+kubectl -n envoy-gateway-system port-forward \
+  service/envoy-aibrix-system-aibrix-eg-903790dc 8888:80
+```
+
+The request below defaults to the forwarded port. To use an existing gateway
+endpoint, set `AIBRIX_ENDPOINT` to its base URL, including the scheme and port.
+Set `VLLM_API_KEY` if your gateway requires a Bearer token.
+
+```bash
+AIBRIX_ENDPOINT=${AIBRIX_ENDPOINT:-http://127.0.0.1:8888}
 headers=(-H 'Content-Type: application/json')
 if [[ -n "${VLLM_API_KEY:-}" ]]; then
   headers+=(-H "Authorization: Bearer $VLLM_API_KEY")
