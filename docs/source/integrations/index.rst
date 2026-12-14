@@ -19,6 +19,9 @@ Gateway and routing
 Inference engines
 -----------------
 
+- **vLLM-GR** serves OneRec generative recommendations through the AIBrix gateway at ``/v1/completions``.
+  The `OneRec deployment and self-test <https://github.com/vllm-project/aibrix/tree/main/samples/vllm-gr>`__
+  shows how to deploy a single-GPU server, send a request, and verify the returned semantic IDs.
 - **vLLM-Omni** serves multimodal models through the AIBrix gateway.
   See the :doc:`multimodal serving guide </features/gateway-routing/omni>`
   and the `Qwen2.5-Omni StormService sample <https://github.com/vllm-project/aibrix/tree/main/samples/vllm_omni/stormservice>`__.
