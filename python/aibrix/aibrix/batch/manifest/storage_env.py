@@ -34,7 +34,7 @@ appended directly into the worker container's env list.
 """
 
 import os
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 from aibrix import envs
 from aibrix.logger import init_logger
@@ -42,19 +42,11 @@ from aibrix.storage import StorageType
 
 logger = init_logger(__name__)
 
+AZURE_WORKLOAD_IDENTITY_LABEL = "azure.workload.identity/use"
 
-def build_storage_env() -> List[Dict[str, Any]]:
-    """Worker file-storage env, mirroring the metadata service's storage.
 
-    The metadata service uploads input files to *its* storage; the worker must
-    read/write the same place. Credentials are passed as literal env values (the
-    same ones the metadata process holds) — fine for dev; production runs the
-    metadata service in-cluster so the addresses already resolve.
-    ``WORKER_STORAGE_AWS_ENDPOINT_URL`` overrides the endpoint when the metadata
-    service reaches storage via a port-forwarded ``localhost`` address that pods
-    can't resolve.
-    """
-    # Resolve the effective storage type the way the metadata process does.
+def resolve_storage_type() -> str:
+    """Resolve the effective storage type the way the metadata service does."""
     storage_type = os.getenv("STORAGE_TYPE")
     if not storage_type or storage_type.lower() == StorageType.AUTO.value:
         if (
@@ -74,7 +66,70 @@ def build_storage_env() -> List[Dict[str, Any]]:
             storage_type = StorageType.AZURE.value
         else:
             storage_type = StorageType.LOCAL.value
-    storage_type = storage_type.lower()
+    return storage_type.lower()
+
+
+def _override_connection_string_blob_endpoint(conn_str: str, endpoint_url: str) -> str:
+    """Replace or append ``BlobEndpoint`` in an Azure Storage connection string."""
+    normalized_url = endpoint_url.rstrip("/")
+    trailing_semicolon = conn_str.endswith(";")
+    segments = [seg for seg in conn_str.split(";") if seg]
+    replaced = False
+    updated: List[str] = []
+    for seg in segments:
+        key, sep, _ = seg.partition("=")
+        if sep and key.strip().lower() == "blobendpoint":
+            updated.append(f"BlobEndpoint={normalized_url}")
+            replaced = True
+        else:
+            updated.append(seg)
+    if not replaced:
+        updated.append(f"BlobEndpoint={normalized_url}")
+    result = ";".join(updated)
+    return f"{result};" if trailing_semicolon else result
+
+
+def build_worker_pod_identity() -> Tuple[Dict[str, str], Optional[str]]:
+    """Return ``(pod_labels, service_account_override)`` for worker storage auth.
+
+    On AKS deployments using credential-free Azure Blob Storage (Workload
+    Identity), generated worker pods need ``azure.workload.identity/use: "true"``
+    so the AKS webhook projects the federated token, plus an optional
+    ``WORKER_STORAGE_AZURE_SERVICE_ACCOUNT`` override if a dedicated
+    ServiceAccount carries ``azure.workload.identity/client-id``.
+    """
+    if resolve_storage_type() != StorageType.AZURE.value:
+        return {}, None
+
+    has_static_creds = bool(
+        envs.STORAGE_AZURE_CONNECTION_STRING
+        or envs.STORAGE_AZURE_ACCOUNT_KEY
+        or envs.STORAGE_AZURE_SAS_TOKEN
+    )
+    explicit_wi = os.getenv("WORKER_STORAGE_AZURE_WORKLOAD_IDENTITY", "").lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    labels: Dict[str, str] = {}
+    if explicit_wi or not has_static_creds:
+        labels[AZURE_WORKLOAD_IDENTITY_LABEL] = "true"
+    sa_override = os.getenv("WORKER_STORAGE_AZURE_SERVICE_ACCOUNT") or None
+    return labels, sa_override
+
+
+def build_storage_env() -> List[Dict[str, Any]]:
+    """Worker file-storage env, mirroring the metadata service's storage.
+
+    The metadata service uploads input files to *its* storage; the worker must
+    read/write the same place. Credentials are passed as literal env values (the
+    same ones the metadata process holds) — fine for dev; production runs the
+    metadata service in-cluster so the addresses already resolve.
+    ``WORKER_STORAGE_AWS_ENDPOINT_URL`` and ``WORKER_STORAGE_AZURE_ACCOUNT_URL``
+    override endpoints when the metadata service reaches storage via a
+    port-forwarded ``localhost`` address that pods can't resolve.
+    """
+    storage_type = resolve_storage_type()
     env: List[Dict[str, Any]] = [{"name": "STORAGE_TYPE", "value": storage_type}]
     if storage_type == StorageType.S3.value:
         passthrough = {
@@ -93,23 +148,29 @@ def build_storage_env() -> List[Dict[str, Any]]:
         if endpoint:
             env.append({"name": "STORAGE_AWS_ENDPOINT_URL", "value": endpoint})
     elif storage_type == StorageType.AZURE.value:
+        worker_account_url = os.getenv("WORKER_STORAGE_AZURE_ACCOUNT_URL")
+        conn_str = envs.STORAGE_AZURE_CONNECTION_STRING
+        if conn_str and worker_account_url:
+            conn_str = _override_connection_string_blob_endpoint(
+                conn_str, worker_account_url
+            )
         passthrough = {
             "STORAGE_AZURE_CONTAINER": envs.STORAGE_AZURE_CONTAINER,
             "STORAGE_AZURE_ACCOUNT_NAME": envs.STORAGE_AZURE_ACCOUNT_NAME,
             "STORAGE_AZURE_ENDPOINT_SUFFIX": envs.STORAGE_AZURE_ENDPOINT_SUFFIX,
-            "STORAGE_AZURE_CONNECTION_STRING": envs.STORAGE_AZURE_CONNECTION_STRING,
+            "STORAGE_AZURE_CONNECTION_STRING": conn_str,
             "STORAGE_AZURE_ACCOUNT_KEY": envs.STORAGE_AZURE_ACCOUNT_KEY,
             "STORAGE_AZURE_SAS_TOKEN": envs.STORAGE_AZURE_SAS_TOKEN,
         }
         for name, val in passthrough.items():
             if val:
                 env.append({"name": name, "value": val})
-        account_url = (
-            os.getenv("WORKER_STORAGE_AZURE_ACCOUNT_URL")
-            or envs.STORAGE_AZURE_ACCOUNT_URL
-        )
+        account_url = worker_account_url or envs.STORAGE_AZURE_ACCOUNT_URL
         if account_url:
             env.append({"name": "STORAGE_AZURE_ACCOUNT_URL", "value": account_url})
+        worker_client_id = os.getenv("WORKER_STORAGE_AZURE_CLIENT_ID")
+        if worker_client_id:
+            env.append({"name": "AZURE_CLIENT_ID", "value": worker_client_id})
     elif storage_type == StorageType.TOS.value:
         passthrough = {
             "STORAGE_TOS_VERSION": envs.STORAGE_TOS_VERSION,

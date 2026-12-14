@@ -141,7 +141,7 @@ class AzureBlobStorage(BaseStorage2):
     ) -> bool:
         """Put an object to Azure Blob Storage."""
         self._validate_put_options(options)
-        reader = self._wrap_data(data)
+        reader = self._wrap_azure_data(data)
 
         has_condition = bool(
             options and (options.set_if_not_exists or options.set_if_exists)
@@ -408,7 +408,7 @@ class AzureBlobStorage(BaseStorage2):
         part_number: int,
         data: Union[str, bytes, BinaryIO, TextIO, Reader],
     ) -> str:
-        reader = self._wrap_data(data)
+        reader = self._wrap_azure_data(data)
         block_id = base64.b64encode(
             f"{upload_id}:{part_number:06d}".encode("ascii")
         ).decode("ascii")
@@ -484,7 +484,7 @@ class AzureBlobStorage(BaseStorage2):
 
         await asyncio.get_running_loop().run_in_executor(None, _copy)
 
-    def _wrap_data(
+    def _wrap_azure_data(
         self, data: Union[bytes, str, BinaryIO, TextIO, Reader]
     ) -> Union[bytes, Reader]:
         if isinstance(data, str):

@@ -102,7 +102,8 @@ def create_storage(
             account_name=kwargs.get("account_name") or envs.STORAGE_AZURE_ACCOUNT_NAME,
             account_url=kwargs.get("account_url") or envs.STORAGE_AZURE_ACCOUNT_URL,
             endpoint_suffix=kwargs.get("endpoint_suffix")
-            or envs.STORAGE_AZURE_ENDPOINT_SUFFIX,
+            or envs.STORAGE_AZURE_ENDPOINT_SUFFIX
+            or "blob.core.windows.net",
             connection_string=kwargs.get("connection_string")
             or envs.STORAGE_AZURE_CONNECTION_STRING,
             account_key=kwargs.get("account_key") or envs.STORAGE_AZURE_ACCOUNT_KEY,

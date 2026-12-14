@@ -398,3 +398,31 @@ def test_batch_storage_env_azure(monkeypatch):
     assert env["STORAGE_TYPE"] == "azure"
     assert env["STORAGE_AZURE_CONTAINER"] == "batch-data"
     assert env["STORAGE_AZURE_ACCOUNT_NAME"] == "myaccount"
+
+
+def test_batch_storage_env_azure_overrides_connection_string_blob_endpoint(monkeypatch):
+    import aibrix.envs as aibrix_envs
+
+    monkeypatch.setenv("STORAGE_TYPE", "azure")
+    monkeypatch.setenv(
+        "WORKER_STORAGE_AZURE_ACCOUNT_URL",
+        "http://azurite.aibrix-system.svc.cluster.local:10000/devstoreaccount1/",
+    )
+    monkeypatch.setattr(aibrix_envs, "STORAGE_AZURE_CONTAINER", "batch-data")
+    monkeypatch.setattr(
+        aibrix_envs,
+        "STORAGE_AZURE_CONNECTION_STRING",
+        "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;"
+        "AccountKey=fakekey;BlobEndpoint=http://127.0.0.1:10000/devstoreaccount1;",
+    )
+    monkeypatch.setattr(aibrix_envs, "STORAGE_AZURE_ACCOUNT_NAME", None)
+    monkeypatch.setattr(aibrix_envs, "STORAGE_AZURE_ACCOUNT_KEY", None)
+    monkeypatch.setattr(aibrix_envs, "STORAGE_AZURE_SAS_TOKEN", None)
+    monkeypatch.setattr(aibrix_envs, "STORAGE_AZURE_ACCOUNT_URL", None)
+
+    env = {item["name"]: item["value"] for item in build_storage_env()}
+    assert (
+        "BlobEndpoint=http://azurite.aibrix-system.svc.cluster.local:10000/devstoreaccount1"
+        in env["STORAGE_AZURE_CONNECTION_STRING"]
+    )
+    assert "127.0.0.1" not in env["STORAGE_AZURE_CONNECTION_STRING"]
