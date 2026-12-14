@@ -117,6 +117,12 @@ func PodEngineType(pod *v1.Pod, resolvedOverride string) string {
 
 // PodReplicaDeploymentMode returns the replica-level deployment_mode label:
 // "prefill", "decode", "encode", or "aggregated".
+//
+// Aggregated deployments match request-level telemetry on deployment_mode directly.
+// Disaggregated PD/E+PD pools emit per-role replica counts here while request
+// metrics emit "disaggregated" because a single request spans multiple roles; join
+// disaggregated capacity on (model, serving_config, gpu_type, engine) by role or
+// relabel prefill|decode|encode -> disaggregated.
 func PodReplicaDeploymentMode(pod *v1.Pod) string {
 	if role := pdRole(pod); role != "" {
 		return role
@@ -126,6 +132,7 @@ func PodReplicaDeploymentMode(pod *v1.Pod) string {
 
 // PodRequestDeploymentMode returns the request-level deployment_mode label:
 // "disaggregated" for PD/E+PD pods, or "aggregated" otherwise.
+// See PodReplicaDeploymentMode for the replica-level mapping.
 func PodRequestDeploymentMode(pod *v1.Pod) string {
 	if pdRole(pod) != "" {
 		return TelemetryDeploymentModeDisaggregated

@@ -52,7 +52,7 @@ type PerformanceCollector struct {
 }
 
 // NewPerformanceCollector constructs a PerformanceCollector when cfg.Enabled is
-// true; otherwise it returns nil so the gateway hot path incurs zero overhead
+// true; otherwise it returns nil so the gateway skips all collector callbacks
 // and registers zero aibrix_perf_* Prometheus series.
 func NewPerformanceCollector(cfg Config, c cache.Cache) *PerformanceCollector {
 	if !cfg.Enabled {
@@ -148,6 +148,9 @@ func (c *PerformanceCollector) populateRoutingFields(obs *perfObservation, ctx *
 	if ctx.HasRouted() {
 		targetPod = ctx.TargetPod()
 	}
+	// For PD requests, pd/router calls ctx.SetTargetPod(decodePod) after prefill,
+	// so serving_config, gpu_type, and engine reflect the decode pod on routed
+	// completions and fall back to unattributed/unknown on prefill failures.
 	if targetPod != nil {
 		if resolver, ok := c.cache.(cache.PodTelemetryResolver); ok {
 			obs.Engine = resolver.ResolvedPodEngine(targetPod, model)

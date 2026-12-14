@@ -26,7 +26,18 @@ import (
 var (
 	// l6Labels is the bounded 6-label tuple shared by post-routing Phase 0 metrics.
 	// High-cardinality identifiers (request_id, pod, namespace, configFingerprint)
-	// are deliberately excluded.
+	// are deliberately excluded. On request metrics deployment_mode is "aggregated"
+	// or "disaggregated" (a PD request spans prefill+decode roles), whereas
+	// aibrix_gateway_ready_replicas emits per-role "aggregated", "prefill",
+	// "decode", or "encode": aggregated joins on all shared labels directly, and PD
+	// queries join on (model, serving_config, gpu_type, engine) by role or relabel
+	// prefill|decode|encode -> disaggregated.
+	//
+	// For routed disaggregated PD completions, serving_config, gpu_type, and engine
+	// reflect the decode pod (ctx.TargetPod()); prefill failures before SetTargetPod
+	// record serving_config="unattributed", gpu_type="unknown", and
+	// deployment_mode="disaggregated" (prefill pod hardware is not tracked
+	// separately on the low-cardinality request series).
 	l6Labels = []string{"model", "lora_adapter", "serving_config", "gpu_type", "engine", "deployment_mode"}
 
 	l6StatusLabels    = append(append([]string{}, l6Labels...), "status")
@@ -78,27 +89,27 @@ func newPerfMetrics(reg prometheus.Registerer) *perfMetrics {
 		}, l6StatusLabels),
 		tokensTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "aibrix_perf_tokens_total",
-			Help: "Total observed tokens by type (input, output).",
+			Help: "Total observed tokens by type (input, output) for successful, non-overflowed completions.",
 		}, l6TokenTypeLabels),
 
 		gatewayE2EMs: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "aibrix_perf_gateway_e2e_ms",
-			Help:    "End-to-end gateway request duration from arrival to completion in milliseconds.",
+			Help:    "End-to-end gateway request duration from arrival to completion for successful requests in milliseconds.",
 			Buckets: e2eBucketsMs,
 		}, l6Labels),
 		gatewayQueueMs: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "aibrix_perf_gateway_queue_wait_ms",
-			Help:    "Gateway admission queue waiting time before dispatch in milliseconds.",
+			Help:    "Gateway admission queue waiting time in milliseconds across all queued requests (including failed or cancelled waits).",
 			Buckets: queueWaitBucketsMs,
 		}, l6Labels),
 		inputTokens: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "aibrix_perf_input_tokens",
-			Help:    "Observed input token count distribution.",
+			Help:    "Observed input token count distribution for successful, non-overflowed completions.",
 			Buckets: tokenBuckets,
 		}, l6Labels),
 		outputTokens: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "aibrix_perf_output_tokens",
-			Help:    "Observed output token count distribution.",
+			Help:    "Observed output token count distribution for successful, non-overflowed completions.",
 			Buckets: tokenBuckets,
 		}, l6Labels),
 

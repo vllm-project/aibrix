@@ -348,22 +348,23 @@ func parseSSEUsage(jsonBytes []byte, previous TokenUsage) (usage TokenUsage, ok 
 	}
 
 	// The Responses API uses input_tokens/output_tokens instead of
-	// prompt_tokens/completion_tokens, so fall back to those names only when
-	// the primary field is not a numeric value (missing or JSON null), since a
-	// zero count is a semantically valid value.
-	if pt := usageResult.Get("prompt_tokens"); pt.Type == gjson.Number {
+	// prompt_tokens/completion_tokens. Match total_tokens (Exists() && Type != gjson.Null)
+	// so JSON null neither overwrites previous counts nor shadows aliases, while
+	// preserving string-number coercion for TPM accounting. Telemetry presence
+	// flags (hasInput/hasOutput) require an explicit JSON number (gjson.Number).
+	if pt := usageResult.Get("prompt_tokens"); pt.Exists() && pt.Type != gjson.Null {
 		usage.PromptTokens = pt.Int()
-		hasInput = true
-	} else if it := usageResult.Get("input_tokens"); it.Type == gjson.Number {
+		hasInput = pt.Type == gjson.Number
+	} else if it := usageResult.Get("input_tokens"); it.Exists() && it.Type != gjson.Null {
 		usage.PromptTokens = it.Int()
-		hasInput = true
+		hasInput = it.Type == gjson.Number
 	}
-	if ct := usageResult.Get("completion_tokens"); ct.Type == gjson.Number {
+	if ct := usageResult.Get("completion_tokens"); ct.Exists() && ct.Type != gjson.Null {
 		usage.CompletionTokens = ct.Int()
-		hasOutput = true
-	} else if ot := usageResult.Get("output_tokens"); ot.Type == gjson.Number {
+		hasOutput = ct.Type == gjson.Number
+	} else if ot := usageResult.Get("output_tokens"); ot.Exists() && ot.Type != gjson.Null {
 		usage.CompletionTokens = ot.Int()
-		hasOutput = true
+		hasOutput = ot.Type == gjson.Number
 	}
 	if tt := usageResult.Get("total_tokens"); tt.Exists() && tt.Type != gjson.Null {
 		usage.TotalTokens = tt.Int()

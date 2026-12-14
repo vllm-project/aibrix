@@ -233,9 +233,6 @@ func (st *processState) latchCompletionStatus(status telemetry.CompletionStatus)
 
 func (st *processState) markError() {
 	st.latchCompletionStatus(telemetry.CompletionError)
-	if st.routerCtx != nil {
-		st.routerCtx.RespError = true
-	}
 }
 
 func (st *processState) trackModelInFlight() {
@@ -391,7 +388,7 @@ func (s *Server) finishRequestCount(st *processState) {
 
 func (s *Server) finishRequestTrace(st *processState, usage TokenUsage) {
 	st.requestDone.Do(func() {
-		isErr := st.isRespError || (st.routerCtx != nil && st.routerCtx.RespError)
+		isErr := st.isRespError || st.completionStatus == telemetry.CompletionError || (st.routerCtx != nil && st.routerCtx.RespError)
 		if isErr {
 			st.latchCompletionStatus(telemetry.CompletionError)
 		} else {
@@ -1045,7 +1042,7 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 
 	imm := resp.GetImmediateResponse()
 	immCode := int(imm.GetStatus().GetCode())
-	latchImmediateResponseStatus(st, imm, immCode)
+	s.latchImmediateResponseStatus(st, imm, immCode)
 
 	statusCode := strconv.Itoa(immCode)
 	metricFail := getMetricErr(imm, st.metricLabel)
@@ -1061,7 +1058,10 @@ func latchResponseBodyErrorStatus(st *processState, resp *extProcPb.ProcessingRe
 	}
 }
 
-func latchImmediateResponseStatus(st *processState, imm *extProcPb.ImmediateResponse, immCode int) {
+func (s *Server) latchImmediateResponseStatus(st *processState, imm *extProcPb.ImmediateResponse, immCode int) {
+	if s.perfCollector == nil {
+		return
+	}
 	if immCode < http.StatusBadRequest {
 		st.latchCompletionStatus(telemetry.CompletionSuccess)
 		return

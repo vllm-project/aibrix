@@ -4693,3 +4693,41 @@ func TestServerProcess_PerformanceCollectorEdgeCases(t *testing.T) {
 		"model": "m-ok", "field": "usage", "source": "response_overflow", "status": "missing",
 	}), 1e-6)
 }
+
+func TestPerformanceCollector_ReviewGuards(t *testing.T) {
+	// 1. parseSSEUsage preserves string-coerced counts for TPM accounting while keeping
+	// telemetry hasInput/hasOutput restricted to JSON numbers and skipping JSON null.
+	prev := TokenUsage{PromptTokens: 11, CompletionTokens: 4, TotalTokens: 15}
+	usage, ok, final, _, hasIn, hasOut := parseSSEUsage(
+		[]byte(`{"choices":[],"usage":{"prompt_tokens":"12","completion_tokens":"3","total_tokens":"15"}}`),
+		prev,
+	)
+	require.True(t, ok)
+	require.True(t, final)
+	require.Equal(t, int64(12), usage.PromptTokens)
+	require.Equal(t, int64(3), usage.CompletionTokens)
+	require.Equal(t, int64(15), usage.TotalTokens)
+	require.False(t, hasIn)
+	require.False(t, hasOut)
+
+	usageNull, ok, final, isDelta, hasIn, hasOut := parseSSEUsage(
+		[]byte(`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":null,"output_tokens":7}}`),
+		prev,
+	)
+	require.True(t, ok)
+	require.True(t, final)
+	require.True(t, isDelta)
+	require.Equal(t, int64(11), usageNull.PromptTokens)
+	require.Equal(t, int64(7), usageNull.CompletionTokens)
+	require.Equal(t, int64(18), usageNull.TotalTokens)
+	require.False(t, hasIn)
+	require.True(t, hasOut)
+
+	// 2. markError() only latches telemetry completionStatus without mutating routerCtx.RespError.
+	rctx := types.NewRoutingContext(context.Background(), "random", "m-ok", "hi", "req-markerr", "")
+	defer rctx.Delete()
+	st := &processState{routerCtx: rctx}
+	st.markError()
+	require.Equal(t, telemetry.CompletionError, st.completionStatus)
+	require.False(t, rctx.RespError)
+}
