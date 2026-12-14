@@ -1081,7 +1081,8 @@ def _resolve_model_path(artifact_url: str) -> str:
     - ``huggingface://`` / ``hf://`` hand the bare repo id to the engine, which
       downloads from the Hugging Face Hub natively (no aibrix downloader needed).
     - Remote stores the engine can't fetch (``s3://``, ``tos://``,
-      ``gcs://``/``gs://``) are staged locally via the aibrix downloader.
+      ``gcs://``/``gs://``, ``az://``) are staged locally via the aibrix
+      downloader.
       Download errors (bad URL, unsupported scheme, missing credentials,
       missing object, a missing backend dependency) are raised.
     """

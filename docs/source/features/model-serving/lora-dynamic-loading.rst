@@ -631,7 +631,7 @@ AIBrix supports loading LoRA adapters from private cloud storage backends includ
 
 - **AWS S3**: ``s3://bucket/path/to/adapter``
 - **Google Cloud Storage**: ``gs://bucket/path/to/adapter``
-- **Azure Blob Storage**: ``az://container/path/to/adapter``
+- **Azure Blob Storage**: ``az://container/path/to/adapter/``
 - **Volcano Engine TOS**: ``tos://bucket/path/to/adapter``
 - **Private HuggingFace**: ``huggingface://org/private-model`` (with token)
 - **HTTP(S) with Authentication**: Any URL with custom headers
@@ -817,6 +817,46 @@ Setup: Google Cloud Storage (GCS)
       artifactURL: gs://my-gcs-bucket/lora-adapters/code-adapter/
       credentialsSecretRef:
         name: gcs-credentials
+      replicas: 1
+
+Setup: Azure Blob Storage
+"""""""""""""""""""""""""
+
+**Step 1: Create Azure Credentials Secret (Optional with AKS Workload Identity)**
+
+If your AKS pods use Microsoft Entra Workload Identity (``azure.workload.identity/use: "true"``
+on the pod and ``AZURE_STORAGE_ACCOUNT_NAME`` on the ``aibrix-runtime`` container), you can omit
+``credentialsSecretRef`` entirely. Otherwise, create a Secret containing the storage account name
+and a SAS token, account key, or connection string:
+
+.. code-block:: yaml
+
+    apiVersion: v1
+    kind: Secret
+    metadata:
+      name: azure-blob-credentials
+    type: Opaque
+    stringData:
+      azure_storage_account_name: "myaccount"
+      azure_storage_sas_token: "sv=2022-11-02&ss=b&srt=co&sp=rl&se=..."
+
+**Step 2: Create ModelAdapter with Azure Blob Storage URL**
+
+.. code-block:: yaml
+
+    apiVersion: model.aibrix.ai/v1alpha1
+    kind: ModelAdapter
+    metadata:
+      name: code-lora-azure
+    spec:
+      baseModel: llama-3
+      podSelector:
+        matchLabels:
+          model.aibrix.ai/name: llama-3
+      # Azure Blob Storage artifact URL
+      artifactURL: az://my-container/lora-adapters/code-adapter/
+      credentialsSecretRef:
+        name: azure-blob-credentials
       replicas: 1
 
 Setup: Private HuggingFace Models

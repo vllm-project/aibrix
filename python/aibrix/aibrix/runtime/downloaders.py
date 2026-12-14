@@ -689,6 +689,70 @@ class HTTPArtifactDownloader(ArtifactDownloader):
 class AzureBlobArtifactDownloader(ArtifactDownloader):
     """Download artifacts from Azure Blob Storage (``az://``)."""
 
+    @staticmethod
+    def _create_client(
+        blob_service_client_cls,
+        default_credential_cls,
+        creds: Dict,
+    ):
+        """Build a BlobServiceClient, preferring explicit request credentials over pod env."""
+        explicit_conn_str = creds.get("azure_storage_connection_string")
+        if explicit_conn_str:
+            return blob_service_client_cls.from_connection_string(explicit_conn_str)
+
+        explicit_account_auth = any(
+            creds.get(k)
+            for k in (
+                "azure_storage_account_name",
+                "azure_storage_account_url",
+                "azure_storage_sas_token",
+                "azure_storage_account_key",
+            )
+        )
+        if not explicit_account_auth:
+            env_conn_str = os.getenv("AZURE_STORAGE_CONNECTION_STRING")
+            if env_conn_str:
+                return blob_service_client_cls.from_connection_string(env_conn_str)
+
+        account_url = (
+            creds.get("azure_storage_account_url") if explicit_account_auth else None
+        )
+        if not account_url:
+            account_name = (
+                creds.get("azure_storage_account_name")
+                or os.getenv("AZURE_STORAGE_ACCOUNT_NAME")
+                if explicit_account_auth
+                else os.getenv("AZURE_STORAGE_ACCOUNT_NAME")
+            )
+            if not account_name:
+                raise ValueError(
+                    "AZURE_STORAGE_ACCOUNT_NAME or AZURE_STORAGE_CONNECTION_STRING "
+                    "must be set for Azure Blob downloads"
+                )
+            suffix = (
+                creds.get("azure_storage_endpoint_suffix")
+                if explicit_account_auth
+                else None
+            ) or os.getenv("AZURE_STORAGE_ENDPOINT_SUFFIX", "blob.core.windows.net")
+            account_url = f"https://{account_name}.{suffix}"
+
+        sas = (
+            creds.get("azure_storage_sas_token")
+            if explicit_account_auth
+            else os.getenv("AZURE_STORAGE_SAS_TOKEN")
+        )
+        account_key = (
+            creds.get("azure_storage_account_key")
+            if explicit_account_auth
+            else os.getenv("AZURE_STORAGE_ACCOUNT_KEY")
+        )
+        credential = (
+            (sas.lstrip("?") if sas else None)
+            or account_key
+            or default_credential_cls()
+        )
+        return blob_service_client_cls(account_url=account_url, credential=credential)
+
     async def download(
         self, source_url: str, local_path: str, credentials: Optional[Dict] = None
     ) -> str:
@@ -727,38 +791,38 @@ class AzureBlobArtifactDownloader(ArtifactDownloader):
         )
 
         creds = credentials or {}
-        conn_str = creds.get("azure_storage_connection_string") or os.getenv(
-            "AZURE_STORAGE_CONNECTION_STRING"
-        )
-        if conn_str:
-            client = BlobServiceClient.from_connection_string(conn_str)
-        else:
-            account_name = creds.get("azure_storage_account_name") or os.getenv(
-                "AZURE_STORAGE_ACCOUNT_NAME"
-            )
-            if not account_name:
-                raise ValueError(
-                    "AZURE_STORAGE_ACCOUNT_NAME or AZURE_STORAGE_CONNECTION_STRING "
-                    "must be set for Azure Blob downloads"
+        client = self._create_client(BlobServiceClient, DefaultAzureCredential, creds)
+
+        def _download_prefix(prefix: str) -> None:
+            downloaded = 0
+            for blob in container_client.list_blobs(name_starts_with=prefix):
+                if blob.name == prefix or blob.name.endswith("/"):
+                    continue
+                relative_path = blob.name[len(prefix) :]
+                local_file_path = os.path.realpath(
+                    os.path.join(base_real, relative_path)
                 )
-            suffix = creds.get("azure_storage_endpoint_suffix") or os.getenv(
-                "AZURE_STORAGE_ENDPOINT_SUFFIX", "blob.core.windows.net"
-            )
-            sas = creds.get("azure_storage_sas_token") or os.getenv(
-                "AZURE_STORAGE_SAS_TOKEN"
-            )
-            account_key = creds.get("azure_storage_account_key") or os.getenv(
-                "AZURE_STORAGE_ACCOUNT_KEY"
-            )
-            credential = (
-                (sas.lstrip("?") if sas else None)
-                or account_key
-                or DefaultAzureCredential()
-            )
-            client = BlobServiceClient(
-                account_url=f"https://{account_name}.{suffix}",
-                credential=credential,
-            )
+                if (
+                    local_file_path == base_real
+                    or os.path.commonpath([base_real, local_file_path]) != base_real
+                ):
+                    raise ValueError(
+                        f"Refusing to write blob outside target directory: {blob.name!r}"
+                    )
+                self._ensure_directory(os.path.dirname(local_file_path))
+                tmp_file = local_file_path + PART_SUFFIX
+                with open(tmp_file, "wb") as fh:
+                    container_client.get_blob_client(
+                        blob.name
+                    ).download_blob().readinto(fh)
+                os.replace(tmp_file, local_file_path)
+                downloaded += 1
+
+            if downloaded == 0:
+                raise FileNotFoundError(
+                    f"No objects found under Azure Blob prefix: "
+                    f"az://{container_name}/{prefix}"
+                )
 
         try:
             container_client = client.get_container_client(container_name)
@@ -766,42 +830,43 @@ class AzureBlobArtifactDownloader(ArtifactDownloader):
             base_real = os.path.realpath(local_path)
 
             if blob_name.endswith("/"):
-                downloaded = 0
-                for blob in container_client.list_blobs(name_starts_with=blob_name):
-                    if blob.name == blob_name or blob.name.endswith("/"):
-                        continue
-                    relative_path = blob.name[len(blob_name) :]
-                    local_file_path = os.path.realpath(
-                        os.path.join(base_real, relative_path)
+                _download_prefix(blob_name)
+            else:
+                basename = os.path.basename(blob_name)
+                if not basename or basename in (".", ".."):
+                    raise ValueError(
+                        f"Refusing to write blob outside target directory: {blob_name!r}"
                     )
-                    if os.path.commonpath([base_real, local_file_path]) != base_real:
-                        raise ValueError(
-                            f"Refusing to write blob outside target directory: {blob.name!r}"
-                        )
-                    self._ensure_directory(os.path.dirname(local_file_path))
-                    tmp_file = local_file_path + PART_SUFFIX
+                destination_file = os.path.realpath(os.path.join(base_real, basename))
+                if (
+                    destination_file == base_real
+                    or os.path.commonpath([base_real, destination_file]) != base_real
+                ):
+                    raise ValueError(
+                        f"Refusing to write blob outside target directory: {blob_name!r}"
+                    )
+                tmp_file = destination_file + PART_SUFFIX
+                try:
                     with open(tmp_file, "wb") as fh:
                         container_client.get_blob_client(
-                            blob.name
+                            blob_name
                         ).download_blob().readinto(fh)
-                    os.replace(tmp_file, local_file_path)
-                    downloaded += 1
-
-                if downloaded == 0:
-                    raise FileNotFoundError(
-                        f"No objects found under Azure Blob prefix: "
-                        f"az://{container_name}/{blob_name}"
+                    os.replace(tmp_file, destination_file)
+                except Exception as exc:
+                    try:
+                        os.remove(tmp_file)
+                    except FileNotFoundError:
+                        pass
+                    status = getattr(exc, "status_code", None)
+                    is_not_found = (
+                        status == 404 or "404" in str(exc) or "BlobNotFound" in str(exc)
                     )
-            else:
-                destination_file = os.path.join(
-                    local_path, os.path.basename(blob_name)
-                )
-                tmp_file = destination_file + PART_SUFFIX
-                with open(tmp_file, "wb") as fh:
-                    container_client.get_blob_client(
-                        blob_name
-                    ).download_blob().readinto(fh)
-                os.replace(tmp_file, destination_file)
+                    if is_not_found:
+                        # Fall back to prefix download so directory URLs without a
+                        # trailing slash (e.g. az://container/path/to/adapter) work.
+                        _download_prefix(blob_name + "/")
+                    else:
+                        raise
 
             return local_path
 

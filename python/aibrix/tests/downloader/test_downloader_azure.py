@@ -181,6 +181,20 @@ def test_download_single_file(azure_client, tmp_path):
     assert (tmp_path / "single" / "single.bin").read_bytes() == b"single"
 
 
+def test_download_single_blob_without_list_permission(azure_client, tmp_path):
+    """Single-blob read-only SAS (sp=r) cannot list the container."""
+    err = RuntimeError("403 AuthorizationPermissionMismatch")
+    err.status_code = 403  # type: ignore[attr-defined]
+    azure_client.list_error = err
+
+    download_model(
+        model_uri="az://models-container/models/single.bin",
+        local_path=str(tmp_path),
+        model_name="single-sas",
+    )
+    assert (tmp_path / "single-sas" / "single.bin").read_bytes() == b"single"
+
+
 def test_create_blob_service_client_auth_modes(monkeypatch):
     calls: List[tuple] = []
 
@@ -281,6 +295,12 @@ def test_runtime_azure_artifact_downloader(monkeypatch, tmp_path):
     assert (dir_dest / "adapter_config.json").read_bytes() == b'{"r": 8}'
     assert (dir_dest / "adapter_model.safetensors").read_bytes() == b"lora-bytes"
 
+    # Directory download without trailing slash falls back to prefix
+    dir_no_slash = tmp_path / "dir_no_slash"
+    asyncio.run(rt_downloader.download("az://adapters/lora/v1", str(dir_no_slash)))
+    assert (dir_no_slash / "adapter_config.json").read_bytes() == b'{"r": 8}'
+    assert (dir_no_slash / "adapter_model.safetensors").read_bytes() == b"lora-bytes"
+
     # Single-file download
     file_dest = tmp_path / "file_out"
     asyncio.run(
@@ -288,8 +308,63 @@ def test_runtime_azure_artifact_downloader(monkeypatch, tmp_path):
     )
     assert (file_dest / "single.safetensors").read_bytes() == b"single-lora"
 
+    # Single-file path traversal is refused
+    with pytest.raises(ValueError, match="Refusing to write blob outside"):
+        asyncio.run(
+            rt_downloader.download("az://adapters/..", str(tmp_path / "escape"))
+        )
+
     # Missing prefix raises FileNotFoundError
     with pytest.raises(FileNotFoundError):
         asyncio.run(
             rt_downloader.download("az://adapters/missing/", str(tmp_path / "empty"))
         )
+
+
+def test_runtime_azure_explicit_creds_override_env_connection_string(
+    monkeypatch, tmp_path
+):
+    fake_client = FakeBlobServiceClient(
+        {"adapters": {"lora/single.safetensors": b"from-explicit-account"}}
+    )
+    seen: List[tuple] = []
+
+    class StubBlobServiceClient:
+        def __init__(self, account_url, credential):
+            seen.append(("init", account_url, credential))
+
+        @classmethod
+        def from_connection_string(cls, conn_str):
+            seen.append(("conn_str", conn_str))
+            return cls("from-env-conn", None)
+
+        def get_container_client(self, container):
+            return fake_client.get_container_client(container)
+
+    fake_blob_mod = types.ModuleType("azure.storage.blob")
+    fake_blob_mod.BlobServiceClient = StubBlobServiceClient  # type: ignore[attr-defined]
+    fake_id_mod = types.ModuleType("azure.identity")
+    fake_id_mod.DefaultAzureCredential = lambda: "default-cred"  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "azure.storage.blob", fake_blob_mod)
+    monkeypatch.setitem(sys.modules, "azure.identity", fake_id_mod)
+    monkeypatch.setenv(
+        "AZURE_STORAGE_CONNECTION_STRING",
+        "DefaultEndpointsProtocol=https;AccountName=poddefault",
+    )
+
+    rt_downloader = get_runtime_downloader("az://adapters/lora/single.safetensors")
+    out = tmp_path / "explicit_out"
+    asyncio.run(
+        rt_downloader.download(
+            "az://adapters/lora/single.safetensors",
+            str(out),
+            credentials={
+                "azure_storage_account_name": "adapteraccount",
+                "azure_storage_account_key": "explicit-key",
+            },
+        )
+    )
+    assert (out / "single.safetensors").read_bytes() == b"from-explicit-account"
+    assert seen == [
+        ("init", "https://adapteraccount.blob.core.windows.net", "explicit-key")
+    ]

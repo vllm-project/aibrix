@@ -171,8 +171,19 @@ class AzureBlobDownloader(BaseDownloader):
         if not self.bucket_path:
             raise ArgNotCongiuredError(arg_name="bucket_path", arg_source="--model-uri")
 
-        # Validate access via listing rather than container properties so
-        # read-only roles (Storage Blob Data Reader) work cleanly.
+        # For non-directory paths, probe the exact blob first so single-blob
+        # read-only SAS tokens (sp=r) work without container-list permission.
+        if not self.bucket_path.endswith("/"):
+            try:
+                self.container_client.get_blob_client(
+                    self.bucket_path
+                ).get_blob_properties()
+                return
+            except Exception:
+                pass
+
+        # Fall back to listing for prefix paths and read-only RBAC roles
+        # (Storage Blob Data Reader) without container-properties permission.
         try:
             next(
                 iter(
@@ -207,11 +218,18 @@ class AzureBlobDownloader(BaseDownloader):
             key_exists = False
 
         prefix = self.bucket_path + "/"
-        children = self.container_client.list_blobs(
-            name_starts_with=prefix, results_per_page=1
-        )
-        if next(iter(children), None) is not None:
-            return True
+        try:
+            children = self.container_client.list_blobs(
+                name_starts_with=prefix, results_per_page=1
+            )
+            if next(iter(children), None) is not None:
+                return True
+        except Exception:
+            # Blob-scoped read-only SAS tokens cannot list the container;
+            # if the exact blob is readable, treat it as a single file.
+            if key_exists:
+                return False
+            raise
         return not key_exists
 
     def _directory_list(self, path: str) -> List[str]:
