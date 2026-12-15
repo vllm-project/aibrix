@@ -279,7 +279,7 @@ func setupAndRunDeployment(ctx context.Context, t *testing.T, projectRoot string
 
 func newBenchmarkDriver(benchmarkKind string) (drivers.Driver, error) {
 	switch benchmarkKind {
-	case "vllm-bench":
+	case "vllm-bench", "vllm-omni-bench":
 		return drivers.NewVLLMBenchDriver(), nil
 	default:
 		return nil, fmt.Errorf("unsupported benchmark kind: %s", benchmarkKind)

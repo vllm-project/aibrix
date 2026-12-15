@@ -1,0 +1,28 @@
+kind: vllm-omni-bench
+execution: cluster
+# Prebuilt client image used by the verified Wan14B scenarios.
+image: aibrix-dev-cn-beijing.cr.volces.com/aibrix/vllm-omni-bench:20261212-multipart
+namespace: brixbench-adhoc
+podName: vllm-omni-bench-client
+warmupRequests: 0
+artifacts:
+  resultFilename: bench_results.json
+  logDir: testdata/logs
+podResources:
+  requests:
+    cpu: "1"
+    memory: 1Gi
+  limits:
+    cpu: "2"
+    memory: 4Gi
+vllmArgs:
+  base-url: http://envoy-aibrix-system-aibrix-eg-903790dc.envoy-gateway-system.svc.cluster.local:80
+  # Must match --served-model-name and the model.aibrix.ai/name label.
+  model: wan21-t2v-14b
+  endpoint: /v1/videos/sync
+  trace-file: traces/video-mixed.jsonl
+  request-rate: "inf"
+  # The formal StormService has two single-GPU model replicas.
+  max-concurrency: 2
+  arrival-seed: 1
+  video-job-timeout: 3600

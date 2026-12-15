@@ -1,0 +1,19 @@
+# Run from brixbench/benchmark with the existing Gateway image and reuse flags.
+Scenario: aibrix-wan21-t2v-14b
+Tests:
+  - name: wan21-t2v-14b-async
+    provider: aibrix
+    fullstack: false
+    version: v0.8.0
+    engine:
+      type: vllm-omni
+      manifest: testdata/deployments/aibrix/models/wan2.1-t2v-14b.yaml
+    benchmark: testdata/benchmarks/vllm-omni-video-wan2.1-t2v-14b.yaml
+  - name: wan21-t2v-14b-sync
+    provider: aibrix
+    fullstack: false
+    version: v0.8.0
+    engine:
+      type: vllm-omni
+      manifest: testdata/deployments/aibrix/models/wan2.1-t2v-14b.yaml
+    benchmark: testdata/benchmarks/vllm-omni-video-wan2.1-t2v-14b-sync.yaml

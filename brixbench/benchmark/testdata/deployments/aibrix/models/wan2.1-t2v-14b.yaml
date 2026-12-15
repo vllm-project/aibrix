@@ -1,0 +1,446 @@
+# Single-role StormService for the original Wan2.1 T2V 14B weights in TOS.
+# Provision tos-credential in brixbench-adhoc before applying this manifest.
+# The served name matches the DNS-compatible StormService and Service names.
+# Weights use disk emptyDir storage and are lost when the Pod is replaced.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: wan21-t2v-14b-preparation
+  namespace: brixbench-adhoc
+immutable: true
+data:
+  prepare_wan14b.py: |
+    """Prepare the user-specified original Wan weights for the installed Omni loader."""
+    import gc
+    import hashlib
+    import json
+    import os
+    import pathlib
+    import re
+    import shutil
+    import sys
+    import time
+
+    import boto3
+    import torch
+    from accelerate import init_empty_weights
+    from boto3.s3.transfer import TransferConfig
+    from botocore.config import Config
+    from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanTransformer3DModel
+    from diffusers.loaders.single_file_utils import convert_wan_transformer_to_diffusers, convert_wan_vae_to_diffusers
+    from safetensors.torch import load_file, save_file
+    from transformers import UMT5Config, UMT5EncoderModel
+
+    torch.set_num_threads(8)
+    bundle = pathlib.Path("/prepare")
+    manifest = json.loads((bundle / "source_manifest.json").read_text())
+    root = pathlib.Path("/models")
+    raw = root / "_wan14b_raw"
+    out = root / "Wan2.1-T2V-14B-diffusers"
+    raw.mkdir(exist_ok=True)
+    out.mkdir(exist_ok=True)
+    s3 = boto3.client("s3", endpoint_url=os.environ["TOS_ENDPOINT"], region_name=os.environ["TOS_REGION"],
+                      aws_access_key_id=os.environ["TOS_ACCESS_KEY"], aws_secret_access_key=os.environ["TOS_SECRET_KEY"],
+                      config=Config(signature_version="s3v4", retries={"max_attempts": 3},
+                                    s3={"addressing_style": "virtual"}, max_pool_connections=16))
+    transfer_config = TransferConfig(multipart_threshold=64 * 1024 * 1024,
+                                    multipart_chunksize=64 * 1024 * 1024, max_concurrency=8)
+    source_records = []
+
+    def sha256(path):
+        h = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+                h.update(block)
+        return h.hexdigest()
+
+    def fetch(item):
+        path = raw / item["path"]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        key = "models/Wan2.1-T2V-14B/" + item.get("source_object", item["path"])
+        print(json.dumps({"event": "download_start", "file": item["path"]}), flush=True)
+        s3.download_file("aibrix-artifact-testing", key, str(path), Config=transfer_config)
+        digest = sha256(path)
+        if "bytes" in item and path.stat().st_size != item["bytes"]:
+            raise ValueError("download size mismatch " + item["path"])
+        if "sha256" in item and digest != item["sha256"]:
+            raise ValueError("download SHA256 mismatch " + item["path"])
+        source_records.append({**item, "actual_bytes": path.stat().st_size, "actual_sha256": digest})
+        print(json.dumps({"event": "download_verified", "file": item["path"], "bytes": path.stat().st_size}), flush=True)
+        return path
+
+    def meta_model(cls, **kwargs):
+        with init_empty_weights():
+            return cls(**kwargs)
+
+    def encoder_key(key):
+        if key == "token_embedding.weight":
+            return "shared.weight"
+        if key == "norm.weight":
+            return "encoder.final_layer_norm.weight"
+        match = re.fullmatch(r"blocks\.(\d+)\.(.+)", key)
+        if not match:
+            raise ValueError("unrecognized original encoder key " + key)
+        block, suffix = match.groups()
+        table = {
+            "norm1.weight": "layer.0.layer_norm.weight",
+            "norm2.weight": "layer.1.layer_norm.weight",
+            "ffn.gate.0.weight": "layer.1.DenseReluDense.wi_0.weight",
+            "ffn.fc1.weight": "layer.1.DenseReluDense.wi_1.weight",
+            "ffn.fc2.weight": "layer.1.DenseReluDense.wo.weight",
+            "pos_embedding.embedding.weight": "layer.0.SelfAttention.relative_attention_bias.weight",
+            **{f"attn.{name}.weight": f"layer.0.SelfAttention.{name}.weight" for name in ("q", "k", "v", "o")}
+        }
+        if suffix not in table:
+            raise ValueError("unrecognized original encoder suffix " + suffix)
+        return f"encoder.block.{block}." + table[suffix]
+
+    def main():
+        if shutil.disk_usage(root).free < 60 * 1024 ** 3:
+            raise RuntimeError("at least 60 GiB of free preparation space is required")
+        start = time.time()
+        config = json.loads((bundle / "original_config.json").read_text())
+        if config.get("model_type") != "t2v" or config.get("dim") != 5120 or config.get("num_layers") != 40:
+            raise RuntimeError("unexpected model architecture")
+        transformer = meta_model(
+            WanTransformer3DModel, num_attention_heads=40, attention_head_dim=128,
+            in_channels=16, out_channels=16, text_dim=4096, freq_dim=256, ffn_dim=13824,
+            num_layers=40, patch_size=(1, 2, 2), cross_attn_norm=True,
+            qk_norm="rms_norm_across_heads", eps=1e-6)
+        shapes = {k: tuple(v.shape) for k, v in transformer.state_dict().items()}
+        transformer.save_config(out / "transformer")
+        weight_map = {}
+        total_size = 0
+        for item in manifest["files"]:
+            if not item["path"].endswith(".safetensors"):
+                continue
+            path = fetch(item)
+            converted = convert_wan_transformer_to_diffusers(load_file(str(path), device="cpu"))
+            for key, tensor in converted.items():
+                if key not in shapes or tuple(tensor.shape) != shapes[key] or key in weight_map:
+                    raise ValueError("transformer tensor mismatch " + key)
+                converted[key] = tensor.to(torch.bfloat16).contiguous()
+                total_size += converted[key].numel() * converted[key].element_size()
+                weight_map[key] = item["path"]
+            save_file(converted, str(out / "transformer" / item["path"]), metadata={"format": "pt"})
+            del converted
+            gc.collect()
+            path.unlink()
+            print(json.dumps({"event": "transformer_shard_converted", "file": item["path"]}), flush=True)
+        if set(shapes) != set(weight_map):
+            raise ValueError("missing transformer tensors " + repr(sorted(set(shapes) - set(weight_map))))
+        (out / "transformer" / "diffusion_pytorch_model.safetensors.index.json").write_text(
+            json.dumps({"metadata": {"total_size": total_size}, "weight_map": weight_map}, indent=2))
+        del transformer
+        gc.collect()
+
+        vae_item = next(x for x in manifest["files"] if x["path"] == "Wan2.1_VAE.pth")
+        path = fetch(vae_item)
+        old = torch.load(path, map_location="cpu", weights_only=True)
+        state = convert_wan_vae_to_diffusers(old)
+        vae = meta_model(AutoencoderKLWan)
+        vae.load_state_dict(state, strict=True, assign=True)
+        vae.save_pretrained(out / "vae", safe_serialization=True)
+        del old, state, vae
+        gc.collect()
+        path.unlink()
+        print(json.dumps({"event": "vae_converted"}), flush=True)
+
+        encoder_item = next(x for x in manifest["files"] if x["path"] == "models_t5_umt5-xxl-enc-bf16.pth")
+        path = fetch(encoder_item)
+        old = torch.load(path, map_location="cpu", weights_only=True)
+        print(json.dumps({"event": "encoder_keys", "first_keys": list(old)[:12], "key_count": len(old)}), flush=True)
+        if "token_embedding.weight" in old:
+            state = {encoder_key(k): v.contiguous() for k, v in old.items()}
+        else:
+            state = dict(old)
+        if "shared.weight" in state:
+            state["encoder.embed_tokens.weight"] = state["shared.weight"]
+        enc_config = UMT5Config(vocab_size=256384, d_model=4096, d_kv=64, d_ff=10240,
+                               num_layers=24, num_decoder_layers=24, num_heads=64,
+                               relative_attention_num_buckets=32, feed_forward_proj="gated-gelu",
+                               is_encoder_decoder=False, use_cache=False)
+        encoder = meta_model(UMT5EncoderModel, config=enc_config)
+        encoder.load_state_dict(state, strict=True, assign=True)
+        encoder.tie_weights()
+        encoder.save_pretrained(out / "text_encoder", safe_serialization=True, max_shard_size="5GB")
+        del old, state, encoder
+        gc.collect()
+        path.unlink()
+        print(json.dumps({"event": "text_encoder_converted"}), flush=True)
+
+        (out / "tokenizer").mkdir(exist_ok=True)
+        for name in ("special_tokens_map.json", "spiece.model", "tokenizer.json", "tokenizer_config.json"):
+            item = {"path": "google/umt5-xxl/" + name}
+            path = fetch(item)
+            shutil.copyfile(path, out / "tokenizer" / name)
+            path.unlink()
+        UniPCMultistepScheduler(prediction_type="flow_prediction", use_flow_sigmas=True,
+                               num_train_timesteps=1000, flow_shift=3.0).save_pretrained(out / "scheduler")
+        import diffusers
+        (out / "model_index.json").write_text(json.dumps({
+            "_class_name": "WanPipeline", "_diffusers_version": diffusers.__version__,
+            "scheduler": ["diffusers", "UniPCMultistepScheduler"],
+            "text_encoder": ["transformers", "UMT5EncoderModel"],
+            "tokenizer": ["transformers", "T5TokenizerFast"],
+            "transformer": ["diffusers", "WanTransformer3DModel"],
+            "vae": ["diffusers", "AutoencoderKLWan"]
+        }, indent=2))
+        generated = [{"path": str(p.relative_to(out)), "bytes": p.stat().st_size, "sha256": sha256(p)}
+                     for p in sorted(out.rglob("*")) if p.is_file()]
+        final = {
+            "source_revision": manifest["revision"], "source_files": source_records,
+            "transformer_tensor_count": len(weight_map), "generated_files": generated,
+            "generated_manifest_sha256": hashlib.sha256(json.dumps(generated, sort_keys=True).encode()).hexdigest(),
+            "duration_s": time.time() - start, "validation": "all source hashes and strict component tensor checks passed",
+            "model_path": str(out), "transformer_saved_dtype": "bfloat16", "completed": True
+        }
+        (root / "wan14b_preparation_manifest.json").write_text(json.dumps(final, indent=2))
+        print(json.dumps({k: v for k, v in final.items() if k not in ("source_files", "generated_files")}), flush=True)
+
+    if __name__ == "__main__":
+        main()
+  source_manifest.json: |
+    {
+      "revision": "a064a6c71f5be440641209c07bf2a5ce7a2ff5e4",
+      "files": [
+        {
+          "path": "diffusion_pytorch_model-00001-of-00006.safetensors",
+          "sha256": "569d54a07279b89f8281421fccf27ee2459ea853ce6845d3536b8664b0070078",
+          "bytes": 9887603256,
+          "source_object": "diffusion_pytorch_model-00001-of-00006.safetensors"
+        },
+        {
+          "path": "diffusion_pytorch_model-00002-of-00006.safetensors",
+          "sha256": "b17ff172f262b4da91c31e8c46d3b7707f62cecfff6e18dd0072ab29eb350e46",
+          "bytes": 9839059648,
+          "source_object": ".git/lfs/objects/b1/7f/b17ff172f262b4da91c31e8c46d3b7707f62cecfff6e18dd0072ab29eb350e46"
+        },
+        {
+          "path": "diffusion_pytorch_model-00003-of-00006.safetensors",
+          "sha256": "741fd1508cd0288f0bb0f4fb3df6734da521d5ff23746170c848564a367e2cea",
+          "bytes": 9839059744,
+          "source_object": "diffusion_pytorch_model-00003-of-00006.safetensors"
+        },
+        {
+          "path": "diffusion_pytorch_model-00004-of-00006.safetensors",
+          "sha256": "47b08ba289b127fc64979bc877ee07e1c87aeb8eb8cd47bcfd112682847981ba",
+          "bytes": 9839059744,
+          "source_object": "diffusion_pytorch_model-00004-of-00006.safetensors"
+        },
+        {
+          "path": "diffusion_pytorch_model-00005-of-00006.safetensors",
+          "sha256": "29e35f4cf0e3a61f4726c960f1babf71d65677a8c99fe704257d665c9498ee88",
+          "bytes": 9839059744,
+          "source_object": "diffusion_pytorch_model-00005-of-00006.safetensors"
+        },
+        {
+          "path": "diffusion_pytorch_model-00006-of-00006.safetensors",
+          "sha256": "91ac087a40b814331e87f5f015af11ba999275d48d2af49591b6bf7727d3c146",
+          "bytes": 7910235256,
+          "source_object": "diffusion_pytorch_model-00006-of-00006.safetensors"
+        },
+        {
+          "path": "Wan2.1_VAE.pth",
+          "sha256": "38071ab59bd94681c686fa51d75a1968f64e470262043be31f7a094e442fd981",
+          "bytes": 507609880,
+          "source_object": "Wan2.1_VAE.pth"
+        },
+        {
+          "path": "models_t5_umt5-xxl-enc-bf16.pth",
+          "sha256": "7cace0da2b446bbbbc57d031ab6cf163a3d59b366da94e5afe36745b746fd81d",
+          "bytes": 11361920418,
+          "source_object": "models_t5_umt5-xxl-enc-bf16.pth"
+        }
+      ]
+    }
+  original_config.json: |
+    {
+      "_class_name": "WanModel",
+      "_diffusers_version": "0.30.0",
+      "dim": 5120,
+      "eps": 1e-06,
+      "ffn_dim": 13824,
+      "freq_dim": 256,
+      "in_dim": 16,
+      "model_type": "t2v",
+      "num_heads": 40,
+      "num_layers": 40,
+      "out_dim": 16,
+      "text_len": 512
+    }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: wan21-t2v-14b
+  namespace: brixbench-adhoc
+  labels:
+    model.aibrix.ai/name: wan21-t2v-14b
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    storm-service-name: wan21-t2v-14b
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+---
+apiVersion: orchestration.aibrix.ai/v1alpha1
+kind: StormService
+metadata:
+  name: wan21-t2v-14b
+  namespace: brixbench-adhoc
+  labels:
+    model.aibrix.ai/name: wan21-t2v-14b
+    model.aibrix.ai/port: "8000"
+spec:
+  replicas: 2
+  stateful: true
+  updateStrategy:
+    type: InPlaceUpdate
+  selector:
+    matchLabels:
+      app: wan21-t2v-14b
+  template:
+    metadata:
+      labels:
+        app: wan21-t2v-14b
+    spec:
+      roles:
+        - name: server
+          replicas: 1
+          stateful: true
+          template:
+            metadata:
+              labels:
+                app: wan21-t2v-14b
+                model.aibrix.ai/name: wan21-t2v-14b
+                model.aibrix.ai/port: "8000"
+            spec:
+              automountServiceAccountToken: false
+              initContainers:
+                - name: prepare-model
+                  image: aibrix-container-registry-cn-beijing.cr.volces.com/aibrix/vllm-omni@sha256:4780186f168af96634917208596675439fa71cb5ed3440a30e8c21ca1defc451
+                  imagePullPolicy: IfNotPresent
+                  command:
+                    - python3
+                    - -u
+                    - -c
+                    - |
+                      import pathlib, runpy, traceback
+                      try:
+                          runpy.run_path("/prepare/prepare_wan14b.py", run_name="__main__")
+                      except BaseException:
+                          error = traceback.format_exc()
+                          pathlib.Path("/dev/termination-log").write_text(error[-4000:])
+                          print(error, flush=True)
+                          raise
+                  env:
+                    - name: TOS_ACCESS_KEY
+                      valueFrom:
+                        secretKeyRef:
+                          name: tos-credential
+                          key: TOS_ACCESS_KEY
+                    - name: TOS_SECRET_KEY
+                      valueFrom:
+                        secretKeyRef:
+                          name: tos-credential
+                          key: TOS_SECRET_KEY
+                    - name: TOS_ENDPOINT
+                      value: https://tos-s3-cn-beijing.ivolces.com
+                    - name: TOS_REGION
+                      value: cn-beijing
+                  resources:
+                    requests:
+                      cpu: "8"
+                      memory: 128Gi
+                      ephemeral-storage: 64Gi
+                    limits:
+                      cpu: "8"
+                      memory: 160Gi
+                      ephemeral-storage: 100Gi
+                  volumeMounts:
+                    - name: model-data
+                      mountPath: /models
+                    - name: preparation
+                      mountPath: /prepare
+                      readOnly: true
+              containers:
+                - name: server
+                  image: aibrix-container-registry-cn-beijing.cr.volces.com/aibrix/vllm-omni@sha256:4780186f168af96634917208596675439fa71cb5ed3440a30e8c21ca1defc451
+                  imagePullPolicy: IfNotPresent
+                  command: ["vllm"]
+                  args:
+                    - serve
+                    - /models/Wan2.1-T2V-14B-diffusers
+                    - --omni
+                    - --served-model-name
+                    - wan21-t2v-14b
+                    - --host
+                    - 0.0.0.0
+                    - --port
+                    - "8000"
+                    - --dtype
+                    - bfloat16
+                    - --num-gpus
+                    - "1"
+                    - --cache-backend
+                    - none
+                    - --vae-use-slicing
+                    - --vae-use-tiling
+                    - --uvicorn-log-level
+                    - warning
+                  env:
+                    - name: HF_HUB_OFFLINE
+                      value: "1"
+                    - name: TRANSFORMERS_OFFLINE
+                      value: "1"
+                    - name: VLLM_OMNI_VIDEO_SYNC_TIMEOUT
+                      value: "3600"
+                  ports:
+                    - name: http
+                      containerPort: 8000
+                  resources:
+                    requests:
+                      nvidia.com/gpu: 1
+                      cpu: "12"
+                      memory: 64Gi
+                      ephemeral-storage: 64Gi
+                    limits:
+                      nvidia.com/gpu: 1
+                      cpu: "12"
+                      memory: 96Gi
+                      ephemeral-storage: 100Gi
+                  volumeMounts:
+                    - name: model-data
+                      mountPath: /models
+                  startupProbe:
+                    httpGet:
+                      path: /health
+                      port: http
+                    periodSeconds: 10
+                    timeoutSeconds: 3
+                    failureThreshold: 180
+                  readinessProbe:
+                    httpGet:
+                      path: /health
+                      port: http
+                    periodSeconds: 5
+                    timeoutSeconds: 3
+                    failureThreshold: 5
+                  livenessProbe:
+                    httpGet:
+                      path: /health
+                      port: http
+                    periodSeconds: 10
+                    timeoutSeconds: 3
+                    failureThreshold: 3
+              volumes:
+                - name: model-data
+                  emptyDir:
+                    sizeLimit: 100Gi
+                - name: preparation
+                  configMap:
+                    name: wan21-t2v-14b-preparation
