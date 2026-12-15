@@ -54,6 +54,11 @@ type PerformanceCollector struct {
 // NewPerformanceCollector constructs a PerformanceCollector when cfg.Enabled is
 // true; otherwise it returns nil so the gateway skips all collector callbacks
 // and registers zero aibrix_perf_* Prometheus series.
+//
+// Each Prometheus Registerer is expected to have a single owning
+// PerformanceCollector at a time. If a second collector registers against the
+// same Registerer, it adopts the existing metrics without owning them, and
+// calling Close on the original owner unregisters those metrics for all sharers.
 func NewPerformanceCollector(cfg Config, c cache.Cache) *PerformanceCollector {
 	if !cfg.Enabled {
 		return nil
@@ -66,7 +71,10 @@ func NewPerformanceCollector(cfg Config, c cache.Cache) *PerformanceCollector {
 	}
 }
 
-// Close unregisters owned Prometheus collectors idempotently (nil-safe).
+// Close unregisters Prometheus collectors owned by this instance idempotently
+// (nil-safe). Assumes single-owner-per-Registerer lifecycle: collectors adopted
+// via AlreadyRegisteredError are not unregistered here, while closing the
+// registering owner unregisters them from the shared Registerer.
 func (c *PerformanceCollector) Close() {
 	if c == nil {
 		return
@@ -169,7 +177,7 @@ func (c *PerformanceCollector) populateRoutingFields(obs *perfObservation, ctx *
 	if ctx.Engine != "" {
 		obs.Engine = ctx.Engine
 	}
-	if ctx.ResolvedStrategy == "pd" || string(ctx.Algorithm) == "pd" || !ctx.PrefillStartTime.IsZero() {
+	if ctx.ResolvedStrategy == string(types.RouterPD) || ctx.Algorithm == types.RouterPD || !ctx.PrefillStartTime.IsZero() {
 		obs.DeploymentMode = cache.TelemetryDeploymentModeDisaggregated
 	}
 }

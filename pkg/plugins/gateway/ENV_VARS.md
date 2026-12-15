@@ -93,7 +93,9 @@ Opt-in, strategy-independent Phase 0 performance telemetry exporting low-cardina
 
 | Variable | Type | Default | Description | Source |
 |---|---|---|---|---|
-| `AIBRIX_PERF_COLLECTOR_ENABLED` | bool | `false` | Master switch for the performance telemetry collector. When `false`, the gateway registers zero `aibrix_perf_*` Prometheus series and performs zero per-request collector callbacks. | [cmd/plugins/main.go](../../../cmd/plugins/main.go), [telemetry/config.go](telemetry/config.go) |
+| `AIBRIX_PERF_COLLECTOR_ENABLED` | bool | `false` | Master switch for the performance telemetry collector. When `false`, the gateway registers zero `aibrix_perf_*` Prometheus series, allocates no per-request `perfState`, and performs zero per-request collector callbacks. | [cmd/plugins/main.go](../../../cmd/plugins/main.go), [telemetry/config.go](telemetry/config.go) |
+
+When `AIBRIX_PERF_COLLECTOR_ENABLED=true`, `aibrix_perf_requests_completed_total` records each tracked request (once a known model is resolved) under one `status` label: `success` (normal completion or gateway-handled 2xx reply), `rejected` (pre-inference gateway-local 4xx/5xx rejections such as validation 400, policy denial 403, rate-limit/inflight 429, or no-ready-pods/routing 503), `cancelled` (client EOF or context/stream cancellation before completion), or `error` (post-dispatch/inference failures such as PD prefill failures, upstream 4xx/5xx responses, response-body errors, decode watchdog kills, server shutdown 503, or recovered panics). Requests rejected before a model is resolved (for example, `RequestHeaders` API-key 401s) are not tracked. `aibrix_perf_gateway_e2e_ms` measures from `RequestHeaders` arrival (`RoutingContext.RequestTime`, before Envoy request-body buffering) to completion.
 
 ---
 

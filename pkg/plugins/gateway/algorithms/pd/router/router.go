@@ -46,7 +46,7 @@ import (
 )
 
 const (
-	RouterPD                     types.RoutingAlgorithm = "pd"
+	RouterPD                     types.RoutingAlgorithm = types.RouterPD
 	VLLMEngine                   string                 = "vllm"
 	SGLangEngine                 string                 = "sglang"
 	TensorRTLLM                  string                 = "trtllm"

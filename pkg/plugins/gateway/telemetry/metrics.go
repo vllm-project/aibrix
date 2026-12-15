@@ -92,7 +92,7 @@ func newPerfMetrics(reg prometheus.Registerer) *perfMetrics {
 
 		gatewayE2EMs: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "aibrix_perf_gateway_e2e_ms",
-			Help:    "End-to-end gateway request duration from arrival to completion for successful requests in milliseconds.",
+			Help:    "End-to-end gateway request duration from request-header arrival to completion for successful requests in milliseconds.",
 			Buckets: e2eBucketsMs,
 		}, l5Labels),
 		gatewayQueueMs: prometheus.NewHistogramVec(prometheus.HistogramOpts{
@@ -119,6 +119,9 @@ func newPerfMetrics(reg prometheus.Registerer) *perfMetrics {
 	return m
 }
 
+// registerCounterVec registers c on m.registerer and records ownership on m.
+// Single-owner-per-Registerer is assumed: on AlreadyRegisteredError, the
+// existing collector is adopted without adding it to m.owned.
 func registerCounterVec(m *perfMetrics, c *prometheus.CounterVec) *prometheus.CounterVec {
 	if err := m.registerer.Register(c); err != nil {
 		var already prometheus.AlreadyRegisteredError
@@ -134,6 +137,8 @@ func registerCounterVec(m *perfMetrics, c *prometheus.CounterVec) *prometheus.Co
 	return c
 }
 
+// registerHistogramVec registers h on m.registerer with the same single-owner
+// semantics as registerCounterVec.
 func registerHistogramVec(m *perfMetrics, h *prometheus.HistogramVec) *prometheus.HistogramVec {
 	if err := m.registerer.Register(h); err != nil {
 		var already prometheus.AlreadyRegisteredError

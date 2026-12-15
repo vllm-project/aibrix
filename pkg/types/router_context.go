@@ -109,6 +109,10 @@ type ResolvedConfigProfile struct {
 // RoutingAlgorithm defines the routing algorithms
 type RoutingAlgorithm string
 
+// RouterPD identifies the disaggregated prefill/decode routing strategy.
+// Defined in pkg/types so both routing algorithms and telemetry share a single constant.
+const RouterPD RoutingAlgorithm = "pd"
+
 // Polarity indicates whether a higher or lower score is better for a routing strategy
 type Polarity int
 

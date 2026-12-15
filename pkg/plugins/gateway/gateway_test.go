@@ -4732,11 +4732,169 @@ func TestPerformanceCollector_ReviewGuards(t *testing.T) {
 	require.False(t, nullPresence.hasInput)
 	require.True(t, nullPresence.hasOutput)
 
-	// 2. markError() only latches telemetry completionStatus without mutating routerCtx.RespError.
+	// 2. markError() only latches perf.status without mutating routerCtx.RespError,
+	//    and is a safe no-op when st.perf is nil (collector disabled).
 	rctx := types.NewRoutingContext(context.Background(), "random", "m-ok", "hi", "req-markerr", "")
 	defer rctx.Delete()
-	st := &processState{routerCtx: rctx}
-	st.markError()
-	require.Equal(t, telemetry.CompletionError, st.completionStatus)
+	stDisabled := &processState{routerCtx: rctx}
+	stDisabled.markError()
+	require.Nil(t, stDisabled.perf)
 	require.False(t, rctx.RespError)
+
+	st := &processState{routerCtx: rctx, perf: &perfState{}}
+	st.markError()
+	require.Equal(t, telemetry.CompletionError, st.perf.status)
+	require.False(t, rctx.RespError)
+}
+
+func TestLatchImmediateResponseStatus_RequestAndResponsePhases(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	pc := telemetry.NewPerformanceCollector(telemetry.Config{Enabled: true, Registerer: reg}, nil)
+	defer pc.Close()
+	srv := &Server{perfCollector: pc}
+
+	immWithHeader := func(code envoyTypePb.StatusCode, headerKey string) *extProcPb.ImmediateResponse {
+		imm := &extProcPb.ImmediateResponse{
+			Status: &envoyTypePb.HttpStatus{Code: code},
+		}
+		if headerKey != "" {
+			imm.Headers = &extProcPb.HeaderMutation{
+				SetHeaders: []*configPb.HeaderValueOption{
+					{Header: &configPb.HeaderValue{Key: headerKey, RawValue: []byte("true")}},
+				},
+			}
+		}
+		return imm
+	}
+
+	cases := []struct {
+		name        string
+		metricLabel string
+		code        envoyTypePb.StatusCode
+		headerKey   string
+		prefill     bool
+		want        telemetry.CompletionStatus
+	}{
+		{
+			name:        "request-phase 200 gateway-handled reply is success",
+			metricLabel: "gateway_req_headers",
+			code:        envoyTypePb.StatusCode_OK,
+			want:        telemetry.CompletionSuccess,
+		},
+		{
+			name:        "request-phase 400 validation error is rejected",
+			metricLabel: gatewayReqBody,
+			code:        envoyTypePb.StatusCode_BadRequest,
+			headerKey:   HeaderErrorRequestBodyProcessing,
+			want:        telemetry.CompletionRejected,
+		},
+		{
+			name:        "request-phase 403 external policy denial is rejected",
+			metricLabel: gatewayReqBody,
+			code:        envoyTypePb.StatusCode_Forbidden,
+			headerKey:   HeaderErrorRouting,
+			want:        telemetry.CompletionRejected,
+		},
+		{
+			name:        "request-headers 404 bodyless video subresource rejection is rejected",
+			metricLabel: "gateway_req_headers",
+			code:        envoyTypePb.StatusCode_NotFound,
+			headerKey:   HeaderErrorRequestBodyProcessing,
+			want:        telemetry.CompletionRejected,
+		},
+		{
+			name:        "request-phase 429 rate-limit is rejected",
+			metricLabel: gatewayReqBody,
+			code:        envoyTypePb.StatusCode_TooManyRequests,
+			want:        telemetry.CompletionRejected,
+		},
+		{
+			name:        "request-phase 503 no-ready-pods or routing failure is rejected",
+			metricLabel: gatewayReqBody,
+			code:        envoyTypePb.StatusCode_ServiceUnavailable,
+			headerKey:   HeaderErrorRouting,
+			want:        telemetry.CompletionRejected,
+		},
+		{
+			name:        "request-phase 502 with PD prefill error header is error",
+			metricLabel: gatewayReqBody,
+			code:        envoyTypePb.StatusCode_BadGateway,
+			headerKey:   HeaderErrorPDPrefill,
+			want:        telemetry.CompletionError,
+		},
+		{
+			name:        "request-phase 500 after PrefillStartTime is set is error",
+			metricLabel: gatewayReqBody,
+			code:        envoyTypePb.StatusCode_InternalServerError,
+			prefill:     true,
+			want:        telemetry.CompletionError,
+		},
+		{
+			name:        "response-headers 500 is error",
+			metricLabel: gatewayRespHeaders,
+			code:        envoyTypePb.StatusCode_InternalServerError,
+			want:        telemetry.CompletionError,
+		},
+		{
+			name:        "response-body 500 is error",
+			metricLabel: gatewayRespBody,
+			code:        envoyTypePb.StatusCode_InternalServerError,
+			want:        telemetry.CompletionError,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rctx := types.NewRoutingContext(context.Background(), types.RouterPD, "m-ok", "hi", "req-imm", "")
+			defer rctx.Delete()
+			if tc.prefill {
+				rctx.PrefillStartTime = time.Now()
+			}
+			st := &processState{
+				metricLabel: tc.metricLabel,
+				routerCtx:   rctx,
+				perf:        &perfState{},
+			}
+			imm := immWithHeader(tc.code, tc.headerKey)
+			srv.latchImmediateResponseStatus(st, imm, int(tc.code))
+			require.Equal(t, tc.want, st.perf.status)
+		})
+	}
+
+	// Disabled collector / nil perfState is a safe no-op.
+	disabledSrv := &Server{}
+	stNil := &processState{metricLabel: gatewayReqBody}
+	disabledSrv.latchImmediateResponseStatus(stNil, immWithHeader(envoyTypePb.StatusCode_ServiceUnavailable, HeaderErrorRouting), http.StatusServiceUnavailable)
+	require.Nil(t, stNil.perf)
+}
+
+func TestSendProcessingResponse_PerfStatusClassification(t *testing.T) {
+	cases := []struct {
+		name    string
+		sendErr error
+		want    telemetry.CompletionStatus
+	}{
+		{name: "io.EOF is cancelled", sendErr: io.EOF, want: telemetry.CompletionCancelled},
+		{name: "io.ErrUnexpectedEOF is cancelled", sendErr: io.ErrUnexpectedEOF, want: telemetry.CompletionCancelled},
+		{name: "wrapped io.EOF is cancelled", sendErr: fmt.Errorf("stream send: %w", io.EOF), want: telemetry.CompletionCancelled},
+		{name: "context.Canceled is cancelled", sendErr: context.Canceled, want: telemetry.CompletionCancelled},
+		{name: "gRPC Canceled is cancelled", sendErr: status.Error(codes.Canceled, "canceled"), want: telemetry.CompletionCancelled},
+		{name: "arbitrary error containing EOF substring is error", sendErr: errors.New("upstream EOF framing failure"), want: telemetry.CompletionError},
+		{name: "gRPC Unavailable is error", sendErr: status.Error(codes.Unavailable, "transport closing"), want: telemetry.CompletionError},
+	}
+
+	resp := &extProcPb.ProcessingResponse{}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newProcessTestServer(openShutdownCh(), &MockCache{})
+			srv := &mockProcessServer{ctx: context.Background()}
+			srv.On("Send", resp).Return(tc.sendErr).Once()
+
+			st := &processState{ctx: context.Background(), requestID: "req-send-err", perf: &perfState{}}
+			err := s.sendProcessingResponse(srv, st, resp)
+			require.ErrorIs(t, err, tc.sendErr)
+			require.Equal(t, tc.want, st.perf.status)
+			srv.AssertExpectations(t)
+		})
+	}
 }

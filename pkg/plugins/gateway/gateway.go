@@ -182,12 +182,9 @@ type processState struct {
 	isGatewayRspDone   bool // A response outcome was recorded, including an ImmediateResponse failure.
 	completed          bool
 	trackedModel       string
-	arrivalRecorded    bool
-	arrivedModel       string
-	arrivedLoraAdapter string
-	completionStatus   telemetry.CompletionStatus
-	tokenPresence      tokenPresence
-	perfRecorded       bool
+	// perf holds opt-in per-stream performance telemetry bookkeeping.
+	// Allocated in Server.Process only when s.perfCollector != nil.
+	perf *perfState
 	// recvCh carries the result of the srv.Recv() this stream already has in
 	// flight. It is kept across processOnce calls because a call can return
 	// without consuming its message (PD fail-fast), and ext_proc requires that
@@ -226,16 +223,6 @@ type processState struct {
 var podName = os.Getenv("POD_NAME")
 var tracer = otel.Tracer("envoy-ext-proc-server")
 
-func (st *processState) latchCompletionStatus(status telemetry.CompletionStatus) {
-	if st.completionStatus == "" {
-		st.completionStatus = status
-	}
-}
-
-func (st *processState) markError() {
-	st.latchCompletionStatus(telemetry.CompletionError)
-}
-
 func (st *processState) trackModelInFlight() {
 	if st.model == "" || st.trackedModel == st.model {
 		return
@@ -251,94 +238,6 @@ func (st *processState) trackModelInFlight() {
 		labelNames,
 		labelValues...,
 	)
-}
-
-func (s *Server) trackModelInFlight(st *processState) {
-	st.trackModelInFlight()
-	if s.perfCollector != nil && st.model != "" && !st.arrivalRecorded {
-		arrivedModel, arrivedLora := s.resolveArrivalModelLabels(st)
-		if arrivedModel != "" {
-			st.arrivedModel = arrivedModel
-			st.arrivedLoraAdapter = arrivedLora
-			st.arrivalRecorded = true
-			s.perfCollector.RecordArrival(arrivedModel, arrivedLora)
-		}
-	}
-}
-
-func (s *Server) isKnownTelemetryModel(model string) bool {
-	if model == "" {
-		return false
-	}
-	if s.cache == nil {
-		return true
-	}
-	if s.cache.HasModel(model) {
-		return true
-	}
-	if base, ok := s.cache.ModelBaseModel(model); ok && base != "" {
-		return true
-	}
-	if provider, ok := s.cache.(cache.ModelClaimBindingProvider); ok {
-		if _, _, found := provider.ModelClaimBinding(model); found {
-			return true
-		}
-	}
-	if provider, ok := s.cache.(cache.ModelClaimStatusProvider); ok {
-		if _, _, found := provider.ModelClaimStatus(model); found {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *Server) resolveArrivalModelLabels(st *processState) (model, loraAdapter string) {
-	if st.model == "" || !s.isKnownTelemetryModel(st.model) {
-		return "", ""
-	}
-	if st.routerCtx != nil {
-		if m := st.routerCtx.MetricModel(); m != "" {
-			return m, st.routerCtx.MetricLoraAdapter()
-		}
-	}
-	model = st.model
-	// Early validation errors return before HandleRequestBody sets routerCtx.BaseModel;
-	// resolve via the cache so LoRA arrival and completion labels stay conserved.
-	if s.cache != nil {
-		if base, ok := s.cache.ModelBaseModel(model); ok && base != "" && base != model {
-			return base, model
-		}
-	}
-	return model, ""
-}
-
-func (s *Server) recordPerfCompletionOnce(st *processState, usage TokenUsage, hasInputTokens, hasOutputTokens bool) {
-	if s.perfCollector == nil || !st.arrivalRecorded || st.perfRecorded {
-		return
-	}
-	st.perfRecorded = true
-
-	status := st.completionStatus
-	if status == "" {
-		if st.isRespError || (st.routerCtx != nil && st.routerCtx.RespError) {
-			status = telemetry.CompletionError
-		} else if st.completed {
-			status = telemetry.CompletionSuccess
-		} else {
-			status = telemetry.CompletionError
-		}
-	}
-
-	s.perfCollector.RecordCompletion(telemetry.CompletionInput{
-		RouterCtx:       st.routerCtx,
-		Model:           st.arrivedModel,
-		LoraAdapter:     st.arrivedLoraAdapter,
-		Status:          status,
-		InputTokens:     usage.PromptTokens,
-		OutputTokens:    usage.CompletionTokens,
-		HasInputTokens:  hasInputTokens,
-		HasOutputTokens: hasOutputTokens,
-	})
 }
 
 func (st *processState) releaseModelInFlight() {
@@ -387,25 +286,18 @@ func (s *Server) finishRequestCount(st *processState) {
 	})
 }
 
-func (s *Server) perfPresence(st *processState) *tokenPresence {
-	if s.perfCollector == nil {
-		return nil
-	}
-	return &st.tokenPresence
-}
-
 func (s *Server) finishRequestTrace(st *processState, usage TokenUsage) {
 	st.requestDone.Do(func() {
-		isErr := st.isRespError || st.completionStatus == telemetry.CompletionError || (st.routerCtx != nil && st.routerCtx.RespError)
+		isErr := st.isRespError || (st.perf != nil && st.perf.status == telemetry.CompletionError) || (st.routerCtx != nil && st.routerCtx.RespError)
 		if isErr {
 			st.latchCompletionStatus(telemetry.CompletionError)
 		} else {
 			st.latchCompletionStatus(telemetry.CompletionSuccess)
 		}
 		var hasInput, hasOutput bool
-		if !isErr {
-			hasInput = st.tokenPresence.hasInput
-			hasOutput = st.tokenPresence.hasOutput
+		if !isErr && st.perf != nil {
+			hasInput = st.perf.presence.hasInput
+			hasOutput = st.perf.presence.hasOutput
 		}
 		s.recordPerfCompletionOnce(st, usage, hasInput, hasOutput)
 		s.cache.DoneRequestTrace(
@@ -594,10 +486,15 @@ func (s *Server) Process(srv extProcPb.ExternalProcessor_ProcessServer) (err err
 		requestID = rootSpan.SpanContext().TraceID().String()
 	}
 
+	var perf *perfState
+	if s.perfCollector != nil {
+		perf = &perfState{}
+	}
 	st := &processState{
 		ctx:       srv.Context(),
 		requestID: requestID,
 		rootSpan:  rootSpan,
+		perf:      perf,
 	}
 
 	metrics.IncGaugeMetric(metrics.GatewayInFlight, metrics.GetMetricHelp(metrics.GatewayInFlight), []string{"gateway_pod"}, podName)
@@ -1019,7 +916,7 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 		klog.InfoS("unknown request type", "requestID", st.requestID, "msg_type", fmt.Sprintf("%T", req.Request))
 	}
 
-	s.trackModelInFlight(st)
+	s.trackRequestArrival(st)
 
 	if resp == nil {
 		st.markError()
@@ -1058,41 +955,6 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 	st.isGatewayRspDone = true
 
 	return resp, nil
-}
-
-func latchResponseBodyErrorStatus(st *processState, resp *extProcPb.ProcessingResponse) {
-	if imm := resp.GetImmediateResponse(); imm != nil && int(imm.GetStatus().GetCode()) >= http.StatusBadRequest {
-		st.markError()
-	}
-}
-
-func (s *Server) latchImmediateResponseStatus(st *processState, imm *extProcPb.ImmediateResponse, immCode int) {
-	if s.perfCollector == nil {
-		return
-	}
-	if immCode < http.StatusBadRequest {
-		st.latchCompletionStatus(telemetry.CompletionSuccess)
-		return
-	}
-	if st.metricLabel == gatewayRespHeaders || st.metricLabel == gatewayRespBody ||
-		hasImmediateResponseHeader(imm, HeaderErrorPDPrefill) ||
-		(st.routerCtx != nil && !st.routerCtx.PrefillStartTime.IsZero()) {
-		st.markError()
-		return
-	}
-	st.latchCompletionStatus(telemetry.CompletionRejected)
-}
-
-func hasImmediateResponseHeader(imm *extProcPb.ImmediateResponse, key string) bool {
-	if imm == nil || imm.GetHeaders() == nil {
-		return false
-	}
-	for _, h := range imm.GetHeaders().GetSetHeaders() {
-		if strings.EqualFold(h.GetHeader().GetKey(), key) {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *Server) handleErrorResponseBody(st *processState, chunk *extProcPb.HttpBody) *extProcPb.ProcessingResponse {
@@ -1163,7 +1025,7 @@ func (s *Server) responseForResponseHeaderError(st *processState, resp *extProcP
 func (s *Server) sendProcessingResponse(srv extProcPb.ExternalProcessor_ProcessServer, st *processState, resp *extProcPb.ProcessingResponse) error {
 	if err := srv.Send(resp); err != nil {
 		klog.ErrorS(err, "gateway fail to send response to envoy-proxy", "requestID", st.requestID)
-		if errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled || strings.Contains(err.Error(), "EOF") {
+		if errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 			st.latchCompletionStatus(telemetry.CompletionCancelled)
 		} else {
 			st.markError()
