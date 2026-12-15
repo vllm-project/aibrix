@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vllm-project/aibrix/pkg/utils/tokenizer"
@@ -31,7 +32,7 @@ import (
 
 // TestKVSyncToolChat verifies that KV-sync chat tokenization preserves tool-call history
 // (tool_calls and tool_call_id) as well as nullable or omitted assistant content and unmodelled
-// fields (such as reasoning_content), preventing unintended fallback to plain-text tokenization (#3307).
+// fields (such as reasoning_content), so valid requests retain prefix-cache affinity (#3307).
 func TestKVSyncToolChat(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -84,7 +85,7 @@ func TestKVSyncToolChat(t *testing.T) {
 					Tools    json.RawMessage `json:"tools"`
 				}
 				require.NoError(t, json.Unmarshal(body, &got))
-				require.NotEmpty(t, got.Messages, "valid tool chat fell back to plain-text tokenization: %s", got.Prompt)
+				require.NotEmpty(t, got.Messages, "valid tool chat must reach the chat-template tokenizer with its messages: %s", got.Prompt)
 				assert.JSONEq(t, tc.messages, string(got.Messages), "chat-template input must preserve the tool-call history")
 				assert.Contains(t, string(got.Tools), "get_weather", "top-level tool definitions are a separate, already supported path")
 			})
@@ -94,8 +95,11 @@ func TestKVSyncToolChat(t *testing.T) {
 
 // TestKVSyncToolChat_NegativeCases verifies that chat requests with invalid messages
 // (such as content: null or content omitted without tool calls, or empty tool_calls: [])
-// cleanly fall back to plain-text tokenization rather than causing routing errors.
+// route without prefix matching or a plain-text tokenization attempt.
 func TestKVSyncToolChat_NegativeCases(t *testing.T) {
+	require.NoError(t, initializePrefixCacheMetrics())
+	metrics := getPrefixCacheMetrics()
+	require.NotNil(t, metrics)
 	cases := []struct {
 		name     string
 		messages string
@@ -132,21 +136,17 @@ func TestKVSyncToolChat_NegativeCases(t *testing.T) {
 				router, pods := newPrefixContextRouter(t, tok, true)
 				ctx := newChatRoutingContext(t)
 				ctx.ReqBody = []byte(`{"model":"test-model","messages":` + tc.messages + `}`)
+				before := testutil.ToFloat64(metrics.prefixCacheChatTokenizeSkips.WithLabelValues("test-model", chatSkipInvalidRequest))
 				require.NoError(t, operation.call(router, ctx, pods))
-				var body []byte
 				select {
-				case body = <-captured:
-				case <-time.After(time.Second):
-					t.Fatal("no tokenizer HTTP request recorded")
+				case body := <-captured:
+					t.Fatalf("invalid chat must not issue a tokenizer request: %s", body)
+				default:
 				}
-				var got struct {
-					Messages json.RawMessage `json:"messages"`
-					Prompt   json.RawMessage `json:"prompt"`
-					Tools    json.RawMessage `json:"tools"`
-				}
-				require.NoError(t, json.Unmarshal(body, &got))
-				assert.Empty(t, got.Messages, "invalid chat messages must fall back to plain-text tokenization")
-				assert.NotEmpty(t, got.Prompt, "fallback must send prompt to text tokenization")
+				assert.Equal(t, before+1, testutil.ToFloat64(metrics.prefixCacheChatTokenizeSkips.WithLabelValues("test-model", chatSkipInvalidRequest)),
+					"an invalid chat counts as one skipped prefix match")
+				require.NotNil(t, ctx.PrefixTokens())
+				assert.Empty(t, ctx.PrefixTokens())
 			})
 		}
 	}

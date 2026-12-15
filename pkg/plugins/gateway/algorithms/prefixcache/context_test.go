@@ -223,19 +223,19 @@ func TestPrefixCacheRemoteTokenizationPreservesOptions(t *testing.T) {
 	}
 }
 
-type prefixChatFallbackTokenizer struct {
+type prefixChatTokenizer struct {
 	chatErr   error
 	cancel    context.CancelFunc
 	textCalls int
 	chatCalls int
 }
 
-func (t *prefixChatFallbackTokenizer) TokenizeInputText(string) ([]byte, error) {
+func (t *prefixChatTokenizer) TokenizeInputText(string) ([]byte, error) {
 	t.textCalls++
 	return tokenizer.IntToByteArray([]int{1, 2}), nil
 }
 
-func (t *prefixChatFallbackTokenizer) TokenizeWithOptions(context.Context, tokenizer.TokenizeInput) (*tokenizer.TokenizeResult, error) {
+func (t *prefixChatTokenizer) TokenizeWithOptions(context.Context, tokenizer.TokenizeInput) (*tokenizer.TokenizeResult, error) {
 	t.chatCalls++
 	if t.cancel != nil {
 		t.cancel()
@@ -246,11 +246,11 @@ func (t *prefixChatFallbackTokenizer) TokenizeWithOptions(context.Context, token
 	return &tokenizer.TokenizeResult{Tokens: []int{1, 2}}, nil
 }
 
-func (t *prefixChatFallbackTokenizer) Detokenize(context.Context, []int) (string, error) {
+func (t *prefixChatTokenizer) Detokenize(context.Context, []int) (string, error) {
 	return "", nil
 }
 
-func TestPrefixCacheChatFallbackHonorsParentContext(t *testing.T) {
+func TestPrefixCacheChatTokenizeHonorsParentContext(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		chatErr    error
@@ -259,14 +259,14 @@ func TestPrefixCacheChatFallbackHonorsParentContext(t *testing.T) {
 		wantCancel bool
 	}{
 		{"success", nil, false, 0, false},
-		{"ordinary-error", errors.New("unsupported chat template"), false, 1, false},
-		{"independent-timeout", context.DeadlineExceeded, false, 1, false},
+		{"ordinary-error", errors.New("unsupported chat template"), false, 0, false},
+		{"independent-timeout", context.DeadlineExceeded, false, 0, false},
 		{"parent-canceled", context.Canceled, true, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			parent, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			tok := &prefixChatFallbackTokenizer{chatErr: tc.chatErr}
+			tok := &prefixChatTokenizer{chatErr: tc.chatErr}
 			if tc.cancel {
 				tok.cancel = cancel
 			}
