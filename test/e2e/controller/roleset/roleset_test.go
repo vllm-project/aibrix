@@ -59,6 +59,9 @@ const (
 	// every Pod deletion and in-place container restart waits the default 30s for SIGKILL.
 	roleSetPodTerminationGracePeriodSeconds = int64(1)
 
+	// The waits only check for a state, so a short interval just notices it sooner.
+	roleSetPollInterval = 250 * time.Millisecond
+
 	roleSetDrainE2EEnv = "AIBRIX_ROLESET_DRAIN_E2E"
 
 	roleSetHistoricalNodeE2EEnv                  = "AIBRIX_ROLESET_HISTORICAL_NODE_E2E"
@@ -572,7 +575,7 @@ func updateRoleSet(
 	t.Helper()
 	require.NoError(t, wait.PollUntilContextTimeout(
 		ctx,
-		time.Second,
+		roleSetPollInterval,
 		30*time.Second,
 		true,
 		func(ctx context.Context) (bool, error) {
@@ -632,7 +635,7 @@ func waitForSingleRoleSetPod(
 	var matched *corev1.Pod
 	require.NoError(t, wait.PollUntilContextTimeout(
 		ctx,
-		time.Second,
+		roleSetPollInterval,
 		120*time.Second,
 		true,
 		func(ctx context.Context) (bool, error) {
@@ -666,7 +669,7 @@ func waitForRoleSetPodMatching(
 	var matched *corev1.Pod
 	require.NoError(t, wait.PollUntilContextTimeout(
 		ctx,
-		time.Second,
+		roleSetPollInterval,
 		120*time.Second,
 		true,
 		func(ctx context.Context) (bool, error) {
@@ -717,7 +720,7 @@ func restartRoleSetController(ctx context.Context, t *testing.T, k8sClient *kube
 
 	require.NoError(t, wait.PollUntilContextTimeout(
 		ctx,
-		time.Second,
+		roleSetPollInterval,
 		120*time.Second,
 		true,
 		func(ctx context.Context) (bool, error) {
@@ -750,7 +753,7 @@ func waitForRoleSetHistoricalNodeAnnotation(
 	t.Helper()
 	require.NoError(t, wait.PollUntilContextTimeout(
 		ctx,
-		time.Second,
+		roleSetPollInterval,
 		60*time.Second,
 		true,
 		func(ctx context.Context) (bool, error) {
@@ -798,7 +801,7 @@ func waitForRoleSetPodsReady(
 	t.Helper()
 	require.NoError(t, wait.PollUntilContextTimeout(
 		ctx,
-		time.Second,
+		roleSetPollInterval,
 		120*time.Second,
 		true,
 		func(ctx context.Context) (bool, error) {
@@ -846,7 +849,7 @@ func waitForSingleRoleSetPodSet(
 	var matched *unstructured.Unstructured
 	require.NoError(t, wait.PollUntilContextTimeout(
 		ctx,
-		time.Second,
+		roleSetPollInterval,
 		120*time.Second,
 		true,
 		func(ctx context.Context) (bool, error) {
@@ -910,7 +913,7 @@ func waitForRoleSetEvent(
 	t.Helper()
 	require.NoError(t, wait.PollUntilContextTimeout(
 		ctx,
-		time.Second,
+		roleSetPollInterval,
 		60*time.Second,
 		true,
 		func(ctx context.Context) (bool, error) {
@@ -957,12 +960,16 @@ func cleanupRoleSetInPlaceE2E(
 	if err != nil && !apierrors.IsNotFound(err) {
 		t.Fatalf("failed to delete RoleSet %s: %v", roleSetName, err)
 	}
-	_ = k8sClient.CoreV1().Pods(roleSetInPlaceNamespace).DeleteCollection(ctx, metav1.DeleteOptions{}, metav1.ListOptions{
+	// The RoleSet is already being deleted. Deleting its Pods without a grace period lets
+	// its finalizer finish sooner.
+	_ = k8sClient.CoreV1().Pods(roleSetInPlaceNamespace).DeleteCollection(ctx, metav1.DeleteOptions{
+		GracePeriodSeconds: ptr.To[int64](0),
+	}, metav1.ListOptions{
 		LabelSelector: fmt.Sprintf("%s=%s", controllerconstants.RoleSetNameLabelKey, roleSetName),
 	})
 	require.NoError(t, wait.PollUntilContextTimeout(
 		ctx,
-		time.Second,
+		roleSetPollInterval,
 		60*time.Second,
 		true,
 		func(ctx context.Context) (bool, error) {
