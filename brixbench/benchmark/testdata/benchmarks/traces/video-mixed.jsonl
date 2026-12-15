@@ -1,0 +1,4 @@
+{"request_id":"small-1","prompt":"A paper boat floating on a quiet pond.","width":512,"height":480,"num_frames":17,"num_inference_steps":20,"fps":16,"seed":1}
+{"request_id":"large-1","prompt":"A paper boat floating on a quiet pond.","width":832,"height":480,"num_frames":81,"num_inference_steps":30,"fps":16,"seed":1}
+{"request_id":"small-2","prompt":"A train moving through a green valley.","width":512,"height":480,"num_frames":17,"num_inference_steps":20,"fps":16,"seed":2}
+{"request_id":"large-2","prompt":"A train moving through a green valley.","width":832,"height":480,"num_frames":81,"num_inference_steps":30,"fps":16,"seed":2}
