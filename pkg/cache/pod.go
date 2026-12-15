@@ -107,6 +107,8 @@ const (
 	TelemetryUnknownLabel = "unknown"
 	// TelemetryDeploymentModeAggregated marks standard non-PD replicas.
 	TelemetryDeploymentModeAggregated = "aggregated"
+	// TelemetryDeploymentModeDisaggregated marks PD / E+PD replicas on request metrics.
+	TelemetryDeploymentModeDisaggregated = "disaggregated"
 
 	stormServiceNameLabel = "storm-service-name"
 
@@ -182,12 +184,30 @@ func PodEngineType(pod *v1.Pod, resolvedOverride string) string {
 
 // PodReplicaDeploymentMode returns the replica-level deployment_mode label:
 // "prefill", "decode", "encode", or "aggregated".
+//
+// Aggregated deployments match request-level telemetry on deployment_mode directly.
+// Disaggregated PD/E+PD pools emit per-role replica counts here while request
+// metrics emit "disaggregated" because a single request spans multiple roles; join
+// disaggregated capacity on (model, serving_config, gpu_type, engine) by role or
+// relabel prefill|decode|encode -> disaggregated.
 func PodReplicaDeploymentMode(pod *v1.Pod) string {
 	if role := pdRole(pod); role != "" {
 		return role
 	}
 	return TelemetryDeploymentModeAggregated
 }
+
+// PodRequestDeploymentMode returns the request-level deployment_mode label:
+// "disaggregated" for PD/E+PD pods, or "aggregated" otherwise.
+// See PodReplicaDeploymentMode for the replica-level mapping.
+func PodRequestDeploymentMode(pod *v1.Pod) string {
+	if pdRole(pod) != "" {
+		return TelemetryDeploymentModeDisaggregated
+	}
+	return TelemetryDeploymentModeAggregated
+}
+
+var _ PodTelemetryResolver = (*Store)(nil)
 
 // ResolvedPodEngine returns the resolved engine type for (pod, modelName):
 //  1. For a ModelClaim binding: scrape-confirmed engine (only when /metrics

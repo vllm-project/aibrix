@@ -109,6 +109,10 @@ type ResolvedConfigProfile struct {
 // RoutingAlgorithm defines the routing algorithms
 type RoutingAlgorithm string
 
+// RouterPD identifies the disaggregated prefill/decode routing strategy.
+// Defined in pkg/types so both routing algorithms and telemetry share a single constant.
+const RouterPD RoutingAlgorithm = "pd"
+
 // Polarity indicates whether a higher or lower score is better for a routing strategy
 type Polarity int
 
@@ -312,6 +316,11 @@ type RoutingContext struct {
 	FirstTokenTime time.Time
 	TraceTerm      int64      // Trace term identifier, available after AddRequestCount call.
 	Span           trace.Span // record attrs for main span
+	// gatewayQueueWaitEncoded stores requester-side time spent waiting in
+	// queueRouter.Route when a queue router is active for the model, using the
+	// same 0-is-unset encoding as routedDelayNanos: 0 = unset,
+	// v > 0 = time.Duration(v - 1).
+	gatewayQueueWaitEncoded int64
 
 	// Replica-inflight admission.
 	//
@@ -690,6 +699,29 @@ func (r *RoutingContext) GetRoutingDelay() time.Duration {
 	return 0
 }
 
+// SetGatewayQueueWait records the time this request waited in queueRouter.Route.
+// Negative durations are clamped to 0.
+func (r *RoutingContext) SetGatewayQueueWait(d time.Duration) {
+	if r == nil {
+		return
+	}
+	if d < 0 {
+		d = 0
+	} else if d == math.MaxInt64 {
+		d = math.MaxInt64 - 1
+	}
+	r.gatewayQueueWaitEncoded = int64(d) + 1
+}
+
+// GatewayQueueWait returns the recorded queue wait duration and whether a queue
+// wait was recorded for this request.
+func (r *RoutingContext) GatewayQueueWait() (time.Duration, bool) {
+	if r == nil || r.gatewayQueueWaitEncoded <= 0 {
+		return 0, false
+	}
+	return time.Duration(r.gatewayQueueWaitEncoded - 1), true
+}
+
 // PodTargetAddress is the host:port at which pod serves model, or "" when the pod
 // is not yet routable for it. An IPv6 pod IP is bracketed ("[2001:db8::1]:8000").
 // It is what RoutingContext.TargetAddress resolves to, exposed so background work
@@ -799,6 +831,7 @@ func (r *RoutingContext) reset(ctx context.Context, algorithms RoutingAlgorithm,
 	r.FirstTokenTime = time.Time{}
 	r.TraceTerm = 0
 	r.Span = nil
+	r.gatewayQueueWaitEncoded = 0
 
 	// Replica-inflight admission.
 	r.ReplicaInflightAdmitted = false
