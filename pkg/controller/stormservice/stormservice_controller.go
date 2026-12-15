@@ -20,6 +20,7 @@ import (
 	"context"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
@@ -31,6 +32,7 @@ import (
 
 	orchestrationv1alpha1 "github.com/vllm-project/aibrix/api/orchestration/v1alpha1"
 	"github.com/vllm-project/aibrix/pkg/config"
+	"github.com/vllm-project/aibrix/pkg/controller/stormservice/metrics"
 	"github.com/vllm-project/aibrix/pkg/controller/util/history"
 	utils "github.com/vllm-project/aibrix/pkg/controller/util/orchestration"
 	"github.com/vllm-project/aibrix/pkg/controller/util/patch"
@@ -105,6 +107,9 @@ func (r *StormServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 	stormService := &orchestrationv1alpha1.StormService{}
 	if err := r.Get(ctx, req.NamespacedName, stormService); err != nil {
+		if apierrors.IsNotFound(err) {
+			metrics.ClearStormService(req.Namespace, req.Name)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
@@ -115,6 +120,7 @@ func (r *StormServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		} else if !done {
 			return ctrl.Result{RequeueAfter: DefaultRequeueAfter}, nil
 		}
+		metrics.ClearStormService(stormService.Namespace, stormService.Name)
 		return ctrl.Result{}, nil
 	} else if !controllerutil.ContainsFinalizer(stormService, StormServiceFinalizer) {
 		if err := utils.Patch(ctx, r.Client, stormService, patch.AddFinalizerPatch(stormService, StormServiceFinalizer)); err != nil {
