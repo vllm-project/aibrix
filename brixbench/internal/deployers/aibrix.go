@@ -17,13 +17,18 @@ limitations under the License.
 package deployers
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"mime/multipart"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -50,6 +55,7 @@ type AIBrixDeployer struct {
 	gatewayImageTag      string
 	gatewayEnv           map[string]string
 	gatewayResourceFiles []string
+	benchmarkConfigPath  string
 }
 
 var _ Deployer = (*AIBrixDeployer)(nil)
@@ -60,6 +66,9 @@ const (
 	envoyGatewayNamespace    = "envoy-gateway-system"
 	aibrixGatewayName        = "aibrix-eg"
 )
+
+// Default per-request timeout for chat and asynchronous video probes.
+const gatewayProbeRequestTimeout = 20 * time.Second
 
 func NewAIBrixDeployer() *AIBrixDeployer {
 	return &AIBrixDeployer{}
@@ -83,6 +92,7 @@ func (d *AIBrixDeployer) Initialize(ctx context.Context, config Config) error {
 	d.gatewayImageTag = config.GatewayImageTag
 	d.gatewayEnv = config.GatewayEnv
 	d.gatewayResourceFiles = config.GatewayResourceFiles
+	d.benchmarkConfigPath = ""
 	if config.TestCase != nil {
 		d.engineFile = config.TestCase.Engine.Manifest
 		d.fullStack = config.TestCase.FullStack
@@ -93,6 +103,7 @@ func (d *AIBrixDeployer) Initialize(ctx context.Context, config Config) error {
 		d.gatewayImageTag = config.TestCase.GatewayImageTag
 		d.gatewayEnv = config.TestCase.Gateway.Env
 		d.gatewayResourceFiles = config.TestCase.Gateway.Resources
+		d.benchmarkConfigPath = config.TestCase.Benchmark
 	}
 	return nil
 }
@@ -159,6 +170,10 @@ func (d *AIBrixDeployer) applyGatewayImage(ctx context.Context) (bool, error) {
 }
 
 func (d *AIBrixDeployer) applyGatewayDevOverlay(ctx context.Context) (bool, error) {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("BENCHMARK_SKIP_GATEWAY_DEV_OVERLAY")), "true") {
+		fmt.Println("Skipping gateway dev overlay because BENCHMARK_SKIP_GATEWAY_DEV_OVERLAY is enabled.")
+		return false, nil
+	}
 	overlayPath, ok := d.resolveGatewayDevOverlayPath()
 	if !ok {
 		return false, nil
@@ -224,22 +239,27 @@ func (d *AIBrixDeployer) WaitForReady(ctx context.Context) error {
 	if err := d.waitForEnginePodsReady(ctx); err != nil {
 		return err
 	}
-	if err := d.waitForGatewayChatReady(ctx); err != nil {
+	if err := d.waitForGatewayReady(ctx); err != nil {
 		return err
 	}
 	return nil
 }
 
 func (d *AIBrixDeployer) waitForEnginePodsReady(ctx context.Context) error {
+	modelName, _, _, err := d.inferModelRoutingSpec()
+	if err != nil {
+		return fmt.Errorf("failed to infer model name for engine readiness: %w", err)
+	}
+	selector := "model.aibrix.ai/name=" + modelName
 	for i := 0; i < 30; i++ {
-		output, err := d.runLoggedCommand(ctx, "wait-engine-pods-ready", "kubectl", "wait", "--for=condition=ready", "--timeout=30s", "pods", "--all", "-n", d.namespace)
+		output, err := d.runLoggedCommand(ctx, "wait-engine-pods-ready", "kubectl", "wait", "--for=condition=ready", "--timeout=30s", "pods", "-l", selector, "-n", d.namespace)
 		if err == nil {
-			fmt.Printf("Engine namespace pods are ready in %s: %s\n", d.namespace, strings.TrimSpace(output))
+			fmt.Printf("Engine pods for model %s are ready in %s: %s\n", modelName, d.namespace, strings.TrimSpace(output))
 			return nil
 		}
 		if i == 29 {
 			resourceState := d.bestEffortCapture(ctx, fmt.Sprintf("kubectl get stormservice,svc,pods -n %s -o wide 2>/dev/null || true", shellQuote(d.namespace)))
-			return fmt.Errorf("engine pods were not ready in namespace %s after retries: %w\ncurrent resources:\n%s", d.namespace, err, resourceState)
+			return fmt.Errorf("engine pods for model %s were not ready in namespace %s after retries: %w\ncurrent resources:\n%s", modelName, d.namespace, err, resourceState)
 		}
 		time.Sleep(2 * time.Second)
 	}
@@ -286,46 +306,230 @@ func (d *AIBrixDeployer) waitForNamedNamespacedResource(ctx context.Context, res
 	)
 }
 
-func (d *AIBrixDeployer) waitForGatewayChatReady(ctx context.Context) error {
-	modelName, _, _, err := d.inferModelRoutingSpec()
-	if err != nil {
-		return fmt.Errorf("failed to infer model routing sanity target: %w", err)
+type gatewayProbeConfig struct {
+	model        string
+	endpoint     string
+	timeout      time.Duration
+	pollInterval time.Duration
+	videoForm    url.Values
+}
+
+func (d *AIBrixDeployer) loadGatewayProbeConfig() (gatewayProbeConfig, error) {
+	var workload struct {
+		Kind string `yaml:"kind"`
+		Args struct {
+			Model        string  `yaml:"model"`
+			Endpoint     string  `yaml:"endpoint"`
+			TraceFile    string  `yaml:"trace-file"`
+			VideoTimeout float64 `yaml:"video-job-timeout"`
+			PollInterval float64 `yaml:"video-poll-interval"`
+			ExtraBody    string  `yaml:"extra-body"`
+		} `yaml:"vllmArgs"`
+	}
+	workload.Args.VideoTimeout = 900
+	workload.Args.PollInterval = 2
+	if d.benchmarkConfigPath != "" {
+		data, err := os.ReadFile(d.benchmarkConfigPath)
+		if err != nil {
+			return gatewayProbeConfig{}, fmt.Errorf("read gateway probe workload: %w", err)
+		}
+		if err := yaml.Unmarshal(data, &workload); err != nil {
+			return gatewayProbeConfig{}, fmt.Errorf("parse gateway probe workload: %w", err)
+		}
 	}
 
+	probe := gatewayProbeConfig{
+		model:   strings.TrimSpace(workload.Args.Model),
+		timeout: 30 * (gatewayProbeRequestTimeout + 2*time.Second),
+	}
+	if endpoint := strings.TrimSpace(workload.Args.Endpoint); endpoint != "" {
+		probe.endpoint = "/" + strings.TrimLeft(endpoint, "/")
+	} else if workload.Kind == "vllm-omni-bench" {
+		probe.endpoint = "/v1/videos"
+	} else {
+		probe.endpoint = "/v1/chat/completions"
+	}
+	if probe.model == "" {
+		model, _, _, err := d.inferModelRoutingSpec()
+		if err != nil {
+			return probe, fmt.Errorf("infer gateway probe model: %w", err)
+		}
+		probe.model = model
+	}
+	switch probe.endpoint {
+	case "/v1/chat/completions", "/v1/completions":
+		return probe, nil
+	case "/v1/videos", "/v1/videos/sync":
+		for key, target := range map[string]*time.Duration{
+			"video-job-timeout": &probe.timeout, "video-poll-interval": &probe.pollInterval,
+		} {
+			seconds := workload.Args.VideoTimeout
+			if key == "video-poll-interval" {
+				seconds = workload.Args.PollInterval
+			}
+			if math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds <= 0 ||
+				seconds >= float64(math.MaxInt64)/float64(time.Second) {
+				return probe, fmt.Errorf("vllmArgs.%s must be positive finite seconds", key)
+			}
+			*target = time.Duration(seconds * float64(time.Second))
+			if *target <= 0 {
+				return probe, fmt.Errorf("vllmArgs.%s is below timer resolution", key)
+			}
+		}
+		if workload.Args.TraceFile == "" {
+			return probe, fmt.Errorf("video gateway probe requires vllmArgs.trace-file")
+		}
+		tracePath := workload.Args.TraceFile
+		if !filepath.IsAbs(tracePath) {
+			tracePath = filepath.Join(filepath.Dir(d.benchmarkConfigPath), tracePath)
+		}
+		form, err := loadGatewayVideoProbeForm(tracePath, workload.Args.ExtraBody)
+		if err != nil {
+			return probe, err
+		}
+		form.Set("model", probe.model)
+		probe.videoForm = form
+		return probe, nil
+	default:
+		return probe, fmt.Errorf("unsupported gateway probe endpoint %q", probe.endpoint)
+	}
+}
+
+// Use the first workload row so the sanity request has model-supported video
+// dimensions and frame counts. Decoding and performance metrics belong to the benchmark.
+func loadGatewayVideoProbeForm(tracePath, extraBody string) (url.Values, error) {
+	file, err := os.Open(tracePath)
+	if err != nil {
+		return nil, fmt.Errorf("read video probe trace: %w", err)
+	}
+	defer file.Close()
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 4096), 1024*1024)
+	for scanner.Scan() {
+		if strings.TrimSpace(scanner.Text()) == "" {
+			continue
+		}
+		if !json.Valid(scanner.Bytes()) {
+			return nil, fmt.Errorf("first video trace row must be one valid JSON object")
+		}
+		var row map[string]any
+		decoder := json.NewDecoder(strings.NewReader(scanner.Text()))
+		decoder.UseNumber()
+		if err := decoder.Decode(&row); err != nil {
+			return nil, fmt.Errorf("parse first video trace row: %w", err)
+		}
+		prompt, ok := row["prompt"].(string)
+		if !ok || strings.TrimSpace(prompt) == "" {
+			return nil, fmt.Errorf("video probe trace requires a nonempty prompt")
+		}
+		form := url.Values{"prompt": {prompt}, "seed": {"1"}}
+		for _, key := range []string{"width", "height", "num_frames", "num_inference_steps", "fps", "seed"} {
+			if _, exists := row[key]; key == "seed" && !exists {
+				continue
+			}
+			number, ok := row[key].(json.Number)
+			value, err := number.Int64()
+			if !ok || err != nil || value < 0 || (value == 0 && key != "seed") {
+				return nil, fmt.Errorf("invalid video probe trace field %s", key)
+			}
+			form.Set(key, number.String())
+		}
+		if extraBody != "" {
+			var extra map[string]any
+			if err := json.Unmarshal([]byte(extraBody), &extra); err != nil || extra == nil {
+				return nil, fmt.Errorf("video probe extra-body must be a JSON object")
+			}
+			for key, value := range extra {
+				switch key {
+				case "model", "request_id", "prompt", "seed", "width", "height", "num_frames",
+					"num_inference_steps", "fps", "size", "seconds", "timestamp", "image_paths", "video_paths":
+					return nil, fmt.Errorf("video probe extra-body cannot override %s", key)
+				}
+				switch value.(type) {
+				case string, float64, bool:
+					form.Set(key, fmt.Sprint(value))
+				default:
+					return nil, fmt.Errorf("video probe extra-body field %s must be a scalar", key)
+				}
+			}
+		}
+		return form, nil
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("read first video trace row: %w", err)
+	}
+	return nil, fmt.Errorf("video probe trace is empty")
+}
+
+func (d *AIBrixDeployer) waitForGatewayReady(ctx context.Context) error {
+	probe, err := d.loadGatewayProbeConfig()
+	if err != nil {
+		return err
+	}
 	cmd, baseURL, err := d.startGatewayPortForward(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-	}()
+	defer stopGatewayPortForward(cmd)
+	return d.runGatewayProbe(ctx, baseURL, probe)
+}
 
-	const maxRetries = 30
+// Keep the existing advisory failure policy, while propagating caller cancellation.
+func (d *AIBrixDeployer) runGatewayProbe(ctx context.Context, baseURL string, probe gatewayProbeConfig) error {
+	probeCtx, cancel := context.WithTimeout(ctx, probe.timeout)
+	defer cancel()
+	maxRetries := 30
+	if probe.endpoint == "/v1/videos" || probe.endpoint == "/v1/videos/sync" {
+		// An ambiguous POST failure may still have created a GPU job. Never
+		// automatically submit another one; only async video polls may retry.
+		maxRetries = 1
+	}
 	const retryInterval = 2 * time.Second
-
 	var lastStatus string
+attempts:
 	for i := 0; i < maxRetries; i++ {
-		status, body, probeErr := d.performGatewayChatProbe(ctx, baseURL, modelName)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var status, body string
+		var probeErr error
+		switch probe.endpoint {
+		case "/v1/chat/completions", "/v1/completions":
+			status, body, probeErr = d.performGatewayChatProbe(probeCtx, baseURL, probe)
+		case "/v1/videos", "/v1/videos/sync":
+			status, body, probeErr = d.performGatewayVideoProbe(probeCtx, baseURL, probe)
+		default:
+			return fmt.Errorf("unsupported gateway probe endpoint %q", probe.endpoint)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if probeErr == nil {
-			fmt.Printf("Gateway chat sanity succeeded via %s\n", baseURL)
+			fmt.Printf("Gateway sanity succeeded via %s%s\n", baseURL, probe.endpoint)
 			return nil
 		}
-		lastStatus = fmt.Sprintf("%s: %s", status, body)
-		fmt.Printf("Gateway chat sanity waiting (attempt %d/%d): %s\n", i+1, maxRetries, lastStatus)
+		lastStatus = fmt.Sprintf("%s: %s (%v)", status, body, probeErr)
+		fmt.Printf("Gateway sanity %s attempt %d/%d failed: %s\n", probe.endpoint, i+1, maxRetries, lastStatus)
+		if i+1 == maxRetries {
+			break
+		}
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-probeCtx.Done():
+			break attempts
 		case <-time.After(retryInterval):
 		}
 	}
-
-	fmt.Printf("Warning: gateway chat sanity did not pass after %d retries via %s; continuing to benchmark anyway. Last result: %s\n", maxRetries, baseURL, lastStatus)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	fmt.Printf("Warning: gateway sanity did not pass via %s%s; continuing to benchmark anyway. Last result: %s\n", baseURL, probe.endpoint, lastStatus)
 	return nil
 }
 
 func (d *AIBrixDeployer) startGatewayPortForward(ctx context.Context) (*exec.Cmd, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
 	localPort, err := reserveLocalPort()
 	if err != nil {
 		return nil, "", err
@@ -336,7 +540,9 @@ func (d *AIBrixDeployer) startGatewayPortForward(ctx context.Context) (*exec.Cmd
 	}
 	pfCmd := fmt.Sprintf("kubectl port-forward -n %s %s %s:%s", namespace, resource, localPort, port)
 
-	cmd := exec.CommandContext(ctx, "bash", "-lc", pfCmd)
+	// The caller owns this process. It must stay alive during video cleanup
+	// even if the request context has just been canceled.
+	cmd := exec.Command("bash", "-lc", pfCmd)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stdout
@@ -344,37 +550,55 @@ func (d *AIBrixDeployer) startGatewayPortForward(ctx context.Context) (*exec.Cmd
 		return nil, "", fmt.Errorf("failed to start gateway sanity port-forward: %w", err)
 	}
 	if err := waitForLocalPortListening(ctx, localPort, cmd, 15*time.Second); err != nil {
+		stopGatewayPortForward(cmd)
 		return nil, "", err
 	}
 
 	return cmd, "http://127.0.0.1:" + localPort, nil
 }
 
-func (d *AIBrixDeployer) performGatewayChatProbe(ctx context.Context, baseURL string, modelName string) (string, string, error) {
+func stopGatewayPortForward(cmd *exec.Cmd) {
+	if cmd.Process != nil {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = cmd.Wait()
+	}
+}
+
+func gatewayProbeRequest(ctx context.Context, timeout time.Duration, method, target, model, contentType string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, target, body)
+	if err != nil {
+		return nil, err
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	req.Header.Set("model", strings.TrimSpace(model))
+	req.Host = "default.local"
+	client := &http.Client{
+		Timeout: timeout,
+		// A redirected request would no longer verify the selected Gateway route.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	return client.Do(req)
+}
+
+func (d *AIBrixDeployer) performGatewayChatProbe(ctx context.Context, baseURL string, probe gatewayProbeConfig) (string, string, error) {
 	payload := map[string]any{
-		"model": modelName,
-		"messages": []map[string]string{
-			{
-				"role":    "user",
-				"content": "Hello!",
-			},
-		},
+		"model":      probe.model,
 		"max_tokens": 50,
+	}
+	if probe.endpoint == "/v1/completions" {
+		payload["prompt"] = "Hello!"
+	} else {
+		payload["messages"] = []map[string]string{{"role": "user", "content": "Hello!"}}
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return "", "", err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+"/v1/chat/completions", strings.NewReader(string(body)))
-	if err != nil {
-		return "", "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("model", strings.TrimSpace(modelName))
-	req.Host = "default.local"
-
-	resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+	resp, err := gatewayProbeRequest(ctx, gatewayProbeRequestTimeout, http.MethodPost, strings.TrimRight(baseURL, "/")+probe.endpoint,
+		probe.model, "application/json", strings.NewReader(string(body)))
 	if err != nil {
 		return "request-error", err.Error(), err
 	}
@@ -389,6 +613,119 @@ func (d *AIBrixDeployer) performGatewayChatProbe(ctx context.Context, baseURL st
 	}
 
 	return resp.Status, string(respBody), nil
+}
+
+func (d *AIBrixDeployer) performGatewayVideoProbe(ctx context.Context, baseURL string, probe gatewayProbeConfig) (string, string, error) {
+	apiURL := strings.TrimRight(baseURL, "/") + probe.endpoint
+	var requestBody bytes.Buffer
+	form := multipart.NewWriter(&requestBody)
+	for key, values := range probe.videoForm {
+		for _, value := range values {
+			if err := form.WriteField(key, value); err != nil {
+				return "form-error", "", fmt.Errorf("write video probe form field %s: %w", key, err)
+			}
+		}
+	}
+	if err := form.Close(); err != nil {
+		return "form-error", "", fmt.Errorf("close video probe form: %w", err)
+	}
+	requestTimeout := gatewayProbeRequestTimeout
+	if probe.endpoint == "/v1/videos/sync" {
+		// Generation and download both happen inside this one HTTP request.
+		requestTimeout = probe.timeout
+	}
+	resp, err := gatewayProbeRequest(ctx, requestTimeout, http.MethodPost, apiURL, probe.model,
+		form.FormDataContentType(), &requestBody)
+	if err != nil {
+		return "create-error", "", fmt.Errorf("video submission outcome unknown; will not resubmit: %w", err)
+	}
+	if probe.endpoint == "/v1/videos/sync" && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		defer resp.Body.Close()
+		size, err := io.Copy(io.Discard, resp.Body)
+		if err != nil || size == 0 {
+			return resp.Status, "", fmt.Errorf("video probe content is empty or incomplete: bytes=%d, error=%v", size, err)
+		}
+		return resp.Status, fmt.Sprintf("received %d video bytes", size), nil
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
+	resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return resp.Status, string(body), fmt.Errorf("video submission failed (not resubmitted): status=%s, read error=%v", resp.Status, readErr)
+	}
+	var job struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+	}
+	decodeErr := json.Unmarshal(body, &job)
+	if job.ID == "" {
+		return resp.Status, string(body), fmt.Errorf("video response has no usable job ID; cannot poll or clean up")
+	}
+	jobURL := apiURL + "/" + url.PathEscape(job.ID)
+	// This defer also covers malformed status, failed jobs, download errors and
+	// cancellation. Keep cleanup independent of the generation deadline.
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		response, err := gatewayProbeRequest(cleanupCtx, gatewayProbeRequestTimeout, http.MethodDelete, jobURL, probe.model, "", nil)
+		if err != nil {
+			fmt.Printf("Warning: could not clean up video probe job %s: %v\n", job.ID, err)
+			return
+		}
+		response.Body.Close()
+		if response.StatusCode < 200 || response.StatusCode >= 300 {
+			fmt.Printf("Warning: cleanup of video probe job %s returned %s\n", job.ID, response.Status)
+		}
+	}()
+	if readErr != nil || decodeErr != nil || job.Status == "" {
+		return resp.Status, string(body), fmt.Errorf("invalid video job response: read=%v, decode=%v, status=%q", readErr, decodeErr, job.Status)
+	}
+	lastPoll := job.Status
+	for job.Status != "completed" {
+		if job.Status == "failed" {
+			return job.Status, string(body), fmt.Errorf("video probe job %s failed", job.ID)
+		}
+		select {
+		case <-ctx.Done():
+			return "poll-timeout", lastPoll, fmt.Errorf("waiting for video probe job %s: %w", job.ID, ctx.Err())
+		case <-time.After(probe.pollInterval):
+		}
+		poll, err := gatewayProbeRequest(ctx, gatewayProbeRequestTimeout, http.MethodGet, jobURL, probe.model, "", nil)
+		if err != nil {
+			lastPoll = err.Error()
+			continue
+		}
+		body, readErr = io.ReadAll(io.LimitReader(poll.Body, 1024*1024))
+		poll.Body.Close()
+		lastPoll = fmt.Sprintf("%s: %s", poll.Status, body)
+		if readErr != nil || poll.StatusCode == http.StatusTooManyRequests || poll.StatusCode >= 500 {
+			continue // Retry only the safe GET, within the same total time budget.
+		}
+		if poll.StatusCode != http.StatusOK {
+			return poll.Status, string(body), fmt.Errorf("video probe polling failed")
+		}
+		var update struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+		}
+		if err := json.Unmarshal(body, &update); err != nil || update.Status == "" ||
+			(update.ID != "" && update.ID != job.ID) {
+			return poll.Status, string(body), fmt.Errorf("invalid video probe job status response")
+		}
+		job.Status = update.Status
+	}
+	content, err := gatewayProbeRequest(ctx, gatewayProbeRequestTimeout, http.MethodGet, jobURL+"/content", probe.model, "", nil)
+	if err != nil {
+		return "content-error", "", err
+	}
+	defer content.Body.Close()
+	if content.StatusCode != http.StatusOK {
+		return content.Status, "", fmt.Errorf("video probe content retrieval failed")
+	}
+	size, err := io.Copy(io.Discard, content.Body)
+	if err != nil || size == 0 {
+		return content.Status, "", fmt.Errorf("video probe content is empty or incomplete: bytes=%d, error=%v", size, err)
+	}
+	return "completed", job.ID, nil
 }
 
 func reserveLocalPort() (string, error) {
