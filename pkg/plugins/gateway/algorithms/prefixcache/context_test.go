@@ -226,6 +226,7 @@ func TestPrefixCacheRemoteTokenizationPreservesOptions(t *testing.T) {
 type prefixChatTokenizer struct {
 	chatErr   error
 	textErr   error
+	chatCtx   context.Context // the context of the last chat tokenization
 	cancel    context.CancelFunc
 	textCalls int
 	chatCalls int
@@ -242,8 +243,9 @@ func (t *prefixChatTokenizer) TokenizeInputText(string) ([]byte, error) {
 	return tokenizer.IntToByteArray([]int{1, 2}), nil
 }
 
-func (t *prefixChatTokenizer) TokenizeWithOptions(context.Context, tokenizer.TokenizeInput) (*tokenizer.TokenizeResult, error) {
+func (t *prefixChatTokenizer) TokenizeWithOptions(ctx context.Context, _ tokenizer.TokenizeInput) (*tokenizer.TokenizeResult, error) {
 	t.chatCalls++
+	t.chatCtx = ctx
 	if t.cancel != nil {
 		t.cancel()
 	}

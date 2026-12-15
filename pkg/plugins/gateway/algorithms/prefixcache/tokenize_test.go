@@ -376,3 +376,22 @@ func TestKVSyncTextFailureDoesNotMaskCanceledRequest(t *testing.T) {
 		})
 	}
 }
+
+// A legacy RoutingContext carries no request context. The chat-template request still needs one,
+// and without the plain-text retry a failure here would skip prefix matching for every such request.
+func TestKVSyncChatTokenizeWithoutRequestContext(t *testing.T) {
+	for _, operation := range prefixContextOperations {
+		t.Run(operation.name, func(t *testing.T) {
+			tok := &prefixChatTokenizer{}
+			router, pods := newPrefixContextRouter(t, tok, true)
+			ctx := newChatRoutingContext(t)
+			ctx.Context = nil
+
+			require.NoError(t, operation.call(router, ctx, pods))
+			assert.Equal(t, 1, tok.chatCalls)
+			assert.Zero(t, tok.textCalls)
+			assert.NotNil(t, tok.chatCtx, "the tokenizer must get a usable context")
+			assert.NotEmpty(t, ctx.PrefixTokens(), "the chat template tokens are used, not skipped")
+		})
+	}
+}

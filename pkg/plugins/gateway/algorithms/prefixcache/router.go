@@ -18,6 +18,7 @@ package prefixcache
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1197,8 +1198,13 @@ func (k *kvSyncPrefixCacheRouter) tokenizeChatRequest(ctx *types.RoutingContext,
 		return nil
 	}
 
-	// Perform tokenization with chat template
-	result, err := extTokenizer.TokenizeWithOptions(ctx.Context, *input)
+	// Perform tokenization with chat template. A legacy RoutingContext may carry no request
+	// context, and the tokenizer's HTTP request cannot be built without one.
+	reqCtx := ctx.Context
+	if reqCtx == nil {
+		reqCtx = context.Background()
+	}
+	result, err := extTokenizer.TokenizeWithOptions(reqCtx, *input)
 	if err != nil {
 		klog.V(4).InfoS("chat tokenization failed, skipping prefix matching",
 			"request_id", ctx.RequestID,
