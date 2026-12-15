@@ -61,28 +61,82 @@ var chiSquaredCriticalValues = map[int]float64{
 	1: 6.635, 2: 9.210, 3: 11.345, 4: 13.277, 5: 15.086,
 }
 
+const (
+	// randomRoutingRequests is how many requests the chi-squared check samples.
+	randomRoutingRequests = 100
+	// randomRoutingWorkers is how many of them are in flight at once. The count stays well under
+	// AIBRIX_LOAD_BALANCE_IMBALANCE_MIN_GAP (8): the load-imbalance gate narrows random routing only
+	// once pods' running-request counts differ by that much, which a handful of requests spread at
+	// random over the pods do not reach, so the picks stay uniform.
+	randomRoutingWorkers = 4
+	// randomRoutingMaxTokens caps each completion. With no cap the mock samples 10-500 output tokens,
+	// and a request takes about twice as long as the routing the check is after.
+	randomRoutingMaxTokens = 8
+)
+
 func runRandomRoutingCheck() error {
+	iteration := randomRoutingRequests
 	histogram := make(map[string]int)
-	iteration := 100
 
-	var dst *http.Response
-	client := createOpenAIClientWithRoutingStrategy(gatewayURL, apiKey, "random", option.WithResponseInto(&dst))
+	var (
+		mu       sync.Mutex
+		wg       sync.WaitGroup
+		firstErr error
+	)
+	fail := func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	failed := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return firstErr != nil
+	}
 
+	requests := make(chan int)
+	for w := 0; w < randomRoutingWorkers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// A client of its own, because it reads each response's headers through dst.
+			var dst *http.Response
+			client := createOpenAIClientWithRoutingStrategy(gatewayURL, apiKey, "random", option.WithResponseInto(&dst))
+			for i := range requests {
+				if failed() {
+					continue
+				}
+				_, err := client.Chat.Completions.New(context.TODO(), openai.ChatCompletionNewParams{
+					Messages: []openai.ChatCompletionMessageParamUnion{
+						openai.UserMessage("hello test"),
+					},
+					Model:     modelName,
+					MaxTokens: openai.Int(randomRoutingMaxTokens),
+				})
+				if err != nil {
+					fail(fmt.Errorf("chat completion request %d failed: %w", i, err))
+					continue
+				}
+				targetPod := dst.Header.Get("target-pod")
+				if targetPod == "" {
+					fail(fmt.Errorf("request %d: target pod should not be empty", i))
+					continue
+				}
+				mu.Lock()
+				histogram[targetPod]++
+				mu.Unlock()
+			}
+		}()
+	}
 	for i := 0; i < iteration; i++ {
-		_, err := client.Chat.Completions.New(context.TODO(), openai.ChatCompletionNewParams{
-			Messages: []openai.ChatCompletionMessageParamUnion{
-				openai.UserMessage("hello test"),
-			},
-			Model: modelName,
-		})
-		if err != nil {
-			return fmt.Errorf("chat completion request %d failed: %w", i, err)
-		}
-		targetPod := dst.Header.Get("target-pod")
-		if targetPod == "" {
-			return fmt.Errorf("request %d: target pod should not be empty", i)
-		}
-		histogram[targetPod]++
+		requests <- i
+	}
+	close(requests)
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
 	}
 
 	if len(histogram) <= 1 {
