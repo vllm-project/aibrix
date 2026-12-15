@@ -19,11 +19,11 @@ package cache
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
-	v1 "k8s.io/api/core/v1"
-
 	"github.com/vllm-project/aibrix/pkg/types"
+	v1 "k8s.io/api/core/v1"
 )
 
 // profileCache serves one fixed profile for every pod.
@@ -64,6 +64,11 @@ func TestPendingLoadProviderGetConsumptionReportsProfileErrors(t *testing.T) {
 			profile: &ModelGPUProfile{Indexes: indexes, Tputs: tputs, E2E: [][]float64{{0.5}}},
 		},
 		{
+			// The cache reports no error and no profile: report it rather than dereference nil.
+			name:    "nil profile without an error",
+			profile: nil,
+		},
+		{
 			name:        "complete profile",
 			profile:     &ModelGPUProfile{Indexes: indexes, Tputs: tputs, E2E: [][]float64{{0.5, 0.5}, {0.5, 0.5}}},
 			wantNilErr:  true,
@@ -90,5 +95,41 @@ func TestPendingLoadProviderGetConsumptionReportsProfileErrors(t *testing.T) {
 				assert.ErrorIs(t, err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestPendingLoadUsesOneSampleFromOutputHistory(t *testing.T) {
+	req := types.NewRoutingContext(context.Background(), "slo", "model", "hello", "history", "")
+	defer req.Delete()
+	input, err := req.PromptLength()
+	if err != nil {
+		t.Fatal(err)
+	}
+	predictor := NewSimpleOutputPredictor(1024, 2048, time.Minute)
+	predictor.AddTrace(input, 16, 1)
+	predictor.AddTrace(input, 1024, 1)
+	calls := 0
+	predictor.rand = func(n int32) int32 {
+		choice := int32(calls) % n
+		calls++
+		return choice
+	}
+	req.SetOutputPredictor(predictor)
+	profile := &ModelGPUProfile{
+		Indexes: [][]float64{{4, 10}, {0}},
+		Tputs:   [][]float64{{10}, {1}},
+		E2E:     [][]float64{{0.5}, {2}},
+	}
+	provider := newPendingLoadProvider(profileCache{profile: profile})
+	first, err := provider.GetConsumption(req, &v1.Pod{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := provider.GetConsumption(req, &v1.Pod{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != second || calls != 1 {
+		t.Fatalf("same request/profile changed pending load: first=%g second=%g samples=%d", first, second, calls)
 	}
 }
