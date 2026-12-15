@@ -671,6 +671,44 @@ func setPromptTextAfterStrategy(routingCtx *types.RoutingContext, requestID stri
 	setPromptText(routingCtx, requestID, body, multipart, strategy)
 }
 
+// promptFreeStrategies are the built-in strategies that pick a pod from pod state alone and
+// never read the request's prompt. The prompt is built lazily for a request routed only by
+// these.
+//
+// This is an allowlist on purpose. A strategy missing from it keeps the prompt eager, which is
+// always correct, so a new strategy cannot lose its prompt by omission. Do not match on a name
+// fragment: slo-least-load and slo-least-load-pulling contain "least" but tokenize the prompt
+// to look up a GPU profile (RoutingContext.Features).
+var promptFreeStrategies = map[string]struct{}{
+	string(routing.RouterRandom):           {},
+	string(routing.RouterLeastRequest):     {},
+	string(routing.RouterLeastRequestTopK): {},
+	string(routing.RouterLeastKvCache):     {},
+	string(routing.RouterLeastGpuCache):    {},
+	string(routing.RouterLeastLatency):     {},
+	string(routing.RouterLeastBusyTime):    {},
+	string(routing.RouterUtil):             {},
+}
+
+// routesWithoutPrompt reports whether every strategy in a routing string is in
+// promptFreeStrategies. The string may be a weighted list such as
+// "least-latency:2,least-request". It is parsed the way the router manager parses it, so an
+// exclusive strategy (pd, slo*) mixed into the list collapses to that strategy and an entry
+// with weight 0 is ignored. The gateway's own load-balance blend never reads the prompt.
+// An empty or invalid string is not prompt-free.
+func routesWithoutPrompt(strategy types.RoutingAlgorithm) bool {
+	cfg, err := routing.ParseMultiRouterConfig(string(strategy))
+	if err != nil {
+		return false
+	}
+	for _, item := range cfg.Items {
+		if _, ok := promptFreeStrategies[item.Name]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // setPromptText sets the request's prompt text: the plain text for prompt-size estimates and
 // logs, and the key for prefix matching. The prompt is read from the body by shape, the same way
 // for every path. It depends on the engine only where the engine renders a different prompt from
@@ -681,18 +719,16 @@ func setPromptText(routingCtx *types.RoutingContext, requestID string, body []by
 		routingCtx.Message, routingCtx.PrefixMatchText = "", ""
 		return
 	}
-	// These built-in strategies route without reading the prompt. Keep small
-	// requests eager to avoid the cost of a closure and synchronization.
-	if len(body) >= 64<<10 && pathWithoutQuery(routingCtx.ReqPath) == PathChatCompletions && !klog.V(4).Enabled() {
-		switch strategy {
-		case routing.RouterRandom, routing.RouterLeastRequest, routing.RouterLeastRequestTopK:
-			engine := routingCtx.Engine
-			routingCtx.DeferPromptText(func() (string, string) {
-				prompt := util.BuildPromptTextForEngine(requestID, body, engine)
-				return prompt.Plain, prompt.Key
-			})
-			return
-		}
+	// A strategy that routes without reading the prompt does not need it built.
+	// Keep small requests eager to avoid the cost of a closure and synchronization.
+	if len(body) >= 64<<10 && pathWithoutQuery(routingCtx.ReqPath) == PathChatCompletions && !klog.V(4).Enabled() &&
+		routesWithoutPrompt(strategy) {
+		engine := routingCtx.Engine
+		routingCtx.DeferPromptText(func() (string, string) {
+			prompt := util.BuildPromptTextForEngine(requestID, body, engine)
+			return prompt.Plain, prompt.Key
+		})
+		return
 	}
 	prompt := util.BuildPromptTextForEngine(requestID, body, routingCtx.Engine)
 	routingCtx.Message, routingCtx.PrefixMatchText = prompt.Plain, prompt.Key
