@@ -509,7 +509,7 @@ func (c *Store) DoneRequestTrace(ctx *types.RoutingContext, requestID string, mo
 	// include_usage, overflowed responses, non-generation calls, mid-stream errors,
 	// and multi-candidate requests (n > 1 or best_of > 1, whose completion_tokens
 	// sum across all choices) would otherwise skew the output-length distribution.
-	if meta != nil && meta.OutputPredictor != nil && (ctx == nil || (!ctx.RespError && ctx.N <= 1 && ctx.BestOf <= 1)) && inputTokens > 0 && outputTokens > 0 {
+	if meta != nil && meta.OutputPredictor != nil && (ctx == nil || (!ctx.RespError && !ctx.MultiCandidate)) && inputTokens > 0 && outputTokens > 0 {
 		meta.OutputPredictor.AddTrace(int(inputTokens), int(outputTokens), 1)
 	}
 }

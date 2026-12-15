@@ -68,6 +68,12 @@ type requestBodyMeta struct {
 	bestOf int
 }
 
+// multiCandidate reports whether the request asks for more than one completion
+// (n or best_of above 1).
+func (m requestBodyMeta) multiCandidate() bool {
+	return m.n > 1 || m.bestOf > 1
+}
+
 // parseOptionalPositiveInt parses a JSON positive integer token (e.g. "2") with
 // zero allocations on all inputs (valid or malformed), returning 0 on absent, null,
 // non-integer (floats, strings, booleans), non-positive, or overflowing values so
