@@ -110,7 +110,14 @@ func TestPDBlacklistVLLM(t *testing.T) {
 
 	// Registered before the gateway env, so it runs after the env is restored: the tests that
 	// follow in the package send requests without a warmup of their own.
-	t.Cleanup(func() { waitForPDDisaggregationRouting(t, modelNameVLLM) })
+	//
+	// Every model's routing is forgotten before each wait: the restart gives the gateway new
+	// replicas, so what was verified before it says nothing about them.
+	t.Cleanup(func() {
+		forgetPDRoutingReadiness()
+		waitForPDDisaggregationRouting(t, modelNameVLLM)
+	})
+	forgetPDRoutingReadiness()
 	framework.SetGatewayEnvForTest(t, k8sClient, blacklistGatewayEnv)
 	clearFaults := func() {
 		for _, pod := range pods.all() {
