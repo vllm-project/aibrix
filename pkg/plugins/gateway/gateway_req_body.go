@@ -671,9 +671,10 @@ func setPromptTextAfterStrategy(routingCtx *types.RoutingContext, requestID stri
 	setPromptText(routingCtx, requestID, body, multipart, strategy)
 }
 
-// promptFreeStrategies are the built-in strategies that pick a pod from pod state alone and
-// never read the request's prompt. The prompt is built lazily for a request routed only by
-// these.
+// promptFreeStrategies are the built-in strategies that pick a pod from pod state or request
+// headers and never read the request's prompt. The prompt is built lazily for a request routed
+// only by these. session-affinity qualifies because it resolves the pod from the
+// x-session-id and x-aibrix-session-key headers.
 //
 // This is an allowlist on purpose. A strategy missing from it keeps the prompt eager, which is
 // always correct, so a new strategy cannot lose its prompt by omission. Do not match on a name
@@ -689,6 +690,7 @@ var promptFreeStrategies = map[string]struct{}{
 	string(routing.RouterLeastBusyTime):    {},
 	string(routing.RouterUtil):             {},
 	string(routing.RouterLoadBalance):      {},
+	string(routing.RouterSessionAffinity):  {},
 }
 
 // routesWithoutPrompt reports whether every strategy in a routing string is in
