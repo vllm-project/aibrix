@@ -62,8 +62,41 @@ const (
 	EnvPodBlacklistRequestFailureThreshold = "AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_THRESHOLD"
 	defaultRequestFailureThreshold         = 0
 
-	podBlacklistBaseDuration = 1 * time.Minute
-	podBlacklistMaxDuration  = 10 * time.Minute
+	// EnvPodBlacklistProbeInterval is how often the background probe sweep probes every
+	// routable pod, as a Go duration ("300s", "5m"). A pod is blacklisted after
+	// podProbeFailureIterations failing sweeps in a row and its block lifted after
+	// podProbeRecoveryIterations healthy ones, so this sets how fast both happen. It must be
+	// positive and at most maxPodProbeSweepInterval; any other value falls back to the default.
+	EnvPodBlacklistProbeInterval = "AIBRIX_POD_BLACKLIST_PROBE_INTERVAL"
+	defaultPodProbeSweepInterval = 300 * time.Second
+	// maxPodProbeSweepInterval keeps two sweeps well inside podBlacklistEntryTTL: an entry
+	// untouched for that long is pruned, and with it the count of failing sweeps in a row, so
+	// a longer interval could never blacklist a pod.
+	maxPodProbeSweepInterval = podBlacklistEntryTTL / 2
+
+	// EnvPodBlacklistProbeDeadDuration is how long the probe sweep blacklists a pod it found
+	// dead (see podProbeDeadBlacklistDuration), as a Go duration ("1h", "90s"). It must be
+	// positive; any other value falls back to the default. A value shorter than
+	// podProbeFailureIterations sweeps lets the block lapse before the next dead verdict
+	// renews it.
+	EnvPodBlacklistProbeDeadDuration     = "AIBRIX_POD_BLACKLIST_PROBE_DEAD_DURATION"
+	defaultPodProbeDeadBlacklistDuration = time.Hour
+
+	// EnvPodBlacklistRequestFailureStreakGap is the longest pause between two upstream failures
+	// that still count as in a row (see requestFailureStreakGap), as a Go duration ("1m", "10s").
+	// It must be positive; any other value falls back to the default. Only consulted when
+	// EnvPodBlacklistRequestFailureThreshold is above 0.
+	EnvPodBlacklistRequestFailureStreakGap = "AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_STREAK_GAP"
+	defaultRequestFailureStreakGap         = 1 * time.Minute
+
+	// EnvPodBlacklistBaseDuration is how long the first block of a pod lasts (see
+	// podBlacklistBaseDuration), as a Go duration ("1m", "5m"); each further block doubles it, up
+	// to the 10-minute cap. It must be positive and at most the cap; any other value falls back
+	// to the default.
+	EnvPodBlacklistBaseDuration     = "AIBRIX_POD_BLACKLIST_BASE_DURATION"
+	defaultPodBlacklistBaseDuration = 1 * time.Minute
+
+	podBlacklistMaxDuration = 10 * time.Minute
 	// An entry is pruned once it has been untouched this long, counted from the
 	// later of its last update and its openUntil (sweepStale), so a live backoff
 	// or one-hour block is never pruned however quiet the pod is.
@@ -79,9 +112,6 @@ const (
 	// isn't a confirmed failure, just a reappearance, so the pod shouldn't sit
 	// out of rotation for long.
 	flakyReAddOpenDuration = 3 * time.Second
-	// podProbeSweepInterval is how often the background sweep probes every
-	// routable pod (see startPodProbeSweep).
-	podProbeSweepInterval = 300 * time.Second
 	// podProbeFailureIterations is how many consecutive sweeps a pod must fail
 	// before the sweep blacklists it. A failed pod is simply probed again on
 	// the next sweeps, so one blip (a probe timing out on a busy pod) does not
@@ -93,24 +123,12 @@ const (
 	// pod that has been answering correctly. More than one, so a pod that flaps
 	// does not leave on a single lucky probe.
 	podProbeRecoveryIterations = 2
-	// podProbeDeadBlacklistDuration is how long the sweep blacklists a pod it
-	// found dead: GET /health failing, or GET /v1/models answering 2xx with a
-	// body that is not a JSON model list (see ProbeDead). It is deliberately
-	// far longer than the degraded-pod backoff, so a stale registration is not
-	// handed real traffic every few minutes. Every further
-	// podProbeFailureIterations dead sweeps renew the hour, so a pod that stays
-	// dead stays out.
-	podProbeDeadBlacklistDuration = time.Hour
 	// podRequestRecoverySuccesses is how many responses that are not failures, in a row, end a
 	// pod's probation after a request-failure block: until then one more failure blocks it again
 	// at once, with the next backoff, instead of needing the full threshold. Only responses
 	// count, never a healthy probe sweep: a pod that passes /health and fails inference is the
 	// case the request source exists for.
 	podRequestRecoverySuccesses = 10
-	// requestFailureStreakGap is the longest pause between two failures that still count as in
-	// a row. A failure that arrives later than this after the previous one starts a new count,
-	// so failures minutes apart on a pod with little traffic never add up to a block.
-	requestFailureStreakGap = 1 * time.Minute
 	// requestTripDecay is how long after a request block ends its trip count is kept. Past it the
 	// pod is off probation and the backoff starts over, whether or not enough responses have come
 	// to end the probation: at low traffic podRequestRecoverySuccesses can take a long time, and a
@@ -141,6 +159,55 @@ var maxExcludedPercent = min(utils.LoadEnvNonNegativeInt(EnvPodBlacklistMaxExclu
 // AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_THRESHOLD (default 0, which turns the source off).
 // PodBlacklist.SetRequestFailureThreshold overrides it for one blacklist.
 var requestFailureThreshold = utils.LoadEnvNonNegativeInt(EnvPodBlacklistRequestFailureThreshold, defaultRequestFailureThreshold)
+
+// podProbeSweepInterval is how often the background sweep probes every routable pod (see
+// StartProbeSweep), loaded once from AIBRIX_POD_BLACKLIST_PROBE_INTERVAL (default 300s).
+var podProbeSweepInterval = loadProbeSweepInterval()
+
+// podProbeDeadBlacklistDuration is how long the sweep blacklists a pod it found dead: GET
+// /health failing, or GET /v1/models answering 2xx with a body that is not a JSON model list
+// (see ProbeDead). Loaded once from AIBRIX_POD_BLACKLIST_PROBE_DEAD_DURATION (default one hour).
+// The default is deliberately far longer than the degraded-pod backoff, so a stale registration
+// is not handed real traffic every few minutes. Every further podProbeFailureIterations dead
+// sweeps renew the block, so a pod that stays dead stays out.
+var podProbeDeadBlacklistDuration = utils.LoadEnvDuration(EnvPodBlacklistProbeDeadDuration, defaultPodProbeDeadBlacklistDuration)
+
+// requestFailureStreakGap is the longest pause between two failures that still count as in a
+// row. A failure that arrives later than this after the previous one starts a new count, so
+// failures minutes apart on a pod with little traffic never add up to a block. Loaded once from
+// AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_STREAK_GAP (default one minute).
+var requestFailureStreakGap = utils.LoadEnvDuration(EnvPodBlacklistRequestFailureStreakGap, defaultRequestFailureStreakGap)
+
+// podBlacklistBaseDuration is how long the first block of a pod lasts, whether the request-failure
+// source or a degraded probe put it, and the unit of the backoff: each further block doubles it, up
+// to podBlacklistMaxDuration. Loaded once from AIBRIX_POD_BLACKLIST_BASE_DURATION (default one
+// minute). A request-failure block is not extended by the failures a pod answers with while it
+// lasts, so a test that needs one to outlast its checks sets this longer.
+var podBlacklistBaseDuration = loadBaseDuration()
+
+// loadBaseDuration reads AIBRIX_POD_BLACKLIST_BASE_DURATION, falling back to the default for a
+// value that is not a positive duration or is above podBlacklistMaxDuration.
+func loadBaseDuration() time.Duration {
+	d := utils.LoadEnvDuration(EnvPodBlacklistBaseDuration, defaultPodBlacklistBaseDuration)
+	if d > podBlacklistMaxDuration {
+		klog.Warningf("invalid %s: %v is above the maximum %v, falling back to default: %v",
+			EnvPodBlacklistBaseDuration, d, podBlacklistMaxDuration, defaultPodBlacklistBaseDuration)
+		return defaultPodBlacklistBaseDuration
+	}
+	return d
+}
+
+// loadProbeSweepInterval reads AIBRIX_POD_BLACKLIST_PROBE_INTERVAL, falling back to the
+// default for a value that is not a positive duration or is above maxPodProbeSweepInterval.
+func loadProbeSweepInterval() time.Duration {
+	interval := utils.LoadEnvDuration(EnvPodBlacklistProbeInterval, defaultPodProbeSweepInterval)
+	if interval > maxPodProbeSweepInterval {
+		klog.Warningf("invalid %s: %v is above the maximum %v, falling back to default: %v",
+			EnvPodBlacklistProbeInterval, interval, maxPodProbeSweepInterval, defaultPodProbeSweepInterval)
+		return defaultPodProbeSweepInterval
+	}
+	return interval
+}
 
 // MaxExcludedPercent is the cap ExclusionOverCap applies, for the log line that reports it.
 func MaxExcludedPercent() int { return maxExcludedPercent }
@@ -341,8 +408,9 @@ func (state *podFailureState) expireRequestLocked(now time.Time) {
 
 // PodBlacklist is a per-pod exclusion list keyed by namespace/name. Each entry
 // belongs to the pod UID it was observed on (see podFailureState.uid).
-// Zero value is ready to use. Pods created by a StormService and pods that
-// carry a ModelClaim binding are never tracked (see ignoredPod).
+// Zero value is ready to use. Pods with no HTTP server, pods that carry a
+// ModelClaim binding, and StormService pods other than prefill, decode and
+// encode pods are never tracked (see ignoredPod).
 type PodBlacklist struct {
 	pods sync.Map // "namespace/name" -> *podFailureState
 	// tracked is how many entries pods holds.
@@ -804,7 +872,8 @@ func (b *PodBlacklist) BlacklistReasons(pods []*v1.Pod) []string {
 
 // SetLoadExcluded toggles load-outlier exclusion. Separate from the open/closed
 // breaker: the next sweep is the recovery check. Clearing a never-excluded
-// pod does not create a map entry.
+// pod does not create a map entry. A pod the sweep does not score (loadScored),
+// a prefill, decode or encode pod among them, is never load-excluded.
 //
 // Returns whether this call actually changed the exclusion state. The caller
 // (sweepLoadOutliers) uses this to attach richer, cache-derived context to the
@@ -812,7 +881,7 @@ func (b *PodBlacklist) BlacklistReasons(pods []*v1.Pod) []string {
 // reference and stays a plain, dependency-free breaker so it's cheap to construct
 // in tests.
 func (b *PodBlacklist) SetLoadExcluded(pod *v1.Pod, excluded bool) (changed bool) {
-	if !Enabled || pod == nil || ignoredPod(pod) {
+	if !Enabled || pod == nil || !loadScored(pod) {
 		return false
 	}
 	key := PodKey(pod)
@@ -862,6 +931,8 @@ func (b *PodBlacklist) SetLoadExcluded(pod *v1.Pod, excluded bool) (changed bool
 // OnPodFlakyReAdd implements cache.PodLifecycleListener. It proactively opens the
 // pod's breaker for flakyReAddOpenDuration without confirming anything: a pod that
 // reappeared after being absent is kept out of routing briefly, then admitted again.
+// A prefill, decode or encode pod is not held: only the probe sweep and the
+// request-failure source judge those (see ignoredPod).
 // tripCount is deliberately left untouched: this isn't a confirmed failure, so it
 // neither escalates nor resets the backoff of an unrelated earlier block.
 //
@@ -873,7 +944,7 @@ func (b *PodBlacklist) SetLoadExcluded(pod *v1.Pod, excluded bool) (changed bool
 // with a new UID (recreated on the same IP, e.g. with host networking) starts
 // over (adoptLocked).
 func (b *PodBlacklist) OnPodFlakyReAdd(pod *v1.Pod) {
-	if !Enabled || pod == nil || ignoredPod(pod) {
+	if !Enabled || pod == nil || ignoredPod(pod) || isPDRolePod(pod) {
 		return
 	}
 	key := PodKey(pod)
@@ -975,7 +1046,10 @@ func IsPodFailureStatus(status int) bool {
 //     closed with EOF or cancelled, and a request that never got headers are not recorded: the
 //     gateway cannot tell them from an upstream failure, as Envoy half-closes and resets the
 //     stream together when a downstream client leaves.
-//   - A pod the blacklist ignores (see ignoredPod) is never recorded.
+//   - A pod the blacklist ignores (see ignoredPod) is never recorded. A PD request is
+//     recorded against its target, the decode pod (or the combined pod that served it): the
+//     prefill pod is never a target, so its failures reach the blacklist only through the
+//     probe sweep.
 //
 // The block is soft like every other: routing falls back to the pods it excluded when too few
 // are left (see ExclusionOverCap). Nothing is probed on the request path.

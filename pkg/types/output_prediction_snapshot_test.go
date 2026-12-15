@@ -146,3 +146,28 @@ func TestOutputPredictionStableAcrossFeatureReads(t *testing.T) {
 		t.Fatalf("output prediction resampled: length=%d first=%v calls=%d", length, first, predictor.calls)
 	}
 }
+
+func TestOutputPredictionAllocatedLazilyAndKeptAcrossReset(t *testing.T) {
+	ctx := &RoutingContext{}
+	if old := ctx.SetOutputPredictor(nil); old != nil || ctx.prediction != nil {
+		t.Fatal("detaching a predictor from a context that has none must not allocate")
+	}
+
+	ctx.SetOutputPredictor(&zeroOutputPredictor{})
+	kept := ctx.prediction
+	if kept == nil {
+		t.Fatal("attaching a predictor must allocate the prediction")
+	}
+	ctx.tokens = []int{1}
+	if _, err := ctx.TokenLength(); err != nil || !kept.sampled {
+		t.Fatalf("expected a sampled prediction: err=%v sampled=%v", err, kept.sampled)
+	}
+
+	ctx.reset(context.Background(), "slo", "model", "hello", "next", "")
+	if ctx.prediction != kept {
+		t.Fatal("reset should keep the allocation for the next request")
+	}
+	if kept.predictor != nil || kept.sampled || kept.tokens != 0 {
+		t.Fatalf("reset must clear the predictor and sample: %+v", *kept)
+	}
+}

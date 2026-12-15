@@ -3902,7 +3902,7 @@ func TestEncodeMedia_SkipsWhenRoutingFailed(t *testing.T) {
 		Status:     v1.PodStatus{PodIP: "10.0.0.9"},
 	}
 
-	assert.NotPanics(t, func() { s.encodeMedia(routeCtx, []*v1.Pod{encoder}) })
+	assert.NotPanics(t, func() { s.encodeMedia(routeCtx, []*v1.Pod{encoder}, true) })
 	assert.Nil(t, routeCtx.TargetPod())
 }
 

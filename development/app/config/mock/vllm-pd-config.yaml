@@ -99,6 +99,12 @@ spec:
                       valueFrom:
                         fieldRef:
                           fieldPath: metadata.name
+                    # Listed in GET /v1/models, which the gateway's pod blacklist
+                    # probe checks against this label (pd_blacklist_test.go).
+                    - name: SERVED_MODEL_NAME
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: metadata.labels['model.aibrix.ai/name']
                     - name: POD_NAMESPACE
                       valueFrom:
                         fieldRef:
@@ -161,6 +167,12 @@ spec:
                       valueFrom:
                         fieldRef:
                           fieldPath: metadata.name
+                    # Listed in GET /v1/models, which the gateway's pod blacklist
+                    # probe checks against this label (pd_blacklist_test.go).
+                    - name: SERVED_MODEL_NAME
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: metadata.labels['model.aibrix.ai/name']
                     - name: POD_NAMESPACE
                       valueFrom:
                         fieldRef:

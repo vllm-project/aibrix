@@ -217,3 +217,9 @@ func (a *syncIndexerAdapter) RemovePrefix(ctx context.Context, modelName string,
 func (a *syncIndexerAdapter) RemoveSource(ctx context.Context, modelName string, loraID int64, source string) error {
 	return a.indexer.RemoveSource(modelName, loraID, source)
 }
+
+// SetSyncIndexerForTest sets the sync indexer for testing purposes only
+// This allows integration tests to inject a real indexer
+func SetSyncIndexerForTest(s *Store, indexer *syncindexer.SyncPrefixHashTable) {
+	s.syncPrefixIndexer = indexer
+}

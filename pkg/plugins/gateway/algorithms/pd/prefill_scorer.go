@@ -240,7 +240,7 @@ func promptTokenCount(routingCtx *types.RoutingContext, keyTokens int, needToken
 	if !needTokenCount || keyTokens == 0 || key == "" {
 		return 0
 	}
-	plain := len(routingCtx.Message)
+	plain := len(routingCtx.PromptText())
 	if plain >= len(key) {
 		return keyTokens
 	}

@@ -779,10 +779,11 @@ type modelReplicaState struct {
 
 const pdRoleIdentifier = "role-name"
 
-// pdRole returns the PD role of pod, "prefill" or "decode", or "" for neither. The
-// role-name label is what the PD router groups pods by, so it decides. Pods whose
-// label is missing or holds another value fall back to the pod name, which is how
-// the role was detected before; that keeps every pod matched today matched.
+// pdRole returns the PD/E+PD role of pod: "prefill", "decode", "encode", or ""
+// for an aggregated pod. The role-name label is authoritative; pods without a
+// recognized label fall back to prefill/decode pod-name matching to preserve
+// existing behavior. "encode" is matched strictly via role-name so model names
+// such as "text-encoder" are never misclassified.
 func pdRole(pod *v1.Pod) string {
 	if pod == nil {
 		return ""
@@ -792,6 +793,8 @@ func pdRole(pod *v1.Pod) string {
 		return "prefill"
 	case "decode":
 		return "decode"
+	case "encode":
+		return "encode"
 	}
 	switch {
 	case strings.Contains(pod.Name, "prefill"):
