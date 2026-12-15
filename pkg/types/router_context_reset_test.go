@@ -157,8 +157,11 @@ func probeValue(t *testing.T, path string, field reflect.Value) func() bool {
 		field.SetBool(true)
 		return field.Bool
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		field.SetInt(12345)
-		return func() bool { return field.Int() == 12345 }
+		// SetInt truncates to the field's width, so the value must fit an int8:
+		// a larger one reads back changed, the comparison below never matches,
+		// and a field reset forgot to clear would pass unnoticed.
+		field.SetInt(100)
+		return func() bool { return field.Int() == 100 }
 	case reflect.Slice:
 		field.Set(reflect.MakeSlice(typ, 1, 1))
 		return func() bool { return field.Len() > 0 }
