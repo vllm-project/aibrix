@@ -33,6 +33,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/yaml"
 
@@ -339,10 +340,19 @@ func scaleDeployment(
 	namespace, name string, replicas int32,
 ) {
 	t.Helper()
-	deployment, err := client.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
-	require.NoError(t, err)
-	deployment.Spec.Replicas = ptr.To(replicas)
-	_, err = client.AppsV1().Deployments(namespace).Update(ctx, deployment, metav1.UpdateOptions{})
+	// The Deployment controller keeps writing status right after a scale change,
+	// so a bare Get+Update can lose the race with a 409 conflict. Retry from a
+	// fresh Get; otherwise a failed scale-up in a t.Cleanup leaves the fixture at
+	// zero replicas and breaks every later subtest.
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		deployment, err := client.AppsV1().Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		deployment.Spec.Replicas = ptr.To(replicas)
+		_, err = client.AppsV1().Deployments(namespace).Update(ctx, deployment, metav1.UpdateOptions{})
+		return err
+	})
 	require.NoError(t, err)
 }
 
