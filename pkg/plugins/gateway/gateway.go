@@ -186,6 +186,7 @@ type processState struct {
 	arrivedModel       string
 	arrivedLoraAdapter string
 	completionStatus   telemetry.CompletionStatus
+	tokenPresence      tokenPresence
 	perfRecorded       bool
 	// recvCh carries the result of the srv.Recv() this stream already has in
 	// flight. It is kept across processOnce calls because a call can return
@@ -386,6 +387,13 @@ func (s *Server) finishRequestCount(st *processState) {
 	})
 }
 
+func (s *Server) perfPresence(st *processState) *tokenPresence {
+	if s.perfCollector == nil {
+		return nil
+	}
+	return &st.tokenPresence
+}
+
 func (s *Server) finishRequestTrace(st *processState, usage TokenUsage) {
 	st.requestDone.Do(func() {
 		isErr := st.isRespError || st.completionStatus == telemetry.CompletionError || (st.routerCtx != nil && st.routerCtx.RespError)
@@ -395,9 +403,9 @@ func (s *Server) finishRequestTrace(st *processState, usage TokenUsage) {
 			st.latchCompletionStatus(telemetry.CompletionSuccess)
 		}
 		var hasInput, hasOutput bool
-		if !isErr && st.routerCtx != nil && !st.routerCtx.ResponseOverflowed {
-			hasInput = st.routerCtx.HasInputTokens
-			hasOutput = st.routerCtx.HasOutputTokens
+		if !isErr {
+			hasInput = st.tokenPresence.hasInput
+			hasOutput = st.tokenPresence.hasOutput
 		}
 		s.recordPerfCompletionOnce(st, usage, hasInput, hasOutput)
 		s.cache.DoneRequestTrace(
@@ -999,7 +1007,7 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 			resp = s.handleErrorResponseBody(st, req.GetResponseBody())
 		} else {
 			var usage TokenUsage
-			resp, st.completed, usage = s.handleResponseBody(st.ctx, st.routerCtx, st.requestID, req, st.user, st.rpm, st.model, st.stream, st.completed, &st.emptyRespBodyResp)
+			resp, st.completed, usage = s.handleResponseBody(st.ctx, st.routerCtx, st.requestID, req, st.user, st.rpm, st.model, st.stream, st.completed, &st.emptyRespBodyResp, s.perfPresence(st))
 			if st.completed {
 				latchResponseBodyErrorStatus(st, resp)
 				s.finishRequestTrace(st, usage)

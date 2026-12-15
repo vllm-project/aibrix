@@ -18,6 +18,7 @@ package types
 import (
 	"context"
 	"fmt"
+	"math"
 	"runtime"
 	"sync"
 	"testing"
@@ -434,20 +435,50 @@ func TestRoutingContext_ConcurrentCancelAndSetTargetPodTargetPodSync(t *testing.
 	}
 }
 
-func TestRoutingContext_TelemetryFieldsResetOnDelete(t *testing.T) {
-	rctx := NewRoutingContext(context.Background(), "queue", "m1", "hi", "req-reset", "")
-	rctx.ResponseOverflowed = true
-	rctx.HasInputTokens = true
-	rctx.HasOutputTokens = true
-	rctx.GatewayQueueWait = 25 * time.Millisecond
-	rctx.HasGatewayQueueWait = true
-	rctx.Delete()
+func TestRoutingContext_GatewayQueueWaitAndReset(t *testing.T) {
+	var nilCtx *RoutingContext
+	nilCtx.SetGatewayQueueWait(time.Second)
+	d, ok := nilCtx.GatewayQueueWait()
+	assert.Equal(t, time.Duration(0), d)
+	assert.False(t, ok)
 
-	reused := NewRoutingContext(context.Background(), "queue", "m2", "hi", "req-reused", "")
-	assert.False(t, reused.ResponseOverflowed)
-	assert.False(t, reused.HasInputTokens)
-	assert.False(t, reused.HasOutputTokens)
-	assert.Equal(t, time.Duration(0), reused.GatewayQueueWait)
-	assert.False(t, reused.HasGatewayQueueWait)
-	reused.Delete()
+	// Zero-valued struct literal must report unset.
+	literal := &RoutingContext{}
+	d, ok = literal.GatewayQueueWait()
+	assert.Equal(t, time.Duration(0), d)
+	assert.False(t, ok)
+
+	rctx := NewRoutingContext(context.Background(), "queue", "m1", "hi", "req-reset", "")
+	d, ok = rctx.GatewayQueueWait()
+	assert.Equal(t, time.Duration(0), d)
+	assert.False(t, ok)
+
+	// Explicit 0ns and negative durations both record as observed 0ns.
+	rctx.SetGatewayQueueWait(0)
+	d, ok = rctx.GatewayQueueWait()
+	assert.Equal(t, time.Duration(0), d)
+	assert.True(t, ok)
+
+	rctx.SetGatewayQueueWait(-5 * time.Millisecond)
+	d, ok = rctx.GatewayQueueWait()
+	assert.Equal(t, time.Duration(0), d)
+	assert.True(t, ok)
+
+	// MaxInt64 clamps safely without int64 wraparound.
+	rctx.SetGatewayQueueWait(time.Duration(math.MaxInt64))
+	d, ok = rctx.GatewayQueueWait()
+	assert.Equal(t, time.Duration(math.MaxInt64-1), d)
+	assert.True(t, ok)
+
+	rctx.SetGatewayQueueWait(25 * time.Millisecond)
+	d, ok = rctx.GatewayQueueWait()
+	assert.Equal(t, 25*time.Millisecond, d)
+	assert.True(t, ok)
+
+	// Pool reuse via reset must clear the recorded queue wait.
+	rctx.reset(context.Background(), "queue", "m2", "hi", "req-reused", "")
+	d, ok = rctx.GatewayQueueWait()
+	assert.Equal(t, time.Duration(0), d)
+	assert.False(t, ok)
+	rctx.Delete()
 }

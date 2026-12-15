@@ -91,7 +91,7 @@ func (c *PerformanceCollector) RecordCompletion(in CompletionInput) {
 		return
 	}
 	obs := c.buildObservation(in, c.now())
-	c.observeMetrics(obs, in.RouterCtx)
+	c.observeMetrics(obs)
 }
 
 func (c *PerformanceCollector) buildObservation(in CompletionInput, completionTime time.Time) perfObservation {
@@ -117,8 +117,8 @@ func (c *PerformanceCollector) buildObservation(in CompletionInput, completionTi
 	c.populateRoutingFields(&obs, ctx, in.Model, completionTime)
 
 	// Record each token count only when that specific field was present on an
-	// error-free, non-overflowed successful completion (missing != 0 invariant).
-	if status == CompletionSuccess && !ctx.RespError && !ctx.ResponseOverflowed {
+	// error-free successful completion (missing != 0 invariant).
+	if status == CompletionSuccess && !ctx.RespError {
 		if in.HasInputTokens && in.InputTokens >= 0 {
 			obs.InputTokens = newOptionalInt64(in.InputTokens)
 		}
@@ -138,8 +138,8 @@ func (c *PerformanceCollector) populateRoutingFields(obs *perfObservation, ctx *
 			obs.GatewayE2EMs = newOptionalFloat64(e2e)
 		}
 	}
-	if ctx.HasGatewayQueueWait {
-		if qMs := ctx.GatewayQueueWait.Seconds() * 1000.0; qMs >= 0 {
+	if qWait, ok := ctx.GatewayQueueWait(); ok {
+		if qMs := qWait.Seconds() * 1000.0; qMs >= 0 {
 			obs.GatewayQueueWaitMs = newOptionalFloat64(qMs)
 		}
 	}
@@ -150,7 +150,8 @@ func (c *PerformanceCollector) populateRoutingFields(obs *perfObservation, ctx *
 	}
 	// For PD requests, pd/router calls ctx.SetTargetPod(decodePod) after prefill,
 	// so serving_config, gpu_type, and engine reflect the decode pod on routed
-	// completions and fall back to unattributed/unknown on prefill failures.
+	// completions; prefill failures before SetTargetPod fall back to
+	// unattributed/unknown (retaining ctx.Engine when already set).
 	if targetPod != nil {
 		if resolver, ok := c.cache.(cache.PodTelemetryResolver); ok {
 			obs.Engine = resolver.ResolvedPodEngine(targetPod, model)
@@ -173,35 +174,30 @@ func (c *PerformanceCollector) populateRoutingFields(obs *perfObservation, ctx *
 	}
 }
 
-func (c *PerformanceCollector) observeMetrics(obs perfObservation, ctx *types.RoutingContext) {
+func (c *PerformanceCollector) observeMetrics(obs perfObservation) {
 	m := c.metrics
 	model, lora, sc, gpu, eng, mode := obs.Model, obs.LoraAdapter, obs.ServingConfig, obs.GPUType, obs.Engine, obs.DeploymentMode
 
 	m.requestsCompleted.WithLabelValues(model, lora, sc, gpu, eng, mode, string(obs.CompletionStatus)).Inc()
 
 	if obs.CompletionStatus == CompletionSuccess && obs.GatewayE2EMs.Valid {
-		m.gatewayE2EMs.WithLabelValues(model, lora, sc, gpu, eng, mode).Observe(obs.GatewayE2EMs.Value)
+		m.gatewayE2EMs.WithLabelValues(model, sc, gpu, eng, mode).Observe(obs.GatewayE2EMs.Value)
 	}
 	if obs.GatewayQueueWaitMs.Valid {
-		m.gatewayQueueMs.WithLabelValues(model, lora, sc, gpu, eng, mode).Observe(obs.GatewayQueueWaitMs.Value)
+		m.gatewayQueueMs.WithLabelValues(model, sc, gpu, eng, mode).Observe(obs.GatewayQueueWaitMs.Value)
 	}
 
 	if obs.InputTokens.Valid {
 		m.tokensTotal.WithLabelValues(model, lora, sc, gpu, eng, mode, "input").Add(float64(obs.InputTokens.Value))
-		m.inputTokens.WithLabelValues(model, lora, sc, gpu, eng, mode).Observe(float64(obs.InputTokens.Value))
 	}
 	if obs.OutputTokens.Valid {
 		m.tokensTotal.WithLabelValues(model, lora, sc, gpu, eng, mode, "output").Add(float64(obs.OutputTokens.Value))
-		m.outputTokens.WithLabelValues(model, lora, sc, gpu, eng, mode).Observe(float64(obs.OutputTokens.Value))
 	}
 
 	if obs.CompletionStatus == CompletionSuccess && isGenerativeLanguagePath(obs.Endpoint) {
-		switch {
-		case ctx != nil && ctx.ResponseOverflowed:
-			m.fieldObservation.WithLabelValues(model, "usage", "response_overflow", "missing").Inc()
-		case !obs.InputTokens.Valid || !obs.OutputTokens.Valid:
+		if !obs.InputTokens.Valid || !obs.OutputTokens.Valid {
 			m.fieldObservation.WithLabelValues(model, "usage", "engine_usage", "missing").Inc()
-		default:
+		} else {
 			m.fieldObservation.WithLabelValues(model, "usage", "engine_usage", "observed").Inc()
 		}
 	}

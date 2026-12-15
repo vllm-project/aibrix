@@ -24,7 +24,12 @@ import (
 )
 
 var (
-	// l6Labels is the bounded 6-label tuple shared by post-routing Phase 0 metrics.
+	// l5Labels is the bounded 5-label tuple shared by Phase 0 latency histograms,
+	// matching aibrix_gateway_ready_replicas and keeping histogram cardinality
+	// independent of LoRA adapter count.
+	l5Labels = []string{"model", "serving_config", "gpu_type", "engine", "deployment_mode"}
+
+	// l6Labels extends l5Labels with lora_adapter for low-cost counter metrics.
 	// High-cardinality identifiers (request_id, pod, namespace, configFingerprint)
 	// are deliberately excluded. On request metrics deployment_mode is "aggregated"
 	// or "disaggregated" (a PD request spans prefill+decode roles), whereas
@@ -35,28 +40,23 @@ var (
 	//
 	// For routed disaggregated PD completions, serving_config, gpu_type, and engine
 	// reflect the decode pod (ctx.TargetPod()); prefill failures before SetTargetPod
-	// record serving_config="unattributed", gpu_type="unknown", and
-	// deployment_mode="disaggregated" (prefill pod hardware is not tracked
-	// separately on the low-cardinality request series).
+	// record serving_config="unattributed", gpu_type="unknown",
+	// deployment_mode="disaggregated", and engine from ctx.Engine when set (else
+	// "unknown").
 	l6Labels = []string{"model", "lora_adapter", "serving_config", "gpu_type", "engine", "deployment_mode"}
 
 	l6StatusLabels    = append(append([]string{}, l6Labels...), "status")
 	l6TokenTypeLabels = append(append([]string{}, l6Labels...), "token_type")
 
-	// queueWaitBucketsMs covers sub-millisecond to 60s admission queue waits.
+	// queueWaitBucketsMs covers 5ms to 60s admission queue waits with 8 log-spaced
+	// bounds (11 series per L5 tuple).
 	queueWaitBucketsMs = []float64{
-		0.5, 1, 2, 5, 10, 25, 50, 100, 250, 500,
-		1000, 2500, 5000, 15000, 30000, 60000,
+		5, 20, 75, 250, 1000, 4000, 15000, 60000,
 	}
-	// e2eBucketsMs covers fast short-turn responses up to 320s long generations.
+	// e2eBucketsMs covers 100ms to 150s LLM request durations with 8 log-spaced
+	// bounds (11 series per L5 tuple).
 	e2eBucketsMs = []float64{
-		10, 25, 50, 100, 250, 500, 1000, 2500, 5000,
-		10000, 20000, 40000, 80000, 160000, 320000,
-	}
-	// tokenBuckets covers short chat turns up to 128K+ contexts.
-	tokenBuckets = []float64{
-		16, 64, 128, 256, 512, 1024, 2048, 4096,
-		8192, 16384, 32768, 65536, 131072,
+		100, 500, 1500, 4000, 10000, 25000, 60000, 150000,
 	}
 )
 
@@ -70,8 +70,6 @@ type perfMetrics struct {
 
 	gatewayE2EMs   *prometheus.HistogramVec
 	gatewayQueueMs *prometheus.HistogramVec
-	inputTokens    *prometheus.HistogramVec
-	outputTokens   *prometheus.HistogramVec
 
 	fieldObservation *prometheus.CounterVec
 }
@@ -85,33 +83,23 @@ func newPerfMetrics(reg prometheus.Registerer) *perfMetrics {
 		}, []string{"model", "lora_adapter"}),
 		requestsCompleted: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "aibrix_perf_requests_completed_total",
-			Help: "Total completed requests by model, serving configuration, hardware, engine, deployment mode, and completion status.",
+			Help: "Total completed requests by model, LoRA adapter, serving configuration, hardware, engine, deployment mode, and completion status.",
 		}, l6StatusLabels),
 		tokensTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "aibrix_perf_tokens_total",
-			Help: "Total observed tokens by type (input, output) for successful, non-overflowed completions.",
+			Help: "Total observed tokens by type (input, output) for successful completions.",
 		}, l6TokenTypeLabels),
 
 		gatewayE2EMs: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "aibrix_perf_gateway_e2e_ms",
 			Help:    "End-to-end gateway request duration from arrival to completion for successful requests in milliseconds.",
 			Buckets: e2eBucketsMs,
-		}, l6Labels),
+		}, l5Labels),
 		gatewayQueueMs: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "aibrix_perf_gateway_queue_wait_ms",
 			Help:    "Gateway admission queue waiting time in milliseconds across all queued requests (including failed or cancelled waits).",
 			Buckets: queueWaitBucketsMs,
-		}, l6Labels),
-		inputTokens: prometheus.NewHistogramVec(prometheus.HistogramOpts{
-			Name:    "aibrix_perf_input_tokens",
-			Help:    "Observed input token count distribution for successful, non-overflowed completions.",
-			Buckets: tokenBuckets,
-		}, l6Labels),
-		outputTokens: prometheus.NewHistogramVec(prometheus.HistogramOpts{
-			Name:    "aibrix_perf_output_tokens",
-			Help:    "Observed output token count distribution for successful, non-overflowed completions.",
-			Buckets: tokenBuckets,
-		}, l6Labels),
+		}, l5Labels),
 
 		fieldObservation: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "aibrix_perf_field_observation_total",
@@ -125,8 +113,6 @@ func newPerfMetrics(reg prometheus.Registerer) *perfMetrics {
 
 	m.gatewayE2EMs = registerHistogramVec(m, m.gatewayE2EMs)
 	m.gatewayQueueMs = registerHistogramVec(m, m.gatewayQueueMs)
-	m.inputTokens = registerHistogramVec(m, m.inputTokens)
-	m.outputTokens = registerHistogramVec(m, m.outputTokens)
 
 	m.fieldObservation = registerCounterVec(m, m.fieldObservation)
 

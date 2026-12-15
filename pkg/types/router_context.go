@@ -185,21 +185,11 @@ type RoutingContext struct {
 	// flipping processState.isRespError.
 	RespError bool
 
-	// ResponseOverflowed is true when a response exceeded its gateway buffer cap
-	// (oversized non-streamed pass-through or oversized SSE line drop) so token
-	// usage could not be extracted even though the HTTP response completed 2xx.
-	ResponseOverflowed bool
-
-	// HasInputTokens and HasOutputTokens record whether the response usage
-	// payload explicitly included prompt/input or completion/output token counts
-	// (distinguishing an omitted field on e.g. /v1/embeddings from a genuine 0).
-	HasInputTokens  bool
-	HasOutputTokens bool
-
-	// GatewayQueueWait records requester-side time spent waiting in queueRouter.Route
-	// when a queue router is active for the model.
-	GatewayQueueWait    time.Duration
-	HasGatewayQueueWait bool
+	// gatewayQueueWaitEncoded stores requester-side time spent waiting in
+	// queueRouter.Route when a queue router is active for the model, using the
+	// same 0-is-unset encoding as routedDelayNanos: 0 = unset,
+	// v > 0 = time.Duration(v - 1).
+	gatewayQueueWaitEncoded int64
 
 	// PrefixMatchText is the prefix-match key prefix-matching policies hash: the
 	// prompt fields of a JSON body as canonical text (util.PromptText.Key). The gateway
@@ -620,6 +610,29 @@ func (r *RoutingContext) GetRoutingDelay() time.Duration {
 	return 0
 }
 
+// SetGatewayQueueWait records the time this request waited in queueRouter.Route.
+// Negative durations are clamped to 0.
+func (r *RoutingContext) SetGatewayQueueWait(d time.Duration) {
+	if r == nil {
+		return
+	}
+	if d < 0 {
+		d = 0
+	} else if d == math.MaxInt64 {
+		d = math.MaxInt64 - 1
+	}
+	r.gatewayQueueWaitEncoded = int64(d) + 1
+}
+
+// GatewayQueueWait returns the recorded queue wait duration and whether a queue
+// wait was recorded for this request.
+func (r *RoutingContext) GatewayQueueWait() (time.Duration, bool) {
+	if r == nil || r.gatewayQueueWaitEncoded <= 0 {
+		return 0, false
+	}
+	return time.Duration(r.gatewayQueueWaitEncoded - 1), true
+}
+
 func (r *RoutingContext) targetAddress(pod *v1.Pod) string {
 	return PodTargetAddress(pod, r.Model, r.RequestID)
 }
@@ -715,11 +728,7 @@ func (r *RoutingContext) reset(ctx context.Context, algorithms RoutingAlgorithm,
 	r.N = 0
 	r.BestOf = 0
 	r.RespError = false
-	r.ResponseOverflowed = false
-	r.HasInputTokens = false
-	r.HasOutputTokens = false
-	r.GatewayQueueWait = 0
-	r.HasGatewayQueueWait = false
+	r.gatewayQueueWaitEncoded = 0
 
 	r.Span = nil
 	r.RespHeaders = map[string]string{}

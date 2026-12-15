@@ -18,6 +18,7 @@ package telemetry
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"sync"
 	"testing"
@@ -125,8 +126,7 @@ func TestPerformanceCollector_PodTelemetryResolverLabelsAndMetrics(t *testing.T)
 	rctx.ReqPath = "/v1/chat/completions?stream=false"
 	rctx.RequestTime = t0
 	rctx.RequestEndTime = t0.Add(15 * time.Millisecond)
-	rctx.GatewayQueueWait = 10 * time.Millisecond
-	rctx.HasGatewayQueueWait = true
+	rctx.SetGatewayQueueWait(10 * time.Millisecond)
 	rctx.SetTargetPod(pod)
 
 	pc.RecordArrival("qwen-72b", "lora-finance")
@@ -159,10 +159,10 @@ func TestPerformanceCollector_PodTelemetryResolverLabelsAndMetrics(t *testing.T)
 	require.InDelta(t, 250.0, histogramSampleSum(t, reg, "aibrix_perf_gateway_e2e_ms"), 1e-6)
 	require.Equal(t, uint64(1), histogramSampleCount(t, reg, "aibrix_perf_gateway_queue_wait_ms"))
 	require.InDelta(t, 10.0, histogramSampleSum(t, reg, "aibrix_perf_gateway_queue_wait_ms"), 1e-6)
-	require.Equal(t, uint64(1), histogramSampleCount(t, reg, "aibrix_perf_input_tokens"))
-	require.InDelta(t, 120.0, histogramSampleSum(t, reg, "aibrix_perf_input_tokens"), 1e-6)
-	require.Equal(t, uint64(1), histogramSampleCount(t, reg, "aibrix_perf_output_tokens"))
-	require.InDelta(t, 45.0, histogramSampleSum(t, reg, "aibrix_perf_output_tokens"), 1e-6)
+	require.False(t, hasMetricFamily(t, reg, "aibrix_perf_input_tokens"))
+	require.False(t, hasMetricFamily(t, reg, "aibrix_perf_output_tokens"))
+	require.False(t, metricHasLabel(t, reg, "aibrix_perf_gateway_e2e_ms", "lora_adapter"))
+	require.False(t, metricHasLabel(t, reg, "aibrix_perf_gateway_queue_wait_ms", "lora_adapter"))
 }
 
 func TestPerformanceCollector_ZeroTokensObservedAndDuplicateRegistration(t *testing.T) {
@@ -196,14 +196,19 @@ func TestPerformanceCollector_ZeroTokensObservedAndDuplicateRegistration(t *test
 		HasOutputTokens: true,
 	})
 
-	// Explicit 0/0 tokens must be recorded as observed with histogram samples = 1 and sum = 0.
+	// Explicit 0/0 tokens must be recorded as observed with both input and output
+	// token counter series genuinely materialized at 0.
+	require.Equal(t, 2, metricSeriesElements(t, reg, "aibrix_perf_tokens_total"))
 	require.Equal(t, 1.0, testutil.ToFloat64(pc1.metrics.fieldObservation.WithLabelValues(
 		"llama-8b", "usage", "engine_usage", "observed",
 	)))
-	require.Equal(t, uint64(1), histogramSampleCount(t, reg, "aibrix_perf_input_tokens"))
-	require.InDelta(t, 0.0, histogramSampleSum(t, reg, "aibrix_perf_input_tokens"), 1e-6)
-	require.Equal(t, uint64(1), histogramSampleCount(t, reg, "aibrix_perf_output_tokens"))
-	require.InDelta(t, 0.0, histogramSampleSum(t, reg, "aibrix_perf_output_tokens"), 1e-6)
+	require.Equal(t, 0.0, testutil.ToFloat64(pc1.metrics.tokensTotal.WithLabelValues(
+		"llama-8b", "", "unattributed", "unknown", "unknown", "aggregated", "input",
+	)))
+	require.Equal(t, 0.0, testutil.ToFloat64(pc1.metrics.tokensTotal.WithLabelValues(
+		"llama-8b", "", "unattributed", "unknown", "unknown", "aggregated", "output",
+	)))
+	require.Equal(t, uint64(1), histogramSampleCount(t, reg, "aibrix_perf_gateway_e2e_ms"))
 
 	pc2.Close()
 	require.Equal(t, 1.0, testutil.ToFloat64(pc1.metrics.requestsArrived.WithLabelValues("llama-8b", "")))
@@ -214,7 +219,7 @@ func TestPerformanceCollector_ZeroTokensObservedAndDuplicateRegistration(t *test
 	require.Empty(t, mfs)
 }
 
-func TestPerformanceCollector_MissingUsageOverflowEmbeddingsAndPDFailure(t *testing.T) {
+func TestPerformanceCollector_MissingUsageEmbeddingsAndPDFailure(t *testing.T) {
 	reg := prometheus.NewPedanticRegistry()
 	pc := NewPerformanceCollector(Config{Enabled: true, Registerer: reg}, nil)
 	defer pc.Close()
@@ -237,19 +242,19 @@ func TestPerformanceCollector_MissingUsageOverflowEmbeddingsAndPDFailure(t *test
 		Status:    CompletionSuccess,
 	})
 
-	// 2. ResponseOverflowed sets usage observation source=response_overflow and drops tokens.
-	rctxOverflow := types.NewRoutingContext(context.Background(), "", "llama-8b", "hi", "req-overflow", "")
-	defer rctxOverflow.Delete()
-	rctxOverflow.ReqPath = "/v1/responses"
-	rctxOverflow.RequestTime = t0
-	rctxOverflow.ResponseOverflowed = true
-	rctxOverflow.SetTargetPod(nil)
+	// 2. RespError on a context suppresses token emission even if caller passed tokens.
+	rctxRespErr := types.NewRoutingContext(context.Background(), "", "llama-8b", "hi", "req-resp-err", "")
+	defer rctxRespErr.Delete()
+	rctxRespErr.ReqPath = "/v1/responses"
+	rctxRespErr.RequestTime = t0
+	rctxRespErr.RespError = true
+	rctxRespErr.SetTargetPod(nil)
 
 	pc.RecordArrival("llama-8b", "")
 	pc.RecordCompletion(CompletionInput{
-		RouterCtx:       rctxOverflow,
+		RouterCtx:       rctxRespErr,
 		Model:           "llama-8b",
-		Status:          CompletionSuccess,
+		Status:          CompletionError,
 		InputTokens:     10,
 		OutputTokens:    20,
 		HasInputTokens:  true,
@@ -308,10 +313,10 @@ func TestPerformanceCollector_MissingUsageOverflowEmbeddingsAndPDFailure(t *test
 	})
 
 	require.Equal(t, 7.0, testutil.ToFloat64(pc.metrics.requestsArrived.WithLabelValues("llama-8b", "")))
-	require.Equal(t, 3.0, testutil.ToFloat64(pc.metrics.requestsCompleted.WithLabelValues(
+	require.Equal(t, 2.0, testutil.ToFloat64(pc.metrics.requestsCompleted.WithLabelValues(
 		"llama-8b", "", "unattributed", "unknown", "unknown", "aggregated", "success",
 	)))
-	require.Equal(t, 1.0, testutil.ToFloat64(pc.metrics.requestsCompleted.WithLabelValues(
+	require.Equal(t, 2.0, testutil.ToFloat64(pc.metrics.requestsCompleted.WithLabelValues(
 		"llama-8b", "", "unattributed", "unknown", "unknown", "aggregated", "error",
 	)))
 	require.Equal(t, 1.0, testutil.ToFloat64(pc.metrics.requestsCompleted.WithLabelValues(
@@ -323,18 +328,67 @@ func TestPerformanceCollector_MissingUsageOverflowEmbeddingsAndPDFailure(t *test
 	require.Equal(t, 1.0, testutil.ToFloat64(pc.metrics.requestsCompleted.WithLabelValues(
 		"llama-8b", "", "unattributed", "unknown", "vllm", "disaggregated", "error",
 	)))
+	// Only the input token series (from /v1/embeddings) should exist; output must never be materialized.
+	require.Equal(t, 1, metricSeriesElements(t, reg, "aibrix_perf_tokens_total"))
 	require.Equal(t, 16.0, testutil.ToFloat64(pc.metrics.tokensTotal.WithLabelValues(
 		"llama-8b", "", "unattributed", "unknown", "unknown", "aggregated", "input",
 	)))
 	require.Equal(t, 1.0, testutil.ToFloat64(pc.metrics.fieldObservation.WithLabelValues(
 		"llama-8b", "usage", "engine_usage", "missing",
 	)))
-	require.Equal(t, 1.0, testutil.ToFloat64(pc.metrics.fieldObservation.WithLabelValues(
-		"llama-8b", "usage", "response_overflow", "missing",
-	)))
-	require.Equal(t, uint64(3), histogramSampleCount(t, reg, "aibrix_perf_gateway_e2e_ms"))
-	require.Equal(t, uint64(1), histogramSampleCount(t, reg, "aibrix_perf_input_tokens"))
-	require.Equal(t, uint64(0), histogramSampleCount(t, reg, "aibrix_perf_output_tokens"))
+	require.Equal(t, uint64(2), histogramSampleCount(t, reg, "aibrix_perf_gateway_e2e_ms"))
+}
+
+func TestPerformanceCollector_HistogramCardinalityDecoupledFromLoRA(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	resolverCache := &stubTelemetryResolverCache{
+		Store:         cache.NewForTest(),
+		engine:        "vllm",
+		servingConfig: "tp2-fp8",
+		gpuType:       "nvidia-h100-80gb-hbm3",
+	}
+	pc := NewPerformanceCollector(Config{Enabled: true, Registerer: reg}, resolverCache)
+	require.NotNil(t, pc)
+	defer pc.Close()
+
+	t0 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	pc.now = func() time.Time { return t0.Add(300 * time.Millisecond) }
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "vllm-0", Namespace: "default"}}
+
+	const numLoras = 20
+	for i := 0; i < numLoras; i++ {
+		lora := fmt.Sprintf("lora-%02d", i)
+		rctx := types.NewRoutingContext(context.Background(), "least-request", lora, "hi", fmt.Sprintf("req-%d", i), "")
+		rctx.BaseModel = "llama-8b"
+		rctx.ReqPath = "/v1/chat/completions"
+		rctx.RequestTime = t0
+		rctx.SetGatewayQueueWait(15 * time.Millisecond)
+		rctx.SetTargetPod(pod)
+		pc.RecordArrival("llama-8b", lora)
+		pc.RecordCompletion(CompletionInput{
+			RouterCtx:       rctx,
+			Model:           "llama-8b",
+			LoraAdapter:     lora,
+			Status:          CompletionSuccess,
+			InputTokens:     100,
+			OutputTokens:    50,
+			HasInputTokens:  true,
+			HasOutputTokens: true,
+		})
+		rctx.Delete()
+	}
+
+	// Histograms stay at 1 L5 label-set (8 finite buckets -> 11 series each) regardless of LoRA count.
+	require.Equal(t, 1, metricSeriesElements(t, reg, "aibrix_perf_gateway_e2e_ms"))
+	require.Equal(t, 1, metricSeriesElements(t, reg, "aibrix_perf_gateway_queue_wait_ms"))
+	require.Equal(t, uint64(numLoras), histogramSampleCount(t, reg, "aibrix_perf_gateway_e2e_ms"))
+	require.Equal(t, uint64(numLoras), histogramSampleCount(t, reg, "aibrix_perf_gateway_queue_wait_ms"))
+	require.Equal(t, len(e2eBucketsMs), histogramBucketCount(t, reg, "aibrix_perf_gateway_e2e_ms"))
+	require.Equal(t, len(queueWaitBucketsMs), histogramBucketCount(t, reg, "aibrix_perf_gateway_queue_wait_ms"))
+	// Counters still preserve per-LoRA attribution.
+	require.Equal(t, numLoras, metricSeriesElements(t, reg, "aibrix_perf_requests_arrived_total"))
+	require.Equal(t, numLoras, metricSeriesElements(t, reg, "aibrix_perf_requests_completed_total"))
+	require.Equal(t, 2*numLoras, metricSeriesElements(t, reg, "aibrix_perf_tokens_total"))
 }
 
 func TestPerformanceCollector_ConcurrentRaceAndIdempotentClose(t *testing.T) {
@@ -421,6 +475,61 @@ func histogramSampleSum(t *testing.T, reg *prometheus.Registry, metricName strin
 				total += m.GetHistogram().GetSampleSum()
 			}
 			return total
+		}
+	}
+	return 0
+}
+
+func hasMetricFamily(t *testing.T, reg *prometheus.Registry, metricName string) bool {
+	t.Helper()
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	for _, mf := range mfs {
+		if mf.GetName() == metricName {
+			return true
+		}
+	}
+	return false
+}
+
+func metricHasLabel(t *testing.T, reg *prometheus.Registry, metricName, labelName string) bool {
+	t.Helper()
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	for _, mf := range mfs {
+		if mf.GetName() != metricName {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == labelName {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func metricSeriesElements(t *testing.T, reg *prometheus.Registry, metricName string) int {
+	t.Helper()
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	for _, mf := range mfs {
+		if mf.GetName() == metricName {
+			return len(mf.GetMetric())
+		}
+	}
+	return 0
+}
+
+func histogramBucketCount(t *testing.T, reg *prometheus.Registry, metricName string) int {
+	t.Helper()
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	for _, mf := range mfs {
+		if mf.GetName() == metricName && len(mf.GetMetric()) > 0 {
+			return len(mf.GetMetric()[0].GetHistogram().GetBucket())
 		}
 	}
 	return 0

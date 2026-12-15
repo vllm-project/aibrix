@@ -4317,7 +4317,7 @@ func TestServerProcess_PerformanceCollectorConservationAndExitPaths(t *testing.T
 	srv2.On("Send", mock.Anything).Return(nil).Once()
 	require.NoError(t, s.Process(srv2))
 
-	// 3. Response buffer overflow -> success + response_overflow missing observation.
+	// 3. Response buffer overflow -> success + missing usage observation.
 	oldCap := maxResponseBodySize
 	maxResponseBodySize = 32
 	defer func() { maxResponseBodySize = oldCap }()
@@ -4433,16 +4433,13 @@ func TestServerProcess_PerformanceCollectorConservationAndExitPaths(t *testing.T
 		"model": "m-ok", "token_type": "output",
 	}), 1e-6)
 
-	// Data quality observations on m-ok: 2 observed (srv1 + srv5), 1 missing (srv2), 1 response_overflow (srv3);
+	// Data quality observations on m-ok: 2 observed (srv1 + srv5), 2 missing (srv2 + srv3 overflow);
 	// srv9 (/v1/embeddings) does not increment LLM usage observations.
 	require.InDelta(t, 2.0, gatherPerfCounterSum(t, reg, "aibrix_perf_field_observation_total", map[string]string{
 		"model": "m-ok", "field": "usage", "source": "engine_usage", "status": "observed",
 	}), 1e-6)
-	require.InDelta(t, 1.0, gatherPerfCounterSum(t, reg, "aibrix_perf_field_observation_total", map[string]string{
+	require.InDelta(t, 2.0, gatherPerfCounterSum(t, reg, "aibrix_perf_field_observation_total", map[string]string{
 		"model": "m-ok", "field": "usage", "source": "engine_usage", "status": "missing",
-	}), 1e-6)
-	require.InDelta(t, 1.0, gatherPerfCounterSum(t, reg, "aibrix_perf_field_observation_total", map[string]string{
-		"model": "m-ok", "field": "usage", "source": "response_overflow", "status": "missing",
 	}), 1e-6)
 }
 
@@ -4597,7 +4594,7 @@ func TestServerProcess_PerformanceCollectorEdgeCases(t *testing.T) {
 	srvZeroStream.On("Send", mock.Anything).Return(nil).Once()
 	require.NoError(t, s.Process(srvZeroStream))
 
-	// 3. Anthropic /v1/messages streaming: message_start + message_delta with "input_tokens": null
+	// 3. Anthropic /v1/messages streaming: message_start + message_delta omitting input_tokens
 	// preserves PromptTokens=25 and OutputTokens=12.
 	srvAnthropic := &mockProcessServer{ctx: context.Background()}
 	srvAnthropic.On("Recv").Return(makeReqHeaders(PathMessages, "random"), nil).Once()
@@ -4608,7 +4605,7 @@ func TestServerProcess_PerformanceCollectorEdgeCases(t *testing.T) {
 	srvAnthropic.On("Send", mock.Anything).Return(nil).Once()
 	srvAnthropic.On("Recv").Return(makeRespBody("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":25,\"output_tokens\":1}}}\n\n", false), nil).Once()
 	srvAnthropic.On("Send", mock.Anything).Return(nil).Once()
-	srvAnthropic.On("Recv").Return(makeRespBody("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":null,\"output_tokens\":12}}\n\n", true), nil).Once()
+	srvAnthropic.On("Recv").Return(makeRespBody("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":12}}\n\n", true), nil).Once()
 	srvAnthropic.On("Send", mock.Anything).Return(nil).Once()
 	require.NoError(t, s.Process(srvAnthropic))
 
@@ -4624,7 +4621,7 @@ func TestServerProcess_PerformanceCollectorEdgeCases(t *testing.T) {
 	srvResponses.On("Send", mock.Anything).Return(nil).Once()
 	require.NoError(t, s.Process(srvResponses))
 
-	// 5. SSE line buffer overflow (> maxStreamBufferSize) -> response_overflow missing.
+	// 5. SSE line buffer overflow (> maxStreamBufferSize) -> missing usage observation.
 	srvSSEOverflow := &mockProcessServer{ctx: context.Background()}
 	srvSSEOverflow.On("Recv").Return(makeReqHeaders(PathChatCompletions, "random"), nil).Once()
 	srvSSEOverflow.On("Send", mock.Anything).Return(nil).Once()
@@ -4679,49 +4676,61 @@ func TestServerProcess_PerformanceCollectorEdgeCases(t *testing.T) {
 	require.InDelta(t, 19.0, gatherPerfCounterSum(t, reg, "aibrix_perf_tokens_total", map[string]string{
 		"model": "m-ok", "token_type": "output",
 	}), 1e-6)
-	require.Equal(t, uint64(4), gatherPerfHistogramCount(t, reg, "aibrix_perf_input_tokens", "m-ok"))
-	require.Equal(t, uint64(4), gatherPerfHistogramCount(t, reg, "aibrix_perf_output_tokens", "m-ok"))
+	require.Equal(t, uint64(6), gatherPerfHistogramCount(t, reg, "aibrix_perf_gateway_e2e_ms", "m-ok"))
 
-	// Data quality: 4 observed (2x zero + Anthropic + Responses), 1 missing (204), 1 response_overflow (SSE).
+	// Data quality: 4 observed (2x zero + Anthropic + Responses), 2 missing (204 + SSE overflow).
 	require.InDelta(t, 4.0, gatherPerfCounterSum(t, reg, "aibrix_perf_field_observation_total", map[string]string{
 		"model": "m-ok", "field": "usage", "source": "engine_usage", "status": "observed",
 	}), 1e-6)
-	require.InDelta(t, 1.0, gatherPerfCounterSum(t, reg, "aibrix_perf_field_observation_total", map[string]string{
+	require.InDelta(t, 2.0, gatherPerfCounterSum(t, reg, "aibrix_perf_field_observation_total", map[string]string{
 		"model": "m-ok", "field": "usage", "source": "engine_usage", "status": "missing",
-	}), 1e-6)
-	require.InDelta(t, 1.0, gatherPerfCounterSum(t, reg, "aibrix_perf_field_observation_total", map[string]string{
-		"model": "m-ok", "field": "usage", "source": "response_overflow", "status": "missing",
 	}), 1e-6)
 }
 
 func TestPerformanceCollector_ReviewGuards(t *testing.T) {
 	// 1. parseSSEUsage preserves string-coerced counts for TPM accounting while keeping
-	// telemetry hasInput/hasOutput restricted to JSON numbers and skipping JSON null.
+	// telemetry presence restricted to JSON numbers and carrying Anthropic delta presence.
 	prev := TokenUsage{PromptTokens: 11, CompletionTokens: 4, TotalTokens: 15}
-	usage, ok, final, _, hasIn, hasOut := parseSSEUsage(
+	prevPresence := tokenPresence{hasInput: true, hasOutput: true}
+
+	usage, ok, final, presence := parseSSEUsage(
 		[]byte(`{"choices":[],"usage":{"prompt_tokens":"12","completion_tokens":"3","total_tokens":"15"}}`),
 		prev,
+		prevPresence,
 	)
 	require.True(t, ok)
 	require.True(t, final)
 	require.Equal(t, int64(12), usage.PromptTokens)
 	require.Equal(t, int64(3), usage.CompletionTokens)
 	require.Equal(t, int64(15), usage.TotalTokens)
-	require.False(t, hasIn)
-	require.False(t, hasOut)
+	require.False(t, presence.hasInput)
+	require.False(t, presence.hasOutput)
 
-	usageNull, ok, final, isDelta, hasIn, hasOut := parseSSEUsage(
-		[]byte(`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":null,"output_tokens":7}}`),
+	// Anthropic message_delta omitting input_tokens inherits previous input count & presence.
+	usageDelta, ok, final, deltaPresence := parseSSEUsage(
+		[]byte(`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}`),
 		prev,
+		prevPresence,
 	)
 	require.True(t, ok)
 	require.True(t, final)
-	require.True(t, isDelta)
-	require.Equal(t, int64(11), usageNull.PromptTokens)
-	require.Equal(t, int64(7), usageNull.CompletionTokens)
-	require.Equal(t, int64(18), usageNull.TotalTokens)
-	require.False(t, hasIn)
-	require.True(t, hasOut)
+	require.Equal(t, int64(11), usageDelta.PromptTokens)
+	require.Equal(t, int64(7), usageDelta.CompletionTokens)
+	require.Equal(t, int64(18), usageDelta.TotalTokens)
+	require.True(t, deltaPresence.hasInput)
+	require.True(t, deltaPresence.hasOutput)
+
+	// Explicit JSON null on message_delta clears presence.hasInput so telemetry never
+	// fabricates an observed 0 when the underlying Exists() check overwrites PromptTokens.
+	_, ok, final, nullPresence := parseSSEUsage(
+		[]byte(`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":null,"output_tokens":7}}`),
+		prev,
+		prevPresence,
+	)
+	require.True(t, ok)
+	require.True(t, final)
+	require.False(t, nullPresence.hasInput)
+	require.True(t, nullPresence.hasOutput)
 
 	// 2. markError() only latches telemetry completionStatus without mutating routerCtx.RespError.
 	rctx := types.NewRoutingContext(context.Background(), "random", "m-ok", "hi", "req-markerr", "")
