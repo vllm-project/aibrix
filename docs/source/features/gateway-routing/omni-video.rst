@@ -7,7 +7,7 @@ Video
 This guide covers video generation through AIBrix's gateway. It walks through deploying a vLLM-Omni video generation model — `Wan-AI/Wan2.1-VACE-1.3B-diffusers <https://huggingface.co/Wan-AI/Wan2.1-VACE-1.3B-diffusers>`_ — and driving it through the gateway, both synchronously and as an async job you poll and download. The Videos API is the video endpoint family vLLM-Omni documents; see the :ref:`supported endpoints <multimodal-supported-endpoints>`. Before you start, finish the :ref:`prerequisites <omni-prerequisites>` and :ref:`gateway access <omni-access-gateway>` steps on the Multi-Modal Serving page, which set up the cluster and the ``$BASE`` used below.
 
 .. note::
-    The sample manifest referenced in this guide lives at `samples/vllm_omni/wan2.1-vace-1.3b.yaml <https://github.com/vllm-project/aibrix/blob/main/samples/vllm_omni/wan2.1-vace-1.3b.yaml>`_ in the AIBrix repository.
+    The sample manifest referenced in this guide lives at `samples/vllm-omni/wan2.1-vace-1.3b.yaml <https://github.com/vllm-project/aibrix/blob/main/samples/vllm-omni/wan2.1-vace-1.3b.yaml>`_ in the AIBrix repository.
 
 ----
 
@@ -65,14 +65,14 @@ Step 1 — Deploy the Video Generation Model
 
 One GPU is enough for the 1.3B-parameter Wan model used here.
 
-.. literalinclude:: ../../../../samples/vllm_omni/wan2.1-vace-1.3b.yaml
+.. literalinclude:: ../../../../samples/vllm-omni/wan2.1-vace-1.3b.yaml
    :language: yaml
 
 Apply it and wait for the pod to become ready. The model is loaded from the host path ``/data00/models/Wan2.1-VACE-1.3B-diffusers`` (mounted at ``/models``), so the weights must already be present on the node:
 
 .. code-block:: bash
 
-    kubectl apply -f samples/vllm_omni/wan2.1-vace-1.3b.yaml
+    kubectl apply -f samples/vllm-omni/wan2.1-vace-1.3b.yaml
     kubectl rollout status deployment/wan21-vace-13b
 
 .. tip::
@@ -307,7 +307,7 @@ Confirm the weights exist on the node at ``/data00/models/Wan2.1-VACE-1.3B-diffu
 Sample Files
 ------------
 
-- `samples/vllm_omni/wan2.1-vace-1.3b.yaml <https://github.com/vllm-project/aibrix/blob/main/samples/vllm_omni/wan2.1-vace-1.3b.yaml>`_ — Deployment and Service for the video generation example used in this guide
+- `samples/vllm-omni/wan2.1-vace-1.3b.yaml <https://github.com/vllm-project/aibrix/blob/main/samples/vllm-omni/wan2.1-vace-1.3b.yaml>`_ — Deployment and Service for the video generation example used in this guide
 
 .. seealso::
 

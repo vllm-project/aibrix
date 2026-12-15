@@ -1518,3 +1518,97 @@ def test_deleting_a_voice_that_was_not_uploaded_is_not_found(monkeypatch, name):
     assert response.status_code == 404
     assert response.get_json() == {"success": False, "error": f"Voice '{name}' not found"}
     assert "vivian" in client.get("/v1/audio/voices").get_json()["voices"]
+
+
+def test_persistent_fault_fails_health_and_requests_until_cleared(monkeypatch):
+    module = load_mock_module(monkeypatch, contract="vllm-aibrix-shfs", role="decode")
+    client = module.app.test_client()
+    payload = {
+        "model": "m",
+        "messages": [{"role": "user", "content": "hello"}],
+        "max_tokens": 1,
+    }
+
+    response = client.post("/debug/fault", json={"health_status": 503, "request_status": 503})
+    assert response.status_code == 200
+    assert response.get_json() == {"health_status": 503, "request_status": 503}
+
+    assert client.get("/health").status_code == 503
+    assert client.get("/ready").status_code == 200, "readiness is not affected"
+    for i in range(2):
+        response = post_json(client, "/v1/chat/completions", payload, request_id=f"faulted-{i}")
+        assert response.status_code == 503
+        assert response.get_json()["error"]["message"] == "mock persistent failure injected"
+        record = query_records(client, f"faulted-{i}")[0]
+        assert record["role"] == "decode"
+        assert record["outcome"] == "failed"
+        assert record["status_code"] == 503
+
+    response = client.delete("/debug/fault")
+    assert response.get_json() == {"health_status": None, "request_status": None}
+    assert client.get("/health").status_code == 200
+    response = post_json(client, "/v1/chat/completions", payload, request_id="recovered")
+    assert response.status_code != 503
+
+
+def test_persistent_fault_fields_are_set_and_cleared_independently(monkeypatch):
+    module = load_mock_module(monkeypatch)
+    client = module.app.test_client()
+
+    client.post("/debug/fault", json={"health_status": 503})
+    assert client.get("/debug/fault").get_json() == {"health_status": 503, "request_status": None}
+    assert client.get("/health").status_code == 503
+    response = post_json(
+        client,
+        "/v1/chat/completions",
+        {"model": "m", "messages": [{"role": "user", "content": "hello"}], "max_tokens": 1},
+        request_id="health-only",
+    )
+    assert response.status_code == 200, "a /health fault alone does not fail requests"
+
+    client.post("/debug/fault", json={"health_status": None, "request_status": 502})
+    assert client.get("/debug/fault").get_json() == {"health_status": None, "request_status": 502}
+    assert client.get("/health").status_code == 200
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        None,
+        {},
+        {"health_status": 200},
+        {"health_status": 600},
+        {"request_status": "503"},
+        {"request_status": True},
+        {"other": 503},
+    ],
+)
+def test_persistent_fault_rejects_invalid_input(monkeypatch, body):
+    module = load_mock_module(monkeypatch)
+    client = module.app.test_client()
+
+    response = client.post("/debug/fault", json=body) if body is not None else client.post("/debug/fault")
+
+    assert response.status_code == 400
+    assert client.get("/debug/fault").get_json() == {"health_status": None, "request_status": None}
+
+
+def test_served_model_name_is_listed_in_models(monkeypatch):
+    monkeypatch.setenv("SERVED_MODEL_NAME", "llama2-7b-vllm")
+    module = load_mock_module(monkeypatch)
+    client = module.app.test_client()
+
+    ids = [model["id"] for model in client.get("/v1/models").get_json()["data"]]
+
+    assert ids[0] == "llama2-7b-vllm"
+    assert "meta-llama/Llama-2-7b-hf" in ids, "the default models stay listed"
+
+
+def test_models_are_unchanged_without_a_served_model_name(monkeypatch):
+    monkeypatch.delenv("SERVED_MODEL_NAME", raising=False)
+    module = load_mock_module(monkeypatch)
+    client = module.app.test_client()
+
+    ids = [model["id"] for model in client.get("/v1/models").get_json()["data"]]
+
+    assert ids == ["meta-llama/Llama-2-7b-hf", "startup-default-lora"]

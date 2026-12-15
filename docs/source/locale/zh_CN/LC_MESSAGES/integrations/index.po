@@ -1,0 +1,193 @@
+# Simplified Chinese translations for AIBrix.
+# Copyright (C) 2024, AIBrix Team
+# This file is distributed under the same license as the AIBrix package.
+msgid ""
+msgstr ""
+"Project-Id-Version: AIBrix\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-13 08:45+0800\n"
+"PO-Revision-Date: 2026-12-13 08:46+0800\n"
+"Last-Translator: AIBrix Team\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.19.0\n"
+
+#: ../../source/integrations/index.rst:2
+msgid "Integration Examples"
+msgstr "集成示例"
+
+#: ../../source/integrations/index.rst:4
+msgid ""
+"Find deployment guides and Kubernetes manifests for using AIBrix with "
+"external projects."
+msgstr "查找将 AIBrix 与外部项目配合使用的部署指南和 Kubernetes 清单。"
+
+#: ../../source/integrations/index.rst:7
+msgid "Gateway and routing"
+msgstr "网关与路由"
+
+#: ../../source/integrations/index.rst:9
+msgid ""
+"**Envoy AI Gateway** uses the Kubernetes Gateway API Inference Extension"
+" to route requests to model backends. See the `multi-model routing "
+"sample <https://github.com/vllm-project/aibrix/tree/main/samples/ai-"
+"gateway-integration>`__ and the `prefill/decode disaggregation sample "
+"<https://github.com/vllm-project/aibrix/tree/main/samples/ai-gateway-"
+"integration/disaggregation>`__."
+msgstr ""
+"**Envoy AI Gateway** 通过 Kubernetes Gateway API Inference Extension "
+"将请求路由到模型后端。参见 `多模型路由示例 <https://github.com/vllm-"
+"project/aibrix/tree/main/samples/ai-gateway-integration>`__ 和 "
+"`Prefill/Decode 分离示例 <https://github.com/vllm-"
+"project/aibrix/tree/main/samples/ai-gateway-"
+"integration/disaggregation>`__ 。"
+
+#: ../../source/integrations/index.rst:12
+msgid ""
+"**vLLM Semantic Router** selects a model based on the prompt before "
+"AIBrix selects a replica. See the :doc:`configuration guide </features"
+"/gateway-routing/semantic-router>` and the `semantic routing sample "
+"<https://github.com/vllm-project/aibrix/tree/main/samples/semantic-"
+"router>`__."
+msgstr ""
+"**vLLM Semantic Router** 根据提示词选择模型，再由 AIBrix 选择副本。参见 :doc:`配置指南 "
+"</features/gateway-routing/semantic-router>` 和 `语义路由示例 "
+"<https://github.com/vllm-project/aibrix/tree/main/samples/semantic-"
+"router>`__ 。"
+
+#: ../../source/integrations/index.rst:15
+msgid ""
+"**Jev-compatible decision service** selects a replica from candidates "
+"supplied by the AIBrix gateway through its experimental external routing"
+" strategy. See the :doc:`external replica routing guide </features"
+"/gateway-routing/external-replica-routing>` and the `Jev adapter sample "
+"<https://github.com/vllm-project/aibrix/tree/main/samples/external-"
+"replica-router/jev-decision-service>`__."
+msgstr ""
+"**兼容 Jev 的决策服务** 通过 AIBrix 网关的实验性外部路由策略，从网关提供的候选列表中选择副本。参见 "
+":doc:`外部副本路由指南 </features/gateway-routing/external-replica-routing>` 和 "
+"`Jev 适配器示例 <https://github.com/vllm-project/aibrix/tree/main/samples"
+"/external-replica-router/jev-decision-service>`__ 。"
+
+#: ../../source/integrations/index.rst:20
+msgid "Inference engines"
+msgstr "推理引擎"
+
+#: ../../source/integrations/index.rst:22
+msgid ""
+"**vLLM-GR** serves OneRec generative recommendations through the AIBrix "
+"gateway at ``/v1/completions``. The `OneRec deployment and self-test "
+"<https://github.com/vllm-project/aibrix/tree/main/samples/vllm-gr>`__ "
+"shows how to deploy a single-GPU server, send a request, and verify the "
+"returned semantic IDs."
+msgstr ""
+"**vLLM-GR** 通过 AIBrix 网关的 ``/v1/completions`` 接口提供 OneRec 生成式推荐服务。"
+"`OneRec 部署与自测示例 <https://github.com/vllm-project/aibrix/tree/main/samples/vllm-gr>`__ "
+"介绍如何部署单 GPU 服务、发送请求并校验返回的语义 ID。"
+
+#: ../../source/integrations/index.rst:25
+msgid ""
+"**vLLM-Omni** serves multimodal models through the AIBrix gateway. See "
+"the :doc:`multimodal serving guide </features/gateway-routing/omni>` and"
+" the `Qwen2.5-Omni StormService sample <https://github.com/vllm-"
+"project/aibrix/tree/main/samples/vllm_omni/stormservice>`__."
+msgstr ""
+"**vLLM-Omni** 通过 AIBrix 网关提供多模态推理服务。参见 :doc:`多模态服务指南 </features/gateway-"
+"routing/omni>` 和 `Qwen2.5-Omni StormService 示例 <https://github.com/vllm-"
+"project/aibrix/tree/main/samples/vllm_omni/stormservice>`__ 。"
+
+#: ../../source/integrations/index.rst:28
+msgid ""
+"**SGLang-Omni** serves transcription, speech synthesis, multimodal chat,"
+" and music generation models. See the `serving samples "
+"<https://github.com/vllm-project/aibrix/tree/main/samples/sglang-"
+"omni>`__ and the `speech autoscaling sample <https://github.com/vllm-"
+"project/aibrix/tree/main/samples/autoscaling/sglang-omni>`__."
+msgstr ""
+"**SGLang-Omni** 支持语音转写、语音合成、多模态对话和音乐生成。参见 `推理服务示例 <https://github.com"
+"/vllm-project/aibrix/tree/main/samples/sglang-omni>`__ 和 `语音服务自动扩缩容示例 "
+"<https://github.com/vllm-project/aibrix/tree/main/samples/autoscaling"
+"/sglang-omni>`__ 。"
+
+#: ../../source/integrations/index.rst:31
+msgid ""
+"**SGLang Diffusion** serves image and video generation models. See the "
+":doc:`multimodal serving guide </features/gateway-routing/omni>` and the"
+" `diffusion manifests <https://github.com/vllm-"
+"project/aibrix/tree/main/samples/sglang-diffusion>`__."
+msgstr ""
+"**SGLang Diffusion** 提供图像和视频生成服务。参见 :doc:`多模态服务指南 </features/gateway-"
+"routing/omni>` 和 `扩散模型部署清单 <https://github.com/vllm-"
+"project/aibrix/tree/main/samples/sglang-diffusion>`__ 。"
+
+#: ../../source/integrations/index.rst:34
+msgid ""
+"**TensorRT-LLM** serves text models with separate prefill and decode "
+"workers managed by StormService. See the :doc:`multi-engine guide "
+"</features/model-serving/multi-engine>` and the `TensorRT-LLM quickstart"
+" <https://github.com/vllm-"
+"project/aibrix/tree/main/samples/quickstart/tensorrt>`__."
+msgstr ""
+"**TensorRT-LLM** 通过 StormService 分别管理 Prefill 和 Decode 实例，提供文本模型推理服务。参见 "
+":doc:`多引擎指南 </features/model-serving/multi-engine>` 和 `TensorRT-LLM 快速入门"
+" <https://github.com/vllm-"
+"project/aibrix/tree/main/samples/quickstart/tensorrt>`__ 。"
+
+#: ../../source/integrations/index.rst:37
+msgid ""
+"**vLLM Ascend** serves models on Ascend NPUs. See the `vLLM Ascend "
+"deployment sample <https://github.com/vllm-"
+"project/aibrix/tree/main/samples/vllm-ascend>`__."
+msgstr ""
+"**vLLM Ascend** 在昇腾 NPU 上提供模型推理服务。参见 `vLLM Ascend 部署示例 "
+"<https://github.com/vllm-project/aibrix/tree/main/samples/vllm-"
+"ascend>`__ 。"
+
+#: ../../source/integrations/index.rst:39
+msgid ""
+"**xDiT** serves image and video generation models using a patched xDiT "
+"build. See the `xDiT deployment sample <https://github.com/vllm-"
+"project/aibrix/tree/main/samples/multimodality/xDiT>`__."
+msgstr ""
+"**xDiT** 使用打过补丁的 xDiT 构建版本提供图像和视频生成服务。参见 `xDiT 部署示例 <https://github.com"
+"/vllm-project/aibrix/tree/main/samples/multimodality/xDiT>`__ 。"
+
+#: ../../source/integrations/index.rst:43
+msgid "Model warmup"
+msgstr "模型预热"
+
+#: ../../source/integrations/index.rst:45
+msgid ""
+"**ModelWarmup with Dragonfly** downloads model weights to selected nodes "
+"through an existing Dragonfly deployment. It can also preload container "
+"images through a Dragonfly-backed containerd registry mirror. See the "
+":doc:`ModelWarmup guide </features/model-serving/model-warmup>` and the "
+"`Dragonfly P2P example <https://github.com/vllm-project/aibrix/blob/main/"
+"samples/modelwarmup/README.md#optional-p2p-distribution-with-dragonfly>`__."
+msgstr ""
+"**ModelWarmup 与 Dragonfly 集成** 可以通过已部署的 Dragonfly 将模型权重下载到选定节点，"
+"也可以通过由 Dragonfly 支持的 containerd 镜像仓库代理预拉取容器镜像。"
+"参见 :doc:`ModelWarmup 指南 </features/model-serving/model-warmup>` "
+"和 `Dragonfly P2P 示例 <https://github.com/vllm-project/aibrix/blob/main/"
+"samples/modelwarmup/README.md#optional-p2p-distribution-with-dragonfly>`__ 。"
+
+#: ../../source/integrations/index.rst:51
+msgid "Observability"
+msgstr "可观测性"
+
+#: ../../source/integrations/index.rst:53
+msgid ""
+"**model-serving-signals** exports queue depth and time to first token "
+"from vLLM and SGLang for Prometheus. See the :doc:`observability guide "
+"</production/observability>` and the `exporter sample "
+"<https://github.com/vllm-project/aibrix/tree/main/samples/observability"
+"/model-serving-signals>`__."
+msgstr ""
+"**model-serving-signals** 将 vLLM 和 SGLang 的队列深度和首 Token 延迟指标导出给 "
+"Prometheus。参见 :doc:`可观测性指南 </production/observability>` 和 `指标导出器示例 "
+"<https://github.com/vllm-project/aibrix/tree/main/samples/observability"
+"/model-serving-signals>`__ 。"

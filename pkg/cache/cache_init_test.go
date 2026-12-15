@@ -17,6 +17,8 @@ limitations under the License.
 package cache
 
 import (
+	"context"
+	"flag"
 	"fmt"
 	"os"
 	"strings"
@@ -28,8 +30,10 @@ import (
 	modelv1alpha1 "github.com/vllm-project/aibrix/api/model/v1alpha1"
 	"github.com/vllm-project/aibrix/pkg/cache/discovery"
 	"github.com/vllm-project/aibrix/pkg/constants"
+	"github.com/vllm-project/aibrix/pkg/utils"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/klog/v2"
 )
 
 func TestInitKVEventSync_FailureCleanup(t *testing.T) {
@@ -428,4 +432,31 @@ func TestServiceIdentity(t *testing.T) {
 			assert.Equal(t, sc.expected, serviceIdentity(sc.opts))
 		})
 	}
+}
+
+// debugInfo walks metaPods only when klog V(5) is on. A nil entry, or a Pod without its
+// embedded v1.Pod, must be skipped rather than dereferenced.
+func TestDebugInfoSkipsNilPods(t *testing.T) {
+	fs := flag.NewFlagSet("klog", flag.ContinueOnError)
+	klog.InitFlags(fs)
+	prev := fs.Lookup("v").Value.String()
+	require.NoError(t, fs.Set("v", "5"))
+	t.Cleanup(func() { _ = fs.Set("v", prev) })
+	require.True(t, klog.V(5).Enabled(), "debugInfo returns early without V(5), which would hide the nil entries")
+
+	store := NewForTest()
+	store.metaPods.Store("ns/nil-pod", nil)
+	store.metaPods.Store("ns/no-v1-pod", &Pod{})
+	store.metaPods.Store("ns/ok", &Pod{Pod: &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "ok"}}, Models: utils.NewRegistry[string]()})
+
+	assert.NotPanics(t, store.debugInfo)
+}
+
+// Without Redis (gateway-plugin standalone mode) there are no profiles to scan; the refresh must
+// return instead of dereferencing the nil client.
+func TestUpdateDeploymentProfilesWithoutRedisClient(t *testing.T) {
+	store := NewForTest()
+	require.Nil(t, store.redisClient)
+
+	assert.NotPanics(t, func() { store.updateDeploymentProfiles(context.Background()) })
 }
