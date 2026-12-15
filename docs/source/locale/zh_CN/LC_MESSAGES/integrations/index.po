@@ -137,6 +137,17 @@ msgstr ""
 
 #: ../../source/integrations/index.rst:36
 msgid ""
+"**vLLM on Hygon HCU** serves models on Hygon HCUs managed by HAMi. See "
+"the `Hygon HCU (HAMi) sample <https://github.com/vllm-"
+"project/aibrix/tree/main/samples/vllm-hygon>`__, which also compares "
+"prefix-cache routing with direct Service access."
+msgstr ""
+"**vLLM on Hygon HCU** 在由 HAMi 管理的海光 HCU 上提供模型推理服务。参见 `海光 HCU（HAMi）"
+"示例 <https://github.com/vllm-project/aibrix/tree/main/samples/vllm-"
+"hygon>`__ ，其中还对比了前缀缓存路由与直接访问 Service 的差异。"
+
+#: ../../source/integrations/index.rst:39
+msgid ""
 "**xDiT** serves image and video generation models using a patched xDiT "
 "build. See the `xDiT deployment sample <https://github.com/vllm-"
 "project/aibrix/tree/main/samples/multimodality/xDiT>`__."
@@ -144,11 +155,11 @@ msgstr ""
 "**xDiT** 使用打过补丁的 xDiT 构建版本提供图像和视频生成服务。参见 `xDiT 部署示例 <https://github.com"
 "/vllm-project/aibrix/tree/main/samples/multimodality/xDiT>`__ 。"
 
-#: ../../source/integrations/index.rst:40
+#: ../../source/integrations/index.rst:43
 msgid "Model warmup"
 msgstr "模型预热"
 
-#: ../../source/integrations/index.rst:42
+#: ../../source/integrations/index.rst:45
 msgid ""
 "**ModelWarmup with Dragonfly** downloads model weights to selected nodes "
 "through an existing Dragonfly deployment. It can also preload container "
@@ -163,11 +174,11 @@ msgstr ""
 "和 `Dragonfly P2P 示例 <https://github.com/vllm-project/aibrix/blob/main/"
 "samples/modelwarmup/README.md#optional-p2p-distribution-with-dragonfly>`__ 。"
 
-#: ../../source/integrations/index.rst:48
+#: ../../source/integrations/index.rst:51
 msgid "Observability"
 msgstr "可观测性"
 
-#: ../../source/integrations/index.rst:50
+#: ../../source/integrations/index.rst:53
 msgid ""
 "**model-serving-signals** exports queue depth and time to first token "
 "from vLLM and SGLang for Prometheus. See the :doc:`observability guide "
