@@ -75,12 +75,12 @@ var _ = Describe("RouterContext", func() {
 		Expect(rctx.prediction).NotTo(BeNil())
 		Expect(rctx.prediction.predictor).To(BeIdenticalTo(predictor))
 		shouldBlock(func() { rctx.TargetPod() }, 100*time.Millisecond)
-		Expect(rctx.targetPod.Load()).To(BeIdenticalTo(nilPod))
+		Expect(rctx.decision.targetPod.Load()).To(BeIdenticalTo(nilPod))
 		Expect(rctx.getError()).To(BeNil())
 
 		rctx.SetError(fmt.Errorf("error"))
-		Expect(rctx.targetPod.Load()).To(BeNil()) // target pod set
-		Expect(rctx.getError()).ToNot(BeNil())    // No blocking
+		Expect(rctx.decision.targetPod.Load()).To(BeNil()) // target pod set
+		Expect(rctx.getError()).ToNot(BeNil())             // No blocking
 
 		rctx.BaseModel = "stale-base"
 		rctx.Delete()
@@ -100,7 +100,7 @@ var _ = Describe("RouterContext", func() {
 			Expect(rctx2.prediction.predictor).To(BeNil())
 		}
 		shouldBlock(func() { rctx2.TargetPod() }, 100*time.Millisecond)
-		Expect(rctx2.targetPod.Load()).To(BeIdenticalTo(nilPod))
+		Expect(rctx2.decision.targetPod.Load()).To(BeIdenticalTo(nilPod))
 		Expect(rctx2.getError()).To(BeNil()) // No blocking
 
 		rctx2.Delete()
@@ -383,7 +383,7 @@ func TestRoutingContext_ConcurrentSetTargetPodAndDeleteRecycleRace(t *testing.T)
 			// Wait until SetTargetPod has won the CAS so Delete enters the exact
 			// in-flight window between CAS and close(targetPodSet), then immediately
 			// allocate from requestPool to prove Delete synchronized before recycling.
-			for rctx.targetPod.Load() == nilPod {
+			for rctx.decision.targetPod.Load() == nilPod {
 				runtime.Gosched()
 			}
 			rctx.Delete()
