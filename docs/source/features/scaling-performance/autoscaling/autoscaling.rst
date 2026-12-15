@@ -151,9 +151,10 @@ requests already on the pod need the grace period. To let them finish:
    at 30 tokens per second runs for about 18 minutes.
 2. Add a ``preStop`` hook that waits until the engine has no running or waiting requests; the grace
    period bounds this wait. The hook in
-   ``samples/heterogeneous/deepseek-coder-7b-v100-deployment.yaml`` polls the vLLM metrics
-   ``vllm:num_requests_running`` and ``vllm:num_requests_waiting`` every 5 seconds and returns
-   when both are 0. The same sample sets ``terminationGracePeriodSeconds: 300``.
+   ``samples/heterogeneous/deepseek-coder-7b-v100-deployment.yaml`` polls the engine's metrics
+   every 5 seconds and returns when the ``vllm:num_requests_running`` and
+   ``vllm:num_requests_waiting`` series, matched by exact name, add up to 0. The same sample sets
+   ``terminationGracePeriodSeconds: 300``.
 
    .. literalinclude:: ../../../../../samples/heterogeneous/deepseek-coder-7b-v100-deployment.yaml
       :language: yaml
@@ -167,7 +168,7 @@ to that many seconds, which must also fit within the grace period.
 
 Two limits remain:
 
-* A delete that passes its own grace period, through ``gracePeriodSeconds`` in the delete options
+* A delete that sets its own grace period, through ``gracePeriodSeconds`` in the delete options
   or ``kubectl delete --grace-period``, overrides the pod's ``terminationGracePeriodSeconds``.
 * A terminating pod keeps its GPU until its last request ends, although the replica count has
   already dropped, and it cannot take traffic back. If load returns while the GPU pool is full, a
