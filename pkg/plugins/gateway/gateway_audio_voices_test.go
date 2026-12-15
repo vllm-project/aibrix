@@ -432,8 +432,7 @@ func TestHandleResponseBody_AudioVoicesPassThrough(t *testing.T) {
 				assert.Equal(t, TokenUsage{}, usage)
 			}
 
-			_, buffered := requestBuffers.Load(requestID)
-			assert.False(t, buffered, "the response must not be held in the language-response buffer")
+			assert.False(t, HasRequestBuffers(requestID), "the response must not be held in the language-response buffer")
 		})
 	}
 }

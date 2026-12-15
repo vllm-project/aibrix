@@ -142,16 +142,26 @@ type Server struct {
 	shutdownOnce sync.Once
 }
 
-// HasRequestBuffers is a test-observation API: it reports whether an in-flight
-// request retains state in the request buffer, the stream buffer or the running
-// stream usage. sync.Map makes the point-in-time lookup safe concurrently with
-// Process cleanup; callers should invoke it after Process returns when asserting
+// HasRequestBuffers is a test-observation API: it reports whether any request
+// with this ID retains state in the request buffer, the stream buffer or the
+// running stream usage. That state is kept per request (see responseStateKey),
+// so this scans for it. sync.Map makes the scan safe concurrently with Process
+// cleanup; callers should invoke it after Process returns when asserting
 // terminal cleanup.
 func HasRequestBuffers(requestID string) bool {
-	_, requestPresent := requestBuffers.Load(requestID)
-	_, streamPresent := streamBuffers.Load(requestID)
-	_, usagePresent := streamUsage.Load(requestID)
-	return requestPresent || streamPresent || usagePresent
+	found := false
+	match := func(key, _ any) bool {
+		k, _ := key.(string)
+		// A state key is the request ID, "-", and a per-request suffix.
+		found = k == requestID || strings.HasPrefix(k, requestID+"-")
+		return !found
+	}
+	for _, state := range []*sync.Map{&requestBuffers, &streamBuffers, &streamUsage} {
+		if state.Range(match); found {
+			break
+		}
+	}
+	return found
 }
 
 // recvResult is one (message, error) pair produced by a stream's srv.Recv().
@@ -476,9 +486,10 @@ func (s *Server) Process(srv extProcPb.ExternalProcessor_ProcessServer) (err err
 		if st.model != "" && st.routerCtx != nil {
 			s.finishRequestCount(st)
 		}
-		requestBuffers.Delete(st.requestID)
-		streamBuffers.Delete(st.requestID)
-		streamUsage.Delete(st.requestID)
+		stateKey := responseStateKey(st.routerCtx, st.requestID)
+		requestBuffers.Delete(stateKey)
+		streamBuffers.Delete(stateKey)
+		streamUsage.Delete(stateKey)
 		// end spans created by this server
 		for _, span := range []trace.Span{st.toLastRespSpan, st.firstRespSpan, st.inferenceSpan} {
 			if span != nil {
