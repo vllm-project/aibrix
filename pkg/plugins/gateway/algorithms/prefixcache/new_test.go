@@ -713,12 +713,14 @@ func TestPrefixCacheRouterWithRemoteTokenizer(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NotEmpty(t, endpoint)
 
-	// Test with tokenizer failure
+	// A tokenizer failure must not fail the request: it is routed without prefix matching.
 	mockRemoteTok.failTokenize = true
 	ctx2 := types.NewRoutingContext(context.Background(), RouterPrefixCache, "test-model", "hello world", "req2", "")
-	_, err = router.Route(ctx2, podList)
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "mock tokenizer error")
+	endpoint, err = router.Route(ctx2, podList)
+	require.NoError(t, err)
+	assert.NotEmpty(t, endpoint)
+	require.NotNil(t, ctx2.PrefixTokens(), "cache the empty result so later stages do not retry")
+	assert.Empty(t, ctx2.PrefixTokens())
 }
 
 // TestPrefixCacheRouterEdgeCases tests edge cases and error scenarios

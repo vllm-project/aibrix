@@ -686,15 +686,17 @@ The following variables have interdependencies that must be satisfied together:
 
   Chat completions use the engine's chat-template tokenizer. If that attempt fails or the
   tokenizer cannot handle the chat request, the gateway skips prefix matching and does not
-  retry with plain prompt text. The standalone prefix-cache router selects the pod with the
+  retry with plain prompt text. Other endpoints (such as `/v1/completions`) tokenize the plain
+  prompt text; if that fails, the gateway likewise skips prefix matching and does not reject
+  the request. The standalone prefix-cache router selects the pod with the
   fewest running requests; blended routing gets zero prefix-match scores and continues with
   its other configured scorers. No speculative prefix entry is added for the failed attempt,
   and later routing stages reuse the empty token result instead of retrying tokenization.
-  Each skipped request increments `aibrix_prefix_cache_chat_tokenize_skipped_total`, labelled
+  Each skipped request increments `aibrix_prefix_cache_tokenize_skipped_total`, labelled
   `tokenizer_unsupported` (the pool returned its local default tokenizer), `invalid_request`
   or `tokenize_error`.
-  Client cancellation and expired request deadlines still stop routing. Tokenization of
-  non-chat requests and standard (non-KV-sync) prefix-cache routing is unchanged.
+  Client cancellation and expired request deadlines still stop routing. Standard
+  (non-KV-sync) prefix-cache routing is unchanged and still returns a tokenizer error.
 
 - **Remote tokenizer pool** is initialized whenever `AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER=true`. The pool variables (`AIBRIX_VLLM_TOKENIZER_ENDPOINT_TEMPLATE`, `AIBRIX_TOKENIZER_*`, `AIBRIX_MAX_TOKENIZERS_PER_POOL`) all apply in that case.
 

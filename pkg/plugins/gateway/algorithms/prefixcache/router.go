@@ -74,7 +74,7 @@ type PrefixCacheMetrics struct {
 	prefixCacheRoutingErrors        *prometheus.CounterVec
 	prefixCacheMatchOperations      *prometheus.CounterVec
 	prefixCacheRoutingTextFallbacks *prometheus.CounterVec
-	prefixCacheChatTokenizeSkips    *prometheus.CounterVec
+	prefixCacheTokenizeSkips        *prometheus.CounterVec
 }
 
 // Global metrics instance
@@ -144,11 +144,11 @@ func createPrefixCacheMetrics() *PrefixCacheMetrics {
 			},
 			[]string{"model", "reason"},
 		),
-		prefixCacheChatTokenizeSkips: prometheus.NewCounterVec(
+		prefixCacheTokenizeSkips: prometheus.NewCounterVec(
 			prometheus.CounterOpts{
 				Subsystem: constants.AibrixSubsystemName,
-				Name:      "prefix_cache_chat_tokenize_skipped_total",
-				Help:      "Chat requests routed without prefix matching because chat-template tokenization was unavailable, by reason",
+				Name:      "prefix_cache_tokenize_skipped_total",
+				Help:      "Requests routed without prefix matching because tokenization was unavailable or failed, by reason",
 			},
 			[]string{"model", "reason"},
 		),
@@ -165,7 +165,7 @@ func (m *PrefixCacheMetrics) register() error {
 		m.prefixCacheRoutingErrors,
 		m.prefixCacheMatchOperations,
 		m.prefixCacheRoutingTextFallbacks,
-		m.prefixCacheChatTokenizeSkips,
+		m.prefixCacheTokenizeSkips,
 	}
 
 	for _, collector := range collectors {
@@ -465,27 +465,28 @@ func recordEmptyPromptText(ctx *types.RoutingContext) {
 	}
 }
 
-// Reasons a chat request is routed without prefix matching, the label of
-// aibrix_prefix_cache_chat_tokenize_skipped_total.
+// Reasons a request is routed without prefix matching, the label of
+// aibrix_prefix_cache_tokenize_skipped_total.
 const (
-	// chatSkipTokenizerUnsupported: the pool returned a tokenizer that cannot apply the chat
+	// skipReasonTokenizerUnsupported: the pool returned a tokenizer that cannot apply the chat
 	// template, such as its local default when the remote endpoint is missing, unhealthy or full.
-	chatSkipTokenizerUnsupported = "tokenizer_unsupported"
-	// chatSkipInvalidRequest: the body did not parse as a chat request, had no messages, or
+	skipReasonTokenizerUnsupported = "tokenizer_unsupported"
+	// skipReasonInvalidRequest: the body did not parse as a chat request, had no messages, or
 	// could not be turned into tokenizer input.
-	chatSkipInvalidRequest = "invalid_request"
-	// chatSkipTokenizeError: the engine's chat-template tokenization returned an error.
-	chatSkipTokenizeError = "tokenize_error"
+	skipReasonInvalidRequest = "invalid_request"
+	// skipReasonTokenizeError: the tokenizer returned an error, from the chat template for a chat
+	// request or from the plain prompt text for any other.
+	skipReasonTokenizeError = "tokenize_error"
 )
 
-// recordChatTokenizeSkipped counts a chat request that is routed without prefix matching. A
+// recordTokenizeSkipped counts a request that is routed without prefix matching. A
 // request whose client has gone is not counted: tokenize returns its error instead of routing.
-func recordChatTokenizeSkipped(ctx *types.RoutingContext, reason string) {
+func recordTokenizeSkipped(ctx *types.RoutingContext, reason string) {
 	if ctx.Context != nil && ctx.Err() != nil {
 		return
 	}
 	if metrics := getPrefixCacheMetrics(); metrics != nil {
-		metrics.prefixCacheChatTokenizeSkips.WithLabelValues(ctx.Model, reason).Inc()
+		metrics.prefixCacheTokenizeSkips.WithLabelValues(ctx.Model, reason).Inc()
 	}
 }
 
@@ -1162,7 +1163,7 @@ func (k *kvSyncPrefixCacheRouter) tokenizeChatRequest(ctx *types.RoutingContext,
 	if !ok {
 		klog.V(4).InfoS("tokenizer does not support ExtendedTokenizer, skipping prefix matching",
 			"request_id", ctx.RequestID)
-		recordChatTokenizeSkipped(ctx, chatSkipTokenizerUnsupported)
+		recordTokenizeSkipped(ctx, skipReasonTokenizerUnsupported)
 		return nil
 	}
 
@@ -1172,14 +1173,14 @@ func (k *kvSyncPrefixCacheRouter) tokenizeChatRequest(ctx *types.RoutingContext,
 		klog.V(4).InfoS("failed to parse chat request, skipping prefix matching",
 			"request_id", ctx.RequestID,
 			"error", err)
-		recordChatTokenizeSkipped(ctx, chatSkipInvalidRequest)
+		recordTokenizeSkipped(ctx, skipReasonInvalidRequest)
 		return nil
 	}
 
 	if len(chatReq.Messages) == 0 {
 		klog.V(4).InfoS("no messages in chat request, skipping prefix matching",
 			"request_id", ctx.RequestID)
-		recordChatTokenizeSkipped(ctx, chatSkipInvalidRequest)
+		recordTokenizeSkipped(ctx, skipReasonInvalidRequest)
 		return nil
 	}
 
@@ -1192,7 +1193,7 @@ func (k *kvSyncPrefixCacheRouter) tokenizeChatRequest(ctx *types.RoutingContext,
 		klog.V(4).InfoS("failed to build tokenize input, skipping prefix matching",
 			"request_id", ctx.RequestID,
 			"error", err)
-		recordChatTokenizeSkipped(ctx, chatSkipInvalidRequest)
+		recordTokenizeSkipped(ctx, skipReasonInvalidRequest)
 		return nil
 	}
 
@@ -1202,7 +1203,7 @@ func (k *kvSyncPrefixCacheRouter) tokenizeChatRequest(ctx *types.RoutingContext,
 		klog.V(4).InfoS("chat tokenization failed, skipping prefix matching",
 			"request_id", ctx.RequestID,
 			"error", err)
-		recordChatTokenizeSkipped(ctx, chatSkipTokenizeError)
+		recordTokenizeSkipped(ctx, skipReasonTokenizeError)
 		return nil
 	}
 
@@ -1220,8 +1221,10 @@ func (k *kvSyncPrefixCacheRouter) tokenizeChatRequest(ctx *types.RoutingContext,
 
 // tokenize renders chat requests through the chat template, as the engine does,
 // so the hashes line up with the blocks it reports in KV events. Route, ScoreAll
-// and PostRouteUpdate must all tokenize this way. Failed chat attempts cache an
-// empty result: plain-text tokens cannot match the engine's chat-template blocks.
+// and PostRouteUpdate must all tokenize this way. A failed attempt caches an empty
+// result and the request is routed without prefix matching: a tokenizer that failed
+// once is not asked again, and plain-text tokens cannot match the engine's
+// chat-template blocks. Only cancellation of the client request is an error.
 func (k *kvSyncPrefixCacheRouter) tokenize(ctx *types.RoutingContext, readyPodList types.PodList) ([]byte, error) {
 	if ctx.Context != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -1243,7 +1246,19 @@ func (k *kvSyncPrefixCacheRouter) tokenize(ctx *types.RoutingContext, readyPodLi
 		// Other paths tokenize the plain prompt text, not the prefix-match key: the engine
 		// reports blocks of the prompt it tokenized, which has no JSON syntax. For a plain
 		// completions prompt the two are the same text.
-		return tokenizeText(ctx, tok, ctx.PromptText())
+		tokens, err := tokenizeText(ctx, tok, ctx.PromptText())
+		if err != nil {
+			// A tokenizer failure must not hide cancellation of the client request.
+			if ctx.Context != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			klog.V(4).InfoS("prompt tokenization failed, skipping prefix matching",
+				"request_id", ctx.RequestID,
+				"error", err)
+			recordTokenizeSkipped(ctx, skipReasonTokenizeError)
+			return nil, nil
+		}
+		return tokens, nil
 	})
 }
 

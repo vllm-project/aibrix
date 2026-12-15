@@ -248,11 +248,11 @@ func TestKVSyncChatTokenizeSkipCounter(t *testing.T) {
 	require.NoError(t, initializePrefixCacheMetrics())
 	metrics := getPrefixCacheMetrics()
 	require.NotNil(t, metrics)
-	reasons := []string{chatSkipTokenizerUnsupported, chatSkipInvalidRequest, chatSkipTokenizeError}
+	reasons := []string{skipReasonTokenizerUnsupported, skipReasonInvalidRequest, skipReasonTokenizeError}
 	counts := func() map[string]float64 {
 		got := make(map[string]float64, len(reasons))
 		for _, reason := range reasons {
-			got[reason] = testutil.ToFloat64(metrics.prefixCacheChatTokenizeSkips.WithLabelValues("test-model", reason))
+			got[reason] = testutil.ToFloat64(metrics.prefixCacheTokenizeSkips.WithLabelValues("test-model", reason))
 		}
 		return got
 	}
@@ -266,10 +266,10 @@ func TestKVSyncChatTokenizeSkipCounter(t *testing.T) {
 		reason string // the reason counted once; empty when the request is not counted
 	}{
 		{"chat template applied", &prefixChatTokenizer{}, "", false, ""},
-		{"tokenizer without chat template", tokenizer.NewCharacterTokenizer(), "", false, chatSkipTokenizerUnsupported},
-		{"unparsable messages", &prefixChatTokenizer{}, chatBody(`"oops"`), false, chatSkipInvalidRequest},
-		{"no messages", &prefixChatTokenizer{}, chatBody(`[]`), false, chatSkipInvalidRequest},
-		{"engine error", &prefixChatTokenizer{chatErr: errors.New("tokenizer unavailable")}, "", false, chatSkipTokenizeError},
+		{"tokenizer without chat template", tokenizer.NewCharacterTokenizer(), "", false, skipReasonTokenizerUnsupported},
+		{"unparsable messages", &prefixChatTokenizer{}, chatBody(`"oops"`), false, skipReasonInvalidRequest},
+		{"no messages", &prefixChatTokenizer{}, chatBody(`[]`), false, skipReasonInvalidRequest},
+		{"engine error", &prefixChatTokenizer{chatErr: errors.New("tokenizer unavailable")}, "", false, skipReasonTokenizeError},
 		{"canceled request", &prefixChatTokenizer{chatErr: context.Canceled}, "", true, ""},
 	} {
 		for _, operation := range prefixContextOperations {
@@ -307,5 +307,72 @@ func TestKVSyncChatTokenizeSkipCounter(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A plain-text prompt that cannot be tokenized is routed like a failed chat request: without
+// prefix matching, by least-request, and without asking the tokenizer again.
+func TestKVSyncTextFailureUsesLeastRequest(t *testing.T) {
+	require.NoError(t, initializePrefixCacheMetrics())
+	metrics := getPrefixCacheMetrics()
+	require.NotNil(t, metrics)
+	skips := func() float64 {
+		return testutil.ToFloat64(metrics.prefixCacheTokenizeSkips.WithLabelValues("test-model", skipReasonTokenizeError))
+	}
+	for _, path := range []string{"/v1/completions", "/v1/embeddings"} {
+		for _, first := range prefixContextOperations {
+			t.Run(path+"/"+first.name, func(t *testing.T) {
+				tok := &prefixChatTokenizer{textErr: errors.New("tokenizer unavailable")}
+				router, pods := newPrefixContextRouter(t, tok, true)
+				busy, idle := pods.All()[0], pods.All()[1]
+				running := newChatRoutingContext(t)
+				running.SetTargetPod(busy)
+				router.cache.AddRequestCount(running, "busy-request", running.Model)
+				counts := routeutil.GetRequestCounts(router.cache, pods.All())
+				require.Greater(t, counts[utils.GeneratePodKey(busy.Namespace, busy.Name)],
+					counts[utils.GeneratePodKey(idle.Namespace, idle.Name)])
+
+				ctx := newChatRoutingContext(t)
+				ctx.ReqPath = path
+				ctx.ReqBody = []byte(`{"model":"test-model","prompt":"hello"}`)
+				before := skips()
+				require.NoError(t, first.call(router, ctx, pods))
+				scores, scored, err := router.CandidateScores(ctx, pods)
+				require.NoError(t, err)
+				assert.Equal(t, []float64{0, 0}, scores)
+				assert.Equal(t, []bool{true, true}, scored)
+				_, err = router.Route(ctx, pods)
+				require.NoError(t, err)
+				assert.Same(t, idle, ctx.TargetPod(), "failed tokenization must use least-request")
+				require.NoError(t, router.PostRouteUpdate(ctx, pods, idle))
+
+				assert.Equal(t, 1, tok.textCalls, "all routing stages share the failed attempt")
+				assert.Zero(t, tok.chatCalls)
+				require.NotNil(t, ctx.PrefixTokens(), "cache the empty result to avoid another attempt")
+				assert.Empty(t, ctx.PrefixTokens())
+				assert.Nil(t, ctx.SeededPrefixMatch(), "without tokens there must be no prefix lookup")
+				assert.Equal(t, before+1, skips(), "one skipped request is counted once")
+			})
+		}
+	}
+}
+
+func TestKVSyncTextFailureDoesNotMaskCanceledRequest(t *testing.T) {
+	for _, operation := range prefixContextOperations {
+		t.Run(operation.name, func(t *testing.T) {
+			tok := &prefixChatTokenizer{textErr: context.Canceled}
+			router, pods := newPrefixContextRouter(t, tok, true)
+			ctx := newChatRoutingContext(t)
+			ctx.ReqPath = "/v1/completions"
+			ctx.ReqBody = []byte(`{"model":"test-model","prompt":"hello"}`)
+			parent, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			ctx.Context = parent
+			tok.cancel = cancel
+
+			assert.ErrorIs(t, operation.call(router, ctx, pods), context.Canceled)
+			assert.Nil(t, ctx.PrefixTokens(), "a canceled attempt is not cached as an empty result")
+			assert.Equal(t, 1, tok.textCalls)
+		})
 	}
 }

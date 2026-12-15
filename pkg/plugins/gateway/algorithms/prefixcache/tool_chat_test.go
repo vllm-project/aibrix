@@ -136,14 +136,14 @@ func TestKVSyncToolChat_NegativeCases(t *testing.T) {
 				router, pods := newPrefixContextRouter(t, tok, true)
 				ctx := newChatRoutingContext(t)
 				ctx.ReqBody = []byte(`{"model":"test-model","messages":` + tc.messages + `}`)
-				before := testutil.ToFloat64(metrics.prefixCacheChatTokenizeSkips.WithLabelValues("test-model", chatSkipInvalidRequest))
+				before := testutil.ToFloat64(metrics.prefixCacheTokenizeSkips.WithLabelValues("test-model", skipReasonInvalidRequest))
 				require.NoError(t, operation.call(router, ctx, pods))
 				select {
 				case body := <-captured:
 					t.Fatalf("invalid chat must not issue a tokenizer request: %s", body)
 				default:
 				}
-				assert.Equal(t, before+1, testutil.ToFloat64(metrics.prefixCacheChatTokenizeSkips.WithLabelValues("test-model", chatSkipInvalidRequest)),
+				assert.Equal(t, before+1, testutil.ToFloat64(metrics.prefixCacheTokenizeSkips.WithLabelValues("test-model", skipReasonInvalidRequest)),
 					"an invalid chat counts as one skipped prefix match")
 				require.NotNil(t, ctx.PrefixTokens())
 				assert.Empty(t, ctx.PrefixTokens())
