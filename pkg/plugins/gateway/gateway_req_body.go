@@ -688,6 +688,7 @@ var promptFreeStrategies = map[string]struct{}{
 	string(routing.RouterLeastLatency):     {},
 	string(routing.RouterLeastBusyTime):    {},
 	string(routing.RouterUtil):             {},
+	string(routing.RouterLoadBalance):      {},
 }
 
 // routesWithoutPrompt reports whether every strategy in a routing string is in

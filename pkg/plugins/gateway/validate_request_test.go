@@ -3310,9 +3310,11 @@ func TestLargeChatDeferredPrompt(t *testing.T) {
 		routing.RouterLeastLatency,
 		routing.RouterLeastBusyTime,
 		routing.RouterUtil,
+		routing.RouterLoadBalance,
 		// Weighted lists of prompt-free strategies, and a weight-0 entry that is ignored.
 		"least-latency:2,least-request",
 		"random:1,least-kv-cache:3",
+		"load-balance:2,least-request",
 		"prefix-cache:0,least-request",
 	} {
 		t.Run(string(strategy), func(t *testing.T) {
@@ -3346,6 +3348,8 @@ func TestLargeChatPromptStaysEagerForPromptReaders(t *testing.T) {
 		routing.RouterPD,
 		routing.RouterPrefixCache,
 		"prefix-cache:2,least-latency:1",
+		// load-balance is prompt-free, but a prompt reader in the same list is not.
+		"load-balance:1,prefix-cache:1",
 		// An exclusive strategy collapses the whole list to itself.
 		"least-request,slo-least-load",
 		"least-request,pd",
@@ -3401,6 +3405,9 @@ func TestRoutesWithoutPrompt(t *testing.T) {
 		routing.RouterLeastLatency:          true,
 		routing.RouterLeastBusyTime:         true,
 		routing.RouterUtil:                  true,
+		routing.RouterLoadBalance:           true,
+		"load-balance:2,least-request":      true,
+		"load-balance,prefix-cache":         false,
 		"least-latency:2, least-request":    true,
 		"least-latency:2,least-request:0":   true,
 		"prefix-cache:0,random":             true,
