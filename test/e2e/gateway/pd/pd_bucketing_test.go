@@ -150,9 +150,12 @@ func TestPDDisaggregationVLLMBucketDecodeDownFallbackToCombined(t *testing.T) {
 	podToDelete := decodePods.Items[0].Name
 	t.Logf("deleting medium-storm decode pod: %s", podToDelete)
 	require.NoError(t, k8sClient.CoreV1().Pods("default").Delete(ctx, podToDelete, v1.DeleteOptions{}))
+	forgetPDRoutingReadiness(modelNameVLLMBucket)
 
 	t.Cleanup(func() {
 		validateAllPodsAreReady(t, k8sClient, initialCount)
+		// Forgotten again so the wait below is a real one, whatever ran since the delete.
+		forgetPDRoutingReadiness(modelNameVLLMBucket)
 		waitForPDDisaggregationRouting(t, modelNameVLLMBucket)
 		t.Logf("medium-storm decode pod %s has been recreated", podToDelete)
 	})

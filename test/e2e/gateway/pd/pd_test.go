@@ -126,9 +126,12 @@ func assertPDDisaggregationAfterPodDeletion(t *testing.T, roleLabel, modelName, 
 	t.Logf("deleting %s pod for model %s: %s", roleLabel, modelName, podToDelete)
 
 	require.NoError(t, k8sClient.CoreV1().Pods("default").Delete(ctx, podToDelete, v1.DeleteOptions{}))
+	forgetPDRoutingReadiness(modelName)
 
 	t.Cleanup(func() {
 		validateAllPodsAreReady(t, k8sClient, initialCount)
+		// Forgotten again so the wait below is a real one, whatever ran since the delete.
+		forgetPDRoutingReadiness(modelName)
 		waitForPDDisaggregationRouting(t, modelName)
 		t.Logf("%s pod %s has been recreated and cluster is back to %d pods", roleLabel, podToDelete, initialCount)
 	})
