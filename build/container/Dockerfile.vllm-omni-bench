@@ -1,0 +1,12 @@
+FROM python:3.11-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /opt/benchmark
+COPY brixbench/benchmark/requirements-vllm-omni.txt requirements.txt
+RUN python -m pip install --no-cache-dir -r requirements.txt
+COPY brixbench/benchmark/vllm_omni_benchmark.py .
+# The adapter verifies SHA256 for both official source files before executing them.
+RUN python -c 'import pathlib, urllib.request; from vllm_omni_benchmark import UPSTREAM_REVISION, UPSTREAM_FILES, load_upstream; p = pathlib.Path("/opt/vllm-omni"); p.mkdir(); [urllib.request.urlretrieve(f"https://raw.githubusercontent.com/vllm-project/vllm-omni/{UPSTREAM_REVISION}/benchmarks/diffusion/{name}", p / name) for name in UPSTREAM_FILES]; load_upstream(p)'
+ENV PYTHONUNBUFFERED=1
+ENTRYPOINT ["python", "/opt/benchmark/vllm_omni_benchmark.py"]
