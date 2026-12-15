@@ -623,5 +623,5 @@ func (r *RoutingContext) PodAddress(pod *v1.Pod) string {
 	if r == nil || pod == nil || pod.Status.PodIP == "" {
 		return ""
 	}
-	return r.targetAddress(pod)
+	return PodTargetAddress(pod, r.Model, r.RequestID)
 }

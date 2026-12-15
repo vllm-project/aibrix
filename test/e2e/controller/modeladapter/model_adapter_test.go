@@ -19,7 +19,6 @@ package e2e
 import (
 	"context"
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -40,8 +39,6 @@ import (
 
 const (
 	loraName = "text2sql-lora-2"
-
-	concurrentAdaptersE2EEnv = "AIBRIX_E2E_CONCURRENT_ADAPTERS"
 )
 
 func TestModelAdapter(t *testing.T) {
@@ -643,12 +640,6 @@ func TestModelAdapterReplicasModeSwitch(t *testing.T) {
 // scenario the pkg/cache pod<->model mapping (keyed per adapter name, not per pod) has to
 // get right: neither adapter's bookkeeping should clobber the other's.
 func TestModelAdapterConcurrentAdaptersShareBaseModelPods(t *testing.T) {
-	// Skipped by default until #3643 is fixed: the first probe can hit an Envoy
-	// Gateway direct_response before the new HTTPRoute's backend resolves.
-	if os.Getenv(concurrentAdaptersE2EEnv) != "true" {
-		t.Skipf("set %s=true to run this test; it is skipped by default until #3643 is fixed",
-			concurrentAdaptersE2EEnv)
-	}
 	adapterAName := "concurrent-lora-a"
 	adapterBName := "concurrent-lora-b"
 	adapterA := createModelAdapterConfig(adapterAName, "llama2-7b")

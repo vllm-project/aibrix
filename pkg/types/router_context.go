@@ -23,6 +23,8 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"net"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -160,22 +162,19 @@ type RoutingContext struct {
 	// Unlike RequestID (which equals the client traceparent trace id when one is sent), it is
 	// always unique, so a shared trace id cannot collide one request's load accounting with
 	// another's. Set once in reset; read via TrackerKey.
-	trackerKey     string
-	User           *string
-	Span           trace.Span // record attrs for main span
-	RequestTime    time.Time  // Time when the routing context is created.
-	RequestEndTime time.Time  // Time when the routing is done and sent to inference engine.
-	PendingLoad    float64    // Normalized pending load of request, available after AddRequestCount call. See cache.PendingLoadProvider
-	TraceTerm      int64      // Trace term identifier, available after AddRequestCount call.
-	// Deprecated: use GetRoutingDelay instead; RoutedTime is written without
-	// synchronization in SetTargetPod and kept only for struct compatibility.
-	RoutedTime       time.Time
-	routedDelayNanos atomic.Int64 // Encoded routing delay: 0 = unset, v > 0 = time.Duration(v - 1).
+	trackerKey  string
+	User        *string
+	Span        trace.Span // record attrs for main span
+	RequestTime time.Time  // Time when the routing context is created.
+	TraceTerm   int64      // Trace term identifier, available after AddRequestCount call.
 
-	// N and BestOf capture the request's optional candidate-count parameters (`n`,
-	// `best_of`) for text-generation endpoints, or 0 when omitted/invalid.
-	N      int
-	BestOf int
+	routedDelayNanos atomic.Int64 // Encoded routing delay: 0 = unset, v > 0 = time.Duration(v - 1). See GetRoutingDelay.
+
+	// MultiCandidate records that the request asks for more than one completion
+	// (`n` or `best_of` above 1) on a text-generation endpoint. Its usage sums
+	// output tokens across the candidates, so it is not a sample of one
+	// completion's length.
+	MultiCandidate bool
 
 	// RespError is true when upstream response headers or response-body processing
 	// failed. Kept on RoutingContext (in addition to gateway-private
@@ -191,13 +190,10 @@ type RoutingContext struct {
 	// v > 0 = time.Duration(v - 1).
 	gatewayQueueWaitEncoded int64
 
-	// PrefixMatchText is the prefix-match key prefix-matching policies hash: the
-	// prompt fields of a JSON body as canonical text (util.PromptText.Key). The gateway
-	// sets it for every JSON request, alongside Message, which holds the same prompt as
-	// plain text (util.PromptText.Plain) for prompt-size estimates. Both are empty for a
-	// multipart upload or a body with no prompt text. Read it through PrefixText, which
-	// falls back to Message when it is empty.
+	// PrefixMatchText holds the canonical prefix key when materialized eagerly.
+	// Use PrefixText and PromptText for requests with deferred extraction.
 	PrefixMatchText string
+	promptText      func() (string, string)
 
 	ReqHeaders map[string]string
 	// ReqBody holds the request body bytes received from Envoy (initialized via
@@ -279,15 +275,16 @@ type RoutingContext struct {
 	// in-process producers. External routers must still apply their operator
 	// allowlist before serializing any entry.
 	trustedPolicyAttributes map[string]string
-	tokens                  []int           // Cache of tokenized prompts
-	prefixTokens            []byte          // Cache of the prefix-cache router's tokens, see PrefixTokens
-	predictor               OutputPredictor // OutputPredictor gained from cache
-	statsUpdated            int32           // Use to flag if in-memory realtime statistics has been updated for the request.
-	statsMu                 sync.Mutex      // Held by WithStatsUpdate; reused across pool tenants, not reset.
-	traceAdded              int32           // Use to flag if trace has been added to cache
+	tokens                  []int        // Cache of tokenized prompts
+	prefixTokens            []byte       // Cache of the prefix-cache router's tokens, see PrefixTokens
+	statsUpdated            atomic.Int32 // Use to flag if in-memory realtime statistics has been updated for the request.
+	statsMu                 sync.Mutex   // Held by WithStatsUpdate; reused across pool tenants, not reset.
+	traceAdded              atomic.Int32 // Use to flag if trace has been added to cache
 
-	predictedOutputTokens int
-	hasOutputPrediction   bool
+	// prediction is the OutputPredictor gained from cache and the output length sampled
+	// from it. Nil until SetOutputPredictor attaches one: only requests that reach the
+	// SLO queue carry a predictor. See TokenLength.
+	prediction *outputPrediction
 
 	// pdLeg holds the prefill/decode leg state of the current incarnation of
 	// this request. It is a separate heap object, replaced wholesale on reset,
@@ -295,9 +292,6 @@ type RoutingContext struct {
 	// report onto whichever request next takes this pooled object. See
 	// PDLegState.
 	pdLeg atomic.Pointer[PDLegState]
-
-	// Fields for unit tests
-	debugDelay time.Duration
 }
 
 var requestPool = sync.Pool{
@@ -306,9 +300,7 @@ var requestPool = sync.Pool{
 
 // NewContext gets a RoutingContext with current RoutingAlgorithm.
 func (alg RoutingAlgorithm) NewContext(ctx context.Context, model, message, requestID, user string) *RoutingContext {
-	request := requestPool.Get().(*RoutingContext)
-	request.reset(ctx, alg, model, message, requestID, user)
-	return request
+	return NewRoutingContext(ctx, alg, model, message, requestID, user)
 }
 
 // NewRoutingContext gets a RoutingContext from a context pool.
@@ -321,11 +313,15 @@ func NewRoutingContext(ctx context.Context, algorithms RoutingAlgorithm, model, 
 // SetOutputPredictor enables RoutingContext to use existing OutputPredictor to predict output length.
 // Attaching a predictor starts a new prediction for subsequent feature reads.
 func (r *RoutingContext) SetOutputPredictor(predictor OutputPredictor) (old OutputPredictor) {
-	old = r.predictor
-	r.predictor = predictor
-	r.predictedOutputTokens = 0
-	r.hasOutputPrediction = false
-	return
+	if r.prediction == nil {
+		if predictor == nil {
+			return nil
+		}
+		r.prediction = new(outputPrediction)
+	}
+	old = r.prediction.predictor
+	*r.prediction = outputPrediction{predictor: predictor}
+	return old
 }
 
 // Delete resolves all waiting TargetPod() calls and releases the RoutingContext to the pool.
@@ -333,9 +329,21 @@ func (r *RoutingContext) Delete() {
 	r.SetTargetPod(nil) // Unblock waiting TargetPod() call
 	if r.targetPodSet != nil {
 		// Wait for any concurrent SetTargetPod that won the CAS to finish
-		// publishing RoutedTime and routedDelayNanos before recycling to the pool.
+		// publishing routedDelayNanos before recycling to the pool.
 		<-r.targetPodSet
 	}
+	// Drop payload-sized references before the pool can retain an idle context.
+	r.ReqBody = nil
+	r.Message = ""
+	r.PrefixMatchText = ""
+	r.promptText = nil
+	r.tokens = nil
+	r.prefixTokens = nil
+	// reset reinitializes these for the next request.
+	r.ReqHeaders = nil
+	r.RespHeaders = nil
+	r.ConfigProfile = nil
+	r.trustedPolicyAttributes = nil
 	requestPool.Put(r)
 }
 
@@ -344,9 +352,34 @@ func (r *RoutingContext) Elapsed(currentTime time.Time) time.Duration {
 	return currentTime.Sub(r.RequestTime)
 }
 
+// DeferPromptText registers a builder before routing begins. Concurrent readers
+// share one extraction of the original prompt, even if ReqBody is later rewritten.
+func (r *RoutingContext) DeferPromptText(build func() (plain, key string)) {
+	r.promptText = sync.OnceValues(func() (string, string) {
+		plain, key := build()
+		if key == "" {
+			key = plain
+		}
+		return plain, key
+	})
+}
+
+// PromptText returns the plain prompt used for token estimation.
+func (r *RoutingContext) PromptText() string {
+	if r.promptText != nil {
+		plain, _ := r.promptText()
+		return plain
+	}
+	return r.Message
+}
+
 // PrefixText returns the text prefix-matching policies should hash: PrefixMatchText
 // when set, Message otherwise.
 func (r *RoutingContext) PrefixText() string {
+	if r.promptText != nil {
+		_, key := r.promptText()
+		return key
+	}
 	if r.PrefixMatchText != "" {
 		return r.PrefixMatchText
 	}
@@ -379,7 +412,7 @@ func (r *RoutingContext) TrustedPolicyAttributes(allowlist []string) map[string]
 func (r *RoutingContext) PromptTokens() ([]int, error) {
 	if r.tokens == nil {
 		var err error
-		r.tokens, err = utils.TokenizeInputText(r.Message)
+		r.tokens, err = utils.TokenizeInputText(r.PromptText())
 		if err != nil {
 			return nil, err
 		}
@@ -416,17 +449,18 @@ func (r *RoutingContext) TokenLength() (int, error) {
 		return 0, err
 	}
 
-	if r.predictor == nil {
+	p := r.prediction
+	if p == nil || p.predictor == nil {
 		return 0, fmt.Errorf("output predictor not set")
 	}
 
 	// Keep the sampled workload stable while the queue and candidate profiles
 	// evaluate this request. Resampling would compare different workloads.
-	if !r.hasOutputPrediction {
-		r.predictedOutputTokens = r.predictor.Predict(promptLen)
-		r.hasOutputPrediction = true
+	if !p.sampled {
+		p.tokens = p.predictor.Predict(promptLen)
+		p.sampled = true
 	}
-	return r.predictedOutputTokens, nil
+	return p.tokens, nil
 }
 
 // Features returns the features corresponding to the request.
@@ -467,7 +501,6 @@ func (r *RoutingContext) AdmitTarget(pod *v1.Pod) error {
 func (r *RoutingContext) SetTargetPod(pod *v1.Pod) {
 	if r.targetPod.CompareAndSwap(nilPod, pod) { // Use CompareAndSwap to ensure close channel only once
 		now := time.Now()
-		r.RoutedTime = now
 		var delay time.Duration
 		if !r.RequestTime.IsZero() {
 			delay = now.Sub(r.RequestTime)
@@ -498,7 +531,6 @@ func (r *RoutingContext) SetError(err error) {
 func (r *RoutingContext) TargetPod() *v1.Pod {
 	targetPod := r.targetPod.Load()
 	if targetPod == nilPod {
-		r.debugWait()
 		select {
 		case <-r.Done():
 			r.SetError(r.Err())
@@ -506,8 +538,8 @@ func (r *RoutingContext) TargetPod() *v1.Pod {
 		}
 	}
 	if r.targetPodSet != nil {
-		// Synchronize with SetTargetPod so RoutedTime and routedDelayNanos are
-		// visible once TargetPod returns even on the fast path or CAS-loss path.
+		// Synchronize with SetTargetPod so routedDelayNanos is visible once
+		// TargetPod returns even on the fast path or CAS-loss path.
 		<-r.targetPodSet
 	}
 	return r.targetPod.Load()
@@ -538,9 +570,9 @@ func (r *RoutingContext) TargetAddress() string {
 
 	port := r.TargetPort()
 	if port != 0 {
-		return r.targetAddressWithPort(pod.Status.PodIP, port)
+		return net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(port))
 	}
-	return r.targetAddress(r.TargetPod())
+	return PodTargetAddress(pod, r.Model, r.RequestID)
 }
 
 // HasRouted returns true if the request has been routed or an error has been set.
@@ -549,7 +581,9 @@ func (r *RoutingContext) HasRouted() bool {
 	return pod != nilPod && pod != nil
 }
 
-// HasError returns true if the request has an error.
+// HasError returns true if the request has an error. Unlike GetError it never
+// waits for the routing decision. The gateway does not call it; the queue router
+// tests do.
 func (r *RoutingContext) HasError() bool {
 	pod := r.targetPod.Load()
 	return pod == nil && r.getError() != nil
@@ -557,7 +591,7 @@ func (r *RoutingContext) HasError() bool {
 
 // CanAddStats returns true if the first time trying update in-memory realtime statistics.
 func (r *RoutingContext) CanAddStats() bool {
-	return atomic.CompareAndSwapInt32(&r.statsUpdated, statusInitial, statusAdded)
+	return r.statsUpdated.CompareAndSwap(statusInitial, statusAdded)
 }
 
 // WithStatsUpdate runs fn while holding the request's statistics lock, so a caller that
@@ -569,12 +603,12 @@ func (r *RoutingContext) WithStatsUpdate(fn func()) {
 }
 
 func (r *RoutingContext) CanDoneStats() bool {
-	return atomic.CompareAndSwapInt32(&r.statsUpdated, statusAdded, statusDone)
+	return r.statsUpdated.CompareAndSwap(statusAdded, statusDone)
 }
 
 // CanAddTrace returns true if the first time trying add trace to cache.
 func (r *RoutingContext) CanAddTrace() bool {
-	return atomic.CompareAndSwapInt32(&r.traceAdded, statusInitial, statusAdded)
+	return r.traceAdded.CompareAndSwap(statusInitial, statusAdded)
 }
 
 // CanDoneTrace returns true only the first time a request finishes its trace
@@ -583,7 +617,7 @@ func (r *RoutingContext) CanAddTrace() bool {
 // exactly once here, even though several completion paths (response headers,
 // response body and the receive-error exits) may all call into DoneRequest*.
 func (r *RoutingContext) CanDoneTrace() bool {
-	return atomic.CompareAndSwapInt32(&r.traceAdded, statusAdded, statusDone)
+	return r.traceAdded.CompareAndSwap(statusAdded, statusDone)
 }
 
 // GetRoutingDelay returns the time duration used for routing the request.
@@ -594,18 +628,6 @@ func (r *RoutingContext) GetRoutingDelay() time.Duration {
 	}
 	if encoded := r.routedDelayNanos.Load(); encoded > 0 {
 		return time.Duration(encoded - 1)
-	}
-	// Contexts initialized by NewRoutingContext/reset publish routing delay via
-	// routedDelayNanos; avoid reading RoutedTime there so concurrent SetTargetPod
-	// cannot race with GetRoutingDelay.
-	if r.targetPodSet != nil {
-		return 0
-	}
-	if r.RoutedTime.IsZero() {
-		return 0
-	}
-	if d := r.RoutedTime.Sub(r.RequestTime); d > 0 {
-		return d
 	}
 	return 0
 }
@@ -633,28 +655,20 @@ func (r *RoutingContext) GatewayQueueWait() (time.Duration, bool) {
 	return time.Duration(r.gatewayQueueWaitEncoded - 1), true
 }
 
-func (r *RoutingContext) targetAddress(pod *v1.Pod) string {
-	return PodTargetAddress(pod, r.Model, r.RequestID)
-}
-
-// PodTargetAddress is the ip:port at which pod serves model, or "" when the pod
-// is not yet routable for it. It is what RoutingContext.TargetAddress resolves
-// to, exposed so background work can reach a pod exactly as a request would.
-// requestID only tags log lines.
+// PodTargetAddress is the host:port at which pod serves model, or "" when the pod
+// is not yet routable for it. An IPv6 pod IP is bracketed ("[2001:db8::1]:8000").
+// It is what RoutingContext.TargetAddress resolves to, exposed so background work
+// can reach a pod exactly as a request would. requestID only tags log lines.
 func PodTargetAddress(pod *v1.Pod, model, requestID string) string {
 	if port, ok := utils.ModelClaimPortForPod(pod, model); ok {
 		if port > 0 {
-			return fmt.Sprintf("%v:%v", pod.Status.PodIP, port)
+			return net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(port))
 		}
 		// Known ModelClaim model that is not yet routable (port 0). Do not fall
 		// back to the default deployment port on this warm pool pod.
 		return ""
 	}
-	return fmt.Sprintf("%v:%v", pod.Status.PodIP, utils.GetModelPortForPod(requestID, pod))
-}
-
-func (r *RoutingContext) targetAddressWithPort(podIP string, port int) string {
-	return fmt.Sprintf("%v:%v", podIP, port)
+	return net.JoinHostPort(pod.Status.PodIP, strconv.FormatInt(utils.GetModelPortForPod(requestID, pod), 10))
 }
 
 // MetricModel returns the model name to emit on gateway metrics.
@@ -697,6 +711,7 @@ func (r *RoutingContext) reset(ctx context.Context, algorithms RoutingAlgorithm,
 	r.Engine = ""
 	r.Canary = false
 	r.Stream = false
+	r.promptText = nil
 	r.Message = message
 	r.PrefixMatchText = ""
 	r.RequestID = requestID
@@ -709,8 +724,6 @@ func (r *RoutingContext) reset(ctx context.Context, algorithms RoutingAlgorithm,
 		r.User = nil
 	}
 	r.RequestTime = time.Now()
-	r.RequestEndTime = time.Time{}
-	r.PendingLoad = 0
 	r.TraceTerm = 0
 
 	r.ReqHeaders = map[string]string{}
@@ -723,10 +736,8 @@ func (r *RoutingContext) reset(ctx context.Context, algorithms RoutingAlgorithm,
 	r.PrefillStartTime = time.Time{}
 	r.PrefillEndTime = time.Time{}
 	r.FirstTokenTime = time.Time{}
-	r.RoutedTime = time.Time{}
 	r.routedDelayNanos.Store(0)
-	r.N = 0
-	r.BestOf = 0
+	r.MultiCandidate = false
 	r.RespError = false
 	r.gatewayQueueWaitEncoded = 0
 
@@ -748,14 +759,15 @@ func (r *RoutingContext) reset(ctx context.Context, algorithms RoutingAlgorithm,
 	r.targetPod.Store(nilPod)
 	r.targetPort.Store(0)
 	r.lastError.Store(nil)
-	// debugDelay will be reset by tests.
 	r.tokens = nil
 	r.prefixTokens = nil
-	r.predictor = nil
-	r.predictedOutputTokens = 0
-	r.hasOutputPrediction = false
-	r.statsUpdated = statusInitial
-	r.traceAdded = statusInitial
+	if r.prediction != nil {
+		// Keep the allocation for the next request that attaches a predictor, but
+		// never its predictor or sample.
+		*r.prediction = outputPrediction{}
+	}
+	r.statsUpdated.Store(statusInitial)
+	r.traceAdded.Store(statusInitial)
 	// A fresh leg per incarnation: any prefill goroutine still holding the
 	// previous one can then only mutate an object nothing reads any more.
 	//
@@ -801,10 +813,4 @@ func (r *RoutingContext) SetReqBody(body []byte) {
 // SetReqBody since InitReqBody or reset.
 func (r *RoutingContext) ReqBodyMutated() bool {
 	return r.reqBodyMutated
-}
-
-func (r *RoutingContext) debugWait() {
-	if r.debugDelay > 0 {
-		time.Sleep(r.debugDelay)
-	}
 }

@@ -21,6 +21,7 @@ import (
 	"math"
 	"reflect"
 	"sort"
+	"strings"
 	"sync/atomic"
 
 	"github.com/vllm-project/aibrix/pkg/metrics"
@@ -509,7 +510,7 @@ func (c *Store) DoneRequestTrace(ctx *types.RoutingContext, requestID string, mo
 	// include_usage, overflowed responses, non-generation calls, mid-stream errors,
 	// and multi-candidate requests (n > 1 or best_of > 1, whose completion_tokens
 	// sum across all choices) would otherwise skew the output-length distribution.
-	if meta != nil && meta.OutputPredictor != nil && (ctx == nil || (!ctx.RespError && ctx.N <= 1 && ctx.BestOf <= 1)) && inputTokens > 0 && outputTokens > 0 {
+	if meta != nil && meta.OutputPredictor != nil && (ctx == nil || (!ctx.RespError && !ctx.MultiCandidate)) && inputTokens > 0 && outputTokens > 0 {
 		meta.OutputPredictor.AddTrace(int(inputTokens), int(outputTokens), 1)
 	}
 }
@@ -646,4 +647,40 @@ func (c *Store) isPodQuarantined(pod *v1.Pod) bool {
 	}
 	checker := c.podQuarantine.Load()
 	return checker != nil && (*checker).IsQuarantined(pod)
+}
+
+func (c *Store) debugInfo() {
+	if !klog.V(5).Enabled() {
+		// skip debug info
+		return
+	}
+
+	c.metaPods.Range(func(key string, pod *Pod) bool {
+		if pod == nil || pod.Pod == nil {
+			return true
+		}
+		_, podName, ok := utils.ParsePodKey(key)
+		if !ok {
+			return true
+		}
+		klog.V(5).Infof("pod: %s, podIP: %v, models: %s", podName, pod.Status.PodIP, strings.Join(pod.Models.Array(), " "))
+		pod.Metrics.Range(func(metricName string, record MetricRecord) bool {
+			klog.V(5).Infof("%v_%v_%v", podName, metricName, record.Value)
+			return true
+		})
+		pod.ModelMetrics.Range(func(metricName string, record MetricRecord) bool {
+			klog.V(5).Infof("%v_%v_%v", podName, metricName, record.Value)
+			return true
+		})
+		return true
+	})
+	c.metaModels.Range(func(modelName string, meta *Model) bool {
+		var podList strings.Builder
+		for _, pod := range meta.Pods.Registry.Array() {
+			podList.WriteString(pod.Name)
+			podList.WriteByte(' ')
+		}
+		klog.V(5).Infof("model: %s, pods: %s", modelName, podList.String())
+		return true
+	})
 }

@@ -220,7 +220,7 @@ func buildConfigProfileRequestFeatures(routingCtx *types.RoutingContext) configp
 		return configprofiles.RequestFeatures{}
 	}
 	features := configprofiles.RequestFeatures{
-		PromptTokens: estimatePromptTokens(routingCtx.Message),
+		PromptTokens: estimatePromptTokens(routingCtx.PromptText()),
 		MaxTokens:    maxTokensFromRequestBody(routingCtx.ReqBody),
 	}
 	return features

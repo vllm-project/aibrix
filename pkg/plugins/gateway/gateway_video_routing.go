@@ -463,7 +463,6 @@ func (s *Server) pinAsyncVideoJob(ctx context.Context, routingCtx *types.Routing
 		"routing_strategy", videoJobAffinityLabel, "target_pod", pod.Name, "target_pod_ip", targetPodIP)
 
 	needsRollback = false
-	routingCtx.RequestEndTime = time.Now()
 	term = s.cache.AddRequestCount(routingCtx, requestID, record.Model)
 
 	return headers, term, nil

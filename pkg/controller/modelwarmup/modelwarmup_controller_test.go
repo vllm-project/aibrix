@@ -33,11 +33,13 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 
 	modelv1alpha1 "github.com/vllm-project/aibrix/api/model/v1alpha1"
 )
@@ -1779,23 +1781,82 @@ func TestTerminalOnceReturnsBeforeResolvingTargets(t *testing.T) {
 
 func TestNodeEventsEnqueueOnlyActiveWarmupsAndIgnoreHeartbeats(t *testing.T) {
 	active := validWarmupForControllerTest("tenant", "active")
+	unrelated := validWarmupForControllerTest("tenant", "unrelated")
+	unrelated.Spec.Targets[0].Nodes.Names = []string{"node-b"}
 	terminal := validWarmupForControllerTest("tenant", "terminal")
 	terminal.Status.Phase = modelv1alpha1.ModelWarmupSucceeded
 	scheme := runtime.NewScheme()
 	require.NoError(t, modelv1alpha1.AddToScheme(scheme))
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(active, terminal).Build()
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(active, unrelated, terminal).Build()
 
-	requests := enqueueActiveModelWarmups(c)(context.Background(), &corev1.Node{})
+	oldNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{"pool": "a"}}}
+	requests := enqueueActiveModelWarmups(c)(context.Background(), oldNode)
 	require.Equal(t, []ctrl.Request{{NamespacedName: client.ObjectKeyFromObject(active)}}, requests)
 
 	predicate := nodeMembershipChanged()
-	oldNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{"pool": "a"}}}
 	heartbeat := oldNode.DeepCopy()
 	heartbeat.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
 	require.False(t, predicate.Update(event.UpdateEvent{ObjectOld: oldNode, ObjectNew: heartbeat}))
 	labelUpdate := oldNode.DeepCopy()
 	labelUpdate.Labels["pool"] = "b"
 	require.True(t, predicate.Update(event.UpdateEvent{ObjectOld: oldNode, ObjectNew: labelUpdate}))
+}
+
+func TestNodeEventsMatchSelectorsAndFailOpenOnInvalidSelector(t *testing.T) {
+	selected := validWarmupForControllerTest("tenant", "selected")
+	selected.Spec.Mode = modelv1alpha1.ModelWarmupModeContinuous
+	selected.Status.Phase = modelv1alpha1.ModelWarmupReady
+	selected.Spec.Targets = append(selected.Spec.Targets, modelv1alpha1.ModelWarmupTarget{
+		NodeSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+			Key: "gpu-type", Operator: metav1.LabelSelectorOpIn, Values: []string{"h100", "a100"},
+		}}},
+	})
+	invalid := validWarmupForControllerTest("tenant", "invalid")
+	invalid.Spec.Targets = []modelv1alpha1.ModelWarmupTarget{{
+		NodeSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+			Key: "gpu-type", Operator: "Invalid",
+		}}},
+	}}
+	scheme := runtime.NewScheme()
+	require.NoError(t, modelv1alpha1.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(selected, invalid).Build()
+	mapNode := enqueueActiveModelWarmups(c)
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-b", Labels: map[string]string{"gpu-type": "h100"}}}
+	invalidRequest := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(invalid)}
+	require.ElementsMatch(t, []ctrl.Request{
+		{NamespacedName: client.ObjectKeyFromObject(selected)},
+		invalidRequest,
+	}, mapNode(context.Background(), node))
+
+	node.Labels["gpu-type"] = "v100"
+	require.Equal(t, []ctrl.Request{invalidRequest}, mapNode(context.Background(), node))
+	require.Empty(t, mapNode(context.Background(), &corev1.Pod{}))
+}
+
+func TestNodeLabelRemovalEnqueuesPreviouslyMatchingWarmup(t *testing.T) {
+	warmup := validWarmupForControllerTest("tenant", "warmup")
+	warmup.Spec.Targets = []modelv1alpha1.ModelWarmupTarget{{
+		NodeSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"gpu-type": "h100"}},
+	}}
+	scheme := runtime.NewScheme()
+	require.NoError(t, modelv1alpha1.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(warmup).Build()
+	oldNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{"gpu-type": "h100"}}}
+	newNode := oldNode.DeepCopy()
+	delete(newNode.Labels, "gpu-type")
+	update := event.UpdateEvent{ObjectOld: oldNode, ObjectNew: newNode}
+	require.True(t, nodeMembershipChanged().Update(update))
+	mapNode := enqueueActiveModelWarmups(c)
+	require.Empty(t, mapNode(context.Background(), newNode))
+
+	queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[ctrl.Request]())
+	defer queue.ShutDown()
+	handler.EnqueueRequestsFromMapFunc(mapNode).Update(context.Background(), update, queue)
+	require.Equal(t, 1, queue.Len())
+	request, shutdown := queue.Get()
+	defer queue.Done(request)
+	require.False(t, shutdown)
+	require.Equal(t, client.ObjectKeyFromObject(warmup), request.NamespacedName)
 }
 
 func TestNamespacePoolEventsEnqueueOnlyContinuousWarmups(t *testing.T) {

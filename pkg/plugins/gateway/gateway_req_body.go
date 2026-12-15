@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
@@ -86,8 +85,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 
 	routingCtx.Model = model
 	routingCtx.Stream = stream
-	routingCtx.N = bodyMeta.n
-	routingCtx.BestOf = bodyMeta.bestOf
+	routingCtx.MultiCandidate = bodyMeta.multiCandidate()
 	routingCtx.InitReqBody(body.RequestBody.GetBody())
 	if base, ok := s.cache.ModelBaseModel(model); ok {
 		routingCtx.BaseModel = base
@@ -115,7 +113,8 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		}
 	}
 
-	setPromptText(routingCtx, requestID, body.RequestBody.GetBody(), multipart)
+	// Automatic profile selection can use prompt length before the strategy is known.
+	promptBuiltEarly := setPromptTextBeforeStrategy(routingCtx, requestID, body.RequestBody.GetBody(), multipart)
 
 	// Resolve the model config profile and apply overrides. A config that
 	// discovery supplied for the model is used ahead of pod annotations.
@@ -165,6 +164,8 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	if canaryErr != nil {
 		return canaryErr, model, stream, term
 	}
+
+	setPromptTextAfterStrategy(routingCtx, requestID, body.RequestBody.GetBody(), multipart, routingAlgorithm, promptBuiltEarly)
 
 	// The tier the caller declared is mapped onto the body that is forwarded
 	// upstream. This runs before a pod is chosen because the PD router builds the
@@ -254,7 +255,6 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	}
 
 	needsRollback = false
-	routingCtx.RequestEndTime = time.Now()
 	term = s.cache.AddRequestCount(routingCtx, requestID, model)
 
 	// No ModeOverride is sent: the response body mode this create needs (Buffered,
@@ -651,15 +651,48 @@ func (s *Server) applyPriorityTier(routingCtx *types.RoutingContext) {
 	util.ApplyPriorityTier(routingCtx, routingCtx.ReqHeaders[HeaderPriorityTier])
 }
 
+// setPromptTextBeforeStrategy builds the prompt before routing-strategy selection
+// when automatic profile selection needs the prompt length. It reports whether
+// the prompt was built so the later call can skip a second extraction.
+func setPromptTextBeforeStrategy(routingCtx *types.RoutingContext, requestID string, body []byte, multipart bool) bool {
+	if !strings.EqualFold(strings.TrimSpace(routingCtx.ReqConfigProfile), "auto") {
+		return false
+	}
+	setPromptText(routingCtx, requestID, body, multipart, routing.RouterNotSet)
+	return true
+}
+
+// setPromptTextAfterStrategy builds the prompt once the routing strategy is known,
+// unless automatic profile selection already built it.
+func setPromptTextAfterStrategy(routingCtx *types.RoutingContext, requestID string, body []byte, multipart bool, strategy types.RoutingAlgorithm, builtBeforeStrategy bool) {
+	if builtBeforeStrategy {
+		return
+	}
+	setPromptText(routingCtx, requestID, body, multipart, strategy)
+}
+
 // setPromptText sets the request's prompt text: the plain text for prompt-size estimates and
 // logs, and the key for prefix matching. The prompt is read from the body by shape, the same way
 // for every path. It depends on the engine only where the engine renders a different prompt from
 // the same body (SGLang applies tool_choice to the tools it renders), so it is set once
 // routingCtx.Engine is known. Audio and video uploads carry no prompt text.
-func setPromptText(routingCtx *types.RoutingContext, requestID string, body []byte, multipart bool) {
+func setPromptText(routingCtx *types.RoutingContext, requestID string, body []byte, multipart bool, strategy types.RoutingAlgorithm) {
 	if multipart {
 		routingCtx.Message, routingCtx.PrefixMatchText = "", ""
 		return
+	}
+	// These built-in strategies route without reading the prompt. Keep small
+	// requests eager to avoid the cost of a closure and synchronization.
+	if len(body) >= 64<<10 && pathWithoutQuery(routingCtx.ReqPath) == PathChatCompletions && !klog.V(4).Enabled() {
+		switch strategy {
+		case routing.RouterRandom, routing.RouterLeastRequest, routing.RouterLeastRequestTopK:
+			engine := routingCtx.Engine
+			routingCtx.DeferPromptText(func() (string, string) {
+				prompt := util.BuildPromptTextForEngine(requestID, body, engine)
+				return prompt.Plain, prompt.Key
+			})
+			return
+		}
 	}
 	prompt := util.BuildPromptTextForEngine(requestID, body, routingCtx.Engine)
 	routingCtx.Message, routingCtx.PrefixMatchText = prompt.Plain, prompt.Key

@@ -73,7 +73,8 @@ var _ = Describe("RouterContext", func() {
 		Expect(rctx.RequestID).To(Equal("r1"))
 		Expect(rctx.Model).To(Equal("model"))
 		Expect(rctx.Message).To(Equal("message"))
-		Expect(rctx.predictor).To(BeIdenticalTo(predictor))
+		Expect(rctx.prediction).NotTo(BeNil())
+		Expect(rctx.prediction.predictor).To(BeIdenticalTo(predictor))
 		shouldBlock(func() { rctx.TargetPod() }, 100*time.Millisecond)
 		Expect(rctx.targetPod.Load()).To(BeIdenticalTo(nilPod))
 		Expect(rctx.getError()).To(BeNil())
@@ -95,7 +96,10 @@ var _ = Describe("RouterContext", func() {
 		Expect(rctx2.Model).To(Equal("model2"))
 		Expect(rctx2.BaseModel).To(Equal(""))
 		Expect(rctx2.Message).To(Equal("message2"))
-		Expect(rctx2.predictor).To(BeNil())
+		// A reused context may keep the allocation, but never the predictor.
+		if rctx2.prediction != nil {
+			Expect(rctx2.prediction.predictor).To(BeNil())
+		}
 		shouldBlock(func() { rctx2.TargetPod() }, 100*time.Millisecond)
 		Expect(rctx2.targetPod.Load()).To(BeIdenticalTo(nilPod))
 		Expect(rctx2.getError()).To(BeNil()) // No blocking
@@ -236,24 +240,26 @@ var _ = Describe("RouterContext", func() {
 
 	It("should TargetPod block and unblock successfully", func() {
 		ctx := NewRoutingContext(context.Background(), "algorithm", "model", "message", "r1", "")
-		ctx.debugDelay = 100 * time.Millisecond
-		shouldBlock(func() { ctx.TargetPod() }, 30*time.Millisecond)
+		waiter := getBlockChannel(func() { ctx.TargetPod() }, 30*time.Millisecond)
+		Consistently(waiter, 30*time.Millisecond).ShouldNot(Receive(BeFalse()))
 
-		// Set targetPod before blocking()
 		ctx.SetTargetPod(&v1.Pod{})
 
+		// The call that was already waiting is released, and a later call does not block.
+		Eventually(waiter, 100*time.Millisecond).Should(Receive(BeFalse()))
 		shouldNotBlock(func() { ctx.TargetPod() }, 100*time.Millisecond)
 	})
 
 	It("should GetError block and unblock successfully", func() {
 		ctx := NewRoutingContext(context.Background(), "algorithm", "model", "message", "r1", "")
-		ctx.debugDelay = 100 * time.Millisecond
 		// nolint: errcheck
-		shouldBlock(func() { ctx.GetError() }, 30*time.Millisecond)
+		waiter := getBlockChannel(func() { ctx.GetError() }, 30*time.Millisecond)
+		Consistently(waiter, 30*time.Millisecond).ShouldNot(Receive(BeFalse()))
 
-		// Set targetPod before blocking()
 		ctx.SetError(fmt.Errorf("test error"))
 
+		// The call that was already waiting is released, and a later call does not block.
+		Eventually(waiter, 100*time.Millisecond).Should(Receive(BeFalse()))
 		// nolint: errcheck
 		shouldNotBlock(func() { ctx.GetError() }, 100*time.Millisecond)
 	})
@@ -292,8 +298,7 @@ func TestRoutingContext_GetRoutingDelay_ResetAndPoolReuse(t *testing.T) {
 	ctx := NewRoutingContext(context.Background(), "random", "m1", "hi", "req-1", "")
 	require.Equal(t, time.Duration(0), ctx.GetRoutingDelay(), "unset before SetTargetPod")
 
-	ctx.N = 3
-	ctx.BestOf = 5
+	ctx.MultiCandidate = true
 	ctx.RespError = true
 
 	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "default"}}
@@ -302,15 +307,12 @@ func TestRoutingContext_GetRoutingDelay_ResetAndPoolReuse(t *testing.T) {
 
 	delay := ctx.GetRoutingDelay()
 	require.Greater(t, delay, time.Duration(0))
-	require.False(t, ctx.RoutedTime.IsZero())
 
 	// Simulate pool reuse directly via reset: all routing and telemetry fields must clear
 	// so a reused context never leaks stale flags or returns a negative routing delay.
 	ctx.reset(context.Background(), "random", "m2", "hello", "req-2", "")
 	require.Equal(t, time.Duration(0), ctx.GetRoutingDelay())
-	require.True(t, ctx.RoutedTime.IsZero())
-	require.Equal(t, 0, ctx.N)
-	require.Equal(t, 0, ctx.BestOf)
+	require.False(t, ctx.MultiCandidate)
 	require.False(t, ctx.RespError)
 	ctx.Delete()
 }
@@ -319,19 +321,11 @@ func TestRoutingContext_GetRoutingDelay_StructLiteralAndBounds(t *testing.T) {
 	var nilCtx *RoutingContext
 	require.Equal(t, time.Duration(0), nilCtx.GetRoutingDelay())
 
-	t0 := time.Now()
-	literal := &RoutingContext{
-		RequestTime: t0,
-		RoutedTime:  t0.Add(25 * time.Millisecond),
-	}
-	require.Equal(t, 25*time.Millisecond, literal.GetRoutingDelay())
-
-	// Negative RoutedTime - RequestTime on a literal must clamp to 0.
-	negative := &RoutingContext{
-		RequestTime: t0,
-		RoutedTime:  t0.Add(-10 * time.Millisecond),
-	}
-	require.Equal(t, time.Duration(0), negative.GetRoutingDelay())
+	// A struct literal never went through reset, so SetTargetPod cannot publish a
+	// delay on it and it reports 0.
+	literal := &RoutingContext{RequestTime: time.Now()}
+	literal.SetTargetPod(&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p1"}})
+	require.Equal(t, time.Duration(0), literal.GetRoutingDelay())
 
 	// Zeroed RequestTime on a pooled context reports 0 instead of overflowing int64(delay)+1.
 	zeroReq := NewRoutingContext(context.Background(), "random", "m1", "hi", "req-zero", "")
@@ -365,12 +359,9 @@ func TestRoutingContext_ConcurrentSetTargetPodGetRoutingDelayAndDelete(t *testin
 		}()
 		go func() {
 			defer wg.Done()
-			got := rctx.TargetPod()
+			_ = rctx.TargetPod()
 			// Once TargetPod returns, SetTargetPod has finished publishing routedDelayNanos.
 			assert.Greater(t, rctx.GetRoutingDelay(), time.Duration(0))
-			if got != nil {
-				assert.False(t, rctx.RoutedTime.IsZero())
-			}
 		}()
 		wg.Wait()
 		rctx.Delete()
@@ -425,8 +416,7 @@ func TestRoutingContext_ConcurrentCancelAndSetTargetPodTargetPodSync(t *testing.
 			defer wg.Done()
 			_ = rctx.TargetPod()
 			// Whether SetTargetPod or SetError won the CAS, TargetPod must wait for
-			// targetPodSet to close so RoutedTime and routedDelayNanos are published.
-			assert.False(t, rctx.RoutedTime.IsZero())
+			// targetPodSet to close so routedDelayNanos is published.
 			assert.Greater(t, rctx.GetRoutingDelay(), time.Duration(0))
 		}()
 		wg.Wait()
@@ -481,4 +471,53 @@ func TestRoutingContext_GatewayQueueWaitAndReset(t *testing.T) {
 	assert.Equal(t, time.Duration(0), d)
 	assert.False(t, ok)
 	rctx.Delete()
+}
+
+func TestDeferredPromptText(t *testing.T) {
+	ctx := NewRoutingContext(context.Background(), "", "", "", "test", "")
+	defer ctx.Delete()
+	calls := 0
+	ctx.DeferPromptText(func() (string, string) {
+		calls++
+		return "plain", "key"
+	})
+	require.Zero(t, calls)
+	var readers sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			assert.Equal(t, "key", ctx.PrefixText())
+			assert.Equal(t, "plain", ctx.PromptText())
+		}()
+	}
+	readers.Wait()
+	require.Equal(t, 1, calls)
+	ctx.reset(context.Background(), "", "", "next", "next-id", "")
+	require.Equal(t, "next", ctx.PrefixText())
+	require.Equal(t, "next", ctx.PromptText())
+}
+
+func TestDeleteDropsRequestReferences(t *testing.T) {
+	ctx := NewRoutingContext(context.Background(), "", "model", "prompt", "test", "")
+	ctx.ReqBody = []byte("body")
+	ctx.ReqHeaders["x"] = "y"
+	ctx.RespHeaders["x"] = "y"
+	ctx.ConfigProfile = &ResolvedConfigProfile{}
+	ctx.SetTrustedPolicyAttribute("tier", "gold")
+	ctx.Delete()
+	// Nothing else uses the pool between Delete and these reads.
+	require.Nil(t, ctx.ReqBody)
+	require.Nil(t, ctx.ReqHeaders)
+	require.Nil(t, ctx.RespHeaders)
+	require.Nil(t, ctx.ConfigProfile)
+	require.Nil(t, ctx.trustedPolicyAttributes)
+	require.Empty(t, ctx.Message)
+
+	// A reused context starts with usable maps and no leftover policy attributes.
+	next := NewRoutingContext(context.Background(), "", "model", "prompt", "next", "")
+	defer next.Delete()
+	next.ReqHeaders["x"] = "y"
+	next.RespHeaders["x"] = "y"
+	require.Empty(t, next.TrustedPolicyAttributes([]string{"tier"}))
 }

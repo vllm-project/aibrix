@@ -125,7 +125,6 @@ func TestPerformanceCollector_PodTelemetryResolverLabelsAndMetrics(t *testing.T)
 	rctx.BaseModel = "qwen-72b"
 	rctx.ReqPath = "/v1/chat/completions?stream=false"
 	rctx.RequestTime = t0
-	rctx.RequestEndTime = t0.Add(15 * time.Millisecond)
 	rctx.SetGatewayQueueWait(10 * time.Millisecond)
 	rctx.SetTargetPod(pod)
 

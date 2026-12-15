@@ -3199,7 +3199,7 @@ func TestParseOptionalPositiveInt(t *testing.T) {
 	}
 }
 
-func TestHandleRequestBody_PopulatesNAndBestOf(t *testing.T) {
+func TestHandleRequestBody_SetsMultiCandidate(t *testing.T) {
 	pod := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "default"},
 		Status: v1.PodStatus{
@@ -3208,23 +3208,38 @@ func TestHandleRequestBody_PopulatesNAndBestOf(t *testing.T) {
 		},
 	}
 	s := &Server{cache: cache.NewWithPodsForTest([]*v1.Pod{pod}, "m1")}
-	rctx := types.NewRoutingContext(context.Background(), "random", "", "", "req-nb", "")
-	defer rctx.Delete()
-	rctx.ReqPath = PathChatCompletions
-	rctx.ReqHeaders = map[string]string{contentTypeKey: "application/json"}
 
-	req := &extProcPb.ProcessingRequest{
-		Request: &extProcPb.ProcessingRequest_RequestBody{
-			RequestBody: &extProcPb.HttpBody{
-				Body: []byte(`{"model":"m1","messages":[{"role":"user","content":"hi"}],"n":2,"best_of":3}`),
-			},
-		},
+	tests := []struct {
+		name   string
+		extra  string
+		wantMC bool
+	}{
+		{name: "neither set", extra: ``, wantMC: false},
+		{name: "explicit single candidate", extra: `,"n":1,"best_of":1`, wantMC: false},
+		{name: "n above 1", extra: `,"n":2`, wantMC: true},
+		{name: "best_of above 1", extra: `,"best_of":2`, wantMC: true},
+		{name: "both above 1", extra: `,"n":2,"best_of":3`, wantMC: true},
 	}
-	resp, model, _, _ := s.HandleRequestBody(context.Background(), rctx, "req-nb", req, utils.User{})
-	require.NotNil(t, resp)
-	require.Equal(t, "m1", model)
-	require.Equal(t, 2, rctx.N)
-	require.Equal(t, 3, rctx.BestOf)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rctx := types.NewRoutingContext(context.Background(), "random", "", "", "req-nb", "")
+			defer rctx.Delete()
+			rctx.ReqPath = PathChatCompletions
+			rctx.ReqHeaders = map[string]string{contentTypeKey: "application/json"}
+
+			req := &extProcPb.ProcessingRequest{
+				Request: &extProcPb.ProcessingRequest_RequestBody{
+					RequestBody: &extProcPb.HttpBody{
+						Body: []byte(`{"model":"m1","messages":[{"role":"user","content":"hi"}]` + tc.extra + `}`),
+					},
+				},
+			}
+			resp, model, _, _ := s.HandleRequestBody(context.Background(), rctx, "req-nb", req, utils.User{})
+			require.NotNil(t, resp)
+			require.Equal(t, "m1", model)
+			require.Equal(t, tc.wantMC, rctx.MultiCandidate)
+		})
+	}
 }
 
 func TestValidateRequestBodyWithMeta_NAndBestOf(t *testing.T) {
@@ -3281,4 +3296,30 @@ func TestValidateRequestBodyWithMeta_NAndBestOf(t *testing.T) {
 			require.Equal(t, tc.wantBestOf, meta.bestOf)
 		})
 	}
+}
+
+func TestLargeChatDeferredPrompt(t *testing.T) {
+	body := []byte(`{"model":"bench","messages":[{"role":"user","content":"` + strings.Repeat("hello ", 12000) + `"}]}`)
+	want := util.BuildPromptTextForEngine("id", body, "vllm")
+	for _, strategy := range []types.RoutingAlgorithm{routing.RouterRandom, routing.RouterLeastRequest, routing.RouterLeastRequestTopK} {
+		t.Run(string(strategy), func(t *testing.T) {
+			ctx := types.NewRoutingContext(context.Background(), strategy, "bench", "", "id", "")
+			defer ctx.Delete()
+			ctx.ReqPath = PathChatCompletions
+			ctx.Engine = "vllm"
+			ctx.InitReqBody(body)
+			setPromptText(ctx, "id", body, false, strategy)
+			ctx.SetReqBody([]byte(`{"model":"rewritten"}`))
+			require.Equal(t, want.Plain, ctx.PromptText())
+			require.Equal(t, want.Key, ctx.PrefixText())
+		})
+	}
+}
+
+func TestChatModelDetachedFromBody(t *testing.T) {
+	body := []byte(`{"model":"bench","messages":[{"role":"user","content":"hello"}]}`)
+	model, _, _, errRes := validateChatRequestWithMeta("id", PathChatCompletions, body, utils.User{})
+	require.Nil(t, errRes)
+	clear(body)
+	require.Equal(t, "bench", model)
 }
