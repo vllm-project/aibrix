@@ -245,7 +245,13 @@ func (a *DefaultAutoScaler) ComputeDesiredReplicas(ctx context.Context, request 
 	// collected serially, so a fresh budget per source would let N sources spend N times
 	// that budget and outlive the reconcile deadline (#3605). Each source still caps its
 	// own scrape at the per-source budget; this deadline caps the sum.
-	collectCtx, cancelCollect := context.WithTimeout(ctx, a.collectBudget)
+	budget := a.collectBudget
+	if budget <= 0 {
+		// Only a struct built without NewDefaultAutoScaler can get here; fall back to the
+		// default rather than collecting with no deadline at all.
+		budget = DefaultCollectBudget
+	}
+	collectCtx, cancelCollect := context.WithTimeout(ctx, budget)
 	defer cancelCollect()
 
 	for _, metricSource := range metricsSources {
