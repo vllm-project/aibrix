@@ -130,10 +130,16 @@ func assertPDDisaggregationAfterPodDeletion(t *testing.T, roleLabel, modelName, 
 	podToDelete := rolePods.Items[0].Name
 	t.Logf("deleting %s pod for model %s: %s", roleLabel, modelName, podToDelete)
 
+	// The pod's object is held after the delete: these roles are stateful, so the replacement has
+	// the deleted pod's name and could otherwise come up, and be routed to, while the requests
+	// below are still checking that the deleted pod is not.
+	releasePod := holdPodForDeletion(t, k8sClient, "default", podToDelete)
 	require.NoError(t, k8sClient.CoreV1().Pods("default").Delete(ctx, podToDelete, v1.DeleteOptions{}))
 	forgetPDRoutingReadiness(modelName)
 
 	t.Cleanup(func() {
+		// The checks are done, so let the pod go and the replacement come up.
+		releasePod()
 		validateAllPodsAreReady(t, k8sClient, initialCount, modelPodsSelector)
 		// Forgotten again so the wait below is a real one, whatever ran since the delete.
 		forgetPDRoutingReadiness(modelName)

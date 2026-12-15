@@ -155,10 +155,15 @@ func TestPDDisaggregationVLLMBucketDecodeDownFallbackToCombined(t *testing.T) {
 
 	podToDelete := decodePods.Items[0].Name
 	t.Logf("deleting medium-storm decode pod: %s", podToDelete)
+	// The pod's object is held after the delete, so its replacement, which has the same name,
+	// cannot come up and take the medium prompt back from the combined pod before the check below.
+	releasePod := holdPodForDeletion(t, k8sClient, "default", podToDelete)
 	require.NoError(t, k8sClient.CoreV1().Pods("default").Delete(ctx, podToDelete, v1.DeleteOptions{}))
 	forgetPDRoutingReadiness(modelNameVLLMBucket)
 
 	t.Cleanup(func() {
+		// The checks are done, so let the pod go and the replacement come up.
+		releasePod()
 		validateAllPodsAreReady(t, k8sClient, initialCount, mediumStormPodsSelector)
 		// Forgotten again so the wait below is a real one, whatever ran since the delete.
 		forgetPDRoutingReadiness(modelNameVLLMBucket)
