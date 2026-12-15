@@ -34,4 +34,9 @@ const (
 	// memory. A value of 0 (or negative) disables the cap, restoring the previous
 	// unbounded behavior.
 	EnvGatewayMaxResponseBodyBytes = "AIBRIX_GATEWAY_MAX_RESPONSE_BODY_BYTES"
+
+	// EnvPerfCollectorEnabled opts the gateway into strategy-independent Phase 0
+	// performance telemetry (native Prometheus metrics). Default false: zero
+	// per-request collector callbacks or aibrix_perf_* series.
+	EnvPerfCollectorEnabled = "AIBRIX_PERF_COLLECTOR_ENABLED"
 )

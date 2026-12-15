@@ -114,6 +114,13 @@ type TokenUsage struct {
 	TotalTokens      int64
 }
 
+// tokenPresence records whether a response's usage payload explicitly included
+// input or output token counts (distinguishing an omitted field from a genuine 0).
+type tokenPresence struct {
+	hasInput  bool
+	hasOutput bool
+}
+
 // streamBufferOverflow is stored in streamBuffers (in place of the actual trailing bytes)
 // to mark that a request's current SSE line grew past maxStreamBufferSize. It is a
 // zero-length, non-nil slice, which is otherwise never stored (the normal path only stores
@@ -128,6 +135,14 @@ var streamBufferOverflow = []byte{}
 // stream_options.continuous_usage_stats where every chunk carries a running count, is
 // kept until then so the request is not finalized while it is still generating.
 func processStreamingResponse(requestID string, bodyBytes []byte, endOfStream bool) (TokenUsage, bool, *extProcPb.ProcessingResponse) {
+	return processStreamingResponseWithPresence(requestID, bodyBytes, endOfStream, nil)
+}
+
+func processStreamingResponseWithPresence(requestID string, bodyBytes []byte, endOfStream bool, presence *tokenPresence) (TokenUsage, bool, *extProcPb.ProcessingResponse) {
+	var localPresence tokenPresence
+	if presence == nil {
+		presence = &localPresence
+	}
 	var usage TokenUsage
 	seenUsage := false
 	if v, ok := streamUsage.Load(requestID); ok {
@@ -261,10 +276,10 @@ func processStreamingResponse(requestID string, bodyBytes []byte, endOfStream bo
 						"malformed JSON in SSE stream", "", "")
 				}
 
-				if eventUsage, ok, isFinal := parseSSEUsage(jsonBytes, usage); ok {
+				if eventUsage, ok, isFinal, eventPresence := parseSSEUsage(jsonBytes, usage, *presence); ok {
 					// Counts are cumulative, not increments. Anthropic message deltas
 					// retain input usage from message_start when only output is reported.
-					usage, seenUsage = eventUsage, true
+					usage, seenUsage, *presence = eventUsage, true, eventPresence
 					if isFinal {
 						final = true
 					}
@@ -284,7 +299,7 @@ func processStreamingResponse(requestID string, bodyBytes []byte, endOfStream bo
 // whether the event carries usage; final reports whether it is the stream's final
 // usage rather than a running count. Anthropic deltas retain counts omitted
 // from that event; other response formats report complete usage snapshots.
-func parseSSEUsage(jsonBytes []byte, previous TokenUsage) (usage TokenUsage, ok bool, final bool) {
+func parseSSEUsage(jsonBytes []byte, previous TokenUsage, prevPresence tokenPresence) (usage TokenUsage, ok bool, final bool, presence tokenPresence) {
 	// Anthropic streams split usage between message_start.message.usage and
 	// message_delta.usage. Deltas are cumulative and may omit input_tokens;
 	// preserve absent counts while allowing an explicitly reported zero to replace them.
@@ -295,6 +310,7 @@ func parseSSEUsage(jsonBytes []byte, previous TokenUsage) (usage TokenUsage, ok 
 		usagePath = "message.usage"
 	case "message_delta":
 		usage = previous
+		presence = prevPresence
 	}
 	usageResult := gjson.GetBytes(jsonBytes, usagePath)
 	if !usageResult.Exists() {
@@ -302,7 +318,7 @@ func parseSSEUsage(jsonBytes []byte, previous TokenUsage) (usage TokenUsage, ok 
 		usageResult = gjson.GetBytes(jsonBytes, "response.usage")
 	}
 	if !usageResult.Exists() || !usageResult.IsObject() {
-		return usage, false, false
+		return usage, false, false, presence
 	}
 	switch eventType {
 	case "message_start":
@@ -323,20 +339,24 @@ func parseSSEUsage(jsonBytes []byte, previous TokenUsage) (usage TokenUsage, ok 
 	// zero count is a semantically valid value.
 	if pt := usageResult.Get("prompt_tokens"); pt.Exists() {
 		usage.PromptTokens = pt.Int()
+		presence.hasInput = pt.Type == gjson.Number
 	} else if it := usageResult.Get("input_tokens"); it.Exists() {
 		usage.PromptTokens = it.Int()
+		presence.hasInput = it.Type == gjson.Number
 	}
 	if ct := usageResult.Get("completion_tokens"); ct.Exists() {
 		usage.CompletionTokens = ct.Int()
+		presence.hasOutput = ct.Type == gjson.Number
 	} else if ot := usageResult.Get("output_tokens"); ot.Exists() {
 		usage.CompletionTokens = ot.Int()
+		presence.hasOutput = ot.Type == gjson.Number
 	}
 	if tt := usageResult.Get("total_tokens"); tt.Exists() && tt.Type != gjson.Null {
 		usage.TotalTokens = tt.Int()
 	} else {
 		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	}
-	return usage, true, final
+	return usage, true, final, presence
 }
 
 func newEmptyResponseBodyResponse() *extProcPb.ProcessingResponse {
@@ -363,13 +383,13 @@ func reuseOrNewEmptyResponseBody(slot **extProcPb.ProcessingResponse) *extProcPb
 // does not finalize cache bookkeeping or release routerCtx. Process owns that
 // lifecycle and keeps the context valid until its final deferred cleanup.
 func (s *Server) HandleResponseBody(ctx context.Context, routerCtx *types.RoutingContext, requestID string, req *extProcPb.ProcessingRequest, user utils.User, rpm int64, model string, stream bool, hasCompleted bool) (*extProcPb.ProcessingResponse, bool, TokenUsage) {
-	return s.handleResponseBody(ctx, routerCtx, requestID, req, user, rpm, model, stream, hasCompleted, nil)
+	return s.handleResponseBody(ctx, routerCtx, requestID, req, user, rpm, model, stream, hasCompleted, nil, nil)
 }
 
 // handleResponseBody implements HandleResponseBody, lazily initializing and
 // reusing *passThroughSlot (when passThroughSlot is non-nil) for unchanged
 // pass-through chunks that emit no headers or body edits.
-func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.RoutingContext, requestID string, req *extProcPb.ProcessingRequest, user utils.User, rpm int64, model string, stream bool, hasCompleted bool, passThroughSlot **extProcPb.ProcessingResponse) (*extProcPb.ProcessingResponse, bool, TokenUsage) {
+func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.RoutingContext, requestID string, req *extProcPb.ProcessingRequest, user utils.User, rpm int64, model string, stream bool, hasCompleted bool, passThroughSlot **extProcPb.ProcessingResponse, presence *tokenPresence) (*extProcPb.ProcessingResponse, bool, TokenUsage) {
 	if routerCtx == nil {
 		return util.GenerateErrorResponse(
 			envoyTypePb.StatusCode_InternalServerError,
@@ -399,7 +419,7 @@ func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.Routin
 	if stream {
 		var streamRes *extProcPb.ProcessingResponse
 		var final bool
-		usage, final, streamRes = processStreamingResponse(requestID, b.ResponseBody.GetBody(), b.ResponseBody.EndOfStream)
+		usage, final, streamRes = processStreamingResponseWithPresence(requestID, b.ResponseBody.GetBody(), b.ResponseBody.EndOfStream, presence)
 		if streamRes != nil {
 			if streamRes.GetImmediateResponse() != nil {
 				routerCtx.RespError = true
@@ -413,7 +433,7 @@ func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.Routin
 		}
 	} else {
 		if isLanguageRequest(routerCtx.ReqPath) {
-			processingRes, complete, usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens = processLanguageResponseWithPassThrough(requestID, b, passThroughSlot)
+			processingRes, complete, usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens = processLanguageResponseWithPassThrough(requestID, b, passThroughSlot, presence)
 			if processingRes != nil {
 				if processingRes.GetImmediateResponse() != nil {
 					routerCtx.RespError = true
@@ -555,11 +575,11 @@ func passThroughOversizeResponse(requestID string, b *extProcPb.ProcessingReques
 
 // processLanguageResponse processes output response for /chatcompletions, /completions, /responses and /embedding endpoints.
 func processLanguageResponse(requestID string, b *extProcPb.ProcessingRequest_ResponseBody) (processingRes *extProcPb.ProcessingResponse, complete bool, promptTokens, completionTokens, totalTokens int64) {
-	return processLanguageResponseWithPassThrough(requestID, b, nil)
+	return processLanguageResponseWithPassThrough(requestID, b, nil, nil)
 }
 
 // nolint:nakedret
-func processLanguageResponseWithPassThrough(requestID string, b *extProcPb.ProcessingRequest_ResponseBody, passThroughSlot **extProcPb.ProcessingResponse) (processingRes *extProcPb.ProcessingResponse, complete bool, promptTokens, completionTokens, totalTokens int64) {
+func processLanguageResponseWithPassThrough(requestID string, b *extProcPb.ProcessingRequest_ResponseBody, passThroughSlot **extProcPb.ProcessingResponse, presence *tokenPresence) (processingRes *extProcPb.ProcessingResponse, complete bool, promptTokens, completionTokens, totalTokens int64) {
 	var res *OpenAIResponse
 	// Retrieve or create the per-request buffer, keyed by request ID. Load first so a fresh
 	// &bytes.Buffer{} is not allocated and immediately discarded on every chunk after the first:
@@ -668,6 +688,10 @@ func processLanguageResponseWithPassThrough(requestID string, b *extProcPb.Proce
 			completionTokens = *res.Usage.CompletionTokens
 		} else if res.Usage.OutputTokens != nil {
 			completionTokens = *res.Usage.OutputTokens
+		}
+		if presence != nil {
+			presence.hasInput = res.Usage.PromptTokens != nil || res.Usage.InputTokens != nil
+			presence.hasOutput = res.Usage.CompletionTokens != nil || res.Usage.OutputTokens != nil
 		}
 		if res.Usage.TotalTokens != nil {
 			totalTokens = *res.Usage.TotalTokens
