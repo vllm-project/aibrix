@@ -1179,6 +1179,15 @@ aibrix_gateway_ready_replicas{deployment_mode="encode",engine="sglang",gpu_type=
 aibrix_gateway_ready_replicas{deployment_mode="prefill",engine="sglang",gpu_type="nvidia-l4",model="qwen-pd",serving_config="qwen-ss"} 1
 `
 	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(expected)))
+
+	require.Equal(t, TelemetryDeploymentModeAggregated, PodRequestDeploymentMode(makeReadyReplicasPod("agg-0", "m", "10.0.0.1", true, nil)))
+	require.Equal(t, TelemetryDeploymentModeDisaggregated, PodRequestDeploymentMode(makeReadyReplicasPod("pd-0", "m", "10.0.0.2", true, map[string]string{
+		"roleset-name": "qwen-pd",
+		"role-name":    "prefill",
+	})))
+	require.Equal(t, TelemetryDeploymentModeDisaggregated, PodRequestDeploymentMode(makeReadyReplicasPod("epd-0", "m", "10.0.0.3", true, map[string]string{
+		"role-name": "encode",
+	})))
 }
 
 func TestReadyReplicasCollector_ModelClaimRealScrapeAndEngineResolution(t *testing.T) {
