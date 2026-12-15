@@ -36,6 +36,9 @@ Inference engines
   and the `TensorRT-LLM quickstart <https://github.com/vllm-project/aibrix/tree/main/samples/quickstart/tensorrt>`__.
 - **vLLM Ascend** serves models on Ascend NPUs.
   See the `vLLM Ascend deployment sample <https://github.com/vllm-project/aibrix/tree/main/samples/vllm-ascend>`__.
+- **vLLM on Hygon HCU** serves models on Hygon HCUs managed by HAMi.
+  See the `Hygon HCU (HAMi) sample <https://github.com/vllm-project/aibrix/tree/main/samples/vllm-hygon>`__,
+  which also compares prefix-cache routing with direct Service access.
 - **xDiT** serves image and video generation models using a patched xDiT build.
   See the `xDiT deployment sample <https://github.com/vllm-project/aibrix/tree/main/samples/multimodality/xDiT>`__.
 
