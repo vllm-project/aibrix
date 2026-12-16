@@ -26,6 +26,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/constants"
@@ -532,4 +533,546 @@ func histogramBucketCount(t *testing.T, reg *prometheus.Registry, metricName str
 		}
 	}
 	return 0
+}
+
+func TestPerformanceCollector_CachedTokensNormalizationAndPDAuthoritative(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	pc := NewPerformanceCollector(Config{Enabled: true, Registerer: reg}, &stubTelemetryResolverCache{
+		servingConfig: "tp2-awq",
+		gpuType:       "nvidia-h100-80gb-hbm3",
+		engine:        "vllm",
+	})
+	defer pc.Close()
+
+	aggPod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "agg-1", Namespace: "default"}}
+	decodePod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "decode-1",
+			Namespace: "default",
+			Labels:    map[string]string{"roleset-name": "rs-1", "stormservice.orchestration.aibrix.ai/role-name": "decode"},
+		},
+	}
+
+	// 1. OpenAI inclusive (/v1/chat/completions): 100 input, 40 cached => 60 computed, 100 paired denominator.
+	rctxChat := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "req-chat", "")
+	defer rctxChat.Delete()
+	rctxChat.ReqPath = "/v1/chat/completions"
+	rctxChat.SetTargetPod(aggPod)
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx:       rctxChat,
+		Model:           "m1",
+		Status:          CompletionSuccess,
+		InputTokens:     100,
+		OutputTokens:    20,
+		HasInputTokens:  true,
+		HasOutputTokens: true,
+		CachedTokens:    40,
+		HasCachedTokens: true,
+	})
+
+	// 2. OpenAI /v1/responses missing cached_tokens: must NOT increment input_with_cache_metrics.
+	rctxResp := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "req-resp", "")
+	defer rctxResp.Delete()
+	rctxResp.ReqPath = "/v1/responses"
+	rctxResp.SetTargetPod(aggPod)
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx:       rctxResp,
+		Model:           "m1",
+		Status:          CompletionSuccess,
+		InputTokens:     50,
+		OutputTokens:    10,
+		HasInputTokens:  true,
+		HasOutputTokens: true,
+	})
+
+	// 3. Invalid cached_tokens > input_tokens: must NOT clamp to 0; records invalid observation.
+	rctxInvalid := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "req-invalid", "")
+	defer rctxInvalid.Delete()
+	rctxInvalid.ReqPath = "/v1/completions"
+	rctxInvalid.SetTargetPod(aggPod)
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx:       rctxInvalid,
+		Model:           "m1",
+		Status:          CompletionSuccess,
+		InputTokens:     30,
+		OutputTokens:    5,
+		HasInputTokens:  true,
+		HasOutputTokens: true,
+		CachedTokens:    45,
+		HasCachedTokens: true,
+	})
+
+	// 4. Anthropic disjoint (/v1/messages): input=10, cache_creation=20, cache_read=70 => total=100, computed=30, cached=70.
+	rctxAnth := types.NewRoutingContext(context.Background(), "random", "m-anth", "hi", "req-anth", "")
+	defer rctxAnth.Delete()
+	rctxAnth.ReqPath = "/v1/messages"
+	rctxAnth.SetTargetPod(aggPod)
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx:                rctxAnth,
+		Model:                    "m-anth",
+		Status:                   CompletionSuccess,
+		InputTokens:              10,
+		OutputTokens:             15,
+		HasInputTokens:           true,
+		HasOutputTokens:          true,
+		CachedTokens:             70,
+		HasCachedTokens:          true,
+		CacheCreationTokens:      20,
+		HasCacheCreationTokens:   true,
+		DisjointCacheInputTokens: true,
+	})
+
+	// 5. Disaggregated PD (#3873): decode pod reports bogus 100% hit (cached=100), prefill pod reports real cold miss (0).
+	rctxPDMiss := types.NewRoutingContext(context.Background(), types.RouterPD, "m-pd", "hi", "req-pd-miss", "")
+	defer rctxPDMiss.Delete()
+	rctxPDMiss.ReqPath = "/v1/chat/completions"
+	rctxPDMiss.PrefillStartTime = time.Now().Add(-50 * time.Millisecond)
+	rctxPDMiss.PDLeg().SetPrefillCachedTokens(0)
+	rctxPDMiss.SetTargetPod(decodePod)
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx:       rctxPDMiss,
+		Model:           "m-pd",
+		Status:          CompletionSuccess,
+		InputTokens:     100,
+		OutputTokens:    10,
+		HasInputTokens:  true,
+		HasOutputTokens: true,
+		CachedTokens:    100, // bogus decode-pod post-KV-transfer cached_tokens
+		HasCachedTokens: true,
+	})
+
+	// 6. Disaggregated PD (#3873): prefill pod omitted cached_tokens, decode pod reports 100 => must stay missing!
+	rctxPDNoPrefill := types.NewRoutingContext(context.Background(), types.RouterPD, "m-pd", "hi", "req-pd-missing", "")
+	defer rctxPDNoPrefill.Delete()
+	rctxPDNoPrefill.ReqPath = "/v1/chat/completions"
+	rctxPDNoPrefill.PrefillStartTime = time.Now().Add(-50 * time.Millisecond)
+	rctxPDNoPrefill.SetTargetPod(decodePod)
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx:       rctxPDNoPrefill,
+		Model:           "m-pd",
+		Status:          CompletionSuccess,
+		InputTokens:     80,
+		OutputTokens:    10,
+		HasInputTokens:  true,
+		HasOutputTokens: true,
+		CachedTokens:    80, // must be ignored!
+		HasCachedTokens: true,
+	})
+
+	// 7. Disaggregated PD (#3873): prefill pod reported malformed cached_tokens => must record invalid (not missing, not decode's 60).
+	rctxPDInvalid := types.NewRoutingContext(context.Background(), types.RouterPD, "m-pd", "hi", "req-pd-invalid", "")
+	defer rctxPDInvalid.Delete()
+	rctxPDInvalid.ReqPath = "/v1/chat/completions"
+	rctxPDInvalid.PrefillStartTime = time.Now().Add(-50 * time.Millisecond)
+	rctxPDInvalid.PDLeg().MarkPrefillCachedTokensInvalid()
+	rctxPDInvalid.SetTargetPod(decodePod)
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx:       rctxPDInvalid,
+		Model:           "m-pd",
+		Status:          CompletionSuccess,
+		InputTokens:     60,
+		OutputTokens:    10,
+		HasInputTokens:  true,
+		HasOutputTokens: true,
+		CachedTokens:    60, // decode-side count must be ignored
+		HasCachedTokens: true,
+	})
+
+	// Verify m1 (chat + resp + invalid): total input = 100+50+30 = 180, cached=40, computed=60, paired=100.
+	require.Equal(t, 180.0, counterValue(t, reg, "aibrix_perf_tokens_total", map[string]string{"model": "m1", "token_type": "input"}))
+	require.Equal(t, 40.0, counterValue(t, reg, "aibrix_perf_tokens_total", map[string]string{"model": "m1", "token_type": "cached_input"}))
+	require.Equal(t, 60.0, counterValue(t, reg, "aibrix_perf_tokens_total", map[string]string{"model": "m1", "token_type": "computed_input"}))
+	require.Equal(t, 100.0, counterValue(t, reg, "aibrix_perf_tokens_total", map[string]string{"model": "m1", "token_type": "input_with_cache_metrics"}))
+	require.Equal(t, 1.0, counterValue(t, reg, "aibrix_perf_field_observation_total", map[string]string{"model": "m1", "field": "cached_tokens", "source": "engine_usage", "status": "observed"}))
+	require.Equal(t, 1.0, counterValue(t, reg, "aibrix_perf_field_observation_total", map[string]string{"model": "m1", "field": "cached_tokens", "source": "engine_usage", "status": "missing"}))
+	require.Equal(t, 1.0, counterValue(t, reg, "aibrix_perf_field_observation_total", map[string]string{"model": "m1", "field": "cached_tokens", "source": "engine_usage", "status": "invalid"}))
+
+	// Verify Anthropic disjoint normalization.
+	require.Equal(t, 100.0, counterValue(t, reg, "aibrix_perf_tokens_total", map[string]string{"model": "m-anth", "token_type": "input"}))
+	require.Equal(t, 70.0, counterValue(t, reg, "aibrix_perf_tokens_total", map[string]string{"model": "m-anth", "token_type": "cached_input"}))
+	require.Equal(t, 30.0, counterValue(t, reg, "aibrix_perf_tokens_total", map[string]string{"model": "m-anth", "token_type": "computed_input"}))
+	require.Equal(t, 100.0, counterValue(t, reg, "aibrix_perf_tokens_total", map[string]string{"model": "m-anth", "token_type": "input_with_cache_metrics"}))
+
+	// Verify PD disaggregated (#3873): 0 cached (not 240!), 100 computed, 100 paired denominator, 1 observed + 1 missing + 1 invalid.
+	require.Equal(t, 240.0, counterValue(t, reg, "aibrix_perf_tokens_total", map[string]string{"model": "m-pd", "deployment_mode": "disaggregated", "token_type": "input"}))
+	require.Equal(t, 0.0, counterValue(t, reg, "aibrix_perf_tokens_total", map[string]string{"model": "m-pd", "deployment_mode": "disaggregated", "token_type": "cached_input"}))
+	require.Equal(t, 100.0, counterValue(t, reg, "aibrix_perf_tokens_total", map[string]string{"model": "m-pd", "deployment_mode": "disaggregated", "token_type": "computed_input"}))
+	require.Equal(t, 100.0, counterValue(t, reg, "aibrix_perf_tokens_total", map[string]string{"model": "m-pd", "deployment_mode": "disaggregated", "token_type": "input_with_cache_metrics"}))
+	require.Equal(t, 1.0, counterValue(t, reg, "aibrix_perf_field_observation_total", map[string]string{"model": "m-pd", "field": "cached_tokens", "source": "engine_usage", "status": "observed"}))
+	require.Equal(t, 1.0, counterValue(t, reg, "aibrix_perf_field_observation_total", map[string]string{"model": "m-pd", "field": "cached_tokens", "source": "engine_usage", "status": "missing"}))
+	require.Equal(t, 1.0, counterValue(t, reg, "aibrix_perf_field_observation_total", map[string]string{"model": "m-pd", "field": "cached_tokens", "source": "engine_usage", "status": "invalid"}))
+}
+
+func TestPerformanceCollector_EngineNativeMetrics(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	pc := NewPerformanceCollector(Config{Enabled: true, Registerer: reg}, &stubTelemetryResolverCache{
+		servingConfig: "tp2-awq",
+		gpuType:       "nvidia-h100-80gb-hbm3",
+		engine:        "vllm",
+	})
+	defer pc.Close()
+
+	aggPod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "agg-1", Namespace: "default"}}
+	decodePod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "decode-1",
+			Namespace: "default",
+			Labels:    map[string]string{"roleset-name": "rs-1", "stormservice.orchestration.aibrix.ai/role-name": "decode"},
+		},
+	}
+
+	// 1. Aggregated request with full vLLM engine_native metrics.
+	rctx1 := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "req-en-1", "")
+	defer rctx1.Delete()
+	rctx1.ReqPath = "/v1/chat/completions"
+	rctx1.SetTargetPod(aggPod)
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx:       rctx1,
+		Model:           "m1",
+		LoraAdapter:     "lora-a",
+		Status:          CompletionSuccess,
+		InputTokens:     50,
+		OutputTokens:    11,
+		HasInputTokens:  true,
+		HasOutputTokens: true,
+		EngineNative: &EngineNativeMetrics{
+			QueueTimeMs:           10,
+			HasQueueTimeMs:        true,
+			TimeToFirstTokenMs:    40,
+			HasTimeToFirstTokenMs: true,
+			GenerationTimeMs:      200,
+			HasGenerationTimeMs:   true,
+			MeanITLMs:             18.5,
+			HasMeanITLMs:          true,
+		},
+	})
+
+	// 2. Aggregated request with mean_itl_ms absent => fallback TPOT = 150 / (6-1) = 30ms.
+	rctx2 := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "req-en-2", "")
+	defer rctx2.Delete()
+	rctx2.ReqPath = "/v1/chat/completions"
+	rctx2.SetTargetPod(aggPod)
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx:       rctx2,
+		Model:           "m1",
+		Status:          CompletionSuccess,
+		InputTokens:     20,
+		OutputTokens:    6,
+		HasInputTokens:  true,
+		HasOutputTokens: true,
+		EngineNative: &EngineNativeMetrics{
+			QueueTimeMs:           5,
+			HasQueueTimeMs:        true,
+			TimeToFirstTokenMs:    25,
+			HasTimeToFirstTokenMs: true,
+			GenerationTimeMs:      150,
+			HasGenerationTimeMs:   true,
+		},
+	})
+
+	// 3. Single-token output (output=1) & MultiCandidate request without mean_itl_ms must NOT emit fallback TPOT.
+	rctxSingle := types.NewRoutingContext(context.Background(), "random", "m-single", "hi", "req-en-single", "")
+	defer rctxSingle.Delete()
+	rctxSingle.ReqPath = "/v1/chat/completions"
+	rctxSingle.SetTargetPod(aggPod)
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx:       rctxSingle,
+		Model:           "m-single",
+		Status:          CompletionSuccess,
+		InputTokens:     20,
+		OutputTokens:    1,
+		HasInputTokens:  true,
+		HasOutputTokens: true,
+		EngineNative: &EngineNativeMetrics{
+			QueueTimeMs:           2,
+			HasQueueTimeMs:        true,
+			TimeToFirstTokenMs:    18,
+			HasTimeToFirstTokenMs: true,
+			GenerationTimeMs:      0,
+			HasGenerationTimeMs:   true,
+		},
+	})
+
+	rctxMulti := types.NewRoutingContext(context.Background(), "random", "m-multi", "hi", "req-en-multi", "")
+	defer rctxMulti.Delete()
+	rctxMulti.ReqPath = "/v1/chat/completions"
+	rctxMulti.MultiCandidate = true
+	rctxMulti.SetTargetPod(aggPod)
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx:       rctxMulti,
+		Model:           "m-multi",
+		Status:          CompletionSuccess,
+		InputTokens:     20,
+		OutputTokens:    20,
+		HasInputTokens:  true,
+		HasOutputTokens: true,
+		EngineNative: &EngineNativeMetrics{
+			GenerationTimeMs:    200,
+			HasGenerationTimeMs: true,
+		},
+	})
+
+	// 4. Disaggregated PD: only decode-side generation_ms & tpot_ms recorded; queue/prefill/ttft skipped.
+	rctxPD := types.NewRoutingContext(context.Background(), types.RouterPD, "m-pd", "hi", "req-en-pd", "")
+	defer rctxPD.Delete()
+	rctxPD.ReqPath = "/v1/chat/completions"
+	rctxPD.PrefillStartTime = time.Now().Add(-50 * time.Millisecond)
+	rctxPD.SetTargetPod(decodePod)
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx:       rctxPD,
+		Model:           "m-pd",
+		Status:          CompletionSuccess,
+		InputTokens:     100,
+		OutputTokens:    10,
+		HasInputTokens:  true,
+		HasOutputTokens: true,
+		EngineNative: &EngineNativeMetrics{
+			QueueTimeMs:           3,
+			HasQueueTimeMs:        true,
+			TimeToFirstTokenMs:    7,
+			HasTimeToFirstTokenMs: true,
+			GenerationTimeMs:      120,
+			HasGenerationTimeMs:   true,
+			MeanITLMs:             12,
+			HasMeanITLMs:          true,
+		},
+	})
+
+	// 5. Non-generative endpoint (/v1/embeddings) emits no LLM latency histograms or field_observation.
+	rctxEmb := types.NewRoutingContext(context.Background(), "random", "m-emb", "hi", "req-emb", "")
+	defer rctxEmb.Delete()
+	rctxEmb.ReqPath = "/v1/embeddings"
+	rctxEmb.SetTargetPod(aggPod)
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx:      rctxEmb,
+		Model:          "m-emb",
+		Status:         CompletionSuccess,
+		InputTokens:    10,
+		HasInputTokens: true,
+		EngineNative: &EngineNativeMetrics{
+			QueueTimeMs:           5,
+			HasQueueTimeMs:        true,
+			TimeToFirstTokenMs:    10,
+			HasTimeToFirstTokenMs: true,
+		},
+	})
+
+	// Verify L5 decoupling (no lora_adapter on any new histogram) and 8 finite buckets each.
+	for _, metricName := range []string{
+		"aibrix_perf_ttft_ms",
+		"aibrix_perf_tpot_ms",
+		"aibrix_perf_engine_queue_wait_ms",
+		"aibrix_perf_prefill_ms",
+		"aibrix_perf_generation_ms",
+	} {
+		require.False(t, metricHasLabel(t, reg, metricName, "lora_adapter"), "%s must not include lora_adapter", metricName)
+		require.Equal(t, 8, histogramBucketCount(t, reg, metricName), "%s must have 8 finite buckets", metricName)
+	}
+
+	// Verify exact sums/counts on m1 (req1 + req2):
+	// queue=10+5=15, prefill=40+25=65, ttft=40+25=65 (time_to_first_token_ms directly, excluding queue_time_ms), gen=200+150=350, tpot=18.5+30=48.5.
+	require.Equal(t, uint64(2), histogramCountForLabels(t, reg, "aibrix_perf_ttft_ms", map[string]string{"model": "m1", "source": "engine_native"}))
+	require.InDelta(t, 65.0, histogramSumForLabels(t, reg, "aibrix_perf_ttft_ms", map[string]string{"model": "m1", "source": "engine_native"}), 1e-6)
+	require.Equal(t, uint64(2), histogramCountForLabels(t, reg, "aibrix_perf_tpot_ms", map[string]string{"model": "m1", "source": "engine_native"}))
+	require.InDelta(t, 48.5, histogramSumForLabels(t, reg, "aibrix_perf_tpot_ms", map[string]string{"model": "m1", "source": "engine_native"}), 1e-6)
+	require.InDelta(t, 15.0, histogramSumForLabels(t, reg, "aibrix_perf_engine_queue_wait_ms", map[string]string{"model": "m1"}), 1e-6)
+	require.InDelta(t, 65.0, histogramSumForLabels(t, reg, "aibrix_perf_prefill_ms", map[string]string{"model": "m1"}), 1e-6)
+	require.InDelta(t, 350.0, histogramSumForLabels(t, reg, "aibrix_perf_generation_ms", map[string]string{"model": "m1"}), 1e-6)
+
+	// Single-token & multi-candidate omitted TPOT.
+	require.Equal(t, uint64(1), histogramCountForLabels(t, reg, "aibrix_perf_ttft_ms", map[string]string{"model": "m-single", "source": "engine_native"}))
+	require.Equal(t, uint64(0), histogramCountForLabels(t, reg, "aibrix_perf_tpot_ms", map[string]string{"model": "m-single", "source": "engine_native"}))
+	require.Equal(t, uint64(0), histogramCountForLabels(t, reg, "aibrix_perf_tpot_ms", map[string]string{"model": "m-multi", "source": "engine_native"}))
+
+	// Disaggregated PD recorded generation_ms & tpot_ms only, zero queue/prefill/ttft.
+	require.Equal(t, uint64(1), histogramCountForLabels(t, reg, "aibrix_perf_generation_ms", map[string]string{"model": "m-pd", "deployment_mode": "disaggregated"}))
+	require.Equal(t, uint64(1), histogramCountForLabels(t, reg, "aibrix_perf_tpot_ms", map[string]string{"model": "m-pd", "deployment_mode": "disaggregated", "source": "engine_native"}))
+	require.Equal(t, uint64(0), histogramCountForLabels(t, reg, "aibrix_perf_ttft_ms", map[string]string{"model": "m-pd"}))
+	require.Equal(t, uint64(0), histogramCountForLabels(t, reg, "aibrix_perf_prefill_ms", map[string]string{"model": "m-pd"}))
+	require.Equal(t, uint64(0), histogramCountForLabels(t, reg, "aibrix_perf_engine_queue_wait_ms", map[string]string{"model": "m-pd"}))
+	require.Equal(t, 1.0, counterValue(t, reg, "aibrix_perf_field_observation_total", map[string]string{"model": "m-pd", "field": "engine_metrics", "source": "engine_native", "status": "observed"}))
+
+	// Embeddings emitted zero LLM histograms or engine_metrics field observations.
+	require.Equal(t, uint64(0), histogramCountForLabels(t, reg, "aibrix_perf_ttft_ms", map[string]string{"model": "m-emb"}))
+	require.Equal(t, 0.0, counterValue(t, reg, "aibrix_perf_field_observation_total", map[string]string{"model": "m-emb", "field": "engine_metrics", "source": "engine_native", "status": "observed"}))
+
+	// 6. Combined-pod PD (ResolvedStrategy="pd", PrefillStartTime unset) records cached_tokens and all 5 engine_native histograms.
+	rctxCombined := types.NewRoutingContext(context.Background(), types.RouterPD, "m-comb", "hi", "req-en-comb", "")
+	defer rctxCombined.Delete()
+	rctxCombined.ResolvedStrategy = string(types.RouterPD)
+	rctxCombined.ReqPath = "/v1/chat/completions"
+	rctxCombined.SetTargetPod(aggPod)
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx:       rctxCombined,
+		Model:           "m-comb",
+		Status:          CompletionSuccess,
+		InputTokens:     100,
+		OutputTokens:    10,
+		HasInputTokens:  true,
+		HasOutputTokens: true,
+		CachedTokens:    30,
+		HasCachedTokens: true,
+		EngineNative: &EngineNativeMetrics{
+			QueueTimeMs:           4,
+			HasQueueTimeMs:        true,
+			TimeToFirstTokenMs:    16,
+			HasTimeToFirstTokenMs: true,
+			GenerationTimeMs:      90,
+			HasGenerationTimeMs:   true,
+			MeanITLMs:             10,
+			HasMeanITLMs:          true,
+		},
+	})
+	require.Equal(t, 30.0, counterValue(t, reg, "aibrix_perf_tokens_total", map[string]string{"model": "m-comb", "token_type": "cached_input"}))
+	require.InDelta(t, 16.0, histogramSumForLabels(t, reg, "aibrix_perf_ttft_ms", map[string]string{"model": "m-comb", "source": "engine_native"}), 1e-6)
+	require.InDelta(t, 4.0, histogramSumForLabels(t, reg, "aibrix_perf_engine_queue_wait_ms", map[string]string{"model": "m-comb"}), 1e-6)
+	require.InDelta(t, 10.0, histogramSumForLabels(t, reg, "aibrix_perf_tpot_ms", map[string]string{"model": "m-comb", "source": "engine_native"}), 1e-6)
+
+	// 6b. time_to_first_token_ms without queue_time_ms still publishes aibrix_perf_ttft_ms{source="engine_native"}.
+	rctxNoQueue := types.NewRoutingContext(context.Background(), "random", "m-noq", "hi", "req-en-noq", "")
+	defer rctxNoQueue.Delete()
+	rctxNoQueue.ReqPath = "/v1/chat/completions"
+	rctxNoQueue.SetTargetPod(aggPod)
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx:       rctxNoQueue,
+		Model:           "m-noq",
+		Status:          CompletionSuccess,
+		InputTokens:     30,
+		OutputTokens:    5,
+		HasInputTokens:  true,
+		HasOutputTokens: true,
+		EngineNative: &EngineNativeMetrics{
+			TimeToFirstTokenMs:    22,
+			HasTimeToFirstTokenMs: true,
+		},
+	})
+	require.InDelta(t, 22.0, histogramSumForLabels(t, reg, "aibrix_perf_ttft_ms", map[string]string{"model": "m-noq", "source": "engine_native"}), 1e-6)
+	require.Equal(t, uint64(0), histogramCountForLabels(t, reg, "aibrix_perf_engine_queue_wait_ms", map[string]string{"model": "m-noq"}))
+
+	// 7. Disaggregated PD where decode "metrics" contains only queue/prefill (no generation/mean_itl) => engine_metrics status="missing".
+	rctxPDOnlyPrefillFields := types.NewRoutingContext(context.Background(), types.RouterPD, "m-pd-empty", "hi", "req-en-pd-empty", "")
+	defer rctxPDOnlyPrefillFields.Delete()
+	rctxPDOnlyPrefillFields.ReqPath = "/v1/chat/completions"
+	rctxPDOnlyPrefillFields.PrefillStartTime = time.Now().Add(-20 * time.Millisecond)
+	rctxPDOnlyPrefillFields.SetTargetPod(decodePod)
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx:       rctxPDOnlyPrefillFields,
+		Model:           "m-pd-empty",
+		Status:          CompletionSuccess,
+		InputTokens:     50,
+		OutputTokens:    5,
+		HasInputTokens:  true,
+		HasOutputTokens: true,
+		EngineNative: &EngineNativeMetrics{
+			QueueTimeMs:           2,
+			HasQueueTimeMs:        true,
+			TimeToFirstTokenMs:    8,
+			HasTimeToFirstTokenMs: true,
+		},
+	})
+	require.Equal(t, 1.0, counterValue(t, reg, "aibrix_perf_field_observation_total", map[string]string{"model": "m-pd-empty", "field": "engine_metrics", "source": "engine_native", "status": "missing"}))
+
+	// 8. Disjoint Anthropic int64 overflow must mark cached_tokens invalid and NEVER panic Prometheus Counter.Add.
+	rctxOverflow := types.NewRoutingContext(context.Background(), "random", "m-ovf", "hi", "req-ovf", "")
+	defer rctxOverflow.Delete()
+	rctxOverflow.ReqPath = "/v1/messages"
+	rctxOverflow.SetTargetPod(aggPod)
+	require.NotPanics(t, func() {
+		pc.RecordCompletion(CompletionInput{
+			RouterCtx:                rctxOverflow,
+			Model:                    "m-ovf",
+			Status:                   CompletionSuccess,
+			InputTokens:              100,
+			OutputTokens:             5,
+			HasInputTokens:           true,
+			HasOutputTokens:          true,
+			CachedTokens:             math.MaxInt64,
+			HasCachedTokens:          true,
+			DisjointCacheInputTokens: true,
+		})
+		pc.RecordCompletion(CompletionInput{
+			RouterCtx:                rctxOverflow,
+			Model:                    "m-ovf",
+			Status:                   CompletionSuccess,
+			InputTokens:              100,
+			OutputTokens:             5,
+			HasInputTokens:           true,
+			HasOutputTokens:          true,
+			CacheCreationTokens:      math.MaxInt64,
+			HasCacheCreationTokens:   true,
+			DisjointCacheInputTokens: true,
+		})
+	})
+	require.Equal(t, 2.0, counterValue(t, reg, "aibrix_perf_field_observation_total", map[string]string{"model": "m-ovf", "field": "cached_tokens", "source": "engine_usage", "status": "invalid"}))
+	require.Equal(t, 0.0, counterValue(t, reg, "aibrix_perf_tokens_total", map[string]string{"model": "m-ovf", "token_type": "cached_input"}))
+}
+
+func histogramCountForLabels(t *testing.T, reg *prometheus.Registry, metricName string, wantLabels map[string]string) uint64 {
+	t.Helper()
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	var total uint64
+	for _, mf := range mfs {
+		if mf.GetName() != metricName {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			if matchLabels(m.GetLabel(), wantLabels) {
+				total += m.GetHistogram().GetSampleCount()
+			}
+		}
+	}
+	return total
+}
+
+func histogramSumForLabels(t *testing.T, reg *prometheus.Registry, metricName string, wantLabels map[string]string) float64 {
+	t.Helper()
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	var total float64
+	for _, mf := range mfs {
+		if mf.GetName() != metricName {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			if matchLabels(m.GetLabel(), wantLabels) {
+				total += m.GetHistogram().GetSampleSum()
+			}
+		}
+	}
+	return total
+}
+
+func matchLabels(got []*dto.LabelPair, want map[string]string) bool {
+	for k, v := range want {
+		found := false
+		for _, lp := range got {
+			if lp.GetName() == k && lp.GetValue() == v {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func counterValue(t *testing.T, reg *prometheus.Registry, metricName string, wantLabels map[string]string) float64 {
+	t.Helper()
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	var total float64
+	for _, mf := range mfs {
+		if mf.GetName() != metricName {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			if matchLabels(m.GetLabel(), wantLabels) {
+				total += m.GetCounter().GetValue()
+			}
+		}
+	}
+	return total
 }
