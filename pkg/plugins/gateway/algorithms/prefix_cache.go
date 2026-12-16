@@ -28,5 +28,5 @@ const RouterPrefixCachePreble = prefixcache.RouterPrefixCachePreble
 
 func init() {
 	Register(RouterPrefixCache, prefixcache.NewPrefixCacheRouter)
-	Register(RouterPrefixCachePreble, prefixcache.NewPrefixCacheAndLoadRouter)
+	Register(RouterPrefixCachePreble, prefixcache.NewPrefixCachePrebleRouter)
 }
