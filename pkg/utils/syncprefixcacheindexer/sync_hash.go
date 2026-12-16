@@ -18,6 +18,7 @@ package syncprefixcacheindexer
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"math/rand"
 	"sort"
@@ -294,6 +295,14 @@ func (s *SyncPrefixHashTable) Close() {
 // readyPods may be a shared read-only map (such as PodArray.KeySet) and must not
 // be modified.
 func (s *SyncPrefixHashTable) MatchPrefix(modelName string, loraID int64, tokens []byte, readyPods map[string]struct{}) (map[string]int, []uint64) {
+	return s.MatchPrefixWithCacheSalt(modelName, loraID, "", tokens, readyPods)
+}
+
+// MatchPrefixWithCacheSalt is MatchPrefix for a request carrying a cache_salt
+// that the engine keys its first block by (vLLM). The salt is folded into the
+// first block's hash as ProcessBlockStored does for that block's extra keys, so
+// the request matches only blocks stored under the same salt. "" is no salt.
+func (s *SyncPrefixHashTable) MatchPrefixWithCacheSalt(modelName string, loraID int64, cacheSalt string, tokens []byte, readyPods map[string]struct{}) (map[string]int, []uint64) {
 	ctx := ModelContext{
 		ModelName: modelName,
 		LoraID:    loraID,
@@ -302,7 +311,7 @@ func (s *SyncPrefixHashTable) MatchPrefix(modelName string, loraID int64, tokens
 	// Lock-free context lookup
 	value, exists := s.contextMap.Load(ctx)
 	if !exists {
-		return map[string]int{}, s.GetPrefixHashes(tokens)
+		return map[string]int{}, s.prefixHashes(tokens, s.blockSize, cacheSalt)
 	}
 
 	contextData := value.(*ContextData)
@@ -312,7 +321,7 @@ func (s *SyncPrefixHashTable) MatchPrefix(modelName string, loraID int64, tokens
 	if blockSize == 0 {
 		blockSize = s.blockSize
 	}
-	prefixHashes := s.prefixHashes(tokens, blockSize)
+	prefixHashes := s.prefixHashes(tokens, blockSize, cacheSalt)
 
 	// Check if marked for eviction (lock-free)
 	if contextData.markedForEviction.Load() {
@@ -470,6 +479,22 @@ func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 		parentAibrixHash = ph
 	}
 
+	// Encode the extra keys of the blocks to index before changing any state, so a
+	// key that cannot be encoded fails the event without indexing part of it.
+	encodedExtraKeys := make([][]byte, len(event.BlockHashes))
+	for i, engineBlockHash := range event.BlockHashes {
+		if _, exists := hashMapping.engineToAibrix[engineBlockHash]; exists {
+			continue
+		}
+		if extraKeys := blockExtraKeys(event, i); len(extraKeys) > 0 {
+			encoded, err := json.Marshal(extraKeys)
+			if err != nil {
+				return fmt.Errorf("encode extra keys of engine block %d: %w", engineBlockHash, err)
+			}
+			encodedExtraKeys[i] = encoded
+		}
+	}
+
 	for i, engineBlockHash := range event.BlockHashes {
 		// Check if already exists (idempotent)
 		if existingHash, exists := hashMapping.engineToAibrix[engineBlockHash]; exists {
@@ -485,6 +510,9 @@ func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 		// Compute AIBrix hash
 		blockTokens := s.getBlockTokens(event, i)
 		aibrixHash := s.computeHash(parentAibrixHash, blockTokens)
+		if encoded := encodedExtraKeys[i]; encoded != nil {
+			aibrixHash = s.computeExtraKeysHash(aibrixHash, encoded)
+		}
 		parentAibrixHash = aibrixHash
 
 		// Store mapping
@@ -842,10 +870,10 @@ func (s *SyncPrefixHashTable) removeBlockIndexEntries(ctx ModelContext, blocks [
 
 // GetPrefixHashes computes prefix hashes for given tokens
 func (s *SyncPrefixHashTable) GetPrefixHashes(tokens []byte) []uint64 {
-	return s.prefixHashes(tokens, s.blockSize)
+	return s.prefixHashes(tokens, s.blockSize, "")
 }
 
-func (s *SyncPrefixHashTable) prefixHashes(tokens []byte, blockSize int) []uint64 {
+func (s *SyncPrefixHashTable) prefixHashes(tokens []byte, blockSize int, cacheSalt string) []uint64 {
 	numBlocks := len(tokens) / blockSize
 	prefixHashes := make([]uint64, 0, numBlocks)
 	digest := xxhash.NewWithSeed(s.seed)
@@ -874,6 +902,10 @@ func (s *SyncPrefixHashTable) prefixHashes(tokens []byte, blockSize int) []uint6
 
 		// Compute hash for this block
 		currentHash := digest.Sum64()
+		if i == 0 && cacheSalt != "" {
+			encoded, _ := json.Marshal([]interface{}{cacheSalt}) // a string always encodes
+			currentHash = s.computeExtraKeysHash(currentHash, encoded)
+		}
 		prefixHashes = append(prefixHashes, currentHash)
 
 		// Update parent hash for next iteration
@@ -927,6 +959,33 @@ func (s *SyncPrefixHashTable) computeHash(parentHash uint64, blockTokens []byte)
 	binary.LittleEndian.PutUint64(parentHashBytes[:], parentHash)
 	_, _ = digest.Write(parentHashBytes[:])
 	_, _ = digest.Write(blockTokens)
+	return digest.Sum64()
+}
+
+// blockExtraKeys returns the inputs the engine hashed into block i besides its
+// tokens, without the adapter name (vLLM lists it first): adapter blocks are
+// already indexed in their own context.
+func blockExtraKeys(event BlockStored, i int) []interface{} {
+	if i >= len(event.ExtraKeys) {
+		return nil
+	}
+	keys := event.ExtraKeys[i]
+	if event.LoraName != "" && len(keys) > 0 && keys[0] == event.LoraName {
+		keys = keys[1:]
+	}
+	return keys
+}
+
+// computeExtraKeysHash folds a block's JSON-encoded extra keys into its hash, so
+// blocks the engine keyed by a multimodal item, cache_salt or prompt embeds are
+// not found by tokens alone. Later blocks chain from the result, as they do in
+// the engine.
+func (s *SyncPrefixHashTable) computeExtraKeysHash(blockHash uint64, encodedExtraKeys []byte) uint64 {
+	digest := xxhash.NewWithSeed(s.seed)
+	var blockHashBytes [8]byte
+	binary.LittleEndian.PutUint64(blockHashBytes[:], blockHash)
+	_, _ = digest.Write(blockHashBytes[:])
+	_, _ = digest.Write(encodedExtraKeys)
 	return digest.Sum64()
 }
 

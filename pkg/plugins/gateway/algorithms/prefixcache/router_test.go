@@ -22,11 +22,16 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	v1 "k8s.io/api/core/v1"
 
 	"github.com/vllm-project/aibrix/pkg/cache"
+	"github.com/vllm-project/aibrix/pkg/constants"
 	"github.com/vllm-project/aibrix/pkg/metrics"
 	"github.com/vllm-project/aibrix/pkg/types"
+	"github.com/vllm-project/aibrix/pkg/utils"
 	"github.com/vllm-project/aibrix/pkg/utils/prefixcacheindexer"
+	syncindexer "github.com/vllm-project/aibrix/pkg/utils/syncprefixcacheindexer"
 	"github.com/vllm-project/aibrix/pkg/utils/tokenizer"
 )
 
@@ -207,4 +212,127 @@ func TestPrefixCache_ScoreAll(t *testing.T) {
 
 	// Check polarity
 	assert.Equal(t, types.PolarityMost, prefixCacheRouter.Polarity())
+}
+
+func TestRequestCacheSalt(t *testing.T) {
+	for body, want := range map[string]string{
+		`{"model":"m","cache_salt":"tenant-a","messages":[]}`:           "tenant-a",
+		`{"model":"m","messages":[{"role":"user","content":"x"}]}`:      "",
+		`{"model":"m","cache_salt":null}`:                               "",
+		`{"model":"m","cache_salt":42}`:                                 "",
+		`{"model":"m","metadata":{"cache_salt":"nested"}}`:              "",
+		`{"model":"m","messages":[{"content":"\"cache_salt\":\"x\""}]}`: "",
+		``: "",
+	} {
+		assert.Equal(t, want, requestCacheSalt([]byte(body)), body)
+	}
+}
+
+func TestRunsOnSGLang(t *testing.T) {
+	sg := sglangPod("a", "10.0.0.1", "30000")
+	vl := sglangPod("b", "10.0.0.2", "8000")
+	vl.Labels = map[string]string{constants.ModelLabelEngine: "vllm"}
+	assert.True(t, runsOnSGLang([]*v1.Pod{sg}))
+	assert.False(t, runsOnSGLang([]*v1.Pod{vl}))
+	assert.False(t, runsOnSGLang(nil))
+	assert.False(t, runsOnSGLang([]*v1.Pod{sg, vl}), "a tie goes to vLLM, as in the tokenizer pool")
+}
+
+// An SGLang pod that cached a prompt under a cache_salt scores only for requests
+// with that salt.
+func TestKVSyncSGLangCacheSalt(t *testing.T) {
+	ids := []int{2001, 2002, 2003, 2004}
+	readyPods := []*v1.Pod{sglangPod("pod1", "10.0.0.1", "30000"), sglangPod("pod2", "10.0.0.2", "30000")}
+	store := cache.NewWithPodsForTest(readyPods, "sglang-model")
+
+	syncIndexer := syncindexer.NewSyncPrefixHashTable()
+	t.Cleanup(syncIndexer.Close)
+	require.NoError(t, syncIndexer.ProcessBlockStored(syncindexer.BlockStored{
+		BlockHashes: []int64{9000},
+		Tokens:      [][]byte{tokenizer.IntToByteArray(ids)},
+		ModelName:   "sglang-model",
+		LoraID:      -1,
+		SourcePod:   "default/pod1",
+		CacheSalt:   "tenant-a",
+	}))
+
+	k := &kvSyncPrefixCacheRouter{cache: store, syncIndexer: syncIndexer}
+	score := func(body string) float64 {
+		ctx := types.NewRoutingContext(context.Background(), RouterPrefixCache, "sglang-model", "", "req", "")
+		t.Cleanup(ctx.Delete)
+		ctx.ReqPath = "/v1/completions"
+		ctx.ReqBody = []byte(body)
+		// The tokens are given, as the tokenizer pool is not under test here.
+		ctx.SetPrefixTokens(tokenizer.IntToByteArray(ids))
+		scores, _, err := k.ScoreAll(ctx, &utils.PodArray{Pods: readyPods})
+		require.NoError(t, err)
+		return scores[0]
+	}
+
+	assert.InDelta(t, 100.0, score(`{"model":"sglang-model","prompt":"x","cache_salt":"tenant-a"}`), 0.01)
+	assert.Equal(t, 0.0, score(`{"model":"sglang-model","prompt":"x"}`))
+	assert.Equal(t, 0.0, score(`{"model":"sglang-model","prompt":"x","cache_salt":"tenant-b"}`))
+}
+
+func vllmPod(name, ip string) *v1.Pod {
+	pod := sglangPod(name, ip, "8000")
+	pod.Labels[constants.ModelLabelName] = "vllm-model"
+	pod.Labels[constants.ModelLabelEngine] = "vllm"
+	return pod
+}
+
+// vLLM salts the hash of a prompt's first block, which the index mirrors, so the
+// salt goes to the index with the tokens and the SGLang context scoping is left
+// to SGLang.
+func TestHashedCacheSalt(t *testing.T) {
+	k := &kvSyncPrefixCacheRouter{}
+	vllm := []*v1.Pod{vllmPod("a", "10.0.0.1")}
+	sglang := []*v1.Pod{sglangPod("b", "10.0.0.2", "30000")}
+	salt := func(body string, pods []*v1.Pod) string {
+		ctx := types.NewRoutingContext(context.Background(), RouterPrefixCache, "m", "", "req", "")
+		t.Cleanup(ctx.Delete)
+		ctx.ReqBody = []byte(body)
+		return k.hashedCacheSalt(ctx, pods)
+	}
+
+	assert.Equal(t, "tenant-a", salt(`{"model":"m","cache_salt":"tenant-a"}`, vllm))
+	assert.Equal(t, "", salt(`{"model":"m"}`, vllm))
+	assert.Equal(t, "", salt(`{"model":"m","cache_salt":"tenant-a"}`, sglang))
+}
+
+// A vLLM pod that cached a prompt under a cache_salt scores only for requests
+// with that salt, and a pod that cached it without one only for requests with
+// none.
+func TestKVSyncVLLMCacheSalt(t *testing.T) {
+	ids := []int{2001, 2002, 2003, 2004}
+	readyPods := []*v1.Pod{vllmPod("pod1", "10.0.0.1"), vllmPod("pod2", "10.0.0.2")}
+	store := cache.NewWithPodsForTest(readyPods, "vllm-model")
+
+	syncIndexer := syncindexer.NewSyncPrefixHashTable()
+	t.Cleanup(syncIndexer.Close)
+	for _, event := range []syncindexer.BlockStored{
+		{BlockHashes: []int64{9000}, SourcePod: "default/pod1", ExtraKeys: [][]interface{}{{"tenant-a"}}},
+		{BlockHashes: []int64{9001}, SourcePod: "default/pod2"},
+	} {
+		event.Tokens = [][]byte{tokenizer.IntToByteArray(ids)}
+		event.ModelName, event.LoraID, event.GroupIdx = "vllm-model", -1, -1
+		require.NoError(t, syncIndexer.ProcessBlockStored(event))
+	}
+
+	k := &kvSyncPrefixCacheRouter{cache: store, syncIndexer: syncIndexer}
+	scores := func(body string) []float64 {
+		ctx := types.NewRoutingContext(context.Background(), RouterPrefixCache, "vllm-model", "", "req", "")
+		t.Cleanup(ctx.Delete)
+		ctx.ReqPath = "/v1/completions"
+		ctx.ReqBody = []byte(body)
+		// The tokens are given, as the tokenizer pool is not under test here.
+		ctx.SetPrefixTokens(tokenizer.IntToByteArray(ids))
+		scores, _, err := k.ScoreAll(ctx, &utils.PodArray{Pods: readyPods})
+		require.NoError(t, err)
+		return scores
+	}
+
+	assert.InDeltaSlice(t, []float64{100, 0}, scores(`{"model":"vllm-model","prompt":"x","cache_salt":"tenant-a"}`), 0.01)
+	assert.InDeltaSlice(t, []float64{0, 100}, scores(`{"model":"vllm-model","prompt":"x"}`), 0.01)
+	assert.InDeltaSlice(t, []float64{0, 0}, scores(`{"model":"vllm-model","prompt":"x","cache_salt":"tenant-b"}`), 0.01)
 }
