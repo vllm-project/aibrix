@@ -92,18 +92,15 @@ func TestVLLMRequestSerialization(t *testing.T) {
 
 	addSpecialTokens := false
 	addGenerationPrompt := true
-	returnTokenStrs := false
 
 	request := struct {
 		Messages            []ChatMessage `json:"messages"`
 		AddSpecialTokens    *bool         `json:"add_special_tokens,omitempty"`
 		AddGenerationPrompt *bool         `json:"add_generation_prompt,omitempty"`
-		ReturnTokenStrs     *bool         `json:"return_token_strs,omitempty"`
 	}{
 		Messages:            messages,
 		AddSpecialTokens:    &addSpecialTokens,
 		AddGenerationPrompt: &addGenerationPrompt,
-		ReturnTokenStrs:     &returnTokenStrs,
 	}
 
 	// This is what the HTTP client does

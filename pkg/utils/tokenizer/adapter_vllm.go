@@ -64,14 +64,56 @@ func (va *vllmAdapter) SupportsChat() bool {
 	return true
 }
 
-// PrepareTokenizeRequest prepares a tokenize request for vLLM
+// vllmCompletionFields are the request fields vLLM's /tokenize takes for a
+// completion prompt.
+var vllmCompletionFields = []string{
+	"prompt",
+	"add_special_tokens",
+}
+
+// vllmChatFields are the chat request fields vLLM's /tokenize takes. They are the
+// fields its chat completions render the prompt from, so /tokenize returns the
+// prompt the engine prefills:
+//   - add_generation_prompt, continue_final_message and add_special_tokens are
+//     forwarded only as the request set them. vLLM rejects an explicit
+//     add_generation_prompt next to continue_final_message, as its chat
+//     completions do.
+//   - documents are rendered by RAG templates.
+//   - response_format is rendered by the Mistral and Kimi-K3 renderers.
+//   - media_io_kwargs sets how media are loaded (video fps and num_frames), so it
+//     changes how many placeholder tokens a multimodal prompt expands to.
+//   - tool_choice and parallel_tool_calls are rendered by the Kimi-K3 and Inkling
+//     renderers on chat completions. vLLM's /tokenize does not pass them to the
+//     renderer yet and ignores them; they are sent so the tokens follow once it does.
+var vllmChatFields = []string{
+	"messages",
+	"tools",
+	"add_special_tokens",
+	"add_generation_prompt",
+	"continue_final_message",
+	"chat_template",
+	"chat_template_kwargs",
+	"reasoning_effort",
+	"documents",
+	"response_format",
+	"mm_processor_kwargs",
+	"media_io_kwargs",
+	"tool_choice",
+	"parallel_tool_calls",
+}
+
+// PrepareTokenizeRequest prepares a tokenize request for vLLM. Request fields are
+// forwarded as the client sent them (see forwardFields); a completion prompt the
+// gateway built (input.Text) is sent as text.
 func (va *vllmAdapter) PrepareTokenizeRequest(input TokenizeInput) (interface{}, error) {
 	switch input.Type {
 	case CompletionInput:
+		if input.Fields != nil {
+			return forwardFields(va.model, input.Fields, vllmCompletionFields)
+		}
 		req := &vllmTokenizeCompletionRequest{
 			Prompt:           input.Text,
-			AddSpecialTokens: &input.AddSpecialTokens,
-			ReturnTokenStrs:  &input.ReturnTokenStrings,
+			AddSpecialTokens: input.AddSpecialTokens,
 		}
 		if va.model != "" {
 			req.Model = va.model
@@ -79,26 +121,7 @@ func (va *vllmAdapter) PrepareTokenizeRequest(input TokenizeInput) (interface{},
 		return req, nil
 
 	case ChatInput:
-		req := &vllmTokenizeChatRequest{
-			Messages:            input.Messages,
-			AddSpecialTokens:    &input.AddSpecialTokens,
-			AddGenerationPrompt: input.AddGenerationPrompt,
-			ReturnTokenStrs:     &input.ReturnTokenStrings,
-			Tools:               input.Tools,
-			ChatTemplate:        input.ChatTemplate,
-			ChatTemplateKwargs:  input.ChatTemplateKwargs,
-			ReasoningEffort:     input.ReasoningEffort,
-			Documents:           input.Documents,
-			MMProcessorKwargs:   input.MMProcessorKwargs,
-			// vLLM rejects it together with an explicit add_generation_prompt,
-			// as its chat completions do, so both are sent as the request set
-			// them, and left out when it did not.
-			ContinueFinalMessage: input.ContinueFinalMessage,
-		}
-		if va.model != "" {
-			req.Model = va.model
-		}
-		return req, nil
+		return forwardFields(va.model, input.Fields, vllmChatFields)
 
 	default:
 		return nil, fmt.Errorf("unsupported input type: %s", input.Type)

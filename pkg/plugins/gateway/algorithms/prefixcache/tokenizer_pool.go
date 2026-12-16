@@ -402,13 +402,12 @@ func (p *TokenizerPool) createOrUpdateTokenizer(model string, pods []*v1.Pod) to
 func (p *TokenizerPool) newHealthyTokenizer(model, endpoint, engine string) tokenizer.Tokenizer {
 	// Create remote tokenizer (outside of lock)
 	config := tokenizer.RemoteTokenizerConfig{
-		Engine:             engine,
-		Endpoint:           endpoint,
-		Model:              model,
-		Timeout:            p.config.Timeout,
-		MaxRetries:         3,
-		AddSpecialTokens:   true,
-		ReturnTokenStrings: false,
+		Engine:           engine,
+		Endpoint:         endpoint,
+		Model:            model,
+		Timeout:          p.config.Timeout,
+		MaxRetries:       3,
+		AddSpecialTokens: true,
 	}
 
 	tok, err := tokenizer.NewRemoteTokenizer(config)
