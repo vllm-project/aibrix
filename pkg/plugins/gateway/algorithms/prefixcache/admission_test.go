@@ -55,7 +55,7 @@ func TestPrefixCacheRouteIndexesOnlyAdmittedTarget(t *testing.T) {
 			mode = "kv-sync"
 		}
 		t.Run(mode+"/rejected", func(t *testing.T) {
-			r, pods := newPrefixContextRouter(t, tokenizer.NewCharacterTokenizer(), kvSync)
+			r, pods := newPrefixContextRouter(t, engineTokenizer{tokenizer.NewCharacterTokenizer()}, kvSync)
 			ctx := types.NewRoutingContext(context.Background(), RouterPrefixCache, "test-model", prompt, "rejected", "")
 			t.Cleanup(ctx.Delete)
 			var admitted []string
@@ -70,7 +70,7 @@ func TestPrefixCacheRouteIndexesOnlyAdmittedTarget(t *testing.T) {
 			assert.Empty(t, matchedPods(t, r, pods, "test-model", prompt), "a rejected request must not be indexed on any pod")
 		})
 		t.Run(mode+"/admitted", func(t *testing.T) {
-			r, pods := newPrefixContextRouter(t, tokenizer.NewCharacterTokenizer(), kvSync)
+			r, pods := newPrefixContextRouter(t, engineTokenizer{tokenizer.NewCharacterTokenizer()}, kvSync)
 			ctx := types.NewRoutingContext(context.Background(), RouterPrefixCache, "test-model", prompt, "admitted", "")
 			t.Cleanup(ctx.Delete)
 			ctx.SetTargetAdmitter(func(*v1.Pod) error { return nil })

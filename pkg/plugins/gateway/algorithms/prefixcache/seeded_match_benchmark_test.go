@@ -47,7 +47,7 @@ func newSeededMatchRouter(tb testing.TB, n int, kvSync bool) (*prefixCacheRouter
 			Status: v1.PodStatus{PodIP: fmt.Sprintf("10.0.%d.%d", i/256, i%256)},
 		}
 	}
-	tok := tokenizer.NewCharacterTokenizer()
+	tok := engineTokenizer{tokenizer.NewCharacterTokenizer()}
 	c := cache.NewWithPodsForTest(pods, "m1")
 	tb.Cleanup(c.Close)
 	r := &prefixCacheRouter{cache: c, tokenizer: tok}

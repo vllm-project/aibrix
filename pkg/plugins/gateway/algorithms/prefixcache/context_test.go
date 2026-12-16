@@ -223,20 +223,29 @@ func TestPrefixCacheRemoteTokenizationPreservesOptions(t *testing.T) {
 	}
 }
 
-type prefixChatFallbackTokenizer struct {
+type prefixChatTokenizer struct {
 	chatErr   error
+	textErr   error
+	chatCtx   context.Context // the context of the last chat tokenization
 	cancel    context.CancelFunc
 	textCalls int
 	chatCalls int
 }
 
-func (t *prefixChatFallbackTokenizer) TokenizeInputText(string) ([]byte, error) {
+func (t *prefixChatTokenizer) TokenizeInputText(string) ([]byte, error) {
 	t.textCalls++
+	if t.cancel != nil {
+		t.cancel()
+	}
+	if t.textErr != nil {
+		return nil, t.textErr
+	}
 	return tokenizer.IntToByteArray([]int{1, 2}), nil
 }
 
-func (t *prefixChatFallbackTokenizer) TokenizeWithOptions(context.Context, tokenizer.TokenizeInput) (*tokenizer.TokenizeResult, error) {
+func (t *prefixChatTokenizer) TokenizeWithOptions(ctx context.Context, _ tokenizer.TokenizeInput) (*tokenizer.TokenizeResult, error) {
 	t.chatCalls++
+	t.chatCtx = ctx
 	if t.cancel != nil {
 		t.cancel()
 	}
@@ -246,11 +255,25 @@ func (t *prefixChatFallbackTokenizer) TokenizeWithOptions(context.Context, token
 	return &tokenizer.TokenizeResult{Tokens: []int{1, 2}}, nil
 }
 
-func (t *prefixChatFallbackTokenizer) Detokenize(context.Context, []int) (string, error) {
+func (t *prefixChatTokenizer) Detokenize(context.Context, []int) (string, error) {
 	return "", nil
 }
 
-func TestPrefixCacheChatFallbackHonorsParentContext(t *testing.T) {
+// engineTokenizer lets a plain-text tokenizer stand in for the engine's remote tokenizer.
+// KV-sync routing skips prefix matching for any other tokenizer, because only the engine's
+// tokens match the blocks it reports. It is meant for plain-text prompts: a chat request
+// reaching it is an error.
+type engineTokenizer struct{ tokenizer.Tokenizer }
+
+func (engineTokenizer) TokenizeWithOptions(context.Context, tokenizer.TokenizeInput) (*tokenizer.TokenizeResult, error) {
+	return nil, errors.New("engineTokenizer does not apply chat templates")
+}
+
+func (engineTokenizer) Detokenize(context.Context, []int) (string, error) {
+	return "", errors.New("engineTokenizer does not detokenize")
+}
+
+func TestPrefixCacheChatTokenizeHonorsParentContext(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		chatErr    error
@@ -259,14 +282,14 @@ func TestPrefixCacheChatFallbackHonorsParentContext(t *testing.T) {
 		wantCancel bool
 	}{
 		{"success", nil, false, 0, false},
-		{"ordinary-error", errors.New("unsupported chat template"), false, 1, false},
-		{"independent-timeout", context.DeadlineExceeded, false, 1, false},
+		{"ordinary-error", errors.New("unsupported chat template"), false, 0, false},
+		{"independent-timeout", context.DeadlineExceeded, false, 0, false},
 		{"parent-canceled", context.Canceled, true, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			parent, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			tok := &prefixChatFallbackTokenizer{chatErr: tc.chatErr}
+			tok := &prefixChatTokenizer{chatErr: tc.chatErr}
 			if tc.cancel {
 				tok.cancel = cancel
 			}
@@ -288,10 +311,16 @@ func TestPrefixCacheChatFallbackHonorsParentContext(t *testing.T) {
 }
 
 // A local tokenizer implements only the original interface. A zero Context in a
-// legacy RoutingContext must retain its existing text-tokenization behavior.
+// legacy RoutingContext must retain its existing text-tokenization behavior. KV-sync
+// routing only tokenizes with the engine's tokenizer, so it gets one that has no
+// context-aware method either.
 func TestPrefixCacheLocalTokenizationCompatibility(t *testing.T) {
 	for _, kvSync := range []bool{false, true} {
-		router, pods := newPrefixContextRouter(t, tokenizer.NewCharacterTokenizer(), kvSync)
+		var tok = tokenizer.NewCharacterTokenizer()
+		if kvSync {
+			tok = engineTokenizer{tok}
+		}
+		router, pods := newPrefixContextRouter(t, tok, kvSync)
 		for _, operation := range prefixContextOperations {
 			for _, noContext := range []bool{false, true} {
 				ctx := types.NewRoutingContext(context.Background(), RouterPrefixCache, "test-model", "hello", "local-context-request", "")

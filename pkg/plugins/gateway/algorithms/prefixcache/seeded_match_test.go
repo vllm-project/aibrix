@@ -177,6 +177,20 @@ func TestSeededPrefixMatchDoesNotCacheFailures(t *testing.T) {
 			}
 			ctx := newSeededMatchContext("hello prefix")
 			defer ctx.Delete()
+			if kvSync {
+				// The KV-sync router does not fail the request on a tokenizer failure: it caches
+				// the empty result and routes without prefix matching, so no lookup is recorded
+				// and the tokenizer is not asked again for this request.
+				estimates, _, err := r.CandidateScores(ctx, pods)
+				require.NoError(t, err)
+				assert.Equal(t, []float64{0, 0, 0}, estimates)
+				require.Nil(t, ctx.SeededPrefixMatch(), "a failure leaves no lookup behind")
+				tok.fail = false
+				_, _, err = r.ScoreAll(ctx, pods)
+				require.NoError(t, err)
+				require.Nil(t, ctx.SeededPrefixMatch(), "the failed attempt is not retried within the request")
+				return
+			}
 			_, _, err := r.CandidateScores(ctx, pods)
 			assert.Error(t, err)
 			require.Nil(t, ctx.SeededPrefixMatch())
