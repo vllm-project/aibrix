@@ -316,7 +316,7 @@ func TestPrefixCacheChatTokenizeHonorsParentContext(t *testing.T) {
 // context-aware method either.
 func TestPrefixCacheLocalTokenizationCompatibility(t *testing.T) {
 	for _, kvSync := range []bool{false, true} {
-		var tok tokenizer.Tokenizer = tokenizer.NewCharacterTokenizer()
+		var tok = tokenizer.NewCharacterTokenizer()
 		if kvSync {
 			tok = engineTokenizer{tok}
 		}
