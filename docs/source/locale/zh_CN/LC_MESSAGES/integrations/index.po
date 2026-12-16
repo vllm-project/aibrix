@@ -94,11 +94,11 @@ msgid ""
 "**vLLM-Omni** serves multimodal models through the AIBrix gateway. See "
 "the :doc:`multimodal serving guide </features/gateway-routing/omni>` and"
 " the `Qwen2.5-Omni StormService sample <https://github.com/vllm-"
-"project/aibrix/tree/main/samples/vllm_omni/stormservice>`__."
+"project/aibrix/tree/main/samples/vllm-omni/stormservice>`__."
 msgstr ""
 "**vLLM-Omni** 通过 AIBrix 网关提供多模态推理服务。参见 :doc:`多模态服务指南 </features/gateway-"
 "routing/omni>` 和 `Qwen2.5-Omni StormService 示例 <https://github.com/vllm-"
-"project/aibrix/tree/main/samples/vllm_omni/stormservice>`__ 。"
+"project/aibrix/tree/main/samples/vllm-omni/stormservice>`__ 。"
 
 #: ../../source/integrations/index.rst:28
 msgid ""
@@ -146,6 +146,17 @@ msgstr ""
 "**vLLM Ascend** 在昇腾 NPU 上提供模型推理服务。参见 `vLLM Ascend 部署示例 "
 "<https://github.com/vllm-project/aibrix/tree/main/samples/vllm-"
 "ascend>`__ 。"
+
+#: ../../source/integrations/index.rst:39
+msgid ""
+"**vLLM on Hygon HCU** serves models on Hygon HCUs managed by HAMi. See "
+"the `Hygon HCU (HAMi) sample <https://github.com/vllm-"
+"project/aibrix/tree/main/samples/vllm-hygon>`__, which also compares "
+"prefix-cache routing with direct Service access."
+msgstr ""
+"**vLLM on Hygon HCU** 在由 HAMi 管理的海光 HCU 上提供模型推理服务。参见 `海光 HCU（HAMi）"
+"示例 <https://github.com/vllm-project/aibrix/tree/main/samples/vllm-"
+"hygon>`__ ，其中还对比了前缀缓存路由与直接访问 Service 的差异。"
 
 #: ../../source/integrations/index.rst:39
 msgid ""

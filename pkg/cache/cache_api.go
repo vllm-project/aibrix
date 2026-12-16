@@ -347,6 +347,14 @@ type PodQuarantineRegistry interface {
 	ClearPodQuarantineChecker(checker PodQuarantineChecker)
 }
 
+// PodTelemetryResolver is an optional Cache capability exposing the resolved
+// bounded telemetry labels for a (pod, model) pair.
+type PodTelemetryResolver interface {
+	ResolvedPodEngine(pod *v1.Pod, modelName string) string
+	ResolvedPodServingConfig(pod *v1.Pod, modelName, engine string) string
+	ResolvedPodGPUType(pod *v1.Pod) string
+}
+
 // ProfileCache defines operations for model profiles
 type ProfileCache interface {
 	// GetModelProfileByPod gets model profile for a pod

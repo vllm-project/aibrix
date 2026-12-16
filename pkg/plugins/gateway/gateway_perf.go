@@ -1,0 +1,402 @@
+/*
+Copyright 2026 The Aibrix Team.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package gateway
+
+import (
+	"bytes"
+	"math"
+	"net/http"
+	"strconv"
+	"strings"
+
+	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"github.com/tidwall/gjson"
+	"github.com/vllm-project/aibrix/pkg/cache"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/telemetry"
+)
+
+// perfResponseCapture holds per-stream response usage details and optional
+// engine-native metrics captured for performance telemetry. It lives inside
+// perfState and is passed as a nil pointer when the collector is disabled so
+// disabled streams pay zero capture or JSON-extraction cost.
+type perfResponseCapture struct {
+	hasInput                 bool
+	hasOutput                bool
+	cachedTokens             int64
+	hasCachedTokens          bool
+	cacheCreationTokens      int64
+	hasCacheCreationTokens   bool
+	disjointCacheInputTokens bool
+	engineNative             *telemetry.EngineNativeMetrics
+}
+
+// perfState holds per-stream performance telemetry bookkeeping for a single
+// ext_proc stream. Server.Process allocates it only when Server.perfCollector
+// is enabled; a nil pointer leaves every telemetry hook a zero-allocation no-op.
+type perfState struct {
+	model    string // resolved base model; non-empty once arrival was recorded
+	lora     string // resolved LoRA adapter label recorded at arrival
+	status   telemetry.CompletionStatus
+	capture  perfResponseCapture
+	recorded bool
+}
+
+// latch records status if no completion status has been latched yet. Nil-safe.
+func (p *perfState) latch(status telemetry.CompletionStatus) {
+	if p != nil && p.status == "" {
+		p.status = status
+	}
+}
+
+// latchCompletionStatus records the stream's first terminal telemetry status.
+// It is a nil-safe no-op when performance telemetry is disabled.
+func (st *processState) latchCompletionStatus(status telemetry.CompletionStatus) {
+	st.perf.latch(status)
+}
+
+// markError latches telemetry.CompletionError for the stream without mutating
+// routerCtx.RespError, keeping telemetry status decoupled from upstream-error
+// bookkeeping.
+func (st *processState) markError() {
+	st.perf.latch(telemetry.CompletionError)
+}
+
+// trackRequestArrival updates the in-flight model gauge for st and, when
+// performance telemetry is enabled, records the stream's single arrival event
+// once a known model has been resolved.
+func (s *Server) trackRequestArrival(st *processState) {
+	st.trackModelInFlight()
+	if s.perfCollector == nil || st.perf == nil || st.model == "" || st.perf.model != "" {
+		return
+	}
+	arrivedModel, arrivedLora := s.resolveArrivalModelLabels(st)
+	if arrivedModel != "" {
+		st.perf.model = arrivedModel
+		st.perf.lora = arrivedLora
+		s.perfCollector.RecordArrival(arrivedModel, arrivedLora)
+	}
+}
+
+// isKnownTelemetryModel reports whether model corresponds to a registered
+// model, LoRA adapter, or ModelClaim in the cache so unknown client-supplied
+// model strings cannot create unbounded Prometheus series.
+func (s *Server) isKnownTelemetryModel(model string) bool {
+	if model == "" {
+		return false
+	}
+	if s.cache == nil {
+		return true
+	}
+	if s.cache.HasModel(model) {
+		return true
+	}
+	if base, ok := s.cache.ModelBaseModel(model); ok && base != "" {
+		return true
+	}
+	if provider, ok := s.cache.(cache.ModelClaimBindingProvider); ok {
+		if _, _, found := provider.ModelClaimBinding(model); found {
+			return true
+		}
+	}
+	if provider, ok := s.cache.(cache.ModelClaimStatusProvider); ok {
+		if _, _, found := provider.ModelClaimStatus(model); found {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveArrivalModelLabels returns the canonical (base model, LoRA adapter)
+// label pair for st, or ("", "") when the model is unknown. Early validation
+// failures can return before HandleRequestBody sets routerCtx.BaseModel, so
+// cache.ModelBaseModel is consulted as a fallback to keep arrival and
+// completion labels conserved.
+func (s *Server) resolveArrivalModelLabels(st *processState) (model, loraAdapter string) {
+	if st.model == "" || !s.isKnownTelemetryModel(st.model) {
+		return "", ""
+	}
+	if st.routerCtx != nil {
+		if m := st.routerCtx.MetricModel(); m != "" {
+			return m, st.routerCtx.MetricLoraAdapter()
+		}
+	}
+	model = st.model
+	if s.cache != nil {
+		if base, ok := s.cache.ModelBaseModel(model); ok && base != "" && base != model {
+			return base, model
+		}
+	}
+	return model, ""
+}
+
+// perfCapture returns a pointer to the stream's response capture tracker when
+// performance telemetry is enabled, or nil when disabled so response-body
+// parsing skips all telemetry extraction.
+func (s *Server) perfCapture(st *processState) *perfResponseCapture {
+	if s.perfCollector == nil || st.perf == nil {
+		return nil
+	}
+	return &st.perf.capture
+}
+
+// shouldScanStreamingChunk reports whether bodyBytes should enter the SSE line
+// scanner for usage or (when telemetry is enabled) engine-native "metrics":
+// extraction. When capture is nil, the "metrics": pre-filter is skipped.
+// metricsOnly is true when scanning was triggered solely by `"metrics":` (no
+// `"usage"` or pending `[DONE]`), so malformed lines can be ignored without
+// altering client-visible stream behavior.
+func shouldScanStreamingChunk(bodyBytes []byte, seenUsage bool, capture *perfResponseCapture) (scan bool, hasUsageKey bool, metricsOnly bool) {
+	hasUsageKey = bytes.Contains(bodyBytes, []byte(`"usage"`))
+	if hasUsageKey {
+		return true, true, false
+	}
+	if seenUsage && bytes.Contains(bodyBytes, []byte("[DONE]")) {
+		return true, false, false
+	}
+	if capture != nil && bytes.Contains(bodyBytes, []byte(`"metrics":`)) {
+		return true, false, true
+	}
+	return false, false, false
+}
+
+// parseJSONInt64 parses r as an exact base-10 int64 JSON integer, rejecting
+// floats, scientific-notation overflows, and out-of-range decimal integers.
+func parseJSONInt64(r gjson.Result) (int64, bool) {
+	if r.Type != gjson.Number {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(strings.TrimSpace(r.Raw), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+// assignOptionalCacheInt updates target/present from r. Explicit JSON null
+// clears presence (missing); an unparseable, overflowing, or wrong-type value
+// (such as 12.5, 1e308, or "bad") records -1 with present=true so the collector
+// marks the observation invalid instead of silently dropping or truncating it.
+func assignOptionalCacheInt(r gjson.Result, target *int64, present *bool) bool {
+	if r.Type == gjson.Null {
+		*target = 0
+		*present = false
+		return false
+	}
+	if v, ok := parseJSONInt64(r); ok {
+		*target = v
+		*present = true
+		return true
+	}
+	*target = -1
+	*present = true
+	return true
+}
+
+// extractUsageCacheDetails extracts optional cached_tokens and Anthropic cache
+// read/creation fields from a parsed JSON "usage" object into capture.
+// OpenAI-inclusive fields (prompt_tokens_details / input_tokens_details) take
+// precedence so coexisting null Anthropic fields on OpenAI-compatible proxies
+// never flip an inclusive payload into disjoint mode.
+func extractUsageCacheDetails(usageResult gjson.Result, capture *perfResponseCapture) {
+	if capture == nil || !usageResult.Exists() || !usageResult.IsObject() {
+		return
+	}
+	if ct := usageResult.Get("prompt_tokens_details.cached_tokens"); ct.Exists() {
+		assignOptionalCacheInt(ct, &capture.cachedTokens, &capture.hasCachedTokens)
+		return
+	}
+	if ct := usageResult.Get("input_tokens_details.cached_tokens"); ct.Exists() {
+		assignOptionalCacheInt(ct, &capture.cachedTokens, &capture.hasCachedTokens)
+		return
+	}
+	if cr := usageResult.Get("cache_read_input_tokens"); cr.Exists() {
+		if assignOptionalCacheInt(cr, &capture.cachedTokens, &capture.hasCachedTokens) {
+			capture.disjointCacheInputTokens = true
+		}
+	}
+	if cc := usageResult.Get("cache_creation_input_tokens"); cc.Exists() {
+		if assignOptionalCacheInt(cc, &capture.cacheCreationTokens, &capture.hasCacheCreationTokens) {
+			capture.disjointCacheInputTokens = true
+		}
+	}
+}
+
+// extractEngineNativeMetrics parses optional vLLM per-request "metrics" timing
+// fields (top-level on /v1/chat/completions, /v1/completions, and non-streaming
+// /v1/responses, or nested under response.metrics on streaming /v1/responses
+// response.completed / response.incomplete events) from jsonBytes into capture.
+// Nil-safe and guarded by a literal `"metrics":` byte check so normal chunks
+// pay zero gjson overhead.
+func extractEngineNativeMetrics(jsonBytes []byte, capture *perfResponseCapture) {
+	if capture == nil || !bytes.Contains(jsonBytes, []byte(`"metrics":`)) {
+		return
+	}
+	m := gjson.GetBytes(jsonBytes, "metrics")
+	if !m.Exists() || !m.IsObject() {
+		m = gjson.GetBytes(jsonBytes, "response.metrics")
+		if !m.Exists() || !m.IsObject() {
+			return
+		}
+	}
+	var eng telemetry.EngineNativeMetrics
+	var anyValid bool
+	if v, ok := parseNonNegativeFiniteMetric(m.Get("queue_time_ms")); ok {
+		eng.QueueTimeMs = v
+		eng.HasQueueTimeMs = true
+		anyValid = true
+	}
+	if v, ok := parseNonNegativeFiniteMetric(m.Get("time_to_first_token_ms")); ok {
+		eng.TimeToFirstTokenMs = v
+		eng.HasTimeToFirstTokenMs = true
+		anyValid = true
+	}
+	if v, ok := parseNonNegativeFiniteMetric(m.Get("generation_time_ms")); ok {
+		eng.GenerationTimeMs = v
+		eng.HasGenerationTimeMs = true
+		anyValid = true
+	}
+	if v, ok := parseNonNegativeFiniteMetric(m.Get("mean_itl_ms")); ok {
+		eng.MeanITLMs = v
+		eng.HasMeanITLMs = true
+		anyValid = true
+	}
+	if anyValid {
+		capture.engineNative = &eng
+	}
+}
+
+// parseNonNegativeFiniteMetric returns (v, true) iff r is a finite, non-negative JSON number.
+func parseNonNegativeFiniteMetric(r gjson.Result) (float64, bool) {
+	if r.Type != gjson.Number {
+		return 0, false
+	}
+	v := r.Float()
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+// extractNonStreamingPerfCapture extracts cached_tokens and engine-native
+// "metrics" from a non-streaming response body when telemetry is enabled.
+func extractNonStreamingPerfCapture(finalBody []byte, capture *perfResponseCapture) {
+	if capture == nil {
+		return
+	}
+	if bytes.Contains(finalBody, []byte(`"usage"`)) {
+		extractUsageCacheDetails(gjson.GetBytes(finalBody, "usage"), capture)
+	}
+	extractEngineNativeMetrics(finalBody, capture)
+}
+
+// recordPerfCompletionOnce emits the stream's single telemetry completion event
+// using the exact (model, lora_adapter) recorded at arrival, enforcing 1:1
+// arrival/completion conservation across all exit paths.
+func (s *Server) recordPerfCompletionOnce(st *processState, usage TokenUsage, includeResponseCapture bool) {
+	if s.perfCollector == nil || st.perf == nil || st.perf.model == "" || st.perf.recorded {
+		return
+	}
+	st.perf.recorded = true
+
+	status := st.perf.status
+	if status == "" {
+		if st.isRespError || (st.routerCtx != nil && st.routerCtx.RespError) {
+			status = telemetry.CompletionError
+		} else if st.completed {
+			status = telemetry.CompletionSuccess
+		} else {
+			status = telemetry.CompletionError
+		}
+	}
+
+	in := telemetry.CompletionInput{
+		RouterCtx:   st.routerCtx,
+		Model:       st.perf.model,
+		LoraAdapter: st.perf.lora,
+		Status:      status,
+	}
+	if includeResponseCapture {
+		c := &st.perf.capture
+		in.InputTokens = usage.PromptTokens
+		in.OutputTokens = usage.CompletionTokens
+		in.HasInputTokens = c.hasInput
+		in.HasOutputTokens = c.hasOutput
+		in.CachedTokens = c.cachedTokens
+		in.HasCachedTokens = c.hasCachedTokens
+		in.CacheCreationTokens = c.cacheCreationTokens
+		in.HasCacheCreationTokens = c.hasCacheCreationTokens
+		in.DisjointCacheInputTokens = c.disjointCacheInputTokens
+		in.EngineNative = c.engineNative
+	}
+
+	s.perfCollector.RecordCompletion(in)
+}
+
+// latchResponseBodyErrorStatus latches telemetry.CompletionError when
+// response-body processing returns an ImmediateResponse with HTTP status >= 400.
+func latchResponseBodyErrorStatus(st *processState, resp *extProcPb.ProcessingResponse) {
+	if st.perf == nil {
+		return
+	}
+	if imm := resp.GetImmediateResponse(); imm != nil && int(imm.GetStatus().GetCode()) >= http.StatusBadRequest {
+		st.markError()
+	}
+}
+
+// latchImmediateResponseStatus maps an ext_proc ImmediateResponse to a
+// telemetry completion status.
+//
+// Status split (for tracked requests once a known model is resolved):
+//   - HTTP < 400 (for example, gateway-handled 2xx video endpoints): success.
+//   - HTTP >= 400 in response phases (response headers/body), or with PD
+//     prefill already started / HeaderErrorPDPrefill set: error (post-dispatch
+//     or inference failure).
+//   - All other request-phase HTTP >= 400 local replies (validation 400,
+//     external policy denial 403, rate-limit/inflight 429, no-ready-pods /
+//     routing 503): rejected (pre-inference gateway-local rejection).
+//     Requests rejected before a model is resolved (such as RequestHeaders
+//     API-key 401s) are not tracked and emit zero series.
+func (s *Server) latchImmediateResponseStatus(st *processState, imm *extProcPb.ImmediateResponse, immCode int) {
+	if s.perfCollector == nil || st.perf == nil {
+		return
+	}
+	if immCode < http.StatusBadRequest {
+		st.latchCompletionStatus(telemetry.CompletionSuccess)
+		return
+	}
+	if st.metricLabel == gatewayRespHeaders || st.metricLabel == gatewayRespBody ||
+		hasImmediateResponseHeader(imm, HeaderErrorPDPrefill) ||
+		(st.routerCtx != nil && !st.routerCtx.PrefillStartTime.IsZero()) {
+		st.markError()
+		return
+	}
+	st.latchCompletionStatus(telemetry.CompletionRejected)
+}
+
+// hasImmediateResponseHeader reports whether imm sets a header matching key
+// (case-insensitively).
+func hasImmediateResponseHeader(imm *extProcPb.ImmediateResponse, key string) bool {
+	if imm == nil || imm.GetHeaders() == nil {
+		return false
+	}
+	for _, h := range imm.GetHeaders().GetSetHeaders() {
+		if strings.EqualFold(h.GetHeader().GetKey(), key) {
+			return true
+		}
+	}
+	return false
+}

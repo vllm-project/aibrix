@@ -1,0 +1,239 @@
+# SOME DESCRIPTIVE TITLE.
+# Copyright (C) 2024, AIBrix Team
+# This file is distributed under the same license as the AIBrix package.
+# AIBrix Team, 2026.
+#
+msgid ""
+msgstr ""
+"Project-Id-Version: AIBrix\n"
+"Report-Msgid-Bugs-To: \n"
+"POT-Creation-Date: 2026-12-14 05:51+0000\n"
+"PO-Revision-Date: 2026-12-14 05:55+0000\n"
+"Last-Translator: AIBrix Team\n"
+"Language: zh_CN\n"
+"Language-Team: zh_CN <LL@li.org>\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Generated-By: Babel 2.19.0\n"
+
+#: ../../source/getting_started/installation/azure.rst:5
+msgid "Microsoft Azure"
+msgstr "Microsoft Azure"
+
+#: ../../source/getting_started/installation/azure.rst:8
+msgid "Introduction"
+msgstr "简介"
+
+#: ../../source/getting_started/installation/azure.rst:10
+msgid ""
+"This guide walks through deploying AIBrix on **Azure Kubernetes Service "
+"(AKS)** with an NVIDIA GPU node pool, Envoy Gateway, and optional "
+"integration with **Azure Container Registry** and **Azure Blob Storage** "
+"via Microsoft Entra Workload Identity."
+msgstr ""
+"本指南介绍如何在 **Azure Kubernetes Service（AKS）** 上部署 AIBrix，包括配置 NVIDIA GPU "
+"节点池、Envoy Gateway，以及通过 Microsoft Entra Workload Identity 可选集成 **Azure "
+"Container Registry** 和 **Azure Blob Storage**。"
+
+#: ../../source/getting_started/installation/azure.rst:16
+msgid "Prerequisites"
+msgstr "前置条件"
+
+#: ../../source/getting_started/installation/azure.rst:18
+msgid ""
+"`Azure CLI <https://learn.microsoft.com/en-us/cli/azure/install-azure-"
+"cli>`_ (``az``, version **2.85.0 or later** for AKS-managed GPU node "
+"pools) signed in with ``az login``."
+msgstr ""
+"`Azure CLI <https://learn.microsoft.com/en-us/cli/azure/install-azure-"
+"cli>`_ （``az``，使用 AKS 托管 GPU 节点池需 **2.85.0 或更高版本**），并已通过 ``az login`` 登录。"
+
+#: ../../source/getting_started/installation/azure.rst:21
+msgid ""
+"`kubectl <https://kubernetes.io/docs/tasks/tools/>`_ and `Helm "
+"<https://helm.sh/docs/intro/install/>`_."
+msgstr ""
+"`kubectl <https://kubernetes.io/docs/tasks/tools/>`_ 和 `Helm "
+"<https://helm.sh/docs/intro/install/>`_。"
+
+#: ../../source/getting_started/installation/azure.rst:23
+msgid ""
+"GPU quota for an NVIDIA GPU VM size in your target Azure region (for "
+"example ``Standard_NC24ads_A100_v4`` for 1x NVIDIA A100 80GB)."
+msgstr ""
+"目标 Azure 区域内拥有足够的 NVIDIA GPU 虚拟机配额（例如单卡 NVIDIA A100 80GB 对应的 "
+"``Standard_NC24ads_A100_v4``）。"
+
+#: ../../source/getting_started/installation/azure.rst:27
+msgid "Create an AKS Cluster with a GPU Node Pool"
+msgstr "创建带 GPU 节点池的 AKS 集群"
+
+#: ../../source/getting_started/installation/azure.rst:29
+msgid "Set environment variables for your deployment:"
+msgstr "设置部署所需的环境变量："
+
+#: ../../source/getting_started/installation/azure.rst:39
+msgid ""
+"Create a resource group and an AKS cluster with OIDC issuer and Workload "
+"Identity enabled (recommended for keyless access to Azure Blob Storage):"
+msgstr ""
+"创建资源组以及启用了 OIDC 颁发者和 Workload Identity 的 AKS 集群（推荐用于无密钥访问 Azure Blob "
+"Storage）："
+
+#: ../../source/getting_started/installation/azure.rst:55
+msgid ""
+"To pull private container images from **Azure Container Registry**, "
+"attach an existing registry with ``--attach-acr myregistry`` or configure"
+" a Kubernetes ``imagePullSecrets`` secret using a scoped Azure Container "
+"Registry token."
+msgstr ""
+"如需从 **Azure Container Registry** 拉取私有容器镜像，可通过 ``--attach-acr myregistry`` "
+"关联现有镜像仓库，或使用带作用域的 Azure Container Registry 令牌配置 Kubernetes "
+"``imagePullSecrets`` Secret。"
+
+#: ../../source/getting_started/installation/azure.rst:59
+msgid ""
+"Add an **AKS-managed NVIDIA GPU node pool** (recommended — AKS installs "
+"and manages the NVIDIA GPU driver, Kubernetes device plugin, DCGM metrics"
+" exporter, and GPU health signals so nodes advertise ``nvidia.com/gpu`` "
+"automatically; see `AKS-managed GPU node pools "
+"<https://learn.microsoft.com/en-us/azure/aks/aks-managed-gpu-"
+"nodes?tabs=add-ubuntu-gpu-node-pool>`_):"
+msgstr ""
+"添加 **AKS 托管的 NVIDIA GPU 节点池** （推荐——AKS 会自动安装并维护 NVIDIA GPU 驱动、Kubernetes "
+"设备插件、DCGM 指标导出器和 GPU 健康信号，节点会自动上报 ``nvidia.com/gpu`` ；详见 `AKS 托管 GPU 节点池 "
+"<https://learn.microsoft.com/en-us/azure/aks/aks-managed-gpu-"
+"nodes?tabs=add-ubuntu-gpu-node-pool>`_ ）："
+
+#: ../../source/getting_started/installation/azure.rst:76
+msgid ""
+"If you specifically need self-managed driver versions or the NVIDIA GPU "
+"Operator instead of AKS-managed GPU node pools, follow the `NVIDIA GPU "
+"Operator on AKS guide <https://learn.microsoft.com/en-us/azure/aks"
+"/nvidia-gpu-operator>`_ (create the node pool with ``--gpu-driver none`` "
+"and pass a toleration for ``sku=gpu:NoSchedule`` when installing the "
+"chart, since the default chart tolerates only ``nvidia.com/gpu``)."
+msgstr ""
+"如果确需自行管理驱动版本或使用 NVIDIA GPU Operator 替代 AKS 托管 GPU 节点池，请参考 `AKS 上的 NVIDIA GPU "
+"Operator 指南 <https://learn.microsoft.com/en-us/azure/aks/nvidia-gpu-"
+"operator>`_ （使用 ``--gpu-driver none`` 创建节点池，并在安装 chart 时传入匹配 "
+"``sku=gpu:NoSchedule`` 的容忍配置，因为默认 chart 仅容忍 ``nvidia.com/gpu`` ）。"
+
+#: ../../source/getting_started/installation/azure.rst:84
+msgid ""
+"Fetch cluster credentials, confirm ``kubectl`` points to the new AKS "
+"cluster, and verify the managed GPU node is ``Ready`` and advertising "
+"``nvidia.com/gpu``:"
+msgstr ""
+"获取集群凭据，确认 ``kubectl`` 当前指向新建的 AKS 集群，并验证托管 GPU 节点处于 ``Ready`` 状态且已上报 "
+"``nvidia.com/gpu`` ："
+
+#: ../../source/getting_started/installation/azure.rst:119
+msgid "Install AIBrix and Envoy Gateway"
+msgstr "安装 AIBrix 和 Envoy Gateway"
+
+#: ../../source/getting_started/installation/azure.rst:121
+msgid "Clone the AIBrix repository:"
+msgstr "克隆 AIBrix 代码仓库："
+
+#: ../../source/getting_started/installation/azure.rst:128
+msgid ""
+"Choose either Kustomize or Helm to install Envoy Gateway, CRDs, and "
+"AIBrix core components:"
+msgstr "选择 Kustomize 或 Helm 安装 Envoy Gateway、CRD 和 AIBrix 核心组件："
+
+#: ../../source/getting_started/installation/azure.rst:131
+msgid ""
+"**Option A: Kustomize** (installs bundled dependencies including Envoy "
+"Gateway, CRDs, and core components):"
+msgstr "**方式 A：Kustomize** （安装包含 Envoy Gateway 在内的依赖、CRD 和核心组件）："
+
+#: ../../source/getting_started/installation/azure.rst:140
+msgid ""
+"**Option B: Stable Helm** (see the *Stable Version Using Helm* "
+"prerequisites in :doc:`installation` — ``dist/chart`` does not bundle "
+"Gateway API or Envoy Gateway, so install Envoy Gateway and the AIBrix "
+"CRDs first):"
+msgstr ""
+"**方式 B：稳定版 Helm** （参见 :doc:`installation` 中的 *Stable Version Using Helm* "
+"前置条件—— ``dist/chart`` 不包含 Gateway API 或 Envoy Gateway，需先安装 Envoy Gateway 和 "
+"AIBrix CRD）："
+
+#: ../../source/getting_started/installation/azure.rst:156
+msgid ""
+"Verify that the AIBrix control plane and Envoy Gateway pods are running "
+"and that AKS provisioned a LoadBalancer IP for Envoy Gateway:"
+msgstr "验证 AIBrix 控制面和 Envoy Gateway Pod 正常运行，且 AKS 已为 Envoy Gateway 分配 LoadBalancer IP："
+
+#: ../../source/getting_started/installation/azure.rst:166
+msgid "Deploy and Query a Model"
+msgstr "部署并请求模型"
+
+#: ../../source/getting_started/installation/azure.rst:168
+msgid ""
+"Deploy a vLLM model following :doc:`../quickstart`. If your GPU node pool"
+" was created with ``--node-taints sku=gpu:NoSchedule``, add the matching "
+"toleration to the model ``Deployment`` pod spec:"
+msgstr ""
+"参考 :doc:`../quickstart` 部署一个 vLLM 模型。如果创建 GPU 节点池时设置了 ``--node-taints "
+"sku=gpu:NoSchedule``，请在模型 ``Deployment`` 的 Pod 规约中添加对应的容忍配置："
+
+#: ../../source/getting_started/installation/azure.rst:180
+msgid "Query the model through the AKS Envoy Gateway LoadBalancer IP:"
+msgstr "通过 AKS Envoy Gateway 的 LoadBalancer IP 请求模型："
+
+#: ../../source/getting_started/installation/azure.rst:200
+msgid "Using Azure Blob Storage for Model Weights"
+msgstr "使用 Azure Blob Storage 存储模型权重"
+
+#: ../../source/getting_started/installation/azure.rst:202
+msgid ""
+"To load model weights from **Azure Blob Storage** without storing account"
+" keys or SAS tokens on AKS, use Microsoft Entra Workload Identity:"
+msgstr ""
+"若要在 AKS 上无需保存账号密钥或 SAS 令牌即可从 **Azure Blob Storage** 加载模型权重，请使用 Microsoft "
+"Entra Workload Identity："
+
+#: ../../source/getting_started/installation/azure.rst:205
+msgid ""
+"Create a user-assigned managed identity, grant it ``Storage Blob Data "
+"Reader`` on your Azure Blob Storage account or container, and establish a"
+" federated credential matching your pod's Kubernetes ``ServiceAccount``."
+msgstr ""
+"创建一个用户分配的托管标识，在 Azure Blob Storage 账号或容器上授予其 ``Storage Blob Data Reader`` "
+"角色，并建立与 Pod 所用 Kubernetes ``ServiceAccount`` 匹配的联合凭据。"
+
+#: ../../source/getting_started/installation/azure.rst:208
+msgid ""
+"Annotate the ``ServiceAccount`` with ``azure.workload.identity/client-"
+"id`` and label model pods with ``azure.workload.identity/use: \"true\"``."
+msgstr ""
+"为 ``ServiceAccount`` 添加 ``azure.workload.identity/client-id`` 注解，并为模型 Pod 添加 "
+"``azure.workload.identity/use: \"true\"`` 标签。"
+
+#: ../../source/getting_started/installation/azure.rst:211
+msgid ""
+"Stream weights directly in vLLM using the Run:ai Model Streamer "
+"(``--load-format runai_streamer`` with ``--model az://mycontainer/my-"
+"model/`` and ``AZURE_STORAGE_ACCOUNT_NAME=\"myaccount\"`` set on the vLLM"
+" container), or stage weights from Azure Blob Storage into a shared "
+"volume (``emptyDir`` / PVC) in an init container before starting the "
+"inference engine."
+msgstr ""
+"可通过 vLLM 内置的 Run:ai Model Streamer 直接流式加载权重（在 vLLM 容器中设置 ``--load-format "
+"runai_streamer``、``--model az://mycontainer/my-model/`` 和 "
+"``AZURE_STORAGE_ACCOUNT_NAME=\"myaccount\"``），或在启动推理引擎前通过 init 容器将权重从 "
+"Azure Blob Storage 预拉取到共享卷（``emptyDir`` / PVC）。"
+
+#: ../../source/getting_started/installation/azure.rst:218
+msgid "Cleanup"
+msgstr "清理资源"
+
+#: ../../source/getting_started/installation/azure.rst:220
+msgid ""
+"When finished testing, delete the resource group to remove the AKS "
+"cluster and avoid ongoing GPU charges:"
+msgstr "测试完成后，删除资源组以移除 AKS 集群并避免持续产生 GPU 费用："
+

@@ -1,0 +1,126 @@
+# Qwen3-8B served by the Hygon HCU build of vLLM, two replicas, one whole HCU each.
+#
+# Replace <MODEL_DIR> with the Qwen3-8B directory on the node before applying,
+# for example /data/models/Qwen3-8B.
+#
+# The Deployment label `model.aibrix.ai/name`, the Service name, and
+# `--served-model-name` must all be `qwen3-8b`; the AIBrix gateway discovers the
+# model through them.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    model.aibrix.ai/name: qwen3-8b
+    model.aibrix.ai/port: "8000"
+  name: qwen3-8b
+  namespace: aibrix-bench
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      model.aibrix.ai/name: qwen3-8b
+      model.aibrix.ai/port: "8000"
+  template:
+    metadata:
+      labels:
+        model.aibrix.ai/name: qwen3-8b
+        model.aibrix.ai/port: "8000"
+    spec:
+      terminationGracePeriodSeconds: 10
+      containers:
+        - name: vllm-openai
+          image: harbor.sourcefind.cn:5443/hcu/admin/base/vllm:0.28.1-ubuntu22.04-dtk2610-py3.12
+          imagePullPolicy: IfNotPresent
+          # A login shell loads the DTK environment that the image sets up.
+          command:
+            - bash
+            - -lc
+            - |
+              exec vllm serve /models/Qwen3-8B \
+                --host 0.0.0.0 --port 8000 --uvicorn-log-level warning \
+                --served-model-name qwen3-8b \
+                --trust-remote-code \
+                --tensor-parallel-size 1 \
+                --dtype bfloat16 \
+                --safetensors-load-strategy prefetch \
+                --attention-backend FLASH_ATTN \
+                --kv-cache-dtype fp8_e5m2 \
+                --enable-prefix-caching \
+                --enable-auto-tool-choice \
+                --tool-call-parser hermes \
+                --reasoning-parser qwen3 \
+                --max-num-batched-tokens 16384 \
+                --max-num-seqs 64
+          env:
+            # Exposes POST /reset_prefix_cache, which the benchmark calls before
+            # each run. Do not enable it on a production endpoint.
+            - name: VLLM_SERVER_DEV_MODE
+              value: "1"
+            - name: VLLM_KV_CACHE_LAYOUT
+              value: HND
+          ports:
+            - containerPort: 8000
+              protocol: TCP
+          resources:
+            # One whole HCU through HAMi: 1 device, 100% of its cores, all of its
+            # 64 GB memory (in MiB).
+            limits:
+              hygon.com/hcunum: "1"
+              hygon.com/hcucores: "100"
+              hygon.com/hcumem: "65520"
+              cpu: "16"
+              memory: 64Gi
+            requests:
+              cpu: "8"
+              memory: 32Gi
+          volumeMounts:
+            - name: models
+              mountPath: /models/Qwen3-8B
+              readOnly: true
+            - name: shm
+              mountPath: /dev/shm
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 5
+            failureThreshold: 3
+          # Loading the weights and initializing the engine took about 6.5 minutes.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 10
+            failureThreshold: 180
+      volumes:
+        - name: models
+          hostPath:
+            path: <MODEL_DIR>
+            type: Directory
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    model.aibrix.ai/name: qwen3-8b
+  name: qwen3-8b
+  namespace: aibrix-bench
+spec:
+  ports:
+    - name: serve
+      port: 8000
+      protocol: TCP
+      targetPort: 8000
+  selector:
+    model.aibrix.ai/name: qwen3-8b
+  type: ClusterIP

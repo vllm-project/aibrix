@@ -72,7 +72,7 @@ type histogramEntry struct {
 	leafNode  *prefixcacheindexer.TreeNode
 }
 
-type prefixCacheAndLoadRouter struct {
+type prefixCachePrebleRouter struct {
 	cache          *prefixcacheindexer.LPRadixCache
 	metricCache    cache.Cache
 	histogram      *SlidingWindowHistogram
@@ -238,7 +238,7 @@ func (h *SlidingWindowHistogram) getPrefillCost(node *prefixcacheindexer.TreeNod
 	return totalPrefillCost
 }
 
-func NewPrefixCacheAndLoadRouter() (types.Router, error) {
+func NewPrefixCachePrebleRouter() (types.Router, error) {
 	metricCache, err := cache.Get()
 	if err != nil {
 		klog.Error("fail to get cache store in prefix-cache-preble router")
@@ -259,7 +259,7 @@ func NewPrefixCacheAndLoadRouter() (types.Router, error) {
 		avgTimePerTokenPerPod:      make(map[string][]float64),
 	}
 
-	router := &prefixCacheAndLoadRouter{
+	router := &prefixCachePrebleRouter{
 		cache:          prefixcacheindexer.NewLPRadixCache(numPods),
 		metricCache:    metricCache,
 		histogram:      histogram,
@@ -340,7 +340,7 @@ func (h *SlidingWindowHistogram) removeEntryLocked(entry histogramEntry) {
 	}
 }
 
-func (p *prefixCacheAndLoadRouter) evictionLoop() {
+func (p *prefixCachePrebleRouter) evictionLoop() {
 	ticker := time.NewTicker(evictionLoopInterval)
 	for range ticker.C {
 		p.maintain()
@@ -349,7 +349,7 @@ func (p *prefixCacheAndLoadRouter) evictionLoop() {
 
 // maintain runs one pass of periodic upkeep: it syncs pod membership, evicts
 // expired prefix nodes and trims the sliding-window histogram.
-func (p *prefixCacheAndLoadRouter) maintain() {
+func (p *prefixCachePrebleRouter) maintain() {
 	p.syncPodSet()
 	evictedNodes := p.cache.Evict(time.Now())
 	if len(evictedNodes) > 0 {
@@ -401,7 +401,7 @@ func (h *SlidingWindowHistogram) getCurrentAllocationCostPerPod(gpu string) map[
 // load-imbalance gate, the single-candidate fast path) and they only cover the
 // request's model. Treating them as the pod set erased the cached prefixes of every
 // pod that was merely filtered out, and of every other model's pods.
-func (p *prefixCacheAndLoadRouter) syncPodSet() {
+func (p *prefixCachePrebleRouter) syncPodSet() {
 	var readyPods []*v1.Pod
 	for _, model := range p.metricCache.ListModels() {
 		modelPods, err := p.metricCache.ListPodsByModel(model)
@@ -427,7 +427,7 @@ func (p *prefixCacheAndLoadRouter) syncPodSet() {
 // updatePodSet drops pods that are not in readyPods from the prefix tree and the
 // histogram. The tree and the histogram identify pods by pod key (namespace/name).
 // Callers hold podsMu.
-func (p *prefixCacheAndLoadRouter) updatePodSet(readyPods []*v1.Pod) {
+func (p *prefixCachePrebleRouter) updatePodSet(readyPods []*v1.Pod) {
 	currentPodSet := make(map[string]bool)
 	for _, pod := range readyPods {
 		currentPodSet[utils.GeneratePodKey(pod.Namespace, pod.Name)] = true
@@ -518,7 +518,7 @@ func collectMatchedReadyPods(modelPods map[string]time.Time, readyPodsByKey map[
 	return matchedPods, matchedPodKeys
 }
 
-func (p *prefixCacheAndLoadRouter) Route(ctx *types.RoutingContext, readyPodList types.PodList) (string, error) {
+func (p *prefixCachePrebleRouter) Route(ctx *types.RoutingContext, readyPodList types.PodList) (string, error) {
 	readyPods := readyPodList.All()
 
 	tokens, err := utils.TokenizeInputText(ctx.PrefixText())
@@ -622,7 +622,7 @@ func (p *prefixCacheAndLoadRouter) Route(ctx *types.RoutingContext, readyPodList
 	return ctx.TargetAddress(), nil
 }
 
-func (p *prefixCacheAndLoadRouter) PostRouteUpdate(ctx *types.RoutingContext, readyPodList types.PodList, targetPod *v1.Pod) error {
+func (p *prefixCachePrebleRouter) PostRouteUpdate(ctx *types.RoutingContext, readyPodList types.PodList, targetPod *v1.Pod) error {
 	tokens, err := utils.TokenizeInputText(ctx.PrefixText())
 	if err != nil {
 		return err
@@ -638,7 +638,7 @@ func (p *prefixCacheAndLoadRouter) PostRouteUpdate(ctx *types.RoutingContext, re
 
 // ScoreAll traverses the prefix cache tree to find pods holding matching KV-cache blocks.
 // It assigns scores based on the match ratio and depth, allowing the multi-strategy aggregator to factor in data locality.
-func (p *prefixCacheAndLoadRouter) ScoreAll(ctx *types.RoutingContext, readyPodList types.PodList) ([]float64, []bool, error) {
+func (p *prefixCachePrebleRouter) ScoreAll(ctx *types.RoutingContext, readyPodList types.PodList) ([]float64, []bool, error) {
 	readyPods := readyPodList.All()
 	scores := make([]float64, len(readyPods))
 	scored := make([]bool, len(readyPods))
@@ -712,7 +712,7 @@ func (p *prefixCacheAndLoadRouter) ScoreAll(ctx *types.RoutingContext, readyPodL
 }
 
 // Polarity returns whether higher or lower score is better.
-func (p *prefixCacheAndLoadRouter) Polarity() types.Polarity {
+func (p *prefixCachePrebleRouter) Polarity() types.Polarity {
 	return types.PolarityLeast
 }
 

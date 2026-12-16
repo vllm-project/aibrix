@@ -59,7 +59,9 @@ const (
 
 func TestInstallationSmoke(t *testing.T) {
 	clientContext, cancelClients := context.WithCancel(context.Background())
-	defer cancelClients()
+	// Parallel subtests resume only after this function returns, so a defer
+	// would stop the informers before any scenario runs.
+	t.Cleanup(cancelClients)
 
 	kubernetesClient, aibrixClient := framework.InitializeClient(clientContext, t)
 	gatewayClient := initializeGatewayClient(t)
@@ -68,6 +70,7 @@ func TestInstallationSmoke(t *testing.T) {
 	suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
 
 	t.Run("single-instance", func(t *testing.T) {
+		t.Parallel()
 		ctx, cancel := context.WithTimeout(context.Background(), scenarioTimeout)
 		defer cancel()
 		name := "install-smoke-single-" + suffix
@@ -83,6 +86,7 @@ func TestInstallationSmoke(t *testing.T) {
 	})
 
 	t.Run("pd-disaggregated", func(t *testing.T) {
+		t.Parallel()
 		ctx, cancel := context.WithTimeout(context.Background(), scenarioTimeout)
 		defer cancel()
 		name := "install-smoke-pd-" + suffix
