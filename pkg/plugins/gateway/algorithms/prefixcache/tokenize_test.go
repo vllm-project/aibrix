@@ -22,6 +22,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -352,6 +353,56 @@ func TestKVSyncTextFailureUsesLeastRequest(t *testing.T) {
 				assert.Empty(t, ctx.PrefixTokens())
 				assert.Nil(t, ctx.SeededPrefixMatch(), "without tokens there must be no prefix lookup")
 				assert.Equal(t, before+1, skips(), "one skipped request is counted once")
+			})
+		}
+	}
+}
+
+// When the pool can only give its local default tokenizer, a plain-text prompt is routed like a
+// chat request: without prefix matching, and without registering hashes of local tokens that
+// the engine's blocks can never match.
+func TestKVSyncTextWithoutExtendedTokenizerSkipsPrefixMatching(t *testing.T) {
+	require.NoError(t, initializePrefixCacheMetrics())
+	metrics := getPrefixCacheMetrics()
+	require.NotNil(t, metrics)
+	skips := func() float64 {
+		return testutil.ToFloat64(metrics.prefixCacheTokenizeSkips.WithLabelValues("test-model", skipReasonTokenizerUnsupported))
+	}
+	local := tokenizer.NewCharacterTokenizer()
+	prompt := strings.Repeat("a prompt long enough to fill several blocks. ", 3)
+	localTokens, err := local.TokenizeInputText(prompt)
+	require.NoError(t, err)
+
+	for _, path := range []string{"/v1/completions", "/v1/embeddings"} {
+		for _, first := range prefixContextOperations {
+			t.Run(path+"/"+first.name, func(t *testing.T) {
+				router, pods := newPrefixContextRouter(t, local, true)
+				busy, idle := pods.All()[0], pods.All()[1]
+				running := newChatRoutingContext(t)
+				running.SetTargetPod(busy)
+				router.cache.AddRequestCount(running, "busy-request", running.Model)
+
+				ctx := newChatRoutingContext(t)
+				ctx.ReqPath = path
+				ctx.Message = prompt
+				before := skips()
+				require.NoError(t, first.call(router, ctx, pods))
+				_, err := router.Route(ctx, pods)
+				require.NoError(t, err)
+				assert.Same(t, idle, ctx.TargetPod(), "local tokens must not drive routing")
+				require.NoError(t, router.PostRouteUpdate(ctx, pods, idle))
+
+				require.NotNil(t, ctx.PrefixTokens(), "cache the empty result to avoid another attempt")
+				assert.Empty(t, ctx.PrefixTokens())
+				assert.Nil(t, ctx.SeededPrefixMatch(), "without tokens there must be no prefix lookup")
+				assert.Equal(t, before+1, skips(), "one skipped request is counted once")
+
+				matches, _ := router.kvSyncRouter.syncIndexer.MatchPrefix("test-model", -1, localTokens,
+					map[string]struct{}{
+						utils.GeneratePodKey(busy.Namespace, busy.Name): {},
+						utils.GeneratePodKey(idle.Namespace, idle.Name): {},
+					})
+				assert.Empty(t, matches, "hashes of local tokens must not be registered")
 			})
 		}
 	}

@@ -687,8 +687,9 @@ The following variables have interdependencies that must be satisfied together:
   Chat completions use the engine's chat-template tokenizer. If that attempt fails or the
   tokenizer cannot handle the chat request, the gateway skips prefix matching and does not
   retry with plain prompt text. Other endpoints (such as `/v1/completions`) tokenize the plain
-  prompt text; if that fails, the gateway likewise skips prefix matching and does not reject
-  the request. The standalone prefix-cache router selects the pod with the
+  prompt text with the engine's tokenizer; if that fails, or the pool returned only its local
+  default tokenizer (for example, the remote endpoint is unavailable), the gateway likewise
+  skips prefix matching and does not reject the request. The standalone prefix-cache router selects the pod with the
   fewest running requests; blended routing gets zero prefix-match scores and continues with
   its other configured scorers. No speculative prefix entry is added for the failed attempt,
   and later routing stages reuse the empty token result instead of retrying tokenization.

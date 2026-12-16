@@ -559,6 +559,15 @@ func (m *mockRemoteTokenizer) TokenizeInputText(text string) ([]byte, error) {
 	return []byte(text), nil
 }
 
+// The mock stands in for the engine's remote tokenizer, so KV-sync routing uses its tokens.
+func (m *mockRemoteTokenizer) TokenizeWithOptions(context.Context, tokenizer.TokenizeInput) (*tokenizer.TokenizeResult, error) {
+	return nil, fmt.Errorf("mock tokenizer does not apply chat templates")
+}
+
+func (m *mockRemoteTokenizer) Detokenize(context.Context, []int) (string, error) {
+	return "", fmt.Errorf("mock tokenizer does not detokenize")
+}
+
 // mockTokenizerPool is a mock implementation of TokenizerPool for testing
 type mockTokenizerPool struct {
 	tokenizer tokenizer.Tokenizer
@@ -1038,8 +1047,9 @@ func newAdapterKVSyncRouter(t *testing.T) (*kvSyncPrefixCacheRouter, []*v1.Pod, 
 		{ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: "default", Labels: map[string]string{constants.ModelLabelName: "base-model"}}, Status: v1.PodStatus{PodIP: "1.1.1.1"}},
 		{ObjectMeta: metav1.ObjectMeta{Name: "pod2", Namespace: "default", Labels: map[string]string{constants.ModelLabelName: "base-model"}}, Status: v1.PodStatus{PodIP: "2.2.2.2"}},
 	}
-	tok, err := tokenizer.NewTokenizer("character", nil)
+	charTok, err := tokenizer.NewTokenizer("character", nil)
 	require.NoError(t, err)
+	tok := engineTokenizer{charTok}
 	k := &kvSyncPrefixCacheRouter{
 		cache: adapterBaseCache{
 			Cache: cache.NewWithPodsForTest(readyPods, "base-model"),

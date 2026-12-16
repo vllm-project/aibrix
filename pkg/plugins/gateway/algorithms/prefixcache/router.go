@@ -1155,6 +1155,16 @@ func rawJSONOpenedBy(raw json.RawMessage, open byte) json.RawMessage {
 	return nil
 }
 
+// skipUnsupportedTokenizer records a request routed without prefix matching because the pool
+// gave only its local default tokenizer (the remote endpoint is unavailable). Its tokens are
+// not the engine's, so their hashes cannot match the blocks the engine reports in KV events,
+// and registering them would only leave speculative entries behind.
+func skipUnsupportedTokenizer(ctx *types.RoutingContext) {
+	klog.V(4).InfoS("tokenizer does not support ExtendedTokenizer, skipping prefix matching",
+		"request_id", ctx.RequestID)
+	recordTokenizeSkipped(ctx, skipReasonTokenizerUnsupported)
+}
+
 // tokenizeChatRequest attempts to tokenize a chat completion request using chat template.
 // Returns the tokenized bytes on success, or nil to route without prefix matching.
 // All errors are logged internally at V(4) level.
@@ -1162,9 +1172,7 @@ func (k *kvSyncPrefixCacheRouter) tokenizeChatRequest(ctx *types.RoutingContext,
 	// Check if tokenizer supports extended features
 	extTokenizer, ok := tokenizerToUse.(tokenizer.ExtendedTokenizer)
 	if !ok {
-		klog.V(4).InfoS("tokenizer does not support ExtendedTokenizer, skipping prefix matching",
-			"request_id", ctx.RequestID)
-		recordTokenizeSkipped(ctx, skipReasonTokenizerUnsupported)
+		skipUnsupportedTokenizer(ctx)
 		return nil
 	}
 
@@ -1251,7 +1259,12 @@ func (k *kvSyncPrefixCacheRouter) tokenize(ctx *types.RoutingContext, readyPodLi
 		}
 		// Other paths tokenize the plain prompt text, not the prefix-match key: the engine
 		// reports blocks of the prompt it tokenized, which has no JSON syntax. For a plain
-		// completions prompt the two are the same text.
+		// completions prompt the two are the same text. Only the engine's tokenizer gives
+		// tokens that can match those blocks, as for chat requests.
+		if _, ok := tok.(tokenizer.ExtendedTokenizer); !ok {
+			skipUnsupportedTokenizer(ctx)
+			return nil, nil
+		}
 		tokens, err := tokenizeText(ctx, tok, ctx.PromptText())
 		if err != nil {
 			// A tokenizer failure must not hide cancellation of the client request.

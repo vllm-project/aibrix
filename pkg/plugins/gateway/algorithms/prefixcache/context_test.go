@@ -259,6 +259,20 @@ func (t *prefixChatTokenizer) Detokenize(context.Context, []int) (string, error)
 	return "", nil
 }
 
+// engineTokenizer lets a plain-text tokenizer stand in for the engine's remote tokenizer.
+// KV-sync routing skips prefix matching for any other tokenizer, because only the engine's
+// tokens match the blocks it reports. It is meant for plain-text prompts: a chat request
+// reaching it is an error.
+type engineTokenizer struct{ tokenizer.Tokenizer }
+
+func (engineTokenizer) TokenizeWithOptions(context.Context, tokenizer.TokenizeInput) (*tokenizer.TokenizeResult, error) {
+	return nil, errors.New("engineTokenizer does not apply chat templates")
+}
+
+func (engineTokenizer) Detokenize(context.Context, []int) (string, error) {
+	return "", errors.New("engineTokenizer does not detokenize")
+}
+
 func TestPrefixCacheChatTokenizeHonorsParentContext(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -297,10 +311,16 @@ func TestPrefixCacheChatTokenizeHonorsParentContext(t *testing.T) {
 }
 
 // A local tokenizer implements only the original interface. A zero Context in a
-// legacy RoutingContext must retain its existing text-tokenization behavior.
+// legacy RoutingContext must retain its existing text-tokenization behavior. KV-sync
+// routing only tokenizes with the engine's tokenizer, so it gets one that has no
+// context-aware method either.
 func TestPrefixCacheLocalTokenizationCompatibility(t *testing.T) {
 	for _, kvSync := range []bool{false, true} {
-		router, pods := newPrefixContextRouter(t, tokenizer.NewCharacterTokenizer(), kvSync)
+		var tok tokenizer.Tokenizer = tokenizer.NewCharacterTokenizer()
+		if kvSync {
+			tok = engineTokenizer{tok}
+		}
+		router, pods := newPrefixContextRouter(t, tok, kvSync)
 		for _, operation := range prefixContextOperations {
 			for _, noContext := range []bool{false, true} {
 				ctx := types.NewRoutingContext(context.Background(), RouterPrefixCache, "test-model", "hello", "local-context-request", "")
