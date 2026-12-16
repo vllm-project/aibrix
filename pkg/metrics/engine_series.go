@@ -70,9 +70,13 @@ func mergeFamilyEngines(name string, family *dto.MetricFamily) []*dto.Metric {
 		i, ok := groups[key]
 		if !ok {
 			groups[key] = len(merged)
-			merged = append(merged, copyWithoutEngine(m))
+			merged = append(merged, withoutEngine(m))
 			engines = append(engines, 1)
 			continue
+		}
+		if engines[i] == 1 {
+			// merged[i] still shares its value with the parsed series, and addSeries writes into it.
+			copyValue(merged[i])
 		}
 		addSeries(merged[i], m)
 		engines[i]++
@@ -108,26 +112,33 @@ func labelKeyWithoutEngine(m *dto.Metric) string {
 	return strings.Join(pairs, "\x01")
 }
 
-// copyWithoutEngine copies m minus its engine label, so merging never writes into the
-// parsed series it started from.
-func copyWithoutEngine(m *dto.Metric) *dto.Metric {
-	out := &dto.Metric{}
+// withoutEngine returns a new series with m's labels minus engine. Its value is m's own,
+// shared with the parsed series, until copyValue replaces it: a series that is alone in
+// its group, such as every series of a one-engine pod, is never copied.
+func withoutEngine(m *dto.Metric) *dto.Metric {
+	out := &dto.Metric{Gauge: m.Gauge, Counter: m.Counter, Untyped: m.Untyped, Histogram: m.Histogram}
 	for _, l := range m.Label {
 		if l.GetName() != engineLabel {
 			out.Label = append(out.Label, l)
 		}
 	}
+	return out
+}
+
+// copyValue gives m a copy of its value, so merging never writes into the parsed series it
+// started from. A histogram without a sum gets 0, because addSeries reads that pointer.
+func copyValue(m *dto.Metric) {
 	if m.Gauge != nil {
 		v := m.Gauge.GetValue()
-		out.Gauge = &dto.Gauge{Value: &v}
+		m.Gauge = &dto.Gauge{Value: &v}
 	}
 	if m.Counter != nil {
 		v := m.Counter.GetValue()
-		out.Counter = &dto.Counter{Value: &v}
+		m.Counter = &dto.Counter{Value: &v}
 	}
 	if m.Untyped != nil {
 		v := m.Untyped.GetValue()
-		out.Untyped = &dto.Untyped{Value: &v}
+		m.Untyped = &dto.Untyped{Value: &v}
 	}
 	if m.Histogram != nil {
 		count, sum := m.Histogram.GetSampleCount(), m.Histogram.GetSampleSum()
@@ -136,9 +147,8 @@ func copyWithoutEngine(m *dto.Metric) *dto.Metric {
 			c, ub := b.GetCumulativeCount(), b.GetUpperBound()
 			h.Bucket = append(h.Bucket, &dto.Bucket{CumulativeCount: &c, UpperBound: &ub})
 		}
-		out.Histogram = h
+		m.Histogram = h
 	}
-	return out
 }
 
 func addSeries(dst, src *dto.Metric) {
