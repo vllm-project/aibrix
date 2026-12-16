@@ -27,6 +27,9 @@ const (
 	endpointCompletions     = "/v1/completions"
 	endpointResponses       = "/v1/responses"
 	endpointMessages        = "/v1/messages"
+
+	sourceEngineUsage  = "engine_usage"
+	sourceEngineNative = "engine_native"
 )
 
 // optionalFloat64 enforces the missing != 0 invariant for float64 measurements.
@@ -64,29 +67,66 @@ const (
 	CompletionError     CompletionStatus = "error"
 )
 
+// EngineNativeMetrics holds optional per-request timing fields parsed from an
+// inference engine's response "metrics" JSON object (for example, vLLM
+// --enable-per-request-metrics). Each field carries an explicit presence flag
+// to preserve the missing != 0 invariant.
+type EngineNativeMetrics struct {
+	QueueTimeMs           float64
+	HasQueueTimeMs        bool
+	TimeToFirstTokenMs    float64
+	HasTimeToFirstTokenMs bool
+	GenerationTimeMs      float64
+	HasGenerationTimeMs   bool
+	MeanITLMs             float64
+	HasMeanITLMs          bool
+}
+
 // CompletionInput supplies terminal request state to PerformanceCollector.RecordCompletion.
 type CompletionInput struct {
-	RouterCtx       *types.RoutingContext
-	Model           string
-	LoraAdapter     string
-	Status          CompletionStatus
+	RouterCtx   *types.RoutingContext
+	Model       string
+	LoraAdapter string
+	Status      CompletionStatus
+	// InputTokens and OutputTokens hold the engine-reported prompt/output counts
+	// guarded by HasInputTokens/HasOutputTokens (missing != 0).
 	InputTokens     int64
 	OutputTokens    int64
 	HasInputTokens  bool
 	HasOutputTokens bool
+	// CachedTokens and CacheCreationTokens hold optional prefix-cache token
+	// counts guarded by HasCachedTokens/HasCacheCreationTokens.
+	CachedTokens           int64
+	HasCachedTokens        bool
+	CacheCreationTokens    int64
+	HasCacheCreationTokens bool
+	// DisjointCacheInputTokens reports that InputTokens excludes cached and
+	// cache-creation tokens (Anthropic /v1/messages wire semantics).
+	DisjointCacheInputTokens bool
+	// EngineNative carries optional engine-reported per-request timing metrics
+	// (nil when the engine did not emit a "metrics" object).
+	EngineNative *EngineNativeMetrics
 }
 
 type perfObservation struct {
-	Model              string
-	LoraAdapter        string
-	ServingConfig      string
-	GPUType            string
-	Engine             string
-	DeploymentMode     string
-	Endpoint           string
-	CompletionStatus   CompletionStatus
-	InputTokens        optionalInt64
-	OutputTokens       optionalInt64
-	GatewayQueueWaitMs optionalFloat64
-	GatewayE2EMs       optionalFloat64
+	Model               string
+	LoraAdapter         string
+	ServingConfig       string
+	GPUType             string
+	Engine              string
+	DeploymentMode      string
+	Endpoint            string
+	CompletionStatus    CompletionStatus
+	InputTokens         optionalInt64
+	OutputTokens        optionalInt64
+	CachedTokens        optionalInt64
+	ComputedInputTokens optionalInt64
+	CachedTokensInvalid bool
+	GatewayQueueWaitMs  optionalFloat64
+	GatewayE2EMs        optionalFloat64
+	EngineQueueWaitMs   optionalFloat64
+	PrefillTimeMs       optionalFloat64
+	GenerationTimeMs    optionalFloat64
+	TTFTMs              optionalFloat64
+	TPOTMs              optionalFloat64
 }

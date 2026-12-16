@@ -24,6 +24,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -136,6 +137,34 @@ func responsePromptTokens(prefillResponse []byte) float64 {
 		}
 	}
 	return 0
+}
+
+// recordPrefillCachedTokens extracts the prefill pod's reported cached_tokens
+// count (if present as a valid non-negative int64) and records it on leg so
+// disaggregated PD telemetry uses the prefill pod's real cache hit rather than
+// the decode pod's post-KV-transfer cached_tokens count. Non-integer,
+// overflowing, null, and negative values are ignored (leaving PDLegState unset).
+func recordPrefillCachedTokens(leg *types.PDLegState, prefillResponse []byte) {
+	if leg == nil || len(prefillResponse) == 0 {
+		return
+	}
+	if !bytes.Contains(prefillResponse, []byte("cached_tokens")) &&
+		!bytes.Contains(prefillResponse, []byte("cache_read_input_tokens")) {
+		return
+	}
+	for _, path := range []string{
+		"usage.prompt_tokens_details.cached_tokens",
+		"usage.input_tokens_details.cached_tokens",
+		"usage.cache_read_input_tokens",
+	} {
+		result := gjson.GetBytes(prefillResponse, path)
+		if result.Type == gjson.Number {
+			if n, err := strconv.ParseInt(strings.TrimSpace(result.Raw), 10, 64); err == nil && n >= 0 {
+				leg.SetPrefillCachedTokens(n)
+			}
+			return
+		}
+	}
 }
 
 // Execute implements PrefillExecutor. handler is the one the router already
@@ -282,6 +311,7 @@ func (e *DefaultExecutor) Execute(routingCtx *types.RoutingContext, prefillPod *
 			}
 
 			e.correctDecodeCharge(trackerKey, prefillResponse)
+			recordPrefillCachedTokens(leg, prefillResponse)
 
 			// For SGLang the prefill pod only answers once the decode pod has
 			// taken the KV transfer, so from here on the decode pod owes the
@@ -338,6 +368,7 @@ func (e *DefaultExecutor) handleSync(
 		}
 	}
 	e.correctDecodeCharge(routingCtx.TrackerKey(), prefillResponse)
+	recordPrefillCachedTokens(routingCtx.PDLeg(), prefillResponse)
 
 	routingCtx.PrefillEndTime = time.Now()
 	fields = append(fields,

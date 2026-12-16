@@ -45,11 +45,12 @@ var (
 	// "unknown").
 	l6Labels = []string{"model", "lora_adapter", "serving_config", "gpu_type", "engine", "deployment_mode"}
 
+	l5SourceLabels    = append(append([]string{}, l5Labels...), "source")
 	l6StatusLabels    = append(append([]string{}, l6Labels...), "status")
 	l6TokenTypeLabels = append(append([]string{}, l6Labels...), "token_type")
 
-	// queueWaitBucketsMs covers 5ms to 60s admission queue waits with 8 log-spaced
-	// bounds (11 series per L5 tuple).
+	// queueWaitBucketsMs covers 5ms to 60s queue waits with 8 log-spaced bounds
+	// (11 series per L5 tuple).
 	queueWaitBucketsMs = []float64{
 		5, 20, 75, 250, 1000, 4000, 15000, 60000,
 	}
@@ -57,6 +58,25 @@ var (
 	// bounds (11 series per L5 tuple).
 	e2eBucketsMs = []float64{
 		100, 500, 1500, 4000, 10000, 25000, 60000, 150000,
+	}
+	// ttftBucketsMs covers 25ms to 35s TTFT durations with 8 log-spaced bounds.
+	ttftBucketsMs = []float64{
+		25, 75, 200, 500, 1500, 4000, 12000, 35000,
+	}
+	// tpotBucketsMs covers 2ms to 400ms per-token decode latencies with 8
+	// log-spaced bounds.
+	tpotBucketsMs = []float64{
+		2, 5, 10, 20, 40, 80, 160, 400,
+	}
+	// prefillBucketsMs covers 10ms to 20s prefill compute durations with 8
+	// log-spaced bounds.
+	prefillBucketsMs = []float64{
+		10, 25, 75, 200, 600, 2000, 6000, 20000,
+	}
+	// generationBucketsMs covers 50ms to 150s decode generation durations with
+	// 8 log-spaced bounds.
+	generationBucketsMs = []float64{
+		50, 200, 750, 2500, 8000, 25000, 60000, 150000,
 	}
 )
 
@@ -70,6 +90,11 @@ type perfMetrics struct {
 
 	gatewayE2EMs   *prometheus.HistogramVec
 	gatewayQueueMs *prometheus.HistogramVec
+	ttftMs         *prometheus.HistogramVec
+	tpotMs         *prometheus.HistogramVec
+	engineQueueMs  *prometheus.HistogramVec
+	prefillMs      *prometheus.HistogramVec
+	generationMs   *prometheus.HistogramVec
 
 	fieldObservation *prometheus.CounterVec
 }
@@ -87,7 +112,7 @@ func newPerfMetrics(reg prometheus.Registerer) *perfMetrics {
 		}, l6StatusLabels),
 		tokensTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "aibrix_perf_tokens_total",
-			Help: "Total observed tokens by type (input, output) for successful completions.",
+			Help: "Total observed tokens by type (input, output, cached_input, computed_input, input_with_cache_metrics) for successful completions.",
 		}, l6TokenTypeLabels),
 
 		gatewayE2EMs: prometheus.NewHistogramVec(prometheus.HistogramOpts{
@@ -100,10 +125,35 @@ func newPerfMetrics(reg prometheus.Registerer) *perfMetrics {
 			Help:    "Gateway admission queue waiting time in milliseconds across all queued requests (including failed or cancelled waits).",
 			Buckets: queueWaitBucketsMs,
 		}, l5Labels),
+		ttftMs: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "aibrix_perf_ttft_ms",
+			Help:    "Time to first token in milliseconds for successful generative requests, labeled by provenance source.",
+			Buckets: ttftBucketsMs,
+		}, l5SourceLabels),
+		tpotMs: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "aibrix_perf_tpot_ms",
+			Help:    "Time per output token (inter-token latency) in milliseconds for successful generative requests, labeled by provenance source.",
+			Buckets: tpotBucketsMs,
+		}, l5SourceLabels),
+		engineQueueMs: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "aibrix_perf_engine_queue_wait_ms",
+			Help:    "Engine scheduler queue waiting time in milliseconds reported by engine-native per-request metrics (non-disaggregated requests).",
+			Buckets: queueWaitBucketsMs,
+		}, l5Labels),
+		prefillMs: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "aibrix_perf_prefill_ms",
+			Help:    "Engine prefill compute duration in milliseconds reported by engine-native per-request metrics (excluding queue wait; non-disaggregated requests).",
+			Buckets: prefillBucketsMs,
+		}, l5Labels),
+		generationMs: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "aibrix_perf_generation_ms",
+			Help:    "Engine decode generation duration in milliseconds reported by engine-native per-request metrics for successful generative requests.",
+			Buckets: generationBucketsMs,
+		}, l5Labels),
 
 		fieldObservation: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "aibrix_perf_field_observation_total",
-			Help: "Per-field observation quality outcomes (observed or missing) for data coverage monitoring.",
+			Help: "Per-field observation quality outcomes (observed, missing, or invalid) for data coverage monitoring.",
 		}, []string{"model", "field", "source", "status"}),
 	}
 
@@ -113,6 +163,11 @@ func newPerfMetrics(reg prometheus.Registerer) *perfMetrics {
 
 	m.gatewayE2EMs = registerHistogramVec(m, m.gatewayE2EMs)
 	m.gatewayQueueMs = registerHistogramVec(m, m.gatewayQueueMs)
+	m.ttftMs = registerHistogramVec(m, m.ttftMs)
+	m.tpotMs = registerHistogramVec(m, m.tpotMs)
+	m.engineQueueMs = registerHistogramVec(m, m.engineQueueMs)
+	m.prefillMs = registerHistogramVec(m, m.prefillMs)
+	m.generationMs = registerHistogramVec(m, m.generationMs)
 
 	m.fieldObservation = registerCounterVec(m, m.fieldObservation)
 

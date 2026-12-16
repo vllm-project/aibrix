@@ -17,6 +17,7 @@ limitations under the License.
 package telemetry
 
 import (
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -124,18 +125,135 @@ func (c *PerformanceCollector) buildObservation(in CompletionInput, completionTi
 
 	c.populateRoutingFields(&obs, ctx, in.Model, completionTime)
 
-	// Record each token count only when that specific field was present on an
-	// error-free successful completion (missing != 0 invariant).
+	// Record token counts and engine-native metrics only on error-free
+	// successful completions (missing != 0 invariant).
 	if status == CompletionSuccess && !ctx.RespError {
-		if in.HasInputTokens && in.InputTokens >= 0 {
-			obs.InputTokens = newOptionalInt64(in.InputTokens)
-		}
-		if in.HasOutputTokens && in.OutputTokens >= 0 {
-			obs.OutputTokens = newOptionalInt64(in.OutputTokens)
+		populateTokenFields(&obs, in, ctx)
+		if isGenerativeLanguagePath(obs.Endpoint) {
+			populateEngineNativeFields(&obs, in.EngineNative, ctx)
 		}
 	}
 
 	return obs
+}
+
+// populateTokenFields normalizes input, output, cached, and computed input
+// tokens across OpenAI-inclusive and Anthropic-disjoint wire formats. For
+// disaggregated PD requests (PrefillStartTime set), cached_tokens is sourced
+// exclusively from the prefill pod's PDLegState so decode-side post-KV-transfer
+// 100% cache hits are never reported as prefix cache hits.
+func populateTokenFields(obs *perfObservation, in CompletionInput, ctx *types.RoutingContext) {
+	if in.HasOutputTokens && in.OutputTokens >= 0 {
+		obs.OutputTokens = newOptionalInt64(in.OutputTokens)
+	}
+
+	// Disaggregated PD only runs on OpenAI-inclusive endpoints today; non-PD
+	// Anthropic /v1/messages requests normalize disjoint input/cache fields.
+	isDisaggregatedPrefill := ctx != nil && !ctx.PrefillStartTime.IsZero()
+	if !isDisaggregatedPrefill && (in.DisjointCacheInputTokens || obs.Endpoint == endpointMessages) {
+		populateDisjointTokenFields(obs, in)
+		return
+	}
+
+	if in.HasInputTokens && in.InputTokens >= 0 {
+		obs.InputTokens = newOptionalInt64(in.InputTokens)
+	}
+
+	var cached int64
+	var hasCached bool
+	if isDisaggregatedPrefill {
+		cached, hasCached = ctx.PDLeg().PrefillCachedTokens()
+	} else {
+		cached, hasCached = in.CachedTokens, in.HasCachedTokens
+	}
+	if !hasCached {
+		return
+	}
+	if !obs.InputTokens.Valid || cached < 0 || cached > obs.InputTokens.Value {
+		obs.CachedTokensInvalid = true
+		return
+	}
+	obs.CachedTokens = newOptionalInt64(cached)
+	obs.ComputedInputTokens = newOptionalInt64(obs.InputTokens.Value - cached)
+}
+
+// populateDisjointTokenFields normalizes Anthropic-style disjoint usage fields
+// (where input_tokens excludes cache_creation_input_tokens and
+// cache_read_input_tokens) into total InputTokens, CachedTokens, and
+// ComputedInputTokens, guarding against negative counts and int64 overflow.
+func populateDisjointTokenFields(obs *perfObservation, in CompletionInput) {
+	cacheCreation := int64(0)
+	if in.HasCacheCreationTokens {
+		if in.CacheCreationTokens < 0 {
+			obs.CachedTokensInvalid = true
+			if in.HasInputTokens && in.InputTokens >= 0 {
+				obs.InputTokens = newOptionalInt64(in.InputTokens)
+			}
+			return
+		}
+		cacheCreation = in.CacheCreationTokens
+	}
+	if !in.HasInputTokens || in.InputTokens < 0 {
+		if in.HasCachedTokens {
+			obs.CachedTokensInvalid = true
+		}
+		return
+	}
+	if cacheCreation > math.MaxInt64-in.InputTokens {
+		obs.CachedTokensInvalid = true
+		obs.InputTokens = newOptionalInt64(in.InputTokens)
+		return
+	}
+	computed := in.InputTokens + cacheCreation
+	if !in.HasCachedTokens {
+		obs.InputTokens = newOptionalInt64(computed)
+		return
+	}
+	if in.CachedTokens < 0 || in.CachedTokens > math.MaxInt64-computed {
+		obs.CachedTokensInvalid = true
+		obs.InputTokens = newOptionalInt64(computed)
+		return
+	}
+	obs.InputTokens = newOptionalInt64(computed + in.CachedTokens)
+	obs.CachedTokens = newOptionalInt64(in.CachedTokens)
+	obs.ComputedInputTokens = newOptionalInt64(computed)
+}
+
+// populateEngineNativeFields maps optional engine-native per-request timing
+// fields (e.g., vLLM --enable-per-request-metrics) onto obs.
+//
+// In vLLM, time_to_first_token_ms excludes queue_time_ms, so TTFT is their sum
+// when both are present. On disaggregated PD requests (PrefillStartTime set),
+// the client-facing response comes from the decode pod whose queue_time_ms and
+// time_to_first_token_ms exclude prefill-pod work and would misattribute
+// prefill latency onto the decode pod's L5 labels; only decode-side
+// generation_ms and tpot_ms are recorded there.
+func populateEngineNativeFields(obs *perfObservation, eng *EngineNativeMetrics, ctx *types.RoutingContext) {
+	if eng == nil {
+		return
+	}
+	isDisaggregatedPrefill := ctx != nil && !ctx.PrefillStartTime.IsZero()
+	if !isDisaggregatedPrefill {
+		if eng.HasQueueTimeMs && eng.QueueTimeMs >= 0 {
+			obs.EngineQueueWaitMs = newOptionalFloat64(eng.QueueTimeMs)
+		}
+		if eng.HasTimeToFirstTokenMs && eng.TimeToFirstTokenMs >= 0 {
+			obs.PrefillTimeMs = newOptionalFloat64(eng.TimeToFirstTokenMs)
+		}
+		if obs.EngineQueueWaitMs.Valid && obs.PrefillTimeMs.Valid {
+			obs.TTFTMs = newOptionalFloat64(obs.EngineQueueWaitMs.Value + obs.PrefillTimeMs.Value)
+		}
+	}
+	if eng.HasGenerationTimeMs && eng.GenerationTimeMs >= 0 {
+		obs.GenerationTimeMs = newOptionalFloat64(eng.GenerationTimeMs)
+	}
+	if eng.HasMeanITLMs {
+		if eng.MeanITLMs >= 0 {
+			obs.TPOTMs = newOptionalFloat64(eng.MeanITLMs)
+		}
+	} else if obs.GenerationTimeMs.Valid && obs.OutputTokens.Valid && obs.OutputTokens.Value >= 2 && (ctx == nil || !ctx.MultiCandidate) {
+		obs.TPOTMs = newOptionalFloat64(obs.GenerationTimeMs.Value / float64(obs.OutputTokens.Value-1))
+	}
 }
 
 func (c *PerformanceCollector) populateRoutingFields(obs *perfObservation, ctx *types.RoutingContext, model string, completionTime time.Time) {
@@ -201,12 +319,49 @@ func (c *PerformanceCollector) observeMetrics(obs perfObservation) {
 	if obs.OutputTokens.Valid {
 		m.tokensTotal.WithLabelValues(model, lora, sc, gpu, eng, mode, "output").Add(float64(obs.OutputTokens.Value))
 	}
+	if obs.CachedTokens.Valid && obs.ComputedInputTokens.Valid && obs.InputTokens.Valid {
+		m.tokensTotal.WithLabelValues(model, lora, sc, gpu, eng, mode, "cached_input").Add(float64(obs.CachedTokens.Value))
+		m.tokensTotal.WithLabelValues(model, lora, sc, gpu, eng, mode, "computed_input").Add(float64(obs.ComputedInputTokens.Value))
+		m.tokensTotal.WithLabelValues(model, lora, sc, gpu, eng, mode, "input_with_cache_metrics").Add(float64(obs.InputTokens.Value))
+	}
 
 	if obs.CompletionStatus == CompletionSuccess && isGenerativeLanguagePath(obs.Endpoint) {
+		if obs.EngineQueueWaitMs.Valid {
+			m.engineQueueMs.WithLabelValues(model, sc, gpu, eng, mode).Observe(obs.EngineQueueWaitMs.Value)
+		}
+		if obs.PrefillTimeMs.Valid {
+			m.prefillMs.WithLabelValues(model, sc, gpu, eng, mode).Observe(obs.PrefillTimeMs.Value)
+		}
+		if obs.GenerationTimeMs.Valid {
+			m.generationMs.WithLabelValues(model, sc, gpu, eng, mode).Observe(obs.GenerationTimeMs.Value)
+		}
+		if obs.TTFTMs.Valid {
+			m.ttftMs.WithLabelValues(model, sc, gpu, eng, mode, sourceEngineNative).Observe(obs.TTFTMs.Value)
+		}
+		if obs.TPOTMs.Valid {
+			m.tpotMs.WithLabelValues(model, sc, gpu, eng, mode, sourceEngineNative).Observe(obs.TPOTMs.Value)
+		}
+
 		if !obs.InputTokens.Valid || !obs.OutputTokens.Valid {
-			m.fieldObservation.WithLabelValues(model, "usage", "engine_usage", "missing").Inc()
+			m.fieldObservation.WithLabelValues(model, "usage", sourceEngineUsage, "missing").Inc()
 		} else {
-			m.fieldObservation.WithLabelValues(model, "usage", "engine_usage", "observed").Inc()
+			m.fieldObservation.WithLabelValues(model, "usage", sourceEngineUsage, "observed").Inc()
+		}
+
+		switch {
+		case obs.CachedTokensInvalid:
+			m.fieldObservation.WithLabelValues(model, "cached_tokens", sourceEngineUsage, "invalid").Inc()
+		case obs.CachedTokens.Valid:
+			m.fieldObservation.WithLabelValues(model, "cached_tokens", sourceEngineUsage, "observed").Inc()
+		default:
+			m.fieldObservation.WithLabelValues(model, "cached_tokens", sourceEngineUsage, "missing").Inc()
+		}
+
+		hasEngineNative := obs.EngineQueueWaitMs.Valid || obs.PrefillTimeMs.Valid || obs.GenerationTimeMs.Valid || obs.TTFTMs.Valid || obs.TPOTMs.Valid
+		if hasEngineNative {
+			m.fieldObservation.WithLabelValues(model, "engine_metrics", sourceEngineNative, "observed").Inc()
+		} else {
+			m.fieldObservation.WithLabelValues(model, "engine_metrics", sourceEngineNative, "missing").Inc()
 		}
 	}
 }

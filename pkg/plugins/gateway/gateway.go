@@ -281,7 +281,7 @@ func (s *Server) finishRequestCount(st *processState) {
 		if st.completed && !st.isRespError && (st.routerCtx == nil || !st.routerCtx.RespError) {
 			st.latchCompletionStatus(telemetry.CompletionSuccess)
 		}
-		s.recordPerfCompletionOnce(st, TokenUsage{}, false, false)
+		s.recordPerfCompletionOnce(st, TokenUsage{}, false)
 		s.cache.DoneRequestCount(st.routerCtx, st.requestID, st.model, st.traceTerm)
 	})
 }
@@ -294,12 +294,7 @@ func (s *Server) finishRequestTrace(st *processState, usage TokenUsage) {
 		} else {
 			st.latchCompletionStatus(telemetry.CompletionSuccess)
 		}
-		var hasInput, hasOutput bool
-		if !isErr && st.perf != nil {
-			hasInput = st.perf.presence.hasInput
-			hasOutput = st.perf.presence.hasOutput
-		}
-		s.recordPerfCompletionOnce(st, usage, hasInput, hasOutput)
+		s.recordPerfCompletionOnce(st, usage, !isErr)
 		s.cache.DoneRequestTrace(
 			st.routerCtx,
 			st.requestID,
@@ -513,7 +508,7 @@ func (s *Server) Process(srv extProcPb.ExternalProcessor_ProcessServer) (err err
 		}
 		// Fallback for arrivals that ended before finishRequestCount (e.g. early
 		// rejections or nil routerCtx). Must run before st.routerCtx.Delete().
-		s.recordPerfCompletionOnce(st, TokenUsage{}, false, false)
+		s.recordPerfCompletionOnce(st, TokenUsage{}, false)
 		requestBuffers.Delete(st.requestID)
 		streamBuffers.Delete(st.requestID)
 		streamUsage.Delete(st.requestID)
@@ -904,7 +899,7 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 			resp = s.handleErrorResponseBody(st, req.GetResponseBody())
 		} else {
 			var usage TokenUsage
-			resp, st.completed, usage = s.handleResponseBody(st.ctx, st.routerCtx, st.requestID, req, st.user, st.rpm, st.model, st.stream, st.completed, &st.emptyRespBodyResp, s.perfPresence(st))
+			resp, st.completed, usage = s.handleResponseBody(st.ctx, st.routerCtx, st.requestID, req, st.user, st.rpm, st.model, st.stream, st.completed, &st.emptyRespBodyResp, s.perfCapture(st))
 			if st.completed {
 				latchResponseBodyErrorStatus(st, resp)
 				s.finishRequestTrace(st, usage)

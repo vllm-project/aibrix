@@ -4691,46 +4691,46 @@ func TestPerformanceCollector_ReviewGuards(t *testing.T) {
 	// 1. parseSSEUsage preserves string-coerced counts for TPM accounting while keeping
 	// telemetry presence restricted to JSON numbers and carrying Anthropic delta presence.
 	prev := TokenUsage{PromptTokens: 11, CompletionTokens: 4, TotalTokens: 15}
-	prevPresence := tokenPresence{hasInput: true, hasOutput: true}
+	prevCapture := &perfResponseCapture{hasInput: true, hasOutput: true}
 
-	usage, ok, final, presence := parseSSEUsage(
+	usage, ok, final, capture := parseSSEUsage(
 		[]byte(`{"choices":[],"usage":{"prompt_tokens":"12","completion_tokens":"3","total_tokens":"15"}}`),
 		prev,
-		prevPresence,
+		prevCapture,
 	)
 	require.True(t, ok)
 	require.True(t, final)
 	require.Equal(t, int64(12), usage.PromptTokens)
 	require.Equal(t, int64(3), usage.CompletionTokens)
 	require.Equal(t, int64(15), usage.TotalTokens)
-	require.False(t, presence.hasInput)
-	require.False(t, presence.hasOutput)
+	require.False(t, capture.hasInput)
+	require.False(t, capture.hasOutput)
 
-	// Anthropic message_delta omitting input_tokens inherits previous input count & presence.
-	usageDelta, ok, final, deltaPresence := parseSSEUsage(
+	// Anthropic message_delta omitting input_tokens inherits previous input count & capture flags.
+	usageDelta, ok, final, deltaCapture := parseSSEUsage(
 		[]byte(`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}`),
 		prev,
-		prevPresence,
+		prevCapture,
 	)
 	require.True(t, ok)
 	require.True(t, final)
 	require.Equal(t, int64(11), usageDelta.PromptTokens)
 	require.Equal(t, int64(7), usageDelta.CompletionTokens)
 	require.Equal(t, int64(18), usageDelta.TotalTokens)
-	require.True(t, deltaPresence.hasInput)
-	require.True(t, deltaPresence.hasOutput)
+	require.True(t, deltaCapture.hasInput)
+	require.True(t, deltaCapture.hasOutput)
 
-	// Explicit JSON null on message_delta clears presence.hasInput so telemetry never
+	// Explicit JSON null on message_delta clears capture.hasInput so telemetry never
 	// fabricates an observed 0 when the underlying Exists() check overwrites PromptTokens.
-	_, ok, final, nullPresence := parseSSEUsage(
+	_, ok, final, nullCapture := parseSSEUsage(
 		[]byte(`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":null,"output_tokens":7}}`),
 		prev,
-		prevPresence,
+		prevCapture,
 	)
 	require.True(t, ok)
 	require.True(t, final)
-	require.False(t, nullPresence.hasInput)
-	require.True(t, nullPresence.hasOutput)
+	require.False(t, nullCapture.hasInput)
+	require.True(t, nullCapture.hasOutput)
 
 	// 2. markError() only latches perf.status without mutating routerCtx.RespError,
 	//    and is a safe no-op when st.perf is nil (collector disabled).
@@ -4897,4 +4897,346 @@ func TestSendProcessingResponse_PerfStatusClassification(t *testing.T) {
 			srv.AssertExpectations(t)
 		})
 	}
+}
+
+func TestPerfResponseCapture_StreamingAndNonStreamingFourEndpointsAndEngineMetrics(t *testing.T) {
+	t.Run("non-streaming OpenAI chat with cached_tokens and vLLM metrics", func(t *testing.T) {
+		body := []byte(`{"model":"m1","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"prompt_tokens_details":{"cached_tokens":60}},"metrics":{"queue_time_ms":4.5,"time_to_first_token_ms":35.5,"generation_time_ms":190.0,"mean_itl_ms":10.0}}`)
+		var cap perfResponseCapture
+		_, complete, pt, ct, _ := processLanguageResponseWithPassThrough("req-ns-chat", &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{Body: body, EndOfStream: true},
+		}, nil, &cap)
+		require.False(t, complete)
+		require.Equal(t, int64(100), pt)
+		require.Equal(t, int64(20), ct)
+		require.True(t, cap.hasInput)
+		require.True(t, cap.hasOutput)
+		require.True(t, cap.hasCachedTokens)
+		require.Equal(t, int64(60), cap.cachedTokens)
+		require.False(t, cap.disjointCacheInputTokens)
+		require.NotNil(t, cap.engineNative)
+		require.True(t, cap.engineNative.HasQueueTimeMs)
+		require.InDelta(t, 4.5, cap.engineNative.QueueTimeMs, 1e-6)
+		require.True(t, cap.engineNative.HasTimeToFirstTokenMs)
+		require.InDelta(t, 35.5, cap.engineNative.TimeToFirstTokenMs, 1e-6)
+		require.True(t, cap.engineNative.HasGenerationTimeMs)
+		require.InDelta(t, 190.0, cap.engineNative.GenerationTimeMs, 1e-6)
+		require.True(t, cap.engineNative.HasMeanITLMs)
+		require.InDelta(t, 10.0, cap.engineNative.MeanITLMs, 1e-6)
+	})
+
+	t.Run("non-streaming Anthropic messages disjoint cache fields", func(t *testing.T) {
+		body := []byte(`{"id":"msg_1","type":"message","model":"claude-3","usage":{"input_tokens":15,"cache_creation_input_tokens":25,"cache_read_input_tokens":80,"output_tokens":12}}`)
+		var cap perfResponseCapture
+		_, _, pt, ct, _ := processLanguageResponseWithPassThrough("req-ns-anth", &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{Body: body, EndOfStream: true},
+		}, nil, &cap)
+		require.Equal(t, int64(15), pt) // TokenUsage unchanged for existing TPM accounting
+		require.Equal(t, int64(12), ct)
+		require.True(t, cap.disjointCacheInputTokens)
+		require.True(t, cap.hasCachedTokens)
+		require.Equal(t, int64(80), cap.cachedTokens)
+		require.True(t, cap.hasCacheCreationTokens)
+		require.Equal(t, int64(25), cap.cacheCreationTokens)
+	})
+
+	t.Run("streaming Anthropic message_start carries cached_tokens across message_delta", func(t *testing.T) {
+		var cap perfResponseCapture
+		chunk1 := []byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-3\",\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":30,\"cache_read_input_tokens\":60,\"output_tokens\":0}}}\n\n")
+		_, final, errResp := processStreamingResponseWithCapture("req-sse-anth", chunk1, false, &cap)
+		require.Nil(t, errResp)
+		require.False(t, final)
+		require.True(t, cap.hasCachedTokens)
+		require.Equal(t, int64(60), cap.cachedTokens)
+		require.True(t, cap.hasCacheCreationTokens)
+		require.Equal(t, int64(30), cap.cacheCreationTokens)
+
+		chunk2 := []byte("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":14}}\n\n")
+		usage, final, errResp := processStreamingResponseWithCapture("req-sse-anth", chunk2, true, &cap)
+		require.Nil(t, errResp)
+		require.True(t, final)
+		require.Equal(t, int64(10), usage.PromptTokens)
+		require.Equal(t, int64(14), usage.CompletionTokens)
+		require.True(t, cap.disjointCacheInputTokens)
+		require.True(t, cap.hasCachedTokens)
+		require.Equal(t, int64(60), cap.cachedTokens)
+		require.True(t, cap.hasCacheCreationTokens)
+		require.Equal(t, int64(30), cap.cacheCreationTokens)
+	})
+
+	t.Run("streaming Responses API response.completed with input_tokens_details.cached_tokens", func(t *testing.T) {
+		var cap perfResponseCapture
+		chunk := []byte("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":90,\"output_tokens\":15,\"input_tokens_details\":{\"cached_tokens\":45}}}}\n\n")
+		usage, final, errResp := processStreamingResponseWithCapture("req-sse-resp", chunk, true, &cap)
+		require.Nil(t, errResp)
+		require.True(t, final)
+		require.Equal(t, int64(90), usage.PromptTokens)
+		require.Equal(t, int64(15), usage.CompletionTokens)
+		require.True(t, cap.hasCachedTokens)
+		require.Equal(t, int64(45), cap.cachedTokens)
+	})
+
+	t.Run("streaming standalone metrics chunk survives subsequent usage chunk and prose mentions ignored", func(t *testing.T) {
+		var cap perfResponseCapture
+		proseChunk := []byte("data: {\"choices\":[{\"delta\":{\"content\":\"see \\\"metrics\\\": in docs\"}}]}\n\n")
+		_, final, errResp := processStreamingResponseWithCapture("req-sse-metrics", proseChunk, false, &cap)
+		require.Nil(t, errResp)
+		require.False(t, final)
+		require.Nil(t, cap.engineNative)
+
+		metricsChunk := []byte("data: {\"choices\":[],\"metrics\":{\"queue_time_ms\":6.0,\"time_to_first_token_ms\":24.0,\"generation_time_ms\":80.0,\"mean_itl_ms\":null}}\n\n")
+		_, final, errResp = processStreamingResponseWithCapture("req-sse-metrics", metricsChunk, false, &cap)
+		require.Nil(t, errResp)
+		require.False(t, final)
+		require.NotNil(t, cap.engineNative)
+
+		usageChunk := []byte("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":10}}}\n\n")
+		usage, final, errResp := processStreamingResponseWithCapture("req-sse-metrics", usageChunk, true, &cap)
+		require.Nil(t, errResp)
+		require.True(t, final)
+		require.Equal(t, int64(40), usage.PromptTokens)
+		require.Equal(t, int64(5), usage.CompletionTokens)
+		require.True(t, cap.hasCachedTokens)
+		require.Equal(t, int64(10), cap.cachedTokens)
+		require.NotNil(t, cap.engineNative)
+		require.InDelta(t, 6.0, cap.engineNative.QueueTimeMs, 1e-6)
+		require.InDelta(t, 24.0, cap.engineNative.TimeToFirstTokenMs, 1e-6)
+		require.InDelta(t, 80.0, cap.engineNative.GenerationTimeMs, 1e-6)
+		require.False(t, cap.engineNative.HasMeanITLMs)
+	})
+
+	t.Run("disabled capture nil is safe no-op for streaming and non-streaming", func(t *testing.T) {
+		nsBody := []byte(`{"model":"m1","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":4}},"metrics":{"queue_time_ms":1.0}}`)
+		_, _, pt, ct, _ := processLanguageResponseWithPassThrough("req-nil-ns", &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{Body: nsBody, EndOfStream: true},
+		}, nil, nil)
+		require.Equal(t, int64(10), pt)
+		require.Equal(t, int64(5), ct)
+
+		sseChunk := []byte("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":4}},\"metrics\":{\"queue_time_ms\":1.0}}\n\n")
+		usage, final, errResp := processStreamingResponseWithCapture("req-nil-sse", sseChunk, true, nil)
+		require.Nil(t, errResp)
+		require.True(t, final)
+		require.Equal(t, int64(10), usage.PromptTokens)
+		require.Equal(t, int64(5), usage.CompletionTokens)
+	})
+
+	t.Run("metrics-only malformed SSE chunk must not fail client stream with 500", func(t *testing.T) {
+		var cap perfResponseCapture
+		malformedChunk := []byte("data: debug \"metrics\": not-json\n\n")
+		_, final, errResp := processStreamingResponseWithCapture("req-metrics-malformed", malformedChunk, false, &cap)
+		require.Nil(t, errResp)
+		require.False(t, final)
+		require.Nil(t, cap.engineNative)
+	})
+
+	t.Run("OpenAI cached_tokens with coexisting null Anthropic cache fields stays inclusive", func(t *testing.T) {
+		body := []byte(`{"model":"m1","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":40},"cache_creation_input_tokens":null,"cache_read_input_tokens":null}}`)
+		var cap perfResponseCapture
+		_, _, pt, ct, _ := processLanguageResponseWithPassThrough("req-coexist-null", &extProcPb.ProcessingRequest_ResponseBody{
+			ResponseBody: &extProcPb.HttpBody{Body: body, EndOfStream: true},
+		}, nil, &cap)
+		require.Equal(t, int64(100), pt)
+		require.Equal(t, int64(10), ct)
+		require.False(t, cap.disjointCacheInputTokens)
+		require.True(t, cap.hasCachedTokens)
+		require.Equal(t, int64(40), cap.cachedTokens)
+	})
+
+	t.Run("float and overflowing cached_tokens mark negative sentinel for invalid observation", func(t *testing.T) {
+		for _, raw := range []string{"12.5", "1e308", "99999999999999999999999"} {
+			body := []byte(`{"model":"m1","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":` + raw + `}}}`)
+			var cap perfResponseCapture
+			_, _, _, _, _ = processLanguageResponseWithPassThrough("req-bad-num-"+raw, &extProcPb.ProcessingRequest_ResponseBody{
+				ResponseBody: &extProcPb.HttpBody{Body: body, EndOfStream: true},
+			}, nil, &cap)
+			require.True(t, cap.hasCachedTokens, "raw=%s", raw)
+			require.Equal(t, int64(-1), cap.cachedTokens, "raw=%s", raw)
+		}
+	})
+}
+
+func TestServerProcess_CachedTokensAndEngineNativeEndToEnd(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "m-ok-0",
+			Namespace: "default",
+			Labels: map[string]string{
+				constants.ModelLabelName:         "m-ok",
+				constants.ModelLabelEngine:       "vllm",
+				"model.aibrix.ai/serving-config": "tp2-awq",
+				"model.aibrix.ai/gpu-sku":        "nvidia-h100-80gb-hbm3",
+			},
+		},
+		Status: v1.PodStatus{
+			Phase: v1.PodRunning,
+			PodIP: "10.0.0.10",
+			Conditions: []v1.PodCondition{
+				{Type: v1.PodReady, Status: v1.ConditionTrue},
+			},
+		},
+	}
+
+	mockCache := &MockCache{}
+	mockCache.On("HasModel", "m-ok").Return(true)
+	mockCache.On("ModelBaseModel", "m-ok").Return("", false)
+	mockCache.On("ListPodsByModel", "m-ok").Return(&utils.PodArray{Pods: []*v1.Pod{pod}}, nil)
+	mockCache.On("GetMetricValueByPod", mock.Anything, mock.Anything, mock.Anything).Return(&metrics.SimpleMetricValue{Value: 1}, nil)
+	mockCache.On("GetPodRunningRequests", mock.Anything, mock.Anything).Return(int64(1), nil)
+	mockCache.On("AddRequestCount", mock.Anything, mock.Anything, mock.Anything).Return(int64(1))
+	mockCache.On("DoneRequestCount", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return()
+	mockCache.On("DoneRequestTrace", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return()
+
+	pc := telemetry.NewPerformanceCollector(telemetry.Config{
+		Enabled:    true,
+		Registerer: reg,
+	}, mockCache)
+	defer pc.Close()
+
+	s := newProcessTestServer(openShutdownCh(), mockCache)
+	s.perfCollector = pc
+	s.routerManager = routing.NewRouterManagerWithCache(mockCache)
+	s.routerManager.Init()
+
+	makeReqHeaders := func(path string) *extProcPb.ProcessingRequest {
+		return &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_RequestHeaders{
+				RequestHeaders: &extProcPb.HttpHeaders{
+					Headers: &configPb.HeaderMap{
+						Headers: []*configPb.HeaderValue{
+							{Key: ":path", RawValue: []byte(path)},
+							{Key: ":method", RawValue: []byte("POST")},
+							{Key: "routing-strategy", RawValue: []byte("random")},
+						},
+					},
+				},
+			},
+		}
+	}
+	makeReqBody := func(body string) *extProcPb.ProcessingRequest {
+		return &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_RequestBody{
+				RequestBody: &extProcPb.HttpBody{Body: []byte(body), EndOfStream: true},
+			},
+		}
+	}
+	makeRespHeaders := func() *extProcPb.ProcessingRequest {
+		return &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_ResponseHeaders{
+				ResponseHeaders: &extProcPb.HttpHeaders{
+					Headers: &configPb.HeaderMap{
+						Headers: []*configPb.HeaderValue{{Key: ":status", RawValue: []byte("200")}},
+					},
+				},
+			},
+		}
+	}
+	makeRespBody := func(body string, eos bool) *extProcPb.ProcessingRequest {
+		return &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_ResponseBody{
+				ResponseBody: &extProcPb.HttpBody{Body: []byte(body), EndOfStream: eos},
+			},
+		}
+	}
+
+	// 1. Streaming /v1/chat/completions with cached_tokens + vLLM metrics.
+	srvChat := &mockProcessServer{ctx: context.Background()}
+	srvChat.On("Recv").Return(makeReqHeaders(PathChatCompletions), nil).Once()
+	srvChat.On("Send", mock.Anything).Return(nil).Once()
+	srvChat.On("Recv").Return(makeReqBody(`{"model":"m-ok","stream":true,"messages":[{"role":"user","content":"hi"}]}`), nil).Once()
+	srvChat.On("Send", mock.Anything).Return(nil).Once()
+	srvChat.On("Recv").Return(makeRespHeaders(), nil).Once()
+	srvChat.On("Send", mock.Anything).Return(nil).Once()
+	srvChat.On("Recv").Return(makeRespBody("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10,\"prompt_tokens_details\":{\"cached_tokens\":60}},\"metrics\":{\"queue_time_ms\":5.0,\"time_to_first_token_ms\":35.0,\"generation_time_ms\":90.0,\"mean_itl_ms\":10.0}}\n\ndata: [DONE]\n\n", true), nil).Once()
+	srvChat.On("Send", mock.Anything).Return(nil).Once()
+	require.NoError(t, s.Process(srvChat))
+
+	// 2. Streaming /v1/messages with Anthropic disjoint cache fields across message_start -> message_delta.
+	srvAnth := &mockProcessServer{ctx: context.Background()}
+	srvAnth.On("Recv").Return(makeReqHeaders(PathMessages), nil).Once()
+	srvAnth.On("Send", mock.Anything).Return(nil).Once()
+	srvAnth.On("Recv").Return(makeReqBody(`{"model":"m-ok","stream":true,"max_tokens":32,"messages":[{"role":"user","content":"hi"}]}`), nil).Once()
+	srvAnth.On("Send", mock.Anything).Return(nil).Once()
+	srvAnth.On("Recv").Return(makeRespHeaders(), nil).Once()
+	srvAnth.On("Send", mock.Anything).Return(nil).Once()
+	srvAnth.On("Recv").Return(makeRespBody("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":20,\"cache_read_input_tokens\":70,\"output_tokens\":0}}}\n\n", false), nil).Once()
+	srvAnth.On("Send", mock.Anything).Return(nil).Once()
+	srvAnth.On("Recv").Return(makeRespBody("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":8}}\n\n", true), nil).Once()
+	srvAnth.On("Send", mock.Anything).Return(nil).Once()
+	require.NoError(t, s.Process(srvAnth))
+
+	// 3. Non-streaming /v1/responses with input_tokens_details.cached_tokens.
+	srvResp := &mockProcessServer{ctx: context.Background()}
+	srvResp.On("Recv").Return(makeReqHeaders(PathResponses), nil).Once()
+	srvResp.On("Send", mock.Anything).Return(nil).Once()
+	srvResp.On("Recv").Return(makeReqBody(`{"model":"m-ok","input":"hi"}`), nil).Once()
+	srvResp.On("Send", mock.Anything).Return(nil).Once()
+	srvResp.On("Recv").Return(makeRespHeaders(), nil).Once()
+	srvResp.On("Send", mock.Anything).Return(nil).Once()
+	srvResp.On("Recv").Return(makeRespBody(`{"id":"resp_1","model":"m-ok","usage":{"input_tokens":50,"output_tokens":5,"input_tokens_details":{"cached_tokens":20}}}`, true), nil).Once()
+	srvResp.On("Send", mock.Anything).Return(nil).Once()
+	require.NoError(t, s.Process(srvResp))
+
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	counterVal := func(name string, want map[string]string) float64 {
+		for _, mf := range mfs {
+			if mf.GetName() != name {
+				continue
+			}
+			for _, m := range mf.GetMetric() {
+				matched := true
+				for k, v := range want {
+					found := false
+					for _, lp := range m.GetLabel() {
+						if lp.GetName() == k && lp.GetValue() == v {
+							found = true
+							break
+						}
+					}
+					if !found {
+						matched = false
+						break
+					}
+				}
+				if matched {
+					return m.GetCounter().GetValue()
+				}
+			}
+		}
+		return 0
+	}
+	histSum := func(name string) float64 {
+		for _, mf := range mfs {
+			if mf.GetName() == name {
+				var sum float64
+				for _, m := range mf.GetMetric() {
+					sum += m.GetHistogram().GetSampleSum()
+				}
+				return sum
+			}
+		}
+		return 0
+	}
+
+	// Input tokens: 100 (chat) + 100 (anthropic 10+20+70) + 50 (responses) = 250.
+	// Cached tokens: 60 + 70 + 20 = 150.
+	// Computed tokens: 40 + 30 + 30 = 100.
+	// Paired denominator: 100 + 100 + 50 = 250.
+	require.Equal(t, 250.0, counterVal("aibrix_perf_tokens_total", map[string]string{"model": "m-ok", "token_type": "input"}))
+	require.Equal(t, 150.0, counterVal("aibrix_perf_tokens_total", map[string]string{"model": "m-ok", "token_type": "cached_input"}))
+	require.Equal(t, 100.0, counterVal("aibrix_perf_tokens_total", map[string]string{"model": "m-ok", "token_type": "computed_input"}))
+	require.Equal(t, 250.0, counterVal("aibrix_perf_tokens_total", map[string]string{"model": "m-ok", "token_type": "input_with_cache_metrics"}))
+	require.Equal(t, 23.0, counterVal("aibrix_perf_tokens_total", map[string]string{"model": "m-ok", "token_type": "output"}))
+	require.Equal(t, 3.0, counterVal("aibrix_perf_field_observation_total", map[string]string{"model": "m-ok", "field": "cached_tokens", "source": "engine_usage", "status": "observed"}))
+	require.Equal(t, 1.0, counterVal("aibrix_perf_field_observation_total", map[string]string{"model": "m-ok", "field": "engine_metrics", "source": "engine_native", "status": "observed"}))
+	require.Equal(t, 2.0, counterVal("aibrix_perf_field_observation_total", map[string]string{"model": "m-ok", "field": "engine_metrics", "source": "engine_native", "status": "missing"}))
+
+	// Engine-native histograms from req 1: queue=5, prefill=35, ttft=40, gen=90, tpot=10.
+	require.InDelta(t, 5.0, histSum("aibrix_perf_engine_queue_wait_ms"), 1e-6)
+	require.InDelta(t, 35.0, histSum("aibrix_perf_prefill_ms"), 1e-6)
+	require.InDelta(t, 40.0, histSum("aibrix_perf_ttft_ms"), 1e-6)
+	require.InDelta(t, 90.0, histSum("aibrix_perf_generation_ms"), 1e-6)
+	require.InDelta(t, 10.0, histSum("aibrix_perf_tpot_ms"), 1e-6)
 }

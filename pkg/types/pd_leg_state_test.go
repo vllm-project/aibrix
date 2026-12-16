@@ -18,6 +18,7 @@ package types
 
 import (
 	"context"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -366,4 +367,46 @@ func TestPodAddressMatchesTargetAddress(t *testing.T) {
 
 	assert.Empty(t, ctx.PodAddress(nil))
 	assert.Empty(t, ctx.PodAddress(&v1.Pod{}), "a pod without an IP has no address to abort")
+}
+
+func TestPDLegStatePrefillCachedTokens(t *testing.T) {
+	var nilLeg *PDLegState
+	nilLeg.SetPrefillCachedTokens(10)
+	v, ok := nilLeg.PrefillCachedTokens()
+	require.False(t, ok)
+	require.Zero(t, v)
+
+	ctx := NewRoutingContext(context.Background(), RouterPD, "m", "msg", "req-cache-1", "u")
+	leg := ctx.PDLeg()
+	require.NotNil(t, leg)
+
+	v, ok = leg.PrefillCachedTokens()
+	require.False(t, ok)
+	require.Zero(t, v)
+
+	// Negative counts and math.MaxInt64 are ignored and leave state unset.
+	leg.SetPrefillCachedTokens(-1)
+	leg.SetPrefillCachedTokens(math.MaxInt64)
+	v, ok = leg.PrefillCachedTokens()
+	require.False(t, ok)
+	require.Zero(t, v)
+
+	// Explicit zero (cold miss) is distinct from unset.
+	leg.SetPrefillCachedTokens(0)
+	v, ok = leg.PrefillCachedTokens()
+	require.True(t, ok)
+	require.Equal(t, int64(0), v)
+
+	// Positive count updates atomically.
+	leg.SetPrefillCachedTokens(256)
+	v, ok = leg.PrefillCachedTokens()
+	require.True(t, ok)
+	require.Equal(t, int64(256), v)
+
+	// Recycling RoutingContext hands out a fresh leg with unset cached_tokens.
+	same := RecycleRoutingContextForTest(ctx, context.Background(), RouterPD, "m", "msg", "req-cache-2", "u")
+	require.Same(t, ctx, same)
+	v, ok = ctx.PDLeg().PrefillCachedTokens()
+	require.False(t, ok)
+	require.Zero(t, v)
 }

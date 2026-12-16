@@ -18,6 +18,7 @@ package types
 
 import (
 	"context"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -153,6 +154,13 @@ type PDLegState struct {
 	// start, outlive the client stream and must not read a routing context that
 	// may have been recycled.
 	pdOverrides atomic.Pointer[PDOverrides]
+
+	// prefillCachedTokensEncoded stores the prefill pod's reported cached_tokens
+	// count encoded as (count + 1), with 0 meaning unset. Disaggregated PD
+	// telemetry reads this instead of the decode pod's cached_tokens, which
+	// engines such as vLLM with Mooncake/NIXL report as a 100% cache hit after
+	// KV transfer.
+	prefillCachedTokensEncoded atomic.Int64
 
 	// abortMu guards the two fields below. The abort context is built by the
 	// goroutine that sends the abort and cancelled by the goroutine that owns
@@ -486,6 +494,29 @@ func (l *PDLegState) PDOverrides() *PDOverrides {
 		}
 	}
 	return DefaultPDOverrides()
+}
+
+// SetPrefillCachedTokens records the non-negative cached_tokens count reported
+// by the prefill pod's response. Negative values and math.MaxInt64 (which would
+// overflow the +1 sentinel encoding) are ignored; nil-safe.
+func (l *PDLegState) SetPrefillCachedTokens(tokens int64) {
+	if l == nil || tokens < 0 || tokens == math.MaxInt64 {
+		return
+	}
+	l.prefillCachedTokensEncoded.Store(tokens + 1)
+}
+
+// PrefillCachedTokens returns the cached_tokens count recorded from the prefill
+// pod's response and true, or (0, false) when unset. Nil-safe.
+func (l *PDLegState) PrefillCachedTokens() (int64, bool) {
+	if l == nil {
+		return 0, false
+	}
+	encoded := l.prefillCachedTokensEncoded.Load()
+	if encoded <= 0 {
+		return 0, false
+	}
+	return encoded - 1, true
 }
 
 // PDLeg returns the PD leg state of this incarnation of the request, or nil
