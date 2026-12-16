@@ -39,6 +39,8 @@ var engineMeanGauges = map[string]bool{
 // mergeEngineSeries folds the per-engine series of each family into one series per
 // remaining label set, so the parsers that read one series per pod or per model see the
 // whole pod instead of a single engine. Families without an engine label are left as is.
+// Merged series may share values with the parsed ones until a second engine joins, so they
+// must not be mutated in place.
 func mergeEngineSeries(families map[string]*dto.MetricFamily) {
 	for name, family := range families {
 		family.Metric = mergeFamilyEngines(name, family)
