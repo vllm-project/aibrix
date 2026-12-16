@@ -4964,9 +4964,9 @@ func TestPerfResponseCapture_StreamingAndNonStreamingFourEndpointsAndEngineMetri
 		require.Equal(t, int64(30), cap.cacheCreationTokens)
 	})
 
-	t.Run("streaming Responses API response.completed with input_tokens_details.cached_tokens", func(t *testing.T) {
+	t.Run("streaming Responses API response.completed with input_tokens_details.cached_tokens and response.metrics", func(t *testing.T) {
 		var cap perfResponseCapture
-		chunk := []byte("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":90,\"output_tokens\":15,\"input_tokens_details\":{\"cached_tokens\":45}}}}\n\n")
+		chunk := []byte("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":90,\"output_tokens\":15,\"input_tokens_details\":{\"cached_tokens\":45}},\"metrics\":{\"queue_time_ms\":3.2,\"time_to_first_token_ms\":21.5,\"generation_time_ms\":140.0,\"mean_itl_ms\":10.0}}}\n\n")
 		usage, final, errResp := processStreamingResponseWithCapture("req-sse-resp", chunk, true, &cap)
 		require.Nil(t, errResp)
 		require.True(t, final)
@@ -4974,6 +4974,15 @@ func TestPerfResponseCapture_StreamingAndNonStreamingFourEndpointsAndEngineMetri
 		require.Equal(t, int64(15), usage.CompletionTokens)
 		require.True(t, cap.hasCachedTokens)
 		require.Equal(t, int64(45), cap.cachedTokens)
+		require.NotNil(t, cap.engineNative)
+		require.True(t, cap.engineNative.HasQueueTimeMs)
+		require.InDelta(t, 3.2, cap.engineNative.QueueTimeMs, 1e-6)
+		require.True(t, cap.engineNative.HasTimeToFirstTokenMs)
+		require.InDelta(t, 21.5, cap.engineNative.TimeToFirstTokenMs, 1e-6)
+		require.True(t, cap.engineNative.HasGenerationTimeMs)
+		require.InDelta(t, 140.0, cap.engineNative.GenerationTimeMs, 1e-6)
+		require.True(t, cap.engineNative.HasMeanITLMs)
+		require.InDelta(t, 10.0, cap.engineNative.MeanITLMs, 1e-6)
 	})
 
 	t.Run("streaming standalone metrics chunk survives subsequent usage chunk and prose mentions ignored", func(t *testing.T) {
@@ -5043,8 +5052,8 @@ func TestPerfResponseCapture_StreamingAndNonStreamingFourEndpointsAndEngineMetri
 		require.Equal(t, int64(40), cap.cachedTokens)
 	})
 
-	t.Run("float and overflowing cached_tokens mark negative sentinel for invalid observation", func(t *testing.T) {
-		for _, raw := range []string{"12.5", "1e308", "99999999999999999999999"} {
+	t.Run("float, overflowing, and non-numeric non-null cached_tokens mark negative sentinel for invalid observation", func(t *testing.T) {
+		for _, raw := range []string{"12.5", "1e308", "99999999999999999999999", `"bad"`, "true"} {
 			body := []byte(`{"model":"m1","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":` + raw + `}}}`)
 			var cap perfResponseCapture
 			_, _, _, _, _ = processLanguageResponseWithPassThrough("req-bad-num-"+raw, &extProcPb.ProcessingRequest_ResponseBody{
@@ -5233,10 +5242,10 @@ func TestServerProcess_CachedTokensAndEngineNativeEndToEnd(t *testing.T) {
 	require.Equal(t, 1.0, counterVal("aibrix_perf_field_observation_total", map[string]string{"model": "m-ok", "field": "engine_metrics", "source": "engine_native", "status": "observed"}))
 	require.Equal(t, 2.0, counterVal("aibrix_perf_field_observation_total", map[string]string{"model": "m-ok", "field": "engine_metrics", "source": "engine_native", "status": "missing"}))
 
-	// Engine-native histograms from req 1: queue=5, prefill=35, ttft=40, gen=90, tpot=10.
+	// Engine-native histograms from req 1: queue=5, prefill=35, ttft=35 (time_to_first_token_ms directly), gen=90, tpot=10.
 	require.InDelta(t, 5.0, histSum("aibrix_perf_engine_queue_wait_ms"), 1e-6)
 	require.InDelta(t, 35.0, histSum("aibrix_perf_prefill_ms"), 1e-6)
-	require.InDelta(t, 40.0, histSum("aibrix_perf_ttft_ms"), 1e-6)
+	require.InDelta(t, 35.0, histSum("aibrix_perf_ttft_ms"), 1e-6)
 	require.InDelta(t, 90.0, histSum("aibrix_perf_generation_ms"), 1e-6)
 	require.InDelta(t, 10.0, histSum("aibrix_perf_tpot_ms"), 1e-6)
 }

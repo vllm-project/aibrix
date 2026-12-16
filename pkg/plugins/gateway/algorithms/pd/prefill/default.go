@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -140,10 +141,12 @@ func responsePromptTokens(prefillResponse []byte) float64 {
 }
 
 // recordPrefillCachedTokens extracts the prefill pod's reported cached_tokens
-// count (if present as a valid non-negative int64) and records it on leg so
-// disaggregated PD telemetry uses the prefill pod's real cache hit rather than
-// the decode pod's post-KV-transfer cached_tokens count. Non-integer,
-// overflowing, null, and negative values are ignored (leaving PDLegState unset).
+// count and records it on leg so disaggregated PD telemetry uses the prefill
+// pod's real cache hit rather than the decode pod's post-KV-transfer
+// cached_tokens count. Priority and error handling match extractUsageCacheDetails:
+// searching stops at the first prioritized path that exists; explicit JSON null
+// leaves PDLegState unset (missing), while a present-but-unusable value
+// (negative, non-integer, overflow, or non-numeric type) marks PDLegState invalid.
 func recordPrefillCachedTokens(leg *types.PDLegState, prefillResponse []byte) {
 	if leg == nil || len(prefillResponse) == 0 {
 		return
@@ -158,12 +161,20 @@ func recordPrefillCachedTokens(leg *types.PDLegState, prefillResponse []byte) {
 		"usage.cache_read_input_tokens",
 	} {
 		result := gjson.GetBytes(prefillResponse, path)
-		if result.Type == gjson.Number {
-			if n, err := strconv.ParseInt(strings.TrimSpace(result.Raw), 10, 64); err == nil && n >= 0 {
-				leg.SetPrefillCachedTokens(n)
-			}
+		if !result.Exists() {
+			continue
+		}
+		if result.Type == gjson.Null {
 			return
 		}
+		if result.Type == gjson.Number {
+			if n, err := strconv.ParseInt(strings.TrimSpace(result.Raw), 10, 64); err == nil && n >= 0 && n < math.MaxInt64 {
+				leg.SetPrefillCachedTokens(n)
+				return
+			}
+		}
+		leg.MarkPrefillCachedTokensInvalid()
+		return
 	}
 }
 

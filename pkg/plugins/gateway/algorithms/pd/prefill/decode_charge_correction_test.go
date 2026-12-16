@@ -120,11 +120,12 @@ func TestExecuteWithoutDecodeChargeIgnoresUsage(t *testing.T) {
 
 func TestExecuteRecordsPrefillCachedTokens(t *testing.T) {
 	cases := []struct {
-		name    string
-		engine  string
-		body    string
-		wantOK  bool
-		wantVal int64
+		name        string
+		engine      string
+		body        string
+		wantOK      bool
+		wantInvalid bool
+		wantVal     int64
 	}{
 		{
 			name:    "vllm sync prefill positive prompt_tokens_details.cached_tokens",
@@ -165,37 +166,52 @@ func TestExecuteRecordsPrefillCachedTokens(t *testing.T) {
 			name:   "null cached_tokens leaves PDLeg unset",
 			engine: "vllm",
 			body:   `{"choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":null}}}`,
-			wantOK: false,
 		},
 		{
-			name:   "negative cached_tokens is ignored",
+			name:   "null higher-priority cached_tokens stops search and does not fall back to cache_read_input_tokens",
 			engine: "vllm",
-			body:   `{"choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":-5}}}`,
-			wantOK: false,
+			body:   `{"choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":null},"cache_read_input_tokens":20}}`,
 		},
 		{
-			name:   "float cached_tokens is ignored",
-			engine: "vllm",
-			body:   `{"choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":12.5}}}`,
-			wantOK: false,
+			name:        "negative cached_tokens marks PDLeg invalid",
+			engine:      "vllm",
+			body:        `{"choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":-5}}}`,
+			wantInvalid: true,
 		},
 		{
-			name:   "overflow scientific cached_tokens is ignored",
-			engine: "vllm",
-			body:   `{"choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":1e308}}}`,
-			wantOK: false,
+			name:        "float cached_tokens marks PDLeg invalid",
+			engine:      "vllm",
+			body:        `{"choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":12.5}}}`,
+			wantInvalid: true,
 		},
 		{
-			name:   "decimal overflow cached_tokens is ignored",
-			engine: "vllm",
-			body:   `{"choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":99999999999999999999999}}}`,
-			wantOK: false,
+			name:        "overflow scientific cached_tokens marks PDLeg invalid",
+			engine:      "vllm",
+			body:        `{"choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":1e308}}}`,
+			wantInvalid: true,
+		},
+		{
+			name:        "decimal overflow cached_tokens marks PDLeg invalid",
+			engine:      "vllm",
+			body:        `{"choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":99999999999999999999999}}}`,
+			wantInvalid: true,
+		},
+		{
+			name:        "maxInt64 cached_tokens marks PDLeg invalid",
+			engine:      "vllm",
+			body:        `{"choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":9223372036854775807}}}`,
+			wantInvalid: true,
+		},
+		{
+			name:        "string cached_tokens marks PDLeg invalid without falling back",
+			engine:      "vllm",
+			body:        `{"choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":"bad"},"cache_read_input_tokens":20}}`,
+			wantInvalid: true,
 		},
 		{
 			name:   "omitted cached_tokens leaves PDLeg unset",
 			engine: "vllm",
 			body:   `{"choices":[],"usage":{"prompt_tokens":100}}`,
-			wantOK: false,
 		},
 	}
 
@@ -228,6 +244,7 @@ func TestExecuteRecordsPrefillCachedTokens(t *testing.T) {
 
 			got, ok := ctx.PDLeg().PrefillCachedTokens()
 			require.Equal(t, tc.wantOK, ok)
+			require.Equal(t, tc.wantInvalid, ctx.PDLeg().PrefillCachedTokensInvalid())
 			if tc.wantOK {
 				require.Equal(t, tc.wantVal, got)
 			}

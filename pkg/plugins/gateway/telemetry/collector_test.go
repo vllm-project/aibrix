@@ -659,6 +659,25 @@ func TestPerformanceCollector_CachedTokensNormalizationAndPDAuthoritative(t *tes
 		HasCachedTokens: true,
 	})
 
+	// 7. Disaggregated PD (#3873): prefill pod reported malformed cached_tokens => must record invalid (not missing, not decode's 60).
+	rctxPDInvalid := types.NewRoutingContext(context.Background(), types.RouterPD, "m-pd", "hi", "req-pd-invalid", "")
+	defer rctxPDInvalid.Delete()
+	rctxPDInvalid.ReqPath = "/v1/chat/completions"
+	rctxPDInvalid.PrefillStartTime = time.Now().Add(-50 * time.Millisecond)
+	rctxPDInvalid.PDLeg().MarkPrefillCachedTokensInvalid()
+	rctxPDInvalid.SetTargetPod(decodePod)
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx:       rctxPDInvalid,
+		Model:           "m-pd",
+		Status:          CompletionSuccess,
+		InputTokens:     60,
+		OutputTokens:    10,
+		HasInputTokens:  true,
+		HasOutputTokens: true,
+		CachedTokens:    60, // decode-side count must be ignored
+		HasCachedTokens: true,
+	})
+
 	// Verify m1 (chat + resp + invalid): total input = 100+50+30 = 180, cached=40, computed=60, paired=100.
 	require.Equal(t, 180.0, counterValue(t, reg, "aibrix_perf_tokens_total", map[string]string{"model": "m1", "token_type": "input"}))
 	require.Equal(t, 40.0, counterValue(t, reg, "aibrix_perf_tokens_total", map[string]string{"model": "m1", "token_type": "cached_input"}))
@@ -674,13 +693,14 @@ func TestPerformanceCollector_CachedTokensNormalizationAndPDAuthoritative(t *tes
 	require.Equal(t, 30.0, counterValue(t, reg, "aibrix_perf_tokens_total", map[string]string{"model": "m-anth", "token_type": "computed_input"}))
 	require.Equal(t, 100.0, counterValue(t, reg, "aibrix_perf_tokens_total", map[string]string{"model": "m-anth", "token_type": "input_with_cache_metrics"}))
 
-	// Verify PD disaggregated (#3873): 0 cached (not 180!), 100 computed, 100 paired denominator, 1 observed + 1 missing.
-	require.Equal(t, 180.0, counterValue(t, reg, "aibrix_perf_tokens_total", map[string]string{"model": "m-pd", "deployment_mode": "disaggregated", "token_type": "input"}))
+	// Verify PD disaggregated (#3873): 0 cached (not 240!), 100 computed, 100 paired denominator, 1 observed + 1 missing + 1 invalid.
+	require.Equal(t, 240.0, counterValue(t, reg, "aibrix_perf_tokens_total", map[string]string{"model": "m-pd", "deployment_mode": "disaggregated", "token_type": "input"}))
 	require.Equal(t, 0.0, counterValue(t, reg, "aibrix_perf_tokens_total", map[string]string{"model": "m-pd", "deployment_mode": "disaggregated", "token_type": "cached_input"}))
 	require.Equal(t, 100.0, counterValue(t, reg, "aibrix_perf_tokens_total", map[string]string{"model": "m-pd", "deployment_mode": "disaggregated", "token_type": "computed_input"}))
 	require.Equal(t, 100.0, counterValue(t, reg, "aibrix_perf_tokens_total", map[string]string{"model": "m-pd", "deployment_mode": "disaggregated", "token_type": "input_with_cache_metrics"}))
 	require.Equal(t, 1.0, counterValue(t, reg, "aibrix_perf_field_observation_total", map[string]string{"model": "m-pd", "field": "cached_tokens", "source": "engine_usage", "status": "observed"}))
 	require.Equal(t, 1.0, counterValue(t, reg, "aibrix_perf_field_observation_total", map[string]string{"model": "m-pd", "field": "cached_tokens", "source": "engine_usage", "status": "missing"}))
+	require.Equal(t, 1.0, counterValue(t, reg, "aibrix_perf_field_observation_total", map[string]string{"model": "m-pd", "field": "cached_tokens", "source": "engine_usage", "status": "invalid"}))
 }
 
 func TestPerformanceCollector_EngineNativeMetrics(t *testing.T) {
@@ -850,9 +870,9 @@ func TestPerformanceCollector_EngineNativeMetrics(t *testing.T) {
 	}
 
 	// Verify exact sums/counts on m1 (req1 + req2):
-	// queue=10+5=15, prefill=40+25=65, ttft=(10+40)+(5+25)=80, gen=200+150=350, tpot=18.5+30=48.5.
+	// queue=10+5=15, prefill=40+25=65, ttft=40+25=65 (time_to_first_token_ms directly, excluding queue_time_ms), gen=200+150=350, tpot=18.5+30=48.5.
 	require.Equal(t, uint64(2), histogramCountForLabels(t, reg, "aibrix_perf_ttft_ms", map[string]string{"model": "m1", "source": "engine_native"}))
-	require.InDelta(t, 80.0, histogramSumForLabels(t, reg, "aibrix_perf_ttft_ms", map[string]string{"model": "m1", "source": "engine_native"}), 1e-6)
+	require.InDelta(t, 65.0, histogramSumForLabels(t, reg, "aibrix_perf_ttft_ms", map[string]string{"model": "m1", "source": "engine_native"}), 1e-6)
 	require.Equal(t, uint64(2), histogramCountForLabels(t, reg, "aibrix_perf_tpot_ms", map[string]string{"model": "m1", "source": "engine_native"}))
 	require.InDelta(t, 48.5, histogramSumForLabels(t, reg, "aibrix_perf_tpot_ms", map[string]string{"model": "m1", "source": "engine_native"}), 1e-6)
 	require.InDelta(t, 15.0, histogramSumForLabels(t, reg, "aibrix_perf_engine_queue_wait_ms", map[string]string{"model": "m1"}), 1e-6)
@@ -904,8 +924,30 @@ func TestPerformanceCollector_EngineNativeMetrics(t *testing.T) {
 		},
 	})
 	require.Equal(t, 30.0, counterValue(t, reg, "aibrix_perf_tokens_total", map[string]string{"model": "m-comb", "token_type": "cached_input"}))
-	require.InDelta(t, 20.0, histogramSumForLabels(t, reg, "aibrix_perf_ttft_ms", map[string]string{"model": "m-comb", "source": "engine_native"}), 1e-6)
+	require.InDelta(t, 16.0, histogramSumForLabels(t, reg, "aibrix_perf_ttft_ms", map[string]string{"model": "m-comb", "source": "engine_native"}), 1e-6)
+	require.InDelta(t, 4.0, histogramSumForLabels(t, reg, "aibrix_perf_engine_queue_wait_ms", map[string]string{"model": "m-comb"}), 1e-6)
 	require.InDelta(t, 10.0, histogramSumForLabels(t, reg, "aibrix_perf_tpot_ms", map[string]string{"model": "m-comb", "source": "engine_native"}), 1e-6)
+
+	// 6b. time_to_first_token_ms without queue_time_ms still publishes aibrix_perf_ttft_ms{source="engine_native"}.
+	rctxNoQueue := types.NewRoutingContext(context.Background(), "random", "m-noq", "hi", "req-en-noq", "")
+	defer rctxNoQueue.Delete()
+	rctxNoQueue.ReqPath = "/v1/chat/completions"
+	rctxNoQueue.SetTargetPod(aggPod)
+	pc.RecordCompletion(CompletionInput{
+		RouterCtx:       rctxNoQueue,
+		Model:           "m-noq",
+		Status:          CompletionSuccess,
+		InputTokens:     30,
+		OutputTokens:    5,
+		HasInputTokens:  true,
+		HasOutputTokens: true,
+		EngineNative: &EngineNativeMetrics{
+			TimeToFirstTokenMs:    22,
+			HasTimeToFirstTokenMs: true,
+		},
+	})
+	require.InDelta(t, 22.0, histogramSumForLabels(t, reg, "aibrix_perf_ttft_ms", map[string]string{"model": "m-noq", "source": "engine_native"}), 1e-6)
+	require.Equal(t, uint64(0), histogramCountForLabels(t, reg, "aibrix_perf_engine_queue_wait_ms", map[string]string{"model": "m-noq"}))
 
 	// 7. Disaggregated PD where decode "metrics" contains only queue/prefill (no generation/mean_itl) => engine_metrics status="missing".
 	rctxPDOnlyPrefillFields := types.NewRoutingContext(context.Background(), types.RouterPD, "m-pd-empty", "hi", "req-en-pd-empty", "")

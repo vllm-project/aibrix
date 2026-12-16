@@ -186,12 +186,12 @@ func parseJSONInt64(r gjson.Result) (int64, bool) {
 	return v, true
 }
 
-// assignOptionalCacheInt updates target/present from r. A non-numeric value
-// (such as explicit JSON null) clears presence; an unparseable or overflowing
-// JSON number (such as 12.5 or 1e308) records -1 with present=true so the
-// collector marks the observation invalid instead of silently truncating.
+// assignOptionalCacheInt updates target/present from r. Explicit JSON null
+// clears presence (missing); an unparseable, overflowing, or wrong-type value
+// (such as 12.5, 1e308, or "bad") records -1 with present=true so the collector
+// marks the observation invalid instead of silently dropping or truncating it.
 func assignOptionalCacheInt(r gjson.Result, target *int64, present *bool) bool {
-	if r.Type != gjson.Number {
+	if r.Type == gjson.Null {
 		*target = 0
 		*present = false
 		return false
@@ -235,16 +235,22 @@ func extractUsageCacheDetails(usageResult gjson.Result, capture *perfResponseCap
 	}
 }
 
-// extractEngineNativeMetrics parses optional top-level vLLM per-request
-// "metrics" timing fields from jsonBytes into capture. Nil-safe and guarded by
-// a literal `"metrics":` byte check so normal chunks pay zero gjson overhead.
+// extractEngineNativeMetrics parses optional vLLM per-request "metrics" timing
+// fields (top-level on /v1/chat/completions, /v1/completions, and non-streaming
+// /v1/responses, or nested under response.metrics on streaming /v1/responses
+// response.completed / response.incomplete events) from jsonBytes into capture.
+// Nil-safe and guarded by a literal `"metrics":` byte check so normal chunks
+// pay zero gjson overhead.
 func extractEngineNativeMetrics(jsonBytes []byte, capture *perfResponseCapture) {
 	if capture == nil || !bytes.Contains(jsonBytes, []byte(`"metrics":`)) {
 		return
 	}
 	m := gjson.GetBytes(jsonBytes, "metrics")
 	if !m.Exists() || !m.IsObject() {
-		return
+		m = gjson.GetBytes(jsonBytes, "response.metrics")
+		if !m.Exists() || !m.IsObject() {
+			return
+		}
 	}
 	var eng telemetry.EngineNativeMetrics
 	var anyValid bool

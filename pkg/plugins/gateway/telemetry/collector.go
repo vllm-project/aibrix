@@ -162,6 +162,10 @@ func populateTokenFields(obs *perfObservation, in CompletionInput, ctx *types.Ro
 	var cached int64
 	var hasCached bool
 	if isDisaggregatedPrefill {
+		if ctx.PDLeg().PrefillCachedTokensInvalid() {
+			obs.CachedTokensInvalid = true
+			return
+		}
 		cached, hasCached = ctx.PDLeg().PrefillCachedTokens()
 	} else {
 		cached, hasCached = in.CachedTokens, in.HasCachedTokens
@@ -222,12 +226,15 @@ func populateDisjointTokenFields(obs *perfObservation, in CompletionInput) {
 // populateEngineNativeFields maps optional engine-native per-request timing
 // fields (e.g., vLLM --enable-per-request-metrics) onto obs.
 //
-// In vLLM, time_to_first_token_ms excludes queue_time_ms, so TTFT is their sum
-// when both are present. On disaggregated PD requests (PrefillStartTime set),
-// the client-facing response comes from the decode pod whose queue_time_ms and
-// time_to_first_token_ms exclude prefill-pod work and would misattribute
-// prefill latency onto the decode pod's L5 labels; only decode-side
-// generation_ms and tpot_ms are recorded there.
+// In vLLM, time_to_first_token_ms is measured from scheduling to the first
+// output token (excluding queue_time_ms), and queue_time_ms is the wait before
+// scheduling. aibrix_perf_ttft_ms{source="engine_native"} publishes
+// time_to_first_token_ms directly while queue_time_ms stays on
+// aibrix_perf_engine_queue_wait_ms. On disaggregated PD requests
+// (PrefillStartTime set), the client-facing response comes from the decode pod
+// whose queue_time_ms and time_to_first_token_ms exclude prefill-pod work and
+// would misattribute prefill latency onto the decode pod's L5 labels; only
+// decode-side generation_ms and tpot_ms are recorded there.
 func populateEngineNativeFields(obs *perfObservation, eng *EngineNativeMetrics, ctx *types.RoutingContext) {
 	if eng == nil {
 		return
@@ -239,9 +246,7 @@ func populateEngineNativeFields(obs *perfObservation, eng *EngineNativeMetrics, 
 		}
 		if eng.HasTimeToFirstTokenMs && eng.TimeToFirstTokenMs >= 0 {
 			obs.PrefillTimeMs = newOptionalFloat64(eng.TimeToFirstTokenMs)
-		}
-		if obs.EngineQueueWaitMs.Valid && obs.PrefillTimeMs.Valid {
-			obs.TTFTMs = newOptionalFloat64(obs.EngineQueueWaitMs.Value + obs.PrefillTimeMs.Value)
+			obs.TTFTMs = newOptionalFloat64(eng.TimeToFirstTokenMs)
 		}
 	}
 	if eng.HasGenerationTimeMs && eng.GenerationTimeMs >= 0 {
