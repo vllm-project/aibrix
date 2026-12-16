@@ -94,11 +94,11 @@ msgid ""
 "**vLLM-Omni** serves multimodal models through the AIBrix gateway. See "
 "the :doc:`multimodal serving guide </features/gateway-routing/omni>` and"
 " the `Qwen2.5-Omni StormService sample <https://github.com/vllm-"
-"project/aibrix/tree/main/samples/vllm_omni/stormservice>`__."
+"project/aibrix/tree/main/samples/vllm-omni/stormservice>`__."
 msgstr ""
 "**vLLM-Omni** 通过 AIBrix 网关提供多模态推理服务。参见 :doc:`多模态服务指南 </features/gateway-"
 "routing/omni>` 和 `Qwen2.5-Omni StormService 示例 <https://github.com/vllm-"
-"project/aibrix/tree/main/samples/vllm_omni/stormservice>`__ 。"
+"project/aibrix/tree/main/samples/vllm-omni/stormservice>`__ 。"
 
 #: ../../source/integrations/index.rst:28
 msgid ""
