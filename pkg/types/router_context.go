@@ -135,10 +135,78 @@ type PostRouteUpdater interface {
 	PostRouteUpdate(ctx *RoutingContext, readyPodList PodList, targetPod *v1.Pod) error
 }
 
+// promptState caches what is derived from the request's prompt text. It is plain
+// data used only by the goroutine that owns the request, so reset and Delete
+// clear it by assigning the zero value: a field added here is cleared on reuse
+// without a matching line in either.
+type promptState struct {
+	// text is the deferred prompt extractor registered by DeferPromptText.
+	text func() (string, string)
+	// tokens caches the tokenized prompt, see PromptTokens.
+	tokens []int
+	// prefixTokens caches the prefix-cache router's tokens, see PrefixTokens.
+	prefixTokens []byte
+}
+
+// routeDecision is the hand-off of a routing outcome from the goroutine that
+// routes the request (a router, possibly an asynchronous one) to the goroutines
+// that wait for it (TargetPod). It is the one part of a RoutingContext written
+// and read concurrently by design, so every field is safe for concurrent use and
+// the fields are always reinitialized together, by reset below.
+type routeDecision struct {
+	// targetPodSet is closed once, by the SetTargetPod call that wins the
+	// compare-and-swap on targetPod, to wake every waiting TargetPod.
+	targetPodSet chan struct{}
+	// targetPod is nilPod until the request is routed; nil means routing failed.
+	targetPod  atomic.Pointer[v1.Pod]
+	targetPort atomic.Int32
+	lastError  atomic.Pointer[error]
+	// routedDelayNanos is the encoded routing delay: 0 = unset, v > 0 =
+	// time.Duration(v - 1). See GetRoutingDelay.
+	routedDelayNanos atomic.Int64
+}
+
+// reset readies the decision for a new request: not routed, no error, and a
+// fresh wake-up channel.
+func (d *routeDecision) reset() {
+	d.routedDelayNanos.Store(0)
+	d.targetPodSet = make(chan struct{})
+	d.targetPod.Store(nilPod)
+	d.targetPort.Store(0)
+	d.lastError.Store(nil)
+}
+
+// lifecycleGates are the once-per-request gates that stop the several
+// completion paths of a request from counting it twice.
+type lifecycleGates struct {
+	statsUpdated atomic.Int32 // Use to flag if in-memory realtime statistics has been updated for the request.
+	statsMu      sync.Mutex   // Held by WithStatsUpdate; reused across pool tenants, not reset.
+	traceAdded   atomic.Int32 // Use to flag if trace has been added to cache
+}
+
+// reset reopens both gates for a new request. statsMu is deliberately left alone.
+func (g *lifecycleGates) reset() {
+	g.statsUpdated.Store(statusInitial)
+	g.traceAdded.Store(statusInitial)
+}
+
 // RoutingContext encapsulates the context information required for routing.
 // It can be extended with more fields as needed in the future.
+//
+// Fields are grouped by concern. The exported groups stay flat rather than
+// nested so that call sites and literals such as &RoutingContext{Model: m} keep
+// working; the unexported state lives in small sub-structs beside the logic that
+// reinitializes it.
+//
+// A RoutingContext is pooled (requestPool), so every field must be reinitialized
+// by reset. Adding a field: put it in the group it belongs to and clear it in
+// reset (or, for promptState, nothing more is needed). If a field must survive
+// reuse on purpose, say why in TestRoutingContextResetClearsEveryField.
 type RoutingContext struct {
 	context.Context
+
+	// Identity: which request this is and what it asks for. Set when the context
+	// is created or while the request is parsed.
 	Algorithm RoutingAlgorithm
 	// ResolvedStrategy is the actual multi-strategy composite RouterManager.Select
 	// constructed for this request, including the silent load-balance/least-request-top-k
@@ -154,32 +222,48 @@ type RoutingContext struct {
 	// Empty for base-model requests.
 	BaseModel string
 	Engine    string
-	// Canary records that the request asked for canary routing
-	// (x-aibrix-canary: true) while canary routing is enabled on this gateway.
-	// The gateway then routes it against canary pods only, and never falls back
-	// to production pods.
-	Canary    bool
-	Stream    bool
-	Message   string
 	RequestID string
 	// trackerKey is a process-unique key for this request's gateway-internal PD load trackers.
 	// Unlike RequestID (which equals the client traceparent trace id when one is sent), it is
 	// always unique, so a shared trace id cannot collide one request's load accounting with
 	// another's. Set once in reset; read via TrackerKey.
-	trackerKey  string
-	User        *string
-	Span        trace.Span // record attrs for main span
-	RequestTime time.Time  // Time when the routing context is created.
-	TraceTerm   int64      // Trace term identifier, available after AddRequestCount call.
+	trackerKey string
+	User       *string
 
-	routedDelayNanos atomic.Int64 // Encoded routing delay: 0 = unset, v > 0 = time.Duration(v - 1). See GetRoutingDelay.
+	// Request: what the client sent.
+	Message string
+	// PrefixMatchText holds the canonical prefix key when materialized eagerly.
+	// Use PrefixText and PromptText for requests with deferred extraction.
+	PrefixMatchText string
+	ReqPath         string
+	ReqHeaders      map[string]string
+	// ReqBody holds the request body bytes received from Envoy (initialized via
+	// InitReqBody in HandleRequestBody). Any gateway stage that modifies the
+	// forwarded request body must update it via SetReqBody so HandleRequestBody
+	// emits a BodyMutation; leaving it unmodified lets Envoy forward its
+	// buffered body without an extra gRPC echo.
+	ReqBody          []byte
+	reqBodyMutated   bool
+	ReqConfigProfile string
+	// AsyncJobBackendID is the backend-private identifier used for a pinned
+	// asynchronous job request. It is retained only for the lifetime of this
+	// routing context so gateway error processing can replace it with the public
+	// ID in an upstream error body.
+	AsyncJobBackendID string
 
+	// Flags: facts about the request recorded as it is handled.
+	//
+	// Canary records that the request asked for canary routing
+	// (x-aibrix-canary: true) while canary routing is enabled on this gateway.
+	// The gateway then routes it against canary pods only, and never falls back
+	// to production pods.
+	Canary bool
+	Stream bool
 	// MultiCandidate records that the request asks for more than one completion
 	// (`n` or `best_of` above 1) on a text-generation endpoint. Its usage sums
 	// output tokens across the candidates, so it is not a sample of one
 	// completion's length.
 	MultiCandidate bool
-
 	// RespError is true when upstream response headers or response-body processing
 	// failed. Kept on RoutingContext (in addition to gateway-private
 	// processState.isRespError) because cache/RequestTracker callbacks such as
@@ -188,46 +272,33 @@ type RoutingContext struct {
 	// flipping processState.isRespError.
 	RespError bool
 
-	// gatewayQueueWaitEncoded stores requester-side time spent waiting in
-	// queueRouter.Route when a queue router is active for the model, using the
-	// same 0-is-unset encoding as routedDelayNanos: 0 = unset,
-	// v > 0 = time.Duration(v - 1).
-	gatewayQueueWaitEncoded int64
-
-	// PrefixMatchText holds the canonical prefix key when materialized eagerly.
-	// Use PrefixText and PromptText for requests with deferred extraction.
-	PrefixMatchText string
-	promptText      func() (string, string)
-
-	ReqHeaders map[string]string
-	// ReqBody holds the request body bytes received from Envoy (initialized via
-	// InitReqBody in HandleRequestBody). Any gateway stage that modifies the
-	// forwarded request body must update it via SetReqBody so HandleRequestBody
-	// emits a BodyMutation; leaving it unmodified lets Envoy forward its
-	// buffered body without an extra gRPC echo.
-	ReqBody          []byte
-	reqBodyMutated   bool
-	ReqPath          string
-	ReqConfigProfile string
+	// Config and policy: how this request is to be routed and admitted.
+	//
 	// ModelConfig is the model config JSON that discovery supplied for Model as
 	// a whole (the config field of a local-mode endpoints file), or empty. The
 	// gateway sets it from the cache before it resolves ConfigProfile, and
 	// profile resolution reads it ahead of pod annotations.
 	ModelConfig string
-	// AsyncJobBackendID is the backend-private identifier used for a pinned
-	// asynchronous job request. It is retained only for the lifetime of this
-	// routing context so gateway error processing can replace it with the public
-	// ID in an upstream error body.
-	AsyncJobBackendID string
+	// ConfigProfile holds the resolved model config profile for this request.
+	// Set in HandleRequestBody from ModelConfig, or else the
+	// model.aibrix.ai/config pod annotation, based on the config-profile
+	// header. Nil when no config is present.
+	ConfigProfile *ResolvedConfigProfile
+	// routingOverrides holds the resolved routing overrides of this request's
+	// model config profile. The gateway's routing entry resolves them once per
+	// request so every strategy on the routing path reads the same validated
+	// values. Nil when the profile sets none, and reads then fall back to the
+	// process defaults. Written on the request goroutine before routing starts
+	// and read by that same goroutine, so no atomic is needed here (the PD leg
+	// keeps one for the async prefill and abort paths).
+	routingOverrides *RoutingOverrides
+	// trustedPolicyAttributes contains request policy inputs populated by trusted
+	// in-process producers. External routers must still apply their operator
+	// allowlist before serializing any entry.
+	trustedPolicyAttributes map[string]string
 
-	PrefillStartTime time.Time // Time when prefill request is started.
-	PrefillEndTime   time.Time // Time consumed during prefill.
-
-	// FirstTokenTime records the arrival time of the first response body chunk.
-	// Used to compute TTFT/KV-transfer time for streaming responses, where
-	// request_end metrics are only emitted on the final chunk.
-	FirstTokenTime time.Time
-
+	// Response: what the router intends to send back to the client.
+	//
 	// RespHeaders holds response headers that the router intends to set.
 	// These are typically used to propagate control information back to the client,
 	// such as session affinity id.
@@ -235,12 +306,24 @@ type RoutingContext struct {
 	// during the Route() call.
 	RespHeaders map[string]string
 
-	// ConfigProfile holds the resolved model config profile for this request.
-	// Set in HandleRequestBody from ModelConfig, or else the
-	// model.aibrix.ai/config pod annotation, based on the config-profile
-	// header. Nil when no config is present.
-	ConfigProfile *ResolvedConfigProfile
+	// Timing and tracing.
+	RequestTime      time.Time // Time when the routing context is created.
+	PrefillStartTime time.Time // Time when prefill request is started.
+	PrefillEndTime   time.Time // Time consumed during prefill.
+	// FirstTokenTime records the arrival time of the first response body chunk.
+	// Used to compute TTFT/KV-transfer time for streaming responses, where
+	// request_end metrics are only emitted on the final chunk.
+	FirstTokenTime time.Time
+	TraceTerm      int64      // Trace term identifier, available after AddRequestCount call.
+	Span           trace.Span // record attrs for main span
+	// gatewayQueueWaitEncoded stores requester-side time spent waiting in
+	// queueRouter.Route when a queue router is active for the model, using the
+	// same 0-is-unset encoding as routedDelayNanos: 0 = unset,
+	// v > 0 = time.Duration(v - 1).
+	gatewayQueueWaitEncoded int64
 
+	// Replica-inflight admission.
+	//
 	// ReplicaInflightAdmitted tells request tracking to skip its Redis increment and keep the
 	// completion decrement. The gateway's replica-inflight admission check (enforceReplicaInflight,
 	// backed by cache.Store.AdmitPodRunningRequest) sets it once it has admitted this request
@@ -253,37 +336,19 @@ type RoutingContext struct {
 	// request, through AdmitTarget, before the router returned its target. The gateway's
 	// post-routing check (enforceReplicaInflight) must then not admit the request a second time.
 	ReplicaInflightChecked bool
-
 	// targetAdmitter is the gateway's replica-inflight admission, installed for routers that
 	// start work on a request's behalf before returning its target. See AdmitTarget.
 	targetAdmitter func(pod *v1.Pod) error
 
-	targetPodSet chan struct{}
-	targetPod    atomic.Pointer[v1.Pod]
-	targetPort   atomic.Int32
-	lastError    atomic.Pointer[error]
+	// Unexported state, grouped by how it is shared and reinitialized.
+	prompt    promptState    // plain data, cleared by assignment
+	decision  routeDecision  // the concurrent routing hand-off
+	lifecycle lifecycleGates // once-per-request completion gates
 
-	// routingOverrides holds the resolved routing overrides of this request's
-	// model config profile. The gateway's routing entry resolves them once per
-	// request so every strategy on the routing path reads the same validated
-	// values. Nil when the profile sets none, and reads then fall back to the
-	// process defaults. Written on the request goroutine before routing starts
-	// and read by that same goroutine, so no atomic is needed here (the PD leg
-	// keeps one for the async prefill and abort paths).
-	routingOverrides *RoutingOverrides
 	// runningRequests holds the running-request counts read during the current routing
 	// decision, shared by every reader in it. Nil outside a decision. See RunningRequests.
 	runningRequests   atomic.Pointer[runningRequestsSnapshot]
 	seededPrefixMatch atomic.Pointer[SeededPrefixMatch]
-	// trustedPolicyAttributes contains request policy inputs populated by trusted
-	// in-process producers. External routers must still apply their operator
-	// allowlist before serializing any entry.
-	trustedPolicyAttributes map[string]string
-	tokens                  []int        // Cache of tokenized prompts
-	prefixTokens            []byte       // Cache of the prefix-cache router's tokens, see PrefixTokens
-	statsUpdated            atomic.Int32 // Use to flag if in-memory realtime statistics has been updated for the request.
-	statsMu                 sync.Mutex   // Held by WithStatsUpdate; reused across pool tenants, not reset.
-	traceAdded              atomic.Int32 // Use to flag if trace has been added to cache
 
 	// prediction is the OutputPredictor gained from cache and the output length sampled
 	// from it. Nil until SetOutputPredictor attaches one: only requests that reach the
@@ -331,18 +396,16 @@ func (r *RoutingContext) SetOutputPredictor(predictor OutputPredictor) (old Outp
 // Delete resolves all waiting TargetPod() calls and releases the RoutingContext to the pool.
 func (r *RoutingContext) Delete() {
 	r.SetTargetPod(nil) // Unblock waiting TargetPod() call
-	if r.targetPodSet != nil {
+	if r.decision.targetPodSet != nil {
 		// Wait for any concurrent SetTargetPod that won the CAS to finish
 		// publishing routedDelayNanos before recycling to the pool.
-		<-r.targetPodSet
+		<-r.decision.targetPodSet
 	}
 	// Drop payload-sized references before the pool can retain an idle context.
 	r.ReqBody = nil
 	r.Message = ""
 	r.PrefixMatchText = ""
-	r.promptText = nil
-	r.tokens = nil
-	r.prefixTokens = nil
+	r.prompt = promptState{}
 	// reset reinitializes these for the next request.
 	r.ReqHeaders = nil
 	r.RespHeaders = nil
@@ -359,7 +422,7 @@ func (r *RoutingContext) Elapsed(currentTime time.Time) time.Duration {
 // DeferPromptText registers a builder before routing begins. Concurrent readers
 // share one extraction of the original prompt, even if ReqBody is later rewritten.
 func (r *RoutingContext) DeferPromptText(build func() (plain, key string)) {
-	r.promptText = sync.OnceValues(func() (string, string) {
+	r.prompt.text = sync.OnceValues(func() (string, string) {
 		plain, key := build()
 		if key == "" {
 			key = plain
@@ -370,8 +433,8 @@ func (r *RoutingContext) DeferPromptText(build func() (plain, key string)) {
 
 // PromptText returns the plain prompt used for token estimation.
 func (r *RoutingContext) PromptText() string {
-	if r.promptText != nil {
-		plain, _ := r.promptText()
+	if r.prompt.text != nil {
+		plain, _ := r.prompt.text()
 		return plain
 	}
 	return r.Message
@@ -380,8 +443,8 @@ func (r *RoutingContext) PromptText() string {
 // PrefixText returns the text prefix-matching policies should hash: PrefixMatchText
 // when set, Message otherwise.
 func (r *RoutingContext) PrefixText() string {
-	if r.promptText != nil {
-		_, key := r.promptText()
+	if r.prompt.text != nil {
+		_, key := r.prompt.text()
 		return key
 	}
 	if r.PrefixMatchText != "" {
@@ -414,27 +477,27 @@ func (r *RoutingContext) TrustedPolicyAttributes(allowlist []string) map[string]
 
 // PromptTokens returns the tokenized prompt of the request.
 func (r *RoutingContext) PromptTokens() ([]int, error) {
-	if r.tokens == nil {
+	if r.prompt.tokens == nil {
 		var err error
-		r.tokens, err = utils.TokenizeInputText(r.PromptText())
+		r.prompt.tokens, err = utils.TokenizeInputText(r.PromptText())
 		if err != nil {
 			return nil, err
 		}
 	}
-	return r.tokens, nil
+	return r.prompt.tokens, nil
 }
 
 // PrefixTokens returns the tokens stored by SetPrefixTokens. A blended route
 // scores, routes and indexes one request through the prefix-cache router, and
 // every step needs the same tokens.
 func (r *RoutingContext) PrefixTokens() []byte {
-	return r.prefixTokens
+	return r.prompt.prefixTokens
 }
 
 func (r *RoutingContext) SetPrefixTokens(tokens []byte) {
 	// A new tokenization invalidates any match computed from the previous tokens.
 	r.SetSeededPrefixMatch(nil)
-	r.prefixTokens = tokens
+	r.prompt.prefixTokens = tokens
 }
 
 // PromptLength returns the length of the prompt of the request.
@@ -503,7 +566,7 @@ func (r *RoutingContext) AdmitTarget(pod *v1.Pod) error {
 
 // SetTargetPod sets the target pod of the routing context. All routers call this to set the target pod.
 func (r *RoutingContext) SetTargetPod(pod *v1.Pod) {
-	if r.targetPod.CompareAndSwap(nilPod, pod) { // Use CompareAndSwap to ensure close channel only once
+	if r.decision.targetPod.CompareAndSwap(nilPod, pod) { // Use CompareAndSwap to ensure close channel only once
 		now := time.Now()
 		var delay time.Duration
 		if !r.RequestTime.IsZero() {
@@ -514,8 +577,8 @@ func (r *RoutingContext) SetTargetPod(pod *v1.Pod) {
 				delay = math.MaxInt64 - 1
 			}
 		}
-		r.routedDelayNanos.Store(int64(delay) + 1)
-		close(r.targetPodSet)
+		r.decision.routedDelayNanos.Store(int64(delay) + 1)
+		close(r.decision.targetPodSet)
 	}
 }
 
@@ -523,9 +586,9 @@ func (r *RoutingContext) SetTargetPod(pod *v1.Pod) {
 // Do not call this function from synchronize routers. Asynchronize routers call this to set an error.
 func (r *RoutingContext) SetError(err error) {
 	if err == nil {
-		r.lastError.Store(&ErrUnknown)
+		r.decision.lastError.Store(&ErrUnknown)
 	} else {
-		r.lastError.Store(&err)
+		r.decision.lastError.Store(&err)
 	}
 	r.SetTargetPod(nil)
 }
@@ -533,28 +596,28 @@ func (r *RoutingContext) SetError(err error) {
 // TargetPod returns the routing target pod of the request.
 // TargetPod blocks until the target pod is set or an error is set.
 func (r *RoutingContext) TargetPod() *v1.Pod {
-	targetPod := r.targetPod.Load()
+	targetPod := r.decision.targetPod.Load()
 	if targetPod == nilPod {
 		select {
 		case <-r.Done():
 			r.SetError(r.Err())
-		case <-r.targetPodSet: // No blocking if targetPod is set after last "targetPod == nil"
+		case <-r.decision.targetPodSet: // No blocking if targetPod is set after last "targetPod == nil"
 		}
 	}
-	if r.targetPodSet != nil {
+	if r.decision.targetPodSet != nil {
 		// Synchronize with SetTargetPod so routedDelayNanos is visible once
 		// TargetPod returns even on the fast path or CAS-loss path.
-		<-r.targetPodSet
+		<-r.decision.targetPodSet
 	}
-	return r.targetPod.Load()
+	return r.decision.targetPod.Load()
 }
 
 func (r *RoutingContext) TargetPort() int {
-	return int(r.targetPort.Load())
+	return int(r.decision.targetPort.Load())
 }
 
 func (r *RoutingContext) SetTargetPort(port int) {
-	r.targetPort.Store(int32(port))
+	r.decision.targetPort.Store(int32(port))
 }
 
 // GetError returns the error of the routing context.
@@ -581,7 +644,7 @@ func (r *RoutingContext) TargetAddress() string {
 
 // HasRouted returns true if the request has been routed or an error has been set.
 func (r *RoutingContext) HasRouted() bool {
-	pod := r.targetPod.Load()
+	pod := r.decision.targetPod.Load()
 	return pod != nilPod && pod != nil
 }
 
@@ -589,30 +652,30 @@ func (r *RoutingContext) HasRouted() bool {
 // waits for the routing decision. The gateway does not call it; the queue router
 // tests do.
 func (r *RoutingContext) HasError() bool {
-	pod := r.targetPod.Load()
+	pod := r.decision.targetPod.Load()
 	return pod == nil && r.getError() != nil
 }
 
 // CanAddStats returns true if the first time trying update in-memory realtime statistics.
 func (r *RoutingContext) CanAddStats() bool {
-	return r.statsUpdated.CompareAndSwap(statusInitial, statusAdded)
+	return r.lifecycle.statsUpdated.CompareAndSwap(statusInitial, statusAdded)
 }
 
 // WithStatsUpdate runs fn while holding the request's statistics lock, so a caller that
 // loses CanAddStats inside fn returns only after the winner's update has finished.
 func (r *RoutingContext) WithStatsUpdate(fn func()) {
-	r.statsMu.Lock()
-	defer r.statsMu.Unlock()
+	r.lifecycle.statsMu.Lock()
+	defer r.lifecycle.statsMu.Unlock()
 	fn()
 }
 
 func (r *RoutingContext) CanDoneStats() bool {
-	return r.statsUpdated.CompareAndSwap(statusAdded, statusDone)
+	return r.lifecycle.statsUpdated.CompareAndSwap(statusAdded, statusDone)
 }
 
 // CanAddTrace returns true if the first time trying add trace to cache.
 func (r *RoutingContext) CanAddTrace() bool {
-	return r.traceAdded.CompareAndSwap(statusInitial, statusAdded)
+	return r.lifecycle.traceAdded.CompareAndSwap(statusInitial, statusAdded)
 }
 
 // CanDoneTrace returns true only the first time a request finishes its trace
@@ -621,7 +684,7 @@ func (r *RoutingContext) CanAddTrace() bool {
 // exactly once here, even though several completion paths (response headers,
 // response body and the receive-error exits) may all call into DoneRequest*.
 func (r *RoutingContext) CanDoneTrace() bool {
-	return r.traceAdded.CompareAndSwap(statusAdded, statusDone)
+	return r.lifecycle.traceAdded.CompareAndSwap(statusAdded, statusDone)
 }
 
 // GetRoutingDelay returns the time duration used for routing the request.
@@ -630,7 +693,7 @@ func (r *RoutingContext) GetRoutingDelay() time.Duration {
 	if r == nil {
 		return 0
 	}
-	if encoded := r.routedDelayNanos.Load(); encoded > 0 {
+	if encoded := r.decision.routedDelayNanos.Load(); encoded > 0 {
 		return time.Duration(encoded - 1)
 	}
 	return 0
@@ -697,14 +760,19 @@ func (r *RoutingContext) MetricLoraAdapter() string {
 }
 
 func (r *RoutingContext) getError() (err error) {
-	errAddr := r.lastError.Load()
+	errAddr := r.decision.lastError.Load()
 	if errAddr != nil {
 		return *errAddr
 	}
 	return
 }
 
+// reset reinitializes a pooled RoutingContext for a new request. It walks the
+// fields in the order RoutingContext declares them; a field it does not touch
+// leaks the previous request's value into the next one, which
+// TestRoutingContextResetClearsEveryField guards against.
 func (r *RoutingContext) reset(ctx context.Context, algorithms RoutingAlgorithm, model, message, requestID, user string) {
+	// Identity.
 	r.Context = ctx
 	r.Algorithm = algorithms
 	// Select sets this only on success, so a pooled context must not hand the previous
@@ -713,65 +781,74 @@ func (r *RoutingContext) reset(ctx context.Context, algorithms RoutingAlgorithm,
 	r.Model = model
 	r.BaseModel = ""
 	r.Engine = ""
-	r.Canary = false
-	r.Stream = false
-	r.promptText = nil
-	r.Message = message
-	r.PrefixMatchText = ""
 	r.RequestID = requestID
 	// Mint a process-unique tracker key from the (now final) requestID. Done here, after
 	// RequestID is set and on every pool reuse, so each request gets its own key.
 	r.trackerKey = newTrackerKey(requestID)
+	// Copy user into a local only on the branch that needs a pointer to it.
+	// Taking the address of the parameter itself would move the parameter to
+	// the heap on every reset, with or without a user.
 	if user != "" {
-		r.User = &user
+		u := user
+		r.User = &u
 	} else {
 		r.User = nil
 	}
-	r.RequestTime = time.Now()
-	r.TraceTerm = 0
 
-	r.ReqHeaders = map[string]string{}
+	// Request.
+	r.Message = message
+	r.PrefixMatchText = ""
 	r.ReqPath = ""
-	r.ReqConfigProfile = ""
-	r.ModelConfig = ""
+	r.ReqHeaders = map[string]string{}
 	r.ReqBody = []byte{}
 	r.reqBodyMutated = false
+	r.ReqConfigProfile = ""
 	r.AsyncJobBackendID = ""
-	r.PrefillStartTime = time.Time{}
-	r.PrefillEndTime = time.Time{}
-	r.FirstTokenTime = time.Time{}
-	r.routedDelayNanos.Store(0)
+
+	// Flags.
+	r.Canary = false
+	r.Stream = false
 	r.MultiCandidate = false
 	r.RespError = false
-	r.gatewayQueueWaitEncoded = 0
 
-	r.Span = nil
-	r.RespHeaders = map[string]string{}
+	// Config and policy.
+	r.ModelConfig = ""
 	r.ConfigProfile = nil
 	// The profile is gone, so the overrides derived from it must go too: a
 	// pooled context handed to the next request would otherwise steer models
 	// the new profile never configured (ResolveRoutingOverrides sets them once
 	// per request, and a request without a profile leaves them unset).
 	r.ClearRoutingOverrides()
-	r.StopRunningRequestsSnapshot()
-	r.SetSeededPrefixMatch(nil)
 	clear(r.trustedPolicyAttributes)
+
+	// Response.
+	r.RespHeaders = map[string]string{}
+
+	// Timing and tracing.
+	r.RequestTime = time.Now()
+	r.PrefillStartTime = time.Time{}
+	r.PrefillEndTime = time.Time{}
+	r.FirstTokenTime = time.Time{}
+	r.TraceTerm = 0
+	r.Span = nil
+	r.gatewayQueueWaitEncoded = 0
+
+	// Replica-inflight admission.
 	r.ReplicaInflightAdmitted = false
 	r.ReplicaInflightChecked = false
 	r.targetAdmitter = nil
-	r.targetPodSet = make(chan struct{}) // Initialize channel
-	r.targetPod.Store(nilPod)
-	r.targetPort.Store(0)
-	r.lastError.Store(nil)
-	r.tokens = nil
-	r.prefixTokens = nil
+
+	// Unexported state.
+	r.prompt = promptState{}
+	r.decision.reset()
+	r.lifecycle.reset()
+	r.StopRunningRequestsSnapshot()
+	r.SetSeededPrefixMatch(nil)
 	if r.prediction != nil {
 		// Keep the allocation for the next request that attaches a predictor, but
 		// never its predictor or sample.
 		*r.prediction = outputPrediction{}
 	}
-	r.statsUpdated.Store(statusInitial)
-	r.traceAdded.Store(statusInitial)
 	// A fresh leg per incarnation: any prefill goroutine still holding the
 	// previous one can then only mutate an object nothing reads any more.
 	//
