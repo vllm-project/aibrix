@@ -216,7 +216,6 @@ func init() {
 	}
 }
 
-// kvSyncPrefixCacheRouter handles routing when KV sync is enabled
 type prefixCacheRouter struct {
 	cache              cache.Cache
 	tokenizer          tokenizer.Tokenizer
@@ -413,6 +412,8 @@ func (p *prefixCacheRouter) getTokenizerForRequest(ctx *types.RoutingContext, re
 	return p.tokenizer
 }
 
+// tokenizeInputText tokenizes the request's prefix-match key (ctx.PrefixText()). It preserves
+// local and legacy tokenizers while allowing remote tokenization to follow the request lifetime.
 func tokenizeInputText(ctx *types.RoutingContext, tok tokenizer.Tokenizer) ([]byte, error) {
 	return tokenizeText(ctx, tok, ctx.PrefixText())
 }
@@ -446,6 +447,8 @@ func recordEmptyPromptText(ctx *types.RoutingContext) {
 	}
 }
 
+// jsonBody reports whether body is a JSON value. Multipart form bodies open with the boundary
+// delimiter, not with '{' or '['.
 func jsonBody(body []byte) bool {
 	for _, c := range body {
 		switch c {
@@ -609,11 +612,8 @@ func (p prefixCacheRouter) PostRouteUpdate(ctx *types.RoutingContext, readyPodLi
 	return nil
 }
 
-// indexContext returns the sync index context a request's blocks are kept
-// under. KV events index an adapter's blocks under its base model, keyed by
-// the adapter name, which is also the model name the request uses. Events take
-// the base model from the pod's model label, so the adapter's baseModel must
-// match that label or its requests won't find any blocks.
+// ScoreAll traverses the Radix Tree to calculate the prefix match ratio (matched tokens / total tokens) for all ready pods.
+// Unlike simple metric fetching, this dynamically calculates the score based on the specific request's input tokens.
 func (p prefixCacheRouter) ScoreAll(ctx *types.RoutingContext, readyPodList types.PodList) ([]float64, []bool, error) {
 	return p.scoreAll(ctx, readyPodList, false)
 }
@@ -736,7 +736,8 @@ func (p prefixCacheRouter) Polarity() types.Polarity {
 	return types.PolarityMost
 }
 
-// ScoreAll computes the scores for all ready pods in a single batch operation for KV sync router.
+// Cleanup gracefully shuts down the TokenizerPool if it exists
+// A value receiver supports the router value returned by the constructors.
 func (p prefixCacheRouter) Cleanup() error {
 	if p.tokenizerPool != nil {
 		klog.Info("Shutting down TokenizerPool...")
@@ -748,6 +749,9 @@ func (p prefixCacheRouter) Cleanup() error {
 	return nil
 }
 
+// getTargetPodFromMatchedPods selects among matchedPods, keyed by pod key (namespace/name).
+// stdDevFactor is how many standard deviations above the mean replica request count a candidate
+// may sit before it is skipped: the environment default, or the request profile's override.
 func getTargetPodFromMatchedPods(cache cache.Cache, readyPods []*v1.Pod, matchedPods map[string]int, stdDevFactor int) *v1.Pod {
 	return getTargetPodFromMatchedPodsFromCounts(routeutil.GetRequestCounts(cache, readyPods), readyPods, matchedPods, stdDevFactor)
 }
