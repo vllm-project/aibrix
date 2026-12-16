@@ -3301,7 +3301,25 @@ func TestValidateRequestBodyWithMeta_NAndBestOf(t *testing.T) {
 func TestLargeChatDeferredPrompt(t *testing.T) {
 	body := []byte(`{"model":"bench","messages":[{"role":"user","content":"` + strings.Repeat("hello ", 12000) + `"}]}`)
 	want := util.BuildPromptTextForEngine("id", body, "vllm")
-	for _, strategy := range []types.RoutingAlgorithm{routing.RouterRandom, routing.RouterLeastRequest, routing.RouterLeastRequestTopK} {
+	for _, strategy := range []types.RoutingAlgorithm{
+		routing.RouterRandom,
+		routing.RouterLeastRequest,
+		routing.RouterLeastRequestTopK,
+		routing.RouterLeastKvCache,
+		routing.RouterLeastGpuCache,
+		routing.RouterLeastLatency,
+		routing.RouterLeastBusyTime,
+		routing.RouterUtil,
+		routing.RouterLoadBalance,
+		// session-affinity resolves the pod from the session headers.
+		routing.RouterSessionAffinity,
+		// Weighted lists of prompt-free strategies, and a weight-0 entry that is ignored.
+		"least-latency:2,least-request",
+		"random:1,least-kv-cache:3",
+		"load-balance:2,least-request",
+		"session-affinity:2,least-request:1",
+		"prefix-cache:0,least-request",
+	} {
 		t.Run(string(strategy), func(t *testing.T) {
 			ctx := types.NewRoutingContext(context.Background(), strategy, "bench", "", "id", "")
 			defer ctx.Delete()
@@ -3309,9 +3327,117 @@ func TestLargeChatDeferredPrompt(t *testing.T) {
 			ctx.Engine = "vllm"
 			ctx.InitReqBody(body)
 			setPromptText(ctx, "id", body, false, strategy)
+			require.Empty(t, ctx.Message, "prompt must not be built eagerly")
+			require.Empty(t, ctx.PrefixMatchText, "prefix key must not be built eagerly")
 			ctx.SetReqBody([]byte(`{"model":"rewritten"}`))
 			require.Equal(t, want.Plain, ctx.PromptText())
 			require.Equal(t, want.Key, ctx.PrefixText())
+		})
+	}
+}
+
+// A strategy that reads the prompt must find it built. slo-least-load and slo-least-load-pulling
+// contain "least" yet tokenize the prompt through RoutingContext.Features, and a weighted list
+// that includes a prompt reader needs the prompt as a whole.
+func TestLargeChatPromptStaysEagerForPromptReaders(t *testing.T) {
+	body := []byte(`{"model":"bench","messages":[{"role":"user","content":"` + strings.Repeat("hello ", 12000) + `"}]}`)
+	want := util.BuildPromptTextForEngine("id", body, "vllm")
+	require.NotEmpty(t, want.Plain)
+	for _, strategy := range []types.RoutingAlgorithm{
+		routing.RouterSLOLeastLoad,
+		routing.RouterSLOLeastLoadPulling,
+		routing.RouterSLO,
+		routing.RouterSLOPackLoad,
+		routing.RouterPD,
+		routing.RouterPrefixCache,
+		"prefix-cache:2,least-latency:1",
+		// load-balance and session-affinity are prompt-free, but a prompt reader in the same list is not.
+		"load-balance:1,prefix-cache:1",
+		"session-affinity:1,prefix-cache:1",
+		// An exclusive strategy collapses the whole list to itself.
+		"least-request,slo-least-load",
+		"least-request,pd",
+		// A strategy the gateway does not know is never assumed prompt-free.
+		"least-request,not-a-strategy",
+		"least-request:",
+		routing.RouterNotSet,
+	} {
+		t.Run(string(strategy), func(t *testing.T) {
+			ctx := types.NewRoutingContext(context.Background(), strategy, "bench", "", "id", "")
+			defer ctx.Delete()
+			ctx.ReqPath = PathChatCompletions
+			ctx.Engine = "vllm"
+			ctx.InitReqBody(body)
+			setPromptText(ctx, "id", body, false, strategy)
+			require.Equal(t, want.Plain, ctx.Message)
+			require.Equal(t, want.Key, ctx.PrefixMatchText)
+		})
+	}
+}
+
+// The other conditions of the deferral still apply to a prompt-free strategy.
+func TestPromptTextEagerOutsideDeferralConditions(t *testing.T) {
+	large := []byte(`{"model":"bench","messages":[{"role":"user","content":"` + strings.Repeat("hello ", 12000) + `"}]}`)
+	small := []byte(`{"model":"bench","messages":[{"role":"user","content":"hello"}]}`)
+	for name, tc := range map[string]struct {
+		body []byte
+		path string
+	}{
+		"below the size threshold": {body: small, path: PathChatCompletions},
+		"not chat completions":     {body: large, path: PathCompletions},
+	} {
+		t.Run(name, func(t *testing.T) {
+			want := util.BuildPromptTextForEngine("id", tc.body, "vllm")
+			ctx := types.NewRoutingContext(context.Background(), routing.RouterRandom, "bench", "", "id", "")
+			defer ctx.Delete()
+			ctx.ReqPath = tc.path
+			ctx.Engine = "vllm"
+			ctx.InitReqBody(tc.body)
+			setPromptText(ctx, "id", tc.body, false, routing.RouterRandom)
+			require.Equal(t, want.Plain, ctx.Message)
+		})
+	}
+}
+
+func TestRoutesWithoutPrompt(t *testing.T) {
+	for strategy, want := range map[types.RoutingAlgorithm]bool{
+		routing.RouterRandom:                true,
+		routing.RouterLeastRequest:          true,
+		routing.RouterLeastRequestTopK:      true,
+		routing.RouterLeastKvCache:          true,
+		routing.RouterLeastGpuCache:         true,
+		routing.RouterLeastLatency:          true,
+		routing.RouterLeastBusyTime:         true,
+		routing.RouterUtil:                  true,
+		routing.RouterLoadBalance:           true,
+		"load-balance:2,least-request":      true,
+		"load-balance,prefix-cache":         false,
+		routing.RouterSessionAffinity:       true,
+		"session-affinity:2,least-request":  true,
+		"session-affinity,prefix-cache":     false,
+		"least-latency:2, least-request":    true,
+		"least-latency:2,least-request:0":   true,
+		"prefix-cache:0,random":             true,
+		routing.RouterSLOLeastLoad:          false,
+		routing.RouterSLOLeastLoadPulling:   false,
+		routing.RouterPrefixCache:           false,
+		routing.RouterPD:                    false,
+		"prefix-cache:2,least-latency:1":    false,
+		"random,slo-least-load":             false,
+		"least-request,unknown":             false,
+		"least-request:x":                   false,
+		"least-request:0":                   false,
+		routing.RouterNotSet:                false, // the empty string
+		"least-request,,least-latency":      false,
+		"least-request:1:2":                 false,
+		"least-request:-1,least-latency:1":  false,
+		"least-request:1000001,random:1":    false,
+		"least-request,least-latency,pd:0":  true,
+		"least-request,least-latency,pd:1":  false,
+		"least-request,least-latency,slo:2": false,
+	} {
+		t.Run(string(strategy), func(t *testing.T) {
+			require.Equal(t, want, routesWithoutPrompt(strategy))
 		})
 	}
 }
