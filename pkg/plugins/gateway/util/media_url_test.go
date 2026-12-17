@@ -22,6 +22,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/vllm-project/aibrix/pkg/constants"
 )
 
 func TestNormalizeMediaURL(t *testing.T) {
@@ -126,6 +128,28 @@ func TestMediaWeightsFromEnv(t *testing.T) {
 
 	t.Setenv(envMediaWeightImage, "")
 	assert.Empty(t, mediaWeightsFromEnv(), "no weight set means media weighting is off")
+}
+
+func TestMediaWeightsFromEnv_RemoteTokenizer(t *testing.T) {
+	t.Setenv(envMediaWeightImage, "0.25")
+	for _, tc := range []struct {
+		remote, kvSync string
+		weighted       bool
+	}{
+		{remote: "", kvSync: "", weighted: true},
+		{remote: "false", kvSync: "false", weighted: true},
+		{remote: "true", kvSync: "", weighted: false},
+		{remote: "", kvSync: "true", weighted: false}, // KV event sync turns the remote tokenizer on
+		{remote: "yes", kvSync: "", weighted: true},   // malformed: the router keeps its default too
+	} {
+		t.Setenv(constants.EnvPrefixCacheUseRemoteTokenizer, tc.remote)
+		t.Setenv(constants.EnvPrefixCacheKVEventSyncEnabled, tc.kvSync)
+		if tc.weighted {
+			assert.Equal(t, map[string]float64{"image_url": 0.25}, mediaWeightsFromEnv(), "remote=%q kvSync=%q", tc.remote, tc.kvSync)
+		} else {
+			assert.Empty(t, mediaWeightsFromEnv(), "remote=%q kvSync=%q: the router tokenizes remotely", tc.remote, tc.kvSync)
+		}
+	}
 }
 
 func TestMediaURLOptionsFromEnv(t *testing.T) {

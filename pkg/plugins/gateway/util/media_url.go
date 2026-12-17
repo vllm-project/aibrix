@@ -26,6 +26,9 @@ import (
 	"strings"
 
 	"k8s.io/klog/v2"
+
+	"github.com/vllm-project/aibrix/pkg/constants"
+	"github.com/vllm-project/aibrix/pkg/utils"
 )
 
 // The media weighting environment variables. Only the prompt text builder reads them.
@@ -60,6 +63,9 @@ type MediaURLOptions struct {
 }
 
 // mediaWeightsFromEnv reads the media part weights. A part type with no weight is left out.
+// When the prefix-cache router tokenizes remotely, which it does with the remote tokenizer or
+// with KV event sync, it matches requests with media as plain text, so no part is weighted and
+// the builder records none.
 func mediaWeightsFromEnv() map[string]float64 {
 	weights := make(map[string]float64, 3)
 	for typ, name := range map[string]string{
@@ -71,7 +77,21 @@ func mediaWeightsFromEnv() map[string]float64 {
 			weights[typ] = w
 		}
 	}
+	if len(weights) > 0 && prefixCacheTokenizesRemotely() {
+		klog.InfoS("prefix-cache media weighting is off: it needs a local tokenizer, and the remote tokenizer or KV event sync is on",
+			"weights", weights)
+		return nil
+	}
 	return weights
+}
+
+// prefixCacheTokenizesRemotely reports whether the prefix-cache router uses the remote tokenizer,
+// as NewPrefixCacheRouterWithOptions decides it: when it is asked for, or when KV event sync,
+// which needs it, is on. It parses the variables the way the router does (utils.LoadEnvBool), so
+// the two cannot disagree.
+func prefixCacheTokenizesRemotely() bool {
+	return utils.LoadEnvBool(constants.EnvPrefixCacheUseRemoteTokenizer, false) ||
+		utils.LoadEnvBool(constants.EnvPrefixCacheKVEventSyncEnabled, false)
 }
 
 // parseMediaWeight reads one weight. An unset, malformed, negative or non-finite value is 0, and

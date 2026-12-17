@@ -133,6 +133,11 @@ func (s *mediaScore) percentAt(depth, j int) int {
 	return min(99, max(1, int(score*100)))
 }
 
+// mediaMatched returns how many media parts the first depth blocks cover in full.
+func (s *mediaScore) mediaMatched(depth int) int {
+	return sort.Search(len(s.media), func(i int) bool { return s.media[i].end > depth })
+}
+
 // mediaRatio is a media weight w as a weight relative to all the text, w/(1-w).
 func mediaRatio(w float64) float64 {
 	return w / (1 - w)
