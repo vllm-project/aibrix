@@ -1,0 +1,22 @@
+{
+  "aibrix": {
+    "model": "qwen-chat",
+    "runtime": {"target": "Kubernetes"},
+    "model_template": {
+      "name": "qwen-chat",
+      "spec": {
+        "engine": {
+          "type": "vllm",
+          "version": "0.30.0",
+          "image": "vllm/vllm-openai:v0.30.0"
+        },
+        "model_source": {
+          "type": "huggingface",
+          "uri": "Qwen/Qwen2.5-0.5B-Instruct"
+        },
+        "accelerator": {"type": "RTX-A6000", "count": 1},
+        "supported_endpoints": ["/v1/chat/completions"]
+      }
+    }
+  }
+}

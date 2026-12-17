@@ -108,58 +108,25 @@ single Resource Manager provider via ``PROVISIONER``. See
 Direct MDS Request Shape
 ------------------------
 
-Direct callers use the OpenAI SDK's ``extra_body`` escape hatch. This
-example uses an inline template spec so it does not depend on a ConfigMap
-registry:
+The :ref:`Batch API example <batch_kubernetes_runtime>` uses an inline
+template and the ``Kubernetes`` runtime. The OpenAI SDK accepts the same
+configuration through ``extra_body``:
 
 .. code-block:: python
 
+   import json
    from openai import OpenAI
 
    client = OpenAI(base_url="http://aibrix-metadata.example/v1", api_key="...")
+   with open("kubernetes-runtime.json") as f:
+       runtime_config = json.load(f)
 
    batch = client.batches.create(
        input_file_id="file-abc",
        endpoint="/v1/chat/completions",
        completion_window="24h",
        metadata={"team": "ml-platform"},
-       extra_body={
-           "aibrix": {
-               "model": "meta-llama/Llama-3.1-8B-Instruct",
-               "runtime": {
-                   "target": "External",
-                   "options": {},
-               },
-               "model_template": {
-                   "name": "llama3-8b-a10",
-                   "version": "v1",
-                   "spec": {
-                       "engine": {
-                           "type": "vllm",
-                           "version": "0.6.3",
-                           "image": "vllm/vllm-openai:latest",
-                           "serve_args": ["--gpu-memory-utilization", "0.90"],
-                       },
-                       "model_source": {
-                           "type": "huggingface",
-                           "uri": "meta-llama/Llama-3.1-8B-Instruct",
-                       },
-                       "accelerator": {
-                           "type": "A10",
-                           "count": 1,
-                       },
-                       "parallelism": {
-                           "tp": 1,
-                           "pp": 1,
-                           "dp": 1,
-                           "ep": 1,
-                       },
-                       "supported_endpoints": ["/v1/chat/completions"],
-                       "deployment_mode": "dedicated",
-                   },
-               },
-           },
-       },
+       extra_body=runtime_config,
    )
 
 The response exposes the persisted AIBrix block in ``batch.aibrix``. There

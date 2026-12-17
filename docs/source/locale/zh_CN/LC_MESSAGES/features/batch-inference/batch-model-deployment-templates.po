@@ -154,12 +154,12 @@ msgstr "直接 MDS 请求形态"
 
 #: ../../source/features/batch-inference/batch-model-deployment-templates.rst:111
 msgid ""
-"Direct callers use the OpenAI SDK's ``extra_body`` escape hatch. This "
-"example uses an inline template spec so it does not depend on a ConfigMap"
-" registry:"
+"The :ref:`Batch API example <batch_kubernetes_runtime>` uses an inline "
+"template and the ``Kubernetes`` runtime. The OpenAI SDK accepts the same "
+"configuration through ``extra_body``:"
 msgstr ""
-"直接调用方使用 OpenAI SDK 的 ``extra_body`` 扩展通道。"
-"本示例使用内联模板 spec，因此不依赖 ConfigMap 注册表："
+":ref:`Batch API 示例 <batch_kubernetes_runtime>` 使用内联模板和 ``Kubernetes`` 运行时。使用 "
+"OpenAI SDK 时，可通过 ``extra_body`` 传入同一份配置。"
 
 #: ../../source/features/batch-inference/batch-model-deployment-templates.rst:165
 msgid ""

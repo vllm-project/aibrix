@@ -25,13 +25,9 @@ msgstr "Batch API"
 
 #: ../../source/features/batch-inference/batch-api.rst:7
 msgid ""
-"The AIBrix Batch API provides an efficient way to process large volumes "
-"of LLM inference requests asynchronously. It is fully compatible with the"
-" OpenAI Batch API, allowing you to send batches of requests that are "
-"processed in the background with results retrieved later."
-msgstr ""
-"AIBrix Batch API 提供异步处理大量 LLM 推理请求的高效方式。它与 OpenAI Batch API "
-"完全兼容，可提交批量请求在后台处理，稍后检索结果。"
+"The AIBrix Batch API runs inference requests asynchronously. Use the OpenAI "
+"SDK or HTTP API to upload requests, select a runtime, and retrieve results."
+msgstr "AIBrix Batch API 异步处理推理请求。使用 OpenAI SDK 或 HTTP API 上传请求、选择运行时并获取结果。"
 
 #: ../../source/features/batch-inference/batch-api.rst:10
 msgid "Overview"
@@ -65,24 +61,19 @@ msgstr "**简化工作流** ：在单次批操作中提交数千个请求"
 msgid "**Guaranteed processing**: Built-in retry mechanisms and failure handling"
 msgstr "**处理保障** ：内置重试机制和失败处理"
 
-#: ../../source/features/batch-inference/batch-api.rst:19
+#: ../../source/features/batch-inference/batch-api.rst:20
 msgid ""
-"The Batch API accepts a JSONL (JSON Lines) file containing multiple "
-"inference requests, processes them asynchronously using Kubernetes Jobs, "
-"and returns results in a corresponding JSONL output file."
-msgstr ""
-"Batch API 接受包含多个推理请求的 JSONL（JSON Lines）文件，使用 Kubernetes Jobs "
-"异步处理，并在对应的 JSONL 输出文件中返回结果。"
+"The Batch API accepts a JSONL (JSON Lines) file of requests and returns a "
+"JSONL file of results."
+msgstr "Batch API 接收包含请求的 JSONL（JSON Lines）文件，并返回包含结果的 JSONL 文件。"
 
 #: ../../source/features/batch-inference/batch-api.rst:22
 msgid "Key Features"
 msgstr "主要特性"
 
-#: ../../source/features/batch-inference/batch-api.rst:24
-msgid ""
-"**OpenAI-compatible**: Drop-in replacement for OpenAI's Batch API with "
-"identical request/response format"
-msgstr "**兼容 OpenAI** ：可作为 OpenAI Batch API 的即插即用替代，请求/响应格式相同"
+#: ../../source/features/batch-inference/batch-api.rst:25
+msgid "**OpenAI SDK support**: Pass AIBrix runtime settings through ``extra_body``."
+msgstr "**支持 OpenAI SDK** ：通过 ``extra_body`` 传入 AIBrix 运行时配置。"
 
 #: ../../source/features/batch-inference/batch-api.rst:25
 msgid ""
@@ -122,11 +113,9 @@ msgstr "**24 小时完成窗口** ：长时间运行的批次会自动过期"
 msgid "Comparison with OpenAI Batch API"
 msgstr "与 OpenAI Batch API 的比较"
 
-#: ../../source/features/batch-inference/batch-api.rst:36
-msgid ""
-"AIBrix Batch API maintains full compatibility with OpenAI's Batch API "
-"while adding enterprise features:"
-msgstr "AIBrix Batch API 与 OpenAI Batch API 完全兼容，并增加企业级特性："
+#: ../../source/features/batch-inference/batch-api.rst:37
+msgid "AIBrix extends the OpenAI batch creation request with an ``aibrix`` field."
+msgstr "AIBrix 在 OpenAI 批处理创建请求中增加了 ``aibrix`` 字段。"
 
 #: ../../source/features/batch-inference/batch-api.rst:38
 msgid "**AIBrix Enhancements:**"
@@ -160,9 +149,13 @@ msgstr "**成本控制** ：使用现有基础设施，无按请求计费"
 msgid "**Migration from OpenAI:**"
 msgstr "**从 OpenAI 迁移：**"
 
-#: ../../source/features/batch-inference/batch-api.rst:48
-msgid "Simply update the ``base_url`` in your OpenAI SDK configuration:"
-msgstr "只需更新 OpenAI SDK 配置中的 ``base_url`` ："
+#: ../../source/features/batch-inference/batch-api.rst:49
+msgid ""
+"Set the SDK's ``base_url`` to the AIBrix endpoint. When creating a batch, "
+"also pass the :ref:`runtime configuration <batch_kubernetes_runtime>`."
+msgstr ""
+"将 SDK 的 ``base_url`` 设为 AIBrix 端点。创建批次时，还需传入 :ref:`运行时配置 "
+"<batch_kubernetes_runtime>` 。"
 
 #: ../../source/features/batch-inference/batch-api.rst:65
 msgid "**Known Differences:**"
@@ -446,9 +439,56 @@ msgstr "示例"
 msgid "End-to-End Example"
 msgstr "端到端示例"
 
-#: ../../source/features/batch-inference/batch-api.rst:269
-msgid "Here's a complete example of processing a batch of chat completions:"
-msgstr "以下是处理一批聊天补全的完整示例："
+#: ../../source/features/batch-inference/batch-api.rst:278
+msgid "**Choose a runtime**"
+msgstr "**选择运行时**"
+
+#: ../../source/features/batch-inference/batch-api.rst:280
+msgid ""
+"The following examples use the ``Kubernetes`` runtime. It creates a dedicated"
+" Deployment and Service for each batch. The model name in the input file "
+"alone does not connect the batch to a running model. If you omit the runtime "
+"or select ``External``, the batch driver needs a preconfigured inference "
+"endpoint. The default metadata service does not provide one, so it can accept"
+" a batch that later fails with ``inference_failed``."
+msgstr ""
+"以下示例使用 ``Kubernetes`` 运行时，为每个批次创建独立的 Deployment 和 "
+"Service。仅在输入文件里填写模型名，无法让批次连接到已运行的模型。如果省略运行时或选择 ``External`` "
+"，批处理驱动需要预先配置推理端点。默认的元数据服务没有提供该端点，因此即使创建请求成功，批次仍可能在执行时以 ``inference_failed`` "
+"失败。"
+
+#: ../../source/features/batch-inference/batch-api.rst:287
+msgid "Check these prerequisites before submitting the batch."
+msgstr "提交批次前，请检查以下前提条件。"
+
+#: ../../source/features/batch-inference/batch-api.rst:289
+msgid ""
+"The metadata service runs with ``--enable-k8s-support``. Its service account "
+"can create and delete Deployments and Services and read Deployment status in "
+"the ``default`` namespace. Permissions for Kubernetes Jobs alone are "
+"insufficient for this runtime."
+msgstr ""
+"元数据服务启动时启用了 ``--enable-k8s-support`` 。其服务账号可在 ``default`` 命名空间创建和删除 "
+"Deployment 与 Service，并读取 Deployment 状态。仅有 Kubernetes Job 的操作权限无法运行此示例。"
+
+#: ../../source/features/batch-inference/batch-api.rst:293
+msgid ""
+"A worker has one available NVIDIA GPU and can download the model from Hugging"
+" Face. The downloader needs write access to ``/root/models`` on the worker."
+msgstr ""
+"工作节点有一张可用的 NVIDIA GPU，并能从 Hugging Face 下载模型。下载器需要对该节点的 ``/root/models`` "
+"目录有写入权限。"
+
+#: ../../source/features/batch-inference/batch-api.rst:297
+msgid ""
+"Save :download:`kubernetes-runtime.json <../../../../samples/batch"
+"/kubernetes-runtime.json>` in your working directory. The inline template "
+"avoids a registry lookup. Use the same ``aibrix.model`` value in each "
+"request's ``body.model``."
+msgstr ""
+"将 :download:`kubernetes-runtime.json <../../../../samples/batch/kubernetes-"
+"runtime.json>` 保存到工作目录。示例使用内联模板，无需查询模板注册表。每条请求的 ``body.model`` 都应与 "
+"``aibrix.model`` 一致。"
 
 #: ../../source/features/batch-inference/batch-api.rst:271
 msgid "**Step 1: Prepare Input File**"
@@ -466,6 +506,12 @@ msgstr "**步骤 2：上传输入文件**"
 msgid "**Step 3: Create Batch Job**"
 msgstr "**步骤 3：创建批作业**"
 
+#: ../../source/features/batch-inference/batch-api.rst:336
+msgid ""
+"Send ``aibrix`` at the top level of the HTTP request body. The SDK merges "
+"``extra_body`` into the request for you."
+msgstr "在 HTTP 请求体的顶层传入 ``aibrix`` 。使用 SDK 时，它会将 ``extra_body`` 的内容合并到请求体中。"
+
 #: ../../source/features/batch-inference/batch-api.rst:318
 msgid "**Step 4: Poll Batch Status**"
 msgstr "**步骤 4：轮询批状态**"
@@ -482,9 +528,11 @@ msgstr "**步骤 6：处理结果**"
 msgid "Python SDK Example"
 msgstr "Python SDK 示例"
 
-#: ../../source/features/batch-inference/batch-api.rst:391
-msgid "Using the OpenAI Python SDK (works with AIBrix as a drop-in replacement):"
-msgstr "使用 OpenAI Python SDK（可作为即插即用替代与 AIBrix 配合）："
+#: ../../source/features/batch-inference/batch-api.rst:430
+msgid ""
+"Use the same :ref:`runtime configuration <batch_kubernetes_runtime>` with the"
+" OpenAI Python SDK."
+msgstr "使用 OpenAI Python SDK 时，沿用上述 :ref:`运行时配置 <batch_kubernetes_runtime>` 。"
 
 #: ../../source/features/batch-inference/batch-api.rst:478
 msgid "API Reference"
@@ -559,6 +607,14 @@ msgstr "Batch API 管理批作业生命周期。"
 #: ../../source/features/batch-inference/batch-api.rst:589
 msgid "**Create Batch**"
 msgstr "**创建批次**"
+
+#: ../../source/features/batch-inference/batch-api.rst:638
+msgid ""
+"See :ref:`the create request <batch_create_example>` for a complete ``POST "
+"/v1/batches`` example with an inline template."
+msgstr ""
+"请参阅 :ref:`创建批次的请求 <batch_create_example>` ，其中给出了使用内联模板的完整 ``POST "
+"/v1/batches`` 示例。"
 
 #: ../../source/features/batch-inference/batch-api.rst:624
 msgid "**Get Batch Status**"

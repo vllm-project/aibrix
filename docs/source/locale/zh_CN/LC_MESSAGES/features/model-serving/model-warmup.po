@@ -238,11 +238,12 @@ msgstr "Continuous 示例会在 Node 加入或被替换时持续覆盖资源池�
 msgid ""
 "Each image-only entry must use a command that exits successfully without "
 "starting the inference server. The BusyBox sample uses ``sh -c \"exit 0\"``. "
-"For the public ``vllm/vllm-openai`` image, its CLI can print help and exit:"
+"The vLLM sample imports the package and prints its version. This works "
+"without a GPU allocation, even when the image targets GPUs."
 msgstr ""
-"每个仅镜像条目都必须使用一条能够成功退出且不会启动推理服务器的命令。BusyBox "
-"示例使用 ``sh -c \"exit 0\"``。对于公开的 ``vllm/vllm-openai`` 镜像，可以让"
-"其 CLI 打印帮助后退出："
+"每个仅预热镜像的条目都必须使用能成功退出且不会启动推理服务的命令。BusyBox "
+"示例使用 ``sh -c \"exit 0\"``。vLLM 示例导入软件包并打印版本号。即使使用 GPU "
+"镜像，这条命令也无需分配 GPU。"
 
 #: ../../source/features/model-serving/model-warmup.rst:158
 msgid ""

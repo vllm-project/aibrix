@@ -4,7 +4,8 @@
 Batch API
 =========
 
-The AIBrix Batch API provides an efficient way to process large volumes of LLM inference requests asynchronously. It is fully compatible with the OpenAI Batch API, allowing you to send batches of requests that are processed in the background with results retrieved later.
+The AIBrix Batch API runs inference requests asynchronously. Use the OpenAI
+SDK or HTTP API to upload requests, select a runtime, and retrieve results.
 
 Overview
 --------
@@ -16,12 +17,12 @@ Batch processing is ideal for workloads that don't require immediate responses a
 - **Simplified workflows**: Submit thousands of requests in a single batch operation
 - **Guaranteed processing**: Built-in retry mechanisms and failure handling
 
-The Batch API accepts a JSONL (JSON Lines) file containing multiple inference requests, processes them asynchronously using Kubernetes Jobs, and returns results in a corresponding JSONL output file.
+The Batch API accepts a JSONL (JSON Lines) file of requests and returns a JSONL file of results.
 
 Key Features
 ^^^^^^^^^^^^
 
-- **OpenAI-compatible**: Drop-in replacement for OpenAI's Batch API with identical request/response format
+- **OpenAI SDK support**: Pass AIBrix runtime settings through ``extra_body``.
 - **Distributed execution**: Leverages Kubernetes Jobs for scalable, fault-tolerant batch processing
 - **Metadata server workflow**: Centralized coordination for multi-node batch execution
 - **Storage flexibility**: Supports S3, TOS, MinIO, Redis, and local storage backends
@@ -33,7 +34,7 @@ Key Features
 Comparison with OpenAI Batch API
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-AIBrix Batch API maintains full compatibility with OpenAI's Batch API while adding enterprise features:
+AIBrix extends the OpenAI batch creation request with an ``aibrix`` field.
 
 **AIBrix Enhancements:**
 
@@ -45,7 +46,8 @@ AIBrix Batch API maintains full compatibility with OpenAI's Batch API while addi
 
 **Migration from OpenAI:**
 
-Simply update the ``base_url`` in your OpenAI SDK configuration:
+Set the SDK's ``base_url`` to the AIBrix endpoint. When creating a batch,
+also pass the :ref:`runtime configuration <batch_kubernetes_runtime>`.
 
 .. code-block:: python
 
@@ -59,8 +61,6 @@ Simply update the ``base_url`` in your OpenAI SDK configuration:
         base_url="http://your-aibrix-endpoint/v1",
         api_key="your-key"  # Optional
     )
-
-    # All batch API calls work identically
 
 **Known Differences:**
 
@@ -273,7 +273,33 @@ Examples
 End-to-End Example
 ^^^^^^^^^^^^^^^^^^
 
-Here's a complete example of processing a batch of chat completions:
+.. _batch_kubernetes_runtime:
+
+**Choose a runtime**
+
+The following examples use the ``Kubernetes`` runtime. It creates a dedicated
+Deployment and Service for each batch. The model name in the input file alone
+does not connect the batch to a running model. If you omit the runtime or
+select ``External``, the batch driver needs a preconfigured inference endpoint.
+The default metadata service does not provide one, so it can accept a batch
+that later fails with ``inference_failed``.
+
+Check these prerequisites before submitting the batch.
+
+- The metadata service runs with ``--enable-k8s-support``. Its service account
+  can create and delete Deployments and Services and read Deployment status
+  in the ``default`` namespace. Permissions for Kubernetes Jobs alone are
+  insufficient for this runtime.
+- A worker has one available NVIDIA GPU and can download the model from
+  Hugging Face. The downloader needs write access to ``/root/models`` on
+  the worker.
+
+Save :download:`kubernetes-runtime.json <../../../../samples/batch/kubernetes-runtime.json>`
+in your working directory. The inline template avoids a registry lookup.
+Use the same ``aibrix.model`` value in each request's ``body.model``.
+
+.. literalinclude:: ../../../../samples/batch/kubernetes-runtime.json
+   :language: json
 
 **Step 1: Prepare Input File**
 
@@ -281,9 +307,9 @@ Create a file ``batch_input.jsonl`` with your requests:
 
 .. code-block:: json
 
-    {"custom_id": "task-1", "method": "POST", "url": "/v1/chat/completions", "body": {"model": "gpt-oss-120b", "messages": [{"role": "system", "content": "You are a helpful assistant."}, {"role": "user", "content": "Explain neural networks."}], "max_tokens": 200}}
-    {"custom_id": "task-2", "method": "POST", "url": "/v1/chat/completions", "body": {"model": "gpt-oss-120b", "messages": [{"role": "system", "content": "You are a helpful assistant."}, {"role": "user", "content": "What is deep learning?"}], "max_tokens": 200}}
-    {"custom_id": "task-3", "method": "POST", "url": "/v1/chat/completions", "body": {"model": "gpt-oss-120b", "messages": [{"role": "system", "content": "You are a helpful assistant."}, {"role": "user", "content": "Describe transformers architecture."}], "max_tokens": 200}}
+    {"custom_id": "task-1", "method": "POST", "url": "/v1/chat/completions", "body": {"model": "qwen-chat", "messages": [{"role": "system", "content": "You are a helpful assistant."}, {"role": "user", "content": "Explain neural networks."}], "max_tokens": 200}}
+    {"custom_id": "task-2", "method": "POST", "url": "/v1/chat/completions", "body": {"model": "qwen-chat", "messages": [{"role": "system", "content": "You are a helpful assistant."}, {"role": "user", "content": "What is deep learning?"}], "max_tokens": 200}}
+    {"custom_id": "task-3", "method": "POST", "url": "/v1/chat/completions", "body": {"model": "qwen-chat", "messages": [{"role": "system", "content": "You are a helpful assistant."}, {"role": "user", "content": "Describe transformers architecture."}], "max_tokens": 200}}
 
 **Step 2: Upload Input File**
 
@@ -303,18 +329,24 @@ Create a file ``batch_input.jsonl`` with your requests:
     FILE_ID=$(echo $UPLOAD_RESPONSE | jq -r '.id')
     echo "Uploaded file ID: $FILE_ID"
 
+.. _batch_create_example:
+
 **Step 3: Create Batch Job**
+
+Send ``aibrix`` at the top level of the HTTP request body. The SDK merges
+``extra_body`` into the request for you.
 
 .. code-block:: bash
 
-    # Create batch job
-    BATCH_RESPONSE=$(curl -X POST http://${ENDPOINT}/v1/batches \
+    jq --arg id "$FILE_ID" '. + {
+      input_file_id: $id,
+      endpoint: "/v1/chat/completions",
+      completion_window: "24h"
+    }' kubernetes-runtime.json > batch.json
+
+    BATCH_RESPONSE=$(curl -fsS "http://${ENDPOINT}/v1/batches" \
       -H "Content-Type: application/json" \
-      -d "{
-        \"input_file_id\": \"${FILE_ID}\",
-        \"endpoint\": \"/v1/chat/completions\",
-        \"completion_window\": \"24h\"
-      }")
+      --data-binary @batch.json)
 
     echo $BATCH_RESPONSE
 
@@ -395,7 +427,7 @@ Create a file ``batch_input.jsonl`` with your requests:
 Python SDK Example
 ^^^^^^^^^^^^^^^^^^
 
-Using the OpenAI Python SDK (works with AIBrix as a drop-in replacement):
+Use the same :ref:`runtime configuration <batch_kubernetes_runtime>` with the OpenAI Python SDK.
 
 .. code-block:: python
 
@@ -409,6 +441,9 @@ Using the OpenAI Python SDK (works with AIBrix as a drop-in replacement):
         api_key="dummy-key"  # Replace with actual key if authentication is enabled
     )
 
+    with open("kubernetes-runtime.json") as f:
+        runtime_config = json.load(f)
+
     # Step 1: Create batch input file
     batch_requests = [
         {
@@ -416,7 +451,7 @@ Using the OpenAI Python SDK (works with AIBrix as a drop-in replacement):
             "method": "POST",
             "url": "/v1/chat/completions",
             "body": {
-                "model": "gpt-oss-120b",
+                "model": runtime_config["aibrix"]["model"],
                 "messages": [
                     {"role": "system", "content": "You are a helpful assistant."},
                     {"role": "user", "content": f"Tell me a fact about the number {i}."}
@@ -445,7 +480,8 @@ Using the OpenAI Python SDK (works with AIBrix as a drop-in replacement):
     batch = client.batches.create(
         input_file_id=batch_file.id,
         endpoint="/v1/chat/completions",
-        completion_window="24h"
+        completion_window="24h",
+        extra_body=runtime_config,
     )
 
     print(f"Created batch: {batch.id}")
@@ -599,15 +635,10 @@ The Batch API manages batch job lifecycle.
 
 **Create Batch**
 
-.. code-block:: bash
+See :ref:`the create request <batch_create_example>` for a complete
+``POST /v1/batches`` example with an inline template.
 
-    curl -X POST http://${ENDPOINT}/v1/batches \
-      -H "Content-Type: application/json" \
-      -d '{
-        "input_file_id": "102983c4-92ef-4de9-a03b-8e05066b16fd",
-        "endpoint": "/v1/chat/completions",
-        "completion_window": "24h"
-      }'
+.. code-block:: json
 
     {
       "id": "6f646d68-1314-42f9-907b-b50a88061a9f",
