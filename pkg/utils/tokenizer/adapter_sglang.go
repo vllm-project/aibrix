@@ -67,32 +67,56 @@ func (a *sglangAdapter) SupportsChat() bool {
 	return true
 }
 
-// PrepareTokenizeRequest prepares a tokenize request for SGLang.
+// sglangCompletionFields are the request fields SGLang's /tokenize takes for a
+// completion prompt.
+var sglangCompletionFields = []string{
+	"prompt",
+}
+
+// sglangChatFields are the chat request fields SGLang renders the prompt from.
+// SGLang's /tokenize runs messages through the same processing as its chat
+// completions and merges the fields its tokenize request does not declare into
+// that chat request, so /tokenize returns the prompt the engine prefills:
+//   - tool_choice filters the tools SGLang renders.
+//   - thinking and reasoning become the thinking toggle and reasoning effort the
+//     template renders.
+//   - task is rendered by DeepSeek-V4's chat encoder as a quick-instruction prompt.
+//   - response_format is rendered by the gpt-oss encoder and Mistral templates.
 //
-// For chat input it leaves out add_generation_prompt, so SGLang renders the
-// messages exactly as for a chat completion, and add_special_tokens, which
-// SGLang does not use for messages. Fields SGLang's tokenize request does not
-// define (chat_template, mm_processor_kwargs, return_token_strs) are not sent.
+// add_generation_prompt and add_special_tokens are not listed: sent with messages,
+// they make SGLang render the messages as given instead of as for a chat
+// completion. chat_template, documents, media_io_kwargs and mm_processor_kwargs
+// are not read by SGLang's chat render.
+var sglangChatFields = []string{
+	"messages",
+	"tools",
+	"tool_choice",
+	"reasoning_effort",
+	"thinking",
+	"reasoning",
+	"task",
+	"response_format",
+	"continue_final_message",
+	"chat_template_kwargs",
+}
+
+// PrepareTokenizeRequest prepares a tokenize request for SGLang. Request fields
+// are forwarded as the client sent them (see forwardFields); a completion prompt
+// the gateway built (input.Text) is sent as text.
 func (a *sglangAdapter) PrepareTokenizeRequest(input TokenizeInput) (interface{}, error) {
 	switch input.Type {
 	case CompletionInput:
+		if input.Fields != nil {
+			return forwardFields(a.model, input.Fields, sglangCompletionFields)
+		}
 		return &sglangTokenizeCompletionRequest{
 			Model:            a.model,
 			Prompt:           input.Text,
-			AddSpecialTokens: &input.AddSpecialTokens,
+			AddSpecialTokens: input.AddSpecialTokens,
 		}, nil
 
 	case ChatInput:
-		return &sglangTokenizeChatRequest{
-			Model:                a.model,
-			Messages:             input.Messages,
-			Tools:                input.Tools,
-			ToolChoice:           input.ToolChoice,
-			ReasoningEffort:      input.ReasoningEffort,
-			ResponseFormat:       input.ResponseFormat,
-			ContinueFinalMessage: input.ContinueFinalMessage,
-			ChatTemplateKwargs:   input.ChatTemplateKwargs,
-		}, nil
+		return forwardFields(a.model, input.Fields, sglangChatFields)
 
 	default:
 		return nil, fmt.Errorf("unsupported input type: %s", input.Type)

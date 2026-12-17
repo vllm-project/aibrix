@@ -19,6 +19,7 @@ package tokenizer
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -277,6 +278,41 @@ func TestHTTPClientGetMethod(t *testing.T) {
 				} else if !contains(httpErr.Message, tt.errMsg) {
 					t.Errorf("Expected error message to contain '%s', got '%s'", tt.errMsg, httpErr.Message)
 				}
+			}
+		})
+	}
+}
+
+// TestHTTPClientPostBody checks that Post sends a json.RawMessage or []byte body as
+// built and marshals anything else.
+func TestHTTPClientPostBody(t *testing.T) {
+	tests := []struct {
+		name    string
+		request interface{}
+		want    string
+	}{
+		{name: "json.RawMessage", request: json.RawMessage(`{"prompt":"hi"}`), want: `{"prompt":"hi"}`},
+		{name: "[]byte", request: []byte(`{"prompt":"hi"}`), want: `{"prompt":"hi"}`},
+		{name: "struct", request: struct {
+			Prompt string `json:"prompt"`
+		}{Prompt: "hi"}, want: `{"prompt":"hi"}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got []byte
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got, _ = io.ReadAll(r.Body)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer server.Close()
+
+			client := newHTTPClient(server.URL, 5*time.Second, 0)
+			if _, err := client.Post(context.Background(), "/tokenize", tt.request); err != nil {
+				t.Fatalf("Post() error = %v", err)
+			}
+			if string(got) != tt.want {
+				t.Errorf("Post() sent %s, want %s", got, tt.want)
 			}
 		})
 	}
