@@ -123,9 +123,12 @@ func boolFromEnv(name string, def bool) bool {
 // query it drops the signature parameters of a signed URL from a provider it recognizes (see
 // signingRules), only when that provider's signature is present, and sorts the rest when
 // opts.SortQuery is set. Other parameters are kept: they may select different content. The
-// scheme is kept, so http and https stay apart. A URL that does not parse, or has no scheme, is
-// returned unchanged.
+// scheme is kept, so http and https stay apart. A URL that does not parse, has no scheme, or is
+// longer than maxNormalizedURLBytes is returned unchanged.
 func NormalizeMediaURL(raw string, opts MediaURLOptions) string {
+	if len(raw) > maxNormalizedURLBytes {
+		return raw
+	}
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme == "" || u.Opaque != "" {
 		return raw
@@ -151,6 +154,12 @@ func NormalizeMediaURL(raw string, opts MediaURLOptions) string {
 	}
 	return b.String()
 }
+
+// maxNormalizedURLBytes bounds the URLs NormalizeMediaURL rewrites. The URL comes from an
+// untrusted body, and its work and allocations grow with its length and parameter count. Longer
+// URLs are matched as sent: the longest real signed URLs, such as S3 with a session token, run
+// to a few KiB.
+const maxNormalizedURLBytes = 8 << 10
 
 // defaultPorts are the ports a scheme uses when the URL names none.
 var defaultPorts = map[string]string{"http": "80", "https": "443"}
@@ -222,10 +231,12 @@ func isUnreserved(c byte) bool {
 }
 
 // signingRule recognizes the signature of one URL-signing scheme. When every marker parameter
-// is present, the parameters in drop, which carry the credential, signature and expiry and
-// change with every signing, are removed. Names compare case-insensitively.
+// is present, and valid accepts the parameters when it is set, the parameters in drop, which
+// carry the credential, signature and expiry and change with every signing, are removed. Names
+// compare case-insensitively.
 type signingRule struct {
 	markers []string
+	valid   func(params []queryParam) bool
 	drop    []string
 }
 
@@ -254,37 +265,71 @@ var signingRules = []signingRule{
 		markers: []string{"Key-Pair-Id", "Signature"},
 		drop:    []string{"Expires", "Policy", "Signature", "Key-Pair-Id"},
 	},
-	{ // Azure Storage shared access signature.
-		markers: []string{"sig", "sv"},
+	{ // Azure Storage shared access signature. Its short names are common words, so the service
+		// version must look like one (a date) before any parameter is dropped.
+		markers: []string{"sig", "sv", "se"},
+		valid: func(params []queryParam) bool {
+			v, ok := paramValue(params, "sv")
+			return ok && isISODate(v)
+		},
 		drop: []string{"sv", "ss", "srt", "sp", "se", "st", "spr", "sip", "si", "sr", "sdd", "sig",
 			"skoid", "sktid", "skt", "ske", "sks", "skv", "saoid", "suoid", "scid", "ses"},
 	},
 }
 
+// paramValue returns the decoded value of the first parameter named name.
+func paramValue(params []queryParam, name string) (string, bool) {
+	for _, p := range params {
+		if strings.EqualFold(p.name, name) {
+			return p.val, true
+		}
+	}
+	return "", false
+}
+
+// isISODate reports whether s is a date as YYYY-MM-DD, the form of an Azure service version.
+func isISODate(s string) bool {
+	if len(s) != len("2006-01-02") || s[4] != '-' || s[7] != '-' {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if i != 4 && i != 7 && (s[i] < '0' || s[i] > '9') {
+			return false
+		}
+	}
+	return true
+}
+
 // queryParam is one name=value pair of a query string, normalized.
 type queryParam struct {
 	name  string // decoded, for matching the signing rules
+	val   string // decoded value, for a rule's validation
 	value string // the pair as written to the result
 }
 
 // normalizeQuery normalizes the percent-encoding of each parameter, drops the signature
-// parameters of a recognized signing scheme and sorts the rest by name when sort is set.
+// parameters of a recognized signing scheme and sorts the rest by name when sort is set. It walks
+// the query in place, so an empty parameter ("&&") costs no allocation.
 func normalizeQuery(rawQuery string, sort bool) string {
-	parts := strings.Split(rawQuery, "&")
-	params := make([]queryParam, 0, len(parts))
-	for _, part := range parts {
+	var params []queryParam
+	for rest := rawQuery; rest != ""; {
+		var part string
+		part, rest, _ = strings.Cut(rest, "&")
 		if part == "" {
 			continue
 		}
 		part = normalizePercentEncoding(part)
-		name, _, _ := strings.Cut(part, "=")
+		name, val, _ := strings.Cut(part, "=")
 		if decoded, err := url.QueryUnescape(name); err == nil {
 			name = decoded
 		}
-		params = append(params, queryParam{name: name, value: part})
+		if decoded, err := url.QueryUnescape(val); err == nil {
+			val = decoded
+		}
+		params = append(params, queryParam{name: name, val: val, value: part})
 	}
 	for _, rule := range signingRules {
-		if !hasAllParams(params, rule.markers) {
+		if !hasAllParams(params, rule.markers) || (rule.valid != nil && !rule.valid(params)) {
 			continue
 		}
 		params = slices.DeleteFunc(params, func(p queryParam) bool {

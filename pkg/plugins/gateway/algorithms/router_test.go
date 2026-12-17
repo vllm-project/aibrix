@@ -40,6 +40,7 @@ import (
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/prefixcache"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/routeutil"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/vtc"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 	"github.com/vllm-project/aibrix/pkg/utils/prefixcacheindexer"
@@ -2740,4 +2741,73 @@ func TestLeastRequestSelection_MaxCountIsSelectable(t *testing.T) {
 
 	selected := routeutil.SelectTargetPodWithLeastRequestCountFromCounts(counts, []*v1.Pod{pod})
 	require.Same(t, pod, selected)
+}
+
+// TestMultiStrategy_PrefixCacheMediaWeighting blends prefix-cache with a load scorer over three
+// pods and shows that media weighting changes the winner, though the blend min-max normalizes
+// the prefix score. Pod A served the request's video, pod B another video from the same host
+// after the same text, pod C nothing. Matched as text, B's shared URL host makes it nearly as
+// good a match as A, and B's lighter load wins. With the video weighted, B earns nothing for a
+// partial URL and A's matched video outweighs the load.
+func TestMultiStrategy_PrefixCacheMediaWeighting(t *testing.T) {
+	pods := routingtest.TestPods("pod-a", "pod-b", "pod-c")
+	podA, podB, podC := pods[0], pods[1], pods[2]
+	body := func(video, question string) []byte {
+		return []byte(`{"model":"m1","messages":[{"role":"system","content":"You are a video assistant."},` +
+			`{"role":"user","content":[{"type":"video_url","video_url":{"url":"https://cdn.example.com/videos/` + video + `.mp4"}},` +
+			`{"type":"text","text":"` + question + `"}]}]}`)
+	}
+
+	route := func(t *testing.T, weightVideo float64) (*v1.Pod, map[string]float64) {
+		cfg := util.DefaultPromptTextConfig()
+		if weightVideo > 0 {
+			cfg.MediaPartWeights = map[string]float64{"video_url": weightVideo}
+		}
+		builder := util.NewPromptTextBuilder(cfg)
+		newCtx := func(id string, b []byte) *types.RoutingContext {
+			p := builder.Build(id, b)
+			ctx := types.NewRoutingContext(context.Background(), RouterPrefixCache, "m1", p.Plain, id, "")
+			ctx.PrefixMatchText = p.Key
+			ctx.SetPrefixMedia(p.Media)
+			return ctx
+		}
+
+		c := cache.NewWithPodsMetricsForTest(pods, "m1", map[string]map[string]metrics.MetricValue{})
+		router, err := prefixcache.NewPrefixCacheRouterWithOptions(c, prefixcacheindexer.NewPrefixHashTable())
+		require.NoError(t, err)
+		_, err = router.Route(newCtx("seed-a", body("rabbit-4f1c", "Summarize the clip.")), routingtest.NewMockPodList([]*v1.Pod{podA}, nil))
+		require.NoError(t, err)
+		_, err = router.Route(newCtx("seed-b", body("rabbit-9d27", "Summarize the clip.")), routingtest.NewMockPodList([]*v1.Pod{podB}, nil))
+		require.NoError(t, err)
+
+		m := &multiStrategyRouter{
+			config: &MultiRouterConfig{Items: []RouterItem{{Name: "prefix-cache", Coefficient: 1}, {Name: "load", Coefficient: 1}}},
+			scorers: map[string]types.PodScorer{
+				"prefix-cache": router.(types.PodScorer),
+				// Running requests: A is busier than B, C busiest.
+				"load": &fakeScorer{scores: map[*v1.Pod]float64{podA: 6, podB: 0, podC: 10}, polarity: types.PolarityLeast},
+			},
+		}
+		probe := newCtx("probe", body("rabbit-4f1c", "What happens at the end?"))
+		prefixScores, _, err := router.(types.PodScorer).ScoreAll(probe, routingtest.NewMockPodList(pods, nil))
+		require.NoError(t, err)
+		byName := map[string]float64{podA.Name: prefixScores[0], podB.Name: prefixScores[1], podC.Name: prefixScores[2]}
+		top, _, err := m.scoreAndRank(probe, routingtest.NewMockPodList(pods, nil))
+		require.NoError(t, err)
+		return top, byName
+	}
+
+	// As text: A 81, B 73 (B shares "https://cdn.example.com/videos/rabbit-"), C 0. Normalized,
+	// A 1.0 and B 0.9; with load (A 0.4, B 1.0, C 0) B wins, 0.95 to 0.70.
+	plainTop, plain := route(t, 0)
+	assert.Equal(t, podB.Name, plainTop.Name)
+	assert.Greater(t, plain[podB.Name], 0.8*plain[podA.Name], "as text, the shared URL host earns B most of A's score")
+
+	// Weighted: A 91, B 16 (the text before the video only), C 0. Normalized, A 1.0 and B 0.18;
+	// A wins, 0.70 to 0.59.
+	weightedTop, weighted := route(t, 0.75)
+	assert.Equal(t, podA.Name, weightedTop.Name)
+	assert.Greater(t, weighted[podA.Name], plain[podA.Name], "the matched video counts for 75%")
+	assert.Less(t, weighted[podB.Name], 0.25*weighted[podA.Name], "a partial URL earns no media credit")
+	assert.Zero(t, weighted[podC.Name])
 }

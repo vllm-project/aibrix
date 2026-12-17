@@ -144,13 +144,16 @@ or thousands of tokens, and a re-signed URL for the same file breaks the match. 
 `AIBRIX_PREFIX_CACHE_MEDIA_WEIGHT_IMAGE`, `_AUDIO` or `_VIDEO` matches the parts of that type in
 `messages[].content[]` as units instead:
 
-- **Identity.** A part matches only as a whole: its type, its normalized URL and its other
-  members, such as `detail`. Normalization lower-cases the scheme and host, drops the default
-  port, the fragment and the signature parameters of a recognized signed URL (S3 SigV4/V2, GCS
-  V4/V2, CloudFront, Azure SAS), and sorts the remaining query parameters. Other parameters are
-  kept, since they may select different content, and http and https stay apart. Only the match
-  uses the normalized URL; the request is forwarded as sent. Inline media (`data:` URIs, base64)
-  is matched as before.
+- **Identity.** A part matches only as a whole: its type, its normalized URL, its other
+  members, such as `detail`, and the request's `mm_processor_kwargs` and `media_io_kwargs` (so
+  the same video sampled at another frame count is other media). Normalization lower-cases the
+  scheme and host, drops the default port, the fragment and the signature parameters of a
+  recognized signed URL (S3 SigV4/V2, GCS V4/V2, CloudFront, and Azure SAS when its service
+  version is a date and it has an expiry), and sorts the remaining query parameters. Other
+  parameters are kept, since they may select different content, and http and https stay apart.
+  A URL longer than 8 KiB is matched as sent, which bounds the work on an untrusted body. Only
+  the match uses the normalized URL; the request is forwarded as sent. Inline media (`data:`
+  URIs, base64) is matched as before.
 - **Score.** All the text together weighs 1 and a part of weight `w` adds `w / (1 − w)`, so a
   single image of weight 0.25 takes 25% of the match score and two take 20% each. A part counts
   only once all of it matches, so a URL that shares only its host earns nothing.

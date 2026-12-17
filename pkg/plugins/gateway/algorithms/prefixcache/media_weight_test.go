@@ -29,6 +29,7 @@ import (
 	"github.com/vllm-project/aibrix/pkg/metrics"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/types"
+	"github.com/vllm-project/aibrix/pkg/utils"
 	"github.com/vllm-project/aibrix/pkg/utils/prefixcacheindexer"
 	"github.com/vllm-project/aibrix/pkg/utils/tokenizer"
 )
@@ -312,4 +313,52 @@ type countingTokenizer struct {
 func (c *countingTokenizer) TokenizeInputText(text string) ([]byte, error) {
 	c.calls++
 	return c.Tokenizer.TokenizeInputText(text)
+}
+
+func TestPrefixCacheMediaWeighting_SameMediaAfterOtherText(t *testing.T) {
+	router, pods := newMediaTestRouter(t)
+	body := func(system string) string {
+		return `{"messages":[{"role":"system","content":"` + system + `"},{"role":"user","content":[` +
+			`{"type":"video_url","video_url":{"url":"https://x.com/v.mp4"}},{"type":"text","text":"Summarize."}]}]}`
+	}
+	ctx1 := mediaCtx(t, "r1", body("You are a video assistant."))
+	_, err := router.Route(ctx1, pods)
+	require.NoError(t, err)
+	holder := ctx1.TargetPod().Name
+
+	// The engine caches the video after the text before it, so another system prompt means no
+	// reuse: the match stops in the text and the video earns nothing.
+	ctx2 := mediaCtx(t, "r2", body("You are a helpful assistant."))
+	scores := scoresByPod(t, router, ctx2, pods)
+	_, score2, err := mediaWeightedTokens(ctx2, router.tokenizer, ctx2.PrefixText(), ctx2.PrefixMedia())
+	require.NoError(t, err)
+	assert.LessOrEqual(t, scores[holder], float64(score2.percent(score2.media[0].start)))
+}
+
+func TestPrefixCacheMediaWeighting_CandidatesThenScores(t *testing.T) {
+	router, pods := newMediaTestRouter(t)
+	ctx1 := mediaCtx(t, "r1", chatWithImage("What animal is this?", "https://x.com/cat.jpg"))
+	_, err := router.Route(ctx1, pods)
+	require.NoError(t, err)
+	holder := ctx1.TargetPod()
+
+	// The candidate stage seeds the lookup; the blend's ScoreAll then reuses it, with the same
+	// weighted scores a fresh lookup gives.
+	ctx := mediaCtx(t, "r2", chatWithImage("What color is it?", "https://x.com/cat.jpg"))
+	found := router.FindCandidates(ctx, pods, 2)
+	require.Len(t, found, 1)
+	assert.Equal(t, holder.Name, found[0].Name)
+	seeded, _, err := router.CandidateScores(ctx, pods)
+	require.NoError(t, err)
+	require.NotNil(t, ctx.SeededPrefixMatch())
+	reused, _, err := router.ScoreAll(ctx, pods)
+	require.NoError(t, err)
+	assert.Equal(t, seeded, reused)
+
+	fresh := scoresByPod(t, router, mediaCtx(t, "r3", chatWithImage("What color is it?", "https://x.com/cat.jpg")), pods)
+	for i, pod := range pods.All() {
+		assert.Equal(t, fresh[pod.Name], reused[i], "pod %s", pod.Name)
+	}
+	assert.Equal(t, float64(ctx.SeededPrefixMatch().Matches[utils.GeneratePodKey(holder.Namespace, holder.Name)]), fresh[holder.Name])
+	assert.Greater(t, fresh[holder.Name], float64(0))
 }

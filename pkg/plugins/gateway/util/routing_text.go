@@ -17,6 +17,7 @@ limitations under the License.
 package util
 
 import (
+	"encoding/binary"
 	"os"
 	"slices"
 	"strconv"
@@ -144,6 +145,12 @@ type PromptTextConfig struct {
 	// MediaURL tunes how a recorded part's URL is normalized for its identity (see
 	// NormalizeMediaURL).
 	MediaURL MediaURLOptions
+	// MediaOptionFields are top-level request fields that change how an engine loads or
+	// processes media, such as vLLM's "mm_processor_kwargs" and "media_io_kwargs" (a video's
+	// frame count). They are not prompt text, so the key leaves them out, but their canonical
+	// form is part of every recorded media part's identity: the same URL processed another way
+	// is other media to the engine.
+	MediaOptionFields []string
 }
 
 // DefaultPromptTextConfig returns the configuration used when the environment sets none.
@@ -159,6 +166,7 @@ func DefaultPromptTextConfig() PromptTextConfig {
 		IgnoredNestedKeys: []string{"cache_control", "reasoning", "reasoning_content", "annotations", "logprobs"},
 		JSONStringKeys:    []string{"arguments"},
 		MediaURL:          MediaURLOptions{SortQuery: true},
+		MediaOptionFields: []string{"mm_processor_kwargs", "media_io_kwargs"},
 	}
 }
 
@@ -203,6 +211,7 @@ type PromptTextBuilder struct {
 	trailing    map[string]int // field -> 1-based position in TrailingFields
 	mediaParts  map[string]float64
 	mediaURL    MediaURLOptions
+	mediaOpts   []string
 }
 
 // NewPromptTextBuilder compiles cfg.
@@ -216,6 +225,7 @@ func NewPromptTextBuilder(cfg PromptTextConfig) *PromptTextBuilder {
 		jsonKeys:    make(map[string]struct{}, len(cfg.JSONStringKeys)),
 		trailing:    make(map[string]int, len(cfg.TrailingFields)),
 		mediaURL:    cfg.MediaURL,
+		mediaOpts:   slices.Clone(cfg.MediaOptionFields),
 	}
 	for typ, weight := range cfg.MediaPartWeights {
 		if weight > 0 && weight < 1 {
@@ -349,9 +359,14 @@ func (b *PromptTextBuilder) BuildWith(requestID string, body []byte, opts Prompt
 	var fieldBuf [16]promptField
 	fields := fieldBuf[:0]
 	var toolChoice span
+	var optionBuf [2]objectMember
+	mediaOptions := optionBuf[:0]
 	eachPair(root.raw, func(key string, value span) {
 		if key == "tool_choice" {
 			toolChoice = value
+		}
+		if len(b.mediaParts) > 0 && slices.Contains(b.mediaOpts, key) {
+			mediaOptions = append(mediaOptions, objectMember{key: key, value: value})
 		}
 		if field, ok := b.keep(key, value, includeTools); ok {
 			fields = append(fields, field)
@@ -383,6 +398,7 @@ func (b *PromptTextBuilder) BuildWith(requestID string, body []byte, opts Prompt
 		plain:      make([]byte, 0, initial),
 		scanBudget: budget,
 	}
+	w.mediaOptions = b.mediaOptionsDigest(mediaOptions, budget)
 	for i := range fields {
 		if i > 0 {
 			w.key = append(w.key, ',')
@@ -572,6 +588,9 @@ type promptWriter struct {
 	inContent  bool
 	capture    *mediaCapture
 	media      []types.MediaRef
+	// mediaOptions is the digest of the request's media processing options, part of every
+	// media part's identity.
+	mediaOptions uint64
 }
 
 // The depths the writer gives the chat messages: a message of the top-level "messages" array
@@ -622,8 +641,9 @@ func (b *PromptTextBuilder) mediaPart(members []objectMember) (typ, rawURL strin
 	return typ, rawURL, weight, true
 }
 
-// mediaID hashes a media part written at key[start:end]: its type, its normalized URL and the
-// rest of the part as written, so a sibling such as "detail" keeps parts apart.
+// mediaID hashes a media part written at key[start:end]: its type, its normalized URL, the
+// rest of the part as written, so a sibling such as "detail" keeps parts apart, and the
+// request's media processing options (see mediaOptionsDigest).
 func (w *promptWriter) mediaID(typ, rawURL string, start, end int, c *mediaCapture) uint64 {
 	d := xxhash.New()
 	sep := []byte{0}
@@ -634,6 +654,40 @@ func (w *promptWriter) mediaID(typ, rawURL string, start, end int, c *mediaCaptu
 	_, _ = d.Write(w.key[start:c.urlStart])
 	_, _ = d.Write(sep)
 	_, _ = d.Write(w.key[c.urlEnd:end])
+	_, _ = d.Write(sep)
+	var opts [8]byte
+	binary.LittleEndian.PutUint64(opts[:], w.mediaOptions)
+	_, _ = d.Write(opts[:])
+	return d.Sum64()
+}
+
+// mediaOptionsDigest hashes the media processing options of a request (MediaOptionFields) in
+// canonical form, with object keys sorted, so the same options sent in another key order or
+// spacing give one digest. An option that is null, {} or [] counts as absent; 0 means none.
+func (b *PromptTextBuilder) mediaOptionsDigest(options []objectMember, budget int) uint64 {
+	if len(options) == 0 {
+		return 0
+	}
+	d := xxhash.New()
+	present := false
+	for _, name := range b.mediaOpts {
+		for _, opt := range options {
+			if opt.key != name || opt.value.kind == kindNull ||
+				((opt.value.kind == kindObject || opt.value.kind == kindArray) && isEmptyContainer(opt.value.raw)) {
+				continue
+			}
+			sw := promptWriter{b: b, scanBudget: budget}
+			sw.value(opt.value, 0)
+			_, _ = d.WriteString(name)
+			_, _ = d.Write([]byte{0})
+			_, _ = d.Write(sw.key)
+			_, _ = d.Write([]byte{0})
+			present = true
+		}
+	}
+	if !present {
+		return 0
+	}
 	return d.Sum64()
 }
 

@@ -698,3 +698,29 @@ func TestValidMediaRefs(t *testing.T) {
 	past[1].End = len(key) + 1
 	assert.False(t, validMediaRefs(past, key), "a ref past the key")
 }
+
+func TestPromptTextMedia_ProcessingOptions(t *testing.T) {
+	video := `[{"role":"user","content":[{"type":"video_url","video_url":{"url":"https://x.com/v.mp4"}},{"type":"text","text":"Summarize."}]}]`
+	build := func(options string) PromptText {
+		p := mediaBuilder().Build("test", []byte(`{"model":"m",`+options+`"messages":`+video+`}`))
+		require.Len(t, p.Media, 1)
+		return p
+	}
+	base := build("")
+	frames16 := build(`"media_io_kwargs":{"video":{"num_frames":16,"fps":2}},`)
+	frames128 := build(`"media_io_kwargs":{"video":{"num_frames":128,"fps":2}},`)
+	reordered := build(`"media_io_kwargs" : { "video" : { "fps" : 2 , "num_frames" : 16 } },`)
+	processor := build(`"mm_processor_kwargs":{"max_pixels":1003520},`)
+
+	assert.NotEqual(t, frames16.Media[0].ID, frames128.Media[0].ID, "another frame count is another video to the engine")
+	assert.Equal(t, frames16.Media[0].ID, reordered.Media[0].ID, "key order and spacing do not change the options")
+	assert.NotEqual(t, base.Media[0].ID, frames16.Media[0].ID, "options set differ from none")
+	assert.NotEqual(t, base.Media[0].ID, processor.Media[0].ID, "processor options are part of the identity")
+	assert.NotEqual(t, frames16.Media[0].ID, processor.Media[0].ID)
+	assert.Equal(t, base.Media[0].ID, build(`"media_io_kwargs":null,"mm_processor_kwargs":{},`).Media[0].ID,
+		"null and {} options are no options")
+
+	// The options are not prompt text: the key stays the same.
+	assert.Equal(t, base.Key, frames128.Key)
+	assert.Equal(t, base.Key, processor.Key)
+}
