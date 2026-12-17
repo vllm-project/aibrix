@@ -43,15 +43,20 @@ func keySetFromPodList(podList types.PodList) map[string]struct{} {
 	return nil
 }
 
+// matchPrefix and matchPrefixList score a match with ctx.PrefixMatchScore, the score stored with
+// the tokens: media-weighted tokens are scored by their weights, other tokens by the share of
+// blocks matched.
 func (p prefixCacheRouter) matchPrefix(ctx *types.RoutingContext, pods []*v1.Pod, tokens []byte, remember bool) (map[string]int, []uint64) {
+	score := ctx.PrefixMatchScore()
 	return matchPrefixWithKeySet(ctx, pods, nil, p.prefixCacheIndexer, ctx.Model, -1, remember, func(ready map[string]struct{}) (map[string]int, []uint64) {
-		return p.prefixCacheIndexer.MatchPrefix(tokens, ctx.Model, ready)
+		return p.prefixCacheIndexer.MatchPrefixScored(tokens, ctx.Model, ready, score)
 	})
 }
 
 func (p prefixCacheRouter) matchPrefixList(ctx *types.RoutingContext, readyPodList types.PodList, tokens []byte, remember bool) (map[string]int, []uint64) {
+	score := ctx.PrefixMatchScore()
 	return matchPrefixWithKeySet(ctx, readyPodList.All(), keySetFromPodList(readyPodList), p.prefixCacheIndexer, ctx.Model, -1, remember, func(ready map[string]struct{}) (map[string]int, []uint64) {
-		return p.prefixCacheIndexer.MatchPrefix(tokens, ctx.Model, ready)
+		return p.prefixCacheIndexer.MatchPrefixScored(tokens, ctx.Model, ready, score)
 	})
 }
 

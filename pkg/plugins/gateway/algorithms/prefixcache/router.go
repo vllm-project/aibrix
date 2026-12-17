@@ -482,10 +482,37 @@ func cachedPrefixTokens(ctx *types.RoutingContext, tokenize func() ([]byte, erro
 }
 
 func (p *prefixCacheRouter) tokenize(ctx *types.RoutingContext, readyPodList types.PodList) ([]byte, error) {
+	if media := ctx.PrefixMedia(); len(media) > 0 && ctx.PrefixTokens() == nil {
+		if p.tokenizerPool == nil {
+			return p.tokenizeMediaWeighted(ctx, media)
+		}
+		// A remote tokenizer would be called once per text segment, so media weighting needs a
+		// local one. The request is matched as plain text.
+		remoteTokenizerMediaOnce.Do(func() {
+			klog.InfoS("prefix-cache media weighting needs a local tokenizer; requests with media are matched as plain text while the remote tokenizer is on")
+		})
+	}
 	return cachedPrefixTokens(ctx, func() ([]byte, error) {
 		recordEmptyPromptText(ctx)
 		return tokenizeInputText(ctx, p.getTokenizerForRequest(ctx, readyPodList))
 	})
+}
+
+// remoteTokenizerMediaOnce logs once that media weighting is off with the remote tokenizer.
+var remoteTokenizerMediaOnce sync.Once
+
+// tokenizeMediaWeighted tokenizes the request with its media parts as units and stores the
+// tokens with their score, so every later step of the decision matches them the same way.
+func (p *prefixCacheRouter) tokenizeMediaWeighted(ctx *types.RoutingContext, media []types.MediaRef) ([]byte, error) {
+	tokens, score, err := mediaWeightedTokens(ctx, p.tokenizer, ctx.PrefixText(), media)
+	if err != nil {
+		return nil, err
+	}
+	if klog.V(4).Enabled() {
+		klog.V(4).InfoS("prefix_cache_media_weighted", "request_id", ctx.RequestID, "media_parts", len(media), "blocks", score.blocks)
+	}
+	ctx.SetPrefixTokensScored(tokens, score.percent)
+	return tokens, nil
 }
 
 func (p prefixCacheRouter) Route(ctx *types.RoutingContext, readyPodList types.PodList) (string, error) {

@@ -1,0 +1,134 @@
+/*
+Copyright 2026 The Aibrix Team.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package util
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
+
+func TestNormalizeMediaURL(t *testing.T) {
+	sorted := MediaURLOptions{SortQuery: true}
+	for _, tc := range []struct {
+		name, in, want string
+		opts           MediaURLOptions
+	}{
+		{name: "already normal", in: "https://cdn.example.com/a.jpg", want: "https://cdn.example.com/a.jpg", opts: sorted},
+		{name: "scheme and host case", in: "HTTPS://CDN.Example.COM/A.jpg", want: "https://cdn.example.com/A.jpg", opts: sorted},
+		{name: "default https port", in: "https://cdn.example.com:443/a.jpg", want: "https://cdn.example.com/a.jpg", opts: sorted},
+		{name: "default http port", in: "http://cdn.example.com:80/a.jpg", want: "http://cdn.example.com/a.jpg", opts: sorted},
+		{name: "other port kept", in: "https://cdn.example.com:8443/a.jpg", want: "https://cdn.example.com:8443/a.jpg", opts: sorted},
+		{name: "http and https stay apart", in: "http://cdn.example.com/a.jpg", want: "http://cdn.example.com/a.jpg", opts: sorted},
+		{name: "trailing dot on host", in: "https://cdn.example.com./a.jpg", want: "https://cdn.example.com/a.jpg", opts: sorted},
+		{name: "fragment dropped", in: "https://cdn.example.com/a.jpg#frag", want: "https://cdn.example.com/a.jpg", opts: sorted},
+		{name: "unreserved escape decoded", in: "https://cdn.example.com/%61%2Djpg", want: "https://cdn.example.com/a-jpg", opts: sorted},
+		{name: "reserved escape upper-cased", in: "https://cdn.example.com/a%2fb.jpg", want: "https://cdn.example.com/a%2Fb.jpg", opts: sorted},
+		{name: "non-ASCII encoded", in: "https://cdn.example.com/café.jpg", want: "https://cdn.example.com/caf%C3%A9.jpg", opts: sorted},
+		{name: "non-ASCII lower hex", in: "https://cdn.example.com/caf%c3%a9.jpg", want: "https://cdn.example.com/caf%C3%A9.jpg", opts: sorted},
+		{name: "IPv6 host default port", in: "https://[::1]:443/a.jpg", want: "https://[::1]/a.jpg", opts: sorted},
+		{name: "IPv6 host other port", in: "https://[::1]:8080/a.jpg", want: "https://[::1]:8080/a.jpg", opts: sorted},
+		{name: "query sorted", in: "https://x.com/a.jpg?w=512&fmt=jpg", want: "https://x.com/a.jpg?fmt=jpg&w=512", opts: sorted},
+		{name: "query order kept unsorted", in: "https://x.com/a.jpg?w=512&fmt=jpg", want: "https://x.com/a.jpg?w=512&fmt=jpg"},
+		{name: "repeated names keep order", in: "https://x.com/a?b=2&a=1&b=1", want: "https://x.com/a?a=1&b=2&b=1", opts: sorted},
+		{name: "query dropped on opt-in", in: "https://x.com/a.jpg?w=512", want: "https://x.com/a.jpg", opts: MediaURLOptions{DropQuery: true}},
+		{name: "content parameters kept", in: "https://x.com/a.jpg?width=256", want: "https://x.com/a.jpg?width=256", opts: sorted},
+		{
+			name: "AWS SigV4 signature dropped",
+			in:   "https://b.s3.amazonaws.com/a.jpg?versionId=7&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AK%2F20261217&X-Amz-Date=20261217T100000Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature=ab12",
+			want: "https://b.s3.amazonaws.com/a.jpg?versionId=7", opts: sorted,
+		},
+		{
+			name: "AWS-like names kept without a signature",
+			in:   "https://x.com/a.jpg?X-Amz-Date=1",
+			want: "https://x.com/a.jpg?X-Amz-Date=1", opts: sorted,
+		},
+		{
+			name: "AWS SigV2 signature dropped",
+			in:   "https://b.s3.amazonaws.com/a.jpg?AWSAccessKeyId=AK&Expires=1734400000&Signature=abc%3D",
+			want: "https://b.s3.amazonaws.com/a.jpg", opts: sorted,
+		},
+		{
+			name: "GCS V4 signature dropped",
+			in:   "https://storage.googleapis.com/b/a.jpg?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=sa&X-Goog-Date=20261217T100000Z&X-Goog-Expires=900&X-Goog-SignedHeaders=host&X-Goog-Signature=ff",
+			want: "https://storage.googleapis.com/b/a.jpg", opts: sorted,
+		},
+		{
+			name: "GCS V2 signature dropped",
+			in:   "https://storage.googleapis.com/b/a.jpg?GoogleAccessId=sa&Expires=1&Signature=abc",
+			want: "https://storage.googleapis.com/b/a.jpg", opts: sorted,
+		},
+		{
+			name: "CloudFront signature dropped",
+			in:   "https://d111.cloudfront.net/a.jpg?Expires=1&Signature=abc&Key-Pair-Id=K2",
+			want: "https://d111.cloudfront.net/a.jpg", opts: sorted,
+		},
+		{
+			name: "Azure SAS dropped",
+			in:   "https://acct.blob.core.windows.net/c/a.jpg?sv=2022-11-02&ss=b&srt=o&sp=r&se=2026-12-18T00%3A00%3A00Z&st=2026-12-17T00%3A00%3A00Z&spr=https&sig=abc%3D",
+			want: "https://acct.blob.core.windows.net/c/a.jpg", opts: sorted,
+		},
+		{
+			name: "Azure-like short names kept without a signature",
+			in:   "https://video.example.com/watch?id=123&st=10",
+			want: "https://video.example.com/watch?id=123&st=10", opts: sorted,
+		},
+		{name: "relative reference unchanged", in: "images/a.jpg", want: "images/a.jpg", opts: sorted},
+		{name: "unparsable unchanged", in: "https://x.com/%zz", want: "https://x.com/%zz", opts: sorted},
+		{name: "file URL", in: "file:///data/A.jpg", want: "file:///data/A.jpg", opts: sorted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, NormalizeMediaURL(tc.in, tc.opts))
+		})
+	}
+}
+
+func TestParseMediaWeight(t *testing.T) {
+	for in, want := range map[string]float64{
+		"":      0,
+		"0":     0,
+		"0.25":  0.25,
+		" 0.5 ": 0.5,
+		"0.95":  0.95,
+		"0.99":  maxMediaWeight,
+		"1":     maxMediaWeight,
+		"-0.1":  0,
+		"NaN":   0,
+		"Inf":   0,
+		"-Inf":  0,
+		"abc":   0,
+	} {
+		assert.Equal(t, want, parseMediaWeight("TEST_WEIGHT", in), "input %q", in)
+	}
+}
+
+func TestMediaWeightsFromEnv(t *testing.T) {
+	t.Setenv(envMediaWeightImage, "0.25")
+	t.Setenv(envMediaWeightAudio, "0")
+	t.Setenv(envMediaWeightVideo, "bogus")
+	assert.Equal(t, map[string]float64{"image_url": 0.25}, mediaWeightsFromEnv())
+
+	t.Setenv(envMediaWeightImage, "")
+	assert.Empty(t, mediaWeightsFromEnv(), "no weight set means media weighting is off")
+}
+
+func TestMediaURLOptionsFromEnv(t *testing.T) {
+	assert.Equal(t, MediaURLOptions{SortQuery: true}, mediaURLOptionsFromEnv())
+	t.Setenv(envMediaURLSortQuery, "false")
+	t.Setenv(envMediaURLDropQuery, "true")
+	assert.Equal(t, MediaURLOptions{DropQuery: true}, mediaURLOptionsFromEnv())
+}

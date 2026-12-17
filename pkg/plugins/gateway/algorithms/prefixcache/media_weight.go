@@ -1,0 +1,152 @@
+/*
+Copyright 2026 The Aibrix Team.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package prefixcache
+
+import (
+	"encoding/binary"
+	"fmt"
+	"sort"
+
+	"github.com/vllm-project/aibrix/pkg/types"
+	"github.com/vllm-project/aibrix/pkg/utils/prefixcacheindexer"
+	"github.com/vllm-project/aibrix/pkg/utils/tokenizer"
+)
+
+// Media weighting matches the media URL parts of a chat request (ctx.PrefixMedia, from
+// AIBRIX_PREFIX_CACHE_MEDIA_WEIGHT_*) as units, and gives each a fixed share of the match score.
+//
+// Tokens: the prefix-match key is split at its media parts. Each text segment is tokenized as
+// usual, and each media part becomes the 8 bytes of its identity hash, so a part matches only
+// when its normalized URL and the rest of the part match. Every media part is padded to start
+// and end on a block boundary, so it occupies whole blocks. The last text segment is not padded:
+// an incomplete last block stays unhashed, as it is without media, so a later turn extends the
+// key. A request without weighted media is tokenized exactly as before.
+//
+// Score: all the text blocks together weigh 1, and a media part of weight w adds w/(1-w). One
+// image of weight 0.25 then takes 25% of the score and the text 75%; two take 20% each. A media
+// part counts only once all its blocks match; text blocks count one by one.
+
+// mediaSpan is a media part's blocks, [start, end), and its weight relative to the text.
+type mediaSpan struct {
+	start, end int
+	ratio      float64
+}
+
+// mediaScore turns a match depth, in blocks, into a match percentage.
+type mediaScore struct {
+	blocks    int     // complete blocks in the tokens
+	textBlock float64 // weight of one text block
+	total     float64 // weight of every block and media part
+	media     []mediaSpan
+	// mediaBlocksBefore[j] and creditBefore[j] are the blocks and the weight of media[:j].
+	mediaBlocksBefore []int
+	creditBefore      []float64
+}
+
+// newMediaScore precomputes the score of tokens with blocks complete blocks and media parts at
+// spans, in order.
+func newMediaScore(blocks int, spans []mediaSpan) *mediaScore {
+	s := &mediaScore{
+		blocks:            blocks,
+		media:             spans,
+		mediaBlocksBefore: make([]int, len(spans)+1),
+		creditBefore:      make([]float64, len(spans)+1),
+	}
+	for j, m := range spans {
+		s.mediaBlocksBefore[j+1] = s.mediaBlocksBefore[j] + m.end - m.start
+		s.creditBefore[j+1] = s.creditBefore[j] + m.ratio
+	}
+	if textBlocks := blocks - s.mediaBlocksBefore[len(spans)]; textBlocks > 0 {
+		s.textBlock = 1 / float64(textBlocks)
+		s.total = 1
+	}
+	s.total += s.creditBefore[len(spans)]
+	return s
+}
+
+// percent returns the match percentage of the first depth blocks: 100 only for a full match,
+// otherwise in [1, 99]. It is called under the prefix index's read lock, so it does a binary
+// search over the media parts and no allocation.
+func (s *mediaScore) percent(depth int) int {
+	if depth <= 0 {
+		return 0
+	}
+	if depth >= s.blocks || s.total <= 0 {
+		return 100
+	}
+	// j is the number of media parts that start inside the matched depth. All but the last of
+	// them are fully matched; the last may be cut off, and then earns no credit.
+	j := sort.Search(len(s.media), func(i int) bool { return s.media[i].start >= depth })
+	mediaBlocks, credit := 0, 0.0
+	if j > 0 {
+		last := s.media[j-1]
+		mediaBlocks = s.mediaBlocksBefore[j-1] + min(last.end, depth) - last.start
+		credit = s.creditBefore[j-1]
+		if last.end <= depth {
+			credit += last.ratio
+		}
+	}
+	score := (float64(depth-mediaBlocks)*s.textBlock + credit) / s.total
+	return min(99, max(1, int(score*100)))
+}
+
+// mediaRatio is a media weight w as a weight relative to all the text, w/(1-w).
+func mediaRatio(w float64) float64 {
+	return w / (1 - w)
+}
+
+// mediaWeightedTokens tokenizes key with its media parts as units (see the comment at the top of
+// this file) and returns the tokens with their score. tok must be a local tokenizer: it is called
+// once per text segment.
+func mediaWeightedTokens(ctx *types.RoutingContext, tok tokenizer.Tokenizer, key string, media []types.MediaRef) ([]byte, *mediaScore, error) {
+	blockSize := prefixcacheindexer.BlockSize()
+	if blockSize <= 0 {
+		return nil, nil, fmt.Errorf("invalid prefix cache block size %d", blockSize)
+	}
+	tokens := make([]byte, 0, len(key))
+	spans := make([]mediaSpan, 0, len(media))
+	pos := 0
+	for _, ref := range media {
+		if ref.Start < pos || ref.End <= ref.Start || ref.End > len(key) {
+			return nil, nil, fmt.Errorf("media part [%d, %d) does not fit the prefix key of %d bytes after %d", ref.Start, ref.End, len(key), pos)
+		}
+		segment, err := tokenizeText(ctx, tok, key[pos:ref.Start])
+		if err != nil {
+			return nil, nil, err
+		}
+		tokens = padToBlock(append(tokens, segment...), blockSize)
+		start := len(tokens) / blockSize
+		tokens = padToBlock(binary.LittleEndian.AppendUint64(tokens, ref.ID), blockSize)
+		spans = append(spans, mediaSpan{start: start, end: len(tokens) / blockSize, ratio: mediaRatio(ref.Weight)})
+		pos = ref.End
+	}
+	segment, err := tokenizeText(ctx, tok, key[pos:])
+	if err != nil {
+		return nil, nil, err
+	}
+	tokens = append(tokens, segment...)
+	return tokens, newMediaScore(len(tokens)/blockSize, spans), nil
+}
+
+// padToBlock pads tokens with zero bytes to a multiple of blockSize. A character-tokenized key
+// never holds a zero byte (JSON escapes it), so padding cannot equal text.
+func padToBlock(tokens []byte, blockSize int) []byte {
+	for len(tokens)%blockSize != 0 {
+		tokens = append(tokens, 0)
+	}
+	return tokens
+}

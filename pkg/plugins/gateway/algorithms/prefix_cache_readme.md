@@ -136,6 +136,29 @@ router falls back to the global least-loaded pod across all ready pods. `load_ca
 (n−1)/√n standard deviations above the mean, so at `load_factor` 2 the first check cannot skip
 any pod in a pool of five or fewer.
 
+### Media URL weighting (optional)
+
+By default a chat request's `image_url`, `audio_url` and `video_url` parts are matched as text:
+the URL is a few dozen characters of the key, though the engine renders the media as hundreds
+or thousands of tokens, and a re-signed URL for the same file breaks the match. Setting
+`AIBRIX_PREFIX_CACHE_MEDIA_WEIGHT_IMAGE`, `_AUDIO` or `_VIDEO` matches the parts of that type in
+`messages[].content[]` as units instead:
+
+- **Identity.** A part matches only as a whole: its type, its normalized URL and its other
+  members, such as `detail`. Normalization lower-cases the scheme and host, drops the default
+  port, the fragment and the signature parameters of a recognized signed URL (S3 SigV4/V2, GCS
+  V4/V2, CloudFront, Azure SAS), and sorts the remaining query parameters. Other parameters are
+  kept, since they may select different content, and http and https stay apart. Only the match
+  uses the normalized URL; the request is forwarded as sent. Inline media (`data:` URIs, base64)
+  is matched as before.
+- **Score.** All the text together weighs 1 and a part of weight `w` adds `w / (1 − w)`, so a
+  single image of weight 0.25 takes 25% of the match score and two take 20% each. A part counts
+  only once all of it matches, so a URL that shares only its host earns nothing.
+
+The key text other policies read is unchanged. It applies only with a local tokenizer, so
+neither the remote tokenizer nor KV event sync mode uses it: the key is split at the media parts
+and each text segment is tokenized on its own, which would mean one remote call per segment.
+
 ## Configuration
 
 | Environment Variable | Description | Default |
@@ -150,6 +173,9 @@ any pod in a pool of five or fewer.
 | `AIBRIX_PREFIX_CACHE_ROUTING_PROMPT_FIELDS` | Top-level fields kept in the prompt text whatever their size. Setting it replaces the default list. Fields in `AIBRIX_PREFIX_CACHE_ROUTING_TRAILING_FIELDS` are kept anyway, so a custom list still keeps the default conversation fields and drops `system`, `instructions` and `instruct` unless it names them. The prompt text is read from every request body by shape; every other field is dropped, whatever its type or size, so a parameter that only later turns carry, such as `stop_token_ids` or `guided_grammar`, cannot break the prefix between turns. `images`, `audio` and `videos` are kept as prompt media when they hold an array or a string; an object there, such as OpenAI chat's `audio` voice settings, is dropped. The same fields, as plain text (`RoutingContext.Message`), feed prompt-size estimates (VTC, `PromptTokens`, config-profile `promptTokensGte`/`promptTokensLt`). They count `system`, `instructions`, role names and, while `AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS` is on, tool definitions as well as the messages, so a request with large tool schemas estimates more prompt tokens than the per-API extraction did. | `messages,input,prompt,contents,system,instructions,instruct,query,documents,questions,state,items` |
 | `AIBRIX_PREFIX_CACHE_ROUTING_TRAILING_FIELDS` | Top-level fields placed last in the prompt text, in this order, so a later turn extends an earlier one. `query` and `documents` come before the conversation, where RAG chat templates render documents. | `query,documents,messages,input,prompt,contents,state,questions,items` |
 | `AIBRIX_PREFIX_CACHE_ROUTING_IGNORED_FIELDS` | Top-level fields left out even when a prompt, trailing or media list would keep them. Unlisted fields are already dropped. | `(empty)` |
+| `AIBRIX_PREFIX_CACHE_MEDIA_WEIGHT_IMAGE`, `AIBRIX_PREFIX_CACHE_MEDIA_WEIGHT_AUDIO`, `AIBRIX_PREFIX_CACHE_MEDIA_WEIGHT_VIDEO` | Share of the match score one `image_url`, `audio_url` or `video_url` chat part takes when it is the request's only media, in `[0, 0.95]` (see [Media URL weighting](#media-url-weighting-optional)). `0` matches that part type as text. Malformed, negative or non-finite values are `0`; values above `0.95` are capped. Local tokenizer only. | `0` |
+| `AIBRIX_PREFIX_CACHE_MEDIA_URL_SORT_QUERY` | Sort the query parameters of a weighted media URL by name before matching. Parameters with the same name keep their order. | `true` |
+| `AIBRIX_PREFIX_CACHE_MEDIA_URL_DROP_QUERY` | Drop the whole query string of a weighted media URL before matching. Merges URLs whose query selects different content, such as a resize width, so enable it only when the query never does. | `false` |
 
 See [ENV_VARS.md](../ENV_VARS.md#load-balance-router-algorithmsload_balancego) for the
 load-imbalance gate's `AIBRIX_LOAD_BALANCE_IMBALANCE_FACTOR` /
