@@ -121,7 +121,7 @@ func CanRoute(routingCtx *types.RoutingContext, readyPods []*v1.Pod) bool {
 		return HasEligibleRoleset(readyPods)
 	}
 	promptLength, _ := routingCtx.PromptLength()
-	_, _, bucketPrefills, bucketDecodes, combined := bucketPDPods(routingCtx, readyPods, promptLength, true)
+	_, _, bucketPrefills, bucketDecodes, combined := bucketPDPods(routingCtx, readyPods, promptLength, true, nil)
 	return (len(bucketPrefills) > 0 && len(bucketDecodes) > 0) || len(combined) > 0
 }
 
