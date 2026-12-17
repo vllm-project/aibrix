@@ -307,7 +307,7 @@ func validateChatMessages(raw json.RawMessage) error {
 	}
 
 	var validationMsgs []rawChatMessageValidation
-	if err := json.Unmarshal(rawMsgs, &validationMsgs); err != nil {
+	if err := sonic.Unmarshal(rawMsgs, &validationMsgs); err != nil {
 		return fmt.Errorf("failed to parse messages: %w", err)
 	}
 

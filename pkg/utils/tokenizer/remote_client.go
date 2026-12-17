@@ -153,8 +153,14 @@ func (c *httpClient) Post(ctx context.Context, path string, request interface{})
 	url := c.baseURL + path
 
 	// A body that is already JSON is sent as built; anything else is marshaled.
-	jsonData, ok := request.(json.RawMessage)
-	if !ok {
+	// A plain []byte counts as JSON: marshaling it would send a base64 string.
+	var jsonData []byte
+	switch body := request.(type) {
+	case json.RawMessage:
+		jsonData = body
+	case []byte:
+		jsonData = body
+	default:
 		var err error
 		jsonData, err = sonic.Marshal(request)
 		if err != nil {
