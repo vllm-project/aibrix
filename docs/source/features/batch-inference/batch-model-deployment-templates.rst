@@ -109,8 +109,8 @@ Direct MDS Request Shape
 ------------------------
 
 The :ref:`Batch API example <batch_kubernetes_runtime>` uses an inline
-template and the ``Kubernetes`` runtime. The OpenAI SDK accepts the same
-configuration through ``extra_body``:
+template and profile for the ``KubernetesJob`` runtime. Pass this configuration
+to the OpenAI SDK through ``extra_body``.
 
 .. code-block:: python
 

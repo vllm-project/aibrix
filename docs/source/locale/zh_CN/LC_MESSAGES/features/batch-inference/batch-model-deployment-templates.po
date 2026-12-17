@@ -155,11 +155,11 @@ msgstr "直接 MDS 请求形态"
 #: ../../source/features/batch-inference/batch-model-deployment-templates.rst:111
 msgid ""
 "The :ref:`Batch API example <batch_kubernetes_runtime>` uses an inline "
-"template and the ``Kubernetes`` runtime. The OpenAI SDK accepts the same "
-"configuration through ``extra_body``:"
+"template and profile for the ``KubernetesJob`` runtime. Pass this "
+"configuration to the OpenAI SDK through ``extra_body``."
 msgstr ""
-":ref:`Batch API 示例 <batch_kubernetes_runtime>` 使用内联模板和 ``Kubernetes`` 运行时。使用 "
-"OpenAI SDK 时，可通过 ``extra_body`` 传入同一份配置。"
+":ref:`Batch API 示例 <batch_kubernetes_runtime>` 为 ``KubernetesJob`` "
+"运行时提供了内联模板和资源配置。使用 OpenAI SDK 时，可通过 ``extra_body`` 传入该配置。"
 
 #: ../../source/features/batch-inference/batch-model-deployment-templates.rst:165
 msgid ""

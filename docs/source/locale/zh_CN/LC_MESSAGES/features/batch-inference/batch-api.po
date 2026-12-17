@@ -435,60 +435,83 @@ msgstr "该 patch 会将 TOS 环境变量注入元数据服务 deployment。"
 msgid "Examples"
 msgstr "示例"
 
-#: ../../source/features/batch-inference/batch-api.rst:267
-msgid "End-to-End Example"
-msgstr "端到端示例"
+#: ../../source/features/batch-inference/batch-api.rst:276
+msgid "Submitting a batch with KubernetesJob"
+msgstr "使用 KubernetesJob 提交批次"
 
 #: ../../source/features/batch-inference/batch-api.rst:278
-msgid "**Choose a runtime**"
-msgstr "**选择运行时**"
-
-#: ../../source/features/batch-inference/batch-api.rst:280
 msgid ""
-"The following examples use the ``Kubernetes`` runtime. It creates a dedicated"
-" Deployment and Service for each batch. The model name in the input file "
-"alone does not connect the batch to a running model. If you omit the runtime "
-"or select ``External``, the batch driver needs a preconfigured inference "
-"endpoint. The default metadata service does not provide one, so it can accept"
-" a batch that later fails with ``inference_failed``."
+"These examples show the request format for the ``KubernetesJob`` runtime. "
+"Each Job runs a batch worker and an inference engine in the same Pod. An "
+"input file's model name alone does not select a running engine. Omitting the "
+"runtime or selecting ``External`` requires a preconfigured endpoint source. "
+"The default metadata service does not provide one, so an accepted batch can "
+"later fail with ``inference_failed``."
 msgstr ""
-"以下示例使用 ``Kubernetes`` 运行时，为每个批次创建独立的 Deployment 和 "
-"Service。仅在输入文件里填写模型名，无法让批次连接到已运行的模型。如果省略运行时或选择 ``External`` "
-"，批处理驱动需要预先配置推理端点。默认的元数据服务没有提供该端点，因此即使创建请求成功，批次仍可能在执行时以 ``inference_failed`` "
-"失败。"
+"以下示例展示 ``KubernetesJob`` 运行时的请求格式。每个 Job 在同一个 Pod "
+"中运行批处理工作进程和推理引擎。只在输入文件中填写模型名无法选中正在运行的引擎。省略运行时或选择 ``External`` "
+"时，需要预先配置端点来源。默认元数据服务未提供该配置，已受理的批次仍可能因 ``inference_failed`` 失败。"
 
-#: ../../source/features/batch-inference/batch-api.rst:287
-msgid "Check these prerequisites before submitting the batch."
+#: ../../source/features/batch-inference/batch-api.rst:285
+msgid "Check these prerequisites before submitting a batch."
 msgstr "提交批次前，请检查以下前提条件。"
 
-#: ../../source/features/batch-inference/batch-api.rst:289
+#: ../../source/features/batch-inference/batch-api.rst:287
 msgid ""
-"The metadata service runs with ``--enable-k8s-support``. Its service account "
-"can create and delete Deployments and Services and read Deployment status in "
-"the ``default`` namespace. Permissions for Kubernetes Jobs alone are "
-"insufficient for this runtime."
+"Enable Kubernetes support on the metadata service with ``--enable-k8s-"
+"support``. Run ``kubectl apply -k config/job`` from the repository root to "
+"create the worker service account and its RBAC rules."
 msgstr ""
-"元数据服务启动时启用了 ``--enable-k8s-support`` 。其服务账号可在 ``default`` 命名空间创建和删除 "
-"Deployment 与 Service，并读取 Deployment 状态。仅有 Kubernetes Job 的操作权限无法运行此示例。"
+"在元数据服务上通过 ``--enable-k8s-support`` 启用 Kubernetes 支持。在仓库根目录执行 ``kubectl apply "
+"-k config/job`` ，创建工作进程的服务账号及其 RBAC 规则。"
 
-#: ../../source/features/batch-inference/batch-api.rst:293
+#: ../../source/features/batch-inference/batch-api.rst:290
 msgid ""
-"A worker has one available NVIDIA GPU and can download the model from Hugging"
-" Face. The downloader needs write access to ``/root/models`` on the worker."
+"Configure shared file storage, such as S3, and a shared metastore, such as "
+"Redis. Both Pods must be able to reach them. Files stored only on the "
+"metadata service Pod are unavailable to the worker. For Redis in another "
+"namespace, set ``WORKER_REDIS_HOST`` to the Service's fully qualified DNS "
+"name."
 msgstr ""
-"工作节点有一张可用的 NVIDIA GPU，并能从 Hugging Face 下载模型。下载器需要对该节点的 ``/root/models`` "
-"目录有写入权限。"
+"配置共享文件存储（例如 S3）和共享元数据存储（例如 Redis），并确保两个 Pod 均可访问。工作进程无法访问仅保存在元数据服务 Pod "
+"中的文件。如果 Redis 位于其他命名空间，请将 ``WORKER_REDIS_HOST`` 设为该 Service 的完整 DNS 名称。"
+
+#: ../../source/features/batch-inference/batch-api.rst:294
+msgid ""
+"Provide one available NVIDIA GPU and access to Hugging Face from the engine "
+"Pod."
+msgstr "确保有一张可用的 NVIDIA GPU，且引擎 Pod 可访问 Hugging Face。"
 
 #: ../../source/features/batch-inference/batch-api.rst:297
 msgid ""
 "Save :download:`kubernetes-runtime.json <../../../../samples/batch"
-"/kubernetes-runtime.json>` in your working directory. The inline template "
-"avoids a registry lookup. Use the same ``aibrix.model`` value in each "
-"request's ``body.model``."
+"/kubernetes-runtime.json>` in your working directory. It includes the model "
+"template and a profile using default settings, so no registry lookup is "
+"needed. Match each request's ``body.model`` to ``aibrix.model``."
 msgstr ""
 "将 :download:`kubernetes-runtime.json <../../../../samples/batch/kubernetes-"
-"runtime.json>` 保存到工作目录。示例使用内联模板，无需查询模板注册表。每条请求的 ``body.model`` 都应与 "
-"``aibrix.model`` 一致。"
+"runtime.json>` 保存到工作目录。该文件包含模型模板和使用默认设置的资源配置，无需查询注册表。每条请求的 ``body.model`` 都应与"
+" ``aibrix.model`` 一致。"
+
+#: ../../source/features/batch-inference/batch-api.rst:304
+msgid ""
+"Check the worker logs and the final request counts before using the results. "
+"A worker missing its output file IDs can receive successful inference "
+"responses but fail to persist them. The batch can remain ``in_progress`` with"
+" zero completed requests."
+msgstr ""
+"使用结果前，请检查工作进程日志和最终请求计数。工作进程缺少输出文件 ID 时，即使推理成功，也可能无法保存结果。批次可能一直处于 "
+"``in_progress`` 状态，已完成请求数保持为零。"
+
+#: ../../source/features/batch-inference/batch-api.rst:309
+msgid ""
+"The separate ``Kubernetes`` runtime creates a Deployment and Service. A "
+"mismatch between the download directory and the engine's model path can "
+"prevent startup. If requests return HTTP 404, compare the dispatched model "
+"name with the name the engine serves."
+msgstr ""
+"另一种运行时 ``Kubernetes`` 会创建 Deployment 和 "
+"Service。下载目录与引擎使用的模型路径不一致时，引擎可能无法启动。若请求返回 HTTP 404，请比对实际发送的模型名和引擎提供的模型名。"
 
 #: ../../source/features/batch-inference/batch-api.rst:271
 msgid "**Step 1: Prepare Input File**"

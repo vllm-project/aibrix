@@ -1,7 +1,8 @@
 {
   "aibrix": {
     "model": "qwen-chat",
-    "runtime": {"target": "Kubernetes"},
+    "runtime": {"target": "KubernetesJob"},
+    "profile": {"name": "single-gpu", "spec": {}},
     "model_template": {
       "name": "qwen-chat",
       "spec": {
