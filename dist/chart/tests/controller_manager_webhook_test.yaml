@@ -1,0 +1,59 @@
+suite: Test Controller Manager Webhook Wiring
+templates:
+  - controller-manager/deployment.yaml
+  - webhook/secret.yaml
+tests:
+  - it: should not require the webhook cert Secret when the webhook is disabled
+    set:
+      webhook.enable: false
+    documentSelector:
+      path: metadata.name
+      value: RELEASE-NAME-aibrix-controller-manager
+    asserts:
+      - notExists:
+          path: spec.template.spec.volumes
+      - notExists:
+          path: spec.template.spec.containers[0].volumeMounts
+      - notExists:
+          path: spec.template.spec.containers[0].ports
+
+  - it: should pass --disable-webhook when the webhook is disabled
+    set:
+      webhook.enable: false
+    documentSelector:
+      path: metadata.name
+      value: RELEASE-NAME-aibrix-controller-manager
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --disable-webhook
+
+  - it: should not render the webhook cert Secret when the webhook is disabled
+    set:
+      webhook.enable: false
+    template: webhook/secret.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: should mount the webhook cert Secret and not disable the webhook by default
+    template: controller-manager/deployment.yaml
+    documentSelector:
+      path: metadata.name
+      value: RELEASE-NAME-aibrix-controller-manager
+    asserts:
+      - equal:
+          path: spec.template.spec.volumes[0].name
+          value: cert
+      - equal:
+          path: spec.template.spec.volumes[0].secret.secretName
+          value: aibrix-webhook-server-cert
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts[0].mountPath
+          value: /tmp/k8s-webhook-server/serving-certs
+      - equal:
+          path: spec.template.spec.containers[0].ports[0].containerPort
+          value: 9443
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --disable-webhook
