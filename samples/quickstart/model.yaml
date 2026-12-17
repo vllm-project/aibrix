@@ -68,7 +68,8 @@ spec:
               path: /health
               port: 8000
               scheme: HTTP
-            failureThreshold: 30
+            # Allow up to 10 minutes for a cold model download and compilation.
+            failureThreshold: 120
             periodSeconds: 5
             successThreshold: 1
             timeoutSeconds: 1
