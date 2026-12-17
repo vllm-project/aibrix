@@ -475,6 +475,24 @@ msgid ""
 msgstr ""
 "以逗号分隔的顶层字段，即使 prompt、尾部或媒体列表本会保留它们，也会被排除。未列入其他列表的字段本来就会被丢弃，因此默认值为空。对于本项和另外两个字段列表，未设置或为空时保留默认值：列表只能被替换，不能被清空。"
 
+msgid "``AIBRIX_PREFIX_CACHE_MEDIA_WEIGHT_IMAGE``, ``AIBRIX_PREFIX_CACHE_MEDIA_WEIGHT_AUDIO`` and ``AIBRIX_PREFIX_CACHE_MEDIA_WEIGHT_VIDEO``"
+msgstr "``AIBRIX_PREFIX_CACHE_MEDIA_WEIGHT_IMAGE``、``AIBRIX_PREFIX_CACHE_MEDIA_WEIGHT_AUDIO`` 和 ``AIBRIX_PREFIX_CACHE_MEDIA_WEIGHT_VIDEO``"
+
+msgid "Share of the match score one ``image_url``, ``audio_url`` or ``video_url`` chat part takes when it is the request's only media, between ``0`` and ``0.95``. All the text together weighs 1 and a part of weight ``w`` adds ``w / (1 - w)``, so one image at ``0.25`` takes 25% and two take 20% each. A weighted part matches only as a whole, by its type, its URL and its other members such as ``detail``, so a URL that shares only its host earns nothing. Before matching, the URL's scheme and host are lower-cased, the default port and fragment dropped, and the signature of a recognized signed URL (S3, GCS, CloudFront, Azure SAS) removed, so a re-signed URL for the same file still matches; the request is forwarded as sent. ``0`` matches the part as text, as before. Applies only with a local tokenizer, not with the remote tokenizer or KV event sync."
+msgstr "当请求中只有这一个媒体部分时，单个 ``image_url``、``audio_url`` 或 ``video_url`` 聊天部分在匹配分数中所占的比例，取值在 ``0`` 到 ``0.95`` 之间。所有文本合计权重为 1，权重为 ``w`` 的部分额外增加 ``w / (1 - w)``，因此权重为 ``0.25`` 的一张图片占 25%，两张图片各占 20%。加权的部分只能整体匹配，依据其类型、URL 以及 ``detail`` 等其他成员，因此仅主机名相同的 URL 不会获得任何分数。匹配前，URL 的协议和主机名会转为小写，默认端口和片段会被去除，可识别的签名 URL（S3、GCS、CloudFront、Azure SAS）的签名参数也会被移除，因此同一文件重新签名后的 URL 仍能匹配；请求本身按原样转发。设为 ``0`` 时，该部分仍按文本匹配，与之前相同。仅在使用本地分词器时生效，不适用于远程分词器或 KV 事件同步。"
+
+msgid "``AIBRIX_PREFIX_CACHE_MEDIA_URL_SORT_QUERY``"
+msgstr "``AIBRIX_PREFIX_CACHE_MEDIA_URL_SORT_QUERY``"
+
+msgid "Sort the remaining query parameters of a weighted media URL by name before matching."
+msgstr "匹配前，按名称对加权媒体 URL 的其余查询参数排序。"
+
+msgid "``AIBRIX_PREFIX_CACHE_MEDIA_URL_DROP_QUERY``"
+msgstr "``AIBRIX_PREFIX_CACHE_MEDIA_URL_DROP_QUERY``"
+
+msgid "Drop the whole query string of a weighted media URL before matching. This merges URLs whose query selects different content, such as a resize width, so enable it only when the query never does."
+msgstr "匹配前丢弃加权媒体 URL 的整个查询字符串。这会合并查询参数选择不同内容（例如缩放宽度）的 URL，因此仅当查询参数从不影响内容时才启用。"
+
 #: ../../source/features/gateway-routing/prefix-cache-aware-routing.rst:115
 msgid "``AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER``"
 msgstr "``AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER``"

@@ -146,6 +146,23 @@ type promptState struct {
 	tokens []int
 	// prefixTokens caches the prefix-cache router's tokens, see PrefixTokens.
 	prefixTokens []byte
+	// prefixScore maps a match depth of prefixTokens to a percentage, see PrefixMatchScore.
+	prefixScore func(depth int) int
+	// prefixMedia holds the weighted media parts of the prefix-match key, see PrefixMedia.
+	prefixMedia []MediaRef
+}
+
+// MediaRef is one media URL part of a chat message, such as an image_url part, located in the
+// prefix-match key (PrefixText). The prefix-cache router matches it as one unit, by ID, and
+// credits its weight only when the whole part matches.
+type MediaRef struct {
+	// Start and End are the byte range of the part object in the key.
+	Start, End int
+	// ID hashes the part's identity: its type, its normalized URL and its other members.
+	ID uint64
+	// Weight is the share of the match score the part takes when it is the request's only
+	// media, in (0, 1).
+	Weight float64
 }
 
 // routeDecision is the hand-off of a routing outcome from the goroutine that
@@ -498,6 +515,31 @@ func (r *RoutingContext) SetPrefixTokens(tokens []byte) {
 	// A new tokenization invalidates any match computed from the previous tokens.
 	r.SetSeededPrefixMatch(nil)
 	r.prompt.prefixTokens = tokens
+	r.prompt.prefixScore = nil
+}
+
+// SetPrefixTokensScored is SetPrefixTokens for tokens whose match depths are scored by score
+// instead of by the share of blocks matched.
+func (r *RoutingContext) SetPrefixTokensScored(tokens []byte, score func(depth int) int) {
+	r.SetPrefixTokens(tokens)
+	r.prompt.prefixScore = score
+}
+
+// PrefixMatchScore returns the score stored with the prefix tokens by SetPrefixTokensScored:
+// the match percentage of a depth, in blocks. It is nil for tokens scored by the share of
+// blocks matched.
+func (r *RoutingContext) PrefixMatchScore() func(depth int) int {
+	return r.prompt.prefixScore
+}
+
+// PrefixMedia returns the weighted media parts of the prefix-match key, in key order.
+func (r *RoutingContext) PrefixMedia() []MediaRef {
+	return r.prompt.prefixMedia
+}
+
+// SetPrefixMedia records the weighted media parts of the prefix-match key.
+func (r *RoutingContext) SetPrefixMedia(media []MediaRef) {
+	r.prompt.prefixMedia = media
 }
 
 // PromptLength returns the length of the prompt of the request.
