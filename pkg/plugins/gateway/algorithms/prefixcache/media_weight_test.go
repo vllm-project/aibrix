@@ -429,3 +429,76 @@ func BenchmarkMediaScore(b *testing.B) {
 		}
 	})
 }
+
+func TestMediaScore_MediaMatched(t *testing.T) {
+	s := newMediaScore(30, []mediaSpan{{5, 7, mediaRatio(0.25)}, {15, 17, mediaRatio(0.75)}})
+	for depth, want := range map[int]int{0: 0, 5: 0, 6: 0, 7: 1, 16: 1, 17: 2, 30: 2} {
+		assert.Equal(t, want, s.mediaMatched(depth), "depth %d", depth)
+	}
+}
+
+func TestPrefixCacheMediaWeighting_Logs(t *testing.T) {
+	router, pods := newMediaTestRouter(t)
+	_, err := router.Route(mediaCtx(t, "r1", chatWithImage("What animal is this?", "https://x.com/cat.jpg?X-Amz-Date=1&X-Amz-Signature=a")), pods)
+	require.NoError(t, err)
+
+	logs := capturePrebleKlog(t, "4")
+	// The same image, re-signed: the target held it.
+	_, err = router.Route(mediaCtx(t, "r2", chatWithImage("What color is it?", "https://x.com/cat.jpg?X-Amz-Date=2&X-Amz-Signature=b")), pods)
+	require.NoError(t, err)
+	// Another image: the target held only the text before it.
+	_, err = router.Route(mediaCtx(t, "r3", chatWithImage("What color is it?", "https://x.com/dog.jpg")), pods)
+	require.NoError(t, err)
+	// No media.
+	plain := types.NewRoutingContext(context.Background(), RouterPrefixCache, "m1", "just text", "r4", "")
+	_, err = router.Route(plain, pods)
+	require.NoError(t, err)
+
+	lines := strings.Split(logs(), "\n")
+	line := func(event, requestID string) string {
+		for _, l := range lines {
+			if strings.Contains(l, `"`+event+`"`) && strings.Contains(l, `request_id="`+requestID+`"`) {
+				return l
+			}
+		}
+		return ""
+	}
+	route2 := line("prefix_cache_route", "r2")
+	assert.Contains(t, route2, "media_weighted=true")
+	assert.Contains(t, route2, "media_parts=1")
+	match2 := line("prefix_cache_media_match", "r2")
+	assert.Contains(t, match2, "media_parts=1")
+	assert.Contains(t, match2, "matched_media_parts=1", "the re-signed image was held")
+	match3 := line("prefix_cache_media_match", "r3")
+	assert.Contains(t, match3, "matched_media_parts=0", "another image on the same host is not held")
+	route4 := line("prefix_cache_route", "r4")
+	assert.Contains(t, route4, "media_weighted=false")
+	assert.Contains(t, route4, "media_parts=0")
+	assert.Empty(t, line("prefix_cache_media_match", "r4"), "no media, no media line")
+}
+
+func TestPrefixCacheMediaWeighting_MediaMatchOnlyAtV4(t *testing.T) {
+	router, pods := newMediaTestRouter(t)
+	logs := capturePrebleKlog(t, "0")
+	_, err := router.Route(mediaCtx(t, "r1", chatWithImage("What animal is this?", "https://x.com/cat.jpg")), pods)
+	require.NoError(t, err)
+	out := logs()
+	assert.Contains(t, out, "media_weighted=true", "the route line carries the media fields at the default level")
+	assert.NotContains(t, out, "prefix_cache_media_match", "the extra lookup runs only at V(4)")
+}
+
+func TestPrefixCacheMediaWeighting_WeighsMedia(t *testing.T) {
+	router, _ := newMediaTestRouter(t)
+	withMedia := mediaCtx(t, "r1", chatWithImage("What is this?", "https://x.com/a.jpg"))
+	assert.True(t, router.weighsMedia(withMedia))
+	assert.Equal(t, 1, router.weightedMediaParts(withMedia))
+
+	noMedia := types.NewRoutingContext(context.Background(), RouterPrefixCache, "m1", "text", "r2", "")
+	assert.False(t, router.weighsMedia(noMedia))
+	assert.Zero(t, router.weightedMediaParts(noMedia))
+
+	remote := router
+	remote.tokenizerPool = &mockTokenizerPool{tokenizer: router.tokenizer}
+	assert.False(t, remote.weighsMedia(withMedia), "a remote tokenizer matches media as text")
+	assert.Zero(t, remote.weightedMediaParts(withMedia))
+}

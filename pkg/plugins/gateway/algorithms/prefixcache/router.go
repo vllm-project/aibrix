@@ -487,7 +487,9 @@ func (p *prefixCacheRouter) tokenize(ctx *types.RoutingContext, readyPodList typ
 			return p.tokenizeMediaWeighted(ctx, media)
 		}
 		// A remote tokenizer would be called once per text segment, so media weighting needs a
-		// local one. The request is matched as plain text.
+		// local one. The key builder records no media when this router tokenizes remotely
+		// (util.mediaWeightsFromEnv); this guards a builder configured otherwise. The request is
+		// matched as plain text.
 		remoteTokenizerMediaOnce.Do(func() {
 			klog.InfoS("prefix-cache media weighting needs a local tokenizer; requests with media are matched as plain text while the remote tokenizer is on")
 		})
@@ -513,6 +515,47 @@ func (p *prefixCacheRouter) tokenizeMediaWeighted(ctx *types.RoutingContext, med
 	}
 	ctx.SetPrefixTokensScored(tokens, score.scorer)
 	return tokens, nil
+}
+
+// weighsMedia reports whether the request's prefix tokens weigh its media parts, the choice
+// tokenize makes: the request has weighted media and the tokenizer is local.
+func (p *prefixCacheRouter) weighsMedia(ctx *types.RoutingContext) bool {
+	return len(ctx.PrefixMedia()) > 0 && p.tokenizerPool == nil
+}
+
+// weightedMediaParts returns how many media parts the request's prefix tokens weigh.
+func (p *prefixCacheRouter) weightedMediaParts(ctx *types.RoutingContext) int {
+	if !p.weighsMedia(ctx) {
+		return 0
+	}
+	return len(ctx.PrefixMedia())
+}
+
+// logMediaMatch logs at V(4) how much of a media-weighted request the target pod already held:
+// its matched blocks and how many media parts they cover in full. The index reports a match as
+// a percentage, from which the media parts cannot be told apart when each holds under 1% of the
+// score, so this looks the target up again for its depth. That costs a second walk of the index
+// for the target (about 0.2ms for 256 images), so it runs only when V(4) is on. Call it before
+// the request is indexed on the target.
+func (p *prefixCacheRouter) logMediaMatch(ctx *types.RoutingContext, tokens []byte, targetPod *v1.Pod) {
+	if !klog.V(4).Enabled() || !p.weighsMedia(ctx) {
+		return
+	}
+	_, score, err := mediaWeightedTokens(ctx, p.tokenizer, ctx.PrefixText(), ctx.PrefixMedia())
+	if err != nil {
+		return
+	}
+	key := utils.GeneratePodKey(targetPod.Namespace, targetPod.Name)
+	depths, _ := p.prefixCacheIndexer.MatchPrefixScored(tokens, ctx.Model, map[string]struct{}{key: {}}, func(depth int) int { return depth })
+	depth := depths[key]
+	klog.V(4).InfoS("prefix_cache_media_match",
+		"request_id", ctx.RequestID,
+		"target_pod", targetPod.Name,
+		"prefix_overlap_pct", score.percent(depth),
+		"media_parts", len(score.media),
+		"matched_media_parts", score.mediaMatched(depth),
+		"matched_blocks", depth,
+		"blocks", score.blocks)
 }
 
 func (p prefixCacheRouter) Route(ctx *types.RoutingContext, readyPodList types.PodList) (string, error) {
@@ -586,6 +629,7 @@ func (p prefixCacheRouter) routeOriginal(ctx *types.RoutingContext, readyPodList
 	}
 
 	targetPodKey := utils.GeneratePodKey(targetPod.Namespace, targetPod.Name)
+	p.logMediaMatch(ctx, tokens, targetPod)
 	if len(prefixHashes) > 0 {
 		p.prefixCacheIndexer.AddPrefix(prefixHashes, ctx.Model, targetPodKey)
 	}
@@ -601,6 +645,8 @@ func (p prefixCacheRouter) routeOriginal(ctx *types.RoutingContext, readyPodList
 		"selection", selection,
 		"cache_hit", selection == selectionPrefixMatch,
 		"prefix_overlap_pct", matchPercent,
+		"media_weighted", p.weighsMedia(ctx),
+		"media_parts", p.weightedMediaParts(ctx),
 		"request_count", podRequestCount[targetPodKey])
 	recordRoutingDecision(ctx.Model, matchPercent, false)
 	if selection != "" {
@@ -629,8 +675,11 @@ func (p prefixCacheRouter) PostRouteUpdate(ctx *types.RoutingContext, readyPodLi
 		klog.InfoS("prefix_cache_route",
 			"request_id", ctx.RequestID,
 			"target_pod", targetPod.Name,
-			"prefix_overlap_pct", matchPercent)
+			"prefix_overlap_pct", matchPercent,
+			"media_weighted", p.weighsMedia(ctx),
+			"media_parts", p.weightedMediaParts(ctx))
 	}
+	p.logMediaMatch(ctx, tokens, targetPod)
 
 	if len(prefixHashes) > 0 {
 		p.prefixCacheIndexer.AddPrefix(prefixHashes, ctx.Model, targetPodKey)

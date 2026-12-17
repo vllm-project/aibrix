@@ -160,7 +160,13 @@ or thousands of tokens, and a re-signed URL for the same file breaks the match. 
 
 The key text other policies read is unchanged. It applies only with a local tokenizer, so
 neither the remote tokenizer nor KV event sync mode uses it: the key is split at the media parts
-and each text segment is tokenized on its own, which would mean one remote call per segment.
+and each text segment is tokenized on its own, which would mean one remote call per segment. With
+either of them on, the gateway does not look for media parts at all.
+
+Each `prefix_cache_route` log line carries `media_weighted` and `media_parts`, the weighted media
+parts of the request. At `-v=4` a `prefix_cache_media_match` line also gives, for the chosen pod,
+`matched_media_parts`, `matched_blocks` and `blocks`, so text affinity and media affinity can be
+told apart; it looks the pod up a second time, so it is off at the default level.
 
 ## Configuration
 
