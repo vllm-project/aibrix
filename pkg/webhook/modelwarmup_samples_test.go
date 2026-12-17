@@ -65,7 +65,7 @@ func TestModelWarmupSamples(t *testing.T) {
 	require.NotEmpty(t, vllm.Spec.Custom.InitContainers)
 
 	sglang := samples["samples/modelwarmup/sglang-qwen-warmup.yaml"]
-	require.Equal(t, "lmsysorg/sglang:v0.5.5.post3", sglang.Spec.ImagePreload.Images[0].Image)
+	require.Equal(t, "lmsysorg/sglang:v1.0.0", sglang.Spec.ImagePreload.Images[0].Image)
 	require.Contains(t, sglang.Spec.Custom.Containers[0].Args, "Qwen/Qwen3-0.6B")
 	require.NotEmpty(t, sglang.Spec.Custom.InitContainers)
 

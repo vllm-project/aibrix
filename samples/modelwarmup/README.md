@@ -27,7 +27,7 @@ target pools or mount host paths they do not administer.
 The lightweight samples use public `busybox:1.36`,
 `aibrix/runtime:v0.8.0`, `nvidia/cuda:12.4.1-base-ubuntu22.04`, and
 `sshleifer/tiny-gpt2`. The opt-in engine examples use
-`vllm/vllm-openai:v0.30.0`, `lmsysorg/sglang:v0.5.5.post3`, and
+`vllm/vllm-openai:v0.30.0`, `lmsysorg/sglang:v1.0.0`, and
 `Qwen/Qwen3-0.6B`. Production users should pin image and model digests and use
 their registry and artifact credentials as appropriate.
 

@@ -13,7 +13,7 @@ spec:
         resource-pool.aibrix.ai/name: latency-pool
   imagePreload:
     images:
-    - image: lmsysorg/sglang:v0.5.5.post3
+    - image: lmsysorg/sglang:v1.0.0
       imagePullPolicy: IfNotPresent
       command: ["python3", "-c"]
       args: ["import sglang; print(sglang.__version__)"]

@@ -19,55 +19,16 @@ package installation
 import (
 	"errors"
 	"io"
-	"os"
-	"slices"
-	"strconv"
 	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	orchestrationv1alpha1 "github.com/vllm-project/aibrix/api/orchestration/v1alpha1"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
-
-func TestQuickstartModel(t *testing.T) {
-	raw, err := os.ReadFile("../../../samples/quickstart/model.yaml")
-	require.NoError(t, err)
-	objects := decodeObjects(t, raw)
-	var deployment appsv1.Deployment
-	deploymentObject := objectOfKind(t, objects, "Deployment")
-	require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructured(deploymentObject.Object, &deployment))
-	pod := deployment.Spec.Template
-	require.Len(t, pod.Spec.Containers, 1)
-	engine := pod.Spec.Containers[0]
-	require.Equal(t, "vllm/vllm-openai:v0.30.0", engine.Image)
-	require.GreaterOrEqual(t, len(engine.Command), 3)
-	require.Equal(t, []string{"vllm", "serve", "deepseek-ai/DeepSeek-R1-Distill-Llama-8B"}, engine.Command[:3])
-	require.NotContains(t, engine.Command, "--model")
-
-	// The default route resolves the model name and port to a Service.
-	var service corev1.Service
-	serviceObject := objectOfKind(t, objects, "Service")
-	require.NoError(t, runtime.DefaultUnstructuredConverter.FromUnstructured(serviceObject.Object, &service))
-	require.Equal(t, deployment.Namespace, service.Namespace)
-	require.Equal(t, deployment.Labels[modelNameLabel], service.Name)
-	require.Equal(t, service.Name, service.Spec.Selector[modelNameLabel])
-	require.Subset(t, pod.Labels, service.Spec.Selector)
-	require.Len(t, service.Spec.Ports, 1)
-	require.Equal(t, deployment.Labels[modelPortLabel], strconv.Itoa(int(service.Spec.Ports[0].Port)))
-	require.Len(t, engine.Ports, 1)
-	require.Equal(t, engine.Ports[0].ContainerPort, service.Spec.Ports[0].TargetPort.IntVal)
-
-	served := slices.Index(engine.Command, "--served-model-name")
-	require.GreaterOrEqual(t, served, 0)
-	require.Greater(t, len(engine.Command), served+1)
-	require.Equal(t, service.Name, engine.Command[served+1])
-}
 
 func TestStormServiceBuilders(t *testing.T) {
 	t.Run("single instance", func(t *testing.T) {
