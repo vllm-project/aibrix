@@ -471,6 +471,9 @@ func (k *kvSyncPrefixCacheRouter) tokenize(ctx *types.RoutingContext, readyPodLi
 		if ctx.Context != nil && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		if klog.V(4).Enabled() {
+			logRequestTokens(ctx, tokens)
+		}
 		return tokens, nil
 	})
 }
@@ -496,7 +499,24 @@ func (k *kvSyncPrefixCacheRouter) tokenizePromptText(ctx *types.RoutingContext, 
 		recordTokenizeSkipped(ctx, skipReasonTokenizeError)
 		return nil, nil
 	}
+	if klog.V(4).Enabled() {
+		logRequestTokens(ctx, tokens)
+	}
 	return tokens, nil
+}
+
+// logRequestTokens logs the token ids the gateway matches a request by, to
+// compare with the token ids of the engine's BlockStored events.
+func logRequestTokens(ctx *types.RoutingContext, tokens []byte) {
+	if len(tokens) == 0 {
+		return
+	}
+	klog.InfoS("kv_sync tokenize",
+		"request_id", ctx.RequestID,
+		"model", ctx.Model,
+		"path", utils.PathWithoutQuery(ctx.ReqPath),
+		"token_count", len(tokens)/4,
+		"token_ids", tokenizer.ByteArrayToUint32(tokens))
 }
 
 // Route handles KV sync routing with clean implementation
