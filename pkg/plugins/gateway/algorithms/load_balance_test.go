@@ -553,6 +553,41 @@ func TestLoadBalanceScoreAll_QueuedRequestsWeighted(t *testing.T) {
 	assert.InDelta(t, (4+0.5*6)/2.0, scores[0], 1e-9)
 }
 
+func TestLoadBalancePrefersServingSignalsQueue(t *testing.T) {
+	restore := types.DefaultRoutingOverrides()
+	next := *restore
+	next.LoadBalance.QueuedWeight = 1
+	types.SetDefaultRoutingOverrides(&next)
+	t.Cleanup(func() { types.SetDefaultRoutingOverrides(restore) })
+
+	for _, tc := range []struct {
+		name     string
+		port     string
+		standard float64
+		want     float64
+	}{
+		{"configured", "9464", 7, 7},
+		{"valid zero", "9464", 0, 0},
+		{"invalid sample", "9464", math.NaN(), 2},
+		{"disabled", "", 7, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := makeLBPod("p1", "1.1.1.1")
+			pod.Labels = map[string]string{"model.aibrix.ai/serving-signals-port": tc.port}
+			pm := lbPodMetrics(0, 1, 0)
+			pm[metrics.NumRequestsWaiting] = &metrics.SimpleMetricValue{Value: 2}
+			pm[metrics.ModelServingRequestsQueued] = &metrics.SimpleMetricValue{Value: tc.standard}
+			c := cache.NewWithPodsMetricsForTest([]*v1.Pod{pod}, "m1", map[string]map[string]metrics.MetricValue{"p1": pm})
+			r := &loadBalanceRouter{cache: c}
+			ctx := types.NewRoutingContext(context.Background(), RouterLoadBalance, "m1", "input", "req1", "")
+			scores, _, err := r.ScoreAll(ctx, podsFromCache(c))
+			require.NoError(t, err)
+			require.Equal(t, []float64{tc.want}, scores)
+			require.Equal(t, 2.0, r.queuedRequests(pod, "m1", time.Now().Add(2*cache.RoutingMetricStaleThreshold())))
+		})
+	}
+}
+
 // TestGetTargetPodListOnLoadImbalance tests the relative load-gate logic
 func TestGetTargetPodListOnLoadImbalance(t *testing.T) {
 	tests := []struct {

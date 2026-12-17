@@ -25,9 +25,12 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/vllm-project/aibrix/pkg/cache"
+	"github.com/vllm-project/aibrix/pkg/constants"
 	"github.com/vllm-project/aibrix/pkg/metrics"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
@@ -664,6 +667,57 @@ func TestVTCBasic_ScoreAll(t *testing.T) {
 	}
 
 	assert.Equal(t, types.PolarityLeast, router.Polarity())
+}
+
+func TestVTCBasicUsesServingSignalsRunningRequests(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		configured bool
+		standard   []float64
+		want       int
+	}{
+		{name: "prefers standard", configured: true, standard: []float64{10, 5}, want: 1},
+		{name: "uses standard zero", configured: true, standard: []float64{5, 0}, want: 1},
+		{name: "falls back when missing", configured: true, want: 0},
+		{name: "falls back when invalid", configured: true, standard: []float64{math.NaN(), 8}, want: 0},
+		{name: "uses native when disabled", standard: []float64{10, 5}, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pods := createTestPodsForMetrics(2)
+			podMetrics := make(map[string]map[string]metrics.MetricValue)
+			for i, pod := range pods {
+				if tc.configured {
+					pod.Labels = map[string]string{constants.ModelLabelServingSignalsPort: "9464"}
+				}
+				values := map[string]metrics.MetricValue{
+					metrics.NumRequestsRunning: &metrics.SimpleMetricValue{Value: []float64{2, 8}[i]},
+				}
+				if tc.standard != nil {
+					values[metrics.ModelServingRequestsRunning] = &metrics.SimpleMetricValue{Value: tc.standard[i]}
+				}
+				podMetrics[pod.Name] = values
+			}
+			router := newTrackerTestRouter()
+			router.cache = cache.NewWithPodsMetricsForTest(pods, "model1", podMetrics)
+			ctx := types.NewRoutingContext(context.Background(), RouterVTCBasic, "model1", "hello", "req", "user1")
+			defer ctx.Delete()
+			overrides := *types.DefaultRoutingOverrides()
+			overrides.VTC.MaxPodLoad = 10
+			overrides.VTC.FairnessWeight = 0
+			overrides.VTC.UtilizationWeight = 1
+			ctx.SetRoutingOverrides(&overrides)
+			ready := NewSimplePodList(pods)
+
+			scores, scored, err := router.ScoreAll(ctx, ready)
+			require.NoError(t, err)
+			require.Equal(t, []bool{true, true}, scored)
+			assert.Less(t, scores[tc.want], scores[1-tc.want])
+
+			_, err = router.Route(ctx, ready)
+			require.NoError(t, err)
+			require.Equal(t, pods[tc.want].Name, ctx.TargetPod().Name)
+		})
+	}
 }
 
 func createTestPodsForMetrics(count int) []*v1.Pod {

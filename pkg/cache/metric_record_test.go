@@ -26,10 +26,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	modelv1alpha1 "github.com/vllm-project/aibrix/api/model/v1alpha1"
+	"github.com/vllm-project/aibrix/pkg/constants"
 	"github.com/vllm-project/aibrix/pkg/metrics"
 	"github.com/vllm-project/aibrix/pkg/utils"
 	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
 )
 
@@ -143,6 +147,188 @@ func TestMetricRecordsDoNotSurvivePodUIDReplacement(t *testing.T) {
 	require.NoError(t, c.updatePodRecord(meta, "model", metrics.KVCacheUsagePerc, metrics.PodModelMetricScope, &metrics.SimpleMetricValue{Value: 0.2}))
 	_, err = c.GetMetricRecordByPodModel(old.Name, old.Namespace, "model", metrics.KVCacheUsagePerc)
 	require.ErrorAs(t, err, &missing)
+}
+
+func TestWorkerCollectsServingSignalsIndependently(t *testing.T) {
+	native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "# TYPE sglang:num_queue_reqs gauge\nsglang:num_queue_reqs{model_name=\"model\"} 2\n")
+	}))
+	t.Cleanup(native.Close)
+	var calls, mode atomic.Int32
+	exporter := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		switch mode.Load() {
+		case 1:
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		case 2:
+			fmt.Fprint(w, "# TYPE gen_ai_server_request_running gauge\ngen_ai_server_request_running 4\n")
+			return
+		case 3:
+			<-r.Context().Done()
+			return
+		}
+		fmt.Fprint(w, `# TYPE gen_ai_server_request_queued gauge
+gen_ai_server_request_queued{dp_rank="0",tp_rank="0",priority=""} 3
+gen_ai_server_request_queued{dp_rank="0",tp_rank="1",priority=""} 3
+gen_ai_server_request_queued{dp_rank="1",tp_rank="2",priority=""} 7
+gen_ai_server_request_queued{dp_rank="1",tp_rank="2",priority="1"} 5
+# TYPE gen_ai_server_request_running gauge
+gen_ai_server_request_running 4
+`)
+		for _, name := range []string{metrics.ModelServingRequestDurationSeconds, metrics.ModelServingTimeToFirstTokenSeconds, metrics.ModelServingTimePerOutputTokenSeconds} {
+			fmt.Fprintf(w, "# TYPE %[1]s histogram\n%[1]s_bucket{le=\"+Inf\"} 2\n%[1]s_sum 0.5\n%[1]s_count 2\n", name)
+		}
+	}))
+	t.Cleanup(exporter.Close)
+	_, nativePort, err := net.SplitHostPort(native.Listener.Addr().String())
+	require.NoError(t, err)
+	_, exporterPort, err := net.SplitHostPort(exporter.Listener.Addr().String())
+	require.NoError(t, err)
+	pod := newReadyMetricsPod("signals", "uid-signals")
+	pod.Status.PodIP = "127.0.0.1"
+	pod.Labels[MetricPortLabel] = nativePort
+	pod.Labels["model.aibrix.ai/engine"] = metrics.EngineNameSGLang
+	c := NewForTest()
+	c.addPod(pod.Pod)
+	scrape := func() {
+		meta, ok := c.metaPods.Load(utils.GeneratePodKey(pod.Namespace, pod.Name))
+		require.True(t, ok)
+		jobs := make(chan podMetricsJob, 1)
+		jobs <- podMetricsJob{Pod: meta}
+		close(jobs)
+		c.worker(jobs)
+	}
+	get := func(name string) (metrics.MetricValue, error) {
+		return c.GetMetricValueByPodModel(pod.Name, pod.Namespace, "model", name)
+	}
+	scrape()
+	require.Zero(t, calls.Load())
+	configured := pod.DeepCopy()
+	configured.Labels["model.aibrix.ai/serving-signals-port"] = exporterPort
+	c.updatePod(pod.Pod, configured)
+	scrape()
+	require.Zero(t, calls.Load(), "non-gateway caches must not scrape the exporter")
+	c.enableServingSignals = true
+	scrape()
+	require.Equal(t, int32(1), calls.Load())
+	queue, err := get(metrics.ModelServingRequestsQueued)
+	require.NoError(t, err)
+	require.Equal(t, 10.0, queue.GetSimpleValue())
+	running, err := get(metrics.ModelServingRequestsRunning)
+	require.NoError(t, err)
+	require.Equal(t, 4.0, running.GetSimpleValue())
+	for _, name := range []string{metrics.ModelServingRequestDurationSeconds, metrics.ModelServingTimeToFirstTokenSeconds, metrics.ModelServingTimePerOutputTokenSeconds} {
+		value, err := get(name)
+		require.NoError(t, err, name)
+		require.Equal(t, 2.0, value.GetHistogramValue().Count, name)
+	}
+	for _, phase := range []int32{1, 2, 3} {
+		mode.Store(phase)
+		scrape()
+		_, err = get(metrics.ModelServingRequestsQueued)
+		require.Error(t, err)
+		original, err := get(metrics.NumRequestsWaiting)
+		require.NoError(t, err)
+		require.Equal(t, 2.0, original.GetSimpleValue())
+		mode.Store(0)
+		scrape()
+		_, err = get(metrics.ModelServingRequestsQueued)
+		require.NoError(t, err)
+	}
+	require.Equal(t, int32(7), calls.Load())
+	changedPort := configured.DeepCopy()
+	changedPort.Labels["model.aibrix.ai/serving-signals-port"] = "invalid"
+	c.updatePod(configured, changedPort)
+	scrape()
+	require.Equal(t, int32(7), calls.Load())
+	_, err = get(metrics.ModelServingRequestsQueued)
+	require.Error(t, err)
+	c.updatePod(changedPort, configured)
+	scrape()
+	_, err = get(metrics.ModelServingRequestsQueued)
+	require.NoError(t, err)
+	unconfigured := configured.DeepCopy()
+	delete(unconfigured.Labels, "model.aibrix.ai/serving-signals-port")
+	c.updatePod(configured, unconfigured)
+	_, err = get(metrics.ModelServingRequestsQueued)
+	require.Error(t, err)
+	_, err = get(metrics.NumRequestsWaiting)
+	require.NoError(t, err)
+}
+
+func TestModelAdapterLoadInvalidatesServingSignals(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var scrapes atomic.Int32
+	exporter := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if scrapes.Add(1) == 2 {
+			close(entered)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		fmt.Fprint(w, "# TYPE gen_ai_server_request_queued gauge\ngen_ai_server_request_queued 7\n"+
+			"# TYPE gen_ai_server_request_running gauge\ngen_ai_server_request_running 4\n")
+	}))
+	t.Cleanup(exporter.Close)
+	_, port, err := net.SplitHostPort(exporter.Listener.Addr().String())
+	require.NoError(t, err)
+
+	store := NewForTest()
+	store.enableServingSignals = true
+	pod := newReadyMetricsPod("base-pod", "base-uid")
+	pod.Status.PodIP = "127.0.0.1"
+	pod.Labels[constants.ModelLabelServingSignalsPort] = port
+	store.addPod(pod.Pod)
+	entry, ok := store.metaPods.Load(utils.GeneratePodKey(pod.Namespace, pod.Name))
+	require.True(t, ok)
+	require.NoError(t, store.updatePodRecord(entry, "model", metrics.NumRequestsWaiting,
+		metrics.PodModelMetricScope, &metrics.SimpleMetricValue{Value: 2}))
+	store.scrapeServingSignals(entry)
+	for _, name := range []string{metrics.ModelServingRequestsQueued, metrics.ModelServingRequestsRunning} {
+		_, err := store.GetMetricRecordByPodModel(pod.Name, pod.Namespace, "model", name)
+		require.NoError(t, err, name)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		store.scrapeServingSignals(entry)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("second exporter scrape did not start")
+	}
+
+	pending := &modelv1alpha1.ModelAdapter{ObjectMeta: metav1.ObjectMeta{Name: "adapter", Namespace: pod.Namespace}}
+	loaded := pending.DeepCopy()
+	loaded.Status.Instances = []string{pod.Name}
+	store.addModelAdapter(pending)
+	store.updateModelAdapter(pending, loaded)
+
+	checkEvicted := func(phase string) {
+		t.Helper()
+		for _, name := range []string{metrics.ModelServingRequestsQueued, metrics.ModelServingRequestsRunning} {
+			_, err := store.GetMetricRecordByPodModel(pod.Name, pod.Namespace, "model", name)
+			var missing *MetricNotFoundError
+			assert.ErrorAs(t, err, &missing, "%s: %s", phase, name)
+		}
+	}
+	checkEvicted("after registering the adapter")
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("exporter scrape did not complete")
+	}
+	checkEvicted("after the in-flight scrape finished")
+	native, err := store.GetMetricValueByPodModel(pod.Name, pod.Namespace, "model", metrics.NumRequestsWaiting)
+	require.NoError(t, err)
+	require.Equal(t, 2.0, native.GetSimpleValue())
 }
 
 func TestRoutingMetricStaleThreshold(t *testing.T) {
