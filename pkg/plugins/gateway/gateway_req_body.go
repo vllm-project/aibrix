@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
@@ -60,33 +59,34 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		return s.handleVideoJobSubResource(ctx, routingCtx, requestID, requestPath, publicJobID, body.RequestBody.GetBody())
 	}
 
-	var model, message, prefixText string
+	var model string
 	var stream bool
+	var bodyMeta requestBodyMeta
 	var routingAlgorithm types.RoutingAlgorithm
 	var errRes *extProcPb.ProcessingResponse
 
 	// Check if this is a multipart request (audio endpoints, vLLM-Omni video generation)
 	contentType := routingCtx.ReqHeaders[contentTypeKey]
-	if isMultipartFormPath(requestPath) && util.IsMultipartRequest(contentType) {
+	multipart := isMultipartFormPath(requestPath) && util.IsMultipartRequest(contentType)
+	if multipart {
 		// Parse multipart form data for audio/video endpoints
 		model, stream, errRes = parseMultipartFormData(requestID, requestPath, contentType, body.RequestBody.GetBody())
 		if errRes != nil {
 			return errRes, model, stream, term
 		}
-		message = "" // Audio/video requests don't have a text message for token counting
 	} else {
 		// Use existing JSON validation for other endpoints
-		model, message, prefixText, stream, errRes = validateRequestBody(requestID, requestPath, body.RequestBody.GetBody(), user)
+		model, stream, bodyMeta, errRes = validateRequestBodyWithMeta(requestID, requestPath, body.RequestBody.GetBody(), user)
 		if errRes != nil {
 			return errRes, model, stream, term
 		}
+		// The prompt text is built below, once the engine serving the request is known.
 	}
 
 	routingCtx.Model = model
-	routingCtx.Message = message
-	routingCtx.PrefixMatchText = prefixText
 	routingCtx.Stream = stream
-	routingCtx.ReqBody = body.RequestBody.GetBody()
+	routingCtx.MultiCandidate = bodyMeta.multiCandidate()
+	routingCtx.InitReqBody(body.RequestBody.GetBody())
 	if base, ok := s.cache.ModelBaseModel(model); ok {
 		routingCtx.BaseModel = base
 	}
@@ -98,13 +98,23 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		return errRes, model, stream, term
 	}
 
+	// A canary request is routed against canary pods only. Resolve that list
+	// before the engine label and the path rewrite below, which have to describe
+	// the pods the request can actually reach: a canary that changes the engine
+	// is a case this feature exists for. The empty-list rejection is deferred
+	// until after strategy validation and before the model-RPS charge.
+	candidatePods := s.canaryCandidatePods(routingCtx, podsArr)
+
 	// Read engine label from pods and assign to routing context
-	if pods := podsArr.All(); len(pods) > 0 {
+	if pods := candidatePods.All(); len(pods) > 0 {
 		routingCtx.Engine = pods[0].Labels[constants.ModelLabelEngine]
 		if routingCtx.Engine == "" {
 			routingCtx.Engine = pods[0].Annotations[constants.ModelLabelEngine]
 		}
 	}
+
+	// Automatic profile selection can use prompt length before the strategy is known.
+	promptBuiltEarly := setPromptTextBeforeStrategy(routingCtx, requestID, body.RequestBody.GetBody(), multipart)
 
 	// Resolve the model config profile and apply overrides. A config that
 	// discovery supplied for the model is used ahead of pod annotations.
@@ -146,6 +156,17 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		return util.BuildErrorResponseWithType(envoyTypePb.StatusCode_BadRequest, err.Error(), util.ErrorTypeInvalidRequest, ErrorCodeUnsupportedRoutingStrategy, "", HeaderErrorRouting, "true"), model, stream, term
 	}
 
+	// A canary request must never reach a production pod. Reject it before
+	// enforceModelRPS charges the model, so a request that cannot be served does
+	// not consume a model-RPS slot.
+	var canaryErr *extProcPb.ProcessingResponse
+	routingAlgorithm, canaryErr = s.applyCanaryPolicy(requestID, model, routingCtx, routingAlgorithm, candidatePods)
+	if canaryErr != nil {
+		return canaryErr, model, stream, term
+	}
+
+	setPromptTextAfterStrategy(routingCtx, requestID, body.RequestBody.GetBody(), multipart, routingAlgorithm, promptBuiltEarly)
+
 	// The tier the caller declared is mapped onto the body that is forwarded
 	// upstream. This runs before a pod is chosen because the PD router builds the
 	// prefill leg out of the routing context while it routes (see
@@ -159,9 +180,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	// Path rewriting for image/video generation based on engine type
 	// xdit engine uses /generate and /generatevideo endpoints
 	// vllm/vllm-omni uses OpenAI-compatible /v1/images/generations
-	if rewritePath := getEngineBasedPathRewrite(requestPath, podsArr.All()); rewritePath != "" {
-		headers = util.BuildEnvoyProxyHeaders(headers, ":path", rewritePath)
-	}
+	headers = s.applyEnginePathRewrite(headers, requestPath, candidatePods)
 
 	if errRes = s.enforceModelRPS(ctx, model, routingCtx); errRes != nil {
 		return errRes, model, stream, term
@@ -177,18 +196,17 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		if err := s.validateHTTPRouteStatus(ctx, model); err != nil {
 			return util.BuildErrorResponse(envoyTypePb.StatusCode_ServiceUnavailable, err.Error(), ErrorCodeServiceUnavailable, "", HeaderErrorRouting, "true"), model, stream, term
 		}
-		// The response replaces the upstream body with routingCtx.ReqBody, and
-		// routing as well as the priority mapping above may have changed its
-		// size. Envoy validates the upstream request against this header, so it
-		// always describes the body that is actually forwarded rather than the
-		// one that arrived.
+		// When routing or priority mapping rewrites routingCtx.ReqBody, the
+		// response replaces the upstream body with it and may change its size.
+		// Envoy validates the upstream request against this header, so it
+		// always describes the body that is actually forwarded.
 		headers = util.BuildEnvoyProxyHeaders(headers,
 			HeaderModel, model,
 			"content-length", strconv.Itoa(len(routingCtx.ReqBody)))
 		klog.InfoS("request_start", "request_id", requestID, "request_path", requestPath, "model", model, "stream", stream)
 	} else {
 		externalFilter := routingCtx.ReqHeaders[HeaderExternalFilter]
-		targetPodIP, err := s.selectTargetPod(ctx, routingCtx, podsArr, externalFilter)
+		targetPodIP, err := s.selectTargetPod(ctx, routingCtx, candidatePods, externalFilter)
 		if targetPodIP == "" || err != nil {
 			if selectionResponse := buildTargetSelectionErrorResponse(routingCtx, requestID, model, err); selectionResponse != nil {
 				return selectionResponse, model, stream, term
@@ -237,32 +255,50 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	}
 
 	needsRollback = false
-	routingCtx.RequestEndTime = time.Now()
 	term = s.cache.AddRequestCount(routingCtx, requestID, model)
-
-	resp := &extProcPb.ProcessingResponse{
-		Response: &extProcPb.ProcessingResponse_RequestBody{
-			RequestBody: &extProcPb.BodyResponse{
-				Response: &extProcPb.CommonResponse{
-					HeaderMutation: &extProcPb.HeaderMutation{
-						SetHeaders: headers,
-					},
-					BodyMutation: &extProcPb.BodyMutation{
-						Mutation: &extProcPb.BodyMutation_Body{
-							Body: routingCtx.ReqBody,
-						},
-					},
-				},
-			},
-		},
-	}
 
 	// No ModeOverride is sent: the response body mode this create needs (Buffered,
 	// so the backend job id can be replaced before anything reaches the client)
 	// comes from the Videos route's EnvoyExtensionPolicy. AIBrix intentionally
 	// leaves ext_proc's allow_mode_override disabled, so a per-request override
 	// here would be ignored rather than enable buffering.
-	return resp, model, stream, term
+	return buildRequestBodyResponse(headers, routingCtx), model, stream, term
+}
+
+func buildRequestBodyResponse(headers []*configPb.HeaderValueOption, routingCtx *types.RoutingContext) *extProcPb.ProcessingResponse {
+	commonResp := &extProcPb.CommonResponse{
+		HeaderMutation: &extProcPb.HeaderMutation{
+			SetHeaders: headers,
+		},
+	}
+	// Only echo the request body back to Envoy when a gateway stage modified
+	// routingCtx.ReqBody (via SetReqBody). Leaving BodyMutation nil lets Envoy
+	// forward its buffered body unchanged without an extra gRPC copy.
+	if routingCtx.ReqBodyMutated() {
+		commonResp.BodyMutation = &extProcPb.BodyMutation{
+			Mutation: &extProcPb.BodyMutation_Body{
+				Body: routingCtx.ReqBody,
+			},
+		}
+	}
+	return &extProcPb.ProcessingResponse{
+		Response: &extProcPb.ProcessingResponse_RequestBody{
+			RequestBody: &extProcPb.BodyResponse{
+				Response: commonResp,
+			},
+		},
+	}
+}
+
+// applyEnginePathRewrite rewrites the upstream path when the engine that will
+// serve the request uses a different endpoint, for example xdit's /generate.
+// The pod list is the one the request can actually route over, so a canary
+// request follows the canary engine.
+func (s *Server) applyEnginePathRewrite(headers []*configPb.HeaderValueOption, requestPath string, pods types.PodList) []*configPb.HeaderValueOption {
+	if rewritePath := getEngineBasedPathRewrite(requestPath, pods.All()); rewritePath != "" {
+		return util.BuildEnvoyProxyHeaders(headers, ":path", rewritePath)
+	}
+	return headers
 }
 
 func buildTargetSelectionErrorResponse(routingCtx *types.RoutingContext, requestID, model string, err error) *extProcPb.ProcessingResponse {
@@ -613,4 +649,103 @@ func (s *Server) applyPriorityTier(routingCtx *types.RoutingContext) {
 	}
 
 	util.ApplyPriorityTier(routingCtx, routingCtx.ReqHeaders[HeaderPriorityTier])
+}
+
+// setPromptTextBeforeStrategy builds the prompt before routing-strategy selection
+// when automatic profile selection needs the prompt length. It reports whether
+// the prompt was built so the later call can skip a second extraction.
+func setPromptTextBeforeStrategy(routingCtx *types.RoutingContext, requestID string, body []byte, multipart bool) bool {
+	if !strings.EqualFold(strings.TrimSpace(routingCtx.ReqConfigProfile), "auto") {
+		return false
+	}
+	setPromptText(routingCtx, requestID, body, multipart, routing.RouterNotSet)
+	return true
+}
+
+// setPromptTextAfterStrategy builds the prompt once the routing strategy is known,
+// unless automatic profile selection already built it.
+func setPromptTextAfterStrategy(routingCtx *types.RoutingContext, requestID string, body []byte, multipart bool, strategy types.RoutingAlgorithm, builtBeforeStrategy bool) {
+	if builtBeforeStrategy {
+		return
+	}
+	setPromptText(routingCtx, requestID, body, multipart, strategy)
+}
+
+// promptFreeStrategies are the built-in strategies that pick a pod from pod state or request
+// headers and never read the request's prompt. The prompt is built lazily for a request routed
+// only by these. session-affinity qualifies because it resolves the pod from the
+// x-session-id and x-aibrix-session-key headers.
+//
+// This is an allowlist on purpose. A strategy missing from it keeps the prompt eager, which is
+// always correct, so a new strategy cannot lose its prompt by omission. Do not match on a name
+// fragment: slo-least-load and slo-least-load-pulling contain "least" but tokenize the prompt
+// to look up a GPU profile (RoutingContext.Features).
+var promptFreeStrategies = map[string]struct{}{
+	string(routing.RouterRandom):           {},
+	string(routing.RouterLeastRequest):     {},
+	string(routing.RouterLeastRequestTopK): {},
+	string(routing.RouterLeastKvCache):     {},
+	string(routing.RouterLeastGpuCache):    {},
+	string(routing.RouterLeastLatency):     {},
+	string(routing.RouterLeastBusyTime):    {},
+	string(routing.RouterUtil):             {},
+	string(routing.RouterLoadBalance):      {},
+	string(routing.RouterSessionAffinity):  {},
+}
+
+// routesWithoutPrompt reports whether every strategy in a routing string is in
+// promptFreeStrategies. The string may be a weighted list such as
+// "least-latency:2,least-request". It is parsed the way the router manager parses it, so an
+// exclusive strategy (pd, slo*) mixed into the list collapses to that strategy and an entry
+// with weight 0 is ignored. The gateway's own load-balance blend never reads the prompt.
+// An empty or invalid string is not prompt-free.
+func routesWithoutPrompt(strategy types.RoutingAlgorithm) bool {
+	cfg, err := routing.ParseMultiRouterConfig(string(strategy))
+	if err != nil {
+		return false
+	}
+	for _, item := range cfg.Items {
+		if _, ok := promptFreeStrategies[item.Name]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// setPromptText sets the request's prompt text: the plain text for prompt-size estimates and
+// logs, and the key for prefix matching. The prompt is read from the body by shape, the same way
+// for every path. It depends on the engine only where the engine renders a different prompt from
+// the same body (SGLang applies tool_choice to the tools it renders), so it is set once
+// routingCtx.Engine is known. Audio and video uploads carry no prompt text.
+func setPromptText(routingCtx *types.RoutingContext, requestID string, body []byte, multipart bool, strategy types.RoutingAlgorithm) {
+	if multipart {
+		routingCtx.Message, routingCtx.PrefixMatchText = "", ""
+		return
+	}
+	// A strategy that routes without reading the prompt does not need it built.
+	// Keep small requests eager to avoid the cost of a closure and synchronization.
+	if len(body) >= 64<<10 && pathWithoutQuery(routingCtx.ReqPath) == PathChatCompletions && !klog.V(4).Enabled() &&
+		routesWithoutPrompt(strategy) {
+		engine := routingCtx.Engine
+		routingCtx.DeferPromptText(func() (string, string) {
+			prompt := util.BuildPromptTextForEngine(requestID, body, engine)
+			return prompt.Plain, prompt.Key
+		})
+		return
+	}
+	prompt := util.BuildPromptTextForEngine(requestID, body, routingCtx.Engine)
+	routingCtx.Message, routingCtx.PrefixMatchText = prompt.Plain, prompt.Key
+	logRequestPrompt(requestID, prompt.Plain)
+}
+
+// logRequestPrompt logs the size of a request's prompt text, and the text itself, capped,
+// only at V(6): it is customer content.
+func logRequestPrompt(requestID, plain string) {
+	if klog.V(4).Enabled() {
+		klog.V(4).InfoS("request prompt text", "requestID", requestID, "messageBytes", len(plain))
+	}
+	if v := klog.V(6); v.Enabled() {
+		text, truncated := truncateForLog([]byte(plain))
+		v.InfoS("request prompt text", "requestID", requestID, "message", text, "messageTruncated", truncated)
+	}
 }

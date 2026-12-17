@@ -54,6 +54,7 @@ func TestKustomizeGatewayReferences(t *testing.T) {
 		{"gateway with RBAC", "custom-gateway", "custom-", "-test", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			base, err := filepath.Abs("../../../config/gateway")
 			require.NoError(t, err)
 			dir := t.TempDir()
@@ -90,6 +91,7 @@ func TestKustomizeGatewayReferences(t *testing.T) {
 		})
 	}
 	t.Run("outer overlay of default installation", func(t *testing.T) {
+		t.Parallel()
 		base, err := filepath.Abs("../../../config/default")
 		require.NoError(t, err)
 		base, err = filepath.EvalSymlinks(base)
@@ -137,6 +139,12 @@ func renderKustomize(t *testing.T, dir string) []unstructured.Unstructured {
 	cmd.Stderr = &stderr
 	output, err := cmd.Output()
 	require.NoError(t, err, "%s", stderr.String())
+	return decodeObjects(t, output)
+}
+
+// decodeObjects decodes a multi-document YAML stream, skipping empty documents.
+func decodeObjects(t *testing.T, output []byte) []unstructured.Unstructured {
+	t.Helper()
 	decoder := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(output), 4096)
 	var objects []unstructured.Unstructured
 	for {

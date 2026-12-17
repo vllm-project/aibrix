@@ -557,7 +557,10 @@ func TestSelectTargetPod_RejectionSpanAttributes(t *testing.T) {
 	s := &Server{cache: mockCache, routerManager: manager}
 
 	recorder := tracetest.NewSpanRecorder()
-	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	provider := sdktrace.NewTracerProvider(
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		sdktrace.WithSpanProcessor(recorder),
+	)
 	_, span := provider.Tracer("test").Start(context.Background(), "rejection")
 
 	routeCtx := types.NewRoutingContext(context.Background(), routing.RouterLeastRequest, "m", "hello", "r7", "")

@@ -52,6 +52,15 @@ var fleetBenchStrategies = []string{
 	string(RouterPrefixCache),
 }
 
+// selectCandidatesFromPodList is selectCandidates over a PodList with an explicit k. Only
+// these benchmarks call it; the gateway goes through SelectCandidatesFromPodList.
+func selectCandidatesFromPodList(ctx *types.RoutingContext, c cache.Cache, router types.Router, readyPodList types.PodList, k int) []*v1.Pod {
+	if readyPodList == nil {
+		return nil
+	}
+	return selectCandidatesWithMetric(ctx, c, router, readyPodList.All(), readyPodList, k, nil, true)
+}
+
 func newFleetBenchCache(n int) (*cache.Store, []*v1.Pod) {
 	pods := make([]*v1.Pod, n)
 	podMetrics := make(map[string]map[string]metrics.MetricValue, n)

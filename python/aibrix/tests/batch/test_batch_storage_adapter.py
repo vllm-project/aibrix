@@ -14,6 +14,7 @@
 
 """Unit tests for BatchStorageAdapter.finalize_job_output_data metastore-based behavior"""
 
+import asyncio
 import json
 import logging
 import time
@@ -41,6 +42,7 @@ from aibrix.batch.job_entity import (
 from aibrix.batch.storage import adapter as adapter_module
 from aibrix.batch.storage import batch_metastore
 from aibrix.batch.storage.adapter import BatchStorageAdapter
+from aibrix.batch.storage.batch_metastore import METASTORE_FANOUT_CONCURRENCY
 from aibrix.metadata.core import JsonProfiler
 from aibrix.metadata.core.metrics import metrics_names
 from aibrix.storage import create_storage
@@ -128,6 +130,15 @@ def _structured_log_events(caplog) -> list[dict]:
     return [json.loads(record.getMessage()) for record in caplog.records]
 
 
+def _deleted_keys(mock) -> list[str]:
+    """Every marker key finalize deleted, however many calls it took.
+
+    ``delete_metadata_many`` takes the whole batch, so the old per-key call
+    count is now a length -- the same number, read off the keys themselves.
+    """
+    return [key for call in mock.call_args_list for key in call.args[0]]
+
+
 @pytest.mark.asyncio
 async def test_write_job_output_data_exposes_missing_output_file_ids(mock_storage):
     adapter = BatchStorageAdapter(mock_storage)
@@ -196,7 +207,9 @@ async def test_write_job_output_data_logs_persistence_failure(
 
 
 @pytest.mark.asyncio
-async def test_read_job_next_input_data_keeps_locking_behavior(mock_storage):
+async def test_read_job_next_input_data_keeps_locking_behavior(
+    mock_storage, monkeypatch
+):
     adapter = BatchStorageAdapter(mock_storage)
     job = create_test_batch_job(total=2)
     job.spec.aibrix = AibrixMetadata(client=ClientConfig(request_timeout_seconds=45))
@@ -230,6 +243,230 @@ async def test_read_job_next_input_data_keeps_locking_behavior(mock_storage):
     assert mock_lock.await_count == 2
     assert mock_lock.await_args_list[0].kwargs["expiration_seconds"] == 45
     assert mock_lock.await_args_list[1].kwargs["expiration_seconds"] == 45
+
+
+@pytest.mark.asyncio
+async def test_write_job_output_data_returns_breakdown_timing(mock_storage):
+    adapter = BatchStorageAdapter(mock_storage)
+    job = create_test_batch_job(job_id="job-output-breakdown")
+
+    mock_storage.get_type.return_value = StorageType.TOS
+    mock_storage.upload_part.return_value = "etag-0"
+
+    with patch(
+        "aibrix.batch.storage.adapter.unlock_request",
+        AsyncMock(return_value=True),
+    ):
+        timing = await adapter.write_job_output_data(
+            job,
+            0,
+            {"custom_id": "request-0", "response": {"status_code": 200}},
+        )
+
+    assert timing.storage_persistence_seconds >= 0
+    assert timing.metastore_operation_seconds >= 0
+
+
+class _FakeRequestLocks:
+    """Lock state keyed by request index, behind adapter lock keys."""
+
+    def __init__(
+        self,
+        adapter,
+        job,
+        *,
+        done=(),
+        held=(),
+        errors=(),
+        delay_s=0.0,
+        done_errors=(),
+        done_delay_s=0.0,
+    ):
+        self._index_by_key = {
+            adapter._get_request_meta_output_key(job, i): i for i in range(128)
+        }
+        self.done = set(done)
+        self.held = set(held) | self.done
+        self.errors = set(errors)
+        self.delay_s = delay_s
+        self.done_errors = set(done_errors)
+        self.done_delay_s = done_delay_s
+        self.done_in_flight = 0
+        self.max_done_in_flight = 0
+        self.lock_calls: list[int] = []
+        self.done_calls: list[int] = []
+        self.in_flight = 0
+        self.max_in_flight = 0
+
+    async def lock_request(self, key, expiration_seconds):
+        del expiration_seconds
+        index = self._index_by_key[key]
+        self.lock_calls.append(index)
+        self.in_flight += 1
+        self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        try:
+            if self.delay_s:
+                await asyncio.sleep(self.delay_s)
+            if index in self.errors:
+                raise RuntimeError("lock backend down")
+            if index in self.held:
+                return False
+            self.held.add(index)
+            return True
+        finally:
+            self.in_flight -= 1
+
+    async def is_request_done(self, key):
+        index = self._index_by_key[key]
+        self.done_calls.append(index)
+        self.done_in_flight += 1
+        self.max_done_in_flight = max(self.max_done_in_flight, self.done_in_flight)
+        try:
+            if self.done_delay_s:
+                await asyncio.sleep(self.done_delay_s)
+            if index in self.done_errors:
+                raise RuntimeError("metastore read failed")
+            return index in self.done
+        finally:
+            self.done_in_flight -= 1
+
+
+async def _read_with_fake_locks(adapter, job, locks, start_index, prefetch):
+    with (
+        patch.object(adapter_module.envs, "BATCH_INPUT_LOCK_PREFETCH", prefetch),
+        patch(
+            "aibrix.batch.storage.adapter.is_request_locking_supported",
+            return_value=True,
+        ),
+        patch("aibrix.batch.storage.adapter.lock_request", locks.lock_request),
+        patch("aibrix.batch.storage.adapter.is_request_done", locks.is_request_done),
+    ):
+        return [
+            item
+            async for item in adapter.read_job_next_input_data(
+                job, start_index=start_index
+            )
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefetch", [0, 1, 2, 3, 32])
+async def test_read_job_next_input_data_prefetch_keeps_per_line_semantics(
+    mock_storage, prefetch
+):
+    adapter = BatchStorageAdapter(mock_storage)
+    job = create_test_batch_job(total=7)
+    mock_storage.readline_iter.side_effect = _readline_iter_from_lines(
+        [
+            '{"custom_id":"r0"}',
+            "",
+            '{"custom_id":"r1"}',
+            '{"custom_id":"r2"}',
+            "  ",
+            '{"custom_id":"r3"}',
+            '{"custom_id":"r4"}',
+            "",
+            '{"custom_id":"r5"}',
+            '{"custom_id":"r6"}',
+        ]
+    )
+    # r1 and r5 are done, r2 is held by another worker, locking r3 errors.
+    locks = _FakeRequestLocks(adapter, job, done={1, 5}, held={2}, errors={3})
+
+    requests = await _read_with_fake_locks(
+        adapter, job, locks, start_index=1, prefetch=prefetch
+    )
+
+    assert [(r["_request_index"], r["custom_id"], r["_done"]) for r in requests] == [
+        (3, "r3", 1),
+        (4, "r4", 1),
+        (6, "r6", 2),
+    ]
+    assert sorted(locks.lock_calls) == [1, 2, 3, 4, 5, 6]
+    assert locks.done_calls == [1, 2, 5]
+    if prefetch <= 1:
+        assert locks.max_in_flight == 1
+        assert locks.lock_calls == [1, 2, 3, 4, 5, 6]
+
+
+@pytest.mark.asyncio
+async def test_read_job_next_input_data_prefetch_overlaps_lock_round_trips(
+    mock_storage,
+):
+    adapter = BatchStorageAdapter(mock_storage)
+    job = create_test_batch_job(total=64)
+    mock_storage.readline_iter.side_effect = _readline_iter_from_lines(
+        [json.dumps({"custom_id": f"r{i}"}) for i in range(64)]
+    )
+    locks = _FakeRequestLocks(adapter, job, delay_s=0.05)
+
+    started = time.monotonic()
+    requests = await _read_with_fake_locks(
+        adapter, job, locks, start_index=0, prefetch=32
+    )
+    elapsed = time.monotonic() - started
+
+    assert [r["_request_index"] for r in requests] == list(range(64))
+    assert elapsed < 1.0  # Serial locking takes 64 x 50 ms = 3.2 s.
+    assert locks.max_in_flight == 32
+
+
+@pytest.mark.asyncio
+async def test_read_job_next_input_data_prefetch_checks_done_requests_concurrently(
+    mock_storage,
+):
+    adapter = BatchStorageAdapter(mock_storage)
+    job = create_test_batch_job(total=64)
+    mock_storage.readline_iter.side_effect = _readline_iter_from_lines(
+        [json.dumps({"custom_id": f"r{i}"}) for i in range(64)]
+    )
+    # A takeover-like range: every request but the last is already done.
+    locks = _FakeRequestLocks(adapter, job, done=set(range(63)), done_delay_s=0.05)
+
+    started = time.monotonic()
+    requests = await _read_with_fake_locks(
+        adapter, job, locks, start_index=0, prefetch=32
+    )
+    elapsed = time.monotonic() - started
+
+    assert [(r["_request_index"], r["_done"]) for r in requests] == [(63, 63)]
+    assert locks.done_calls == list(range(63))
+    assert elapsed < 1.0  # Serial checks take 63 x 50 ms = 3.15 s.
+    assert locks.max_done_in_flight == 32
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefetch", [1, 32])
+async def test_read_job_next_input_data_done_check_error_keeps_line_order(
+    mock_storage, prefetch
+):
+    adapter = BatchStorageAdapter(mock_storage)
+    job = create_test_batch_job(total=6)
+    mock_storage.readline_iter.side_effect = _readline_iter_from_lines(
+        [json.dumps({"custom_id": f"r{i}"}) for i in range(6)]
+    )
+    # r1 is done, r3 is held and checking it fails; r4 and r5 are free.
+    locks = _FakeRequestLocks(adapter, job, done={1}, held={3}, done_errors={3})
+    yielded = []
+
+    with pytest.raises(RuntimeError, match="metastore read failed"):
+        with (
+            patch.object(adapter_module.envs, "BATCH_INPUT_LOCK_PREFETCH", prefetch),
+            patch(
+                "aibrix.batch.storage.adapter.is_request_locking_supported",
+                return_value=True,
+            ),
+            patch("aibrix.batch.storage.adapter.lock_request", locks.lock_request),
+            patch(
+                "aibrix.batch.storage.adapter.is_request_done", locks.is_request_done
+            ),
+        ):
+            async for item in adapter.read_job_next_input_data(job, start_index=0):
+                yielded.append((item["_request_index"], item["_done"]))
+
+    # Same as the serial path: requests before the failed line are yielded,
+    # requests after it are not.
+    assert yielded == [(0, 0), (2, 1)]
 
 
 @pytest.mark.asyncio
@@ -338,7 +575,7 @@ async def test_finalize_job_output_data_emits_stage_metrics(mock_storage, monkey
             new_callable=AsyncMock,
         ) as mock_get_metadata,
         patch(
-            "aibrix.batch.storage.adapter.delete_metadata",
+            "aibrix.batch.storage.adapter.delete_metadata_many",
             new_callable=AsyncMock,
         ),
     ):
@@ -477,8 +714,9 @@ async def test_finalize_job_output_data_corrects_counts_from_metastore(mock_stor
             "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
         ) as mock_get_metadata:
             with patch(
-                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
-            ) as mock_delete_metadata:
+                "aibrix.batch.storage.adapter.delete_metadata_many",
+                new_callable=AsyncMock,
+            ) as mock_delete_many:
                 # Setup mocks
                 mock_list_keys.return_value = (expected_keys, None)
 
@@ -535,7 +773,7 @@ async def test_finalize_job_output_data_corrects_counts_from_metastore(mock_stor
                 assert error_parts == expected_error_parts
 
                 # Verify cleanup - metadata should be deleted for all valid keys
-                assert mock_delete_metadata.call_count == 3
+                assert len(_deleted_keys(mock_delete_many)) == 3
 
 
 @pytest.mark.asyncio
@@ -557,8 +795,9 @@ async def test_finalize_job_output_data_handles_missing_metadata(mock_storage):
             "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
         ) as mock_get_metadata:
             with patch(
-                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
-            ) as mock_delete_metadata:
+                "aibrix.batch.storage.adapter.delete_metadata_many",
+                new_callable=AsyncMock,
+            ) as mock_delete_many:
                 mock_list_keys.return_value = (expected_keys, None)
 
                 # Mock metadata: idx 0 exists, idx 1 missing, idx 2 exists
@@ -584,8 +823,42 @@ async def test_finalize_job_output_data_handles_missing_metadata(mock_storage):
                     batch_job.status.request_counts.failed == 1
                 )  # only idx 2 had error
 
-                # Should only delete metadata for existing keys (idx 0 and 2)
-                assert mock_delete_metadata.call_count == 2
+                # Should delete metadata for all listed keys, including idx 1
+                assert len(_deleted_keys(mock_delete_many)) == 3
+
+
+@pytest.mark.asyncio
+async def test_finalize_job_output_data_deletes_pending_markers(mock_storage):
+    """A marker still holding the lock is left out of the output but deleted."""
+    adapter = BatchStorageAdapter(mock_storage)
+    batch_job = create_test_batch_job(job_id="job-pending", total=2)
+
+    expected_keys = [
+        f"batch:{batch_job.job_id}:done/0",
+        f"batch:{batch_job.job_id}:done/1",
+    ]
+
+    with patch(
+        "aibrix.batch.storage.adapter.list_metastore_keys", new_callable=AsyncMock
+    ) as mock_list_keys:
+        with patch(
+            "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
+        ) as mock_get_metadata:
+            with patch(
+                "aibrix.batch.storage.adapter.delete_metadata_many",
+                new_callable=AsyncMock,
+            ) as mock_delete_many:
+                mock_list_keys.return_value = (expected_keys, None)
+                mock_get_metadata.side_effect = [
+                    ("output:etag0", True),  # idx 0: done
+                    ("processing", True),  # idx 1: still locked
+                ]
+                mock_storage.complete_multipart_upload.return_value = None
+
+                await adapter.finalize_job_output_data(batch_job)
+
+                assert batch_job.status.request_counts.completed == 1
+                assert len(_deleted_keys(mock_delete_many)) == 2
 
 
 @pytest.mark.asyncio
@@ -603,8 +876,9 @@ async def test_finalize_job_output_data_handles_empty_metastore(mock_storage):
             "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
         ) as mock_get_metadata:
             with patch(
-                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
-            ) as mock_delete_metadata:
+                "aibrix.batch.storage.adapter.delete_metadata_many",
+                new_callable=AsyncMock,
+            ) as mock_delete_many:
                 # No keys found in metastore
                 mock_list_keys.return_value = ([], None)
 
@@ -622,7 +896,7 @@ async def test_finalize_job_output_data_handles_empty_metastore(mock_storage):
                 mock_get_metadata.assert_not_called()
 
                 # delete_metadata should not be called
-                mock_delete_metadata.assert_not_called()
+                mock_delete_many.assert_not_called()
 
                 # Storage operations should still be called with empty lists
                 assert mock_storage.complete_multipart_upload.call_count == 2
@@ -649,8 +923,9 @@ async def test_finalize_job_output_data_handles_paginated_key_batches(mock_stora
             "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
         ) as mock_get_metadata:
             with patch(
-                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
-            ) as mock_delete_metadata:
+                "aibrix.batch.storage.adapter.delete_metadata_many",
+                new_callable=AsyncMock,
+            ) as mock_delete_many:
                 mock_list_keys.side_effect = [
                     (page_one, "page-2"),
                     (page_two, None),
@@ -701,7 +976,7 @@ async def test_finalize_job_output_data_handles_paginated_key_batches(mock_stora
                 error_call = mock_storage.complete_multipart_upload.call_args_list[1]
                 error_parts = error_call[0][2]
                 assert error_parts == [{"etag": "etag10", "part_number": 10}]
-                assert mock_delete_metadata.call_count == 4
+                assert len(_deleted_keys(mock_delete_many)) == 4
 
 
 class _RangeRecordingRedis(FakeRedisClient):
@@ -784,8 +1059,9 @@ async def test_finalize_job_output_data_handles_invalid_key_formats(mock_storage
             "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
         ) as mock_get_metadata:
             with patch(
-                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
-            ) as mock_delete_metadata:
+                "aibrix.batch.storage.adapter.delete_metadata_many",
+                new_callable=AsyncMock,
+            ) as mock_delete_many:
                 mock_list_keys.return_value = (keys_with_invalid, None)
 
                 # Only valid keys should get metadata calls
@@ -810,7 +1086,7 @@ async def test_finalize_job_output_data_handles_invalid_key_formats(mock_storage
 
                 # Should only call metadata operations for valid keys
                 assert mock_get_metadata.call_count == 2
-                assert mock_delete_metadata.call_count == 2
+                assert len(_deleted_keys(mock_delete_many)) == 2
 
 
 @pytest.mark.asyncio
@@ -839,7 +1115,8 @@ async def test_finalize_job_output_data_no_update_when_counts_match(mock_storage
             "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
         ) as mock_get_metadata:
             with patch(
-                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
+                "aibrix.batch.storage.adapter.delete_metadata_many",
+                new_callable=AsyncMock,
             ):
                 mock_list_keys.return_value = (expected_keys, None)
                 mock_get_metadata.side_effect = [
@@ -895,7 +1172,8 @@ async def test_finalize_job_output_data_sequential_indices_calculation(mock_stor
             "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
         ) as mock_get_metadata:
             with patch(
-                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
+                "aibrix.batch.storage.adapter.delete_metadata_many",
+                new_callable=AsyncMock,
             ):
                 mock_list_keys.return_value = (expected_keys, None)
                 mock_get_metadata.side_effect = [
@@ -937,7 +1215,8 @@ async def test_finalize_job_output_data_single_request(mock_storage):
             "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
         ) as mock_get_metadata:
             with patch(
-                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
+                "aibrix.batch.storage.adapter.delete_metadata_many",
+                new_callable=AsyncMock,
             ):
                 mock_list_keys.return_value = (expected_keys, None)
                 mock_get_metadata.side_effect = [("output:etag0", True)]
@@ -972,7 +1251,8 @@ async def test_finalize_job_output_data_preserves_part_numbers(mock_storage):
             "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
         ) as mock_get_metadata:
             with patch(
-                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
+                "aibrix.batch.storage.adapter.delete_metadata_many",
+                new_callable=AsyncMock,
             ):
                 mock_list_keys.return_value = (expected_keys, None)
                 mock_get_metadata.side_effect = [
@@ -1025,8 +1305,9 @@ async def test_finalize_job_output_data_reroutes_unreadable_output_parts(
             "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
         ) as mock_get_metadata:
             with patch(
-                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
-            ) as mock_delete_metadata:
+                "aibrix.batch.storage.adapter.delete_metadata_many",
+                new_callable=AsyncMock,
+            ) as mock_delete_many:
                 with patch.object(
                     adapter,
                     "_sum_usage_from_output",
@@ -1081,7 +1362,7 @@ async def test_finalize_job_output_data_reroutes_unreadable_output_parts(
         batch_job.status.output_file_id,
         batch_job.status.temp_output_file_id,
     )
-    assert mock_delete_metadata.call_count == 2
+    assert len(_deleted_keys(mock_delete_many)) == 2
 
 
 @pytest.mark.asyncio
@@ -1105,7 +1386,8 @@ async def test_finalize_job_output_data_merges_rerouted_parts_by_part_number(
             "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
         ) as mock_get_metadata:
             with patch(
-                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
+                "aibrix.batch.storage.adapter.delete_metadata_many",
+                new_callable=AsyncMock,
             ):
                 with patch.object(
                     adapter,
@@ -1181,7 +1463,8 @@ async def test_finalize_job_output_data_synthesizes_unreadable_error_parts(
             "aibrix.batch.storage.adapter.get_metadata", new_callable=AsyncMock
         ) as mock_get_metadata:
             with patch(
-                "aibrix.batch.storage.adapter.delete_metadata", new_callable=AsyncMock
+                "aibrix.batch.storage.adapter.delete_metadata_many",
+                new_callable=AsyncMock,
             ):
                 with patch.object(
                     adapter,
@@ -1288,3 +1571,60 @@ async def test_sum_usage_returns_zero_when_output_missing(mock_storage):
     assert usage.input_tokens == 0
     assert usage.output_tokens == 0
     assert usage.total_tokens == 0
+
+
+@pytest.mark.asyncio
+async def test_finalize_job_output_data_bounds_per_request_fanout(mock_storage):
+    """Finalize's per-request metastore calls stay inside a fixed window.
+
+    The number of requests comes from the workload, so without a bound the
+    fan-out is one task per request -- the whole job at once on the loop and on
+    the thread pool.
+    """
+    adapter = BatchStorageAdapter(mock_storage)
+    request_count = METASTORE_FANOUT_CONCURRENCY * 3 + 7
+    batch_job = create_test_batch_job(job_id="job-fanout", total=request_count)
+    expected_keys = [
+        f"batch:{batch_job.job_id}:done/{index}" for index in range(request_count)
+    ]
+
+    class _Window:
+        def __init__(self) -> None:
+            self.in_flight = 0
+            self.peak = 0
+            self.calls = 0
+
+        async def __call__(self, key: str):
+            self.calls += 1
+            self.in_flight += 1
+            self.peak = max(self.peak, self.in_flight)
+            try:
+                await asyncio.sleep(0)
+                return (f"output:etag{key.rsplit('/', 1)[1]}", True)
+            finally:
+                self.in_flight -= 1
+
+    reads = _Window()
+    deleted: list[list[str]] = []
+
+    async def record_deletes(keys: list[str]) -> None:
+        deleted.append(list(keys))
+
+    with patch(
+        "aibrix.batch.storage.adapter.list_metastore_keys", new_callable=AsyncMock
+    ) as mock_list_keys:
+        with patch("aibrix.batch.storage.adapter.get_metadata", reads):
+            with patch(
+                "aibrix.batch.storage.adapter.delete_metadata_many", record_deletes
+            ):
+                mock_list_keys.return_value = (expected_keys, None)
+                mock_storage.complete_multipart_upload.return_value = None
+
+                await adapter.finalize_job_output_data(batch_job)
+
+    # Every request is still read and every marker still deleted.
+    assert reads.calls == request_count
+    assert batch_job.status.request_counts.completed == request_count
+    assert reads.peak == METASTORE_FANOUT_CONCURRENCY
+    # Deletes are handed over whole, once: the fan-out is the backend's now.
+    assert deleted == [expected_keys]

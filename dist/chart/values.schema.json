@@ -4,6 +4,16 @@
   "title": "AIBrix Helm Chart Values Schema",
   "description": "Schema for validating AIBrix Helm chart values",
   "properties": {
+    "openTelemetry": {
+      "type": "object",
+      "properties": {
+        "exportTimeoutMs": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Envoy OTLP gRPC export timeout in milliseconds. Zero omits the override."
+        }
+      }
+    },
     "controllerManager": {
       "type": "object",
       "properties": {

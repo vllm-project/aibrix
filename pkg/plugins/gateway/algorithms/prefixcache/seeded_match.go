@@ -62,6 +62,10 @@ func (k *kvSyncPrefixCacheRouter) matchPrefix(ctx *types.RoutingContext, pods []
 }
 
 func (k *kvSyncPrefixCacheRouter) matchPrefixList(ctx *types.RoutingContext, readyPodList types.PodList, tokens []byte, model string, loraID int64, remember bool) (map[string]int, []uint64) {
+	if len(tokens) == 0 {
+		// No usable tokens means no cache affinity or speculative prefix credit.
+		return nil, nil
+	}
 	return matchPrefixWithKeySet(ctx, readyPodList.All(), keySetFromPodList(readyPodList), k.syncIndexer, model, loraID, remember, func(ready map[string]struct{}) (map[string]int, []uint64) {
 		return k.syncIndexer.MatchPrefix(model, loraID, tokens, ready)
 	})
@@ -105,7 +109,9 @@ func matchPrefixWithKeySet(ctx *types.RoutingContext, pods []*v1.Pod, cachedKeys
 			}
 			result = prefixMatchCoverageFallback
 		}
-		klog.V(4).InfoS("seeded prefix match fallback", "request_id", ctx.RequestID, "model", ctx.Model, "reason", result, "pods", len(pods))
+		if klog.V(4).Enabled() {
+			klog.V(4).InfoS("seeded prefix match fallback", "request_id", ctx.RequestID, "model", ctx.Model, "reason", result, "pods", len(pods))
+		}
 	}
 
 	ready := cachedKeys

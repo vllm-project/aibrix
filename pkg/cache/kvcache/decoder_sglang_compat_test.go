@@ -55,6 +55,14 @@ const (
 	// BlockRemoved(block_hashes=[h1], medium="DISK"),
 	// AllBlocksCleared()
 	sglangHiCache = "93cb41da39de002000009587a474797065ab426c6f636b53746f726564ac626c6f636b5f6861736865739265d39e3779b97f4a7c15b1706172656e745f626c6f636b5f68617368c0a9746f6b656e5f696473dc00200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20aa626c6f636b5f73697a6510a76c6f72615f6964c0a66d656469756daa4350555f50494e4e454483a474797065ac426c6f636b52656d6f766564ac626c6f636b5f6861736865739265d39e3779b97f4a7c15a66d656469756da347505583a474797065ac426c6f636b52656d6f766564ac626c6f636b5f68617368657391d39e3779b97f4a7c15a66d656469756daa4350555f50494e4e454483a474797065ac426c6f636b52656d6f766564ac626c6f636b5f6861736865739165a66d656469756da44449534b81a474797065b0416c6c426c6f636b73436c656172656400"
+	// cache_salt on a BlockStored, generated with msgspec from
+	// sglang/srt/disaggregation/kv_events.py:
+	// KVEventBatch(ts=1760000000.5, attn_dp_rank=0, events=[
+	//   BlockStored(block_hashes=[11, 12], parent_block_hash=None,
+	//     token_ids=[1, 2, 3, 4], block_size=2, lora_id=None, medium="GPU",
+	//     cache_salt="tenant-a"),
+	// ])
+	sglangSaltedBatch = "93cb41da39de002000009188a474797065ab426c6f636b53746f726564ac626c6f636b5f686173686573920b0cb1706172656e745f626c6f636b5f68617368c0a9746f6b656e5f6964739401020304aa626c6f636b5f73697a6502a76c6f72615f6964c0a66d656469756da3475055aa63616368655f73616c74a874656e616e742d6100"
 )
 
 // sglangTokens returns tokens from..to-1 as one block of big-endian uint32s.
@@ -131,4 +139,25 @@ func TestDecodeSGLangHiCacheEvents(t *testing.T) {
 
 	_, ok = batch.Events[4].(*AllBlocksClearedEvent)
 	assert.True(t, ok, "event 4: got %T", batch.Events[4])
+}
+
+func TestDecodeSGLangCacheSalt(t *testing.T) {
+	ev := requireSingleBlockStored(t, decodeHex(t, sglangSaltedBatch))
+	require.NotNil(t, ev.CacheSalt)
+	assert.Equal(t, "tenant-a", *ev.CacheSalt)
+	assert.Equal(t, []int64{11, 12}, ev.BlockHashes)
+	assert.Len(t, ev.TokenIDs, 2)
+}
+
+// Array-encoded events have no position for cache_salt, so it stays unset
+// whatever their length.
+func TestDecodeArrayEventHasNoCacheSalt(t *testing.T) {
+	for _, fixture := range []string{legacyArrayHybrid, legacyArrayShort} {
+		ev := requireSingleBlockStored(t, decodeHex(t, fixture))
+		assert.Nil(t, ev.CacheSalt)
+	}
+}
+
+func TestDecodeVLLMMapEventHasNoCacheSalt(t *testing.T) {
+	assert.Nil(t, requireSingleBlockStored(t, decodeHex(t, vllmMapMaximal)).CacheSalt)
 }

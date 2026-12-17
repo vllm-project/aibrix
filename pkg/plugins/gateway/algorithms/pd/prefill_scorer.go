@@ -15,15 +15,17 @@ limitations under the License.
 */
 
 // Package pd contains the scoring types used by the PD (prefill-decode)
-// disaggregated-inference router. The scoring logic is split across three
+// disaggregated-inference router. The scoring logic is split across these
 // files:
 //
 //   - prefill_scorer.go  — PrefillScorePolicy / PrefillScorer interfaces and
 //     their built-in implementations (prefix_cache, least_request, conductor,
 //     token_load, hybrid_cache_load).
 //   - decode_scorer.go   — DecodeScorePolicy / DecodeScorer interfaces and
-//     their built-in implementations (load_balancing, least_request), plus the
+//     their built-in implementations (load_balance, least_request), plus the
 //     policy registry used by AIBRIX_DECODE_SCORE_POLICY.
+//   - scorer_list.go     — weighted scorer lists, which blend several of the
+//     above into one prefill or decode score.
 //   - trackers.go        — PrefillRequestTracker and PendingDecodeTracker,
 //     which bridge the gap between pod selection and actual request start.
 //   - token_load_tracker.go — TokenLoadTracker, the token-weighted prefill
@@ -204,8 +206,7 @@ func matchPDPrefix(
 		snap.Index == indexer &&
 		snap.Model == routingCtx.Model &&
 		snap.LoRAID == pdSeededPrefixLoRAID {
-		tokens := routingCtx.PrefixTokens()
-		if !needTokenCount || len(tokens) > 0 || routingCtx.PrefixText() == "" {
+		if tokens := routingCtx.PrefixTokens(); !needTokenCount || len(tokens) > 0 || routingCtx.PrefixText() == "" {
 			covered := true
 			projected := make(map[string]int, min(len(readyPodsMap), len(snap.Matches)))
 			for key := range readyPodsMap {
@@ -218,7 +219,7 @@ func matchPDPrefix(
 				}
 			}
 			if covered {
-				return projected, snap.Hashes[:len(snap.Hashes):len(snap.Hashes)], len(tokens), nil
+				return projected, snap.Hashes[:len(snap.Hashes):len(snap.Hashes)], promptTokenCount(routingCtx, len(tokens), needTokenCount), nil
 			}
 		}
 	}
@@ -227,7 +228,23 @@ func matchPDPrefix(
 		return nil, nil, 0, err
 	}
 	matchedPods, hashes = indexer.MatchPrefix(tokens, routingCtx.Model, readyPodsMap)
-	return matchedPods, hashes, len(tokens), nil
+	return matchedPods, hashes, promptTokenCount(routingCtx, len(tokens), needTokenCount), nil
+}
+
+// promptTokenCount is the prompt length the prefill cost uses. keyTokens counts the tokens of
+// the prefix-match key, whose JSON syntax is not prompt, so the count is scaled by the ratio of
+// the plain prompt text (routingCtx.Message) to the key. That keeps one tokenization per
+// request. It is 0 when the caller does not need a count.
+func promptTokenCount(routingCtx *types.RoutingContext, keyTokens int, needTokenCount bool) int {
+	key := routingCtx.PrefixText()
+	if !needTokenCount || keyTokens == 0 || key == "" {
+		return 0
+	}
+	plain := len(routingCtx.PromptText())
+	if plain >= len(key) {
+		return keyTokens
+	}
+	return int(int64(keyTokens) * int64(plain) / int64(len(key)))
 }
 
 // prefixCachePrefillPolicy scores prefill pods by prefix-cache hit percentage

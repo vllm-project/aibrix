@@ -89,10 +89,11 @@ type Metric struct {
 	// family that reports several under the same metric name, distinguished
 	// only by a label (e.g. vllm:engine_sleep_state, one gauge per
 	// sleep_state value). Optional: only applicable to raw Gauge/Counter
-	// metrics. Without it, parseMetricFromFamily keeps using the family's
-	// first instance, unchanged for every metric that does not set this.
+	// metrics. Without it, selectMetricInstance uses the first eligible instance.
 	RequiredLabelKey   string
 	RequiredLabelValue string
+	// sumPodRequestGauge combines request gauge series for a single Pod value. Per-model reads retain each model's value.
+	sumPodRequestGauge bool
 }
 
 // MetricValue is the interface for all metric values.
@@ -183,35 +184,56 @@ func (h *HistogramMetricValue) GetPercentile(percentile float64) (float64, error
 		return 0, fmt.Errorf("percentile must be between 0 and 100, got: %f", percentile)
 	}
 
-	type bucket struct {
-		upper float64
-		count float64
-		isInf bool
+	buckets, err := parseHistogramBuckets(h.Buckets)
+	if err != nil {
+		return 0, err
 	}
+	return histogramPercentile(buckets, h.Count, percentile)
+}
 
-	var buckets []bucket
-	var maxCount float64
-	for k, v := range h.Buckets {
+// histogramBucket is one bucket of a HistogramMetricValue with its bound parsed.
+type histogramBucket struct {
+	upper float64
+	count float64
+	isInf bool
+}
+
+// parseHistogramBuckets parses the bucket bounds and sorts the buckets by bound.
+// It is separate from GetPercentile so that an export can parse once for its
+// three percentiles (#3818).
+func parseHistogramBuckets(raw map[string]float64) ([]histogramBucket, error) {
+	buckets := make([]histogramBucket, 0, len(raw))
+	for k, v := range raw {
 		if k == "+Inf" {
-			buckets = append(buckets, bucket{upper: math.Inf(1), count: v, isInf: true})
+			buckets = append(buckets, histogramBucket{upper: math.Inf(1), count: v, isInf: true})
 		} else {
 			b, err := strconv.ParseFloat(k, 64)
 			if err != nil {
-				return 0, err
+				return nil, err
 			}
-			buckets = append(buckets, bucket{upper: b, count: v})
-		}
-		if v > maxCount {
-			maxCount = v
+			buckets = append(buckets, histogramBucket{upper: b, count: v})
 		}
 	}
 
 	sort.Slice(buckets, func(i, j int) bool {
 		return buckets[i].upper < buckets[j].upper
 	})
+	return buckets, nil
+}
 
-	// Use bucket-derived total if h.Count is missing or smaller than buckets.
-	totalCount := h.Count
+// histogramPercentile interpolates a percentile in buckets sorted by
+// parseHistogramBuckets. count is the histogram's Count. The caller checks
+// that the percentile is in (0, 100].
+func histogramPercentile(buckets []histogramBucket, count float64, percentile float64) (float64, error) {
+	var maxCount float64
+	for _, b := range buckets {
+		if b.count > maxCount {
+			maxCount = b.count
+		}
+	}
+
+	// Use bucket-derived total if Count is missing or smaller than buckets.
+	totalCount := count
 	if totalCount <= 0 || totalCount < maxCount {
 		totalCount = maxCount
 	}

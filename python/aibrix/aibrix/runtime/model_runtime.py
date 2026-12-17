@@ -53,6 +53,16 @@ def sanitize_ipc_name(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]", "-", name)
 
 
+def _claim_uid(claim_ref: Optional[Dict[str, str]]) -> str:
+    """The UID of the claim an engine runs for, or "" when it is not known."""
+    return (claim_ref or {}).get("uid") or ""
+
+
+def _claim_label(claim_ref: Optional[Dict[str, str]]) -> str:
+    claim_ref = claim_ref or {}
+    return f"{claim_ref.get('namespace', '')}/{claim_ref.get('name', '')}"
+
+
 logger = logging.getLogger(__name__)
 
 # NVML owns a process-global initialization state. Snapshot requests can run
@@ -72,6 +82,9 @@ _hbm_usable_by_device: Dict[str, int] = {}
 # a control plane deciding on it would treat a card as emptier than it is.
 KV_UNKNOWN = -1
 KV_CAPACITY_VERIFY_TIMEOUT_SECONDS = 5.0
+# Once deactivation starts, an engine must not wait indefinitely for clients
+# to disconnect. The supervisor escalates to SIGKILL after this grace period.
+ENGINE_STOP_GRACE_SECONDS = 30.0
 
 
 @dataclass
@@ -1376,7 +1389,14 @@ class ModelRuntime:
                         inst.pid
                     ):
                         self._increment_metric(self._re_adoption_outcomes, "stopping")
-                        self._launcher.stop(inst)
+                        try:
+                            if self._stop_stopping_instance(inst):
+                                self._models.pop(inst.model_name, None)
+                                self._clear_model_metric_gauges(inst.model_name)
+                                changed = True
+                        except Exception as exc:
+                            inst.last_error = f"stop failed: {exc}"
+                            changed = True
                     else:
                         self._increment_metric(self._re_adoption_outcomes, "removed")
                         self._models.pop(inst.model_name, None)
@@ -1684,6 +1704,42 @@ class ModelRuntime:
         inst.unready_since = None
         return True
 
+    def _stop_stopping_instance(self, inst: ModelInstance) -> bool:
+        """Request stop; return True when PID reuse proves the old group is gone."""
+        if isinstance(self._launcher, MockEngineLauncher):
+            self._launcher.stop(inst)
+            return False
+        # Do not signal an unrelated process if the recorded leader PID was
+        # reused. A missing leader is different: its workers can keep the
+        # original process group alive and still need to be stopped.
+        current_start_time = process_start_time(inst.pid)
+        if (
+            inst.pid_start_time is not None
+            and current_start_time is not None
+            and current_start_time != inst.pid_start_time
+        ):
+            # A PID cannot be reused while its old process group still exists.
+            # Report completion without signaling the unrelated replacement.
+            return True
+        if (
+            inst.pid is None
+            or (self._now() - inst.last_transition).total_seconds()
+            < ENGINE_STOP_GRACE_SECONDS
+        ):
+            self._launcher.stop(inst)
+            return False
+        logger.warning(
+            "escalating engine stop to SIGKILL: model=%s pid=%s waited=%.1fs",
+            inst.model_name,
+            inst.pid,
+            (self._now() - inst.last_transition).total_seconds(),
+        )
+        try:
+            os.killpg(inst.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass  # The group exited between the liveness check and the signal.
+        return False
+
     def _terminate_stale_process_group(self, inst: ModelInstance) -> bool:
         """Terminate surviving vLLM workers after their API parent is gone.
 
@@ -1846,10 +1902,11 @@ class ModelRuntime:
             if inst.phase == "stopping":
                 if self._process_handle_alive(inst) or process_group_is_alive(inst.pid):
                     try:
-                        self._launcher.stop(inst)
+                        if self._stop_stopping_instance(inst):
+                            remove.append(model_name)
+                            changed = True
                     except Exception as exc:
                         inst.last_error = f"stop failed: {exc}"
-                        inst.last_transition = now
                         changed = True
                 else:
                     remove.append(model_name)
@@ -1951,6 +2008,16 @@ class ModelRuntime:
                 validate_vllm_parallelism(engine_config, additional_config)
             existing = self._models.get(model_name)
             if existing is not None:
+                # An engine runs for one claim. Another claim that asks for the
+                # same model name is refused rather than handed this engine,
+                # which it would share and stop when it goes. The engine holds
+                # the name on this pod until it is stopped, even after it failed.
+                owner = _claim_uid(existing.claim_ref)
+                if owner and _claim_uid(claim_ref) not in ("", owner):
+                    raise ValueError(
+                        f"model {model_name!r} on this pod belongs to ModelClaim "
+                        f"{_claim_label(existing.claim_ref)}"
+                    )
                 if existing.phase == "failed":
                     raise RuntimeError(
                         f"model {model_name!r} has failed on this pod; "
@@ -2021,18 +2088,21 @@ class ModelRuntime:
             inst.kv_capacity_verify_until = None
             self._persist_locked()
             try:
-                self._launcher.stop(inst)
+                old_group_gone = self._stop_stopping_instance(inst)
             except Exception as exc:
                 inst.last_error = f"stop failed: {exc}"
-                inst.last_transition = self._now()
                 self._persist_locked()
                 raise
             # A real SIGTERM is asynchronous. Retain the stopping record until
             # the process exits so an agent crash in this interval can still
             # re-adopt and finish the stop instead of losing an orphan engine.
-            if inst.proc is None or (
-                not self._process_handle_alive(inst)
-                and not process_group_is_alive(inst.pid)
+            if (
+                old_group_gone
+                or inst.proc is None
+                or (
+                    not self._process_handle_alive(inst)
+                    and not process_group_is_alive(inst.pid)
+                )
             ):
                 self._models.pop(model_name, None)
                 self._clear_model_metric_gauges(model_name)

@@ -19,8 +19,11 @@ package routingalgorithms
 import (
 	"math/rand/v2"
 	"sort"
+	"sync"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/vllm-project/aibrix/pkg/cache"
+	"github.com/vllm-project/aibrix/pkg/constants"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/least"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
@@ -196,13 +199,6 @@ func ReselectCandidates(ctx *types.RoutingContext, c cache.Cache, router types.R
 
 func selectCandidates(ctx *types.RoutingContext, c cache.Cache, router types.Router, readyPods []*v1.Pod, k int) []*v1.Pod {
 	return selectCandidatesWithMetric(ctx, c, router, readyPods, nil, k, nil, true)
-}
-
-func selectCandidatesFromPodList(ctx *types.RoutingContext, c cache.Cache, router types.Router, readyPodList types.PodList, k int) []*v1.Pod {
-	if readyPodList == nil {
-		return nil
-	}
-	return selectCandidatesWithMetric(ctx, c, router, readyPodList.All(), readyPodList, k, nil, true)
 }
 
 // selectCandidatesWithMetric is the stage itself. countDecision says whether a decision it
@@ -463,5 +459,54 @@ func sampleCandidates(readyPods []*v1.Pod, k int, picked map[*v1.Pod]struct{}, c
 	}
 	for len(*candidates) < k {
 		add(readyPods[rand.IntN(len(readyPods))])
+	}
+}
+
+// Paths of the candidate stage, the path label of aibrix_routing_candidate_selections_total.
+const (
+	// candidatePathRanked: half the candidates were ranked on the strategies' estimates.
+	candidatePathRanked = "ranked"
+	// candidatePathNoEstimate: no strategy of the router has an estimate (random,
+	// power-of-two), so all K candidates were drawn at random, as intended.
+	candidatePathNoEstimate = "random_no_estimate"
+	// candidatePathEstimateFailed: the router has estimates but none could be computed (for
+	// example a cache without in-memory counts), so all K candidates were drawn at random.
+	// A steady rate here means the stage is running without the ranking it was configured for.
+	candidatePathEstimateFailed = "random_estimate_failed"
+	// candidatePathNoRankedSlot: K is too small to rank any slot (K = 1), so the candidate was
+	// drawn at random without estimating.
+	candidatePathNoRankedSlot = "random_no_ranked_slot"
+)
+
+var (
+	candidateSelectionsOnce sync.Once
+	candidateSelections     *prometheus.CounterVec
+)
+
+// recordCandidateSelection counts one decision that the candidate stage narrowed, by model
+// and path. Decisions the stage leaves alone (K = 0, K covering every ready pod, a strategy
+// that is not candidate-safe) are not counted.
+func recordCandidateSelection(model, path string) {
+	candidateSelectionsOnce.Do(func() {
+		vec := prometheus.NewCounterVec(
+			prometheus.CounterOpts{
+				Subsystem: constants.AibrixSubsystemName,
+				Name:      "routing_candidate_selections_total",
+				Help:      "Routing decisions narrowed to K candidate pods, by whether the candidates were ranked on in-memory estimates or drawn at random",
+			},
+			[]string{"model", "path"},
+		)
+		if err := prometheus.Register(vec); err != nil {
+			registered, ok := err.(prometheus.AlreadyRegisteredError)
+			if !ok {
+				klog.ErrorS(err, "failed to register candidate selection metric")
+				return
+			}
+			vec = registered.ExistingCollector.(*prometheus.CounterVec)
+		}
+		candidateSelections = vec
+	})
+	if candidateSelections != nil {
+		candidateSelections.WithLabelValues(model, path).Inc()
 	}
 }

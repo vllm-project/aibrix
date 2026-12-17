@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: canary-e2e
+  namespace: default
+  labels:
+    model.aibrix.ai/name: canary-e2e
+spec:
+  selector:
+    model.aibrix.ai/name: canary-e2e
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000

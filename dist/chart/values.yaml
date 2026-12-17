@@ -377,6 +377,8 @@ openTelemetry:
   # Only takes effect if serviceName is empty.
   host: ""
   port: 4317
+  # Timeout in milliseconds for Envoy's OTLP gRPC exports. Set to 0 to omit the override.
+  exportTimeoutMs: 5000
   # -- (Envoy-side only) The sampling rate for distributed tracing.
   # Note: This configuration currently only applies to Envoy's internal tracing.
   # The external authorization/processing plugin (Go service) currently uses a

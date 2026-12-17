@@ -86,96 +86,151 @@ func estimatePromptTokensWithConfig(reqBody []byte, cfg promptTokenEstimateConfi
 	if len(reqBody) == 0 {
 		return 0
 	}
-	if !hasMediaPayload(reqBody) {
+	shape := detectMediaShape(reqBody)
+	if shape == shapeNone {
 		return len(reqBody) / bytesPerTokenEstimate
 	}
-	if !gjson.ValidBytes(reqBody) {
+
+	// A request carries one top-level input shape, so walk the chat shape first
+	// and only fall back to the Responses shape when it has no media part at all.
+	// That keeps a body with media in both from being counted twice, while a
+	// Responses request that also carries a decoy messages key still has its
+	// input charged.
+	var usage mediaUsage
+	if shape == shapeChat {
+		if messages := gjsonFieldNoCopy(reqBody, "messages"); messages.IsArray() {
+			// Chat is the hot media path: the lenient gjson walk already reports
+			// the exact payload bytes, and a truncated body is rejected by the
+			// engine, so validating the whole body here would only add a second
+			// full scan.
+			usage.scanChatMessages(messages, cfg)
+		}
+	}
+	if !usage.sawMedia {
+		input := gjsonFieldNoCopy(reqBody, "input")
+		if !input.IsArray() {
+			return len(reqBody) / bytesPerTokenEstimate
+		}
+		// Responses bodies are validated before the walk: a truncated body can
+		// still parse far enough to look like it has media, and subtracting a
+		// payload that is not really there would mischarge the request.
+		if !gjson.ValidBytes(reqBody) {
+			return len(reqBody) / bytesPerTokenEstimate
+		}
+		usage.scanResponsesInput(input, cfg)
+	}
+
+	if usage.bytes == 0 && usage.tokens == 0 {
 		return len(reqBody) / bytesPerTokenEstimate
 	}
-
-	mediaBytes, mediaTokens := 0, 0
-	addPart := func(part gjson.Result) {
-		if part.Get("type").String() == "input_file" {
-			// A typed file part costs tokens even when it references an uploaded
-			// file by id and has no inline payload. Subtract every payload field
-			// present, but apply the file surcharge only once.
-			for _, key := range []string{"file_data", "file_url"} {
-				field := part.Get(key)
-				if field.Exists() && field.Type == gjson.String && len(field.Raw) > 2 {
-					mediaBytes += len(field.Raw)
-				}
-			}
-			mediaTokens += max(cfg.fileTokens, 0)
-			return
-		}
-		field, tokens := mediaPayload(part, cfg)
-		if !field.Exists() || field.Type != gjson.String || len(field.Raw) <= 2 {
-			return
-		}
-		// Raw includes the JSON quotes and any escaping, so it is exactly
-		// the number of request-body bytes this payload occupies.
-		mediaBytes += len(field.Raw)
-		mediaTokens += tokens
-	}
-	scanContent := func(content gjson.Result) {
-		if !content.IsArray() {
-			return
-		}
-		content.ForEach(func(_, part gjson.Result) bool {
-			addPart(part)
-			return true
-		})
-	}
-
-	messages := gjsonFieldNoCopy(reqBody, "messages")
-	if messages.IsArray() {
-		messages.ForEach(func(_, message gjson.Result) bool {
-			scanContent(message.Get("content"))
-			return true
-		})
-	}
-
-	// Responses API input can be a direct content-part array or message items
-	// with their own content arrays.
-	input := gjsonFieldNoCopy(reqBody, "input")
-	if input.IsArray() {
-		input.ForEach(func(_, item gjson.Result) bool {
-			typ := item.Get("type").String()
-			if typ == "input_image" || typ == "input_file" {
-				addPart(item)
-				return true
-			}
-			scanContent(item.Get("content"))
-			return true
-		})
-	}
-
-	if mediaBytes == 0 && mediaTokens == 0 {
-		return len(reqBody) / bytesPerTokenEstimate
-	}
-	textBytes := len(reqBody) - mediaBytes
-	if textBytes < 0 {
-		textBytes = 0
-	}
-	return textBytes/bytesPerTokenEstimate + mediaTokens
+	textBytes := max(len(reqBody)-usage.bytes, 0)
+	return textBytes/bytesPerTokenEstimate + usage.tokens
 }
 
-// hasMediaPayload keeps the common text-only path out of the JSON walk.
-// A false positive only costs one parse; the walk below checks the actual
-// messages[].content[] and Responses input parts, so text that merely mentions
-// a media key is not treated as media.
-func hasMediaPayload(body []byte) bool {
-	if !bytes.Contains(body, []byte(`"messages"`)) && !bytes.Contains(body, []byte(`"input"`)) {
-		return false
+type mediaShape int
+
+const (
+	// shapeNone means the body has no top-level media part to subtract.
+	shapeNone mediaShape = iota
+	// shapeChat is a Chat Completions body with a media part in messages[].
+	shapeChat
+	// shapeResponses is a Responses body with an input_image or input_file part.
+	shapeResponses
+)
+
+// detectMediaShape classifies the body from a few byte scans, keeping the common
+// text-only path and tool schemas out of the JSON parser. Chat media only matters
+// inside a messages array, and a Responses media part always carries its
+// input_image / input_file type, so an "image_url" property or an "input"
+// parameter in a tool schema does not look like media. Chats win when a body
+// somehow has both shapes, so its parts are charged once.
+func detectMediaShape(body []byte) mediaShape {
+	if bytes.Contains(body, []byte(`"messages"`)) {
+		if bytes.Contains(body, []byte(`"image_url"`)) ||
+			bytes.Contains(body, []byte(`"audio_url"`)) ||
+			bytes.Contains(body, []byte(`"input_audio"`)) ||
+			bytes.Contains(body, []byte(`"video_url"`)) ||
+			// Chat clients that pass a file part use the Responses input_file
+			// shape; the chat walk already charged it before the shape split.
+			bytes.Contains(body, []byte(`"input_file"`)) {
+			return shapeChat
+		}
 	}
-	return bytes.Contains(body, []byte(`"image_url"`)) ||
-		bytes.Contains(body, []byte(`"input_image"`)) ||
-		bytes.Contains(body, []byte(`"input_file"`)) ||
-		bytes.Contains(body, []byte(`"file_data"`)) ||
-		bytes.Contains(body, []byte(`"file_url"`)) ||
-		bytes.Contains(body, []byte(`"audio_url"`)) ||
-		bytes.Contains(body, []byte(`"input_audio"`)) ||
-		bytes.Contains(body, []byte(`"video_url"`))
+	if bytes.Contains(body, []byte(`"input_image"`)) || bytes.Contains(body, []byte(`"input_file"`)) {
+		return shapeResponses
+	}
+	return shapeNone
+}
+
+// mediaUsage accumulates the request-body bytes that belong to media payloads
+// and the token estimate charged for them.
+type mediaUsage struct {
+	bytes  int
+	tokens int
+	// sawMedia records that the walk visited a typed media part, even when its
+	// surcharge is zero or its payload is empty. The chat shape owns such a
+	// request, so a dual-shape body must not also be charged from input.
+	sawMedia bool
+}
+
+func (u *mediaUsage) addPart(part gjson.Result, cfg promptTokenEstimateConfig) {
+	typ := part.Get("type").String()
+	switch typ {
+	case "image_url", "input_image", "audio_url", "input_audio", "video_url", "input_file":
+		u.sawMedia = true
+	}
+	if typ == "input_file" {
+		// A typed file part costs tokens even when it references an uploaded
+		// file by id and has no inline payload. Subtract every payload field
+		// present, but apply the file surcharge only once.
+		for _, key := range []string{"file_data", "file_url"} {
+			field := part.Get(key)
+			if field.Exists() && field.Type == gjson.String && len(field.Raw) > 2 {
+				u.bytes += len(field.Raw)
+			}
+		}
+		u.tokens += max(cfg.fileTokens, 0)
+		return
+	}
+	field, tokens := mediaPayload(part, cfg)
+	if !field.Exists() || field.Type != gjson.String || len(field.Raw) <= 2 {
+		return
+	}
+	// Raw includes the JSON quotes and any escaping, so it is exactly
+	// the number of request-body bytes this payload occupies.
+	u.bytes += len(field.Raw)
+	u.tokens += tokens
+}
+
+func (u *mediaUsage) scanContent(content gjson.Result, cfg promptTokenEstimateConfig) {
+	if !content.IsArray() {
+		return
+	}
+	content.ForEach(func(_, part gjson.Result) bool {
+		u.addPart(part, cfg)
+		return true
+	})
+}
+
+func (u *mediaUsage) scanChatMessages(messages gjson.Result, cfg promptTokenEstimateConfig) {
+	messages.ForEach(func(_, message gjson.Result) bool {
+		u.scanContent(message.Get("content"), cfg)
+		return true
+	})
+}
+
+// scanResponsesInput walks a Responses input array, which can hold content parts
+// directly or message items with their own content arrays.
+func (u *mediaUsage) scanResponsesInput(input gjson.Result, cfg promptTokenEstimateConfig) {
+	input.ForEach(func(_, item gjson.Result) bool {
+		typ := item.Get("type").String()
+		if typ == "input_image" || typ == "input_file" {
+			u.addPart(item, cfg)
+			return true
+		}
+		u.scanContent(item.Get("content"), cfg)
+		return true
+	})
 }
 
 func mediaPayload(part gjson.Result, cfg promptTokenEstimateConfig) (gjson.Result, int) {

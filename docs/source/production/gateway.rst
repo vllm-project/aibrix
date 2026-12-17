@@ -12,6 +12,11 @@ Configuring Resources and Replica Count
 For production deployments, we recommend tuning replica counts and resource allocations for both
 the **Gateway Plugin** and the **Envoy Proxy** data plane.
 
+The default manifests and chart ship a single replica with ``maxUnavailable: 1``
+for both components. That is a development setting: a rollout removes the old
+Pod as the new one starts and fails requests until the replacement is ready.
+Use the settings in this guide for production.
+
 Gateway Plugin
 ~~~~~~~~~~~~~~
 
@@ -110,6 +115,11 @@ for configuration examples and budget constraints. Validate plugin and Envoy
 rolling updates separately with long SSE streams, including an idle Pod and
 an over-budget stream; keep the other gateway components and model backends
 available during each test.
+
+Even with the hook and multiple replicas, a rollout remains best-effort: a
+handful of requests can still fail and streams can be cut at the moment new
+gateway policies are applied to the running proxy, and when the old plugin Pod
+is removed after its replacement is ready. Budget for this in upgrade windows.
 
 Gateway Plugin Model Discovery and Listing
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -39,3 +39,41 @@ func TestExtractBearerToken(t *testing.T) {
 	_, ok = extractBearerToken("token-a")
 	assert.False(t, ok)
 }
+
+func TestIsAuthorized(t *testing.T) {
+	cfg := &APIKeyAuthConfig{Token: "token-a"}
+
+	tests := []struct {
+		name   string
+		header string
+		want   bool
+	}{
+		{name: "matching token", header: "Bearer token-a", want: true},
+		{name: "scheme is case-insensitive", header: "bearer token-a", want: true},
+		{name: "surrounding whitespace", header: "  Bearer   token-a  ", want: true},
+		{name: "wrong token", header: "Bearer token-b", want: false},
+		{name: "token prefix", header: "Bearer token", want: false},
+		{name: "missing scheme", header: "token-a", want: false},
+		{name: "other scheme", header: "Basic token-a", want: false},
+		{name: "scheme only", header: "Bearer ", want: false},
+		{name: "empty header", header: "", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, cfg.IsAuthorized(tt.header))
+		})
+	}
+}
+
+// An empty configured token must never authorize a request. The gateway only
+// checks the key when a token is set, but IsAuthorized itself fails closed so
+// a caller that skips that check cannot let every request through.
+func TestIsAuthorizedFailsClosedWithoutToken(t *testing.T) {
+	t.Setenv(envAuthBearerToken, "   ")
+	cfg := LoadAPIKeyAuthConfig()
+	require.Empty(t, cfg.Token)
+
+	for _, header := range []string{"", "Bearer ", "Bearer", "Bearer token-a"} {
+		assert.False(t, cfg.IsAuthorized(header), "header %q", header)
+	}
+}

@@ -289,8 +289,14 @@ The sample claims:
    * - Field
      - Meaning
    * - ``modelName``
-     - The name clients send as ``model``. Defaults to the claim's name. Give
-       each claim its own model name.
+     - The name clients send as ``model``. Defaults to the claim's name. Each
+       claim in a namespace needs its own model name. If two claims use one
+       name, the claim that already has an engine keeps it. Otherwise the older
+       claim keeps it, unless its ``perGPU`` or ``engineConfig`` is invalid. The
+       other claim stays ``Pending`` with ``Scheduled`` reason
+       ``ModelNameInUse``. The gateway routes by model name across namespaces,
+       so claims in different namespaces that use one name share the requests
+       for it.
    * - ``podSelector``
      - Required. Selects the pool, usually by ``claim.model.aibrix.ai/pool``,
        among the Pods in the claim's namespace.
@@ -695,6 +701,12 @@ from the deletion to finish the requests in progress, and asks the runtime
 agent to stop it. A sleeping or starting engine is stopped at once. Delete
 claims before their pool, so that the controller can stop their engines.
 
+The runtime sends SIGTERM when engine stopping begins. If the engine process
+or its process group remains alive after 30 seconds, the supervisor attempts
+SIGKILL for that engine's process group. This grace period is separate from the
+controller's drain timeout; it is a signal-escalation threshold, not a guarantee
+of process exit or Claim deletion within a fixed time.
+
 Status
 ------
 
@@ -741,6 +753,9 @@ Until then, it gives one of these reasons:
    * - ``WaitingForPlacementTurn``
      - Another feasible claim has an earlier priority/FIFO placement turn for
        the same pool.
+   * - ``ModelNameInUse``
+     - Another claim in the namespace keeps the same ``modelName``. The message
+       names that claim.
 
 The ``Ready`` condition is ``True`` with ``ModelClaimActive`` while the claim
 serves. Otherwise, its reason says what holds the claim back:

@@ -14,6 +14,7 @@ This page is the gateway routing reference. Dedicated guides cover the strategie
 - :doc:`semantic-router`
 - :doc:`omni`
 - :doc:`external-replica-routing`
+- :doc:`canary-routing`
 
 .. contents:: On this page
    :local:
@@ -241,7 +242,7 @@ KV-cache aware
 
   - **Load:** it is purely about prefix caching and does not itself gate on cluster-wide load imbalance; the gateway applies the :ref:`load-imbalance gate <load_imbalance_gate>` centrally ahead of it.
   - **Modes:** standard (local hash table) or KV sync (real-time distributed index, enabled with ``AIBRIX_PREFIX_CACHE_KV_EVENT_SYNC_ENABLED=true``).
-  - **Chat requests:** the matched text starts with a canonical rendering of ``tools`` when present, because chat templates commonly render tools ahead of the messages. Set ``AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS=false`` to match on messages only. In KV sync mode, chat requests tokenized through the remote chat template carry their ``tools``, so the template places them.
+  - **Prompt text:** the matched text is read from the request body by its shape, the same way for every API, and includes the request's ``tools`` (or legacy ``functions``) when present. Set ``AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS=false`` to leave them out. In KV sync mode, chat requests are tokenized through the remote chat template, which places their ``tools``.
 
 * ``prefix-cache-preble``: routes considering both prefix cache hits and pod load, based on `Preble: Efficient Distributed Prompt Scheduling for LLM Serving <https://arxiv.org/abs/2407.00023>`_.
 
@@ -352,7 +353,7 @@ Add the ``model.aibrix.ai/config`` annotation to the pod template of your ``Depl
                 "promptLenBucketMinLength": 8192,
                 "promptTokensGte": 8192,
                 "prefillScorePolicy": "prefix_cache",
-                "decodeScorePolicy": "load_balancing"
+                "decodeScorePolicy": "load_balance"
               }
             },
             "cache-friendly": {
@@ -405,7 +406,7 @@ When ``config-profile: auto`` is used, the gateway evaluates the supported reque
 
 * A profile matches only when all of its supported hints match the request.
 * If no profile matches, the gateway uses ``defaultProfile`` (or ``"default"``).
-* ``promptTokens*`` uses the gateway's existing prompt text extraction and local token estimation.
+* ``promptTokens*`` estimates tokens locally from the request's plain prompt text, which counts the system prompt, instructions, role names and, unless ``AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS=false``, tool definitions as well as the messages (see :ref:`prefix_cache_aware_routing`).
 * ``maxTokens*`` reads ``max_tokens`` first, then ``max_completion_tokens`` when ``max_tokens`` is absent.
 
 Top-level fields
@@ -510,7 +511,7 @@ For platform-managed models whose routing policy must be authoritative, also set
               "routingStrategy": "pd",
               "routingConfig": {
                 "prefillScorePolicy": "prefix_cache",
-                "decodeScorePolicy": "load_balancing"
+                "decodeScorePolicy": "load_balance"
               }
             }
           }
@@ -1315,6 +1316,8 @@ Collect logs from the Envoy proxy and the gateway plugin for deeper investigatio
        Multi-modal serving and sticky video job routing.
    :doc:`external-replica-routing`
        Delegating replica selection to an operator-run decision service.
+   :doc:`canary-routing`
+       Routing canary-marked traffic to canary pods only.
    :doc:`../../designs/aibrix-gateway`
        Gateway architecture and how to add a routing algorithm.
    :doc:`../../production/gateway`

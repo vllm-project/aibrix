@@ -267,6 +267,18 @@ circuit breakers open. Set it to `false` to disable these gauges. This boolean
 option does not change circuit breaker limits; if the key is absent, the
 template falls back to `false`.
 
+### Envoy OTLP export timeout
+
+With tracing enabled, `openTelemetry.exportTimeoutMs` bounds each Envoy OTLP
+gRPC export. The default is `5000` (5 seconds). Set it to `0` to omit the
+override. This setting requires `extensionApis.enableEnvoyPatchPolicy` in Envoy
+Gateway.
+
+To verify recovery from a Collector restart, keep generating traces during the
+restart and check that new Envoy spans arrive after the Collector is ready.
+For an Export that stalls, check that `cluster.tracing.upstream_rq_timeout`
+increases and the active request count drops as timed-out streams are released.
+
 ### Helm Lint
 
 Run the following to validate the chart, If you encounter errors such as:

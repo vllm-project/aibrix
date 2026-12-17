@@ -55,7 +55,7 @@ func TestModelClaimNotPlacedYetIsRetryable(t *testing.T) {
 	// A claim left by an earlier run keeps its name until its finalizer is
 	// gone, so it is deleted and waited for before this one is made.
 	_ = claims.Delete(ctx, unplacedClaim, metav1.DeleteOptions{})
-	require.NoError(t, wait.PollUntilContextTimeout(ctx, time.Second, 60*time.Second, true,
+	require.NoError(t, wait.PollUntilContextTimeout(ctx, pollInterval, 60*time.Second, true,
 		func(ctx context.Context) (bool, error) {
 			_, err := claims.Get(ctx, unplacedClaim, metav1.GetOptions{})
 			return apierrors.IsNotFound(err), nil
