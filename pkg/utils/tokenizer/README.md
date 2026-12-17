@@ -103,10 +103,11 @@ if extended, ok := tok.(interface {
     ctx := context.Background()
     
     // Tokenize with options
+    addSpecialTokens := true
     input := tokenizer.TokenizeInput{
         Type:             tokenizer.CompletionInput,
         Text:             "Hello, world!",
-        AddSpecialTokens: true,
+        AddSpecialTokens: &addSpecialTokens,
     }
     result, err := extended.TokenizeWithOptions(ctx, input)
     if err != nil {
@@ -232,6 +233,7 @@ The package currently supports the following remote tokenizer engines:
 2. **SGLang** (`sglang`)
    - Tokenization through `/tokenize` (also served as `/v1/tokenize`), for text prompts and chat messages
    - Chat messages are rendered as for `/v1/chat/completions`, with the fields in `sglangChatFields` forwarded as sent, including `tools`, `tool_choice`, `reasoning_effort`, `thinking`, `reasoning`, `task` and `chat_template_kwargs`; `add_generation_prompt` and `add_special_tokens` are not sent
+   - A completion prompt sends only `prompt`: SGLang's `/v1/completions` does not take `add_special_tokens`, so forwarding a request's own value would not match what it prefills
    - No detokenization
 
 ## Extending the Package

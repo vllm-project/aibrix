@@ -392,8 +392,9 @@ func (k *kvSyncPrefixCacheRouter) tokenizeChatRequest(ctx *types.RoutingContext,
 
 // tokenizeCompletionRequest tokenizes a completions request as the engine does. A
 // token-id prompt is used as given: those are the tokens the engine prefills. A
-// string prompt is sent to the engine's tokenizer with the request's own
-// add_special_tokens, as the client sent them. Any other prompt, such as a list of
+// string prompt is sent to the engine's tokenizer with the fields that engine's
+// /tokenize renders the prompt from, as the client sent them (vLLM also takes
+// add_special_tokens; SGLang's completions ignore it). Any other prompt, such as a list of
 // prompts the engine serves separately, has no single prefix to match. Returns nil
 // to route without prefix matching.
 func (k *kvSyncPrefixCacheRouter) tokenizeCompletionRequest(ctx *types.RoutingContext, tokenizerToUse tokenizer.Tokenizer) []byte {

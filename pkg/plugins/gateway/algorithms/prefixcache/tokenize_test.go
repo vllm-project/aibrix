@@ -950,8 +950,9 @@ func newCompletionsContext(t *testing.T, body string) *types.RoutingContext {
 	return ctx
 }
 
-// A string prompt goes to the engine's tokenizer with the request's own fields, as the
-// client sent them, not the gateway's rebuilt prompt text or its own add_special_tokens.
+// A string prompt goes to the engine's tokenizer with the fields that engine's /tokenize
+// renders the prompt from, as the client sent them, not the gateway's rebuilt prompt text
+// or its own add_special_tokens.
 func TestKVSyncCompletionsTokenizeRequestFields(t *testing.T) {
 	for _, engine := range []string{"vllm", "sglang"} {
 		t.Run(engine, func(t *testing.T) {
@@ -967,8 +968,16 @@ func TestKVSyncCompletionsTokenizeRequestFields(t *testing.T) {
 			call := <-calls
 			assert.Equal(t, "/tokenize", call.path)
 			assert.Equal(t, `"Hello\nworld"`, string(call.body["prompt"]))
-			assert.Equal(t, `false`, string(call.body["add_special_tokens"]))
 			assert.Equal(t, `"test-model"`, string(call.body["model"]))
+			if engine == "sglang" {
+				// SGLang's /v1/completions does not take add_special_tokens and
+				// prefills with the tokenizer's default, so sending the request's
+				// own value would shift every block (see sglangCompletionFields).
+				assert.NotContains(t, call.body, "add_special_tokens")
+				assert.Len(t, call.body, 2, "only the fields the tokenize API takes are sent")
+				return
+			}
+			assert.Equal(t, `false`, string(call.body["add_special_tokens"]))
 			assert.Len(t, call.body, 3, "only the fields the tokenize API takes are sent")
 		})
 	}

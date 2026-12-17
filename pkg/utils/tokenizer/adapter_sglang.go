@@ -71,7 +71,6 @@ func (a *sglangAdapter) SupportsChat() bool {
 // completion prompt.
 var sglangCompletionFields = []string{
 	"prompt",
-	"add_special_tokens",
 }
 
 // sglangChatFields are the chat request fields SGLang renders the prompt from.

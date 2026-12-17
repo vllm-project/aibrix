@@ -64,7 +64,7 @@ func TestSGLangAdapterPrepareTokenizeRequest(t *testing.T) {
 		require.NoError(t, err)
 		body, ok := req.(json.RawMessage)
 		require.True(t, ok, "a body built from request fields is sent as is")
-		assert.Equal(t, `{"model":"m","prompt":"hi","add_special_tokens":false}`, string(body))
+		assert.Equal(t, `{"model":"m","prompt":"hi"}`, string(body))
 	})
 
 	t.Run("chat", func(t *testing.T) {

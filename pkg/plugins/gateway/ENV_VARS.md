@@ -693,8 +693,9 @@ The following variables have interdependencies that must be satisfied together:
   `AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT` is optional; when set, it overrides per-pod discovery for all models.
 
   Chat completions use the engine's chat-template tokenizer, and `/v1/completions` the engine's
-  tokenizer on the request's own `prompt` and `add_special_tokens`: the request fields the
-  engine's `/tokenize` takes are forwarded as the client sent them. A token-id prompt is used as
+  tokenizer on the request's own `prompt`: the request fields the
+  engine's `/tokenize` takes are forwarded as the client sent them. vLLM also takes the
+  request's `add_special_tokens`; SGLang's `/v1/completions` does not, so it is not sent there. A token-id prompt is used as
   given, and any other prompt that is not one string (such as a list of prompts) skips prefix
   matching. If an attempt fails or the tokenizer cannot handle the request, the gateway skips
   prefix matching and does not retry with plain prompt text. Other endpoints tokenize the plain
