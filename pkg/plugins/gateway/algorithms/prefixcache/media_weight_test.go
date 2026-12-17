@@ -362,3 +362,70 @@ func TestPrefixCacheMediaWeighting_CandidatesThenScores(t *testing.T) {
 	assert.Equal(t, float64(ctx.SeededPrefixMatch().Matches[utils.GeneratePodKey(holder.Namespace, holder.Name)]), fresh[holder.Name])
 	assert.Greater(t, fresh[holder.Name], float64(0))
 }
+
+// manyMediaScore is the score of a request with n media parts of two blocks each, every part
+// after textBlocks blocks of text, followed by textBlocks more.
+func manyMediaScore(n, textBlocks int) *mediaScore {
+	spans := make([]mediaSpan, n)
+	at := 0
+	for i := range spans {
+		at += textBlocks
+		spans[i] = mediaSpan{start: at, end: at + 2, ratio: mediaRatio([]float64{0.25, 0.5, 0.75}[i%3])}
+		at += 2
+	}
+	return newMediaScore(at+textBlocks, spans)
+}
+
+func TestMediaScore_ScorerMatchesPercent(t *testing.T) {
+	for _, s := range []*mediaScore{
+		newMediaScore(20, nil),
+		newMediaScore(20, []mediaSpan{{10, 12, mediaRatio(0.25)}}),
+		newMediaScore(30, []mediaSpan{{5, 7, mediaRatio(0.25)}, {7, 9, mediaRatio(0.75)}, {15, 17, mediaRatio(0.5)}}),
+		manyMediaScore(256, 3),
+	} {
+		// In order, as a lookup asks.
+		scorer := s.scorer()
+		for depth := 1; depth <= s.blocks+1; depth++ {
+			require.Equal(t, s.percent(depth), scorer(depth), "depth %d of %d", depth, s.blocks)
+		}
+		// Out of order still gives the same answers.
+		scorer = s.scorer()
+		for _, depth := range []int{s.blocks / 2, 1, s.blocks, 3, s.blocks / 3, s.blocks - 1, 0} {
+			require.Equal(t, s.percent(depth), scorer(depth), "depth %d of %d", depth, s.blocks)
+		}
+	}
+}
+
+func TestMediaScore_ScorersAreIndependent(t *testing.T) {
+	s := manyMediaScore(8, 4)
+	a, b := s.scorer(), s.scorer()
+	for depth := 1; depth <= s.blocks; depth++ {
+		require.Equal(t, s.percent(depth), a(depth))
+	}
+	// a's cursor is at the end; b starts from the beginning.
+	assert.Equal(t, s.percent(1), b(1))
+	assert.Equal(t, s.percent(5), b(5))
+}
+
+// BenchmarkMediaScore scores every depth of one lookup over a request with 256 images, as
+// seqSearchPrefix does under the index's read lock.
+func BenchmarkMediaScore(b *testing.B) {
+	s := manyMediaScore(256, 8)
+	b.Run("binary-search", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			for depth := 1; depth <= s.blocks; depth++ {
+				_ = s.percent(depth)
+			}
+		}
+	})
+	b.Run("cursor", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			score := s.scorer()
+			for depth := 1; depth <= s.blocks; depth++ {
+				_ = score(depth)
+			}
+		}
+	})
+}

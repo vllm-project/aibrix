@@ -552,10 +552,15 @@ func TestRoutingContext_PrefixMediaAndScore(t *testing.T) {
 	ctx.SetPrefixMedia(media)
 	assert.Equal(t, media, ctx.PrefixMedia())
 
-	score := func(depth int) int { return depth }
+	scorers := 0
+	score := func() func(int) int {
+		scorers++
+		return func(depth int) int { return depth }
+	}
 	ctx.SetPrefixTokensScored([]byte("abcd"), score)
 	require.NotNil(t, ctx.PrefixMatchScore())
 	assert.Equal(t, 3, ctx.PrefixMatchScore()(3))
+	assert.Equal(t, 2, scorers, "each lookup gets its own scorer")
 
 	// New tokens drop the score of the old ones.
 	ctx.SetPrefixTokens([]byte("efgh"))

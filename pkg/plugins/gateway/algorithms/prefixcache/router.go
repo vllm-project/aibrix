@@ -511,7 +511,7 @@ func (p *prefixCacheRouter) tokenizeMediaWeighted(ctx *types.RoutingContext, med
 	if klog.V(4).Enabled() {
 		klog.V(4).InfoS("prefix_cache_media_weighted", "request_id", ctx.RequestID, "media_parts", len(media), "blocks", score.blocks)
 	}
-	ctx.SetPrefixTokensScored(tokens, score.percent)
+	ctx.SetPrefixTokensScored(tokens, score.scorer)
 	return tokens, nil
 }
 
