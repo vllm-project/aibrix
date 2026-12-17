@@ -180,9 +180,12 @@ func parseSchedule(schedule autoscalingv1alpha1.PodAutoscalerSchedule, base Boun
 	if err != nil {
 		return parsedSchedule{}, fmt.Errorf("startTime: %w", err)
 	}
-	end, err := parseTimeOfDay(schedule.EndTime)
-	if err != nil {
-		return parsedSchedule{}, fmt.Errorf("endTime: %w", err)
+	end := minutesPerDay
+	if schedule.EndTime != "24:00" {
+		end, err = parseTimeOfDay(schedule.EndTime)
+		if err != nil {
+			return parsedSchedule{}, fmt.Errorf("endTime: %w", err)
+		}
 	}
 	if start >= end {
 		return parsedSchedule{}, fmt.Errorf("startTime must be earlier than endTime")
@@ -278,8 +281,16 @@ func (s parsedSchedule) nextTransitionAfter(now time.Time) (time.Time, bool) {
 		}
 		year, month, dayOfMonth := base.Date()
 		for _, minute := range []int{s.startMinute, s.endMinute} {
-			// Elapsed hours from midnight can differ from local clock time across DST.
-			candidate := time.Date(year, month, dayOfMonth, minute/60, minute%60, 0, 0, s.location)
+			var candidate time.Time
+			if minute == minutesPerDay {
+				// 24:00 is the first instant of the next local day. That midnight may
+				// not exist (Santiago jumps 24:00 to 01:00), so step one minute past
+				// 23:59 instead of building 00:00.
+				candidate = time.Date(year, month, dayOfMonth, 23, 59, 0, 0, s.location).Add(time.Minute)
+			} else {
+				// Elapsed hours from midnight can differ from local clock time across DST.
+				candidate = time.Date(year, month, dayOfMonth, minute/60, minute%60, 0, 0, s.location)
+			}
 			if candidate.After(local) {
 				return candidate.In(time.UTC), true
 			}

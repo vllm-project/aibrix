@@ -205,7 +205,8 @@ Scheduled replica bounds
 ``PodAutoscaler`` supports optional scheduled replica bounds under
 ``spec.schedules``. Each entry defines a recurring daily wall-clock window with
 ``startTime`` and ``endTime`` in strict zero-padded ``HH:MM`` format. The start
-time is inclusive and the end time is exclusive. While active, a schedule
+time is inclusive and the end time is exclusive. Use ``endTime: "24:00"`` to
+end a window at the next midnight (for example ``22:00`` to ``24:00``). While active, a schedule
 overrides the base ``spec.minReplicas`` and/or ``spec.maxReplicas``.
 
 If ``timezone`` is omitted, schedules are evaluated in UTC. When set,
