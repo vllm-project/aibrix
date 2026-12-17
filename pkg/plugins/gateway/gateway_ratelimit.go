@@ -77,8 +77,12 @@ func (s *Server) checkLimits(ctx context.Context, user utils.User) (int64, *extP
 			err.Error(), "", ""), err
 	}
 	// checkRPM is a pre-check; use the incremented value for RPM admission.
-	// Refund rejected increments on a best-effort basis. If the window expires
-	// before the refund, it can decrement the next window's counter.
+	// Refund rejected increments on a best-effort basis; if the window expires
+	// before the refund, incrAndExpireScript treats a missing key as a no-op and
+	// clamps in-window decrements at 0. Known limit: counter keys are not
+	// time-bucketed, so if another request has already started the next window,
+	// a late refund decrements the new window's active counter (clamped at 0)
+	// and allows one extra admission in that window.
 	if rpm > user.Rpm {
 		if _, derr := s.ratelimiter.Incr(ctx, fmt.Sprintf("%v_RPM_CURRENT", user.Name), -1); derr != nil {
 			klog.ErrorS(derr, "fail to refund rejected RPM increment for user", "user", user.Name)
@@ -168,10 +172,12 @@ func (s *Server) enforceModelRPS(ctx context.Context, model string, routingCtx *
 // decrModelRPS decrements the per-profile RPS counter by 1. Call this when a routing
 // failure occurs after enforceModelRPS has already incremented the counter, so that
 // requests which never reached the backend do not consume quota.
-// Note: if the 1-second window expires between the increment and this decrement, the
-// decrement lands on a fresh (zero) key and drives the counter negative. Preventing this
-// would require an atomic floor-at-zero Lua script, which is not worth the added complexity
-// given the window resets within one second and the counter self-corrects.
+// If the window expires before this decrement runs (which can last up to an hour for
+// sub-1 RPS profiles), incrAndExpireScript treats a refund against a missing key as a
+// no-op and clamps in-window decrements at 0 so the counter never goes negative.
+// Known limit: counter keys are not time-bucketed, so if another request has already
+// started the next window when a late refund arrives, the refund still decrements the
+// active counter (clamped at 0) and that window can admit extra requests.
 func (s *Server) decrModelRPS(ctx context.Context, model string, routingCtx *types.RoutingContext) {
 	if routingCtx.ConfigProfile == nil || routingCtx.ConfigProfile.RequestsPerSecond <= 0 {
 		return
