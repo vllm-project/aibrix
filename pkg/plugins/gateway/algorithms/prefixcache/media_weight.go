@@ -79,18 +79,47 @@ func newMediaScore(blocks int, spans []mediaSpan) *mediaScore {
 }
 
 // percent returns the match percentage of the first depth blocks: 100 only for a full match,
-// otherwise in [1, 99]. It is called under the prefix index's read lock, so it does a binary
-// search over the media parts and no allocation.
+// otherwise in [1, 99]. It finds the media parts inside depth by binary search; a prefix lookup
+// uses a cursor instead (see scorer).
 func (s *mediaScore) percent(depth int) int {
+	return s.percentAt(depth, s.mediaWithin(depth))
+}
+
+// mediaWithin returns how many media parts start inside the first depth blocks.
+func (s *mediaScore) mediaWithin(depth int) int {
+	return sort.Search(len(s.media), func(i int) bool { return s.media[i].start >= depth })
+}
+
+// scorer returns a scorer for one prefix lookup. The lookup asks for depths 1, 2, ... in order
+// under the prefix index's read lock, so the scorer keeps a cursor over the media parts: each
+// part is passed once, O(blocks + media) in all instead of a binary search per block, with no
+// allocation per depth. A depth below the last one asked, which a lookup never does, falls back
+// to a binary search. The cursor lives in the returned closure, so concurrent lookups of one
+// request each take their own scorer (RoutingContext.PrefixMatchScore).
+func (s *mediaScore) scorer() func(depth int) int {
+	j, last := 0, 0
+	return func(depth int) int {
+		if depth < last {
+			j = s.mediaWithin(depth)
+		}
+		for j < len(s.media) && s.media[j].start < depth {
+			j++
+		}
+		last = depth
+		return s.percentAt(depth, j)
+	}
+}
+
+// percentAt is percent with j, the number of media parts that start inside depth, known.
+func (s *mediaScore) percentAt(depth, j int) int {
 	if depth <= 0 {
 		return 0
 	}
 	if depth >= s.blocks || s.total <= 0 {
 		return 100
 	}
-	// j is the number of media parts that start inside the matched depth. All but the last of
-	// them are fully matched; the last may be cut off, and then earns no credit.
-	j := sort.Search(len(s.media), func(i int) bool { return s.media[i].start >= depth })
+	// All but the last of the j media parts are fully matched; the last may be cut off, and then
+	// earns no credit.
 	mediaBlocks, credit := 0, 0.0
 	if j > 0 {
 		last := s.media[j-1]

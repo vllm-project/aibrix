@@ -146,8 +146,8 @@ type promptState struct {
 	tokens []int
 	// prefixTokens caches the prefix-cache router's tokens, see PrefixTokens.
 	prefixTokens []byte
-	// prefixScore maps a match depth of prefixTokens to a percentage, see PrefixMatchScore.
-	prefixScore func(depth int) int
+	// prefixScore returns a scorer of the match depths of prefixTokens, see PrefixMatchScore.
+	prefixScore func() func(depth int) int
 	// prefixMedia holds the weighted media parts of the prefix-match key, see PrefixMedia.
 	prefixMedia []MediaRef
 }
@@ -518,18 +518,22 @@ func (r *RoutingContext) SetPrefixTokens(tokens []byte) {
 	r.prompt.prefixScore = nil
 }
 
-// SetPrefixTokensScored is SetPrefixTokens for tokens whose match depths are scored by score
-// instead of by the share of blocks matched.
-func (r *RoutingContext) SetPrefixTokensScored(tokens []byte, score func(depth int) int) {
+// SetPrefixTokensScored is SetPrefixTokens for tokens whose match depths are scored by a scorer
+// from newScore instead of by the share of blocks matched. newScore is called once per prefix
+// lookup, so a scorer may keep state across the depths of one lookup.
+func (r *RoutingContext) SetPrefixTokensScored(tokens []byte, newScore func() func(depth int) int) {
 	r.SetPrefixTokens(tokens)
-	r.prompt.prefixScore = score
+	r.prompt.prefixScore = newScore
 }
 
-// PrefixMatchScore returns the score stored with the prefix tokens by SetPrefixTokensScored:
-// the match percentage of a depth, in blocks. It is nil for tokens scored by the share of
-// blocks matched.
+// PrefixMatchScore returns a new scorer for one prefix lookup of the tokens stored by
+// SetPrefixTokensScored: the match percentage of a depth, in blocks. It is nil for tokens scored
+// by the share of blocks matched.
 func (r *RoutingContext) PrefixMatchScore() func(depth int) int {
-	return r.prompt.prefixScore
+	if r.prompt.prefixScore == nil {
+		return nil
+	}
+	return r.prompt.prefixScore()
 }
 
 // PrefixMedia returns the weighted media parts of the prefix-match key, in key order.
