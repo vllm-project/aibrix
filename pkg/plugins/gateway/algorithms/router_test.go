@@ -2755,9 +2755,7 @@ func blendVideoRequest(t *testing.T, pods []*v1.Pod, load map[*v1.Pod]float64, p
 			`{"type":"text","text":"` + question + `"}]}]}`)
 	}
 	cfg := util.DefaultPromptTextConfig()
-	if weightVideo > 0 {
-		cfg.MediaPartWeights = map[string]float64{"video_url": weightVideo}
-	}
+	cfg.MediaPartWeights = map[string]float64{"video_url": weightVideo}
 	builder := util.NewPromptTextBuilder(cfg)
 	newCtx := func(id string, b []byte) *types.RoutingContext {
 		p := builder.Build(id, b)

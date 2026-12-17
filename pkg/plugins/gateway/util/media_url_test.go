@@ -17,6 +17,7 @@ limitations under the License.
 package util
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -103,7 +104,8 @@ func TestNormalizeMediaURL(t *testing.T) {
 
 func TestParseMediaWeight(t *testing.T) {
 	for in, want := range map[string]float64{
-		"":      0,
+		"":      0.5,
+		" \t ":  0.5,
 		"0":     0,
 		"0.25":  0.25,
 		" 0.5 ": 0.5,
@@ -116,22 +118,73 @@ func TestParseMediaWeight(t *testing.T) {
 		"-Inf":  0,
 		"abc":   0,
 	} {
-		assert.Equal(t, want, parseMediaWeight("TEST_WEIGHT", in), "input %q", in)
+		assert.Equal(t, want, parseMediaWeight("TEST_WEIGHT", in, 0.5), "input %q", in)
 	}
 }
 
 func TestMediaWeightsFromEnv(t *testing.T) {
-	t.Setenv(envMediaWeightImage, "0.25")
-	t.Setenv(envMediaWeightAudio, "0")
-	t.Setenv(envMediaWeightVideo, "bogus")
-	assert.Equal(t, map[string]float64{"image_url": 0.25}, mediaWeightsFromEnv())
-
-	t.Setenv(envMediaWeightImage, "")
-	assert.Empty(t, mediaWeightsFromEnv(), "no weight set means media weighting is off")
+	t.Setenv(constants.EnvPrefixCacheUseRemoteTokenizer, "false")
+	t.Setenv(constants.EnvPrefixCacheKVEventSyncEnabled, "false")
+	defaults := map[string]float64{"image_url": 0.90, "audio_url": 0.90, "video_url": 0.90}
+	for _, tc := range []struct {
+		name   string
+		values map[string]string
+		want   map[string]float64
+	}{
+		{name: "unset defaults", want: defaults},
+		{
+			name:   "empty defaults",
+			values: map[string]string{envMediaWeightImage: "", envMediaWeightAudio: "", envMediaWeightVideo: ""},
+			want:   defaults,
+		},
+		{
+			name:   "whitespace defaults",
+			values: map[string]string{envMediaWeightImage: " ", envMediaWeightAudio: "\t", envMediaWeightVideo: "\n"},
+			want:   defaults,
+		},
+		{
+			name:   "overrides",
+			values: map[string]string{envMediaWeightImage: "0.1", envMediaWeightAudio: "0.2", envMediaWeightVideo: "0.3"},
+			want:   map[string]float64{"image_url": 0.1, "audio_url": 0.2, "video_url": 0.3},
+		},
+		{
+			name:   "one type disabled",
+			values: map[string]string{envMediaWeightImage: "0"},
+			want:   map[string]float64{"audio_url": 0.90, "video_url": 0.90},
+		},
+		{
+			name:   "all types disabled",
+			values: map[string]string{envMediaWeightImage: "0", envMediaWeightAudio: "0", envMediaWeightVideo: "0"},
+			want:   map[string]float64{},
+		},
+		{
+			name:   "invalid values stay disabled",
+			values: map[string]string{envMediaWeightImage: "bogus", envMediaWeightAudio: "-0.1", envMediaWeightVideo: "NaN"},
+			want:   map[string]float64{},
+		},
+		{
+			name:   "oversized values capped",
+			values: map[string]string{envMediaWeightImage: "1", envMediaWeightAudio: "2", envMediaWeightVideo: "0.99"},
+			want:   map[string]float64{"image_url": 0.95, "audio_url": 0.95, "video_url": 0.95},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, name := range []string{envMediaWeightImage, envMediaWeightAudio, envMediaWeightVideo} {
+				value, set := tc.values[name]
+				t.Setenv(name, value)
+				if !set {
+					require.NoError(t, os.Unsetenv(name))
+				}
+			}
+			assert.Equal(t, tc.want, mediaWeightsFromEnv())
+		})
+	}
 }
 
 func TestMediaWeightsFromEnv_RemoteTokenizer(t *testing.T) {
-	t.Setenv(envMediaWeightImage, "0.25")
+	t.Setenv(envMediaWeightImage, "")
+	t.Setenv(envMediaWeightAudio, "")
+	t.Setenv(envMediaWeightVideo, "")
 	for _, tc := range []struct {
 		remote, kvSync string
 		weighted       bool
@@ -145,7 +198,8 @@ func TestMediaWeightsFromEnv_RemoteTokenizer(t *testing.T) {
 		t.Setenv(constants.EnvPrefixCacheUseRemoteTokenizer, tc.remote)
 		t.Setenv(constants.EnvPrefixCacheKVEventSyncEnabled, tc.kvSync)
 		if tc.weighted {
-			assert.Equal(t, map[string]float64{"image_url": 0.25}, mediaWeightsFromEnv(), "remote=%q kvSync=%q", tc.remote, tc.kvSync)
+			assert.Equal(t, map[string]float64{"image_url": 0.90, "audio_url": 0.90, "video_url": 0.90},
+				mediaWeightsFromEnv(), "remote=%q kvSync=%q", tc.remote, tc.kvSync)
 		} else {
 			assert.Empty(t, mediaWeightsFromEnv(), "remote=%q kvSync=%q: the router tokenizes remotely", tc.remote, tc.kvSync)
 		}

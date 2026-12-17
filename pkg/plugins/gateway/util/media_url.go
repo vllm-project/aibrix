@@ -35,8 +35,8 @@ import (
 const (
 	// envMediaWeightImage, envMediaWeightAudio and envMediaWeightVideo set the share of the
 	// prefix-match score that one image_url, audio_url or video_url part of a chat message
-	// takes when it is the request's only media, in [0, 0.95]. 0, the default, leaves that
-	// part type matched as plain text.
+	// takes when it is the request's only media, in [0, 0.95]. All three default to 0.90.
+	// An explicit 0 leaves that part type matched as plain text.
 	envMediaWeightImage = "AIBRIX_PREFIX_CACHE_MEDIA_WEIGHT_IMAGE"
 	envMediaWeightAudio = "AIBRIX_PREFIX_CACHE_MEDIA_WEIGHT_AUDIO"
 	envMediaWeightVideo = "AIBRIX_PREFIX_CACHE_MEDIA_WEIGHT_VIDEO"
@@ -62,19 +62,26 @@ type MediaURLOptions struct {
 	DropQuery bool
 }
 
-// mediaWeightsFromEnv reads the media part weights. A part type with no weight is left out.
+func defaultMediaWeights() map[string]float64 {
+	return map[string]float64{"image_url": 0.90, "audio_url": 0.90, "video_url": 0.90}
+}
+
+// mediaWeightsFromEnv reads the media part weights, using defaults for unset or empty values.
+// A part type with a zero or invalid weight is left out.
 // When the prefix-cache router tokenizes remotely, which it does with the remote tokenizer or
 // with KV event sync, it matches requests with media as plain text, so no part is weighted and
 // the builder records none.
 func mediaWeightsFromEnv() map[string]float64 {
-	weights := make(map[string]float64, 3)
+	weights := defaultMediaWeights()
 	for typ, name := range map[string]string{
 		"image_url": envMediaWeightImage,
 		"audio_url": envMediaWeightAudio,
 		"video_url": envMediaWeightVideo,
 	} {
-		if w := parseMediaWeight(name, os.Getenv(name)); w > 0 {
+		if w := parseMediaWeight(name, os.Getenv(name), weights[typ]); w > 0 {
 			weights[typ] = w
+		} else {
+			delete(weights, typ)
 		}
 	}
 	if len(weights) > 0 && prefixCacheTokenizesRemotely() {
@@ -94,12 +101,12 @@ func prefixCacheTokenizesRemotely() bool {
 		utils.LoadEnvBool(constants.EnvPrefixCacheKVEventSyncEnabled, false)
 }
 
-// parseMediaWeight reads one weight. An unset, malformed, negative or non-finite value is 0, and
-// a value past maxMediaWeight is capped there; both are logged.
-func parseMediaWeight(name, value string) float64 {
+// parseMediaWeight reads one weight, using def for an unset or empty value. A malformed,
+// negative or non-finite value is 0, and a value past maxMediaWeight is capped; both are logged.
+func parseMediaWeight(name, value string, def float64) float64 {
 	value = strings.TrimSpace(value)
 	if value == "" {
-		return 0
+		return def
 	}
 	w, err := strconv.ParseFloat(value, 64)
 	if err != nil || math.IsNaN(w) || math.IsInf(w, 0) || w < 0 {

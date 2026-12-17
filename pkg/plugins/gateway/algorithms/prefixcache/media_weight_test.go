@@ -469,22 +469,74 @@ func TestPrefixCacheMediaWeighting_Logs(t *testing.T) {
 	match2 := line("prefix_cache_media_match", "r2")
 	assert.Contains(t, match2, "media_parts=1")
 	assert.Contains(t, match2, "matched_media_parts=1", "the re-signed image was held")
+	assert.Contains(t, match2, `match_ended="text_after_media_0"`, "only the new question missed")
+	assert.Contains(t, match2, "pods_holding_prefix=1")
+	assert.Contains(t, match2, "media=1/1", "the holder is listed with its media parts")
 	match3 := line("prefix_cache_media_match", "r3")
 	assert.Contains(t, match3, "matched_media_parts=0", "another image on the same host is not held")
+	assert.Contains(t, match3, `match_ended="media_0_missed"`, "the text before the image was held, the image was not")
+	weighted2 := line("prefix_cache_media_weighted", "r2")
+	assert.Contains(t, weighted2, "media_parts=1")
+	assert.Contains(t, weighted2, "block_size=")
+	assert.Contains(t, weighted2, "weight=", "each part is listed with its blocks and weight")
+	assert.NotContains(t, weighted2, "cat.jpg", "a part is logged by its identity hash, not its URL")
+	assert.NotContains(t, weighted2, "X-Amz", "a signed URL stays out of the log")
+	assert.NotContains(t, logs(), `"prefix_hashes"`, "the per-block hash dump is gone")
 	route4 := line("prefix_cache_route", "r4")
 	assert.Contains(t, route4, "media_weighted=false")
 	assert.Contains(t, route4, "media_parts=0")
 	assert.Empty(t, line("prefix_cache_media_match", "r4"), "no media, no media line")
 }
 
-func TestPrefixCacheMediaWeighting_MediaMatchOnlyAtV4(t *testing.T) {
+func TestMediaScore_MatchEnded(t *testing.T) {
+	s := newMediaScore(30, []mediaSpan{{5, 7, mediaRatio(0.25)}, {15, 17, mediaRatio(0.75)}})
+	for depth, want := range map[int]string{
+		0:  "none",
+		3:  "text_before_media_0",
+		5:  "media_0_missed",
+		6:  "inside_media_0",
+		7:  "text_before_media_1",
+		15: "media_1_missed",
+		16: "inside_media_1",
+		17: "text_after_media_1",
+		29: "text_after_media_1",
+		30: "full",
+	} {
+		assert.Equal(t, want, s.matchEnded(depth), "depth %d", depth)
+	}
+	assert.Equal(t, "text", newMediaScore(10, nil).matchEnded(4), "a key without media")
+}
+
+func TestMediaScore_TextBlocks(t *testing.T) {
+	s := newMediaScore(30, []mediaSpan{{5, 7, mediaRatio(0.25)}, {15, 17, mediaRatio(0.75)}})
+	assert.Equal(t, 26, s.textBlocks())
+	assert.Equal(t, 10, newMediaScore(10, nil).textBlocks())
+}
+
+func TestDescribeMediaParts(t *testing.T) {
+	s := newMediaScore(10, []mediaSpan{{2, 4, mediaRatio(0.25)}})
+	got := describeMediaParts([]types.MediaRef{{ID: 0xabc, Weight: 0.25}}, s)
+	assert.Equal(t, []string{"#0 id=0000000000000abc blocks=[2,4) weight=0.25"}, got)
+}
+
+func TestPrefixCacheMediaWeighting_MediaLogsOnlyAtV4(t *testing.T) {
 	router, pods := newMediaTestRouter(t)
 	logs := capturePrebleKlog(t, "0")
 	_, err := router.Route(mediaCtx(t, "r1", chatWithImage("What animal is this?", "https://x.com/cat.jpg")), pods)
 	require.NoError(t, err)
 	out := logs()
-	assert.Contains(t, out, "media_weighted=true", "the route line carries the media fields at the default level")
+	assert.NotContains(t, out, "prefix_cache_route", "the routing decision itself logs only at V(4)")
+	assert.NotContains(t, out, "prefix_cache_media_weighted", "the key layout dump runs only at V(4)")
 	assert.NotContains(t, out, "prefix_cache_media_match", "the extra lookup runs only at V(4)")
+
+	logs = capturePrebleKlog(t, "4")
+	_, err = router.Route(mediaCtx(t, "r2", chatWithImage("What animal is this?", "https://x.com/cat.jpg")), pods)
+	require.NoError(t, err)
+	out = logs()
+	assert.Contains(t, out, `"prefix_cache_route" request_id="r2"`, "the routing decision appears at V(4)")
+	assert.Contains(t, out, "media_weighted=true", "the route line carries the media fields")
+	assert.Contains(t, out, `"prefix_cache_media_weighted" request_id="r2"`, "the key layout dump appears at V(4)")
+	assert.Contains(t, out, `"prefix_cache_media_match" request_id="r2"`, "the match detail appears at V(4)")
 }
 
 func TestPrefixCacheMediaWeighting_WeighsMedia(t *testing.T) {
