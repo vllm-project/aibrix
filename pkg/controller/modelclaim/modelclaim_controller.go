@@ -900,12 +900,8 @@ func (r *ModelClaimReconciler) ensureActivated(
 			previous := pm.Status.Instances[slot]
 			replaced = &previous
 			if !stopped[previous.Pod] {
-				if movingReason(previous.Reason) {
-					if err := r.recordPendingStop(ctx, pm, previous.Pod); err != nil {
-						return 0, fmt.Errorf("record pending stop on %s: %w", previous.Pod, err)
-					}
-				} else {
-					r.stopFailedEngine(ctx, pm, previous.Pod, readings)
+				if err := r.prepareReplacementSource(ctx, pm, previous, readings); err != nil {
+					return 0, err
 				}
 				stopped[previous.Pod] = true
 			}
@@ -1063,15 +1059,23 @@ func failedInstanceSlots(pm *modelv1alpha1.ModelClaim) []int {
 	return slots
 }
 
-// stopFailedEngine takes back this claim's route on a pod and stops its engine
-// there. The engine has already failed for good. Co-resident engines on that
-// pod remain untouched.
-func (r *ModelClaimReconciler) stopFailedEngine(
+// prepareReplacementSource records a pending stop for a move before the
+// instance is replaced. For a failed engine, it withdraws the route and tries
+// to stop the engine before replacement.
+func (r *ModelClaimReconciler) prepareReplacementSource(
 	ctx context.Context,
 	pm *modelv1alpha1.ModelClaim,
-	podName string,
+	previous modelv1alpha1.ModelClaimInstance,
 	readings *runtimeReadings,
-) {
+) error {
+	podName := previous.Pod
+	if movingReason(previous.Reason) {
+		if err := r.recordPendingStop(ctx, pm, podName); err != nil {
+			return fmt.Errorf("record pending stop on %s: %w", podName, err)
+		}
+		return nil
+	}
+
 	r.deannotateWarmPod(ctx, pm.Namespace, podName, pm.Name)
 	if ip := r.podIP(ctx, pm.Namespace, podName); ip != "" {
 		if err := r.Runtime.Deactivate(ctx, ip, DefaultRuntimePort, &DeactivateRequest{
@@ -1083,6 +1087,7 @@ func (r *ModelClaimReconciler) stopFailedEngine(
 		}
 		readings.forget(podName)
 	}
+	return nil
 }
 
 // placementRefused is why a claim was not placed in a pass, as its Scheduled
