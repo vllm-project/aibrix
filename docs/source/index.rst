@@ -95,6 +95,7 @@ Documentation
    features/gateway-routing/semantic-router.rst
    features/gateway-routing/omni.rst
    features/gateway-routing/external-replica-routing.rst
+   features/gateway-routing/canary-routing.rst
 
 .. toctree::
    :maxdepth: 1
@@ -146,6 +147,12 @@ Documentation
    production/model-deployment.rst
    production/console.rst
    production/observability.rst
+
+.. toctree::
+   :maxdepth: 1
+   :caption: Integrations
+
+   integrations/index.rst
 
 .. toctree::
    :maxdepth: 1

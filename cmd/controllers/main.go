@@ -53,6 +53,7 @@ import (
 	cfg "github.com/vllm-project/aibrix/pkg/config"
 	"github.com/vllm-project/aibrix/pkg/controller"
 	"github.com/vllm-project/aibrix/pkg/controller/modeladapter"
+	"github.com/vllm-project/aibrix/pkg/controller/modelclaim"
 	apiwebhook "github.com/vllm-project/aibrix/pkg/webhook"
 	//+kubebuilder:scaffold:imports
 )
@@ -130,6 +131,9 @@ func main() {
 	var leaderElectionId string
 	var controllers string
 	var modeladapterSchedulerPolicy string
+	var modelClaimRequeueDuration time.Duration
+	var modelClaimDeletionDrainGrace time.Duration
+	var modelClaimDeletionStopTimeout time.Duration
 	var enableRuntimeSidecar bool
 	var disableWebhook bool
 	var debugMode bool
@@ -158,6 +162,12 @@ func main() {
 		"leader-election-id determines the name of the resource that leader election will use for holding the leader lock, Default is aibrix-controller-manager.")
 	flag.StringVar(&controllers, "controllers", "*", "Comma-separated list of controllers to enable or disable, default value is * which indicates all controllers should be started.")
 	flag.StringVar(&modeladapterSchedulerPolicy, "model-adapter-scheduler-policy", modeladapter.DefaultModelAdapterSchedulerPolicy, "model-adapter-scheduler-policy is the name of the scheduler policy to use for model adapter controller.")
+	flag.DurationVar(&modelClaimRequeueDuration, "model-claim-requeue-duration", modelclaim.DefaultRequeueDuration,
+		"model-claim-requeue-duration is how long the ModelClaim controller waits before it looks at a claim again when nothing changes.")
+	flag.DurationVar(&modelClaimDeletionDrainGrace, "model-claim-deletion-drain-grace", modelclaim.DefaultDeletionDrainGrace,
+		"model-claim-deletion-drain-grace is how long the engine of a deleted ModelClaim that served keeps running after its route is taken back.")
+	flag.DurationVar(&modelClaimDeletionStopTimeout, "model-claim-deletion-stop-timeout", modelclaim.DefaultDeletionStopTimeout,
+		"model-claim-deletion-stop-timeout bounds each engine stop when a ModelClaim is deleted.")
 	flag.BoolVar(&enableRuntimeSidecar, "enable-runtime-sidecar", false,
 		"If set, Runtime management API will be enabled for the metrics, model adapter and model downloading interactions, control plane will not talk to engine directly anymore")
 	flag.BoolVar(&disableWebhook, "disable-webhook", false,
@@ -177,6 +187,19 @@ func main() {
 	if err := features.ValidateControllers(controllers); err != nil {
 		setupLog.Error(err, "unable to validate the controllers, please type the right controller names through --controllers")
 		os.Exit(1)
+	}
+	for _, duration := range []struct {
+		flag  string
+		value time.Duration
+	}{
+		{"model-claim-requeue-duration", modelClaimRequeueDuration},
+		{"model-claim-deletion-drain-grace", modelClaimDeletionDrainGrace},
+		{"model-claim-deletion-stop-timeout", modelClaimDeletionStopTimeout},
+	} {
+		if duration.value <= 0 {
+			setupLog.Error(fmt.Errorf("--%s must be positive, got %s", duration.flag, duration.value), "invalid flag")
+			os.Exit(1)
+		}
 	}
 
 	features.InitControllers(controllers)
@@ -224,6 +247,9 @@ func main() {
 	}
 
 	runtimeConfig := cfg.NewRuntimeConfig(enableRuntimeSidecar, debugMode, modeladapterSchedulerPolicy)
+	runtimeConfig.ModelClaimRequeueDuration = modelClaimRequeueDuration
+	runtimeConfig.ModelClaimDeletionDrainGrace = modelClaimDeletionDrainGrace
+	runtimeConfig.ModelClaimDeletionStopTimeout = modelClaimDeletionStopTimeout
 
 	var webhookServer webhook.Server
 	if !disableWebhook {

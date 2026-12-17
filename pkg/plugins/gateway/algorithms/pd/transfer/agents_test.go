@@ -77,6 +77,7 @@ func TestSHFSAgent_MergePrefillResponse(t *testing.T) {
 
 	ctx := newCtx(clientBody)
 	require.NoError(t, a.MergePrefillResponse(ctx, resp, pod))
+	assert.True(t, ctx.ReqBodyMutated())
 	assertNestedIdentical(t, []byte(clientBody), ctx.ReqBody)
 	kv := gjson.GetBytes(ctx.ReqBody, "kv_transfer_params")
 	assert.Equal(t, "10.1.1.1", kv.Get("remote_host").String(), "remote_host must be the prefill pod IP")
@@ -88,6 +89,7 @@ func TestSHFSAgent_MergePrefillResponse(t *testing.T) {
 	ctx = newCtx(clientBody)
 	require.NoError(t, a.MergePrefillResponse(ctx, []byte(`{"id":"x"}`), pod))
 	assert.Equal(t, clientBody, string(ctx.ReqBody))
+	assert.False(t, ctx.ReqBodyMutated())
 
 	// Wrong type → error.
 	ctx = newCtx(clientBody)
@@ -95,6 +97,7 @@ func TestSHFSAgent_MergePrefillResponse(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unexpected type")
 	assert.Equal(t, clientBody, string(ctx.ReqBody), "ReqBody must be unchanged on error")
+	assert.False(t, ctx.ReqBodyMutated())
 
 	// Invalid decode body → error.
 	require.Error(t, a.MergePrefillResponse(newCtx(`invalid json`), resp, pod))
@@ -114,6 +117,7 @@ func TestNIXLAgent(t *testing.T) {
 	resp := []byte(" {\"kv_transfer_params\":{\"remote_block_ids\":[3,1,2],\"remote_engine_id\":\"e\"},\"id\":9007199254740993}\n")
 	ctx := newCtx(clientBody)
 	require.NoError(t, a.MergePrefillResponse(ctx, resp, pod))
+	assert.True(t, ctx.ReqBodyMutated())
 	assertNestedIdentical(t, []byte(clientBody), ctx.ReqBody)
 	assert.Equal(t, `{"kv_transfer_params":{"remote_block_ids":[3,1,2],"remote_engine_id":"e"},"id":9007199254740993}`,
 		gjson.GetBytes(ctx.ReqBody, "disagg_prefill_resp").Raw)
@@ -130,6 +134,7 @@ func TestMooncakeAgent_NoOp(t *testing.T) {
 	ctx := newCtx(clientBody)
 	require.NoError(t, a.MergePrefillResponse(ctx, []byte(`{"x":1}`), &v1.Pod{}))
 	assert.Equal(t, clientBody, string(ctx.ReqBody))
+	assert.False(t, ctx.ReqBodyMutated())
 }
 
 func TestControlledFields(t *testing.T) {

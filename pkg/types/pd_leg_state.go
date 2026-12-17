@@ -18,6 +18,7 @@ package types
 
 import (
 	"context"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -153,6 +154,14 @@ type PDLegState struct {
 	// start, outlive the client stream and must not read a routing context that
 	// may have been recycled.
 	pdOverrides atomic.Pointer[PDOverrides]
+
+	// prefillCachedTokensEncoded stores the prefill pod's reported cached_tokens
+	// count in three states: 0 = unset (missing), -1 = invalid (malformed or
+	// negative value reported by the prefill pod), >0 = valid (count + 1).
+	// Disaggregated PD telemetry reads this instead of the decode pod's
+	// cached_tokens, which engines such as vLLM with Mooncake/NIXL report as a
+	// 100% cache hit after KV transfer.
+	prefillCachedTokensEncoded atomic.Int64
 
 	// abortMu guards the two fields below. The abort context is built by the
 	// goroutine that sends the abort and cancelled by the goroutine that owns
@@ -488,6 +497,51 @@ func (l *PDLegState) PDOverrides() *PDOverrides {
 	return DefaultPDOverrides()
 }
 
+// SetPrefillCachedTokens records the non-negative cached_tokens count reported
+// by the prefill pod's response. Negative values and math.MaxInt64 (which would
+// overflow the +1 sentinel encoding) are ignored; callers parsing untrusted
+// wire payloads should call MarkPrefillCachedTokensInvalid for malformed
+// values. Nil-safe.
+func (l *PDLegState) SetPrefillCachedTokens(tokens int64) {
+	if l == nil || tokens < 0 || tokens == math.MaxInt64 {
+		return
+	}
+	l.prefillCachedTokensEncoded.Store(tokens + 1)
+}
+
+// MarkPrefillCachedTokensInvalid marks that the prefill pod's response carried
+// a present-but-unusable cached_tokens value (negative, non-integer, overflow,
+// or wrong JSON type) so disaggregated PD telemetry records status="invalid"
+// instead of "missing". Nil-safe.
+func (l *PDLegState) MarkPrefillCachedTokensInvalid() {
+	if l == nil {
+		return
+	}
+	l.prefillCachedTokensEncoded.Store(-1)
+}
+
+// PrefillCachedTokens returns the cached_tokens count recorded from the prefill
+// pod's response and true, or (0, false) when unset or marked invalid. Nil-safe.
+func (l *PDLegState) PrefillCachedTokens() (int64, bool) {
+	if l == nil {
+		return 0, false
+	}
+	encoded := l.prefillCachedTokensEncoded.Load()
+	if encoded <= 0 {
+		return 0, false
+	}
+	return encoded - 1, true
+}
+
+// PrefillCachedTokensInvalid reports whether the prefill pod's response carried
+// an invalid cached_tokens value. Nil-safe.
+func (l *PDLegState) PrefillCachedTokensInvalid() bool {
+	if l == nil {
+		return false
+	}
+	return l.prefillCachedTokensEncoded.Load() < 0
+}
+
 // PDLeg returns the PD leg state of this incarnation of the request, or nil
 // when there is none. Callers that outlive the client stream - the async
 // prefill goroutine above all - must capture this pointer before they are
@@ -623,5 +677,5 @@ func (r *RoutingContext) PodAddress(pod *v1.Pod) string {
 	if r == nil || pod == nil || pod.Status.PodIP == "" {
 		return ""
 	}
-	return r.targetAddress(pod)
+	return PodTargetAddress(pod, r.Model, r.RequestID)
 }

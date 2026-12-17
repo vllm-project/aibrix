@@ -14,7 +14,29 @@
 
 from __future__ import annotations
 
+import functools
 from typing import Optional
+
+# Commands that cost a round trip on the client and none of their own on a
+# pipeline, so a test can assert that a change removed round trips.
+_COUNTED_COMMANDS = (
+    "ping",
+    "get",
+    "set",
+    "delete",
+    "sadd",
+    "srem",
+    "smembers",
+    "zadd",
+    "zscore",
+    "zrem",
+    "zrange",
+    "zrevrange",
+    "zrank",
+    "zrevrank",
+    "exists",
+    "strlen",
+)
 
 
 class FakeRedisClient:
@@ -43,6 +65,11 @@ class FakeRedisClient:
         self.existing_keys: set[str] = set(existing_keys or set())
         self.ping_result = ping_result
         self.zscore_calls = 0
+        # Round trips, pipelines counted as one each; see _COUNTED_COMMANDS.
+        self.round_trips = 0
+        self._replaying_pipeline = False
+        # One entry per pipeline opened, True when it asked for MULTI/EXEC.
+        self.pipeline_transactions: list[bool] = []
 
     @classmethod
     def from_created_at_asc(
@@ -211,5 +238,55 @@ class FakeRedisClient:
         value = self.values.get(key)
         return len(value) if value is not None else 0
 
+    def pipeline(self, transaction: bool = True, shard_hint: Optional[str] = None):
+        del shard_hint
+        self.pipeline_transactions.append(transaction)
+        return _FakeRedisPipeline(self)
+
     async def aclose(self) -> None:
         return None
+
+
+def _count_round_trips(cls: type) -> type:
+    for name in _COUNTED_COMMANDS:
+        original = getattr(cls, name)
+
+        @functools.wraps(original)
+        async def counted(self, *args, _original=original, **kwargs):
+            if not self._replaying_pipeline:
+                self.round_trips += 1
+            return await _original(self, *args, **kwargs)
+
+        setattr(cls, name, counted)
+    return cls
+
+
+_count_round_trips(FakeRedisClient)
+
+
+class _FakeRedisPipeline:
+    """Queues calls and replays them on ``execute``, like redis-py's pipeline."""
+
+    def __init__(self, client: FakeRedisClient) -> None:
+        self._client = client
+        self._queued: list[tuple[str, tuple, dict]] = []
+
+    def __getattr__(self, name: str):
+        def _queue(*args, **kwargs):
+            self._queued.append((name, args, kwargs))
+            return self
+
+        return _queue
+
+    async def execute(self) -> list:
+        results = []
+        # One trip for the whole pipeline, whatever it carries.
+        self._client.round_trips += 1
+        self._client._replaying_pipeline = True
+        try:
+            for name, args, kwargs in self._queued:
+                results.append(await getattr(self._client, name)(*args, **kwargs))
+        finally:
+            self._client._replaying_pipeline = False
+        self._queued.clear()
+        return results

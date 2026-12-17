@@ -29,6 +29,12 @@ rules:
   - patch
   - watch
 - apiGroups:
+  - ""
+  resources:
+  - nodes
+  verbs:
+  - get
+- apiGroups:
   - model.aibrix.ai
   resources:
   - modeladapters

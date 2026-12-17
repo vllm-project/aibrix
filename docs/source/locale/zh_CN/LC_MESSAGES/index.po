@@ -54,7 +54,11 @@ msgstr "开发"
 msgid "Production Readiness"
 msgstr "生产就绪"
 
-#: ../../source/index.rst:150
+#: ../../source/index.rst:151
+msgid "Integrations"
+msgstr "集成"
+
+#: ../../source/index.rst:157
 msgid "Community"
 msgstr "社区"
 

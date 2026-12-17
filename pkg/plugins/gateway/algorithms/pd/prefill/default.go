@@ -23,7 +23,9 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -136,6 +138,44 @@ func responsePromptTokens(prefillResponse []byte) float64 {
 		}
 	}
 	return 0
+}
+
+// recordPrefillCachedTokens extracts the prefill pod's reported cached_tokens
+// count and records it on leg so disaggregated PD telemetry uses the prefill
+// pod's real cache hit rather than the decode pod's post-KV-transfer
+// cached_tokens count. Priority and error handling match extractUsageCacheDetails:
+// searching stops at the first prioritized path that exists; explicit JSON null
+// leaves PDLegState unset (missing), while a present-but-unusable value
+// (negative, non-integer, overflow, or non-numeric type) marks PDLegState invalid.
+func recordPrefillCachedTokens(leg *types.PDLegState, prefillResponse []byte) {
+	if leg == nil || len(prefillResponse) == 0 {
+		return
+	}
+	if !bytes.Contains(prefillResponse, []byte("cached_tokens")) &&
+		!bytes.Contains(prefillResponse, []byte("cache_read_input_tokens")) {
+		return
+	}
+	for _, path := range []string{
+		"usage.prompt_tokens_details.cached_tokens",
+		"usage.input_tokens_details.cached_tokens",
+		"usage.cache_read_input_tokens",
+	} {
+		result := gjson.GetBytes(prefillResponse, path)
+		if !result.Exists() {
+			continue
+		}
+		if result.Type == gjson.Null {
+			return
+		}
+		if result.Type == gjson.Number {
+			if n, err := strconv.ParseInt(strings.TrimSpace(result.Raw), 10, 64); err == nil && n >= 0 && n < math.MaxInt64 {
+				leg.SetPrefillCachedTokens(n)
+				return
+			}
+		}
+		leg.MarkPrefillCachedTokensInvalid()
+		return
+	}
 }
 
 // Execute implements PrefillExecutor. handler is the one the router already
@@ -288,6 +328,7 @@ func (e *DefaultExecutor) Execute(routingCtx *types.RoutingContext, prefillPod *
 			}
 
 			e.correctDecodeCharge(trackerKey, prefillResponse)
+			recordPrefillCachedTokens(leg, prefillResponse)
 			if e.tracker != nil {
 				e.tracker.RecordPrefillSuccess(prefillPodKey)
 			}
@@ -347,6 +388,7 @@ func (e *DefaultExecutor) handleSync(
 		}
 	}
 	e.correctDecodeCharge(routingCtx.TrackerKey(), prefillResponse)
+	recordPrefillCachedTokens(routingCtx.PDLeg(), prefillResponse)
 
 	routingCtx.PrefillEndTime = time.Now()
 	fields = append(fields,

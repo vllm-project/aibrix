@@ -19,14 +19,17 @@ package prefixcache
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -384,7 +387,7 @@ func TestTokenizerPoolGetTokenizer(t *testing.T) {
 
 		// Since we can't create actual remote tokenizers in unit tests,
 		// just verify the endpoint discovery works
-		endpoint, _ := pool.findVLLMEndpointForModel("llama2-7b", pods)
+		endpoint, _, _ := pool.findEndpointForModel("llama2-7b", pods)
 		assert.Equal(t, "http://llama-service:8000", endpoint)
 	})
 
@@ -393,7 +396,7 @@ func TestTokenizerPoolGetTokenizer(t *testing.T) {
 		defer func() { pool.config.FixedEndpoint = "" }()
 
 		pod := createTestPod("pod1", "llama2-7b", "vllm", true)
-		endpoint, podIP := pool.findVLLMEndpointForModel("llama2-7b", []*v1.Pod{&pod})
+		endpoint, podIP, _ := pool.findEndpointForModel("llama2-7b", []*v1.Pod{&pod})
 		assert.Equal(t, "http://tokenizer-service:8000", endpoint)
 		assert.Empty(t, podIP, "a fixed endpoint is not pinned to a pod, so pod churn must not replace it")
 	})
@@ -541,6 +544,38 @@ func TestTokenizerPoolMovesOffAPodThatLeft(t *testing.T) {
 	movedEndpoint := moved.(interface{ GetEndpoint() string }).GetEndpoint()
 	assert.NotEqual(t, firstEndpoint, movedEndpoint)
 	assert.Contains(t, endpoints, movedEndpoint)
+	assert.Len(t, pool.tokenizers, 1)
+}
+
+// A pod relabeled to another engine keeps its IP, but its cached tokenizer
+// speaks the old engine's API: the pool replaces it with one for the new engine.
+func TestTokenizerPoolRebuildsOnEngineRelabel(t *testing.T) {
+	resetPrometheusRegistry()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"tokens":[],"count":0}`))
+	}))
+	defer server.Close()
+	host, port, err := net.SplitHostPort(strings.TrimPrefix(server.URL, "http://"))
+	require.NoError(t, err)
+
+	pod := createTestPod("pod-a", "m", "vllm", true)
+	pod.Status.PodIP = host
+	pod.Labels[constants.ModelLabelPort] = port
+	pool := NewTokenizerPool(TokenizerPoolConfig{
+		EnableVLLMRemote: true, MaxTokenizersPerPool: 10, DefaultTokenizer: &mockTokenizer{},
+		EndpointTemplate: "http://%s:" + port,
+	}, nil)
+	defer func() { assert.NoError(t, pool.Close()) }()
+
+	first := pool.GetTokenizer("m", []*v1.Pod{&pod})
+	require.Equal(t, vllmEngine, pool.tokenizers["m"].engine)
+	assert.Same(t, first, pool.GetTokenizer("m", []*v1.Pod{&pod}), "an unchanged pod keeps its tokenizer")
+
+	relabeled := pod.DeepCopy()
+	relabeled.Labels[constants.ModelLabelEngine] = "sglang"
+	second := pool.GetTokenizer("m", []*v1.Pod{relabeled})
+	assert.NotSame(t, first, second)
+	assert.Equal(t, sglangEngine, pool.tokenizers["m"].engine)
 	assert.Len(t, pool.tokenizers, 1)
 }
 
@@ -959,7 +994,7 @@ func TestFindVLLMEndpointPicksARandomCandidatePod(t *testing.T) {
 
 	seen := map[string]bool{}
 	for i := 0; i < 50; i++ {
-		_, podIP := pool.findVLLMEndpointForModel("llama2-7b", pods)
+		_, podIP, _ := pool.findEndpointForModel("llama2-7b", pods)
 		assert.NotEmpty(t, podIP)
 		seen[podIP] = true
 	}
@@ -1037,4 +1072,532 @@ func TestTokenizerPoolProbesAnEndpointOnce(t *testing.T) {
 		assert.Same(t, first, <-got)
 	}
 	assert.Equal(t, int32(1), calls.Load())
+}
+
+func TestPodEngine(t *testing.T) {
+	withLabel := func(engine string, port int32) *v1.Pod {
+		pod := &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{constants.ModelLabelEngine: engine}},
+		}
+		if port != 0 {
+			pod.Spec.Containers = []v1.Container{{Ports: []v1.ContainerPort{{ContainerPort: port}}}}
+		}
+		return pod
+	}
+	sglangEnv := createTestPod("pod", "m", "sglang", true)
+
+	assert.Equal(t, vllmEngine, podEngine(withLabel("vllm", 0)))
+	assert.Equal(t, sglangEngine, podEngine(withLabel("sglang", 0)))
+	assert.Equal(t, sglangEngine, podEngine(withLabel("SGLang", 8000)), "the label is matched ignoring case")
+	assert.Equal(t, vllmEngine, podEngine(withLabel("vLLM", 0)))
+	assert.Equal(t, sglangEngine, podEngine(withLabel("sglang", 8000)), "an sglang label wins over the vLLM port default")
+	assert.Equal(t, sglangEngine, podEngine(&sglangEnv), "INFERENCE_ENGINE=sglang wins over the vLLM port default")
+	assert.Equal(t, vllmEngine, podEngine(withLabel("other", 8000)), "port 8000 still defaults to vLLM")
+	assert.Equal(t, "", podEngine(withLabel("other", 0)))
+}
+
+func TestFindEndpointForModelEngines(t *testing.T) {
+	pool := &TokenizerPool{config: TokenizerPoolConfig{EndpointTemplate: "http://%s:8000"}}
+
+	vllmPod := createTestPod("vllm-1", "llama2-7b", "vllm", true)
+	sglangA := createTestPod("sglang-a", "llama2-7b", "sglang", true)
+	sglangA.Labels[constants.ModelLabelPort] = "30000"
+	sglangB := createTestPod("sglang-bb", "llama2-7b", "sglang", true)
+	sglangB.Labels[constants.ModelLabelPort] = "30000"
+
+	t.Run("sglang pod uses its model port", func(t *testing.T) {
+		endpoint, podIP, engine := pool.findEndpointForModel("llama2-7b", []*v1.Pod{&sglangA})
+		assert.Equal(t, sglangEngine, engine)
+		assert.Equal(t, sglangA.Status.PodIP, podIP)
+		assert.Equal(t, "http://"+sglangA.Status.PodIP+":30000", endpoint)
+	})
+
+	t.Run("vllm pod uses the endpoint template", func(t *testing.T) {
+		endpoint, _, engine := pool.findEndpointForModel("llama2-7b", []*v1.Pod{&vllmPod})
+		assert.Equal(t, vllmEngine, engine)
+		assert.Equal(t, "http://"+vllmPod.Status.PodIP+":8000", endpoint)
+	})
+
+	t.Run("mixed pods use the engine with more ready pods", func(t *testing.T) {
+		for i := 0; i < 20; i++ {
+			_, podIP, engine := pool.findEndpointForModel("llama2-7b", []*v1.Pod{&vllmPod, &sglangA, &sglangB})
+			assert.Equal(t, sglangEngine, engine)
+			assert.NotEqual(t, vllmPod.Status.PodIP, podIP)
+		}
+	})
+
+	t.Run("a tie uses vllm", func(t *testing.T) {
+		_, podIP, engine := pool.findEndpointForModel("llama2-7b", []*v1.Pod{&sglangA, &vllmPod})
+		assert.Equal(t, vllmEngine, engine)
+		assert.Equal(t, vllmPod.Status.PodIP, podIP)
+	})
+}
+
+func TestFindEndpointForModelConfiguredEndpointEngine(t *testing.T) {
+	sglangPod := createTestPod("sglang-a", "llama2-7b", "sglang", true)
+	vllmPod := createTestPod("vllm-1", "llama2-7b", "vllm", true)
+
+	pool := &TokenizerPool{config: TokenizerPoolConfig{
+		FixedEndpoint: "http://sglang-service:30000",
+	}}
+	endpoint, podIP, engine := pool.findEndpointForModel("llama2-7b", []*v1.Pod{&sglangPod})
+	assert.Equal(t, "http://sglang-service:30000", endpoint)
+	assert.Empty(t, podIP)
+	assert.Equal(t, sglangEngine, engine, "a fixed endpoint for an SGLang model speaks SGLang's API")
+
+	_, _, engine = pool.findEndpointForModel("llama2-7b", []*v1.Pod{&vllmPod})
+	assert.Equal(t, vllmEngine, engine)
+	_, _, engine = pool.findEndpointForModel("llama2-7b", nil)
+	assert.Equal(t, vllmEngine, engine, "with no ready pod to show the engine, a configured endpoint speaks vLLM's API")
+
+	pool = &TokenizerPool{config: TokenizerPoolConfig{
+		ModelServiceMap: map[string]string{"llama2-7b": "http://llama-sglang:30000"},
+	}}
+	endpoint, _, engine = pool.findEndpointForModel("llama2-7b", []*v1.Pod{&sglangPod})
+	assert.Equal(t, "http://llama-sglang:30000", endpoint)
+	assert.Equal(t, sglangEngine, engine)
+}
+
+func TestConfiguredEndpointEngineOverride(t *testing.T) {
+	sglangPod := createTestPod("sglang-a", "llama2-7b", "sglang", true)
+	vllmPod := createTestPod("vllm-1", "llama2-7b", "vllm", true)
+
+	pool := &TokenizerPool{config: TokenizerPoolConfig{
+		FixedEndpoint:            "http://tokenizer:8000",
+		ConfiguredEndpointEngine: vllmEngine,
+	}}
+	_, _, engine := pool.findEndpointForModel("llama2-7b", []*v1.Pod{&sglangPod})
+	assert.Equal(t, vllmEngine, engine, "the override wins over the pods' engine")
+
+	pool = &TokenizerPool{config: TokenizerPoolConfig{
+		ModelServiceMap:          map[string]string{"llama2-7b": "http://llama:30000"},
+		ConfiguredEndpointEngine: sglangEngine,
+	}}
+	_, _, engine = pool.findEndpointForModel("llama2-7b", []*v1.Pod{&vllmPod})
+	assert.Equal(t, sglangEngine, engine)
+
+	// Pod discovery is not affected.
+	pool = &TokenizerPool{config: TokenizerPoolConfig{
+		EndpointTemplate:         "http://%s:8000",
+		ConfiguredEndpointEngine: vllmEngine,
+	}}
+	_, _, engine = pool.findEndpointForModel("llama2-7b", []*v1.Pod{&sglangPod})
+	assert.Equal(t, sglangEngine, engine)
+
+	assert.Equal(t, sglangEngine, configuredEndpointEngine(" SGLang "))
+	assert.Equal(t, vllmEngine, configuredEndpointEngine("vllm"))
+	assert.Equal(t, "", configuredEndpointEngine(""))
+	assert.Equal(t, "", configuredEndpointEngine("trtllm"))
+}
+
+// A configured endpoint whose engine came from the pods is rebuilt once the
+// pods show another engine: before they were labeled, it was given vLLM's API.
+func TestConfiguredEndpointEntryFollowsPodEngine(t *testing.T) {
+	vllmPod := createTestPod("vllm-1", "llama2-7b", "vllm", true)
+	sglangPod := createTestPod("sglang-a", "llama2-7b", "sglang", true)
+	otherModel := createTestPod("sglang-b", "other-model", "sglang", true)
+
+	entry := &tokenizerEntry{engine: vllmEngine, model: "llama2-7b", enginePerPods: true, healthStatus: true}
+	assert.True(t, entry.usable([]*v1.Pod{&vllmPod}))
+	assert.False(t, entry.usable([]*v1.Pod{&sglangPod}), "the pods were relabeled to sglang")
+	assert.True(t, entry.usable([]*v1.Pod{&otherModel}), "pods of another model do not decide")
+	assert.True(t, entry.usable(nil), "no pod shows an engine: keep the entry")
+
+	pinned := &tokenizerEntry{engine: vllmEngine, model: "llama2-7b", healthStatus: true}
+	assert.True(t, pinned.usable([]*v1.Pod{&sglangPod}), "a configured engine does not follow the pods")
+
+	pool := &TokenizerPool{
+		config:     TokenizerPoolConfig{FixedEndpoint: "http://tokenizer:8000", MaxTokenizersPerPool: 10},
+		tokenizers: map[string]*tokenizerEntry{},
+	}
+	pool.addTokenizerLocked("llama2-7b", "http://tokenizer:8000", "", vllmEngine, nil, nil)
+	assert.True(t, pool.tokenizers["llama2-7b"].enginePerPods)
+	pool.config.ConfiguredEndpointEngine = vllmEngine
+	pool.tokenizers = map[string]*tokenizerEntry{}
+	pool.addTokenizerLocked("llama2-7b", "http://tokenizer:8000", "", vllmEngine, nil, nil)
+	assert.False(t, pool.tokenizers["llama2-7b"].enginePerPods)
+}
+
+// The cache_salt scope follows the engine the tokenizer pool speaks to: a
+// configured endpoint's engine wins over the pods' labels.
+func TestKVSyncRunsOnSGLangHonorsConfiguredEngine(t *testing.T) {
+	vllmPod := createTestPod("vllm-1", "llama2-7b", "vllm", true)
+	sglangPod := createTestPod("sglang-a", "llama2-7b", "sglang", true)
+
+	router := func(cfg TokenizerPoolConfig) *kvSyncPrefixCacheRouter {
+		return &kvSyncPrefixCacheRouter{tokenizerPool: &TokenizerPool{config: cfg}}
+	}
+	fixedSGLang := router(TokenizerPoolConfig{FixedEndpoint: "http://tok:30000", ConfiguredEndpointEngine: sglangEngine})
+	assert.True(t, fixedSGLang.runsOnSGLang("llama2-7b", []*v1.Pod{&vllmPod}))
+
+	mappedVLLM := router(TokenizerPoolConfig{
+		ModelServiceMap:          map[string]string{"llama2-7b": "http://tok:8000"},
+		ConfiguredEndpointEngine: vllmEngine,
+	})
+	assert.False(t, mappedVLLM.runsOnSGLang("llama2-7b", []*v1.Pod{&sglangPod}))
+	assert.True(t, mappedVLLM.runsOnSGLang("other-model", []*v1.Pod{&sglangPod}), "no configured endpoint for this model")
+
+	discovered := router(TokenizerPoolConfig{ConfiguredEndpointEngine: vllmEngine})
+	assert.True(t, discovered.runsOnSGLang("llama2-7b", []*v1.Pod{&sglangPod}), "pod discovery follows the pods")
+	assert.True(t, (&kvSyncPrefixCacheRouter{}).runsOnSGLang("llama2-7b", []*v1.Pod{&sglangPod}))
+}
+
+func TestTokenizerPoolConcurrentCapacity(t *testing.T) {
+	for _, sameModel := range []bool{false, true} {
+		name := "different models"
+		if sameModel {
+			name = "same model"
+		}
+		t.Run(name, func(t *testing.T) {
+			resetPrometheusRegistry()
+			entered := make(chan struct{}, 2)
+			release := make(chan struct{})
+			closed := make(chan struct{}, 2)
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case entered <- struct{}{}:
+				case <-r.Context().Done():
+					return
+				}
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+				_, _ = w.Write([]byte(`{"tokens":[],"count":0}`))
+			}))
+			server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+				if state == http.StateClosed {
+					select {
+					case closed <- struct{}{}:
+					default:
+					}
+				}
+			}
+			server.Start()
+			defer server.Close()
+
+			fallback := tokenizer.NewCharacterTokenizer()
+			// Keep the default 30s client timeout to avoid retries inside the barrier.
+			pool := NewTokenizerPool(TokenizerPoolConfig{
+				EnableVLLMRemote:     true,
+				MaxTokenizersPerPool: 1,
+				DefaultTokenizer:     fallback,
+				ModelServiceMap:      map[string]string{"first": server.URL, "second": server.URL},
+			}, nil)
+			defer func() { require.NoError(t, pool.Close()) }()
+			require.NotNil(t, pool.metrics)
+			results := make([]tokenizer.Tokenizer, 2)
+			finished := []chan struct{}{make(chan struct{}), make(chan struct{})}
+			// Release handlers and join callers before closing the pool, even on failure.
+			defer func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+				for _, done := range finished {
+					select {
+					case <-done:
+					case <-time.After(5 * time.Second):
+						t.Error("tokenizer caller did not finish during cleanup")
+					}
+				}
+			}()
+
+			for i, model := range []string{"first", "second"} {
+				if sameModel {
+					model = "first"
+				}
+				go func() {
+					results[i] = pool.GetTokenizer(model, nil)
+					close(finished[i])
+				}()
+			}
+			// Both calls must finish their initial capacity check before either
+			// remote health check can succeed and commit a tokenizer to the pool.
+			// Calls for the same model share one health check.
+			probes := 2
+			if sameModel {
+				probes = 1
+			}
+			for range probes {
+				select {
+				case <-entered:
+				case <-time.After(5 * time.Second):
+					t.Fatal("concurrent health check did not start")
+				}
+			}
+			close(release)
+			for _, done := range finished {
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Fatal("tokenizer caller did not finish")
+				}
+			}
+			// A health-check timeout must not masquerade as a capacity rejection.
+			require.Zero(t, testutil.ToFloat64(pool.metrics.tokenizerCreationFailures))
+			first, second := results[0], results[1]
+			pool.mu.RLock()
+			assert.Len(t, pool.tokenizers, 1)
+			pool.mu.RUnlock()
+			if sameModel {
+				assert.Same(t, first, second)
+				assert.NotSame(t, fallback, first)
+				// No second tokenizer was created, so none is discarded.
+				return
+			}
+			assert.True(t, (first == fallback) != (second == fallback), "exactly one new model should use the fallback")
+			select {
+			case <-closed:
+			case <-time.After(5 * time.Second):
+				t.Error("discarded tokenizer did not close its idle connection")
+			}
+		})
+	}
+}
+
+func TestTokenizerPoolReplaceUnhealthyAtCapacity(t *testing.T) {
+	resetPrometheusRegistry()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"tokens":[],"count":0}`))
+	}))
+	defer server.Close()
+	fallback := tokenizer.NewCharacterTokenizer()
+	pool := NewTokenizerPool(TokenizerPoolConfig{
+		EnableVLLMRemote:     true,
+		MaxTokenizersPerPool: 1,
+		DefaultTokenizer:     fallback,
+		ModelServiceMap:      map[string]string{"model": server.URL},
+	}, nil)
+	defer func() { require.NoError(t, pool.Close()) }()
+	previous := &mockTokenizer{}
+	previous.On("Close").Return(nil).Once()
+	pool.mu.Lock()
+	pool.tokenizers["model"] = &tokenizerEntry{tokenizer: previous, healthStatus: false}
+	pool.mu.Unlock()
+
+	result := pool.GetTokenizer("model", nil)
+	assert.NotSame(t, fallback, result)
+	assert.NotSame(t, previous, result)
+	pool.mu.RLock()
+	assert.Len(t, pool.tokenizers, 1)
+	assert.Same(t, result, pool.tokenizers["model"].tokenizer)
+	assert.True(t, pool.tokenizers["model"].healthStatus)
+	pool.mu.RUnlock()
+	previous.AssertExpectations(t)
+}
+
+func TestTokenizerPoolFailedHealthCheckReleasesClient(t *testing.T) {
+	resetPrometheusRegistry()
+	closed := make(chan struct{}, 1)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			select {
+			case closed <- struct{}{}:
+			default:
+			}
+		}
+	}
+	server.Start()
+	defer server.Close()
+	fallback := tokenizer.NewCharacterTokenizer()
+	pool := NewTokenizerPool(TokenizerPoolConfig{
+		EnableVLLMRemote:     true,
+		MaxTokenizersPerPool: 1,
+		DefaultTokenizer:     fallback,
+		ModelServiceMap:      map[string]string{"model": server.URL},
+	}, nil)
+	defer func() { require.NoError(t, pool.Close()) }()
+
+	assert.Same(t, fallback, pool.GetTokenizer("model", nil))
+	pool.mu.RLock()
+	assert.Empty(t, pool.tokenizers)
+	pool.mu.RUnlock()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Error("failed health check did not close the tokenizer's idle connection")
+	}
+}
+
+// simpleTokenizer implements the tokenizer.Tokenizer interface for testing
+type simpleTokenizer struct{}
+
+func (m *simpleTokenizer) TokenizeInputText(text string) ([]byte, error) {
+	return []byte(text), nil
+}
+
+func TestTokenizerPoolMetricsNotRegisteredByDefault(t *testing.T) {
+	// Create pool with feature disabled
+	config := TokenizerPoolConfig{
+		EnableVLLMRemote: false,
+		DefaultTokenizer: &simpleTokenizer{},
+	}
+
+	pool := NewTokenizerPool(config, nil)
+	defer func() { _ = pool.Close() }()
+
+	// Verify no metrics were created
+	if pool.metrics != nil {
+		t.Fatal("Expected metrics to be nil when feature is disabled")
+	}
+	if pool.metricsRegistered {
+		t.Fatal("Expected metricsRegistered to be false when feature is disabled")
+	}
+
+	// Create a new registry to check metrics
+	registry := prometheus.NewRegistry()
+
+	// Gather all metrics
+	metricFamilies, err := registry.Gather()
+	if err != nil {
+		t.Fatalf("Failed to gather metrics: %v", err)
+	}
+
+	// Check that no tokenizer pool metrics are registered
+	for _, mf := range metricFamilies {
+		name := mf.GetName()
+		if name == "aibrix_tokenizer_pool_active_tokenizers" ||
+			name == "aibrix_tokenizer_pool_creation_successes_total" ||
+			name == "aibrix_tokenizer_pool_creation_failures_total" ||
+			name == "aibrix_tokenizer_pool_unhealthy_tokenizers_total" ||
+			name == "aibrix_tokenizer_pool_requests_total" ||
+			name == "aibrix_tokenizer_pool_latency_seconds" {
+			t.Errorf("Found tokenizer pool metric %s when none should be registered", name)
+		}
+	}
+
+	// Verify operations work without metrics (no panic)
+	tok := pool.GetTokenizer("test-model", nil)
+	if tok == nil {
+		t.Fatal("Expected to get default tokenizer")
+	}
+}
+
+func TestTokenizerPoolMetricsRegisteredWhenEnabled(t *testing.T) {
+	// Create pool with feature enabled
+	config := TokenizerPoolConfig{
+		EnableVLLMRemote:  true,
+		EndpointTemplate:  "http://%s:8000",
+		DefaultTokenizer:  &simpleTokenizer{},
+		HealthCheckPeriod: 0, // Disable health check for testing
+	}
+
+	pool := NewTokenizerPool(config, nil)
+	defer func() { _ = pool.Close() }()
+
+	// Verify metrics were created
+	if pool.metrics == nil {
+		t.Fatal("Expected metrics to be created when feature is enabled")
+	}
+	if !pool.metricsRegistered {
+		t.Fatal("Expected metricsRegistered to be true when feature is enabled")
+	}
+
+	// Test that metric operations don't panic
+	pool.incTokenizerRequests("test-model")
+	pool.incTokenizerCreationSuccesses()
+	pool.incTokenizerCreationFailures()
+	pool.incUnhealthyTokenizers()
+	pool.incActiveTokenizers()
+	pool.decActiveTokenizers()
+	pool.setActiveTokenizers(5)
+	pool.observeTokenizerLatency("test-model", 100*time.Millisecond)
+}
+
+func TestTokenizerPoolMetricsNoOpWhenNotInitialized(t *testing.T) {
+	// Create pool with feature disabled
+	config := TokenizerPoolConfig{
+		EnableVLLMRemote: false,
+		DefaultTokenizer: &simpleTokenizer{},
+	}
+
+	pool := NewTokenizerPool(config, nil)
+	defer func() { _ = pool.Close() }()
+
+	// All operations should be no-ops and not panic
+	pool.incTokenizerRequests("test-model")
+	pool.incTokenizerCreationSuccesses()
+	pool.incTokenizerCreationFailures()
+	pool.incUnhealthyTokenizers()
+	pool.incActiveTokenizers()
+	pool.decActiveTokenizers()
+	pool.setActiveTokenizers(5)
+	pool.observeTokenizerLatency("test-model", 100*time.Millisecond)
+
+	// Verify GetTokenizer works without metrics
+	tok := pool.GetTokenizer("test-model", nil)
+	if tok == nil {
+		t.Fatal("Expected to get default tokenizer")
+	}
+}
+
+func TestTokenizerPoolMetricsUnregisterOnClose(t *testing.T) {
+	// Create pool with feature enabled
+	config := TokenizerPoolConfig{
+		EnableVLLMRemote:  true,
+		EndpointTemplate:  "http://%s:8000",
+		DefaultTokenizer:  &simpleTokenizer{},
+		HealthCheckPeriod: 0, // Disable health check for testing
+	}
+
+	pool := NewTokenizerPool(config, nil)
+
+	// Verify metrics were created
+	if pool.metrics == nil {
+		t.Fatal("Expected metrics to be created when feature is enabled")
+	}
+
+	// Close the pool which should unregister metrics
+	err := pool.Close()
+	if err != nil {
+		t.Fatalf("Failed to close pool: %v", err)
+	}
+
+	// The unregister call should have been made (we can't easily verify it was successful
+	// without mocking Prometheus, but at least verify it doesn't panic)
+}
+
+func TestTokenizerPoolConcurrentMetricsAccess(t *testing.T) {
+	// Create pool with feature enabled
+	config := TokenizerPoolConfig{
+		EnableVLLMRemote:  true,
+		EndpointTemplate:  "http://%s:8000",
+		DefaultTokenizer:  &simpleTokenizer{},
+		HealthCheckPeriod: 0, // Disable health check for testing
+	}
+
+	pool := NewTokenizerPool(config, nil)
+	defer func() { _ = pool.Close() }()
+
+	// Run concurrent operations
+	done := make(chan bool)
+	for i := 0; i < 10; i++ {
+		go func(id int) {
+			for j := 0; j < 100; j++ {
+				model := "test-model-" + string(rune(id))
+				pool.incTokenizerRequests(model)
+				pool.observeTokenizerLatency(model, time.Duration(j)*time.Millisecond)
+				pool.incActiveTokenizers()
+				pool.decActiveTokenizers()
+				if j%10 == 0 {
+					pool.incTokenizerCreationSuccesses()
+				}
+				if j%15 == 0 {
+					pool.incTokenizerCreationFailures()
+				}
+			}
+			done <- true
+		}(i)
+	}
+
+	// Wait for all goroutines to complete
+	for i := 0; i < 10; i++ {
+		<-done
+	}
 }

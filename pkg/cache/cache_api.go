@@ -138,6 +138,12 @@ type ApproxRunningRequestsProvider interface {
 	GetPodsRunningRequestsApprox(pods []*v1.Pod) map[string]int64
 }
 
+// PodApproxRunningRequestsProvider is an optional zero-allocation single-pod
+// extension of ApproxRunningRequestsProvider for hot-path telemetry snapshots.
+type PodApproxRunningRequestsProvider interface {
+	GetPodRunningRequestsApprox(pod *v1.Pod) (int64, bool)
+}
+
 // PodReadySinceProvider is an optional cache extension exposing when this gateway first saw each
 // pod routable (see readySince in pod.go). Callers type-assert for it, like
 // ModelClaimBindingProvider, and treat a failed assertion as "no ramp info"; it stays off Cache
@@ -345,6 +351,14 @@ type PodQuarantineChecker interface {
 type PodQuarantineRegistry interface {
 	SetPodQuarantineChecker(checker PodQuarantineChecker)
 	ClearPodQuarantineChecker(checker PodQuarantineChecker)
+}
+
+// PodTelemetryResolver is an optional Cache capability exposing the resolved
+// bounded telemetry labels for a (pod, model) pair.
+type PodTelemetryResolver interface {
+	ResolvedPodEngine(pod *v1.Pod, modelName string) string
+	ResolvedPodServingConfig(pod *v1.Pod, modelName, engine string) string
+	ResolvedPodGPUType(pod *v1.Pod) string
 }
 
 // ProfileCache defines operations for model profiles

@@ -339,8 +339,9 @@ msgid "``Model`` — the model name extracted from the request body."
 msgstr "``Model`` — 从请求体提取的模型名称。"
 
 #: ../../source/designs/aibrix-gateway.rst:139
-msgid "``Message`` — the raw prompt text (available for token-level decisions)."
-msgstr "``Message`` — 原始 prompt 文本（可用于 token 级决策）。"
+msgid ""
+"``Message`` — the prompt as plain text, read from the request body by its shape (available for token-level decisions)."
+msgstr "``Message`` — 按请求体结构读取的纯文本 prompt（可用于 token 级决策）。"
 
 #: ../../source/designs/aibrix-gateway.rst:140
 msgid ""

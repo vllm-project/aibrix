@@ -64,6 +64,9 @@ func (s *Server) HandleRequestHeaders(ctx context.Context, requestID string, roo
 	var rpm, term int64
 	var routingCtx *types.RoutingContext
 	var reqConfigProfile string
+	var canaryValue string
+	var canaryPresent bool
+	var canaryDuplicate bool
 
 	_, span := tracer.Start(ctx, "process.handle_request_headers")
 	defer span.End()
@@ -89,6 +92,17 @@ func (s *Server) HandleRequestHeaders(ctx context.Context, requestID string, roo
 			reqHeaders[HeaderRoutingStrategy] = string(n.RawValue)
 		case HeaderPriorityTier:
 			reqHeaders[HeaderPriorityTier] = strings.TrimSpace(string(n.RawValue))
+		case HeaderCanary:
+			// Gateway control header, not part of ReqHeaders: it must not be
+			// forwarded to engines or copied onto PD legs. With canary routing
+			// off the header is ignored and costs nothing.
+			if canaryPresent {
+				// Duplicate values are ambiguous. Reject them instead of letting
+				// header order decide whether the request is canary.
+				canaryDuplicate = true
+			}
+			canaryValue = string(n.RawValue)
+			canaryPresent = true
 		case HeaderConfigProfile:
 			reqConfigProfile = strings.TrimSpace(string(n.RawValue))
 		case constants.HeaderSessionID:
@@ -109,25 +123,16 @@ func (s *Server) HandleRequestHeaders(ctx context.Context, requestID string, roo
 		}
 	}
 
-	// check API key
-	if s.apiKeyAuth != nil && s.apiKeyAuth.Token != "" {
-		authHeaderValue := ""
-		for key, value := range reqHeaders {
-			if strings.EqualFold(key, authorizationKey) {
-				authHeaderValue = value
-				break
-			}
-		}
-		if !s.apiKeyAuth.IsAuthorized(authHeaderValue) {
-			klog.V(2).InfoS("rejecting request with invalid gateway API key", "requestID", requestID, "header", "Authorization")
-			return util.GenerateErrorResponse(
-				envoyTypePb.StatusCode_Unauthorized,
-				nil,
-				"Incorrect API key provided",
-				ErrorCodeInvalidAPIKey,
-				"api_key",
-			), utils.User{}, rpm, nil, term
-		}
+	if authErr := s.authorizeGatewayRequest(requestID, reqHeaders); authErr != nil {
+		return authErr, utils.User{}, rpm, nil, term
+	}
+
+	// Only "true" opts a request into canary routing; every other value is a
+	// client error rather than production traffic, so a typo cannot silently
+	// send canary traffic to production pods. A missing header means production.
+	canaryRequest, canaryErr := s.resolveCanaryRequest(requestID, canaryValue, canaryPresent, canaryDuplicate)
+	if canaryErr != nil {
+		return canaryErr, utils.User{}, rpm, nil, term
 	}
 
 	user, rpm, userErrRes := s.resolveUserForRequest(ctx, requestID, username)
@@ -139,6 +144,7 @@ func (s *Server) HandleRequestHeaders(ctx context.Context, requestID string, roo
 	routingCtx.ReqPath = requestPath
 	routingCtx.ReqHeaders = reqHeaders
 	routingCtx.ReqConfigProfile = reqConfigProfile
+	routingCtx.Canary = canaryRequest
 
 	// Do not create a second, subtly different Videos API under a trailing-slash
 	// alias. In particular POST /v1/videos/ must not reach response rewriting
@@ -217,9 +223,7 @@ func (s *Server) HandleRequestHeaders(ctx context.Context, requestID string, roo
 		Response: &extProcPb.ProcessingResponse_RequestHeaders{
 			RequestHeaders: &extProcPb.HeadersResponse{
 				Response: &extProcPb.CommonResponse{
-					HeaderMutation: &extProcPb.HeaderMutation{
-						SetHeaders: headers,
-					},
+					HeaderMutation:  s.headerMutation(headers),
 					ClearRouteCache: true,
 				},
 			},
@@ -245,12 +249,39 @@ func (s *Server) handleAudioVoicesHeaders(ctx context.Context, routingCtx *types
 		Response: &extProcPb.ProcessingResponse_RequestHeaders{
 			RequestHeaders: &extProcPb.HeadersResponse{
 				Response: &extProcPb.CommonResponse{
-					HeaderMutation:  routed.GetResponse().GetHeaderMutation(),
+					HeaderMutation:  s.headerMutation(routed.GetResponse().GetHeaderMutation().GetSetHeaders()),
 					ClearRouteCache: true,
 				},
 			},
 		},
 	}, term
+}
+
+// authorizeGatewayRequest enforces the optional gateway API key before any
+// request-level validation. It returns nil when the request is authorized or
+// the feature is disabled.
+func (s *Server) authorizeGatewayRequest(requestID string, reqHeaders map[string]string) *extProcPb.ProcessingResponse {
+	if s.apiKeyAuth == nil || s.apiKeyAuth.Token == "" {
+		return nil
+	}
+	authHeaderValue := ""
+	for key, value := range reqHeaders {
+		if strings.EqualFold(key, authorizationKey) {
+			authHeaderValue = value
+			break
+		}
+	}
+	if s.apiKeyAuth.IsAuthorized(authHeaderValue) {
+		return nil
+	}
+	klog.V(2).InfoS("rejecting request with invalid gateway API key", "requestID", requestID, "header", "Authorization")
+	return util.GenerateErrorResponse(
+		envoyTypePb.StatusCode_Unauthorized,
+		nil,
+		"Incorrect API key provided",
+		ErrorCodeInvalidAPIKey,
+		"api_key",
+	)
 }
 
 // resolveUserForRequest resolves user quota state only when rate limiting is enabled.

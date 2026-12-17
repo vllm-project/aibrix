@@ -17,6 +17,8 @@ limitations under the License.
 package types
 
 import (
+	"encoding/json"
+
 	"github.com/openai/openai-go/v3"
 )
 
@@ -43,4 +45,25 @@ type ChatCompletionRequest struct {
 	// Default: false
 	// Reference: https://github.com/vllm-project/vllm/blob/main/vllm/entrypoints/openai/chat_completion/protocol.py
 	ReturnTokenStrings *bool `json:"return_token_strs,omitempty"`
+}
+
+// UnmarshalJSON decodes the OpenAI parameters and the vLLM-specific ones. The
+// embedded ChatCompletionNewParams has its own UnmarshalJSON, which Go would
+// otherwise promote to this type, leaving the fields above always nil.
+func (r *ChatCompletionRequest) UnmarshalJSON(data []byte) error {
+	if err := r.ChatCompletionNewParams.UnmarshalJSON(data); err != nil {
+		return err
+	}
+	var vllm struct {
+		AddGenerationPrompt *bool `json:"add_generation_prompt"`
+		AddSpecialTokens    *bool `json:"add_special_tokens"`
+		ReturnTokenStrings  *bool `json:"return_token_strs"`
+	}
+	if err := json.Unmarshal(data, &vllm); err != nil {
+		return err
+	}
+	r.AddGenerationPrompt = vllm.AddGenerationPrompt
+	r.AddSpecialTokens = vllm.AddSpecialTokens
+	r.ReturnTokenStrings = vllm.ReturnTokenStrings
+	return nil
 }

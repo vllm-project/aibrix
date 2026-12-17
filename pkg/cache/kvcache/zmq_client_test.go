@@ -21,6 +21,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1468,4 +1470,296 @@ func TestZMQClientRecoversAfterPublisherRestart(t *testing.T) {
 	stored, ok := events[3].(*BlockStoredEvent)
 	require.True(t, ok)
 	require.Equal(t, []int64{300}, stored.BlockHashes)
+}
+
+// TestZMQClientDetectsRestartAfterMissedFirstBatches covers a publisher that
+// restarted while the subscription stayed up, whose first batches were dropped
+// while the subscriber reconnected: a live batch further below the last live
+// sequence than the pending window starts a new sequence space, clears the
+// stale view and asks for the batches before it. A batch within the window is
+// still handled as stale.
+func TestZMQClientDetectsRestartAfterMissedFirstBatches(t *testing.T) {
+	oldLimit := maxPendingBatches
+	maxPendingBatches = 2
+	defer func() { maxPendingBatches = oldLimit }()
+
+	handler := NewMockEventHandler()
+	client := NewZMQClient(&ZMQClientConfig{
+		PodKey:         "test-pod",
+		ModelName:      "test-model",
+		ReconnectDelay: 10 * time.Millisecond,
+	}, handler)
+	defer client.Stop()
+
+	apply := func(seq int64, hash int64, replay bool) {
+		t.Helper()
+		_, err := client.applyEventBatch(seq, encodeBlockStored(t, hash), replay)
+		require.NoError(t, err)
+	}
+
+	for seq := int64(0); seq <= 5; seq++ {
+		apply(seq, 100+seq, false)
+	}
+	// Within the window below the last live batch: stale, not a restart.
+	apply(3, 999, false)
+	require.Len(t, handler.GetEvents(), 6)
+	require.Equal(t, int64(5), client.GetLastSequence())
+
+	// The restarted publisher's batches 0 and 1 were missed.
+	apply(2, 300, false)
+	events := handler.GetEvents()
+	require.Len(t, events, 7, "only the clear: batch 2 waits for batches 0 and 1")
+	_, cleared := events[6].(*AllBlocksClearedEvent)
+	require.True(t, cleared, "the stale pod view must be cleared on restart")
+	require.Equal(t, int64(-1), client.GetLastSequence())
+
+	// The replay from the new publisher fills in 0 and 1, then 2 applies.
+	apply(0, 301, true)
+	apply(1, 302, true)
+	require.Equal(t, int64(2), client.GetLastSequence())
+	var hashes []int64
+	for _, event := range handler.GetEvents()[7:] {
+		stored, ok := event.(*BlockStoredEvent)
+		require.True(t, ok)
+		hashes = append(hashes, stored.BlockHashes...)
+	}
+	require.Equal(t, []int64{301, 302, 300}, hashes)
+}
+
+// newLoopbackPublisher binds a PUB socket on 127.0.0.1, on port when it is
+// not 0, and returns it with its port.
+func newLoopbackPublisher(t *testing.T, port int) (*zmq.Socket, int) {
+	t.Helper()
+	pub, err := zmq.NewSocket(zmq.PUB)
+	require.NoError(t, err)
+	require.NoError(t, pub.SetLinger(0))
+	addr := "tcp://127.0.0.1:*"
+	if port != 0 {
+		addr = "tcp://127.0.0.1:" + strconv.Itoa(port)
+	}
+	require.NoError(t, pub.Bind(addr))
+	endpoint, err := pub.GetLastEndpoint()
+	require.NoError(t, err)
+	_, portStr, err := net.SplitHostPort(endpoint[len("tcp://"):])
+	require.NoError(t, err)
+	port, err = strconv.Atoi(portStr)
+	require.NoError(t, err)
+	return pub, port
+}
+
+// unusedPort returns a loopback TCP port nothing listens on.
+func unusedPort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := l.Addr().(*net.TCPAddr).Port
+	require.NoError(t, l.Close())
+	return port
+}
+
+// TestZMQClientMonitorDetectsPublisherRestart restarts the publisher behind a
+// live subscription, as an engine restarting inside its container does. The
+// new publisher's first batches are lost, and the first one seen is within
+// the pending window below the old sequence, so only the closed connection
+// shows the restart: the old view is cleared and the new batch is applied.
+func TestZMQClientMonitorDetectsPublisherRestart(t *testing.T) {
+	pub, port := newLoopbackPublisher(t, 0)
+
+	handler := NewMockEventHandler()
+	client := NewZMQClient(&ZMQClientConfig{
+		PodKey:         "default/restart-pod",
+		PodIP:          "127.0.0.1",
+		ModelName:      "test-model",
+		PubPort:        port,
+		RouterPort:     unusedPort(t),
+		PollTimeout:    20 * time.Millisecond,
+		ReplayTimeout:  100 * time.Millisecond,
+		ReconnectDelay: 20 * time.Millisecond,
+	}, handler)
+	require.NoError(t, client.Start())
+	t.Cleanup(client.Stop)
+	time.Sleep(300 * time.Millisecond) // let the SUB socket connect
+
+	for seq := int64(0); seq <= 5; seq++ {
+		_, err := pub.SendMessage("", encodeSeq(seq), encodeBlockStored(t, 100+seq))
+		require.NoError(t, err)
+	}
+	require.Eventually(t, func() bool { return client.GetLastSequence() == 5 },
+		3*time.Second, 10*time.Millisecond, "the first publisher's batches must apply")
+
+	// The engine restarts: its socket closes and a new one binds the port.
+	require.NoError(t, pub.Close())
+	require.Eventually(t, client.publisherDropped.Load, 3*time.Second, 10*time.Millisecond,
+		"the monitor must see the closed connection")
+	pub2, _ := newLoopbackPublisher(t, port)
+	t.Cleanup(func() { _ = pub2.Close() })
+	time.Sleep(500 * time.Millisecond) // let the SUB socket reconnect
+
+	// Batches 0 and 1 of the new publisher were lost; 2 is the first seen.
+	_, err := pub2.SendMessage("", encodeSeq(2), encodeBlockStored(t, 9002))
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		for _, h := range storedHashes(handler) {
+			if h == 9002 {
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, 20*time.Millisecond, "the new publisher's batch must apply")
+	events := handler.GetEvents()
+	cleared := false
+	for _, event := range events {
+		if _, ok := event.(*AllBlocksClearedEvent); ok {
+			cleared = true
+		}
+		if stored, ok := event.(*BlockStoredEvent); ok && stored.BlockHashes[0] == 9002 {
+			require.True(t, cleared, "the old view must be cleared before the new batch applies")
+		}
+	}
+}
+
+// newSeqTestClient returns a client with no sockets, for driving the sequence
+// guard with applyEventBatch directly.
+func newSeqTestClient(t *testing.T) (*ZMQClient, *MockEventHandler) {
+	t.Helper()
+	handler := NewMockEventHandler()
+	client := NewZMQClient(&ZMQClientConfig{
+		PodKey:         "test-pod",
+		ModelName:      "test-model",
+		ReconnectDelay: 10 * time.Millisecond,
+	}, handler)
+	t.Cleanup(client.Stop)
+	return client, handler
+}
+
+func countCleared(events []KVEvent) int {
+	n := 0
+	for _, event := range events {
+		if _, ok := event.(*AllBlocksClearedEvent); ok {
+			n++
+		}
+	}
+	return n
+}
+
+// A view filled by the startup replay, with no live batch seen yet, must still
+// be reset when the publisher restarts and the first live batch of the new one
+// is not 0: the drop is compared with the newest sequence seen, replayed or live.
+func TestZMQClientDetectsRestartAfterReplayPopulatedView(t *testing.T) {
+	client, handler := newSeqTestClient(t)
+	for seq := int64(0); seq <= 9; seq++ {
+		_, err := client.applyEventBatch(seq, encodeBlockStored(t, 100+seq), true)
+		require.NoError(t, err)
+	}
+	require.Equal(t, int64(9), client.GetLastSequence())
+
+	client.markPublisherDropped()
+	_, err := client.applyEventBatch(2, encodeBlockStored(t, 900), false)
+	require.NoError(t, err)
+	require.Equal(t, 1, countCleared(handler.GetEvents()), "the old engine's view must be cleared")
+	require.Equal(t, int64(-1), client.GetLastSequence(), "batch 2 waits for 0 and 1 of the new publisher")
+
+	epoch := client.streamEpoch.Load()
+	for seq := int64(0); seq <= 1; seq++ {
+		_, err := client.applyReplayBatch(seq, encodeBlockStored(t, 800+seq), epoch)
+		require.NoError(t, err)
+	}
+	require.Equal(t, int64(2), client.GetLastSequence())
+}
+
+// Without a drop, a live batch further below a replay-filled view than the
+// pending window still starts a new sequence space.
+func TestZMQClientRestartWindowCoversReplayedView(t *testing.T) {
+	oldLimit := maxPendingBatches
+	maxPendingBatches = 2
+	defer func() { maxPendingBatches = oldLimit }()
+
+	client, handler := newSeqTestClient(t)
+	for seq := int64(0); seq <= 9; seq++ {
+		_, err := client.applyEventBatch(seq, encodeBlockStored(t, 100+seq), true)
+		require.NoError(t, err)
+	}
+	_, err := client.applyEventBatch(2, encodeBlockStored(t, 900), false)
+	require.NoError(t, err)
+	require.Equal(t, 1, countCleared(handler.GetEvents()))
+}
+
+// After a reconnect, the replay can apply batches the live stream delivers
+// again afterwards. Those are duplicates of the same publisher, newer than
+// anything seen before the drop, and must not be read as a restart.
+func TestZMQClientReplayAheadOfLiveAfterReconnectIsNotARestart(t *testing.T) {
+	client, handler := newSeqTestClient(t)
+	for seq := int64(0); seq <= 5; seq++ {
+		_, err := client.applyEventBatch(seq, encodeBlockStored(t, 100+seq), false)
+		require.NoError(t, err)
+	}
+	client.markPublisherDropped()
+	for seq := int64(6); seq <= 9; seq++ {
+		_, err := client.applyEventBatch(seq, encodeBlockStored(t, 100+seq), true)
+		require.NoError(t, err)
+	}
+
+	_, err := client.applyEventBatch(7, encodeBlockStored(t, 107), false)
+	require.NoError(t, err)
+	_, err = client.applyEventBatch(10, encodeBlockStored(t, 110), false)
+	require.NoError(t, err)
+	require.Zero(t, countCleared(handler.GetEvents()), "a duplicate after the reconnect replay is not a restart")
+	require.Equal(t, int64(10), client.GetLastSequence())
+	require.Len(t, handler.GetEvents(), 11)
+}
+
+// A replay requested before the publisher restarted must not fill the new
+// sequence space with the old publisher's batches.
+func TestZMQClientDropsReplayFromBeforeRestart(t *testing.T) {
+	client, handler := newSeqTestClient(t)
+	for seq := int64(0); seq <= 3; seq++ {
+		_, err := client.applyEventBatch(seq, encodeBlockStored(t, 100+seq), false)
+		require.NoError(t, err)
+	}
+	staleEpoch := client.streamEpoch.Load()
+
+	// The publisher restarts: its batch 0 resets the stream.
+	_, err := client.applyEventBatch(0, encodeBlockStored(t, 500), false)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), client.GetLastSequence())
+	events := len(handler.GetEvents())
+
+	_, err = client.applyReplayBatch(50, encodeBlockStored(t, 150), staleEpoch)
+	require.ErrorIs(t, err, errStaleReplay)
+	require.Len(t, handler.GetEvents(), events, "a stale replayed batch must not be applied")
+	require.Equal(t, int64(0), client.GetLastSequence())
+
+	_, err = client.applyReplayBatch(1, encodeBlockStored(t, 501), client.streamEpoch.Load())
+	require.NoError(t, err)
+	require.Equal(t, int64(1), client.GetLastSequence())
+}
+
+// A reconnect after a backoff can reach a publisher that restarted in the
+// meantime, with no drop reported on the new socket. handleReconnect records
+// the drop itself when there is sequence state to compare with.
+func TestZMQClientReconnectMarksPublisherDropped(t *testing.T) {
+	handler := NewMockEventHandler()
+	client := NewZMQClient(&ZMQClientConfig{
+		PodKey:         "default/reconnect-pod",
+		PodIP:          "127.0.0.1",
+		ModelName:      "test-model",
+		PubPort:        unusedPort(t),
+		RouterPort:     unusedPort(t),
+		PollTimeout:    20 * time.Millisecond,
+		ReplayTimeout:  50 * time.Millisecond,
+		ReconnectDelay: time.Millisecond,
+	}, handler)
+	t.Cleanup(client.Stop)
+
+	for seq := int64(0); seq <= 3; seq++ {
+		_, err := client.applyEventBatch(seq, encodeBlockStored(t, 100+seq), false)
+		require.NoError(t, err)
+	}
+	require.False(t, client.publisherDropped.Load())
+
+	client.handleReconnect()
+	require.True(t, client.IsConnected())
+	require.True(t, client.publisherDropped.Load())
+	require.Equal(t, int64(3), client.dropSeq.Load())
 }

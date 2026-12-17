@@ -18,6 +18,7 @@ package types
 
 import (
 	"context"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -366,4 +367,61 @@ func TestPodAddressMatchesTargetAddress(t *testing.T) {
 
 	assert.Empty(t, ctx.PodAddress(nil))
 	assert.Empty(t, ctx.PodAddress(&v1.Pod{}), "a pod without an IP has no address to abort")
+}
+
+func TestPDLegStatePrefillCachedTokens(t *testing.T) {
+	var nilLeg *PDLegState
+	nilLeg.SetPrefillCachedTokens(10)
+	nilLeg.MarkPrefillCachedTokensInvalid()
+	v, ok := nilLeg.PrefillCachedTokens()
+	require.False(t, ok)
+	require.Zero(t, v)
+	require.False(t, nilLeg.PrefillCachedTokensInvalid())
+
+	ctx := NewRoutingContext(context.Background(), RouterPD, "m", "msg", "req-cache-1", "u")
+	leg := ctx.PDLeg()
+	require.NotNil(t, leg)
+
+	v, ok = leg.PrefillCachedTokens()
+	require.False(t, ok)
+	require.Zero(t, v)
+	require.False(t, leg.PrefillCachedTokensInvalid())
+
+	// Negative counts and math.MaxInt64 are ignored by SetPrefillCachedTokens and leave state unset.
+	leg.SetPrefillCachedTokens(-1)
+	leg.SetPrefillCachedTokens(math.MaxInt64)
+	v, ok = leg.PrefillCachedTokens()
+	require.False(t, ok)
+	require.Zero(t, v)
+	require.False(t, leg.PrefillCachedTokensInvalid())
+
+	// Explicit invalid state is distinct from both unset and zero.
+	leg.MarkPrefillCachedTokensInvalid()
+	v, ok = leg.PrefillCachedTokens()
+	require.False(t, ok)
+	require.Zero(t, v)
+	require.True(t, leg.PrefillCachedTokensInvalid())
+
+	// Explicit zero (cold miss) is distinct from unset and invalid.
+	leg.SetPrefillCachedTokens(0)
+	v, ok = leg.PrefillCachedTokens()
+	require.True(t, ok)
+	require.Equal(t, int64(0), v)
+	require.False(t, leg.PrefillCachedTokensInvalid())
+
+	// Positive count updates atomically.
+	leg.SetPrefillCachedTokens(256)
+	v, ok = leg.PrefillCachedTokens()
+	require.True(t, ok)
+	require.Equal(t, int64(256), v)
+	require.False(t, leg.PrefillCachedTokensInvalid())
+
+	// Recycling RoutingContext hands out a fresh leg with unset cached_tokens (neither ok nor invalid).
+	leg.MarkPrefillCachedTokensInvalid()
+	same := RecycleRoutingContextForTest(ctx, context.Background(), RouterPD, "m", "msg", "req-cache-2", "u")
+	require.Same(t, ctx, same)
+	v, ok = ctx.PDLeg().PrefillCachedTokens()
+	require.False(t, ok)
+	require.Zero(t, v)
+	require.False(t, ctx.PDLeg().PrefillCachedTokensInvalid())
 }

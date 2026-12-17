@@ -18,22 +18,21 @@ package routeutil
 
 import (
 	"math"
-	"sort"
+	"slices"
 
 	"github.com/vllm-project/aibrix/pkg/types"
 )
 
 // madOutlierMultiplier bounds how far (in median-absolute-deviations) a raw score may sit
-// from the median before winsorizeClip clamps it. 3 MADs is the conventional "extreme outlier"
+// from the median before NormalizeScores clamps it. 3 MADs is the conventional "extreme outlier"
 // threshold (roughly equivalent to ~4 standard deviations for a normal distribution, but robust
 // to the outlier itself skewing the estimate the way a stddev computed on the same data would).
 const madOutlierMultiplier = 3.0
 
-// winsorizeClip clamps any value more than madOutlierMultiplier median-absolute-deviations from
-// the median on the worse side for polarity (above it for PolarityLeast, below it for any
-// higher-is-better polarity) to that bound, returning a new slice (the input is left
-// untouched). Skipped for fewer than 3 values, where a robust center/spread isn't meaningful,
-// and when mad==0 (every value is identical, so there's no spread to judge outliers against).
+// scoreClipBounds computes symmetric MAD bounds using values as scratch. Only the bound on
+// the worse side is applied (upper for PolarityLeast, lower for any higher-is-better polarity).
+// Clipping is skipped for fewer than 3 values, where a robust center/spread isn't meaningful,
+// and when mad==0, since there's no spread to judge outliers against.
 //
 // The better side is left alone: clamping it would pull the best pods onto one bound, so an idle
 // pod and a busier one would both normalize to 1.0, leaving the multi-strategy router's tie-break to decide
@@ -43,42 +42,25 @@ const madOutlierMultiplier = 3.0
 // {0, 49, 50, 51, 52} the pods near 50 score 0.02 to 0.06 instead of 0.2 to 0.6, so the idle
 // pod gains weight in a blend. Unlike the motivating case below, it cannot make a worse pod
 // look nearly as good as the best one.
-func winsorizeClip(values []float64, polarity types.Polarity) []float64 {
-	n := len(values)
-	if n < 3 {
-		return values
+func scoreClipBounds(values []float64) (lower, upper float64, active bool) {
+	if len(values) < 3 {
+		return 0, 0, false
 	}
 
-	median := medianOf(values)
-	absDevs := make([]float64, n)
+	slices.Sort(values)
+	median := sortedMedian(values)
 	for i, v := range values {
-		absDevs[i] = math.Abs(v - median)
+		values[i] = math.Abs(v - median)
 	}
-	mad := medianOf(absDevs)
+	slices.Sort(values)
+	mad := sortedMedian(values)
 	if mad == 0 {
-		return values
+		return 0, 0, false
 	}
-
-	lower := median - madOutlierMultiplier*mad
-	upper := median + madOutlierMultiplier*mad
-
-	clipped := make([]float64, n)
-	for i, v := range values {
-		switch {
-		case polarity == types.PolarityLeast && v > upper:
-			clipped[i] = upper
-		case polarity != types.PolarityLeast && v < lower:
-			clipped[i] = lower
-		default:
-			clipped[i] = v
-		}
-	}
-	return clipped
+	return median - madOutlierMultiplier*mad, median + madOutlierMultiplier*mad, true
 }
 
-func medianOf(values []float64) float64 {
-	sorted := append([]float64(nil), values...)
-	sort.Float64s(sorted)
+func sortedMedian(sorted []float64) float64 {
 	n := len(sorted)
 	if n%2 == 1 {
 		return sorted[n/2]
@@ -87,7 +69,7 @@ func medianOf(values []float64) float64 {
 }
 
 // NormalizeScores converts raw scores to [0,1] via min-max scaling, after first
-// winsorizing outliers on the worse side (see winsorizeClip). Plain min-max scaling let one pod's extreme,
+// winsorizing outliers on the worse side (see scoreClipBounds). Plain min-max scaling let one pod's extreme,
 // unrelated raw value (e.g. a collapsed drain-rate on an otherwise-unrelated pod) stretch the
 // comparison scale for every other pod, compressing a real, meaningful gap between two other
 // pods down to almost nothing — e.g. with raw pending-times {91, 333, 4534.67}, min-max scored
@@ -98,28 +80,61 @@ func medianOf(values []float64) float64 {
 // magnitude-sensitive scoring for cases like a genuine proportional "sweet spot" pod that isn't
 // the best on any single strategy but is consistently close to the best on all of them.
 func NormalizeScores(scores []float64, scored []bool, polarity types.Polarity) []float64 {
-	normScores := make([]float64, len(scores))
+	out := make([]float64, len(scores))
 
-	// Collect scored, finite raw values (and their original indices) to winsorize before
-	// scaling, so one outlier can't stretch the min-max range for everyone else.
-	var indices []int
-	var values []float64
+	// The output doubles as scratch until the clip bounds are known.
+	m := 0
+	var firstVal float64
+	allEqual := true
 	for i, isScored := range scored {
-		if isScored && isFiniteScore(scores[i]) {
-			indices = append(indices, i)
-			values = append(values, scores[i])
+		if !isScored || !isFiniteScore(scores[i]) {
+			continue
 		}
+		v := scores[i]
+		if m == 0 {
+			firstVal = v
+		} else if v != firstVal {
+			allEqual = false
+		}
+		out[m] = v
+		m++
 	}
 
-	if len(values) == 0 {
-		return normScores // all 0.0
+	if m == 0 {
+		return out
+	}
+	if allEqual {
+		clear(out[:m])
+		for i, isScored := range scored {
+			if isScored && isFiniteScore(scores[i]) {
+				out[i] = 1.0
+			}
+		}
+		return out
 	}
 
-	clipped := winsorizeClip(values, polarity)
+	lower, upper, active := scoreClipBounds(out[:m])
+	clear(out[:m]) // Packed values may occupy unscored positions.
+	clippedVal := func(v float64) float64 {
+		if active {
+			switch {
+			case polarity == types.PolarityLeast && v > upper:
+				return upper
+			case polarity != types.PolarityLeast && v < lower:
+				return lower
+			}
+		}
+		return v
+	}
 
-	minVal := clipped[0]
-	maxVal := clipped[0]
-	for _, v := range clipped[1:] {
+	// Strict comparisons in input order preserve the sign of the first zero at either extreme.
+	minVal := clippedVal(firstVal)
+	maxVal := minVal
+	for i, isScored := range scored {
+		if !isScored || !isFiniteScore(scores[i]) {
+			continue
+		}
+		v := clippedVal(scores[i])
 		if v < minVal {
 			minVal = v
 		}
@@ -128,22 +143,22 @@ func NormalizeScores(scores []float64, scored []bool, polarity types.Polarity) [
 		}
 	}
 
-	for j, i := range indices {
-		if maxVal == minVal {
-			normScores[i] = 1.0 // all (post-clip) scored pods get max score if there's no difference
+	span := maxVal - minVal
+	for i, isScored := range scored {
+		if !isScored || !isFiniteScore(scores[i]) {
 			continue
 		}
-
-		if polarity == types.PolarityLeast {
-			// Reverse score if smaller is better: (max - s) / (max - min)
-			normScores[i] = (maxVal - clipped[j]) / (maxVal - minVal)
-		} else {
-			// Higher is better: (s - min) / (max - min)
-			normScores[i] = (clipped[j] - minVal) / (maxVal - minVal)
+		switch {
+		case maxVal == minVal:
+			out[i] = 1.0
+		case polarity == types.PolarityLeast:
+			out[i] = (maxVal - clippedVal(scores[i])) / span
+		default:
+			out[i] = (clippedVal(scores[i]) - minVal) / span
 		}
 	}
 
-	return normScores
+	return out
 }
 
 func isFiniteScore(score float64) bool {

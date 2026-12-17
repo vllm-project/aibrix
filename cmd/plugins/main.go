@@ -49,6 +49,7 @@ import (
 	routing "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/drain"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/statesync"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/telemetry"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/utils"
 	"github.com/vllm-project/aibrix/pkg/utils/prefixcacheindexer"
@@ -62,6 +63,7 @@ const (
 	envGRPCMaxMessageSizeBytes     = "AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES"
 	envDisableRateLimiting         = "AIBRIX_DISABLE_RATE_LIMITING"
 	envPriorityTierEnabled         = "AIBRIX_PRIORITY_TIER_ENABLED"
+	envCanaryRoutingEnabled        = "AIBRIX_GATEWAY_CANARY_ROUTING_ENABLED"
 )
 
 var (
@@ -350,10 +352,12 @@ func runGateway() {
 	}
 
 	gatewayServer := gateway.NewServerWithOptions(redisClient, k8sClient, gatewayK8sClient, gateway.ServerOptions{
-		DisableRateLimiting: utils.LoadEnvBool(envDisableRateLimiting, false),
-		PriorityTier:        utils.LoadEnvBool(envPriorityTierEnabled, false),
-		ModelListMode:       gateway.ModelListMode(modelDiscovery.listMode),
-		VerifyModelList:     modelDiscovery.maxAge > 0,
+		DisableRateLimiting:        utils.LoadEnvBool(envDisableRateLimiting, false),
+		PriorityTier:               utils.LoadEnvBool(envPriorityTierEnabled, false),
+		CanaryRouting:              utils.LoadEnvBool(envCanaryRoutingEnabled, false),
+		ModelListMode:              gateway.ModelListMode(modelDiscovery.listMode),
+		VerifyModelList:            modelDiscovery.maxAge > 0,
+		PerformanceCollectorConfig: telemetry.LoadConfigFromEnv(),
 	})
 
 	stateSyncEnabled := utils.LoadEnvBool("AIBRIX_STATESYNC_ENABLED", false)
