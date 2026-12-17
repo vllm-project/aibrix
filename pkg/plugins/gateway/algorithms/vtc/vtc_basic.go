@@ -147,8 +147,8 @@ func (r *BasicVTCRouter) Route(ctx *types.RoutingContext, readyPodList types.Pod
 	fairnessWeight := vtcWeights.FairnessWeight
 	utilizationWeight := vtcWeights.UtilizationWeight
 
-	inputTokens := r.tokenEstimator.EstimateInputTokens(ctx.Message)
-	outputTokens := r.tokenEstimator.EstimateOutputTokens(ctx.Message)
+	inputTokens := r.tokenEstimator.EstimateInputTokens(ctx.PromptText())
+	outputTokens := r.tokenEstimator.EstimateOutputTokens(ctx.PromptText())
 
 	// The profile may have scoped a tracker to itself; the process-wide one is
 	// used otherwise, together with the tracker's knobs, so the bucket sizing
@@ -283,8 +283,8 @@ func (r *BasicVTCRouter) PostRouteUpdate(ctx *types.RoutingContext, _ types.PodL
 	}
 	tracker, _ := r.trackerFor(ctx)
 	chargeUserTokens(ctx, tracker, *ctx.User,
-		r.tokenEstimator.EstimateInputTokens(ctx.Message),
-		r.tokenEstimator.EstimateOutputTokens(ctx.Message))
+		r.tokenEstimator.EstimateInputTokens(ctx.PromptText()),
+		r.tokenEstimator.EstimateOutputTokens(ctx.PromptText()))
 	return nil
 }
 

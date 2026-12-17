@@ -34,10 +34,11 @@ import (
 	framework "github.com/vllm-project/aibrix/test/e2e/framework"
 )
 
-// The gateway env the pod blacklist test runs under. The probe sweep runs every few seconds
-// so a pod is found dead in about 10 s (3 sweeps) and recovers in about 6 s (2 sweeps); a
-// decode pod is blocked after 3 failing responses on a gateway replica; and the exclusion cap
-// is off, so the RoleSet-incomplete fallback is not hidden behind the over-cap one.
+// The gateway env the pod blacklist test runs under. The probe sweep runs every second (the
+// default is 5 minutes) so a pod is found dead in about 3 s (3 sweeps) and recovers in about
+// 2 s (2 sweeps); a decode pod is blocked after 3 failing responses on a gateway replica; and
+// the exclusion cap is off, so the RoleSet-incomplete fallback is not hidden behind the
+// over-cap one.
 //
 // A pod found dead is blocked for 30 s, not the default hour, and each further 3 dead sweeps
 // renew that, so it stays out while it fails. Failing responses count as in a row when no two
@@ -50,7 +51,7 @@ import (
 // least_request scores in-flight count only, so where a request goes says which pods are eligible.
 var blacklistGatewayEnv = map[string]string{
 	"AIBRIX_POD_BLACKLIST_ENABLED":                    "true",
-	"AIBRIX_POD_BLACKLIST_PROBE_INTERVAL":             "3s",
+	"AIBRIX_POD_BLACKLIST_PROBE_INTERVAL":             "1s",
 	"AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_THRESHOLD":  "3",
 	"AIBRIX_POD_BLACKLIST_MAX_EXCLUDED_PERCENT":       "100",
 	"AIBRIX_POD_BLACKLIST_PROBE_DEAD_DURATION":        "30s",
@@ -109,7 +110,14 @@ func TestPDBlacklistVLLM(t *testing.T) {
 
 	// Registered before the gateway env, so it runs after the env is restored: the tests that
 	// follow in the package send requests without a warmup of their own.
-	t.Cleanup(func() { waitForPDDisaggregationRouting(t, modelNameVLLM) })
+	//
+	// Every model's routing is forgotten before each wait: the restart gives the gateway new
+	// replicas, so what was verified before it says nothing about them.
+	t.Cleanup(func() {
+		forgetPDRoutingReadiness()
+		waitForPDDisaggregationRouting(t, modelNameVLLM)
+	})
+	forgetPDRoutingReadiness()
 	framework.SetGatewayEnvForTest(t, k8sClient, blacklistGatewayEnv)
 	clearFaults := func() {
 		for _, pod := range pods.all() {

@@ -19,9 +19,12 @@ Gateway and routing
 Inference engines
 -----------------
 
+- **vLLM-GR** serves OneRec generative recommendations through the AIBrix gateway at ``/v1/completions``.
+  The `OneRec deployment and self-test <https://github.com/vllm-project/aibrix/tree/main/samples/vllm-gr>`__
+  shows how to deploy a single-GPU server, send a request, and verify the returned semantic IDs.
 - **vLLM-Omni** serves multimodal models through the AIBrix gateway.
   See the :doc:`multimodal serving guide </features/gateway-routing/omni>`
-  and the `Qwen2.5-Omni StormService sample <https://github.com/vllm-project/aibrix/tree/main/samples/vllm_omni/stormservice>`__.
+  and the `Qwen2.5-Omni StormService sample <https://github.com/vllm-project/aibrix/tree/main/samples/vllm-omni/stormservice>`__.
 - **SGLang-Omni** serves transcription, speech synthesis, multimodal chat, and music generation models.
   See the `serving samples <https://github.com/vllm-project/aibrix/tree/main/samples/sglang-omni>`__
   and the `speech autoscaling sample <https://github.com/vllm-project/aibrix/tree/main/samples/autoscaling/sglang-omni>`__.
@@ -33,6 +36,9 @@ Inference engines
   and the `TensorRT-LLM quickstart <https://github.com/vllm-project/aibrix/tree/main/samples/quickstart/tensorrt>`__.
 - **vLLM Ascend** serves models on Ascend NPUs.
   See the `vLLM Ascend deployment sample <https://github.com/vllm-project/aibrix/tree/main/samples/vllm-ascend>`__.
+- **vLLM on Hygon HCU** serves models on Hygon HCUs managed by HAMi.
+  See the `Hygon HCU (HAMi) sample <https://github.com/vllm-project/aibrix/tree/main/samples/vllm-hygon>`__,
+  which also compares prefix-cache routing with direct Service access.
 - **xDiT** serves image and video generation models using a patched xDiT build.
   See the `xDiT deployment sample <https://github.com/vllm-project/aibrix/tree/main/samples/multimodality/xDiT>`__.
 

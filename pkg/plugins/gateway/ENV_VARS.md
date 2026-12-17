@@ -87,6 +87,20 @@ between callers in this mode.
 
 ---
 
+## Performance Telemetry Collector (`telemetry/`)
+
+Opt-in, strategy-independent Phase 0 performance telemetry exporting low-cardinality native Prometheus metrics (`aibrix_perf_*`). Always-on scrape-time capacity (`aibrix_gateway_ready_replicas`) is exported independently by the cache with zero request-path cost.
+
+| Variable | Type | Default | Description | Source |
+|---|---|---|---|---|
+| `AIBRIX_PERF_COLLECTOR_ENABLED` | bool | `false` | Master switch for the performance telemetry collector. When `false`, the gateway registers zero `aibrix_perf_*` Prometheus series, allocates no per-request `perfState`, and performs zero per-request collector callbacks. | [cmd/plugins/main.go](../../../cmd/plugins/main.go), [telemetry/config.go](telemetry/config.go) |
+
+When `AIBRIX_PERF_COLLECTOR_ENABLED=true`, `aibrix_perf_requests_completed_total` records each tracked request (once a known model is resolved) under one `status` label: `success` (normal completion or gateway-handled 2xx reply), `rejected` (pre-inference gateway-local 4xx/5xx rejections such as validation 400, policy denial 403, rate-limit/inflight 429, or no-ready-pods/routing 503), `cancelled` (client EOF or context/stream cancellation before completion), or `error` (post-dispatch/inference failures such as PD prefill failures, upstream 4xx/5xx responses, response-body errors, decode watchdog kills, server shutdown 503, or recovered panics). Requests rejected before a model is resolved (for example, `RequestHeaders` API-key 401s) are not tracked. `aibrix_perf_gateway_e2e_ms` measures from `RequestHeaders` arrival (`RoutingContext.RequestTime`, before Envoy request-body buffering) to completion.
+
+When engine responses include prefix-cache usage (`prompt_tokens_details.cached_tokens`, `input_tokens_details.cached_tokens`, or Anthropic `cache_read_input_tokens` / `cache_creation_input_tokens`), `aibrix_perf_tokens_total` records `cached_input`, `computed_input`, and `input_with_cache_metrics` together so `cached_input / input_with_cache_metrics` remains unbiased across requests lacking cache reporting. On disaggregated PD requests (`PrefillStartTime` set), `cached_tokens` is read exclusively from the prefill pod's response (never falling back to the decode pod's post-KV-transfer `cached_tokens`). When engines emit per-request `"metrics"` payloads (vLLM `v0.25.0+` with `--enable-per-request-metrics` on `/v1/chat/completions` and `/v1/completions`, and `v0.30.0+` on `/v1/responses`, including streaming `response.metrics`), the collector exports `aibrix_perf_ttft_ms{source="engine_native"}` (from `time_to_first_token_ms`, excluding queue wait), `aibrix_perf_engine_queue_wait_ms` (from `queue_time_ms`), `aibrix_perf_prefill_ms` (from `time_to_first_token_ms`), `aibrix_perf_generation_ms` (from `generation_time_ms`), and `aibrix_perf_tpot_ms{source="engine_native"}` (from `mean_itl_ms`, falling back to `generation_time_ms / (output_tokens - 1)` when `mean_itl_ms` is absent, `output_tokens >= 2`, and the request is not multi-candidate); on disaggregated PD requests only decode-side `aibrix_perf_generation_ms` and `aibrix_perf_tpot_ms` are recorded because decode-pod `queue_time_ms`/`time_to_first_token_ms` exclude prefill-pod execution.
+
+---
+
 ## Pod Blacklist (`blacklist/`)
 
 How the gateway stops routing to a broken or overloaded pod is described in [blacklist/README.md](blacklist/README.md).
@@ -671,6 +685,21 @@ The following variables have interdependencies that must be satisfied together:
   AIBRIX_PREFIX_CACHE_TOKENIZER_TYPE=remote
   ```
   `AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT` is optional; when set, it overrides per-pod discovery for all models.
+
+  Chat completions use the engine's chat-template tokenizer. If that attempt fails or the
+  tokenizer cannot handle the chat request, the gateway skips prefix matching and does not
+  retry with plain prompt text. Other endpoints (such as `/v1/completions`) tokenize the plain
+  prompt text with the engine's tokenizer; if that fails, or the pool returned only its local
+  default tokenizer (for example, the remote endpoint is unavailable), the gateway likewise
+  skips prefix matching and does not reject the request. The standalone prefix-cache router selects the pod with the
+  fewest running requests; blended routing gets zero prefix-match scores and continues with
+  its other configured scorers. No speculative prefix entry is added for the failed attempt,
+  and later routing stages reuse the empty token result instead of retrying tokenization.
+  Each skipped request increments `aibrix_prefix_cache_tokenize_skipped_total`, labelled
+  `tokenizer_unsupported` (the pool returned its local default tokenizer), `invalid_request`
+  or `tokenize_error`.
+  Client cancellation and expired request deadlines still stop routing. Standard
+  (non-KV-sync) prefix-cache routing is unchanged and still returns a tokenizer error.
 
 - **Remote tokenizer pool** is initialized whenever `AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER=true`. The pool variables (`AIBRIX_VLLM_TOKENIZER_ENDPOINT_TEMPLATE`, `AIBRIX_TOKENIZER_*`, `AIBRIX_MAX_TOKENIZERS_PER_POOL`) all apply in that case.
 

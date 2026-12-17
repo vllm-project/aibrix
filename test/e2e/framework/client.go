@@ -318,7 +318,7 @@ func WaitForStableAdapterInference(t *testing.T, firstModel, secondModel string)
 	client := NewOpenAIClient(config.GatewayURL, config.APIKey)
 	start := time.Now()
 	err := wait.PollUntilContextTimeout(context.Background(), time.Second, 30*time.Second, true,
-		stableAdapterInferenceCondition(t, client, firstModel, secondModel))
+		stableAdapterInferenceCondition(t, client, firstModel, secondModel, start.Add(envoyLocalReplyGrace)))
 	elapsed := time.Since(start)
 	var probeErr *inferenceProbeError
 	if errors.As(err, &probeErr) {
@@ -338,8 +338,37 @@ func (e *inferenceProbeError) Error() string {
 	return e.message
 }
 
+// envoyLocalReplyGrace is how long an adapter wait retries Envoy's own reply for a new
+// route. Envoy Gateway serves a new HTTPRoute before it resolves the route's backend, and
+// until then answers by itself, with no upstream (#3643).
+const envoyLocalReplyGrace = 10 * time.Second
+
+// isEnvoyLocalReply reports whether a failed probe got Envoy's reply for a route with no
+// resolved backend. No engine or plugin error with a body looks like these forms:
+//   - Envoy Gateway v1.9.4 answers 503 or 500 with no body. The gateway plugin relays a 503
+//     as service_unavailable with an empty message, and a 500 as "Internal server error".
+//   - Earlier versions answer 500 with no body, and the response carries no request ID.
+func isEnvoyLocalReply(apiErr *openai.Error) bool {
+	rsp := apiErr.Response
+	if rsp == nil {
+		return false
+	}
+	switch apiErr.StatusCode {
+	case http.StatusServiceUnavailable:
+		return apiErr.Code == "service_unavailable" && apiErr.Message == ""
+	case http.StatusInternalServerError:
+		if apiErr.Type == "api_error" && apiErr.Code == "" && apiErr.Message == "Internal server error" {
+			return true
+		}
+		return rsp.ContentLength == 0 &&
+			rsp.Header.Get("request-id") == "" && rsp.Header.Get("x-request-id") == ""
+	}
+	return false
+}
+
+// stableAdapterInferenceCondition retries Envoy local replies until localReplyUntil.
 func stableAdapterInferenceCondition(
-	t *testing.T, client openai.Client, firstModel, secondModel string,
+	t *testing.T, client openai.Client, firstModel, secondModel string, localReplyUntil time.Time,
 ) wait.ConditionWithContextFunc {
 	rounds := 0
 	return func(ctx context.Context) (bool, error) {
@@ -359,6 +388,11 @@ func stableAdapterInferenceCondition(
 				apiErr.Response != nil && apiErr.Response.Header.Get("x-error-routing") == "true" &&
 				apiErr.Code == "service_unavailable" {
 				t.Logf("waiting for %s route (%s): %s", model, probe, inferenceFailureDetail(err))
+				ready = false
+				continue
+			}
+			if errors.As(err, &apiErr) && isEnvoyLocalReply(apiErr) && time.Now().Before(localReplyUntil) {
+				t.Logf("waiting for %s backend, Envoy local reply (%s): %s", model, probe, inferenceFailureDetail(err))
 				ready = false
 				continue
 			}

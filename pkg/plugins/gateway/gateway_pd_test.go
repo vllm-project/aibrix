@@ -469,7 +469,7 @@ func TestInferenceSpanStartTimes(t *testing.T) {
 				assert.Equal(t, rc.PrefillStartTime, inferenceSpan.StartTime())
 			} else {
 				assert.True(t, rc.PrefillStartTime.IsZero())
-				assert.False(t, inferenceSpan.StartTime().Before(rc.RequestEndTime))
+				assert.False(t, inferenceSpan.StartTime().Before(rc.RequestTime.Add(rc.GetRoutingDelay())), "span must not start before routing completes")
 			}
 
 			if !tc.stream {
@@ -483,7 +483,7 @@ func TestInferenceSpanStartTimes(t *testing.T) {
 			if tc.wantPrefill {
 				assert.Equal(t, rc.PrefillStartTime, firstRespSpan.StartTime())
 			} else {
-				assert.False(t, firstRespSpan.StartTime().Before(rc.RequestEndTime))
+				assert.False(t, firstRespSpan.StartTime().Before(rc.RequestTime.Add(rc.GetRoutingDelay())), "span must not start before routing completes")
 			}
 			_, err = server.handleProcessingRequest(st, responseHeadersMsg("200"))
 			require.NoError(t, err)

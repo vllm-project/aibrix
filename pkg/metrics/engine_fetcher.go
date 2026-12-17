@@ -92,12 +92,13 @@ func NewEngineMetricsFetcherWithConfig(config EngineMetricsFetcherConfig) *Engin
 
 // EngineMetricsResult contains the result of fetching metrics from an engine endpoint
 type EngineMetricsResult struct {
-	Identifier   string // Caller-provided identifier (e.g., pod name)
-	Endpoint     string // The endpoint that was queried
-	EngineType   string
-	Metrics      map[string]MetricValue // Pod-scoped metrics
-	ModelMetrics map[string]MetricValue // Pod+Model-scoped metrics (key format: "model/metric")
-	Errors       []error                // Any errors encountered during fetching
+	Identifier     string // Caller-provided identifier (e.g., pod name)
+	Endpoint       string // The endpoint that was queried
+	EngineType     string
+	EngineDetected bool
+	Metrics        map[string]MetricValue // Pod-scoped metrics
+	ModelMetrics   map[string]MetricValue // Pod+Model-scoped metrics (key format: "model/metric")
+	Errors         []error                // Any errors encountered during fetching
 }
 
 // metricsPathForEngine returns the Prometheus metrics path for the given engine type.
@@ -341,7 +342,12 @@ func (ef *EngineMetricsFetcher) fetchTypedMetrics(ctx context.Context, endpoint,
 	}
 
 	if servedModel != "" {
-		result.EngineType = modelClaimEngineType(allMetrics, engineType)
+		if detected := modelClaimEngineType(allMetrics, ""); detected != "" {
+			result.EngineType = detected
+			result.EngineDetected = true
+		} else {
+			result.EngineType = engineType
+		}
 		if len(requestedMetrics) == 0 && result.EngineType != engineType {
 			metricsToProcess = ef.getAvailableMetricsForEngine(result.EngineType)
 		}
