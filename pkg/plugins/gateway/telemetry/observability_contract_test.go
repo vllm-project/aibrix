@@ -49,6 +49,32 @@ type prometheusRuleFile struct {
 	} `json:"spec"`
 }
 
+type grafanaPanel struct {
+	ID      int    `json:"id"`
+	Title   string `json:"title"`
+	Type    string `json:"type"`
+	GridPos struct {
+		H int `json:"h"`
+		W int `json:"w"`
+		X int `json:"x"`
+		Y int `json:"y"`
+	} `json:"gridPos"`
+	Datasource *struct {
+		Type string `json:"type"`
+		UID  string `json:"uid"`
+	} `json:"datasource"`
+	Targets []struct {
+		Datasource *struct {
+			Type string `json:"type"`
+			UID  string `json:"uid"`
+		} `json:"datasource"`
+		Expr         string `json:"expr"`
+		LegendFormat string `json:"legendFormat"`
+		RefID        string `json:"refId"`
+	} `json:"targets"`
+	Panels []grafanaPanel `json:"panels"`
+}
+
 type grafanaDashboardFile struct {
 	UID           string `json:"uid"`
 	Title         string `json:"title"`
@@ -69,30 +95,7 @@ type grafanaDashboardFile struct {
 			Query json.RawMessage `json:"query"`
 		} `json:"list"`
 	} `json:"templating"`
-	Panels []struct {
-		ID      int    `json:"id"`
-		Title   string `json:"title"`
-		Type    string `json:"type"`
-		GridPos struct {
-			H int `json:"h"`
-			W int `json:"w"`
-			X int `json:"x"`
-			Y int `json:"y"`
-		} `json:"gridPos"`
-		Datasource *struct {
-			Type string `json:"type"`
-			UID  string `json:"uid"`
-		} `json:"datasource"`
-		Targets []struct {
-			Datasource *struct {
-				Type string `json:"type"`
-				UID  string `json:"uid"`
-			} `json:"datasource"`
-			Expr         string `json:"expr"`
-			LegendFormat string `json:"legendFormat"`
-			RefID        string `json:"refId"`
-		} `json:"targets"`
-	} `json:"panels"`
+	Panels []grafanaPanel `json:"panels"`
 }
 
 // exportedPhase0Metrics returns the exact map of raw Prometheus metric names
@@ -326,57 +329,65 @@ func TestPhase0ObservabilityContracts(t *testing.T) {
 
 	seenIDs := make(map[int]struct{})
 	type cell struct{ x, y int }
-	occupied := make(map[cell]string)
 	timeseriesCount := 0
-	for _, p := range dash.Panels {
-		require.Greater(t, p.ID, 0)
-		_, dup := seenIDs[p.ID]
-		require.False(t, dup, "duplicate Grafana panel id %d (%s)", p.ID, p.Title)
-		seenIDs[p.ID] = struct{}{}
-		require.NotEmpty(t, p.Title)
+	var validatePanels func(panels []grafanaPanel)
+	validatePanels = func(panels []grafanaPanel) {
+		occupied := make(map[cell]string)
+		for _, p := range panels {
+			require.Greater(t, p.ID, 0)
+			_, dup := seenIDs[p.ID]
+			require.False(t, dup, "duplicate Grafana panel id %d (%s)", p.ID, p.Title)
+			seenIDs[p.ID] = struct{}{}
+			require.NotEmpty(t, p.Title)
 
-		require.GreaterOrEqual(t, p.GridPos.X, 0)
-		require.Greater(t, p.GridPos.W, 0)
-		require.LessOrEqual(t, p.GridPos.X+p.GridPos.W, 24, "panel %q exceeds 24-column Grafana grid", p.Title)
-		require.Greater(t, p.GridPos.H, 0)
-		for gx := p.GridPos.X; gx < p.GridPos.X+p.GridPos.W; gx++ {
-			for gy := p.GridPos.Y; gy < p.GridPos.Y+p.GridPos.H; gy++ {
-				if prev, clash := occupied[cell{gx, gy}]; clash {
-					t.Fatalf("panel %q overlaps %q at grid (%d,%d)", p.Title, prev, gx, gy)
+			require.GreaterOrEqual(t, p.GridPos.X, 0)
+			require.Greater(t, p.GridPos.W, 0)
+			require.LessOrEqual(t, p.GridPos.X+p.GridPos.W, 24, "panel %q exceeds 24-column Grafana grid", p.Title)
+			require.Greater(t, p.GridPos.H, 0)
+			for gx := p.GridPos.X; gx < p.GridPos.X+p.GridPos.W; gx++ {
+				for gy := p.GridPos.Y; gy < p.GridPos.Y+p.GridPos.H; gy++ {
+					if prev, clash := occupied[cell{gx, gy}]; clash {
+						t.Fatalf("panel %q overlaps %q at grid (%d,%d)", p.Title, prev, gx, gy)
+					}
+					occupied[cell{gx, gy}] = p.Title
 				}
-				occupied[cell{gx, gy}] = p.Title
 			}
-		}
 
-		if p.Type == "row" {
-			continue
-		}
-		timeseriesCount++
-		require.NotNil(t, p.Datasource, "panel %q missing datasource", p.Title)
-		require.Equal(t, "${DS_PROMETHEUS}", p.Datasource.UID, "panel %q must use ${DS_PROMETHEUS}", p.Title)
-		require.NotEmpty(t, p.Targets, "panel %q has no PromQL targets", p.Title)
+			if p.Type == "row" {
+				// Collapsed rows nest child panels inside p.Panels with their own layout space.
+				if len(p.Panels) > 0 {
+					validatePanels(p.Panels)
+				}
+				continue
+			}
+			timeseriesCount++
+			require.NotNil(t, p.Datasource, "panel %q missing datasource", p.Title)
+			require.Equal(t, "${DS_PROMETHEUS}", p.Datasource.UID, "panel %q must use ${DS_PROMETHEUS}", p.Title)
+			require.NotEmpty(t, p.Targets, "panel %q has no PromQL targets", p.Title)
 
-		seenRefs := make(map[string]struct{}, len(p.Targets))
-		for _, tgt := range p.Targets {
-			require.NotEmpty(t, tgt.RefID, "panel %q has target with empty refId", p.Title)
-			_, dupRef := seenRefs[tgt.RefID]
-			require.False(t, dupRef, "panel %q has duplicate target refId %q", p.Title, tgt.RefID)
-			seenRefs[tgt.RefID] = struct{}{}
+			seenRefs := make(map[string]struct{}, len(p.Targets))
+			for _, tgt := range p.Targets {
+				require.NotEmpty(t, tgt.RefID, "panel %q has target with empty refId", p.Title)
+				_, dupRef := seenRefs[tgt.RefID]
+				require.False(t, dupRef, "panel %q has duplicate target refId %q", p.Title, tgt.RefID)
+				seenRefs[tgt.RefID] = struct{}{}
 
-			require.NotNil(t, tgt.Datasource, "panel %q target %s missing datasource", p.Title, tgt.RefID)
-			require.Equal(t, "${DS_PROMETHEUS}", tgt.Datasource.UID, "panel %q target %s must use ${DS_PROMETHEUS}", p.Title, tgt.RefID)
-			require.NotEmpty(t, strings.TrimSpace(tgt.Expr), "panel %q target %s has empty expr", p.Title, tgt.RefID)
+				require.NotNil(t, tgt.Datasource, "panel %q target %s missing datasource", p.Title, tgt.RefID)
+				require.Equal(t, "${DS_PROMETHEUS}", tgt.Datasource.UID, "panel %q target %s must use ${DS_PROMETHEUS}", p.Title, tgt.RefID)
+				require.NotEmpty(t, strings.TrimSpace(tgt.Expr), "panel %q target %s has empty expr", p.Title, tgt.RefID)
 
-			ctx := p.Title + "/" + tgt.RefID
-			assertBalancedDelimiters(t, ctx, tgt.Expr)
-			assertMetricSelectorsValid(t, ctx, tgt.Expr, exported)
-			assertReadyReplicasDedup(t, ctx, tgt.Expr)
-			assertHistogramQuantilesKeepLe(t, ctx, tgt.Expr)
-			for _, vm := range grafanaVarRe.FindAllStringSubmatch(tgt.Expr, -1) {
-				_, ok := definedVars[vm[1]]
-				require.True(t, ok, "%s references undefined Grafana variable $%s", ctx, vm[1])
+				ctx := p.Title + "/" + tgt.RefID
+				assertBalancedDelimiters(t, ctx, tgt.Expr)
+				assertMetricSelectorsValid(t, ctx, tgt.Expr, exported)
+				assertReadyReplicasDedup(t, ctx, tgt.Expr)
+				assertHistogramQuantilesKeepLe(t, ctx, tgt.Expr)
+				for _, vm := range grafanaVarRe.FindAllStringSubmatch(tgt.Expr, -1) {
+					_, ok := definedVars[vm[1]]
+					require.True(t, ok, "%s references undefined Grafana variable $%s", ctx, vm[1])
+				}
 			}
 		}
 	}
+	validatePanels(dash.Panels)
 	require.GreaterOrEqual(t, timeseriesCount, 20, "expected full Phase 0 core + extended panels")
 }

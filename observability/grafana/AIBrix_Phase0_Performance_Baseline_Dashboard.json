@@ -2309,7 +2309,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Observed share per telemetry field and source (usage, cached_tokens, engine_metrics, ttft, tpot).",
+      "description": "Observed share of eligible requests per telemetry field and source (usage, cached_tokens, engine_metrics, ttft, tpot), excluding ineligible outcomes.",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -2395,7 +2395,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model, field, source) (increase(aibrix_perf_field_observation_total{model=~\"$model\", status=\"observed\"}[$window])) / (sum by (model, field, source) (increase(aibrix_perf_field_observation_total{model=~\"$model\"}[$window])) > 0)",
+          "expr": "sum by (model, field, source) (increase(aibrix_perf_field_observation_total{model=~\"$model\", status=\"observed\"}[$window])) / (sum by (model, field, source) (increase(aibrix_perf_field_observation_total{model=~\"$model\", status!=\"ineligible\"}[$window])) > 0)",
           "legendFormat": "{{model}} {{field}} [{{source}}]",
           "range": true,
           "refId": "A"

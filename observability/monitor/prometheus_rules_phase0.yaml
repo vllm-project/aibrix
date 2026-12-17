@@ -283,12 +283,12 @@ spec:
   - name: aibrix.phase0.data_quality
     interval: 1m
     rules:
-    # Per-field observation coverage ratio (observed / total outcomes)
+    # Per-field observation coverage ratio (observed / eligible outcomes, excluding ineligible)
     - record: aibrix:perf_field_observation_coverage_ratio:5m
       expr: |
         sum by (model, field, source) (increase(aibrix_perf_field_observation_total{status="observed"}[5m]))
         /
-        (sum by (model, field, source) (increase(aibrix_perf_field_observation_total[5m])) > 0)
+        (sum by (model, field, source) (increase(aibrix_perf_field_observation_total{status!="ineligible"}[5m])) > 0)
 
     # Async JSONL sink drop rate by reason (buffer_full, write_error)
     - record: aibrix:perf_collector_dropped_records:rate5m
