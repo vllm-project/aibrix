@@ -86,7 +86,10 @@ func startReadinessReplica(name string, cfg *rest.Config, apiServerHost string, 
 	Expect(readiness.Register(reg)).To(Succeed())
 	readiness.Attach(checker)
 
-	r := &readinessReplica{name: name, proxy: proxy, health: hs, readiness: readiness, reg: reg, stopCh: make(chan struct{})}
+	r := &readinessReplica{
+		name: name, proxy: proxy, health: hs, readiness: readiness, reg: reg,
+		stopCh: make(chan struct{}),
+	}
 	go checker.Run(r.stopCh)
 	return r
 }
