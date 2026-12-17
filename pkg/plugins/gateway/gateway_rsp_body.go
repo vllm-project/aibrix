@@ -439,7 +439,7 @@ func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.Routin
 			complete = true
 			return streamRes, complete, usage
 		}
-		s.observePerfStreamingChunk(perf, routerCtx, b.ResponseBody.GetBody(), arrival)
+		s.observePerfStreamingChunk(perf, routerCtx, b.ResponseBody.GetBody(), b.ResponseBody.EndOfStream, arrival)
 		if !final {
 			// Usage seen so far is a running count; account for it once the stream ends.
 			usage = TokenUsage{}

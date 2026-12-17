@@ -521,3 +521,27 @@ func TestDeleteDropsRequestReferences(t *testing.T) {
 	next.RespHeaders["x"] = "y"
 	require.Empty(t, next.TrustedPolicyAttributes([]string{"tier"}))
 }
+
+func TestRoutingContextPodStatsLifecycle(t *testing.T) {
+	var nilCtx *RoutingContext
+	require.False(t, nilCtx.HasActivePodStats())
+	require.False(t, nilCtx.HasDonePodStats())
+
+	ctx := NewRoutingContext(context.Background(), "random", "model", "prompt", "req-stats-life", "")
+	require.False(t, ctx.HasActivePodStats())
+	require.False(t, ctx.HasDonePodStats())
+
+	require.True(t, ctx.CanAddStats())
+	require.True(t, ctx.HasActivePodStats())
+	require.False(t, ctx.HasDonePodStats())
+
+	require.True(t, ctx.CanDoneStats())
+	require.False(t, ctx.HasActivePodStats())
+	require.True(t, ctx.HasDonePodStats())
+
+	ctx.Delete()
+	reused := NewRoutingContext(context.Background(), "random", "model", "prompt", "req-stats-life-2", "")
+	defer reused.Delete()
+	require.False(t, reused.HasActivePodStats())
+	require.False(t, reused.HasDonePodStats())
+}

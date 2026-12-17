@@ -673,6 +673,19 @@ func (r *RoutingContext) CanDoneStats() bool {
 	return r.lifecycle.statsUpdated.CompareAndSwap(statusAdded, statusDone)
 }
 
+// HasActivePodStats reports whether pod-level running-request stats were
+// incremented for this request (CanAddStats succeeded) and have not yet been
+// decremented (CanDoneStats has not yet succeeded). Nil-safe.
+func (r *RoutingContext) HasActivePodStats() bool {
+	return r != nil && r.lifecycle.statsUpdated.Load() == statusAdded
+}
+
+// HasDonePodStats reports whether pod-level running-request stats for this
+// request have already been decremented via CanDoneStats. Nil-safe.
+func (r *RoutingContext) HasDonePodStats() bool {
+	return r != nil && r.lifecycle.statsUpdated.Load() == statusDone
+}
+
 // CanAddTrace returns true if the first time trying add trace to cache.
 func (r *RoutingContext) CanAddTrace() bool {
 	return r.lifecycle.traceAdded.CompareAndSwap(statusInitial, statusAdded)

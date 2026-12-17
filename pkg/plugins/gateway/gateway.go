@@ -283,6 +283,9 @@ func (s *Server) finishRequestCount(st *processState) {
 		}
 		s.recordPerfCompletionOnce(st, TokenUsage{}, false)
 		s.cache.DoneRequestCount(st.routerCtx, st.requestID, st.model, st.traceTerm)
+		if st.perf != nil {
+			st.perf.requestCountAdded = false
+		}
 	})
 }
 
@@ -303,6 +306,9 @@ func (s *Server) finishRequestTrace(st *processState, usage TokenUsage) {
 			usage.CompletionTokens,
 			st.traceTerm,
 		)
+		if st.perf != nil {
+			st.perf.requestCountAdded = false
+		}
 	})
 }
 
@@ -818,6 +824,7 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 			st.routerCtx.Span = st.rootSpan
 			st.requestID = st.routerCtx.RequestID // sync requestID if it was overridden by traceparent header
 		}
+		s.recordPerfHeaderDispatchIfRouted(st, req.GetRequestHeaders().GetEndOfStream(), resp)
 		st.metricLabel = "gateway_req_headers"
 
 	case *extProcPb.ProcessingRequest_RequestBody:

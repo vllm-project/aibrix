@@ -81,28 +81,7 @@ func scanSSEChunkOutput(reqPath string, chunk []byte) (hasGenerated, hasVisible 
 			line = rem
 			rem = nil
 		}
-		if len(line) > 0 && line[len(line)-1] == '\r' {
-			line = line[:len(line)-1]
-		}
-		if !bytes.HasPrefix(line, sseDataPrefix) {
-			continue
-		}
-		payload := trimLeadingSpace(line[len(sseDataPrefix):])
-		if len(payload) == 0 || payload[0] != '{' || bytes.Equal(payload, sseDoneSentinel) {
-			continue
-		}
-
-		var gen, vis bool
-		switch endpoint {
-		case PathChatCompletions:
-			gen, vis = scanChatCompletionsJSON(payload)
-		case PathCompletions:
-			gen, vis = scanCompletionsJSON(payload)
-		case PathResponses:
-			gen, vis = scanResponsesJSON(payload)
-		case PathMessages:
-			gen, vis = scanMessagesJSON(payload)
-		}
+		gen, vis := scanSSELineForEndpoint(endpoint, line)
 		if gen {
 			hasGenerated = true
 		}
@@ -114,6 +93,165 @@ func scanSSEChunkOutput(reqPath string, chunk []byte) (hasGenerated, hasVisible 
 		}
 	}
 	return hasGenerated, hasVisible
+}
+
+func scanSSELineForEndpoint(endpoint string, line []byte) (hasGenerated, hasVisible bool) {
+	if len(line) > 0 && line[len(line)-1] == '\r' {
+		line = line[:len(line)-1]
+	}
+	if !bytes.HasPrefix(line, sseDataPrefix) {
+		return false, false
+	}
+	payload := trimLeadingSpace(line[len(sseDataPrefix):])
+	if len(payload) == 0 || payload[0] != '{' || bytes.Equal(payload, sseDoneSentinel) {
+		return false, false
+	}
+	switch endpoint {
+	case PathChatCompletions:
+		return scanChatCompletionsJSON(payload)
+	case PathCompletions:
+		return scanCompletionsJSON(payload)
+	case PathResponses:
+		return scanResponsesJSON(payload)
+	case PathMessages:
+		return scanMessagesJSON(payload)
+	default:
+		return false, false
+	}
+}
+
+// scanPerfStreamingChunk scans an ext_proc ResponseBody chunk with per-stream
+// SSE line reassembly for chunks split mid-line across callbacks:
+//   - Fast path (no carried partial line and chunk ends on '\n' or EOF):
+//     scans chunk directly with zero copies and zero heap allocations.
+//   - Split line: reassembles carried bytes in perf.sseLineBuf (capped at
+//     maxStreamBufferSize) so splits before the output field or inside "data:"
+//     are never dropped, while a carried partial line that already contains
+//     output text counts immediately at that chunk's arrival (tracked via
+//     perf.ssePartialHasGen/Vis so completing the same line later does not
+//     re-trigger or shift timestamps).
+func scanPerfStreamingChunk(perf *perfState, reqPath string, chunk []byte, endOfStream bool) (hasGen, hasVis bool) {
+	endpoint := stripQuery(reqPath)
+	switch endpoint {
+	case PathChatCompletions, PathCompletions, PathResponses, PathMessages:
+	default:
+		return false, false
+	}
+
+	if len(chunk) == 0 {
+		if endOfStream {
+			hasGen, hasVis = flushCarriedSSELineOnEOF(perf, endpoint)
+		}
+		return hasGen, hasVis
+	}
+
+	// Fast path: 99.9% of SSE chunks arrive newline-terminated with no carryover.
+	if len(perf.sseLineBuf) == 0 && !perf.sseLineOverflow && (endOfStream || chunk[len(chunk)-1] == '\n') {
+		return scanSSEChunkOutput(endpoint, chunk)
+	}
+
+	rem, g, v, consumedAll := advanceCarriedSSELine(perf, endpoint, chunk, endOfStream)
+	hasGen, hasVis = g, v
+	if consumedAll || len(rem) == 0 {
+		return hasGen, hasVis
+	}
+
+	if endOfStream || rem[len(rem)-1] == '\n' {
+		g, v := scanSSEChunkOutput(endpoint, rem)
+		return hasGen || g, hasVis || v
+	}
+
+	if lastNL := bytes.LastIndexByte(rem, '\n'); lastNL >= 0 {
+		g, v := scanSSEChunkOutput(endpoint, rem[:lastNL+1])
+		hasGen = hasGen || g
+		hasVis = hasVis || v
+		rem = rem[lastNL+1:]
+	}
+
+	if len(rem) > maxStreamBufferSize {
+		perf.resetSSELineState()
+		perf.sseLineOverflow = true
+		return hasGen, hasVis
+	}
+
+	// Scan the carried partial line now so a split after output text already
+	// arrived is timestamped at this chunk's arrival.
+	g, v = scanSSELineForEndpoint(endpoint, rem)
+	perf.sseLineBuf = append(perf.sseLineBuf[:0], rem...)
+	perf.ssePartialHasGen = g
+	perf.ssePartialHasVis = v
+	return hasGen || g, hasVis || v
+}
+
+func flushCarriedSSELineOnEOF(perf *perfState, endpoint string) (hasGen, hasVis bool) {
+	if len(perf.sseLineBuf) > 0 && (!perf.ssePartialHasGen || !perf.ssePartialHasVis) {
+		g, v := scanSSELineForEndpoint(endpoint, perf.sseLineBuf)
+		hasVis = v && !perf.ssePartialHasVis
+		hasGen = (g && !perf.ssePartialHasGen) || hasVis
+	}
+	perf.resetSSELineState()
+	return hasGen, hasVis
+}
+
+func advanceCarriedSSELine(perf *perfState, endpoint string, chunk []byte, endOfStream bool) (rem []byte, hasGen, hasVis, consumedAll bool) {
+	if perf.sseLineOverflow {
+		nl := bytes.IndexByte(chunk, '\n')
+		if nl < 0 {
+			if endOfStream {
+				perf.resetSSELineState()
+			}
+			return nil, false, false, true
+		}
+		perf.resetSSELineState()
+		return chunk[nl+1:], false, false, false
+	}
+	if len(perf.sseLineBuf) == 0 {
+		return chunk, false, false, false
+	}
+
+	nl := bytes.IndexByte(chunk, '\n')
+	var piece []byte
+	lineComplete := endOfStream
+	if nl >= 0 {
+		piece = chunk[:nl]
+		rem = chunk[nl+1:]
+		lineComplete = true
+	} else {
+		piece = chunk
+	}
+
+	if len(perf.sseLineBuf)+len(piece) > maxStreamBufferSize {
+		perf.resetSSELineState()
+		if !lineComplete {
+			perf.sseLineOverflow = true
+			return nil, false, false, true
+		}
+		return rem, false, false, false
+	}
+
+	perf.sseLineBuf = append(perf.sseLineBuf, piece...)
+	if !perf.ssePartialHasGen || !perf.ssePartialHasVis {
+		g, v := scanSSELineForEndpoint(endpoint, perf.sseLineBuf)
+		if v && !perf.ssePartialHasVis {
+			hasVis = true
+			perf.ssePartialHasVis = true
+			// Preserve the visible => generated invariant so a split line that
+			// carried reasoning in an earlier chunk and visible content in this
+			// chunk also advances lastGeneratedOutputTime.
+			hasGen = true
+			perf.ssePartialHasGen = true
+		} else if g && !perf.ssePartialHasGen {
+			hasGen = true
+			perf.ssePartialHasGen = true
+		}
+	}
+	if lineComplete {
+		perf.sseLineBuf = perf.sseLineBuf[:0]
+		perf.ssePartialHasGen = false
+		perf.ssePartialHasVis = false
+		return rem, hasGen, hasVis, false
+	}
+	return nil, hasGen, hasVis, true
 }
 
 func stripQuery(path string) string {
@@ -464,7 +602,7 @@ func scanResponsesJSON(b []byte) (hasGenerated, hasVisible bool) {
 	if len(eventType) == 0 {
 		return false, false
 	}
-	if hasDeltaField && !deltaNonEmpty {
+	if !hasDeltaField || !deltaNonEmpty {
 		return false, false
 	}
 	switch {

@@ -18,6 +18,7 @@ package telemetry
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"io"
 	"os"
@@ -113,31 +114,69 @@ func (s *AsyncRecordSink) drop(reason string) {
 	}
 }
 
+func (s *AsyncRecordSink) dropN(reason string, n int) {
+	if s.onDrop == nil || n <= 0 {
+		return
+	}
+	for i := 0; i < n; i++ {
+		s.onDrop(reason)
+	}
+}
+
 func (s *AsyncRecordSink) drain(w io.Writer, closer io.Closer) {
 	defer close(s.done)
 	bw := bufio.NewWriterSize(w, sinkWriteBufferBytes)
-	enc := json.NewEncoder(bw)
+	var lineBuf bytes.Buffer
+	enc := json.NewEncoder(&lineBuf)
 	enc.SetEscapeHTML(false)
+	bufferedRecords := 0
 
 	for rec := range s.ch {
+		lineBuf.Reset()
 		if err := enc.Encode(&rec); err != nil {
+			// Encoding happens in memory before touching bw, so earlier buffered
+			// records stay intact and no Reset is needed.
 			s.drop(dropReasonWriteError)
-			s.logWriteErr(err, "failed to encode/write performance record")
-			bw.Reset(w)
+			s.logWriteErr(err, "failed to encode performance record")
 			continue
 		}
-		if len(s.ch) == 0 {
+		// Flush before crossing bufio.Writer's buffer capacity so bufferedRecords
+		// only tracks records still uncommitted in bw, and JSONL lines are not
+		// split across underlying writes at flush boundaries.
+		if bufferedRecords > 0 && lineBuf.Len() > bw.Available() {
 			if err := bw.Flush(); err != nil {
-				s.drop(dropReasonWriteError)
+				s.dropN(dropReasonWriteError, bufferedRecords)
 				s.logWriteErr(err, "failed to flush performance record sink")
 				bw.Reset(w)
 			}
+			bufferedRecords = 0
+		}
+		if _, err := bw.Write(lineBuf.Bytes()); err != nil {
+			// Count the failed record plus any earlier unflushed records discarded by Reset.
+			s.dropN(dropReasonWriteError, bufferedRecords+1)
+			s.logWriteErr(err, "failed to write performance record")
+			bw.Reset(w)
+			bufferedRecords = 0
+			continue
+		}
+		if bw.Buffered() > 0 {
+			bufferedRecords++
+		}
+		if len(s.ch) == 0 && bufferedRecords > 0 {
+			if err := bw.Flush(); err != nil {
+				s.dropN(dropReasonWriteError, bufferedRecords)
+				s.logWriteErr(err, "failed to flush performance record sink")
+				bw.Reset(w)
+			}
+			bufferedRecords = 0
 		}
 	}
-	if err := bw.Flush(); err != nil {
-		s.drop(dropReasonWriteError)
-		s.logWriteErr(err, "failed to flush performance record sink on close")
-		bw.Reset(w)
+	if bufferedRecords > 0 {
+		if err := bw.Flush(); err != nil {
+			s.dropN(dropReasonWriteError, bufferedRecords)
+			s.logWriteErr(err, "failed to flush performance record sink on close")
+			bw.Reset(w)
+		}
 	}
 	if closer != nil {
 		if err := closer.Close(); err != nil {
@@ -169,7 +208,7 @@ func openJSONLSink(path string, bufferSize int, onDrop func(reason string)) (*As
 				return nil, err
 			}
 		}
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 		if err != nil {
 			return nil, err
 		}

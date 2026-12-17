@@ -379,9 +379,7 @@ func (c *PerformanceCollector) buildObservation(in CompletionInput, completionTi
 		if metricModel == "" {
 			metricModel = in.Model
 		}
-		// Subtract self only when this request was actually dispatched (AddRequestCount ran).
-		subtractSelf := !in.DispatchTime.IsZero() || !ctx.PrefillStartTime.IsZero() || status == CompletionSuccess
-		obs.EndSnapshot = c.SnapshotReplica(targetPod, metricModel, emitToSink, emitToSink, subtractSelf)
+		obs.EndSnapshot = c.SnapshotReplica(targetPod, metricModel, emitToSink, emitToSink, in.RequestCountAdded)
 	}
 
 	// Record token counts, engine-native metrics, and gateway-observed timing

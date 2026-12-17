@@ -56,6 +56,7 @@ type perfState struct {
 	status                   telemetry.CompletionStatus
 	dispatchTime             time.Time
 	dispatchSnap             telemetry.ReplicaSnapshot
+	requestCountAdded        bool
 	sampled                  bool
 	sampledSet               bool
 	trackLastOutput          bool
@@ -64,8 +65,19 @@ type perfState struct {
 	firstVisibleContentTime  time.Time
 	lastGeneratedOutputTime  time.Time
 	firstTokenSnap           telemetry.ReplicaSnapshot
+	sseLineBuf               []byte
+	sseLineOverflow          bool
+	ssePartialHasGen         bool
+	ssePartialHasVis         bool
 	capture                  perfResponseCapture
 	recorded                 bool
+}
+
+func (p *perfState) resetSSELineState() {
+	p.sseLineBuf = nil
+	p.sseLineOverflow = false
+	p.ssePartialHasGen = false
+	p.ssePartialHasVis = false
 }
 
 // latch records status if no completion status has been latched yet. Nil-safe.
@@ -174,15 +186,38 @@ func (p *perfState) responseCapture() *perfResponseCapture {
 	return &p.capture
 }
 
+// perfRequestCountActive reports whether this request currently holds an active
+// increment in the target pod's running-request count. It combines the
+// authoritative RoutingContext stats lifecycle (covering paths like queueRouter
+// where AddRequestCount ran before a later rejection skipped recordPerfDispatch)
+// with perf.requestCountAdded (covering MockCache tests whose AddRequestCount
+// stub does not advance RoutingContext.lifecycle).
+func perfRequestCountActive(perf *perfState, routerCtx *types.RoutingContext) bool {
+	if routerCtx.HasDonePodStats() {
+		return false
+	}
+	return routerCtx.HasActivePodStats() || (perf != nil && perf.requestCountAdded)
+}
+
+// recordPerfHeaderDispatchIfRouted records dispatch telemetry for bodyless
+// requests routed directly in HandleRequestHeaders (for example, GET/DELETE
+// video sub-resources or /v1/audio/voices where Envoy never sends RequestBody).
+func (s *Server) recordPerfHeaderDispatchIfRouted(st *processState, endOfStream bool, resp *extProcPb.ProcessingResponse) {
+	if endOfStream && resp != nil && resp.GetImmediateResponse() == nil && st.routerCtx != nil && st.routerCtx.HasRouted() {
+		s.recordPerfDispatch(st)
+	}
+}
+
 // recordPerfDispatch captures dispatch timing, a zero-RTT target-replica load
-// snapshot (right after HandleRequestBody has routed and incremented the local
-// running count), and the correlated per-stream sampling decision for
-// LastGeneratedOutputTime scanning and async sink export.
+// snapshot (right after routing has incremented the local running count), and
+// the correlated per-stream sampling decision for LastGeneratedOutputTime
+// scanning and async sink export.
 func (s *Server) recordPerfDispatch(st *processState) {
 	if s.perfCollector == nil || st.perf == nil || st.routerCtx == nil {
 		return
 	}
 	st.perf.dispatchTime = time.Now()
+	st.perf.requestCountAdded = true
 	metricModel := st.routerCtx.MetricModel()
 	if metricModel == "" {
 		metricModel = st.model
@@ -198,7 +233,7 @@ func (s *Server) recordPerfDispatch(st *processState) {
 	if st.routerCtx.HasRouted() {
 		if targetPod := st.routerCtx.TargetPod(); targetPod != nil {
 			podKey = utils.GeneratePodKey(targetPod.Namespace, targetPod.Name)
-			st.perf.dispatchSnap = s.perfCollector.SnapshotReplica(targetPod, metricModel, sinkSampled, sinkSampled, true)
+			st.perf.dispatchSnap = s.perfCollector.SnapshotReplica(targetPod, metricModel, sinkSampled, sinkSampled, perfRequestCountActive(st.perf, st.routerCtx))
 		}
 	}
 	if st.stream {
@@ -217,8 +252,8 @@ func (s *Server) recordPerfDispatch(st *processState) {
 //
 // Once Tier 1 completes on unsampled / engine_native-active streams, subsequent
 // chunks short-circuit in two boolean checks with zero byte inspection.
-func (s *Server) observePerfStreamingChunk(perf *perfState, routerCtx *types.RoutingContext, bodyBytes []byte, arrival time.Time) {
-	if perf == nil || routerCtx == nil || len(bodyBytes) == 0 {
+func (s *Server) observePerfStreamingChunk(perf *perfState, routerCtx *types.RoutingContext, bodyBytes []byte, endOfStream bool, arrival time.Time) {
+	if perf == nil || routerCtx == nil || (len(bodyBytes) == 0 && !endOfStream) {
 		return
 	}
 	needFirstGen := perf.firstGeneratedOutputTime.IsZero()
@@ -226,27 +261,32 @@ func (s *Server) observePerfStreamingChunk(perf *perfState, routerCtx *types.Rou
 	if !needFirstGen && !needFirstVis && !perf.trackLastOutput {
 		return
 	}
-	hasGen, hasVis := scanSSEChunkOutput(routerCtx.ReqPath, bodyBytes)
-	if !hasGen && !hasVis {
-		return
-	}
-	if needFirstGen && hasGen {
-		perf.firstGeneratedOutputTime = arrival
-		if s.perfCollector != nil && routerCtx.HasRouted() {
-			if targetPod := routerCtx.TargetPod(); targetPod != nil {
-				metricModel := routerCtx.MetricModel()
-				if metricModel == "" {
-					metricModel = perf.model
+	hasGen, hasVis := scanPerfStreamingChunk(perf, routerCtx.ReqPath, bodyBytes, endOfStream)
+	if hasGen || hasVis {
+		if needFirstGen && hasGen {
+			perf.firstGeneratedOutputTime = arrival
+			if s.perfCollector != nil && routerCtx.HasRouted() {
+				if targetPod := routerCtx.TargetPod(); targetPod != nil {
+					metricModel := routerCtx.MetricModel()
+					if metricModel == "" {
+						metricModel = perf.model
+					}
+					perf.firstTokenSnap = s.perfCollector.SnapshotReplica(targetPod, metricModel, perf.sinkSampled, false, perfRequestCountActive(perf, routerCtx))
 				}
-				perf.firstTokenSnap = s.perfCollector.SnapshotReplica(targetPod, metricModel, perf.sinkSampled, false, true)
 			}
 		}
+		if needFirstVis && hasVis {
+			perf.firstVisibleContentTime = arrival
+		}
+		if perf.trackLastOutput && hasGen {
+			perf.lastGeneratedOutputTime = arrival
+		}
 	}
-	if needFirstVis && hasVis {
-		perf.firstVisibleContentTime = arrival
-	}
-	if perf.trackLastOutput && hasGen {
-		perf.lastGeneratedOutputTime = arrival
+	// Release any carried SSE line buffer once this stream no longer needs scanning.
+	stillNeedFirstGen := perf.firstGeneratedOutputTime.IsZero()
+	stillNeedFirstVis := perf.firstVisibleContentTime.IsZero() && (stillNeedFirstGen || perf.trackLastOutput || perf.sinkSampled)
+	if !stillNeedFirstGen && !stillNeedFirstVis && !perf.trackLastOutput {
+		perf.resetSSELineState()
 	}
 }
 
@@ -426,15 +466,16 @@ func (s *Server) recordPerfCompletionOnce(st *processState, usage TokenUsage, in
 	}
 
 	in := telemetry.CompletionInput{
-		RouterCtx:        st.routerCtx,
-		Model:            st.perf.model,
-		LoraAdapter:      st.perf.lora,
-		Status:           status,
-		Stream:           st.stream,
-		DispatchTime:     st.perf.dispatchTime,
-		Sampled:          st.perf.sampled,
-		SampledSet:       st.perf.sampledSet,
-		DispatchSnapshot: st.perf.dispatchSnap,
+		RouterCtx:         st.routerCtx,
+		Model:             st.perf.model,
+		LoraAdapter:       st.perf.lora,
+		Status:            status,
+		Stream:            st.stream,
+		DispatchTime:      st.perf.dispatchTime,
+		RequestCountAdded: perfRequestCountActive(st.perf, st.routerCtx),
+		Sampled:           st.perf.sampled,
+		SampledSet:        st.perf.sampledSet,
+		DispatchSnapshot:  st.perf.dispatchSnap,
 	}
 	if includeResponseCapture {
 		p := st.perf

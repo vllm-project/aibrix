@@ -77,6 +77,23 @@ func (w *blockingWriter) Write(p []byte) (int, error) {
 	return w.buf.Write(p)
 }
 
+type nthFailWriter struct {
+	failOnWrite int // 1-indexed write call that fails (<=0 never fails)
+	writes      int
+	mu          sync.Mutex
+	buf         bytes.Buffer
+}
+
+func (w *nthFailWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.writes++
+	if w.failOnWrite > 0 && w.writes == w.failOnWrite {
+		return 0, errors.New("write error on nth flush")
+	}
+	return w.buf.Write(p)
+}
+
 type transientFailWriter struct {
 	failRemaining int
 	mu            sync.Mutex
@@ -276,6 +293,7 @@ func TestPerformanceCollector_GatewayObservedAndConcurrencyAndPaired(t *testing.
 		Status:                   CompletionSuccess,
 		Stream:                   true,
 		DispatchTime:             t0,
+		RequestCountAdded:        true,
 		FirstGeneratedOutputTime: t0.Add(80 * time.Millisecond),
 		FirstVisibleContentTime:  t0.Add(110 * time.Millisecond),
 		LastGeneratedOutputTime:  t0.Add(280 * time.Millisecond),
@@ -428,17 +446,19 @@ func TestPerformanceCollector_GatewayObservedAndConcurrencyAndPaired(t *testing.
 		"model": "m-ns-unsampled", "field": "tpot", "source": sourceGatewayObserved, "status": "ineligible",
 	}), 1e-6)
 
-	// 2d. Pre-dispatch rejected request (DispatchTime zero) does NOT subtract self from RunningAtEnd.
+	// 2d. Pre-dispatch rejected / already-decremented cancelled request (RequestCountAdded=false)
+	//     does NOT subtract self from RunningAtEnd.
 	rctxRej := types.NewRoutingContext(context.Background(), "random", "m-rej", "hi", "req-rej", "")
 	defer rctxRej.Delete()
 	rctxRej.ReqPath = "/v1/chat/completions"
 	rctxRej.SetTargetPod(aggPod)
 	pc.RecordCompletion(CompletionInput{
-		RouterCtx:  rctxRej,
-		Model:      "m-rej",
-		Status:     CompletionRejected,
-		Sampled:    true,
-		SampledSet: true,
+		RouterCtx:         rctxRej,
+		Model:             "m-rej",
+		Status:            CompletionRejected,
+		RequestCountAdded: false,
+		Sampled:           true,
+		SampledSet:        true,
 	})
 	recsAfterRej := sink.snapshot()
 	require.Equal(t, int64(8), recsAfterRej[len(recsAfterRej)-1].RunningAtEnd.Value)
@@ -708,6 +728,10 @@ func TestAsyncRecordSink_JSONLAndNonBlockingDropAndClose(t *testing.T) {
 	// Idempotent second Close.
 	pc.Close()
 
+	info, err := os.Stat(sinkPath)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "JSONL sink file must be created with 0600 permissions")
+
 	raw, err := os.ReadFile(sinkPath)
 	require.NoError(t, err)
 	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
@@ -748,10 +772,11 @@ func TestAsyncRecordSink_JSONLAndNonBlockingDropAndClose(t *testing.T) {
 	close(bw.release)
 	sink.Close()
 
-	// 3. Transient write error counts dropReasonWriteError exactly once and recovers via bw.Reset(w).
+	// 3. Transient write/flush error counts ALL lost buffered records under dropReasonWriteError
+	//    (not just 1) and recovers cleanly via bw.Reset(w).
 	var writeErrDrops atomic.Int64
 	tw := &transientFailWriter{failRemaining: 1}
-	errSink := NewAsyncRecordSink(tw, nil, 4, func(reason string) {
+	errSink := NewAsyncRecordSink(tw, nil, 16, func(reason string) {
 		if reason == dropReasonWriteError {
 			writeErrDrops.Add(1)
 		}
@@ -767,6 +792,52 @@ func TestAsyncRecordSink_JSONLAndNonBlockingDropAndClose(t *testing.T) {
 	var recovered map[string]any
 	require.NoError(t, json.Unmarshal([]byte(recoveredLines[0]), &recovered))
 	require.Equal(t, "m-recover-2", recovered["model"])
+
+	// 3b. Multi-record batch flush failure accounts for every buffered record discarded by Reset.
+	var batchErrDrops atomic.Int64
+	batchFail := &transientFailWriter{failRemaining: 10}
+	batchSink := NewAsyncRecordSink(batchFail, nil, 16, func(reason string) {
+		if reason == dropReasonWriteError {
+			batchErrDrops.Add(1)
+		}
+	})
+	for i := 0; i < 3; i++ {
+		batchSink.Record(RequestPerformanceRecord{Model: fmt.Sprintf("m-batch-%d", i)})
+	}
+	batchSink.Close()
+	require.Equal(t, int64(3), batchErrDrops.Load(), "every lost buffered record must be counted on flush failure")
+
+	// 3c. Batch exceeding the 64 KiB bufio buffer flushes cleanly at the boundary
+	//     so a failure on the second flush only counts uncommitted records, not
+	//     records already written in the first flush.
+	var boundaryErrDrops atomic.Int64
+	boundaryWriter := &nthFailWriter{failOnWrite: 2}
+	boundarySink := NewAsyncRecordSink(boundaryWriter, nil, 512, func(reason string) {
+		if reason == dropReasonWriteError {
+			boundaryErrDrops.Add(1)
+		}
+	})
+	pad := strings.Repeat("x", 1024)
+	const totalRecords = 70 // ~85 KiB > 64 KiB sinkWriteBufferBytes
+	for i := 0; i < totalRecords; i++ {
+		boundarySink.Record(RequestPerformanceRecord{
+			Model:       fmt.Sprintf("m-bound-%02d", i),
+			LoraAdapter: pad,
+		})
+	}
+	boundarySink.Close()
+	committedLines := 0
+	if trimmed := strings.TrimSpace(boundaryWriter.buf.String()); trimmed != "" {
+		committedLines = len(strings.Split(trimmed, "\n"))
+	}
+	require.Greater(t, committedLines, 0, "first 64 KiB batch must commit before second flush fails")
+	require.Equal(t, int64(totalRecords), int64(committedLines)+boundaryErrDrops.Load(),
+		"committed lines + write_error drops must conserve total records across 64 KiB boundary")
+	// Every committed line must be complete valid JSON (no split JSONL lines).
+	for _, line := range strings.Split(strings.TrimSpace(boundaryWriter.buf.String()), "\n") {
+		var obj map[string]any
+		require.NoError(t, json.Unmarshal([]byte(line), &obj))
+	}
 
 	// 4. Concurrent Record + Close race test.
 	var raceBuf bytes.Buffer

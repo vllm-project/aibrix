@@ -17,6 +17,7 @@ limitations under the License.
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -165,6 +166,20 @@ func TestScanSSEChunkOutput_AllEndpointsAndEdgeCases(t *testing.T) {
 			wantVis: false,
 		},
 		{
+			name:    "responses output_text.delta missing delta field ignored (partial line before delta)",
+			path:    PathResponses,
+			chunk:   "data: {\"type\":\"response.output_text.delta\",\"sequence_number\":1",
+			wantGen: false,
+			wantVis: false,
+		},
+		{
+			name:    "responses output_text.delta truncated mid non-empty delta detected",
+			path:    PathResponses,
+			chunk:   "data: {\"type\":\"response.output_text.delta\",\"delta\":\"H",
+			wantGen: true,
+			wantVis: true,
+		},
+		{
 			name:    "responses output_text.delta empty delta ignored",
 			path:    PathResponses,
 			chunk:   "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"\"}\n\n",
@@ -299,8 +314,213 @@ func TestScanSSEChunkOutput_ZeroAllocs(t *testing.T) {
 	}
 	now := time.Now()
 	require.Equal(t, 0.0, testing.AllocsPerRun(1000, func() {
-		s.observePerfStreamingChunk(perf, rctx, chatChunk, now)
+		s.observePerfStreamingChunk(perf, rctx, chatChunk, false, now)
 	}), "steady-state unsampled hook must allocate 0 bytes")
+	// Active TrackLastOutput on newline-terminated chunks must also allocate 0 bytes (fast path).
+	perfTracked := &perfState{
+		firstGeneratedOutputTime: now,
+		firstVisibleContentTime:  now,
+		trackLastOutput:          true,
+	}
+	require.Equal(t, 0.0, testing.AllocsPerRun(1000, func() {
+		s.observePerfStreamingChunk(perfTracked, rctx, chatChunk, false, now)
+	}), "newline-terminated tracked SSE scan must allocate 0 bytes")
+}
+
+func TestObservePerfStreamingChunk_SplitLinesAcrossCallbacks(t *testing.T) {
+	s := &Server{}
+	t0 := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	t1 := t0.Add(10 * time.Millisecond)
+	t2 := t0.Add(30 * time.Millisecond)
+	t3 := t0.Add(50 * time.Millisecond)
+
+	t.Run("split before content field counts at second chunk arrival", func(t *testing.T) {
+		rctx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "split-1", "")
+		defer rctx.Delete()
+		rctx.ReqPath = PathChatCompletions
+		perf := &perfState{trackLastOutput: true}
+
+		s.observePerfStreamingChunk(perf, rctx, []byte(`data: {"choices":[{"delta":{"role":"assistant"`), false, t1)
+		require.True(t, perf.firstGeneratedOutputTime.IsZero())
+		require.True(t, perf.lastGeneratedOutputTime.IsZero())
+
+		s.observePerfStreamingChunk(perf, rctx, []byte(",\"content\":\"Hello\"}}]}\n\n"), false, t2)
+		require.Equal(t, t2, perf.firstGeneratedOutputTime)
+		require.Equal(t, t2, perf.firstVisibleContentTime)
+		require.Equal(t, t2, perf.lastGeneratedOutputTime)
+		require.Empty(t, perf.sseLineBuf)
+	})
+
+	t.Run("split inside data prefix counts at reassembled chunk arrival", func(t *testing.T) {
+		rctx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "split-2", "")
+		defer rctx.Delete()
+		rctx.ReqPath = PathChatCompletions
+		perf := &perfState{trackLastOutput: true}
+
+		s.observePerfStreamingChunk(perf, rctx, []byte("da"), false, t1)
+		require.True(t, perf.firstGeneratedOutputTime.IsZero())
+
+		s.observePerfStreamingChunk(perf, rctx, []byte("ta: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n"), false, t2)
+		require.Equal(t, t2, perf.firstGeneratedOutputTime)
+		require.Equal(t, t2, perf.lastGeneratedOutputTime)
+	})
+
+	t.Run("carried partial line already containing output counts at first chunk arrival and does not shift on completion", func(t *testing.T) {
+		rctx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "split-3", "")
+		defer rctx.Delete()
+		rctx.ReqPath = PathChatCompletions
+		perf := &perfState{trackLastOutput: true}
+
+		s.observePerfStreamingChunk(perf, rctx, []byte(`data: {"choices":[{"delta":{"content":"hel`), false, t1)
+		require.Equal(t, t1, perf.firstGeneratedOutputTime)
+		require.Equal(t, t1, perf.firstVisibleContentTime)
+		require.Equal(t, t1, perf.lastGeneratedOutputTime)
+
+		s.observePerfStreamingChunk(perf, rctx, []byte("lo\"}}]}\n"), false, t2)
+		require.Equal(t, t1, perf.firstGeneratedOutputTime)
+		require.Equal(t, t1, perf.lastGeneratedOutputTime, "completing already-detected partial line must not shift lastGeneratedOutputTime")
+	})
+
+	t.Run("three-chunk split counts on middle chunk where output arrives", func(t *testing.T) {
+		rctx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "split-4", "")
+		defer rctx.Delete()
+		rctx.ReqPath = PathChatCompletions
+		perf := &perfState{trackLastOutput: true}
+
+		s.observePerfStreamingChunk(perf, rctx, []byte(`data: {"choices":[{"delta":{`), false, t1)
+		require.True(t, perf.firstGeneratedOutputTime.IsZero())
+		s.observePerfStreamingChunk(perf, rctx, []byte(`"content":"hi`), false, t2)
+		require.Equal(t, t2, perf.firstGeneratedOutputTime)
+		require.Equal(t, t2, perf.lastGeneratedOutputTime)
+		s.observePerfStreamingChunk(perf, rctx, []byte("\"}}]}\n"), false, t3)
+		require.Equal(t, t2, perf.lastGeneratedOutputTime)
+	})
+
+	t.Run("responses event split before delta waits for non-empty delta and ignores empty delta", func(t *testing.T) {
+		rctx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "split-5", "")
+		defer rctx.Delete()
+		rctx.ReqPath = PathResponses
+		perf := &perfState{trackLastOutput: true}
+
+		// Split where second half has empty delta -> ignored.
+		s.observePerfStreamingChunk(perf, rctx, []byte(`data: {"type":"response.output_text.delta"`), false, t1)
+		require.True(t, perf.firstGeneratedOutputTime.IsZero())
+		s.observePerfStreamingChunk(perf, rctx, []byte(",\"delta\":\"\"}\n"), false, t2)
+		require.True(t, perf.firstGeneratedOutputTime.IsZero())
+
+		// Split where second half has non-empty delta -> detected at t3.
+		s.observePerfStreamingChunk(perf, rctx, []byte(`data: {"type":"response.output_text.delta"`), false, t2)
+		require.True(t, perf.firstGeneratedOutputTime.IsZero())
+		s.observePerfStreamingChunk(perf, rctx, []byte(",\"delta\":\"ok\"}\n"), false, t3)
+		require.Equal(t, t3, perf.firstGeneratedOutputTime)
+		require.Equal(t, t3, perf.firstVisibleContentTime)
+		require.Equal(t, t3, perf.lastGeneratedOutputTime)
+	})
+
+	t.Run("oversized partial line drops cleanly and recovers on next line", func(t *testing.T) {
+		rctx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "split-6", "")
+		defer rctx.Delete()
+		rctx.ReqPath = PathChatCompletions
+		perf := &perfState{trackLastOutput: true}
+
+		oversized := append([]byte("data: {\"pad\":\""), bytes.Repeat([]byte("a"), maxStreamBufferSize+64)...)
+		s.observePerfStreamingChunk(perf, rctx, oversized, false, t1)
+		require.True(t, perf.sseLineOverflow)
+		require.True(t, perf.firstGeneratedOutputTime.IsZero())
+
+		s.observePerfStreamingChunk(perf, rctx, []byte("\"}\ndata: {\"choices\":[{\"delta\":{\"content\":\"after\"}}]}\n"), false, t2)
+		require.False(t, perf.sseLineOverflow)
+		require.Equal(t, t2, perf.firstGeneratedOutputTime)
+		require.Equal(t, t2, perf.lastGeneratedOutputTime)
+	})
+
+	t.Run("unsampled stream releases sseLineBuf once first token is observed", func(t *testing.T) {
+		rctx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "split-7", "")
+		defer rctx.Delete()
+		rctx.ReqPath = PathChatCompletions
+		perf := &perfState{trackLastOutput: false}
+
+		s.observePerfStreamingChunk(perf, rctx, []byte(`data: {"choices":[{"delta":{"content":"first`), false, t1)
+		require.Equal(t, t1, perf.firstGeneratedOutputTime)
+		require.Equal(t, t1, perf.firstVisibleContentTime)
+		require.Nil(t, perf.sseLineBuf, "unsampled stream must release carryover buffer once scanning stops")
+	})
+
+	t.Run("split line with reasoning in chunk 1 and visible content in chunk 2 keeps vis<=lastGen invariant", func(t *testing.T) {
+		rctx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "split-8", "")
+		defer rctx.Delete()
+		rctx.ReqPath = PathChatCompletions
+		perf := &perfState{trackLastOutput: true}
+
+		s.observePerfStreamingChunk(perf, rctx, []byte(`data: {"choices":[{"delta":{"reasoning":"a","conten`), false, t1)
+		require.Equal(t, t1, perf.firstGeneratedOutputTime)
+		require.True(t, perf.firstVisibleContentTime.IsZero())
+		require.Equal(t, t1, perf.lastGeneratedOutputTime)
+
+		s.observePerfStreamingChunk(perf, rctx, []byte("t\":\"bbb\"}}]}\n"), false, t2)
+		require.Equal(t, t1, perf.firstGeneratedOutputTime)
+		require.Equal(t, t2, perf.firstVisibleContentTime)
+		require.Equal(t, t2, perf.lastGeneratedOutputTime, "new visible content on carried line must also advance lastGeneratedOutputTime")
+	})
+}
+
+func TestPerfRequestCountActive(t *testing.T) {
+	require.False(t, perfRequestCountActive(nil, nil))
+
+	rctx := types.NewRoutingContext(context.Background(), "queue", "m1", "hi", "req-stats", "")
+	defer rctx.Delete()
+	perf := &perfState{}
+
+	// Initial state: neither routerCtx nor perf flag is active.
+	require.False(t, perfRequestCountActive(perf, rctx))
+
+	// MockCache path: recordPerfDispatch set perf.requestCountAdded without flipping routerCtx stats.
+	perf.requestCountAdded = true
+	require.True(t, perfRequestCountActive(perf, rctx))
+
+	// queueRouter + 429 rejection path: AddRequestCount flipped routerCtx stats even though recordPerfDispatch was skipped.
+	perf.requestCountAdded = false
+	require.True(t, rctx.CanAddStats())
+	require.True(t, perfRequestCountActive(perf, rctx))
+
+	// After DoneRequestCount/DoneRequestTrace transitions stats to done, never double-subtract even if flag stayed true.
+	perf.requestCountAdded = true
+	require.True(t, rctx.CanDoneStats())
+	require.False(t, perfRequestCountActive(perf, rctx))
+}
+
+func FuzzScanSSEChunkOutput(f *testing.F) {
+	f.Add(uint8(0), uint16(32), []byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"))
+	f.Add(uint8(0), uint16(20), []byte("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n"))
+	f.Add(uint8(0), uint16(50), []byte("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\",\"tool_calls\":[{\"id\":\"1\"}]}}]}\n"))
+	f.Add(uint8(0), uint16(51), []byte("data: {\"choices\":[{\"delta\":{\"reasoning\":\"a\",\"content\":\"bbb\"}}]}\n"))
+	f.Add(uint8(1), uint16(24), []byte("data: {\"choices\":[{\"text\":\"hello\"}]}\n"))
+	f.Add(uint8(2), uint16(42), []byte("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n"))
+	f.Add(uint8(3), uint16(36), []byte("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"y\"}}\n"))
+	f.Add(uint8(0), uint16(10), []byte("data: {\"choices\":[}]}\n"))
+	f.Add(uint8(2), uint16(18), []byte("data: {\"type\":\"response.output_text.delta\""))
+
+	paths := []string{PathChatCompletions, PathCompletions, PathResponses, PathMessages}
+	f.Fuzz(func(t *testing.T, ep uint8, splitIdx uint16, data []byte) {
+		path := paths[int(ep)%len(paths)]
+		gen, vis := scanSSEChunkOutput(path, data)
+		if vis && !gen {
+			t.Fatalf("invariant violated: visible=true with generated=false for path=%s data=%q", path, data)
+		}
+		// Also fuzz split-chunk reassembly at an arbitrary fuzz-controlled boundary.
+		if len(data) > 1 {
+			cut := int(splitIdx)%(len(data)-1) + 1
+			perf := &perfState{trackLastOutput: true}
+			g1, v1 := scanPerfStreamingChunk(perf, path, data[:cut], false)
+			if v1 && !g1 {
+				t.Fatalf("split chunk 1 invariant violated for path=%s cut=%d data=%q", path, cut, data)
+			}
+			g2, v2 := scanPerfStreamingChunk(perf, path, data[cut:], true)
+			if v2 && !g2 {
+				t.Fatalf("split chunk 2 invariant violated for path=%s cut=%d data=%q", path, cut, data)
+			}
+		}
+	})
 }
 
 func BenchmarkScanSSEChunkOutput_ChatCompletions(b *testing.B) {
@@ -326,7 +546,7 @@ func BenchmarkObservePerfStreamingChunk_SteadyStateShortCircuit(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		s.observePerfStreamingChunk(perf, rctx, chunk, now)
+		s.observePerfStreamingChunk(perf, rctx, chunk, false, now)
 	}
 }
 

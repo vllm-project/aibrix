@@ -247,6 +247,10 @@ type CompletionInput struct {
 	// request upstream (RequestBody pass-through). Disaggregated PD uses
 	// RouterCtx.PrefillStartTime when set.
 	DispatchTime time.Time
+	// RequestCountAdded reports explicitly that cache.AddRequestCount ran for
+	// this request and its completion decrement has not yet run, so
+	// EndSnapshot.Running safely excludes self via max(0, running - 1).
+	RequestCountAdded bool
 	// Streaming output timestamps observed by the gateway SSE scanner.
 	FirstGeneratedOutputTime time.Time
 	FirstVisibleContentTime  time.Time
