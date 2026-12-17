@@ -17,9 +17,11 @@ limitations under the License.
 package util
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNormalizeMediaURL(t *testing.T) {
@@ -131,4 +133,30 @@ func TestMediaURLOptionsFromEnv(t *testing.T) {
 	t.Setenv(envMediaURLSortQuery, "false")
 	t.Setenv(envMediaURLDropQuery, "true")
 	assert.Equal(t, MediaURLOptions{DropQuery: true}, mediaURLOptionsFromEnv())
+}
+
+func TestNormalizeMediaURL_AzureLookalikes(t *testing.T) {
+	sorted := MediaURLOptions{SortQuery: true}
+	// A CDN with its own "sig", "sv" and "st": st is a start time and must keep the URLs apart.
+	a := NormalizeMediaURL("https://cdn.example.com/video.mp4?sig=abc&sv=1&st=10", sorted)
+	b := NormalizeMediaURL("https://cdn.example.com/video.mp4?sig=xyz&sv=1&st=60", sorted)
+	assert.Equal(t, "https://cdn.example.com/video.mp4?sig=abc&st=10&sv=1", a)
+	assert.NotEqual(t, a, b)
+	// Azure's markers without an expiry, or with a service version that is not a date, are kept.
+	assert.Equal(t, "https://x.com/a.jpg?sig=abc&sv=2022-11-02",
+		NormalizeMediaURL("https://x.com/a.jpg?sv=2022-11-02&sig=abc", sorted))
+	assert.Equal(t, "https://x.com/a.jpg?se=2026&sig=abc&sv=v2",
+		NormalizeMediaURL("https://x.com/a.jpg?sv=v2&se=2026&sig=abc", sorted))
+}
+
+func TestNormalizeMediaURL_Bounded(t *testing.T) {
+	sorted := MediaURLOptions{SortQuery: true}
+	huge := "https://x.com/a.jpg?" + strings.Repeat("a=b&", 1<<18) // 1 MiB of parameters
+	assert.Equal(t, huge, NormalizeMediaURL(huge, sorted), "a URL past the cap is matched as sent")
+	assert.Zero(t, testing.AllocsPerRun(10, func() { _ = NormalizeMediaURL(huge, sorted) }))
+
+	// Just under the cap, empty parameters cost nothing.
+	amps := "https://x.com/a.jpg?" + strings.Repeat("&", maxNormalizedURLBytes-len("https://x.com/a.jpg?"))
+	require.Len(t, amps, maxNormalizedURLBytes)
+	assert.LessOrEqual(t, testing.AllocsPerRun(10, func() { _ = NormalizeMediaURL(amps, sorted) }), float64(8))
 }
