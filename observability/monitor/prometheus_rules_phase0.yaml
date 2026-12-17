@@ -1,0 +1,295 @@
+# Multi-resolution Prometheus recording rules for the AIBrix Phase 0 performance
+# telemetry collector (RFC #3751).
+#
+# Prerequisites:
+#   - Enable the opt-in gateway collector: AIBRIX_PERF_COLLECTOR_ENABLED=true
+#   - Scrape gateway-plugins /metrics via observability/monitor/service_monitor_gateway_plugin.yaml
+#
+# Notes:
+#   - All latency quantiles compute histogram_quantile over summed histogram buckets
+#     across 5m, 1h, and 1d windows (never averaging lower-resolution quantiles).
+#   - Division expressions guard denominators with `> 0` to preserve missing != 0
+#     semantics during idle intervals.
+#   - aibrix_gateway_ready_replicas is aggregated with `max by (...)` across gateway
+#     replicas (never `sum`) because every gateway exports the full pool view.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: aibrix-phase0-performance-rules
+  namespace: aibrix-system
+  labels:
+    release: prometheus
+    app.kubernetes.io/part-of: aibrix
+spec:
+  groups:
+  - name: aibrix.phase0.traffic_and_capacity
+    interval: 30s
+    rules:
+    # Request arrival rates (offered load per base model / LoRA adapter)
+    - record: aibrix:perf_requests_arrived:rate1m
+      expr: sum by (model, lora_adapter) (rate(aibrix_perf_requests_arrived_total[1m]))
+    - record: aibrix:perf_requests_arrived:rate5m
+      expr: sum by (model, lora_adapter) (rate(aibrix_perf_requests_arrived_total[5m]))
+
+    # Request completion rates by status (success, rejected, cancelled, error)
+    - record: aibrix:perf_requests_completed:rate1m
+      expr: sum by (model, lora_adapter, serving_config, gpu_type, engine, deployment_mode, status) (rate(aibrix_perf_requests_completed_total[1m]))
+    - record: aibrix:perf_requests_completed:rate5m
+      expr: sum by (model, lora_adapter, serving_config, gpu_type, engine, deployment_mode, status) (rate(aibrix_perf_requests_completed_total[5m]))
+
+    # Token throughput rates by token_type (input, output, cached_input, computed_input, input_with_cache_metrics)
+    - record: aibrix:perf_tokens:rate1m
+      expr: sum by (model, lora_adapter, serving_config, gpu_type, engine, deployment_mode, token_type) (rate(aibrix_perf_tokens_total[1m]))
+    - record: aibrix:perf_tokens:rate5m
+      expr: sum by (model, lora_adapter, serving_config, gpu_type, engine, deployment_mode, token_type) (rate(aibrix_perf_tokens_total[5m]))
+
+    # Unbiased prefix cache hit ratio: only divides by requests that reported cache metrics
+    - record: aibrix:perf_prefix_cache_hit_ratio:5m
+      expr: |
+        sum by (model, serving_config, gpu_type, engine, deployment_mode) (increase(aibrix_perf_tokens_total{token_type="cached_input"}[5m]))
+        /
+        (sum by (model, serving_config, gpu_type, engine, deployment_mode) (increase(aibrix_perf_tokens_total{token_type="input_with_cache_metrics"}[5m])) > 0)
+
+    # Mean input/output tokens per successful request
+    - record: aibrix:perf_mean_input_tokens:5m
+      expr: |
+        sum by (model, serving_config, gpu_type, engine, deployment_mode) (increase(aibrix_perf_tokens_total{token_type="input"}[5m]))
+        /
+        (sum by (model, serving_config, gpu_type, engine, deployment_mode) (increase(aibrix_perf_requests_completed_total{status="success"}[5m])) > 0)
+    - record: aibrix:perf_mean_output_tokens:5m
+      expr: |
+        sum by (model, serving_config, gpu_type, engine, deployment_mode) (increase(aibrix_perf_tokens_total{token_type="output"}[5m]))
+        /
+        (sum by (model, serving_config, gpu_type, engine, deployment_mode) (increase(aibrix_perf_requests_completed_total{status="success"}[5m])) > 0)
+
+    # Deduplicated ready replicas across M >= 1 gateway pods (per-role deployment_mode: aggregated, prefill, decode, encode)
+    - record: aibrix:gateway_ready_replicas:max
+      expr: max by (model, serving_config, gpu_type, engine, deployment_mode) (aibrix_gateway_ready_replicas)
+
+    # Total ready replicas across roles for model/hardware-level capacity joins
+    - record: aibrix:gateway_ready_replicas_total:max
+      expr: sum by (model, serving_config, gpu_type, engine) (aibrix:gateway_ready_replicas:max)
+
+  - name: aibrix.phase0.traffic_and_capacity_1h_1d
+    interval: 5m
+    rules:
+    # Longer-window (1h / 1d) traffic and prefix-cache summaries evaluated on a 5m cadence
+    - record: aibrix:perf_requests_arrived:rate1h
+      expr: sum by (model, lora_adapter) (rate(aibrix_perf_requests_arrived_total[1h]))
+    - record: aibrix:perf_requests_arrived:rate1d
+      expr: sum by (model, lora_adapter) (rate(aibrix_perf_requests_arrived_total[1d]))
+    - record: aibrix:perf_requests_completed:rate1h
+      expr: sum by (model, lora_adapter, serving_config, gpu_type, engine, deployment_mode, status) (rate(aibrix_perf_requests_completed_total[1h]))
+    - record: aibrix:perf_requests_completed:rate1d
+      expr: sum by (model, lora_adapter, serving_config, gpu_type, engine, deployment_mode, status) (rate(aibrix_perf_requests_completed_total[1d]))
+    - record: aibrix:perf_tokens:rate1h
+      expr: sum by (model, lora_adapter, serving_config, gpu_type, engine, deployment_mode, token_type) (rate(aibrix_perf_tokens_total[1h]))
+    - record: aibrix:perf_tokens:rate1d
+      expr: sum by (model, lora_adapter, serving_config, gpu_type, engine, deployment_mode, token_type) (rate(aibrix_perf_tokens_total[1d]))
+    - record: aibrix:perf_prefix_cache_hit_ratio:1h
+      expr: |
+        sum by (model, serving_config, gpu_type, engine, deployment_mode) (increase(aibrix_perf_tokens_total{token_type="cached_input"}[1h]))
+        /
+        (sum by (model, serving_config, gpu_type, engine, deployment_mode) (increase(aibrix_perf_tokens_total{token_type="input_with_cache_metrics"}[1h])) > 0)
+    - record: aibrix:perf_prefix_cache_hit_ratio:1d
+      expr: |
+        sum by (model, serving_config, gpu_type, engine, deployment_mode) (increase(aibrix_perf_tokens_total{token_type="cached_input"}[1d]))
+        /
+        (sum by (model, serving_config, gpu_type, engine, deployment_mode) (increase(aibrix_perf_tokens_total{token_type="input_with_cache_metrics"}[1d])) > 0)
+
+  - name: aibrix.phase0.histograms_5m
+    interval: 30s
+    rules:
+    # Mergeable 5m histogram bucket rates (fleet-wide across gateway replicas)
+    - record: aibrix:perf_gateway_e2e_ms_bucket:rate5m
+      expr: sum by (le, model, serving_config, gpu_type, engine, deployment_mode) (rate(aibrix_perf_gateway_e2e_ms_bucket[5m]))
+    - record: aibrix:perf_gateway_queue_wait_ms_bucket:rate5m
+      expr: sum by (le, model, serving_config, gpu_type, engine, deployment_mode) (rate(aibrix_perf_gateway_queue_wait_ms_bucket[5m]))
+    - record: aibrix:perf_engine_queue_wait_ms_bucket:rate5m
+      expr: sum by (le, model, serving_config, gpu_type, engine, deployment_mode) (rate(aibrix_perf_engine_queue_wait_ms_bucket[5m]))
+    - record: aibrix:perf_ttft_ms_bucket:rate5m
+      expr: sum by (le, model, serving_config, gpu_type, engine, deployment_mode, source) (rate(aibrix_perf_ttft_ms_bucket[5m]))
+    - record: aibrix:perf_tpot_ms_bucket:rate5m
+      expr: sum by (le, model, serving_config, gpu_type, engine, deployment_mode, source) (rate(aibrix_perf_tpot_ms_bucket[5m]))
+    - record: aibrix:perf_prefill_ms_bucket:rate5m
+      expr: sum by (le, model, serving_config, gpu_type, engine, deployment_mode) (rate(aibrix_perf_prefill_ms_bucket[5m]))
+    - record: aibrix:perf_generation_ms_bucket:rate5m
+      expr: sum by (le, model, serving_config, gpu_type, engine, deployment_mode) (rate(aibrix_perf_generation_ms_bucket[5m]))
+
+    # 5m latency percentiles (P50 / P95 / P99)
+    - record: aibrix:perf_gateway_e2e_ms:p50_5m
+      expr: histogram_quantile(0.50, aibrix:perf_gateway_e2e_ms_bucket:rate5m)
+    - record: aibrix:perf_gateway_e2e_ms:p95_5m
+      expr: histogram_quantile(0.95, aibrix:perf_gateway_e2e_ms_bucket:rate5m)
+    - record: aibrix:perf_gateway_e2e_ms:p99_5m
+      expr: histogram_quantile(0.99, aibrix:perf_gateway_e2e_ms_bucket:rate5m)
+
+    - record: aibrix:perf_gateway_queue_wait_ms:p50_5m
+      expr: histogram_quantile(0.50, aibrix:perf_gateway_queue_wait_ms_bucket:rate5m)
+    - record: aibrix:perf_gateway_queue_wait_ms:p95_5m
+      expr: histogram_quantile(0.95, aibrix:perf_gateway_queue_wait_ms_bucket:rate5m)
+    - record: aibrix:perf_gateway_queue_wait_ms:p99_5m
+      expr: histogram_quantile(0.99, aibrix:perf_gateway_queue_wait_ms_bucket:rate5m)
+
+    - record: aibrix:perf_engine_queue_wait_ms:p50_5m
+      expr: histogram_quantile(0.50, aibrix:perf_engine_queue_wait_ms_bucket:rate5m)
+    - record: aibrix:perf_engine_queue_wait_ms:p95_5m
+      expr: histogram_quantile(0.95, aibrix:perf_engine_queue_wait_ms_bucket:rate5m)
+    - record: aibrix:perf_engine_queue_wait_ms:p99_5m
+      expr: histogram_quantile(0.99, aibrix:perf_engine_queue_wait_ms_bucket:rate5m)
+
+    - record: aibrix:perf_ttft_ms:p50_5m
+      expr: histogram_quantile(0.50, aibrix:perf_ttft_ms_bucket:rate5m)
+    - record: aibrix:perf_ttft_ms:p95_5m
+      expr: histogram_quantile(0.95, aibrix:perf_ttft_ms_bucket:rate5m)
+    - record: aibrix:perf_ttft_ms:p99_5m
+      expr: histogram_quantile(0.99, aibrix:perf_ttft_ms_bucket:rate5m)
+
+    - record: aibrix:perf_tpot_ms:p50_5m
+      expr: histogram_quantile(0.50, aibrix:perf_tpot_ms_bucket:rate5m)
+    - record: aibrix:perf_tpot_ms:p95_5m
+      expr: histogram_quantile(0.95, aibrix:perf_tpot_ms_bucket:rate5m)
+    - record: aibrix:perf_tpot_ms:p99_5m
+      expr: histogram_quantile(0.99, aibrix:perf_tpot_ms_bucket:rate5m)
+
+    - record: aibrix:perf_prefill_ms:p50_5m
+      expr: histogram_quantile(0.50, aibrix:perf_prefill_ms_bucket:rate5m)
+    - record: aibrix:perf_prefill_ms:p95_5m
+      expr: histogram_quantile(0.95, aibrix:perf_prefill_ms_bucket:rate5m)
+    - record: aibrix:perf_prefill_ms:p99_5m
+      expr: histogram_quantile(0.99, aibrix:perf_prefill_ms_bucket:rate5m)
+
+    - record: aibrix:perf_generation_ms:p50_5m
+      expr: histogram_quantile(0.50, aibrix:perf_generation_ms_bucket:rate5m)
+    - record: aibrix:perf_generation_ms:p95_5m
+      expr: histogram_quantile(0.95, aibrix:perf_generation_ms_bucket:rate5m)
+    - record: aibrix:perf_generation_ms:p99_5m
+      expr: histogram_quantile(0.99, aibrix:perf_generation_ms_bucket:rate5m)
+
+    # 5m exact means (_sum / _count)
+    - record: aibrix:perf_ttft_ms:mean5m
+      expr: |
+        sum by (model, serving_config, gpu_type, engine, deployment_mode, source) (rate(aibrix_perf_ttft_ms_sum[5m]))
+        /
+        (sum by (model, serving_config, gpu_type, engine, deployment_mode, source) (rate(aibrix_perf_ttft_ms_count[5m])) > 0)
+    - record: aibrix:perf_tpot_ms:mean5m
+      expr: |
+        sum by (model, serving_config, gpu_type, engine, deployment_mode, source) (rate(aibrix_perf_tpot_ms_sum[5m]))
+        /
+        (sum by (model, serving_config, gpu_type, engine, deployment_mode, source) (rate(aibrix_perf_tpot_ms_count[5m])) > 0)
+
+  - name: aibrix.phase0.histograms_1h_1d
+    interval: 5m
+    rules:
+    # 1h mergeable bucket rates and quantiles
+    - record: aibrix:perf_gateway_e2e_ms_bucket:rate1h
+      expr: sum by (le, model, serving_config, gpu_type, engine, deployment_mode) (rate(aibrix_perf_gateway_e2e_ms_bucket[1h]))
+    - record: aibrix:perf_gateway_queue_wait_ms_bucket:rate1h
+      expr: sum by (le, model, serving_config, gpu_type, engine, deployment_mode) (rate(aibrix_perf_gateway_queue_wait_ms_bucket[1h]))
+    - record: aibrix:perf_engine_queue_wait_ms_bucket:rate1h
+      expr: sum by (le, model, serving_config, gpu_type, engine, deployment_mode) (rate(aibrix_perf_engine_queue_wait_ms_bucket[1h]))
+    - record: aibrix:perf_ttft_ms_bucket:rate1h
+      expr: sum by (le, model, serving_config, gpu_type, engine, deployment_mode, source) (rate(aibrix_perf_ttft_ms_bucket[1h]))
+    - record: aibrix:perf_tpot_ms_bucket:rate1h
+      expr: sum by (le, model, serving_config, gpu_type, engine, deployment_mode, source) (rate(aibrix_perf_tpot_ms_bucket[1h]))
+
+    - record: aibrix:perf_gateway_e2e_ms:p95_1h
+      expr: histogram_quantile(0.95, aibrix:perf_gateway_e2e_ms_bucket:rate1h)
+    - record: aibrix:perf_gateway_queue_wait_ms:p95_1h
+      expr: histogram_quantile(0.95, aibrix:perf_gateway_queue_wait_ms_bucket:rate1h)
+    - record: aibrix:perf_engine_queue_wait_ms:p95_1h
+      expr: histogram_quantile(0.95, aibrix:perf_engine_queue_wait_ms_bucket:rate1h)
+    - record: aibrix:perf_ttft_ms:p50_1h
+      expr: histogram_quantile(0.50, aibrix:perf_ttft_ms_bucket:rate1h)
+    - record: aibrix:perf_ttft_ms:p95_1h
+      expr: histogram_quantile(0.95, aibrix:perf_ttft_ms_bucket:rate1h)
+    - record: aibrix:perf_ttft_ms:p99_1h
+      expr: histogram_quantile(0.99, aibrix:perf_ttft_ms_bucket:rate1h)
+    - record: aibrix:perf_tpot_ms:p50_1h
+      expr: histogram_quantile(0.50, aibrix:perf_tpot_ms_bucket:rate1h)
+    - record: aibrix:perf_tpot_ms:p95_1h
+      expr: histogram_quantile(0.95, aibrix:perf_tpot_ms_bucket:rate1h)
+    - record: aibrix:perf_tpot_ms:p99_1h
+      expr: histogram_quantile(0.99, aibrix:perf_tpot_ms_bucket:rate1h)
+
+    # 1d mergeable bucket rates and quantiles (historical peak/off-peak baselines)
+    - record: aibrix:perf_gateway_e2e_ms_bucket:rate1d
+      expr: sum by (le, model, serving_config, gpu_type, engine, deployment_mode) (rate(aibrix_perf_gateway_e2e_ms_bucket[1d]))
+    - record: aibrix:perf_gateway_queue_wait_ms_bucket:rate1d
+      expr: sum by (le, model, serving_config, gpu_type, engine, deployment_mode) (rate(aibrix_perf_gateway_queue_wait_ms_bucket[1d]))
+    - record: aibrix:perf_engine_queue_wait_ms_bucket:rate1d
+      expr: sum by (le, model, serving_config, gpu_type, engine, deployment_mode) (rate(aibrix_perf_engine_queue_wait_ms_bucket[1d]))
+    - record: aibrix:perf_ttft_ms_bucket:rate1d
+      expr: sum by (le, model, serving_config, gpu_type, engine, deployment_mode, source) (rate(aibrix_perf_ttft_ms_bucket[1d]))
+    - record: aibrix:perf_tpot_ms_bucket:rate1d
+      expr: sum by (le, model, serving_config, gpu_type, engine, deployment_mode, source) (rate(aibrix_perf_tpot_ms_bucket[1d]))
+
+    - record: aibrix:perf_gateway_e2e_ms:p95_1d
+      expr: histogram_quantile(0.95, aibrix:perf_gateway_e2e_ms_bucket:rate1d)
+    - record: aibrix:perf_gateway_queue_wait_ms:p95_1d
+      expr: histogram_quantile(0.95, aibrix:perf_gateway_queue_wait_ms_bucket:rate1d)
+    - record: aibrix:perf_engine_queue_wait_ms:p95_1d
+      expr: histogram_quantile(0.95, aibrix:perf_engine_queue_wait_ms_bucket:rate1d)
+    - record: aibrix:perf_ttft_ms:p50_1d
+      expr: histogram_quantile(0.50, aibrix:perf_ttft_ms_bucket:rate1d)
+    - record: aibrix:perf_ttft_ms:p95_1d
+      expr: histogram_quantile(0.95, aibrix:perf_ttft_ms_bucket:rate1d)
+    - record: aibrix:perf_ttft_ms:p99_1d
+      expr: histogram_quantile(0.99, aibrix:perf_ttft_ms_bucket:rate1d)
+    - record: aibrix:perf_tpot_ms:p50_1d
+      expr: histogram_quantile(0.50, aibrix:perf_tpot_ms_bucket:rate1d)
+    - record: aibrix:perf_tpot_ms:p95_1d
+      expr: histogram_quantile(0.95, aibrix:perf_tpot_ms_bucket:rate1d)
+    - record: aibrix:perf_tpot_ms:p99_1d
+      expr: histogram_quantile(0.99, aibrix:perf_tpot_ms_bucket:rate1d)
+
+  - name: aibrix.phase0.concurrency_curves
+    interval: 1m
+    rules:
+    # Graph 4: Mean TTFT / TPOT / effective replica decode throughput by concurrency_bucket
+    - record: aibrix:perf_concurrency_ttft_ms:mean5m
+      expr: |
+        sum by (model, serving_config, gpu_type, engine, deployment_mode, source, concurrency_bucket) (rate(aibrix_perf_concurrency_ttft_ms_sum[5m]))
+        /
+        (sum by (model, serving_config, gpu_type, engine, deployment_mode, source, concurrency_bucket) (rate(aibrix_perf_concurrency_ttft_count[5m])) > 0)
+    - record: aibrix:perf_concurrency_ttft_ms:mean1h
+      expr: |
+        sum by (model, serving_config, gpu_type, engine, deployment_mode, source, concurrency_bucket) (rate(aibrix_perf_concurrency_ttft_ms_sum[1h]))
+        /
+        (sum by (model, serving_config, gpu_type, engine, deployment_mode, source, concurrency_bucket) (rate(aibrix_perf_concurrency_ttft_count[1h])) > 0)
+
+    - record: aibrix:perf_concurrency_tpot_ms:mean5m
+      expr: |
+        sum by (model, serving_config, gpu_type, engine, deployment_mode, source, concurrency_bucket) (rate(aibrix_perf_concurrency_tpot_ms_sum[5m]))
+        /
+        (sum by (model, serving_config, gpu_type, engine, deployment_mode, source, concurrency_bucket) (rate(aibrix_perf_concurrency_tpot_count[5m])) > 0)
+    - record: aibrix:perf_concurrency_tpot_ms:mean1h
+      expr: |
+        sum by (model, serving_config, gpu_type, engine, deployment_mode, source, concurrency_bucket) (rate(aibrix_perf_concurrency_tpot_ms_sum[1h]))
+        /
+        (sum by (model, serving_config, gpu_type, engine, deployment_mode, source, concurrency_bucket) (rate(aibrix_perf_concurrency_tpot_count[1h])) > 0)
+
+    - record: aibrix:perf_concurrency_decode_throughput_tok_per_s:mean5m
+      expr: |
+        1000 * sum by (model, serving_config, gpu_type, engine, deployment_mode, source, concurrency_bucket) (rate(aibrix_perf_concurrency_running_sum[5m]))
+        /
+        (sum by (model, serving_config, gpu_type, engine, deployment_mode, source, concurrency_bucket) (rate(aibrix_perf_concurrency_tpot_ms_sum[5m])) > 0)
+    - record: aibrix:perf_concurrency_decode_throughput_tok_per_s:mean1h
+      expr: |
+        1000 * sum by (model, serving_config, gpu_type, engine, deployment_mode, source, concurrency_bucket) (rate(aibrix_perf_concurrency_running_sum[1h]))
+        /
+        (sum by (model, serving_config, gpu_type, engine, deployment_mode, source, concurrency_bucket) (rate(aibrix_perf_concurrency_tpot_ms_sum[1h])) > 0)
+
+  - name: aibrix.phase0.data_quality
+    interval: 1m
+    rules:
+    # Per-field observation coverage ratio (observed / total outcomes)
+    - record: aibrix:perf_field_observation_coverage_ratio:5m
+      expr: |
+        sum by (model, field, source) (increase(aibrix_perf_field_observation_total{status="observed"}[5m]))
+        /
+        (sum by (model, field, source) (increase(aibrix_perf_field_observation_total[5m])) > 0)
+
+    # Async JSONL sink drop rate by reason (buffer_full, write_error)
+    - record: aibrix:perf_collector_dropped_records:rate5m
+      expr: sum by (reason) (rate(aibrix_perf_collector_dropped_records_total[5m]))

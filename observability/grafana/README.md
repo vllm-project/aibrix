@@ -12,6 +12,7 @@ metrics (typically via `kube-prometheus-stack` and the ServiceMonitors under
 | `AIBrix_Envoy_Gateway_Dashboard.json` | Envoy Gateway proxy traffic |
 | `AIBrix_vLLM_Engine_Dashboard.json` | vLLM engine latency and throughput |
 | `AIBrix_ModelClaim_Runtime_Dashboard.json` | ModelClaim lifecycle + warm-pool KV / HBM density |
+| `AIBrix_Phase0_Performance_Baseline_Dashboard.json` | Strategy-independent Phase 0 performance telemetry (traffic vs. capacity, gateway vs. engine queue wait, TTFT/TPOT by source, concurrency curves, cache efficiency, data quality) |
 
 Official import URLs are also listed in
 [Observability](../../docs/source/production/observability.rst).
@@ -299,3 +300,53 @@ warm-pool Deployments in the selected namespace(s).
 Operational labels use bounded values; detailed errors and identifiers remain
 in logs and Kubernetes Events. No-ready duration is zero while an engine is
 ready, and KV-limit gauges disappear when their model is removed.
+
+## Phase 0 Performance Baseline Dashboard
+
+`AIBrix_Phase0_Performance_Baseline_Dashboard.json` visualizes the opt-in,
+strategy-independent Phase 0 performance collector (RFC #3751) alongside
+scrape-time backend capacity (`aibrix_gateway_ready_replicas`).
+
+### Enablement
+
+1. Enable the gateway performance collector on `gateway-plugins`
+   (`AIBRIX_PERF_COLLECTOR_ENABLED=true`; see
+   [`pkg/plugins/gateway/ENV_VARS.md`](../../pkg/plugins/gateway/ENV_VARS.md)
+   for `AIBRIX_PERF_COLLECTOR_SAMPLE_RATE`, `AIBRIX_PERF_COLLECTOR_PAIRED_VALIDATION`,
+   and `AIBRIX_PERF_COLLECTOR_SINK_PATH`).
+2. Scrape `gateway-plugins` `/metrics` with
+   [`service_monitor_gateway_plugin.yaml`](../monitor/service_monitor_gateway_plugin.yaml).
+3. Optionally apply the multi-resolution `1m`/`5m`/`1h`/`1d` recording rules
+   for fast long-horizon queries and Thanos/Mimir retention:
+
+```bash
+kubectl apply -f observability/monitor/service_monitor_gateway_plugin.yaml
+kubectl apply -f observability/monitor/prometheus_rules_phase0.yaml
+```
+
+The dashboard queries raw `aibrix_perf_*` and `aibrix_gateway_ready_replicas`
+series directly via the `$window` variable (`1m`–`1d`, default `5m`), so it
+renders immediately after import even before `prometheus_rules_phase0.yaml` is
+applied.
+
+### Aggregation and Label Notes
+
+- **Replica capacity deduplication:** Every gateway replica exports the full
+  pool view on `aibrix_gateway_ready_replicas`. Always aggregate across
+  `M >= 1` gateways with `max by (model, serving_config, gpu_type, engine, deployment_mode)`
+  — never `sum`.
+- **Aggregated vs. disaggregated P/D joins:** Request metrics use
+  `deployment_mode ∈ {aggregated, disaggregated}`, whereas
+  `aibrix_gateway_ready_replicas` emits per-role
+  `deployment_mode ∈ {aggregated, prefill, decode, encode}`. The dashboard's
+  capacity and RPS-per-replica panels therefore filter replicas on
+  `(model, serving_config, gpu_type, engine)` so P/D roles remain visible when
+  `deployment_mode="disaggregated"` is selected.
+- **Unbiased prefix cache hit ratio:** Computed as
+  `cached_input / input_with_cache_metrics` (with `> 0` denominator guard) so
+  requests without cache reporting never pull the ratio toward `0%`.
+- **Optional engine/GPU correlation:** The **Engine KV Cache Usage & GPU
+  Utilization (Optional Scrapes)** panel optionally overlays
+  `vllm:kv_cache_usage_perc` (from `service_monitor_vllm.yaml`) and
+  `DCGM_FI_DEV_GPU_UTIL` (from NVIDIA DCGM Exporter) when those scrapes are
+  present in Prometheus.
