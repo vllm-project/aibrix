@@ -18,6 +18,7 @@ package telemetry
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"sync"
@@ -56,7 +57,7 @@ func (s *stubTelemetryResolverCache) ResolvedPodGPUType(_ *v1.Pod) string {
 
 func TestNewPerformanceCollector_DisabledRegistersZeroSeries(t *testing.T) {
 	reg := prometheus.NewRegistry()
-	cfg := defaultConfig()
+	cfg := DefaultConfig()
 	cfg.Registerer = reg
 
 	pc := NewPerformanceCollector(cfg, nil)
@@ -74,25 +75,85 @@ func TestNewPerformanceCollector_DisabledRegistersZeroSeries(t *testing.T) {
 
 func TestLoadConfigFromEnv(t *testing.T) {
 	t.Setenv(constants.EnvPerfCollectorEnabled, "")
-	require.False(t, LoadConfigFromEnv().Enabled)
+	t.Setenv(constants.EnvPerfCollectorSampleRate, "")
+	t.Setenv(constants.EnvPerfCollectorPairedValidation, "")
+	t.Setenv(constants.EnvPerfCollectorSinkPath, "")
+	t.Setenv(constants.EnvPerfCollectorSinkBufferSize, "")
+
+	cfg := LoadConfigFromEnv()
+	require.False(t, cfg.Enabled)
+	require.InDelta(t, DefaultSampleRate, cfg.SampleRate, 1e-9)
+	require.False(t, cfg.PairedValidationMode)
+	require.Empty(t, cfg.SinkPath)
+	require.Equal(t, DefaultSinkBufferSize, cfg.SinkBufferSize)
 
 	t.Setenv(constants.EnvPerfCollectorEnabled, "true")
-	require.True(t, LoadConfigFromEnv().Enabled)
+	t.Setenv(constants.EnvPerfCollectorSampleRate, "0")
+	t.Setenv(constants.EnvPerfCollectorPairedValidation, "true")
+	t.Setenv(constants.EnvPerfCollectorSinkPath, " /tmp/perf.jsonl ")
+	t.Setenv(constants.EnvPerfCollectorSinkBufferSize, "512")
 
+	cfg = LoadConfigFromEnv()
+	require.True(t, cfg.Enabled)
+	require.Equal(t, 0.0, cfg.SampleRate)
+	require.True(t, cfg.PairedValidationMode)
+	require.Equal(t, "/tmp/perf.jsonl", cfg.SinkPath)
+	require.Equal(t, 512, cfg.SinkBufferSize)
+
+	// Invalid values fall back to safe defaults.
 	t.Setenv(constants.EnvPerfCollectorEnabled, "invalid")
-	require.False(t, LoadConfigFromEnv().Enabled)
+	t.Setenv(constants.EnvPerfCollectorSampleRate, "1.5")
+	t.Setenv(constants.EnvPerfCollectorSinkBufferSize, "-5")
+	cfg = LoadConfigFromEnv()
+	require.False(t, cfg.Enabled)
+	require.InDelta(t, DefaultSampleRate, cfg.SampleRate, 1e-9)
+	require.Equal(t, DefaultSinkBufferSize, cfg.SinkBufferSize)
+
+	t.Setenv(constants.EnvPerfCollectorSampleRate, "-0.1")
+	require.InDelta(t, DefaultSampleRate, LoadConfigFromEnv().SampleRate, 1e-9)
+	t.Setenv(constants.EnvPerfCollectorSampleRate, "NaN")
+	require.InDelta(t, DefaultSampleRate, LoadConfigFromEnv().SampleRate, 1e-9)
 }
 
 func TestOptionalHelpers_MissingNeqZero(t *testing.T) {
-	require.False(t, newOptionalFloat64(math.NaN()).Valid)
-	require.False(t, newOptionalFloat64(math.Inf(1)).Valid)
-	zeroF := newOptionalFloat64(0)
+	require.False(t, NewOptionalFloat64(math.NaN()).Valid)
+	require.False(t, NewOptionalFloat64(math.Inf(1)).Valid)
+	zeroF := NewOptionalFloat64(0)
 	require.True(t, zeroF.Valid)
 	require.Equal(t, 0.0, zeroF.Value)
 
-	zeroI := newOptionalInt64(0)
+	zeroI := NewOptionalInt64(0)
 	require.True(t, zeroI.Valid)
 	require.Equal(t, int64(0), zeroI.Value)
+
+	// Missing marshals as JSON null; valid 0 marshals as JSON 0.
+	b, err := json.Marshal(OptionalFloat64{})
+	require.NoError(t, err)
+	require.Equal(t, "null", string(b))
+
+	b, err = json.Marshal(OptionalFloat64{Value: math.NaN(), Valid: true})
+	require.NoError(t, err)
+	require.Equal(t, "null", string(b))
+
+	b, err = json.Marshal(zeroF)
+	require.NoError(t, err)
+	require.Equal(t, "0", string(b))
+
+	b, err = json.Marshal(OptionalInt64{})
+	require.NoError(t, err)
+	require.Equal(t, "null", string(b))
+
+	b, err = json.Marshal(zeroI)
+	require.NoError(t, err)
+	require.Equal(t, "0", string(b))
+
+	b, err = json.Marshal(ProvenanceGatewayObserved)
+	require.NoError(t, err)
+	require.Equal(t, `"gateway_observed"`, string(b))
+
+	b, err = json.Marshal(CachedTokensEngineUsage)
+	require.NoError(t, err)
+	require.Equal(t, `"engine_usage"`, string(b))
 }
 
 func TestPerformanceCollector_PodTelemetryResolverLabelsAndMetrics(t *testing.T) {

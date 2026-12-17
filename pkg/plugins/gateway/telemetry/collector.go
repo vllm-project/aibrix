@@ -20,12 +20,39 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vllm-project/aibrix/pkg/cache"
+	"github.com/vllm-project/aibrix/pkg/metrics"
 	"github.com/vllm-project/aibrix/pkg/types"
+	"github.com/vllm-project/aibrix/pkg/utils"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/klog/v2"
 )
+
+const (
+	sampleRateScale = 1_000_000
+
+	minGatewayObservedGenerationMs     = 10.0
+	minGatewayObservedTPOTOutputTokens = 4
+
+	engineNativeActiveTTL     = 5 * time.Minute
+	engineNativeSweepInterval = time.Minute
+	maxEngineNativeEntries    = 4096
+)
+
+func splitmix64(x uint64) uint64 {
+	x += 0x9e3779b97f4a7c15
+	x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+	x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+	return x ^ (x >> 31)
+}
+
+type engineNativeKey struct {
+	podKey   string
+	endpoint string
+}
 
 func normalizeEndpoint(reqPath string) string {
 	if idx := strings.IndexByte(reqPath, '?'); idx >= 0 {
@@ -34,7 +61,10 @@ func normalizeEndpoint(reqPath string) string {
 	return reqPath
 }
 
-func isGenerativeLanguagePath(reqPath string) bool {
+// IsGenerativeLanguagePath reports whether reqPath (with any query string
+// stripped) is one of the four generative language endpoints tracked for
+// TTFT/TPOT and engine-native metrics.
+func IsGenerativeLanguagePath(reqPath string) bool {
 	switch normalizeEndpoint(reqPath) {
 	case endpointChatCompletions, endpointCompletions, endpointResponses, endpointMessages:
 		return true
@@ -44,12 +74,21 @@ func isGenerativeLanguagePath(reqPath string) bool {
 }
 
 // PerformanceCollector implements opt-in, strategy-independent Phase 0
-// performance telemetry exporting native low-cardinality Prometheus metrics.
+// performance telemetry exporting native low-cardinality Prometheus metrics
+// and optional p-sampled ZDR-safe RequestPerformanceRecord export.
 type PerformanceCollector struct {
-	cache     cache.Cache
-	metrics   *perfMetrics
-	now       func() time.Time
-	closeOnce sync.Once
+	cache                 cache.Cache
+	metrics               *perfMetrics
+	sink                  PerformanceRecordSink
+	ownedSink             *AsyncRecordSink
+	sampleRateScaled      uint64
+	sampleSeq             atomic.Uint64
+	pairedValidationMode  bool
+	engineNativeSeen      sync.Map // engineNativeKey -> *atomic.Int64 (UnixNano)
+	engineNativeCount     atomic.Int64
+	engineNativeLastSweep atomic.Int64
+	now                   func() time.Time
+	closeOnce             sync.Once
 }
 
 // NewPerformanceCollector constructs a PerformanceCollector when cfg.Enabled is
@@ -65,24 +104,213 @@ func NewPerformanceCollector(cfg Config, c cache.Cache) *PerformanceCollector {
 		return nil
 	}
 	cfg = cfg.normalize()
-	return &PerformanceCollector{
-		cache:   c,
-		metrics: newPerfMetrics(cfg.Registerer),
-		now:     time.Now,
+	m := newPerfMetrics(cfg.Registerer)
+	pc := &PerformanceCollector{
+		cache:                c,
+		metrics:              m,
+		sampleRateScaled:     uint64(math.Round(cfg.SampleRate * sampleRateScale)),
+		pairedValidationMode: cfg.PairedValidationMode,
+		now:                  time.Now,
 	}
+	if cfg.Sink != nil {
+		pc.sink = cfg.Sink
+	} else if cfg.SinkPath != "" {
+		asyncSink, err := openJSONLSink(cfg.SinkPath, cfg.SinkBufferSize, func(reason string) {
+			m.droppedRecords.WithLabelValues(reason).Inc()
+		})
+		if err != nil {
+			klog.ErrorS(err, "failed to open performance telemetry sink; continuing with Prometheus metrics only", "path", cfg.SinkPath)
+		} else if asyncSink != nil {
+			pc.sink = asyncSink
+			pc.ownedSink = asyncSink
+		}
+	}
+	return pc
 }
 
-// Close unregisters Prometheus collectors owned by this instance idempotently
-// (nil-safe). Assumes single-owner-per-Registerer lifecycle: collectors adopted
-// via AlreadyRegisteredError are not unregistered here, while closing the
-// registering owner unregisters them from the shared Registerer.
+// Close flushes and closes any collector-owned async sink and unregisters
+// Prometheus collectors owned by this instance idempotently (nil-safe).
 func (c *PerformanceCollector) Close() {
 	if c == nil {
 		return
 	}
 	c.closeOnce.Do(func() {
+		c.ownedSink.Close()
 		c.metrics.unregister()
 	})
+}
+
+// HasSink reports whether this collector is configured with an active
+// PerformanceRecordSink. Nil-safe.
+func (c *PerformanceCollector) HasSink() bool {
+	return c != nil && c.sink != nil
+}
+
+// SampleRequest returns true on approximately SampleRate of calls using a
+// lock-free atomic sequence mixed with SplitMix64 (zero locks, zero
+// allocations, deterministic, and immune to periodic/round-robin aliasing).
+func (c *PerformanceCollector) SampleRequest() bool {
+	if c == nil || c.sampleRateScaled == 0 {
+		return false
+	}
+	if c.sampleRateScaled >= sampleRateScale {
+		return true
+	}
+	n := c.sampleSeq.Add(1)
+	return splitmix64(n)%sampleRateScale < c.sampleRateScaled
+}
+
+// ShouldTrackLastOutput reports whether a streaming request should scan every
+// chunk for LastGeneratedOutputTime. It returns false for unsampled requests,
+// non-generative endpoints, and (unless PairedValidationMode is enabled) pods
+// that recently emitted engine_native generation/TPOT metrics on this endpoint.
+func (c *PerformanceCollector) ShouldTrackLastOutput(podKey, reqPath string, sampled bool) bool {
+	if c == nil || !sampled || !IsGenerativeLanguagePath(reqPath) {
+		return false
+	}
+	if c.pairedValidationMode {
+		return true
+	}
+	if podKey != "" && c.isEngineNativeActive(podKey, normalizeEndpoint(reqPath)) {
+		return false
+	}
+	return true
+}
+
+func (c *PerformanceCollector) isEngineNativeActive(podKey, endpoint string) bool {
+	if c.engineNativeCount.Load() == 0 {
+		return false
+	}
+	v, ok := c.engineNativeSeen.Load(engineNativeKey{podKey: podKey, endpoint: endpoint})
+	if !ok {
+		return false
+	}
+	lastSeen := v.(*atomic.Int64).Load()
+	return c.now().UnixNano()-lastSeen <= int64(engineNativeActiveTTL)
+}
+
+func (c *PerformanceCollector) markEngineNativeActive(podKey, endpoint string, now time.Time) {
+	if podKey == "" || endpoint == "" {
+		return
+	}
+	key := engineNativeKey{podKey: podKey, endpoint: endpoint}
+	ts := now.UnixNano()
+	if v, ok := c.engineNativeSeen.Load(key); ok {
+		v.(*atomic.Int64).Store(ts)
+		return
+	}
+	if c.engineNativeCount.Load() >= maxEngineNativeEntries {
+		c.sweepExpiredEngineNative(ts)
+		if c.engineNativeCount.Load() >= maxEngineNativeEntries {
+			return
+		}
+	}
+	entry := &atomic.Int64{}
+	entry.Store(ts)
+	if actual, loaded := c.engineNativeSeen.LoadOrStore(key, entry); loaded {
+		actual.(*atomic.Int64).Store(ts)
+	} else {
+		c.engineNativeCount.Add(1)
+	}
+}
+
+func (c *PerformanceCollector) sweepExpiredEngineNative(nowNano int64) {
+	last := c.engineNativeLastSweep.Load()
+	if nowNano-last < int64(engineNativeSweepInterval) {
+		return
+	}
+	if !c.engineNativeLastSweep.CompareAndSwap(last, nowNano) {
+		return
+	}
+	c.engineNativeSeen.Range(func(k, v any) bool {
+		entry := v.(*atomic.Int64)
+		if nowNano-entry.Load() > int64(engineNativeActiveTTL) {
+			if c.engineNativeSeen.CompareAndDelete(k, v) {
+				c.engineNativeCount.Add(-1)
+			}
+		}
+		return true
+	})
+}
+
+// SnapshotReplica captures a zero-RTT process-local snapshot of pod's running
+// request count and, when requested, scraped waiting / KV-cache gauges with
+// their freshness ages. When subtractSelf is true (the request has already
+// incremented the pod's running count via AddRequestCount), Running excludes
+// this request itself: max(0, running - 1).
+func (c *PerformanceCollector) SnapshotReplica(pod *v1.Pod, metricModel string, includeWaiting, includeKV, subtractSelf bool) ReplicaSnapshot {
+	if c == nil || c.cache == nil || pod == nil {
+		return ReplicaSnapshot{}
+	}
+	var snap ReplicaSnapshot
+	snap.Running = c.snapshotApproxRunning(pod, subtractSelf)
+
+	if (!includeWaiting && !includeKV) || metricModel == "" {
+		return snap
+	}
+	mr, ok := c.cache.(cache.MetricRecordCache)
+	if !ok {
+		return snap
+	}
+	now := c.now()
+
+	if includeWaiting {
+		if v, ageMs, ok := readMetricGaugeWithAge(mr, pod, metricModel, metrics.NumRequestsWaiting, now); ok {
+			snap.Waiting = NewOptionalInt64(int64(math.Round(v)))
+			snap.WaitingAgeMs = NewOptionalInt64(ageMs)
+		}
+	}
+
+	if includeKV {
+		v, ageMs, ok := readMetricGaugeWithAge(mr, pod, metricModel, metrics.KVCacheUsagePerc, now)
+		if !ok {
+			v, ageMs, ok = readMetricGaugeWithAge(mr, pod, metricModel, metrics.GPUCacheUsagePerc, now)
+		}
+		if ok {
+			snap.KVCacheUsage = NewOptionalFloat64(v)
+			snap.KVCacheUsageAgeMs = NewOptionalInt64(ageMs)
+		}
+	}
+
+	return snap
+}
+
+func (c *PerformanceCollector) snapshotApproxRunning(pod *v1.Pod, subtractSelf bool) OptionalInt64 {
+	var cnt int64
+	var exists bool
+	if single, ok := c.cache.(cache.PodApproxRunningRequestsProvider); ok {
+		cnt, exists = single.GetPodRunningRequestsApprox(pod)
+	} else if approx, ok := c.cache.(cache.ApproxRunningRequestsProvider); ok {
+		if counts := approx.GetPodsRunningRequestsApprox([]*v1.Pod{pod}); counts != nil {
+			cnt, exists = counts[utils.GeneratePodKey(pod.Namespace, pod.Name)]
+		}
+	}
+	if !exists {
+		return OptionalInt64{}
+	}
+	if subtractSelf {
+		cnt--
+	}
+	if cnt < 0 {
+		cnt = 0
+	}
+	return NewOptionalInt64(cnt)
+}
+
+func readMetricGaugeWithAge(mr cache.MetricRecordCache, pod *v1.Pod, metricModel, metricName string, now time.Time) (float64, int64, bool) {
+	rec, err := mr.GetMetricRecordByPodModel(pod.Name, pod.Namespace, metricModel, metricName)
+	if err != nil || rec.Value == nil || rec.Timestamp.IsZero() {
+		return 0, 0, false
+	}
+	v := rec.Value.GetSimpleValue()
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0, 0, false
+	}
+	ageMs := now.Sub(rec.Timestamp).Milliseconds()
+	if ageMs < 0 {
+		ageMs = 0
+	}
+	return v, ageMs, true
 }
 
 // RecordArrival increments aibrix_perf_requests_arrived_total once per tracked request.
@@ -93,44 +321,76 @@ func (c *PerformanceCollector) RecordArrival(model, loraAdapter string) {
 	c.metrics.requestsArrived.WithLabelValues(model, loraAdapter).Inc()
 }
 
-// RecordCompletion finalizes base telemetry observations and emits Prometheus
-// metrics for a completed, rejected, cancelled, or errored request.
+// RecordCompletion finalizes telemetry observations, emits native Prometheus
+// metrics, and (when configured and sampled) synchronously value-copies a
+// RequestPerformanceRecord into the non-blocking async sink.
 func (c *PerformanceCollector) RecordCompletion(in CompletionInput) {
 	if c == nil || in.Model == "" {
 		return
 	}
-	obs := c.buildObservation(in, c.now())
+	sampled := in.Sampled
+	if !in.SampledSet {
+		sampled = c.SampleRequest()
+	}
+	emitToSink := c.sink != nil && sampled
+	now := c.now()
+	obs := c.buildObservation(in, now, sampled, emitToSink)
 	c.observeMetrics(obs)
+	if obs.PodKey != "" && (obs.EngineNativeTPOTMs.Valid || obs.EngineNativeGenerationMs.Valid) {
+		c.markEngineNativeActive(obs.PodKey, obs.Endpoint, now)
+	}
+	if emitToSink {
+		c.sink.Record(buildPerformanceRecord(obs))
+	}
 }
 
-func (c *PerformanceCollector) buildObservation(in CompletionInput, completionTime time.Time) perfObservation {
+func (c *PerformanceCollector) buildObservation(in CompletionInput, completionTime time.Time, sampled, emitToSink bool) perfObservation {
 	ctx := in.RouterCtx
 	status := in.Status
 	if status == "" {
 		status = CompletionError
 	}
 	obs := perfObservation{
-		Model:            in.Model,
-		LoraAdapter:      in.LoraAdapter,
-		ServingConfig:    cache.TelemetryUnattributedServingConfig,
-		GPUType:          cache.TelemetryUnknownLabel,
-		Engine:           cache.TelemetryUnknownLabel,
-		DeploymentMode:   cache.TelemetryDeploymentModeAggregated,
-		CompletionStatus: status,
+		CompletionTime:     completionTime,
+		Model:              in.Model,
+		LoraAdapter:        in.LoraAdapter,
+		ServingConfig:      cache.TelemetryUnattributedServingConfig,
+		GPUType:            cache.TelemetryUnknownLabel,
+		Engine:             cache.TelemetryUnknownLabel,
+		DeploymentMode:     cache.TelemetryDeploymentModeAggregated,
+		CompletionStatus:   status,
+		Stream:             in.Stream,
+		Sampled:            sampled,
+		TrackLastOutput:    in.TrackLastOutput,
+		DispatchSnapshot:   in.DispatchSnapshot,
+		FirstTokenSnapshot: in.FirstTokenSnapshot,
 	}
 
 	if ctx == nil {
+		obs.DispatchOrigin = in.DispatchTime
 		return obs
 	}
 
-	c.populateRoutingFields(&obs, ctx, in.Model, completionTime)
+	targetPod := c.populateRoutingFields(&obs, ctx, in.Model, in.DispatchTime, completionTime)
+	isGen := IsGenerativeLanguagePath(obs.Endpoint)
 
-	// Record token counts and engine-native metrics only on error-free
-	// successful completions (missing != 0 invariant).
+	if targetPod != nil && (emitToSink || (status == CompletionSuccess && !ctx.RespError && isGen)) {
+		metricModel := ctx.MetricModel()
+		if metricModel == "" {
+			metricModel = in.Model
+		}
+		// Subtract self only when this request was actually dispatched (AddRequestCount ran).
+		subtractSelf := !in.DispatchTime.IsZero() || !ctx.PrefillStartTime.IsZero() || status == CompletionSuccess
+		obs.EndSnapshot = c.SnapshotReplica(targetPod, metricModel, emitToSink, emitToSink, subtractSelf)
+	}
+
+	// Record token counts, engine-native metrics, and gateway-observed timing
+	// only on error-free successful completions (missing != 0 invariant).
 	if status == CompletionSuccess && !ctx.RespError {
 		populateTokenFields(&obs, in, ctx)
-		if isGenerativeLanguagePath(obs.Endpoint) {
+		if isGen {
 			populateEngineNativeFields(&obs, in.EngineNative, ctx)
+			populateGatewayObservedFields(&obs, in, ctx)
 		}
 	}
 
@@ -144,7 +404,7 @@ func (c *PerformanceCollector) buildObservation(in CompletionInput, completionTi
 // 100% cache hits are never reported as prefix cache hits.
 func populateTokenFields(obs *perfObservation, in CompletionInput, ctx *types.RoutingContext) {
 	if in.HasOutputTokens && in.OutputTokens >= 0 {
-		obs.OutputTokens = newOptionalInt64(in.OutputTokens)
+		obs.OutputTokens = NewOptionalInt64(in.OutputTokens)
 	}
 
 	// Disaggregated PD only runs on OpenAI-inclusive endpoints today; non-PD
@@ -156,7 +416,7 @@ func populateTokenFields(obs *perfObservation, in CompletionInput, ctx *types.Ro
 	}
 
 	if in.HasInputTokens && in.InputTokens >= 0 {
-		obs.InputTokens = newOptionalInt64(in.InputTokens)
+		obs.InputTokens = NewOptionalInt64(in.InputTokens)
 	}
 
 	var cached int64
@@ -177,8 +437,8 @@ func populateTokenFields(obs *perfObservation, in CompletionInput, ctx *types.Ro
 		obs.CachedTokensInvalid = true
 		return
 	}
-	obs.CachedTokens = newOptionalInt64(cached)
-	obs.ComputedInputTokens = newOptionalInt64(obs.InputTokens.Value - cached)
+	obs.CachedTokens = NewOptionalInt64(cached)
+	obs.ComputedInputTokens = NewOptionalInt64(obs.InputTokens.Value - cached)
 }
 
 // populateDisjointTokenFields normalizes Anthropic-style disjoint usage fields
@@ -191,7 +451,7 @@ func populateDisjointTokenFields(obs *perfObservation, in CompletionInput) {
 		if in.CacheCreationTokens < 0 {
 			obs.CachedTokensInvalid = true
 			if in.HasInputTokens && in.InputTokens >= 0 {
-				obs.InputTokens = newOptionalInt64(in.InputTokens)
+				obs.InputTokens = NewOptionalInt64(in.InputTokens)
 			}
 			return
 		}
@@ -205,22 +465,22 @@ func populateDisjointTokenFields(obs *perfObservation, in CompletionInput) {
 	}
 	if cacheCreation > math.MaxInt64-in.InputTokens {
 		obs.CachedTokensInvalid = true
-		obs.InputTokens = newOptionalInt64(in.InputTokens)
+		obs.InputTokens = NewOptionalInt64(in.InputTokens)
 		return
 	}
 	computed := in.InputTokens + cacheCreation
 	if !in.HasCachedTokens {
-		obs.InputTokens = newOptionalInt64(computed)
+		obs.InputTokens = NewOptionalInt64(computed)
 		return
 	}
 	if in.CachedTokens < 0 || in.CachedTokens > math.MaxInt64-computed {
 		obs.CachedTokensInvalid = true
-		obs.InputTokens = newOptionalInt64(computed)
+		obs.InputTokens = NewOptionalInt64(computed)
 		return
 	}
-	obs.InputTokens = newOptionalInt64(computed + in.CachedTokens)
-	obs.CachedTokens = newOptionalInt64(in.CachedTokens)
-	obs.ComputedInputTokens = newOptionalInt64(computed)
+	obs.InputTokens = NewOptionalInt64(computed + in.CachedTokens)
+	obs.CachedTokens = NewOptionalInt64(in.CachedTokens)
+	obs.ComputedInputTokens = NewOptionalInt64(computed)
 }
 
 // populateEngineNativeFields maps optional engine-native per-request timing
@@ -242,36 +502,99 @@ func populateEngineNativeFields(obs *perfObservation, eng *EngineNativeMetrics, 
 	isDisaggregatedPrefill := ctx != nil && !ctx.PrefillStartTime.IsZero()
 	if !isDisaggregatedPrefill {
 		if eng.HasQueueTimeMs && eng.QueueTimeMs >= 0 {
-			obs.EngineQueueWaitMs = newOptionalFloat64(eng.QueueTimeMs)
+			obs.EngineQueueWaitMs = NewOptionalFloat64(eng.QueueTimeMs)
 		}
 		if eng.HasTimeToFirstTokenMs && eng.TimeToFirstTokenMs >= 0 {
-			obs.PrefillTimeMs = newOptionalFloat64(eng.TimeToFirstTokenMs)
-			obs.TTFTMs = newOptionalFloat64(eng.TimeToFirstTokenMs)
+			obs.PrefillTimeMs = NewOptionalFloat64(eng.TimeToFirstTokenMs)
+			obs.EngineNativeTTFTMs = NewOptionalFloat64(eng.TimeToFirstTokenMs)
+		}
+		if eng.HasTimeToFirstContentTokenMs && eng.TimeToFirstContentTokenMs >= 0 {
+			obs.EngineNativeVisibleTTFTMs = NewOptionalFloat64(eng.TimeToFirstContentTokenMs)
 		}
 	}
 	if eng.HasGenerationTimeMs && eng.GenerationTimeMs >= 0 {
-		obs.GenerationTimeMs = newOptionalFloat64(eng.GenerationTimeMs)
+		obs.EngineNativeGenerationMs = NewOptionalFloat64(eng.GenerationTimeMs)
 	}
 	if eng.HasMeanITLMs {
 		if eng.MeanITLMs >= 0 {
-			obs.TPOTMs = newOptionalFloat64(eng.MeanITLMs)
+			obs.EngineNativeTPOTMs = NewOptionalFloat64(eng.MeanITLMs)
 		}
-	} else if obs.GenerationTimeMs.Valid && obs.OutputTokens.Valid && obs.OutputTokens.Value >= 2 && (ctx == nil || !ctx.MultiCandidate) {
-		obs.TPOTMs = newOptionalFloat64(obs.GenerationTimeMs.Value / float64(obs.OutputTokens.Value-1))
+	} else if obs.EngineNativeGenerationMs.Valid && obs.OutputTokens.Valid && obs.OutputTokens.Value >= 2 && (ctx == nil || !ctx.MultiCandidate) {
+		obs.EngineNativeTPOTMs = NewOptionalFloat64(obs.EngineNativeGenerationMs.Value / float64(obs.OutputTokens.Value-1))
+	}
+	if obs.EngineQueueWaitMs.Valid && obs.PrefillTimeMs.Valid && obs.EngineNativeGenerationMs.Valid {
+		obs.EngineE2EMs = NewOptionalFloat64(obs.EngineQueueWaitMs.Value + obs.PrefillTimeMs.Value + obs.EngineNativeGenerationMs.Value)
 	}
 }
 
-func (c *PerformanceCollector) populateRoutingFields(obs *perfObservation, ctx *types.RoutingContext, model string, completionTime time.Time) {
+// populateGatewayObservedFields derives streaming gateway-observed TTFT,
+// visible TTFT, generation duration, and TPOT from endpoint-aware SSE output
+// timestamps. Merged single-chunk SSE bursts (< 10ms across >= 4 output tokens)
+// suppress both gateway-observed TTFT and TPOT.
+func populateGatewayObservedFields(obs *perfObservation, in CompletionInput, ctx *types.RoutingContext) {
+	if ctx != nil && ctx.MultiCandidate {
+		obs.MultiCandidate = true
+	}
+	if !in.Stream {
+		return
+	}
+	if in.TrackLastOutput && obs.OutputTokens.Valid && obs.OutputTokens.Value >= minGatewayObservedTPOTOutputTokens &&
+		!in.FirstGeneratedOutputTime.IsZero() && !in.LastGeneratedOutputTime.IsZero() {
+		genMs := in.LastGeneratedOutputTime.Sub(in.FirstGeneratedOutputTime).Seconds() * 1000.0
+		if genMs < minGatewayObservedGenerationMs {
+			obs.MergedChunk = true
+			return
+		}
+		if !obs.MultiCandidate {
+			obs.GatewayObservedGenerationMs = NewOptionalFloat64(genMs)
+			obs.GatewayObservedTPOTMs = NewOptionalFloat64(genMs / float64(obs.OutputTokens.Value-1))
+		}
+	} else if !in.TrackLastOutput && obs.OutputTokens.Valid && obs.OutputTokens.Value >= minGatewayObservedTPOTOutputTokens &&
+		!in.FirstGeneratedOutputTime.IsZero() && !obs.CompletionTime.IsZero() {
+		// Since FirstGeneratedOutputTime <= LastGeneratedOutputTime <= CompletionTime,
+		// a total remaining span < 10ms across >= 4 output tokens guarantees a merged
+		// single-chunk SSE burst even on unsampled streams or disaggregated PD streams
+		// whose decode pod auto-skipped Tier 2 LastGeneratedOutputTime scanning.
+		spanMs := obs.CompletionTime.Sub(in.FirstGeneratedOutputTime).Seconds() * 1000.0
+		if spanMs >= 0 && spanMs < minGatewayObservedGenerationMs {
+			obs.MergedChunk = true
+			return
+		}
+	}
+	if !obs.DispatchOrigin.IsZero() && !in.FirstGeneratedOutputTime.IsZero() {
+		if ttftMs := in.FirstGeneratedOutputTime.Sub(obs.DispatchOrigin).Seconds() * 1000.0; ttftMs >= 0 {
+			obs.GatewayObservedTTFTMs = NewOptionalFloat64(ttftMs)
+		}
+	}
+	if !obs.DispatchOrigin.IsZero() && !in.FirstVisibleContentTime.IsZero() {
+		if visMs := in.FirstVisibleContentTime.Sub(obs.DispatchOrigin).Seconds() * 1000.0; visMs >= 0 {
+			obs.GatewayObservedVisibleTTFTMs = NewOptionalFloat64(visMs)
+		}
+	}
+}
+
+func (c *PerformanceCollector) populateRoutingFields(obs *perfObservation, ctx *types.RoutingContext, model string, dispatchTime, completionTime time.Time) *v1.Pod {
 	obs.Endpoint = normalizeEndpoint(ctx.ReqPath)
+	obs.ArrivalTime = ctx.RequestTime
+	if !ctx.PrefillStartTime.IsZero() {
+		obs.DispatchOrigin = ctx.PrefillStartTime
+	} else {
+		obs.DispatchOrigin = dispatchTime
+	}
+	if ctx.ResolvedStrategy != "" {
+		obs.RoutingStrategy = ctx.ResolvedStrategy
+	} else {
+		obs.RoutingStrategy = string(ctx.Algorithm)
+	}
 
 	if !ctx.RequestTime.IsZero() {
 		if e2e := completionTime.Sub(ctx.RequestTime).Seconds() * 1000.0; e2e >= 0 {
-			obs.GatewayE2EMs = newOptionalFloat64(e2e)
+			obs.GatewayE2EMs = NewOptionalFloat64(e2e)
 		}
 	}
 	if qWait, ok := ctx.GatewayQueueWait(); ok {
 		if qMs := qWait.Seconds() * 1000.0; qMs >= 0 {
-			obs.GatewayQueueWaitMs = newOptionalFloat64(qMs)
+			obs.GatewayQueueWaitMs = NewOptionalFloat64(qMs)
 		}
 	}
 
@@ -284,6 +607,7 @@ func (c *PerformanceCollector) populateRoutingFields(obs *perfObservation, ctx *
 	// completions; prefill failures before SetTargetPod fall back to
 	// unattributed/unknown (retaining ctx.Engine when already set).
 	if targetPod != nil {
+		obs.PodKey = utils.GeneratePodKey(targetPod.Namespace, targetPod.Name)
 		if resolver, ok := c.cache.(cache.PodTelemetryResolver); ok {
 			obs.Engine = resolver.ResolvedPodEngine(targetPod, model)
 			obs.ServingConfig = resolver.ResolvedPodServingConfig(targetPod, model, obs.Engine)
@@ -294,7 +618,7 @@ func (c *PerformanceCollector) populateRoutingFields(obs *perfObservation, ctx *
 			obs.GPUType = cache.PodGPUType(targetPod)
 		}
 		obs.DeploymentMode = cache.PodRequestDeploymentMode(targetPod)
-		return
+		return targetPod
 	}
 
 	if ctx.Engine != "" {
@@ -303,6 +627,7 @@ func (c *PerformanceCollector) populateRoutingFields(obs *perfObservation, ctx *
 	if ctx.ResolvedStrategy == string(types.RouterPD) || ctx.Algorithm == types.RouterPD || !ctx.PrefillStartTime.IsZero() {
 		obs.DeploymentMode = cache.TelemetryDeploymentModeDisaggregated
 	}
+	return nil
 }
 
 func (c *PerformanceCollector) observeMetrics(obs perfObservation) {
@@ -330,43 +655,210 @@ func (c *PerformanceCollector) observeMetrics(obs perfObservation) {
 		m.tokensTotal.WithLabelValues(model, lora, sc, gpu, eng, mode, "input_with_cache_metrics").Add(float64(obs.InputTokens.Value))
 	}
 
-	if obs.CompletionStatus == CompletionSuccess && isGenerativeLanguagePath(obs.Endpoint) {
-		if obs.EngineQueueWaitMs.Valid {
-			m.engineQueueMs.WithLabelValues(model, sc, gpu, eng, mode).Observe(obs.EngineQueueWaitMs.Value)
-		}
-		if obs.PrefillTimeMs.Valid {
-			m.prefillMs.WithLabelValues(model, sc, gpu, eng, mode).Observe(obs.PrefillTimeMs.Value)
-		}
-		if obs.GenerationTimeMs.Valid {
-			m.generationMs.WithLabelValues(model, sc, gpu, eng, mode).Observe(obs.GenerationTimeMs.Value)
-		}
-		if obs.TTFTMs.Valid {
-			m.ttftMs.WithLabelValues(model, sc, gpu, eng, mode, sourceEngineNative).Observe(obs.TTFTMs.Value)
-		}
-		if obs.TPOTMs.Valid {
-			m.tpotMs.WithLabelValues(model, sc, gpu, eng, mode, sourceEngineNative).Observe(obs.TPOTMs.Value)
-		}
+	if obs.CompletionStatus == CompletionSuccess && IsGenerativeLanguagePath(obs.Endpoint) {
+		c.observeGenerativeMetrics(obs)
+		c.observeFieldObservations(obs)
+	}
+}
 
-		if !obs.InputTokens.Valid || !obs.OutputTokens.Valid {
-			m.fieldObservation.WithLabelValues(model, "usage", sourceEngineUsage, "missing").Inc()
-		} else {
-			m.fieldObservation.WithLabelValues(model, "usage", sourceEngineUsage, "observed").Inc()
-		}
+func (c *PerformanceCollector) observeGenerativeMetrics(obs perfObservation) {
+	m := c.metrics
+	model, sc, gpu, eng, mode := obs.Model, obs.ServingConfig, obs.GPUType, obs.Engine, obs.DeploymentMode
 
+	if obs.EngineQueueWaitMs.Valid {
+		m.engineQueueMs.WithLabelValues(model, sc, gpu, eng, mode).Observe(obs.EngineQueueWaitMs.Value)
+	}
+	if obs.PrefillTimeMs.Valid {
+		m.prefillMs.WithLabelValues(model, sc, gpu, eng, mode).Observe(obs.PrefillTimeMs.Value)
+	}
+	if obs.EngineNativeGenerationMs.Valid {
+		m.generationMs.WithLabelValues(model, sc, gpu, eng, mode).Observe(obs.EngineNativeGenerationMs.Value)
+	}
+	if obs.EngineNativeTTFTMs.Valid {
+		m.ttftMs.WithLabelValues(model, sc, gpu, eng, mode, sourceEngineNative).Observe(obs.EngineNativeTTFTMs.Value)
+		c.observeConcurrencyTTFT(obs, sourceEngineNative, obs.EngineNativeTTFTMs.Value)
+	}
+	if obs.EngineNativeTPOTMs.Valid {
+		m.tpotMs.WithLabelValues(model, sc, gpu, eng, mode, sourceEngineNative).Observe(obs.EngineNativeTPOTMs.Value)
+		c.observeConcurrencyTPOT(obs, sourceEngineNative, obs.EngineNativeTPOTMs.Value)
+	}
+	if obs.GatewayObservedTTFTMs.Valid && (!obs.EngineNativeTTFTMs.Valid || c.pairedValidationMode) {
+		m.ttftMs.WithLabelValues(model, sc, gpu, eng, mode, sourceGatewayObserved).Observe(obs.GatewayObservedTTFTMs.Value)
+		c.observeConcurrencyTTFT(obs, sourceGatewayObserved, obs.GatewayObservedTTFTMs.Value)
+	}
+	if obs.GatewayObservedTPOTMs.Valid && (!obs.EngineNativeTPOTMs.Valid || c.pairedValidationMode) {
+		m.tpotMs.WithLabelValues(model, sc, gpu, eng, mode, sourceGatewayObserved).Observe(obs.GatewayObservedTPOTMs.Value)
+		c.observeConcurrencyTPOT(obs, sourceGatewayObserved, obs.GatewayObservedTPOTMs.Value)
+	}
+}
+
+func (c *PerformanceCollector) observeFieldObservations(obs perfObservation) {
+	m := c.metrics
+	model := obs.Model
+
+	if !obs.EngineNativeTTFTMs.Valid || c.pairedValidationMode {
 		switch {
-		case obs.CachedTokensInvalid:
-			m.fieldObservation.WithLabelValues(model, "cached_tokens", sourceEngineUsage, "invalid").Inc()
-		case obs.CachedTokens.Valid:
-			m.fieldObservation.WithLabelValues(model, "cached_tokens", sourceEngineUsage, "observed").Inc()
+		case !obs.Stream || obs.MergedChunk:
+			m.fieldObservation.WithLabelValues(model, "ttft", sourceGatewayObserved, "ineligible").Inc()
+		case obs.GatewayObservedTTFTMs.Valid:
+			m.fieldObservation.WithLabelValues(model, "ttft", sourceGatewayObserved, "observed").Inc()
 		default:
-			m.fieldObservation.WithLabelValues(model, "cached_tokens", sourceEngineUsage, "missing").Inc()
+			m.fieldObservation.WithLabelValues(model, "ttft", sourceGatewayObserved, "missing").Inc()
 		}
+	}
 
-		hasEngineNative := obs.EngineQueueWaitMs.Valid || obs.PrefillTimeMs.Valid || obs.GenerationTimeMs.Valid || obs.TTFTMs.Valid || obs.TPOTMs.Valid
-		if hasEngineNative {
-			m.fieldObservation.WithLabelValues(model, "engine_metrics", sourceEngineNative, "observed").Inc()
-		} else {
-			m.fieldObservation.WithLabelValues(model, "engine_metrics", sourceEngineNative, "missing").Inc()
+	if !obs.EngineNativeTPOTMs.Valid || c.pairedValidationMode {
+		switch {
+		case !obs.Stream:
+			// Gate non-streaming TPOT ineligibility on Sampled so non-streaming and
+			// streaming TPOT field observations share the same sampling denominator.
+			if obs.Sampled {
+				m.fieldObservation.WithLabelValues(model, "tpot", sourceGatewayObserved, "ineligible").Inc()
+			}
+		case !obs.TrackLastOutput:
+			// Unsampled stream (or engine_native active): do not emit missing/ineligible.
+		case obs.GatewayObservedTPOTMs.Valid:
+			m.fieldObservation.WithLabelValues(model, "tpot", sourceGatewayObserved, "observed").Inc()
+		case obs.MergedChunk || obs.MultiCandidate || (obs.OutputTokens.Valid && obs.OutputTokens.Value < minGatewayObservedTPOTOutputTokens):
+			m.fieldObservation.WithLabelValues(model, "tpot", sourceGatewayObserved, "ineligible").Inc()
+		default:
+			m.fieldObservation.WithLabelValues(model, "tpot", sourceGatewayObserved, "missing").Inc()
 		}
+	}
+
+	if !obs.InputTokens.Valid || !obs.OutputTokens.Valid {
+		m.fieldObservation.WithLabelValues(model, "usage", sourceEngineUsage, "missing").Inc()
+	} else {
+		m.fieldObservation.WithLabelValues(model, "usage", sourceEngineUsage, "observed").Inc()
+	}
+
+	switch {
+	case obs.CachedTokensInvalid:
+		m.fieldObservation.WithLabelValues(model, "cached_tokens", sourceEngineUsage, "invalid").Inc()
+	case obs.CachedTokens.Valid:
+		m.fieldObservation.WithLabelValues(model, "cached_tokens", sourceEngineUsage, "observed").Inc()
+	default:
+		m.fieldObservation.WithLabelValues(model, "cached_tokens", sourceEngineUsage, "missing").Inc()
+	}
+
+	if obs.hasEngineNative() {
+		m.fieldObservation.WithLabelValues(model, "engine_metrics", sourceEngineNative, "observed").Inc()
+	} else {
+		m.fieldObservation.WithLabelValues(model, "engine_metrics", sourceEngineNative, "missing").Inc()
+	}
+}
+
+func (obs perfObservation) hasEngineNative() bool {
+	return obs.EngineQueueWaitMs.Valid ||
+		obs.PrefillTimeMs.Valid ||
+		obs.EngineNativeGenerationMs.Valid ||
+		obs.EngineNativeTTFTMs.Valid ||
+		obs.EngineNativeVisibleTTFTMs.Valid ||
+		obs.EngineNativeTPOTMs.Valid
+}
+
+func (c *PerformanceCollector) observeConcurrencyTTFT(obs perfObservation, source string, ttftMs float64) {
+	if !obs.DispatchSnapshot.Running.Valid {
+		return
+	}
+	bucket := concurrencyBucket(obs.DispatchSnapshot.Running.Value + 1)
+	m := c.metrics
+	m.concurrencyTTFTMsSum.WithLabelValues(obs.Model, obs.ServingConfig, obs.GPUType, obs.Engine, obs.DeploymentMode, source, bucket).Add(ttftMs)
+	m.concurrencyTTFTCount.WithLabelValues(obs.Model, obs.ServingConfig, obs.GPUType, obs.Engine, obs.DeploymentMode, source, bucket).Inc()
+}
+
+func (c *PerformanceCollector) observeConcurrencyTPOT(obs perfObservation, source string, tpotMs float64) {
+	var midTotal float64
+	switch {
+	case obs.FirstTokenSnapshot.Running.Valid && obs.EndSnapshot.Running.Valid:
+		midTotal = 0.5*float64(obs.FirstTokenSnapshot.Running.Value+obs.EndSnapshot.Running.Value) + 1.0
+	case obs.EndSnapshot.Running.Valid:
+		midTotal = float64(obs.EndSnapshot.Running.Value) + 1.0
+	default:
+		return
+	}
+	bucket := concurrencyBucket(int64(math.Round(midTotal)))
+	m := c.metrics
+	m.concurrencyTPOTMsSum.WithLabelValues(obs.Model, obs.ServingConfig, obs.GPUType, obs.Engine, obs.DeploymentMode, source, bucket).Add(tpotMs)
+	m.concurrencyTPOTCount.WithLabelValues(obs.Model, obs.ServingConfig, obs.GPUType, obs.Engine, obs.DeploymentMode, source, bucket).Inc()
+	m.concurrencyRunningSum.WithLabelValues(obs.Model, obs.ServingConfig, obs.GPUType, obs.Engine, obs.DeploymentMode, source, bucket).Add(midTotal)
+}
+
+func buildPerformanceRecord(obs perfObservation) RequestPerformanceRecord {
+	prov := ProvenanceUnknown
+	switch {
+	case obs.hasEngineNative():
+		prov = ProvenanceEngineNative
+	case obs.GatewayObservedTTFTMs.Valid || obs.GatewayObservedTPOTMs.Valid:
+		prov = ProvenanceGatewayObserved
+	}
+
+	cachedSrc := CachedTokensUnavailable
+	if obs.CachedTokens.Valid {
+		cachedSrc = CachedTokensEngineUsage
+	}
+
+	ttft := obs.EngineNativeTTFTMs
+	if !ttft.Valid {
+		ttft = obs.GatewayObservedTTFTMs
+	}
+	visibleTTFT := obs.EngineNativeVisibleTTFTMs
+	if !visibleTTFT.Valid {
+		visibleTTFT = obs.GatewayObservedVisibleTTFTMs
+	}
+	tpot := obs.EngineNativeTPOTMs
+	if !tpot.Valid {
+		tpot = obs.GatewayObservedTPOTMs
+	}
+	genMs := obs.EngineNativeGenerationMs
+	if !genMs.Valid {
+		genMs = obs.GatewayObservedGenerationMs
+	}
+
+	return RequestPerformanceRecord{
+		RequestArrivalTime:       obs.ArrivalTime,
+		RequestDispatchTime:      obs.DispatchOrigin,
+		RequestCompletionTime:    obs.CompletionTime,
+		Model:                    obs.Model,
+		LoraAdapter:              obs.LoraAdapter,
+		ServingConfig:            obs.ServingConfig,
+		GPUType:                  obs.GPUType,
+		Engine:                   obs.Engine,
+		DeploymentMode:           obs.DeploymentMode,
+		Endpoint:                 obs.Endpoint,
+		PodKey:                   obs.PodKey,
+		RoutingStrategy:          obs.RoutingStrategy,
+		CompletionStatus:         obs.CompletionStatus,
+		Provenance:               prov,
+		Stream:                   obs.Stream,
+		InputTokens:              obs.InputTokens,
+		CachedTokens:             obs.CachedTokens,
+		CachedTokensSource:       cachedSrc,
+		ComputedInputTokens:      obs.ComputedInputTokens,
+		OutputTokens:             obs.OutputTokens,
+		RunningAtRoute:           obs.DispatchSnapshot.Running,
+		WaitingAtRoute:           obs.DispatchSnapshot.Waiting,
+		WaitingAtRouteAgeMs:      obs.DispatchSnapshot.WaitingAgeMs,
+		KVCacheUsageAtRoute:      obs.DispatchSnapshot.KVCacheUsage,
+		KVCacheUsageAtRouteAgeMs: obs.DispatchSnapshot.KVCacheUsageAgeMs,
+		RunningAtFirstToken:      obs.FirstTokenSnapshot.Running,
+		WaitingAtFirstToken:      obs.FirstTokenSnapshot.Waiting,
+		WaitingAtFirstTokenAgeMs: obs.FirstTokenSnapshot.WaitingAgeMs,
+		RunningAtEnd:             obs.EndSnapshot.Running,
+		WaitingAtEnd:             obs.EndSnapshot.Waiting,
+		WaitingAtEndAgeMs:        obs.EndSnapshot.WaitingAgeMs,
+		KVCacheUsageAtEnd:        obs.EndSnapshot.KVCacheUsage,
+		KVCacheUsageAtEndAgeMs:   obs.EndSnapshot.KVCacheUsageAgeMs,
+		GatewayQueueWaitMs:       obs.GatewayQueueWaitMs,
+		EngineQueueWaitMs:        obs.EngineQueueWaitMs,
+		PrefillTimeMs:            obs.PrefillTimeMs,
+		GenerationTimeMs:         genMs,
+		TTFTMs:                   ttft,
+		VisibleTTFTMs:            visibleTTFT,
+		TPOTMs:                   tpot,
+		GatewayObservedTTFTMs:    obs.GatewayObservedTTFTMs,
+		GatewayObservedTPOTMs:    obs.GatewayObservedTPOTMs,
+		GatewayE2EMs:             obs.GatewayE2EMs,
+		EngineE2EMs:              obs.EngineE2EMs,
 	}
 }

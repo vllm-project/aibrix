@@ -22,17 +22,20 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/tidwall/gjson"
 	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/telemetry"
+	"github.com/vllm-project/aibrix/pkg/types"
+	"github.com/vllm-project/aibrix/pkg/utils"
 )
 
 // perfResponseCapture holds per-stream response usage details and optional
-// engine-native metrics captured for performance telemetry. It lives inside
-// perfState and is passed as a nil pointer when the collector is disabled so
-// disabled streams pay zero capture or JSON-extraction cost.
+// engine-native metrics parsed from response JSON. It lives inside perfState
+// and is passed as a nil pointer when the collector is disabled so disabled
+// streams pay zero capture or JSON-extraction cost.
 type perfResponseCapture struct {
 	hasInput                 bool
 	hasOutput                bool
@@ -48,11 +51,21 @@ type perfResponseCapture struct {
 // ext_proc stream. Server.Process allocates it only when Server.perfCollector
 // is enabled; a nil pointer leaves every telemetry hook a zero-allocation no-op.
 type perfState struct {
-	model    string // resolved base model; non-empty once arrival was recorded
-	lora     string // resolved LoRA adapter label recorded at arrival
-	status   telemetry.CompletionStatus
-	capture  perfResponseCapture
-	recorded bool
+	model                    string // resolved base model; non-empty once arrival was recorded
+	lora                     string // resolved LoRA adapter label recorded at arrival
+	status                   telemetry.CompletionStatus
+	dispatchTime             time.Time
+	dispatchSnap             telemetry.ReplicaSnapshot
+	sampled                  bool
+	sampledSet               bool
+	trackLastOutput          bool
+	sinkSampled              bool
+	firstGeneratedOutputTime time.Time
+	firstVisibleContentTime  time.Time
+	lastGeneratedOutputTime  time.Time
+	firstTokenSnap           telemetry.ReplicaSnapshot
+	capture                  perfResponseCapture
+	recorded                 bool
 }
 
 // latch records status if no completion status has been latched yet. Nil-safe.
@@ -143,14 +156,98 @@ func (s *Server) resolveArrivalModelLabels(st *processState) (model, loraAdapter
 	return model, ""
 }
 
-// perfCapture returns a pointer to the stream's response capture tracker when
-// performance telemetry is enabled, or nil when disabled so response-body
-// parsing skips all telemetry extraction.
-func (s *Server) perfCapture(st *processState) *perfResponseCapture {
+// perfStreamState returns the stream's perfState when performance telemetry is
+// enabled, or nil when disabled so response-body processing skips all telemetry
+// extraction and SSE output scanning.
+func (s *Server) perfStreamState(st *processState) *perfState {
 	if s.perfCollector == nil || st.perf == nil {
 		return nil
 	}
-	return &st.perf.capture
+	return st.perf
+}
+
+// responseCapture returns the response JSON capture struct for p, or nil when p is nil.
+func (p *perfState) responseCapture() *perfResponseCapture {
+	if p == nil {
+		return nil
+	}
+	return &p.capture
+}
+
+// recordPerfDispatch captures dispatch timing, a zero-RTT target-replica load
+// snapshot (right after HandleRequestBody has routed and incremented the local
+// running count), and the correlated per-stream sampling decision for
+// LastGeneratedOutputTime scanning and async sink export.
+func (s *Server) recordPerfDispatch(st *processState) {
+	if s.perfCollector == nil || st.perf == nil || st.routerCtx == nil {
+		return
+	}
+	st.perf.dispatchTime = time.Now()
+	metricModel := st.routerCtx.MetricModel()
+	if metricModel == "" {
+		metricModel = st.model
+	}
+
+	sampled := s.perfCollector.SampleRequest()
+	sinkSampled := sampled && s.perfCollector.HasSink()
+	st.perf.sampled = sampled
+	st.perf.sampledSet = true
+	st.perf.sinkSampled = sinkSampled
+
+	var podKey string
+	if st.routerCtx.HasRouted() {
+		if targetPod := st.routerCtx.TargetPod(); targetPod != nil {
+			podKey = utils.GeneratePodKey(targetPod.Namespace, targetPod.Name)
+			st.perf.dispatchSnap = s.perfCollector.SnapshotReplica(targetPod, metricModel, sinkSampled, sinkSampled, true)
+		}
+	}
+	if st.stream {
+		st.perf.trackLastOutput = s.perfCollector.ShouldTrackLastOutput(podKey, st.routerCtx.ReqPath, sampled)
+	}
+}
+
+// observePerfStreamingChunk performs two-tier zero-alloc SSE output timing:
+//   - Tier 1 (100% of enabled streams, one-shot): scans only until
+//     firstGeneratedOutputTime is observed (first 1-2 chunks), then captures the
+//     zero-RTT first-token replica snapshot.
+//   - Tier 2 (p-sampled fallback / paired validation): updates
+//     lastGeneratedOutputTime on each generated output chunk when trackLastOutput
+//     is enabled, and continues checking for firstVisibleContentTime on sampled
+//     streams that have not yet emitted visible text.
+//
+// Once Tier 1 completes on unsampled / engine_native-active streams, subsequent
+// chunks short-circuit in two boolean checks with zero byte inspection.
+func (s *Server) observePerfStreamingChunk(perf *perfState, routerCtx *types.RoutingContext, bodyBytes []byte, arrival time.Time) {
+	if perf == nil || routerCtx == nil || len(bodyBytes) == 0 {
+		return
+	}
+	needFirstGen := perf.firstGeneratedOutputTime.IsZero()
+	needFirstVis := perf.firstVisibleContentTime.IsZero() && (needFirstGen || perf.trackLastOutput || perf.sinkSampled)
+	if !needFirstGen && !needFirstVis && !perf.trackLastOutput {
+		return
+	}
+	hasGen, hasVis := scanSSEChunkOutput(routerCtx.ReqPath, bodyBytes)
+	if !hasGen && !hasVis {
+		return
+	}
+	if needFirstGen && hasGen {
+		perf.firstGeneratedOutputTime = arrival
+		if s.perfCollector != nil && routerCtx.HasRouted() {
+			if targetPod := routerCtx.TargetPod(); targetPod != nil {
+				metricModel := routerCtx.MetricModel()
+				if metricModel == "" {
+					metricModel = perf.model
+				}
+				perf.firstTokenSnap = s.perfCollector.SnapshotReplica(targetPod, metricModel, perf.sinkSampled, false, true)
+			}
+		}
+	}
+	if needFirstVis && hasVis {
+		perf.firstVisibleContentTime = arrival
+	}
+	if perf.trackLastOutput && hasGen {
+		perf.lastGeneratedOutputTime = arrival
+	}
 }
 
 // shouldScanStreamingChunk reports whether bodyBytes should enter the SSE line
@@ -264,6 +361,11 @@ func extractEngineNativeMetrics(jsonBytes []byte, capture *perfResponseCapture) 
 		eng.HasTimeToFirstTokenMs = true
 		anyValid = true
 	}
+	if v, ok := parseNonNegativeFiniteMetric(m.Get("time_to_first_content_token_ms")); ok {
+		eng.TimeToFirstContentTokenMs = v
+		eng.HasTimeToFirstContentTokenMs = true
+		anyValid = true
+	}
 	if v, ok := parseNonNegativeFiniteMetric(m.Get("generation_time_ms")); ok {
 		eng.GenerationTimeMs = v
 		eng.HasGenerationTimeMs = true
@@ -324,13 +426,24 @@ func (s *Server) recordPerfCompletionOnce(st *processState, usage TokenUsage, in
 	}
 
 	in := telemetry.CompletionInput{
-		RouterCtx:   st.routerCtx,
-		Model:       st.perf.model,
-		LoraAdapter: st.perf.lora,
-		Status:      status,
+		RouterCtx:        st.routerCtx,
+		Model:            st.perf.model,
+		LoraAdapter:      st.perf.lora,
+		Status:           status,
+		Stream:           st.stream,
+		DispatchTime:     st.perf.dispatchTime,
+		Sampled:          st.perf.sampled,
+		SampledSet:       st.perf.sampledSet,
+		DispatchSnapshot: st.perf.dispatchSnap,
 	}
 	if includeResponseCapture {
-		c := &st.perf.capture
+		p := st.perf
+		c := &p.capture
+		in.FirstGeneratedOutputTime = p.firstGeneratedOutputTime
+		in.FirstVisibleContentTime = p.firstVisibleContentTime
+		in.LastGeneratedOutputTime = p.lastGeneratedOutputTime
+		in.TrackLastOutput = p.trackLastOutput
+		in.FirstTokenSnapshot = p.firstTokenSnap
 		in.InputTokens = usage.PromptTokens
 		in.OutputTokens = usage.CompletionTokens
 		in.HasInputTokens = c.hasInput
