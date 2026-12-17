@@ -283,6 +283,9 @@ func (s *Server) finishRequestCount(st *processState) {
 		}
 		s.recordPerfCompletionOnce(st, TokenUsage{}, false)
 		s.cache.DoneRequestCount(st.routerCtx, st.requestID, st.model, st.traceTerm)
+		if st.perf != nil {
+			st.perf.requestCountAdded = false
+		}
 	})
 }
 
@@ -303,6 +306,9 @@ func (s *Server) finishRequestTrace(st *processState, usage TokenUsage) {
 			usage.CompletionTokens,
 			st.traceTerm,
 		)
+		if st.perf != nil {
+			st.perf.requestCountAdded = false
+		}
 	})
 }
 
@@ -818,6 +824,7 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 			st.routerCtx.Span = st.rootSpan
 			st.requestID = st.routerCtx.RequestID // sync requestID if it was overridden by traceparent header
 		}
+		s.recordPerfHeaderDispatchIfRouted(st, req.GetRequestHeaders().GetEndOfStream(), resp)
 		st.metricLabel = "gateway_req_headers"
 
 	case *extProcPb.ProcessingRequest_RequestBody:
@@ -825,6 +832,7 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 		st.metricLabel = gatewayReqBody
 		// Start inference spans only for requests that Envoy will forward upstream.
 		if resp != nil && resp.GetImmediateResponse() == nil {
+			s.recordPerfDispatch(st)
 			routeCtx := st.routerCtx
 			var startOpts []trace.SpanStartOption
 			// PD starts prefill inside Route for both synchronous and asynchronous dispatch.
@@ -899,7 +907,7 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 			resp = s.handleErrorResponseBody(st, req.GetResponseBody())
 		} else {
 			var usage TokenUsage
-			resp, st.completed, usage = s.handleResponseBody(st.ctx, st.routerCtx, st.requestID, req, st.user, st.rpm, st.model, st.stream, st.completed, &st.emptyRespBodyResp, s.perfCapture(st))
+			resp, st.completed, usage = s.handleResponseBody(st.ctx, st.routerCtx, st.requestID, req, st.user, st.rpm, st.model, st.stream, st.completed, &st.emptyRespBodyResp, s.perfStreamState(st))
 			if st.completed {
 				latchResponseBodyErrorStatus(st, resp)
 				s.finishRequestTrace(st, usage)

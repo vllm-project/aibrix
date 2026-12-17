@@ -217,6 +217,24 @@ func TestGetPodsRunningRequestsApproxAddsRemoteSnapshot(t *testing.T) {
 	assert.Equal(t, int64(9), store.GetPodsRunningRequestsApprox([]*v1.Pod{pod.Pod})["ns/a"])
 }
 
+func TestGetPodRunningRequestsApproxMatchesBatch(t *testing.T) {
+	store := &Store{}
+	pod := &Pod{Pod: &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "a", Namespace: "ns"}}}
+	atomic.StoreInt32(&pod.runningRequests, 4)
+	store.metaPods.Store("ns/a", pod)
+	store.gatewayRemoteRunning.Store(&remoteRunningSnapshot{entries: map[string][]remoteRunningEntry{
+		"ns/a": {{count: 2, readAt: time.Now()}}}})
+
+	got, ok := store.GetPodRunningRequestsApprox(pod.Pod)
+	assert.True(t, ok)
+	assert.Equal(t, int64(6), got)
+
+	_, ok = store.GetPodRunningRequestsApprox(nil)
+	assert.False(t, ok)
+	_, ok = store.GetPodRunningRequestsApprox(&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "missing", Namespace: "ns"}})
+	assert.False(t, ok)
+}
+
 func TestRemoteRunningByPodSkipsSelfAndSumsOthers(t *testing.T) {
 	snapshot := func(gw, pod, running string) map[string]string {
 		return map[string]string{"gateway_instance_id": gw, "namespace": "ns", "pod_name": pod, "requests_running": running}

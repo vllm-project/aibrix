@@ -400,7 +400,7 @@ func (s *Server) HandleResponseBody(ctx context.Context, routerCtx *types.Routin
 // handleResponseBody implements HandleResponseBody, lazily initializing and
 // reusing *passThroughSlot (when passThroughSlot is non-nil) for unchanged
 // pass-through chunks that emit no headers or body edits.
-func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.RoutingContext, requestID string, req *extProcPb.ProcessingRequest, user utils.User, rpm int64, model string, stream bool, hasCompleted bool, passThroughSlot **extProcPb.ProcessingResponse, capture *perfResponseCapture) (*extProcPb.ProcessingResponse, bool, TokenUsage) {
+func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.RoutingContext, requestID string, req *extProcPb.ProcessingRequest, user utils.User, rpm int64, model string, stream bool, hasCompleted bool, passThroughSlot **extProcPb.ProcessingResponse, perf *perfState) (*extProcPb.ProcessingResponse, bool, TokenUsage) {
 	if routerCtx == nil {
 		return util.GenerateErrorResponse(
 			envoyTypePb.StatusCode_InternalServerError,
@@ -409,6 +409,7 @@ func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.Routin
 	}
 	b := req.Request.(*extProcPb.ProcessingRequest_ResponseBody)
 	arrival := time.Now()
+	capture := perf.responseCapture()
 
 	// Record the arrival time of the first response body chunk. For streaming
 	// responses HandleResponseBody runs once per SSE chunk, but request_end
@@ -438,6 +439,7 @@ func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.Routin
 			complete = true
 			return streamRes, complete, usage
 		}
+		s.observePerfStreamingChunk(perf, routerCtx, b.ResponseBody.GetBody(), b.ResponseBody.EndOfStream, arrival)
 		if !final {
 			// Usage seen so far is a running count; account for it once the stream ends.
 			usage = TokenUsage{}

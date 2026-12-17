@@ -201,6 +201,9 @@ func (c *Store) GetMetricValueByPodModel(podName, podNamespace, modelName string
 
 // GetMetricRecordByPodModel returns the last successful update for one pod/model metric.
 func (c *Store) GetMetricRecordByPodModel(podName, podNamespace, modelName, metricName string) (MetricRecord, error) {
+	if c == nil {
+		return MetricRecord{}, &MetricNotFoundError{MetricName: metricName}
+	}
 	key := utils.GeneratePodKey(podNamespace, podName)
 	metaPod, ok := c.metaPods.Load(key)
 	if !ok {
@@ -346,6 +349,28 @@ func (c *Store) GetPodsRunningRequestsApprox(pods []*v1.Pod) map[string]int64 {
 		result[podKey] = count
 	}
 	return result
+}
+
+// GetPodRunningRequestsApprox returns the approximate running-request count for
+// a single pod from process memory only (0 Redis RTT, 0 map/slice allocations).
+func (c *Store) GetPodRunningRequestsApprox(pod *v1.Pod) (int64, bool) {
+	if c == nil || pod == nil {
+		return 0, false
+	}
+	podKey := utils.GeneratePodKey(pod.Namespace, pod.Name)
+	metaPod, ok := c.metaPods.Load(podKey)
+	if !ok {
+		return 0, false
+	}
+	count := int64(atomic.LoadInt32(&metaPod.runningRequests))
+	now := c.snapshotNow()
+	if reader := c.remoteRunningReader.Load(); reader != nil {
+		remote, _ := reader.freshCount(podKey, now)
+		count = addSaturatedInt64(count, remote)
+	} else if snap := c.gatewayRemoteRunning.Load(); snap != nil {
+		count = addSaturatedInt64(count, snap.freshCount(podKey, now))
+	}
+	return count, true
 }
 
 func addSaturatedInt64(base, add int64) int64 {
