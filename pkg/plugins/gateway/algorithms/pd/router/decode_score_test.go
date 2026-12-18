@@ -429,6 +429,84 @@ func TestLoadImbalanceSelectDecodePod(t *testing.T) {
 			expectPodFreeGpuUsage:  map[string]float64{"pod1": 5, "pod2": 0.1}, // Minimum 0.1 when <= 0
 		},
 		{
+			name: "NaN KV usage - treated as a missing metric",
+			pods: []*v1.Pod{
+				{ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: "default", Labels: map[string]string{constants.ModelLabelName: "test-model"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "pod2", Namespace: "default", Labels: map[string]string{constants.ModelLabelName: "test-model"}}},
+			},
+			metricsMap: map[string]map[string]metrics.MetricValue{
+				"pod1": {
+					metrics.RealtimeNumRequestsRunning:      &metrics.SimpleMetricValue{Value: 5},
+					metrics.AvgGenerationThroughputToksPerS: &metrics.SimpleMetricValue{Value: 100},
+					metrics.KVCacheUsagePerc:                &metrics.SimpleMetricValue{Value: math.NaN()},
+				},
+				"pod2": {
+					metrics.RealtimeNumRequestsRunning:      &metrics.SimpleMetricValue{Value: 5},
+					metrics.AvgGenerationThroughputToksPerS: &metrics.SimpleMetricValue{Value: 100},
+					metrics.KVCacheUsagePerc:                &metrics.SimpleMetricValue{Value: 0.3},
+				},
+			},
+			expectTargetPod:        "",
+			expectMaxRequestCount:  5,
+			expectMaxThroughput:    100,
+			expectMaxFreeGPUUsage:  100,
+			expectPodRequestCounts: map[string]float64{"pod1": 5, "pod2": 5},
+			expectPodThroughputs:   map[string]float64{"pod1": 100, "pod2": 100},
+			expectPodFreeGpuUsage:  map[string]float64{"pod1": 100, "pod2": 70},
+		},
+		{
+			name: "infinite KV usage - +Inf looks full and -Inf looks free",
+			pods: []*v1.Pod{
+				{ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: "default", Labels: map[string]string{constants.ModelLabelName: "test-model"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "pod2", Namespace: "default", Labels: map[string]string{constants.ModelLabelName: "test-model"}}},
+			},
+			metricsMap: map[string]map[string]metrics.MetricValue{
+				"pod1": {
+					metrics.RealtimeNumRequestsRunning:      &metrics.SimpleMetricValue{Value: 5},
+					metrics.AvgGenerationThroughputToksPerS: &metrics.SimpleMetricValue{Value: 100},
+					metrics.KVCacheUsagePerc:                &metrics.SimpleMetricValue{Value: math.Inf(1)},
+				},
+				"pod2": {
+					metrics.RealtimeNumRequestsRunning:      &metrics.SimpleMetricValue{Value: 5},
+					metrics.AvgGenerationThroughputToksPerS: &metrics.SimpleMetricValue{Value: 100},
+					metrics.KVCacheUsagePerc:                &metrics.SimpleMetricValue{Value: math.Inf(-1)},
+				},
+			},
+			expectTargetPod:        "",
+			expectMaxRequestCount:  5,
+			expectMaxThroughput:    100,
+			expectMaxFreeGPUUsage:  100,
+			expectPodRequestCounts: map[string]float64{"pod1": 5, "pod2": 5},
+			expectPodThroughputs:   map[string]float64{"pod1": 100, "pod2": 100},
+			expectPodFreeGpuUsage:  map[string]float64{"pod1": 0.1, "pod2": 100},
+		},
+		{
+			name: "NaN and infinite throughput - treated as missing metrics",
+			pods: []*v1.Pod{
+				{ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: "default", Labels: map[string]string{constants.ModelLabelName: "test-model"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "pod2", Namespace: "default", Labels: map[string]string{constants.ModelLabelName: "test-model"}}},
+			},
+			metricsMap: map[string]map[string]metrics.MetricValue{
+				"pod1": {
+					metrics.RealtimeNumRequestsRunning:      &metrics.SimpleMetricValue{Value: 5},
+					metrics.AvgGenerationThroughputToksPerS: &metrics.SimpleMetricValue{Value: math.NaN()},
+					metrics.KVCacheUsagePerc:                &metrics.SimpleMetricValue{Value: 0.5},
+				},
+				"pod2": {
+					metrics.RealtimeNumRequestsRunning:      &metrics.SimpleMetricValue{Value: 5},
+					metrics.AvgGenerationThroughputToksPerS: &metrics.SimpleMetricValue{Value: math.Inf(1)},
+					metrics.KVCacheUsagePerc:                &metrics.SimpleMetricValue{Value: 0.5},
+				},
+			},
+			expectTargetPod:        "",
+			expectMaxRequestCount:  5,
+			expectMaxThroughput:    1,
+			expectMaxFreeGPUUsage:  50,
+			expectPodRequestCounts: map[string]float64{"pod1": 5, "pod2": 5},
+			expectPodThroughputs:   map[string]float64{"pod1": 0, "pod2": 0},
+			expectPodFreeGpuUsage:  map[string]float64{"pod1": 50, "pod2": 50},
+		},
+		{
 			// pod1 has 8 running at 2.0 req/s → score=4s
 			// pod2 has 6 running at 0.3 req/s → score=20s
 			// ratio = 20/4 = 5.0 > 1.5 threshold → route to pod1 (lowest score)
