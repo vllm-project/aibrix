@@ -720,10 +720,13 @@ func routesWithoutPrompt(strategy types.RoutingAlgorithm) bool {
 func setPromptText(routingCtx *types.RoutingContext, requestID string, body []byte, multipart bool, strategy types.RoutingAlgorithm) {
 	if multipart {
 		routingCtx.Message, routingCtx.PrefixMatchText = "", ""
+		routingCtx.SetPrefixMedia(nil)
 		return
 	}
 	// A strategy that routes without reading the prompt does not need it built.
 	// Keep small requests eager to avoid the cost of a closure and synchronization.
+	// Media parts are only weighed by prefix-cache, which reads the prompt, so the
+	// deferred path does not record them.
 	if len(body) >= 64<<10 && pathWithoutQuery(routingCtx.ReqPath) == PathChatCompletions && !klog.V(4).Enabled() &&
 		routesWithoutPrompt(strategy) {
 		engine := routingCtx.Engine
@@ -735,6 +738,7 @@ func setPromptText(routingCtx *types.RoutingContext, requestID string, body []by
 	}
 	prompt := util.BuildPromptTextForEngine(requestID, body, routingCtx.Engine)
 	routingCtx.Message, routingCtx.PrefixMatchText = prompt.Plain, prompt.Key
+	routingCtx.SetPrefixMedia(prompt.Media)
 	logRequestPrompt(requestID, prompt.Plain)
 }
 
