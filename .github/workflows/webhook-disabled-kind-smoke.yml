@@ -1,0 +1,110 @@
+name: webhook-disabled-kind-smoke
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - fix/chart-webhook-disabled-controller-manager
+    paths:
+      - .github/workflows/webhook-disabled-kind-smoke.yml
+
+permissions:
+  contents: read
+
+jobs:
+  kind-smoke:
+    name: install chart with webhook disabled on kind
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: aibrix
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.19.0
+
+      - name: Install the chart from this branch with the webhook disabled
+        run: |
+          set -euo pipefail
+          helm install aibrix dist/chart \
+            --namespace aibrix-system \
+            --create-namespace \
+            --set webhook.enable=false
+          kubectl -n aibrix-system get all
+
+      - name: Assert the chart rendered no webhook requirement
+        run: |
+          set -euo pipefail
+          echo "### Rendered controller-manager pod spec" | tee -a "$GITHUB_STEP_SUMMARY"
+          kubectl -n aibrix-system get deploy aibrix-controller-manager -o yaml > deploy.yaml
+          if kubectl -n aibrix-system get secret aibrix-webhook-server-cert >/dev/null 2>&1; then
+            echo "FAIL: the webhook cert Secret exists although webhook.enable=false" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "ok: no aibrix-webhook-server-cert Secret" | tee -a "$GITHUB_STEP_SUMMARY"
+          if grep -q "9443" deploy.yaml; then
+            echo "FAIL: the deployment still exposes or references port 9443" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "ok: no 9443 port or cert volume in the deployment" | tee -a "$GITHUB_STEP_SUMMARY"
+          if grep -q "serving-certs" deploy.yaml; then
+            echo "FAIL: the deployment still mounts serving-certs" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "ok: no serving-certs volume mount" | tee -a "$GITHUB_STEP_SUMMARY"
+          if ! grep -q -- "--disable-webhook" deploy.yaml; then
+            echo "FAIL: the deployment does not pass --disable-webhook" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "ok: --disable-webhook is passed to the manager" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Wait for the controller-manager Deployment to become Available
+        run: |
+          set -euo pipefail
+          kubectl -n aibrix-system rollout status deploy/aibrix-controller-manager --timeout=300s
+          kubectl -n aibrix-system get deploy aibrix-controller-manager -o wide
+
+      - name: Collect manager logs and check every controller registered
+        run: |
+          set -euo pipefail
+          kubectl -n aibrix-system logs deploy/aibrix-controller-manager --tail=-1 > manager.log
+          kubectl -n aibrix-system describe deploy aibrix-controller-manager > deploy-describe.txt
+          kubectl -n aibrix-system get events --sort-by=.lastTimestamp > events.txt
+          echo "### Controllers that registered" | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -E "Starting Controller|Starting workers" manager.log | tee controllers.txt | tee -a "$GITHUB_STEP_SUMMARY" || true
+          count=$(grep -c "Starting Controller" manager.log || true)
+          echo "controller registrations: ${count}" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "${count}" -lt 3 ]; then
+            echo "FAIL: only ${count} controllers registered" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "### Certificate or webhook errors" | tee -a "$GITHUB_STEP_SUMMARY"
+          if grep -Ei "unable to load|serving-certs|certificate|tls: failed|failed to get webhook" manager.log > cert-errors.txt; then
+            cat cert-errors.txt | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "FAIL: the manager logged a certificate or webhook error" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "ok: no certificate or webhook error in the manager log" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "### Manager log tail" | tee -a "$GITHUB_STEP_SUMMARY"
+          tail -n 40 manager.log | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: webhook-disabled-kind-smoke-logs
+          path: |
+            manager.log
+            controllers.txt
+            cert-errors.txt
+            deploy.yaml
+            deploy-describe.txt
+            events.txt
+          if-no-files-found: warn
+
+# trigger
