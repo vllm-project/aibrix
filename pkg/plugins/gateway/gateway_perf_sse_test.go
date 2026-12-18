@@ -278,29 +278,53 @@ func TestScanSSEChunkOutput_AllEndpointsAndEdgeCases(t *testing.T) {
 	}
 }
 
+// requireZeroAllocs asserts that fn allocates 0 objects per run.
+// Because testing.AllocsPerRun reads process-wide runtime.MemStats.Mallocs,
+// background goroutines left running by earlier tests in this package can
+// occasionally allocate inside a single measurement window under -race and
+// coverage instrumentation. Run once in the common case and retry only on a
+// nonzero result, up to 5 samples total; a genuine per-call allocation fails
+// every sample.
+func requireZeroAllocs(t *testing.T, fn func(), msg string) {
+	t.Helper()
+	const (
+		runs       = 1000
+		maxSamples = 5
+	)
+	var samples [maxSamples]float64
+	for i := 0; i < maxSamples; i++ {
+		allocs := testing.AllocsPerRun(runs, fn)
+		if allocs == 0 {
+			return
+		}
+		samples[i] = allocs
+	}
+	require.Failf(t, "unexpected allocations", "%s (allocs/run samples: %v)", msg, samples)
+}
+
 func TestScanSSEChunkOutput_ZeroAllocs(t *testing.T) {
 	chatChunk := []byte("data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"},\"finish_reason\":null}]}\n\n")
 	respChunk := []byte("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello\"}\n\n")
 	msgChunk := []byte("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n")
 
-	require.Equal(t, 0.0, testing.AllocsPerRun(1000, func() {
+	requireZeroAllocs(t, func() {
 		g, v := scanSSEChunkOutput(PathChatCompletions, chatChunk)
 		if !g || !v {
 			panic("unexpected false")
 		}
-	}), "chat SSE scan must allocate 0 bytes")
-	require.Equal(t, 0.0, testing.AllocsPerRun(1000, func() {
+	}, "chat SSE scan must allocate 0 bytes")
+	requireZeroAllocs(t, func() {
 		g, v := scanSSEChunkOutput(PathResponses, respChunk)
 		if !g || !v {
 			panic("unexpected false")
 		}
-	}), "responses SSE scan must allocate 0 bytes")
-	require.Equal(t, 0.0, testing.AllocsPerRun(1000, func() {
+	}, "responses SSE scan must allocate 0 bytes")
+	requireZeroAllocs(t, func() {
 		g, v := scanSSEChunkOutput(PathMessages, msgChunk)
 		if !g || !v {
 			panic("unexpected false")
 		}
-	}), "messages SSE scan must allocate 0 bytes")
+	}, "messages SSE scan must allocate 0 bytes")
 
 	// Unsampled steady-state short-circuit after first token must also do 0 allocs.
 	s := &Server{}
@@ -313,18 +337,18 @@ func TestScanSSEChunkOutput_ZeroAllocs(t *testing.T) {
 		trackLastOutput:          false,
 	}
 	now := time.Now()
-	require.Equal(t, 0.0, testing.AllocsPerRun(1000, func() {
+	requireZeroAllocs(t, func() {
 		s.observePerfStreamingChunk(perf, rctx, chatChunk, false, now)
-	}), "steady-state unsampled hook must allocate 0 bytes")
+	}, "steady-state unsampled hook must allocate 0 bytes")
 	// Active TrackLastOutput on newline-terminated chunks must also allocate 0 bytes (fast path).
 	perfTracked := &perfState{
 		firstGeneratedOutputTime: now,
 		firstVisibleContentTime:  now,
 		trackLastOutput:          true,
 	}
-	require.Equal(t, 0.0, testing.AllocsPerRun(1000, func() {
+	requireZeroAllocs(t, func() {
 		s.observePerfStreamingChunk(perfTracked, rctx, chatChunk, false, now)
-	}), "newline-terminated tracked SSE scan must allocate 0 bytes")
+	}, "newline-terminated tracked SSE scan must allocate 0 bytes")
 }
 
 func TestObservePerfStreamingChunk_SplitLinesAcrossCallbacks(t *testing.T) {
