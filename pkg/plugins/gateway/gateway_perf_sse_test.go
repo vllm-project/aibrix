@@ -31,11 +31,13 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/constants"
 	routing "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/telemetry"
 	"github.com/vllm-project/aibrix/pkg/types"
+	"github.com/vllm-project/aibrix/pkg/utils"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -795,4 +797,253 @@ func gatherPerfHistogramCountWithLabels(t *testing.T, reg *prometheus.Registry, 
 		}
 	}
 	return count
+}
+
+func TestShouldScanStreamingChunk_SinglePassSemantics(t *testing.T) {
+	capEnabled := &perfResponseCapture{}
+	intermediate := []byte(`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,"model":"llama-3-8b","choices":[{"index":0,"delta":{"content":" hello"},"finish_reason":null}]}` + "\n\n")
+	usageTextOnly := []byte(`data: {"choices":[{"index":0,"delta":{"content":"check \"usage\" and \"metrics\" docs"}}]}` + "\n\n")
+	usageSpaced := []byte("data: {\"usage\" \t\n: {\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n")
+	metricsOnly := []byte(`data: {"metrics":{"queue_time_ms":2.5,"time_to_first_token_ms":14.0,"generation_time_ms":80.0,"mean_itl_ms":8.0}}` + "\n\n")
+	metricsSpaced := []byte("data: {\"metrics\"  : {\"queue_time_ms\":2.5}}\n\n")
+	metricsBeforeUsage := []byte(`data: {"metrics":{"time_to_first_token_ms":11.0},"usage":{"prompt_tokens":10,"completion_tokens":5}}` + "\n\n")
+	doneChunk := []byte("data: [DONE]\n\n")
+
+	scan, hasUsage, mOnly := shouldScanStreamingChunk(intermediate, false, nil)
+	require.False(t, scan)
+	require.False(t, hasUsage)
+	require.False(t, mOnly)
+
+	scan, hasUsage, mOnly = shouldScanStreamingChunk(intermediate, false, capEnabled)
+	require.False(t, scan)
+	require.False(t, hasUsage)
+	require.False(t, mOnly)
+
+	scan, hasUsage, mOnly = shouldScanStreamingChunk(usageTextOnly, false, capEnabled)
+	require.False(t, scan)
+	require.False(t, hasUsage)
+	require.False(t, mOnly)
+
+	scan, hasUsage, mOnly = shouldScanStreamingChunk(usageSpaced, false, capEnabled)
+	require.True(t, scan)
+	require.True(t, hasUsage)
+	require.False(t, mOnly)
+
+	// Standalone "metrics" without "usage": ignored when capture==nil, captured as metricsOnly when capture!=nil.
+	scan, hasUsage, mOnly = shouldScanStreamingChunk(metricsOnly, false, nil)
+	require.False(t, scan)
+	require.False(t, hasUsage)
+	require.False(t, mOnly)
+	scan, hasUsage, mOnly = shouldScanStreamingChunk(metricsOnly, false, capEnabled)
+	require.True(t, scan)
+	require.False(t, hasUsage)
+	require.True(t, mOnly)
+
+	scan, hasUsage, mOnly = shouldScanStreamingChunk(metricsSpaced, false, capEnabled)
+	require.True(t, scan)
+	require.False(t, hasUsage)
+	require.True(t, mOnly)
+
+	// "metrics" preceding "usage" in the same chunk must NOT set metricsOnly=true.
+	scan, hasUsage, mOnly = shouldScanStreamingChunk(metricsBeforeUsage, false, capEnabled)
+	require.True(t, scan)
+	require.True(t, hasUsage)
+	require.False(t, mOnly)
+
+	scan, hasUsage, mOnly = shouldScanStreamingChunk(doneChunk, true, capEnabled)
+	require.True(t, scan)
+	require.False(t, hasUsage)
+	require.False(t, mOnly)
+
+	// End-to-end streaming: standalone "metrics" frame followed by a second valid "metrics" frame
+	// replaces the earlier engineNative value cleanly.
+	reqID := "req-two-metrics-frames"
+	defer streamBuffers.Delete(reqID)
+	defer streamUsage.Delete(reqID)
+	var cap perfResponseCapture
+	frame1 := []byte("data: {\"metrics\" : {\"queue_time_ms\":1.5,\"time_to_first_token_ms\":10.0,\"generation_time_ms\":40.0,\"mean_itl_ms\":4.0}}\n\n")
+	frame2 := []byte("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":8,\"total_tokens\":20},\"metrics\":{\"queue_time_ms\":3.0,\"time_to_first_token_ms\":18.5,\"generation_time_ms\":95.0,\"mean_itl_ms\":9.5}}\ndata: [DONE]\n\n")
+
+	_, final1, errResp := processStreamingResponseWithCapture(reqID, frame1, false, &cap)
+	require.Nil(t, errResp)
+	require.False(t, final1)
+	require.NotNil(t, cap.engineNative)
+	require.InDelta(t, 10.0, cap.engineNative.TimeToFirstTokenMs, 1e-6)
+
+	usage2, final2, errResp := processStreamingResponseWithCapture(reqID, frame2, true, &cap)
+	require.Nil(t, errResp)
+	require.True(t, final2)
+	require.Equal(t, int64(12), usage2.PromptTokens)
+	require.Equal(t, int64(8), usage2.CompletionTokens)
+	require.NotNil(t, cap.engineNative)
+	require.InDelta(t, 3.0, cap.engineNative.QueueTimeMs, 1e-6)
+	require.InDelta(t, 18.5, cap.engineNative.TimeToFirstTokenMs, 1e-6)
+	require.InDelta(t, 95.0, cap.engineNative.GenerationTimeMs, 1e-6)
+	require.InDelta(t, 9.5, cap.engineNative.MeanITLMs, 1e-6)
+
+	// Standalone "metrics" frame followed by a usage-only frame (and Anthropic message_delta)
+	// must preserve the earlier engineNative value via engineNativeBuf in-place writeback.
+	reqIDPreserve := "req-metrics-then-usage-only"
+	defer streamBuffers.Delete(reqIDPreserve)
+	defer streamUsage.Delete(reqIDPreserve)
+	var capPreserve perfResponseCapture
+	_, finalA, errResp := processStreamingResponseWithCapture(reqIDPreserve, frame1, false, &capPreserve)
+	require.Nil(t, errResp)
+	require.False(t, finalA)
+	require.NotNil(t, capPreserve.engineNative)
+	usageOnlyFrame := []byte("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":6,\"total_tokens\":26}}\ndata: [DONE]\n\n")
+	usageB, finalB, errResp := processStreamingResponseWithCapture(reqIDPreserve, usageOnlyFrame, true, &capPreserve)
+	require.Nil(t, errResp)
+	require.True(t, finalB)
+	require.Equal(t, int64(20), usageB.PromptTokens)
+	require.NotNil(t, capPreserve.engineNative)
+	require.InDelta(t, 10.0, capPreserve.engineNative.TimeToFirstTokenMs, 1e-6)
+	require.InDelta(t, 40.0, capPreserve.engineNative.GenerationTimeMs, 1e-6)
+
+	// Anthropic message_delta must also retain previously captured engineNative metrics.
+	reqIDAnth := "req-metrics-then-anthropic-delta"
+	defer streamBuffers.Delete(reqIDAnth)
+	defer streamUsage.Delete(reqIDAnth)
+	var capAnth perfResponseCapture
+	_, _, errResp = processStreamingResponseWithCapture(reqIDAnth, frame1, false, &capAnth)
+	require.Nil(t, errResp)
+	anthDelta := []byte("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":9}}\n\n")
+	usageC, finalC, errResp := processStreamingResponseWithCapture(reqIDAnth, anthDelta, true, &capAnth)
+	require.Nil(t, errResp)
+	require.True(t, finalC)
+	require.Equal(t, int64(9), usageC.CompletionTokens)
+	require.NotNil(t, capAnth.engineNative)
+	require.InDelta(t, 10.0, capAnth.engineNative.TimeToFirstTokenMs, 1e-6)
+}
+
+func TestShouldScanStreamingChunk_ZeroAllocs(t *testing.T) {
+	capEnabled := &perfResponseCapture{}
+	chunk := []byte(`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,"model":"llama-3-8b","choices":[{"index":0,"delta":{"content":" token"},"finish_reason":null}]}` + "\n\n")
+	requireZeroAllocs(t, func() {
+		scan, _, _ := shouldScanStreamingChunk(chunk, false, capEnabled)
+		if scan {
+			t.Fatal("unexpected scan")
+		}
+	}, "shouldScanStreamingChunk must not allocate on intermediate streaming chunks")
+}
+
+func TestObservePerfStreamingChunk_ScanDoneEdgeCases(t *testing.T) {
+	s := &Server{}
+	rctx := types.NewRoutingContext(context.Background(), "least-request", "m1", "", "req-scandone", "")
+	defer rctx.Delete()
+	rctx.ReqPath = PathChatCompletions
+
+	roleChunk := []byte(`data: {"choices":[{"delta":{"role":"assistant","content":""}}]}` + "\n\n")
+	reasonChunk := []byte(`data: {"choices":[{"delta":{"reasoning_content":"think"}}]}` + "\n\n")
+	visChunk1 := []byte(`data: {"choices":[{"delta":{"content":"hello"}}]}` + "\n\n")
+	visChunk2 := []byte(`data: {"choices":[{"delta":{"content":" world"}}]}` + "\n\n")
+
+	t1 := time.Now().Add(-50 * time.Millisecond)
+	t2 := t1.Add(10 * time.Millisecond)
+	t3 := t1.Add(25 * time.Millisecond)
+
+	t.Run("unsampled no-sink stops after reasoning-only first output", func(t *testing.T) {
+		p := &perfState{sampledSet: true, sampled: false, trackLastOutput: false, sinkSampled: false}
+		require.False(t, s.observePerfStreamingChunk(p, rctx, roleChunk, false, t1))
+		require.False(t, p.scanDone)
+		require.True(t, s.observePerfStreamingChunk(p, rctx, reasonChunk, false, t2))
+		require.True(t, p.scanDone)
+		require.Equal(t, t2, p.firstGeneratedOutputTime)
+		require.True(t, p.firstVisibleContentTime.IsZero())
+		// Subsequent call short-circuits immediately.
+		require.True(t, s.observePerfStreamingChunk(p, rctx, visChunk1, false, t3))
+		require.True(t, p.firstVisibleContentTime.IsZero())
+	})
+
+	t.Run("sampled sink stays armed until delayed visible content arrives", func(t *testing.T) {
+		p := &perfState{sampledSet: true, sampled: true, trackLastOutput: false, sinkSampled: true}
+		require.False(t, s.observePerfStreamingChunk(p, rctx, reasonChunk, false, t1))
+		require.False(t, p.scanDone)
+		require.Equal(t, t1, p.firstGeneratedOutputTime)
+		require.True(t, p.firstVisibleContentTime.IsZero())
+
+		require.True(t, s.observePerfStreamingChunk(p, rctx, visChunk1, false, t2))
+		require.True(t, p.scanDone)
+		require.Equal(t, t2, p.firstVisibleContentTime)
+	})
+
+	t.Run("trackLastOutput or pairedValidationMode never sets scanDone", func(t *testing.T) {
+		p := &perfState{sampledSet: true, sampled: true, trackLastOutput: true, sinkSampled: false}
+		require.False(t, s.observePerfStreamingChunk(p, rctx, reasonChunk, false, t1))
+		require.False(t, s.observePerfStreamingChunk(p, rctx, visChunk1, false, t2))
+		require.False(t, s.observePerfStreamingChunk(p, rctx, visChunk2, false, t3))
+		require.False(t, p.scanDone)
+		require.Equal(t, t1, p.firstGeneratedOutputTime)
+		require.Equal(t, t2, p.firstVisibleContentTime)
+		require.Equal(t, t3, p.lastGeneratedOutputTime)
+
+		// Also verify through handleResponseBody with processState.perfScanDone pointer.
+		scanDone := false
+		req := &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_ResponseBody{
+				ResponseBody: &extProcPb.HttpBody{Body: visChunk2, EndOfStream: false},
+			},
+		}
+		_, _, _ = s.handleResponseBody(context.Background(), rctx, "req-scandone-2", req, utils.User{}, 0, "m1", true, false, nil, p, &scanDone)
+		require.False(t, scanDone)
+		require.False(t, p.scanDone)
+		require.True(t, p.lastGeneratedOutputTime.After(t3) || p.lastGeneratedOutputTime.Equal(t3))
+	})
+}
+
+func TestExtractUsageCacheDetailsAndEngineMetrics_SinglePass(t *testing.T) {
+	// OpenAI prompt_tokens_details.cached_tokens must win over input_tokens_details and Anthropic fields
+	// regardless of JSON key ordering.
+	usageJSON := []byte(`{"input_tokens_details":{"cached_tokens":50},"cache_read_input_tokens":20,"prompt_tokens_details":{"cached_tokens":128}}`)
+	var cap perfResponseCapture
+	extractUsageCacheDetails(gjson.ParseBytes(usageJSON), &cap)
+	require.True(t, cap.hasCachedTokens)
+	require.Equal(t, int64(128), cap.cachedTokens)
+	require.False(t, cap.disjointCacheInputTokens)
+
+	// Anthropic disjoint fields both extracted in one pass.
+	anthJSON := []byte(`{"input_tokens":100,"cache_read_input_tokens":40,"cache_creation_input_tokens":15}`)
+	var capAnth perfResponseCapture
+	extractUsageCacheDetails(gjson.ParseBytes(anthJSON), &capAnth)
+	require.True(t, capAnth.hasCachedTokens)
+	require.Equal(t, int64(40), capAnth.cachedTokens)
+	require.True(t, capAnth.hasCacheCreationTokens)
+	require.Equal(t, int64(15), capAnth.cacheCreationTokens)
+	require.True(t, capAnth.disjointCacheInputTokens)
+
+	// Spaced "metrics" key and duplicate-key first-wins semantics (invalid first value does not fall through).
+	metricsJSON := []byte(`{"metrics" : {"queue_time_ms":-1,"queue_time_ms":9.0,"time_to_first_token_ms":12.5,"time_to_first_token_ms":99.0,"generation_time_ms":50.0}}`)
+	var capEng perfResponseCapture
+	extractEngineNativeMetrics(metricsJSON, &capEng)
+	require.NotNil(t, capEng.engineNative)
+	require.False(t, capEng.engineNative.HasQueueTimeMs)
+	require.True(t, capEng.engineNative.HasTimeToFirstTokenMs)
+	require.InDelta(t, 12.5, capEng.engineNative.TimeToFirstTokenMs, 1e-6)
+	require.True(t, capEng.engineNative.HasGenerationTimeMs)
+	require.InDelta(t, 50.0, capEng.engineNative.GenerationTimeMs, 1e-6)
+}
+
+func BenchmarkShouldScanStreamingChunk(b *testing.B) {
+	capEnabled := &perfResponseCapture{}
+	intermediate := []byte(`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,"model":"llama-3-8b","choices":[{"index":0,"delta":{"content":" hello"},"finish_reason":null}]}` + "\n\n")
+	finalChunk := []byte(`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,"model":"llama-3-8b","choices":[],"usage":{"prompt_tokens":128,"completion_tokens":50,"total_tokens":178}}` + "\n\ndata: [DONE]\n\n")
+
+	b.Run("Intermediate_Off", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			shouldScanStreamingChunk(intermediate, false, nil)
+		}
+	})
+	b.Run("Intermediate_On", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			shouldScanStreamingChunk(intermediate, false, capEnabled)
+		}
+	})
+	b.Run("Final_On", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			shouldScanStreamingChunk(finalChunk, false, capEnabled)
+		}
+	})
 }

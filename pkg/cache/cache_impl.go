@@ -357,18 +357,27 @@ func (c *Store) GetPodRunningRequestsApprox(pod *v1.Pod) (int64, bool) {
 	if c == nil || pod == nil {
 		return 0, false
 	}
-	podKey := utils.GeneratePodKey(pod.Namespace, pod.Name)
+	return c.GetPodRunningRequestsApproxByKey(utils.GeneratePodKey(pod.Namespace, pod.Name))
+}
+
+// GetPodRunningRequestsApproxByKey returns the approximate running-request count
+// for a single pod identified by a precomputed utils.GeneratePodKey string,
+// avoiding key allocation and deferring time.Now() unless remote-gateway
+// running-request snapshots are configured.
+func (c *Store) GetPodRunningRequestsApproxByKey(podKey string) (int64, bool) {
+	if c == nil || podKey == "" {
+		return 0, false
+	}
 	metaPod, ok := c.metaPods.Load(podKey)
 	if !ok {
 		return 0, false
 	}
 	count := int64(atomic.LoadInt32(&metaPod.runningRequests))
-	now := c.snapshotNow()
 	if reader := c.remoteRunningReader.Load(); reader != nil {
-		remote, _ := reader.freshCount(podKey, now)
+		remote, _ := reader.freshCount(podKey, c.snapshotNow())
 		count = addSaturatedInt64(count, remote)
 	} else if snap := c.gatewayRemoteRunning.Load(); snap != nil {
-		count = addSaturatedInt64(count, snap.freshCount(podKey, now))
+		count = addSaturatedInt64(count, snap.freshCount(podKey, c.snapshotNow()))
 	}
 	return count, true
 }

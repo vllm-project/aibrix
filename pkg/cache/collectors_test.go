@@ -1459,3 +1459,111 @@ func TestReadyReplicasCollector_InitUnregisterAndConcurrentBaseModelRace(t *test
 		return registry.Register(newReadyReplicasCollector(NewForTest())) == nil
 	}, time.Second, 10*time.Millisecond)
 }
+
+func TestResolvePodTelemetry_ParityWithIndividualResolvers(t *testing.T) {
+	store := NewForTest()
+
+	aggPod := makeReadyReplicasPod("agg-pod", "m-agg", "10.0.0.10", true, map[string]string{
+		constants.ModelLabelEngine: "vllm",
+	})
+	aggPod.Spec.NodeSelector = map[string]string{"cloud.google.com/gke-accelerator": "nvidia-l4"}
+	store.addPod(aggPod)
+
+	pdPod := makeReadyReplicasPod("pd-pod", "m-pd", "10.0.0.11", true, map[string]string{
+		constants.ModelLabelEngine: "sglang",
+		"role-name":                "decode",
+	})
+	store.addPod(pdPod)
+
+	claimModel := "claim-sglang"
+	store.setModelClaim(&modelv1alpha1.ModelClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "mc-tp4", Namespace: "default"},
+		Spec: modelv1alpha1.ModelClaimSpec{
+			ModelName: &claimModel,
+			Engine:    "sglang",
+			EngineConfig: &modelv1alpha1.ModelClaimEngineConfig{
+				Args: map[string]string{"--tp": "4"},
+			},
+		},
+	})
+	claimPod := newModelClaimMetricsTestPod("claim-bundle-pod")
+	claimPod.Labels[constants.ModelLabelEngine] = "vllm"
+	setMetricsTestBinding(claimPod, "mc-tp4", claimModel, 8000, "active")
+	store.addPod(claimPod)
+
+	// Scrape-confirmed detectedEngineType() path (!claimFetched branch) and unwatched ModelClaim path.
+	unwatchedModel := "claim-unwatched"
+	scrapePod := newModelClaimMetricsTestPod("claim-scrape-pod")
+	scrapePod.Labels[constants.ModelLabelEngine] = "vllm"
+	setMetricsTestBinding(scrapePod, "mc-tp4", claimModel, 8000, "active")
+	setMetricsTestBinding(scrapePod, "mc-unwatched", unwatchedModel, 8001, "active")
+	store.addPod(scrapePod)
+	scrapeMeta, ok := store.metaPods.Load(utils.GeneratePodKey(scrapePod.Namespace, scrapePod.Name))
+	require.True(t, ok)
+	scrapeMeta.claimMetrics[claimModel].detectedEngine = "sglang"
+
+	// Node GPU label resolver path.
+	stop := make(chan struct{})
+	defer close(stop)
+	kubeClient := fake.NewSimpleClientset(&v1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "gpu-node-bundle",
+			Labels: map[string]string{"nvidia.com/gpu.product": "NVIDIA-H100-80GB-HBM3"},
+		},
+	})
+	store.nodeGPUTypes = newNodeGPUTypeResolver(kubeClient, stop)
+	nodePod := makeReadyReplicasPod("node-gpu-pod", "m-node", "10.0.0.13", true, map[string]string{
+		constants.ModelLabelEngine: "vllm",
+	})
+	nodePod.Spec.NodeName = "gpu-node-bundle"
+	store.addPod(nodePod)
+	require.Eventually(t, func() bool {
+		return store.ResolvedPodGPUType(nodePod) == "nvidia-h100-80gb-hbm3"
+	}, 2*time.Second, 10*time.Millisecond)
+
+	untrackedPod := makeReadyReplicasPod("untracked-pod", "m-untracked", "10.0.0.12", true, map[string]string{
+		constants.ModelLabelEngine: "vllm",
+	})
+
+	cases := []struct {
+		name  string
+		pod   *v1.Pod
+		key   string
+		model string
+	}{
+		{name: "aggregated cached", pod: aggPod, key: utils.GeneratePodKey(aggPod.Namespace, aggPod.Name), model: "m-agg"},
+		{name: "aggregated empty key", pod: aggPod, key: "", model: "m-agg"},
+		{name: "pd disaggregated", pod: pdPod, key: utils.GeneratePodKey(pdPod.Namespace, pdPod.Name), model: "m-pd"},
+		{name: "model claim override", pod: claimPod, key: utils.GeneratePodKey(claimPod.Namespace, claimPod.Name), model: claimModel},
+		{name: "model claim scrape-confirmed", pod: scrapePod, key: utils.GeneratePodKey(scrapePod.Namespace, scrapePod.Name), model: claimModel},
+		{name: "model claim unwatched", pod: scrapePod, key: utils.GeneratePodKey(scrapePod.Namespace, scrapePod.Name), model: unwatchedModel},
+		{name: "node gpu resolver", pod: nodePod, key: utils.GeneratePodKey(nodePod.Namespace, nodePod.Name), model: "m-node"},
+		{name: "untracked fallback", pod: untrackedPod, key: utils.GeneratePodKey(untrackedPod.Namespace, untrackedPod.Name), model: "m-untracked"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, sc, gpu, mode := store.ResolvePodTelemetry(tc.pod, tc.key, tc.model)
+			wantEng := store.ResolvedPodEngine(tc.pod, tc.model)
+			wantSC := store.ResolvedPodServingConfig(tc.pod, tc.model, wantEng)
+			wantGPU := store.ResolvedPodGPUType(tc.pod)
+			wantMode := PodRequestDeploymentMode(tc.pod)
+			require.Equal(t, wantEng, eng)
+			require.Equal(t, wantSC, sc)
+			require.Equal(t, wantGPU, gpu)
+			require.Equal(t, wantMode, mode)
+		})
+	}
+
+	var nilStore *Store
+	eng, sc, gpu, mode := nilStore.ResolvePodTelemetry(aggPod, "", "m-agg")
+	require.Equal(t, "vllm", eng)
+	require.Equal(t, PodServingConfig(aggPod, "vllm"), sc)
+	require.Equal(t, "nvidia-l4", gpu)
+	require.Equal(t, TelemetryDeploymentModeAggregated, mode)
+
+	eng, sc, gpu, mode = store.ResolvePodTelemetry(nil, "", "m-agg")
+	require.Equal(t, TelemetryUnknownLabel, eng)
+	require.Equal(t, TelemetryUnattributedServingConfig, sc)
+	require.Equal(t, TelemetryUnknownLabel, gpu)
+	require.Equal(t, TelemetryDeploymentModeAggregated, mode)
+}

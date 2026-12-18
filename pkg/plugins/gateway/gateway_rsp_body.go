@@ -304,7 +304,8 @@ func parseSSEUsage(jsonBytes []byte, previous TokenUsage, prevCapture *perfRespo
 	// Anthropic streams split usage between message_start.message.usage and
 	// message_delta.usage. Deltas are cumulative and may omit input_tokens;
 	// preserve absent counts while allowing an explicitly reported zero to replace them.
-	if prevCapture != nil {
+	if prevCapture != nil && prevCapture.engineNative != nil {
+		capture.engineNativeBuf = *prevCapture.engineNative
 		capture.engineNative = prevCapture.engineNative
 	}
 	eventType := gjson.GetBytes(jsonBytes, "type").String()
@@ -394,13 +395,13 @@ func reuseOrNewEmptyResponseBody(slot **extProcPb.ProcessingResponse) *extProcPb
 // does not finalize cache bookkeeping or release routerCtx. Process owns that
 // lifecycle and keeps the context valid until its final deferred cleanup.
 func (s *Server) HandleResponseBody(ctx context.Context, routerCtx *types.RoutingContext, requestID string, req *extProcPb.ProcessingRequest, user utils.User, rpm int64, model string, stream bool, hasCompleted bool) (*extProcPb.ProcessingResponse, bool, TokenUsage) {
-	return s.handleResponseBody(ctx, routerCtx, requestID, req, user, rpm, model, stream, hasCompleted, nil, nil)
+	return s.handleResponseBody(ctx, routerCtx, requestID, req, user, rpm, model, stream, hasCompleted, nil, nil, nil)
 }
 
 // handleResponseBody implements HandleResponseBody, lazily initializing and
 // reusing *passThroughSlot (when passThroughSlot is non-nil) for unchanged
 // pass-through chunks that emit no headers or body edits.
-func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.RoutingContext, requestID string, req *extProcPb.ProcessingRequest, user utils.User, rpm int64, model string, stream bool, hasCompleted bool, passThroughSlot **extProcPb.ProcessingResponse, perf *perfState) (*extProcPb.ProcessingResponse, bool, TokenUsage) {
+func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.RoutingContext, requestID string, req *extProcPb.ProcessingRequest, user utils.User, rpm int64, model string, stream bool, hasCompleted bool, passThroughSlot **extProcPb.ProcessingResponse, perf *perfState, perfScanDone *bool) (*extProcPb.ProcessingResponse, bool, TokenUsage) {
 	if routerCtx == nil {
 		return util.GenerateErrorResponse(
 			envoyTypePb.StatusCode_InternalServerError,
@@ -439,7 +440,11 @@ func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.Routin
 			complete = true
 			return streamRes, complete, usage
 		}
-		s.observePerfStreamingChunk(perf, routerCtx, b.ResponseBody.GetBody(), b.ResponseBody.EndOfStream, arrival)
+		if perf != nil && (perfScanDone == nil || !*perfScanDone) {
+			if s.observePerfStreamingChunk(perf, routerCtx, b.ResponseBody.GetBody(), b.ResponseBody.EndOfStream, arrival) && perfScanDone != nil {
+				*perfScanDone = true
+			}
+		}
 		if !final {
 			// Usage seen so far is a running count; account for it once the stream ends.
 			usage = TokenUsage{}

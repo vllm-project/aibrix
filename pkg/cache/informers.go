@@ -463,8 +463,11 @@ func (c *Store) addPodLocked(pod *v1.Pod, claimMetrics map[string]*modelClaimMet
 	}
 
 	c.bufferPod.claimMetrics = claimMetrics
-	c.bufferPod.servingConfig = PodServingConfig(pod, PodEngineType(pod, ""))
+	baseEngine := PodEngineType(pod, "")
+	c.bufferPod.baseEngine = baseEngine
+	c.bufferPod.servingConfig = PodServingConfig(pod, baseEngine)
 	c.bufferPod.specGPUType = utils.PodGPUTypeFromSpec(pod)
+	c.bufferPod.requestDeploymentMode = PodRequestDeploymentMode(pod)
 
 	// A pod key that was deleted moments ago (a transient health-check flap on a
 	// busy pod, or the delete+re-add updatePod does for every in-place K8s pod

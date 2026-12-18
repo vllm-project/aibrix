@@ -183,8 +183,13 @@ type processState struct {
 	completed          bool
 	trackedModel       string
 	// perf holds opt-in per-stream performance telemetry bookkeeping.
-	// Allocated in Server.Process only when s.perfCollector != nil.
+	// Acquired from perfStatePool in Server.Process only when s.perfCollector != nil.
 	perf *perfState
+	// perfArrived and perfScanDone mirror terminal per-stream telemetry guards
+	// directly on processState so steady-state ext_proc callbacks short-circuit
+	// without dereferencing *perfState. Both start true when telemetry is disabled.
+	perfArrived  bool
+	perfScanDone bool
 	// recvCh carries the result of the srv.Recv() this stream already has in
 	// flight. It is kept across processOnce calls because a call can return
 	// without consuming its message (PD fail-fast), and ext_proc requires that
@@ -488,14 +493,17 @@ func (s *Server) Process(srv extProcPb.ExternalProcessor_ProcessServer) (err err
 	}
 
 	var perf *perfState
-	if s.perfCollector != nil {
-		perf = &perfState{}
+	perfDisabled := s.perfCollector == nil
+	if !perfDisabled {
+		perf = acquirePerfState()
 	}
 	st := &processState{
-		ctx:       srv.Context(),
-		requestID: requestID,
-		rootSpan:  rootSpan,
-		perf:      perf,
+		ctx:          srv.Context(),
+		requestID:    requestID,
+		rootSpan:     rootSpan,
+		perf:         perf,
+		perfArrived:  perfDisabled,
+		perfScanDone: perfDisabled,
 	}
 
 	metrics.IncGaugeMetric(metrics.GatewayInFlight, metrics.GetMetricHelp(metrics.GatewayInFlight), []string{"gateway_pod"}, podName)
@@ -515,6 +523,10 @@ func (s *Server) Process(srv extProcPb.ExternalProcessor_ProcessServer) (err err
 		// Fallback for arrivals that ended before finishRequestCount (e.g. early
 		// rejections or nil routerCtx). Must run before st.routerCtx.Delete().
 		s.recordPerfCompletionOnce(st, TokenUsage{}, false)
+		if st.perf != nil {
+			releasePerfState(st.perf)
+			st.perf = nil
+		}
 		requestBuffers.Delete(st.requestID)
 		streamBuffers.Delete(st.requestID)
 		streamUsage.Delete(st.requestID)
@@ -907,7 +919,7 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 			resp = s.handleErrorResponseBody(st, req.GetResponseBody())
 		} else {
 			var usage TokenUsage
-			resp, st.completed, usage = s.handleResponseBody(st.ctx, st.routerCtx, st.requestID, req, st.user, st.rpm, st.model, st.stream, st.completed, &st.emptyRespBodyResp, s.perfStreamState(st))
+			resp, st.completed, usage = s.handleResponseBody(st.ctx, st.routerCtx, st.requestID, req, st.user, st.rpm, st.model, st.stream, st.completed, &st.emptyRespBodyResp, s.perfStreamState(st), &st.perfScanDone)
 			if st.completed {
 				latchResponseBodyErrorStatus(st, resp)
 				s.finishRequestTrace(st, usage)

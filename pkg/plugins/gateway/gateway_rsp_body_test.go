@@ -3009,7 +3009,7 @@ func TestRoutingContext_RespError(t *testing.T) {
 				ResponseBody: &extProcPb.HttpBody{Body: []byte(`{"model":"m1"`), EndOfStream: false},
 			},
 		}
-		midResp, complete, _ := s.handleResponseBody(context.Background(), midCtx, "req-mid", midReq, utils.User{}, 0, "m1", false, false, &slot, nil)
+		midResp, complete, _ := s.handleResponseBody(context.Background(), midCtx, "req-mid", midReq, utils.User{}, 0, "m1", false, false, &slot, nil, nil)
 		require.NotNil(t, midResp)
 		require.Nil(t, midResp.GetImmediateResponse())
 		require.False(t, complete)
@@ -3024,7 +3024,7 @@ func TestRoutingContext_RespError(t *testing.T) {
 				ResponseBody: &extProcPb.HttpBody{Body: []byte(`not-json`), EndOfStream: true},
 			},
 		}
-		badResp, complete, _ := s.handleResponseBody(context.Background(), badJSONCtx, "req-badjson", badReq, utils.User{}, 0, "m1", false, false, nil, nil)
+		badResp, complete, _ := s.handleResponseBody(context.Background(), badJSONCtx, "req-badjson", badReq, utils.User{}, 0, "m1", false, false, nil, nil, nil)
 		require.NotNil(t, badResp.GetImmediateResponse())
 		require.True(t, complete)
 		require.True(t, badJSONCtx.RespError)
@@ -3041,7 +3041,7 @@ func TestRoutingContext_RespError(t *testing.T) {
 				},
 			},
 		}
-		fakeResp, complete, _ := s.handleResponseBody(context.Background(), fake200Ctx, "req-fake200", fakeReq, utils.User{}, 0, "m1", false, false, nil, nil)
+		fakeResp, complete, _ := s.handleResponseBody(context.Background(), fake200Ctx, "req-fake200", fakeReq, utils.User{}, 0, "m1", false, false, nil, nil, nil)
 		require.NotNil(t, fakeResp.GetImmediateResponse())
 		require.True(t, complete)
 		require.True(t, fake200Ctx.RespError)
@@ -3061,7 +3061,7 @@ func TestRoutingContext_RespError(t *testing.T) {
 				},
 			},
 		}
-		resp, complete, _ := s.handleResponseBody(context.Background(), rctx, "req-sse-err", errChunk, utils.User{}, 0, "m1", true, false, nil, nil)
+		resp, complete, _ := s.handleResponseBody(context.Background(), rctx, "req-sse-err", errChunk, utils.User{}, 0, "m1", true, false, nil, nil, nil)
 		require.NotNil(t, resp.GetImmediateResponse())
 		require.True(t, complete)
 		require.True(t, rctx.RespError)

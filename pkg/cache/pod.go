@@ -47,8 +47,10 @@ type Pod struct {
 	gatewayMetricLabels     []string
 
 	// Telemetry metadata derived once from the Pod spec on add/update.
-	servingConfig string
-	specGPUType   string
+	baseEngine            string
+	servingConfig         string
+	specGPUType           string
+	requestDeploymentMode string
 
 	// Realtime statstistic
 	runningRequests        int32 // Realtime running requests counter.
@@ -208,6 +210,101 @@ func PodRequestDeploymentMode(pod *v1.Pod) string {
 }
 
 var _ PodTelemetryResolver = (*Store)(nil)
+
+// ResolvePodTelemetry resolves (engine, servingConfig, gpuType, deploymentMode)
+// for (pod, modelName) in a single cache lookup using a precomputed podKey
+// (from utils.GeneratePodKey), avoiding repeated key allocations and pod-label
+// scans on the per-request completion hot path.
+func (c *Store) ResolvePodTelemetry(pod *v1.Pod, podKey, modelName string) (engine, servingConfig, gpuType, deploymentMode string) {
+	if pod == nil {
+		return TelemetryUnknownLabel, TelemetryUnattributedServingConfig, TelemetryUnknownLabel, TelemetryDeploymentModeAggregated
+	}
+	if c == nil {
+		engine = PodEngineType(pod, "")
+		return engine, PodServingConfig(pod, engine), PodGPUType(pod), PodRequestDeploymentMode(pod)
+	}
+	if podKey == "" {
+		podKey = utils.GeneratePodKey(pod.Namespace, pod.Name)
+	}
+	metaPod, _ := c.metaPods.Load(podKey)
+	engine, servingConfig = c.resolvePodEngineAndConfig(pod, metaPod, modelName)
+	gpuType = c.resolvePodGPUType(pod, metaPod)
+	if metaPod != nil && metaPod.requestDeploymentMode != "" {
+		deploymentMode = metaPod.requestDeploymentMode
+	} else {
+		deploymentMode = PodRequestDeploymentMode(pod)
+	}
+	return engine, servingConfig, gpuType, deploymentMode
+}
+
+func (c *Store) resolvePodEngineAndConfig(pod *v1.Pod, metaPod *Pod, modelName string) (engine, servingConfig string) {
+	var target *modelClaimMetricsTarget
+	if metaPod != nil && modelName != "" {
+		target = metaPod.claimMetrics[modelName]
+	}
+
+	var (
+		claimFetched bool
+		claimEngine  string
+		claimArgs    map[string]string
+		claimWatched bool
+	)
+	if target != nil {
+		if detected := target.detectedEngineType(); detected != "" {
+			engine = detected
+		} else if target.binding.Claim != "" {
+			claimEngine, claimArgs, claimWatched = c.modelClaims.claimEngineConfig(pod.Namespace + "/" + target.binding.Claim)
+			claimFetched = true
+			if claimWatched && claimEngine != "" {
+				engine = claimEngine
+			}
+		}
+	}
+	if engine == "" {
+		if metaPod != nil && metaPod.baseEngine != "" {
+			engine = metaPod.baseEngine
+		} else {
+			engine = PodEngineType(pod, "")
+		}
+	}
+
+	if target != nil && target.binding.Claim != "" {
+		if !claimFetched {
+			claimEngine, claimArgs, claimWatched = c.modelClaims.claimEngineConfig(pod.Namespace + "/" + target.binding.Claim)
+		}
+		if claimWatched {
+			effectiveEngine := engine
+			if effectiveEngine == "" || effectiveEngine == TelemetryUnknownLabel {
+				effectiveEngine = claimEngine
+			}
+			if cfg, ok := utils.ServingConfigFromArgsMap(claimArgs, effectiveEngine); ok {
+				servingConfig = cfg
+			}
+		}
+	}
+	if servingConfig == "" && metaPod != nil && metaPod.servingConfig != "" && (engine == "" || engine == metaPod.baseEngine) {
+		servingConfig = metaPod.servingConfig
+	}
+	if servingConfig == "" {
+		servingConfig = PodServingConfig(pod, engine)
+	}
+	return engine, servingConfig
+}
+
+func (c *Store) resolvePodGPUType(pod *v1.Pod, metaPod *Pod) string {
+	if pod.Spec.NodeName != "" && c.nodeGPUTypes != nil {
+		if gpu := c.nodeGPUTypes.Lookup(pod.Spec.NodeName); gpu != "" {
+			return gpu
+		}
+	}
+	if metaPod != nil {
+		if metaPod.specGPUType != "" {
+			return metaPod.specGPUType
+		}
+		return TelemetryUnknownLabel
+	}
+	return PodGPUType(pod)
+}
 
 // ResolvedPodEngine returns the resolved engine type for (pod, modelName):
 //  1. For a ModelClaim binding: scrape-confirmed engine (only when /metrics

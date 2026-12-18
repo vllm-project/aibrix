@@ -78,6 +78,11 @@ func IsGenerativeLanguagePath(reqPath string) bool {
 // and optional p-sampled ZDR-safe RequestPerformanceRecord export.
 type PerformanceCollector struct {
 	cache                 cache.Cache
+	store                 *cache.Store // non-nil when cache is a concrete *cache.Store for single-lookup fast paths
+	podRunningProvider    cache.PodApproxRunningRequestsProvider
+	batchRunningProvider  cache.ApproxRunningRequestsProvider
+	metricRecordCache     cache.MetricRecordCache
+	telemetryResolver     cache.PodTelemetryResolver
 	metrics               *perfMetrics
 	sink                  PerformanceRecordSink
 	ownedSink             *AsyncRecordSink
@@ -111,6 +116,19 @@ func NewPerformanceCollector(cfg Config, c cache.Cache) *PerformanceCollector {
 		sampleRateScaled:     uint64(math.Round(cfg.SampleRate * sampleRateScale)),
 		pairedValidationMode: cfg.PairedValidationMode,
 		now:                  time.Now,
+	}
+	if c != nil {
+		// Only bind Store-backed bundle/key fast paths on a non-nil *cache.Store
+		// directly so wrapper structs embedding a nil *cache.Store to override
+		// PodTelemetryResolver or PodApproxRunningRequestsProvider still dispatch
+		// through their overridden interface methods.
+		if store, ok := c.(*cache.Store); ok && store != nil {
+			pc.store = store
+		}
+		pc.podRunningProvider, _ = c.(cache.PodApproxRunningRequestsProvider)
+		pc.batchRunningProvider, _ = c.(cache.ApproxRunningRequestsProvider)
+		pc.metricRecordCache, _ = c.(cache.MetricRecordCache)
+		pc.telemetryResolver, _ = c.(cache.PodTelemetryResolver)
 	}
 	if cfg.Sink != nil {
 		pc.sink = cfg.Sink
@@ -239,17 +257,24 @@ func (c *PerformanceCollector) sweepExpiredEngineNative(nowNano int64) {
 // incremented the pod's running count via AddRequestCount), Running excludes
 // this request itself: max(0, running - 1).
 func (c *PerformanceCollector) SnapshotReplica(pod *v1.Pod, metricModel string, includeWaiting, includeKV, subtractSelf bool) ReplicaSnapshot {
+	return c.SnapshotReplicaWithKey(pod, "", metricModel, includeWaiting, includeKV, subtractSelf)
+}
+
+// SnapshotReplicaWithKey is equivalent to SnapshotReplica but reuses a
+// precomputed utils.GeneratePodKey string when non-empty to avoid repeated key
+// allocations on hot-path lifecycle milestones.
+func (c *PerformanceCollector) SnapshotReplicaWithKey(pod *v1.Pod, podKey, metricModel string, includeWaiting, includeKV, subtractSelf bool) ReplicaSnapshot {
 	if c == nil || c.cache == nil || pod == nil {
 		return ReplicaSnapshot{}
 	}
 	var snap ReplicaSnapshot
-	snap.Running = c.snapshotApproxRunning(pod, subtractSelf)
+	snap.Running = c.snapshotApproxRunning(pod, podKey, subtractSelf)
 
 	if (!includeWaiting && !includeKV) || metricModel == "" {
 		return snap
 	}
-	mr, ok := c.cache.(cache.MetricRecordCache)
-	if !ok {
+	mr := c.metricRecordCache
+	if mr == nil {
 		return snap
 	}
 	now := c.now()
@@ -275,14 +300,22 @@ func (c *PerformanceCollector) SnapshotReplica(pod *v1.Pod, metricModel string, 
 	return snap
 }
 
-func (c *PerformanceCollector) snapshotApproxRunning(pod *v1.Pod, subtractSelf bool) OptionalInt64 {
+func (c *PerformanceCollector) snapshotApproxRunning(pod *v1.Pod, podKey string, subtractSelf bool) OptionalInt64 {
 	var cnt int64
 	var exists bool
-	if single, ok := c.cache.(cache.PodApproxRunningRequestsProvider); ok {
-		cnt, exists = single.GetPodRunningRequestsApprox(pod)
-	} else if approx, ok := c.cache.(cache.ApproxRunningRequestsProvider); ok {
-		if counts := approx.GetPodsRunningRequestsApprox([]*v1.Pod{pod}); counts != nil {
-			cnt, exists = counts[utils.GeneratePodKey(pod.Namespace, pod.Name)]
+	if c.store != nil {
+		if podKey == "" {
+			podKey = utils.GeneratePodKey(pod.Namespace, pod.Name)
+		}
+		cnt, exists = c.store.GetPodRunningRequestsApproxByKey(podKey)
+	} else if c.podRunningProvider != nil {
+		cnt, exists = c.podRunningProvider.GetPodRunningRequestsApprox(pod)
+	} else if c.batchRunningProvider != nil {
+		if counts := c.batchRunningProvider.GetPodsRunningRequestsApprox([]*v1.Pod{pod}); counts != nil {
+			if podKey == "" {
+				podKey = utils.GeneratePodKey(pod.Namespace, pod.Name)
+			}
+			cnt, exists = counts[podKey]
 		}
 	}
 	if !exists {
@@ -334,23 +367,24 @@ func (c *PerformanceCollector) RecordCompletion(in CompletionInput) {
 	}
 	emitToSink := c.sink != nil && sampled
 	now := c.now()
-	obs := c.buildObservation(in, now, sampled, emitToSink)
-	c.observeMetrics(obs)
+	var obs perfObservation
+	c.buildObservation(&obs, &in, now, sampled, emitToSink)
+	c.observeMetrics(&obs)
 	if obs.PodKey != "" && (obs.EngineNativeTPOTMs.Valid || obs.EngineNativeGenerationMs.Valid) {
 		c.markEngineNativeActive(obs.PodKey, obs.Endpoint, now)
 	}
 	if emitToSink {
-		c.sink.Record(buildPerformanceRecord(obs))
+		c.sink.Record(buildPerformanceRecord(&obs))
 	}
 }
 
-func (c *PerformanceCollector) buildObservation(in CompletionInput, completionTime time.Time, sampled, emitToSink bool) perfObservation {
+func (c *PerformanceCollector) buildObservation(obs *perfObservation, in *CompletionInput, completionTime time.Time, sampled, emitToSink bool) {
 	ctx := in.RouterCtx
 	status := in.Status
 	if status == "" {
 		status = CompletionError
 	}
-	obs := perfObservation{
+	*obs = perfObservation{
 		CompletionTime:     completionTime,
 		Model:              in.Model,
 		LoraAdapter:        in.LoraAdapter,
@@ -368,31 +402,32 @@ func (c *PerformanceCollector) buildObservation(in CompletionInput, completionTi
 
 	if ctx == nil {
 		obs.DispatchOrigin = in.DispatchTime
-		return obs
+		return
 	}
 
-	targetPod := c.populateRoutingFields(&obs, ctx, in.Model, in.DispatchTime, completionTime)
+	targetPod := c.populateRoutingFields(obs, ctx, in.Model, in.PodKey, in.DispatchTime, completionTime)
 	isGen := IsGenerativeLanguagePath(obs.Endpoint)
-
-	if targetPod != nil && (emitToSink || (status == CompletionSuccess && !ctx.RespError && isGen)) {
-		metricModel := ctx.MetricModel()
-		if metricModel == "" {
-			metricModel = in.Model
-		}
-		obs.EndSnapshot = c.SnapshotReplica(targetPod, metricModel, emitToSink, emitToSink, in.RequestCountAdded)
-	}
+	obs.IsGenerative = isGen
 
 	// Record token counts, engine-native metrics, and gateway-observed timing
 	// only on error-free successful completions (missing != 0 invariant).
 	if status == CompletionSuccess && !ctx.RespError {
-		populateTokenFields(&obs, in, ctx)
+		populateTokenFields(obs, in, ctx)
 		if isGen {
-			populateEngineNativeFields(&obs, in.EngineNative, ctx)
-			populateGatewayObservedFields(&obs, in, ctx)
+			populateEngineNativeFields(obs, in.EngineNative, ctx)
+			populateGatewayObservedFields(obs, in, ctx)
 		}
 	}
 
-	return obs
+	// EndSnapshot is consumed only by async sink records and TPOT concurrency
+	// counters; skip capturing it on unsampled/non-TPOT completions.
+	if targetPod != nil && (emitToSink || obs.EngineNativeTPOTMs.Valid || obs.GatewayObservedTPOTMs.Valid) {
+		metricModel := ctx.MetricModel()
+		if metricModel == "" {
+			metricModel = in.Model
+		}
+		obs.EndSnapshot = c.SnapshotReplicaWithKey(targetPod, obs.PodKey, metricModel, emitToSink, emitToSink, in.RequestCountAdded)
+	}
 }
 
 // populateTokenFields normalizes input, output, cached, and computed input
@@ -400,7 +435,7 @@ func (c *PerformanceCollector) buildObservation(in CompletionInput, completionTi
 // disaggregated PD requests (PrefillStartTime set), cached_tokens is sourced
 // exclusively from the prefill pod's PDLegState so decode-side post-KV-transfer
 // 100% cache hits are never reported as prefix cache hits.
-func populateTokenFields(obs *perfObservation, in CompletionInput, ctx *types.RoutingContext) {
+func populateTokenFields(obs *perfObservation, in *CompletionInput, ctx *types.RoutingContext) {
 	if in.HasOutputTokens && in.OutputTokens >= 0 {
 		obs.OutputTokens = NewOptionalInt64(in.OutputTokens)
 	}
@@ -443,7 +478,7 @@ func populateTokenFields(obs *perfObservation, in CompletionInput, ctx *types.Ro
 // (where input_tokens excludes cache_creation_input_tokens and
 // cache_read_input_tokens) into total InputTokens, CachedTokens, and
 // ComputedInputTokens, guarding against negative counts and int64 overflow.
-func populateDisjointTokenFields(obs *perfObservation, in CompletionInput) {
+func populateDisjointTokenFields(obs *perfObservation, in *CompletionInput) {
 	cacheCreation := int64(0)
 	if in.HasCacheCreationTokens {
 		if in.CacheCreationTokens < 0 {
@@ -529,7 +564,7 @@ func populateEngineNativeFields(obs *perfObservation, eng *EngineNativeMetrics, 
 // visible TTFT, generation duration, and TPOT from endpoint-aware SSE output
 // timestamps. Merged single-chunk SSE bursts (< 10ms across >= 4 output tokens)
 // suppress both gateway-observed TTFT and TPOT.
-func populateGatewayObservedFields(obs *perfObservation, in CompletionInput, ctx *types.RoutingContext) {
+func populateGatewayObservedFields(obs *perfObservation, in *CompletionInput, ctx *types.RoutingContext) {
 	if ctx != nil && ctx.MultiCandidate {
 		obs.MultiCandidate = true
 	}
@@ -571,7 +606,7 @@ func populateGatewayObservedFields(obs *perfObservation, in CompletionInput, ctx
 	}
 }
 
-func (c *PerformanceCollector) populateRoutingFields(obs *perfObservation, ctx *types.RoutingContext, model string, dispatchTime, completionTime time.Time) *v1.Pod {
+func (c *PerformanceCollector) populateRoutingFields(obs *perfObservation, ctx *types.RoutingContext, model, podKey string, dispatchTime, completionTime time.Time) *v1.Pod {
 	obs.Endpoint = normalizeEndpoint(ctx.ReqPath)
 	obs.ArrivalTime = ctx.RequestTime
 	if !ctx.PrefillStartTime.IsZero() {
@@ -605,17 +640,23 @@ func (c *PerformanceCollector) populateRoutingFields(obs *perfObservation, ctx *
 	// completions; prefill failures before SetTargetPod fall back to
 	// unattributed/unknown (retaining ctx.Engine when already set).
 	if targetPod != nil {
-		obs.PodKey = utils.GeneratePodKey(targetPod.Namespace, targetPod.Name)
-		if resolver, ok := c.cache.(cache.PodTelemetryResolver); ok {
-			obs.Engine = resolver.ResolvedPodEngine(targetPod, model)
-			obs.ServingConfig = resolver.ResolvedPodServingConfig(targetPod, model, obs.Engine)
-			obs.GPUType = resolver.ResolvedPodGPUType(targetPod)
+		if podKey == "" {
+			podKey = utils.GeneratePodKey(targetPod.Namespace, targetPod.Name)
+		}
+		obs.PodKey = podKey
+		if c.store != nil {
+			obs.Engine, obs.ServingConfig, obs.GPUType, obs.DeploymentMode = c.store.ResolvePodTelemetry(targetPod, podKey, model)
+		} else if c.telemetryResolver != nil {
+			obs.Engine = c.telemetryResolver.ResolvedPodEngine(targetPod, model)
+			obs.ServingConfig = c.telemetryResolver.ResolvedPodServingConfig(targetPod, model, obs.Engine)
+			obs.GPUType = c.telemetryResolver.ResolvedPodGPUType(targetPod)
+			obs.DeploymentMode = cache.PodRequestDeploymentMode(targetPod)
 		} else {
 			obs.Engine = cache.PodEngineType(targetPod, ctx.Engine)
 			obs.ServingConfig = cache.PodServingConfig(targetPod, obs.Engine)
 			obs.GPUType = cache.PodGPUType(targetPod)
+			obs.DeploymentMode = cache.PodRequestDeploymentMode(targetPod)
 		}
-		obs.DeploymentMode = cache.PodRequestDeploymentMode(targetPod)
 		return targetPod
 	}
 
@@ -628,7 +669,7 @@ func (c *PerformanceCollector) populateRoutingFields(obs *perfObservation, ctx *
 	return nil
 }
 
-func (c *PerformanceCollector) observeMetrics(obs perfObservation) {
+func (c *PerformanceCollector) observeMetrics(obs *perfObservation) {
 	m := c.metrics
 	model, lora, sc, gpu, eng, mode := obs.Model, obs.LoraAdapter, obs.ServingConfig, obs.GPUType, obs.Engine, obs.DeploymentMode
 
@@ -653,13 +694,13 @@ func (c *PerformanceCollector) observeMetrics(obs perfObservation) {
 		m.tokensTotal.WithLabelValues(model, lora, sc, gpu, eng, mode, "input_with_cache_metrics").Add(float64(obs.InputTokens.Value))
 	}
 
-	if obs.CompletionStatus == CompletionSuccess && IsGenerativeLanguagePath(obs.Endpoint) {
+	if obs.CompletionStatus == CompletionSuccess && obs.IsGenerative {
 		c.observeGenerativeMetrics(obs)
 		c.observeFieldObservations(obs)
 	}
 }
 
-func (c *PerformanceCollector) observeGenerativeMetrics(obs perfObservation) {
+func (c *PerformanceCollector) observeGenerativeMetrics(obs *perfObservation) {
 	m := c.metrics
 	model, sc, gpu, eng, mode := obs.Model, obs.ServingConfig, obs.GPUType, obs.Engine, obs.DeploymentMode
 
@@ -690,7 +731,7 @@ func (c *PerformanceCollector) observeGenerativeMetrics(obs perfObservation) {
 	}
 }
 
-func (c *PerformanceCollector) observeFieldObservations(obs perfObservation) {
+func (c *PerformanceCollector) observeFieldObservations(obs *perfObservation) {
 	m := c.metrics
 	model := obs.Model
 
@@ -746,7 +787,7 @@ func (c *PerformanceCollector) observeFieldObservations(obs perfObservation) {
 	}
 }
 
-func (obs perfObservation) hasEngineNative() bool {
+func (obs *perfObservation) hasEngineNative() bool {
 	return obs.EngineQueueWaitMs.Valid ||
 		obs.PrefillTimeMs.Valid ||
 		obs.EngineNativeGenerationMs.Valid ||
@@ -755,7 +796,7 @@ func (obs perfObservation) hasEngineNative() bool {
 		obs.EngineNativeTPOTMs.Valid
 }
 
-func (c *PerformanceCollector) observeConcurrencyTTFT(obs perfObservation, source string, ttftMs float64) {
+func (c *PerformanceCollector) observeConcurrencyTTFT(obs *perfObservation, source string, ttftMs float64) {
 	if !obs.DispatchSnapshot.Running.Valid {
 		return
 	}
@@ -765,7 +806,7 @@ func (c *PerformanceCollector) observeConcurrencyTTFT(obs perfObservation, sourc
 	m.concurrencyTTFTCount.WithLabelValues(obs.Model, obs.ServingConfig, obs.GPUType, obs.Engine, obs.DeploymentMode, source, bucket).Inc()
 }
 
-func (c *PerformanceCollector) observeConcurrencyTPOT(obs perfObservation, source string, tpotMs float64) {
+func (c *PerformanceCollector) observeConcurrencyTPOT(obs *perfObservation, source string, tpotMs float64) {
 	var midTotal float64
 	switch {
 	case obs.FirstTokenSnapshot.Running.Valid && obs.EndSnapshot.Running.Valid:
@@ -782,7 +823,7 @@ func (c *PerformanceCollector) observeConcurrencyTPOT(obs perfObservation, sourc
 	m.concurrencyRunningSum.WithLabelValues(obs.Model, obs.ServingConfig, obs.GPUType, obs.Engine, obs.DeploymentMode, source, bucket).Add(midTotal)
 }
 
-func buildPerformanceRecord(obs perfObservation) RequestPerformanceRecord {
+func buildPerformanceRecord(obs *perfObservation) RequestPerformanceRecord {
 	prov := ProvenanceUnknown
 	switch {
 	case obs.hasEngineNative():
