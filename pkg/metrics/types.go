@@ -94,6 +94,8 @@ type Metric struct {
 	RequiredLabelValue string
 	// sumPodRequestGauge combines request gauge series for a single Pod value. Per-model reads retain each model's value.
 	sumPodRequestGauge bool
+	// sumPodRequestCounter combines all series for a single Pod value and drops series labels.
+	sumPodRequestCounter bool
 }
 
 // MetricValue is the interface for all metric values.

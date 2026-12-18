@@ -383,7 +383,7 @@ func (ef *EngineMetricsFetcher) fetchTypedMetrics(ctx context.Context, endpoint,
 		}
 
 		// Store in appropriate scope
-		if metricDef.MetricScope == PodMetricScope && servedModel == "" {
+		if metricDef.MetricScope == PodMetricScope {
 			metricValue, err := ef.parseMetricFromFamily(allMetrics, rawMetricName, result.EngineType, metricDef)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Errorf("failed to parse metric %s: %v in endpoint %s", metricName, err, identifier))
@@ -557,6 +557,9 @@ func (ef *EngineMetricsFetcher) parseMetricFromFamily(allMetrics map[string]*dto
 	if metric.sumPodRequestGauge {
 		return sumModelServingPodGauge(metricFamily, engineType)
 	}
+	if metric.sumPodRequestCounter {
+		return sumPodCounter(metricFamily)
+	}
 
 	instance, err := selectMetricInstance(metricFamily.Metric, metric, rawMetricName)
 	if err != nil {
@@ -689,6 +692,22 @@ func modelServingQueueLabelKey(sample *dto.Metric) string {
 		labels[model.LabelName(name)] = model.LabelValue(pair.GetValue())
 	}
 	return labels.String()
+}
+
+func sumPodCounter(family *dto.MetricFamily) (MetricValue, error) {
+	if family.GetType() != dto.MetricType_COUNTER {
+		return nil, fmt.Errorf("expected counter for %s, got %s", family.GetName(), family.GetType())
+	}
+
+	var total float64
+	for _, sample := range family.GetMetric() {
+		counter := sample.GetCounter()
+		if counter == nil || counter.Value == nil {
+			return nil, fmt.Errorf("missing counter value for %s", family.GetName())
+		}
+		total += counter.GetValue()
+	}
+	return &SimpleMetricValue{Value: total, Labels: map[string]string{}}, nil
 }
 
 // selectMetricInstance returns the family instance parseMetricFromFamily

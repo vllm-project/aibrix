@@ -268,15 +268,14 @@ var (
 			Description:        "Engine sleep state; awake = 0 means engine is sleeping; awake = 1 means engine is awake; weights_offloaded = 1 means sleep level 1; discard_all = 1 means sleep level 2.",
 		},
 		HTTPRequestTotal: {
-			MetricScope:  PodModelMetricScope,
-			MetricSource: PodRawMetrics,
-			MetricType: MetricType{
-				Raw: Counter,
-			},
+			MetricScope:          PodMetricScope,
+			MetricSource:         PodRawMetrics,
+			MetricType:           MetricType{Raw: Counter},
+			sumPodRequestCounter: true,
 			EngineMetricsNameMapping: map[string]string{
-				EngineNameVLLM: "vllm:http_requests_total",
+				EngineNameVLLM: "http_requests_total",
 			},
-			Description: "Total number of requests by method, status and handler.",
+			Description: "Pod-wide total number of HTTP requests across all methods, statuses and handlers.",
 		},
 		NumPreemptionsTotal: {
 			MetricScope:  PodModelMetricScope,

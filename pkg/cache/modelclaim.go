@@ -497,6 +497,17 @@ func (c *Store) scrapeModelClaimMetrics(queuedPod *Pod, target *modelClaimMetric
 	// Binding lifecycle events retire claim metrics as soon as the route stops
 	// serving. The ordinary worker's KV-event sleep backstop uses the model
 	// identity in Pod metadata, which does not identify a bound engine.
+	for metricName, value := range result.Metrics {
+		sanitizeMetricValueLabels(pod, value)
+		if !shouldSkipMetric(pod.Pod, metricName) {
+			c.updateThroughputToksPerS(pod, target.binding.Model, metricName, value)
+			c.updateRecentMean(pod, target.binding.Model, metricName, value)
+			if !shouldSkipPrometheusExport(metricName) {
+				target.emitMetric(metricName, value, value.GetLabelValues())
+			}
+		}
+		target.records.Store(target.binding.Model+"/"+metricName, MetricRecord{Value: value, Timestamp: fetchedAt})
+	}
 	for key, value := range result.ModelMetrics {
 		model, name := parseModelMetricKey(key)
 		sanitizeMetricValueLabels(pod, value)

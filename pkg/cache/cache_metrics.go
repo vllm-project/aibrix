@@ -442,7 +442,8 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 				if shouldSkipMetric(pod.Pod, metricName) {
 					continue
 				}
-				metrics.EmitMetricToPrometheus(&types.RoutingContext{Model: ""}, pod.Pod, metricName, metricValue, metricValue.GetLabelValues())
+				exportValue := podCounterIncrement(pod, metricName, metricValue)
+				metrics.EmitMetricToPrometheus(&types.RoutingContext{Model: ""}, pod.Pod, metricName, exportValue, exportValue.GetLabelValues())
 			}
 
 			for metricName, metricValue := range result.ModelMetrics {
@@ -505,6 +506,18 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 			}
 		}()
 	}
+}
+
+func podCounterIncrement(pod *Pod, metricName string, value metrics.MetricValue) metrics.MetricValue {
+	if metricName != metrics.HTTPRequestTotal {
+		return value
+	}
+
+	increment := value.GetSimpleValue()
+	if previous, ok := pod.Metrics.Load(metricName); ok && increment >= previous.Value.GetSimpleValue() {
+		increment -= previous.Value.GetSimpleValue()
+	}
+	return &metrics.SimpleMetricValue{Value: increment, Labels: value.GetLabelValues()}
 }
 
 func (c *Store) updateGatewayTrackedPodMetrics(pod *Pod) {
