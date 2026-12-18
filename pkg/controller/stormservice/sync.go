@@ -376,7 +376,7 @@ func (r *StormServiceReconciler) updateStatus(ctx context.Context, stormService 
 		if isRoleSetMatchRevision(rs, updateRevision.Name) && isAllRoleUpdated(rs) {
 			stormService.Status.UpdatedReplicas++
 		}
-		if isRoleSetMatchRevision(rs, updateRevision.Name) && utils.IsRoleSetReady(rs) && isAllRoleUpdatedAndReady(rs) {
+		if rs.DeletionTimestamp == nil && isRoleSetMatchRevision(rs, updateRevision.Name) && utils.IsRoleSetReady(rs) && isAllRoleUpdatedAndReady(rs) {
 			stormService.Status.UpdatedReadyReplicas++
 		}
 	}
@@ -384,15 +384,28 @@ func (r *StormServiceReconciler) updateStatus(ctx context.Context, stormService 
 		stormService.Status.CurrentReplicas = stormService.Status.UpdatedReplicas
 		stormService.Status.CurrentRevision = stormService.Status.UpdateRevision
 	}
-	ready, notReady := filterReadyRoleSets(allRoleSets)
+	// A terminating RoleSet drains its pods, so it is not ready even while its last
+	// condition says Ready.
+	activeRoleSets, terminatingRoleSets := filterTerminatingRoleSets(allRoleSets)
+	ready, notReady := filterReadyRoleSets(activeRoleSets)
 	stormService.Status.ReadyReplicas = int32(len(ready))
-	stormService.Status.NotReadyReplicas = int32(len(notReady))
+	stormService.Status.NotReadyReplicas = int32(len(notReady) + len(terminatingRoleSets))
+	// Readiness compares only the active RoleSets with the spec: a RoleSet that
+	// drains after a scale-in or a rolling update is still counted in Replicas,
+	// UpdatedReplicas and CurrentReplicas, but nothing waits for it to be replaced.
+	// The revision check is on the active RoleSets for the same reason: a draining
+	// RoleSet on the old revision keeps CurrentRevision behind until it is gone.
+	var activeUpdated int32
+	for _, rs := range activeRoleSets {
+		if isRoleSetMatchRevision(rs, updateRevision.Name) && isAllRoleUpdated(rs) {
+			activeUpdated++
+		}
+	}
 	// set conditions
 	specReplica := stormService.Spec.ResolvedReplicas()
 	stormServiceReady := stormService.Status.ReadyReplicas >= specReplica &&
-		stormService.Status.UpdatedReplicas == specReplica &&
-		stormService.Status.Replicas == specReplica &&
-		stormService.Status.CurrentRevision == stormService.Status.UpdateRevision
+		activeUpdated == specReplica &&
+		int32(len(activeRoleSets)) == specReplica
 	if stormServiceReady {
 		setStormServiceAvailabilityCondition(&stormService.Status, true)
 	} else {
