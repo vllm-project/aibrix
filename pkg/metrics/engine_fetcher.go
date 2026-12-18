@@ -113,6 +113,12 @@ func metricsPathForEngine(engineType string) string {
 // FetchTypedMetric fetches a single typed metric from an engine endpoint
 // Note: if the client needs to fetch multiple metrics, it's better to use FetchAllTypedMetrics
 func (ef *EngineMetricsFetcher) FetchTypedMetric(ctx context.Context, endpoint, engineType, identifier, metricName string) (MetricValue, error) {
+	return ef.FetchTypedMetricWithPath(ctx, endpoint, engineType, identifier, metricName, "")
+}
+
+// FetchTypedMetricWithPath fetches a single typed metric at the supplied path.
+// An empty path uses the engine's default metrics endpoint.
+func (ef *EngineMetricsFetcher) FetchTypedMetricWithPath(ctx context.Context, endpoint, engineType, identifier, metricName, path string) (MetricValue, error) {
 	// Get metric definition from central registry
 	metricDef, exists := Metrics[metricName]
 	if !exists {
@@ -131,7 +137,10 @@ func (ef *EngineMetricsFetcher) FetchTypedMetric(ctx context.Context, endpoint, 
 	}
 	omniName := omniRequestMetricName(metricName, engineType, metricDef)
 
-	url := fmt.Sprintf("http://%s/%s", endpoint, metricsPathForEngine(engineType))
+	if path == "" {
+		path = metricsPathForEngine(engineType)
+	}
+	url := fmt.Sprintf("http://%s/%s", endpoint, strings.TrimPrefix(path, "/"))
 
 	var lastErr error
 	// responded records whether any attempt reached the engine (a non-200, or a 200 we could not

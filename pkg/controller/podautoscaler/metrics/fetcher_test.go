@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -103,6 +104,84 @@ func TestRestMetricsFetcher_FetchPodMetrics(t *testing.T) {
 
 	assert.NoError(t, err)
 	assert.Equal(t, expectedMetricValue, actualMetricValue)
+}
+
+func TestRestMetricsFetcher_PodMetricsPath(t *testing.T) {
+	const exposition = `# TYPE sglang:num_queue_reqs gauge
+sglang:num_queue_reqs{model_name="omni",stage="tts_engine"} 3
+# TYPE trtllm_kv_cache_utilization gauge
+trtllm_kv_cache_utilization 0.5
+`
+	fetcher := NewRestMetricsFetcherWithConfig(metrics.EngineMetricsFetcherConfig{Timeout: time.Second})
+	tests := []struct {
+		name, engine, metric string
+		path, wantPath       string
+		wantValue            float64
+	}{
+		{"custom", metrics.EngineNameSGLangOmni, metrics.NumRequestsWaiting, "/custom-metrics", "/custom-metrics", 3},
+		{"default", metrics.EngineNameSGLangOmni, metrics.NumRequestsWaiting, "", "/metrics", 3},
+		{"relative", metrics.EngineNameSGLangOmni, metrics.NumRequestsWaiting, "engine/metrics", "/engine/metrics", 3},
+		{"trtllm override", metrics.EngineNameTRTLLM, metrics.KVCacheUsagePerc, "/metrics", "/metrics", 0.5},
+		{"trtllm default", metrics.EngineNameTRTLLM, metrics.KVCacheUsagePerc, "", "/prometheus/metrics", 0.5},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != tt.wantPath {
+					http.NotFound(w, r)
+					return
+				}
+				_, _ = fmt.Fprint(w, exposition)
+			}))
+			t.Cleanup(server.Close)
+			ip, port := parseURL(server.URL)
+			pod := corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{constants.ModelLabelEngine: tt.engine}},
+				Status:     corev1.PodStatus{PodIP: ip},
+			}
+			value, err := fetcher.FetchPodMetrics(context.Background(), pod, autoscalingv1alpha1.MetricSource{
+				MetricSourceType: autoscalingv1alpha1.POD,
+				TargetMetric:     tt.metric,
+				Port:             port,
+				Path:             tt.path,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantValue, value)
+		})
+	}
+}
+
+func TestRestMetricsFetcher_MissingPathDoesNotFallBack(t *testing.T) {
+	var missingHits, defaultHits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/missing":
+			missingHits.Add(1)
+			http.NotFound(w, r)
+		case "/metrics":
+			defaultHits.Add(1)
+			_, _ = fmt.Fprint(w, "# TYPE vllm:num_requests_waiting gauge\nvllm:num_requests_waiting 3\n")
+		default:
+			t.Errorf("unexpected scrape path %q", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	ip, port := parseURL(server.URL)
+	pod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{constants.ModelLabelEngine: metrics.EngineNameVLLM}},
+		Status:     corev1.PodStatus{PodIP: ip},
+	}
+	fetcher := NewRestMetricsFetcherWithConfig(metrics.EngineMetricsFetcherConfig{Timeout: time.Second, MaxRetries: 1})
+	_, err := fetcher.FetchPodMetrics(context.Background(), pod, autoscalingv1alpha1.MetricSource{
+		MetricSourceType: autoscalingv1alpha1.POD,
+		TargetMetric:     metrics.NumRequestsWaiting,
+		Port:             port,
+		Path:             "/missing",
+	})
+	assert.ErrorIs(t, err, metrics.ErrEngineResponseReceived)
+	assert.Equal(t, int32(2), missingHits.Load())
+	assert.Zero(t, defaultHits.Load())
 }
 
 func TestRestMetricsFetcher_ModelServingSignals(t *testing.T) {
