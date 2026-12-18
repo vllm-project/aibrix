@@ -790,6 +790,11 @@ func TestEngineMetricsFetcher_FetchAllTypedMetrics_SleepStateLabelFilter(t *test
 	})
 }
 
+func TestSumPodCounterRejectsNilFamily(t *testing.T) {
+	_, err := sumPodCounter(nil)
+	require.EqualError(t, err, "nil metric family")
+}
+
 func TestEngineMetricsFetcher_HTTPRequestTotalIsPodWide(t *testing.T) {
 	const singleSeries = `# TYPE http_requests_total counter
 http_requests_total{method="POST",status="2xx",handler="/v1/chat/completions"} 3

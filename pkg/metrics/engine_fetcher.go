@@ -695,6 +695,9 @@ func modelServingQueueLabelKey(sample *dto.Metric) string {
 }
 
 func sumPodCounter(family *dto.MetricFamily) (MetricValue, error) {
+	if family == nil {
+		return nil, fmt.Errorf("nil metric family")
+	}
 	if family.GetType() != dto.MetricType_COUNTER {
 		return nil, fmt.Errorf("expected counter for %s, got %s", family.GetName(), family.GetType())
 	}

@@ -32,6 +32,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vllm-project/aibrix/pkg/constants"
 	"github.com/vllm-project/aibrix/pkg/metrics"
@@ -326,6 +327,19 @@ func TestBuildMetricLabels(t *testing.T) {
 		"0",
 		"gw-pod-1",
 	}, labelValues)
+}
+
+func TestPodCounterIncrementUsesRegisteredCounters(t *testing.T) {
+	pod := newReadyMetricsPod("counter-pod", "counter-pod-uid")
+	pod.Metrics.Store(metrics.HTTPRequestTotal, MetricRecord{Value: &metrics.SimpleMetricValue{Value: 3}})
+	pod.Metrics.Store(metrics.PrometheusQueryFail, MetricRecord{Value: &metrics.SimpleMetricValue{Value: 4}})
+
+	current := &metrics.SimpleMetricValue{Value: 8}
+	assert.Equal(t, 5.0, podCounterIncrement(pod, metrics.HTTPRequestTotal, current).GetSimpleValue())
+	assert.Equal(t, 4.0, podCounterIncrement(pod, metrics.PrometheusQueryFail, current).GetSimpleValue())
+	assert.Same(t, current, podCounterIncrement(pod, metrics.NumRequestsRunning, current))
+	assert.Same(t, current, podCounterIncrement(pod, "missing_metric", current))
+	assert.Nil(t, podCounterIncrement(pod, metrics.HTTPRequestTotal, nil))
 }
 
 func TestEmitMetricToPrometheus_GaugeAndCounter(t *testing.T) {
