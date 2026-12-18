@@ -388,42 +388,62 @@ def job_rbac(k8s_config, test_namespace):
             service_account_name = doc.get("metadata", {}).get("name")
             break
 
+    core_v1 = client.CoreV1Api()
+    rbac_v1 = client.RbacAuthorizationV1Api()
+    k8s_client = client.ApiClient()
+
+    def _resource_exists(kind: str, name: str, namespace: str) -> bool:
+        try:
+            if kind == "ServiceAccount":
+                core_v1.read_namespaced_service_account(name=name, namespace=namespace)
+            elif kind == "Role":
+                rbac_v1.read_namespaced_role(name=name, namespace=namespace)
+            elif kind == "RoleBinding":
+                rbac_v1.read_namespaced_role_binding(name=name, namespace=namespace)
+            else:
+                return False
+            return True
+        except client.ApiException as e:
+            if e.status == 404:
+                return False
+            raise
+
     try:
-        # Apply YAML using Kubernetes utils
         logger.info(f"Applying RBAC resources from {rbac_yaml_path}")
 
-        # Create API client
-        k8s_client = client.ApiClient()
-
-        # Apply the YAML content
-        utils.create_from_yaml(
-            k8s_client, yaml_objects=rbac_docs, namespace=test_namespace
-        )
-
-        # Track created resources for cleanup
         for doc in rbac_docs:
-            if doc:
-                kind = doc.get("kind")
-                name = doc.get("metadata", {}).get("name")
-                namespace = doc.get("metadata", {}).get("namespace", test_namespace)
-                if namespace == "default":
-                    namespace = test_namespace
-                created_resources.append((kind, name, namespace))
+            if not doc:
+                continue
+            kind = doc.get("kind")
+            name = doc.get("metadata", {}).get("name")
+            namespace = doc.get("metadata", {}).get("namespace", test_namespace)
+            if namespace == "default":
+                namespace = test_namespace
 
-        logger.info(
-            f"Successfully applied RBAC resources. Service account: {service_account_name}"
-        )
+            if _resource_exists(kind, name, namespace):
+                logger.info(f"Reusing existing {kind}: {name}")
+                continue
+
+            try:
+                utils.create_from_yaml(
+                    k8s_client, yaml_objects=[doc], namespace=namespace
+                )
+            except Exception as e:
+                if _resource_exists(kind, name, namespace):
+                    logger.info(f"Reusing concurrently created {kind}: {name}")
+                    continue
+                logger.error(f"Failed to apply RBAC resource {kind} {name}: {e}")
+                raise
+
+            created_resources.append((kind, name, namespace))
+
+        logger.info(f"RBAC resources ready. Service account: {service_account_name}")
         yield service_account_name
 
-    except Exception as e:
-        logger.error(f"Failed to apply RBAC resources: {e}")
-        raise
-
     finally:
-        # Cleanup: delete created resources
+        # Cleanup only resources created by this fixture; keep pre-existing
+        # shared cluster resources untouched.
         logger.info("Cleaning up RBAC resources...")
-        core_v1 = client.CoreV1Api()
-        rbac_v1 = client.RbacAuthorizationV1Api()
 
         for kind, name, namespace in reversed(created_resources):
             try:

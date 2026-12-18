@@ -41,6 +41,7 @@ import (
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
+	"go.opentelemetry.io/otel/attribute"
 	v1 "k8s.io/api/core/v1"
 )
 
@@ -2263,6 +2264,46 @@ func TestRequestEndHelper_SkipsTTFTForNonStreaming(t *testing.T) {
 	}
 }
 
+func TestRequestEndHelper_PDRoutingTime(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		algorithm     types.RoutingAlgorithm
+		prefillOffset time.Duration
+	}{
+		{name: "combined", algorithm: routing.RouterPD},
+		{name: "weighted_pd", algorithm: "pd:1,least-request:1", prefillOffset: 12 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			counters := captureCounters(t)
+			pod := readyPod("target", "ns", "10.0.0.1")
+			store := &MockCache{}
+			store.On("GetMetricValueByPod", pod.Name, pod.Namespace, metrics.RealtimeNumRequestsRunning).
+				Return(&metrics.SimpleMetricValue{}, nil)
+			server := &Server{cache: store}
+			rc := types.NewRoutingContext(context.Background(), tc.algorithm, "test-model", "", t.Name(), "")
+			t.Cleanup(rc.Delete)
+			rc.RequestTime = time.Now().Add(-35 * time.Millisecond)
+			if tc.prefillOffset > 0 {
+				rc.PrefillStartTime = rc.RequestTime.Add(tc.prefillOffset)
+			}
+			rc.SetTargetPod(pod)
+
+			// SetTargetPod records the actual selection time, which can vary with scheduling.
+			wantTime := rc.GetRoutingDelay()
+			require.GreaterOrEqual(t, wantTime, 35*time.Millisecond)
+			if tc.prefillOffset > 0 {
+				wantTime = tc.prefillOffset
+			}
+
+			fields := server.requestEndHelper(rc, time.Now(), 100, 50, 150)
+			assert.Contains(t, util.FieldsToAttributes(fields), attribute.String("routing_time_taken", wantTime.String()))
+			counter, ok := findCounter(counters(), metrics.GatewayRoutingTimeBucketTotal)
+			require.True(t, ok)
+			assert.Equal(t, durationBucketLabel(wantTime), counter.labels["bucket"])
+		})
+	}
+}
+
 func TestRequestEndHelper_LogsRoutingAndResolvedStrategy(t *testing.T) {
 	fieldValue := func(fields []interface{}, key string) (interface{}, bool) {
 		for i := 0; i+1 < len(fields); i += 2 {
@@ -2968,7 +3009,7 @@ func TestRoutingContext_RespError(t *testing.T) {
 				ResponseBody: &extProcPb.HttpBody{Body: []byte(`{"model":"m1"`), EndOfStream: false},
 			},
 		}
-		midResp, complete, _ := s.handleResponseBody(context.Background(), midCtx, "req-mid", midReq, utils.User{}, 0, "m1", false, false, &slot)
+		midResp, complete, _ := s.handleResponseBody(context.Background(), midCtx, "req-mid", midReq, utils.User{}, 0, "m1", false, false, &slot, nil)
 		require.NotNil(t, midResp)
 		require.Nil(t, midResp.GetImmediateResponse())
 		require.False(t, complete)
@@ -2983,7 +3024,7 @@ func TestRoutingContext_RespError(t *testing.T) {
 				ResponseBody: &extProcPb.HttpBody{Body: []byte(`not-json`), EndOfStream: true},
 			},
 		}
-		badResp, complete, _ := s.handleResponseBody(context.Background(), badJSONCtx, "req-badjson", badReq, utils.User{}, 0, "m1", false, false, nil)
+		badResp, complete, _ := s.handleResponseBody(context.Background(), badJSONCtx, "req-badjson", badReq, utils.User{}, 0, "m1", false, false, nil, nil)
 		require.NotNil(t, badResp.GetImmediateResponse())
 		require.True(t, complete)
 		require.True(t, badJSONCtx.RespError)
@@ -3000,7 +3041,7 @@ func TestRoutingContext_RespError(t *testing.T) {
 				},
 			},
 		}
-		fakeResp, complete, _ := s.handleResponseBody(context.Background(), fake200Ctx, "req-fake200", fakeReq, utils.User{}, 0, "m1", false, false, nil)
+		fakeResp, complete, _ := s.handleResponseBody(context.Background(), fake200Ctx, "req-fake200", fakeReq, utils.User{}, 0, "m1", false, false, nil, nil)
 		require.NotNil(t, fakeResp.GetImmediateResponse())
 		require.True(t, complete)
 		require.True(t, fake200Ctx.RespError)
@@ -3020,7 +3061,7 @@ func TestRoutingContext_RespError(t *testing.T) {
 				},
 			},
 		}
-		resp, complete, _ := s.handleResponseBody(context.Background(), rctx, "req-sse-err", errChunk, utils.User{}, 0, "m1", true, false, nil)
+		resp, complete, _ := s.handleResponseBody(context.Background(), rctx, "req-sse-err", errChunk, utils.User{}, 0, "m1", true, false, nil, nil)
 		require.NotNil(t, resp.GetImmediateResponse())
 		require.True(t, complete)
 		require.True(t, rctx.RespError)

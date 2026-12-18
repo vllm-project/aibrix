@@ -160,8 +160,9 @@ The strategy exports these Prometheus metrics:
 * ``aibrix_prefix_cache_routing_errors_total``
 * ``aibrix_prefix_cache_indexer_status``
 * ``aibrix_prefix_cache_routing_text_fallback_total``, by reason ``empty_routing_text``: a prefix-cache route whose JSON body gave no prompt text. Multipart uploads are not counted.
+* ``aibrix_prefix_cache_tokenize_skipped_total``, by reason ``tokenizer_unsupported``, ``invalid_request`` or ``tokenize_error``: a KV-sync request, chat or any other, routed without prefix matching because its tokenization was unavailable or failed. Requests whose client cancelled are not counted.
 
-The decision, selection, latency and error series are recorded by the standalone selection described above. While the default auto-blend is active, those series stay unchanged. ``aibrix_prefix_cache_indexer_status`` and ``aibrix_prefix_cache_routing_text_fallback_total`` are still updated, because scoring tokenizes the prompt.
+The decision, selection, latency and error series are recorded by the standalone selection described above. While the default auto-blend is active, those series stay unchanged. ``aibrix_prefix_cache_indexer_status``, ``aibrix_prefix_cache_routing_text_fallback_total`` and ``aibrix_prefix_cache_tokenize_skipped_total`` are still updated, because scoring tokenizes the prompt.
 
 Related pages
 -------------

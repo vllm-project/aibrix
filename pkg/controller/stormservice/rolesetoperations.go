@@ -126,14 +126,59 @@ func (r *StormServiceReconciler) renderRoleSet(stormService *orchestrationv1alph
 	return roleSet, nil
 }
 
+// roleSetIndexAllocator tracks occupied RoleSet indices across existing
+// RoleSets (including terminating ones) and allocates the smallest available
+// non-negative integer index for newly created RoleSets.
+type roleSetIndexAllocator struct {
+	used map[int]struct{}
+	next int
+}
+
+func newRoleSetIndexAllocator(existing []*orchestrationv1alpha1.RoleSet) *roleSetIndexAllocator {
+	used := make(map[int]struct{}, len(existing))
+	for _, rs := range existing {
+		if rs == nil || rs.Annotations == nil {
+			continue
+		}
+		raw, ok := rs.Annotations[constants.RoleSetIndexAnnotationKey]
+		if !ok || raw == "" {
+			continue
+		}
+		idx, err := strconv.Atoi(raw)
+		if err != nil || idx < 0 {
+			continue
+		}
+		used[idx] = struct{}{}
+	}
+	return &roleSetIndexAllocator{used: used}
+}
+
+func (a *roleSetIndexAllocator) Next() int {
+	for {
+		idx := a.next
+		a.next++
+		if _, occupied := a.used[idx]; !occupied {
+			a.used[idx] = struct{}{}
+			return idx
+		}
+	}
+}
+
 // createRoleSet creates RoleSets with per-role revision annotations
-func (r *StormServiceReconciler) createRoleSet(stormService *orchestrationv1alpha1.StormService, count int, revisionName string, roleRevisions map[string]*apps.ControllerRevision) (int, error) {
+func (r *StormServiceReconciler) createRoleSet(stormService *orchestrationv1alpha1.StormService, count int, revisionName string, roleRevisions map[string]*apps.ControllerRevision, indexAlloc *roleSetIndexAllocator) (int, error) {
 	if stormService.Spec.Template.Spec == nil {
 		return 0, fmt.Errorf("bad stormService template: nil")
 	}
+	if count <= 0 {
+		return 0, nil
+	}
+	if indexAlloc == nil {
+		indexAlloc = newRoleSetIndexAllocator(nil)
+	}
 	var toCreate []*orchestrationv1alpha1.RoleSet
 	for i := 0; i < count; i++ {
-		roleSet, err := r.renderRoleSet(stormService, &i, revisionName, roleRevisions)
+		idx := indexAlloc.Next()
+		roleSet, err := r.renderRoleSet(stormService, &idx, revisionName, roleRevisions)
 		if err != nil {
 			return 0, err
 		}

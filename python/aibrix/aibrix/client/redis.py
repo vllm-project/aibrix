@@ -66,6 +66,12 @@ class RedisPipeline(Protocol):
         *values: bytes | bytearray | memoryview | str | int | float,
     ) -> Any: ...
 
+    def zscore(
+        self,
+        name: bytes | str | memoryview,
+        value: bytes | bytearray | memoryview | str | int | float,
+    ) -> Any: ...
+
     def delete(self, *names: bytes | str | memoryview) -> Any: ...
 
     def zrem(
@@ -203,9 +209,18 @@ class AsyncRedis(Protocol):
 
 
 async def run_pipeline(
-    client: AsyncRedis, callback: Callable[[RedisPipeline], Any]
+    client: AsyncRedis,
+    callback: Callable[[RedisPipeline], Any],
+    *,
+    transaction: bool = False,
 ) -> list[Any]:
-    pipeline = client.pipeline()
+    """Send the commands ``callback`` queues in one round trip.
+
+    Not a transaction by default: callers batch to save round trips, and a
+    clustered or proxied Redis refuses a MULTI whose keys span slots. Pass
+    ``transaction=True`` only for a group that shares one key.
+    """
+    pipeline = client.pipeline(transaction=transaction)
     callback(pipeline)
     return await pipeline.execute()
 

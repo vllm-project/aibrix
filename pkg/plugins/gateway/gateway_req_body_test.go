@@ -26,7 +26,6 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"io"
 	"io/fs"
 	"mime/multipart"
 	"net/http"
@@ -2383,21 +2382,13 @@ func captureKlog(t *testing.T, level string) func() string {
 	require.NotNil(t, vFlag)
 	previous := vFlag.Value.String()
 	require.NoError(t, vFlag.Value.Set(level))
-
-	var logs bytes.Buffer
-	klog.LogToStderr(false)
-	klog.SetOutput(&logs)
 	t.Cleanup(func() {
-		klog.Flush()
-		klog.SetOutput(io.Discard)
-		klog.LogToStderr(true)
 		require.NoError(t, vFlag.Value.Set(previous))
 	})
 
-	return func() string {
-		klog.Flush()
-		return logs.String()
-	}
+	// Goroutines left running by earlier tests can log at any time, so the
+	// buffer needs the lock captureKlogOutput puts around it.
+	return captureKlogOutput(t)
 }
 
 // requestLogSecret sits next to the syntax error, inside the excerpt sonic quotes.

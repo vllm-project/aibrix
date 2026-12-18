@@ -18,9 +18,7 @@ package metrics
 
 import (
 	"math"
-	"runtime"
 	"sync"
-	"sync/atomic"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -414,25 +412,20 @@ func TestEmitMetricToPrometheus_DroppedEmitCounted(t *testing.T) {
 }
 
 func TestEngineCounterSnapshots_AtomicUpdateAndConcurrentGather(t *testing.T) {
-	registry := prometheus.NewRegistry()
-	previousRegisterer := prometheus.DefaultRegisterer
-	previousSnapshots := customCounterSnapshots
-	prometheus.DefaultRegisterer = registry
-	customCounterSnapshots = make(map[string]*counterCollector)
-	t.Cleanup(func() {
-		prometheus.DefaultRegisterer = previousRegisterer
-		customCounterSnapshots = previousSnapshots
-	})
+	registry, restore := SwapDefaultRegistryForTest()
+	t.Cleanup(restore)
 
 	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "counter-pod", Namespace: "test"}}
 	ctx := &types.RoutingContext{Model: "snapshot-model"}
 	extra := map[string]string{"model_name": "snapshot-model"}
 
-	EmitEngineMetricToPrometheus(ctx, pod, PromptTokenTotal, &SimpleMetricValue{Value: 1000}, extra)
-
-	// Invalid negative or NaN values are ignored without panicking or overwriting.
-	EmitEngineMetricToPrometheus(ctx, pod, PromptTokenTotal, &SimpleMetricValue{Value: -1}, extra)
-	EmitEngineMetricToPrometheus(ctx, pod, PromptTokenTotal, &SimpleMetricValue{Value: math.NaN()}, extra)
+	emit := func(value float64) {
+		EmitEngineMetricToPrometheus(ctx, pod, PromptTokenTotal, &SimpleMetricValue{Value: value}, extra)
+	}
+	emit(1000)
+	emit(-1)
+	emit(math.NaN())
+	emit(math.Inf(1))
 
 	readCounter := func() (float64, bool) {
 		families, err := registry.Gather()
@@ -453,44 +446,24 @@ func TestEngineCounterSnapshots_AtomicUpdateAndConcurrentGather(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, 1000.0, val)
 
-	// Concurrent scrapes during rapid updates must never observe a missing series or transient 0.
-	started := make(chan struct{})
-	stop := make(chan struct{})
-	var writes atomic.Int64
-	var writerWG sync.WaitGroup
-	writerWG.Add(1)
-	go func() {
-		defer writerWG.Done()
-		values := []float64{1000, 1250}
-		EmitEngineMetricToPrometheus(ctx, pod, PromptTokenTotal, &SimpleMetricValue{Value: values[1]}, extra)
-		writes.Add(1)
-		close(started)
-		for i := 0; ; i++ {
-			select {
-			case <-stop:
-				return
-			default:
-				EmitEngineMetricToPrometheus(ctx, pod, PromptTokenTotal, &SimpleMetricValue{Value: values[i%len(values)]}, extra)
-				writes.Add(1)
+	// A scrape should see either the old value or the new one.
+	done := make(chan struct{})
+	for i := 0; i < 400; i++ {
+		go func() {
+			for j := 0; j < 10; j++ {
+				emit(1250)
+				emit(1000)
 			}
-		}
-	}()
+			done <- struct{}{}
+		}()
 
-	<-started
-	beforeGatherWrites := writes.Load()
-	for i := 0; i < 400 || writes.Load() == beforeGatherWrites; i++ {
 		got, found := readCounter()
+		<-done
 		assert.True(t, found, "counter series disappeared during concurrent update")
-		assert.True(t, got == 1000.0 || got == 1250.0, "unexpected counter value %v during concurrent update", got)
-		if writes.Load() == beforeGatherWrites {
-			runtime.Gosched()
-		}
+		assert.Contains(t, []float64{1000, 1250}, got)
 	}
-	close(stop)
-	writerWG.Wait()
 
-	// Rewind (engine restart) and teardown delete.
-	EmitEngineMetricToPrometheus(ctx, pod, PromptTokenTotal, &SimpleMetricValue{Value: 200}, extra)
+	emit(200)
 	val, ok = readCounter()
 	assert.True(t, ok)
 	assert.Equal(t, 200.0, val)

@@ -360,9 +360,6 @@ func (c *counterCollector) Collect(ch chan<- prometheus.Metric) {
 }
 
 func (c *counterCollector) Set(value float64, labelValues ...string) {
-	if len(labelValues) != len(c.labelNames) || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
-		return
-	}
 	snapshot := &counterSnapshot{
 		labelValues: append([]string(nil), labelValues...),
 		value:       value,
@@ -579,11 +576,19 @@ func EmitMetricToPrometheus(routingCtx *types.RoutingContext, pod *v1.Pod, metri
 		labelNames, labelValues := buildMetricLabels(pod, routingCtx, extra)
 		if hv := metricValue.GetHistogramValue(); hv != nil {
 			SetHistogramMetric(metricName, GetMetricHelp(metricName), hv, labelNames, labelValues...)
+			// Parse the bounds once for all three percentiles rather than once per
+			// GetPercentile call (#3818). A bound that does not parse fails every
+			// percentile, as it fails GetPercentile.
+			buckets, parseErr := parseHistogramBuckets(hv.Buckets)
 			for _, q := range []struct {
 				suffix     string
 				percentile float64
 			}{{"_p50", 50}, {"_p90", 90}, {"_p99", 99}} {
-				value, err := hv.GetPercentile(q.percentile)
+				var value float64
+				err := parseErr
+				if err == nil {
+					value, err = histogramPercentile(buckets, hv.Count, q.percentile)
+				}
 				if err != nil {
 					// The percentile cannot be computed, for example with no observations
 					// yet or none since the engine restarted: drop the series instead of
@@ -597,18 +602,10 @@ func EmitMetricToPrometheus(routingCtx *types.RoutingContext, pod *v1.Pod, metri
 	}
 }
 
-// EmitEngineMetricToPrometheus exports an engine-scraped metric snapshot.
-// Engine counters are cumulative snapshots and are published atomically via
-// counterCollector so repeated scrapes do not overcount or expose transient
-// zero values during concurrent /metrics scrapes.
+// EmitEngineMetricToPrometheus exports engine metrics.
+// Engine counters report cumulative totals, so each scrape replaces the previous value.
 func EmitEngineMetricToPrometheus(routingCtx *types.RoutingContext, pod *v1.Pod, metricName string, metricValue MetricValue, extra map[string]string) {
-	metricDef, exists := Metrics[metricName]
-	if !exists {
-		IncrementMetricsEmitDropped(metricName)
-		klog.V(4).InfoS("dropping metric emit: metric has no definition entry", "metric", metricName)
-		return
-	}
-	if metricDef.MetricType.Raw == Counter {
+	if def, ok := Metrics[metricName]; ok && def.MetricType.Raw == Counter {
 		if metricValue == nil {
 			return
 		}

@@ -1,0 +1,48 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: omni-stage-metrics
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: omni-stage-metrics
+  template:
+    metadata:
+      labels:
+        app: omni-stage-metrics
+    spec:
+      containers:
+        - name: exporter
+          image: python:3.12-alpine
+          command: ["python", "-u", "/exporter/exporter.py"]
+          env:
+            - name: HEAD_METRICS
+              value: http://qwen2-5-omni-3b:8000/metrics
+          ports:
+            - name: metrics
+              containerPort: 9090
+          readinessProbe:
+            tcpSocket:
+              port: metrics
+            periodSeconds: 2
+          volumeMounts:
+            - name: exporter
+              mountPath: /exporter
+              readOnly: true
+      volumes:
+        - name: exporter
+          configMap:
+            name: omni-stage-metrics
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: omni-stage-metrics
+spec:
+  selector:
+    app: omni-stage-metrics
+  ports:
+    - name: metrics
+      port: 9090
+      targetPort: metrics

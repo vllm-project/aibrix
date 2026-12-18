@@ -16,5 +16,6 @@ spec:
       scheme: http
   selector:
     matchLabels:
+      {{- include "aibrix.selectorLabels" . | nindent 6 }}
       control-plane: controller-manager
 {{- end }}

@@ -236,7 +236,7 @@ class DiscoveryEndpointSource:
                 self._shared_client = create_batch_runtime_http_client(
                     f"discovery-source-{self._model}-batch-runtime-http",
                     max_connections=None,
-                    limit_per_host=100,
+                    limit_per_host=0,
                 )
 
             keep: Dict[str, Channel] = {}

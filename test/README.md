@@ -142,6 +142,13 @@ make test-integration-webhook
 # Run Go tests behind the integration build tag (envtest)
 make test-integration-tagged
 
+# CI path: stage checked-in CRDs into bases/, skip fmt/vet/manifests, run
+# controller alongside gateway+webhook, then the tagged Go tests
+make test-integration-ci
+
+# CI unit/race path after verify-codegen + manifests (no second regenerate)
+make test-race-condition-ci
+
 ```
 
 

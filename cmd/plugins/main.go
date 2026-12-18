@@ -49,6 +49,7 @@ import (
 	routing "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/drain"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/statesync"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/telemetry"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/utils"
 	"github.com/vllm-project/aibrix/pkg/utils/prefixcacheindexer"
@@ -351,11 +352,12 @@ func runGateway() {
 	}
 
 	gatewayServer := gateway.NewServerWithOptions(redisClient, k8sClient, gatewayK8sClient, gateway.ServerOptions{
-		DisableRateLimiting: utils.LoadEnvBool(envDisableRateLimiting, false),
-		PriorityTier:        utils.LoadEnvBool(envPriorityTierEnabled, false),
-		CanaryRouting:       utils.LoadEnvBool(envCanaryRoutingEnabled, false),
-		ModelListMode:       gateway.ModelListMode(modelDiscovery.listMode),
-		VerifyModelList:     modelDiscovery.maxAge > 0,
+		DisableRateLimiting:        utils.LoadEnvBool(envDisableRateLimiting, false),
+		PriorityTier:               utils.LoadEnvBool(envPriorityTierEnabled, false),
+		CanaryRouting:              utils.LoadEnvBool(envCanaryRoutingEnabled, false),
+		ModelListMode:              gateway.ModelListMode(modelDiscovery.listMode),
+		VerifyModelList:            modelDiscovery.maxAge > 0,
+		PerformanceCollectorConfig: telemetry.LoadConfigFromEnv(),
 	})
 
 	stateSyncEnabled := utils.LoadEnvBool("AIBRIX_STATESYNC_ENABLED", false)

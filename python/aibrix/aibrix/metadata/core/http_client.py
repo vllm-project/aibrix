@@ -262,7 +262,13 @@ class _HTTPClientMeta(type):
                 from aibrix.metadata.core.httpx_client import HTTPXClientWrapper
 
                 return HTTPXClientWrapper(**client_kwargs)
-            raise ValueError("AIBRIX_BATCH_RUNTIME_HTTP_CLIENT must be 'httpx_client'")
+            if client_backend == "aiohttp_client":
+                from aibrix.metadata.core.aiohttp_client import AIOHTTPClientWrapper
+
+                return AIOHTTPClientWrapper(**client_kwargs)
+            raise ValueError(
+                "AIBRIX_BATCH_RUNTIME_HTTP_CLIENT must be 'httpx_client' or 'aiohttp_client'"
+            )
         return super().__call__(**client_kwargs)
 
 

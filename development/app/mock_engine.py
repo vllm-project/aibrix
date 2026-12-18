@@ -55,8 +55,9 @@ class EngineProfile:
         return EngineProfile(**values)
 
 
-# Every number below is an estimate, not a measurement. See "Batching mock
-# engine" in README.md for how each was derived and for the calibration plan.
+# Unless a profile's comment says it was measured, every number below is an
+# estimate. See "Batching mock engine" in README.md for how each was derived
+# and for the calibration plan.
 PROFILES: Dict[str, EngineProfile] = {
     # Round numbers for hand-checked unit tests.
     "toy": EngineProfile(
@@ -90,6 +91,22 @@ PROFILES: Dict[str, EngineProfile] = {
         c1=0.05e-3,
         c2=0.04e-6,
         num_kv_blocks=25000,
+        gpus=1,
+    ),
+    # Qwen3-8B bf16 on one A100-SXM4-40GB, vLLM v0.32.0. Measured, not a roofline
+    # estimate: fitted to a per-request ITL sweep of 7804 requests, mean relative
+    # error 12%. KV blocks are the engine's own reported capacity for that run.
+    "qwen3-8b-a100-measured": EngineProfile(
+        name="qwen3-8b-a100-measured",
+        c0=0.011250450144008096,
+        a=6.203211704160517e-05,
+        b=0.0,
+        c1=4.808747133580867e-05,
+        c2=2.4291019784604644e-07,
+        num_kv_blocks=8362,
+        block_size=16,
+        max_num_seqs=256,
+        max_num_batched_tokens=8192,
         gpus=1,
     ),
     # 70B dense, GQA (80 layers, 8 KV heads), TP=4 on 80GB H100s. Roofline estimate.

@@ -59,6 +59,7 @@ import (
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/blacklist"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/modelclaim"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/ratelimiter"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/telemetry"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
@@ -136,6 +137,9 @@ type Server struct {
 	podBlacklist blacklist.PodBlacklist
 	// allBlacklistedLog throttles the "every ready pod is blacklisted" line per model.
 	allBlacklistedLog allBlacklistedLogThrottle
+	// perfCollector is the optional strategy-independent Phase 0 performance
+	// telemetry collector. Nil when AIBRIX_PERF_COLLECTOR_ENABLED is false.
+	perfCollector *telemetry.PerformanceCollector
 	// Broadcast channel for server-initiated shutdown
 	shutdownCh   <-chan struct{}
 	shutdown     chan struct{}
@@ -178,6 +182,9 @@ type processState struct {
 	isGatewayRspDone   bool // A response outcome was recorded, including an ImmediateResponse failure.
 	completed          bool
 	trackedModel       string
+	// perf holds opt-in per-stream performance telemetry bookkeeping.
+	// Allocated in Server.Process only when s.perfCollector != nil.
+	perf *perfState
 	// recvCh carries the result of the srv.Recv() this stream already has in
 	// flight. It is kept across processOnce calls because a call can return
 	// without consuming its message (PD fail-fast), and ext_proc requires that
@@ -193,8 +200,8 @@ type processState struct {
 	prefillFailFastDone bool
 	requestDone         sync.Once
 	rootSpan            trace.Span // main span
-	inferenceSpan       trace.Span // routing completion to final response body
-	firstRespSpan       trace.Span // routing completion to first response body chunk
+	inferenceSpan       trace.Span // inference start to request completion
+	firstRespSpan       trace.Span // inference start to first response body chunk
 	toLastRespSpan      trace.Span // first response body chunk to stream completion
 
 	// prefillSucceededSeen records that the PD prefill-success wakeup has been
@@ -271,12 +278,26 @@ func (st *processState) modelInFlightLabelsFor(model string) ([]string, []string
 // this processState.
 func (s *Server) finishRequestCount(st *processState) {
 	st.requestDone.Do(func() {
+		if st.completed && !st.isRespError && (st.routerCtx == nil || !st.routerCtx.RespError) {
+			st.latchCompletionStatus(telemetry.CompletionSuccess)
+		}
+		s.recordPerfCompletionOnce(st, TokenUsage{}, false)
 		s.cache.DoneRequestCount(st.routerCtx, st.requestID, st.model, st.traceTerm)
+		if st.perf != nil {
+			st.perf.requestCountAdded = false
+		}
 	})
 }
 
 func (s *Server) finishRequestTrace(st *processState, usage TokenUsage) {
 	st.requestDone.Do(func() {
+		isErr := st.isRespError || (st.perf != nil && st.perf.status == telemetry.CompletionError) || (st.routerCtx != nil && st.routerCtx.RespError)
+		if isErr {
+			st.latchCompletionStatus(telemetry.CompletionError)
+		} else {
+			st.latchCompletionStatus(telemetry.CompletionSuccess)
+		}
+		s.recordPerfCompletionOnce(st, usage, !isErr)
 		s.cache.DoneRequestTrace(
 			st.routerCtx,
 			st.requestID,
@@ -285,6 +306,9 @@ func (s *Server) finishRequestTrace(st *processState, usage TokenUsage) {
 			usage.CompletionTokens,
 			st.traceTerm,
 		)
+		if st.perf != nil {
+			st.perf.requestCountAdded = false
+		}
 	})
 }
 
@@ -333,6 +357,9 @@ type ServerOptions struct {
 	// callback must be non-blocking and non-panicking because it runs on the
 	// request processing path and is not recovered by Gateway.
 	InFlightObserver func(int)
+	// PerformanceCollectorConfig enables opt-in strategy-independent Phase 0
+	// performance telemetry (default disabled).
+	PerformanceCollectorConfig telemetry.Config
 }
 
 func NewServer(redisClient *redis.Client, client kubernetes.Interface, gatewayClient gatewayapi.Interface) *Server {
@@ -416,6 +443,7 @@ func NewServerWithOptions(redisClient *redis.Client, client kubernetes.Interface
 		httprouteCacheTTL:   httpRouteCacheTTL(),
 		httprouteErrorTTL:   defaultHTTPRouteErrorTTL,
 		encodeExecutor:      newEncodeExecutor(),
+		perfCollector:       telemetry.NewPerformanceCollector(options.PerformanceCollectorConfig, c),
 		shutdownCh:          shutdown,
 		shutdown:            shutdown,
 	}
@@ -459,10 +487,15 @@ func (s *Server) Process(srv extProcPb.ExternalProcessor_ProcessServer) (err err
 		requestID = rootSpan.SpanContext().TraceID().String()
 	}
 
+	var perf *perfState
+	if s.perfCollector != nil {
+		perf = &perfState{}
+	}
 	st := &processState{
 		ctx:       srv.Context(),
 		requestID: requestID,
 		rootSpan:  rootSpan,
+		perf:      perf,
 	}
 
 	metrics.IncGaugeMetric(metrics.GatewayInFlight, metrics.GetMetricHelp(metrics.GatewayInFlight), []string{"gateway_pod"}, podName)
@@ -473,9 +506,15 @@ func (s *Server) Process(srv extProcPb.ExternalProcessor_ProcessServer) (err err
 		// This is a fallback for any terminal path that did not explicitly finish
 		// bookkeeping. A non-empty model and routing context mean request-body
 		// processing progressed far enough that AddRequestCount may have run.
+		if !st.completed {
+			st.latchCompletionStatus(telemetry.CompletionError)
+		}
 		if st.model != "" && st.routerCtx != nil {
 			s.finishRequestCount(st)
 		}
+		// Fallback for arrivals that ended before finishRequestCount (e.g. early
+		// rejections or nil routerCtx). Must run before st.routerCtx.Delete().
+		s.recordPerfCompletionOnce(st, TokenUsage{}, false)
 		requestBuffers.Delete(st.requestID)
 		streamBuffers.Delete(st.requestID)
 		streamUsage.Delete(st.requestID)
@@ -653,6 +692,7 @@ func (s *Server) processOnce(srv extProcPb.ExternalProcessor_ProcessServer, st *
 			return s.handleDecodeWatchdog(srv, st, freshPhase)
 		}
 	case <-s.shutdownCh:
+		st.markError()
 		if st.model != "" {
 			s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, "aibrix_gateway_server_shutdown", "503", st.routerCtx)
 			s.finishRequestCount(st)
@@ -671,6 +711,7 @@ func (s *Server) processOnce(srv extProcPb.ExternalProcessor_ProcessServer, st *
 func (s *Server) preRecvCheck(st *processState) error {
 	select {
 	case <-s.shutdownCh:
+		st.markError()
 		if st.model != "" {
 			s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, "aibrix_gateway_server_shutdown", "503", st.routerCtx)
 			s.finishRequestCount(st)
@@ -680,6 +721,7 @@ func (s *Server) preRecvCheck(st *processState) error {
 
 	// Client cancelled or deadline exceeded
 	case <-st.ctx.Done():
+		st.latchCompletionStatus(telemetry.CompletionCancelled)
 		if st.model != "" {
 			if !st.isGatewayRspDone {
 				st.isGatewayRspDone = true
@@ -700,6 +742,7 @@ func (s *Server) handleRecvError(st *processState, err error) error {
 		select {
 		// check for shutdown
 		case <-s.shutdownCh:
+			st.markError()
 			if st.model != "" {
 				s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, "aibrix_gateway_server_shutdown", "503", st.routerCtx)
 				s.finishRequestCount(st)
@@ -722,6 +765,7 @@ func (s *Server) handleRecvError(st *processState, err error) error {
 		}
 
 		// client closed stream (EOF)
+		st.latchCompletionStatus(telemetry.CompletionCancelled)
 		if st.model != "" && !st.isGatewayRspDone {
 			st.isGatewayRspDone = true
 			s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, "client_cancelled_eof", "499", st.routerCtx)
@@ -734,6 +778,9 @@ func (s *Server) handleRecvError(st *processState, err error) error {
 	// Envoy can also cancel after an ImmediateResponse without completing the request.
 	stErr, ok := status.FromError(err)
 	if ok && stErr.Code() == codes.Canceled {
+		if !st.completed {
+			st.latchCompletionStatus(telemetry.CompletionCancelled)
+		}
 		if st.model != "" && !st.isGatewayRspDone {
 			st.isGatewayRspDone = true
 			if st.completed {
@@ -748,6 +795,7 @@ func (s *Server) handleRecvError(st *processState, err error) error {
 
 	// Record failed request metric for other gRPC errors
 	if ok {
+		st.markError()
 		if st.model != "" && !st.isGatewayRspDone {
 			st.isGatewayRspDone = true
 			s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, "gateway_request_fail", strconv.FormatUint(uint64(stErr.Code()), 10), st.routerCtx)
@@ -757,6 +805,7 @@ func (s *Server) handleRecvError(st *processState, err error) error {
 		return stErr.Err()
 	}
 
+	st.markError()
 	if st.model != "" && st.routerCtx != nil {
 		s.finishRequestCount(st)
 	}
@@ -775,17 +824,25 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 			st.routerCtx.Span = st.rootSpan
 			st.requestID = st.routerCtx.RequestID // sync requestID if it was overridden by traceparent header
 		}
+		s.recordPerfHeaderDispatchIfRouted(st, req.GetRequestHeaders().GetEndOfStream(), resp)
 		st.metricLabel = "gateway_req_headers"
 
 	case *extProcPb.ProcessingRequest_RequestBody:
 		resp, st.model, st.stream, st.traceTerm = s.HandleRequestBody(st.ctx, st.routerCtx, st.requestID, req, st.user)
 		st.metricLabel = gatewayReqBody
-		// ImmediateResponse means the request was rejected locally and never
-		// entered the inference stage.
+		// Start inference spans only for requests that Envoy will forward upstream.
 		if resp != nil && resp.GetImmediateResponse() == nil {
-			_, st.inferenceSpan = tracer.Start(st.ctx, "llm.inference")
+			s.recordPerfDispatch(st)
+			routeCtx := st.routerCtx
+			var startOpts []trace.SpanStartOption
+			// PD starts prefill inside Route for both synchronous and asynchronous dispatch.
+			// Combined pods leave PrefillStartTime unset.
+			if routeCtx.ResolvedStrategy == string(routing.RouterPD) && !routeCtx.PrefillStartTime.IsZero() {
+				startOpts = []trace.SpanStartOption{trace.WithTimestamp(routeCtx.PrefillStartTime)}
+			}
+			_, st.inferenceSpan = tracer.Start(st.ctx, "llm.inference", startOpts...)
 			if st.stream {
-				_, st.firstRespSpan = tracer.Start(st.ctx, "llm.time_to_first_response_chunk")
+				_, st.firstRespSpan = tracer.Start(st.ctx, "llm.time_to_first_response_chunk", startOpts...)
 			}
 		}
 
@@ -798,6 +855,7 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 		s.recordPodResponse(st)
 		st.lastRespHeaders = resp.GetResponseHeaders().GetResponse().GetHeaderMutation().GetSetHeaders()
 		if st.isRespError {
+			st.markError()
 			s.finishRequestCount(st)
 			resp = s.responseForResponseHeaderError(st, resp)
 			if resp.GetImmediateResponse() == nil && req.GetResponseHeaders().GetEndOfStream() && st.respErrorCode >= http.StatusBadRequest {
@@ -849,8 +907,9 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 			resp = s.handleErrorResponseBody(st, req.GetResponseBody())
 		} else {
 			var usage TokenUsage
-			resp, st.completed, usage = s.handleResponseBody(st.ctx, st.routerCtx, st.requestID, req, st.user, st.rpm, st.model, st.stream, st.completed, &st.emptyRespBodyResp)
+			resp, st.completed, usage = s.handleResponseBody(st.ctx, st.routerCtx, st.requestID, req, st.user, st.rpm, st.model, st.stream, st.completed, &st.emptyRespBodyResp, s.perfStreamState(st))
 			if st.completed {
+				latchResponseBodyErrorStatus(st, resp)
 				s.finishRequestTrace(st, usage)
 			}
 		}
@@ -860,9 +919,10 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 		klog.InfoS("unknown request type", "requestID", st.requestID, "msg_type", fmt.Sprintf("%T", req.Request))
 	}
 
-	st.trackModelInFlight()
+	s.trackRequestArrival(st)
 
 	if resp == nil {
+		st.markError()
 		klog.ErrorS(nil, "no ProcessingResponse generated for message", "requestID", st.requestID, "msg_type", fmt.Sprintf("%T", req.Request))
 		s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, "no_response_err", "500", st.routerCtx)
 		s.finishRequestCount(st)
@@ -888,8 +948,12 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 		return resp, nil
 	}
 
-	statusCode := strconv.Itoa(int(resp.GetImmediateResponse().GetStatus().GetCode()))
-	metricFail := getMetricErr(resp.GetImmediateResponse(), st.metricLabel)
+	imm := resp.GetImmediateResponse()
+	immCode := int(imm.GetStatus().GetCode())
+	s.latchImmediateResponseStatus(st, imm, immCode)
+
+	statusCode := strconv.Itoa(immCode)
+	metricFail := getMetricErr(imm, st.metricLabel)
 	s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, metricFail+"_fail", statusCode, st.routerCtx)
 	st.isGatewayRspDone = true
 
@@ -964,6 +1028,11 @@ func (s *Server) responseForResponseHeaderError(st *processState, resp *extProcP
 func (s *Server) sendProcessingResponse(srv extProcPb.ExternalProcessor_ProcessServer, st *processState, resp *extProcPb.ProcessingResponse) error {
 	if err := srv.Send(resp); err != nil {
 		klog.ErrorS(err, "gateway fail to send response to envoy-proxy", "requestID", st.requestID)
+		if errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			st.latchCompletionStatus(telemetry.CompletionCancelled)
+		} else {
+			st.markError()
+		}
 		if len(st.model) > 0 {
 			s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, "send_envoy_proxy", "499", st.routerCtx)
 			s.finishRequestCount(st)
@@ -1028,9 +1097,17 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 
 	// Encoder pods only run the encode stage. The PD router picks them from
 	// the roleset it routes to; every other strategy must not route to them.
+	// The blacklist drops excluded encoders here with no fallback: with none
+	// left, the serving pod encodes the media itself. The PD strategy filters
+	// its encoders with the rest of its list (excludeBlacklistedPD).
 	var encoders []*v1.Pod
+	// hadEncoders: the deployment has encoders, whether or not the blacklist leaves any. The
+	// encode stage still has to run without them, to drop the client's ec_transfer_params.
+	var hadEncoders bool
 	if !isPD {
 		readyPods, encoders = encode.SplitEncoders(readyPods)
+		hadEncoders = len(encoders) > 0
+		encoders = s.podBlacklist.FilterBlacklisted(encoders)
 	}
 
 	if len(readyPods) == 0 {
@@ -1040,7 +1117,9 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 	// Drop pods the blacklist currently excludes (a pod the probe sweep found dead or
 	// degraded, a load outlier, or one that just flapped back in). If that empties the list,
 	// route anyway rather than fail every request outright -- a blacklist is a
-	// soft preference, not a hard exclusion.
+	// soft preference, not a hard exclusion. For PD the same holds per RoleSet: when no
+	// RoleSet is left that the PD router can route to, the blacklist is ignored for the
+	// request (excludeBlacklistedPD).
 	//
 	// The exclusive strategies see every ready pod, so the whole list is filtered here. Every
 	// other request is filtered after the candidate stage, on its K candidates only (below):
@@ -1048,7 +1127,7 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 	// replica-inflight limit too, since its filter also runs on the candidates, after the
 	// blacklist's (narrowToInflightCapacity).
 	if isExclusive {
-		readyPods = s.excludeBlacklisted(routeCtx, readyPods)
+		readyPods = s.excludeBlacklistedExclusive(routeCtx, readyPods, isPD)
 	}
 
 	routerManager := s.routerManager
@@ -1140,7 +1219,7 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 				klog.Warningf("post-route update failed for request %s: %v", routeCtx.RequestID, err)
 			}
 		}
-		s.encodeMedia(routeCtx, encoders)
+		s.encodeMedia(routeCtx, encoders, hadEncoders)
 		return routeCtx.TargetAddress(), nil
 	}
 	// Clone unconditionally before shuffling and routing so that every
@@ -1163,7 +1242,7 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 		addr, err = router.Route(routeCtx, &utils.PodArray{Pods: readyPods})
 	}
 	if err == nil {
-		s.encodeMedia(routeCtx, encoders)
+		s.encodeMedia(routeCtx, encoders, hadEncoders)
 	}
 	return addr, err
 }
@@ -1229,8 +1308,13 @@ func newEncodeExecutor() *encode.Executor {
 // encodeMedia runs the encode stage for E+PD: when the pod picked to serve a
 // vLLM request has encoders in its roleset, the request's media items are
 // encoded on them first. The PD router runs the stage itself.
-func (s *Server) encodeMedia(routeCtx *types.RoutingContext, encoders []*v1.Pod) {
-	if len(encoders) == 0 || s.encodeExecutor == nil {
+//
+// hadEncoders says the deployment has encoders even if encoders, what the blacklist left of
+// them, is empty. The stage then still runs, as it does in the PD router: with no encoder to
+// send the media to, it drops the ec_transfer_params the client sent, which vLLM would
+// otherwise read the producer's address from.
+func (s *Server) encodeMedia(routeCtx *types.RoutingContext, encoders []*v1.Pod, hadEncoders bool) {
+	if (len(encoders) == 0 && !hadEncoders) || s.encodeExecutor == nil {
 		return
 	}
 	target := routeCtx.TargetPod()
@@ -1555,6 +1639,7 @@ func (s *Server) Shutdown() {
 			klog.ErrorS(err, "Error stopping HTTP server")
 		}
 	}
+	s.perfCollector.Close()
 }
 
 func (s *Server) responseErrorProcessing(ctx context.Context, routingCtx *types.RoutingContext, resp *extProcPb.ProcessingResponse, respErrorCode int,

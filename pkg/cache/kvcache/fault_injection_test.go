@@ -55,7 +55,7 @@ func (h *kvViewHandler) HandleEvent(event KVEvent) error {
 		})
 	case *AllBlocksClearedEvent:
 		h.clears++
-		return h.index.RemovePrefix(h.model, h.lora, h.pod)
+		return h.index.RemoveSource(h.model, h.lora, h.pod)
 	}
 	return nil
 }

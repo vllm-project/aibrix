@@ -22,9 +22,8 @@ and an ``on_result`` sink. The same engine backs both batch jobs and benchmarks.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import ceil, isfinite
-from threading import Lock
 from time import time
 from typing import (
     Any,
@@ -123,26 +122,45 @@ class DispatchStatsSnapshot:
     p90_qps_wait_seconds: Optional[float]
     avg_send_latency_seconds: Optional[float]
     p90_send_latency_seconds: Optional[float]
+    avg_storage_persistence_seconds: Optional[float]
+    p90_storage_persistence_seconds: Optional[float]
+    avg_metastore_operation_seconds: Optional[float]
+    p90_metastore_operation_seconds: Optional[float]
+    avg_timer_drift_seconds: Optional[float]
+    p90_timer_drift_seconds: Optional[float]
+    max_timer_drift_seconds: Optional[float]
+
+
+@dataclass(slots=True)
+class _DispatchWindow:
+    started: int = 0
+    completed: int = 0
+    failed: int = 0
+    latencies: list[float] = field(default_factory=list)
+    queue_waits: list[float] = field(default_factory=list)
+    qps_waits: list[float] = field(default_factory=list)
+    send_latencies: list[float] = field(default_factory=list)
+    storage_persistence_latencies: list[float] = field(default_factory=list)
+    metastore_operation_latencies: list[float] = field(default_factory=list)
+    timer_drifts: list[float] = field(default_factory=list)
 
 
 class DispatchStats:
-    """Lightweight per-run dispatch counters for logs and tests."""
+    """Per-run dispatch counters optimized for single event-loop access.
+
+    The dispatch engine updates these counters from its own asyncio tasks, so the
+    hot path does not need a thread lock. Reset snapshots swap the active window
+    object, keeping per-request updates cheap while preserving total counters.
+    """
 
     def __init__(self) -> None:
-        self._lock = Lock()
         self._started = 0
         self._completed = 0
         self._failed = 0
         self._inflight = 0
         self._limit = 0
         self._max_inflight = 0
-        self._window_started = 0
-        self._window_completed = 0
-        self._window_failed = 0
-        self._window_latencies: list[float] = []
-        self._window_queue_waits: list[float] = []
-        self._window_qps_waits: list[float] = []
-        self._window_send_latencies: list[float] = []
+        self._window = _DispatchWindow()
 
     def record_start(
         self,
@@ -152,14 +170,14 @@ class DispatchStats:
         queue_wait_seconds: float = 0.0,
         qps_wait_seconds: float = 0.0,
     ) -> None:
-        with self._lock:
-            self._started += 1
-            self._window_started += 1
-            self._limit = max(int(limit), 1)
-            self._inflight = max(int(inflight), 0)
-            self._max_inflight = max(self._max_inflight, self._inflight)
-            self._window_queue_waits.append(max(float(queue_wait_seconds), 0.0))
-            self._window_qps_waits.append(max(float(qps_wait_seconds), 0.0))
+        window = self._window
+        self._started += 1
+        window.started += 1
+        self._limit = max(int(limit), 1)
+        self._inflight = max(int(inflight), 0)
+        self._max_inflight = max(self._max_inflight, self._inflight)
+        window.queue_waits.append(max(float(queue_wait_seconds), 0.0))
+        window.qps_waits.append(max(float(qps_wait_seconds), 0.0))
 
     def record_complete(
         self,
@@ -170,51 +188,72 @@ class DispatchStats:
         limit: int,
         inflight: int,
     ) -> None:
-        with self._lock:
-            self._completed += 1
-            self._window_completed += 1
-            if not success:
-                self._failed += 1
-                self._window_failed += 1
-            self._limit = max(int(limit), 1)
-            self._inflight = max(int(inflight), 0)
-            self._window_latencies.append(max(float(latency_seconds), 0.0))
-            self._window_send_latencies.append(max(float(send_latency_seconds), 0.0))
+        window = self._window
+        self._completed += 1
+        window.completed += 1
+        if not success:
+            self._failed += 1
+            window.failed += 1
+        self._limit = max(int(limit), 1)
+        self._inflight = max(int(inflight), 0)
+        window.latencies.append(max(float(latency_seconds), 0.0))
+        window.send_latencies.append(max(float(send_latency_seconds), 0.0))
+
+    def record_persistence(
+        self,
+        *,
+        storage_persistence_seconds: float = 0.0,
+        metastore_operation_seconds: float = 0.0,
+    ) -> None:
+        window = self._window
+        window.storage_persistence_latencies.append(
+            max(float(storage_persistence_seconds), 0.0)
+        )
+        window.metastore_operation_latencies.append(
+            max(float(metastore_operation_seconds), 0.0)
+        )
+
+    def record_timer_drift(self, *, drift_seconds: float) -> None:
+        self._window.timer_drifts.append(max(float(drift_seconds), 0.0))
 
     def snapshot(self, *, reset_window: bool = False) -> DispatchStatsSnapshot:
-        with self._lock:
-            latencies = list(self._window_latencies)
-            queue_waits = list(self._window_queue_waits)
-            qps_waits = list(self._window_qps_waits)
-            send_latencies = list(self._window_send_latencies)
-            snapshot = DispatchStatsSnapshot(
-                started=self._started,
-                completed=self._completed,
-                failed=self._failed,
-                inflight=self._inflight,
-                limit=self._limit,
-                max_inflight=self._max_inflight,
-                window_started=self._window_started,
-                window_completed=self._window_completed,
-                window_failed=self._window_failed,
-                avg_latency_seconds=_average(latencies),
-                p90_latency_seconds=_percentile(latencies, 0.90),
-                avg_queue_wait_seconds=_average(queue_waits),
-                p90_queue_wait_seconds=_percentile(queue_waits, 0.90),
-                avg_qps_wait_seconds=_average(qps_waits),
-                p90_qps_wait_seconds=_percentile(qps_waits, 0.90),
-                avg_send_latency_seconds=_average(send_latencies),
-                p90_send_latency_seconds=_percentile(send_latencies, 0.90),
-            )
-            if reset_window:
-                self._window_started = 0
-                self._window_completed = 0
-                self._window_failed = 0
-                self._window_latencies = []
-                self._window_queue_waits = []
-                self._window_qps_waits = []
-                self._window_send_latencies = []
-            return snapshot
+        window = self._window
+        if reset_window:
+            self._window = _DispatchWindow()
+        return DispatchStatsSnapshot(
+            started=self._started,
+            completed=self._completed,
+            failed=self._failed,
+            inflight=self._inflight,
+            limit=self._limit,
+            max_inflight=self._max_inflight,
+            window_started=window.started,
+            window_completed=window.completed,
+            window_failed=window.failed,
+            avg_latency_seconds=_average(window.latencies),
+            p90_latency_seconds=_percentile(window.latencies, 0.90),
+            avg_queue_wait_seconds=_average(window.queue_waits),
+            p90_queue_wait_seconds=_percentile(window.queue_waits, 0.90),
+            avg_qps_wait_seconds=_average(window.qps_waits),
+            p90_qps_wait_seconds=_percentile(window.qps_waits, 0.90),
+            avg_send_latency_seconds=_average(window.send_latencies),
+            p90_send_latency_seconds=_percentile(window.send_latencies, 0.90),
+            avg_storage_persistence_seconds=_average(
+                window.storage_persistence_latencies
+            ),
+            p90_storage_persistence_seconds=_percentile(
+                window.storage_persistence_latencies, 0.90
+            ),
+            avg_metastore_operation_seconds=_average(
+                window.metastore_operation_latencies
+            ),
+            p90_metastore_operation_seconds=_percentile(
+                window.metastore_operation_latencies, 0.90
+            ),
+            avg_timer_drift_seconds=_average(window.timer_drifts),
+            p90_timer_drift_seconds=_percentile(window.timer_drifts, 0.90),
+            max_timer_drift_seconds=_maximum(window.timer_drifts),
+        )
 
 
 class _CapacityScaledConcurrencyController:
@@ -891,6 +930,12 @@ def _percentile(values: list[float], percentile: float) -> Optional[float]:
     ordered = sorted(values)
     index = min(ceil(len(ordered) * percentile) - 1, len(ordered) - 1)
     return ordered[max(index, 0)]
+
+
+def _maximum(values: list[float]) -> Optional[float]:
+    if not values:
+        return None
+    return max(values)
 
 
 class _QpsGate:

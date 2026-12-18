@@ -49,7 +49,7 @@ func (p *zeroOutputPredictor) Predict(int) int {
 
 func TestOutputPredictionCachesZero(t *testing.T) {
 	predictor := &zeroOutputPredictor{}
-	ctx := &RoutingContext{tokens: []int{1}}
+	ctx := &RoutingContext{prompt: promptState{tokens: []int{1}}}
 	ctx.SetOutputPredictor(predictor)
 	for i := 0; i < 3; i++ {
 		got, err := ctx.TokenLength()
@@ -63,7 +63,7 @@ func TestOutputPredictionCachesZero(t *testing.T) {
 }
 
 func TestOutputPredictionChangesWithPredictor(t *testing.T) {
-	ctx := &RoutingContext{tokens: []int{1}}
+	ctx := &RoutingContext{prompt: promptState{tokens: []int{1}}}
 	first := &changingOutputPredictor{first: 8}
 	second := &changingOutputPredictor{first: 64}
 	ctx.SetOutputPredictor(first)
@@ -88,8 +88,8 @@ func TestOutputPredictionChangesWithPredictor(t *testing.T) {
 
 func TestOutputPredictionIsRequestScoped(t *testing.T) {
 	predictor := &changingOutputPredictor{}
-	first := &RoutingContext{tokens: []int{1}}
-	second := &RoutingContext{tokens: []int{1}}
+	first := &RoutingContext{prompt: promptState{tokens: []int{1}}}
+	second := &RoutingContext{prompt: promptState{tokens: []int{1}}}
 	first.SetOutputPredictor(predictor)
 	second.SetOutputPredictor(predictor)
 	a, err := first.TokenLength()
@@ -107,13 +107,13 @@ func TestOutputPredictionIsRequestScoped(t *testing.T) {
 
 func TestOutputPredictionResetsWhenContextReused(t *testing.T) {
 	predictor := &changingOutputPredictor{}
-	ctx := &RoutingContext{tokens: []int{1}}
+	ctx := &RoutingContext{prompt: promptState{tokens: []int{1}}}
 	ctx.SetOutputPredictor(predictor)
 	if got, err := ctx.TokenLength(); err != nil || got != 16 {
 		t.Fatalf("original request: got=%d err=%v", got, err)
 	}
 	ctx.reset(context.Background(), "slo", "model", "hello", "next", "")
-	ctx.tokens = []int{1}
+	ctx.prompt.tokens = []int{1}
 	if _, err := ctx.TokenLength(); err == nil {
 		t.Fatal("reused context must require a predictor")
 	}
@@ -125,7 +125,7 @@ func TestOutputPredictionResetsWhenContextReused(t *testing.T) {
 
 func TestOutputPredictionStableAcrossFeatureReads(t *testing.T) {
 	predictor := &changingOutputPredictor{}
-	ctx := &RoutingContext{tokens: []int{1, 2, 3}}
+	ctx := &RoutingContext{prompt: promptState{tokens: []int{1, 2, 3}}}
 	ctx.SetOutputPredictor(predictor)
 	first, err := ctx.Features()
 	if err != nil {
@@ -144,5 +144,30 @@ func TestOutputPredictionStableAcrossFeatureReads(t *testing.T) {
 	}
 	if float64(length) != first[0] || predictor.calls != 1 {
 		t.Fatalf("output prediction resampled: length=%d first=%v calls=%d", length, first, predictor.calls)
+	}
+}
+
+func TestOutputPredictionAllocatedLazilyAndKeptAcrossReset(t *testing.T) {
+	ctx := &RoutingContext{}
+	if old := ctx.SetOutputPredictor(nil); old != nil || ctx.prediction != nil {
+		t.Fatal("detaching a predictor from a context that has none must not allocate")
+	}
+
+	ctx.SetOutputPredictor(&zeroOutputPredictor{})
+	kept := ctx.prediction
+	if kept == nil {
+		t.Fatal("attaching a predictor must allocate the prediction")
+	}
+	ctx.prompt.tokens = []int{1}
+	if _, err := ctx.TokenLength(); err != nil || !kept.sampled {
+		t.Fatalf("expected a sampled prediction: err=%v sampled=%v", err, kept.sampled)
+	}
+
+	ctx.reset(context.Background(), "slo", "model", "hello", "next", "")
+	if ctx.prediction != kept {
+		t.Fatal("reset should keep the allocation for the next request")
+	}
+	if kept.predictor != nil || kept.sampled || kept.tokens != 0 {
+		t.Fatalf("reset must clear the predictor and sample: %+v", *kept)
 	}
 }

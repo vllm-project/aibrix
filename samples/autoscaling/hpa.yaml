@@ -16,7 +16,7 @@ spec:
       port: '8000'
       path: /metrics
       targetMetric: gpu_cache_usage_perc
-      targetValue: '50'
+      targetValue: '0.5'
   scaleTargetRef:
     apiVersion: apps/v1
     kind: Deployment
