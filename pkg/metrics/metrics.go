@@ -272,6 +272,7 @@ var (
 			MetricSource:         PodRawMetrics,
 			MetricType:           MetricType{Raw: Counter},
 			sumPodRequestCounter: true,
+			modelClaimSupported:  true,
 			EngineMetricsNameMapping: map[string]string{
 				EngineNameVLLM: "http_requests_total",
 			},

@@ -521,8 +521,13 @@ func podCounterIncrement(pod *Pod, metricName string, value metrics.MetricValue)
 	}
 
 	increment := value.GetSimpleValue()
-	if previous, ok := pod.Metrics.Load(metricName); ok && previous.Value != nil && increment >= previous.Value.GetSimpleValue() {
-		increment -= previous.Value.GetSimpleValue()
+	if previous, ok := pod.Metrics.Load(metricName); ok && previous.Value != nil {
+		if increment >= previous.Value.GetSimpleValue() {
+			increment -= previous.Value.GetSimpleValue()
+		} else {
+			metrics.DeleteEngineMetricFromPrometheus(
+				&types.RoutingContext{Model: ""}, pod.Pod, metricName, previous.Value.GetLabelValues())
+		}
 	}
 	return &metrics.SimpleMetricValue{Value: increment, Labels: value.GetLabelValues()}
 }

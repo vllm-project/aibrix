@@ -329,6 +329,31 @@ func TestBuildMetricLabels(t *testing.T) {
 	}, labelValues)
 }
 
+func TestPodCounterIncrementResetsExporterAfterCounterReset(t *testing.T) {
+	registry, restore := metrics.SwapDefaultRegistryForTest()
+	t.Cleanup(restore)
+	pod := newReadyMetricsPod("counter-reset-pod", "counter-reset-uid")
+	current := &metrics.SimpleMetricValue{Value: 130}
+	metrics.EmitMetricToPrometheus(&types.RoutingContext{Model: ""}, pod.Pod, metrics.HTTPRequestTotal, current, nil)
+	pod.Metrics.Store(metrics.HTTPRequestTotal, MetricRecord{Value: current})
+
+	reset := &metrics.SimpleMetricValue{Value: 5}
+	export := podCounterIncrement(pod, metrics.HTTPRequestTotal, reset)
+	metrics.EmitMetricToPrometheus(&types.RoutingContext{Model: ""}, pod.Pod, metrics.HTTPRequestTotal, export, nil)
+
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() != metrics.HTTPRequestTotal {
+			continue
+		}
+		require.Len(t, family.Metric, 1)
+		assert.Equal(t, 5.0, family.Metric[0].GetCounter().GetValue())
+		return
+	}
+	t.Fatal("HTTP request counter was not exported")
+}
+
 func TestPodCounterIncrementUsesRegisteredCounters(t *testing.T) {
 	pod := newReadyMetricsPod("counter-pod", "counter-pod-uid")
 	pod.Metrics.Store(metrics.HTTPRequestTotal, MetricRecord{Value: &metrics.SimpleMetricValue{Value: 3}})

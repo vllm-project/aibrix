@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -114,7 +115,7 @@ func TestEngineMetricsFetcher_VLLMOmniBulkKeepsOmniFamilies(t *testing.T) {
 	}
 }
 
-func TestEngineMetricsFetcher_ModelClaimIncludesPodMetrics(t *testing.T) {
+func TestEngineMetricsFetcher_ModelClaimIncludesSupportedPodMetricsOnly(t *testing.T) {
 	server := setupMockServer(`# TYPE http_requests_total counter
 http_requests_total{method="GET",status="2xx",handler="/v1/models"} 3
 `, http.StatusOK, 0)
@@ -129,6 +130,13 @@ http_requests_total{method="GET",status="2xx",handler="/v1/models"} 3
 	assert.Equal(t, 3.0, result.Metrics[HTTPRequestTotal].GetSimpleValue())
 	assert.Empty(t, result.Metrics[HTTPRequestTotal].GetLabelValues())
 	assert.Empty(t, result.ModelMetrics)
+
+	result, err = NewEngineMetricsFetcher().FetchModelTypedMetrics(
+		context.Background(), endpoint, EngineNameVLLM, "claim-pod", "model-a", []string{HTTPRequestDurationSeconds})
+	require.NoError(t, err)
+	assert.Empty(t, result.Metrics)
+	assert.Empty(t, result.ModelMetrics)
+
 }
 
 func TestEngineMetricsFetcher_VLLMOmniPreferenceDoesNotApplyToModelClaim(t *testing.T) {
@@ -788,6 +796,24 @@ func TestEngineMetricsFetcher_FetchAllTypedMetrics_SleepStateLabelFilter(t *test
 		assert.Equal(t, 0.0, result.ModelMetrics[key].GetSimpleValue(),
 			"discard_all=1 folding in last must not read as awake=1: the engine is asleep at level 2")
 	})
+}
+
+func TestSumPodCounterRejectsInvalidValues(t *testing.T) {
+	for name, value := range map[string]float64{
+		"negative": -1,
+		"nan":      math.NaN(),
+		"infinite": math.Inf(1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			metric := &dto.Metric{Counter: &dto.Counter{Value: &value}}
+			family := &dto.MetricFamily{
+				Type:   dto.MetricType_COUNTER.Enum(),
+				Metric: []*dto.Metric{metric},
+			}
+			_, err := sumPodCounter(family)
+			require.ErrorContains(t, err, "finite and nonnegative")
+		})
+	}
 }
 
 func TestSumPodCounterRejectsNilFamily(t *testing.T) {

@@ -96,6 +96,8 @@ type Metric struct {
 	sumPodRequestGauge bool
 	// sumPodRequestCounter combines all series for a single Pod value and drops series labels.
 	sumPodRequestCounter bool
+	// modelClaimSupported marks pod-scoped metrics that a bound ModelClaim may publish.
+	modelClaimSupported bool
 }
 
 // MetricValue is the interface for all metric values.

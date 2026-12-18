@@ -383,7 +383,7 @@ func (ef *EngineMetricsFetcher) fetchTypedMetrics(ctx context.Context, endpoint,
 		}
 
 		// Store in appropriate scope
-		if metricDef.MetricScope == PodMetricScope {
+		if metricDef.MetricScope == PodMetricScope && (servedModel == "" || metricDef.modelClaimSupported) {
 			metricValue, err := ef.parseMetricFromFamily(allMetrics, rawMetricName, result.EngineType, metricDef)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Errorf("failed to parse metric %s: %v in endpoint %s", metricName, err, identifier))
@@ -708,7 +708,14 @@ func sumPodCounter(family *dto.MetricFamily) (MetricValue, error) {
 		if counter == nil || counter.Value == nil {
 			return nil, fmt.Errorf("missing counter value for %s", family.GetName())
 		}
-		total += counter.GetValue()
+		value := counter.GetValue()
+		if value < 0 || math.IsNaN(value) || math.IsInf(value, 0) {
+			return nil, fmt.Errorf("counter value for %s must be finite and nonnegative, got %v", family.GetName(), value)
+		}
+		total += value
+		if math.IsInf(total, 0) || math.IsNaN(total) {
+			return nil, fmt.Errorf("counter total for %s is not finite", family.GetName())
+		}
 	}
 	return &SimpleMetricValue{Value: total, Labels: map[string]string{}}, nil
 }
