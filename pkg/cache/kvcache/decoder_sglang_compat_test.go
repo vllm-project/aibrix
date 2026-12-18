@@ -28,6 +28,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	msgpack "github.com/vmihailenco/msgpack/v5"
 )
 
 const (
@@ -111,6 +112,57 @@ func TestDecodeSGLangEagleBigramPages(t *testing.T) {
 	assert.Equal(t, [][]byte{sglangTokens(11, 13), sglangTokens(13, 15)}, ev.TokenIDs)
 }
 
+// sglangBatch marshals map-encoded events in SGLang's [ts, events,
+// attn_dp_rank] batch.
+func sglangBatch(t *testing.T, rank interface{}, events ...map[string]interface{}) []byte {
+	t.Helper()
+	raw := make([]interface{}, len(events))
+	for i, event := range events {
+		raw[i] = event
+	}
+	data, err := msgpack.Marshal([]interface{}{1760000000.5, raw, rank})
+	require.NoError(t, err)
+	return data
+}
+
+// sglangBlockStored marshals one map-encoded BlockStored with these token_ids
+// and a page size of 2 in SGLang's [ts, events, attn_dp_rank] batch.
+func sglangBlockStored(t *testing.T, tokenIDs []interface{}) []byte {
+	t.Helper()
+	return sglangBatch(t, int64(0), map[string]interface{}{
+		"type": "BlockStored", "block_hashes": []interface{}{int64(106)}, "parent_block_hash": nil,
+		"token_ids": tokenIDs, "block_size": int64(2), "medium": "GPU",
+	})
+}
+
+// EAGLE pairs are taken all or nothing: every element a [token, next token]
+// pair chaining to the one before, as SGLang's bigrams are. Any other shape
+// drops the batch instead of indexing the wrong tokens.
+func TestDecodeSGLangEaglePairShapes(t *testing.T) {
+	pair := func(ids ...int64) []interface{} {
+		p := make([]interface{}, len(ids))
+		for i, id := range ids {
+			p[i] = id
+		}
+		return p
+	}
+	ev := requireSingleBlockStored(t, sglangBlockStored(t, []interface{}{pair(11, 12), pair(12, 13)}))
+	assert.Equal(t, [][]byte{sglangTokens(11, 13)}, ev.TokenIDs)
+
+	for name, tokenIDs := range map[string][]interface{}{
+		"pair after a single token": {int64(11), pair(12, 13)},
+		"single token after a pair": {pair(11, 12), int64(12)},
+		"nested page of size 2":     {pair(11, 12), pair(13, 14)},
+		"three-element pair":        {pair(11, 12), pair(12, 13, 14)},
+		"one-element pair":          {pair(11, 12), pair(12)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := DecodeEventBatch(sglangBlockStored(t, tokenIDs), "m", "p")
+			assert.ErrorContains(t, err, "token_ids[1]")
+		})
+	}
+}
+
 func TestDecodeSGLangHiCacheEvents(t *testing.T) {
 	batch, err := DecodeEventBatch(decodeHex(t, sglangHiCache), "m", "p")
 	require.NoError(t, err)
@@ -160,4 +212,16 @@ func TestDecodeArrayEventHasNoCacheSalt(t *testing.T) {
 
 func TestDecodeVLLMMapEventHasNoCacheSalt(t *testing.T) {
 	assert.Nil(t, requireSingleBlockStored(t, decodeHex(t, vllmMapMaximal)).CacheSalt)
+}
+
+// A nil attn_dp_rank reads as no rank; a rank of any other non-integer type
+// still drops the batch.
+func TestDecodeSGLangBatchRank(t *testing.T) {
+	cleared := map[string]interface{}{"type": "AllBlocksCleared"}
+	batch, err := DecodeEventBatch(sglangBatch(t, nil, cleared), "m", "p")
+	require.NoError(t, err)
+	require.Len(t, batch.Events, 1)
+
+	_, err = DecodeEventBatch(sglangBatch(t, "0", cleared), "m", "p")
+	assert.ErrorContains(t, err, "data_parallel_rank is not an int")
 }
