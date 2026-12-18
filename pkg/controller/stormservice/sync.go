@@ -33,6 +33,7 @@ import (
 
 	orchestrationv1alpha1 "github.com/vllm-project/aibrix/api/orchestration/v1alpha1"
 	"github.com/vllm-project/aibrix/pkg/controller/constants"
+	"github.com/vllm-project/aibrix/pkg/controller/stormservice/metrics"
 	utils "github.com/vllm-project/aibrix/pkg/controller/util/orchestration"
 	"github.com/vllm-project/aibrix/pkg/controller/util/patch"
 )
@@ -357,6 +358,9 @@ func (r *StormServiceReconciler) updateStatus(ctx context.Context, stormService 
 			reconcileErr.Error(),
 		))
 		syncStormServiceProgressingCondition(stormService, checkpoint, time.Now())
+		if err := r.trackRolloutDuration(ctx, stormService, checkpoint, false); err != nil {
+			return false, err
+		}
 		err := r.Client.Status().Update(ctx, stormService)
 		return false, err
 	}
@@ -389,10 +393,14 @@ func (r *StormServiceReconciler) updateStatus(ctx context.Context, stormService 
 	stormService.Status.NotReadyReplicas = int32(len(notReady))
 	// set conditions
 	specReplica := stormService.Spec.ResolvedReplicas()
+	metrics.SetStormServiceRoleSets(stormService.Namespace, stormService.Name, specReplica, stormService.Status.ReadyReplicas)
 	stormServiceReady := stormService.Status.ReadyReplicas >= specReplica &&
 		stormService.Status.UpdatedReplicas == specReplica &&
 		stormService.Status.Replicas == specReplica &&
 		stormService.Status.CurrentRevision == stormService.Status.UpdateRevision
+	if err := r.trackRolloutDuration(ctx, stormService, checkpoint, stormServiceReady); err != nil {
+		return false, err
+	}
 	if stormServiceReady {
 		setStormServiceAvailabilityCondition(&stormService.Status, true)
 	} else {

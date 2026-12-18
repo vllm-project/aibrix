@@ -34,6 +34,7 @@ import (
 	orchestrationv1alpha1 "github.com/vllm-project/aibrix/api/orchestration/v1alpha1"
 	"github.com/vllm-project/aibrix/pkg/controller/constants"
 	controllerdrain "github.com/vllm-project/aibrix/pkg/controller/drain"
+	"github.com/vllm-project/aibrix/pkg/controller/stormservice/metrics"
 	ctrlutil "github.com/vllm-project/aibrix/pkg/controller/util"
 	utils "github.com/vllm-project/aibrix/pkg/controller/util/orchestration"
 	"github.com/vllm-project/aibrix/pkg/controller/util/patch"
@@ -131,7 +132,9 @@ func (r *RoleSetReconciler) calculateStatus(ctx context.Context, rs *orchestrati
 	newStatus := rs.Status.DeepCopy()
 	newStatus.Roles = nil
 	var notReadyRoles []string
+	roleNames := make([]string, 0, len(rs.Spec.Roles))
 	for _, role := range rs.Spec.Roles {
+		roleNames = append(roleNames, role.Name)
 		if roleStatus, err := r.calculateStatusForRole(ctx, rs, &role); err != nil {
 			// TODO: add into condition
 			klog.Warningf("Failed to calculate status for role %s: %v", role.Name, err)
@@ -141,8 +144,10 @@ func (r *RoleSetReconciler) calculateStatus(ctx context.Context, rs *orchestrati
 			if roleStatus.ReadyReplicas < getRoleReplicas(&role) {
 				notReadyRoles = append(notReadyRoles, role.Name)
 			}
+			metrics.SetRoleSetRolePods(rs.Namespace, rs.Name, role.Name, getRoleReplicas(&role), roleStatus.ReadyReplicas)
 		}
 	}
+	metrics.PruneRoleSetRoles(rs.Namespace, rs.Name, roleNames)
 
 	if len(notReadyRoles) > 0 {
 		notReadyCondition := utils.NewCondition(orchestrationv1alpha1.RoleSetReady, v1.ConditionFalse, "roleset is not ready", fmt.Sprintf("role %s is not ready", strings.Join(notReadyRoles, ",")))

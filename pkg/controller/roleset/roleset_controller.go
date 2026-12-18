@@ -23,6 +23,7 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/tools/record"
@@ -36,6 +37,7 @@ import (
 	orchestrationv1alpha1 "github.com/vllm-project/aibrix/api/orchestration/v1alpha1"
 	"github.com/vllm-project/aibrix/pkg/config"
 	controllerdrain "github.com/vllm-project/aibrix/pkg/controller/drain"
+	"github.com/vllm-project/aibrix/pkg/controller/stormservice/metrics"
 	orchestrationctrl "github.com/vllm-project/aibrix/pkg/controller/util/orchestration"
 	"github.com/vllm-project/aibrix/pkg/controller/util/patch"
 )
@@ -114,6 +116,9 @@ func (r *RoleSetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	defer cancel()
 	roleSet := &orchestrationv1alpha1.RoleSet{}
 	if err := r.Get(ctx, req.NamespacedName, roleSet); err != nil {
+		if apierrors.IsNotFound(err) {
+			metrics.ClearRoleSet(req.Namespace, req.Name)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if roleSet.DeletionTimestamp != nil {
@@ -124,6 +129,7 @@ func (r *RoleSetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			klog.Infof("Reconciling RoleSet %s finalize not done yet, reconcile after %v seconds", req.String(), DefaultRequeueAfter)
 			return ctrl.Result{RequeueAfter: DefaultRequeueAfter}, nil
 		}
+		metrics.ClearRoleSet(roleSet.Namespace, roleSet.Name)
 		return ctrl.Result{}, nil
 	} else if !controllerutil.ContainsFinalizer(roleSet, RoleSetFinalizer) {
 		// add finalizer if not exist
