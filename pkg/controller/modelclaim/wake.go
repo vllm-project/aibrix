@@ -98,8 +98,8 @@ func movingReason(reason string) bool {
 // its claim. That is an engine whose card is promised more than it has, and one
 // whose runtime reports that it could not wake it. The instance is marked
 // failed, with the reason, and the mark is written before anything else is done
-// to the engine. The replacement that follows in the same pass then stops the
-// engine and places the claim anew. A mark that cannot be written ends the pass,
+// to the engine. The replacement records a pending stop on the source Pod
+// before placing the claim anew. A mark that cannot be written ends the pass
 // and leaves the engine as it was. A card that cannot take the
 // engine back, with no other pod to go to, keeps the request waiting. A wake
 // that failed with no other pod to go to takes the request back, so the next
@@ -192,6 +192,9 @@ func (r *ModelClaimReconciler) wakeRequested(
 		if ledger.judgeable {
 			turn, ledger = r.wakeTurnOn(ctx, pm, pod, ledger, claims, readings)
 		}
+		// Keep the observation used to decide the wake. The wake call
+		// invalidates the reading, and the Runtime might go away afterwards.
+		sourceSnapshot, _ := readings.of(ctx, pod)
 		if turn != wakeNow {
 			// The card has no room for it. Its neighbours' floors leave none,
 			// or they hold KV beyond their floors, which the card lent them
@@ -209,7 +212,7 @@ func (r *ModelClaimReconciler) wakeRequested(
 				continue
 			}
 			if canPlaceElsewhere(pm, candidates, ledgersOf) {
-				if err := r.markMoving(ctx, pm, i, pod, instanceReasonNoRoomToWake,
+				if err := r.markMoving(ctx, pm, i, pod, sourceSnapshot, instanceReasonNoRoomToWake,
 					fmt.Sprintf("its card on pod %s is promised more than it has", pod.Name)); err != nil {
 					return woke, err
 				}
@@ -241,7 +244,7 @@ func (r *ModelClaimReconciler) wakeRequested(
 		}
 		if err != nil {
 			if canPlaceElsewhere(pm, candidates, ledgersOf) {
-				if err := r.markMoving(ctx, pm, i, pod, instanceReasonWakeFailed,
+				if err := r.markMoving(ctx, pm, i, pod, sourceSnapshot, instanceReasonWakeFailed,
 					fmt.Sprintf("the runtime on pod %s could not wake it: %v", pod.Name, err)); err != nil {
 					return woke, err
 				}
@@ -710,21 +713,21 @@ func heldAsPlannedForWake(engines []engineOnPod, limits []plannedKVLimit, waking
 // markMoving marks an instance whose engine cannot wake where it is, so that
 // the replacement of failed instances moves its claim to another pod.
 //
-// The mark is written at once. The replacement stops the engine before it
-// writes its own record, and a pass that ended between the two, on a conflict
-// or with no pod that answers, would otherwise leave the claim saying that the
-// engine sleeps, with no engine there. Written, the mark stands until the claim
-// has moved, as a failed instance does. The route says at once that the claim
-// moves, so a client is told how long to wait, even while the replacement
-// waits its turn.
+// The mark is written at once and stands until the claim moves or the move is
+// called off. The route says at once that the claim moves, so a client is told
+// how long to wait, even while the replacement waits its turn.
 func (r *ModelClaimReconciler) markMoving(
 	ctx context.Context,
 	pm *modelv1alpha1.ModelClaim,
 	slot int,
 	pod *corev1.Pod,
+	sourceSnapshot *RuntimeSnapshot,
 	reason, why string,
 ) error {
 	was := pm.Status.Instances[slot]
+	if err := r.rememberMovingSource(ctx, pm, pod, was.Port, sourceSnapshot); err != nil {
+		return err
+	}
 	pm.Status.Instances[slot].Phase = modelv1alpha1.ModelClaimFailed
 	pm.Status.Instances[slot].Reason = reason
 	if err := r.Status().Update(ctx, pm); err != nil {
