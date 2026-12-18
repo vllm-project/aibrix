@@ -283,16 +283,21 @@ func TestScanSSEChunkOutput_AllEndpointsAndEdgeCases(t *testing.T) {
 // background goroutines left running by earlier tests in this package can
 // occasionally allocate inside a single measurement window under -race and
 // coverage instrumentation. Run once in the common case and retry only on a
-// nonzero result, up to 5 samples total; a genuine per-call allocation fails
-// every sample.
+// nonzero result (pausing briefly between retries so background bursts can
+// finish), up to 5 samples total; a genuine per-call allocation fails every
+// sample.
 func requireZeroAllocs(t *testing.T, fn func(), msg string) {
 	t.Helper()
 	const (
 		runs       = 1000
 		maxSamples = 5
+		retryDelay = 10 * time.Millisecond
 	)
 	var samples [maxSamples]float64
 	for i := 0; i < maxSamples; i++ {
+		if i > 0 {
+			time.Sleep(retryDelay)
+		}
 		allocs := testing.AllocsPerRun(runs, fn)
 		if allocs == 0 {
 			return
