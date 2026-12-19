@@ -100,7 +100,7 @@ func (f *RestMetricsFetcher) fetchFromPod(ctx context.Context, pod v1.Pod, sourc
 	identifier := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
 
 	// Use the centralized engine fetcher with real pod information
-	metricValue, err := f.engineFetcher.FetchTypedMetric(ctx, endpoint, engineType, identifier, source.TargetMetric)
+	metricValue, err := f.engineFetcher.FetchTypedMetricWithPath(ctx, endpoint, engineType, identifier, source.TargetMetric, source.Path)
 	if err != nil {
 		klog.Warningf("Failed to fetch metric %s from pod %s: %v",
 			source.TargetMetric, identifier, err)

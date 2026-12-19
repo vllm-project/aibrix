@@ -1875,3 +1875,50 @@ func TestProcessBlockStoredCountsUnknownParentBlocks(t *testing.T) {
 	}))
 	assert.Equal(t, before+2, testutil.ToFloat64(counter))
 }
+
+func TestAddPrefixWithMediumUpdatesExistingAtCapacity(t *testing.T) {
+	table := &SyncPrefixHashTable{
+		seed:                  12345,
+		maxContexts:           4,
+		maxPrefixesPerContext: 1,
+		blockSize:             16,
+		evictionInterval:      time.Hour,
+		evictionDuration:      20 * time.Minute,
+		stopCh:                make(chan struct{}),
+		blockIndex:            make(map[int64][]ModelContext),
+	}
+
+	tokens := makeTokens(32) // 2 blocks: hashes[0] fills the cap, hashes[1] exceeds it
+	hashes := table.GetPrefixHashes(tokens)
+	require.Len(t, hashes, 2)
+
+	require.NoError(t, table.AddPrefixWithMedium(testModelName, -1, "pod1", MediumCPU, hashes[:1]))
+
+	ctxData, ok := table.contextMap.Load(ModelContext{ModelName: testModelName, LoraID: -1})
+	require.True(t, ok)
+	store := ctxData.(*ContextData).prefixStore
+
+	staleTime := time.Now().Add(-10 * time.Minute).Unix()
+	store.prefixMap[hashes[0]]["pod1"].LastAccessTime.Store(staleTime)
+
+	// Context is at maxPrefixesPerContext (1): adding another pod and refreshing
+	// an existing pod on hashes[0] must succeed while new hash hashes[1] is dropped.
+	require.NoError(t, table.AddPrefix(testModelName, -1, "pod2", hashes))
+	require.NoError(t, table.AddPrefix(testModelName, -1, "pod1", hashes[:1]))
+
+	assert.Greater(t, store.prefixMap[hashes[0]]["pod1"].LastAccessTime.Load(), staleTime)
+	assert.Equal(t, int64(1), store.totalPrefixes)
+	assert.Len(t, store.prefixMap, 1)
+	assert.NotContains(t, store.prefixMap, hashes[1])
+
+	readyPods := map[string]struct{}{"pod1": {}, "pod2": {}}
+	matched, _ := table.MatchPrefix(testModelName, -1, tokens, readyPods)
+	assert.Equal(t, map[string]int{"pod1": 50, "pod2": 50}, matched)
+
+	// A missing prefix earlier in the batch must not skip updating an existing
+	// prefix that appears later while at capacity.
+	require.NoError(t, table.AddPrefix(testModelName, -1, "pod3", []uint64{hashes[1], hashes[0]}))
+	assert.Equal(t, int64(1), store.totalPrefixes)
+	assert.Contains(t, store.prefixMap[hashes[0]], "pod3")
+	assert.NotContains(t, store.prefixMap, hashes[1])
+}
