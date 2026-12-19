@@ -141,8 +141,9 @@ type PodAutoscalerSchedule struct {
 	StartTime string `json:"startTime"`
 
 	// EndTime is the exclusive daily window end in strict HH:MM format. It must
-	// be later than startTime; cross-midnight windows are not supported.
-	// +kubebuilder:validation:Pattern=`^([01][0-9]|2[0-3]):[0-5][0-9]$`
+	// be later than startTime; cross-midnight windows are not supported. Use
+	// 24:00 to end the window at the next midnight.
+	// +kubebuilder:validation:Pattern=`^(([01][0-9]|2[0-3]):[0-5][0-9]|24:00)$`
 	EndTime string `json:"endTime"`
 
 	// MinReplicas optionally overrides spec.minReplicas while this schedule is active.

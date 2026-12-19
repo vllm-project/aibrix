@@ -59,7 +59,8 @@ const (
 	// template, such as its local default when the remote endpoint is missing, unhealthy or full.
 	skipReasonTokenizerUnsupported = "tokenizer_unsupported"
 	// skipReasonInvalidRequest: the body did not parse as a chat request, had no messages, or
-	// could not be turned into tokenizer input.
+	// could not be turned into tokenizer input, such as a completions prompt that is neither
+	// one string nor token ids.
 	skipReasonInvalidRequest = "invalid_request"
 	// skipReasonTokenizeError: the tokenizer returned an error, from the chat template for a chat
 	// request or from the plain prompt text for any other.
@@ -282,158 +283,56 @@ func hasPayload(raw json.RawMessage, isContainer bool, open, close byte) bool {
 	return true
 }
 
-// chatTokenizeExtras carries optional request fields that change the chat
-// template rendering when forwarded to the engine's tokenize endpoint. Each
-// engine adapter sends the ones its tokenize API takes.
-type chatTokenizeExtras struct {
-	ToolChoice           json.RawMessage
-	ReasoningEffort      json.RawMessage
-	ResponseFormat       json.RawMessage
-	ContinueFinalMessage *bool
-	ChatTemplate         *string
-	ChatTemplateKwargs   json.RawMessage
-	MMProcessorKwargs    json.RawMessage
-	Documents            json.RawMessage
+// requestFields decodes the top-level fields of a request body in one pass, keeping
+// each value's bytes as sent. The engine adapter forwards the ones its tokenize API
+// takes. It returns nil when the body is not a JSON object.
+func requestFields(body []byte) map[string]json.RawMessage {
+	if len(body) == 0 {
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	if err := sonic.Unmarshal(body, &fields); err != nil {
+		return nil
+	}
+	return fields
 }
 
-// buildTokenizeInputFromChatRequest converts ChatCompletionRequest to TokenizeInput
-// using rawMsgs and tools byte slices when available to forward unmodelled fields verbatim
-// and preserve wire fidelity (#3307).
-func buildTokenizeInputFromChatRequest(chatReq *types.ChatCompletionRequest, rawMsgs json.RawMessage, tools json.RawMessage, extras chatTokenizeExtras) (*tokenizer.TokenizeInput, error) {
-	if len(rawMsgs) == 0 && (chatReq == nil || len(chatReq.Messages) == 0) {
-		return nil, fmt.Errorf("no messages in chat completion request")
-	}
-
+// validateChatMessages checks the "messages" of a chat request before it is
+// tokenized: a non-empty array whose messages each have a role and content, tool
+// calls or a function call.
+func validateChatMessages(raw json.RawMessage) error {
+	rawMsgs := rawJSONArray(raw)
 	if len(rawMsgs) == 0 {
-		var err error
-		rawMsgs, err = json.Marshal(chatReq.Messages)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal messages: %w", err)
-		}
+		return fmt.Errorf("no messages in chat completion request")
 	}
 
 	var validationMsgs []rawChatMessageValidation
-	if err := json.Unmarshal(rawMsgs, &validationMsgs); err != nil {
-		return nil, fmt.Errorf("failed to parse messages: %w", err)
+	if err := sonic.Unmarshal(rawMsgs, &validationMsgs); err != nil {
+		return fmt.Errorf("failed to parse messages: %w", err)
 	}
 
 	if len(validationMsgs) == 0 {
-		return nil, fmt.Errorf("no messages in chat completion request")
+		return fmt.Errorf("no messages in chat completion request")
 	}
 
 	for i, msg := range validationMsgs {
 		if msg.Role == "" {
-			return nil, fmt.Errorf("message at index %d has no role", i)
+			return fmt.Errorf("message at index %d has no role", i)
 		}
 		hasContent := len(bytes.TrimSpace(msg.Content)) > 0 && !bytes.Equal(bytes.TrimSpace(msg.Content), []byte("null"))
 		hasToolCalls := hasPayload(msg.ToolCalls, true, '[', ']')
 		hasFunctionCall := hasPayload(msg.FunctionCall, true, '{', '}')
 		if !hasContent && !hasToolCalls && !hasFunctionCall {
-			return nil, fmt.Errorf("message at index %d has nil content", i)
+			return fmt.Errorf("message at index %d has nil content", i)
 		}
 	}
-
-	if chatReq != nil && len(chatReq.Messages) > 0 && len(validationMsgs) != len(chatReq.Messages) {
-		return nil, fmt.Errorf("message count mismatch: %d in raw payload vs %d in parsed request", len(validationMsgs), len(chatReq.Messages))
-	}
-
-	// Extract vLLM-specific parameters with defaults matching vLLM behavior
-	addSpecialTokens := false
-	if chatReq != nil && chatReq.AddSpecialTokens != nil {
-		addSpecialTokens = *chatReq.AddSpecialTokens
-	}
-
-	// Left unset when the request leaves it unset, so the engine defaults it as
-	// it does for the request: vLLM rejects an explicit true next to
-	// continue_final_message, but not its own default.
-	var addGenerationPrompt *bool
-	if chatReq != nil {
-		addGenerationPrompt = chatReq.AddGenerationPrompt
-	}
-
-	returnTokenStrings := false
-	if chatReq != nil && chatReq.ReturnTokenStrings != nil {
-		returnTokenStrings = *chatReq.ReturnTokenStrings
-	}
-
-	return &tokenizer.TokenizeInput{
-		Type:                 tokenizer.ChatInput,
-		Messages:             rawMsgs,
-		AddSpecialTokens:     addSpecialTokens,
-		AddGenerationPrompt:  addGenerationPrompt,
-		ReturnTokenStrings:   returnTokenStrings,
-		Tools:                tools,
-		ChatTemplate:         extras.ChatTemplate,
-		ChatTemplateKwargs:   extras.ChatTemplateKwargs,
-		MMProcessorKwargs:    extras.MMProcessorKwargs,
-		Documents:            extras.Documents,
-		ToolChoice:           extras.ToolChoice,
-		ReasoningEffort:      extras.ReasoningEffort,
-		ResponseFormat:       extras.ResponseFormat,
-		ContinueFinalMessage: extras.ContinueFinalMessage,
-	}, nil
-}
-
-// optionalBool renders an optional request flag for logging.
-func optionalBool(v *bool) string {
-	if v == nil {
-		return "unset"
-	}
-	return strconv.FormatBool(*v)
-}
-
-// rawChatTokenizePayload extracts the "messages" and "tools" arrays of a chat
-// request body, and the optional fields that change the tokens the engine
-// produces for it, in a single unmarshal pass, preserving unmodelled fields and
-// exact wire bytes (#3307). messages and tools are nil when absent, null or not
-// an array.
-func rawChatTokenizePayload(body []byte) (messages json.RawMessage, tools json.RawMessage, extras chatTokenizeExtras) {
-	if len(body) == 0 {
-		return nil, nil, extras
-	}
-	var req struct {
-		Messages             json.RawMessage `json:"messages"`
-		Tools                json.RawMessage `json:"tools"`
-		ToolChoice           json.RawMessage `json:"tool_choice"`
-		ReasoningEffort      json.RawMessage `json:"reasoning_effort"`
-		ResponseFormat       json.RawMessage `json:"response_format"`
-		ContinueFinalMessage *bool           `json:"continue_final_message"`
-		ChatTemplate         *string         `json:"chat_template"`
-		ChatTemplateKwargs   json.RawMessage `json:"chat_template_kwargs"`
-		MMProcessorKwargs    json.RawMessage `json:"mm_processor_kwargs"`
-		Documents            json.RawMessage `json:"documents"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
-		return nil, nil, extras
-	}
-	messages = rawJSONArray(req.Messages)
-	tools = rawJSONArray(req.Tools)
-	extras.Documents = rawJSONArray(req.Documents)
-	extras.ToolChoice = bytes.TrimSpace(req.ToolChoice)
-	extras.ReasoningEffort = bytes.TrimSpace(req.ReasoningEffort)
-	extras.ResponseFormat = rawJSONObject(req.ResponseFormat)
-	extras.ContinueFinalMessage = req.ContinueFinalMessage
-	extras.ChatTemplate = req.ChatTemplate
-	// The kwargs objects are forwarded as sent: decoding them into Go values
-	// would turn integers above 2^53 into floats.
-	extras.ChatTemplateKwargs = rawJSONObject(req.ChatTemplateKwargs)
-	extras.MMProcessorKwargs = rawJSONObject(req.MMProcessorKwargs)
-	return messages, tools, extras
-}
-
-// rawJSONObject returns raw if it is a JSON object, and nil otherwise.
-func rawJSONObject(raw json.RawMessage) json.RawMessage {
-	return rawJSONOpenedBy(raw, '{')
+	return nil
 }
 
 // rawJSONArray returns raw if it is a JSON array, and nil otherwise.
 func rawJSONArray(raw json.RawMessage) json.RawMessage {
-	return rawJSONOpenedBy(raw, '[')
-}
-
-func rawJSONOpenedBy(raw json.RawMessage, open byte) json.RawMessage {
 	raw = bytes.TrimSpace(raw)
-	if len(raw) > 0 && raw[0] == open {
+	if len(raw) > 0 && raw[0] == '[' {
 		return raw
 	}
 	return nil
@@ -460,43 +359,22 @@ func (k *kvSyncPrefixCacheRouter) tokenizeChatRequest(ctx *types.RoutingContext,
 		return nil
 	}
 
-	// Parse request body as ChatCompletionRequest
-	var chatReq types.ChatCompletionRequest
-	if err := json.Unmarshal(ctx.ReqBody, &chatReq); err != nil {
-		klog.V(4).InfoS("failed to parse chat request, skipping prefix matching",
+	// The body is read once. The engine adapter forwards the fields its tokenize API
+	// takes, as the client sent them, so the engine renders the chat template as it
+	// does for the request itself.
+	fields := requestFields(ctx.ReqBody)
+	if err := validateChatMessages(fields["messages"]); err != nil {
+		klog.V(4).InfoS("invalid chat request, skipping prefix matching",
 			"request_id", ctx.RequestID,
 			"error", err)
 		recordTokenizeSkipped(ctx, skipReasonInvalidRequest)
 		return nil
 	}
 
-	if len(chatReq.Messages) == 0 {
-		klog.V(4).InfoS("no messages in chat request, skipping prefix matching",
-			"request_id", ctx.RequestID)
-		recordTokenizeSkipped(ctx, skipReasonInvalidRequest)
-		return nil
-	}
-
-	// Build TokenizeInput from request. The tokenizer's engine adapter forwards
-	// the fields its tokenize API takes, so the engine renders the chat template
-	// as it does for the request itself (SGLang applies tool_choice there).
-	rawMsgs, tools, extras := rawChatTokenizePayload(ctx.ReqBody)
-	input, err := buildTokenizeInputFromChatRequest(&chatReq, rawMsgs, tools, extras)
-	if err != nil {
-		klog.V(4).InfoS("failed to build tokenize input, skipping prefix matching",
-			"request_id", ctx.RequestID,
-			"error", err)
-		recordTokenizeSkipped(ctx, skipReasonInvalidRequest)
-		return nil
-	}
-
-	// Perform tokenization with chat template. A legacy RoutingContext may carry no request
-	// context, and the tokenizer's HTTP request cannot be built without one.
-	reqCtx := ctx.Context
-	if reqCtx == nil {
-		reqCtx = context.Background()
-	}
-	result, err := extTokenizer.TokenizeWithOptions(reqCtx, *input)
+	result, err := extTokenizer.TokenizeWithOptions(requestContext(ctx), tokenizer.TokenizeInput{
+		Type:   tokenizer.ChatInput,
+		Fields: fields,
+	})
 	if err != nil {
 		klog.V(4).InfoS("chat tokenization failed, skipping prefix matching",
 			"request_id", ctx.RequestID,
@@ -505,24 +383,72 @@ func (k *kvSyncPrefixCacheRouter) tokenizeChatRequest(ctx *types.RoutingContext,
 		return nil
 	}
 
-	// Success - log and return tokens
-	tokens := tokenizer.IntToByteArray(result.Tokens)
 	klog.V(4).InfoS("tokenized using chat template",
 		"request_id", ctx.RequestID,
-		"message_count", len(chatReq.Messages),
-		"tools_included", len(input.Tools) > 0,
-		"token_count", len(result.Tokens),
-		"add_generation_prompt", optionalBool(input.AddGenerationPrompt),
-		"add_special_tokens", input.AddSpecialTokens)
-	return tokens
+		"tools_included", len(fields["tools"]) > 0,
+		"token_count", len(result.Tokens))
+	return tokenizer.IntToByteArray(result.Tokens)
 }
 
-// tokenize renders chat requests through the chat template, as the engine does,
-// so the hashes line up with the blocks it reports in KV events. Route, ScoreAll
-// and PostRouteUpdate must all tokenize this way. A failed attempt caches an empty
-// result and the request is routed without prefix matching: a tokenizer that failed
-// once is not asked again, and plain-text tokens cannot match the engine's
-// chat-template blocks. Only cancellation of the client request is an error.
+// tokenizeCompletionRequest tokenizes a completions request as the engine does. A
+// token-id prompt is used as given: those are the tokens the engine prefills. A
+// string prompt is sent to the engine's tokenizer with the fields that engine's
+// /tokenize renders the prompt from, as the client sent them (vLLM also takes
+// add_special_tokens; SGLang's completions ignore it). Any other prompt, such as a list of
+// prompts the engine serves separately, has no single prefix to match. Returns nil
+// to route without prefix matching.
+func (k *kvSyncPrefixCacheRouter) tokenizeCompletionRequest(ctx *types.RoutingContext, tokenizerToUse tokenizer.Tokenizer) []byte {
+	fields := requestFields(ctx.ReqBody)
+	prompt := bytes.TrimSpace(fields["prompt"])
+	if len(prompt) > 0 && prompt[0] == '[' {
+		var ids []int
+		if err := sonic.Unmarshal(prompt, &ids); err == nil && len(ids) > 0 {
+			return tokenizer.IntToByteArray(ids)
+		}
+	}
+
+	extTokenizer, ok := tokenizerToUse.(tokenizer.ExtendedTokenizer)
+	if !ok {
+		skipUnsupportedTokenizer(ctx)
+		return nil
+	}
+	if len(prompt) == 0 || prompt[0] != '"' {
+		klog.V(4).InfoS("completions prompt is not one string or token ids, skipping prefix matching",
+			"request_id", ctx.RequestID)
+		recordTokenizeSkipped(ctx, skipReasonInvalidRequest)
+		return nil
+	}
+
+	result, err := extTokenizer.TokenizeWithOptions(requestContext(ctx), tokenizer.TokenizeInput{
+		Type:   tokenizer.CompletionInput,
+		Fields: fields,
+	})
+	if err != nil {
+		klog.V(4).InfoS("prompt tokenization failed, skipping prefix matching",
+			"request_id", ctx.RequestID,
+			"error", err)
+		recordTokenizeSkipped(ctx, skipReasonTokenizeError)
+		return nil
+	}
+	return tokenizer.IntToByteArray(result.Tokens)
+}
+
+// requestContext is the client request's context, for the tokenizer's HTTP request. A
+// legacy RoutingContext may carry none, and the request cannot be built without one.
+func requestContext(ctx *types.RoutingContext) context.Context {
+	if ctx.Context == nil {
+		return context.Background()
+	}
+	return ctx.Context
+}
+
+// tokenize gets the tokens the engine prefills for a request, so the hashes line up
+// with the blocks it reports in KV events: chat requests through the chat template
+// and completions from their own prompt, as the engine does. Route, ScoreAll and
+// PostRouteUpdate must all tokenize this way. A failed attempt caches an empty result
+// and the request is routed without prefix matching: a tokenizer that failed once is
+// not asked again, and other tokens cannot match the engine's blocks. Only
+// cancellation of the client request is an error.
 func (k *kvSyncPrefixCacheRouter) tokenize(ctx *types.RoutingContext, readyPodList types.PodList) ([]byte, error) {
 	if ctx.Context != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -533,36 +459,65 @@ func (k *kvSyncPrefixCacheRouter) tokenize(ctx *types.RoutingContext, readyPodLi
 		if tok == nil {
 			return nil, fmt.Errorf("TokenizerPool not initialized for KV sync router")
 		}
-		if utils.PathWithoutQuery(ctx.ReqPath) == "/v1/chat/completions" {
-			tokens := k.tokenizeChatRequest(ctx, tok)
-			// A tokenizer failure must not hide cancellation of the client request.
-			if ctx.Context != nil && ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return tokens, nil
+		var tokens []byte
+		switch utils.PathWithoutQuery(ctx.ReqPath) {
+		case "/v1/chat/completions":
+			tokens = k.tokenizeChatRequest(ctx, tok)
+		case "/v1/completions":
+			tokens = k.tokenizeCompletionRequest(ctx, tok)
+		default:
+			return k.tokenizePromptText(ctx, tok)
 		}
-		// Other paths tokenize the plain prompt text, not the prefix-match key: the engine
-		// reports blocks of the prompt it tokenized, which has no JSON syntax. For a plain
-		// completions prompt the two are the same text. Only the engine's tokenizer gives
-		// tokens that can match those blocks, as for chat requests.
-		if _, ok := tok.(tokenizer.ExtendedTokenizer); !ok {
-			skipUnsupportedTokenizer(ctx)
-			return nil, nil
+		// A tokenizer failure must not hide cancellation of the client request.
+		if ctx.Context != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-		tokens, err := tokenizeText(ctx, tok, ctx.PromptText())
-		if err != nil {
-			// A tokenizer failure must not hide cancellation of the client request.
-			if ctx.Context != nil && ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			klog.V(4).InfoS("prompt tokenization failed, skipping prefix matching",
-				"request_id", ctx.RequestID,
-				"error", err)
-			recordTokenizeSkipped(ctx, skipReasonTokenizeError)
-			return nil, nil
+		if klog.V(4).Enabled() {
+			logRequestTokens(ctx, tokens)
 		}
 		return tokens, nil
 	})
+}
+
+// tokenizePromptText tokenizes the plain prompt text of a request on any other path,
+// not the prefix-match key: the engine reports blocks of the prompt it tokenized,
+// which has no JSON syntax. Only the engine's tokenizer gives tokens that can match
+// those blocks.
+func (k *kvSyncPrefixCacheRouter) tokenizePromptText(ctx *types.RoutingContext, tok tokenizer.Tokenizer) ([]byte, error) {
+	if _, ok := tok.(tokenizer.ExtendedTokenizer); !ok {
+		skipUnsupportedTokenizer(ctx)
+		return nil, nil
+	}
+	tokens, err := tokenizeText(ctx, tok, ctx.PromptText())
+	if err != nil {
+		// A tokenizer failure must not hide cancellation of the client request.
+		if ctx.Context != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		klog.V(4).InfoS("prompt tokenization failed, skipping prefix matching",
+			"request_id", ctx.RequestID,
+			"error", err)
+		recordTokenizeSkipped(ctx, skipReasonTokenizeError)
+		return nil, nil
+	}
+	if klog.V(4).Enabled() {
+		logRequestTokens(ctx, tokens)
+	}
+	return tokens, nil
+}
+
+// logRequestTokens logs the token ids the gateway matches a request by, to
+// compare with the token ids of the engine's BlockStored events.
+func logRequestTokens(ctx *types.RoutingContext, tokens []byte) {
+	if len(tokens) == 0 {
+		return
+	}
+	klog.InfoS("kv_sync tokenize",
+		"request_id", ctx.RequestID,
+		"model", ctx.Model,
+		"path", utils.PathWithoutQuery(ctx.ReqPath),
+		"token_count", len(tokens)/4,
+		"token_ids", tokenizer.ByteArrayToUint32(tokens))
 }
 
 // Route handles KV sync routing with clean implementation
