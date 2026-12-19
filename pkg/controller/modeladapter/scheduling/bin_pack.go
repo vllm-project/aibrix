@@ -70,12 +70,12 @@ func (r binPackScheduler) SelectPod(ctx context.Context, model string, readyPods
 	}
 	if podRemainCapMin == math.MaxInt {
 		if lastErr != nil {
-			return nil, fmt.Errorf("no ready pod has free adapter capacity: %w", lastErr)
+			return nil, &NoSuitablePodError{Err: fmt.Errorf("no ready pod has free adapter capacity: %w", lastErr)}
 		}
 		if len(readyPods) == 0 {
 			return nil, fmt.Errorf("no ready pods to schedule on")
 		}
-		return nil, fmt.Errorf("no ready pod has free adapter capacity")
+		return nil, &NoSuitablePodError{Err: fmt.Errorf("no ready pod has free adapter capacity")}
 	}
 
 	klog.InfoS("pod selected with first fit", "pod", klog.KObj(&selectedPod))
