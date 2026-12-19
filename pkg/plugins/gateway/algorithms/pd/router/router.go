@@ -1231,9 +1231,11 @@ func (r *pdRouter) prefetchDecodeMetrics(ctx *types.RoutingContext, decodePods [
 		if r.cache != nil {
 			// A NaN or infinite gauge is treated like a missing one: either would make
 			// the shared maxima in decode scoring non-finite and every decode score NaN.
-			if tokenThroughput, err := r.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, ctx.Model, metrics.AvgGenerationThroughputToksPerS); err == nil && tokenThroughput != nil && isFinite(tokenThroughput.GetSimpleValue()) {
-				snap.throughput = tokenThroughput.GetSimpleValue()
-				snap.hasThroughput = true
+			if tokenThroughput, err := r.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, ctx.Model, metrics.AvgGenerationThroughputToksPerS); err == nil && tokenThroughput != nil {
+				if v := tokenThroughput.GetSimpleValue(); isFinite(v) {
+					snap.throughput = v
+					snap.hasThroughput = true
+				}
 			}
 			kvUsageVal := float64(0)
 			if kvUsage, err := r.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, ctx.Model, metrics.KVCacheUsagePerc); err == nil && kvUsage != nil {

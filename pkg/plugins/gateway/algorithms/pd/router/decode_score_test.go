@@ -485,6 +485,7 @@ func TestLoadImbalanceSelectDecodePod(t *testing.T) {
 			pods: []*v1.Pod{
 				{ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: "default", Labels: map[string]string{constants.ModelLabelName: "test-model"}}},
 				{ObjectMeta: metav1.ObjectMeta{Name: "pod2", Namespace: "default", Labels: map[string]string{constants.ModelLabelName: "test-model"}}},
+				{ObjectMeta: metav1.ObjectMeta{Name: "pod3", Namespace: "default", Labels: map[string]string{constants.ModelLabelName: "test-model"}}},
 			},
 			metricsMap: map[string]map[string]metrics.MetricValue{
 				"pod1": {
@@ -497,14 +498,19 @@ func TestLoadImbalanceSelectDecodePod(t *testing.T) {
 					metrics.AvgGenerationThroughputToksPerS: &metrics.SimpleMetricValue{Value: math.Inf(1)},
 					metrics.KVCacheUsagePerc:                &metrics.SimpleMetricValue{Value: 0.5},
 				},
+				"pod3": {
+					metrics.RealtimeNumRequestsRunning:      &metrics.SimpleMetricValue{Value: 5},
+					metrics.AvgGenerationThroughputToksPerS: &metrics.SimpleMetricValue{Value: math.Inf(-1)},
+					metrics.KVCacheUsagePerc:                &metrics.SimpleMetricValue{Value: 0.5},
+				},
 			},
 			expectTargetPod:        "",
 			expectMaxRequestCount:  5,
 			expectMaxThroughput:    1,
 			expectMaxFreeGPUUsage:  50,
-			expectPodRequestCounts: map[string]float64{"pod1": 5, "pod2": 5},
-			expectPodThroughputs:   map[string]float64{"pod1": 0, "pod2": 0},
-			expectPodFreeGpuUsage:  map[string]float64{"pod1": 50, "pod2": 50},
+			expectPodRequestCounts: map[string]float64{"pod1": 5, "pod2": 5, "pod3": 5},
+			expectPodThroughputs:   map[string]float64{"pod1": 0, "pod2": 0, "pod3": 0},
+			expectPodFreeGpuUsage:  map[string]float64{"pod1": 50, "pod2": 50, "pod3": 50},
 		},
 		{
 			// pod1 has 8 running at 2.0 req/s → score=4s

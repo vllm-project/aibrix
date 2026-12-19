@@ -1605,6 +1605,7 @@ func TestRouteWithNaNDecodeMetric(t *testing.T) {
 		"kv usage -Inf":   {metrics.KVCacheUsagePerc, math.Inf(-1)},
 		"throughput NaN":  {metrics.AvgGenerationThroughputToksPerS, math.NaN()},
 		"throughput +Inf": {metrics.AvgGenerationThroughputToksPerS, math.Inf(1)},
+		"throughput -Inf": {metrics.AvgGenerationThroughputToksPerS, math.Inf(-1)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			prefillPod := burstPod("prefill-0", "prefill", "127.0.0.1")
