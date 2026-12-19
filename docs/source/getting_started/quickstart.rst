@@ -63,17 +63,22 @@ Save yaml as `pd-model.yaml` and run `kubectl apply -f pd-model.yaml`.
 Invoke the model endpoint using gateway API
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Depending on where you deployed the AIBrix, you can use either of the following options to query the gateway.
+Choose one of the following options to export the gateway address as ``ENDPOINT`` (``host:port``).
+Run the curl, Python, and Go examples below from the same shell.
+
+**Use a LoadBalancer**
 
 .. code-block:: bash
 
-    # Option 1: Kubernetes cluster with LoadBalancer support
     LB_IP=$(kubectl get svc/envoy-aibrix-system-aibrix-eg-903790dc -n envoy-gateway-system -o=jsonpath='{.status.loadBalancer.ingress[0].ip}')
-    ENDPOINT="${LB_IP}:80"
+    export ENDPOINT="${LB_IP}:80"
 
-    # Option 2: Dev environment without LoadBalancer support. Use port forwarding way instead
+**Use port forwarding (for clusters without LoadBalancer support)**
+
+.. code-block:: bash
+
     kubectl -n envoy-gateway-system port-forward service/envoy-aibrix-system-aibrix-eg-903790dc 8888:80 &
-    ENDPOINT="localhost:8888"
+    export ENDPOINT="localhost:8888"
 
 .. attention::
 
@@ -128,9 +133,12 @@ Depending on where you deployed the AIBrix, you can use either of the following 
 
 .. code-block:: python
 
+    import os
+
     from openai import OpenAI
-    
-    client = OpenAI(base_url="http://${ENDPOINT}/v1", api_key="OPENAI_API_KEY",
+
+    endpoint = os.environ["ENDPOINT"]
+    client = OpenAI(base_url=f"http://{endpoint}/v1", api_key="OPENAI_API_KEY",
                     default_headers={'routing-strategy': 'least-request'})
 
     completion = client.chat.completions.create(
@@ -149,14 +157,21 @@ Depending on where you deployed the AIBrix, you can use either of the following 
 
     import (
         "context"
+        "log"
+        "os"
 
         "github.com/openai/openai-go"
         "github.com/openai/openai-go/option"
     )
 
     func main() {
+        endpoint := os.Getenv("ENDPOINT")
+        if endpoint == "" {
+            log.Fatal("Set ENDPOINT to host:port in this shell before running the example")
+        }
+
         client := openai.NewClient(
-            option.WithBaseURL("http://${ENDPOINT}:8888/v1"),
+            option.WithBaseURL("http://" + endpoint + "/v1"),
             option.WithAPIKey("OPENAI_API_KEY"),
             option.WithHeader("routing-strategy", "prefix-cache"),
         )
