@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -829,6 +830,73 @@ func TestEvictExpiredPodsKeepsEngineLookup(t *testing.T) {
 		t.Errorf("expected 2 retained reverse-index entries, got %d", len(table.blockIndex))
 	}
 	table.blockIndexMu.RUnlock()
+}
+
+// TestMatchPrefixProgressesDuringSweep checks that the periodic sweep
+// releases prefixMu between batches, so a MatchPrefix call that arrives
+// while a large context is being swept returns before the sweep ends
+// (issue #3866).
+func TestMatchPrefixProgressesDuringSweep(t *testing.T) {
+	table := NewSyncPrefixHashTable()
+	defer table.Close()
+
+	ctx := ModelContext{ModelName: testModelName, LoraID: int64(789)}
+	contextData := table.getOrCreateContextData(ctx)
+
+	// Enough expired entries that the sweep spans many batches. Every
+	// LastAccessTime is zero, so the sweep deletes all of them.
+	const entries = 200 * sweepBatchSize
+	contextData.prefixMu.Lock()
+	for i := 0; i < entries; i++ {
+		contextData.prefixStore.prefixMap[uint64(i)] = map[string]*PodInfo{
+			testPod1Name: {SourcePod: testPod1Name},
+		}
+	}
+	contextData.prefixStore.totalPrefixes = entries
+	contextData.prefixMu.Unlock()
+
+	var sweeping atomic.Bool
+	sweeping.Store(true)
+	sweepDone := make(chan struct{})
+	go func() {
+		defer close(sweepDone)
+		table.evictExpiredPodsInBatch(
+			[]evictionContext{{ctx: ctx, data: contextData}},
+			time.Now().Unix()+1,
+		)
+		sweeping.Store(false)
+	}()
+
+	// Wait until the sweep holds prefixMu, so the MatchPrefix calls below
+	// have to wait for it.
+	for contextData.prefixMu.TryRLock() {
+		contextData.prefixMu.RUnlock()
+		select {
+		case <-sweepDone:
+			t.Fatal("sweep finished before the test saw it hold prefixMu")
+		default:
+		}
+	}
+
+	tokens := make([]byte, table.blockSize)
+	returnedDuringSweep := 0
+	for sweeping.Load() {
+		table.MatchPrefix(ctx.ModelName, ctx.LoraID, tokens, nil)
+		if sweeping.Load() {
+			returnedDuringSweep++
+		}
+	}
+	<-sweepDone
+
+	if returnedDuringSweep == 0 {
+		t.Fatalf("no MatchPrefix call returned while the sweep of %d entries ran", entries)
+	}
+	t.Logf("%d MatchPrefix calls returned during the sweep", returnedDuringSweep)
+
+	contextData.prefixMu.RLock()
+	defer contextData.prefixMu.RUnlock()
+	assert.Empty(t, contextData.prefixStore.prefixMap)
+	assert.Zero(t, contextData.prefixStore.totalPrefixes)
 }
 
 func TestProcessAllBlocksCleared(t *testing.T) {

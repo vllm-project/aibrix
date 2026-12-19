@@ -1118,6 +1118,10 @@ func (s *SyncPrefixHashTable) performEviction() {
 	}
 }
 
+// sweepBatchSize is how many prefix entries evictExpiredPodsInBatch visits
+// before it releases and retakes a context's prefixMu (issue #3866).
+const sweepBatchSize = 1024
+
 // evictionContext identifies a context included in a pod eviction batch.
 type evictionContext struct {
 	ctx  ModelContext
@@ -1135,6 +1139,7 @@ func (s *SyncPrefixHashTable) evictExpiredPodsInBatch(contexts []evictionContext
 		contextData.prefixMu.Lock()
 		prefixStore := contextData.prefixStore
 
+		visited := 0
 		for prefixHash, pods := range prefixStore.prefixMap {
 			for podName, podInfo := range pods {
 				if podInfo.LastAccessTime.Load() < expiredBefore {
@@ -1144,6 +1149,15 @@ func (s *SyncPrefixHashTable) evictExpiredPodsInBatch(contexts []evictionContext
 			if len(pods) == 0 {
 				delete(prefixStore.prefixMap, prefixHash)
 				prefixStore.totalPrefixes--
+			}
+			// Let waiting MatchPrefix calls run between batches, so a sweep
+			// of a large context does not stall routing for its whole
+			// length. Go allows the map to change between iterations of
+			// this range: an entry added meanwhile may or may not be
+			// visited, and is fresh, so the next sweep handles it.
+			if visited++; visited%sweepBatchSize == 0 {
+				contextData.prefixMu.Unlock()
+				contextData.prefixMu.Lock()
 			}
 		}
 		contextData.prefixMu.Unlock()
