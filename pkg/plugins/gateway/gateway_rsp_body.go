@@ -304,8 +304,9 @@ func parseSSEUsage(jsonBytes []byte, previous TokenUsage, prevCapture *perfRespo
 	// Anthropic streams split usage between message_start.message.usage and
 	// message_delta.usage. Deltas are cumulative and may omit input_tokens;
 	// preserve absent counts while allowing an explicitly reported zero to replace them.
-	if prevCapture != nil {
+	if prevCapture != nil && prevCapture.hasEngineNative {
 		capture.engineNative = prevCapture.engineNative
+		capture.hasEngineNative = true
 	}
 	eventType := gjson.GetBytes(jsonBytes, "type").String()
 	usagePath := "usage"

@@ -251,6 +251,10 @@ type CompletionInput struct {
 	// this request and its completion decrement has not yet run, so
 	// EndSnapshot.Running safely excludes self via max(0, running - 1).
 	RequestCountAdded bool
+	// PodKey optionally carries a precomputed utils.GeneratePodKey for
+	// RouterCtx.TargetPod() (matching dispatch) so completion avoids redundant
+	// pod-key allocations; recomputed automatically when empty.
+	PodKey string
 	// Streaming output timestamps observed by the gateway SSE scanner.
 	FirstGeneratedOutputTime time.Time
 	FirstVisibleContentTime  time.Time
@@ -302,6 +306,7 @@ type perfObservation struct {
 	RoutingStrategy  string
 	CompletionStatus CompletionStatus
 	Stream           bool
+	IsGenerative     bool
 	Sampled          bool
 	TrackLastOutput  bool
 	MultiCandidate   bool

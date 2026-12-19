@@ -229,6 +229,15 @@ func TestGetPodRunningRequestsApproxMatchesBatch(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, int64(6), got)
 
+	gotByKey, ok := store.GetPodRunningRequestsApproxByKey("ns/a")
+	assert.True(t, ok)
+	assert.Equal(t, int64(6), gotByKey)
+
+	_, ok = store.GetPodRunningRequestsApproxByKey("")
+	assert.False(t, ok)
+	_, ok = store.GetPodRunningRequestsApproxByKey("ns/missing")
+	assert.False(t, ok)
+
 	_, ok = store.GetPodRunningRequestsApprox(nil)
 	assert.False(t, ok)
 	_, ok = store.GetPodRunningRequestsApprox(&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "missing", Namespace: "ns"}})
