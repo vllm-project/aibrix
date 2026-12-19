@@ -456,3 +456,60 @@ func TestDeriveRoutingStrategyFromContext(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyConfigProfile_CopiesSessionLimits(t *testing.T) {
+	profileJSON := `{"profiles":{"default":{"routingStrategy":"random","requestsPerSecond":5,"requestsPerSecondPerSession":0.5,"requestsInflight":4,"requestsInflightPerSession":2}}}`
+	pods := []*v1.Pod{{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "pod-a",
+			Annotations: map[string]string{constants.ModelAnnoConfig: profileJSON},
+		},
+	}}
+	ctx := types.NewRoutingContext(context.Background(), "", "model", "", "request-1", "")
+
+	applyConfigProfile(ctx, pods)
+
+	require.NotNil(t, ctx.ConfigProfile)
+	// requestsInflight still switches the request onto least-request, as before.
+	assert.Equal(t, "least-request", ctx.ConfigProfile.RoutingStrategy)
+	assert.Equal(t, int64(5), ctx.ConfigProfile.RequestsPerSecond)
+	assert.Equal(t, 0.5, ctx.ConfigProfile.RequestsPerSecondPerSession)
+	assert.Equal(t, int64(4), ctx.ConfigProfile.RequestsInflight)
+	assert.Equal(t, int64(2), ctx.ConfigProfile.RequestsInflightPerSession)
+}
+
+func TestApplyConfigProfile_UnsetSessionLimitsStayZero(t *testing.T) {
+	profileJSON := `{"profiles":{"default":{"routingStrategy":"random","requestsPerSecond":5,"requestsInflight":4}}}`
+	pods := []*v1.Pod{{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "pod-a",
+			Annotations: map[string]string{constants.ModelAnnoConfig: profileJSON},
+		},
+	}}
+	ctx := types.NewRoutingContext(context.Background(), "", "model", "", "request-1", "")
+
+	applyConfigProfile(ctx, pods)
+
+	require.NotNil(t, ctx.ConfigProfile)
+	assert.Equal(t, int64(5), ctx.ConfigProfile.RequestsPerSecond)
+	assert.Equal(t, int64(4), ctx.ConfigProfile.RequestsInflight)
+	assert.Zero(t, ctx.ConfigProfile.RequestsPerSecondPerSession)
+	assert.Zero(t, ctx.ConfigProfile.RequestsInflightPerSession)
+}
+
+func TestApplyConfigProfile_RejectsSessionLimitAboveModelLimit(t *testing.T) {
+	// Acceptance row #8: a profile with a per-session limit above the model
+	// limit is rejected at load, the same way invalid JSON is, and is not applied.
+	profileJSON := `{"profiles":{"default":{"routingStrategy":"random","requestsPerSecond":5,"requestsPerSecondPerSession":10,"requestsInflight":4}}}`
+	pods := []*v1.Pod{{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "pod-a",
+			Annotations: map[string]string{constants.ModelAnnoConfig: profileJSON},
+		},
+	}}
+	ctx := types.NewRoutingContext(context.Background(), "", "model", "", "request-1", "")
+
+	applyConfigProfile(ctx, pods)
+
+	assert.Nil(t, ctx.ConfigProfile)
+}

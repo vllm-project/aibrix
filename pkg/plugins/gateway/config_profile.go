@@ -188,6 +188,8 @@ func applyConfigProfileWithRoutableCount(routingCtx *types.RoutingContext, pods 
 		cp.RoutingConfig = profile.RoutingConfig
 		cp.Routing = configprofiles.ParseRoutingConfig(profile.RoutingConfig)
 		cp.RequestsPerSecond = profile.RequestsPerSecond
+		cp.RequestsPerSecondPerSession = profile.RequestsPerSecondPerSession
+		cp.RequestsInflightPerSession = profile.RequestsInflightPerSession
 		cp.TTFTThresholdS = profile.TTFTThresholdS
 	}
 	routingCtx.ConfigProfile = cp
