@@ -196,7 +196,7 @@ func (r *BasicVTCRouter) Route(ctx *types.RoutingContext, readyPodList types.Pod
 	// 1. Dynamically calculate a reasonable "step size" for mapping user tokens onto pod indices, ensuring the mapping is
 	// relevant to the current system load while maintaining a minimum sensitivity. The bucket size and the normalized
 	// tokens are the same for every pod in this decision, so they are computed once.
-	adaptiveBucketSize := math.Max(trackerKnobs.MinTokens, (minTokens+maxTokens)/2)
+	adaptiveBucketSize := adaptiveBucketSizeFor(trackerKnobs.MinTokens, minTokens, maxTokens)
 
 	// Apply clamped linear mapping: tokens / bucket_size, clamped to [0, npods-1]
 	normalizedTokens := math.Min(float64(userTokens)/adaptiveBucketSize, float64(len(readyPods)-1))
@@ -351,7 +351,7 @@ func (r *BasicVTCRouter) ScoreAll(ctx *types.RoutingContext, readyPodList types.
 	}
 
 	// Both values are the same for every pod in this decision.
-	adaptiveBucketSize := math.Max(trackerKnobs.MinTokens, (minTokens+maxTokens)/2)
+	adaptiveBucketSize := adaptiveBucketSizeFor(trackerKnobs.MinTokens, minTokens, maxTokens)
 	normalizedTokens := math.Min(float64(userTokens)/adaptiveBucketSize, float64(len(readyPods)-1))
 
 	ranks := stablePodRanks(readyPods)
@@ -392,6 +392,20 @@ func (r *BasicVTCRouter) SubscribedMetrics() []string {
 		metrics.NumRequestsRunning,
 		metrics.VTCBucketSizeActive,
 	}
+}
+
+// adaptiveBucketSizeFor returns the step that maps a user's tokens onto pod
+// positions: the midpoint of the tracker's min and max counts, but never less
+// than the configured floor. Configuration already rejects a floor that is not
+// positive, so the fallback only guards a tracker or caller that hands in a
+// zero, negative or NaN value: dividing by it would make every score NaN and
+// send each request to a random pod.
+func adaptiveBucketSizeFor(floor, minTokens, maxTokens float64) float64 {
+	size := math.Max(floor, (minTokens+maxTokens)/2)
+	if !(size > 0) || math.IsInf(size, 0) {
+		return defaultTokenTrackerMinTokens
+	}
+	return size
 }
 
 // stablePodRanks returns each pod's position when the pods are ordered by

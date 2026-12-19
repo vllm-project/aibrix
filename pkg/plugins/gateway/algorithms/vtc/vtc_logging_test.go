@@ -22,6 +22,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"testing"
 
@@ -164,5 +165,43 @@ func BenchmarkBasicVTCRouteLogging(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestAdaptiveBucketSizeForStaysPositive(t *testing.T) {
+	cases := []struct {
+		name                        string
+		floor, minTokens, maxTokens float64
+		want                        float64
+	}{
+		{"midpoint above floor", 1000, 2000, 8000, 5000},
+		{"floor wins", 1000, 0, 100, 1000},
+		{"zero floor and counts", 0, 0, 0, defaultTokenTrackerMinTokens},
+		{"negative floor and counts", -5, -10, -10, defaultTokenTrackerMinTokens},
+		{"NaN count", 1000, math.NaN(), 10, defaultTokenTrackerMinTokens},
+		{"infinite count", 1000, math.Inf(1), 10, defaultTokenTrackerMinTokens},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, adaptiveBucketSizeFor(tc.floor, tc.minTokens, tc.maxTokens))
+		})
+	}
+}
+
+// A zero floor must not turn the scores into NaN: Route still picks by score
+// instead of falling back to a random pod, and ScoreAll returns finite scores.
+func TestVTCZeroTokenFloorKeepsScoresFinite(t *testing.T) {
+	router, pods := newLoggingTestRouter(nil, 4)
+	ctx := types.NewRoutingContext(context.Background(), "vtc-basic", "m", "hello world", "req-1", loggingTestUser)
+	knobs := *ctx.RoutingOverrides() // copy: the default overrides are shared
+	knobs.VTC.TokenTracker.MinTokens = 0
+	knobs.VTC.TokenTracker.MaxTokens = 0
+	ctx.SetRoutingOverrides(&knobs)
+
+	scores, scored, err := router.ScoreAll(ctx, pods)
+	require.NoError(t, err)
+	for i, s := range scores {
+		assert.True(t, scored[i])
+		assert.False(t, math.IsNaN(s) || math.IsInf(s, 0), "score %d is %v", i, s)
 	}
 }
