@@ -186,11 +186,34 @@ or SAS tokens on AKS, use Microsoft Entra Workload Identity:
 2. Annotate the ``ServiceAccount`` with
    ``azure.workload.identity/client-id`` and label model pods with
    ``azure.workload.identity/use: "true"``.
-3. Stream weights directly in vLLM using the Run:ai Model Streamer
-   (``--load-format runai_streamer`` with ``--model az://mycontainer/my-model/``
-   and ``AZURE_STORAGE_ACCOUNT_NAME="myaccount"`` set on the vLLM container), or
-   stage weights from Azure Blob Storage into a shared volume (``emptyDir`` /
-   PVC) in an init container before starting the inference engine.
+3. Choose how to load weights from Azure Blob Storage into vLLM:
+
+   - **Direct streaming (vLLM >= v0.18.0):** The Quickstart manifest linked
+     above uses ``vllm/vllm-openai:v0.11.0``, which does not recognize ``az://``
+     URIs. Use a vLLM image ``>= v0.18.0`` (for example,
+     ``vllm/vllm-openai:v0.23.0`` from the `AKS Run:ai Model Streamer
+     walkthrough <https://blog.aks.azure.com/2026/07/13/runai-streamer-vllm>`_)
+     with ``--load-format runai_streamer`` and ``AZURE_STORAGE_ACCOUNT_NAME``:
+
+     .. code-block:: yaml
+
+         containers:
+           - name: vllm-openai
+             image: vllm/vllm-openai:v0.23.0
+             args:
+               - az://mycontainer/my-model/
+               - --load-format
+               - runai_streamer
+               - --port
+               - "8000"
+             env:
+               - name: AZURE_STORAGE_ACCOUNT_NAME
+                 value: "myaccount"
+
+   - **Init-container staging (any vLLM version, including the Quickstart image):**
+     Download weights from Azure Blob Storage into a shared volume
+     (``emptyDir`` or PVC) in an init container before starting vLLM, and point
+     ``--model`` at the mounted local directory.
 
 Cleanup
 -------
