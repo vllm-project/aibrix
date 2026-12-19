@@ -62,7 +62,7 @@ func (r leastAdapters) SelectPod(ctx context.Context, model string, readyPods []
 		if lastErr == nil {
 			return nil, fmt.Errorf("no ready pods to schedule on")
 		}
-		return nil, fmt.Errorf("no ready pod has adapter info: %w", lastErr)
+		return nil, &NoSuitablePodError{Err: fmt.Errorf("no ready pod has adapter info: %w", lastErr)}
 	}
 
 	klog.InfoS("pod selected with least model adapters", "pod", klog.KObj(&selectedPod))

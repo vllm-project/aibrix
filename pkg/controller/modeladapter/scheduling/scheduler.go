@@ -25,6 +25,12 @@ import (
 	"github.com/vllm-project/aibrix/pkg/cache"
 )
 
+// NoSuitablePodError indicates that selection should retry after pod state changes.
+type NoSuitablePodError struct{ Err error }
+
+func (e *NoSuitablePodError) Error() string { return e.Err.Error() }
+func (e *NoSuitablePodError) Unwrap() error { return e.Err }
+
 type Scheduler interface {
 	// SelectPod selects a suitable Pod to schedule the model adapter based on the given model and available pods.
 	// The input pods is guaranteed to be non-empty and contain only routable pods.
