@@ -318,6 +318,10 @@ func TestPhase0ObservabilityContracts(t *testing.T) {
 			require.Equal(t, "${DS_PROMETHEUS}", v.Datasource.UID, "template variable %q must use ${DS_PROMETHEUS}", v.Name)
 			assertBalancedDelimiters(t, "var:"+v.Name, v.Definition)
 			assertMetricSelectorsValid(t, "var:"+v.Name, v.Definition, exported)
+			for _, vm := range grafanaVarRe.FindAllStringSubmatch(v.Definition, -1) {
+				_, ok := definedVars[vm[1]]
+				require.True(t, ok, "var:%s references undefined or out-of-order Grafana variable $%s", v.Name, vm[1])
+			}
 
 			var qObj struct {
 				Query string `json:"query"`
@@ -341,6 +345,7 @@ func TestPhase0ObservabilityContracts(t *testing.T) {
 			require.NotEmpty(t, p.Title)
 
 			require.GreaterOrEqual(t, p.GridPos.X, 0)
+			require.GreaterOrEqual(t, p.GridPos.Y, 0)
 			require.Greater(t, p.GridPos.W, 0)
 			require.LessOrEqual(t, p.GridPos.X+p.GridPos.W, 24, "panel %q exceeds 24-column Grafana grid", p.Title)
 			require.Greater(t, p.GridPos.H, 0)
@@ -381,6 +386,14 @@ func TestPhase0ObservabilityContracts(t *testing.T) {
 				assertMetricSelectorsValid(t, ctx, tgt.Expr, exported)
 				assertReadyReplicasDedup(t, ctx, tgt.Expr)
 				assertHistogramQuantilesKeepLe(t, ctx, tgt.Expr)
+				for _, ref := range recordedRuleRe.FindAllString(tgt.Expr, -1) {
+					_, ok := definedRules[ref]
+					require.True(t, ok, "%s references undefined recording rule %q", ctx, ref)
+				}
+				if strings.Contains(tgt.Expr, "kube_pod_labels") {
+					require.Contains(t, tgt.Expr, `label_model_aibrix_ai_name!=""`,
+						"%s must exclude unlabeled pods when matching kube_pod_labels against $model", ctx)
+				}
 				for _, vm := range grafanaVarRe.FindAllStringSubmatch(tgt.Expr, -1) {
 					_, ok := definedVars[vm[1]]
 					require.True(t, ok, "%s references undefined Grafana variable $%s", ctx, vm[1])
@@ -389,5 +402,38 @@ func TestPhase0ObservabilityContracts(t *testing.T) {
 		}
 	}
 	validatePanels(dash.Panels)
-	require.GreaterOrEqual(t, timeseriesCount, 20, "expected full Phase 0 core + extended panels")
+	require.GreaterOrEqual(t, timeseriesCount, 28, "expected full Phase 0 core + historical workload panels")
+
+	// 3. Validate observability/monitor/prometheus_remote_write_phase0.example.yaml
+	rwPath := filepath.Join(repoRoot, "observability", "monitor", "prometheus_remote_write_phase0.example.yaml")
+	rawRW, err := os.ReadFile(rwPath)
+	require.NoError(t, err)
+	var rwDoc struct {
+		APIVersion string `json:"apiVersion"`
+		Kind       string `json:"kind"`
+		Spec       struct {
+			Retention   string `json:"retention"`
+			RemoteWrite []struct {
+				URL                 string `json:"url"`
+				WriteRelabelConfigs []struct {
+					Regex  string `json:"regex"`
+					Action string `json:"action"`
+				} `json:"writeRelabelConfigs"`
+			} `json:"remoteWrite"`
+		} `json:"spec"`
+	}
+	require.NoError(t, yaml.Unmarshal(rawRW, &rwDoc))
+	require.Equal(t, "monitoring.coreos.com/v1", rwDoc.APIVersion)
+	require.Equal(t, "Prometheus", rwDoc.Kind)
+	require.NotEmpty(t, rwDoc.Spec.Retention)
+	require.NotEmpty(t, rwDoc.Spec.RemoteWrite)
+	require.NotEmpty(t, rwDoc.Spec.RemoteWrite[0].URL)
+	require.NotEmpty(t, rwDoc.Spec.RemoteWrite[0].WriteRelabelConfigs)
+	relabel := rwDoc.Spec.RemoteWrite[0].WriteRelabelConfigs[0]
+	require.Equal(t, "keep", relabel.Action)
+	keepRe, err := regexp.Compile("^(?:" + relabel.Regex + ")$")
+	require.NoError(t, err)
+	for ruleName := range definedRules {
+		require.True(t, keepRe.MatchString(ruleName), "remote_write regex %q must match recording rule %q", relabel.Regex, ruleName)
+	}
 }

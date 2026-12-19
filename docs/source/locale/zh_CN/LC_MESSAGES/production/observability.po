@@ -70,6 +70,24 @@ msgstr ""
 "跟踪 ModelClaim 的 desired/ready/activating 生命周期、warm-pool 驻留密度、"
 "kvcached 的 KV 使用量/容量，以及每个共驻模型的 HBM 峰值。"
 
+#: ../../source/production/observability.rst:21
+msgid "**Phase 0 Performance Baseline Dashboard**"
+msgstr "**Phase 0 Performance Baseline Dashboard**"
+
+#: ../../source/production/observability.rst:22
+msgid ""
+"Strategy-independent gateway performance telemetry (traffic demand vs. "
+"ready capacity, daily/weekly peak patterns, separate gateway vs. engine "
+"queue wait percentiles, TTFT/TPOT by provenance source, concurrency "
+"curves, token length distributions, GPU/replica efficiency, P/D "
+"breakdown, unbiased prefix cache efficiency, and collector data quality)."
+" Requires ``AIBRIX_PERF_COLLECTOR_ENABLED=true``."
+msgstr ""
+"独立于路由策略的 Gateway 性能遥测，涵盖流量需求与可用容量、日/周峰谷流量模式、"
+"Gateway 与引擎各自的队列等待分位数、按数据来源区分的 TTFT/TPOT、并发曲线、"
+"token 长度分布、GPU/副本效率、P/D 拆解、无偏前缀缓存效率以及采集数据质量。"
+"需要启用 ``AIBRIX_PERF_COLLECTOR_ENABLED=true`` 。"
+
 #: ../../source/production/observability.rst:22
 msgid "Prerequisites"
 msgstr "前置条件"
@@ -125,6 +143,41 @@ msgstr ""
 "**ModelClaim Runtime** - 抓取 warm-pool `aibrix-runtime` sidecar 的 `/metrics` "
 "端点。Service 必须带有标签 ``aibrix.ai/metrics: modelclaim-runtime`` （参见 ``samples/modelclaim/warm-runtime-pool.yaml`` "
 "）。该 monitor 会从 ``claim.model.aibrix.ai/pool`` 附加有界的 ``pool`` 标签。"
+
+#: ../../source/production/observability.rst:68
+msgid "**Phase 0 Performance Telemetry (opt-in)**"
+msgstr "**Phase 0 性能遥测（按需启用）**"
+
+#: ../../source/production/observability.rst:70
+msgid ""
+"Use a ``gateway-plugins`` image that includes the Phase 0 performance "
+"collector (AIBrix ``v0.8.0`` predates the collector)."
+msgstr ""
+"请使用包含 Phase 0 性能采集器的 ``gateway-plugins`` 镜像（AIBrix ``v0.8.0`` 发布时尚未包含该采集器）。"
+
+#: ../../source/production/observability.rst:71
+msgid ""
+"Set ``AIBRIX_PERF_COLLECTOR_ENABLED=true`` on ``gateway-plugins`` and "
+"scrape its ``/metrics`` endpoint via "
+"``service_monitor_gateway_plugin.yaml``. Optionally apply "
+"``observability/monitor/prometheus_rules_phase0.yaml`` for multi-"
+"resolution ``1m``/``5m``/``1h``/``1d`` Prometheus recording rules and see"
+" ``observability/monitor/prometheus_remote_write_phase0.example.yaml`` "
+"for long-term retention."
+msgstr ""
+"在 ``gateway-plugins`` 上设置 ``AIBRIX_PERF_COLLECTOR_ENABLED=true`` ，并通过 "
+"``service_monitor_gateway_plugin.yaml`` 抓取其 ``/metrics`` 端点。可按需应用 "
+"``observability/monitor/prometheus_rules_phase0.yaml`` 启用多分辨率 "
+"``1m``/``5m``/``1h``/``1d`` Prometheus 记录规则，长期留存配置示例见 "
+"``observability/monitor/prometheus_remote_write_phase0.example.yaml`` 。"
+
+#: ../../source/production/observability.rst:72
+msgid ""
+"See ``observability/grafana/README.md`` for optional "
+"vLLM/DCGM/``kube-state-metrics`` scrapes and historical retention setup."
+msgstr ""
+"可选的 vLLM/DCGM/``kube-state-metrics`` 指标抓取与历史留存配置说明见 "
+"``observability/grafana/README.md`` 。"
 
 #: ../../source/production/observability.rst:65
 msgid "Model-serving signals (opt-in)"
@@ -204,6 +257,16 @@ msgstr ""
 "`AIBrix ModelClaim Runtime Dashboard <https://raw.githubusercontent.com"
 "/vllm-"
 "project/aibrix/main/observability/grafana/AIBrix_ModelClaim_Runtime_Dashboard.json>`_"
+
+#: ../../source/production/observability.rst:100
+msgid ""
+"`AIBrix Phase 0 Performance Baseline Dashboard "
+"<https://raw.githubusercontent.com/vllm-"
+"project/aibrix/main/observability/grafana/AIBrix_Phase0_Performance_Baseline_Dashboard.json>`_"
+msgstr ""
+"`AIBrix Phase 0 Performance Baseline Dashboard "
+"<https://raw.githubusercontent.com/vllm-"
+"project/aibrix/main/observability/grafana/AIBrix_Phase0_Performance_Baseline_Dashboard.json>`_"
 
 #: ../../source/production/observability.rst:81
 msgid "Production Monitoring"
