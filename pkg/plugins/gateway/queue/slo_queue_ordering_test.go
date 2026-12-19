@@ -134,7 +134,10 @@ func installProfiles(model string, profiles ...*cache.ModelGPUProfile) *cache.St
 func enqueueRequests(q *SLOQueue, key string, requests ...*types.RoutingContext) {
 	sub := NewSimpleQueue[*types.QueueEntry](4)
 	for _, req := range requests {
-		Expect(sub.Enqueue(types.NewQueueEntry(req, time.Now()), time.Now())).To(Succeed())
+		func() {
+			_, err := sub.Enqueue(types.NewQueueEntry(req, time.Now()), time.Now())
+			Expect(err).To(Succeed())
+		}()
 	}
 	q.subs.Store(key, sub)
 }

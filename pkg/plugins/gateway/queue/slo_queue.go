@@ -148,19 +148,19 @@ func NewSLOQueue(provider types.RouterProviderFunc, modelName string) (router *S
 	return router, nil
 }
 
-func (q *SLOQueue) Enqueue(entry *types.QueueEntry, currentTime time.Time) error {
+func (q *SLOQueue) Enqueue(entry *types.QueueEntry, currentTime time.Time) (ahead int, err error) {
 	ctx := entry.RoutingContext
 	// Set output predictor first
 	predictor, err := q.cache.GetOutputPredictor(ctx.Model)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	ctx.SetOutputPredictor(predictor)
 
 	newQueue := q.subpool.Get().(types.RouterQueue[*types.QueueEntry])
 	features, err := ctx.Features()
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	key := q.featuresKey(features)
@@ -169,10 +169,14 @@ func (q *SLOQueue) Enqueue(entry *types.QueueEntry, currentTime time.Time) error
 		q.subpool.Put(newQueue)
 	}
 
-	// SimpleQueue.Enqueue() returns nil always.
-	sub.Enqueue(entry, currentTime) // nolint: errcheck
+	// The ahead count is the pending total across subqueues at insert time.
+	// Dispatch order between subqueues is SLO-driven rather than FIFO, so for
+	// SLOQueue this is a queue-depth estimate, not an exact dispatch position.
+	ahead = q.Len()
+	// SimpleQueue.Enqueue() returns a nil error always.
+	_, _ = sub.Enqueue(entry, currentTime)
 	q.debugSub(fmt.Sprintf("%s request enqueued, request=%s", ctx.Model, ctx.RequestID))
-	return nil
+	return ahead, nil
 }
 
 func (q *SLOQueue) Peek(currentTime time.Time, pods types.PodList) (*types.QueueEntry, error) {

@@ -54,10 +54,10 @@ func NewSimpleQueue[V comparable](initialCapacity int) *SimpleQueue[V] {
 	return queue
 }
 
-func (q *SimpleQueue[V]) Enqueue(value V, _ time.Time) error {
+func (q *SimpleQueue[V]) Enqueue(value V, _ time.Time) (ahead int, err error) {
 	var zero V
 	if value == zero {
-		return ErrZeroValueNotSupported
+		return 0, ErrZeroValueNotSupported
 	}
 
 	// Hold the write lock for the full duration so the element store at
@@ -70,12 +70,15 @@ func (q *SimpleQueue[V]) Enqueue(value V, _ time.Time) error {
 	defer q.mu.Unlock()
 
 	cursor := atomic.AddInt64(&q.enqueueCursor, 1) - 1
+	// The write lock excludes concurrent enqueues and dequeues, so the pending
+	// count at this instant is exactly how many entries are ahead of the new one.
+	ahead = int(cursor - atomic.LoadInt64(&q.dequeueCursor))
 	pos := q.physicalPosRLocked(cursor)
 	if pos >= int64(len(q.queue)) {
 		pos = q.expandLocked(cursor, pos)
 	}
 	q.queue[pos] = value
-	return nil
+	return ahead, nil
 }
 
 func (q *SimpleQueue[V]) Peek(_ time.Time, _ types.PodList) (c V, err error) {

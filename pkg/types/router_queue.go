@@ -28,7 +28,12 @@ var (
 )
 
 type RouterQueue[V comparable] interface {
-	Enqueue(V, time.Time) error
+	// Enqueue inserts value and reports how many entries were ahead of it at
+	// insert time. The request path needs that position for per-arrival wait
+	// estimates, and it must come from the insertion itself: a depth sampled
+	// afterwards (Len() - 1) races with concurrent arrivals behind the new entry
+	// and with drains ahead of it.
+	Enqueue(V, time.Time) (ahead int, err error)
 	Peek(time.Time, PodList) (V, error)
 	Dequeue(time.Time) (V, error)
 	Len() int
