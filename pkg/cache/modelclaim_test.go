@@ -706,6 +706,35 @@ func TestModelClaimMetricsDetectsMixedEngines(t *testing.T) {
 	assertMetricsTestGauge(t, pod, "sglang-model", &usage, metrics.EngineNameSGLang)
 }
 
+func TestModelClaimMetricsPublishesPodCounterSnapshots(t *testing.T) {
+	var count atomic.Int64
+	port := modelClaimMetricsTestPort(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+		_, _ = fmt.Fprintf(w, "# TYPE http_requests_total counter\nhttp_requests_total{method=\"GET\",status=\"2xx\",handler=\"/v1/models\"} %d\n", count.Load())
+	})
+	store := newModelClaimMetricsTestStore()
+	pod := newModelClaimMetricsTestPod("claim-metrics-pod-counter")
+	setMetricsTestBinding(pod, "claim", "model", port, constants.ModelClaimRoutingStateActive)
+	store.addPod(pod)
+	defer store.deletePod(pod)
+
+	for _, sample := range []int64{100, 100, 130, 5, 9} {
+		count.Store(sample)
+		store.podMetricsJobs = make(chan podMetricsJob, 1)
+		store.updatePodMetrics()
+		require.Len(t, store.podMetricsJobs, 1)
+		close(store.podMetricsJobs)
+		store.worker(store.podMetricsJobs)
+
+		record, err := store.GetMetricRecordByPodModel(pod.Name, pod.Namespace, "model", metrics.HTTPRequestTotal)
+		require.NoError(t, err)
+		require.EqualValues(t, sample, record.Value.GetSimpleValue())
+		exported := findMetricsTestSample(t, pod, "model", metrics.HTTPRequestTotal)
+		require.NotNil(t, exported)
+		require.EqualValues(t, sample, exported.GetCounter().GetValue())
+	}
+}
+
 func TestModelClaimMetricsPublishesCounterSnapshots(t *testing.T) {
 	var count atomic.Int64
 	port := modelClaimMetricsTestPort(t, func(w http.ResponseWriter, _ *http.Request) {

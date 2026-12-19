@@ -129,7 +129,7 @@ Only a limited set of metrics is mapped for each engine, and more will be added 
      - N/A
      - N/A
    * - ``http_requests_total``
-     - ``vllm:http_requests_total``
+     - ``http_requests_total`` (pod-wide sum across all methods, statuses and handlers)
      - N/A
      - N/A
      - N/A

@@ -392,7 +392,7 @@ func (ef *EngineMetricsFetcher) fetchTypedMetrics(ctx context.Context, endpoint,
 		}
 
 		// Store in appropriate scope
-		if metricDef.MetricScope == PodMetricScope && servedModel == "" {
+		if metricDef.MetricScope == PodMetricScope && (servedModel == "" || metricDef.modelClaimSupported) {
 			metricValue, err := ef.parseMetricFromFamily(allMetrics, rawMetricName, result.EngineType, metricDef)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Errorf("failed to parse metric %s: %v in endpoint %s", metricName, err, identifier))
@@ -566,6 +566,9 @@ func (ef *EngineMetricsFetcher) parseMetricFromFamily(allMetrics map[string]*dto
 	if metric.sumPodRequestGauge {
 		return sumModelServingPodGauge(metricFamily, engineType)
 	}
+	if metric.sumPodRequestCounter {
+		return sumPodCounter(metricFamily)
+	}
 
 	instance, err := selectMetricInstance(metricFamily.Metric, metric, rawMetricName)
 	if err != nil {
@@ -698,6 +701,32 @@ func modelServingQueueLabelKey(sample *dto.Metric) string {
 		labels[model.LabelName(name)] = model.LabelValue(pair.GetValue())
 	}
 	return labels.String()
+}
+
+func sumPodCounter(family *dto.MetricFamily) (MetricValue, error) {
+	if family == nil {
+		return nil, fmt.Errorf("nil metric family")
+	}
+	if family.GetType() != dto.MetricType_COUNTER {
+		return nil, fmt.Errorf("expected counter for %s, got %s", family.GetName(), family.GetType())
+	}
+
+	var total float64
+	for _, sample := range family.GetMetric() {
+		counter := sample.GetCounter()
+		if counter == nil || counter.Value == nil {
+			return nil, fmt.Errorf("missing counter value for %s", family.GetName())
+		}
+		value := counter.GetValue()
+		if value < 0 || math.IsNaN(value) || math.IsInf(value, 0) {
+			return nil, fmt.Errorf("counter value for %s must be finite and nonnegative, got %v", family.GetName(), value)
+		}
+		total += value
+		if math.IsInf(total, 0) || math.IsNaN(total) {
+			return nil, fmt.Errorf("counter total for %s is not finite", family.GetName())
+		}
+	}
+	return &SimpleMetricValue{Value: total, Labels: map[string]string{}}, nil
 }
 
 // selectMetricInstance returns the family instance parseMetricFromFamily

@@ -438,14 +438,21 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 			c.recordPodMetricsFetchSuccess(pod)
 
 			for metricName, metricValue := range result.Metrics {
+				if metricValue == nil {
+					continue
+				}
 				sanitizeMetricValueLabels(pod, metricValue)
 				if shouldSkipMetric(pod.Pod, metricName) {
 					continue
 				}
-				metrics.EmitMetricToPrometheus(&types.RoutingContext{Model: ""}, pod.Pod, metricName, metricValue, metricValue.GetLabelValues())
+				exportValue := podCounterIncrement(pod, metricName, metricValue)
+				metrics.EmitMetricToPrometheus(&types.RoutingContext{Model: ""}, pod.Pod, metricName, exportValue, exportValue.GetLabelValues())
 			}
 
 			for metricName, metricValue := range result.ModelMetrics {
+				if metricValue == nil {
+					continue
+				}
 				sanitizeMetricValueLabels(pod, metricValue)
 				// Model names may contain "/" (HuggingFace-style ids), so this
 				// must split on the last "/" like parseModelMetricKey, not the
@@ -505,6 +512,24 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 			}
 		}()
 	}
+}
+
+func podCounterIncrement(pod *Pod, metricName string, value metrics.MetricValue) metrics.MetricValue {
+	metricDef, exists := metrics.Metrics[metricName]
+	if !exists || metricDef.MetricType.Raw != metrics.Counter || value == nil || pod == nil {
+		return value
+	}
+
+	increment := value.GetSimpleValue()
+	if previous, ok := pod.Metrics.Load(metricName); ok && previous.Value != nil {
+		if increment >= previous.Value.GetSimpleValue() {
+			increment -= previous.Value.GetSimpleValue()
+		} else {
+			metrics.DeleteEngineMetricFromPrometheus(
+				&types.RoutingContext{Model: ""}, pod.Pod, metricName, previous.Value.GetLabelValues())
+		}
+	}
+	return &metrics.SimpleMetricValue{Value: increment, Labels: value.GetLabelValues()}
 }
 
 func (c *Store) updateGatewayTrackedPodMetrics(pod *Pod) {

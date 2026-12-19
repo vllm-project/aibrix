@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -112,6 +113,30 @@ func TestEngineMetricsFetcher_VLLMOmniBulkKeepsOmniFamilies(t *testing.T) {
 		require.Contains(t, result.ModelMetrics, "/models/Wan/"+NumRequestsWaiting)
 		assert.Equal(t, 4.0, result.ModelMetrics["/models/Wan/"+NumRequestsWaiting].GetSimpleValue())
 	}
+}
+
+func TestEngineMetricsFetcher_ModelClaimIncludesSupportedPodMetricsOnly(t *testing.T) {
+	server := setupMockServer(`# TYPE http_requests_total counter
+http_requests_total{method="GET",status="2xx",handler="/v1/models"} 3
+`, http.StatusOK, 0)
+	defer server.Close()
+	endpoint := strings.TrimPrefix(server.URL, "http://")
+
+	result, err := NewEngineMetricsFetcher().FetchModelTypedMetrics(
+		context.Background(), endpoint, EngineNameVLLM, "claim-pod", "model-a", []string{HTTPRequestTotal})
+	require.NoError(t, err)
+	require.Empty(t, result.Errors)
+	require.Contains(t, result.Metrics, HTTPRequestTotal)
+	assert.Equal(t, 3.0, result.Metrics[HTTPRequestTotal].GetSimpleValue())
+	assert.Empty(t, result.Metrics[HTTPRequestTotal].GetLabelValues())
+	assert.Empty(t, result.ModelMetrics)
+
+	result, err = NewEngineMetricsFetcher().FetchModelTypedMetrics(
+		context.Background(), endpoint, EngineNameVLLM, "claim-pod", "model-a", []string{HTTPRequestDurationSeconds})
+	require.NoError(t, err)
+	assert.Empty(t, result.Metrics)
+	assert.Empty(t, result.ModelMetrics)
+
 }
 
 func TestEngineMetricsFetcher_VLLMOmniPreferenceDoesNotApplyToModelClaim(t *testing.T) {
@@ -770,6 +795,122 @@ func TestEngineMetricsFetcher_FetchAllTypedMetrics_SleepStateLabelFilter(t *test
 		require.Contains(t, result.ModelMetrics, key)
 		assert.Equal(t, 0.0, result.ModelMetrics[key].GetSimpleValue(),
 			"discard_all=1 folding in last must not read as awake=1: the engine is asleep at level 2")
+	})
+}
+
+func TestSumPodCounterRejectsInvalidValues(t *testing.T) {
+	for name, value := range map[string]float64{
+		"negative": -1,
+		"nan":      math.NaN(),
+		"infinite": math.Inf(1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			metric := &dto.Metric{Counter: &dto.Counter{Value: &value}}
+			family := &dto.MetricFamily{
+				Type:   dto.MetricType_COUNTER.Enum(),
+				Metric: []*dto.Metric{metric},
+			}
+			_, err := sumPodCounter(family)
+			require.ErrorContains(t, err, "finite and nonnegative")
+		})
+	}
+}
+
+func TestSumPodCounterRejectsNilFamily(t *testing.T) {
+	_, err := sumPodCounter(nil)
+	require.EqualError(t, err, "nil metric family")
+}
+
+func TestEngineMetricsFetcher_HTTPRequestTotalIsPodWide(t *testing.T) {
+	const singleSeries = `# TYPE http_requests_total counter
+http_requests_total{method="POST",status="2xx",handler="/v1/chat/completions"} 3
+`
+	const threeSeries = `# TYPE http_requests_total counter
+http_requests_total{method="POST",status="2xx",handler="/v1/chat/completions"} 1000
+http_requests_total{method="POST",status="5xx",handler="/v1/chat/completions"} 20
+http_requests_total{method="GET",status="2xx",handler="/v1/models"} 500
+`
+	const threeSeriesReversed = `# TYPE http_requests_total counter
+http_requests_total{method="GET",status="2xx",handler="/v1/models"} 500
+http_requests_total{method="POST",status="5xx",handler="/v1/chat/completions"} 20
+http_requests_total{method="POST",status="2xx",handler="/v1/chat/completions"} 1000
+`
+
+	setupMockMetrics()
+
+	t.Run("single series is pod scoped without request labels", func(t *testing.T) {
+		server := setupMockServer(singleSeries, 200, 0)
+		defer server.Close()
+
+		result, err := NewEngineMetricsFetcher().FetchAllTypedMetrics(
+			context.Background(), strings.TrimPrefix(server.URL, "http://"), EngineNameVLLM, "test-pod", []string{HTTPRequestTotal})
+		require.NoError(t, err)
+		require.Empty(t, result.Errors)
+		require.Contains(t, result.Metrics, HTTPRequestTotal)
+		assert.Equal(t, 3.0, result.Metrics[HTTPRequestTotal].GetSimpleValue())
+		assert.Empty(t, result.Metrics[HTTPRequestTotal].GetLabelValues())
+		assert.Empty(t, result.ModelMetrics)
+	})
+
+	for name, exposition := range map[string]string{
+		"original order": threeSeries,
+		"reversed order": threeSeriesReversed,
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := setupMockServer(exposition, 200, 0)
+			defer server.Close()
+
+			result, err := NewEngineMetricsFetcher().FetchAllTypedMetrics(
+				context.Background(), strings.TrimPrefix(server.URL, "http://"), EngineNameVLLM, "test-pod", []string{HTTPRequestTotal})
+			require.NoError(t, err)
+			require.Empty(t, result.Errors)
+			require.Contains(t, result.Metrics, HTTPRequestTotal)
+			assert.Equal(t, 1520.0, result.Metrics[HTTPRequestTotal].GetSimpleValue())
+			assert.Empty(t, result.Metrics[HTTPRequestTotal].GetLabelValues())
+			assert.Empty(t, result.ModelMetrics)
+		})
+	}
+
+	t.Run("repeated scrapes keep the absolute counter total", func(t *testing.T) {
+		current := threeSeries
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = fmt.Fprint(w, current)
+		}))
+		defer server.Close()
+		endpoint := strings.TrimPrefix(server.URL, "http://")
+		fetcher := NewEngineMetricsFetcher()
+
+		result, err := fetcher.FetchAllTypedMetrics(context.Background(), endpoint, EngineNameVLLM, "test-pod", []string{HTTPRequestTotal})
+		require.NoError(t, err)
+		assert.Equal(t, 1520.0, result.Metrics[HTTPRequestTotal].GetSimpleValue())
+
+		result, err = fetcher.FetchAllTypedMetrics(context.Background(), endpoint, EngineNameVLLM, "test-pod", []string{HTTPRequestTotal})
+		require.NoError(t, err)
+		assert.Equal(t, 1520.0, result.Metrics[HTTPRequestTotal].GetSimpleValue())
+
+		current = `# TYPE http_requests_total counter
+http_requests_total{method="POST",status="2xx",handler="/v1/chat/completions"} 1005
+http_requests_total{method="POST",status="5xx",handler="/v1/chat/completions"} 20
+http_requests_total{method="GET",status="2xx",handler="/v1/models"} 500
+`
+		result, err = fetcher.FetchAllTypedMetrics(context.Background(), endpoint, EngineNameVLLM, "test-pod", []string{HTTPRequestTotal})
+		require.NoError(t, err)
+		assert.Equal(t, 1525.0, result.Metrics[HTTPRequestTotal].GetSimpleValue())
+	})
+
+	t.Run("missing HTTP counter does not hide other metrics", func(t *testing.T) {
+		server := setupMockServer(`# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{model_name="model-a"} 4
+`, 200, 0)
+		defer server.Close()
+
+		result, err := NewEngineMetricsFetcher().FetchAllTypedMetrics(
+			context.Background(), strings.TrimPrefix(server.URL, "http://"), EngineNameVLLM, "test-pod", []string{HTTPRequestTotal, NumRequestsWaiting})
+		require.NoError(t, err)
+		require.Len(t, result.Errors, 1)
+		assert.Contains(t, result.Errors[0].Error(), HTTPRequestTotal)
+		assert.Equal(t, 4.0, result.ModelMetrics["model-a/"+NumRequestsWaiting].GetSimpleValue())
 	})
 }
 
