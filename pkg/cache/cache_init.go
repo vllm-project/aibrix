@@ -82,6 +82,12 @@ type InitOptions struct {
 	// DiscoveryUnreachableThreshold is the age of the last successful discovery
 	// check at which the gateway reports the API server unreachable.
 	DiscoveryUnreachableThreshold time.Duration
+
+	// SetDiscoveryReadiness, when set, makes readiness follow the discovery
+	// check (--readiness-follows-discovery): it is called with false when this
+	// replica leaves rotation and with true when it returns. It needs the
+	// discovery check and Redis; without either it is never called.
+	SetDiscoveryReadiness func(serving bool)
 }
 
 const (
@@ -661,10 +667,43 @@ func startDiscoveryChecker(store *Store, config *rest.Config, provider discovery
 		klog.ErrorS(err, "Discovery check disabled: cannot register its metrics")
 		return nil
 	}
+	startDiscoveryReadiness(store, checker, opts, reg)
 	go checker.Run(stopCh)
 	klog.InfoS("Discovery check started", "interval", opts.DiscoveryCheckInterval,
 		"unreachableThreshold", opts.DiscoveryUnreachableThreshold, "consistency", checkOpts.Consistency != nil)
 	return checker
+}
+
+// startDiscoveryReadiness attaches readiness to the checker when
+// opts.SetDiscoveryReadiness is set. It must run before checker.Run.
+func startDiscoveryReadiness(store *Store, checker *DiscoveryChecker, opts InitOptions, reg prometheus.Registerer) {
+	if opts.SetDiscoveryReadiness == nil {
+		return
+	}
+	if store.redisClient == nil {
+		klog.ErrorS(nil, "Readiness does not follow discovery: it needs Redis to count gateway peers")
+		return
+	}
+	readiness, err := NewDiscoveryReadiness(DiscoveryReadinessOptions{
+		// The shared client ignores context deadlines; this one honours them
+		// and does not retry, so each exchange ends within its timeout.
+		Client:               store.readClient(),
+		Self:                 runningRequestsGatewayInstanceID,
+		NowMillis:            store.redisNowMillis,
+		Interval:             opts.DiscoveryCheckInterval,
+		UnreachableThreshold: opts.DiscoveryUnreachableThreshold,
+		Unreachable:          checker.Unreachable,
+		SetServing:           opts.SetDiscoveryReadiness,
+	})
+	if err == nil {
+		err = readiness.Register(reg)
+	}
+	if err != nil {
+		klog.ErrorS(err, "Readiness does not follow discovery")
+		return
+	}
+	readiness.Attach(checker)
+	klog.InfoS("Readiness follows discovery: this replica leaves rotation while it cannot read from the API server and at least half of the live gateway replicas can")
 }
 
 // initDiscoveryProvider initializes the cache using a discovery provider.

@@ -63,6 +63,7 @@ gatewayPlugin:
       readiness:
         grpc:
           port: 50052
+          service: gateway-plugin
         initialDelaySeconds: 5
         periodSeconds: 10
         timeoutSeconds: 3

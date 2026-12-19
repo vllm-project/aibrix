@@ -139,6 +139,7 @@ spec:
           readinessProbe:
             grpc:
               port: 50052
+              service: gateway-plugin
             initialDelaySeconds: 5
             periodSeconds: 10
       serviceAccountName: gateway-plugins
