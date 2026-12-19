@@ -183,7 +183,7 @@ type processState struct {
 	completed          bool
 	trackedModel       string
 	// perf holds opt-in per-stream performance telemetry bookkeeping.
-	// Allocated in Server.Process only when s.perfCollector != nil.
+	// Acquired from perfStatePool in Server.Process only when s.perfCollector != nil.
 	perf *perfState
 	// recvCh carries the result of the srv.Recv() this stream already has in
 	// flight. It is kept across processOnce calls because a call can return
@@ -489,7 +489,7 @@ func (s *Server) Process(srv extProcPb.ExternalProcessor_ProcessServer) (err err
 
 	var perf *perfState
 	if s.perfCollector != nil {
-		perf = &perfState{}
+		perf = acquirePerfState()
 	}
 	st := &processState{
 		ctx:       srv.Context(),
@@ -515,6 +515,10 @@ func (s *Server) Process(srv extProcPb.ExternalProcessor_ProcessServer) (err err
 		// Fallback for arrivals that ended before finishRequestCount (e.g. early
 		// rejections or nil routerCtx). Must run before st.routerCtx.Delete().
 		s.recordPerfCompletionOnce(st, TokenUsage{}, false)
+		if st.perf != nil {
+			releasePerfState(st.perf)
+			st.perf = nil
+		}
 		requestBuffers.Delete(st.requestID)
 		streamBuffers.Delete(st.requestID)
 		streamUsage.Delete(st.requestID)
