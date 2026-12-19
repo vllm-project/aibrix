@@ -121,8 +121,9 @@ const (
 	// across a whole model is a gateway-side fault, not a fleet of dead pods. ExcludedPods is
 	// how many pods the blacklist currently excludes on this gateway, as of the end of the
 	// last sweep. FallbackTotal counts requests routed with the blacklist ignored, by
-	// reason: all_excluded (every pod was excluded) or over_cap (more than
-	// AIBRIX_POD_BLACKLIST_MAX_EXCLUDED_PERCENT of them were).
+	// reason: all_excluded (every pod was excluded), over_cap (more than
+	// AIBRIX_POD_BLACKLIST_MAX_EXCLUDED_PERCENT of them were) or roleset_incomplete (a PD
+	// request whose non-excluded pods left the PD router no RoleSet to route to).
 	GatewayPodBlacklistExclusionsTotal = "gateway_pod_blacklist_exclusions_total"
 	GatewayPodBlacklistRecoveriesTotal = "gateway_pod_blacklist_recoveries_total"
 	GatewayPodBlacklistProbeTotal      = "gateway_pod_blacklist_probe_total"
@@ -497,7 +498,7 @@ var (
 			MetricScope:  PodMetricScope,
 			MetricSource: PodRawMetrics,
 			MetricType:   MetricType{Raw: Counter},
-			Description:  "Requests routed with the pod blacklist ignored, because every pod or too many of them were excluded",
+			Description:  "Requests routed with the pod blacklist ignored, because every pod or too many of them were excluded, or a PD request had no complete RoleSet left",
 		},
 		GatewayPodBlacklistReselectTotal: {
 			MetricScope:  PodMetricScope,

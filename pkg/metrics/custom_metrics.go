@@ -479,11 +479,19 @@ func EmitMetricToPrometheus(routingCtx *types.RoutingContext, pod *v1.Pod, metri
 		labelNames, labelValues := buildMetricLabels(pod, routingCtx, extra)
 		if hv := metricValue.GetHistogramValue(); hv != nil {
 			SetHistogramMetric(metricName, GetMetricHelp(metricName), hv, labelNames, labelValues...)
+			// Parse the bounds once for all three percentiles rather than once per
+			// GetPercentile call (#3818). A bound that does not parse fails every
+			// percentile, as it fails GetPercentile.
+			buckets, parseErr := parseHistogramBuckets(hv.Buckets)
 			for _, q := range []struct {
 				suffix     string
 				percentile float64
 			}{{"_p50", 50}, {"_p90", 90}, {"_p99", 99}} {
-				value, err := hv.GetPercentile(q.percentile)
+				var value float64
+				err := parseErr
+				if err == nil {
+					value, err = histogramPercentile(buckets, hv.Count, q.percentile)
+				}
 				if err != nil {
 					// The percentile cannot be computed, for example with no observations
 					// yet or none since the engine restarted: drop the series instead of

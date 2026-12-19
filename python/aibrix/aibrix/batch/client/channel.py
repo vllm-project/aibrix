@@ -190,7 +190,7 @@ class HttpChannel:
 def create_batch_runtime_http_client(
     client_id: str,
     *,
-    max_connections: int = 100,
+    max_connections: Optional[int] = 100,
     max_keepalive_connections: int = _MAX_KEEPALIVE_CONNECTIONS,
     limit_per_host: int = 100,
 ) -> HTTPClient:

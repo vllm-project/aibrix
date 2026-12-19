@@ -1,0 +1,48 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: canary-e2e-prod
+  namespace: default
+  labels:
+    model.aibrix.ai/name: canary-e2e
+    model.aibrix.ai/port: "8000"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: canary-e2e-prod
+  template:
+    metadata:
+      labels:
+        app: canary-e2e-prod
+        model.aibrix.ai/name: canary-e2e
+        model.aibrix.ai/engine: vllm
+        model.aibrix.ai/port: "8000"
+    spec:
+      containers:
+        - name: llm-engine
+          image: aibrix/vllm-mock:nightly
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 8000
+            initialDelaySeconds: 2
+            periodSeconds: 2
+          env:
+            - name: DEPLOYMENT_NAME
+              value: canary-e2e-prod
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: MY_POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP

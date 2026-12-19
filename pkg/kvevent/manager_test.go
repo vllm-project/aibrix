@@ -73,6 +73,10 @@ func (m *mockSyncIndexer) RemovePrefix(ctx context.Context, modelName string, lo
 	return nil
 }
 
+func (m *mockSyncIndexer) RemoveSource(ctx context.Context, modelName string, loraID int64, source string) error {
+	return nil
+}
+
 // TestManagerCreation tests basic manager creation
 func TestManagerCreation(t *testing.T) {
 	podProvider := &mockPodProvider{

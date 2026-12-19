@@ -147,8 +147,8 @@ func (r *BasicVTCRouter) Route(ctx *types.RoutingContext, readyPodList types.Pod
 	fairnessWeight := vtcWeights.FairnessWeight
 	utilizationWeight := vtcWeights.UtilizationWeight
 
-	inputTokens := r.tokenEstimator.EstimateInputTokens(ctx.Message)
-	outputTokens := r.tokenEstimator.EstimateOutputTokens(ctx.Message)
+	inputTokens := r.tokenEstimator.EstimateInputTokens(ctx.PromptText())
+	outputTokens := r.tokenEstimator.EstimateOutputTokens(ctx.PromptText())
 
 	// The profile may have scoped a tracker to itself; the process-wide one is
 	// used otherwise, together with the tracker's knobs, so the bucket sizing
@@ -157,15 +157,20 @@ func (r *BasicVTCRouter) Route(ctx *types.RoutingContext, readyPodList types.Pod
 
 	userTokens, err := tracker.GetTokenCount(ctx.Context, *user)
 	if err != nil {
-		klog.ErrorS(err, "failed to get user token count, falling back to zero", "user", *user)
+		klog.ErrorS(err, "failed to get user token count, falling back to zero", "requestID", ctx.RequestID)
 		userTokens = 0
 	}
 
-	klog.InfoS("VTC tokens for user",
-		"user", *user,
-		"tokens", userTokens,
-		"inputTokens", inputTokens,
-		"outputTokens", outputTokens)
+	// Routine diagnostics stay behind V(4), and their arguments are only built
+	// when it is enabled. They never carry the user identifier.
+	verbose := klog.V(4).Enabled()
+	if verbose {
+		klog.V(4).InfoS("VTC request token estimate",
+			"requestID", ctx.RequestID,
+			"tokens", userTokens,
+			"inputTokens", inputTokens,
+			"outputTokens", outputTokens)
+	}
 
 	var targetPod *v1.Pod
 	var minScore = math.MaxFloat64
@@ -188,13 +193,28 @@ func (r *BasicVTCRouter) Route(ctx *types.RoutingContext, readyPodList types.Pod
 		maxTokens = trackerKnobs.MaxTokens // The tracker's configured maximum token count
 	}
 
+	// 1. Dynamically calculate a reasonable "step size" for mapping user tokens onto pod indices, ensuring the mapping is
+	// relevant to the current system load while maintaining a minimum sensitivity. The bucket size and the normalized
+	// tokens are the same for every pod in this decision, so they are computed once.
+	adaptiveBucketSize := adaptiveBucketSizeFor(trackerKnobs.MinTokens, minTokens, maxTokens)
+
+	// Apply clamped linear mapping: tokens / bucket_size, clamped to [0, npods-1]
+	normalizedTokens := math.Min(float64(userTokens)/adaptiveBucketSize, float64(len(readyPods)-1))
+
+	if verbose {
+		klog.V(4).InfoS("VTC token normalization details",
+			"requestID", ctx.RequestID,
+			"userTokens", userTokens,
+			"minTokens", minTokens,
+			"maxTokens", maxTokens,
+			"adaptiveBucketSize", adaptiveBucketSize,
+			"normalizedTokens", normalizedTokens,
+			"pods", len(readyPods))
+	}
+
 	// Calculate scores for each pod
 	ranks := stablePodRanks(readyPods)
 	for _, pod := range readyPods {
-
-		// 1. Dynamically calculate a reasonable "step size" for mapping user tokens onto pod indices, ensuring the mapping is
-		// relevant to the current system load while maintaining a minimum sensitivity
-		adaptiveBucketSize := math.Max(trackerKnobs.MinTokens, (minTokens+maxTokens)/2)
 
 		metrics.SetGaugeMetric(
 			metrics.VTCBucketSizeActive,
@@ -204,20 +224,7 @@ func (r *BasicVTCRouter) Route(ctx *types.RoutingContext, readyPodList types.Pod
 			pod.Name, ctx.Model,
 		)
 
-		// Apply clamped linear mapping: tokens / bucket_size, clamped to [0, npods-1]
-		normalizedTokens := math.Min(float64(userTokens)/adaptiveBucketSize, float64(len(readyPods)-1))
-
 		fairnessScore := math.Abs(float64(ranks[pod]) - normalizedTokens)
-
-		klog.InfoS("VTC token normalization details",
-			"user", *user,
-			"userTokens", userTokens,
-			"minTokens", minTokens,
-			"maxTokens", maxTokens,
-			"adaptiveBucketSize", adaptiveBucketSize,
-			"normalizedTokens", normalizedTokens,
-			"podRank", ranks[pod],
-			"fairnessScore", fairnessScore)
 
 		// 2. Get pod load for utilization score
 		var podLoad float64
@@ -230,7 +237,9 @@ func (r *BasicVTCRouter) Route(ctx *types.RoutingContext, readyPodList types.Pod
 				podLoad = reqCount.GetSimpleValue()
 			}
 		} else {
-			klog.Info("Cache is nil, using default pod load value")
+			if verbose {
+				klog.V(4).InfoS("Cache is nil, using default pod load value")
+			}
 			podLoad = 0
 		}
 
@@ -243,16 +252,18 @@ func (r *BasicVTCRouter) Route(ctx *types.RoutingContext, readyPodList types.Pod
 		// 5. Calculate combined score (lower is better) - using configurable weights for fairness and utilization
 		score := (fairnessWeight * fairnessScore) + (utilizationWeight * utilizationScore) + randomFactor
 
-		klog.InfoS("VTC hybrid pod selection",
-			"pod", pod.Name,
-			"podRank", ranks[pod],
-			"userTokens", userTokens,
-			"podLoad", podLoad,
-			"fairnessScore", fairnessScore,
-			"fairnessWeight", fairnessWeight,
-			"utilizationScore", utilizationScore,
-			"utilizationWeight", utilizationWeight,
-			"combinedScore", score)
+		if verbose {
+			klog.V(4).InfoS("VTC hybrid pod selection",
+				"requestID", ctx.RequestID,
+				"pod", pod.Name,
+				"podRank", ranks[pod],
+				"podLoad", podLoad,
+				"fairnessScore", fairnessScore,
+				"fairnessWeight", fairnessWeight,
+				"utilizationScore", utilizationScore,
+				"utilizationWeight", utilizationWeight,
+				"combinedScore", score)
+		}
 
 		if score < minScore {
 			minScore = score
@@ -283,8 +294,8 @@ func (r *BasicVTCRouter) PostRouteUpdate(ctx *types.RoutingContext, _ types.PodL
 	}
 	tracker, _ := r.trackerFor(ctx)
 	chargeUserTokens(ctx, tracker, *ctx.User,
-		r.tokenEstimator.EstimateInputTokens(ctx.Message),
-		r.tokenEstimator.EstimateOutputTokens(ctx.Message))
+		r.tokenEstimator.EstimateInputTokens(ctx.PromptText()),
+		r.tokenEstimator.EstimateOutputTokens(ctx.PromptText()))
 	return nil
 }
 
@@ -296,7 +307,7 @@ func chargeUserTokens(ctx *types.RoutingContext, tracker TokenTracker, user stri
 		return
 	}
 	if err := tracker.UpdateTokenCount(ctx.Context, user, inputTokens, outputTokens); err != nil {
-		klog.ErrorS(err, "failed to update user token count", "user", user)
+		klog.ErrorS(err, "failed to update user token count", "requestID", ctx.RequestID)
 	}
 }
 
@@ -339,10 +350,12 @@ func (r *BasicVTCRouter) ScoreAll(ctx *types.RoutingContext, readyPodList types.
 		maxTokens = trackerKnobs.MaxTokens
 	}
 
+	// Both values are the same for every pod in this decision.
+	adaptiveBucketSize := adaptiveBucketSizeFor(trackerKnobs.MinTokens, minTokens, maxTokens)
+	normalizedTokens := math.Min(float64(userTokens)/adaptiveBucketSize, float64(len(readyPods)-1))
+
 	ranks := stablePodRanks(readyPods)
 	for i, pod := range readyPods {
-		adaptiveBucketSize := math.Max(trackerKnobs.MinTokens, (minTokens+maxTokens)/2)
-		normalizedTokens := math.Min(float64(userTokens)/adaptiveBucketSize, float64(len(readyPods)-1))
 		fairnessScore := math.Abs(float64(ranks[pod]) - normalizedTokens)
 
 		var podLoad float64
@@ -379,6 +392,20 @@ func (r *BasicVTCRouter) SubscribedMetrics() []string {
 		metrics.NumRequestsRunning,
 		metrics.VTCBucketSizeActive,
 	}
+}
+
+// adaptiveBucketSizeFor returns the step that maps a user's tokens onto pod
+// positions: the midpoint of the tracker's min and max counts, but never less
+// than the configured floor. Configuration already rejects a floor that is not
+// positive, so the fallback only guards a tracker or caller that hands in a
+// zero, negative or NaN value: dividing by it would make every score NaN and
+// send each request to a random pod.
+func adaptiveBucketSizeFor(floor, minTokens, maxTokens float64) float64 {
+	size := math.Max(floor, (minTokens+maxTokens)/2)
+	if !(size > 0) || math.IsInf(size, 0) {
+		return defaultTokenTrackerMinTokens
+	}
+	return size
 }
 
 // stablePodRanks returns each pod's position when the pods are ordered by

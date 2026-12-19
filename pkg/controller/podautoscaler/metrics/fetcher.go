@@ -83,6 +83,9 @@ func (f *RestMetricsFetcher) fetchFromPod(ctx context.Context, pod v1.Pod, sourc
 	if pod.Status.PodIP == "" {
 		return 0, fmt.Errorf("pod %s/%s has no IP address", pod.Namespace, pod.Name)
 	}
+	if metric, exists := metrics.Metrics[source.TargetMetric]; exists && metric.MetricType.Raw == metrics.Histogram {
+		return 0, fmt.Errorf("histogram %s requires a scalar query for autoscaling", source.TargetMetric)
+	}
 
 	klog.V(4).InfoS("Fetching metric from pod",
 		"pod", pod.Name,
@@ -97,7 +100,7 @@ func (f *RestMetricsFetcher) fetchFromPod(ctx context.Context, pod v1.Pod, sourc
 	identifier := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
 
 	// Use the centralized engine fetcher with real pod information
-	metricValue, err := f.engineFetcher.FetchTypedMetric(ctx, endpoint, engineType, identifier, source.TargetMetric)
+	metricValue, err := f.engineFetcher.FetchTypedMetricWithPath(ctx, endpoint, engineType, identifier, source.TargetMetric, source.Path)
 	if err != nil {
 		klog.Warningf("Failed to fetch metric %s from pod %s: %v",
 			source.TargetMetric, identifier, err)

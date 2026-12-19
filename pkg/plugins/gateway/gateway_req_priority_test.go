@@ -191,6 +191,7 @@ func TestHandleRequestBody_PriorityTier(t *testing.T) {
 		requestBody  string
 		unrouted     bool
 		wantPriority *int
+		wantMutated  bool
 	}{
 		{
 			name:         "opt-in maps batch to priority 100",
@@ -198,6 +199,7 @@ func TestHandleRequestBody_PriorityTier(t *testing.T) {
 			tier:         "batch",
 			requestBody:  body,
 			wantPriority: intPtr(100),
+			wantMutated:  true,
 		},
 		{
 			name:         "opt-in maps a mixed-case tier",
@@ -205,6 +207,7 @@ func TestHandleRequestBody_PriorityTier(t *testing.T) {
 			tier:         "Background",
 			requestBody:  body,
 			wantPriority: intPtr(1000),
+			wantMutated:  true,
 		},
 		{
 			name:         "opt-in leaves an unmapped tier alone",
@@ -234,6 +237,7 @@ func TestHandleRequestBody_PriorityTier(t *testing.T) {
 			path:         PathSystemOne,
 			requestBody:  systemOneTierBody,
 			wantPriority: intPtr(100),
+			wantMutated:  true,
 		},
 		{
 			name:         "opt-in keeps an OpenAI-shaped decisions request as sent",
@@ -267,6 +271,7 @@ func TestHandleRequestBody_PriorityTier(t *testing.T) {
 			requestBody:  body,
 			unrouted:     true,
 			wantPriority: intPtr(100),
+			wantMutated:  true,
 		},
 		{
 			name:         "an unrouted request without a tier keeps the body size",
@@ -323,7 +328,15 @@ func TestHandleRequestBody_PriorityTier(t *testing.T) {
 			assert.Equal(t, int64(1), term)
 
 			common := resp.GetRequestBody().GetResponse()
-			forwarded := common.GetBodyMutation().GetBody()
+			var forwarded []byte
+			if tt.wantMutated {
+				require.NotNil(t, common.GetBodyMutation(), "a rewritten request body must emit a BodyMutation")
+				forwarded = common.GetBodyMutation().GetBody()
+			} else {
+				assert.Nil(t, common.GetBodyMutation(), "an unchanged request body must pass through without a BodyMutation")
+				assert.Equal(t, tt.requestBody, string(routingCtx.ReqBody), "a request without a rewrite must keep its body byte for byte")
+				forwarded = []byte(tt.requestBody)
+			}
 
 			var decoded map[string]any
 			require.NoError(t, json.Unmarshal(forwarded, &decoded))

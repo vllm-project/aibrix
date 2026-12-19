@@ -145,11 +145,9 @@ func Test_ValidateRequestBody_AudioVoices(t *testing.T) {
 	for _, tt := range testCases {
 		t.Run(tt.message, func(t *testing.T) {
 			// Whatever the engine is sent as the body (a voice sample, or nothing) is not read.
-			model, message, prefixText, stream, errRes := validateRequestBody("test-request-id", tt.requestPath, []byte("not json"), utils.User{})
+			model, stream, errRes := validateRequestBody("test-request-id", tt.requestPath, []byte("not json"), utils.User{})
 
 			assert.False(t, stream)
-			assert.Empty(t, message)
-			assert.Empty(t, prefixText)
 
 			if tt.statusCode == envoyTypePb.StatusCode_OK {
 				assert.Nil(t, errRes)
@@ -346,7 +344,8 @@ func TestHandleRequestBody_AudioVoiceUploadReachesABackendPodUnchanged(t *testin
 	assert.False(t, stream)
 
 	common := resp.GetRequestBody().GetResponse()
-	assert.Equal(t, body, common.GetBodyMutation().GetBody())
+	assert.Nil(t, common.GetBodyMutation(), "unchanged body must pass through without a BodyMutation")
+	assert.Equal(t, body, routingCtx.ReqBody)
 	assertHeaderRawValue(t, common.GetHeaderMutation().GetSetHeaders(), HeaderTargetPod, "1.2.3.4:8000")
 }
 

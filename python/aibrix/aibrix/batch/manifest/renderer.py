@@ -55,7 +55,11 @@ from aibrix.batch.job_entity import (
     ModelTemplateRef,
 )
 from aibrix.batch.manifest.engine_adapter import build_engine_args, needs_shell_wrapper
-from aibrix.batch.manifest.storage_env import build_metastore_env, build_storage_env
+from aibrix.batch.manifest.storage_env import (
+    build_metastore_env,
+    build_storage_env,
+    build_worker_pod_identity,
+)
 from aibrix.batch.template import (
     BatchProfile,
     DeploymentMode,
@@ -551,6 +555,9 @@ class JobManifestRenderer(_RendererSupport):
         existing controllers and worker entrypoint observe identical
         behavior.
         """
+        extra_pod_labels, sa_override = build_worker_pod_identity()
+        pod_labels = {"app": _DEFAULT_LABEL_APP, **extra_pod_labels}
+        service_account = sa_override or _DEFAULT_SERVICE_ACCOUNT
         return {
             "apiVersion": "batch/v1",
             "kind": "Job",
@@ -566,10 +573,10 @@ class JobManifestRenderer(_RendererSupport):
                 "activeDeadlineSeconds": _DEFAULT_ACTIVE_DEADLINE,
                 "template": {
                     "metadata": {
-                        "labels": {"app": _DEFAULT_LABEL_APP},
+                        "labels": pod_labels,
                     },
                     "spec": {
-                        "serviceAccountName": _DEFAULT_SERVICE_ACCOUNT,
+                        "serviceAccountName": service_account,
                         "automountServiceAccountToken": True,
                         "shareProcessNamespace": True,
                         "restartPolicy": "Never",

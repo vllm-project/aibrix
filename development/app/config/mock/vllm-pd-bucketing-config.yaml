@@ -8,6 +8,11 @@
 #     63-character Kubernetes DNS label limit.
 #
 # Requires AIBRIX_PROMPT_LENGTH_BUCKETING=true on the gateway plugin (see config/test/gateway).
+#
+# Pods set terminationGracePeriodSeconds: 1. The mock server runs as PID 1 without a SIGTERM
+# handler, so a deleted pod would otherwise linger for the default 30s before SIGKILL. The
+# stateful roles keep their pod names, so the replacement cannot be created until the old pod
+# is gone, which makes the pod-deletion e2e tests wait that long for it to come back.
 # Apply alongside components.yaml (provides mocked-app-sa and RBAC).
 ---
 apiVersion: orchestration.aibrix.ai/v1alpha1
@@ -60,6 +65,7 @@ spec:
                   }
             spec:
               serviceAccountName: mocked-app-sa
+              terminationGracePeriodSeconds: 1
               containers:
                 - name: llm-engine
                   image: aibrix/vllm-mock:nightly
@@ -110,6 +116,7 @@ spec:
                   }
             spec:
               serviceAccountName: mocked-app-sa
+              terminationGracePeriodSeconds: 1
               containers:
                 - name: llm-engine
                   image: aibrix/vllm-mock:nightly
@@ -183,6 +190,7 @@ spec:
                   }
             spec:
               serviceAccountName: mocked-app-sa
+              terminationGracePeriodSeconds: 1
               containers:
                 - name: llm-engine
                   image: aibrix/vllm-mock:nightly
@@ -233,6 +241,7 @@ spec:
                   }
             spec:
               serviceAccountName: mocked-app-sa
+              terminationGracePeriodSeconds: 1
               containers:
                 - name: llm-engine
                   image: aibrix/vllm-mock:nightly
@@ -306,6 +315,7 @@ spec:
                   }
             spec:
               serviceAccountName: mocked-app-sa
+              terminationGracePeriodSeconds: 1
               containers:
                 - name: llm-engine
                   image: aibrix/vllm-mock:nightly

@@ -187,6 +187,7 @@ async def test_worker_main_returns_failure_and_kills_engine(monkeypatch):
 
     from aibrix.batch import worker as worker_module
 
+    monkeypatch.setattr(worker_module, "initialize_worker_storage", lambda: None)
     monkeypatch.setattr(worker_module, "BatchWorker", lambda: fake_worker)
     monkeypatch.setattr(worker_module, "kill_llm_engine", lambda: killed.append(True))
 
@@ -194,3 +195,40 @@ async def test_worker_main_returns_failure_and_kills_engine(monkeypatch):
 
     assert result == 1
     assert killed == [True]
+
+
+@pytest.mark.asyncio
+async def test_worker_main_initializes_storage_and_metastore(monkeypatch, tmp_path):
+    """The worker runs in its own pod, so nothing else initializes the batch
+    storage and metastore singletons there. worker_main must do it before the
+    worker reads input or writes output."""
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", lambda *args, **kwargs: None)
+
+    from aibrix.batch import worker as worker_module
+    from aibrix.batch.storage import batch_metastore, batch_storage
+    from aibrix.metadata.setting import settings
+    from aibrix.storage import StorageType
+
+    # Start from a fresh process state, as in a newly started worker pod.
+    monkeypatch.setattr(batch_storage, "p_storage", None)
+    monkeypatch.setattr(batch_metastore, "p_metastore", None)
+    monkeypatch.setattr(settings, "STORAGE_TYPE", StorageType.LOCAL)
+    monkeypatch.setattr(settings, "METASTORE_TYPE", StorageType.LOCAL)
+    monkeypatch.setenv("STORAGE_LOCAL_PATH", str(tmp_path))
+
+    seen: dict = {}
+
+    async def _run():
+        seen["storage"] = batch_storage.p_storage
+        seen["metastore"] = batch_metastore.p_metastore
+        return 0
+
+    monkeypatch.setattr(worker_module, "BatchWorker", lambda: SimpleNamespace(run=_run))
+    monkeypatch.setattr(worker_module, "kill_llm_engine", lambda: None)
+
+    result = await worker_main()
+
+    assert result == 0
+    assert seen["storage"] is not None
+    assert seen["metastore"] is not None

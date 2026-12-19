@@ -640,7 +640,11 @@ class HTTPArtifactDownloader(ArtifactDownloader):
                 except FileNotFoundError:
                     pass
 
-            async with httpx.AsyncClient(follow_redirects=True) as client:
+            # Allow brief stalls between chunks without delaying connection failures.
+            timeout = httpx.Timeout(5.0, read=15.0)
+            async with httpx.AsyncClient(
+                follow_redirects=True, timeout=timeout
+            ) as client:
                 async with client.stream(
                     "GET", source_url, headers=request_headers
                 ) as response:

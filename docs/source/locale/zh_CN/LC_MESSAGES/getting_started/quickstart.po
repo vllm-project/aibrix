@@ -104,10 +104,20 @@ msgstr "通过网关 API 调用模型端点"
 
 #: ../../source/getting_started/quickstart.rst:66
 msgid ""
-"Depending on where you deployed the AIBrix, you can use either of the "
-"following options to query the gateway."
+"Choose one of the following options to export the gateway address as "
+"``ENDPOINT`` (``host:port``). Run the curl, Python, and Go examples below"
+" from the same shell."
 msgstr ""
-"根据 AIBrix 的部署位置，可以使用以下任一方式查询网关。"
+"选择以下任一方式，将网关地址（``host:port``）导出为环境变量 ``ENDPOINT``。"
+"请在同一个 Shell 中运行下方的 curl、Python 和 Go 示例。"
+
+#: ../../source/getting_started/quickstart.rst:69
+msgid "**Use a LoadBalancer**"
+msgstr "**使用 LoadBalancer**"
+
+#: ../../source/getting_started/quickstart.rst:76
+msgid "**Use port forwarding (for clusters without LoadBalancer support)**"
+msgstr "**使用端口转发（适用于不支持 LoadBalancer 的集群）**"
 
 #: ../../source/getting_started/quickstart.rst:80
 msgid ""
