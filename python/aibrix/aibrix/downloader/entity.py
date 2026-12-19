@@ -31,6 +31,7 @@ class RemoteSource(Enum):
     S3 = "s3"
     TOS = "tos"
     GCS = "gcs"
+    AZURE = "azure"
     HUGGINGFACE = "huggingface"
     UNKNOWN = "unknown"
 
