@@ -100,6 +100,24 @@ def test_non_string_custom_id_keeps_validation_error():
     )
 
 
+@pytest.mark.parametrize(
+    "line, json_type",
+    [
+        ("123", "number"),
+        ("1.5", "number"),
+        ("null", "null"),
+        ('"hello"', "string"),
+        ("true", "boolean"),
+        ("[1, 2, 3]", "array"),
+    ],
+)
+def test_non_object_json_line_is_reported_as_such(line, json_type):
+    assert _validate([_request("id"), "", line]) == (
+        0,
+        f"Line 3: Each line must be a JSON object, not a JSON {json_type}",
+    )
+
+
 def test_invalid_json_keeps_line_number():
     count, error = _validate([_request("id"), "", "{"])
     assert count == 0
