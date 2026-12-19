@@ -12,6 +12,7 @@ metrics (typically via `kube-prometheus-stack` and the ServiceMonitors under
 | `AIBrix_Envoy_Gateway_Dashboard.json` | Envoy Gateway proxy traffic |
 | `AIBrix_vLLM_Engine_Dashboard.json` | vLLM engine latency and throughput |
 | `AIBrix_ModelClaim_Runtime_Dashboard.json` | ModelClaim lifecycle + warm-pool KV / HBM density |
+| `AIBrix_Phase0_Performance_Baseline_Dashboard.json` | Strategy-independent Phase 0 performance telemetry (traffic vs. capacity, daily/weekly peak patterns, gateway vs. engine queue wait, TTFT/TPOT by source, concurrency curves, token distributions, GPU/replica efficiency, P/D breakdown, cache efficiency, data quality) |
 
 Official import URLs are also listed in
 [Observability](../../docs/source/production/observability.rst).
@@ -299,3 +300,101 @@ warm-pool Deployments in the selected namespace(s).
 Operational labels use bounded values; detailed errors and identifiers remain
 in logs and Kubernetes Events. No-ready duration is zero while an engine is
 ready, and KV-limit gauges disappear when their model is removed.
+
+## Phase 0 Performance Baseline Dashboard
+
+`AIBrix_Phase0_Performance_Baseline_Dashboard.json` visualizes the opt-in,
+strategy-independent Phase 0 performance collector (RFC #3751) alongside
+scrape-time backend capacity (`aibrix_gateway_ready_replicas`).
+
+### Enablement
+
+1. Deploy a `gateway-plugins` image that includes the Phase 0 performance
+   collector (AIBrix `v0.8.0` predates the collector) and enable it via
+   `AIBRIX_PERF_COLLECTOR_ENABLED=true` (see
+   [`pkg/plugins/gateway/ENV_VARS.md`](../../pkg/plugins/gateway/ENV_VARS.md)
+   for `AIBRIX_PERF_COLLECTOR_SAMPLE_RATE`, `AIBRIX_PERF_COLLECTOR_PAIRED_VALIDATION`,
+   and `AIBRIX_PERF_COLLECTOR_SINK_PATH`).
+2. Scrape `gateway-plugins` `/metrics` with
+   [`service_monitor_gateway_plugin.yaml`](../monitor/service_monitor_gateway_plugin.yaml).
+3. Apply the multi-resolution `1m`/`5m`/`1h`/`1d` recording rules for fast
+   daily/weekly peak-vs-off-peak panels and long-horizon Thanos/Mimir retention:
+
+```bash
+kubectl apply -f observability/monitor/service_monitor_gateway_plugin.yaml
+kubectl apply -f observability/monitor/prometheus_rules_phase0.yaml
+```
+
+Core panels query raw `aibrix_perf_*` and `aibrix_gateway_ready_replicas`
+series directly via `$window` (`1m`–`1d`, default `5m`), and the daily/weekly
+peak-vs-off-peak panels prefer `aibrix:perf_*` recording rules with raw
+fallback, so the dashboard renders immediately after import even before
+`prometheus_rules_phase0.yaml` is applied.
+
+### Historical Retention and Downsampling
+
+For multi-week and seasonal workload characterization without blowing up local
+Prometheus TSDB disk usage, keep 15 days of raw scrapes locally and
+`remote_write` the low-cardinality `aibrix:perf_*` and `aibrix:gateway_*`
+recording rules to a long-term store (Thanos or Grafana Mimir) for 90–365 days.
+See
+[`observability/monitor/prometheus_remote_write_phase0.example.yaml`](../monitor/prometheus_remote_write_phase0.example.yaml)
+for a ready-to-merge `Prometheus` CR snippet along with recommended Thanos
+Compactor downsampling flags and Mimir compactor retention settings.
+Note: forwarding only `aibrix:perf_*` and `aibrix:gateway_*` covers long-term
+PromQL/recording-rule queries and the dashboard's daily/weekly panels; to query
+all raw-metric dashboard panels and dropdowns beyond the local 15-day window,
+also forward `aibrix_perf_*` and `aibrix_gateway_ready_replicas` (shown in the
+example comments).
+
+### Aggregation, Optional Scrapes, and Label Notes
+
+- **Replica capacity deduplication:** Every gateway replica exports the full
+  pool view on `aibrix_gateway_ready_replicas`. Always aggregate across
+  `M >= 1` gateways with `max by (model, serving_config, gpu_type, engine, deployment_mode)`
+  — never `sum`.
+- **Aggregated vs. disaggregated P/D joins:** Request metrics use
+  `deployment_mode ∈ {aggregated, disaggregated}`, whereas
+  `aibrix_gateway_ready_replicas` emits per-role
+  `deployment_mode ∈ {aggregated, prefill, decode, encode}`. Per-replica
+  efficiency panels (RPS/Replica and tok/s/Replica) aggregate `aggregated` and
+  `prefill|decode|encode` separately before relabeling P/D roles to
+  `disaggregated`, so aggregated and disaggregated pools never
+  cross-contaminate (note: on heterogeneous P/D pools where prefill and decode
+  pods have distinct `serving_config` or `gpu_type`, disaggregated completions
+  carry the decode pod's tuple and therefore divide by decode replicas). The P:D
+  ready replica ratio aggregates by `(model, engine)` so heterogeneous P/D
+  deployments match cleanly, alongside per-role replica counts and prefill
+  (`computed_input`) vs. decode (`output`) token throughput.
+- **Token length distributions (P50 / P95 / P99):** The gateway collector exports
+  mean input/output tokens via `aibrix_perf_tokens_total` without adding hot-path
+  histogram overhead; the **Input & Output Token Length Percentiles** panel reads
+  `vllm:request_prompt_tokens_bucket` and `vllm:request_generation_tokens_bucket`
+  when `service_monitor_vllm.yaml` is enabled. For engine-agnostic (including
+  SGLang) per-request token quantiles, export sampled ZDR-safe records with
+  `AIBRIX_PERF_COLLECTOR_SINK_PATH`.
+- **Model-scoped GPU efficiency and utilization (optional scrapes):** The
+  **Token Throughput per Ready GPU**, **Request Throughput per Ready GPU**, and
+  **Model-Scoped KV Cache Usage & GPU Utilization** panels join
+  `kube_pod_container_resource_requests{resource="nvidia_com_gpu"}` and
+  `DCGM_FI_DEV_GPU_UTIL` with
+  `kube_pod_labels{label_model_aibrix_ai_name!="", label_model_aibrix_ai_name=~"$model"}`.
+  Configure `kube-state-metrics` with
+  `--metric-labels-allowlist=pods=[model.aibrix.ai/name]` so the model label is
+  exported. Both numerator and denominator on the GPU efficiency panels are
+  model-wide across serving configs/roles and apply to NVIDIA GPU pods carrying
+  the `model.aibrix.ai/name` pod label (models named via pod annotations
+  containing `/` or ModelClaim bindings, or non-NVIDIA accelerators, should rely
+  on the always-available per-replica panels). Per-`(model, serving_config)`
+  efficiency is tracked via the per-replica panels; vLLM KV cache usage
+  automatically falls back between vLLM v1 (`vllm:kv_cache_usage_perc`) and
+  vLLM v0 (`vllm:gpu_cache_usage_perc`).
+- **Concurrency decode throughput and paired validation caveats:** The
+  concurrency decode throughput panel is labeled **Estimated** because
+  `aibrix_perf_concurrency_running_sum` sums gateway-tracked in-flight requests
+  (including engine-queued work). The **Paired Validation Ratio** panel compares
+  fleet-level means as a directional health check; use the JSONL sink for exact
+  per-request paired error calculation.
+- **Unbiased prefix cache hit ratio:** Computed as
+  `cached_input / input_with_cache_metrics` (with `> 0` denominator guard) so
+  requests without cache reporting never pull the ratio toward `0%`.

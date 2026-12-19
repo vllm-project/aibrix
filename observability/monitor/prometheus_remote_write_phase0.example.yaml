@@ -1,0 +1,42 @@
+# Example Prometheus retention and remote_write snippet for Phase 0 historical
+# workload characterization (RFC #3751).
+#
+# Recommended retention architecture:
+#   - Local Prometheus: keep 15d of raw scrapes (15s–30s) and evaluate
+#     observability/monitor/prometheus_rules_phase0.yaml on 30s/1m/5m cadences.
+#   - Long-term store (Thanos / Grafana Mimir / Cortex): remote_write the
+#     low-cardinality aibrix:perf_* and aibrix:gateway_* recording rules (plus
+#     optionally raw Phase 0 counters/histograms if needed) with 90d–365d
+#     retention for daily/weekly peak-vs-off-peak and capacity planning.
+#
+# Merge the spec fields below into your kube-prometheus-stack Prometheus CR
+# (apiVersion: monitoring.coreos.com/v1, kind: Prometheus) and replace the
+# remoteWrite URL and credentials with your cluster's long-term TSDB endpoint.
+#
+# For Grafana Mimir compactor retention, set:
+#   limits:
+#     compactor_blocks_retention_period: 365d
+# For Thanos Compactor downsampling and retention, set:
+#   --retention.resolution-raw=30d
+#   --retention.resolution-5m=180d
+#   --retention.resolution-1h=365d
+apiVersion: monitoring.coreos.com/v1
+kind: Prometheus
+metadata:
+  name: k8s
+  namespace: monitoring
+spec:
+  retention: 15d
+  retentionSize: 50GiB
+  evaluationInterval: 30s
+  remoteWrite:
+    - url: http://mimir-distributor.monitoring.svc:8080/api/v1/push
+      writeRelabelConfigs:
+        # Forward Phase 0 multi-resolution recording rules and deduplicated
+        # capacity series for 90d–365d historical trend analysis (used directly
+        # by long-horizon PromQL queries and the dashboard's daily/weekly panels).
+        # To browse all raw-metric dashboard panels beyond the local 15d window,
+        # expand regex to "(aibrix:perf_.*|aibrix:gateway_.*|aibrix_perf_.*|aibrix_gateway_ready_replicas)".
+        - sourceLabels: [__name__]
+          regex: "(aibrix:perf_.*|aibrix:gateway_.*)"
+          action: keep
