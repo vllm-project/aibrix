@@ -1,0 +1,25 @@
+suite: Test that a client-sent target-pod header is removed
+templates:
+  - gateway-instance/gateway.yaml
+  - gateway-instance/envoy_config.yaml
+tests:
+  - it: should remove the header at the Envoy Gateway listeners
+    template: gateway-instance/gateway.yaml
+    documentSelector:
+      path: kind
+      value: ClientTrafficPolicy
+    asserts:
+      - equal:
+          path: spec.headers.earlyRequestHeaders.remove
+          value:
+            - target-pod
+
+  - it: should remove the header in sidecar mode
+    template: gateway-instance/envoy_config.yaml
+    set:
+      gateway.enable: false
+      gateway.envoyAsSideCar: true
+    asserts:
+      - matchRegex:
+          path: data["envoy.yaml"]
+          pattern: 'early_header_mutation_extensions:[\s\S]+- remove: target-pod'
