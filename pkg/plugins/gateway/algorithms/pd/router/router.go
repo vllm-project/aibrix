@@ -123,7 +123,40 @@ var (
 	// decode pod scoring strategy: "load_balance", "least_request", "conductor", "token_load"
 	// or a scorer list (see pd.ResolveDecodePolicy)
 	aibrixDecodeScorePolicy string = utils.LoadEnv("AIBRIX_DECODE_SCORE_POLICY", pd.ScorePolicyLoadBalancing)
+	// credit the selected decode pod with the request's prefix hashes too, so a
+	// later decode pick can prefer the pod already holding a session's prefix
+	// (issue #3696); off by default, so routing is unchanged unless enabled
+	aibrixDecodePrefixAffinity = utils.LoadEnvBool("AIBRIX_DECODE_PREFIX_AFFINITY", false)
 )
+
+// decodePrefixCreditActive reports whether the decode pod is credited with the
+// request's prefix hashes alongside the prefill pod: when
+// AIBRIX_DECODE_PREFIX_AFFINITY is on, or when the cache_load decode policy is
+// selected, since that policy reads those credits. With both off no decode pod
+// key is written, so blocks carry no extra pod key and the sync delta does not
+// grow. The credits live in the shared prefix table: the ready-set filter
+// keeps decode keys out of prefill matches and vice versa.
+func decodePrefixCreditActive(policy pd.DecodeScorePolicy) bool {
+	if aibrixDecodePrefixAffinity {
+		return true
+	}
+	return pd.DecodePolicyIncludes(policy, pd.DecodePolicyCacheLoad)
+}
+
+// DecodePrefixAffinityEnabled reports whether decode prefix crediting is on
+// (AIBRIX_DECODE_PREFIX_AFFINITY).
+func DecodePrefixAffinityEnabled() bool { return aibrixDecodePrefixAffinity }
+
+// recordDecodePrefixMatch counts one decode pick made while cache_load prefix
+// affinity was active: hit when the chosen pod had a prefix match, else miss.
+func recordDecodePrefixMatch(routingCtx *types.RoutingContext, pod *v1.Pod, hit bool) {
+	result := "miss"
+	if hit {
+		result = "hit"
+	}
+	metrics.EmitMetricToPrometheus(routingCtx, pod, metrics.PDDecodePrefixMatchTotal,
+		&metrics.SimpleMetricValue{Value: 1.0}, map[string]string{"result": result})
+}
 
 // loadBalancingDecodePolicy is shared for nil-policy fallback and invalid-score fallback (stateless type).
 var loadBalancingDecodePolicy = pd.LoadBalancingDecodePolicy{}
@@ -664,13 +697,22 @@ func (r *pdRouter) Route(ctx *types.RoutingContext, readyPodList types.PodList) 
 	if err := ctx.AdmitTarget(decodePod); err != nil {
 		r.prefillRequestTracker.RemovePrefillRequest(ctx.TrackerKey())
 		r.releaseTokenLoad(ctx.TrackerKey())
+		if hasCredit && klog.V(4).Enabled() {
+			job := credit.(prefixUpdateJob)
+			klog.V(4).InfoS("pd_prefix_credit_skipped", "request_id", ctx.RequestID, "reason", "decode_rejected",
+				"prefill_pod", job.pod, "decode_pod", job.decodePod, "hashes", len(job.prefixHashes))
+		}
 		return "", fmt.Errorf("decode pod %s rejected request %s: %w", decodePod.Name, ctx.RequestID, err)
 	}
 	// Credit the prefill pod only now that the request was admitted, but still before its
 	// prefill is sent, so requests with the same prefix that arrive during it follow it.
 	if hasCredit {
 		job := credit.(prefixUpdateJob)
-		r.enqueuePrefixUpdate(job.prefixHashes, job.model, job.pod)
+		// decode_pod is empty unless decode prefix crediting is active: only the
+		// prefill pod is credited then.
+		klog.V(4).InfoS("pd_prefix_credit", "request_id", ctx.RequestID, "prefill_pod", job.pod,
+			"decode_pod", job.decodePod, "decode_credit", job.decodePod != "", "hashes", len(job.prefixHashes))
+		r.enqueuePrefixUpdate(job)
 	}
 
 	if prefillPod != nil {
@@ -955,7 +997,7 @@ func (r *pdRouter) filterPrefillDecodePods(routingCtx *types.RoutingContext, rea
 	// Post-selection bookkeeping (prefix credit map, selection counters, Prometheus)
 	// does not depend on selectStripe.Lock(); running it after Unlock keeps the
 	// per-model critical section minimal.
-	r.recordPDSelection(routingCtx, prefixHashes, selectedPrefill, selectedPrefillKey, selectedDecode, selectedDecodeKey)
+	r.recordPDSelection(routingCtx, prefixHashes, selectedPrefill, selectedPrefillKey, selectedDecode, selectedDecodeKey, decodePol)
 	return selectedPrefill, selectedDecode, nil
 }
 
@@ -1048,7 +1090,12 @@ func (r *pdRouter) selectAndRegisterPDPairUnderLock(
 	}
 
 	prefillScores, maxPrefillScore, prefixHashes := r.scorePreparedPrefillPodsWithKeys(routingCtx, prefillPods, prefillPodKeys, prefillCounts, prefillScorer)
-	decodeRun := r.scoreDecodePodsFromSnapshots(routingCtx, decodePods, decodeSnapshots, maxRequestCount, maxThroughput, maxFreeGPUUsage, podRequestCounts, podThroughputs, podFreeGpuUsage, decodePol, remoteDecodeLedger)
+	kvKnown := make(map[string]bool, len(decodeSnapshots))
+	for _, snap := range decodeSnapshots {
+		kvKnown[snap.podKey] = snap.hasKVUsage
+	}
+	decodeMatch := r.decodePrefixMatches(routingCtx, decodePods, decodePol, prefixHashes, podRequestCounts, podFreeGpuUsage, kvKnown)
+	decodeRun := r.scoreDecodePodsFromSnapshots(routingCtx, decodePods, decodeSnapshots, maxRequestCount, maxThroughput, maxFreeGPUUsage, podRequestCounts, podThroughputs, podFreeGpuUsage, decodePol, remoteDecodeLedger, decodeMatch)
 	selectedPrefill, selectedDecode, err := r.selectFinalPDPair(routingCtx, prefillScores, maxPrefillScore, decodeRun)
 	if err != nil {
 		return nil, nil, nil, "", "", bandApplied, err
@@ -1063,6 +1110,10 @@ func (r *pdRouter) selectAndRegisterPDPairUnderLock(
 	if selectedDecodeKey == "" {
 		selectedDecodeKey = utils.GeneratePodKey(selectedDecode.Namespace, selectedDecode.Name)
 	}
+	if decodeMatch != nil {
+		recordDecodePrefixMatch(routingCtx, selectedDecode,
+			float64(decodeMatch[selectedDecodeKey]) >= pd.EffectiveDecodeMinMatchPct(routingCtx) && decodeMatch[selectedDecodeKey] > 0)
+	}
 	r.pendingDecodeTracker.AddPendingDecode(routingCtx.TrackerKey(), selectedDecodeKey)
 	r.prefillRequestTracker.AddPrefillRequest(routingCtx.TrackerKey(), selectedPrefillKey)
 	r.chargeTokenLoadWithKeyAndTokens(routingCtx, selectedPrefill, selectedPrefillKey, prefillPol, prefillScorer, promptTokens)
@@ -1070,18 +1121,85 @@ func (r *pdRouter) selectAndRegisterPDPairUnderLock(
 	return selectedPrefill, selectedDecode, prefixHashes, selectedPrefillKey, selectedDecodeKey, bandApplied, nil
 }
 
+// decodePrefixMatches returns per-decode-pod prefix match percentages for the
+// request when the cache_load decode policy is active, reusing the hashes the
+// prefill scorer already computed against the shared prefix table. Decode pod
+// keys and prefill pod keys live in the same table; the ready-set filter here
+// (decode pods only) is what keeps decode matches out of prefill scoring and
+// vice versa. It returns nil in every other case, which leaves PrefixMatchPct
+// zero and cache_load scoring purely on load.
+func (r *pdRouter) decodePrefixMatches(routingCtx *types.RoutingContext, decodePods []*v1.Pod, policy pd.DecodeScorePolicy, prefixHashes []uint64,
+	podRequestCounts, podFreeGpuUsage map[string]float64, kvKnown map[string]bool) map[string]int {
+	if policy == nil {
+		policy = r.decodePolicy
+	}
+	if !pd.DecodePolicyIncludes(policy, pd.DecodePolicyCacheLoad) || len(prefixHashes) == 0 {
+		return nil
+	}
+	// Load guard: a pod that is overloaded (request count above the load cap)
+	// or nearly KV-full never gets affinity, so a prefix match alone cannot
+	// choose it.
+	var sum float64
+	keys := make([]string, 0, len(decodePods))
+	for _, pod := range decodePods {
+		if pod == nil {
+			continue
+		}
+		key := utils.GeneratePodKey(pod.Namespace, pod.Name)
+		keys = append(keys, key)
+		sum += podRequestCounts[key]
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	loadCap := routeutil.LoadCap(sum/float64(len(keys)), aibrixPrefillLoadCapFactor)
+	ready := make(map[string]struct{}, len(keys))
+	for _, key := range keys {
+		if podRequestCounts[key] > loadCap {
+			continue
+		}
+		// A pod whose KV usage was not scraped looks fully free (the snapshot
+		// defaults it to 100%), so a scrape gap would let a KV-full pod keep its
+		// match. Unknown headroom gets no affinity, like known low headroom.
+		if !kvKnown[key] {
+			continue
+		}
+		if free, ok := podFreeGpuUsage[key]; ok && free < decodeAffinityMinFreeGPUPercent {
+			continue
+		}
+		ready[key] = struct{}{}
+	}
+	if len(ready) == 0 {
+		// Affinity was active but every pod was withheld: an empty, non-nil
+		// result so the pick still counts as a decode prefix miss.
+		return map[string]int{}
+	}
+	return r.prefixCacheIndexer.MatchPrefixHashes(prefixHashes, routingCtx.Model, ready)
+}
+
+// decodeAffinityMinFreeGPUPercent is the free KV headroom below which a decode
+// pod is treated as full and gets no prefix affinity.
+const decodeAffinityMinFreeGPUPercent = 10.0
+
 // decodeFastPathPick returns the decode load-imbalance fast path's pick, or nil
 // when the decode policy must score the whole set instead. The fast path picks
 // by request count, throughput or drain rate. Those are the signals token_load
 // replaces: a pod holding one long prompt has the fewest requests and the most
-// KV. The fast path still runs under token_load, to fill the metric maps.
+// KV. cache_load also needs the whole set: the fast path narrows to one pod
+// before prefix matches are computed, so a pod holding the session's prefix at
+// mid load could never win. The fast path still runs under both, to fill the
+// metric maps.
 func decodeFastPathPick(routingCtx *types.RoutingContext, targetPod *v1.Pod, decodePol pd.DecodeScorePolicy) *v1.Pod {
-	if targetPod == nil || !pd.UsesDecodeTokenLoad(decodePol) {
+	if targetPod == nil {
+		return targetPod
+	}
+	usesCacheLoad := pd.DecodePolicyIncludes(decodePol, pd.DecodePolicyCacheLoad)
+	if !pd.UsesDecodeTokenLoad(decodePol) && !usesCacheLoad {
 		return targetPod
 	}
 	if klog.V(4).Enabled() {
-		klog.V(4).InfoS("decode load imbalance fast path skipped under token_load",
-			"request_id", routingCtx.RequestID, "fast_path_decode_pod", targetPod.Name)
+		klog.V(4).InfoS("decode load imbalance fast path skipped, scoring all decode pods",
+			"request_id", routingCtx.RequestID, "fast_path_decode_pod", targetPod.Name, "policy", decodePol.Name())
 	}
 	return nil
 }
@@ -1202,6 +1320,7 @@ type decodePodSnapshot struct {
 	throughput    float64
 	hasThroughput bool
 	freeGPU       float64
+	hasKVUsage    bool
 	drainRate     float64
 	hasDrainRate  bool
 	metricsReady  bool
@@ -1236,6 +1355,7 @@ func (r *pdRouter) prefetchDecodeMetrics(ctx *types.RoutingContext, decodePods [
 			kvUsageVal := float64(0)
 			if kvUsage, err := r.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, ctx.Model, metrics.KVCacheUsagePerc); err == nil && kvUsage != nil {
 				kvUsageVal = kvUsage.GetSimpleValue()
+				snap.hasKVUsage = true
 			}
 			freeGPU := math.Round(100 - kvUsageVal*100)
 			if freeGPU <= 0 {
@@ -1603,14 +1723,14 @@ func (r *pdRouter) scoreDecodePodsWithLedger(routingCtx *types.RoutingContext, f
 	policy pd.DecodeScorePolicy, remoteLedger map[string]cache.RemoteDecodeLoad) pd.DecodeScoreRun {
 	return r.scoreDecodePodsFromSnapshots(routingCtx, filteredDecodePods, nil,
 		maxRequestCount, maxThroughput, maxFreeGPUUsage,
-		podRequestCounts, podThroughputs, podFreeGpuUsage, policy, remoteLedger)
+		podRequestCounts, podThroughputs, podFreeGpuUsage, policy, remoteLedger, nil)
 }
 
 func (r *pdRouter) scoreDecodePodsFromSnapshots(routingCtx *types.RoutingContext, filteredDecodePods []*v1.Pod,
 	snaps map[*v1.Pod]decodePodSnapshot,
 	maxRequestCount float64, maxThroughput float64, maxFreeGPUUsage float64,
 	podRequestCounts map[string]float64, podThroughputs map[string]float64, podFreeGpuUsage map[string]float64,
-	policy pd.DecodeScorePolicy, remoteLedger map[string]cache.RemoteDecodeLoad) pd.DecodeScoreRun {
+	policy pd.DecodeScorePolicy, remoteLedger map[string]cache.RemoteDecodeLoad, decodeMatch map[string]int) pd.DecodeScoreRun {
 	if policy == nil {
 		policy = r.decodePolicy
 	}
@@ -1741,7 +1861,7 @@ func (r *pdRouter) scoreDecodePodsFromSnapshots(routingCtx *types.RoutingContext
 			routingCtx, pod, podKey, policy, policyName, conductorMedianTP,
 			usesDecodeTokenLoad, decodeRates[podKey], decodeCapacities, remoteLedger,
 			podRequestCounts[podKey], podThroughputs[podKey], podFreeGpuUsage[podKey],
-			maxRequestCount, maxThroughput, maxFreeGPUUsage, &out.FallbackUsed, verbose,
+			maxRequestCount, maxThroughput, maxFreeGPUUsage, decodeMatch[podKey], &out.FallbackUsed, verbose,
 		)
 		if !ok {
 			if verbose {
@@ -1837,6 +1957,7 @@ func (r *pdRouter) scoreWarmDecodePod(
 	maxRequestCount float64,
 	maxThroughput float64,
 	maxFreeGPUUsage float64,
+	prefixMatchPct int,
 	fallbackUsed *bool,
 	verbose bool,
 ) (float64, bool) {
@@ -1847,6 +1968,7 @@ func (r *pdRouter) scoreWarmDecodePod(
 		MaxRequestCount: maxRequestCount,
 		MaxThroughput:   maxThroughput,
 		MaxFreeGPUUsage: maxFreeGPUUsage,
+		PrefixMatchPct:  float64(prefixMatchPct),
 	}
 	if policyName == pd.DecodePolicyConductor && in.Throughput <= 0 && conductorMedianTP > 0 {
 		in.Throughput = conductorMedianTP
@@ -2073,13 +2195,18 @@ func (r *pdRouter) selectFinalPDPair(routingCtx *types.RoutingContext,
 func (r *pdRouter) recordPDSelection(routingCtx *types.RoutingContext, prefixHashes []uint64,
 	targetPrefillPod *v1.Pod, targetPrefillKey string,
 	targetDecodePod *v1.Pod, targetDecodeKey string,
+	decodePol pd.DecodeScorePolicy,
 ) {
 	if len(prefixHashes) > 0 {
-		r.pendingPrefixCredits.Store(routingCtx.TrackerKey(), prefixUpdateJob{
+		job := prefixUpdateJob{
 			prefixHashes: append([]uint64(nil), prefixHashes...),
 			model:        routingCtx.Model,
 			pod:          targetPrefillKey,
-		})
+		}
+		if decodePrefixCreditActive(decodePol) {
+			job.decodePod = targetDecodeKey
+		}
+		r.pendingPrefixCredits.Store(routingCtx.TrackerKey(), job)
 	}
 
 	r.countersMu.Lock()
@@ -2099,30 +2226,41 @@ type prefixUpdateJob struct {
 	prefixHashes []uint64
 	model        string
 	pod          string
+	// decodePod, set only when decode prefix crediting is active
+	// (decodePrefixCreditActive), is the decode pod the same prefix should be
+	// credited to in the shared table (issue #3696). It travels with the
+	// pending prefill credit so a rejected request credits neither pod.
+	decodePod string
 }
 
 func (r *pdRouter) startPrefixUpdater() {
 	// single worker to serialize updates, minimizing lock contention in the indexer
 	go func() {
 		for job := range r.prefixUpdateCh {
-			r.prefixCacheIndexer.AddPrefix(job.prefixHashes, job.model, job.pod)
+			// Both credits are applied from the same job in one AddPrefixPods
+			// pass, so a full channel drops them together and one lock marks the
+			// block dirty once.
+			if job.decodePod != "" {
+				r.prefixCacheIndexer.AddPrefixPods(job.prefixHashes, job.model, job.pod, job.decodePod)
+			} else {
+				r.prefixCacheIndexer.AddPrefix(job.prefixHashes, job.model, job.pod)
+			}
 		}
 	}()
 }
 
-func (r *pdRouter) enqueuePrefixUpdate(prefixHashes []uint64, model, pod string) {
+// enqueuePrefixUpdate queues one credit job. The prefill and decode credits
+// travel together on the job, so they are applied or dropped as a unit.
+func (r *pdRouter) enqueuePrefixUpdate(job prefixUpdateJob) {
 	// copy slice to avoid data races if caller reuses the backing array
-	copyHashes := append([]uint64(nil), prefixHashes...)
+	job.prefixHashes = append([]uint64(nil), job.prefixHashes...)
 	select {
-	case r.prefixUpdateCh <- prefixUpdateJob{
-		prefixHashes: copyHashes,
-		model:        model,
-		pod:          pod,
-	}:
+	case r.prefixUpdateCh <- job:
 		// enqueued
 	default:
 		// channel full; drop to keep routing path non-blocking
-		klog.Warningf("Prefix update channel full, dropping update for model %s on pod %s", model, pod)
+		klog.Warningf("Prefix update channel full, dropping update for model %s on pod %s", job.model, job.pod)
+		metrics.EmitMetricToPrometheus(nil, nil, metrics.PDPrefixUpdateDroppedTotal, &metrics.SimpleMetricValue{Value: 1.0}, nil)
 	}
 }
 
