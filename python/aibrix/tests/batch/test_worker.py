@@ -232,3 +232,120 @@ async def test_worker_main_initializes_storage_and_metastore(monkeypatch, tmp_pa
     assert result == 0
     assert seen["storage"] is not None
     assert seen["metastore"] is not None
+
+
+_FILE_ID_ENVS = {
+    "BATCH_OUTPUT_FILE_ID": "out",
+    "BATCH_TEMP_OUTPUT_FILE_ID": "tmp-out",
+    "BATCH_ERROR_FILE_ID": "err",
+    "BATCH_TEMP_ERROR_FILE_ID": "tmp-err",
+}
+
+
+def _set_base_job_env(monkeypatch):
+    monkeypatch.setenv("JOB_NAME", "batch-job")
+    monkeypatch.setenv("JOB_NAMESPACE", "default")
+    monkeypatch.setenv("JOB_UID", "job-1")
+    monkeypatch.setenv("BATCH_INPUT_FILE_ID", "file-1")
+    monkeypatch.setenv("BATCH_ENDPOINT", "/v1/chat/completions")
+
+
+def test_load_job_from_env_treats_empty_file_ids_as_missing(monkeypatch):
+    """The downward API renders a missing pod annotation as an empty string.
+    Empty file IDs must not make the job look prepared."""
+    _set_base_job_env(monkeypatch)
+    for name in _FILE_ID_ENVS:
+        monkeypatch.setenv(name, "")
+
+    job = BatchWorker().load_job_from_env()
+
+    assert job.status.state == BatchJobState.CREATED
+    assert job.status.output_file_id is None
+    assert job.status.temp_output_file_id is None
+    assert job.status.error_file_id is None
+    assert job.status.temp_error_file_id is None
+
+
+@pytest.fixture
+def local_metastore(monkeypatch, tmp_path):
+    from aibrix.batch.storage import batch_metastore
+    from aibrix.storage import StorageType
+
+    monkeypatch.setattr(batch_metastore, "p_metastore", None)
+    monkeypatch.setenv("STORAGE_LOCAL_PATH", str(tmp_path))
+    batch_metastore.initialize_batch_metastore(StorageType.LOCAL)
+    return batch_metastore
+
+
+def _prepared_job() -> BatchJob:
+    job = _make_job(BatchJobState.IN_PROGRESS)
+    job.status.output_file_id = "out"
+    job.status.temp_output_file_id = "tmp-out"
+    job.status.error_file_id = "err"
+    job.status.temp_error_file_id = "tmp-err"
+    return job
+
+
+def _fast_worker() -> BatchWorker:
+    worker = BatchWorker()
+    worker.metastore_poll_interval = 0.01
+    return worker
+
+
+@pytest.mark.asyncio
+async def test_wait_for_in_progress_reads_file_ids_from_metastore(local_metastore):
+    await local_metastore.put_batch_job("job-1", _prepared_job())
+
+    job = await _fast_worker().wait_for_in_progress(
+        _make_job(BatchJobState.CREATED), max_wait=5
+    )
+
+    assert job.status.state == BatchJobState.IN_PROGRESS
+    assert job.status.output_file_id == "out"
+    assert job.status.temp_output_file_id == "tmp-out"
+    assert job.status.error_file_id == "err"
+    assert job.status.temp_error_file_id == "tmp-err"
+
+
+@pytest.mark.asyncio
+async def test_wait_for_in_progress_polls_until_files_are_prepared(local_metastore):
+    # The stored job exists before its output files are prepared.
+    await local_metastore.put_batch_job("job-1", _make_job(BatchJobState.IN_PROGRESS))
+
+    async def _prepare_later():
+        await asyncio.sleep(0.1)
+        await local_metastore.put_batch_job("job-1", _prepared_job())
+
+    preparer = asyncio.create_task(_prepare_later())
+    job = await _fast_worker().wait_for_in_progress(
+        _make_job(BatchJobState.CREATED), max_wait=5
+    )
+    await preparer
+
+    assert job.status.state == BatchJobState.IN_PROGRESS
+    assert job.status.output_file_id == "out"
+    assert job.status.temp_error_file_id == "tmp-err"
+
+
+@pytest.mark.asyncio
+async def test_wait_for_in_progress_times_out_without_prepared_files(local_metastore):
+    job = await _fast_worker().wait_for_in_progress(
+        _make_job(BatchJobState.CREATED), max_wait=0
+    )
+
+    assert job.status.state == BatchJobState.CREATED
+    assert job.status.output_file_id is None
+
+
+@pytest.mark.asyncio
+async def test_wait_for_in_progress_stops_when_job_already_finished(local_metastore):
+    await local_metastore.put_batch_job("job-1", _make_job(BatchJobState.FINALIZED))
+
+    job = await asyncio.wait_for(
+        _fast_worker().wait_for_in_progress(
+            _make_job(BatchJobState.CREATED), max_wait=60
+        ),
+        timeout=5,
+    )
+
+    assert job.status.state == BatchJobState.CREATED
