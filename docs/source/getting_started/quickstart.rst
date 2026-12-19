@@ -66,13 +66,17 @@ Invoke the model endpoint using gateway API
 Choose one of the following options to export the gateway address as ``ENDPOINT`` (``host:port``).
 Run the curl, Python, and Go examples below from the same shell.
 
+**Use a LoadBalancer**
+
 .. code-block:: bash
 
-    # Option 1: Kubernetes cluster with LoadBalancer support
     LB_IP=$(kubectl get svc/envoy-aibrix-system-aibrix-eg-903790dc -n envoy-gateway-system -o=jsonpath='{.status.loadBalancer.ingress[0].ip}')
     export ENDPOINT="${LB_IP}:80"
 
-    # Option 2: Dev environment without LoadBalancer support. Use port forwarding way instead
+**Use port forwarding (for clusters without LoadBalancer support)**
+
+.. code-block:: bash
+
     kubectl -n envoy-gateway-system port-forward service/envoy-aibrix-system-aibrix-eg-903790dc 8888:80 &
     export ENDPOINT="localhost:8888"
 
@@ -153,6 +157,7 @@ Run the curl, Python, and Go examples below from the same shell.
 
     import (
         "context"
+        "log"
         "os"
 
         "github.com/openai/openai-go"
@@ -160,8 +165,13 @@ Run the curl, Python, and Go examples below from the same shell.
     )
 
     func main() {
+        endpoint := os.Getenv("ENDPOINT")
+        if endpoint == "" {
+            log.Fatal("Set ENDPOINT to host:port in this shell before running the example")
+        }
+
         client := openai.NewClient(
-            option.WithBaseURL("http://" + os.Getenv("ENDPOINT") + "/v1"),
+            option.WithBaseURL("http://" + endpoint + "/v1"),
             option.WithAPIKey("OPENAI_API_KEY"),
             option.WithHeader("routing-strategy", "prefix-cache"),
         )

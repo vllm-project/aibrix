@@ -111,6 +111,14 @@ msgstr ""
 "选择以下任一方式，将网关地址（``host:port``）导出为环境变量 ``ENDPOINT``。"
 "请在同一个 Shell 中运行下方的 curl、Python 和 Go 示例。"
 
+#: ../../source/getting_started/quickstart.rst:69
+msgid "**Use a LoadBalancer**"
+msgstr "**使用 LoadBalancer**"
+
+#: ../../source/getting_started/quickstart.rst:76
+msgid "**Use port forwarding (for clusters without LoadBalancer support)**"
+msgstr "**使用端口转发（适用于不支持 LoadBalancer 的集群）**"
+
 #: ../../source/getting_started/quickstart.rst:80
 msgid ""
 "Some cloud provider like AWS EKS expose the endpoint at hostname field, "
