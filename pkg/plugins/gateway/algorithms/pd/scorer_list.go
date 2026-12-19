@@ -299,6 +299,27 @@ func resolveDecodeScorerList(raw string) (DecodeScorePolicy, error) {
 	return list, nil
 }
 
+// DecodePolicyIncludes reports whether the resolved decode policy is name or a
+// scorer list containing name. Routing behaviour that extends beyond scoring,
+// such as cache_load's prefix matching and crediting, keys on this so a list
+// like "cache_load:2,least_request:1" behaves like cache_load for those steps.
+func DecodePolicyIncludes(policy DecodeScorePolicy, name DecodePolicyName) bool {
+	if policy == nil {
+		return false
+	}
+	if policy.Name() == name {
+		return true
+	}
+	if list, ok := policy.(*scorerListDecodePolicy); ok {
+		for _, p := range list.policies {
+			if p.Name() == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 type scorerListDecodePolicy struct {
 	name     DecodePolicyName
 	policies []DecodeScorePolicy

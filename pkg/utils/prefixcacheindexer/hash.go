@@ -178,8 +178,25 @@ func (c *PrefixHashTable) seqSearchPrefix(prefixHashes []uint64, model string, r
 	return prefixMatchPods, prefixHashes
 }
 
+// MatchPrefixHashes matches precomputed prefix block hashes against this table
+// and returns per-pod match percentages. Compute the hashes with this table's
+// GetPrefixHashes, or reuse the hashes MatchPrefix returned, so they use the
+// table's seed.
+func (c *PrefixHashTable) MatchPrefixHashes(prefixHashes []uint64, model string, readyPods map[string]struct{}) map[string]int {
+	matched, _ := c.seqSearchPrefix(prefixHashes, model, readyPods)
+	return matched
+}
+
 // AddPrefix add prefix hashes for input tokens. pod is the pod key, namespace/name.
 func (c *PrefixHashTable) AddPrefix(prefixHashes []uint64, model, pod string) {
+	c.AddPrefixPods(prefixHashes, model, pod)
+}
+
+// AddPrefixPods credits several pods with the same prefix in one pass: one lock
+// and one dirty mark per block, so a request credited to its prefill and decode
+// pods together (issue #3696) does not take the lock twice or double the sync
+// delta. pods are pod keys, namespace/name.
+func (c *PrefixHashTable) AddPrefixPods(prefixHashes []uint64, model string, pods ...string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -190,9 +207,13 @@ func (c *PrefixHashTable) AddPrefix(prefixHashes []uint64, model, pod string) {
 
 		block, ok := c.store.Get(prefixHash)
 		if !ok {
+			blockPods := make(map[string]time.Time, len(pods))
+			for _, pod := range pods {
+				blockPods[pod] = now
+			}
 			block = Block{
 				modelToPods: map[string]map[string]time.Time{
-					model: {pod: now},
+					model: blockPods,
 				},
 			}
 		} else {
@@ -207,7 +228,9 @@ func (c *PrefixHashTable) AddPrefix(prefixHashes []uint64, model, pod string) {
 					delete(blockPods, p)
 				}
 			}
-			blockPods[pod] = now
+			for _, pod := range pods {
+				blockPods[pod] = now
+			}
 			block.modelToPods[model] = blockPods
 		}
 
