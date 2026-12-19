@@ -23,6 +23,7 @@ import (
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2202,4 +2203,38 @@ func TestUpdateRealtimeRunningRequestsDrainRate1m_ZeroRateReportsZeroOnSameSerie
 	value, ok = gaugeValueForLabels(family, wantLabels)
 	require.True(t, ok, "the series must stay exported when the rate reaches zero")
 	require.Equal(t, 0.0, value)
+}
+
+func TestWorkerEmitsCounterSnapshotsAndHandlesReset(t *testing.T) {
+	var count atomic.Int64
+	port := modelClaimMetricsTestPort(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintf(w, "# TYPE vllm:prompt_tokens_total counter\nvllm:prompt_tokens_total{model_name=\"snapshot-model\"} %d\n", count.Load())
+	})
+	store := NewForTest()
+	pod := &Pod{Pod: newReadyMetricsPod("counter-snapshot-pod", "uid-counter-snapshot-pod").Pod}
+	pod.Labels = map[string]string{
+		constants.ModelLabelEngine: "vllm",
+		constants.ModelLabelName:   "snapshot-model",
+		MetricPortLabel:            strconv.Itoa(port),
+	}
+	pod.Status.PodIP = "127.0.0.1"
+	store.metaPods.Store(podMetricsBackoffKey(pod), pod)
+	t.Cleanup(func() {
+		metrics.DeleteEngineMetricFromPrometheus(&types.RoutingContext{Model: "snapshot-model"}, pod.Pod, metrics.PromptTokenTotal, map[string]string{"model_name": "snapshot-model"})
+	})
+
+	for _, sample := range []int64{1000, 1000, 1250, 200} {
+		count.Store(sample)
+		jobs := make(chan podMetricsJob, 1)
+		jobs <- podMetricsJob{Pod: pod}
+		close(jobs)
+		store.worker(jobs)
+
+		exported := findMetricsTestSample(t, pod.Pod, "snapshot-model", metrics.PromptTokenTotal)
+		require.NotNil(t, exported)
+		require.EqualValues(t, sample, exported.GetCounter().GetValue())
+	}
+
+	store.deletePodGaugeMetrics(pod)
+	require.Nil(t, findMetricsTestSample(t, pod.Pod, "snapshot-model", metrics.PromptTokenTotal))
 }

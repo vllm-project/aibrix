@@ -17,6 +17,7 @@ limitations under the License.
 package metrics
 
 import (
+	"math"
 	"sync"
 	"testing"
 
@@ -408,4 +409,66 @@ func TestEmitMetricToPrometheus_DroppedEmitCounted(t *testing.T) {
 	assert.Equal(t, []string{"metric"}, counterCalls[0].labelNames)
 	assert.Equal(t, []string{droppedName}, counterCalls[0].labelValues)
 	assert.Len(t, gaugeCalls, 1, "the dropped emit must not reach any metric path")
+}
+
+func TestEngineCounterSnapshots_AtomicUpdateAndConcurrentGather(t *testing.T) {
+	registry, restore := SwapDefaultRegistryForTest()
+	t.Cleanup(restore)
+
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "counter-pod", Namespace: "test"}}
+	ctx := &types.RoutingContext{Model: "snapshot-model"}
+	extra := map[string]string{"model_name": "snapshot-model"}
+
+	emit := func(value float64) {
+		EmitEngineMetricToPrometheus(ctx, pod, PromptTokenTotal, &SimpleMetricValue{Value: value}, extra)
+	}
+	emit(1000)
+	emit(-1)
+	emit(math.NaN())
+	emit(math.Inf(1))
+
+	readCounter := func() (float64, bool) {
+		families, err := registry.Gather()
+		assert.NoError(t, err)
+		for _, family := range families {
+			if family.GetName() != PromptTokenTotal {
+				continue
+			}
+			assert.Equal(t, dto.MetricType_COUNTER, family.GetType())
+			if len(family.Metric) == 1 {
+				return family.Metric[0].GetCounter().GetValue(), true
+			}
+		}
+		return 0, false
+	}
+
+	val, ok := readCounter()
+	assert.True(t, ok)
+	assert.Equal(t, 1000.0, val)
+
+	// A scrape should see either the old value or the new one.
+	done := make(chan struct{})
+	for i := 0; i < 400; i++ {
+		go func() {
+			for j := 0; j < 10; j++ {
+				emit(1250)
+				emit(1000)
+			}
+			done <- struct{}{}
+		}()
+
+		got, found := readCounter()
+		<-done
+		assert.True(t, found, "counter series disappeared during concurrent update")
+		assert.Contains(t, []float64{1000, 1250}, got)
+	}
+
+	emit(200)
+	val, ok = readCounter()
+	assert.True(t, ok)
+	assert.Equal(t, 200.0, val)
+
+	DeleteEngineMetricFromPrometheus(ctx, pod, PromptTokenTotal, extra)
+	_, ok = readCounter()
+	assert.False(t, ok)
 }
