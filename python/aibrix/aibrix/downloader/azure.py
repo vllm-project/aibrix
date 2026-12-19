@@ -50,10 +50,14 @@ def _create_blob_service_client(
     """Build a BlobServiceClient matching runai-model-streamer-azure env conventions.
 
     Priority:
-    1. ``AZURE_STORAGE_CONNECTION_STRING``
-    2. ``AZURE_STORAGE_ACCOUNT_NAME`` (or ``endpoint``) with
-       ``AZURE_STORAGE_SAS_TOKEN``, ``AZURE_STORAGE_ACCOUNT_KEY`` (or ``sk``),
-       or ``DefaultAzureCredential`` (AKS Workload Identity / Managed Identity).
+    1. Explicit ``download_extra_config`` settings (``endpoint`` and/or ``sk``;
+       when explicit settings are supplied, ambient environment connection
+       strings, SAS tokens, and account keys are not mixed in, falling back to
+       ``DefaultAzureCredential`` if ``sk`` is omitted).
+    2. ``AZURE_STORAGE_CONNECTION_STRING``
+    3. ``AZURE_STORAGE_ACCOUNT_NAME`` with ``AZURE_STORAGE_SAS_TOKEN``,
+       ``AZURE_STORAGE_ACCOUNT_KEY``, or ``DefaultAzureCredential`` (AKS
+       Workload Identity / Managed Identity).
     """
     try:
         from azure.core.pipeline.transport import RequestsTransport
@@ -66,19 +70,25 @@ def _create_blob_service_client(
         ) from exc
 
     transport = RequestsTransport(connection_pool_maxsize=max(pool_maxsize, 10))
-    conn_str = (
-        os.getenv("AZURE_STORAGE_CONNECTION_STRING")
-        or envs.DOWNLOADER_AZURE_STORAGE_CONNECTION_STRING
-    )
-    if conn_str:
-        return BlobServiceClient.from_connection_string(conn_str, transport=transport)
+    explicit_endpoint = download_extra_config.endpoint
+    explicit_sk = download_extra_config.sk
+    has_explicit_config = bool(explicit_endpoint or explicit_sk)
 
-    endpoint = download_extra_config.endpoint
-    if endpoint and endpoint.startswith(("http://", "https://")):
-        account_url = endpoint.rstrip("/")
+    if not has_explicit_config:
+        conn_str = (
+            os.getenv("AZURE_STORAGE_CONNECTION_STRING")
+            or envs.DOWNLOADER_AZURE_STORAGE_CONNECTION_STRING
+        )
+        if conn_str:
+            return BlobServiceClient.from_connection_string(
+                conn_str, transport=transport
+            )
+
+    if explicit_endpoint and explicit_endpoint.startswith(("http://", "https://")):
+        account_url = explicit_endpoint.rstrip("/")
     else:
         account_name = (
-            endpoint
+            explicit_endpoint
             or os.getenv("AZURE_STORAGE_ACCOUNT_NAME")
             or envs.DOWNLOADER_AZURE_STORAGE_ACCOUNT_NAME
         )
@@ -94,19 +104,25 @@ def _create_blob_service_client(
         )
         account_url = f"https://{account_name}.{suffix}"
 
-    sas_token = (
-        os.getenv("AZURE_STORAGE_SAS_TOKEN") or envs.DOWNLOADER_AZURE_STORAGE_SAS_TOKEN
-    )
-    account_key = (
-        download_extra_config.sk
-        or os.getenv("AZURE_STORAGE_ACCOUNT_KEY")
-        or envs.DOWNLOADER_AZURE_STORAGE_ACCOUNT_KEY
-    )
-    credential: Any = (
-        (sas_token.lstrip("?") if sas_token else None)
-        or account_key
-        or DefaultAzureCredential()
-    )
+    if has_explicit_config:
+        credential: Any = (
+            explicit_sk.lstrip("?") if explicit_sk else DefaultAzureCredential()
+        )
+    else:
+        sas_token = (
+            os.getenv("AZURE_STORAGE_SAS_TOKEN")
+            or envs.DOWNLOADER_AZURE_STORAGE_SAS_TOKEN
+        )
+        account_key = (
+            os.getenv("AZURE_STORAGE_ACCOUNT_KEY")
+            or envs.DOWNLOADER_AZURE_STORAGE_ACCOUNT_KEY
+        )
+        credential = (
+            (sas_token.lstrip("?") if sas_token else None)
+            or account_key
+            or DefaultAzureCredential()
+        )
+
     return BlobServiceClient(
         account_url=account_url,
         credential=credential,

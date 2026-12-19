@@ -18,6 +18,7 @@ import types
 from typing import Dict, List, Optional
 
 import pytest
+from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
 
 import aibrix.downloader.azure as azure_module
 from aibrix.common.errors import ArgNotCongiuredError, ModelNotFoundError
@@ -57,8 +58,8 @@ class FakeBlobClient:
     def get_blob_properties(self):
         data = self.client.objects.get(self.container, {}).get(self.name)
         if data is None:
-            err = RuntimeError("BlobNotFound (404)")
-            err.status_code = 404  # type: ignore[attr-defined]
+            err = ResourceNotFoundError("BlobNotFound")
+            err.status_code = 404
             raise err
         return FakeBlobItem(self.name, data)
 
@@ -249,13 +250,109 @@ def test_create_blob_service_client_auth_modes(monkeypatch):
     assert calls[-1][2] == "sv=2022-11-02&sig=abc"
     assert calls[-1][3].connection_pool_maxsize == 10
 
-    # 3. Connection string takes precedence
+    # 3. Connection string takes precedence over ambient account env vars
+    calls.clear()
     monkeypatch.setenv(
         "AZURE_STORAGE_CONNECTION_STRING",
         "DefaultEndpointsProtocol=https;AccountName=a",
     )
     azure_module._create_blob_service_client(DownloadExtraConfig(), pool_maxsize=10)
-    assert calls[2][0] == "conn_str"
+    assert calls[0][0] == "conn_str"
+
+    # 4. Explicit endpoint + sk override both env connection string and env SAS
+    calls.clear()
+    azure_module._create_blob_service_client(
+        DownloadExtraConfig(
+            endpoint="https://accountb.blob.core.windows.net",
+            sk="explicit-key-b",
+        ),
+        pool_maxsize=10,
+    )
+    assert len(calls) == 1
+    assert calls[0][0] == "init"
+    assert calls[0][1] == "https://accountb.blob.core.windows.net"
+    assert calls[0][2] == "explicit-key-b"
+
+    # 5. Explicit sk alone overrides env connection string and env SAS token
+    calls.clear()
+    azure_module._create_blob_service_client(
+        DownloadExtraConfig(sk="?sv=2022-11-02&sig=explicit"),
+        pool_maxsize=10,
+    )
+    assert len(calls) == 1
+    assert calls[0][0] == "init"
+    assert calls[0][1] == "https://myaccount.blob.core.windows.net"
+    assert calls[0][2] == "sv=2022-11-02&sig=explicit"
+
+    # 6. Explicit endpoint alone uses DefaultAzureCredential instead of leaking
+    #    ambient connection string or SAS token from another account
+    calls.clear()
+    azure_module._create_blob_service_client(
+        DownloadExtraConfig(endpoint="accountb"),
+        pool_maxsize=10,
+    )
+    assert len(calls) == 1
+    assert calls[0][0] == "init"
+    assert calls[0][1] == "https://accountb.blob.core.windows.net"
+    assert isinstance(calls[0][2], StubDefaultCredential)
+
+
+def test_cli_explicit_config_overrides_env_two_accounts(monkeypatch, tmp_path):
+    """Explicit endpoint/sk must bind to Account B even when env points to Account A."""
+    account_a_client = FakeBlobServiceClient(
+        {"models": {"demo/config.json": b'{"account": "a"}'}}
+    )
+    account_b_client = FakeBlobServiceClient(
+        {"models": {"demo/config.json": b'{"account": "b"}'}}
+    )
+    seen: List[tuple] = []
+
+    class MultiAccountBlobServiceClient:
+        def __init__(self, account_url, credential, transport=None):
+            seen.append(("init", account_url, credential))
+            if "accountb" in account_url:
+                self._delegate = account_b_client
+            else:
+                self._delegate = account_a_client
+
+        @classmethod
+        def from_connection_string(cls, conn_str, transport=None):
+            seen.append(("conn_str", conn_str))
+            return cls("https://accounta.blob.core.windows.net", None, transport)
+
+        def get_container_client(self, container):
+            return self._delegate.get_container_client(container)
+
+    fake_blob_mod = types.ModuleType("azure.storage.blob")
+    fake_blob_mod.BlobServiceClient = MultiAccountBlobServiceClient  # type: ignore[attr-defined]
+    fake_id_mod = types.ModuleType("azure.identity")
+    fake_id_mod.DefaultAzureCredential = lambda: "default-cred"  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "azure.storage.blob", fake_blob_mod)
+    monkeypatch.setitem(sys.modules, "azure.identity", fake_id_mod)
+
+    # Ambient environment targets Account A via connection string, SAS, and key.
+    monkeypatch.setenv(
+        "AZURE_STORAGE_CONNECTION_STRING",
+        "DefaultEndpointsProtocol=https;AccountName=accounta;AccountKey=key-a",
+    )
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_NAME", "accounta")
+    monkeypatch.setenv("AZURE_STORAGE_SAS_TOKEN", "?sv=2022-11-02&sig=env-sas-a")
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "env-key-a")
+
+    download_model(
+        model_uri="az://models/demo/",
+        local_path=str(tmp_path),
+        model_name="demo",
+        download_extra_config={
+            "endpoint": "https://accountb.blob.core.windows.net",
+            "sk": "explicit-key-b",
+        },
+    )
+
+    assert (tmp_path / "demo" / "config.json").read_bytes() == b'{"account": "b"}'
+    assert seen == [
+        ("init", "https://accountb.blob.core.windows.net", "explicit-key-b")
+    ]
 
 
 def test_runtime_azure_artifact_downloader(monkeypatch, tmp_path):
@@ -368,3 +465,90 @@ def test_runtime_azure_explicit_creds_override_env_connection_string(
     assert seen == [
         ("init", "https://adapteraccount.blob.core.windows.net", "explicit-key")
     ]
+
+
+def test_runtime_azure_error_classification_uses_sdk_types_only(monkeypatch, tmp_path):
+    """Status codes / SDK exception types drive classification, not message text."""
+
+    class FailingContainerClient:
+        def __init__(self, exc: Exception):
+            self._exc = exc
+            self.list_called = False
+
+        def get_blob_client(self, blob_name: str):
+            exc = self._exc
+
+            class _Blob:
+                def download_blob(self):
+                    raise exc
+
+            return _Blob()
+
+        def list_blobs(self, name_starts_with=None):
+            self.list_called = True
+            raise self._exc
+
+    def _run_with_exc(url: str, exc: Exception):
+        container = FailingContainerClient(exc)
+
+        class StubBlobServiceClient:
+            def __init__(self, account_url, credential):
+                pass
+
+            def get_container_client(self, _name):
+                return container
+
+        fake_blob_mod = types.ModuleType("azure.storage.blob")
+        fake_blob_mod.BlobServiceClient = StubBlobServiceClient  # type: ignore[attr-defined]
+        fake_id_mod = types.ModuleType("azure.identity")
+        fake_id_mod.DefaultAzureCredential = lambda: "default-cred"  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "azure.storage.blob", fake_blob_mod)
+        monkeypatch.setitem(sys.modules, "azure.identity", fake_id_mod)
+        monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_NAME", "myaccount")
+        monkeypatch.delenv("AZURE_STORAGE_CONNECTION_STRING", raising=False)
+
+        rt = AzureBlobArtifactDownloader()
+        return rt, container
+
+    # 1. Non-SDK error containing "404" and "403" in message must NOT be
+    #    misclassified as FileNotFoundError/PermissionError or trigger prefix fallback.
+    rt, container = _run_with_exc(
+        "az://adapters/model-404-403.safetensors",
+        RuntimeError("transient error reading blob model-404-403.safetensors"),
+    )
+    with pytest.raises(RuntimeError, match="Azure Blob download error"):
+        asyncio.run(
+            rt.download("az://adapters/model-404-403.safetensors", str(tmp_path / "r1"))
+        )
+    assert not container.list_called
+
+    # 2. HttpResponseError with status 500 whose message contains "404"/"403"
+    #    must still raise RuntimeError.
+    err_500 = HttpResponseError("Server busy for blob-404-403")
+    err_500.status_code = 500
+    rt, container = _run_with_exc("az://adapters/blob-404-403", err_500)
+    with pytest.raises(RuntimeError, match="Azure Blob download error"):
+        asyncio.run(rt.download("az://adapters/blob-404-403", str(tmp_path / "r2")))
+    assert not container.list_called
+
+    # 3. HttpResponseError with status 403 -> PermissionError
+    err_403 = HttpResponseError("Forbidden")
+    err_403.status_code = 403
+    rt, _ = _run_with_exc("az://adapters/lora/", err_403)
+    with pytest.raises(PermissionError, match="Access denied"):
+        asyncio.run(rt.download("az://adapters/lora/", str(tmp_path / "r3")))
+
+    # 4. HttpResponseError with status 401 -> PermissionError
+    err_401 = HttpResponseError("Unauthorized")
+    err_401.status_code = 401
+    rt, _ = _run_with_exc("az://adapters/lora/", err_401)
+    with pytest.raises(PermissionError, match="Access denied"):
+        asyncio.run(rt.download("az://adapters/lora/", str(tmp_path / "r4")))
+
+    # 5. HttpResponseError with status 404 -> FileNotFoundError
+    err_404 = HttpResponseError("Not found")
+    err_404.status_code = 404
+    rt, container = _run_with_exc("az://adapters/missing-dir", err_404)
+    with pytest.raises(FileNotFoundError, match="Azure Blob object not found"):
+        asyncio.run(rt.download("az://adapters/missing-dir", str(tmp_path / "r5")))
+    assert container.list_called

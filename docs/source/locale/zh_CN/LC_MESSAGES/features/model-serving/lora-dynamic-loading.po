@@ -995,9 +995,44 @@ msgstr ""
 "``AZURE_STORAGE_ACCOUNT_NAME`` ），则可以完全省略 ``credentialsSecretRef`` "
 "。否则，请创建包含存储账号名称以及 SAS 令牌、账号密钥或连接字符串的 Secret："
 
+#: ../../source/features/model-serving/lora-dynamic-loading.rst:843
+msgid "**Step 2: Configure the Runtime Sidecar Image**"
+msgstr "**步骤 2：配置 Runtime Sidecar 镜像**"
+
 #: ../../source/features/model-serving/lora-dynamic-loading.rst:845
-msgid "**Step 2: Create ModelAdapter with Azure Blob Storage URL**"
-msgstr "**步骤 2：用 Azure Blob Storage URL 创建 ModelAdapter**"
+msgid ""
+"The Deployment sidecar-injection webhook defaults to "
+"``aibrix/runtime:v0.5.0``, which does not support ``az://`` URIs. "
+"Override the runtime image with an image built with Azure Blob support "
+"(such as ``aibrix/runtime:nightly`` or a release containing Azure Blob "
+"downloader support)."
+msgstr ""
+"Deployment 的 sidecar 注入 webhook 默认使用 ``aibrix/runtime:v0.5.0``，该镜像不支持 "
+"``az://`` URI。请将 runtime 镜像覆盖为包含 Azure Blob 支持的镜像（例如 "
+"``aibrix/runtime:nightly`` 或包含 Azure Blob 下载器支持的正式版本）。"
+
+#: ../../source/features/model-serving/lora-dynamic-loading.rst:850
+msgid ""
+"For **automatic sidecar injection**, set ``model.aibrix.ai/sidecar-"
+"runtime-image`` in the Deployment annotations:"
+msgstr ""
+"使用**自动 sidecar 注入**时，请在 Deployment 注解中设置 "
+"``model.aibrix.ai/sidecar-runtime-image``："
+
+#: ../../source/features/model-serving/lora-dynamic-loading.rst:874
+msgid ""
+"For a **manually declared sidecar**, specify the runtime image directly "
+"on the ``aibrix-runtime`` container (and set "
+"``AZURE_STORAGE_ACCOUNT_NAME`` if using AKS Workload Identity without "
+"``credentialsSecretRef``):"
+msgstr ""
+"使用**手动声明的 sidecar** 时，请在 ``aibrix-runtime`` 容器上直接指定 runtime 镜像（若使用 "
+"AKS Workload Identity 且省略 ``credentialsSecretRef``，还需设置 "
+"``AZURE_STORAGE_ACCOUNT_NAME``）："
+
+#: ../../source/features/model-serving/lora-dynamic-loading.rst:897
+msgid "**Step 3: Create ModelAdapter with Azure Blob Storage URL**"
+msgstr "**步骤 3：用 Azure Blob Storage URL 创建 ModelAdapter**"
 
 #: ../../source/features/model-serving/lora-dynamic-loading.rst:822
 msgid "Setup: Private HuggingFace Models"

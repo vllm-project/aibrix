@@ -840,7 +840,61 @@ and a SAS token, account key, or connection string:
       azure_storage_account_name: "myaccount"
       azure_storage_sas_token: "sv=2022-11-02&ss=b&srt=co&sp=rl&se=..."
 
-**Step 2: Create ModelAdapter with Azure Blob Storage URL**
+**Step 2: Configure the Runtime Sidecar Image**
+
+The Deployment sidecar-injection webhook defaults to ``aibrix/runtime:v0.5.0``,
+which does not support ``az://`` URIs. Override the runtime image with an image
+built with Azure Blob support (such as ``aibrix/runtime:nightly`` or a release
+containing Azure Blob downloader support).
+
+For **automatic sidecar injection**, set ``model.aibrix.ai/sidecar-runtime-image``
+in the Deployment annotations:
+
+.. code-block:: yaml
+
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: vllm-llama3
+      annotations:
+        model.aibrix.ai/sidecar-injection: "true"
+        model.aibrix.ai/sidecar-runtime-image: "aibrix/runtime:nightly"
+    spec:
+      template:
+        metadata:
+          labels:
+            model.aibrix.ai/name: llama-3
+            adapter.model.aibrix.ai/enabled: "true"
+        spec:
+          containers:
+          - name: vllm
+            image: vllm/vllm-openai:latest
+            # ...
+
+For a **manually declared sidecar**, specify the runtime image directly on the
+``aibrix-runtime`` container (and set ``AZURE_STORAGE_ACCOUNT_NAME`` if using
+AKS Workload Identity without ``credentialsSecretRef``):
+
+.. code-block:: yaml
+
+      - name: aibrix-runtime
+        image: aibrix/runtime:nightly
+        ports:
+        - containerPort: 8080
+        command: ["aibrix_runtime", "--port", "8080"]
+        env:
+        - name: INFERENCE_ENGINE
+          value: "vllm"
+        - name: INFERENCE_ENGINE_ENDPOINT
+          value: "http://localhost:8000"
+        # Required when omitting credentialsSecretRef with AKS Workload Identity:
+        # - name: AZURE_STORAGE_ACCOUNT_NAME
+        #   value: "myaccount"
+        volumeMounts:
+        - name: adapter-storage
+          mountPath: /tmp/aibrix/adapters
+
+**Step 3: Create ModelAdapter with Azure Blob Storage URL**
 
 .. code-block:: yaml
 

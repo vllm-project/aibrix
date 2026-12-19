@@ -771,6 +771,10 @@ class AzureBlobArtifactDownloader(ArtifactDownloader):
         self, source_url: str, local_path: str, credentials: Optional[Dict] = None
     ) -> str:
         try:
+            from azure.core.exceptions import (
+                HttpResponseError,
+                ResourceNotFoundError,
+            )
             from azure.identity import DefaultAzureCredential
             from azure.storage.blob import BlobServiceClient
         except ImportError:
@@ -778,6 +782,14 @@ class AzureBlobArtifactDownloader(ArtifactDownloader):
                 "azure-storage-blob and azure-identity are required for Azure Blob "
                 "downloads. Install with: pip install azure-storage-blob azure-identity"
             )
+
+        def _is_not_found(exc: Exception) -> bool:
+            return isinstance(exc, ResourceNotFoundError) or (
+                isinstance(exc, HttpResponseError) and exc.status_code == 404
+            )
+
+        def _is_access_denied(exc: Exception) -> bool:
+            return isinstance(exc, HttpResponseError) and exc.status_code in (401, 403)
 
         parsed = urlparse(source_url)
         container_name = parsed.netloc
@@ -857,11 +869,7 @@ class AzureBlobArtifactDownloader(ArtifactDownloader):
                         os.remove(tmp_file)
                     except FileNotFoundError:
                         pass
-                    status = getattr(exc, "status_code", None)
-                    is_not_found = (
-                        status == 404 or "404" in str(exc) or "BlobNotFound" in str(exc)
-                    )
-                    if is_not_found:
+                    if _is_not_found(exc):
                         # Fall back to prefix download so directory URLs without a
                         # trailing slash (e.g. az://container/path/to/adapter) work.
                         _download_prefix(blob_name + "/")
@@ -873,10 +881,9 @@ class AzureBlobArtifactDownloader(ArtifactDownloader):
         except (FileNotFoundError, PermissionError, ValueError):
             raise
         except Exception as e:
-            status = getattr(e, "status_code", None)
-            if status == 404 or "404" in str(e) or "BlobNotFound" in str(e):
+            if _is_not_found(e):
                 raise FileNotFoundError(f"Azure Blob object not found: {source_url}")
-            if status in (401, 403) or "403" in str(e):
+            if _is_access_denied(e):
                 raise PermissionError(
                     f"Access denied to Azure Blob object: {source_url}"
                 )
