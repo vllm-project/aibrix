@@ -46,11 +46,8 @@ type perfResponseCapture struct {
 	cacheCreationTokens      int64
 	hasCacheCreationTokens   bool
 	disjointCacheInputTokens bool
-	// engineNative points to engineNativeBuf inside the stream's perfState to
-	// avoid a separate heap allocation per completion; parseSSEUsage preserves
-	// both fields for in-place writeback back into *capture.
-	engineNative    *telemetry.EngineNativeMetrics
-	engineNativeBuf telemetry.EngineNativeMetrics
+	engineNative             telemetry.EngineNativeMetrics
+	hasEngineNative          bool
 }
 
 var perfStatePool = sync.Pool{
@@ -133,14 +130,13 @@ func (st *processState) markError() {
 // once a known model has been resolved.
 func (s *Server) trackRequestArrival(st *processState) {
 	st.trackModelInFlight()
-	if st.perfArrived || s.perfCollector == nil || st.perf == nil || st.model == "" || st.perf.model != "" {
+	if s.perfCollector == nil || st.perf == nil || st.model == "" || st.perf.model != "" {
 		return
 	}
 	arrivedModel, arrivedLora := s.resolveArrivalModelLabels(st)
 	if arrivedModel != "" {
 		st.perf.model = arrivedModel
 		st.perf.lora = arrivedLora
-		st.perfArrived = true
 		s.perfCollector.RecordArrival(arrivedModel, arrivedLora)
 	}
 }
@@ -270,7 +266,6 @@ func (s *Server) recordPerfDispatch(st *processState) {
 	if st.stream {
 		if !telemetry.IsGenerativeLanguagePath(st.routerCtx.ReqPath) {
 			st.perf.scanDone = true
-			st.perfScanDone = true
 		} else {
 			st.perf.trackLastOutput = s.perfCollector.ShouldTrackLastOutput(podKey, st.routerCtx.ReqPath, sampled)
 		}
@@ -286,24 +281,20 @@ func (s *Server) recordPerfDispatch(st *processState) {
 //     is enabled, and continues checking for firstVisibleContentTime on sampled
 //     streams that have not yet emitted visible text.
 //
-// It returns true once the stream no longer needs chunk scanning so callers can
-// mirror scanDone directly on processState and skip subsequent calls without
-// dereferencing *perfState.
-func (s *Server) observePerfStreamingChunk(perf *perfState, routerCtx *types.RoutingContext, bodyBytes []byte, endOfStream bool, arrival time.Time) bool {
-	if perf == nil || routerCtx == nil {
-		return true
-	}
-	if perf.scanDone {
-		return true
+// Once no further scanning is needed, it sets perf.scanDone so subsequent chunks
+// short-circuit immediately at entry.
+func (s *Server) observePerfStreamingChunk(perf *perfState, routerCtx *types.RoutingContext, bodyBytes []byte, endOfStream bool, arrival time.Time) {
+	if perf == nil || perf.scanDone || routerCtx == nil {
+		return
 	}
 	if len(bodyBytes) == 0 && !endOfStream {
-		return false
+		return
 	}
 	needFirstGen := perf.firstGeneratedOutputTime.IsZero()
 	needFirstVis := perf.firstVisibleContentTime.IsZero() && (needFirstGen || perf.trackLastOutput || perf.sinkSampled)
 	if !needFirstGen && !needFirstVis && !perf.trackLastOutput {
 		perf.scanDone = true
-		return true
+		return
 	}
 	hasGen, hasVis := scanPerfStreamingChunk(perf, routerCtx.ReqPath, bodyBytes, endOfStream)
 	if hasGen || hasVis {
@@ -324,9 +315,7 @@ func (s *Server) observePerfStreamingChunk(perf *perfState, routerCtx *types.Rou
 	if !stillNeedFirstGen && !stillNeedFirstVis && !perf.trackLastOutput {
 		perf.resetSSELineState()
 		perf.scanDone = true
-		return true
 	}
-	return false
 }
 
 func (s *Server) captureFirstTokenSnapshot(perf *perfState, routerCtx *types.RoutingContext) {
@@ -458,6 +447,27 @@ func extractUsageCacheDetails(usageResult gjson.Result, capture *perfResponseCap
 	}
 }
 
+const (
+	engineMetricMaskQueueTime uint8 = 1 << iota
+	engineMetricMaskTTFT
+	engineMetricMaskVisibleTTFT
+	engineMetricMaskGenerationTime
+	engineMetricMaskMeanITL
+	engineMetricMaskAll = (1 << iota) - 1
+)
+
+func applyEngineNativeMetricField(val gjson.Result, seen *uint8, mask uint8, dst *float64, has *bool, anyValid *bool) {
+	if *seen&mask != 0 {
+		return
+	}
+	*seen |= mask
+	if v, ok := parseNonNegativeFiniteMetric(val); ok {
+		*dst = v
+		*has = true
+		*anyValid = true
+	}
+}
+
 // extractEngineNativeMetrics parses optional vLLM per-request "metrics" timing
 // fields (top-level on /v1/chat/completions, /v1/completions, and non-streaming
 // /v1/responses, or nested under response.metrics on streaming /v1/responses
@@ -481,56 +491,21 @@ func extractEngineNativeMetrics(jsonBytes []byte, capture *perfResponseCapture) 
 	m.ForEach(func(k, val gjson.Result) bool {
 		switch k.Str {
 		case "queue_time_ms":
-			if seen&(1<<0) == 0 {
-				seen |= 1 << 0
-				if v, ok := parseNonNegativeFiniteMetric(val); ok {
-					eng.QueueTimeMs = v
-					eng.HasQueueTimeMs = true
-					anyValid = true
-				}
-			}
+			applyEngineNativeMetricField(val, &seen, engineMetricMaskQueueTime, &eng.QueueTimeMs, &eng.HasQueueTimeMs, &anyValid)
 		case "time_to_first_token_ms":
-			if seen&(1<<1) == 0 {
-				seen |= 1 << 1
-				if v, ok := parseNonNegativeFiniteMetric(val); ok {
-					eng.TimeToFirstTokenMs = v
-					eng.HasTimeToFirstTokenMs = true
-					anyValid = true
-				}
-			}
+			applyEngineNativeMetricField(val, &seen, engineMetricMaskTTFT, &eng.TimeToFirstTokenMs, &eng.HasTimeToFirstTokenMs, &anyValid)
 		case "time_to_first_content_token_ms":
-			if seen&(1<<2) == 0 {
-				seen |= 1 << 2
-				if v, ok := parseNonNegativeFiniteMetric(val); ok {
-					eng.TimeToFirstContentTokenMs = v
-					eng.HasTimeToFirstContentTokenMs = true
-					anyValid = true
-				}
-			}
+			applyEngineNativeMetricField(val, &seen, engineMetricMaskVisibleTTFT, &eng.TimeToFirstContentTokenMs, &eng.HasTimeToFirstContentTokenMs, &anyValid)
 		case "generation_time_ms":
-			if seen&(1<<3) == 0 {
-				seen |= 1 << 3
-				if v, ok := parseNonNegativeFiniteMetric(val); ok {
-					eng.GenerationTimeMs = v
-					eng.HasGenerationTimeMs = true
-					anyValid = true
-				}
-			}
+			applyEngineNativeMetricField(val, &seen, engineMetricMaskGenerationTime, &eng.GenerationTimeMs, &eng.HasGenerationTimeMs, &anyValid)
 		case "mean_itl_ms":
-			if seen&(1<<4) == 0 {
-				seen |= 1 << 4
-				if v, ok := parseNonNegativeFiniteMetric(val); ok {
-					eng.MeanITLMs = v
-					eng.HasMeanITLMs = true
-					anyValid = true
-				}
-			}
+			applyEngineNativeMetricField(val, &seen, engineMetricMaskMeanITL, &eng.MeanITLMs, &eng.HasMeanITLMs, &anyValid)
 		}
-		return seen != (1<<5)-1
+		return seen != engineMetricMaskAll
 	})
 	if anyValid {
-		capture.engineNativeBuf = eng
-		capture.engineNative = &capture.engineNativeBuf
+		capture.engineNative = eng
+		capture.hasEngineNative = true
 	}
 }
 
@@ -613,7 +588,9 @@ func (s *Server) recordPerfCompletionOnce(st *processState, usage TokenUsage, in
 		in.CacheCreationTokens = c.cacheCreationTokens
 		in.HasCacheCreationTokens = c.hasCacheCreationTokens
 		in.DisjointCacheInputTokens = c.disjointCacheInputTokens
-		in.EngineNative = c.engineNative
+		if c.hasEngineNative {
+			in.EngineNative = &c.engineNative
+		}
 	}
 
 	s.perfCollector.RecordCompletion(in)

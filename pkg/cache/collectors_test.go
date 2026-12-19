@@ -1491,7 +1491,7 @@ func TestResolvePodTelemetry_ParityWithIndividualResolvers(t *testing.T) {
 	setMetricsTestBinding(claimPod, "mc-tp4", claimModel, 8000, "active")
 	store.addPod(claimPod)
 
-	// Scrape-confirmed detectedEngineType() path (!claimFetched branch) and unwatched ModelClaim path.
+	// Scrape-confirmed detectedEngineType() path and unwatched ModelClaim path.
 	unwatchedModel := "claim-unwatched"
 	scrapePod := newModelClaimMetricsTestPod("claim-scrape-pod")
 	scrapePod.Labels[constants.ModelLabelEngine] = "vllm"
@@ -1566,4 +1566,48 @@ func TestResolvePodTelemetry_ParityWithIndividualResolvers(t *testing.T) {
 	require.Equal(t, TelemetryUnattributedServingConfig, sc)
 	require.Equal(t, TelemetryUnknownLabel, gpu)
 	require.Equal(t, TelemetryDeploymentModeAggregated, mode)
+
+	t.Run("same key different UID ignores replacement metaPod", func(t *testing.T) {
+		oldPod := makeReadyReplicasPod("sts-0", "m-sts", "10.0.0.20", true, map[string]string{
+			constants.ModelLabelEngine: "vllm",
+		})
+		oldPod.UID = "uid-old"
+		oldPod.Spec.NodeSelector = map[string]string{"cloud.google.com/gke-accelerator": "nvidia-a100-80gb"}
+		oldPod.Spec.Containers = []v1.Container{{
+			Name: "model",
+			Args: []string{"--tensor-parallel-size=2"},
+		}}
+
+		newPod := makeReadyReplicasPod("sts-0", "m-sts", "10.0.0.21", true, map[string]string{
+			constants.ModelLabelEngine: "sglang",
+			"role-name":                "decode",
+		})
+		newPod.UID = "uid-new"
+		newPod.Spec.NodeSelector = map[string]string{"cloud.google.com/gke-accelerator": "nvidia-l4"}
+		newPod.Spec.Containers = []v1.Container{{
+			Name: "model",
+			Args: []string{"--tp=4"},
+		}}
+		store.addPod(newPod)
+
+		key := utils.GeneratePodKey(oldPod.Namespace, oldPod.Name)
+		eng, sc, gpu, mode := store.ResolvePodTelemetry(oldPod, key, "m-sts")
+		require.Equal(t, "vllm", eng)
+		require.Equal(t, PodServingConfig(oldPod, "vllm"), sc)
+		require.Equal(t, "nvidia-a100-80gb", gpu)
+		require.Equal(t, TelemetryDeploymentModeAggregated, mode)
+
+		// Individual resolvers must apply the same UID guard (including specGPUType and empty-engine servingConfig).
+		require.Equal(t, "vllm", store.ResolvedPodEngine(oldPod, "m-sts"))
+		require.Equal(t, PodServingConfig(oldPod, "vllm"), store.ResolvedPodServingConfig(oldPod, "m-sts", "vllm"))
+		require.Equal(t, PodServingConfig(oldPod, ""), store.ResolvedPodServingConfig(oldPod, "m-sts", ""))
+		require.Equal(t, "nvidia-a100-80gb", store.ResolvedPodGPUType(oldPod))
+
+		// Replacement pod with matching UID resolves its own cached metadata.
+		newEng, newSC, newGPU, newMode := store.ResolvePodTelemetry(newPod, key, "m-sts")
+		require.Equal(t, "sglang", newEng)
+		require.Equal(t, PodServingConfig(newPod, "sglang"), newSC)
+		require.Equal(t, "nvidia-l4", newGPU)
+		require.Equal(t, TelemetryDeploymentModeDisaggregated, newMode)
+	})
 }

@@ -211,6 +211,68 @@ func PodRequestDeploymentMode(pod *v1.Pod) string {
 
 var _ PodTelemetryResolver = (*Store)(nil)
 
+// loadMatchingMetaPod loads cached Pod metadata for pod, ignoring any
+// replacement entry that reuses the same namespace/name with a different UID
+// (for example, a StatefulSet pod recreated while a long stream is in flight).
+func (c *Store) loadMatchingMetaPod(pod *v1.Pod, podKey string) *Pod {
+	if c == nil || pod == nil {
+		return nil
+	}
+	if podKey == "" {
+		podKey = utils.GeneratePodKey(pod.Namespace, pod.Name)
+	}
+	metaPod, ok := c.metaPods.Load(podKey)
+	if !ok || metaPod == nil {
+		return nil
+	}
+	if pod.UID != "" && metaPod.Pod != nil && metaPod.UID != "" && metaPod.UID != pod.UID {
+		return nil
+	}
+	return metaPod
+}
+
+func (c *Store) lookupClaimEngineConfig(pod *v1.Pod, target *modelClaimMetricsTarget) (claimEngine string, claimArgs map[string]string, watched bool) {
+	if c == nil || pod == nil || target == nil || target.binding.Claim == "" {
+		return "", nil, false
+	}
+	return c.modelClaims.claimEngineConfig(pod.Namespace + "/" + target.binding.Claim)
+}
+
+func resolvePodEngineFromMeta(pod *v1.Pod, metaPod *Pod, detectedEngine, claimEngine string, claimWatched bool) string {
+	if detectedEngine != "" {
+		return detectedEngine
+	}
+	if claimWatched && claimEngine != "" {
+		return claimEngine
+	}
+	if metaPod != nil && metaPod.baseEngine != "" {
+		return metaPod.baseEngine
+	}
+	return PodEngineType(pod, "")
+}
+
+func resolvePodServingConfigFromMeta(pod *v1.Pod, metaPod *Pod, engine, claimEngine string, claimArgs map[string]string, claimWatched bool) string {
+	if claimWatched {
+		effectiveEngine := engine
+		if effectiveEngine == "" || effectiveEngine == TelemetryUnknownLabel {
+			effectiveEngine = claimEngine
+		}
+		if cfg, ok := utils.ServingConfigFromArgsMap(claimArgs, effectiveEngine); ok {
+			return cfg
+		}
+	}
+	if metaPod != nil && metaPod.servingConfig != "" {
+		baseEngine := metaPod.baseEngine
+		if baseEngine == "" {
+			baseEngine = PodEngineType(pod, "")
+		}
+		if engine == "" || engine == baseEngine {
+			return metaPod.servingConfig
+		}
+	}
+	return PodServingConfig(pod, engine)
+}
+
 // ResolvePodTelemetry resolves (engine, servingConfig, gpuType, deploymentMode)
 // for (pod, modelName) in a single cache lookup using a precomputed podKey
 // (from utils.GeneratePodKey), avoiding repeated key allocations and pod-label
@@ -223,10 +285,7 @@ func (c *Store) ResolvePodTelemetry(pod *v1.Pod, podKey, modelName string) (engi
 		engine = PodEngineType(pod, "")
 		return engine, PodServingConfig(pod, engine), PodGPUType(pod), PodRequestDeploymentMode(pod)
 	}
-	if podKey == "" {
-		podKey = utils.GeneratePodKey(pod.Namespace, pod.Name)
-	}
-	metaPod, _ := c.metaPods.Load(podKey)
+	metaPod := c.loadMatchingMetaPod(pod, podKey)
 	engine, servingConfig = c.resolvePodEngineAndConfig(pod, metaPod, modelName)
 	gpuType = c.resolvePodGPUType(pod, metaPod)
 	if metaPod != nil && metaPod.requestDeploymentMode != "" {
@@ -238,61 +297,24 @@ func (c *Store) ResolvePodTelemetry(pod *v1.Pod, podKey, modelName string) (engi
 }
 
 func (c *Store) resolvePodEngineAndConfig(pod *v1.Pod, metaPod *Pod, modelName string) (engine, servingConfig string) {
-	var target *modelClaimMetricsTarget
+	var (
+		target         *modelClaimMetricsTarget
+		detectedEngine string
+	)
 	if metaPod != nil && modelName != "" {
 		target = metaPod.claimMetrics[modelName]
-	}
-
-	var (
-		claimFetched bool
-		claimEngine  string
-		claimArgs    map[string]string
-		claimWatched bool
-	)
-	if target != nil {
-		if detected := target.detectedEngineType(); detected != "" {
-			engine = detected
-		} else if target.binding.Claim != "" {
-			claimEngine, claimArgs, claimWatched = c.modelClaims.claimEngineConfig(pod.Namespace + "/" + target.binding.Claim)
-			claimFetched = true
-			if claimWatched && claimEngine != "" {
-				engine = claimEngine
-			}
+		if target != nil {
+			detectedEngine = target.detectedEngineType()
 		}
 	}
-	if engine == "" {
-		if metaPod != nil && metaPod.baseEngine != "" {
-			engine = metaPod.baseEngine
-		} else {
-			engine = PodEngineType(pod, "")
-		}
-	}
-
-	if target != nil && target.binding.Claim != "" {
-		if !claimFetched {
-			claimEngine, claimArgs, claimWatched = c.modelClaims.claimEngineConfig(pod.Namespace + "/" + target.binding.Claim)
-		}
-		if claimWatched {
-			effectiveEngine := engine
-			if effectiveEngine == "" || effectiveEngine == TelemetryUnknownLabel {
-				effectiveEngine = claimEngine
-			}
-			if cfg, ok := utils.ServingConfigFromArgsMap(claimArgs, effectiveEngine); ok {
-				servingConfig = cfg
-			}
-		}
-	}
-	if servingConfig == "" && metaPod != nil && metaPod.servingConfig != "" && (engine == "" || engine == metaPod.baseEngine) {
-		servingConfig = metaPod.servingConfig
-	}
-	if servingConfig == "" {
-		servingConfig = PodServingConfig(pod, engine)
-	}
+	claimEngine, claimArgs, claimWatched := c.lookupClaimEngineConfig(pod, target)
+	engine = resolvePodEngineFromMeta(pod, metaPod, detectedEngine, claimEngine, claimWatched)
+	servingConfig = resolvePodServingConfigFromMeta(pod, metaPod, engine, claimEngine, claimArgs, claimWatched)
 	return engine, servingConfig
 }
 
 func (c *Store) resolvePodGPUType(pod *v1.Pod, metaPod *Pod) string {
-	if pod.Spec.NodeName != "" && c.nodeGPUTypes != nil {
+	if c != nil && pod.Spec.NodeName != "" && c.nodeGPUTypes != nil {
 		if gpu := c.nodeGPUTypes.Lookup(pod.Spec.NodeName); gpu != "" {
 			return gpu
 		}
@@ -314,25 +336,27 @@ func (c *Store) resolvePodGPUType(pod *v1.Pod, metaPod *Pod) string {
 //  2. Explicit pod label/annotation model.aibrix.ai/engine.
 //  3. "unknown" (never the backward-compatibility "vllm" scrape hint default).
 func (c *Store) ResolvedPodEngine(pod *v1.Pod, modelName string) string {
-	if pod != nil && modelName != "" {
-		if metaPod, ok := c.metaPods.Load(utils.GeneratePodKey(pod.Namespace, pod.Name)); ok && metaPod != nil {
+	if pod == nil {
+		return TelemetryUnknownLabel
+	}
+	var (
+		metaPod        *Pod
+		detectedEngine string
+		claimEngine    string
+		claimWatched   bool
+	)
+	if modelName != "" {
+		metaPod = c.loadMatchingMetaPod(pod, "")
+		if metaPod != nil {
 			if target := metaPod.claimMetrics[modelName]; target != nil {
-				if detected := target.detectedEngineType(); detected != "" {
-					return detected
-				}
-				if target.binding.Claim != "" {
-					claimKey := pod.Namespace + "/" + target.binding.Claim
-					if claimEngine, _, watched := c.modelClaims.claimEngineConfig(claimKey); watched && claimEngine != "" {
-						return claimEngine
-					}
+				detectedEngine = target.detectedEngineType()
+				if detectedEngine == "" {
+					claimEngine, _, claimWatched = c.lookupClaimEngineConfig(pod, target)
 				}
 			}
 		}
 	}
-	if engine := explicitPodEngine(pod); engine != "" {
-		return engine
-	}
-	return TelemetryUnknownLabel
+	return resolvePodEngineFromMeta(pod, metaPod, detectedEngine, claimEngine, claimWatched)
 }
 
 // ResolvedPodServingConfig returns the bounded serving_config label for
@@ -345,28 +369,13 @@ func (c *Store) ResolvedPodServingConfig(pod *v1.Pod, modelName, engine string) 
 	if pod == nil {
 		return TelemetryUnattributedServingConfig
 	}
-	if metaPod, ok := c.metaPods.Load(utils.GeneratePodKey(pod.Namespace, pod.Name)); ok && metaPod != nil {
-		if modelName != "" {
-			if target := metaPod.claimMetrics[modelName]; target != nil && target.binding.Claim != "" {
-				claimKey := pod.Namespace + "/" + target.binding.Claim
-				if claimEngine, args, watched := c.modelClaims.claimEngineConfig(claimKey); watched {
-					effectiveEngine := engine
-					if effectiveEngine == "" || effectiveEngine == TelemetryUnknownLabel {
-						effectiveEngine = claimEngine
-					}
-					if cfg, ok := utils.ServingConfigFromArgsMap(args, effectiveEngine); ok {
-						return cfg
-					}
-				}
-			}
-		}
-		// Reuse the value computed on add/update when the engine matches what
-		// addPodLocked saw (or is unspecified); otherwise recompute.
-		if metaPod.servingConfig != "" && (engine == "" || engine == PodEngineType(pod, "")) {
-			return metaPod.servingConfig
-		}
+	metaPod := c.loadMatchingMetaPod(pod, "")
+	var target *modelClaimMetricsTarget
+	if metaPod != nil && modelName != "" {
+		target = metaPod.claimMetrics[modelName]
 	}
-	return PodServingConfig(pod, engine)
+	claimEngine, claimArgs, claimWatched := c.lookupClaimEngineConfig(pod, target)
+	return resolvePodServingConfigFromMeta(pod, metaPod, engine, claimEngine, claimArgs, claimWatched)
 }
 
 // ResolvedPodGPUType resolves the bounded gpu_type label for pod:
@@ -377,18 +386,7 @@ func (c *Store) ResolvedPodGPUType(pod *v1.Pod) string {
 	if pod == nil {
 		return TelemetryUnknownLabel
 	}
-	if pod.Spec.NodeName != "" && c.nodeGPUTypes != nil {
-		if gpu := c.nodeGPUTypes.Lookup(pod.Spec.NodeName); gpu != "" {
-			return gpu
-		}
-	}
-	if metaPod, ok := c.metaPods.Load(utils.GeneratePodKey(pod.Namespace, pod.Name)); ok && metaPod != nil {
-		if metaPod.specGPUType != "" {
-			return metaPod.specGPUType
-		}
-		return TelemetryUnknownLabel
-	}
-	return PodGPUType(pod)
+	return c.resolvePodGPUType(pod, c.loadMatchingMetaPod(pod, ""))
 }
 
 func (c *Store) prefetchNodeGPUType(nodeName string) {

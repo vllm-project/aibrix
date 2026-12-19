@@ -185,11 +185,6 @@ type processState struct {
 	// perf holds opt-in per-stream performance telemetry bookkeeping.
 	// Acquired from perfStatePool in Server.Process only when s.perfCollector != nil.
 	perf *perfState
-	// perfArrived and perfScanDone mirror terminal per-stream telemetry guards
-	// directly on processState so steady-state ext_proc callbacks short-circuit
-	// without dereferencing *perfState. Both start true when telemetry is disabled.
-	perfArrived  bool
-	perfScanDone bool
 	// recvCh carries the result of the srv.Recv() this stream already has in
 	// flight. It is kept across processOnce calls because a call can return
 	// without consuming its message (PD fail-fast), and ext_proc requires that
@@ -493,17 +488,14 @@ func (s *Server) Process(srv extProcPb.ExternalProcessor_ProcessServer) (err err
 	}
 
 	var perf *perfState
-	perfDisabled := s.perfCollector == nil
-	if !perfDisabled {
+	if s.perfCollector != nil {
 		perf = acquirePerfState()
 	}
 	st := &processState{
-		ctx:          srv.Context(),
-		requestID:    requestID,
-		rootSpan:     rootSpan,
-		perf:         perf,
-		perfArrived:  perfDisabled,
-		perfScanDone: perfDisabled,
+		ctx:       srv.Context(),
+		requestID: requestID,
+		rootSpan:  rootSpan,
+		perf:      perf,
 	}
 
 	metrics.IncGaugeMetric(metrics.GatewayInFlight, metrics.GetMetricHelp(metrics.GatewayInFlight), []string{"gateway_pod"}, podName)
@@ -919,7 +911,7 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 			resp = s.handleErrorResponseBody(st, req.GetResponseBody())
 		} else {
 			var usage TokenUsage
-			resp, st.completed, usage = s.handleResponseBody(st.ctx, st.routerCtx, st.requestID, req, st.user, st.rpm, st.model, st.stream, st.completed, &st.emptyRespBodyResp, s.perfStreamState(st), &st.perfScanDone)
+			resp, st.completed, usage = s.handleResponseBody(st.ctx, st.routerCtx, st.requestID, req, st.user, st.rpm, st.model, st.stream, st.completed, &st.emptyRespBodyResp, s.perfStreamState(st))
 			if st.completed {
 				latchResponseBodyErrorStatus(st, resp)
 				s.finishRequestTrace(st, usage)

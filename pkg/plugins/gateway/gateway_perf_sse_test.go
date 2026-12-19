@@ -867,7 +867,7 @@ func TestShouldScanStreamingChunk_SinglePassSemantics(t *testing.T) {
 	_, final1, errResp := processStreamingResponseWithCapture(reqID, frame1, false, &cap)
 	require.Nil(t, errResp)
 	require.False(t, final1)
-	require.NotNil(t, cap.engineNative)
+	require.True(t, cap.hasEngineNative)
 	require.InDelta(t, 10.0, cap.engineNative.TimeToFirstTokenMs, 1e-6)
 
 	usage2, final2, errResp := processStreamingResponseWithCapture(reqID, frame2, true, &cap)
@@ -875,30 +875,51 @@ func TestShouldScanStreamingChunk_SinglePassSemantics(t *testing.T) {
 	require.True(t, final2)
 	require.Equal(t, int64(12), usage2.PromptTokens)
 	require.Equal(t, int64(8), usage2.CompletionTokens)
-	require.NotNil(t, cap.engineNative)
+	require.True(t, cap.hasEngineNative)
 	require.InDelta(t, 3.0, cap.engineNative.QueueTimeMs, 1e-6)
 	require.InDelta(t, 18.5, cap.engineNative.TimeToFirstTokenMs, 1e-6)
 	require.InDelta(t, 95.0, cap.engineNative.GenerationTimeMs, 1e-6)
 	require.InDelta(t, 9.5, cap.engineNative.MeanITLMs, 1e-6)
 
 	// Standalone "metrics" frame followed by a usage-only frame (and Anthropic message_delta)
-	// must preserve the earlier engineNative value via engineNativeBuf in-place writeback.
+	// must preserve the earlier engineNative value cleanly without self-pointer aliasing,
+	// and a subsequent stream reusing cleared pooled state must observe clean zero state.
 	reqIDPreserve := "req-metrics-then-usage-only"
 	defer streamBuffers.Delete(reqIDPreserve)
 	defer streamUsage.Delete(reqIDPreserve)
-	var capPreserve perfResponseCapture
-	_, finalA, errResp := processStreamingResponseWithCapture(reqIDPreserve, frame1, false, &capPreserve)
+	pooled := acquirePerfState()
+	_, finalA, errResp := processStreamingResponseWithCapture(reqIDPreserve, frame1, false, pooled.responseCapture())
 	require.Nil(t, errResp)
 	require.False(t, finalA)
-	require.NotNil(t, capPreserve.engineNative)
+	require.True(t, pooled.capture.hasEngineNative)
 	usageOnlyFrame := []byte("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":6,\"total_tokens\":26}}\ndata: [DONE]\n\n")
-	usageB, finalB, errResp := processStreamingResponseWithCapture(reqIDPreserve, usageOnlyFrame, true, &capPreserve)
+	usageB, finalB, errResp := processStreamingResponseWithCapture(reqIDPreserve, usageOnlyFrame, true, pooled.responseCapture())
 	require.Nil(t, errResp)
 	require.True(t, finalB)
 	require.Equal(t, int64(20), usageB.PromptTokens)
-	require.NotNil(t, capPreserve.engineNative)
-	require.InDelta(t, 10.0, capPreserve.engineNative.TimeToFirstTokenMs, 1e-6)
-	require.InDelta(t, 40.0, capPreserve.engineNative.GenerationTimeMs, 1e-6)
+	require.True(t, pooled.capture.hasEngineNative)
+	require.InDelta(t, 10.0, pooled.capture.engineNative.TimeToFirstTokenMs, 1e-6)
+	require.InDelta(t, 40.0, pooled.capture.engineNative.GenerationTimeMs, 1e-6)
+
+	// Copy capture by value before releasing pooled state; clearing pooled state must not mutate the copy.
+	copied := pooled.capture
+	releasePerfState(pooled)
+	require.True(t, copied.hasEngineNative)
+	require.InDelta(t, 10.0, copied.engineNative.TimeToFirstTokenMs, 1e-6)
+
+	// Fresh stream reusing cleared state must not inherit previous engineNative metrics.
+	reqIDFresh := "req-fresh-pooled-usage-only"
+	defer streamBuffers.Delete(reqIDFresh)
+	defer streamUsage.Delete(reqIDFresh)
+	fresh := acquirePerfState()
+	defer releasePerfState(fresh)
+	require.False(t, fresh.capture.hasEngineNative)
+	usageFresh, finalFresh, errResp := processStreamingResponseWithCapture(reqIDFresh, usageOnlyFrame, true, fresh.responseCapture())
+	require.Nil(t, errResp)
+	require.True(t, finalFresh)
+	require.Equal(t, int64(20), usageFresh.PromptTokens)
+	require.False(t, fresh.capture.hasEngineNative)
+	require.Zero(t, fresh.capture.engineNative)
 
 	// Anthropic message_delta must also retain previously captured engineNative metrics.
 	reqIDAnth := "req-metrics-then-anthropic-delta"
@@ -912,7 +933,7 @@ func TestShouldScanStreamingChunk_SinglePassSemantics(t *testing.T) {
 	require.Nil(t, errResp)
 	require.True(t, finalC)
 	require.Equal(t, int64(9), usageC.CompletionTokens)
-	require.NotNil(t, capAnth.engineNative)
+	require.True(t, capAnth.hasEngineNative)
 	require.InDelta(t, 10.0, capAnth.engineNative.TimeToFirstTokenMs, 1e-6)
 }
 
@@ -944,48 +965,47 @@ func TestObservePerfStreamingChunk_ScanDoneEdgeCases(t *testing.T) {
 
 	t.Run("unsampled no-sink stops after reasoning-only first output", func(t *testing.T) {
 		p := &perfState{sampledSet: true, sampled: false, trackLastOutput: false, sinkSampled: false}
-		require.False(t, s.observePerfStreamingChunk(p, rctx, roleChunk, false, t1))
+		s.observePerfStreamingChunk(p, rctx, roleChunk, false, t1)
 		require.False(t, p.scanDone)
-		require.True(t, s.observePerfStreamingChunk(p, rctx, reasonChunk, false, t2))
+		s.observePerfStreamingChunk(p, rctx, reasonChunk, false, t2)
 		require.True(t, p.scanDone)
 		require.Equal(t, t2, p.firstGeneratedOutputTime)
 		require.True(t, p.firstVisibleContentTime.IsZero())
-		// Subsequent call short-circuits immediately.
-		require.True(t, s.observePerfStreamingChunk(p, rctx, visChunk1, false, t3))
+		// Subsequent call short-circuits immediately via perfState.scanDone.
+		s.observePerfStreamingChunk(p, rctx, visChunk1, false, t3)
+		require.True(t, p.scanDone)
 		require.True(t, p.firstVisibleContentTime.IsZero())
 	})
 
 	t.Run("sampled sink stays armed until delayed visible content arrives", func(t *testing.T) {
 		p := &perfState{sampledSet: true, sampled: true, trackLastOutput: false, sinkSampled: true}
-		require.False(t, s.observePerfStreamingChunk(p, rctx, reasonChunk, false, t1))
+		s.observePerfStreamingChunk(p, rctx, reasonChunk, false, t1)
 		require.False(t, p.scanDone)
 		require.Equal(t, t1, p.firstGeneratedOutputTime)
 		require.True(t, p.firstVisibleContentTime.IsZero())
 
-		require.True(t, s.observePerfStreamingChunk(p, rctx, visChunk1, false, t2))
+		s.observePerfStreamingChunk(p, rctx, visChunk1, false, t2)
 		require.True(t, p.scanDone)
 		require.Equal(t, t2, p.firstVisibleContentTime)
 	})
 
 	t.Run("trackLastOutput or pairedValidationMode never sets scanDone", func(t *testing.T) {
 		p := &perfState{sampledSet: true, sampled: true, trackLastOutput: true, sinkSampled: false}
-		require.False(t, s.observePerfStreamingChunk(p, rctx, reasonChunk, false, t1))
-		require.False(t, s.observePerfStreamingChunk(p, rctx, visChunk1, false, t2))
-		require.False(t, s.observePerfStreamingChunk(p, rctx, visChunk2, false, t3))
+		s.observePerfStreamingChunk(p, rctx, reasonChunk, false, t1)
+		s.observePerfStreamingChunk(p, rctx, visChunk1, false, t2)
+		s.observePerfStreamingChunk(p, rctx, visChunk2, false, t3)
 		require.False(t, p.scanDone)
 		require.Equal(t, t1, p.firstGeneratedOutputTime)
 		require.Equal(t, t2, p.firstVisibleContentTime)
 		require.Equal(t, t3, p.lastGeneratedOutputTime)
 
-		// Also verify through handleResponseBody with processState.perfScanDone pointer.
-		scanDone := false
+		// Also verify through handleResponseBody using perfState.scanDone directly.
 		req := &extProcPb.ProcessingRequest{
 			Request: &extProcPb.ProcessingRequest_ResponseBody{
 				ResponseBody: &extProcPb.HttpBody{Body: visChunk2, EndOfStream: false},
 			},
 		}
-		_, _, _ = s.handleResponseBody(context.Background(), rctx, "req-scandone-2", req, utils.User{}, 0, "m1", true, false, nil, p, &scanDone)
-		require.False(t, scanDone)
+		_, _, _ = s.handleResponseBody(context.Background(), rctx, "req-scandone-2", req, utils.User{}, 0, "m1", true, false, nil, p)
 		require.False(t, p.scanDone)
 		require.True(t, p.lastGeneratedOutputTime.After(t3) || p.lastGeneratedOutputTime.Equal(t3))
 	})
@@ -1015,7 +1035,7 @@ func TestExtractUsageCacheDetailsAndEngineMetrics_SinglePass(t *testing.T) {
 	metricsJSON := []byte(`{"metrics" : {"queue_time_ms":-1,"queue_time_ms":9.0,"time_to_first_token_ms":12.5,"time_to_first_token_ms":99.0,"generation_time_ms":50.0}}`)
 	var capEng perfResponseCapture
 	extractEngineNativeMetrics(metricsJSON, &capEng)
-	require.NotNil(t, capEng.engineNative)
+	require.True(t, capEng.hasEngineNative)
 	require.False(t, capEng.engineNative.HasQueueTimeMs)
 	require.True(t, capEng.engineNative.HasTimeToFirstTokenMs)
 	require.InDelta(t, 12.5, capEng.engineNative.TimeToFirstTokenMs, 1e-6)
@@ -1046,4 +1066,15 @@ func BenchmarkShouldScanStreamingChunk(b *testing.B) {
 			shouldScanStreamingChunk(finalChunk, false, capEnabled)
 		}
 	})
+}
+
+func BenchmarkExtractEngineNativeMetrics_FiveFields(b *testing.B) {
+	finalChunk := []byte(`{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,"model":"Qwen/Qwen2.5-3B-Instruct","choices":[],"usage":{"prompt_tokens":256,"completion_tokens":64,"total_tokens":320},"metrics":{"queue_time_ms":1.25,"time_to_first_token_ms":34.5,"time_to_first_content_token_ms":35.1,"generation_time_ms":812.4,"mean_itl_ms":12.89}}`)
+	var cap perfResponseCapture
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		cap = perfResponseCapture{}
+		extractEngineNativeMetrics(finalChunk, &cap)
+	}
 }
