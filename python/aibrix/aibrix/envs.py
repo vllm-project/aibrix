@@ -85,6 +85,7 @@ DOWNLOADER_CHECK_FILE_EXIST = _is_true(os.getenv("DOWNLOADER_CHECK_FILE_EXIST", 
 DOWNLOADER_S3_REGEX = r"^s3://"
 DOWNLOADER_TOS_REGEX = r"^tos://"
 DOWNLOADER_GCS_REGEX = r"^(gcs|gs)://"
+DOWNLOADER_AZURE_REGEX = r"^az://"
 
 # Downloader HuggingFace Envs
 DOWNLOADER_HF_TOKEN = os.getenv("HF_TOKEN")
@@ -104,6 +105,17 @@ DOWNLOADER_AWS_ACCESS_KEY_ID = os.getenv("AWS_ACCESS_KEY_ID")
 DOWNLOADER_AWS_SECRET_ACCESS_KEY = os.getenv("AWS_SECRET_ACCESS_KEY")
 DOWNLOADER_AWS_ENDPOINT_URL = os.getenv("AWS_ENDPOINT_URL")
 DOWNLOADER_AWS_REGION = os.getenv("AWS_REGION")
+
+# Downloader Azure Blob Storage Envs
+DOWNLOADER_AZURE_STORAGE_CONNECTION_STRING = os.getenv(
+    "AZURE_STORAGE_CONNECTION_STRING"
+)
+DOWNLOADER_AZURE_STORAGE_ACCOUNT_NAME = os.getenv("AZURE_STORAGE_ACCOUNT_NAME")
+DOWNLOADER_AZURE_STORAGE_ENDPOINT_SUFFIX = os.getenv(
+    "AZURE_STORAGE_ENDPOINT_SUFFIX", "blob.core.windows.net"
+)
+DOWNLOADER_AZURE_STORAGE_SAS_TOKEN = os.getenv("AZURE_STORAGE_SAS_TOKEN")
+DOWNLOADER_AZURE_STORAGE_ACCOUNT_KEY = os.getenv("AZURE_STORAGE_ACCOUNT_KEY")
 
 # Staged parts read ahead while completing a small-parts multipart upload.
 # Separate from StorageConfig.max_session_concurrency, which bounds a storage

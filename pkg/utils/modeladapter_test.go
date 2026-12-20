@@ -42,6 +42,12 @@ func TestValidateArtifactURL(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
+	// Case 3b: Valid az URL for Azure Blob Storage
+	t.Run("valid az URL", func(t *testing.T) {
+		err := ValidateArtifactURL("az://container/path")
+		assert.NoError(t, err)
+	})
+
 	// Case 4: Valid huggingface URL
 	t.Run("valid huggingface URL", func(t *testing.T) {
 		err := ValidateArtifactURL("huggingface://path/to/model")
