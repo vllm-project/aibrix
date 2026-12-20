@@ -137,8 +137,10 @@ func TestVKEProxyImagesRenderWithVerifiedDigests(t *testing.T) {
 		t.Skip("kubectl not found in PATH, skipping Kustomize render test")
 	}
 
-	expectedEnvoy := vkeMirrorRefFromRelease(t, "envoyproxy/envoy", "aibrix-public-release-cn-beijing.cr.volces.com/aibrix/envoy")
-	expectedGateway := vkeMirrorRefFromRelease(t, "envoyproxy/gateway", "aibrix-public-release-cn-beijing.cr.volces.com/aibrix/gateway")
+	expectedEnvoy := vkeMirrorRefFromRelease(t, "envoyproxy/envoy",
+		"aibrix-public-release-cn-beijing.cr.volces.com/aibrix/envoy")
+	expectedGateway := vkeMirrorRefFromRelease(t, "envoyproxy/gateway",
+		"aibrix-public-release-cn-beijing.cr.volces.com/aibrix/gateway")
 
 	defaultObjects := renderKustomize(t, "../../../config/overlays/vke/default")
 	defaultImages := collectImageRefs(defaultObjects)
