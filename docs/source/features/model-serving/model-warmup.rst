@@ -281,7 +281,9 @@ Labels and annotations
 Scope
 -----
 
-The spec is immutable after creation; create another resource to change an
+Set ``spec.paused`` to ``true`` to stop creating Jobs in Once or Continuous mode. The ``Paused`` condition confirms the change. Existing Jobs can finish, retry Pods or time out. The controller still updates status and cleans up stale Jobs. Set the flag to ``false`` to resume with the remaining retry budget. A completed Once warmup stays terminal.
+
+Except for ``spec.paused``, the spec is immutable after creation; create another resource to change an
 action, selector, or lifecycle policy. Separate pipeline stages, arbitrary lifecycle hooks, workload or
 rollout gating, autoscaler mutation, and workload-derived targets remain out of
 scope. Custom actions are finite Job work, not a general-purpose deployment or

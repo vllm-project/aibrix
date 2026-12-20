@@ -55,8 +55,10 @@ func (w *ModelWarmupWebhook) ValidateCreate(_ context.Context, obj runtime.Objec
 func (w *ModelWarmupWebhook) ValidateUpdate(_ context.Context, oldObj, newObj runtime.Object) (admission.Warnings, error) {
 	oldWarmup := oldObj.(*modelapi.ModelWarmup)
 	newWarmup := newObj.(*modelapi.ModelWarmup)
-	if !equality.Semantic.DeepEqual(oldWarmup.Spec, newWarmup.Spec) {
-		return nil, field.Forbidden(field.NewPath("spec"), "ModelWarmup spec is immutable")
+	oldSpec := oldWarmup.Spec
+	oldSpec.Paused = newWarmup.Spec.Paused
+	if !equality.Semantic.DeepEqual(oldSpec, newWarmup.Spec) {
+		return nil, field.Forbidden(field.NewPath("spec"), "ModelWarmup spec is immutable except for spec.paused")
 	}
 	return nil, validateModelWarmup(newWarmup)
 }

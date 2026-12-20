@@ -265,6 +265,9 @@ func (r *ModelWarmupReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	active := snapshot.ActiveJobs
 	created := make([]*batchv1.Job, 0, len(snapshot.MissingNodes))
 	for _, node := range snapshot.MissingNodes {
+		if warmup.Spec.Paused {
+			break
+		}
 		if active >= policies.parallelism {
 			klog.V(4).InfoS("deferring ModelWarmup target because parallelism is exhausted",
 				"modelWarmup", req.NamespacedName, "node", node, "parallelism", policies.parallelism)
@@ -832,6 +835,10 @@ func (r *ModelWarmupReconciler) updateStatus(
 		desired.Status.Phase = modelv1alpha1.ModelWarmupFailed
 		setCompletionTime(desired, now)
 		setCondition(desired, "Degraded", metav1.ConditionTrue, limitReason, limitMessage, now)
+	} else if desired.Spec.Paused && active == 0 && (pending > 0 || desired.Status.DesiredNodes == 0) {
+		desired.Status.Phase = modelv1alpha1.ModelWarmupPending
+		desired.Status.CompletionTime = nil
+		setCondition(desired, "Progressing", metav1.ConditionFalse, "Paused", "Creation of new warmup Jobs is paused", now)
 	} else if desired.Status.DesiredNodes == 0 {
 		desired.Status.Phase = modelv1alpha1.ModelWarmupPending
 		desired.Status.CompletionTime = nil
@@ -884,6 +891,8 @@ func (r *ModelWarmupReconciler) updateStatus(
 		if err := r.applyFinishedJobTTL(ctx, desired, revision, ttlJobs); err != nil {
 			return ctrl.Result{}, err
 		}
+	} else {
+		updatePauseCondition(w, desired, now)
 	}
 	if modelWarmupStatusEqual(w.Status, desired.Status) {
 		return ctrl.Result{}, nil
@@ -895,6 +904,28 @@ func (r *ModelWarmupReconciler) updateStatus(
 	}
 	desired.DeepCopyInto(w)
 	return ctrl.Result{}, nil
+}
+
+// Both modes rebuild their lifecycle conditions before reporting pause state.
+func updatePauseCondition(current, desired *modelv1alpha1.ModelWarmup, now time.Time) {
+	previous := meta.FindStatusCondition(current.Status.Conditions, "Paused")
+	if previous == nil && !desired.Spec.Paused {
+		return
+	}
+	condition := metav1.Condition{
+		Type: "Paused", Status: metav1.ConditionFalse, Reason: "Resumed",
+		Message: "Job creation is enabled", ObservedGeneration: desired.Generation,
+		LastTransitionTime: metav1.NewTime(now),
+	}
+	if desired.Spec.Paused {
+		condition.Status = metav1.ConditionTrue
+		condition.Reason = "UserRequested"
+		condition.Message = "Creation of new warmup Jobs is paused"
+	}
+	if previous != nil && previous.Status == condition.Status {
+		condition.LastTransitionTime = previous.LastTransitionTime
+	}
+	desired.Status.Conditions = append(desired.Status.Conditions, condition)
 }
 
 func successReason(w *modelv1alpha1.ModelWarmup) string {
