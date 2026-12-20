@@ -68,6 +68,10 @@ func mergeFamilyEngines(name string, family *dto.MetricFamily) []*dto.Metric {
 	groups := make(map[string]int, len(family.Metric))
 	engines := make([]int, 0, len(family.Metric))
 	for _, m := range family.Metric {
+		// A positive count from another engine could hide a negative sample from sumPodCounter.
+		if name == HTTPRequestTotal && m.GetCounter().GetValue() < 0 {
+			return family.Metric
+		}
 		key := labelKeyWithoutEngine(m)
 		i, ok := groups[key]
 		if !ok {

@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -112,6 +113,28 @@ func TestEngineMetricsFetcher_VLLMOmniBulkKeepsOmniFamilies(t *testing.T) {
 		require.Contains(t, result.ModelMetrics, "/models/Wan/"+NumRequestsWaiting)
 		assert.Equal(t, 4.0, result.ModelMetrics["/models/Wan/"+NumRequestsWaiting].GetSimpleValue())
 	}
+}
+
+func TestEngineMetricsFetcher_ModelClaimIncludesSupportedPodMetricsOnly(t *testing.T) {
+	server := setupMockServer(`# TYPE http_requests_total counter
+http_requests_total{method="GET",status="2xx",handler="/v1/models"} 3
+# TYPE http_request_duration_seconds histogram
+http_request_duration_seconds_bucket{le="+Inf"} 3
+http_request_duration_seconds_sum 0.6
+http_request_duration_seconds_count 3
+`, http.StatusOK, 0)
+	defer server.Close()
+	endpoint := strings.TrimPrefix(server.URL, "http://")
+
+	result, err := NewEngineMetricsFetcher().FetchModelTypedMetrics(
+		context.Background(), endpoint, EngineNameVLLM, "claim-pod", "model-a", []string{HTTPRequestTotal, HTTPRequestDurationSeconds})
+	require.NoError(t, err)
+	require.Empty(t, result.Errors)
+	require.Len(t, result.Metrics, 1)
+	require.Contains(t, result.Metrics, HTTPRequestTotal)
+	assert.Equal(t, 3.0, result.Metrics[HTTPRequestTotal].GetSimpleValue())
+	assert.Empty(t, result.Metrics[HTTPRequestTotal].GetLabelValues())
+	assert.Empty(t, result.ModelMetrics)
 }
 
 func TestEngineMetricsFetcher_VLLMOmniPreferenceDoesNotApplyToModelClaim(t *testing.T) {
@@ -771,6 +794,88 @@ func TestEngineMetricsFetcher_FetchAllTypedMetrics_SleepStateLabelFilter(t *test
 		assert.Equal(t, 0.0, result.ModelMetrics[key].GetSimpleValue(),
 			"discard_all=1 folding in last must not read as awake=1: the engine is asleep at level 2")
 	})
+}
+
+func TestEngineMetricsFetcher_RejectsInvalidHTTPCounts(t *testing.T) {
+	for _, tc := range []struct{ first, second string }{
+		{"10", "-1"}, {"10", "NaN"}, {"10", "+Inf"}, {"10", "-Inf"}, {"1e308", "1e308"},
+	} {
+		t.Run(tc.second, func(t *testing.T) {
+			server := setupMockServer(fmt.Sprintf(`# TYPE http_requests_total counter
+http_requests_total{engine="0",method="GET",handler="/v1/models"} %s
+http_requests_total{engine="1",method="GET",handler="/v1/models"} %s
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{model_name="model-a"} 4
+`, tc.first, tc.second), http.StatusOK, 0)
+			defer server.Close()
+			result, err := NewEngineMetricsFetcher().FetchAllTypedMetrics(context.Background(),
+				strings.TrimPrefix(server.URL, "http://"), EngineNameVLLM, "test-pod", []string{HTTPRequestTotal, NumRequestsWaiting})
+			require.NoError(t, err)
+			require.Len(t, result.Errors, 1)
+			assert.ErrorContains(t, result.Errors[0], HTTPRequestTotal)
+			assert.NotContains(t, result.Metrics, HTTPRequestTotal)
+			require.Contains(t, result.ModelMetrics, "model-a/"+NumRequestsWaiting)
+			assert.Equal(t, 4.0, result.ModelMetrics["model-a/"+NumRequestsWaiting].GetSimpleValue())
+		})
+	}
+}
+
+func TestSumPodCounterRejectsNilFamily(t *testing.T) {
+	_, err := sumPodCounter(nil)
+	require.EqualError(t, err, "nil metric family")
+}
+
+func TestEngineMetricsFetcher_HTTPRequestTotalIsPodWide(t *testing.T) {
+	const (
+		header = "# TYPE http_requests_total counter\n"
+		chat   = `http_requests_total{method="POST",status="2xx",handler="/v1/chat/completions"} `
+		failed = `http_requests_total{method="POST",status="5xx",handler="/v1/chat/completions"} 20` + "\n"
+		models = `http_requests_total{method="GET",status="2xx",handler="/v1/models"} 500` + "\n"
+	)
+	var payload atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, payload.Load())
+	}))
+	defer server.Close()
+	endpoint := strings.TrimPrefix(server.URL, "http://")
+	fetcher := NewEngineMetricsFetcherWithConfig(EngineMetricsFetcherConfig{Timeout: time.Second})
+	for _, tc := range []struct {
+		name, series string
+		want         float64
+	}{
+		{"single", chat + "3\n", 3},
+		{"multiple", chat + "1000\n" + failed + models, 1520},
+		{"unchanged", chat + "1000\n" + failed + models, 1520},
+		{"increased", chat + "1005\n" + failed + models, 1525},
+		{"reversed", models + failed + chat + "1000\n", 1520},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload.Store(header + tc.series)
+			result, err := fetcher.FetchAllTypedMetrics(context.Background(), endpoint, EngineNameVLLM, "test-pod", []string{HTTPRequestTotal})
+			require.NoError(t, err)
+			require.Empty(t, result.Errors)
+			require.Contains(t, result.Metrics, HTTPRequestTotal)
+			assert.Equal(t, tc.want, result.Metrics[HTTPRequestTotal].GetSimpleValue())
+			assert.Empty(t, result.Metrics[HTTPRequestTotal].GetLabelValues())
+			assert.Empty(t, result.ModelMetrics)
+		})
+	}
+}
+
+func TestEngineMetricsFetcher_MissingHTTPRequestTotalKeepsOtherMetrics(t *testing.T) {
+	server := setupMockServer(`# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{model_name="model-a"} 4
+`, http.StatusOK, 0)
+	defer server.Close()
+
+	result, err := NewEngineMetricsFetcher().FetchAllTypedMetrics(
+		context.Background(), strings.TrimPrefix(server.URL, "http://"), EngineNameVLLM, "test-pod", []string{HTTPRequestTotal, NumRequestsWaiting})
+	require.NoError(t, err)
+	require.Len(t, result.Errors, 1)
+	assert.ErrorContains(t, result.Errors[0], HTTPRequestTotal)
+	assert.NotContains(t, result.Metrics, HTTPRequestTotal)
+	require.Contains(t, result.ModelMetrics, "model-a/"+NumRequestsWaiting)
+	assert.Equal(t, 4.0, result.ModelMetrics["model-a/"+NumRequestsWaiting].GetSimpleValue())
 }
 
 func TestEngineMetricsFetcher_FetchAllTypedMetrics(t *testing.T) {
