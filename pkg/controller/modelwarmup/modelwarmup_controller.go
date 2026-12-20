@@ -840,7 +840,7 @@ func (r *ModelWarmupReconciler) updateStatus(
 		desired.Status.Phase = modelv1alpha1.ModelWarmupFailed
 		setCompletionTime(desired, now)
 		setCondition(desired, "Degraded", metav1.ConditionTrue, limitReason, limitMessage, now)
-	} else if desired.Spec.Paused && active == 0 && (pending > 0 || desired.Status.DesiredNodes == 0) {
+	} else if oncePendingWhilePaused(desired, pending) {
 		desired.Status.Phase = modelv1alpha1.ModelWarmupPending
 		desired.Status.CompletionTime = nil
 		setCondition(desired, "Progressing", metav1.ConditionFalse, "Paused", "Creation of new warmup Jobs is paused", now)
@@ -909,6 +909,11 @@ func (r *ModelWarmupReconciler) updateStatus(
 	}
 	desired.DeepCopyInto(w)
 	return ctrl.Result{}, nil
+}
+
+// A paused Once warmup can still finish when all targets have settled.
+func oncePendingWhilePaused(w *modelv1alpha1.ModelWarmup, pending int32) bool {
+	return w.Spec.Paused && w.Status.ActiveNodes == 0 && (pending > 0 || w.Status.DesiredNodes == 0)
 }
 
 // Both modes rebuild their lifecycle conditions before reporting pause state.
