@@ -1,0 +1,37 @@
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: wan-t2v-gateway
+  namespace: default
+spec:
+  from:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      namespace: aibrix-system
+  to:
+    - group: ""
+      kind: Service
+      name: wan-t2v
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: wan-t2v-router
+  namespace: aibrix-system
+spec:
+  parentRefs:
+    - name: aibrix-eg
+  rules:
+    - matches:
+        - path:
+            type: Exact
+            value: /v1/videos/sync
+          headers:
+            - name: model
+              value: wan-t2v
+      backendRefs:
+        - name: wan-t2v
+          namespace: default
+          port: 8000
+      timeouts:
+        request: 600s

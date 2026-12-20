@@ -1,0 +1,11 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: default
+resources:
+  - wan2-1-t2v-1-3b.yaml
+configMapGenerator:
+  - name: wan-egd-config
+    files:
+      - egd.yaml
+generatorOptions:
+  disableNameSuffixHash: true
