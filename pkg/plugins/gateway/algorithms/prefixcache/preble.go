@@ -81,6 +81,12 @@ type prefixCachePrebleRouter struct {
 	podsMu         sync.RWMutex
 	// podKeys is the pod set last applied by syncPodSet.
 	podKeys map[string]struct{}
+
+	// stop and done drive the eviction loop started by NewPrefixCachePrebleRouter.
+	// Both are nil for a router built without the loop.
+	stop      chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
 // Find all prefix matches with their depths
@@ -267,7 +273,8 @@ func NewPrefixCachePrebleRouter() (types.Router, error) {
 		podAllocations: make(map[*prefixcacheindexer.TreeNode]map[int]bool),
 	}
 
-	// Start eviction ticker
+	router.stop = make(chan struct{})
+	router.done = make(chan struct{})
 	go router.evictionLoop()
 
 	return router, nil
@@ -341,10 +348,31 @@ func (h *SlidingWindowHistogram) removeEntryLocked(entry histogramEntry) {
 }
 
 func (p *prefixCachePrebleRouter) evictionLoop() {
+	defer close(p.done)
 	ticker := time.NewTicker(evictionLoopInterval)
-	for range ticker.C {
-		p.maintain()
+	defer ticker.Stop()
+	for {
+		select {
+		case <-p.stop:
+			return
+		case <-ticker.C:
+			p.maintain()
+		}
 	}
+}
+
+// Close stops the eviction loop and waits for it to exit. It is safe to call
+// more than once and from several goroutines. Routing keeps working after
+// Close, but pod membership and eviction are no longer maintained.
+func (p *prefixCachePrebleRouter) Close() error {
+	p.closeOnce.Do(func() {
+		if p.stop == nil {
+			return
+		}
+		close(p.stop)
+		<-p.done
+	})
+	return nil
 }
 
 // maintain runs one pass of periodic upkeep: it syncs pod membership, evicts

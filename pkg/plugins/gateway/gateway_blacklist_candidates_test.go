@@ -72,6 +72,7 @@ func newCandidateBlacklistFleet(t *testing.T, n, k int) *candidateBlacklistFleet
 	store := cache.InitWithPods(cache.New(nil, nil, nil), pods, "m")
 	rm := routing.NewRouterManagerWithCache(store)
 	rm.Init()
+	t.Cleanup(func() { _ = rm.Close() })
 	raw := json.RawMessage(fmt.Sprintf(`{"candidate":{"k":%d}}`, k))
 	return &candidateBlacklistFleet{
 		t:       t,
@@ -228,6 +229,7 @@ func Test_selectTargetPod_BlacklistFiltersAheadOfReplicaInflight(t *testing.T) {
 	// happened to register.
 	manager := routing.NewRouterManagerWithCache(mockCache)
 	manager.Init()
+	t.Cleanup(func() { _ = manager.Close() })
 	s := &Server{cache: mockCache, routerManager: manager, podBlacklist: blacklist.PodBlacklist{}}
 	tripBreaker(&s.podBlacklist, excluded)
 	require.True(t, s.podBlacklist.IsBlacklisted(excluded))
@@ -412,6 +414,7 @@ func newLoadedCandidateBlacklistFleet(t *testing.T, n, k, blacklistedPct int) (*
 	store = cache.InitWithPodsModelMetrics(store, podMetrics)
 	rm := routing.NewRouterManagerWithCache(store)
 	rm.Init()
+	t.Cleanup(func() { _ = rm.Close() })
 	raw := json.RawMessage(fmt.Sprintf(`{"candidate":{"k":%d}}`, k))
 	f := &candidateBlacklistFleet{
 		t:       t,

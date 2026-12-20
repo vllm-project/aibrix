@@ -105,13 +105,16 @@ type Server struct {
 	modelListMode       ModelListMode
 	verifyModelList     bool
 	routerManager       *routing.RouterManager
-	inFlightObserver    func(int)
-	wakeRequester       modelclaim.ModelWakeRequester
-	httpServer          *http.Server
-	httprouteCache      sync.Map
-	httprouteCacheTTL   time.Duration
-	httprouteErrorTTL   time.Duration
-	httprouteSFGroup    singleflight.Group
+	// ownsRouterManager is set when the server built routerManager itself. An
+	// injected or process-wide manager is closed by whoever owns it.
+	ownsRouterManager bool
+	inFlightObserver  func(int)
+	wakeRequester     modelclaim.ModelWakeRequester
+	httpServer        *http.Server
+	httprouteCache    sync.Map
+	httprouteCacheTTL time.Duration
+	httprouteErrorTTL time.Duration
+	httprouteSFGroup  singleflight.Group
 	// httprouteStaleLogged maps model -> last HTTPRoute generation logged as stale.
 	httprouteStaleLogged sync.Map
 	// asyncJobs resolves the public job ids handed out for asynchronous APIs
@@ -407,9 +410,11 @@ func NewServerWithOptions(redisClient *redis.Client, client kubernetes.Interface
 	}
 
 	routerManager := options.RouterManager
+	ownsRouterManager := false
 	if routerManager == nil {
 		if options.Cache != nil {
 			routerManager = routing.NewRouterManagerWithCache(c)
+			ownsRouterManager = true
 		} else {
 			routerManager = routing.DefaultRouterManager()
 		}
@@ -418,6 +423,9 @@ func NewServerWithOptions(redisClient *redis.Client, client kubernetes.Interface
 	// manager the server uses.
 	routerManager.Init()
 	if err := routerManager.InitializationError(routing.RouterExternal); err != nil && !errors.Is(err, routing.ErrExternalRouterDisabled) {
+		if ownsRouterManager {
+			_ = routerManager.Close()
+		}
 		panic(fmt.Errorf("invalid external router configuration: %w", err))
 	}
 
@@ -438,6 +446,7 @@ func NewServerWithOptions(redisClient *redis.Client, client kubernetes.Interface
 		modelListMode:       mode,
 		verifyModelList:     options.VerifyModelList,
 		routerManager:       routerManager,
+		ownsRouterManager:   ownsRouterManager,
 		inFlightObserver:    options.InFlightObserver,
 		wakeRequester:       modelclaim.NewRuntimeModelWakeRequester(nil, modelclaim.DefaultModelClaimRuntimePort, client),
 		httprouteCacheTTL:   httpRouteCacheTTL(),
@@ -1644,6 +1653,11 @@ func (s *Server) Shutdown() {
 		}
 	}
 	s.perfCollector.Close()
+	if s.ownsRouterManager {
+		if err := s.routerManager.Close(); err != nil {
+			klog.ErrorS(err, "Error closing router manager")
+		}
+	}
 }
 
 func (s *Server) responseErrorProcessing(ctx context.Context, routingCtx *types.RoutingContext, resp *extProcPb.ProcessingResponse, respErrorCode int,

@@ -100,6 +100,7 @@ func TestSelectTargetPod_RedisCommandsPerDecision(t *testing.T) {
 	store := cache.InitWithPods(cache.New(client, nil, nil), pods, "m")
 	rm := routing.NewRouterManagerWithCache(store)
 	rm.Init()
+	t.Cleanup(func() { _ = rm.Close() })
 	s := &Server{cache: store, routerManager: rm}
 
 	route := func(name string, inflight int64, routingConfig string) int {
@@ -650,6 +651,7 @@ func TestSelectTargetPod_PDInflightAllDecodeSaturatedReturns429(t *testing.T) {
 	t.Cleanup(store.Close)
 	rm := routing.NewRouterManagerWithCache(store)
 	rm.Init()
+	t.Cleanup(func() { _ = rm.Close() })
 	s := &Server{cache: store, routerManager: rm}
 
 	newCtx := func(reqID string) *types.RoutingContext {
@@ -812,6 +814,7 @@ func TestSelectTargetPod_PDInflightNotReadyFleetPreservesNotReadyError(t *testin
 			t.Cleanup(store.Close)
 			rm := routing.NewRouterManagerWithCache(store)
 			rm.Init()
+			t.Cleanup(func() { _ = rm.Close() })
 			s := &Server{cache: store, routerManager: rm}
 
 			ctx := types.NewRoutingContext(context.Background(), routing.RouterPD, model, "hello", "req-not-ready", "user")
@@ -882,6 +885,7 @@ func TestSelectTargetPod_PDInflightCombinedSpillover(t *testing.T) {
 		t.Cleanup(store.Close)
 		rm := routing.NewRouterManagerWithCache(store)
 		rm.Init()
+		t.Cleanup(func() { _ = rm.Close() })
 		s := &Server{cache: store, routerManager: rm}
 
 		// Saturate decode-0 via a real prior request count.
@@ -911,6 +915,7 @@ func TestSelectTargetPod_PDInflightCombinedSpillover(t *testing.T) {
 		t.Cleanup(store.Close)
 		rm := routing.NewRouterManagerWithCache(store)
 		rm.Init()
+		t.Cleanup(func() { _ = rm.Close() })
 		s := &Server{cache: store, routerManager: rm}
 
 		for _, target := range []*v1.Pod{decodePod, combinedPod} {
@@ -971,6 +976,7 @@ func TestSelectTargetPod_PDInflightMultiBucketSuitability(t *testing.T) {
 		t.Cleanup(store.Close)
 		rm := routing.NewRouterManagerWithCache(store)
 		rm.Init()
+		t.Cleanup(func() { _ = rm.Close() })
 		s := &Server{cache: store, routerManager: rm}
 
 		// Saturate only decode-short (1/1); decode-long and combined-long remain idle (0/1).
@@ -1009,6 +1015,7 @@ func TestSelectTargetPod_PDInflightMultiBucketSuitability(t *testing.T) {
 		t.Cleanup(store.Close)
 		rm := routing.NewRouterManagerWithCache(store)
 		rm.Init()
+		t.Cleanup(func() { _ = rm.Close() })
 		s := &Server{cache: store, routerManager: rm}
 
 		// Empty message gives prompt length 0, outside [1, 100] and [101, 4096].
@@ -1055,6 +1062,7 @@ func TestSelectTargetPod_PDInflightMultiBucketSuitability(t *testing.T) {
 		t.Cleanup(store.Close)
 		rm := routing.NewRouterManagerWithCache(store)
 		rm.Init()
+		t.Cleanup(func() { _ = rm.Close() })
 		s := &Server{cache: store, routerManager: rm}
 
 		// Saturate decode-short (1/1); combined-short remains idle (0/1).
@@ -1101,6 +1109,7 @@ func TestSelectTargetPod_PDInflightMultiBucketSuitability(t *testing.T) {
 		t.Cleanup(store.Close)
 		rm := routing.NewRouterManagerWithCache(store)
 		rm.Init()
+		t.Cleanup(func() { _ = rm.Close() })
 		s := &Server{cache: store, routerManager: rm}
 
 		satCtx := types.NewRoutingContext(context.Background(), routing.RouterPD, model, "seed", "req-seed-mixed-rs", "user")
@@ -1596,6 +1605,7 @@ func Test_selectTargetPod_ReplicaInflightSaturated(t *testing.T) {
 	// which only knows the strategies some other test happened to register.
 	manager := routing.NewRouterManagerWithCache(mockCache)
 	manager.Init()
+	t.Cleanup(func() { _ = manager.Close() })
 	s := &Server{cache: mockCache, routerManager: manager}
 
 	routingCtx := types.NewRoutingContext(context.Background(), routing.RouterLeastRequest, "m", "", "r1", "")
@@ -1862,6 +1872,7 @@ func TestHandleRequestBody_ReplicaInflight429RoutingHeaders(t *testing.T) {
 			if tc.leastRequest {
 				s.routerManager = routing.NewRouterManagerWithCache(mockCache)
 				s.routerManager.Init()
+				t.Cleanup(func() { _ = s.routerManager.Close() })
 			}
 			routingCtx := types.NewRoutingContext(context.Background(), "", "", "", "req-1", "u")
 			routingCtx.ReqPath = PathChatCompletions

@@ -967,6 +967,7 @@ func TestNewServerWithOptionsUsesInjectedCache(t *testing.T) {
 	injected := &MockCache{}
 
 	server := NewServerWithOptions(nil, nil, nil, ServerOptions{Cache: injected})
+	t.Cleanup(server.Shutdown)
 	if server.cache != injected {
 		t.Fatalf("NewServerWithOptions() cache = %p, want injected cache %p", server.cache, injected)
 	}
@@ -975,6 +976,44 @@ func TestNewServerWithOptionsUsesInjectedCache(t *testing.T) {
 	}
 	assertProductionStrategiesRegistered(t, server)
 }
+
+func TestServerShutdownClosesOnlyAManagerItCreated(t *testing.T) {
+	cache.InitForTest()
+	injected := routing.NewRouterManagerWithDefaults()
+	var built *closeCounter
+	injected.Register("closable", func() (types.Router, error) {
+		built = &closeCounter{}
+		return built, nil
+	})
+
+	// Two servers share one injected manager; stopping one leaves it usable.
+	first := NewServerWithOptions(nil, nil, nil, ServerOptions{Cache: &MockCache{}, RouterManager: injected})
+	second := NewServerWithOptions(nil, nil, nil, ServerOptions{Cache: &MockCache{}, RouterManager: injected})
+	t.Cleanup(func() { _ = injected.Close() })
+	first.Shutdown()
+	second.Shutdown()
+	if built.closed.Load() != 0 {
+		t.Fatal("Shutdown closed a router manager the server did not create")
+	}
+
+	// A server that built its own manager closes it.
+	owned := NewServerWithOptions(nil, nil, nil, ServerOptions{Cache: &MockCache{}})
+	owned.routerManager.Register("closable", func() (types.Router, error) {
+		built = &closeCounter{}
+		return built, nil
+	})
+	owned.routerManager.Init()
+	owned.Shutdown()
+	owned.Shutdown()
+	if got := built.closed.Load(); got != 1 {
+		t.Fatalf("owned manager closed its router %d times, want 1", got)
+	}
+}
+
+type closeCounter struct{ closed atomic.Int32 }
+
+func (c *closeCounter) Route(*types.RoutingContext, types.PodList) (string, error) { return "", nil }
+func (c *closeCounter) Close() error                                               { c.closed.Add(1); return nil }
 
 func TestNewServerInitializesGlobalRouterManager(t *testing.T) {
 	cache.InitForTest()
@@ -1851,6 +1890,7 @@ func TestHandleListModelsVerificationFailure(t *testing.T) {
 	server := NewServerWithOptions(nil, nil, nil, ServerOptions{
 		Cache: verified, VerifyModelList: true,
 	})
+	t.Cleanup(server.Shutdown)
 	response := httptest.NewRecorder()
 	server.handleListModels(response, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
 	require.Equal(t, http.StatusServiceUnavailable, response.Code)
@@ -1895,6 +1935,7 @@ func TestHandleListModelsMode(t *testing.T) {
 				Cache:         store,
 				ModelListMode: tc.mode,
 			})
+			t.Cleanup(server.Shutdown)
 			response := httptest.NewRecorder()
 			server.handleListModels(response, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
 			require.Equal(t, http.StatusOK, response.Code)
@@ -1921,6 +1962,7 @@ func TestHandleListModelsReadyPodsEmpty(t *testing.T) {
 		Cache:         cache.NewForTest(),
 		ModelListMode: ModelListReadyPods,
 	})
+	t.Cleanup(server.Shutdown)
 	response := httptest.NewRecorder()
 	server.handleListModels(response, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
 	require.Equal(t, http.StatusOK, response.Code)
@@ -2594,6 +2636,7 @@ func TestSelectTargetPod_PreservesSharedSnapshotOrderConcurrent(t *testing.T) {
 			store := cache.InitWithPods(cache.New(nil, nil, nil), pods, "m")
 			rm := routing.NewRouterManagerWithCache(store)
 			rm.Init()
+			t.Cleanup(func() { _ = rm.Close() })
 			if tc.algorithm == routing.RouterSLOLeastLoad {
 				// Register an exclusive router that reorders readyPodList.All() in
 				// place, mirroring PD's subset shuffles, on the local RouterManager.
@@ -3503,7 +3546,9 @@ func TestModelListGateDuringInitialDiscovery(t *testing.T) {
 	require.Equal(t, http.StatusServiceUnavailable, response.Code)
 	assert.JSONEq(t, `{"error":{"message":"model discovery is unavailable","type":"overloaded_error","code":"service_unavailable","param":null}}`, response.Body.String())
 
-	gate.SetServer(NewServerWithOptions(nil, nil, nil, ServerOptions{Cache: cache.NewForTest()}))
+	server := NewServerWithOptions(nil, nil, nil, ServerOptions{Cache: cache.NewForTest()})
+	t.Cleanup(server.Shutdown)
+	gate.SetServer(server)
 	response = httptest.NewRecorder()
 	gate.handleListModels(response, request)
 	require.Equal(t, http.StatusOK, response.Code)
@@ -4246,6 +4291,7 @@ func TestServerProcess_PerformanceCollectorConservationAndExitPaths(t *testing.T
 	s.perfCollector = pc
 	s.routerManager = routing.NewRouterManagerWithCache(mockCache)
 	s.routerManager.Init()
+	t.Cleanup(func() { _ = s.routerManager.Close() })
 	defer pc.Close()
 
 	makeReqHeaders := func(path, strategy string) *extProcPb.ProcessingRequest {
@@ -4509,6 +4555,7 @@ func TestServerProcess_PerformanceCollectorEdgeCases(t *testing.T) {
 	s.perfCollector = pc
 	s.routerManager = routing.NewRouterManagerWithCache(mockCache)
 	s.routerManager.Init()
+	t.Cleanup(func() { _ = s.routerManager.Close() })
 	defer pc.Close()
 
 	makeReqHeaders := func(path, strategy string) *extProcPb.ProcessingRequest {
@@ -5107,6 +5154,7 @@ func TestServerProcess_CachedTokensAndEngineNativeEndToEnd(t *testing.T) {
 	s.perfCollector = pc
 	s.routerManager = routing.NewRouterManagerWithCache(mockCache)
 	s.routerManager.Init()
+	t.Cleanup(func() { _ = s.routerManager.Close() })
 
 	makeReqHeaders := func(path string) *extProcPb.ProcessingRequest {
 		return &extProcPb.ProcessingRequest{

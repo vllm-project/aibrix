@@ -564,6 +564,7 @@ func TestSelectTargetPod_PDCandidateStageBoundsRedisFanoutAtN500(t *testing.T) {
 			t.Cleanup(store.Close)
 			rm := routing.NewRouterManagerWithCache(store)
 			rm.Init()
+			t.Cleanup(func() { _ = rm.Close() })
 			s := &Server{cache: store, routerManager: rm}
 
 			raw := json.RawMessage(tc.routingConfig)
@@ -616,6 +617,7 @@ func TestSelectTargetPod_PDCandidateStageInflightScope429AndBucketing(t *testing
 		t.Cleanup(store.Close)
 		rm := routing.NewRouterManagerWithCache(store)
 		rm.Init()
+		t.Cleanup(func() { _ = rm.Close() })
 		s := &Server{cache: store, routerManager: rm}
 
 		// Saturate every decode pod at cap=1.
@@ -674,6 +676,7 @@ func TestSelectTargetPod_PDCandidateStageInflightScope429AndBucketing(t *testing
 		t.Cleanup(store.Close)
 		rm := routing.NewRouterManagerWithCache(store)
 		rm.Init()
+		t.Cleanup(func() { _ = rm.Close() })
 		s := &Server{cache: store, routerManager: rm}
 
 		raw := json.RawMessage(`{"promptLengthBucketing":true,"candidate":{"k":8}}`)
@@ -710,6 +713,7 @@ func TestSelectTargetPod_PDCandidateStageInflightScope429AndBucketing(t *testing
 		t.Cleanup(store.Close)
 		rm := routing.NewRouterManagerWithCache(store)
 		rm.Init()
+		t.Cleanup(func() { _ = rm.Close() })
 		s := &Server{cache: store, routerManager: rm}
 
 		raw := json.RawMessage(`{"promptLengthBucketing":true,"candidate":{"k":4}}`)
@@ -746,6 +750,7 @@ func TestSelectTargetPod_PDCandidateStageInflightScope429AndBucketing(t *testing
 		t.Cleanup(store.Close)
 		rm := routing.NewRouterManagerWithCache(store)
 		rm.Init()
+		t.Cleanup(func() { _ = rm.Close() })
 		s := &Server{cache: store, routerManager: rm}
 
 		raw := json.RawMessage(`{"decodeScorePolicy":"invalid_policy","candidate":{"k":64}}`)
@@ -780,6 +785,7 @@ func TestSelectTargetPod_PDCandidateStageInflightScope429AndBucketing(t *testing
 		t.Cleanup(store.Close)
 		rm := routing.NewRouterManagerWithCache(store)
 		rm.Init()
+		t.Cleanup(func() { _ = rm.Close() })
 		s := &Server{cache: store, routerManager: rm}
 
 		// Part A: Saturate 16 of 20 decodes via this gateway's store (known to local approx).
@@ -832,6 +838,7 @@ func TestSelectTargetPod_PDCandidateStageInflightScope429AndBucketing(t *testing
 		t.Cleanup(store2.Close)
 		rm2 := routing.NewRouterManagerWithCache(store2)
 		rm2.Init()
+		t.Cleanup(func() { _ = rm2.Close() })
 		s2 := &Server{cache: store2, routerManager: rm2}
 
 		// Register a distinct live peer gateway in aibrix:rrq:gateways (with a fresh ms

@@ -430,6 +430,10 @@ func runGateway() {
 		sig := <-gracefulStop
 		klog.Warningf("signal received: %v, initiating graceful shutdown...", sig)
 		shutdownGateway(s, gatewayServer, healthCheck, gracefulShutdownTimeout)
+		// The server runs on the process-wide manager, which main owns.
+		if err := routing.DefaultRouterManager().Close(); err != nil {
+			klog.Errorf("failed to close router manager: %v", err)
+		}
 		if syncManager != nil {
 			syncManager.Stop()
 		}

@@ -23,6 +23,9 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"runtime"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -752,4 +755,63 @@ func TestPrebleRouteRecordsOnlyAdmittedTarget(t *testing.T) {
 	_, err := r.Route(ctx, pods)
 	require.ErrorIs(t, err, types.ErrTargetReplicaInflightExceeded)
 	assert.Empty(t, r.histogram.timestamps, "a rejected request must not be recorded on any pod")
+}
+
+// countEvictionLoops counts live Preble eviction goroutines in this process.
+func countEvictionLoops() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return strings.Count(string(buf[:n]), "(*prefixCachePrebleRouter).evictionLoop(")
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+}
+
+func TestPrefixCachePrebleRouterCloseStopsEvictionLoop(t *testing.T) {
+	cache.InitForTest()
+	baseline := countEvictionLoops()
+
+	const routers = 5
+	built := make([]*prefixCachePrebleRouter, 0, routers)
+	for i := 0; i < routers; i++ {
+		r, err := NewPrefixCachePrebleRouter()
+		require.NoError(t, err)
+		built = append(built, r.(*prefixCachePrebleRouter))
+		t.Cleanup(func() { _ = r.(*prefixCachePrebleRouter).Close() })
+	}
+	require.Eventually(t, func() bool { return countEvictionLoops() == baseline+routers },
+		5*time.Second, 5*time.Millisecond, "one eviction goroutine per router")
+
+	// Close from several goroutines at once, then again: all must return only
+	// after the loop has exited.
+	var wg sync.WaitGroup
+	for _, r := range built {
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				require.NoError(t, r.Close())
+			}()
+		}
+	}
+	wg.Wait()
+	for _, r := range built {
+		select {
+		case <-r.done:
+		default:
+			t.Fatal("Close returned before the eviction loop exited")
+		}
+		require.NoError(t, r.Close())
+	}
+
+	require.Eventually(t, func() bool { return countEvictionLoops() == baseline },
+		5*time.Second, 5*time.Millisecond, "eviction goroutines still running after Close")
+}
+
+func TestPrefixCachePrebleRouterCloseWithoutLoop(t *testing.T) {
+	r := newTestRouter(10, nil)
+	require.NoError(t, r.Close())
+	require.NoError(t, r.Close())
 }

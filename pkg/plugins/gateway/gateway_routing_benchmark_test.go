@@ -85,6 +85,7 @@ func BenchmarkSelectTargetPod_PrefixCache(b *testing.B) {
 				store := cache.InitWithPods(cache.New(nil, nil, nil), pods, "m")
 				rm := routing.NewRouterManagerWithCache(store)
 				rm.Init()
+				b.Cleanup(func() { _ = rm.Close() })
 				s := &Server{cache: store, routerManager: rm}
 
 				var profile *types.ResolvedConfigProfile
@@ -156,6 +157,7 @@ func BenchmarkSelectTargetPod_RoutableSnapshot(b *testing.B) {
 				store := cache.InitWithPods(cache.New(nil, nil, nil), pods, "m")
 				rm := routing.NewRouterManagerWithCache(store)
 				rm.Init()
+				b.Cleanup(func() { _ = rm.Close() })
 				s := &Server{cache: store, routerManager: rm}
 
 				var profile *types.ResolvedConfigProfile
@@ -219,6 +221,7 @@ func BenchmarkSelectTargetPod_Redis(b *testing.B) {
 		store := cache.InitWithPods(cache.New(client, nil, nil), pods, "m")
 		rm := routing.NewRouterManagerWithCache(store)
 		rm.Init()
+		b.Cleanup(func() { _ = rm.Close() })
 		s := &Server{cache: store, routerManager: rm}
 
 		for _, strategy := range []types.RoutingAlgorithm{least.RouterLeastRequest, routing.RouterLoadBalance, routing.RouterRandom} {
@@ -259,6 +262,7 @@ func BenchmarkSelectTargetPod_BlacklistTracked(b *testing.B) {
 	store := cache.InitWithPods(cache.New(nil, nil, nil), pods, "m")
 	rm := routing.NewRouterManagerWithCache(store)
 	rm.Init()
+	b.Cleanup(func() { _ = rm.Close() })
 	raw := json.RawMessage(`{"candidate":{"k":8}}`)
 	profile := &types.ResolvedConfigProfile{RoutingConfig: raw, Routing: configprofiles.ParseRoutingConfig(raw)}
 

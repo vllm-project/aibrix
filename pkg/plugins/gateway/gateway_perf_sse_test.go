@@ -631,6 +631,7 @@ func TestServerProcess_PerformanceCollector_GatewayObservedAndJSONLSink(t *testi
 		routerManager:       routing.NewRouterManagerWithCache(store),
 	}
 	s.routerManager.Init()
+	t.Cleanup(func() { _ = s.routerManager.Close() })
 
 	makeReqHeaders := func(path string) *extProcPb.ProcessingRequest {
 		return &extProcPb.ProcessingRequest{
