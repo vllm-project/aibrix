@@ -48,6 +48,14 @@ func mergeEngineSeries(families map[string]*dto.MetricFamily) {
 }
 
 func mergeFamilyEngines(name string, family *dto.MetricFamily) []*dto.Metric {
+	// sumPodCounter validates each HTTP sample before summing across all labels.
+	if name == HTTPRequestTotal {
+		return family.Metric
+	}
+	return mergeByEngineLabel(name, family)
+}
+
+func mergeByEngineLabel(name string, family *dto.MetricFamily) []*dto.Metric {
 	switch family.GetType() {
 	case dto.MetricType_GAUGE, dto.MetricType_COUNTER, dto.MetricType_UNTYPED, dto.MetricType_HISTOGRAM:
 	default:

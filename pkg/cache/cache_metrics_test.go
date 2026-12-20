@@ -329,6 +329,46 @@ func TestBuildMetricLabels(t *testing.T) {
 	}, labelValues)
 }
 
+func TestWorkerEmitsHTTPRequestCounterSnapshotsAndHandlesReset(t *testing.T) {
+	_, restore := metrics.SwapDefaultRegistryForTest()
+	t.Cleanup(restore)
+	var count atomic.Int64
+	port := modelClaimMetricsTestPort(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintf(w, `# TYPE http_requests_total counter
+http_requests_total{method="GET",status="2xx",handler="/v1/models"} %d
+http_requests_total{method="POST",status="4xx",handler="/v1/chat/completions"} 1
+`, count.Load())
+	})
+	store, pod, scrape := MetricRecordWorkerForTest(strconv.Itoa(port))
+	for _, total := range []int64{10, 13, 13, 2} {
+		count.Store(total - 1)
+		scrape()
+
+		record, err := store.GetMetricRecordByPod(pod.Name, pod.Namespace, metrics.HTTPRequestTotal)
+		require.NoError(t, err)
+		require.EqualValues(t, total, record.Value.GetSimpleValue())
+		require.Empty(t, record.Value.GetLabelValues())
+		requireHTTPPodCounter(t, pod, "", total)
+	}
+	store.deletePod(pod)
+	require.Nil(t, metricFamilyFromHTTP(t, scrapeGatewayMetrics(t).Body, metrics.HTTPRequestTotal))
+}
+
+func requireHTTPPodCounter(t *testing.T, pod *v1.Pod, model string, total int64) {
+	t.Helper()
+	family := metricFamilyFromHTTP(t, scrapeGatewayMetrics(t).Body, metrics.HTTPRequestTotal)
+	require.NotNil(t, family)
+	require.Len(t, family.Metric, 1)
+	sample := family.Metric[0]
+	require.NotNil(t, sample.Counter)
+	require.EqualValues(t, total, sample.Counter.GetValue())
+	labels := make(map[string]string)
+	for _, pair := range sample.Label {
+		labels[pair.GetName()] = pair.GetValue()
+	}
+	require.Equal(t, metrics.DefaultMetricLabels(pod, &types.RoutingContext{Model: model}), labels)
+}
+
 func TestEmitMetricToPrometheus_GaugeAndCounter(t *testing.T) {
 	var gaugeCalls []struct {
 		name  string
