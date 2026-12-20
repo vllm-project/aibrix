@@ -93,12 +93,9 @@ const (
 	gatewayDigestRef = "envoyproxy/gateway:v1.9.4@" + gatewayDigest
 )
 
-// The mutable-tag finding (review C6) is fixed for every manifest that pulls
-// straight from Docker Hub: those references pin the multi-arch index digest,
-// verified against the registry. The VKE mirror keeps plain tags until the
-// digest-preserving sync in hack/release/sync-dependency-images.sh has run;
-// pinning it earlier could reference a single-arch manifest the mirror never
-// served. The kustomization digest lives on its own field, checked here too.
+// The VKE mirror indexes now match the registry-verified source digests after
+// the digest-preserving sync. Its Kustomize image transformer keeps the version
+// selector and carries the digest separately; guard both representations.
 var envoyDigestPinnedRefs = []struct{ path, ref string }{
 	{"config/dependency/envoy-gateway/kustomization.yaml", "digest: " + gatewayDigest},
 	{"config/dependency/envoy-gateway/envoy_gateway_patch.yaml", gatewayDigestRef},
@@ -106,6 +103,10 @@ var envoyDigestPinnedRefs = []struct{ path, ref string }{
 	{"config/gateway/gateway.yaml", gatewayDigestRef},
 	{"config/overlays/release/envoy_proxy_patch.yaml", envoyDigestRef},
 	{"config/overlays/release/envoy_proxy_patch.yaml", gatewayDigestRef},
+	{"config/overlays/vke/default/envoy_proxy_patch.yaml", "aibrix/envoy:v1.39.6@" + envoyDigest},
+	{"config/overlays/vke/default/envoy_proxy_patch.yaml", "aibrix/gateway:v1.9.4@" + gatewayDigest},
+	{"config/overlays/vke/dependency/envoy_gateway_patch.yaml", "aibrix/gateway:v1.9.4@" + gatewayDigest},
+	{"config/overlays/vke/dependency/kustomization.yaml", "digest: " + gatewayDigest},
 	{"dist/chart/values.yaml", envoyDigestRef},
 	{"dist/chart/values.yaml", gatewayDigestRef},
 	{"deployment/standalone/docker-compose.yml", envoyDigestRef},
@@ -215,7 +216,7 @@ func TestReleasedValuesKeepReleasedProxyPins(t *testing.T) {
 func TestEnvoyMigrationControllerConfig(t *testing.T) {
 	for _, tc := range []struct{ path, image string }{
 		{"config/dependency/envoy-gateway/envoy_gateway_patch.yaml", gatewayDigestRef},
-		{"config/overlays/vke/dependency/envoy_gateway_patch.yaml", "aibrix-public-release-cn-beijing.cr.volces.com/aibrix/gateway:v1.9.4"},
+		{"config/overlays/vke/dependency/envoy_gateway_patch.yaml", "aibrix-public-release-cn-beijing.cr.volces.com/aibrix/gateway:v1.9.4@" + gatewayDigest},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			raw, err := os.ReadFile(filepath.Join("../../../..", tc.path))
