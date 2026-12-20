@@ -175,16 +175,19 @@ Run the curl, Python, and Go examples below from the same shell.
             option.WithAPIKey("OPENAI_API_KEY"),
             option.WithHeader("routing-strategy", "prefix-cache"),
         )
-        chatCompletion, _ := client.Chat.Completions.New(context.TODO(), openai.ChatCompletionNewParams{
+        chatCompletion, err := client.Chat.Completions.New(context.TODO(), openai.ChatCompletionNewParams{
             Messages: []openai.ChatCompletionMessageParamUnion{
                 openai.SystemMessage("You are a helpful assistant."),
                 openai.UserMessage("What is the capital of California?"),
             },
             Model: "deepseek-r1-distill-llama-8b",
         })
+        if err != nil {
+            log.Fatalf("First chat completion failed: %v", err)
+        }
         println(chatCompletion.Choices[0].Message.Content)
 
-        chatCompletion, _ = client.Chat.Completions.New(context.TODO(), openai.ChatCompletionNewParams{
+        chatCompletion, err = client.Chat.Completions.New(context.TODO(), openai.ChatCompletionNewParams{
             Messages: []openai.ChatCompletionMessageParamUnion{
                 openai.SystemMessage("You are a helpful assistant."),
                 openai.UserMessage("What is the capital of California?"),
@@ -193,6 +196,9 @@ Run the curl, Python, and Go examples below from the same shell.
             },
             Model: "deepseek-r1-distill-llama-8b",
         })
+        if err != nil {
+            log.Fatalf("Second chat completion failed: %v", err)
+        }
         println(chatCompletion.Choices[0].Message.Content)
     }
 
