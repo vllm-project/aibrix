@@ -1,0 +1,234 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: wan-master
+  namespace: default
+spec:
+  publishNotReadyAddresses: true
+  selector:
+    storm-service-name: wan-egd
+    role-name: encoder
+  ports:
+    - name: master
+      port: 26000
+      targetPort: master
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: wan-t2v
+  namespace: default
+  labels:
+    model.aibrix.ai/name: wan-t2v
+spec:
+  selector:
+    storm-service-name: wan-egd
+    role-name: encoder
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+---
+apiVersion: orchestration.aibrix.ai/v1alpha1
+kind: StormService
+metadata:
+  name: wan-egd
+  namespace: default
+spec:
+  mode: Pooled
+  replicas: 1
+  selector:
+    matchLabels:
+      app: wan-egd
+  template:
+    metadata:
+      labels:
+        app: wan-egd
+    spec:
+      roles:
+        - name: encoder
+          replicas: 1
+          template:
+            metadata:
+              labels:
+                app: wan-egd
+                model.aibrix.ai/name: wan-t2v
+                model.aibrix.ai/port: '8000'
+            spec:
+              hostIPC: true
+              affinity:
+                podAffinity:
+                  requiredDuringSchedulingIgnoredDuringExecution:
+                    - labelSelector:
+                        matchLabels:
+                          app: wan-egd
+                      topologyKey: kubernetes.io/hostname
+              containers:
+                - name: omni
+                  image: vllm/vllm-omni:v0.32.0@sha256:f713b909f16cf8c7901f17c3aee3f471cbee5fbde5603b7dbe2631630887d7c2
+                  command: [vllm, serve, /weights]
+                  args:
+                    - --omni
+                    - --stage-id=0
+                    - --omni-master-address=$(POD_IP)
+                    - --omni-master-port=26000
+                    - --host=0.0.0.0
+                    - --port=8000
+                    - --served-model-name=wan-t2v
+                    - --init-timeout=1800
+                    - --stage-init-timeout=900
+                    - --deploy-config=/config/egd.yaml
+                  env:
+                    - name: POD_IP
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: status.podIP
+                    - name: HF_HUB_OFFLINE
+                      value: '1'
+                    - name: VLLM_WORKER_MULTIPROC_METHOD
+                      value: spawn
+                  ports:
+                    - name: http
+                      containerPort: 8000
+                    - name: master
+                      containerPort: 26000
+                  resources:
+                    limits:
+                      nvidia.com/gpu: '1'
+                  startupProbe:
+                    httpGet:
+                      path: /health
+                      port: http
+                    periodSeconds: 5
+                    failureThreshold: 360
+                  readinessProbe:
+                    httpGet:
+                      path: /health
+                      port: http
+                    periodSeconds: 5
+                  volumeMounts:
+                    - name: weights
+                      mountPath: /weights
+                      readOnly: true
+                    - name: config
+                      mountPath: /config
+                      readOnly: true
+              runtimeClassName: nvidia
+              volumes:
+                - name: weights
+                  hostPath:
+                    path: /data00/models/Wan2.1-T2V-1.3B-Diffusers
+                    type: Directory
+                - name: config
+                  configMap:
+                    name: wan-egd-config
+        - name: dit
+          replicas: 1
+          template:
+            metadata:
+              labels:
+                app: wan-egd
+            spec:
+              hostIPC: true
+              affinity:
+                podAffinity:
+                  requiredDuringSchedulingIgnoredDuringExecution:
+                    - labelSelector:
+                        matchLabels:
+                          app: wan-egd
+                      topologyKey: kubernetes.io/hostname
+              initContainers:
+                - name: wait-for-master
+                  image: busybox:1.37.0
+                  command: [sh, -ec, 'until nc -w 2 wan-master 26000 </dev/null; do sleep 2; done']
+              containers:
+                - name: omni
+                  image: vllm/vllm-omni:v0.32.0@sha256:f713b909f16cf8c7901f17c3aee3f471cbee5fbde5603b7dbe2631630887d7c2
+                  command: [vllm, serve, /weights]
+                  args:
+                    - --omni
+                    - --headless
+                    - --stage-id=1
+                    - --omni-master-address=wan-master
+                    - --omni-master-port=26000
+                    - --stage-init-timeout=900
+                    - --deploy-config=/config/egd.yaml
+                  resources:
+                    limits:
+                      nvidia.com/gpu: '1'
+                  env:
+                    - name: HF_HUB_OFFLINE
+                      value: '1'
+                    - name: VLLM_WORKER_MULTIPROC_METHOD
+                      value: spawn
+                  volumeMounts:
+                    - name: weights
+                      mountPath: /weights
+                      readOnly: true
+                    - name: config
+                      mountPath: /config
+                      readOnly: true
+              runtimeClassName: nvidia
+              volumes:
+                - name: weights
+                  hostPath:
+                    path: /data00/models/Wan2.1-T2V-1.3B-Diffusers
+                    type: Directory
+                - name: config
+                  configMap:
+                    name: wan-egd-config
+        - name: vae
+          replicas: 1
+          template:
+            metadata:
+              labels:
+                app: wan-egd
+            spec:
+              hostIPC: true
+              affinity:
+                podAffinity:
+                  requiredDuringSchedulingIgnoredDuringExecution:
+                    - labelSelector:
+                        matchLabels:
+                          app: wan-egd
+                      topologyKey: kubernetes.io/hostname
+              initContainers:
+                - name: wait-for-master
+                  image: busybox:1.37.0
+                  command: [sh, -ec, 'until nc -w 2 wan-master 26000 </dev/null; do sleep 2; done']
+              containers:
+                - name: omni
+                  image: vllm/vllm-omni:v0.32.0@sha256:f713b909f16cf8c7901f17c3aee3f471cbee5fbde5603b7dbe2631630887d7c2
+                  command: [vllm, serve, /weights]
+                  args:
+                    - --omni
+                    - --headless
+                    - --stage-id=2
+                    - --omni-master-address=wan-master
+                    - --omni-master-port=26000
+                    - --stage-init-timeout=900
+                    - --deploy-config=/config/egd.yaml
+                  resources:
+                    limits:
+                      nvidia.com/gpu: '1'
+                  env:
+                    - name: HF_HUB_OFFLINE
+                      value: '1'
+                    - name: VLLM_WORKER_MULTIPROC_METHOD
+                      value: spawn
+                  volumeMounts:
+                    - name: weights
+                      mountPath: /weights
+                      readOnly: true
+                    - name: config
+                      mountPath: /config
+                      readOnly: true
+              runtimeClassName: nvidia
+              volumes:
+                - name: weights
+                  hostPath:
+                    path: /data00/models/Wan2.1-T2V-1.3B-Diffusers
+                    type: Directory
+                - name: config
+                  configMap:
+                    name: wan-egd-config
