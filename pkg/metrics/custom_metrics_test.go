@@ -17,7 +17,9 @@ limitations under the License.
 package metrics
 
 import (
+	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"testing"
 
@@ -471,4 +473,75 @@ func TestEngineCounterSnapshots_AtomicUpdateAndConcurrentGather(t *testing.T) {
 	DeleteEngineMetricFromPrometheus(ctx, pod, PromptTokenTotal, extra)
 	_, ok = readCounter()
 	assert.False(t, ok)
+}
+
+func TestCounterSnapshotReuse(t *testing.T) {
+	c := newCounterCollector(testMetricName, testMetricHelp, []string{"pod"})
+	labels := []string{"worker"}
+	c.Set(0, labels...)
+	first := c.data["worker"]
+	c.Set(0, labels...)
+	assert.Same(t, first, c.data["worker"])
+	labels[0] = "other"
+	c.Set(1, "worker")
+	assert.Equal(t, []string{"worker"}, first.labelValues)
+	assert.Zero(t, first.value)
+	assert.Equal(t, 1.0, c.data["worker"].value)
+}
+
+func TestDeleteEngineCounterReorderedLabels(t *testing.T) {
+	_, restore := SwapDefaultRegistryForTest()
+	t.Cleanup(restore)
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "test"}}
+	ctx := &types.RoutingContext{Model: "model"}
+	names, values := buildMetricLabels(pod, ctx, nil)
+	slices.Reverse(names)
+	slices.Reverse(values)
+	SetCounterSnapshotMetric(PromptTokenTotal, testMetricHelp, 1, names, values...)
+	DeleteEngineMetricFromPrometheus(ctx, pod, PromptTokenTotal, nil)
+	assert.Empty(t, customCounterSnapshots[PromptTokenTotal].data)
+}
+
+// One operation covers one counter series per pod over the entire fleet.
+func BenchmarkCounterSnapshots(b *testing.B) {
+	names := []string{"engine_type", "gateway_pod", "lora_adapter", "model", "namespace", "pod", "role", "role_replica_index", "roleset"}
+	for _, n := range []int{100, 1000} {
+		labels := make([][]string, n)
+		for i := range labels {
+			labels[i] = []string{"vllm", "", "", "model-a", "default", fmt.Sprintf("worker-%d", i), "", "", ""}
+		}
+		for _, pattern := range []string{"unchanged", "increasing"} {
+			for _, op := range []string{"update", "collect"} {
+				b.Run(fmt.Sprintf("%d/%s/%s", n, pattern, op), func(b *testing.B) {
+					c := newCounterCollector("engine_tokens_total", "Tokens", names)
+					ch := make(chan prometheus.Metric, n)
+					update := func(value float64) {
+						for _, values := range labels {
+							c.Set(value, values...)
+						}
+					}
+					update(1)
+					b.ReportAllocs()
+					b.ResetTimer()
+					for i := 0; i < b.N; i++ {
+						value := 1.0
+						if pattern == "increasing" {
+							value = float64(i + 2)
+						}
+						if op == "update" {
+							update(value)
+							continue
+						}
+						b.StopTimer()
+						update(value)
+						b.StartTimer()
+						c.Collect(ch)
+						for j := 0; j < n; j++ {
+							<-ch
+						}
+					}
+				})
+			}
+		}
+	}
 }

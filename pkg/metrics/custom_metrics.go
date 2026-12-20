@@ -360,15 +360,17 @@ func (c *counterCollector) Collect(ch chan<- prometheus.Metric) {
 }
 
 func (c *counterCollector) Set(value float64, labelValues ...string) {
-	snapshot := &counterSnapshot{
-		labelValues: append([]string(nil), labelValues...),
-		value:       value,
-	}
 	key := strings.Join(labelValues, "\xff")
 
 	c.mu.Lock()
-	c.data[key] = snapshot
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	if old := c.data[key]; old != nil && old.value == value {
+		return
+	}
+	c.data[key] = &counterSnapshot{
+		labelValues: append([]string(nil), labelValues...),
+		value:       value,
+	}
 }
 
 func (c *counterCollector) Delete(labelValues ...string) {
@@ -632,7 +634,11 @@ func DeleteEngineMetricFromPrometheus(ctx *types.RoutingContext, pod *v1.Pod, na
 		collector := customCounterSnapshots[name]
 		customCounterSnapshotsMu.RUnlock()
 		if collector != nil {
-			collector.Delete(orderedGaugeLabelValues(collector.labelNames, labelNames, labelValues)...)
+			values := labelValues
+			if !slices.Equal(collector.labelNames, labelNames) {
+				values = orderedGaugeLabelValues(collector.labelNames, labelNames, labelValues)
+			}
+			collector.Delete(values...)
 		}
 		customCountersMu.RLock()
 		counter := customCounters[name]
