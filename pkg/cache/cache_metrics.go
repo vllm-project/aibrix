@@ -931,25 +931,18 @@ func (c *Store) syncRunningRequestsGlobally(pod *Pod) {
 }
 
 // runningRequestsEstimate adds the local atomic counter to fresh remote contributions without
-// accessing Redis or the metric cache. An active reader takes precedence over the snapshot;
-// unread reader pods and an uninitialized snapshot withhold the estimate. Once initialized,
-// freshCount excludes expired remote contributions, falling back to the local count.
+// accessing Redis or the metric cache. Withhold the gauge until the first read.
+// Once the entry expires, report only the local count.
 func (c *Store) runningRequestsEstimate(pod *Pod, now time.Time) (float64, bool) {
-	podKey := utils.GeneratePodKey(pod.Namespace, pod.Name)
-	var remoteRunning float64
-	if reader := c.remoteRunningReader.Load(); reader != nil {
-		count, seen := reader.freshCount(podKey, now)
-		if !seen {
-			return 0, false
-		}
-		remoteRunning = float64(count)
-	} else {
-		snap := c.gatewayRemoteRunning.Load()
-		if snap == nil {
-			return 0, false
-		}
-		remoteRunning = float64(snap.freshCount(podKey, now))
+	reader := c.remoteRunningReader.Load()
+	if reader == nil {
+		return 0, false
 	}
+	count, seen := reader.freshCount(utils.GeneratePodKey(pod.Namespace, pod.Name), now)
+	if !seen {
+		return 0, false
+	}
+	remoteRunning := float64(count)
 
 	localRunning := float64(atomic.LoadInt32(&pod.runningRequests))
 	total := localRunning + remoteRunning

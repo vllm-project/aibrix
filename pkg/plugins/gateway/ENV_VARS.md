@@ -291,8 +291,7 @@ directly, which for `prefix-cache` are the holders of the request's longest cach
 strategy that can estimate its score from memory (`types.CandidateScorer`) scores the scout
 without Redis: `prefix-cache` from its prefix index, `load-balance` and `least-request` from this
 gateway's own running counts plus the other gateways' counts from the remote running reader
-(`AIBRIX_REMOTE_RUNNING_READER_ENABLED=true`, default `1s` sweep of `aibrix:rrq:*`; or the gateway
-snapshot refreshed every 100 ms when the reader is disabled), and the `least-*` strategies from
+(default `1s` sweep of `aibrix:rrq:*`), and the `least-*` strategies from
 the scraped metrics they already read.
 These estimates are normalized and weighted exactly as the router blends its scores, the best
 `K/2` scouted pods are kept, ties broken at random, and the other slots go to pods drawn at random
@@ -337,9 +336,9 @@ strategy has none (`random`, `power-of-two`), and `random_estimate_failed` when 
 estimates but none could be computed, which means the stage is running without its ranking, and
 `random_no_ranked_slot` when K = 1 leaves no slot to rank.
 
-By default when Redis is configured (`AIBRIX_REMOTE_RUNNING_READER_ENABLED=true`, #3442), the
+When Redis is configured, the
 estimates and the `realtime_num_requests_running` gauge take the other gateways' counts from the
-`aibrix:rrq:*` hashes instead of from the gateway snapshot. A background reader selects every ready
+`aibrix:rrq:*` hashes. A background reader selects every ready
 pod this gateway knows via `utils.FilterReadyPod` (ready, with IP, non-terminating, non-draining)
 once per `AIBRIX_REMOTE_RUNNING_READER_INTERVAL`. If there are pods to refresh, the sweep issues one
 `ZRANGEBYSCORE` for the live gateways and one `HGETALL` per selected pod that was not refreshed
@@ -359,23 +358,7 @@ progress. Other gateways' fields
 are counted while their heartbeat is within the 3 s liveness window that the exact reads use, so
 when sweeps succeed a crashed gateway's counts stop being picked up by new sweeps within about 3 s
 plus one sweep interval (existing cached entries age out after 3 × the interval from their `readAt`
-if not overwritten). While `AIBRIX_REMOTE_RUNNING_READER_ENABLED=true`, the gateway snapshot sync
-still writes this gateway's `aibrix:pod:*` hashes (so gateways running with the flag off still read
-them during mixed-config rollouts and rollbacks; until those writes are removed in stage (c) of
-#3442, enabling the reader provides fresh remote counts rather than lower Redis write load at large
-fleet scale) while skipping its `SCAN` and cross-gateway
-`HGETALL` read phase. Because the snapshot read phase is skipped, `aibrix_gateway_snapshot_remote_keys`
-and `aibrix_gateway_snapshot_oldest_read_age_seconds` are not registered or emitted while the reader
-is enabled; monitor `aibrix_gateway_remote_running_reader_pods{state}` and
-`aibrix_gateway_remote_running_reader_oldest_read_age_seconds` instead. If
-`AIBRIX_REMOTE_RUNNING_READER_ENABLED` is unset or the empty string, the gateway uses the default
-(`true`). Otherwise the parser trims leading and trailing whitespace and matches values
-case-insensitively. To enable, use `true`/`1`/`t`/`yes`/`y`/`on`/`enabled`/`enable`. To disable
-(rolling back to the gateway snapshot read path), use
-`false`/`0`/`f`/`no`/`n`/`off`/`disabled`/`disable`. A whitespace-only value or an unrecognized
-spelling logs an error and disables the reader (fail-closed), which carries the same large-scale
-snapshot fallback behavior below. Check the startup log line
-`Initializing remote running reader` to confirm it is running.
+if not overwritten).
 `aibrix_gateway_remote_running_reader_pods{state}` counts the pods selected as ready at sweep start
 that remain ready (`utils.FilterReadyPod`) at the end of the sweep by whether their count was read
 within the limit (`fresh`), longer ago (`stale`, not used) or never (`unread`), and
@@ -386,19 +369,18 @@ count in the estimates and skips emission for `realtime_num_requests_running`, w
 still include remote counts (making it appear lighter by the missing remote share). A sustained
 non-zero `stale` gauge means sweeps or exact reads are not reaching every pod within 3 × the
 interval (for example, an interval shorter than one fleet sweep or Redis instability).
-When `AIBRIX_REMOTE_RUNNING_READER_ENABLED` is disabled (`false`/`0`/`off`/`no`/`disabled`) at
-gateway startup, each published snapshot tick instead updates `aibrix_gateway_snapshot_remote_keys{state}`
-(`fresh`, `carried`, `stale` past the 1 s age limit) and
-`aibrix_gateway_snapshot_oldest_read_age_seconds` (at G=8, N >= 2000 fleet scale, snapshot sync may
-time out before publishing its first snapshot, in which case `GetPodsRunningRequestsApprox` falls
-back to local-only counts and `realtime_num_requests_running` skips emission until a snapshot is
-published).
+**Upgrade and rollback (#3442).** Before rolling out this version, run a release with
+#3532 on every gateway and verify that each logs `Initializing remote running reader`.
+Remove any override of `AIBRIX_REMOTE_RUNNING_READER_ENABLED`. This version ignores that
+flag and stops writing `aibrix:pod:*`. Older gateways using snapshot reads will undercount
+requests from upgraded gateways. Keep the reader enabled on rollback until the whole fleet
+is back on a version that writes snapshots. Migrate external consumers before upgrading
+and replace `aibrix_gateway_snapshot_*` dashboards with the reader metrics above.
 
 | Variable | Type | Default | Description | Source |
 |---|---|---|---|---|
 | `AIBRIX_ROUTING_CANDIDATE_K` | int | `64` | Number of ready pods the gate and the router consider: the best half of a 4K-pod scout (plus prefix holders, or the whole ready set when 8K >= N) on the strategies' in-memory estimates, and half drawn at random. Evaluated per model, per request on routable pods (models with K or fewer routable pods bypass the stage unchanged; autoscaling across K switches paths mid-traffic, visible in `aibrix_routing_candidate_selections_total`). Set `0` to disable the candidate stage (opt-out). | [algorithms/candidates.go](algorithms/candidates.go) |
-| `AIBRIX_REMOTE_RUNNING_READER_ENABLED` | bool | `true` | Read the other gateways' running counts for the candidate stage's estimates and the `realtime_num_requests_running` gauge from `aibrix:rrq:*` instead of the gateway snapshot (skipping snapshot `SCAN`/reads while keeping `aibrix:pod:*` writes for mixed rollouts and rollbacks; until stage (c) removes those writes, this provides fresh remote counts rather than lower Redis write load at scale). Accepts the case-insensitive spellings above with surrounding whitespace trimmed; unset or empty uses the default (`true`). Set `false`/`0`/`off`/`no`/`disabled` to roll back to snapshot reads (note: at G=8, N >= 2000 fleet scale, snapshot sync may time out before publishing, falling back to local-only estimates and withholding `realtime_num_requests_running`). Invalid values, including whitespace-only values, log an error and fail closed to disabled (with the same large-scale local-only consequence). Needs Redis. Read at gateway startup. | [cache_remote_running_reader.go](../../cache/cache_remote_running_reader.go) |
-| `AIBRIX_REMOTE_RUNNING_READER_INTERVAL` | duration | `1s` | How often the reader sweeps known ready pods (`utils.FilterReadyPod`) when `AIBRIX_REMOTE_RUNNING_READER_ENABLED=true`; also each sweep's Redis-phase time budget. Clamped to a minimum of `100ms` (with a warning). Pods refreshed within the last half interval are skipped, and a pod's count is used for 3 × this interval after it was read. Read at gateway startup. | [cache_remote_running_reader.go](../../cache/cache_remote_running_reader.go) |
+| `AIBRIX_REMOTE_RUNNING_READER_INTERVAL` | duration | `1s` | How often the reader sweeps known ready pods (`utils.FilterReadyPod`) when Redis is configured; also each sweep's Redis-phase time budget. Clamped to a minimum of `100ms` (with a warning). Pods refreshed within the last half interval are skipped, and a pod's count is used for 3 × this interval after it was read. Read at gateway startup. | [cache_remote_running_reader.go](../../cache/cache_remote_running_reader.go) |
 
 It can also be set per request by the model config profile (`routingConfig.candidate.k`); see [Model Config Profile Overrides](#model-config-profile-overrides).
 

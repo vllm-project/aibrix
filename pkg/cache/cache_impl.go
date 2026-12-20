@@ -323,15 +323,9 @@ func (c *Store) runningRequestsWithLocalFallback(pods []*v1.Pod, live map[string
 }
 
 // GetPodsRunningRequestsApprox implements ApproxRunningRequestsProvider: the local atomic plus
-// the other gateways' counts from the latest snapshot, with no Redis call. Each other gateway's
-// count is added only while its snapshot was read within remoteRunningMaxAge (see freshCount).
-// With the remote running reader on, the other gateways' counts come from it instead.
+// fresh counts from other gateways, without a Redis call.
 func (c *Store) GetPodsRunningRequestsApprox(pods []*v1.Pod) map[string]int64 {
 	reader := c.remoteRunningReader.Load()
-	var snap *remoteRunningSnapshot
-	if reader == nil {
-		snap = c.gatewayRemoteRunning.Load()
-	}
 	now := c.snapshotNow()
 	result := make(map[string]int64, len(pods))
 	for _, pod := range pods {
@@ -347,8 +341,6 @@ func (c *Store) GetPodsRunningRequestsApprox(pods []*v1.Pod) map[string]int64 {
 		if reader != nil {
 			remote, _ := reader.freshCount(podKey, now)
 			count = addSaturatedInt64(count, remote)
-		} else if snap != nil {
-			count = addSaturatedInt64(count, snap.freshCount(podKey, now))
 		}
 		result[podKey] = count
 	}
@@ -366,8 +358,7 @@ func (c *Store) GetPodRunningRequestsApprox(pod *v1.Pod) (int64, bool) {
 
 // GetPodRunningRequestsApproxByKey returns the approximate running-request count
 // for a single pod identified by a precomputed utils.GeneratePodKey string,
-// avoiding key allocation and deferring time.Now() unless remote-gateway
-// running-request snapshots are configured.
+// avoiding key allocation and reading the clock only when the reader is active.
 func (c *Store) GetPodRunningRequestsApproxByKey(podKey string) (int64, bool) {
 	if c == nil || podKey == "" {
 		return 0, false
@@ -380,8 +371,6 @@ func (c *Store) GetPodRunningRequestsApproxByKey(podKey string) (int64, bool) {
 	if reader := c.remoteRunningReader.Load(); reader != nil {
 		remote, _ := reader.freshCount(podKey, c.snapshotNow())
 		count = addSaturatedInt64(count, remote)
-	} else if snap := c.gatewayRemoteRunning.Load(); snap != nil {
-		count = addSaturatedInt64(count, snap.freshCount(podKey, c.snapshotNow()))
 	}
 	return count, true
 }

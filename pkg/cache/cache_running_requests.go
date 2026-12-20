@@ -32,8 +32,7 @@ import (
 
 const (
 	// runningRequestsKeyPrefix namespaces the real-time cross-gateway running-request
-	// counters in Redis -- distinct from the per-gateway-instance keys in
-	// cache_gateway_snapshot.go, which this counter does not use or replace.
+	// counters in Redis. Both exact reads and background sweeps use these hashes.
 	runningRequestsKeyPrefix = "aibrix:rrq"
 	// runningRequestsGatewaysKey is a single sorted set recording the last heartbeat
 	// timestamp (ms) of every gateway instance that has this counter active. It is
@@ -87,9 +86,7 @@ const (
 	// every request; drift is a gap that outlives them.
 	runningRequestsDriftConfirmPasses = 5
 	// runningRequestsDriftReadBatchSize limits how many HMGET commands share one pipeline
-	// Exec in reconcileOwnRunningRequests, for the same reason as
-	// gatewaySnapshotHGetAllBatchSize: one pipeline over every pod blocks Redis and spikes
-	// client memory in a large cluster.
+	// Exec in reconcileOwnRunningRequests to bound Redis blocking and client memory.
 	runningRequestsDriftReadBatchSize = 100
 )
 
