@@ -193,7 +193,9 @@ or SAS tokens on AKS, use Microsoft Entra Workload Identity:
      URIs. Use a vLLM image ``>= v0.18.0`` (for example,
      ``vllm/vllm-openai:v0.23.0`` from the `AKS Run:ai Model Streamer
      walkthrough <https://blog.aks.azure.com/2026/07/13/runai-streamer-vllm>`_)
-     with ``--load-format runai_streamer`` and ``AZURE_STORAGE_ACCOUNT_NAME``:
+     with ``--load-format runai_streamer``, ``--served-model-name`` matching
+     the ``model.aibrix.ai/name`` pod label and the ``model`` field in the
+     ``curl`` example above, and ``AZURE_STORAGE_ACCOUNT_NAME``:
 
      .. code-block:: yaml
 
@@ -202,6 +204,8 @@ or SAS tokens on AKS, use Microsoft Entra Workload Identity:
              image: vllm/vllm-openai:v0.23.0
              args:
                - az://mycontainer/my-model/
+               - --served-model-name
+               - deepseek-r1-distill-llama-8b
                - --load-format
                - runai_streamer
                - --port
