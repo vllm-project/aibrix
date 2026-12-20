@@ -108,38 +108,29 @@ spec:
         /
         (aibrix:gateway_ready_replicas_by_mode:max > 0)
 
-  - name: aibrix.phase0.traffic_and_capacity_1h_1d
+  - name: aibrix.phase0.traffic_and_capacity_1h
     interval: 5m
     rules:
-    # Longer-window (1h / 1d) traffic and prefix-cache summaries evaluated on a 5m cadence
+    # Hourly traffic, prefix-cache, and daily/weekly peak/off-peak summaries evaluated on a 5m cadence
     - record: aibrix:perf_requests_arrived:rate1h
       expr: sum by (model, lora_adapter) (rate(aibrix_perf_requests_arrived_total[1h]))
-    - record: aibrix:perf_requests_arrived:rate1d
-      expr: sum by (model, lora_adapter) (rate(aibrix_perf_requests_arrived_total[1d]))
     - record: aibrix:perf_requests_completed:rate1h
       expr: sum by (model, lora_adapter, serving_config, gpu_type, engine, deployment_mode, status) (rate(aibrix_perf_requests_completed_total[1h]))
-    - record: aibrix:perf_requests_completed:rate1d
-      expr: sum by (model, lora_adapter, serving_config, gpu_type, engine, deployment_mode, status) (rate(aibrix_perf_requests_completed_total[1d]))
     - record: aibrix:perf_tokens:rate1h
       expr: sum by (model, lora_adapter, serving_config, gpu_type, engine, deployment_mode, token_type) (rate(aibrix_perf_tokens_total[1h]))
-    - record: aibrix:perf_tokens:rate1d
-      expr: sum by (model, lora_adapter, serving_config, gpu_type, engine, deployment_mode, token_type) (rate(aibrix_perf_tokens_total[1d]))
     - record: aibrix:perf_prefix_cache_hit_ratio:1h
       expr: |
         sum by (model, serving_config, gpu_type, engine, deployment_mode) (increase(aibrix_perf_tokens_total{token_type="cached_input"}[1h]))
         /
         (sum by (model, serving_config, gpu_type, engine, deployment_mode) (increase(aibrix_perf_tokens_total{token_type="input_with_cache_metrics"}[1h])) > 0)
-    - record: aibrix:perf_prefix_cache_hit_ratio:1d
-      expr: |
-        sum by (model, serving_config, gpu_type, engine, deployment_mode) (increase(aibrix_perf_tokens_total{token_type="cached_input"}[1d]))
-        /
-        (sum by (model, serving_config, gpu_type, engine, deployment_mode) (increase(aibrix_perf_tokens_total{token_type="input_with_cache_metrics"}[1d])) > 0)
 
-    # Daily/weekly peak vs. average offered load (for peak/off-peak traffic characterization)
+    # Daily/weekly peak vs. average/off-peak offered load (reads recorded rate5m, never raw counters)
     - record: aibrix:perf_requests_arrived_model:peak_24h
       expr: max_over_time(aibrix:perf_requests_arrived_model:rate5m[24h])
     - record: aibrix:perf_requests_arrived_model:avg_24h
       expr: avg_over_time(aibrix:perf_requests_arrived_model:rate5m[24h])
+    - record: aibrix:perf_requests_arrived_model:offpeak_24h
+      expr: min_over_time((aibrix:perf_requests_arrived_model:rate5m > 0)[24h:5m])
     - record: aibrix:perf_requests_arrived_model:peak_to_avg_24h
       expr: |
         aibrix:perf_requests_arrived_model:peak_24h
@@ -232,7 +223,7 @@ spec:
         /
         (sum by (model, serving_config, gpu_type, engine, deployment_mode, source) (rate(aibrix_perf_tpot_ms_count[5m])) > 0)
 
-  - name: aibrix.phase0.histograms_1h_1d
+  - name: aibrix.phase0.histograms_1h
     interval: 5m
     rules:
     # 1h mergeable bucket rates and quantiles
@@ -277,6 +268,27 @@ spec:
       expr: histogram_quantile(0.50, aibrix:perf_generation_ms_bucket:rate1h)
     - record: aibrix:perf_generation_ms:p95_1h
       expr: histogram_quantile(0.95, aibrix:perf_generation_ms_bucket:rate1h)
+
+  - name: aibrix.phase0.daily_rollups_1d
+    # 1d raw-window rollups are isolated at a 30m cadence (48 evals/day instead of 288)
+    # to bound Prometheus CPU and transient memory during full-day raw bucket scans.
+    # Operators with very high cardinality can omit this group without affecting core
+    # 5m/1h rules or the dashboard's daily/weekly arrival panels.
+    # Note: because 30m exceeds Prometheus's default 5m query lookback delta, wrap
+    # ad-hoc instant queries against :*1d series in last_over_time(...[35m]).
+    interval: 30m
+    rules:
+    - record: aibrix:perf_requests_arrived:rate1d
+      expr: sum by (model, lora_adapter) (rate(aibrix_perf_requests_arrived_total[1d]))
+    - record: aibrix:perf_requests_completed:rate1d
+      expr: sum by (model, lora_adapter, serving_config, gpu_type, engine, deployment_mode, status) (rate(aibrix_perf_requests_completed_total[1d]))
+    - record: aibrix:perf_tokens:rate1d
+      expr: sum by (model, lora_adapter, serving_config, gpu_type, engine, deployment_mode, token_type) (rate(aibrix_perf_tokens_total[1d]))
+    - record: aibrix:perf_prefix_cache_hit_ratio:1d
+      expr: |
+        sum by (model, serving_config, gpu_type, engine, deployment_mode) (increase(aibrix_perf_tokens_total{token_type="cached_input"}[1d]))
+        /
+        (sum by (model, serving_config, gpu_type, engine, deployment_mode) (increase(aibrix_perf_tokens_total{token_type="input_with_cache_metrics"}[1d])) > 0)
 
     # 1d mergeable bucket rates and quantiles (historical peak/off-peak baselines)
     - record: aibrix:perf_gateway_e2e_ms_bucket:rate1d

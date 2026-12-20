@@ -496,7 +496,7 @@
       },
       "id": 29,
       "panels": [],
-      "title": "Daily & Weekly Traffic Patterns & Peak / Off-Peak",
+      "title": "Daily & Weekly Traffic Patterns & Peak / Off-Peak (Requires Recording Rules)",
       "type": "row"
     },
     {
@@ -504,7 +504,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Compares current 5m offered arrival rate against 24 hours ago (-1d) and 7 days ago (-7d). Uses Phase 0 recording rules when installed, with raw fallback.",
+      "description": "Compares current 5m offered arrival rate against 24 hours ago (-1d) and 7 days ago (-7d). Requires observability/monitor/prometheus_rules_phase0.yaml (queries recorded aibrix:perf_requests_arrived_model:rate5m series only, never scanning raw counters).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -589,7 +589,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "max by (model) (aibrix:perf_requests_arrived_model:rate5m{model=~\"$model\"}) or sum by (model) (rate(aibrix_perf_requests_arrived_total{model=~\"$model\"}[5m]))",
+          "expr": "max by (model) (aibrix:perf_requests_arrived_model:rate5m{model=~\"$model\"})",
           "legendFormat": "{{model}} now",
           "range": true,
           "refId": "A"
@@ -600,7 +600,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "max by (model) (aibrix:perf_requests_arrived_model:rate5m{model=~\"$model\"} offset 1d) or sum by (model) (rate(aibrix_perf_requests_arrived_total{model=~\"$model\"}[5m] offset 1d))",
+          "expr": "max by (model) (aibrix:perf_requests_arrived_model:rate5m{model=~\"$model\"} offset 1d)",
           "legendFormat": "{{model}} -1d",
           "range": true,
           "refId": "B"
@@ -611,7 +611,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "max by (model) (aibrix:perf_requests_arrived_model:rate5m{model=~\"$model\"} offset 7d) or sum by (model) (rate(aibrix_perf_requests_arrived_total{model=~\"$model\"}[5m] offset 7d))",
+          "expr": "max by (model) (aibrix:perf_requests_arrived_model:rate5m{model=~\"$model\"} offset 7d)",
           "legendFormat": "{{model}} -7d",
           "range": true,
           "refId": "C"
@@ -625,7 +625,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Rolling 24h peak, average, and non-zero off-peak arrival RPS per model for diurnal load characterization.",
+      "description": "Rolling 24h peak, average, and non-zero off-peak arrival RPS per model for diurnal load characterization. Requires observability/monitor/prometheus_rules_phase0.yaml (queries recorded series only, never scanning raw counters).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -710,7 +710,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "max by (model) (aibrix:perf_requests_arrived_model:peak_24h{model=~\"$model\"}) or max_over_time((sum by (model) (rate(aibrix_perf_requests_arrived_total{model=~\"$model\"}[5m])))[24h:5m])",
+          "expr": "max by (model) (aibrix:perf_requests_arrived_model:peak_24h{model=~\"$model\"})",
           "legendFormat": "{{model}} 24h peak",
           "range": true,
           "refId": "A"
@@ -721,7 +721,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "avg by (model) (aibrix:perf_requests_arrived_model:avg_24h{model=~\"$model\"}) or avg_over_time((sum by (model) (rate(aibrix_perf_requests_arrived_total{model=~\"$model\"}[5m])))[24h:5m])",
+          "expr": "avg by (model) (aibrix:perf_requests_arrived_model:avg_24h{model=~\"$model\"})",
           "legendFormat": "{{model}} 24h avg",
           "range": true,
           "refId": "B"
@@ -732,7 +732,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "min_over_time((max by (model) (aibrix:perf_requests_arrived_model:rate5m{model=~\"$model\"}) > 0)[24h:5m]) or min_over_time((sum by (model) (rate(aibrix_perf_requests_arrived_total{model=~\"$model\"}[5m])) > 0)[24h:5m])",
+          "expr": "min by (model) (aibrix:perf_requests_arrived_model:offpeak_24h{model=~\"$model\"})",
           "legendFormat": "{{model}} 24h off-peak",
           "range": true,
           "refId": "C"
@@ -746,7 +746,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Ratio of rolling peak to average arrival rate over 24h and 7d windows to quantify burstiness and peak/off-peak headroom.",
+      "description": "Ratio of rolling peak to average arrival rate over 24h and 7d windows to quantify burstiness and peak/off-peak headroom. Requires observability/monitor/prometheus_rules_phase0.yaml (queries recorded series only, never scanning raw counters).",
       "fieldConfig": {
         "defaults": {
           "color": {
@@ -831,7 +831,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "avg by (model) (aibrix:perf_requests_arrived_model:peak_to_avg_24h{model=~\"$model\"}) or (max_over_time((sum by (model) (rate(aibrix_perf_requests_arrived_total{model=~\"$model\"}[5m])))[24h:5m]) / (avg_over_time((sum by (model) (rate(aibrix_perf_requests_arrived_total{model=~\"$model\"}[5m])))[24h:5m]) > 0))",
+          "expr": "avg by (model) (aibrix:perf_requests_arrived_model:peak_to_avg_24h{model=~\"$model\"})",
           "legendFormat": "{{model}} 24h peak/avg",
           "range": true,
           "refId": "A"
@@ -842,7 +842,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "avg by (model) (aibrix:perf_requests_arrived_model:peak_to_avg_7d{model=~\"$model\"}) or (max_over_time((sum by (model) (rate(aibrix_perf_requests_arrived_total{model=~\"$model\"}[5m])))[7d:15m]) / (avg_over_time((sum by (model) (rate(aibrix_perf_requests_arrived_total{model=~\"$model\"}[5m])))[7d:15m]) > 0))",
+          "expr": "avg by (model) (aibrix:perf_requests_arrived_model:peak_to_avg_7d{model=~\"$model\"})",
           "legendFormat": "{{model}} 7d peak/avg",
           "range": true,
           "refId": "B"

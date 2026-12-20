@@ -326,10 +326,12 @@ kubectl apply -f observability/monitor/prometheus_rules_phase0.yaml
 ```
 
 Core panels query raw `aibrix_perf_*` and `aibrix_gateway_ready_replicas`
-series directly via `$window` (`1m`–`1d`, default `5m`), and the daily/weekly
-peak-vs-off-peak panels prefer `aibrix:perf_*` recording rules with raw
-fallback, so the dashboard renders immediately after import even before
-`prometheus_rules_phase0.yaml` is applied.
+series directly via `$window` (`1m`–`1d`, default `5m`), so they render
+immediately after import. The **Daily & Weekly Traffic Patterns & Peak /
+Off-Peak** row (Panels 30–32) queries only recorded
+`aibrix:perf_requests_arrived_model:*` series (never scanning multi-day raw
+counters on dashboard refresh) and requires applying
+`observability/monitor/prometheus_rules_phase0.yaml`.
 
 ### Historical Retention and Downsampling
 
@@ -337,15 +339,23 @@ For multi-week and seasonal workload characterization without blowing up local
 Prometheus TSDB disk usage, keep 15 days of raw scrapes locally and
 `remote_write` the low-cardinality `aibrix:perf_*` and `aibrix:gateway_*`
 recording rules to a long-term store (Thanos or Grafana Mimir) for 90–365 days.
+To bound local evaluation overhead on full-day raw histogram scans, the `1d`
+raw-window rollups live in a dedicated `aibrix.phase0.daily_rollups_1d` group at
+a `30m` cadence (48 evaluations/day) that very high-cardinality clusters can
+omit without affecting `5m`/`1h` rules or the dashboard's daily/weekly panels.
 See
 [`observability/monitor/prometheus_remote_write_phase0.example.yaml`](../monitor/prometheus_remote_write_phase0.example.yaml)
 for a ready-to-merge `Prometheus` CR snippet along with recommended Thanos
 Compactor downsampling flags and Mimir compactor retention settings.
-Note: forwarding only `aibrix:perf_*` and `aibrix:gateway_*` covers long-term
-PromQL/recording-rule queries and the dashboard's daily/weekly panels; to query
-all raw-metric dashboard panels and dropdowns beyond the local 15-day window,
-also forward `aibrix_perf_*` and `aibrix_gateway_ready_replicas` (shown in the
-example comments).
+By default the example keeps capacity, traffic/peak trend, concurrency,
+data-quality, and pre-recorded P50/P95/P99 series while dropping the 19
+`*_bucket:*` rules (cutting remote-write volume by ~40%+); remove the `drop`
+relabel rule if you need to recompute historical quantiles across custom label
+groupings. Note: forwarding only `aibrix:perf_*` and `aibrix:gateway_*` covers
+long-term PromQL/recording-rule queries and the dashboard's daily/weekly panels;
+to query all raw-metric dashboard panels and dropdowns beyond the local 15-day
+window, also forward `aibrix_perf_*` and `aibrix_gateway_ready_replicas` (shown
+in the example comments).
 
 ### Aggregation, Optional Scrapes, and Label Notes
 

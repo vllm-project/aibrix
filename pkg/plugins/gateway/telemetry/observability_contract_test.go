@@ -390,6 +390,14 @@ func TestPhase0ObservabilityContracts(t *testing.T) {
 					_, ok := definedRules[ref]
 					require.True(t, ok, "%s references undefined recording rule %q", ctx, ref)
 				}
+				// Daily & weekly panels (30-32) must query only recorded series so dashboard
+				// refreshes never scan multi-day raw counters.
+				if p.ID >= 30 && p.ID <= 32 {
+					require.NotEmpty(t, recordedRuleRe.FindAllString(tgt.Expr, -1),
+						"%s must query recorded aibrix:perf_* series", ctx)
+					require.Empty(t, rawMetricSelectorRe.FindAllString(tgt.Expr, -1),
+						"%s must not scan raw aibrix_perf_* / aibrix_gateway_* series", ctx)
+				}
 				if strings.Contains(tgt.Expr, "kube_pod_labels") {
 					require.Contains(t, tgt.Expr, `label_model_aibrix_ai_name!=""`,
 						"%s must exclude unlabeled pods when matching kube_pod_labels against $model", ctx)
@@ -416,8 +424,9 @@ func TestPhase0ObservabilityContracts(t *testing.T) {
 			RemoteWrite []struct {
 				URL                 string `json:"url"`
 				WriteRelabelConfigs []struct {
-					Regex  string `json:"regex"`
-					Action string `json:"action"`
+					SourceLabels []string `json:"sourceLabels"`
+					Regex        string   `json:"regex"`
+					Action       string   `json:"action"`
 				} `json:"writeRelabelConfigs"`
 			} `json:"remoteWrite"`
 		} `json:"spec"`
@@ -428,12 +437,26 @@ func TestPhase0ObservabilityContracts(t *testing.T) {
 	require.NotEmpty(t, rwDoc.Spec.Retention)
 	require.NotEmpty(t, rwDoc.Spec.RemoteWrite)
 	require.NotEmpty(t, rwDoc.Spec.RemoteWrite[0].URL)
-	require.NotEmpty(t, rwDoc.Spec.RemoteWrite[0].WriteRelabelConfigs)
-	relabel := rwDoc.Spec.RemoteWrite[0].WriteRelabelConfigs[0]
-	require.Equal(t, "keep", relabel.Action)
-	keepRe, err := regexp.Compile("^(?:" + relabel.Regex + ")$")
+	require.GreaterOrEqual(t, len(rwDoc.Spec.RemoteWrite[0].WriteRelabelConfigs), 2)
+	keepRelabel := rwDoc.Spec.RemoteWrite[0].WriteRelabelConfigs[0]
+	require.Equal(t, []string{"__name__"}, keepRelabel.SourceLabels)
+	require.Equal(t, "keep", keepRelabel.Action)
+	keepRe, err := regexp.Compile("^(?:" + keepRelabel.Regex + ")$")
 	require.NoError(t, err)
+	dropRelabel := rwDoc.Spec.RemoteWrite[0].WriteRelabelConfigs[1]
+	require.Equal(t, []string{"__name__"}, dropRelabel.SourceLabels)
+	require.Equal(t, "drop", dropRelabel.Action)
+	dropRe, err := regexp.Compile("^(?:" + dropRelabel.Regex + ")$")
+	require.NoError(t, err)
+	droppedBuckets := 0
 	for ruleName := range definedRules {
-		require.True(t, keepRe.MatchString(ruleName), "remote_write regex %q must match recording rule %q", relabel.Regex, ruleName)
+		require.True(t, keepRe.MatchString(ruleName), "remote_write keep regex %q must match recording rule %q", keepRelabel.Regex, ruleName)
+		if strings.Contains(ruleName, "_bucket:") {
+			require.True(t, dropRe.MatchString(ruleName), "remote_write drop regex %q must exclude bucket rule %q by default", dropRelabel.Regex, ruleName)
+			droppedBuckets++
+		} else {
+			require.False(t, dropRe.MatchString(ruleName), "remote_write drop regex %q must not drop non-bucket rule %q", dropRelabel.Regex, ruleName)
+		}
 	}
+	require.Equal(t, 19, droppedBuckets, "expected default remote_write drop rule to exclude all 19 histogram bucket rules")
 }
