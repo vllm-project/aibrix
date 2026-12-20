@@ -350,7 +350,7 @@ func TestRemoteRunningReader_PartialSweepKeepsUnreadPodsAging(t *testing.T) {
 	tailKey := runningRequestsKey(testNamespace, readerPodName(tail))
 	u.client.AddHook(&pipelineHook{before: func(ctx context.Context, cmds []redis.Cmder) error {
 		for _, cmd := range cmds {
-			if cmd.Name() == "hgetall" && cmd.Args()[1] == tailKey {
+			if cmd.Name() == "hgetall" && len(cmd.Args()) > 1 && cmd.Args()[1] == tailKey {
 				<-ctx.Done()
 				return ctx.Err()
 			}

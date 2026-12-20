@@ -386,8 +386,10 @@ func isRedisReply(err error) bool {
 	return errors.As(err, &re)
 }
 
-// The reader loop owns this log and limits each recurring error independently.
+// The reader loop owns this log and limits each recurring error independently. mu keeps it safe
+// for concurrent use: a concurrent write to the events map would crash the process.
 type rateLimitedErrorLog struct {
+	mu       sync.Mutex // guards events
 	interval time.Duration
 	now      func() time.Time
 	emit     func(err error, msg string, keysAndValues ...interface{})
@@ -411,6 +413,8 @@ func newRateLimitedErrorLog(interval time.Duration) *rateLimitedErrorLog {
 // log emits msg for event unless one was emitted for it less than interval ago, in which case
 // the occurrence is only counted toward the next line's "suppressed" value.
 func (l *rateLimitedErrorLog) log(event string, err error, msg string, keysAndValues ...interface{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	ev := l.events[event]
 	if ev == nil {
 		ev = &rateLimitedErrorEvent{}
