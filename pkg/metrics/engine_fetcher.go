@@ -255,7 +255,14 @@ func (ef *EngineMetricsFetcher) FetchRawMetric(ctx context.Context, url, identif
 			continue
 		}
 
-		metricValue, err := GetCounterGaugeValue(family.Metric[0], family.GetType())
+		// Raw reads keep the first label group, or the original first sample if a count is negative.
+		samples := family.Metric
+		if rawMetricName == HTTPRequestTotal && !slices.ContainsFunc(samples, func(m *dto.Metric) bool {
+			return m.GetCounter().GetValue() < 0
+		}) {
+			samples = mergeByEngineLabel(rawMetricName, family)
+		}
+		metricValue, err := GetCounterGaugeValue(samples[0], family.GetType())
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse raw metric %s from %s: %w", rawMetricName, identifier, err)
 		}

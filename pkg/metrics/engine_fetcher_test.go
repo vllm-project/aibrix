@@ -796,6 +796,40 @@ func TestEngineMetricsFetcher_FetchAllTypedMetrics_SleepStateLabelFilter(t *test
 	})
 }
 
+func TestEngineMetricsFetcher_HTTPCountsAcrossEngines(t *testing.T) {
+	server := setupMockServer(`# TYPE http_requests_total counter
+http_requests_total{engine="0",method="GET"} 10
+http_requests_total{engine="1",method="GET"} 3
+http_requests_total{engine="0",method="POST"} 2
+`, http.StatusOK, 0)
+	defer server.Close()
+	fetcher := NewEngineMetricsFetcher()
+	ctx := context.Background()
+	endpoint := strings.TrimPrefix(server.URL, "http://")
+
+	total, err := fetcher.FetchTypedMetric(ctx, endpoint, EngineNameVLLM, "pod", HTTPRequestTotal)
+	require.NoError(t, err)
+	require.Equal(t, 15.0, total.GetSimpleValue())
+	require.Empty(t, total.GetLabelValues())
+
+	raw, err := fetcher.FetchRawMetric(ctx, server.URL, "external", HTTPRequestTotal)
+	require.NoError(t, err)
+	require.Equal(t, 13.0, raw.GetSimpleValue())
+	require.Equal(t, map[string]string{"method": "GET"}, raw.GetLabelValues())
+}
+
+func TestFetchRawMetricDoesNotFoldNegativeHTTPCounts(t *testing.T) {
+	server := setupMockServer(`# TYPE http_requests_total counter
+http_requests_total{engine="0",method="GET"} 10
+http_requests_total{engine="1",method="GET"} -1
+`, http.StatusOK, 0)
+	defer server.Close()
+	raw, err := NewEngineMetricsFetcher().FetchRawMetric(context.Background(), server.URL, "external", HTTPRequestTotal)
+	require.NoError(t, err)
+	require.Equal(t, 10.0, raw.GetSimpleValue())
+	require.Equal(t, "0", raw.GetLabelValues()["engine"])
+}
+
 func TestEngineMetricsFetcher_RejectsInvalidHTTPCounts(t *testing.T) {
 	for _, tc := range []struct{ first, second string }{
 		{"10", "-1"}, {"10", "NaN"}, {"10", "+Inf"}, {"10", "-Inf"}, {"1e308", "1e308"},
