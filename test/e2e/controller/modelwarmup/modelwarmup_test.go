@@ -230,6 +230,60 @@ func TestModelWarmupOnceIgnoresSelectorMatchAfterSuccess(t *testing.T) {
 	env.waitForSucceededJobsAndPods(t, ctx, warmup.Name, []string{nodes[0].Name})
 }
 
+func TestModelWarmupOncePauseAndResume(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	env := newTestEnvironment(t, ctx)
+	node := env.readyWarmupNodes(t, ctx, 1)[0]
+	warmup := env.newLifecycleOnceWarmup("pause-once", []modelapi.ModelWarmupTarget{{
+		Nodes: &modelapi.ModelWarmupNodesTarget{Names: []string{node.Name}},
+	}})
+	warmup.Spec.Paused = true
+	if err := env.apiClient.Create(ctx, warmup); err != nil {
+		t.Fatal(err)
+	}
+	env.waitForPausedWarmup(t, ctx, warmup, 1)
+	if jobs := env.warmupJobs(t, ctx, warmup.Name); len(jobs) != 0 {
+		t.Fatalf("paused Once created %d Jobs", len(jobs))
+	}
+
+	env.setWarmupPaused(t, ctx, warmup, false)
+	env.waitForWarmupSucceeded(t, ctx, warmup, 1)
+	env.waitForSucceededJobsAndPods(t, ctx, warmup.Name, []string{node.Name})
+}
+
+func TestModelWarmupContinuousPauseAndResume(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	env := newTestEnvironment(t, ctx)
+	nodes := env.readyWarmupNodes(t, ctx, 2)
+	env.setNodeLabel(t, ctx, nodes[0].Name, env.namespace)
+	warmup := env.createContinuousWarmup(t, ctx, "pause-continuous", []modelapi.ModelWarmupTarget{{
+		NodeSelector: selectorFor(env.namespace),
+	}}, []string{"sh", "-c", "exit 0"})
+	env.waitForWarmupReady(t, ctx, warmup, 1)
+	original := env.warmupJobs(t, ctx, warmup.Name)[0]
+
+	env.setWarmupPaused(t, ctx, warmup, true)
+	env.waitForPausedWarmup(t, ctx, warmup, 1)
+	env.setNodeLabel(t, ctx, nodes[1].Name, env.namespace)
+	// Wait for the controller to observe the second node before checking the Job count.
+	env.waitForPausedWarmup(t, ctx, warmup, 2)
+	if jobs := env.warmupJobs(t, ctx, warmup.Name); len(jobs) != 1 || jobs[0].UID != original.UID {
+		t.Fatalf("expected only the original Job %s while paused, got %d Jobs", original.Name, len(jobs))
+	}
+
+	env.setWarmupPaused(t, ctx, warmup, false)
+	env.waitForWarmupReady(t, ctx, warmup, 2)
+	env.assertContinuousJobIdentity(t, ctx, warmup.Name, map[string]string{
+		nodes[0].Name: string(nodes[0].UID), nodes[1].Name: string(nodes[1].UID),
+	})
+	jobs := env.warmupJobs(t, ctx, warmup.Name)
+	if !slices.ContainsFunc(jobs, func(job batchv1.Job) bool { return job.UID == original.UID }) {
+		t.Fatalf("resume replaced the completed Job %s", original.Name)
+	}
+}
+
 func TestModelWarmupOnceAndContinuousResourcesCoexistAcrossMembershipChanges(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
@@ -730,6 +784,18 @@ func (e *testEnvironment) newContinuousWarmup(
 	}
 }
 
+func (e *testEnvironment) newLifecycleOnceWarmup(
+	name string,
+	targets []modelapi.ModelWarmupTarget,
+) *modelapi.ModelWarmup {
+	warmup := e.newContinuousWarmup(name, targets, []string{"sh", "-c", "exit 0"})
+	warmup.Spec.Mode = modelapi.ModelWarmupModeOnce
+	warmup.Spec.Policies.ContinuousRetryLimit = nil
+	warmup.Spec.Policies.ContinuousRetryIntervalSeconds = nil
+	warmup.Spec.Policies.TTLSecondsAfterFinished = ptr.To[int32](3600)
+	return warmup
+}
+
 func (e *testEnvironment) createLifecycleOnceWarmup(
 	t *testing.T,
 	ctx context.Context,
@@ -737,11 +803,7 @@ func (e *testEnvironment) createLifecycleOnceWarmup(
 	targets []modelapi.ModelWarmupTarget,
 ) *modelapi.ModelWarmup {
 	t.Helper()
-	warmup := e.newContinuousWarmup(name, targets, []string{"sh", "-c", "exit 0"})
-	warmup.Spec.Mode = modelapi.ModelWarmupModeOnce
-	warmup.Spec.Policies.ContinuousRetryLimit = nil
-	warmup.Spec.Policies.ContinuousRetryIntervalSeconds = nil
-	warmup.Spec.Policies.TTLSecondsAfterFinished = ptr.To[int32](3600)
+	warmup := e.newLifecycleOnceWarmup(name, targets)
 	if err := e.apiClient.Create(ctx, warmup); err != nil {
 		t.Fatal(err)
 	}
@@ -774,6 +836,43 @@ func (e *testEnvironment) warmupJobs(t *testing.T, ctx context.Context, warmupNa
 		t.Fatal(err)
 	}
 	return jobs.Items
+}
+
+func (e *testEnvironment) setWarmupPaused(
+	t *testing.T,
+	ctx context.Context,
+	warmup *modelapi.ModelWarmup,
+	paused bool,
+) {
+	t.Helper()
+	before := warmup.DeepCopy()
+	warmup.Spec.Paused = paused
+	if err := e.apiClient.Patch(ctx, warmup, client.MergeFrom(before)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (e *testEnvironment) waitForPausedWarmup(
+	t *testing.T,
+	ctx context.Context,
+	warmup *modelapi.ModelWarmup,
+	desired int32,
+) {
+	t.Helper()
+	err := wait.PollUntilContextTimeout(
+		ctx, 200*time.Millisecond, 2*time.Minute, true, func(ctx context.Context) (bool, error) {
+			latest := &modelapi.ModelWarmup{}
+			if err := e.apiClient.Get(ctx, client.ObjectKeyFromObject(warmup), latest); err != nil {
+				return false, err
+			}
+			paused := modelWarmupCondition(latest.Status.Conditions, "Paused")
+			return paused.Status == metav1.ConditionTrue && paused.ObservedGeneration == latest.Generation &&
+				latest.Status.DesiredNodes == desired, nil
+		})
+	if err != nil {
+		e.dumpWarmupDiagnostics(t, warmup.Name)
+		t.Fatal(err)
+	}
 }
 
 func (e *testEnvironment) waitForWarmupReady(
