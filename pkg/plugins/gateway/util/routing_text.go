@@ -139,8 +139,8 @@ type PromptTextConfig struct {
 	// MediaPartWeights maps a chat content-part type, such as "image_url", to the share of the
 	// prefix-match score one part of that type takes when it is the request's only media. A
 	// part of a listed type in messages[].content[] whose URL is not inline data is recorded in
-	// PromptText.Media, so the prefix-cache router can match it as one unit. Empty, the default,
-	// records nothing.
+	// PromptText.Media, so the prefix-cache router can match it as one unit. Images, audio
+	// and video all default to 0.90. An empty map records nothing.
 	MediaPartWeights map[string]float64
 	// MediaURL tunes how a recorded part's URL is normalized for its identity (see
 	// NormalizeMediaURL).
@@ -165,6 +165,7 @@ func DefaultPromptTextConfig() PromptTextConfig {
 		TrailingFields:    []string{"query", "documents", "messages", "input", "prompt", "contents", "state", "questions", "items"},
 		IgnoredNestedKeys: []string{"cache_control", "reasoning", "reasoning_content", "annotations", "logprobs"},
 		JSONStringKeys:    []string{"arguments"},
+		MediaPartWeights:  defaultMediaWeights(),
 		MediaURL:          MediaURLOptions{SortQuery: true},
 		MediaOptionFields: []string{"mm_processor_kwargs", "media_io_kwargs"},
 	}

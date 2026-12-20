@@ -138,6 +138,49 @@ func (s *mediaScore) mediaMatched(depth int) int {
 	return sort.Search(len(s.media), func(i int) bool { return s.media[i].end > depth })
 }
 
+// textBlocks returns how many of the key's blocks are text, outside every media part.
+func (s *mediaScore) textBlocks() int {
+	return s.blocks - s.mediaBlocksBefore[len(s.media)]
+}
+
+// matchEnded names where a match of depth blocks stopped, for a log line: "none" or "full", the
+// text before media part i ("text_before_media_i"), the part itself ("media_i_missed" when all the
+// text before it matched but the part did not, "inside_media_i" when the match cuts through it),
+// or the text after the last part. Parts are numbered from 0 in key order.
+func (s *mediaScore) matchEnded(depth int) string {
+	switch {
+	case depth <= 0:
+		return "none"
+	case depth >= s.blocks:
+		return "full"
+	case len(s.media) == 0:
+		return "text"
+	}
+	i := s.mediaMatched(depth) // parts the match covers in full
+	switch {
+	case i == len(s.media):
+		return fmt.Sprintf("text_after_media_%d", i-1)
+	case depth < s.media[i].start:
+		return fmt.Sprintf("text_before_media_%d", i)
+	case depth == s.media[i].start:
+		return fmt.Sprintf("media_%d_missed", i)
+	default:
+		return fmt.Sprintf("inside_media_%d", i)
+	}
+}
+
+// describeMediaParts lists a key's media parts for a log line: the order, the identity hash the
+// part is matched by (not its URL, which can carry credentials), the blocks it occupies, and its
+// weight as a share of the score.
+func describeMediaParts(media []types.MediaRef, score *mediaScore) []string {
+	parts := make([]string, 0, len(media))
+	for i, ref := range media {
+		span := score.media[i]
+		parts = append(parts, fmt.Sprintf("#%d id=%016x blocks=[%d,%d) weight=%.2f", i, ref.ID, span.start, span.end, ref.Weight))
+	}
+	return parts
+}
+
 // mediaRatio is a media weight w as a weight relative to all the text, w/(1-w).
 func mediaRatio(w float64) float64 {
 	return w / (1 - w)

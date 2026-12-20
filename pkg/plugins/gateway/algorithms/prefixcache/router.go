@@ -510,8 +510,15 @@ func (p *prefixCacheRouter) tokenizeMediaWeighted(ctx *types.RoutingContext, med
 	if err != nil {
 		return nil, err
 	}
+
 	if klog.V(4).Enabled() {
-		klog.V(4).InfoS("prefix_cache_media_weighted", "request_id", ctx.RequestID, "media_parts", len(media), "blocks", score.blocks)
+		klog.V(4).InfoS("prefix_cache_media_weighted",
+			"request_id", ctx.RequestID,
+			"media_parts", len(media),
+			"blocks", score.blocks,
+			"text_blocks", score.textBlocks(),
+			"block_size", prefixcacheindexer.BlockSize(),
+			"parts", describeMediaParts(media, score))
 	}
 	ctx.SetPrefixTokensScored(tokens, score.scorer)
 	return tokens, nil
@@ -529,33 +536,6 @@ func (p *prefixCacheRouter) weightedMediaParts(ctx *types.RoutingContext) int {
 		return 0
 	}
 	return len(ctx.PrefixMedia())
-}
-
-// logMediaMatch logs at V(4) how much of a media-weighted request the target pod already held:
-// its matched blocks and how many media parts they cover in full. The index reports a match as
-// a percentage, from which the media parts cannot be told apart when each holds under 1% of the
-// score, so this looks the target up again for its depth. That costs a second walk of the index
-// for the target (about 0.2ms for 256 images), so it runs only when V(4) is on. Call it before
-// the request is indexed on the target.
-func (p *prefixCacheRouter) logMediaMatch(ctx *types.RoutingContext, tokens []byte, targetPod *v1.Pod) {
-	if !klog.V(4).Enabled() || !p.weighsMedia(ctx) {
-		return
-	}
-	_, score, err := mediaWeightedTokens(ctx, p.tokenizer, ctx.PrefixText(), ctx.PrefixMedia())
-	if err != nil {
-		return
-	}
-	key := utils.GeneratePodKey(targetPod.Namespace, targetPod.Name)
-	depths, _ := p.prefixCacheIndexer.MatchPrefixScored(tokens, ctx.Model, map[string]struct{}{key: {}}, func(depth int) int { return depth })
-	depth := depths[key]
-	klog.V(4).InfoS("prefix_cache_media_match",
-		"request_id", ctx.RequestID,
-		"target_pod", targetPod.Name,
-		"prefix_overlap_pct", score.percent(depth),
-		"media_parts", len(score.media),
-		"matched_media_parts", score.mediaMatched(depth),
-		"matched_blocks", depth,
-		"blocks", score.blocks)
 }
 
 func (p prefixCacheRouter) Route(ctx *types.RoutingContext, readyPodList types.PodList) (string, error) {
@@ -592,9 +572,6 @@ func (p prefixCacheRouter) routeOriginal(ctx *types.RoutingContext, readyPodList
 	podRequestCount := routeutil.RequestCounts(ctx, p.cache, readyPods)
 
 	matchedPods, prefixHashes = p.matchPrefixList(ctx, readyPodList, tokens, false)
-	if klog.V(4).Enabled() {
-		klog.V(4).InfoS("prefix_hashes", "request_id", ctx.RequestID, "prefix_hashes", prefixHashes, "cached_blocks", p.prefixCacheIndexer.Len())
-	}
 
 	if len(matchedPods) > 0 {
 		// The request's resolved overrides carry the profile's value on top of
@@ -629,25 +606,28 @@ func (p prefixCacheRouter) routeOriginal(ctx *types.RoutingContext, readyPodList
 	}
 
 	targetPodKey := utils.GeneratePodKey(targetPod.Namespace, targetPod.Name)
-	p.logMediaMatch(ctx, tokens, targetPod)
-	if len(prefixHashes) > 0 {
-		p.prefixCacheIndexer.AddPrefix(prefixHashes, ctx.Model, targetPodKey)
-	}
 
 	matchPercent := 0
 	if percent, exists := matchedPods[targetPodKey]; exists {
 		matchPercent = percent
 	}
 
-	klog.InfoS("prefix_cache_route",
-		"request_id", ctx.RequestID,
-		"target_pod", targetPod.Name,
-		"selection", selection,
-		"cache_hit", selection == selectionPrefixMatch,
-		"prefix_overlap_pct", matchPercent,
-		"media_weighted", p.weighsMedia(ctx),
-		"media_parts", p.weightedMediaParts(ctx),
-		"request_count", podRequestCount[targetPodKey])
+	if klog.V(4).Enabled() {
+		p.logMediaMatch(ctx, readyPodList, tokens, targetPod)
+		klog.V(4).InfoS("prefix_cache_route",
+			"request_id", ctx.RequestID,
+			"target_pod", targetPod.Name,
+			"selection", selection,
+			"cache_hit", selection == selectionPrefixMatch,
+			"prefix_overlap_pct", matchPercent,
+			"media_weighted", p.weighsMedia(ctx),
+			"media_parts", p.weightedMediaParts(ctx),
+			"request_count", podRequestCount[targetPodKey])
+	}
+	// logMediaMatch above must see the index before this request's own tokens are added to it.
+	if len(prefixHashes) > 0 {
+		p.prefixCacheIndexer.AddPrefix(prefixHashes, ctx.Model, targetPodKey)
+	}
 	recordRoutingDecision(ctx.Model, matchPercent, false)
 	if selection != "" {
 		recordRoutingSelection(ctx.Model, selection, false)
@@ -671,15 +651,15 @@ func (p prefixCacheRouter) PostRouteUpdate(ctx *types.RoutingContext, readyPodLi
 	matchedPods, prefixHashes := p.matchPrefix(ctx, []*v1.Pod{targetPod}, tokens, false)
 
 	matchPercent := matchedPods[targetPodKey]
-	if matchPercent > 0 {
-		klog.InfoS("prefix_cache_route",
+	if matchPercent > 0 && klog.V(4).Enabled() {
+		p.logMediaMatch(ctx, readyPodList, tokens, targetPod)
+		klog.V(4).InfoS("prefix_cache_route",
 			"request_id", ctx.RequestID,
 			"target_pod", targetPod.Name,
 			"prefix_overlap_pct", matchPercent,
 			"media_weighted", p.weighsMedia(ctx),
 			"media_parts", p.weightedMediaParts(ctx))
 	}
-	p.logMediaMatch(ctx, tokens, targetPod)
 
 	if len(prefixHashes) > 0 {
 		p.prefixCacheIndexer.AddPrefix(prefixHashes, ctx.Model, targetPodKey)
@@ -912,4 +892,78 @@ func recordRoutingError(model, reason string, usingKVSync bool) {
 		return
 	}
 	metrics.prefixCacheRoutingErrors.WithLabelValues(model, reason, strconv.FormatBool(usingKVSync)).Inc()
+}
+
+// maxLoggedMediaHolders bounds the pods a prefix_cache_media_match line lists, best match first.
+const maxLoggedMediaHolders = 8
+
+// logMediaMatch logs at V(4) how much of a media-weighted request the target pod already held:
+// its matched blocks, how many media parts they cover in full, and where the match ended (text
+// before a part, the part itself, text after the last part). It also lists the pods that hold the
+// longest prefixes, so a request that missed the target can be compared with the pods that did
+// not. The index reports a match as a percentage, from which the media parts cannot be told apart
+// when each holds under 1% of the score, so this looks every ready pod up again for its depth.
+// That repeats the lookup of the match itself, so it runs only when V(4) is on: with weighting on
+// by default, every multimodal request would otherwise pay for it. Call it before the request is
+// indexed on the target.
+func (p *prefixCacheRouter) logMediaMatch(ctx *types.RoutingContext, readyPodList types.PodList, tokens []byte, targetPod *v1.Pod) {
+	if !klog.V(4).Enabled() || !p.weighsMedia(ctx) {
+		return
+	}
+	_, score, err := mediaWeightedTokens(ctx, p.tokenizer, ctx.PrefixText(), ctx.PrefixMedia())
+	if err != nil {
+		return
+	}
+	targetKey := utils.GeneratePodKey(targetPod.Namespace, targetPod.Name)
+	ready := keySetFromPodList(readyPodList)
+	if _, ok := ready[targetKey]; !ok {
+		// The list has no cached key set, or the target is not in it. The cached set is shared
+		// and must not change, so look up a copy that holds the target.
+		pods := readyPodList.All()
+		ready = make(map[string]struct{}, len(pods)+1)
+		for _, pod := range pods {
+			ready[utils.GeneratePodKey(pod.Namespace, pod.Name)] = struct{}{}
+		}
+		ready[targetKey] = struct{}{}
+	}
+	depths, _ := p.prefixCacheIndexer.MatchPrefixScored(tokens, ctx.Model, ready, func(depth int) int { return depth })
+
+	type holder struct {
+		key   string
+		depth int
+	}
+	holders := make([]holder, 0, len(depths))
+	for key, depth := range depths {
+		if depth > 0 {
+			holders = append(holders, holder{key: key, depth: depth})
+		}
+	}
+	sort.Slice(holders, func(i, j int) bool {
+		if holders[i].depth != holders[j].depth {
+			return holders[i].depth > holders[j].depth
+		}
+		return holders[i].key < holders[j].key
+	})
+	shown := min(len(holders), maxLoggedMediaHolders)
+	top := make([]string, 0, shown)
+	for _, h := range holders[:shown] {
+		top = append(top, fmt.Sprintf("%s pct=%d blocks=%d/%d media=%d/%d ended=%s",
+			h.key, score.percent(h.depth), h.depth, score.blocks,
+			score.mediaMatched(h.depth), len(score.media), score.matchEnded(h.depth)))
+	}
+
+	depth := depths[targetKey]
+	klog.V(4).InfoS("prefix_cache_media_match",
+		"request_id", ctx.RequestID,
+		"target_pod", targetPod.Name,
+		"prefix_overlap_pct", score.percent(depth),
+		"media_parts", len(score.media),
+		"matched_media_parts", score.mediaMatched(depth),
+		"matched_blocks", depth,
+		"blocks", score.blocks,
+		"match_ended", score.matchEnded(depth),
+		"pods_holding_prefix", len(holders),
+		"top_holders", top,
+		"indexed_blocks", p.prefixCacheIndexer.Len())
+
 }

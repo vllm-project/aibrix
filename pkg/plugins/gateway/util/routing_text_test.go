@@ -26,6 +26,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/vllm-project/aibrix/pkg/constants"
 )
 
 func buildPrompt(body string) PromptText {
@@ -589,6 +591,9 @@ func mediaSpans(t *testing.T, p PromptText) []string {
 }
 
 func TestPromptTextMedia_Offsets(t *testing.T) {
+	unweighted := DefaultPromptTextConfig()
+	unweighted.MediaPartWeights = nil
+	plainBuilder := NewPromptTextBuilder(unweighted)
 	const (
 		a = `{"image_url":{"url":"https://x.com/a.jpg"},"type":"image_url"}`
 		b = `{"image_url":{"url":"https://x.com/b.jpg"},"type":"image_url"}`
@@ -616,7 +621,7 @@ func TestPromptTextMedia_Offsets(t *testing.T) {
 			p := mediaBuilder().Build("test", []byte(body))
 			assert.Equal(t, tc.want, mediaSpans(t, p))
 			// Recording media does not change the key or the plain text.
-			plain := buildPrompt(body)
+			plain := plainBuilder.Build("test", []byte(body))
 			assert.Equal(t, plain.Key, p.Key)
 			assert.Equal(t, plain.Plain, p.Plain)
 		})
@@ -638,7 +643,9 @@ func TestPromptTextMedia_NotRecorded(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			if body == "" {
-				p := buildPrompt(chatBody(`[{"role":"user","content":[` + imagePart("https://x.com/a.jpg") + `]}]`))
+				cfg := DefaultPromptTextConfig()
+				cfg.MediaPartWeights = nil
+				p := NewPromptTextBuilder(cfg).Build("test", []byte(chatBody(`[{"role":"user","content":[`+imagePart("https://x.com/a.jpg")+`]}]`)))
 				assert.Nil(t, p.Media)
 				return
 			}
@@ -679,6 +686,33 @@ func TestPromptTextMedia_Weights(t *testing.T) {
 	p = NewPromptTextBuilder(cfg).Build("test", []byte(body))
 	require.Len(t, p.Media, 1, "a weight of 0 or 1 is not a share; only the video is weighted")
 	assert.Equal(t, 0.75, p.Media[0].Weight)
+}
+
+func TestPromptTextMedia_DefaultWeights(t *testing.T) {
+	t.Setenv(envMediaWeightImage, "")
+	t.Setenv(envMediaWeightAudio, "")
+	t.Setenv(envMediaWeightVideo, "")
+	t.Setenv(constants.EnvPrefixCacheUseRemoteTokenizer, "false")
+	t.Setenv(constants.EnvPrefixCacheKVEventSyncEnabled, "false")
+	body := chatBody(`[{"role":"user","content":[` + imagePart("https://x.com/a.jpg") +
+		`,{"type":"audio_url","audio_url":{"url":"https://x.com/a.wav"}},{"type":"video_url","video_url":{"url":"https://x.com/v.mp4"}}]}]`)
+	for name, cfg := range map[string]PromptTextConfig{
+		"default":     DefaultPromptTextConfig(),
+		"environment": PromptTextConfigFromEnv(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := NewPromptTextBuilder(cfg).Build("test", []byte(body))
+			require.Len(t, p.Media, 3)
+			assert.Equal(t, []float64{0.90, 0.90, 0.90},
+				[]float64{p.Media[0].Weight, p.Media[1].Weight, p.Media[2].Weight})
+
+			cfg.MediaPartWeights = nil
+			plain := NewPromptTextBuilder(cfg).Build("test", []byte(body))
+			assert.Empty(t, plain.Media)
+			assert.Equal(t, plain.Key, p.Key)
+			assert.Equal(t, plain.Plain, p.Plain)
+		})
+	}
 }
 
 func TestValidMediaRefs(t *testing.T) {
