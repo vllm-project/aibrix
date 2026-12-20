@@ -63,7 +63,7 @@ Scripts to render PS yaml, please check [source codes](https://github.com/vllm-p
 helm template vllm vllm/vllm-stack -f lmcache_helm_stack.yaml > ps_stack.yaml
 helm template vllm vllm/vllm-stack -f lmcache_helm_naive.yaml > ps_k8s_stack.yaml
 ```
-AIBrix-related YAMLs can be found at: https://aibrix.readthedocs.io/latest/features/distributed-kv-cache.html
+AIBrix-related YAMLs can be found at: https://aibrix.readthedocs.io/latest/features/scaling-performance/kvcache-offloading.html
 
 ## Benchmark
 
