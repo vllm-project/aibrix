@@ -44,6 +44,26 @@ import (
 	modelv1alpha1 "github.com/vllm-project/aibrix/api/model/v1alpha1"
 )
 
+func TestReconcileDeletingWarmupDoesNotReplaceJobs(t *testing.T) {
+	for _, mode := range []modelv1alpha1.ModelWarmupMode{modelv1alpha1.ModelWarmupModeOnce, modelv1alpha1.ModelWarmupModeContinuous} {
+		t.Run(string(mode), func(t *testing.T) {
+			w, ns, nodes, scheme := reconcileTestObjects(t, 1)
+			w.Spec.Mode = mode
+			// Foreground deletion keeps the owner visible after its Job disappears.
+			w.Finalizers = []string{metav1.FinalizerDeleteDependents}
+			w.DeletionTimestamp = ptr.To(metav1.Now())
+			c := newCountingModelWarmupClient(scheme, w, ns, nodes)
+			r := &ModelWarmupReconciler{Client: c, Scheme: scheme}
+
+			result, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(w)})
+			require.NoError(t, err)
+			require.Zero(t, result)
+			require.Zero(t, c.createCalls)
+			require.Zero(t, c.statusUpdates)
+		})
+	}
+}
+
 func TestPauseResumeWarmup(t *testing.T) {
 	for _, mode := range []modelv1alpha1.ModelWarmupMode{modelv1alpha1.ModelWarmupModeOnce, modelv1alpha1.ModelWarmupModeContinuous} {
 		t.Run(string(mode), func(t *testing.T) {

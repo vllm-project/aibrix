@@ -214,6 +214,11 @@ func (r *ModelWarmupReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if err := r.Get(ctx, req.NamespacedName, warmup); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	// During foreground deletion, garbage collection removes Jobs before their
+	// owner disappears. Do not replace those Jobs or schedule retries.
+	if !warmup.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
 	if effectiveMode(warmup) == modelv1alpha1.ModelWarmupModeOnce && isTerminalPhase(warmup.Status.Phase) {
 		return ctrl.Result{}, nil
 	}
