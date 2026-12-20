@@ -2080,3 +2080,20 @@ func reconcileOnce(r *ModelWarmupReconciler, request ctrl.Request) error {
 	_, err := r.Reconcile(context.Background(), request)
 	return err
 }
+
+func TestWarmupTolerations(t *testing.T) {
+	w, _, _, _ := reconcileTestObjects(t, 1)
+	original := revisionFor(w)
+	w.Spec.Tolerations = []corev1.Toleration{}
+	require.Equal(t, original, revisionFor(w))
+	w.Spec.Tolerations = []corev1.Toleration{
+		{Key: "dedicated", Operator: corev1.TolerationOpEqual, Value: "gpu", Effect: corev1.TaintEffectNoSchedule},
+		{Key: "drain", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute, TolerationSeconds: ptr.To[int64](60)},
+	}
+	revision := revisionFor(w)
+	require.NotEqual(t, original, revision)
+	job := (&ModelWarmupReconciler{}).jobFor(w, "node-a", revision, effectiveWarmupPolicies(w))
+	require.Equal(t, w.Spec.Tolerations, job.Spec.Template.Spec.Tolerations)
+	w.Spec.Tolerations[0], w.Spec.Tolerations[1] = w.Spec.Tolerations[1], w.Spec.Tolerations[0]
+	require.Equal(t, revision, revisionFor(w))
+}
