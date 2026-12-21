@@ -388,9 +388,9 @@ func (c *Store) readPodsSharedState(pods []*v1.Pod, withRunning, withLedger bool
 			ledgerCmds[i] = pipe.HGetAll(ctx, decodeLedgerKey(podKeys[i]))
 		}
 	}
-	// With the remote running reader on, a running-requests read also refreshes
-	// its entries, stamped with the read's start like a sweep batch, from the
-	// fields read below.
+	// A running-requests read also refreshes the remote running reader's entries
+	// (present whenever Redis is configured), stamped with the read's start like
+	// a sweep batch, from the fields read below.
 	var reader *remoteRunningReader
 	var readAt time.Time
 	if withRunning {

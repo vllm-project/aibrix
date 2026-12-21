@@ -372,10 +372,8 @@ interval (for example, an interval shorter than one fleet sweep or Redis instabi
 
 **Upgrade and rollback (#3442).** Before rolling out this version, run a release with
 #3532 on every gateway and verify that each logs `Initializing remote running reader`.
-Remove any override of `AIBRIX_REMOTE_RUNNING_READER_ENABLED`. This version ignores that
-flag and stops writing `aibrix:pod:*`. Older gateways using snapshot reads will undercount
-requests from upgraded gateways. Keep the reader enabled on rollback until the whole fleet
-is back on a version that writes snapshots. Migrate external consumers before upgrading
+This version stops writing `aibrix:pod:*`. Older gateways using snapshot reads will undercount
+requests from upgraded gateways. Migrate external consumers before upgrading
 and replace `aibrix_gateway_snapshot_*` dashboards with the reader metrics above.
 
 | Variable | Type | Default | Description | Source |
