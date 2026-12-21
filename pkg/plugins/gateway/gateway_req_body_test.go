@@ -1281,6 +1281,15 @@ func TestHandleRequestBody_ModelRPSCountedPerProfile(t *testing.T) {
 // gateway_video_routing.go) blocking until the request's context was done, and the job
 // never registered -- breaking all follow-up GET/DELETE calls for that job.
 func TestHandleRequestBody_AsyncVideoJobWithoutRoutingStrategyGetsPinned(t *testing.T) {
+	checkDefaultVideoRouting(t, PathVideos)
+}
+
+func TestHandleRequestBody_SyncVideoWithoutRoutingStrategyGetsPinned(t *testing.T) {
+	checkDefaultVideoRouting(t, PathVideosSync)
+}
+
+func checkDefaultVideoRouting(t *testing.T, path string) {
+	t.Helper()
 	cache.InitForTest()
 	routingalgorithms.Init()
 
@@ -1310,19 +1319,19 @@ func TestHandleRequestBody_AsyncVideoJobWithoutRoutingStrategyGetsPinned(t *test
 	}
 
 	routingCtx := types.NewRoutingContext(context.Background(), "", "", "", "test-request-id", "test-user")
-	routingCtx.ReqPath = PathVideos
+	routingCtx.ReqPath = path
 	routingCtx.ReqHeaders[contentTypeKey] = contentType
 	// Deliberately no routing-strategy header: this is the RouterNotSet default.
 
 	resp, model, stream, term := server.HandleRequestBody(context.Background(), routingCtx, "test-request-id", req, utils.User{Name: "test-user"})
 
 	require.NotNil(t, resp)
-	require.Nil(t, resp.GetImmediateResponse(), "async video job submission must not be rejected")
+	require.Nil(t, resp.GetImmediateResponse(), "video request must not be rejected")
 	assert.Equal(t, "wan2.1", model)
 	assert.False(t, stream)
 	assert.Equal(t, int64(1), term)
 	assert.Equal(t, routingalgorithms.RouterLeastRequest, routingCtx.Algorithm,
-		"POST /v1/videos must not stay on RouterNotSet's HTTPRoute passthrough")
+		"video requests must not stay on RouterNotSet's HTTPRoute passthrough")
 
 	// TargetPod() must already be set -- it must not need to wait on ctx.Done() to unblock.
 	done := make(chan *v1.Pod, 1)
@@ -1332,7 +1341,7 @@ func TestHandleRequestBody_AsyncVideoJobWithoutRoutingStrategyGetsPinned(t *test
 		require.NotNil(t, targetPod)
 		assert.Equal(t, "pod-a", targetPod.Name)
 	case <-time.After(time.Second):
-		t.Fatal("TargetPod() blocked: the async video job was never pinned to a pod")
+		t.Fatal("TargetPod() blocked: the video request was never pinned to a pod")
 	}
 
 	foundTargetPod := false
