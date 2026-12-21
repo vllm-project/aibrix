@@ -144,7 +144,7 @@ func (r *RoleSetReconciler) calculateStatus(ctx context.Context, rs *orchestrati
 			if roleStatus.ReadyReplicas < getRoleReplicas(&role) {
 				notReadyRoles = append(notReadyRoles, role.Name)
 			}
-			metrics.SetRoleSetRolePods(rs.Namespace, rs.Name, role.Name, getRoleReplicas(&role), roleStatus.ReadyReplicas)
+			metrics.SetRoleSetRole(rs.Namespace, rs.Labels[constants.StormServiceNameLabelKey], rs.Name, role.Name, getRoleReplicas(&role), roleStatus.ReadyReplicas)
 		}
 	}
 	metrics.PruneRoleSetRoles(rs.Namespace, rs.Name, roleNames)

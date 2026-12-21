@@ -33,9 +33,9 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	orchestrationv1alpha1 "github.com/vllm-project/aibrix/api/orchestration/v1alpha1"
+	"github.com/vllm-project/aibrix/pkg/controller/constants"
 	"github.com/vllm-project/aibrix/pkg/controller/stormservice/metrics"
 )
 
@@ -73,40 +73,54 @@ func TestUpdateStatusSetsRoleSetSeriesFromSpec(t *testing.T) {
 	assert.Equal(t, 3.0, series(metrics.StateUnavailable))
 }
 
-func TestUpdateStatusFailsWhenTheRolloutStartIsNotSaved(t *testing.T) {
+func TestUpdateStatusSetsSeriesWhenScalingFails(t *testing.T) {
+	ctx := context.Background()
 	scheme := runtime.NewScheme()
 	require.NoError(t, orchestrationv1alpha1.AddToScheme(scheme))
 	stormService := &orchestrationv1alpha1.StormService{
-		ObjectMeta: metav1.ObjectMeta{Name: "start-not-saved", Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{Name: "scale-up-fails", Namespace: "default"},
 		Spec: orchestrationv1alpha1.StormServiceSpec{
-			Replicas: ptr.To(int32(1)),
-			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "start-not-saved"}},
+			Replicas: ptr.To(int32(3)),
+			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "scale-up-fails"}},
 		},
 	}
-	fakeClient := fake.NewClientBuilder().
+	c := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&orchestrationv1alpha1.StormService{}).
 		WithObjects(stormService).
 		Build()
-	c := interceptor.NewClient(fakeClient, interceptor.Funcs{
-		Patch: func(_ context.Context, _ client.WithWatch, _ client.Object, _ client.Patch, _ ...client.PatchOption) error {
-			return errors.New("simulated patch failure")
-		},
-	})
 	r := &StormServiceReconciler{Client: c, Scheme: scheme}
-	t.Cleanup(func() { metrics.ClearStormService("default", "start-not-saved") })
+	t.Cleanup(func() { metrics.ClearStormService("default", "scale-up-fails") })
 
 	current := &orchestrationv1alpha1.StormService{}
-	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(stormService), current))
-	// Ready at the last reconcile and no RoleSet is ready now, so a rollout
-	// starts. If its start time is not saved, the status must not be written
-	// either: a status without Ready would hide the transition from the retry.
-	current.Status.Conditions = orchestrationv1alpha1.Conditions{
-		condition(orchestrationv1alpha1.StormServiceReady, corev1.ConditionTrue, ""),
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(stormService), current))
+	// The two RoleSets from before the scale-up from 2 to 3. The status still
+	// counts both as ready, but one is no longer ready.
+	for name, ready := range map[string]corev1.ConditionStatus{"rs-0": corev1.ConditionTrue, "rs-1": corev1.ConditionFalse} {
+		require.NoError(t, c.Create(ctx, &orchestrationv1alpha1.RoleSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            name,
+				Namespace:       "default",
+				Labels:          map[string]string{constants.StormServiceNameLabelKey: "scale-up-fails"},
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(current, orchestrationv1alpha1.GroupVersion.WithKind("StormService"))},
+			},
+			Status: orchestrationv1alpha1.RoleSetStatus{Conditions: orchestrationv1alpha1.Conditions{
+				condition(orchestrationv1alpha1.RoleSetReady, ready, ""),
+			}},
+		}))
 	}
+	current.Status.ReadyReplicas = 2
+
 	revision := &appsv1.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
-	_, err := r.updateStatus(context.Background(), current, nil, revision, revision, 0)
-	assert.ErrorContains(t, err, "simulated patch failure")
+	_, err := r.updateStatus(ctx, current, errors.New(`rolesets.orchestration.aibrix.ai "scale-up-fails-2" is forbidden: exceeded quota`), revision, revision, 0)
+	require.NoError(t, err)
+
+	series := func(state string) float64 {
+		return testutil.ToFloat64(metrics.StormServiceRoleSetReplicas.WithLabelValues("default", "scale-up-fails", state))
+	}
+	assert.Equal(t, 3.0, series(metrics.StateDesired))
+	assert.Equal(t, 1.0, series(metrics.StateReady))
+	assert.Equal(t, 2.0, series(metrics.StateUnavailable))
 }
 
 func TestReconcileClearsSeriesOfDeletedStormService(t *testing.T) {
@@ -115,12 +129,10 @@ func TestReconcileClearsSeriesOfDeletedStormService(t *testing.T) {
 	r := &StormServiceReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).Build(), Scheme: scheme}
 
 	metrics.SetStormServiceRoleSets("default", "deleted", 2, 2)
-	metrics.StormServiceRolloutDuration.WithLabelValues("default", "deleted", "RollingUpdate").Observe(3)
 
 	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "deleted"}})
 	require.NoError(t, err)
 
 	// DeleteLabelValues reports whether the series was still there.
 	assert.False(t, metrics.StormServiceRoleSetReplicas.DeleteLabelValues("default", "deleted", metrics.StateReady))
-	assert.False(t, metrics.StormServiceRolloutDuration.DeleteLabelValues("default", "deleted", "RollingUpdate"))
 }

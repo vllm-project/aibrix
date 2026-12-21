@@ -44,31 +44,37 @@ func TestClearStormServiceDropsOnlyItsSeries(t *testing.T) {
 
 	SetStormServiceRoleSets("ns", "gone", 2, 2)
 	SetStormServiceRoleSets("ns", "kept", 2, 1)
-	StormServiceRolloutDuration.WithLabelValues("ns", "gone", "RollingUpdate").Observe(4)
-	StormServiceRolloutDuration.WithLabelValues("ns", "kept", "RollingUpdate").Observe(4)
 
 	ClearStormService("ns", "gone")
 
 	assert.Equal(t, 3, testutil.CollectAndCount(StormServiceRoleSetReplicas))
-	assert.Equal(t, 1, testutil.CollectAndCount(StormServiceRolloutDuration))
 	assert.Equal(t, 1.0, testutil.ToFloat64(StormServiceRoleSetReplicas.WithLabelValues("ns", "kept", StateUnavailable)))
+}
+
+func TestSetRoleSetRoleMovesSeriesWhenTheStormServiceLabelChanges(t *testing.T) {
+	t.Cleanup(func() { ClearRoleSet("ns", "rs") })
+
+	SetRoleSetRole("ns", "svc", "rs", "prefill", 1, 1)
+	SetRoleSetRole("ns", "svc", "rs", "decode", 2, 2)
+	// The RoleSet lost its storm-service-name label.
+	SetRoleSetRole("ns", "", "rs", "decode", 2, 1)
+
+	assert.Equal(t, 3, testutil.CollectAndCount(RoleSetRoleReplicas))
+	assert.Equal(t, 1.0, testutil.ToFloat64(RoleSetRoleReplicas.WithLabelValues("ns", "", "rs", "decode", StateUnavailable)))
 }
 
 func TestPruneRoleSetRolesDropsRemovedRoles(t *testing.T) {
 	t.Cleanup(func() { ClearRoleSet("ns", "rs") })
 
-	SetRoleSetRolePods("ns", "rs", "prefill", 2, 2)
-	SetRoleSetRolePods("ns", "rs", "decode", 4, 1)
-	RoleSetRoleInPlaceFallbackTotal.WithLabelValues("ns", "rs", "decode", "no_image_diff").Inc()
-	RoleSetRoleInPlaceFallbackTotal.WithLabelValues("ns", "rs", "prefill", "no_image_diff").Inc()
-	assert.Equal(t, 3.0, testutil.ToFloat64(RoleSetRolePodReplicas.WithLabelValues("ns", "rs", "decode", StateUnavailable)))
+	SetRoleSetRole("ns", "svc", "rs", "prefill", 2, 2)
+	SetRoleSetRole("ns", "svc", "rs", "decode", 4, 1)
+	assert.Equal(t, 3.0, testutil.ToFloat64(RoleSetRoleReplicas.WithLabelValues("ns", "svc", "rs", "decode", StateUnavailable)))
 
 	// decode was removed from the spec.
 	PruneRoleSetRoles("ns", "rs", []string{"prefill"})
 
-	assert.Equal(t, 3, testutil.CollectAndCount(RoleSetRolePodReplicas))
-	assert.Equal(t, 1, testutil.CollectAndCount(RoleSetRoleInPlaceFallbackTotal))
-	assert.Equal(t, 2.0, testutil.ToFloat64(RoleSetRolePodReplicas.WithLabelValues("ns", "rs", "prefill", StateReady)))
+	assert.Equal(t, 3, testutil.CollectAndCount(RoleSetRoleReplicas))
+	assert.Equal(t, 2.0, testutil.ToFloat64(RoleSetRoleReplicas.WithLabelValues("ns", "svc", "rs", "prefill", StateReady)))
 }
 
 func TestClearRoleSetDropsOnlyItsSeries(t *testing.T) {
@@ -77,13 +83,11 @@ func TestClearRoleSetDropsOnlyItsSeries(t *testing.T) {
 		ClearRoleSet("ns", "kept")
 	})
 
-	SetRoleSetRolePods("ns", "gone", "decode", 1, 1)
-	SetRoleSetRolePods("ns", "kept", "decode", 1, 0)
-	RoleSetRoleInPlaceFallbackTotal.WithLabelValues("ns", "gone", "decode", "other").Inc()
+	SetRoleSetRole("ns", "svc", "gone", "decode", 1, 1)
+	SetRoleSetRole("ns", "", "kept", "decode", 1, 0)
 
 	ClearRoleSet("ns", "gone")
 
-	assert.Equal(t, 3, testutil.CollectAndCount(RoleSetRolePodReplicas))
-	assert.Equal(t, 0, testutil.CollectAndCount(RoleSetRoleInPlaceFallbackTotal))
-	assert.Equal(t, 1.0, testutil.ToFloat64(RoleSetRolePodReplicas.WithLabelValues("ns", "kept", "decode", StateUnavailable)))
+	assert.Equal(t, 3, testutil.CollectAndCount(RoleSetRoleReplicas))
+	assert.Equal(t, 1.0, testutil.ToFloat64(RoleSetRoleReplicas.WithLabelValues("ns", "", "kept", "decode", StateUnavailable)))
 }

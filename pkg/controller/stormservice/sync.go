@@ -358,9 +358,15 @@ func (r *StormServiceReconciler) updateStatus(ctx context.Context, stormService 
 			reconcileErr.Error(),
 		))
 		syncStormServiceProgressingCondition(stormService, checkpoint, time.Now())
-		if err := r.trackRolloutDuration(ctx, stormService, checkpoint, false); err != nil {
-			return false, err
+		// This path keeps the last counts in the status. Set the series from
+		// spec.replicas and a fresh count of ready RoleSets, so that a failed
+		// scale-up shows the new desired count and the RoleSets still missing.
+		ready := stormService.Status.ReadyReplicas
+		if allRoleSets, err := r.getRoleSetList(ctx, stormService); err == nil {
+			readyRoleSets, _ := filterReadyRoleSets(allRoleSets)
+			ready = int32(len(readyRoleSets))
 		}
+		metrics.SetStormServiceRoleSets(stormService.Namespace, stormService.Name, stormService.Spec.ResolvedReplicas(), ready)
 		err := r.Client.Status().Update(ctx, stormService)
 		return false, err
 	}
@@ -398,9 +404,6 @@ func (r *StormServiceReconciler) updateStatus(ctx context.Context, stormService 
 		stormService.Status.UpdatedReplicas == specReplica &&
 		stormService.Status.Replicas == specReplica &&
 		stormService.Status.CurrentRevision == stormService.Status.UpdateRevision
-	if err := r.trackRolloutDuration(ctx, stormService, checkpoint, stormServiceReady); err != nil {
-		return false, err
-	}
 	if stormServiceReady {
 		setStormServiceAvailabilityCondition(&stormService.Status, true)
 	} else {

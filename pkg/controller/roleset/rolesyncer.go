@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"strconv"
-	"strings"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
@@ -33,7 +32,6 @@ import (
 	aibrixconst "github.com/vllm-project/aibrix/pkg/constants"
 	"github.com/vllm-project/aibrix/pkg/controller/constants"
 	controllerdrain "github.com/vllm-project/aibrix/pkg/controller/drain"
-	"github.com/vllm-project/aibrix/pkg/controller/stormservice/metrics"
 	ctrlutil "github.com/vllm-project/aibrix/pkg/controller/util"
 	utils "github.com/vllm-project/aibrix/pkg/controller/util/orchestration"
 	podutil "github.com/vllm-project/aibrix/pkg/utils"
@@ -831,29 +829,7 @@ func canRolloutPodsInPlace(roleSet *orchestrationv1alpha1.RoleSet, role *orchest
 	return true, "", nil
 }
 
-// classifyInPlaceFallbackReason maps a fallback reason from canInPlaceUpdatePod,
-// canRolloutPodsInPlace or the PodSet syncer to a fixed reason_class value. The
-// reasons can embed Pod names, so unknown text maps to "other" rather than to a
-// label value built from it.
-func classifyInPlaceFallbackReason(reason string) string {
-	switch {
-	case strings.Contains(reason, "non-image pod fields changed"):
-		return "non_image_field_changed"
-	case strings.Contains(reason, "no container image changes found"):
-		return "no_image_diff"
-	case strings.Contains(reason, "pod is already updated"):
-		return "already_updated"
-	case strings.Contains(reason, "init container image changes require pod recreation"):
-		return "init_container_changed"
-	case strings.Contains(reason, "uses PodSet and cannot be updated in place"):
-		return "podset_role"
-	default:
-		return "other"
-	}
-}
-
 func recordInPlaceFallback(recorder record.EventRecorder, roleSet *orchestrationv1alpha1.RoleSet, role *orchestrationv1alpha1.RoleSpec, reason string) {
-	metrics.RoleSetRoleInPlaceFallbackTotal.WithLabelValues(roleSet.Namespace, roleSet.Name, role.Name, classifyInPlaceFallbackReason(reason)).Inc()
 	if recorder == nil {
 		return
 	}
