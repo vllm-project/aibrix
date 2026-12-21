@@ -536,6 +536,42 @@ def _patch_storage(monkeypatch, requests, done: Optional[set[int]] = None):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_dispatch_stats_follow_telemetry_switch(monkeypatch, enabled):
+    from aibrix.batch.job_driver import base as base_module
+
+    monkeypatch.setattr(base_module.envs, "BATCH_DISPATCH_TELEMETRY_ENABLED", enabled)
+    monkeypatch.setattr(
+        base_module.envs, "BATCH_DISPATCH_TELEMETRY_INTERVAL_SECONDS", 0
+    )
+    job = _make_job(total=2)
+    driver, _ = _driver(job, fail_indices={1})
+    outputs, _ = _patch_storage(
+        monkeypatch,
+        [{"_request_index": i, "custom_id": str(i), "body": {}} for i in range(2)],
+    )
+    run = driver._engine.run
+    summaries = []
+
+    async def check_stats(*args, stats, **kwargs):
+        assert (stats is not None) == enabled
+        await run(*args, stats=stats, **kwargs)
+
+    def record_summary(job_id, snapshot, interval, *, final):
+        summaries.append((final, snapshot.completed, snapshot.failed))
+
+    monkeypatch.setattr(driver._engine, "run", check_stats)
+    monkeypatch.setattr(driver, "_emit_dispatch_telemetry", record_summary)
+    result = await driver.execute_worker(job.job_id)
+
+    assert summaries == ([(True, 2, 1)] if enabled else [])
+    assert set(outputs) == {0, 1}
+    assert result.status.request_counts.completed == 1
+    assert result.status.request_counts.failed == 1
+    assert result.status.usage.total_tokens == 3
+
+
+@pytest.mark.asyncio
 async def test_execute_worker_uses_concurrent_dispatch_for_known_total(monkeypatch):
     job = _make_job(total=4)
     driver, channel = _driver(job, capacity=2)
