@@ -336,45 +336,29 @@ strategy has none (`random`, `power-of-two`), and `random_estimate_failed` when 
 estimates but none could be computed, which means the stage is running without its ranking, and
 `random_no_ranked_slot` when K = 1 leaves no slot to rank.
 
-When Redis is configured, the
-estimates and the `realtime_num_requests_running` gauge take the other gateways' counts from the
-`aibrix:rrq:*` hashes. A background reader selects every ready
-pod this gateway knows via `utils.FilterReadyPod` (ready, with IP, non-terminating, non-draining)
-once per `AIBRIX_REMOTE_RUNNING_READER_INTERVAL`. If there are pods to refresh, the sweep issues one
-`ZRANGEBYSCORE` for the live gateways and one `HGETALL` per selected pod that was not refreshed
-within the last half interval, in pipelines of 100. If all selected pods were refreshed recently,
-the sweep sends no Redis commands. The first sweep starts immediately. When the randomly chosen
-startup jitter is nonzero, the next sweep starts after half the interval plus that jitter. This
-staggers subsequent sweeps across gateways that start together. Each successful exact read on the
-request path refreshes the pods it read at no extra Redis command.
+When Redis is configured, a background reader supplies the other gateways' counts for the
+estimates and the `realtime_num_requests_running` gauge, read from the `aibrix:rrq:*` hashes.
 
-A pod's remote count is used for 3 × the interval from its last successful read (3 s at the default).
-Sweeps and regular metric collection both skip pods that cease to pass `utils.FilterReadyPod`. After
-a pod recovers to Ready with an expired entry, estimates and any emitted running-request gauge use
-the local count until a successful sweep or request-path exact read refreshes the entry. A sweep that
-runs out of its Redis budget retains the results from completed batches. The next sweep resumes at
-the first unattempted eligible pod after partial progress, or advances past a batch if there was no
-progress. Other gateways' fields
-are counted while their heartbeat is within the 3 s liveness window that the exact reads use, so
-when sweeps succeed a crashed gateway's counts stop being picked up by new sweeps within about 3 s
-plus one sweep interval (existing cached entries age out after 3 × the interval from their `readAt`
-if not overwritten).
-`aibrix_gateway_remote_running_reader_pods{state}` counts the pods selected as ready at sweep start
-that remain ready (`utils.FilterReadyPod`) at the end of the sweep by whether their count was read
-within the limit (`fresh`), longer ago (`stale`, not used) or never (`unread`), and
+Once per `AIBRIX_REMOTE_RUNNING_READER_INTERVAL` (default `1s`), it reads every ready pod this
+gateway knows (`utils.FilterReadyPod`): one `ZRANGEBYSCORE` for the live gateways, then one
+`HGETALL` per pod not refreshed within the last half interval, in pipelines of 100. If every pod
+was refreshed recently, the sweep sends no commands. The first sweep starts immediately, and later
+sweeps are staggered by a random startup jitter so that gateways starting together do not sweep
+together. Each exact read on the request path also refreshes the pods it read, with no extra command.
+
+A pod's remote count is used for 3 × the interval after it was read (3 s by default). After that
+(`stale`), or before the first read (`unread`), the estimates use this gateway's local count.
+`realtime_num_requests_running` then shows the local count for a `stale` pod and is not emitted for
+an `unread` pod. A sweep that runs out of time keeps the batches it finished, and the next sweep
+resumes where it stopped. Another gateway's count is included only while its heartbeat is within
+the 3 s liveness window, so a crashed gateway's counts stop being used within about 3 s plus one
+sweep interval.
+
+`aibrix_gateway_remote_running_reader_pods{state}` counts the pods that were ready at sweep start
+and still are at its end, by `fresh`, `stale` or `unread`.
 `aibrix_gateway_remote_running_reader_oldest_read_age_seconds` is the age of the least recently
-read one among them. A `stale` pod falls back to this gateway's local count in both the candidate
-estimates and the `realtime_num_requests_running` gauge; an `unread` pod falls back to the local
-count in the estimates and skips emission for `realtime_num_requests_running`, while fresh neighbors
-still include remote counts (making it appear lighter by the missing remote share). A sustained
-non-zero `stale` gauge means sweeps or exact reads are not reaching every pod within 3 × the
-interval (for example, an interval shorter than one fleet sweep or Redis instability).
-
-**Upgrade and rollback (#3442).** Before rolling out this version, run a release with
-#3532 on every gateway and verify that each logs `Initializing remote running reader`.
-This version stops writing `aibrix:pod:*`. Older gateways using snapshot reads will undercount
-requests from upgraded gateways. Migrate external consumers before upgrading
-and replace `aibrix_gateway_snapshot_*` dashboards with the reader metrics above.
+read of them. A sustained non-zero `stale` means sweeps are not reaching every pod within 3 × the
+interval (for example, an interval shorter than one fleet sweep, or Redis instability).
 
 | Variable | Type | Default | Description | Source |
 |---|---|---|---|---|
