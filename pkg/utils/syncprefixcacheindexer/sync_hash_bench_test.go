@@ -20,7 +20,9 @@ import (
 	crand "crypto/rand"
 	"fmt"
 	"math/rand"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -411,5 +413,96 @@ func BenchmarkEviction(b *testing.B) {
 
 	for i := 0; i < b.N; i++ {
 		table.performEviction()
+	}
+}
+
+// BenchmarkMatchPrefixDuringSweep measures how long lookups wait while the
+// periodic sweep walks a large context, for several batch sizes and pods per
+// prefix. The index always holds 1,024,000 (prefix, pod) entries and none are
+// expired, so every sweep checks all of them. batch=all never releases the
+// lock. Run it with a fixed count, for example -benchtime=20x.
+func BenchmarkMatchPrefixDuringSweep(b *testing.B) {
+	const (
+		entries      = 1024000
+		readers      = 8
+		readInterval = 2 * time.Millisecond
+		promptBlocks = 64
+	)
+	for _, podsPerPrefix := range []int{1, 10, 100} {
+		table := NewSyncPrefixHashTable()
+		data := table.getOrCreateContextData(ModelContext{ModelName: testModelName, LoraID: -1})
+
+		tokens := make([]byte, promptBlocks*table.blockSize)
+		hashes := table.GetPrefixHashes(tokens)
+		ready := make(map[string]struct{}, podsPerPrefix)
+		for pod := 0; pod < podsPerPrefix; pod++ {
+			ready[fmt.Sprintf("default/pod-%d", pod)] = struct{}{}
+		}
+		prefixes := entries / podsPerPrefix
+		now := time.Now().Unix()
+		for i := 0; i < prefixes; i++ {
+			hash := uint64(i)
+			if i < len(hashes) {
+				hash = hashes[i]
+			}
+			pods := make(map[string]*PodInfo, podsPerPrefix)
+			for pod := range ready {
+				info := &PodInfo{SourcePod: pod}
+				info.LastAccessTime.Store(now)
+				pods[pod] = info
+			}
+			data.prefixStore.prefixMap[hash] = pods
+		}
+		data.prefixStore.totalPrefixes = int64(prefixes)
+
+		for _, batch := range []int{prefixes + 1, 256, 1024, 8192} {
+			name := fmt.Sprintf("podsPerPrefix=%d/batch=%d", podsPerPrefix, batch)
+			if batch > prefixes {
+				name = fmt.Sprintf("podsPerPrefix=%d/batch=all", podsPerPrefix)
+			}
+			b.Run(name, func(b *testing.B) {
+				var sweeping, stop atomic.Bool
+				waits := make([][]time.Duration, readers)
+				var wg sync.WaitGroup
+				for r := 0; r < readers; r++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						for !stop.Load() {
+							during := sweeping.Load()
+							start := time.Now()
+							table.MatchPrefix(testModelName, -1, tokens, ready)
+							if during {
+								waits[r] = append(waits[r], time.Since(start))
+							}
+							time.Sleep(readInterval)
+						}
+					}()
+				}
+
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					b.StopTimer()
+					time.Sleep(10 * readInterval) // let readers drain the last sweep
+					b.StartTimer()
+					sweeping.Store(true)
+					sweepExpiredPods(data, now-1, batch, nil)
+					sweeping.Store(false)
+				}
+				b.StopTimer()
+				stop.Store(true)
+				wg.Wait()
+
+				all := slices.Concat(waits...)
+				if len(all) == 0 {
+					return
+				}
+				slices.Sort(all)
+				b.ReportMetric(float64(all[len(all)*99/100].Microseconds())/1000, "p99-wait-ms")
+				b.ReportMetric(float64(all[len(all)-1].Microseconds())/1000, "max-wait-ms")
+				b.ReportMetric(float64(len(all)), "lookups")
+			})
+		}
+		table.Close()
 	}
 }
