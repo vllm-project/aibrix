@@ -26,6 +26,7 @@ import (
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"github.com/onsi/ginkgo/v2"
 	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/metrics"
 	gatewayplugin "github.com/vllm-project/aibrix/pkg/plugins/gateway"
@@ -349,6 +350,9 @@ func newGatewayFixtureWithRequestBody(
 	// Both dependencies stay local so cases cannot observe process-global
 	// routing/cache registries or shared prefix state.
 	routerManager := routingalgorithms.NewRouterManagerWithCacheAndPrefixIndexer(c, prefixIndexer)
+	// Registered right after construction so it also runs when setup fails.
+	// The manager is injected, so Server.Shutdown leaves it open.
+	ginkgo.DeferCleanup(routerManager.Close)
 	f.server = gatewayplugin.NewServerWithOptions(
 		nil, nil, nil,
 		gatewayplugin.ServerOptions{
