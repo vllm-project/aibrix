@@ -148,6 +148,8 @@ type promptState struct {
 	prefixTokens []byte
 	// prefixScore returns a scorer of the match depths of prefixTokens, see PrefixMatchScore.
 	prefixScore func() func(depth int) int
+	// prefixScoreDetail is the router's own record of prefixScore, see PrefixScoreDetail.
+	prefixScoreDetail any
 	// prefixMedia holds the weighted media parts of the prefix-match key, see PrefixMedia.
 	prefixMedia []MediaRef
 }
@@ -516,6 +518,7 @@ func (r *RoutingContext) SetPrefixTokens(tokens []byte) {
 	r.SetSeededPrefixMatch(nil)
 	r.prompt.prefixTokens = tokens
 	r.prompt.prefixScore = nil
+	r.prompt.prefixScoreDetail = nil
 }
 
 // SetPrefixTokensScored is SetPrefixTokens for tokens whose match depths are scored by a scorer
@@ -534,6 +537,18 @@ func (r *RoutingContext) PrefixMatchScore() func(depth int) int {
 		return nil
 	}
 	return r.prompt.prefixScore()
+}
+
+// PrefixScoreDetail returns the value stored by SetPrefixScoreDetail for the current prefix
+// tokens, or nil. The router that scored the tokens keeps it to describe a match later without
+// tokenizing the prompt again.
+func (r *RoutingContext) PrefixScoreDetail() any {
+	return r.prompt.prefixScoreDetail
+}
+
+// SetPrefixScoreDetail stores detail with the current prefix tokens. Storing new tokens clears it.
+func (r *RoutingContext) SetPrefixScoreDetail(detail any) {
+	r.prompt.prefixScoreDetail = detail
 }
 
 // PrefixMedia returns the weighted media parts of the prefix-match key, in key order.

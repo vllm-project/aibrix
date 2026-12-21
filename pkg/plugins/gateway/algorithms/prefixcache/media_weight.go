@@ -219,11 +219,13 @@ func mediaWeightedTokens(ctx *types.RoutingContext, tok tokenizer.Tokenizer, key
 	return tokens, newMediaScore(len(tokens)/blockSize, spans), nil
 }
 
-// padToBlock pads tokens with zero bytes to a multiple of blockSize. A character-tokenized key
-// never holds a zero byte (JSON escapes it), so padding cannot equal text.
+// padToBlock pads tokens with 0xFF bytes to a multiple of blockSize, so padding cannot equal
+// text. A character-tokenized key is UTF-8, which never holds 0xFF. A tiktoken (cl100k_base)
+// token is 4 bytes, big-endian, of an ID below 2^24, so its first byte is always 0x00. Zero
+// padding would not do: token 0 ("!") encodes as four zero bytes.
 func padToBlock(tokens []byte, blockSize int) []byte {
 	for len(tokens)%blockSize != 0 {
-		tokens = append(tokens, 0)
+		tokens = append(tokens, 0xFF)
 	}
 	return tokens
 }

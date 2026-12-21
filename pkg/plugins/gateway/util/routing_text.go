@@ -636,7 +636,8 @@ func (b *PromptTextBuilder) mediaPart(members []objectMember) (typ, rawURL strin
 			rawURL, _ = objectString(members[i].value, "url")
 		}
 	}
-	if rawURL == "" || strings.HasPrefix(rawURL, "data:") || isBlob(rawURL) {
+	// URI schemes are case-insensitive, so DATA: is inline media too.
+	if rawURL == "" || (len(rawURL) >= len("data:") && strings.EqualFold(rawURL[:len("data:")], "data:")) || isBlob(rawURL) {
 		return "", "", 0, false
 	}
 	return typ, rawURL, weight, true

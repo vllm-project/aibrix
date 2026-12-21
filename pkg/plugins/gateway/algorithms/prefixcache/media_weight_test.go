@@ -140,6 +140,26 @@ func TestMediaWeightedTokens_Layout(t *testing.T) {
 	}
 }
 
+func TestPadToBlock_NeverEqualsTiktokenText(t *testing.T) {
+	// tiktoken encodes token 0 ("!") as four zero bytes, so zero padding after "Hello" would
+	// hash like "Hello!" in a block of more than 4 bytes (128 in the shipped manifest).
+	tok := tokenizer.NewTiktokenTokenizer()
+	bang, err := tok.TokenizeInputText("!")
+	require.NoError(t, err)
+	require.Equal(t, []byte{0, 0, 0, 0}, bang, `"!" must be token 0 for this test to mean anything`)
+	hello, err := tok.TokenizeInputText("Hello")
+	require.NoError(t, err)
+	for _, blockSize := range []int{8, 16, 128} {
+		padded := padToBlock(append([]byte(nil), hello...), blockSize)
+		require.Len(t, padded, ((len(hello)+blockSize-1)/blockSize)*blockSize)
+		withBang := append(append([]byte(nil), hello...), bang...)
+		assert.NotEqual(t, withBang, padded[:len(withBang)], "block size %d: padding must not read as a token", blockSize)
+		for i := len(hello); i < len(padded); i += 4 {
+			assert.Equal(t, byte(0xFF), padded[i], "block size %d: no padded word can start like a tiktoken ID", blockSize)
+		}
+	}
+}
+
 func TestMediaWeightedTokens_LaterTurnExtends(t *testing.T) {
 	tok, err := tokenizer.NewTokenizer("character", nil)
 	require.NoError(t, err)
@@ -282,6 +302,8 @@ func TestPrefixCacheMediaWeighting_TokensCachedOnce(t *testing.T) {
 	assert.Equal(t, first, second)
 	assert.Equal(t, calls, counting.calls, "the weighted tokens are reused for the rest of the decision")
 	assert.NotNil(t, ctx.PrefixMatchScore())
+	score, _ := ctx.PrefixScoreDetail().(*mediaScore)
+	assert.NotNil(t, score, "the score is kept for logMediaMatch, which would otherwise tokenize again")
 }
 
 func TestPrefixCacheMediaWeighting_ManyImages(t *testing.T) {

@@ -561,10 +561,13 @@ func TestRoutingContext_PrefixMediaAndScore(t *testing.T) {
 	require.NotNil(t, ctx.PrefixMatchScore())
 	assert.Equal(t, 3, ctx.PrefixMatchScore()(3))
 	assert.Equal(t, 2, scorers, "each lookup gets its own scorer")
+	ctx.SetPrefixScoreDetail("detail")
+	assert.Equal(t, "detail", ctx.PrefixScoreDetail())
 
-	// New tokens drop the score of the old ones.
+	// New tokens drop the score of the old ones, and its detail.
 	ctx.SetPrefixTokens([]byte("efgh"))
 	assert.Nil(t, ctx.PrefixMatchScore())
+	assert.Nil(t, ctx.PrefixScoreDetail())
 
 	// A reused context starts without the previous request's media or score.
 	ctx.SetPrefixTokensScored([]byte("abcd"), score)

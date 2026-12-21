@@ -521,6 +521,7 @@ func (p *prefixCacheRouter) tokenizeMediaWeighted(ctx *types.RoutingContext, med
 			"parts", describeMediaParts(media, score))
 	}
 	ctx.SetPrefixTokensScored(tokens, score.scorer)
+	ctx.SetPrefixScoreDetail(score) // for logMediaMatch
 	return tokens, nil
 }
 
@@ -650,9 +651,11 @@ func (p prefixCacheRouter) PostRouteUpdate(ctx *types.RoutingContext, readyPodLi
 	targetPodKey := utils.GeneratePodKey(targetPod.Namespace, targetPod.Name)
 	matchedPods, prefixHashes := p.matchPrefix(ctx, []*v1.Pod{targetPod}, tokens, false)
 
+	// Log the media match even when the target holds none of the prefix: top_holders then shows
+	// which pods did, as it does from Route.
+	p.logMediaMatch(ctx, readyPodList, tokens, targetPod)
 	matchPercent := matchedPods[targetPodKey]
 	if matchPercent > 0 && klog.V(4).Enabled() {
-		p.logMediaMatch(ctx, readyPodList, tokens, targetPod)
 		klog.V(4).InfoS("prefix_cache_route",
 			"request_id", ctx.RequestID,
 			"target_pod", targetPod.Name,
@@ -910,9 +913,14 @@ func (p *prefixCacheRouter) logMediaMatch(ctx *types.RoutingContext, readyPodLis
 	if !klog.V(4).Enabled() || !p.weighsMedia(ctx) {
 		return
 	}
-	_, score, err := mediaWeightedTokens(ctx, p.tokenizer, ctx.PrefixText(), ctx.PrefixMedia())
-	if err != nil {
-		return
+	// tokenizeMediaWeighted stored the score with the tokens. Only tokens stored another way
+	// lack it, and then the prompt is tokenized again here.
+	score, _ := ctx.PrefixScoreDetail().(*mediaScore)
+	if score == nil {
+		var err error
+		if _, score, err = mediaWeightedTokens(ctx, p.tokenizer, ctx.PrefixText(), ctx.PrefixMedia()); err != nil {
+			return
+		}
 	}
 	targetKey := utils.GeneratePodKey(targetPod.Namespace, targetPod.Name)
 	ready := keySetFromPodList(readyPodList)

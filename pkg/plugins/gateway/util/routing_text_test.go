@@ -635,6 +635,8 @@ func TestPromptTextMedia_NotRecorded(t *testing.T) {
 		"tool schema shaped like media": `{"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"image_url","image_url":{"url":"https://x.com/t"}}}}],"messages":[{"role":"user","content":"hi"}]}`,
 		"data URI":                      chatBody(`[{"role":"user","content":[` + imagePart("data:image/png;base64,"+blob) + `]}]`),
 		"short data URI":                chatBody(`[{"role":"user","content":[` + imagePart("data:,x") + `]}]`),
+		"uppercase data URI":            chatBody(`[{"role":"user","content":[` + imagePart("DATA:image/png;base64,"+blob) + `]}]`),
+		"mixed-case short data URI":     chatBody(`[{"role":"user","content":[` + imagePart("Data:,x") + `]}]`),
 		"inline audio":                  chatBody(`[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"` + blob + `","format":"wav"}}]}]`),
 		"unweighted part type":          chatBody(`[{"role":"user","content":[{"type":"file","file":{"url":"https://x.com/f.pdf"}}]}]`),
 		"media outside content":         chatBody(`[{"role":"user","content":"hi","extra":` + imagePart("https://x.com/a.jpg") + `}]`),
