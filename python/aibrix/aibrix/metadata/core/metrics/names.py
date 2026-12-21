@@ -79,7 +79,8 @@ METRIC_METADATA_BATCH_JOBDRIVER_REQUEST_REASONING_TOKENS = (
     "metadata.batch.driver.request.reasoning_tokens"
 )
 
-# Structured batch dispatch telemetry family.
+# Structured batch dispatch telemetry family. Window fields include avg/p90
+# timings for multipart_mode_check_seconds and part_upload_seconds.
 METRIC_METADATA_BATCH_DISPATCH_TELEMETRY = "metadata.batch.dispatch.telemetry"
 METRIC_METADATA_BATCH_DISPATCH_TELEMETRY_SUMMARY = (
     "metadata.batch.dispatch.telemetry.summary"

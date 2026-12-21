@@ -1833,6 +1833,10 @@ class BaseJobDriver:
                         storage_persistence_seconds=(
                             persistence_timing.storage_persistence_seconds
                         ),
+                        multipart_mode_check_seconds=(
+                            persistence_timing.multipart_mode_check_seconds
+                        ),
+                        part_upload_seconds=persistence_timing.part_upload_seconds,
                         metastore_operation_seconds=(
                             persistence_timing.metastore_operation_seconds
                         ),
@@ -1985,6 +1989,10 @@ class BaseJobDriver:
             "p90_metastore_operation_seconds": (
                 snapshot.p90_metastore_operation_seconds
             ),
+            "avg_multipart_mode_check_seconds": snapshot.avg_multipart_mode_check_seconds,
+            "p90_multipart_mode_check_seconds": snapshot.p90_multipart_mode_check_seconds,
+            "avg_part_upload_seconds": snapshot.avg_part_upload_seconds,
+            "p90_part_upload_seconds": snapshot.p90_part_upload_seconds,
             "avg_timer_drift_seconds": snapshot.avg_timer_drift_seconds,
             "p90_timer_drift_seconds": snapshot.p90_timer_drift_seconds,
             "max_timer_drift_seconds": snapshot.max_timer_drift_seconds,

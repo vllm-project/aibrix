@@ -206,6 +206,16 @@ AIBrix OpenTSDB telemetry is tested against OpenTSDB's stock
 With the default global `service` tag, the widest supported metadata telemetry
 families use up to `8` OpenTSDB tags after control tags are stripped.
 
+## Batch output timing
+
+With `AIBRIX_BATCH_DISPATCH_TELEMETRY_ENABLED=1`, dispatch windows report
+`avg_` and `p90_` values in seconds for each observed operation.
+`multipart_mode_check_seconds` measures the metadata existence check.
+`part_upload_seconds` measures the native upload or staged object PUT.
+Skipped checks contribute no sample. Both operations are included in
+`storage_persistence_seconds`. The completion marker remains separate in
+`metastore_operation_seconds`.
+
 ## Grafana Dashboard
 
 The metadata dashboard lives at:

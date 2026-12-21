@@ -267,6 +267,65 @@ async def test_write_job_output_data_returns_breakdown_timing(mock_storage):
     assert timing.metastore_operation_seconds >= 0
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["staged", "native", "local"])
+@pytest.mark.parametrize("slow", ["check", "upload", "marker"])
+async def test_output_write_timing_isolates_operations(
+    tmp_path, monkeypatch, mode, slow
+):
+    storage = create_storage(StorageType.LOCAL, base_path=str(tmp_path))
+    adapter = BatchStorageAdapter(storage)
+    job = create_test_batch_job()
+    now = 0.0
+    calls = []
+
+    def operation(name, result):
+        async def run(*args, **kwargs):
+            nonlocal now
+            calls.append(name)
+            if slow == name:
+                now += 0.125
+            return result
+
+        return run
+
+    monkeypatch.setattr(adapter_module.envs, "BATCH_DISPATCH_TELEMETRY_ENABLED", True)
+    monkeypatch.setattr(time, "perf_counter", lambda: now)
+    monkeypatch.setattr(
+        storage, "is_native_multipart_supported", lambda: mode != "local"
+    )
+    monkeypatch.setattr(storage, "object_exists", operation("check", mode == "staged"))
+    method = "_native_upload_part" if mode == "native" else "put_object"
+    monkeypatch.setattr(storage, method, operation("upload", "etag"))
+    monkeypatch.setattr(adapter_module, "unlock_request", operation("marker", True))
+
+    timing = await adapter.write_job_output_data(job, 0, {"custom_id": "r0"})
+
+    assert calls == (["check"] if mode != "local" else []) + ["upload", "marker"]
+    check = 0.125 if slow == "check" and mode != "local" else 0.0
+    upload = 0.125 if slow == "upload" else 0.0
+    assert timing.multipart_mode_check_seconds == (None if mode == "local" else check)
+    assert timing.part_upload_seconds == upload
+    assert timing.storage_persistence_seconds == check + upload
+    assert timing.metastore_operation_seconds == (0.125 if slow == "marker" else 0.0)
+
+
+@pytest.mark.asyncio
+async def test_output_write_timing_disabled_keeps_upload_contract(
+    tmp_path, monkeypatch
+):
+    storage = create_storage(StorageType.LOCAL, base_path=str(tmp_path))
+    adapter = BatchStorageAdapter(storage)
+    job = create_test_batch_job()
+    marker = AsyncMock(return_value=True)
+    monkeypatch.setattr(adapter_module.envs, "BATCH_DISPATCH_TELEMETRY_ENABLED", False)
+    monkeypatch.setattr(adapter_module, "unlock_request", marker)
+    timing = await adapter.write_job_output_data(job, 0, {"custom_id": "r0"})
+    assert timing.multipart_mode_check_seconds is None
+    assert timing.part_upload_seconds is None
+    assert marker.await_count == 1
+
+
 class _FakeRequestLocks:
     """Lock state keyed by request index, behind adapter lock keys."""
 
