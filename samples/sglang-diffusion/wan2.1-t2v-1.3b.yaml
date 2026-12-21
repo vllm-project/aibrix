@@ -4,12 +4,12 @@
 # Video generation is an async job. Through the AIBrix gateway (see
 # docs/source/features/gateway-routing/omni.rst for $BASE), send the request as
 # multipart/form-data with a `model` form field, which the gateway reads to route:
-#   job_id=$(curl -s $BASE/v1/videos \
+#   job_id=$(curl -fsS "$BASE/v1/videos" \
 #     -F "model=wan21-t2v-13b" \
 #     -F "prompt=A calico cat playing a piano on stage" \
-#     -F "size=832x480" | jq -r '.id')
-#   curl -s $BASE/v1/videos/$job_id                       # poll until `status` is `completed`
-#   curl -s $BASE/v1/videos/$job_id/content -o cat.mp4    # fetch the MP4
+#     -F "size=832x480" | jq -er '.id')
+#   curl -fsS "$BASE/v1/videos/$job_id"                       # poll until `status` is `completed`
+#   curl -fsS "$BASE/v1/videos/$job_id/content" -o cat.mp4    # fetch the MP4
 # The gateway hands back its own job id and pins the follow-up calls to the pod that
 # owns the job; see docs/source/features/gateway-routing/omni-video.rst.
 apiVersion: apps/v1
@@ -34,7 +34,7 @@ spec:
     spec:
       containers:
         - name: sglang-diffusion
-          image: lmsysorg/sglang:latest # Note: Pin a release tag for production; upstream's diffusion install guide names `latest`.
+          image: lmsysorg/sglang@sha256:a5e89fd879e37fe08dedf8f764c3a9af54a018350b5e316b73f4dea3942f1850
           command:
             - sglang
             - serve
