@@ -1,0 +1,106 @@
+# See README.md for the multipart image editing example.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    model.aibrix.ai/name: qwen-image-edit
+    model.aibrix.ai/port: "30000"
+  name: qwen-image-edit
+  namespace: default
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  progressDeadlineSeconds: 1500
+  selector:
+    matchLabels:
+      model.aibrix.ai/name: qwen-image-edit
+      model.aibrix.ai/port: "30000"
+  template:
+    metadata:
+      labels:
+        model.aibrix.ai/name: qwen-image-edit
+        model.aibrix.ai/port: "30000"
+    spec:
+      containers:
+        - name: sglang-diffusion
+          image: lmsysorg/sglang@sha256:a5e89fd879e37fe08dedf8f764c3a9af54a018350b5e316b73f4dea3942f1850
+          command:
+            - sglang
+            - serve
+            - --model-path
+            - Qwen/Qwen-Image-Edit
+            - --served-model-name
+            - qwen-image-edit
+            - --host
+            - "0.0.0.0"
+            - --port
+            - "30000"
+            - --num-gpus
+            - "1"
+          env:
+            - name: HF_HOME
+              value: /models/huggingface
+          ports:
+            - containerPort: 30000
+              protocol: TCP
+          volumeMounts:
+            - mountPath: /models
+              name: models
+            - mountPath: /dev/shm
+              name: shm
+          resources:
+            limits:
+              nvidia.com/gpu: "1"
+            requests:
+              nvidia.com/gpu: "1"
+          livenessProbe:
+            httpGet:
+              path: /v1/models
+              port: 30000
+              scheme: HTTP
+            failureThreshold: 3
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /v1/models
+              port: 30000
+              scheme: HTTP
+            failureThreshold: 5
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 3
+          startupProbe:
+            httpGet:
+              path: /v1/models
+              port: 30000
+              scheme: HTTP
+            failureThreshold: 120
+            periodSeconds: 10
+            successThreshold: 1
+            timeoutSeconds: 3
+      volumes:
+        - name: models
+          hostPath:
+            path: /root/models
+            type: DirectoryOrCreate
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: qwen-image-edit
+  namespace: default
+spec:
+  selector:
+    model.aibrix.ai/name: qwen-image-edit
+  ports:
+    - name: serve
+      port: 30000
+      protocol: TCP
+      targetPort: 30000

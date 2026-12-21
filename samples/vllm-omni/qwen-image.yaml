@@ -1,0 +1,97 @@
+# Pre-download the pinned snapshot on the GPU node as described in README.md.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    model.aibrix.ai/name: vm-qwen-image
+    model.aibrix.ai/port: "8000"
+  name: vm-qwen-image
+  namespace: default
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  progressDeadlineSeconds: 1500
+  selector:
+    matchLabels:
+      model.aibrix.ai/name: vm-qwen-image
+      model.aibrix.ai/port: "8000"
+  template:
+    metadata:
+      labels:
+        model.aibrix.ai/name: vm-qwen-image
+        model.aibrix.ai/port: "8000"
+    spec:
+      containers:
+        - name: vllm-omni
+          image: vllm/vllm-omni:v0.28.0
+          command:
+            - vllm
+            - serve
+            - /models/Qwen-Image
+            - --served-model-name
+            - vm-qwen-image
+            - --host
+            - "0.0.0.0"
+            - --port
+            - "8000"
+            - --omni
+            - --enable-layerwise-offload
+          ports:
+            - containerPort: 8000
+              protocol: TCP
+          volumeMounts:
+            - mountPath: /models
+              readOnly: true
+              name: models
+          resources:
+            limits:
+              nvidia.com/gpu: "1"
+            requests:
+              nvidia.com/gpu: "1"
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+              scheme: HTTP
+            failureThreshold: 3
+            periodSeconds: 5
+            successThreshold: 1
+            timeoutSeconds: 1
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+              scheme: HTTP
+            failureThreshold: 5
+            periodSeconds: 5
+            successThreshold: 1
+            timeoutSeconds: 1
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8000
+              scheme: HTTP
+            failureThreshold: 240
+            periodSeconds: 5
+            successThreshold: 1
+            timeoutSeconds: 1
+      volumes:
+        - name: models
+          hostPath:
+            path: /data00/models
+            type: Directory
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vm-qwen-image
+  namespace: default
+spec:
+  selector:
+    model.aibrix.ai/name: vm-qwen-image
+  ports:
+    - name: serve
+      port: 8000
+      protocol: TCP
+      targetPort: 8000
