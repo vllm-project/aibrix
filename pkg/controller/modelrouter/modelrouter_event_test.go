@@ -190,6 +190,14 @@ func TestInformerEventsCreateHTTPRoute(t *testing.T) {
 				if paths[i] != want {
 					t.Errorf("match[%d] = %q, want %q", i, paths[i], want)
 				}
+				wantType := gatewayv1.PathMatchPathPrefix
+				if want == "/v1/videos/sync" {
+					wantType = gatewayv1.PathMatchExact
+				}
+				gotType := route.Spec.Rules[0].Matches[i].Path.Type
+				if gotType == nil || *gotType != wantType {
+					t.Errorf("match[%d] (%q) type = %v, want %q", i, want, gotType, wantType)
+				}
 			}
 			if len(route.Spec.Rules[0].Matches[0].Headers) != 1 || route.Spec.Rules[0].Matches[0].Headers[0].Value != modelName {
 				t.Errorf("model header match = %#v", route.Spec.Rules[0].Matches[0].Headers)

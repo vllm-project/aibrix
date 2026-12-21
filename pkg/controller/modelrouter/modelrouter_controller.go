@@ -96,6 +96,7 @@ var modelPaths = []string{
 	// Video
 	"/v1/video",
 	"/v1/videos",
+	"/v1/videos/sync",
 
 	// Audio
 	"/v1/audio/transcriptions",
@@ -107,6 +108,16 @@ var modelPaths = []string{
 	// Engine-native utilities
 	"/tokenize",
 	"/pooling",
+}
+
+// exactModelPaths lists default modelPaths entries that must use PathMatchExact so
+// the model HTTPRoute outranks header-less Exact reserved routes (Envoy Gateway
+// ranks Exact > RegularExpression > PathPrefix). For /v1/videos/sync,
+// reserved-router-videos-streaming uses Exact and points to gateway-plugins:50052;
+// without an Exact match + model header here, requests with no routing-strategy
+// header stay on the reserved route and fail with HTTP 502.
+var exactModelPaths = map[string]bool{
+	"/v1/videos/sync": true,
 }
 
 //+kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
@@ -403,9 +414,13 @@ func (m *ModelRouter) buildHTTPRoute(namespace, modelName string, labels map[str
 
 	matches := make([]gatewayv1.HTTPRouteMatch, len(modelPaths))
 	for i, p := range modelPaths {
+		matchType := gatewayv1.PathMatchPathPrefix
+		if exactModelPaths[p] {
+			matchType = gatewayv1.PathMatchExact
+		}
 		matches[i] = gatewayv1.HTTPRouteMatch{
 			Path: &gatewayv1.HTTPPathMatch{
-				Type:  ptr.To(gatewayv1.PathMatchPathPrefix),
+				Type:  ptr.To(matchType),
 				Value: ptr.To(p),
 			},
 			Headers: []gatewayv1.HTTPHeaderMatch{
