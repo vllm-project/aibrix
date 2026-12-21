@@ -369,6 +369,7 @@ count in the estimates and skips emission for `realtime_num_requests_running`, w
 still include remote counts (making it appear lighter by the missing remote share). A sustained
 non-zero `stale` gauge means sweeps or exact reads are not reaching every pod within 3 × the
 interval (for example, an interval shorter than one fleet sweep or Redis instability).
+
 **Upgrade and rollback (#3442).** Before rolling out this version, run a release with
 #3532 on every gateway and verify that each logs `Initializing remote running reader`.
 Remove any override of `AIBRIX_REMOTE_RUNNING_READER_ENABLED`. This version ignores that

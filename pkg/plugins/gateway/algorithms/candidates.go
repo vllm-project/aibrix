@@ -71,7 +71,7 @@ const candidateScoutFactor = 4
 
 // The best K/2 scouted pods (rounded down) are ranked into the set; the other slots go to pods
 // drawn at random from the whole fleet. The random half does two jobs. The estimates lag (other
-// gateways' running counts by up to one gateway-snapshot interval, scraped engine metrics by up
+// gateways' running counts by up to one remote-reader sweep interval, scraped engine metrics by up
 // to one scrape interval), so between refreshes every request ranks the same pods first; random
 // pods keep others in view, and the exact scoring that follows decides between them. And the
 // load-imbalance gate and the blend's normalization run on the candidates and assume they look

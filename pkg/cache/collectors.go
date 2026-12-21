@@ -88,7 +88,7 @@ func (c *podGatewayMetricsCollector) Describe(ch chan<- *prometheus.Desc) {
 }
 
 func (c *podGatewayMetricsCollector) Collect(ch chan<- prometheus.Metric) {
-	now := c.store.snapshotNow()
+	now := c.store.now()
 	c.store.metaPods.Range(func(_ string, pod *Pod) bool {
 		if pod == nil || pod.Pod == nil || !utils.FilterReadyPod(pod.Pod) || c.store.isPodQuarantined(pod.Pod) {
 			return true

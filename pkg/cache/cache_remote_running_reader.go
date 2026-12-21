@@ -21,7 +21,6 @@ import (
 	"errors"
 	"math"
 	"math/rand/v2"
-	"os"
 	"sort"
 	"strconv"
 	"sync"
@@ -51,6 +50,9 @@ const (
 	remoteRunningReaderMaxAgeIntervals = 3
 	// Bound the number of HGETALLs in a single pipeline.
 	remoteRunningReaderBatchSize = 100
+	// remoteRunningReaderErrorLogInterval is how often each recurring sweep failure is logged
+	// at Error level; repeats within it are only counted.
+	remoteRunningReaderErrorLogInterval = 30 * time.Second
 )
 
 // remoteRunningReader holds, per pod key, the other live gateways' summed running count with the
@@ -78,25 +80,14 @@ func newRemoteRunningReader(store *Store, interval time.Duration) *remoteRunning
 		store:    store,
 		interval: interval,
 		maxAge:   remoteRunningReaderMaxAgeIntervals * interval,
-		errLog:   newRateLimitedErrorLog(30 * time.Second),
+		errLog:   newRateLimitedErrorLog(remoteRunningReaderErrorLogInterval),
 	}
 }
 
-var gatewayPodName = func() string {
-	if name := os.Getenv("POD_NAME"); name != "" {
-		return name
-	}
-	name, _ := os.Hostname()
-	if name == "" {
-		return "unknown-gateway"
-	}
-	return name
-}()
-
-// snapshotNow is snapshotClock, or time.Now when it is unset.
-func (c *Store) snapshotNow() time.Time {
-	if c.snapshotClock != nil {
-		return c.snapshotClock()
+// now is clock, or time.Now when it is unset.
+func (c *Store) now() time.Time {
+	if c.clock != nil {
+		return c.clock()
 	}
 	return time.Now()
 }
@@ -185,7 +176,7 @@ func (r *remoteRunningReader) sweep() {
 	first := sort.SearchStrings(keys, r.resumeAt) % len(keys)
 	keys = append(keys[first:len(keys):len(keys)], keys[:first]...)
 
-	sweepStart := c.snapshotNow()
+	sweepStart := c.now()
 	halfInterval := r.interval / 2
 	toRead := make([]string, 0, len(keys))
 	for _, podKey := range keys {
@@ -230,7 +221,7 @@ func (r *remoteRunningReader) sweep() {
 
 	for start := 0; start < len(toRead); start += remoteRunningReaderBatchSize {
 		chunk := toRead[start:min(start+remoteRunningReaderBatchSize, len(toRead))]
-		readAt := c.snapshotNow()
+		readAt := c.now()
 		pipe := client.Pipeline()
 		cmds := make([]*redis.MapStringStringCmd, len(chunk))
 		for i, podKey := range chunk {
@@ -340,7 +331,7 @@ var (
 // recordFreshness sets the reader's freshness gauges over podKeys at the end of a sweep. They are
 // registered lazily on the first sweep.
 func (r *remoteRunningReader) recordFreshness(podKeys []string) {
-	now := r.store.snapshotNow()
+	now := r.store.now()
 	var fresh, stale, unread int
 	var oldest time.Duration
 	for _, podKey := range podKeys {
@@ -386,8 +377,9 @@ func isRedisReply(err error) bool {
 	return errors.As(err, &re)
 }
 
-// The reader loop owns this log and limits each recurring error independently. mu keeps it safe
-// for concurrent use: a concurrent write to the events map would crash the process.
+// rateLimitedErrorLog limits each recurring error independently. The sweep is its only caller
+// today, but mu keeps it safe for concurrent use: a concurrent write to the events map would
+// crash the process.
 type rateLimitedErrorLog struct {
 	mu       sync.Mutex // guards events
 	interval time.Duration

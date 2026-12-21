@@ -176,7 +176,8 @@ from other gateways. The value is a pod total across all models and adapters.
 same annotation or an empty value.
 
 Unlike the local counts in `gateway_pod_outstanding_requests`, these estimates
-overlap across reporting gateways and can differ with snapshot freshness.
+overlap across reporting gateways and can differ with how recently each gateway
+read the remote counts.
 Do not sum them across gateway replicas: doing so can double-count requests.
 Select a reporting gateway with `gateway_pod` when inspecting an estimate.
 Use this gauge to inspect the cross-gateway load estimate available to a
@@ -202,12 +203,12 @@ under the default scrape policy:
 realtime_num_requests_running{exported_namespace="inference", exported_pod="model-0", gateway_pod="gateway-0"}
 ```
 
-The collector waits until its active remote-count source is initialized:
-the snapshot must be published or, when the remote reader is enabled, the
-pod must have been read at least once. Once remote counts have been read,
-expired contributions are excluded at scrape time; the gauge can therefore
-report only the local count under the same metric name. An initialized source
-with no remote requests still produces a sample, including a zero total.
+The collector waits until the remote running reader has read the pod at least
+once, so without Redis (and therefore without a reader) the gauge is never
+emitted. Once remote counts have been read, expired contributions are excluded
+at scrape time; the gauge can therefore report only the local count under the
+same metric name. A pod that was read with no remote requests still produces a
+sample, including a zero total.
 
 The gateway exports this gauge through a pod collector. At scrape
 time, its running-request calculation adds the local atomic counter to fresh
@@ -226,8 +227,8 @@ this drop does not mean those requests completed.
 
 Collection performs only in-memory reads and does not depend on successful
 engine metrics fetches or metric-record timestamps. Remote freshness uses the
-active reader's age limit or the snapshot's per-contribution age limit; there
-is no additional age limit on the combined estimate. When remote data expires,
+reader's age limit (three sweep intervals); there is no additional age limit
+on the combined estimate. When remote data expires,
 the local count remains visible, including zero. Routing cache update and
 freshness policies are unchanged.
 Label values are cached per pod object and rebuilt when a pod update replaces

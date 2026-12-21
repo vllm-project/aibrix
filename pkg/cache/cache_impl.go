@@ -326,7 +326,7 @@ func (c *Store) runningRequestsWithLocalFallback(pods []*v1.Pod, live map[string
 // fresh counts from other gateways, without a Redis call.
 func (c *Store) GetPodsRunningRequestsApprox(pods []*v1.Pod) map[string]int64 {
 	reader := c.remoteRunningReader.Load()
-	now := c.snapshotNow()
+	now := c.now()
 	result := make(map[string]int64, len(pods))
 	for _, pod := range pods {
 		if pod == nil {
@@ -369,7 +369,7 @@ func (c *Store) GetPodRunningRequestsApproxByKey(podKey string) (int64, bool) {
 	}
 	count := int64(atomic.LoadInt32(&metaPod.runningRequests))
 	if reader := c.remoteRunningReader.Load(); reader != nil {
-		remote, _ := reader.freshCount(podKey, c.snapshotNow())
+		remote, _ := reader.freshCount(podKey, c.now())
 		count = addSaturatedInt64(count, remote)
 	}
 	return count, true

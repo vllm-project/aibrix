@@ -396,7 +396,7 @@ func (c *Store) readPodsSharedState(pods []*v1.Pod, withRunning, withLedger bool
 	if withRunning {
 		reader = c.remoteRunningReader.Load()
 		if reader != nil {
-			readAt = c.snapshotNow()
+			readAt = c.now()
 		}
 	}
 	if _, err := pipe.Exec(ctx); err != nil {

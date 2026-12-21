@@ -919,7 +919,7 @@ func (c *Store) updateThroughputToksPerS(pod *Pod, model, metric string, metricV
 // the scrape-time collector computes directly. The collector must not read this cache slot:
 // request start/finish also write it with the local count and refresh its timestamp.
 func (c *Store) syncRunningRequestsGlobally(pod *Pod) {
-	total, ready := c.runningRequestsEstimate(pod, c.snapshotNow())
+	total, ready := c.runningRequestsEstimate(pod, c.now())
 	if !ready {
 		return
 	}

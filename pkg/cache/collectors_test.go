@@ -108,7 +108,7 @@ func TestPodGatewayMetricsCollector_PodEligibility(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			now := time.Now()
 			store := NewForTest()
-			store.snapshotClock = func() time.Time { return now }
+			store.clock = func() time.Time { return now }
 			original := requestTrackerTestPod("eligible", "inference", "model", "10.0.0.1")
 			store.addPod(original)
 			const key = "inference/eligible"
@@ -152,7 +152,7 @@ func TestRunningRequestsGauge_RequestInterleaving(t *testing.T) {
 	const modelName = "model"
 	now := time.Now()
 	store := NewForTest()
-	store.snapshotClock = func() time.Time { return now }
+	store.clock = func() time.Time { return now }
 	original := requestTrackerTestPod("interleaved", "inference", modelName, "10.0.0.1")
 	store.addPod(original)
 	podKey := "inference/interleaved"
@@ -248,7 +248,7 @@ func TestRunningRequestsGauge_PodLifecycle(t *testing.T) {
 func TestRunningRequestsGauge_Freshness(t *testing.T) {
 	now := time.Now()
 	store := NewForTest()
-	store.snapshotClock = func() time.Time { return now }
+	store.clock = func() time.Time { return now }
 	pod := runningRequestsTestPod("inference", "freshness")
 	pod.Labels = map[string]string{constants.ModelLabelName: "model"}
 	atomic.StoreInt32(&pod.runningRequests, 2)
@@ -1577,7 +1577,7 @@ func TestResolvePodTelemetry_ParityWithIndividualResolvers(t *testing.T) {
 func seedRemoteZero(store *Store, keys ...string) {
 	reader := newRemoteRunningReader(store, time.Second)
 	for _, key := range keys {
-		reader.publish(key, 0, store.snapshotNow())
+		reader.publish(key, 0, store.now())
 	}
 	store.remoteRunningReader.Store(reader)
 }

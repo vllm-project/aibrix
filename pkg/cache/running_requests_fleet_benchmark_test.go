@@ -109,7 +109,7 @@ func BenchmarkRemoteRunningReader_Redis(b *testing.B) {
 		for _, refreshedPct := range []int{0, 50} {
 			b.Run(fmt.Sprintf("G=%d/N=%d/mode=reader_sweep_refreshed=%d%%", gCount, n, refreshedPct), func(b *testing.B) {
 				clk := newFakeClock()
-				store := &Store{redisClient: client, snapshotClock: clk.now}
+				store := &Store{redisClient: client, clock: clk.now}
 				for _, p := range podMap {
 					store.metaPods.Store(utils.GeneratePodKey(p.Namespace, p.Name), p)
 				}
@@ -266,9 +266,6 @@ func TestRemoteRunningReader_RequestPathLatencyAtScale(t *testing.T) {
 	)
 	pods, podMap := seedRealRedisFleet(t, ctx, admin, gCount, n)
 	candidates := pods[:k]
-
-	require.NoError(t, admin.FlushDB(ctx).Err())
-	seedRealRedisKeysOnly(t, ctx, admin, gCount, pods)
 
 	addr := admin.Options().Addr
 	stopCh := make(chan struct{})

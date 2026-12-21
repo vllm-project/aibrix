@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -116,6 +117,19 @@ var runningRequestsReadTimeout = 100 * time.Millisecond
 func newRunningRequestsGatewayInstanceID(podName string) string {
 	return podName + ":" + strconv.FormatInt(time.Now().UnixNano(), 10)
 }
+
+// gatewayPodName is this gateway's pod name (POD_NAME, else the hostname), the stable part of
+// runningRequestsGatewayInstanceID and the gateway_pod label of the per-gateway collectors.
+var gatewayPodName = func() string {
+	if name := os.Getenv("POD_NAME"); name != "" {
+		return name
+	}
+	name, _ := os.Hostname()
+	if name == "" {
+		return "unknown-gateway"
+	}
+	return name
+}()
 
 // runningRequestsGatewayInstanceID is this process's identity for the running-requests
 // hash field and liveness ZSET member -- see newRunningRequestsGatewayInstanceID. A

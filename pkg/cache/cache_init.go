@@ -200,7 +200,7 @@ type Store struct {
 	podQuarantine atomic.Pointer[PodQuarantineChecker]
 
 	// Tests override the clock to age remote counts without sleeping.
-	snapshotClock func() time.Time
+	clock func() time.Time
 	// Initialized once when Redis is configured. Updated by sweeps and exact reads.
 	remoteRunningReader atomic.Pointer[remoteRunningReader]
 
