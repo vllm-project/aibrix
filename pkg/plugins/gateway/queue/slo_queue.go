@@ -117,10 +117,10 @@ type SLOQueue struct {
 	dequeueCandidates   []*candidateRouterRequest
 	lastCandidateSubKey string // Clear in Dequeue()
 	lastCandidateError  error  // Clear in Dequeue()
-	// lastCandidateFallbackReason records why the candidate the last Peek returned
-	// was the FIFO fallback instead of a ranked candidate; empty when a ranked
-	// candidate was picked. Reported by Dequeue; clear in Dequeue().
-	lastCandidateFallbackReason string
+	// Keep the FIFO reason paired with the selected entry until its removal
+	// is confirmed, even if the worker has to retry Dequeue.
+	lastFallback       *types.QueueEntry
+	lastFallbackReason string
 }
 
 // NewSLOQueue creates an SLO queue with the shipped policy switches.
@@ -171,7 +171,7 @@ func (q *SLOQueue) Enqueue(entry *types.QueueEntry, currentTime time.Time) error
 
 	// SimpleQueue.Enqueue() returns nil always.
 	sub.Enqueue(entry, currentTime) // nolint: errcheck
-	q.debugSub(fmt.Sprintf("%s request enqueued, request=%s", ctx.Model, ctx.RequestID))
+	q.debugSub(fmt.Sprintf("%s request enqueued, request=%s", entry.Model, entry.RequestID))
 	return nil
 }
 
@@ -198,7 +198,8 @@ func (q *SLOQueue) Peek(currentTime time.Time, pods types.PodList) (*types.Queue
 
 	// Refill candidates
 	q.dequeueCandidates = q.dequeueCandidates[:0]
-	q.lastCandidateFallbackReason = ""
+	q.lastCandidateSubKey = ""
+	q.lastCandidateError = nil
 	q.debugSub(fmt.Sprintf("peeking %s requests for %v", q.modelName, deployments))
 	// Define fallback handler to handle cases like:
 	// 1. No available profiles.
@@ -218,14 +219,41 @@ func (q *SLOQueue) Peek(currentTime time.Time, pods types.PodList) (*types.Queue
 		q.dequeueCandidates[0].SubKey = key
 		return true
 	}
+	var retry *types.QueueEntry
 	q.subs.Range(func(key string, sub types.RouterQueue[*types.QueueEntry]) bool {
-		r, peekErr := sub.Peek(currentTime, pods)
-		if peekErr == types.ErrQueueEmpty {
-			return true
-		} else if peekErr != nil {
-			klog.Errorf("Failed to peek subqueue %s: %v.", key, peekErr)
-			return true
+		var r *types.QueueEntry
+		for {
+			head, peekErr := sub.Peek(currentTime, pods)
+			if peekErr == types.ErrQueueEmpty {
+				return true
+			} else if peekErr != nil {
+				klog.Errorf("Failed to peek subqueue %s: %v.", key, peekErr)
+				return true
+			}
+			if head.Borrow() {
+				r = head
+				break
+			}
+			if _, finished := head.Outcome(); finished {
+				// The last dequeue failed. Return this entry for removal
+				// without ranking or routing its recycled context.
+				q.lastCandidateSubKey = key
+				retry = head
+				return false
+			}
+			// A canceled head must not hide the live requests behind it.
+			dropped, err := sub.Dequeue(currentTime)
+			if err != nil || dropped != head {
+				klog.Errorf("Failed to remove canceled head of subqueue %s: %v", key, err)
+				return true
+			}
+			if head.OnEvict != nil {
+				head.OnEvict(head)
+			}
 		}
+		// Release each head as soon as it is ranked. Sorting and logging
+		// use only snapshots, so no other request has to wait for subRoute.
+		defer r.Release()
 
 		// Keep fallback decision in case anything wrong.
 		// Fallback decision occupies first element(0) of q.dequeueCandidates.
@@ -248,6 +276,9 @@ func (q *SLOQueue) Peek(currentTime time.Time, pods types.PodList) (*types.Queue
 		var rank float64
 		var rankErr error
 		for _, profile := range deploymentProfiles {
+			if r.Canceled() {
+				break
+			}
 			// Skip deployments with no profile
 			if profile == nil {
 				continue
@@ -287,18 +318,23 @@ func (q *SLOQueue) Peek(currentTime time.Time, pods types.PodList) (*types.Queue
 		return true
 	})
 
+	if retry != nil {
+		return retry, nil
+	}
+	q.lastFallback = nil
 	if len(q.dequeueCandidates) == 0 {
 		return nil, types.ErrQueueEmpty
 	} else if len(q.dequeueCandidates) == 1 {
 		// Only candidate: the FIFO fallback, returned only when no candidate could be
 		// ranked against any profile.
 		q.lastCandidateSubKey = q.dequeueCandidates[0].SubKey
+		q.lastFallback = q.dequeueCandidates[0].QueueEntry
 		if availableProfiles == 0 {
-			q.lastCandidateFallbackReason = queueFallbackReasonNoProfile
+			q.lastFallbackReason = queueFallbackReasonNoProfile
 		} else {
-			q.lastCandidateFallbackReason = queueFallbackReasonNoSLOInfo
+			q.lastFallbackReason = queueFallbackReasonNoSLOInfo
 		}
-		return q.dequeueCandidates[0].QueueEntry, nil
+		return q.lastFallback, nil
 	}
 
 	// Exclude fallback candidate
@@ -313,39 +349,44 @@ func (q *SLOQueue) Peek(currentTime time.Time, pods types.PodList) (*types.Queue
 	// Start from earliest
 	q.debugCandidates(fmt.Sprintf("%s candidates", q.modelName), dequeueCandidates)
 	for _, candidate := range dequeueCandidates {
-		var lastErr error
-		if q.opts.monogenousGPURouting {
-			//nolint:errcheck
-			for i, profile := range candidate.Profiles {
-				// Try profiles from the most relaxing one and stop once a profile
-				// would already be past its SLO: tighter profiles can only rank higher.
-				if i > 0 && profile.Rank > 0 {
-					break
-				}
-				// Try routing.
-				_, lastErr = q.subRoute(candidate.RoutingContext, &utils.PodArray{Pods: pods.ListByIndex(profile.Key)})
-				// With monogenousGPURoutingOnly, the most relaxing profile is the only one tried.
-				if q.opts.monogenousGPURoutingOnly || candidate.HasRouted() {
-					break
-				}
-			}
-		} else {
-			_, lastErr = q.subRoute(candidate.RoutingContext, pods)
+		if selected, routeErr := q.tryCandidate(candidate, pods); selected {
+			q.lastCandidateSubKey = candidate.SubKey
+			q.lastCandidateError = routeErr
+			return candidate.QueueEntry, nil
 		}
-		if candidate.HasRouted() {
-			q.lastCandidateSubKey = candidate.SubKey
-			return candidate.QueueEntry, nil
-		} else if lastErr != cache.ErrorLoadCapacityReached {
-			// The route decision is conclusive rather than a temporary capacity
-			// error: record it and hand the candidate back so the request fails
-			// fast instead of being retried on another candidate.
-			q.lastCandidateSubKey = candidate.SubKey
-			q.lastCandidateError = lastErr
-			return candidate.QueueEntry, nil
-		} // temporary errors are ignored
 	}
 
 	return nil, nil
+}
+
+// tryCandidate borrows again after sorting. No borrow escapes Peek, including
+// on panic. The queue router must recheck ownership before its final Route.
+func (q *SLOQueue) tryCandidate(candidate *candidateRouterRequest, pods types.PodList) (bool, error) {
+	if !candidate.Borrow() {
+		return false, nil
+	}
+	defer candidate.Release()
+
+	var lastErr error
+	if q.opts.monogenousGPURouting {
+		for i, profile := range candidate.Profiles {
+			// Tighter profiles can only rank higher.
+			if (i > 0 && profile.Rank > 0) || candidate.Canceled() {
+				break
+			}
+			_, lastErr = q.subRoute(candidate.RoutingContext, &utils.PodArray{Pods: pods.ListByIndex(profile.Key)})
+			if q.opts.monogenousGPURoutingOnly || candidate.HasRouted() {
+				break
+			}
+		}
+	} else {
+		_, lastErr = q.subRoute(candidate.RoutingContext, pods)
+	}
+	if candidate.HasRouted() {
+		return true, nil
+	}
+	// Capacity is temporary. Other errors are conclusive for this request.
+	return lastErr != cache.ErrorLoadCapacityReached, lastErr
 }
 
 func (q *SLOQueue) Dequeue(ts time.Time) (*types.QueueEntry, error) {
@@ -360,25 +401,26 @@ func (q *SLOQueue) Dequeue(ts time.Time) (*types.QueueEntry, error) {
 		// Peek selected this subqueue, so this only trips if a subqueue can be
 		// removed between Peek and Dequeue; fail closed instead of calling
 		// Dequeue on the nil interface.
-		q.lastCandidateFallbackReason = ""
 		return nil, fmt.Errorf("subqueue %s not found", subkey)
 	}
 	defer q.debugSub(fmt.Sprintf("%s request dequeued from sub %s,", q.modelName, subkey))
 	entry, err := sub.Dequeue(ts)
 	if err != nil || entry == nil {
-		q.lastCandidateFallbackReason = ""
 		return entry, err
 	}
-	if q.lastCandidateFallbackReason != "" {
+	if entry != q.lastFallback {
+		return entry, nil
+	}
+	q.lastFallback = nil
+	if !entry.Canceled() {
 		// Label from the entry's frozen metadata, not from its routing context: the
 		// requester may already have been unblocked and its context recycled.
 		metrics.EmitMetricToPrometheus(&types.RoutingContext{Model: entry.Model, BaseModel: entry.BaseModel},
 			nil, metrics.GatewayQueueFIFOFallbackTotal,
 			&metrics.SimpleMetricValue{Value: 1.0},
-			map[string]string{"reason": q.lastCandidateFallbackReason})
+			map[string]string{"reason": q.lastFallbackReason})
 	}
-	q.lastCandidateFallbackReason = ""
-	return entry, err
+	return entry, nil
 }
 
 func (q *SLOQueue) Len() (total int) {
@@ -631,10 +673,15 @@ func (q *SLOQueue) debugCandidates(msg string, candidates []*candidateRouterRequ
 }
 
 func (q *SLOQueue) subRoute(ctx *types.RoutingContext, pods types.PodList) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	router, err := q.routerProvider(ctx)
 	if err != nil {
 		return "", err
 	}
-
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	return router.Route(ctx, pods)
 }

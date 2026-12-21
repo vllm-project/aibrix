@@ -93,12 +93,8 @@ func (r *queueRouter) Route(ctx *types.RoutingContext, pods types.PodList) (stri
 	r.cache.AddRequestCount(ctx, ctx.RequestID, ctx.Model)
 
 	now := time.Now()
-	// Freeze the residency metadata before the request becomes visible to the serve
-	// goroutine: it can pick the entry up as soon as it is enqueued, hand it to the
-	// router, and the requester can then be unblocked and recycle its context while
-	// the entry is still queued. The departure metrics therefore read the entry, not
-	// the context.
 	entry := types.NewQueueEntry(ctx, now)
+	entry.OnEvict = r.updateQueuePendingMetric
 	if err := r.queue.Enqueue(entry, now); err != nil {
 		return "", err
 	}
@@ -106,18 +102,25 @@ func (r *queueRouter) Route(ctx *types.RoutingContext, pods types.PodList) (stri
 
 	r.tryRoute(pods) // Simply trigger a possible dequeue
 
-	targetPod := ctx.TargetPod() // Will wait
+	// SetTargetPod can precede the port and pod stats. Wait for the worker's
+	// last context access first, including on cancellation. A backend that
+	// returned without a decision still needs the usual TargetPod wait.
+	if canceled := entry.Wait(); canceled {
+		r.tryRoute(pods)
+	}
+	targetPod := ctx.TargetPod()
 	ctx.SetGatewayQueueWait(time.Since(now))
+	if err := ctx.Err(); err != nil {
+		// A backend already in flight may have set a pod after cancellation.
+		return "", err
+	}
+	if err, _ := entry.Outcome(); err != nil {
+		// A panic after SetTargetPod cannot clear the published pod.
+		return "", err
+	}
 	if targetPod != nil {
 		klog.V(4).Infof("targetPod for routing: %s(%s)", targetPod.Name, targetPod.Status.PodIP)
 	}
-
-	// Call AddRequestCount again after routing completes so that pod stats (e.g.
-	// RealtimeNormalizedPendings) are guaranteed to be updated before Route()
-	// returns. The serve() goroutine calls AddRequestCount concurrently; CanAddStats
-	// uses a CAS so addPodStats runs exactly once regardless of which caller wins, and
-	// AddRequestCount returns only after the winner's addPodStats has returned.
-	r.cache.AddRequestCount(ctx, ctx.RequestID, ctx.Model)
 
 	return ctx.TargetAddress(), ctx.GetError()
 }
@@ -192,32 +195,33 @@ func (r *queueRouter) routeNext(pods types.PodList) (advance bool) {
 		return false
 	}
 
-	step = routeStepRoute
-	ctx := entry.RoutingContext
-	_, routeErr := r.router.Route(ctx, pods)
-	if routeErr != nil {
-		// Necessary if Router has not set the error. No harm to set twice.
-		ctx.SetError(routeErr)
-	} else {
-		// Add request count here to make real-time metrics update and read serial.
-		// Noted, AddRequestCount should implement the idempotence.
-		r.cache.AddRequestCount(ctx, ctx.RequestID, ctx.Model)
+	// Peek may have inspected this entry, but cancellation can still win
+	// before this borrow. A failed dequeue can also return a finished entry.
+	if entry.Borrow() {
+		step = routeStepRoute
+		ctx := entry.RoutingContext
+		_, routeErr := r.router.Route(ctx, pods)
+		if routeErr == nil {
+			routeErr = ctx.Err()
+		}
+		if routeErr != nil {
+			ctx.SetError(routeErr)
+		} else {
+			// Publish pod stats before either the next route or the requester runs.
+			r.cache.AddRequestCount(ctx, ctx.RequestID, ctx.Model)
+		}
+		entry.Finish(routeErr)
 	}
 
 	step = routeStepDequeue
-	// req.SetTargetPod() should have called in Route()
 	dequeued, dequeueErr := r.queue.Dequeue(time.Now())
 	if dequeueErr != nil {
 		klog.Errorf("error on dequeue request queue: %v", dequeueErr)
 	} else if dequeued != entry {
 		klog.Error("unexpected request dequeued")
-	} else {
-		// Report the departure only once the request actually left the queue: a
-		// failed Dequeue leaves it enqueued, so the next Peek would route the same
-		// entry again and emitting here would count that departure twice. The
-		// emission reads the entry's frozen metadata: the requester may already
-		// have been unblocked, and its context recycled, by the time the router
-		// above set the target pod.
+	} else if routeErr, finished := entry.Outcome(); finished {
+		// Only a confirmed departure has an outcome to report. Canceled
+		// entries that never reached the backend only change the depth.
 		emitQueueOutcomeMetrics(entry, routeErr)
 	}
 	r.updateQueuePendingMetric(entry)
@@ -240,24 +244,26 @@ func (r *queueRouter) recoverCandidate(v any, entry *types.QueueEntry, step stri
 		}
 	}()
 
+	if step == routeStepRoute {
+		// Only the routing step owns the context. Release it even if failing
+		// the request panics, before calling back into metrics or the queue.
+		func() {
+			defer entry.Finish(errRouteRecovered)
+			if entry.RoutingContext != nil {
+				entry.SetError(errRouteRecovered)
+			}
+		}()
+	}
 	reportRoutePanic(v, entry, step)
 	if entry == nil {
 		// The panic hit before a candidate was picked: there is no request to fail and
 		// nothing was left behind, so the loop waits for the next trigger.
 		return false
 	}
-	// The queue is pluggable, and an entry it hands back may carry no routing context:
-	// failing the request is best effort, and a nil dereference here would only add a
-	// second panic to the recovery path.
-	if entry.RoutingContext != nil {
-		entry.SetError(errRouteRecovered)
-	}
-
 	switch step {
 	case routeStepRoute:
-		// Dequeue has not run yet, so the entry is still the queue head: drop it, or the
-		// next iteration hands it to the router again and hits the same panic. Its
-		// departure is reported like any other failed route.
+		// Dequeue has not run yet. Drop the failed candidate and report
+		// its departure only if the queue confirms the removal.
 		dropped, err := r.queue.Dequeue(time.Now())
 		if err != nil {
 			klog.Errorf("error on dequeue request queue after a recovered panic: %v", err)
@@ -288,7 +294,7 @@ func (r *queueRouter) recoverCandidate(v any, entry *types.QueueEntry, step stri
 // failing request, which only gets a generic internal error.
 func reportRoutePanic(v any, entry *types.QueueEntry, step string) {
 	requestID := "(no request)"
-	if entry != nil && entry.RoutingContext != nil {
+	if entry != nil && entry.RequestID != "" {
 		requestID = entry.RequestID
 	}
 	klog.Errorf("gateway queue router recovered from a panic on %s during %s: %v\n%s", requestID, step, v, debug.Stack())
