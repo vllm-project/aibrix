@@ -19,6 +19,7 @@ package cache
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"net"
 	"os"
 	"strconv"
@@ -89,6 +90,12 @@ const (
 	// runningRequestsDriftReadBatchSize limits how many HMGET commands share one pipeline
 	// Exec in reconcileOwnRunningRequests to bound Redis blocking and client memory.
 	runningRequestsDriftReadBatchSize = 100
+	// runningRequestsTTLRefreshInterval is how often the hygiene pass refreshes the TTLs of
+	// the hashes of pods with requests in flight here (refreshInFlightPodHashTTLs). Every
+	// incr/decr already refreshes a busy pod's TTL, so this only keeps alive the hash of a
+	// pod whose requests outlast runningRequestsTTL with no other traffic; once a minute
+	// leaves nine minutes of margin.
+	runningRequestsTTLRefreshInterval = time.Minute
 )
 
 // runningRequestsReadTimeout bounds each read (GetPodRunningRequests /
@@ -103,23 +110,27 @@ const (
 // for a reason that test is not about. Production never reassigns it.
 var runningRequestsReadTimeout = 100 * time.Millisecond
 
-// newRunningRequestsGatewayInstanceID derives the identity this process uses for its
-// hash field / liveness ZSET member from podName, salted with this process's start
-// time. POD_NAME alone is not enough: an in-place container restart (OOM kill, panic,
-// kubelet-initiated restart) keeps the same POD_NAME, so a new process would otherwise
+// newRunningRequestsGatewayInstanceID returns the identity this process uses for its hash
+// field / liveness ZSET member: a random 64-bit value in base 36, at most 13 bytes.
+//
+// It must be fresh per process, not POD_NAME: an in-place container restart (OOM kill,
+// panic, kubelet-initiated restart) keeps the same POD_NAME, so a new process would otherwise
 // immediately re-adopt the crashed process's still-"live" liveness entry the moment it
 // heartbeats -- and since the new process only ever decrements requests it itself
-// incremented, the crashed process's unpaired increments would then never be excluded
-// by runningRequestsLivenessWindow, leaking forever (any further traffic through the
-// same pod keeps the hash key's hygiene TTL alive too). Salting with a start-time nonce
-// means the old process's ID simply ages out like any other crashed gateway's, even
-// though POD_NAME repeats.
-func newRunningRequestsGatewayInstanceID(podName string) string {
-	return podName + ":" + strconv.FormatInt(time.Now().UnixNano(), 10)
+// incremented, the crashed process's unpaired increments would then never be excluded by
+// runningRequestsLivenessWindow, leaking forever (any further traffic through the same pod
+// keeps the hash key's hygiene TTL alive too). A fresh ID lets the old one age out like any
+// other crashed gateway's.
+//
+// It is kept short because it is the field name in every per-pod hash, so every read of a
+// hash carries it once per gateway: a POD_NAME-based ID was about 59 bytes. Nothing parses
+// it; initRunningRequestsLiveness logs it next to gatewayPodName.
+func newRunningRequestsGatewayInstanceID() string {
+	return strconv.FormatUint(rand.Uint64(), 36)
 }
 
-// gatewayPodName is this gateway's pod name (POD_NAME, else the hostname), the stable part of
-// runningRequestsGatewayInstanceID and the gateway_pod label of the per-gateway collectors.
+// gatewayPodName is this gateway's pod name (POD_NAME, else the hostname), the gateway_pod
+// label of the per-gateway collectors, logged next to runningRequestsGatewayInstanceID.
 var gatewayPodName = func() string {
 	if name := os.Getenv("POD_NAME"); name != "" {
 		return name
@@ -133,9 +144,9 @@ var gatewayPodName = func() string {
 
 // runningRequestsGatewayInstanceID is this process's identity for the running-requests
 // hash field and liveness ZSET member -- see newRunningRequestsGatewayInstanceID. A
-// package-level var (computed once, at process start) rather than using gatewayPodName
-// directly, so that a same-named restart still gets a fresh identity.
-var runningRequestsGatewayInstanceID = newRunningRequestsGatewayInstanceID(gatewayPodName)
+// package-level var, computed once at process start, so that a same-named restart still
+// gets a fresh identity.
+var runningRequestsGatewayInstanceID = newRunningRequestsGatewayInstanceID()
 
 // runningRequestsLivenessStarted is true while initRunningRequestsLiveness's ticker
 // goroutine is running. Tests must not mutate runningRequestsGatewayInstanceID
@@ -198,6 +209,16 @@ func runningRequestsKey(namespace, name string) string {
 	return runningRequestsKeyForPodKey(utils.GeneratePodKey(namespace, name))
 }
 
+// The scripts are sent with EVALSHA, so a call carries the script's 40-byte SHA1 instead of
+// its body (282 bytes for the delta script, 900 for the admission), and Redis does not hash
+// the body on every call. Run falls back to EVAL when Redis answers NOSCRIPT, as it does for
+// the first call after a Redis restart or SCRIPT FLUSH; that reply means the script did not
+// run, so the fallback cannot apply a delta twice.
+var (
+	runningRequestsIncrDecr = redis.NewScript(runningRequestsIncrDecrScript)
+	runningRequestsAdmit    = redis.NewScript(runningRequestsAdmitScript)
+)
+
 // incrPodRunningRequests applies this gateway's +1 to pod (namespace, name)'s
 // running-requests hash and reports whether it succeeded. Called from a goroutine
 // already spawned by addPodStats (see cache_trace.go) -- not itself
@@ -208,10 +229,12 @@ func (c *Store) incrPodRunningRequests(namespace, name string) bool {
 	if c.redisClient == nil {
 		return false
 	}
+	podKey := utils.GeneratePodKey(namespace, name)
+	defer c.noteOwnRunningRequestsWrite(podKey)
 	ctx, cancel := context.WithTimeout(context.Background(), runningRequestsWriteTimeout)
 	defer cancel()
-	key := runningRequestsKey(namespace, name)
-	if _, err := c.redisClient.Eval(ctx, runningRequestsIncrDecrScript, []string{key},
+	key := runningRequestsKeyForPodKey(podKey)
+	if _, err := runningRequestsIncrDecr.Run(ctx, c.redisClient, []string{key},
 		runningRequestsGatewayInstanceID, "1", strconv.FormatInt(runningRequestsTTL.Milliseconds(), 10)).Result(); err != nil {
 		klog.V(4).ErrorS(err, "failed to increment running-requests counter", "key", key)
 		return false
@@ -228,10 +251,12 @@ func (c *Store) decrPodRunningRequests(namespace, name string) {
 	if c.redisClient == nil {
 		return
 	}
+	podKey := utils.GeneratePodKey(namespace, name)
+	defer c.noteOwnRunningRequestsWrite(podKey)
 	ctx, cancel := context.WithTimeout(context.Background(), runningRequestsWriteTimeout)
 	defer cancel()
-	key := runningRequestsKey(namespace, name)
-	if _, err := c.redisClient.Eval(ctx, runningRequestsIncrDecrScript, []string{key},
+	key := runningRequestsKeyForPodKey(podKey)
+	if _, err := runningRequestsIncrDecr.Run(ctx, c.redisClient, []string{key},
 		runningRequestsGatewayInstanceID, "-1", strconv.FormatInt(runningRequestsTTL.Milliseconds(), 10)).Result(); err != nil {
 		klog.V(4).ErrorS(err, "failed to decrement running-requests counter", "key", key)
 	}
@@ -349,17 +374,19 @@ func (c *Store) admitRunningRequest(namespace, name string, limit, localRunning 
 	if c.redisClient == nil {
 		return localRunning < limit, false, localRunning
 	}
+	podKey := utils.GeneratePodKey(namespace, name)
+	defer c.noteOwnRunningRequestsWrite(podKey)
 	ctx, cancel := context.WithTimeout(context.Background(), runningRequestsReadTimeout)
 	defer cancel()
-	key := runningRequestsKey(namespace, name)
+	key := runningRequestsKeyForPodKey(podKey)
 	client := c.admitRedisClient
 	if client == nil {
 		// Test stores built without New may supply their own client and hooks here. This path
 		// does not disable retries; the pre-send error classification requires that no earlier
-		// Eval attempt ran.
+		// attempt ran.
 		client = c.redisClient
 	}
-	res, err := client.Eval(ctx, runningRequestsAdmitScript, []string{key, runningRequestsGatewaysKey},
+	res, err := runningRequestsAdmit.Run(ctx, client, []string{key, runningRequestsGatewaysKey},
 		runningRequestsGatewayInstanceID, c.liveGatewaysCutoffMillis(), strconv.FormatInt(limit, 10),
 		strconv.FormatInt(runningRequestsTTL.Milliseconds(), 10), strconv.FormatInt(localRunning, 10)).Result()
 	if err != nil {
@@ -480,7 +507,8 @@ func (c *Store) writeRunningRequestsLivenessHeartbeat() {
 }
 
 // scheduleRunningRequestsHygiene runs the best-effort half of a heartbeat tick off
-// the ticker: PEXPIRE in-flight pod hashes, flush enqueued field-prunes, then repair
+// the ticker: PEXPIRE in-flight pod hashes (at most once per
+// runningRequestsTTLRefreshInterval), flush enqueued field-prunes, then repair
 // any of this gateway's own fields that have drifted from its local counts.
 // CompareAndSwap skips if a previous pass is still running -- the next tick retries
 // -- so hygiene cannot stack goroutines or delay the following ZADD.
@@ -490,7 +518,10 @@ func (c *Store) scheduleRunningRequestsHygiene() {
 	}
 	go func() {
 		defer c.runningRequestsHygieneBusy.Store(false)
-		c.refreshInFlightPodHashTTLs()
+		if now := c.now(); now.Sub(c.runningRequestsTTLRefreshedAt) >= runningRequestsTTLRefreshInterval &&
+			c.refreshInFlightPodHashTTLs() {
+			c.runningRequestsTTLRefreshedAt = now
+		}
 		c.flushPendingRunningRequestsPrunes()
 		c.reconcileOwnRunningRequests()
 	}()
@@ -500,10 +531,10 @@ func (c *Store) scheduleRunningRequestsHygiene() {
 // (local atomic > 0). runningRequestsTTL otherwise only extends on incr/decr writes,
 // so a single request running longer than that with no other traffic to its pod
 // would otherwise find its own hash key expired by the time it completes -- see
-// runningRequestsIncrDecrScript. Failure here is retried on the next hygiene pass;
-// incr/decr still refresh TTL on their own writes. Must not run on the ticker
-// goroutine (see scheduleRunningRequestsHygiene).
-func (c *Store) refreshInFlightPodHashTTLs() {
+// runningRequestsIncrDecrScript. It reports false when the refresh failed, which the
+// next hygiene pass retries; incr/decr still refresh TTL on their own writes. Must not
+// run on the ticker goroutine (see scheduleRunningRequestsHygiene).
+func (c *Store) refreshInFlightPodHashTTLs() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), runningRequestsWriteTimeout)
 	defer cancel()
 	pipe := c.redisClient.Pipeline()
@@ -516,11 +547,13 @@ func (c *Store) refreshInFlightPodHashTTLs() {
 		return true
 	})
 	if n == 0 {
-		return
+		return true
 	}
 	if _, err := pipe.Exec(ctx); err != nil {
 		klog.V(4).ErrorS(err, "failed to refresh in-flight running-requests hash TTLs", "pod_count", n)
+		return false
 	}
+	return true
 }
 
 // runningRequestsDriftState is one pod's progress toward confirming that this gateway's
@@ -561,6 +594,31 @@ func (s runningRequestsDriftState) observe(redisCount, local int64) (runningRequ
 	return runningRequestsDriftState{}, -int64(direction) * s.minGap
 }
 
+// runningRequestsWriteMark records that a write to this gateway's own field in one pod's hash
+// returned at a given time. Each write stores a new mark, so the drift check can compare the
+// mark it read with the current one to tell whether a write has returned since.
+type runningRequestsWriteMark struct{ at time.Time }
+
+// noteOwnRunningRequestsWrite marks podKey once a write to this gateway's own field in the
+// pod's hash returns, whether it succeeded or not: a failed write may have left the field
+// wrong, and a write that was still in flight when the drift check last looked may have
+// landed since.
+func (c *Store) noteOwnRunningRequestsWrite(podKey string) {
+	c.runningRequestsWritten.Store(podKey, &runningRequestsWriteMark{at: c.now()})
+}
+
+// forgetStaleRunningRequestsWrites drops the marks of pods this gateway no longer knows once
+// their hash would have expired anyway, runningRequestsTTL after the write, so that pod
+// churn does not grow the map without bound.
+func (c *Store) forgetStaleRunningRequestsWrites(now time.Time) {
+	c.runningRequestsWritten.Range(func(podKey string, mark *runningRequestsWriteMark) bool {
+		if _, known := c.metaPods.Load(podKey); !known && now.Sub(mark.at) > runningRequestsTTL {
+			c.runningRequestsWritten.CompareAndDelete(podKey, mark)
+		}
+		return true
+	})
+}
+
 // reconcileOwnRunningRequests repairs this gateway's own field in each pod's
 // running-requests hash when it has drifted from the local count.
 //
@@ -593,6 +651,13 @@ func (s runningRequestsDriftState) observe(redisCount, local int64) (runningRequ
 // -- and, because a rejected correction resets confirmation to zero, sustained traffic
 // to a pod could keep the correction from ever landing.
 //
+// Only pods whose field can be wrong are read: those with requests in flight here, and those
+// this gateway has written to since their field was last seen to match the local count (see
+// noteOwnRunningRequestsWrite). An idle pod whose field matched cannot drift until this
+// gateway writes to it again, so reading every known pod each pass only cost one HMGET per
+// pod per second. If Redis loses data, a pod with requests in flight is still read, and an
+// idle pod has nothing left to correct.
+//
 // Runs from the hygiene pass, which runningRequestsHygieneBusy keeps to one at a time,
 // so runningRequestsDrift needs no lock. Best-effort: a failed read or write is retried
 // on the next pass. The reads go out in batches of runningRequestsDriftReadBatchSize so a
@@ -602,13 +667,21 @@ func (c *Store) reconcileOwnRunningRequests() {
 	if c.redisClient == nil {
 		return
 	}
+	c.forgetStaleRunningRequestsWrites(c.now())
 	type sample struct {
-		pod *Pod
-		key string
+		pod    *Pod
+		podKey string
+		key    string
+		// mark is the pod's write mark when the pass started, nil if it had none.
+		mark *runningRequestsWriteMark
 	}
 	var samples []sample
-	c.metaPods.Range(func(_ string, pod *Pod) bool {
-		samples = append(samples, sample{pod: pod, key: runningRequestsKey(pod.Namespace, pod.Name)})
+	c.metaPods.Range(func(podKey string, pod *Pod) bool {
+		mark, _ := c.runningRequestsWritten.Load(podKey)
+		if mark == nil && atomic.LoadInt32(&pod.runningRequests) == 0 {
+			return true // idle, and its field matched when last read: nothing can be wrong
+		}
+		samples = append(samples, sample{pod: pod, podKey: podKey, key: runningRequestsKeyForPodKey(podKey), mark: mark})
 		return true
 	})
 	if len(samples) == 0 {
@@ -684,6 +757,11 @@ func (c *Store) reconcileOwnRunningRequests() {
 				keepState(s.key)
 				continue
 			}
+			if observed == local && s.mark != nil {
+				// The field matches, so the pod needs no read until this gateway writes to it
+				// again. A write that returned during this pass replaced the mark, and keeps it.
+				c.runningRequestsWritten.CompareAndDelete(s.podKey, s.mark)
+			}
 			state, delta := c.runningRequestsDrift[s.key].observe(observed, local)
 			if delta != 0 {
 				corrections = append(corrections, correction{sample: s, local: local, observed: observed, delta: delta})
@@ -703,7 +781,7 @@ func (c *Store) reconcileOwnRunningRequests() {
 	for _, cor := range corrections {
 		// The same script every ordinary +1/-1 uses (see runningRequestsIncrDecrScript):
 		// an unconditional HINCRBY, not one guarded on the field still holding cor.observed.
-		res, err := c.redisClient.Eval(writeCtx, runningRequestsIncrDecrScript, []string{cor.key},
+		res, err := runningRequestsIncrDecr.Run(writeCtx, c.redisClient, []string{cor.key},
 			runningRequestsGatewayInstanceID, strconv.FormatInt(cor.delta, 10), ttl).Result()
 		if err != nil {
 			klog.V(4).ErrorS(err, "failed to correct drifted running-requests field", "key", cor.key)
@@ -735,6 +813,9 @@ func initRunningRequestsLiveness(store *Store, stopCh <-chan struct{}) {
 	if store.redisClient == nil {
 		return
 	}
+	// The instance ID is random, so log which pod it belongs to for anyone reading the Redis
+	// hashes or the drift log lines.
+	klog.InfoS("Running-requests gateway instance", "instanceID", runningRequestsGatewayInstanceID, "pod", gatewayPodName)
 	runningRequestsLivenessStarted.Store(true)
 	store.heartbeatRunningRequestsLiveness()
 	ticker := time.NewTicker(runningRequestsLivenessHeartbeatInterval)

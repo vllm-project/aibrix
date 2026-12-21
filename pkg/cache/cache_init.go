@@ -223,6 +223,13 @@ type Store struct {
 	// Only the hygiene pass touches it, and runningRequestsHygieneBusy keeps that to one
 	// at a time, so it needs no lock.
 	runningRequestsDrift map[string]runningRequestsDriftState
+	// runningRequestsWritten marks, per pod key, that a write to this gateway's own field in
+	// that pod's hash has returned since the field was last seen to match the local count.
+	// The drift check reads an idle pod only while it is marked (see reconcileOwnRunningRequests).
+	runningRequestsWritten utils.SyncMap[string, *runningRequestsWriteMark]
+	// runningRequestsTTLRefreshedAt is when refreshInFlightPodHashTTLs last succeeded. Only
+	// the hygiene pass touches it.
+	runningRequestsTTLRefreshedAt time.Time
 	// runningRequestsClockOffsetMillis is (Redis server time - this process's local
 	// time), in milliseconds, as of the most recent successful liveness heartbeat.
 	// Every gateway instance stamps its heartbeat and computes liveness cutoffs from
