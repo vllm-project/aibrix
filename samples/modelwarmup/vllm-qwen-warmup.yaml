@@ -13,10 +13,10 @@ spec:
         resource-pool.aibrix.ai/name: latency-pool
   imagePreload:
     images:
-    - image: vllm/vllm-openai:v0.10.2
+    - image: vllm/vllm-openai:v0.30.0
       imagePullPolicy: IfNotPresent
-      command: ["vllm", "serve"]
-      args: ["--help=all"]
+      command: ["python3", "-c"]
+      args: ["import vllm; print(vllm.__version__)"]
   custom:
     volumes:
     - name: model-cache

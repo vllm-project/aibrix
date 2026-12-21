@@ -62,24 +62,14 @@ msgstr "部署基座模型"
 msgid "Save yaml as `model.yaml` and run `kubectl apply -f model.yaml`."
 msgstr "将 yaml 保存为 `model.yaml` ，然后运行 `kubectl apply -f model.yaml` 。"
 
-#: ../../source/getting_started/quickstart.rst:46
-msgid "Ensure that:"
-msgstr "请确保："
-
 #: ../../source/getting_started/quickstart.rst:48
 msgid ""
-"The `Service` name matches the `model.aibrix.ai/name` label value in the "
-"`Deployment`."
+"This manifest creates both the Deployment and the Service. If you rename "
+"the model, keep the Service name, the ``model.aibrix.ai/name`` label, and "
+"the ``--served-model-name`` argument in sync."
 msgstr ""
-"`Service` 名称与 `Deployment` 中的 `model.aibrix.ai/name` 标签值一致。"
-
-#: ../../source/getting_started/quickstart.rst:49
-msgid ""
-"The `--served-model-name` argument value in the `Deployment` command is "
-"also consistent with the `Service` name and `model.aibrix.ai/name` label."
-msgstr ""
-"`Deployment` 命令中的 `--served-model-name` 参数值也要与 `Service` 名称和 "
-"`model.aibrix.ai/name` 标签一致。"
+"此清单会同时创建 Deployment 和 Service。如果重命名模型，请确保 Service 名称、"
+"``model.aibrix.ai/name`` 标签值和 ``--served-model-name`` 参数值保持一致。"
 
 #: ../../source/getting_started/quickstart.rst:52
 msgid "Deploy Prefill-Decode (PD) Disaggregation Model"

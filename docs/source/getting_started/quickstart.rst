@@ -43,10 +43,10 @@ Save yaml as `model.yaml` and run `kubectl apply -f model.yaml`.
 .. literalinclude:: ../../../samples/quickstart/model.yaml
    :language: yaml
 
-Ensure that:
+.. note::
 
-1. The `Service` name matches the `model.aibrix.ai/name` label value in the `Deployment`.
-2. The `--served-model-name` argument value in the `Deployment` command is also consistent with the `Service` name and `model.aibrix.ai/name` label.
+   This manifest creates both the Deployment and the Service.
+   If you rename the model, keep the Service name, the ``model.aibrix.ai/name`` label, and the ``--served-model-name`` argument in sync.
 
 Deploy Prefill-Decode (PD) Disaggregation Model
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
