@@ -34,6 +34,7 @@ worker only after the output files it writes to exist.
 
 import asyncio
 import contextlib
+import json
 import os
 import time
 import uuid
@@ -1948,6 +1949,7 @@ class BaseJobDriver:
         base_tags = (
             T("event", event),
             T("job_id", job_id),
+            T("log_group", snapshot.execution_id or job_id),
             T("log_context", "job_id"),
         )
         numeric_fields = {
@@ -2004,6 +2006,22 @@ class BaseJobDriver:
             1.0,
             *base_tags,
             T("final", str(final).lower()),
+            # Execution identity belongs in logs, never in time-series labels.
+            T(
+                "log_fields",
+                json.dumps(
+                    {
+                        "worker_id": self._worker_id,
+                        "execution_id": snapshot.execution_id,
+                        "worker_elapsed_seconds": snapshot.worker_elapsed_seconds,
+                        "final": final,
+                        "stages": {
+                            stage: {"count": count, "total_seconds": seconds}
+                            for stage, (count, seconds) in snapshot.stage_totals.items()
+                        },
+                    }
+                ),
+            ),
             T(
                 "log_default_null",
                 ",".join(optional_fields.keys()),

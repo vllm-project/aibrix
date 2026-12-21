@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from collections import OrderedDict
 from fnmatch import fnmatchcase
@@ -175,6 +176,9 @@ class LogSink(Sink):
             payload = self._base_payload(tags)
         payload = dict(payload)
         payload.update(self._base_payload(tags))
+        if "log_fields" in tags:
+            for key, value in json.loads(tags["log_fields"]).items():
+                payload.setdefault(key, value)
         self._apply_flush_defaults(payload, tags)
         payload["metric_name"] = name
         return payload
