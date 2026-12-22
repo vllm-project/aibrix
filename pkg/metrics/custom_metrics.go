@@ -143,7 +143,7 @@ func DeleteGaugeMetric(name string, labelNames []string, labelValues ...string) 
 		_ = gauge.DeleteLabelValues(labelValues...)
 		return
 	}
-	_ = gauge.DeleteLabelValues(canonicalGaugeLabelValues(canonicalNames, labelNames, labelValues)...)
+	_ = gauge.DeleteLabelValues(orderedGaugeLabelValues(canonicalNames, labelNames, labelValues)...)
 }
 
 func DeleteGaugeMetricForPod(metricName string, routingCtx *types.RoutingContext, pod *v1.Pod, extras map[string]string) {
@@ -160,7 +160,7 @@ func DeleteGaugeMetricForPod(metricName string, routingCtx *types.RoutingContext
 		_ = gauge.DeleteLabelValues(labelValues...)
 		return
 	}
-	_ = gauge.DeleteLabelValues(canonicalGaugeLabelValues(canonicalNames, labelNames, labelValues)...)
+	_ = gauge.DeleteLabelValues(orderedGaugeLabelValues(canonicalNames, labelNames, labelValues)...)
 }
 
 func getOrCreateGaugeVec(name string, help string, labelNames []string) (*prometheus.GaugeVec, []string) {
@@ -190,7 +190,13 @@ func getOrCreateGaugeVec(name string, help string, labelNames []string) (*promet
 	return gauge, canonicalNames
 }
 
+// orderedGaugeLabelValues returns labelValues in the order of canonicalNames.
+// Equal names leave nothing to reorder: the result is then labelValues itself,
+// not a copy.
 func orderedGaugeLabelValues(canonicalNames []string, labelNames []string, labelValues []string) []string {
+	if slices.Equal(canonicalNames, labelNames) {
+		return labelValues
+	}
 	labelValueMap := make(map[string]string, len(labelNames))
 	for i, ln := range labelNames {
 		labelValueMap[ln] = labelValues[i]
@@ -202,23 +208,12 @@ func orderedGaugeLabelValues(canonicalNames []string, labelNames []string, label
 	return orderedValues
 }
 
-// canonicalGaugeLabelValues returns labelValues in the order of canonicalNames.
-// Names equal to the registered ones hold each name once and leave nothing to
-// reorder, so the values are passed through: the library copies them when it
-// creates a series and only reads them otherwise.
-func canonicalGaugeLabelValues(canonicalNames []string, labelNames []string, labelValues []string) []string {
-	if slices.Equal(canonicalNames, labelNames) {
-		return labelValues
-	}
-	return orderedGaugeLabelValues(canonicalNames, labelNames, labelValues)
-}
-
 func defaultSetGaugeMetric(name string, help string, value float64, labelNames []string, labelValues ...string) {
 	if len(labelNames) != len(labelValues) {
 		return
 	}
 	gauge, canonicalNames := getOrCreateGaugeVec(name, help, labelNames)
-	gauge.WithLabelValues(canonicalGaugeLabelValues(canonicalNames, labelNames, labelValues)...).Set(value)
+	gauge.WithLabelValues(orderedGaugeLabelValues(canonicalNames, labelNames, labelValues)...).Set(value)
 }
 
 func defaultIncGaugeMetric(name string, help string, labelNames []string, labelValues ...string) {
@@ -226,7 +221,7 @@ func defaultIncGaugeMetric(name string, help string, labelNames []string, labelV
 		return
 	}
 	gauge, canonicalNames := getOrCreateGaugeVec(name, help, labelNames)
-	gauge.WithLabelValues(canonicalGaugeLabelValues(canonicalNames, labelNames, labelValues)...).Inc()
+	gauge.WithLabelValues(orderedGaugeLabelValues(canonicalNames, labelNames, labelValues)...).Inc()
 }
 
 func defaultDecGaugeMetric(name string, help string, labelNames []string, labelValues ...string) {
@@ -234,7 +229,7 @@ func defaultDecGaugeMetric(name string, help string, labelNames []string, labelV
 		return
 	}
 	gauge, canonicalNames := getOrCreateGaugeVec(name, help, labelNames)
-	gauge.WithLabelValues(canonicalGaugeLabelValues(canonicalNames, labelNames, labelValues)...).Dec()
+	gauge.WithLabelValues(orderedGaugeLabelValues(canonicalNames, labelNames, labelValues)...).Dec()
 }
 
 func IncrementCounterMetric(name string, help string, value float64, labelNames []string, labelValues ...string) {

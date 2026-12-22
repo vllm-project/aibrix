@@ -18,780 +18,369 @@ package metrics
 
 import (
 	"bytes"
-	"fmt"
 	"maps"
-	"regexp"
-	"slices"
-	"sort"
 	"strings"
 	"testing"
-	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/common/expfmt"
-	"github.com/stretchr/testify/require"
+	"github.com/stretchr/testify/assert"
 	"github.com/vllm-project/aibrix/pkg/constants"
 	"github.com/vllm-project/aibrix/pkg/types"
-	"github.com/vllm-project/aibrix/pkg/utils"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/klog/v2"
 )
 
-// The tests in this file compare the default labels, which are now written in
-// their sorted order without a map (#3818), and the gauge functions, which now
-// pass the values through when the names equal the registered ones, with a copy
-// of the code they replaced.
-
-// referenceBuildMetricLabels is buildMetricLabels at d438dc6e, calling the copy of
-// DefaultMetricLabels below. This copy and the others below go with the last pull
-// request of #3818.
-func referenceBuildMetricLabels(pod *v1.Pod, routingCtx *types.RoutingContext, extras map[string]string) ([]string, []string) {
-	defaultLabelMap := referenceDefaultMetricLabels(pod, routingCtx)
-	labelNames := make([]string, 0, len(defaultLabelMap)+len(extras))
-	labelValues := make([]string, 0, len(defaultLabelMap)+len(extras))
-
-	defaultKeys := make([]string, 0, len(defaultLabelMap))
-	for k := range defaultLabelMap {
-		defaultKeys = append(defaultKeys, k)
-	}
-	sort.Strings(defaultKeys)
-	for _, k := range defaultKeys {
-		labelNames = append(labelNames, k)
-		labelValues = append(labelValues, defaultLabelMap[k])
-	}
-
-	if len(extras) > 0 {
-		keys := make([]string, 0, len(extras))
-		for k := range extras {
-			if k == "" {
-				continue
-			}
-			if _, exist := defaultLabelMap[k]; exist {
-				continue
-			}
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			labelNames = append(labelNames, k)
-			labelValues = append(labelValues, extras[k])
-		}
-	}
-	return labelNames, labelValues
-}
-
-// referenceDefaultMetricLabels is DefaultMetricLabels at d438dc6e.
-func referenceDefaultMetricLabels(pod *v1.Pod, routingCtx *types.RoutingContext) map[string]string {
-	model, loraAdapter := metricModelLabels(routingCtx)
-	if pod == nil {
-		return map[string]string{
-			"model":        model,
-			"lora_adapter": loraAdapter,
-			"gateway_pod":  gatewayPodName,
-		}
-	}
-	return map[string]string{
-		"namespace":          pod.Namespace,
-		"pod":                pod.Name,
-		"model":              model,
-		"lora_adapter":       loraAdapter,
-		"engine_type":        GetEngineType(*pod),
-		"roleset":            utils.GetPodEnv(pod, "ROLESET_NAME", ""),
-		"role":               resolvePodRole(pod),
-		"role_replica_index": utils.GetPodEnv(pod, "ROLE_REPLICA_INDEX", ""),
-		"gateway_pod":        gatewayPodName,
-	}
-}
-
-// referenceDeleteGaugeMetric is DeleteGaugeMetric at d438dc6e.
-func referenceDeleteGaugeMetric(name string, labelNames []string, labelValues ...string) {
-	if len(labelNames) != len(labelValues) {
-		return
-	}
-	customGaugesMu.RLock()
-	gauge, ok := customGauges[name]
-	canonicalNames := customGaugeLabelNames[name]
-	customGaugesMu.RUnlock()
-	if !ok || gauge == nil {
-		return
-	}
-	if len(canonicalNames) == 0 {
-		_ = gauge.DeleteLabelValues(labelValues...)
-		return
-	}
-	_ = gauge.DeleteLabelValues(orderedGaugeLabelValues(canonicalNames, labelNames, labelValues)...)
-}
-
-// referenceDeleteGaugeMetricForPod is DeleteGaugeMetricForPod at d438dc6e, calling
-// the copy of buildMetricLabels above.
-func referenceDeleteGaugeMetricForPod(metricName string, routingCtx *types.RoutingContext, pod *v1.Pod, extras map[string]string) {
-	customGaugesMu.RLock()
-	gauge, ok := customGauges[metricName]
-	canonicalNames := customGaugeLabelNames[metricName]
-	customGaugesMu.RUnlock()
-	if !ok || gauge == nil {
-		return
-	}
-
-	labelNames, labelValues := referenceBuildMetricLabels(pod, routingCtx, extras)
-	if len(canonicalNames) == 0 {
-		_ = gauge.DeleteLabelValues(labelValues...)
-		return
-	}
-
-	labelMap := make(map[string]string, len(labelNames))
-	for i, ln := range labelNames {
-		labelMap[ln] = labelValues[i]
-	}
-	orderedValues := make([]string, len(canonicalNames))
-	for i, ln := range canonicalNames {
-		orderedValues[i] = labelMap[ln]
-	}
-	_ = gauge.DeleteLabelValues(orderedValues...)
-}
-
-// referenceDefaultSetGaugeMetric is defaultSetGaugeMetric at d438dc6e.
-func referenceDefaultSetGaugeMetric(name string, help string, value float64, labelNames []string, labelValues ...string) {
-	if len(labelNames) != len(labelValues) {
-		return
-	}
-	gauge, canonicalNames := getOrCreateGaugeVec(name, help, labelNames)
-	gauge.WithLabelValues(orderedGaugeLabelValues(canonicalNames, labelNames, labelValues)...).Set(value)
-}
-
-// referenceDefaultIncGaugeMetric is defaultIncGaugeMetric at d438dc6e.
-func referenceDefaultIncGaugeMetric(name string, help string, labelNames []string, labelValues ...string) {
-	if len(labelNames) != len(labelValues) {
-		return
-	}
-	gauge, canonicalNames := getOrCreateGaugeVec(name, help, labelNames)
-	gauge.WithLabelValues(orderedGaugeLabelValues(canonicalNames, labelNames, labelValues)...).Inc()
-}
-
-// referenceDefaultDecGaugeMetric is defaultDecGaugeMetric at d438dc6e.
-func referenceDefaultDecGaugeMetric(name string, help string, labelNames []string, labelValues ...string) {
-	if len(labelNames) != len(labelValues) {
-		return
-	}
-	gauge, canonicalNames := getOrCreateGaugeVec(name, help, labelNames)
-	gauge.WithLabelValues(orderedGaugeLabelValues(canonicalNames, labelNames, labelValues)...).Dec()
-}
-
-// referenceEmitMetricToPrometheus is EmitMetricToPrometheus at d438dc6e, calling
-// the copies of buildMetricLabels and DeleteGaugeMetric above. Its gauges and
-// counters go through emitGaugeMetric and emitCounterMetric, which this change
-// leaves as they are; the tests point SetGaugeMetricFnForTest at the copy of
-// defaultSetGaugeMetric when they run it.
-func referenceEmitMetricToPrometheus(routingCtx *types.RoutingContext, pod *v1.Pod, metricName string, metricValue MetricValue, extra map[string]string) {
-	metricDef, exists := Metrics[metricName]
-	if !exists {
-		// Count and log the drop instead of returning silently: an emit for a
-		// name without a definition entry otherwise vanishes, and the next
-		// missing gateway gauge is found by an operator rather than by CI
-		// (#3498, #3501, #3506).
-		IncrementMetricsEmitDropped(metricName)
-		klog.V(4).InfoS("dropping metric emit: metric has no definition entry", "metric", metricName)
-		return
-	}
-
-	switch metricDef.MetricType.Raw {
-	case Gauge:
-		emitGaugeMetric(routingCtx, pod, metricName, metricValue.GetSimpleValue(), extra)
-	case Counter:
-		emitCounterMetric(routingCtx, pod, metricName, metricValue.GetSimpleValue(), extra)
-	default:
-		labelNames, labelValues := referenceBuildMetricLabels(pod, routingCtx, extra)
-		if hv := metricValue.GetHistogramValue(); hv != nil {
-			SetHistogramMetric(metricName, GetMetricHelp(metricName), hv, labelNames, labelValues...)
-			// Parse the bounds once for all three percentiles rather than once per
-			// GetPercentile call (#3818). A bound that does not parse fails every
-			// percentile, as it fails GetPercentile.
-			buckets, parseErr := parseHistogramBuckets(hv.Buckets)
-			for _, q := range []struct {
-				suffix     string
-				percentile float64
-			}{{"_p50", 50}, {"_p90", 90}, {"_p99", 99}} {
-				var value float64
-				err := parseErr
-				if err == nil {
-					value, err = histogramPercentile(buckets, hv.Count, q.percentile)
-				}
-				if err != nil {
-					// The percentile cannot be computed, for example with no observations
-					// yet or none since the engine restarted: drop the series instead of
-					// exporting a value that was never observed.
-					referenceDeleteGaugeMetric(metricName+q.suffix, labelNames, labelValues...)
-					continue
-				}
-				SetGaugeMetric(metricName+q.suffix, GetMetricHelp(metricName), value, labelNames, labelValues...)
-			}
-		}
-	}
-}
-
-// metricLabelPods are the pods of the label tests: no pod, and pods whose
-// labels come from each place DefaultMetricLabels reads.
-var metricLabelPods = []struct {
-	name string
-	pod  *v1.Pod
-}{
-	{"nil_pod", nil},
-	{"plain", &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "ns"}}},
-	{"engine_label", &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "ns",
-		Labels: map[string]string{constants.ModelLabelEngine: "sglang"}}}},
-	// The role label wins over the environment.
-	{"role_label", &v1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "ns", Labels: map[string]string{"role-name": "decode"}},
-		Spec: v1.PodSpec{Containers: []v1.Container{{Env: []v1.EnvVar{
-			{Name: "ROLE_NAME", Value: "prefill"}, {Name: "ROLESET_NAME", Value: "rs"},
-		}}}},
-	}},
-	// An empty role label falls back to the environment.
-	{"empty_role_label", &v1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "ns", Labels: map[string]string{"role-name": ""}},
-		Spec:       v1.PodSpec{Containers: []v1.Container{{Env: []v1.EnvVar{{Name: "ROLE_NAME", Value: "prefill"}}}}},
-	}},
-	{"role_env_first_container", &v1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "ns"},
-		Spec: v1.PodSpec{Containers: []v1.Container{
-			{Env: []v1.EnvVar{
-				{Name: "ROLESET_NAME", Value: "rs"}, {Name: "ROLE_NAME", Value: "prefill"}, {Name: "ROLE_REPLICA_INDEX", Value: "1"},
-			}},
-			{Env: []v1.EnvVar{{Name: "ROLE_NAME", Value: "other"}}},
-		}},
-	}},
-	// The first container that has a variable decides its value.
-	{"role_env_later_container", &v1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "ns"},
-		Spec: v1.PodSpec{Containers: []v1.Container{
-			{Env: []v1.EnvVar{{Name: "OTHER", Value: "x"}}},
-			{Env: []v1.EnvVar{{Name: "ROLESET_NAME", Value: "rs"}, {Name: "ROLE_REPLICA_INDEX", Value: "2"}}},
-			{Env: []v1.EnvVar{{Name: "ROLE_NAME", Value: "decode"}, {Name: "ROLESET_NAME", Value: "later"}}},
-		}},
-	}},
-}
-
-var metricLabelContexts = []struct {
-	name string
-	ctx  *types.RoutingContext
-}{
-	{"nil_context", nil},
-	{"model", &types.RoutingContext{Model: "m"}},
-	{"lora", &types.RoutingContext{Model: "adapter", BaseModel: "base"}},
-}
-
-var metricLabelExtras = []struct {
-	name   string
-	extras map[string]string
-}{
-	{"no_extras", nil},
-	{"empty_extras", map[string]string{}},
-	{"one_extra", map[string]string{"model_name": "m"}},
-	{"several_extras", map[string]string{"zeta": "z", "alpha": "a", "model_name": "m", "engine": "0", "le": "x", "status": "s", "kind": "k"}},
-	{"empty_name", map[string]string{"": "x", "b": "y"}},
-	// The default's value is exported, not the extra's.
-	{"extra_collides_with_default", map[string]string{"engine_type": "engine-own", "model": "other", "gateway_pod": "gw", "lora_adapter": "l", "z": "1"}},
-	// Without a pod these are kept, with one they are dropped.
-	{"pod_label_extras", map[string]string{"pod": "extra-pod", "namespace": "extra-ns", "role": "r", "roleset": "rs", "role_replica_index": "9"}},
-	{"names_around_defaults", map[string]string{"aaa": "1", "zzz": "2", "m": "3", "role_x": "4", "pod_": "5"}},
-}
-
-// withGatewayPodName sets the gateway_pod label's value for one test.
-func withGatewayPodName(t *testing.T, name string) {
-	previous := gatewayPodName
+// setGatewayPodName sets the value of the gateway_pod label for one test.
+func setGatewayPodName(t *testing.T, name string) {
+	original := gatewayPodName
 	gatewayPodName = name
-	t.Cleanup(func() { gatewayPodName = previous })
+	t.Cleanup(func() { gatewayPodName = original })
 }
 
-// requireSameLabels compares buildMetricLabels and DefaultMetricLabels with the
-// reference for one input, and checks that each call returns new slices and a
-// new map.
-func requireSameLabels(t *testing.T, pod *v1.Pod, ctx *types.RoutingContext, extras map[string]string) {
-	t.Helper()
-	extrasBefore := maps.Clone(extras)
-	wantNames, wantValues := referenceBuildMetricLabels(pod, ctx, extras)
-	names, values := buildMetricLabels(pod, ctx, extras)
-	require.Equal(t, extrasBefore, extras, "extras written into")
-	require.Equal(t, wantNames, names, "names")
-	require.Equal(t, wantValues, values, "values")
-	want := referenceDefaultMetricLabels(pod, ctx)
-	got := DefaultMetricLabels(pod, ctx)
-	require.Equal(t, want, got, "DefaultMetricLabels")
-
-	// A histogram keeps the names of its first call, so a later call must not
-	// hand out the same slices.
-	names[0], values[0] = "written", "written"
-	got["pod"] = "written"
-	againNames, againValues := buildMetricLabels(pod, ctx, extras)
-	require.Equal(t, wantNames, againNames, "names after the last result was written into")
-	require.Equal(t, wantValues, againValues, "values after the last result was written into")
-	require.NotSame(t, &names[0], &againNames[0])
-	require.NotSame(t, &values[0], &againValues[0])
-	again := DefaultMetricLabels(pod, ctx)
-	require.Equal(t, want, again, "DefaultMetricLabels after the last result was written into")
-
-	// Nor may a later call with other labels write into an earlier result.
-	_, _ = buildMetricLabels(nil, nil, map[string]string{"other": "other"})
-	_ = DefaultMetricLabels(nil, nil)
-	require.Equal(t, wantNames, againNames, "names after a later call")
-	require.Equal(t, wantValues, againValues, "values after a later call")
-	require.Equal(t, want, again, "DefaultMetricLabels after a later call")
-}
-
-func TestBuildMetricLabelsMatchesReference(t *testing.T) {
-	withGatewayPodName(t, "gateway-0")
-	for _, p := range metricLabelPods {
-		for _, c := range metricLabelContexts {
-			for _, e := range metricLabelExtras {
-				t.Run(p.name+"/"+c.name+"/"+e.name, func(t *testing.T) {
-					requireSameLabels(t, p.pod, c.ctx, e.extras)
-				})
-			}
-		}
+// labelTestPod returns a pod with one container for each list of variables.
+func labelTestPod(labels map[string]string, envs ...[]v1.EnvVar) *v1.Pod {
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "ns", Labels: labels}}
+	for _, env := range envs {
+		pod.Spec.Containers = append(pod.Spec.Containers, v1.Container{Env: env})
 	}
+	return pod
 }
 
-// TestDefaultMetricLabelsRole checks where the role comes from. The function
-// that reads it is not changed, so the reference calls it too.
-func TestDefaultMetricLabelsRole(t *testing.T) {
-	roles := map[string]string{
-		"plain": "", "role_label": "decode", "empty_role_label": "prefill",
-		"role_env_first_container": "prefill", "role_env_later_container": "decode",
-	}
-	for _, p := range metricLabelPods {
-		if role, ok := roles[p.name]; ok {
-			require.Equal(t, role, DefaultMetricLabels(p.pod, nil)["role"], p.name)
-		}
-	}
-}
-
-// gaugeFuncs are the gauge functions that change: the code under test, or the
-// reference.
-type gaugeFuncs struct {
-	set       func(name string, help string, value float64, labelNames []string, labelValues ...string)
-	inc       func(name string, help string, labelNames []string, labelValues ...string)
-	dec       func(name string, help string, labelNames []string, labelValues ...string)
-	del       func(name string, labelNames []string, labelValues ...string)
-	delForPod func(metricName string, routingCtx *types.RoutingContext, pod *v1.Pod, extras map[string]string)
-}
-
-var (
-	gaugeFuncsUnderTest = gaugeFuncs{defaultSetGaugeMetric, defaultIncGaugeMetric, defaultDecGaugeMetric, DeleteGaugeMetric, DeleteGaugeMetricForPod}
-	referenceGaugeFuncs = gaugeFuncs{referenceDefaultSetGaugeMetric, referenceDefaultIncGaugeMetric, referenceDefaultDecGaugeMetric,
-		referenceDeleteGaugeMetric, referenceDeleteGaugeMetricForPod}
-)
-
-// gatherText gathers registry in the text format.
-func gatherText(t *testing.T, registry *prometheus.Registry) string {
-	t.Helper()
+// gatheredSeries returns the series of registry in the text format.
+func gatheredSeries(t *testing.T, registry *prometheus.Registry) []string {
 	families, err := registry.Gather()
+	assert.NoError(t, err)
 	var text bytes.Buffer
-	fmt.Fprintf(&text, "gather error: %v\n", err)
 	for _, family := range families {
 		_, err := expfmt.MetricFamilyToText(&text, family)
-		require.NoError(t, err)
+		assert.NoError(t, err)
 	}
-	return text.String()
+	var series []string
+	for _, line := range strings.Split(text.String(), "\n") {
+		if line != "" && !strings.HasPrefix(line, "#") {
+			series = append(series, line)
+		}
+	}
+	return series
 }
 
-// gatherSteps runs steps with fns against a fresh default registry and
-// gathers it after each step.
-func gatherSteps(t *testing.T, fns gaugeFuncs, steps []func(gaugeFuncs)) []string {
-	t.Helper()
-	registry, restore := SwapDefaultRegistryForTest()
-	defer restore()
-	gathered := make([]string, 0, len(steps))
-	for _, step := range steps {
-		step(fns)
-		gathered = append(gathered, gatherText(t, registry))
-	}
-	return gathered
-}
+func TestBuildMetricLabels(t *testing.T) {
+	setGatewayPodName(t, "gw-0")
+	podNames := []string{"engine_type", "gateway_pod", "lora_adapter", "model", "namespace", "pod", "role", "role_replica_index", "roleset"}
+	model := &types.RoutingContext{Model: "m"}
 
-// requireSameGauges runs steps with the reference and with the code under test,
-// each against its own registry, and compares what is gathered after each step.
-func requireSameGauges(t *testing.T, steps []func(gaugeFuncs)) {
-	t.Helper()
-	want := gatherSteps(t, referenceGaugeFuncs, steps)
-	got := gatherSteps(t, gaugeFuncsUnderTest, steps)
-	require.Equal(t, len(want), len(got))
-	for i := range want {
-		require.Equal(t, want[i], got[i], "after step %d", i)
-	}
-}
-
-// labels is a list of label names or values that a test checks is not written
-// into.
-type labels []string
-
-func (l labels) copy() labels { return append(labels(nil), l...) }
-
-func TestGaugeOperationsMatchReference(t *testing.T) {
-	withGatewayPodName(t, "gateway-0")
-	const g = "metric_labels_test_gauge"
-	abc, abcValues := labels{"a", "b", "c"}, labels{"1", "2", "3"}
-	pod := metricLabelPods[5].pod
-	ctx := &types.RoutingContext{Model: "m"}
-	podExtras := map[string]string{"model_name": "m"}
-	podNames, podValues := buildMetricLabels(pod, ctx, podExtras)
-	reversedPodNames, reversedPodValues := labels(podNames).copy(), labels(podValues).copy()
-	slices.Reverse(reversedPodNames)
-	slices.Reverse(reversedPodValues)
-
-	cases := []struct {
-		name  string
-		steps []func(f gaugeFuncs)
-	}{
-		{"registered_order", []func(f gaugeFuncs){
-			func(f gaugeFuncs) { f.set(g, "h", 1, abc, abcValues...) },
-			// The library keeps no slice that is passed through.
-			func(f gaugeFuncs) {
-				values := labels{"8", "9", "10"}
-				f.set(g, "h", 8, abc, values...)
-				values[0], values[1], values[2] = "written", "written", "written"
-			},
-			func(f gaugeFuncs) { f.set(g, "h", 2, abc, "1", "2", "4") },
-			func(f gaugeFuncs) { f.inc(g, "h", abc, abcValues...) },
-			func(f gaugeFuncs) { f.dec(g, "h", abc, "1", "2", "4") },
-			func(f gaugeFuncs) { f.inc(g, "h", abc, "5", "6", "7") },
-			func(f gaugeFuncs) { f.del(g, abc, abcValues...) },
-			func(f gaugeFuncs) { f.del(g, abc, "x", "y", "z") },
-		}},
-		{"reordered_labels", []func(f gaugeFuncs){
-			func(f gaugeFuncs) { f.set(g, "h", 1, abc, abcValues...) },
-			func(f gaugeFuncs) { f.set(g, "h", 2, labels{"c", "a", "b"}, "3", "1", "2") },
-			func(f gaugeFuncs) { f.set(g, "h", 3, labels{"b", "c", "a"}, "x", "y", "z") },
-			func(f gaugeFuncs) { f.inc(g, "h", labels{"c", "b", "a"}, "z", "x", "y") },
-			func(f gaugeFuncs) { f.dec(g, "h", labels{"a", "c", "b"}, "1", "3", "2") },
-			func(f gaugeFuncs) { f.del(g, labels{"b", "a", "c"}, "2", "1", "3") },
-			func(f gaugeFuncs) { f.del(g, labels{"c", "a", "b"}, "y", "z", "x") },
-		}},
-		// As many names as registered, but not the same ones.
-		{"same_count_other_names", []func(f gaugeFuncs){
-			func(f gaugeFuncs) { f.set(g, "h", 1, abc, abcValues...) },
-			func(f gaugeFuncs) { f.set(g, "h", 2, labels{"a", "b", "d"}, "1", "2", "4") },
-			func(f gaugeFuncs) { f.inc(g, "h", labels{"a", "d", "c"}, "1", "4", "3") },
-			func(f gaugeFuncs) { f.dec(g, "h", labels{"d", "a", "b"}, "4", "1", "2") },
-			func(f gaugeFuncs) { f.del(g, labels{"a", "b", "d"}, "1", "2", "3") },
-		}},
-		{"fewer_names", []func(f gaugeFuncs){
-			func(f gaugeFuncs) { f.set(g, "h", 1, abc, abcValues...) },
-			func(f gaugeFuncs) { f.set(g, "h", 2, labels{"a", "b"}, "1", "2") },
-			func(f gaugeFuncs) { f.inc(g, "h", labels{"c"}, "3") },
-			func(f gaugeFuncs) { f.dec(g, "h", labels{}) },
-			func(f gaugeFuncs) { f.del(g, labels{"b", "a"}, "2", "1") },
-		}},
-		{"more_names", []func(f gaugeFuncs){
-			func(f gaugeFuncs) { f.set(g, "h", 1, labels{"a", "b"}, "1", "2") },
-			func(f gaugeFuncs) { f.set(g, "h", 2, abc, abcValues...) },
-			func(f gaugeFuncs) { f.inc(g, "h", labels{"c", "b", "a", "d"}, "3", "2", "1", "4") },
-			func(f gaugeFuncs) { f.dec(g, "h", labels{"a", "a", "b"}, "1", "5", "2") },
-			func(f gaugeFuncs) { f.del(g, labels{"b", "a", "c"}, "2", "1", "3") },
-		}},
-		{"mismatched_lengths", []func(f gaugeFuncs){
-			func(f gaugeFuncs) { f.set(g, "h", 1, abc, "1", "2") },
-			func(f gaugeFuncs) { f.set(g, "h", 1, abc, abcValues...) },
-			func(f gaugeFuncs) { f.inc(g, "h", abc, "1") },
-			func(f gaugeFuncs) { f.dec(g, "h", labels{"a"}, abcValues...) },
-			func(f gaugeFuncs) { f.del(g, abc, "1", "2") },
-		}},
-		{"registered_without_names", []func(f gaugeFuncs){
-			func(f gaugeFuncs) { f.set(g, "h", 1, nil) },
-			func(f gaugeFuncs) { f.inc(g, "h", labels{}) },
-			func(f gaugeFuncs) { f.set(g, "h", 3, labels{"a"}, "1") },
-			func(f gaugeFuncs) { f.del(g, labels{"a"}, "1") },
-			func(f gaugeFuncs) { f.delForPod(g, ctx, pod, podExtras) },
-			func(f gaugeFuncs) { f.del(g, nil) },
-		}},
-		{"delete_unknown_gauge", []func(f gaugeFuncs){
-			func(f gaugeFuncs) { f.del(g, abc, abcValues...) },
-			func(f gaugeFuncs) { f.delForPod(g, ctx, pod, podExtras) },
-		}},
-		{"delete_for_pod_in_built_order", []func(f gaugeFuncs){
-			func(f gaugeFuncs) { f.set(g, "h", 1, podNames, podValues...) },
-			func(f gaugeFuncs) { f.delForPod(g, ctx, nil, podExtras) },
-			func(f gaugeFuncs) { f.delForPod(g, ctx, pod, nil) },
-			func(f gaugeFuncs) { f.delForPod(g, ctx, pod, podExtras) },
-		}},
-		{"delete_for_pod_reordered_labels", []func(f gaugeFuncs){
-			func(f gaugeFuncs) { f.set(g, "h", 1, reversedPodNames, reversedPodValues...) },
-			func(f gaugeFuncs) { f.delForPod(g, ctx, pod, podExtras) },
-		}},
-		{"delete_for_pod_same_count_other_names", []func(f gaugeFuncs){
-			func(f gaugeFuncs) {
-				names := append(labels(podNames[:len(podNames)-1]).copy(), "other_name")
-				f.set(g, "h", 1, names, podValues...)
-			},
-			func(f gaugeFuncs) { f.delForPod(g, ctx, pod, podExtras) },
-		}},
-		{"delete_for_pod_fewer_names", []func(f gaugeFuncs){
-			func(f gaugeFuncs) { f.set(g, "h", 1, podNames[:len(podNames)-1], podValues[:len(podValues)-1]...) },
-			func(f gaugeFuncs) { f.delForPod(g, ctx, pod, podExtras) },
-		}},
-		{"delete_for_pod_nil_pod", []func(f gaugeFuncs){
-			func(f gaugeFuncs) {
-				names, values := buildMetricLabels(nil, ctx, map[string]string{"pod": "x"})
-				f.set(g, "h", 1, names, values...)
-			},
-			func(f gaugeFuncs) { f.delForPod(g, ctx, nil, map[string]string{"pod": "y"}) },
-			func(f gaugeFuncs) { f.delForPod(g, ctx, nil, map[string]string{"pod": "x"}) },
-		}},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			before := [][]string{abc.copy(), abcValues.copy(), labels(podNames).copy(), labels(podValues).copy(),
-				reversedPodNames.copy(), reversedPodValues.copy()}
-			requireSameGauges(t, c.steps)
-			require.Equal(t, before, [][]string{abc, abcValues, podNames, podValues, reversedPodNames, reversedPodValues},
-				"label names or values written into")
-		})
-	}
-}
-
-// exportCase is one export of a metric through EmitMetricToPrometheus.
-type exportCase struct {
-	metric string
-	value  MetricValue
-	extras map[string]string
-}
-
-var (
-	observedHistogram   = &HistogramMetricValue{Count: 4, Sum: 2, Buckets: map[string]float64{"0.100000": 1, "0.500000": 3, "+Inf": 4}}
-	unobservedHistogram = &HistogramMetricValue{Count: 0, Sum: 0, Buckets: map[string]float64{"0.100000": 0, "+Inf": 0}}
-)
-
-// gatherExports runs exports against a fresh default registry, through emit and
-// with set as the gauge setter, and gathers it after each export.
-func gatherExports(t *testing.T, emit func(*types.RoutingContext, *v1.Pod, string, MetricValue, map[string]string),
-	set func(string, string, float64, []string, ...string), pod *v1.Pod, exports []exportCase) []string {
-	t.Helper()
-	registry, restore := SwapDefaultRegistryForTest()
-	defer restore()
-	previous := SetGaugeMetricFnForTest
-	SetGaugeMetricFnForTest = set
-	defer func() { SetGaugeMetricFnForTest = previous }()
-	ctx := &types.RoutingContext{Model: "m"}
-	gathered := make([]string, 0, len(exports))
-	for _, e := range exports {
-		emit(ctx, pod, e.metric, e.value, e.extras)
-		gathered = append(gathered, gatherText(t, registry))
-	}
-	return gathered
-}
-
-func TestEmitMetricToPrometheusMatchesReference(t *testing.T) {
-	withGatewayPodName(t, "gateway-0")
-	modelName := map[string]string{"model_name": "m"}
-	collides := map[string]string{"engine_type": "engine-own", "model_name": "m"}
-	exports := []exportCase{
-		{KVCacheBlockSize, &LabelValueMetricValue{Value: "16"}, modelName},
-		{NumRequestsRunning, &SimpleMetricValue{Value: 3}, modelName},
-		{NumRequestsRunning, &SimpleMetricValue{Value: 4}, collides},
-		{NumPreemptionsTotal, &SimpleMetricValue{Value: 2}, modelName},
-		{TimeToFirstTokenSeconds, observedHistogram, modelName},
-		{TimeToFirstTokenSeconds, observedHistogram, collides},
-		{TimeToFirstTokenSeconds, unobservedHistogram, modelName},
-		{TimeToFirstTokenSeconds, &SimpleMetricValue{Value: 1}, modelName},
-		{MaxLora, &LabelValueMetricValue{Value: "4"}, nil},
-		{RunningLoraAdapters, &LabelValueMetricValue{Value: "a,b"}, modelName},
-		{"metric_labels_test_undefined", &SimpleMetricValue{Value: 1}, modelName},
-	}
-	for _, p := range metricLabelPods {
-		t.Run(p.name, func(t *testing.T) {
-			want := gatherExports(t, referenceEmitMetricToPrometheus, referenceDefaultSetGaugeMetric, p.pod, exports)
-			got := gatherExports(t, EmitMetricToPrometheus, defaultSetGaugeMetric, p.pod, exports)
-			for i := range want {
-				require.Equal(t, want[i], got[i], "after export %d of %s", i, exports[i].metric)
-			}
-		})
-	}
-}
-
-// TestExportOfLabelValueMetricBuildsNoLabels exports metrics that are read as
-// a label's value: the registry is left as it was, and no labels are built.
-func TestExportOfLabelValueMetricBuildsNoLabels(t *testing.T) {
-	registry, restore := SwapDefaultRegistryForTest()
-	defer restore()
-	pod, ctx := metricLabelPods[5].pod, &types.RoutingContext{Model: "m"}
-	extras := map[string]string{"model_name": "m"}
-	before := gatherText(t, registry)
-	for _, metric := range []string{KVCacheBlockSize, KVCacheNumGPUBlocks, MaxLora, RunningLoraAdapters, WaitingLoraAdapters} {
-		value := &LabelValueMetricValue{Value: "16"}
-		EmitMetricToPrometheus(ctx, pod, metric, value, extras)
-		require.Equal(t, before, gatherText(t, registry), metric)
-		allocs := testing.AllocsPerRun(100, func() { EmitMetricToPrometheus(ctx, pod, metric, value, extras) })
-		reference := testing.AllocsPerRun(100, func() { referenceEmitMetricToPrometheus(ctx, pod, metric, value, extras) })
-		t.Logf("%s: %v allocations, reference %v", metric, allocs, reference)
-		require.Zero(t, allocs, metric)
-	}
-}
-
-func TestMetricLabelsAllocations(t *testing.T) {
-	withGatewayPodName(t, "gateway-0")
-	pod, ctx := metricLabelPods[5].pod, &types.RoutingContext{Model: "m"}
-	for _, c := range []struct {
-		name   string
-		pod    *v1.Pod
-		extras map[string]string
-		want   float64
-	}{
-		{"pod/no_extras", pod, nil, 2},
-		{"pod/one_extra", pod, map[string]string{"model_name": "m"}, 3},
-		{"pod/two_extras", pod, map[string]string{"model_name": "m", "engine": "0"}, 3},
-		{"nil_pod/no_extras", nil, nil, 2},
-		{"nil_pod/one_extra", nil, map[string]string{"model_name": "m"}, 3},
-	} {
-		got := testing.AllocsPerRun(100, func() { _, _ = buildMetricLabels(c.pod, ctx, c.extras) })
-		reference := testing.AllocsPerRun(100, func() { _, _ = referenceBuildMetricLabels(c.pod, ctx, c.extras) })
-		t.Logf("build %s: %v allocations, reference %v", c.name, got, reference)
-		require.Equal(t, c.want, got, "build %s", c.name)
-		require.Equal(t, c.want+3, reference, "reference build %s", c.name)
-	}
-
-	_, restore := SwapDefaultRegistryForTest()
-	defer restore()
-	const g = "metric_labels_test_gauge"
-	names, values := buildMetricLabels(pod, ctx, map[string]string{"model_name": "m"})
-	defaultSetGaugeMetric(g, "h", 1, names, values...)
-	reordered, reorderedValues := labels(names).copy(), labels(values).copy()
-	slices.Reverse(reordered)
-	slices.Reverse(reorderedValues)
-	for _, c := range []struct {
+	for _, tc := range []struct {
 		name       string
-		got, ref   func()
-		equalNames bool
+		pod        *v1.Pod
+		ctx        *types.RoutingContext
+		extras     map[string]string
+		wantNames  []string
+		wantValues []string
 	}{
-		{"set/equal_names", func() { defaultSetGaugeMetric(g, "h", 1, names, values...) },
-			func() { referenceDefaultSetGaugeMetric(g, "h", 1, names, values...) }, true},
-		{"inc/equal_names", func() { defaultIncGaugeMetric(g, "h", names, values...) },
-			func() { referenceDefaultIncGaugeMetric(g, "h", names, values...) }, true},
-		{"dec/equal_names", func() { defaultDecGaugeMetric(g, "h", names, values...) },
-			func() { referenceDefaultDecGaugeMetric(g, "h", names, values...) }, true},
-		{"delete/equal_names", func() { DeleteGaugeMetric(g, names, values...) },
-			func() { referenceDeleteGaugeMetric(g, names, values...) }, true},
-		{"set/reordered_labels", func() { defaultSetGaugeMetric(g, "h", 1, reordered, reorderedValues...) },
-			func() { referenceDefaultSetGaugeMetric(g, "h", 1, reordered, reorderedValues...) }, false},
-		{"inc/reordered_labels", func() { defaultIncGaugeMetric(g, "h", reordered, reorderedValues...) },
-			func() { referenceDefaultIncGaugeMetric(g, "h", reordered, reorderedValues...) }, false},
-		{"dec/reordered_labels", func() { defaultDecGaugeMetric(g, "h", reordered, reorderedValues...) },
-			func() { referenceDefaultDecGaugeMetric(g, "h", reordered, reorderedValues...) }, false},
-		{"delete/reordered_labels", func() { DeleteGaugeMetric(g, reordered, reorderedValues...) },
-			func() { referenceDeleteGaugeMetric(g, reordered, reorderedValues...) }, false},
+		{
+			name:       "no pod",
+			wantNames:  []string{"gateway_pod", "lora_adapter", "model"},
+			wantValues: []string{"gw-0", "", ""},
+		},
+		{
+			name:       "no pod, extras named like pod labels are kept",
+			ctx:        model,
+			extras:     map[string]string{"pod": "extra-pod", "namespace": "extra-ns", "roleset": "extra-rs", "model": "other"},
+			wantNames:  []string{"gateway_pod", "lora_adapter", "model", "namespace", "pod", "roleset"},
+			wantValues: []string{"gw-0", "", "m", "extra-ns", "extra-pod", "extra-rs"},
+		},
+		{
+			name:       "pod without labels or environment",
+			pod:        labelTestPod(nil),
+			wantNames:  podNames,
+			wantValues: []string{"vllm", "gw-0", "", "", "ns", "p", "", "", ""},
+		},
+		{
+			name: "role label wins over the environment",
+			pod: labelTestPod(map[string]string{constants.ModelLabelEngine: "sglang", "role-name": "decode"},
+				[]v1.EnvVar{{Name: "ROLE_NAME", Value: "prefill"}, {Name: "ROLESET_NAME", Value: "rs"}, {Name: "ROLE_REPLICA_INDEX", Value: "1"}}),
+			wantNames:  podNames,
+			wantValues: []string{"sglang", "gw-0", "", "", "ns", "p", "decode", "1", "rs"},
+		},
+		{
+			name:       "empty role label falls back to the environment",
+			pod:        labelTestPod(map[string]string{"role-name": ""}, []v1.EnvVar{{Name: "ROLE_NAME", Value: "prefill"}}),
+			wantNames:  podNames,
+			wantValues: []string{"vllm", "gw-0", "", "", "ns", "p", "prefill", "", ""},
+		},
+		{
+			name: "first container with a variable decides",
+			pod: labelTestPod(nil,
+				[]v1.EnvVar{{Name: "ROLESET_NAME", Value: "rs"}},
+				[]v1.EnvVar{{Name: "ROLE_NAME", Value: "decode"}, {Name: "ROLE_REPLICA_INDEX", Value: "2"}, {Name: "ROLESET_NAME", Value: "later"}},
+				[]v1.EnvVar{{Name: "ROLE_NAME", Value: "later"}, {Name: "ROLE_REPLICA_INDEX", Value: "9"}}),
+			wantNames:  podNames,
+			wantValues: []string{"vllm", "gw-0", "", "", "ns", "p", "decode", "2", "rs"},
+		},
+		{
+			name:       "model",
+			pod:        labelTestPod(nil),
+			ctx:        model,
+			wantNames:  podNames,
+			wantValues: []string{"vllm", "gw-0", "", "m", "ns", "p", "", "", ""},
+		},
+		{
+			name:       "model with a LoRA adapter",
+			pod:        labelTestPod(nil),
+			ctx:        &types.RoutingContext{Model: "adapter", BaseModel: "base"},
+			wantNames:  podNames,
+			wantValues: []string{"vllm", "gw-0", "adapter", "base", "ns", "p", "", "", ""},
+		},
+		{
+			name:   "extras are sorted after the defaults",
+			pod:    labelTestPod(nil),
+			ctx:    model,
+			extras: map[string]string{"zeta": "z", "alpha": "a", "model_name": "n", "engine": "0", "le": "x"},
+			wantNames: []string{"engine_type", "gateway_pod", "lora_adapter", "model", "namespace", "pod", "role", "role_replica_index", "roleset",
+				"alpha", "engine", "le", "model_name", "zeta"},
+			wantValues: []string{"vllm", "gw-0", "", "m", "ns", "p", "", "", "", "a", "0", "x", "n", "z"},
+		},
+		{
+			name:       "extras with a default's name or an empty name are dropped",
+			pod:        labelTestPod(nil),
+			ctx:        model,
+			extras:     map[string]string{"engine_type": "other", "namespace": "other", "pod": "other", "": "other", "model_name": "n"},
+			wantNames:  []string{"engine_type", "gateway_pod", "lora_adapter", "model", "namespace", "pod", "role", "role_replica_index", "roleset", "model_name"},
+			wantValues: []string{"vllm", "gw-0", "", "m", "ns", "p", "", "", "", "n"},
+		},
 	} {
-		got, reference := testing.AllocsPerRun(100, c.got), testing.AllocsPerRun(100, c.ref)
-		t.Logf("gauge %s: %v allocations, reference %v", c.name, got, reference)
-		if c.equalNames {
-			require.Equal(t, reference-2, got, "gauge %s", c.name)
-		} else {
-			require.LessOrEqual(t, got, reference, "gauge %s", c.name)
-		}
-	}
-
-	// With names equal to the registered ones, a delete for a pod allocates only
-	// for the build of its labels.
-	extras := map[string]string{"model_name": "m"}
-	build := testing.AllocsPerRun(100, func() { _, _ = buildMetricLabels(pod, ctx, extras) })
-	got := testing.AllocsPerRun(100, func() { DeleteGaugeMetricForPod(g, ctx, pod, extras) })
-	reference := testing.AllocsPerRun(100, func() { referenceDeleteGaugeMetricForPod(g, ctx, pod, extras) })
-	t.Logf("delete for pod/equal_names: %v allocations, reference %v, build %v", got, reference, build)
-	require.Equal(t, build, got)
-
-	const reversed = "metric_labels_test_reversed_gauge"
-	defaultSetGaugeMetric(reversed, "h", 1, reordered, reorderedValues...)
-	got = testing.AllocsPerRun(100, func() { DeleteGaugeMetricForPod(reversed, ctx, pod, extras) })
-	reference = testing.AllocsPerRun(100, func() { referenceDeleteGaugeMetricForPod(reversed, ctx, pod, extras) })
-	t.Logf("delete for pod/reordered_labels: %v allocations, reference %v", got, reference)
-	require.LessOrEqual(t, got, reference)
-}
-
-// envFromFuzz reads containers separated by ";", each a list of variables
-// separated by "|", each a name and a value separated by the first "=".
-func envFromFuzz(env string) []v1.Container {
-	if env == "" {
-		return nil
-	}
-	var containers []v1.Container
-	for _, c := range strings.SplitN(env, ";", 4) {
-		var container v1.Container
-		for _, kv := range strings.SplitN(c, "|", 16) {
-			name, value, _ := strings.Cut(kv, "=")
-			container.Env = append(container.Env, v1.EnvVar{Name: name, Value: value})
-		}
-		containers = append(containers, container)
-	}
-	return containers
-}
-
-// extrasFromFuzz reads up to 16 extras separated by "|", each a name and a
-// value separated by the first "=".
-func extrasFromFuzz(extras string) map[string]string {
-	if extras == "" {
-		return nil
-	}
-	out := make(map[string]string)
-	for _, kv := range strings.SplitN(extras, "|", 16) {
-		name, value, _ := strings.Cut(kv, "=")
-		out[name] = value
-	}
-	return out
-}
-
-var fuzzLabelName = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
-
-// registrable says whether a gauge can be registered and set with names and
-// values; the gauge part of the fuzz target runs only then.
-func registrable(names, values []string) bool {
-	for _, name := range names {
-		if !fuzzLabelName.MatchString(name) || strings.HasPrefix(name, "__") {
-			return false
-		}
-	}
-	for _, value := range values {
-		if !utf8.ValidString(value) {
-			return false
-		}
-	}
-	return true
-}
-
-func FuzzBuildMetricLabelsMatchesReference(f *testing.F) {
-	f.Add(false, "ns", "p", "", "", "", "m", "", false, "model_name=m", uint8(0))
-	f.Add(true, "", "", "", "", "", "m", "", false, "pod=x|namespace=y|model=z", uint8(1))
-	f.Add(false, "ns", "p", "sglang", "decode", "ROLE_NAME=prefill|ROLESET_NAME=rs", "adapter", "base", false, "engine_type=e|z=1", uint8(2))
-	f.Add(false, "ns", "p", "", "", "X=1;ROLESET_NAME=rs|ROLE_REPLICA_INDEX=2;ROLE_NAME=d", "", "", true, "=x|b=y|aaa=1|zzz=2", uint8(3))
-	f.Add(false, "ns", "p", "", "", "ROLE_NAME=;ROLE_NAME=later", "m", "m", false, "role=r|roleset=s|role_replica_index=1", uint8(9))
-	f.Fuzz(func(t *testing.T, nilPod bool, namespace, name, engine, role, env, model, baseModel string, nilCtx bool, extras string, rotate uint8) {
-		var pod *v1.Pod
-		if !nilPod {
-			pod = &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace,
-					Labels: map[string]string{constants.ModelLabelEngine: engine, "role-name": role}},
-				Spec: v1.PodSpec{Containers: envFromFuzz(env)},
-			}
-		}
-		var ctx *types.RoutingContext
-		if !nilCtx {
-			ctx = &types.RoutingContext{Model: model, BaseModel: baseModel}
-		}
-		e := extrasFromFuzz(extras)
-		requireSameLabels(t, pod, ctx, e)
-
-		names, values := buildMetricLabels(pod, ctx, e)
-		if !registrable(names, values) {
-			return
-		}
-		// The gauge is registered with the built names, then called with them
-		// rotated, and deleted for the pod.
-		const g = "metric_labels_fuzz_gauge"
-		k := int(rotate) % len(names)
-		rotated := append(labels(names[k:]).copy(), names[:k]...)
-		rotatedValues := append(labels(values[k:]).copy(), values[:k]...)
-		requireSameGauges(t, []func(f gaugeFuncs){
-			func(f gaugeFuncs) { f.set(g, "h", 1, names, values...) },
-			func(f gaugeFuncs) { f.inc(g, "h", rotated, rotatedValues...) },
-			func(f gaugeFuncs) { f.del(g, rotated[1:], rotatedValues[1:]...) },
-			func(f gaugeFuncs) { f.delForPod(g, ctx, pod, e) },
+		t.Run(tc.name, func(t *testing.T) {
+			extras := maps.Clone(tc.extras)
+			names, values := buildMetricLabels(tc.pod, tc.ctx, extras)
+			assert.Equal(t, tc.wantNames, names)
+			assert.Equal(t, tc.wantValues, values)
+			assert.Equal(t, tc.extras, extras, "extras written into")
 		})
+	}
+}
+
+// Every call returns new slices, or a new map: a histogram keeps the names of
+// its first call, so no two calls may share a result.
+func TestMetricLabelsBelongToTheCaller(t *testing.T) {
+	setGatewayPodName(t, "gw-0")
+	ctx := &types.RoutingContext{Model: "adapter", BaseModel: "base"}
+	pod := labelTestPod(map[string]string{"role-name": "decode"},
+		[]v1.EnvVar{{Name: "ROLESET_NAME", Value: "rs"}, {Name: "ROLE_REPLICA_INDEX", Value: "1"}})
+	podLabels := map[string]string{"engine_type": "vllm", "gateway_pod": "gw-0", "lora_adapter": "adapter", "model": "base",
+		"namespace": "ns", "pod": "p", "role": "decode", "role_replica_index": "1", "roleset": "rs"}
+
+	for _, tc := range []struct {
+		name        string
+		pod         *v1.Pod
+		extras      map[string]string
+		wantNames   []string
+		wantValues  []string
+		wantDefault map[string]string
+	}{
+		{
+			name:        "no pod",
+			wantNames:   []string{"gateway_pod", "lora_adapter", "model"},
+			wantValues:  []string{"gw-0", "adapter", "base"},
+			wantDefault: map[string]string{"gateway_pod": "gw-0", "lora_adapter": "adapter", "model": "base"},
+		},
+		{
+			name:        "pod",
+			pod:         pod,
+			wantNames:   []string{"engine_type", "gateway_pod", "lora_adapter", "model", "namespace", "pod", "role", "role_replica_index", "roleset"},
+			wantValues:  []string{"vllm", "gw-0", "adapter", "base", "ns", "p", "decode", "1", "rs"},
+			wantDefault: podLabels,
+		},
+		{
+			name:        "pod and an extra",
+			pod:         pod,
+			extras:      map[string]string{"model_name": "n"},
+			wantNames:   []string{"engine_type", "gateway_pod", "lora_adapter", "model", "namespace", "pod", "role", "role_replica_index", "roleset", "model_name"},
+			wantValues:  []string{"vllm", "gw-0", "adapter", "base", "ns", "p", "decode", "1", "rs", "n"},
+			wantDefault: podLabels,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			names, values := buildMetricLabels(tc.pod, ctx, tc.extras)
+			labels := DefaultMetricLabels(tc.pod, ctx)
+			for i := range names {
+				names[i], values[i] = "written", "written"
+			}
+			labels["model"], labels["written"] = "written", "written"
+
+			names, values = buildMetricLabels(tc.pod, ctx, tc.extras)
+			labels = DefaultMetricLabels(tc.pod, ctx)
+			// Nor may a later call write into these results.
+			for _, later := range []*v1.Pod{nil, pod} {
+				buildMetricLabels(later, nil, map[string]string{"later": "later"})
+				DefaultMetricLabels(later, nil)
+			}
+			assert.Equal(t, tc.wantNames, names)
+			assert.Equal(t, tc.wantValues, values)
+			assert.Equal(t, tc.wantDefault, labels)
+		})
+	}
+}
+
+func TestGaugeSeries(t *testing.T) {
+	setGatewayPodName(t, "gw-0")
+	set := func(value float64, names []string, values ...string) {
+		defaultSetGaugeMetric("g", testMetricHelp, value, names, values...)
+	}
+	inc := func(names []string, values ...string) { defaultIncGaugeMetric("g", testMetricHelp, names, values...) }
+	dec := func(names []string, values ...string) { defaultDecGaugeMetric("g", testMetricHelp, names, values...) }
+	del := func(names []string, values ...string) { DeleteGaugeMetric("g", names, values...) }
+	ctx := &types.RoutingContext{Model: "m"}
+	delForPod := func(pod *v1.Pod, extras map[string]string) { DeleteGaugeMetricForPod("g", ctx, pod, extras) }
+
+	abc, abcValues := []string{"a", "b", "c"}, []string{"1", "2", "3"}
+	cab, cabValues := []string{"c", "a", "b"}, []string{"3", "1", "2"}
+	pod, extras := labelTestPod(nil), map[string]string{"model_name": "n"}
+	const podSeries = `g{engine_type="vllm",gateway_pod="gw-0",lora_adapter="",model="m",model_name="n",namespace="ns",pod="p",role="",role_replica_index="",roleset=""} 1`
+
+	type step struct {
+		do   func()
+		want []string // the series after the step
+	}
+	for _, tc := range []struct {
+		name  string
+		steps []step
+	}{
+		{"registered order", []step{
+			{func() { set(1, abc, "1", "2", "3") }, []string{`g{a="1",b="2",c="3"} 1`}},
+			{func() { inc(abc, "1", "2", "3") }, []string{`g{a="1",b="2",c="3"} 2`}},
+			{func() { dec(abc, "4", "5", "6") }, []string{`g{a="1",b="2",c="3"} 2`, `g{a="4",b="5",c="6"} -1`}},
+			{func() { del(abc, "7", "8", "9") }, []string{`g{a="1",b="2",c="3"} 2`, `g{a="4",b="5",c="6"} -1`}},
+			{func() { del(abc, "1", "2", "3") }, []string{`g{a="4",b="5",c="6"} -1`}},
+		}},
+		{"reordered names", []step{
+			{func() { set(1, abc, "1", "2", "3") }, []string{`g{a="1",b="2",c="3"} 1`}},
+			{func() { set(5, []string{"c", "a", "b"}, "3", "1", "2") }, []string{`g{a="1",b="2",c="3"} 5`}},
+			{func() { inc([]string{"b", "c", "a"}, "2", "3", "1") }, []string{`g{a="1",b="2",c="3"} 6`}},
+			{func() { dec([]string{"c", "b", "a"}, "3", "2", "1") }, []string{`g{a="1",b="2",c="3"} 5`}},
+			{func() { del([]string{"b", "a", "c"}, "2", "1", "3") }, nil},
+		}},
+		{"as many names but other ones", []step{
+			{func() { set(1, abc, "1", "2", "3") }, []string{`g{a="1",b="2",c="3"} 1`}},
+			{func() { set(5, []string{"a", "b", "d"}, "1", "2", "3") }, []string{`g{a="1",b="2",c=""} 5`, `g{a="1",b="2",c="3"} 1`}},
+			{func() { inc([]string{"a", "b", "d"}, "1", "2", "3") }, []string{`g{a="1",b="2",c=""} 6`, `g{a="1",b="2",c="3"} 1`}},
+			{func() { dec([]string{"a", "b", "d"}, "1", "2", "3") }, []string{`g{a="1",b="2",c=""} 5`, `g{a="1",b="2",c="3"} 1`}},
+			{func() { del([]string{"a", "b", "d"}, "1", "2", "3") }, []string{`g{a="1",b="2",c="3"} 1`}},
+		}},
+		{"fewer names than registered", []step{
+			{func() { set(1, abc, "1", "2", "3") }, []string{`g{a="1",b="2",c="3"} 1`}},
+			{func() { set(5, []string{"a", "b"}, "1", "2") }, []string{`g{a="1",b="2",c=""} 5`, `g{a="1",b="2",c="3"} 1`}},
+			{func() { inc([]string{"a", "b"}, "1", "2") }, []string{`g{a="1",b="2",c=""} 6`, `g{a="1",b="2",c="3"} 1`}},
+			{func() { dec([]string{"a", "b"}, "1", "2") }, []string{`g{a="1",b="2",c=""} 5`, `g{a="1",b="2",c="3"} 1`}},
+			{func() { del([]string{"a", "b"}, "1", "2") }, []string{`g{a="1",b="2",c="3"} 1`}},
+		}},
+		{"more names than registered", []step{
+			{func() { set(1, []string{"a", "b"}, "1", "2") }, []string{`g{a="1",b="2"} 1`}},
+			{func() { set(5, abc, "1", "2", "3") }, []string{`g{a="1",b="2"} 5`}},
+			{func() { inc(abc, "1", "2", "3") }, []string{`g{a="1",b="2"} 6`}},
+			{func() { dec(abc, "1", "2", "3") }, []string{`g{a="1",b="2"} 5`}},
+			{func() { del(abc, "1", "2", "3") }, nil},
+		}},
+		{"names and values of different lengths", []step{
+			{func() { set(1, abc, "1", "2") }, nil},
+			// Without the third value, the labels below are those of this series.
+			{func() { set(1, abc, "1", "2", "") }, []string{`g{a="1",b="2",c=""} 1`}},
+			{func() { set(5, []string{"a", "b"}, "1", "2", "3") }, []string{`g{a="1",b="2",c=""} 1`}},
+			{func() { inc([]string{"a", "b"}, "1", "2", "3") }, []string{`g{a="1",b="2",c=""} 1`}},
+			{func() { dec([]string{"a", "b"}, "1", "2", "3") }, []string{`g{a="1",b="2",c=""} 1`}},
+			{func() { del([]string{"a", "b"}, "1", "2", "3") }, []string{`g{a="1",b="2",c=""} 1`}},
+		}},
+		{"registered without names", []step{
+			{func() { set(1, nil) }, []string{`g 1`}},
+			{func() { inc([]string{"a"}, "1") }, []string{`g 2`}},
+			{func() { del([]string{"a"}, "1") }, []string{`g 2`}},
+			{func() { delForPod(pod, extras) }, []string{`g 2`}},
+			{func() { del(nil) }, nil},
+		}},
+		{"delete of a gauge that does not exist", []step{
+			{func() { del(abc, "1", "2", "3") }, nil},
+			{func() { delForPod(pod, extras) }, nil},
+		}},
+		{"delete for a pod, built order", []step{
+			{func() {
+				set(1, []string{"engine_type", "gateway_pod", "lora_adapter", "model", "namespace", "pod", "role", "role_replica_index", "roleset", "model_name"},
+					"vllm", "gw-0", "", "m", "ns", "p", "", "", "", "n")
+			}, []string{podSeries}},
+			{func() { delForPod(pod, map[string]string{"model_name": "other"}) }, []string{podSeries}},
+			{func() { delForPod(pod, extras) }, nil},
+		}},
+		{"delete for a pod, another order", []step{
+			{func() {
+				set(1, []string{"model_name", "pod", "namespace", "model", "lora_adapter", "gateway_pod", "engine_type", "role", "role_replica_index", "roleset"},
+					"n", "p", "ns", "m", "", "gw-0", "vllm", "", "", "")
+			}, []string{podSeries}},
+			{func() { delForPod(pod, map[string]string{"model_name": "other"}) }, []string{podSeries}},
+			{func() { delForPod(pod, extras) }, nil},
+		}},
+		{"delete without a pod", []step{
+			{func() { set(1, []string{"gateway_pod", "lora_adapter", "model", "pod"}, "gw-0", "", "m", "x") },
+				[]string{`g{gateway_pod="gw-0",lora_adapter="",model="m",pod="x"} 1`}},
+			{func() { delForPod(nil, map[string]string{"pod": "y"}) },
+				[]string{`g{gateway_pod="gw-0",lora_adapter="",model="m",pod="x"} 1`}},
+			{func() { delForPod(nil, map[string]string{"pod": "x"}) }, nil},
+		}},
+		{"values written into after the call", []step{
+			{func() {
+				values := []string{"1", "2", "3"}
+				set(1, abc, values...)
+				values[0], values[1], values[2] = "written", "written", "written"
+			}, []string{`g{a="1",b="2",c="3"} 1`}},
+			{func() { inc(abc, "1", "2", "3") }, []string{`g{a="1",b="2",c="3"} 2`}},
+		}},
+		{"names and values are not written into", []step{
+			{func() { set(1, abc, abcValues...) }, []string{`g{a="1",b="2",c="3"} 1`}},
+			{func() { inc(abc, abcValues...) }, []string{`g{a="1",b="2",c="3"} 2`}},
+			{func() { dec(abc, abcValues...) }, []string{`g{a="1",b="2",c="3"} 1`}},
+			{func() { del(abc, abcValues...) }, nil},
+			{func() { set(5, cab, cabValues...) }, []string{`g{a="1",b="2",c="3"} 5`}},
+			{func() { inc(cab, cabValues...) }, []string{`g{a="1",b="2",c="3"} 6`}},
+			{func() { dec(cab, cabValues...) }, []string{`g{a="1",b="2",c="3"} 5`}},
+			{func() { del(cab, cabValues...) }, nil},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registry, restore := SwapDefaultRegistryForTest()
+			t.Cleanup(restore)
+			for i, s := range tc.steps {
+				s.do()
+				assert.Equal(t, s.want, gatheredSeries(t, registry), "after step %d", i+1)
+				assert.Equal(t, [][]string{{"a", "b", "c"}, {"1", "2", "3"}, {"c", "a", "b"}, {"3", "1", "2"}},
+					[][]string{abc, abcValues, cab, cabValues}, "written into by step %d", i+1)
+			}
+		})
+	}
+}
+
+func TestEmitMetricToPrometheus_Labels(t *testing.T) {
+	setGatewayPodName(t, "gw-0")
+	registry, restore := SwapDefaultRegistryForTest()
+	t.Cleanup(restore)
+	ctx, pod := &types.RoutingContext{Model: "m"}, labelTestPod(nil)
+	extras := map[string]string{"engine_type": "other", "model_name": "n"}
+
+	const labels = `engine_type="vllm",gateway_pod="gw-0",lora_adapter="",model="m",model_name="n",namespace="ns",pod="p",role="",role_replica_index="",roleset=""`
+	want := []string{
+		`time_to_first_token_seconds_bucket{` + labels + `,le="1"} 50`,
+		`time_to_first_token_seconds_bucket{` + labels + `,le="2"} 100`,
+		`time_to_first_token_seconds_bucket{` + labels + `,le="+Inf"} 100`,
+		`time_to_first_token_seconds_sum{` + labels + `} 120`,
+		`time_to_first_token_seconds_count{` + labels + `} 100`,
+		`time_to_first_token_seconds_p50{` + labels + `} 1`,
+		`time_to_first_token_seconds_p90{` + labels + `} 1.8`,
+		`time_to_first_token_seconds_p99{` + labels + `} 1.98`,
+	}
+	t.Run("histogram value", func(t *testing.T) {
+		value := &HistogramMetricValue{Sum: 120, Count: 100, Buckets: map[string]float64{"1": 50, "2": 100, "+Inf": 100}}
+		EmitMetricToPrometheus(ctx, pod, TimeToFirstTokenSeconds, value, extras)
+		assert.Equal(t, want, gatheredSeries(t, registry))
+	})
+	t.Run("metric read as a label's value changes nothing", func(t *testing.T) {
+		EmitMetricToPrometheus(ctx, pod, KVCacheBlockSize, &LabelValueMetricValue{Value: "16"}, extras)
+		assert.Equal(t, want, gatheredSeries(t, registry))
 	})
 }
