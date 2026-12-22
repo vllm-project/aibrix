@@ -259,6 +259,17 @@ func firstError(errs ...error) error {
 	return nil
 }
 
+func resolveGatewayHTTPAddress(address, deprecatedAddress string) string {
+	if address != "" {
+		return address
+	}
+	if deprecatedAddress != "" {
+		klog.Warning("--metrics-bind-address is deprecated, use --http-bind-address instead")
+		return deprecatedAddress
+	}
+	return ":8080"
+}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "prestop" {
 		os.Exit(drain.Run(os.Args[2:]))
@@ -304,14 +315,7 @@ func runGateway() {
 	}
 
 	// Resolve HTTP bind address: prefer --http-bind-address, fall back to deprecated --metrics-bind-address
-	if httpAddr == "" {
-		if metricsAddr != "" {
-			klog.Warning("--metrics-bind-address is deprecated, use --http-bind-address instead")
-			httpAddr = metricsAddr
-		} else {
-			httpAddr = ":8080"
-		}
-	}
+	httpAddr = resolveGatewayHTTPAddress(httpAddr, metricsAddr)
 
 	// Validate standalone mode flags
 	if standalone && endpointsConfig == "" {

@@ -43,6 +43,24 @@ import (
 	"sigs.k8s.io/gateway-api/pkg/client/clientset/versioned"
 )
 
+func TestResolveGatewayHTTPAddress(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		address           string
+		deprecatedAddress string
+		want              string
+	}{
+		{name: "default", want: ":8080"},
+		{name: "explicit HTTP address", address: ":8081", want: ":8081"},
+		{name: "deprecated metrics address", deprecatedAddress: ":9090", want: ":9090"},
+		{name: "HTTP takes precedence", address: ":8081", deprecatedAddress: ":9090", want: ":8081"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, resolveGatewayHTTPAddress(tc.address, tc.deprecatedAddress))
+		})
+	}
+}
+
 func TestCheckRedisConnectivityRetriesUntilReady(t *testing.T) {
 	attempts := 0
 	err := checkRedisConnectivity(context.Background(), time.Millisecond, func(ctx context.Context) error {
