@@ -16,6 +16,7 @@
 
 import argparse
 import json
+import math
 import sys
 from collections.abc import Iterable, Iterator
 from typing import Any
@@ -35,8 +36,16 @@ def read_events(lines: Iterable[str]) -> Iterator[dict[str, Any]]:
             yield event
 
 
+def _seconds(value: Any) -> float | None:
+    if type(value) in (int, float) and 0 <= value < math.inf:
+        return value
+    return None
+
+
 def _position(event: dict[str, Any]) -> tuple[bool, float]:
-    return bool(event.get("final")), event["worker_elapsed_seconds"]
+    elapsed = _seconds(event.get("worker_elapsed_seconds"))
+    # Unknown elapsed time sorts before even a zero-second snapshot.
+    return bool(event.get("final")), elapsed if elapsed is not None else -1.0
 
 
 def summarize(events: Iterable[dict[str, Any]], job_id: str) -> dict[str, Any]:
@@ -51,8 +60,16 @@ def summarize(events: Iterable[dict[str, Any]], job_id: str) -> dict[str, Any]:
             lifecycle = event
         elif name == "Batch finalize telemetry summary":
             finalize = event
-        elif name == "Batch dispatch telemetry summary" and event.get("execution_id"):
-            key = event["worker_id"], event["execution_id"]
+        elif name == "Batch dispatch telemetry summary":
+            worker = event.get("worker_id")
+            execution = event.get("execution_id")
+            if not isinstance(worker, str) or not worker:
+                continue
+            if not isinstance(execution, str) or not execution:
+                continue
+            if not isinstance(event.get("stages"), dict):
+                continue
+            key = worker, execution
             # A later cumulative snapshot replaces every earlier window.
             previous = latest.get(key)
             if previous is None or _position(event) > _position(previous):
@@ -65,9 +82,16 @@ def summarize(events: Iterable[dict[str, Any]], job_id: str) -> dict[str, Any]:
     waits = []
     for (worker, execution), event in sorted(latest.items()):
         for name, values in event["stages"].items():
+            if not isinstance(values, dict):
+                continue
+            count = values.get("count")
+            seconds = _seconds(values.get("total_seconds"))
+            # Only include complete pairs in the weighted mean.
+            if type(count) is not int or count <= 0 or seconds is None:
+                continue
             stage = stages.setdefault(name, {"count": 0, "total_seconds": 0.0})
-            stage["count"] += values["count"]
-            stage["total_seconds"] += values["total_seconds"]
+            stage["count"] += count
+            stage["total_seconds"] += seconds
         if not event.get("final") and event.get("pending_step"):
             waits.append(
                 {
@@ -79,9 +103,7 @@ def summarize(events: Iterable[dict[str, Any]], job_id: str) -> dict[str, Any]:
             )
 
     for stage in stages.values():
-        stage["avg_seconds"] = (
-            stage["total_seconds"] / stage["count"] if stage["count"] else None
-        )
+        stage["avg_seconds"] = stage["total_seconds"] / stage["count"]
     elapsed_ms = lifecycle.get("execution_duration_ms")
     return {
         "job_id": job_id,

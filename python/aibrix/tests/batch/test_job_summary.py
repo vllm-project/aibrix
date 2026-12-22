@@ -144,6 +144,56 @@ def test_job_summary_weights_workers_and_keeps_elapsed_separate():
     ]
 
 
+def test_job_summary_keeps_valid_snapshot_with_incomplete_logs():
+    snapshot = dict(
+        event="Batch dispatch telemetry summary",
+        job_id="A",
+        worker_id="w",
+        execution_id="run",
+        stages={"send": {"count": 2, "total_seconds": 1}},
+    )
+    valid = dict(snapshot, worker_elapsed_seconds=0)
+    missing_worker = dict(valid, execution_id="other")
+    del missing_worker["worker_id"]
+    logs = [
+        missing_worker,
+        dict(valid, worker_id=[], execution_id="other"),
+        dict(valid, execution_id=None),
+        dict(snapshot, stages={}),
+        dict(snapshot, worker_elapsed_seconds=None, stages={}),
+        dict(snapshot, worker_elapsed_seconds="bad", stages={}),
+        valid,
+        dict(valid, final=True, stages=None),
+    ]
+    for events in (logs, reversed(logs)):
+        job = summarize(events, "A")
+        assert job["worker_executions"] == 1
+        assert job["stages"]["send"]["avg_seconds"] == 0.5
+
+
+def test_job_summary_skips_invalid_stages_without_biasing_averages():
+    event = dict(
+        event="Batch dispatch telemetry summary",
+        job_id="A",
+        worker_id="w",
+        execution_id="run",
+        stages={
+            "send": {"count": 2, "total_seconds": 0.5},
+            "missing_time": {"count": 5},
+            "missing_count": {"total_seconds": 10},
+            "bad_count": {"count": "2", "total_seconds": 3},
+            "bad_time": {"count": 2, "total_seconds": None},
+            "infinite": {"count": 1, "total_seconds": float("inf")},
+            "zero_count": {"count": 0, "total_seconds": 3},
+            "invalid": [],
+        },
+    )
+    job = summarize([event], "A")
+    assert job["stages"] == {
+        "send": {"count": 2, "total_seconds": 0.5, "avg_seconds": 0.25}
+    }
+
+
 def test_job_summary_cli_accepts_prefixed_logs(tmp_path, capsys, monkeypatch):
     path = tmp_path / "batch.log"
     path.write_text(
