@@ -55,7 +55,7 @@ func (r leastUtilRouter) ScoreAll(ctx *types.RoutingContext, readyPodList types.
 	scored := make([]bool, len(pods))
 
 	for i, pod := range pods {
-		metricVal, err := r.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, ctx.Model, metrics.EngineUtilization)
+		metricVal, err := r.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, ctx.MetricModel(), metrics.EngineUtilization)
 		if err != nil {
 			klog.V(4).ErrorS(err, "failed to get metrics for pod")
 			continue
