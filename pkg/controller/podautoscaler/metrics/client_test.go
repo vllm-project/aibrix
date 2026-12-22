@@ -100,7 +100,12 @@ func TestGetMetricValueExpiresSamplesWithoutNewSamples(t *testing.T) {
 	require.NoError(t, client.ConfigureMetricWindows(metricKey, 180*time.Second, 60*time.Second))
 	require.NoError(t, client.UpdateMetrics(start, metricKey, 25))
 
-	stable, panicValue, err := client.GetMetricValue(metricKey, start.Add(247*time.Second))
+	stable, panicValue, err := client.GetMetricValue(metricKey, start.Add(90*time.Second))
+	require.NoError(t, err)
+	assert.Equal(t, 25.0, stable)
+	assert.Zero(t, panicValue)
+
+	stable, panicValue, err = client.GetMetricValue(metricKey, start.Add(247*time.Second))
 
 	require.NoError(t, err)
 	assert.Zero(t, stable)
@@ -111,6 +116,21 @@ func TestGetMetricValueExpiresSamplesWithoutNewSamples(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 30.0, stable)
 	assert.Equal(t, 30.0, panicValue)
+}
+
+func TestGetUnifiedStatsExpiresSamplesWithoutNewSamples(t *testing.T) {
+	client := NewMetricsClient(time.Second)
+	metricKey := types.MetricKey{PaNamespace: "default", PaName: "test-llm-kpa", MetricName: "num_requests_waiting"}
+	start := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	require.NoError(t, client.ConfigureMetricWindows(metricKey, 180*time.Second, 60*time.Second))
+	require.NoError(t, client.UpdateMetrics(start, metricKey, 25))
+
+	stable, panicValue, err := client.GetUnifiedStats(metricKey, start.Add(247*time.Second))
+
+	assert.Error(t, err)
+	assert.Zero(t, stable.DataPoints)
+	assert.Zero(t, panicValue.DataPoints)
 }
 
 func TestConfigureMetricWindowsUsesCustomDurations(t *testing.T) {

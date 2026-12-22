@@ -276,6 +276,13 @@ func (c *MetricsClient) GetUnifiedStats(metricKey types.MetricKey, now time.Time
 
 	metricKeyStr := metricKey.String()
 
+	if stableWindow := c.stableWindows[metricKeyStr]; stableWindow != nil {
+		stableWindow.Expire(now)
+	}
+	if panicWindow := c.panicWindows[metricKeyStr]; panicWindow != nil {
+		panicWindow.Expire(now)
+	}
+
 	// Get stable window stats (always present for both KPA and APA)
 	if stableWindow := c.stableWindows[metricKeyStr]; stableWindow != nil {
 		stableStats = c.getStatsFromWindow(stableWindow)

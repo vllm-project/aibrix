@@ -181,7 +181,7 @@ func (tw *TimeWindow) Record(timestamp time.Time, value float64) {
 	bucket := timestamp.UnixNano() / int64(tw.granularity)
 	tw.buckets[bucket] = value
 
-	tw.expireLocked(timestamp)
+	tw.expireLocked(timestamp, true)
 }
 
 // Expire removes buckets older than the window duration at now.
@@ -189,15 +189,21 @@ func (tw *TimeWindow) Expire(now time.Time) {
 	tw.mu.Lock()
 	defer tw.mu.Unlock()
 
-	tw.expireLocked(now)
+	tw.expireLocked(now, false)
 }
 
-func (tw *TimeWindow) expireLocked(now time.Time) {
+func (tw *TimeWindow) expireLocked(now time.Time, forceRebuild bool) {
 	cutoff := now.Add(-tw.duration).UnixNano() / int64(tw.granularity)
+	deleted := false
 	for bucket := range tw.buckets {
 		if bucket < cutoff {
 			delete(tw.buckets, bucket)
+			deleted = true
 		}
+	}
+
+	if !deleted && !forceRebuild {
+		return
 	}
 
 	bucketKeys := make([]int64, 0, len(tw.buckets))
