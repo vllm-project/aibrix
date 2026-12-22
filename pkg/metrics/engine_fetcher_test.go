@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -697,7 +698,7 @@ func TestEngineMetricsFetcher_VLLMOmniStageGaugeFallback(t *testing.T) {
 		{
 			name:       "counter does not fall back",
 			metric:     RequestSuccessTotal,
-			exposition: "# TYPE vllm:num_requests_success_total counter\nvllm:num_requests_success_total" + stage0 + " 5\n",
+			exposition: "# TYPE vllm:request_success_total counter\nvllm:request_success_total" + stage0 + " 5\n",
 			wantError:  "not supported for engine type vllm-omni",
 		},
 	}
@@ -1903,4 +1904,82 @@ func TestEngineMetricsFetcher_DeadlineTruncatedBodyNotResponded(t *testing.T) {
 	require.Error(t, err)
 	assert.False(t, errors.Is(err, ErrEngineResponseReceived),
 		"a 200 body cut by our own deadline is a deadline drop, not a responded error: %v", err)
+}
+
+func TestEngineMetricsFetcher_RequestSuccessTotal(t *testing.T) {
+	fetcher := NewEngineMetricsFetcherWithConfig(EngineMetricsFetcherConfig{Timeout: time.Second, MaxRetries: 0})
+	ctx := context.Background()
+
+	t.Run("reads checked-in vLLM fixture", func(t *testing.T) {
+		raw, err := os.ReadFile(vllmMetricsTestdata)
+		require.NoError(t, err)
+		server := setupMockServer(string(raw), http.StatusOK, 0)
+		defer server.Close()
+		endpoint := strings.TrimPrefix(server.URL, "http://")
+
+		direct, err := fetcher.FetchTypedMetric(ctx, endpoint, EngineNameVLLM, "test-pod", RequestSuccessTotal)
+		require.NoError(t, err)
+		assert.Equal(t, 273958.0, direct.GetSimpleValue())
+
+		batch, err := fetcher.FetchAllTypedMetrics(ctx, endpoint, EngineNameVLLM, "test-pod", []string{RequestSuccessTotal, GenerationTokenTotal})
+		require.NoError(t, err)
+		assert.Empty(t, batch.Errors)
+		const modelKey = "meta-llama/Llama-3.1-8B-Instruct/"
+		require.Contains(t, batch.ModelMetrics, modelKey+RequestSuccessTotal)
+		assert.Equal(t, 273958.0, batch.ModelMetrics[modelKey+RequestSuccessTotal].GetSimpleValue())
+		require.Contains(t, batch.ModelMetrics, modelKey+GenerationTokenTotal)
+		assert.Equal(t, 37828635.0, batch.ModelMetrics[modelKey+GenerationTokenTotal].GetSimpleValue())
+	})
+
+	t.Run("sums finished_reason series regardless of order", func(t *testing.T) {
+		stop := `vllm:request_success_total{engine="0",finished_reason="stop",model_name="model-a"} 0` + "\n"
+		length := `vllm:request_success_total{engine="0",finished_reason="length",model_name="model-a"} 2` + "\n"
+		for _, tc := range []struct {
+			name string
+			body string
+		}{
+			{"stop then length", "# TYPE vllm:request_success_total counter\n" + stop + length},
+			{"length then stop", "# TYPE vllm:request_success_total counter\n" + length + stop},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				server := setupMockServer(tc.body, http.StatusOK, 0)
+				defer server.Close()
+				endpoint := strings.TrimPrefix(server.URL, "http://")
+
+				direct, err := fetcher.FetchTypedMetric(ctx, endpoint, EngineNameVLLM, "test-pod", RequestSuccessTotal)
+				require.NoError(t, err)
+				assert.Equal(t, 2.0, direct.GetSimpleValue())
+				assert.Empty(t, direct.GetLabelValues())
+
+				batch, err := fetcher.FetchAllTypedMetrics(ctx, endpoint, EngineNameVLLM, "test-pod", []string{RequestSuccessTotal})
+				require.NoError(t, err)
+				assert.Empty(t, batch.Errors)
+				require.Contains(t, batch.ModelMetrics, "model-a/"+RequestSuccessTotal)
+				assert.Equal(t, 2.0, batch.ModelMetrics["model-a/"+RequestSuccessTotal].GetSimpleValue())
+			})
+		}
+	})
+
+	t.Run("keeps models separate in batch reads and preserves unrelated metrics", func(t *testing.T) {
+		body := `# TYPE vllm:request_success_total counter
+vllm:request_success_total{engine="0",finished_reason="stop",model_name="model-a"} 8
+vllm:request_success_total{engine="0",finished_reason="length",model_name="model-a"} 4
+vllm:request_success_total{engine="0",finished_reason="stop",model_name="model-b"} 1
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{model_name="model-a"} 3
+`
+		server := setupMockServer(body, http.StatusOK, 0)
+		defer server.Close()
+		endpoint := strings.TrimPrefix(server.URL, "http://")
+
+		batch, err := fetcher.FetchAllTypedMetrics(ctx, endpoint, EngineNameVLLM, "test-pod", []string{RequestSuccessTotal, NumRequestsWaiting})
+		require.NoError(t, err)
+		assert.Empty(t, batch.Errors)
+		require.Contains(t, batch.ModelMetrics, "model-a/"+RequestSuccessTotal)
+		require.Contains(t, batch.ModelMetrics, "model-b/"+RequestSuccessTotal)
+		require.Contains(t, batch.ModelMetrics, "model-a/"+NumRequestsWaiting)
+		assert.Equal(t, 12.0, batch.ModelMetrics["model-a/"+RequestSuccessTotal].GetSimpleValue())
+		assert.Equal(t, 1.0, batch.ModelMetrics["model-b/"+RequestSuccessTotal].GetSimpleValue())
+		assert.Equal(t, 3.0, batch.ModelMetrics["model-a/"+NumRequestsWaiting].GetSimpleValue())
+	})
 }

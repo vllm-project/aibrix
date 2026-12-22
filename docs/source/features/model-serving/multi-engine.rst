@@ -139,7 +139,7 @@ Only a limited set of metrics is mapped for each engine, and more will be added 
      - N/A
      - N/A
    * - ``request_success_total``
-     - ``vllm:num_requests_success_total``
+     - ``vllm:request_success_total``
      - ``sglang:num_requests_total``
      - ``trtllm_request_success_total``
      - N/A

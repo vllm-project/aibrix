@@ -495,8 +495,8 @@ msgid "``request_success_total``"
 msgstr "``request_success_total``"
 
 #: ../../source/features/model-serving/multi-engine.rst:142
-msgid "``vllm:num_requests_success_total``"
-msgstr "``vllm:num_requests_success_total``"
+msgid "``vllm:request_success_total``"
+msgstr "``vllm:request_success_total``"
 
 #: ../../source/features/model-serving/multi-engine.rst:143
 msgid "``sglang:num_requests_total``"

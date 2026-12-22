@@ -290,13 +290,14 @@ var (
 			Description: "Number of preemptions",
 		},
 		RequestSuccessTotal: {
-			MetricScope:  PodModelMetricScope,
-			MetricSource: PodRawMetrics,
+			MetricScope:          PodModelMetricScope,
+			MetricSource:         PodRawMetrics,
+			sumPodRequestCounter: true,
 			MetricType: MetricType{
 				Raw: Counter,
 			},
 			EngineMetricsNameMapping: map[string]string{
-				EngineNameVLLM: "vllm:num_requests_success_total",
+				EngineNameVLLM: "vllm:request_success_total",
 				"sglang":       "sglang:num_requests_total",
 				"trtllm":       "trtllm_request_success_total",
 			},
