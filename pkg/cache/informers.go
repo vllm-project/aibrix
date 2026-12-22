@@ -420,7 +420,7 @@ func (c *Store) setModelBaseModelLocked(model *modelv1alpha1.ModelAdapter) {
 			}
 		}
 	}
-	meta.BaseModel = base
+	meta.SetBaseModel(base)
 }
 
 func (c *Store) deleteModelAdapter(obj interface{}) {

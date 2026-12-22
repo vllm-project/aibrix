@@ -94,6 +94,14 @@ type Metric struct {
 	RequiredLabelValue string
 	// sumPodRequestGauge combines request gauge series for a single Pod value. Per-model reads retain each model's value.
 	sumPodRequestGauge bool
+	// sumPodRequestCounter combines all series for a single Pod value and drops series labels.
+	sumPodRequestCounter bool
+	// A ModelClaim port serves one binding, not necessarily every engine on the pod.
+	modelClaimSupported bool
+}
+
+func (m Metric) isPodMetricFor(servedModel string) bool {
+	return m.MetricScope == PodMetricScope && (servedModel == "" || m.modelClaimSupported)
 }
 
 // MetricValue is the interface for all metric values.

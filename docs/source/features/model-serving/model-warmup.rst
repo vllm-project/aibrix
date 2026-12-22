@@ -145,15 +145,14 @@ replaced:
 
 Each image-only entry must use a command that exits successfully without
 starting the inference server. The BusyBox sample uses ``sh -c "exit 0"``.
-For the public ``vllm/vllm-openai`` image, its CLI can print help and exit:
+The vLLM sample imports the package and prints its version. This works
+without a GPU allocation, even when the image targets GPUs.
 
-.. code-block:: yaml
-
-   imagePreload:
-     images:
-     - image: vllm/vllm-openai:<version-or-digest>
-       command: ["vllm", "serve"]
-       args: ["--help=all"]
+.. literalinclude:: ../../../../samples/modelwarmup/vllm-qwen-warmup.yaml
+   :language: yaml
+   :start-at: imagePreload:
+   :end-before: custom:
+   :dedent: 2
 
 Verify the command against the exact image tag or digest before creating a
 ModelWarmup; other engines and distroless images may expose different binaries.

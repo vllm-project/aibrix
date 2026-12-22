@@ -313,7 +313,7 @@ func (c *readyReplicasCollector) Collect(ch chan<- prometheus.Metric) {
 	c.store.metaModels.Range(func(modelName string, meta *Model) bool {
 		// LoRA ModelAdapter entries share their host base-model pods; skip them so
 		// capacity is counted once under the base model (matching ctx.MetricModel()).
-		if meta == nil || meta.BaseModel != "" || meta.Pods == nil {
+		if meta == nil || meta.GetBaseModel() != "" || meta.Pods == nil {
 			return true
 		}
 		for _, pod := range meta.Pods.Array().All() {

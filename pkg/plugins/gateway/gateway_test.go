@@ -3955,6 +3955,19 @@ func TestEncodeMedia_SkipsWhenRoutingFailed(t *testing.T) {
 
 // With no routing strategy in the request, an upstream error that carries no
 // message of its own is explained by the model's HTTPRoute error.
+func TestResponseErrorProcessing_PayloadTooLargeSkipsHTTPRoute(t *testing.T) {
+	for _, model := range []string{"", "m"} {
+		client := &MockGatewayClient{}
+		s := &Server{gatewayClient: client}
+		out := s.responseErrorProcessingWithHeaders(context.Background(), nil, nil, http.StatusRequestEntityTooLarge, model, "rid", "Payload Too Large")
+		immediate := out.GetImmediateResponse()
+		require.NotNil(t, immediate)
+		assert.Equal(t, envoyTypePb.StatusCode(413), immediate.GetStatus().GetCode())
+		assert.JSONEq(t, `{"error":{"message":"Payload Too Large","type":"api_error","code":null,"param":null}}`, immediate.GetBody())
+		client.AssertNotCalled(t, "GatewayV1")
+	}
+}
+
 func TestResponseErrorProcessing_EmptyMessageUsesHTTPRouteError(t *testing.T) {
 	mockGW := &MockGatewayClient{}
 	mockGWV1 := &MockGatewayV1Client{}

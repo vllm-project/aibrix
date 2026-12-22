@@ -17,6 +17,9 @@ limitations under the License.
 package metrics
 
 import (
+	"fmt"
+	"math"
+	"slices"
 	"sync"
 	"testing"
 
@@ -408,4 +411,137 @@ func TestEmitMetricToPrometheus_DroppedEmitCounted(t *testing.T) {
 	assert.Equal(t, []string{"metric"}, counterCalls[0].labelNames)
 	assert.Equal(t, []string{droppedName}, counterCalls[0].labelValues)
 	assert.Len(t, gaugeCalls, 1, "the dropped emit must not reach any metric path")
+}
+
+func TestEngineCounterSnapshots_AtomicUpdateAndConcurrentGather(t *testing.T) {
+	registry, restore := SwapDefaultRegistryForTest()
+	t.Cleanup(restore)
+
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "counter-pod", Namespace: "test"}}
+	ctx := &types.RoutingContext{Model: "snapshot-model"}
+	extra := map[string]string{"model_name": "snapshot-model"}
+
+	emit := func(value float64) {
+		EmitEngineMetricToPrometheus(ctx, pod, PromptTokenTotal, &SimpleMetricValue{Value: value}, extra)
+	}
+	emit(1000)
+	emit(-1)
+	emit(math.NaN())
+	emit(math.Inf(1))
+
+	readCounter := func() (float64, bool) {
+		families, err := registry.Gather()
+		assert.NoError(t, err)
+		for _, family := range families {
+			if family.GetName() != PromptTokenTotal {
+				continue
+			}
+			assert.Equal(t, dto.MetricType_COUNTER, family.GetType())
+			if len(family.Metric) == 1 {
+				return family.Metric[0].GetCounter().GetValue(), true
+			}
+		}
+		return 0, false
+	}
+
+	val, ok := readCounter()
+	assert.True(t, ok)
+	assert.Equal(t, 1000.0, val)
+
+	// A scrape should see either the old value or the new one.
+	done := make(chan struct{})
+	for i := 0; i < 400; i++ {
+		go func() {
+			for j := 0; j < 10; j++ {
+				emit(1250)
+				emit(1000)
+			}
+			done <- struct{}{}
+		}()
+
+		got, found := readCounter()
+		<-done
+		assert.True(t, found, "counter series disappeared during concurrent update")
+		assert.Contains(t, []float64{1000, 1250}, got)
+	}
+
+	emit(200)
+	val, ok = readCounter()
+	assert.True(t, ok)
+	assert.Equal(t, 200.0, val)
+
+	DeleteEngineMetricFromPrometheus(ctx, pod, PromptTokenTotal, extra)
+	_, ok = readCounter()
+	assert.False(t, ok)
+}
+
+func TestCounterSnapshotReuse(t *testing.T) {
+	c := newCounterCollector(testMetricName, testMetricHelp, []string{"pod"})
+	labels := []string{"worker"}
+	c.Set(0, labels...)
+	first := c.data["worker"]
+	c.Set(0, labels...)
+	assert.Same(t, first, c.data["worker"])
+	labels[0] = "other"
+	c.Set(1, "worker")
+	assert.Equal(t, []string{"worker"}, first.labelValues)
+	assert.Zero(t, first.value)
+	assert.Equal(t, 1.0, c.data["worker"].value)
+}
+
+func TestDeleteEngineCounterReorderedLabels(t *testing.T) {
+	_, restore := SwapDefaultRegistryForTest()
+	t.Cleanup(restore)
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "worker", Namespace: "test"}}
+	ctx := &types.RoutingContext{Model: "model"}
+	names, values := buildMetricLabels(pod, ctx, nil)
+	slices.Reverse(names)
+	slices.Reverse(values)
+	SetCounterSnapshotMetric(PromptTokenTotal, testMetricHelp, 1, names, values...)
+	DeleteEngineMetricFromPrometheus(ctx, pod, PromptTokenTotal, nil)
+	assert.Empty(t, customCounterSnapshots[PromptTokenTotal].data)
+}
+
+// One operation covers one counter series per pod over the entire fleet.
+func BenchmarkCounterSnapshots(b *testing.B) {
+	names := []string{"engine_type", "gateway_pod", "lora_adapter", "model", "namespace", "pod", "role", "role_replica_index", "roleset"}
+	for _, n := range []int{100, 1000} {
+		labels := make([][]string, n)
+		for i := range labels {
+			labels[i] = []string{"vllm", "", "", "model-a", "default", fmt.Sprintf("worker-%d", i), "", "", ""}
+		}
+		for _, pattern := range []string{"unchanged", "increasing"} {
+			for _, op := range []string{"update", "collect"} {
+				b.Run(fmt.Sprintf("%d/%s/%s", n, pattern, op), func(b *testing.B) {
+					c := newCounterCollector("engine_tokens_total", "Tokens", names)
+					ch := make(chan prometheus.Metric, n)
+					update := func(value float64) {
+						for _, values := range labels {
+							c.Set(value, values...)
+						}
+					}
+					update(1)
+					b.ReportAllocs()
+					b.ResetTimer()
+					for i := 0; i < b.N; i++ {
+						value := 1.0
+						if pattern == "increasing" {
+							value = float64(i + 2)
+						}
+						if op == "update" {
+							update(value)
+							continue
+						}
+						b.StopTimer()
+						update(value)
+						b.StartTimer()
+						c.Collect(ch)
+						for j := 0; j < n; j++ {
+							<-ch
+						}
+					}
+				})
+			}
+		}
+	}
 }

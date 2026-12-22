@@ -379,26 +379,10 @@ func (target *modelClaimMetricsTarget) clearMetrics() {
 
 func (target *modelClaimMetricsTarget) emitMetric(name string, value metrics.MetricValue, labels map[string]string) {
 	ctx := &types.RoutingContext{Model: target.binding.Model}
-	previousLabels, emitted := target.emitted[name]
-	sameSeries := emitted && maps.Equal(previousLabels, labels)
-	if emitted && !sameSeries {
+	if previousLabels, emitted := target.emitted[name]; emitted && !maps.Equal(previousLabels, labels) {
 		metrics.DeleteEngineMetricFromPrometheus(ctx, target.metricPod, name, previousLabels)
 	}
-	if metrics.Metrics[name].MetricType.Raw == metrics.Counter {
-		// Engine counters are snapshots. The exporter adds increments, so use
-		// the previous raw sample from this binding before the cache is updated.
-		increment := value.GetSimpleValue()
-		previous, sampled := target.records.Load(target.binding.Model + "/" + name)
-		if sameSeries && sampled && increment >= previous.Value.GetSimpleValue() {
-			increment -= previous.Value.GetSimpleValue()
-		} else {
-			// Start the series at the current value after a counter reset or
-			// when the binding first publishes this series.
-			metrics.DeleteEngineMetricFromPrometheus(ctx, target.metricPod, name, labels)
-		}
-		value = &metrics.SimpleMetricValue{Value: increment}
-	}
-	metrics.EmitMetricToPrometheus(ctx, target.metricPod, name, value, labels)
+	metrics.EmitEngineMetricToPrometheus(ctx, target.metricPod, name, value, labels)
 	target.emitted[name] = labels
 }
 
@@ -497,8 +481,10 @@ func (c *Store) scrapeModelClaimMetrics(queuedPod *Pod, target *modelClaimMetric
 	// Binding lifecycle events retire claim metrics as soon as the route stops
 	// serving. The ordinary worker's KV-event sleep backstop uses the model
 	// identity in Pod metadata, which does not identify a bound engine.
-	for key, value := range result.ModelMetrics {
-		model, name := parseModelMetricKey(key)
+	publish := func(key, model, name string, value metrics.MetricValue) {
+		if value == nil {
+			return
+		}
 		sanitizeMetricValueLabels(pod, value)
 		if !shouldSkipMetric(pod.Pod, name) {
 			c.updateThroughputToksPerS(pod, model, name, value)
@@ -508,6 +494,13 @@ func (c *Store) scrapeModelClaimMetrics(queuedPod *Pod, target *modelClaimMetric
 			}
 		}
 		target.records.Store(key, MetricRecord{Value: value, Timestamp: fetchedAt})
+	}
+	for name, value := range result.Metrics {
+		publish(c.getPodModelMetricName(target.binding.Model, name), target.binding.Model, name, value)
+	}
+	for key, value := range result.ModelMetrics {
+		model, name := parseModelMetricKey(key)
+		publish(key, model, name, value)
 	}
 	c.updateRecentPrefixCacheHitRatio(pod, result.ModelMetrics, fetchedAt, false)
 	for _, err := range result.Errors {

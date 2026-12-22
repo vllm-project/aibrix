@@ -22,20 +22,19 @@ spec:
         - command:
             - vllm
             - serve
+            - deepseek-ai/DeepSeek-R1-Distill-Llama-8B
             - --host
             - "0.0.0.0"
             - --port
             - "8000"
             - --uvicorn-log-level
             - warning
-            - --model
-            - deepseek-ai/DeepSeek-R1-Distill-Llama-8B
             - --served-model-name
             # Note: The `--served-model-name` argument value must also match the Service name and the Deployment label `model.aibrix.ai/name`
             - deepseek-r1-distill-llama-8b
             - --max-model-len
-            - "12288" # 24k length, this is to avoid "The model's max seq len (131072) is larger than the maximum number of tokens that can be stored in KV cache" issue.
-          image: vllm/vllm-openai:v0.11.0
+            - "12288" # Limit the context length to fit the KV cache on a single GPU.
+          image: vllm/vllm-openai:v0.30.0
           imagePullPolicy: IfNotPresent
           name: vllm-openai
           ports:
@@ -69,7 +68,21 @@ spec:
               path: /health
               port: 8000
               scheme: HTTP
-            failureThreshold: 30
+            # Allow up to 10 minutes for a cold model download and compilation.
+            failureThreshold: 120
             periodSeconds: 5
             successThreshold: 1
             timeoutSeconds: 1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: deepseek-r1-distill-llama-8b
+  namespace: default
+spec:
+  selector:
+    model.aibrix.ai/name: deepseek-r1-distill-llama-8b
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
