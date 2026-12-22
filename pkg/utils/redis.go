@@ -82,13 +82,44 @@ func (c *RedisClients) Derive(settings *RedisClientSettings) *redis.Client {
 // Consumers borrow Shared; the original caller retains responsibility for closing it.
 // Use GetRedisClients for Sentinel: copying Options loses pool invalidation.
 func NewDirectRedisClients(client *redis.Client) *RedisClients {
-	if client == nil {
+	clients, err := NormalizeRedisClients(client, nil)
+	if err != nil {
+		klog.ErrorS(err, "Invalid legacy Redis client")
 		return nil
 	}
-	if client.Options().Addr == "FailoverClient" {
-		panic("Sentinel clients require GetRedisClients; a bare FailoverClient cannot derive independent pools")
+	return clients
+}
+
+// NormalizeRedisClients validates legacy inputs at the initialization boundary.
+// A bare client must name a direct endpoint; topology-aware clients must carry
+// the factory that owns their independent pools.
+func NormalizeRedisClients(client *redis.Client, clients *RedisClients) (*RedisClients, error) {
+	if client != nil && clients != nil {
+		return nil, fmt.Errorf("configure either RedisClient or RedisClients, not both")
+	}
+	if clients != nil {
+		if clients.shared == nil || clients.factory == nil {
+			return nil, fmt.Errorf("RedisClients requires a shared client and a pool factory")
+		}
+		return clients, nil
+	}
+	if client == nil {
+		return nil, nil
 	}
 	options := *client.Options()
+	switch options.Network {
+	case "unix":
+		if options.Addr == "" {
+			return nil, fmt.Errorf("legacy RedisClient requires a Unix socket path")
+		}
+	case "tcp", "tcp4", "tcp6":
+		host, port, err := net.SplitHostPort(options.Addr)
+		if err != nil || host == "" || port == "" {
+			return nil, fmt.Errorf("legacy RedisClient requires a direct host:port endpoint; use GetRedisClients for Sentinel so each pool follows master changes")
+		}
+	default:
+		return nil, fmt.Errorf("unsupported legacy RedisClient network %q; use RedisClients with a pool factory", options.Network)
+	}
 	return &RedisClients{shared: client, factory: func(settings *RedisClientSettings) *redis.Client {
 		opt := redisOptionsInput(options)
 		if settings != nil {
@@ -96,7 +127,7 @@ func NewDirectRedisClients(client *redis.Client) *RedisClients {
 			opt.ContextTimeoutEnabled = settings.ContextTimeoutEnabled
 		}
 		return redis.NewClient(&opt)
-	}}
+	}}, nil
 }
 
 // CheckRedisConnectivity checks the configured master and releases its pool.
@@ -169,32 +200,31 @@ func GetRedisClient() *redis.Client {
 
 // GetRedisClients returns the shared pool and independent-pool configuration.
 func GetRedisClients() *RedisClients {
+	clients, err := GetRedisClientsWithError()
+	if err != nil {
+		klog.Warningf("Redis initialization failed: %v", err)
+	}
+	return clients
+}
+
+// GetRedisClientsWithError reports configuration and connection failures to startup.
+func GetRedisClientsWithError() (*RedisClients, error) {
 	factory, err := newRedisClientFactoryFromEnv()
 	if err != nil {
-		klog.Warningf("Invalid Redis configuration: %v", err)
-		return nil
+		return nil, err
 	}
 	client := factory(nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	pong, err := client.Ping(ctx).Result()
 	if err != nil {
-		klog.Warningf("Redis not available: %v", err)
 		if closeErr := client.Close(); closeErr != nil {
 			klog.Warningf("Error closing Redis client: %v", closeErr)
 		}
-		return nil
+		return nil, fmt.Errorf("connect to Redis: %w", err)
 	}
 	klog.Infof("Connected to Redis: %s", pong)
-	return &RedisClients{shared: client, factory: factory}
-}
-
-func newRedisClientFromEnv() (*redis.Client, error) {
-	factory, err := newRedisClientFactoryFromEnv()
-	if err != nil {
-		return nil, err
-	}
-	return factory(nil), nil
+	return &RedisClients{shared: client, factory: factory}, nil
 }
 
 func newRedisClientFactoryFromEnv() (redisClientFactory, error) {
@@ -269,8 +299,9 @@ func newRedisClientFactoryFromEnv() (redisClientFactory, error) {
 	}, nil
 }
 
-// Observe successful connections per pool, without replacing go-redis's global logger.
-// A notification alone does not imply that a pool has connected to the new master.
+// go-redis logs master discovery, but not which consumer pool has connected.
+// Observe successful connections per pool without replacing its global logger:
+// a notification alone does not show that an async or routing pool left the old master.
 type redisAddressHook struct {
 	mu      sync.Mutex
 	name    string

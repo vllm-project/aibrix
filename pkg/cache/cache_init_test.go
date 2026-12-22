@@ -36,6 +36,25 @@ import (
 	"k8s.io/klog/v2"
 )
 
+func TestInitWithOptionsCheckedRejectsRedisInputsBeforeInitialization(t *testing.T) {
+	shared := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
+	t.Cleanup(func() { _ = shared.Close() })
+	sentinel := redis.NewFailoverClient(&redis.FailoverOptions{
+		MasterName: "mymaster", SentinelAddrs: []string{"127.0.0.1:0"},
+	})
+	t.Cleanup(func() { _ = sentinel.Close() })
+	previousStore := store
+	for _, opts := range []InitOptions{
+		{RedisClient: shared, RedisClients: utils.NewDirectRedisClients(shared)},
+		{RedisClient: sentinel},
+	} {
+		result, err := InitWithOptionsChecked(nil, nil, opts)
+		require.Error(t, err)
+		require.Nil(t, result)
+		require.Same(t, previousStore, store, "invalid inputs must not initialize or replace the store")
+	}
+}
+
 func TestInitKVEventSync_FailureCleanup(t *testing.T) {
 	tests := []struct {
 		name          string

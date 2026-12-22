@@ -291,11 +291,12 @@ func (s *Server) resolveUserForRequest(ctx context.Context, requestID, username 
 	}
 
 	user := utils.User{Name: username}
-	if s.redisClient == nil {
+	redisClient := s.redisClients.Shared()
+	if redisClient == nil {
 		return user, 0, nil
 	}
 
-	user, err := utils.GetUser(ctx, user, s.redisClient)
+	user, err := utils.GetUser(ctx, user, redisClient)
 	if err != nil {
 		klog.ErrorS(err, "unable to process user info", "requestID", requestID, "username", username)
 		return utils.User{}, 0, util.GenerateErrorResponse(

@@ -284,7 +284,12 @@ func Get() (Cache, error) {
 //
 //	Store: Initialized cache store instance
 func New(redisClient *redis.Client, prometheusApi prometheusv1.API, modelRouterProvider ModelRouterProviderFunc) *Store {
-	return newStore(utils.NewDirectRedisClients(redisClient), prometheusApi, modelRouterProvider)
+	clients, err := utils.NormalizeRedisClients(redisClient, nil)
+	if err != nil {
+		klog.ErrorS(err, "Cannot initialize cache Redis dependency")
+		return nil
+	}
+	return newStore(clients, prometheusApi, modelRouterProvider)
 }
 
 func newStore(clients *utils.RedisClients, prometheusApi prometheusv1.API, modelRouterProvider ModelRouterProviderFunc) *Store {
@@ -480,23 +485,32 @@ func InitForTest() *Store {
 //
 //	*Store: Pointer to initialized store instance
 func InitWithOptions(config *rest.Config, stopCh <-chan struct{}, opts InitOptions) *Store {
+	result, err := InitWithOptionsChecked(config, stopCh, opts)
+	if err != nil {
+		klog.ErrorS(err, "Cannot initialize cache Redis dependency")
+		return nil
+	}
+	return result
+}
+
+// InitWithOptionsChecked validates Redis inputs before singleton initialization.
+// Invalid inputs do not consume once, so a corrected startup can initialize.
+func InitWithOptionsChecked(config *rest.Config, stopCh <-chan struct{}, opts InitOptions) (*Store, error) {
+	clients, err := utils.NormalizeRedisClients(opts.RedisClient, opts.RedisClients)
+	if err != nil {
+		return nil, fmt.Errorf("cache Redis initialization: %w", err)
+	}
+	opts.RedisClients = clients
+	opts.RedisClient = nil
 	once.Do(func() {
-		clients := opts.RedisClients
-		if clients != nil && opts.RedisClient != nil {
-			panic("cache initialization requires either RedisClients or RedisClient")
-		}
-		if clients == nil {
-			clients = utils.NewDirectRedisClients(opts.RedisClient)
-		}
-		// All initialization paths use the same shared pool, including legacy checks.
-		opts.RedisClient = clients.Shared()
+		redisClient := clients.Shared()
 		// Log initialization based on configuration
 		service := serviceIdentity(opts)
 
 		klog.InfoS("initialize cache",
 			"service", service,
 			"enableKVSync", opts.EnableKVSync,
-			"hasRedisClient", opts.RedisClient != nil,
+			"hasRedisClient", redisClient != nil,
 			"hasModelRouterProvider", opts.ModelRouterProvider != nil,
 			"enableModelGPUProfileCaching", enableModelGPUProfileCaching,
 			"enableGPUOptimizerTracing", enableGPUOptimizerTracing)
@@ -569,14 +583,14 @@ func InitWithOptions(config *rest.Config, stopCh <-chan struct{}, opts InitOptio
 		}
 
 		// Initialize trace cache if enabled and Redis is available
-		if store.enableTracing && opts.RedisClient != nil {
-			initTraceCache(opts.RedisClient, stopCh)
+		if store.enableTracing && redisClient != nil {
+			initTraceCache(redisClient, stopCh)
 		}
 
 		// Initialize gateway snapshot sync if Redis is available.
 		// Start the remote running reader first so snapshot sync sees whether it is active and
 		// skips its SCAN + cross-gateway read phase.
-		if opts.RedisClient != nil {
+		if redisClient != nil {
 			initRemoteRunningReader(store, stopCh)
 			klog.Info("Initializing gateway snapshot sync")
 			initGatewaySnapshotSync(store, stopCh)
@@ -584,14 +598,14 @@ func InitWithOptions(config *rest.Config, stopCh <-chan struct{}, opts InitOptio
 
 		// Initialize the real-time running-requests liveness heartbeat if Redis is
 		// available -- see cache_running_requests.go.
-		if opts.RedisClient != nil {
+		if redisClient != nil {
 			klog.Info("Initializing running-requests liveness heartbeat")
 			initRunningRequestsLiveness(store, stopCh)
 		}
 
 		// Initialize KV event sync if enabled
 		if opts.EnableKVSync {
-			if opts.RedisClient == nil {
+			if redisClient == nil {
 				klog.Fatalf("InitOptions: EnableKVSync is true but RedisClient is nil")
 			}
 			if err := store.initKVEventSync(); err != nil {
@@ -601,7 +615,7 @@ func InitWithOptions(config *rest.Config, stopCh <-chan struct{}, opts InitOptio
 		}
 	})
 
-	return store
+	return store, nil
 }
 
 // serviceIdentity returns the component identity implied by opts.

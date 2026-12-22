@@ -318,13 +318,13 @@ func runGateway() {
 		klog.Fatal("--endpoints-config is required when running in standalone mode")
 	}
 
-	redisClients := utils.GetRedisClients()
+	redisClients, redisErr := utils.GetRedisClientsWithError()
 	redisClient := redisClients.Shared()
 	if redisClient == nil {
 		if standalone {
-			klog.Warning("Running without Redis: rate limiting and user auth disabled")
+			klog.Warningf("Running without Redis: rate limiting and user auth disabled: %v", redisErr)
 		} else {
-			klog.Fatal("Redis is required in Kubernetes mode")
+			klog.Exitf("Redis is required in Kubernetes mode: %v", redisErr)
 		}
 	} else {
 		defer func() {
@@ -388,7 +388,7 @@ func runGateway() {
 	kvSyncEnabled := utils.LoadEnvBool(constants.EnvPrefixCacheKVEventSyncEnabled, false)
 	remoteTokenizerEnabled := utils.LoadEnvBool(constants.EnvPrefixCacheUseRemoteTokenizer, false)
 
-	cache.InitWithOptions(config, stopCh, cache.InitOptions{
+	if _, err := cache.InitWithOptionsChecked(config, stopCh, cache.InitOptions{
 		IsGateway:                     true,
 		EnableKVSync:                  kvSyncEnabled && remoteTokenizerEnabled,
 		RedisClients:                  redisClients,
@@ -398,7 +398,9 @@ func runGateway() {
 		ModelListMaxAge:               modelDiscovery.maxAge,
 		DiscoveryCheckInterval:        discoveryCheck.interval,
 		DiscoveryUnreachableThreshold: discoveryCheck.unreachableThreshold,
-	})
+	}); err != nil {
+		klog.Exitf("Failed to initialize gateway cache: %v", err)
+	}
 
 	lis, err := net.Listen("tcp", grpcAddr)
 	if err != nil {

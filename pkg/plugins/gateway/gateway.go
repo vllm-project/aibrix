@@ -88,7 +88,6 @@ type httpRouteCacheEntry struct {
 }
 
 type Server struct {
-	redisClient         *redis.Client
 	ratelimiter         ratelimiter.RateLimiter
 	modelRateLimiter    ratelimiter.RateLimiter
 	disableRateLimiting bool
@@ -124,6 +123,7 @@ type Server struct {
 	asyncJobsOnce    sync.Once
 	redisClients     *utils.RedisClients
 	asyncRedisClient *redis.Client // Owned by this server; shared pool is borrowed.
+	asyncRedisClose  sync.Once
 	// videoCompensatingDeleteClient sends best-effort DELETE requests to the
 	// creating pod when async video job registration fails. Nil falls back to
 	// defaultVideoCompensatingDeleteClient.
@@ -372,7 +372,12 @@ func NewServer(redisClient *redis.Client, client kubernetes.Interface, gatewayCl
 // A supplied Cache without a RouterManager creates an isolated cache-aware
 // manager; with no options, production global cache and routing behavior apply.
 func NewServerWithOptions(redisClient *redis.Client, client kubernetes.Interface, gatewayClient gatewayapi.Interface, options ServerOptions) *Server {
-	return NewServerWithRedisClients(utils.NewDirectRedisClients(redisClient), client, gatewayClient, options)
+	clients, err := utils.NormalizeRedisClients(redisClient, nil)
+	if err != nil {
+		klog.ErrorS(err, "Cannot initialize gateway Redis dependency")
+		return nil
+	}
+	return NewServerWithRedisClients(clients, client, gatewayClient, options)
 }
 
 // NewServerWithRedisClients borrows the shared pool and owns its derived async pool.
@@ -431,7 +436,6 @@ func NewServerWithRedisClients(clients *utils.RedisClients, client kubernetes.In
 
 	shutdown := make(chan struct{})
 	s := &Server{
-		redisClient:         redisClient,
 		redisClients:        clients,
 		ratelimiter:         r,
 		modelRateLimiter:    mr,
@@ -477,11 +481,7 @@ func NewServerWithRedisClients(clients *utils.RedisClients, client kubernetes.In
 func (s *Server) asyncJobRegistry() asyncjob.AsyncJobRegistry {
 	s.asyncJobsOnce.Do(func() {
 		if s.asyncJobs == nil {
-			clients := s.redisClients
-			if clients == nil {
-				clients = utils.NewDirectRedisClients(s.redisClient)
-			}
-			s.asyncJobs, s.asyncRedisClient = asyncjob.NewAsyncJobRegistryForClients(clients, s.cache)
+			s.asyncJobs, s.asyncRedisClient = asyncjob.NewAsyncJobRegistryForClients(s.redisClients, s.cache)
 		}
 	})
 	return s.asyncJobs
@@ -1664,9 +1664,11 @@ func (s *Server) Shutdown() {
 			s.asyncJobs, s.asyncRedisClient = asyncjob.NewAsyncJobRegistryForClients(nil, s.cache)
 		}
 	})
-	if s.asyncRedisClient != nil {
-		_ = s.asyncRedisClient.Close()
-	}
+	s.asyncRedisClose.Do(func() {
+		if s.asyncRedisClient != nil {
+			_ = s.asyncRedisClient.Close()
+		}
+	})
 	s.perfCollector.Close()
 }
 

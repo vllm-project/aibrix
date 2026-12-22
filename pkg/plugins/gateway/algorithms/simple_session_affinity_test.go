@@ -770,7 +770,7 @@ func TestSessionAffinitySentinelSwitchWithReachableOldMaster(t *testing.T) {
 		close(stop)
 		_ = router.redisClient.Close()
 	})
-	cacheKey := sessionCacheKey("model", "session")
+	cacheKey := sessionCacheKey("model", "session", false)
 	require.NoError(t, oldMaster.Set(sessionAffinityRedisKey(cacheKey), "old-pod"))
 	require.NoError(t, newMaster.Set(sessionAffinityRedisKey(cacheKey), "new-pod"))
 	ctx := &types.RoutingContext{Model: "model", RequestID: "failover-test"}

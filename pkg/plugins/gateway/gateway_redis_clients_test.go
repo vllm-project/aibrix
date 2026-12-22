@@ -43,7 +43,7 @@ func TestAsyncJobRegistryShutdownClosesOnlyOwnedPool(t *testing.T) {
 	mr := miniredis.RunT(t)
 	shared := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = shared.Close() })
-	s := &Server{redisClient: shared, cache: &MockCache{}}
+	s := &Server{redisClients: utils.NewDirectRedisClients(shared), cache: &MockCache{}}
 	registry := s.asyncJobRegistry()
 	owned := s.asyncRedisClient
 	require.NotNil(t, owned)
@@ -54,7 +54,7 @@ func TestAsyncJobRegistryShutdownClosesOnlyOwnedPool(t *testing.T) {
 	require.NoError(t, shared.Ping(context.Background()).Err())
 	require.Same(t, registry, s.asyncJobRegistry())
 
-	uninitialized := &Server{redisClient: shared, cache: &MockCache{}}
+	uninitialized := &Server{redisClients: utils.NewDirectRedisClients(shared), cache: &MockCache{}}
 	uninitialized.Shutdown()
 	memory, _ := asyncjob.NewAsyncJobRegistryForClients(nil, nil)
 	require.IsType(t, memory, uninitialized.asyncJobRegistry())
@@ -68,7 +68,7 @@ func TestAsyncJobRegistryShutdownClosesOnlyOwnedPool(t *testing.T) {
 	require.NoError(t, injectedPool.Ping(context.Background()).Err(), "injected registry is borrowed")
 	require.NoError(t, shared.Ping(context.Background()).Err())
 
-	concurrent := &Server{redisClient: shared, cache: &MockCache{}}
+	concurrent := &Server{redisClients: utils.NewDirectRedisClients(shared), cache: &MockCache{}}
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -80,10 +80,29 @@ func TestAsyncJobRegistryShutdownClosesOnlyOwnedPool(t *testing.T) {
 		concurrent.Shutdown()
 	}()
 	wg.Wait()
+	var shutdowns sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		shutdowns.Add(1)
+		go func() {
+			defer shutdowns.Done()
+			concurrent.Shutdown()
+		}()
+	}
+	shutdowns.Wait()
 	if concurrent.asyncRedisClient != nil {
 		require.ErrorIs(t, concurrent.asyncRedisClient.Ping(context.Background()).Err(), redis.ErrClosed)
 	}
 	require.NoError(t, shared.Ping(context.Background()).Err())
+}
+
+func TestGatewayRejectsBareSentinel(t *testing.T) {
+	client := redis.NewFailoverClient(&redis.FailoverOptions{
+		MasterName: "mymaster", SentinelAddrs: []string{"127.0.0.1:0"},
+	})
+	t.Cleanup(func() { _ = client.Close() })
+	require.NotPanics(t, func() {
+		require.Nil(t, NewServerWithOptions(client, nil, nil, ServerOptions{}))
+	})
 }
 
 func TestGatewayRedisClientsSentinelSwitch(t *testing.T) {

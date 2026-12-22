@@ -44,6 +44,14 @@ func resetRedisEnv(t *testing.T) {
 	}
 }
 
+func newRedisClientFromEnv() (*redis.Client, error) {
+	factory, err := newRedisClientFactoryFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	return factory(nil), nil
+}
+
 func TestRedisAddress(t *testing.T) {
 	tests := []struct {
 		name string
@@ -325,9 +333,33 @@ func TestRedisClientsOwnership(t *testing.T) {
 func TestRedisClientsRejectBareSentinel(t *testing.T) {
 	client := redis.NewFailoverClient(&redis.FailoverOptions{MasterName: "mymaster", SentinelAddrs: []string{"127.0.0.1:0"}})
 	t.Cleanup(func() { _ = client.Close() })
-	require.PanicsWithValue(t, "Sentinel clients require GetRedisClients; a bare FailoverClient cannot derive independent pools", func() {
-		NewDirectRedisClients(client)
-	})
+	clients, err := NormalizeRedisClients(client, nil)
+	require.Nil(t, clients)
+	require.ErrorContains(t, err, "use GetRedisClients for Sentinel")
+}
+
+func TestNormalizeRedisClients(t *testing.T) {
+	shared := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
+	t.Cleanup(func() { _ = shared.Close() })
+	clients := NewDirectRedisClients(shared)
+	normalized, err := NormalizeRedisClients(nil, clients)
+	require.NoError(t, err)
+	require.Same(t, clients, normalized)
+	normalized, err = NormalizeRedisClients(shared, nil)
+	require.NoError(t, err)
+	require.Same(t, shared, normalized.Shared())
+	_, err = NormalizeRedisClients(shared, clients)
+	require.ErrorContains(t, err, "not both")
+	_, err = NormalizeRedisClients(nil, &RedisClients{shared: shared})
+	require.ErrorContains(t, err, "pool factory")
+	normalized, err = NormalizeRedisClients(nil, nil)
+	require.NoError(t, err)
+	require.Nil(t, normalized)
+	unix := redis.NewClient(&redis.Options{Network: "unix", Addr: "/tmp/aibrix-redis.sock"})
+	t.Cleanup(func() { _ = unix.Close() })
+	normalized, err = NormalizeRedisClients(unix, nil)
+	require.NoError(t, err)
+	require.Same(t, unix, normalized.Shared())
 }
 
 type redisTestConn struct {

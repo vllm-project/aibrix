@@ -148,13 +148,26 @@ Code embedding the gateway with a Sentinel client must use
 Copying a failover client's `Options()` into `redis.NewClient()` does not preserve
 its pool invalidation callback. Legacy direct-client constructors remain supported;
 they reject bare Sentinel clients to prevent incomplete failover wiring.
+Use `utils.GetRedisClientsWithError()` and `cache.InitWithOptionsChecked()` when
+startup must report errors to the caller. Cache initialization normalizes the
+legacy direct client at the boundary and rejects conflicting inputs before
+initializing any workers. Legacy constructors log invalid inputs and return nil;
+they do not silently replace a rejected Sentinel dependency with a memory store.
 The caller closes the shared pool through `RedisClients.Close`; each component
 closes the independent pools it derives. Server shutdown releases the async job
-pool and stops the session router; cache shutdown releases admission and read pools.
+pool exactly once, including concurrent shutdown calls, and stops the session
+router; cache shutdown releases admission and read pools. The server keeps only
+`RedisClients` and borrows its `Shared()` client for authorization and quotas.
+
+Routing reads and session affinity retain separate pools despite similar timeout
+settings. Periodic session reconciliation can issue a batch of reads; keeping it
+isolated prevents that work from consuming the request-path routing pool.
 
 Sentinel pools log successful connection address changes with `pool`,
 `previousAddress`, and `address` fields. Initial connections log at verbosity 2.
 These logs observe new connections rather than the arrival of a Sentinel notification.
+go-redis's master-discovery log does not identify which consumer pool connected,
+so it cannot replace these pool-specific diagnostics.
 They do not include credentials.
 
 ---

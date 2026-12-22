@@ -363,7 +363,7 @@ func Test_handleRequestHeaders(t *testing.T) {
 
 			// Create server with mock cache
 			server := &Server{
-				redisClient: redisClient,
+				redisClients: utils.NewDirectRedisClients(redisClient),
 			}
 
 			// Create request for the test case

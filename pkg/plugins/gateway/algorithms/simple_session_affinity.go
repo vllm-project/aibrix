@@ -192,7 +192,13 @@ func (r *sessionAffinityRouter) Start(stopCh <-chan struct{}, redisClient *redis
 	if redisClient == nil {
 		return
 	}
-	r.start(stopCh, func() *utils.RedisClients { return utils.NewDirectRedisClients(redisClient) })
+	r.start(stopCh, func() *utils.RedisClients {
+		clients, err := utils.NormalizeRedisClients(redisClient, nil)
+		if err != nil {
+			klog.ErrorS(err, "Cannot initialize session-affinity Redis dependency")
+		}
+		return clients
+	})
 }
 
 func (r *sessionAffinityRouter) StartWithRedisClients(stopCh <-chan struct{}, clients *utils.RedisClients) {
@@ -206,6 +212,11 @@ func (r *sessionAffinityRouter) start(stopCh <-chan struct{}, getClients func() 
 	r.startOnce.Do(func() {
 		clients := getClients()
 		redisClient := clients.Shared()
+		if redisClient == nil {
+			return
+		}
+		// Keep periodic session reconciliation off the routing-read pool so a
+		// large session refresh cannot consume its request-path connections.
 		r.redisClient = clients.Derive(&utils.RedisClientSettings{Name: "session-affinity", MaxRetries: redisClient.Options().MaxRetries, ContextTimeoutEnabled: true})
 		ticker := time.NewTicker(sessionKeyCacheSyncInterval)
 		go func() {

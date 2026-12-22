@@ -885,7 +885,12 @@ func NewAsyncJobRegistryForClients(clients *utils.RedisClients, pods podResolver
 
 // NewAsyncJobRegistryForClient constructs a registry from a direct Redis client.
 func NewAsyncJobRegistryForClient(client *redis.Client, pods podResolver) AsyncJobRegistry {
-	registry, _ := NewAsyncJobRegistryForClients(utils.NewDirectRedisClients(client), pods)
+	clients, err := utils.NormalizeRedisClients(client, nil)
+	if err != nil {
+		klog.ErrorS(err, "Cannot initialize async-job Redis dependency")
+		return nil
+	}
+	registry, _ := NewAsyncJobRegistryForClients(clients, pods)
 	return registry
 }
 
