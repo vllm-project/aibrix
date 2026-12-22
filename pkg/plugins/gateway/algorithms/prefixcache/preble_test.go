@@ -23,8 +23,6 @@ import (
 	"fmt"
 	"io"
 	"reflect"
-	"runtime"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -757,61 +755,40 @@ func TestPrebleRouteRecordsOnlyAdmittedTarget(t *testing.T) {
 	assert.Empty(t, r.histogram.timestamps, "a rejected request must not be recorded on any pod")
 }
 
-// countEvictionLoops counts live Preble eviction goroutines in this process.
-func countEvictionLoops() int {
-	buf := make([]byte, 1<<20)
-	for {
-		n := runtime.Stack(buf, true)
-		if n < len(buf) {
-			return strings.Count(string(buf[:n]), "(*prefixCachePrebleRouter).evictionLoop(")
-		}
-		buf = make([]byte, 2*len(buf))
-	}
-}
-
-func TestPrefixCachePrebleRouterCloseStopsEvictionLoop(t *testing.T) {
+// TestPrebleEvictionLoopStartsLazily checks that building a router starts no
+// eviction loop, and that concurrent first requests start exactly one.
+func TestPrebleEvictionLoopStartsLazily(t *testing.T) {
 	cache.InitForTest()
-	baseline := countEvictionLoops()
 
-	const routers = 5
-	built := make([]*prefixCachePrebleRouter, 0, routers)
+	unused, err := NewPrefixCachePrebleRouter()
+	require.NoError(t, err)
+	assert.Zero(t, unused.(*prefixCachePrebleRouter).loopStarts.Load(), "an unused router starts no eviction loop")
+
+	podA := newPod("pod-a", "10.0.0.1", true, nil)
+	pods := newMockPodList([]*v1.Pod{podA}, nil)
+	const routers, requests = 3, 16
+	var all []*prefixCachePrebleRouter
 	for i := 0; i < routers; i++ {
 		r, err := NewPrefixCachePrebleRouter()
 		require.NoError(t, err)
-		built = append(built, r.(*prefixCachePrebleRouter))
-		t.Cleanup(func() { _ = r.(*prefixCachePrebleRouter).Close() })
+		all = append(all, r.(*prefixCachePrebleRouter))
 	}
-	require.Eventually(t, func() bool { return countEvictionLoops() == baseline+routers },
-		5*time.Second, 5*time.Millisecond, "one eviction goroutine per router")
 
-	// Close from several goroutines at once, then again: all must return only
-	// after the loop has exited.
 	var wg sync.WaitGroup
-	for _, r := range built {
-		for i := 0; i < 4; i++ {
+	for _, r := range all {
+		for i := 0; i < requests; i++ {
 			wg.Add(1)
-			go func() {
+			go func(r *prefixCachePrebleRouter, i int) {
 				defer wg.Done()
-				require.NoError(t, r.Close())
-			}()
+				// The route result is irrelevant; only the first call matters.
+				_, _ = r.Route(createTestRoutingContext("m", prebleSharedPrompt, fmt.Sprintf("req-%d", i)), pods)
+			}(r, i)
 		}
 	}
 	wg.Wait()
-	for _, r := range built {
-		select {
-		case <-r.done:
-		default:
-			t.Fatal("Close returned before the eviction loop exited")
-		}
-		require.NoError(t, r.Close())
+
+	for i, r := range all {
+		assert.Equal(t, int32(1), r.loopStarts.Load(), "router %d starts exactly one eviction loop", i)
 	}
-
-	require.Eventually(t, func() bool { return countEvictionLoops() == baseline },
-		5*time.Second, 5*time.Millisecond, "eviction goroutines still running after Close")
-}
-
-func TestPrefixCachePrebleRouterCloseWithoutLoop(t *testing.T) {
-	r := newTestRouter(10, nil)
-	require.NoError(t, r.Close())
-	require.NoError(t, r.Close())
+	assert.Zero(t, unused.(*prefixCachePrebleRouter).loopStarts.Load(), "the unused router stays idle")
 }

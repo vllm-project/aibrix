@@ -245,7 +245,6 @@ func TestSelectTargetPod_CandidateStageBoundsRedisReads(t *testing.T) {
 	store := cache.InitWithPods(cache.New(client, nil, nil), pods, "m")
 	rm := routing.NewRouterManagerWithCache(store)
 	rm.Init()
-	t.Cleanup(func() { _ = rm.Close() })
 	s := &Server{cache: store, routerManager: rm}
 
 	route := func(routingConfig string) int {
@@ -640,7 +639,6 @@ func TestSelectTargetPodReusesPrefixMatchesThroughRealPipeline(t *testing.T) {
 					return least.NewLeastRequestTopKRouterWithCache(c), nil
 				})
 				manager.Init()
-				t.Cleanup(func() { _ = manager.Close() })
 				s := &Server{cache: c, routerManager: manager}
 				prompt := strings.Repeat("shared conversation ", 64)
 				tokens, err := tokenizer.NewCharacterTokenizer().TokenizeInputText(prompt)
@@ -710,7 +708,6 @@ func TestSelectTargetPod_PrefixCacheSnapshotReuseGuard(t *testing.T) {
 		store := cache.InitWithPods(cache.New(nil, nil, nil), pods, "m")
 		rm := routing.NewRouterManagerWithCache(store)
 		rm.Init()
-		t.Cleanup(func() { _ = rm.Close() })
 		s := &Server{cache: store, routerManager: rm}
 
 		podsArr, err := store.ListPodsByModel("m")
@@ -762,7 +759,6 @@ func TestSelectTargetPod_PrefixCacheSnapshotReuseGuard(t *testing.T) {
 		store := cache.InitWithPods(cache.New(nil, nil, nil), pods, "m")
 		rm := routing.NewRouterManagerWithCache(store)
 		rm.Init()
-		t.Cleanup(func() { _ = rm.Close() })
 		s := &Server{cache: store, routerManager: rm}
 
 		podsArr, err := store.ListPodsByModel("m")
@@ -804,7 +800,6 @@ func TestSelectTargetPod_PrefixCacheSnapshotReuseGuard(t *testing.T) {
 		store := cache.InitWithPods(cache.New(nil, nil, nil), pods, "m")
 		rm := routing.NewRouterManagerWithCache(store)
 		rm.Init()
-		t.Cleanup(func() { _ = rm.Close() })
 		s := &Server{cache: store, routerManager: rm}
 
 		podsArr, err := store.ListPodsByModel("m")
@@ -958,7 +953,6 @@ func TestSelectTargetPod_ReadsRunningRequestsOnce(t *testing.T) {
 	t.Cleanup(store.Close)
 	rm := routing.NewRouterManagerWithCache(store)
 	rm.Init()
-	t.Cleanup(func() { _ = rm.Close() })
 	s := &Server{cache: store, routerManager: rm}
 
 	// One fleet read is n HGETALLs and one ZRANGEBYSCORE of the live gateways, in one pipeline.
@@ -1072,7 +1066,6 @@ func TestSelectTargetPod_PDReadsRunningRequestsOnce(t *testing.T) {
 	t.Cleanup(store.Close)
 	rm := routing.NewRouterManagerWithCache(store)
 	rm.Init()
-	t.Cleanup(func() { _ = rm.Close() })
 	s := &Server{cache: store, routerManager: rm}
 
 	for _, inflight := range []int64{0, 1000} {

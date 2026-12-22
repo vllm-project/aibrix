@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"math/rand/v2"
 	"sort"
@@ -687,10 +686,7 @@ type RouterManager struct {
 	// still re-evaluates the blend on every request so a later Register/Init can start
 	// blending, and so a transient construct error is retried rather than black-holed.
 	unblendableLogged map[string]struct{}
-	// owned holds the constructed routers that need Close. Init replaces and
-	// closes them on the next call; Close drains them. Guarded by routerMu.
-	owned    []io.Closer
-	routerMu sync.RWMutex
+	routerMu          sync.RWMutex
 }
 
 func NewRouterManager() *RouterManager {
@@ -1079,31 +1075,11 @@ func SetFallback(router types.Router, fallback types.RoutingAlgorithm) error {
 }
 
 func (rm *RouterManager) Init() {
-	// Routers from an earlier Init are about to be replaced; stop their background
-	// work. This runs after routerMu is released (defers run last-in first-out) so
-	// waiting for a loop to exit never blocks routing.
-	var replaced []io.Closer
-	defer func() {
-		if err := closeAll(replaced); err != nil {
-			klog.Errorf("Failed to close replaced routers: %v", err)
-		}
-	}()
 	rm.routerMu.Lock()
 	defer rm.routerMu.Unlock()
-	replaced = rm.owned
-	rm.owned = nil
 	rm.initErrors = make(map[types.RoutingAlgorithm]error)
 	for algorithm, constructor := range rm.routerConstructor {
-		provider := constructor()
-		rm.routerFactory[algorithm] = provider
-		if provider != nil {
-			// Providers built by Register return their singleton and ignore the context.
-			if router, err := provider(nil); err == nil {
-				if c, ok := router.(io.Closer); ok {
-					rm.owned = append(rm.owned, c)
-				}
-			}
-		}
+		rm.routerFactory[algorithm] = constructor()
 		klog.V(4).Infof("Registered router for %s", algorithm)
 	}
 	// External fallback names are process configuration and must resolve during
@@ -1136,30 +1112,6 @@ func (rm *RouterManager) Init() {
 	rm.multiRouterCache = make(map[string]*multiStrategyRouter)
 	rm.unblendableLogged = make(map[string]struct{})
 	rm.routerDoneInit()
-}
-
-// closeAll closes every router and joins the errors.
-func closeAll(routers []io.Closer) error {
-	var errs []error
-	for _, c := range routers {
-		if err := c.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// Close stops background work in the routers this manager constructed during
-// Init. It is idempotent and safe to call concurrently. Routers registered
-// through RegisterProvider are owned by their registrant and are not closed.
-// Routing through the manager still works afterwards; only maintenance stops.
-// routerMu is not held while waiting for the routers to stop.
-func (rm *RouterManager) Close() error {
-	rm.routerMu.Lock()
-	owned := rm.owned
-	rm.owned = nil
-	rm.routerMu.Unlock()
-	return closeAll(owned)
 }
 
 // InitializationError reports the most recent constructor failure for a

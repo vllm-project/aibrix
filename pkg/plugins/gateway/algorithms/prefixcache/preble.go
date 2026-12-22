@@ -22,6 +22,7 @@ import (
 	"math"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vllm-project/aibrix/pkg/cache"
@@ -82,11 +83,12 @@ type prefixCachePrebleRouter struct {
 	// podKeys is the pod set last applied by syncPodSet.
 	podKeys map[string]struct{}
 
-	// stop and done drive the eviction loop started by NewPrefixCachePrebleRouter.
-	// Both are nil for a router built without the loop.
-	stop      chan struct{}
-	done      chan struct{}
-	closeOnce sync.Once
+	// startOnce starts the eviction loop on the first Route call, so routers
+	// that never serve a Preble request run no background goroutine.
+	startOnce sync.Once
+	// loopStarts counts eviction loop launches; tests use it to check the loop
+	// starts lazily and only once.
+	loopStarts atomic.Int32
 }
 
 // Find all prefix matches with their depths
@@ -273,10 +275,6 @@ func NewPrefixCachePrebleRouter() (types.Router, error) {
 		podAllocations: make(map[*prefixcacheindexer.TreeNode]map[int]bool),
 	}
 
-	router.stop = make(chan struct{})
-	router.done = make(chan struct{})
-	go router.evictionLoop()
-
 	return router, nil
 }
 
@@ -348,31 +346,10 @@ func (h *SlidingWindowHistogram) removeEntryLocked(entry histogramEntry) {
 }
 
 func (p *prefixCachePrebleRouter) evictionLoop() {
-	defer close(p.done)
 	ticker := time.NewTicker(evictionLoopInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-p.stop:
-			return
-		case <-ticker.C:
-			p.maintain()
-		}
+	for range ticker.C {
+		p.maintain()
 	}
-}
-
-// Close stops the eviction loop and waits for it to exit. It is safe to call
-// more than once and from several goroutines. Routing keeps working after
-// Close, but pod membership and eviction are no longer maintained.
-func (p *prefixCachePrebleRouter) Close() error {
-	p.closeOnce.Do(func() {
-		if p.stop == nil {
-			return
-		}
-		close(p.stop)
-		<-p.done
-	})
-	return nil
 }
 
 // maintain runs one pass of periodic upkeep: it syncs pod membership, evicts
@@ -547,6 +524,11 @@ func collectMatchedReadyPods(modelPods map[string]time.Time, readyPodsByKey map[
 }
 
 func (p *prefixCachePrebleRouter) Route(ctx *types.RoutingContext, readyPodList types.PodList) (string, error) {
+	p.startOnce.Do(func() {
+		p.loopStarts.Add(1)
+		go p.evictionLoop()
+	})
+
 	readyPods := readyPodList.All()
 
 	tokens, err := utils.TokenizeInputText(ctx.PrefixText())
