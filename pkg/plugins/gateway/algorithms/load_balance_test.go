@@ -1201,3 +1201,63 @@ func TestLoadBalanceCapacityWarmup_Disabled(t *testing.T) {
 	assert.InDelta(t, 5.0/271, scores["busy"], 1e-9)
 	assert.InDelta(t, 2.0/96, scores["idle"], 1e-9)
 }
+
+func TestLoadBalanceRoute_LoRAUsesBaseModelEngineMetrics(t *testing.T) {
+	const (
+		baseModel = "meta-llama/Llama-3.1-8B-Instruct"
+		loraModel = "sql-lora"
+	)
+
+	for _, tc := range []struct {
+		name        string
+		model       string
+		base        string
+		metricModel string
+		secondKV    float64
+		allCritical bool
+	}{
+		{"KV guardrail", loraModel, baseModel, baseModel, 0.40, false},
+		{"all critical uses least KV", loraModel, baseModel, baseModel, 0.92, true},
+		{"empty BaseModel uses request model", "claim-model", "", "claim-model", 0.40, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pods := []*v1.Pod{makeLBPod("p1", "1.1.1.1"), makeLBPod("p2", "2.2.2.2")}
+			c := cache.NewWithPodsMetricsForTest(pods, tc.metricModel, map[string]map[string]metrics.MetricValue{
+				"p1": lbPodMetrics(1, 1000, 0.97),
+				"p2": lbPodMetrics(9, 1000, tc.secondKV),
+			})
+			r := &loadBalanceRouter{cache: c}
+			ctx := types.NewRoutingContext(context.Background(), RouterLoadBalance, tc.model, "input", "req-kv", "")
+			defer ctx.Delete()
+			ctx.BaseModel = tc.base
+
+			podList := newMockPodList(pods, nil)
+			scores, _, err := r.ScoreAll(ctx, podList)
+			require.NoError(t, err)
+			assert.True(t, math.IsInf(scores[0], 1))
+			assert.Equal(t, tc.allCritical, math.IsInf(scores[1], 1))
+
+			target, err := r.Route(ctx, podList)
+			require.NoError(t, err)
+			assert.Equal(t, "2.2.2.2:8000", target)
+		})
+	}
+
+	t.Run("queued requests weight reads base model metrics", func(t *testing.T) {
+		pods := []*v1.Pod{makeLBPod("p1", "1.1.1.1")}
+		pm := lbPodMetrics(4, 2, 0)
+		pm[metrics.NumRequestsWaiting] = &metrics.SimpleMetricValue{Value: 6}
+		c := cache.NewWithPodsMetricsForTest(pods, baseModel, map[string]map[string]metrics.MetricValue{"p1": pm})
+		r := &loadBalanceRouter{cache: c}
+		ctx := types.NewRoutingContext(context.Background(), RouterLoadBalance, loraModel, "input", "req-lora-queue", "")
+		defer ctx.Delete()
+		ctx.BaseModel = baseModel
+		overrides := *ctx.RoutingOverrides()
+		overrides.LoadBalance.QueuedWeight = 0.5
+		ctx.SetRoutingOverrides(&overrides)
+
+		scores, _, err := r.ScoreAll(ctx, podsFromCache(c))
+		require.NoError(t, err)
+		assert.InDelta(t, (4+0.5*6)/2.0, scores[0], 1e-9)
+	})
+}

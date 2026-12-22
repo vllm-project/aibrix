@@ -70,13 +70,13 @@ func (r leastExpectedLatencyRouter) ScoreAll(ctx *types.RoutingContext, readyPod
 	cntGeneration := 0
 	for _, p := range pods {
 		// The token averages are PromQL results; their simple value is always 0.
-		if avgPromptTokens, err := r.cache.GetMetricValueByPodModel(p.Name, p.Namespace, ctx.Model, metrics.AvgPromptToksPerReq); err == nil {
+		if avgPromptTokens, err := r.cache.GetMetricValueByPodModel(p.Name, p.Namespace, ctx.MetricModel(), metrics.AvgPromptToksPerReq); err == nil {
 			if v, ok := metrics.NumericValue(avgPromptTokens); ok && v > 0 {
 				sumPromptTokens += v
 				cntPromt += 1
 			}
 		}
-		if avgGenerationTokens, err := r.cache.GetMetricValueByPodModel(p.Name, p.Namespace, ctx.Model, metrics.AvgGenerationToksPerReq); err == nil {
+		if avgGenerationTokens, err := r.cache.GetMetricValueByPodModel(p.Name, p.Namespace, ctx.MetricModel(), metrics.AvgGenerationToksPerReq); err == nil {
 			if v, ok := metrics.NumericValue(avgGenerationTokens); ok && v > 0 {
 				sumGenerationTokens += v
 				cntGeneration += 1
@@ -95,7 +95,7 @@ func (r leastExpectedLatencyRouter) ScoreAll(ctx *types.RoutingContext, readyPod
 
 	for i, pod := range pods {
 		// Calculate latency components
-		queuingLatencyMetric, err := r.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, ctx.Model, metrics.RequestQueueTimeSeconds)
+		queuingLatencyMetric, err := r.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, ctx.MetricModel(), metrics.RequestQueueTimeSeconds)
 		if err != nil {
 			scored[i] = false
 			continue
@@ -107,7 +107,7 @@ func (r leastExpectedLatencyRouter) ScoreAll(ctx *types.RoutingContext, readyPod
 			continue
 		}
 
-		avgPromptTokensMetric, err := r.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, ctx.Model, metrics.AvgPromptToksPerReq)
+		avgPromptTokensMetric, err := r.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, ctx.MetricModel(), metrics.AvgPromptToksPerReq)
 		if err != nil {
 			scored[i] = false
 			continue
@@ -117,7 +117,7 @@ func (r leastExpectedLatencyRouter) ScoreAll(ctx *types.RoutingContext, readyPod
 			avgPromptTokens = v
 		}
 
-		prefillTimeMetric, err := r.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, ctx.Model, metrics.RequestPrefillTimeSeconds)
+		prefillTimeMetric, err := r.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, ctx.MetricModel(), metrics.RequestPrefillTimeSeconds)
 		if err != nil {
 			scored[i] = false
 			continue
@@ -127,10 +127,10 @@ func (r leastExpectedLatencyRouter) ScoreAll(ctx *types.RoutingContext, readyPod
 			scored[i] = false
 			continue
 		}
-		prefillTime := cache.RecentHistogramMean(r.cache, pod.Name, pod.Namespace, ctx.Model, metrics.RequestPrefillTimeSeconds, prefillTimeHistogram)
+		prefillTime := cache.RecentHistogramMean(r.cache, pod.Name, pod.Namespace, ctx.MetricModel(), metrics.RequestPrefillTimeSeconds, prefillTimeHistogram)
 		prefillLatency := prefillTime / avgPromptTokens * guessPromptTokens
 
-		avgGenTokensMetric, err := r.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, ctx.Model, metrics.AvgGenerationToksPerReq)
+		avgGenTokensMetric, err := r.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, ctx.MetricModel(), metrics.AvgGenerationToksPerReq)
 		if err != nil {
 			scored[i] = false
 			continue
@@ -140,7 +140,7 @@ func (r leastExpectedLatencyRouter) ScoreAll(ctx *types.RoutingContext, readyPod
 			avgGenerationTokens = v
 		}
 
-		decodeTimeMetric, err := r.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, ctx.Model, metrics.RequestDecodeTimeSeconds)
+		decodeTimeMetric, err := r.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, ctx.MetricModel(), metrics.RequestDecodeTimeSeconds)
 		if err != nil {
 			scored[i] = false
 			continue
@@ -150,10 +150,10 @@ func (r leastExpectedLatencyRouter) ScoreAll(ctx *types.RoutingContext, readyPod
 			scored[i] = false
 			continue
 		}
-		decodeTime := cache.RecentHistogramMean(r.cache, pod.Name, pod.Namespace, ctx.Model, metrics.RequestDecodeTimeSeconds, decodeTimeHistogram)
+		decodeTime := cache.RecentHistogramMean(r.cache, pod.Name, pod.Namespace, ctx.MetricModel(), metrics.RequestDecodeTimeSeconds, decodeTimeHistogram)
 		decodeLatency := decodeTime / avgGenerationTokens * guessGenerationTokens
 
-		queuingLatency := cache.RecentHistogramMean(r.cache, pod.Name, pod.Namespace, ctx.Model, metrics.RequestQueueTimeSeconds, queuingLatencyHistogram)
+		queuingLatency := cache.RecentHistogramMean(r.cache, pod.Name, pod.Namespace, ctx.MetricModel(), metrics.RequestQueueTimeSeconds, queuingLatencyHistogram)
 		scores[i] = queuingLatency + prefillLatency + decodeLatency
 		scored[i] = true
 	}

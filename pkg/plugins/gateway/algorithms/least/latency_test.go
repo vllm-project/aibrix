@@ -469,3 +469,47 @@ func TestLeastLatencyScoresRecentPrefillAndDecodeMeans(t *testing.T) {
 		})
 	}
 }
+
+func TestLeastLatency_LoRAUsesBaseModelMetrics(t *testing.T) {
+	readyPods := []*v1.Pod{
+		newPod("p1", "1.1.1.1", true, map[string]string{"model.aibrix.ai/port": "8000"}),
+		newPod("p2", "2.2.2.2", true, map[string]string{"model.aibrix.ai/port": "8000"}),
+	}
+	c := cache.NewWithPodsModelMetricsForTest(readyPods, "base-model", map[string]map[string]metrics.MetricValue{
+		"p1": {
+			metrics.RequestQueueTimeSeconds:                               &metrics.HistogramMetricValue{Sum: 0.1, Count: 1},
+			metrics.AvgPromptToksPerReq:                                   &metrics.SimpleMetricValue{Value: 30},
+			metrics.AvgGenerationToksPerReq:                               &metrics.SimpleMetricValue{Value: 300},
+			metrics.RequestPrefillTimeSeconds:                             &metrics.HistogramMetricValue{Sum: 0.2, Count: 1},
+			metrics.RequestDecodeTimeSeconds:                              &metrics.HistogramMetricValue{Sum: 1.0, Count: 1},
+			cache.RecentMeanMetricName(metrics.RequestQueueTimeSeconds):   &metrics.SimpleMetricValue{Value: 5.0},
+			cache.RecentMeanMetricName(metrics.RequestPrefillTimeSeconds): &metrics.SimpleMetricValue{Value: 0.6},
+			cache.RecentMeanMetricName(metrics.RequestDecodeTimeSeconds):  &metrics.SimpleMetricValue{Value: 1.5},
+		},
+		"p2": {
+			metrics.RequestQueueTimeSeconds:   &metrics.HistogramMetricValue{Sum: 0.2, Count: 1},
+			metrics.AvgPromptToksPerReq:       &metrics.SimpleMetricValue{Value: 10},
+			metrics.AvgGenerationToksPerReq:   &metrics.SimpleMetricValue{Value: 100},
+			metrics.RequestPrefillTimeSeconds: &metrics.HistogramMetricValue{Sum: 0.2, Count: 1},
+			metrics.RequestDecodeTimeSeconds:  &metrics.HistogramMetricValue{Sum: 1.0, Count: 1},
+		},
+	})
+
+	router := leastExpectedLatencyRouter{cache: c}
+	ctx := types.NewRoutingContext(context.Background(), "test", "sql-lora", "message", "req-lora-lat", "user")
+	defer ctx.Delete()
+	ctx.BaseModel = "base-model"
+
+	podList := newMockPodList(readyPods, nil)
+	scores, scored, err := router.ScoreAll(ctx, podList)
+	assert.NoError(t, err)
+	assert.Equal(t, []bool{true, true}, scored)
+	// The fleet averages are 20 prompt and 200 generation tokens. Only p1
+	// has recent means, so p2 uses the lifetime means of its histograms.
+	assert.InDelta(t, 5.0+0.6*20/30+1.5*200/300, scores[0], 1e-9)
+	assert.InDelta(t, 0.2+0.2*20/10+1.0*200/100, scores[1], 1e-9)
+
+	target, err := router.Route(ctx, podList)
+	assert.NoError(t, err)
+	assert.Equal(t, "2.2.2.2:8000", target)
+}

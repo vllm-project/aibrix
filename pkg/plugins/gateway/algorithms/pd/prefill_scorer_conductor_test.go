@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/metrics"
 	"github.com/vllm-project/aibrix/pkg/types"
@@ -215,6 +216,43 @@ func TestConductorScorePod_UsesRecentPrefillMean(t *testing.T) {
 
 	// queue 3 * 10ms = 30ms, prefix 0ms, prefill 0.001 * 4^1.5 + 5 = 5.008ms
 	assert.InDelta(t, 35.008, scorer.ScorePod(pod, 3.0, 10.0), 1e-9)
+}
+
+func TestConductorScorePod_LoRAUsesBaseModelMetricsAndAdapterPrefixKey(t *testing.T) {
+	tok := tokenizer.NewCharacterTokenizer()
+	pt := prefixcacheindexer.NewPrefixHashTable()
+	mc := newMockMetricCache()
+	policy := NewConductorPrefillPolicy(tok, pt, mc, NewConductorPrefillPolicyConfig())
+	pod := makeTestPod(testPodName, testNamespace)
+
+	// Engine histogram and recent mean are indexed by base model.
+	mc.SetHistogram(testPodName, testNamespace, "base-model", metrics.RequestPrefillTimeSeconds, 0.2, 100.0)
+	mc.SetSimple(testPodName, testNamespace, "base-model", cache.RecentMeanMetricName(metrics.RequestPrefillTimeSeconds), 0.01)
+
+	// Prefix cache remains indexed by requested LoRA adapter identity.
+	tokens, err := tok.TokenizeInputText(testMessage)
+	require.NoError(t, err)
+	_, hashes := pt.MatchPrefix(tokens, "sql-lora", nil)
+	require.NotEmpty(t, hashes)
+	pt.AddPrefix(hashes, "sql-lora", testNamespace+"/"+testPodName)
+
+	ctx := &types.RoutingContext{
+		Model:     "sql-lora",
+		BaseModel: "base-model",
+		Message:   testMessage,
+	}
+	ready := map[string]struct{}{testNamespace + "/" + testPodName: {}}
+	prefetched, err := policy.Prepare(ctx, []*v1.Pod{pod}, ready)
+	require.NoError(t, err)
+	onDemand, err := policy.Prepare(ctx, nil, ready)
+	require.NoError(t, err)
+
+	// Only a pod missing from the snapshot should see the new 20 ms mean.
+	// Both scores include the full adapter prefix and no unmatched tokens.
+	mc.SetSimple(testPodName, testNamespace, "base-model", cache.RecentMeanMetricName(metrics.RequestPrefillTimeSeconds), 0.02)
+	prefixMs := DefaultPrefixTimeCoeffA*float64(len(tokens)) + DefaultPrefixTimeCoeffB
+	assert.InDelta(t, 3*10+prefixMs, prefetched.ScorePod(pod, 3, 10), 1e-9)
+	assert.InDelta(t, 3*20+prefixMs, onDemand.ScorePod(pod, 3, 10), 1e-9)
 }
 
 // ============================================================

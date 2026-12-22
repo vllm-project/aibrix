@@ -187,7 +187,7 @@ func (r *loadBalanceRouter) scoreWithCounts(ctx *types.RoutingContext, pods []*v
 		}
 		load := running
 		if queuedWeight > 0 {
-			queued := routeutil.GetPodModelMetricsSimpleValue(r.cache, pod.Name, pod.Namespace, ctx.Model, metrics.NumRequestsWaiting)
+			queued := routeutil.GetPodModelMetricsSimpleValue(r.cache, pod.Name, pod.Namespace, ctx.MetricModel(), metrics.NumRequestsWaiting)
 			load += queuedWeight * queued
 		}
 		kvFree := r.kvFreeFraction(ctx, pod)
@@ -544,7 +544,7 @@ func (r *loadBalanceRouter) capacityWarmingUp(pods []*v1.Pod, now time.Time) boo
 // ScoreAll converts the stale sentinel to +Inf, preferring fresh peers while retaining
 // the existing all-candidates fallback.
 func (r *loadBalanceRouter) kvFreeFraction(ctx *types.RoutingContext, pod *v1.Pod) float64 {
-	usage, ok, reason := routeutil.ReadKVUsage(r.cache, pod, ctx.Model, metrics.KVCacheUsagePerc, time.Now(), cache.RoutingMetricStaleThreshold())
+	usage, ok, reason := routeutil.ReadKVUsage(r.cache, pod, ctx.MetricModel(), metrics.KVCacheUsagePerc, time.Now(), cache.RoutingMetricStaleThreshold())
 	if reason == "stale" {
 		// NaN is an internal sentinel; ScoreAll emits +Inf, including when the guardrail is disabled.
 		return math.NaN()

@@ -64,8 +64,8 @@ func (c *externalProtocolCache) GetPodsRunningRequests(_ []*v1.Pod) (map[string]
 	return c.running, nil
 }
 
-func (c *externalProtocolCache) GetMetricValueByPodModel(podName, _, _, metric string) (metrics.MetricValue, error) {
-	value, ok := c.modelMetrics[podName+"/"+metric]
+func (c *externalProtocolCache) GetMetricValueByPodModel(podName, _, model, metric string) (metrics.MetricValue, error) {
+	value, ok := c.modelMetrics[podName+"/"+model+"/"+metric]
 	if !ok {
 		return nil, context.Canceled
 	}
@@ -96,10 +96,10 @@ func TestBuildExternalDecisionRequest(t *testing.T) {
 			utils.GeneratePodKey("default", "b"): 5,
 		},
 		modelMetrics: map[string]float64{
-			"a/" + metrics.EngineUtilization: 0.5,
-			"a/" + metrics.KVCacheUsagePerc:  0.25,
-			"b/" + metrics.EngineUtilization: math.NaN(),
-			"b/" + metrics.KVCacheUsagePerc:  2,
+			"a/llama/" + metrics.EngineUtilization: 0.5,
+			"a/llama/" + metrics.KVCacheUsagePerc:  0.25,
+			"b/llama/" + metrics.EngineUtilization: math.NaN(),
+			"b/llama/" + metrics.KVCacheUsagePerc:  2,
 		},
 	}
 	cfg := externalRouterConfig{
@@ -138,6 +138,41 @@ func TestBuildExternalDecisionRequest(t *testing.T) {
 	require.NotContains(t, body, "authorization")
 	require.NotContains(t, body, "private")
 	require.NotContains(t, body, "notAllowed")
+}
+
+func TestBuildExternalDecisionRequest_LoRAUsesBaseModelMetricsAndKeepsAdapterIdentity(t *testing.T) {
+	podA := externalTestPod("default", "a", "10.0.0.1", "zone-a")
+	podA.Annotations = map[string]string{
+		constants.ModelClaimPodAnnotationPrefix + "claim": `{"model":"sql-lora","port":9001}`,
+	}
+	metricCache := &externalProtocolCache{
+		modelMetrics: map[string]float64{
+			"a/base-llama/" + metrics.EngineUtilization: 0.6,
+			"a/base-llama/" + metrics.KVCacheUsagePerc:  0.75,
+		},
+	}
+	cfg := externalRouterConfig{
+		policyMode: PolicyAdvisory,
+		candidateMetrics: map[string]struct{}{
+			externalMetricEngineUtilization: {},
+			externalMetricKVCacheUsage:      {},
+		},
+	}
+	ctx := types.NewRoutingContext(context.Background(), Algorithm, "sql-lora", "", "req-lora-ext", "")
+	defer ctx.Delete()
+	ctx.BaseModel = "base-llama"
+
+	request, _, err := buildExternalDecisionRequest(cfg, metricCache, ctx, &utils.PodArray{Pods: []*v1.Pod{podA}})
+	require.NoError(t, err)
+	require.Equal(t, "sql-lora", request.Spec.Model)
+	require.Len(t, request.Spec.Candidates, 1)
+	candidate := request.Spec.Candidates[0]
+	require.Equal(t, []int{9001}, candidate.Ports)
+	require.NotNil(t, candidate.Metrics)
+	require.NotNil(t, candidate.Metrics.EngineUtilization)
+	require.NotNil(t, candidate.Metrics.KVCacheUsage)
+	require.Equal(t, 0.6, *candidate.Metrics.EngineUtilization)
+	require.Equal(t, 0.75, *candidate.Metrics.KVCacheUsage)
 }
 
 // Inside a routing decision, the candidates' running-request counts come from the read an

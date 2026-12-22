@@ -1456,3 +1456,23 @@ func TestPDDecodeScoring_SameNamedPodsInTwoNamespaces(t *testing.T) {
 	assert.Equal(t, 0.0, run.PerRoleset["rs-a"].Score, "team-a/worker-0 has no requests")
 	assert.Equal(t, 10.0, run.PerRoleset["rs-b"].Score, "team-b/worker-0 has 10 pending decodes")
 }
+
+func TestPDDecodeScoring_LoRAUsesBaseModelMetrics(t *testing.T) {
+	pod := sameNamedPDPod("default", "10.0.0.1", "rs-a")
+	pods := []*v1.Pod{pod}
+	c := cache.NewWithPodsMetricsForTest(pods, "base-model", map[string]map[string]metrics.MetricValue{
+		"worker-0": {
+			metrics.RealtimeNumRequestsRunning:      &metrics.SimpleMetricValue{Value: 0},
+			metrics.AvgGenerationThroughputToksPerS: &metrics.SimpleMetricValue{Value: 250},
+			metrics.KVCacheUsagePerc:                &metrics.SimpleMetricValue{Value: 0.8},
+		},
+	})
+
+	r := &pdRouter{cache: c, pendingDecodeTracker: pd.NewPendingDecodeTracker()}
+	ctx := &types.RoutingContext{RequestID: "req-lora-pd", Model: "sql-lora", BaseModel: "base-model"}
+
+	_, _, _, _, _, podThroughputs, podFreeGpuUsage := r.loadImbalanceSelectDecodePod(ctx, pods)
+	podKey := utils.GeneratePodKey(pod.Namespace, pod.Name)
+	assert.InDelta(t, 250.0, podThroughputs[podKey], 1e-9)
+	assert.InDelta(t, 20.0, podFreeGpuUsage[podKey], 1e-9)
+}
