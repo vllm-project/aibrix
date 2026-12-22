@@ -1655,10 +1655,10 @@ func (s *Server) responseErrorProcessing(ctx context.Context, routingCtx *types.
 func (s *Server) responseErrorProcessingWithHeaders(ctx context.Context, routingCtx *types.RoutingContext, headers []*configPb.HeaderValueOption, respErrorCode int,
 	model, requestID, errMsg string) *extProcPb.ProcessingResponse {
 	var httprouteErr error
-	// Match HandleRequestBody: HTTPRoute is only used when no explicit routing algorithm is set.
-	// Do not validate HTTPRoute on errors for least-request, pd, random, etc. (avoids misleading
-	// "httproute not found" appended to real upstream errors like 404).
-	if routingCtx == nil || routingCtx.Algorithm == routing.RouterNotSet {
+	// Envoy can reject an oversized body before we extract the model.
+	// A 413 is unrelated to route readiness, even when the model is known.
+	usesHTTPRoute := routingCtx == nil || routingCtx.Algorithm == routing.RouterNotSet
+	if usesHTTPRoute && model != "" && respErrorCode != http.StatusRequestEntityTooLarge {
 		httprouteErr = s.validateHTTPRouteStatus(ctx, model)
 	}
 
