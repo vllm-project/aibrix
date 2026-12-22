@@ -2340,6 +2340,25 @@ func buildMultipartFormWithFile(t *testing.T, fields map[string]string, fileFiel
 	return buf.Bytes(), w.FormDataContentType()
 }
 
+func TestParseMultipartFormData_MissingModel(t *testing.T) {
+	body, contentType := buildMultipartFormWithFile(t, nil, "file", "audio.wav", []byte("data"))
+	for _, path := range []string{PathAudioTranscriptions, PathImagesEdits, PathVideos} {
+		t.Run(path, func(t *testing.T) {
+			_, _, resp := parseMultipartFormData("req-1", path, contentType, body)
+			immediate := resp.GetImmediateResponse()
+			require.NotNil(t, immediate)
+			assert.Equal(t, envoyTypePb.StatusCode_BadRequest, immediate.GetStatus().GetCode())
+			assert.JSONEq(t, `{"error":{"message":"'model' is a required property","type":"invalid_request_error","code":null,"param":"model"}}`, immediate.GetBody())
+			headers := make(map[string]string)
+			for _, h := range immediate.GetHeaders().GetSetHeaders() {
+				headers[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
+			}
+			assert.Equal(t, "application/json", headers["content-type"])
+			assert.Equal(t, "true", headers[HeaderErrorMultipartParsing])
+		})
+	}
+}
+
 // TestParseMultipartFormData_IgnoresStreamForVideoPaths guards against a
 // client (or an SDK reusing a generic multipart helper across audio/video
 // calls) sending stream=true on the async, never-streamed Videos API. If that
