@@ -160,16 +160,7 @@ func DeleteGaugeMetricForPod(metricName string, routingCtx *types.RoutingContext
 		_ = gauge.DeleteLabelValues(labelValues...)
 		return
 	}
-
-	labelMap := make(map[string]string, len(labelNames))
-	for i, ln := range labelNames {
-		labelMap[ln] = labelValues[i]
-	}
-	orderedValues := make([]string, len(canonicalNames))
-	for i, ln := range canonicalNames {
-		orderedValues[i] = labelMap[ln]
-	}
-	_ = gauge.DeleteLabelValues(orderedValues...)
+	_ = gauge.DeleteLabelValues(orderedGaugeLabelValues(canonicalNames, labelNames, labelValues)...)
 }
 
 func getOrCreateGaugeVec(name string, help string, labelNames []string) (*prometheus.GaugeVec, []string) {
@@ -199,7 +190,13 @@ func getOrCreateGaugeVec(name string, help string, labelNames []string) (*promet
 	return gauge, canonicalNames
 }
 
+// orderedGaugeLabelValues returns labelValues in the order of canonicalNames.
+// Equal names leave nothing to reorder: the result is then labelValues itself,
+// not a copy.
 func orderedGaugeLabelValues(canonicalNames []string, labelNames []string, labelValues []string) []string {
+	if slices.Equal(canonicalNames, labelNames) {
+		return labelValues
+	}
 	labelValueMap := make(map[string]string, len(labelNames))
 	for i, ln := range labelNames {
 		labelValueMap[ln] = labelValues[i]
@@ -575,8 +572,10 @@ func EmitMetricToPrometheus(routingCtx *types.RoutingContext, pod *v1.Pod, metri
 	case Counter:
 		emitCounterMetric(routingCtx, pod, metricName, metricValue.GetSimpleValue(), extra)
 	default:
-		labelNames, labelValues := buildMetricLabels(pod, routingCtx, extra)
+		// Without a histogram value nothing is exported, as for a metric that is
+		// read as a label's value, so no labels are built.
 		if hv := metricValue.GetHistogramValue(); hv != nil {
+			labelNames, labelValues := buildMetricLabels(pod, routingCtx, extra)
 			SetHistogramMetric(metricName, GetMetricHelp(metricName), hv, labelNames, labelValues...)
 			// Parse the bounds once for all three percentiles rather than once per
 			// GetPercentile call (#3818). A bound that does not parse fails every
@@ -664,19 +663,7 @@ func DeleteEngineMetricFromPrometheus(ctx *types.RoutingContext, pod *v1.Pod, na
 }
 
 func buildMetricLabels(pod *v1.Pod, routingCtx *types.RoutingContext, extras map[string]string) ([]string, []string) {
-	defaultLabelMap := DefaultMetricLabels(pod, routingCtx)
-	labelNames := make([]string, 0, len(defaultLabelMap)+len(extras))
-	labelValues := make([]string, 0, len(defaultLabelMap)+len(extras))
-
-	defaultKeys := make([]string, 0, len(defaultLabelMap))
-	for k := range defaultLabelMap {
-		defaultKeys = append(defaultKeys, k)
-	}
-	sort.Strings(defaultKeys)
-	for _, k := range defaultKeys {
-		labelNames = append(labelNames, k)
-		labelValues = append(labelValues, defaultLabelMap[k])
-	}
+	labelNames, labelValues := defaultMetricLabels(pod, routingCtx, len(extras))
 
 	if len(extras) > 0 {
 		keys := make([]string, 0, len(extras))
@@ -684,7 +671,8 @@ func buildMetricLabels(pod *v1.Pod, routingCtx *types.RoutingContext, extras map
 			if k == "" {
 				continue
 			}
-			if _, exist := defaultLabelMap[k]; exist {
+			// labelNames holds only the default labels here.
+			if slices.Contains(labelNames, k) {
 				continue
 			}
 			keys = append(keys, k)
@@ -701,25 +689,46 @@ func buildMetricLabels(pod *v1.Pod, routingCtx *types.RoutingContext, extras map
 // DefaultMetricLabels returns the shared gateway metric labels. A nil pod
 // omits pod-specific labels. The returned map belongs to the caller.
 func DefaultMetricLabels(pod *v1.Pod, routingCtx *types.RoutingContext) map[string]string {
+	labelNames, labelValues := defaultMetricLabels(pod, routingCtx, 0)
+	labels := make(map[string]string, len(labelNames))
+	for i, name := range labelNames {
+		labels[name] = labelValues[i]
+	}
+	return labels
+}
+
+// The names of the default metric labels with and without a pod, sorted.
+// defaultMetricLabels gives their values in the same order.
+var (
+	podMetricLabelNames     = []string{"engine_type", "gateway_pod", "lora_adapter", "model", "namespace", "pod", "role", "role_replica_index", "roleset"}
+	podlessMetricLabelNames = []string{"gateway_pod", "lora_adapter", "model"}
+)
+
+// defaultMetricLabels returns the names and values of the default metric
+// labels, sorted by name, in new slices with room for extra more labels. A nil
+// pod omits pod-specific labels.
+func defaultMetricLabels(pod *v1.Pod, routingCtx *types.RoutingContext, extra int) ([]string, []string) {
 	model, loraAdapter := metricModelLabels(routingCtx)
+	names := podlessMetricLabelNames
+	if pod != nil {
+		names = podMetricLabelNames
+	}
+	labelNames := append(make([]string, 0, len(names)+extra), names...)
+	labelValues := make([]string, 0, len(names)+extra)
 	if pod == nil {
-		return map[string]string{
-			"model":        model,
-			"lora_adapter": loraAdapter,
-			"gateway_pod":  gatewayPodName,
-		}
+		return labelNames, append(labelValues, gatewayPodName, loraAdapter, model)
 	}
-	return map[string]string{
-		"namespace":          pod.Namespace,
-		"pod":                pod.Name,
-		"model":              model,
-		"lora_adapter":       loraAdapter,
-		"engine_type":        GetEngineType(*pod),
-		"roleset":            utils.GetPodEnv(pod, "ROLESET_NAME", ""),
-		"role":               resolvePodRole(pod),
-		"role_replica_index": utils.GetPodEnv(pod, "ROLE_REPLICA_INDEX", ""),
-		"gateway_pod":        gatewayPodName,
-	}
+	return labelNames, append(labelValues,
+		GetEngineType(*pod),
+		gatewayPodName,
+		loraAdapter,
+		model,
+		pod.Namespace,
+		pod.Name,
+		resolvePodRole(pod),
+		utils.GetPodEnv(pod, "ROLE_REPLICA_INDEX", ""),
+		utils.GetPodEnv(pod, "ROLESET_NAME", ""),
+	)
 }
 
 // metricModelLabels returns (model, lora_adapter) for gateway request metrics.
