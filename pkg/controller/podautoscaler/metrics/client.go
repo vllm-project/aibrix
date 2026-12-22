@@ -251,6 +251,9 @@ func (c *MetricsClient) GetMetricValue(metricKey types.MetricKey, now time.Time)
 		return 0, 0, fmt.Errorf("no panic window configured for metricKey: %s", metricKeyStr)
 	}
 
+	stableWindow.Expire(now)
+	panicWindow.Expire(now)
+
 	stableValue, err := stableWindow.Avg()
 	if err != nil {
 		return 0, 0, fmt.Errorf("failed to get stable value: %w", err)
