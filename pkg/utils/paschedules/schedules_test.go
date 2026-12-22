@@ -388,6 +388,118 @@ func TestNextTransition2400AcrossMidnightDaylightSavingChange(t *testing.T) {
 	assert.Empty(t, after.ActiveSchedule)
 }
 
+func TestNextTransitionDuringDSTGapsAndRepeatedHours(t *testing.T) {
+	tests := []struct {
+		name         string
+		schedule     autoscalingv1alpha1.PodAutoscalerSchedule
+		now          string
+		wantNext     string
+		wantActiveAt string
+	}{
+		{
+			name: "fall-back second occurrence start",
+			schedule: autoscalingv1alpha1.PodAutoscalerSchedule{
+				Name:        "warm",
+				Timezone:    "America/New_York",
+				StartTime:   "01:15",
+				EndTime:     "01:45",
+				MinReplicas: ptr.To[int32](3),
+			},
+			// 2026-11-01T06:10:00Z is the second 01:10 (EST, -05:00); next start is 01:15 EST.
+			now:          "2026-11-01T06:10:00Z",
+			wantNext:     "2026-11-01T06:15:00Z",
+			wantActiveAt: "warm",
+		},
+		{
+			name: "fall-back between first end and second start",
+			schedule: autoscalingv1alpha1.PodAutoscalerSchedule{
+				Name:        "warm",
+				Timezone:    "America/New_York",
+				StartTime:   "01:15",
+				EndTime:     "01:45",
+				MinReplicas: ptr.To[int32](3),
+			},
+			// 2026-11-01T05:50:00Z is 01:50 EDT (-04:00); second 01:15 EST is 25m later.
+			now:          "2026-11-01T05:50:00Z",
+			wantNext:     "2026-11-01T06:15:00Z",
+			wantActiveAt: "warm",
+		},
+		{
+			name: "fall-back exits active window on clock jump back",
+			schedule: autoscalingv1alpha1.PodAutoscalerSchedule{
+				Name:        "warm",
+				Timezone:    "America/New_York",
+				StartTime:   "01:15",
+				EndTime:     "02:30",
+				MinReplicas: ptr.To[int32](3),
+			},
+			// 01:30 EDT is active; clock falls back from 01:59:59 EDT to 01:00 EST (inactive).
+			now:          "2026-11-01T05:30:00Z",
+			wantNext:     "2026-11-01T06:00:00Z",
+			wantActiveAt: "",
+		},
+		{
+			name: "spring-forward gap enters window at jump",
+			schedule: autoscalingv1alpha1.PodAutoscalerSchedule{
+				Name:        "warm",
+				Timezone:    "America/New_York",
+				StartTime:   "02:30",
+				EndTime:     "04:00",
+				MinReplicas: ptr.To[int32](3),
+			},
+			// 01:59 EST jumps directly to 03:00 EDT, already inside 02:30-04:00.
+			now:          "2026-03-08T06:59:00Z",
+			wantNext:     "2026-03-08T07:00:00Z",
+			wantActiveAt: "warm",
+		},
+		{
+			name: "spring-forward window entirely inside gap is skipped",
+			schedule: autoscalingv1alpha1.PodAutoscalerSchedule{
+				Name:        "gap-only",
+				Timezone:    "America/New_York",
+				StartTime:   "02:15",
+				EndTime:     "02:45",
+				MinReplicas: ptr.To[int32](3),
+			},
+			// 2026-03-08 skips 02:00-02:59 entirely, so next activation is 2026-03-09 02:15 EDT.
+			now:          "2026-03-08T06:59:00Z",
+			wantNext:     "2026-03-09T06:15:00Z",
+			wantActiveAt: "gap-only",
+		},
+		{
+			name: "control next day after fall-back",
+			schedule: autoscalingv1alpha1.PodAutoscalerSchedule{
+				Name:        "warm",
+				Timezone:    "America/New_York",
+				StartTime:   "01:15",
+				EndTime:     "01:45",
+				MinReplicas: ptr.To[int32](3),
+			},
+			now:          "2026-11-02T06:10:00Z",
+			wantNext:     "2026-11-02T06:15:00Z",
+			wantActiveAt: "warm",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pa := scheduledPA([]autoscalingv1alpha1.PodAutoscalerSchedule{tt.schedule})
+			now := mustTime(tt.now)
+			next, ok, err := NextTransition(pa, now)
+			require.NoError(t, err)
+			require.True(t, ok)
+			assert.Equal(t, mustTime(tt.wantNext), now.Add(next))
+
+			before, err := Resolve(pa, now.Add(next-time.Second))
+			require.NoError(t, err)
+			after, err := Resolve(pa, now.Add(next))
+			require.NoError(t, err)
+			assert.NotEqual(t, before.ActiveSchedule, after.ActiveSchedule)
+			assert.Equal(t, tt.wantActiveAt, after.ActiveSchedule)
+		})
+	}
+}
+
 func scheduledPA(schedules []autoscalingv1alpha1.PodAutoscalerSchedule) *autoscalingv1alpha1.PodAutoscaler {
 	return &autoscalingv1alpha1.PodAutoscaler{
 		Spec: autoscalingv1alpha1.PodAutoscalerSpec{

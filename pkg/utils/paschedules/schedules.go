@@ -271,30 +271,68 @@ func (s parsedSchedule) activeAt(now time.Time) bool {
 }
 
 func (s parsedSchedule) nextTransitionAfter(now time.Time) (time.Time, bool) {
-	local := now.In(s.location)
-	// Iterate calendar dates in UTC because local midnight may not exist across DST.
-	startDate := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.UTC)
-	for day := 0; day <= 7; day++ {
-		base := startDate.AddDate(0, 0, day)
-		if !s.weekdays[base.Weekday()] {
-			continue
+	nowUTC := now.UTC()
+	limit := nowUTC.Add(8 * 24 * time.Hour)
+	cursor := nowUTC
+
+	for !cursor.After(limit) {
+		local := cursor.In(s.location)
+		_, offSec := local.Zone()
+		off := time.Duration(offSec) * time.Second
+		segStart, segEnd := local.ZoneBounds()
+		if !segStart.IsZero() {
+			segStart = segStart.UTC()
 		}
-		year, month, dayOfMonth := base.Date()
-		for _, minute := range []int{s.startMinute, s.endMinute} {
-			var candidate time.Time
-			if minute == minutesPerDay {
-				// 24:00 is the first instant of the next local day. That midnight may
-				// not exist (Santiago jumps 24:00 to 01:00), so step one minute past
-				// 23:59 instead of building 00:00.
-				candidate = time.Date(year, month, dayOfMonth, 23, 59, 0, 0, s.location).Add(time.Minute)
-			} else {
-				// Elapsed hours from midnight can differ from local clock time across DST.
-				candidate = time.Date(year, month, dayOfMonth, minute/60, minute%60, 0, 0, s.location)
-			}
-			if candidate.After(local) {
-				return candidate.In(time.UTC), true
-			}
+		if !segEnd.IsZero() {
+			segEnd = segEnd.UTC()
 		}
+
+		// An offset jump can enter or leave a window without passing through its
+		// wall-clock boundary (spring-forward gap, fall-back repeat, or skipped midnight).
+		if !segStart.IsZero() && segStart.After(nowUTC) && !segStart.After(limit) &&
+			s.activeAt(segStart) != s.activeAt(segStart.Add(-time.Nanosecond)) {
+			return segStart, true
+		}
+
+		winEnd := limit
+		if !segEnd.IsZero() && segEnd.Before(winEnd) {
+			winEnd = segEnd
+		}
+
+		// Within [cursor, winEnd), the UTC offset is constant, so wall-clock time
+		// advances linearly without gaps or repeated hours.
+		wallStart := cursor.Add(off)
+		wallEnd := winEnd.Add(off)
+		day := time.Date(wallStart.Year(), wallStart.Month(), wallStart.Day(), 0, 0, 0, 0, time.UTC)
+		lastDay := time.Date(wallEnd.Year(), wallEnd.Month(), wallEnd.Day(), 0, 0, 0, 0, time.UTC)
+		for !day.After(lastDay) {
+			if s.weekdays[day.Weekday()] {
+				for _, minute := range []int{s.startMinute, s.endMinute} {
+					cand := day.Add(time.Duration(minute)*time.Minute - off)
+					if !cand.After(nowUTC) {
+						continue
+					}
+					if cand.After(limit) {
+						break
+					}
+					if !segEnd.IsZero() && !cand.Before(segEnd) {
+						continue
+					}
+					if !segStart.IsZero() && cand.Before(segStart) {
+						continue
+					}
+					if s.activeAt(cand) != s.activeAt(cand.Add(-time.Nanosecond)) {
+						return cand, true
+					}
+				}
+			}
+			day = day.AddDate(0, 0, 1)
+		}
+
+		if segEnd.IsZero() || segEnd.After(limit) {
+			break
+		}
+		cursor = segEnd
 	}
 	return time.Time{}, false
 }
