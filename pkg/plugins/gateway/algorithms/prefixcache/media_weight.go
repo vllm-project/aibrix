@@ -31,14 +31,17 @@ import (
 //
 // Tokens: the prefix-match key is split at its media parts. Each text segment is tokenized as
 // usual, and each media part becomes the 8 bytes of its identity hash, so a part matches only
-// when its normalized URL and the rest of the part match. Every media part is padded to start
-// and end on a block boundary, so it occupies whole blocks. The last text segment is not padded:
-// an incomplete last block stays unhashed, as it is without media, so a later turn extends the
-// key. A request without weighted media is tokenized exactly as before.
+// when its normalized URL and the rest of the part match. A media part ends on a block boundary
+// but does not start on one: its first block also holds the end of the text before it, so the
+// JSON syntax that opens a request cannot match apart from the media that follows it. The last
+// text segment is padded to a block, so a short question after the media still counts. A later
+// turn matches every block before that padded one. A request without weighted media is tokenized
+// exactly as before.
 //
 // Score: all the text blocks together weigh 1, and a media part of weight w adds w/(1-w). One
 // image of weight 0.25 then takes 25% of the score and the text 75%; two take 20% each. A media
-// part counts only once all its blocks match; text blocks count one by one.
+// part counts only once all its blocks match; text blocks count one by one. The text that shares
+// a media part's first block counts with the part.
 
 // mediaSpan is a media part's blocks, [start, end), and its weight relative to the text.
 type mediaSpan struct {
@@ -144,9 +147,10 @@ func (s *mediaScore) textBlocks() int {
 }
 
 // matchEnded names where a match of depth blocks stopped, for a log line: "none" or "full", the
-// text before media part i ("text_before_media_i"), the part itself ("media_i_missed" when all the
-// text before it matched but the part did not, "inside_media_i" when the match cuts through it),
-// or the text after the last part. Parts are numbered from 0 in key order.
+// text before media part i ("text_before_media_i"), the part itself ("media_i_missed" when every
+// block before it matched but its first did not, "inside_media_i" when the match cuts through
+// it), or the text after the last part. A part's first block also holds the end of the text
+// before it. Parts are numbered from 0 in key order.
 func (s *mediaScore) matchEnded(depth int) string {
 	switch {
 	case depth <= 0:
@@ -205,7 +209,8 @@ func mediaWeightedTokens(ctx *types.RoutingContext, tok tokenizer.Tokenizer, key
 		if err != nil {
 			return nil, nil, err
 		}
-		tokens = padToBlock(append(tokens, segment...), blockSize)
+		tokens = append(tokens, segment...)
+		// No padding here: the part's first block also holds the end of the text before it.
 		start := len(tokens) / blockSize
 		tokens = padToBlock(binary.LittleEndian.AppendUint64(tokens, ref.ID), blockSize)
 		spans = append(spans, mediaSpan{start: start, end: len(tokens) / blockSize, ratio: mediaRatio(ref.Weight)})
@@ -215,7 +220,8 @@ func mediaWeightedTokens(ctx *types.RoutingContext, tok tokenizer.Tokenizer, key
 	if err != nil {
 		return nil, nil, err
 	}
-	tokens = append(tokens, segment...)
+	// Padded so that it is hashed even when it is shorter than a block.
+	tokens = padToBlock(append(tokens, segment...), blockSize)
 	return tokens, newMediaScore(len(tokens)/blockSize, spans), nil
 }
 

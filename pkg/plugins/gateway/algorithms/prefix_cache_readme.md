@@ -146,8 +146,11 @@ the weights; unset or empty values keep the defaults. Set a weight to `0` to mat
 as text, or set all three to `0` to disable media weighting.
 
 - **Identity.** A part matches only as a whole: its type, its normalized URL, its other
-  members, such as `detail`, and the request's `mm_processor_kwargs` and `media_io_kwargs` (so
-  the same video sampled at another frame count is other media). Normalization lower-cases the
+  members, such as `detail`, and the request's media processing options for its modality (so
+  the same video sampled at another frame count is other media, while an image in the same
+  request is not). An image takes `media_io_kwargs.image` and `mm_processor_kwargs` without
+  `videos_kwargs` and `audio_kwargs`, and likewise for audio and video. Every member counts,
+  `null` and empty values included. Normalization lower-cases the
   scheme and host, drops the default port, the fragment and the signature parameters of a
   recognized signed URL (S3 SigV4/V2, GCS V4/V2, CloudFront, and Azure SAS when its service
   version is a date and it has an expiry), and sorts the remaining query parameters. Other
@@ -158,6 +161,10 @@ as text, or set all three to `0` to disable media weighting.
 - **Score.** All the text together weighs 1 and a part of weight `w` adds `w / (1 − w)`, so a
   single image of weight 0.25 takes 25% of the match score and two take 20% each. A part counts
   only once all of it matches, so a URL that shares only its host earns nothing.
+- **Blocks.** A part ends on a block boundary, and its first block also holds the end of the text
+  before it, which counts only with the part. So the JSON that opens a request cannot match on
+  its own at the shipped block size of 128. The text after the last part is padded to a block, so
+  a short question counts.
 
 The key text other policies read is unchanged. It applies only with a local tokenizer, so
 neither the remote tokenizer nor KV event sync mode uses it: the key is split at the media parts
@@ -172,8 +179,9 @@ lines, also at `-v=4`, show how a media request was matched:
   URL), the blocks it occupies and its weight, with the `text_blocks` and `blocks` of the key.
 - `prefix_cache_media_match` gives, for the chosen pod, `matched_media_parts`, `matched_blocks` and
   `blocks`, so text affinity and media affinity can be told apart. `match_ended` says where the
-  match stopped: `text_before_media_N`, `media_N_missed` (the text before part N matched but the
-  part did not), `inside_media_N`, `text_after_media_N`, `full` or `none`. `top_holders` lists up to
+  match stopped: `text_before_media_N`, `media_N_missed` (every block before part N matched but
+  its first, which also holds the end of the text before it, did not), `inside_media_N`,
+  `text_after_media_N`, `full` or `none`. `top_holders` lists up to
   eight pods holding the longest prefixes with the same detail, and `pods_holding_prefix` counts
   them.
 

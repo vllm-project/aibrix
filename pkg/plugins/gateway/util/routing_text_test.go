@@ -760,3 +760,57 @@ func TestPromptTextMedia_ProcessingOptions(t *testing.T) {
 	assert.Equal(t, base.Key, frames128.Key)
 	assert.Equal(t, base.Key, processor.Key)
 }
+
+func TestPromptTextMedia_OptionsScopedByModality(t *testing.T) {
+	messages := `[{"role":"user","content":[` + imagePart("https://x.com/a.jpg") +
+		`,{"type":"audio_url","audio_url":{"url":"https://x.com/a.wav"}},{"type":"video_url","video_url":{"url":"https://x.com/v.mp4"}}]}]`
+	// ids returns the identities of the image, the audio clip and the video.
+	ids := func(options string) [3]uint64 {
+		p := mediaBuilder().Build("test", []byte(`{"model":"m",`+options+`"messages":`+messages+`}`))
+		require.Len(t, p.Media, 3)
+		return [3]uint64{p.Media[0].ID, p.Media[1].ID, p.Media[2].ID}
+	}
+	base := ids("")
+	for name, tc := range map[string]struct {
+		options string
+		changed [3]bool // image, audio, video
+	}{
+		"video io options":        {`"media_io_kwargs":{"video":{"num_frames":16}},`, [3]bool{false, false, true}},
+		"image io options":        {`"media_io_kwargs":{"image":{"image_mode":"L"}},`, [3]bool{true, false, false}},
+		"video processor options": {`"mm_processor_kwargs":{"videos_kwargs":{"fps":2}},`, [3]bool{false, false, true}},
+		"image processor options": {`"mm_processor_kwargs":{"images_kwargs":{"max_pixels":1}},`, [3]bool{true, false, false}},
+		"audio processor options": {`"mm_processor_kwargs":{"audio_kwargs":{"sampling_rate":1}},`, [3]bool{false, true, false}},
+		"shared processor option": {`"mm_processor_kwargs":{"max_pixels":1},`, [3]bool{true, true, true}},
+	} {
+		got := ids(tc.options)
+		for i, kind := range []string{"image", "audio", "video"} {
+			assert.Equal(t, tc.changed[i], got[i] != base[i], "%s: %s identity changed", name, kind)
+		}
+	}
+
+	frames := func(n string) [3]uint64 {
+		return ids(`"media_io_kwargs":{"video":{"num_frames":` + n + `}},"mm_processor_kwargs":{"max_pixels":1},`)
+	}
+	assert.Equal(t, frames("16")[0], frames("32")[0], "the image stays put while the video's frame count changes")
+	assert.NotEqual(t, frames("16")[2], frames("32")[2])
+}
+
+func TestPromptTextMedia_OptionsKeepEmptyValues(t *testing.T) {
+	id := func(imageOptions string) uint64 {
+		p := mediaBuilder().Build("test", []byte(`{"media_io_kwargs":{"image":`+imageOptions+`},"messages":[{"role":"user","content":[`+
+			imagePart("https://x.com/a.jpg")+`]}]}`))
+		require.Len(t, p.Media, 1)
+		return p.Media[0].ID
+	}
+	omitted := id(`{}`)
+	// An engine reads each of these as a value, such as vLLM keeping the alpha channel for a
+	// null "image_mode" instead of converting to RGB.
+	for _, options := range []string{
+		`{"image_mode":null}`,
+		`{"image_mode":""}`,
+		`{"rgba_background_color":[]}`,
+		`{"reasoning":"a member the prompt text ignores"}`,
+	} {
+		assert.NotEqual(t, omitted, id(options), "%s differs from no options", options)
+	}
+}

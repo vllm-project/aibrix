@@ -148,8 +148,9 @@ type PromptTextConfig struct {
 	// MediaOptionFields are top-level request fields that change how an engine loads or
 	// processes media, such as vLLM's "mm_processor_kwargs" and "media_io_kwargs" (a video's
 	// frame count). They are not prompt text, so the key leaves them out, but their canonical
-	// form is part of every recorded media part's identity: the same URL processed another way
-	// is other media to the engine.
+	// form is part of a recorded media part's identity: the same URL processed another way
+	// is other media to the engine. A part takes only the options of its own modality and those
+	// shared by all (see scopeMediaOption).
 	MediaOptionFields []string
 }
 
@@ -399,7 +400,12 @@ func (b *PromptTextBuilder) BuildWith(requestID string, body []byte, opts Prompt
 		plain:      make([]byte, 0, initial),
 		scanBudget: budget,
 	}
-	w.mediaOptions = b.mediaOptionsDigest(mediaOptions, budget)
+	if len(mediaOptions) > 0 {
+		w.mediaOptions = make(map[string]uint64, len(b.mediaParts))
+		for typ := range b.mediaParts {
+			w.mediaOptions[typ] = b.mediaOptionsDigest(typ, mediaOptions, budget)
+		}
+	}
 	for i := range fields {
 		if i > 0 {
 			w.key = append(w.key, ',')
@@ -589,9 +595,10 @@ type promptWriter struct {
 	inContent  bool
 	capture    *mediaCapture
 	media      []types.MediaRef
-	// mediaOptions is the digest of the request's media processing options, part of every
-	// media part's identity.
-	mediaOptions uint64
+	// mediaOptions holds, for each weighted part type, the digest of the request's media
+	// processing options that apply to it, part of the identity of each such part. It is nil
+	// when the request sends none.
+	mediaOptions map[string]uint64
 }
 
 // The depths the writer gives the chat messages: a message of the top-level "messages" array
@@ -645,7 +652,7 @@ func (b *PromptTextBuilder) mediaPart(members []objectMember) (typ, rawURL strin
 
 // mediaID hashes a media part written at key[start:end]: its type, its normalized URL, the
 // rest of the part as written, so a sibling such as "detail" keeps parts apart, and the
-// request's media processing options (see mediaOptionsDigest).
+// request's media processing options for its type (see mediaOptionsDigest).
 func (w *promptWriter) mediaID(typ, rawURL string, start, end int, c *mediaCapture) uint64 {
 	d := xxhash.New()
 	sep := []byte{0}
@@ -658,28 +665,62 @@ func (w *promptWriter) mediaID(typ, rawURL string, start, end int, c *mediaCaptu
 	_, _ = d.Write(w.key[c.urlEnd:end])
 	_, _ = d.Write(sep)
 	var opts [8]byte
-	binary.LittleEndian.PutUint64(opts[:], w.mediaOptions)
+	binary.LittleEndian.PutUint64(opts[:], w.mediaOptions[typ])
 	_, _ = d.Write(opts[:])
 	return d.Sum64()
 }
 
-// mediaOptionsDigest hashes the media processing options of a request (MediaOptionFields) in
-// canonical form, with object keys sorted, so the same options sent in another key order or
-// spacing give one digest. An option that is null, {} or [] counts as absent; 0 means none.
-func (b *PromptTextBuilder) mediaOptionsDigest(options []objectMember, budget int) uint64 {
-	if len(options) == 0 {
-		return 0
+// mediaOptionNames are the names the media processing options use for the modality of a part
+// type: its member of "media_io_kwargs" and its member of "mm_processor_kwargs".
+var mediaOptionNames = map[string][]string{
+	"image_url": {"image", "images_kwargs"},
+	"audio_url": {"audio", "audio_kwargs"},
+	"video_url": {"video", "videos_kwargs"},
+}
+
+// scopeMediaOption returns option without the members named for a modality other than that of
+// part type typ, as vLLM does when it hashes a media item, so sampling a video another way
+// leaves an image's identity alone. Every other member applies to all modalities and is kept.
+// A type that is not in mediaOptionNames keeps the whole option.
+func scopeMediaOption(typ string, option span) span {
+	if option.kind != kindObject || mediaOptionNames[typ] == nil {
+		return option
 	}
+	kept := []byte{'{'}
+	eachPair(option.raw, func(key string, value span) {
+		for other, names := range mediaOptionNames {
+			if other != typ && slices.Contains(names, key) {
+				return
+			}
+		}
+		if len(kept) > 1 {
+			kept = append(kept, ',')
+		}
+		kept = append(append(appendQuoted(kept, key), ':'), value.raw...)
+	})
+	return span{kind: kindObject, raw: append(kept, '}')}
+}
+
+// mediaOptionsDigest hashes the media processing options of a request (MediaOptionFields) that
+// apply to part type typ, in canonical form, with object keys sorted, so the same options sent
+// in another key order or spacing give one digest. Every member counts, null, "" and []
+// included: to an engine "image_mode": null is not an omitted image_mode. An option that is
+// null, or {} or [] once scoped, counts as absent; 0 means none.
+func (b *PromptTextBuilder) mediaOptionsDigest(typ string, options []objectMember, budget int) uint64 {
 	d := xxhash.New()
 	present := false
 	for _, name := range b.mediaOpts {
 		for _, opt := range options {
-			if opt.key != name || opt.value.kind == kindNull ||
-				((opt.value.kind == kindObject || opt.value.kind == kindArray) && isEmptyContainer(opt.value.raw)) {
+			if opt.key != name || opt.value.kind == kindNull {
 				continue
 			}
-			sw := promptWriter{b: b, scanBudget: budget}
-			sw.value(opt.value, 0)
+			value := scopeMediaOption(typ, opt.value)
+			if (value.kind == kindObject || value.kind == kindArray) && isEmptyContainer(value.raw) {
+				continue
+			}
+			// verbatim keeps every member, as inside a parsed JSON string.
+			sw := promptWriter{b: b, scanBudget: budget, verbatim: 1}
+			sw.value(value, 0)
 			_, _ = d.WriteString(name)
 			_, _ = d.Write([]byte{0})
 			_, _ = d.Write(sw.key)

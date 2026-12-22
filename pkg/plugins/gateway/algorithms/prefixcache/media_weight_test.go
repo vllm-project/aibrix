@@ -20,6 +20,8 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -90,8 +92,16 @@ func mediaPromptBuilder() *util.PromptTextBuilder {
 	return util.NewPromptTextBuilder(cfg)
 }
 
+// mediaSystemPrompt and mediaQuestionOpening are longer than the block the shipped gateway
+// manifest sets (128 bytes), so at that size too there are blocks of text before the media, and
+// two questions that open the same way share a block after it.
+var (
+	mediaSystemPrompt    = "You are a vision assistant." + strings.Repeat(" Answer briefly.", 8)
+	mediaQuestionOpening = strings.Repeat("Look closely. ", 10)
+)
+
 func chatWithImage(question, url string) string {
-	return `{"model":"m1","messages":[{"role":"system","content":"You are a vision assistant."},{"role":"user","content":[` +
+	return `{"model":"m1","messages":[{"role":"system","content":"` + mediaSystemPrompt + `"},{"role":"user","content":[` +
 		`{"type":"image_url","image_url":{"url":"` + url + `"}},{"type":"text","text":"` + question + `"}]}]}`
 }
 
@@ -121,20 +131,25 @@ func TestMediaWeightedTokens_Layout(t *testing.T) {
 			require.NoError(t, err)
 			bs := prefixcacheindexer.BlockSize()
 			require.Len(t, score.media, 2)
-			for i, span := range score.media {
-				at := span.start * bs
-				assert.Equal(t, media[i].ID, binary.LittleEndian.Uint64(tokens[at:at+8]), "media %d starts on a block boundary with its ID", i)
-				assert.Equal(t, (8+bs-1)/bs, span.end-span.start, "media %d fills whole blocks", i)
-				assert.Equal(t, mediaRatio(media[i].Weight), span.ratio)
+			encode := func(text string) []byte {
+				encoded, err := tok.TokenizeInputText(text)
+				require.NoError(t, err)
+				return encoded
 			}
-			// The text before the first media part is tokenized as it would be alone.
-			head, err := tok.TokenizeInputText(key[:media[0].Start])
-			require.NoError(t, err)
-			assert.Equal(t, head, tokens[:len(head)])
-			// The last text segment is not padded, so its incomplete last block stays unhashed.
-			tail, err := tok.TokenizeInputText(key[media[1].End:])
-			require.NoError(t, err)
-			assert.Equal(t, score.media[1].end*bs+len(tail), len(tokens))
+			// Each part follows the text before it with no padding, and ends on a block boundary.
+			var want []byte
+			pos := 0
+			for i, span := range score.media {
+				want = append(want, encode(key[pos:media[i].Start])...)
+				assert.Equal(t, len(want)/bs, span.start, "media %d starts in the block the text before it ends in", i)
+				want = padToBlock(binary.LittleEndian.AppendUint64(want, media[i].ID), bs)
+				assert.Equal(t, len(want)/bs, span.end, "media %d ends on a block boundary", i)
+				assert.Equal(t, mediaRatio(media[i].Weight), span.ratio)
+				pos = media[i].End
+			}
+			// The last text segment is padded, so it is hashed however short it is.
+			want = padToBlock(append(want, encode(key[pos:])...), bs)
+			assert.Equal(t, want, tokens)
 			assert.Equal(t, len(tokens)/bs, score.blocks)
 		})
 	}
@@ -171,8 +186,15 @@ func TestMediaWeightedTokens_LaterTurnExtends(t *testing.T) {
 	require.NoError(t, err)
 	tokens2, _, err := mediaWeightedTokens(c2, tok, c2.PrefixText(), c2.PrefixMedia())
 	require.NoError(t, err)
-	hashed := score1.blocks * prefixcacheindexer.BlockSize()
-	assert.Equal(t, tokens1[:hashed], tokens2[:hashed], "every hashed block of turn 1 is a prefix of turn 2")
+
+	// Turn 1's last block is padded where turn 2 has more text. Every block before it is shared,
+	// the media included.
+	tail, err := tok.TokenizeInputText(c1.PrefixText()[c1.PrefixMedia()[0].End:])
+	require.NoError(t, err)
+	bs := prefixcacheindexer.BlockSize()
+	require.Len(t, score1.media, 1)
+	shared := (score1.media[0].end*bs + len(tail)) / bs * bs
+	assert.Equal(t, tokens1[:shared], tokens2[:shared], "turn 2 extends turn 1 up to its padded block")
 }
 
 func TestMediaWeightedTokens_RejectsRefsOutsideTheKey(t *testing.T) {
@@ -230,14 +252,14 @@ func TestPrefixCacheMediaWeighting_Routing(t *testing.T) {
 	}
 
 	// Turn one routes somewhere and indexes the prompt there.
-	ctx1 := mediaCtx(t, "r1", chatWithImage("What animal is this?", signed("1")))
+	ctx1 := mediaCtx(t, "r1", chatWithImage(mediaQuestionOpening+"What animal is this?", signed("1")))
 	_, err := router.Route(ctx1, pods)
 	require.NoError(t, err)
 	holder := ctx1.TargetPod().Name
 
 	// The same image, signed again, with a new question: only the holder matches, through the
 	// image, so it gets the text before the image, the image's full 25% and part of the question.
-	ctx2 := mediaCtx(t, "r2", chatWithImage("What color is it?", signed("2")))
+	ctx2 := mediaCtx(t, "r2", chatWithImage(mediaQuestionOpening+"What color is it?", signed("2")))
 	scores := scoresByPod(t, router, ctx2, pods)
 	for name, score := range scores {
 		if name != holder {
@@ -263,6 +285,59 @@ func TestPrefixCacheMediaWeighting_Routing(t *testing.T) {
 	_, score3, err := mediaWeightedTokens(ctx3, router.tokenizer, ctx3.PrefixText(), ctx3.PrefixMedia())
 	require.NoError(t, err)
 	assert.Equal(t, float64(score3.percent(score3.media[0].start)), scores[holder], "no credit for a partial URL")
+}
+
+func TestPrefixCacheMediaWeighting_ShortQuestionIsScored(t *testing.T) {
+	router, pods := newMediaTestRouter(t)
+	body := func(question string) string { return chatWithImage(question, "https://x.com/cat.jpg") }
+	exact, other := pods.All()[0], pods.All()[1]
+	require.NoError(t, router.PostRouteUpdate(mediaCtx(t, "r1", body("What animal is this?")), pods, exact))
+	require.NoError(t, router.PostRouteUpdate(mediaCtx(t, "r2", body("What color is it?")), pods, other))
+
+	// Both pods hold the image; only one holds the question.
+	ctx := mediaCtx(t, "r3", body("What animal is this?"))
+	scores := scoresByPod(t, router, ctx, pods)
+	assert.Equal(t, float64(100), scores[exact.Name], "an exact repeat is a full match")
+	assert.Less(t, scores[other.Name], float64(100), "another question is not")
+	assert.Greater(t, scores[other.Name], float64(0), "the image still counts")
+	_, err := router.Route(ctx, pods)
+	require.NoError(t, err)
+	assert.Equal(t, exact.Name, ctx.TargetPod().Name)
+}
+
+func TestPrefixCacheMediaWeighting_UnrelatedImageEarnsNothing(t *testing.T) {
+	// The JSON that opens a request whose first content part is media.
+	const opening = `"messages":[{"content":[`
+	if prefixcacheindexer.BlockSize() <= len(opening) {
+		t.Skip("at this block size the opening JSON fills blocks of its own, as it does with media matched as text")
+	}
+	router, pods := newMediaTestRouter(t)
+	body := func(url, question string) string {
+		return `{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"` + url + `"}},` +
+			`{"type":"text","text":"` + question + `"}]}]}`
+	}
+	first := mediaCtx(t, "r1", body("https://a.example.com/cat.jpg", "What animal is this?"))
+	require.True(t, strings.HasPrefix(first.PrefixText(), opening))
+	require.NoError(t, router.PostRouteUpdate(first, pods, pods.All()[0]))
+
+	second := mediaCtx(t, "r2", body("https://z.other.org/invoice.png", "Total the line items."))
+	for name, score := range scoresByPod(t, router, second, pods) {
+		assert.Zero(t, score, "pod %s holds neither the image nor the question", name)
+	}
+}
+
+// The block size is read once at package init, so the media-weighting tests run again in a child
+// test binary with the size the shipped gateway manifest sets.
+func TestPrefixCacheMediaWeighting_ShippedBlockSize(t *testing.T) {
+	const child = "AIBRIX_TEST_PREFIX_CACHE_BLOCK_SIZE_CHILD"
+	if os.Getenv(child) == "1" {
+		require.Equal(t, 128, prefixcacheindexer.BlockSize())
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^(TestMediaWeightedTokens_|TestPrefixCacheMediaWeighting_)", "-test.count=1")
+	cmd.Env = append(os.Environ(), child+"=1", "AIBRIX_PREFIX_CACHE_BLOCK_SIZE=128")
+	out, err := cmd.CombinedOutput()
+	assert.NoError(t, err, "media weighting tests failed at block size 128:\n%s", out)
 }
 
 func TestPrefixCacheMediaWeighting_PlainWhenOff(t *testing.T) {
