@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import re
 import time
 from abc import ABC, abstractmethod
@@ -22,7 +23,8 @@ from typing import ClassVar, Dict, List, Optional
 
 from aibrix import envs
 from aibrix.common.errors import InvalidArgumentError, ModelNotFoundError
-from aibrix.downloader.entity import RemoteSource
+from aibrix.config import DOWNLOAD_CACHE_DIR
+from aibrix.downloader.entity import RemoteSource, get_local_download_paths
 from aibrix.logger import init_logger
 
 logger = init_logger(__name__)
@@ -184,6 +186,35 @@ class BaseDownloader(ABC):
     ):
         pass
 
+    def _register_pending_files(self, local_path: Path, files: List[str]) -> None:
+        if self._source == RemoteSource.UNKNOWN or not files:
+            return
+        prefix = self.bucket_path.rstrip("/") + "/"
+        base_real = os.path.realpath(str(local_path))
+        sub_cache_dir = (DOWNLOAD_CACHE_DIR % self._source.value).strip("/")
+        cache_real = os.path.realpath(os.path.join(base_real, sub_cache_dir))
+        for file in files:
+            relative_path = file[len(prefix) :] if file.startswith(prefix) else file
+            if not relative_path:
+                continue
+            dest_real = os.path.realpath(os.path.join(base_real, relative_path))
+            if (
+                dest_real == base_real
+                or os.path.commonpath([base_real, dest_real]) != base_real
+            ):
+                continue
+            lock_path = get_local_download_paths(
+                local_path, relative_path, self._source
+            ).lock_path
+            lock_real = os.path.realpath(str(lock_path))
+            if os.path.commonpath([cache_real, lock_real]) != cache_real:
+                continue
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                lock_path.touch(exist_ok=False)
+            except FileExistsError:
+                pass
+
     def download_directory(self, local_path: Path):
         """Download directory from model_uri to local_path.
         Overwrite the method directly when there is a corresponding download
@@ -208,6 +239,11 @@ class BaseDownloader(ABC):
             filtered_files = [
                 file for file in files if self._matches_allow_file_suffix(file)
             ]
+
+        # Track every planned file before any per-file lookup or transfer starts
+        # so an early failure or interruption cannot leave only completed files
+        # visible to DownloadModel.infer_from_model_path().
+        self._register_pending_files(local_path, filtered_files)
 
         if not self._support_range_download():
             # download using multi threads

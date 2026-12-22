@@ -14,8 +14,9 @@
 import contextlib
 import tempfile
 from pathlib import Path
-from typing import Generator, List, Tuple
+from typing import Generator, List, Optional, Tuple
 
+import pytest
 from filelock import FileLock
 
 from aibrix.config import DOWNLOAD_CACHE_DIR
@@ -368,3 +369,77 @@ def test_empty_model_cache_is_listed_as_not_exist(tmp_path: Path):
     assert [(m.model_name, m.status) for m in models] == [
         (model_name, ModelDownloadStatus.NOT_EXIST)
     ]
+
+
+def test_download_directory_tracks_pending_files_before_download(tmp_path: Path):
+    from aibrix.downloader.base import BaseDownloader
+
+    class _PartialDownloader(BaseDownloader):
+        _source = RemoteSource.S3
+        fail_on: Optional[str] = None
+        use_range: bool = True
+
+        def _valid_config(self):
+            pass
+
+        def _is_directory(self) -> bool:
+            return True
+
+        def _directory_list(self, path: str):
+            return [
+                "models/demo/a.json",
+                "models/demo/b.bin",
+                "models/demo/sub/c.txt",
+                "models/demo/../../escape.bin",
+            ]
+
+        def _support_range_download(self) -> bool:
+            return self.use_range
+
+        def download(
+            self,
+            local_path: Path,
+            bucket_path: str,
+            bucket_name=None,
+            enable_range=True,
+        ):
+            if bucket_path == self.fail_on:
+                raise RuntimeError("metadata lookup failed")
+            prefix = self.bucket_path.rstrip("/") + "/"
+            rel = bucket_path[len(prefix) :]
+            if ".." in rel:
+                return
+            df = get_local_download_paths(local_path, rel, self._source)
+            df.file_path.parent.mkdir(parents=True, exist_ok=True)
+            df.metadata_path.parent.mkdir(parents=True, exist_ok=True)
+            df.file_path.write_bytes(b"ok")
+            df.metadata_path.write_text("etag")
+
+    for use_range in (True, False):
+        root = tmp_path / f"range_{use_range}"
+        model_name = "demo"
+        model_dir = root / model_name
+        model_dir.mkdir(parents=True)
+        dl = _PartialDownloader(
+            model_uri="s3://bucket/models/demo",
+            model_name=model_name,
+            bucket_path="models/demo",
+            bucket_name="bucket",
+        )
+        dl.use_range = use_range
+        dl.fail_on = "models/demo/b.bin"
+
+        with pytest.raises(RuntimeError, match="metadata lookup failed"):
+            dl.download_directory(local_path=model_dir)
+
+        assert not list(tmp_path.rglob("escape.bin.lock"))
+        model = DownloadModel.infer_from_model_path(root, model_name, RemoteSource.S3)
+        assert model is not None
+        assert len(model.download_files) == 3
+        assert model.status == ModelDownloadStatus.NO_OPERATION
+
+        dl.fail_on = None
+        dl.download_directory(local_path=model_dir)
+        model = DownloadModel.infer_from_model_path(root, model_name, RemoteSource.S3)
+        assert model is not None
+        assert model.status == ModelDownloadStatus.DOWNLOADED
