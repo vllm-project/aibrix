@@ -727,6 +727,8 @@ func TestRemoteRunningReader_GatewayWritesNoLegacySnapshotKeys(t *testing.T) {
 	cache.addPod(pod)
 
 	stopCh := make(chan struct{})
+	stop := sync.OnceFunc(func() { close(stopCh) })
+	t.Cleanup(stop) // the reader also exits when an assertion below fails
 	initRemoteRunningReader(cache, stopCh)
 	cache.heartbeatRunningRequestsLiveness()
 
@@ -757,7 +759,7 @@ func TestRemoteRunningReader_GatewayWritesNoLegacySnapshotKeys(t *testing.T) {
 		e, ok := reader.entries.Load(podKey)
 		return ok && e.readAt.After(first.readAt)
 	}, 2*time.Second, 10*time.Millisecond)
-	close(stopCh)
+	stop()
 
 	legacy, err := client.Keys(context.Background(), "aibrix:pod:*").Result()
 	require.NoError(t, err)
