@@ -173,38 +173,40 @@ func needsUpdateService(service, found *corev1.Service) bool {
 		service.Spec.Type != found.Spec.Type
 }
 
-// needsUpdateDeployment checks if the deployment spec of the new deployment differs from the existing one
-// only image and replicas are considered at this moment.
-func needsUpdateDeployment(deployment *appsv1.Deployment, found *appsv1.Deployment) bool {
-	imageChanged := false
-	for i, container := range found.Spec.Template.Spec.Containers {
-		if len(deployment.Spec.Template.Spec.Containers) > i {
-			if deployment.Spec.Template.Spec.Containers[i].Image != container.Image {
-				// update the image
-				found.Spec.Template.Spec.Containers[i].Image = deployment.Spec.Template.Spec.Containers[i].Image
-				imageChanged = true
-			}
+// containersChanged checks if the desired containers differ from the existing ones
+// in count, names, or images, matching containers by name rather than slice index.
+func containersChanged(desired, found []corev1.Container) bool {
+	if len(desired) != len(found) {
+		return true
+	}
+
+	foundImages := make(map[string]string, len(found))
+	for _, c := range found {
+		foundImages[c.Name] = c.Image
+	}
+
+	for _, c := range desired {
+		foundImg, exists := foundImages[c.Name]
+		if !exists || foundImg != c.Image {
+			return true
 		}
 	}
 
-	return !reflect.DeepEqual(deployment.Spec.Replicas, found.Spec.Replicas) || imageChanged
+	return false
 }
 
-// needsUpdateStatefulset checks if the StatefulSet spec of the new Statefulset differs from the existing one
-// only image and replicas are considered at this moment.
-func needsUpdateStatefulset(sts *appsv1.StatefulSet, found *appsv1.StatefulSet) bool {
-	imageChanged := false
-	for i, container := range found.Spec.Template.Spec.Containers {
-		if len(sts.Spec.Template.Spec.Containers) > i {
-			if sts.Spec.Template.Spec.Containers[i].Image != container.Image {
-				// update the image
-				found.Spec.Template.Spec.Containers[i].Image = sts.Spec.Template.Spec.Containers[i].Image
-				imageChanged = true
-			}
-		}
-	}
+// needsUpdateDeployment checks if the deployment spec of the new deployment differs from the existing one.
+// Only replicas and container count/names/images are considered at this moment.
+func needsUpdateDeployment(deployment *appsv1.Deployment, found *appsv1.Deployment) bool {
+	return !reflect.DeepEqual(deployment.Spec.Replicas, found.Spec.Replicas) ||
+		containersChanged(deployment.Spec.Template.Spec.Containers, found.Spec.Template.Spec.Containers)
+}
 
-	return !reflect.DeepEqual(sts.Spec.Replicas, found.Spec.Replicas) || imageChanged
+// needsUpdateStatefulset checks if the StatefulSet spec of the new StatefulSet differs from the existing one.
+// Only replicas and container count/names/images are considered at this moment.
+func needsUpdateStatefulset(sts *appsv1.StatefulSet, found *appsv1.StatefulSet) bool {
+	return !reflect.DeepEqual(sts.Spec.Replicas, found.Spec.Replicas) ||
+		containersChanged(sts.Spec.Template.Spec.Containers, found.Spec.Template.Spec.Containers)
 }
 
 type KVCacheBackend interface {
