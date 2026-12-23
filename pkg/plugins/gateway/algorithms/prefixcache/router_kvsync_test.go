@@ -601,7 +601,8 @@ func TestHashedCacheSalt(t *testing.T) {
 		ctx := types.NewRoutingContext(context.Background(), RouterPrefixCache, "m", "", "req", "")
 		t.Cleanup(ctx.Delete)
 		ctx.ReqBody = []byte(body)
-		return k.hashedCacheSalt(ctx, pods)
+		_, _, hashSalt := k.requestIndexContext(ctx, ctx.Model, &utils.PodArray{Pods: pods})
+		return hashSalt
 	}
 
 	assert.Equal(t, "tenant-a", salt(`{"model":"m","cache_salt":"tenant-a"}`, vllm))

@@ -60,19 +60,19 @@ func (p prefixCacheRouter) matchPrefixList(ctx *types.RoutingContext, readyPodLi
 	})
 }
 
-func (k *kvSyncPrefixCacheRouter) matchPrefix(ctx *types.RoutingContext, pods []*v1.Pod, tokens []byte, model string, loraID int64, remember bool) (map[string]int, []uint64) {
+func (k *kvSyncPrefixCacheRouter) matchPrefix(ctx *types.RoutingContext, pods []*v1.Pod, tokens []byte, model string, loraID int64, hashSalt string, remember bool) (map[string]int, []uint64) {
 	return matchPrefixWithKeySet(ctx, pods, nil, k.syncIndexer, model, loraID, remember, func(ready map[string]struct{}) (map[string]int, []uint64) {
-		return k.syncIndexer.MatchPrefixWithCacheSalt(model, loraID, k.hashedCacheSalt(ctx, pods), tokens, ready)
+		return k.syncIndexer.MatchPrefixWithCacheSalt(model, loraID, hashSalt, tokens, ready)
 	})
 }
 
-func (k *kvSyncPrefixCacheRouter) matchPrefixList(ctx *types.RoutingContext, readyPodList types.PodList, tokens []byte, model string, loraID int64, remember bool) (map[string]int, []uint64) {
+func (k *kvSyncPrefixCacheRouter) matchPrefixList(ctx *types.RoutingContext, readyPodList types.PodList, tokens []byte, model string, loraID int64, hashSalt string, remember bool) (map[string]int, []uint64) {
 	if len(tokens) == 0 {
 		// No usable tokens means no cache affinity or speculative prefix credit.
 		return nil, nil
 	}
 	return matchPrefixWithKeySet(ctx, readyPodList.All(), keySetFromPodList(readyPodList), k.syncIndexer, model, loraID, remember, func(ready map[string]struct{}) (map[string]int, []uint64) {
-		return k.syncIndexer.MatchPrefixWithCacheSalt(model, loraID, k.hashedCacheSalt(ctx, readyPodList.All()), tokens, ready)
+		return k.syncIndexer.MatchPrefixWithCacheSalt(model, loraID, hashSalt, tokens, ready)
 	})
 }
 

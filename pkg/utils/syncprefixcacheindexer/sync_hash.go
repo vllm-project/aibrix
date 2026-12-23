@@ -18,7 +18,6 @@ package syncprefixcacheindexer
 
 import (
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"math/rand"
 	"sort"
@@ -32,6 +31,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/vllm-project/aibrix/pkg/utils"
+	"github.com/vmihailenco/msgpack/v5"
 	"k8s.io/klog/v2"
 )
 
@@ -414,6 +414,25 @@ func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 		return fmt.Errorf("block hashes and tokens length mismatch: %d vs %d", len(event.BlockHashes), len(event.Tokens))
 	}
 
+	// Validate before creating a context or changing its block size. MessagePack
+	// keeps binary prompt embeddings distinct from string cache salts.
+	var encodedExtraKeys [][]byte
+	n := min(len(event.ExtraKeys), len(event.BlockHashes))
+	for i := 0; i < n; i++ {
+		keys := blockExtraKeys(event, i)
+		if len(keys) == 0 {
+			continue
+		}
+		encoded, err := msgpack.Marshal(keys)
+		if err != nil {
+			return fmt.Errorf("encode extra keys of engine block %d: %w", event.BlockHashes[i], err)
+		}
+		if encodedExtraKeys == nil {
+			encodedExtraKeys = make([][]byte, n)
+		}
+		encodedExtraKeys[i] = encoded
+	}
+
 	ctx := ModelContext{
 		ModelName: event.ModelName,
 		LoraID:    event.LoraID,
@@ -479,22 +498,6 @@ func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 		parentAibrixHash = ph
 	}
 
-	// Encode the extra keys of the blocks to index before changing any state, so a
-	// key that cannot be encoded fails the event without indexing part of it.
-	encodedExtraKeys := make([][]byte, len(event.BlockHashes))
-	for i, engineBlockHash := range event.BlockHashes {
-		if _, exists := hashMapping.engineToAibrix[engineBlockHash]; exists {
-			continue
-		}
-		if extraKeys := blockExtraKeys(event, i); len(extraKeys) > 0 {
-			encoded, err := json.Marshal(extraKeys)
-			if err != nil {
-				return fmt.Errorf("encode extra keys of engine block %d: %w", engineBlockHash, err)
-			}
-			encodedExtraKeys[i] = encoded
-		}
-	}
-
 	for i, engineBlockHash := range event.BlockHashes {
 		// Check if already exists (idempotent)
 		if existingHash, exists := hashMapping.engineToAibrix[engineBlockHash]; exists {
@@ -510,8 +513,8 @@ func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 		// Compute AIBrix hash
 		blockTokens := s.getBlockTokens(event, i)
 		aibrixHash := s.computeHash(parentAibrixHash, blockTokens)
-		if encoded := encodedExtraKeys[i]; encoded != nil {
-			aibrixHash = s.computeExtraKeysHash(aibrixHash, encoded)
+		if i < len(encodedExtraKeys) && encodedExtraKeys[i] != nil {
+			aibrixHash = s.computeExtraKeysHash(aibrixHash, encodedExtraKeys[i])
 		}
 		parentAibrixHash = aibrixHash
 
@@ -901,7 +904,7 @@ func (s *SyncPrefixHashTable) prefixHashes(tokens []byte, blockSize int, cacheSa
 		// Compute hash for this block
 		currentHash := digest.Sum64()
 		if i == 0 && cacheSalt != "" {
-			encoded, _ := json.Marshal([]interface{}{cacheSalt}) // a string always encodes
+			encoded, _ := msgpack.Marshal([]interface{}{cacheSalt}) // a string always encodes
 			currentHash = s.computeExtraKeysHash(currentHash, encoded)
 		}
 		prefixHashes = append(prefixHashes, currentHash)
@@ -974,7 +977,7 @@ func blockExtraKeys(event BlockStored, i int) []interface{} {
 	return keys
 }
 
-// computeExtraKeysHash folds a block's JSON-encoded extra keys into its hash, so
+// computeExtraKeysHash folds a block's MessagePack-encoded extra keys into its hash, so
 // blocks the engine keyed by a multimodal item, cache_salt or prompt embeds are
 // not found by tokens alone. Later blocks chain from the result, as they do in
 // the engine.
