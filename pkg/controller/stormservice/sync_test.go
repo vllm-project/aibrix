@@ -687,6 +687,199 @@ func TestScalingNilReplicasResolvesToDefault(t *testing.T) {
 	}
 }
 
+// TestScalingPausedMidRolloutUsesLiveRevisionCounts verifies that scaling out a
+// paused StormService mid-rollout splits spec.replicas from the live active
+// RoleSet counts per revision instead of Status.CurrentReplicas /
+// Status.UpdatedReplicas, avoiding overshoot when updated-revision RoleSets are
+// still coming up (Status.UpdatedReplicas == 0).
+func TestScalingPausedMidRolloutUsesLiveRevisionCounts(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = orchestrationv1alpha1.AddToScheme(scheme)
+
+	const (
+		currentRev = "paused-storm-rev1"
+		updatedRev = "paused-storm-rev2"
+	)
+
+	makeStormService := func(targetReplicas, statusCurrent, statusUpdated int32, image string) *orchestrationv1alpha1.StormService {
+		surge := intstrutil.FromInt32(1)
+		unavailable := intstrutil.FromInt32(0)
+		return &orchestrationv1alpha1.StormService{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "paused-storm",
+				Namespace: "default",
+				UID:       "paused-storm-uid",
+			},
+			Spec: orchestrationv1alpha1.StormServiceSpec{
+				Replicas: ptr.To(targetReplicas),
+				Paused:   true,
+				UpdateStrategy: orchestrationv1alpha1.StormServiceUpdateStrategy{
+					Type:           orchestrationv1alpha1.RollingUpdateStormServiceStrategyType,
+					MaxSurge:       &surge,
+					MaxUnavailable: &unavailable,
+				},
+				Selector: &metav1.LabelSelector{
+					MatchLabels: map[string]string{"app": "paused-storm"},
+				},
+				Template: orchestrationv1alpha1.RoleSetTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{"app": "paused-storm"},
+					},
+					Spec: &orchestrationv1alpha1.RoleSetSpec{
+						Roles: []orchestrationv1alpha1.RoleSpec{
+							{
+								Name:     "engine",
+								Replicas: ptr.To(int32(1)),
+								Template: corev1.PodTemplateSpec{
+									Spec: corev1.PodSpec{
+										Containers: []corev1.Container{
+											{Name: "main", Image: image},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			Status: orchestrationv1alpha1.StormServiceStatus{
+				CurrentReplicas: statusCurrent,
+				UpdatedReplicas: statusUpdated,
+			},
+		}
+	}
+
+	tests := []struct {
+		name           string
+		targetReplicas int32
+		statusCurrent  int32
+		statusUpdated  int32
+		currentCount   int
+		updatedCount   int
+		wantCurrent    int
+		wantUpdated    int
+	}{
+		{
+			name:           "baseline with updated status matching live counts",
+			targetReplicas: 8,
+			statusCurrent:  3,
+			statusUpdated:  1,
+			currentCount:   3,
+			updatedCount:   1,
+			wantCurrent:    6,
+			wantUpdated:    2,
+		},
+		{
+			name:           "new revision still updating scales 3+1 to 5 without overshoot",
+			targetReplicas: 5,
+			statusCurrent:  3,
+			statusUpdated:  0,
+			currentCount:   3,
+			updatedCount:   1,
+			wantCurrent:    4,
+			wantUpdated:    1,
+		},
+		{
+			name:           "new revision still updating scales 3+1 to 8 without overshoot",
+			targetReplicas: 8,
+			statusCurrent:  3,
+			statusUpdated:  0,
+			currentCount:   3,
+			updatedCount:   1,
+			wantCurrent:    6,
+			wantUpdated:    2,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			current := makeStormService(tt.targetReplicas, tt.statusCurrent, tt.statusUpdated, "engine:v1")
+			updated := makeStormService(tt.targetReplicas, tt.statusCurrent, tt.statusUpdated, "engine:v2")
+			var objs []client.Object
+			for i := 0; i < tt.currentCount; i++ {
+				rs := roleSetFor(
+					"paused-storm-cur-"+string(rune('a'+i)),
+					updated,
+					map[string]string{
+						"app":                                  "paused-storm",
+						constants.StormServiceRevisionLabelKey: currentRev,
+					},
+				)
+				objs = append(objs, rs)
+			}
+			for i := 0; i < tt.updatedCount; i++ {
+				rs := roleSetFor(
+					"paused-storm-upd-"+string(rune('a'+i)),
+					updated,
+					map[string]string{
+						"app":                                  "paused-storm",
+						constants.StormServiceRevisionLabelKey: updatedRev,
+					},
+				)
+				objs = append(objs, rs)
+			}
+
+			fakeClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(objs...).
+				Build()
+			r := &StormServiceReconciler{
+				Client:        fakeClient,
+				EventRecorder: &record.FakeRecorder{},
+			}
+			currentCR := &appsv1.ControllerRevision{
+				ObjectMeta: metav1.ObjectMeta{Name: currentRev, Namespace: "default"},
+				Revision:   1,
+			}
+			updateCR := &appsv1.ControllerRevision{
+				ObjectMeta: metav1.ObjectMeta{Name: updatedRev, Namespace: "default"},
+				Revision:   2,
+			}
+
+			scaling, err := r.scaling(context.TODO(), updated, current, currentCR, updateCR)
+			if err != nil {
+				t.Fatalf("scaling() error = %v", err)
+			}
+			if !scaling {
+				t.Fatalf("scaling() = false, want true")
+			}
+
+			list := &orchestrationv1alpha1.RoleSetList{}
+			if err := fakeClient.List(context.TODO(), list); err != nil {
+				t.Fatalf("list roleSets: %v", err)
+			}
+			gotCurrent, gotUpdated := 0, 0
+			for i := range list.Items {
+				if isRoleSetMatchRevision(&list.Items[i], updatedRev) {
+					gotUpdated++
+				} else {
+					gotCurrent++
+				}
+			}
+			if gotCurrent != tt.wantCurrent || gotUpdated != tt.wantUpdated {
+				t.Fatalf("got current=%d updated=%d (total=%d), want current=%d updated=%d (total=%d)",
+					gotCurrent, gotUpdated, len(list.Items), tt.wantCurrent, tt.wantUpdated, int(tt.targetReplicas))
+			}
+
+			// Re-running scaling with the same target must be a no-op.
+			secondScaling, err := r.scaling(context.TODO(), updated, current, currentCR, updateCR)
+			if err != nil {
+				t.Fatalf("second scaling() error = %v", err)
+			}
+			if secondScaling {
+				t.Fatalf("second scaling() = true, want false")
+			}
+			if err := fakeClient.List(context.TODO(), list); err != nil {
+				t.Fatalf("second list roleSets: %v", err)
+			}
+			if len(list.Items) != int(tt.targetReplicas) {
+				t.Fatalf("after second reconcile got %d roleSets, want %d", len(list.Items), tt.targetReplicas)
+			}
+		})
+	}
+}
+
 // TestFinalizeOnlyDeletesOwnedRoleSets covers deletion of a StormService whose
 // selector labels are also used by a StormService in another namespace. finalize
 // deletes every RoleSet the lookup returns, so a cluster-wide lookup would delete
