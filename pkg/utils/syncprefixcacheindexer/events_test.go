@@ -17,7 +17,6 @@ limitations under the License.
 package syncprefixcacheindexer
 
 import (
-	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -166,6 +165,34 @@ func TestExtraKeysAbsentForSGLangEvents(t *testing.T) {
 	assert.Equal(t, table.GetPrefixHashes(block), []uint64{contextData.hashMapping.engineToAibrix[100]})
 }
 
+func TestExtraKeysBinaryIsNotStringSalt(t *testing.T) {
+	table := NewSyncPrefixHashTable()
+	defer table.Close()
+	b0, b1 := extraKeysBlock(1), extraKeysBlock(2)
+	blocks := [][]byte{b0, b1}
+	// JSON encodes both keys as "AQID". The distinction must survive chaining.
+	storeKeyed(t, table, "ns/embed", []int64{100, 101}, nil, blocks, [][]interface{}{{[]byte{1, 2, 3}}})
+	storeKeyed(t, table, "ns/salt", []int64{200, 201}, nil, blocks, [][]interface{}{{"AQID"}})
+	assert.Equal(t, 0, scoreSalted(table, -1, "AQID", "ns/embed", b0, b1))
+	assert.Equal(t, 100, scoreSalted(table, -1, "AQID", "ns/salt", b0, b1))
+}
+
+func TestInvalidExtraKeysPreserveBlockSize(t *testing.T) {
+	table := NewSyncPrefixHashTable()
+	defer table.Close()
+	block := extraKeysBlock(1)
+	storeKeyed(t, table, "ns/pod-a", []int64{100}, nil, [][]byte{block}, nil)
+	require.Equal(t, 100, score(table, -1, "ns/pod-a", block))
+
+	err := table.ProcessBlockStored(BlockStored{
+		BlockHashes: []int64{200, 201}, Tokens: [][]byte{block[:8], block[8:]},
+		ExtraKeys: [][]interface{}{nil, {make(chan int)}},
+		ModelName: extraKeysModel, LoraID: -1, SourcePod: "ns/pod-a", GroupIdx: -1,
+	})
+	require.Error(t, err)
+	assert.Equal(t, 100, score(table, -1, "ns/pod-a", block))
+}
+
 // A key that cannot be encoded fails the event and indexes nothing, rather than
 // indexing the block as if it had none.
 func TestExtraKeysUnencodableKeyFailsEvent(t *testing.T) {
@@ -173,7 +200,7 @@ func TestExtraKeysUnencodableKeyFailsEvent(t *testing.T) {
 	defer table.Close()
 
 	err := table.ProcessBlockStored(BlockStored{
-		BlockHashes: []int64{100}, Tokens: [][]byte{extraKeysBlock(1)}, ExtraKeys: [][]interface{}{{math.NaN()}},
+		BlockHashes: []int64{100}, Tokens: [][]byte{extraKeysBlock(1)}, ExtraKeys: [][]interface{}{{make(chan int)}},
 		ModelName: extraKeysModel, LoraID: -1, SourcePod: "ns/pod-a", GroupIdx: -1,
 	})
 
@@ -190,15 +217,14 @@ func TestExtraKeysUnencodableLaterKeyIndexesNothing(t *testing.T) {
 
 	err := table.ProcessBlockStored(BlockStored{
 		BlockHashes: []int64{100, 101}, Tokens: [][]byte{b0, b1},
-		ExtraKeys: [][]interface{}{nil, {math.NaN()}},
+		ExtraKeys: [][]interface{}{nil, {make(chan int)}},
 		ModelName: extraKeysModel, LoraID: -1, SourcePod: "ns/pod-a", GroupIdx: -1,
 	})
 
 	require.Error(t, err)
 	assert.Equal(t, 0, score(table, -1, "ns/pod-a", b0))
-	value, ok := table.contextMap.Load(ModelContext{ModelName: extraKeysModel, LoraID: -1})
-	require.True(t, ok)
-	assert.Empty(t, value.(*ContextData).hashMapping.engineToAibrix)
+	_, ok := table.contextMap.Load(ModelContext{ModelName: extraKeysModel, LoraID: -1})
+	assert.False(t, ok)
 	table.blockIndexMu.RLock()
 	defer table.blockIndexMu.RUnlock()
 	assert.Empty(t, table.blockIndex)
