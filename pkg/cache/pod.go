@@ -58,6 +58,11 @@ type Pod struct {
 	completedOutputTokens  int64 // Monotonically increasing count of output tokens of finished requests (gateway-tracked; 0 added when usage is unavailable).
 	pendingLoadUtilization atomic_ext.Float64
 
+	// runningRequestsVersion changes on each Redis write completion. Zero makes a
+	// new or re-added pod eligible for a first check, even if a write returned
+	// while the pod was absent from metaPods.
+	runningRequestsVersion atomic.Int64
+
 	// completedOutputBusyNanos is the monotonically increasing sum of the time, from addPodStats
 	// to donePodStats, that finished requests with known output tokens spent on this pod. It covers
 	// the same requests as completedOutputTokens' non-zero additions, so their ratio is a per-request

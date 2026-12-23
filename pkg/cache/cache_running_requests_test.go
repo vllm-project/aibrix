@@ -835,9 +835,6 @@ func newTestReconcileStore(t *testing.T, local int32) (*Store, *redis.Client, st
 	client := newTestRunningRequestsClient(t)
 	store := &Store{redisClient: client}
 	store.metaPods.Store(testNamespace+"/"+testPodName, newTestPod(local))
-	// The tests plant the field a lost write would have left, so record that write too: the
-	// drift check reads an idle pod only after this gateway has written to it.
-	store.noteOwnRunningRequestsWrite(testNamespace + "/" + testPodName)
 	return store, client, runningRequestsKey(testNamespace, testPodName)
 }
 
@@ -1026,7 +1023,6 @@ func newTestDriftedFleet(t *testing.T, n int) (*Store, *redis.Client, *driftFaul
 		pod := newTestPod(0)
 		pod.Name = fmt.Sprintf("pod-drift-%d", i)
 		store.metaPods.Store(testNamespace+"/"+pod.Name, pod)
-		store.noteOwnRunningRequestsWrite(testNamespace + "/" + pod.Name) // the write that leaked
 		require.NoError(t, client.HSet(context.Background(),
 			runningRequestsKey(testNamespace, pod.Name), runningRequestsGatewayInstanceID, "2").Err())
 	}
@@ -1278,9 +1274,7 @@ func (r *hmgetRecorder) take() []string {
 	return keys
 }
 
-// The drift check reads a pod only while its field can be wrong: requests in flight here, or a
-// write by this gateway since the field last matched. Reading every known pod each pass cost
-// one HMGET per pod per second.
+// Check new pods once, then skip settled idle pods until the next write.
 func TestReconcileOwnRunningRequests_ReadsOnlyPodsThatCanBeWrong(t *testing.T) {
 	client := newTestRunningRequestsClient(t)
 	rec := &hmgetRecorder{}
@@ -1291,16 +1285,15 @@ func TestReconcileOwnRunningRequests_ReadsOnlyPodsThatCanBeWrong(t *testing.T) {
 		pod.Name = name
 		store.metaPods.Store(testNamespace+"/"+name, pod)
 	}
-	store.noteOwnRunningRequestsWrite(testNamespace + "/idle-written")
 	written, busy := runningRequestsKey(testNamespace, "idle-written"), runningRequestsKey(testNamespace, "busy")
 
 	reconcilePasses(store, 1)
-	require.ElementsMatch(t, []string{written, busy}, rec.take(),
-		"an idle pod this gateway has not written to cannot have drifted, so it is not read")
+	require.ElementsMatch(t, []string{runningRequestsKey(testNamespace, "idle"), written, busy}, rec.take(),
+		"new pods must check for a field left by an earlier instance")
 
 	reconcilePasses(store, 1)
 	require.Equal(t, []string{busy}, rec.take(),
-		"once its field and local count were both zero, the written pod is not read again")
+		"settled idle pods are skipped")
 
 	require.True(t, store.incrPodRunningRequests(testNamespace, "idle-written"))
 	reconcilePasses(store, 1)
@@ -1329,8 +1322,7 @@ func TestReconcileOwnRunningRequests_RepairsAppliedIncrementReportedFailed(t *te
 
 	store.addPodStats(ctx, ctx.RequestID, "model")
 	require.Eventually(t, func() bool {
-		_, unsettled := store.ownRunningRequestsWrites(podKey)
-		return unsettled
+		return pod.runningRequestsVersion.Load() > 0
 	}, 5*time.Second, time.Millisecond, "the increment did not return")
 	reconcilePasses(store, 1)
 	require.Equal(t, "1", field(), "while in flight the field matches the local count")
@@ -1342,26 +1334,25 @@ func TestReconcileOwnRunningRequests_RepairsAppliedIncrementReportedFailed(t *te
 	reconcilePasses(store, runningRequestsDriftConfirmPasses)
 	require.Equal(t, "0", field())
 	reconcilePasses(store, 1)
-	_, unsettled := store.ownRunningRequestsWrites(podKey)
-	require.False(t, unsettled, "once the field and the local count are both zero, the pod is left alone")
+	require.Equal(t, runningRequestsSettled, pod.runningRequestsVersion.Load(), "once the field and the local count are both zero, the pod is left alone")
 }
 
 // A write that returns while the drift check reads its pod may have landed after the read, so a
 // field read as zero must not clear the mark that write left.
 func TestReconcileOwnRunningRequests_KeepsMarkOfWriteReturningDuringTheRead(t *testing.T) {
-	store, client, _ := newTestReconcileStore(t, 0) // marked; no field, matching the local 0
+	store, client, _ := newTestReconcileStore(t, 0) // no field, matching the local 0
 	podKey := testNamespace + "/" + testPodName
+	pod, ok := store.metaPods.Load(podKey)
+	require.True(t, ok)
 	hook := &driftFaultHook{onRead: func() { store.noteOwnRunningRequestsWrite(podKey) }}
 	client.AddHook(hook)
 
 	reconcilePasses(store, 1)
-	_, unsettled := store.ownRunningRequestsWrites(podKey)
-	require.True(t, unsettled, "the pod must be read again on the next pass")
+	require.NotEqual(t, runningRequestsSettled, pod.runningRequestsVersion.Load(), "the pod must be read again on the next pass")
 
 	hook.onRead = nil
 	reconcilePasses(store, 1)
-	_, unsettled = store.ownRunningRequestsWrites(podKey)
-	require.False(t, unsettled, "with no write during the read, a zero field and count settle the pod")
+	require.Equal(t, runningRequestsSettled, pod.runningRequestsVersion.Load(), "with no write during the read, a zero field and count settle the pod")
 }
 
 // Every write to this gateway's own field marks the pod, whether it landed or not: a failed
@@ -1370,15 +1361,12 @@ func TestNoteOwnRunningRequestsWrite_MarksAfterEveryWrite(t *testing.T) {
 	client := newTestRunningRequestsClient(t)
 	store := &Store{redisClient: client}
 	podKey := testNamespace + "/" + testPodName
-	marked := func() bool {
-		_, unsettled := store.ownRunningRequestsWrites(podKey)
-		return unsettled
-	}
-	settle := func() {
-		writes, _ := store.ownRunningRequestsWrites(podKey)
-		store.settleOwnRunningRequestsWrites(podKey, writes)
-	}
+	pod := newTestPod(0)
+	store.metaPods.Store(podKey, pod)
+	settle := func() { pod.runningRequestsVersion.Store(runningRequestsSettled) }
+	marked := func() bool { return pod.runningRequestsVersion.Load() != runningRequestsSettled }
 
+	settle()
 	require.True(t, store.incrPodRunningRequests(testNamespace, testPodName))
 	require.True(t, marked(), "a write that landed")
 
@@ -1398,25 +1386,23 @@ func TestNoteOwnRunningRequestsWrite_MarksAfterEveryWrite(t *testing.T) {
 	require.True(t, marked(), "a write that failed")
 }
 
-// The mark of a pod this gateway no longer knows is dropped once the pod's hash would have
-// expired anyway; a known pod keeps its mark however old.
-func TestForgetStaleRunningRequestsWrites(t *testing.T) {
-	clk := newFakeClock()
-	store := &Store{clock: clk.now}
-	known, gone := testNamespace+"/"+testPodName, testNamespace+"/gone"
-	store.metaPods.Store(known, newTestPod(0))
-	store.noteOwnRunningRequestsWrite(known)
-	store.noteOwnRunningRequestsWrite(gone)
+// A write can complete between deletion and re-add. The replacement must
+// reconcile the Redis field even if it never receives a request itself.
+func TestReconcileOwnRunningRequests_WriteDuringPodReplacement(t *testing.T) {
+	store, client, key := newTestReconcileStore(t, 0)
+	podKey := testNamespace + "/" + testPodName
+	reconcilePasses(store, 1)
+	store.metaPods.Delete(podKey)
+	require.True(t, store.incrPodRunningRequests(testNamespace, testPodName))
 
-	clk.advance(runningRequestsTTL)
-	store.forgetStaleRunningRequestsWrites(clk.now())
-	require.Contains(t, store.runningRequestsWritten, known)
-	require.Contains(t, store.runningRequestsWritten, gone, "the gone pod's hash may still exist until the TTL has passed")
-
-	clk.advance(time.Nanosecond)
-	store.forgetStaleRunningRequestsWrites(clk.now())
-	require.Contains(t, store.runningRequestsWritten, known)
-	require.NotContains(t, store.runningRequestsWritten, gone)
+	replacement := newTestPod(0)
+	store.metaPods.Store(podKey, replacement)
+	reconcilePasses(store, runningRequestsDriftConfirmPasses)
+	got, err := client.HGet(context.Background(), key, runningRequestsGatewayInstanceID).Result()
+	require.NoError(t, err)
+	require.Equal(t, "0", got)
+	reconcilePasses(store, 1)
+	require.Equal(t, runningRequestsSettled, replacement.runningRequestsVersion.Load())
 }
 
 // A write is recorded twice per request, so recording one for a pod already known to be written
@@ -1424,7 +1410,7 @@ func TestForgetStaleRunningRequestsWrites(t *testing.T) {
 func TestNoteOwnRunningRequestsWrite_DoesNotAllocate(t *testing.T) {
 	store := &Store{}
 	podKey := testNamespace + "/" + testPodName
-	store.noteOwnRunningRequestsWrite(podKey)
+	store.metaPods.Store(podKey, newTestPod(0))
 
 	require.Zero(t, testing.AllocsPerRun(100, func() { store.noteOwnRunningRequestsWrite(podKey) }))
 }

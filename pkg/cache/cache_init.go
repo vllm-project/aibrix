@@ -223,12 +223,6 @@ type Store struct {
 	// Only the hygiene pass touches it, and runningRequestsHygieneBusy keeps that to one
 	// at a time, so it needs no lock.
 	runningRequestsDrift map[string]runningRequestsDriftState
-	// runningRequestsWritten counts, per pod key, the writes to this gateway's own field in that
-	// pod's hash. The drift check reads an idle pod only if a write has returned since the field
-	// and the local count were last both seen at zero (see reconcileOwnRunningRequests).
-	// runningRequestsWrittenMu guards it.
-	runningRequestsWrittenMu sync.Mutex
-	runningRequestsWritten   map[string]runningRequestsWriteMark
 	// runningRequestsTTLRefreshedAt is when refreshInFlightPodHashTTLs last succeeded. Only
 	// the hygiene pass touches it.
 	runningRequestsTTLRefreshedAt time.Time
