@@ -523,6 +523,35 @@ func TestResourceMetricsFetcher_FetchPodMetrics(t *testing.T) {
 	assert.Equal(t, expectedMetricValue, actualMetricValue)
 }
 
+func TestResourceMetricsFetcher_FetchPodMetricsMemoryInMiB(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		metric := v1beta1.PodMetrics{
+			Containers: []v1beta1.ContainerMetrics{
+				{Name: "app", Usage: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("512Mi")}},
+				{Name: "sidecar", Usage: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1536Ki")}},
+			},
+		}
+		require.NoError(t, json.NewEncoder(w).Encode(metric))
+	}))
+	defer server.Close()
+
+	metricsClient, err := versioned.NewForConfig(&rest.Config{Host: server.URL})
+	require.NoError(t, err)
+	fetcher := NewResourceMetricsFetcher(metricsClient)
+
+	pod := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod-1", Namespace: "default"}}
+	source := autoscalingv1alpha1.MetricSource{
+		MetricSourceType: autoscalingv1alpha1.RESOURCE,
+		TargetMetric:     "memory",
+	}
+
+	actual, err := fetcher.FetchPodMetrics(context.TODO(), pod, source)
+
+	require.NoError(t, err)
+	assert.Equal(t, 513.5, actual)
+}
+
 func TestResourceMetricsFetcher_NilClientReturnsError(t *testing.T) {
 	fetcher := NewResourceMetricsFetcher(nil)
 	pod := corev1.Pod{

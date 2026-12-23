@@ -110,7 +110,7 @@ func makeHPAWithBounds(pa *pav1.PodAutoscaler, scalingContext scalingctx.Scaling
 				})
 
 			case pav1.Memory:
-				memory := resource.NewQuantity(int64(math.Ceil(targetValue))*1024*1024, resource.BinarySI)
+				memory := resource.NewQuantity(int64(math.Ceil(targetValue))*pametrics.BytesPerMiB, resource.BinarySI)
 				hpa.Spec.Metrics = append(hpa.Spec.Metrics, autoscalingv2.MetricSpec{
 					Type: autoscalingv2.ResourceMetricSourceType,
 					Resource: &autoscalingv2.ResourceMetricSource{
