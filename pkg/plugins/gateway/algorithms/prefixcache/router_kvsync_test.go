@@ -646,3 +646,53 @@ func TestKVSyncVLLMCacheSalt(t *testing.T) {
 	assert.InDeltaSlice(t, []float64{0, 100}, scores(`{"model":"vllm-model","prompt":"x"}`), 0.01)
 	assert.InDeltaSlice(t, []float64{0, 0}, scores(`{"model":"vllm-model","prompt":"x","cache_salt":"tenant-b"}`), 0.01)
 }
+
+// vLLM before 0.17.0 publishes no extra_keys, so its events cannot name a
+// request's cache_salt. Removing the blocks still clears what routing recorded.
+func TestKVSyncRemovedBlockClearsSaltedRoute(t *testing.T) {
+	ids := []int{3001, 3002, 3003, 3004}
+	readyPods := []*v1.Pod{vllmPod("pod1", "10.0.0.1")}
+	pods := &utils.PodArray{Pods: readyPods}
+	store := cache.NewWithPodsForTest(readyPods, "vllm-model")
+	record := map[string]func(*testing.T, *kvSyncPrefixCacheRouter, *types.RoutingContext){
+		"Route": func(t *testing.T, k *kvSyncPrefixCacheRouter, ctx *types.RoutingContext) {
+			_, err := k.Route(ctx, pods)
+			require.NoError(t, err)
+		},
+		"PostRouteUpdate": func(t *testing.T, k *kvSyncPrefixCacheRouter, ctx *types.RoutingContext) {
+			require.NoError(t, k.PostRouteUpdate(ctx, pods, readyPods[0]))
+		},
+	}
+	for name, route := range record {
+		t.Run(name, func(t *testing.T) {
+			syncIndexer := syncindexer.NewSyncPrefixHashTable()
+			t.Cleanup(syncIndexer.Close)
+			k := &kvSyncPrefixCacheRouter{cache: store, syncIndexer: syncIndexer}
+			request := func() *types.RoutingContext {
+				ctx := types.NewRoutingContext(context.Background(), RouterPrefixCache, "vllm-model", "", "req", "")
+				t.Cleanup(ctx.Delete)
+				ctx.ReqPath = "/v1/completions"
+				ctx.ReqBody = []byte(`{"model":"vllm-model","prompt":"x","cache_salt":"tenant-a"}`)
+				ctx.SetPrefixTokens(tokenizer.IntToByteArray(ids))
+				return ctx
+			}
+			score := func() float64 {
+				scores, _, err := k.ScoreAll(request(), pods)
+				require.NoError(t, err)
+				return scores[0]
+			}
+
+			route(t, k, request())
+			require.NoError(t, syncIndexer.ProcessBlockStored(syncindexer.BlockStored{
+				BlockHashes: []int64{9100}, Tokens: [][]byte{tokenizer.IntToByteArray(ids)},
+				ModelName: "vllm-model", LoraID: -1, SourcePod: "default/pod1", GroupIdx: -1,
+			}))
+			require.InDelta(t, 100, score(), 0.01)
+
+			require.NoError(t, syncIndexer.ProcessBlockRemoved(syncindexer.BlockRemoved{
+				BlockHashes: []int64{9100}, ModelName: "vllm-model", LoraID: -1, SourcePod: "default/pod1", GroupIdx: -1,
+			}))
+			assert.InDelta(t, 0, score(), 0.01)
+		})
+	}
+}

@@ -290,28 +290,17 @@ msgstr ""
 "没有 SGLang 或 vLLM Pod 且未配置端点的模型会使用网关的本地 tokenizer，其 token 永远无法匹配 "
 "SGLang 的 block。若模型的就绪 Pod 同时运行两种引擎，网关使用 Pod 数量较多的那个引擎进行 tokenize。"
 
-#: ../../source/features/scaling-performance/kv-event-sync.rst:151
-msgid ""
-"SGLang caches a request that sets ``cache_salt`` apart from requests with "
-"another salt or none, and names the salt in its events. The gateway "
-"indexes SGLang's blocks under their salt and matches a request only "
-"against blocks of its own salt. vLLM keys the first block of such a "
-"request by the salt and publishes it in that block's ``extra_keys``. The "
-"gateway hashes the salt into that block, so a request matches only blocks "
-"cached under its salt. vLLM also keys blocks that hold a multimodal item "
-"or prompt embeds by them. The gateway does not hash those, so such "
-"blocks, and the blocks after them, are not matched. When the gateway "
-"routes a request that holds a multimodal item, it records the request's "
-"tokens against the chosen pod, so a later request with the same tokens "
-"and a different item can match that pod until the index evicts the entry. "
-"A vLLM version that does not publish ``extra_keys`` never matches a "
-"request that sets ``cache_salt``."
-msgstr ""
-"SGLang 会将设置了 ``cache_salt`` 的请求与使用其他 salt 或未设置 salt 的请求分开缓存，并在其事件中给出该 salt。"
-"网关按 salt 对 SGLang 的 block 建立索引，且只将请求与相同 salt 的 block 进行匹配。vLLM 用 salt 为此类请求的"
-"第一个 block 生成键，并在该 block 的 ``extra_keys`` 中发布它。网关会把 salt 哈希进该 block，因此请求只会匹配"
-"在其 salt 下缓存的 block。vLLM 还会用多模态项或 prompt embeds 为 block 生成键，网关不对这些内容做哈希，"
-"因此此类 block 及其后续 block 不会被匹配。网关在路由包含多模态项的请求时，会将该请求的 token 记录到所选 Pod 上，因此在索引淘汰该条目之前，后续 token 相同但多模态项不同的请求可能匹配到该 Pod。不发布 ``extra_keys`` 的 vLLM 版本永远无法匹配设置了 ``cache_salt`` 的请求。"
+#: ../../source/features/scaling-performance/kv-event-sync.rst:148
+msgid "SGLang caches a request that sets ``cache_salt`` apart from requests with another salt or none, and names the salt in its events. The gateway indexes SGLang's blocks under their salt and matches a request only against blocks of its own salt. vLLM keys the first block of such a request by the salt and, from v0.17.0, publishes it in that block's ``extra_keys``. The gateway hashes the salt into that block, so a request matches only blocks cached under its salt. vLLM also keys blocks that hold a multimodal item or prompt embeds by them. The gateway does not hash those, so the blocks that vLLM's events report under such keys, and the blocks after them, are not matched."
+msgstr "SGLang 会将设置了 ``cache_salt`` 的请求与使用其他 salt 或未设置 salt 的请求分开缓存，并在其事件中给出该 salt。网关按 salt 对 SGLang 的 block 建立索引，且只将请求与相同 salt 的 block 进行匹配。vLLM 用 salt 为此类请求的第一个 block 生成键，并从 v0.17.0 起在该 block 的 ``extra_keys`` 中发布它。网关会把 salt 哈希进该 block，因此请求只会匹配在其 salt 下缓存的 block。vLLM 还会用多模态项或 prompt embeds 为 block 生成键，网关不对这些内容做哈希，因此 vLLM 事件中以此类键上报的 block 及其后续 block 不会被匹配。"
+
+#: ../../source/features/scaling-performance/kv-event-sync.rst:150
+msgid "When the gateway routes a request, it also records the request's prefix against the chosen pod, using only its tokens and salt, so a later request with the same tokens and a different multimodal item can match that pod. Until a ``BlockStored`` event from the pod confirms such a record, the gateway drops it when the pod reports removing a block with the same tokens. A record that goes unused also expires."
+msgstr "网关在路由请求时，还会仅根据该请求的 token 和 salt，将其前缀记录到所选 Pod 上，因此后续 token 相同但多模态项不同的请求可能匹配到该 Pod。在该 Pod 的 ``BlockStored`` 事件确认此类记录之前，只要该 Pod 上报移除了 token 相同的 block，网关就会删除该记录。长期未被使用的记录也会过期。"
+
+#: ../../source/features/scaling-performance/kv-event-sync.rst:152
+msgid "vLLM versions earlier than v0.17.0 publish no ``extra_keys``, so the gateway indexes their blocks by tokens alone. A request that sets ``cache_salt`` never matches a block their events report, only what the gateway recorded when it routed such requests."
+msgstr "早于 v0.17.0 的 vLLM 版本不发布 ``extra_keys``，因此网关仅按 token 为其 block 建立索引。设置了 ``cache_salt`` 的请求永远不会匹配这些版本的事件所上报的 block，只会匹配网关在路由此类请求时记录的内容。"
 
 #: ../../source/features/scaling-performance/kv-event-sync.rst:135
 msgid ""
