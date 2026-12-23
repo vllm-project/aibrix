@@ -538,6 +538,62 @@ func TestParseFamiliesWithCacheOnRandomText(t *testing.T) {
 	require.Greater(t, reused, steps/40)
 }
 
+// FuzzParseFamiliesWithCache puts first, first again, second and first again through one cache,
+// reading the names whose bits are set. Each step must parse as without a cache, a failed one must
+// keep the kept scrape, and a kept family must be returned as another object and equal a new parse.
+func FuzzParseFamiliesWithCache(f *testing.F) {
+	const (
+		a        = "# HELP a A.\n# TYPE a gauge\na{x=\"1\"} 1\na{x=\"2\"} 2\n"
+		aValue   = "# HELP a A.\n# TYPE a gauge\na{x=\"1\"} 1\na{x=\"2\"} 3\n"
+		b        = "# TYPE b_total counter\nb_total 5\n"
+		bBad     = "# TYPE b_total counter\nb_total{x=\"1\" 5\n"
+		c        = "# TYPE c histogram\nc_bucket{le=\"1\"} 1\nc_bucket{le=\"+Inf\"} 2\nc_sum 3\nc_count 2\n"
+		split    = "# TYPE a gauge\na{x=\"1\"} 1\n" + b + "a{x=\"2\"} 2\n" + c
+		splitNew = "# TYPE a gauge\na{x=\"1\"} 1\n" + b + "a{x=\"2\"} 4\n" + c
+		hist     = "# TYPE a histogram\na_bucket{le=\"1\"} 1\na_bucket{le=\"+Inf\"} 2\na_sum 3\na_count 2\n"
+		all      = uint16(1<<16 - 1)
+	)
+	// One family changed.
+	f.Add(a+b+c, aValue+b+c, all)
+	// A family in two blocks, changed in the second.
+	f.Add(split, splitNew, all)
+	// A malformed line in a read family: the third step fails, the fourth reuses what the second kept.
+	f.Add(a+b+c, a+bBad+c, all)
+	// An unterminated last line.
+	f.Add(a+b+c, strings.TrimSuffix(a+b+c, "\n"), all)
+	// A family that starts with a sample, beside a family that is reused.
+	f.Add("s 1\n"+a, "s 2\n"+a, all)
+	// A histogram beside a family named like one of its suffixes, the latter changed.
+	f.Add(hist+"# TYPE a_total counter\na_total 5\n", hist+"# TYPE a_total counter\na_total 6\n", all)
+	// An empty read set: nothing is read and nothing is kept.
+	f.Add(a+b+c, aValue+b+c, uint16(0))
+	names := []string{"a", "a_sum", "a_count", "a_bucket", "a_total", "b", "b_sum", "b_bucket", "c_count",
+		"c", "vllm:x", "vllm:x_bucket", "vllm:x_created", "_sum", "x_count_sum", "b_total"}
+	f.Fuzz(func(t *testing.T, first, second string, bits uint16) {
+		read := map[string]struct{}{}
+		for i, name := range names {
+			if bits&(1<<i) != 0 {
+				read[name] = struct{}{}
+			}
+		}
+		var cache ScrapeCache
+		for i, text := range []string{first, first, second, first} {
+			msg := fmt.Sprintf("step %d: %q read=%v", i, text, sortedNames(read))
+			before := cache.last.Load()
+			got, err := parseAsWithoutCache(t, &cache, text, read, msg)
+			if err != nil {
+				require.Same(t, before, cache.last.Load(), "%s: a failed parse keeps the kept scrape", msg)
+			}
+			for name, k := range keptScrapeOf(&cache) {
+				if family, ok := got[name]; ok {
+					require.NotSame(t, k.family, family, "%s: family %s", msg, name)
+				}
+			}
+			requireKeptAsParsed(t, &cache, msg)
+		}
+	})
+}
+
 func TestFetchAllTypedMetricsWithCacheMatchesFetchAllTypedMetrics(t *testing.T) {
 	payload, err := os.ReadFile(vllmMetricsTestdata)
 	require.NoError(t, err)
