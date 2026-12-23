@@ -1210,11 +1210,11 @@ func TestConfiguredEndpointEntryFollowsPodEngine(t *testing.T) {
 		config:     TokenizerPoolConfig{FixedEndpoint: "http://tokenizer:8000", MaxTokenizersPerPool: 10},
 		tokenizers: map[string]*tokenizerEntry{},
 	}
-	pool.addTokenizerLocked("llama2-7b", "http://tokenizer:8000", "", vllmEngine, nil, nil)
+	pool.addTokenizerEntryLocked("llama2-7b", "llama2-7b", "http://tokenizer:8000", "", vllmEngine, false, nil, nil)
 	assert.True(t, pool.tokenizers["llama2-7b"].enginePerPods)
 	pool.config.ConfiguredEndpointEngine = vllmEngine
 	pool.tokenizers = map[string]*tokenizerEntry{}
-	pool.addTokenizerLocked("llama2-7b", "http://tokenizer:8000", "", vllmEngine, nil, nil)
+	pool.addTokenizerEntryLocked("llama2-7b", "llama2-7b", "http://tokenizer:8000", "", vllmEngine, false, nil, nil)
 	assert.False(t, pool.tokenizers["llama2-7b"].enginePerPods)
 }
 

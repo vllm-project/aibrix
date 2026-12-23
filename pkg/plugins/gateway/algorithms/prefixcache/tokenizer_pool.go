@@ -123,12 +123,14 @@ type TokenizerPool struct {
 	metricsRegistered bool
 	stopCh            chan struct{}
 
-	// creating holds, per model, a channel closed when the tokenizer being
+	// creating holds, per entryKey, a channel closed when the tokenizer being
 	// created for it is ready or has failed. retryAt holds when an endpoint whose
 	// tokenizer failed to create or failed its health probe may be tried again.
-	// Together they keep a down endpoint from being probed by every request.
-	creating map[string]chan struct{}
-	retryAt  map[string]time.Time
+	// evictionsInFlight bounds concurrent probes started to replace unhealthy
+	// entries when the pool is at capacity.
+	creating          map[string]chan struct{}
+	retryAt           map[string]time.Time
+	evictionsInFlight int
 }
 
 // defaultCreateRetryBackoff is how long an endpoint that failed is left alone
@@ -400,9 +402,9 @@ func (p *TokenizerPool) GetTokenizer(model string, pods []*v1.Pod) tokenizer.Tok
 // createOrUpdateTokenizer creates or updates a tokenizer for the model
 //
 // Creating one ends in a health probe that can take up to 5s against an
-// endpoint that does not answer. Only one request at a time creates a model's
-// tokenizer: the others wait for its result instead of each probing. An
-// endpoint that failed is not tried again until its retry time; until then the
+// endpoint that does not answer. Only one request at a time creates a tokenizer
+// for a given entry key: other requests for the same key wait for its result
+// instead of each probing. An endpoint that failed is not tried again until its retry time; until then the
 // model gets the default tokenizer at once. An existing entry for it is still
 // probed by the background health check, which brings it back when the
 // endpoint recovers.
@@ -441,15 +443,21 @@ func (p *TokenizerPool) createOrUpdateTokenizer(model, poolKey, targetModel stri
 			}
 		}
 
-		// Replacing an unhealthy tokenizer does not need another pool slot.
-		if _, exists := p.tokenizers[entryKey]; !exists && len(p.tokenizers) >= p.config.MaxTokenizersPerPool {
-			p.mu.Unlock()
-			klog.Warningf("TokenizerPool reached max size %d, using default tokenizer", p.config.MaxTokenizersPerPool)
-			return p.config.DefaultTokenizer
+		// Check whether the pool can admit this creation before waiting on
+		// p.creating[entryKey]: if the pool is already full with no evictable
+		// unhealthy entries, fall back immediately instead of blocking on a
+		// doomed in-flight probe. Same-key waiters share an eligible eviction
+		// reservation via canAdmitCreationLocked(busy=true).
+		_, exists := p.tokenizers[entryKey]
+		done, busy := p.creating[entryKey]
+		if !exists && len(p.tokenizers) >= p.config.MaxTokenizersPerPool {
+			if !p.canAdmitCreationLocked(busy) {
+				p.mu.Unlock()
+				klog.Warningf("TokenizerPool reached max size %d, using default tokenizer", p.config.MaxTokenizersPerPool)
+				return p.config.DefaultTokenizer
+			}
 		}
-
-		if done, busy := p.creating[entryKey]; busy {
-			// Another request is already creating this model's tokenizer.
+		if busy {
 			p.mu.Unlock()
 			<-done
 			continue
@@ -460,7 +468,14 @@ func (p *TokenizerPool) createOrUpdateTokenizer(model, poolKey, targetModel stri
 				endpoint, entryKey, retryAt.Format(time.RFC3339))
 			return p.config.DefaultTokenizer
 		}
-		done := make(chan struct{})
+
+		reservedEviction := false
+		if !exists && len(p.tokenizers) >= p.config.MaxTokenizersPerPool {
+			p.evictionsInFlight++
+			reservedEviction = true
+		}
+
+		done = make(chan struct{})
 		p.creating[entryKey] = done
 
 		// Release lock before creating tokenizer and health check
@@ -469,6 +484,9 @@ func (p *TokenizerPool) createOrUpdateTokenizer(model, poolKey, targetModel stri
 		tok := p.newHealthyTokenizer(targetModel, endpoint, engine)
 
 		p.mu.Lock()
+		if reservedEviction {
+			p.evictionsInFlight--
+		}
 		delete(p.creating, entryKey)
 		close(done)
 		if tok == nil {
@@ -477,8 +495,9 @@ func (p *TokenizerPool) createOrUpdateTokenizer(model, poolKey, targetModel stri
 			return p.config.DefaultTokenizer
 		}
 		delete(p.retryAt, endpoint)
-		tok, outcome := p.addTokenizerEntryLocked(entryKey, targetModel, endpoint, podIP, engine, podDiscovery, tok, pods)
+		tok, outcome, discarded := p.addTokenizerEntryLocked(entryKey, targetModel, endpoint, podIP, engine, podDiscovery, tok, pods)
 		p.mu.Unlock()
+		closeTokenizer(discarded)
 		switch outcome {
 		case tokenizerAdded:
 			if entryKey != targetModel {
@@ -531,8 +550,8 @@ func (p *TokenizerPool) newHealthyTokenizer(model, endpoint, engine string) toke
 	return tok
 }
 
-// addTokenizerOutcome says what addTokenizerLocked did, for the caller to log
-// once it has released the pool lock.
+// addTokenizerOutcome describes the result of addTokenizerEntryLocked so the
+// caller can log it after releasing the pool lock.
 type addTokenizerOutcome int
 
 const (
@@ -541,45 +560,40 @@ const (
 	tokenizerPoolFull
 )
 
-// addTokenizerLocked puts a newly created tokenizer in the pool and returns
-// the tokenizer the caller should use. The caller must hold the pool lock.
-func (p *TokenizerPool) addTokenizerLocked(model, endpoint, podIP, engine string, tok tokenizer.Tokenizer, pods []*v1.Pod) (tokenizer.Tokenizer, addTokenizerOutcome) {
-	return p.addTokenizerEntryLocked(model, model, endpoint, podIP, engine, podIP != "", tok, pods)
-}
-
-func (p *TokenizerPool) addTokenizerEntryLocked(poolKey, targetModel, endpoint, podIP, engine string, podDiscovery bool, tok tokenizer.Tokenizer, pods []*v1.Pod) (tokenizer.Tokenizer, addTokenizerOutcome) {
+// addTokenizerEntryLocked inserts tok into the pool while holding p.mu and
+// returns any discarded/replaced/evicted tokenizer for the caller to close
+// after releasing p.mu.
+func (p *TokenizerPool) addTokenizerEntryLocked(poolKey, targetModel, endpoint, podIP, engine string, podDiscovery bool, tok tokenizer.Tokenizer, pods []*v1.Pod) (tokenizer.Tokenizer, addTokenizerOutcome, tokenizer.Tokenizer) {
 	// Double-check: another goroutine might have created it while we were checking health
 	if podDiscovery {
 		if existing, ok := p.lookupPodDiscoveryTokenizerLocked(targetModel, pods); ok {
-			if closer, ok := tok.(interface{ Close() error }); ok {
-				_ = closer.Close()
-			}
-			return existing, tokenizerAlreadyPresent
+			return existing, tokenizerAlreadyPresent, tok
 		}
 	}
 	entry, exists := p.tokenizers[poolKey]
 	if exists && entry.usableForTarget(pods, targetModel) {
 		// Another goroutine beat us to it, use theirs and discard ours
 		entry.lastUsed = time.Now()
-		// Close the tokenizer we just created since we won't use it
-		if closer, ok := tok.(interface{ Close() error }); ok {
-			_ = closer.Close()
-		}
-		return entry.tokenizer, tokenizerAlreadyPresent
+		return entry.tokenizer, tokenizerAlreadyPresent, tok
 	}
 
+	var discarded tokenizer.Tokenizer
 	// Another model may have filled the last slot during the health check.
+	// Only evict when removing one unhealthy entry is guaranteed to free a slot
+	// (len == maxSize && maxSize > 0); reject over-capacity without mutating.
 	if !exists && len(p.tokenizers) >= p.config.MaxTokenizersPerPool {
-		if closer, ok := tok.(interface{ Close() error }); ok {
-			_ = closer.Close()
+		if p.config.MaxTokenizersPerPool <= 0 || len(p.tokenizers) > p.config.MaxTokenizersPerPool {
+			return p.config.DefaultTokenizer, tokenizerPoolFull, tok
 		}
-		return p.config.DefaultTokenizer, tokenizerPoolFull
+		victimTok, evicted := p.evictOneUnhealthyEntryLocked()
+		if !evicted {
+			return p.config.DefaultTokenizer, tokenizerPoolFull, tok
+		}
+		discarded = victimTok
 	}
 	if exists {
 		// The existing entry is unhealthy or its pod has left; usable entries returned above under this same lock.
-		if closer, ok := entry.tokenizer.(interface{ Close() error }); ok {
-			_ = closer.Close()
-		}
+		discarded = entry.tokenizer
 	}
 
 	// Add to pool
@@ -598,7 +612,76 @@ func (p *TokenizerPool) addTokenizerEntryLocked(poolKey, targetModel, endpoint, 
 
 	p.setActiveTokenizers(float64(len(p.tokenizers)))
 	p.incTokenizerCreationSuccesses()
-	return tok, tokenizerAdded
+	return tok, tokenizerAdded, discarded
+}
+
+func closeTokenizer(tok tokenizer.Tokenizer) {
+	if closer, ok := tok.(interface{ Close() error }); ok {
+		if err := closer.Close(); err != nil {
+			klog.Errorf("Error closing tokenizer: %v", err)
+		}
+	}
+}
+
+// isEvictableUnhealthyLocked defines the single eviction-eligibility rule used
+// by both pre-probe reservation and post-probe commit. Entries currently being
+// refreshed via p.creating are skipped so in-place recovery is not preempted.
+// Caller must hold p.mu.
+func (p *TokenizerPool) isEvictableUnhealthyLocked(key string, entry *tokenizerEntry) bool {
+	if entry == nil || entry.healthStatus {
+		return false
+	}
+	if _, creating := p.creating[key]; creating {
+		return false
+	}
+	return true
+}
+
+// canAdmitCreationLocked reports whether a new-key request may proceed when
+// the pool is at capacity. When busy is true (same entryKey already creating),
+// any evictable unhealthy entry allows the caller to wait for the shared probe;
+// when busy is false, an unreserved evictable unhealthy slot is required so at
+// most one concurrent probe is started per evictable unhealthy entry.
+// Caller must hold p.mu.
+func (p *TokenizerPool) canAdmitCreationLocked(busy bool) bool {
+	maxSize := p.config.MaxTokenizersPerPool
+	if maxSize <= 0 || len(p.tokenizers) != maxSize {
+		return false
+	}
+	evictable := 0
+	for k, entry := range p.tokenizers {
+		if !p.isEvictableUnhealthyLocked(k, entry) {
+			continue
+		}
+		evictable++
+		if busy || evictable > p.evictionsInFlight {
+			return true
+		}
+	}
+	return false
+}
+
+// evictOneUnhealthyEntryLocked detaches the least-recently-used evictable
+// unhealthy entry and returns its tokenizer for closing outside p.mu.
+// Caller must hold p.mu.
+func (p *TokenizerPool) evictOneUnhealthyEntryLocked() (tokenizer.Tokenizer, bool) {
+	var victimKey string
+	var victim *tokenizerEntry
+	for k, entry := range p.tokenizers {
+		if !p.isEvictableUnhealthyLocked(k, entry) {
+			continue
+		}
+		if victim == nil || entry.lastUsed.Before(victim.lastUsed) {
+			victimKey = k
+			victim = entry
+		}
+	}
+	if victim == nil {
+		return nil, false
+	}
+	delete(p.tokenizers, victimKey)
+	klog.V(4).Infof("Evicted unhealthy tokenizer %s to free pool slot", victimKey)
+	return victim.tokenizer, true
 }
 
 // createRetryBackoff is how long an endpoint that failed is left alone. It
