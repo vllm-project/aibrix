@@ -92,29 +92,15 @@ func (k *kvSyncPrefixCacheRouter) indexContext(model string) (string, int64) {
 	return model, -1
 }
 
-// requestIndexContext is indexContext for one request: it also scopes the
-// context by the request's cache_salt when the model's pods run SGLang, which
-// keys its radix tree by the salt and names it in each BlockStored event (see
-// syncindexer.CacheSaltedLoraID). vLLM's salt is handled in the hash instead
-// (see hashedCacheSalt), so its requests keep the unsalted context.
-func (k *kvSyncPrefixCacheRouter) requestIndexContext(ctx *types.RoutingContext, model string, readyPodList types.PodList) (string, int64) {
+// requestIndexContext resolves cache_salt once per lookup. SGLang scopes the
+// index context by salt, while vLLM includes it in the first block's hash.
+func (k *kvSyncPrefixCacheRouter) requestIndexContext(ctx *types.RoutingContext, model string, readyPodList types.PodList) (string, int64, string) {
 	indexModel, loraID := k.indexContext(model)
-	if salt := requestCacheSalt(ctx); salt != "" && k.runsOnSGLang(ctx.Model, readyPodList.All()) {
-		loraID = syncindexer.CacheSaltedLoraID(loraID, salt)
+	salt := requestCacheSalt(ctx)
+	if salt != "" && k.runsOnSGLang(ctx.Model, readyPodList.All()) {
+		return indexModel, syncindexer.CacheSaltedLoraID(loraID, salt), ""
 	}
-	return indexModel, loraID
-}
-
-// hashedCacheSalt returns the request's cache_salt when the model's pods are not
-// SGLang, else "". vLLM keys a prompt's first block by the salt and publishes it
-// in that block's extra_keys, where the index folds it into the block's hash, so
-// the request's first block must be hashed with it too.
-func (k *kvSyncPrefixCacheRouter) hashedCacheSalt(ctx *types.RoutingContext, pods []*v1.Pod) string {
-	salt := requestCacheSalt(ctx.ReqBody)
-	if salt == "" || k.runsOnSGLang(ctx.Model, pods) {
-		return ""
-	}
-	return salt
+	return indexModel, loraID, salt
 }
 
 // runsOnSGLang reports whether model runs on SGLang. A configured tokenizer
@@ -186,8 +172,8 @@ func (k *kvSyncPrefixCacheRouter) PostRouteUpdate(ctx *types.RoutingContext, rea
 	if k.syncIndexer == nil {
 		return fmt.Errorf("sync indexer not available for KV sync routing")
 	}
-	indexModel, loraID := k.requestIndexContext(ctx, modelName, readyPodList)
-	_, prefixHashes := k.matchPrefixList(ctx, readyPodList, tokens, indexModel, loraID, false)
+	indexModel, loraID, hashSalt := k.requestIndexContext(ctx, modelName, readyPodList)
+	_, prefixHashes := k.matchPrefixList(ctx, readyPodList, tokens, indexModel, loraID, hashSalt, false)
 	if len(prefixHashes) == 0 {
 		return nil
 	}
@@ -226,7 +212,7 @@ func (k *kvSyncPrefixCacheRouter) matchForCandidates(ctx *types.RoutingContext, 
 		modelName, _ = constants.ModelNameFromMetadata(pods[0].Labels, pods[0].Annotations)
 	}
 
-	indexModel, loraID := k.requestIndexContext(ctx, modelName, readyPodList)
+	indexModel, loraID, hashSalt := k.requestIndexContext(ctx, modelName, readyPodList)
 
 	tokens, err := k.tokenize(ctx, readyPodList)
 	if err != nil {
@@ -236,7 +222,7 @@ func (k *kvSyncPrefixCacheRouter) matchForCandidates(ctx *types.RoutingContext, 
 	if k.syncIndexer == nil {
 		return nil, fmt.Errorf("sync indexer not available for KV sync routing")
 	}
-	matchedPods, _ := k.matchPrefixList(ctx, readyPodList, tokens, indexModel, loraID, true)
+	matchedPods, _ := k.matchPrefixList(ctx, readyPodList, tokens, indexModel, loraID, hashSalt, true)
 	return matchedPods, nil
 }
 
@@ -250,7 +236,7 @@ func (k *kvSyncPrefixCacheRouter) scoreAll(ctx *types.RoutingContext, readyPodLi
 		modelName, _ = constants.ModelNameFromMetadata(pods[0].Labels, pods[0].Annotations)
 	}
 
-	indexModel, loraID := k.requestIndexContext(ctx, modelName, readyPodList)
+	indexModel, loraID, hashSalt := k.requestIndexContext(ctx, modelName, readyPodList)
 
 	tokens, err := k.tokenize(ctx, readyPodList)
 	if err != nil {
@@ -260,7 +246,7 @@ func (k *kvSyncPrefixCacheRouter) scoreAll(ctx *types.RoutingContext, readyPodLi
 	if k.syncIndexer == nil {
 		return nil, nil, fmt.Errorf("sync indexer not available for KV sync routing")
 	}
-	matchedPods, _ := k.matchPrefixList(ctx, readyPodList, tokens, indexModel, loraID, remember)
+	matchedPods, _ := k.matchPrefixList(ctx, readyPodList, tokens, indexModel, loraID, hashSalt, remember)
 
 	if len(matchedPods) > 0 {
 		for i, pod := range pods {
@@ -561,7 +547,7 @@ func (k *kvSyncPrefixCacheRouter) Route(ctx *types.RoutingContext, readyPodList 
 		}
 	}()
 
-	indexModel, loraID := k.requestIndexContext(ctx, modelName, readyPodList)
+	indexModel, loraID, hashSalt := k.requestIndexContext(ctx, modelName, readyPodList)
 
 	tokens, err := k.tokenize(ctx, readyPodList)
 	if err != nil {
@@ -576,7 +562,7 @@ func (k *kvSyncPrefixCacheRouter) Route(ctx *types.RoutingContext, readyPodList 
 		recordRoutingError(modelName, "sync_indexer_unavailable", true)
 		return "", fmt.Errorf("sync indexer not available for KV sync routing")
 	}
-	matchedPods, prefixHashes = k.matchPrefixList(ctx, readyPodList, tokens, indexModel, loraID, false)
+	matchedPods, prefixHashes = k.matchPrefixList(ctx, readyPodList, tokens, indexModel, loraID, hashSalt, false)
 
 	podRequestCount := routeutil.RequestCounts(ctx, k.cache, readyPods)
 
