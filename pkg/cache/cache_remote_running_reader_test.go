@@ -18,6 +18,7 @@ package cache
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -35,6 +36,7 @@ import (
 
 	"github.com/vllm-project/aibrix/pkg/constants"
 	"github.com/vllm-project/aibrix/pkg/metrics"
+	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 )
 
@@ -138,7 +140,7 @@ type readerUnderTest struct {
 	reader *remoteRunningReader
 }
 
-// newReaderUnderTest builds a store on miniredis with the reader on and the fake clock, and marks
+// newReaderUnderTest builds a store on miniredis with a reader and fake clock, and marks
 // gw-a and gw-b live. The tests drive sweeps by calling sweep, so nothing runs in the background.
 func newReaderUnderTest(t *testing.T) *readerUnderTest {
 	t.Helper()
@@ -146,7 +148,7 @@ func newReaderUnderTest(t *testing.T) *readerUnderTest {
 	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = client.Close() })
 	clk := newFakeClock()
-	store := &Store{redisClient: client, snapshotClock: clk.now}
+	store := &Store{redisClient: client, clock: clk.now}
 	r := newRemoteRunningReader(store, testReaderInterval)
 	store.remoteRunningReader.Store(r)
 	u := &readerUnderTest{store: store, client: client, clk: clk, reader: r}
@@ -191,65 +193,8 @@ func addTestReadyMetaPod(t *testing.T, store *Store, name string) *v1.Pod {
 	return pod
 }
 
-// Explicit opt-out: no reader exists, so GetPodsRunningRequestsApprox and the gauge take the
-// other gateways' counts from the snapshot, the request path sends the same commands and
-// publishes nothing, and nothing reads aibrix:rrq in the background.
-func TestRemoteRunningReader_OffKeepsSnapshotPath(t *testing.T) {
-	t.Setenv(remoteRunningReaderEnabledEnv, "false")
-	mr := miniredis.RunT(t)
-	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() { _ = client.Close() })
-	counter := &commandCounter{}
-	client.AddHook(counter)
-	clk := newFakeClock()
-	store := &Store{redisClient: client, snapshotClock: clk.now}
-
-	stopCh := make(chan struct{})
-	t.Cleanup(func() { close(stopCh) })
-	initRemoteRunningReader(store, stopCh)
-	require.Nil(t, store.remoteRunningReader.Load(), "the reader must not start with the switch off")
-	require.Empty(t, counter.snapshot(), "the reader must send no Redis command with the switch off")
-
-	pod := addTestMetaPod(t, store, testPodName)
-	metaPod, _ := store.metaPods.Load(utils.GeneratePodKey(testNamespace, testPodName))
-	atomic.StoreInt32(&metaPod.runningRequests, 1)
-
-	// Before the first snapshot the gauge is not set, as on main.
-	store.syncRunningRequestsGlobally(metaPod)
-	_, ok := metaPod.Metrics.Load(metrics.RealtimeNumRequestsRunning)
-	require.False(t, ok, "the gauge must wait for the first snapshot with the switch off")
-
-	// aibrix:rrq holds 40 for another live gateway, the snapshot 2: only the snapshot counts.
-	require.NoError(t, client.ZAdd(context.Background(), runningRequestsGatewaysKey,
-		redis.Z{Score: float64(time.Now().UnixMilli()), Member: "gw-a"}).Err())
-	require.NoError(t, client.HSet(context.Background(), runningRequestsKey(testNamespace, testPodName), "gw-a", "40").Err())
-	snapKey := gatewayPodSnapshotKey("gw-remote", testNamespace, testPodName)
-	raw := map[string]map[string]string{snapKey: {
-		"gateway_instance_id": "gw-remote", "namespace": testNamespace, "pod_name": testPodName, "requests_running": "2",
-	}}
-	store.gatewayRemoteRunning.Store(remoteRunningByPod(raw, map[string]time.Time{snapKey: clk.now()}, gatewayPodName))
-	require.Equal(t, int64(3), approxRunning(store, pod))
-	store.syncRunningRequestsGlobally(metaPod)
-	got, ok := metaPod.Metrics.Load(metrics.RealtimeNumRequestsRunning)
-	require.True(t, ok)
-	require.Equal(t, 3.0, got.Value.GetSimpleValue())
-
-	// The snapshot keeps its own 1 s limit.
-	clk.advance(remoteRunningMaxAge + time.Nanosecond)
-	require.Equal(t, int64(1), approxRunning(store, pod))
-
-	before := counter.snapshot()
-	counts := store.readPodsRunningRequests([]*v1.Pod{pod})
-	require.Equal(t, int64(41), counts[utils.GeneratePodKey(testNamespace, testPodName)])
-	require.Equal(t, map[string]int{"zrangebyscore": 1, "hgetall": 1}, counter.since(before))
-}
-
-// Default (env unset/empty): initRemoteRunningReader starts the reader whenever Redis is
-// configured, stays a no-op without Redis, and still fails closed on opt-out aliases or invalid
-// values.
 func TestRemoteRunningReader_DefaultEnablesReader(t *testing.T) {
 	t.Run("starts with default interval when unset", func(t *testing.T) {
-		t.Setenv(remoteRunningReaderEnabledEnv, "")
 		t.Setenv(remoteRunningReaderIntervalEnv, "")
 
 		mr := miniredis.RunT(t)
@@ -280,26 +225,13 @@ func TestRemoteRunningReader_DefaultEnablesReader(t *testing.T) {
 	})
 
 	t.Run("no-op without redis", func(t *testing.T) {
-		t.Setenv(remoteRunningReaderEnabledEnv, "")
 		store := &Store{}
 		initRemoteRunningReader(store, nil)
 		require.Nil(t, store.remoteRunningReader.Load())
 	})
-
-	for _, raw := range []string{"off", "no", "disabled", "invalid", "   "} {
-		t.Run("opt-out or invalid "+raw, func(t *testing.T) {
-			t.Setenv(remoteRunningReaderEnabledEnv, raw)
-			store := &Store{redisClient: newTestRunningRequestsClient(t)}
-			stopCh := make(chan struct{})
-			t.Cleanup(func() { close(stopCh) })
-			initRemoteRunningReader(store, stopCh)
-			require.Nil(t, store.remoteRunningReader.Load(), "raw=%q must leave reader disabled", raw)
-		})
-	}
 }
 
-// The interval is read from the environment at startup when the switch is enabled.
-func TestRemoteRunningReader_OnReadsInterval(t *testing.T) {
+func TestRemoteRunningReader_ReadsInterval(t *testing.T) {
 	for _, tc := range []struct {
 		interval string
 		want     time.Duration
@@ -313,7 +245,6 @@ func TestRemoteRunningReader_OnReadsInterval(t *testing.T) {
 		{"250", time.Second},
 	} {
 		t.Run(tc.interval, func(t *testing.T) {
-			t.Setenv(remoteRunningReaderEnabledEnv, "true")
 			t.Setenv(remoteRunningReaderIntervalEnv, tc.interval)
 			store := &Store{redisClient: newTestRunningRequestsClient(t)}
 			stopCh := make(chan struct{})
@@ -327,57 +258,8 @@ func TestRemoteRunningReader_OnReadsInterval(t *testing.T) {
 	}
 
 	storeNoRedis := &Store{}
-	t.Setenv(remoteRunningReaderEnabledEnv, "true")
 	initRemoteRunningReader(storeNoRedis, nil)
 	require.Nil(t, storeNoRedis.remoteRunningReader.Load(), "no reader without Redis")
-}
-
-// parseRemoteRunningReaderEnabled trims whitespace, accepts common operator false spellings
-// (off, no, n, disabled, disable), and fails closed (false, valid=false) on unrecognized values
-// regardless of whether defaultValue is false or true.
-func TestParseRemoteRunningReaderEnabled(t *testing.T) {
-	for _, def := range []bool{false, true} {
-		enabled, valid := parseRemoteRunningReaderEnabled("", def)
-		require.True(t, valid)
-		require.Equal(t, def, enabled)
-	}
-
-	for _, raw := range []string{
-		"true", "True", "TRUE", "1", "t", "T", "yes", "YES", "y", "Y",
-		"on", "ON", "enable", "enabled", "ENABLED", " true\n", "\ton ",
-	} {
-		for _, def := range []bool{false, true} {
-			enabled, valid := parseRemoteRunningReaderEnabled(raw, def)
-			require.True(t, valid, "raw=%q def=%v", raw, def)
-			require.True(t, enabled, "raw=%q def=%v", raw, def)
-		}
-	}
-
-	for _, raw := range []string{
-		"false", "False", "FALSE", "0", "f", "F", "no", "NO", "n", "N",
-		"off", "OFF", "disable", "disabled", "DISABLED", " false ", "false\n", "\toff\n",
-	} {
-		for _, def := range []bool{false, true} {
-			enabled, valid := parseRemoteRunningReaderEnabled(raw, def)
-			require.True(t, valid, "raw=%q def=%v", raw, def)
-			require.False(t, enabled, "raw=%q def=%v", raw, def)
-		}
-	}
-
-	for _, raw := range []string{"off", "no", "false\n"} {
-		t.Setenv(remoteRunningReaderEnabledEnv, raw)
-		require.False(t, loadRemoteRunningReaderEnabled(true), "%q must disable the reader", raw)
-	}
-
-	for _, invalid := range []string{"  \t\n ", "maybe", "tru", "fals", "2", "-1"} {
-		for _, def := range []bool{false, true} {
-			enabled, valid := parseRemoteRunningReaderEnabled(invalid, def)
-			require.False(t, valid, "raw=%q def=%v must be rejected", invalid, def)
-			require.False(t, enabled, "raw=%q def=%v must fail closed", invalid, def)
-		}
-		t.Setenv(remoteRunningReaderEnabledEnv, invalid)
-		require.False(t, loadRemoteRunningReaderEnabled(true), "invalid %q must fail closed even when default is true", invalid)
-	}
 }
 
 // A sweep sums, per pod, the live gateways' positive integer counts other than this gateway's,
@@ -466,14 +348,16 @@ func TestRemoteRunningReader_PartialSweepKeepsUnreadPodsAging(t *testing.T) {
 
 	// The second batch runs into the deadline; the batch before it is read.
 	tail := remoteRunningReaderBatchSize + 50
-	hook := &tailTimeoutHook{
-		tailKey: runningRequestsKey(testNamespace, readerPodName(tail)),
-		slow:    make(chan struct{}),
-		release: make(chan struct{}),
-	}
-	u.client.AddHook(hook)
-	t.Cleanup(func() { close(hook.release) })
-	close(hook.slow)
+	tailKey := runningRequestsKey(testNamespace, readerPodName(tail))
+	u.client.AddHook(&pipelineHook{before: func(ctx context.Context, cmds []redis.Cmder) error {
+		for _, cmd := range cmds {
+			if cmd.Name() == "hgetall" && len(cmd.Args()) > 1 && cmd.Args()[1] == tailKey {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+		}
+		return nil
+	}})
 	for i := range n {
 		u.setRRQ(t, readerPodName(i), map[string]any{"gw-a": "0"})
 	}
@@ -565,7 +449,7 @@ func TestRemoteRunningReader_RequestPathRefreshesWithoutExtraCommands(t *testing
 	before := counter.snapshot()
 	counts, _ := u.store.readPodsSharedRoutingState(pods, true)
 	require.Equal(t, int64(9), counts[utils.GeneratePodKey(testNamespace, "a")], "the exact total is unchanged")
-	// One ZRANGEBYSCORE plus an rrq and a decode-ledger HGETALL per pod, as with the reader off.
+	// One ZRANGEBYSCORE plus an rrq and a decode-ledger HGETALL per pod.
 	require.Equal(t, map[string]int{"zrangebyscore": 1, "hgetall": 6}, counter.since(before))
 	for pod, want := range map[string]int64{"a": 7, "b": 1, "c": 0} {
 		e, ok := u.entry(pod)
@@ -813,61 +697,137 @@ func TestRemoteRunningReader_StartupBeforeFirstSweep(t *testing.T) {
 	require.Equal(t, 2.0, got.Value.GetSimpleValue())
 }
 
-// With the reader on, initGatewaySnapshotSync still writes this gateway's aibrix:pod:* hashes
-// so reader-off gateways in a mixed rollout keep reading them, while skipping its own SCAN and
-// cross-gateway HGETALL read phase.
-func TestRemoteRunningReader_SkipsSnapshotReadAndMixedFleet(t *testing.T) {
-	mr := miniredis.RunT(t)
-	clientOn := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	clientOff := redis.NewClient(&redis.Options{Addr: mr.Addr()})
-	t.Cleanup(func() {
-		_ = clientOn.Close()
-		_ = clientOff.Close()
-	})
-	counterOn := &commandCounter{}
-	clientOn.AddHook(counterOn)
+func TestRemoteRunningReader_IgnoresLegacySnapshots(t *testing.T) {
+	u := newReaderUnderTest(t)
+	pod := addTestReadyMetaPod(t, u.store, testPodName)
+	u.setRRQ(t, testPodName, map[string]any{"gw-a": 4})
+	require.NoError(t, u.client.HSet(context.Background(), "aibrix:pod:gw-a:default:pod-a", "requests_running", 99).Err())
+	counter := &commandCounter{}
+	u.client.AddHook(counter)
+	u.reader.sweep()
+	require.Equal(t, int64(4), approxRunning(u.store, pod))
+	require.Equal(t, map[string]int{"zrangebyscore": 1, "hgetall": 1}, counter.snapshot())
+}
 
-	clk := newFakeClock()
-	storeOn := &Store{redisClient: clientOn, snapshotClock: clk.now}
-	storeOff := &Store{redisClient: clientOff, snapshotClock: clk.now}
-
-	podOn := addTestReadyMetaPod(t, storeOn, testPodName)
-	metaOn, _ := storeOn.metaPods.Load(utils.GeneratePodKey(testNamespace, testPodName))
-	atomic.StoreInt32(&metaOn.runningRequests, 2)
-
-	podOff := addTestReadyMetaPod(t, storeOff, testPodName)
-	metaOff, _ := storeOff.metaPods.Load(utils.GeneratePodKey(testNamespace, testPodName))
-	atomic.StoreInt32(&metaOff.runningRequests, 5)
-
-	// Simulate the reader-off gateway's running count in aibrix:rrq alongside its heartbeat.
-	require.NoError(t, clientOff.ZAdd(context.Background(), runningRequestsGatewaysKey,
-		redis.Z{Score: float64(time.Now().UnixMilli()), Member: "gw-off"}).Err())
-	require.NoError(t, clientOff.HSet(context.Background(), runningRequestsKey(testNamespace, testPodName), "gw-off", "5").Err())
-
-	t.Setenv(remoteRunningReaderEnabledEnv, "true")
+// The gateway no longer writes the legacy aibrix:pod:* snapshot hashes (#3442). Run the reader, the
+// liveness heartbeat and one request's increment and decrement against Redis, and check that no
+// such key appears while the aibrix:rrq:* keys do.
+func TestRemoteRunningReader_GatewayWritesNoLegacySnapshotKeys(t *testing.T) {
+	const (
+		modelName = "test-model"
+		namespace = "default"
+		podName   = "decode-0"
+		requestID = "req-no-legacy-snapshot"
+	)
 	t.Setenv(remoteRunningReaderIntervalEnv, "100ms")
+	client := newTestRunningRequestsClient(t)
+	cache := NewForTest()
+	cache.redisClient = client
+	pod := requestTrackerTestPod(podName, namespace, modelName, "10.0.0.1")
+	cache.addPod(pod)
+
 	stopCh := make(chan struct{})
-	t.Cleanup(func() { close(stopCh) })
+	stop := sync.OnceFunc(func() { close(stopCh) })
+	t.Cleanup(stop) // the reader also exits when an assertion below fails
+	initRemoteRunningReader(cache, stopCh)
+	cache.heartbeatRunningRequestsLiveness()
 
-	origPodName := gatewayPodName
-	defer func() { gatewayPodName = origPodName }()
-
-	gatewayPodName = "gw-on"
-	initRemoteRunningReader(storeOn, stopCh)
-	initGatewaySnapshotSync(storeOn, stopCh)
-
-	gatewayPodName = "gw-off"
-	initGatewaySnapshotSync(storeOff, stopCh)
-
+	routingCtx := types.NewRoutingContext(context.Background(), "least-request", modelName, "", requestID, "")
+	routingCtx.SetTargetPod(pod)
+	traceTerm := cache.AddRequestCount(routingCtx, requestID, modelName)
+	key := runningRequestsKey(namespace, podName)
 	require.Eventually(t, func() bool {
-		return approxRunning(storeOff, podOff) == 7 && approxRunning(storeOn, podOn) == 7
-	}, 2*time.Second, 20*time.Millisecond, "reader-on and reader-off gateways must see each other's running counts")
+		v, err := client.HGet(context.Background(), key, runningRequestsGatewayInstanceID).Result()
+		return err == nil && v == "1"
+	}, time.Second, 5*time.Millisecond)
+	cache.DoneRequestCount(routingCtx, requestID, modelName, traceTerm)
+	require.Eventually(t, func() bool {
+		v, err := client.HGet(context.Background(), key, runningRequestsGatewayInstanceID).Result()
+		return err == nil && v == "0"
+	}, time.Second, 5*time.Millisecond)
 
-	cmds := counterOn.snapshot()
-	require.Zero(t, cmds["scan"], "reader-on gateway must skip snapshot SCAN")
-	require.Greater(t, cmds["hset"], 0, "reader-on gateway must keep writing its aibrix:pod:* snapshots")
-	require.Nil(t, storeOn.gatewaySnapshotCache.Load())
-	require.Nil(t, storeOn.gatewayRemoteRunning.Load())
+	// Wait for the reader to read the pod, and then to refresh it, so that a sweep has run in full.
+	reader := cache.remoteRunningReader.Load()
+	require.NotNil(t, reader)
+	podKey := utils.GeneratePodKey(namespace, podName)
+	var first *remoteRunningEntry
+	require.Eventually(t, func() bool {
+		first, _ = reader.entries.Load(podKey)
+		return first != nil
+	}, 2*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool {
+		e, ok := reader.entries.Load(podKey)
+		return ok && e.readAt.After(first.readAt)
+	}, 2*time.Second, 10*time.Millisecond)
+	stop()
+
+	legacy, err := client.Keys(context.Background(), "aibrix:pod:*").Result()
+	require.NoError(t, err)
+	require.Empty(t, legacy)
+	live, err := client.Keys(context.Background(), runningRequestsKeyPrefix+":*").Result()
+	require.NoError(t, err)
+	require.Contains(t, live, key, "the request path still keeps the aibrix:rrq hash")
+	require.Contains(t, live, runningRequestsGatewaysKey, "the heartbeat still keeps the live gateway set")
+}
+
+// A sweep that cannot read the live gateways, or cannot read every pod, logs it at Error level
+// through the rate-limited log: once per interval for each kind of failure, with the number of
+// repeats it swallowed.
+func TestRemoteRunningReader_SweepLogsFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fail func(u *readerUnderTest)
+		want string
+	}{
+		{
+			name: "live gateways",
+			fail: func(u *readerUnderTest) {
+				u.client.AddHook(&cmdHook{before: func(_ context.Context, cmd redis.Cmder) error {
+					if cmd.Name() == "zrangebyscore" {
+						return errors.New("redis down")
+					}
+					return nil
+				}})
+			},
+			want: "cannot read the live gateways",
+		},
+		{
+			name: "pod read",
+			fail: func(u *readerUnderTest) {
+				u.client.AddHook(&pipelineHook{before: func(_ context.Context, cmds []redis.Cmder) error {
+					if isSweepBatch(cmds) {
+						return errors.New("i/o timeout")
+					}
+					return nil
+				}})
+			},
+			want: "cannot read every pod",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := newReaderUnderTest(t)
+			addTestReadyMetaPod(t, u.store, testPodName)
+			var captured *capturedErrorLog
+			u.reader.errLog, captured = newCapturingErrorLog(remoteRunningReaderErrorLogInterval)
+			u.reader.errLog.now = u.clk.now
+			tc.fail(u)
+
+			u.reader.sweep()
+			lines := captured.snapshot()
+			require.Len(t, lines, 1)
+			require.Contains(t, lines[0].msg, tc.want)
+			require.Zero(t, lines[0].suppressed)
+
+			u.reader.sweep()
+			require.Len(t, captured.snapshot(), 1, "a repeat inside the interval is counted, not logged")
+
+			u.clk.advance(remoteRunningReaderErrorLogInterval)
+			u.reader.sweep()
+			lines = captured.snapshot()
+			require.Len(t, lines, 2)
+			require.Equal(t, 1, lines[1].suppressed, "the next line counts the repeat it swallowed")
+		})
+	}
 }
 
 // Closing stopCh during an in-flight sweep lets the sweep finish and exits run without waiting for
@@ -1119,34 +1079,21 @@ func TestRemoteRunningReader_SweepSkipsUnreadyPods(t *testing.T) {
 }
 
 // GetPodsRunningRequestsApprox must saturate instead of wrapping int64 when remote is math.MaxInt64
-// and local runningRequests is positive, on both the reader and snapshot paths.
+// and local runningRequests is positive.
 func TestGetPodsRunningRequestsApprox_SaturatesOverflow(t *testing.T) {
-	for _, withReader := range []bool{true, false} {
-		name := fmt.Sprintf("reader=%v", withReader)
-		t.Run(name, func(t *testing.T) {
-			clk := newFakeClock()
-			pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: testNamespace}}
-			store := &Store{snapshotClock: clk.now}
-			podKey := utils.GeneratePodKey(pod.Namespace, pod.Name)
-			mp := &Pod{Pod: pod, runningRequests: 1}
-			store.metaPods.Store(podKey, mp)
+	clk := newFakeClock()
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: testNamespace}}
+	store := &Store{clock: clk.now}
+	podKey := utils.GeneratePodKey(pod.Namespace, pod.Name)
+	mp := &Pod{Pod: pod, runningRequests: 1}
+	store.metaPods.Store(podKey, mp)
 
-			if withReader {
-				r := newRemoteRunningReader(store, time.Second)
-				r.publish(podKey, math.MaxInt64, clk.now())
-				store.remoteRunningReader.Store(r)
-			} else {
-				store.gatewayRemoteRunning.Store(&remoteRunningSnapshot{
-					entries: map[string][]remoteRunningEntry{
-						podKey: {{count: math.MaxInt64, readAt: clk.now()}},
-					},
-				})
-			}
+	r := newRemoteRunningReader(store, time.Second)
+	r.publish(podKey, math.MaxInt64, clk.now())
+	store.remoteRunningReader.Store(r)
 
-			got := store.GetPodsRunningRequestsApprox([]*v1.Pod{pod})
-			require.Equal(t, int64(math.MaxInt64), got[podKey])
-		})
-	}
+	got := store.GetPodsRunningRequestsApprox([]*v1.Pod{pod})
+	require.Equal(t, int64(math.MaxInt64), got[podKey])
 }
 
 // When a sweep skips recently refreshed pods and then times out after k batches, resumeAt must
@@ -1411,7 +1358,7 @@ func BenchmarkRemoteRunningReader_Sweep(b *testing.B) {
 				clk := newFakeClock()
 				store := NewWithPodsForTest(pods, "m")
 				store.redisClient = subClient
-				store.snapshotClock = clk.now
+				store.clock = clk.now
 				counter := &commandCounter{}
 				subClient.AddHook(counter)
 
@@ -1441,4 +1388,183 @@ func BenchmarkRemoteRunningReader_Sweep(b *testing.B) {
 			})
 		}
 	}
+}
+
+const (
+	testPodName   = "pod-a"
+	testNamespace = "default"
+)
+
+func TestGetPodsRunningRequestsApproxAddsRemoteCount(t *testing.T) {
+	store := &Store{}
+	pod := &Pod{Pod: &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "a", Namespace: "ns"}}}
+	atomic.StoreInt32(&pod.runningRequests, 4)
+	store.metaPods.Store("ns/a", pod)
+	clk := newFakeClock()
+	store.clock = clk.now
+	reader := newRemoteRunningReader(store, time.Second)
+	store.remoteRunningReader.Store(reader)
+	reader.publish("ns/a", 2, clk.now())
+	require.Equal(t, int64(6), store.GetPodsRunningRequestsApprox([]*v1.Pod{pod.Pod})["ns/a"])
+	// This gateway's own count is read live, not from what it last wrote to Redis.
+	atomic.StoreInt32(&pod.runningRequests, 9)
+	require.Equal(t, int64(11), store.GetPodsRunningRequestsApprox([]*v1.Pod{pod.Pod})["ns/a"])
+	clk.advance(reader.maxAge + time.Nanosecond)
+	require.Equal(t, int64(9), store.GetPodsRunningRequestsApprox([]*v1.Pod{pod.Pod})["ns/a"])
+}
+
+func TestGetPodRunningRequestsApproxMatchesBatch(t *testing.T) {
+	store := &Store{}
+	pod := &Pod{Pod: &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "a", Namespace: "ns"}}}
+	atomic.StoreInt32(&pod.runningRequests, 4)
+	store.metaPods.Store("ns/a", pod)
+	clk := newFakeClock()
+	store.clock = clk.now
+	reader := newRemoteRunningReader(store, time.Second)
+	store.remoteRunningReader.Store(reader)
+	reader.publish("ns/a", 2, clk.now())
+
+	got, ok := store.GetPodRunningRequestsApprox(pod.Pod)
+	require.True(t, ok)
+	require.Equal(t, int64(6), got)
+
+	gotByKey, ok := store.GetPodRunningRequestsApproxByKey("ns/a")
+	require.True(t, ok)
+	require.Equal(t, int64(6), gotByKey)
+
+	_, ok = store.GetPodRunningRequestsApproxByKey("")
+	require.False(t, ok)
+	_, ok = store.GetPodRunningRequestsApproxByKey("ns/missing")
+	require.False(t, ok)
+
+	_, ok = store.GetPodRunningRequestsApprox(nil)
+	require.False(t, ok)
+	_, ok = store.GetPodRunningRequestsApprox(&v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "missing", Namespace: "ns"}})
+	require.False(t, ok)
+}
+
+func TestGetPodsRunningRequestsApproxWithoutReader(t *testing.T) {
+	store := &Store{}
+	known := &Pod{Pod: &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "a", Namespace: "ns"}}}
+	atomic.StoreInt32(&known.runningRequests, 3)
+	store.metaPods.Store("ns/a", known)
+	unknown := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "b", Namespace: "ns"}}
+	require.Equal(t, map[string]int64{"ns/a": 3}, store.GetPodsRunningRequestsApprox([]*v1.Pod{known.Pod, unknown, nil}),
+		"without a reader it is this gateway's own count; pods the cache does not know are omitted")
+}
+
+// capturedErrorLog records what a rateLimitedErrorLog would have written at Error level.
+type capturedErrorLog struct {
+	mu    sync.Mutex
+	lines []capturedErrorLine
+}
+
+type capturedErrorLine struct {
+	msg        string
+	suppressed int
+}
+
+func (c *capturedErrorLog) emit(_ error, msg string, keysAndValues ...interface{}) {
+	line := capturedErrorLine{msg: msg}
+	for i := 0; i+1 < len(keysAndValues); i += 2 {
+		if keysAndValues[i] == "suppressedSinceLastLog" {
+			line.suppressed, _ = keysAndValues[i+1].(int)
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lines = append(c.lines, line)
+}
+
+func (c *capturedErrorLog) snapshot() []capturedErrorLine {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]capturedErrorLine(nil), c.lines...)
+}
+
+func newCapturingErrorLog(interval time.Duration) (*rateLimitedErrorLog, *capturedErrorLog) {
+	captured := &capturedErrorLog{}
+	l := newRateLimitedErrorLog(interval)
+	l.emit = captured.emit
+	return l, captured
+}
+
+// A failure that recurs every tick is logged once per interval, with a count of what it
+// stands for; different kinds of failure are limited independently, so one cannot hide another.
+func TestRateLimitedErrorLog(t *testing.T) {
+	now := time.Unix(1000, 0)
+	l, captured := newCapturingErrorLog(30 * time.Second)
+	l.now = func() time.Time { return now }
+	err := errors.New("boom")
+
+	l.log("scan", err, "scan failed")
+	l.log("scan", err, "scan failed")
+	l.log("scan", err, "scan failed")
+	l.log("read", err, "read failed")
+	require.Equal(t, []capturedErrorLine{{"scan failed", 0}, {"read failed", 0}}, captured.snapshot(),
+		"the first occurrence of each event is logged; repeats within the interval are not")
+
+	now = now.Add(29 * time.Second)
+	l.log("scan", err, "scan failed")
+	require.Len(t, captured.snapshot(), 2, "still inside the interval")
+
+	now = now.Add(time.Second)
+	l.log("scan", err, "scan failed")
+	lines := captured.snapshot()
+	require.Len(t, lines, 3)
+	require.Equal(t, capturedErrorLine{"scan failed", 3}, lines[2],
+		"the next line says how many occurrences were swallowed since the last one")
+}
+
+// The log's events map is shared by every caller, so concurrent use must neither race nor lose an
+// event: run it under -race, where an unguarded map write also crashes the test.
+func TestRateLimitedErrorLog_ConcurrentUse(t *testing.T) {
+	const (
+		goroutines = 8
+		events     = 5
+	)
+	l, captured := newCapturingErrorLog(time.Hour)
+	err := errors.New("boom")
+
+	var wg sync.WaitGroup
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				l.log(fmt.Sprintf("event-%d", i%events), err, "failed")
+			}
+		}()
+	}
+	wg.Wait()
+
+	lines := captured.snapshot()
+	require.Len(t, lines, events, "each event is logged once, however many goroutines raced to log it")
+	suppressed := 0
+	for _, line := range lines {
+		suppressed += line.suppressed
+	}
+	require.Zero(t, suppressed, "the suppressed count is carried by the next line, which never came")
+}
+
+func addTestMetaPod(t *testing.T, store *Store, name string) *v1.Pod {
+	t.Helper()
+	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace}}
+	store.metaPods.Store(utils.GeneratePodKey(testNamespace, name), &Pod{Pod: pod})
+	return pod
+}
+
+type fakeClock struct{ nanos atomic.Int64 }
+
+func newFakeClock() *fakeClock {
+	c := &fakeClock{}
+	c.nanos.Store(time.Now().UnixNano())
+	return c
+}
+
+func (c *fakeClock) now() time.Time          { return time.Unix(0, c.nanos.Load()) }
+func (c *fakeClock) advance(d time.Duration) { c.nanos.Add(int64(d)) }
+
+func approxRunning(store *Store, pod *v1.Pod) int64 {
+	return store.GetPodsRunningRequestsApprox([]*v1.Pod{pod})[utils.GeneratePodKey(pod.Namespace, pod.Name)]
 }

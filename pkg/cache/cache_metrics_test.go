@@ -447,14 +447,14 @@ func TestSyncRunningRequestsGloballyExportsGauge(t *testing.T) {
 			}
 
 			pod.runningRequests = 1
-			store.gatewayRemoteRunning.Store(&remoteRunningSnapshot{
-				entries: map[string][]remoteRunningEntry{podKey: {{count: 2, readAt: time.Now()}}},
-			})
+			reader := newRemoteRunningReader(store, time.Second)
+			store.remoteRunningReader.Store(reader)
+			reader.publish(podKey, 2, time.Now())
 			store.syncRunningRequestsGlobally(pod)
 			checkGauge(3)
 
 			pod.runningRequests = 0
-			store.gatewayRemoteRunning.Store(&remoteRunningSnapshot{})
+			reader.publish(podKey, 0, time.Now().Add(time.Nanosecond))
 			store.syncRunningRequestsGlobally(pod)
 			checkGauge(0)
 		})
@@ -480,7 +480,7 @@ func TestSyncRunningRequestsGloballyExportsGaugeRemoteReader(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			store := &Store{snapshotClock: func() time.Time { return now }}
+			store := &Store{clock: func() time.Time { return now }}
 			pod := runningRequestsTestPod("inference", "running-reader-gauge-test-"+tt.name)
 			const modelName = "reader-model"
 			pod.Labels = map[string]string{constants.ModelLabelName: modelName}
@@ -489,11 +489,6 @@ func TestSyncRunningRequestsGloballyExportsGaugeRemoteReader(t *testing.T) {
 			store.metaPods.Store(podKey, pod)
 			handler := runningRequestsMetricsHandler(t, store)
 
-			// The reader must take precedence over a conflicting snapshot, even
-			// while the pod is unread and the gauge must not be emitted.
-			store.gatewayRemoteRunning.Store(&remoteRunningSnapshot{
-				entries: map[string][]remoteRunningEntry{podKey: {{count: 99, readAt: now}}},
-			})
 			reader := newRemoteRunningReader(store, time.Second)
 			store.remoteRunningReader.Store(reader)
 			if tt.seen {

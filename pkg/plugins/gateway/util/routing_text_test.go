@@ -19,12 +19,15 @@ package util
 import (
 	"encoding/base64"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/vllm-project/aibrix/pkg/constants"
 )
 
 func buildPrompt(body string) PromptText {
@@ -417,7 +420,7 @@ func TestPromptText_ConcurrentBuild(t *testing.T) {
 			for range 20 {
 				for name, body := range bodies {
 					got := b.Build("concurrent", body)
-					if got != want[name] {
+					if w := want[name]; got.Key != w.Key || got.Plain != w.Plain || !slices.Equal(got.Media, w.Media) {
 						t.Errorf("%s: concurrent Build differs from sequential", name)
 						return
 					}
@@ -549,5 +552,265 @@ func BenchmarkBuildPromptText(b *testing.B) {
 				_ = builder.Build("bench", body)
 			}
 		})
+	}
+}
+
+func mediaBuilder() *PromptTextBuilder {
+	cfg := DefaultPromptTextConfig()
+	cfg.MediaPartWeights = map[string]float64{"image_url": 0.25, "audio_url": 0.5, "video_url": 0.75}
+	return NewPromptTextBuilder(cfg)
+}
+
+func chatBody(messages string) string {
+	return `{"model":"m","messages":` + messages + `}`
+}
+
+func imagePart(url string) string {
+	return `{"type":"image_url","image_url":{"url":"` + url + `"}}`
+}
+
+func textPart(text string) string {
+	return `{"type":"text","text":"` + text + `"}`
+}
+
+// mediaSpans returns the key text of every media ref, after checking that the refs are in
+// order, do not overlap and each span one object.
+func mediaSpans(t *testing.T, p PromptText) []string {
+	t.Helper()
+	spans := make([]string, 0, len(p.Media))
+	prev := 0
+	for _, ref := range p.Media {
+		require.GreaterOrEqual(t, ref.Start, prev, "media refs must be in order and not overlap")
+		require.LessOrEqual(t, ref.End, len(p.Key))
+		span := p.Key[ref.Start:ref.End]
+		require.True(t, strings.HasPrefix(span, "{") && strings.HasSuffix(span, "}"), "media ref must span an object: %q", span)
+		spans = append(spans, span)
+		prev = ref.End
+	}
+	return spans
+}
+
+func TestPromptTextMedia_Offsets(t *testing.T) {
+	unweighted := DefaultPromptTextConfig()
+	unweighted.MediaPartWeights = nil
+	plainBuilder := NewPromptTextBuilder(unweighted)
+	const (
+		a = `{"image_url":{"url":"https://x.com/a.jpg"},"type":"image_url"}`
+		b = `{"image_url":{"url":"https://x.com/b.jpg"},"type":"image_url"}`
+		v = `{"type":"video_url","video_url":{"url":"https://x.com/v.mp4"}}`
+	)
+	video := `{"type":"video_url","video_url":{"url":"https://x.com/v.mp4"}}`
+	for _, tc := range []struct {
+		name, messages string
+		want           []string
+	}{
+		{"image only", `[{"role":"user","content":[` + imagePart("https://x.com/a.jpg") + `]}]`, []string{a}},
+		{"text then image", `[{"role":"user","content":[` + textPart("Analyze") + `,` + imagePart("https://x.com/a.jpg") + `]}]`, []string{a}},
+		{"two texts then image", `[{"role":"user","content":[` + textPart("one") + `,` + textPart("two") + `,` + imagePart("https://x.com/a.jpg") + `]}]`, []string{a}},
+		{"image text image", `[{"role":"user","content":[` + imagePart("https://x.com/a.jpg") + `,` + textPart("vs") + `,` + imagePart("https://x.com/b.jpg") + `]}]`, []string{a, b}},
+		{"text video text image", `[{"role":"user","content":[` + textPart("A") + `,` + video + `,` + textPart("B") + `,` + imagePart("https://x.com/b.jpg") + `]}]`, []string{v, b}},
+		{
+			"media in several messages",
+			`[{"role":"system","content":"sys"},{"role":"user","content":[` + textPart("A") + `,` + imagePart("https://x.com/a.jpg") + `]},{"role":"assistant","content":"cat"},{"role":"user","content":[` + textPart("B") + `,` + imagePart("https://x.com/b.jpg") + `]}]`,
+			[]string{a, b},
+		},
+		{"string-form URL", `[{"role":"user","content":[{"type":"image_url","image_url":"https://x.com/a.jpg"}]}]`, []string{`{"image_url":"https://x.com/a.jpg","type":"image_url"}`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := chatBody(tc.messages)
+			p := mediaBuilder().Build("test", []byte(body))
+			assert.Equal(t, tc.want, mediaSpans(t, p))
+			// Recording media does not change the key or the plain text.
+			plain := plainBuilder.Build("test", []byte(body))
+			assert.Equal(t, plain.Key, p.Key)
+			assert.Equal(t, plain.Plain, p.Plain)
+		})
+	}
+}
+
+func TestPromptTextMedia_NotRecorded(t *testing.T) {
+	blob := base64.StdEncoding.EncodeToString(make([]byte, 2048))
+	for name, body := range map[string]string{
+		"weighting off":                 "",
+		"tool schema shaped like media": `{"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"image_url","image_url":{"url":"https://x.com/t"}}}}],"messages":[{"role":"user","content":"hi"}]}`,
+		"data URI":                      chatBody(`[{"role":"user","content":[` + imagePart("data:image/png;base64,"+blob) + `]}]`),
+		"short data URI":                chatBody(`[{"role":"user","content":[` + imagePart("data:,x") + `]}]`),
+		"uppercase data URI":            chatBody(`[{"role":"user","content":[` + imagePart("DATA:image/png;base64,"+blob) + `]}]`),
+		"mixed-case short data URI":     chatBody(`[{"role":"user","content":[` + imagePart("Data:,x") + `]}]`),
+		"inline audio":                  chatBody(`[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"` + blob + `","format":"wav"}}]}]`),
+		"unweighted part type":          chatBody(`[{"role":"user","content":[{"type":"file","file":{"url":"https://x.com/f.pdf"}}]}]`),
+		"media outside content":         chatBody(`[{"role":"user","content":"hi","extra":` + imagePart("https://x.com/a.jpg") + `}]`),
+		"media outside messages":        `{"prompt":[` + imagePart("https://x.com/a.jpg") + `]}`,
+		"empty URL":                     chatBody(`[{"role":"user","content":[` + imagePart("") + `]}]`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if body == "" {
+				cfg := DefaultPromptTextConfig()
+				cfg.MediaPartWeights = nil
+				p := NewPromptTextBuilder(cfg).Build("test", []byte(chatBody(`[{"role":"user","content":[`+imagePart("https://x.com/a.jpg")+`]}]`)))
+				assert.Nil(t, p.Media)
+				return
+			}
+			assert.Empty(t, mediaBuilder().Build("test", []byte(body)).Media)
+		})
+	}
+}
+
+func TestPromptTextMedia_Identity(t *testing.T) {
+	id := func(part string) uint64 {
+		p := mediaBuilder().Build("test", []byte(chatBody(`[{"role":"user","content":[`+part+`]}]`)))
+		require.Len(t, p.Media, 1)
+		return p.Media[0].ID
+	}
+	base := id(imagePart("https://b.s3.amazonaws.com/cat.jpg?X-Amz-Date=1&X-Amz-Signature=abc"))
+	assert.Equal(t, base, id(imagePart("HTTPS://B.s3.amazonaws.com:443/cat.jpg?X-Amz-Signature=def&X-Amz-Date=2")),
+		"re-signed URL, other case and default port are one image")
+	assert.Equal(t, base, id(imagePart("https://b.s3.amazonaws.com/cat.jpg")), "the signature is not part of the identity")
+	assert.NotEqual(t, base, id(imagePart("https://b.s3.amazonaws.com/dog.jpg")), "another path is another image")
+	assert.NotEqual(t, base, id(imagePart("http://b.s3.amazonaws.com/cat.jpg")), "http and https stay apart")
+	assert.NotEqual(t, base, id(`{"type":"image_url","image_url":{"url":"https://b.s3.amazonaws.com/cat.jpg","detail":"high"}}`),
+		"a processing option such as detail keeps parts apart")
+	assert.NotEqual(t, base, id(`{"type":"video_url","video_url":{"url":"https://b.s3.amazonaws.com/cat.jpg"}}`),
+		"the part type is part of the identity")
+	assert.NotEqual(t, id(imagePart("https://x.com/a.jpg?w=256")), id(imagePart("https://x.com/a.jpg?w=1024")),
+		"a content query parameter keeps parts apart")
+}
+
+func TestPromptTextMedia_Weights(t *testing.T) {
+	body := chatBody(`[{"role":"user","content":[` + imagePart("https://x.com/a.jpg") +
+		`,{"type":"audio_url","audio_url":{"url":"https://x.com/a.wav"}},{"type":"video_url","video_url":{"url":"https://x.com/v.mp4"}}]}]`)
+	p := mediaBuilder().Build("test", []byte(body))
+	require.Len(t, p.Media, 3)
+	assert.Equal(t, []float64{0.25, 0.5, 0.75}, []float64{p.Media[0].Weight, p.Media[1].Weight, p.Media[2].Weight})
+
+	cfg := DefaultPromptTextConfig()
+	cfg.MediaPartWeights = map[string]float64{"image_url": 0, "audio_url": 1, "video_url": 0.75}
+	p = NewPromptTextBuilder(cfg).Build("test", []byte(body))
+	require.Len(t, p.Media, 1, "a weight of 0 or 1 is not a share; only the video is weighted")
+	assert.Equal(t, 0.75, p.Media[0].Weight)
+}
+
+func TestPromptTextMedia_DefaultWeights(t *testing.T) {
+	t.Setenv(envMediaWeightImage, "")
+	t.Setenv(envMediaWeightAudio, "")
+	t.Setenv(envMediaWeightVideo, "")
+	t.Setenv(constants.EnvPrefixCacheUseRemoteTokenizer, "false")
+	t.Setenv(constants.EnvPrefixCacheKVEventSyncEnabled, "false")
+	body := chatBody(`[{"role":"user","content":[` + imagePart("https://x.com/a.jpg") +
+		`,{"type":"audio_url","audio_url":{"url":"https://x.com/a.wav"}},{"type":"video_url","video_url":{"url":"https://x.com/v.mp4"}}]}]`)
+	for name, cfg := range map[string]PromptTextConfig{
+		"default":     DefaultPromptTextConfig(),
+		"environment": PromptTextConfigFromEnv(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := NewPromptTextBuilder(cfg).Build("test", []byte(body))
+			require.Len(t, p.Media, 3)
+			assert.Equal(t, []float64{0.90, 0.90, 0.90},
+				[]float64{p.Media[0].Weight, p.Media[1].Weight, p.Media[2].Weight})
+
+			cfg.MediaPartWeights = nil
+			plain := NewPromptTextBuilder(cfg).Build("test", []byte(body))
+			assert.Empty(t, plain.Media)
+			assert.Equal(t, plain.Key, p.Key)
+			assert.Equal(t, plain.Plain, p.Plain)
+		})
+	}
+}
+
+func TestValidMediaRefs(t *testing.T) {
+	p := mediaBuilder().Build("test", []byte(chatBody(`[{"role":"user","content":[`+imagePart("https://x.com/a.jpg")+`,`+imagePart("https://x.com/b.jpg")+`]}]`)))
+	require.Len(t, p.Media, 2)
+	key := []byte(p.Key)
+	assert.True(t, validMediaRefs(p.Media, key))
+
+	shifted := append(p.Media[:0:0], p.Media...)
+	shifted[0].Start++
+	assert.False(t, validMediaRefs(shifted, key), "a ref that does not start on an object")
+
+	swapped := append(p.Media[:0:0], p.Media[1], p.Media[0])
+	assert.False(t, validMediaRefs(swapped, key), "refs out of order")
+
+	past := append(p.Media[:0:0], p.Media...)
+	past[1].End = len(key) + 1
+	assert.False(t, validMediaRefs(past, key), "a ref past the key")
+}
+
+func TestPromptTextMedia_ProcessingOptions(t *testing.T) {
+	video := `[{"role":"user","content":[{"type":"video_url","video_url":{"url":"https://x.com/v.mp4"}},{"type":"text","text":"Summarize."}]}]`
+	build := func(options string) PromptText {
+		p := mediaBuilder().Build("test", []byte(`{"model":"m",`+options+`"messages":`+video+`}`))
+		require.Len(t, p.Media, 1)
+		return p
+	}
+	base := build("")
+	frames16 := build(`"media_io_kwargs":{"video":{"num_frames":16,"fps":2}},`)
+	frames128 := build(`"media_io_kwargs":{"video":{"num_frames":128,"fps":2}},`)
+	reordered := build(`"media_io_kwargs" : { "video" : { "fps" : 2 , "num_frames" : 16 } },`)
+	processor := build(`"mm_processor_kwargs":{"max_pixels":1003520},`)
+
+	assert.NotEqual(t, frames16.Media[0].ID, frames128.Media[0].ID, "another frame count is another video to the engine")
+	assert.Equal(t, frames16.Media[0].ID, reordered.Media[0].ID, "key order and spacing do not change the options")
+	assert.NotEqual(t, base.Media[0].ID, frames16.Media[0].ID, "options set differ from none")
+	assert.NotEqual(t, base.Media[0].ID, processor.Media[0].ID, "processor options are part of the identity")
+	assert.NotEqual(t, frames16.Media[0].ID, processor.Media[0].ID)
+	assert.Equal(t, base.Media[0].ID, build(`"media_io_kwargs":null,"mm_processor_kwargs":{},`).Media[0].ID,
+		"null and {} options are no options")
+
+	// The options are not prompt text: the key stays the same.
+	assert.Equal(t, base.Key, frames128.Key)
+	assert.Equal(t, base.Key, processor.Key)
+}
+
+func TestPromptTextMedia_OptionsScopedByModality(t *testing.T) {
+	messages := `[{"role":"user","content":[` + imagePart("https://x.com/a.jpg") +
+		`,{"type":"audio_url","audio_url":{"url":"https://x.com/a.wav"}},{"type":"video_url","video_url":{"url":"https://x.com/v.mp4"}}]}]`
+	// ids returns the identities of the image, the audio clip and the video.
+	ids := func(options string) [3]uint64 {
+		p := mediaBuilder().Build("test", []byte(`{"model":"m",`+options+`"messages":`+messages+`}`))
+		require.Len(t, p.Media, 3)
+		return [3]uint64{p.Media[0].ID, p.Media[1].ID, p.Media[2].ID}
+	}
+	base := ids("")
+	for name, tc := range map[string]struct {
+		options string
+		changed [3]bool // image, audio, video
+	}{
+		"video io options":        {`"media_io_kwargs":{"video":{"num_frames":16}},`, [3]bool{false, false, true}},
+		"image io options":        {`"media_io_kwargs":{"image":{"image_mode":"L"}},`, [3]bool{true, false, false}},
+		"video processor options": {`"mm_processor_kwargs":{"videos_kwargs":{"fps":2}},`, [3]bool{false, false, true}},
+		"image processor options": {`"mm_processor_kwargs":{"images_kwargs":{"max_pixels":1}},`, [3]bool{true, false, false}},
+		"audio processor options": {`"mm_processor_kwargs":{"audio_kwargs":{"sampling_rate":1}},`, [3]bool{false, true, false}},
+		"shared processor option": {`"mm_processor_kwargs":{"max_pixels":1},`, [3]bool{true, true, true}},
+	} {
+		got := ids(tc.options)
+		for i, kind := range []string{"image", "audio", "video"} {
+			assert.Equal(t, tc.changed[i], got[i] != base[i], "%s: %s identity changed", name, kind)
+		}
+	}
+
+	frames := func(n string) [3]uint64 {
+		return ids(`"media_io_kwargs":{"video":{"num_frames":` + n + `}},"mm_processor_kwargs":{"max_pixels":1},`)
+	}
+	assert.Equal(t, frames("16")[0], frames("32")[0], "the image stays put while the video's frame count changes")
+	assert.NotEqual(t, frames("16")[2], frames("32")[2])
+}
+
+func TestPromptTextMedia_OptionsKeepEmptyValues(t *testing.T) {
+	id := func(imageOptions string) uint64 {
+		p := mediaBuilder().Build("test", []byte(`{"media_io_kwargs":{"image":`+imageOptions+`},"messages":[{"role":"user","content":[`+
+			imagePart("https://x.com/a.jpg")+`]}]}`))
+		require.Len(t, p.Media, 1)
+		return p.Media[0].ID
+	}
+	omitted := id(`{}`)
+	// An engine reads each of these as a value, such as vLLM keeping the alpha channel for a
+	// null "image_mode" instead of converting to RGB.
+	for _, options := range []string{
+		`{"image_mode":null}`,
+		`{"image_mode":""}`,
+		`{"rgba_background_color":[]}`,
+		`{"reasoning":"a member the prompt text ignores"}`,
+	} {
+		assert.NotEqual(t, omitted, id(options), "%s differs from no options", options)
 	}
 }

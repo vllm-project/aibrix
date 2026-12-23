@@ -155,7 +155,7 @@ func (r *loadBalanceRouter) ScoreAll(ctx *types.RoutingContext, readyPodList typ
 }
 
 // CandidateScores implements types.CandidateScorer: the ScoreAll formula with the running
-// counts taken from memory (this gateway's own counts plus the last gateway snapshot) instead
+// counts taken from memory (this gateway's own counts plus fresh remote counts) instead
 // of Redis. The capacity and KV inputs are scraped metrics either way. It does not go through
 // ctx.RunningRequests, so these estimates never stand in for the exact counts later readers of
 // the same decision ask for.

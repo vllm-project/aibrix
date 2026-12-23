@@ -545,3 +545,34 @@ func TestRoutingContextPodStatsLifecycle(t *testing.T) {
 	require.False(t, reused.HasActivePodStats())
 	require.False(t, reused.HasDonePodStats())
 }
+
+func TestRoutingContext_PrefixMediaAndScore(t *testing.T) {
+	ctx := NewRoutingContext(context.Background(), "", "", "message", "id", "")
+	media := []MediaRef{{Start: 1, End: 5, ID: 7, Weight: 0.25}}
+	ctx.SetPrefixMedia(media)
+	assert.Equal(t, media, ctx.PrefixMedia())
+
+	scorers := 0
+	score := func() func(int) int {
+		scorers++
+		return func(depth int) int { return depth }
+	}
+	ctx.SetPrefixTokensScored([]byte("abcd"), score)
+	require.NotNil(t, ctx.PrefixMatchScore())
+	assert.Equal(t, 3, ctx.PrefixMatchScore()(3))
+	assert.Equal(t, 2, scorers, "each lookup gets its own scorer")
+	ctx.SetPrefixScoreDetail("detail")
+	assert.Equal(t, "detail", ctx.PrefixScoreDetail())
+
+	// New tokens drop the score of the old ones, and its detail.
+	ctx.SetPrefixTokens([]byte("efgh"))
+	assert.Nil(t, ctx.PrefixMatchScore())
+	assert.Nil(t, ctx.PrefixScoreDetail())
+
+	// A reused context starts without the previous request's media or score.
+	ctx.SetPrefixTokensScored([]byte("abcd"), score)
+	ctx.reset(context.Background(), "", "", "next", "next-id", "")
+	assert.Nil(t, ctx.PrefixMedia())
+	assert.Nil(t, ctx.PrefixMatchScore())
+	assert.Nil(t, ctx.PrefixTokens())
+}
