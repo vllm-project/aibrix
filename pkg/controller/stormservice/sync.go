@@ -33,7 +33,6 @@ import (
 
 	orchestrationv1alpha1 "github.com/vllm-project/aibrix/api/orchestration/v1alpha1"
 	"github.com/vllm-project/aibrix/pkg/controller/constants"
-	"github.com/vllm-project/aibrix/pkg/controller/stormservice/metrics"
 	utils "github.com/vllm-project/aibrix/pkg/controller/util/orchestration"
 	"github.com/vllm-project/aibrix/pkg/controller/util/patch"
 )
@@ -358,15 +357,6 @@ func (r *StormServiceReconciler) updateStatus(ctx context.Context, stormService 
 			reconcileErr.Error(),
 		))
 		syncStormServiceProgressingCondition(stormService, checkpoint, time.Now())
-		// This path keeps the last counts in the status. Set the series from
-		// spec.replicas and a fresh count of ready RoleSets, so that a failed
-		// scale-up shows the new desired count and the RoleSets still missing.
-		ready := stormService.Status.ReadyReplicas
-		if allRoleSets, err := r.getRoleSetList(ctx, stormService); err == nil {
-			readyRoleSets, _ := filterReadyRoleSets(allRoleSets)
-			ready = int32(len(readyRoleSets))
-		}
-		metrics.SetStormServiceRoleSets(stormService.Namespace, stormService.Name, stormService.Spec.ResolvedReplicas(), ready)
 		err := r.Client.Status().Update(ctx, stormService)
 		return false, err
 	}
@@ -399,7 +389,6 @@ func (r *StormServiceReconciler) updateStatus(ctx context.Context, stormService 
 	stormService.Status.NotReadyReplicas = int32(len(notReady))
 	// set conditions
 	specReplica := stormService.Spec.ResolvedReplicas()
-	metrics.SetStormServiceRoleSets(stormService.Namespace, stormService.Name, specReplica, stormService.Status.ReadyReplicas)
 	stormServiceReady := stormService.Status.ReadyReplicas >= specReplica &&
 		stormService.Status.UpdatedReplicas == specReplica &&
 		stormService.Status.Replicas == specReplica &&

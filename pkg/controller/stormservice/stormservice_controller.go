@@ -129,6 +129,11 @@ func (r *StormServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 	}
 
+	// Set the series however the reconcile ends: the API server can reject a
+	// ControllerRevision, the headless Service or a RoleSet, for example over a
+	// quota, before the status is updated.
+	defer r.setRoleSetSeries(ctx, stormService)
+
 	revisions, err := r.getControllerRevision(ctx, stormService)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -151,4 +156,16 @@ func (r *StormServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+}
+
+// setRoleSetSeries sets the replica series of stormService from spec.replicas
+// and the RoleSets that are ready now. After a failed reconcile the status
+// still has the last counts, so it is only the fallback.
+func (r *StormServiceReconciler) setRoleSetSeries(ctx context.Context, stormService *orchestrationv1alpha1.StormService) {
+	ready := stormService.Status.ReadyReplicas
+	if roleSets, err := r.getRoleSetList(ctx, stormService); err == nil {
+		readyRoleSets, _ := filterReadyRoleSets(roleSets)
+		ready = int32(len(readyRoleSets))
+	}
+	metrics.SetStormServiceRoleSets(stormService.Namespace, stormService.Name, stormService.Spec.ResolvedReplicas(), ready)
 }

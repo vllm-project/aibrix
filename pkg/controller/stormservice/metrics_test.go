@@ -19,6 +19,7 @@ package stormservice
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -26,101 +27,71 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/ptr"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	orchestrationv1alpha1 "github.com/vllm-project/aibrix/api/orchestration/v1alpha1"
-	"github.com/vllm-project/aibrix/pkg/controller/constants"
 	"github.com/vllm-project/aibrix/pkg/controller/stormservice/metrics"
 )
 
-func TestUpdateStatusSetsRoleSetSeriesFromSpec(t *testing.T) {
-	scheme := runtime.NewScheme()
-	require.NoError(t, orchestrationv1alpha1.AddToScheme(scheme))
-	stormService := &orchestrationv1alpha1.StormService{
-		ObjectMeta: metav1.ObjectMeta{Name: "series-from-spec", Namespace: "default"},
-		Spec: orchestrationv1alpha1.StormServiceSpec{
-			Replicas: ptr.To(int32(3)),
-			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "series-from-spec"}},
-		},
+func TestReconcileSetsRoleSetSeries(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// rejected is the kind whose creation fails.
+		rejected client.Object
+		// The StormService had two RoleSets in its status, both ready. Now it
+		// wants three, and one of the two is no longer ready.
+		scaleUp bool
+		ready   float64
+		fails   bool
+	}{
+		{name: "created", ready: 0},
+		{name: "created, ControllerRevision rejected", rejected: &appsv1.ControllerRevision{}, ready: 0, fails: true},
+		{name: "created, headless Service rejected", rejected: &corev1.Service{}, ready: 0, fails: true},
+		{name: "scaled up", scaleUp: true, ready: 1},
+		{name: "scaled up, headless Service rejected", rejected: &corev1.Service{}, scaleUp: true, ready: 1, fails: true},
+		{name: "scaled up, RoleSet rejected", rejected: &orchestrationv1alpha1.RoleSet{}, scaleUp: true, ready: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			stormService := newIndexTestStormService("series", 3, 0, false)
+			objects := []client.Object{stormService}
+			if tc.scaleUp {
+				stormService.Status.ReadyReplicas = 2
+				objects = append(objects, newOwnedRoleSet(stormService, "series-0", "old", "0", true), newOwnedRoleSet(stormService, "series-1", "old", "1", false))
+			}
+			c := fake.NewClientBuilder().
+				WithScheme(newIndexTestScheme(t)).
+				WithStatusSubresource(&orchestrationv1alpha1.StormService{}).
+				WithObjects(objects...).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						if tc.rejected != nil && reflect.TypeOf(obj) == reflect.TypeOf(tc.rejected) {
+							return errors.New("exceeded quota")
+						}
+						return c.Create(ctx, obj, opts...)
+					},
+				}).
+				Build()
+			r := &StormServiceReconciler{Client: c, Scheme: c.Scheme(), EventRecorder: record.NewFakeRecorder(32)}
+			t.Cleanup(func() { metrics.ClearStormService("default", "series") })
+
+			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(stormService)})
+			assert.Equal(t, tc.fails, err != nil, "error: %v", err)
+
+			series := func(state string) float64 {
+				return testutil.ToFloat64(metrics.StormServiceRoleSetReplicas.WithLabelValues("default", "series", state))
+			}
+			assert.Equal(t, 3.0, series(metrics.StateDesired), "desired")
+			assert.Equal(t, tc.ready, series(metrics.StateReady), "ready")
+			assert.Equal(t, 3-tc.ready, series(metrics.StateUnavailable), "unavailable")
+		})
 	}
-	c := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithStatusSubresource(&orchestrationv1alpha1.StormService{}).
-		WithObjects(stormService).
-		Build()
-	r := &StormServiceReconciler{Client: c, Scheme: scheme}
-	t.Cleanup(func() { metrics.ClearStormService("default", "series-from-spec") })
-
-	current := &orchestrationv1alpha1.StormService{}
-	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(stormService), current))
-	revision := &appsv1.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
-	_, err := r.updateStatus(context.Background(), current, nil, revision, revision, 0)
-	require.NoError(t, err)
-
-	// No RoleSet exists yet: desired comes from spec.replicas, not from the
-	// RoleSets found.
-	series := func(state string) float64 {
-		return testutil.ToFloat64(metrics.StormServiceRoleSetReplicas.WithLabelValues("default", "series-from-spec", state))
-	}
-	assert.Equal(t, 3.0, series(metrics.StateDesired))
-	assert.Equal(t, 0.0, series(metrics.StateReady))
-	assert.Equal(t, 3.0, series(metrics.StateUnavailable))
-}
-
-func TestUpdateStatusSetsSeriesWhenScalingFails(t *testing.T) {
-	ctx := context.Background()
-	scheme := runtime.NewScheme()
-	require.NoError(t, orchestrationv1alpha1.AddToScheme(scheme))
-	stormService := &orchestrationv1alpha1.StormService{
-		ObjectMeta: metav1.ObjectMeta{Name: "scale-up-fails", Namespace: "default"},
-		Spec: orchestrationv1alpha1.StormServiceSpec{
-			Replicas: ptr.To(int32(3)),
-			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "scale-up-fails"}},
-		},
-	}
-	c := fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithStatusSubresource(&orchestrationv1alpha1.StormService{}).
-		WithObjects(stormService).
-		Build()
-	r := &StormServiceReconciler{Client: c, Scheme: scheme}
-	t.Cleanup(func() { metrics.ClearStormService("default", "scale-up-fails") })
-
-	current := &orchestrationv1alpha1.StormService{}
-	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(stormService), current))
-	// The two RoleSets from before the scale-up from 2 to 3. The status still
-	// counts both as ready, but one is no longer ready.
-	for name, ready := range map[string]corev1.ConditionStatus{"rs-0": corev1.ConditionTrue, "rs-1": corev1.ConditionFalse} {
-		require.NoError(t, c.Create(ctx, &orchestrationv1alpha1.RoleSet{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:            name,
-				Namespace:       "default",
-				Labels:          map[string]string{constants.StormServiceNameLabelKey: "scale-up-fails"},
-				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(current, orchestrationv1alpha1.GroupVersion.WithKind("StormService"))},
-			},
-			Status: orchestrationv1alpha1.RoleSetStatus{Conditions: orchestrationv1alpha1.Conditions{
-				condition(orchestrationv1alpha1.RoleSetReady, ready, ""),
-			}},
-		}))
-	}
-	current.Status.ReadyReplicas = 2
-
-	revision := &appsv1.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "revision-1"}}
-	_, err := r.updateStatus(ctx, current, errors.New(`rolesets.orchestration.aibrix.ai "scale-up-fails-2" is forbidden: exceeded quota`), revision, revision, 0)
-	require.NoError(t, err)
-
-	series := func(state string) float64 {
-		return testutil.ToFloat64(metrics.StormServiceRoleSetReplicas.WithLabelValues("default", "scale-up-fails", state))
-	}
-	assert.Equal(t, 3.0, series(metrics.StateDesired))
-	assert.Equal(t, 1.0, series(metrics.StateReady))
-	assert.Equal(t, 2.0, series(metrics.StateUnavailable))
 }
 
 func TestReconcileClearsSeriesOfDeletedStormService(t *testing.T) {
