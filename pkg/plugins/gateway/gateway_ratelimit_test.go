@@ -622,8 +622,8 @@ func TestResolveUserForRequestAppliesDefaultLimits(t *testing.T) {
 	require.NoError(t, utils.SetUser(ctx, utils.User{Name: "alice"}, client))
 
 	server := &Server{
-		redisClient: client,
-		ratelimiter: ratelimiter.NewRedisAccountRateLimiter("aibrix_default_limits_test", client, time.Minute),
+		redisClients: utils.NewDirectRedisClients(client),
+		ratelimiter:  ratelimiter.NewRedisAccountRateLimiter("aibrix_default_limits_test", client, time.Minute),
 	}
 
 	user, rpm, errRes := server.resolveUserForRequest(ctx, "req", "alice")
@@ -773,7 +773,7 @@ func TestNewServerWithOptionsConfiguresRateLimiting(t *testing.T) {
 			})
 			t.Cleanup(server.Shutdown)
 
-			assert.Same(t, redisClient, server.redisClient)
+			assert.Same(t, redisClient, server.redisClients.Shared())
 			assert.Equal(t, tt.disableRateLimiting, server.disableRateLimiting)
 			_, routingAvailable := server.routerManager.Validate("least-request")
 			assert.True(t, routingAvailable)

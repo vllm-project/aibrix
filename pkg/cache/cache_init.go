@@ -57,6 +57,10 @@ type InitOptions struct {
 	// RedisClient is required for KVSync and other features. Can be nil.
 	RedisClient *redis.Client
 
+	// RedisClients supplies shared and independent pools, including Sentinel discovery.
+	// Do not also supply RedisClient, which supports legacy direct clients only.
+	RedisClients *utils.RedisClients
+
 	// ModelRouterProvider is needed only by the gateway. Can be nil.
 	ModelRouterProvider ModelRouterProviderFunc
 
@@ -260,17 +264,27 @@ func Get() (Cache, error) {
 //
 //	Store: Initialized cache store instance
 func New(redisClient *redis.Client, prometheusApi prometheusv1.API, modelRouterProvider ModelRouterProviderFunc) *Store {
+	clients, err := utils.NormalizeRedisClients(redisClient, nil)
+	if err != nil {
+		klog.ErrorS(err, "Cannot initialize cache Redis dependency")
+		return nil
+	}
+	return newStore(clients, prometheusApi, modelRouterProvider)
+}
+
+func newStore(clients *utils.RedisClients, prometheusApi prometheusv1.API, modelRouterProvider ModelRouterProviderFunc) *Store {
+	redisClient := clients.Shared()
 	podMetricsWorkerCount := loadPodMetricsWorkerCount()
 	podMetricsJobQueueSize := loadPodMetricsJobQueueSize(podMetricsWorkerCount)
 
 	var readRedisClient *redis.Client
 	if redisClient != nil {
-		readRedisClient = utils.NewRedisClientWithContextTimeout(redisClient.Options())
+		readRedisClient = clients.Derive(&utils.RedisClientSettings{Name: "routing-read", MaxRetries: redisClient.Options().MaxRetries, ContextTimeoutEnabled: true})
 	}
 	store = &Store{
 		initialized:           true,
 		redisClient:           redisClient,
-		admitRedisClient:      admitRunningRequestsClient(redisClient),
+		admitRedisClient:      admitRunningRequestsClient(clients),
 		readRedisClient:       readRedisClient,
 		prometheusApi:         prometheusApi,
 		enableTracing:         enableGPUOptimizerTracing,
@@ -451,14 +465,32 @@ func InitForTest() *Store {
 //
 //	*Store: Pointer to initialized store instance
 func InitWithOptions(config *rest.Config, stopCh <-chan struct{}, opts InitOptions) *Store {
+	result, err := InitWithOptionsChecked(config, stopCh, opts)
+	if err != nil {
+		klog.ErrorS(err, "Cannot initialize cache Redis dependency")
+		return nil
+	}
+	return result
+}
+
+// InitWithOptionsChecked validates Redis inputs before singleton initialization.
+// Invalid inputs do not consume once, so a corrected startup can initialize.
+func InitWithOptionsChecked(config *rest.Config, stopCh <-chan struct{}, opts InitOptions) (*Store, error) {
+	clients, err := utils.NormalizeRedisClients(opts.RedisClient, opts.RedisClients)
+	if err != nil {
+		return nil, fmt.Errorf("cache Redis initialization: %w", err)
+	}
+	opts.RedisClients = clients
+	opts.RedisClient = nil
 	once.Do(func() {
+		redisClient := clients.Shared()
 		// Log initialization based on configuration
 		service := serviceIdentity(opts)
 
 		klog.InfoS("initialize cache",
 			"service", service,
 			"enableKVSync", opts.EnableKVSync,
-			"hasRedisClient", opts.RedisClient != nil,
+			"hasRedisClient", redisClient != nil,
 			"hasModelRouterProvider", opts.ModelRouterProvider != nil,
 			"enableModelGPUProfileCaching", enableModelGPUProfileCaching,
 			"enableGPUOptimizerTracing", enableGPUOptimizerTracing)
@@ -470,7 +502,7 @@ func InitWithOptions(config *rest.Config, stopCh <-chan struct{}, opts InitOptio
 		}
 
 		// Create store with provided dependencies
-		store = New(opts.RedisClient, initPrometheusAPI(config), opts.ModelRouterProvider)
+		store = newStore(clients, initPrometheusAPI(config), opts.ModelRouterProvider)
 		store.disableModelClaimBindings = opts.DisableModelClaimPodBindings
 
 		// Initialize service discovery — all modes go through the Provider interface
@@ -531,11 +563,12 @@ func InitWithOptions(config *rest.Config, stopCh <-chan struct{}, opts InitOptio
 		}
 
 		// Initialize trace cache if enabled and Redis is available
-		if store.enableTracing && opts.RedisClient != nil {
-			initTraceCache(opts.RedisClient, stopCh)
+		if store.enableTracing && redisClient != nil {
+			initTraceCache(redisClient, stopCh)
 		}
 
-		if opts.RedisClient != nil {
+		// Initialize remote running counts and liveness when Redis is available.
+		if redisClient != nil {
 			initRemoteRunningReader(store, stopCh)
 			klog.Info("Initializing running-requests liveness heartbeat")
 			initRunningRequestsLiveness(store, stopCh)
@@ -543,7 +576,7 @@ func InitWithOptions(config *rest.Config, stopCh <-chan struct{}, opts InitOptio
 
 		// Initialize KV event sync if enabled
 		if opts.EnableKVSync {
-			if opts.RedisClient == nil {
+			if redisClient == nil {
 				klog.Fatalf("InitOptions: EnableKVSync is true but RedisClient is nil")
 			}
 			if err := store.initKVEventSync(); err != nil {
@@ -553,7 +586,7 @@ func InitWithOptions(config *rest.Config, stopCh <-chan struct{}, opts InitOptio
 		}
 	})
 
-	return store
+	return store, nil
 }
 
 // serviceIdentity returns the component identity implied by opts.
@@ -561,7 +594,7 @@ func serviceIdentity(opts InitOptions) string {
 	switch {
 	case opts.IsGateway:
 		return "gateway"
-	case opts.RedisClient != nil:
+	case opts.RedisClient != nil || opts.RedisClients.Shared() != nil:
 		return "metadata"
 	default:
 		return "controllers"

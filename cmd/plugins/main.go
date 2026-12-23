@@ -17,6 +17,7 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -71,6 +72,7 @@ var (
 	httpAddr        string
 	metricsAddr     string // deprecated: use httpAddr
 	standalone      bool
+	checkRedis      bool
 	endpointsConfig string
 	pprofAddr       string
 )
@@ -204,6 +206,48 @@ func (o kubeAPIOptions) applyTo(config *rest.Config) {
 	config.Burst = o.burst
 }
 
+func checkRedisConnectivity(ctx context.Context, retryInterval time.Duration, check func(context.Context) error) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err := check(attemptCtx)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		klog.Infof("Waiting for Redis: %v", err)
+		timer := time.NewTimer(retryInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func runRedisConnectivityCheck(timeout time.Duration) error {
+	if timeout < 0 {
+		return fmt.Errorf("--check-redis-timeout must be nonnegative")
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	return checkRedisConnectivity(ctx, 2*time.Second, utils.CheckRedisConnectivity)
+}
+
+func checkRedisConnectivityOrExit(timeout time.Duration) {
+	if err := runRedisConnectivityCheck(timeout); err != nil {
+		klog.Exitf("Redis connectivity check stopped: %v", err)
+	}
+}
+
 // firstError returns the first non-nil error, so flag groups are validated in
 // the order they are listed.
 func firstError(errs ...error) error {
@@ -213,6 +257,17 @@ func firstError(errs ...error) error {
 		}
 	}
 	return nil
+}
+
+func resolveGatewayHTTPAddress(address, deprecatedAddress string) string {
+	if address != "" {
+		return address
+	}
+	if deprecatedAddress != "" {
+		klog.Warning("--metrics-bind-address is deprecated, use --http-bind-address instead")
+		return deprecatedAddress
+	}
+	return ":8080"
 }
 
 func main() {
@@ -227,6 +282,7 @@ func runGateway() {
 	var kubeAPI kubeAPIOptions
 	kubeAPI.addFlags(flag.CommandLine)
 	var modelDiscovery modelDiscoveryOptions
+	var checkRedisTimeout time.Duration
 	modelDiscovery.addFlags(flag.CommandLine)
 	var discoveryCheck discoveryCheckOptions
 	discoveryCheck.addFlags(flag.CommandLine)
@@ -236,6 +292,9 @@ func runGateway() {
 	flag.BoolVar(&standalone, "standalone", false, "Run in standalone mode without Kubernetes.")
 	flag.StringVar(&pprofAddr, "pprof-bind-address", "localhost:6060",
 		"The address the pprof debug server binds to. Empty disables it.")
+	flag.BoolVar(&checkRedis, "check-redis", false, "Check Redis connectivity and exit without starting the gateway.")
+	flag.DurationVar(&checkRedisTimeout, "check-redis-timeout", 0,
+		"Maximum wait for Redis with --check-redis; 0 waits indefinitely.")
 	flag.StringVar(&endpointsConfig, "endpoints-config", "",
 		"Path to endpoints config file (required in standalone mode).")
 	flag.DurationVar(&gracefulShutdownTimeout, "graceful-shutdown-timeout", 20*time.Second,
@@ -250,31 +309,30 @@ func runGateway() {
 		klog.Fatal(err)
 	}
 
-	// Resolve HTTP bind address: prefer --http-bind-address, fall back to deprecated --metrics-bind-address
-	if httpAddr == "" {
-		if metricsAddr != "" {
-			klog.Warning("--metrics-bind-address is deprecated, use --http-bind-address instead")
-			httpAddr = metricsAddr
-		} else {
-			httpAddr = ":8080"
-		}
+	if checkRedis {
+		checkRedisConnectivityOrExit(checkRedisTimeout)
+		return
 	}
+
+	// Resolve HTTP bind address: prefer --http-bind-address, fall back to deprecated --metrics-bind-address
+	httpAddr = resolveGatewayHTTPAddress(httpAddr, metricsAddr)
 
 	// Validate standalone mode flags
 	if standalone && endpointsConfig == "" {
 		klog.Fatal("--endpoints-config is required when running in standalone mode")
 	}
 
-	redisClient := utils.GetRedisClient()
+	redisClients, redisErr := utils.GetRedisClientsWithError()
+	redisClient := redisClients.Shared()
 	if redisClient == nil {
 		if standalone {
-			klog.Warning("Running without Redis: rate limiting and user auth disabled")
+			klog.Warningf("Running without Redis: rate limiting and user auth disabled: %v", redisErr)
 		} else {
-			klog.Fatal("Redis is required in Kubernetes mode")
+			klog.Exitf("Redis is required in Kubernetes mode: %v", redisErr)
 		}
 	} else {
 		defer func() {
-			if err := redisClient.Close(); err != nil {
+			if err := redisClients.Close(); err != nil {
 				klog.Warningf("Error closing Redis client: %v", err)
 			}
 		}()
@@ -334,24 +392,26 @@ func runGateway() {
 	kvSyncEnabled := utils.LoadEnvBool(constants.EnvPrefixCacheKVEventSyncEnabled, false)
 	remoteTokenizerEnabled := utils.LoadEnvBool(constants.EnvPrefixCacheUseRemoteTokenizer, false)
 
-	cache.InitWithOptions(config, stopCh, cache.InitOptions{
+	if _, err := cache.InitWithOptionsChecked(config, stopCh, cache.InitOptions{
 		IsGateway:                     true,
 		EnableKVSync:                  kvSyncEnabled && remoteTokenizerEnabled,
-		RedisClient:                   redisClient,
+		RedisClients:                  redisClients,
 		ModelRouterProvider:           routing.ModelRouterFactory,
 		DiscoveryProvider:             discoveryProvider,
 		DisableModelClaimPodBindings:  !standalone && !modelDiscovery.watchModelClaims,
 		ModelListMaxAge:               modelDiscovery.maxAge,
 		DiscoveryCheckInterval:        discoveryCheck.interval,
 		DiscoveryUnreachableThreshold: discoveryCheck.unreachableThreshold,
-	})
+	}); err != nil {
+		klog.Exitf("Failed to initialize gateway cache: %v", err)
+	}
 
 	lis, err := net.Listen("tcp", grpcAddr)
 	if err != nil {
 		klog.Fatalf("failed to listen: %v", err)
 	}
 
-	gatewayServer := gateway.NewServerWithOptions(redisClient, k8sClient, gatewayK8sClient, gateway.ServerOptions{
+	gatewayServer := gateway.NewServerWithRedisClients(redisClients, k8sClient, gatewayK8sClient, gateway.ServerOptions{
 		DisableRateLimiting:        utils.LoadEnvBool(envDisableRateLimiting, false),
 		PriorityTier:               utils.LoadEnvBool(envPriorityTierEnabled, false),
 		CanaryRouting:              utils.LoadEnvBool(envCanaryRoutingEnabled, false),

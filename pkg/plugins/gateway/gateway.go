@@ -88,7 +88,6 @@ type httpRouteCacheEntry struct {
 }
 
 type Server struct {
-	redisClient         *redis.Client
 	ratelimiter         ratelimiter.RateLimiter
 	modelRateLimiter    ratelimiter.RateLimiter
 	disableRateLimiting bool
@@ -120,8 +119,11 @@ type Server struct {
 	// per-replica job cache, so any replica can answer a follow-up for a job
 	// another replica created, with no reconciliation window. Built lazily by
 	// asyncJobRegistry() when not injected.
-	asyncJobs     asyncjob.AsyncJobRegistry
-	asyncJobsOnce sync.Once
+	asyncJobs        asyncjob.AsyncJobRegistry
+	asyncJobsOnce    sync.Once
+	redisClients     *utils.RedisClients
+	asyncRedisClient *redis.Client // Owned by this server; shared pool is borrowed.
+	asyncRedisClose  sync.Once
 	// videoCompensatingDeleteClient sends best-effort DELETE requests to the
 	// creating pod when async video job registration fails. Nil falls back to
 	// defaultVideoCompensatingDeleteClient.
@@ -370,6 +372,17 @@ func NewServer(redisClient *redis.Client, client kubernetes.Interface, gatewayCl
 // A supplied Cache without a RouterManager creates an isolated cache-aware
 // manager; with no options, production global cache and routing behavior apply.
 func NewServerWithOptions(redisClient *redis.Client, client kubernetes.Interface, gatewayClient gatewayapi.Interface, options ServerOptions) *Server {
+	clients, err := utils.NormalizeRedisClients(redisClient, nil)
+	if err != nil {
+		klog.ErrorS(err, "Cannot initialize gateway Redis dependency")
+		return nil
+	}
+	return NewServerWithRedisClients(clients, client, gatewayClient, options)
+}
+
+// NewServerWithRedisClients borrows the shared pool and owns its derived async pool.
+func NewServerWithRedisClients(clients *utils.RedisClients, client kubernetes.Interface, gatewayClient gatewayapi.Interface, options ServerOptions) *Server {
+	redisClient := clients.Shared()
 	c := options.Cache
 	if c == nil {
 		var err error
@@ -423,7 +436,7 @@ func NewServerWithOptions(redisClient *redis.Client, client kubernetes.Interface
 
 	shutdown := make(chan struct{})
 	s := &Server{
-		redisClient:         redisClient,
+		redisClients:        clients,
 		ratelimiter:         r,
 		modelRateLimiter:    mr,
 		disableRateLimiting: options.DisableRateLimiting,
@@ -448,10 +461,12 @@ func NewServerWithOptions(redisClient *redis.Client, client kubernetes.Interface
 		shutdown:            shutdown,
 	}
 	klog.InfoS("HTTPRoute lookup namespace configured", "namespace", s.gatewayNamespace)
-	s.asyncJobs = asyncjob.NewAsyncJobRegistryForClient(redisClient, c)
+	s.asyncJobs, s.asyncRedisClient = asyncjob.NewAsyncJobRegistryForClients(clients, c)
 	s.startBlacklistSweeps(shutdown)
 	if sar, err := routerManager.Lookup(routing.RouterSessionAffinity); err == nil {
-		if rb, ok := sar.(routing.RedisBackedRouter); ok {
+		if rb, ok := sar.(routing.RedisClientsBackedRouter); ok {
+			rb.StartWithRedisClients(shutdown, clients)
+		} else if rb, ok := sar.(routing.RedisBackedRouter); ok {
 			rb.Start(shutdown, redisClient)
 		}
 	}
@@ -466,7 +481,7 @@ func NewServerWithOptions(redisClient *redis.Client, client kubernetes.Interface
 func (s *Server) asyncJobRegistry() asyncjob.AsyncJobRegistry {
 	s.asyncJobsOnce.Do(func() {
 		if s.asyncJobs == nil {
-			s.asyncJobs = asyncjob.NewAsyncJobRegistryForClient(s.redisClient, s.cache)
+			s.asyncJobs, s.asyncRedisClient = asyncjob.NewAsyncJobRegistryForClients(s.redisClients, s.cache)
 		}
 	})
 	return s.asyncJobs
@@ -1643,6 +1658,17 @@ func (s *Server) Shutdown() {
 			klog.ErrorS(err, "Error stopping HTTP server")
 		}
 	}
+	// Synchronize with lazy initialization, and prevent a later call from opening a pool.
+	s.asyncJobsOnce.Do(func() {
+		if s.asyncJobs == nil {
+			s.asyncJobs, s.asyncRedisClient = asyncjob.NewAsyncJobRegistryForClients(nil, s.cache)
+		}
+	})
+	s.asyncRedisClose.Do(func() {
+		if s.asyncRedisClient != nil {
+			_ = s.asyncRedisClient.Close()
+		}
+	})
 	s.perfCollector.Close()
 }
 
