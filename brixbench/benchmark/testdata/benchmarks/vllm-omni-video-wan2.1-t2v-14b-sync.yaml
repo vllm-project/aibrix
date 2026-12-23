@@ -1,6 +1,6 @@
 kind: vllm-omni-bench
 execution: cluster
-# Prebuilt client image used by the verified Wan14B scenarios.
+# Client image built from build/container/Dockerfile.vllm-omni-bench.
 image: aibrix-dev-cn-beijing.cr.volces.com/aibrix/vllm-omni-bench:20261212-multipart
 namespace: brixbench-adhoc
 podName: vllm-omni-bench-client
@@ -22,7 +22,7 @@ vllmArgs:
   endpoint: /v1/videos/sync
   trace-file: traces/video-mixed.jsonl
   request-rate: "inf"
-  # The formal StormService has two single-GPU model replicas.
+  # The model manifest runs two single-GPU replicas.
   max-concurrency: 2
   arrival-seed: 1
   video-job-timeout: 3600

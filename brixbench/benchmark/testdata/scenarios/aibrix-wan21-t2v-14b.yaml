@@ -1,4 +1,4 @@
-# Run from brixbench/benchmark with the existing Gateway image and reuse flags.
+# Reuses the installed Gateway (fullstack: false). See "Prebuilt Gateway Image" in brixbench/README.md.
 Scenario: aibrix-wan21-t2v-14b
 Tests:
   - name: wan21-t2v-14b-async
