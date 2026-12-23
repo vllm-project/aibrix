@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -752,4 +753,42 @@ func TestPrebleRouteRecordsOnlyAdmittedTarget(t *testing.T) {
 	_, err := r.Route(ctx, pods)
 	require.ErrorIs(t, err, types.ErrTargetReplicaInflightExceeded)
 	assert.Empty(t, r.histogram.timestamps, "a rejected request must not be recorded on any pod")
+}
+
+// TestPrebleEvictionLoopStartsLazily checks that building a router starts no
+// eviction loop, and that concurrent first requests start exactly one.
+func TestPrebleEvictionLoopStartsLazily(t *testing.T) {
+	cache.InitForTest()
+
+	unused, err := NewPrefixCachePrebleRouter()
+	require.NoError(t, err)
+	assert.Zero(t, unused.(*prefixCachePrebleRouter).loopStarts.Load(), "an unused router starts no eviction loop")
+
+	podA := newPod("pod-a", "10.0.0.1", true, nil)
+	pods := newMockPodList([]*v1.Pod{podA}, nil)
+	const routers, requests = 3, 16
+	var all []*prefixCachePrebleRouter
+	for i := 0; i < routers; i++ {
+		r, err := NewPrefixCachePrebleRouter()
+		require.NoError(t, err)
+		all = append(all, r.(*prefixCachePrebleRouter))
+	}
+
+	var wg sync.WaitGroup
+	for _, r := range all {
+		for i := 0; i < requests; i++ {
+			wg.Add(1)
+			go func(r *prefixCachePrebleRouter, i int) {
+				defer wg.Done()
+				// The route result is irrelevant; only the first call matters.
+				_, _ = r.Route(createTestRoutingContext("m", prebleSharedPrompt, fmt.Sprintf("req-%d", i)), pods)
+			}(r, i)
+		}
+	}
+	wg.Wait()
+
+	for i, r := range all {
+		assert.Equal(t, int32(1), r.loopStarts.Load(), "router %d starts exactly one eviction loop", i)
+	}
+	assert.Zero(t, unused.(*prefixCachePrebleRouter).loopStarts.Load(), "the unused router stays idle")
 }

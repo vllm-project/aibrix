@@ -22,6 +22,7 @@ import (
 	"math"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vllm-project/aibrix/pkg/cache"
@@ -81,6 +82,13 @@ type prefixCachePrebleRouter struct {
 	podsMu         sync.RWMutex
 	// podKeys is the pod set last applied by syncPodSet.
 	podKeys map[string]struct{}
+
+	// startOnce starts the eviction loop on the first Route call, so routers
+	// that never serve a Preble request run no background goroutine.
+	startOnce sync.Once
+	// loopStarts counts eviction loop launches; tests use it to check the loop
+	// starts lazily and only once.
+	loopStarts atomic.Int32
 }
 
 // Find all prefix matches with their depths
@@ -266,9 +274,6 @@ func NewPrefixCachePrebleRouter() (types.Router, error) {
 		numPods:        numPods,
 		podAllocations: make(map[*prefixcacheindexer.TreeNode]map[int]bool),
 	}
-
-	// Start eviction ticker
-	go router.evictionLoop()
 
 	return router, nil
 }
@@ -519,6 +524,11 @@ func collectMatchedReadyPods(modelPods map[string]time.Time, readyPodsByKey map[
 }
 
 func (p *prefixCachePrebleRouter) Route(ctx *types.RoutingContext, readyPodList types.PodList) (string, error) {
+	p.startOnce.Do(func() {
+		p.loopStarts.Add(1)
+		go p.evictionLoop()
+	})
+
 	readyPods := readyPodList.All()
 
 	tokens, err := utils.TokenizeInputText(ctx.PrefixText())
