@@ -293,6 +293,21 @@ A practical readiness probe for vLLM:
 
 If a pod fails its readiness probe after previously being ready (e.g. due to OOM), the gateway stops routing to it immediately without dropping in-flight requests.
 
+``/health`` does not detect a vLLM engine that hangs after startup. The API server still answers it, so the pod stays Ready. With vLLM v0.35.0 or later, you can use ``/health_generate`` for readiness, which needs an answer from the engine:
+
+.. code-block:: yaml
+
+    readinessProbe:
+      httpGet:
+        path: /health_generate?timeout_s=20
+        port: 8000
+      initialDelaySeconds: 60
+      periodSeconds: 10
+      timeoutSeconds: 30      # must be longer than timeout_s
+      failureThreshold: 3
+
+Keep ``/health`` for the liveness probe, because ``/health_generate`` returns 503 while the engine sleeps. Earlier vLLM versions return 404 for it, so the pod never becomes Ready. It reports a busy engine as ready, so it does not detect a scheduler that stops making progress.
+
 
 Replica Sizing
 --------------

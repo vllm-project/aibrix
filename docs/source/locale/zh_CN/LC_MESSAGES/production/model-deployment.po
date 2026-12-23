@@ -430,34 +430,55 @@ msgid ""
 "in-flight requests."
 msgstr "如果 Pod 曾经就绪后就绪探针失败（例如因 OOM），网关会立即停止向其路由，但不会丢弃进行中的请求。"
 
-#: ../../source/production/model-deployment.rst:298
+#: ../../source/production/model-deployment.rst:296
+msgid ""
+"``/health`` does not detect a vLLM engine that hangs after startup. The "
+"API server still answers it, so the pod stays Ready. With vLLM v0.35.0 or"
+" later, you can use ``/health_generate`` for readiness, which needs an "
+"answer from the engine:"
+msgstr ""
+"``/health`` 无法发现启动后卡死的 vLLM 引擎。API 服务器仍会响应它，因此 Pod 保持 Ready。"
+"对于 vLLM v0.35.0 或更高版本，可以将 ``/health_generate`` 用于就绪探针，它需要引擎作出响应："
+
+#: ../../source/production/model-deployment.rst:309
+msgid ""
+"Keep ``/health`` for the liveness probe, because ``/health_generate`` "
+"returns 503 while the engine sleeps. Earlier vLLM versions return 404 for"
+" it, so the pod never becomes Ready. It reports a busy engine as ready, "
+"so it does not detect a scheduler that stops making progress."
+msgstr ""
+"存活探针请继续使用 ``/health``，因为引擎休眠时 ``/health_generate`` 会返回 503。"
+"更早的 vLLM 版本会对它返回 404，因此 Pod 永远不会变为 Ready。"
+"它会将忙碌的引擎报告为就绪，因此无法发现停止推进的调度器。"
+
+#: ../../source/production/model-deployment.rst:313
 msgid "Replica Sizing"
 msgstr "副本规模规划"
 
-#: ../../source/production/model-deployment.rst:300
+#: ../../source/production/model-deployment.rst:315
 msgid "There is no universal formula, but a useful starting point:"
 msgstr "没有通用公式，但以下起点较为实用："
 
-#: ../../source/production/model-deployment.rst:302
+#: ../../source/production/model-deployment.rst:317
 msgid ""
 "**Measure single-replica capacity** — run a short load test at increasing"
 " QPS until latency or error rate degrades. Note the sustainable QPS."
 msgstr "**测量单副本容量** — 以递增 QPS 运行短期负载测试，直到延迟或错误率劣化。记录可持续 QPS。"
 
-#: ../../source/production/model-deployment.rst:303
+#: ../../source/production/model-deployment.rst:318
 #, python-format
 msgid ""
 "**Apply a safety margin** — target 60–70% of the measured peak to leave "
 "room for spikes."
 msgstr "**预留安全余量** — 以测得峰值的 60–70% 为目标，为尖峰留出空间。"
 
-#: ../../source/production/model-deployment.rst:304
+#: ../../source/production/model-deployment.rst:319
 msgid ""
 "**Add replicas** — ``replicas = ceil(target_QPS / "
 "sustainable_QPS_per_replica)``."
 msgstr "**增加副本** — ``replicas = ceil(target_QPS / sustainable_QPS_per_replica)`` 。"
 
-#: ../../source/production/model-deployment.rst:306
+#: ../../source/production/model-deployment.rst:321
 msgid ""
 "For PD deployments, size prefill and decode pods separately: prefill pods"
 " are compute-bound (add more for high-input-token workloads), decode pods"
@@ -466,11 +487,11 @@ msgstr ""
 "对于 PD 部署，请分别规划 prefill 和 decode Pod 规模：prefill Pod 受计算限制（高输入 token "
 "负载需增加更多），decode Pod 受内存带宽限制（长输出负载需增加更多）。"
 
-#: ../../source/production/model-deployment.rst:310
+#: ../../source/production/model-deployment.rst:325
 msgid "Rolling Updates"
 msgstr "滚动更新"
 
-#: ../../source/production/model-deployment.rst:312
+#: ../../source/production/model-deployment.rst:327
 msgid ""
 "LLM pods take a long time to start. Configure ``maxUnavailable: 0`` and "
 "``maxSurge: 1`` (or higher) to ensure capacity is not lost during "
@@ -479,7 +500,7 @@ msgstr ""
 "LLM Pod 启动较慢。配置 ``maxUnavailable: 0`` 和 ``maxSurge: 1`` "
 "（或更高），以确保滚动发布期间不损失容量："
 
-#: ../../source/production/model-deployment.rst:323
+#: ../../source/production/model-deployment.rst:338
 msgid ""
 "With ``maxUnavailable: 0``, Kubernetes only terminates an old pod after "
 "the new pod passes its readiness probe. This prevents the gateway from "
@@ -488,7 +509,7 @@ msgstr ""
 "设置 ``maxUnavailable: 0`` 时，Kubernetes 仅在新 Pod 通过就绪探针后才会终止旧 "
 "Pod。这可防止网关将流量路由到尚未完成模型加载的 Pod。"
 
-#: ../../source/production/model-deployment.rst:325
+#: ../../source/production/model-deployment.rst:340
 msgid ""
 "For PD deployments, update prefill and decode pods in separate rollouts —"
 " updating both simultaneously can temporarily leave some rolesets "
@@ -497,37 +518,37 @@ msgstr ""
 "对于 PD 部署，请分别滚动更新 prefill 和 decode Pod — 同时更新两者可能暂时导致部分 RoleSet "
 "不完整，从而使网关跳过它们。"
 
-#: ../../source/production/model-deployment.rst:329
+#: ../../source/production/model-deployment.rst:344
 msgid "Observability Checklist"
 msgstr "可观测性检查清单"
 
-#: ../../source/production/model-deployment.rst:331
+#: ../../source/production/model-deployment.rst:346
 msgid "Before shipping to production, ensure you have visibility into:"
 msgstr "上线生产前，请确保能够观察到："
 
-#: ../../source/production/model-deployment.rst:333
+#: ../../source/production/model-deployment.rst:348
 msgid ""
 "**Request rate per model** — ``aibrix_gateway_requests_total`` counter, "
 "broken down by ``model`` label."
 msgstr "**每个模型的请求速率** — ``aibrix_gateway_requests_total`` 计数器，按 ``model`` 标签分解。"
 
-#: ../../source/production/model-deployment.rst:334
+#: ../../source/production/model-deployment.rst:349
 msgid "**Routing latency** — time between request arrival and pod selection."
 msgstr "**路由延迟** — 从请求到达至选定 Pod 的时间。"
 
-#: ../../source/production/model-deployment.rst:335
+#: ../../source/production/model-deployment.rst:350
 msgid ""
 "**RPS limit rejections** — watch for ``x-error-model-rps-exceeded`` "
 "response headers or the corresponding metric."
 msgstr "**RPS 限制拒绝** — 关注 ``x-error-model-rps-exceeded`` 响应头或对应指标。"
 
-#: ../../source/production/model-deployment.rst:336
+#: ../../source/production/model-deployment.rst:351
 msgid ""
 "**Pod readiness churn** — alerts on pods that flip between Ready and "
 "NotReady indicate OOM or instability."
 msgstr "**Pod 就绪抖动** — 对在 Ready 与 NotReady 之间切换的 Pod 告警，通常表示 OOM 或不稳定。"
 
-#: ../../source/production/model-deployment.rst:337
+#: ../../source/production/model-deployment.rst:352
 msgid ""
 "**Prefill timeout rate** (PD only) — ``pd-prefill-request-error`` log "
 "entries; a high rate suggests prefill pods are overloaded."
@@ -535,31 +556,31 @@ msgstr ""
 "**Prefill 超时率** （仅 PD） — ``pd-prefill-request-error`` 日志条目；比率偏高表明 prefill"
 " Pod 过载。"
 
-#: ../../source/production/model-deployment.rst:339
+#: ../../source/production/model-deployment.rst:354
 msgid ""
 "See the `Observability <observability.html>`_ guide for the full metrics "
 "reference."
 msgstr "完整指标参考见 `Observability <observability.html>`_ 指南。"
 
-#: ../../source/production/model-deployment.rst:341
+#: ../../source/production/model-deployment.rst:356
 msgid "What's next?"
 msgstr "下一步？"
 
-#: ../../source/production/model-deployment.rst:344
+#: ../../source/production/model-deployment.rst:359
 msgid ":doc:`gateway`: production gateway configuration"
 msgstr ":doc:`gateway` ：生产网关配置"
 
-#: ../../source/production/model-deployment.rst:345
+#: ../../source/production/model-deployment.rst:360
 msgid ":doc:`observability`: full metrics reference"
 msgstr ":doc:`observability` ：完整指标参考"
 
-#: ../../source/production/model-deployment.rst:346
+#: ../../source/production/model-deployment.rst:361
 msgid ""
 ":doc:`../features/scaling-performance/autoscaling/autoscaling`: autoscale"
 " the deployment"
 msgstr ":doc:`../features/scaling-performance/autoscaling/autoscaling` ：对部署进行自动扩缩容"
 
-#: ../../source/production/model-deployment.rst:347
+#: ../../source/production/model-deployment.rst:362
 msgid ""
 ":doc:`../features/scaling-performance/kvcache-offloading`: reduce prefill"
 " cost with KV reuse"
