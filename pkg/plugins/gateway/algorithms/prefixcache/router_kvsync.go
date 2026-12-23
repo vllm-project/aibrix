@@ -172,7 +172,7 @@ func (k *kvSyncPrefixCacheRouter) PostRouteUpdate(ctx *types.RoutingContext, rea
 		return nil
 	}
 	selectedPodKey := fmt.Sprintf("%s/%s", targetPod.Namespace, targetPod.Name)
-	return k.syncIndexer.AddPrefix(indexModel, loraID, selectedPodKey, prefixHashes)
+	return k.syncIndexer.AddRoutedPrefix(indexModel, loraID, selectedPodKey, hashSalt, tokens, prefixHashes)
 }
 
 // publishesPerDPRank reports whether pod's KV events come from more than one
@@ -621,7 +621,7 @@ func (k *kvSyncPrefixCacheRouter) Route(ctx *types.RoutingContext, readyPodList 
 	// ranks publish their own events is indexed from those events only
 	// (publishesPerDPRank).
 	if len(prefixHashes) > 0 && !publishesPerDPRank(targetPod) {
-		_ = k.syncIndexer.AddPrefix(indexModel, loraID, selectedPodKey, prefixHashes)
+		_ = k.syncIndexer.AddRoutedPrefix(indexModel, loraID, selectedPodKey, hashSalt, tokens, prefixHashes)
 	}
 
 	matchPercent := 0
