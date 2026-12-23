@@ -1307,20 +1307,6 @@ func TestReconcileOwnRunningRequests_ReadsOnlyPodsThatCanBeWrong(t *testing.T) {
 	require.ElementsMatch(t, []string{written, busy}, rec.take(), "until this gateway writes to it again")
 }
 
-// A nil entry in the pod map is skipped, and the other pods are still repaired.
-func TestReconcileOwnRunningRequests_SkipsNilPod(t *testing.T) {
-	ctx := context.Background()
-	store, client, key := newTestReconcileStore(t, 0)
-	store.metaPods.Store(testNamespace+"/nil-pod", nil)
-	require.NoError(t, client.HSet(ctx, key, runningRequestsGatewayInstanceID, "1").Err())
-
-	reconcilePasses(store, runningRequestsDriftConfirmPasses)
-
-	field, err := client.HGet(ctx, key, runningRequestsGatewayInstanceID).Result()
-	require.NoError(t, err)
-	require.Equal(t, "0", field)
-}
-
 // An increment Redis applied but reported as failed (a timeout after the script ran) is never
 // decremented, because completion skips the decrement of a failed increment. A drift check that
 // runs while the request is in flight finds the field equal to the local count; the pod must

@@ -652,9 +652,6 @@ func (m *multiStrategyRouter) decisionLogRunningCounts(ctx *types.RoutingContext
 		}
 		c = global
 	}
-	if c == nil {
-		return nil
-	}
 	counts, err := c.GetPodsRunningRequests(pods)
 	if err != nil {
 		return nil

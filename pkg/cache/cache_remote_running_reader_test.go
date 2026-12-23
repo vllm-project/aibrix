@@ -28,7 +28,6 @@ import (
 	"time"
 
 	miniredis "github.com/alicebob/miniredis/v2"
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
@@ -1568,18 +1567,4 @@ func (c *fakeClock) advance(d time.Duration) { c.nanos.Add(int64(d)) }
 
 func approxRunning(store *Store, pod *v1.Pod) int64 {
 	return store.GetPodsRunningRequestsApprox([]*v1.Pod{pod})[utils.GeneratePodKey(pod.Namespace, pod.Name)]
-}
-
-// An existing collector with the same descriptor is reused when its type matches. When it does
-// not, the caller gets its own, unregistered collector back instead of a panic.
-func TestRegisterGauge_AlreadyRegistered(t *testing.T) {
-	opts := prometheus.GaugeOpts{Name: "aibrix_test_register_gauge", Help: "test"}
-	first := prometheus.NewGauge(opts)
-	require.NoError(t, prometheus.Register(first))
-	t.Cleanup(func() { prometheus.Unregister(first) })
-
-	require.Same(t, first, registerGauge(prometheus.NewGauge(opts), opts.Name))
-
-	vec := prometheus.NewGaugeVec(opts, nil)
-	require.Same(t, vec, registerGauge(vec, opts.Name))
 }

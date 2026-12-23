@@ -716,9 +716,6 @@ func (c *Store) reconcileOwnRunningRequests() {
 	}
 	var samples []sample
 	c.metaPods.Range(func(podKey string, pod *Pod) bool {
-		if pod == nil {
-			return true
-		}
 		writes, unsettled := c.ownRunningRequestsWrites(podKey)
 		if !unsettled && atomic.LoadInt32(&pod.runningRequests) == 0 {
 			return true // idle, and not written to since its field was seen at zero
