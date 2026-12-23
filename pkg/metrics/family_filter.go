@@ -22,6 +22,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
@@ -33,9 +34,27 @@ const maxPooledScrapeBuffer = 4 << 20
 // Parsed families copy their strings, so a scrape buffer can be reused once parsed.
 var scrapeBufferPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
 
+// ScrapeCache keeps an endpoint's last parsed scrape, so that a family whose lines are
+// byte-identical to that scrape's is not parsed again. The zero value is empty and ready.
+type ScrapeCache struct {
+	last atomic.Pointer[keptScrape]
+}
+
+// keptScrape holds each read family of a scrape that parsed. A scrape never changes one:
+// it builds the next and swaps it in whole, so concurrent scrapes need no lock.
+type keptScrape map[string]keptFamily
+
+type keptFamily struct {
+	// lines are the family's lines, each with its newline, in a slice of their own.
+	lines []byte
+	// family is the parse as the parser returned it, before any merge. Nothing writes into it.
+	family *dto.MetricFamily
+}
+
 // parseFamilies is ParseMetricsFromReader restricted to families: it skips the lines of other
 // families that start with a HELP or TYPE line. Every family it returns parses the same.
-func parseFamilies(reader io.Reader, families map[string]struct{}) (map[string]*dto.MetricFamily, error) {
+// With a cache, it also skips a family whose lines equal those of the cache's last scrape.
+func parseFamilies(reader io.Reader, families map[string]struct{}, cache *ScrapeCache) (map[string]*dto.MetricFamily, error) {
 	buf := scrapeBufferPool.Get().(*bytes.Buffer)
 	buf.Reset()
 	defer func() {
@@ -47,12 +66,107 @@ func parseFamilies(reader io.Reader, families map[string]struct{}) (map[string]*
 		return nil, fmt.Errorf("error parsing metric families: %v", err)
 	}
 	filter := familyLineFilter{keepFamilies: families, seen: make(map[string]familyState, 128)}
+	if text := buf.Bytes(); cache != nil && lastLineTerminated(text) {
+		return filter.parseReusing(text, cache)
+	}
 	var parser expfmt.TextParser
 	parsed, err := parser.TextToMetricFamilies(bytes.NewReader(filter.apply(buf.Bytes())))
 	if err != nil {
 		return nil, fmt.Errorf("error parsing metric families: %v", err)
 	}
 	return parsed, nil
+}
+
+// lastLineTerminated reports whether text ends with a newline or a blank line. An unterminated
+// last line fails the parse otherwise, with an error that can depend on its family's earlier
+// lines, so such a scrape is parsed without the cache.
+func lastLineTerminated(text []byte) bool {
+	tail := text[bytes.LastIndexByte(text, '\n')+1:]
+	return skipBlankTab(tail, 0) == len(tail)
+}
+
+// parseReusing parses text as parseFamilies does without a cache, except that a read family
+// whose lines, over all its blocks and in order, equal its kept lines is blanked too and its
+// kept parse returned. The cache's last scrape is replaced only when the parse succeeds.
+func (f *familyLineFilter) parseReusing(text []byte, cache *ScrapeCache) (map[string]*dto.MetricFamily, error) {
+	var last keptScrape
+	if kept := cache.last.Load(); kept != nil {
+		last = *kept
+	}
+	f.record = true
+	text = f.apply(text)
+
+	matches := make(map[string]familyMatch, len(last))
+	for _, b := range f.blocks {
+		m, ok := matches[b.family]
+		if !ok {
+			m.kept, m.equal = last[b.family]
+		}
+		lines := text[b.start:b.end]
+		m.equal = m.equal && m.size+len(lines) <= len(m.kept.lines) &&
+			bytes.Equal(lines, m.kept.lines[m.size:m.size+len(lines)])
+		m.size += len(lines)
+		matches[b.family] = m
+	}
+	for name, m := range matches {
+		if m.equal = m.equal && m.size == len(m.kept.lines); !m.equal {
+			m.lines = make([]byte, 0, m.size)
+		}
+		matches[name] = m
+	}
+	// Copy the other families' lines out of the scrape buffer before blanking moves them.
+	for _, b := range f.blocks {
+		if m := matches[b.family]; !m.equal {
+			m.lines = append(m.lines, text[b.start:b.end]...)
+			matches[b.family] = m
+		}
+	}
+	w, r := 0, 0
+	for _, b := range f.blocks {
+		if !matches[b.family].equal {
+			continue
+		}
+		w += copy(text[w:], text[r:b.start])
+		for i := 0; i < b.lines; i++ {
+			text[w] = '\n'
+			w++
+		}
+		r = b.end
+	}
+	w += copy(text[w:], text[r:])
+
+	var parser expfmt.TextParser
+	parsed, err := parser.TextToMetricFamilies(bytes.NewReader(text[:w]))
+	if err != nil {
+		return nil, fmt.Errorf("error parsing metric families: %v", err)
+	}
+	next := make(keptScrape, len(matches))
+	for name, m := range matches {
+		if m.equal {
+			next[name] = m.kept
+			parsed[name] = shareFamily(m.kept.family)
+		} else if family := parsed[name]; family != nil {
+			// A family the parser dropped for having no series is not kept.
+			next[name] = keptFamily{lines: m.lines, family: shareFamily(family)}
+		}
+	}
+	cache.last.Store(&next)
+	return parsed, nil
+}
+
+type familyMatch struct {
+	kept  keptFamily
+	equal bool
+	size  int
+	lines []byte
+}
+
+// shareFamily returns a new family object with mf's fields and series. The merges replace a
+// family's list of series, so they change the new object and not mf, and the list's capacity
+// is cut so that an append cannot write into mf's list either.
+func shareFamily(mf *dto.MetricFamily) *dto.MetricFamily {
+	return &dto.MetricFamily{Name: mf.Name, Help: mf.Help, Type: mf.Type, Unit: mf.Unit,
+		Metric: mf.Metric[:len(mf.Metric):len(mf.Metric)]}
 }
 
 // typeNotSet marks a family the text parser has created but not typed yet.
@@ -70,6 +184,15 @@ type familyState struct {
 type familyLineFilter struct {
 	keepFamilies map[string]struct{}
 	seen         map[string]familyState
+	// With record, apply notes where the lines of each kept family that does not start
+	// with a sample end up, as blocks of consecutive lines.
+	record bool
+	blocks []familyBlock
+}
+
+type familyBlock struct {
+	family            string
+	start, end, lines int
 }
 
 // apply blanks, in place, the lines that keep rejects. Newlines stay, so a
@@ -83,7 +206,11 @@ func (f *familyLineFilter) apply(text []byte) []byte {
 			w += copy(text[w:], text[r:])
 			break
 		}
-		if f.keep(text[r : r+end]) {
+		if keep, family := f.keep(text[r : r+end]); keep {
+			if f.record && family != nil {
+				// Before the copy, which can overwrite the line that family points into.
+				f.addLine(family, w, end+1)
+			}
 			w += copy(text[w:], text[r:r+end+1])
 		} else {
 			text[w] = '\n'
@@ -95,16 +222,17 @@ func (f *familyLineFilter) apply(text []byte) []byte {
 }
 
 // keep reports whether a line must reach the parser: it belongs to a kept or
-// passthrough family, or it is malformed and the parser should report it.
-func (f *familyLineFilter) keep(line []byte) bool {
+// passthrough family, or it is malformed and the parser should report it. For a
+// line of a kept family that is not passthrough it also returns the family.
+func (f *familyLineFilter) keep(line []byte) (bool, []byte) {
 	i := skipBlankTab(line, 0)
 	if i == len(line) {
-		return false
+		return false, nil
 	}
 	if line[i] != '#' {
 		end := metricNameEnd(line, i)
 		if end == i {
-			return true
+			return true, nil
 		}
 		family := f.family(line[i:end], true)
 		state := f.seen[string(family)]
@@ -112,7 +240,7 @@ func (f *familyLineFilter) keep(line []byte) bool {
 			state.typ = dto.MetricType_UNTYPED
 			f.seen[string(family)] = state
 		}
-		return state.passthrough || f.kept(family)
+		return f.keepFamily(family, state)
 	}
 	i = skipBlankTab(line, i+1)
 	keywordEnd := i
@@ -121,15 +249,15 @@ func (f *familyLineFilter) keep(line []byte) bool {
 	}
 	isType := string(line[i:keywordEnd]) == "TYPE"
 	if keywordEnd == len(line) || (!isType && string(line[i:keywordEnd]) != "HELP") {
-		return false
+		return false, nil
 	}
 	i = skipBlankTab(line, keywordEnd)
 	end := metricNameEnd(line, i)
 	if end == len(line) {
-		return false
+		return false, nil
 	}
 	if line[end] != ' ' && line[end] != '\t' {
-		return true
+		return true, nil
 	}
 	family := f.family(line[i:end], false)
 	state := f.seen[string(family)]
@@ -139,12 +267,32 @@ func (f *familyLineFilter) keep(line []byte) bool {
 			f.seen[string(family)] = state
 		}
 	}
-	return state.passthrough || f.kept(family)
+	return f.keepFamily(family, state)
+}
+
+func (f *familyLineFilter) keepFamily(family []byte, state familyState) (bool, []byte) {
+	if state.passthrough {
+		return true, nil
+	}
+	if f.kept(family) {
+		return true, family
+	}
+	return false, nil
 }
 
 func (f *familyLineFilter) kept(family []byte) bool {
 	_, ok := f.keepFamilies[string(family)]
 	return ok
+}
+
+// addLine notes a line of n bytes of family that apply wrote at start.
+func (f *familyLineFilter) addLine(family []byte, start, n int) {
+	if last := len(f.blocks) - 1; last >= 0 && f.blocks[last].end == start && f.blocks[last].family == string(family) {
+		f.blocks[last].end += n
+		f.blocks[last].lines++
+		return
+	}
+	f.blocks = append(f.blocks, familyBlock{family: string(family), start: start, end: start + n, lines: 1})
 }
 
 // family mirrors expfmt.TextParser.setOrCreateCurrentMF: an existing family by

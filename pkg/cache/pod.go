@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/vllm-project/aibrix/pkg/constants"
+	"github.com/vllm-project/aibrix/pkg/metrics"
 	"github.com/vllm-project/aibrix/pkg/utils"
 	atomic_ext "go.uber.org/atomic"
 	v1 "k8s.io/api/core/v1"
@@ -45,6 +46,9 @@ type Pod struct {
 	// Shared gateway labels are immutable for this Pod object and rebuilt on update.
 	gatewayMetricLabelsOnce sync.Once
 	gatewayMetricLabels     []string
+
+	// The last parsed scrape of this Pod object; an updated Pod starts without one.
+	scrapeCache metrics.ScrapeCache
 
 	// Telemetry metadata derived once from the Pod spec on add/update.
 	baseEngine            string

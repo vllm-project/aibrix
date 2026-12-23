@@ -1,0 +1,650 @@
+/*
+Copyright 2026 The Aibrix Team.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package metrics
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"math/rand"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	dto "github.com/prometheus/client_model/go"
+	"github.com/prometheus/common/expfmt"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+)
+
+// The families of the vLLM sample whose values change while an engine generates, and those
+// that change when a request ends. The third pattern changes every family that is read.
+var (
+	generatingFamilies = []string{
+		"vllm:generation_tokens_total", "vllm:inter_token_latency_seconds", "vllm:iteration_tokens_total",
+	}
+	requestEndFamilies = append([]string{
+		"http_request_duration_highr_seconds", "http_request_duration_seconds",
+		"vllm:e2e_request_latency_seconds", "vllm:kv_cache_usage_perc", "vllm:num_requests_running",
+		"vllm:request_decode_time_seconds", "vllm:request_generation_tokens",
+		"vllm:request_inference_time_seconds", "vllm:request_prefill_time_seconds",
+		"vllm:request_prompt_tokens", "vllm:request_queue_time_seconds",
+		"vllm:request_time_per_output_token_seconds",
+	}, generatingFamilies...)
+)
+
+// twoEngines is a vLLM text of two engines, whose series the engine merge adds up.
+const twoEngines = `# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="0",model_name="m"} 2
+vllm:num_requests_running{engine="1",model_name="m"} 3
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{engine="0",model_name="m"} 0.5
+vllm:kv_cache_usage_perc{engine="1",model_name="m"} 0.25
+# TYPE vllm:generation_tokens_total counter
+vllm:generation_tokens_total{engine="0",model_name="m"} 100
+vllm:generation_tokens_total{engine="1",model_name="m"} 50
+# TYPE vllm:time_to_first_token_seconds histogram
+vllm:time_to_first_token_seconds_bucket{engine="0",le="0.1",model_name="m"} 1
+vllm:time_to_first_token_seconds_bucket{engine="0",le="+Inf",model_name="m"} 2
+vllm:time_to_first_token_seconds_sum{engine="0",model_name="m"} 0.3
+vllm:time_to_first_token_seconds_count{engine="0",model_name="m"} 2
+vllm:time_to_first_token_seconds_bucket{engine="1",le="0.1",model_name="m"} 0
+vllm:time_to_first_token_seconds_bucket{engine="1",le="+Inf",model_name="m"} 1
+vllm:time_to_first_token_seconds_sum{engine="1",model_name="m"} 0.2
+vllm:time_to_first_token_seconds_count{engine="1",model_name="m"} 1
+`
+
+func keptScrapeOf(cache *ScrapeCache) keptScrape {
+	if kept := cache.last.Load(); kept != nil {
+		return *kept
+	}
+	return nil
+}
+
+func sortedNames[V any](families map[string]V) []string {
+	names := make([]string, 0, len(families))
+	for name := range families {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// reusedFamilies returns the families of after that are before's entries, not new parses.
+func reusedFamilies(before, after keptScrape) []string {
+	var reused []string
+	for name, k := range after {
+		if b, ok := before[name]; ok && &b.lines[0] == &k.lines[0] && b.family == k.family {
+			reused = append(reused, name)
+		}
+	}
+	sort.Strings(reused)
+	return reused
+}
+
+func readSet(names ...string) map[string]struct{} {
+	read := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		read[name] = struct{}{}
+	}
+	return read
+}
+
+func requireEqualFamilies(t *testing.T, want, got map[string]*dto.MetricFamily, msg string) {
+	t.Helper()
+	require.Equal(t, sortedNames(want), sortedNames(got), msg)
+	for name, family := range want {
+		require.True(t, proto.Equal(family, got[name]), "%s: family %s", msg, name)
+	}
+}
+
+// parseAsWithoutCache parses text through cache and requires the result of the parse
+// without a cache: the same families, or the same error.
+func parseAsWithoutCache(t *testing.T, cache *ScrapeCache, text string, read map[string]struct{}, msg string) (map[string]*dto.MetricFamily, error) {
+	t.Helper()
+	want, wantErr := parseFamilies(strings.NewReader(text), read, nil)
+	got, err := parseFamilies(strings.NewReader(text), read, cache)
+	if wantErr != nil {
+		require.EqualError(t, err, wantErr.Error(), msg)
+		require.Nil(t, got, msg)
+		return nil, err
+	}
+	require.NoError(t, err, msg)
+	requireEqualFamilies(t, want, got, msg)
+	return got, nil
+}
+
+// requireKeptAsParsed requires each kept family to equal a new parse of its kept lines,
+// so that nothing has written into a kept family or its series.
+func requireKeptAsParsed(t *testing.T, cache *ScrapeCache, msg string) {
+	t.Helper()
+	for name, k := range keptScrapeOf(cache) {
+		var parser expfmt.TextParser
+		parsed, err := parser.TextToMetricFamilies(bytes.NewReader(k.lines))
+		require.NoError(t, err, "%s: kept lines of %s", msg, name)
+		require.Equal(t, []string{name}, sortedNames(parsed), "%s: kept lines of %s", msg, name)
+		require.True(t, proto.Equal(parsed[name], k.family), "%s: kept family %s", msg, name)
+	}
+}
+
+func TestParseFamiliesWithCache(t *testing.T) {
+	const (
+		a        = "# HELP a A.\n# TYPE a gauge\na{x=\"1\"} 1\na{x=\"2\"} 2\n"
+		aValue   = "# HELP a A.\n# TYPE a gauge\na{x=\"1\"} 1\na{x=\"2\"} 3\n"
+		aHelp    = "# HELP a The A.\n# TYPE a gauge\na{x=\"1\"} 1\na{x=\"2\"} 2\n"
+		aMore    = "# HELP a A.\n# TYPE a gauge\na{x=\"1\"} 1\na{x=\"2\"} 2\na{x=\"3\"} 3\n"
+		aFewer   = "# HELP a A.\n# TYPE a gauge\na{x=\"1\"} 1\n"
+		b        = "# TYPE b_total counter\nb_total 5\n"
+		bValue   = "# TYPE b_total counter\nb_total 6\n"
+		bBad     = "# TYPE b_total counter\nb_total{x=\"1\" 5\n"
+		c        = "# TYPE c histogram\nc_bucket{le=\"1\"} 1\nc_bucket{le=\"+Inf\"} 2\nc_sum 3\nc_count 2\n"
+		split    = "# TYPE a gauge\na{x=\"1\"} 1\n" + b + "a{x=\"2\"} 2\n" + c
+		splitNew = "# TYPE a gauge\na{x=\"1\"} 1\n" + b + "a{x=\"2\"} 4\n" + c
+		empty    = "# HELP e E.\n# TYPE e gauge\n"
+		sample   = "s 1\n"
+	)
+	all := []string{"a", "b_total", "c"}
+	type step struct {
+		text string
+		// read replaces the row's read set for this step.
+		read []string
+		// reused are the families taken from the kept scrape; kept are those kept afterwards.
+		reused, kept []string
+		// errLine is the line a failed parse names, which is the line without a cache too.
+		errLine int
+	}
+	for _, tc := range []struct {
+		name  string
+		read  []string
+		steps []step
+	}{
+		{"first scrape", all, []step{{text: a + b + c, kept: all}}},
+		{"nothing changed", all, []step{
+			{text: a + b + c, kept: all},
+			{text: a + b + c, reused: all, kept: all},
+		}},
+		{"one family changed", all, []step{
+			{text: a + b + c, kept: all},
+			{text: aValue + b + c, reused: []string{"b_total", "c"}, kept: all},
+			{text: aValue + bValue + c, reused: []string{"a", "c"}, kept: all},
+		}},
+		{"HELP changed", all, []step{
+			{text: a + b + c, kept: all},
+			{text: aHelp + b + c, reused: []string{"b_total", "c"}, kept: all},
+		}},
+		{"a series added, then one dropped", all, []step{
+			{text: a + b + c, kept: all},
+			{text: aMore + b + c, reused: []string{"b_total", "c"}, kept: all},
+			{text: a + b + c, reused: []string{"b_total", "c"}, kept: all},
+			{text: aFewer + b + c, reused: []string{"b_total", "c"}, kept: all},
+		}},
+		{"families in another order", all, []step{
+			{text: a + b + c, kept: all},
+			{text: c + a + b, reused: all, kept: all},
+		}},
+		{"a family gone and back", all, []step{
+			{text: a + b + c, kept: all},
+			{text: a + c, reused: []string{"a", "c"}, kept: []string{"a", "c"}},
+			{text: a + b + c, reused: []string{"a", "c"}, kept: all},
+		}},
+		{"a family in two blocks, changed in the second", all, []step{
+			{text: split, kept: all},
+			{text: split, reused: all, kept: all},
+			{text: splitNew, reused: []string{"b_total", "c"}, kept: all},
+			{text: a + b + c, reused: []string{"b_total", "c"}, kept: all},
+		}},
+		{"a family declared without series", []string{"a", "b_total", "e"}, []step{
+			{text: a + empty + b, kept: []string{"a", "b_total"}},
+			{text: a + empty + b, reused: []string{"a", "b_total"}, kept: []string{"a", "b_total"}},
+		}},
+		{"a family that starts with a sample", []string{"a", "s"}, []step{
+			{text: sample + a, kept: []string{"a"}},
+			{text: sample + a, reused: []string{"a"}, kept: []string{"a"}},
+		}},
+		{"a malformed line in a changed family, then a good scrape", all, []step{
+			{text: a + b + c, kept: all},
+			{text: a + bBad + c, errLine: 6},
+			{text: a + "{bad} 1\n" + b + c, errLine: 5},
+			{text: a + bValue + c, reused: []string{"a", "c"}, kept: all},
+		}},
+		{"an unterminated last line", all, []step{
+			{text: a + b + c, kept: all},
+			{text: strings.TrimSuffix(a+b+c, "\n"), errLine: 11},
+			// Without a cache the parser reports a second HELP line of a, not the end of input.
+			{text: a + b + c + "# HELP a A.", errLine: 12},
+			{text: a + b + c + " \t", reused: all, kept: all},
+		}},
+		{"a read set that changes", nil, []step{
+			{text: a + b + c, read: []string{"a", "b_total"}, kept: []string{"a", "b_total"}},
+			{text: a + b + c, read: []string{"b_total", "c"}, reused: []string{"b_total"}, kept: []string{"b_total", "c"}},
+			{text: a + b + c, read: []string{"a", "b_total"}, reused: []string{"b_total"}, kept: []string{"a", "b_total"}},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cache ScrapeCache
+			for i, s := range tc.steps {
+				msg := fmt.Sprintf("step %d", i)
+				read := tc.read
+				if s.read != nil {
+					read = s.read
+				}
+				before := cache.last.Load()
+				got, err := parseAsWithoutCache(t, &cache, s.text, readSet(read...), msg)
+				if s.errLine > 0 {
+					require.ErrorContains(t, err, fmt.Sprintf("line %d:", s.errLine), msg)
+					require.Same(t, before, cache.last.Load(), "%s: a failed parse keeps the kept scrape", msg)
+					continue
+				}
+				require.NoError(t, err, msg)
+				after := keptScrapeOf(&cache)
+				var last keptScrape
+				if before != nil {
+					last = *before
+				}
+				assert.Equal(t, s.reused, reusedFamilies(last, after), "%s: reused", msg)
+				assert.Equal(t, s.kept, sortedNames(after), "%s: kept", msg)
+				for _, name := range s.reused {
+					// A new family object over the kept series, so the merges cannot reach the kept one.
+					require.NotSame(t, after[name].family, got[name], msg)
+					require.Same(t, after[name].family.Metric[0], got[name].Metric[0], msg)
+				}
+				requireKeptAsParsed(t, &cache, msg)
+			}
+		})
+	}
+}
+
+// addToFamilies adds k to every value of the families' series in a text where each family's
+// samples follow its TYPE line, as in the vLLM sample. A histogram stays a valid one.
+func addToFamilies(text string, families []string, k float64) string {
+	change := readSet(families...)
+	var out strings.Builder
+	current := ""
+	for _, line := range strings.SplitAfter(text, "\n") {
+		if fields := strings.Fields(line); len(fields) >= 3 && fields[0] == "#" && fields[1] == "TYPE" {
+			current = fields[2]
+		} else if _, ok := change[current]; ok && line != "" && line[0] != '#' {
+			name := line[:strings.IndexAny(line, "{ ")]
+			space := strings.LastIndexByte(line, ' ')
+			value, err := strconv.ParseFloat(strings.TrimSpace(line[space+1:]), 64)
+			if err == nil && (name == current || name == current+"_bucket" || name == current+"_sum" || name == current+"_count") {
+				line = line[:space+1] + strconv.FormatFloat(value+k, 'g', -1, 64) + "\n"
+			}
+		}
+		out.WriteString(line)
+	}
+	return out.String()
+}
+
+func TestParseFamiliesWithCacheOnVLLMSample(t *testing.T) {
+	payload, err := os.ReadFile(vllmMetricsTestdata)
+	require.NoError(t, err)
+	vllm := string(payload)
+	read := rawFamiliesToParse(NewEngineMetricsFetcher().getAvailableMetricsForEngine(EngineNameVLLM), EngineNameVLLM, true)
+	for _, tc := range []struct {
+		name     string
+		families []string
+	}{
+		{"generating", generatingFamilies},
+		{"request end", requestEndFamilies},
+		{"all", sortedNames(read)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cache ScrapeCache
+			for k := 0; k < 4; k++ {
+				msg := fmt.Sprintf("step %d", k)
+				before := keptScrapeOf(&cache)
+				_, err := parseAsWithoutCache(t, &cache, addToFamilies(vllm, tc.families, float64(k)), read, msg)
+				require.NoError(t, err, msg)
+				after := keptScrapeOf(&cache)
+				require.NotEmpty(t, after, msg)
+				var unchanged []string
+				if k > 0 {
+					for _, name := range sortedNames(after) {
+						if _, changed := readSet(tc.families...)[name]; !changed {
+							unchanged = append(unchanged, name)
+						}
+					}
+				}
+				require.Equal(t, unchanged, reusedFamilies(before, after), msg)
+				requireKeptAsParsed(t, &cache, msg)
+			}
+		})
+	}
+}
+
+func TestParseFamiliesWithCacheThroughMerges(t *testing.T) {
+	// The SGLang text of TestParseFamiliesMatchesFullParseOnEnginePayloads.
+	const sglangDP = `# HELP sglang:num_running_reqs The number of running requests.
+# TYPE sglang:num_running_reqs gauge
+sglang:num_running_reqs{model_name="m",dp_rank="0"} 3
+sglang:num_running_reqs{model_name="m",dp_rank="1"} 5
+# TYPE sglang:token_usage gauge
+sglang:token_usage{model_name="m",dp_rank="0"} 0.5
+sglang:token_usage{model_name="m",dp_rank="1"} 0.25
+# TYPE sglang:max_total_num_tokens gauge
+sglang:max_total_num_tokens{model_name="m",dp_rank="0"} 1000
+sglang:max_total_num_tokens{model_name="m",dp_rank="1"} 3000
+# TYPE sglang:cache_hit_rate gauge
+sglang:cache_hit_rate{model_name="m",dp_rank="0"} 0.5
+`
+	ef := NewEngineMetricsFetcher()
+	edit := func(text, old, new string) string {
+		require.Equal(t, 1, strings.Count(text, old), old)
+		return strings.Replace(text, old, new, 1)
+	}
+	for _, tc := range []struct {
+		name, engine string
+		steps        []string
+	}{
+		{"two engines", EngineNameVLLM, []string{
+			twoEngines,
+			edit(twoEngines, `{engine="1",model_name="m"} 3`, `{engine="1",model_name="m"} 4`),
+			edit(twoEngines, `{engine="0",le="+Inf",model_name="m"} 2`, `{engine="0",le="+Inf",model_name="m"} 3`),
+			twoEngines,
+			twoEngines,
+		}},
+		{"sglang dp attention", EngineNameSGLang, []string{
+			sglangDP,
+			sglangDP,
+			edit(sglangDP, `sglang:token_usage{model_name="m",dp_rank="1"} 0.25`, `sglang:token_usage{model_name="m",dp_rank="1"} 0.75`),
+			edit(sglangDP, `sglang:max_total_num_tokens{model_name="m",dp_rank="0"} 1000`, `sglang:max_total_num_tokens{model_name="m",dp_rank="0"} 2000`),
+			sglangDP,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			read := rawFamiliesToParse(ef.getAvailableMetricsForEngine(tc.engine), tc.engine, true)
+			var cache ScrapeCache
+			for i, text := range tc.steps {
+				msg := fmt.Sprintf("step %d", i)
+				want, err := parseFamilies(strings.NewReader(text), read, nil)
+				require.NoError(t, err, msg)
+				got, err := parseFamilies(strings.NewReader(text), read, &cache)
+				require.NoError(t, err, msg)
+				for _, families := range []map[string]*dto.MetricFamily{want, got} {
+					mergeEngineSeries(families)
+					mergeSGLangDPSeries(families)
+				}
+				requireEqualFamilies(t, want, got, msg)
+				requireKeptAsParsed(t, &cache, msg)
+			}
+			require.NotEmpty(t, keptScrapeOf(&cache))
+		})
+	}
+}
+
+// randomLine returns a generator of lines as TestParseFamiliesMatchesFullParseOnRandomText makes
+// them, over names.
+func randomLine(rng *rand.Rand, names []string) func() string {
+	types := []string{"counter", "gauge", "histogram", "summary", "untyped", "Gauge", "HISTOGRAM", "Summary",
+		"Histogram", `summ\ary`, "gauge ", "bogus", ""}
+	pick := func(items []string) string { return items[rng.Intn(len(items))] }
+	sample := func(name string) string {
+		var labels []string
+		if rng.Intn(2) == 0 {
+			labels = append(labels, fmt.Sprintf(`model_name="m%d"`, rng.Intn(2)))
+		}
+		switch rng.Intn(4) {
+		case 0:
+			labels = append(labels, `le="`+pick([]string{"0.5", "1", "+Inf"})+`"`)
+		case 1:
+			labels = append(labels, `quantile="`+pick([]string{"0.5", "0.9"})+`"`)
+		}
+		value := pick([]string{"1", "2.5", "0", "NaN", "+Inf", "17"})
+		if len(labels) == 0 {
+			return name + " " + value
+		}
+		return name + "{" + strings.Join(labels, ",") + "} " + value
+	}
+	return func() string {
+		switch r := rng.Intn(100); {
+		case r < 12:
+			return "# TYPE " + pick(names) + " " + pick(types)
+		case r < 20:
+			return "# HELP " + pick(names) + " some \\\\ help \\n text"
+		case r < 70:
+			return pick([]string{"", " ", "\t"}) + sample(pick(names))
+		case r < 74:
+			return pick([]string{"", "#", "# a comment", "# HELP", "# TYPE a", "# TYPE  a\tgauge", "  # HELP b x"})
+		case r < 76:
+			return pick([]string{"{bad} 1", "1abc 2", "a{x=\"1\" 1", "# HELP a{ x", "a 1 2 3", "a\r"})
+		default:
+			base := pick([]string{"a", "b", "c", "vllm:x"})
+			if rng.Intn(2) == 0 {
+				return base + `_bucket{le="1"} 3` + "\n" + base + "_sum 4\n" + base + "_count 3"
+			}
+			return base + `{quantile="0.5"} 1` + "\n" + base + "_sum 4\n" + base + "_count 3"
+		}
+	}
+}
+
+// TestParseFamiliesWithCacheOnRandomText chains generated texts, made as in
+// TestParseFamiliesMatchesFullParseOnRandomText, through one cache: each step is the last
+// text with lines changed, added or dropped, or a new text.
+func TestParseFamiliesWithCacheOnRandomText(t *testing.T) {
+	rng := rand.New(rand.NewSource(2))
+	names := []string{"a", "a_sum", "a_count", "a_bucket", "a_total", "b", "b_sum", "b_bucket", "c_count",
+		"c", "vllm:x", "vllm:x_bucket", "vllm:x_created", "_sum", "x_count_sum"}
+	line := randomLine(rng, names)
+	newText := func() []string {
+		lines := make([]string, 1+rng.Intn(30))
+		for i := range lines {
+			lines[i] = line()
+		}
+		return lines
+	}
+	newReadSet := func() map[string]struct{} {
+		read := map[string]struct{}{}
+		for _, name := range names {
+			if rng.Intn(2) == 0 {
+				read[name] = struct{}{}
+			}
+		}
+		return read
+	}
+
+	var steps, succeeded, repeated, reused int
+	for chain := 0; chain < 600; chain++ {
+		var cache ScrapeCache
+		var good []string
+		failed := false
+		var lastText string
+		var lastRead []string
+		lines, read := newText(), newReadSet()
+		for step := 0; step < 8; step++ {
+			switch r := rng.Intn(10); {
+			case step == 0:
+			case good != nil && r < 5 && failed:
+				// Back to the last text that parsed.
+				lines = append([]string(nil), good...)
+			case r == 0:
+				lines = newText()
+			case r == 1:
+				read = newReadSet()
+			case r < 4:
+				// The same text again.
+			default:
+				for n := 1 + rng.Intn(2); n > 0; n-- {
+					switch i := rng.Intn(len(lines) + 1); rng.Intn(3) {
+					case 0:
+						lines = append(lines[:i:i], append([]string{line()}, lines[i:]...)...)
+					case 1:
+						if i < len(lines) && len(lines) > 1 {
+							lines = append(lines[:i:i], lines[i+1:]...)
+						}
+					default:
+						if i < len(lines) {
+							lines[i] = line()
+						}
+					}
+				}
+			}
+			text := strings.Join(lines, "\n")
+			if rng.Intn(10) != 0 {
+				text += "\n"
+			}
+			msg := fmt.Sprintf("chain %d step %d: %q read=%v", chain, step, text, sortedNames(read))
+			before := cache.last.Load()
+			_, err := parseAsWithoutCache(t, &cache, text, read, msg)
+			steps++
+			if failed = err != nil; failed {
+				require.Same(t, before, cache.last.Load(), msg)
+				continue
+			}
+			good = append(good[:0:0], lines...)
+			succeeded++
+			if before != nil {
+				r := reusedFamilies(*before, keptScrapeOf(&cache))
+				if text == lastText && assert.ObjectsAreEqual(lastRead, sortedNames(read)) {
+					// The text the kept scrape was made from, with the same read set.
+					require.ElementsMatch(t, sortedNames(*before), r, msg)
+					repeated++
+				}
+				reused += len(r)
+			}
+			if before != cache.last.Load() {
+				lastText, lastRead = text, sortedNames(read)
+			}
+			requireKeptAsParsed(t, &cache, msg)
+		}
+	}
+	t.Logf("%d steps, %d parsed, %d of them a repeated text; %d families reused", steps, succeeded, repeated, reused)
+	require.Greater(t, succeeded, steps/4)
+	require.Greater(t, repeated, steps/20)
+	require.Greater(t, reused, steps/40)
+}
+
+func TestFetchAllTypedMetricsWithCacheMatchesFetchAllTypedMetrics(t *testing.T) {
+	payload, err := os.ReadFile(vllmMetricsTestdata)
+	require.NoError(t, err)
+	vllm := string(payload)
+	const sglang = `# TYPE sglang:num_running_reqs gauge
+sglang:num_running_reqs{model_name="m",dp_rank="0"} 3
+sglang:num_running_reqs{model_name="m",dp_rank="1"} 5
+# TYPE sglang:token_usage gauge
+sglang:token_usage{model_name="m",dp_rank="0"} 0.5
+sglang:token_usage{model_name="m",dp_rank="1"} 0.25
+# TYPE sglang:max_total_num_tokens gauge
+sglang:max_total_num_tokens{model_name="m",dp_rank="0"} 1000
+sglang:max_total_num_tokens{model_name="m",dp_rank="1"} 3000
+`
+	var body atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, body.Load().(string))
+	}))
+	defer server.Close()
+	endpoint := strings.TrimPrefix(server.URL, "http://")
+	ef := NewEngineMetricsFetcherWithConfig(EngineMetricsFetcherConfig{Timeout: 10 * time.Second})
+	for _, tc := range []struct {
+		name, engine string
+		steps        []string
+	}{
+		{"vllm", EngineNameVLLM, []string{
+			vllm,
+			vllm,
+			addToFamilies(vllm, generatingFamilies, 1),
+			addToFamilies(vllm, requestEndFamilies, 2),
+			strings.Replace(vllm, `"} 49.0`+"\n", `"} forty-nine`+"\n", 1),
+			strings.TrimSuffix(vllm, "\n"),
+			"invalid metrics format\n",
+			addToFamilies(vllm, requestEndFamilies, 2),
+			vllm,
+		}},
+		{"vllm two engines", EngineNameVLLM, []string{
+			twoEngines,
+			strings.Replace(twoEngines, `{engine="1",model_name="m"} 3`, `{engine="1",model_name="m"} 4`, 1),
+			strings.Replace(twoEngines, `{engine="0",le="+Inf",model_name="m"} 2`, `{engine="0",le="+Inf",model_name="m"} 3`, 1),
+			twoEngines,
+		}},
+		{"sglang", EngineNameSGLang, []string{
+			sglang,
+			strings.Replace(sglang, `dp_rank="1"} 0.25`, `dp_rank="1"} 0.75`, 1),
+			strings.Replace(sglang, `dp_rank="1"} 3000`, `dp_rank="1"} 2000`, 1),
+			sglang,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// In one order, so that the two results list their errors in the same order.
+			requested := ef.getAvailableMetricsForEngine(tc.engine)
+			sort.Strings(requested)
+			var cache ScrapeCache
+			for i, text := range tc.steps {
+				msg := fmt.Sprintf("step %d", i)
+				body.Store(text)
+				want, wantErr := ef.FetchAllTypedMetrics(context.Background(), endpoint, tc.engine, "pod", requested)
+				got, err := ef.FetchAllTypedMetricsWithCache(context.Background(), endpoint, tc.engine, "pod", requested, &cache)
+				if wantErr != nil {
+					require.EqualError(t, err, wantErr.Error(), msg)
+				} else {
+					require.NoError(t, err, msg)
+					require.Equal(t, want, got, msg)
+					require.Positive(t, len(got.Metrics)+len(got.ModelMetrics), msg)
+				}
+				// The fetch has merged and converted the families it returned.
+				requireKeptAsParsed(t, &cache, msg)
+			}
+			require.NotEmpty(t, keptScrapeOf(&cache))
+		})
+	}
+}
+
+func TestParseFamiliesWithCacheConcurrently(t *testing.T) {
+	payload, err := os.ReadFile(vllmMetricsTestdata)
+	require.NoError(t, err)
+	read := rawFamiliesToParse(NewEngineMetricsFetcher().getAvailableMetricsForEngine(EngineNameVLLM), EngineNameVLLM, true)
+	texts := []string{string(payload), addToFamilies(string(payload), requestEndFamilies, 1)}
+	wants := make([]map[string]*dto.MetricFamily, len(texts))
+	for i, text := range texts {
+		wants[i], err = parseFamilies(strings.NewReader(text), read, nil)
+		require.NoError(t, err)
+		mergeEngineSeries(wants[i])
+		mergeSGLangDPSeries(wants[i])
+	}
+	var cache ScrapeCache
+	var wg sync.WaitGroup
+	for g := 0; g < 2; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				text := (g + i/2) % len(texts)
+				got, err := parseFamilies(strings.NewReader(texts[text]), read, &cache)
+				if !assert.NoError(t, err) {
+					return
+				}
+				mergeEngineSeries(got)
+				mergeSGLangDPSeries(got)
+				assert.Equal(t, sortedNames(wants[text]), sortedNames(got))
+				for name, family := range wants[text] {
+					assert.True(t, proto.Equal(family, got[name]), "goroutine %d scrape %d: family %s", g, i, name)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	requireKeptAsParsed(t, &cache, "after concurrent scrapes")
+}
