@@ -32,6 +32,7 @@ import (
 	miniredis "github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
+	"github.com/vllm-project/aibrix/pkg/types"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -1224,6 +1225,31 @@ func TestScheduleRunningRequestsHygiene_RepairsDriftedField(t *testing.T) {
 	require.Equal(t, "0", got)
 }
 
+// lostReplyHook runs script and then reports a failure: Redis applied it, but the reply was lost.
+type lostReplyHook struct {
+	script *redis.Script
+	src    string
+}
+
+func (h *lostReplyHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h *lostReplyHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if err := next(ctx, cmd); err != nil || !isScriptCall(cmd, h.script, h.src) {
+			return err
+		}
+		// The drift check's correction runs the same script; only the request's +1 is lost.
+		if args := cmd.Args(); args[len(args)-2] != "1" {
+			return nil
+		}
+		err := errors.New("injected timeout after the script ran")
+		cmd.SetErr(err)
+		return err
+	}
+}
+func (h *lostReplyHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
 // hmgetRecorder records the hash keys of the HMGETs the drift check sends.
 type hmgetRecorder struct {
 	mu   sync.Mutex
@@ -1274,15 +1300,54 @@ func TestReconcileOwnRunningRequests_ReadsOnlyPodsThatCanBeWrong(t *testing.T) {
 
 	reconcilePasses(store, 1)
 	require.Equal(t, []string{busy}, rec.take(),
-		"once its field matched the local count, the written pod is not read again")
+		"once its field and local count were both zero, the written pod is not read again")
 
 	require.True(t, store.incrPodRunningRequests(testNamespace, "idle-written"))
 	reconcilePasses(store, 1)
 	require.ElementsMatch(t, []string{written, busy}, rec.take(), "until this gateway writes to it again")
 }
 
+// An increment Redis applied but reported as failed (a timeout after the script ran) is never
+// decremented, because completion skips the decrement of a failed increment. A drift check that
+// runs while the request is in flight finds the field equal to the local count; the pod must
+// still be read once it is idle.
+func TestReconcileOwnRunningRequests_RepairsAppliedIncrementReportedFailed(t *testing.T) {
+	client := newTestRunningRequestsClient(t)
+	client.AddHook(&lostReplyHook{script: runningRequestsIncrDecr, src: runningRequestsIncrDecrScript})
+	store := &Store{redisClient: client}
+	pod := newTestPod(0)
+	podKey := testNamespace + "/" + testPodName
+	store.metaPods.Store(podKey, pod)
+	field := func() string {
+		val, err := client.HGet(context.Background(), runningRequestsKey(testNamespace, testPodName),
+			runningRequestsGatewayInstanceID).Result()
+		require.NoError(t, err)
+		return val
+	}
+	ctx := types.NewRoutingContext(context.Background(), "random", "model", "", "lost-reply", "")
+	ctx.SetTargetPod(pod.Pod)
+
+	store.addPodStats(ctx, ctx.RequestID, "model")
+	require.Eventually(t, func() bool {
+		_, unsettled := store.ownRunningRequestsWrites(podKey)
+		return unsettled
+	}, 5*time.Second, time.Millisecond, "the increment did not return")
+	reconcilePasses(store, 1)
+	require.Equal(t, "1", field(), "while in flight the field matches the local count")
+
+	store.donePodStats(ctx, ctx.RequestID, "model", 0)
+	require.Zero(t, atomic.LoadInt32(&pod.runningRequests))
+	require.Equal(t, "1", field(), "no decrement follows an increment reported as failed")
+
+	reconcilePasses(store, runningRequestsDriftConfirmPasses)
+	require.Equal(t, "0", field())
+	reconcilePasses(store, 1)
+	_, unsettled := store.ownRunningRequestsWrites(podKey)
+	require.False(t, unsettled, "once the field and the local count are both zero, the pod is left alone")
+}
+
 // A write that returns while the drift check reads its pod may have landed after the read, so a
-// matching field must not clear the mark that write left.
+// field read as zero must not clear the mark that write left.
 func TestReconcileOwnRunningRequests_KeepsMarkOfWriteReturningDuringTheRead(t *testing.T) {
 	store, client, _ := newTestReconcileStore(t, 0) // marked; no field, matching the local 0
 	podKey := testNamespace + "/" + testPodName
@@ -1290,13 +1355,13 @@ func TestReconcileOwnRunningRequests_KeepsMarkOfWriteReturningDuringTheRead(t *t
 	client.AddHook(hook)
 
 	reconcilePasses(store, 1)
-	_, marked := store.runningRequestsWritten.Load(podKey)
-	require.True(t, marked, "the pod must be read again on the next pass")
+	_, unsettled := store.ownRunningRequestsWrites(podKey)
+	require.True(t, unsettled, "the pod must be read again on the next pass")
 
 	hook.onRead = nil
 	reconcilePasses(store, 1)
-	_, marked = store.runningRequestsWritten.Load(podKey)
-	require.False(t, marked, "with no write during the read, a matching field clears the mark")
+	_, unsettled = store.ownRunningRequestsWrites(podKey)
+	require.False(t, unsettled, "with no write during the read, a zero field and count settle the pod")
 }
 
 // Every write to this gateway's own field marks the pod, whether it landed or not: a failed
@@ -1306,19 +1371,23 @@ func TestNoteOwnRunningRequestsWrite_MarksAfterEveryWrite(t *testing.T) {
 	store := &Store{redisClient: client}
 	podKey := testNamespace + "/" + testPodName
 	marked := func() bool {
-		_, ok := store.runningRequestsWritten.Load(podKey)
-		return ok
+		_, unsettled := store.ownRunningRequestsWrites(podKey)
+		return unsettled
+	}
+	settle := func() {
+		writes, _ := store.ownRunningRequestsWrites(podKey)
+		store.settleOwnRunningRequestsWrites(podKey, writes)
 	}
 
 	require.True(t, store.incrPodRunningRequests(testNamespace, testPodName))
 	require.True(t, marked(), "a write that landed")
 
-	store.runningRequestsWritten.Delete(podKey)
+	settle()
 	admitted, _, _ := store.admitRunningRequest(testNamespace, testPodName, 10, 0)
 	require.True(t, admitted)
 	require.True(t, marked(), "an admission applies the same +1")
 
-	store.runningRequestsWritten.Delete(podKey)
+	settle()
 	client.AddHook(&cmdHook{before: func(_ context.Context, cmd redis.Cmder) error {
 		if isScriptCall(cmd, runningRequestsIncrDecr, runningRequestsIncrDecrScript) {
 			return errors.New("injected write failure")
@@ -1341,12 +1410,23 @@ func TestForgetStaleRunningRequestsWrites(t *testing.T) {
 
 	clk.advance(runningRequestsTTL)
 	store.forgetStaleRunningRequestsWrites(clk.now())
-	require.ElementsMatch(t, []string{known, gone}, store.runningRequestsWritten.Keys(),
-		"the gone pod's hash may still exist until the TTL has passed")
+	require.Contains(t, store.runningRequestsWritten, known)
+	require.Contains(t, store.runningRequestsWritten, gone, "the gone pod's hash may still exist until the TTL has passed")
 
 	clk.advance(time.Nanosecond)
 	store.forgetStaleRunningRequestsWrites(clk.now())
-	require.Equal(t, []string{known}, store.runningRequestsWritten.Keys())
+	require.Contains(t, store.runningRequestsWritten, known)
+	require.NotContains(t, store.runningRequestsWritten, gone)
+}
+
+// A write is recorded twice per request, so recording one for a pod already known to be written
+// must not allocate.
+func TestNoteOwnRunningRequestsWrite_DoesNotAllocate(t *testing.T) {
+	store := &Store{}
+	podKey := testNamespace + "/" + testPodName
+	store.noteOwnRunningRequestsWrite(podKey)
+
+	require.Zero(t, testing.AllocsPerRun(100, func() { store.noteOwnRunningRequestsWrite(podKey) }))
 }
 
 // The TTL refresh runs once per runningRequestsTTLRefreshInterval, not on every hygiene pass;

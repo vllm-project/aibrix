@@ -594,29 +594,68 @@ func (s runningRequestsDriftState) observe(redisCount, local int64) (runningRequ
 	return runningRequestsDriftState{}, -int64(direction) * s.minGap
 }
 
-// runningRequestsWriteMark records that a write to this gateway's own field in one pod's hash
-// returned at a given time. Each write stores a new mark, so the drift check can compare the
-// mark it read with the current one to tell whether a write has returned since.
-type runningRequestsWriteMark struct{ at time.Time }
+// runningRequestsWriteMark counts the writes to this gateway's own field in one pod's hash. It
+// is stored by value and updated in place under runningRequestsWrittenMu, so recording a write
+// to a pod already in the map does not allocate.
+type runningRequestsWriteMark struct {
+	writes  uint64    // writes that have returned
+	settled uint64    // writes when the field and the local count were last both seen at zero
+	at      time.Time // when the latest write returned
+}
 
 // noteOwnRunningRequestsWrite marks podKey once a write to this gateway's own field in the
 // pod's hash returns, whether it succeeded or not: a failed write may have left the field
 // wrong, and a write that was still in flight when the drift check last looked may have
 // landed since.
 func (c *Store) noteOwnRunningRequestsWrite(podKey string) {
-	c.runningRequestsWritten.Store(podKey, &runningRequestsWriteMark{at: c.now()})
+	now := c.now()
+	c.runningRequestsWrittenMu.Lock()
+	defer c.runningRequestsWrittenMu.Unlock()
+	if c.runningRequestsWritten == nil {
+		c.runningRequestsWritten = make(map[string]runningRequestsWriteMark)
+	}
+	mark := c.runningRequestsWritten[podKey]
+	mark.writes++
+	mark.at = now
+	c.runningRequestsWritten[podKey] = mark
+}
+
+// ownRunningRequestsWrites returns how many writes to podKey have returned, and whether any has
+// since the pod was last settled (see settleOwnRunningRequestsWrites).
+func (c *Store) ownRunningRequestsWrites(podKey string) (writes uint64, unsettled bool) {
+	c.runningRequestsWrittenMu.Lock()
+	defer c.runningRequestsWrittenMu.Unlock()
+	mark := c.runningRequestsWritten[podKey]
+	return mark.writes, mark.writes != mark.settled
+}
+
+// settleOwnRunningRequestsWrites records that the field and the local count were both seen at
+// zero after the first writes writes to podKey. A write that returned since leaves the pod
+// unsettled.
+func (c *Store) settleOwnRunningRequestsWrites(podKey string, writes uint64) {
+	c.runningRequestsWrittenMu.Lock()
+	defer c.runningRequestsWrittenMu.Unlock()
+	if mark, ok := c.runningRequestsWritten[podKey]; ok {
+		mark.settled = writes
+		c.runningRequestsWritten[podKey] = mark
+	}
 }
 
 // forgetStaleRunningRequestsWrites drops the marks of pods this gateway no longer knows once
 // their hash would have expired anyway, runningRequestsTTL after the write, so that pod
 // churn does not grow the map without bound.
 func (c *Store) forgetStaleRunningRequestsWrites(now time.Time) {
-	c.runningRequestsWritten.Range(func(podKey string, mark *runningRequestsWriteMark) bool {
-		if _, known := c.metaPods.Load(podKey); !known && now.Sub(mark.at) > runningRequestsTTL {
-			c.runningRequestsWritten.CompareAndDelete(podKey, mark)
+	c.runningRequestsWrittenMu.Lock()
+	defer c.runningRequestsWrittenMu.Unlock()
+	for podKey, mark := range c.runningRequestsWritten {
+		// The age is checked first: it is the cheaper test, and writers wait on this lock.
+		if now.Sub(mark.at) <= runningRequestsTTL {
+			continue
 		}
-		return true
-	})
+		if _, known := c.metaPods.Load(podKey); !known {
+			delete(c.runningRequestsWritten, podKey)
+		}
+	}
 }
 
 // reconcileOwnRunningRequests repairs this gateway's own field in each pod's
@@ -652,11 +691,11 @@ func (c *Store) forgetStaleRunningRequestsWrites(now time.Time) {
 // to a pod could keep the correction from ever landing.
 //
 // Only pods whose field can be wrong are read: those with requests in flight here, and those
-// this gateway has written to since their field was last seen to match the local count (see
-// noteOwnRunningRequestsWrite). An idle pod whose field matched cannot drift until this
-// gateway writes to it again, so reading every known pod each pass only cost one HMGET per
-// pod per second. If Redis loses data, a pod with requests in flight is still read, and an
-// idle pod has nothing left to correct.
+// this gateway has written to since their field and local count were last both seen at zero
+// (see noteOwnRunningRequestsWrite). An idle pod seen that way cannot drift until this gateway
+// writes to it again, so reading every known pod each pass only cost one HMGET per pod per
+// second. If Redis loses data, a pod with requests in flight is still read, and an idle pod
+// has nothing left to correct.
 //
 // Runs from the hygiene pass, which runningRequestsHygieneBusy keeps to one at a time,
 // so runningRequestsDrift needs no lock. Best-effort: a failed read or write is retried
@@ -672,16 +711,16 @@ func (c *Store) reconcileOwnRunningRequests() {
 		pod    *Pod
 		podKey string
 		key    string
-		// mark is the pod's write mark when the pass started, nil if it had none.
-		mark *runningRequestsWriteMark
+		// writes is how many writes to the pod had returned when the pass started.
+		writes uint64
 	}
 	var samples []sample
 	c.metaPods.Range(func(podKey string, pod *Pod) bool {
-		mark, _ := c.runningRequestsWritten.Load(podKey)
-		if mark == nil && atomic.LoadInt32(&pod.runningRequests) == 0 {
-			return true // idle, and its field matched when last read: nothing can be wrong
+		writes, unsettled := c.ownRunningRequestsWrites(podKey)
+		if !unsettled && atomic.LoadInt32(&pod.runningRequests) == 0 {
+			return true // idle, and not written to since its field was seen at zero
 		}
-		samples = append(samples, sample{pod: pod, podKey: podKey, key: runningRequestsKeyForPodKey(podKey), mark: mark})
+		samples = append(samples, sample{pod: pod, podKey: podKey, key: runningRequestsKeyForPodKey(podKey), writes: writes})
 		return true
 	})
 	if len(samples) == 0 {
@@ -757,10 +796,12 @@ func (c *Store) reconcileOwnRunningRequests() {
 				keepState(s.key)
 				continue
 			}
-			if observed == local && s.mark != nil {
-				// The field matches, so the pod needs no read until this gateway writes to it
-				// again. A write that returned during this pass replaced the mark, and keeps it.
-				c.runningRequestsWritten.CompareAndDelete(s.podKey, s.mark)
+			if observed == 0 && local == 0 {
+				// Nothing is left to correct, so the pod needs no read until this gateway writes to
+				// it again. A write that returned during this pass keeps the pod unsettled.
+				// A match above zero is not enough: if it includes an increment that was applied but
+				// reported as failed, completion sends no decrement, so no write would follow.
+				c.settleOwnRunningRequestsWrites(s.podKey, s.writes)
 			}
 			state, delta := c.runningRequestsDrift[s.key].observe(observed, local)
 			if delta != 0 {
