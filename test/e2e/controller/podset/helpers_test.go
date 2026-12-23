@@ -129,23 +129,29 @@ func (h *podSetHarness) cleanup(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), podSetCleanupTimeout)
 	defer cancel()
-	propagation := metav1.DeletePropagationForeground
-	err := h.kubeClient.CoreV1().Namespaces().Delete(ctx, h.namespace, metav1.DeleteOptions{
-		PropagationPolicy: &propagation,
-	})
+	// Wait for each PodSet and its Pods to go, which also checks that the controller
+	// removes the PodSet finalizer. The namespace then holds nothing that needs a wait,
+	// so it is deleted without waiting for the namespace controller.
+	podSets := &orchestrationv1alpha1.PodSetList{}
+	if err := h.apiClient.List(ctx, podSets, client.InNamespace(h.namespace)); err != nil {
+		t.Errorf("list PodSets in %s: %v", h.namespace, err)
+	}
+	for i := range podSets.Items {
+		name := podSets.Items[i].Name
+		if err := h.deletePodSetForeground(ctx, name); err != nil {
+			t.Errorf("delete PodSet %s/%s: %v", h.namespace, name, err)
+			continue
+		}
+		if err := h.waitForPodSetGone(ctx, name); err != nil {
+			t.Error(err)
+		}
+		if err := h.waitForNoPods(ctx, name); err != nil {
+			t.Error(err)
+		}
+	}
+	err := h.kubeClient.CoreV1().Namespaces().Delete(ctx, h.namespace, metav1.DeleteOptions{})
 	if err != nil && !apierrors.IsNotFound(err) {
 		t.Errorf("delete PodSet E2E namespace %s: %v", h.namespace, err)
-		return
-	}
-	if err := wait.PollUntilContextTimeout(ctx, podSetPollInterval, podSetCleanupTimeout, true,
-		func(ctx context.Context) (bool, error) {
-			_, err := h.kubeClient.CoreV1().Namespaces().Get(ctx, h.namespace, metav1.GetOptions{})
-			if apierrors.IsNotFound(err) {
-				return true, nil
-			}
-			return false, err
-		}); err != nil {
-		t.Errorf("wait for PodSet E2E namespace %s deletion: %v", h.namespace, err)
 	}
 }
 
