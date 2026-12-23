@@ -424,12 +424,12 @@ func (l *rateLimitedErrorLog) log(event string, err error, msg string, keysAndVa
 
 func registerGauge[T prometheus.Collector](c T, name string) T {
 	if err := prometheus.Register(c); err != nil {
-		registered, ok := err.(prometheus.AlreadyRegisteredError)
-		if !ok {
-			klog.ErrorS(err, "failed to register remote running metric", "metric", name)
-			return c
+		if registered, ok := err.(prometheus.AlreadyRegisteredError); ok {
+			if existing, ok := registered.ExistingCollector.(T); ok {
+				return existing
+			}
 		}
-		return registered.ExistingCollector.(T)
+		klog.ErrorS(err, "failed to register remote running metric", "metric", name)
 	}
 	return c
 }
