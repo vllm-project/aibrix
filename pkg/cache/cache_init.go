@@ -223,6 +223,9 @@ type Store struct {
 	// Only the hygiene pass touches it, and runningRequestsHygieneBusy keeps that to one
 	// at a time, so it needs no lock.
 	runningRequestsDrift map[string]runningRequestsDriftState
+	// runningRequestsTTLRefreshedAt is when refreshInFlightPodHashTTLs last succeeded. Only
+	// the hygiene pass touches it.
+	runningRequestsTTLRefreshedAt time.Time
 	// runningRequestsClockOffsetMillis is (Redis server time - this process's local
 	// time), in milliseconds, as of the most recent successful liveness heartbeat.
 	// Every gateway instance stamps its heartbeat and computes liveness cutoffs from

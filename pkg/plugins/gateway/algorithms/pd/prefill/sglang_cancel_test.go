@@ -54,6 +54,38 @@ func (t responseObservedTransport) RoundTrip(req *http.Request) (*http.Response,
 	return resp, err
 }
 
+// prefillsRunning is the number of prefill goroutines running in this test binary. Each one
+// increments the outstanding-prefill gauge first and decrements it last, after it has released
+// its charges and logged.
+var prefillsRunning atomic.Int64
+
+// The gauge hooks are wrapped here, before any test starts a goroutine: swapping them inside a
+// test would race with the goroutines earlier tests left running.
+func init() {
+	inc, dec := metrics.IncGaugeMetricFnForTest, metrics.DecGaugeMetricFnForTest
+	metrics.IncGaugeMetricFnForTest = func(name, help string, labelNames []string, labelValues ...string) {
+		if name == metrics.GatewayPrefillOutstandingRequests {
+			prefillsRunning.Add(1)
+		}
+		inc(name, help, labelNames, labelValues...)
+	}
+	metrics.DecGaugeMetricFnForTest = func(name, help string, labelNames []string, labelValues ...string) {
+		dec(name, help, labelNames, labelValues...)
+		if name == metrics.GatewayPrefillOutstandingRequests {
+			prefillsRunning.Add(-1)
+		}
+	}
+}
+
+// waitForPrefills returns once no prefill goroutine is running. The trackers read zero while a
+// goroutine is still logging, so this, not the trackers, says it is safe to read the logs or to
+// change klog's state and the metric hooks.
+func waitForPrefills(t *testing.T) {
+	t.Helper()
+	assert.Eventually(t, func() bool { return prefillsRunning.Load() == 0 },
+		5*time.Second, time.Millisecond, "a prefill goroutine did not exit")
+}
+
 func TestSGLangStreamEndClosesPrefill(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
@@ -67,6 +99,7 @@ func TestSGLangStreamEndClosesPrefill(t *testing.T) {
 		{name: "routing_context_reused", recycleContext: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			waitForPrefills(t) // left by earlier tests, which only wait for the failure they assert
 			state := klog.CaptureState()
 			defer state.Restore()
 			flags := flag.NewFlagSet("stream-end", flag.ContinueOnError)
@@ -134,6 +167,7 @@ func TestSGLangStreamEndClosesPrefill(t *testing.T) {
 			defer func(leg *types.PDLegState) {
 				cancel()
 				waitForDecodeAbort(t, leg)
+				waitForPrefills(t) // also on a failed assertion, before klog is restored
 			}(ctx.PDLeg())
 			select {
 			case <-started:
@@ -183,6 +217,7 @@ func TestSGLangStreamEndClosesPrefill(t *testing.T) {
 				active, _ := exec.tokenLoad.GetLoad(podKey)
 				return exec.tracker.GetPrefillRequestCountsForPod(podKey) == 0 && active == 0
 			}, 2*time.Second, time.Millisecond)
+			waitForPrefills(t)
 			klog.Flush()
 			if tc.decodeResponded {
 				assert.Nil(t, leg.PrefillFailure())
