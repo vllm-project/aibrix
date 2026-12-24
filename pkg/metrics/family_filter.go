@@ -31,13 +31,33 @@ import (
 // maxPooledScrapeBuffer bounds the scrape buffers kept for reuse.
 const maxPooledScrapeBuffer = 4 << 20
 
+// maxKeptScrapeLines bounds the bytes of read families' lines that a ScrapeCache keeps. A scrape
+// with more is parsed without reuse and, if it parses, empties the cache.
+const maxKeptScrapeLines = 256 << 10
+
 // Parsed families copy their strings, so a scrape buffer can be reused once parsed.
 var scrapeBufferPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
 
 // ScrapeCache keeps an endpoint's last parsed scrape, so that a family whose lines are
 // byte-identical to that scrape's is not parsed again. The zero value is empty and ready.
+// Once closed, it keeps nothing again: a scrape with it parses every family, as without a cache.
 type ScrapeCache struct {
 	last atomic.Pointer[keptScrape]
+}
+
+// closedScrape marks a closed cache. A scrape swaps against the kept scrape it loaded, so a
+// scrape in flight when the cache is closed cannot replace the marker.
+var closedScrape = new(keptScrape)
+
+// Close empties the cache for good.
+func (c *ScrapeCache) Close() {
+	c.last.Store(closedScrape)
+}
+
+// HasKeptScrape reports whether the cache keeps the parse of any family.
+func (c *ScrapeCache) HasKeptScrape() bool {
+	kept := c.last.Load()
+	return kept != nil && len(*kept) > 0
 }
 
 // keptScrape holds each read family of a scrape that parsed. A scrape never changes one:
@@ -55,6 +75,10 @@ type keptFamily struct {
 // families that start with a HELP or TYPE line. Every family it returns parses the same.
 // With a cache, it also skips a family whose lines equal those of the cache's last scrape.
 func parseFamilies(reader io.Reader, families map[string]struct{}, cache *ScrapeCache) (map[string]*dto.MetricFamily, error) {
+	var kept *keptScrape
+	if cache != nil {
+		kept = cache.last.Load()
+	}
 	buf := scrapeBufferPool.Get().(*bytes.Buffer)
 	buf.Reset()
 	defer func() {
@@ -66,8 +90,8 @@ func parseFamilies(reader io.Reader, families map[string]struct{}, cache *Scrape
 		return nil, fmt.Errorf("error parsing metric families: %v", err)
 	}
 	filter := familyLineFilter{keepFamilies: families, seen: make(map[string]familyState, 128)}
-	if text := buf.Bytes(); cache != nil && lastLineTerminated(text) {
-		return filter.parseReusing(text, cache)
+	if text := buf.Bytes(); cache != nil && kept != closedScrape && lastLineTerminated(text) {
+		return filter.parseReusing(text, cache, kept)
 	}
 	var parser expfmt.TextParser
 	parsed, err := parser.TextToMetricFamilies(bytes.NewReader(filter.apply(buf.Bytes())))
@@ -86,15 +110,31 @@ func lastLineTerminated(text []byte) bool {
 }
 
 // parseReusing parses text as parseFamilies does without a cache, except that a read family
-// whose lines, over all its blocks and in order, equal its kept lines is blanked too and its
-// kept parse returned. The cache's last scrape is replaced only when the parse succeeds.
-func (f *familyLineFilter) parseReusing(text []byte, cache *ScrapeCache) (map[string]*dto.MetricFamily, error) {
+// whose lines, over all its blocks and in order, equal those of kept is blanked too and its
+// kept parse returned. Only a parse that succeeds changes the cache, and only if the cache
+// still holds kept.
+func (f *familyLineFilter) parseReusing(text []byte, cache *ScrapeCache, kept *keptScrape) (map[string]*dto.MetricFamily, error) {
 	var last keptScrape
-	if kept := cache.last.Load(); kept != nil {
+	if kept != nil {
 		last = *kept
 	}
 	f.record = true
 	text = f.apply(text)
+
+	size := 0
+	for _, b := range f.blocks {
+		size += b.end - b.start
+	}
+	if size > maxKeptScrapeLines {
+		// Too large to keep: parsed without reuse, and what the cache kept is released.
+		var parser expfmt.TextParser
+		parsed, err := parser.TextToMetricFamilies(bytes.NewReader(text))
+		if err != nil {
+			return nil, fmt.Errorf("error parsing metric families: %v", err)
+		}
+		cache.last.CompareAndSwap(kept, nil)
+		return parsed, nil
+	}
 
 	matches := make(map[string]familyMatch, len(last))
 	for _, b := range f.blocks {
@@ -108,22 +148,22 @@ func (f *familyLineFilter) parseReusing(text []byte, cache *ScrapeCache) (map[st
 		m.size += len(lines)
 		matches[b.family] = m
 	}
+	changed := len(matches) != len(last)
 	for name, m := range matches {
 		if m.equal = m.equal && m.size == len(m.kept.lines); !m.equal {
 			m.lines = make([]byte, 0, m.size)
+			changed = true
 		}
 		matches[name] = m
 	}
-	// Copy the other families' lines out of the scrape buffer before blanking moves them.
-	for _, b := range f.blocks {
-		if m := matches[b.family]; !m.equal {
-			m.lines = append(m.lines, text[b.start:b.end]...)
-			matches[b.family] = m
-		}
-	}
 	w, r := 0, 0
 	for _, b := range f.blocks {
-		if !matches[b.family].equal {
+		// Blanking has written no further than the end of the last block it blanked, so this
+		// block is still whole.
+		m := matches[b.family]
+		if !m.equal {
+			m.lines = append(m.lines, text[b.start:b.end]...)
+			matches[b.family] = m
 			continue
 		}
 		w += copy(text[w:], text[r:b.start])
@@ -140,6 +180,13 @@ func (f *familyLineFilter) parseReusing(text []byte, cache *ScrapeCache) (map[st
 	if err != nil {
 		return nil, fmt.Errorf("error parsing metric families: %v", err)
 	}
+	if !changed {
+		// The kept scrape holds exactly these families, all unchanged: it stays as it is.
+		for name, m := range matches {
+			parsed[name] = shareFamily(m.kept.family)
+		}
+		return parsed, nil
+	}
 	next := make(keptScrape, len(matches))
 	for name, m := range matches {
 		if m.equal {
@@ -150,7 +197,7 @@ func (f *familyLineFilter) parseReusing(text []byte, cache *ScrapeCache) (map[st
 			next[name] = keptFamily{lines: m.lines, family: shareFamily(family)}
 		}
 	}
-	cache.last.Store(&next)
+	cache.last.CompareAndSwap(kept, &next)
 	return parsed, nil
 }
 

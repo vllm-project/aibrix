@@ -41,6 +41,8 @@ import (
 func BenchmarkPodMetricsScrapeChanging(b *testing.B) {
 	payload, err := os.ReadFile("../metrics/testdata/vllm_metrics.txt")
 	require.NoError(b, err)
+	require.True(b, bytes.HasSuffix(payload, []byte("\n")),
+		"the vLLM sample must end with a newline: the second body is built from whole lines")
 	c := &Store{engineMetricsFetcher: metrics.NewEngineMetricsFetcher()}
 
 	// The sample's families that the worker reads, with the bytes of their lines.
@@ -159,14 +161,18 @@ func BenchmarkPodMetricsScrapeChanging(b *testing.B) {
 	}
 }
 
-// forEachSampleLine calls f with each line of the vLLM sample, with its newline, and the
-// family it belongs to there, and returns the lines f returns. Each family's lines follow
-// its HELP and TYPE lines, and a histogram's series carry its name with a suffix.
+// forEachSampleLine calls f with each line of the vLLM sample, with its newline if it has one,
+// and the family it belongs to there, and returns the lines f returns. Each family's lines
+// follow its HELP and TYPE lines, and a histogram's series carry its name with a suffix.
 func forEachSampleLine(text []byte, f func(family string, line []byte) []byte) []byte {
 	var out []byte
 	family := ""
 	for len(text) > 0 {
 		end := bytes.IndexByte(text, '\n') + 1
+		if end == 0 {
+			// A last line without a newline.
+			end = len(text)
+		}
 		line := text[:end]
 		text = text[end:]
 		if fields := strings.Fields(string(line)); len(fields) >= 3 && fields[0] == "#" {

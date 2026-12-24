@@ -119,3 +119,84 @@ vllm:e2e_request_latency_seconds_count{model_name="m"} 5
 		require.Equal(t, step.want, got, step.name)
 	}
 }
+
+// A scrape in flight when its pod is deleted or replaced leaves nothing kept for the old object,
+// and the object that replaces it starts with an empty cache of its own.
+func TestWorkerScrapeInFlightWhenPodIsDeletedOrReplaced(t *testing.T) {
+	const first = `# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{model_name="m"} 3
+`
+	const second = `# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{model_name="m"} 4
+`
+	for _, replace := range []bool{false, true} {
+		name := "deleted"
+		if replace {
+			name = "replaced"
+		}
+		t.Run(name, func(t *testing.T) {
+			var body atomic.Value
+			var hold atomic.Bool
+			arrived, release := make(chan struct{}), make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if hold.Load() {
+					arrived <- struct{}{}
+					<-release
+				}
+				_, _ = w.Write([]byte(body.Load().(string)))
+			}))
+			defer server.Close()
+			_, port, err := net.SplitHostPort(server.Listener.Addr().String())
+			require.NoError(t, err)
+			c := &Store{engineMetricsFetcher: metrics.NewEngineMetricsFetcher()}
+			pod := newReadyMetricsPod("pod", "uid-pod")
+			pod.Status.PodIP = "127.0.0.1"
+			pod.Labels[MetricPortLabel] = port
+			key := utils.GeneratePodKey(pod.Namespace, pod.Name)
+			c.metaPods.Store(key, pod)
+			scrape := func(pod *Pod) {
+				jobs := make(chan podMetricsJob, 1)
+				jobs <- podMetricsJob{Pod: pod}
+				close(jobs)
+				c.worker(jobs)
+			}
+
+			body.Store(first)
+			scrape(pod)
+			require.True(t, pod.scrapeCache.HasKeptScrape())
+
+			body.Store(second)
+			hold.Store(true)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				scrape(pod)
+			}()
+			select {
+			case <-arrived:
+			case <-done:
+				t.Fatal("the scrape ended before it reached the server")
+			}
+			if replace {
+				updated := pod.DeepCopy()
+				updated.ResourceVersion = "2"
+				c.updatePod(pod.Pod, updated)
+			} else {
+				c.deletePod(pod.Pod)
+			}
+			hold.Store(false)
+			close(release)
+			<-done
+			require.False(t, pod.scrapeCache.HasKeptScrape())
+
+			if replace {
+				current, ok := c.metaPods.Load(key)
+				require.True(t, ok)
+				require.NotSame(t, pod, current)
+				require.False(t, current.scrapeCache.HasKeptScrape())
+				scrape(current)
+				require.True(t, current.scrapeCache.HasKeptScrape())
+			}
+		})
+	}
+}

@@ -660,6 +660,9 @@ func (c *Store) deletePodLocked(podName, podNamespace string) *Pod {
 
 	metaPod, ok := c.metaPods.LoadAndDelete(key)
 	if ok {
+		// recentlyDeletedPods keeps the object for a while: release its kept scrape now, also
+		// against a scrape of it in flight.
+		metaPod.scrapeCache.Close()
 		snap := &deletedPodSnapshot{
 			pod:               metaPod,
 			podIP:             metaPod.Status.PodIP,
