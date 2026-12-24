@@ -46,6 +46,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -99,7 +100,7 @@ type ModelWarmupReconciler struct {
 }
 
 func Add(mgr manager.Manager, _ config.RuntimeConfig) error {
-	return ctrl.NewControllerManagedBy(mgr).Named(controllerName).
+	if err := ctrl.NewControllerManagedBy(mgr).Named(controllerName).
 		For(&modelv1alpha1.ModelWarmup{}, builder.WithPredicates()).
 		Owns(&batchv1.Job{}).
 		Watches(
@@ -112,7 +113,10 @@ func Add(mgr manager.Manager, _ config.RuntimeConfig) error {
 			handler.EnqueueRequestsFromMapFunc(enqueueContinuousModelWarmupsForNamespace(mgr.GetClient())),
 			builder.WithPredicates(namespaceResourcePoolChanged()),
 		).
-		Complete(&ModelWarmupReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Scheme: mgr.GetScheme()})
+		Complete(&ModelWarmupReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Scheme: mgr.GetScheme()}); err != nil {
+		return err
+	}
+	return metrics.Registry.Register(&warmupCollector{reader: mgr.GetCache(), elected: mgr.Elected()})
 }
 
 //+kubebuilder:rbac:groups=model.aibrix.ai,resources=modelwarmups,verbs=get;list;watch;create;update;patch;delete
