@@ -1,0 +1,756 @@
+{
+  "uid": "aibrix-modelwarmup",
+  "title": "AIBrix / ModelWarmup",
+  "schemaVersion": 39,
+  "version": 1,
+  "id": null,
+  "refresh": "30s",
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "tags": [
+    "aibrix",
+    "aibrix-workloads"
+  ],
+  "__inputs": [
+    {
+      "name": "DS_PROMETHEUS",
+      "label": "Prometheus",
+      "description": "",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    }
+  ],
+  "panels": [
+    {
+      "id": 1,
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 6,
+        "h": 4
+      },
+      "title": "Desired targets",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Sum of target counts across selected warmups. The same node may participate in multiple warmups.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(aibrix_modelwarmup_nodes{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",warmup=~\"$warmup\",mode=~\"$mode\",state=\"desired\"})",
+          "legendFormat": "",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "noValue": "No data"
+        },
+        "overrides": []
+      },
+      "options": {
+        "graphMode": "none",
+        "textMode": "value",
+        "colorMode": "value",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 2,
+      "gridPos": {
+        "x": 6,
+        "y": 0,
+        "w": 6,
+        "h": 4
+      },
+      "title": "Active targets",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Sum of target counts across selected warmups. The same node may participate in multiple warmups.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(aibrix_modelwarmup_nodes{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",warmup=~\"$warmup\",mode=~\"$mode\",state=\"active\"})",
+          "legendFormat": "",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "yellow"
+          },
+          "noValue": "No data"
+        },
+        "overrides": []
+      },
+      "options": {
+        "graphMode": "none",
+        "textMode": "value",
+        "colorMode": "value",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 3,
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 6,
+        "h": 4
+      },
+      "title": "Succeeded targets",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Sum of target counts across selected warmups. The same node may participate in multiple warmups.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(aibrix_modelwarmup_nodes{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",warmup=~\"$warmup\",mode=~\"$mode\",state=\"succeeded\"})",
+          "legendFormat": "",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "green"
+          },
+          "noValue": "No data"
+        },
+        "overrides": []
+      },
+      "options": {
+        "graphMode": "none",
+        "textMode": "value",
+        "colorMode": "value",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 4,
+      "gridPos": {
+        "x": 18,
+        "y": 0,
+        "w": 6,
+        "h": 4
+      },
+      "title": "Failed targets",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Sum of target counts across selected warmups. The same node may participate in multiple warmups.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(aibrix_modelwarmup_nodes{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",warmup=~\"$warmup\",mode=~\"$mode\",state=\"failed\"})",
+          "legendFormat": "",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "No data",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              },
+              {
+                "value": 1,
+                "color": "red"
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "graphMode": "none",
+        "textMode": "value",
+        "colorMode": "value",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        }
+      }
+    },
+    {
+      "id": 5,
+      "gridPos": {
+        "x": 0,
+        "y": 4,
+        "w": 12,
+        "h": 8
+      },
+      "title": "Target coverage",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Succeeded / desired. A zero target has no coverage ratio.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "aibrix_modelwarmup_nodes{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",warmup=~\"$warmup\",mode=~\"$mode\",state=\"succeeded\"} / ignoring(state) (aibrix_modelwarmup_nodes{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",warmup=~\"$warmup\",mode=~\"$mode\",state=\"desired\"} > 0)",
+          "legendFormat": "{{cluster}} {{workload_namespace}} / {{warmup}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "lineInterpolation": "stepAfter",
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 6,
+      "gridPos": {
+        "x": 12,
+        "y": 4,
+        "w": 12,
+        "h": 8
+      },
+      "title": "Target counts",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Target counts across the selection, including repeated nodes across different warmups.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (state) (aibrix_modelwarmup_nodes{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",warmup=~\"$warmup\",mode=~\"$mode\"})",
+          "legendFormat": "{{state}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "lineInterpolation": "stepAfter",
+            "fillOpacity": 8,
+            "showPoints": "auto"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 7,
+      "gridPos": {
+        "x": 0,
+        "y": 12,
+        "w": 12,
+        "h": 7
+      },
+      "title": "Current phase",
+      "type": "table",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Current phase",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (cluster,workload_namespace,warmup,mode,phase) (aibrix_modelwarmup_phase{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",warmup=~\"$warmup\",mode=~\"$mode\"})",
+          "legendFormat": "",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "minWidth": 95,
+            "wrapText": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^(phase|status)$"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "Failed": {
+                        "text": "Failed",
+                        "color": "red"
+                      },
+                      "False": {
+                        "text": "False",
+                        "color": "red"
+                      },
+                      "True": {
+                        "text": "True",
+                        "color": "green"
+                      },
+                      "Ready": {
+                        "text": "Ready",
+                        "color": "green"
+                      },
+                      "Succeeded": {
+                        "text": "Succeeded",
+                        "color": "green"
+                      },
+                      "Degraded": {
+                        "text": "Degraded",
+                        "color": "orange"
+                      },
+                      "Running": {
+                        "text": "Running",
+                        "color": "blue"
+                      },
+                      "Pending": {
+                        "text": "Pending",
+                        "color": "yellow"
+                      },
+                      "Unknown": {
+                        "text": "Unknown",
+                        "color": "orange"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "workload_namespace"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Namespace"
+              }
+            ]
+          }
+        ]
+      },
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "Value": true,
+              "__name__": true
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "gridPos": {
+        "x": 12,
+        "y": 12,
+        "w": 12,
+        "h": 7
+      },
+      "title": "Omitted target details",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Use aggregate node counts above. Inspect Jobs and Events if status details are truncated.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "aibrix_modelwarmup_omitted_target_details{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",warmup=~\"$warmup\",mode=~\"$mode\"}",
+          "legendFormat": "{{cluster}} {{workload_namespace}} / {{warmup}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "lineInterpolation": "stepAfter",
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 9,
+      "gridPos": {
+        "x": 0,
+        "y": 19,
+        "w": 12,
+        "h": 7
+      },
+      "title": "Once \u00b7 elapsed at completion",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Time between start and completion, including unsuccessful terminal runs with both timestamps.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "aibrix_modelwarmup_completion_timestamp_seconds{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",warmup=~\"$warmup\",mode=~\"$mode\"} - aibrix_modelwarmup_start_timestamp_seconds{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",warmup=~\"$warmup\",mode=~\"$mode\"}",
+          "legendFormat": "{{cluster}} {{workload_namespace}} / {{warmup}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "lineInterpolation": "stepAfter",
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 10,
+      "gridPos": {
+        "x": 12,
+        "y": 19,
+        "w": 12,
+        "h": 7
+      },
+      "title": "Continuous \u00b7 time since last convergence",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Age since the last transition to Ready. Missing until first convergence.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "time() - aibrix_modelwarmup_last_converged_timestamp_seconds{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",warmup=~\"$warmup\",mode=~\"$mode\"}",
+          "legendFormat": "{{cluster}} {{workload_namespace}} / {{warmup}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "lineInterpolation": "stepAfter",
+            "fillOpacity": 8,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "cluster",
+        "label": "Cluster",
+        "type": "query",
+        "query": "label_values({__name__=~\"aibrix_modelwarmup_phase|aibrix_workload_ready_condition|aibrix_podset_pods\"}, cluster)",
+        "definition": "label_values({__name__=~\"aibrix_modelwarmup_phase|aibrix_workload_ready_condition|aibrix_podset_pods\"}, cluster)",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "refresh": 1,
+        "sort": 1,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      },
+      {
+        "name": "workload_namespace",
+        "label": "Namespace",
+        "type": "query",
+        "query": "label_values({__name__=~\"aibrix_modelwarmup_phase|aibrix_workload_ready_condition|aibrix_podset_pods\",cluster=~\"$cluster\"}, workload_namespace)",
+        "definition": "label_values({__name__=~\"aibrix_modelwarmup_phase|aibrix_workload_ready_condition|aibrix_podset_pods\",cluster=~\"$cluster\"}, workload_namespace)",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "refresh": 1,
+        "sort": 1,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      },
+      {
+        "name": "mode",
+        "label": "Mode",
+        "type": "query",
+        "query": "label_values(aibrix_modelwarmup_phase{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\"}, mode)",
+        "definition": "label_values(aibrix_modelwarmup_phase{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\"}, mode)",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "refresh": 1,
+        "sort": 1,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      },
+      {
+        "name": "warmup",
+        "label": "Warmup",
+        "type": "query",
+        "query": "label_values(aibrix_modelwarmup_phase{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",mode=~\"$mode\"}, warmup)",
+        "definition": "label_values(aibrix_modelwarmup_phase{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",mode=~\"$mode\"}, warmup)",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "refresh": 1,
+        "sort": 1,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      }
+    ]
+  },
+  "links": [
+    {
+      "type": "dashboards",
+      "tags": [
+        "aibrix-workloads"
+      ],
+      "includeVars": true,
+      "keepTime": true,
+      "asDropdown": true,
+      "title": "Workloads"
+    }
+  ]
+}
