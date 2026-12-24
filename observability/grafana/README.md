@@ -1,67 +1,84 @@
 # AIBrix Grafana Dashboards
 
-Import these JSON files into Grafana after Prometheus is scraping AIBrix
-metrics (typically via `kube-prometheus-stack` and the ServiceMonitors under
-[`../monitor/`](../monitor/)).
+Start with **Model Serving Overview** to inspect traffic and open a model in
+**Gateway Plugins**. For a rollout or warmup problem, open **Workload Overview**
+and select the resource. Dashboard links keep the selected time range.
+Install the entire bundle for all links to resolve.
 
-## Dashboards
+The previews use Grafana 11.6 with a Minikube test cluster and simulated
+engines. Empty panels show signals unavailable in that environment.
 
-| File | Purpose |
-|------|---------|
-| [Workload Overview](AIBrix_Workload_Overview_Dashboard.json) | Object counts, phases, readiness, controller errors and collection health |
-| [ModelWarmup](AIBrix_ModelWarmup_Dashboard.json) | Once and Continuous target coverage, failures and timing |
-| [Orchestration](AIBrix_Orchestration_Dashboard.json) | StormService revisions, role updates and physical Pods in PodSets |
-| [Gateway Plugins](AIBrix_Envoy_Gateway_Plugins_Dashboard.json) | Model requests, routing, prefix cache and disaggregated serving |
-| `AIBrix_Control_Plane_Runtime_Dashboard.json` | Controller-runtime reconcile / workqueue / process resources |
-| `AIBrix_Envoy_Gateway_Dashboard.json` | Envoy Gateway proxy traffic |
-| `AIBrix_vLLM_Engine_Dashboard.json` | vLLM engine latency and throughput |
-| `AIBrix_ModelClaim_Runtime_Dashboard.json` | ModelClaim lifecycle + warm-pool KV / HBM density |
-| `AIBrix_Phase0_Performance_Baseline_Dashboard.json` | Strategy-independent Phase 0 performance telemetry (traffic vs. capacity, daily/weekly peak patterns, gateway vs. engine queue wait, TTFT/TPOT by source, concurrency curves, token distributions, GPU/replica efficiency, P/D breakdown, cache efficiency, data quality) |
-
-Some dashboards are also linked from
-[Observability](../../docs/source/production/observability.rst).
-
-For requests with an identified model, gRPC Canceled preserves an already-recorded
-response outcome. Otherwise, completed requests record `gateway_request_success`/200
-and incomplete requests record `client_cancelled`/499. Outside shutdown,
-incomplete EOF without a recorded outcome records `client_cancelled_eof`/499.
-These are metric classifications; the Canceled branch still returns gRPC Canceled.
-A completed ImmediateResponse failure (for example, malformed non-streaming
-upstream JSON) also prevents a later success increment at proactive completion
-or in the completed-EOF fallback. A recorded response outcome also suppresses
-later incomplete-EOF, gRPC receive-error, and pre-receive context-cancel counters.
-Send-failure and shutdown accounting are unchanged.
+| Dashboard JSON | What to inspect | Screenshot |
+|---|---|---|
+| [Model Serving Overview](AIBrix_Model_Serving_Overview_Dashboard.json) | Gateway request outcomes, in-flight requests and token rates. Expand the view with optional Phase 0 timing. | [Preview](screenshots/model_serving_overview.jpg) |
+| [Workload Overview](AIBrix_Workload_Overview_Dashboard.json) | Controller cache health, warmup coverage and unready objects. | [Preview](screenshots/workload_overview.jpg) |
+| [ModelWarmup](AIBrix_ModelWarmup_Dashboard.json) | Once and Continuous target counts, failures and timing. | [Preview](screenshots/modelwarmup.jpg) |
+| [Orchestration](AIBrix_Orchestration_Dashboard.json) | StormService revisions, role replicas and physical Pods in PodSets. | [Preview](screenshots/orchestration.jpg) |
+| [Controller Runtime](AIBrix_Control_Plane_Runtime_Dashboard.json) | Controller-runtime workers, reconcile latency, queues and optional process metrics. | [Preview](screenshots/control_plane_runtime.jpg) |
+| [Envoy Gateway](AIBrix_Envoy_Gateway_Dashboard.json) | HTTP traffic by listener and status, upstream latency and proxy health. | [Preview](screenshots/envoy_gateway.jpg) |
+| [Gateway Plugins](AIBrix_Envoy_Gateway_Plugins_Dashboard.json) | Model traffic, routing decisions, backend distribution and optional P/D panels. | [Preview](screenshots/envoy_gateway_plugins.jpg) |
+| [vLLM Engine](AIBrix_vLLM_Engine_Dashboard.json) | Native engine latency, scheduling, prefix hits, KV usage and token throughput. | [Preview](screenshots/vllm_engine.jpg) |
+| [ModelClaim Runtime](AIBrix_ModelClaim_Runtime_Dashboard.json) | Controller lifecycle and runtime pool metrics. The preview shows an unconfigured pool. | [Preview](screenshots/modelclaim_runtime.jpg) |
+| [Phase 0 Performance Baseline](AIBrix_Phase0_Performance_Baseline_Dashboard.json) | Opt-in performance collector, capacity, data quality and historical comparisons. | [Preview](screenshots/phase0_performance_baseline.jpg) |
 
 ## Import
 
-For one dashboard, choose **Dashboards → New → Import** in Grafana.
-Upload the JSON or paste its contents. Select your Prometheus data source
-when prompted. Gateway Plugins has a data source selector in the dashboard.
+For a single dashboard, choose **Dashboards → New → Import**, upload the JSON
+and select a Prometheus data source. Use the same data source across dashboards.
+Keep the supplied UIDs for navigation.
 
-### Install all three workload dashboards
+### Install from the command line
 
-From the repository root, set `GRAFANA_URL` to the base URL of your Grafana
-instance and supply `GRAFANA_TOKEN` through your secret manager. The service
-account needs data source read/query access and dashboard read/create access
-in the target folder. Use HTTPS except for localhost. The installer uses the
-Python 3 standard library.
+Set `GRAFANA_URL` to your Grafana base URL and supply `GRAFANA_TOKEN` through
+your secret manager. Use HTTPS except on localhost. The service account needs
+data source read/query, folder read and dashboard read/create permissions.
+Grant folder creation or dashboard write access only for those operations.
+
+Run from the repository root with Python 3 and the Prometheus **UID**.
+Omit `--apply` for a read-only preview.
 
 ```sh
-python3 observability/grafana/install.py --datasource PROMETHEUS_UID --folder FOLDER_UID --apply
+python3 observability/grafana/install.py --datasource PROMETHEUS_UID --all \
+  --folder aibrix --create-folder AIBrix --apply
 ```
 
-Use UIDs from Grafana. Omit `--folder` for General. Omit `--apply` to
-preview without writing. The installer checks for conflicting dashboard UIDs
-before creation. Existing bundle dashboards in that folder are kept, including
-their local edits and data source settings. Re-running after a partial install
-creates only missing dashboards. To undo an install, remove just the dashboards
-reported as installed. This command does not configure scraping or change rules.
+- All ten dashboards are selected by default. Use `--group workloads` for the
+  workload overview, warmup, orchestration and controller dashboards or
+  `--group inference` for the other six.
+- Use `--folder UID` alone for an existing folder, or omit both folder flags
+  for General. A folder title mismatch or conflicting dashboard UID stops
+  the install before writes. Missing signals produce warnings.
+- By default, repeated installs create only missing dashboards. Existing edits
+  and data source bindings are preserved. Grafana writes are sequential. If a
+  write fails, check the reported URLs and rerun to finish a partial install.
+- To replace edited dashboards, add `--upgrade`. Preview first. With `--apply`,
+  also pass `--backup-dir PATH` to save the replaced JSON in a fresh directory.
+  The installer checks the folder, title, installer tag and Grafana version
+  of each managed dashboard. It refuses provisioned or untagged dashboards.
+  Upgrade replaces local edits and rebinds the data source. To roll back,
+  restore the previous version from Grafana dashboard history or reimport
+  the backup. Remove only newly installed dashboards to undo creation.
 
-Open **AIBrix / Workload Overview**. Click a warmup or service name to
-inspect it, or use the Workloads menu. Keep the supplied UIDs for links to
-work. The namespace filter refers to the workload, independently of the
-controller's scrape namespace. Leave Cluster on All for unlabeled data.
-Select a single cluster when multiple clusters share a Prometheus endpoint.
+### Diagnose missing data
+
+The installer does not configure scraping or change Prometheus rules. Check
+Prometheus targets and labels before changing queries. See the
+[ServiceMonitors](../monitor/) and [deployment guide](../../docs/source/production/observability.rst).
+
+| Symptom | Check |
+|---|---|
+| Empty model table | Generate requests through the gateway. The table includes models with completions or in-flight requests in the selected gateway jobs. Without completions the success share is undefined. |
+| Missing backend detail | The gateway monitor should preserve target labels and rename conflicting inference labels to `exported_namespace` and `exported_pod`. Use separate data sources or filter jobs when model names overlap across clusters. |
+| Empty Envoy traffic | Check the proxy admin scrape and `envoy_http_conn_manager_prefix`. Downstream panels exclude `admin`. Upstream traffic can include internal calls. |
+| No latency or history | Enable the performance collector for gateway timing. Historical panels additionally require recording rules and retained samples. |
+| No prefix or P/D activity | Expand the relevant optional row and verify that requests exercise the routing path. Routing overlap and engine token hits measure different events. |
+| Missing engine series | Confirm the native vLLM scrape job and model. ITL measures intervals between tokens. TPOT measures request-level averages. Some engines export only one distribution. |
+| Empty ModelClaim panels | Inspect both the controller and runtime targets. No matching series may indicate an uninstalled component, no claims or no matching events. |
+| No CPU or memory data | Check process metrics for the manager, and container metrics and kube-state-metrics for gateway resource panels. |
+| No cluster label | Leave Cluster on All on workload dashboards. Manager namespace refers to the scraped controller. Workload namespace refers to the CR. |
+
+Run `python3 -m unittest discover -s observability/grafana` to check the
+bundle and installer. Install `promtool` on PATH to include PromQL validation.
 
 ### Check the workload metrics
 
@@ -86,6 +103,19 @@ object panels can mean the selection contains no matching resources. Controller
 error rates cover all namespaces and cannot identify the failing object.
 Compare the current tables with `kubectl get modelwarmups,stormservices,rolesets,podsets -A`.
 The workload bundle requires no GPU exporter or recording rules.
+
+## Gateway request accounting
+
+For requests with an identified model, gRPC Canceled preserves an already-recorded
+response outcome. Otherwise, completed requests record `gateway_request_success`/200
+and incomplete requests record `client_cancelled`/499. Outside shutdown,
+incomplete EOF without a recorded outcome records `client_cancelled_eof`/499.
+These are metric classifications; the Canceled branch still returns gRPC Canceled.
+A completed ImmediateResponse failure (for example, malformed non-streaming
+upstream JSON) also prevents a later success increment at proactive completion
+or in the completed-EOF fallback. A recorded response outcome also suppresses
+later incomplete-EOF, gRPC receive-error, and pre-receive context-cancel counters.
+Send-failure and shutdown accounting are unchanged.
 
 ## Query Gateway Pod Outstanding Requests
 

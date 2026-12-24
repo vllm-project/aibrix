@@ -86,13 +86,19 @@ the prefill and decode roles separately for both engines.
 Import Grafana Dashboard
 ------------------------
 
-For production monitoring, we provide pre-built Grafana dashboards to visualize metrics from the control plane, Envoy Gateway, model services, and ModelClaim warm pools.
-These dashboards offer insights into system performance, request patterns, error rates, and more.
-You can import them into your Grafana instance by uploading the corresponding JSON files.
-Ensure your Prometheus data source is correctly configured before importing. Once imported, the dashboards will begin displaying live metrics as long as `ServiceMonitor` resources are properly set up and the kube-prometheus stack is actively scraping data.
+For a single dashboard, upload its JSON in Grafana and select your Prometheus data source. To install all ten dashboards, set ``GRAFANA_URL`` and ``GRAFANA_TOKEN`` in your environment. From the repository root, run the following command with your Prometheus data source UID.
 
-See ``observability/grafana/README.md`` for the ModelClaim metric contract and import notes.
+.. code-block:: bash
 
+    python3 observability/grafana/install.py --datasource PROMETHEUS_UID --folder aibrix --create-folder AIBrix --all --apply
+
+Omit ``--apply`` to preview changes. Use ``--group workloads`` or ``--group inference`` in place of ``--all`` for a smaller installation. The installer leaves existing dashboards unchanged by default. See ``observability/grafana/README.md`` for permissions, upgrades and metric requirements.
+
+- `AIBrix Model Serving Overview <https://raw.githubusercontent.com/vllm-project/aibrix/main/observability/grafana/AIBrix_Model_Serving_Overview_Dashboard.json>`_
+- `AIBrix Workload Overview <https://raw.githubusercontent.com/vllm-project/aibrix/main/observability/grafana/AIBrix_Workload_Overview_Dashboard.json>`_
+- `AIBrix ModelWarmup <https://raw.githubusercontent.com/vllm-project/aibrix/main/observability/grafana/AIBrix_ModelWarmup_Dashboard.json>`_
+- `AIBrix Orchestration <https://raw.githubusercontent.com/vllm-project/aibrix/main/observability/grafana/AIBrix_Orchestration_Dashboard.json>`_
+- `AIBrix Gateway Plugins <https://raw.githubusercontent.com/vllm-project/aibrix/main/observability/grafana/AIBrix_Envoy_Gateway_Plugins_Dashboard.json>`_
 - `AIBrix Control Plane Runtime Dashboard <https://raw.githubusercontent.com/vllm-project/aibrix/main/observability/grafana/AIBrix_Control_Plane_Runtime_Dashboard.json>`_
 - `AIBrix Envoy Gateway Dashboard <https://raw.githubusercontent.com/vllm-project/aibrix/main/observability/grafana/AIBrix_Envoy_Gateway_Dashboard.json>`_
 - `AIBrix vLLM Engine Dashboard <https://raw.githubusercontent.com/vllm-project/aibrix/main/observability/grafana/AIBrix_vLLM_Engine_Dashboard.json>`_
@@ -102,7 +108,7 @@ See ``observability/grafana/README.md`` for the ModelClaim metric contract and i
 Production Monitoring
 ---------------------
 
- TODO: Screenshots and visual examples will be added soon to illustrate key views and usage patterns.
+Start with **Model Serving Overview** for request rates and failures. Open **Workload Overview** to inspect ModelWarmup, StormService, RoleSet and PodSet status. Check the controller scrape targets before interpreting an empty table. Installing dashboards does not enable controllers or install recording rules.
 
 OpenTelemetry
 -------------

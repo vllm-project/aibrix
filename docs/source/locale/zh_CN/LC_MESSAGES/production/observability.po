@@ -201,29 +201,6 @@ msgstr ""
 msgid "Import Grafana Dashboard"
 msgstr "导入 Grafana 仪表盘"
 
-#: ../../source/production/observability.rst:68
-msgid ""
-"For production monitoring, we provide pre-built Grafana dashboards to "
-"visualize metrics from the control plane, Envoy Gateway, model services, "
-"and ModelClaim warm pools. These dashboards offer insights into system "
-"performance, request patterns, error rates, and more. You can import them"
-" into your Grafana instance by uploading the corresponding JSON files. "
-"Ensure your Prometheus data source is correctly configured before "
-"importing. Once imported, the dashboards will begin displaying live "
-"metrics as long as `ServiceMonitor` resources are properly set up and the"
-" kube-prometheus stack is actively scraping data."
-msgstr ""
-"对于生产监控，我们提供预构建的 Grafana 仪表盘，用于可视化控制面、Envoy Gateway、模型服务以及 ModelClaim "
-"warm pool 的指标。这些仪表盘可洞察系统性能、请求模式、错误率等。可通过上传对应 JSON 文件导入到 Grafana 实例。"
-"导入前请确保 Prometheus 数据源配置正确。导入后，只要 `ServiceMonitor` 资源配置正确，且 kube-prometheus "
-"stack 正在抓取数据，仪表盘就会开始显示实时指标。"
-
-#: ../../source/production/observability.rst:73
-msgid ""
-"See ``observability/grafana/README.md`` for the ModelClaim metric "
-"contract and import notes."
-msgstr "ModelClaim 指标约定与导入说明见 ``observability/grafana/README.md`` 。"
-
 #: ../../source/production/observability.rst:75
 msgid ""
 "`AIBrix Control Plane Runtime Dashboard "
@@ -274,12 +251,6 @@ msgstr ""
 msgid "Production Monitoring"
 msgstr "生产监控"
 
-#: ../../source/production/observability.rst:83
-msgid ""
-"TODO: Screenshots and visual examples will be added soon to illustrate "
-"key views and usage patterns."
-msgstr "TODO：将很快补充截图和可视化示例，以说明关键视图和使用方式。"
-
 #: ../../source/production/observability.rst:86
 msgid "OpenTelemetry"
 msgstr "OpenTelemetry"
@@ -307,3 +278,35 @@ msgid ""
 ":doc:`../features/benchmark/benchmark-and-generator`: generate load "
 "to exercise them"
 msgstr ":doc:`../features/benchmark/benchmark-and-generator` ：生成负载以验证这些指标"
+
+#: ../../source/production/observability.rst
+msgid "For a single dashboard, upload its JSON in Grafana and select your Prometheus data source. To install all ten dashboards, set ``GRAFANA_URL`` and ``GRAFANA_TOKEN`` in your environment. From the repository root, run the following command with your Prometheus data source UID."
+msgstr "在 Grafana 中上传单张仪表盘的 JSON 文件并选择 Prometheus 数据源即可导入。要安装全部十张仪表盘，请设置环境变量 ``GRAFANA_URL`` 和 ``GRAFANA_TOKEN``，然后在仓库根目录使用 Prometheus 数据源 UID 运行以下命令。"
+
+#: ../../source/production/observability.rst
+msgid "Omit ``--apply`` to preview changes. Use ``--group workloads`` or ``--group inference`` in place of ``--all`` for a smaller installation. The installer leaves existing dashboards unchanged by default. See ``observability/grafana/README.md`` for permissions, upgrades and metric requirements."
+msgstr "去掉 ``--apply`` 可预览变更。将 ``--all`` 换成 ``--group workloads`` 或 ``--group inference`` 可按组安装。安装工具默认保留现有仪表盘。权限、升级和指标依赖详见 ``observability/grafana/README.md``。"
+
+#: ../../source/production/observability.rst
+msgid "`AIBrix Model Serving Overview <https://raw.githubusercontent.com/vllm-project/aibrix/main/observability/grafana/AIBrix_Model_Serving_Overview_Dashboard.json>`_"
+msgstr "`AIBrix 模型服务总览 <https://raw.githubusercontent.com/vllm-project/aibrix/main/observability/grafana/AIBrix_Model_Serving_Overview_Dashboard.json>`_"
+
+#: ../../source/production/observability.rst
+msgid "`AIBrix Workload Overview <https://raw.githubusercontent.com/vllm-project/aibrix/main/observability/grafana/AIBrix_Workload_Overview_Dashboard.json>`_"
+msgstr "`AIBrix 工作负载总览 <https://raw.githubusercontent.com/vllm-project/aibrix/main/observability/grafana/AIBrix_Workload_Overview_Dashboard.json>`_"
+
+#: ../../source/production/observability.rst
+msgid "`AIBrix ModelWarmup <https://raw.githubusercontent.com/vllm-project/aibrix/main/observability/grafana/AIBrix_ModelWarmup_Dashboard.json>`_"
+msgstr "`AIBrix 模型预热 <https://raw.githubusercontent.com/vllm-project/aibrix/main/observability/grafana/AIBrix_ModelWarmup_Dashboard.json>`_"
+
+#: ../../source/production/observability.rst
+msgid "`AIBrix Orchestration <https://raw.githubusercontent.com/vllm-project/aibrix/main/observability/grafana/AIBrix_Orchestration_Dashboard.json>`_"
+msgstr "`AIBrix 工作负载编排 <https://raw.githubusercontent.com/vllm-project/aibrix/main/observability/grafana/AIBrix_Orchestration_Dashboard.json>`_"
+
+#: ../../source/production/observability.rst
+msgid "`AIBrix Gateway Plugins <https://raw.githubusercontent.com/vllm-project/aibrix/main/observability/grafana/AIBrix_Envoy_Gateway_Plugins_Dashboard.json>`_"
+msgstr "`AIBrix 网关插件 <https://raw.githubusercontent.com/vllm-project/aibrix/main/observability/grafana/AIBrix_Envoy_Gateway_Plugins_Dashboard.json>`_"
+
+#: ../../source/production/observability.rst
+msgid "Start with **Model Serving Overview** for request rates and failures. Open **Workload Overview** to inspect ModelWarmup, StormService, RoleSet and PodSet status. Check the controller scrape targets before interpreting an empty table. Installing dashboards does not enable controllers or install recording rules."
+msgstr "先在 **模型服务总览** 查看请求速率和失败情况，再进入 **工作负载总览** 检查 ModelWarmup、StormService、RoleSet 和 PodSet 的状态。表格为空时请先检查控制器采集目标。安装仪表盘不会启用控制器或安装预聚合规则。"
