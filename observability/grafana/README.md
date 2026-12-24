@@ -13,6 +13,7 @@ metrics (typically via `kube-prometheus-stack` and the ServiceMonitors under
 | `AIBrix_vLLM_Engine_Dashboard.json` | vLLM engine latency and throughput |
 | `AIBrix_ModelClaim_Runtime_Dashboard.json` | ModelClaim lifecycle + warm-pool KV / HBM density |
 | `AIBrix_Phase0_Performance_Baseline_Dashboard.json` | Strategy-independent Phase 0 performance telemetry (traffic vs. capacity, daily/weekly peak patterns, gateway vs. engine queue wait, TTFT/TPOT by source, concurrency curves, token distributions, GPU/replica efficiency, P/D breakdown, cache efficiency, data quality) |
+| `AIBrix_StormService_Dashboard.json` | RoleSets per StormService and replicas per role: desired, ready and missing, with a table of the roles that are short |
 
 Official import URLs are also listed in
 [Observability](../../docs/source/production/observability.rst).
