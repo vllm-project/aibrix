@@ -88,6 +88,19 @@ msgstr ""
 "token 长度分布、GPU/副本效率、P/D 拆解、无偏前缀缓存效率以及采集数据质量。"
 "需要启用 ``AIBRIX_PERF_COLLECTOR_ENABLED=true`` 。"
 
+#: ../../source/production/observability.rst:24
+msgid "**StormService Dashboard**"
+msgstr "**StormService Dashboard**"
+
+#: ../../source/production/observability.rst:25
+msgid ""
+"Shows how many RoleSets of each StormService, and how many replicas of "
+"each role, are desired, ready and missing, and lists the roles that are "
+"short of ready replicas."
+msgstr ""
+"展示每个 StormService 的 RoleSet 数量以及每个角色的副本数量（期望、就绪和缺失），"
+"并列出就绪副本不足的角色。"
+
 #: ../../source/production/observability.rst:22
 msgid "Prerequisites"
 msgstr "前置条件"
@@ -269,6 +282,14 @@ msgstr ""
 "`AIBrix Phase 0 Performance Baseline Dashboard "
 "<https://raw.githubusercontent.com/vllm-"
 "project/aibrix/main/observability/grafana/AIBrix_Phase0_Performance_Baseline_Dashboard.json>`_"
+
+#: ../../source/production/observability.rst:104
+msgid ""
+"`AIBrix StormService Dashboard <https://raw.githubusercontent.com/vllm-"
+"project/aibrix/main/observability/grafana/AIBrix_StormService_Dashboard.json>`_"
+msgstr ""
+"`AIBrix StormService Dashboard <https://raw.githubusercontent.com/vllm-"
+"project/aibrix/main/observability/grafana/AIBrix_StormService_Dashboard.json>`_"
 
 #: ../../source/production/observability.rst:81
 msgid "Production Monitoring"

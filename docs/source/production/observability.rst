@@ -21,6 +21,9 @@ To enable observability for your AIBrix deployment, we provide **Built-in Grafan
 5. **Phase 0 Performance Baseline Dashboard**
     - Strategy-independent gateway performance telemetry (traffic demand vs. ready capacity, daily/weekly peak patterns, separate gateway vs. engine queue wait percentiles, TTFT/TPOT by provenance source, concurrency curves, token length distributions, GPU/replica efficiency, P/D breakdown, unbiased prefix cache efficiency, and collector data quality). Requires ``AIBRIX_PERF_COLLECTOR_ENABLED=true``.
 
+6. **StormService Dashboard**
+    - Shows how many RoleSets of each StormService, and how many replicas of each role, are desired, ready and missing, and lists the roles that are short of ready replicas.
+
 Prerequisites
 -------------
 
@@ -98,6 +101,7 @@ See ``observability/grafana/README.md`` for the ModelClaim metric contract and i
 - `AIBrix vLLM Engine Dashboard <https://raw.githubusercontent.com/vllm-project/aibrix/main/observability/grafana/AIBrix_vLLM_Engine_Dashboard.json>`_
 - `AIBrix ModelClaim Runtime Dashboard <https://raw.githubusercontent.com/vllm-project/aibrix/main/observability/grafana/AIBrix_ModelClaim_Runtime_Dashboard.json>`_
 - `AIBrix Phase 0 Performance Baseline Dashboard <https://raw.githubusercontent.com/vllm-project/aibrix/main/observability/grafana/AIBrix_Phase0_Performance_Baseline_Dashboard.json>`_
+- `AIBrix StormService Dashboard <https://raw.githubusercontent.com/vllm-project/aibrix/main/observability/grafana/AIBrix_StormService_Dashboard.json>`_
 
 Production Monitoring
 ---------------------
