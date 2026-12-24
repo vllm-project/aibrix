@@ -238,3 +238,36 @@ func TestRoleSetIndexAllocator_EdgeCases(t *testing.T) {
 	assert.Equal(t, 3, alloc.Next())
 	assert.Equal(t, 4, alloc.Next())
 }
+
+// A paused StormService scaled out mid-rollout must split the new RoleSets by the
+// RoleSets each revision has, not by status: Status.UpdatedReplicas leaves out an
+// update-revision RoleSet whose pods are still coming up.
+func TestPausedDualRevisionScalingCountsUpdateRevisionRoleSetsNotYetUpdated(t *testing.T) {
+	scheme := newIndexTestScheme(t)
+	ss := newIndexTestStormService("paused", 5, 1, true)
+	ss.Status.CurrentReplicas = 3
+	ss.Status.UpdatedReplicas = 0
+	cr1 := &appsv1.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "paused-rev1", Namespace: "default"}, Revision: 1}
+	cr2 := &appsv1.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "paused-rev2", Namespace: "default"}, Revision: 2}
+	rs0 := newOwnedRoleSet(ss, "paused-roleset-0", "paused-rev1", "0", true)
+	rs1 := newOwnedRoleSet(ss, "paused-roleset-1", "paused-rev1", "1", true)
+	rs2 := newOwnedRoleSet(ss, "paused-roleset-2", "paused-rev1", "2", true)
+	// The surge RoleSet of the rollout: its pod has not been created yet.
+	rs3 := newOwnedRoleSet(ss, "paused-roleset-3", "paused-rev2", "3", false)
+	rs3.Spec.Roles = []orchestrationv1alpha1.RoleSpec{{Name: "worker", Replicas: ptr.To(int32(1))}}
+	rs3.Status.Roles = []orchestrationv1alpha1.RoleStatus{{Name: "worker"}}
+
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ss, rs0, rs1, rs2, rs3).Build()
+	r := &StormServiceReconciler{Client: cli, Scheme: scheme, EventRecorder: record.NewFakeRecorder(16)}
+
+	_, err := r.scaling(context.Background(), ss, ss, cr1, cr2)
+	require.NoError(t, err)
+
+	list := &orchestrationv1alpha1.RoleSetList{}
+	require.NoError(t, cli.List(context.Background(), list, client.InNamespace("default")))
+	revisions := map[string]int{}
+	for i := range list.Items {
+		revisions[list.Items[i].Labels[constants.StormServiceRevisionLabelKey]]++
+	}
+	assert.Equal(t, map[string]int{"paused-rev1": 4, "paused-rev2": 1}, revisions)
+}
