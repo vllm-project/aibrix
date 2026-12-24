@@ -11,7 +11,8 @@
   },
   "tags": [
     "aibrix",
-    "aibrix-workloads"
+    "aibrix-workloads",
+    "orchestration"
   ],
   "__inputs": [
     {
@@ -25,114 +26,274 @@
   ],
   "panels": [
     {
-      "id": 1,
+      "id": 6,
       "gridPos": {
         "x": 0,
         "y": 0,
-        "w": 12,
-        "h": 8
+        "w": 6,
+        "h": 3
       },
-      "title": "StormService \u00b7 RoleSets at target revision",
-      "type": "timeseries",
+      "title": "Updated RoleSets",
+      "type": "stat",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Updated counts include the updated-ready subset. This panel covers the whole service regardless of RoleSet selection.",
+      "description": "RoleSets at the service target revision, across the selected services.",
       "targets": [
         {
           "refId": "A",
-          "expr": "aibrix_stormservice_updated_rolesets{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",stormservice=~\"$stormservice\"}",
-          "legendFormat": "{{cluster}} {{workload_namespace}} / {{stormservice}} \u00b7 {{state}}",
+          "expr": "sum(aibrix_stormservice_updated_rolesets{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",stormservice=~\"$stormservice\",state=\"updated\"})",
+          "legendFormat": "{{cluster}} {{workload_namespace}} / {{stormservice}} · {{state}}",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "instant": false,
-          "range": true,
+          "instant": true,
+          "range": false,
           "format": "time_series"
         }
       ],
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "min": 0,
+          "decimals": 0,
+          "noValue": "—",
           "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "lineInterpolation": "stepAfter",
-            "fillOpacity": 8,
-            "showPoints": "auto"
+            "mode": "fixed",
+            "fixedColor": "blue"
           }
         },
         "overrides": []
       },
       "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
+        "graphMode": "none",
+        "textMode": "value",
+        "colorMode": "value",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
         },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
+        "text": {
+          "valueSize": 38
         }
       }
     },
     {
-      "id": 2,
+      "id": 7,
       "gridPos": {
-        "x": 12,
+        "x": 6,
         "y": 0,
-        "w": 12,
-        "h": 8
+        "w": 6,
+        "h": 3
       },
-      "title": "RoleSet \u00b7 updated role replicas",
-      "type": "timeseries",
+      "title": "RoleSets waiting",
+      "type": "stat",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "A replica represents a PodSet when podGroupSize exceeds one, otherwise a Pod. Ready is a subset of updated.",
+      "description": "Updated RoleSets still waiting for readiness. Includes the whole service.",
       "targets": [
         {
           "refId": "A",
-          "expr": "aibrix_roleset_updated_replicas{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",stormservice=~\"$stormservice\",roleset=~\"$roleset\"}",
-          "legendFormat": "{{cluster}} {{workload_namespace}} / {{roleset}} / {{role}} \u00b7 {{state}}",
+          "expr": "sum(clamp_min(aibrix_stormservice_updated_rolesets{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",stormservice=~\"$stormservice\",state=\"updated\"} - ignoring(state) aibrix_stormservice_updated_rolesets{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",stormservice=~\"$stormservice\",state=\"updated_ready\"}, 0))",
+          "legendFormat": "{{cluster}} {{workload_namespace}} / {{stormservice}} · {{state}}",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "instant": false,
-          "range": true,
+          "instant": true,
+          "range": false,
           "format": "time_series"
         }
       ],
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "min": 0,
+          "decimals": 0,
+          "noValue": "—",
           "color": {
-            "mode": "palette-classic"
+            "mode": "thresholds"
           },
-          "custom": {
-            "lineInterpolation": "stepAfter",
-            "fillOpacity": 8,
-            "showPoints": "auto"
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              },
+              {
+                "value": 1,
+                "color": "red"
+              }
+            ]
           }
         },
         "overrides": []
       },
       "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
+        "graphMode": "none",
+        "textMode": "value",
+        "colorMode": "value",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
         },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
+        "text": {
+          "valueSize": 38
+        }
+      }
+    },
+    {
+      "id": 8,
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 6,
+        "h": 3
+      },
+      "title": "Role replicas waiting",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Counts a grouped replica once, regardless of Pod count.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(clamp_min(aibrix_roleset_updated_replicas{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",stormservice=~\"$stormservice\",roleset=~\"$roleset\",state=\"updated\"} - ignoring(state) aibrix_roleset_updated_replicas{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",stormservice=~\"$stormservice\",roleset=~\"$roleset\",state=\"updated_ready\"}, 0))",
+          "legendFormat": "{{cluster}} {{workload_namespace}} / {{roleset}} / {{role}} · {{state}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "noValue": "—",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              },
+              {
+                "value": 1,
+                "color": "red"
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "graphMode": "none",
+        "textMode": "value",
+        "colorMode": "value",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        },
+        "text": {
+          "valueSize": 38
+        }
+      }
+    },
+    {
+      "id": 9,
+      "gridPos": {
+        "x": 18,
+        "y": 0,
+        "w": 6,
+        "h": 3
+      },
+      "title": "Unready grouped Pods",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Physical Pods only. Direct role Pods do not have a PodSet.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(clamp_min(aibrix_podset_pods{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",stormservice=~\"$stormservice\",roleset=~\"$roleset\",state=\"total\"} - ignoring(state) aibrix_podset_pods{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",stormservice=~\"$stormservice\",roleset=~\"$roleset\",state=\"ready\"}, 0))",
+          "legendFormat": "{{cluster}} {{workload_namespace}} / {{podset}} · {{state}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "noValue": "—",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              },
+              {
+                "value": 1,
+                "color": "red"
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null",
+                "result": {
+                  "text": "—",
+                  "color": "gray"
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "graphMode": "none",
+        "textMode": "value",
+        "colorMode": "background",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        },
+        "text": {
+          "valueSize": 38
         }
       }
     },
@@ -140,11 +301,11 @@
       "id": 3,
       "gridPos": {
         "x": 0,
-        "y": 8,
+        "y": 3,
         "w": 24,
-        "h": 6
+        "h": 5
       },
-      "title": "Ready conditions",
+      "title": "Readiness by service and RoleSet",
       "type": "table",
       "datasource": {
         "type": "prometheus",
@@ -194,11 +355,11 @@
                         "color": "red"
                       },
                       "False": {
-                        "text": "False",
+                        "text": "Not ready",
                         "color": "red"
                       },
                       "True": {
-                        "text": "True",
+                        "text": "Ready",
                         "color": "green"
                       },
                       "Ready": {
@@ -248,6 +409,66 @@
                 "value": "Namespace"
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "cluster"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Cluster"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "kind"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Kind"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "stormservice"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "StormService"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "roleset"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "RoleSet"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "status"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Status"
+              }
+            ]
           }
         ]
       },
@@ -259,31 +480,679 @@
               "Time": true,
               "Value": true,
               "__name__": true
+            },
+            "indexByName": {
+              "cluster": 0,
+              "workload_namespace": 1,
+              "kind": 2,
+              "stormservice": 3,
+              "roleset": 4,
+              "status": 5
             }
           }
         }
       ]
     },
     {
-      "id": 4,
+      "id": 2,
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 24,
+        "h": 6
+      },
+      "title": "Updated replicas by role · one replica is a Pod or a PodSet",
+      "type": "table",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "A replica represents a PodSet when podGroupSize exceeds one, otherwise a Pod. Ready is a subset of updated.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (cluster,workload_namespace,stormservice,roleset,role) (aibrix_roleset_updated_replicas{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",stormservice=~\"$stormservice\",roleset=~\"$roleset\",state=\"updated\"})",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "table",
+          "instant": true,
+          "range": false
+        },
+        {
+          "refId": "B",
+          "expr": "max by (cluster,workload_namespace,stormservice,roleset,role) (aibrix_roleset_updated_replicas{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",stormservice=~\"$stormservice\",roleset=~\"$roleset\",state=\"updated_ready\"})",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "table",
+          "instant": true,
+          "range": false
+        },
+        {
+          "refId": "C",
+          "expr": "clamp_min(max by (cluster,workload_namespace,stormservice,roleset,role) (aibrix_roleset_updated_replicas{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",stormservice=~\"$stormservice\",roleset=~\"$roleset\",state=\"updated\"}) - max by (cluster,workload_namespace,stormservice,roleset,role) (aibrix_roleset_updated_replicas{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",stormservice=~\"$stormservice\",roleset=~\"$roleset\",state=\"updated_ready\"}), 0)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "table",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "minWidth": 74,
+            "wrapText": true
+          },
+          "noValue": "—"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "cluster"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Cluster"
+              },
+              {
+                "id": "custom.width",
+                "value": 102
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "workload_namespace"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Namespace"
+              },
+              {
+                "id": "custom.width",
+                "value": 128
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "stormservice"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "StormService"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "roleset"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "RoleSet"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "role"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Role"
+              },
+              {
+                "id": "custom.width",
+                "value": 102
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #A"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Updated"
+              },
+              {
+                "id": "custom.width",
+                "value": 106
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #B"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Ready"
+              },
+              {
+                "id": "custom.width",
+                "value": 106
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #C"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Waiting"
+              },
+              {
+                "id": "custom.width",
+                "value": 106
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "value": null,
+                      "color": "green"
+                    },
+                    {
+                      "value": 1,
+                      "color": "red"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      },
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "__name__": true
+            },
+            "indexByName": {
+              "cluster": 0,
+              "workload_namespace": 1,
+              "stormservice": 2,
+              "roleset": 3,
+              "role": 4,
+              "Value #A": 5,
+              "Value #B": 6,
+              "Value #C": 7
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": 5,
       "gridPos": {
         "x": 0,
         "y": 14,
         "w": 24,
-        "h": 8
+        "h": 6
       },
-      "title": "PodSet \u00b7 physical Pods",
+      "title": "Physical Pods by group · direct Pod roles excluded",
+      "type": "table",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Total and ready Pods in each PodSet. Waiting counts reported Pods that are not ready. Pending groups may still be waiting for their first Pod.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (cluster,workload_namespace,role,podset,phase) (aibrix_podset_pods{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",stormservice=~\"$stormservice\",roleset=~\"$roleset\",state=\"total\"})",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "table",
+          "instant": true,
+          "range": false
+        },
+        {
+          "refId": "B",
+          "expr": "max by (cluster,workload_namespace,role,podset,phase) (aibrix_podset_pods{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",stormservice=~\"$stormservice\",roleset=~\"$roleset\",state=\"ready\"})",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "table",
+          "instant": true,
+          "range": false
+        },
+        {
+          "refId": "C",
+          "expr": "clamp_min(max by (cluster,workload_namespace,role,podset,phase) (aibrix_podset_pods{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",stormservice=~\"$stormservice\",roleset=~\"$roleset\",state=\"total\"}) - max by (cluster,workload_namespace,role,podset,phase) (aibrix_podset_pods{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",stormservice=~\"$stormservice\",roleset=~\"$roleset\",state=\"ready\"}), 0)",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "format": "table",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "minWidth": 74,
+            "wrapText": true
+          },
+          "noValue": "—"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^(phase|status)$"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "Failed": {
+                        "text": "Failed",
+                        "color": "red"
+                      },
+                      "False": {
+                        "text": "Not ready",
+                        "color": "red"
+                      },
+                      "True": {
+                        "text": "Ready",
+                        "color": "green"
+                      },
+                      "Ready": {
+                        "text": "Ready",
+                        "color": "green"
+                      },
+                      "Succeeded": {
+                        "text": "Succeeded",
+                        "color": "green"
+                      },
+                      "Degraded": {
+                        "text": "Degraded",
+                        "color": "orange"
+                      },
+                      "Running": {
+                        "text": "Running",
+                        "color": "blue"
+                      },
+                      "Pending": {
+                        "text": "Pending",
+                        "color": "yellow"
+                      },
+                      "Unknown": {
+                        "text": "Unknown",
+                        "color": "orange"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "cluster"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Cluster"
+              },
+              {
+                "id": "custom.width",
+                "value": 102
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "workload_namespace"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Namespace"
+              },
+              {
+                "id": "custom.width",
+                "value": 128
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "role"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Role"
+              },
+              {
+                "id": "custom.width",
+                "value": 102
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "podset"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "PodSet"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "phase"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Phase"
+              },
+              {
+                "id": "custom.width",
+                "value": 102
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #A"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Total"
+              },
+              {
+                "id": "custom.width",
+                "value": 106
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #B"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Ready"
+              },
+              {
+                "id": "custom.width",
+                "value": 106
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #C"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Waiting"
+              },
+              {
+                "id": "custom.width",
+                "value": 106
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "value": null,
+                      "color": "green"
+                    },
+                    {
+                      "value": 1,
+                      "color": "red"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "__name__": true
+            },
+            "indexByName": {
+              "cluster": 0,
+              "workload_namespace": 1,
+              "role": 2,
+              "podset": 3,
+              "phase": 4,
+              "Value #A": 5,
+              "Value #B": 6,
+              "Value #C": 7
+            }
+          }
+        }
+      ],
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    },
+    {
+      "id": 1,
+      "gridPos": {
+        "x": 0,
+        "y": 20,
+        "w": 12,
+        "h": 7
+      },
+      "title": "RoleSets at the target revision",
+      "type": "bargauge",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Updated counts include the updated-ready subset. This panel covers the whole service regardless of RoleSet selection.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "aibrix_stormservice_updated_rolesets{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",stormservice=~\"$stormservice\"}",
+          "legendFormat": "{{cluster}} {{workload_namespace}} / {{stormservice}} · {{state}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": true,
+          "range": false,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "noValue": "—"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*updated_ready$"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "displayMode": "basic",
+        "orientation": "horizontal",
+        "showUnfilled": true,
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        },
+        "text": {
+          "titleSize": 13,
+          "valueSize": 18
+        },
+        "namePlacement": "top"
+      }
+    },
+    {
+      "id": 4,
+      "gridPos": {
+        "x": 12,
+        "y": 20,
+        "w": 12,
+        "h": 7
+      },
+      "title": "Physical Pods over time",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Only grouped roles have PodSets. Total includes ready Pods.",
+      "description": "Total and ready physical Pods across the selected PodSets.",
       "targets": [
         {
           "refId": "A",
-          "expr": "aibrix_podset_pods{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",stormservice=~\"$stormservice\",roleset=~\"$roleset\"}",
-          "legendFormat": "{{cluster}} {{workload_namespace}} / {{podset}} \u00b7 {{state}}",
+          "expr": "sum by (state) (aibrix_podset_pods{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",stormservice=~\"$stormservice\",roleset=~\"$roleset\"})",
+          "legendFormat": "{{state}}",
           "datasource": {
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
@@ -306,117 +1175,18 @@
             "showPoints": "auto"
           }
         },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 5,
-      "gridPos": {
-        "x": 0,
-        "y": 22,
-        "w": 24,
-        "h": 7
-      },
-      "title": "PodSet phases",
-      "type": "table",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "description": "PodSet phases",
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "max by (cluster,workload_namespace,stormservice,roleset,role,podset,phase) (aibrix_podset_pods{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",stormservice=~\"$stormservice\",roleset=~\"$roleset\",state=\"total\"})",
-          "legendFormat": "",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "instant": true,
-          "range": false,
-          "format": "table"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "min": 0,
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "minWidth": 95,
-            "wrapText": true
-          }
-        },
         "overrides": [
           {
             "matcher": {
-              "id": "byRegexp",
-              "options": "^(phase|status)$"
+              "id": "byName",
+              "options": "total"
             },
             "properties": [
               {
-                "id": "mappings",
-                "value": [
-                  {
-                    "type": "value",
-                    "options": {
-                      "Failed": {
-                        "text": "Failed",
-                        "color": "red"
-                      },
-                      "False": {
-                        "text": "False",
-                        "color": "red"
-                      },
-                      "True": {
-                        "text": "True",
-                        "color": "green"
-                      },
-                      "Ready": {
-                        "text": "Ready",
-                        "color": "green"
-                      },
-                      "Succeeded": {
-                        "text": "Succeeded",
-                        "color": "green"
-                      },
-                      "Degraded": {
-                        "text": "Degraded",
-                        "color": "orange"
-                      },
-                      "Running": {
-                        "text": "Running",
-                        "color": "blue"
-                      },
-                      "Pending": {
-                        "text": "Pending",
-                        "color": "yellow"
-                      },
-                      "Unknown": {
-                        "text": "Unknown",
-                        "color": "orange"
-                      }
-                    }
-                  }
-                ]
-              },
-              {
-                "id": "custom.cellOptions",
+                "id": "color",
                 "value": {
-                  "type": "color-text"
+                  "mode": "fixed",
+                  "fixedColor": "blue"
                 }
               }
             ]
@@ -424,29 +1194,34 @@
           {
             "matcher": {
               "id": "byName",
-              "options": "workload_namespace"
+              "options": "ready"
             },
             "properties": [
               {
-                "id": "displayName",
-                "value": "Namespace"
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
               }
             ]
           }
         ]
       },
-      "transformations": [
-        {
-          "id": "organize",
-          "options": {
-            "excludeByName": {
-              "Time": true,
-              "Value": true,
-              "__name__": true
-            }
-          }
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
         }
-      ]
+      }
     }
   ],
   "templating": {
@@ -535,14 +1310,29 @@
   },
   "links": [
     {
-      "type": "dashboards",
-      "tags": [
-        "aibrix-workloads"
-      ],
+      "type": "link",
+      "title": "Overview",
+      "url": "/d/aibrix-workloads",
       "includeVars": true,
       "keepTime": true,
-      "asDropdown": true,
-      "title": "Workloads"
+      "targetBlank": false
+    },
+    {
+      "type": "link",
+      "title": "ModelWarmup",
+      "url": "/d/aibrix-modelwarmup",
+      "includeVars": true,
+      "keepTime": true,
+      "targetBlank": false
+    },
+    {
+      "type": "link",
+      "title": "Serving",
+      "url": "/d/aibrix-model-serving",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false
     }
-  ]
+  ],
+  "description": "Read rollout counts at three levels. Updated RoleSets, updated replicas per role, and physical Pods within grouped roles use different units."
 }

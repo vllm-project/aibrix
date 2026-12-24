@@ -11,7 +11,8 @@
   },
   "tags": [
     "aibrix",
-    "aibrix-workloads"
+    "aibrix-workloads",
+    "overview"
   ],
   "__inputs": [
     {
@@ -30,19 +31,19 @@
         "x": 0,
         "y": 0,
         "w": 6,
-        "h": 4
+        "h": 3
       },
-      "title": "ModelWarmups",
+      "title": "Warmups in trouble",
       "type": "stat",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Current objects. No data means no matching objects or missing telemetry. Check collection below.",
+      "description": "ModelWarmups reporting Failed or Degraded. A dash means there are no matching objects or no collection.",
       "targets": [
         {
           "refId": "A",
-          "expr": "count(aibrix_modelwarmup_phase{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\"})",
+          "expr": "count(aibrix_modelwarmup_phase{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",phase=~\"Failed|Degraded\"}) or (count(aibrix_modelwarmup_phase{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\"}) * 0)",
           "legendFormat": "",
           "datasource": {
             "type": "prometheus",
@@ -56,24 +57,51 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "min": 0,
+          "decimals": 0,
+          "noValue": "—",
           "color": {
-            "mode": "fixed",
-            "fixedColor": "blue"
+            "mode": "thresholds"
           },
-          "noValue": "No data"
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              },
+              {
+                "value": 1,
+                "color": "red"
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "special",
+              "options": {
+                "match": "null",
+                "result": {
+                  "text": "—",
+                  "color": "gray"
+                }
+              }
+            }
+          ]
         },
         "overrides": []
       },
       "options": {
         "graphMode": "none",
         "textMode": "value",
-        "colorMode": "value",
+        "colorMode": "background",
         "reduceOptions": {
           "calcs": [
             "lastNotNull"
           ],
           "values": false
+        },
+        "text": {
+          "valueSize": 38
         }
       }
     },
@@ -83,19 +111,19 @@
         "x": 6,
         "y": 0,
         "w": 6,
-        "h": 4
+        "h": 3
       },
-      "title": "StormServices",
+      "title": "Services not ready",
       "type": "stat",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Current objects. No data means no matching objects or missing telemetry. Check collection below.",
+      "description": "StormServices with a False or Unknown Ready condition, including rollouts. A dash means there are no matching objects or no collection.",
       "targets": [
         {
           "refId": "A",
-          "expr": "count(aibrix_workload_ready_condition{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",kind=\"StormService\"})",
+          "expr": "count(aibrix_workload_ready_condition{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",kind=\"StormService\",status!=\"True\"}) or (count(aibrix_workload_ready_condition{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",kind=\"StormService\"}) * 0)",
           "legendFormat": "",
           "datasource": {
             "type": "prometheus",
@@ -109,12 +137,24 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "min": 0,
+          "decimals": 0,
+          "noValue": "—",
           "color": {
-            "mode": "fixed",
-            "fixedColor": "blue"
+            "mode": "thresholds"
           },
-          "noValue": "No data"
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              },
+              {
+                "value": 1,
+                "color": "red"
+              }
+            ]
+          }
         },
         "overrides": []
       },
@@ -127,6 +167,9 @@
             "lastNotNull"
           ],
           "values": false
+        },
+        "text": {
+          "valueSize": 38
         }
       }
     },
@@ -136,19 +179,19 @@
         "x": 12,
         "y": 0,
         "w": 6,
-        "h": 4
+        "h": 3
       },
-      "title": "RoleSets",
+      "title": "RoleSets not ready",
       "type": "stat",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Current objects. No data means no matching objects or missing telemetry. Check collection below.",
+      "description": "RoleSets without confirmed readiness. A dash means there are no matching objects or no collection.",
       "targets": [
         {
           "refId": "A",
-          "expr": "count(aibrix_workload_ready_condition{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",kind=\"RoleSet\"})",
+          "expr": "count(aibrix_workload_ready_condition{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",kind=\"RoleSet\",status!=\"True\"}) or (count(aibrix_workload_ready_condition{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",kind=\"RoleSet\"}) * 0)",
           "legendFormat": "",
           "datasource": {
             "type": "prometheus",
@@ -162,12 +205,24 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "min": 0,
+          "decimals": 0,
+          "noValue": "—",
           "color": {
-            "mode": "fixed",
-            "fixedColor": "blue"
+            "mode": "thresholds"
           },
-          "noValue": "No data"
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              },
+              {
+                "value": 1,
+                "color": "red"
+              }
+            ]
+          }
         },
         "overrides": []
       },
@@ -180,6 +235,9 @@
             "lastNotNull"
           ],
           "values": false
+        },
+        "text": {
+          "valueSize": 38
         }
       }
     },
@@ -189,19 +247,19 @@
         "x": 18,
         "y": 0,
         "w": 6,
-        "h": 4
+        "h": 3
       },
-      "title": "PodSets",
+      "title": "PodSets not ready",
       "type": "stat",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Current objects. No data means no matching objects or missing telemetry. Check collection below.",
+      "description": "Grouped roles only. Direct Pods have no PodSet. A dash means there are no matching objects or no collection.",
       "targets": [
         {
           "refId": "A",
-          "expr": "count(aibrix_podset_pods{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",state=\"total\"})",
+          "expr": "count(aibrix_podset_pods{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",state=\"total\",phase!=\"Ready\"}) or (count(aibrix_podset_pods{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",state=\"total\"}) * 0)",
           "legendFormat": "",
           "datasource": {
             "type": "prometheus",
@@ -215,12 +273,24 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "min": 0,
+          "decimals": 0,
+          "noValue": "—",
           "color": {
-            "mode": "fixed",
-            "fixedColor": "blue"
+            "mode": "thresholds"
           },
-          "noValue": "No data"
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              },
+              {
+                "value": 1,
+                "color": "red"
+              }
+            ]
+          }
         },
         "overrides": []
       },
@@ -233,118 +303,9 @@
             "lastNotNull"
           ],
           "values": false
-        }
-      }
-    },
-    {
-      "id": 5,
-      "gridPos": {
-        "x": 0,
-        "y": 4,
-        "w": 12,
-        "h": 8
-      },
-      "title": "ModelWarmups by phase",
-      "type": "timeseries",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "description": "ModelWarmups by phase",
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "count by (phase) (aibrix_modelwarmup_phase{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\"})",
-          "legendFormat": "{{phase}}",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "instant": false,
-          "range": true,
-          "format": "time_series"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "min": 0,
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "lineInterpolation": "stepAfter",
-            "fillOpacity": 8,
-            "showPoints": "never"
-          }
         },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      }
-    },
-    {
-      "id": 6,
-      "gridPos": {
-        "x": 12,
-        "y": 4,
-        "w": 12,
-        "h": 8
-      },
-      "title": "Ready condition by kind",
-      "type": "timeseries",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "description": "Unknown includes resources without a Ready condition, including ongoing rollouts.",
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "count by (kind,status) (aibrix_workload_ready_condition{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\"})",
-          "legendFormat": "{{kind}} \u00b7 {{status}}",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "instant": false,
-          "range": true,
-          "format": "time_series"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "min": 0,
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "lineInterpolation": "stepAfter",
-            "fillOpacity": 8,
-            "showPoints": "never"
-          }
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
+        "text": {
+          "valueSize": 38
         }
       }
     },
@@ -352,21 +313,21 @@
       "id": 7,
       "gridPos": {
         "x": 0,
-        "y": 12,
+        "y": 3,
         "w": 24,
         "h": 6
       },
-      "title": "ModelWarmup status",
+      "title": "Warmup health · lowest coverage first",
       "type": "table",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Click a warmup name to open its node counts and timing.",
+      "description": "Current phase and successful targets divided by desired targets. Click a name for timing and failure counts.",
       "targets": [
         {
           "refId": "A",
-          "expr": "max by (cluster,workload_namespace,warmup,mode,phase) (aibrix_modelwarmup_phase{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\"})",
+          "expr": "max by (cluster,workload_namespace,warmup,mode,phase) ((aibrix_modelwarmup_nodes{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",state=\"succeeded\"} / ignoring(state) (aibrix_modelwarmup_nodes{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\",state=\"desired\"} > 0)) * ignoring(state,phase) group_left(phase) aibrix_modelwarmup_phase{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\"} or ignoring(state) (aibrix_modelwarmup_phase{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\"} * -1))",
           "legendFormat": "",
           "datasource": {
             "type": "prometheus",
@@ -423,11 +384,11 @@
                         "color": "red"
                       },
                       "False": {
-                        "text": "False",
+                        "text": "Not ready",
                         "color": "red"
                       },
                       "True": {
-                        "text": "True",
+                        "text": "Ready",
                         "color": "green"
                       },
                       "Ready": {
@@ -477,6 +438,128 @@
                 "value": "Namespace"
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "cluster"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Cluster"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "warmup"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Warmup"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "mode"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Mode"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "phase"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Phase"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Coverage"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "min",
+                "value": 0
+              },
+              {
+                "id": "max",
+                "value": 1
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "value": null,
+                      "color": "red"
+                    },
+                    {
+                      "value": 0.001,
+                      "color": "orange"
+                    },
+                    {
+                      "value": 1,
+                      "color": "green"
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "-1": {
+                        "text": "No targets",
+                        "color": "gray"
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              }
+            ]
           }
         ]
       },
@@ -486,22 +569,37 @@
           "options": {
             "excludeByName": {
               "Time": true,
-              "Value": true,
               "__name__": true
+            },
+            "indexByName": {
+              "cluster": 0,
+              "workload_namespace": 1,
+              "warmup": 2,
+              "mode": 3,
+              "phase": 4,
+              "Value": 5
             }
           }
         }
-      ]
+      ],
+      "options": {
+        "sortBy": [
+          {
+            "displayName": "Coverage",
+            "desc": false
+          }
+        ]
+      }
     },
     {
       "id": 8,
       "gridPos": {
         "x": 0,
-        "y": 18,
+        "y": 9,
         "w": 24,
         "h": 6
       },
-      "title": "Service and role readiness",
+      "title": "Service health · open a service to inspect roles",
       "type": "table",
       "datasource": {
         "type": "prometheus",
@@ -568,11 +666,11 @@
                         "color": "red"
                       },
                       "False": {
-                        "text": "False",
+                        "text": "Not ready",
                         "color": "red"
                       },
                       "True": {
-                        "text": "True",
+                        "text": "Ready",
                         "color": "green"
                       },
                       "Ready": {
@@ -622,6 +720,66 @@
                 "value": "Namespace"
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "cluster"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Cluster"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "kind"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Kind"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "stormservice"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "StormService"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "roleset"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "RoleSet"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "status"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Status"
+              }
+            ]
           }
         ]
       },
@@ -633,20 +791,278 @@
               "Time": true,
               "Value": true,
               "__name__": true
+            },
+            "indexByName": {
+              "cluster": 0,
+              "workload_namespace": 1,
+              "kind": 2,
+              "stormservice": 3,
+              "roleset": 4,
+              "status": 5
             }
           }
         }
       ]
     },
     {
-      "id": 9,
+      "id": 5,
       "gridPos": {
         "x": 0,
-        "y": 24,
+        "y": 15,
         "w": 12,
         "h": 7
       },
-      "title": "Controller errors / s \u00b7 all namespaces",
+      "title": "Warmup phases over time",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "ModelWarmups by phase",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "count by (phase) (aibrix_modelwarmup_phase{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\"})",
+          "legendFormat": "{{phase}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "lineInterpolation": "stepAfter",
+            "fillOpacity": 35,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          },
+          "decimals": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^Ready$"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^Succeeded$"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*(False|Failed)$"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*(Degraded|Unknown|Pending)$"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 6,
+      "gridPos": {
+        "x": 12,
+        "y": 15,
+        "w": 12,
+        "h": 7
+      },
+      "title": "Service and RoleSet readiness over time",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Unknown includes resources without a Ready condition, including ongoing rollouts.",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "count by (kind,status) (aibrix_workload_ready_condition{cluster=~\"$cluster\",workload_namespace=~\"$workload_namespace\"})",
+          "legendFormat": "{{kind}} · {{status}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true,
+          "format": "time_series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "lineInterpolation": "stepAfter",
+            "fillOpacity": 35,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          },
+          "decimals": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^RoleSet.*True$"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^StormService.*True$"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*(False|Failed)$"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*(Degraded|Unknown|Pending)$"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true,
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
+      "id": 9,
+      "gridPos": {
+        "x": 0,
+        "y": 22,
+        "w": 14,
+        "h": 6
+      },
+      "title": "Reconcile errors per second · all namespaces",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -697,13 +1113,13 @@
     {
       "id": 10,
       "gridPos": {
-        "x": 12,
-        "y": 24,
-        "w": 12,
-        "h": 7
+        "x": 14,
+        "y": 22,
+        "w": 10,
+        "h": 6
       },
-      "title": "Cache collection \u00b7 1 = successful",
-      "type": "timeseries",
+      "title": "Controller cache health",
+      "type": "bargauge",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -718,8 +1134,8 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "instant": false,
-          "range": true,
+          "instant": true,
+          "range": false,
           "format": "time_series"
         }
       ],
@@ -728,26 +1144,54 @@
           "unit": "short",
           "min": 0,
           "color": {
-            "mode": "palette-classic"
+            "mode": "thresholds"
           },
-          "custom": {
-            "lineInterpolation": "stepAfter",
-            "fillOpacity": 8,
-            "showPoints": "never"
-          }
+          "noValue": "—",
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "red"
+              },
+              {
+                "value": 1,
+                "color": "green"
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "Failed"
+                },
+                "1": {
+                  "text": "OK"
+                }
+              }
+            }
+          ]
         },
         "overrides": []
       },
       "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom",
-          "showLegend": true
+        "displayMode": "basic",
+        "orientation": "horizontal",
+        "showUnfilled": true,
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
         },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
+        "text": {
+          "titleSize": 13,
+          "valueSize": 18
+        },
+        "namePlacement": "top"
       }
     }
   ],
@@ -797,14 +1241,37 @@
   },
   "links": [
     {
-      "type": "dashboards",
-      "tags": [
-        "aibrix-workloads"
-      ],
+      "type": "link",
+      "title": "ModelWarmup",
+      "url": "/d/aibrix-modelwarmup",
       "includeVars": true,
       "keepTime": true,
-      "asDropdown": true,
-      "title": "Workloads"
+      "targetBlank": false
+    },
+    {
+      "type": "link",
+      "title": "Orchestration",
+      "url": "/d/aibrix-orchestration",
+      "includeVars": true,
+      "keepTime": true,
+      "targetBlank": false
+    },
+    {
+      "type": "link",
+      "title": "Serving",
+      "url": "/d/aibrix-model-serving",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false
+    },
+    {
+      "type": "link",
+      "title": "Control plane",
+      "url": "/d/deksjt08bf4lce",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false
     }
-  ]
+  ],
+  "description": "Find unready resources, follow an object to its details, and verify controller collection."
 }
