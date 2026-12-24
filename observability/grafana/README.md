@@ -8,13 +8,17 @@ metrics (typically via `kube-prometheus-stack` and the ServiceMonitors under
 
 | File | Purpose |
 |------|---------|
+| [Workload Overview](AIBrix_Workload_Overview_Dashboard.json) | Object counts, phases, readiness, controller errors and collection health |
+| [ModelWarmup](AIBrix_ModelWarmup_Dashboard.json) | Once and Continuous target coverage, failures and timing |
+| [Orchestration](AIBrix_Orchestration_Dashboard.json) | StormService revisions, role updates and physical Pods in PodSets |
+| [Gateway Plugins](AIBrix_Envoy_Gateway_Plugins_Dashboard.json) | Model requests, routing, prefix cache and disaggregated serving |
 | `AIBrix_Control_Plane_Runtime_Dashboard.json` | Controller-runtime reconcile / workqueue / process resources |
 | `AIBrix_Envoy_Gateway_Dashboard.json` | Envoy Gateway proxy traffic |
 | `AIBrix_vLLM_Engine_Dashboard.json` | vLLM engine latency and throughput |
 | `AIBrix_ModelClaim_Runtime_Dashboard.json` | ModelClaim lifecycle + warm-pool KV / HBM density |
 | `AIBrix_Phase0_Performance_Baseline_Dashboard.json` | Strategy-independent Phase 0 performance telemetry (traffic vs. capacity, daily/weekly peak patterns, gateway vs. engine queue wait, TTFT/TPOT by source, concurrency curves, token distributions, GPU/replica efficiency, P/D breakdown, cache efficiency, data quality) |
 
-Official import URLs are also listed in
+Some dashboards are also linked from
 [Observability](../../docs/source/production/observability.rst).
 
 For requests with an identified model, gRPC Canceled preserves an already-recorded
@@ -30,9 +34,58 @@ Send-failure and shutdown accounting are unchanged.
 
 ## Import
 
-1. Open Grafana → **Dashboards** → **New** → **Import**.
-2. Upload a JSON file from this directory (or paste the raw GitHub URL).
-3. Select your Prometheus datasource when prompted (`DS_PROMETHEUS`).
+For one dashboard, choose **Dashboards → New → Import** in Grafana.
+Upload the JSON or paste its contents. Select your Prometheus data source
+when prompted. Gateway Plugins has a data source selector in the dashboard.
+
+### Install all three workload dashboards
+
+From the repository root, set `GRAFANA_URL` to the base URL of your Grafana
+instance and supply `GRAFANA_TOKEN` through your secret manager. The service
+account needs data source read/query access and dashboard read/create access
+in the target folder. Use HTTPS except for localhost. The installer uses the
+Python 3 standard library.
+
+```sh
+python3 observability/grafana/install.py --datasource PROMETHEUS_UID --folder FOLDER_UID --apply
+```
+
+Use UIDs from Grafana. Omit `--folder` for General. Omit `--apply` to
+preview without writing. The installer checks for conflicting dashboard UIDs
+before creation. Existing bundle dashboards in that folder are kept, including
+their local edits and data source settings. Re-running after a partial install
+creates only missing dashboards. To undo an install, remove just the dashboards
+reported as installed. This command does not configure scraping or change rules.
+
+Open **AIBrix / Workload Overview**. Click a warmup or service name to
+inspect it, or use the Workloads menu. Keep the supplied UIDs for links to
+work. The namespace filter refers to the workload, independently of the
+controller's scrape namespace. Leave Cluster on All for unlabeled data.
+Select a single cluster when multiple clusters share a Prometheus endpoint.
+
+### Check the workload metrics
+
+Enable the ModelWarmup and StormService controllers and scrape each manager
+once using the [controller monitor](../monitor/service_monitor_controller_manager.yaml)
+or an equivalent scrape job. Verify the Service selector, release labels,
+namespace and metrics port against your installation. Only the elected
+manager exports these snapshots when leader election is enabled.
+
+| Metric | Interpretation |
+|---|---|
+| `aibrix_modelwarmup_collect_success`, `aibrix_orchestration_collect_success` | Expect 1 for each enabled kind. A zero indicates a cache read failure. Missing series warrant checking the controller version, enabled controllers and Prometheus targets. |
+| `aibrix_modelwarmup_phase`, `aibrix_modelwarmup_nodes` | Current phase and desired, active, succeeded and failed target counts from status. Unknown means no reported phase. Zero desired targets have no coverage ratio. |
+| `aibrix_modelwarmup_omitted_target_details` | Truncated details do not reduce aggregate counts. Inspect the object, Jobs and Events for diagnostics. |
+| `aibrix_modelwarmup_{start,completion,last_converged}_timestamp_seconds` | Optional Unix timestamps. Once duration requires both start and completion. Continuous convergence age appears after reaching Ready. |
+| `aibrix_workload_ready_condition` | Current Ready condition of each StormService and RoleSet. An absent condition appears as Unknown, including during some rollouts. |
+| `aibrix_stormservice_updated_rolesets`, `aibrix_roleset_updated_replicas` | Updated and updated-ready counts. The latter is a subset. A role replica is a PodSet when podGroupSize exceeds one and a Pod otherwise. |
+| `aibrix_podset_pods` | Total and ready physical Pods by PodSet and phase. Direct Pod roles produce no PodSet series. |
+
+Object metrics use `workload_namespace`. Once collection is healthy, empty
+object panels can mean the selection contains no matching resources. Controller
+error rates cover all namespaces and cannot identify the failing object.
+Compare the current tables with `kubectl get modelwarmups,stormservices,rolesets,podsets -A`.
+The workload bundle requires no GPU exporter or recording rules.
 
 ## Query Gateway Pod Outstanding Requests
 
