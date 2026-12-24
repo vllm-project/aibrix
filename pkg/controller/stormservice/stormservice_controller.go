@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	orchestrationv1alpha1 "github.com/vllm-project/aibrix/api/orchestration/v1alpha1"
@@ -53,7 +54,10 @@ func Add(mgr manager.Manager, runtimeConfig config.RuntimeConfig) error {
 	if err != nil {
 		return err
 	}
-	return add(mgr, r)
+	if err := add(mgr, r); err != nil {
+		return err
+	}
+	return metrics.Registry.Register(&orchestrationCollector{reader: mgr.GetCache(), elected: mgr.Elected()})
 }
 
 // add adds a new Controller to mgr with r as the reconcile.Reconciler
