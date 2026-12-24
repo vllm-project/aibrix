@@ -12,7 +12,7 @@ metrics (typically via `kube-prometheus-stack` and the ServiceMonitors under
 | `AIBrix_Envoy_Gateway_Dashboard.json` | Envoy Gateway proxy traffic |
 | `AIBrix_vLLM_Engine_Dashboard.json` | vLLM engine latency and throughput |
 | `AIBrix_ModelClaim_Runtime_Dashboard.json` | ModelClaim lifecycle + warm-pool KV / HBM density |
-| `AIBrix_Phase0_Performance_Baseline_Dashboard.json` | Strategy-independent Phase 0 performance telemetry (traffic vs. capacity, daily/weekly peak patterns, gateway vs. engine queue wait, TTFT/TPOT by source, concurrency curves, token distributions, GPU/replica efficiency, P/D breakdown, cache efficiency, data quality) |
+| `AIBrix_Phase0_Performance_Baseline_Dashboard.json` | Strategy-independent Phase 0 performance telemetry (traffic vs. capacity, daily/weekly peak patterns, gateway vs. engine queue wait, TTFT/TPOT percentiles and SLO attainment by source, outcome rates and shares, replica load imbalance, optional Gateway workload CPU/RSS, concurrency curves, token distributions, GPU/replica efficiency, P/D breakdown, cache efficiency, data quality) |
 
 Official import URLs are also listed in
 [Observability](../../docs/source/production/observability.rst).
@@ -329,10 +329,12 @@ kubectl apply -f observability/monitor/prometheus_rules_phase0.yaml
 Core panels query raw `aibrix_perf_*` and `aibrix_gateway_ready_replicas`
 series directly via `$window` (`1m`–`1d`, default `5m`), so they render
 immediately after import. The **Daily & Weekly Traffic Patterns & Peak /
-Off-Peak** row (Panels 30–32) queries only recorded
-`aibrix:perf_requests_arrived_model:*` series (never scanning multi-day raw
-counters on dashboard refresh) and requires applying
-`observability/monitor/prometheus_rules_phase0.yaml`.
+Off-Peak** row (Panels 30–32) and the **Replica Load Imbalance** model-level
+summary panels (Panels 43–44) query only recorded
+`aibrix:perf_requests_arrived_model:*` and
+`aibrix:gateway_pod_outstanding_requests_model:*` series (never scanning
+multi-day raw counters or `G × N` per-pod series on dashboard refresh) and
+require applying `observability/monitor/prometheus_rules_phase0.yaml`.
 
 ### Historical Retention and Downsampling
 
@@ -409,3 +411,31 @@ in the example comments).
 - **Unbiased prefix cache hit ratio:** Computed as
   `cached_input / input_with_cache_metrics` (with `> 0` denominator guard) so
   requests without cache reporting never pull the ratio toward `0%`.
+- **TTFT / TPOT SLO attainment (Panels 39–40):** Computes the percentage of
+  observed samples within the selected histogram bucket boundary
+  (`$ttft_slo_ms` from `ttftBucketsMs` and `$tpot_slo_ms` from `tpotBucketsMs`)
+  separately per `source` (`engine_native` vs. `gateway_observed`), matching
+  both Prometheus text (`le="500"`) and OpenMetrics (`le="500.0"`) bucket
+  labels and returning no data when there are no observations (`> 0` guard).
+- **Non-success outcome shares (Panel 41):** Placed alongside Panel 25's
+  rates, dividing each non-success `status` (`rejected`, `cancelled`, `error`)
+  by all completed outcomes (including `success`) under the exact same label
+  filters, with a `> 0` denominator guard.
+- **Replica load imbalance and per-pod drill-down (Panels 43–44, collapsed
+  Row 47 / Panel 48):** Model-level `min`, `mean`, `max`, and coefficient of
+  variation (`CV = stddev / mean`) by `(model, namespace)` sum
+  `gateway_pod_outstanding_requests` across gateway replicas per backend pod
+  first (normalizing `exported_namespace`/`exported_pod` and `namespace`/`pod`
+  independently across `honorLabels` modes) via the
+  `aibrix.phase0.replica_imbalance` recording rule group (`1m` interval,
+  4 recorded series per `(model, namespace)`). Reported zeros are included and
+  zero-mean periods return no data in CV (`avg > 0` guard, never `NaN`/`Inf`).
+  An instantaneous zero does not by itself prove a replica received no traffic
+  over a window, and disaggregated prefill-only pods always emit `0` because
+  the ledger tracks decode pods. Per-pod drill-down (Panel 48) stays in a
+  collapsed row by default and is strictly bounded to the single-select
+  `$drilldown_model` variable.
+- **Optional Gateway workload CPU and RSS (Panels 45–46):** Reads Go runtime
+  `process_cpu_seconds_total` and `process_resident_memory_bytes` scoped
+  strictly to `$gateway_job` (per pod and workload total), never attributed to
+  individual models.

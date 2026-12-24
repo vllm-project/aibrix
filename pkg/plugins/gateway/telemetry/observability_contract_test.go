@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -50,10 +51,11 @@ type prometheusRuleFile struct {
 }
 
 type grafanaPanel struct {
-	ID      int    `json:"id"`
-	Title   string `json:"title"`
-	Type    string `json:"type"`
-	GridPos struct {
+	ID        int    `json:"id"`
+	Title     string `json:"title"`
+	Type      string `json:"type"`
+	Collapsed *bool  `json:"collapsed"`
+	GridPos   struct {
 		H int `json:"h"`
 		W int `json:"w"`
 		X int `json:"x"`
@@ -87,6 +89,9 @@ type grafanaDashboardFile struct {
 		List []struct {
 			Name       string `json:"name"`
 			Type       string `json:"type"`
+			AllValue   string `json:"allValue"`
+			Multi      *bool  `json:"multi"`
+			IncludeAll *bool  `json:"includeAll"`
 			Definition string `json:"definition"`
 			Datasource *struct {
 				Type string `json:"type"`
@@ -116,6 +121,10 @@ func exportedPhase0Metrics(t *testing.T) map[string]map[string]struct{} {
 
 	allowed := map[string]map[string]struct{}{
 		"aibrix_gateway_ready_replicas": toSet(l5Labels),
+		"gateway_pod_outstanding_requests": toSet([]string{
+			"namespace", "pod", "model", "gateway_pod",
+			"exported_namespace", "exported_pod",
+		}),
 	}
 	nameRe := regexp.MustCompile(`fqName: "([^"]+)"`)
 	varLabelsRe := regexp.MustCompile(`variableLabels: \{([^}]*)\}`)
@@ -187,7 +196,7 @@ func assertBalancedDelimiters(t *testing.T, contextName, expr string) {
 }
 
 var (
-	rawMetricSelectorRe = regexp.MustCompile(`\b(aibrix_perf_[a-z0-9_]+|aibrix_gateway_[a-z0-9_]+)(?:\s*\{([^}]*)\})?`)
+	rawMetricSelectorRe = regexp.MustCompile(`(?:^|[^a-zA-Z0-9_:])(aibrix_perf_[a-z0-9_]+|aibrix_gateway_[a-z0-9_]+|gateway_pod_outstanding_requests)\b(?:\s*\{([^}]*)\})?`)
 	selectorLabelKeyRe  = regexp.MustCompile(`([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:=|!=|=~|!~)`)
 	maxByReplicasRe     = regexp.MustCompile(`max\s+by\s*\(([^)]+)\)\s*\(\s*aibrix_gateway_ready_replicas\b`)
 	histQuantileByRe    = regexp.MustCompile(`histogram_quantile\s*\([^,]+,\s*sum\s+by\s*\(([^)]+)\)`)
@@ -255,7 +264,7 @@ func TestPhase0ObservabilityContracts(t *testing.T) {
 
 	exported := exportedPhase0Metrics(t)
 	recordedRuleRe := regexp.MustCompile(`\baibrix:[a-z0-9_:]+\b`)
-	grafanaVarRe := regexp.MustCompile(`\$([a-zA-Z_][a-zA-Z0-9_]*)`)
+	grafanaVarRe := regexp.MustCompile(`\$\{?([a-zA-Z_][a-zA-Z0-9_]*)\}?`)
 
 	// 1. Validate observability/monitor/prometheus_rules_phase0.yaml
 	rulesPath := filepath.Join(repoRoot, "observability", "monitor", "prometheus_rules_phase0.yaml")
@@ -295,6 +304,29 @@ func TestPhase0ObservabilityContracts(t *testing.T) {
 			definedRules[r.Record] = struct{}{}
 		}
 	}
+	for agg, wantPrefix := range map[string]string{
+		"min":    "min by (model, namespace)",
+		"avg":    "avg by (model, namespace)",
+		"max":    "max by (model, namespace)",
+		"stddev": "stddev by (model, namespace)",
+	} {
+		recName := "aibrix:gateway_pod_outstanding_requests_model:" + agg
+		_, ok := definedRules[recName]
+		require.True(t, ok, "missing required replica imbalance recording rule %q", recName)
+		foundExpr := ""
+		for _, g := range rf.Spec.Groups {
+			for _, r := range g.Rules {
+				if r.Record == recName {
+					foundExpr = r.Expr
+				}
+			}
+		}
+		require.Contains(t, foundExpr, wantPrefix, "%s must aggregate by (model, namespace)", recName)
+		require.Contains(t, foundExpr, "sum by (model, namespace, pod)", "%s must sum across gateways per backend pod first", recName)
+		require.Contains(t, foundExpr, `gateway_pod_outstanding_requests{model!=""}`, "%s must exclude unlabeled pods", recName)
+		require.Contains(t, foundExpr, `"exported_namespace"`, "%s must normalize exported_namespace", recName)
+		require.Contains(t, foundExpr, `"exported_pod"`, "%s must normalize exported_pod", recName)
+	}
 
 	// 2. Validate observability/grafana/AIBrix_Phase0_Performance_Baseline_Dashboard.json
 	dashPath := filepath.Join(repoRoot, "observability", "grafana", "AIBrix_Phase0_Performance_Baseline_Dashboard.json")
@@ -308,6 +340,14 @@ func TestPhase0ObservabilityContracts(t *testing.T) {
 	require.GreaterOrEqual(t, dash.SchemaVersion, 39)
 	require.NotEmpty(t, dash.Inputs)
 	require.Equal(t, "DS_PROMETHEUS", dash.Inputs[0].Name)
+
+	formatBuckets := func(buckets []float64) string {
+		parts := make([]string, len(buckets))
+		for i, b := range buckets {
+			parts[i] = strconv.FormatFloat(b, 'f', -1, 64)
+		}
+		return strings.Join(parts, ",")
+	}
 
 	definedVars := make(map[string]struct{}, len(dash.Templating.List))
 	for _, v := range dash.Templating.List {
@@ -329,6 +369,39 @@ func TestPhase0ObservabilityContracts(t *testing.T) {
 			require.NoError(t, json.Unmarshal(v.Query, &qObj), "template variable %q query must be an object", v.Name)
 			require.Equal(t, v.Definition, qObj.Query, "template variable %q query.query must match definition", v.Name)
 		}
+		switch v.Name {
+		case "ttft_slo_ms":
+			require.Equal(t, "custom", v.Type)
+			require.NotNil(t, v.Multi)
+			require.False(t, *v.Multi, "ttft_slo_ms must be single-select")
+			require.NotNil(t, v.IncludeAll)
+			require.False(t, *v.IncludeAll, "ttft_slo_ms must not include All")
+			var qStr string
+			require.NoError(t, json.Unmarshal(v.Query, &qStr))
+			require.Equal(t, formatBuckets(ttftBucketsMs), qStr, "ttft_slo_ms options must match ttftBucketsMs")
+		case "tpot_slo_ms":
+			require.Equal(t, "custom", v.Type)
+			require.NotNil(t, v.Multi)
+			require.False(t, *v.Multi, "tpot_slo_ms must be single-select")
+			require.NotNil(t, v.IncludeAll)
+			require.False(t, *v.IncludeAll, "tpot_slo_ms must not include All")
+			var qStr string
+			require.NoError(t, json.Unmarshal(v.Query, &qStr))
+			require.Equal(t, formatBuckets(tpotBucketsMs), qStr, "tpot_slo_ms options must match tpotBucketsMs")
+		case "drilldown_model":
+			require.Equal(t, "query", v.Type)
+			require.NotNil(t, v.Multi)
+			require.False(t, *v.Multi, "drilldown_model must be strictly single-select")
+			require.NotNil(t, v.IncludeAll)
+			require.False(t, *v.IncludeAll, "drilldown_model must not allow All")
+		case "gateway_job":
+			require.Equal(t, "query", v.Type)
+			require.Empty(t, v.AllValue, "gateway_job must not set wildcard allValue (would match non-gateway cluster jobs)")
+		}
+	}
+	for _, wantVar := range []string{"ttft_slo_ms", "tpot_slo_ms", "drilldown_model", "gateway_job"} {
+		_, ok := definedVars[wantVar]
+		require.True(t, ok, "dashboard missing required template variable %q", wantVar)
 	}
 
 	seenIDs := make(map[int]struct{})
@@ -359,6 +432,12 @@ func TestPhase0ObservabilityContracts(t *testing.T) {
 			}
 
 			if p.Type == "row" {
+				if p.ID == 47 {
+					require.NotNil(t, p.Collapsed)
+					require.True(t, *p.Collapsed, "per-pod replica drill-down row 47 must be collapsed by default")
+					require.Len(t, p.Panels, 1, "per-pod drill-down row 47 must contain Panel 48")
+					require.Equal(t, 48, p.Panels[0].ID)
+				}
 				// Collapsed rows nest child panels inside p.Panels with their own layout space.
 				if len(p.Panels) > 0 {
 					validatePanels(p.Panels)
@@ -398,6 +477,65 @@ func TestPhase0ObservabilityContracts(t *testing.T) {
 					require.Empty(t, rawMetricSelectorRe.FindAllString(tgt.Expr, -1),
 						"%s must not scan raw aibrix_perf_* / aibrix_gateway_* series", ctx)
 				}
+				// TTFT / TPOT SLO attainment panels (39-40) must keep source separate,
+				// match both Prometheus and OpenMetrics le formatting, and guard zero observations.
+				if p.ID == 39 || p.ID == 40 {
+					require.Contains(t, tgt.Expr, "sum by (model, serving_config, source)",
+						"%s must keep provenance source separate", ctx)
+					require.Contains(t, tgt.Expr, "> 0)",
+						"%s must guard zero observations to avoid NaN/Inf", ctx)
+					if p.ID == 39 {
+						require.Contains(t, tgt.Expr, `le=~"${ttft_slo_ms}(\\.0)?"`)
+					} else {
+						require.Contains(t, tgt.Expr, `le=~"${tpot_slo_ms}(\\.0)?"`)
+					}
+				}
+				// Non-success outcome shares (41) must divide non-success outcomes by all completed
+				// outcomes using matching filters and a > 0 denominator guard.
+				if p.ID == 41 {
+					require.Contains(t, tgt.Expr, `status!="success"`, "%s must select non-success outcomes in numerator", ctx)
+					require.Contains(t, tgt.Expr, "> 0)", "%s must guard zero total completed requests", ctx)
+					require.Contains(t, tgt.Expr, "on(model) group_left()", "%s must align per-status numerator with per-model denominator", ctx)
+					parts := strings.SplitN(tgt.Expr, "/", 2)
+					require.Len(t, parts, 2, "%s must compute share via division", ctx)
+					require.NotContains(t, parts[1], `status!="success"`, "%s denominator must include all completed outcomes including success", ctx)
+					for _, lbl := range []string{`model=~"$model"`, `serving_config=~"$serving_config"`, `gpu_type=~"$gpu_type"`, `engine=~"$engine"`, `deployment_mode=~"$deployment_mode"`} {
+						require.Contains(t, parts[0], lbl, "%s numerator must filter %s", ctx, lbl)
+						require.Contains(t, parts[1], lbl, "%s denominator must filter %s", ctx, lbl)
+					}
+				}
+				// Model-level replica load imbalance panels (43-44) must query only recorded
+				// summaries so dashboard refreshes never scan G x N per-pod series.
+				if p.ID == 43 || p.ID == 44 {
+					require.NotEmpty(t, recordedRuleRe.FindAllString(tgt.Expr, -1),
+						"%s must query recorded aibrix:gateway_pod_outstanding_requests_model:* series", ctx)
+					require.Empty(t, rawMetricSelectorRe.FindAllString(tgt.Expr, -1),
+						"%s must not scan raw gateway_pod_outstanding_requests series", ctx)
+					if p.ID == 44 {
+						require.Contains(t, tgt.Expr, "> 0)",
+							"%s CV must guard zero mean to avoid NaN/Inf", ctx)
+					}
+				}
+				// Optional Gateway workload resource panels (45-46) must remain strictly
+				// workload-scoped ($gateway_job) and never attribute CPU/RSS to models.
+				if p.ID == 45 || p.ID == 46 {
+					require.Contains(t, tgt.Expr, `job=~"$gateway_job"`,
+						"%s must be scoped to $gateway_job", ctx)
+					require.NotContains(t, tgt.Expr, "$model",
+						"%s must never attribute gateway resources to individual models", ctx)
+					require.NotContains(t, tgt.Expr, "$serving_config",
+						"%s must never attribute gateway resources to serving_config", ctx)
+				}
+				// Collapsed per-pod drill-down panel (48) must be strictly bounded to the
+				// single-select $drilldown_model variable.
+				if p.ID == 48 {
+					require.Contains(t, tgt.Expr, `model="$drilldown_model"`,
+						"%s must restrict per-pod drill-down to single selected $drilldown_model", ctx)
+					require.Contains(t, tgt.Expr, `model!=""`,
+						"%s must exclude unlabeled pods", ctx)
+					require.NotContains(t, tgt.Expr, `"$model"`,
+						"%s must not fan out across multi-select $model", ctx)
+				}
 				if strings.Contains(tgt.Expr, "kube_pod_labels") {
 					require.Contains(t, tgt.Expr, `label_model_aibrix_ai_name!=""`,
 						"%s must exclude unlabeled pods when matching kube_pod_labels against $model", ctx)
@@ -410,7 +548,11 @@ func TestPhase0ObservabilityContracts(t *testing.T) {
 		}
 	}
 	validatePanels(dash.Panels)
-	require.GreaterOrEqual(t, timeseriesCount, 28, "expected full Phase 0 core + historical workload panels")
+	for _, wantID := range []int{39, 40, 41, 42, 43, 44, 45, 46, 47, 48} {
+		_, ok := seenIDs[wantID]
+		require.True(t, ok, "dashboard missing required follow-up panel id %d", wantID)
+	}
+	require.GreaterOrEqual(t, timeseriesCount, 39, "expected full Phase 0 core + historical + follow-up panels")
 
 	// 3. Validate observability/monitor/prometheus_remote_write_phase0.example.yaml
 	rwPath := filepath.Join(repoRoot, "observability", "monitor", "prometheus_remote_write_phase0.example.yaml")
