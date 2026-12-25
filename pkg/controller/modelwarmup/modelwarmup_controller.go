@@ -52,6 +52,7 @@ import (
 
 	modelv1alpha1 "github.com/vllm-project/aibrix/api/model/v1alpha1"
 	"github.com/vllm-project/aibrix/pkg/config"
+	ctrlutil "github.com/vllm-project/aibrix/pkg/controller/util"
 )
 
 const (
@@ -116,7 +117,8 @@ func Add(mgr manager.Manager, _ config.RuntimeConfig) error {
 		Complete(&ModelWarmupReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Scheme: mgr.GetScheme()}); err != nil {
 		return err
 	}
-	return metrics.Registry.Register(&warmupCollector{reader: mgr.GetCache(), elected: mgr.Elected()})
+	collector := &warmupCollector{reader: mgr.GetCache(), elected: mgr.Elected()}
+	return mgr.Add(ctrlutil.ManagedCollector(metrics.Registry, collector))
 }
 
 //+kubebuilder:rbac:groups=model.aibrix.ai,resources=modelwarmups,verbs=get;list;watch;create;update;patch;delete

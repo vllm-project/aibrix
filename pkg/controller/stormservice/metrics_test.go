@@ -41,6 +41,12 @@ func TestOrchestrationCollector(t *testing.T) {
 	close(elected)
 	require.Equal(t, 11, testutil.CollectAndCount(c))
 	require.NoError(t, testutil.CollectAndCompare(c, strings.NewReader(`
+# HELP aibrix_workload_ready_condition Reported Ready condition (Unknown if absent).
+# TYPE aibrix_workload_ready_condition gauge
+aibrix_workload_ready_condition{kind="RoleSet",roleset="standalone",status="Unknown",stormservice="",workload_namespace="tenant"} 1
+aibrix_workload_ready_condition{kind="StormService",roleset="",status="Unknown",stormservice="demo",workload_namespace="tenant"} 1
+`), "aibrix_workload_ready_condition"))
+	require.NoError(t, testutil.CollectAndCompare(c, strings.NewReader(`
 # HELP aibrix_podset_pods Physical Pods reported by a PodSet.
 # TYPE aibrix_podset_pods gauge
 aibrix_podset_pods{phase="Ready",podset="pair",role="prefill",roleset="standalone",state="ready",stormservice="",workload_namespace="tenant"} 2

@@ -38,6 +38,7 @@ func TestWarmupCollector(t *testing.T) {
 	c := &warmupCollector{reader: reader, elected: elected}
 	require.Zero(t, testutil.CollectAndCount(c))
 	close(elected)
+	require.Zero(t, testutil.CollectAndCount(c, "aibrix_modelwarmup_start_timestamp_seconds", "aibrix_modelwarmup_completion_timestamp_seconds", "aibrix_modelwarmup_last_converged_timestamp_seconds"))
 	require.NoError(t, testutil.CollectAndCompare(c, strings.NewReader(`
 # HELP aibrix_modelwarmup_nodes Target nodes by status count. Desired includes all targets.
 # TYPE aibrix_modelwarmup_nodes gauge
