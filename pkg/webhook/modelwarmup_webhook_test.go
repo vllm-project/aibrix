@@ -638,3 +638,18 @@ func validModelWarmupCustomActionForWebhookTest() *modelapi.ModelWarmupCustomAct
 		}},
 	}
 }
+
+func TestModelWarmupPauseIsMutable(t *testing.T) {
+	wh := &ModelWarmupWebhook{}
+	w := validModelWarmupForWebhookTest()
+	paused := w.DeepCopy()
+	paused.Spec.Paused = true
+	_, err := wh.ValidateUpdate(context.Background(), w, paused)
+	require.NoError(t, err)
+	require.False(t, w.Spec.Paused)
+	_, err = wh.ValidateUpdate(context.Background(), paused, w)
+	require.NoError(t, err)
+	paused.Spec.ImagePreload.Images[0].Image = "other"
+	_, err = wh.ValidateUpdate(context.Background(), w, paused)
+	require.ErrorContains(t, err, "immutable")
+}

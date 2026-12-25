@@ -203,6 +203,10 @@ func buildContinuousPlan(
 		plan.DeleteBeforeCreate = nil
 		return plan
 	}
+	// Keep cleanup and the latest attempt for each target, even while paused.
+	if warmup.Spec.Paused {
+		return plan
+	}
 	for _, name := range names {
 		target := targets[name]
 		if job, exists := plan.JobsByTarget[target.NodeUID]; exists {
@@ -371,7 +375,7 @@ func (r *ModelWarmupReconciler) updateContinuousStatus(
 	desired.Status.FailedNodes = failed
 	desired.Status.OmittedTargetDetails = int32(omitted)
 	desired.Status.Targets = details
-	progressing := active+pending > 0 || retryableFailures > 0
+	progressing := active > 0 || (!warmup.Spec.Paused && (pending > 0 || retryableFailures > 0))
 	switch {
 	case plan.TargetLimitExceeded:
 		desired.Status.Phase = modelv1alpha1.ModelWarmupDegraded
@@ -386,6 +390,9 @@ func (r *ModelWarmupReconciler) updateContinuousStatus(
 		desired.Status.Phase = modelv1alpha1.ModelWarmupDegraded
 		setContinuousConditions(desired, false, progressing, true,
 			"TargetFailed", "one or more current target jobs failed", now)
+	case warmup.Spec.Paused && active == 0 && pending > 0:
+		desired.Status.Phase = modelv1alpha1.ModelWarmupPending
+		setContinuousConditions(desired, false, false, false, "Paused", "Creation of new warmup Jobs is paused", now)
 	case active+pending > 0:
 		desired.Status.Phase = modelv1alpha1.ModelWarmupRunning
 		setContinuousConditions(desired, false, true, false,
@@ -399,6 +406,7 @@ func (r *ModelWarmupReconciler) updateContinuousStatus(
 		converged := metav1.NewTime(now)
 		desired.Status.LastConvergedTime = &converged
 	}
+	updatePauseCondition(warmup, desired, now)
 	if modelWarmupStatusEqual(warmup.Status, desired.Status) {
 		return result, nil
 	}
