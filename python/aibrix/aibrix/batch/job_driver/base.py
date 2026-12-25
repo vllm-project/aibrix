@@ -1860,8 +1860,7 @@ class BaseJobDriver:
                     param=input_line_data,
                 ) from exc
 
-        stats = DispatchStats()
-        telemetry_enabled = _dispatch_telemetry_enabled()
+        stats = DispatchStats() if _dispatch_telemetry_enabled() else None
         telemetry_interval = _telemetry_interval_seconds()
         sync_task = asyncio.create_task(sync_completed_requests())
         telemetry_task = (
@@ -1872,7 +1871,7 @@ class BaseJobDriver:
                     telemetry_interval,
                 )
             )
-            if telemetry_enabled and telemetry_interval > 0
+            if stats is not None and telemetry_interval > 0
             else None
         )
         try:
@@ -1896,7 +1895,7 @@ class BaseJobDriver:
                 telemetry_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await telemetry_task
-            if telemetry_enabled:
+            if stats is not None:
                 self._emit_dispatch_telemetry(
                     job_id,
                     stats.snapshot(reset_window=True),
