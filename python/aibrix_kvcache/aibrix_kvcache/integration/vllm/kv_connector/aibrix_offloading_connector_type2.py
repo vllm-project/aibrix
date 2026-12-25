@@ -339,6 +339,10 @@ class AIBrixOffloadingConnectorWorker(Type1Worker):
         if slot_mapping_offset == 0:
             return
 
+        # wait for slot-mapping copies on current stream
+        curr_stream = torch.cuda.current_stream()
+        self._recv_stream.wait_stream(curr_stream)
+
         with torch.cuda.stream(self._recv_stream):
             reshape_and_cache_multi_layer(
                 layer_tensors,
