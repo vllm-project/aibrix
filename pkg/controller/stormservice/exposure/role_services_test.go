@@ -184,6 +184,12 @@ func TestParse(t *testing.T) {
 			wantErr: "collides with entry 0",
 		},
 		{
+			// Appending "-a" and keeping the first character and last 62 reproduces the original name.
+			name:    "shortened name collides with headless Service",
+			ss:      newStormService("a"+strings.Repeat("-a", 31), `[{"role":"a","port":8000}]`, "a"),
+			wantErr: "collides with the headless Service",
+		},
+		{
 			name: "same role with different names is allowed",
 			ss: newStormService(testStormServiceName,
 				`[{"role": "thinker", "name": "master", "port": 26000}, {"role": "thinker", "name": "http", "port": 8000}]`,

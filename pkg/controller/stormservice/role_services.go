@@ -121,8 +121,8 @@ func (r *StormServiceReconciler) syncRoleService(ctx context.Context, stormServi
 
 // deleteStaleRoleServices removes the Services this StormService owns that are
 // no longer declared, which covers both a deleted entry and a removed
-// annotation. The managed-by label is required because the headless Service has
-// the same owner reference.
+// annotation. The headless Service shares the owner reference and can inherit
+// the managed-by label from the StormService, so always exclude it by name.
 func (r *StormServiceReconciler) deleteStaleRoleServices(ctx context.Context, stormService *orchestrationv1alpha1.StormService, expected map[string]*corev1.Service) error {
 	services := &corev1.ServiceList{}
 	if err := r.List(ctx, services,
@@ -132,7 +132,7 @@ func (r *StormServiceReconciler) deleteStaleRoleServices(ctx context.Context, st
 	}
 	for i := range services.Items {
 		service := &services.Items[i]
-		if service.DeletionTimestamp != nil || !metav1.IsControlledBy(service, stormService) {
+		if service.Name == stormService.Name || service.DeletionTimestamp != nil || !metav1.IsControlledBy(service, stormService) {
 			continue
 		}
 		if _, ok := expected[service.Name]; ok {

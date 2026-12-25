@@ -198,6 +198,22 @@ func TestSyncRoleServicesDeletesStaleServiceButKeepsHeadless(t *testing.T) {
 	require.NoError(t, r.Get(context.Background(), client.ObjectKey{Namespace: stormService.Namespace, Name: "test-stormservice-thinker"}, &corev1.Service{}))
 }
 
+func TestSyncRoleServicesKeepsHeadlessWithInheritedManagedByLabel(t *testing.T) {
+	ctx := context.Background()
+	stormService := newRoleServiceTestStormService("", "thinker")
+	stormService.Labels = map[string]string{
+		constants.RoleServiceManagedByLabelKey: constants.RoleServiceManagedByLabelValue,
+	}
+	r, _ := newRoleServiceTestReconciler(t, stormService)
+
+	require.NoError(t, r.syncHeadlessService(ctx, stormService))
+	require.NoError(t, r.syncRoleServices(ctx, stormService))
+
+	headless := &corev1.Service{}
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(stormService), headless))
+	assert.Equal(t, corev1.ClusterIPNone, headless.Spec.ClusterIP)
+}
+
 func TestSyncRoleServicesInvalidAnnotationKeepsExistingServices(t *testing.T) {
 	stormService := newRoleServiceTestStormService(`[{"role": "thinker", "port": 8000, "gateway": true}]`, "thinker")
 	existing := &corev1.Service{

@@ -120,6 +120,10 @@ func Parse(stormService *orchestrationv1alpha1.StormService) ([]RoleService, err
 		// Comparing generated names also covers duplicate (role, name) pairs and,
 		// unlike the pair itself, catches entries that shortening folds together.
 		serviceName := ServiceName(stormService.Name, *entry)
+		if serviceName == stormService.Name {
+			return nil, fmt.Errorf("annotation %s entry %d: generated Service name %q collides with the headless Service",
+				constants.RoleServicesAnnotationKey, i, serviceName)
+		}
 		if prev, ok := seenNames[serviceName]; ok {
 			return nil, fmt.Errorf("annotation %s entry %d: generated Service name %q collides with entry %d (role %q, name %q)",
 				constants.RoleServicesAnnotationKey, i, serviceName, prev, entries[prev].Role, entries[prev].Name)
