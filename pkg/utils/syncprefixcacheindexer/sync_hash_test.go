@@ -17,6 +17,7 @@ limitations under the License.
 package syncprefixcacheindexer
 
 import (
+	"bytes"
 	"fmt"
 	"reflect"
 	"sync"
@@ -1921,4 +1922,116 @@ func TestAddPrefixWithMediumUpdatesExistingAtCapacity(t *testing.T) {
 	assert.Equal(t, int64(1), store.totalPrefixes)
 	assert.Contains(t, store.prefixMap[hashes[0]], "pod3")
 	assert.NotContains(t, store.prefixMap, hashes[1])
+}
+
+// recordRouted records blocks for pod as routing does for a request with salt.
+func recordRouted(t *testing.T, table *SyncPrefixHashTable, pod, salt string, blocks ...[]byte) {
+	t.Helper()
+	tokens := bytes.Join(blocks, nil)
+	_, hashes := table.MatchPrefixWithCacheSalt(extraKeysModel, -1, salt, tokens, nil)
+	require.NoError(t, table.AddRoutedPrefix(extraKeysModel, -1, pod, salt, tokens, hashes))
+}
+
+func removeBlocks(t *testing.T, table *SyncPrefixHashTable, pod string, hashes ...int64) {
+	t.Helper()
+	require.NoError(t, table.ProcessBlockRemoved(BlockRemoved{
+		BlockHashes: hashes, ModelName: extraKeysModel, LoraID: -1, SourcePod: pod, Medium: MediumGPU, GroupIdx: -1,
+	}))
+}
+
+// Routing records a request's tokens and salt, but not the images or prompt
+// embeds the engine keys blocks by. Removing a block must still clear that record.
+func TestBlockRemovedDropsRoutedRecords(t *testing.T) {
+	b0, b1 := extraKeysBlock(1), extraKeysBlock(2)
+	tests := []struct {
+		name      string
+		salt      string         // of the routed request
+		extraKeys [2]interface{} // one key, or nil, for each of the engine's blocks
+	}{
+		{name: "image in the first block", extraKeys: [2]interface{}{image("img"), nil}},
+		{name: "image in a later block", extraKeys: [2]interface{}{nil, image("img")}},
+		{name: "prompt embeds", extraKeys: [2]interface{}{[]byte{1}, []byte{2}}},
+		{name: "bare image identifier, as vLLM 0.17 publishes", extraKeys: [2]interface{}{"img", nil}},
+		{name: "salt and a later image", salt: "tenant-a", extraKeys: [2]interface{}{"tenant-a", image("img")}},
+		{name: "salt the engine does not publish", salt: "tenant-a"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			table := NewSyncPrefixHashTable()
+			defer table.Close()
+			keys := func(i int) [][]interface{} {
+				if tt.extraKeys[i] == nil {
+					return nil
+				}
+				return [][]interface{}{{tt.extraKeys[i]}}
+			}
+			recordRouted(t, table, "ns/pod-a", tt.salt, b0, b1)
+			// Two events, as chunked prefill sends, so the second chains by parent.
+			storeKeyed(t, table, "ns/pod-a", []int64{100}, nil, [][]byte{b0}, keys(0))
+			parent := int64(100)
+			storeKeyed(t, table, "ns/pod-a", []int64{101}, &parent, [][]byte{b1}, keys(1))
+			require.Equal(t, 100, scoreSalted(table, -1, tt.salt, "ns/pod-a", b0, b1))
+
+			removeBlocks(t, table, "ns/pod-a", 101)
+			assert.Equal(t, 50, scoreSalted(table, -1, tt.salt, "ns/pod-a", b0, b1))
+			removeBlocks(t, table, "ns/pod-a", 100)
+			assert.Equal(t, 0, scoreSalted(table, -1, tt.salt, "ns/pod-a", b0, b1))
+		})
+	}
+}
+
+// Blocks the engine reports stay until their own removal, whatever other block
+// with the same tokens the pod evicts.
+func TestBlockRemovedKeepsReportedBlocks(t *testing.T) {
+	table := NewSyncPrefixHashTable()
+	defer table.Close()
+	block := extraKeysBlock(1)
+
+	storeKeyed(t, table, "ns/pod-a", []int64{100}, nil, [][]byte{block}, nil)
+	storeKeyed(t, table, "ns/pod-a", []int64{101}, nil, [][]byte{block}, [][]interface{}{{"tenant-a"}})
+	storeKeyed(t, table, "ns/pod-a", []int64{102}, nil, [][]byte{block}, [][]interface{}{{"tenant-b"}})
+	storeKeyed(t, table, "ns/pod-a", []int64{103}, nil, [][]byte{block}, [][]interface{}{{image("img")}})
+	for _, salt := range []string{"", "tenant-a", "tenant-b"} {
+		recordRouted(t, table, "ns/pod-a", salt, block)
+	}
+
+	removeBlocks(t, table, "ns/pod-a", 101, 103)
+
+	assert.Equal(t, 0, scoreSalted(table, -1, "tenant-a", "ns/pod-a", block))
+	assert.Equal(t, 100, scoreSalted(table, -1, "tenant-b", "ns/pod-a", block))
+	assert.Equal(t, 100, scoreSalted(table, -1, "", "ns/pod-a", block))
+}
+
+func TestBlockRemovedKeepsOtherPodsRoutedRecords(t *testing.T) {
+	table := NewSyncPrefixHashTable()
+	defer table.Close()
+	block := extraKeysBlock(1)
+	keys := [][]interface{}{{image("img")}}
+	for _, pod := range []string{"ns/pod-a", "ns/pod-b"} {
+		recordRouted(t, table, pod, "", block)
+		storeKeyed(t, table, pod, []int64{100}, nil, [][]byte{block}, keys)
+	}
+
+	removeBlocks(t, table, "ns/pod-a", 100)
+
+	assert.Equal(t, 0, score(table, -1, "ns/pod-a", block))
+	assert.Equal(t, 100, score(table, -1, "ns/pod-b", block))
+}
+
+// The links from tokens to salted records go with the records.
+func TestExpiryDropsSaltedRecordLinks(t *testing.T) {
+	table := NewSyncPrefixHashTable()
+	defer table.Close()
+	recordRouted(t, table, "ns/pod-a", "tenant-a", extraKeysBlock(1))
+
+	key := ModelContext{ModelName: extraKeysModel, LoraID: -1}
+	value, ok := table.contextMap.Load(key)
+	require.True(t, ok)
+	contextData := value.(*ContextData)
+	require.Len(t, contextData.prefixStore.salted, 1)
+
+	table.evictExpiredPodsInBatch([]evictionContext{{ctx: key, data: contextData}}, time.Now().Add(time.Minute).Unix())
+
+	assert.Empty(t, contextData.prefixStore.prefixMap)
+	assert.Empty(t, contextData.prefixStore.salted)
 }
