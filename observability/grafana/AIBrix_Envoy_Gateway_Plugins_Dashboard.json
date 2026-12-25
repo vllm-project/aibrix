@@ -3365,7 +3365,8 @@
                   }
                 ]
               },
-              "unit": "percentunit"
+              "unit": "percentunit",
+              "max": 1
             },
             "overrides": []
           },
@@ -3380,8 +3381,7 @@
             "alertThreshold": true,
             "legend": {
               "calcs": [
-                "lastNotNull",
-                "max"
+                "last"
               ],
               "displayMode": "table",
               "placement": "right",
@@ -3401,16 +3401,17 @@
                 "uid": "${DS_PROMETHEUS}"
               },
               "editorMode": "code",
-              "expr": "max by (cluster, exported_namespace, exported_pod, role) (kv_cache_usage_perc{job=~\"$gateway_job\", model=~\"$model\"})",
+              "expr": "max by (cluster, exported_namespace, exported_pod, role, model_name) ((kv_cache_usage_perc{model_name=~\"$model\",job=~\"$gateway_job\"} >= 0) <= 1)",
               "hide": false,
               "instant": false,
-              "legendFormat": "{{exported_namespace}} / {{exported_pod}} · {{role}}",
+              "legendFormat": "{{model_name}} · {{cluster}} {{exported_namespace}} / {{exported_pod}} · {{role}}",
               "range": true,
               "refId": "A"
             }
           ],
           "title": "KV cache utilization per backend",
-          "type": "timeseries"
+          "type": "timeseries",
+          "description": "Maximum valid observation across gateway replicas per backend and model. See Model Serving Overview for out-of-range readings."
         },
         {
           "datasource": {

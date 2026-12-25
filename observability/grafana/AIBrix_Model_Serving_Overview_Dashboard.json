@@ -1214,10 +1214,78 @@
       }
     },
     {
+      "id": 335,
+      "type": "stat",
+      "title": "Invalid KV cache readings",
+      "description": "Latest count of model and backend pairs with readings outside 0–1. The sparkline shows past counts. Check exporter units. Invalid samples are excluded from utilization charts. A dash means no samples.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "—",
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              },
+              {
+                "value": 1,
+                "color": "red"
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "graphMode": "area",
+        "textMode": "value",
+        "colorMode": "value",
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "values": false
+        },
+        "text": {
+          "valueSize": 48
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(max by (cluster, exported_namespace, exported_pod, model_name) (kv_cache_usage_perc{model_name=~\"$model\",job=~\"$gateway_job\"} != bool clamp(kv_cache_usage_perc{model_name=~\"$model\",job=~\"$gateway_job\"}, 0, 1)))",
+          "legendFormat": "",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 53
+      }
+    },
+    {
       "id": 332,
       "type": "timeseries",
-      "title": "Busiest backend KV cache",
-      "description": "Busiest backend KV cache",
+      "title": "Max KV Cache Utilization by Model",
+      "description": "Highest utilization among reporting backends at each instant. Compare with the mean to identify uneven load.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -1233,7 +1301,8 @@
             "fillOpacity": 8,
             "lineWidth": 2,
             "showPoints": "never"
-          }
+          },
+          "max": 1
         },
         "overrides": []
       },
@@ -1243,7 +1312,7 @@
           "displayMode": "table",
           "placement": "bottom",
           "calcs": [
-            "lastNotNull"
+            "last"
           ]
         },
         "tooltip": {
@@ -1254,7 +1323,66 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "max by (model_name) (max by (cluster, exported_namespace, exported_pod, model_name) (kv_cache_usage_perc{model_name=~\"$model\",job=~\"$gateway_job\"}))",
+          "expr": "max by (model_name) (max by (cluster, exported_namespace, exported_pod, model_name) ((kv_cache_usage_perc{model_name=~\"$model\",job=~\"$gateway_job\"} >= 0) <= 1))",
+          "legendFormat": "{{model_name}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 61
+      }
+    },
+    {
+      "id": 333,
+      "type": "timeseries",
+      "title": "Mean KV Cache Utilization by Model",
+      "description": "Unweighted mean across reporting Pods, counting each Pod once per model. This is not a capacity-weighted ratio.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "last"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "avg by (model_name) (max by (cluster, exported_namespace, exported_pod, model_name) ((kv_cache_usage_perc{model_name=~\"$model\",job=~\"$gateway_job\"} >= 0) <= 1))",
           "legendFormat": "{{model_name}}",
           "datasource": {
             "type": "prometheus",
@@ -1268,7 +1396,66 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 53
+        "y": 61
+      }
+    },
+    {
+      "id": 334,
+      "type": "timeseries",
+      "title": "KV Cache Utilization by Pod",
+      "description": "The maximum valid observation across gateway replicas for each Pod and model. Look for consistently hot Pods.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "last"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (cluster, exported_namespace, exported_pod, model_name) ((kv_cache_usage_perc{model_name=~\"$model\",job=~\"$gateway_job\"} >= 0) <= 1)",
+          "legendFormat": "{{model_name}} · {{cluster}} {{exported_namespace}} / {{exported_pod}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 69
       }
     }
   ],
