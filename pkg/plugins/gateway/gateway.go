@@ -152,10 +152,18 @@ type Server struct {
 // Process cleanup; callers should invoke it after Process returns when asserting
 // terminal cleanup.
 func HasRequestBuffers(requestID string) bool {
-	_, requestPresent := requestBuffers.Load(requestID)
-	_, streamPresent := streamBuffers.Load(requestID)
-	_, usagePresent := streamUsage.Load(requestID)
-	return requestPresent || streamPresent || usagePresent
+	return hasBufferFor(&requestBuffers, requestID) || hasBufferFor(&streamBuffers, requestID) || hasBufferFor(&streamUsage, requestID)
+}
+
+// hasBufferFor reports whether buffers holds state for any request with requestID. The keys
+// are RoutingContext.TrackerKey values, which are requestID plus a "-<nonce>" suffix.
+func hasBufferFor(buffers *sync.Map, requestID string) bool {
+	found := false
+	buffers.Range(func(key, _ any) bool {
+		found = strings.HasPrefix(key.(string), requestID+"-")
+		return !found
+	})
+	return found
 }
 
 // recvResult is one (message, error) pair produced by a stream's srv.Recv().
@@ -519,9 +527,13 @@ func (s *Server) Process(srv extProcPb.ExternalProcessor_ProcessServer) (err err
 			releasePerfState(st.perf)
 			st.perf = nil
 		}
-		requestBuffers.Delete(st.requestID)
-		streamBuffers.Delete(st.requestID)
-		streamUsage.Delete(st.requestID)
+		// Without a routing context no response body was processed, so nothing is buffered.
+		if st.routerCtx != nil {
+			bufferKey := st.routerCtx.TrackerKey()
+			requestBuffers.Delete(bufferKey)
+			streamBuffers.Delete(bufferKey)
+			streamUsage.Delete(bufferKey)
+		}
 		// end spans created by this server
 		for _, span := range []trace.Span{st.toLastRespSpan, st.firstRespSpan, st.inferenceSpan} {
 			if span != nil {

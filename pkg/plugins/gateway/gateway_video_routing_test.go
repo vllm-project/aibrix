@@ -859,7 +859,6 @@ func TestHandleVideoJobResponseBody_RegistersCreateAndRewritesID(t *testing.T) {
 	s, _, registry := newTestVideoJobServer(t)
 	ctx := context.Background()
 	requestID := "req-create-1"
-	t.Cleanup(func() { requestBuffers.Delete(requestID) })
 
 	pod := readyPod("pod-a", "ns-a", "10.0.0.5")
 	routerCtx := types.NewRoutingContext(ctx, "", "wan2.1", "", requestID, "alice")
@@ -909,7 +908,6 @@ func TestHandleVideoJobResponseBody_AppliesBackendExpiry(t *testing.T) {
 	s, _, registry := newTestVideoJobServer(t)
 	ctx := context.Background()
 	requestID := "req-create-expiry"
-	t.Cleanup(func() { requestBuffers.Delete(requestID) })
 
 	pod := readyPod("pod-a", "ns-a", "10.0.0.5")
 	routerCtx := types.NewRoutingContext(ctx, "", "wan2.1", "", requestID, "")
@@ -949,7 +947,6 @@ func TestHandleVideoJobResponseBody_RejectsElapsedBackendExpiry(t *testing.T) {
 			}
 			ctx := context.Background()
 			requestID := fmt.Sprintf("req-create-expired-%d", expires)
-			t.Cleanup(func() { requestBuffers.Delete(requestID) })
 
 			routerCtx := types.NewRoutingContext(ctx, "", "wan2.1", "", requestID, "")
 			routerCtx.ReqPath = PathVideos
@@ -979,7 +976,6 @@ func TestHandleVideoJobResponseBody_ForwardsBodyWithoutIDUntouched(t *testing.T)
 	s, _, registry := newTestVideoJobServer(t)
 	ctx := context.Background()
 	requestID := "req-create-err"
-	t.Cleanup(func() { requestBuffers.Delete(requestID) })
 
 	routerCtx := types.NewRoutingContext(ctx, "", "wan2.1", "", requestID, "")
 	routerCtx.ReqPath = PathVideos
@@ -1060,7 +1056,6 @@ func TestHandleVideoJobResponseBody_RegistrationFailureReturns503(t *testing.T) 
 	}
 	ctx := context.Background()
 	requestID := "req-create-fail"
-	t.Cleanup(func() { requestBuffers.Delete(requestID) })
 
 	routerCtx := types.NewRoutingContext(ctx, "", "wan2.1", "", requestID, "")
 	routerCtx.ReqPath = PathVideos
@@ -1088,7 +1083,6 @@ func TestHandleVideoJobResponseBody_StatusRewritesIDBackToPublic(t *testing.T) {
 	s, _, registry := newTestVideoJobServer(t)
 	ctx := context.Background()
 	requestID := "req-status-1"
-	t.Cleanup(func() { requestBuffers.Delete(requestID) })
 
 	record := registerTestVideoJob(t, registry, asyncjob.AsyncJobOwnerShared, "wan2.1", "video_gen_abc", readyPod("pod-a", "ns-a", "10.0.0.5"))
 
@@ -1899,7 +1893,6 @@ func TestRegisterVideoJobFromCreateResponse_CompensatingDeleteOutcomes(t *testin
 
 			ctx := context.Background()
 			requestID := "req-compensate-outcomes"
-			t.Cleanup(func() { requestBuffers.Delete(requestID) })
 
 			routerCtx := types.NewRoutingContext(ctx, "", "wan2.1", "", requestID, "")
 			routerCtx.ReqPath = PathVideos
@@ -1969,7 +1962,6 @@ func TestRegisterVideoJobFromCreateResponse_CompensatingDeleteDetachesFromReques
 	cancel()
 
 	requestID := "req-compensate-cancel"
-	t.Cleanup(func() { requestBuffers.Delete(requestID) })
 	routerCtx := types.NewRoutingContext(reqCtx, "", "wan2.1", "", requestID, "")
 	routerCtx.ReqPath = PathVideos
 	routerCtx.ReqHeaders = map[string]string{methodKey: http.MethodPost}
@@ -2014,7 +2006,6 @@ func TestRegisterVideoJobFromCreateResponse_CompensatingDeleteSkippedWithoutTarg
 
 	ctx := context.Background()
 	requestID := "req-compensate-skip"
-	t.Cleanup(func() { requestBuffers.Delete(requestID) })
 	routerCtx := types.NewRoutingContext(ctx, "", "wan2.1", "", requestID, "")
 	routerCtx.ReqPath = PathVideos
 	routerCtx.ReqHeaders = map[string]string{methodKey: http.MethodPost}
@@ -2057,7 +2048,6 @@ func TestRegisterVideoJobFromCreateResponse_RewriteFailureDropsRecordAndCompensa
 	s, _, registry := newTestVideoJobServer(t)
 	ctx := context.Background()
 	requestID := "req-rewrite-fail"
-	t.Cleanup(func() { requestBuffers.Delete(requestID) })
 
 	routerCtx := types.NewRoutingContext(ctx, "", "wan2.1", "", requestID, "")
 	routerCtx.ReqPath = PathVideos
