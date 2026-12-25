@@ -831,6 +831,164 @@ func TestEvictExpiredPodsKeepsEngineLookup(t *testing.T) {
 	table.blockIndexMu.RUnlock()
 }
 
+// sweepFixture is a context for the sweep tests: expired prefixes that span a
+// few batches, and one fresh prefix that tokens hash to.
+type sweepFixture struct {
+	table         *SyncPrefixHashTable
+	ctx           ModelContext
+	data          *ContextData
+	expiredBefore int64
+	expired       []uint64
+	tokens        []byte
+	fresh         uint64
+	ready         map[string]struct{}
+}
+
+const (
+	sweepTestBatchSize = 64
+	sweepTestBatches   = 4
+)
+
+func newSweepFixture(t *testing.T) *sweepFixture {
+	t.Helper()
+	table := NewSyncPrefixHashTable()
+	t.Cleanup(table.Close)
+
+	f := &sweepFixture{
+		table:         table,
+		ctx:           ModelContext{ModelName: testModelName, LoraID: 789},
+		expiredBefore: time.Now().Add(-time.Hour).Unix(),
+		tokens:        make([]byte, table.blockSize),
+		ready:         map[string]struct{}{testPod1Name: {}},
+	}
+	hashes := table.GetPrefixHashes(f.tokens)
+	require.Len(t, hashes, 1)
+	f.fresh = hashes[0]
+	for i := 0; i < sweepTestBatchSize*sweepTestBatches; i++ {
+		f.expired = append(f.expired, uint64(i))
+	}
+
+	require.NoError(t, table.AddPrefix(f.ctx.ModelName, f.ctx.LoraID, testPod1Name, append(hashes, f.expired...)))
+	f.data = table.getOrCreateContextData(f.ctx)
+	for _, hash := range f.expired {
+		f.data.prefixStore.prefixMap[hash][testPod1Name].LastAccessTime.Store(f.expiredBefore - 1)
+	}
+	return f
+}
+
+// presentExpired returns the expired prefixes the sweep has not removed.
+func (f *sweepFixture) presentExpired() []uint64 {
+	f.data.prefixMu.RLock()
+	defer f.data.prefixMu.RUnlock()
+	var present []uint64
+	for _, hash := range f.expired {
+		if _, ok := f.data.prefixStore.prefixMap[hash]; ok {
+			present = append(present, hash)
+		}
+	}
+	return present
+}
+
+// waitBetweenBatches fails the test, instead of hanging it, if the sweep still
+// holds prefixMu while done needs it.
+func waitBetweenBatches(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("prefixMu was not released between sweep batches")
+	}
+}
+
+// TestMatchPrefixProgressesDuringSweep checks that a lookup completes at the
+// first batch boundary, before the sweep has removed every expired prefix
+// (issue #3866).
+func TestMatchPrefixProgressesDuringSweep(t *testing.T) {
+	f := newSweepFixture(t)
+
+	boundaries := 0
+	sweepExpiredPods(f.data, f.expiredBefore, sweepTestBatchSize, func() {
+		boundaries++
+		if boundaries > 1 {
+			return
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			matched, _ := f.table.MatchPrefix(f.ctx.ModelName, f.ctx.LoraID, f.tokens, f.ready)
+			assert.Equal(t, map[string]int{testPod1Name: 100}, matched)
+			assert.NotEmpty(t, f.presentExpired(), "the sweep finished before the lookup ran")
+		}()
+		waitBetweenBatches(t, done)
+	})
+
+	assert.Equal(t, sweepTestBatches, boundaries)
+	assert.Empty(t, f.presentExpired())
+}
+
+// TestSweepKeepsMutationsBetweenBatches changes the index while the sweep has
+// prefixMu released, and checks that the sweep removes only what is still
+// expired.
+func TestSweepKeepsMutationsBetweenBatches(t *testing.T) {
+	f := newSweepFixture(t)
+	add := func(hash uint64) {
+		assert.NoError(t, f.table.AddPrefix(f.ctx.ModelName, f.ctx.LoraID, testPod1Name, []uint64{hash}))
+	}
+	match := func() {
+		matched, _ := f.table.MatchPrefix(f.ctx.ModelName, f.ctx.LoraID, f.tokens, f.ready)
+		assert.Equal(t, map[string]int{testPod1Name: 100}, matched)
+	}
+
+	want := []uint64{f.fresh}
+	nextNew := uint64(len(f.expired))
+	var mutator sync.WaitGroup
+	started := false
+	sweepExpiredPods(f.data, f.expiredBefore, sweepTestBatchSize, func() {
+		if started {
+			return
+		}
+		started = true
+
+		const concurrent = 32
+		for i := uint64(0); i <= concurrent; i++ {
+			want = append(want, nextNew+i)
+		}
+
+		firstDone := make(chan struct{})
+		mutator.Add(1)
+		go func() {
+			defer mutator.Done()
+			// Which expired prefixes are left depends on map order, so
+			// refresh one that is still present.
+			if present := f.presentExpired(); assert.NotEmpty(t, present) {
+				add(present[0])
+				want = append(want, present[0])
+			}
+			add(nextNew)
+			match()
+			close(firstDone)
+			// Keep going while the sweep runs its other batches. Only
+			// prefixMu orders these calls, so -race checks the locking.
+			for i := uint64(1); i <= concurrent; i++ {
+				add(nextNew + i)
+				match()
+			}
+		}()
+		waitBetweenBatches(t, firstDone)
+	})
+	mutator.Wait()
+	require.True(t, started, "the sweep never released prefixMu")
+
+	f.data.prefixMu.RLock()
+	defer f.data.prefixMu.RUnlock()
+	got := make([]uint64, 0, len(f.data.prefixStore.prefixMap))
+	for hash := range f.data.prefixStore.prefixMap {
+		got = append(got, hash)
+	}
+	assert.ElementsMatch(t, want, got)
+	assert.Equal(t, int64(len(f.data.prefixStore.prefixMap)), f.data.prefixStore.totalPrefixes)
+}
+
 func TestProcessAllBlocksCleared(t *testing.T) {
 	table := NewSyncPrefixHashTable()
 	defer table.Close()

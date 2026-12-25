@@ -1118,6 +1118,10 @@ func (s *SyncPrefixHashTable) performEviction() {
 	}
 }
 
+// sweepBatchSize is how many prefixes the periodic sweep visits before it
+// releases and retakes a context's prefixMu (issue #3866).
+const sweepBatchSize = 1024
+
 // evictionContext identifies a context included in a pod eviction batch.
 type evictionContext struct {
 	ctx  ModelContext
@@ -1131,23 +1135,43 @@ type evictionContext struct {
 // reclaim those mappings.
 func (s *SyncPrefixHashTable) evictExpiredPodsInBatch(contexts []evictionContext, expiredBefore int64) {
 	for _, entry := range contexts {
-		contextData := entry.data
-		contextData.prefixMu.Lock()
-		prefixStore := contextData.prefixStore
+		sweepExpiredPods(entry.data, expiredBefore, sweepBatchSize, nil)
+	}
+}
 
-		for prefixHash, pods := range prefixStore.prefixMap {
-			for podName, podInfo := range pods {
-				if podInfo.LastAccessTime.Load() < expiredBefore {
-					delete(pods, podName)
-				}
-			}
-			if len(pods) == 0 {
-				delete(prefixStore.prefixMap, prefixHash)
-				prefixStore.totalPrefixes--
+// sweepExpiredPods is evictExpiredPodsInBatch for one context. It releases
+// prefixMu after every batchSize prefixes, so waiting MatchPrefix calls run
+// between batches instead of stalling for the whole sweep. betweenBatches, if
+// set, runs once per batch while the lock is released; tests use it to act at
+// that point.
+//
+// Go allows the map to change between iterations of the range. An entry added
+// while the lock is released may or may not be visited, and it is fresh, so
+// this sweep keeps it either way.
+func sweepExpiredPods(contextData *ContextData, expiredBefore int64, batchSize int, betweenBatches func()) {
+	contextData.prefixMu.Lock()
+	prefixStore := contextData.prefixStore
+
+	visited := 0
+	for prefixHash, pods := range prefixStore.prefixMap {
+		for podName, podInfo := range pods {
+			if podInfo.LastAccessTime.Load() < expiredBefore {
+				delete(pods, podName)
 			}
 		}
-		contextData.prefixMu.Unlock()
+		if len(pods) == 0 {
+			delete(prefixStore.prefixMap, prefixHash)
+			prefixStore.totalPrefixes--
+		}
+		if visited++; visited%batchSize == 0 {
+			contextData.prefixMu.Unlock()
+			if betweenBatches != nil {
+				betweenBatches()
+			}
+			contextData.prefixMu.Lock()
+		}
 	}
+	contextData.prefixMu.Unlock()
 }
 
 // enforceContextLimit removes oldest contexts to stay within limit
