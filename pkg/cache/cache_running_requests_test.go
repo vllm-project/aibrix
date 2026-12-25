@@ -201,7 +201,7 @@ func TestDecrPodRunningRequests_NoOpWhenKeyMissing(t *testing.T) {
 // seedLiveGateway marks runningRequestsGatewayInstanceID (this test process's own
 // identity) as live in the liveness ZSET for tests verifying gateway liveness tracking.
 // Note that runningRequestsAdmitScript always considers selfField live regardless of
-// whether it is in the ZSET, matching sumLiveRunningRequests on the read side.
+// whether it is in the ZSET, as sumLiveRunningRequests does on the read side for a cached pod.
 func seedLiveGateway(t *testing.T, client *redis.Client) {
 	t.Helper()
 	require.NoError(t, client.ZAdd(context.Background(), runningRequestsGatewaysKey,

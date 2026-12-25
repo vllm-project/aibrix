@@ -259,7 +259,8 @@ func (c *Store) runRunningRequestsDelta(ctx context.Context, key string, delta i
 
 // runningRequestsAdmitScript atomically enforces a hard per-pod concurrency cap: it sums
 // the same live-gateway-filtered fields readPodsRunningRequests would report
-// (with this gateway's own field always treated as live, matching sumLiveRunningRequests)
+// (with this gateway's own field always treated as live, as sumLiveRunningRequests does for a
+// cached pod; admission requires the pod to be cached)
 // and, only if that sum is still under the limit, applies this gateway's own +1 to the
 // same hash incrPodRunningRequests/decrPodRunningRequests use -- all in one round trip.
 // This is what makes requestsInflight (see enforceReplicaInflight in
