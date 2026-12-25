@@ -256,6 +256,7 @@ func (c *Store) updatePod(oldObj interface{}, newObj interface{}) {
 		c.reconcileModelClaimMetrics(oldMetaPod, nil, nil)
 		c.clearPodMetricsBackoff(oldPod.Namespace, oldPod.Name)
 		c.clearPodMetricsScheduling(oldPod.Namespace, oldPod.Name)
+		utils.UnregisterPodKey(oldPod.Namespace, oldPod.Name)
 		klog.InfoS("ignored ray worker pod", "old pod", oldPod.Name, "new pod", newPod.Name)
 		return
 	}
@@ -283,6 +284,7 @@ func (c *Store) updatePod(oldObj interface{}, newObj interface{}) {
 		c.reconcileModelClaimMetrics(oldMetaPod, nil, nil)
 		c.clearPodMetricsBackoff(oldPod.Namespace, oldPod.Name)
 		c.clearPodMetricsScheduling(oldPod.Namespace, oldPod.Name)
+		utils.UnregisterPodKey(oldPod.Namespace, oldPod.Name)
 	}
 
 	klog.V(4).Infof("POD UPDATED: %s/%s %s", newPod.Namespace, newPod.Name, newPod.Status.Phase)
@@ -349,6 +351,7 @@ func (c *Store) deletePod(obj interface{}) {
 
 	c.clearPodMetricsBackoff(namespace, name)
 	c.clearPodMetricsScheduling(namespace, name)
+	utils.UnregisterPodKey(namespace, name)
 	rateCalculator.PurgeEntriesForPod(namespace, name)
 
 	klog.V(4).Infof("POD DELETED: %s/%s", namespace, name)
@@ -649,6 +652,8 @@ func (c *Store) podLifecycleListenersLocked() []PodLifecycleListener {
 	return append([]PodLifecycleListener(nil), c.podLifecycleListeners...)
 }
 
+// deletePodLocked leaves the pod's cached key registered, because updatePod re-adds the pod right
+// away. A caller that does not re-add it calls utils.UnregisterPodKey.
 func (c *Store) deletePodLocked(podName, podNamespace string) *Pod {
 	key := utils.GeneratePodKey(podNamespace, podName)
 
@@ -661,7 +666,6 @@ func (c *Store) deletePodLocked(podName, podNamespace string) *Pod {
 
 	metaPod, ok := c.metaPods.LoadAndDelete(key)
 	if ok {
-		utils.UnregisterPodKey(podNamespace, podName)
 		snap := &deletedPodSnapshot{
 			pod:               metaPod,
 			podIP:             metaPod.Status.PodIP,
