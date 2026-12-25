@@ -1,0 +1,5 @@
+aiohttp==3.13.2
+numpy==2.2.6
+requests==2.32.5
+Pillow==11.3.0
+tqdm==4.67.1

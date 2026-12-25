@@ -65,11 +65,18 @@ type scenarioRunMetadata struct {
 }
 
 func collectScenarioMetricKeys(results []scenarioCaseResult) []string {
+	reservedKeys := make(map[string]struct{})
+	for _, key := range scenarioSummaryHeader(nil) {
+		reservedKeys[key] = struct{}{}
+	}
 	keys := make(map[string]struct{})
 	for _, result := range results {
 		for key := range result.Metrics {
 			key = strings.TrimSpace(key)
 			if key == "" {
+				continue
+			}
+			if _, reserved := reservedKeys[key]; reserved {
 				continue
 			}
 			keys[key] = struct{}{}
@@ -157,6 +164,45 @@ func writeScenarioSummary(logRoot string, summary scenarioSummary) error {
 		return fmt.Errorf("failed to flush summary csv: %w", err)
 	}
 	return nil
+}
+
+func TestScenarioSummaryReservedColumns(t *testing.T) {
+	dir := t.TempDir()
+	summary := scenarioSummary{Results: []scenarioCaseResult{{
+		TestCase: "video", BenchmarkKind: "vllm-omni-bench", Status: "passed",
+		Metrics: map[string]any{
+			"benchmark_kind": "metric-kind", "status": "metric-status", "completed_requests": 4,
+		},
+	}}}
+	if err := writeScenarioSummary(dir, summary); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(filepath.Join(dir, "summary.csv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	records, err := csv.NewReader(file).ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 2 {
+		t.Fatalf("records=%d, want 2", len(records))
+	}
+	values := make(map[string]string, len(records[0]))
+	for index, key := range records[0] {
+		if _, exists := values[key]; exists {
+			t.Fatalf("duplicate column %q", key)
+		}
+		values[key] = records[1][index]
+	}
+	for key, want := range map[string]string{
+		"benchmark_kind": "vllm-omni-bench", "status": "passed", "completed_requests": "4",
+	} {
+		if values[key] != want {
+			t.Errorf("%s=%q, want %q", key, values[key], want)
+		}
+	}
 }
 
 func writeScenarioRunMetadata(logRoot string, metadata scenarioRunMetadata) error {

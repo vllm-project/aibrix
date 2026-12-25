@@ -19,6 +19,7 @@ package benchmark
 import (
 	"bytes"
 	"encoding/csv"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -99,7 +100,14 @@ func (c publishConfig) aggregateURI() string {
 
 func maybeUpdateAggregateCSV(t *testing.T, uploader tosUploader, config publishConfig, scenario *resolver.Scenario, summary scenarioSummary, runID string, startedAt, finishedAt time.Time) error {
 	t.Helper()
-	rows := buildAggregateRows(scenario, summary, runID, config, startedAt, finishedAt)
+	rows, err := buildAggregateRows(scenario, summary, runID, config, startedAt, finishedAt)
+	if err != nil {
+		if config.strict {
+			return err
+		}
+		t.Logf("Warning: aggregate CSV generation failed: %v", err)
+		return nil
+	}
 	if len(rows) == 0 {
 		t.Logf("Skipping aggregate CSV update: no case rows for run %s", runID)
 		return nil
@@ -115,7 +123,7 @@ func maybeUpdateAggregateCSV(t *testing.T, uploader tosUploader, config publishC
 	return nil
 }
 
-func buildAggregateRows(scenario *resolver.Scenario, summary scenarioSummary, runID string, config publishConfig, startedAt, finishedAt time.Time) []map[string]string {
+func buildAggregateRows(scenario *resolver.Scenario, summary scenarioSummary, runID string, config publishConfig, startedAt, finishedAt time.Time) ([]map[string]string, error) {
 	byName := make(map[string]resolver.Test, len(scenario.Tests))
 	workloadByName := make(map[string]aggregateWorkloadFields, len(scenario.Tests))
 	for _, tc := range scenario.Tests {
@@ -128,8 +136,27 @@ func buildAggregateRows(scenario *resolver.Scenario, summary scenarioSummary, ru
 	finish := finishedAt.In(benchmarkLocation()).Format(time.RFC3339)
 	rows := make([]map[string]string, 0, len(summary.Results))
 	for _, result := range summary.Results {
-		tc := byName[result.TestCase]
-		workload := workloadByName[result.TestCase]
+		tc, ok := byName[result.TestCase]
+		if !ok {
+			return nil, fmt.Errorf("missing scenario test configuration for testcase %q", result.TestCase)
+		}
+		resultKind := strings.TrimSpace(result.BenchmarkKind)
+		configKind := strings.TrimSpace(tc.BenchmarkKind)
+		if resultKind != "" && configKind != "" && resultKind != configKind {
+			return nil, fmt.Errorf("conflicting benchmark kinds for testcase %q: result %q, configuration %q", result.TestCase, resultKind, configKind)
+		}
+		benchmarkKind := firstNonEmpty(resultKind, configKind)
+		if benchmarkKind == "" {
+			return nil, fmt.Errorf("missing benchmark kind for testcase %q", result.TestCase)
+		}
+		if benchmarkKind != "vllm-bench" && benchmarkKind != "vllm-omni-bench" {
+			return nil, fmt.Errorf("unsupported benchmark kind %q for testcase %q", benchmarkKind, result.TestCase)
+		}
+		engineName := strings.TrimSpace(tc.Engine.Type)
+		if engineName == "" {
+			return nil, fmt.Errorf("missing engine.type for testcase %q", result.TestCase)
+		}
+		workloadFields := workloadByName[result.TestCase]
 		platform := tc.ProviderName()
 		if platform == "" {
 			platform = "vllm"
@@ -139,8 +166,53 @@ func buildAggregateRows(scenario *resolver.Scenario, summary scenarioSummary, ru
 			metrics = map[string]any{}
 		}
 		topology := inferTopology(result.TestCase)
-		router := inferRouter(result.TestCase, platform)
-		model := firstNonEmpty(stringifyValue(metrics["model_id"]), "qwen3-8b")
+		router := strings.TrimSpace(tc.Gateway.Env["ROUTING_ALGORITHM"])
+		if router == "" {
+			if strings.TrimSpace(result.ResultPath) != "" {
+				router = recordedGatewayRoutingAlgorithm(result.ResultPath)
+			} else {
+				router = inferRouter(result.TestCase)
+			}
+		}
+		var model, workload string
+		if benchmarkKind == "vllm-omni-bench" {
+			model = metricString(metrics, "model")
+			// Groups cover all measured requests, including failed requests,
+			// after num-prompts has selected the effective workload.
+			groups, _ := metrics["groups"].([]any)
+			switch {
+			case len(groups) == 1:
+				workload = "homogeneous_video"
+			case len(groups) > 1:
+				workload = "heterogeneous_video"
+			}
+		} else if benchmarkKind == "vllm-bench" {
+			model = metricString(metrics, "model_id")
+			data, err := os.ReadFile(tc.Benchmark)
+			if err != nil {
+				return nil, fmt.Errorf("read benchmark config %q for testcase %q: %w", tc.Benchmark, result.TestCase, err)
+			}
+			var benchmark struct {
+				VLLMArgs map[string]any `yaml:"vllmArgs"`
+			}
+			if err := yaml.Unmarshal(data, &benchmark); err != nil {
+				return nil, fmt.Errorf("parse benchmark config %q for testcase %q: %w", tc.Benchmark, result.TestCase, err)
+			}
+			if benchmark.VLLMArgs == nil {
+				return nil, fmt.Errorf("missing vllmArgs in benchmark config %q for testcase %q", tc.Benchmark, result.TestCase)
+			}
+			model = firstNonEmpty(model, metricString(benchmark.VLLMArgs, "model"))
+			if dataset, ok := benchmark.VLLMArgs["dataset-name"]; ok {
+				value, ok := dataset.(string)
+				if !ok || strings.TrimSpace(value) == "" {
+					return nil, fmt.Errorf("vllmArgs.dataset-name must be a non-empty string in benchmark config %q for testcase %q", tc.Benchmark, result.TestCase)
+				}
+				workload = strings.TrimSpace(value)
+			} else {
+				// The text driver explicitly passes --dataset-name random when omitted.
+				workload = "random"
+			}
+		}
 		platformVersion := strings.TrimSpace(result.Version)
 		if platformVersion == "" {
 			platformVersion = strings.TrimSpace(tc.Version)
@@ -149,7 +221,13 @@ func buildAggregateRows(scenario *resolver.Scenario, summary scenarioSummary, ru
 			// Avoid blank platform_version in dashboards; tip/unknown builds use main.
 			platformVersion = "main"
 		}
-		engineVersion := inferEngineVersion(metrics, platform, platformVersion)
+		// Only text vLLM fixtures have known default versions. Video results provide none.
+		engineLabel, engineColumn, engineVersion := engineName, engineName, ""
+		if benchmarkKind == "vllm-bench" && engineName == "vllm" {
+			engineVersion = inferEngineVersion(metrics, platform, platformVersion)
+			engineLabel += " " + engineVersion
+			engineColumn += "-" + engineVersion
+		}
 		platformCommit := shortCommit(firstNonEmpty(result.ResolvedCommit, result.Commit, tc.ResolvedCommit, tc.Commit))
 		platformTitle := platform
 		if platform != "" {
@@ -161,12 +239,12 @@ func buildAggregateRows(scenario *resolver.Scenario, summary scenarioSummary, ru
 			platformCommit != "" {
 			platformLabelVersion += "@" + platformCommit
 		}
-		// Dashboard series_label must spell out "vllm" so engine version is unambiguous.
-		enginePart := fmt.Sprintf("vllm %s", engineVersion)
-		seriesLabel := fmt.Sprintf("%s + %s + %s", platformTitle, enginePart, router)
-		if platformLabelVersion != "" {
-			seriesLabel = fmt.Sprintf("%s %s + %s + %s", platformTitle, platformLabelVersion, enginePart, router)
+		seriesParts := []string{strings.TrimSpace(platformTitle + " " + platformLabelVersion)}
+		seriesParts = append(seriesParts, engineLabel)
+		if router != "" {
+			seriesParts = append(seriesParts, router)
 		}
+		seriesLabel := strings.Join(seriesParts, " + ")
 		rowID := fmt.Sprintf("%s:%s", runID, result.TestCase)
 		row := map[string]string{
 			"schema_version":     aggregateCSVSchemaVersion,
@@ -182,20 +260,20 @@ func buildAggregateRows(scenario *resolver.Scenario, summary scenarioSummary, ru
 			"platform":           platform,
 			"platform_version":   platformVersion,
 			"platform_commit":    platformCommit,
-			"engine":             fmt.Sprintf("vllm-%s", engineVersion),
+			"engine":             engineColumn,
 			"engine_version":     engineVersion,
 			"topology":           topology,
 			"router":             router,
 			"model":              model,
-			"workload":           "prefix_repetition",
+			"workload":           workload,
 			"scenario":           scenario.Name,
-			"benchmark_kind":     firstNonEmpty(result.BenchmarkKind, tc.BenchmarkKind, "vllm-bench"),
+			"benchmark_kind":     benchmarkKind,
 			"rate":               metricString(metrics, "request_rate"),
 			"concurrency":        metricString(metrics, "max_concurrency"),
-			"num_prefixes":       workload.numPrefixes,
-			"prefix_len":         workload.prefixLen,
-			"suffix_len":         workload.suffixLen,
-			"output_len":         workload.outputLen,
+			"num_prefixes":       workloadFields.numPrefixes,
+			"prefix_len":         workloadFields.prefixLen,
+			"suffix_len":         workloadFields.suffixLen,
+			"output_len":         workloadFields.outputLen,
 			"num_prompts":        metricString(metrics, "num_prompts"),
 			"series_label":       seriesLabel,
 			"sort_key":           platformSortKey(platform, platformVersion),
@@ -217,9 +295,69 @@ func buildAggregateRows(scenario *resolver.Scenario, summary scenarioSummary, ru
 			"source_tos_uri":     config.runURI(runID) + "cases/" + sanitizePathComponent(result.TestCase) + "/results/bench_results.json",
 			"note":               strings.TrimSpace(result.Error),
 		}
+		if benchmarkKind == "vllm-omni-bench" {
+			row["completed"] = metricString(metrics, "completed_requests")
+			row["failed"] = metricString(metrics, "failed_requests")
+			row["request_throughput"] = metricString(metrics, "throughput_qps")
+			for column, metric := range map[string]string{
+				"e2el_mean_ms": "latency_mean", "e2el_p99_ms": "latency_p99",
+			} {
+				if seconds, ok := metrics[metric].(float64); ok {
+					row[column] = fmt.Sprint(seconds * 1000)
+				}
+			}
+		}
 		rows = append(rows, row)
 	}
-	return rows
+	return rows, nil
+}
+
+func recordedGatewayRoutingAlgorithm(resultPath string) string {
+	if strings.TrimSpace(resultPath) == "" {
+		return ""
+	}
+	paths, err := filepath.Glob(filepath.Join(filepath.Dir(resultPath), "resource-yaml", "gateway-pod-*.yaml"))
+	if err != nil {
+		return ""
+	}
+	var algorithm string
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return ""
+		}
+		var pod struct {
+			Spec struct {
+				Containers []struct {
+					Env []struct {
+						Name  string
+						Value string
+					}
+				}
+			}
+		}
+		if err := yaml.Unmarshal(data, &pod); err != nil {
+			return ""
+		}
+		var current string
+		for _, container := range pod.Spec.Containers {
+			for _, env := range container.Env {
+				if env.Name != "ROUTING_ALGORITHM" {
+					continue
+				}
+				value := strings.TrimSpace(env.Value)
+				if value == "" || (current != "" && current != value) {
+					return ""
+				}
+				current = value
+			}
+		}
+		if current == "" || (algorithm != "" && algorithm != current) {
+			return ""
+		}
+		algorithm = current
+	}
+	return algorithm
 }
 
 type aggregateWorkloadFields struct {
@@ -460,7 +598,7 @@ func isHexString(s string) bool {
 	return true
 }
 
-func inferRouter(testcase, platform string) string {
+func inferRouter(testcase string) string {
 	name := strings.ToLower(testcase)
 	switch {
 	case strings.Contains(name, "round-robin"):
@@ -469,10 +607,8 @@ func inferRouter(testcase, platform string) string {
 		return "kv"
 	case strings.Contains(name, "-pd-") || strings.Contains(name, "_pd_") || strings.HasPrefix(name, "aibrix-pd") || strings.HasPrefix(name, "llmd-pd"):
 		return "pd"
-	case platform == "aibrix" || platform == "llmd":
-		return "pd"
 	default:
-		return "unknown"
+		return ""
 	}
 }
 
@@ -622,11 +758,14 @@ func TestInferTopologyAndRouter(t *testing.T) {
 	if got := inferTopology("aibrix-pd-8p8d-r8"); got != "8p8d" {
 		t.Fatalf("topology=%q", got)
 	}
-	if got := inferRouter("dynamo-v1.2.1-qwen3-8b-round-robin-4p4d-multinode-r8", "dynamo"); got != "round-robin" {
+	if got := inferRouter("dynamo-v1.2.1-qwen3-8b-round-robin-4p4d-multinode-r8"); got != "round-robin" {
 		t.Fatalf("router=%q", got)
 	}
-	if got := inferRouter("llmd-pd-4p4d-multinode-r8", "llmd"); got != "pd" {
+	if got := inferRouter("llmd-pd-4p4d-multinode-r8"); got != "pd" {
 		t.Fatalf("router=%q", got)
+	}
+	if got := inferRouter("wan21-t2v-14b-mixed"); got != "" {
+		t.Fatalf("router=%q, want empty without routing metadata", got)
 	}
 }
 
@@ -652,13 +791,14 @@ func TestInferEngineVersionForDynamoRelease(t *testing.T) {
 func TestBuildAggregateRowsSeriesLabelAndCommit(t *testing.T) {
 	t.Setenv("BENCHMARK_GATEWAY_COMMIT", "0123456789abcdef0123456789abcdef01234567")
 
+	const benchmarkPath = "testdata/benchmarks/routing/qwen3-8b-tc-rt-02-pd-4p4d-singlenode-r8-p1000.yaml"
 	aibrix, dynamo, llmd := "aibrix", "dynamo", "llmd"
 	scenario := &resolver.Scenario{
 		Name: "routing-compare-qwen3-8b-4p4d-singlenode",
 		Tests: []resolver.Test{
-			{Name: "aibrix-pd-4p4d-singlenode-r8", Provider: &aibrix, Version: "v0.6.0", ResolvedCommit: "abcdef1234567890"},
-			{Name: "dynamo-v1.2.1-qwen3-8b-round-robin-4p4d-singlenode-r16", Provider: &dynamo, Version: "v1.2.1"},
-			{Name: "llmd-pd-4p4d-singlenode-r8", Provider: &llmd},
+			{Name: "aibrix-pd-4p4d-singlenode-r8", Provider: &aibrix, Version: "v0.6.0", ResolvedCommit: "abcdef1234567890", Engine: resolver.Engine{Type: "vllm"}, BenchmarkKind: "vllm-bench", Benchmark: benchmarkPath},
+			{Name: "dynamo-v1.2.1-qwen3-8b-round-robin-4p4d-singlenode-r16", Provider: &dynamo, Version: "v1.2.1", Engine: resolver.Engine{Type: "vllm"}, BenchmarkKind: "vllm-bench", Benchmark: benchmarkPath},
+			{Name: "llmd-pd-4p4d-singlenode-r8", Provider: &llmd, Engine: resolver.Engine{Type: "vllm"}, BenchmarkKind: "vllm-bench", Benchmark: benchmarkPath},
 		},
 	}
 	summary := scenarioSummary{Results: []scenarioCaseResult{
@@ -667,7 +807,10 @@ func TestBuildAggregateRowsSeriesLabelAndCommit(t *testing.T) {
 		{TestCase: "llmd-pd-4p4d-singlenode-r8", Status: "failed"},
 	}}
 	startedAt := time.Date(2026, time.August, 5, 3, 6, 37, 0, time.FixedZone("CST", 8*60*60))
-	rows := buildAggregateRows(scenario, summary, "run-1", publishConfig{bucket: "b", prefix: "p"}, startedAt, startedAt.Add(time.Hour))
+	rows, err := buildAggregateRows(scenario, summary, "run-1", publishConfig{bucket: "b", prefix: "p"}, startedAt, startedAt.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(rows) != 3 {
 		t.Fatalf("rows=%d", len(rows))
 	}
@@ -729,8 +872,11 @@ func TestBuildAggregateRowsLabelsMainCommit(t *testing.T) {
 	scenario := &resolver.Scenario{
 		Name: "aibrix-routing-qwen3-8b-4p4d-multinode",
 		Tests: []resolver.Test{{
-			Name:     "aibrix-pd-4p4d-multinode-r8",
-			Provider: &aibrix,
+			Name:          "aibrix-pd-4p4d-multinode-r8",
+			Provider:      &aibrix,
+			Engine:        resolver.Engine{Type: "vllm"},
+			BenchmarkKind: "vllm-bench",
+			Benchmark:     "testdata/benchmarks/routing/qwen3-8b-tc-rt-02-pd-4p4d-multinode-r8-p1000.yaml",
 		}},
 	}
 	summary := scenarioSummary{Results: []scenarioCaseResult{{
@@ -740,7 +886,7 @@ func TestBuildAggregateRowsLabelsMainCommit(t *testing.T) {
 		Metrics:        map[string]any{"request_rate": 8},
 	}}}
 
-	rows := buildAggregateRows(
+	rows, err := buildAggregateRows(
 		scenario,
 		summary,
 		"run-prebuilt",
@@ -748,6 +894,9 @@ func TestBuildAggregateRowsLabelsMainCommit(t *testing.T) {
 		time.Now(),
 		time.Now(),
 	)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(rows) != 1 {
 		t.Fatalf("rows=%d", len(rows))
 	}
@@ -789,8 +938,8 @@ vllmArgs:
 	scenario := &resolver.Scenario{
 		Name: "aibrix-routing-qwen3-8b-4p4d-multinode",
 		Tests: []resolver.Test{
-			{Name: "aibrix-pd-4p4d-multinode-r8", Provider: &aibrix, Benchmark: withPrefixArgs},
-			{Name: "aibrix-pd-4p4d-multinode-r16", Provider: &aibrix, Benchmark: withoutPrefixArgs},
+			{Name: "aibrix-pd-4p4d-multinode-r8", Provider: &aibrix, Engine: resolver.Engine{Type: "vllm"}, BenchmarkKind: "vllm-bench", Benchmark: withPrefixArgs},
+			{Name: "aibrix-pd-4p4d-multinode-r16", Provider: &aibrix, Engine: resolver.Engine{Type: "vllm"}, BenchmarkKind: "vllm-bench", Benchmark: withoutPrefixArgs},
 		},
 	}
 	summary := scenarioSummary{Results: []scenarioCaseResult{
@@ -798,7 +947,7 @@ vllmArgs:
 		{TestCase: "aibrix-pd-4p4d-multinode-r16", Status: "passed", Metrics: map[string]any{"request_rate": 16}},
 	}}
 
-	rows := buildAggregateRows(
+	rows, err := buildAggregateRows(
 		scenario,
 		summary,
 		"run-workload",
@@ -806,6 +955,9 @@ vllmArgs:
 		time.Now(),
 		time.Now(),
 	)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(rows) != 2 {
 		t.Fatalf("rows=%d", len(rows))
 	}
@@ -822,5 +974,266 @@ vllmArgs:
 		if rows[1][key] != "" {
 			t.Fatalf("rows[1][%s]=%q, want empty", key, rows[1][key])
 		}
+	}
+}
+
+func TestBuildAggregateRowsTextMetadata(t *testing.T) {
+	const configuredWorkload = "vllmArgs:\n  model: qwen3-32b\n  dataset-name: prefix_repetition\n"
+	for _, tc := range []struct {
+		name, kind, declaredKind, config, resultModel, engine, model, workload, wantError string
+	}{
+		{name: "result model takes precedence", kind: "vllm-bench", config: configuredWorkload, resultModel: "served-model", engine: " vllm ", model: "served-model", workload: "prefix_repetition"},
+		{name: "configured model and engine", kind: "vllm-bench", config: configuredWorkload, engine: "sglang", model: "qwen3-32b", workload: "prefix_repetition"},
+		{name: "driver defaults to random", kind: "vllm-bench", config: "vllmArgs:\n  model: qwen3-32b\n", engine: "vllm", model: "qwen3-32b", workload: "random"},
+		{name: "failed run without metrics", kind: "vllm-bench", config: configuredWorkload, engine: "vllm", model: "qwen3-32b", workload: "prefix_repetition"},
+		{name: "explicit empty dataset", kind: "vllm-bench", config: "vllmArgs:\n  model: qwen3-32b\n  dataset-name: \"\"\n", engine: "vllm", wantError: "vllmArgs.dataset-name"},
+		{name: "invalid dataset type", kind: "vllm-bench", config: "vllmArgs:\n  model: qwen3-32b\n  dataset-name: 123\n", engine: "vllm", wantError: "vllmArgs.dataset-name"},
+		{name: "missing config", kind: "vllm-bench", resultModel: "served-model", engine: "vllm", wantError: "read benchmark config"},
+		{name: "invalid config", kind: "vllm-bench", config: "vllmArgs: [", resultModel: "served-model", engine: "vllm", wantError: "parse benchmark config"},
+		{name: "missing args", kind: "vllm-bench", config: "kind: vllm-bench\n", engine: "vllm", wantError: "missing vllmArgs"},
+		{name: "missing kind", config: configuredWorkload, engine: "vllm", wantError: "missing benchmark kind"},
+		{name: "unsupported kind", kind: "other-bench", config: configuredWorkload, engine: "vllm", wantError: "unsupported benchmark kind"},
+		{name: "conflicting kinds", kind: "vllm-bench", declaredKind: "vllm-omni-bench", config: configuredWorkload, engine: "vllm", wantError: "conflicting benchmark kinds"},
+		{name: "missing engine", kind: "vllm-bench", config: configuredWorkload, wantError: "missing engine.type"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			benchmarkPath := filepath.Join(t.TempDir(), "benchmark.yaml")
+			if tc.config != "" {
+				if err := os.WriteFile(benchmarkPath, []byte(tc.config), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			provider := "aibrix"
+			testCase := resolver.Test{
+				Name: "text", Provider: &provider, Version: "v0.6.0",
+				BenchmarkKind: firstNonEmpty(tc.declaredKind, tc.kind), Benchmark: benchmarkPath,
+				Engine: resolver.Engine{Type: tc.engine},
+			}
+			scenario := &resolver.Scenario{Name: "text", Tests: []resolver.Test{testCase}}
+			var metrics map[string]any
+			if tc.resultModel != "" {
+				metrics = map[string]any{"model_id": tc.resultModel}
+			}
+			summary := scenarioSummary{Results: []scenarioCaseResult{{
+				TestCase: testCase.Name, BenchmarkKind: tc.kind,
+				Status: "failed", Metrics: metrics,
+			}}}
+			rows, err := buildAggregateRows(scenario, summary, "text-run", publishConfig{}, time.Now(), time.Now())
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) || !strings.Contains(err.Error(), testCase.Name) {
+					t.Fatalf("error=%v, want %q and testcase name", err, tc.wantError)
+				}
+				if rows != nil {
+					t.Fatalf("invalid metadata produced rows: %v", rows)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 {
+				t.Fatalf("rows=%d, want 1", len(rows))
+			}
+			engine := strings.TrimSpace(tc.engine)
+			engineColumn, engineVersion, label := engine, "", "Aibrix v0.6.0 + "+engine
+			if engine == "vllm" {
+				engineColumn, engineVersion, label = "vllm-0.22.0", "0.22.0", "Aibrix v0.6.0 + vllm 0.22.0"
+			}
+			for key, want := range map[string]string{
+				"model": tc.model, "workload": tc.workload, "engine": engineColumn,
+				"engine_version": engineVersion, "series_label": label,
+			} {
+				if got := rows[0][key]; got != want {
+					t.Errorf("%s = %q, want %q", key, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestBuildAggregateRowsMissingTestCase(t *testing.T) {
+	scenario := &resolver.Scenario{Name: "video"}
+	summary := scenarioSummary{Results: []scenarioCaseResult{{TestCase: "unknown"}}}
+	rows, err := buildAggregateRows(scenario, summary, "run", publishConfig{}, time.Now(), time.Now())
+	if err == nil || !strings.Contains(err.Error(), `testcase "unknown"`) {
+		t.Fatalf("error=%v, want missing testcase configuration", err)
+	}
+	if rows != nil {
+		t.Fatalf("missing testcase configuration produced rows: %v", rows)
+	}
+}
+
+func TestMaybeUpdateAggregateCSVInvalidMetadata(t *testing.T) {
+	scenario := &resolver.Scenario{Name: "video", Tests: []resolver.Test{
+		{Name: "valid", BenchmarkKind: "vllm-omni-bench", Engine: resolver.Engine{Type: "vllm-omni"}},
+		{Name: "invalid", Engine: resolver.Engine{Type: "vllm-omni"}},
+	}}
+	summary := scenarioSummary{Results: []scenarioCaseResult{
+		{TestCase: "valid", BenchmarkKind: "vllm-omni-bench", Status: "failed"},
+		{TestCase: "invalid", Status: "failed"},
+	}}
+	for _, strict := range []bool{false, true} {
+		t.Run(fmt.Sprintf("strict=%t", strict), func(t *testing.T) {
+			uploader := &fakeTOSUploader{}
+			config := publishConfig{strict: strict}
+			err := maybeUpdateAggregateCSV(t, uploader, config, scenario, summary, "run", time.Now(), time.Now())
+			if strict {
+				if err == nil || !strings.Contains(err.Error(), `missing benchmark kind for testcase "invalid"`) {
+					t.Fatalf("error=%v, want missing benchmark kind", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if len(uploader.appends) != 0 {
+				t.Fatalf("invalid metadata appended partial CSV rows: %v", uploader.appends)
+			}
+		})
+	}
+}
+
+func TestBuildAggregateRowsVideoMetadataAndMetrics(t *testing.T) {
+	const singleSpec = `[{"width":512,"height":480,"num_frames":17,"num_inference_steps":20,"fps":16,"completed_requests":2,"failed_requests":0}]`
+	const mixedSpecs = `[{"width":512,"height":480,"num_frames":17,"num_inference_steps":20,"fps":16,"completed_requests":1,"failed_requests":0},{"width":832,"height":480,"num_frames":81,"num_inference_steps":20,"fps":16,"completed_requests":0,"failed_requests":1}]`
+	for _, tc := range []struct {
+		name, engine, groups, workload string
+	}{
+		{"same specs", "vllm-omni", singleSpec, "homogeneous_video"},
+		{"mixed specs including failed requests", "vllm-omni", mixedSpecs, "heterogeneous_video"},
+		{"different declared engine", "sglang", singleSpec, "homogeneous_video"},
+		{"whitespace in declaration", " vllm ", singleSpec, "homogeneous_video"},
+		{"missing groups", "vllm", "", ""},
+		{"empty groups", "vllm", "[]", ""},
+		{"null groups", "vllm", "null", ""},
+		{"invalid groups type", "vllm", "{}", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Use JSON-decoded values, as CollectMetrics does for actual runs.
+			var metrics map[string]any
+			if err := json.Unmarshal([]byte(`{
+				"model":"served-video","completed_requests":2,"failed_requests":1,
+				"latency_mean":1.25,"latency_p99":2.0,"throughput_qps":0.5,
+				"upstream_revision":"client-revision"
+			}`), &metrics); err != nil {
+				t.Fatal(err)
+			}
+			if tc.groups != "" {
+				var groups any
+				if err := json.Unmarshal([]byte(tc.groups), &groups); err != nil {
+					t.Fatal(err)
+				}
+				metrics["groups"] = groups
+			}
+			provider := "aibrix"
+			testCase := resolver.Test{
+				Name: "video-round-robin", Provider: &provider, Version: "v0.6.0",
+				BenchmarkKind: "vllm-omni-bench", Engine: resolver.Engine{Type: tc.engine},
+				Gateway: resolver.Gateway{Env: map[string]string{"ROUTING_ALGORITHM": "round-robin"}},
+			}
+			scenario := &resolver.Scenario{Name: "video", Tests: []resolver.Test{testCase}}
+			summary := scenarioSummary{Results: []scenarioCaseResult{{
+				TestCase: testCase.Name, BenchmarkKind: testCase.BenchmarkKind,
+				Status: "failed", Metrics: metrics,
+			}}}
+			rows, err := buildAggregateRows(scenario, summary, "video-run", publishConfig{}, time.Now(), time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 {
+				t.Fatalf("rows=%d, want 1", len(rows))
+			}
+			engine := strings.TrimSpace(tc.engine)
+			label := "Aibrix v0.6.0 + round-robin"
+			if engine != "" {
+				label = "Aibrix v0.6.0 + " + engine + " + round-robin"
+			}
+			for key, want := range map[string]string{
+				"model": "served-video", "workload": tc.workload, "engine": engine,
+				"engine_version": "", "series_label": label, "completed": "2", "failed": "1",
+				"e2el_mean_ms": "1250", "e2el_p99_ms": "2000", "request_throughput": "0.5",
+				"ttft_mean_ms": "",
+			} {
+				if got := rows[0][key]; got != want {
+					t.Errorf("%s = %q, want %q", key, got, want)
+				}
+			}
+
+			// A failed run with no metrics must not manufacture a workload/model.
+			summary.Results[0].Metrics = nil
+			rows, err = buildAggregateRows(scenario, summary, "video-run", publishConfig{}, time.Now(), time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 {
+				t.Fatalf("rows=%d, want 1 for failed run without metrics", len(rows))
+			}
+			row := rows[0]
+			for _, key := range []string{"model", "workload", "engine_version", "completed", "e2el_mean_ms"} {
+				if row[key] != "" {
+					t.Errorf("missing metrics produced %s=%q", key, row[key])
+				}
+			}
+			if row["engine"] != engine || row["series_label"] != label {
+				t.Fatalf("declared deployment metadata lost after failure: %v", row)
+			}
+		})
+	}
+}
+
+func TestBuildAggregateRowsVideoRouter(t *testing.T) {
+	const prefixCache = "spec:\n  containers:\n    - env:\n        - name: ROUTING_ALGORITHM\n          value: prefix-cache\n"
+	const random = "spec:\n  containers:\n    - env:\n        - name: ROUTING_ALGORITHM\n          value: random\n"
+	for _, tc := range []struct {
+		name, declared, want string
+		snapshots            []string
+	}{
+		{name: "declared routing", declared: " random ", want: "random"},
+		{name: "recorded routing", snapshots: []string{prefixCache}, want: "prefix-cache"},
+		{name: "matching gateway replicas", snapshots: []string{prefixCache, prefixCache}, want: "prefix-cache"},
+		{name: "missing routing"},
+		{name: "conflicting gateway replicas", snapshots: []string{prefixCache, random}},
+		{name: "invalid snapshot", snapshots: []string{"spec: ["}},
+		{name: "missing environment", snapshots: []string{"spec:\n  containers: []\n"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resultPath := filepath.Join(t.TempDir(), "bench_results.json")
+			resourceDir := filepath.Join(filepath.Dir(resultPath), "resource-yaml")
+			if err := os.MkdirAll(resourceDir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			for index, snapshot := range tc.snapshots {
+				path := filepath.Join(resourceDir, fmt.Sprintf("gateway-pod-%d.yaml", index))
+				if err := os.WriteFile(path, []byte(snapshot), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			provider := "aibrix"
+			testCase := resolver.Test{
+				Name: "video-pd", Provider: &provider, BenchmarkKind: "vllm-omni-bench",
+				Engine:  resolver.Engine{Type: "vllm-omni"},
+				Gateway: resolver.Gateway{Env: map[string]string{"ROUTING_ALGORITHM": tc.declared}},
+			}
+			scenario := &resolver.Scenario{Name: "video", Tests: []resolver.Test{testCase}}
+			summary := scenarioSummary{Results: []scenarioCaseResult{{
+				TestCase: testCase.Name, BenchmarkKind: testCase.BenchmarkKind,
+				ResultPath: resultPath, Status: "passed",
+			}}}
+			rows, err := buildAggregateRows(scenario, summary, "video-run", publishConfig{}, time.Now(), time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 {
+				t.Fatalf("rows=%d, want 1", len(rows))
+			}
+			if rows[0]["router"] != tc.want {
+				t.Fatalf("router=%q, want %q", rows[0]["router"], tc.want)
+			}
+			label := "Aibrix main + vllm-omni"
+			if tc.want != "" {
+				label += " + " + tc.want
+			}
+			if rows[0]["series_label"] != label {
+				t.Fatalf("series_label=%q, want %q", rows[0]["series_label"], label)
+			}
+		})
 	}
 }

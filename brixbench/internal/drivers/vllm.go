@@ -33,7 +33,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// VLLMBenchDriver implements the Driver interface for vllm-bench.
+// VLLMBenchDriver runs vllm-bench and vllm-omni-bench workloads.
 type VLLMBenchDriver struct {
 	resultsPath string
 	runDir      string
@@ -258,6 +258,12 @@ func loadBenchmarkConfig(path string) (*vllmBenchConfig, error) {
 	if err := config.validate(); err != nil {
 		return nil, err
 	}
+	if config.Kind == "vllm-omni-bench" {
+		tracePath := config.VLLMArgs["trace-file"].(string)
+		if !filepath.IsAbs(tracePath) {
+			config.VLLMArgs["trace-file"] = filepath.Join(filepath.Dir(path), tracePath)
+		}
+	}
 
 	return &config, nil
 }
@@ -288,7 +294,7 @@ func (c *vllmBenchConfig) applyDefaults() {
 		c.Namespace = "brixbench-adhoc"
 	}
 	if c.PodName == "" {
-		c.PodName = "vllm-bench-client"
+		c.PodName = c.Kind + "-client"
 	}
 	if c.ModelHostPath == "" {
 		c.ModelHostPath = "/data01/models"
@@ -301,6 +307,10 @@ func (c *vllmBenchConfig) applyDefaults() {
 	}
 	if c.VLLMArgs == nil {
 		c.VLLMArgs = make(map[string]interface{})
+	}
+	if c.Kind == "vllm-omni-bench" {
+		// Video arguments come from the trace and must not inherit text defaults.
+		return
 	}
 
 	// Apply default vLLM args if not specified
@@ -326,20 +336,30 @@ func (c *vllmBenchConfig) applyDefaults() {
 }
 
 func (c *vllmBenchConfig) validate() error {
-	if c.Kind != "vllm-bench" {
-		return fmt.Errorf("unsupported benchmark kind: %s", c.Kind)
-	}
-
-	requiredArgs := []string{"base-url", "model", "tokenizer"}
-	for _, arg := range requiredArgs {
-		if val, ok := c.VLLMArgs[arg]; !ok || val == "" {
-			return fmt.Errorf("benchmark config requires vllmArgs.%s", arg)
+	switch c.Kind {
+	case "vllm-omni-bench":
+		for _, key := range []string{"base-url", "model", "trace-file"} {
+			if value, ok := c.VLLMArgs[key].(string); !ok || strings.TrimSpace(value) == "" {
+				return fmt.Errorf("benchmark config requires vllmArgs.%s", key)
+			}
 		}
+	case "vllm-bench":
+		requiredArgs := []string{"base-url", "model", "tokenizer"}
+		for _, arg := range requiredArgs {
+			if val, ok := c.VLLMArgs[arg]; !ok || val == "" {
+				return fmt.Errorf("benchmark config requires vllmArgs.%s", arg)
+			}
+		}
+	default:
+		return fmt.Errorf("unsupported benchmark kind: %s", c.Kind)
 	}
 	return nil
 }
 
 func buildPodManifest(config *vllmBenchConfig) ([]byte, error) {
+	if config.Kind == "vllm-omni-bench" {
+		return buildOmniPodManifest(config)
+	}
 	argsLines := []string{
 		"set -euo pipefail",
 		"cd /tmp",
@@ -661,10 +681,13 @@ func persistBenchResultsFromLog(logPath string, resultsPath string) error {
 		return fmt.Errorf("failed to read log file: %v", err)
 	}
 
-	beginMarker := []byte("__AIBRIX_BENCH_RESULTS_BEGIN__")
-	endMarker := []byte("__AIBRIX_BENCH_RESULTS_END__")
+	// Only standalone marker lines delimit results. Prompts/errors inside JSON may
+	// contain the marker text too; earlier log messages can also quote a marker.
+	data = append([]byte("\n"), bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))...)
+	beginMarker := []byte("\n__AIBRIX_BENCH_RESULTS_BEGIN__\n")
+	endMarker := []byte("\n__AIBRIX_BENCH_RESULTS_END__")
 
-	beginIdx := bytes.Index(data, beginMarker)
+	beginIdx := bytes.LastIndex(data, beginMarker)
 	if beginIdx < 0 {
 		return fmt.Errorf("bench results begin marker not found in logs")
 	}
