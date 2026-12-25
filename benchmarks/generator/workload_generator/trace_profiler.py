@@ -427,7 +427,7 @@ def to_traffic_config(p: TraceProfile) -> Dict:
             "fluctuate": round(amplitude, 4),
             "mean": round(p.mean_rate, 4),
             "noise": round(max(0.0, p.arrival_cv - 1.0), 4),
-            "period_len_ms": int(max(1000.0, period_s) * 1000),
+            "period_len_ms": int(max(1000.0, period_s * 1000)),
             "only_rise": False,
         },
         "measured": {
