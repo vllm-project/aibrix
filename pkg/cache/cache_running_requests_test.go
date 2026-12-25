@@ -702,6 +702,31 @@ func TestReadPodsRunningRequests_OverlaysSelfEvenWhenOthersAreDead(t *testing.T)
 	require.EqualValues(t, 3, count, "self's local count must surface even though the only hash field is dead")
 }
 
+// Reading a cached pod must not make this gateway count as live for the other pods of the
+// batch: with an expired heartbeat, its field on a pod missing from the cache is stale
+// wherever that pod is in the list.
+func TestReadPodsRunningRequests_ExpiredSelfHeartbeatIgnoresPodOrder(t *testing.T) {
+	ctx := context.Background()
+	client := newTestRunningRequestsClient(t)
+	store := &Store{redisClient: client}
+	cached, missing := newTestPod(2), newTestPod(0)
+	missing.Name = "missing-pod"
+	cachedKey := utils.GeneratePodKey(testNamespace, testPodName)
+	missingKey := utils.GeneratePodKey(testNamespace, missing.Name)
+	store.metaPods.Store(cachedKey, cached)
+
+	expired := time.Now().Add(-2 * runningRequestsLivenessWindow).UnixMilli()
+	require.NoError(t, client.ZAdd(ctx, runningRequestsGatewaysKey,
+		redis.Z{Score: float64(expired), Member: runningRequestsGatewayInstanceID}).Err())
+	for _, podKey := range []string{cachedKey, missingKey} {
+		require.NoError(t, client.HSet(ctx, runningRequestsKeyForPodKey(podKey), runningRequestsGatewayInstanceID, "5").Err())
+	}
+
+	want := map[string]int64{cachedKey: 2, missingKey: 0}
+	require.Equal(t, want, store.readPodsRunningRequests([]*v1.Pod{cached.Pod, missing.Pod}), "cached pod first")
+	require.Equal(t, want, store.readPodsRunningRequests([]*v1.Pod{missing.Pod, cached.Pod}), "missing pod first")
+}
+
 func newTestPod(runningRequests int32) *Pod {
 	return &Pod{
 		Pod: &v1.Pod{

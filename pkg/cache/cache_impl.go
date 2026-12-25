@@ -301,26 +301,26 @@ func (c *Store) GetPodsRunningRequests(pods []*v1.Pod) (map[string]int64, error)
 	return c.runningRequestsWithLocalFallback(pods, c.readPodsRunningRequests(pods)), nil
 }
 
-// runningRequestsWithLocalFallback keys live by pod and fills in this gateway's
-// local atomic for every pod live has no count for.
-func (c *Store) runningRequestsWithLocalFallback(pods []*v1.Pod, live map[string]int64) map[string]int64 {
-	result := make(map[string]int64, len(pods))
+// runningRequestsWithLocalFallback adds this gateway's local atomic to counts for every
+// pod counts has no entry for. It fills in and returns counts itself, or a new map when
+// counts is nil (the read failed).
+func (c *Store) runningRequestsWithLocalFallback(pods []*v1.Pod, counts map[string]int64) map[string]int64 {
+	if counts == nil {
+		counts = make(map[string]int64, len(pods))
+	}
 	for _, pod := range pods {
 		if pod == nil {
 			continue
 		}
 		podKey := utils.GeneratePodKey(pod.Namespace, pod.Name)
-		if count, ok := live[podKey]; ok {
-			result[podKey] = count
+		if _, ok := counts[podKey]; ok {
 			continue
 		}
-		metaPod, ok := c.metaPods.Load(podKey)
-		if !ok {
-			continue
+		if metaPod, ok := c.metaPods.Load(podKey); ok {
+			counts[podKey] = int64(atomic.LoadInt32(&metaPod.runningRequests))
 		}
-		result[podKey] = int64(atomic.LoadInt32(&metaPod.runningRequests))
 	}
-	return result
+	return counts
 }
 
 // GetPodsRunningRequestsApprox implements ApproxRunningRequestsProvider: the local atomic plus
