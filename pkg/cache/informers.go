@@ -529,6 +529,7 @@ func (c *Store) addPodLocked(pod *v1.Pod, claimMetrics map[string]*modelClaimMet
 	metaPod, loaded := c.metaPods.LoadOrStore(key, c.bufferPod)
 	if !loaded {
 		c.bufferPod = nil
+		utils.RegisterPodKey(pod.Namespace, pod.Name)
 		metaPod.gatewayMetricLabelValues()
 	} else {
 		// An entry already existed, so this buffer wasn't consumed and will
@@ -660,6 +661,7 @@ func (c *Store) deletePodLocked(podName, podNamespace string) *Pod {
 
 	metaPod, ok := c.metaPods.LoadAndDelete(key)
 	if ok {
+		utils.UnregisterPodKey(podNamespace, podName)
 		snap := &deletedPodSnapshot{
 			pod:               metaPod,
 			podIP:             metaPod.Status.PodIP,
