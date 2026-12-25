@@ -238,7 +238,7 @@ func (c *Store) AdmitPodRunningRequest(podName, podNamespace string, limit int64
 		return false, false, fmt.Errorf("key does not exist in the cache: %s", key)
 	}
 	localRunning := int64(atomic.LoadInt32(&metaPod.runningRequests))
-	admitted, counted, _ = c.admitRunningRequest(podNamespace, podName, limit, localRunning)
+	admitted, counted = c.admitRunningRequest(podNamespace, podName, limit, localRunning)
 	return admitted, counted, nil
 }
 
@@ -250,15 +250,16 @@ func (c *Store) ReleasePodRunningRequest(podName, podNamespace string) {
 
 // realtimeRunningRequests is the live cross-gateway running-request total for one pod.
 // Prefer GetPodRunningRequests / GetPodsRunningRequests at call sites; this is the inner
-// Redis-or-local read they share (see readPodRunningRequests in cache_running_requests.go).
+// Redis-or-local read (see readPodsRunningRequests in cache_running_requests.go).
 //
 // Fallback to pod.runningRequests when Redis is nil, the read fails, or the hash is
 // missing (never routed, or idle past runningRequestsTTL). A hash that exists and sums
 // to 0 (every other contributor is a now-dead gateway) is a real 0, not a fallback --
-// readPodRunningRequests overlays this gateway's own hash field with this same
-// pod.runningRequests atomic before summing, so that self-contribution is never stale.
+// readPodsRunningRequests uses this same pod.runningRequests atomic as this gateway's own
+// share of the sum, so that self-contribution is never stale.
 func (c *Store) realtimeRunningRequests(pod *Pod) int64 {
-	if count, ok := c.readPodRunningRequests(pod.Namespace, pod.Name); ok {
+	counts := c.readPodsRunningRequests([]*v1.Pod{pod.Pod})
+	if count, ok := counts[utils.GeneratePodKey(pod.Namespace, pod.Name)]; ok {
 		return count
 	}
 	return int64(atomic.LoadInt32(&pod.runningRequests))

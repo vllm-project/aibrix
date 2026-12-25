@@ -45,7 +45,7 @@ const RouterLeastRequest types.RoutingAlgorithm = "least-request"
 // leastRequestTopKCandidates (K) bounds the eligible set by rank. Plain least-request always picks
 // the single global minimum, so gateway replicas that read the same Redis-backed counter at the
 // same moment all pick the same pod: the counter increment is fire-and-forget (see
-// overlaySelfRunningRequests in cache_running_requests.go), so none sees the others' picks in
+// sumLiveRunningRequests in cache_running_requests.go), so none sees the others' picks in
 // time. A uniform pick among the K least-loaded spreads that burst; K should be at least the
 // number of gateway replicas deciding concurrently. Tuning notes are in ENV_VARS.md.
 var leastRequestTopKCandidates = utils.LoadEnvInt("AIBRIX_ROUTING_LEAST_REQUEST_TOP_K", 5)

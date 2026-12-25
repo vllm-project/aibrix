@@ -103,22 +103,21 @@ func TestAdmitRunningRequestReadBudgetOnSilentTCPConnection(t *testing.T) {
 	require.Zero(t, store.admitRedisClient.Options().MaxRetries)
 
 	start := time.Now()
-	admitted, counted, running := store.admitRunningRequest(testNamespace, testPodName, 1, 0)
+	admitted, counted := store.admitRunningRequest(testNamespace, testPodName, 1, 0)
 	elapsed := time.Since(start)
-	t.Logf("elapsed=%s budget=%s admitted=%t counted=%t running=%d",
-		elapsed, runningRequestsReadTimeout, admitted, counted, running)
+	t.Logf("elapsed=%s budget=%s admitted=%t counted=%t",
+		elapsed, runningRequestsReadTimeout, admitted, counted)
 	require.True(t, admitted, "Redis failure falls back to localRunning=0 < limit=1")
 	require.True(t, counted, "a timeout cannot prove the script did not run")
-	require.Zero(t, running)
 	require.Less(t, elapsed, runningRequestsReadTimeout+time.Second,
 		"the admission budget must bound a blocked Redis socket, with scheduling slack")
 }
 
-func TestReadPodRunningRequestsReadBudgetOnSilentTCPConnection(t *testing.T) {
+func TestReadPodsRunningRequestsReadBudgetOnSilentTCPConnection(t *testing.T) {
 	store := newTestSilentRedisStore(t)
 
 	start := time.Now()
-	count, ok := store.readPodRunningRequests(testNamespace, testPodName)
+	count, ok := readTestPodRunningRequests(store)
 	elapsed := time.Since(start)
 	t.Logf("elapsed=%s budget=%s count=%d ok=%t", elapsed, runningRequestsReadTimeout, count, ok)
 	require.Zero(t, count)
@@ -245,7 +244,7 @@ func TestRedisRoutingReads_SlowHealthyReply(t *testing.T) {
 			proxy.replyDelay.Store(int64(delay))
 			start := time.Now()
 			if path == "single" {
-				count, ok := testStore.readPodRunningRequests(testNamespace, testPodName)
+				count, ok := readTestPodRunningRequests(testStore)
 				require.True(t, ok, "a delayed healthy read must not fall back")
 				require.EqualValues(t, 7, count)
 			} else {
@@ -277,7 +276,7 @@ func TestRedisClients_RetryAfterConnectionReset(t *testing.T) {
 
 			switch path {
 			case "single":
-				count, ok := testStore.readPodRunningRequests(testNamespace, testPodName)
+				count, ok := readTestPodRunningRequests(testStore)
 				require.True(t, ok)
 				require.EqualValues(t, 7, count)
 			case "fleet and ledger":
@@ -285,9 +284,9 @@ func TestRedisClients_RetryAfterConnectionReset(t *testing.T) {
 				require.EqualValues(t, 7, counts[testLedgerPodKey])
 				require.Equal(t, 100.0, ledger[testLedgerPodKey].Tokens)
 			case "admit":
-				admitted, _, running := testStore.admitRunningRequest(testNamespace, testPodName, 10, 0)
-				require.True(t, admitted)
-				require.Zero(t, running, "the failed single attempt must fall back to localRunning")
+				// Redis holds 7, so only the local count of 0 is under this limit.
+				admitted, _ := testStore.admitRunningRequest(testNamespace, testPodName, 7, 0)
+				require.True(t, admitted, "the failed single attempt must fall back to localRunning")
 				require.EqualValues(t, 1, proxy.connections.Load(), "admission must not retry")
 				return
 			}
