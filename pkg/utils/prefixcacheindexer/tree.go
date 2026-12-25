@@ -184,14 +184,20 @@ func (n *TreeNode) GetChildren() map[int]*TreeNode {
 }
 
 func (n *TreeNode) ResetEvictedPods() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	n.evictedPods = make(map[int]bool)
 }
 
 func (n *TreeNode) ResetCachedPods() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	n.cachedPods = make(map[int]bool)
 }
 
 func (n *TreeNode) ResetRefCounter(numPods int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	n.refCounter = make([]int, numPods)
 }
 
@@ -797,7 +803,10 @@ func (c *LPRadixCache) splitNode(key []int, child *TreeNode, splitLen int) *Tree
 		newNode.children[child.key[0]] = child
 	}
 
-	// Copy metadata
+	// Copy metadata. The background pod sync (updatePodSet) changes these
+	// fields on child under child.mu without holding c.mu, so read them
+	// under child.mu.
+	child.mu.RLock()
 	newNode.load = child.load
 	copy(newNode.refCounter, child.refCounter)
 
@@ -819,6 +828,7 @@ func (c *LPRadixCache) splitNode(key []int, child *TreeNode, splitLen int) *Tree
 			newNode.modelToPods[model][podName] = lastAccess
 		}
 	}
+	child.mu.RUnlock()
 	c.allNodes[newNode.id] = newNode
 	return newNode
 }
