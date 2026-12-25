@@ -132,6 +132,80 @@ func checkGatewayRBACReferences(t *testing.T, objects []unstructured.Unstructure
 	require.Equal(t, account.GetNamespace(), objectString(t, subject, "namespace"))
 }
 
+func TestVKEProxyImagesRenderWithVerifiedDigests(t *testing.T) {
+	if _, err := exec.LookPath("kubectl"); err != nil {
+		t.Skip("kubectl not found in PATH, skipping Kustomize render test")
+	}
+
+	expectedEnvoy := vkeMirrorRefFromRelease(t, "envoyproxy/envoy",
+		"aibrix-public-release-cn-beijing.cr.volces.com/aibrix/envoy")
+	expectedGateway := vkeMirrorRefFromRelease(t, "envoyproxy/gateway",
+		"aibrix-public-release-cn-beijing.cr.volces.com/aibrix/gateway")
+
+	defaultObjects := renderKustomize(t, "../../../config/overlays/vke/default")
+	defaultImages := collectImageRefs(defaultObjects)
+	require.Contains(t, defaultImages, expectedEnvoy)
+	require.Contains(t, defaultImages, expectedGateway)
+
+	dependencyObjects := renderKustomize(t, "../../../config/overlays/vke/dependency")
+	require.Contains(t, collectImageRefs(dependencyObjects), expectedGateway,
+		"the Kustomize image transformer must preserve the mirror digest")
+	var gatewayConfig string
+	for _, object := range dependencyObjects {
+		if object.GetKind() == "ConfigMap" && object.GetName() == "envoy-gateway-config" {
+			var found bool
+			var err error
+			gatewayConfig, found, err = unstructured.NestedString(object.Object, "data", "envoy-gateway.yaml")
+			require.NoError(t, err)
+			require.True(t, found)
+			break
+		}
+	}
+	require.NotEmpty(t, gatewayConfig, "expected the Envoy Gateway controller ConfigMap")
+	require.Contains(t, gatewayConfig, expectedGateway)
+}
+
+func vkeMirrorRefFromRelease(t *testing.T, sourceName, mirrorName string) string {
+	t.Helper()
+	raw, err := os.ReadFile("../../../config/overlays/release/envoy_proxy_patch.yaml")
+	require.NoError(t, err)
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "image: "+sourceName+":") {
+			continue
+		}
+		return mirrorName + strings.TrimPrefix(strings.TrimPrefix(line, "image: "), sourceName)
+	}
+	t.Fatalf("no release image ref found for %s", sourceName)
+	return ""
+}
+
+func collectImageRefs(objects []unstructured.Unstructured) []string {
+	var refs []string
+	var collect func(interface{})
+	collect = func(value interface{}) {
+		switch value := value.(type) {
+		case map[string]interface{}:
+			for key, child := range value {
+				if key == "image" {
+					if ref, ok := child.(string); ok {
+						refs = append(refs, ref)
+					}
+				}
+				collect(child)
+			}
+		case []interface{}:
+			for _, child := range value {
+				collect(child)
+			}
+		}
+	}
+	for _, object := range objects {
+		collect(object.Object)
+	}
+	return refs
+}
+
 func renderKustomize(t *testing.T, dir string) []unstructured.Unstructured {
 	t.Helper()
 	var stderr bytes.Buffer
