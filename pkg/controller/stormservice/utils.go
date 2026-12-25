@@ -190,6 +190,10 @@ func ResolveFenceposts(maxSurge, maxUnavailable *intstrutil.IntOrString, desired
 }
 
 func getRoleSetRevision(roleSet *orchestrationv1alpha1.RoleSet) string {
+	// Revision comparisons and history cleanup need the full name, not the shortened label.
+	if name := roleSet.Annotations[constants.RoleSetRevisionAnnotationKey]; name != "" {
+		return name
+	}
 	return roleSet.Labels[constants.StormServiceRevisionLabelKey]
 }
 

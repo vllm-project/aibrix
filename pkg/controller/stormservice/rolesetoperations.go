@@ -104,7 +104,8 @@ func (r *StormServiceReconciler) renderRoleSet(stormService *orchestrationv1alph
 		return nil, fmt.Errorf("roleSet labels %v does not match stormService selector %v", roleSet.Labels, selector)
 	}
 	roleSet.Labels[constants.StormServiceNameLabelKey] = stormService.Name
-	roleSet.Labels[constants.StormServiceRevisionLabelKey] = revisionName
+	// The full ControllerRevision name can exceed the label value limit.
+	roleSet.Labels[constants.StormServiceRevisionLabelKey] = utils.Shorten(revisionName, false, false)
 	roleSet.Annotations[constants.RoleSetRevisionAnnotationKey] = revisionName
 
 	// Add per-role revision annotations to RoleSet (will be read by RoleSet controller and injected into pods)
