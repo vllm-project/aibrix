@@ -1247,8 +1247,9 @@ func TestScheduleRunningRequestsHygiene_RepairsDriftedField(t *testing.T) {
 
 // lostReplyHook runs script and then reports a failure: Redis applied it, but the reply was lost.
 type lostReplyHook struct {
-	script *redis.Script
-	src    string
+	script   *redis.Script
+	src      string
+	injected atomic.Int32 // replies lost so far
 }
 
 func (h *lostReplyHook) DialHook(next redis.DialHook) redis.DialHook { return next }
@@ -1258,9 +1259,10 @@ func (h *lostReplyHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 			return err
 		}
 		// The drift check's correction runs the same script; only the request's +1 is lost.
-		if args := cmd.Args(); args[len(args)-2] != "1" {
+		if args := cmd.Args(); args[len(args)-2] != int64(1) {
 			return nil
 		}
+		h.injected.Add(1)
 		err := errors.New("injected timeout after the script ran")
 		cmd.SetErr(err)
 		return err
@@ -1330,7 +1332,8 @@ func TestReconcileOwnRunningRequests_ReadsOnlyPodsThatCanBeWrong(t *testing.T) {
 // still be read once it is idle.
 func TestReconcileOwnRunningRequests_RepairsAppliedIncrementReportedFailed(t *testing.T) {
 	client := newTestRunningRequestsClient(t)
-	client.AddHook(&lostReplyHook{script: runningRequestsIncrDecr, src: runningRequestsIncrDecrScript})
+	hook := &lostReplyHook{script: runningRequestsIncrDecr, src: runningRequestsIncrDecrScript}
+	client.AddHook(hook)
 	store := &Store{redisClient: client}
 	pod := newTestPod(0)
 	podKey := testNamespace + "/" + testPodName
@@ -1348,6 +1351,7 @@ func TestReconcileOwnRunningRequests_RepairsAppliedIncrementReportedFailed(t *te
 	require.Eventually(t, func() bool {
 		return pod.runningRequestsVersion.Load() > 0
 	}, 5*time.Second, time.Millisecond, "the increment did not return")
+	require.Equal(t, int32(1), hook.injected.Load(), "the increment's reply must be lost exactly once")
 	reconcilePasses(store, 1)
 	require.Equal(t, "1", field(), "while in flight the field matches the local count")
 
