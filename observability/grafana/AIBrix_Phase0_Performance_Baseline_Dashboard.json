@@ -1715,12 +1715,212 @@
       "type": "timeseries"
     },
     {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Percentage of observed TTFT samples within the selected histogram bucket boundary ($ttft_slo_ms ms). Sources (engine_native vs. gateway_observed) are kept strictly separate. Returns no data when there are no observations in $window. Matches both Prometheus text (500) and OpenMetrics (500.0) bucket bounds.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 52
+      },
+      "id": 39,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "11.3.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (model, serving_config, source) (rate(aibrix_perf_ttft_ms_bucket{model=~\"$model\", serving_config=~\"$serving_config\", gpu_type=~\"$gpu_type\", engine=~\"$engine\", deployment_mode=~\"$deployment_mode\", source=~\"$source\", le=~\"${ttft_slo_ms}(\\\\.0)?\"}[$window])) / (sum by (model, serving_config, source) (rate(aibrix_perf_ttft_ms_count{model=~\"$model\", serving_config=~\"$serving_config\", gpu_type=~\"$gpu_type\", engine=~\"$engine\", deployment_mode=~\"$deployment_mode\", source=~\"$source\"}[$window])) > 0)",
+          "legendFormat": "{{model}} / {{serving_config}} [{{source}}] <= $ttft_slo_ms ms",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "TTFT SLO Attainment (% <= $ttft_slo_ms ms, by Source)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Percentage of observed TPOT samples within the selected histogram bucket boundary ($tpot_slo_ms ms). Sources (engine_native vs. gateway_observed) are kept strictly separate. Returns no data when there are no observations in $window. Matches both Prometheus text (40) and OpenMetrics (40.0) bucket bounds.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 52
+      },
+      "id": 40,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "11.3.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (model, serving_config, source) (rate(aibrix_perf_tpot_ms_bucket{model=~\"$model\", serving_config=~\"$serving_config\", gpu_type=~\"$gpu_type\", engine=~\"$engine\", deployment_mode=~\"$deployment_mode\", source=~\"$source\", le=~\"${tpot_slo_ms}(\\\\.0)?\"}[$window])) / (sum by (model, serving_config, source) (rate(aibrix_perf_tpot_ms_count{model=~\"$model\", serving_config=~\"$serving_config\", gpu_type=~\"$gpu_type\", engine=~\"$engine\", deployment_mode=~\"$deployment_mode\", source=~\"$source\"}[$window])) > 0)",
+          "legendFormat": "{{model}} / {{serving_config}} [{{source}}] <= $tpot_slo_ms ms",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "TPOT SLO Attainment (% <= $tpot_slo_ms ms, by Source)",
+      "type": "timeseries"
+    },
+    {
       "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 52
+        "y": 60
       },
       "id": 15,
       "panels": [],
@@ -1790,7 +1990,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 53
+        "y": 61
       },
       "id": 16,
       "options": {
@@ -1889,7 +2089,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 53
+        "y": 61
       },
       "id": 17,
       "options": {
@@ -1988,7 +2188,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 53
+        "y": 61
       },
       "id": 18,
       "options": {
@@ -2030,7 +2230,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 61
+        "y": 69
       },
       "id": 19,
       "panels": [],
@@ -2100,7 +2300,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 62
+        "y": 70
       },
       "id": 20,
       "options": {
@@ -2210,7 +2410,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 62
+        "y": 70
       },
       "id": 33,
       "options": {
@@ -2365,7 +2565,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 70
+        "y": 78
       },
       "id": 21,
       "options": {
@@ -2465,7 +2665,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 70
+        "y": 78
       },
       "id": 22,
       "options": {
@@ -2564,7 +2764,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 70
+        "y": 78
       },
       "id": 34,
       "options": {
@@ -2674,7 +2874,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 78
+        "y": 86
       },
       "id": 35,
       "options": {
@@ -2784,7 +2984,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 78
+        "y": 86
       },
       "id": 36,
       "options": {
@@ -2884,7 +3084,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 78
+        "y": 86
       },
       "id": 23,
       "options": {
@@ -2937,7 +3137,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 86
+        "y": 94
       },
       "id": 24,
       "panels": [],
@@ -3007,7 +3207,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 87
+        "y": 95
       },
       "id": 26,
       "options": {
@@ -3106,7 +3306,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 87
+        "y": 95
       },
       "id": 37,
       "options": {
@@ -3205,7 +3405,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 87
+        "y": 95
       },
       "id": 38,
       "options": {
@@ -3324,9 +3524,9 @@
       },
       "gridPos": {
         "h": 8,
-        "w": 8,
+        "w": 12,
         "x": 0,
-        "y": 95
+        "y": 103
       },
       "id": 25,
       "options": {
@@ -3360,6 +3560,106 @@
         }
       ],
       "title": "Non-Success Outcome Rates (Rejected / Cancelled / Error)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Share of completed requests ending in rejected, cancelled, or error status, using all completed outcomes (including success) under the exact same label filters as the denominator.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 103
+      },
+      "id": 41,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "11.3.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (model, status) (rate(aibrix_perf_requests_completed_total{model=~\"$model\", serving_config=~\"$serving_config\", gpu_type=~\"$gpu_type\", engine=~\"$engine\", deployment_mode=~\"$deployment_mode\", status!=\"success\"}[$window])) / on(model) group_left() (sum by (model) (rate(aibrix_perf_requests_completed_total{model=~\"$model\", serving_config=~\"$serving_config\", gpu_type=~\"$gpu_type\", engine=~\"$engine\", deployment_mode=~\"$deployment_mode\"}[$window])) > 0)",
+          "legendFormat": "{{model}} {{status}}",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Non-Success Outcome Shares (Rejected / Cancelled / Error %)",
       "type": "timeseries"
     },
     {
@@ -3424,9 +3724,9 @@
       },
       "gridPos": {
         "h": 8,
-        "w": 8,
-        "x": 8,
-        "y": 95
+        "w": 12,
+        "x": 0,
+        "y": 111
       },
       "id": 27,
       "options": {
@@ -3523,9 +3823,9 @@
       },
       "gridPos": {
         "h": 8,
-        "w": 8,
-        "x": 16,
-        "y": 95
+        "w": 12,
+        "x": 12,
+        "y": 111
       },
       "id": 28,
       "options": {
@@ -3560,6 +3860,572 @@
       ],
       "title": "Async JSONL Sink Dropped Records Rate",
       "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 119
+      },
+      "id": 42,
+      "panels": [],
+      "title": "Replica Load Imbalance & Gateway Workload Resources",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Model-level summary across backend pods by (model, namespace), summing gateway_pod_outstanding_requests across all gateway replicas per backend pod first and preserving reported zeros. Requires observability/monitor/prometheus_rules_phase0.yaml (aibrix.phase0.replica_imbalance) so refreshes never scan G x N per-pod series. Note: an instantaneous zero alone does not prove a replica received no traffic, and disaggregated P/D prefill-only pods emit 0.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 120
+      },
+      "id": 43,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "11.3.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "aibrix:gateway_pod_outstanding_requests_model:min{model=~\"$model\"}",
+          "legendFormat": "{{model}} ({{namespace}}) min",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "aibrix:gateway_pod_outstanding_requests_model:avg{model=~\"$model\"}",
+          "legendFormat": "{{model}} ({{namespace}}) mean",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "aibrix:gateway_pod_outstanding_requests_model:max{model=~\"$model\"}",
+          "legendFormat": "{{model}} ({{namespace}}) max",
+          "range": true,
+          "refId": "C"
+        }
+      ],
+      "title": "Replica Load Imbalance: Min / Mean / Max Outstanding Requests (Requires Recording Rules)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Coefficient of variation (stddev / mean) of per-pod outstanding requests across replicas per (model, namespace), including reported zeros. Returns no data when the mean is 0 (idle models) rather than NaN/Inf. Requires observability/monitor/prometheus_rules_phase0.yaml (aibrix.phase0.replica_imbalance). Note: an instantaneous zero alone does not prove a replica received no traffic, and disaggregated P/D prefill-only pods emit 0.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 120
+      },
+      "id": 44,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "11.3.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "aibrix:gateway_pod_outstanding_requests_model:stddev{model=~\"$model\"} / (aibrix:gateway_pod_outstanding_requests_model:avg{model=~\"$model\"} > 0)",
+          "legendFormat": "{{model}} ({{namespace}}) CV",
+          "range": true,
+          "refId": "A"
+        }
+      ],
+      "title": "Replica Load Imbalance: Coefficient of Variation (CV = stddev / mean, Requires Recording Rules)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "CPU cores consumed by gateway-plugins replicas scoped strictly to the Gateway workload ($gateway_job), never attributed to individual models. Populated automatically when gateway-plugins /metrics is scraped.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 128
+      },
+      "id": 45,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "11.3.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "max by (namespace, pod, instance) (rate(process_cpu_seconds_total{job=~\"$gateway_job\"}[$window]))",
+          "legendFormat": "{{pod}} ({{instance}}) CPU cores",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (job) (max by (job, namespace, pod, instance) (rate(process_cpu_seconds_total{job=~\"$gateway_job\"}[$window])))",
+          "legendFormat": "{{job}} total CPU cores",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "Gateway Workload CPU Usage (Optional, Workload-Scoped)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "description": "Resident set size (RSS) of gateway-plugins replicas scoped strictly to the Gateway workload ($gateway_job), never attributed to individual models. Populated automatically when gateway-plugins /metrics is scraped.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "barWidthFactor": 0.6,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "smooth",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          },
+          "unit": "bytes",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 128
+      },
+      "id": 46,
+      "options": {
+        "legend": {
+          "calcs": [
+            "mean",
+            "lastNotNull",
+            "max"
+          ],
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "pluginVersion": "11.3.1",
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "max by (namespace, pod, instance) (process_resident_memory_bytes{job=~\"$gateway_job\"})",
+          "legendFormat": "{{pod}} ({{instance}}) RSS",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (job) (max by (job, namespace, pod, instance) (process_resident_memory_bytes{job=~\"$gateway_job\"}))",
+          "legendFormat": "{{job}} total RSS",
+          "range": true,
+          "refId": "B"
+        }
+      ],
+      "title": "Gateway Workload Memory RSS (Optional, Workload-Scoped)",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": true,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 136
+      },
+      "id": 47,
+      "panels": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "description": "Per-backend-pod outstanding requests summed across all gateway replicas, strictly limited to the single selected $drilldown_model to keep cardinality bounded at 100 models x 100 replicas. Supports both default honorLabels=false (exported_namespace/exported_pod) and honorLabels=true (namespace/pod). Note: an instantaneous zero alone does not prove a replica received no traffic, and disaggregated P/D prefill-only pods emit 0.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "short",
+              "min": 0
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 24,
+            "x": 0,
+            "y": 137
+          },
+          "id": 48,
+          "options": {
+            "legend": {
+              "calcs": [
+                "mean",
+                "lastNotNull",
+                "max"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "11.3.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (model, namespace, pod) (label_replace(label_replace(gateway_pod_outstanding_requests{model!=\"\", model=\"$drilldown_model\"}, \"namespace\", \"$1\", \"exported_namespace\", \"(.+)\"), \"pod\", \"$1\", \"exported_pod\", \"(.+)\"))",
+              "legendFormat": "{{pod}} ({{namespace}})",
+              "range": true,
+              "refId": "A"
+            }
+          ],
+          "title": "Per-Replica Outstanding Requests (Selected Model Drill-Down: $drilldown_model)",
+          "type": "timeseries"
+        }
+      ],
+      "title": "Per-Pod Replica Load Drill-Down (Selected Model Only)",
+      "type": "row"
     }
   ],
   "refresh": "30s",
@@ -3794,6 +4660,180 @@
         ],
         "query": "1m,5m,15m,1h,6h,1d",
         "type": "custom"
+      },
+      {
+        "current": {
+          "selected": true,
+          "text": "500",
+          "value": "500"
+        },
+        "hide": 0,
+        "includeAll": false,
+        "label": "TTFT SLO (ms)",
+        "multi": false,
+        "name": "ttft_slo_ms",
+        "options": [
+          {
+            "selected": false,
+            "text": "25",
+            "value": "25"
+          },
+          {
+            "selected": false,
+            "text": "75",
+            "value": "75"
+          },
+          {
+            "selected": false,
+            "text": "200",
+            "value": "200"
+          },
+          {
+            "selected": true,
+            "text": "500",
+            "value": "500"
+          },
+          {
+            "selected": false,
+            "text": "1500",
+            "value": "1500"
+          },
+          {
+            "selected": false,
+            "text": "4000",
+            "value": "4000"
+          },
+          {
+            "selected": false,
+            "text": "12000",
+            "value": "12000"
+          },
+          {
+            "selected": false,
+            "text": "35000",
+            "value": "35000"
+          }
+        ],
+        "query": "25,75,200,500,1500,4000,12000,35000",
+        "queryValue": "",
+        "skipUrlSync": false,
+        "type": "custom"
+      },
+      {
+        "current": {
+          "selected": true,
+          "text": "40",
+          "value": "40"
+        },
+        "hide": 0,
+        "includeAll": false,
+        "label": "TPOT SLO (ms)",
+        "multi": false,
+        "name": "tpot_slo_ms",
+        "options": [
+          {
+            "selected": false,
+            "text": "2",
+            "value": "2"
+          },
+          {
+            "selected": false,
+            "text": "5",
+            "value": "5"
+          },
+          {
+            "selected": false,
+            "text": "10",
+            "value": "10"
+          },
+          {
+            "selected": false,
+            "text": "20",
+            "value": "20"
+          },
+          {
+            "selected": true,
+            "text": "40",
+            "value": "40"
+          },
+          {
+            "selected": false,
+            "text": "80",
+            "value": "80"
+          },
+          {
+            "selected": false,
+            "text": "160",
+            "value": "160"
+          },
+          {
+            "selected": false,
+            "text": "400",
+            "value": "400"
+          }
+        ],
+        "query": "2,5,10,20,40,80,160,400",
+        "queryValue": "",
+        "skipUrlSync": false,
+        "type": "custom"
+      },
+      {
+        "current": {
+          "selected": false,
+          "text": "",
+          "value": ""
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "definition": "label_values(gateway_pod_outstanding_requests{model!=\"\", model=~\"$model\"}, model)",
+        "hide": 0,
+        "includeAll": false,
+        "label": "Drill-Down Model",
+        "multi": false,
+        "name": "drilldown_model",
+        "options": [],
+        "query": {
+          "query": "label_values(gateway_pod_outstanding_requests{model!=\"\", model=~\"$model\"}, model)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 2,
+        "regex": "",
+        "skipUrlSync": false,
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "definition": "label_values({__name__=~\"aibrix_gateway_ready_replicas|aibrix_perf_requests_arrived_total\"}, job)",
+        "hide": 0,
+        "includeAll": true,
+        "label": "Gateway Job",
+        "multi": true,
+        "name": "gateway_job",
+        "options": [],
+        "query": {
+          "query": "label_values({__name__=~\"aibrix_gateway_ready_replicas|aibrix_perf_requests_arrived_total\"}, job)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 2,
+        "regex": "",
+        "skipUrlSync": false,
+        "sort": 1,
+        "type": "query"
       }
     ]
   },
