@@ -41,6 +41,15 @@ data:
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
               stat_prefix: ingress_http
+              # original_destination_cluster connects to whatever address target-pod
+              # holds, so only the gateway plugin may set it. Drop any client-sent
+              # value before routing; the plugin adds its own afterwards.
+              early_header_mutation_extensions:
+              - name: envoy.http.early_header_mutation.header_mutation
+                typed_config:
+                  "@type": type.googleapis.com/envoy.extensions.http.early_header_mutation.header_mutation.v3.HeaderMutation
+                  mutations:
+                  - remove: target-pod
               access_log:
               - name: envoy.access_loggers.file
                 typed_config:
