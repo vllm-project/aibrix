@@ -350,6 +350,12 @@ Ensure all required resources (e.g., ServiceAccounts) are declared in the chart 
 
 ## Installation
 
+For KPA and APA CPU or memory metrics, the cluster must provide the
+`metrics.k8s.io` API (for example, through Metrics Server). The controller
+ClusterRole grants `get` on `pods.metrics.k8s.io`. For custom Pod metrics,
+grant access to each metric in the workload namespace as shown in the
+[custom metrics RBAC example](../../samples/autoscaling/model-serving-signals/custom-metrics-rbac.yaml).
+
 ### Dependencies
 
 Apply required dependencies:
