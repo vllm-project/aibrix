@@ -29,6 +29,7 @@ import (
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/stretchr/testify/require"
 	"github.com/vllm-project/aibrix/pkg/cache"
+	"github.com/vllm-project/aibrix/pkg/metrics"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -119,6 +120,19 @@ func TestShutdownGateway(t *testing.T) {
 				ResponseBody: &extProcPb.HttpBody{Body: []byte("data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n")},
 			}})
 
+			var mu sync.Mutex
+			var failures [][]string // label values of each failed-request count
+			count := metrics.IncrementCounterMetricFnForTest
+			metrics.IncrementCounterMetricFnForTest = func(name, help string, value float64, labelNames []string, labelValues ...string) {
+				if name == metrics.GatewayRequestModelFailTotal {
+					mu.Lock()
+					failures = append(failures, labelValues)
+					mu.Unlock()
+				}
+				count(name, help, value, labelNames, labelValues...)
+			}
+			t.Cleanup(func() { metrics.IncrementCounterMetricFnForTest = count })
+
 			timeout := 2 * time.Second
 			if force {
 				timeout = 50 * time.Millisecond
@@ -154,6 +168,15 @@ func TestShutdownGateway(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("shutdown did not finish")
 			}
+			mu.Lock()
+			if force {
+				require.Len(t, failures, 1, "the aborted request must be counted once")
+				require.Contains(t, failures[0], "aibrix_gateway_server_shutdown")
+				require.Contains(t, failures[0], "503")
+			} else {
+				require.Empty(t, failures)
+			}
+			mu.Unlock()
 			status, err := healthCheck.Check(ctx, &healthPb.HealthCheckRequest{Service: "gateway-plugin"})
 			require.NoError(t, err)
 			require.Equal(t, healthPb.HealthCheckResponse_NOT_SERVING, status.GetStatus())

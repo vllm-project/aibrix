@@ -142,6 +142,7 @@ type Server struct {
 	// Broadcast channel for server-initiated shutdown
 	shutdownCh   <-chan struct{}
 	shutdown     chan struct{}
+	abortOnce    sync.Once
 	shutdownOnce sync.Once
 }
 
@@ -705,15 +706,30 @@ func (s *Server) processOnce(srv extProcPb.ExternalProcessor_ProcessServer, st *
 }
 
 // abortForShutdown fails the stream's request because the server is shutting down and
-// returns the error that ends the stream. msg says where the stream noticed it.
+// returns the error that ends the stream. msg says where the stream noticed it. An outcome
+// that was already recorded stands.
 func (s *Server) abortForShutdown(st *processState, msg string) error {
 	st.markError()
 	if st.model != "" {
-		s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, "aibrix_gateway_server_shutdown", "503", st.routerCtx)
+		if !st.isGatewayRspDone {
+			st.isGatewayRspDone = true
+			s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, "aibrix_gateway_server_shutdown", "503", st.routerCtx)
+		}
 		s.finishRequestCount(st)
 	}
 	klog.ErrorS(nil, msg, "requestID", st.requestID, "model", st.model)
 	return status.Error(codes.Unavailable, "server shutdown in progress")
+}
+
+// cancelledByShutdown reports whether a cancelled stream was cut off by AbortStreams before
+// its request completed, rather than by the client.
+func (s *Server) cancelledByShutdown(st *processState) bool {
+	select {
+	case <-s.shutdownCh:
+		return !st.completed
+	default:
+		return false
+	}
 }
 
 func (s *Server) preRecvCheck(st *processState) error {
@@ -723,6 +739,10 @@ func (s *Server) preRecvCheck(st *processState) error {
 
 	// Client cancelled or deadline exceeded
 	case <-st.ctx.Done():
+		// A forced stop makes both cases ready, and select picks one at random.
+		if s.cancelledByShutdown(st) {
+			return s.abortForShutdown(st, "server shutdown requested; stream context cancelled")
+		}
 		st.latchCompletionStatus(telemetry.CompletionCancelled)
 		if st.model != "" {
 			if !st.isGatewayRspDone {
@@ -774,6 +794,9 @@ func (s *Server) handleRecvError(st *processState, err error) error {
 	// Envoy can also cancel after an ImmediateResponse without completing the request.
 	stErr, ok := status.FromError(err)
 	if ok && stErr.Code() == codes.Canceled {
+		if s.cancelledByShutdown(st) {
+			return s.abortForShutdown(st, "server shutdown requested; stream cancelled")
+		}
 		if !st.completed {
 			st.latchCompletionStatus(telemetry.CompletionCancelled)
 		}
@@ -1621,10 +1644,19 @@ func (g *ModelListGate) Shutdown() {
 	}
 }
 
+// AbortStreams ends the remaining ext_proc streams as server shutdown failures and stops the
+// gateway's background loops. A forced gRPC stop must call it first: stopping cancels the
+// streams, which otherwise looks like the client cancelling them. Shutdown includes it.
+func (s *Server) AbortStreams() {
+	if s.shutdown != nil {
+		s.abortOnce.Do(func() { close(s.shutdown) })
+	}
+}
+
 func (s *Server) Shutdown() {
 	if s.shutdown != nil {
 		s.shutdownOnce.Do(func() {
-			close(s.shutdown)
+			s.AbortStreams()
 			s.unregisterFromCache()
 		})
 	}
