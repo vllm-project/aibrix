@@ -123,7 +123,9 @@ func TestShutdownGateway(t *testing.T) {
 			var mu sync.Mutex
 			var failures [][]string // label values of each failed-request count
 			count := metrics.IncrementCounterMetricFnForTest
-			metrics.IncrementCounterMetricFnForTest = func(name, help string, value float64, labelNames []string, labelValues ...string) {
+			metrics.IncrementCounterMetricFnForTest = func(
+				name, help string, value float64, labelNames []string, labelValues ...string,
+			) {
 				if name == metrics.GatewayRequestModelFailTotal {
 					mu.Lock()
 					failures = append(failures, labelValues)
