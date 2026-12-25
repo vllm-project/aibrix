@@ -2423,7 +2423,7 @@
       },
       "gridPos": {
         "h": 8,
-        "w": 24,
+        "w": 12,
         "x": 0,
         "y": 111
       },
@@ -2451,6 +2451,61 @@
         }
       ],
       "title": "Task Request Failure Codes",
+      "type": "timeseries"
+    },
+    {
+      "datasource": "${datasource}",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 111
+      },
+      "id": 52,
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": "${datasource}",
+          "editorMode": "code",
+          "expr": "max(metadata_batch_dispatch_telemetry_p90_multipart_mode_check_seconds{job_id=~\"$job_id\"})",
+          "legendFormat": "mode check",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": "${datasource}",
+          "editorMode": "code",
+          "expr": "max(metadata_batch_dispatch_telemetry_p90_part_upload_seconds{job_id=~\"$job_id\"})",
+          "legendFormat": "part upload",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": "${datasource}",
+          "editorMode": "code",
+          "expr": "max(metadata_batch_dispatch_telemetry_p90_metastore_operation_seconds{job_id=~\"$job_id\"})",
+          "legendFormat": "completion marker",
+          "range": true,
+          "refId": "C"
+        }
+      ],
+      "title": "Task Output Write Latency (p90)",
       "type": "timeseries"
     },
     {

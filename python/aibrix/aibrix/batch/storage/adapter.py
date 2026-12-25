@@ -18,6 +18,7 @@ import json
 import math
 import time
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, Union, cast
 
@@ -43,6 +44,7 @@ from aibrix.storage.base import (
     LOCAL_PART_PROVIDER_MARKER,
     LOCAL_PART_PROVIDER_MARKER_VALUE,
     BaseStorage,
+    track_part_upload,
 )
 from aibrix.storage.concurrency import gather_bounded
 
@@ -68,6 +70,8 @@ def _raise_if_error(result: Union[bool, BaseException]) -> bool:
 class RequestPersistenceTiming:
     storage_persistence_seconds: float = 0.0
     metastore_operation_seconds: float = 0.0
+    multipart_mode_check_seconds: float | None = None
+    part_upload_seconds: float | None = None
 
 
 class BatchStorageAdapter:
@@ -491,14 +495,21 @@ class BatchStorageAdapter:
             ),
         )
         storage_type = self._storage_type_value()
-        upload_started = time.perf_counter()
+        tracker = (
+            track_part_upload()
+            if envs.BATCH_DISPATCH_TELEMETRY_ENABLED
+            else nullcontext()
+        )
         try:
-            etag = await self.storage.upload_part(
-                file_id,
-                upload_id,
-                request_index,
-                json_str,
-            )
+            with tracker as timing:
+                upload_started = time.perf_counter()
+                etag = await self.storage.upload_part(
+                    file_id,
+                    upload_id,
+                    request_index,
+                    json_str,
+                )
+                storage_persistence_seconds = time.perf_counter() - upload_started
         except Exception as e:
             logger.error(
                 "Failed to persist batch request result",
@@ -515,7 +526,6 @@ class BatchStorageAdapter:
                 exc_info=True,
             )  # type: ignore[call-arg]
             raise
-        storage_persistence_seconds = time.perf_counter() - upload_started
 
         # Unlock the request by setting completion status.
         unlock_key = self._get_request_meta_output_key(job, request_index)
@@ -547,6 +557,10 @@ class BatchStorageAdapter:
         return RequestPersistenceTiming(
             storage_persistence_seconds=storage_persistence_seconds,
             metastore_operation_seconds=metastore_operation_seconds,
+            multipart_mode_check_seconds=(
+                timing.multipart_mode_check_seconds if timing else None
+            ),
+            part_upload_seconds=timing.part_upload_seconds if timing else None,
         )
 
     async def finalize_job_output_data(self, job: BatchJob) -> BatchJob:

@@ -607,6 +607,8 @@ def test_emit_dispatch_telemetry_emits_overview_gauges(monkeypatch):
             p90_storage_persistence_seconds=0.07,
             avg_metastore_operation_seconds=0.008,
             p90_metastore_operation_seconds=0.009,
+            avg_multipart_mode_check_seconds=0.01,
+            p90_part_upload_seconds=0.04,
             avg_timer_drift_seconds=0.003,
             p90_timer_drift_seconds=0.004,
             max_timer_drift_seconds=0.01,
@@ -638,6 +640,18 @@ def test_emit_dispatch_telemetry_emits_overview_gauges(monkeypatch):
     ]
     assert storage_value == 0.06
     assert storage_tags["log_field"] == "avg_storage_persistence_seconds"
+
+    assert (
+        metric_map[
+            "metadata.batch.dispatch.telemetry.avg_multipart_mode_check_seconds"
+        ][0]
+        == 0.01
+    )
+    assert (
+        metric_map["metadata.batch.dispatch.telemetry.p90_part_upload_seconds"][0]
+        == 0.04
+    )
+    assert "metadata.batch.dispatch.telemetry.avg_part_upload_seconds" not in metric_map
 
     drift_value, drift_tags = metric_map[
         "metadata.batch.dispatch.telemetry.max_timer_drift_seconds"

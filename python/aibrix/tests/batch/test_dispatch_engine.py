@@ -1300,6 +1300,20 @@ async def test_dispatch_stats_tracks_qps_inputs_and_limit():
     assert final.avg_latency_seconds is not None
 
 
+def test_dispatch_stats_skip_unobserved_upload_operations():
+    stats = DispatchStats()
+    stats.record_persistence(multipart_mode_check_seconds=0.25, part_upload_seconds=0.5)
+    stats.record_persistence(part_upload_seconds=0.75)
+
+    snapshot = stats.snapshot(reset_window=True)
+    assert snapshot.avg_multipart_mode_check_seconds == 0.25
+    assert snapshot.p90_multipart_mode_check_seconds == 0.25
+    assert snapshot.avg_part_upload_seconds == 0.625
+    assert snapshot.p90_part_upload_seconds == 0.75
+    assert stats.snapshot().avg_part_upload_seconds is None
+    assert stats.snapshot().avg_multipart_mode_check_seconds is None
+
+
 def test_dispatch_stats_tracks_stage_latencies():
     stats = DispatchStats()
 
