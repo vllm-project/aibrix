@@ -45,10 +45,9 @@ type collectBounds struct {
 	// and does not bias the per-pod value low -- and only a scrape still outstanding when the budget
 	// is spent is cut and recorded as timed out.
 	//
-	// Note this budget is per metric source. A PodAutoscaler with N POD sources collects them
-	// serially (ComputeDesiredReplicas iterates MetricsSources), so in the worst case the budgets
-	// sum to N*overallTimeout and can exceed the reconcile deadline. A shared budget across sources
-	// is tracked as a follow-up (#3605); today each source gets the full overallTimeout.
+	// This budget is per metric source. ComputeDesiredReplicas collects the sources serially and
+	// hands every source of one reconcile the same deadline (DefaultCollectBudget), so the budget
+	// here bounds one source while that shared deadline bounds their sum (#3605).
 	overallTimeout time.Duration
 	// maxConcurrency bounds how many pods are scraped in parallel, keeping collection fast without
 	// opening an unbounded number of connections against a large fleet. Values below 1 are clamped
