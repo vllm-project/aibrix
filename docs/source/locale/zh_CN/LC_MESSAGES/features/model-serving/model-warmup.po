@@ -182,6 +182,9 @@ msgstr ""
 "其已完成的 Pod，因此包含 1,000 个 Node 的 Continuous 预热大约会保留 1,000 个 "
 "Job 和 1,000 个 Pod，并可能占用 Namespace 的对象或 Pod 配额。"
 
+msgid "Set ``spec.tolerations`` to pass Kubernetes tolerations to every warmup Pod in Once or Continuous mode. For example, use ``[{key: dedicated, operator: Equal, value: gpu, effect: NoSchedule}]`` for workers tainted with ``dedicated=gpu:NoSchedule``. Node authorization still applies."
+msgstr "在 Once 或 Continuous 模式下，通过 ``spec.tolerations`` 为所有预热 Pod 配置 Kubernetes 容忍度。例如，节点带有 ``dedicated=gpu:NoSchedule`` 污点时，可使用 ``[{key: dedicated, operator: Equal, value: gpu, effect: NoSchedule}]``。节点仍须通过授权检查。"
+
 #: ../../source/features/model-serving/model-warmup.rst:104
 msgid ""
 "ModelWarmup does not infer tolerations from the target Node. A Node with a "

@@ -536,6 +536,14 @@ func revisionFor(w *modelv1alpha1.ModelWarmup) string {
 		}
 		parts = append(parts, strings.Join(imageParts, "\x01"))
 	}
+	for _, toleration := range w.Spec.Tolerations {
+		// Toleration contains only JSON-safe scalar fields and a seconds pointer.
+		data, err := json.Marshal(toleration)
+		if err != nil {
+			panic(fmt.Sprintf("marshal ModelWarmup toleration: %v", err))
+		}
+		parts = append(parts, "toleration="+string(data))
+	}
 	for _, secret := range w.Spec.ImagePreload.PullSecrets {
 		parts = append(parts, "secret="+secret.Name)
 	}
@@ -654,6 +662,7 @@ func (r *ModelWarmupReconciler) jobFor(
 			BackoffLimit:          ptr.To(policies.retryLimit),
 			ActiveDeadlineSeconds: ptr.To(policies.jobTimeoutSeconds),
 			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				Tolerations:                  w.Spec.Tolerations,
 				RestartPolicy:                corev1.RestartPolicyNever,
 				AutomountServiceAccountToken: ptr.To(false),
 				ImagePullSecrets:             mergePullSecrets(w.Spec.ImagePreload.PullSecrets, customPullSecrets),

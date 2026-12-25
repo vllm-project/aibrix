@@ -94,6 +94,23 @@ var _ = Describe("ModelWarmup controller", func() {
 		}, timeout, interval).Should(Succeed())
 	})
 
+	It("passes explicit tolerations to the warmup Job", func() {
+		ns := newModelWarmupNamespace("tolerations")
+		node := newModelWarmupNode("tolerations", nil)
+		warmup := controllerutils.NewModelWarmup(ns.Name, "tolerations", node.Name)
+		want := []corev1.Toleration{{
+			Key: "dedicated", Operator: corev1.TolerationOpEqual, Value: "gpu", Effect: corev1.TaintEffectNoSchedule,
+		}}
+		warmup.Spec.Tolerations = want
+		Expect(k8sClient.Create(ctx, warmup)).To(Succeed())
+
+		Eventually(func(g Gomega) {
+			jobs := controllerutils.ListModelWarmupJobs(g, ctx, k8sClient, ns.Name, warmup.Name)
+			g.Expect(jobs).To(HaveLen(1))
+			g.Expect(jobs[0].Spec.Template.Spec.Tolerations).To(Equal(want))
+		}, timeout, interval).Should(Succeed())
+	})
+
 	It("runs combined image and custom actions in one safe Job and reports success", func() {
 		ns := newModelWarmupNamespace("custom")
 		node := newModelWarmupNode("custom", nil)
