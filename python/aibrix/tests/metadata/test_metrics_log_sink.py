@@ -15,6 +15,8 @@
 import json
 import logging
 
+import pytest
+
 from aibrix.metadata.core.httpx_client import HTTPXClientWrapper
 from aibrix.metadata.core.json_profiler import JsonProfiler
 from aibrix.metadata.core.metrics import (
@@ -213,6 +215,28 @@ def test_log_sink_converts_empty_context_tag_to_null(caplog):
 
     payload = json.loads(caplog.records[-1].message)
     assert payload["purpose"] is None
+
+
+@pytest.mark.parametrize("fields", ["{", "[]", "null", '{"event":"other","count":99}'])
+def test_invalid_log_fields_preserve_pending_metrics_and_defaults(caplog, fields):
+    sink = LogSink(include_patterns=["test.*"])
+    tags = (T("event", "summary"), T("job_id", "A"))
+    with caplog.at_level(logging.INFO):
+        sink.gauge("test.count", 3, *tags, T("log_field", "count"))
+        sink.gauge(
+            "test.summary",
+            1,
+            *tags,
+            T("log_fields", fields),
+            T("log_default_map", "stages"),
+            T("flush", "true"),
+        )
+
+    [payload] = _payloads_for_metric(caplog, "test.summary")
+    assert payload["event"] == "summary"
+    assert payload["job_id"] == "A"
+    assert payload["count"] == 3
+    assert payload["stages"] == {}
 
 
 def test_log_sink_applies_flush_defaults(caplog):

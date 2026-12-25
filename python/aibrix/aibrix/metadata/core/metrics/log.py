@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from collections import OrderedDict
 from fnmatch import fnmatchcase
@@ -175,6 +176,17 @@ class LogSink(Sink):
             payload = self._base_payload(tags)
         payload = dict(payload)
         payload.update(self._base_payload(tags))
+        if "log_fields" in tags:
+            try:
+                fields = json.loads(tags["log_fields"])
+            except (ValueError, TypeError, RecursionError):
+                fields = None
+            if isinstance(fields, dict):
+                for key, value in fields.items():
+                    if key != "event":
+                        payload.setdefault(key, value)
+            else:
+                logger.warning("Ignoring invalid log_fields on metric flush")
         self._apply_flush_defaults(payload, tags)
         payload["metric_name"] = name
         return payload
