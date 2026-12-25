@@ -624,11 +624,10 @@ func TestServerProcess_PerformanceCollector_GatewayObservedAndJSONLSink(t *testi
 	}, store)
 
 	s := &Server{
-		shutdownCh:          openShutdownCh(),
-		cache:               store,
-		requestCountTracker: map[string]int{},
-		perfCollector:       pc,
-		routerManager:       routing.NewRouterManagerWithCache(store),
+		shutdownCh:    openShutdownCh(),
+		cache:         store,
+		perfCollector: pc,
+		routerManager: routing.NewRouterManagerWithCache(store),
 	}
 	s.routerManager.Init()
 

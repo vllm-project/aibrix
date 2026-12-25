@@ -177,9 +177,8 @@ func (m *mockProcessServer) RecvMsg(interface{}) error    { return nil }
 // newProcessTestServer creates a minimal Server for Process tests.
 func newProcessTestServer(shutdownCh <-chan struct{}, c *MockCache) *Server {
 	return &Server{
-		shutdownCh:          shutdownCh,
-		cache:               c,
-		requestCountTracker: map[string]int{},
+		shutdownCh: shutdownCh,
+		cache:      c,
 	}
 }
 
