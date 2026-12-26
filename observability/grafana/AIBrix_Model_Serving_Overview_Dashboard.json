@@ -1,0 +1,1541 @@
+{
+  "uid": "aibrix-model-serving",
+  "title": "AIBrix / Model Serving Overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "id": null,
+  "refresh": "30s",
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "tags": [
+    "aibrix",
+    "model-serving",
+    "overview"
+  ],
+  "__inputs": [
+    {
+      "name": "DS_PROMETHEUS",
+      "label": "Prometheus",
+      "description": "",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    }
+  ],
+  "panels": [
+    {
+      "id": 300,
+      "type": "stat",
+      "title": "Completed requests / s",
+      "description": "Completed requests / s",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {
+        "graphMode": "none",
+        "textMode": "value",
+        "colorMode": "value",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "((sum(rate(gateway_request_model_success_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])) or 0 * sum(rate(gateway_request_model_fail_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval]))) + (sum(rate(gateway_request_model_fail_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])) or 0 * sum(rate(gateway_request_model_success_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval]))))",
+          "legendFormat": "",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": true,
+          "range": false
+        }
+      ],
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 0
+      }
+    },
+    {
+      "id": 301,
+      "type": "stat",
+      "title": "Success share",
+      "description": "Successful responses divided by successful and failed responses. No ratio during idle windows.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {
+        "graphMode": "none",
+        "textMode": "value",
+        "colorMode": "value",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum(rate(gateway_request_model_success_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])) or 0 * sum(rate(gateway_request_model_fail_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval]))) / (((sum(rate(gateway_request_model_success_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])) or 0 * sum(rate(gateway_request_model_fail_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval]))) + (sum(rate(gateway_request_model_fail_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])) or 0 * sum(rate(gateway_request_model_success_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])))) > 0)",
+          "legendFormat": "",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": true,
+          "range": false
+        }
+      ],
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 0
+      }
+    },
+    {
+      "id": 302,
+      "type": "stat",
+      "title": "In flight",
+      "description": "In flight",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {
+        "graphMode": "none",
+        "textMode": "value",
+        "colorMode": "value",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(gateway_model_in_flight_requests{model=~\"$model\",job=~\"$gateway_job\"})",
+          "legendFormat": "",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": true,
+          "range": false
+        }
+      ],
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 0
+      }
+    },
+    {
+      "id": 303,
+      "type": "stat",
+      "title": "Output tokens / s",
+      "description": "Output tokens / s",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: tok/s",
+          "min": 0,
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          },
+          "noValue": "—"
+        },
+        "overrides": []
+      },
+      "options": {
+        "graphMode": "none",
+        "textMode": "value",
+        "colorMode": "value",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(gateway_output_tokens_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval]))",
+          "legendFormat": "",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": true,
+          "range": false
+        }
+      ],
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 0
+      }
+    },
+    {
+      "id": 310,
+      "type": "table",
+      "title": "Active models · select a name for gateway details",
+      "description": "Includes models with throughput or in-flight requests in this window. Failed requests are included. A dash means no measurement.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "noValue": "—"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "model"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Model"
+              },
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Gateway details",
+                    "url": "/d/aibrix-envoy-gateway-plugin?${__url_time_range}&var-model=${__value.raw:percentencode}&${gateway_job:queryparam}"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #A"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Requests / s"
+              },
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #B"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Success"
+              },
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 2
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #C"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "In flight"
+              },
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #D"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Input tok/s"
+              },
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Value #E"
+            },
+            "properties": [
+              {
+                "id": "displayName",
+                "value": "Output tok/s"
+              },
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "sortBy": [
+          {
+            "displayName": "Requests / s",
+            "desc": true
+          }
+        ]
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "((sum by (model) (rate(gateway_request_model_success_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])) or 0 * sum by (model) (rate(gateway_request_model_fail_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval]))) + (sum by (model) (rate(gateway_request_model_fail_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])) or 0 * sum by (model) (rate(gateway_request_model_success_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])))) and on(model) (((sum by (model) (rate(gateway_request_model_success_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])) or 0 * sum by (model) (rate(gateway_request_model_fail_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval]))) + (sum by (model) (rate(gateway_request_model_fail_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])) or 0 * sum by (model) (rate(gateway_request_model_success_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])))) > 0 or (sum by (model) (gateway_model_in_flight_requests{model=~\"$model\",job=~\"$gateway_job\"}) > 0))",
+          "legendFormat": "",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "refId": "B",
+          "expr": "((sum by (model) (rate(gateway_request_model_success_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])) or 0 * sum by (model) (rate(gateway_request_model_fail_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval]))) / (((sum by (model) (rate(gateway_request_model_success_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])) or 0 * sum by (model) (rate(gateway_request_model_fail_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval]))) + (sum by (model) (rate(gateway_request_model_fail_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])) or 0 * sum by (model) (rate(gateway_request_model_success_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])))) > 0)) and on(model) (((sum by (model) (rate(gateway_request_model_success_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])) or 0 * sum by (model) (rate(gateway_request_model_fail_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval]))) + (sum by (model) (rate(gateway_request_model_fail_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])) or 0 * sum by (model) (rate(gateway_request_model_success_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])))) > 0 or (sum by (model) (gateway_model_in_flight_requests{model=~\"$model\",job=~\"$gateway_job\"}) > 0))",
+          "legendFormat": "",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "refId": "C",
+          "expr": "(sum by (model) (gateway_model_in_flight_requests{model=~\"$model\",job=~\"$gateway_job\"})) and on(model) (((sum by (model) (rate(gateway_request_model_success_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])) or 0 * sum by (model) (rate(gateway_request_model_fail_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval]))) + (sum by (model) (rate(gateway_request_model_fail_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])) or 0 * sum by (model) (rate(gateway_request_model_success_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])))) > 0 or (sum by (model) (gateway_model_in_flight_requests{model=~\"$model\",job=~\"$gateway_job\"}) > 0))",
+          "legendFormat": "",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "refId": "D",
+          "expr": "(sum by (model) (rate(gateway_input_tokens_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval]))) and on(model) (((sum by (model) (rate(gateway_request_model_success_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])) or 0 * sum by (model) (rate(gateway_request_model_fail_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval]))) + (sum by (model) (rate(gateway_request_model_fail_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])) or 0 * sum by (model) (rate(gateway_request_model_success_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])))) > 0 or (sum by (model) (gateway_model_in_flight_requests{model=~\"$model\",job=~\"$gateway_job\"}) > 0))",
+          "legendFormat": "",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "refId": "E",
+          "expr": "(sum by (model) (rate(gateway_output_tokens_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval]))) and on(model) (((sum by (model) (rate(gateway_request_model_success_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])) or 0 * sum by (model) (rate(gateway_request_model_fail_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval]))) + (sum by (model) (rate(gateway_request_model_fail_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])) or 0 * sum by (model) (rate(gateway_request_model_success_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])))) > 0 or (sum by (model) (gateway_model_in_flight_requests{model=~\"$model\",job=~\"$gateway_job\"}) > 0))",
+          "legendFormat": "",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true,
+              "__name__": true
+            },
+            "indexByName": {
+              "model": 0,
+              "Value #A": 1,
+              "Value #B": 2,
+              "Value #C": 3,
+              "Value #D": 4,
+              "Value #E": 5
+            }
+          }
+        }
+      ],
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 4
+      }
+    },
+    {
+      "id": 311,
+      "type": "timeseries",
+      "title": "Successful requests by model",
+      "description": "Successful requests by model",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (model) (rate(gateway_request_model_success_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval]))",
+          "legendFormat": "{{model}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 11
+      }
+    },
+    {
+      "id": 307,
+      "type": "timeseries",
+      "title": "Failures by stage and status",
+      "description": "Failures by stage and status",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (model,status,status_code) (rate(gateway_request_model_fail_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval]))",
+          "legendFormat": "{{model}} · {{status_code}} · {{status}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 11
+      }
+    },
+    {
+      "id": 312,
+      "type": "timeseries",
+      "title": "Input tokens per second",
+      "description": "Input tokens per second",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: tok/s",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (model) (rate(gateway_input_tokens_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval]))",
+          "legendFormat": "{{model}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 19
+      }
+    },
+    {
+      "id": 313,
+      "type": "timeseries",
+      "title": "Output tokens per second",
+      "description": "Output tokens per second",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: tok/s",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (model) (rate(gateway_output_tokens_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval]))",
+          "legendFormat": "{{model}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 19
+      }
+    },
+    {
+      "type": "row",
+      "id": 320,
+      "collapsed": false,
+      "title": "Gateway latency · requires AIBRIX_PERF_COLLECTOR_ENABLED",
+      "panels": [],
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 27
+      }
+    },
+    {
+      "id": 321,
+      "type": "timeseries",
+      "title": "Streaming TTFT",
+      "description": "Phase 0 histogram aggregated across gateways. Streaming observations are required for token timing.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.50,sum by (model, le) (rate(aibrix_perf_ttft_ms_bucket{model=~\"$model\",job=~\"$gateway_job\",source=\"gateway_observed\"}[$__rate_interval])))",
+          "legendFormat": "{{model}} P50",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95,sum by (model, le) (rate(aibrix_perf_ttft_ms_bucket{model=~\"$model\",job=~\"$gateway_job\",source=\"gateway_observed\"}[$__rate_interval])))",
+          "legendFormat": "{{model}} P95",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.99,sum by (model, le) (rate(aibrix_perf_ttft_ms_bucket{model=~\"$model\",job=~\"$gateway_job\",source=\"gateway_observed\"}[$__rate_interval])))",
+          "legendFormat": "{{model}} P99",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 28
+      }
+    },
+    {
+      "id": 322,
+      "type": "timeseries",
+      "title": "Time per output token",
+      "description": "Phase 0 histogram aggregated across gateways. Streaming observations are required for token timing.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.50,sum by (model, le) (rate(aibrix_perf_tpot_ms_bucket{model=~\"$model\",job=~\"$gateway_job\",source=\"gateway_observed\"}[$__rate_interval])))",
+          "legendFormat": "{{model}} P50",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95,sum by (model, le) (rate(aibrix_perf_tpot_ms_bucket{model=~\"$model\",job=~\"$gateway_job\",source=\"gateway_observed\"}[$__rate_interval])))",
+          "legendFormat": "{{model}} P95",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.99,sum by (model, le) (rate(aibrix_perf_tpot_ms_bucket{model=~\"$model\",job=~\"$gateway_job\",source=\"gateway_observed\"}[$__rate_interval])))",
+          "legendFormat": "{{model}} P99",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 28
+      }
+    },
+    {
+      "id": 323,
+      "type": "timeseries",
+      "title": "End-to-end request latency",
+      "description": "Phase 0 histogram aggregated across gateways. Streaming observations are required for token timing.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.50,sum by (model, le) (rate(aibrix_perf_gateway_e2e_ms_bucket{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])))",
+          "legendFormat": "{{model}} P50",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95,sum by (model, le) (rate(aibrix_perf_gateway_e2e_ms_bucket{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])))",
+          "legendFormat": "{{model}} P95",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.99,sum by (model, le) (rate(aibrix_perf_gateway_e2e_ms_bucket{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval])))",
+          "legendFormat": "{{model}} P99",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 36
+      }
+    },
+    {
+      "id": 324,
+      "type": "timeseries",
+      "title": "Requests in flight",
+      "description": "Requests in flight",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (model) (gateway_model_in_flight_requests{model=~\"$model\",job=~\"$gateway_job\"})",
+          "legendFormat": "{{model}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 36
+      }
+    },
+    {
+      "type": "row",
+      "id": 330,
+      "collapsed": false,
+      "title": "Backend pressure · gateway observations of inference Pods",
+      "panels": [],
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 44
+      }
+    },
+    {
+      "id": 305,
+      "type": "timeseries",
+      "title": "In-flight requests by backend",
+      "description": "In-flight requests by backend",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (model,exported_namespace,exported_pod) (gateway_pod_outstanding_requests{model=~\"$model\",job=~\"$gateway_job\"})",
+          "legendFormat": "{{model}} · {{exported_namespace}} / {{exported_pod}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 45
+      }
+    },
+    {
+      "id": 306,
+      "type": "timeseries",
+      "title": "Output by backend",
+      "description": "Output by backend",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: tok/s",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (model,exported_namespace,exported_pod) (rate(gateway_output_tokens_total{model=~\"$model\",job=~\"$gateway_job\"}[$__rate_interval]))",
+          "legendFormat": "{{model}} · {{exported_namespace}} / {{exported_pod}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 45
+      }
+    },
+    {
+      "id": 331,
+      "type": "timeseries",
+      "title": "Scheduler requests",
+      "description": "Scheduler requests",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (model_name) (max by (cluster, exported_namespace, exported_pod, model_name) (num_requests_running{model_name=~\"$model\",job=~\"$gateway_job\"}))",
+          "legendFormat": "{{model_name}} · running",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (model_name) (max by (cluster, exported_namespace, exported_pod, model_name) (num_requests_waiting{model_name=~\"$model\",job=~\"$gateway_job\"}))",
+          "legendFormat": "{{model_name}} · waiting",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 53
+      }
+    },
+    {
+      "id": 335,
+      "type": "stat",
+      "title": "Invalid KV cache readings",
+      "description": "Latest count of model and backend pairs with readings outside 0–1. The sparkline shows past counts. Check exporter units. Invalid samples are excluded from utilization charts. A dash means no samples.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "color": {
+            "mode": "thresholds"
+          },
+          "noValue": "—",
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "value": null,
+                "color": "green"
+              },
+              {
+                "value": 1,
+                "color": "red"
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "graphMode": "area",
+        "textMode": "value",
+        "colorMode": "value",
+        "reduceOptions": {
+          "calcs": [
+            "last"
+          ],
+          "values": false
+        },
+        "text": {
+          "valueSize": 48
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(max by (cluster, exported_namespace, exported_pod, model_name) (kv_cache_usage_perc{model_name=~\"$model\",job=~\"$gateway_job\"} != bool clamp(kv_cache_usage_perc{model_name=~\"$model\",job=~\"$gateway_job\"}, 0, 1)))",
+          "legendFormat": "",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 53
+      }
+    },
+    {
+      "id": 332,
+      "type": "timeseries",
+      "title": "Max KV Cache Utilization by Model",
+      "description": "Highest utilization among reporting backends at each instant. Compare with the mean to identify uneven load.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "last"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (model_name) (max by (cluster, exported_namespace, exported_pod, model_name) ((kv_cache_usage_perc{model_name=~\"$model\",job=~\"$gateway_job\"} >= 0) <= 1))",
+          "legendFormat": "{{model_name}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 61
+      }
+    },
+    {
+      "id": 333,
+      "type": "timeseries",
+      "title": "Mean KV Cache Utilization by Model",
+      "description": "Unweighted mean across reporting Pods, counting each Pod once per model. This is not a capacity-weighted ratio.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "last"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "avg by (model_name) (max by (cluster, exported_namespace, exported_pod, model_name) ((kv_cache_usage_perc{model_name=~\"$model\",job=~\"$gateway_job\"} >= 0) <= 1))",
+          "legendFormat": "{{model_name}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 61
+      }
+    },
+    {
+      "id": 334,
+      "type": "timeseries",
+      "title": "KV Cache Utilization by Pod",
+      "description": "The maximum valid observation across gateway replicas for each Pod and model. Look for consistently hot Pods.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "last"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (cluster, exported_namespace, exported_pod, model_name) ((kv_cache_usage_perc{model_name=~\"$model\",job=~\"$gateway_job\"} >= 0) <= 1)",
+          "legendFormat": "{{model_name}} · {{cluster}} {{exported_namespace}} / {{exported_pod}}",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "instant": false,
+          "range": true
+        }
+      ],
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 69
+      }
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "gateway_job",
+        "label": "Gateway job",
+        "type": "query",
+        "query": "label_values(gateway_in_flight_requests, job)",
+        "definition": "label_values(gateway_in_flight_requests, job)",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "refresh": 1,
+        "sort": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      },
+      {
+        "name": "model",
+        "label": "Model",
+        "type": "query",
+        "query": "label_values(gateway_model_in_flight_requests{job=~\"$gateway_job\"}, model)",
+        "definition": "label_values(gateway_model_in_flight_requests{job=~\"$gateway_job\"}, model)",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "refresh": 1,
+        "sort": 1,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      }
+    ]
+  },
+  "links": [
+    {
+      "type": "link",
+      "title": "Gateway plugins",
+      "url": "/d/aibrix-envoy-gateway-plugin",
+      "keepTime": true,
+      "includeVars": true,
+      "targetBlank": false
+    },
+    {
+      "type": "link",
+      "title": "vLLM",
+      "url": "/d/ce2azhsbhel8gd",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false
+    },
+    {
+      "type": "link",
+      "title": "Performance",
+      "url": "/d/aibrix-phase0-performance-baseline",
+      "keepTime": true,
+      "includeVars": true,
+      "targetBlank": false
+    },
+    {
+      "type": "link",
+      "title": "Workloads",
+      "url": "/d/aibrix-workloads",
+      "keepTime": true,
+      "includeVars": false,
+      "targetBlank": false
+    }
+  ],
+  "description": "Start here for model traffic, response outcomes and backend load. Model names are aggregated across the selected gateway jobs. Phase 0 latency panels require the opt-in collector."
+}

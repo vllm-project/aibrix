@@ -1612,3 +1612,26 @@ def test_models_are_unchanged_without_a_served_model_name(monkeypatch):
     ids = [model["id"] for model in client.get("/v1/models").get_json()["data"]]
 
     assert ids == ["meta-llama/Llama-2-7b-hf", "startup-default-lora"]
+
+
+@pytest.mark.parametrize(
+    "values, expected",
+    [
+        ({"running": 0, "cpu_running": 0}, (0, 0, 0)),
+        ({"running": 1, "cpu_running": 75}, (0.01, 0.01, 0.75)),
+        ({"running": 100, "cpu_running": 125}, (1, 1, 1)),
+        ({"running": 125, "cpu_running": -1}, (1, 1, 0)),
+        ({"gpu_cache_usage_perc": 0.7, "cpu_cache_usage_perc": 0.1}, (0.7, 0.7, 0.1)),
+        ({"running": 50, "kv_cache_usage_perc": 0.2, "cpu_running": 25}, (0.5, 0.2, 0.25)),
+    ],
+)
+def test_cache_usage_fractions(monkeypatch, values, expected):
+    monkeypatch.setenv("METRICS_OVERRIDES", json.dumps(values))
+    client = load_mock_module(monkeypatch).app.test_client()
+    response = client.get("/metrics")
+    assert response.status_code == 200
+    lines = response.get_data(as_text=True).splitlines()
+    for key, value in zip(("gpu", "kv", "cpu"), expected):
+        metric = f"vllm:{key}_cache_usage_perc"
+        samples = [float(line.split()[-1]) for line in lines if line.startswith(metric + "{")]
+        assert samples and all(sample == value for sample in samples)

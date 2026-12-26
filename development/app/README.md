@@ -735,9 +735,13 @@ The following keys can be included in the JSON payload to override metrics:
 - `swapped` → `vllm:num_requests_swapped`
 - `avg_prompt_throughput` → `vllm:avg_prompt_throughput_toks_per_s`
 - `avg_generation_throughput` → `vllm:avg_generation_throughput_toks_per_s`
+- `kv_cache_usage_perc` → `vllm:kv_cache_usage_perc` (defaults to the GPU value)
 - `gpu_cache_usage_perc` → `vllm:gpu_cache_usage_perc`
 - `cpu_cache_usage_perc` → `vllm:cpu_cache_usage_perc`
 - `model_name` – sets the `model_name` label on all metrics
+
+Cache usage overrides are passed through unchanged. Use fractions from 0 to 1,
+where `0.75` means 75%.
 
 > Note: Histogram metrics (e.g., latency, token counts) are randomly generated and cannot be overridden.
 
@@ -751,7 +755,7 @@ curl -X GET http://localhost:8000/metrics
 curl -X POST http://localhost:8000/set_metrics \
   -H "Content-Type: application/json" \
   -d '{
-    "gpu_cache_usage_perc": 75.0,
+    "gpu_cache_usage_perc": 0.75,
     "running": 50,
     "waiting": 10,
     "success_total": 200
