@@ -32,7 +32,6 @@ import (
 	prometheusv1 "github.com/prometheus/client_golang/api/prometheus/v1"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/config"
-	"github.com/prometheus/common/expfmt"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 
@@ -238,22 +237,12 @@ func ParseMetricsURLWithContext(ctx context.Context, url string) (map[string]*dt
 		return nil, fmt.Errorf("bad status code while fetching metrics from %s: %d", url, resp.StatusCode)
 	}
 
-	var parser expfmt.TextParser
-	allMetrics, err := parser.TextToMetricFamilies(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("error parsing metric families: %v", err)
-	}
-	return allMetrics, nil
+	return parseFamilies(resp.Body, resp.Header.Get("Content-Type"), nil)
 }
 
-// ParseMetricsFromReader parses Prometheus metrics from an io.Reader (extracted for reuse)
+// ParseMetricsFromReader accepts Prometheus text or an OpenMetrics scrape ending in # EOF.
 func ParseMetricsFromReader(reader io.Reader) (map[string]*dto.MetricFamily, error) {
-	var parser expfmt.TextParser
-	allMetrics, err := parser.TextToMetricFamilies(reader)
-	if err != nil {
-		return nil, fmt.Errorf("error parsing metric families: %v", err)
-	}
-	return allMetrics, nil
+	return parseFamilies(reader, "", nil)
 }
 
 // GetEngineType extracts the engine type from pod labels, defaults to "vllm" for backward compatibility

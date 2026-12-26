@@ -1,0 +1,24 @@
+# HELP vllm:prompt_tokens Number of prefill tokens processed.
+# TYPE vllm:prompt_tokens counter
+vllm:prompt_tokens_total{model_name="t",engine="0"} 35
+# HELP vllm:generation_tokens Number of generation tokens processed.
+# TYPE vllm:generation_tokens counter
+vllm:generation_tokens_total{model_name="t",engine="0"} 96
+# HELP vllm:request_success Count of successfully processed requests.
+# TYPE vllm:request_success counter
+vllm:request_success_total{model_name="t",engine="0",finished_reason="length"} 1
+vllm:request_success_total{model_name="t",engine="0",finished_reason="stop"} 2
+# TYPE vllm:prefix_cache_queries counter
+vllm:prefix_cache_queries_total{model_name="t",engine="0"} 35
+# TYPE vllm:prefix_cache_hits counter
+vllm:prefix_cache_hits_total{model_name="t",engine="0"} 12
+# TYPE vllm:num_preemptions counter
+vllm:num_preemptions_total{model_name="t",engine="0"} 0
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{model_name="t",engine="0"} 0
+# TYPE vllm:time_to_first_token_seconds histogram
+vllm:time_to_first_token_seconds_sum{model_name="t",engine="0"} 0.18
+vllm:time_to_first_token_seconds_count{model_name="t",engine="0"} 3
+vllm:time_to_first_token_seconds_bucket{model_name="t",engine="0",le="0.1"} 2
+vllm:time_to_first_token_seconds_bucket{model_name="t",engine="0",le="+Inf"} 3
+# EOF
