@@ -3527,6 +3527,10 @@ func TestShutdown_RecordsOutcomeForRoutedRequest(t *testing.T) {
 			close(shutdown)
 			return s.handleRecvError(st, io.EOF)
 		}},
+		{"stream cancelled by the forced stop", func(_ *testing.T, s *Server, st *processState, shutdown chan struct{}) error {
+			close(shutdown)
+			return s.handleRecvError(st, status.Error(codes.Canceled, "context canceled"))
+		}},
 		{"while a receive is blocked", func(t *testing.T, s *Server, st *processState, shutdown chan struct{}) error {
 			// Recv parks until the test ends, so only the shutdown case of
 			// processOnce's select can be ready.
@@ -3558,6 +3562,56 @@ func TestShutdown_RecordsOutcomeForRoutedRequest(t *testing.T) {
 			assert.Equal(t, "test-model", counters()[0].labels["model"])
 			assert.Equal(t, "aibrix_gateway_server_shutdown", counters()[0].labels["status"])
 			assert.Equal(t, "503", counters()[0].labels["status_code"])
+			mc.AssertExpectations(t)
+		})
+	}
+}
+
+// TestShutdown_CancelledContextCountsAsShutdown covers a forced stop seen before the next
+// receive: the shutdown and the cancelled context are both ready, and select picks either.
+func TestShutdown_CancelledContextCountsAsShutdown(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for i := 0; i < 50; i++ {
+		s := newProcessTestServer(closedShutdownCh(), &MockCache{})
+		require.Equal(t, codes.Unavailable, status.Code(s.preRecvCheck(&processState{ctx: ctx})))
+	}
+}
+
+// TestShutdown_KeepsRecordedOutcome verifies that a shutdown neither counts a request twice
+// nor turns a completed one into a failure.
+func TestShutdown_KeepsRecordedOutcome(t *testing.T) {
+	canceled := status.Error(codes.Canceled, "context canceled")
+	for _, tt := range []struct {
+		name       string
+		st         *processState
+		run        func(s *Server, st *processState) error
+		wantCode   codes.Code
+		wantMetric string // empty when nothing more may be counted
+	}{
+		{"recorded, before the next receive", &processState{isGatewayRspDone: true},
+			func(s *Server, st *processState) error { return s.preRecvCheck(st) }, codes.Unavailable, ""},
+		{"recorded, stream cancelled", &processState{isGatewayRspDone: true},
+			func(s *Server, st *processState) error { return s.handleRecvError(st, canceled) }, codes.Unavailable, ""},
+		{"completed, stream cancelled", &processState{completed: true},
+			func(s *Server, st *processState) error { return s.handleRecvError(st, canceled) }, codes.Canceled, metrics.GatewayRequestModelSuccessTotal},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			counters := captureCounters(t)
+			mc := &MockCache{}
+			mc.On("DoneRequestCount", mock.Anything, "req-1", "test-model", int64(0)).Return().Once()
+			s := newProcessTestServer(closedShutdownCh(), mc)
+			st := tt.st
+			st.ctx, st.requestID, st.model = context.Background(), "req-1", "test-model"
+
+			require.Equal(t, tt.wantCode, status.Code(tt.run(s, st)))
+
+			if tt.wantMetric == "" {
+				require.Empty(t, counters())
+			} else {
+				require.Len(t, counters(), 1)
+				require.Equal(t, tt.wantMetric, counters()[0].name)
+			}
 			mc.AssertExpectations(t)
 		})
 	}
