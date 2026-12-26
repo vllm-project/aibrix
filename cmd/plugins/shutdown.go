@@ -43,6 +43,9 @@ func shutdownGateway(
 		klog.Info("gRPC requests drained; stopping gateway services")
 	case <-timer.C:
 		klog.Warningf("gRPC drain deadline reached after %s; aborting remaining requests", timeout)
+		// Stop cancels the remaining streams. Tell them first that the server is the cause,
+		// so they are not recorded as client cancellations.
+		gatewayServer.AbortStreams()
 		server.Stop()
 		<-done
 	}

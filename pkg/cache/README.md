@@ -13,9 +13,10 @@ This package implements:
 
 ## Core Components
 
-### Cache Store (`cache.go`)
+### Cache Store
 
-The central cache that maintains:
+`cache_api.go` defines the interfaces, `cache_init.go` initializes `Store`, and
+`cache_impl.go` implements lookups and request tracking for the following data.
 - Pod metadata and status
 - Model-to-pod mappings
 - Request tracking and metrics
@@ -23,9 +24,12 @@ The central cache that maintains:
 
 ### KV Event Management
 
-#### Event Manager (`kv_event_manager.go`)
+#### Event Manager
 
-Manages KV cache event synchronization between vLLM pods and the routing system:
+With `-tags=zmq`, `kv_event_manager_zmq.go` (`//go:build zmq`) wraps the manager
+in `pkg/kvevent/manager.go`. Default builds use the stub in `kv_event_manager.go`
+(`//go:build !zmq`). For KV sync, set `InitOptions.EnableKVSync` to `true`
+and configure all three variables before gateway startup.
 
 ```go
 // The event manager is created automatically when the cache is initialized
@@ -34,6 +38,7 @@ Manages KV cache event synchronization between vLLM pods and the routing system:
 // Configuration via environment variables:
 // AIBRIX_PREFIX_CACHE_KV_EVENT_SYNC_ENABLED=true
 // AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER=true
+// AIBRIX_PREFIX_CACHE_TOKENIZER_TYPE=remote
 ```
 
 **Features:**
@@ -42,7 +47,7 @@ Manages KV cache event synchronization between vLLM pods and the routing system:
 - Integration with the prefix cache indexer
 - Support for multi-model deployments
 
-#### Event Handler (`kv_event_handler.go`)
+#### Event Handler (`pkg/kvevent/handler.go`)
 
 Processes incoming KV cache events:
 - Routes events to the appropriate indexer
@@ -84,17 +89,32 @@ Kubernetes informers for watching:
 
 ### Environment Variables
 
-**Core Cache:**
-- `AIBRIX_POD_DEPLOYMENT_LABEL`: Label for deployment identification
-- `AIBRIX_POD_RAYCLUSTERFLEET_LABEL`: Label for fleet identification
+**Pod labels** (loaded by `pkg/utils/pod.go` and `pkg/utils/raycluster.go`, respectively)
+- `AIBRIX_POD_DEPLOYMENT_LABEL` defaults to `app.kubernetes.io/name`.
+- `AIBRIX_POD_RAYCLUSTERFLEET_LABEL` defaults to `orchestration.aibrix.ai/raycluster-fleet-name`.
 
 **KV Event Sync:**
 - `AIBRIX_PREFIX_CACHE_KV_EVENT_SYNC_ENABLED`: Enable KV event synchronization
 - `AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER`: Enable remote tokenizer (required for KV sync)
+- `AIBRIX_PREFIX_CACHE_TOKENIZER_TYPE` must be `remote` for KV sync.
 
-**Performance:**
-- `AIBRIX_POD_METRIC_REFRESH_INTERVAL_MS`: Metric refresh interval
-- `AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG`: Enable GPU profile caching
+**Metrics and performance**
+- `AIBRIX_POD_METRIC_REFRESH_INTERVAL_MS` defaults to 1000 ms.
+- `AIBRIX_POD_METRICS_FETCH_TIMEOUT_MS` defaults to 5000 ms.
+- `AIBRIX_POD_METRICS_WORKER_COUNT` defaults to 10 workers.
+- `AIBRIX_POD_METRICS_JOB_QUEUE_SIZE` defaults to 10 jobs per worker (100 with 10 workers).
+- For `AIBRIX_ROUTING_METRIC_STALE_THRESHOLD_MS`, see [Routing metric records and freshness](#routing-metric-records-and-freshness).
+- `AIBRIX_OUTPUT_RATE_MIN_SAMPLES` defaults to 8 completed requests with known output token counts per window.
+- `AIBRIX_REMOTE_RUNNING_READER_INTERVAL` controls how often Redis is polled for requests running on other gateways (default `1s`, minimum `100ms`).
+- `AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG` enables GPU profile caching (default `true`).
+- `AIBRIX_GPU_OPTIMIZER_TRACING_FLAG` enables GPU optimizer tracing (default `false`).
+
+**Prometheus**
+- `PROMETHEUS_ENDPOINT` defaults to empty, disabling Prometheus queries.
+- `AIBRIX_PROMETHEUS_QUERY_INTERVAL_MS` defaults to 200 ms and `AIBRIX_PROMETHEUS_QUERY_TIMEOUT_MS` to 2000 ms.
+- Set `PROMETHEUS_BASIC_AUTH_SECRET_NAME` to read credentials from a Kubernetes Secret in `PROMETHEUS_BASIC_AUTH_SECRET_NAMESPACE` (default `aibrix-system`).
+- `PROMETHEUS_BASIC_AUTH_USERNAME_KEY` and `PROMETHEUS_BASIC_AUTH_PASSWORD_KEY` default to `username` and `password`.
+- If the Secret name is empty (the default), the cache reads `PROMETHEUS_BASIC_AUTH_USERNAME` and `PROMETHEUS_BASIC_AUTH_PASSWORD` (both empty by default).
 
 ## Usage Example
 
@@ -102,18 +122,26 @@ Kubernetes informers for watching:
 // Create cache with KV event sync enabled
 os.Setenv(constants.EnvPrefixCacheKVEventSyncEnabled, "true")
 os.Setenv(constants.EnvPrefixCacheUseRemoteTokenizer, "true")
+os.Setenv(constants.EnvPrefixCacheTokenizerType, "remote")
 
-store := cache.NewStore()
-
-// Add a pod - KV sync will start automatically if eligible
-store.AddPod(pod)
+// KV sync requires a Redis client. Kubernetes informers populate the store
+// unless InitOptions.DiscoveryProvider is set.
+store := cache.InitWithOptions(restConfig, stopCh, cache.InitOptions{
+	IsGateway: true, EnableKVSync: true, RedisClient: redisClient,
+})
+defer store.Close()
 
 // Query pods for a model
-pods := store.GetPodsForModel("llama-2-7b")
+pods, err := store.ListPodsByModel(model)
+if err != nil {
+	return err
+}
+fmt.Printf("%d pods for %s\n", pods.Len(), model)
 
-// Track a request
-store.AddRequest(pod.Name, model, inputTokens)
-defer store.DoneRequest(pod.Name, model, outputTokens)
+// After routing to a ready pod, use the request's *types.RoutingContext.
+term := store.AddRequestCount(routingCtx, requestID, model)
+// On completion, pass both token counts (int64) and the same trace term.
+store.DoneRequestTrace(routingCtx, requestID, model, inputTokens, outputTokens, term)
 ```
 
 ## Integration Points

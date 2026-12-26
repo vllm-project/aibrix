@@ -95,23 +95,22 @@ type Server struct {
 	priorityTier        bool
 	// canaryRouting enables the x-aibrix-canary contract: canary requests are
 	// routed only to pods labeled model.aibrix.ai/canary=true. Off by default.
-	canaryRouting       bool
-	apiKeyAuth          *auth.APIKeyAuthConfig
-	client              kubernetes.Interface
-	gatewayClient       gatewayapi.Interface
-	gatewayNamespace    string
-	requestCountTracker map[string]int
-	cache               cache.Cache
-	modelListMode       ModelListMode
-	verifyModelList     bool
-	routerManager       *routing.RouterManager
-	inFlightObserver    func(int)
-	wakeRequester       modelclaim.ModelWakeRequester
-	httpServer          *http.Server
-	httprouteCache      sync.Map
-	httprouteCacheTTL   time.Duration
-	httprouteErrorTTL   time.Duration
-	httprouteSFGroup    singleflight.Group
+	canaryRouting     bool
+	apiKeyAuth        *auth.APIKeyAuthConfig
+	client            kubernetes.Interface
+	gatewayClient     gatewayapi.Interface
+	gatewayNamespace  string
+	cache             cache.Cache
+	modelListMode     ModelListMode
+	verifyModelList   bool
+	routerManager     *routing.RouterManager
+	inFlightObserver  func(int)
+	wakeRequester     modelclaim.ModelWakeRequester
+	httpServer        *http.Server
+	httprouteCache    sync.Map
+	httprouteCacheTTL time.Duration
+	httprouteErrorTTL time.Duration
+	httprouteSFGroup  singleflight.Group
 	// httprouteStaleLogged maps model -> last HTTPRoute generation logged as stale.
 	httprouteStaleLogged sync.Map
 	// asyncJobs resolves the public job ids handed out for asynchronous APIs
@@ -143,6 +142,7 @@ type Server struct {
 	// Broadcast channel for server-initiated shutdown
 	shutdownCh   <-chan struct{}
 	shutdown     chan struct{}
+	abortOnce    sync.Once
 	shutdownOnce sync.Once
 }
 
@@ -441,7 +441,6 @@ func NewServerWithOptions(redisClient *redis.Client, client kubernetes.Interface
 		client:              client,
 		gatewayClient:       gatewayClient,
 		gatewayNamespace:    config.LoadGatewayNamespace(),
-		requestCountTracker: map[string]int{},
 		cache:               c,
 		modelListMode:       mode,
 		verifyModelList:     options.VerifyModelList,
@@ -708,13 +707,7 @@ func (s *Server) processOnce(srv extProcPb.ExternalProcessor_ProcessServer, st *
 			return s.handleDecodeWatchdog(srv, st, freshPhase)
 		}
 	case <-s.shutdownCh:
-		st.markError()
-		if st.model != "" {
-			s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, "aibrix_gateway_server_shutdown", "503", st.routerCtx)
-			s.finishRequestCount(st)
-		}
-		klog.ErrorS(nil, "server shutdown requested; aborting blocked Recv", "request_id", st.requestID, "model", st.model)
-		return status.Error(codes.Unavailable, "server shutdown in progress")
+		return s.abortForShutdown(st, "server shutdown requested; aborting blocked Recv")
 	}
 
 	resp, err := s.handleProcessingRequest(st, req)
@@ -724,19 +717,44 @@ func (s *Server) processOnce(srv extProcPb.ExternalProcessor_ProcessServer, st *
 	return s.sendProcessingResponse(srv, st, resp)
 }
 
+// abortForShutdown fails the stream's request because the server is shutting down and
+// returns the error that ends the stream. msg says where the stream noticed it. An outcome
+// that was already recorded stands.
+func (s *Server) abortForShutdown(st *processState, msg string) error {
+	st.markError()
+	if st.model != "" {
+		if !st.isGatewayRspDone {
+			st.isGatewayRspDone = true
+			s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, "aibrix_gateway_server_shutdown", "503", st.routerCtx)
+		}
+		s.finishRequestCount(st)
+	}
+	klog.ErrorS(nil, msg, "requestID", st.requestID, "model", st.model)
+	return status.Error(codes.Unavailable, "server shutdown in progress")
+}
+
+// cancelledByShutdown reports whether a cancelled stream was cut off by AbortStreams before
+// its request completed, rather than by the client.
+func (s *Server) cancelledByShutdown(st *processState) bool {
+	select {
+	case <-s.shutdownCh:
+		return !st.completed
+	default:
+		return false
+	}
+}
+
 func (s *Server) preRecvCheck(st *processState) error {
 	select {
 	case <-s.shutdownCh:
-		st.markError()
-		if st.model != "" {
-			s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, "aibrix_gateway_server_shutdown", "503", st.routerCtx)
-			s.finishRequestCount(st)
-		}
-		klog.ErrorS(nil, "server shutdown requested; draining request", "request_id", st.requestID, "model", st.model)
-		return status.Error(codes.Unavailable, "server shutdown in progress")
+		return s.abortForShutdown(st, "server shutdown requested; draining request")
 
 	// Client cancelled or deadline exceeded
 	case <-st.ctx.Done():
+		// A forced stop makes both cases ready, and select picks one at random.
+		if s.cancelledByShutdown(st) {
+			return s.abortForShutdown(st, "server shutdown requested; stream context cancelled")
+		}
 		st.latchCompletionStatus(telemetry.CompletionCancelled)
 		if st.model != "" {
 			if !st.isGatewayRspDone {
@@ -758,13 +776,7 @@ func (s *Server) handleRecvError(st *processState, err error) error {
 		select {
 		// check for shutdown
 		case <-s.shutdownCh:
-			st.markError()
-			if st.model != "" {
-				s.emitMetricsCounterHelper(metrics.GatewayRequestModelFailTotal, st.model, "aibrix_gateway_server_shutdown", "503", st.routerCtx)
-				s.finishRequestCount(st)
-			}
-			klog.ErrorS(nil, "server shutdown requested; stream closed (EOF) during shutdown drain", "requestID", st.requestID, "model", st.model)
-			return status.Error(codes.Unavailable, "server shutdown in progress")
+			return s.abortForShutdown(st, "server shutdown requested; stream closed (EOF) during shutdown drain")
 
 		default:
 		}
@@ -794,6 +806,9 @@ func (s *Server) handleRecvError(st *processState, err error) error {
 	// Envoy can also cancel after an ImmediateResponse without completing the request.
 	stErr, ok := status.FromError(err)
 	if ok && stErr.Code() == codes.Canceled {
+		if s.cancelledByShutdown(st) {
+			return s.abortForShutdown(st, "server shutdown requested; stream cancelled")
+		}
 		if !st.completed {
 			st.latchCompletionStatus(telemetry.CompletionCancelled)
 		}
@@ -1641,10 +1656,19 @@ func (g *ModelListGate) Shutdown() {
 	}
 }
 
+// AbortStreams ends the remaining ext_proc streams as server shutdown failures and stops the
+// gateway's background loops. A forced gRPC stop must call it first: stopping cancels the
+// streams, which otherwise looks like the client cancelling them. Shutdown includes it.
+func (s *Server) AbortStreams() {
+	if s.shutdown != nil {
+		s.abortOnce.Do(func() { close(s.shutdown) })
+	}
+}
+
 func (s *Server) Shutdown() {
 	if s.shutdown != nil {
 		s.shutdownOnce.Do(func() {
-			close(s.shutdown)
+			s.AbortStreams()
 			s.unregisterFromCache()
 		})
 	}

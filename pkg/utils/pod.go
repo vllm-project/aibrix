@@ -50,10 +50,13 @@ func getDeploymentIdentifier() string {
 	return LoadEnv("AIBRIX_POD_DEPLOYMENT_LABEL", "app.kubernetes.io/name")
 }
 
-// GeneratePodKey generates a key in the format "namespace/name" for a given pod.
-// It concatenates rather than using fmt because routers call it for every
-// candidate pod on the request path.
+// GeneratePodKey generates a key in the format "namespace/name" for a given pod. Routers call
+// it for every candidate pod on the request path, so the key of a pod registered with
+// RegisterPodKey is returned without allocating; any other is concatenated.
 func GeneratePodKey(podNamespace, podName string) string {
+	if key, ok := lookupPodKey(podNamespace, podName); ok {
+		return key
+	}
 	return podNamespace + "/" + podName
 }
 

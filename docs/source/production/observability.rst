@@ -19,7 +19,7 @@ To enable observability for your AIBrix deployment, we provide **Built-in Grafan
     - Tracks ModelClaim desired/ready/activating lifecycle, warm-pool resident density, kvcached KV use/capacity, and HBM peak per co-resident model.
 
 5. **Phase 0 Performance Baseline Dashboard**
-    - Strategy-independent gateway performance telemetry (traffic demand vs. ready capacity, daily/weekly peak patterns, separate gateway vs. engine queue wait percentiles, TTFT/TPOT by provenance source, concurrency curves, token length distributions, GPU/replica efficiency, P/D breakdown, unbiased prefix cache efficiency, and collector data quality). Requires ``AIBRIX_PERF_COLLECTOR_ENABLED=true``.
+    - Strategy-independent gateway performance telemetry (traffic demand vs. ready capacity, daily/weekly peak patterns, separate gateway vs. engine queue wait percentiles, TTFT/TPOT percentiles and SLO attainment by provenance source, outcome rates and shares, model-level replica load imbalance with single-model drill-down, optional Gateway workload CPU/RSS, concurrency curves, token length distributions, GPU/replica efficiency, P/D breakdown, unbiased prefix cache efficiency, and collector data quality). Requires ``AIBRIX_PERF_COLLECTOR_ENABLED=true``.
 
 Prerequisites
 -------------
@@ -68,7 +68,7 @@ To activate metric collection for each component:
 5. **Phase 0 Performance Telemetry (opt-in)**
 
    - Use a ``gateway-plugins`` image that includes the Phase 0 performance collector (AIBrix ``v0.8.0`` predates the collector).
-   - Set ``AIBRIX_PERF_COLLECTOR_ENABLED=true`` on ``gateway-plugins`` and scrape its ``/metrics`` endpoint via ``service_monitor_gateway_plugin.yaml``. Apply ``observability/monitor/prometheus_rules_phase0.yaml`` for multi-resolution ``1m``/``5m``/``1h``/``1d`` Prometheus recording rules (required by the dashboard's daily/weekly traffic and peak/off-peak panels) and see ``observability/monitor/prometheus_remote_write_phase0.example.yaml`` for long-term retention.
+   - Set ``AIBRIX_PERF_COLLECTOR_ENABLED=true`` on ``gateway-plugins`` and scrape its ``/metrics`` endpoint via ``service_monitor_gateway_plugin.yaml``. Apply ``observability/monitor/prometheus_rules_phase0.yaml`` for multi-resolution ``1m``/``5m``/``1h``/``1d`` Prometheus recording rules (required by the dashboard's daily/weekly traffic, peak/off-peak, and model-level replica load imbalance panels) and see ``observability/monitor/prometheus_remote_write_phase0.example.yaml`` for long-term retention.
    - See ``observability/grafana/README.md`` for optional vLLM/DCGM/``kube-state-metrics`` scrapes and historical retention setup.
 
 .. literalinclude:: ../../../observability/monitor/service_monitor_gateway_plugin.yaml

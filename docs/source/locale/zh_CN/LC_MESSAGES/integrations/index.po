@@ -186,6 +186,21 @@ msgstr ""
 "和 `Dragonfly P2P 示例 <https://github.com/vllm-project/aibrix/blob/main/"
 "samples/modelwarmup/README.md#optional-p2p-distribution-with-dragonfly>`__ 。"
 
+#: ../../source/integrations/index.rst:52
+msgid ""
+"**ModelWarmup with JuiceFS** pre-populates node-local JuiceFS caches on "
+"selected nodes through an existing JuiceFS CSI ``ReadWriteMany`` PVC "
+"before inference scale-out. See the :doc:`ModelWarmup guide </features"
+"/model-serving/model-warmup>` and the `JuiceFS distributed cache example "
+"<https://github.com/vllm-project/aibrix/blob/main/samples/modelwarmup/"
+"README.md#optional-distributed-cache-warmup-with-juicefs>`__."
+msgstr ""
+"**ModelWarmup 与 JuiceFS 集成** 可以在推理扩容前通过已有的 JuiceFS CSI "
+"``ReadWriteMany`` PVC 预先填充选定节点的本地 JuiceFS 缓存。参见 "
+":doc:`ModelWarmup 指南 </features/model-serving/model-warmup>` 和 "
+"`JuiceFS 分布式缓存示例 <https://github.com/vllm-project/aibrix/blob/main/"
+"samples/modelwarmup/README.md#optional-distributed-cache-warmup-with-juicefs>`__ 。"
+
 #: ../../source/integrations/index.rst:51
 msgid "Observability"
 msgstr "可观测性"
