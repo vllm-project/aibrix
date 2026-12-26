@@ -7,10 +7,11 @@
 #    zero multi-pod lock contention).
 # 2. The initContainer copies the compact cache (~70 MiB) into a Pod-local
 #    emptyDir (Memory) mounted at the EXACT SAME canonical path used during
-#    seeding (/compile-cache/qwen35-4b-v0.35.0):
+#    seeding (/compile-cache/qwen35-4b-l4-v0.35.0-e9bf8c47):
 #    - Avoids FlashInfer EROFS crashes on direct read-only mounts.
 #    - Avoids hidden Triton/Inductor recompilation caused by changing paths.
-#    - Falls back cleanly to cold start if .cache-ready is absent.
+#    - Falls back cleanly to cold start if .cache-ready is absent (including
+#      after an interrupted seed).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -46,9 +47,9 @@ spec:
         command: ["sh", "-ec"]
         args:
         - |
-          SRC="/seed-cache/qwen35-4b-v0.35.0"
-          DST="/compile-cache/qwen35-4b-v0.35.0"
-          mkdir -p "$DST"
+          SRC="/seed-cache/qwen35-4b-l4-v0.35.0-e9bf8c47"
+          DST="/compile-cache/qwen35-4b-l4-v0.35.0-e9bf8c47"
+          rm -rf "$DST" && mkdir -p "$DST"
           if [ ! -f "$SRC/.cache-ready" ]; then
             echo "Compile cache not seeded at $SRC (.cache-ready missing); falling back to cold start."
             exit 0
@@ -80,13 +81,13 @@ spec:
         imagePullPolicy: IfNotPresent
         env:
         - name: VLLM_CACHE_ROOT
-          value: /compile-cache/qwen35-4b-v0.35.0/vllm
+          value: /compile-cache/qwen35-4b-l4-v0.35.0-e9bf8c47/vllm
         - name: TRITON_CACHE_DIR
-          value: /compile-cache/qwen35-4b-v0.35.0/triton
+          value: /compile-cache/qwen35-4b-l4-v0.35.0-e9bf8c47/triton
         - name: TORCHINDUCTOR_CACHE_DIR
-          value: /compile-cache/qwen35-4b-v0.35.0/inductor
+          value: /compile-cache/qwen35-4b-l4-v0.35.0-e9bf8c47/inductor
         - name: FLASHINFER_WORKSPACE_BASE
-          value: /compile-cache/qwen35-4b-v0.35.0/flashinfer
+          value: /compile-cache/qwen35-4b-l4-v0.35.0-e9bf8c47/flashinfer
         - name: VLLM_ENABLE_STARTUP_PLAN
           value: "1"
         command: ["vllm", "serve"]

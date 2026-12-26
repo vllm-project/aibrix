@@ -2,13 +2,13 @@
 # FlashInfer) and startup_plan onto any ReadWriteMany PVC (NFS, AWS EFS,
 # Lustre, CephFS, or JuiceFS).
 #
-# Run once per immutable (model, GPU SKU, CUDA/driver, vLLM image digest,
-# serving flags) tuple. To upgrade any of those inputs without racing live
-# scale-out Pods, seed a new <cache-key> directory and roll out deployment.yaml.
+# Run once per immutable (model revision, GPU SKU, driver/CUDA, vLLM image
+# tag/digest, serving flags) tuple. Use a fresh versioned Job name and
+# <cache-key> directory for every upgrade or after an interrupted seed.
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: vllm-compile-cache-seed
+  name: vllm-compile-cache-seed-e9bf8c47
   namespace: default
 spec:
   completions: 1
@@ -30,26 +30,30 @@ spec:
         imagePullPolicy: IfNotPresent
         env:
         - name: CACHE_ROOT
-          value: /compile-cache/qwen35-4b-v0.35.0
+          value: /compile-cache/qwen35-4b-l4-v0.35.0-e9bf8c47
         - name: VLLM_CACHE_ROOT
-          value: /compile-cache/qwen35-4b-v0.35.0/vllm
+          value: /compile-cache/qwen35-4b-l4-v0.35.0-e9bf8c47/vllm
         - name: TRITON_CACHE_DIR
-          value: /compile-cache/qwen35-4b-v0.35.0/triton
+          value: /compile-cache/qwen35-4b-l4-v0.35.0-e9bf8c47/triton
         - name: TORCHINDUCTOR_CACHE_DIR
-          value: /compile-cache/qwen35-4b-v0.35.0/inductor
+          value: /compile-cache/qwen35-4b-l4-v0.35.0-e9bf8c47/inductor
         - name: FLASHINFER_WORKSPACE_BASE
-          value: /compile-cache/qwen35-4b-v0.35.0/flashinfer
+          value: /compile-cache/qwen35-4b-l4-v0.35.0-e9bf8c47/flashinfer
         - name: VLLM_ENABLE_STARTUP_PLAN
           value: "1"
         command: ["/bin/bash", "-ec"]
         args:
         - |
-          mkdir -p "$VLLM_CACHE_ROOT" "$TRITON_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR" "$FLASHINFER_WORKSPACE_BASE"
-
-          if [ -f "$CACHE_ROOT/.cache-ready" ]; then
-            echo "ERROR: $CACHE_ROOT/.cache-ready already exists. Use a new immutable cache-key directory to avoid racing with live scale-out Pods." >&2
+          # Atomically claim exclusive ownership of the canonical cache-key
+          # directory (mkdir without -p). Fails immediately if another seed Pod
+          # already claimed this key or if a previous/interrupted seed left it
+          # behind.
+          if ! mkdir "$CACHE_ROOT"; then
+            echo "ERROR: could not claim $CACHE_ROOT (already exists or parent not writable). Use a fresh versioned cache-key directory for new seeds or after an interrupted seed." >&2
             exit 1
           fi
+
+          mkdir -p "$VLLM_CACHE_ROOT" "$TRITON_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR" "$FLASHINFER_WORKSPACE_BASE"
 
           # Replace Qwen/Qwen3.5-4B with a pre-warmed local/PVC path (e.g. /models/Qwen3.5-4B)
           # when pairing this Job with ModelWarmup weight caching.

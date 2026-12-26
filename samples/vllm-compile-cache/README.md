@@ -34,8 +34,9 @@ starts `vllm serve` against `/compile-cache/<cache-key>`.
 
 ## Prerequisites
 
-1. A Kubernetes cluster with at least one NVIDIA GPU node (tested with NVIDIA
-   L4 24 GB and `vllm/vllm-openai:v0.35.0`).
+1. A Kubernetes cluster with at least one NVIDIA GPU node (single-node L4 24 GB
+   verified with `vllm/vllm-openai:v0.35.0`; zero-downtime rolling upgrades
+   require at least one spare matching GPU—see [Upgrades and GPU capacity](#upgrades-and-gpu-capacity)).
 2. A `ReadWriteMany` PVC named `vllm-compile-cache-pvc` in the `default`
    namespace backed by any RWX storage class or static PV (NFSv4.1, AWS EFS,
    Lustre, CephFS, or JuiceFS CSI). For NFS exports with `root_squash`, ensure
@@ -50,18 +51,20 @@ starts `vllm serve` against `/compile-cache/<cache-key>`.
 
 ### 1. Seed the compile cache once
 
-Apply [seed-job.yaml](seed-job.yaml) to populate `/compile-cache/qwen35-4b-v0.35.0`
-on `vllm-compile-cache-pvc` and wait for completion:
+Apply [seed-job.yaml](seed-job.yaml) to atomically claim and populate
+`/compile-cache/qwen35-4b-l4-v0.35.0-e9bf8c47` on `vllm-compile-cache-pvc`,
+then wait for completion:
 
 ```sh
 kubectl apply -f samples/vllm-compile-cache/seed-job.yaml
-kubectl wait --for=condition=Complete --timeout=900s job/vllm-compile-cache-seed
-kubectl logs job/vllm-compile-cache-seed
+kubectl wait --for=condition=Complete --timeout=900s job/vllm-compile-cache-seed-e9bf8c47
+kubectl logs job/vllm-compile-cache-seed-e9bf8c47
 ```
 
-The Job starts `vllm serve`, waits for `/health` (`200`), sends one minimal
-`/v1/completions` request, gracefully stops `vllm` so compiled artifacts and
-`startup_plan` flush cleanly, verifies
+The Job claims exclusive ownership of `$CACHE_ROOT` with `mkdir "$CACHE_ROOT"`
+(without `-p`), starts `vllm serve`, waits for `/health` (`200`), sends one
+minimal `/v1/completions` request, gracefully stops `vllm` so compiled
+artifacts and `startup_plan` flush cleanly, verifies
 `$VLLM_CACHE_ROOT/startup_plan/startup_plan_*.json`, and atomically writes
 `.cache-ready`.
 
@@ -72,10 +75,11 @@ kubectl apply -f samples/vllm-compile-cache/deployment.yaml
 kubectl rollout status deployment/qwen35-4b-vllm-cached
 ```
 
-If you apply `deployment.yaml` before `seed-job.yaml` completes, the
-`copy-compile-cache` `initContainer` detects that `.cache-ready` is missing,
-logs a fallback notice, and exits `0` so the Deployment starts cold cleanly
-rather than entering `CrashLoopBackOff`.
+If you apply `deployment.yaml` before `seed-job.yaml` completes—or against a
+directory left behind by an interrupted seed—the `copy-compile-cache`
+`initContainer` clears `$DST`, detects that `.cache-ready` is missing, logs a
+fallback notice, and exits `0` so the Deployment starts cold cleanly rather
+than copying partial files or entering `CrashLoopBackOff`.
 
 ### 3. Verify cache reuse
 
@@ -87,34 +91,134 @@ kubectl logs "$pod" -c copy-compile-cache
 kubectl logs "$pod" -c vllm-openai | grep -E "startup plan|init engine"
 ```
 
-Expected signals:
+Expected signals (measured on a single NVIDIA L4 24 GB node):
 
-- `copy-compile-cache` logs `Copied compile cache from /seed-cache/... in ~1s`
-  (roughly `69 MiB` / `1,408` files for `Qwen/Qwen3.5-4B` on L4).
+- `copy-compile-cache` logs `Copied compile cache from /seed-cache/... in ~0s`
+  or `~1s` (roughly `69 MiB` / `1,408` files for `Qwen/Qwen3.5-4B` on L4).
 - `vllm-openai` logs `Applying persisted startup plan (...). Memory profiling will be skipped.`
 - `init engine (profile, create kv cache, warmup model) took ...` drops from
   ~140–160 s cold to ~11–14 s warm (over 11× faster engine initialization).
 
-## Immutable cache keys and zero-downtime upgrades
+## Immutable cache keys and exclusive seeding
 
-Treat every `/compile-cache/<cache-key>` directory as **immutable**. Include all
-inputs that affect compiled kernels or memory profiling in `<cache-key>`:
+Treat every `/compile-cache/<cache-key>` directory as **immutable and
+single-writer**. Include a short configuration hash covering every input that
+affects compiled kernels or memory profiling:
 
-- Model name / revision
+- Model ID and revision/commit
 - GPU SKU and CUDA / driver major version
 - Pinned vLLM container image tag or digest
 - Serving flags that alter graph shapes or precision (for example,
-  `--max-model-len`, `--max-num-seqs`, `--kv-cache-dtype`, tensor parallelism)
+  `--max-model-len`, `--max-num-seqs`, `--gpu-memory-utilization`,
+  `--kv-cache-dtype`, `--language-model-only`, tensor parallelism)
 
-`seed-job.yaml` refuses to overwrite a directory that already contains
-`.cache-ready` so a re-seed never races with live autoscaling Pods copying from
-the same path. To upgrade any input:
+For example, the sample key `qwen35-4b-l4-v0.35.0-e9bf8c47` combines the model,
+GPU SKU, vLLM version, and an 8-character SHA-256 hash of the configuration:
 
-1. Run a new `seed-job.yaml` targeting a new `<cache-key>` directory.
-2. Update the `<cache-key>` paths in `deployment.yaml` and roll out with
-   `RollingUpdate` (`maxUnavailable: 0`).
-3. Roll back immediately by pointing `deployment.yaml` back to the previous
-   `<cache-key>` if needed, and prune unused `<cache-key>` directories offline.
+```sh
+HASH=$(printf '%s\n' \
+  'model=Qwen/Qwen3.5-4B' \
+  'gpu=NVIDIA-L4' \
+  'image=vllm/vllm-openai:v0.35.0' \
+  'flags=--max-model-len=4096 --max-num-seqs=64 --gpu-memory-utilization=0.85 --kv-cache-dtype=fp8 --language-model-only' \
+  | sha256sum | cut -c1-8)
+CACHE_KEY="qwen35-4b-l4-v0.35.0-${HASH}"
+echo "$CACHE_KEY"   # qwen35-4b-l4-v0.35.0-e9bf8c47
+```
+
+In production, also include `revision=<model-commit>`, `driver=<cuda-or-driver-major>`,
+and the pinned image `@sha256:...` digest in the hashed input above whenever you
+pin or rotate those values.
+
+When creating a new versioned key (for example, after changing `--max-model-len`
+to `8192`, upgrading vLLM, or after an interrupted seed), update these exact
+locations in both manifests:
+
+- In [seed-job.yaml](seed-job.yaml):
+  - `metadata.name`: `vllm-compile-cache-seed-<new-hash>` (unique Job name so
+    the new Job can run while the previous finished Job is still retained under
+    `ttlSecondsAfterFinished: 3600`)
+  - All five `env` paths: `CACHE_ROOT`, `VLLM_CACHE_ROOT`, `TRITON_CACHE_DIR`,
+    `TORCHINDUCTOR_CACHE_DIR`, and `FLASHINFER_WORKSPACE_BASE`
+  - Any updated model, image, or `vllm serve` flag
+- In [deployment.yaml](deployment.yaml):
+  - `SRC` and `DST` in the `copy-compile-cache` `initContainer`
+  - All four `env` paths on `vllm-openai`: `VLLM_CACHE_ROOT`,
+    `TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`, and
+    `FLASHINFER_WORKSPACE_BASE`
+  - Any matching model, image, or `vllm serve` flag
+
+Because `seed-job.yaml` claims `$CACHE_ROOT` atomically with
+`mkdir "$CACHE_ROOT"` (without `-p`), two concurrent seed Pods targeting the
+same key cannot both write to it, and re-running against a completed or
+interrupted directory fails fast. After an interrupted seed, always switch to a
+fresh `<cache-key>` (for example, appending `-r2`) and prune the incomplete
+directory offline once no Jobs reference it.
+
+## Upgrades and GPU capacity
+
+### Zero-downtime rolling upgrade (requires at least one spare matching GPU)
+
+With `replicas: 1`, `maxUnavailable: 0`, and `maxSurge: 1`, the existing
+serving Pod holds its GPU until the replacement Pod becomes Ready. Therefore,
+zero-downtime seeding and rollout require **at least one spare GPU of the same
+SKU** so the new seed Job and then the surge replacement Pod can schedule while
+traffic stays online.
+
+Because `seed-job.yaml` retains finished Jobs for 1 hour
+(`ttlSecondsAfterFinished: 3600`) and Kubernetes Job Pod templates are
+immutable, either give the new seed a fresh Job name (recommended, as shown
+below) or explicitly delete the previous Job first
+(`kubectl delete job vllm-compile-cache-seed-e9bf8c47`):
+
+```sh
+# 1. Seed the new versioned key with a fresh Job name (e.g. NEW_KEY=qwen35-4b-l4-v0.35.0-new12345).
+# If the upgrade also changes the model, image, or vllm serve flags, update those
+# fields in both manifests first before substituting the key and Job name below.
+OLD_KEY="qwen35-4b-l4-v0.35.0-e9bf8c47"
+NEW_KEY="qwen35-4b-l4-v0.35.0-new12345"
+NEW_HASH="new12345"
+
+sed -e "s/vllm-compile-cache-seed-e9bf8c47/vllm-compile-cache-seed-${NEW_HASH}/g" \
+    -e "s/${OLD_KEY}/${NEW_KEY}/g" \
+    samples/vllm-compile-cache/seed-job.yaml | kubectl apply -f -
+kubectl wait --for=condition=Complete --timeout=900s "job/vllm-compile-cache-seed-${NEW_HASH}"
+
+# 2. Roll out the Deployment to the new immutable key (zero downtime with a spare GPU)
+sed "s/${OLD_KEY}/${NEW_KEY}/g" \
+    samples/vllm-compile-cache/deployment.yaml | kubectl apply -f -
+kubectl rollout status deployment/qwen35-4b-vllm-cached
+```
+
+To roll back immediately, re-apply `deployment.yaml` pointing back to
+`$OLD_KEY`, and prune unused `<cache-key>` directories offline.
+
+### Single-GPU cluster upgrade (with brief downtime)
+
+On a single-GPU cluster (such as a one-L4 test node), there is no spare GPU for
+a concurrent seed Job or `maxSurge: 1` replacement Pod. Scale the Deployment to
+`0` before seeding the new key (update any changed model, image, or `vllm serve`
+flags in both manifests first):
+
+```sh
+OLD_KEY="qwen35-4b-l4-v0.35.0-e9bf8c47"
+NEW_KEY="qwen35-4b-l4-v0.35.0-new12345"
+NEW_HASH="new12345"
+
+kubectl scale deployment/qwen35-4b-vllm-cached --replicas=0
+kubectl wait --for=delete pod -l model.aibrix.ai/name=qwen35-4b --timeout=120s
+
+# Seed the new versioned key (unique Job name avoids colliding with the previous Job)
+sed -e "s/vllm-compile-cache-seed-e9bf8c47/vllm-compile-cache-seed-${NEW_HASH}/g" \
+    -e "s/${OLD_KEY}/${NEW_KEY}/g" \
+    samples/vllm-compile-cache/seed-job.yaml | kubectl apply -f -
+kubectl wait --for=condition=Complete --timeout=900s "job/vllm-compile-cache-seed-${NEW_HASH}"
+
+# Apply the updated Deployment (which sets the new key and restores replicas: 1)
+sed "s/${OLD_KEY}/${NEW_KEY}/g" \
+    samples/vllm-compile-cache/deployment.yaml | kubectl apply -f -
+kubectl rollout status deployment/qwen35-4b-vllm-cached
+```
 
 ## Operational notes
 
@@ -147,6 +251,7 @@ the same path. To upgrade any input:
   `vllm-compile-cache-pvc` to trusted operators via RBAC. Serving Pods only
   mount `vllm-compile-cache-pvc` with `readOnly: true` inside the short-lived
   `initContainer`; the `vllm-openai` container never mounts the shared PVC.
-- The `initContainer` uses `cp -r` (instead of `cp -a`) so copying from
+- The `initContainer` clears `$DST` before copying and uses `cp -r` (instead of
+  `cp -a`) so container restarts remain idempotent and copying from
   `root_squash` NFS exports or non-root Pod security contexts does not fail on
   ownership preservation (`chown`).
