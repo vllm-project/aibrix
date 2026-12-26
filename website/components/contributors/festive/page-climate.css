@@ -1,0 +1,49 @@
+/*
+ * Copyright (c) 2026 OceanBase.
+ * Adapted from oceanbase/powercontext (ad2c76df) for AIBrix contributors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* What the Christmas look changes outside the contributor components: the ground, the header and the footer.
+   `data-xmas` is on the document only while a contributor page is open, so every other page keeps its own. */
+html[data-xmas='on']:not(.dark) {
+  --background: #edf5fe;
+  --foreground: #101b2d;
+  --muted-foreground: #45556c;
+  --border: rgb(125 178 232 / 0.32);
+}
+html.dark[data-xmas='on'] {
+  --background: #090814;
+}
+
+/* In the light the header is a strip of frosted ice; in the dark it stays solid with a colder edge. */
+html[data-xmas='on']:not(.dark) #nd-nav {
+  background-color: transparent;
+}
+html[data-xmas='on']:not(.dark) #nd-nav > * {
+  background-color: rgb(224 239 254 / 0.76);
+  backdrop-filter: blur(14px) saturate(135%);
+}
+html.dark[data-xmas='on'] #nd-nav > * {
+  border-color: rgb(141 160 255 / 0.16);
+}
+
+html[data-xmas='on']:not(.dark) .footer {
+  --footer-surface: #e8f1fb;
+}
+html.dark[data-xmas='on'] .footer {
+  --footer-surface: #090e1a;
+
+  border-top-color: rgb(148 197 255 / 0.16);
+}

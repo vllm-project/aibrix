@@ -1,0 +1,8 @@
+.next/
+node_modules/
+.generated/
+out/
+public/manual/
+public/journal/
+next-env.d.ts
+*.tsbuildinfo

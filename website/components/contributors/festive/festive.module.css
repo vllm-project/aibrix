@@ -1,0 +1,326 @@
+/*
+ * Copyright (c) 2026 OceanBase.
+ * Adapted from oceanbase/powercontext (ad2c76df) for AIBrix contributors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The Christmas look of the contributor pages. Nothing here changes the layout of the page underneath. */
+
+.backdrop {
+  display: contents;
+}
+/* Each layer fades by itself. A fade on their parent would lift them all in front of the page. */
+.sky,
+.snow,
+.scene {
+  animation: arrive 0.7s ease backwards;
+}
+.backdrop[data-leaving] > :is(.sky, .snow, .scene) {
+  opacity: 0;
+  transition: opacity 0.42s ease;
+}
+@keyframes arrive {
+  from {
+    opacity: 0;
+  }
+}
+
+.snow {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+/* The snowman and his ice balls stand on the bottom edge of the window. */
+.scene {
+  --pixel-line: #4e6ab0;
+  --pixel-light: #ffffff;
+  --pixel-body: #e6f0fe;
+  --pixel-shade: #adc6ee;
+  --pixel-scarf: #b9505f;
+  --pixel-scarf-line: #8e3444;
+  --pixel-ink: #26325a;
+  --pixel-nose: #cf8b36;
+  --pixel-twig: #6a5c50;
+  --pixel-core: #3d50b0;
+  --pixel-snow: #dcebfc;
+  --pixel-snow-top: #89ace2;
+  --unit: 4px;
+  position: fixed;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 20;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  opacity: 0.6;
+  pointer-events: none;
+  user-select: none;
+  transition:
+    opacity 0.32s ease,
+    transform 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+}
+:global(.dark) .scene {
+  --pixel-line: #d5e1fb;
+  --pixel-light: #f6f9ff;
+  --pixel-body: #a4b6de;
+  --pixel-shade: #788dc0;
+  --pixel-scarf: #cf6675;
+  --pixel-scarf-line: #96404f;
+  --pixel-ink: #10172e;
+  --pixel-nose: #e0ab62;
+  --pixel-twig: #a99a8c;
+  --pixel-core: #4a5fc4;
+  --pixel-snow: #1c2748;
+  --pixel-snow-top: #6d83b8;
+}
+.scene[data-away] {
+  opacity: 0;
+  transform: translateY(40%);
+}
+/* On a wide window each side fits into the margin beside the 1120px column. */
+.side {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  gap: 7px;
+  width: calc((100vw - 1120px) / 2 - 8px);
+  min-width: 0;
+  padding: 0 0 calc(var(--unit) * 3) 12px;
+}
+.side + .side {
+  justify-content: flex-end;
+  padding: 0 12px calc(var(--unit) * 3) 0;
+}
+.side > svg {
+  position: relative;
+  flex: none;
+}
+.side > .bank {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: calc(var(--unit) * 40);
+  max-width: 100%;
+  height: calc(var(--unit) * 3);
+}
+.side + .side > .bank {
+  right: 0;
+  left: auto;
+  transform: scaleX(-1);
+}
+.snowman {
+  width: calc(var(--unit) * 19);
+  height: calc(var(--unit) * 22);
+}
+.orb {
+  width: calc(var(--unit) * 9);
+  height: calc(var(--unit) * 9);
+}
+.orb ~ .orb,
+.side + .side .orb {
+  width: calc(var(--unit) * 6.75);
+  height: calc(var(--unit) * 6.75);
+}
+.orb ~ .orb ~ .orb {
+  width: calc(var(--unit) * 4.5);
+  height: calc(var(--unit) * 4.5);
+}
+@media (max-width: 1439px) {
+  .scene {
+    --unit: 3px;
+  }
+  .orb ~ .orb ~ .orb,
+  .side + .side .orb {
+    display: none;
+  }
+}
+/* Without margins the scene keeps to the very corners, small enough to pass over a card's edge only. */
+@media (max-width: 1279px) {
+  .scene {
+    --unit: 2px;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .side {
+    width: auto;
+    gap: 4px;
+    padding-left: 6px;
+  }
+  .side + .side {
+    padding-right: 6px;
+  }
+  .side > .bank {
+    width: 80px;
+  }
+}
+@media (max-width: 760px) {
+  .orb ~ .orb {
+    display: none;
+  }
+}
+
+/* The switch: the theme control's circle, tinted with ice while the look is on. */
+.toggleWrap {
+  position: relative;
+  display: inline-flex;
+}
+.toggle svg {
+  transition: transform 0.4s cubic-bezier(0.22, 1, 0.36, 1);
+}
+button.toggle.toggle[data-on='true'] {
+  background: rgb(10 108 245 / 0.08);
+  box-shadow: inset 0 0 0 1px rgb(10 108 245 / 0.24);
+  color: var(--primary-text);
+}
+button.toggle.toggle[data-on='false'] {
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+:global(.dark) button.toggle.toggle[data-on='true'] {
+  background: rgb(112 176 255 / 0.14);
+  box-shadow: inset 0 0 0 1px rgb(112 176 255 / 0.32);
+}
+/* Before the page takes over, the server's switch already looks the way the visitor left it. */
+:global(html[data-xmas='off']) button.toggle.toggle[data-on='true'] {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--border);
+  color: var(--color-fd-muted-foreground);
+}
+.tooltip {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 50;
+  padding: 6px 10px;
+  border: 1px solid var(--panel-edge);
+  border-radius: 10px;
+  background: linear-gradient(var(--panel-face-from), var(--panel-face-to));
+  box-shadow: var(--panel-shadow);
+  color: var(--foreground);
+  font-size: 0.75rem;
+  line-height: 1.4;
+  white-space: nowrap;
+  pointer-events: none;
+  visibility: hidden;
+  opacity: 0;
+  transform: translateY(-3px);
+  transition:
+    opacity 0.15s,
+    transform 0.15s,
+    visibility 0.15s;
+}
+.toggle:focus-visible + .tooltip {
+  visibility: visible;
+  opacity: 1;
+  transform: none;
+}
+@media (hover: hover) {
+  .toggle:hover svg {
+    transform: rotate(30deg);
+  }
+  .toggle:hover + .tooltip {
+    visibility: visible;
+    opacity: 1;
+    transform: none;
+    transition-delay: 0.25s;
+  }
+}
+.floating {
+  position: absolute;
+  top: 28px;
+  right: 0;
+  z-index: 2;
+}
+@media (max-width: 760px) {
+  .floating {
+    top: 12px;
+  }
+}
+@media (min-width: 1024px) {
+  .floating {
+    display: none;
+  }
+}
+
+/* The yearly badge. Its height stays within the title's line, so it never pushes a card taller. */
+.badge {
+  --face: rgb(247 250 252 / 0.86);
+  --edge: rgb(102 142 136 / 0.46);
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: 21px;
+  padding: 0 9px 0 6px;
+  border: 1px solid var(--edge);
+  border-radius: 7px;
+  background: var(--face);
+  color: #3b6ea5;
+  font-size: 0.72rem;
+  line-height: 1;
+  white-space: nowrap;
+}
+.badge small {
+  font: 500 0.6rem / 1 var(--font-mono, monospace);
+  letter-spacing: 0.05em;
+  color: #53677c;
+}
+.badge b {
+  font-weight: 500;
+  color: #1e2944;
+}
+.badge[data-icon='pine'] {
+  color: #2b6b5c;
+}
+.badge[data-icon='sparkle'] {
+  color: #9a7b3b;
+}
+:global(.dark) .badge {
+  --face: rgb(24 36 52 / 0.78);
+  --edge: rgb(148 202 194 / 0.34);
+  color: #8ebef5;
+}
+:global(.dark) .badge small {
+  color: #8fa1be;
+}
+:global(.dark) .badge b {
+  color: #dfe7f7;
+}
+:global(.dark) .badge[data-icon='pine'] {
+  color: #84d1be;
+}
+:global(.dark) .badge[data-icon='sparkle'] {
+  color: #ddc282;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sky,
+  .snow,
+  .scene {
+    animation: none;
+  }
+  .scene,
+  .toggle svg,
+  .tooltip {
+    transition: none;
+  }
+}
+@media print {
+  .backdrop {
+    display: none;
+  }
+}

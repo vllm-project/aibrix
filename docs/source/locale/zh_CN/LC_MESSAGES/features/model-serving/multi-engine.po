@@ -480,7 +480,7 @@ msgstr "``http_requests_total``"
 
 #: ../../source/features/model-serving/multi-engine.rst:132
 msgid "``http_requests_total`` (pod-wide sum across all methods, statuses and handlers)"
-msgstr "``http_requests_total``（跨所有方法、状态和处理程序的 Pod 总和）"
+msgstr "``http_requests_total`` （跨所有方法、状态和处理程序的 Pod 总和）"
 
 #: ../../source/features/model-serving/multi-engine.rst:136
 msgid "``num_preemptions_total``"

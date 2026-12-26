@@ -18,47 +18,47 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Generated-By: Babel 2.17.0\n"
 
-#: ../../source/index.rst:65
+#: ../../source/index.rst:67
 msgid "Getting Started"
 msgstr "快速开始"
 
-#: ../../source/index.rst:76
+#: ../../source/index.rst:78
 msgid "Architecture"
 msgstr "架构"
 
-#: ../../source/index.rst:87
+#: ../../source/index.rst:89
 msgid "Request Routing"
 msgstr "请求路由"
 
-#: ../../source/index.rst:99
+#: ../../source/index.rst:102
 msgid "Model Management"
 msgstr "模型管理"
 
-#: ../../source/index.rst:111
+#: ../../source/index.rst:114
 msgid "Scaling & Efficiency"
 msgstr "扩缩容与效率"
 
-#: ../../source/index.rst:119
+#: ../../source/index.rst:122
 msgid "Batch Inference"
 msgstr "批量推理"
 
-#: ../../source/index.rst:127
+#: ../../source/index.rst:130
 msgid "Benchmark"
 msgstr "基准测试"
 
-#: ../../source/index.rst:134
+#: ../../source/index.rst:137
 msgid "Development"
 msgstr "开发"
 
-#: ../../source/index.rst:141
+#: ../../source/index.rst:144
 msgid "Production Readiness"
 msgstr "生产就绪"
 
-#: ../../source/index.rst:151
+#: ../../source/index.rst:153
 msgid "Integrations"
 msgstr "集成"
 
-#: ../../source/index.rst:157
+#: ../../source/index.rst:159
 msgid "Community"
 msgstr "社区"
 
@@ -87,12 +87,9 @@ msgstr "主要特性："
 
 #: ../../source/index.rst:14
 msgid ""
-"**LLM Gateway and Routing**: OpenAI-compatible gateway that routes by "
-"live engine state, with prefix-cache-aware, load-aware, and P/D routing, "
-"plus session affinity for agentic workloads."
-msgstr ""
-"**LLM 网关与路由** ：兼容 OpenAI 的网关，根据引擎实时状态进行路由，支持前缀缓存感知、负载感知和 P/D "
-"路由，并为智能体工作负载提供会话亲和性。"
+"**LLM Gateway and Routing**: Accept requests via an OpenAI-compatible "
+"API and route them by model name and policy."
+msgstr "**LLM 网关与路由** ：通过兼容 OpenAI 的接口接收请求，按模型名称和路由策略分发流量。"
 
 #: ../../source/index.rst:15
 msgid ""
@@ -102,9 +99,9 @@ msgstr "**多引擎支持** ：在同一个网关后并行服务 vLLM、SGLang�
 
 #: ../../source/index.rst:16
 msgid ""
-"**High-Density LoRA Management**: Streamlined support for lightweight, "
-"low-rank adaptations of models."
-msgstr "**高密度 LoRA 管理** ：简化对轻量低秩模型适配（LoRA）的支持。"
+"**High-Density LoRA Management**: Share one base model across tasks and "
+"load or unload LoRA adapters on demand."
+msgstr "**高密度 LoRA 管理** ：多个任务共享一个基础模型，按需加载和卸载 LoRA 适配器。"
 
 #: ../../source/index.rst:17
 msgid ""
@@ -121,9 +118,9 @@ msgstr "**分布式推理** ：通过 StormService 部署多节点推理，支�
 
 #: ../../source/index.rst:19
 msgid ""
-"**LLM App-Tailored Autoscaler**: Dynamically scale inference resources "
-"based on real-time demand."
-msgstr "**面向 LLM 应用的自动扩缩容** ：根据实时需求动态调整推理资源。"
+"**LLM App-Tailored Autoscaler**: Scale inference replicas "
+"automatically based on queue depth or KV cache usage."
+msgstr "**面向 LLM 应用的自动扩缩容** ：根据排队请求数、KV 缓存使用率等指标，自动增减推理服务的副本数。"
 
 #: ../../source/index.rst:20
 msgid ""
@@ -145,93 +142,104 @@ msgstr "**GPU 硬件故障检测** ：主动发现 GPU 硬件问题。"
 
 #: ../../source/index.rst:23
 msgid ""
-"**KVCache Offloading and Cross-Engine KV Reuse**: High-Performance "
-"KVCache offloading framework supporting both naive KV offloading and "
-"cross-engine KV reuse."
-msgstr "**KVCache 卸载与跨引擎 KV 复用** ：高性能 KVCache 卸载框架，同时支持基础 KV 卸载和跨引擎 KV 复用。"
+"**KVCache Offloading and Cross-Engine KV Reuse**: Offload KV cache to "
+"host memory or distributed storage to reduce GPU memory pressure."
+msgstr "**KVCache 卸载与跨引擎 KV 复用** ：将 KV 缓存卸载到主机内存或分布式存储，缓解 GPU 显存压力。"
 
 #: ../../source/index.rst:24
+msgid ""
+"**Prefill-Decode Disaggregation (PD)**: Deploy prefill and decode "
+"separately so each stage can scale independently."
+msgstr "**Prefill/Decode 分离（PD）** ：将预填充和解码分开部署，让两个阶段按需独立扩缩容。"
+
+#: ../../source/index.rst:25
+msgid ""
+"**Multi-Modal Serving**: Chat with text and images, convert between "
+"text and speech, and generate images and videos."
+msgstr "**多模态服务** ：支持图文对话、语音合成与转写、图像生成和视频生成。"
+
+#: ../../source/index.rst:26
 msgid ""
 "**Benchmark Tool**: A tool for measuring inference performance and "
 "resource efficiency."
 msgstr "**基准测试工具** ：用于衡量推理性能和资源效率。"
 
-#: ../../source/index.rst:27
+#: ../../source/index.rst:29
 msgid "Where to start"
 msgstr "从哪里开始"
 
-#: ../../source/index.rst:32
+#: ../../source/index.rst:34
 msgid "Beginner"
 msgstr "入门"
 
-#: ../../source/index.rst:35
+#: ../../source/index.rst:37
 msgid "New to AIBrix. Get one model serving."
 msgstr "刚接触 AIBrix。先跑起来一个模型服务。"
 
-#: ../../source/index.rst:37
+#: ../../source/index.rst:39
 msgid ":doc:`getting_started/overview`"
 msgstr ":doc:`getting_started/overview`"
 
-#: ../../source/index.rst:38
+#: ../../source/index.rst:40
 msgid ":doc:`getting_started/quickstart`"
 msgstr ":doc:`getting_started/quickstart`"
 
-#: ../../source/index.rst:39
+#: ../../source/index.rst:41
 msgid ":doc:`getting_started/installation/installation`"
 msgstr ":doc:`getting_started/installation/installation`"
 
-#: ../../source/index.rst:40
+#: ../../source/index.rst:42
 msgid ":doc:`features/gateway-routing/gateway-plugins`"
 msgstr ":doc:`features/gateway-routing/gateway-plugins`"
 
-#: ../../source/index.rst:42
+#: ../../source/index.rst:44
 msgid "Intermediate"
 msgstr "进阶"
 
-#: ../../source/index.rst:45
+#: ../../source/index.rst:47
 msgid "Serving works. Make it efficient."
 msgstr "服务已经跑起来。接下来把它做得更高效。"
 
-#: ../../source/index.rst:47
+#: ../../source/index.rst:49
 msgid ":doc:`features/scaling-performance/autoscaling/autoscaling`"
 msgstr ":doc:`features/scaling-performance/autoscaling/autoscaling`"
 
-#: ../../source/index.rst:48
+#: ../../source/index.rst:50
 msgid ":doc:`features/model-serving/lora-dynamic-loading`"
 msgstr ":doc:`features/model-serving/lora-dynamic-loading`"
 
-#: ../../source/index.rst:49
+#: ../../source/index.rst:51
 msgid ":doc:`features/scaling-performance/kvcache-offloading`"
 msgstr ":doc:`features/scaling-performance/kvcache-offloading`"
 
-#: ../../source/index.rst:50
+#: ../../source/index.rst:52
 msgid ":doc:`production/observability`"
 msgstr ":doc:`production/observability`"
 
-#: ../../source/index.rst:52
+#: ../../source/index.rst:54
 msgid "Advanced"
 msgstr "高级"
 
-#: ../../source/index.rst:55
+#: ../../source/index.rst:57
 msgid "Scale, cost, and latency targets."
 msgstr "规模、成本与延迟目标。"
 
-#: ../../source/index.rst:57
+#: ../../source/index.rst:59
 msgid ":doc:`features/gateway-routing/pd-disaggregation`"
 msgstr ":doc:`features/gateway-routing/pd-disaggregation`"
 
-#: ../../source/index.rst:58
+#: ../../source/index.rst:60
 msgid ":doc:`features/model-serving/multi-node-inference`"
 msgstr ":doc:`features/model-serving/multi-node-inference`"
 
-#: ../../source/index.rst:59
+#: ../../source/index.rst:61
 msgid ":doc:`features/model-serving/heterogeneous-gpu`"
 msgstr ":doc:`features/model-serving/heterogeneous-gpu`"
 
-#: ../../source/index.rst:60
+#: ../../source/index.rst:62
 msgid ":doc:`production/model-deployment`"
 msgstr ":doc:`production/model-deployment`"
 
-#: ../../source/index.rst:63
+#: ../../source/index.rst:65
 msgid "Documentation"
 msgstr "文档"

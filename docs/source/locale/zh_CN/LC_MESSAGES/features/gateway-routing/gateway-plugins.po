@@ -2791,7 +2791,7 @@ msgstr "通过 vLLM Semantic Router ext_proc 过滤器按主题路由。"
 
 #: ../../source/features/gateway-routing/gateway-plugins.rst:1296
 msgid "Multi-modal serving and sticky video job routing."
-msgstr "多模态服务与粘滞视频任务路由。"
+msgstr "多模态服务与视频任务亲和性路由。"
 
 #: ../../source/features/gateway-routing/gateway-plugins.rst:1298
 msgid "Delegating replica selection to an operator-run decision service."

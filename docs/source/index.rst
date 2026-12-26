@@ -11,16 +11,18 @@ AIBrix delivers a cloud-native solution optimized for deploying, managing, and s
 
 Key features:
 
-- **LLM Gateway and Routing**: OpenAI-compatible gateway that routes by live engine state, with prefix-cache-aware, load-aware, and P/D routing, plus session affinity for agentic workloads.
+- **LLM Gateway and Routing**: Accept requests via an OpenAI-compatible API and route them by model name and policy.
 - **Multi-Engine Support**: Serve vLLM, SGLang, TensorRT-LLM, and xLLM side by side behind one gateway.
-- **High-Density LoRA Management**: Streamlined support for lightweight, low-rank adaptations of models.
+- **High-Density LoRA Management**: Share one base model across tasks and load or unload LoRA adapters on demand.
 - **Model Lifecycle**: Declare models with ModelClaim, and preload images and weights onto nodes with ModelWarmup for faster scale-up.
 - **Distributed Inference**: Multi-node inference deployments with StormService, scaling large workloads across nodes.
-- **LLM App-Tailored Autoscaler**: Dynamically scale inference resources based on real-time demand.
+- **LLM App-Tailored Autoscaler**: Scale inference replicas automatically based on queue depth or KV cache usage.
 - **Unified AI Runtime**: A versatile sidecar enabling metric standardization, model downloading, and management.
 - **Heterogeneous-GPU Inference**: Cost-effective SLO-driven LLM inference using heterogeneous GPUs.
 - **GPU Hardware Failure Detection**: Proactive detection of GPU hardware issues.
-- **KVCache Offloading and Cross-Engine KV Reuse**: High-Performance KVCache offloading framework supporting both naive KV offloading and cross-engine KV reuse.
+- **KVCache Offloading and Cross-Engine KV Reuse**: Offload KV cache to host memory or distributed storage to reduce GPU memory pressure.
+- **Prefill-Decode Disaggregation (PD)**: Deploy prefill and decode separately so each stage can scale independently.
+- **Multi-Modal Serving**: Chat with text and images, convert between text and speech, and generate images and videos.
 - **Benchmark Tool**: A tool for measuring inference performance and resource efficiency.
 
 Where to start

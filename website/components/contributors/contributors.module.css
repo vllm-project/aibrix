@@ -1,0 +1,1260 @@
+/*
+ * Copyright (c) 2026 OceanBase.
+ * Adapted from oceanbase/powercontext (ad2c76df) for AIBrix contributors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* The contributor pages are a gallery for the cards: quiet surfaces, hairline borders and one accent. */
+.main,
+.profile {
+  --ink: var(--color-fd-foreground);
+  --quiet: var(--color-fd-muted-foreground);
+  --line: color-mix(in srgb, var(--color-fd-foreground) 12%, transparent);
+  --line-strong: color-mix(in srgb, var(--color-fd-foreground) 24%, transparent);
+  --surface: color-mix(in srgb, var(--color-fd-foreground) 3.5%, transparent);
+  --surface-raised: color-mix(in srgb, var(--color-fd-foreground) 7%, transparent);
+  --iris: #3d50b0;
+  --iris-glow: #7f8fe033;
+  --gold: #8f7744;
+  --halo: radial-gradient(60% 62% at 50% 44%, #aab6ee3d, transparent 72%);
+  --floor: #1b25501f;
+  --mono: var(--font-mono, ui-monospace, monospace);
+  position: relative;
+  width: min(100% - 32px, 1120px);
+  margin: 0 auto;
+  padding: 40px 0 72px;
+  color: var(--ink);
+}
+:global(.dark) .main,
+:global(.dark) .profile {
+  --iris: #8da0ff;
+  --iris-glow: #8da0ff2e;
+  --gold: #c9b58a;
+  --halo: radial-gradient(60% 62% at 50% 44%, #3a48a84d, transparent 72%);
+  --floor: #000000a6;
+}
+.profile {
+  max-width: 760px;
+}
+.eyebrow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 0;
+  font: 500 0.72rem / 1 var(--mono);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--quiet);
+}
+/* Narrow screens keep the seasonal switch in this row's right corner. */
+@media (max-width: 1023px) {
+  .besideSwitch {
+    padding-right: 48px;
+  }
+}
+/* Each figure stays whole on its line; a dot separates it from the one before. */
+.eyebrow > span {
+  white-space: nowrap;
+}
+.eyebrow > span + span::before {
+  content: '·';
+  margin: 0 0.8em;
+}
+.main h1,
+.profile h1 {
+  font: 500 clamp(2.4rem, 5vw, 3.6rem) / 1.04 var(--font-display, Georgia, serif);
+  letter-spacing: -0.015em;
+  margin: 18px 0 14px;
+  overflow-wrap: anywhere;
+}
+.lead {
+  max-width: 46ch;
+  font-size: 1.05rem;
+  line-height: 1.55;
+  color: var(--quiet);
+}
+.main p,
+.profile p {
+  overflow-wrap: anywhere;
+}
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Search and role filter. */
+.command {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin: 36px 0 0;
+}
+.search {
+  flex: 1 1 320px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 46px;
+  padding: 0 12px 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--quiet);
+  transition:
+    border-color 0.18s,
+    box-shadow 0.18s,
+    background 0.18s;
+}
+.search:hover {
+  border-color: var(--line-strong);
+}
+.search:focus-within {
+  border-color: var(--iris);
+  box-shadow: 0 0 0 4px var(--iris-glow);
+  background: var(--surface-raised);
+  color: var(--ink);
+}
+.search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 0.95rem;
+}
+.search input::placeholder {
+  color: var(--quiet);
+}
+.search kbd,
+.clear {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  font: 500 0.75rem / 1 var(--mono);
+  color: var(--quiet);
+}
+.clear {
+  cursor: pointer;
+  background: var(--surface-raised);
+}
+.clear:hover {
+  color: var(--ink);
+  border-color: var(--line-strong);
+}
+.roles {
+  display: flex;
+  flex-wrap: wrap;
+  padding: 4px;
+  gap: 2px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+.roles button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 9px;
+  font-size: 0.875rem;
+  line-height: 1;
+  white-space: nowrap;
+  color: var(--quiet);
+  cursor: pointer;
+  transition:
+    background 0.18s,
+    color 0.18s;
+}
+.roles button span {
+  font: 500 0.72rem / 1 var(--mono);
+  opacity: 0.75;
+}
+.roles button:hover {
+  color: var(--ink);
+}
+.roles button[aria-pressed='true'] {
+  background: var(--surface-raised);
+  color: var(--ink);
+  box-shadow: 0 0 0 1px var(--line-strong);
+}
+.roles button[data-role='Emeritus'][aria-pressed='true'],
+.roles button[data-role='Maintainer'][aria-pressed='true'] {
+  color: var(--gold);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--gold) 55%, transparent);
+}
+
+/* The deck: no box, only light behind the cards and a shadow on the floor beneath them. */
+.deck {
+  position: relative;
+  margin: 12px calc(50% - 50vw) 0;
+  padding: 28px 0 8px;
+  overflow-x: clip;
+  text-align: center;
+  scroll-margin-top: 80px;
+}
+.deck::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 18%;
+  background: var(--halo);
+  pointer-events: none;
+}
+/* The layout switch: a frosted capsule with a block that slides under the chosen mode. */
+.modes {
+  position: relative;
+  display: inline-flex;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  backdrop-filter: blur(12px);
+}
+.modePill {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 0;
+  border-radius: 999px;
+  background: var(--surface-raised);
+  box-shadow: 0 0 0 1px var(--line-strong);
+  transition:
+    transform 0.36s cubic-bezier(0.22, 1, 0.36, 1),
+    width 0.36s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.modes button {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 14px;
+  border-radius: 999px;
+  font-size: 0.84rem;
+  line-height: 1;
+  white-space: nowrap;
+  color: var(--quiet);
+  cursor: pointer;
+  transition: color 0.2s;
+}
+.modes button:focus:not(:focus-visible) {
+  outline: none;
+}
+.modes button:focus-visible {
+  outline: 2px solid var(--iris);
+  outline-offset: 1px;
+}
+.modes button:hover,
+.modes button[aria-pressed='true'] {
+  color: var(--ink);
+}
+.modes kbd {
+  font: 500 0.66rem / 1 var(--mono);
+  opacity: 0.55;
+}
+.fan {
+  display: grid;
+  place-items: center;
+  position: relative;
+  isolation: isolate;
+  perspective: 1800px;
+  padding: 60px 0 54px;
+  touch-action: pan-y;
+  user-select: none;
+  cursor: grab;
+  transition: padding 0.46s cubic-bezier(0.22, 1, 0.36, 1);
+}
+/* Filed cards rise behind the one in front, so the stage makes a little room above it. */
+.fan[data-mode='file'] {
+  padding-top: 112px;
+}
+.fan:active {
+  cursor: grabbing;
+}
+/* Every card in reach keeps its element as the deck moves; a spring writes its place each frame. */
+.slot {
+  position: relative;
+  grid-area: 1/1;
+  width: min(50%, 560px, 100vw - 48px);
+  min-width: 0;
+  will-change: transform, opacity;
+}
+.neighbor {
+  display: block;
+  width: 100%;
+  aspect-ratio: 23/13;
+  border: 0;
+  padding: 0;
+  background: none;
+  border-radius: 2.4% / 4.3%;
+  overflow: hidden;
+  cursor: pointer;
+  box-shadow: 0 18px 30px -18px var(--floor);
+}
+/* Cards never turn translucent as they recede; a veil of the page color dims them instead. */
+.depthScrim {
+  position: absolute;
+  inset: 0;
+  aspect-ratio: 23/13;
+  border-radius: 2.4% / 4.3%;
+  background: rgb(248 247 243);
+  opacity: var(--scrim, 0);
+  pointer-events: none;
+}
+:global(.dark) .depthScrim {
+  background: rgb(8 10 18);
+}
+
+/* The scrubber: a hairline of brushed metal with a small capsule riding on it. */
+.scrub {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  margin-top: 4px;
+}
+.scrub input {
+  appearance: none;
+  width: min(280px, 56%);
+  height: 22px;
+  background: transparent;
+  cursor: pointer;
+}
+.scrub input::-webkit-slider-runnable-track {
+  height: 2px;
+  border-radius: 2px;
+  background: linear-gradient(
+    to right,
+    var(--iris) calc(var(--progress) * 100%),
+    var(--line-strong) calc(var(--progress) * 100%)
+  );
+}
+.scrub input::-moz-range-track {
+  height: 2px;
+  border-radius: 2px;
+  background: var(--line-strong);
+}
+.scrub input::-moz-range-progress {
+  height: 2px;
+  background: var(--iris);
+}
+.scrub input::-webkit-slider-thumb {
+  appearance: none;
+  width: 22px;
+  height: 10px;
+  margin-top: -4px;
+  border-radius: 6px;
+  border: 1px solid var(--line-strong);
+  background: var(--color-fd-background);
+  box-shadow:
+    inset 0 0 0 2px var(--color-fd-background),
+    inset 0 0 0 6px var(--iris),
+    0 2px 6px var(--floor);
+}
+.scrub input::-moz-range-thumb {
+  width: 20px;
+  height: 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line-strong);
+  background: var(--iris);
+}
+.scrub input:focus-visible {
+  outline: 2px solid var(--iris);
+  outline-offset: 4px;
+  border-radius: 6px;
+}
+.scrub output {
+  font: 500 0.75rem / 1 var(--mono);
+  letter-spacing: 0.08em;
+  color: var(--quiet);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Controls share one look: frosted, hairline-bordered, grouped where they belong together. */
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 10px;
+  margin: 18px 0 8px;
+}
+.deck .controls {
+  padding: 0 16px;
+}
+.controlPair {
+  display: contents;
+}
+.controls button.flipButton {
+  display: inline-grid;
+  place-items: center;
+}
+.flipFace {
+  grid-area: 1 / 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+.flipFace[data-hidden='true'] {
+  visibility: hidden;
+}
+.group {
+  display: flex;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  backdrop-filter: blur(10px);
+  overflow: hidden;
+}
+.group button + button {
+  border-left: 1px solid var(--line);
+}
+.controls button,
+.controls a,
+.empty button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 16px;
+  font-size: 0.875rem;
+  white-space: nowrap;
+  color: var(--ink);
+  cursor: pointer;
+  transition:
+    background 0.18s,
+    border-color 0.18s,
+    color 0.18s;
+}
+.controls > button,
+.controls > a,
+.controlPair > button,
+.controlPair > a,
+.empty button {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  backdrop-filter: blur(10px);
+}
+.controls button:hover:not(:disabled),
+.controls a:hover,
+.empty button:hover {
+  background: var(--surface-raised);
+}
+.controls > button:hover:not(:disabled),
+.controls > a:hover,
+.controlPair > button:hover:not(:disabled),
+.controlPair > a:hover {
+  border-color: var(--line-strong);
+}
+.controls button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.controls button:focus-visible,
+.controls a:focus-visible,
+.roles button:focus-visible,
+.neighbor:focus-visible,
+.pager button:focus-visible,
+.roster button:focus-visible,
+.roster a:focus-visible {
+  outline: 2px solid var(--iris);
+  outline-offset: 2px;
+}
+.controls .accent {
+  border-color: color-mix(in srgb, var(--iris) 45%, transparent);
+  color: var(--iris);
+}
+.controls .accent:hover:not(:disabled) {
+  border-color: var(--iris);
+  background: var(--iris-glow);
+}
+.status:not(:empty) {
+  text-align: center;
+  font-size: 0.85rem;
+  color: var(--quiet);
+}
+.empty {
+  display: grid;
+  justify-items: center;
+  gap: 16px;
+  margin: 72px 0;
+  color: var(--quiet);
+}
+
+/* The roster: a page of twelve at a time. */
+.roster {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  margin-top: 40px;
+  scroll-margin-top: 88px;
+}
+.roster article {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  padding: 18px 20px 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+  transition:
+    border-color 0.2s,
+    background 0.2s;
+}
+.roster article:hover {
+  border-color: var(--line-strong);
+  background: var(--surface-raised);
+}
+.roster header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.portrait {
+  position: relative;
+  flex: none;
+}
+.roster header img {
+  flex: none;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  box-shadow: 0 0 0 1px var(--line);
+}
+.roster header div {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+.roster small,
+.profileHead .eyebrow {
+  word-spacing: -0.32em;
+}
+.roster small {
+  font: 500 0.7rem / 1 var(--mono);
+  letter-spacing: 0.08em;
+  color: var(--quiet);
+}
+.roster strong {
+  font-size: 1.02rem;
+  font-weight: 600;
+  line-height: 1.2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.roster em,
+.tag {
+  flex: none;
+  padding: 4px 8px;
+  border: 1px solid color-mix(in srgb, var(--gold) 50%, transparent);
+  border-radius: 6px;
+  font: 500 0.66rem / 1 var(--mono);
+  font-style: normal;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--gold);
+}
+.title {
+  font-size: 0.9rem;
+  color: var(--quiet);
+}
+.titleRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+.roster ul {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.roster li a {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+  font-size: 0.875rem;
+}
+.roster li span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.roster li a:hover span {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.roster code,
+.history code {
+  flex: none;
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  font: 500 0.7rem / 1.3 var(--mono);
+  color: var(--quiet);
+}
+.roster footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  font-size: 0.78rem;
+  color: var(--quiet);
+}
+.roster footer nav {
+  display: flex;
+  gap: 14px;
+}
+.roster footer button,
+.roster footer a {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  color: var(--ink);
+  opacity: 0.82;
+}
+.roster footer button:hover,
+.roster footer a:hover {
+  opacity: 1;
+  color: var(--iris);
+}
+.pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  margin-top: 24px;
+  font-size: 0.82rem;
+  color: var(--quiet);
+}
+.pager div {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.pager button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 34px;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  cursor: pointer;
+}
+.pager button:hover:not(:disabled) {
+  background: var(--surface-raised);
+}
+.pager button[aria-current='page'] {
+  border-color: var(--line-strong);
+  background: var(--surface-raised);
+}
+.pager button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+/* The card itself: a plate standing on a plinth, with its shadow on the floor below. */
+.plinth {
+  position: relative;
+}
+.stage,
+.neighbor {
+  cursor: pointer;
+}
+.stage {
+  position: relative;
+  display: block;
+  width: 100%;
+  aspect-ratio: 23/13;
+  perspective: 1400px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  --t: 0px;
+  transition: scale 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.stage:active {
+  scale: 0.985;
+}
+.turn,
+.face,
+.edge {
+  position: absolute;
+  inset: 0;
+  display: block;
+  border-radius: 2.4% / 4.3%;
+}
+.turn {
+  transform-style: preserve-3d;
+}
+/* Seven slices between the two faces give the plate its thickness; one light colors them all. */
+.edge {
+  background: var(--edge, #8b93ad);
+  transform: translateZ(calc(var(--t) * var(--z)));
+  pointer-events: none;
+}
+.face {
+  backface-visibility: hidden;
+  overflow: hidden;
+  transform: translateZ(var(--t));
+}
+.face[data-side='back'] {
+  transform: rotateY(180deg) translateZ(var(--t));
+}
+/* A holographic rim follows the card's tilt, leaving the portrait and type clear. */
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .face[data-side='front']::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: conic-gradient(from calc(28deg + var(--ry, 0) * 9deg + var(--rx, 0) * 5deg)
+        at 74.2% 48.7%, #71ebff, #b096ff, #ffe2a2, #a3f3da, #71ebff);
+    mask-image: radial-gradient(circle at 74.2% 48.7%, transparent 17%, black 29%, transparent 35%);
+    mix-blend-mode: color;
+    opacity: 0;
+    transition: opacity .35s;
+  }
+  .stage:hover .face[data-side='front']::after { opacity: .58; }
+}
+/* Only the face in view is drawn, so nothing of the other can show through in any browser. */
+.turn:not(.past) .face[data-side='back'],
+.turn.past .face[data-side='front'] {
+  visibility: hidden;
+}
+.plinth[data-solid='false'] .face {
+  transition:
+    opacity 0.25s,
+    visibility 0.25s;
+}
+.plinth[data-solid='false'] .turn:not(.past) .face[data-side='back'],
+.plinth[data-solid='false'] .turn.past .face[data-side='front'] {
+  opacity: 0;
+}
+/* A face turned from the light is shaded in the color of its metal, never in black. */
+.shade,
+.glare {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.shade {
+  background: #4a5376;
+  opacity: var(--dim, 0);
+}
+:global(.dark) .shade {
+  background: #060916;
+}
+/* One narrow streak of light crosses the face as it turns or leans. */
+.glare {
+  background: linear-gradient(
+    112deg,
+    transparent calc(var(--gx, 120%) - 14%),
+    #ffffff var(--gx, 120%),
+    transparent calc(var(--gx, 120%) + 14%)
+  );
+  opacity: var(--glare, 0);
+  mix-blend-mode: screen;
+  transition: opacity 0.2s;
+}
+:global(.dark) .glare {
+  background: linear-gradient(
+    112deg,
+    transparent calc(var(--gx, 120%) - 14%),
+    #b9c6ff var(--gx, 120%),
+    transparent calc(var(--gx, 120%) + 14%)
+  );
+}
+/* In flight the streak follows the turn frame by frame, with nothing easing it behind. */
+.turning .glare {
+  transition: none;
+}
+/* The shadow lies on the floor outside the plate, so the plate can never cut through it. */
+.ground {
+  position: absolute;
+  left: 6%;
+  right: 6%;
+  top: 100%;
+  height: 26px;
+  margin-top: -6px;
+  border-radius: 50%;
+  background: radial-gradient(closest-side, var(--floor), transparent);
+  filter: blur(calc(5px + var(--lift, 0) * 5px));
+  transform: scaleX(var(--sx, 1));
+  opacity: calc(1 - var(--lift, 0) * 0.36);
+  pointer-events: none;
+}
+/* Each face holds a light and a dark casting of the card; the page theme shows one of them. */
+.face :global(.contributor-card-light),
+.face :global(.contributor-card-dark),
+.neighbor :global(.contributor-card-light),
+.neighbor :global(.contributor-card-dark) {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.face :global(.contributor-card-dark),
+.neighbor :global(.contributor-card-dark),
+:global(.dark) .face :global(.contributor-card-light),
+:global(.dark) .neighbor :global(.contributor-card-light) {
+  display: none;
+}
+:global(.dark) .face :global(.contributor-card-dark),
+:global(.dark) .neighbor :global(.contributor-card-dark) {
+  display: block;
+}
+
+/* A contributor's own page: the card on the same stage, then the record of what they did. */
+.backlink {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.875rem;
+  color: var(--quiet);
+}
+.backlink:hover {
+  color: var(--ink);
+}
+.cardBlock {
+  position: relative;
+  margin: 20px calc(50% - 50vw) 0;
+  padding: 36px max(16px, calc(50vw - 380px)) 4px;
+  overflow-x: clip;
+}
+.cardBlock::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 24%;
+  background: var(--halo);
+  pointer-events: none;
+}
+.cardBlock > * {
+  position: relative;
+}
+.profileHead {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  margin-top: 28px;
+  padding-top: 28px;
+  border-top: 1px solid var(--line);
+}
+.profileHead h1 {
+  font-size: clamp(2rem, 4vw, 2.6rem);
+  margin: 12px 0 0;
+}
+.profileHead .eyebrow {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.profileHead a {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.875rem;
+  color: var(--quiet);
+}
+.profileHead a:hover {
+  color: var(--iris);
+}
+.summary {
+  margin-top: 10px;
+  color: var(--quiet);
+}
+.profile h2 {
+  scroll-margin-top: 80px;
+  font-size: 0.72rem;
+  font-family: var(--mono);
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--quiet);
+  margin: 40px 0 4px;
+}
+.history {
+  list-style: none;
+  padding: 0;
+  margin: 12px 0;
+}
+.history li {
+  border-top: 1px solid var(--line);
+}
+.history a {
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 12px;
+  padding: 12px 4px;
+  overflow-wrap: anywhere;
+  font-size: 0.93rem;
+  transition: background 0.18s;
+}
+.history a:hover {
+  background: var(--surface);
+}
+.history code {
+  justify-self: start;
+}
+.history time {
+  font: 500 0.75rem / 1 var(--mono);
+  color: var(--quiet);
+}
+
+/* The badge follows the text of the summary line on a contributor's own page. */
+.summary:has(> span) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
+/* The Christmas palette. Text turns cold and strong enough for the sky behind it, and every surface that
+   carries text becomes a pane of ice, dark or clear, that lets only a hint of the snow through. */
+:global(html[data-xmas='on']:not(.dark)) .main,
+:global(html[data-xmas='on']:not(.dark)) .profile {
+  --ink: #101b2d;
+  --quiet: #45556c;
+  --line: rgb(52 94 156 / 0.15);
+  --line-strong: rgb(46 86 150 / 0.3);
+  --surface: rgb(255 255 255 / 0.64);
+  --surface-raised: rgb(255 255 255 / 0.86);
+  --gold: #684f20;
+  --floor: rgb(22 46 98 / 0.3);
+  --halo: radial-gradient(56% 58% at 50% 44%, rgb(255 255 255 / 0.88), rgb(165 208 250 / 0.3) 46%, transparent 74%);
+  --hush: 244 250 255;
+  --hush-strength: 0.42;
+  --pane: rgb(255 255 255 / 0.8);
+  --plate: rgb(255 255 255 / 0.62);
+}
+:global(html.dark[data-xmas='on']) .main,
+:global(html.dark[data-xmas='on']) .profile {
+  --quiet: #cbd4e2;
+  --line: rgb(148 197 255 / 0.16);
+  --line-strong: rgb(148 197 255 / 0.34);
+  --surface: rgb(7 12 24 / 0.74);
+  --surface-raised: rgb(12 20 38 / 0.84);
+  --floor: rgb(2 6 16 / 0.78);
+  --halo: radial-gradient(60% 62% at 50% 44%, rgb(141 160 255 / 0.3), rgb(192 132 252 / 0.14) 48%, transparent 74%);
+  --hush: 3 8 18;
+  --hush-strength: 0.72;
+  --pane: var(--surface);
+  --plate: rgb(7 12 24 / 0.72);
+}
+/* A calm patch behind the title and lead. It scrolls with them, so the sky can stay as bright as it likes. */
+:global(html[data-xmas='on']) .main::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  top: -40px;
+  left: -260px;
+  /* The column starts 16px in, so this ends at the window's edge at most. */
+  width: min(1120px, 100vw + 244px);
+  height: 380px;
+  background: radial-gradient(
+    50% 50%,
+    rgb(var(--hush) / var(--hush-strength)),
+    rgb(var(--hush) / calc(var(--hush-strength) * 0.92)) 28%,
+    rgb(var(--hush) / calc(var(--hush-strength) * 0.7)) 50%,
+    rgb(var(--hush) / calc(var(--hush-strength) * 0.34)) 72%,
+    rgb(var(--hush) / calc(var(--hush-strength) * 0.1)) 88%,
+    transparent
+  );
+  pointer-events: none;
+}
+:global(html.dark[data-xmas='on']) .main h1 {
+  text-shadow:
+    0 2px 24px rgb(3 8 18 / 0.82),
+    0 0 36px rgb(56 189 248 / 0.14);
+}
+:global(html[data-xmas='on']) :is(.search, .roles, .modes, .group),
+:global(html[data-xmas='on']) :is(.controls, .controlPair) > :is(a, button):not(:hover),
+:global(html[data-xmas='on']) .roster article {
+  background: var(--pane);
+}
+:global(html[data-xmas='on']) .roster article:hover {
+  background: var(--surface-raised);
+}
+:global(html[data-xmas='on']:not(.dark)) :is(.search, .roles, .modes, .group),
+:global(html[data-xmas='on']:not(.dark)) :is(.controls, .controlPair) > :is(a, button):not(:hover),
+:global(html[data-xmas='on']:not(.dark)) .roster article {
+  border-color: rgb(120 166 222 / 0.4);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.92),
+    0 6px 20px -14px rgb(28 66 130 / 0.22);
+}
+:global(html[data-xmas='on']) .search:focus-within {
+  border-color: var(--iris);
+  background: var(--surface-raised);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--iris) 30%, transparent);
+}
+:global(html[data-xmas='on']:not(.dark)) .roster article:hover {
+  border-color: rgb(96 150 220 / 0.6);
+  background: rgb(255 255 255 / 0.92);
+}
+@media (min-width: 761px) {
+  :global(html[data-xmas='on']) :is(.roster article, .search, .roles) {
+    backdrop-filter: blur(8px);
+  }
+}
+/* Small print that would otherwise stand on the sky itself. The plate is a shadow, so it takes no room. */
+:global(html[data-xmas='on']) .scrub output,
+:global(html[data-xmas='on']) .pager > * {
+  border-radius: 4px;
+  background: var(--plate);
+  box-shadow: 0 0 0 6px var(--plate);
+}
+:global(html[data-xmas='on']) .history {
+  border-radius: 6px;
+  background: var(--plate);
+  box-shadow: 0 0 0 10px var(--plate);
+}
+:global(html[data-xmas='on']:not(.dark)) .depthScrim {
+  background: #eff6fe;
+}
+:global(html.dark[data-xmas='on']) .depthScrim {
+  background: rgb(5 10 22);
+}
+:global(html[data-xmas='on']:not(.dark)) .stage {
+  filter: drop-shadow(0 18px 26px rgb(38 82 156 / 0.2));
+}
+:global(html[data-xmas='on']:not(.dark)) .stage .face {
+  box-shadow:
+    inset 0 0 0 1px rgb(255 255 255 / 0.95),
+    0 0 0 1px rgb(120 166 222 / 0.55);
+}
+/* Phones skip the blur behind each pane, so the panes themselves are denser. */
+@media (max-width: 760px) {
+  :global(html[data-xmas='on']:not(.dark)) .main {
+    --pane: rgb(255 255 255 / 0.9);
+  }
+  :global(html.dark[data-xmas='on']) .main {
+    --surface: rgb(7 12 24 / 0.84);
+  }
+  :global(html[data-xmas='on']) .main::before {
+    top: -30px;
+    left: 50%;
+    width: 100vw;
+    height: 310px;
+    margin-left: -50vw;
+    background: linear-gradient(
+      180deg,
+      transparent,
+      rgb(var(--hush) / calc(var(--hush-strength) * 0.94)) 22%,
+      rgb(var(--hush) / calc(var(--hush-strength) * 0.94)) 66%,
+      transparent
+    );
+  }
+}
+
+/* The Christmas directory. Every addition is placed over the card, so none of them moves its text. */
+.winter article {
+  position: relative;
+}
+.winter article > :not(.frost) {
+  position: relative;
+}
+/* The hat rises above the portrait; only this layer, with the light and the watermark, is clipped. */
+.frost {
+  --corner: color-mix(in srgb, var(--iris) 42%, transparent);
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  border-radius: 13px;
+  color: var(--iris);
+  pointer-events: none;
+}
+.winter article[data-appointed] .frost {
+  --corner: color-mix(in srgb, var(--gold) 75%, transparent);
+  color: var(--gold);
+}
+.frost > svg {
+  position: absolute;
+  right: -20px;
+  bottom: -24px;
+  width: 112px;
+  height: 112px;
+  opacity: 0.13;
+  transition: transform 0.9s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.winter article:hover .frost > svg {
+  transform: rotate(20deg);
+}
+/* Four corner marks, after the registration marks around a seal. */
+.frost::before {
+  content: '';
+  position: absolute;
+  inset: 6px;
+  background:
+    linear-gradient(var(--corner), var(--corner)) 0 0 / 13px 1px,
+    linear-gradient(var(--corner), var(--corner)) 0 0 / 1px 13px,
+    linear-gradient(var(--corner), var(--corner)) 100% 0 / 13px 1px,
+    linear-gradient(var(--corner), var(--corner)) 100% 0 / 1px 13px,
+    linear-gradient(var(--corner), var(--corner)) 0 100% / 13px 1px,
+    linear-gradient(var(--corner), var(--corner)) 0 100% / 1px 13px,
+    linear-gradient(var(--corner), var(--corner)) 100% 100% / 13px 1px,
+    linear-gradient(var(--corner), var(--corner)) 100% 100% / 1px 13px;
+  background-repeat: no-repeat;
+}
+.frost::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(280px circle at var(--glow-x, 50%) var(--glow-y, 0), color-mix(in srgb, currentColor 16%, transparent), transparent 70%);
+  opacity: 0;
+  transition: opacity 0.24s;
+}
+.winter article[data-lit] .frost::after {
+  opacity: 1;
+}
+.hat {
+  position: absolute;
+  top: -15px;
+  right: -8px;
+  width: 38px;
+  height: 32px;
+  pointer-events: none;
+  filter: drop-shadow(0 1px 1px rgb(27 37 80 / 0.22));
+}
+.winter header em {
+  background: linear-gradient(color-mix(in srgb, var(--gold) 20%, transparent), color-mix(in srgb, var(--gold) 7%, transparent));
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.4);
+}
+:global(.dark) .winter header em {
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.12);
+}
+/* What the server drew stays hidden for a visitor who turned the look off, until the page removes it. */
+:global(html[data-xmas='off']) :is(.main, .profile) :global(.festive-only) {
+  display: none;
+}
+
+@media (max-width: 760px) {
+  .roster {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .slot {
+    width: min(78%, 100vw - 48px);
+  }
+  .fan[data-mode='file'] {
+    padding-top: 80px;
+  }
+  .roles {
+    width: 100%;
+  }
+  .roles button {
+    flex: 1;
+    padding: 0 6px;
+    font-size: 0.8rem;
+  }
+  .history a {
+    grid-template-columns: 1fr auto;
+  }
+  .history a span {
+    grid-column: 1/-1;
+    grid-row: 2;
+  }
+  .history time {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .main,
+  .profile {
+    padding-top: 24px;
+  }
+  .pager {
+    justify-content: center;
+  }
+}
+@media (max-width: 580px) {
+  .controls button,
+  .controls a {
+    padding: 0 12px;
+  }
+  .controlPair {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 10px;
+    width: 100%;
+  }
+  .profile .controls {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    max-width: 340px;
+    margin-inline: auto;
+  }
+  .profile .controls > .group {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+  .profile .controls > .group button {
+    flex: 1;
+    min-width: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .modePill,
+  .fan,
+  .glare,
+  .stage,
+  .frost > svg {
+    transition: none;
+  }
+}
+
+.source {
+  color: var(--quiet);
+  line-height: 1.6;
+  font-size: .875rem;
+}
+.source { margin: 32px auto 0; text-align: center; }
+.source a { color: var(--iris); }
+.source a:hover { text-decoration: underline; }
+.intro { margin-top: 14px; line-height: 1.65; }
