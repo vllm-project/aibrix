@@ -21,5 +21,7 @@ Security fixes do not need an issue labeled `triage/accepted` first. All other
 ## Credit
 
 We credit the first person to report an issue in the pull request or release
-notes. If you need a CVE, ask in the pull request, and we can publish a GitHub
-security advisory after the fix is merged. We do not offer a bug bounty.
+notes. If you need a CVE, submit the
+[GitHub advisory form](https://github.com/vllm-project/aibrix/security/advisories/new)
+after the fix is merged and link the pull request. We will review it and request
+the CVE. We do not offer a bug bounty.
