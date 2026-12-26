@@ -33,6 +33,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"github.com/vllm-project/aibrix/pkg/types"
+	"github.com/vllm-project/aibrix/pkg/utils"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -43,6 +44,17 @@ func newTestRunningRequestsClient(t *testing.T) *redis.Client {
 	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = client.Close() })
 	return client
+}
+
+func runningRequestsKey(namespace, name string) string {
+	return runningRequestsKeyForPodKey(utils.GeneratePodKey(namespace, name))
+}
+
+// readTestPodRunningRequests reads the test pod's live count; ok is false when the read has no
+// count for it and callers would use the local one.
+func readTestPodRunningRequests(store *Store) (count int64, ok bool) {
+	count, ok = store.readPodsRunningRequests([]*v1.Pod{newTestPod(0).Pod})[utils.GeneratePodKey(testNamespace, testPodName)]
+	return count, ok
 }
 
 type admitScriptHook struct {
@@ -189,7 +201,7 @@ func TestDecrPodRunningRequests_NoOpWhenKeyMissing(t *testing.T) {
 // seedLiveGateway marks runningRequestsGatewayInstanceID (this test process's own
 // identity) as live in the liveness ZSET for tests verifying gateway liveness tracking.
 // Note that runningRequestsAdmitScript always considers selfField live regardless of
-// whether it is in the ZSET, matching overlaySelfRunningRequests on the read side.
+// whether it is in the ZSET, as sumLiveRunningRequests does on the read side for a cached pod.
 func seedLiveGateway(t *testing.T, client *redis.Client) {
 	t.Helper()
 	require.NoError(t, client.ZAdd(context.Background(), runningRequestsGatewaysKey,
@@ -205,20 +217,17 @@ func TestAdmitRunningRequest_AdmitsUnderLimitThenRejects(t *testing.T) {
 	store := &Store{redisClient: client}
 	seedLiveGateway(t, client)
 
-	admitted, counted, running := store.admitRunningRequest(testNamespace, testPodName, 2, 0)
+	admitted, counted := store.admitRunningRequest(testNamespace, testPodName, 2, 0)
 	require.True(t, admitted)
 	require.True(t, counted)
-	require.EqualValues(t, 0, running)
 
-	admitted, counted, running = store.admitRunningRequest(testNamespace, testPodName, 2, 0)
+	admitted, counted = store.admitRunningRequest(testNamespace, testPodName, 2, 0)
 	require.True(t, admitted)
 	require.True(t, counted)
-	require.EqualValues(t, 1, running)
 
-	admitted, counted, running = store.admitRunningRequest(testNamespace, testPodName, 2, 0)
+	admitted, counted = store.admitRunningRequest(testNamespace, testPodName, 2, 0)
 	require.False(t, admitted, "a request must be rejected once the live sum reaches the limit")
 	require.False(t, counted)
-	require.EqualValues(t, 2, running)
 
 	key := runningRequestsKey(testNamespace, testPodName)
 	val, err := client.HGet(ctx, key, runningRequestsGatewayInstanceID).Result()
@@ -227,7 +236,7 @@ func TestAdmitRunningRequest_AdmitsUnderLimitThenRejects(t *testing.T) {
 }
 
 // A dead gateway's leaked field must not count against the cap -- same live-only
-// summing semantics as sumLiveFields/readPodRunningRequests.
+// summing semantics as readPodsRunningRequests.
 func TestAdmitRunningRequest_OnlyCountsLiveGateways(t *testing.T) {
 	client := newTestRunningRequestsClient(t)
 	store := &Store{redisClient: client}
@@ -236,10 +245,9 @@ func TestAdmitRunningRequest_OnlyCountsLiveGateways(t *testing.T) {
 	require.NoError(t, client.HSet(context.Background(), key, "gw-dead", 10).Err())
 	seedLiveGateway(t, client)
 
-	admitted, counted, running := store.admitRunningRequest(testNamespace, testPodName, 1, 0)
+	admitted, counted := store.admitRunningRequest(testNamespace, testPodName, 1, 0)
 	require.True(t, admitted, "a dead gateway's leaked count must not block admission")
 	require.True(t, counted)
-	require.EqualValues(t, 0, running)
 }
 
 // When Redis is unavailable, admission must fail open to comparing the caller's local
@@ -247,15 +255,13 @@ func TestAdmitRunningRequest_OnlyCountsLiveGateways(t *testing.T) {
 func TestAdmitRunningRequest_FailsOpenToLocalCountWhenRedisNil(t *testing.T) {
 	store := &Store{}
 
-	admitted, counted, running := store.admitRunningRequest(testNamespace, testPodName, 2, 1)
+	admitted, counted := store.admitRunningRequest(testNamespace, testPodName, 2, 1)
 	require.True(t, admitted)
 	require.False(t, counted)
-	require.EqualValues(t, 1, running)
 
-	admitted, counted, running = store.admitRunningRequest(testNamespace, testPodName, 2, 2)
+	admitted, counted = store.admitRunningRequest(testNamespace, testPodName, 2, 2)
 	require.False(t, admitted)
 	require.False(t, counted)
-	require.EqualValues(t, 2, running)
 }
 
 func TestAdmitRunningRequest_FailsOpenToLocalCountWhenEvalFails(t *testing.T) {
@@ -276,11 +282,10 @@ func TestAdmitRunningRequest_FailsOpenToLocalCountWhenEvalFails(t *testing.T) {
 			client.AddHook(admitScriptHook{process: func(*redis.Cmd) error { return tt.err }})
 			store := &Store{redisClient: client}
 			for _, local := range []int64{1, 2} {
-				admitted, counted, running := store.admitRunningRequest(testNamespace, testPodName, 2, local)
+				admitted, counted := store.admitRunningRequest(testNamespace, testPodName, 2, local)
 				require.Equal(t, local < 2, admitted)
 				require.Equal(t, admitted && !tt.didNotRun, counted,
 					"only an error that shows the script never ran leaves the +1 to normal tracking")
-				require.Equal(t, local, running)
 			}
 		})
 	}
@@ -304,15 +309,12 @@ func TestAdmitRunningRequest_MalformedRepliesFallBackToLocalCount(t *testing.T) 
 		name  string
 		reply interface{}
 	}{
-		{"not an array", int64(1)},
-		{"empty array", []interface{}{}},
-		{"short array", []interface{}{int64(1)}},
-		{"long array", []interface{}{int64(1), int64(9), int64(0)}},
-		{"wrong flag type", []interface{}{"1", int64(9)}},
-		{"wrong sum type", []interface{}{int64(1), "9"}},
-		{"both wrong types", []interface{}{1, 9}},
-		{"negative flag", []interface{}{int64(-1), int64(9)}},
-		{"flag above one", []interface{}{int64(2), int64(9)}},
+		{"nil", nil},
+		{"array", []interface{}{int64(1), int64(9)}},
+		{"string", "1"},
+		{"wrong integer type", 1},
+		{"negative", int64(-1)},
+		{"above one", int64(2)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			client := newTestRunningRequestsClient(t)
@@ -322,10 +324,9 @@ func TestAdmitRunningRequest_MalformedRepliesFallBackToLocalCount(t *testing.T) 
 			}})
 			store := &Store{redisClient: client}
 			for _, local := range []int64{1, 2} {
-				admitted, counted, running := store.admitRunningRequest(testNamespace, testPodName, 2, local)
+				admitted, counted := store.admitRunningRequest(testNamespace, testPodName, 2, local)
 				require.Equal(t, local < 2, admitted)
 				require.False(t, counted)
-				require.Equal(t, local, running)
 			}
 		})
 	}
@@ -373,7 +374,7 @@ func TestAdmitRunningRequest_ConcurrentCallsNeverExceedLimit(t *testing.T) {
 	for i := 0; i < concurrency; i++ {
 		go func() {
 			defer wg.Done()
-			if admitted, _, _ := store.admitRunningRequest(testNamespace, testPodName, limit, 0); admitted {
+			if admitted, _ := store.admitRunningRequest(testNamespace, testPodName, limit, 0); admitted {
 				atomic.AddInt32(&admittedCount, 1)
 			}
 		}()
@@ -412,7 +413,7 @@ func TestAdmitRunningRequest_SelfAlwaysLiveWithoutHeartbeat(t *testing.T) {
 	for i := 0; i < concurrency; i++ {
 		go func() {
 			defer wg.Done()
-			if admitted, _, _ := store.admitRunningRequest(testNamespace, testPodName, limit, 0); admitted {
+			if admitted, _ := store.admitRunningRequest(testNamespace, testPodName, limit, 0); admitted {
 				atomic.AddInt32(&admittedCount, 1)
 			}
 		}()
@@ -446,16 +447,14 @@ func TestAdmitRunningRequest_SelfLiveWithOtherGateways(t *testing.T) {
 
 	// Limit is 3. Other gateway has 2.
 	// First call from self should observe sum = 2, so it is admitted (limit 3 > 2), bringing total to 3.
-	admitted, counted, running := store.admitRunningRequest(testNamespace, testPodName, 3, 0)
+	admitted, counted := store.admitRunningRequest(testNamespace, testPodName, 3, 0)
 	require.True(t, admitted)
 	require.True(t, counted)
-	require.EqualValues(t, 2, running)
 
 	// Second call from self should observe sum = 3 (2 from other + 1 from self) and be rejected.
-	admitted, counted, running = store.admitRunningRequest(testNamespace, testPodName, 3, 0)
+	admitted, counted = store.admitRunningRequest(testNamespace, testPodName, 3, 0)
 	require.False(t, admitted)
 	require.False(t, counted)
-	require.EqualValues(t, 3, running)
 
 	val, err := client.HGet(ctx, key, runningRequestsGatewayInstanceID).Result()
 	require.NoError(t, err)
@@ -511,7 +510,7 @@ func TestWriteRunningRequestsLivenessHeartbeat_ScoreUsesSyncedRedisClock(t *test
 		"score must not have been stamped from raw local time, which lags Redis's clock by the simulated skew")
 }
 
-func TestSumLiveFields(t *testing.T) {
+func TestSumLiveRunningRequests(t *testing.T) {
 	// gw-bad is live but has a malformed value: it must be silently skipped, neither
 	// summed nor reported as a dead-gateway prune candidate (it isn't dead -- its
 	// value is just bad).
@@ -522,21 +521,21 @@ func TestSumLiveFields(t *testing.T) {
 		"gw-bad":  "not-a-number",
 	}
 
-	total, excluded := sumLiveFields(fields, live)
+	total, _, excluded := (&Store{}).sumLiveRunningRequests(testPodName, fields, live)
 	require.EqualValues(t, 3, total, "only the live, well-formed field should be summed")
 	require.ElementsMatch(t, []string{"gw-dead"}, excluded, "only the non-live gateway is a prune candidate")
 }
 
-func TestSumLiveFields_ClampsNegativeAtZero(t *testing.T) {
+func TestSumLiveRunningRequests_ClampsNegativeAtZero(t *testing.T) {
 	live := map[string]struct{}{"gw-live": {}}
 	fields := map[string]string{"gw-live": "-2"}
 
-	total, excluded := sumLiveFields(fields, live)
+	total, _, excluded := (&Store{}).sumLiveRunningRequests(testPodName, fields, live)
 	require.Zero(t, total)
 	require.Empty(t, excluded)
 }
 
-func TestSumLiveFieldsAndOther_SaturatesTotal(t *testing.T) {
+func TestSumLiveRunningRequests_SaturatesTotal(t *testing.T) {
 	fields := map[string]string{
 		runningRequestsGatewayInstanceID: "2",
 		"gw-live":                        strconv.FormatInt(math.MaxInt64-1, 10),
@@ -544,13 +543,13 @@ func TestSumLiveFieldsAndOther_SaturatesTotal(t *testing.T) {
 	}
 	live := map[string]struct{}{runningRequestsGatewayInstanceID: {}, "gw-live": {}}
 
-	total, otherPositive, excluded := sumLiveFieldsAndOther(fields, live)
+	total, others, excluded := (&Store{}).sumLiveRunningRequests(testPodName, fields, live)
 	require.Equal(t, int64(math.MaxInt64), total)
-	require.Equal(t, int64(math.MaxInt64-1), otherPositive)
+	require.Equal(t, int64(math.MaxInt64-1), others)
 	require.Equal(t, []string{"gw-dead"}, excluded)
 }
 
-func TestSumLiveFieldsAndOther_SaturatesOtherPositive(t *testing.T) {
+func TestSumLiveRunningRequests_SaturatesOthers(t *testing.T) {
 	remoteCount := strconv.FormatInt(math.MaxInt64-1, 10)
 	fields := map[string]string{
 		runningRequestsGatewayInstanceID: "2",
@@ -559,9 +558,9 @@ func TestSumLiveFieldsAndOther_SaturatesOtherPositive(t *testing.T) {
 	}
 	live := map[string]struct{}{runningRequestsGatewayInstanceID: {}, "gw-a": {}, "gw-b": {}}
 
-	total, otherPositive, _ := sumLiveFieldsAndOther(fields, live)
+	total, others, _ := (&Store{}).sumLiveRunningRequests(testPodName, fields, live)
 	require.Equal(t, int64(math.MaxInt64), total)
-	require.Equal(t, int64(math.MaxInt64), otherPositive)
+	require.Equal(t, int64(math.MaxInt64), others)
 }
 
 // The short liveness window drives fast exclusion from a sum, but must not be
@@ -614,18 +613,18 @@ func TestEnqueueDeadRunningRequestsPrune_EmptyCandidatesIsNoOp(t *testing.T) {
 // A hash that doesn't exist yet (never routed to, or idled out) must report ok=false
 // so callers fall back to the local atomic counter -- distinct from a hash that DOES
 // exist but sums to zero, which is a real answer (see next test).
-func TestReadPodRunningRequests_MissingHashIsNotOk(t *testing.T) {
+func TestReadPodsRunningRequests_MissingHashIsNotOk(t *testing.T) {
 	client := newTestRunningRequestsClient(t)
 	store := &Store{redisClient: client}
 
-	count, ok := store.readPodRunningRequests(testNamespace, testPodName)
+	count, ok := readTestPodRunningRequests(store)
 	require.False(t, ok)
 	require.Zero(t, count)
 }
 
 // A hash that exists but whose only contributor(s) are no longer live sums to a
 // genuine zero -- ok must be true, not a signal to fall back locally.
-func TestReadPodRunningRequests_PresentButAllDeadIsValidZero(t *testing.T) {
+func TestReadPodsRunningRequests_PresentButAllDeadIsValidZero(t *testing.T) {
 	ctx := context.Background()
 	client := newTestRunningRequestsClient(t)
 	store := &Store{redisClient: client}
@@ -634,7 +633,7 @@ func TestReadPodRunningRequests_PresentButAllDeadIsValidZero(t *testing.T) {
 	require.NoError(t, client.HSet(ctx, key, "gw-dead", "3").Err())
 	// No entries in runningRequestsGatewaysKey at all -- nothing is "live".
 
-	count, ok := store.readPodRunningRequests(testNamespace, testPodName)
+	count, ok := readTestPodRunningRequests(store)
 	require.True(t, ok)
 	require.Zero(t, count)
 
@@ -642,7 +641,7 @@ func TestReadPodRunningRequests_PresentButAllDeadIsValidZero(t *testing.T) {
 	require.True(t, pending, "the dead field should have been enqueued as a prune candidate")
 }
 
-func TestReadPodRunningRequests_SumsOnlyLiveGateways(t *testing.T) {
+func TestReadPodsRunningRequests_SumsOnlyLiveGateways(t *testing.T) {
 	ctx := context.Background()
 	client := newTestRunningRequestsClient(t)
 	store := &Store{redisClient: client}
@@ -655,7 +654,7 @@ func TestReadPodRunningRequests_SumsOnlyLiveGateways(t *testing.T) {
 	require.NoError(t, client.ZAdd(ctx, runningRequestsGatewaysKey,
 		redis.Z{Score: float64(time.Now().UnixMilli()), Member: "gw-live"}).Err())
 
-	count, ok := store.readPodRunningRequests(testNamespace, testPodName)
+	count, ok := readTestPodRunningRequests(store)
 	require.True(t, ok)
 	require.EqualValues(t, 5, count)
 }
@@ -663,9 +662,9 @@ func TestReadPodRunningRequests_SumsOnlyLiveGateways(t *testing.T) {
 // This gateway's own field must be overlaid with its local atomic even when the hash
 // already exists and sums to a nonzero value without it -- addPodStats increments the
 // local atomic synchronously but fires the Redis write from a detached goroutine (see
-// overlaySelfRunningRequests), so a concurrent admission check on this same gateway
+// sumLiveRunningRequests), so a concurrent admission check on this same gateway
 // must never see a stale (here: absent) value for a request this process just started.
-func TestReadPodRunningRequests_OverlaysSelfFromLocalAtomicWhenHashExists(t *testing.T) {
+func TestReadPodsRunningRequests_OverlaysSelfFromLocalAtomicWhenHashExists(t *testing.T) {
 	ctx := context.Background()
 	client := newTestRunningRequestsClient(t)
 	store := &Store{redisClient: client}
@@ -679,14 +678,14 @@ func TestReadPodRunningRequests_OverlaysSelfFromLocalAtomicWhenHashExists(t *tes
 	require.NoError(t, client.ZAdd(ctx, runningRequestsGatewaysKey,
 		redis.Z{Score: float64(time.Now().UnixMilli()), Member: "gw-other"}).Err())
 
-	count, ok := store.readPodRunningRequests(testNamespace, testPodName)
+	count, ok := readTestPodRunningRequests(store)
 	require.True(t, ok)
 	require.EqualValues(t, 6, count, "self's local count (2) must be added on top of the other live gateway's (4)")
 }
 
 // Same as above but for the all-dead-except-self case: a hash summing to zero from
 // Redis's perspective must still surface this gateway's own live local count.
-func TestReadPodRunningRequests_OverlaysSelfEvenWhenOthersAreDead(t *testing.T) {
+func TestReadPodsRunningRequests_OverlaysSelfEvenWhenOthersAreDead(t *testing.T) {
 	ctx := context.Background()
 	client := newTestRunningRequestsClient(t)
 	store := &Store{redisClient: client}
@@ -698,9 +697,34 @@ func TestReadPodRunningRequests_OverlaysSelfEvenWhenOthersAreDead(t *testing.T) 
 	// No entries in runningRequestsGatewaysKey -- gw-dead is not live, and this
 	// gateway's own field isn't in the hash at all yet.
 
-	count, ok := store.readPodRunningRequests(testNamespace, testPodName)
+	count, ok := readTestPodRunningRequests(store)
 	require.True(t, ok)
 	require.EqualValues(t, 3, count, "self's local count must surface even though the only hash field is dead")
+}
+
+// Reading a cached pod must not make this gateway count as live for the other pods of the
+// batch: with an expired heartbeat, its field on a pod missing from the cache is stale
+// wherever that pod is in the list.
+func TestReadPodsRunningRequests_ExpiredSelfHeartbeatIgnoresPodOrder(t *testing.T) {
+	ctx := context.Background()
+	client := newTestRunningRequestsClient(t)
+	store := &Store{redisClient: client}
+	cached, missing := newTestPod(2), newTestPod(0)
+	missing.Name = "missing-pod"
+	cachedKey := utils.GeneratePodKey(testNamespace, testPodName)
+	missingKey := utils.GeneratePodKey(testNamespace, missing.Name)
+	store.metaPods.Store(cachedKey, cached)
+
+	expired := time.Now().Add(-2 * runningRequestsLivenessWindow).UnixMilli()
+	require.NoError(t, client.ZAdd(ctx, runningRequestsGatewaysKey,
+		redis.Z{Score: float64(expired), Member: runningRequestsGatewayInstanceID}).Err())
+	for _, podKey := range []string{cachedKey, missingKey} {
+		require.NoError(t, client.HSet(ctx, runningRequestsKeyForPodKey(podKey), runningRequestsGatewayInstanceID, "5").Err())
+	}
+
+	want := map[string]int64{cachedKey: 2, missingKey: 0}
+	require.Equal(t, want, store.readPodsRunningRequests([]*v1.Pod{cached.Pod, missing.Pod}), "cached pod first")
+	require.Equal(t, want, store.readPodsRunningRequests([]*v1.Pod{missing.Pod, cached.Pod}), "missing pod first")
 }
 
 func newTestPod(runningRequests int32) *Pod {
@@ -1223,8 +1247,9 @@ func TestScheduleRunningRequestsHygiene_RepairsDriftedField(t *testing.T) {
 
 // lostReplyHook runs script and then reports a failure: Redis applied it, but the reply was lost.
 type lostReplyHook struct {
-	script *redis.Script
-	src    string
+	script   *redis.Script
+	src      string
+	injected atomic.Int32 // replies lost so far
 }
 
 func (h *lostReplyHook) DialHook(next redis.DialHook) redis.DialHook { return next }
@@ -1234,9 +1259,10 @@ func (h *lostReplyHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 			return err
 		}
 		// The drift check's correction runs the same script; only the request's +1 is lost.
-		if args := cmd.Args(); args[len(args)-2] != "1" {
+		if args := cmd.Args(); args[len(args)-2] != int64(1) {
 			return nil
 		}
+		h.injected.Add(1)
 		err := errors.New("injected timeout after the script ran")
 		cmd.SetErr(err)
 		return err
@@ -1306,7 +1332,8 @@ func TestReconcileOwnRunningRequests_ReadsOnlyPodsThatCanBeWrong(t *testing.T) {
 // still be read once it is idle.
 func TestReconcileOwnRunningRequests_RepairsAppliedIncrementReportedFailed(t *testing.T) {
 	client := newTestRunningRequestsClient(t)
-	client.AddHook(&lostReplyHook{script: runningRequestsIncrDecr, src: runningRequestsIncrDecrScript})
+	hook := &lostReplyHook{script: runningRequestsIncrDecr, src: runningRequestsIncrDecrScript}
+	client.AddHook(hook)
 	store := &Store{redisClient: client}
 	pod := newTestPod(0)
 	podKey := testNamespace + "/" + testPodName
@@ -1324,6 +1351,7 @@ func TestReconcileOwnRunningRequests_RepairsAppliedIncrementReportedFailed(t *te
 	require.Eventually(t, func() bool {
 		return pod.runningRequestsVersion.Load() > 0
 	}, 5*time.Second, time.Millisecond, "the increment did not return")
+	require.Equal(t, int32(1), hook.injected.Load(), "the increment's reply must be lost exactly once")
 	reconcilePasses(store, 1)
 	require.Equal(t, "1", field(), "while in flight the field matches the local count")
 
@@ -1371,7 +1399,7 @@ func TestNoteOwnRunningRequestsWrite_MarksAfterEveryWrite(t *testing.T) {
 	require.True(t, marked(), "a write that landed")
 
 	settle()
-	admitted, _, _ := store.admitRunningRequest(testNamespace, testPodName, 10, 0)
+	admitted, _ := store.admitRunningRequest(testNamespace, testPodName, 10, 0)
 	require.True(t, admitted)
 	require.True(t, marked(), "an admission applies the same +1")
 
