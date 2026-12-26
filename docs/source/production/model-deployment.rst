@@ -340,6 +340,23 @@ With ``maxUnavailable: 0``, Kubernetes only terminates an old pod after the new 
 For PD deployments, update prefill and decode pods in separate rollouts — updating both simultaneously can temporarily leave some rolesets incomplete, causing the gateway to skip them.
 
 
+Reducing Scale-Out Cold Start
+-----------------------------
+
+Elastic scale-out cold start has two distinct phases:
+
+1. **Container image and model weights** — use :doc:`../features/model-serving/model-warmup`
+   to preload engine images and warm weights onto target nodes (via local storage,
+   Dragonfly, or JuiceFS) before traffic bursts.
+2. **Engine initialization and JIT compilation** — for vLLM ``v0.35.0`` or later,
+   seed Triton, TorchInductor, FlashInfer, and ``VLLM_ENABLE_STARTUP_PLAN=1``
+   artifacts once onto any ``ReadWriteMany`` PVC (NFS, EFS, Lustre, CephFS, or
+   JuiceFS) and copy them in ~1 s from a read-only mount into a Pod-local
+   ``emptyDir`` (``Memory``) at the exact same canonical path. See the
+   `shared vLLM compile-cache sample <https://github.com/vllm-project/aibrix/tree/main/samples/vllm-compile-cache>`__
+   for ready-to-run manifests, cache-key invalidation rules, and security notes.
+
+
 Observability Checklist
 ------------------------
 

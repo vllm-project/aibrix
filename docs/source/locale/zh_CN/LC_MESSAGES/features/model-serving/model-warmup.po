@@ -528,6 +528,19 @@ msgstr ""
 "编排框架。删除并重新创建 Continuous 资源会删除其所属的覆盖 ledger，并重新预热"
 "所有当前已授权目标。"
 
+#: ../../source/features/model-serving/model-warmup.rst:291
+msgid ""
+"``ModelWarmup`` runs one finite Job per target node for node-local caches "
+"such as container images and model weights. For engine JIT compile caches "
+"and vLLM ``startup_plan`` artifacts shared across nodes on a "
+"``ReadWriteMany`` PVC (which only need to be seeded once per model, GPU "
+"SKU, image, and flag tuple), use a standalone single-replica Kubernetes "
+"``Job`` alongside read-only serving mounts as shown in the `shared vLLM "
+"compile-cache sample <https://github.com/vllm-project/aibrix/tree/main/"
+"samples/vllm-compile-cache>`__."
+msgstr ""
+"``ModelWarmup`` 为每个目标节点运行一个有限的 Job，用于填充容器镜像和模型权重等节点本地缓存。对于通过 ``ReadWriteMany`` PVC 跨节点共享的引擎 JIT 编译缓存与 vLLM ``startup_plan`` 产物（每组模型、GPU 型号、镜像与启动参数只需预热一次），建议使用独立的单副本 Kubernetes ``Job`` 配合推理 Pod 的只读挂载，详见 `vLLM 共享编译缓存示例 <https://github.com/vllm-project/aibrix/tree/main/samples/vllm-compile-cache>`__ 。"
+
 #~ msgid "ModelWarmup"
 #~ msgstr "ModelWarmup"
 

@@ -1,0 +1,140 @@
+# One-shot GPU Job to seed vLLM JIT compile caches (Triton, TorchInductor,
+# FlashInfer) and startup_plan onto any ReadWriteMany PVC (NFS, AWS EFS,
+# Lustre, CephFS, or JuiceFS).
+#
+# Run once per immutable (model revision, GPU SKU, driver/CUDA, vLLM image
+# tag/digest, serving flags) tuple. Use a fresh versioned Job name and
+# <cache-key> directory for every upgrade or after an interrupted seed.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: vllm-compile-cache-seed-e9bf8c47
+  namespace: default
+spec:
+  completions: 1
+  parallelism: 1
+  backoffLimit: 0
+  activeDeadlineSeconds: 900
+  ttlSecondsAfterFinished: 3600
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      # On heterogeneous GPU clusters, pin this Job to the exact GPU SKU
+      # targeted by deployment.yaml (for example, NVIDIA L4 vs. A100).
+      # nodeSelector:
+      #   nvidia.com/gpu.product: NVIDIA-L4
+      containers:
+      - name: seed-compile-cache
+        image: vllm/vllm-openai:v0.35.0
+        imagePullPolicy: IfNotPresent
+        env:
+        - name: CACHE_ROOT
+          value: /compile-cache/qwen35-4b-l4-v0.35.0-e9bf8c47
+        - name: VLLM_CACHE_ROOT
+          value: /compile-cache/qwen35-4b-l4-v0.35.0-e9bf8c47/vllm
+        - name: TRITON_CACHE_DIR
+          value: /compile-cache/qwen35-4b-l4-v0.35.0-e9bf8c47/triton
+        - name: TORCHINDUCTOR_CACHE_DIR
+          value: /compile-cache/qwen35-4b-l4-v0.35.0-e9bf8c47/inductor
+        - name: FLASHINFER_WORKSPACE_BASE
+          value: /compile-cache/qwen35-4b-l4-v0.35.0-e9bf8c47/flashinfer
+        - name: VLLM_ENABLE_STARTUP_PLAN
+          value: "1"
+        command: ["/bin/bash", "-ec"]
+        args:
+        - |
+          # Atomically claim exclusive ownership of the canonical cache-key
+          # directory (mkdir without -p). Fails immediately if another seed Pod
+          # already claimed this key or if a previous/interrupted seed left it
+          # behind.
+          if ! mkdir "$CACHE_ROOT"; then
+            echo "ERROR: could not claim $CACHE_ROOT (already exists or parent not writable). Use a fresh versioned cache-key directory for new seeds or after an interrupted seed." >&2
+            exit 1
+          fi
+
+          mkdir -p "$VLLM_CACHE_ROOT" "$TRITON_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR" "$FLASHINFER_WORKSPACE_BASE"
+
+          # Replace Qwen/Qwen3.5-4B with a pre-warmed local/PVC path (e.g. /models/Qwen3.5-4B)
+          # when pairing this Job with ModelWarmup weight caching.
+          vllm serve Qwen/Qwen3.5-4B \
+            --served-model-name qwen35-4b \
+            --host 127.0.0.1 --port 8000 \
+            --max-model-len 4096 \
+            --max-num-seqs 64 \
+            --gpu-memory-utilization 0.85 \
+            --kv-cache-dtype fp8 \
+            --language-model-only &
+          VLLM_PID=$!
+
+          READY=0
+          for i in $(seq 1 420); do
+            if ! kill -0 "$VLLM_PID" 2>/dev/null; then
+              echo "ERROR: vllm serve exited prematurely during seeding" >&2
+              wait "$VLLM_PID" || true
+              exit 1
+            fi
+            if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)" 2>/dev/null; then
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$READY" -ne 1 ]; then
+            echo "ERROR: timed out waiting for vllm /health" >&2
+            kill -TERM "$VLLM_PID" 2>/dev/null || true
+            exit 1
+          fi
+
+          # Send one minimal completion request to verify end-to-end readiness.
+          python3 - <<'PY'
+          import json, urllib.request
+          req = urllib.request.Request(
+              "http://127.0.0.1:8000/v1/completions",
+              data=json.dumps({"model": "qwen35-4b", "prompt": "Hello", "max_tokens": 8}).encode(),
+              headers={"Content-Type": "application/json"},
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              assert resp.status == 200, f"unexpected status {resp.status}"
+              print("Seed warmup request OK:", resp.read().decode()[:200])
+          PY
+
+          # Gracefully stop vllm so startup_plan and compiled kernels flush cleanly.
+          kill -TERM "$VLLM_PID"
+          wait "$VLLM_PID" || true
+
+          if [ "${VLLM_ENABLE_STARTUP_PLAN:-0}" = "1" ]; then
+            if ! ls "$VLLM_CACHE_ROOT"/startup_plan/startup_plan_*.json >/dev/null 2>&1; then
+              echo "ERROR: expected startup_plan_*.json under $VLLM_CACHE_ROOT/startup_plan when VLLM_ENABLE_STARTUP_PLAN=1" >&2
+              exit 1
+            fi
+          fi
+
+          sync
+          {
+            echo "seeded_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "gpu=$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n1)"
+            echo "cache_bytes=$(du -sb "$CACHE_ROOT" | awk '{print $1}')"
+          } > "$CACHE_ROOT/.cache-ready.tmp"
+          mv "$CACHE_ROOT/.cache-ready.tmp" "$CACHE_ROOT/.cache-ready"
+
+          echo "Compile cache seeded cleanly:"
+          cat "$CACHE_ROOT/.cache-ready"
+          du -sh "$CACHE_ROOT"/*
+        resources:
+          requests:
+            cpu: "2"
+            memory: "8Gi"
+            nvidia.com/gpu: "1"
+          limits:
+            cpu: "4"
+            memory: "14Gi"
+            nvidia.com/gpu: "1"
+        volumeMounts:
+        - name: compile-cache-rwx
+          mountPath: /compile-cache
+      volumes:
+      - name: compile-cache-rwx
+        persistentVolumeClaim:
+          claimName: vllm-compile-cache-pvc

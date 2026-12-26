@@ -1,0 +1,140 @@
+# Storage-agnostic vLLM serving Deployment reusing a pre-seeded compile cache
+# and startup_plan from any ReadWriteMany PVC (NFS, AWS EFS, Lustre, CephFS,
+# or JuiceFS).
+#
+# Key invariants:
+# 1. Serving Pods mount the shared RWX PVC readOnly: true (zero write risk and
+#    zero multi-pod lock contention).
+# 2. The initContainer copies the compact cache (~70 MiB) into a Pod-local
+#    emptyDir (Memory) mounted at the EXACT SAME canonical path used during
+#    seeding (/compile-cache/qwen35-4b-l4-v0.35.0-e9bf8c47):
+#    - Avoids FlashInfer EROFS crashes on direct read-only mounts.
+#    - Avoids hidden Triton/Inductor recompilation caused by changing paths.
+#    - Falls back cleanly to cold start if .cache-ready is absent (including
+#      after an interrupted seed).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: qwen35-4b-vllm-cached
+  namespace: default
+  labels:
+    model.aibrix.ai/name: qwen35-4b
+    model.aibrix.ai/port: "8000"
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      model.aibrix.ai/name: qwen35-4b
+  template:
+    metadata:
+      labels:
+        model.aibrix.ai/name: qwen35-4b
+        model.aibrix.ai/port: "8000"
+    spec:
+      automountServiceAccountToken: false
+      # Match the GPU SKU selector used in seed-job.yaml on heterogeneous clusters.
+      # nodeSelector:
+      #   nvidia.com/gpu.product: NVIDIA-L4
+      initContainers:
+      - name: copy-compile-cache
+        image: busybox:1.36
+        imagePullPolicy: IfNotPresent
+        command: ["sh", "-ec"]
+        args:
+        - |
+          SRC="/seed-cache/qwen35-4b-l4-v0.35.0-e9bf8c47"
+          DST="/compile-cache/qwen35-4b-l4-v0.35.0-e9bf8c47"
+          rm -rf "$DST" && mkdir -p "$DST"
+          if [ ! -f "$SRC/.cache-ready" ]; then
+            echo "Compile cache not seeded at $SRC (.cache-ready missing); falling back to cold start."
+            exit 0
+          fi
+          T0=$(date +%s)
+          # Use `cp -r` (not `cp -a`) so copying from root_squash NFS or
+          # non-root contexts never fails on chown.
+          cp -r "$SRC/." "$DST/"
+          T1=$(date +%s)
+          echo "Copied compile cache from $SRC to $DST in ~$((T1 - T0))s ($(du -sh "$DST" | awk '{print $1}'), $(find "$DST" -type f | wc -l) files)"
+        resources:
+          requests:
+            cpu: "100m"
+            memory: "256Mi"
+          limits:
+            cpu: "1"
+            # Keep limits.memory >= compile-cache-local emptyDir.sizeLimit so
+            # tmpfs writes are not OOMKilled under Kubernetes cgroup accounting.
+            memory: "1Gi"
+        volumeMounts:
+        - name: compile-cache-seed-ro
+          mountPath: /seed-cache
+          readOnly: true
+        - name: compile-cache-local
+          mountPath: /compile-cache
+      containers:
+      - name: vllm-openai
+        image: vllm/vllm-openai:v0.35.0
+        imagePullPolicy: IfNotPresent
+        env:
+        - name: VLLM_CACHE_ROOT
+          value: /compile-cache/qwen35-4b-l4-v0.35.0-e9bf8c47/vllm
+        - name: TRITON_CACHE_DIR
+          value: /compile-cache/qwen35-4b-l4-v0.35.0-e9bf8c47/triton
+        - name: TORCHINDUCTOR_CACHE_DIR
+          value: /compile-cache/qwen35-4b-l4-v0.35.0-e9bf8c47/inductor
+        - name: FLASHINFER_WORKSPACE_BASE
+          value: /compile-cache/qwen35-4b-l4-v0.35.0-e9bf8c47/flashinfer
+        - name: VLLM_ENABLE_STARTUP_PLAN
+          value: "1"
+        command: ["vllm", "serve"]
+        args:
+        - Qwen/Qwen3.5-4B
+        - --served-model-name
+        - qwen35-4b
+        - --host
+        - "0.0.0.0"
+        - --port
+        - "8000"
+        - --max-model-len
+        - "4096"
+        - --max-num-seqs
+        - "64"
+        - --gpu-memory-utilization
+        - "0.85"
+        - --kv-cache-dtype
+        - fp8
+        - --language-model-only
+        ports:
+        - containerPort: 8000
+          protocol: TCP
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 2
+          failureThreshold: 180
+        resources:
+          requests:
+            cpu: "2"
+            memory: "8Gi"
+            nvidia.com/gpu: "1"
+          limits:
+            cpu: "4"
+            memory: "14Gi"
+            nvidia.com/gpu: "1"
+        volumeMounts:
+        - name: compile-cache-local
+          mountPath: /compile-cache
+      volumes:
+      - name: compile-cache-seed-ro
+        persistentVolumeClaim:
+          claimName: vllm-compile-cache-pvc
+      - name: compile-cache-local
+        emptyDir:
+          medium: Memory
+          sizeLimit: 1Gi
