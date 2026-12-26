@@ -416,7 +416,7 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 			endpoint := fmt.Sprintf("%s:%d", pod.Status.PodIP, podMetricPort)
 			engineType := metrics.GetEngineType(*pod.Pod)
 			identifier := pod.Name
-			result, err := c.engineMetricsFetcher.FetchAllTypedMetrics(ctx, endpoint, engineType, identifier, metricsToFetch)
+			result, err := c.engineMetricsFetcher.FetchAllTypedMetricsWithCache(ctx, endpoint, engineType, identifier, metricsToFetch, &pod.scrapeCache)
 			// Serialize publication with informer updates so a deleted or replaced
 			// pod cannot publish an in-flight scrape after its gauges are removed.
 			c.mu.RLock()

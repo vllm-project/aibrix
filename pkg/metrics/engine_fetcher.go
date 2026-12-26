@@ -275,7 +275,14 @@ func (ef *EngineMetricsFetcher) FetchRawMetric(ctx context.Context, url, identif
 
 // FetchAllTypedMetrics fetches all available typed metrics from an engine endpoint
 func (ef *EngineMetricsFetcher) FetchAllTypedMetrics(ctx context.Context, endpoint, engineType, identifier string, requestedMetrics []string) (*EngineMetricsResult, error) {
-	return ef.fetchTypedMetrics(ctx, endpoint, engineType, identifier, "", requestedMetrics)
+	return ef.fetchTypedMetrics(ctx, endpoint, engineType, identifier, "", requestedMetrics, nil)
+}
+
+// FetchAllTypedMetricsWithCache is FetchAllTypedMetrics for an endpoint whose last parsed
+// scrape cache keeps: a family whose lines have not changed since is not parsed again.
+// A nil cache parses every family.
+func (ef *EngineMetricsFetcher) FetchAllTypedMetricsWithCache(ctx context.Context, endpoint, engineType, identifier string, requestedMetrics []string, cache *ScrapeCache) (*EngineMetricsResult, error) {
+	return ef.fetchTypedMetrics(ctx, endpoint, engineType, identifier, "", requestedMetrics, cache)
 }
 
 // FetchModelTypedMetrics reads model samples and supported pod totals from a bound engine.
@@ -284,10 +291,10 @@ func (ef *EngineMetricsFetcher) FetchModelTypedMetrics(ctx context.Context, endp
 	if engineHint != EngineNameSGLang {
 		engineHint = EngineNameVLLM
 	}
-	return ef.fetchTypedMetrics(ctx, endpoint, engineHint, identifier, servedModel, requestedMetrics)
+	return ef.fetchTypedMetrics(ctx, endpoint, engineHint, identifier, servedModel, requestedMetrics, nil)
 }
 
-func (ef *EngineMetricsFetcher) fetchTypedMetrics(ctx context.Context, endpoint, engineType, identifier, servedModel string, requestedMetrics []string) (*EngineMetricsResult, error) {
+func (ef *EngineMetricsFetcher) fetchTypedMetrics(ctx context.Context, endpoint, engineType, identifier, servedModel string, requestedMetrics []string, cache *ScrapeCache) (*EngineMetricsResult, error) {
 	result := &EngineMetricsResult{
 		Identifier:   identifier,
 		Endpoint:     endpoint,
@@ -339,7 +346,7 @@ func (ef *EngineMetricsFetcher) fetchTypedMetrics(ctx context.Context, endpoint,
 			}
 		}
 
-		allMetrics, err = ef.fetchMetricsFromURL(ctx, url, LLMEngineMetricsQueryFail, families)
+		allMetrics, err = ef.fetchMetricsFromURLWithCache(ctx, url, LLMEngineMetricsQueryFail, families, cache)
 		if err == nil {
 			if klog.V(4).Enabled() {
 				klog.V(4).InfoS("Successfully fetched raw metrics from engine endpoint",
@@ -980,6 +987,12 @@ func (ef *EngineMetricsFetcher) fetchAllMetricsFromURL(ctx context.Context, url 
 // non-empty, transport failures increment that counter; callers scraping non-engine sources
 // pass an empty name so their failures are not attributed to engines.
 func (ef *EngineMetricsFetcher) fetchMetricsFromURL(ctx context.Context, url, failureMetric string, families map[string]struct{}) (map[string]*dto.MetricFamily, error) {
+	return ef.fetchMetricsFromURLWithCache(ctx, url, failureMetric, families, nil)
+}
+
+// fetchMetricsFromURLWithCache is fetchMetricsFromURL with the endpoint's last parsed scrape,
+// which is used when families is not nil.
+func (ef *EngineMetricsFetcher) fetchMetricsFromURLWithCache(ctx context.Context, url, failureMetric string, families map[string]struct{}, cache *ScrapeCache) (map[string]*dto.MetricFamily, error) {
 	// Use our configured HTTP client with the existing parsing logic
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -1010,7 +1023,7 @@ func (ef *EngineMetricsFetcher) fetchMetricsFromURL(ctx context.Context, url, fa
 	if families == nil {
 		parsed, err = ParseMetricsFromReader(resp.Body)
 	} else {
-		parsed, err = parseFamilies(resp.Body, families)
+		parsed, err = parseFamilies(resp.Body, families, cache)
 	}
 	if err != nil {
 		// A body was received but could not be parsed. Treat it as a response from the engine
