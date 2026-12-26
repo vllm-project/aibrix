@@ -84,6 +84,11 @@ func (rrl redisRateLimiter) genKey(key string, window time.Duration) string {
 // 429 would keep resetting the window and could hold it open far longer than intended (see
 // enforceModelRPS, whose window can be configured up to an hour for sub-1 rps limits).
 //
+// Non-positive updates against a missing/expired key are treated as no-ops so delayed
+// compensating refunds never resurrect an expired counter with a negative balance, and
+// in-window decrements that would underflow are clamped atomically at 0 without altering
+// the key's existing TTL.
+//
 // A Lua script (rather than IncrBy+ExpireNX pipelined) is used because EXPIRE's NX flag
 // requires Redis >= 7.0; EVAL works on any Redis with scripting (2.6+), matching the pattern
 // already used for other atomic check-and-set ops (see runningRequestsIncrDecrScript).
@@ -93,7 +98,15 @@ func (rrl redisRateLimiter) genKey(key string, window time.Duration) string {
 // ARGV[2] = window TTL in milliseconds
 // Returns the counter's new value.
 const incrAndExpireScript = `
+local delta = tonumber(ARGV[1])
+if delta <= 0 and redis.call('EXISTS', KEYS[1]) == 0 then
+  return 0
+end
 local newVal = redis.call('INCRBY', KEYS[1], ARGV[1])
+if newVal < 0 then
+  redis.call('INCRBY', KEYS[1], -newVal)
+  newVal = 0
+end
 if redis.call('PTTL', KEYS[1]) == -1 then
   redis.call('PEXPIRE', KEYS[1], ARGV[2])
 end
