@@ -109,8 +109,9 @@ func (o modelDiscoveryOptions) validate() error {
 }
 
 type discoveryCheckOptions struct {
-	interval             time.Duration
-	unreachableThreshold time.Duration
+	interval                  time.Duration
+	unreachableThreshold      time.Duration
+	readinessFollowsDiscovery bool
 }
 
 func (o *discoveryCheckOptions) addFlags(fs *flag.FlagSet) {
@@ -120,6 +121,36 @@ func (o *discoveryCheckOptions) addFlags(fs *flag.FlagSet) {
 	fs.DurationVar(&o.unreachableThreshold, "discovery-unreachable-threshold", 30*time.Second,
 		"Age of the last successful reachability check at which aibrix_gateway_discovery_unreachable becomes 1. "+
 			"Keep it above normal watch reconnect delays; it must be at least twice --discovery-check-interval.")
+	fs.BoolVar(&o.readinessFollowsDiscovery, "readiness-follows-discovery", false,
+		"Report the gateway-plugin health service NOT_SERVING while this replica cannot read from the Kubernetes API server "+
+			"and at least half of the live gateway replicas can, counted through Redis. "+
+			"The readiness probe must check service gateway-plugin. "+
+			"Needs --discovery-check-interval. Ignored in standalone mode.")
+}
+
+// applyStandalone turns off readiness that follows discovery in standalone
+// mode, where there is no API server to check.
+func (o *discoveryCheckOptions) applyStandalone(standalone bool) {
+	if standalone && o.readinessFollowsDiscovery {
+		klog.Info("--readiness-follows-discovery is ignored in standalone mode: there is no API server to check")
+		o.readinessFollowsDiscovery = false
+	}
+}
+
+// readinessSetter returns the callback that moves the gateway-plugin health
+// service in and out of SERVING, or nil when readiness does not follow discovery.
+func (o discoveryCheckOptions) readinessSetter(healthCheck *health.Server) func(serving bool) {
+	if !o.readinessFollowsDiscovery {
+		return nil
+	}
+	return func(serving bool) {
+		status := healthPb.HealthCheckResponse_NOT_SERVING
+		if serving {
+			status = healthPb.HealthCheckResponse_SERVING
+		}
+		// Ignored after healthCheck.Shutdown, so shutdown keeps winning.
+		healthCheck.SetServingStatus("gateway-plugin", status)
+	}
 }
 
 func (o discoveryCheckOptions) validate() error {
@@ -136,6 +167,9 @@ func (o discoveryCheckOptions) validate() error {
 	if o.interval > 0 && o.unreachableThreshold < 2*o.interval {
 		return fmt.Errorf("--discovery-unreachable-threshold (%v) must be at least twice --discovery-check-interval (%v)",
 			o.unreachableThreshold, o.interval)
+	}
+	if o.readinessFollowsDiscovery && o.interval == 0 {
+		return fmt.Errorf("--readiness-follows-discovery needs the discovery check, but --discovery-check-interval is 0")
 	}
 	return nil
 }
@@ -264,6 +298,7 @@ func runGateway() {
 	if standalone && endpointsConfig == "" {
 		klog.Fatal("--endpoints-config is required when running in standalone mode")
 	}
+	discoveryCheck.applyStandalone(standalone)
 
 	redisClient := utils.GetRedisClient()
 	if redisClient == nil {
@@ -334,6 +369,11 @@ func runGateway() {
 	kvSyncEnabled := utils.LoadEnvBool(constants.EnvPrefixCacheKVEventSyncEnabled, false)
 	remoteTokenizerEnabled := utils.LoadEnvBool(constants.EnvPrefixCacheUseRemoteTokenizer, false)
 
+	// The health server exists before the cache starts, so discovery
+	// readiness can update it; it is registered with the gRPC server below.
+	// No probe reaches it before the listener opens, after cache sync.
+	healthCheck := health.NewServer()
+	healthCheck.SetServingStatus("gateway-plugin", healthPb.HealthCheckResponse_SERVING)
 	cache.InitWithOptions(config, stopCh, cache.InitOptions{
 		IsGateway:                     true,
 		EnableKVSync:                  kvSyncEnabled && remoteTokenizerEnabled,
@@ -344,6 +384,7 @@ func runGateway() {
 		ModelListMaxAge:               modelDiscovery.maxAge,
 		DiscoveryCheckInterval:        discoveryCheck.interval,
 		DiscoveryUnreachableThreshold: discoveryCheck.unreachableThreshold,
+		SetDiscoveryReadiness:         discoveryCheck.readinessSetter(healthCheck),
 	})
 
 	lis, err := net.Listen("tcp", grpcAddr)
@@ -411,9 +452,7 @@ func runGateway() {
 
 	extProcPb.RegisterExternalProcessorServer(s, gatewayServer)
 
-	healthCheck := health.NewServer()
 	healthPb.RegisterHealthServer(s, healthCheck)
-	healthCheck.SetServingStatus("gateway-plugin", healthPb.HealthCheckResponse_SERVING)
 
 	klog.Info("starting gRPC server on " + grpcAddr)
 
