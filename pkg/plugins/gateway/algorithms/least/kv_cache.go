@@ -90,11 +90,11 @@ func (r leastKvCacheRouter) ScoreAll(ctx *types.RoutingContext, readyPodList typ
 	}
 
 	for i, pod := range pods {
-		gpu, gpuOK := routeutil.FreshKVUsage(r.cache, pod, ctx.Model, metrics.KVCacheUsagePerc, now, threshold)
+		gpu, gpuOK := routeutil.FreshKVUsage(r.cache, pod, ctx.MetricModel(), metrics.KVCacheUsagePerc, now, threshold)
 		if !gpuOK {
 			continue
 		}
-		cpu, cpuOK := routeutil.FreshKVUsage(r.cache, pod, ctx.Model, metrics.CPUCacheUsagePerc, now, threshold)
+		cpu, cpuOK := routeutil.FreshKVUsage(r.cache, pod, ctx.MetricModel(), metrics.CPUCacheUsagePerc, now, threshold)
 		if !cpuOK {
 			continue
 		}

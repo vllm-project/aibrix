@@ -228,6 +228,37 @@ func TestThroughputReadsPromQLAverages(t *testing.T) {
 	}
 }
 
+func TestThroughput_LoRAUsesBaseModelMetrics(t *testing.T) {
+	pods := []*v1.Pod{
+		newPod("p1", "1.1.1.1", true, map[string]string{"model.aibrix.ai/port": "8000"}),
+		newPod("p2", "2.2.2.2", true, map[string]string{"model.aibrix.ai/port": "8000"}),
+	}
+	c := cache.NewWithPodsModelMetricsForTest(pods, "base-model", map[string]map[string]metrics.MetricValue{
+		"p1": {
+			metrics.AvgPromptToksPerReq:     promqlAverage(100),
+			metrics.AvgGenerationToksPerReq: promqlAverage(50),
+		},
+		"p2": {
+			metrics.AvgPromptToksPerReq:     promqlAverage(10),
+			metrics.AvgGenerationToksPerReq: promqlAverage(5),
+		},
+	})
+	podList := newMockPodList(pods, nil)
+	r := throughputRouter{cache: c}
+	ctx := types.NewRoutingContext(context.Background(), "test", "sql-lora", "message", "req-lora-tp", "user")
+	defer ctx.Delete()
+	ctx.BaseModel = "base-model"
+
+	scores, scored, err := r.ScoreAll(ctx, podList)
+	require.NoError(t, err)
+	assert.Equal(t, []bool{true, true}, scored)
+	assert.Equal(t, []float64{250, 25}, scores)
+
+	target, err := r.Route(ctx, podList)
+	require.NoError(t, err)
+	assert.Equal(t, "2.2.2.2:8000", target)
+}
+
 // namespacedMetricsCache serves per-model metrics by namespace, so two
 // same-named pods in different namespaces can report different values.
 type namespacedMetricsCache struct {

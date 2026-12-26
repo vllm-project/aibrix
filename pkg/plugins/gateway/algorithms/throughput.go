@@ -63,12 +63,12 @@ func (r throughputRouter) ScoreAll(ctx *types.RoutingContext, readyPodList types
 	scored := make([]bool, len(pods))
 
 	for i, pod := range pods {
-		promptThroughput, err := r.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, ctx.Model, metrics.AvgPromptToksPerReq)
+		promptThroughput, err := r.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, ctx.MetricModel(), metrics.AvgPromptToksPerReq)
 		if err != nil {
 			scored[i] = false
 			continue
 		}
-		generationThroughput, err := r.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, ctx.Model, metrics.AvgGenerationToksPerReq)
+		generationThroughput, err := r.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, ctx.MetricModel(), metrics.AvgGenerationToksPerReq)
 		if err != nil {
 			scored[i] = false
 			continue
