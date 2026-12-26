@@ -451,22 +451,6 @@ func markInPlaceUpdateComplete(ctx context.Context, cli client.Client, roleSet *
 	return true, nil
 }
 
-// updateRoleRevisionLabels keeps the role revision labels in sync when an
-// in-place rollout completes without recreating the pod.
-func updateRoleRevisionLabels(pod *corev1.Pod, roleSet *orchestrationv1alpha1.RoleSet, role *orchestrationv1alpha1.RoleSpec) {
-	if pod.Labels == nil {
-		pod.Labels = make(map[string]string)
-	}
-	roleRevisionKey := fmt.Sprintf("%s.%s", constants.RoleRevisionAnnotationPrefix, role.Name)
-	if roleRevision, ok := roleSet.Annotations[roleRevisionKey]; ok {
-		pod.Labels[constants.RoleRevisionLabelKey] = roleRevision
-	}
-	roleRevisionNameKey := fmt.Sprintf("%s.%s", constants.RoleRevisionNameAnnotationPrefix, role.Name)
-	if roleRevisionName, ok := roleSet.Annotations[roleRevisionNameKey]; ok {
-		pod.Labels[constants.RoleRevisionNameLabelKey] = roleRevisionName
-	}
-}
-
 func inPlaceUpdatePendingStatusForPod(pod *corev1.Pod) *inPlaceUpdatePendingStatus {
 	if !podutil.IsPodReady(pod) {
 		return &inPlaceUpdatePendingStatus{Reason: constants.RoleInPlaceUpdatePendingReasonPodNotReady}

@@ -211,6 +211,14 @@ msgid ""
 msgstr "**角色独立扩缩** ：每个角色可按其负载与需求独立扩缩。"
 
 #: ../../source/designs/aibrix-stormservice.rst:70
+msgid "Services created from the ``stormservice.orchestration.aibrix.ai/role-services`` annotation select Pods by StormService name and role name. If you omit ``spec.mode`` and use ``RollingUpdate``, the same Service can select Pods from both the old and new RoleSets during a rollout, even with ``spec.replicas: 1``."
+msgstr "通过 ``stormservice.orchestration.aibrix.ai/role-services`` 注解创建的 Service 按 StormService 名称和角色名称选择 Pod。如果省略 ``spec.mode`` 并使用 ``RollingUpdate``，即使设置了 ``spec.replicas: 1``，同一个 Service 在滚动更新期间也可能同时选中新旧两个 RoleSet 中的 Pod。"
+
+#: ../../source/designs/aibrix-stormservice.rst:72
+msgid "If workers must connect to a master in the same RoleSet during distributed initialization, set ``spec.mode: Pooled`` explicitly. StormService then updates a single RoleSet in place."
+msgstr "如果分布式初始化要求 worker 连接到同一 RoleSet 内的 master，请显式设置 ``spec.mode: Pooled``。这样 StormService 会在单个 RoleSet 内执行原地更新。"
+
+#: ../../source/designs/aibrix-stormservice.rst:70
 msgid "Drain Before Controller-Managed Deletion"
 msgstr "控制器删除前的 Drain"
 
