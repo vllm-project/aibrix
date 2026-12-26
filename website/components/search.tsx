@@ -20,7 +20,7 @@ export default function Search(props: SharedProps) {
     if (!props.open) return;
     const controller = new AbortController();
     setError(undefined);
-    fetch(`/manual/${locale}/search.json`, {signal:controller.signal})
+    fetch(`/${locale}/search.json`, {signal:controller.signal})
       .then(response => {
         if (!response.ok) throw new Error(response.statusText);
         return response.json();

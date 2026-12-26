@@ -1,7 +1,6 @@
-import { readFileSync } from "node:fs";
 import Link from "next/link";
-import { ArrowLeft, ArrowUpRight } from "lucide-react";
-import { Content } from "../../../../components/content";
+import { ArrowLeft } from "lucide-react";
+import { components } from "../../../../components/mdx";
 import { journal } from "../../../../components/posts";
 import { Byline, Cover, Entry } from "../../../../components/journal";
 
@@ -21,9 +20,7 @@ export default async function Article({ params }: Props) {
   const index = posts.findIndex((p) => p.slug === slug);
   const post = posts[index];
   const next = posts[index + 1];
-  const article: { html: string; headings: { id: string; label: string }[] } = JSON.parse(
-    readFileSync(`.generated/articles/${slug}.json`, "utf8"),
-  );
+  const Body = post.body;
   return (
     <main className="publication reading">
       <Link href={`/${lang}/blog/`} className="back">
@@ -36,17 +33,14 @@ export default async function Article({ params }: Props) {
           <Byline post={post} />
           <Cover post={post} />
           <div lang="en">
-            <Content html={article.html} zh={zh} />
+            <div className="manual"><Body components={components}/></div>
           </div>
-          <a className="back" href={`https://aibrix.github.io/posts/${slug}/`}>
-            AIBrix Blogs <ArrowUpRight size={15} />
-          </a>
         </article>
         <aside>
           <strong>{zh ? "文章目录" : "On this page"}</strong>
-          {article.headings.map((h) => (
-            <a key={h.id} href={"#" + h.id}>
-              {h.label}
+          {post.toc.filter(h => h.depth === 2).map((h) => (
+            <a key={h.url} href={h.url}>
+              {h.title}
             </a>
           ))}
         </aside>

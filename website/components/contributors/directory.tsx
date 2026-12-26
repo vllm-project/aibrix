@@ -18,9 +18,9 @@
 'use client';
 
 import Link from 'next/link';
-import { ArrowUpRight, ChevronLeft, ChevronRight, FlipHorizontal2, Layers, Search, Shuffle, Snowflake, X } from 'lucide-react';
+import { ArrowUpRight, ChevronLeft, ChevronRight, Layers, Search, Shuffle, Snowflake, X } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent } from 'react';
-import { Card } from './card';
+import { Card, FlipButton } from './card';
 import { ThemedCardFace } from './card-face';
 import { AnnualBadge } from './festive/annual-badge';
 import { FESTIVE_ONLY } from './festive/card-details';
@@ -29,13 +29,14 @@ import { useFestive } from './festive/use-festive';
 import { useRosterGlow } from './festive/use-roster-glow';
 import {
   CONTRIBUTOR_ROLES,
+  avatar,
+  commitCount,
   evidenceLabel,
   evidenceUrl,
   profilePath,
   type Contributor,
   type LanguageKey,
 } from './types';
-import { avatar } from './types';
 import styles from './contributors.module.css';
 
 const PAGE_SIZE = 12;
@@ -359,9 +360,6 @@ export function Directory({ people, lang }: { people: Contributor[]; lang: Langu
   };
 
   const label = (r: Role) => (r === 'All' ? (zh ? '全部' : 'All') : r);
-  const flipFront = zh ? '翻面' : 'Flip card';
-  const flipBack = zh ? '查看正面' : 'Show front';
-  const flipLabel = back ? flipBack : flipFront;
   const window_ = found
     .map((person, i) => ({ person, i }))
     .filter(({ i }) => Math.abs(i - center) <= REACH);
@@ -471,12 +469,10 @@ export function Directory({ people, lang }: { people: Contributor[]; lang: Langu
                 key={person.login}
                 className={styles.slot}
                 data-i={i}
-                data-offset={i - center}
-                data-login={person.login}
                 aria-hidden={Math.abs(i - center) > 2}
               >
                 {i === armed ? (
-                  <Card person={person} lang={lang} backOverride={back} onFlip={() => setBack(!back)} interactive3d lift={0.052} />
+                  <Card person={person} lang={lang} backOverride={back} onFlip={() => setBack(!back)} lift={0.052} />
                 ) : (
                   <button
                     type="button"
@@ -514,22 +510,7 @@ export function Directory({ people, lang }: { people: Contributor[]; lang: Langu
               <button type="button" disabled={count < 2} onClick={() => step(-1)} aria-label={zh ? '上一张' : 'Previous card'}>
                 <ChevronLeft aria-hidden size={16} strokeWidth={1.75} />
               </button>
-              <button
-                type="button"
-                className={styles.flipButton}
-                onClick={() => setBack(!back)}
-                aria-pressed={back}
-                aria-label={flipLabel}
-              >
-                <span className={styles.flipFace} aria-hidden={back} data-hidden={back || undefined}>
-                  <FlipHorizontal2 aria-hidden size={15} strokeWidth={1.75} />
-                  {flipFront}
-                </span>
-                <span className={styles.flipFace} aria-hidden={!back} data-hidden={!back || undefined}>
-                  <FlipHorizontal2 aria-hidden size={15} strokeWidth={1.75} />
-                  {flipBack}
-                </span>
-              </button>
+              <FlipButton lang={lang} back={back} onFlip={() => setBack(!back)} />
               <button type="button" disabled={count < 2} onClick={() => step(1)} aria-label={zh ? '下一张' : 'Next card'}>
                 <ChevronRight aria-hidden size={16} strokeWidth={1.75} />
               </button>
@@ -568,7 +549,7 @@ export function Directory({ people, lang }: { people: Contributor[]; lang: Langu
           {festive && <PixelHatSprite />}
           <div ref={list} className={festive ? `${styles.roster} ${styles.winter}` : styles.roster}>
             {shown.map((p) => (
-              <article key={p.login} data-login={p.login} data-appointed={p.role !== 'Contributor' || undefined}>
+              <article key={p.login} data-appointed={p.role !== 'Contributor' || undefined}>
                 {festive && (
                   <span className={`${styles.frost} ${FESTIVE_ONLY}`} aria-hidden>
                     <Snowflake strokeWidth={1} />
@@ -607,7 +588,7 @@ export function Directory({ people, lang }: { people: Contributor[]; lang: Langu
                 </ul>
                 <footer>
                   <span>
-                    {zh ? `${p.total} 次提交 · 自 ${p.since}` : `${p.total} ${p.total === 1 ? 'commit' : 'commits'} · since ${p.since}`}
+                    {commitCount(p.total, lang)} · {zh ? '自' : 'since'} {p.since}
                   </span>
                   <nav aria-label={p.login}>
                     <button type="button" onClick={() => showInDeck(p.login)}>

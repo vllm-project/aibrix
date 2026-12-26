@@ -17,7 +17,7 @@
 
 // What the Christmas look adds to the 690x390 metal card. It is drawn with plain attributes inside the
 // card's own SVG, because a saved card leaves the page's stylesheets and symbols behind.
-import type { ReactNode } from 'react';
+import { useId, type ReactNode } from 'react';
 import { commitCount, type AnnualStats, type LanguageKey } from '../types';
 import { HAT_SIZE, PixelHat } from './pixel-art';
 
@@ -48,11 +48,12 @@ type Frost = { flake: string; opacity: number };
 
 /** One crystal is a broad, faint stroke with a fine bright one inside it, like a frosted pane. */
 function Flake({ x, y, r, turn, strength = 1, frost }: { x: number; y: number; r: number; turn: number; strength?: number; frost: Frost }) {
-  const d = crystal(r);
+  const id = useId();
   return (
     <g transform={`translate(${x} ${y}) rotate(${turn})`} opacity={frost.opacity * strength} fill="none" stroke={frost.flake} strokeLinecap="round" strokeLinejoin="round">
-      <path d={d} strokeWidth={r * 0.085} strokeOpacity=".4" />
-      <path d={d} strokeWidth={Math.max(0.9, r * 0.024)} />
+      <defs><path id={id} d={crystal(r)} /></defs>
+      <use href={`#${id}`} strokeWidth={r * 0.085} strokeOpacity=".4" />
+      <use href={`#${id}`} strokeWidth={Math.max(0.9, r * 0.024)} />
     </g>
   );
 }
@@ -79,6 +80,7 @@ export function CardFrost({ frost, back = false }: { frost: Frost; back?: boolea
  * at radius 118, so its own lines are never touched.
  */
 export function WinterRing({ color, cut }: { color: string; cut: (draw: (ink: (color: string) => string) => ReactNode) => ReactNode }) {
+  const id = useId();
   const R = 124.5;
   const marks: { d: string; width: number }[] = [];
   for (let i = 0; i < 8; i++) {
@@ -101,7 +103,12 @@ export function WinterRing({ color, cut }: { color: string; cut: (draw: (ink: (c
   }
   return (
     <g className={FESTIVE_ONLY}>
-      {cut((ink) => marks.map(({ d, width }, i) => <path key={i} d={d} stroke={ink(color)} strokeWidth={width} />))}
+      <defs>
+        <g id={id}>
+          {marks.map(({ d, width }, i) => <path key={i} d={d} strokeWidth={width} />)}
+        </g>
+      </defs>
+      {cut((ink) => <use href={`#${id}`} stroke={ink(color)} />)}
     </g>
   );
 }
@@ -130,24 +137,18 @@ export function BadgeMark({ icon, color = 'currentColor' }: { icon: AnnualStats[
   return <path d={MARKS[icon]} fill="none" stroke={color} strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />;
 }
 
-// Advance widths of IBM Plex Sans Medium in thousandths of an em. The card is also drawn where text
-// cannot be measured, so the plate behind the badge is sized from these.
-const WIDTHS = Object.fromEntries(
-  Object.entries({
-    240: " '", 265: 'ij', 286: 'l,', 340: 'f·', 365: 't', 383: 'r', 401: '-', 414: 'I', 490: 'zs', 512: 'cvLy', 535: 'xJg', 550: 'kae', 562: 'o', 575: 'FT',
-    580: 'hnu', 592: 'bdpqZE', 599: 'S', 625: 'YPV', 637: 'CX', 658: 'RBAK', 684: 'DU', 709: 'GOQ', 714: 'HN', 799: 'w', 815: 'M', 882: 'm', 926: 'W',
-  }).flatMap(([width, letters]) => Array.from(letters, (letter) => [letter, Number(width) / 1000])),
-);
-const measure = (text: string, size: number) => Array.from(text).reduce((sum, letter) => sum + (WIDTHS[letter] ?? 1), 0) * size;
+// Advance widths in em for the English commit count. Each digit and CJK character reserves one em.
+const widths: Record<string, number> = { ' ': 0.24, c: 0.512, o: 0.562, m: 0.882, i: 0.265, t: 0.365, s: 0.49 };
 
-export type PlateInk = { face: string; faceOpacity: number; edge: string; edgeOpacity: number; year: string; word: string; marks: Record<AnnualStats['icon'], string> };
+type PlateInk = { face: string; faceOpacity: number; edge: string; edgeOpacity: number; year: string; word: string; marks: Record<AnnualStats['icon'], string> };
 
 /** The badge plate, in the quiet band between the title and the lower groove. */
 export function AnnualPlate({ annual, lang, ink, mono }: { annual: AnnualStats; lang: LanguageKey; ink: PlateInk; mono: { fontFamily: string } }) {
   const word = commitCount(annual.count, lang);
+  const em = Array.from(word).reduce((sum, letter) => sum + (widths[letter] ?? 1), 0);
   return (
     <g className={FESTIVE_ONLY} transform="translate(44 282.5)">
-      <rect x=".4" y=".4" width={(measure(word, 11.5) + 71).toFixed(1)} height="24" rx="7" fill={ink.face} fillOpacity={ink.faceOpacity} stroke={ink.edge} strokeOpacity={ink.edgeOpacity} strokeWidth=".8" />
+      <rect x=".4" y=".4" width={(em * 11.5 + 71).toFixed(1)} height="24" rx="7" fill={ink.face} fillOpacity={ink.faceOpacity} stroke={ink.edge} strokeOpacity={ink.edgeOpacity} strokeWidth=".8" />
       <g transform="translate(8 5.4)">
         <BadgeMark icon={annual.icon} color={ink.marks[annual.icon]} />
       </g>

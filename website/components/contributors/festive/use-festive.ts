@@ -19,7 +19,6 @@
 
 import { useSyncExternalStore } from 'react';
 import {
-  FESTIVE_CHRISTMAS_ENABLED,
   FESTIVE_STORAGE_KEY,
   resolveFestive,
   withoutFestiveParameters,
@@ -40,7 +39,7 @@ function read() {
   } catch {
     // Without storage the page still follows its address, this visit's choice and the default.
   }
-  return resolveFestive({ search: location.search, stored });
+  return resolveFestive(location.search, stored);
 }
 
 function publish(next: boolean) {
@@ -58,8 +57,6 @@ const onStorage = (event: StorageEvent) => {
 };
 
 function subscribe(listener: () => void) {
-  // Out of season nothing can turn the look on, so nothing needs watching.
-  if (!FESTIVE_CHRISTMAS_ENABLED) return () => {};
   if (!listeners.size) {
     window.addEventListener('storage', onStorage);
     // Back and Forward can cross entries the router never saw, such as a followed `#history` link.
@@ -77,9 +74,8 @@ function subscribe(listener: () => void) {
 }
 
 const snapshot = () => (current ??= read());
-const serverSnapshot = () => FESTIVE_CHRISTMAS_ENABLED;
+const serverSnapshot = () => true;
 
-export const festiveStore = { subscribe, snapshot };
 export const useFestive = () => useSyncExternalStore(subscribe, snapshot, serverSnapshot);
 
 const never = () => () => {};

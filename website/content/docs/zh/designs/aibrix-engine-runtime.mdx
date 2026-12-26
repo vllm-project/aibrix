@@ -1,0 +1,32 @@
+---
+title: "AIBrix Engine Runtime"
+---
+
+<span id="aibrix-engine-runtime" />
+
+<span id="id1" />
+
+AI Engine Runtime 是推理容器的统一管理层。它是一个多功能 sidecar，用于指标标准化、模型下载和本地模型管理。AI Runtime 屏蔽推理引擎侧的实现细节，提供统一方式来指导模型下载与管理，并暴露推理监控指标。
+
+当前该组件主要用于 LoRA 模型部署和多引擎支持。大多数场景不必安装 runtime。随着对更多推理引擎的支持以及冷启动管理等能力的完善，runtime 会更加有用。
+
+## 简介 [#introduction]
+
+AI Engine Runtime 是 AIBrix 控制面与推理引擎 Pod 之间的桥梁，用于模型管理、引擎配置、可观测性以及与厂商无关的引擎支持。
+
+- <strong>控制面集成 API</strong> ：确保控制面与推理 Pod 之间的通信。LoRA 适配器控制器、自动扩缩容器和冷启动管理器等组件可以通过云原生方式动态管理推理容器资源。
+- <strong>抽象厂商特定的推理引擎</strong> ：AI Engine Runtime 面向多种推理引擎（含主流引擎）设计。各引擎 API 并不相同。AIRuntime 不与特定引擎紧耦合，而是抽象模型加载/卸载、适配器配置和性能监控等关键操作，使新的推理后端可以低成本接入。
+- <strong>可观测性</strong> ：为不同推理引擎提供统一监控接口，便于一致地跟踪性能并排查问题。
+
+<div className="admonition attention">
+<p className="admonition-title">注意</p>
+
+该 runtime 不同于 Istio sidecar。数据面流量不会经过它，它只为控制面交互提供管理能力。
+
+</div>
+
+[![ai-engine-runtime-overview](/images/docs/ai-engine-runtime-overview.png)](/images/docs/ai-engine-runtime-overview.png)
+
+## 参见 [#related-documents]
+
+- [AI Engine Runtime](/zh/docs/features/model-serving/runtime/)：使用 AI Runtime sidecar。

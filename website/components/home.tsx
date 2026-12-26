@@ -2,14 +2,13 @@ import localFont from "next/font/local";
 import Link from "next/link";
 import { ArrowRight, ArrowUpRight } from "lucide-react";
 import { siGithub } from "simple-icons";
-import en from "../.generated/en/excerpts.json";
-import cn from "../.generated/zh/excerpts.json";
+import { guide } from "../source";
 import { Cluster } from "./cluster";
 import { FeatureIcon } from "./feature-icon";
 
 const project = "https://github.com/vllm-project/aibrix";
 const headline = localFont({
-  src: "../app/fonts/ibm-plex-serif/ibm-plex-serif.woff2",
+  src: "../app/fonts/ibm-plex/ibm-plex-serif.woff2",
   weight: "100 700",
   adjustFontFallback: "Times New Roman",
   display: "swap",
@@ -21,9 +20,18 @@ function Mark({ path }: { path: string }) {
 
 export function Home({ zh }: { zh: boolean }) {
   const docs = zh ? "/zh/docs/" : "/en/docs/";
-  const copy = zh ? cn : en;
-  const split = copy.title.indexOf("LLM");
-  const features = ["gateway", "autoscaling", "cache", "pd-disaggregation", "lora", "omni"] as const;
+  const lang = zh ? "zh" : "en";
+  const { hero, description, features: heading } = guide(lang).data;
+  if (!hero || !heading) throw new Error(`Missing homepage metadata in ${lang}/index.mdx`);
+  const split = hero.indexOf("LLM");
+  const features = [
+    ["gateway", "features/gateway-routing/gateway-plugins"],
+    ["autoscaling", "features/scaling-performance/autoscaling/autoscaling"],
+    ["cache", "features/scaling-performance/kvcache-offloading"],
+    ["pd-disaggregation", "features/gateway-routing/pd-disaggregation"],
+    ["lora", "features/model-serving/lora-dynamic-loading"],
+    ["omni", "features/gateway-routing/omni"],
+  ] as const;
   return (
     <>
       <main className="home">
@@ -31,9 +39,9 @@ export function Home({ zh }: { zh: boolean }) {
           <div className="wrap hero-inner">
             <div className="intro">
               <h1 className={zh ? "font-display" : headline.className}>
-                {copy.title.slice(0, split)}<br/><span>{copy.title.slice(split)}</span>
+                {hero.slice(0, split)}<br/><span>{hero.slice(split)}</span>
               </h1>
-              <p>{copy.intro}</p>
+              <p>{description}</p>
               <div className="actions">
                 <Link className="cta primary" href={docs + "getting_started/quickstart/"}>
                   {zh ? "快速开始" : "Get started"} <ArrowRight size={18}/>
@@ -50,30 +58,30 @@ export function Home({ zh }: { zh: boolean }) {
         <div className="engine-band">
           <div className="wrap engines">
             <Link className="engine-label" href={docs + "features/model-serving/multi-engine/"}>
-              {copy.engines} <ArrowUpRight size={14}/>
+              {guide(lang, "features/model-serving/multi-engine").data.title} <ArrowUpRight size={14}/>
             </Link>
             <span className="engine-vllm">
-              <img className="on-light" src="/engines/vllm-light.png" alt="vLLM"/>
-              <img className="on-dark" src="/engines/vllm-dark.png" alt="vLLM"/>
+              <img className="on-light" src="/images/vllm-light.png" alt="vLLM"/>
+              <img className="on-dark" src="/images/vllm-dark.png" alt="vLLM"/>
             </span>
-            <img className="engine-sglang" src="/engines/sglang.svg" alt="SGLang"/>
+            <img className="engine-sglang" src="/images/sglang.svg" alt="SGLang"/>
             <span className="engine-nvidia">
-              <img className="on-light" src="/engines/nvidia-blk.svg" alt="NVIDIA"/>
-              <img className="on-dark" src="/engines/nvidia-wht.svg" alt="NVIDIA"/>
+              <img className="on-light" src="/images/nvidia-light.svg" alt="NVIDIA"/>
+              <img className="on-dark" src="/images/nvidia-dark.svg" alt="NVIDIA"/>
             </span>
-            <img className="engine-xllm" src="/engines/xllm.png" alt="xLLM"/>
+            <img className="engine-xllm" src="/images/xllm.png" alt="xLLM"/>
           </div>
         </div>
         <section className="wrap features">
-          <h2>{copy.heading}</h2>
+          <h2>{heading}</h2>
           <div className="feature-grid">
-            {features.map(name => {
-              const { href, title, body } = copy.features[name];
+            {features.map(([name, path]) => {
+              const { url, data } = guide(lang, path);
               return (
-                <Link className="feature" key={href} href={href}>
+                <Link className="feature" key={name} href={url + "/"}>
                   <div><FeatureIcon name={name}/><ArrowUpRight size={17}/></div>
-                  <h3>{title}</h3>
-                  <p>{body}</p>
+                  <h3>{data.title}</h3>
+                  <p>{data.description}</p>
                 </Link>
               );
             })}

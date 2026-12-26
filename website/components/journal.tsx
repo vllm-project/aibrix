@@ -15,7 +15,7 @@ export function Byline({ post }: { post: Post }) {
     <div className="byline">
       {post.byline && (
         <span>
-          <img src="/author-mark.svg" alt="" width="20" />
+          <img src="/images/author-mark.svg" alt="" width="20" />
           {post.byline}
         </span>
       )}

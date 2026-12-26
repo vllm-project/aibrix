@@ -19,7 +19,7 @@ access and two other gateway strategies on a shared-prefix workload.
 ## Prerequisites
 
 1. Install AIBrix. See the
-   [installation guide](https://aibrix.readthedocs.io/latest/getting_started/installation/installation.html).
+   [installation guide](../../website/content/docs/en/getting_started/installation/installation.mdx).
    The results below were collected with the v0.8.0 release manifests.
 2. Install HAMi with the Hygon [HCU device plugin](https://github.com/HYGON-AI/k8s-hcu-device-plugin). The nodes must expose
    `hygon.com/hcunum`, `hygon.com/hcucores`, and `hygon.com/hcumem`. In this

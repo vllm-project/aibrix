@@ -1,0 +1,91 @@
+---
+title: "Canary 路由"
+---
+
+<span id="canary-routing" />
+
+<span id="id1" />
+
+Canary 路由将受控的一部分流量发送到运行新模型版本、新引擎版本或新引擎参数的 Pod，并保证这部分流量永远不会落到生产 Pod 上。生产流量仍会使用所有健康 Pod（包括 canary Pod），因此 canary 容量不会被浪费。
+
+v1 中每个模型只支持一个 canary 组。不支持按权重拆分生产流量、自动晋升或回滚，以及仅排除生产 Pod 的能力。
+
+## 标记 canary Pod [#mark-canary-pods]
+
+为 canary Deployment 的 Pod 添加标签：
+
+```yaml
+metadata:
+  labels:
+    model.aibrix.ai/name: my-model
+    model.aibrix.ai/canary: "true"
+```
+
+没有该标签或使用其他取值的 Pod 均为生产 Pod。
+
+## 标记 canary 请求 [#mark-canary-requests]
+
+发送普通的 chat completions 请求，并带上 canary 头：
+
+```bash
+curl -v http://${ENDPOINT}/v1/chat/completions \
+-H "x-aibrix-canary: true" \
+-H "Content-Type: application/json" \
+-d '{
+    "model": "your-model-name",
+    "messages": [
+        {"role": "user", "content": "Tell me about AIBrix"}
+    ]
+}'
+```
+
+路由成功后，响应会通过 `target-pod` 报告选中的 Pod，并通过 `target-pod-ip` 报告其地址，从而确认该请求由 canary Pod 处理：
+
+```text
+HTTP/1.1 200 OK
+content-type: application/json
+target-pod: my-model-canary-6d9f7c8b5-x2k4p
+target-pod-ip: 10.0.0.23:8000
+```
+
+仅接受 `true`。其他任何取值（包括 `false`）都会返回 `400` 及 `invalid_canary_header` 错误码，这样 `false` 或具名 canary 组将来获得新语义时不会悄无声息地生效。匹配是精确的：`TRUE` 会被拒绝。HTTP 字段值两端的可选空白会在网关读取前被移除，因此 \`\` true \`\` 会被当作 `true`。不带该头的请求属于生产流量。功能启用期间，该头会在请求到达引擎前被移除。
+
+## 启用该功能 [#enable-the-feature]
+
+```text
+AIBRIX_GATEWAY_CANARY_ROUTING_ENABLED=true
+```
+
+该功能默认关闭（`false`）。关闭时该头会被忽略，路由也不会产生额外开销。
+
+## 路由规则 [#routing-rules]
+
+| 请求 | 候选 Pod |
+| --- | --- |
+| 生产请求（无该头） | 该模型的所有可路由 Pod |
+| Canary 请求（`x-aibrix-canary: true`） | 仅带有 `model.aibrix.ai/canary: "true"` 标签的可路由 Pod |
+| Canary 请求，但没有可路由的 canary Pod | 返回 `503` 及 `x-aibrix-error-no-canary-backends` 头 |
+
+Canary 请求永远不会回退到生产 Pod。过滤发生在 Pod 选择之前，因此会话亲和性、前缀缓存与 least-request 打分、副本 inflight 过滤、PD 选择以及重试都只会看到 canary Pod。被拒绝的 canary 请求会在扣减模型 RPS 之前返回，因此不会占用 RPS 配额。
+
+当 canary 请求没有可用的路由策略（`RouterNotSet`，也是许多部署的默认值）时，网关会在 canary Pod 上使用 `least-request` 进行路由，并记录日志。否则，请求会被交给 HTTPRoute，而 HTTPRoute 不会固定到具体 Pod。
+
+## 与现有功能的交互 [#interaction-with-existing-features]
+
+<strong>引擎探测与路径改写。</strong> 对于 canary 请求，引擎标签以及引擎相关的路径改写都从 canary Pod 读取，因此更换引擎的 canary 会按该引擎的行为处理。生产流量也可能落到 canary Pod，因此在 v1 中，同一模型的生产 Pod 与 canary Pod 不能混用不同引擎类型。
+
+<strong>配置 Profile。</strong> 模型级配置 Profile 在 canary 过滤之前从完整 Pod 列表解析。v1 中 canary Pod 不能携带自己的配置 Profile，请使用模型级的 Profile。
+
+<strong>外部路由。</strong> `external` 策略接收到的是经过 canary 过滤的候选列表，如果决策结果指向列表之外的 Pod，该决策会被拒绝。外部路由器回退时，回退路由器也会收到同一份过滤后的列表。
+
+<strong>视频任务。</strong> 异步视频任务的后续请求会固定到创建该任务的 Pod。Canary 任务的后续请求会留在其 canary Pod 上；即使生产任务的后续请求带了 canary 头，也仍会发往该任务原本的Pod，而不会返回 canary `503`。
+
+<strong>Prefill/decode（PD）。</strong> Canary 过滤发生在 PD 选择之前，因此 canary 请求永远不会到达生产 Pod。如果 canary 请求的 canary Pod 无法组成完整的 prefill/decode roleset，它会收到通用的 not-ready 错误，而不是 canary `503`。
+
+<strong>限流。</strong> `requestsPerSecondPerReplica` 仍会统计所有可路由副本，包括 canary。
+
+<strong>会话亲和性。</strong> `x-session-id` 仍是单个头：携带生产 Pod 会话 ID 的 canary 请求在 canary 过滤后的列表中找不到该 Pod，因此亲和性会将其重新路由到 canary Pod 并重写该头。`x-aibrix-session-key` 的服务端固定记录按 canary 标记隔离，因此 canary 请求不会覆盖生产固定记录（反之亦然），生产侧的键也保持原有形态。
+
+## 指标 [#metrics]
+
+功能启用期间，路由后的请求计数 `gateway_request_model_success_total` 与 `gateway_request_model_fail_total` 会带一个 `canary` 标签，取值为 `true` 或 `false`，便于对比 canary 与生产的结果。

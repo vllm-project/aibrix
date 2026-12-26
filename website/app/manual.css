@@ -5,25 +5,22 @@
 #nd-page { min-width:0; }
 .manual { font-size:16px; line-height:1.75; overflow-wrap:anywhere; }
 #nd-page section, .manual [id] { scroll-margin-top:calc(var(--bar) + 70px); }
-.manual :is(h1,h2,h3,h4) { line-height:1.333; letter-spacing:-.01em; font-weight:500; text-wrap:balance; }
+.manual :is(h1,h2,h3,h4):not(.guide-cards *) { line-height:1.333; letter-spacing:-.01em; font-weight:500; text-wrap:balance; }
 .manual h2 { font-size:24px; margin:48px 0 24px; }
-.manual h3 { font-size:20px; line-height:32px; margin:32px 0 12px; }
+.manual h3:not(.not-prose) { font-size:20px; line-height:32px; margin:32px 0 12px; }
 .manual h4 { font-size:18px; margin:24px 0 12px; }
 .manual p { margin:20px 0; }
-.manual > section:first-child > p:first-of-type,
+.manual > p:first-child,
 .manual h2 + :is(p,h3), .manual h3 + p { margin-top:0; }
-.manual a { color:var(--ink); text-decoration:underline; text-underline-offset:.2em; text-decoration-color:color-mix(in oklab,var(--foreground) 30%,transparent); }
-.manual a:hover { text-decoration-color:currentColor; }
+.manual a:not([data-card]) { color:var(--ink); text-decoration:underline; text-underline-offset:.2em; text-decoration-color:color-mix(in oklab,var(--foreground) 30%,transparent); }
+.manual a:not([data-card]):hover { text-decoration-color:currentColor; }
 .manual strong { color:var(--ink); font-weight:500; }
 .manual .admonition { padding:12px 16px; border:1px solid var(--border); background:var(--card); border-radius:var(--radius-xl); margin:16px 0; font-size:.94em; }
 .manual .admonition p { margin:.4em 0; }
 .manual .admonition-title { font-weight:640; color:var(--primary-text); }
-.manual .related-documents h2 { margin-bottom:16px; }
-.manual .related-documents li { margin:6px 0; }
-.manual .related-documents a { font-weight:500; }
 .manual .warning,.manual .attention,.manual .caution { border-color:#edac325c; background:#e5ae2a0e; }
 .manual :is(.warning,.attention,.caution) .admonition-title { color:#c68724; }
-.manual code, .manual .literal { font-family:var(--font-stack-mono),monospace; padding:2px 5px; background:var(--muted); border-radius:var(--radius-sm); font-size:.86em; }
+.manual code { font-family:var(--font-stack-mono),monospace; padding:2px 5px; background:var(--muted); border-radius:var(--radius-sm); font-size:.86em; }
 .manual code::before, .manual code::after { content:none; }
 .manual .highlight { position:relative; margin:16px 0; }
 .manual .highlight pre { padding-top:44px; }
@@ -59,10 +56,11 @@
   color:var(--muted-foreground); padding:2px 9px; font-size:12px;
 }
 .manual .copy-code:hover { background:var(--flat-face-hover); }
-.highlight :is(.k,.kn,.kd,.kc,.o,.nt) { color:light-dark(#1154a4,#88c2ff); }
-.highlight :is(.s,.s1,.s2,.sa,.sh,.mi) { color:light-dark(#196550,#8cdec7); }
-.highlight :is(.c,.c1,.cm) { color:var(--muted-foreground); }
-.highlight :is(.nb,.nf,.na,.nv) { color:light-dark(#964600,#f4be84); }
+.manual .math { overflow:auto; margin:1em 0; }
+.manual .math code { white-space:pre-wrap; }
+.manual pre code { border:0; padding:0; font:inherit; background:none; color:inherit; }
+.manual .highlight code span { color:var(--shiki-light); }
+.dark .manual .highlight code span { color:var(--shiki-dark); }
 .manual table { display:block; width:100%!important; overflow:auto; margin:1.6em 0; font-size:.89em; line-height:1.55; }
 .manual th,.manual td { padding:12px; min-width:112px; border:1px solid var(--stroke); text-align:left; }
 .manual th { background:var(--surface); }
@@ -72,6 +70,6 @@
 .manual ol { list-style:decimal; }
 .manual li { margin:.48em 0; }
 .manual img { max-width:100%; height:auto; background:white; border-radius:10px; }
-.manual pre.mermaid { background:var(--surface); color:var(--muted-foreground); border-color:var(--stroke); }
-.manual pre.mermaid svg { margin:auto; }
+.manual .mermaid { overflow:auto; background:var(--surface); padding:16px; border:1px solid var(--stroke); border-radius:var(--radius-xl); }
+.manual .mermaid svg { margin:auto; }
 .manual figcaption { font-size:.89em; color:var(--muted-foreground); }

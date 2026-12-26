@@ -1,0 +1,126 @@
+---
+title: "前缀缓存感知路由"
+---
+
+<span id="prefix-cache-aware-routing" />
+
+<span id="id1" />
+
+许多 LLM 请求共享很长的 prompt 前缀：系统提示词、共享文档，或对话中此前的轮次。已经处理过该前缀的引擎仍保留着对应的 KVCache 块，因此可以跳过大部分 prefill 工作。前缀缓存感知路由会把每个请求发送到已持有最长匹配前缀的 Pod，从而降低首 token 延迟（TTFT）并节省 GPU 算力。
+
+`prefix-cache` 策略内置于 AIBrix 网关。在默认模式下，它无需改动引擎，但每个引擎必须自行启用前缀缓存（prefix caching），路由才能发挥作用。
+
+## 工作原理 [#how-it-works]
+
+对每个请求，网关会执行以下步骤：
+
+1. 按请求体的结构构建 prompt 文本，所有 API 的处理方式相同。保留 prompt 字段（例如 `messages` 、 `input` 、 `prompt` 、 `system` 、 `instructions` 和 `tools` ），丢弃采样参数和标识符。以规范形式写出这些字段，并把对话放在最后，使后一轮对话延续前一轮；图片等二进制数据会被替换为一个简短的哈希。规范形式不受客户端重建所重发历史的方式影响：null 成员、空字符串和空数组、工具调用 `arguments` 的空白和键顺序，以及较早轮次的 `reasoning` 或 `reasoning_content` 都会被忽略。
+2. 对文本做 tokenize，并把结果切分为固定大小的块。每个块的哈希都包含前一个块的哈希，因此只有在它之前的所有内容都匹配时，该块才会匹配。末尾不足一块的部分会被忽略。
+3. 按顺序在按模型划分的前缀索引中查找这些块，遇到没有任何就绪 Pod 持有的块时停止。Pod 的前缀匹配度是它从头开始持有的请求块所占的百分比。
+4. 根据前缀匹配度和各 Pod 的负载选择 Pod，详见 [选择 Pod](/zh/docs/features/gateway-routing/prefix-cache-aware-routing/#prefix-cache-choosing-pod) 。
+5. 把所选 Pod 记录为持有该请求的块，使之后具有相同前缀的请求跟随到该 Pod。
+
+The gateway also writes the same prompt fields as plain text, without JSON syntax, for prompt-size estimates: VTC, the `promptTokens*` hints of config profiles, and the prompt length used by the SLO queue, in-flight tracking and PD routing. These estimates count the system prompt, instructions, role names and, while `AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS` is on, tool definitions, as well as the messages. In KV event sync mode, requests other than chat completions and completions are tokenized from this plain text; those two are tokenized by the engine from the request’s own fields, forwarded as sent.
+
+## 路由模式 [#routing-modes]
+
+| 模式 | 前缀索引 | 说明 |
+| --- | --- | --- |
+| 标准模式（默认） | 每个网关副本内的哈希表。每当网关把某个前缀路由到某个 Pod，就会把该 Pod 加入索引。 | 适用于任何引擎，无需额外配置。索引反映的是网关把请求发到了哪里，而不是引擎当前实际缓存了什么，因此可能滞后于引擎侧的缓存淘汰。 |
+| KV Cache 事件同步 | 由引擎自身的块写入和块移除事件驱动的索引。通过 `AIBRIX_PREFIX_CACHE_KV_EVENT_SYNC_ENABLED=true` 启用。 | 跟随各引擎真实的缓存状态。它要求引擎发布 KVCache 事件，并会自动启用 remote tokenizer。参见 [KV Cache 事件同步](/zh/docs/features/scaling-performance/kv-event-sync/) 。 |
+
+两种模式使用相同的 Pod 选择方式。
+
+## 启用该策略 [#enabling-the-strategy]
+
+通过 `routing-strategy` 请求头为单个请求选择该策略：
+
+```bash
+curl -v http://${ENDPOINT}/v1/chat/completions \
+-H "routing-strategy: prefix-cache" \
+-H "Content-Type: application/json" \
+-d '{
+    "model": "your-model-name",
+    "messages": [
+        {"role": "system", "content": "You are a helpful assistant. Answer using the attached policy document."},
+        {"role": "user", "content": "Summarize section 3."}
+    ]
+}'
+```
+
+要让它成为某个模型的默认策略，请在该模型的 config profile 中设置 `routingStrategy` （见 [配置 Profile](/zh/docs/features/gateway-routing/gateway-plugins/#config-profiles) ），或把网关的 `ROUTING_ALGORITHM` 环境变量设为 `prefix-cache` 。这些方式的生效顺序见 [网关路由](/zh/docs/features/gateway-routing/gateway-plugins/) 。
+
+<span id="prefix-cache-choosing-pod" />
+
+## 选择 Pod [#choosing-the-pod]
+
+默认情况下，网关不会只根据前缀匹配度路由。它会在两个信号上为每个就绪 Pod 打分，把每个分数归一化到 0 到 1 的范围，并把请求发送到加权总分最高的 Pod：
+
+- Pod 的前缀匹配度，权重为 5；以及
+- Pod 的容量感知 `load-balance` 得分，权重为 4。
+
+这些权重偏向缓存亲和，但负载仍会起作用，因此前缀匹配度最高的 Pod 并不总是胜出。在任何策略运行之前，当各 Pod 之间的负载严重倾斜时，网关的负载不均衡门控还可能缩小候选范围。
+
+如果通过设置 `AIBRIX_ROUTING_AUTO_BLEND_LOAD_BALANCE_WEIGHT=0` 关闭混合， `prefix-cache` 会独立路由：
+
+1. 它先按前缀匹配度从高到低、再按运行中请求数从少到多，对持有匹配的 Pod 排序。
+2. 它选择第一个运行中请求数不高于 `mean + factor × σ` 的 Pod，其中均值和标准差 σ 取自候选 Pod， `factor` 为 `AIBRIX_PREFIX_CACHE_STANDARD_DEVIATION_FACTOR` 。它还会跳过运行中请求数超过 `c × (mean + 1)` 的 Pod，其中 `c` 为 `AIBRIX_PREFIX_CACHE_LOAD_CAP_FACTOR` 。在默认部署的系数 `2` 下，标准差检查无法在五个及以下 Pod 的池中跳过任何 Pod；该上限适用于任意规模的池。
+3. 如果没有 Pod 持有匹配，或没有 Pod 通过阈值，则回退到运行中请求数最少的 Pod。
+
+`prefix-cache-preble` 是另一个独立策略，它基于 Preble 成本模型权衡前缀命中和负载。所有策略见 [网关路由](/zh/docs/features/gateway-routing/gateway-plugins/) 。
+
+## 配置 [#configuration]
+
+在网关插件的 Deployment 上设置这些变量。默认值为内置默认值。
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `AIBRIX_PREFIX_CACHE_TOKENIZER_TYPE` | `character` | 本地 tokenizer： `character` （文本的 UTF-8 字节）或 `tiktoken` 。 |
+| `AIBRIX_PREFIX_CACHE_BLOCK_SIZE` | `4` | 前缀块的大小，单位为 tokenize 后 prompt 的字节数。使用 `tiktoken` 时，每个 token 计为 4 字节。块越小，匹配的前缀越精细，但需要哈希和存储的块也越多。启用 KV 事件同步时，该值只在模型收到第一个 KV 事件之前生效，之后使用引擎自身的块大小。 |
+| `AIBRIX_PREFIX_CACHE_BLOCK_NUMBER` | `200000` | 索引中块的最大数量。最久未更新的块最先被淘汰。 |
+| `AIBRIX_PREFIX_CACHE_EVICTION_DURATION_MINS` | `20` | 超过该时长未被刷新的块会过期。每当网关路由包含某个块的请求时，该块就会被刷新。同一时长也适用于块内的每个 Pod：超过该时长未被路由到该块的 Pod 不再计为匹配，即使该块仍因其他 Pod 而保留在缓存中。 |
+| `AIBRIX_PREFIX_CACHE_STANDARD_DEVIATION_FACTOR` | `1` | 上述独立选择中的 `factor` 。Model config profile 可以通过 `routingConfig.prefixCache.standardDeviationFactor` 按请求覆盖它。 |
+| `AIBRIX_PREFIX_CACHE_LOAD_CAP_FACTOR` | `1.5` | 运行中请求数超过 `max(c, 1) × (mean + 1)` 的匹配 Pod 会被跳过，其中 `c` 为该系数。仅在 `prefix-cache` 单独路由、即关闭 auto-blend（`AIBRIX_ROUTING_AUTO_BLEND_LOAD_BALANCE_WEIGHT=0`）时生效。与标准差检查不同，它适用于任意规模的 Pod 池。介于 `0` 与 `1` 之间的系数按 `1` 处理；`0`、负数或无法解析的值使用默认值 `1.5`。如需实际关闭该上限，可设置一个较大的值，例如 `100`。系数越小，牺牲的前缀缓存亲和性越多，负载也越均衡。仅可通过环境变量设置。 |
+| `AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS` | `true` | 把请求的 `tools` 以及旧版的 `functions` 纳入被哈希的文本，使消息相同但 tools 不同的请求不会被当作完全匹配。在 SGLang Pod（ `model.aibrix.ai/engine: sglang` ）上，会按 SGLang 的渲染方式应用 `tool_choice` ： `"none"` 时不包含 tools，指定某个函数时只保留该工具。vLLM 会渲染所有工具，因此其请求保留全部 tools。 |
+| `AIBRIX_PREFIX_CACHE_ROUTING_PROMPT_FIELDS` | `messages,input,prompt,contents,system,instructions,instruct,query,documents,questions,state,items` | 以逗号分隔的顶层字段，无论大小都保留在 prompt 文本中。设置该变量会替换默认列表。 `AIBRIX_PREFIX_CACHE_ROUTING_TRAILING_FIELDS` 中的字段仍会保留，该列表默认是对话字段（ `messages` 、 `input` 、 `prompt` 以及其余默认项），因此自定义 prompt 列表仍会保留这些字段，并丢弃 `system` 、 `instructions` 和 `instruct` ，除非在列表中写明。其他字段无论类型或大小都会被丢弃，因此只在后续轮次中出现的参数（例如 `stop_token_ids` 或 `guided_grammar`）不会破坏轮次之间的前缀。 `images` 、 `audio` 和 `videos` 为数组或字符串时作为 prompt 媒体保留；若为对象（例如 OpenAI chat 中设置回复语音的 `audio` ），则会被丢弃。 |
+| `AIBRIX_PREFIX_CACHE_ROUTING_TRAILING_FIELDS` | `query,documents,messages,input,prompt,contents,state,questions,items` | 以逗号分隔的顶层字段，按此顺序放在 prompt 文本的最后：先是引擎在对话之前渲染的部分（例如 chat 的 `documents` ），然后是每轮对话都会增长的对话字段，最后是引擎在其后渲染的部分。 |
+| `AIBRIX_PREFIX_CACHE_ROUTING_IGNORED_FIELDS` | `（空）` | 以逗号分隔的顶层字段，即使 prompt、尾部或媒体列表本会保留它们，也会被排除。未列入其他列表的字段本来就会被丢弃，因此默认值为空。对于本项和另外两个字段列表，未设置或为空时保留默认值：列表只能被替换，不能被清空。 |
+| `AIBRIX_PREFIX_CACHE_MEDIA_WEIGHT_IMAGE`、`AIBRIX_PREFIX_CACHE_MEDIA_WEIGHT_AUDIO` 和 `AIBRIX_PREFIX_CACHE_MEDIA_WEIGHT_VIDEO` | 三种类型均为 `0.90` | 当请求中只有这一个媒体部分时，单个 `image_url`、`audio_url` 或 `video_url` 聊天部分在匹配分数中所占的比例，取值在 `0` 到 `0.95` 之间。所有文本合计权重为 1，权重为 `w` 的部分额外增加 `w / (1 - w)`，因此权重为 `0.25` 的一张图片占 25%，两张图片各占 20%。加权的部分只能整体匹配，依据其类型、URL、`detail` 等其他成员，以及请求中针对该部分模态的 `mm_processor_kwargs` 和 `media_io_kwargs` 设置，因此仅主机名相同的 URL 不会获得任何分数，以不同帧数采样的同一视频也被视为不同的媒体。匹配前，URL 的协议和主机名会转为小写，默认端口和片段会被去除，可识别的签名 URL（S3、GCS、CloudFront、Azure SAS）的签名参数也会被移除，因此同一文件重新签名后的 URL 仍能匹配；长度超过 8 KiB 的 URL 按原样匹配，请求本身也按原样转发。设为 `0` 时，该部分仍按文本匹配，与之前相同。仅在使用本地分词器时生效，不适用于远程分词器或 KV 事件同步。 默认启用媒体加权。未设置或为空时保留默认值。将三种权重全部设为 `0` 可恢复不加权的文本匹配。 |
+| `AIBRIX_PREFIX_CACHE_MEDIA_URL_SORT_QUERY` | `true` | 匹配前，按名称对加权媒体 URL 的其余查询参数排序。 |
+| `AIBRIX_PREFIX_CACHE_MEDIA_URL_DROP_QUERY` | `false` | 匹配前丢弃加权媒体 URL 的整个查询字符串。这会合并查询参数选择不同内容（例如缩放宽度）的 URL，因此仅当查询参数从不影响内容时才启用。 |
+| `AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER` | `false` | 使用引擎自带的 tokenizer 服务，而不是本地 tokenizer 进行 tokenize。 |
+| `AIBRIX_PREFIX_CACHE_KV_EVENT_SYNC_ENABLED` | `false` | 使用 KV 事件同步模式。 |
+| `AIBRIX_ROUTING_AUTO_BLEND_PREFIX_CACHE_WEIGHT` 和 `AIBRIX_ROUTING_AUTO_BLEND_PREFIX_CACHE_LOAD_BALANCE_WEIGHT` | `5` 和 `4` | 默认混合中，前缀匹配度和 `load-balance` 的权重。 |
+| `AIBRIX_ROUTING_AUTO_BLEND_LOAD_BALANCE_WEIGHT` | `1` | 设为 `0` 可关闭自动混合。 |
+
+`config/gateway/gateway-plugin` 中随附的网关清单把 `AIBRIX_PREFIX_CACHE_BLOCK_SIZE` 设为 `128` ，把 `AIBRIX_PREFIX_CACHE_STANDARD_DEVIATION_FACTOR` 设为 `2` ，因此默认安装使用这些值。
+
+## 注意事项 [#things-to-know]
+
+- 在标准模式下，索引是根据网关自身路由决策构建的估计值。如果需要索引跟随引擎的真实缓存状态，请使用 KV 事件同步。
+- 每个网关副本都有自己的索引。设置 `AIBRIX_STATESYNC_ENABLED=true` 后，各副本通过 Redis 共享索引并定期同步，因此会逐渐趋于一致。此时各副本也会使用相同的哈希种子（除非设置了 `AIBRIX_PREFIX_CACHE_HASH_SEED` ，否则为 `0` ）。
+- 索引按模型名称划分。在标准模式下，它受上述块数量上限和过期时间限制。
+- 短于一个块的 prompt 前缀无法匹配。
+
+## 可观测性 [#observability]
+
+该策略导出以下 Prometheus 指标：
+
+- `aibrix_prefix_cache_routing_decisions_total` ，按前缀匹配度分桶
+- `aibrix_prefix_cache_routing_selection_total` ，按结果划分： `prefix_match` 、 `prefix_match_skipped` 或 `least_request_fallback`
+- `aibrix_prefix_cache_routing_latency_seconds`
+- `aibrix_prefix_cache_routing_errors_total`
+- `aibrix_prefix_cache_indexer_status`
+- `aibrix_prefix_cache_routing_text_fallback_total` ，按原因 `empty_routing_text` 划分：JSON 请求体没有给出 prompt 文本的 prefix-cache 路由。multipart 上传不计入。
+- `aibrix_prefix_cache_tokenize_skipped_total` ，按原因 `tokenizer_unsupported`、 `invalid_request` 或 `tokenize_error` 划分：KV-sync 请求（聊天请求或其他请求）因 tokenize 不可用或失败而在不做前缀匹配的情况下完成路由。客户端已取消的请求不计入。
+
+决策、选择、延迟和错误这几个序列由上述独立选择路径记录。默认自动混合生效时，这些序列保持不变。 `aibrix_prefix_cache_indexer_status`、 `aibrix_prefix_cache_routing_text_fallback_total` 和 `aibrix_prefix_cache_tokenize_skipped_total` 仍会更新，因为打分时会对 prompt 做 tokenize。
+
+## 相关页面 [#related-pages]
+
+- [网关路由](/zh/docs/features/gateway-routing/gateway-plugins/) ：所有路由策略及其选择方式。
+- [Prefill/Decode 分离（PD）](/zh/docs/features/gateway-routing/pd-disaggregation/)：复用此前缀索引的 PD prefill 打分。
+- [多轮对话与智能体路由](/zh/docs/features/gateway-routing/agentic-routing/) ：让同一次智能体运行的请求保持在同一个 Pod 上。
+- [KV Cache 事件同步](/zh/docs/features/scaling-performance/kv-event-sync/) ：用引擎缓存事件驱动前缀索引。
+- [部署网关](/zh/docs/production/gateway/)：多副本索引所需的 Redis 和 `AIBRIX_STATESYNC_ENABLED`。
+- [AIBrix 网关](/zh/docs/designs/aibrix-gateway/) ：网关如何选择 Pod。

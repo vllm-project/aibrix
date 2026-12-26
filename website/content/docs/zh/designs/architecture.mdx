@@ -1,0 +1,71 @@
+---
+title: "AIBrix 架构"
+---
+
+<span id="aibrix-architecture" />
+
+<span id="architecture" />
+
+本文概述 AIBrix 架构，介绍 AIBrix 生态系统，并说明各组件如何融入 LLM 推理生命周期。
+
+AIBrix 同时包含 <strong>控制面</strong> 组件和 <strong>数据面</strong> 组件。控制面决定运行什么、在哪里运行：它将 AIBrix 自定义资源转化为工作负载、路由、缓存和扩缩容决策，并承载周边的管理服务。数据面承载流量：推理请求与响应，以及引擎之间共享的 KVCache 数据。Envoy 将每个请求直接转发到引擎 Pod，因此推理流量不会经过控制器。
+
+下图展示了这两个面如何在 Kubernetes 上协同工作。
+
+[![aibrix-architecture-v2](/images/docs/aibrix-architecture-v2.png)](/images/docs/aibrix-architecture-v2.png)
+
+## AIBrix 控制面 [#aibrix-control-plane]
+
+大部分控制面逻辑运行在同一个控制器管理器中，即 `aibrix-system` 命名空间下的 `aibrix-controller-manager` 。下表中的每个控制器都可以通过管理器的 `--controllers` 参数启用或禁用，例如 `--controllers=*,-model-claim-controller` 。管理器还为 AIBrix 自定义资源提供校验和默认值设置的准入 webhook。Deployment 上的变更 webhook 会为带有 `model.aibrix.ai/sidecar-injection: "true"` 注解的 Deployment 注入 AI Engine Runtime sidecar。
+
+| 控制器 | 资源 | 作用 |
+| --- | --- | --- |
+| `model-route-controller` | Deployment、ModelAdapter、RayClusterFleet、LeaderWorkerSet（已安装其 CRD 时） | 为每个对外提供服务的模型创建和删除 Gateway API `HTTPRoute` ，使网关无需手动配置即可访问新模型。 |
+| `model-adapter-controller` | ModelAdapter | 通过 AI Engine Runtime 将 LoRA 适配器注册到匹配的 Pod，配置服务发现并上报适配器状态，从而支持单 Pod 部署多个 LoRA。 |
+| `stormservice-controller` | StormService, RoleSet, PodSet | 管理多角色推理服务，例如 Prefill/Decode 分离。更新自 StormService 依次传递到 RoleSet、角色和 Pod，支持滚动更新与原地更新，并在发布和缩容时对 Pod 执行 Drain（优雅排空）。 |
+| `pod-autoscaler-controller` | PodAutoscaler | 使用 HPA、KPA 或 APA 策略，基于推理相关的引擎指标对 Deployment、RayClusterFleet 和 StormService 角色进行扩缩容。同时支持按天定时设置副本上下限，以及可选的预测式扩缩容。 |
+| `distributed-inference-controller` | RayClusterFleet, RayClusterReplicaSet | 基于 KubeRay 编排多节点推理。仅在已安装 KubeRay CRD（ `rayclusters.ray.io` ）时启动。 |
+| `kv-cache-controller` | KVCache | 部署并管理使用 InfiniStore、HPKV 或 Vineyard 后端的分布式 KVCache 集群。对于 InfiniStore 和 HPKV，可选的 watcher Pod 会将缓存节点成员信息记录到 Redis。 |
+| `model-claim-controller` （实验性） | ModelClaim | 让多个模型共用同一批 GPU。它将每个 claim 放置到有空余容量的热池 Pod 上，通过 runtime agent 启动引擎，并可让空闲模型进入休眠。请求到达时，网关会请求它唤醒处于休眠状态的模型。 |
+| `model-warmup-controller` （实验性） | ModelWarmup | 在每个选定节点上运行一次性的、绑定到该节点的 Job，用于提前拉取镜像或下载制品。它不会启动引擎。 |
+
+有几个控制面组件运行在控制器管理器之外：
+
+- <strong>AI Engine Runtime</strong> ：与每个引擎部署在一起的轻量 sidecar。它负责标准化引擎指标，从 HuggingFace、S3 或 TOS 下载模型权重，加载和卸载 LoRA 适配器，并为 ModelClaim 启动、休眠和唤醒引擎进程。它不代理推理流量。
+- <strong>GPU Optimizer</strong> ：基于性能剖析的优化器，面向异构 GPU 推理服务。它动态调整资源分配，在满足服务保障的同时提升成本效率。
+- <strong>元数据服务</strong> ：提供与 OpenAI 兼容的 Files 和 Batch API，并以 Kubernetes Job 的方式运行批处理任务。
+- <strong>控制台</strong> ：Web UI 加 Go 编写的 gRPC 和 REST 后端。用于管理模型目录、部署、批处理作业、API Key、Secret 和配额，并提供经由网关代理的对话 playground。
+
+## AIBrix 数据面 [#aibrix-data-plane]
+
+AIBrix 当前提供以下数据面组件：
+
+- <strong>AIBrix 网关</strong> ：基于 Envoy Gateway 构建，AIBrix 网关插件以外部处理（ `ext_proc` ）扩展的方式接入。它是推理请求的唯一入口。它基于本地缓存的就绪 Pod 和引擎指标进行路由，因此大多数策略无需实时查询 Pod。网关副本通过 Redis 共享限流计数器，也可选择共享前缀缓存索引。
+- <strong>推理引擎</strong> ：承载模型服务的 Pod。AIBrix 支持 vLLM、SGLang、xLLM 和 TRT-LLM，通过 `model.aibrix.ai/engine` 标签选择。在 Prefill/Decode 分离中，专用的 Prefill Pod 和 Decode Pod 分别负责请求的两个阶段。
+- <strong>分布式 KVCache 运行时</strong> ：在节点间提供可扩展、低延迟的缓存访问。引擎通过 AIBrix KVCache 卸载框架接入，包含 L1 DRAM 缓存和可选的 L2 分布式缓存。L2 缓存使引擎可以复用彼此的 KVCache 条目，避免重复计算。
+- <strong>KV Cache 事件同步</strong> ：可选功能，引擎通过 ZMQ 发布 KVCache 事件。网关据此构建全局前缀索引，使前缀缓存路由能够反映各引擎的真实状态。
+
+请求在数据面中的流转过程如下：
+
+1. Envoy 通过 `ext_proc` 将请求交给网关插件。
+2. 插件识别请求的模型。在已配置时，还会检查 Bearer 令牌。
+3. 插件使用路由策略选择一个就绪的 Pod，并通过 `target-pod` 请求头将其返回给 Envoy。策略分为以下几类：
+   - 负载均衡，例如 `random` 、 `least-request` 、 `load-balance` 和 `power-of-two`
+   - KVCache 感知，例如 `prefix-cache`
+   - 公平性， `vtc-basic`
+   - SLO 感知，例如 `slo`
+   - 会话亲和， `session-affinity`
+   - Prefill/Decode 分离， `pd`
+   - 委托给运维方运行的服务， `external`
+4. Envoy 将请求直接转发到该引擎 Pod；启用 KVCache 层时，引擎会使用这些缓存层。
+5. 响应经由插件返回。
+
+## 延伸阅读 [#where-to-go-next]
+
+- [AIBrix 网关](/zh/docs/designs/aibrix-gateway/) ：网关及其路由策略的详细说明。
+- [Batch API](/zh/docs/features/batch-inference/batch-api/) ：与 OpenAI 兼容的异步批处理推理。
+- [AIBrix StormService](/zh/docs/designs/aibrix-stormservice/) ：StormService、RoleSet 与 Prefill/Decode 编排。
+- [AIBrix Autoscaler](/zh/docs/designs/aibrix-autoscaler/) ：自动扩缩容机制。
+- [AIBrix Engine Runtime](/zh/docs/designs/aibrix-engine-runtime/) ：AI Engine Runtime sidecar。
+- [AIBrix KVCache Offloading Framework](/zh/docs/designs/aibrix-kvcache-offloading-framework/) ：KVCache 卸载与跨引擎复用。
+- [Model Claim](/zh/docs/features/model-serving/model-claim/) 和 [Model Warmup](/zh/docs/features/model-serving/model-warmup/) ：ModelClaim 与 ModelWarmup。

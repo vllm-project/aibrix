@@ -1,0 +1,238 @@
+---
+title: "Lambda Cloud"
+---
+
+<span id="lambda-cloud" />
+
+<span id="id1" />
+
+本指南逐步说明如何在单节点 Lambda 实例上部署 AIBrix 以供测试。步骤包括安装依赖、验证安装、搭建集群以及部署 AIBrix 组件。
+
+## 前置条件 [#prerequisites]
+
+### 1. 获取 Lambda Cloud 实例 [#get-a-lambda-cloud-instance]
+
+可按照 [lambda cloud docs](https://docs.lambdalabs.com/) 启动实例。
+
+[![lambda-cloud-instance](/images/docs/lambda-cloud-instance.png)](/images/docs/lambda-cloud-instance.png)
+
+启动实例后，可获取实例 IP 并用 ssh 登录。
+
+[![lambda-cloud-ssh](/images/docs/lambda-cloud-ssh.png)](/images/docs/lambda-cloud-ssh.png)
+
+也可以不管理 SSH 密钥，直接进入 Jupyter notebook。
+
+### 2. 克隆 AIBrix 代码库 [#clone-aibrix-code-base]
+
+将 AIBrix 代码库克隆到本机：
+
+```bash
+git clone https://github.com/vllm-project/aibrix.git
+cd aibrix
+```
+
+### 3. 安装依赖 [#install-dependencies]
+
+运行以下脚本安装必要依赖，包括 <cite>nvkind</cite> 、<cite>minikube</cite> 、<cite>kubectl</cite> 、<cite>Helm</cite> 、<cite>Go</cite> 和 <cite>NVIDIA Container Toolkit</cite> 。
+
+```bash
+bash hack/lambda-cloud/install.sh
+```
+
+<strong>摘要：</strong>
+
+- 安装所需系统软件包（<cite>jq</cite> 、<cite>Go</cite> 、<cite>kubectl</cite> 、<cite>kind</cite> 、<cite>Helm</cite> ）
+- 安装 <cite>nvkind</cite> 和 <cite>minikube</cite> （支持 GPU 的自定义 Kubernetes-in-Docker）
+- 配置 NVIDIA Container Toolkit
+- 更新 Docker 设置以兼容 GPU
+
+![lambda-cloud-installation](/images/docs/lambda-cloud-installation.png)
+
+完成后重启终端，或运行：
+
+```bash
+source ~/.bashrc
+```
+
+### 4. 验证 GPU 容器运行时 [#verify-gpu-container-runtime]
+
+以下脚本的路径假定当前位于 AIBrix 仓库根目录。
+
+运行以下脚本，确认 NVIDIA 驱动和 Docker 集成配置正确：
+
+```bash
+bash ./hack/lambda-cloud/verify.sh
+```
+
+<strong>摘要：</strong>
+
+- 运行 <cite>nvidia-smi</cite> 检查 GPU 是否可用
+- 使用 NVIDIA runtime 运行 Docker 容器，验证能否检测到 GPU
+- 确认容器内可以访问 GPU 设备
+
+如果如下所示全部检查通过，继续下一步。
+
+![lambda-cloud-verify-installation](/images/docs/lambda-cloud-verify-installation.png)
+
+## 搭建 Kubernetes 环境 [#setup-kubernetes-environments]
+
+我们提供两种搭建环境的方式：
+
+1. <strong>Minikube</strong> （推荐）：Minikube 是本地测试和开发的推荐选项。它提供稳定的单节点 Kubernetes 集群。
+2. <strong>Kind</strong> ：也可以使用 Kind，但由于 Kind 集群基于容器，我们经常观察到容器会意外收到 <cite>SIGTERM</cite> 信号。（参见 [issue#683](https://github.com/vllm-project/aibrix/issues/683) 和 [issue#684](https://github.com/vllm-project/aibrix/issues/684) ）。
+
+<div className="admonition attention">
+<p className="admonition-title">注意</p>
+
+根因尚未完全确定。因此建议尽可能使用 Minikube，以获得更稳定的体验。
+
+</div>
+
+### MiniKube [#minikube]
+
+#### 1. 创建 <cite>minikube</cite> 集群 [#create-a-minikube-cluster]
+
+首先确认非 root 用户具有 <cite>docker</cite> 权限：
+
+```bash
+sudo usermod -aG docker $USER
+newgrp docker
+```
+
+使用 minikube 创建 Kubernetes 集群：
+
+```bash
+minikube start --driver=docker --container-runtime=docker --gpus=all --cpus=8 --memory=16g
+😄  minikube v1.35.0 on Ubuntu 22.04 (kvm/amd64)
+✨  Using the docker driver based on user configuration
+📌  Using Docker driver with root privileges
+👍  Starting "minikube" primary control-plane node in "minikube" cluster
+🚜  Pulling base image v0.0.46 ...
+💾  Downloading Kubernetes v1.32.0 preload ...
+    > preloaded-images-k8s-v18-v1...:  333.57 MiB / 333.57 MiB  100.00% 230.98
+🔥  Creating docker container (CPUs=8, Memory=16384MB) ...
+🐳  Preparing Kubernetes v1.32.0 on Docker 27.4.1 ...
+    ▪ Generating certificates and keys ...
+    ▪ Booting up control plane ...
+    ▪ Configuring RBAC rules ...
+🔗  Configuring bridge CNI (Container Networking Interface) ...
+🔎  Verifying Kubernetes components...
+    ▪ Using image nvcr.io/nvidia/k8s-device-plugin:v0.17.0
+    ▪ Using image gcr.io/k8s-minikube/storage-provisioner:v5
+🌟  Enabled addons: storage-provisioner, nvidia-device-plugin, default-storageclass
+💡  kubectl not found. If you need it, try: 'minikube kubectl -- get pods -A'
+🏄  Done! kubectl is now configured to use "minikube" cluster and "default" namespace by default
+```
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+1. 如果搭建集群并启用 GPU 支持时遇到问题，参见 [Using NVIDIA GPUs with minikube](https://minikube.sigs.k8s.io/docs/tutorials/nvidia/) 。
+2. GPU operator 会随集群搭建自动安装，无需单独安装。
+
+</div>
+
+#### 2. 在 minikube 中启用 LoadBalancer 服务 [#enable-loadbalancer-service-in-minikube]
+
+LoadBalancer 类型的服务可通过 <cite>minikube tunnel</cite> 命令暴露。必须在单独的终端窗口中运行，以保持 <cite>LoadBalancer</cite> 可用。详情见 [LoadBalancer access](https://minikube.sigs.k8s.io/docs/handbook/accessing/) 。
+
+在单独的终端中运行 tunnel，不要关闭该窗口。
+
+```bash
+minikube tunnel
+
+Password:
+ Status:
+ machine: minikube
+ pid: 39087
+ route: 10.96.0.0/12 -> 192.168.64.194
+ minikube: Running
+ services: [hello-minikube]
+     errors:
+   minikube: no errors
+   router: no errors
+   loadbalancer emulator: no errors
+```
+
+#### 3. 删除 minikube 集群 [#delete-the-minikube-cluster]
+
+测试完成后，可以删除 <cite>minikube</cite> 集群：
+
+```bash
+minikube delete
+```
+
+### Kind [#kind]
+
+#### 1. 创建 <cite>nvkind</cite> 集群 [#create-a-nvkind-cluster]
+
+使用 nvkind 创建 Kubernetes 集群：
+
+```bash
+nvkind cluster create --config-template=./hack/lambda-cloud/nvkind-cluster.yaml
+```
+
+这将搭建支持 GPU 的单节点集群。确认节点状态为 <cite>Ready</cite> ：
+
+```bash
+kubectl get nodes
+```
+
+#### 2. 安装 NVIDIA GPU Operator [#setup-nvidia-gpu-operator]
+
+运行以下脚本安装 NVIDIA GPU Operator 并配置 cloud provider：
+
+```bash
+bash ./hack/lambda-cloud/setup.sh
+```
+
+<strong>摘要：</strong>
+
+- 使用 Helm 安装 NVIDIA GPU Operator
+- 安装 Cloud Provider Kind（<cite>cloud-provider-kind</cite> ）
+- 在后台运行 <cite>cloud-provider-kind</cite> 以进行云集成
+
+#### 3. 删除 Lambda Kind 集群 [#delete-lambda-kind-cluster]
+
+测试完成后，可以删除 <cite>nvkind</cite> 集群：
+
+```bash
+# get your cluster name
+kind get clusters
+
+kind delete clusters nvkind-7kx6v # nvkind-7kx6v is the cluster name in this example
+```
+
+## 安装 AIBrix [#install-aibrix]
+
+集群就绪后，安装 AIBrix 组件：
+
+<strong>安装依赖：</strong>
+
+```bash
+# install dependencies
+kubectl apply -f "https://github.com/vllm-project/aibrix/releases/download/v0.4.1/aibrix-dependency-v0.4.1.yaml" --server-side
+
+# install core components
+kubectl create -f "https://github.com/vllm-project/aibrix/releases/download/v0.4.1/aibrix-core-v0.4.1.yaml"
+```
+
+确认 AIBrix 组件安装成功：
+
+```bash
+kubectl get pods -n aibrix-system
+```
+
+现在可以按照 [快速开始](/zh/docs/getting_started/quickstart/) 部署模型。
+
+## 小结 [#conclusion]
+
+你已在单节点 Lambda 实例上成功部署 AIBrix。该环境便于在本地高效测试和调试 AIBrix 组件。
+
+如果遇到问题，请确认：
+
+- NVIDIA GPU Operator 已正确安装
+- 集群有可用 GPU 资源（<cite>kubectl describe nodes</cite> ）
+- Docker 和 Kubernetes 配置满足 GPU 兼容性要求
+
+祝测试顺利！

@@ -1,0 +1,10 @@
+{
+  "title": "多模态服务",
+  "pages": [
+    "../omni-chat",
+    "../omni-audio",
+    "../omni-image",
+    "../omni-video"
+  ],
+  "pagesIndex": "../omni"
+}

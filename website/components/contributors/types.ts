@@ -9,7 +9,7 @@ export type Contributor = {
   focus?: string;
   role: (typeof CONTRIBUTOR_ROLES)[number];
   since: string;
-  seal: string;
+  firstCommit: string;
   total: number;
   latest: Evidence[];
   highlights: Evidence[];

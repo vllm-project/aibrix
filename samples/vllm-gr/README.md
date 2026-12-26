@@ -8,7 +8,7 @@ prompt to `POST /v1/completions` and reads the ranked semantic IDs (SIDs) from
 ## Prerequisites
 
 - An AIBrix cluster with a working gateway and a node that exposes
-  `nvidia.com/gpu`. See the [AIBrix quickstart](https://aibrix.readthedocs.io/latest/getting_started/quickstart.html).
+  `nvidia.com/gpu`. See the [AIBrix quickstart](../../website/content/docs/en/getting_started/quickstart.mdx).
 - An NVIDIA driver compatible with CUDA 13.0. See the pinned
   [vLLM-GR CUDA installation guide](https://github.com/vllm-project/vllm-gr/blob/v0.34.0/docs/getting_started/installation/gpu.md).
 - An image registry accessible from the cluster. The Pod also needs access to
@@ -76,7 +76,7 @@ name. If the Pod is still initializing, inspect the preparation logs with
 
 If the gateway is reachable only inside the cluster, forward the Envoy Gateway
 Service's HTTP port from a separate terminal. This command uses the Service
-from the [AIBrix quickstart](https://aibrix.readthedocs.io/latest/getting_started/quickstart.html).
+from the [AIBrix quickstart](../../website/content/docs/en/getting_started/quickstart.mdx).
 
 ```bash
 kubectl -n envoy-gateway-system port-forward \

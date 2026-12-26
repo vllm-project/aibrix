@@ -51,7 +51,7 @@ export default async function Profile({ params }: Props) {
           ← {zh ? "全部贡献者" : "All contributors"}
         </Link>
         <div className={styles.cardBlock}>
-          <Card person={p} lang={lang} share interactive3d/>
+          <Card person={p} lang={lang} share/>
         </div>
         <div className={styles.profileHead}>
           <div>

@@ -1,0 +1,127 @@
+---
+title: "Amazon Web Services (AWS)"
+---
+
+<span id="amazon-web-services-aws" />
+
+<span id="aws" />
+
+## 简介 [#introduction]
+
+AIBrix 集群既可以通过 [AI on EKS](https://awslabs.github.io/ai-on-eks/) 项目部署（该项目提供一键部署，会创建 VPC、EKS 集群并部署 AIBrix），也可以逐步手动部署。
+
+## AI on EKS [#id1]
+
+[AI on EKS](https://awslabs.github.io/ai-on-eks/) provides a one-line [deployment](https://awslabs.github.io/ai-on-eks/docs/infra/inference/aibrix) of AIBrix.
+
+该部署会创建 VPC、子网、EKS 环境并部署 AIBrix。
+
+AI on EKS 还包含 [inference charts](https://awslabs.github.io/ai-on-eks/docs/blueprints/inference/inference-charts) ，可用于部署由 AIBrix 提供服务的模型。
+
+## 手动部署 [#manually]
+
+### 前置条件 [#prerequisites]
+
+- [eksctl](https://eksctl.io/installation/)
+- AWS 项目中至少有 1 个 GPU 配额。
+
+### 步骤 [#steps]
+
+1. 创建 EKS 集群：
+
+   > ```console
+   > eksctl create cluster --name aibrix --node-type=g5.4xlarge --nodes 2 --auto-kubeconfig
+   > ```
+2. 克隆 AIBrix 代码仓库 `git clone https://github.com/vllm-project/aibrix.git` 。
+3. 安装 AIBrix 依赖、CRD 和核心组件：
+
+   ```bash
+   kubectl apply -k config/dependency --server-side
+   kubectl apply -k config/crd --server-side
+   kubectl apply -k config/default
+   ```
+4. 等待组件运行完成。
+5. 按照 [快速开始](/zh/docs/getting_started/quickstart/) 中的说明部署模型。
+6. 模型就绪并运行后，可运行以下命令进行测试：
+
+   > ```bash
+   > LB_IP=$(kubectl get svc/envoy-aibrix-system-aibrix-eg-903790dc -n envoy-gateway-system -o=jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+   > ENDPOINT="${LB_IP}:80"
+   >
+   > curl http://${ENDPOINT}/v1/chat/completions \
+   >   -H "Content-Type: application/json" \
+   >   -d '{
+   >       "model": "deepseek-r1-distill-llama-8b",
+   >       "messages": [
+   >           {"role": "system", "content": "You are a helpful assistant."},
+   >           {"role": "user", "content": "help me write a random generator in python"}
+   >       ]
+   >   }'
+   > ```
+7. 测试结束且不再需要这些资源时，运行 `eksctl delete cluster --name aibrix` 。
+
+## AWS Neuron（Trainium）与 Dynamic Resource Allocation [#aws-neuron-trainium-with-dynamic-resource-allocation]
+
+AIBrix 支持在 AWS Trainium（Trn2 / Trn3）上使用 `pd` 路由算法进行分离式推理（prefill/decode 分离）。在 Neuron 上，KV cache 通过 NIXL 的 `LIBFABRIC` 后端从 prefill 传到 decode，该后端运行在 EFA（Elastic Fabric Adapter）之上。这要求每个服务 pod <strong>同时</strong> 分配一组 NeuronCores <strong>和</strong> EFA 设备，并且关键的是它们必须来自\*\*同一 PCIe/NUMA 组\*\* ，才能保证 pod 之间的 fabric 路径有效。推荐用 Kubernetes <strong>Dynamic Resource Allocation (DRA)</strong> 一并申请这两类资源。
+
+### 前置条件 [#id3]
+
+- Kubernetes <strong>1.34 或更高版本</strong> ，此时 Dynamic Resource Allocation 已 GA，API 组为 `resource.k8s.io/v1` （固定设备请求包在 `exactly:` 中）。在 1.30–1.33 上 DRA 为 beta（`resource.k8s.io/v1beta1` ），请求 schema 不同。
+- 启用 EFA 的 `trn2.48xlarge` （或 `trn3-dev1.48xlarge` ）EKS nodegroup（eksctl nodegroup 配置中 `efaEnabled: true` 且 `privateNetworking: true` ）。EFA 容量通常通过按需容量预留（ODCR）获取。
+- 安装两个 DRA 驱动：
+  - <strong>Neuron DRA driver</strong> — 发布 `neuron.aws.com` 设备。按 [Neuron DRA guide](https://awsdocs-neuron.readthedocs-hosted.com/en/latest/containers/neuron-dra.html) 安装。不要在同一集群上再运行 Neuron device plugin。
+  - <strong>EFA DRA driver</strong> （`aws-dranet` ）— 发布 `efa.networking.k8s.aws` 设备。按 [Amazon EKS DRA device-management guide](https://docs.aws.amazon.com/eks/latest/userguide/device-management-efa.html) 安装。
+
+确认两类设备均已被发现：
+
+```bash
+kubectl get deviceclass                # neuron.aws.com + efa.networking.k8s.aws
+kubectl get resourceslice -o wide      # neuron + EFA devices per Neuron node
+```
+
+### 用 ResourceClaimTemplate 同时分配 Neuron 和 EFA [#allocate-neuron-efa-together-with-a-resourceclaimtemplate]
+
+单个 claim 同时申请两类设备，并通过 `constraints` 块将它们固定到\*\*同一设备组\*\*——这样才能让 NeuronCores 和 EFA NIC 处于同一 PCIe/NUMA 局部性，保证 pod 之间的 NIXL/LIBFABRIC 路径有效。只有 `48xlarge` 规格的 Trainium 实例启用了 EFA。
+
+[samples/disaggregation/neuron](https://github.com/vllm-project/aibrix/tree/main/samples/disaggregation/neuron) 中提供了两份可直接使用的模板：
+
+- `xl-lnc2-trn2-efa-rct.yaml` — <strong>半个实例</strong> ：来自一个 `devicegroup8` 的 8 个 NeuronCores + 8 个 EFA。一台 `trn2.48xlarge` 有 16 个 Neuron 设备，分成两组，因此该模板把节点切成两块各 8 个设备——每个 pod 一块——让 prefill 和 decode pod 可以共驻同一节点，且各自拥有对齐、可互路由的 Neuron + EFA 集合。
+- `xxl-lnc2-trn2-efa-rct.yaml` — <strong>整个实例</strong> ：全部 16 个 NeuronCores + 16 个 EFA 对齐到一个 `devicegroup16` （单个 pod 独占整台节点）。
+
+核心形态如下（完整清单见文件）：
+
+```yaml
+kind: ResourceClaimTemplate
+metadata:
+  name: xl-lnc2-trn2-efa
+spec:
+  spec:
+    devices:
+      constraints:
+      # Same PCIe/NUMA group for neurons AND efas — required for the NIXL EFA path.
+      - matchAttribute: resource.aws.com/devicegroup8_id   # devicegroup16_id for xxl
+        requests: [neurons, efas]
+      requests:
+      - name: neurons
+        exactly:
+          deviceClassName: neuron.aws.com
+          count: 8                                          # 16 for xxl
+          selectors:
+          - cel: {expression: "device.attributes['neuron.aws.com'].instanceType == 'trn2.48xlarge'"}
+      - name: efas
+        exactly:
+          deviceClassName: efa.networking.k8s.aws
+          count: 8                                          # 16 for xxl
+      ...
+```
+
+pod 通过 `resourceClaims` 和 `resources.claims` 引用该模板。对于 Trn3，使用 `trn3-dev1.48xlarge` selector。
+
+<div className="admonition tip">
+<p className="admonition-title">小技巧</p>
+
+提供服务前先验证 fabric：在一个 pod 中运行 `/opt/amazon/efa/bin/fi_pingpong -p efa` （服务端），在另一个 pod 中运行 `fi_pingpong -p efa <server-pod-ip>` （客户端）。出现带宽表即说明 EFA 在 pod 之间可用。
+
+</div>
+
+当带有这些 claim 以及 `role-name: prefill|decode` 标签的 prefill/decode Deployment 运行起来后，在网关上用 `ROUTING_ALGORITHM=pd` 启用分离路由，并按上文步骤部署模型。

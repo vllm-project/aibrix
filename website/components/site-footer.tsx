@@ -1,11 +1,9 @@
 import { SiteFooterShell } from "@astrafoundry/design/ui";
 import Link from "next/link";
-import en from "../.generated/en/excerpts.json";
-import cn from "../.generated/zh/excerpts.json";
 import { FooterBlocks } from "./footer-blocks";
 import { Wordmark } from "./wordmark";
 
-export function SiteFooter({ lang }: { lang: "en" | "zh" }) {
+export function SiteFooter({ lang, intro }: { lang: "en" | "zh"; intro: string }) {
   const zh = lang === "zh";
   const docs = `/${lang}/docs/`;
 
@@ -17,7 +15,7 @@ export function SiteFooter({ lang }: { lang: "en" | "zh" }) {
           <Wordmark className="brand" aria-hidden="true"/>
         </Link>
       }
-      tagline={zh ? cn.intro : en.intro}
+      tagline={intro}
       columns={[
         {
           title: zh ? "产品" : "Product",

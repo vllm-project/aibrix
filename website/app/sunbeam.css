@@ -41,9 +41,6 @@
   --accent: var(--blue-100);
   --accent-foreground: var(--blue-700);
   --ring: var(--blue-500);
-  --warning: hsl(36 92% 44%);
-  --art-accent: var(--primary);
-  --art-accent-ink: var(--blue-700);
   --raised-primary-from: hsl(214 96% 58%);
   --raised-primary-to: hsl(215 92% 48%);
   --raised-primary-edge: rgb(0 40 120 / 0.24);
@@ -71,13 +68,8 @@
   --accent: hsl(214 60% 15%);
   --accent-foreground: var(--blue-300);
   --ring: hsl(213 100% 66%);
-  --art-accent-ink: var(--blue-300);
   --raised-primary-from: hsl(213 100% 70%);
   --raised-primary-to: hsl(214 96% 62%);
-}
-
-@theme inline {
-  --color-primary-text: var(--primary-text);
 }
 
 @layer base {

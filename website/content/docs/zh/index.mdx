@@ -1,0 +1,61 @@
+---
+title: "欢迎使用 AIBrix"
+hero: "Kubernetes 上的 LLM 推理控制面"
+description: "AIBrix 是一个开源项目，旨在提供构建可扩展 GenAI 推理基础设施所需的核心组件。"
+features: "主要特性"
+---
+
+<span id="welcome-to-aibrix" />
+
+AIBrix 是一个开源项目，旨在提供构建可扩展 GenAI 推理基础设施所需的核心组件。它提供面向企业场景的云原生方案，用于部署、管理和扩缩容大语言模型（LLM）推理。
+
+## 从哪里开始 [#where-to-start]
+
+### 入门 [#overview]
+
+刚接触 AIBrix。先跑起来一个模型服务。
+
+<Cards className="guide-cards">
+  <Card title="概述与概念" href="/zh/docs/getting_started/overview/" />
+  <Card title="快速开始" href="/zh/docs/getting_started/quickstart/" />
+  <Card title="安装" href="/zh/docs/getting_started/installation/installation/" />
+  <Card title="网关路由" href="/zh/docs/features/gateway-routing/gateway-plugins/" />
+</Cards>
+
+### 进阶 [#autoscaling]
+
+服务已经跑起来。接下来把它做得更高效。
+
+<Cards className="guide-cards">
+  <Card title="自动扩缩容" href="/zh/docs/features/scaling-performance/autoscaling/autoscaling/" />
+  <Card title="LoRA 动态加载" href="/zh/docs/features/model-serving/lora-dynamic-loading/" />
+  <Card title="KVCache 卸载" href="/zh/docs/features/scaling-performance/kvcache-offloading/" />
+  <Card title="可观测性" href="/zh/docs/production/observability/" />
+</Cards>
+
+### 高级 [#pd-disaggregation]
+
+规模、成本与延迟目标。
+
+<Cards className="guide-cards">
+  <Card title="Prefill/Decode 分离（PD）" href="/zh/docs/features/gateway-routing/pd-disaggregation/" />
+  <Card title="多节点推理" href="/zh/docs/features/model-serving/multi-node-inference/" />
+  <Card title="异构 GPU 推理" href="/zh/docs/features/model-serving/heterogeneous-gpu/" />
+  <Card title="生产模型部署" href="/zh/docs/production/model-deployment/" />
+</Cards>
+
+## 主要特性： [#features]
+
+- <strong>LLM 网关与路由</strong> ：通过兼容 OpenAI 的接口接收请求，按模型名称和路由策略分发流量。
+- <strong>多引擎支持</strong> ：在同一个网关后并行服务 vLLM、SGLang、TensorRT-LLM 和 xLLM。
+- <strong>高密度 LoRA 管理</strong> ：多个任务共享一个基础模型，按需加载和卸载 LoRA 适配器。
+- <strong>模型生命周期</strong> ：通过 ModelClaim 声明模型，并通过 ModelWarmup 将镜像和权重预加载到节点，加快扩容速度。
+- <strong>分布式推理</strong> ：通过 StormService 部署多节点推理，支持跨节点扩展大规模负载。
+- <strong>面向 LLM 应用的自动扩缩容</strong> ：根据排队请求数、KV 缓存使用率等指标，自动增减推理服务的副本数。
+- <strong>统一 AI Runtime</strong> ：多用途 sidecar，用于指标标准化、模型下载与管理。
+- <strong>异构 GPU 推理</strong> ：在异构 GPU 上以 SLO 为导向进行高性价比 LLM 推理。
+- <strong>GPU 硬件故障检测</strong> ：主动发现 GPU 硬件问题。
+- <strong>KVCache 卸载与跨引擎 KV 复用</strong> ：将 KV 缓存卸载到主机内存或分布式存储，缓解 GPU 显存压力。
+- <strong>Prefill/Decode 分离（PD）</strong> ：将预填充和解码分开部署，让两个阶段按需独立扩缩容。
+- <strong>多模态服务</strong> ：支持图文对话、语音合成与转写、图像生成和视频生成。
+- <strong>基准测试工具</strong> ：用于衡量推理性能和资源效率。

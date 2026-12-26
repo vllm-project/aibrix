@@ -1,0 +1,977 @@
+---
+title: "LoRA 动态加载"
+description: "多个任务共享一个基础模型，按需加载和卸载 LoRA 适配器。"
+---
+
+<span id="lora-dynamic-loading" />
+
+<span id="lora" />
+
+LoRA Model Adapter 支持对提高大语言模型（LLM）的模型密度并降低推理成本至关重要。通过动态加载和卸载 LoRA adapter，可在共享基础设施上更高效地部署多个模型。
+
+通过在不同任务间复用基座模型，并换入轻量 LoRA adapter 做特定调优，可降低资源消耗。该方式优化 GPU 内存使用、缩短冷启动时间并提升可扩展性，适合生产环境中的高密度部署和低成本推理。
+
+## 高层设计 [#high-level-design]
+
+### Model Adapter Controller [#model-adapter-controller]
+
+我们开发了 ModelAdapter [controller](https://kubernetes.io/docs/concepts/architecture/controller/) 来管理 LoRA model adapter 的生命周期。用户提交 LoRA [Custom Resource](https://kubernetes.io/docs/concepts/extend-kubernetes/api-extension/custom-resources/) 后，controller 会注册到匹配的 Pod、配置服务发现并暴露 adapter 状态。
+
+[![lora-controller-workflow](/images/docs/lora-controller-workflow.png)](/images/docs/lora-controller-workflow.png)
+
+### ModelAdapter 生命周期与阶段转换 [#modeladapter-lifecycle-and-phase-transitions]
+
+ModelAdapter 生命周期中会经历若干阶段。了解这些阶段有助于监控和排查 LoRA 部署：
+
+<strong>阶段转换流程：</strong>
+
+```default
+Pending → Scheduled → Running
+   ↓         ↓          ↓
+Waiting   Pod        Adapter loaded,
+for pods  selected   ready for inference
+
+Loading fails on every candidate pod → Failed (retried until one load succeeds)
+```
+
+<strong>阶段说明：</strong>
+
+1. <strong>Pending</strong> ：controller 已开始调和，但尚未加载任何 adapter 实例。`Ready` condition 说明原因：`NoReadyPods` 表示没有匹配 `podSelector` 的就绪 Pod（在 `replicas: 1` 时也包括刚就绪、尚不能调度的 Pod）；`ModelAdapterUnavailable` 表示已有候选 Pod，但 adapter 尚未加载到其中任何一个。
+2. <strong>Scheduled</strong> ：仅在 `replicas: 1` 时出现。controller 已选出匹配 `podSelector` 的 Pod，并正在其上加载 adapter。选择前会校验 Pod 就绪与稳定。加载包括：
+   - 从指定的 `artifactURL` 下载 adapter
+   - 向 vLLM 引擎注册 adapter
+   - 加载失败时以指数退避重试
+
+   未设置 `replicas` （在所有匹配 Pod 上加载）时，adapter 从 `Pending` 直接进入 `Running` 。
+3. <strong>Running</strong> ：adapter 已加载到至少一个 Pod，且用于服务发现的 Kubernetes Service 和 EndpointSlice 已存在。可通过网关使用 adapter 名称访问该 LoRA 模型。status 中的 `readyReplicas` / `desiredReplicas` 表示有多少候选 Pod 已加载该 adapter。
+4. <strong>Failed</strong> ：在每个候选 Pod 上加载都失败。`Ready` condition 的 reason 为 `ModelAdapterLoadingError` ，message 中含各 Pod 错误。controller 持续重试，一旦有一次加载成功，adapter 即回到 `Running` 。
+
+`ResourceCreated` 不是正常流程中的一步。仅在创建 Service 或 EndpointSlice 失败时才会作为 phase 出现；同名 condition 携带错误详情，controller 会持续重试。`Bound` 是 condition 而非 phase：adapter 已加载时为 `True` （同时伴随 `Scheduled` condition）；某次加载失败时变为 `False` ，reason 为 `ModelAdapterLoadingError` ，而 phase 仍为 `Pending` 或 `Failed` 。
+
+<strong>错误处理与可靠性特性：</strong>
+
+- <strong>重试</strong>：加载失败后会在该 Pod 上重试。第一次立即尝试。之后的等待依次为 10 秒、20 秒、40 秒、80 秒、160 秒，然后是 5 分钟。记录的重试次数在 6 处停止增长。控制器会按该上限继续尝试。
+- <strong>其他 Pod</strong>：同一次调谐中，失败或仍在退避中的 Pod 会被跳过，并尝试下一个候选。`scheduled-pods` 注解中记录的 Pod 优先尝试。控制器不会等到重试次数封顶才转向其他 Pod。
+- <strong>Pod 健康</strong>：Pod 必须处于 Ready，并且至少已经 Ready 5 秒，才会被选中。
+- <strong>可重试错误</strong>：`connection refused`、`connection reset`、`timeout`、`no route to host`、`network is unreachable`、`temporary failure`、`service unavailable` 和 `bad gateway`。其他错误（例如认证失败或产物无效）会立即使该 Pod 失败。
+
+<strong>监控阶段转换：</strong>
+
+`kubectl get modeladapter` 可一眼看到 phase、副本计数以及 `Ready` condition 的 reason。基座模型 Pod 仍在启动时：
+
+```bash
+$ kubectl get modeladapter
+NAME             PHASE     DESIRED   READY   CANDIDATES   REASON        MODEL PATH                                                     AGE
+qwen-code-lora   Pending                                  NoReadyPods   huggingface://ai-blond/Qwen-Qwen2.5-Coder-1.5B-Instruct-lora   5s
+```
+
+adapter 加载完成后：
+
+```bash
+$ kubectl get modeladapter
+NAME             PHASE     DESIRED   READY   CANDIDATES   REASON                  MODEL PATH                                                     AGE
+qwen-code-lora   Running   1         1       1            ModelAdapterAvailable   huggingface://ai-blond/Qwen-Qwen2.5-Coder-1.5B-Instruct-lora   2m
+```
+
+空白计数单元格表示 0。`-o wide` 会额外显示基座模型、承载 adapter 的 Pod 以及完整的 `Ready` condition message：
+
+```bash
+$ kubectl get modeladapter -o wide
+NAME             PHASE     DESIRED   READY   CANDIDATES   REASON                  BASE MODEL                 MODEL PATH                                                     AGE   INSTANCES                                       MESSAGE
+qwen-code-lora   Running   1         1       1            ModelAdapterAvailable   qwen-coder-1-5b-instruct   huggingface://ai-blond/Qwen-Qwen2.5-Coder-1.5B-Instruct-lora   2m    ["qwen-coder-1-5b-instruct-5587f4c57d-kml6s"]   ModelAdapter default/qwen-code-lora is ready
+```
+
+要查看带时间戳和每次状态变更 reason 的完整 condition 历史，使用：
+
+```bash
+kubectl describe modeladapter <adapter-name>
+```
+
+### Model Adapter 服务发现 [#model-adapter-service-discovery]
+
+我们复用 [Kubernetes Service](https://kubernetes.io/docs/concepts/services-networking/service/) 作为每个 LoRA 模型的抽象。通常一个 Pod 只属于一个 Service。LoRA 场景下一个 Pod 会承载多个适配器，并不符合这一模型。为了用 Kubernetes 原生方式支持 LoRA，我们定制了 LoRA 端点，使带有不同 LoRA 的同一个 Pod 可以属于多个 Service。
+
+### vLLM 引擎改动 [#vllm-engine-changes]
+
+高密度 LoRA 支持无法仅在控制面完成。我们还写了 RFC，改进 <strong>LoRA 元数据可见性</strong> 、<strong>动态加载与卸载</strong> 、<strong>远程仓库支持</strong> 、<strong>可观测性</strong> ，以增强生产级 LoRA 管理。详见 [\[RFC\]: Enhancing LoRA Management for Production Environments in vLLM](https://github.com/vllm-project/vllm/issues/6275) 。大部分改动已在 vLLM 中完成，使用最新 vLLM 镜像即可用于生产。
+
+## 示例 [#examples]
+
+以下是创建 LoRA adapter 的示例。
+
+### 前置条件 [#prerequisites]
+
+1. 同一命名空间中已部署基座模型。
+2. vLLM 引擎需启用 [VLLM_ALLOW_RUNTIME_LORA_UPDATING](https://docs.vllm.ai/en/stable/features/lora.html#dynamically-serving-lora-adapters) 特性开关。
+3. LoRA 模型托管在 Hugging Face 或 S3 兼容存储上。
+4. （可选）有 Hugging Face token，以便更快从 Hugging Face 下载模型。
+
+   ```bash
+   # Create a secret with the Hugging Face token
+   kubectl create secret generic hf-token --from-literal=token=hf_xxxxxxxxxxx
+   ```
+
+### 创建基座模型 [#create-base-model]
+
+<include lang="yaml">../../../../../../samples/adapter/base.yaml</include>
+
+```bash
+# Expose endpoint
+LB_IP=$(kubectl get svc/envoy-aibrix-system-aibrix-eg-903790dc -n envoy-gateway-system -o=jsonpath='{.status.loadBalancer.ingress[0].ip}')
+ENDPOINT="${LB_IP}:80"
+
+# send request to base model
+curl -v http://${ENDPOINT}/v1/completions \
+    -H "Content-Type: application/json" \
+    -d '{
+        "model": "qwen-coder-1-5b-instruct",
+        "prompt": "San Francisco is a",
+        "max_tokens": 128,
+        "temperature": 0
+    }'
+```
+
+### 创建 LoRA model adapter [#create-lora-model-adapter]
+
+<include lang="yaml">../../../../../../samples/adapter/adapter.yaml</include>
+
+运行 `kubectl describe modeladapter qwen-code-lora` 后，可以看到 LoRA 适配器依次进入不同阶段：
+
+<strong>阶段 1：Pending</strong>
+
+```bash
+$ kubectl describe modeladapter qwen-code-lora
+Status:
+  Conditions:
+    Last Transition Time:  2025-02-16T19:14:50Z
+    Message:               Starting reconciliation
+    Reason:                ModelAdapterPending
+    Status:                Unknown
+    Type:                  Initialized
+  Phase:  Pending
+```
+
+<strong>阶段 2：Scheduled</strong> （仅在 `replicas: 1` 时）
+
+```bash
+$ kubectl describe modeladapter qwen-code-lora
+Status:
+  Conditions:
+    Last Transition Time:  2025-02-16T19:14:50Z
+    Message:               Starting reconciliation
+    Reason:                ModelAdapterPending
+    Status:                Unknown
+    Type:                  Initialized
+    Last Transition Time:  2025-02-16T19:14:52Z
+    Message:               ModelAdapter default/qwen-code-lora has selected 1 pods for scheduling: [qwen-coder-1-5b-instruct-5587f4c57d-kml6s]
+    Reason:                Scheduled
+    Status:                True
+    Type:                  Scheduled
+  Phase:  Scheduled
+```
+
+<strong>阶段 3：Running</strong>
+
+```bash
+$ kubectl describe modeladapter qwen-code-lora
+Status:
+  Candidates:  1
+  Conditions:
+    Last Transition Time:  2025-02-16T19:14:50Z
+    Message:               Starting reconciliation
+    Reason:                ModelAdapterPending
+    Status:                Unknown
+    Type:                  Initialized
+    Last Transition Time:  2025-02-16T19:14:52Z
+    Message:               ModelAdapter default/qwen-code-lora has selected 1 pods for scheduling: [qwen-coder-1-5b-instruct-5587f4c57d-kml6s]
+    Reason:                Scheduled
+    Status:                True
+    Type:                  Scheduled
+    Last Transition Time:  2025-02-16T19:14:55Z
+    Message:               ModelAdapter default/qwen-code-lora is ready
+    Reason:                ModelAdapterAvailable
+    Status:                True
+    Type:                  Ready
+  Desired Replicas:  1
+  Instances:
+    qwen-coder-1-5b-instruct-5587f4c57d-kml6s
+  Phase:           Running
+  Ready Replicas:  1
+```
+
+使用 LoRA 模型名向网关发送请求。
+
+```bash
+# send request to base model
+curl -v http://${ENDPOINT}/v1/completions \
+    -H "Content-Type: application/json" \
+    -d '{
+        "model": "qwen-code-lora",
+        "prompt": "San Francisco is a",
+        "max_tokens": 128,
+        "temperature": 0
+    }'
+```
+
+以下是与 LoRA 自定义资源关联创建的资源。
+
+[![lora-service-discovery-resources](/images/docs/lora-service-discovery-resources.png)](/images/docs/lora-service-discovery-resources.png)
+
+1. 会创建一个名称与 ModelAdapter 名称完全相同的 Kubernetes Service。
+
+2\. The `podSelector` is used to filter the matching pods. In this case, it will match pods with label `model.aibrix.ai/name=qwen-coder-1-5b-instruct`. Make sure your base model have this label. This ensures that the LoRA adapter is correctly associated with the right pods.
+
+<div className="admonition attention">
+<p className="admonition-title">注意</p>
+
+注意：目前仅适用于 vLLM 引擎。若使用其他引擎，可开 issue。
+
+</div>
+
+## 阶段转换故障排查 [#troubleshooting-phase-transitions]
+
+若 ModelAdapter 卡在某一阶段，常见问题与解决办法如下：
+
+<strong>卡在 Pending 阶段：</strong>
+
+- 检查匹配 `podSelector` 的 Pod 是否存在且正在运行
+- 确认 Pod 带有正确标签（`model.aibrix.ai/name` 和 `adapter.model.aibrix.ai/enabled=true` ）
+- 确保 Pod 处于 Ready 状态
+
+<strong>卡在 Scheduled 阶段：</strong>
+
+- 这是早期版本中的已知问题，现已修复
+- 检查 controller 日志中的加载错误：`kubectl logs -n aibrix-system deployment/aibrix-controller-manager`
+- 确认 vLLM Pod 已启用 `VLLM_ALLOW_RUNTIME_LORA_UPDATING`
+
+<strong>卡在 Failed 阶段（加载错误）：</strong>
+
+- 检查 `artifactURL` 是否可访问且有效
+- 对于 Hugging Face 模型，确认模型路径存在
+- 使用私有仓库时检查认证
+- 查看 controller 日志中的具体加载错误
+- 可重试错误会按上面的退避在该 Pod 上重试。同一次调谐也会尝试下一个候选 Pod。
+
+<strong>未能进入 Running 阶段：</strong>
+
+- 检查 Kubernetes Service 是否创建成功：`kubectl get svc <adapter-name>`
+- 确认 EndpointSlice 已创建：`kubectl get endpointslices`
+- 检查 Pod 就绪与健康状态
+
+<strong>有用的调试命令：</strong>
+
+```bash
+# Check ModelAdapter status
+kubectl describe modeladapter <adapter-name>
+
+# Check controller logs
+kubectl logs -n aibrix-system deployment/aibrix-controller-manager
+
+# Check pod logs
+kubectl logs <pod-name>
+
+# Check services and endpoints
+kubectl get svc,endpointslices -l model.aibrix.ai/name=<adapter-name>
+```
+
+## 可靠性特性 [#reliability-features]
+
+AIBrix ModelAdapter 包含若干高级可靠性特性，以确保生产环境中 LoRA adapter 部署稳健：
+
+### 自动重试机制 [#automatic-retry-mechanism]
+
+控制器会在同一个 Pod 上重试失败的加载：
+
+- 第一次立即执行，之前没有等待。
+- 失败之后的等待依次为 10 秒、20 秒、40 秒、80 秒、160 秒，然后是 5 分钟。基础间隔为 5 秒，等待时间翻倍，上限为 5 分钟。
+- 适配器上记录的重试次数在 6（`MaxLoadingRetries`）处停止增长。加载会按封顶后的等待继续。
+- 可重试错误是上面列出的连接和网关错误。其他错误会立即使该 Pod 失败。
+
+```yaml
+# Retry behavior is automatic - no configuration needed
+# Controller tracks retry state via annotations:
+# - adapter.model.aibrix.ai/retry-count.<pod-name>
+# - adapter.model.aibrix.ai/last-retry-time.<pod-name>
+```
+
+### Pod 切换与故障转移 [#pod-switching-and-failover]
+
+加载失败，或 Pod 仍在等待退避结束时，同一次调谐会尝试下一个候选。`adapter.model.aibrix.ai/scheduled-pods` 中列出的 Pod 优先尝试。一旦已有 `desiredReplicas` 个 Pod 加载了该适配器，搜索即停止。
+
+`replicas: 1` 时的 Pod 选择使用控制器进程级的一个调度器，由 `--model-adapter-scheduler-policy` 指定（默认 `leastAdapters`）。其他策略为 `random`、`binPack`、`leastLatency` 和 `leastThroughput`。控制器不读取 `spec.schedulerName`。CRD 将该字段默认为 `default`，示例清单仍会设置它。
+
+### Pod 健康校验 [#pod-health-validation]
+
+controller 实现了全面的 Pod 健康检查：
+
+- <strong>就绪校验</strong> ：选择前 Pod 必须处于 Ready 状态
+- <strong>稳定性要求</strong> ：Pod 必须稳定（就绪 5 秒以上）以避免抖动
+- <strong>持续监控</strong> ：不健康的 Pod 会自动从实例列表中移除
+- <strong>启动容忍</strong> ：优雅处理 Pod 启动延迟
+
+### 连接错误处理 [#connection-error-handling]
+
+针对多种网络与启动情况的稳健错误处理：
+
+```text
+Retriable Errors (will trigger retry):
+- "connection refused"
+- "connection reset"
+- "timeout"
+- "no route to host"
+- "network is unreachable"
+- "temporary failure"
+- "service unavailable"
+- "bad gateway"
+
+Non-Retriable Errors (will fail immediately):
+- Authentication errors
+- Invalid model format
+- Configuration errors
+```
+
+### 高级配置示例 [#advanced-configuration-examples]
+
+<strong>多副本高可用配置：</strong>
+
+以下是可在生产使用的配置，演示跨多个 Pod 的负载均衡：
+
+{/* Excerpt from samples/adapter/adapter-multi-replica.yaml */}
+
+```yaml
+apiVersion: model.aibrix.ai/v1alpha1
+kind: ModelAdapter
+metadata:
+  name: sample-lora-multi-replica
+  namespace: default
+  labels:
+    model.aibrix.ai/name: "sample-lora-multi-replica"
+    model.aibrix.ai/port: "8000"
+spec:
+  # REQUIRED: Base model that this LoRA adapter extends
+  baseModel: qwen-coder-1-5b-instruct
+
+  # Do not specify the replicas for the adapter
+  # The adapter will be loaded on all pods
+  # Provides high availability and load distribution
+  # replicas: 1
+
+  # Pod selector to identify which pods can host this adapter
+  # Requires pods to have both labels for proper selection
+  podSelector:
+    matchLabels:
+      model.aibrix.ai/name: qwen-coder-1-5b-instruct
+      adapter.model.aibrix.ai/enabled: "true"
+
+  # URL for the LoRA adapter artifact
+  # Using a real Hugging Face model for this example
+  artifactURL: "huggingface://ai-blond/Qwen-Qwen2.5-Coder-1.5B-Instruct-lora"
+
+  # The controller does not read schedulerName. With replicas omitted,
+  # the adapter is loaded on every matching pod, so no scheduler runs.
+  schedulerName: least-adapters
+```
+
+<strong>测试命令：</strong>
+
+```bash
+# 1. Apply the multi-replica adapter:
+kubectl apply -f samples/adapter/adapter-multi-replica.yaml
+
+# 2. Monitor phase transitions:
+watch kubectl describe modeladapter sample-lora-multi-replica
+
+# 3. Check controller logs for retry behavior:
+kubectl logs -n aibrix-system deployment/aibrix-controller-manager -f
+
+# 4. Test pod failure scenario (delete a pod to trigger switching):
+kubectl delete pod <pod-name>
+# Watch how controller handles pod loss and reschedules
+
+# 5. Verify final state:
+kubectl get modeladapter sample-lora-multi-replica -o yaml
+```
+
+### 监控与可观测性 [#monitoring-and-observability]
+
+<strong>阶段监控：</strong>
+
+可靠性特性可通过标准 ModelAdapter status 透明观察：
+
+```bash
+# Monitor real-time phase transitions
+watch kubectl describe modeladapter <adapter-name>
+
+# Check for retry annotations (during loading failures)
+kubectl get modeladapter <adapter-name> -o yaml | grep -A 5 annotations
+```
+
+<strong>Controller 日志：</strong>
+
+控制器把重试记在日志里，而不是 Kubernetes Event。有用的消息包括 `Selected pods for adapter scheduling`、`Retriable error loading adapter`、`Non-retriable error loading adapter on pod`、`Retry count at cap, retrying on max backoff` 和 `Successfully loaded adapter on pod`。
+
+```bash
+kubectl logs -n aibrix-system deployment/aibrix-controller-manager -f | grep -E "loading adapter|Selected pods|Retry count"
+```
+
+<strong>Conditions：</strong>
+
+`Ready` 和 `Scheduled` condition 记录进度。`kubectl describe modeladapter <adapter-name>` 可以查看。控制器不会为重试发出 Event。
+
+### 生产最佳实践 [#best-practices-for-production]
+
+1. <strong>部署多个基座模型副本：</strong>
+
+   ```yaml
+   # Ensure multiple pods are available for failover
+   spec:
+     replicas: 3  # At least 3 pods for reliability
+   ```
+2. <strong>使用多个 adapter 副本：</strong>
+
+   ```yaml
+   # Distribute adapter across all pods
+   spec:
+     # Load adapter on all pods by omitting replicas field
+     # replicas: 1
+   ```
+3. <strong>配置合适的健康检查：</strong>
+
+   ```yaml
+   # In base model deployment
+   livenessProbe:
+     httpGet:
+       path: /health
+       port: 8000
+     initialDelaySeconds: 60
+     periodSeconds: 30
+     failureThreshold: 3
+   ```
+4. <strong>监控 adapter 健康：</strong>
+
+   ```bash
+   # Regular health monitoring
+   kubectl get modeladapters -o wide
+   kubectl describe modeladapter <name>
+
+   # Set up alerts on phase transitions
+   kubectl get events --field-selector involvedObject.kind=ModelAdapter
+   ```
+
+## 更多配置 [#more-configurations]
+
+### 多 LoRA 推理 [#multi-lora-inference]
+
+vLLM 可在单个 batch 中服务不同 LoRA adapter 的请求。SGLang 支持 [类似特性](https://lmsysorg.mintlify.app/docs/advanced_features/lora) 。`samples/adapter/base.yaml` 中的基座模型使用以下参数，使每个 batch 最多允许四个不同 adapter：
+
+```yaml
+- --enable-lora
+- --max-loras
+- "4"
+- --max-cpu-loras
+- "4"
+```
+
+vLLM 的 [max_loras](https://docs.vllm.ai/en/latest/api/vllm/config/lora/#vllm.config.lora.LoRAConfig.max_loras) 限制单个 batch 中不同 adapter 的数量，而非请求总数或 `ModelAdapter` 资源数。`max_cpu_loras` 控制 CPU LoRA cache，必须大于或等于 `max_loras` 。
+
+为每个 LoRA 创建一个 `ModelAdapter` 资源。adapter 必须都与基座模型兼容。为便于复现，以下清单为同一公开 LoRA artifact 分配四个名称，因此生成输出可能相似。测试自有模型时请将 `artifactURL` 换成不同的兼容 adapter。每个资源都省略 `spec.replicas` ，因此 AIBrix 会在所有匹配的基座模型 Pod 上加载每个 adapter。
+
+<include lang="yaml">../../../../../../samples/adapter/adapter-multi-lora.yaml</include>
+
+在 AIBrix 仓库根目录创建或更新基座模型。若已完成上文单 LoRA 示例，请先删除该 adapter，以便四个 cache 槽都可用。然后创建四个 adapter 并等待就绪：
+
+```bash
+kubectl apply -f samples/adapter/base.yaml
+kubectl rollout status deployment/qwen-coder-1-5b-instruct --timeout=10m
+
+kubectl delete modeladapter qwen-code-lora --ignore-not-found
+kubectl apply -f samples/adapter/adapter-multi-lora.yaml
+
+kubectl wait --for=jsonpath='{.status.phase}'=Running \
+    modeladapter/qwen-code-lora-a \
+    modeladapter/qwen-code-lora-b \
+    modeladapter/qwen-code-lora-c \
+    modeladapter/qwen-code-lora-d \
+    --timeout=10m
+```
+
+在一个终端将本地端口转发到 AIBrix 网关，并保持该命令运行：
+
+```bash
+ENVOY_SERVICE=$(kubectl get service -n envoy-gateway-system \
+    --selector=gateway.envoyproxy.io/owning-gateway-namespace=aibrix-system,gateway.envoyproxy.io/owning-gateway-name=aibrix-eg \
+    -o jsonpath='{.items[0].metadata.name}')
+
+kubectl port-forward -n envoy-gateway-system \
+    "service/${ENVOY_SERVICE}" 8080:80
+```
+
+在第二个终端并发向每个 adapter 发送一个请求。各 adapter 的响应会先保存，四个请求都完成后打印：
+
+```bash
+ENDPOINT=localhost:8080
+RESULT_DIR=$(mktemp -d)
+
+for MODEL in qwen-code-lora-a qwen-code-lora-b \
+             qwen-code-lora-c qwen-code-lora-d; do
+    curl --fail-with-body --silent --show-error \
+        "http://${ENDPOINT}/v1/completions" \
+        -H "Content-Type: application/json" \
+        -d "{
+            \"model\": \"${MODEL}\",
+            \"prompt\": \"Implement merge sort in Python.\",
+            \"max_tokens\": 256,
+            \"temperature\": 0
+        }" > "${RESULT_DIR}/${MODEL}.json" &
+done
+
+wait
+
+for MODEL in qwen-code-lora-a qwen-code-lora-b \
+             qwen-code-lora-c qwen-code-lora-d; do
+    echo "=== ${MODEL} ==="
+    cat "${RESULT_DIR}/${MODEL}.json"
+    echo
+done
+```
+
+### 模型仓库 [#model-registry]
+
+目前支持 Hugging Face 模型仓库、S3 兼容存储和本地文件系统。
+
+1. 若模型托管在 Hugging Face，可用带 `huggingface://` 前缀的 `artifactURL` 指定模型 URL。vLLM 会在运行时从 Hugging Face 下载模型并加载到 Pod。
+2. 若模型放在 S3 兼容存储，必须同时使用 AIBrix AI Runtime。可用带 `s3://` 前缀的 `artifactURL` 指定模型 URL。AIBrix AI Runtime 会在 Pod 上从 S3 下载模型，并以 `local model path` 在 vLLM 中加载。
+3. 若使用 NFS 等共享存储，可用以 `/` 开头的绝对路径作为 `artifactURL` 指定模型路径（例如 `/models/yard1/llama-2-7b-sql-lora-test`）。你必须把该路径挂载进 Pod。
+
+### 模型 api-key 认证 [#model-api-key-authentication]
+
+用户可传入参数 `--api-key` 或环境变量 `VLLM_API_KEY` ，使服务端检查请求头中的 API key。
+
+```bash
+vllm serve --api-key sk-kFJ12nKsFakefVmGpj3QzX65s4RbN2xJqWzPYCjYu7wT3BFake
+```
+
+已有示例，可执行 `kubectl apply -f samples/adapter/base-api-key.yaml` 。
+
+此时 LoRA model adapter 无法正确查询 vLLM 服务，会显示 `{"error":"Unauthorized"}` 错误。需更新 `additionalConfig` 字段以传入 API key。
+
+<include lang="yaml">../../../../../../samples/adapter/adapter-api-key.yaml</include>
+
+发送请求时需带 `--header 'Authorization: Bearer your-api-key'`
+
+```bash
+# send request to base model
+curl -v http://${ENDPOINT}/v1/completions \
+    -H "Content-Type: application/json" \
+    -H "Authorization: Bearer sk-kFJ12nKsFakefVmGpj3QzX65s4RbN2xJqWzPYCjYu7wT3BFake" \
+    -d '{
+        "model": "qwen-code-lora-with-key",
+        "prompt": "San Francisco is a",
+        "max_tokens": 128,
+        "temperature": 0
+    }'
+```
+
+### Runtime 支持 Sidecar [#runtime-support-sidecar]
+
+A standard install starts the controller manager with `--enable-runtime-sidecar`. With that flag, the ModelAdapter controller calls the runtime on port 8080 when the pod has an `aibrix-runtime` container, and calls the engine on the port in the pod’s `model.aibrix.ai/port` label (8000 if unset) otherwise. The runtime then registers the adapter with the engine. See [AI Engine Runtime](/zh/docs/features/model-serving/runtime/).
+
+该标志在二进制中的默认值是关闭。安装清单会打开它。若要直接调用 vLLM 来加载适配器，从控制器管理器中去掉 `--enable-runtime-sidecar`：
+
+```bash
+kubectl edit deployment aibrix-controller-manager -n aibrix-system
+```
+
+```yaml
+ args:
+ - --leader-elect
+ - --health-probe-bind-address=:8081
+ - --metrics-bind-address=:8080
+ - --enable-runtime-sidecar  # remove this line
+```
+
+### 私有 Artifact 存储支持 [#private-artifact-storage-support]
+
+AIBrix 支持从私有云存储后端加载 LoRA adapter，包括 AWS S3、Google Cloud Storage（GCS）、Azure Blob Storage 和火山引擎 TOS。该特性需要 AIBrix runtime sidecar 处理 artifact 代理：从私有存储下载 artifact 并转发给推理引擎。
+
+<strong>支持的存储后端：</strong>
+
+- <strong>AWS S3</strong> ：`s3://bucket/path/to/adapter`
+- <strong>Google Cloud Storage</strong> ：`gs://bucket/path/to/adapter`
+- <strong>Azure Blob Storage</strong> ：`az://container/path/to/adapter/`
+- <strong>火山引擎 TOS</strong> ：`tos://bucket/path/to/adapter`
+- <strong>私有 Hugging Face</strong> ：`huggingface://org/private-model` （需 token）
+- <strong>带认证的 HTTP(S)</strong> ：任意带自定义请求头的 URL
+
+<strong>工作原理：</strong>
+
+```text
+Without Runtime (Direct Mode):
+Controller → Inference Engine (model.aibrix.ai/port, default 8000)
+✓ Public HTTP(S), public HuggingFace
+✗ Private S3, GCS, Azure Blob (not supported)
+
+With Runtime (Artifact Delegation):
+Controller → Runtime (port 8080) → Downloads Artifact → Engine
+✓ S3, GCS, Azure Blob, private HuggingFace, all storage types
+```
+
+runtime sidecar：
+
+1. 从 controller 接收 artifact URL 和凭据
+2. 从私有存储将 artifact 下载到本地文件系统
+3. 将本地路径转发给推理引擎
+4. 管理 artifact 生命周期（卸载时清理）
+
+<strong>前置条件：</strong>
+
+1. AIBrix runtime sidecar 与推理引擎一起部署
+2. 已启用 controller 标志 `--enable-runtime-sidecar=true`
+3. 已配置含存储凭据的 Kubernetes Secret
+4. runtime 与引擎容器之间有共享卷
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+启用 AIBrix sidecar 注入 webhook 时，AIBrix 会向 runtime 和引擎容器注入名为 `adapter-storage` 、挂载于 `/tmp/aibrix/adapters` 的共享卷。runtime 默认将 LoRA adapter artifact 下载到该目录。见 `pkg/webhook/sidecar_injection.go` 中的 `DefaultAdapterVolumeName` 和 `DefaultAdapterMountPath` 。
+
+</div>
+
+#### 配置：AWS S3 存储 [#setup-aws-s3-storage]
+
+<strong>步骤 1：创建 S3 凭据 Secret</strong>
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: s3-credentials
+  namespace: default
+type: Opaque
+stringData:
+  aws_access_key_id: "AKIAIOSFODNN7EXAMPLE"
+  aws_secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+  aws_region: "us-west-2"
+```
+
+<strong>步骤 2：部署带 Runtime Sidecar 的 Pod</strong>
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: vllm-llama3
+  labels:
+    model.aibrix.ai/name: llama-3
+    adapter.model.aibrix.ai/enabled: "true"
+spec:
+  containers:
+  # Inference engine
+  - name: vllm
+    image: vllm/vllm-openai:latest
+    ports:
+    - containerPort: 8000
+    env:
+    - name: VLLM_ALLOW_RUNTIME_LORA_UPDATING
+      value: "True"
+    volumeMounts:
+    - name: adapter-storage
+      mountPath: /tmp/aibrix/adapters
+
+  # AIBrix runtime sidecar
+  - name: aibrix-runtime
+    image: aibrix/runtime:latest
+    ports:
+    - containerPort: 8080
+    env:
+    - name: INFERENCE_ENGINE
+      value: "vllm"
+    - name: INFERENCE_ENGINE_ENDPOINT
+      value: "http://localhost:8000"
+    volumeMounts:
+    - name: adapter-storage
+      mountPath: /tmp/aibrix/adapters
+    - name: credentials
+      mountPath: /var/run/secrets/aibrix
+      readOnly: true
+
+  volumes:
+  - name: adapter-storage
+    emptyDir: {}
+  - name: credentials
+    secret:
+      secretName: s3-credentials
+```
+
+<strong>步骤 3：用 S3 URL 创建 ModelAdapter</strong>
+
+```yaml
+apiVersion: model.aibrix.ai/v1alpha1
+kind: ModelAdapter
+metadata:
+  name: sql-lora-s3
+spec:
+  baseModel: llama-3
+  podSelector:
+    matchLabels:
+      model.aibrix.ai/name: llama-3
+  # S3 artifact URL
+  artifactURL: s3://my-company-bucket/lora-adapters/sql-adapter/
+  # Reference to S3 credentials
+  credentialsSecretRef:
+    name: s3-credentials
+  replicas: 1
+```
+
+<strong>步骤 4：验证 Artifact 代理</strong>
+
+```bash
+# Check ModelAdapter status
+kubectl describe modeladapter sql-lora-s3
+
+# Should show: Phase: Running
+# Controller logs will show:
+# "Using runtime path for artifact delegation"
+
+# Runtime logs will show download progress:
+kubectl logs <pod-name> -c aibrix-runtime
+# "Downloading artifact from s3://... to /tmp/aibrix/adapters/sql-lora-s3"
+# "Successfully downloaded artifact for sql-lora-s3"
+# "Forwarding load request to engine with local path"
+```
+
+#### 配置：Google Cloud Storage（GCS） [#setup-google-cloud-storage-gcs]
+
+<strong>步骤 1：创建 GCS 凭据 Secret</strong>
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: gcs-credentials
+type: Opaque
+stringData:
+  gcp_service_account_json: |
+    {
+      "type": "service_account",
+      "project_id": "my-project",
+      "private_key_id": "key-id",
+      "private_key": "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n",
+      "client_email": "service-account@my-project.iam.gserviceaccount.com",
+      "client_id": "123456789",
+      "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+      "token_uri": "https://oauth2.googleapis.com/token",
+      "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs"
+    }
+```
+
+<strong>步骤 2：用 GCS URL 创建 ModelAdapter</strong>
+
+```yaml
+apiVersion: model.aibrix.ai/v1alpha1
+kind: ModelAdapter
+metadata:
+  name: code-lora-gcs
+spec:
+  baseModel: llama-3
+  podSelector:
+    matchLabels:
+      model.aibrix.ai/name: llama-3
+  # GCS artifact URL
+  artifactURL: gs://my-gcs-bucket/lora-adapters/code-adapter/
+  credentialsSecretRef:
+    name: gcs-credentials
+  replicas: 1
+```
+
+#### 配置：Azure Blob Storage [#setup-azure-blob-storage]
+
+<strong>步骤 1：创建 Azure 凭据 Secret（使用 AKS Workload Identity 时可选）</strong>
+
+如果 AKS Pod 使用 Microsoft Entra Workload Identity（Pod 上配置 `azure.workload.identity/use: "true"` ，且 `aibrix-runtime` 容器设置了 `AZURE_STORAGE_ACCOUNT_NAME` ），则可以完全省略 `credentialsSecretRef` 。否则，请创建包含存储账号名称以及 SAS 令牌、账号密钥或连接字符串的 Secret：
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: azure-blob-credentials
+type: Opaque
+stringData:
+  azure_storage_account_name: "myaccount"
+  azure_storage_sas_token: "sv=2022-11-02&ss=b&srt=co&sp=rl&se=..."
+```
+
+<strong>步骤 2：配置 Runtime Sidecar 镜像</strong>
+
+Deployment 的 sidecar 注入 webhook 默认使用 `aibrix/runtime:v0.5.0`，该镜像不支持 `az://` URI。请将 runtime 镜像覆盖为包含 Azure Blob 支持的镜像（例如 `aibrix/runtime:nightly` 或包含 Azure Blob 下载器支持的正式版本）。
+
+使用\*\*自动 sidecar 注入\*\*时，请在 Deployment 注解中设置 `model.aibrix.ai/sidecar-runtime-image`：
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-llama3
+  annotations:
+    model.aibrix.ai/sidecar-injection: "true"
+    model.aibrix.ai/sidecar-runtime-image: "aibrix/runtime:nightly"
+spec:
+  template:
+    metadata:
+      labels:
+        model.aibrix.ai/name: llama-3
+        adapter.model.aibrix.ai/enabled: "true"
+    spec:
+      containers:
+      - name: vllm
+        image: vllm/vllm-openai:latest
+        # ...
+```
+
+使用\*\*手动声明的 sidecar\*\* 时，请在 `aibrix-runtime` 容器上直接指定 runtime 镜像（若使用 AKS Workload Identity 且省略 `credentialsSecretRef`，还需设置 `AZURE_STORAGE_ACCOUNT_NAME`）：
+
+```yaml
+- name: aibrix-runtime
+  image: aibrix/runtime:nightly
+  ports:
+  - containerPort: 8080
+  command: ["aibrix_runtime", "--port", "8080"]
+  env:
+  - name: INFERENCE_ENGINE
+    value: "vllm"
+  - name: INFERENCE_ENGINE_ENDPOINT
+    value: "http://localhost:8000"
+  # Required when omitting credentialsSecretRef with AKS Workload Identity:
+  # - name: AZURE_STORAGE_ACCOUNT_NAME
+  #   value: "myaccount"
+  volumeMounts:
+  - name: adapter-storage
+    mountPath: /tmp/aibrix/adapters
+```
+
+<strong>步骤 3：用 Azure Blob Storage URL 创建 ModelAdapter</strong>
+
+```yaml
+apiVersion: model.aibrix.ai/v1alpha1
+kind: ModelAdapter
+metadata:
+  name: code-lora-azure
+spec:
+  baseModel: llama-3
+  podSelector:
+    matchLabels:
+      model.aibrix.ai/name: llama-3
+  # Azure Blob Storage artifact URL
+  artifactURL: az://my-container/lora-adapters/code-adapter/
+  credentialsSecretRef:
+    name: azure-blob-credentials
+  replicas: 1
+```
+
+#### 配置：私有 Hugging Face 模型 [#setup-private-huggingface-models]
+
+<strong>步骤 1：创建 Hugging Face Token Secret</strong>
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: huggingface-credentials
+type: Opaque
+stringData:
+  huggingface_token: "hf_xxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+```
+
+<strong>步骤 2：用私有 Hugging Face URL 创建 ModelAdapter</strong>
+
+```yaml
+apiVersion: model.aibrix.ai/v1alpha1
+kind: ModelAdapter
+metadata:
+  name: private-hf-lora
+spec:
+  baseModel: llama-3
+  podSelector:
+    matchLabels:
+      model.aibrix.ai/name: llama-3
+  # Private HuggingFace model
+  artifactURL: huggingface://my-org/private-lora-adapter
+  credentialsSecretRef:
+    name: huggingface-credentials
+  replicas: 1
+```
+
+#### Artifact 代理故障排查 [#troubleshooting-artifact-delegation]
+
+<strong>Runtime 未收到请求：</strong>
+
+```bash
+# Check controller is configured for runtime
+kubectl get deployment aibrix-controller-manager -n aibrix-system -o yaml | grep enable-runtime-sidecar
+# Should show: - --enable-runtime-sidecar=true
+
+# Check runtime pod is running
+kubectl get pods -l app=vllm
+kubectl logs <pod-name> -c aibrix-runtime
+```
+
+<strong>下载失败：</strong>
+
+```bash
+# Check runtime logs for specific errors
+kubectl logs <pod-name> -c aibrix-runtime
+
+# Common issues:
+# - "Access denied": Check credentials in secret
+# - "Not found": Verify artifact URL is correct
+# - "Invalid credentials": Verify secret format matches expected keys
+```
+
+<strong>凭据问题：</strong>
+
+```bash
+# Verify secret exists and has correct keys
+kubectl get secret s3-credentials -o yaml
+
+# For S3, required keys:
+# - aws_access_key_id
+# - aws_secret_access_key
+# - aws_region (optional)
+
+# For GCS, required keys:
+# - gcp_service_account_json
+```
+
+<strong>引擎连接错误：</strong>
+
+```bash
+# Verify runtime can reach engine
+kubectl exec <pod-name> -c aibrix-runtime -- curl http://localhost:8000/health
+
+# Check shared volume is mounted correctly
+kubectl describe pod <pod-name>
+# Both containers should have /tmp/aibrix/adapters mounted
+```
+
+<strong>支持的 URL scheme 汇总：</strong>
+
+| URL Scheme | 示例 | 需要 Runtime | 需要凭据 |
+| --- | --- | --- | --- |
+| `s3://` | `s3://bucket/path/` | 是 | 是 |
+| `gs://` | `gs://bucket/path/` | 是 | 是 |
+| `az://` | `az://container/path/` | 是 | 可选（Workload Identity） |
+| `huggingface://` （私有） | `huggingface://org/model` | 是 | 是（token） |
+| `huggingface://` （公开） | `huggingface://meta-llama/model` | 否 | 否 |
+| `http://` / `https://` | `https://example.com/adapter` | 否 | 可选 |
+
+<strong>最佳实践：</strong>
+
+1. <strong>按存储类型使用独立 Secret</strong> ：为 S3、GCS 凭据创建专用 Secret，不要混用
+2. <strong>先测试凭据</strong> ：创建 ModelAdapter 前先手动从存储下载，确认凭据可用
+3. <strong>监控 Runtime 日志</strong> ：首次部署时查看 runtime 日志，尽早发现凭据或连通性问题
+4. <strong>共享存储卷</strong> ：确保 `adapter-storage` 卷在 runtime 与引擎容器之间正确共享
+5. <strong>Artifact 大小</strong> ：大 artifact 下载可能较久；必要时调整超时
+
+### Runtime 指标 [#runtime-metrics]
+
+runtime 的 `/metrics` 端点、`aibrix:` 指标名，以及 `METRICS_ENABLE_TRANSFORMATION` / `METRICS_RAW_PASSTHROUGH_MODE` 见 [AI Engine Runtime](/zh/docs/features/model-serving/runtime/)。runtime 进程只能在 `INFERENCE_ENGINE=vllm` 时启动。代码里有 SGLang 和 TRT-LLM 的规则集，但目前无法选用。

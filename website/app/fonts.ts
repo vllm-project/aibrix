@@ -16,7 +16,6 @@
  */
 
 import localFont from 'next/font/local';
-import './fallbacks.css';
 
 // Sunbeam type: Fraunces for page and section titles, IBM Plex Sans for
 // text, JetBrains Mono for code. Vendored files keep builds independent of Google Fonts.
@@ -24,31 +23,23 @@ const display = localFont({
   src: './fonts/fraunces/fraunces.woff2',
   weight: '100 900',
   style: 'normal',
-  adjustFontFallback: false,
-  fallback: ['AIBrix Fraunces Fallback'],
+  adjustFontFallback: 'Times New Roman',
   variable: '--font-latin-display',
   display: 'swap',
 });
 
 const sans = localFont({
-  src: [
-    { path: './fonts/ibm-plex-sans/ibm-plex-sans.woff2', weight: '400', style: 'normal' },
-    { path: './fonts/ibm-plex-sans/ibm-plex-sans.woff2', weight: '500', style: 'normal' },
-    { path: './fonts/ibm-plex-sans/ibm-plex-sans.woff2', weight: '600', style: 'normal' },
-  ],
-  adjustFontFallback: false,
-  fallback: ['AIBrix IBM Plex Sans Fallback'],
+  src: './fonts/ibm-plex/ibm-plex-sans.woff2',
+  weight: '400 600',
+  style: 'normal',
   variable: '--font-latin-sans',
   display: 'swap',
 });
 
 const mono = localFont({
-  src: [
-    { path: './fonts/jetbrains-mono/jetbrains-mono.woff2', weight: '400', style: 'normal' },
-    { path: './fonts/jetbrains-mono/jetbrains-mono.woff2', weight: '500', style: 'normal' },
-  ],
-  adjustFontFallback: false,
-  fallback: ['AIBrix JetBrains Mono Fallback'],
+  src: './fonts/jetbrains-mono/jetbrains-mono.woff2',
+  weight: '400 500',
+  style: 'normal',
   variable: '--font-latin-mono',
   display: 'swap',
 });

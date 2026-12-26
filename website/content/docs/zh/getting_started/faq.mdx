@@ -1,0 +1,126 @@
+---
+title: "常见问题"
+---
+
+<span id="faq" />
+
+<span id="id1" />
+
+## 常见问题 - 安装 [#faq-installation]
+
+## 无法删除 AIBrix [#failed-to-delete-the-aibrix]
+
+[![aibrix-architecture-v1](/images/docs/delete-namespace-stuck-1.png)](/images/docs/delete-namespace-stuck-1.png)
+
+[![aibrix-architecture-v1](/images/docs/delete-namespace-stuck-2.png)](/images/docs/delete-namespace-stuck-2.png)
+
+此时只需找到 model adapter，编辑该对象并移除 `finalizer` 字段，pod 就会自动删除。
+
+## 网关错误信息 [#gateway-error-messages]
+
+- model does not exist
+
+[![model-error](/images/docs/model-error.png)](/images/docs/model-error.png)
+
+- routing strategy is incorrect
+- no ready pods
+
+## 网关 ReferenceGrant 问题 [#gateway-referencegrant-issue]
+
+使用 RayClusterFleet 进行多节点推理时（参见 [multi-node inference guide](/zh/docs/features/model-serving/multi-node-inference/#distributed-inference) ），通过 Envoy 网关访问模型可能出现 500 错误，而通过 port-forward 直接访问则正常。
+
+原因是网关（位于 aibrix-system 命名空间）需要显式权限才能访问其他命名空间中的服务（例如 default 命名空间）。解决方法是创建 ReferenceGrant：
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: allow-aibrix-gateway-to-access-services-route
+  namespace: default
+spec:
+  from:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    namespace: aibrix-system
+  to:
+  - group: ""
+    kind: Service
+```
+
+应用该 ReferenceGrant 后，网关应能正确将请求路由到模型服务。
+
+注意：这通常只在多节点部署时需要。简单的模型部署一般不需要这项额外配置。
+
+## 使用 NodePort 或 ClusterIP 暴露网关 API [#using-nodeport-or-clusterip-to-expose-the-gateway-api]
+
+在 [快速开始](/zh/docs/getting_started/quickstart/#quickstart) 指南中，模型端点通常通过 `kubectl port-forward` 或 LoadBalancer 服务访问。但在某些环境（例如没有外部负载均衡器的本地集群）中，你可能更希望用 `NodePort` 服务暴露 Envoy 网关，或沿用默认的 `ClusterIP` 服务类型。
+
+<strong>重要：</strong> 不要直接修改 `svc/envoy-aibrix-system-aibrix-eg-903790dc` 服务，因为它由 EnvoyProxy 控制器管理。应更新 EnvoyProxy 配置来设置服务类型。
+
+<strong>选项 1</strong> ：NodePort（暴露到集群外）
+
+将 spec 更新为 `NodePort` ：
+
+```yaml
+...
+spec:
+  provider:
+    kubernetes:
+      envoyService:
+        type: NodePort
+      envoyDeployment:
+...
+```
+
+应用更改后，网关服务会更新为：
+
+```bash
+$ kubectl get svc envoy-aibrix-system-aibrix-eg-903790dc -n envoy-gateway-system
+NAME                                     TYPE       CLUSTER-IP        EXTERNAL-IP   PORT(S)        AGE
+envoy-aibrix-system-aibrix-eg-903790dc   NodePort   192.168.194.158   <none>        80:32432/TCP   5h21m
+```
+
+然后可以重新生成模型端点：
+
+```bash
+$ NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}' | awk '{print $1}')
+$ NODE_PORT=$(kubectl get svc envoy-aibrix-system-aibrix-eg-903790dc -n envoy-gateway-system -o=jsonpath='{.spec.ports[0].nodePort}')
+$ ENDPOINT="${NODE_IP}:${NODE_PORT}"
+```
+
+现在可以通过 NodePort 从集群外访问模型端点。
+
+<strong>选项 2</strong> ：ClusterIP（仅集群内访问）
+
+默认情况下，Envoy 网关服务类型为 `ClusterIP` ：
+
+```yaml
+...
+spec:
+  provider:
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+      envoyDeployment:
+...
+```
+
+网关服务类似如下：
+
+```bash
+$ kubectl get svc envoy-aibrix-system-aibrix-eg-903790dc -n envoy-gateway-system
+NAME                                     TYPE        CLUSTER-IP        EXTERNAL-IP   PORT(S)   AGE
+envoy-aibrix-system-aibrix-eg-903790dc   ClusterIP   192.168.194.158   <none>        80/TCP    18h
+```
+
+然后可以重新生成模型端点（仅集群内可访问）：
+
+```bash
+$ CLUSTER_IP=$(kubectl get svc envoy-aibrix-system-aibrix-eg-903790dc -n envoy-gateway-system -o=jsonpath='{.spec.clusterIP}')
+$ CLUSTER_PORT=$(kubectl get svc envoy-aibrix-system-aibrix-eg-903790dc -n envoy-gateway-system -o=jsonpath='{.spec.ports[0].port}')
+$ ENDPOINT="${CLUSTER_IP}:${CLUSTER_PORT}"
+```
+
+该端点仅在 Kubernetes 集群内可用（例如其他服务在集群内部与网关通信）。
+
+更多配置见 [Envoy Gateway docs](https://gateway.envoyproxy.io/latest/api/extension_types/#kubernetesservicespec)。

@@ -29,7 +29,7 @@
 /samples/ai-gateway-integration/             @varungup90
 /samples/external-replica-router/            @varungup90
 /samples/semantic-router/                    @varungup90
-/docs/source/features/gateway-routing/       @varungup90
+/website/content/docs/*/features/gateway-routing/ @varungup90
 /observability/grafana/AIBrix_Envoy_Gateway* @varungup90
 
 # Controllers

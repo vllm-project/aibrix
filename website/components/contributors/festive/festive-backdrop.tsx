@@ -19,7 +19,7 @@
 
 import { useSearchParams } from 'next/navigation';
 import { Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { FESTIVE_CHRISTMAS_ENABLED, festiveScript } from './settings';
+import { festiveScript } from './settings';
 import styles from './festive.module.css';
 import './page-climate.css';
 import { PixelBank, PixelOrb, PixelSnowman } from './pixel-art';
@@ -41,7 +41,7 @@ export function FestiveBackdrop() {
   const [shown, setShown] = useState(false);
   // The attribute colors the header and footer too, so it leaves together with the contributor pages.
   useLayoutEffect(() => {
-    if (!FESTIVE_CHRISTMAS_ENABLED || !resolved) return;
+    if (!resolved) return;
     const { dataset } = document.documentElement;
     dataset.xmas = on ? 'on' : 'off';
     return () => void delete dataset.xmas;
@@ -122,6 +122,6 @@ export function FestiveOnly({ children }: { children: ReactNode }) {
  */
 export function FestiveScript() {
   const resolved = useResolved();
-  if (!FESTIVE_CHRISTMAS_ENABLED || resolved) return null;
+  if (resolved) return null;
   return <script dangerouslySetInnerHTML={{ __html: festiveScript }} />;
 }

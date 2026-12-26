@@ -1,0 +1,70 @@
+---
+title: "自动扩缩容"
+description: "根据排队请求数、KV 缓存使用率等指标，自动增减推理服务的副本数。"
+---
+
+<span id="autoscaling" />
+
+在 Kubernetes（K8s）上部署大语言模型（LLM）服务时，自动扩缩容至关重要：及时扩容可应对请求流量高峰，需求回落时缩容可节省资源。
+
+AIBrix ships one custom resource for this, `PodAutoscaler` in the `autoscaling.aibrix.ai/v1alpha1` API group, and several algorithms behind it. This page explains how the pieces fit together and which page to read next. The child pages hold the full configuration and examples.
+
+<Cards className="guide-cards">
+  <Card title="基于指标的自动扩缩容" href="/zh/docs/features/scaling-performance/autoscaling/metric-based-autoscaling/" />
+  <Card title="预测性自动扩缩容" href="/zh/docs/features/scaling-performance/autoscaling/predictive-autoscaling/" />
+  <Card title="基于优化器的自动扩缩容器" href="/zh/docs/features/scaling-performance/autoscaling/optimizer-based-autoscaling/" />
+</Cards>
+
+## 工作原理 [#how-it-works]
+
+```mermaid
+
+        graph LR
+    PA["PodAutoscaler CR"] --> C["PodAutoscaler controller"]
+    C -->|"pod source"| P["Engine pods<br/>/metrics"]
+    C -->|"external source"| O["GPU optimizer<br/>/metrics/ns/deployment"]
+    C -->|"HPA / KPA / APA"| D["desired replicas"]
+    D -->|updates| T["scaleTargetRef<br/>Deployment, StormService role,<br/>RayClusterFleet"]
+```
+
+1. 创建 `PodAutoscaler` ，通过 `scaleTargetRef` 指向工作负载。目标可以是 `Deployment` 、`StormService` （可通过 `subTargetSelector.roleName` 指定其中一个角色），或 `RayClusterFleet` 。
+2. 控制器采集 `metricsSources` 中指定的指标。`metricSourceType: pod` 时，会在给定的 `port` 和 `path` 上抓取目标的每个 pod。`metricSourceType: external` 时则读取单个 HTTP 端点，这是 GPU optimizer 向自动扩缩容器传递建议的方式。
+3. `scalingStrategy` 所选算法（`HPA` 、`KPA` 或 `APA` ）将观测值和 `targetValue` 转换为期望副本数，使用 `observeWindowSeconds` 作为窗口；对 KPA 还会使用 `panicWindowSeconds` 。
+4. 结果会被限制在 `minReplicas` 和 `maxReplicas` 范围内；若有匹配且生效的 `schedules` 条目，则使用该条目的边界，然后写入目标。
+
+## 选择策略 [#choosing-a-strategy]
+
+| 策略 | 决策方式 | 适用场景 |
+| --- | --- | --- |
+| `HPA` | 与 Kubernetes HorizontalPodAutoscaler 相同的算法，作用于你选择的指标。 | 流量平稳，且希望使用最熟悉的行为。 |
+| `KPA` | Knative 风格：较长的稳定窗口加上较短的 panic 窗口；当 panic 窗口越过阈值时快速扩容。指标由 AIBrix 直接获取，而非通过 Prometheus，从而缩短反应时间。 | 突发或不可预测的流量，扩容延迟最为关键。 |
+| `APA` | AIBrix 自有算法。类似 HPA，但带有波动容差，必须超过该容差才会扩缩容，从而抑制振荡。 | 对延迟敏感、且不能在副本数之间频繁抖动的服务。 |
+| 基于优化器 | 不是 `scalingStrategy` 的取值。GPU optimizer 根据离线基准配置文件和 SLO 计算副本数，然后将其作为指标暴露；`KPA` PodAutoscaler 通过 `external` 指标源消费该指标。 | 你有按 GPU 类型划分的基准数据、明确的延迟 SLO，或需要在多种 GPU 类型之间做成本均衡。参见 [基于优化器的自动扩缩容器](/zh/docs/features/scaling-performance/autoscaling/optimizer-based-autoscaling/) 和 [异构 GPU 推理](/zh/docs/features/model-serving/heterogeneous-gpu/) 。 |
+
+## 指标源 [#metric-sources]
+
+`metricSourceType` 接受 `pod` 、`external` 、`resource` 和 `custom` 。`domain` 是 `external` 的已弃用别名，保留用于重命名前编写的清单。文档和示例使用的两种是：
+
+- `pod` 让 KPA 和 APA 通过 HTTP 从每个目标 Pod 的指定端口（`port`）和路径（`path`）抓取指标。这两个字段和 `protocolType` 均为必填项。请将 `path` 设为引擎实际暴露的指标路径，通常为 `/metrics`，`trtllm` 通常为 `/prometheus/metrics`。开头的斜杠可省略，因此 `metrics` 和 `/metrics` 指向同一端点。将 `targetMetric` 设为 AIBrix 的引擎无关指标名之一，例如 `num_requests_waiting` 或 `gpu_cache_usage_perc` 。AIBrix 会将该名称转换为 pod 引擎实际导出的名称（vLLM 为 `vllm:num_requests_waiting` ，SGLang 为 `sglang:num_queue_reqs` ），因此不要在此处使用引擎原始名称。
+- `external` ：读取一个 HTTP 端点而非 pod。`endpoint` 是主机和端口，同时必须提供 `path` 和 `protocolType` 。抓取器请求 `<protocolType>://<endpoint>/<path>` ，并按字面 Prometheus 名称从响应中读取 `targetMetric` ，不做注册表转换。这是 GPU optimizer 示例使用的形态；参见 [基于优化器的自动扩缩容器](/zh/docs/features/scaling-performance/autoscaling/optimizer-based-autoscaling/) 。若 `endpoint` 留空，控制器改为向 Kubernetes `external.metrics` API 查询 `targetMetric` 。
+
+引擎无关名称以及各引擎对应导出的指标，见 [多引擎支持](/zh/docs/features/model-serving/multi-engine/) 中的表格。
+
+## PodAutoscaler spec 一览 [#podautoscaler-spec-at-a-glance]
+
+| 字段 | 含义 |
+| --- | --- |
+| `scaleTargetRef` | 要扩缩容的工作负载的 `apiVersion` 、`kind` 和 `name` 。名称必须与工作负载完全一致。 |
+| `subTargetSelector.roleName` | 当目标是 `StormService` 时，只扩缩容该角色。 |
+| `scalingStrategy` | `HPA` 、`KPA` 或 `APA` 。创建后不能修改；要切换，请删除 `PodAutoscaler` 后重新创建。 |
+| `minReplicas` / `maxReplicas` | 结果的硬性边界。`maxReplicas` 为必填。 |
+| `metricsSources[]` | 一项或多项 `metricSourceType` 、`protocolType` 、`endpoint` 、`path` 、`port` 、`targetMetric` 、`targetValue` 。可以组合多个源；参见 [基于指标的自动扩缩容](/zh/docs/features/scaling-performance/autoscaling/metric-based-autoscaling/) 中的 <em>基于多指标的自动扩缩容</em>。 |
+| `observeWindowSeconds` / `panicWindowSeconds` | 指标窗口。`panicWindowSeconds` 仅适用于 `KPA` 。 |
+| `schedules[]` | 带时间范围的 `minReplicas` 和 `maxReplicas` 覆盖，包含 `name` 、`timezone` 、`daysOfWeek` 、`startTime` 和 `endTime` 。 |
+| `predictive` | `mode` (`Preview` or `Auto`) and `horizonSeconds`. Accepted and validated now; the projection and the scale-up floor land with the controller follow-up. See [预测性自动扩缩容](/zh/docs/features/scaling-performance/autoscaling/predictive-autoscaling/). |
+
+不属于 spec 的算法调参（例如 KPA 的缩容延迟或 APA 的容差）通过 `PodAutoscaler` 上的注解设置。完整注解列表以及各策略的 YAML 示例见 [基于指标的自动扩缩容](/zh/docs/features/scaling-performance/autoscaling/metric-based-autoscaling/) 。
+
+## 参见 [#related-documents]
+
+- [AIBrix Autoscaler](/zh/docs/designs/aibrix-autoscaler/)：AIBrix 自动扩缩容器的内部设计。

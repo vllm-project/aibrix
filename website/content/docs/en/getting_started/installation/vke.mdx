@@ -1,0 +1,66 @@
+---
+title: "Volcano Engine"
+---
+
+<span id="volcano-engine" />
+
+<span id="vke" />
+
+## Introduction [#introduction]
+
+This doc deploys AIBrix in Volcano Engine Kubernetes Engine.
+
+## Steps [#steps]
+
+### AIBrix Installation [#aibrix-installation]
+
+1. Assume you already have VKE cluster up and running
+2. Install AIBrix on VKE
+
+```console
+kubectl apply -k config/overlays/vke/dependency --server-side
+
+helm install aibrix dist/chart -f dist/chart/vke.yaml -n aibrix-system --create-namespace
+```
+
+3. Wait for components to complete running.
+
+### Download Model in TOS [#download-model-in-tos]
+
+Download models in TOS and create the credential in the cluster.
+
+```console
+kubectl create secret generic tos-credential --from-literal=TOS_ACCESS_KEY=<YOUR_ACCESS_KEY> --from-literal=TOS_SECRET_KEY=<YOUR_SECRET_KEY>
+```
+
+### Deploy base model [#deploy-base-model]
+
+Save yaml as <cite>model.yaml</cite> and run <cite>kubectl apply -f model.yaml</cite>.
+
+<include lang="yaml">../../../../../../samples/quickstart/vke/model.yaml</include>
+
+### Deploy Prefill-Decode (PD) Disaggregation Model [#deploy-prefill-decode-pd-disaggregation-model]
+
+Save yaml as <cite>pd-model.yaml</cite> and run <cite>kubectl apply -f pd-model.yaml</cite>.
+
+<include lang="yaml">../../../../../../samples/quickstart/vke/pd-model.yaml</include>
+
+### Inference [#inference]
+
+Once the model is ready and running, you can test it by running:
+
+```bash
+LB_IP=$(kubectl get svc/envoy-aibrix-system-aibrix-eg-903790dc -n envoy-gateway-system -o=jsonpath='{.status.loadBalancer.ingress[0].ip}')
+ENDPOINT="${LB_IP}:80"
+
+curl http://${ENDPOINT}/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "routing-strategy: random" \ # change to `pd` if you deployed in disaggregation mode
+  -d '{
+      "model": "deepseek-r1-distill-llama-8b",
+      "messages": [
+          {"role": "system", "content": "You are a helpful assistant."},
+          {"role": "user", "content": "help me write a random generator in python"}
+      ]
+  }'
+```

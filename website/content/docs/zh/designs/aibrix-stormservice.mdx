@@ -1,0 +1,744 @@
+---
+title: "AIBrix StormService"
+---
+
+<span id="aibrix-stormservice" />
+
+<span id="id1" />
+
+<strong>StormService</strong> 用于在 Prefill/Decode 分离架构中管理并编排推理容器生命周期。也可用于监督多种部署模式，例如张量并行（TP）、流水线并行（PP），以及单 GPU 模型部署。
+
+## 三层架构 [#three-layer-architecture]
+
+StormService 通过多个自定义资源定义（CRD）实现三层架构。示意图如下：
+
+[![AIBrix StormService 架构](/images/docs/aibrix-stormservice-illustration.png)](/images/docs/aibrix-stormservice-illustration.png)
+
+- <strong>StormService</strong> ：封装整个服务的顶层 CRD。它定义服务单元规格并跟踪状态，包括副本数（即 RoleSet）、统一的 RoleSet 模板、更新策略及其他配置。详细定义见 [stormservice_types.go](https://github.com/vllm-project/aibrix/tree/main/api/orchestration/v1alpha1/stormservice_types.go) 。
+
+- <strong>RoleSet</strong> ：一组角色的集合，每个角色可承担特定功能（如 Prefill 或 Decode）。更多信息见 [roleset_types.go](https://github.com/vllm-project/aibrix/tree/main/api/orchestration/v1alpha1/roleset_types.go) 。
+
+- <strong>Pods</strong> ：RoleSet 中每个角色包含多个 Pod，即实际执行推理任务的容器。
+
+按该分层设计，spec 更新从 StormService 传播到其 RoleSet，再传播到各个角色。StormService 层的 reconciler 将 RoleSet 状态与 StormService spec 同步（主要是 <cite>Replicas</cite> 字段），RoleSet 层的 reconciler 将各角色状态与 RoleSet spec 同步。
+
+StormService 层支持两种运行模式：<strong>滚动更新（Rolling Update）</strong> 和 <strong>原地更新（Inplace Update）</strong> 。RoleSet 层支持三种更新模式：<strong>Parallel</strong> 、<strong>Sequential</strong> 和 <strong>Interleaved</strong> 。下文详细说明。
+
+## 部署模式 [#deployment-mode]
+
+StormService 支持两种部署模式：<strong>Replica Mode</strong> 和 <strong>Pooled Mode</strong> 。
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+1. 这两种模式互斥。通过 <cite>stormservice.spec.mode</cite> 声明，取值为 <cite>Replica</cite> 或 <cite>Pooled</cite> 。
+2. <cite>spec.mode</cite> 可选且无默认值。省略时为保持向后兼容，根据 <cite>stormservice.spec.replicas</cite> 推断：<cite>replicas \> 1</cite> 为 replica mode，否则为 pooled mode。
+3. 当 <cite>spec.mode</cite> 被设置为 <cite>Pooled</cite> 时，<cite>spec.replicas</cite> 必须保持为 <cite>1</cite>；角色通过 <cite>spec.template.spec.roles\[\].replicas</cite> 进行扩缩。校验 Webhook 会在创建/更新以及 <cite>/scale</cite> 子资源（<cite>kubectl scale</cite>、HPA 以及其他外部自动扩缩容工具）上强制执行此限制。
+4. 已声明的 <cite>spec.mode</cite> 决定更新路径：<cite>Replica</cite> 走滚动更新，<cite>Pooled</cite> 走原地更新，即使 <cite>spec.updateStrategy.type</cite> 为（可能由 CRD 默认的）\`RollingUpdate\` 。同时声明 <cite>mode: Replica</cite> 与 <cite>updateStrategy.type: InPlaceUpdate</cite> 会被 webhook 拒绝。省略 <cite>spec.mode</cite> 时，仍由 <cite>spec.updateStrategy.type</cite> 选择更新路径。
+5. 已声明的 <cite>spec.mode</cite> 也是 PodAutoscaler 角色级扩缩容的权威来源。<cite>autoscaling.aibrix.ai/storm-service-mode</cite> 注解已弃用，仅在目标 StormService 未声明 <cite>spec.mode</cite> 时生效。
+
+</div>
+
+### Replica Mode [#replica-mode]
+
+<strong>Replica Mode</strong> 将每个 <cite>RoleSet</cite> 视为服务的独立副本。若已确定 P/D 比例，可直接配置 RoleSet 并复制。
+
+<strong>特点</strong>
+
+- <strong>独立副本</strong> ：每个 <cite>RoleSet</cite> 独立运行，对一个 <cite>RoleSet</cite> 的变更不会直接影响其他副本。
+- <strong>RoleSet 级扩缩</strong> ：通过增加或删除整个 <cite>RoleSet</cite> 实例进行扩缩。
+
+### Pooled Mode [#pooled-mode]
+
+<strong>Pooled Mode</strong> 将 <cite>RoleSet</cite> 中每个角色视为共享池的一部分。该模式下各角色应可独立扩缩，用于不同角色有不同扩缩需求的场景。
+
+<strong>特点</strong>
+
+- <strong>资源池</strong> ：Prefill 或 Decode 实例组成共享池。
+- <strong>角色独立扩缩</strong> ：每个角色可按其负载与需求独立扩缩。
+
+## 控制器删除前的 Drain [#drain-before-controller-managed-deletion]
+
+RoleSet 可在控制器管理的删除前将 Pod 标记为 draining。适用于缩容与重建滚动：网关应在 Pod 删除前停止向其发送新请求。
+
+通过 StormService 的 `spec.template.spec.roles[].drain` 按角色配置 drain；直接管理 RoleSet 时使用 `spec.roles[].drain` ：
+
+```yaml
+spec:
+  template:
+    spec:
+      roles:
+      - name: decode
+        replicas: 4
+        drain:
+          timeoutSeconds: 30
+```
+
+`timeoutSeconds` 可选且必须非负。省略或设为 `0` 时，控制器保持原有行为，立即删除所选 Pod。
+
+当 `timeoutSeconds` 大于 `0` 时，RoleSet 控制器分两阶段处理所选 Pod：
+
+1. 为 Pod 打上 drain 注解，并重新入队直到超时。
+2. 超时后删除该 Pod。
+
+控制器写入以下注解：
+
+<span id="id3" />
+
+Drain 注解
+
+| 注解 | 用途 |
+| --- | --- |
+| `aibrix.ai/draining=true` | 将 Pod 标记为 draining。网关就绪 Pod 过滤会排除带该值的 Pod。 |
+| `aibrix.ai/drain-start-time` | RFC3339 UTC 时间戳，控制器用其计算超时到期。 |
+| `aibrix.ai/drain-reason` | 诊断原因，例如 `scale-in` 或 `rollout` 。 |
+| `aibrix.ai/drain-target-action=delete` | 确认控制器打算在 drain 后删除该 Pod。若该值缺失或异常，控制器会重置 drain 状态，而不是立即删除。 |
+
+drain 开始时控制器发出 `PodDrainStarted` ，超时后删除 Pod 时发出 `PodDrainCompleted` ，修复异常 drain 状态时发出 `PodDrainStateInvalid` 。仅等待超时不会发事件；等待只在 verbose 级别记录日志。
+
+对使用 `podGroupSize > 1` 的角色，RoleSet 控制器将角色 drain 配置传播到内部 PodSet，使成组 Pod 遵循相同的删除前 drain 行为。
+
+## 拓扑策略 [#topology-policy]
+
+StormService 支持 `spec.template.spec.topologyPolicy` ，通过 Kubernetes pod affinity 请求 Pod 共置。直接管理 RoleSet 时，同一字段位于 `RoleSet.spec.topologyPolicy` 。
+
+适用于角色有拓扑敏感数据路径的场景，例如将 Prefill 与 Decode Pod 放在同一主机或可用区，以减少跨域流量。控制器将生成的 affinity 注入直接管理的 Pod，以及对 `podGroupSize > 1` 的角色注入 PodSet 模板。
+
+假设一个 StormService 有两个 RoleSet，每个 RoleSet 有两个角色：`prefill` 和 `decode` 。
+
+```text
+scope: StormService
+All Pods in the StormService share one topology domain.
+
+Topology Key: kubernetes.io/hostname -> all Pods on node-a
+
++-----------------------------------------+
+| StormService                            |
+| topology domain: node-a                 |
++-----------------------------------------+
+| RoleSet-1                               |
+|   prefill: pod-1, pod-2                 |
+|   decode:  pod-3, pod-4                 |
+| RoleSet-2                               |
+|   prefill: pod-5, pod-6                 |
+|   decode:  pod-7, pod-8                 |
++-----------------------------------------+
+```
+
+```text
+scope: RoleSet
+Pods within each RoleSet share one topology domain.
+Different RoleSets may use different topology domains.
+
+Topology Key: topology.kubernetes.io/zone
+
++-------------------------+    +-------------------------+
+| RoleSet-1               |    | RoleSet-2               |
+| topology domain: zone-a |    | topology domain: zone-b |
++-------------------------+    +-------------------------+
+| prefill: pod-1, pod-2   |    | prefill: pod-5, pod-6   |
+| decode:  pod-3, pod-4   |    | decode:  pod-7, pod-8   |
++-------------------------+    +-------------------------+
+```
+
+```text
+scope: Role
+Pods with the same role share one topology domain across RoleSets.
+
+Topology Key: kubernetes.io/hostname
+
++-------------------------+    +-------------------------+
+| prefill role            |    | decode role             |
+| topology domain: node-a |    | topology domain: node-b |
++-------------------------+    +-------------------------+
+| RoleSet-1: pod-1, pod-2 |    | RoleSet-1: pod-3, pod-4 |
+| RoleSet-2: pod-5, pod-6 |    | RoleSet-2: pod-7, pod-8 |
++-------------------------+    +-------------------------+
+```
+
+`scope` 控制注入的 affinity 匹配哪些 Pod：
+
+<span id="id4" />
+
+拓扑策略作用域
+
+| 作用域 | 共置行为 | 常见用例 |
+| --- | --- | --- |
+| `StormService` | StormService 中所有 Pod 共享同一拓扑值。 | 将小型服务副本保持在同一主机或可用区。 |
+| `RoleSet` | 每个 RoleSet 内的所有 Pod 共享同一拓扑值。不同 RoleSet 可落在不同拓扑域。 | 将每对 Prefill/Decode 副本放在一起。 |
+| `Role` | 相同角色的 Pod 跨 RoleSet 共享同一拓扑值。 | 将角色专用池（如所有 Prefill Pod）放在一起。 |
+
+`key` 选择用作拓扑域的 Kubernetes 节点标签。常见值：`kubernetes.io/hostname` 表示节点级共置，`topology.kubernetes.io/zone` 表示可用区级共置。
+
+也可使用内部资源池标签作为拓扑 key。例如按业务池给节点打标签：
+
+```shell
+kubectl label node <node-a> resource-pool.aibrix.ai/name=latency-pool --overwrite
+kubectl label node <node-b> resource-pool.aibrix.ai/name=latency-pool --overwrite
+kubectl label node <node-c> resource-pool.aibrix.ai/name=throughput-pool --overwrite
+```
+
+然后在拓扑策略中使用该标签 key：
+
+```yaml
+spec:
+  template:
+    spec:
+      topologyPolicy:
+        scope: RoleSet
+        mode: Preferred
+        key: resource-pool.aibrix.ai/name
+```
+
+使用该策略时，每个 RoleSet 内的 Pod 优先调度到同一业务资源池，例如 `latency-pool` 或 `throughput-pool` 。
+
+`mode` 选择调度强度：
+
+- `Preferred` 添加较强的 pod affinity 偏好，且为默认值。首选拓扑域资源不足时，Pod 仍可调度到其他拓扑域。
+- `Required` 添加硬性 pod affinity。所选拓扑域中没有节点能满足请求时，Pod 会保持 `Pending` 。
+
+### 示例 [#example]
+
+以下策略优先将每个 RoleSet 副本内的所有 Pod 放到同一节点：
+
+```yaml
+apiVersion: orchestration.aibrix.ai/v1alpha1
+kind: StormService
+metadata:
+  name: pd-colocated
+spec:
+  selector:
+    matchLabels:
+      app: pd-colocated
+  template:
+    metadata:
+      labels:
+        app: pd-colocated
+    spec:
+      topologyPolicy:
+        scope: RoleSet
+        mode: Preferred
+        key: kubernetes.io/hostname
+      roles:
+        - name: prefill
+          replicas: 1
+          template:
+            spec:
+              containers:
+                - name: vllm
+                  image: vllm/vllm-openai:latest
+        - name: decode
+          replicas: 1
+          template:
+            spec:
+              containers:
+                - name: vllm
+                  image: vllm/vllm-openai:latest
+```
+
+使用自定义拓扑 key 前，先用该 key 给节点打标签。例如：
+
+```shell
+kubectl label node <node-a> topology.kubernetes.io/zone=zone-a --overwrite
+kubectl label node <node-b> topology.kubernetes.io/zone=zone-b --overwrite
+```
+
+应用某个拓扑策略示例并检查 Pod 放置：
+
+```shell
+kubectl apply -f samples/orchestration/topology-policy/roleset-zone-preferred.yaml
+kubectl get pods -l storm-service-name=tp-rs-zone-pref -o wide
+```
+
+拓扑策略更新只影响新创建或被替换的 Pod，因为 Kubernetes Pod affinity 在创建后不可变。现有 Pod 和 PodSet 模板在替换或重建后才会采用新的 affinity。
+
+完整示例见 AIBrix 仓库中的 [topology policy samples](https://github.com/vllm-project/aibrix/tree/main/samples/orchestration/topology-policy) 。
+
+## Gang 调度策略 [#gang-scheduling-strategies]
+
+StormService 通过 `spec.template.spec.schedulingStrategy` 支持基于 PodGroup 的 gang 调度。这是将每个生成的 RoleSet 中所有 Pod 配置为一个 gang 调度组的 StormService 入口。
+
+Gang 调度适用于 PD 分离服务及其他多角色推理负载：只启动服务副本的一部分没有意义。例如，Prefill/Decode 副本可能需要足够的 Prefill Pod 和 Decode Pod 一起被准入后才能对外服务。
+
+`schedulingStrategy` 当前可接受以下调度器特定策略之一：
+
+<span id="id5" />
+
+Gang 调度策略
+
+| 策略字段 | PodGroup API | 主要字段 |
+| --- | --- | --- |
+| `volcanoSchedulingStrategy` | Volcano `PodGroup` | `minMember` 、`minTaskMember` 、`queue` 、`priorityClassName` 、`minResources` |
+| `godelSchedulingStrategy` | Godel `PodGroup` | `minMember` 、`priorityClassName` 、`scheduleTimeoutSeconds` 、`application` 、`affinity` |
+| `coschedulingSchedulingStrategy` | Kubernetes scheduler-plugins `PodGroup` | `minMember` 、`minResources` 、`scheduleTimeoutSeconds` |
+
+调度策略设置在 StormService 模板上时，StormService 控制器会将其复制到每个托管 RoleSet。RoleSet 控制器为该 RoleSet 创建一个调度器特定的 `PodGroup` ，并将生成的 Pod 或 PodSet 挂到该 PodGroup。对 Volcano，控制器还会用 Volcano 任务名 `volcano.sh/task-spec=<role name>` 标记每个角色。因此 `minTaskMember` 的 key 与 StormService 角色名一致。
+
+本节其余部分聚焦 Volcano，因为它从 StormService 入口同时支持组级 `minMember` 和角色级 `minTaskMember` 。
+
+对单 Pod 角色副本，RoleSet 可直接创建 Pod。对多节点推理，在角色上设置 `podGroupSize > 1` 。每个角色副本随后成为一个 PodSet，由 PodSet 创建组成该副本的多个 Pod。RoleSet 级调度策略仍为整个 RoleSet 创建一个 PodGroup，因此 Volcano 会一起准入 Prefill 和 Decode PodSet。
+
+```mermaid
+
+        graph TD
+    SS["StormService<br/>replicas: 1<br/>template.spec.schedulingStrategy"]
+    RS["RoleSet replica 0<br/>copied schedulingStrategy"]
+    PG["Volcano PodGroup<br/>RoleSet-level gang<br/>minMember: 6"]
+
+    RP["Role: prefill<br/>replicas: 2<br/>podGroupSize: 2"]
+    RD["Role: decode<br/>replicas: 3<br/>podGroupSize: 2"]
+
+    PSP["2 prefill PodSets<br/>4 Pods<br/>task: prefill"]
+    PSD["3 decode PodSets<br/>6 Pods<br/>task: decode"]
+
+    PP["prefill Pods<br/>schedulerName: volcano"]
+    PD["decode Pods<br/>schedulerName: volcano"]
+
+    MT["minTaskMember<br/>prefill: 4<br/>decode: 2"]
+
+    SS --> RS
+    RS --> RP
+    RS --> RD
+    RP --> PSP
+    RD --> PSD
+    PSP --> PP
+    PSD --> PD
+
+    RS -. creates .-> PG
+    PG -. admits together .-> PSP
+    PG -. admits together .-> PSD
+    MT -. role task gates .-> PG
+```
+
+### 组级 `minMember` [#group-level-minmember]
+
+`minMember` 是 Volcano PodGroup 必须可调度的最少 Pod 总数。若可准入的 Pod 少于 `minMember` ，Volcano 会让 gang 保持 pending，而不是只启动部分 RoleSet。
+
+以下多节点形态说明角色副本展开为 PodSet 时 `minMember` 如何生效。图后 YAML 使用同一形态：两个 Prefill 副本和三个 Decode 副本，每个 `podGroupSize: 2` 。
+
+```text
+minMember gates the whole RoleSet PodGroup.
+
++-----------------------------------------------------------+
+| StormService: sglang-pd                                   |
+| replicas: 1                                               |
++-----------------------------------------------------------+
+| RoleSet-0                                                 |
+|   Volcano PodGroup: RoleSet-0                             |
+|   minMember: 6                                            |
+|                                                           |
+|   role: prefill, replicas: 2, podGroupSize: 2             |
+|     +---------------------+                               |
+|     | PodSet prefill-0    |                               |
+|     |  Pod prefill-0-0    |                               |
+|     |  Pod prefill-0-1    |                               |
+|     +---------------------+                               |
+|     +---------------------+                               |
+|     | PodSet prefill-1    |                               |
+|     |  Pod prefill-1-0    |                               |
+|     |  Pod prefill-1-1    |                               |
+|     +---------------------+                               |
+|                                                           |
+|   role: decode, replicas: 3, podGroupSize: 2              |
+|     +---------------------+                               |
+|     | PodSet decode-0     |                               |
+|     |  Pod decode-0-0     |                               |
+|     |  Pod decode-0-1     |                               |
+|     +---------------------+                               |
+|     +---------------------+                               |
+|     | PodSet decode-1     |                               |
+|     |  Pod decode-1-0     |                               |
+|     |  Pod decode-1-1     |                               |
+|     +---------------------+                               |
+|     +---------------------+                               |
+|     | PodSet decode-2     |                               |
+|     |  Pod decode-2-0     |                               |
+|     |  Pod decode-2-1     |                               |
+|     +---------------------+                               |
++-----------------------------------------------------------+
+
+Volcano may admit this RoleSet when any 6 of the 10 Pods from the PodSets
+can be scheduled together. minMember does not require a specific
+prefill/decode mix.
+```
+
+```yaml
+apiVersion: orchestration.aibrix.ai/v1alpha1
+kind: StormService
+metadata:
+  name: sglang-pd
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: sglang-pd
+  template:
+    metadata:
+      labels:
+        app: sglang-pd
+    spec:
+      schedulingStrategy:
+        volcanoSchedulingStrategy:
+          minMember: 6
+          queue: default
+      roles:
+        - name: prefill
+          replicas: 2
+          podGroupSize: 2
+          template:
+            spec:
+              schedulerName: volcano
+              containers:
+                - name: prefill
+                  image: example/sglang:latest
+        - name: decode
+          replicas: 3
+          podGroupSize: 2
+          template:
+            spec:
+              schedulerName: volcano
+              containers:
+                - name: decode
+                  image: example/sglang:latest
+```
+
+### 角色级 `minTaskMember` [#role-level-mintaskmember]
+
+`minTaskMember` 在同一 Volcano PodGroup 内增加每任务最小值。在 StormService 创建的 RoleSet 中，每个角色成为一个 Volcano 任务，因此 map key 为角色名，如 `prefill` 和 `decode` 。
+
+以下多节点形态说明 `minTaskMember` 如何作用于每个角色 PodSet 内的 Pod。图后 YAML 保持同一多节点形态：任务级准入要求两个 Prefill PodSet 的全部 Pod，以及至少一个 Decode PodSet 的 Pod。
+
+```text
+minTaskMember gates Pods by Volcano task, which AIBrix derives from the
+StormService role name.
+
++-----------------------------------------------------------+
+| StormService: sglang-pd                                   |
+| replicas: 1                                               |
++-----------------------------------------------------------+
+| RoleSet-0                                                 |
+|   Volcano PodGroup: RoleSet-0                             |
+|   minMember: 6                                            |
+|   minTaskMember: prefill=4, decode=2                      |
+|                                                           |
+|   role: prefill, replicas: 2, podGroupSize: 2             |
+|   volcano.sh/task-spec=prefill                            |
+|     +---------------------+                               |
+|     | PodSet prefill-0    |                               |
+|     |  Pod prefill-0-0    |                               |
+|     |  Pod prefill-0-1    |                               |
+|     +---------------------+                               |
+|     +---------------------+                               |
+|     | PodSet prefill-1    |                               |
+|     |  Pod prefill-1-0    |                               |
+|     |  Pod prefill-1-1    |                               |
+|     +---------------------+                               |
+|                                                           |
+|   role: decode, replicas: 3, podGroupSize: 2              |
+|   volcano.sh/task-spec=decode                             |
+|     +---------------------+                               |
+|     | PodSet decode-0     |                               |
+|     |  Pod decode-0-0     |                               |
+|     |  Pod decode-0-1     |                               |
+|     +---------------------+                               |
+|     +---------------------+                               |
+|     | PodSet decode-1     |                               |
+|     |  Pod decode-1-0     |                               |
+|     |  Pod decode-1-1     |                               |
+|     +---------------------+                               |
+|     +---------------------+                               |
+|     | PodSet decode-2     |                               |
+|     |  Pod decode-2-0     |                               |
+|     |  Pod decode-2-1     |                               |
+|     +---------------------+                               |
++-----------------------------------------------------------+
+
+Volcano must satisfy both the total PodGroup gate and the per-task gates:
+at least 6 Pods total, including 4 prefill Pods and 2 decode Pods from the
+PodSets.
+```
+
+```yaml
+apiVersion: orchestration.aibrix.ai/v1alpha1
+kind: StormService
+metadata:
+  name: sglang-pd
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: sglang-pd
+  template:
+    metadata:
+      labels:
+        app: sglang-pd
+    spec:
+      schedulingStrategy:
+        volcanoSchedulingStrategy:
+          minMember: 6
+          minTaskMember:
+            prefill: 4
+            decode: 2
+          queue: default
+      roles:
+        - name: prefill
+          replicas: 2
+          podGroupSize: 2
+          template:
+            spec:
+              schedulerName: volcano
+              containers:
+                - name: prefill
+                  image: example/sglang:latest
+        - name: decode
+          replicas: 3
+          podGroupSize: 2
+          template:
+            spec:
+              schedulerName: volcano
+              containers:
+                - name: decode
+                  image: example/sglang:latest
+```
+
+`minTaskMember` 统计的是 Pod 数，不是逻辑角色副本数。若角色使用大于 1 的 `podGroupSize` 做多 Pod 副本，需自行将副本最小值换算为 Pod 数。例如每个 Prefill 副本有两个 Pod，最少需要两个 Prefill 副本时，将 `minTaskMember.prefill` 设为 `4` 。
+
+### RoleSet 级与按角色调度 [#roleset-level-and-per-role-scheduling]
+
+当整个生成的 RoleSet 应共享一个 PodGroup 时，在 StormService 上设置 `spec.template.spec.schedulingStrategy` 。这是 PD 分离服务的常见设置，因为 Prefill 和 Decode Pod 作为同一服务副本被准入。
+
+仅当特定角色需要自己的调度策略时，设置 `spec.template.spec.roles[].schedulingStrategy` 。对使用 `podGroupSize > 1` 的角色，控制器会为该角色创建 PodSet 资源，角色级调度策略作用于这些 PodSet 而非整个 RoleSet。不要同时设置 `spec.template.spec.schedulingStrategy` 与任何 `spec.template.spec.roles[].schedulingStrategy` ；RoleSet 级与角色级调度策略互斥。
+
+### 调度器与限制 [#scheduler-and-limitations]
+
+将每个 Pod 模板的 `schedulerName` 设为应消费所选 PodGroup 的调度器。Volcano 示例显式设置 `schedulerName: volcano` ，以便在 StormService 清单中看到调度意图。当把生成的 Pod 和 PodSet Pod 挂到 Volcano PodGroup 时，AIBrix 也会默认使用 Volcano 调度器，但显式写出该字段更便于审查和调试。对 Godel 或 Coscheduling，使用集群中已安装的调度器名称。
+
+`minTaskMember` 与 Volcano `subGroupPolicy` 不同。AIBrix 将 Volcano `minTaskMember` 暴露为简单的每任务 Pod 数下限；不通过 StormService API 暴露 `subGroupPolicy` 。若工作负载需要超出按角色 Pod 计数的子组语义，该行为不在当前 StormService API 范围内。
+
+使用 `minTaskMember` 时，`minMember` 必须大于或等于所有 `minTaskMember` 值之和。若 `minMember` 小于该和，StormService 和 RoleSet webhook 会拒绝该对象，因为否则 Volcano 会忽略 `minTaskMember` 。若绕过校验，AIBrix 会通过 `GangSchedulingError` 条件报告同一问题。
+
+## 历史节点替换调度 [#historical-node-replacement-scheduling]
+
+RoleSet 历史节点调度让替换 Pod 优先选择曾运行同一角色负载的节点。适用于节点局部性可保留有用热状态的推理负载，例如已下载的模型文件、运行时缓存或 KVCache 产物。
+
+通过 `spec.roles[].updateStrategy.replacementScheduling.historicalNode` 在角色上启用该策略。同一字段也可通过 `StormService.spec.template.spec.roles[]` 使用，因为 StormService 模板携带 RoleSet 角色规格。
+
+```yaml
+updateStrategy:
+  type: Recreate
+  maxSurge: 0
+  maxUnavailable: 1
+  replacementScheduling:
+    historicalNode:
+      mode: Preferred
+```
+
+`mode: Preferred` 向替换 Pod 注入首选 `kubernetes.io/hostname` 节点亲和性。该偏好是软约束：历史节点不可用或容量不足时，Kubernetes 仍可将 Pod 放到其他节点。
+
+控制器将历史节点绑定记录在 RoleSet 注解 `orchestration.aibrix.ai/historical-node-bindings` 中。历史持久化在 RoleSet 上，因此控制器重启后替换调度仍可使用记住的节点。
+
+有状态与无状态角色使用不同的历史作用域，因为身份语义不同：
+
+| 角色类型 | 历史作用域 | 原因 |
+| --- | --- | --- |
+| 有状态 | 副本槽位，例如 `worker/0 -> node-a` | 有状态槽位在 Pod 删除并重建后仍是同一逻辑副本，因此控制器可安全将历史绑定到该槽位。 |
+| 无状态 | 角色级近期节点列表，例如 `worker -> [node-a, node-b]` | 无状态 Pod 没有稳定的每副本身份，因此替换 Pod 不能安全继承某个旧 Pod 的槽位绑定。 |
+
+对无状态角色，控制器将记住的节点列表注入为一个首选亲和性项。Kubernetes 调度器按正常调度打分在这些节点中选择；RoleSet 控制器不会从列表中指定单个节点。当某历史节点是调度器的最佳匹配时，多个替换 Pod 仍可能落到同一节点。
+
+该策略在 RoleSet 控制器于重建式滚动中创建替换 Pod 时生效。对有状态角色，空槽创建也可复用已有槽位绑定。无状态扩容不是替换，不使用历史节点亲和性，因为新 Pod 是增加容量，而不是替换被记住的逻辑副本。
+
+历史节点调度只添加首选节点亲和性。以下情况控制器跳过注入：Pod 模板已定义 required 节点亲和性、RoleSet 有使用 `kubernetes.io/hostname` 的 required 拓扑策略、或角色的 `podGroupSize` 大于 1。跳过时控制器会记录原因。
+
+有状态与无状态示例（含行内注释）见 `samples/orchestration/stormservice-historical-node-scheduling.yaml` 。
+
+## 更新策略 [#update-strategy]
+
+StormService 支持多种策略来更新所管理的 RoleSet。这些策略面向不同运行模式，并在更新过程中保证服务可用性。下文详细说明每种策略：
+
+### 滚动更新 [#rolling-update]
+
+<strong>面向 replica mode</strong> ，滚动更新策略逐步用新 RoleSet 替换旧 RoleSet。通过遵守 <cite>MaxUnavailable</cite> 和 <cite>MaxSurge</cite> 设置，保证更新过程中服务可用。
+
+<strong>工作方式</strong>
+
+1. <strong>初始状态</strong> ：开始时所有 RoleSet 运行旧 revision。
+2. <strong>创建新 RoleSet</strong> ：控制器用更新后的 revision 创建新 RoleSet，确保 RoleSet 总数（旧 + 新）不超过期望副本数与 <cite>MaxSurge</cite> 之和。
+3. <strong>删除旧 RoleSet</strong> ：新 RoleSet 就绪后，控制器开始删除旧 RoleSet。任何时刻不可用 RoleSet 数都不超过 <cite>MaxUnavailable</cite> 。
+4. <strong>重复</strong> ：重复步骤 2 和 3，直到所有旧 RoleSet 被新 RoleSet 替换。
+
+<strong>配置参数</strong>
+
+- <strong>MaxUnavailable</strong> ：更新过程中最多允许多少 RoleSet 不可用。保证始终有最少数量的 RoleSet 可服务请求。
+- <strong>MaxSurge</strong> ：更新过程中允许超出期望副本数额外创建的 RoleSet 上限。控制器可临时创建额外 RoleSet 以加快更新。
+
+<strong>示例</strong>
+
+假设 <cite>StormService</cite> 有 3 个副本，<cite>MaxUnavailable</cite> 为 1，<cite>MaxSurge</cite> 为 1。滚动更新过程可能如下：
+
+```mermaid
+
+        graph LR
+classDef old fill:#FFCCCC,stroke:#CC0000,stroke-width:2px;
+classDef new fill:#CCFFCC,stroke:#00CC00,stroke-width:2px;
+
+    A(Initial: 3 old RoleSets):::old --> B(Create 1 new RoleSet):::new
+    B --> C(Delete 1 old RoleSet):::old
+    C --> D(Create 1 new RoleSet):::new
+    D --> E(Delete 1 old RoleSet):::old
+    E --> F(Create 1 new RoleSet):::new
+    F --> G(Delete 1 old RoleSet):::old
+    G --> H(Result: 3 new RoleSets):::new
+```
+
+### 原地更新 [#inplace-update]
+
+<strong>面向 pooled mode</strong> ，StormService `InPlaceUpdate` 策略更新现有 RoleSet，而不是删除后重建。这是外层更新：保留 RoleSet 本身并不等于保留该 RoleSet 拥有的 Pod。
+
+<strong>工作方式</strong>
+
+1. StormService 控制器识别未使用最新 StormService revision 的 RoleSet。
+2. 当 `StormService.spec.updateStrategy.type: InPlaceUpdate` 时，控制器原地更新这些 RoleSet 对象。
+3. 随后每个 RoleSet 更新其角色。角色级策略决定对 Pod 做 patch 还是替换。
+
+<strong>优点</strong>
+
+- <strong>RoleSet 稳定</strong> ：更新期间不创建替换 RoleSet。
+- <strong>传播快</strong> ：最新模板直接应用到现有 RoleSet。
+- <strong>无需额外 RoleSet 容量</strong> ：外层更新不需要 surge RoleSet。
+
+```mermaid
+
+        graph LR
+classDef old fill:#FFCCCC,stroke:#CC0000,stroke-width:2px;
+classDef new fill:#CCFFCC,stroke:#00CC00,stroke-width:2px;
+
+    A(Initial: 3 old RoleSets):::old --> B(Update 3 RoleSets in-place)
+    B --> C(Result: 3 new RoleSets):::new
+```
+
+#### StormService 与角色更新策略 [#stormservice-and-role-update-strategies]
+
+StormService 与角色原地策略作用于不同层。要通过 StormService 更新 Pod 镜像并保留 Pod 名称和 UID，需同时配置这两层。
+
+<span id="id6" />
+
+更新策略对比
+
+| 策略 | 作用对象 | 身份行为 | 配置路径 |
+| --- | --- | --- | --- |
+| StormService `InPlaceUpdate` | RoleSet | 保留 RoleSet 身份；不保证 Pod 身份 | `StormService.spec.updateStrategy.type` |
+| 角色 `InPlaceIfPossible` | Pod | 对符合条件的仅镜像更新保留 Pod 名称和 UID | `RoleSet.spec.roles[].updateStrategy.type` 或 `StormService.spec.template.spec.roles[].updateStrategy.type` |
+| 角色 `Recreate` | Pod | 角色更新时替换 Pod；这是默认行为 | `RoleSet.spec.roles[].updateStrategy.type` 或 `StormService.spec.template.spec.roles[].updateStrategy.type` |
+
+对 StormService 管理的滚动，在 StormService 上配置外层策略，在每个角色上配置 Pod 策略：
+
+```yaml
+spec:
+  updateStrategy:
+    type: InPlaceUpdate       # Update existing RoleSets.
+  template:
+    spec:
+      roles:
+        - name: server
+          updateStrategy:
+            type: InPlaceIfPossible  # Try to preserve this role's Pods.
+```
+
+直接管理 RoleSet 时，只需角色级策略：
+
+```yaml
+spec:
+  roles:
+    - name: server
+      updateStrategy:
+        type: InPlaceIfPossible
+```
+
+完整示例见 AIBrix 仓库中的 [StormService sample](https://github.com/vllm-project/aibrix/blob/main/samples/orchestration/stormservice-inplace-update.yaml) 和 [RoleSet sample](https://github.com/vllm-project/aibrix/blob/main/samples/orchestration/roleset-inplace-update.yaml) 。
+
+#### Pod 原地更新适用条件 [#pod-in-place-update-eligibility]
+
+`InPlaceIfPossible` 仅在 Pod 模板中只有容器镜像字段变更时更新现有 Pod。控制器 patch 请求的镜像，等待运行时容器镜像 ID 与就绪状态反映新镜像，然后完成角色 revision。镜像重启期间 `maxUnavailable` 限制不可用的角色 Pod 数量；`maxSurge` 仍控制回退时所需的替换 Pod。
+
+变更 command、参数、环境变量、资源、卷或其他 Pod 模板字段则不适用。控制器发出普通 `InPlaceFallback` 事件并重建受影响 Pod，而不是阻塞滚动。`podGroupSize > 1` 的角色通过 PodSet 管理，同样回退到重建。省略角色策略则选择默认 `Recreate` 行为。
+
+#### 触发并观察镜像更新 [#trigger-and-observe-an-image-update]
+
+应用 StormService 示例并记录原始 Pod UID：
+
+```shell
+kubectl apply -f samples/orchestration/stormservice-inplace-update.yaml
+kubectl get pods -l storm-service-name=stormservice-inplace-update -w
+kubectl get pods -l storm-service-name=stormservice-inplace-update \
+  -o jsonpath='{.items[0].metadata.uid}{"\n"}'
+```
+
+仅 patch 镜像字段以触发符合条件的原地更新：
+
+```shell
+kubectl patch stormservice stormservice-inplace-update --type=json -p='[
+  {"op":"replace","path":"/spec/template/spec/roles/0/template/spec/containers/0/image",
+   "value":"registry.k8s.io/e2e-test-images/agnhost:2.54"}
+]'
+```
+
+观察镜像，并将 UID 与更新前记录的值比较：
+
+```shell
+kubectl get pods -l storm-service-name=stormservice-inplace-update \
+  -o custom-columns='NAME:.metadata.name,UID:.metadata.uid,IMAGE:.spec.containers[*].image'
+```
+
+更新进行中时，控制器可设置 Pod 就绪条件 `stormservice.orchestration.aibrix.ai/in-place-update-ready` 和注解 `stormservice.orchestration.aibrix.ai/in-place-update-pending-reason` 。用 `kubectl describe pod <pod-name>` 查看。若控制器回退到重建，在 RoleSet 事件中查看原因：
+
+```shell
+kubectl get events --field-selector reason=InPlaceFallback \
+  --sort-by=.lastTimestamp
+```
+
+## 滚动策略 [#rolling-strategy]
+
+StormService 支持多种滚动策略来更新 RoleSet 内的角色。这些策略以不同方式管理更新，同时保持服务稳定。
+
+- <strong>Sequential</strong> ：按顺序一次更新一个角色。
+- <strong>Parallel</strong> ：所有角色同时更新。
+- <strong>Interleaved</strong> ：以交错方式更新角色。该策略将每个角色的更新过程划分为若干步骤。每个更新步骤在所有角色间协同，同步推进。每个操作周期中，控制器根据进度最慢的角色确定全局进度状态，指示尚未到达当前步骤的角色继续更新，并跳过已经到达的角色。
+
+## 有状态与无状态 [#stateful-vs-stateless]
+
+由 StormService 和 RoleSet spec 中的 <cite>Stateful</cite> 字段决定。它定义 RoleSet 使用 <cite>StatefulRoleSyncer</cite> 还是 <cite>StatelessRoleSyncer</cite> ，从而产生不同行为。
+
+- <strong>有状态</strong> ：<cite>StatefulRoleSyncer</cite> 将每个 Pod 视为唯一、不可互换的实体，为每个 Pod 分配稳定唯一的索引。<em>n</em> 个副本对应恰好 <em>n</em> 个槽位，更新按槽位受控进行。
+- <strong>无状态</strong> ：<cite>StatelessRoleSyncer</cite> 将所有 Pod 视为相同副本。替换任一 Pod 不影响整体应用。Pod 作为集合池管理，扩缩只是增加或随机移除 Pod。更新在池级别进行，而不是针对特定 Pod。
+
+## 自动扩缩容 [#autoscaling]
+
+- <strong>Replica Mode</strong> ：StormService 在其 CRD 上启用 <cite>/scale</cite> 子资源。扩缩单元是 <cite>RoleSet</cite> 。需要在 StormService status 中扩展动态标签选择器，并由控制器逻辑正确填充该选择器，以便外部自动扩缩容器有效管理 StormService 副本。
+- <strong>Pooled Mode</strong> ：在 pooled 模式下，RoleSet 中的每个角色都应该可以独立扩缩。虽然 <cite>/scale</cite> 子资源仍然存在，但当 <cite>spec.mode</cite> 为 <cite>Pooled</cite> 时，拒绝将 <cite>spec.replicas</cite> 扩缩到 1 以上。
+
+<div className="admonition warning">
+<p className="admonition-title">警告</p>
+
+Pooled mode 自动扩缩容（各角色独立扩缩）尚未支持。详见 Issue [#1260](https://github.com/vllm-project/aibrix/issues/1260) 。作为替代，可在 RoleSet spec 中调整各角色的 replicas。
+
+</div>
+
+## ControllerRevision [#controllerrevision]
+
+在 Kubernetes 生态中，<cite>ControllerRevision</cite> 是记录控制器（如 Deployment、StatefulSet 等）版本信息的关键资源。AIBrix 使用 <cite>ControllerRevision</cite> 机制跟踪 <cite>StormService</cite> 的版本变更，为版本管理、回滚和系统状态追溯提供支持。
+
+- <strong>版本记录</strong> ：<cite>ControllerRevision</cite> 存储特定版本 <cite>StormService</cite> 的配置信息，主要是 <cite>spec</cite> 部分。每当 <cite>StormService</cite> 配置变更，系统会创建新的 <cite>ControllerRevision</cite> 对象，并以序列化形式保存变更后的配置。这样系统可以清晰记录 <cite>StormService</cite> 在不同时间点的配置状态。
+- <strong>版本回滚</strong> ：需要将 <cite>StormService</cite> 恢复到先前配置状态时，可基于 <cite>ControllerRevision</cite> 中保存的历史配置执行回滚。指定目标 <cite>ControllerRevision</cite> 的版本号后，系统可将 <cite>StormService</cite> 配置恢复到该版本对应状态。
+- <strong>历史追溯</strong> ：<cite>ControllerRevision</cite> 为运维和开发人员提供追溯历史配置的能力。查看不同版本的 <cite>ControllerRevision</cite> 对象，可了解 <cite>StormService</cite> 配置变更历史，有助于问题排查和系统审计。
+
+```default
+kubectl get controllerrevisions
+NAME                  CONTROLLER                                      REVISION   AGE
+llm-xpyd-69df6b87d8   stormservice.orchestration.aibrix.ai/llm-xpyd   1          73s
+llm-xpyd-75ddc56d8c   stormservice.orchestration.aibrix.ai/llm-xpyd   2          3s
+```
+
+## 参见 [#related-documents]
+
+- [Prefill/Decode 分离（PD）](/zh/docs/features/gateway-routing/pd-disaggregation/)：基于 StormService 的 Prefill/Decode 分离。

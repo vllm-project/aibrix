@@ -1,7 +1,8 @@
-import copy from "../../.generated/zh/excerpts.json";
+import { guide } from "../../source";
 import { Home } from "../../components/home";
 
-export const metadata = { title: copy.title, description: copy.intro };
+const { hero: title, description } = guide("zh").data;
+export const metadata = { title, description };
 
 export default function Page() {
   return <Home zh/>;

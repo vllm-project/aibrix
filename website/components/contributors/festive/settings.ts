@@ -14,27 +14,11 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-// The seasonal look of the contributor pages. This one flag takes it down everywhere: the pages then
-// render no switch, no decoration and no inline script.
-export const FESTIVE_CHRISTMAS_ENABLED = true;
 export const FESTIVE_STORAGE_KEY = 'aibrix-xmas-2026';
 /** Query parameters that decide a single visit, for example `?xmas=0`. The first one present wins. */
-export const FESTIVE_PARAMETERS = ['xmas', 'christmas'] as const;
+const FESTIVE_PARAMETERS = ['xmas', 'christmas'] as const;
 
-/**
- * Whether a visit shows the Christmas look: the site flag first, then the address, then what the
- * visitor chose before, then on. Reading the address never changes the saved choice.
- */
-export function resolveFestive({
-  enabled = FESTIVE_CHRISTMAS_ENABLED,
-  search = '',
-  stored = null,
-}: {
-  enabled?: boolean;
-  search?: string;
-  stored?: string | null;
-}) {
-  if (!enabled) return false;
+export function resolveFestive(search: string, stored: string | null) {
   const query = new URLSearchParams(search);
   for (const name of FESTIVE_PARAMETERS) {
     const value = query.get(name);

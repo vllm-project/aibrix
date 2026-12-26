@@ -34,7 +34,7 @@ function Frame({children}: ComponentProps<"main">) {
   return <div id="nd-home-layout">{children}</div>;
 }
 
-export function Site({children, github}: {children: ReactNode; github: ReactNode}) {
+export function Site({children, github, intros}: {children: ReactNode; github: ReactNode; intros: Record<"en" | "zh", string>}) {
   const path = usePathname();
   const router = useRouter();
   const zh = path === "/zh" || path.startsWith("/zh/");
@@ -79,7 +79,7 @@ export function Site({children, github}: {children: ReactNode; github: ReactNode
           {type:"custom",secondary:true,children:github},
         ]}>
         {children}
-        <SiteFooter lang={lang}/>
+        <SiteFooter lang={lang} intro={intros[lang]}/>
       </HomeLayout>
     </RootProvider>
   );

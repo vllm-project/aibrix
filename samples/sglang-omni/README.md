@@ -18,7 +18,7 @@ The Qwen3 workloads were exercised on RTX A6000 GPUs with 46,068 MiB of memory
 per card. Use comparable or larger cards for this profile. The GPU count alone
 does not establish the required memory for MiniMax Music 3. Record per-card
 memory and peak usage when validating that sample.
-[Installation guide](https://aibrix.readthedocs.io/latest/getting_started/installation/installation.html) ·
+[Installation guide](../../website/content/docs/en/getting_started/installation/installation.mdx) ·
 [MiniMax Music 3 cookbook](https://sgl-project.github.io/sglang-omni/cookbook/minimax_music3.html)
 
 The manifests pin the container image digest, SGLang-Omni package version,
@@ -56,7 +56,7 @@ kubectl -n "$ns" get endpointslices -l "kubernetes.io/service-name=$model"
 
 Open two additional terminals for the port-forwards. In the first, substitute
 your model Service and namespace if they differ from the Qwen3-Omni example.
-In the second, use the Service matching your AIBrix Gateway. [Gateway access guide](https://aibrix.readthedocs.io/latest/features/gateway-routing/omni.html)
+In the second, use the Service matching your AIBrix Gateway. [Gateway access guide](../../website/content/docs/en/features/gateway-routing/omni.mdx)
 
 ```bash
 kubectl -n default port-forward service/qwen3-omni 18000:8000

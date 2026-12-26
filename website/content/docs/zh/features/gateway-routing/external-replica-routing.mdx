@@ -1,0 +1,252 @@
+---
+title: "外部副本路由"
+---
+
+<span id="external-replica-routing" />
+
+<span id="id1" />
+
+<div className="admonition warning">
+<p className="admonition-title">警告</p>
+
+`external` 路由策略是实验性功能，在后续版本中可能发生变化。
+
+</div>
+
+AIBrix 解析请求的模型并过滤不安全的副本后，`external` 策略会将副本选择委托给由运维人员运行的 HTTP 服务。该策略不执行语义路由或跨模型路由，也绝不会发送提示词、请求正文、凭据、任意客户端标头或 Pod 地址。
+
+该协议处于 alpha 阶段。请下载规范性 [`OpenAPI 3.1 合约`](/files/external-replica-selection-v1alpha1.yaml)。
+
+<span id="id2" />
+
+![AIBrix Gateway 将后端选择委托给外部路由器](/images/docs/external-replica-routing-overview.png)
+
+<figcaption>外部副本路由：由外部路由器决定哪个后端处理每个请求，而 AIBrix Gateway 继续负责服务发现、流量管理和推理数据通路。</figcaption>
+
+## 启用该策略 [#enabling-the-strategy]
+
+与其他策略一样选择 `external`：使用 `routing-strategy` 请求头、模型 [配置档案](/zh/docs/features/gateway-routing/gateway-plugins/#config-profiles)，或网关的 `ROUTING_ALGORITHM` 环境变量。决策服务 URL、策略模式和失败模式是网关插件的进程级设置（见下文 Configuration）。未设置端点时，该策略在启动时禁用。
+
+```bash
+curl -v http://${ENDPOINT}/v1/chat/completions \
+   -H "routing-strategy: external" \
+   -H "Content-Type: application/json" \
+   -d '{
+         "model": "llama-3",
+         "messages": [{"role": "user", "content": "Say this is a test!"}]
+       }'
+```
+
+## 当前范围：单目标路由 [#current-scope-single-target-routing]
+
+`routing.aibrix.ai/v1alpha1` 合约每次调用只选择一个目标 Pod 和端口。候选项可将 `prefill` 或 `decode` 角色作为允许列表中的属性公开，但该属性仅作为单目标决策的输入。`external` 策略不会选择 P/D 对、运行预填充阶段、传输 KV 状态、对齐角色集或分派解码阶段。当前的 P/D 分离流程请使用内置 `pd` 策略；由外部控制这一配对工作流属于未来范围。
+
+## 请求流程 [#request-flow]
+
+外部决策服务仅参与副本选择。Gateway 仍负责候选项发现和过滤、验证返回的目标、执行最终准入和计量，并将选中的目标返回给 Envoy。推理流量仍直接在 Envoy 与选中的推理 Pod 之间流动。
+
+```mermaid
+
+        sequenceDiagram
+    participant Client
+    participant Envoy as Envoy Gateway
+    participant Gateway as AIBrix Gateway Plugin
+    participant Cache as Gateway Cache
+    participant Decision as External Decision Service
+    participant Pod as Inference Pod
+
+    Client->>Envoy: POST /v1/chat/completions
+    Envoy->>Gateway: ext_proc request
+    Gateway->>Cache: Resolve model, Pods, ports, and metrics
+    Cache-->>Gateway: Cached candidate state
+    Gateway->>Gateway: Apply readiness, label, inflight, and load filters
+    Gateway->>Decision: POST ReplicaSelectionRequest
+    Note over Gateway,Decision: The service may select only from the supplied candidate snapshot
+    Decision-->>Gateway: ReplicaSelectionResponse with exactly one target
+    Gateway->>Gateway: Validate target and enforce final admission
+    Gateway-->>Envoy: target-pod header
+    Envoy->>Pod: Forward inference request
+    Pod-->>Envoy: Stream tokens
+    Envoy-->>Client: Stream response
+```
+
+## 候选项发现 [#candidate-discovery]
+
+Gateway 从推理请求中解析模型，然后从由 Kubernetes informer 支持的缓存中读取候选 Pod。Pod 按 AIBrix 模型标签或注解建立索引，热池 Pod 还会通过其 ModelClaim 绑定建立索引。在外部路由器收到快照前，Gateway 随后会应用就绪性、可路由性、`external-filter`、副本在途请求数和已配置的负载过滤器。
+
+后端候选项发现不会读取 Kubernetes Service 的 `Endpoints`/`EndpointSlice` 对象。Gateway 保留每个候选 Pod，并在本地解析其 Pod IP 和特定于模型的服务端口；端口为零的 ModelClaim 仍不可路由。运维人员配置的外部决策 URL 本身可以像示例中一样指向某个 Kubernetes Service，但该 Service 是决策服务的传输通道，而非后端候选项的来源。
+
+## 策略模式 [#policy-modes]
+
+`Advisory` 用于优化放置。仅有一个端口的单个候选项继续使用本地快速路径。`Selected` 使用已验证的目标，`NoDecision` 运行已配置的回退路由。`Denied` 在此模式下无效。
+
+`Authoritative` 强制执行业务或合规策略。即使只有一个候选项，它也会调用服务。`Denied` 返回由 AIBrix 生成、代码为 `external_policy_denied` 的 HTTP 403 响应，且绝不会到达推理后端。Authoritative 要求使用 `FailClosed`；`NoDecision` 无效。
+
+系统故障遵循显式配置的故障模式。`FailOpen` 调用已配置的本地回退路由。`FailClosed` 返回代码为 `external_router_unavailable` 的 HTTP 503 响应。调用方取消请求时绝不回退。外部原因仅用于诊断，绝不会复制到客户端响应中。
+
+## 配置 [#configuration]
+
+端点、策略模式和故障模式均为进程级设置。未设置端点时，此策略将被禁用。
+
+| 变量 | 默认值 | 含义 |
+| --- | --- | --- |
+| `AIBRIX_EXTERNAL_ROUTER_ENDPOINT` | 未设置 | 完整的静态 HTTP 或 HTTPS 操作 URL。 |
+| `AIBRIX_EXTERNAL_ROUTER_POLICY_MODE` | 必填 | `Advisory` 或 `Authoritative`。 |
+| `AIBRIX_EXTERNAL_ROUTER_FAILURE_MODE` | 必填 | `FailOpen` 或 `FailClosed`。 |
+| `AIBRIX_EXTERNAL_ROUTER_FALLBACK` | Advisory/FailOpen 模式下必填 | 除 `external` 外已注册的本地非独占路由器。`pd` 和 `slo*` 会被拒绝，因为它们需要专用预处理。 |
+| `AIBRIX_EXTERNAL_ROUTER_TIMEOUT` | `10ms` | 一次 HTTP 决策交互的截止时间。 |
+| `AIBRIX_EXTERNAL_ROUTER_MAX_INFLIGHT` | `256` | 每个进程的非阻塞舱壁容量。 |
+| `AIBRIX_EXTERNAL_ROUTER_MAX_REQUEST_BYTES` | `256KiB` | 编码后请求的最大大小。 |
+| `AIBRIX_EXTERNAL_ROUTER_MAX_RESPONSE_BYTES` | `64KiB` | 响应或 Problem Details 正文的最大大小。 |
+| `AIBRIX_EXTERNAL_ROUTER_FAILURE_THRESHOLD` | `5` | 熔断器开启前连续尝试交互的失败次数。 |
+| `AIBRIX_EXTERNAL_ROUTER_OPEN_DURATION` | `1s` | 执行一次半开探测前保持开启状态的时长。 |
+| `AIBRIX_EXTERNAL_ROUTER_AUTH_TOKEN_FILE` | 未设置 | 可选的 bearer token 文件，在启动时加载一次。 |
+| `AIBRIX_EXTERNAL_ROUTER_CANDIDATE_ATTRIBUTES` | 空 | 可安全发送的 Pod 标签键，以逗号分隔。 |
+| `AIBRIX_EXTERNAL_ROUTER_CANDIDATE_METRICS` | 空 | `runningRequests`、`engineUtilization` 和/或 `kvCacheUsage`。 |
+| `AIBRIX_EXTERNAL_ROUTER_POLICY_ATTRIBUTES` | 空 | 可信进程内策略名称的下游扩展点允许列表。上游 AIBrix 没有内置的值提供方。 |
+
+启用的配置无效会导致 Gateway 启动失败。系统会拒绝 Authoritative+FailOpen、未配置回退路由的 Advisory、递归/未注册/独占的回退路由、URL 用户信息、片段、未知指标、无效限制以及空 token 文件。
+
+`AIBRIX_EXTERNAL_ROUTER_POLICY_ATTRIBUTES` 本身不会从请求中派生值。上游 AIBrix 目前没有在生产代码中调用 `RoutingContext.SetTrustedPolicyAttribute`；下游集成必须在路由前于进程内填充经过验证的身份或配置值。因此，仅设置允许列表不会产生 `policyContext.attributes`。
+
+## 协议 [#protocol]
+
+Gateway 发送 POST 请求，并在 `Content-Type` 和 `Accept` 中使用以下媒体类型：
+
+```text
+application/vnd.aibrix.external-routing+json;version=v1alpha1
+```
+
+配置的端点是完整的操作 URL；Gateway 不会追加路径。`X-Request-Id` 等于 `metadata.requestId`。如果存在有效的当前 W3C `traceparent`，Gateway 也会传播它，并且仅在设置 `AIBRIX_EXTERNAL_ROUTER_AUTH_TOKEN_FILE` 时发送 `Authorization: Bearer <token>`。它绝不会转发推理客户端的授权信息或任意标头。
+
+请求包含已排序的候选项 ID 和端口。未配置或不可用的可选属性和指标会被省略，绝不会编码为 `null`。
+
+```json
+{
+  "apiVersion": "routing.aibrix.ai/v1alpha1",
+  "kind": "ReplicaSelectionRequest",
+  "metadata": {"requestId": "req-123"},
+  "spec": {
+    "model": "llama-3",
+    "policyMode": "Advisory",
+    "policyContext": {
+      "attributes": {"tenantTier": "gold"}
+    },
+    "candidates": [{
+      "id": "default/llama-3-a",
+      "ports": [8000],
+      "attributes": {"topology.kubernetes.io/zone": "cn-east-1a"},
+      "metrics": {
+        "runningRequests": 4,
+        "engineUtilization": 0.61,
+        "kvCacheUsage": 0.48
+      }
+    }]
+  }
+}
+```
+
+请求字段的含义如下：
+
+- `apiVersion` 和 `kind` 固定为 `routing.aibrix.ai/v1alpha1` 和 `ReplicaSelectionRequest`。
+- `metadata.requestId` 是非空的关联 ID，长度不超过 256 个 UTF-8 字节。响应必须原样回显该 ID。
+- `spec.model` 是 Gateway 已解析的模型。服务不能更改它。
+- `spec.policyMode` 是进程所配置的 `Advisory` 或 `Authoritative` 模式。
+- `spec.policyContext.attributes` 最多包含 32 个可信且经运维人员列入允许列表的值。原始客户端标头不会填充此字段。
+- `spec.candidates` 是按 `namespace/pod-name` 排序的非空请求本地快照。候选项顺序不表示任何偏好。
+- `candidates[].id` 是响应可以选择的精确 `namespace/pod-name` 标识。`ports` 是经过排序、去重且可在本地路由的端口集合，范围为 1-65535。
+- `candidates[].attributes` 仅包含 `AIBRIX_EXTERNAL_ROUTER_CANDIDATE_ATTRIBUTES` 中的 Pod 标签键。
+
+候选项指标是通过 `AIBRIX_EXTERNAL_ROUTER_CANDIDATE_METRICS` 选择的固定类型字段。它们是观测性的缓存快照，而不是资源预留或可线性化的负载视图：
+
+- `runningRequests` 是通过一次 Gateway 缓存批量读取获得的非负 Pod 级实时计数，并非按端口或按 rank 统计的值。
+- `engineUtilization` 是从所请求模型的缓存引擎指标获取的 `[0,1]` 范围内有限比率。目前仅对公开相应映射指标的引擎（包括 xLLM）填充该字段；否则省略。
+- `kvCacheUsage` 是从缓存的 `KVCacheUsagePerc` 获取的 `[0,1]` 范围内有限比率；`1.0` 表示已满。
+
+缺失、非有限、负数或大于一的可选指标值会分别被省略，而不会导致路由失败。Gateway 不会抓取引擎指标，也不会为填充这些值而逐个候选项发起网络调用。
+
+选中目标的响应必须回显请求 ID。Gateway 会拒绝未在该请求中出现的候选项和端口。
+
+```json
+{
+  "apiVersion": "routing.aibrix.ai/v1alpha1",
+  "kind": "ReplicaSelectionResponse",
+  "metadata": {"requestId": "req-123", "decisionId": "decision-456"},
+  "status": {
+    "decision": "Selected",
+    "target": {"id": "default/llama-3-a", "port": 8000}
+  }
+}
+```
+
+`target.id` 必须存在于该候选项快照中。`target.port` 必须属于该候选项；仅当候选项恰好公布一个端口时才可省略。服务不能返回地址或 URL。
+
+`NoDecision` 仅在 Advisory 模式下有效，并运行已配置的回退路由：
+
+```json
+{
+  "apiVersion": "routing.aibrix.ai/v1alpha1",
+  "kind": "ReplicaSelectionResponse",
+  "metadata": {"requestId": "req-123"},
+  "status": {
+    "decision": "NoDecision",
+    "reason": "NoApplicablePolicy"
+  }
+}
+```
+
+`Denied` 仅在 Authoritative 模式下有效，并返回固定的 Gateway HTTP 403 响应，而不会到达后端：
+
+```json
+{
+  "apiVersion": "routing.aibrix.ai/v1alpha1",
+  "kind": "ReplicaSelectionResponse",
+  "metadata": {
+    "requestId": "req-123",
+    "decisionId": "decision-789"
+  },
+  "status": {
+    "decision": "Denied",
+    "reason": "CompliancePolicy"
+  }
+}
+```
+
+`NoDecision` 和 `Denied` 省略 `target`。`decisionId` 和 `reason` 是长度不超过 256 个 UTF-8 字节的可选字符串；外部原因绝不会复制到推理客户端响应中。
+
+只有使用准确协议媒体类型的 HTTP 200 响应才算作决策。Gateway 会拒绝空正文、格式错误的 JSON、重复的对象成员、尾随 JSON 值、缺失或为 null 的必填字段、不匹配的请求 ID、非法决策以及请求快照之外的目标。为支持 alpha 阶段的增量演进，未知响应字段会被忽略。重定向、压缩和自动重试均被禁用。
+
+## 安全与运维 [#security-and-operations]
+
+端点 URL 和凭据由进程控制，客户端无法提供或覆盖。除非运维人员锁定或以其他方式控制策略选择，否则 `external` 策略仍参与正常的路由策略解析顺序，包括通用的 `routing-strategy` 请求标头。请勿将该标头用作授权边界。
+
+根据需要使用 Kubernetes Service、NetworkPolicy、最小权限 bearer token 和 HTTPS。决策服务必须自行协调各副本间的状态。Gateway 的候选项成员关系、地址解析、最终准入和请求计量仍在本地完成。舱壁和熔断器特意保持为每个 Gateway 副本的进程本地机制。
+
+监控以下低基数指标：
+
+- `aibrix_gateway_external_router_requests_total{outcome}`
+- `aibrix_gateway_external_router_fallback_total{reason}`
+- `aibrix_gateway_external_router_duration_seconds`
+- `aibrix_gateway_external_router_inflight`
+- `aibrix_gateway_external_router_circuit_state{state}`
+
+回退计数器会在本地路由器运行前记录每次调用尝试，因此成功和失败的回退均可观测。
+
+先从 Advisory 金丝雀部署开始，比较回退率和延迟率；仅在拒绝与服务可用性测试通过后，再迁移到 Authoritative。回滚时，可从路由选择中移除 `external`，或取消设置端点并重启 Gateway。
+
+## 故障排查 [#troubleshooting]
+
+- 带有 `external_policy_denied` 的 HTTP 403 是有效的 Authoritative 拒绝，并非外部服务中断。
+- 带有 `external_router_unavailable` 的 HTTP 503 表示 FailClosed 处理了系统或协议故障。请检查长度受限的 Gateway 错误日志、外部请求及回退计数器、延迟和熔断器状态。
+- 如果允许列表中的属性或指标缺失，请验证环境允许列表及其可信/缓存数据源。缺失不会导致路由失败。
+- 熔断器反复处于 `open` 状态通常表示传输、超时、非 200 响应、媒体类型、JSON、请求 ID 或目标验证失败。
+- 决策服务必须原样返回所提供的候选项 ID（包括命名空间），且只能选择已公布的端口。
+
+## 示例 [#sample]
+
+请参阅 `samples/external-replica-router/` 下可运行的示例，其中包含采用确定性决胜规则的首选可用区和高端加速器规则。可信策略属性必须由经过验证的进程内代码填充；请勿将原始租户或授权标头复制到其中。
+
+## 参见 [#related-documents]
+
+- [网关路由](/zh/docs/features/gateway-routing/gateway-plugins/)：路由策略优先级、`external-filter` 和配置档案。
+- [部署网关](/zh/docs/production/gateway/)：在网关前运行决策服务的生产说明。

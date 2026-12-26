@@ -15,7 +15,7 @@ Variables of type `duration` are parsed with Go's [`time.ParseDuration`](https:/
 | `AIBRIX_GATEWAY_NAMESPACE` | string | `aibrix-system` | Namespace of the Gateway and model HTTPRoutes, shared with ModelRouter. Read once at startup; absent or empty uses the default independently of `POD_NAMESPACE`. | [pkg/config/config.go](../../config/config.go), [gateway.go](gateway.go) |
 | `ROUTING_ALGORITHM` | string | _(none)_ | Default routing algorithm when no per-request override is set. | [types.go](types.go), [config_profile.go](config_profile.go) |
 | `AIBRIX_PRIORITY_TIER_ENABLED` | bool | `false` | Forward the priority tier declared by the `x-aibrix-priority-tier` request header as the upstream vLLM request priority. | [cmd/plugins/main.go](../../../cmd/plugins/main.go), [util/req_priority.go](util/req_priority.go) |
-| `AIBRIX_GATEWAY_CANARY_ROUTING_ENABLED` | bool | `false` | Enable canary routing. A request carrying `x-aibrix-canary: true` is routed only to pods labeled `model.aibrix.ai/canary=true` and gets a `503` with `x-aibrix-error-no-canary-backends` when no canary pod is routable; it never falls back to production pods. Only `true` is accepted, a missing header is production traffic, and with the feature off the header is ignored. See [Canary Routing](../../../docs/source/features/gateway-routing/canary-routing.rst). | [cmd/plugins/main.go](../../../cmd/plugins/main.go), [gateway_canary.go](gateway_canary.go) |
+| `AIBRIX_GATEWAY_CANARY_ROUTING_ENABLED` | bool | `false` | Enable canary routing. A request carrying `x-aibrix-canary: true` is routed only to pods labeled `model.aibrix.ai/canary=true` and gets a `503` with `x-aibrix-error-no-canary-backends` when no canary pod is routable; it never falls back to production pods. Only `true` is accepted, a missing header is production traffic, and with the feature off the header is ignored. See [Canary Routing](../../../website/content/docs/en/features/gateway-routing/canary-routing.mdx). | [cmd/plugins/main.go](../../../cmd/plugins/main.go), [gateway_canary.go](gateway_canary.go) |
 | `AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES` | int | `4194304` (4 MiB) | Maximum gRPC receive message size (`grpc.MaxRecvMsgSize`) in bytes for the Envoy `ext_proc` server. Non-positive or unparseable values fall back to the default. | [cmd/plugins/main.go](../../../cmd/plugins/main.go) |
 | `AIBRIX_AUTH_BEARER_TOKEN` | string | `""` | Static Bearer token enforced on the `Authorization: Bearer <token>` header during `RequestHeaders` processing (whitespace-trimmed, constant-time SHA-256 comparison). Unset or empty disables static bearer auth; missing or mismatched tokens return `401`. | [auth/api_key_auth.go](auth/api_key_auth.go), [gateway_req_headers.go](gateway_req_headers.go) |
 | `AIBRIX_HTTPROUTE_CACHE_TTL` | duration | `30s` | TTL for caching successful model `HTTPRoute` lookups (`time.ParseDuration`). Unset, unparseable, or non-positive values fall back to `30s`. | [gateway.go](gateway.go) |
@@ -402,7 +402,7 @@ request bodies, credentials, arbitrary client headers, and pod IPs are never sen
 | `AIBRIX_EXTERNAL_ROUTER_CANDIDATE_METRICS` | CSV | _(empty)_ | Any of `runningRequests`, `engineUtilization`, `kvCacheUsage`. |
 | `AIBRIX_EXTERNAL_ROUTER_POLICY_ATTRIBUTES` | CSV | _(empty)_ | Downstream extension-point allowlist for trusted RoutingContext policy attributes. Upstream AIBrix has no built-in producer; integrators must call `SetTrustedPolicyAttribute`. Raw headers are never copied automatically. |
 
-See the [External Replica Routing guide](../../../docs/source/features/gateway-routing/external-replica-routing.rst)
+See the [External Replica Routing guide](../../../website/content/docs/en/features/gateway-routing/external-replica-routing.mdx)
 and the published OpenAPI contract for policy and protocol details.
 
 ---
@@ -581,7 +581,7 @@ factor, a percentage outside its range, an unknown GPU name) is ignored, so a pr
 narrow or sharpen routing behavior. The values are resolved once per request and applied to that
 request alone; a request whose profile sets none behaves exactly as before. The user-facing
 description and examples live in the Config Profiles section of the gateway plugin guide
-([docs/source/features/gateway-routing/gateway-plugins.rst](../../../docs/source/features/gateway-routing/gateway-plugins.rst)).
+([website/content/docs/en/features/gateway-routing/gateway-plugins.mdx](../../../website/content/docs/en/features/gateway-routing/gateway-plugins.mdx)).
 
 | Variable | Profile field | Notes |
 |---|---|---|

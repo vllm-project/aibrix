@@ -1,0 +1,387 @@
+---
+title: "面向 Neoclouds 的批处理 Resource Manager"
+---
+
+<span id="batch-resource-manager-for-neoclouds" />
+
+<span id="batch-resource-manager" />
+
+AIBrix 批处理 Resource Manager 让 Console planner 在向元数据服务提交批次之前租用云 GPU 容量。适用于希望每个批作业运行在提供方管理的 GPU 机器上，而非 AIBrix 所在 Kubernetes 集群上的场景。
+
+当前支持的云提供方为：
+
+- `runpod` - 创建 RunPod pods，注入 SSH 公钥，并在 pod 内运行 vLLM。
+- `lambdaCloud` - 创建 Lambda Cloud GPU 实例，SSH 到虚拟机，并用 Docker 运行 vLLM 推理容器。
+
+<div className="admonition important">
+<p className="admonition-title">重要</p>
+
+可通过 Console Job API `/api/v1/jobs` 自动调配 RunPod 和 Lambda Cloud。直接调用元数据服务 `/v1/batches` 不会自行调用 Resource Manager。直接使用元数据服务的用户仍可在 `extra_body.aibrix.runtime` 中手动传入 runtime，但此时由他们自行负责调配和清理。
+
+</div>
+
+## 工作原理 [#how-it-works]
+
+```default
+User / Console UI
+     |
+     | POST /api/v1/jobs
+     v
+Console JobService
+     |
+     | enqueue job
+     v
+Planner
+     |
+     | Provision(ResourceProvision)
+     v
+Resource Manager
+     |
+     | provider API
+     +--------------------+
+     |                    |
+     v                    v
+RunPod pod          Lambda Cloud instance
+     |                    |
+     | status=running     | status=active
+     +---------+----------+
+               |
+               | runtime target + SSH options
+               v
+Metadata Service /v1/batches
+               |
+               | SSH-launch runtime starts vLLM and processes JSONL
+               v
+           Batch output
+```
+
+planner 生命周期为：
+
+1. Console 通过 `POST /api/v1/jobs` 接收作业。
+2. Planner 根据所选 `ModelDeploymentTemplate` 构建资源请求。目前 Console 路径请求一个副本，GPU 数为 `accelerator.count` 。
+3. Resource Manager 调配云资源并存储 `ProvisionResult` 。
+4. Planner 轮询 Resource Manager，直到调配状态为 `running` 。
+5. Planner 向元数据服务提交批次，并将 `aibrix.runtime` 设为 `RunPod` 或 `LambdaCloud` 。
+6. 元数据服务 SSH 到已调配的机器，启动 vLLM，等待 `/health` ，然后分发批请求。
+7. 当批次到达终态或作业被取消时，Planner 调用 Resource Manager `Release` 。RunPod pods 会被删除，Lambda Cloud 实例会被终止。
+
+## 前置条件 [#prerequisites]
+
+启用云提供方之前，请确保具备：
+
+- 正在运行的 AIBrix 元数据服务，且已配置批文件存储。参见 [Batch API](/zh/docs/features/batch-inference/batch-api/#batch-api) 。
+- 正在运行的 AIBrix Console 后端。Resource Manager 路径由 Console planner 负责。
+- 挂载到元数据服务并通过 `AIBRIX_BATCH_SSH_KEY_FILE` 暴露的 SSH 私钥。
+- 为所选提供方配置匹配的公钥：RunPod 使用 `RUNPOD_SSH_PUBLIC_KEY` ，Lambda Cloud 使用 Lambda Cloud 账户中的 SSH 密钥名。
+- 用户创建作业时可选择的模型和 GPU 规格对应的 `ModelDeploymentTemplate` 。
+
+为批处理资源生成专用密钥对：
+
+```bash
+ssh-keygen -t ed25519 -f ~/.ssh/aibrix-batch-rm -C aibrix-batch-rm
+chmod 600 ~/.ssh/aibrix-batch-rm
+```
+
+将私钥挂载到元数据服务。对 Kubernetes 部署，创建 secret，并向元数据服务 deployment 添加 volume/env patch：
+
+```bash
+kubectl -n aibrix-system create secret generic aibrix-batch-ssh-key \
+  --from-file=id_ed25519=$HOME/.ssh/aibrix-batch-rm
+```
+
+```yaml
+spec:
+  template:
+    spec:
+      containers:
+      - name: metadata-service
+        env:
+        - name: AIBRIX_BATCH_SSH_KEY_FILE
+          value: /etc/aibrix/batch-ssh/id_ed25519
+        volumeMounts:
+        - name: batch-ssh-key
+          mountPath: /etc/aibrix/batch-ssh
+          readOnly: true
+      volumes:
+      - name: batch-ssh-key
+        secret:
+          secretName: aibrix-batch-ssh-key
+          defaultMode: 0400
+```
+
+## 配置 Console 后端 [#configure-the-console-backend]
+
+Console 后端在启动时恰好选择一个 Resource Manager 提供方。默认集群内路径使用 `PROVISIONER=kubernetes` ，RunPod 使用 `PROVISIONER=runpod` ，Lambda Cloud 使用 `PROVISIONER=lambdaCloud` 。
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+提供方标识符区分大小写，且按上下文故意不同：`PROVISIONER` 使用小写/camelCase 取值 `runpod` 和 `lambdaCloud` ，而 [批处理模型部署模板](/zh/docs/features/batch-inference/batch-model-deployment-templates/#batch-model-deployment-templates) 中的 `aibrix.runtime.target` 字段使用 PascalCase 取值 `RunPod` 和 `LambdaCloud` 。
+
+</div>
+
+通用环境变量：
+
+| 变量 | 是否必填？ | 说明 |
+| --- | --- | --- |
+| `PROVISIONER` | 是 | 云 Resource Manager 模式下为 `runpod` 或 `lambdaCloud` 。 |
+| `METADATA_SERVICE_URL` | 是 | Console 提交 `/v1/batches` 所用的元数据服务 URL。 |
+| `STORE_URI` | 建议 | 持久的 Console store URI。单后端使用基于文件的 SQLite 即可；生产环境应使用共享数据库。 |
+| `DEFAULT_BATCH_MODEL_DEPLOYMENT_TEMPLATE` | 可选 | 调用方省略 `model_template_name` 时使用的模板名称。 |
+| `PLANNING_POLICY` | 可选 | 默认为 `simple` 。目前这是 RunPod 和 Lambda Cloud 唯一注册的策略。 |
+| `PLANNER_WORKER_COUNT` | 可选 | planner worker 数量。默认为 `10` 。 |
+
+### RunPod [#runpod]
+
+必填的 RunPod 配置：
+
+```bash
+export PROVISIONER=runpod
+export RUNPOD_API_KEY=rp_...
+export RUNPOD_SSH_PUBLIC_KEY="$(cat ~/.ssh/aibrix-batch-rm.pub)"
+```
+
+可选的 RunPod 配置：
+
+| 变量 | 说明 |
+| --- | --- |
+| `RUNPOD_BASE_URL` | 覆盖 RunPod API 根路径。默认为 `https://rest.runpod.io/v1` 。 |
+| `RUNPOD_DATA_CENTERS` | 逗号分隔的 RunPod 数据中心 ID。未设置时，RunPod 可选择任意可用数据中心。 |
+| `RUNPOD_IMAGE` | Pod 镜像。默认为 `vllm/vllm-openai:latest` 。镜像必须能运行 `vllm serve` ，并允许在 pod 启动时安装 `openssh-server` 。 |
+| `RUNPOD_CLOUD_TYPE` | `SECURE` 或 `COMMUNITY` 。默认为 `SECURE` 。 |
+
+RunPod 未通过此处使用的 REST API 暴露完整的区域、GPU 类型或价格目录。因此 AIBrix 将 `ModelDeploymentTemplate.spec.accelerator.type` 直接作为 RunPod `gpuTypeIds` 的值传递。请使用 RunPod 接受的精确 GPU 类型字符串，例如 `NVIDIA H100 80GB HBM3` 。
+
+RunPod 网络：
+
+- Resource Manager 为每个请求的副本创建一个 pod。
+- pod 启动 `sshd` 并注入 `RUNPOD_SSH_PUBLIC_KEY` 。
+- Planner 将 `root` 、公网 IP、SSH 端口和 `https://<pod-id>-8000.proxy.runpod.net` 传递给元数据服务。
+- RunPod 运行时通过 SSH 启动 `vllm serve` ，并通过 RunPod HTTP 代理分发请求。
+
+### Lambda Cloud [#lambda-cloud]
+
+首先将公钥添加到 Lambda Cloud 账户并记下密钥名。然后配置 Console 后端：
+
+```bash
+export PROVISIONER=lambdaCloud
+export LAMBDA_CLOUD_API_KEY=...
+export LAMBDA_CLOUD_SSH_KEYS=aibrix-batch-rm
+```
+
+可选的 Lambda Cloud 配置：
+
+| 变量 | 说明 |
+| --- | --- |
+| `LAMBDA_CLOUD_BASE_URL` | 覆盖 Lambda Cloud API 根路径。默认为 `https://cloud.lambda.ai/api/v1` 。 |
+| `LAMBDA_CLOUD_REGION` | 硬编码的默认区域偏好，例如 `us-west-1` 。未设置时，AIBrix 在任意可用区域中选择当前有容量、匹配且最便宜的实例类型。 |
+| `LAMBDA_CLOUD_SSH_KEYS` | 已在 Lambda Cloud 注册的 SSH 密钥名，逗号分隔。至少需要一个密钥。 |
+
+Lambda Cloud 容量选择：
+
+- `accelerator.count` 成为每个实例所需的 GPU 数量。
+- `accelerator.type` 与 Lambda Cloud 实例类型名称和 GPU 描述匹配。`H100` 、`NVIDIA H100` 和 `H100-SXM5` 这类名称会规范化为同一 GPU 系列。
+- 若设置了 `LAMBDA_CLOUD_REGION` ，AIBrix 只接受该区域的容量。否则在有容量的区域中选择最便宜的匹配实例类型。
+
+Lambda Cloud 网络：
+
+- Resource Manager 启动 GPU 虚拟机并等待其变为 `active` 。
+- Planner 将 `ubuntu` 、公网 IP、SSH 端口 `22` 以及模型模板推理镜像传递给元数据服务。
+- Lambda Cloud 运行时 SSH 到虚拟机，验证 Docker，并用 `sudo docker run --gpus all` 运行 vLLM 容器。
+- vLLM 绑定到虚拟机上的 `127.0.0.1:8000` 。元数据服务打开 SSH 本地端口转发并通过隧道分发，因此 vLLM 端点不会公网暴露。
+
+## 创建模型部署模板 [#create-a-model-deployment-template]
+
+云 Resource Manager 路径使用批作业所选的 Console `ModelDeploymentTemplate` 。模板与提供方无关；活动提供方由 `PROVISIONER` 选择。
+
+对新模型，先创建 Console 模型：
+
+```bash
+export CONSOLE=http://localhost:8080
+
+MODEL_ID=$(curl -sS -X POST "$CONSOLE/api/v1/models" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Qwen2.5 7B Instruct",
+    "categories": ["LLM"],
+    "serving_name": "Qwen/Qwen2.5-7B-Instruct"
+  }' | jq -r .id)
+```
+
+然后创建部署模板：
+
+```bash
+curl -sS -X POST "$CONSOLE/api/v1/models/${MODEL_ID}/deployment-templates" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "qwen2-5-7b-cloud",
+    "version": "v1.0.0",
+    "status": "active",
+    "spec": {
+      "engine": {
+        "type": "vllm",
+        "version": "latest",
+        "image": "vllm/vllm-openai:latest",
+        "invocation": "http_server",
+        "serve_args": ["--trust-remote-code"],
+        "health_endpoint": "/health",
+        "ready_timeout_seconds": 1800,
+        "metrics_endpoint": "/metrics"
+      },
+      "model_source": {
+        "type": "huggingface",
+        "uri": "Qwen/Qwen2.5-7B-Instruct"
+      },
+      "accelerator": {
+        "type": "H100",
+        "count": 1,
+        "vram_gb": 80,
+        "interconnect": "pcie"
+      },
+      "parallelism": {
+        "tp": 1,
+        "pp": 1,
+        "dp": 1,
+        "ep": 1
+      },
+      "engine_args": {
+        "gpu_memory_utilization": "0.90"
+      },
+      "quantization": {
+        "weight": "fp16",
+        "kv_cache": "auto"
+      },
+      "supported_endpoints": ["/v1/chat/completions"],
+      "deployment_mode": "dedicated"
+    }
+  }'
+```
+
+提供方特定说明：
+
+- 对 Lambda Cloud，`accelerator.type` 应为 GPU 系列或 Lambda 实例类型标记，例如 `A10` 、`A100` 或 `H100` 。
+- 对 RunPod，将 `accelerator.type` 设为 pod API 接受的精确 RunPod GPU 类型 ID，例如 `NVIDIA H100 80GB HBM3` 。
+- 对 Lambda Cloud，`engine.image` 是在虚拟机上运行的 Docker 镜像。
+- 对 RunPod，`RUNPOD_IMAGE` 控制 pod 镜像。运行时在启动 `vllm serve` 时仍使用 `model_source.uri` 和 `engine.serve_args` 等模板字段。
+
+## 提交批作业 [#submit-a-batch-job]
+
+准备 JSONL 输入文件：
+
+```json
+{"custom_id":"request-1","method":"POST","url":"/v1/chat/completions","body":{"model":"Qwen/Qwen2.5-7B-Instruct","messages":[{"role":"user","content":"Explain AIBrix in one paragraph."}],"max_tokens":128}}
+{"custom_id":"request-2","method":"POST","url":"/v1/chat/completions","body":{"model":"Qwen/Qwen2.5-7B-Instruct","messages":[{"role":"user","content":"What is batch inference?"}],"max_tokens":128}}
+```
+
+通过 Console 文件代理上传：
+
+```bash
+FILE_ID=$(curl -sS -X POST "$CONSOLE/api/v1/files/upload" \
+  -F "purpose=batch" \
+  -F "file=@batch_input.jsonl" | jq -r .id)
+```
+
+创建作业：
+
+```bash
+JOB_ID=$(curl -sS -X POST "$CONSOLE/api/v1/jobs" \
+  -H "Content-Type: application/json" \
+  -d "{
+    \"input_dataset\": \"${FILE_ID}\",
+    \"endpoint\": \"/v1/chat/completions\",
+    \"completion_window\": \"24h\",
+    \"name\": \"qwen-cloud-batch\",
+    \"model_id\": \"${MODEL_ID}\",
+    \"model_template_name\": \"qwen2-5-7b-cloud\",
+    \"model_template_version\": \"v1.0.0\"
+  }" | jq -r .id)
+```
+
+查看作业和调配状态：
+
+```bash
+watch -n 5 \
+  "curl -sS $CONSOLE/api/v1/jobs/${JOB_ID} | jq '{id,status,batch_id,provision_id,provision,events}'"
+```
+
+预期的高层状态流：
+
+```default
+queued -> resource_preparing -> submitting -> batch_created -> in_progress -> finalizing -> completed
+```
+
+若资源调配失败，作业进入 `resource_failed` ，`error_message` 包含提供方错误。若资源就绪后元数据服务提交失败，作业进入 `submit_failed` ，Planner 尝试释放调配。
+
+取消正在运行的作业：
+
+```bash
+curl -sS -X POST "$CONSOLE/api/v1/jobs/${JOB_ID}/cancel" \
+  -H "Content-Type: application/json" \
+  -d '{}'
+```
+
+若批次已提交，Planner 将取消转发到元数据服务，然后释放云调配。
+
+## 读取结果 [#read-results]
+
+作业到达 `completed` 后，通过 Console 文件代理下载输出文件：
+
+```bash
+OUTPUT_FILE_ID=$(curl -sS "$CONSOLE/api/v1/jobs/${JOB_ID}" | jq -r .output_dataset)
+
+curl -sS "$CONSOLE/api/v1/files/${OUTPUT_FILE_ID}/content" \
+  -o batch_output.jsonl
+
+jq . batch_output.jsonl
+```
+
+## 故障排查 [#troubleshooting]
+
+### `resource manager init: missing credential` [#resource-manager-init-missing-credential]
+
+已启用所选提供方，但缺少其所需环境变量。请检查：
+
+- RunPod：`RUNPOD_API_KEY` 和 `RUNPOD_SSH_PUBLIC_KEY` 。
+- Lambda Cloud：`LAMBDA_CLOUD_API_KEY` 和 `LAMBDA_CLOUD_SSH_KEYS` 。
+
+### RunPod 上 `resource_failed` 且带 `NoGpuType` [#resource-failed-with-nogputype-on-runpod]
+
+RunPod 至少需要一种 GPU 类型。将 `ModelDeploymentTemplate.spec.accelerator.type` 设为 pod API 接受的精确 RunPod GPU 类型 ID。
+
+### Lambda Cloud 上 `resource_failed` 且带 `NoCapacity` [#resource-failed-with-nocapacity-on-lambda-cloud]
+
+Lambda Cloud 当前没有匹配 `accelerator.type` 、`accelerator.count` 和 `LAMBDA_CLOUD_REGION` 的可用实例类型。尝试不同 GPU 系列、更低 GPU 数量，或取消设置/更改区域。
+
+### 作业卡在 `resource_preparing` [#job-is-stuck-in-resource-preparing]
+
+提供方已接受启动，但 AIBrix 尚未观测到就绪的公网 IP/SSH 端点。检查提供方控制台，然后查看 Console 日志中的提供方 API 错误。对 RunPod，仅当 pod 为 `RUNNING` 且有公网 IP 时调配才就绪。对 Lambda Cloud，当实例为 `active` 且有公网 IP 时才就绪。
+
+### 作业到达 `submit_failed` 或 vLLM 始终未变为健康 [#job-reaches-submit-failed-or-vllm-never-becomes-healthy]
+
+资源已创建，但元数据服务无法启动或访问 vLLM。请检查：
+
+- `AIBRIX_BATCH_SSH_KEY_FILE` 指向与提供方公钥匹配的私钥。
+- 私钥文件仅元数据服务进程可读。
+- Lambda Cloud 实例允许使用已注册密钥名进行 SSH。
+- RunPod pod 镜像能安装并运行 `openssh-server` ，且 `PATH` 上有 `vllm` 。
+- 模型可从 `model_source.uri` 下载。若需要认证，请在提交作业前配置模型源 secret。
+- Lambda Cloud 镜像可用 Docker 和 NVIDIA runtime 启动。
+
+### 作业失败后提供方资源仍残留 [#provider-resources-remain-after-a-failed-job]
+
+Planner 在终态和取消时释放资源，但清理是尽力而为。若清理期间 Console 或提供方 API 失败，使用 `GET /api/v1/jobs/{id}` 中的 `provision.raw_json` 字段查找 RunPod pod ID 或 Lambda Cloud 实例 ID，然后在提供方控制台中删除。
+
+## 当前限制 [#current-limitations]
+
+- 云 Resource Manager 模式通过 `PROVISIONER` 为每个 Console 后端选择一次。尚未暴露按作业选择提供方。
+- 目前 Console planner 路径每个批作业请求一个副本。`ResourceGroupSpec` 内部支持更丰富的组，但 Console 作业路径目前仅从所选模板派生一个组。
+- RunPod 目录、价格和区域发现返回空结果，因为 AIBrix 使用的 RunPod REST API 未暴露这些目录。
+- Lambda Cloud 目录数据从 Lambda Cloud API 实时获取，但尚无公开的 Console 目录端点。
+- 云运行时路径面向通过 SSH 的兼容 vLLM 的 OpenAI HTTP 推理。其他引擎需要匹配的运行时支持后才能用于 RunPod 或 Lambda Cloud。
+
+## 另见 [#see-also]
+
+- [Batch API](/zh/docs/features/batch-inference/batch-api/#batch-api) - 兼容 OpenAI 的批处理 API 和文件工作流。
+- [批处理模型部署模板](/zh/docs/features/batch-inference/batch-model-deployment-templates/#batch-model-deployment-templates) - 模型部署模板。
+- `apps/console/api/resource_manager` - Resource Manager 提供方实现。
+- `python/aibrix/aibrix/batch/job_driver/runtime` - Kubernetes、RunPod 和 Lambda Cloud 的元数据服务运行时实现。

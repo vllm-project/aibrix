@@ -417,7 +417,7 @@
   gap: 8px;
   white-space: nowrap;
 }
-.flipFace[data-hidden='true'] {
+.flipFace[aria-hidden='true'] {
   visibility: hidden;
 }
 .group {

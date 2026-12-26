@@ -1,0 +1,11 @@
+{
+  "title": "Getting Started",
+  "pages": [
+    "overview",
+    "quickstart",
+    "container-images",
+    "installation",
+    "advanced-k8s-examples",
+    "faq"
+  ]
+}

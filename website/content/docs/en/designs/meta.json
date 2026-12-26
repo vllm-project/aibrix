@@ -1,0 +1,11 @@
+{
+  "title": "Architecture",
+  "pages": [
+    "architecture",
+    "aibrix-gateway",
+    "aibrix-engine-runtime",
+    "aibrix-autoscaler",
+    "aibrix-kvcache-offloading-framework",
+    "aibrix-stormservice"
+  ]
+}

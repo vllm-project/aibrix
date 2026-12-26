@@ -1,0 +1,137 @@
+---
+title: "发布"
+---
+
+<span id="release" />
+
+<span id="id1" />
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+本文档仅面向发布团队。如不相关可跳过。
+
+</div>
+
+本流程说明为 AIBrix GitHub 项目创建并发布版本所需的步骤。请按这些步骤操作，以确保发布周期顺畅一致。
+
+## 准备代码 [#prepare-the-code]
+
+### 方案 1：RC 版本发布 [#option-1-rc-version-release]
+
+对于 `v0.4.0-rc.2` 这类 RC 发布，无需检出新分支，直接在 `main` 分支打 tag 并发布即可。
+
+### 方案 2：次版本发布 [#option-2-minor-version-release]
+
+对于 `v0.3.0` 这类新的次版本发布，请检出名为 `release-0.3` 的新分支。
+
+```bash
+git checkout main && git fetch upstream main && git rebase upstream/main
+git checkout -b release-0.1 # cut from main branch
+git push origin release-0.1
+```
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+这里假设 `origin` 指向上游仓库；如果不是，应推送到 `upstream` 等正确的远程。
+
+</div>
+
+### 方案 3：补丁版本发布 [#option-3-patch-version-release]
+
+缺陷修复应先合并到 `main` 。然后将修复 cherry-pick 到目标发布分支，例如 `release-0.3` 。不过，由于冲突，修复可能无法 cherry-pick 到 `release-0.3` 。此时请直接向发布分支提交 PR。对于 `v0.3.1` 这类补丁版本，请复用发布分支 `release-0.3` ，该分支应在次版本发布时已创建。补丁发布不要 rebase `main` ，因为会引入新功能。所有修复必须 cherry-pick，或直接针对 `release-0.3` 提交 PR。
+
+## 针对 RC 发布的性能回归测试 [#performance-regression-testing-against-rc-release]
+
+`test/regression/` 目录包含用于发布测试的基准配置：
+
+- <strong>v0.2.1/</strong> ：性能基准基线
+- <strong>v0.3.0/</strong> ：KV cache 变体
+- <strong>v0.4.0/</strong> ：用于 SGLang/VLLM 测试的 Helm 模板
+
+每次发布前，使用 `test/regression/vX.Y.Z/` 中的配置运行性能基准测试。
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+建议为每次发布构建专门的测试用例，因为关注点不同。同时要让测试用例与最新发布保持同步，以便也能用先前的测试用例验证新版本。
+
+</div>
+
+## 发布新版本 [#release-new-version]
+
+确保清单中的镜像标签已更新，且 Python 版本已更新。示例 PR 见 [Cut v0.4.0-rc.2 release](https://github.com/vllm-project/aibrix/pull/1373) 。合并该 PR。
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+容器镜像此时尚未构建，我们先保留标签名，待 tag 创建后再构建。
+
+</div>
+
+### 创建 tag 并推送到远程 [#create-the-tag-and-push-to-remote]
+
+RC 发布：
+
+```bash
+# make sure you fetch the earlier PR locally
+git fetch upstream main
+git rebase upstream/main
+
+# create the tag
+git tag v0.4.0-rc.2
+
+# push the tag
+git push upstream v0.4.0-rc.2
+```
+
+正式发布：
+
+```bash
+# make sure you fetch the earlier PR locally
+git fetch upstream release-0.4
+git rebase upstream/release-0.4
+
+# create the tag
+git tag v0.4.0
+
+# push the tag
+git push upstream v0.4.0
+```
+
+### 监控发布流水线 [#monitor-the-release-pipeline]
+
+推送 tag 后，发布流水线（例如 CI/CD 工作流）应自动开始。可能包括： - 运行测试与校验 - 构建清单产物 - 构建容器镜像并推送到仓库 - 构建 Python 库并上传到 PyPI
+
+监控流水线进度，确保其成功完成
+
+[![draft-release](/images/docs/release-pipeline-manifests.png)](/images/docs/release-pipeline-manifests.png)
+
+[![draft-release](/images/docs/release-pipeline-python-package.png)](/images/docs/release-pipeline-python-package.png)
+
+### 在 GitHub 上发布版本 [#publish-the-release-on-github]
+
+发布流水线会在 [Github Releases](https://github.com/vllm-project/aibrix/releases) 中生成草稿预发布。进入仓库的 “Releases” 部分，选择与所创建 tag 对应的草稿发布。填写发布说明，概括变更（新功能、缺陷修复、破坏性变更等）。可选附加二进制、文档或其他资源。最后发布该版本。
+
+[![draft-release](/images/docs/draft-release.png)](/images/docs/draft-release.png)
+
+## 将镜像同步到火山引擎容器镜像服务 [#sync-images-to-volcano-engine-container-registry]
+
+目前发布流水线只将镜像推送到 Docker Hub。要在 VKE 中使用，需要重新打标签并推送到 VKE 容器镜像服务。
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+需要使用同时具备 VKE 和 Docker Hub 访问权限的机器。推送前不要忘记获取临时凭证并登录镜像仓库服务。
+
+</div>
+
+```bash
+./hack/release/sync-images.sh v0.3.0 aibrix-container-registry-cn-beijing.cr.volces.com
+./hack/release/sync-images.sh v0.3.0 aibrix-container-registry-cn-shanghai.cr.volces.com
+```
+
+## 在 main 分支文档中更新已发布标签 [#update-released-tags-in-main-branch-docs]
+
+示例 PR 见 [此处](https://github.com/vllm-project/aibrix/pull/378) 。

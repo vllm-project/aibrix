@@ -20,29 +20,21 @@
 import type { ThemeSwitchProps } from 'fumadocs-ui/layouts/shared/slots/theme-switch';
 import { useTheme } from 'fumadocs-ui/provider/base';
 import { Moon, Sun } from 'lucide-react';
-import { usePathname } from 'next/navigation';
+import { useI18n } from 'fumadocs-ui/contexts/i18n';
 import { useEffect, useState } from 'react';
 import { flushSync } from 'react-dom';
-type Language = 'en' | 'zh';
 
 const labels = {
   en: { toDark: 'Switch to dark theme', toLight: 'Switch to light theme' },
   zh: { toDark: '切换到深色主题', toLight: '切换到浅色主题' },
 } as const;
 
-/**
- * The landing-page theme control from Arion: one circular icon button.
- * Clicking it reveals the next theme in a circle that opens from the
- * top-right, the same view transition Arion's top bar uses.
- */
 export function ThemeSwitch({ className }: ThemeSwitchProps) {
-  const pathname = usePathname();
-  const language: Language = pathname.split('/').filter(Boolean)[0] === 'zh' ? 'zh' : 'en';
-  const copy = labels[language];
+  const { locale } = useI18n();
+  const copy = locale === 'zh' ? labels.zh : labels.en;
   const { resolvedTheme, setTheme } = useTheme();
   const [mounted, setMounted] = useState(false);
   const [iconKey, setIconKey] = useState(0);
-  const [swapIcon, setSwapIcon] = useState(false);
 
   useEffect(() => setMounted(true), []);
 
@@ -55,7 +47,6 @@ export function ThemeSwitch({ className }: ThemeSwitchProps) {
     const apply = () => {
       flushSync(() => setTheme(next));
       setIconKey((value) => value + 1);
-      setSwapIcon(true);
     };
 
     if (!canReveal) {
@@ -64,7 +55,6 @@ export function ThemeSwitch({ className }: ThemeSwitchProps) {
     }
 
     const root = document.documentElement;
-    root.style.setProperty('--site-vt-origin', '100% 0%');
     root.dataset.siteVt = 'circle';
     const transition = document.startViewTransition(apply);
     transition.finished.finally(() => {
@@ -79,7 +69,7 @@ export function ThemeSwitch({ className }: ThemeSwitchProps) {
       className={['site-theme-toggle', className].filter(Boolean).join(' ')}
       onClick={toggle}
     >
-      <span className={swapIcon ? 'site-theme-toggle-icon is-swapping' : 'site-theme-toggle-icon'} key={iconKey}>
+      <span className={iconKey ? 'site-theme-toggle-icon is-swapping' : 'site-theme-toggle-icon'} key={iconKey}>
         {mounted ? (isDark ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />) : null}
       </span>
     </button>

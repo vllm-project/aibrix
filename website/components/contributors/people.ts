@@ -1,17 +1,12 @@
-import en from "../../.generated/en/excerpts.json";
-import zh from "../../.generated/zh/excerpts.json";
 import directory from "../../.generated/people.json";
+import { guide } from "../../source";
 import type { Contributor, LanguageKey } from "./types";
 
 export const logins = directory.map(person => person.login);
 
 function localize(lang: LanguageKey) {
-  const { thanks, focus } = lang === "zh" ? zh : en;
-  const areas: Record<string, string> = focus;
-  const people = (directory as Contributor[]).map(person => ({
-    ...person, focus: areas[person.login.toLowerCase()],
-  }));
-  return { people, thanks };
+  const people = directory.map(person => ({ ...person, focus: person.focus[lang] })) as Contributor[];
+  return { people, thanks: guide(lang, "community/community").data.description };
 }
 
 const localized = { en: localize("en"), zh: localize("zh") };

@@ -1,0 +1,238 @@
+---
+title: "Lambda Cloud"
+---
+
+<span id="lambda-cloud" />
+
+<span id="id1" />
+
+This guide provides a step-by-step tutorial to deploy AIBrix on a single-node Lambda instance for testing purposes. The setup includes installing dependencies, verifying the installation, setting up the cluster, and deploying AIBrix components.
+
+## Prerequisites [#prerequisites]
+
+### 1. Get a Lambda Cloud instance [#get-a-lambda-cloud-instance]
+
+You can follow [lambda cloud docs](https://docs.lambdalabs.com/) to launch an instance.
+
+[![lambda-cloud-instance](/images/docs/lambda-cloud-instance.png)](/images/docs/lambda-cloud-instance.png)
+
+After launching the instance, you can get the instance’s IP address and ssh into the instance.
+
+[![lambda-cloud-ssh](/images/docs/lambda-cloud-ssh.png)](/images/docs/lambda-cloud-ssh.png)
+
+You can also enter the Jupyter notebook without managing SSH keys.
+
+### 2. Clone AIBrix code base [#clone-aibrix-code-base]
+
+Clone the AIBrix code base to your local machine:
+
+```bash
+git clone https://github.com/vllm-project/aibrix.git
+cd aibrix
+```
+
+### 3. Install Dependencies [#install-dependencies]
+
+Run the following script to install the necessary dependencies including <cite>nvkind</cite>, <cite>minikube</cite>, <cite>kubectl</cite>, <cite>Helm</cite>, <cite>Go</cite>, and the <cite>NVIDIA Container Toolkit</cite>.
+
+```bash
+bash hack/lambda-cloud/install.sh
+```
+
+<strong>Summary:</strong>
+
+- Installs required system packages (<cite>jq</cite>, <cite>Go</cite>, <cite>kubectl</cite>, <cite>kind</cite>, <cite>Helm</cite>)
+- Installs <cite>nvkind</cite> and <cite>minikube</cite> (custom Kubernetes-in-Docker with GPU support)
+- Configures the NVIDIA Container Toolkit
+- Updates Docker settings for GPU compatibility
+
+![lambda-cloud-installation](/images/docs/lambda-cloud-installation.png)
+
+Once completed, restart your terminal or run:
+
+```bash
+source ~/.bashrc
+```
+
+### 4. Verify GPU container runtime [#verify-gpu-container-runtime]
+
+The path for the following script assumes that you are in the root directory of the AIBrix repository.
+
+Run the following script to ensure that the NVIDIA drivers and Docker integration are correctly configured:
+
+```bash
+bash ./hack/lambda-cloud/verify.sh
+```
+
+<strong>Summary:</strong>
+
+- Runs <cite>nvidia-smi</cite> to check GPU availability
+- Runs a Docker container with NVIDIA runtime to verify GPU detection
+- Ensures that GPU devices are accessible within containers
+
+If all checks pass successfully like below, proceed to the next step.
+
+![lambda-cloud-verify-installation](/images/docs/lambda-cloud-verify-installation.png)
+
+## Setup Kubernetes Environments [#setup-kubernetes-environments]
+
+We provide two ways to set up the environment:
+
+1. **Minikube** (Recommended): Minikube is the recommended option for local testing and development. It provides a stable, single-node Kubernetes cluster.
+2. **Kind**: Kind can also be used, but due to the container-based nature of Kind clusters, we often observe that containers unexpectedly receive <cite>SIGTERM</cite> signals.(see [issue#683](https://github.com/vllm-project/aibrix/issues/683) and [issue#684](https://github.com/vllm-project/aibrix/issues/684)).
+
+<div className="admonition attention">
+<p className="admonition-title">Attention</p>
+
+The root cause has not yet been fully determined. Therefore, we recommend using Minikube whenever possible for a more stable experience.
+
+</div>
+
+### MiniKube [#minikube]
+
+#### 1. Create a <cite>minikube</cite> Cluster [#create-a-minikube-cluster]
+
+First, ensure that your non-root user has <cite>docker</cite> permission:
+
+```bash
+sudo usermod -aG docker $USER
+newgrp docker
+```
+
+Create a Kubernetes cluster using minikube:
+
+```bash
+minikube start --driver=docker --container-runtime=docker --gpus=all --cpus=8 --memory=16g
+😄  minikube v1.35.0 on Ubuntu 22.04 (kvm/amd64)
+✨  Using the docker driver based on user configuration
+📌  Using Docker driver with root privileges
+👍  Starting "minikube" primary control-plane node in "minikube" cluster
+🚜  Pulling base image v0.0.46 ...
+💾  Downloading Kubernetes v1.32.0 preload ...
+    > preloaded-images-k8s-v18-v1...:  333.57 MiB / 333.57 MiB  100.00% 230.98
+🔥  Creating docker container (CPUs=8, Memory=16384MB) ...
+🐳  Preparing Kubernetes v1.32.0 on Docker 27.4.1 ...
+    ▪ Generating certificates and keys ...
+    ▪ Booting up control plane ...
+    ▪ Configuring RBAC rules ...
+🔗  Configuring bridge CNI (Container Networking Interface) ...
+🔎  Verifying Kubernetes components...
+    ▪ Using image nvcr.io/nvidia/k8s-device-plugin:v0.17.0
+    ▪ Using image gcr.io/k8s-minikube/storage-provisioner:v5
+🌟  Enabled addons: storage-provisioner, nvidia-device-plugin, default-storageclass
+💡  kubectl not found. If you need it, try: 'minikube kubectl -- get pods -A'
+🏄  Done! kubectl is now configured to use "minikube" cluster and "default" namespace by default
+```
+
+<div className="admonition note">
+<p className="admonition-title">Note</p>
+
+1. If you meet problems setup the cluster and enable the GPU support, check [Using NVIDIA GPUs with minikube](https://minikube.sigs.k8s.io/docs/tutorials/nvidia/) for more details.
+2. GPU operator will be automatially installed along with the cluster setup, we do not need to install it separately.
+
+</div>
+
+#### 2. Enable LoadBalancer service in minikube [#enable-loadbalancer-service-in-minikube]
+
+Services of type LoadBalancer can be exposed via the <cite>minikube tunnel</cite> command. It must be run in a separate terminal window to keep the <cite>LoadBalancer</cite> running. Check [LoadBalancer access](https://minikube.sigs.k8s.io/docs/handbook/accessing/) for more details.
+
+Run the tunnel in a separate terminal and do not close this window.
+
+```bash
+minikube tunnel
+
+Password:
+ Status:
+ machine: minikube
+ pid: 39087
+ route: 10.96.0.0/12 -> 192.168.64.194
+ minikube: Running
+ services: [hello-minikube]
+     errors:
+   minikube: no errors
+   router: no errors
+   loadbalancer emulator: no errors
+```
+
+#### 3. Delete the minikube cluster [#delete-the-minikube-cluster]
+
+Once you’ve done testing, you can delete the <cite>minikube</cite> cluster:
+
+```bash
+minikube delete
+```
+
+### Kind [#kind]
+
+#### 1. Create a <cite>nvkind</cite> Cluster [#create-a-nvkind-cluster]
+
+Create a Kubernetes cluster using nvkind:
+
+```bash
+nvkind cluster create --config-template=./hack/lambda-cloud/nvkind-cluster.yaml
+```
+
+This will set up a single-node cluster with GPU support. Make sure you see <cite>Ready</cite> status for the node:
+
+```bash
+kubectl get nodes
+```
+
+#### 2. Setup NVIDIA GPU Operator [#setup-nvidia-gpu-operator]
+
+Run the following script to install the NVIDIA GPU Operator and configure the cloud provider:
+
+```bash
+bash ./hack/lambda-cloud/setup.sh
+```
+
+<strong>Summary:</strong>
+
+- Installs the NVIDIA GPU Operator using Helm
+- Installs the Cloud Provider Kind (<cite>cloud-provider-kind</cite>)
+- Runs <cite>cloud-provider-kind</cite> in the background for cloud integration
+
+#### 3. Delete Lambda Kind Cluster [#delete-lambda-kind-cluster]
+
+Once you’ve done testing, you can delete the <cite>nvkind</cite> cluster:
+
+```bash
+# get your cluster name
+kind get clusters
+
+kind delete clusters nvkind-7kx6v # nvkind-7kx6v is the cluster name in this example
+```
+
+## Install AIBrix [#install-aibrix]
+
+Once the cluster is up and running, install AIBrix components:
+
+<strong>Install dependencies:</strong>
+
+```bash
+# install dependencies
+kubectl apply -f "https://github.com/vllm-project/aibrix/releases/download/v0.4.1/aibrix-dependency-v0.4.1.yaml" --server-side
+
+# install core components
+kubectl create -f "https://github.com/vllm-project/aibrix/releases/download/v0.4.1/aibrix-core-v0.4.1.yaml"
+```
+
+Verify that the AIBrix components are installed successfully:
+
+```bash
+kubectl get pods -n aibrix-system
+```
+
+Now, you can follow [Quickstart](/en/docs/getting_started/quickstart/) to deploy your models.
+
+## Conclusion [#conclusion]
+
+You have successfully deployed AIBrix on a single-node Lambda instance. This setup allows for efficient testing and debugging of AIBrix components in a local environment.
+
+If you encounter issues, ensure that:
+
+- The NVIDIA GPU Operator is correctly installed
+- The cluster has GPU resources available (<cite>kubectl describe nodes</cite>)
+- Docker and Kubernetes configurations match GPU compatibility requirements
+
+Happy Testing!

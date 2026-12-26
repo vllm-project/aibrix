@@ -1,14 +1,16 @@
-import posts from "../.generated/posts.json";
+import { blog } from "../.source/server";
 
-export function journal(zh: boolean) {
-  return posts.map((post) => {
-    const key = post.slug.slice(11);
+const posts = [...blog].sort((a, b) => Date.parse(b.date) - Date.parse(a.date));
+
+function localize(zh: boolean) {
+  return posts.map(({ authors, date, title, body, toc, info }) => {
+    const slug = info.path.replace(/\.mdx$/, "");
     return {
-      ...post,
-      url: `/${zh ? "zh" : "en"}/blog/${post.slug}/`,
-      cover: `/covers/${key}.svg`,
-      byline: post.authors.join(", "),
-      published: new Date(post.date).toLocaleDateString(zh ? "zh-CN" : "en-US", {
+      title, date, slug, body, toc,
+      url: `/${zh ? "zh" : "en"}/blog/${slug}/`,
+      cover: `/images/blog/${slug.replace(/^\d{4}-\d{2}-\d{2}-/, "")}/cover.svg`,
+      byline: authors.join(", "),
+      published: new Date(date).toLocaleDateString(zh ? "zh-CN" : "en-US", {
         year: "numeric",
         month: "short",
         day: "numeric",
@@ -18,4 +20,7 @@ export function journal(zh: boolean) {
   });
 }
 
-export type Post = ReturnType<typeof journal>[number];
+const en = localize(false);
+const zh = localize(true);
+export const journal = (chinese: boolean) => chinese ? zh : en;
+export type Post = (typeof en)[number];

@@ -34,11 +34,7 @@
   --color-fd-accent-foreground: var(--foreground);
   --color-fd-popover: var(--panel-face-to);
   --color-fd-overlay: color-mix(in oklab, var(--scrim) 28%, transparent);
-  --color-fd-info: var(--info);
-  --color-fd-warning: var(--warning);
   --color-fd-error: var(--danger);
-  --color-fd-success: var(--success);
-  --color-fd-idea: var(--warning);
 }
 
 /* Navigation ------------------------------------------------------------- */
@@ -57,7 +53,6 @@
 }
 
 #nd-nav a[data-active='true'] {
-  color: var(--foreground);
   font-weight: 500;
 }
 
@@ -84,7 +79,6 @@
 .site-docs #nd-sidebar {
   border-top: 0;
 }
-
 
 #nd-nav [data-active='true'],
 #nd-nav a[aria-current='page'] {
@@ -151,9 +145,7 @@ button[data-search-full] kbd {
 
 /* Page ------------------------------------------------------------------- */
 
-#nd-page > h1,
-#nd-page h1.text-3xl,
-#nd-page h1:first-of-type {
+#nd-page > h1 {
   font-family: var(--font-display);
   font-size: clamp(2rem, 1.6rem + 1.2vw, 2.75rem);
   font-weight: 400;
@@ -164,18 +156,6 @@ button[data-search-full] kbd {
 
 html:lang(zh) #nd-page h1 {
   letter-spacing: 0;
-}
-
-#nd-page > p.text-lg,
-#nd-page > p.text-fd-muted-foreground {
-  color: var(--muted-foreground);
-  text-wrap: pretty;
-}
-
-/* The section label above the title is a quiet dateline, not a link color. */
-#nd-page > div:first-child span.text-fd-primary {
-  color: var(--muted-foreground);
-  font-weight: 400;
 }
 
 #nd-page .prose {
@@ -189,7 +169,6 @@ html:lang(zh) #nd-page h1 {
   --tw-prose-code: var(--foreground);
   --tw-prose-hr: var(--border);
   --tw-prose-th-borders: var(--border);
-  --tw-prose-td-borders: var(--border);
 }
 
 .prose :where(h2, h3, h4):not(:where(.not-prose, .not-prose *)) {
@@ -267,7 +246,16 @@ html:lang(zh) .prose :where(h2, h3, h4):not(:where(.not-prose, .not-prose *)) {
 }
 
 .site-search-dialog {
+  --site-search-top: 1rem;
   border-radius: var(--radius-tile);
+  top: var(--site-search-top);
+  max-height: calc(100dvh - var(--site-search-top) - 1rem);
+}
+
+@media (min-width: 768px) {
+  .site-search-dialog {
+    --site-search-top: min(12vh, 120px);
+  }
 }
 
 .site-search-dialog input {
@@ -329,25 +317,6 @@ html:lang(zh) .prose :where(h2, h3, h4):not(:where(.not-prose, .not-prose *)) {
     transition: none;
   }
 }
-.site-search-dialog {
-  --site-search-top: 1rem;
-  top: var(--site-search-top);
-  max-height: calc(100dvh - var(--site-search-top) - 1rem);
-}
-
-@media (min-width: 768px) {
-  .site-search-dialog {
-    --site-search-top: min(12vh, 120px);
-  }
-}
-
-
-.site-github {
-  position: relative;
-  display: inline-flex;
-  width: fit-content;
-  flex-shrink: 0;
-}
 
 .site-github-link {
   display: inline-flex;
@@ -380,10 +349,6 @@ html:lang(zh) .prose :where(h2, h3, h4):not(:where(.not-prose, .not-prose *)) {
   font-variant-numeric: tabular-nums;
   text-align: center;
   white-space: nowrap;
-}
-
-.site-github-count:empty {
-  visibility: hidden;
 }
 
 .site-github-link:focus-visible {
@@ -476,8 +441,8 @@ html[data-site-vt='circle']::view-transition-new(root) {
 }
 
 @keyframes site-circle-reveal {
-  from { clip-path: circle(0% at var(--site-vt-origin, 100% 0%)); }
-  to { clip-path: circle(150% at var(--site-vt-origin, 100% 0%)); }
+  from { clip-path: circle(0% at 100% 0%); }
+  to { clip-path: circle(150% at 100% 0%); }
 }
 
 @media (prefers-reduced-motion: reduce) {

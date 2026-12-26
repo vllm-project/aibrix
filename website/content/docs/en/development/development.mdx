@@ -1,0 +1,292 @@
+---
+title: "Development"
+---
+
+<span id="development" />
+
+<span id="id1" />
+
+## Source Code Development [#source-code-development]
+
+### Build from Source [#build-from-source]
+
+Build all binaries:
+
+```bash
+make build
+```
+
+Build specific components:
+
+```bash
+# Build controller
+make build-controller-manager
+
+# Build gateway plugins
+make build-gateway-plugins
+
+# Build metadata service
+make build-metadata-service
+```
+
+### Code Generation [#code-generation]
+
+After modifying APIs or custom resources:
+
+```bash
+# Generate CRDs, RBAC, and webhook configurations
+make manifests-all
+
+# Generate DeepCopy methods and client code
+make generate
+```
+
+### Code Quality [#code-quality]
+
+Run linter to check code style and catch issues:
+
+```bash
+# Run golangci-lint linter
+make lint
+
+# Run golangci-lint with auto-fixes
+make lint-fix
+```
+
+## Testing Framework [#testing-framework]
+
+AIBrix includes a comprehensive testing suite with unit tests, integration tests, and end-to-end tests.
+
+### Development Workflow [#development-workflow]
+
+1. **Write tests first** - Add unit/integration tests for new features
+2. **Run locally** - Use `make test` and `make test-integration`
+3. **E2E validation** - Run `make test-e2e` before submitting changes
+
+### Unit Tests [#unit-tests]
+
+Unit tests are located alongside source code (`*_test.go` files):
+
+```bash
+# Run all unit tests with coverage
+make test
+
+# Run tests for specific package. e.g. lora controller
+go test ./pkg/controller/modeladapter...
+```
+
+### Integration Tests [#integration-tests]
+
+Integration tests use Ginkgo framework to test component interactions:
+
+```bash
+# Run all integration tests
+make test-integration
+
+# Run specific integration tests
+make test-integration-controller
+make test-integration-webhook
+
+# Run Go tests behind the integration build tag (envtest)
+make test-integration-tagged
+```
+
+### End-to-End Tests [#end-to-end-tests]
+
+E2E tests validate complete AIBrix functionality against a running Kubernetes cluster.
+
+<strong>Development Environment (Local Testing):</strong>
+
+For local development where cluster and AIBrix are already running:
+
+Prerequisites for Development Mode:
+
+- Kubernetes cluster is running and accessible
+- AIBrix is deployed and healthy
+
+```bash
+# Development mode - run tests against existing setup
+# make sure env KUBECONFIG is set correctly
+make test-e2e
+
+# Or run script directly
+# Note: Required port-forwards should be active in this mode
+go test ./test/e2e/ -v -timeout 0
+```
+
+<strong>CI Environment (Automated Testing):</strong>
+
+For CI pipelines that need full cluster setup and teardown:
+
+```bash
+# Full CI setup - creates Kind cluster and installs AIBrix
+KIND_E2E=true INSTALL_AIBRIX=true make test-e2e
+
+# Or run script directly
+./test/run-e2e-tests.sh
+```
+
+Environment Variables: - `KIND_E2E=true` - Creates Kind cluster with proper configuration - `INSTALL_AIBRIX=true` - Builds images, installs dependencies, and deploys AIBrix - `SKIP_KUBECTL_INSTALL=true` - Skip kubectl installation (default: true) - `SKIP_KIND_INSTALL=true` - Skip Kind installation (default: true)
+
+## Container Images and Deployment [#container-images-and-deployment]
+
+### Building Container Images [#building-container-images]
+
+We encourage contributors to build and test AIBrix on local dev environment for most cases. If you use Macbook, [Docker for Desktop](https://www.docker.com/products/docker-desktop/) is the most convenient tool to use.
+
+Build `nightly` docker images:
+
+```bash
+make docker-build-all
+
+# build specific images
+make docker-build-controller-manager
+```
+
+### Quick Deployment to Dev Environment [#quick-deployment-to-dev-environment]
+
+Run following command to quickly deploy the latest code changes to your dev kubernetes environment:
+
+```bash
+kubectl apply -k config/dependency --server-side
+kubectl apply -k config/default
+```
+
+If you want to clean up everything and reinstall the latest code:
+
+```bash
+kubectl delete -k config/default
+kubectl delete -k config/dependency
+```
+
+### Complete Development Setup with Kind [#complete-development-setup-with-kind]
+
+For a complete local development environment with monitoring:
+
+```bash
+# Complete AIBrix installation in Kind cluster
+make dev-install-in-kind
+
+# Start port forwarding for development services
+make dev-port-forward
+
+# Stop port forwarding
+make dev-stop-port-forward
+
+# Clean removal from Kind cluster
+make dev-uninstall-from-kind
+```
+
+## Manual Testing with CPU-only vLLM [#manual-testing-with-cpu-only-vllm]
+
+This section explains how to manually test AIBrix with vLLM in a local Kubernetes cluster using CPU-only environments (e.g., for macOS or Linux dev).
+
+### Setup Local Environment [#setup-local-environment]
+
+Download model locally using Hugging Face CLI:
+
+```bash
+huggingface-cli download facebook/opt-125m
+```
+
+Start local cluster with kind (edit `kind-config.yaml` to mount your model cache):
+
+```bash
+kind create cluster --config=./development/vllm/kind-config.yaml
+```
+
+Build and load images:
+
+```bash
+make docker-build-all
+kind load docker-image aibrix/runtime:nightly
+```
+
+Load CPU environment image for your platform:
+
+<strong>For macOS:</strong>
+
+```bash
+docker pull aibrix/vllm-cpu-env:macos
+kind load docker-image aibrix/vllm-cpu-env:macos
+```
+
+<strong>For Linux:</strong>
+
+```bash
+docker pull aibrix/vllm-cpu-env:linux-amd64
+kind load docker-image aibrix/vllm-cpu-env:linux-amd64
+```
+
+### Deploy and Test vLLM Model [#deploy-and-test-vllm-model]
+
+Deploy vLLM model in kind cluster:
+
+<strong>For macOS:</strong>
+
+```bash
+kubectl create -k development/vllm/macos
+```
+
+<strong>For Linux:</strong>
+
+```bash
+kubectl create -k development/vllm/linux
+```
+
+Access model endpoint:
+
+```bash
+kubectl port-forward svc/facebook-opt-125m 8000:8000 &
+```
+
+Query locally:
+
+```bash
+curl -v http://localhost:8000/v1/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer test-key-1234567890" \
+  -d '{
+     "model": "facebook-opt-125m",
+     "prompt": "Say this is a test",
+     "temperature": 0.5,
+     "max_tokens": 512
+   }'
+```
+
+### Practical Notes [#practical-notes]
+
+- `vllm-cpu-env` is ideal for development and debugging. Inference latency will be high due to CPU-only backend.
+- Be sure to mount your Hugging Face model cache directory, or the container will re-download it online.
+- Confirm both `runtime` and `env` images are loaded into kind.
+- Use `kubectl logs` or `kubectl exec` to debug model pod issues.
+
+## Debugging [#debugging]
+
+### Debugging Gateway IPs [#debugging-gateway-ips]
+
+```bash
+kubectl get svc -n envoy-gateway-system
+```
+
+```default
+NAME                                     TYPE           CLUSTER-IP      EXTERNAL-IP   PORT(S)                                   AGE
+envoy-aibrix-system-aibrix-eg-903790dc   LoadBalancer   10.96.239.246   101.18.0.4    80:32079/TCP                              10d
+```
+
+Please also follow [debugging guidelines](/en/docs/features/gateway-routing/gateway-plugins/#debugging-guidelines).
+
+### Mocked CPU App [#mocked-cpu-app]
+
+In order to run the control plane and data plane e2e in development environments, we build a mocked app to mock a model server. Now, it supports basic model inference, metrics and lora feature. Feel free to enrich the features. Check `development` folder for more details.
+
+## GPU Testing Environment [#gpu-testing-environment]
+
+If you need to test the model in real GPU environment, we highly recommend [Lambda Labs](https://lambdalabs.com/) platform to install and test kind based deployment.
+
+<div className="admonition attention">
+<p className="admonition-title">Attention</p>
+
+Kind itself doesn’t support GPU yet. In order to use the kind version with GPU support, feel free to checkout [nvkind](https://github.com/klueska/nvkind).
+
+</div>

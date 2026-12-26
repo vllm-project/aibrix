@@ -1,0 +1,66 @@
+---
+title: "火山引擎"
+---
+
+<span id="volcano-engine" />
+
+<span id="vke" />
+
+## 简介 [#introduction]
+
+本文说明如何在火山引擎 Kubernetes 引擎（VKE）上部署 AIBrix。
+
+## 步骤 [#steps]
+
+### 安装 AIBrix [#aibrix-installation]
+
+1. 假定 VKE 集群已经就绪
+2. 在 VKE 上安装 AIBrix
+
+```console
+kubectl apply -k config/overlays/vke/dependency --server-side
+
+helm install aibrix dist/chart -f dist/chart/vke.yaml -n aibrix-system --create-namespace
+```
+
+3. 等待组件运行完成。
+
+### 在 TOS 中下载模型 [#download-model-in-tos]
+
+在 TOS 中下载模型，并在集群中创建凭据。
+
+```console
+kubectl create secret generic tos-credential --from-literal=TOS_ACCESS_KEY=<YOUR_ACCESS_KEY> --from-literal=TOS_SECRET_KEY=<YOUR_SECRET_KEY>
+```
+
+### 部署基座模型 [#deploy-base-model]
+
+将 yaml 保存为 <cite>model.yaml</cite> ，然后运行 <cite>kubectl apply -f model.yaml</cite> 。
+
+<include lang="yaml">../../../../../../samples/quickstart/vke/model.yaml</include>
+
+### 部署 Prefill-Decode（PD）分离模型 [#deploy-prefill-decode-pd-disaggregation-model]
+
+将 yaml 保存为 <cite>pd-model.yaml</cite> ，然后运行 <cite>kubectl apply -f pd-model.yaml</cite> 。
+
+<include lang="yaml">../../../../../../samples/quickstart/vke/pd-model.yaml</include>
+
+### 推理 [#inference]
+
+模型就绪并运行后，可运行以下命令进行测试：
+
+```bash
+LB_IP=$(kubectl get svc/envoy-aibrix-system-aibrix-eg-903790dc -n envoy-gateway-system -o=jsonpath='{.status.loadBalancer.ingress[0].ip}')
+ENDPOINT="${LB_IP}:80"
+
+curl http://${ENDPOINT}/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "routing-strategy: random" \ # change to `pd` if you deployed in disaggregation mode
+  -d '{
+      "model": "deepseek-r1-distill-llama-8b",
+      "messages": [
+          {"role": "system", "content": "You are a helpful assistant."},
+          {"role": "user", "content": "help me write a random generator in python"}
+      ]
+  }'
+```

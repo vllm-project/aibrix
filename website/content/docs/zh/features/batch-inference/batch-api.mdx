@@ -1,0 +1,717 @@
+---
+title: "Batch API"
+---
+
+<span id="batch-api" />
+
+<span id="id1" />
+
+AIBrix Batch API 提供异步处理大量 LLM 推理请求的高效方式。它与 OpenAI Batch API 完全兼容，可提交批量请求在后台处理，稍后检索结果。
+
+## 概述 [#overview]
+
+批处理适合不需要立即响应、并能从以下方面受益的工作负载：
+
+- <strong>成本效率</strong> ：在低峰时段处理请求，优化资源利用率
+- <strong>更高吞吐</strong> ：处理大量请求而无需担心速率限制
+- <strong>简化工作流</strong> ：在单次批操作中提交数千个请求
+- <strong>处理保障</strong> ：内置重试机制和失败处理
+
+Batch API 接受包含多个推理请求的 JSONL（JSON Lines）文件，使用 Kubernetes Jobs 异步处理，并在对应的 JSONL 输出文件中返回结果。
+
+### 主要特性 [#key-features]
+
+- <strong>兼容 OpenAI</strong> ：可作为 OpenAI Batch API 的即插即用替代，请求/响应格式相同
+- <strong>分布式执行</strong> ：利用 Kubernetes Jobs 实现可扩展、容错的批处理
+- <strong>元数据服务器工作流</strong> ：集中协调多节点批执行
+- <strong>存储灵活</strong> ：支持 S3、TOS、MinIO、Redis 和本地存储后端
+- <strong>请求跟踪</strong> ：每个请求有 `custom_id` ，用于精确匹配结果
+- <strong>状态监控</strong> ：实时进度跟踪及详细指标
+- <strong>24 小时完成窗口</strong> ：长时间运行的批次会自动过期
+
+### 与 OpenAI Batch API 的比较 [#comparison-with-openai-batch-api]
+
+AIBrix Batch API 与 OpenAI Batch API 完全兼容，并增加企业级特性：
+
+<strong>AIBrix 增强：</strong>
+
+- <strong>自托管</strong> ：完全控制基础设施和数据
+- <strong>Kubernetes 原生</strong> ：利用 K8s 进行调度和资源管理
+- <strong>灵活存储</strong> ：S3、TOS、MinIO、Redis 或本地存储后端
+- <strong>分布式执行</strong> ：元数据服务器协调多节点处理
+- <strong>成本控制</strong> ：使用现有基础设施，无按请求计费
+
+<strong>从 OpenAI 迁移：</strong>
+
+只需更新 OpenAI SDK 配置中的 `base_url` ：
+
+```python
+from openai import OpenAI
+
+# Before: OpenAI
+# client = OpenAI(api_key="sk-...")
+
+# After: AIBrix
+client = OpenAI(
+    base_url="http://your-aibrix-endpoint/v1",
+    api_key="your-key"  # Optional
+)
+
+# All batch API calls work identically
+```
+
+<strong>已知差异：</strong>
+
+- <strong>定价</strong> ：无按用量计费；由你的基础设施成本决定
+- <strong>端点</strong> ：支持 OpenAI 端点的子集（见下文）
+- <strong>速率限制</strong> ：由集群容量决定，而非 API 限额
+
+<strong>支持的端点：</strong>
+
+- `/v1/chat/completions` - 聊天补全请求
+- `/v1/completions` - 文本补全请求
+- `/v1/embeddings` - Embedding 生成请求
+- `/v1/rerank` - Rerank 请求
+
+若底层 LLM 引擎支持，则所有端点均完全支持。
+
+<strong>当前限制：</strong>
+
+- 完成窗口目前固定为 `24h` 。schema 接受 `1h` 、`4h` 和 `best_effort` ，但运行时尚未生效。
+- 不支持审核端点（`/v1/moderations` ）
+
+## 架构 [#architecture]
+
+### 工作流概述 [#workflow-overview]
+
+Batch API 采用元数据服务器架构进行分布式处理：
+
+```default
+┌──────────┐
+│  Client  │
+└────┬─────┘
+     │ 1. Upload JSONL file
+     ▼
+┌─────────────────┐
+│   Files API     │
+│   (Metadata)    │
+└────┬────────────┘
+     │ 2. Create batch job
+     ▼
+┌──────────────────┐         ┌──────────────────┐
+│  Batch API       │────────▶│  Job Scheduler   │
+│  (Metadata)      │         │  (Kubernetes)    │
+└────┬─────────────┘         └────┬─────────────┘
+     │                             │ 3. Execute workers
+     │ 4. Poll status              ▼
+     │                        ┌─────────────┐
+     │                        │  K8s Jobs   │
+     │                        │  (Workers)  │
+     │                        └────┬────────┘
+     │                             │ 5. Process requests
+     │                             │    & write outputs
+     │ 6. Download output          │
+     ▼                             ▼
+┌──────────────────┐         ┌──────────────┐
+│  Files API       │◀────────│   Storage    │
+│  (Metadata)      │         │  (S3/Redis)  │
+└──────────────────┘         └──────────────┘
+```
+
+<strong>阶段转换：</strong>
+
+```default
+validating → in_progress → finalizing → completed
+    ↓            ↓             ↓            ↓
+Preparing    Worker         Collecting  Results
+job files    execution      outputs      ready
+```
+
+<strong>状态生命周期：</strong>
+
+1. <strong>validating</strong> ：元数据服务器校验输入文件并准备作业配置
+2. <strong>in_progress</strong> ：Kubernetes Jobs 正在执行并处理批请求
+3. <strong>finalizing</strong> ：Worker 已完成，元数据服务器正在聚合结果
+4. <strong>completed</strong> ：输出文件已就绪，包含全部结果，可供下载
+
+<strong>失败/取消状态：</strong>
+
+- <strong>failed</strong> ：作业执行遇到不可恢复错误
+- <strong>cancelled</strong> ：用户显式取消了批作业
+- <strong>expired</strong> ：作业超过 24 小时完成窗口
+
+输入验证期间接受取消请求后，具有活动驱动程序的批作业会进入 `cancelling` 状态。验证可能仍会完成，但验证成功不会重新启动执行；仅发生取消时，作业最终状态为 `cancelled`。若验证随后报错，仍按现有失败优先级处理，作业可能以 `failed` 结束。对于尚未附加驱动程序且正在等待或进行验证的作业，取消会立即完成。
+
+### 组件 [#components]
+
+1. <strong>元数据服务器</strong> ：协调批作业生命周期、管理文件并跟踪进度
+2. <strong>作业调度器</strong> ：创建并管理用于批执行的 Kubernetes Jobs
+3. <strong>Worker Jobs</strong> ：并行处理批请求的 Kubernetes Jobs
+4. <strong>存储后端</strong> ：S3、TOS、MinIO、Redis 或本地文件系统，用于文件存储和作业状态
+5. <strong>Files API</strong> ：兼容 OpenAI 的文件上传/下载端点
+
+## 部署 [#deployment]
+
+### 存储后端配置 [#storage-backend-configuration]
+
+Batch API 需要存储后端进行文件操作。AIBrix 支持多种存储后端，包括 S3、TOS、Redis 和本地存储。MinIO 通过 S3 兼容 API 支持：设置 `STORAGE_TYPE=minio` ，并将 `STORAGE_AWS_ENDPOINT_URL` 指向 MinIO 端点，其余配置与 S3 完全相同。要启用云对象存储，需要配置凭据并启用相应的存储 patch。
+
+<strong>启用 S3 存储</strong>
+
+要将 S3 作为批操作的存储后端：
+
+1. <strong>生成 S3 凭据 Secret：</strong>
+
+使用 AIBrix secret 生成工具创建所需的 Kubernetes secrets：
+
+```bash
+# Install the AIBrix package in development mode
+cd python/aibrix && pip install -e .
+
+# Generate S3 credentials secret
+aibrix_gen_secrets s3 --bucket your-s3-bucket-name --namespace aibrix-system
+
+# Generate S3 credentials secret for Job Executor
+aibrix_gen_secrets s3 --bucket your-s3-bucket-name --namespace default
+```
+
+该命令会：
+
+- 在 `aibrix-system` 命名空间中创建名为 `aibrix-s3-credentials` 的 Kubernetes secret
+- 用你的 S3 bucket 名称和凭据配置该 secret
+- 为元数据服务设置所需环境变量
+
+2. <strong>启用 S3 环境变量：</strong>
+
+在元数据服务配置中取消注释 S3 patch：
+
+```bash
+# Edit the kustomization file
+vim config/metadata/kustomization.yaml
+```
+
+找到并取消注释以下行：
+
+```yaml
+patches:
+- path: s3-env-patch.yaml  # Uncomment this line
+```
+
+该 patch 会将 S3 环境变量注入元数据服务 deployment。
+
+3. <strong>应用配置：</strong>
+
+部署 job rbac 及更新后的配置：
+
+```bash
+kubectl apply -k config/job
+kubectl apply -k config/default
+```
+
+<strong>启用 TOS 存储</strong>
+
+对 TOS（腾讯云对象存储），步骤类似：
+
+1. <strong>生成 TOS 凭据 Secret：</strong>
+
+```bash
+# Install the AIBrix package in development mode
+cd python/aibrix && pip install -e .
+
+# Generate TOS credentials secret
+aibrix_gen_secrets tos --bucket your-tos-bucket-name --namespace aibrix-system
+
+# Generate TOS credentials secret for Job Executor
+aibrix_gen_secrets tos --bucket your-tos-bucket-name --namespace default
+```
+
+2. <strong>启用 TOS 环境变量：</strong>
+
+在元数据服务配置中取消注释 TOS patch：
+
+```bash
+# Edit the kustomization file
+vim config/metadata/kustomization.yaml
+```
+
+找到并取消注释以下行：
+
+```yaml
+patches:
+- path: tos-env-patch.yaml  # Uncomment this line
+```
+
+该 patch 会将 TOS 环境变量注入元数据服务 deployment。
+
+3. <strong>应用配置：</strong>
+
+部署 job rbac 及更新后的配置：
+
+```bash
+kubectl apply -k config/job
+kubectl apply -k config/default
+```
+
+## 示例 [#examples]
+
+### 端到端示例 [#end-to-end-example]
+
+以下是处理一批聊天补全的完整示例：
+
+<strong>步骤 1：准备输入文件</strong>
+
+创建包含请求的文件 `batch_input.jsonl` ：
+
+```json
+{"custom_id": "task-1", "method": "POST", "url": "/v1/chat/completions", "body": {"model": "gpt-oss-120b", "messages": [{"role": "system", "content": "You are a helpful assistant."}, {"role": "user", "content": "Explain neural networks."}], "max_tokens": 200}}
+{"custom_id": "task-2", "method": "POST", "url": "/v1/chat/completions", "body": {"model": "gpt-oss-120b", "messages": [{"role": "system", "content": "You are a helpful assistant."}, {"role": "user", "content": "What is deep learning?"}], "max_tokens": 200}}
+{"custom_id": "task-3", "method": "POST", "url": "/v1/chat/completions", "body": {"model": "gpt-oss-120b", "messages": [{"role": "system", "content": "You are a helpful assistant."}, {"role": "user", "content": "Describe transformers architecture."}], "max_tokens": 200}}
+```
+
+<strong>步骤 2：上传输入文件</strong>
+
+```bash
+# Upload the input file
+ENDPOINT="your-aibrix-endpoint:80"
+
+UPLOAD_RESPONSE=$(curl -X POST http://${ENDPOINT}/v1/files \
+  -F "purpose=batch" \
+  -F "file=@batch_input.jsonl")
+
+echo $UPLOAD_RESPONSE
+# {"id":"file-abc123","object":"file","bytes":1024,"created_at":1677610602,"filename":"batch_input.jsonl","purpose":"batch","status":"uploaded"}
+
+# Extract file ID
+FILE_ID=$(echo $UPLOAD_RESPONSE | jq -r '.id')
+echo "Uploaded file ID: $FILE_ID"
+```
+
+<strong>步骤 3：创建批作业</strong>
+
+```bash
+# Create batch job
+BATCH_RESPONSE=$(curl -X POST http://${ENDPOINT}/v1/batches \
+  -H "Content-Type: application/json" \
+  -d "{
+    \"input_file_id\": \"${FILE_ID}\",
+    \"endpoint\": \"/v1/chat/completions\",
+    \"completion_window\": \"24h\"
+  }")
+
+echo $BATCH_RESPONSE
+
+# Extract batch ID
+BATCH_ID=$(echo $BATCH_RESPONSE | jq -r '.id')
+echo "Created batch ID: $BATCH_ID"
+```
+
+<strong>步骤 4：轮询批状态</strong>
+
+```bash
+# Poll until completion (with timeout)
+MAX_ATTEMPTS=60
+ATTEMPT=0
+
+while [ $ATTEMPT -lt $MAX_ATTEMPTS ]; do
+  STATUS_RESPONSE=$(curl -s http://${ENDPOINT}/v1/batches/${BATCH_ID})
+  STATUS=$(echo $STATUS_RESPONSE | jq -r '.status')
+
+  echo "Attempt $ATTEMPT: Status = $STATUS"
+
+  if [ "$STATUS" = "completed" ]; then
+    echo "Batch completed successfully!"
+    OUTPUT_FILE_ID=$(echo $STATUS_RESPONSE | jq -r '.output_file_id')
+    break
+  elif [ "$STATUS" = "failed" ] || [ "$STATUS" = "expired" ] || [ "$STATUS" = "cancelled" ]; then
+    echo "Batch processing failed with status: $STATUS"
+    exit 1
+  fi
+
+  ATTEMPT=$((ATTEMPT + 1))
+  sleep 10
+done
+
+if [ $ATTEMPT -eq $MAX_ATTEMPTS ]; then
+  echo "Batch did not complete within timeout"
+  exit 1
+fi
+```
+
+<strong>步骤 5：下载结果</strong>
+
+```bash
+# Download output file
+curl -o batch_output.jsonl http://${ENDPOINT}/v1/files/${OUTPUT_FILE_ID}/content
+
+echo "Output saved to batch_output.jsonl"
+
+# Display results
+cat batch_output.jsonl | jq '.'
+```
+
+<strong>步骤 6：处理结果</strong>
+
+```python
+import json
+
+# Parse output file
+results = {}
+with open('batch_output.jsonl', 'r') as f:
+    for line in f:
+        output = json.loads(line)
+        custom_id = output['custom_id']
+        response = output['response']
+
+        if response['status_code'] == 200:
+            content = response['body']['choices'][0]['message']['content']
+            results[custom_id] = content
+            print(f"{custom_id}: {content[:100]}...")
+        else:
+            print(f"{custom_id}: ERROR {response['status_code']}")
+
+# Output:
+# task-1: Neural networks are computational models inspired by biological neurons...
+# task-2: Deep learning is a subset of machine learning that uses multi-layer...
+# task-3: The Transformer architecture is a neural network design that relies...
+```
+
+### Python SDK 示例 [#python-sdk-example]
+
+使用 OpenAI Python SDK（可作为即插即用替代与 AIBrix 配合）：
+
+```python
+import json
+import time
+from openai import OpenAI
+
+# Configure client for AIBrix
+client = OpenAI(
+    base_url="http://your-aibrix-endpoint:80/v1",
+    api_key="dummy-key"  # Replace with actual key if authentication is enabled
+)
+
+# Step 1: Create batch input file
+batch_requests = [
+    {
+        "custom_id": f"request-{i}",
+        "method": "POST",
+        "url": "/v1/chat/completions",
+        "body": {
+            "model": "gpt-oss-120b",
+            "messages": [
+                {"role": "system", "content": "You are a helpful assistant."},
+                {"role": "user", "content": f"Tell me a fact about the number {i}."}
+            ],
+            "max_tokens": 100
+        }
+    }
+    for i in range(1, 11)  # 10 requests
+]
+
+# Write to JSONL file
+with open("batch_requests.jsonl", "w") as f:
+    for request in batch_requests:
+        f.write(json.dumps(request) + "\n")
+
+# Step 2: Upload file
+with open("batch_requests.jsonl", "rb") as f:
+    batch_file = client.files.create(
+        file=f,
+        purpose="batch"
+    )
+
+print(f"Uploaded file: {batch_file.id}")
+
+# Step 3: Create batch
+batch = client.batches.create(
+    input_file_id=batch_file.id,
+    endpoint="/v1/chat/completions",
+    completion_window="24h"
+)
+
+print(f"Created batch: {batch.id}")
+
+# Step 4: Wait for completion
+while batch.status not in ["completed", "failed", "expired", "cancelled"]:
+    time.sleep(10)
+    batch = client.batches.retrieve(batch.id)
+    print(f"Status: {batch.status}")
+
+if batch.status == "completed":
+    print(f"Batch completed!")
+    print(f"Total requests: {batch.request_counts.total}")
+    print(f"Completed: {batch.request_counts.completed}")
+    print(f"Failed: {batch.request_counts.failed}")
+
+    # Step 5: Download results
+    output_file_id = batch.output_file_id
+    result_content = client.files.content(output_file_id)
+
+    # Save results
+    with open("batch_results.jsonl", "wb") as f:
+        f.write(result_content.content)
+
+    # Process results
+    with open("batch_results.jsonl", "r") as f:
+        for line in f:
+            result = json.loads(line)
+            custom_id = result["custom_id"]
+            content = result["response"]["body"]["choices"][0]["message"]["content"]
+            print(f"{custom_id}: {content}")
+else:
+    print(f"Batch failed with status: {batch.status}")
+```
+
+## API 参考 [#api-reference]
+
+### Files API [#files-api]
+
+Files API 管理批处理的输入和输出文件。ENDPOINT 是元数据服务端点。
+
+```bash
+kubectl port-forward svc/aibrix-metadata-service 8090:8090 -n aibrix-system
+export ENDPOINT=localhost:8090
+```
+
+<strong>上传文件</strong>
+
+```bash
+curl -X POST http://${ENDPOINT}/v1/files \
+  -F "purpose=batch" \
+  -F "file=@batch_input.jsonl"
+
+{
+  "id": "102983c4-92ef-4de9-a03b-8e05066b16fd",
+  "object": "file",
+  "bytes": 3104,
+  "created_at": 1677610602,
+  "filename": "batch_input.jsonl",
+  "purpose": "batch",
+  "status": "uploaded"
+}
+```
+
+<strong>获取文件元数据</strong>
+
+```bash
+curl -X GET http://${ENDPOINT}/v1/files/{file_id}
+
+{
+  "id": "102983c4-92ef-4de9-a03b-8e05066b16fd",
+  "object": "file",
+  "bytes": 3104,
+  "created_at": 1760131968,
+  "filename": "batch_input.jsonl",
+  "purpose": "batch",
+  "status": "uploaded",
+  "content_type": "application/octet-stream",
+  "etag": "e64b86a757f6b6e3bbbe65387158d47a",
+  "last_modified": 1760131968
+}
+```
+
+<strong>列出文件</strong>
+
+列出文件，支持可选的过滤和分页。每个请求按存储顺序读取，直到收集到 `after` 之后足够的匹配文件或列表结束。只有在 `limit` 之外还存在匹配文件时，`has_more` 才为 true。跳过内部键或按 `purpose` 过滤可能需要更多存储读取，并增加列表延迟。
+
+```bash
+# List all files
+curl -X GET http://${ENDPOINT}/v1/files
+
+# List only batch files
+curl -X GET "http://${ENDPOINT}/v1/files?purpose=batch"
+
+# List with pagination (limit and cursor)
+curl -X GET "http://${ENDPOINT}/v1/files?limit=10&after=file-abc123"
+```
+
+响应：
+
+```json
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "102983c4-92ef-4de9-a03b-8e05066b16fd",
+      "object": "file",
+      "bytes": 3104,
+      "created_at": 1760131968,
+      "filename": "batch_input.jsonl",
+      "purpose": "batch",
+      "status": "uploaded"
+    }
+  ],
+  "has_more": false
+}
+```
+
+<strong>查询参数：</strong>
+
+- `purpose` （可选）：按文件用途过滤（例如 “batch”）
+- `limit` （可选）：返回的文件数（1-100，默认 20）
+- `after` （可选）：用作分页游标的文件 ID
+
+<strong>下载文件</strong>
+
+```bash
+curl -X GET http://${ENDPOINT}/v1/files/{file_id}/content
+
+{"custom_id": "request-1", "method": "POST", "url": "/v1/chat/completions", "body": {"model": "gpt-oss-120b", "messages": [{"role": "system", "content": "You are a helpful assistant."},{"role": "user", "content": "Explain quantum computing in simple terms."}],"max_tokens": 1000}}
+{"custom_id": "request-2", "method": "POST", "url": "/v1/chat/completions", "body": {"model": "gpt-oss-120b", "messages": [{"role": "system", "content": "You are a creative writing assistant."},{"role": "user", "content": "Write a short story about a robot discovering emotions."}],"max_tokens": 1000}}
+{"custom_id": "request-3", "method": "POST", "url": "/v1/chat/completions", "body": {"model": "gpt-oss-120b", "messages": [{"role": "system", "content": "You are a code reviewer."},{"role": "user", "content": "Review this Python function: def fibonacci(n): return n if n <= 1 else fibonacci(n-1) + fibonacci(n-2)"}],"max_tokens": 1000}}
+{"custom_id": "request-4", "method": "POST", "url": "/v1/chat/completions", "body": {"model": "gpt-oss-120b", "messages": [{"role": "system", "content": "You are a cooking instructor."},{"role": "user", "content": "How do I make perfect scrambled eggs?"}],"max_tokens": 1000}}
+{"custom_id": "request-5", "method": "POST", "url": "/v1/chat/completions", "body": {"model": "gpt-oss-120b", "messages": [{"role": "system", "content": "You are a travel advisor."},{"role": "user", "content": "What are the top 5 must-see attractions in Tokyo for first-time visitors?"}],"max_tokens": 1000}}
+...
+```
+
+<strong>响应：</strong> 原始文件内容（JSONL 格式）
+
+### Batch API [#id2]
+
+Batch API 管理批作业生命周期。
+
+<strong>创建批次</strong>
+
+```bash
+curl -X POST http://${ENDPOINT}/v1/batches \
+  -H "Content-Type: application/json" \
+  -d '{
+    "input_file_id": "102983c4-92ef-4de9-a03b-8e05066b16fd",
+    "endpoint": "/v1/chat/completions",
+    "completion_window": "24h"
+  }'
+
+{
+  "id": "6f646d68-1314-42f9-907b-b50a88061a9f",
+  "object": "batch",
+  "endpoint": "/v1/chat/completions",
+  "errors": null,
+  "input_file_id": "102983c4-92ef-4de9-a03b-8e05066b16fd",
+  "completion_window": "24h",
+  "status": "validating",
+  "output_file_id": null,
+  "error_file_id": null,
+  "created_at": 1760132899,
+  "in_progress_at": null,
+  "expires_at": 1760219299,
+  "finalizing_at": null,
+  "completed_at": null,
+  "failed_at": null,
+  "expired_at": null,
+  "cancelling_at": null,
+  "cancelled_at": null,
+  "request_counts": null,
+  "metadata": null
+}
+```
+
+<strong>获取批状态</strong>
+
+```bash
+curl -X GET http://${ENDPOINT}/v1/batches/{batch_id}
+
+{
+  "id": "6f646d68-1314-42f9-907b-b50a88061a9f",
+  "object": "batch",
+  "endpoint": "/v1/chat/completions",
+  "errors": null,
+  "input_file_id": "102983c4-92ef-4de9-a03b-8e05066b16fd",
+  "completion_window": "24h",
+  "status": "completed",
+  "output_file_id": "4d4c4f0d-43e2-3a76-8c44-06b95b5afc08",
+  "error_file_id": "eca1882e-5bf2-3c23-9b03-f54f98558302",
+  "created_at": 1760132899,
+  "in_progress_at": 1760132899,
+  "expires_at": 1760219299,
+  "finalizing_at": 1760132909,
+  "completed_at": 1760132909,
+  "failed_at": null,
+  "expired_at": null,
+  "cancelling_at": null,
+  "cancelled_at": null,
+  "request_counts": {
+    "total": 10,
+    "completed": 10,
+    "failed": 0
+  },
+  "metadata": null
+}
+```
+
+<strong>列出批次</strong>
+
+```bash
+curl -X GET http://${ENDPOINT}/v1/batches
+
+{
+  "object": "list",
+  "data": [
+    {
+      "id": "6f646d68-1314-42f9-907b-b50a88061a9f",
+      "object": "batch",
+      "endpoint": "/v1/chat/completions",
+      "errors": null,
+      "input_file_id": "102983c4-92ef-4de9-a03b-8e05066b16fd",
+      "completion_window": "24h",
+      "status": "completed",
+      "output_file_id": "4d4c4f0d-43e2-3a76-8c44-06b95b5afc08",
+      "error_file_id": "eca1882e-5bf2-3c23-9b03-f54f98558302",
+      "created_at": 1760132899,
+      "in_progress_at": 1760132899,
+      "expires_at": 1760219299,
+      "finalizing_at": 1760132909,
+      "completed_at": 1760132909,
+      "failed_at": null,
+      "expired_at": null,
+      "cancelling_at": null,
+      "cancelled_at": null,
+      "request_counts": {
+        "total": 10,
+        "completed": 10,
+        "failed": 0
+      },
+      "metadata": null
+    }
+  ],
+  "first_id": "6f646d68-1314-42f9-907b-b50a88061a9f",
+  "last_id": "6f646d68-1314-42f9-907b-b50a88061a9f",
+  "has_more": false
+}
+```
+
+### 输入文件格式 [#input-file-format]
+
+输入文件必须为 JSONL 格式，每行一个请求。每个请求需要：
+
+- `custom_id` ：用于匹配结果的唯一标识符（必填）
+- `method` ：HTTP 方法，通常为 “POST”（必填）
+- `url` ：端点路径，例如 “/v1/chat/completions”（必填）
+- `body` ：与端点格式匹配的请求负载（必填）
+
+同一输入文件中重复的 `custom_id` 会导致批次校验失败，错误代码为 `validation_error`。
+
+<strong>batch_input.jsonl 示例：</strong>
+
+```json
+{"custom_id": "request-1", "method": "POST", "url": "/v1/chat/completions", "body": {"model": "gpt-3.5-turbo", "messages": [{"role": "system", "content": "You are a helpful assistant."}, {"role": "user", "content": "What is AI?"}], "max_tokens": 100}}
+{"custom_id": "request-2", "method": "POST", "url": "/v1/chat/completions", "body": {"model": "gpt-3.5-turbo", "messages": [{"role": "system", "content": "You are a helpful assistant."}, {"role": "user", "content": "Explain quantum computing."}], "max_tokens": 150}}
+{"custom_id": "request-3", "method": "POST", "url": "/v1/chat/completions", "body": {"model": "gpt-3.5-turbo", "messages": [{"role": "system", "content": "You are a helpful assistant."}, {"role": "user", "content": "What is machine learning?"}], "max_tokens": 100}}
+```
+
+### 输出文件格式 [#output-file-format]
+
+输出文件为 JSONL 格式，每行一个结果，与每个输入请求对应：
+
+<strong>batch_output.jsonl 示例：</strong>
+
+```json
+{"id": "batch-def456-0", "custom_id": "request-1", "response": {"status_code": 200, "request_id": "req_001", "body": {"id": "chatcmpl-001", "object": "chat.completion", "created": 1677610602, "model": "gpt-3.5-turbo", "choices": [{"index": 0, "message": {"role": "assistant", "content": "AI stands for Artificial Intelligence..."}, "finish_reason": "stop"}]}}}
+{"id": "batch-def456-1", "custom_id": "request-2", "response": {"status_code": 200, "request_id": "req_002", "body": {"id": "chatcmpl-002", "object": "chat.completion", "created": 1677610603, "model": "gpt-3.5-turbo", "choices": [{"index": 0, "message": {"role": "assistant", "content": "Quantum computing uses quantum mechanics..."}, "finish_reason": "stop"}]}}}
+{"id": "batch-def456-2", "custom_id": "request-3", "response": {"status_code": 200, "request_id": "req_003", "body": {"id": "chatcmpl-003", "object": "chat.completion", "created": 1677610604, "model": "gpt-3.5-turbo", "choices": [{"index": 0, "message": {"role": "assistant", "content": "Machine learning is a subset of AI..."}, "finish_reason": "stop"}]}}}
+```
+
+每行输出包含：
+
+- `id` ：唯一结果标识符
+- `custom_id` ：与输入请求的 custom_id 匹配
+- `response` ：包含 `status_code` 、`request_id` 和带实际结果的 `body`

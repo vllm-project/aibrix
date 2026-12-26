@@ -57,17 +57,27 @@ function ease(progress: number) {
   return curve((low + high) / 2, 0, 1);
 }
 
-/**
- * A card on its stage. With `interactive3d` it is a plate with thickness: it lifts as it turns, leans
- * towards the pointer, and is lit by one light that also colors its edge and narrows its shadow.
- */
+const flipLabels = { zh: ['翻面', '查看正面'], en: ['Flip card', 'Show front'] };
+
+export function FlipButton({ lang, back, onFlip }: { lang: LanguageKey; back: boolean; onFlip: () => void }) {
+  return (
+    <button type="button" className={styles.flipButton} onClick={onFlip} aria-pressed={back}>
+      {flipLabels[lang].map((label, i) => (
+        <span key={label} className={styles.flipFace} aria-hidden={back !== (i === 1)}>
+          <FlipHorizontal2 aria-hidden size={15} strokeWidth={1.75} />
+          {label}
+        </span>
+      ))}
+    </button>
+  );
+}
+
 export function Card({
   person,
   lang,
   share = false,
   backOverride,
   onFlip,
-  interactive3d = false,
   lift = 0.07,
 }: {
   person: Contributor;
@@ -75,7 +85,6 @@ export function Card({
   share?: boolean;
   backOverride?: boolean;
   onFlip?: () => void;
-  interactive3d?: boolean;
   /** How far the plate rises in mid-turn, as a share of its width. */
   lift?: number;
 }) {
@@ -105,9 +114,7 @@ export function Card({
     width: 0,
   });
   const zh = lang === 'zh';
-  const flipFront = zh ? '翻面' : 'Flip card';
-  const flipBack = zh ? '查看正面' : 'Show front';
-  const flip = back ? flipBack : flipFront;
+  const flip = flipLabels[lang][back ? 1 : 0];
   // Everything that depends on how the plate is turned is written here, once per frame.
   const paint = useRef(() => {});
   paint.current = () => {
@@ -170,13 +177,12 @@ export function Card({
   };
 
   useEffect(() => {
-    if (!interactive3d) return;
     const query = window.matchMedia('(prefers-reduced-motion: reduce)');
     const update = () => setSolid(!query.matches);
     update();
     query.addEventListener('change', update);
     return () => query.removeEventListener('change', update);
-  }, [interactive3d]);
+  }, []);
 
   // Thickness follows the card's width, and the edge follows the page theme.
   useEffect(() => {
@@ -214,7 +220,6 @@ export function Card({
   }, [back, solid]);
 
   useEffect(() => {
-    if (!interactive3d) return;
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement;
       if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
@@ -228,7 +233,7 @@ export function Card({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [interactive3d]);
+  }, []);
 
   useEffect(() => {
     const state = motion.current;
@@ -293,22 +298,7 @@ export function Card({
       {share && (
         <>
           <div className={styles.controls}>
-            <button
-              type="button"
-              className={styles.flipButton}
-              onClick={toggle}
-              aria-pressed={back}
-              aria-label={flip}
-            >
-              <span className={styles.flipFace} aria-hidden={back} data-hidden={back || undefined}>
-                <FlipHorizontal2 aria-hidden size={15} strokeWidth={1.75} />
-                {flipFront}
-              </span>
-              <span className={styles.flipFace} aria-hidden={!back} data-hidden={!back || undefined}>
-                <FlipHorizontal2 aria-hidden size={15} strokeWidth={1.75} />
-                {flipBack}
-              </span>
-            </button>
+            <FlipButton lang={lang} back={back} onFlip={toggle} />
             <div className={styles.group}>
               <button
                 type="button"

@@ -1,0 +1,162 @@
+---
+title: "AIBrix Console"
+---
+
+<span id="aibrix-console" />
+
+<span id="id1" />
+
+AIBrix Console 是 AIBrix 的可选 Web 控制面。它为模型部署工作流、兼容 OpenAI 的批处理任务，以及面向 AIBrix 网关的 playground 流量提供 UI。相同工作流仍可通过 Kubernetes 资源和 API 使用，因此可以独立引入 Console。
+
+Console 由三部分组成：
+
+- 位于 `apps/console/web` 的 React 前端
+- 位于 `cmd/console` 和 `apps/console/api` 的 Go 后端
+- 与 Metadata Service（MDS）、AIBrix 网关以及持久化 Console 存储的集成
+
+## 本地运行 [#run-locally]
+
+在仓库根目录构建后端：
+
+```bash
+make build-console
+```
+
+以开发认证模式启动后端：
+
+```bash
+STORE_URI=sqlite:/tmp/aibrix-console.db \
+METADATA_SERVICE_URL=http://localhost:8090 \
+GATEWAY_ENDPOINT=http://localhost:8888 \
+AUTH_MODE=dev \
+DEV_MODE=true \
+./bin/console --http-addr :8080 --grpc-addr :50060
+```
+
+启动前端开发服务器：
+
+```bash
+cd apps/console/web
+npm install
+npm run dev
+```
+
+前端开发服务器监听 `http://localhost:3000` 。后端 REST API 默认监听 `http://localhost:8080` 。
+
+## 提供生产前端构建 [#serve-a-production-frontend-build]
+
+构建前端资源并由 Go 后端提供服务：
+
+```bash
+cd apps/console/web
+VITE_ENABLE_DEPLOYMENTS=false VITE_ENABLE_PLAYGROUND=false npm run build
+
+cd ../../..
+# Add auth settings from the Authentication section before production use.
+STATIC_FILES_DIR=apps/console/web/dist \
+STORE_URI=mysql://aibrix:password@mysql:3306/aibrix \
+AUTH_MODE=oidc \
+OIDC_ISSUER_URL=https://issuer.example.com \
+OIDC_CLIENT_ID=aibrix-console \
+OIDC_REDIRECT_URL=https://console.example.com/api/v1/auth/callback \
+SESSION_SECRET=your-session-secret \
+SECRETS_ENCRYPTION_KEY=your-secrets-encryption-key \
+./bin/console --http-addr :8080
+```
+
+在用户会话、凭据或任务历史需要在进程重启后保留的环境中，请使用稳定的 `STORE_URI` 、`SESSION_SECRET` 和 `SECRETS_ENCRYPTION_KEY` 。
+
+## 存储 [#storage]
+
+Console 后端将用户、会话、模板、任务元数据和密钥存储在所配置的 store 中。使用 `STORE_URI` 设置存储：
+
+| 存储 | URI 示例 | 适用场景 |
+| --- | --- | --- |
+| SQLite | `sqlite:/var/lib/aibrix/console.db` | 单实例部署与本地测试 |
+| 内存 | `memory://` 或 `sqlite::memory:` | 仅适用于短期开发 |
+| MySQL | `mysql://user:pass@host:3306/aibrix` | 共享或生产部署 |
+
+`/tmp` 下的 SQLite 路径便于本地测试，但不适合需要持久化的环境。
+
+## 认证 [#authentication]
+
+设置 `AUTH_MODE` 以选择用户登录方式。
+
+| 模式 | 必需配置 | 说明 |
+| --- | --- | --- |
+| `dev` | 无 | 使用 `DEV_USER_NAME` 和 `DEV_USER_EMAIL` 。仅用于本地。 |
+| `basic` | `BASIC_USERNAME`, `BASIC_PASSWORD`, `SESSION_SECRET`, `SECRETS_ENCRYPTION_KEY` | 适用于受限环境的简单密码登录。 |
+| `oidc` | `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_REDIRECT_URL`, `SESSION_SECRET`, `SECRETS_ENCRYPTION_KEY` | 使用外部身份提供方。当提供方或签名算法需要时，必须设置 `OIDC_CLIENT_SECRET` 。 |
+
+OIDC 配置示例：
+
+```bash
+export AUTH_MODE=oidc
+export OIDC_ISSUER_URL=https://issuer.example.com
+export OIDC_CLIENT_ID=aibrix-console
+export OIDC_CLIENT_SECRET=replace-me
+export OIDC_REDIRECT_URL=https://console.example.com/api/v1/auth/callback
+export OIDC_ADMIN_GROUPS=aibrix-admins
+export SESSION_SECRET="$(openssl rand -hex 32)"
+export SECRETS_ENCRYPTION_KEY="$(openssl rand -hex 32)"
+```
+
+在身份提供方处注册重定向 URL。生产环境请通过 HTTPS 提供 Console，并在重启后保持 `SESSION_SECRET` 和 `SECRETS_ENCRYPTION_KEY` 稳定不变。
+
+可通过以下设置限制 OIDC 授权：
+
+- `OIDC_GROUPS_CLAIM` ：用于读取组的 JWT claim。默认为 `groups` 。
+- `OIDC_ADMIN_GROUPS` ：获得管理员权限的组，逗号分隔。
+- `OIDC_ADMIN_EMAILS` ：获得管理员权限的电子邮件地址，逗号分隔。
+- `OIDC_SIGNING_ALG` ：令牌签名算法。默认为 `RS256` 。
+
+## 配置参考 [#configuration-reference]
+
+| 配置项 | 默认值 | 用途 |
+| --- | --- | --- |
+| `HTTP_ADDR` | `:8080` | 后端 HTTP 与 REST API 地址。也可通过 `--http-addr` 设置。 |
+| `GRPC_ADDR` | `:50060` | 后端 gRPC 地址。也可通过 `--grpc-addr` 设置。 |
+| `STORE_URI` | `sqlite:/tmp/aibrix-console.db` | Console 数据库连接字符串。也可通过 `--store-uri` 设置。 |
+| `METADATA_SERVICE_URL` | `http://localhost:8090` | 用于文件和兼容 OpenAI 的批处理 API 的 MDS 端点。 |
+| `GATEWAY_ENDPOINT` | `http://localhost:8888` | playground 与推理流程使用的 AIBrix 网关端点。也可通过 `--gateway-endpoint` 设置。 |
+| `DEFAULT_BATCH_MODEL_DEPLOYMENT_TEMPLATE` | 空 | Console 创建的批处理任务所用的默认模型部署模板名称。 |
+| `PROVISIONER` | `kubernetes` | 批处理资源供给器。支持的值包括 `kubernetes` 、`runpod` 和 `lambdaCloud` 。参见 [面向 Neoclouds 的批处理 Resource Manager](/zh/docs/features/batch-inference/batch-resource-manager/#batch-resource-manager) 。 |
+| `PLANNING_POLICY` | `simple` | 批处理资源管理器使用的规划策略。 |
+| `PLANNER_WORKER_COUNT` | `10` | 用于批处理调度的 planner worker 数量。 |
+| `STATIC_FILES_DIR` | 空 | 包含已构建 Console 前端资源的目录。 |
+| `ALLOWED_ORIGINS` | 空 | 浏览器客户端的 CORS 来源，逗号分隔。 |
+| `DEV_MODE` | `false` | 启用面向开发的后端行为与日志。也可通过 `--dev-mode` 设置。 |
+
+## 批处理工作流 [#batch-workflow]
+
+Console 批处理工作流使用与 Batch API 和 Batch Resource Manager 相同的后端概念：
+
+1. 创建或选择模型部署模板。
+2. 通过 MDS 上传或选择输入 JSONL 文件。
+3. 从 Console 创建批处理任务。
+4. Console 存储任务元数据，并向 MDS 提交批处理请求。
+5. 在已配置时，planner 和资源管理器会供给资源。
+6. 监控任务状态，完成后下载输出或错误文件。
+
+底层 API 与资源规划行为参见 [Batch API](/zh/docs/features/batch-inference/batch-api/#batch-api) 、[批处理模型部署模板](/zh/docs/features/batch-inference/batch-model-deployment-templates/#batch-model-deployment-templates) 和 [面向 Neoclouds 的批处理 Resource Manager](/zh/docs/features/batch-inference/batch-resource-manager/#batch-resource-manager) 。
+
+## 功能开关 [#feature-flags]
+
+Web 前端使用构建时功能开关：
+
+| Flag | 用途 |
+| --- | --- |
+| `VITE_ENABLE_DEPLOYMENTS` | 启用部署管理 UI。 |
+| `VITE_ENABLE_PLAYGROUND` | 启用 playground UI。 |
+
+运行前端开发服务器时，这两个开关默认启用。生产构建应显式设置它们，使生成的资源与预期的 Console 界面一致：
+
+```bash
+VITE_ENABLE_DEPLOYMENTS=false VITE_ENABLE_PLAYGROUND=false npm run build
+```
+
+## 下一步？ [#whats-next]
+
+- [可观测性](/zh/docs/production/observability/) ：控制台视图背后的指标与仪表盘
+- [生产模型部署](/zh/docs/production/model-deployment/) ：部署 Console 所管理的模型
+- [Batch API](/zh/docs/features/batch-inference/batch-api/) ：提交并跟踪离线批处理任务

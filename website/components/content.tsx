@@ -1,53 +1,60 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useTheme } from "next-themes";
+import { useI18n } from "fumadocs-ui/contexts/i18n";
 
-export function Content({ html, zh }: { html: string; zh: boolean }) {
-  const container = useRef<HTMLDivElement>(null);
-  const { resolvedTheme } = useTheme();
-
+export function CodeBlock({ children, language }: { children: ReactNode; language: string }) {
+  const { locale } = useI18n();
+  const zh = locale === "zh";
+  const pre = useRef<HTMLPreElement>(null);
+  const [message, setMessage] = useState("");
   useEffect(() => {
-    const root = container.current!;
-    const controls: HTMLButtonElement[] = [];
-    for (const pre of root.querySelectorAll(".highlight pre")) {
-      const button = document.createElement("button");
-      button.className = "copy-code";
-      const label = zh ? "复制" : "Copy";
-      button.textContent = label;
-      button.onclick = async () => {
-        try {
-          await navigator.clipboard.writeText(pre.textContent ?? "");
-          button.textContent = zh ? "已复制" : "Copied";
-        } catch {
-          button.textContent = zh ? "请手动复制" : "Select and copy";
-        }
-        setTimeout(() => { button.textContent = label; }, 1800);
-      };
-      pre.before(button);
-      controls.push(button);
+    if (!message) return;
+    const timer = setTimeout(() => setMessage(""), 1800);
+    return () => clearTimeout(timer);
+  }, [message]);
+
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(pre.current!.textContent!);
+      setMessage(zh ? "已复制" : "Copied");
+    } catch {
+      setMessage(zh ? "请手动复制" : "Select and copy");
     }
-    return () => controls.forEach(button => button.remove());
-  }, [html, zh]);
+  }
+
+  return (
+    <div className="highlight" data-language={language}>
+      <button type="button" className="copy-code" onClick={copy}>{message || (zh ? "复制" : "Copy")}</button>
+      <pre ref={pre} tabIndex={0}>{children}</pre>
+    </div>
+  );
+}
+
+export function Diagram({ children }: { children: ReactNode }) {
+  const source = useRef<HTMLPreElement>(null);
+  const { resolvedTheme } = useTheme();
+  const [svg, setSvg] = useState("");
 
   useEffect(() => {
-    const diagrams = container.current!.querySelectorAll<HTMLPreElement>("pre.mermaid");
-    if (!diagrams.length || !resolvedTheme) return;
+    if (!resolvedTheme) return;
     let disposed = false;
     async function render() {
-      const {default: mermaid} = await import("mermaid");
+      const { default: mermaid } = await import("mermaid");
       if (disposed) return;
       mermaid.initialize({ startOnLoad: false, theme: resolvedTheme === "dark" ? "dark" : "default", suppressErrorRendering: true });
-      for (const node of diagrams) {
-        node.dataset.diagram ??= node.textContent ?? "";
-        const {svg} = await mermaid.render("diagram-" + crypto.randomUUID(), node.dataset.diagram);
-        if (disposed) return;
-        node.innerHTML = svg;
-      }
+      const result = await mermaid.render("diagram-" + crypto.randomUUID(), source.current!.textContent!);
+      if (!disposed) setSvg(result.svg);
     }
     render().catch(console.error);
     return () => { disposed = true; };
-  }, [html, resolvedTheme]);
+  }, [children, resolvedTheme]);
 
-  return <div ref={container} className="manual" dangerouslySetInnerHTML={{ __html: html }}/>;
+  return (
+    <>
+      <pre ref={source} hidden={!!svg}>{children}</pre>
+      {svg && <div className="mermaid" dangerouslySetInnerHTML={{ __html: svg }}/>}
+    </>
+  );
 }

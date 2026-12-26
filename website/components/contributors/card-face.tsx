@@ -15,14 +15,11 @@
  * limitations under the License.
  */
 
-import { useId, type ReactNode } from 'react';
+import { useId, useMemo, type ReactNode } from 'react';
 import { Wordmark } from '../wordmark';
-import { contributorSeal, sealMark, type SealInk } from './seal';
-import { evidenceLabel, type Contributor, type LanguageKey } from './types';
-import { avatar, commitCount } from './types';
+import { contributorSeal, type SealInk } from './seal';
+import { avatar, commitCount, evidenceLabel, type Contributor, type LanguageKey } from './types';
 import { CardFrost, CardHat, AnnualPlate, WinterRing } from './festive/card-details';
-
-export type CardTheme = 'light' | 'dark';
 
 // The identity block on the front: portrait, then number, name and title set close together.
 const AVATAR = { x: 44, y: 98, size: 72, rx: 16 };
@@ -80,18 +77,19 @@ const THEMES = {
   },
 } as const;
 
-export function CardFace({
+function CardFace({
   person: p,
   lang,
   back = false,
-  theme = 'light',
+  theme,
+  seal,
   festive = false,
 }: {
   person: Contributor;
   lang: LanguageKey;
   back?: boolean;
-  theme?: CardTheme;
-  /** Adds the Christmas details. Share images are cast without them and stay valid all year. */
+  theme: keyof typeof THEMES;
+  seal: ReturnType<typeof contributorSeal>;
   festive?: boolean;
 }) {
   const id = useId().replace(/:/g, '');
@@ -101,7 +99,7 @@ export function CardFace({
   // Every card is cut alike. Only the label in the corner differs: pewter for a Contributor, a muted
   // champagne gold for an appointed role.
   const roleInk = p.role === 'Contributor' ? t.role.silver : t.role.gold;
-  const seal = contributorSeal(p.seal);
+  const shortSha = p.firstCommit.slice(0, 7);
   const role = p.role.toUpperCase();
   const url = (name: string) => `url(#${id}${name})`;
   const mono = { fontFamily: MONO };
@@ -155,21 +153,12 @@ export function CardFace({
         <clipPath id={id + 'card'}>
           <rect width="690" height="390" rx="17" />
         </clipPath>
-        <clipPath id={id + 'avatar'}>
-          <rect x={AVATAR.x} y={AVATAR.y} width={AVATAR.size} height={AVATAR.size} rx={AVATAR.rx} />
-        </clipPath>
         {/* Brushed metal: the tones run corner to corner. */}
         <linearGradient id={id + 'metal'} x1="0" y1="0" x2="1" y2="1">
           {[0, 0.28, 0.5, 0.78, 1].map((offset, i) => (
             <stop key={offset} offset={offset} stopColor={t.metal[i]} />
           ))}
         </linearGradient>
-        {/* A breath of iris: the pearl tint a cold metal takes on where the light turns. */}
-        <radialGradient id={id + 'pearl'} cx=".8" cy=".42" r=".55">
-          <stop stopColor={t.pearl[0]} stopOpacity=".2" />
-          <stop offset=".45" stopColor={t.pearl[1]} stopOpacity=".1" />
-          <stop offset="1" stopColor={t.pearl[1]} stopOpacity="0" />
-        </radialGradient>
         {/* The iris painting lies under the metal like flowers under frosted glass: muted, and only where the mask lets it through. */}
         <radialGradient id={id + 'bloom'} gradientUnits="userSpaceOnUse" cx="560" cy="190" r="340">
           <stop stopColor="#fff" stopOpacity={t.veil.center} />
@@ -185,39 +174,55 @@ export function CardFace({
           <feColorMatrix type="saturate" values={String(t.veil.saturate)} />
           <feColorMatrix type="hueRotate" values="12" />
         </filter>
-        <pattern id={id + 'grid'} width="26" height="26" patternUnits="userSpaceOnUse" x="13" y="13">
-          <path d="M26 0H0V26" fill="none" stroke={t.grid.line} strokeWidth=".5" />
-        </pattern>
-        <radialGradient id={id + 'fade'} gradientUnits="userSpaceOnUse" cx="512" cy="190" r="250">
-          <stop offset=".3" stopColor="#fff" stopOpacity={t.grid.strength} />
-          <stop offset="1" stopColor="#fff" stopOpacity="0" />
-        </radialGradient>
-        <mask id={id + 'local'}>
-          <rect width="690" height="390" fill={url('fade')} />
-        </mask>
-        <radialGradient id={id + 'glow'}>
-          <stop offset=".2" stopColor={t.glow.color} stopOpacity={t.glow.strength} />
-          <stop offset="1" stopColor={t.glow.color} stopOpacity="0" />
-        </radialGradient>
-        {/* The seal's main figure runs from deep to bright across its width. */}
-        <linearGradient id={id + 'ink'} gradientUnits="userSpaceOnUse" x1="-106" y1="-106" x2="106" y2="106">
-          <stop stopColor={t.seal.main[0]} />
-          <stop offset="1" stopColor={t.seal.main[1]} />
-        </linearGradient>
         {/* The name and number are brushed silver, a shade lighter through the middle of the letters. */}
         <linearGradient id={id + 'name'} x1="0" y1="0" x2="0" y2="1">
           <stop stopColor={t.ink.name[0]} />
           <stop offset=".5" stopColor={t.ink.name[1]} />
           <stop offset="1" stopColor={t.ink.name[2]} />
         </linearGradient>
-        <filter id={id + 'soft'} x="-30%" y="-30%" width="160%" height="170%">
-          <feGaussianBlur stdDeviation="4" />
-        </filter>
+        {!back && (
+          <>
+            <clipPath id={id + 'avatar'}>
+              <rect x={AVATAR.x} y={AVATAR.y} width={AVATAR.size} height={AVATAR.size} rx={AVATAR.rx} />
+            </clipPath>
+            {/* A breath of iris: the pearl tint a cold metal takes on where the light turns. */}
+            <radialGradient id={id + 'pearl'} cx=".8" cy=".42" r=".55">
+              <stop stopColor={t.pearl[0]} stopOpacity=".2" />
+              <stop offset=".45" stopColor={t.pearl[1]} stopOpacity=".1" />
+              <stop offset="1" stopColor={t.pearl[1]} stopOpacity="0" />
+            </radialGradient>
+            <pattern id={id + 'grid'} width="26" height="26" patternUnits="userSpaceOnUse" x="13" y="13">
+              <path d="M26 0H0V26" fill="none" stroke={t.grid.line} strokeWidth=".5" />
+            </pattern>
+            <radialGradient id={id + 'fade'} gradientUnits="userSpaceOnUse" cx="512" cy="190" r="250">
+              <stop offset=".3" stopColor="#fff" stopOpacity={t.grid.strength} />
+              <stop offset="1" stopColor="#fff" stopOpacity="0" />
+            </radialGradient>
+            <mask id={id + 'local'}>
+              <rect width="690" height="390" fill={url('fade')} />
+            </mask>
+            <radialGradient id={id + 'glow'}>
+              <stop offset=".2" stopColor={t.glow.color} stopOpacity={t.glow.strength} />
+              <stop offset="1" stopColor={t.glow.color} stopOpacity="0" />
+            </radialGradient>
+            {/* The seal's main figure runs from deep to bright across its width. */}
+            <linearGradient id={id + 'ink'} gradientUnits="userSpaceOnUse" x1="-106" y1="-106" x2="106" y2="106">
+              <stop stopColor={t.seal.main[0]} />
+              <stop offset="1" stopColor={t.seal.main[1]} />
+            </linearGradient>
+            <filter id={id + 'soft'} x="-30%" y="-30%" width="160%" height="170%">
+              <feGaussianBlur stdDeviation="4" />
+            </filter>
+            {engraved.map((stroke, i) => (
+              <path key={i} id={id + 'stroke' + i} d={stroke.d} />
+            ))}
+          </>
+        )}
       </defs>
       <g clipPath={url('card')}>
         <rect width="690" height="390" fill={url('metal')} />
         <image
-          href="/card-texture.webp"
+          href="/images/card-texture.webp"
           width="690"
           height="390"
           preserveAspectRatio="xMidYMid slice"
@@ -337,7 +342,7 @@ export function CardFace({
                 {zh ? '首次提交' : 'Since'} {p.since}
               </text>
               <text x="646" y="348" textAnchor="end" fill={ink(t.ink.meta)} style={mono} letterSpacing="1" fontSize="11">
-                {[sealMark(p.seal), 'AIBRIX / 2026'].filter(Boolean).join(' · ')}
+                {`${shortSha} · AIBRIX / 2026`}
               </text>
               </>
             ))}
@@ -384,7 +389,7 @@ export function CardFace({
             />
             {festive && <CardHat x={AVATAR.x} y={AVATAR.y} size={AVATAR.size} />}
             <g transform="translate(512 190)" fill="none" strokeLinejoin="round" strokeLinecap="round">
-              <title>{sealMark(p.seal)}</title>
+              <title>{shortSha}</title>
               {/* The seal rests in a pool of light. */}
               <circle r="132" fill={url('glow')} />
               {festive && <WinterRing color={t.frost.ring} cut={cut} />}
@@ -399,11 +404,11 @@ export function CardFace({
                     engraved.map(
                       (stroke, i) =>
                         stroke.face && (
-                          <path key={i} d={stroke.d} fill={t.seal.face} fillOpacity={t.seal.faceOpacity} fillRule="evenodd" />
+                          <use key={i} href={'#' + id + 'stroke' + i} fill={t.seal.face} fillOpacity={t.seal.faceOpacity} fillRule="evenodd" />
                         ),
                     )}
                   {engraved.map((stroke, i) => (
-                    <path key={i} d={stroke.d} stroke={ink(paint[stroke.ink])} strokeWidth={stroke.width} />
+                    <use key={i} href={'#' + id + 'stroke' + i} stroke={ink(paint[stroke.ink])} strokeWidth={stroke.width} />
                   ))}
                   {seal.dots.map((dot, i) => (
                     <circle key={i} cx={dot.x} cy={dot.y} r={dot.r} fill={ink(paint[dot.ink])} />
@@ -431,11 +436,13 @@ export function CardFace({
 
 /** Both castings of a face; the page's theme decides which one shows. */
 export function ThemedCardFace(props: { person: Contributor; lang: LanguageKey; back?: boolean; festive?: boolean }) {
+  const sha = props.person.firstCommit;
+  const seal = useMemo(() => contributorSeal(sha), [sha]);
   return (
     <>
       {(['light', 'dark'] as const).map((theme) => (
         <span key={theme} className={`contributor-card-${theme}`}>
-          <CardFace {...props} theme={theme} />
+          <CardFace {...props} seal={seal} theme={theme} />
         </span>
       ))}
     </>

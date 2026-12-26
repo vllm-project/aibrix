@@ -15,15 +15,8 @@
  * limitations under the License.
  */
 
-// A contributor seal is a small engraving with no lettering, drawn from one of ten archetypes: a
-// flower, an astrolabe, a vortex, a gyroscope, a crystal, ripples, a constellation, a harmonic ribbon,
-// a compass or a crest. Some are closed figures and some are open lines. All of them carry the same
-// signature: a small core, and forty ticks that spell out the commit hash. Everything is derived from
-// one seed string, normally `commit:<sha>` of the contributor's first commit, so the same seed always
-// draws the same seal. Contributors who share a first commit append their login
-// (`commit:<sha>:<login>`) and get different seals of it.
-
-export const SEAL_FAMILIES = [
+// The first commit determines the seal's geometry and the 40 ticks around its core or rim.
+const SEAL_FAMILIES = [
   'petal',
   'astrolabe',
   'vortex',
@@ -35,12 +28,6 @@ export const SEAL_FAMILIES = [
   'compass',
   'crest',
 ] as const;
-export type SealFamily = (typeof SEAL_FAMILIES)[number];
-
-/** No coordinate of a seal lies farther than this from its center. */
-export const SEAL_OUTER = 118;
-/** Only the core lies within this radius. */
-export const SEAL_CORE = 11;
 
 /**
  * What a mark is drawn in; the card gives each role its color for the current theme. `main` and
@@ -49,16 +36,8 @@ export const SEAL_CORE = 11;
  */
 export type SealInk = 'main' | 'second' | 'hub' | 'hash' | 'core' | 'aux';
 /** Paths use absolute `M`/`L`/`Z` commands only. `face` asks for the enclosed area to be frosted. */
-export type SealStroke = { d: string; width: number; ink: SealInk; face?: boolean };
-export type SealDot = { x: number; y: number; r: number; ink: SealInk };
-export type Seal = {
-  family: SealFamily;
-  /** How many times the figure repeats around its center, or how many parts it has. */
-  fold: number;
-  strokes: SealStroke[];
-  /** Solid marks placed on vertices, crossings or line ends of the figure. */
-  dots: SealDot[];
-};
+type SealStroke = { d: string; width: number; ink: SealInk; face?: boolean };
+type SealDot = { x: number; y: number; r: number; ink: SealInk };
 
 type Point = [number, number];
 
@@ -104,8 +83,8 @@ const arc = (r: number, from: number, to: number) =>
     false,
   );
 
-export function contributorSeal(seed: string): Seal {
-  const random = mulberry32(fnv1a(seed));
+export function contributorSeal(sha: string) {
+  const random = mulberry32(fnv1a(`commit:${sha}`));
   const pick = <T>(values: readonly T[]) => values[Math.floor(random() * values.length)];
   const between = (from: number, to: number) => lerp(from, to, random());
 
@@ -272,7 +251,7 @@ export function contributorSeal(seed: string): Seal {
     );
     const skip = pick([1, 2]);
     second(range(fold).filter((i) => i % 2 === 0 || fold % 2 === 1).map((i) => line(near[i], near[(i + skip) % fold])).join(''), 0.8);
-    second(range(fold).filter((i) => i % 2 === 0).map((i) => line(far[i], polar(R * 1.0, rotation + step * i))).join(''), 0.8);
+    second(range(fold).filter((i) => i % 2 === 0).map((i) => line(far[i], polar(R, rotation + step * i))).join(''), 0.8);
     for (const star of far) mark(star, 'main', 2.6);
     for (const star of near) mark(star, 'second', 1.9);
   } else if (family === 'ribbon') {
@@ -336,11 +315,7 @@ export function contributorSeal(seed: string): Seal {
     if (marked) for (const i of range(fold)) mark(polar(R, rotation + step * i));
   }
 
-  // Hash: one tick per hex digit, read clockwise. A commit seed is written out literally; other seeds
-  // get digits from the PRNG. On a dial the ticks ring the core; on a vernier they run along an arc
-  // beyond the figure, over a fine baseline.
-  const sha = sealOrigin(seed).sha;
-  const digits = sha ? Array.from(sha, (digit) => parseInt(digit, 16)) : range(40).map(() => Math.floor(random() * 16));
+  const digits = Array.from(sha, (digit) => parseInt(digit, 16));
   const sweep = vernier ? { from: pick([-0.9, -0.1, 0.7, 1.5]) * Math.PI, span: 0.72 * Math.PI } : { from: -Math.PI / 2, span: TAU };
   const base = vernier ? VERNIER.hash : DIAL.hash;
   if (hub && !vernier) strokes.push({ d: loop(() => DIAL.hub, 0, 72), width: 0.8, ink: 'hub' });
@@ -395,19 +370,5 @@ export function contributorSeal(seed: string): Seal {
     strokes.push({ d: [lean, lean + 2].map((i) => arc(FRAME, quarter(i) - 0.5, quarter(i) + 0.5)).join(''), width: 0.5, ink: 'aux' });
   }
 
-  return { family, fold, strokes, dots };
-}
-
-function sealOrigin(seed: string) {
-  const [kind, id = ''] = seed.split(':');
-  return { kind, id, sha: kind === 'commit' && /^[0-9a-f]{40}$/i.test(id) ? id.toLowerCase() : undefined };
-}
-
-/** The record a seal comes from as printed on the card: `6c16fa7`, `PR #123`, `ISSUE #12`, or nothing. */
-export function sealMark(seed: string) {
-  const { kind, id, sha } = sealOrigin(seed);
-  if (sha) return sha.slice(0, 7);
-  if (kind === 'pull' && id) return `PR #${id}`;
-  if (kind === 'issue' && id) return `ISSUE #${id}`;
-  return '';
+  return { strokes, dots };
 }

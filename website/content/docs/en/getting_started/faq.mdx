@@ -1,0 +1,126 @@
+---
+title: "FAQ"
+---
+
+<span id="faq" />
+
+<span id="id1" />
+
+## FAQ - Installation [#faq-installation]
+
+## Failed to delete the AIBrix [#failed-to-delete-the-aibrix]
+
+[![aibrix-architecture-v1](/images/docs/delete-namespace-stuck-1.png)](/images/docs/delete-namespace-stuck-1.png)
+
+[![aibrix-architecture-v1](/images/docs/delete-namespace-stuck-2.png)](/images/docs/delete-namespace-stuck-2.png)
+
+In this case, you just need to find the model adapter, edit the object, and remove the `finalizer` pair. the pod would be deleted automatically.
+
+## Gateway error messages [#gateway-error-messages]
+
+- model does not exist
+
+[![model-error](/images/docs/model-error.png)](/images/docs/model-error.png)
+
+- routing strategy is incorrect
+- no ready pods
+
+## Gateway ReferenceGrant Issue [#gateway-referencegrant-issue]
+
+When using multi-node inference with RayClusterFleet (as described in the [multi-node inference guide](/en/docs/features/model-serving/multi-node-inference/#distributed-inference)), you might encounter a 500 error when accessing the model through the Envoy gateway, while direct access via port-forward works fine.
+
+This issue occurs because the gateway (in aibrix-system namespace) needs explicit permission to access services in other namespaces (e.g., default namespace). To resolve this, you need to create a ReferenceGrant:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: allow-aibrix-gateway-to-access-services-route
+  namespace: default
+spec:
+  from:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    namespace: aibrix-system
+  to:
+  - group: ""
+    kind: Service
+```
+
+After applying this ReferenceGrant, the gateway should be able to properly route requests to your model service.
+
+Note: This is typically only needed for multi-node deployments. Simple model deployments usually work without requiring this additional configuration.
+
+## Using NodePort or ClusterIP to Expose the Gateway API [#using-nodeport-or-clusterip-to-expose-the-gateway-api]
+
+In the [Quickstart](/en/docs/getting_started/quickstart/#quickstart) guide, model endpoints are typically accessed using either `kubectl port-forward` or through a LoadBalancer service. However, in some environments (e.g., local clusters without external load balancers), you may prefer to expose the Envoy gateway using a `NodePort` service or rely on the default `ClusterIP` service type.
+
+<strong>Important:</strong> You should not modify the `svc/envoy-aibrix-system-aibrix-eg-903790dc` service directly, since it is managed by the EnvoyProxy controller. Instead, update the EnvoyProxy configuration to set the service type.
+
+**Option 1**: NodePort (Expose Outside the Cluster)
+
+Update the spec to `NodePort`:
+
+```yaml
+...
+spec:
+  provider:
+    kubernetes:
+      envoyService:
+        type: NodePort
+      envoyDeployment:
+...
+```
+
+After applying the change, the gateway service will be updated:
+
+```bash
+$ kubectl get svc envoy-aibrix-system-aibrix-eg-903790dc -n envoy-gateway-system
+NAME                                     TYPE       CLUSTER-IP        EXTERNAL-IP   PORT(S)        AGE
+envoy-aibrix-system-aibrix-eg-903790dc   NodePort   192.168.194.158   <none>        80:32432/TCP   5h21m
+```
+
+You can then regenerate the model endpoint:
+
+```bash
+$ NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}' | awk '{print $1}')
+$ NODE_PORT=$(kubectl get svc envoy-aibrix-system-aibrix-eg-903790dc -n envoy-gateway-system -o=jsonpath='{.spec.ports[0].nodePort}')
+$ ENDPOINT="${NODE_IP}:${NODE_PORT}"
+```
+
+Your model endpoint is now accessible from outside the cluster via NodePort.
+
+**Option 2**: ClusterIP (Internal Access Only)
+
+By default, the Envoy gateway service type is `ClusterIP`:
+
+```yaml
+...
+spec:
+  provider:
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+      envoyDeployment:
+...
+```
+
+The gateway service looks like this:
+
+```bash
+$ kubectl get svc envoy-aibrix-system-aibrix-eg-903790dc -n envoy-gateway-system
+NAME                                     TYPE        CLUSTER-IP        EXTERNAL-IP   PORT(S)   AGE
+envoy-aibrix-system-aibrix-eg-903790dc   ClusterIP   192.168.194.158   <none>        80/TCP    18h
+```
+
+You can then regenerate the model endpoint (accessible only inside the cluster):
+
+```bash
+$ CLUSTER_IP=$(kubectl get svc envoy-aibrix-system-aibrix-eg-903790dc -n envoy-gateway-system -o=jsonpath='{.spec.clusterIP}')
+$ CLUSTER_PORT=$(kubectl get svc envoy-aibrix-system-aibrix-eg-903790dc -n envoy-gateway-system -o=jsonpath='{.spec.ports[0].port}')
+$ ENDPOINT="${CLUSTER_IP}:${CLUSTER_PORT}"
+```
+
+This endpoint works only within the Kubernetes cluster (e.g., when other services communicate with the gateway internally).
+
+Get more configurations in the [Envoy Gateway docs](https://gateway.envoyproxy.io/latest/api/extension_types/#kubernetesservicespec).
