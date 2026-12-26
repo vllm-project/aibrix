@@ -83,9 +83,7 @@ func handleCleanup(ctx context.Context, p *Planner, job *queuedJob, sourceStatus
 	provisionID := job.provisionID
 	job.mu.RUnlock()
 
-	if provisionID != "" {
-		p.releaseAfter(ctx, jobID, provisionID, "provision cancel")
-	}
+	released := p.releaseAfter(ctx, jobID, provisionID, string(targetStatus))
 
 	var batch *openai.Batch
 	resolvedStatus := targetStatus
@@ -110,13 +108,20 @@ func handleCleanup(ctx context.Context, p *Planner, job *queuedJob, sourceStatus
 			klog.Warningf("[planner] CancelBatch failed for job_id=%q: %v", jobID, err)
 			if batch, err = p.bc.GetBatch(ctx, batchID); err != nil {
 				klog.Warningf("[planner] GetBatch after cancel failure failed job_id=%q batch_id=%q: %v", jobID, batchID, err)
+				// A shutdown can interrupt MDS cancellation after Release.
+				// Checkpoint the release but keep the cancellation retryable.
+				if ctx.Err() != nil && sourceStatus == plannerapi.JobStatusCancelling {
+					resolvedStatus = sourceStatus
+				}
 			}
 		}
 	}
 
 	job.mu.Lock()
 	if !job.status.IsTerminal() {
-		job.provisionID = ""
+		if released {
+			job.provisionID = ""
+		}
 		if batchID != "" {
 			// The MDS batch remains the source of truth for terminal output,
 			// counts, and timestamps. Keep the association so GetJob/ListJobs
@@ -134,7 +139,7 @@ func handleCleanup(ctx context.Context, p *Planner, job *queuedJob, sourceStatus
 		updateStatusUnsafe(job, resolvedStatus)
 	}
 	job.mu.Unlock()
-	p.persist(ctx, job)
+	p.persistProvisionChange(ctx, job)
 }
 
 func handleProvisioning(p *Planner, job *queuedJob) {
@@ -191,29 +196,24 @@ func handleProvisioning(p *Planner, job *queuedJob) {
 	if job.provisionID != "" || job.status.IsTerminal() {
 		job.mu.Unlock()
 		p.runningQueue.Remove(jobID)
-		if err := p.prov.Release(ctx, provResult.ProvisionID); err != nil {
-			klog.Warningf("[planner] Cancel provision failed for provision_id=%q: %v", provResult.ProvisionID, err)
-		} else {
-			klog.Warningf("[planner] Cancel unused provision provision_id=%q", provResult.ProvisionID)
-		}
+		p.releaseAfter(ctx, jobID, provResult.ProvisionID, "unused provision")
 		return
 	}
 
 	job.provisionID = provResult.ProvisionID
 	job.resourcePreparingAt = time.Now().UTC()
-	if job.status == plannerapi.JobStatusCancelling {
-		job.mu.Unlock()
-		p.runningQueue.Remove(jobID)
-		handleCleanup(ctx, p, job, plannerapi.JobStatusCancelling, plannerapi.JobStatusCancelled)
-		return
+	cancelling := job.status == plannerapi.JobStatusCancelling
+	if !cancelling {
+		job.status = plannerapi.JobStatusResourcePreparing
 	}
-
-	job.status = plannerapi.JobStatusResourcePreparing
-	// Job is now in running queue
 	job.queue = p.runningQueue
 	job.mu.Unlock()
 	p.pendingQueue.Remove(jobID)
-	p.persist(ctx, job)
+	// Record ownership even when cancellation raced with Provision.
+	p.persistProvisionChange(ctx, job)
+	if cancelling {
+		handleCleanup(ctx, p, job, plannerapi.JobStatusCancelling, plannerapi.JobStatusCancelled)
+	}
 }
 
 // handleResourcePreparing queries provision status and records the ready

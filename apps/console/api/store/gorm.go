@@ -443,6 +443,25 @@ func (s *GORMStore) ListNonTerminalJobs(ctx context.Context) ([]*models.Job, err
 	return out, nil
 }
 
+// ListJobsPendingRelease finds terminal jobs that still own a provision,
+// including jobs finalized by ListJobs before a previous console stopped.
+func (s *GORMStore) ListJobsPendingRelease(ctx context.Context) ([]*models.Job, error) {
+	var rows []*models.Job
+	err := s.db.WithContext(ctx).
+		Where("deleted = ? AND status IN ? AND provision_id <> ''", false, terminalJobStatuses).
+		Find(&rows).Error
+	return rows, err
+}
+
+// ClearJobProvision acknowledges a retry without rewriting the terminal batch
+// snapshot or clearing a different allocation.
+func (s *GORMStore) ClearJobProvision(ctx context.Context, jobID, provisionID string) error {
+	return s.db.WithContext(ctx).Model(&models.Job{}).
+		Where("id = ? AND provision_id = ? AND deleted = ?", jobID, provisionID, false).
+		Where("status IN ?", terminalJobStatuses).
+		Update("provision_id", "").Error
+}
+
 // ListAllJobs lists all jobs with cursor-based pagination, sorted by created_at descending.
 // after is the job ID cursor - returns jobs created before this job.
 func (s *GORMStore) ListAllJobs(ctx context.Context, after string, limit int) ([]*models.Job, bool, error) {

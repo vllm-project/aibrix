@@ -43,6 +43,7 @@ const (
 	defaultWorkerCount      = 10
 	defaultPlanningInterval = 60 * time.Second
 	defaultListJobsLimit    = 20
+	defaultCleanupTimeout   = 30 * time.Second
 
 	// expiryFinalizeGracePeriod bounds how long past the completion window the
 	// planner keeps polling MDS before forcing a planner-side expiry. The batch
@@ -221,33 +222,67 @@ func (q *Planner) triggerPlanning() {
 	}
 }
 
-// releaseAfter performs a best-effort RM release and logs failures. The
-// reason string ("wait failure", "CreateBatch failure", "cancel-race",
-// "cancel submitted") appears in the log line so each call site is
-// self-identifying.
-func (q *Planner) releaseAfter(ctx context.Context, jobID, provisionID, reason string) {
-	if q.prov == nil || provisionID == "" {
-		return
+// releaseAfter reports whether the job can safely forget its provision ID.
+// A terminal job that retains the ID still needs a release after restart.
+func (q *Planner) releaseAfter(ctx context.Context, jobID, provisionID, reason string) bool {
+	if provisionID == "" {
+		return true
 	}
+	if q.prov == nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCleanupTimeout)
+	defer cancel()
 	if err := q.prov.Release(ctx, provisionID); err != nil {
 		klog.Warningf("[planner] release after %s job_id=%q provision_id=%q: %v",
 			reason, jobID, provisionID, err)
-	} else {
-		klog.Infof("[planner] release %s job_id=%q provision_id=%q", reason, jobID, provisionID)
+		return false
 	}
+	klog.Infof("[planner] release %s job_id=%q provision_id=%q", reason, jobID, provisionID)
+	return true
+}
+
+// retryRelease runs under the same per-job worker guard as normal cleanup.
+func (q *Planner) retryRelease(ctx context.Context, job *queuedJob) {
+	// Queued retries drained by Close can wait for the next Recover.
+	if ctx.Err() != nil {
+		return
+	}
+	job.mu.RLock()
+	jobID, provisionID := job.req.JobID, job.provisionID
+	job.mu.RUnlock()
+	if provisionID == "" || !q.releaseAfter(ctx, jobID, provisionID, "terminal job") {
+		return
+	}
+	if q.store != nil {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCleanupTimeout)
+		defer cancel()
+		if err := q.store.ClearJobProvision(ctx, jobID, provisionID); err != nil {
+			klog.Warningf("[planner] clear provision job_id=%q provision_id=%q: %v", jobID, provisionID, err)
+			return
+		}
+	}
+	job.mu.Lock()
+	job.provisionID = ""
+	job.mu.Unlock()
 }
 
 func (q *Planner) markFailed(ctx context.Context, job *queuedJob, status plannerapi.JobStatus, err error) {
+	job.mu.RLock()
+	jobID, provisionID := job.req.JobID, job.provisionID
+	job.mu.RUnlock()
+	released := q.releaseAfter(ctx, jobID, provisionID, err.Error())
+
 	job.mu.Lock()
 	if job.status == plannerapi.JobStatusCancelling {
 		status = plannerapi.JobStatusCancelled
 	}
-	jobID := job.req.JobID
-	provisionID := job.provisionID
 	batchID := job.batchID
 	job.status = status
 	job.errMsg = err.Error()
-	job.provisionID = ""
+	if released {
+		job.provisionID = ""
+	}
 	job.batchID = ""
 	now := time.Now().UTC()
 	switch status {
@@ -262,11 +297,12 @@ func (q *Planner) markFailed(ctx context.Context, job *queuedJob, status planner
 
 	metrics.Emitter.Counter(metricConsolePlannerJobFailed, 1, metrics.T("status", string(status)))
 
-	q.persist(ctx, job)
-
 	if provisionID != "" {
-		q.releaseAfter(ctx, jobID, provisionID, err.Error())
+		q.persistProvisionChange(ctx, job)
+	} else {
+		q.persist(ctx, job)
 	}
+
 	if batchID != "" {
 		klog.Infof("[planner] cancel submitted job_id=%q batch_id=%q", jobID, batchID)
 		_, err := q.bc.CancelBatch(ctx, batchID)
@@ -276,6 +312,14 @@ func (q *Planner) markFailed(ctx context.Context, job *queuedJob, status planner
 	}
 
 	klog.Warningf("[planner] job_id=%q status=%s: %v", jobID, status, err)
+}
+
+// persistProvisionChange records ownership even during shutdown. Give the
+// write its own budget in case the provider used the entire release timeout.
+func (q *Planner) persistProvisionChange(ctx context.Context, job *queuedJob) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultCleanupTimeout)
+	defer cancel()
+	q.persist(ctx, job)
 }
 
 // persist writes the in-memory queuedJob snapshot to the store.
@@ -297,12 +341,9 @@ func (q *Planner) persist(ctx context.Context, job *queuedJob) {
 	}
 }
 
-// Recover replays non-terminal jobs from the store into the Planner's
-// in-memory state. Must be called once at startup, after NewPlanner and
-// before the gRPC server begins accepting requests. Safe to call with a
-// nil store (no-op).
-//
-// Recover is supposed to be invoked once at startup. No locks are held.
+// Recover restores active jobs and outstanding releases for terminal jobs.
+// Call once at startup, before the gRPC server begins accepting requests.
+// Without a store it just starts the planner.
 func (q *Planner) Recover(ctx context.Context) error {
 	// CheckPoint: planner.recover (for testing recovery behavior)
 	if q.injector != nil {
@@ -318,15 +359,12 @@ func (q *Planner) Recover(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list non-terminal jobs: %w", err)
 	}
-	recovered := make([]*queuedJob, 0, len(rows))
-	for _, rec := range rows {
-		recovered = append(recovered, modelToJob(rec))
+	pendingRelease, err := q.store.ListJobsPendingRelease(ctx)
+	if err != nil {
+		return fmt.Errorf("list jobs pending release: %w", err)
 	}
-
-	for _, job := range recovered {
-		if job.status.IsTerminal() {
-			continue
-		}
+	for _, rec := range append(rows, pendingRelease...) {
+		job := modelToJob(rec)
 
 		// A completion window starts when MDS accepts the batch, not while the
 		// job is waiting in the planner queue. So, when recovering pre-provision
@@ -365,7 +403,8 @@ func (q *Planner) Recover(ctx context.Context) error {
 		}
 	}
 
-	klog.Infof("[planner] recovered %d non-terminal jobs (%d re-enqueued)", len(rows), q.pendingQueue.Len())
+	klog.Infof("[planner] recovered %d non-terminal jobs (%d re-enqueued), %d pending releases",
+		len(rows), q.pendingQueue.Len(), len(pendingRelease))
 
 	// Start the planner
 	if err := q.Start(ctx); err != nil {
@@ -530,11 +569,14 @@ func (q *Planner) refreshStoredJobFromMDS(ctx context.Context, rec *models.Job) 
 		return j
 	}
 
+	// A stale list response must not undo a worker's release or overwrite
+	// a pending cancellation. Still return the latest MDS data to the caller.
+	persistRefresh := j.provisionID == "" && j.status != plannerapi.JobStatusCancelling
 	j.status = plannerapi.JobStatus(batch.Status)
 	j.batch = batch
 	refreshed := jobToModel(j)
 	mergeBatchIntoModel(refreshed, batch)
-	if q.store != nil {
+	if q.store != nil && persistRefresh {
 		if err := q.store.UpsertJob(ctx, refreshed); err != nil {
 			klog.Warningf("[planner] ListJobs refresh persist job_id=%q: %v", j.req.JobID, err)
 		}
