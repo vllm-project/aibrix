@@ -133,6 +133,47 @@ Algorithm tunables that are not part of the spec, such as KPA's scale-down delay
 tolerance, are set through annotations on the ``PodAutoscaler``. The full annotation list and
 worked YAML examples for every strategy live in :doc:`metric-based-autoscaling`.
 
+Scaling down without cutting long requests
+------------------------------------------
+
+When the autoscaler lowers the replica count, the controller that owns the target deletes pods.
+On a deleted pod, Kubernetes runs each container's ``preStop`` hook, if it has one, then sends the
+container ``SIGTERM``. Containers still running when the pod's ``terminationGracePeriodSeconds``
+(30 seconds by default) has passed are killed, along with the requests they are serving; see
+`Termination of Pods
+<https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination>`_.
+Under the default, a three-minute request is cut whatever the engine does.
+
+The AIBrix gateway stops routing new requests to a pod once it is marked for deletion, so only the
+requests already on the pod need the grace period. To let them finish:
+
+1. Set ``terminationGracePeriodSeconds`` above the longest request you serve. A 32k-token answer
+   at 30 tokens per second runs for about 18 minutes.
+2. Add a ``preStop`` hook that waits until the engine has no running or waiting requests; the grace
+   period bounds this wait. The hook in
+   ``samples/heterogeneous/deepseek-coder-7b-v100-deployment.yaml`` polls the engine's metrics
+   every 5 seconds and returns when the ``vllm:num_requests_running`` and
+   ``vllm:num_requests_waiting`` series, matched by exact name, add up to 0. The same sample sets
+   ``terminationGracePeriodSeconds: 300``.
+
+   .. literalinclude:: ../../../../../samples/heterogeneous/deepseek-coder-7b-v100-deployment.yaml
+      :language: yaml
+      :start-at: lifecycle:
+      :end-before: name: llm-engine
+      :dedent: 8
+
+Without such a hook, ``SIGTERM`` reaches the engine while requests are still running. vLLM's
+``--shutdown-timeout`` defaults to ``0``, which aborts them; a positive value lets them run for up
+to that many seconds, which must also fit within the grace period.
+
+Two limits remain:
+
+* A delete that sets its own grace period, through ``gracePeriodSeconds`` in the delete options
+  or ``kubectl delete --grace-period``, overrides the pod's ``terminationGracePeriodSeconds``.
+* A terminating pod keeps its GPU until its last request ends, although the replica count has
+  already dropped, and it cannot take traffic back. If load returns while the GPU pool is full, a
+  new pod waits for that GPU and then loads the model.
+
 .. seealso::
 
    :doc:`../../../designs/aibrix-autoscaler`
