@@ -42,6 +42,7 @@ import (
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	v1 "k8s.io/api/core/v1"
 )
 
@@ -1305,10 +1306,6 @@ func TestHandleResponseBody_MessagesSplitUsageIsMetered(t *testing.T) {
 		separateCallbacks := name != "one_callback"
 		t.Run(name, func(t *testing.T) {
 			requestID := "messages-split-usage-" + name
-			t.Cleanup(func() {
-				streamUsage.Delete(requestID)
-				streamBuffers.Delete(requestID)
-			})
 			limiter := &mockRateLimiter{}
 			limiter.Test(t)
 			limiter.On("Incr", mock.Anything, "test-user_TPM_CURRENT", int64(40)).Return(int64(40), nil).Once()
@@ -1564,8 +1561,7 @@ func TestHandleResponseBody_AudioSpeechBatchPassesThrough(t *testing.T) {
 		assert.Equal(t, TokenUsage{}, usage, "a speech batch carries no token usage")
 	}
 
-	_, buffered := requestBuffers.Load(requestID)
-	assert.False(t, buffered, "the response must not be held in the language-response buffer")
+	assert.False(t, hasBufferFor(&requestBuffers, requestID), "the response must not be held in the language-response buffer")
 }
 
 // TestHandleResponseBody_ChatCompletionsBatchIsMetered: the engine answers a batch with one
@@ -1941,7 +1937,6 @@ func TestHandleResponseBody_SSEChunkSplitAcrossCallbacks(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			requestID := "test-req-id-" + tt.name + "-" + time.Now().Format("150405.000000")
-			t.Cleanup(func() { streamBuffers.Delete(requestID) })
 
 			server := &Server{}
 
@@ -1992,7 +1987,6 @@ func TestHandleResponseBody_SSEEmptyEOSChunkAfterBufferedTail(t *testing.T) {
 	noTerminator := []byte("data: {\"id\": \"1\", \"usage\": {\"prompt_tokens\": 10, \"completion_tokens\": 20, \"total_tokens\": 30}}")
 
 	requestID := "test-req-id-empty-eos-" + time.Now().Format("150405.000000")
-	t.Cleanup(func() { streamBuffers.Delete(requestID) })
 
 	server := &Server{}
 	routerCtx := types.NewRoutingContext(context.Background(), "random", "test-model", "", requestID, "")
@@ -2032,7 +2026,6 @@ func TestHandleResponseBody_SSEChunkSplitThreeWays(t *testing.T) {
 	full := []byte("data: {\"id\": \"1\", \"usage\": {\"prompt_tokens\": 10, \"completion_tokens\": 20, \"total_tokens\": 30}}\n\n")
 
 	requestID := "test-req-id-three-way-" + time.Now().Format("150405.000000")
-	t.Cleanup(func() { streamBuffers.Delete(requestID) })
 
 	server := &Server{}
 	routerCtx := types.NewRoutingContext(context.Background(), "random", "test-model", "", requestID, "")
@@ -2079,7 +2072,6 @@ func TestHandleResponseBody_SSECarriageReturnSplitAcrossCallbacks(t *testing.T) 
 	splitAt := bytes.IndexByte(full, '\r') + 1 // split right after the '\r', before the '\n'
 
 	requestID := "test-req-id-crlf-split-" + time.Now().Format("150405.000000")
-	t.Cleanup(func() { streamBuffers.Delete(requestID) })
 
 	server := &Server{}
 	routerCtx := types.NewRoutingContext(context.Background(), "random", "test-model", "", requestID, "")
@@ -2121,7 +2113,6 @@ func TestHandleResponseBody_SSECarriageReturnSplitAcrossCallbacks(t *testing.T) 
 // line and let the stream continue; only usage extraction for that one line is lost.
 func TestHandleResponseBody_SSELineExceedsBufferLimit(t *testing.T) {
 	requestID := "test-req-id-oversized-line-" + time.Now().Format("150405.000000")
-	t.Cleanup(func() { streamBuffers.Delete(requestID) })
 
 	server := &Server{}
 	routerCtx := types.NewRoutingContext(context.Background(), "random", "test-model", "", requestID, "")
@@ -2494,10 +2485,6 @@ func TestHandleResponseBody_ContinuousUsageStatsFinalizesAtStreamEnd(t *testing.
 			server := &Server{ratelimiter: mockRL}
 
 			requestID := "test-req-continuous-usage-" + tt.name + "-" + time.Now().Format("150405.000000")
-			t.Cleanup(func() {
-				streamBuffers.Delete(requestID)
-				streamUsage.Delete(requestID)
-			})
 			routerCtx := types.NewRoutingContext(context.Background(), "random", "m", "", requestID, "test-user")
 			routerCtx.ReqPath = PathChatCompletions
 			routerCtx.RequestTime = time.Now()
@@ -2523,8 +2510,7 @@ func TestHandleResponseBody_ContinuousUsageStatsFinalizesAtStreamEnd(t *testing.
 				assert.Equal(t, final, usage)
 			}
 			mockRL.AssertExpectations(t)
-			_, pending := streamUsage.Load(requestID)
-			assert.False(t, pending, "the running usage is dropped once the request is finalized")
+			assert.False(t, hasBufferFor(&streamUsage, requestID), "the running usage is dropped once the request is finalized")
 		})
 	}
 }
@@ -2803,14 +2789,14 @@ func TestHandleResponseBody_ReusesPassThroughPerStream(t *testing.T) {
 
 	st1 := makeState("stream-reuse-1")
 	defer func() {
-		streamBuffers.Delete(st1.requestID)
-		streamUsage.Delete(st1.requestID)
+		streamBuffers.Delete(st1.routerCtx.TrackerKey())
+		streamUsage.Delete(st1.routerCtx.TrackerKey())
 		st1.routerCtx.Delete()
 	}()
 	st2 := makeState("stream-reuse-2")
 	defer func() {
-		streamBuffers.Delete(st2.requestID)
-		streamUsage.Delete(st2.requestID)
+		streamBuffers.Delete(st2.routerCtx.TrackerKey())
+		streamUsage.Delete(st2.routerCtx.TrackerKey())
 		st2.routerCtx.Delete()
 	}()
 
@@ -2840,8 +2826,8 @@ func TestHandleResponseBody_ReusesPassThroughPerStream(t *testing.T) {
 	// Direct callers of the exported HandleResponseBody get fresh empty responses with nil HeaderMutation.
 	directCtx := types.NewRoutingContext(context.Background(), "", "test-model", "", "direct-call", "")
 	defer func() {
-		streamBuffers.Delete("direct-call")
-		streamUsage.Delete("direct-call")
+		streamBuffers.Delete(directCtx.TrackerKey())
+		streamUsage.Delete(directCtx.TrackerKey())
 		directCtx.Delete()
 	}()
 	d1, _, _ := server.HandleResponseBody(context.Background(), directCtx, "direct-call", deltaReq("1"), utils.User{}, 0, "test-model", true, false)
@@ -2854,7 +2840,7 @@ func TestHandleResponseBody_ReusesPassThroughPerStream(t *testing.T) {
 	nonStreamSt.stream = false
 	nonStreamSt.routerCtx.Stream = false
 	defer func() {
-		requestBuffers.Delete(nonStreamSt.requestID)
+		requestBuffers.Delete(nonStreamSt.routerCtx.TrackerKey())
 		nonStreamSt.routerCtx.Delete()
 	}()
 	part1 := &extProcPb.ProcessingRequest{
@@ -2882,7 +2868,7 @@ func TestHandleResponseBody_ReusesPassThroughPerStream(t *testing.T) {
 		oversizeSt.stream = false
 		oversizeSt.routerCtx.Stream = false
 		defer func() {
-			requestBuffers.Delete(oversizeSt.requestID)
+			requestBuffers.Delete(oversizeSt.routerCtx.TrackerKey())
 			oversizeSt.routerCtx.Delete()
 		}()
 		bigChunk := &extProcPb.ProcessingRequest{
@@ -2906,8 +2892,7 @@ func TestHandleResponseBody_ReusesPassThroughPerStream(t *testing.T) {
 		require.NoError(t, err)
 		assert.Same(t, or1, orFinal, "final oversize pass-through chunk must reuse the stream pass-through response")
 		assert.True(t, oversizeSt.completed)
-		_, stillBuffered := requestBuffers.Load(oversizeSt.requestID)
-		assert.False(t, stillBuffered, "final oversize pass-through chunk must clean up requestBuffers")
+		assert.False(t, hasBufferFor(&requestBuffers, oversizeSt.requestID), "final oversize pass-through chunk must clean up requestBuffers")
 	}()
 
 	// Single-chunk non-streaming responses that emit usage headers must leave
@@ -2916,7 +2901,7 @@ func TestHandleResponseBody_ReusesPassThroughPerStream(t *testing.T) {
 	singleSt.stream = false
 	singleSt.routerCtx.Stream = false
 	defer func() {
-		requestBuffers.Delete(singleSt.requestID)
+		requestBuffers.Delete(singleSt.routerCtx.TrackerKey())
 		singleSt.routerCtx.Delete()
 	}()
 	singleChunk := &extProcPb.ProcessingRequest{
@@ -3002,7 +2987,7 @@ func TestRoutingContext_RespError(t *testing.T) {
 		midCtx := types.NewRoutingContext(context.Background(), "random", "m1", "", "req-mid", "")
 		defer midCtx.Delete()
 		midCtx.ReqPath = PathChatCompletions
-		t.Cleanup(func() { requestBuffers.Delete("req-mid") })
+		defer requestBuffers.Delete(midCtx.TrackerKey())
 		var slot *extProcPb.ProcessingResponse
 		midReq := &extProcPb.ProcessingRequest{
 			Request: &extProcPb.ProcessingRequest_ResponseBody{
@@ -3085,4 +3070,67 @@ func TestRoutingContext_RespError(t *testing.T) {
 			},
 		}))
 	})
+}
+
+// TestResponseBuffers_SharedTraceparent covers concurrent requests of one trace, such as an
+// agent's fan-out. Their request ID is the client's trace ID, so it is the same for both, and
+// their interleaved response chunks must still be reassembled and metered separately.
+func TestResponseBuffers_SharedTraceparent(t *testing.T) {
+	const traceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+
+	openRequest := func(t *testing.T, s *Server, spanID string, stream bool) *processState {
+		st := &processState{ctx: context.Background(), requestID: spanID, rootSpan: trace.SpanFromContext(context.Background())}
+		_, err := s.handleProcessingRequest(st, &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_RequestHeaders{
+			RequestHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+				{Key: ":path", RawValue: []byte(PathChatCompletions)},
+				{Key: HeaderTraceParent, RawValue: []byte("00-" + traceID + "-" + spanID + "-01")},
+			}}},
+		}})
+		require.NoError(t, err)
+		require.Equal(t, traceID, st.requestID)
+		t.Cleanup(st.routerCtx.Delete)
+		st.model, st.stream = "m", stream
+		st.routerCtx.Model, st.routerCtx.Stream = "m", stream
+		return st
+	}
+
+	for _, tt := range []struct {
+		name   string
+		stream bool
+		format string
+	}{
+		{"non-streaming", false, `{"model":"m","usage":{"prompt_tokens":%d,"completion_tokens":1}}`},
+		{"streaming", true, `data: {"choices":[],"usage":{"prompt_tokens":%d,"completion_tokens":1}}` + "\n\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			mc := &MockCache{}
+			s := &Server{cache: mc}
+			first := openRequest(t, s, "00f067aa0ba902b7", tt.stream)
+			second := openRequest(t, s, "00f067aa0ba902b8", tt.stream)
+			mc.On("DoneRequestTrace", first.routerCtx, traceID, "m", int64(10), int64(1), mock.Anything).Return().Once()
+			mc.On("DoneRequestTrace", second.routerCtx, traceID, "m", int64(500), int64(1), mock.Anything).Return().Once()
+
+			firstBody, secondBody := fmt.Sprintf(tt.format, 10), fmt.Sprintf(tt.format, 500)
+			const split = 25
+			for _, step := range []struct {
+				st   *processState
+				body string
+				end  bool
+			}{
+				{first, firstBody[:split], false},
+				{second, secondBody[:split], false},
+				{first, firstBody[split:], true},
+				{second, secondBody[split:], true},
+			} {
+				resp, err := s.handleProcessingRequest(step.st, &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_ResponseBody{
+					ResponseBody: &extProcPb.HttpBody{Body: []byte(step.body), EndOfStream: step.end},
+				}})
+				require.NoError(t, err)
+				assert.Nil(t, resp.GetImmediateResponse(), "a healthy response must not become a gateway error")
+				assert.Equal(t, step.end, step.st.completed)
+			}
+			mc.AssertExpectations(t)
+			assert.False(t, HasRequestBuffers(traceID))
+		})
+	}
 }

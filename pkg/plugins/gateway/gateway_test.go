@@ -317,7 +317,6 @@ func TestProcess_CleansRequestBufferOnExitBeforeResponseEnd(t *testing.T) {
 	mc.On("ListPodsByModel", mock.Anything).Return(pods, nil)
 
 	const requestID = "4bf92f3577b34da6a3ce929d0e0e4736"
-	requestBuffers.Delete(requestID)
 
 	srv := &mockProcessServer{ctx: context.Background()}
 	req := &extProcPb.ProcessingRequest{}
@@ -352,7 +351,9 @@ func TestProcess_CleansRequestBufferOnExitBeforeResponseEnd(t *testing.T) {
 		}
 		recvCount++
 	}).Times(3)
-	srv.On("Recv").Return((*extProcPb.ProcessingRequest)(nil), io.EOF).Once()
+	srv.On("Recv").Return((*extProcPb.ProcessingRequest)(nil), io.EOF).Run(func(args mock.Arguments) {
+		assert.True(t, hasBufferFor(&requestBuffers, requestID), "the partial body should be held until Process exits")
+	}).Once()
 	srv.On("Send", mock.Anything).Return(nil)
 
 	s := newProcessTestServer(openShutdownCh(), mc)
@@ -360,8 +361,7 @@ func TestProcess_CleansRequestBufferOnExitBeforeResponseEnd(t *testing.T) {
 	err := s.Process(srv)
 
 	assert.Equal(t, io.EOF, err)
-	_, ok := requestBuffers.Load(requestID)
-	assert.False(t, ok, "expected request buffer to be removed when Process exits before response end")
+	assert.False(t, HasRequestBuffers(requestID), "expected request buffer to be removed when Process exits before response end")
 
 	srv.AssertExpectations(t)
 	mc.AssertExpectations(t)
@@ -386,11 +386,6 @@ func TestProcess_CleansStreamUsageWhenStreamIsCutOff(t *testing.T) {
 	mc.On("ListPodsByModel", mock.Anything).Return(pods, nil)
 
 	const requestID = "5ce92f3577b34da6a3ce929d0e0e4737"
-	t.Cleanup(func() {
-		requestBuffers.Delete(requestID)
-		streamBuffers.Delete(requestID)
-		streamUsage.Delete(requestID)
-	})
 
 	srv := &mockProcessServer{ctx: context.Background()}
 	req := &extProcPb.ProcessingRequest{}
@@ -427,11 +422,8 @@ func TestProcess_CleansStreamUsageWhenStreamIsCutOff(t *testing.T) {
 	}).Times(3)
 	// The client goes away before the stream ends.
 	srv.On("Recv").Return((*extProcPb.ProcessingRequest)(nil), io.EOF).Run(func(args mock.Arguments) {
-		_, kept := streamUsage.Load(requestID)
-		assert.True(t, kept, "the running usage should be held until the stream ends")
-		_, requestBuffered := requestBuffers.Load(requestID)
-		_, streamBuffered := streamBuffers.Load(requestID)
-		assert.True(t, !requestBuffered && !streamBuffered && HasRequestBuffers(requestID),
+		assert.True(t, hasBufferFor(&streamUsage, requestID), "the running usage should be held until the stream ends")
+		assert.True(t, !hasBufferFor(&requestBuffers, requestID) && !hasBufferFor(&streamBuffers, requestID) && HasRequestBuffers(requestID),
 			"HasRequestBuffers should report the running usage on its own")
 	}).Once()
 	srv.On("Send", mock.Anything).Return(nil)
@@ -4969,7 +4961,7 @@ func TestPerfResponseCapture_StreamingAndNonStreamingFourEndpointsAndEngineMetri
 	t.Run("non-streaming OpenAI chat with cached_tokens and vLLM metrics", func(t *testing.T) {
 		body := []byte(`{"model":"m1","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120,"prompt_tokens_details":{"cached_tokens":60}},"metrics":{"queue_time_ms":4.5,"time_to_first_token_ms":35.5,"generation_time_ms":190.0,"mean_itl_ms":10.0}}`)
 		var cap perfResponseCapture
-		_, complete, pt, ct, _ := processLanguageResponseWithPassThrough("req-ns-chat", &extProcPb.ProcessingRequest_ResponseBody{
+		_, complete, pt, ct, _ := processLanguageResponseWithPassThrough("req-ns-chat", "req-ns-chat", &extProcPb.ProcessingRequest_ResponseBody{
 			ResponseBody: &extProcPb.HttpBody{Body: body, EndOfStream: true},
 		}, nil, &cap)
 		require.False(t, complete)
@@ -4994,7 +4986,7 @@ func TestPerfResponseCapture_StreamingAndNonStreamingFourEndpointsAndEngineMetri
 	t.Run("non-streaming Anthropic messages disjoint cache fields", func(t *testing.T) {
 		body := []byte(`{"id":"msg_1","type":"message","model":"claude-3","usage":{"input_tokens":15,"cache_creation_input_tokens":25,"cache_read_input_tokens":80,"output_tokens":12}}`)
 		var cap perfResponseCapture
-		_, _, pt, ct, _ := processLanguageResponseWithPassThrough("req-ns-anth", &extProcPb.ProcessingRequest_ResponseBody{
+		_, _, pt, ct, _ := processLanguageResponseWithPassThrough("req-ns-anth", "req-ns-anth", &extProcPb.ProcessingRequest_ResponseBody{
 			ResponseBody: &extProcPb.HttpBody{Body: body, EndOfStream: true},
 		}, nil, &cap)
 		require.Equal(t, int64(15), pt) // TokenUsage unchanged for existing TPM accounting
@@ -5009,7 +5001,7 @@ func TestPerfResponseCapture_StreamingAndNonStreamingFourEndpointsAndEngineMetri
 	t.Run("streaming Anthropic message_start carries cached_tokens across message_delta", func(t *testing.T) {
 		var cap perfResponseCapture
 		chunk1 := []byte("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-3\",\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":30,\"cache_read_input_tokens\":60,\"output_tokens\":0}}}\n\n")
-		_, final, errResp := processStreamingResponseWithCapture("req-sse-anth", chunk1, false, &cap)
+		_, final, errResp := processStreamingResponseWithCapture("req-sse-anth", "req-sse-anth", chunk1, false, &cap)
 		require.Nil(t, errResp)
 		require.False(t, final)
 		require.True(t, cap.hasCachedTokens)
@@ -5018,7 +5010,7 @@ func TestPerfResponseCapture_StreamingAndNonStreamingFourEndpointsAndEngineMetri
 		require.Equal(t, int64(30), cap.cacheCreationTokens)
 
 		chunk2 := []byte("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":14}}\n\n")
-		usage, final, errResp := processStreamingResponseWithCapture("req-sse-anth", chunk2, true, &cap)
+		usage, final, errResp := processStreamingResponseWithCapture("req-sse-anth", "req-sse-anth", chunk2, true, &cap)
 		require.Nil(t, errResp)
 		require.True(t, final)
 		require.Equal(t, int64(10), usage.PromptTokens)
@@ -5033,7 +5025,7 @@ func TestPerfResponseCapture_StreamingAndNonStreamingFourEndpointsAndEngineMetri
 	t.Run("streaming Responses API response.completed with input_tokens_details.cached_tokens and response.metrics", func(t *testing.T) {
 		var cap perfResponseCapture
 		chunk := []byte("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":90,\"output_tokens\":15,\"input_tokens_details\":{\"cached_tokens\":45}},\"metrics\":{\"queue_time_ms\":3.2,\"time_to_first_token_ms\":21.5,\"generation_time_ms\":140.0,\"mean_itl_ms\":10.0}}}\n\n")
-		usage, final, errResp := processStreamingResponseWithCapture("req-sse-resp", chunk, true, &cap)
+		usage, final, errResp := processStreamingResponseWithCapture("req-sse-resp", "req-sse-resp", chunk, true, &cap)
 		require.Nil(t, errResp)
 		require.True(t, final)
 		require.Equal(t, int64(90), usage.PromptTokens)
@@ -5054,19 +5046,19 @@ func TestPerfResponseCapture_StreamingAndNonStreamingFourEndpointsAndEngineMetri
 	t.Run("streaming standalone metrics chunk survives subsequent usage chunk and prose mentions ignored", func(t *testing.T) {
 		var cap perfResponseCapture
 		proseChunk := []byte("data: {\"choices\":[{\"delta\":{\"content\":\"see \\\"metrics\\\": in docs\"}}]}\n\n")
-		_, final, errResp := processStreamingResponseWithCapture("req-sse-metrics", proseChunk, false, &cap)
+		_, final, errResp := processStreamingResponseWithCapture("req-sse-metrics", "req-sse-metrics", proseChunk, false, &cap)
 		require.Nil(t, errResp)
 		require.False(t, final)
 		require.False(t, cap.hasEngineNative)
 
 		metricsChunk := []byte("data: {\"choices\":[],\"metrics\":{\"queue_time_ms\":6.0,\"time_to_first_token_ms\":24.0,\"generation_time_ms\":80.0,\"mean_itl_ms\":null}}\n\n")
-		_, final, errResp = processStreamingResponseWithCapture("req-sse-metrics", metricsChunk, false, &cap)
+		_, final, errResp = processStreamingResponseWithCapture("req-sse-metrics", "req-sse-metrics", metricsChunk, false, &cap)
 		require.Nil(t, errResp)
 		require.False(t, final)
 		require.True(t, cap.hasEngineNative)
 
 		usageChunk := []byte("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":10}}}\n\n")
-		usage, final, errResp := processStreamingResponseWithCapture("req-sse-metrics", usageChunk, true, &cap)
+		usage, final, errResp := processStreamingResponseWithCapture("req-sse-metrics", "req-sse-metrics", usageChunk, true, &cap)
 		require.Nil(t, errResp)
 		require.True(t, final)
 		require.Equal(t, int64(40), usage.PromptTokens)
@@ -5082,14 +5074,14 @@ func TestPerfResponseCapture_StreamingAndNonStreamingFourEndpointsAndEngineMetri
 
 	t.Run("disabled capture nil is safe no-op for streaming and non-streaming", func(t *testing.T) {
 		nsBody := []byte(`{"model":"m1","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":4}},"metrics":{"queue_time_ms":1.0}}`)
-		_, _, pt, ct, _ := processLanguageResponseWithPassThrough("req-nil-ns", &extProcPb.ProcessingRequest_ResponseBody{
+		_, _, pt, ct, _ := processLanguageResponseWithPassThrough("req-nil-ns", "req-nil-ns", &extProcPb.ProcessingRequest_ResponseBody{
 			ResponseBody: &extProcPb.HttpBody{Body: nsBody, EndOfStream: true},
 		}, nil, nil)
 		require.Equal(t, int64(10), pt)
 		require.Equal(t, int64(5), ct)
 
 		sseChunk := []byte("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":4}},\"metrics\":{\"queue_time_ms\":1.0}}\n\n")
-		usage, final, errResp := processStreamingResponseWithCapture("req-nil-sse", sseChunk, true, nil)
+		usage, final, errResp := processStreamingResponseWithCapture("req-nil-sse", "req-nil-sse", sseChunk, true, nil)
 		require.Nil(t, errResp)
 		require.True(t, final)
 		require.Equal(t, int64(10), usage.PromptTokens)
@@ -5099,7 +5091,7 @@ func TestPerfResponseCapture_StreamingAndNonStreamingFourEndpointsAndEngineMetri
 	t.Run("metrics-only malformed SSE chunk must not fail client stream with 500", func(t *testing.T) {
 		var cap perfResponseCapture
 		malformedChunk := []byte("data: debug \"metrics\": not-json\n\n")
-		_, final, errResp := processStreamingResponseWithCapture("req-metrics-malformed", malformedChunk, false, &cap)
+		_, final, errResp := processStreamingResponseWithCapture("req-metrics-malformed", "req-metrics-malformed", malformedChunk, false, &cap)
 		require.Nil(t, errResp)
 		require.False(t, final)
 		require.False(t, cap.hasEngineNative)
@@ -5108,7 +5100,7 @@ func TestPerfResponseCapture_StreamingAndNonStreamingFourEndpointsAndEngineMetri
 	t.Run("OpenAI cached_tokens with coexisting null Anthropic cache fields stays inclusive", func(t *testing.T) {
 		body := []byte(`{"model":"m1","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":40},"cache_creation_input_tokens":null,"cache_read_input_tokens":null}}`)
 		var cap perfResponseCapture
-		_, _, pt, ct, _ := processLanguageResponseWithPassThrough("req-coexist-null", &extProcPb.ProcessingRequest_ResponseBody{
+		_, _, pt, ct, _ := processLanguageResponseWithPassThrough("req-coexist-null", "req-coexist-null", &extProcPb.ProcessingRequest_ResponseBody{
 			ResponseBody: &extProcPb.HttpBody{Body: body, EndOfStream: true},
 		}, nil, &cap)
 		require.Equal(t, int64(100), pt)
@@ -5122,7 +5114,7 @@ func TestPerfResponseCapture_StreamingAndNonStreamingFourEndpointsAndEngineMetri
 		for _, raw := range []string{"12.5", "1e308", "99999999999999999999999", `"bad"`, "true"} {
 			body := []byte(`{"model":"m1","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":` + raw + `}}}`)
 			var cap perfResponseCapture
-			_, _, _, _, _ = processLanguageResponseWithPassThrough("req-bad-num-"+raw, &extProcPb.ProcessingRequest_ResponseBody{
+			_, _, _, _, _ = processLanguageResponseWithPassThrough("req-bad-num-"+raw, "req-bad-num-"+raw, &extProcPb.ProcessingRequest_ResponseBody{
 				ResponseBody: &extProcPb.HttpBody{Body: body, EndOfStream: true},
 			}, nil, &cap)
 			require.True(t, cap.hasCachedTokens, "raw=%s", raw)

@@ -541,9 +541,10 @@ func (s *Server) handleVideoJobResponseBody(ctx context.Context, requestID strin
 		return nil, false, false
 	}
 
-	// Same requestBuffers map as processLanguageResponse; a given requestID only
+	// Same requestBuffers map as processLanguageResponse; a given request only
 	// ever takes one of those paths.
-	buf, _ := requestBuffers.LoadOrStore(requestID, &bytes.Buffer{})
+	bufferKey := routerCtx.TrackerKey()
+	buf, _ := requestBuffers.LoadOrStore(bufferKey, &bytes.Buffer{})
 	buffer := buf.(*bytes.Buffer)
 	buffer.Write(b.ResponseBody.GetBody())
 
@@ -553,7 +554,7 @@ func (s *Server) handleVideoJobResponseBody(ctx context.Context, requestID strin
 		// on the wire. Envoy emits the accumulated, rewritten body at EndOfStream.
 		return videoJobBodyResponse(nil), false, true
 	}
-	requestBuffers.Delete(requestID)
+	requestBuffers.Delete(bufferKey)
 	body := buffer.Bytes()
 
 	if method == http.MethodPost {
