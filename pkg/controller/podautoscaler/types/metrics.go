@@ -181,26 +181,42 @@ func (tw *TimeWindow) Record(timestamp time.Time, value float64) {
 	bucket := timestamp.UnixNano() / int64(tw.granularity)
 	tw.buckets[bucket] = value
 
-	// Clean old buckets
-	cutoff := timestamp.Add(-tw.duration).UnixNano() / int64(tw.granularity)
-	for b := range tw.buckets {
-		if b < cutoff {
-			delete(tw.buckets, b)
+	tw.expireLocked(timestamp, true)
+}
+
+// Expire removes buckets older than the window duration at now.
+func (tw *TimeWindow) Expire(now time.Time) {
+	tw.mu.Lock()
+	defer tw.mu.Unlock()
+
+	tw.expireLocked(now, false)
+}
+
+func (tw *TimeWindow) expireLocked(now time.Time, forceRebuild bool) {
+	cutoff := now.Add(-tw.duration).UnixNano() / int64(tw.granularity)
+	deleted := false
+	for bucket := range tw.buckets {
+		if bucket < cutoff {
+			delete(tw.buckets, bucket)
+			deleted = true
 		}
 	}
 
-	// Update values slice in time order for deterministic behavior
+	if !deleted && !forceRebuild {
+		return
+	}
+
 	bucketKeys := make([]int64, 0, len(tw.buckets))
-	for b := range tw.buckets {
-		bucketKeys = append(bucketKeys, b)
+	for bucket := range tw.buckets {
+		bucketKeys = append(bucketKeys, bucket)
 	}
 	sort.Slice(bucketKeys, func(i, j int) bool {
 		return bucketKeys[i] < bucketKeys[j]
 	})
 
-	tw.values = make([]float64, 0, len(tw.buckets))
-	for _, b := range bucketKeys {
-		tw.values = append(tw.values, tw.buckets[b])
+	tw.values = make([]float64, 0, len(bucketKeys))
+	for _, bucket := range bucketKeys {
+		tw.values = append(tw.values, tw.buckets[bucket])
 	}
 }
 
