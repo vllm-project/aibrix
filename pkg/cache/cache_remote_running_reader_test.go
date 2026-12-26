@@ -1568,3 +1568,34 @@ func (c *fakeClock) advance(d time.Duration) { c.nanos.Add(int64(d)) }
 func approxRunning(store *Store, pod *v1.Pod) int64 {
 	return store.GetPodsRunningRequestsApprox([]*v1.Pod{pod})[utils.GeneratePodKey(pod.Namespace, pod.Name)]
 }
+
+func TestFreshRunningCountsRequiresEveryRemoteEntry(t *testing.T) {
+	u := newReaderUnderTest(t)
+	pods := []*v1.Pod{addTestReadyMetaPod(t, u.store, "a"), addTestReadyMetaPod(t, u.store, "b")}
+	a := utils.GeneratePodKey(testNamespace, "a")
+	b := utils.GeneratePodKey(testNamespace, "b")
+	meta, _ := u.store.metaPods.Load(a)
+	atomic.StoreInt32(&meta.runningRequests, 4)
+	const age = 100 * time.Millisecond
+	now := u.clk.now()
+	u.reader.publish(a, 2, now)
+	counts, _, _, ok := u.store.FreshRunningCounts(pods, age)
+	require.False(t, ok, "unread is not a remote zero")
+	require.Nil(t, counts)
+
+	u.clk.advance(age)
+	u.reader.publish(b, 0, u.clk.now())
+	counts, low, high, ok := u.store.FreshRunningCounts(pods, age)
+	require.True(t, ok)
+	require.Equal(t, map[string]int64{a: 6, b: 0}, counts)
+	require.Equal(t, int64(0), low)
+	require.Equal(t, int64(6), high)
+
+	u.clk.advance(time.Nanosecond)
+	_, _, _, ok = u.store.FreshRunningCounts(pods, age)
+	require.False(t, ok, "one stale entry invalidates the set")
+	u.reader.publish(a, 2, u.clk.now())
+	meta.readySince.Store(u.clk.now().UnixNano() + 1)
+	_, _, _, ok = u.store.FreshRunningCounts(pods, age)
+	require.False(t, ok, "remote sample predates readiness")
+}

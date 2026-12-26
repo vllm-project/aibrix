@@ -104,6 +104,7 @@ type Server struct {
 	modelListMode     ModelListMode
 	verifyModelList   bool
 	routerManager     *routing.RouterManager
+	skipBalancedRead  bool
 	inFlightObserver  func(int)
 	wakeRequester     modelclaim.ModelWakeRequester
 	httpServer        *http.Server
@@ -437,6 +438,7 @@ func NewServerWithOptions(redisClient *redis.Client, client kubernetes.Interface
 		modelListMode:       mode,
 		verifyModelList:     options.VerifyModelList,
 		routerManager:       routerManager,
+		skipBalancedRead:    utils.LoadEnvBool("AIBRIX_ROUTING_SKIP_REDIS_WHEN_BALANCED", false),
 		inFlightObserver:    options.InFlightObserver,
 		wakeRequester:       modelclaim.NewRuntimeModelWakeRequester(nil, modelclaim.DefaultModelClaimRuntimePort, client),
 		httprouteCacheTTL:   httpRouteCacheTTL(),
@@ -1065,6 +1067,30 @@ func (s *Server) sendProcessingResponse(srv extProcPb.ExternalProcessor_ProcessS
 	return nil
 }
 
+type freshRunningCountProvider interface {
+	FreshRunningCounts([]*v1.Pod, time.Duration) (map[string]int64, int64, int64, bool)
+}
+
+// Only prime an uncapped decision. The gate, scorers and tie-breakers then
+// share the same estimates. On a miss the gate performs its usual live read.
+func (s *Server) primeBalancedCounts(ctx *types.RoutingContext, pods []*v1.Pod) {
+	if len(pods) < 2 || replicaInflightLimit(ctx) > 0 {
+		return
+	}
+	provider, ok := s.cache.(freshRunningCountProvider)
+	if !ok {
+		return
+	}
+	counts, low, high, fresh := provider.FreshRunningCounts(pods, 100*time.Millisecond)
+	if !fresh || len(counts) != len(pods) || high-low > max(int64(2), low/10) {
+		return
+	}
+	// Use the normal first-read path so a previously published snapshot wins.
+	_, _ = ctx.RunningRequests(pods, func([]*v1.Pod) (map[string]int64, error) {
+		return counts, nil
+	})
+}
+
 func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingContext, pods types.PodList, externalFilterExpr string) (string, error) {
 	var span trace.Span
 	ctx, span = tracer.Start(ctx, "process.select_target_pod")
@@ -1208,7 +1234,10 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 		//
 		// The gate does not depend on the pod blacklist and runs with it on or off. Pods the
 		// blacklist excluded are already out of readyPods here, and the gate narrows what is
-		// left from the live counts, exactly as it does without a blacklist.
+		// left from the decision's counts, exactly as it does without a blacklist.
+		if s.skipBalancedRead {
+			s.primeBalancedCounts(routeCtx, readyPods)
+		}
 		readyPods = routing.ApplyLoadImbalanceGate(routeCtx, s.cache, readyPods)
 	}
 

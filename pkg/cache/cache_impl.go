@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/vllm-project/aibrix/pkg/metrics"
 	"github.com/vllm-project/aibrix/pkg/types"
@@ -321,6 +322,45 @@ func (c *Store) runningRequestsWithLocalFallback(pods []*v1.Pod, counts map[stri
 		}
 	}
 	return counts
+}
+
+// FreshRunningCounts returns local plus remote counts and their range in one pass.
+// Unlike the scout estimate, it rejects the whole set on a missing or old remote
+// entry. A local-only fallback could make a busy pod look idle.
+func (c *Store) FreshRunningCounts(pods []*v1.Pod, maxAge time.Duration) (counts map[string]int64, low, high int64, ok bool) {
+	reader := c.remoteRunningReader.Load()
+	if reader == nil || len(pods) == 0 {
+		return nil, 0, 0, false
+	}
+	now := c.now()
+	maxAge = min(maxAge, reader.maxAge)
+	low = math.MaxInt64
+	for _, pod := range pods {
+		if pod == nil {
+			return nil, 0, 0, false
+		}
+		key := utils.GeneratePodKey(pod.Namespace, pod.Name)
+		entry, found := reader.entries.Load(key)
+		if !found || now.Sub(entry.readAt) > maxAge {
+			return nil, 0, 0, false
+		}
+		meta, found := c.metaPods.Load(key)
+		// A replacement can reuse the previous pod's namespace/name.
+		if !found || meta.Pod == nil || meta.Pod.UID != pod.UID || meta.readySince.Load() > entry.readAt.UnixNano() {
+			return nil, 0, 0, false
+		}
+		count := addSaturatedInt64(int64(atomic.LoadInt32(&meta.runningRequests)), entry.count)
+		if count < 0 {
+			return nil, 0, 0, false
+		}
+		if counts == nil {
+			counts = make(map[string]int64, len(pods))
+		}
+		counts[key] = count
+		low = min(low, count)
+		high = max(high, count)
+	}
+	return counts, low, high, true
 }
 
 // GetPodsRunningRequestsApprox implements ApproxRunningRequestsProvider: the local atomic plus

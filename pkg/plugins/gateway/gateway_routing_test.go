@@ -35,6 +35,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
@@ -1246,4 +1247,69 @@ func readRESPCommand(reader *bufio.Reader) ([]string, error) {
 		command = append(command, string(payload[:size]))
 	}
 	return command, nil
+}
+
+type balancedReadTestCache struct {
+	cache.Cache
+	low, high int64
+	fresh     bool
+}
+
+func (c *balancedReadTestCache) FreshRunningCounts(_ []*v1.Pod, _ time.Duration) (map[string]int64, int64, int64, bool) {
+	return map[string]int64{"ns/a": c.low, "ns/b": c.high}, c.low, c.high, c.fresh
+}
+
+func TestSelectTargetPodBalancedRunningCounts(t *testing.T) {
+	mr := miniredis.RunT(t)
+	reads := &fleetReadCounter{}
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr(), Dialer: reads.dial})
+	t.Cleanup(func() { _ = client.Close() })
+	require.NoError(t, client.Ping(context.Background()).Err())
+	var pods []*v1.Pod
+	for i, name := range []string{"a", "b"} {
+		pods = append(pods, &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns"},
+			Status: v1.PodStatus{
+				PodIP:      fmt.Sprintf("10.0.0.%d", i+1),
+				Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+			},
+		})
+	}
+	store := cache.InitWithPods(cache.New(client, nil, nil), pods, "m")
+	t.Cleanup(store.Close)
+	c := &balancedReadTestCache{Cache: store}
+	rm := routing.NewRouterManagerWithCache(store)
+	rm.Init()
+	s := &Server{cache: c, routerManager: rm}
+	for _, tc := range []struct {
+		name      string
+		enabled   bool
+		fresh     bool
+		low, high int64
+		limit     int64
+		wantReads int
+	}{
+		{"disabled", false, true, 10, 10, 0, 1},
+		{"absolute boundary", true, true, 0, 2, 0, 0},
+		{"absolute skew", true, true, 0, 3, 0, 1},
+		{"relative boundary", true, true, 50, 55, 0, 0},
+		{"relative skew", true, true, 50, 56, 0, 1},
+		{"incomplete", true, false, 10, 10, 0, 1},
+		{"capped", true, true, 10, 10, 100, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s.skipBalancedRead = tc.enabled
+			c.low, c.high, c.fresh = tc.low, tc.high, tc.fresh
+			ctx := types.NewRoutingContext(context.Background(), least.RouterLeastRequest, "m", "hello", tc.name, "")
+			t.Cleanup(ctx.Delete)
+			ctx.ConfigProfile = &types.ResolvedConfigProfile{RequestsInflight: tc.limit}
+			before := reads.count.Load()
+			addr, err := s.selectTargetPod(context.Background(), ctx, &utils.PodArray{Pods: pods}, "")
+			require.NoError(t, err)
+			require.NotEmpty(t, addr)
+			require.EqualValues(t, tc.wantReads, reads.count.Load()-before)
+			_, cached := ctx.CachedRunningRequests(pods)
+			require.False(t, cached, "a snapshot must not survive its routing decision")
+		})
+	}
 }
