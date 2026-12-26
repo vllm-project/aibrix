@@ -1,0 +1,152 @@
+---
+title: "Model Warmup"
+---
+
+<span id="model-warmup" />
+
+<span id="id1" />
+
+<div className="admonition warning">
+<p className="admonition-title">警告</p>
+
+ModelWarmup 是实验性功能，其 API 和行为在后续版本中可能发生变化。
+
+</div>
+
+`ModelWarmup` 在选定的 Kubernetes 节点上支持有限的 `Once` 生命周期和长期运行的 `Continuous` 生命周期。资源可以仅包含镜像、仅包含自定义操作，也可以将二者组合：镜像条目会让容器运行时拉取镜像并运行一条可安全结束的命令；自定义操作可以检查节点或下载制品；组合操作则同时完成这两项工作。它不会启动推理引擎，也不会用作工作负载门禁。
+
+[![ModelWarmup 在每个选中的节点上运行固定到该节点的 Job，预加载镜像并下载模型制品](/images/docs/modelwarmup-overview.png)](/images/docs/modelwarmup-overview.png)
+
+## 工作流程与数据流 [#workflow-and-data-flow]
+
+```mermaid
+
+        flowchart LR
+   CR[ModelWarmup CR] --> T[Resolve explicit nodes and selectors]
+   T --> R[Calculate Job-template revision]
+   R --> I[Run custom init containers sequentially]
+   I --> C[Run image and custom regular containers]
+   C --> A[Aggregate per-node Job results in status]
+   A --> OK[Succeeded, Failed, or Degraded]
+```
+
+每个目标都会收到一个固定到该节点的 Job。自定义 init 容器按声明顺序运行。它们成功后，由控制器生成的镜像容器和 `custom.containers` 都作为普通容器运行，并且可以并发执行。只有所有容器都成功终止，该节点的 Job 才会成功。`status` 仍是对已生成 Job 的聚合观测，而不是独立的逐容器执行 API。
+
+## 目标选择与执行 [#targeting-and-execution]
+
+目标可以同时使用显式节点名称和非空标签选择器。控制器会取二者的并集并对节点去重。在 `Once` 操作尚未进入终态时，Node 创建和标签事件会加入新匹配的节点。进入 Succeeded、Failed 或 Degraded 状态后，后续节点将被忽略。
+
+`Continuous` 会持续协调当前已授权的目标集合。新匹配的 Node 会获得一个 Job；当 Node 离开选择器范围或授权边界时，其所属 Job 会被删除。覆盖记录通过 Node UID 标识，因此名称相同的替换 Node 仍会重新预热。Node 离开后再次加入时，也会启动新的覆盖周期。
+
+命名空间和目标节点必须具有相同的 `resource-pool.aibrix.ai/name` 标签，并且节点必须通过 `model.aibrix.ai/warmup-enabled=true` 明确加入。控制平面节点会被排除。`parallelism` 限制同时处于活跃状态的 Job 数量，`jobTimeoutSeconds` 从 Job 创建后开始生效。`retryLimit` 和 `ttlSecondsAfterFinished` 分别约束重试和保留行为。
+
+此授权规则同时适用于两种生命周期模式。如果 Namespace 没有非空的资源池标签，匹配的 Node 不会获得授权。`Once` 会报告不可用或未授权的已配置目标，并且进入终态后不会重新打开。`Continuous` 会保持 `Pending`，其 `Ready=False` condition 的 reason 为 `NamespacePoolNotConfigured`；添加或修正标签后，它会自动重新解析当前目标。如果 Node 存在，但名称、资源池标签或 warmup 显式启用设置未能授权这些 Node，Continuous 的 Ready condition 会使用 `TargetsUnavailableOrUnauthorized`。可以使用以下命令检查授权边界两侧：
+
+```bash
+kubectl get namespace <namespace> --show-labels
+kubectl get nodes -L resource-pool.aibrix.ai/name,model.aibrix.ai/warmup-enabled
+```
+
+Continuous 聚合状态只覆盖当前已解析且已授权的集合。如果部分显式名称缺失或未获授权，而其他目标能够解析，这些名称会从 `desiredNodes` 中排除，也不会阻止进入 `Ready`；这与 Once 不同，Once 会将它们报告为失败目标。当报告的目标数量小于配置列表时，请检查显式名称和授权标签。
+
+对于 `Continuous`，`retryLimit` 仍控制单个 Kubernetes Job 内部的重试。`continuousRetryLimit` 控制终态失败后允许创建的额外 Job 数量，`continuousRetryIntervalSeconds` 控制这些尝试之间的固定间隔，范围为 1 秒到 604800 秒（7 天）。重试预算耗尽后会停止自动重试。显式删除保留的失败 Job 会启动一个新的有限重试周期。
+
+成功的 Continuous Job 会作为逐 Node 覆盖记录保留，并且不能使用 `ttlSecondsAfterFinished`。删除保留的成功 Job 表示请求重新执行。`Ready` 表示所有当前目标均已成功；`lastConvergedTime` 记录最近一次进入 Ready 的时间，而 `completionTime` 始终不设置。即使聚合计数覆盖更大的目标集合，pending、running 和 failed 目标详情仍保持有界。每个当前目标会保留一个 Job 及其已完成的 Pod，因此包含 1,000 个 Node 的 Continuous 预热大约会保留 1,000 个 Job 和 1,000 个 Pod，并可能占用 Namespace 的对象或 Pod 配额。
+
+ModelWarmup 不会根据目标 Node 推断容忍度。带有 `NoSchedule` 或 `NoExecute` 污点的 Node 仍遵循常规 Kubernetes 调度策略。仅镜像操作不会请求 GPU，而自定义容器可以显式请求 `nvidia.com/gpu` 等设备。
+
+## API 字段 [#api-fields]
+
+`spec.imagePreload.images` 接受镜像、命令、可选参数和拉取策略。每个镜像条目都需要提供一条在镜像拉取完成后可安全退出的命令。`spec.custom` 接受以下 Pod 模板片段：
+
+```yaml
+custom:
+  initContainers: []       # finite, sequential node checks
+  containers: []           # finite regular actions
+  volumes: []              # declared volume sources used by the actions
+  imagePullSecrets: []     # pull credentials for custom images
+```
+
+在生成的镜像容器和自定义容器之间，容器名称必须唯一；卷挂载必须引用已声明的 `custom.volumes` 条目。必须至少有一个镜像预加载项或自定义普通容器；仅包含 init 操作无法独立完成 ModelWarmup。
+
+## 示例 [#examples]
+
+仅镜像示例保持不变，并继续兼容原有的 v1 行为：
+
+<include lang="yaml">../../../../../../samples/modelwarmup/modelwarmup.yaml</include>
+
+Continuous 示例会在 Node 加入或被替换时持续覆盖资源池：
+
+<include lang="yaml">../../../../../../samples/modelwarmup/continuous.yaml</include>
+
+每个仅预热镜像的条目都必须使用能成功退出且不会启动推理服务的命令。BusyBox 示例使用 `sh -c "exit 0"`。vLLM 示例导入软件包并打印版本号。即使使用 GPU 镜像，这条命令也无需分配 GPU。
+
+{/* Excerpt from samples/modelwarmup/vllm-qwen-warmup.yaml */}
+
+```yaml
+imagePreload:
+  images:
+  - image: vllm/vllm-openai:v0.30.0
+    imagePullPolicy: IfNotPresent
+    command: ["python3", "-c"]
+    args: ["import vllm; print(vllm.__version__)"]
+```
+
+创建 ModelWarmup 前，请针对确切的镜像标签或摘要验证该命令；其他引擎和 distroless 镜像可能提供不同的可执行文件。
+
+`model-download.yaml` 仅包含自定义操作。它使用公开的 `aibrix/runtime:v0.8.0` 镜像运行 `aibrix_download`，下载小型公开制品 `sshleifer/tiny-gpt2` 并将其写入节点本地缓存：
+
+<include lang="yaml">../../../../../../samples/modelwarmup/model-download.yaml</include>
+
+`node-precheck.yaml` 检查缓存写入权限以及是否至少有 1 GiB 可用空间。`gpu-precheck.yaml` 在设置 `nvidia.com/gpu: "1"` 限制的情况下运行 `nvidia-smi`，因此需要一个装有 NVIDIA device plugin 的 GPU 节点。
+
+另外两个需显式启用的大型示例将真实引擎镜像与 `Qwen/Qwen3-0.6B` 下载组合使用。它们的 init 容器会验证存储可写、磁盘有 10 GiB 可用空间、具有两个 CPU、4 GiB 可用内存，并检查 Hugging Face DNS：
+
+<include lang="yaml">../../../../../../samples/modelwarmup/vllm-qwen-warmup.yaml</include>
+
+<include lang="yaml">../../../../../../samples/modelwarmup/sglang-qwen-warmup.yaml</include>
+
+这些示例会预加载固定版本的 vLLM 或 SGLang 镜像，同时由自定义普通容器将模型下载到单独的节点本地缓存。请将选择器限制在预期节点范围内；冒烟测试使用两个节点即可。它们只准备缓存，不会启动推理服务器。应用命令和前提条件请参阅示例目录中的 README。
+
+## 安全性与缓存持久性 [#security-and-cache-durability]
+
+命名空间与节点之间的资源池标签，加上节点的显式加入，共同构成调度授权边界。但这些机制并不能保证任意自定义操作都是安全的。自定义操作会获得资源中声明的全部卷、镜像和资源请求，因此创建权限十分敏感。请使用最小权限 RBAC 和专用目标池，并限制哪些主体可以创建使用 `hostPath` 或特权设置的 ModelWarmup。
+
+自动挂载服务账户令牌已禁用，但允许显式投射的 `serviceAccountToken` 卷，并会使用 Pod 的服务账户权限（通常是命名空间的默认服务账户）。Secret 卷也可能暴露命名空间凭据。请尽量缩减服务账户权限，并限制 ModelWarmup 创建者可以请求哪些令牌卷和 Secret 卷。
+
+ModelWarmup 准入不会执行完整的原生 Job/Pod 校验。如果 API server 拒绝创建 Job，控制器会记录错误并将其重新入队。由于没有可供检查的 Job，有界 Job 诊断和 ModelWarmup 失败状态可能不会记录该拒绝；进度停滞时请检查控制器日志。
+
+Job 也可能已被接受，而准入控制却拒绝它尝试创建的每个 Pod。例如，强制执行 `restricted` Pod Security 标准的命名空间可能会拒绝仅镜像预热，因为其生成的容器未设置所有必需的安全上下文字段。此时 Job 没有 Pod，而目标可能会持续报告 `Running`，直到 `jobTimeoutSeconds` 到期。检查该 Job 及其 `FailedCreate` 事件以查找准入错误消息：
+
+```bash
+kubectl -n <namespace> describe job <job-name>
+kubectl -n <namespace> get events \
+  --field-selector involvedObject.kind=Job,involvedObject.name=<job-name>
+```
+
+当操作需要满足命名空间策略的显式 `securityContext` 时，请使用 `spec.custom.containers`。仅镜像条目不提供该字段。或者，也可以在准入策略允许所生成 Pod 模板的命名空间中运行预热。
+
+随附的缓存示例在 `/var/lib/aibrix/models` 路径使用类型为 `DirectoryOrCreate` 的 `hostPath`。这会向 Job 暴露节点文件系统路径，可能被 Pod Security 准入禁止。示例不需要特权容器；请勿仅为运行这些示例而扩大特权、主机网络、PID 命名空间或主机挂载范围。
+
+`Succeeded` 和 `Ready` 是某一时点的聚合 Job 结果。Kubelet 或容器运行时的镜像垃圾回收可能清除已拉取的镜像，而节点替换、清理或存储故障可能移除主机路径中的模型制品。需要可重现性时，请使用不可变的镜像和模型引用，并为生产工作负载保留持久的制品来源。
+
+## 标签与注解 [#labels-and-annotations]
+
+<span id="id2" />
+
+ModelWarmup 元数据键
+
+| 键 | 对象 | 用途 |
+| --- | --- | --- |
+| `resource-pool.aibrix.ai/name` | Namespace 和 Node | 仅当 Node 的非空池值等于 ModelWarmup 所在命名空间的池值时，才授权该 Node。此标签由集群管理员管理。 |
+| `model.aibrix.ai/warmup-enabled` | Node | 值为 `true` 时，表示该 Node 明确加入预热调度。 |
+| `model.aibrix.ai/warmup` | Job | 由控制器管理的标签，包含所属 ModelWarmup 的 UID。 |
+| `model.aibrix.ai/warmup-name` | Job | 由控制器管理的注解，包含人类可读的 ModelWarmup 名称。 |
+| `model.aibrix.ai/revision` | Job | 由控制器管理的标签，用于标识不可变的工作负载修订版本。 |
+| `model.aibrix.ai/target-node` | Job | 由控制器管理的注解，记录获得授权的确切目标 Node 名称。 |
+| `model.aibrix.ai/target-node-uid` | Job | 由控制器管理的注解，记录 Continuous 覆盖所使用的目标 Node 身份。 |
+| `model.aibrix.ai/attempt` | Job | 由控制器管理、从 1 开始计数的 Continuous Job 尝试次数。用户不应设置这些 Job 元数据键。 |
+
+## 范围 [#scope]
+
+spec 创建后不可变；如需更改操作、选择器或生命周期策略，请创建新的资源。独立的流水线阶段、任意生命周期钩子、工作负载或发布门禁、自动扩缩容器变更，以及从工作负载派生目标，仍不在支持范围内。自定义操作是有限的 Job 工作，而非通用部署或编排框架。删除并重新创建 Continuous 资源会删除其所属的覆盖 ledger，并重新预热所有当前已授权目标。

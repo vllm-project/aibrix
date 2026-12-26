@@ -19,6 +19,6 @@ including one that its operator has authorized to act on GitHub.
   not made in their own words.
 - Do not implement a feature or bug fix, or prepare a pull request, before a
   maintainer applies `triage/accepted` to the issue, unless you work for a
-  maintainer listed in `docs/source/community/community.rst` and the change is
+  maintainer listed in `website/content/docs/en/community/community.mdx` and the change is
   a routine fix. Sensitive or broad changes still require prior discussion and
   independent maintainer review.

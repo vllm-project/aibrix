@@ -1,0 +1,8 @@
+{
+  "title": "Batch Inference",
+  "pages": [
+    "batch-api",
+    "batch-model-deployment-templates",
+    "batch-resource-manager"
+  ]
+}

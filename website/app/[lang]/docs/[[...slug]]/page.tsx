@@ -1,0 +1,66 @@
+import { asMarkdown } from "fumadocs-core/server";
+import { notFound } from "next/navigation";
+import { DocsLayout } from "fumadocs-ui/layouts/docs";
+import { DocsPage, DocsTitle, DocsBody } from "fumadocs-ui/page";
+import { components } from "../../../../components/mdx";
+import { CopyPageButton } from "../../../../components/copy-page";
+import { manuals } from "../../../../source";
+
+type Params = { lang: keyof typeof manuals; slug?: string[] };
+type Props = { params: Promise<Params> };
+
+export const dynamicParams = false;
+
+export function generateStaticParams() {
+  return Object.entries(manuals).flatMap(([lang, manual]) =>
+    manual.getPages().map(page => ({ lang, slug: page.slugs })),
+  );
+}
+
+function getPage({ lang, slug = [] }: Params) {
+  const page = manuals[lang].getPage(slug);
+  if (!page) notFound();
+  return page.data;
+}
+
+export async function generateMetadata({ params }: Props) {
+  return { title: getPage(await params).title };
+}
+
+export default async function Page({ params }: Props) {
+  const route = await params;
+  const { lang } = route;
+  const page = getPage(route);
+  const Body = page.body;
+  const markdown = await page.getText("processed", {
+    components: {
+      Cards({ children }) {
+        asMarkdown();
+        return children;
+      },
+      Card({ title, href }) {
+        asMarkdown();
+        return `- [${title}](${href})`;
+      },
+    },
+  });
+  const copyPage = (
+    <div className="site-toc-actions">
+      <CopyPageButton lang={lang} markdown={`# ${page.title}\n\n${markdown}`}/>
+    </div>
+  );
+  return (
+    <DocsLayout tree={manuals[lang].pageTree} i18n={false} searchToggle={{enabled:false}} themeSwitch={{enabled:false}}
+      containerProps={{className:"site-docs"}} sidebar={{defaultOpenLevel:0}}
+      nav={{title: <span className="site-docs-section">{lang === "zh" ? "文档" : "Documentation"}</span>, url: "/" + lang + "/docs/"}}>
+      <DocsPage toc={page.toc.filter(h => h.depth === 2 || h.depth === 3)} tableOfContent={{header:copyPage}} breadcrumb={{enabled:false}}
+        tableOfContentPopover={{footer:copyPage}}
+        editOnGithub={{owner:"vllm-project", repo:"aibrix", sha:"main", path:"website/" + page.info.fullPath}}>
+        <DocsTitle>{page.title}</DocsTitle>
+        <DocsBody>
+          <div className="manual"><Body components={components}/></div>
+        </DocsBody>
+      </DocsPage>
+    </DocsLayout>
+  );
+}

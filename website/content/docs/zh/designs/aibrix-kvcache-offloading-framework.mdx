@@ -1,0 +1,340 @@
+---
+title: "AIBrix KVCache Offloading Framework"
+---
+
+<span id="aibrix-kvcache-offloading-framework" />
+
+<span id="id1" />
+
+大语言模型需求上升，使高效内存管理与缓存对优化推理性能、降低成本更加关键。在聊天机器人和智能体等多轮场景中，重叠的 token 序列会在 prefill 阶段造成重复计算，浪费资源并限制吞吐。
+
+许多推理引擎（如 [vLLM](https://github.com/vllm-project/vllm) ）使用内置 KV 缓存缓解该问题，利用空闲 HBM 和 DRAM。但单节点 KV 缓存有明显限制：内存容量受限、存储与引擎绑定导致实例间无法共享，以及难以支持 KV 迁移和 Prefill/Decode 分离等场景。
+
+AIBrix v0.3.0 引入了 <strong>可用于生产的 KVCache Offloading Framework</strong> ，支持高效内存分层和低开销跨引擎复用。默认使用 <strong>基于 DRAM 的 L1Cache</strong> ，通过卸载 GPU 内存压力即可显著提升性能，且不会引入高延迟。若需要 <strong>多节点共享或更大规模复用</strong> ，可选择启用 <strong>L2 远程缓存</strong> ，使用分布式 KVCache 层。
+
+[![aibrix-kvcache-offloading-arch-overview](/images/docs/aibrix-kvcache-offloading-arch-overview.png)](/images/docs/aibrix-kvcache-offloading-arch-overview.png)
+
+<strong>图 1. AIBrix KVCache Offloading Framework</strong>
+
+如图 1 所示，数据面通过 <em>AIBrix Offloading Connector</em> 与推理引擎（如 vLLM）紧密集成，该连接器使用优化的 CUDA kernel 加速 GPU 与 CPU 之间的数据搬运。为扩展内存，多层缓存管理器在各存储层之间动态均衡负载，缓解 GPU 内存容量限制，同时尽量降低延迟代价。框架支持可插拔淘汰策略（如 LRU、[S3FIFO](https://s3fifo.com/) ）以及多种后端存储（如 [InfiniStore](https://github.com/bytedance/InfiniStore) ），可选择性卸载 KVCache，以减少网络和 PCIe 争用。更关键的是，缓存放置模块可与集中式分布式 KVCache 集群管理器协同，最大化全局 KVCache 利用率。这支持跨引擎 KV 复用，并保证集群范围的资源效率，将孤立的 KVCache 实例转变为可扩展的共享 KVCache 基础设施。
+
+## L1 引擎 DRAM 缓存管理 [#l1-engine-dram-cache-management]
+
+现代模型规模与 LLM 推理上下文长度不断增加，使 KVCache 占用越来越多 GPU 内存，即使最先进的 GPU 也接近硬件上限。近期系统如 [Dynamo](https://github.com/ai-dynamo/dynamo) 、[LMCache](https://github.com/LMCache/LMCache) 和 [MoonCake](https://github.com/kvcache-ai/Mooncake) 已将 KVCache 卸载到从 CPU 内存到 SSD 的外部存储层次。[KVCache 卸载](/zh/docs/features/scaling-performance/kvcache-offloading/#kvcache-offloading) 也可以仅启用基于 DRAM 的 `L1Cache` ，将 KVCache 卸载到 CPU 内存。该方式不支持跨引擎共享 KVCache，但省去了分布式 KVCache 的部署与配置复杂度。更重要的是，借助 CPU 内存显著更大的容量，该方法能带来明显性能收益——适合优先扩展 KVCache 容量、而非跨引擎 KV 复用的场景。
+
+## L2 分布式 KVCache 与跨引擎 KV 复用 [#l2-distributed-kvcache-and-cross-engine-kv-reuse]
+
+大语言模型需求增长显著提高了对更大 KVCache 容量的要求。CPU 内存卸载能满足中等规模扩展，但处理超大规模、动态负载的生产环境需要更强扩展性——尤其当内存需求超过单节点容量时。为此，AIBrix 将分布式 KVCache 服务作为 `L2Cache` 后端，可跨多个节点水平扩展以满足容量需求。
+
+同时，当集群中多个引擎部署 LLM 时，引擎间 KVCache 冗余会带来显著低效。重复计算公共 prompt 前缀会浪费 GPU 周期和 HBM 带宽。AIBrix 通过高性能、共享的分布式 KVCache 实现高效 <strong>跨引擎 KV 复用</strong> ，在规模化场景下优化资源利用率。
+
+[![aibrix-infinistore-arch-overview](/images/docs/aibrix-infinistore-arch-overview.png)](/images/docs/aibrix-infinistore-arch-overview.png)
+
+## 添加新的 KVCache 后端 [#adding-new-kvcache-backends]
+
+实现 `Connector` 接口即可添加新的 KVCache 后端：
+
+```python
+@dataclass
+class ConnectorFeature:
+    """The features of the kv cache connector.
+    Args:
+        mput_mget: Whether the kv cache connector supports mput/mget
+        prefetch: Whether the kv cache connector supports prefetch.
+        rdma: Whether the kv cache connector supports RDMA.
+        gdr_put: Whether the kv cache connector supports GDR put.
+        gdr_get: Whether the kv cache connector supports GDR get.
+    """
+
+    mput_mget: bool = False
+    prefetch: bool = False
+    rdma: bool = False
+    gdr_put: bool = False
+    gdr_get: bool = False
+
+
+@dataclass
+class ConnectorConfig:
+    """The config of the kv cache connector."""
+
+    backend_name: str
+    namespace: str
+    partition_id: str
+    executor: Executor
+    block_spec_signature: str = ""
+    key_builder_signature: str = ""
+    layout_signature: str = ""
+
+
+@dataclass
+class ConnectorRegisterDescriptor:
+    """The register descriptor"""
+
+    pass
+
+
+class Connector(Generic[K, V]):
+    """Connector interface."""
+
+    @classmethod
+    @abstractmethod
+    def from_envs(cls, conn_id: str, executor: Executor, **kwargs):
+        """Create a connector from environment variables."""
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def name(self) -> str:
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def feature(self) -> ConnectorFeature:
+        """Get the feature of the connector.
+        Returns:
+            The feature of the kv cache service.
+        """
+        raise NotImplementedError
+
+    @abstractmethod
+    def open(self) -> Status:
+        """Open a connection."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def close(self) -> Status:
+        """Close a connection."""
+        raise NotImplementedError
+
+    async def prefetch(self, keys: Sequence[K]) -> None:
+        """Prefetch a list of keys.
+        Args:
+            keys: The keys of the kv tensors.
+        """
+        pass
+
+    @abstractmethod
+    async def exists(self, key: K) -> Status:
+        """Check if key is in the store."""
+        raise NotImplementedError
+
+    @abstractmethod
+    async def get(
+        self, key: K, mr: MemoryRegion | Sequence[MemoryRegion]
+    ) -> Status:
+        """Get a value.
+        Args:
+            key: The key of the kv tensor.
+            mr: The memory region or MR list to place the fetched kv
+                tensor. It is an MR list only if using GDR.
+        Returns:
+            The status of the get operation.
+        """
+        raise NotImplementedError
+
+    @abstractmethod
+    async def put(
+        self, key: K, mr: MemoryRegion | Sequence[MemoryRegion]
+    ) -> Status:
+        """Put a key value pair.
+        Args:
+            key: The key of the kv cache.
+            mr: The memory region or MR list holding the kv tensors. It is an
+                MR list only if using GDR.
+        Returns:
+            The status of the put operation.
+        """
+        raise NotImplementedError
+
+    def register_slabs(self, slabs: List[torch.Tensor]) -> Status:
+        """Register slabs with backend-specific register function.
+        Args:
+            slabs: slabs to be registered.
+        Returns:
+            Status of the register operation.
+        """
+        raise NotImplementedError
+
+    def get_batches(
+        self,
+        keys: Sequence[Any],
+        mrs: Sequence[MemoryRegion | Sequence[MemoryRegion]],
+        batch_size: int,
+    ) -> Sequence[Sequence[Tuple[K, MemoryRegion | Sequence[MemoryRegion]]]]:
+        """Get a list of key MR batches that is used for mput and mget
+        operations.
+
+        Args:
+            keys: The keys of the kv tensors.
+            mrs: Memory regions or lists of MRs holding the kv tensors.
+            batch_size: The maximum number of key MR pairs in a batch.
+        Returns:
+            List of key MR/MR List batches.
+        """
+        raise NotImplementedError
+
+    async def mget(
+        self,
+        keys: Sequence[K],
+        mrs: Sequence[MemoryRegion | Sequence[MemoryRegion]],
+    ) -> Sequence[Status]:
+        """MGet a list of values. This function is optional and only connectors
+        have mput_mget feature enabled can implement this function.
+        Args:
+            keys: The keys of the kv tensors.
+            mrs: Memory regions or lists of MRs to hold the fetched kv
+                 tensors. It is an MR list only if using GDR.
+        Returns:
+            List of statuses.
+        """
+        raise NotImplementedError
+
+    async def mput(
+        self,
+        keys: Sequence[K],
+        mrs: Sequence[MemoryRegion | Sequence[MemoryRegion]],
+    ) -> Sequence[Status]:
+        """MPut a list of key value pairs. This function is optional and only
+        connectors have mput_mget feature enabled can implement this function.
+        Args:
+            keys: The keys of the kv tensors.
+            mrs: Memory regions or lists of MRs holding the kv tensors. It is
+                 an MR list only if using GDR.
+        Returns:
+            List of statuses.
+        """
+        raise NotImplementedError
+
+    @abstractmethod
+    async def delete(self, key: K) -> Status:
+        """Delete a key.
+        Args:
+            key: The key of the kv cache.
+        Returns:
+            The status of the delete operation.
+        """
+        raise NotImplementedError
+```
+
+更多细节请参考 [existing connectors](https://github.com/vllm-project/aibrix/tree/main/python/aibrix_kvcache/aibrix_kvcache/l2/connectors) 。
+
+<span id="kvcache-env-reference" />
+
+## 环境变量参考 [#environment-variables-reference]
+
+本节说明 AIBrix KVCache Offloading Framework 的全部可用环境变量。
+
+### 核心配置 [#core-configuration]
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| AIBRIX_KV_CACHE_OL_CHUNK_SIZE | “512” | 操作的 chunk 大小。 |
+| AIBRIX_KV_CACHE_OL_BLOCK_SIZE | “-1” | 一个 KVCache block 中的 token 数（最细 IO 粒度）。默认 -1，表示使用引擎的 block size。 |
+| AIBRIX_KV_CACHE_OL_MAX_SEQ_LEN | “-1” | 最大序列长度。默认 -1 表示不限制。若设置，超出该长度的 token 会被忽略。 |
+| AIBRIX_KV_CACHE_OL_TIME_MEASUREMENT_ENABLED | “1” | 启用时间测量。 |
+| AIBRIX_KV_CACHE_OL_BREAKDOWN_MEASUREMENT_ENABLED | “1” | 启用分项测量。 |
+| AIBRIX_KV_CACHE_OL_DOUBLE_GET_THRESHOLD | “4,0.1” | 控制何时向 L2Cache 发起第二次 get。第一个值是最少缺失 block 数，第二个值是比例阈值。 |
+| AIBRIX_KV_CACHE_OL_TOKEN_VALIDATION_ENABLED | “0” | 是否校验 L2Cache 中的 token。关闭后使用更紧凑的内存布局。 |
+| AIBRIX_KV_CACHE_OL_TRANSPORT_RDMA_ADDR_RANGE | “::/0” | 有效 GID 范围（CIDR 格式）。类似于 NVSHMEM 的 NVSHMEM_IB_ADDR_RANGE。 |
+| AIBRIX_KV_CACHE_OL_PROFILING_ENABLED | “0” | 启用性能剖析。 |
+| AIBRIX_KV_CACHE_OL_PROFILING_SERVER_ADDRESS | “[http://0.0.0.0:4040](http://0.0.0.0:4040)” | 性能剖析服务器地址。该服务器负责收集剖析数据并在 Web UI 中展示。 |
+
+### L1Cache 配置 [#l1-cache-configuration]
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| AIBRIX_KV_CACHE_OL_L1_CACHE_ENABLED | “1” | 启用 L1Cache。 |
+| AIBRIX_KV_CACHE_OL_L1_CACHE_EVICTION_POLICY | “S3FIFO” | L1Cache 淘汰策略（”S3FIFO”、”LRU” 或 “FIFO”） |
+| AIBRIX_KV_CACHE_OL_L1_CACHE_CAPACITY_GB | “10” | L1Cache 容量，单位 GB。 |
+| AIBRIX_KV_CACHE_OL_DEVICE | “cpu” | 缓存操作使用的设备（”cpu” 或 “cuda”） |
+| AIBRIX_KV_CACHE_OL_S3FIFO_SMALL_TO_MAIN_PROMO_THRESHOLD | “1” | S3FIFO 淘汰策略：从 small 队列晋升到 main 队列的阈值。 |
+| AIBRIX_KV_CACHE_OL_S3FIFO_SMALL_FIFO_CAPACITY_RATIO | 0.3 | S3FIFO 淘汰策略：small FIFO 的容量比例。 |
+
+### L2Cache 配置 [#l2-cache-configuration]
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| AIBRIX_KV_CACHE_OL_L2_CACHE_BACKEND | “” | L2Cache 后端。 |
+| AIBRIX_KV_CACHE_OL_L2_CACHE_NAMESPACE | “aibrix” | L2Cache 命名空间。 |
+| AIBRIX_KV_CACHE_OL_L2_CACHE_OP_BATCH | “32” | 操作批大小。 |
+| AIBRIX_KV_CACHE_OL_L2_CACHE_PER_TOKEN_TIMEOUT_MS | “20” | 每 token 超时时间，单位毫秒。 |
+| AIBRIX_KV_CACHE_OL_L2_CACHE_KEY_BUILDER | “ROLLING_HASH” | L2Cache 的 key 构建器（”RAW”、”ROLLING_HASH” 或 “SIMPLE_HASH”） |
+| AIBRIX_KV_CACHE_OL_L2_CACHE_INGESTION_TYPE | “HOT” | 写入类型（”ALL”、”HOT” 或 “EVICTED”）。 |
+| AIBRIX_KV_CACHE_OL_L2_CACHE_INGESTION_MAX_INFLIGHT_TOKENS | “0” | 最大进行中写操作数（0 表示同步）。 |
+| AIBRIX_KV_CACHE_OL_L2_CACHE_NUM_ASYNC_WORKERS | “8” | 异步 worker 数量。 |
+| AIBRIX_KV_CACHE_OL_L2_CACHE_PLACEMENT_POLICY | “SIMPLE” | 放置策略（仅在使用 meta service 时适用）。 |
+
+### Meta Service 配置 [#meta-service-configuration]
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| AIBRIX_KV_CACHE_OL_META_SERVICE_BACKEND | “” | meta service 后端。未设置时，L2Cache 后端以 direct 模式访问给定缓存服务器；否则从 meta service 获取成员信息并构建 L2Cache 集群。 |
+| AIBRIX_KV_CACHE_OL_META_SERVICE_REFRESH_INTERVAL_S | “30” | 刷新间隔，单位秒。 |
+| AIBRIX_KV_CACHE_OL_META_SERVICE_URL | “” | meta service 的 URL。 |
+| AIBRIX_KV_CACHE_OL_META_SERVICE_CLUSTER_META_KEY | “” | 集群 meta key。 |
+
+### 连接器配置 [#connector-configurations]
+
+#### InfiniStore 连接器配置 [#infinistore-connector-configuration]
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| AIBRIX_KV_CACHE_OL_INFINISTORE_HOST_ADDR | “127.0.0.1” | 主机地址。 |
+| AIBRIX_KV_CACHE_OL_INFINISTORE_SERVICE_PORT | “12345” | 服务端口。 |
+| AIBRIX_KV_CACHE_OL_INFINISTORE_CONNECTION_TYPE | “RDMA” | 连接类型。 |
+| AIBRIX_KV_CACHE_OL_INFINISTORE_IB_PORT | “1” | IB 端口。 |
+| AIBRIX_KV_CACHE_OL_INFINISTORE_LINK_TYPE | “Ethernet” | 链路类型。 |
+| AIBRIX_KV_CACHE_OL_INFINISTORE_VISIBLE_DEV_LIST | “” | 可见设备列表。自 0.2.42 起，InfiniStore 在客户端配置中支持 RDMA GID 索引，可用如下格式为每个设备指定 GID 索引：”mlx5_0:gid0,mlx5_1:gid1,mlx5_2:gid2” |
+
+#### HPKV 连接器配置 [#hpkv-connector-configuration]
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| AIBRIX_KV_CACHE_OL_HPKV_REMOTE_ADDR | “127.0.0.1” | 远端地址。 |
+| AIBRIX_KV_CACHE_OL_HPKV_REMOTE_PORT | “12346” | 远端端口。 |
+| AIBRIX_KV_CACHE_OL_HPKV_LOCAL_ADDR | “127.0.0.1” | 本地地址。 |
+| AIBRIX_KV_CACHE_OL_HPKV_LOCAL_PORT | “12345” | 本地端口。 |
+
+#### PrisKV 连接器配置 [#priskv-connector-configuration]
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| AIBRIX_KV_CACHE_OL_PRISKV_REMOTE_ADDR | “127.0.0.1” | 远端地址。 |
+| AIBRIX_KV_CACHE_OL_PRISKV_REMOTE_PORT | “6379” | 远端端口。 |
+| AIBRIX_KV_CACHE_OL_PRISKV_USE_MPUT_MGET | “0” | 启用 MPUT/MGET。 |
+| AIBRIX_KV_CACHE_OL_PRISKV_PASSWORD | “” | 密码。 |
+
+#### EIC 连接器配置 [#eic-connector-configuration]
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| AIBRIX_KV_CACHE_OL_EIC_CONFIG_FILE | “” | EIC 配置文件。 |
+
+#### Mock 连接器配置 [#mock-connector-configuration]
+
+Mock 连接器用于测试和性能剖析。
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| AIBRIX_KV_CACHE_OL_MOCK_USE_RDMA | “0” | 在 mock 连接器中使用 RDMA。 |
+| AIBRIX_KV_CACHE_OL_MOCK_USE_MPUT_MGET | “0” | 在 mock 连接器中使用 MPUT/MGET。 |
+| AIBRIX_KV_CACHE_OL_MOCK_USE_NOOP | “0” | 所有操作使用 NOOP。用于剖析框架开销。 |
+
+#### RocksDB 连接器配置 [#rocksdb-connector-configuration]
+
+RocksDB 连接器用于测试。
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| AIBRIX_KV_CACHE_OL_ROCKSDB_ROOT | “~/.kv_cache_ol/rocksdb” | RocksDB 根目录。 |
+| AIBRIX_KV_CACHE_OL_ROCKSDB_TTL_S | “600” | TTL，单位秒。 |
+| AIBRIX_KV_CACHE_OL_ROCKSDB_WRITE_BUFFER_SIZE | “67108864” | 写缓冲区大小。默认 64MB。 |
+| AIBRIX_KV_CACHE_OL_ROCKSDB_TARGET_FILE_SIZE_BASE | “67108864” | 目标文件大小基数。默认 64MB。 |
+| AIBRIX_KV_CACHE_OL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER | “3” | 最大写缓冲区数量。 |
+| AIBRIX_KV_CACHE_OL_ROCKSDB_MAX_TOTAL_WAL_SIZE | “134217728” | WAL 总大小上限。默认 128MB。 |
+| AIBRIX_KV_CACHE_OL_ROCKSDB_MAX_BACKGROUND_JOBS | “8” | 最大后台任务数。 |
+
+## 参见 [#related-documents]
+
+- [KVCache 卸载](/zh/docs/features/scaling-performance/kvcache-offloading/)：部署并配置分布式 KVCache。
+- [KV Cache 事件同步](/zh/docs/features/scaling-performance/kv-event-sync/)：与网关同步 KVCache 事件。

@@ -1,0 +1,287 @@
+---
+title: "异构 GPU 推理"
+---
+
+<span id="heterogeneous-gpu-inference" />
+
+<span id="heterogeneous-gpu" />
+
+异构 GPU 推理允许使用不同类型的 GPU 部署同一模型。该特性针对大语言模型（LLM）推理中的两个主要问题：（1）随着大规模模型推理需求增长，保证 GPU 供应一致变得困难，尤其在容量受限、同类型 GPU 经常不可用的区域。（2）用户可能希望引入成本更低、性能较低的 GPU 以降低总体费用。
+
+本页分为两部分。 [Load-Balance Routing Across GPU Types](/zh/docs/features/model-serving/heterogeneous-gpu/#load-balance-routing-across-gpu-types) 介绍在不同速度的副本之间分摊请求的容量感知路由算法。 [GPU Optimizer and SLO Routing (experimental)](/zh/docs/features/model-serving/heterogeneous-gpu/#gpu-optimizer-and-slo-routing-experimental) 介绍异构特性目前提供的、由 optimizer 驱动的部署流程以及 SLO 感知路由策略。
+
+## 跨 GPU 类型的负载均衡路由 [#load-balance-routing-across-gpu-types]
+
+生产环境中的 GPU 集群很少是同构的。当某一类 GPU 的容量耗尽时，工作负载可能需要溢出到性能特征差异很大的硬件上。这打破了传统负载均衡的一个基本假设：请求数相等并不意味着负载相等。向更快和更慢的 GPU 发送相同的 QPS，可能使一个 Deployment 过载，同时让另一个 Deployment 的容量闲置。
+
+`load-balance` 路由策略通过依据每个副本当前负载与其观测容量的比值对副本打分，并将请求路由到得分最低的副本来解决该问题。它不需要硬件标签，也不需要静态的 GPU 性能表：网关会从生产流量中学习混合资源池中各副本的相对速度，更快的副本会获得更多请求。每当有副本变为可路由时，容量项会在一段较短的预热期内关闭，参见\*容量如何学习\*。
+
+### 打分 [#scoring]
+
+<div className="math">`\[\text{score} = \frac{\text{running} + \lambda \cdot \text{queued}}{\text{capacity}^{\beta}} \times \left( 1 + \alpha \, (1 - \text{kvFree})^2 \right)\]`</div>
+
+得分越低，越适合作为路由候选。第一项用副本处理工作的速度，对已分配给该副本的工作量做归一化。第二项则随着副本空闲 KV cache 比例的下降而逐渐加大惩罚。容量与负载被有意分开。容量指单个请求在副本上运行的速度，而不是副本完成的 token 数量：获得更多请求的副本每秒完成更多 token，是 <em>因为</em> 它繁忙，而不是因为它更快。
+
+| 项 | 含义 | 来源 |
+| --- | --- | --- |
+| `capacity` | 单个请求在副本上运行的速度，单位为该请求在副本上每秒产生的输出 token 数。 | 网关测得的单请求输出 token 速率，并用 EWMA 平滑。 |
+| `running` | 副本上当前正在处理的请求数，按所有网关副本汇总统计。 | 网关的请求跟踪。 |
+| `queued` | 在引擎队列中等待的请求。 | 引擎指标 `num_requests_waiting` 。仅当 `λ > 0` 时读取。 |
+| `kvFree` | 副本 KV cache 的空闲比例。 | 引擎指标 `kv_cache_usage_perc` 。 |
+
+| 符号 | 含义 | 默认值 | 环境变量 |
+| --- | --- | --- | --- |
+| `λ` | 引擎队列中请求的权重。默认为 `0` ，因为 running 计数已包含在引擎内排队的请求；调高该值会使它们被重复计算。 | `0` | `AIBRIX_LOAD_BALANCE_QUEUED_WEIGHT` |
+| `β` | 容量的指数。 `2` 会足够强地偏向更快的副本，使较慢的副本主要在较快副本繁忙时才被使用； `1` 会让较慢的副本承担更多负载。 | `2.0` | `AIBRIX_LOAD_BALANCE_CAPACITY_EXPONENT` |
+| `α` | KV 压力惩罚的强度。 | `2.0` | `AIBRIX_LOAD_BALANCE_KV_PRESSURE_ALPHA` |
+| `kvCritical` | 空闲 KV 比例低于该值时，副本得分为 `+Inf` 并被跳过。 | `0.10` | `AIBRIX_LOAD_BALANCE_KV_CRITICAL_FREE` |
+
+`λ` 、 `α` 和 `kvCritical` 也可以通过模型配置 profile（ `routingConfig.loadBalance.*` ）按模型设置； `β` 仅支持环境变量。详见 [网关路由](/zh/docs/features/gateway-routing/gateway-plugins/) 。
+
+<strong>示例计算。</strong> 在混合资源池中，最快的副本即使承载的请求最多也会胜出，因为每个请求在它上面运行得最快：
+
+| 副本 | 运行中 | 每请求秒的 token 数 | KV 空闲比例 | 计算 | 得分 |
+| --- | --- | --- | --- | --- | --- |
+| A100 | 20 | 40 | 30% | 20/40² × (1 + 2 × 0.70²) | 0.0248 |
+| L20 | 25 | 30 | 60% | 25/30² × (1 + 2 × 0.40²) | 0.0367 |
+| B100 | 30 | 60 | 50% | 30/60² × (1 + 2 × 0.50²) | <strong>0.0125</strong> |
+
+### 容量如何学习 [#how-capacity-is-learned]
+
+网关不依赖静态的 GPU 性能表，而是从自身服务的流量中学习每个副本的容量：
+
+- 网关统计每个副本完成的输出 token 数，以及这些请求在该副本上花费的时间（从路由到响应结束）。由于这些计数器由网关维护，因此适用于所有引擎（vLLM、SGLang、TRT-LLM、xLLM），无需依赖引擎特有的指标名称。
+- 每次指标刷新（默认 1 秒）时，会在同一个约一分钟的窗口上比较这两个计数器。token 数除以请求时间就是副本的单请求速率，并用指数加权移动平均（时间常数 10 秒）进行平滑。
+- 单请求速率不会随副本获得的流量份额增大而增大：两倍的请求在两倍的请求时间内完成两倍的 token。而副本每秒完成的 token 总数会随之增大，因此不用它作为容量。设置 `AIBRIX_LOAD_BALANCE_CAPACITY_SIGNAL=total` （仅支持环境变量）后，将像早期版本一样按总速率打分。
+- 只有当窗口内完成的请求足够多时（ `AIBRIX_OUTPUT_RATE_MIN_SAMPLES` ，默认 `8` ），该窗口才会更新估计值。否则说明副本是空闲而非缓慢，此时保留之前的估计值，而不是向零衰减，这样短暂空闲的副本就不会因此失去能重新测量它的流量。
+- 超过 3 分钟未更新的估计值不再使用。新副本，或估计值已如此陈旧的副本，按已有估计值的副本的平均值打分，因此在收集到足够测量数据之前，它会作为一个平均水平的副本参与竞争。如果所有副本都没有估计值，则所有副本容量相同，得分退化为负载乘以 KV 惩罚项。
+- 只要有候选副本变为可路由的时间还不到一个速率窗口（`AIBRIX_LOAD_BALANCE_CAPACITY_WARMUP`，默认 `60s`；`0` 表示关闭；仅支持环境变量），所有候选副本就使用相同的容量，得分退化为负载乘以 KV 惩罚项。新启动的引擎最初的请求比稳定状态下更慢，因此它最初的估计值偏低。这一状态会持续整个滚动更新或扩容过程再加一个窗口；在此期间，混合资源池不会向更快的副本发送更多请求。
+
+学习到的值是 <em>当前工作负载组合和负载下观测到的单请求速度</em> ，而不是 GPU 的固有属性。这里的时间是整个请求的时间，包括排队和 prompt 处理，因此即使在相同硬件上，请求形态也会改变它，尤其是输入较长和多模态的工作负载；副本承载的并发请求越多，它也越低。由于它跟随约一分钟的窗口，突变会在几十秒内体现，而不是立即体现。
+
+### 生产环境效果 [#production-results]
+
+下方的图和表展示了同一模型在两种 GPU 类型上，容量感知路由上线前后的对比。上线前，类似 least-request 的策略向两个 Deployment 发送大致相同的 QPS，导致较慢的 GPU 过载，而较快的 GPU 利用率不足。上线后，网关向较快的 GPU 发送了更多流量，利用率趋于一致。
+
+[![容量感知路由使不同 GPU 类型的利用率趋于一致](/images/docs/heterogeneous-capacity-aware-routing.png)](/images/docs/heterogeneous-capacity-aware-routing.png)
+
+|  | 之前 | 之后 |
+| --- | --- | --- |
+| GPU-A（较慢），平均利用率 | 58.4% | 52.7% |
+| GPU-B（较快），平均利用率 | 24.3% | 53.6% |
+| GPU-A（较慢），平均 QPS | 100 | 78 |
+| GPU-B（较快），平均 QPS | 102 | 142 |
+
+均衡的负载并不意味着请求数相等。在异构集群中，路由应当按各自处理工作的可用容量来分配工作，而不是平均分摊流量。较快的 GPU 自然承接更多请求，不同 GPU 类型的利用率趋于一致，整体集群吞吐提升，同时不会让较慢的 GPU 过载。
+
+### 使用 load-balance 路由 [#using-load-balance-routing]
+
+同一模型的各副本（例如每种 GPU 类型一个 `Deployment` 且共享相同的 `model.aibrix.ai/name` 标签）会放在一起打分。通过 `routing-strategy` 请求头显式选择该策略：
+
+```bash
+curl -v http://localhost:8888/v1/chat/completions \
+    -H "model: llama2-7b" \
+    -H "Content-Type: application/json" \
+    -H "Authorization: Bearer [api_key]" \
+    -H "routing-strategy: load-balance" \
+    -d '{
+        "model": "llama2-7b",
+        "messages": [{"role": "user", "content": "Say this is a test!"}],
+        "temperature": 0.7
+    }'
+```
+
+`load-balance` 默认也会混合在其他策略之后，因此即使没有显式选择，它的打分也会影响大多数请求。详见 [网关路由](/zh/docs/features/gateway-routing/gateway-plugins/) 中的 <em>Auto-blended capacity awareness</em> 和 `AIBRIX_ROUTING_AUTO_BLEND_LOAD_BALANCE_WEIGHT` 。
+
+### 边界情况下的行为 [#behavior-in-edge-cases]
+
+| 情形 | 行为 |
+| --- | --- |
+| 副本尚无容量估计值，或估计值已 3 分钟未更新 | 按已有估计值的副本的平均值打分。 |
+| 有候选副本变为可路由的时间不到 `AIBRIX_LOAD_BALANCE_CAPACITY_WARMUP` | 所有候选副本使用相同的容量，因此得分为负载乘以 KV 惩罚项。持续整个滚动更新或扩容过程再加一个窗口。 |
+| 引擎未上报 KV 使用率，或为 `NaN` | 视为完全空闲：既无惩罚也无保护阈值，因此缺少该指标的引擎不会被惩罚。 |
+| `kvFree < kvCritical` | 得分为 `+Inf` 。当 `load-balance` 单独路由时，该副本会被跳过，直到恢复。当 `load-balance` 与其他策略混合时， `+Inf` 只是较强的惩罚：对该副本打高分的其他策略仍可能选中它。 |
+| 所有副本都低于 `kvCritical` | 请求不会失败，而是路由到 KV 余量最多的副本。 |
+| 副本空闲（ `running = 0` ） | 无论容量如何，得分均为 `0` ，因此空闲副本优先。 |
+| 多个副本得分并列最低 | 并列时按 GPU 与 CPU 合计 KV cache 使用量最少者优先，仍并列则随机选择。 |
+
+### 已知限制 [#known-limitations]
+
+- <strong>负载不均衡门限忽略容量。</strong> 网关会在任何策略路由请求之前先应用负载不均衡门限。该门限比较的是原始的运行中请求数，因此，本就应承载更多并发请求的较快副本可能被判定为热点，并在计算容量感知得分之前被排除。
+- <strong>单一的输出 token 速率。</strong> 容量没有拆分为 prefill 与 decode 吞吐，因此在偏 prompt 与偏 decode 的工作负载上相对性能不同的硬件无法被建模。不上报输出 token 的请求不会对估计值产生贡献，其中包括未设置 `stream_options.include_usage` 的流式请求。只服务此类请求的资源池没有容量信号，副本仅按负载和 KV 压力打分。
+- <strong>多个网关副本。</strong> 每个网关根据自己路由的请求测量副本的单请求速率，而运行中请求数是跨网关的总数。该速率是两个本地计数器的比值，因此不取决于单个网关看到了副本多少流量；但向某个副本路由请求较少的网关，更新其估计值的频率也更低。
+- <strong>有意不使用。</strong> GPU 利用率和 SM-active 对可观测性有用，但会让通用调度器不稳定，因此得分只使用排空速率、已分配工作量和 KV 压力。
+
+## GPU Optimizer 与 SLO 路由（实验性） [#gpu-optimizer-and-slo-routing-experimental]
+
+以下各节介绍除 load-balance 路由之外，异构 GPU 特性目前提供的能力：GPU optimizer（决定每种 GPU 类型运行多少副本）和 SLO 感知路由策略。
+
+### 设计概览 [#design-overview]
+
+异构 GPU 推理包含三个主要组件：（1）LLM 请求监控，（2）异构 GPU Optimizer，（3）请求路由。下图展示整体架构。首先，LLM 请求监控负责观察历史推理请求及其模式。其次，异构 GPU Optimizer 负责选择最优 GPU 类型及对应数量。第三，请求路由负责将请求路由到最优 GPU。
+
+[![heterogeneous-gpu-diagram](/images/docs/heterogeneous-gpu-diagram.png)](/images/docs/heterogeneous-gpu-diagram.png)
+
+该特性是 [基于优化器的自动扩缩容器](/zh/docs/features/scaling-performance/autoscaling/optimizer-based-autoscaling/) 的异构形态：同一 GPU optimizer 为每种 GPU 类型提供一份基准 profile，并据此决定各类型运行多少副本。请先阅读该页了解请求追踪与 profiling 流程；本页仅说明混用 GPU 类型时的差异。
+
+### 前置条件 [#prerequisites]
+
+- 每种 GPU 类型对应一个 `Deployment` ，均带有相同的 `model.aibrix.ai/name` 标签，并通过节点选择器或亲和性绑定到对应 GPU 类型。网关将其视为同一模型。
+- 每个 Deployment 对应一个 `PodAutoscaler` ，各自读取 optimizer 针对该 Deployment 的指标。
+- 网关插件已启用请求追踪，并且本机已安装用于基准测试的 `aibrix` Python 包，详见 [基于优化器的自动扩缩容器](/zh/docs/features/scaling-performance/autoscaling/optimizer-based-autoscaling/) 。
+- 若要在 GPU 类型之间做 SLO 感知路由，需要每种工作负载在每种 GPU 类型上的 profiling 数据（见 [Routing Support](/zh/docs/features/model-serving/heterogeneous-gpu/#routing-support) ）。
+
+### 示例 [#example]
+
+<strong>准备：启用相关组件，包括网关上的请求追踪。</strong>
+
+```bash
+# Replace the gateway plugin with the experimental overlay. That overlay sets
+# AIBRIX_GPU_OPTIMIZER_TRACING_FLAG=true and uses the nightly gateway image.
+kubectl delete -k config/experimentals/gpu-optimizer
+kubectl apply -k config/experimentals/gpu-optimizer
+```
+
+也可以用 `kubectl edit deployment aibrix-gateway-plugins -n aibrix-system` 把该变量加到现有的网关插件 Deployment：
+
+```yaml
+env:
+- name: AIBRIX_GPU_OPTIMIZER_TRACING_FLAG
+  value: "true"
+```
+
+<strong>步骤 1：部署异构 Deployment。</strong>
+
+每种 GPU 类型应部署一个 Deployment 及对应的 PodAutoscaler。两种 GPU 类型组成的异构配置示例见 [sample heterogeneous configuration](https://github.com/vllm-project/aibrix/tree/main/samples/heterogeneous) 。以下命令使用 L20 和 V100 GPU 部署异构 Deployment。
+
+```bash
+kubectl apply -k samples/heterogeneous
+```
+
+该示例是一个 kustomization，会创建 1 个 Service 和 2 个 Deployment：`deepseek-coder-7b-l20` （4 副本）和 `deepseek-coder-7b-v100` （0 副本），各自通过 `machine.cluster.vke.volcengine.com/gpu-name` 标签的节点亲和性绑定到对应 GPU 类型。请按集群情况调整亲和性与副本数。以下输出来自每种 GPU 类型各有一个 Pod 的测试环境：
+
+```bash
+kubectl get svc
+NAME                TYPE        CLUSTER-IP      EXTERNAL-IP   PORT(S)          AGE
+deepseek-coder-7b   NodePort    10.102.95.136   <none>        8000:30081/TCP   2s
+kubernetes          ClusterIP   10.96.0.1       <none>        443/TCP          54d
+```
+
+入站请求经网关路由，并根据请求模式定向到最优 Pod：
+
+```bash
+kubectl get pods
+NAME                                       READY   STATUS    RESTARTS   AGE
+deepseek-coder-7b-v100-96667667c-6gjql     2/2     Running   0          33s
+deepseek-coder-7b-l20-96667667c-7zj7k      2/2     Running   0          33s
+```
+
+<strong>步骤 2：安装 aibrix Python 模块。</strong>
+
+```bash
+pip3 install aibrix
+```
+
+GPU Optimizer 在后台持续运行，根据负载模式动态调整每个模型的 GPU 分配。注意：GPU optimizer 需要每种 GPU 在每个具体 LLM 模型上的离线推理性能基准数据。
+
+[python/aibrix/aibrix/gpu_optimizer/optimizer/profiling/result/](https://github.com/vllm-project/aibrix/tree/main/python/aibrix/aibrix/gpu_optimizer/optimizer/profiling/result/) 中签入的 profile 是 `llama2-7b` 在 A100 和 A40 上的模拟结果。它们与 deepseek-coder 的 L20 和 V100 示例并不对应，因此该示例仍需执行步骤 3。只有在这两种 GPU 上部署 `llama2-7b` 时才使用这些签入文件。
+
+<strong>步骤 3：对模型做基准测试。</strong>
+
+对每种 GPU 运行 `aibrix_benchmark` 。更多选项见 [benchmark.sh](https://github.com/vllm-project/aibrix/tree/main/python/aibrix/aibrix/gpu_optimizer/optimizer/profiling/benchmark.sh) 。
+
+```bash
+kubectl port-forward [pod_name] 8010:8000 1>/dev/null 2>&1 &
+# Wait for port-forward taking effect.
+aibrix_benchmark -m deepseek-coder-7b -o [path_to_benchmark_output]
+```
+
+<strong>步骤 4：确定 SLO 并生成 profile。</strong>
+
+运行 `aibrix_gen_profile -h` 查看帮助。
+
+```bash
+kubectl -n aibrix-system port-forward svc/aibrix-redis-master 6379:6379 1>/dev/null 2>&1 &
+# Wait for port-forward taking effect.
+aibrix_gen_profile deepseek-coder-7b-v100 --cost [cost1] [SLO-metric] [SLO-value] -o "redis://localhost:6379/?model=deepseek-coder-7b"
+aibrix_gen_profile deepseek-coder-7b-l20 --cost [cost2] [SLO-metric] [SLO-value] -o "redis://localhost:6379/?model=deepseek-coder-7b"
+```
+
+此时 GPU Optimizer 已可工作。向网关发送请求后，应能观察到工作负载 Pod 数量随之变化。GPU optimizer 完成扩缩容优化后，其输出会作为 metricSource，经指定 HTTP 端点传给 PodAutoscaler 以做出最终扩缩容决策。以下是 PodAutoscaler spec 示例。
+
+v100 GPU 的简单 PodAutoscaler spec 示例如下：
+
+<include lang="yaml">../../../../../../samples/heterogeneous/deepseek-coder-7b-v100-podautoscaler.yaml</include>
+
+### 其他说明 [#miscellaneous]
+
+`model.aibrix.ai/min_replicas` 标签指定该 GPU 类型在没有负载时保留的副本数。至少在一个 Deployment 上把它设为 `"1"`，这样模型始终有一个就绪 Pod。例如，模型空闲时 optimizer 可能建议 V100 为 0 个副本，而 `model.aibrix.ai/min_replicas: "1"` 会保留一个 V100 副本。该标签只在没有负载时生效。有活跃请求时会忽略它。
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: deepseek-coder-7b-v100
+  labels:
+    model.aibrix.ai/name: "deepseek-coder-7b"
+    model.aibrix.ai/min_replicas: "1" # min replica for gpu optimizer when no workloads.
+... rest yaml deployments
+```
+
+重要：PodAutoscaler spec 中的 `minReplicas` 必须设为 0，扩缩容才能按预期工作。设为大于 0 的值会干扰 GPU optimizer 的扩缩容决策。例如，若 GPU optimizer 给出最优配置 `{v100: 0, l20: 4}` ，而 v100 的 PodAutoscaler 设置了 `minReplicas: 1` ，系统将无法按建议将 v100 缩到 0。
+
+### 配置参考 [#configuration-reference]
+
+| 配置项 | 含义 |
+| --- | --- |
+| `AIBRIX_GPU_OPTIMIZER_TRACING_FLAG` （网关插件环境变量，默认 `false` ） | 为 optimizer 记录每请求 token 统计。必需。 |
+| `model.aibrix.ai/name` （每个 Deployment 上的标签） | 共享模型名。必须与存储 profile 时使用的 `model` 一致。 |
+| `model.aibrix.ai/min_replicas` （Deployment 上的标签） | 无流量时该 GPU 类型保留的副本数。至少在一个 Deployment 上设为 `"1"` ，以确保模型始终有就绪 Pod。 |
+| `spec.minReplicas: 0` （每个 PodAutoscaler） | 必需。设为更高值会阻止 optimizer 将该 GPU 类型缩到 0。 |
+| `aibrix_gen_profile ... --cost <n>` | 该 GPU 类型的相对成本。optimizer 会最小化总成本，因此每种 GPU 类型应设置各自的值。 |
+| `routing-strategy: slo` （请求头） | 为该请求启用 SLO 感知路由。变体：`slo-pack-load` 、`slo-least-load` 、`slo-least-load-pulling` （`slo` 的默认值）。 |
+
+### 路由支持 [#routing-support]
+
+性能评估中发现，现有路由策略未能充分反映异构 GPU 不同的服务能力。下图表明当前路由策略无法满足指定的服务水平目标（SLO）。该评估早于上文所述的容量感知 `load-balance` 策略。
+
+[![SLO 路由动机图](/images/docs/motivation.png)](/images/docs/motivation.png)
+
+实验配置如下：
+
+- SLO：每 token 的 P99 延迟 ≤ 0.05 秒。
+- 工作负载：由 [ShareGPT](https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered) （7 RPS）和 CodeGeneration 任务（4 RPS）组成的混合负载，特征为长 prompt（超过 4K token）和短响应（32-64 token）。
+- GPU：由 NVIDIA A10 和 NVIDIA L20 组成的异构 GPU 环境。
+
+实验表明，理想路由场景（Oracle）会将 ShareGPT 负载全部交给 A10 GPU，将 CodeGeneration 负载全部交给 L20 GPU。现有路由策略（woRouting）则在 A10 与 L20 之间随机分配请求，无法复现该理想场景。作为对比，还评估了全部请求仅由能力更强的 L20 GPU 处理的场景（Scalar）。结果表明，尽管 GPU optimizer 能找出最优 GPU 配置（Oracle Cost），当前路由策略仍会导致明显性能下降、网关排队积压、GPU 配置不稳定，并持续违反 SLO。
+
+SLO 路由策略在 v0.4.0 引入，用于解决异构 GPU 部署中的性能问题。请求必须显式指定 `routing-strategy: slo` 请求头才能启用该策略。此外，每种工作负载在每种 GPU 上的 profiling 数据也是有效启用该策略所必需的。
+
+应用 SLO 路由策略的请求示例如下：
+
+```bash
+curl -v http://localhost:8888/v1/chat/completions \
+            -H "model: llama2-7b" \
+            -H "Content-Type: application/json" \
+            -H "Authorization: Bearer [api_key]" \
+            -H "routing-strategy: slo" \
+            -d '{ \
+                    "model": "llama2-7b", \
+                    "messages": [{"role": "user", "content": "Say this is a test!"}], \
+                    "temperature": 0.7 \
+            }'
+```
+
+在相同实验设置下，SLO 路由策略能够达到目标性能。
+
+[![SLO 路由动机图](/images/docs/evaluation.png)](/images/docs/evaluation.png)
+
+SLO 路由策略目前支持三种变体：`slo-pack-load` 、`slo-least-load` 和 `slo-least-load-pulling` （指定 `slo` 时的默认策略）。各变体都会将请求路由到更可能满足对应 SLO 的 GPU，但在同类型 GPU 之间的分配方式不同：
+
+- `slo-pack-load` ：若 profiling 表明不会违反 SLO，优先将请求集中到单个 GPU。
+- `slo-least-load` ：优先将请求路由到同类型中负载最低的 GPU，忽略 profiling 对 SLO 违反的预测。
+- `slo-least-load-pulling` ：优先将请求路由到同类型中负载最低的 GPU。预测会违反 SLO 的请求在网关排队，若 SLO 已被突破则拒绝。
+
+下图比较 `slo/slo-least-load-pulling` 与 `slo-pack-load` 变体的性能。以 `least-request` 策略作为公平对比的基线。
+
+[![SLO 路由动机图](/images/docs/variation_comparison.png)](/images/docs/variation_comparison.png)

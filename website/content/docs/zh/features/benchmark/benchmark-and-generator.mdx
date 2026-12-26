@@ -1,0 +1,201 @@
+---
+title: "基准测试与工作负载生成器"
+---
+
+<span id="benchmark-and-workload-generator" />
+
+<span id="benchmark" />
+
+[AIBrix Benchmark](https://github.com/vllm-project/aibrix/tree/main/benchmarks) 包含以下组件：
+
+- 数据集（Prompt）生成
+- 工作负载生成
+- 基准客户端
+- 基准场景（开发中）
+
+下图展示 AIBrix 基准测试的端到端步骤。图中绿色矩形高亮的是我们的组件。
+
+[![benchmark-component-doc](/images/docs/aibrix-benchmark-component-doc.png)](/images/docs/aibrix-benchmark-component-doc.png)
+
+AIBrix 基准框架的核心是清晰解耦的架构：数据集生成、工作负载整形和基准执行。每个组件可独立定制，便于接入你自己的 prompt 日志、流量追踪或实验工作负载——无论你在做新的模型部署、扩缩策略还是运行时优化。
+
+## 端到端运行 AIBrix Benchmark [#run-aibrix-benchmark-end-to-end]
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+基准脚本 [benchmark.py](https://github.com/vllm-project/aibrix/blob/main/benchmarks/benchmark.py) 执行直到 AIBrix 工作负载格式的所有步骤，并触发基准客户端，而不会为不同场景搭建基准环境。它假定 AIBrix 已经就绪，并期望端点完全可响应。
+
+详细用法和参数配置请参见该 [README](https://github.com/vllm-project/aibrix/blob/main/benchmarks/README.md) 的深入说明。
+
+</div>
+
+首先，确保已按如下方式配置 API key 和端点：
+
+```bash
+export API_KEY="<your_api_key>"
+kubectl -n envoy-gateway-system port-forward service/envoy-aibrix-system-aibrix-eg-903790dc 8888:80 &
+```
+
+使用默认设置运行全部步骤，可尝试：
+
+```bash
+python benchmark.py --stage all --config config.yaml
+```
+
+若脚本成功完成，应看到类似如下输出：
+
+```bash
+INFO:root:Running analysis with args: Namespace(trace='./output/client_output/output.jsonl', output='./output/trace_analysis', goodput_target='tpot:0.5')
+WARNING:root:End-to-End Latency (s) Statistics: Average = 2.9710, Median = 3.0138, 99th Percentile = 3.3668
+WARNING:root:Throughput (per request, toks/s) Statistics: Average = 43.2928, Median = 42.4732, 99th Percentile = 47.2407
+WARNING:root:Tokens per Second Statistics: Average = 169.2524, Median = 165.2006, 99th Percentile = 259.2597
+WARNING:root:Request Prompt Tokens Statistics: Average = 372.7500, Median = 371.0000, 99th Percentile = 670.6400
+WARNING:root:Request Output Tokens Statistics: Average = 128.0000, Median = 128.0000, 99th Percentile = 128.0000
+WARNING:root:Request Total Tokens Statistics: Average = 500.7500, Median = 499.0000, 99th Percentile = 798.6400
+WARNING:root:Time to First Token (TTFT) Statistics: Average = 0.3053, Median = 0.2678, 99th Percentile = 0.5994
+WARNING:root:Time per Output Token (TPOT) Statistics: Average = 0.0208, Median = 0.0216, 99th Percentile = 0.0217
+WARNING:root:Errors Statistics: Average = 0.0000, Median = 0.0000, 99th Percentile = 0.0000
+WARNING:root:Goodput (reqs/s) 1.0000
+WARNING:root:Total Duration (s): 23.778891624999233
+WARNING:root:Total tokens generated (toks): 4006
+WARNING:root:Throughput (end-to-end, toks/s): 168.46874375710644
+INFO:root:========== Benchmark Completed ==========
+```
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+所有配置文件应在 .yaml 文件中指定。示例配置文件见 [here](https://github.com/vllm-project/aibrix/blob/main/benchmarks/config.yaml) 。
+
+要覆盖默认配置，使用 <cite>–override</cite> 标志。例如，要覆盖数据集生成阶段的目标模型和会话数，使用：
+
+```bash
+python benchmark.py --stage all \
+    --config config.yaml \
+    --override target_model="deepseek-llm-7b-chat" \
+    --override dataset_configs.synthetic_multiturn.num_sessions=10
+```
+
+</div>
+
+## 运行数据集生成器 [#run-dataset-generator]
+
+[![benchmark-component-dataset-generator](/images/docs/aibrix-benchmark-dataset.png)](/images/docs/aibrix-benchmark-dataset.png)
+
+AIBrix 数据集生成器的目标是生成 prompt 数据集，或将现有数据集转换为工作负载生成器可采样的格式。AIBrix 数据集生成器可生成遵循特定应用模式（即 cache sharing）的合成 prompt，或将时序追踪（例如 ShareGPT 这类开源 LLM trace）转换为标准数据集格式。合成数据集需要是以下两种格式之一：
+
+- 普通格式（无会话）
+
+```bash
+{"prompt": "XXXX"}
+{"prompt": "YYYY"}
+```
+
+- 会话格式
+
+```bash
+{"session_id": 0, "prompts": ["XXX", "YYY"]}
+{"session_id": 1, "prompts": ["AAA", "BBB", "CCC"]}
+```
+
+数据集生成器要么生成 prompt 数据集，要么将现有数据集转换为上述两种格式之一。
+
+运行数据集生成：
+
+```bash
+python benchmark.py --stage dataset --config config.yaml
+```
+
+目前支持四种数据集：
+
+<strong>1. Controlled Synthetic Sharing</strong> - 该类型允许用户生成 cache sharing 的 <em>plain-format</em> 数据集，具有 <em>受控的 prompt token 长度</em> 和 <em>受控的前缀共享长度</em>，以及受控的前缀数量（即会话数）。要调整 prompt token 长度和共享长度，请在 [configuration file](https://github.com/vllm-project/aibrix/blob/main/benchmarks/config.yaml) 中的 `` `dataset_configs.synthetic_shared` `` 下设置配置变量。
+
+<strong>2. Multiturn Synthetic</strong> - 多轮合成数据生成产生 <em>sessioned-format</em> 数据集。每个会话 ID 映射到每个会话 <em>受控的 prompt 数量</em> 和 <em>受控的 prompt 长度</em>。这些变量位于 [configuration file](https://github.com/vllm-project/aibrix/blob/main/benchmarks/config.yaml) 中的 `` `dataset_configs.synthetic_multiturn` `` 下。
+
+<strong>3. ShareGPT</strong> - 该生成类型将 ShareGPT 数据集转换为含 session_id、prompts 和 completions 的 <em>sessioned-format</em> 数据集。配置变量位于 [configuration file](https://github.com/vllm-project/aibrix/blob/main/benchmarks/config.yaml) 中的 <cite>dataset_configs.sharegpt</cite> 下。
+
+<strong>4. Client trace</strong> - 该生成类型将客户端输出转换为 <em>plain-format</em> 数据集。配置变量位于 [configuration file](https://github.com/vllm-project/aibrix/blob/main/benchmarks/config.yaml) 中的 <cite>dataset_configs.client_trace</cite> 下。
+
+前两种生成合成 prompt，后两种转换外部数据源或基准数据。
+
+要设置生成的数据集类型，将配置文件中的环境变量 <cite>prompt_type</cite> 设为以下取值之一：`` `synthetic_multiturn` ``、`` `synthetic_shared` ``、`` `sharegpt` ``、`` `client_trace` ``。
+
+数据集生成器的细节见 [dataset_generator](https://github.com/vllm-project/aibrix/blob/main/benchmarks/generator/dataset_generator) 目录。
+
+## 运行工作负载生成器 [#run-workload-generator]
+
+[![benchmark-component-workload-generator](/images/docs/aibrix-benchmark-workload.png)](/images/docs/aibrix-benchmark-workload.png)
+
+AIBrix 工作负载生成器的目标是进行工作负载整形。工作负载生成器指定基准客户端要分发的时间和请求。工作负载生成器接受 trace/metrics 文件（指定时间和请求，或指定 QPS/输入/输出量），或用户指定的静态或动态负载模式。工作负载生成器会基于数据集生成器一节中讨论的两种格式之一采样工作负载。生成器目前支持四种工作负载：
+
+<strong>1. “constant” 和 “synthetic” 工作负载类型</strong>
+
+- 工作负载生成器可产生两种 <em>合成负载模式</em>，并有多项可手动调整的工作负载配置（例如流量/QPS 分布、输入请求 token 长度分布、输出 token 长度分布、最大并发会话数等）： 恒定负载（<strong>constant</strong> ）：平均负载（QPS/输入长度/输出长度）保持恒定，波动可控。配置变量位于 [configuration file](https://github.com/vllm-project/aibrix/blob/main/benchmarks/config.yaml) 中的 <cite>workload_configs.constant</cite> 下。 合成波动负载（<strong>synthetic</strong> ）：负载（QPS/输入长度/输出长度）根据可配置参数波动。配置变量位于 [configuration file](https://github.com/vllm-project/aibrix/blob/main/benchmarks/config.yaml) 中的 <cite>workload_configs.synthetic</cite> 下。
+
+<strong>2. “stat” 工作负载类型</strong>
+
+- 对 <em>指标文件（例如从 Grafana dashboard 导出的 .csv 文件）</em>，工作负载生成器会生成遵循文件中所指定采集时序指标的 QPS/输入长度/输出长度分布。工作负载中实际使用的 prompt 基于上一节生成的合成数据集之一。配置变量位于 [configuration file](https://github.com/vllm-project/aibrix/blob/main/benchmarks/config.yaml) 中的 <cite>workload_configs.stat</cite> 下。
+
+<strong>3. “azure” 工作负载类型</strong>
+
+- 对 trace（例如 [Azure LLM trace](https://github.com/Azure/AzurePublicDataset/blob/master/data/AzureLLMInferenceTrace_conv.csv) ），同时提供请求及其关联时间戳，工作负载生成器会生成按时间戳回放请求的工作负载。配置变量位于 [configuration file](https://github.com/vllm-project/aibrix/blob/main/benchmarks/config.yaml) 中的 <cite>workload_configs.azure</cite> 下。
+
+<strong>4. “mooncake” 工作负载类型</strong>
+
+- 对 [Mooncake LLM trace](https://github.com/kvcache-ai/Mooncake/tree/main/FAST25-release/traces) ，提供请求输入/输出、cache block ID 以及请求关联时间戳，工作负载生成器会生成遵循相同流量模式的模拟请求工作负载。配置变量位于 [configuration file](https://github.com/vllm-project/aibrix/blob/main/benchmarks/config.yaml) 中的 <cite>workload_configs.mooncake</cite> 下。
+
+可通过如下方式运行工作负载生成器：
+
+```bash
+python benchmark.py --stage workload --config config.yaml
+```
+
+工作负载生成器会在 <cite>output/workload</cite> 目录生成工作负载文件。文件类似如下：
+
+```bash
+{
+    "timestamp": 19,
+    "requests":
+    [
+        {
+            "prompt": "I need to understand data science ...",
+            "prompt_length": 101,
+            "output_length": null,
+            "session_id": 0
+        },
+        {
+            "prompt": "...",
+            "prompt_length": "...",
+            "output_length": "...",
+            "session_id": "..."
+        }
+    ]
+}
+```
+
+要选择不同的工作负载类型，将配置文件中的环境变量 <cite>workload_type</cite> 设为以下取值之一：`` `constant` ``、`` `synthetic` ``、`` `stat` ``、`` `azure` ``、`` `mooncake` ``。
+
+工作负载生成器的细节见 [workload_generator](https://github.com/vllm-project/aibrix/blob/main/benchmarks/generator/workload_generator) 目录。
+
+## 运行基准客户端 [#run-benchmark-client]
+
+[![benchmark-component-workload-generator](/images/docs/aibrix-benchmark-client.png)](/images/docs/aibrix-benchmark-client.png)
+
+基准客户端支持批处理和流式两种模式。流式模式支持 TTFT/TPOT 等请求内指标。通过 [config.yaml](https://github.com/vllm-project/aibrix/blob/main/benchmarks/config.yaml) 或命令行参数配置端点和目标模型。
+
+可通过如下方式运行基准客户端：
+
+```bash
+python benchmark.py --stage client --config config.yaml
+```
+
+## 运行分析 [#run-analysis]
+
+使用如下方式对基准结果运行分析：
+
+```bash
+python benchmark.py --stage analysis --config config.yaml
+```
+
+通过 [config.yaml](https://github.com/vllm-project/aibrix/blob/main/benchmarks/config.yaml) 或命令行参数配置路径和性能目标。

@@ -1,0 +1,468 @@
+---
+title: "部署网关"
+---
+
+<span id="deploying-gateway" />
+
+<span id="id1" />
+
+本指南介绍 AIBrix 网关组件的生产部署配置。
+
+## 配置资源与副本数 [#configuring-resources-and-replica-count]
+
+生产部署中，建议同时调整 <strong>Gateway Plugin</strong> 和 <strong>Envoy Proxy</strong> 数据面的副本数与资源分配。
+
+默认清单和 chart 为两个组件都提供单副本并设置 `maxUnavailable: 1`。这是开发环境设置：滚动更新会在新 Pod 启动的同时移除旧 Pod，请求在替代 Pod 就绪前会失败。生产环境请使用本指南中的设置。
+
+### Gateway Plugin [#gateway-plugin]
+
+网关插件（`gatewayPlugin` ）负责请求路由逻辑和外部处理。在 `values.yaml` 覆盖文件中设置 `replicaCount` 和容器资源：
+
+```yaml
+gatewayPlugin:
+  replicaCount: 3
+  container:
+    resources:
+      limits:
+        cpu: "16"
+        memory: 32Gi
+      requests:
+        cpu: "16"
+        memory: 32Gi
+```
+
+### Gateway Plugin Kubernetes API Throttling [#gateway-plugin-kubernetes-api-throttling]
+
+Configure the gateway plugin’s API server request rate using container arguments in `config/gateway/gateway-plugin/gateway-plugin.yaml`:
+
+```yaml
+containers:
+  - name: gateway-plugin
+    args:
+      - --kube-api-qps=5
+      - --kube-api-burst=10
+```
+
+`--kube-api-qps` defaults to `rest.DefaultQPS` (5 requests per second), and `--kube-api-burst` defaults to `rest.DefaultBurst` (10 requests). Both must be greater than zero; QPS must also be finite and remain positive when represented as a float32. Invalid values cause the plugin to exit during startup.
+
+The plugin applies these values to its shared Kubernetes REST configuration before creating the core Kubernetes and Gateway API clients. Each client uses the same settings with its own rate limiter; this is not a combined request budget. This configuration is also used when initializing the plugin’s Kubernetes caches. These flags control API server traffic, not inference request QPS.
+
+### 网关插件优雅关闭 [#gateway-plugin-graceful-shutdown]
+
+收到 SIGTERM 或 SIGINT 后，插件先将 gRPC 健康状态标记为 `NOT_SERVING`，等待现有 gRPC 流完成，再停止网关服务、状态同步和缓存工作线程。`--graceful-shutdown-timeout` 限定此等待时间，到期后强制终止剩余 RPC。默认值为 `20s`，且必须为正数，以便在 Kubernetes 默认 30 秒的终止宽限期内预留 10 秒用于清理。
+
+对于较长的流式请求，在 Helm Chart 中启用 `gatewayPlugin.gracefulShutdown.enabled`，并设置 `gateway.envoyAsSideCar=false`。这需要重新构建包含独立 `/prestop` 二进制程序的网关镜像。该命令先等待端点变更传播，再轮询 Pod 本地的 `gateway_in_flight_requests` 指标，直到连续三次取得有效的零值或达到截止时间。插件会将指标初始化为零，让尚未处理过请求的 Pod 也能排空。缺失或无效的样本以及获取失败都会重置连续零值计数。
+
+该命令接受 `--metrics-url`、`--propagation-delay`、`--timeout` 和 `--poll-interval` 参数。后三个参数支持 `10s` 等 Go 时长格式；Helm 配置值仍以整数秒为单位。每次获取都绕过代理、拒绝重定向，且受 5 秒上限和钩子剩余预算约束。大于 8 MiB 的响应视为获取失败。请同时升级镜像和 Chart；调用 `/prestop.sh` 的自定义钩子须改用 `/prestop`。镜像不再包含 Shell 钩子和 BusyBox。现有 `/gateway-plugins prestop` 子命令仍可供自定义钩子使用；Chart 使用较小的独立程序，以避免初始化网关软件包。
+
+Helm hook 的默认总预算为 300 秒，其中包含 10 秒的传播等待，每 2 秒轮询一次。启用后，chart 根据 `grpcDrainTimeoutSeconds` 设置 `--graceful-shutdown-timeout`，默认值为 30 秒。`terminationGracePeriodSeconds` 必须至少为 `timeoutSeconds + grpcDrainTimeoutSeconds + 10`。10 秒的清理预留时间只是下限：当 `AIBRIX_STATESYNC_ENABLED=true` 时，仅状态同步就可能等待 90 秒，HTTP 关闭和 OpenTelemetry 刷新还各自可能需要 5 秒。请根据启用的服务增加 Pod 终止宽限期。
+
+此 hook 及其滚动更新设置默认关闭。启用后将设置 `maxUnavailable: 0`、`maxSurge: 1` 和 `minReadySeconds: 10`，需要为额外的 Pod 预留容量。重新构建的网关镜像即使未启用 Helm hook，也会采用有时限的 gRPC 排空和新的关闭顺序。
+
+通过 `gateway.envoyProxy.gracefulShutdown.enabled` 配置独立部署的 Envoy 代理。此功能要求 Envoy Gateway v1.2.0 或更高版本及匹配的 `EnvoyProxy` CRD，使用其原生关闭管理器，并保留其生成的生命周期钩子。请同时升级控制器和 CRD：旧版 CRD 可能裁剪 `spec.shutdown` 字段，导致排空未启用。升级 Envoy Gateway 时，请重新检查生成的钩子和关闭管理器参数。配置示例和预算约束见 [Helm chart shutdown settings](https://github.com/vllm-project/aibrix/blob/main/dist/chart/README.md#gateway-plugin-graceful-shutdown)。使用长 SSE 流分别验证插件和 Envoy 的滚动更新，包括空闲 Pod 和超出预算的流；每次测试均应保持其他网关组件和模型后端可用。
+
+即使启用了该钩子并使用多个副本，滚动更新仍然是尽力而为的：在新的 gateway 策略应用到运行中的代理时，以及旧插件 Pod 在其替代就绪后被移除时，仍可能有少量请求失败、流被切断。请在规划升级窗口时为此预留余量。
+
+### Gateway Plugin Model Discovery and Listing [#gateway-plugin-model-discovery-and-listing]
+
+The plugin can omit Kubernetes resource types that it does not serve. The following options keep Pod discovery and select a list containing only models with a ready Pod:
+
+```yaml
+containers:
+  - name: gateway-plugin
+    args:
+      - --watch-model-adapters=false
+      - --watch-model-claims=false
+      - --model-list-mode=ready-pods
+```
+
+Adapter and ModelClaim watching both default to `true`. Disabling adapter watching avoids listing or watching its CRD and removes it from required cache sync. Disabling claim watching also ignores ModelClaim runtime annotations on Pods when building the model cache. These options do not remove either feature from deployments that leave it enabled.
+
+`--model-list-mode` defaults to `known`, which retains the existing cached model-name list. `ready-pods` includes a name when at least one associated Pod has an IP, is Ready, and is neither terminating nor draining. This Pod check does not verify an adapter’s load status, HTTPRoute acceptance, or a complete prefill/decode pair. An empty cache returns an empty list.
+
+To require a recent Kubernetes discovery snapshot before returning the list, set a positive `--model-list-discovery-max-age` duration. For example:
+
+```yaml
+containers:
+  - name: gateway-plugin
+    args:
+      - --model-list-mode=ready-pods
+      - --model-list-discovery-max-age=5m
+```
+
+The duration is the maximum age of a successful verification, not a polling interval; zero (the default) preserves the existing behavior. The first list request, and the first request after that age expires, obtains a current, paginated Kubernetes LIST of Pods and enabled ModelAdapters and compares it with events already applied to the gateway cache. Only one verification runs at a time. A failed or mismatched LIST, a request timeout, or a reported watch error invalidates the previous proof. The endpoint returns HTTP 503 with a `service_unavailable` error until a later verification succeeds; retries after failure are limited to once every five seconds. A healthy installation with no models still returns HTTP 200 with an empty list. Each gateway replica performs its own verification, so choose the duration with API-server load in mind. The verification request has a ten-second timeout.
+
+With verification enabled, the plugin opens its HTTP listener before initial discovery completes and returns the same 503 while its cache is unavailable. This only covers requests that reach the plugin; when no gateway process or ready Service endpoint is reachable, the front proxy controls the response.
+
+网关插件在其 HTTP 端口上通过同一个处理程序提供 `GET /v1/models` 和 `GET /v1/models/`，支持带查询字符串的请求，且不进行重定向。标准 Kubernetes Envoy 路由仍将模型列表请求发送到元数据服务；如果客户端需要获取插件的列表，请将这些请求路由到插件的 HTTP 端口。对于默认的 Kustomize 安装，以下可选 HTTPRoute 将 `/v1/models` 和 `/v1/models/` 都转发到插件 Service 的 8080 端口。这些精确匹配优先于现有元数据路由的前缀匹配，而 `/v1/files` 和 `/v1/batches` 保持原有的目标：
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: gateway-plugin-model-list
+  namespace: aibrix-system
+spec:
+  parentRefs:
+    - name: aibrix-eg
+  rules:
+    - matches:
+        - path:
+            type: Exact
+            value: /v1/models
+        - path:
+            type: Exact
+            value: /v1/models/
+      backendRefs:
+        - name: aibrix-gateway-plugins
+          port: 8080
+```
+
+Apply the route only when you intend to expose the plugin’s list. Confirm its `Accepted` and `ResolvedRefs` conditions before relying on it. The route does not change whether the plugin returns `known` or `ready-pods`; that choice comes from `--model-list-mode`.
+
+### 网关插件服务发现过期检测 [#gateway-plugin-discovery-staleness]
+
+每个网关副本都维护一份自己的 Pod 列表，由 Kubernetes watch 持续更新。如果某个副本与 API server 断开连接，watch 会在后台重试，而该副本会继续基于原有的 Pod 列表进行路由，其中包括之后已被删除的 Pod。它的健康状态不会改变，在默认日志级别下也不会输出任何日志。
+
+为了让这种情况可被观测，每个副本都会独立于 watch 事件检查 API server：
+
+- <strong>可达性</strong>（始终开启）：每个间隔执行一次 `limit=1` 的 `LIST pods`，作为一致性读取（API server 会确认 etcd 的当前版本）。每次检查的时长上限为间隔的一半，因此检查之间不会重叠。每个副本每个间隔只发出一个很小的请求，且不需要网关角色已有权限之外的任何权限。
+- <strong>一致性</strong>（仅在设置 `--model-list-discovery-max-age` 时开启）：即上一节所述的校验，现在按自己的节奏运行，而不再只在调用 `/v1/models` 时运行。它每个最大有效期内最多执行一次完整的 LIST，现在即使没有人调用 `/v1/models` 也会执行，并保留该校验的十秒超时。失败后，下一次尝试前的等待时间会加倍，最长五分钟，因此对大型集群来说过慢的 LIST 不会每个间隔都重复执行。可达性检查在失败后恢复时，等待时间会重新从一个间隔开始，并加上最多一个间隔的随机延迟，以免所有副本同时发起完整的 LIST。
+
+```yaml
+containers:
+  - name: gateway-plugin
+    args:
+      - --discovery-check-interval=10s   # default; 0 disables the check
+      - --discovery-unreachable-threshold=30s  # default; at least twice the interval
+```
+
+该检查导出以下指标：
+
+- `aibrix_gateway_discovery_reachability_age_seconds`：距离可达性检查上一次成功经过的秒数。
+- `aibrix_gateway_discovery_unreachable`：该时长达到 `--discovery-unreachable-threshold` 时为 1，否则为 0。
+- `aibrix_gateway_discovery_consistency_last_verified_age_seconds`：距离缓存上一次与完整 LIST 一致经过的秒数，无论该 LIST 由本检查还是 `/v1/models` 请求发起。仅在开启一致性检查时提供。
+- `aibrix_gateway_discovery_watch_progress_age_seconds`：距 Pod informer 的 resource version 上次变化（无论来自 watch 事件、watch bookmark 还是重新 list）经过的秒数。该值每个间隔采样一次，因此最多可能偏高一个间隔。它只覆盖 Pod watch，不包括 ModelAdapter。仅当 API server 为 Kubernetes 1.31 或更高版本时才会导出（见下文）。
+- `aibrix_gateway_discovery_watch_progress_supported`：导出 watch 进度时长时为 1，未导出时为 0。
+- `aibrix_gateway_discovery_verification_failures_total`：失败的检查次数，按 `check` 区分（`reachability` 或 `consistency`）。
+
+只有可达性检查决定不可达指标。一致性检查要求完全一致，因此在其 LIST 期间发生的任何 Pod 或 ModelAdapter 变更，都会让健康的副本检查失败；滚动更新期间出现单次失败是正常的。如果可达性检查成功，而一致性时长持续上升，则说明缓存没有收敛。由于失败的检查最多会退避五分钟，连续几次失败就可能让健康副本的一致性时长达到大约五分钟加上最大有效期，因此针对它设置的告警阈值应高于这个值。
+
+watch 进度时长用于发现已连接但卡住的 watch，且不产生任何请求：检查只读取 informer 已推进到哪里。每次 Pod 变更都会将其重置。没有 Pod 变更时，它只会随 watch bookmark 推进；API server 大约每分钟发送一次 bookmark，而只有自上一次 bookmark 以来有操作推进了 API server 的 Pod watch 缓存，bookmark 才会携带更新的 resource version。在运行 Kubernetes 1.31 和 1.37 的空闲测试 API server 上，可达性 LIST 起到了这个作用：检查运行期间版本大约每 60 秒变化一次，静止时间从未超过约 61 秒。没有该检查时，1.31 上空闲的 Pod watch 会停止推进：一次运行中它静止了 300 秒；另一次运行中它在大约一分钟后推进了一次，之后静止了 310 秒。这就是该指标只在检查运行时才存在的原因。
+
+在 Kubernetes 1.29 上，该检查没有作用：无论是否运行检查，空闲的 Pod watch 在 300 秒内都没有收到任何推进版本的 bookmark，因此健康副本上的该时长会持续上升。为此，网关在启动时读取一次 API server 版本，仅在 1.31 或更高版本上导出该时长。在更低版本上，以及无法读取版本时，网关不导出该时长，将 `aibrix_gateway_discovery_watch_progress_supported` 设为 0，并记录检测到的版本。1.30 未经测量，按更低版本处理。1.31 这一下限来自在测试 API server 上观察到的行为，而不是已知的机制。如果更新版本的集群在 Pod 没有变化时也出现持续上升的时长，请将该信号视为在该集群上不受支持。版本只在启动时读取，因此将 API server 升级到 1.31 后，需要重启网关才会开始导出该时长。
+
+当它超过三分钟（大约三个 bookmark 周期），而副本仍能访问 API server 时触发告警：
+
+```yaml
+- alert: AIBrixGatewayDiscoveryWatchStalled
+  expr: |
+    max by (pod) (aibrix_gateway_discovery_watch_progress_age_seconds) > 180
+      and on (pod) max by (pod) (aibrix_gateway_discovery_unreachable) == 0
+```
+
+bookmark 周期由 API server 内部决定，无法配置，因此阈值应保持为它的倍数，而不要调得更紧。在低于 1.31 的版本上不会导出该时长，因此这条告警永远不会触发；请查看 supported 指标，以区分这种情况与健康的 watch。
+
+在生产环境中启用这条告警之前，请先在你自己的 API server 版本上观察该指标一段时间：保持可达性检查开启、Pod 没有变化，并确认它的峰值保持在一个 bookmark 周期左右（大约 60 到 70 秒）。上面的数据来自测试 API server，而不是生产集群。
+
+请基于不可达指标配置告警。如果只有一个副本报告不可达而其他副本没有，说明该副本自身的连接已断开；如果所有副本同时报告，则问题出在 API server：
+
+```yaml
+- alert: AIBrixGatewayDiscoveryUnreachable
+  expr: max by (pod) (aibrix_gateway_discovery_unreachable) == 1
+  for: 1m
+```
+
+阈值用于吸收一次正常的 watch 重连，因此请将其设置得高于一次重连所需的时间。`for` 子句再要求副本持续处于不可达状态，因此在默认配置下，告警会在大约 90 秒没有成功检查后触发。
+
+该检查不能证明的内容：
+
+- 可达性只能证明 API server 能响应该副本，不能证明 watch 仍在正常投递事件。已连接但卡住的 watch 会体现在 watch 进度时长上；启用一致性检查时，也会体现在一致性时长上。
+- watch 进度时长保持较低，只能证明 Pod watch 最近至少收到了一个 bookmark，不能证明每个 Pod 事件都已送达。只有一致性检查会将缓存与 API server 进行比较。测试中无法复现 API server 可达但 watch 卡住的情况，因此尚未观察到上面的告警在这种情况下触发。
+- 报告不可达不会改变就绪状态或路由。该副本仍保留在 Service 端点中，并继续基于最后已知的 Pod 列表进行路由。
+
+在独立模式下没有 API server，因此不会运行检查，也不会上报任何服务发现指标。
+
+### Envoy Proxy [#envoy-proxy]
+
+Envoy 代理（`gateway.envoyProxy` ）是由 Envoy Gateway 管理的数据面组件。按如下方式设置 `replicas` 和每个容器的资源：
+
+```yaml
+gateway:
+  envoyProxy:
+    replicas: 3
+    container:
+      envoy:
+        resources:
+          limits:
+            cpu: "8"
+            memory: 16Gi
+          requests:
+            cpu: "8"
+            memory: 16Gi
+```
+
+## 为多副本部署启用 Redis [#enabling-redis-for-multi-replica-deployments]
+
+运行多个网关插件副本时，需要共享状态，以使所有实例对路由决策达成一致（例如 prefix-cache 块分配、限流计数器）。必须同时配置以下两项：
+
+1. <strong>连接 Redis</strong> — 网关插件在启动时读取 `REDIS_HOST` 环境变量。如果未设置该变量或 Redis 不可达，每个副本仅使用进程内状态，会导致各 Pod 之间路由不一致。
+2. <strong>启用跨副本状态同步</strong> — 设置 `AIBRIX_STATESYNC_ENABLED=true` 会启用基于 Redis 的增量同步机制，在副本间传播 prefix-cache 状态。没有该标志时，网关仍会为其他用途（例如限流）连接 Redis，但 <strong>不会</strong> 在 Pod 之间同步 prefix-cache 路由状态，因此多副本 `prefix-cache` 路由仍会产生不一致的决策。
+
+通过更新 `values.yaml` 覆盖文件同时启用这两项：
+
+```yaml
+gatewayPlugin:
+  dependencies:
+    redis:
+      host: ""   # leave empty to use the chart-managed Redis (aibrix-redis-master)
+      port: 6379
+  container:
+    envs:
+      AIBRIX_STATESYNC_ENABLED: "true"
+```
+
+Helm chart 会根据 `gatewayPlugin.dependencies.redis.host` 自动设置 `REDIS_HOST` ，该字段为空时默认为 `<release-name>-redis-master` 。对于外部 Redis 集群，将 `host` 设置为 Redis 端点的服务主机名或 IP。
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+`AIBRIX_STATESYNC_ENABLED` 默认为 `false` 。必须显式设置为 `true` 才会启用跨副本状态同步。将网关插件扩展到多个副本时，漏设该标志是 `prefix-cache` 路由不一致最常见的原因。
+
+</div>
+
+### 为 Redis 规划容量 [#sizing-redis]
+
+内置 Redis 实例部署在 `metadata.redis` 下。对于使用多个网关插件副本的生产负载，请在默认值基础上提高其 CPU、内存，以及（若使用持久化）存储：
+
+```yaml
+metadata:
+  redis:
+    replicas: 1
+    container:
+      resources:
+        requests:
+          cpu: "1"
+          memory: 2Gi
+        limits:
+          cpu: "2"
+          memory: 4Gi
+```
+
+合适的容量取决于请求吞吐量和进行中的不同 prefix-cache key 数量。作为起点，大约按 <strong>每 1 000 个并发请求 1 GiB 内存</strong> 分配；如果 Redis 成为延迟瓶颈，再增加 CPU（监控 `redis_commands_duration_seconds` ）。
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+如果使用外部托管 Redis（例如 AWS ElastiCache、Google Memorystore），将 `gatewayPlugin.dependencies.redis.host` 设置为外部端点，并从覆盖文件中删除 `metadata.redis` 块 — 提供自定义 host 时，chart 不会部署自带 Redis。
+
+</div>
+
+## Disabling Gateway Rate Limiting [#disabling-gateway-rate-limiting]
+
+Set `AIBRIX_DISABLE_RATE_LIMITING=true` on the gateway plugin to disable AIBrix user RPM/TPM and model RPS quota enforcement. The setting defaults to `false`. When disabled, the gateway skips AIBrix user lookup and does not use the `user` header as routing identity, but it forwards the header unchanged.
+
+```yaml
+gatewayPlugin:
+  container:
+    envs:
+      AIBRIX_DISABLE_RATE_LIMITING: "true"
+```
+
+The setting does not disable the per-replica `requestsInflight` guard or disconnect Redis. Keep Redis configured when session affinity, asynchronous jobs, state synchronization, or other gateway features require it. Because disabled mode leaves routing user identity empty, asynchronous video jobs use the shared ownership scope. The unauthenticated `user` header does not isolate one caller’s video jobs from another caller’s jobs in this mode.
+
+## 配置缓冲区限制、连接与 QPS [#configuring-buffer-limits-connections-and-qps]
+
+AIBrix 在 `gateway` 下提供三个策略开关，用于控制客户端、Envoy 代理与后端 Pod 之间的流量。
+
+### 客户端流量策略 [#client-traffic-policy]
+
+`clientTrafficPolicy` 控制来自外部客户端的连接和请求大小：
+
+- <strong>bufferLimit</strong> — 每个请求/响应体缓冲的最大字节数（输入/输出大小）。默认 `4194304` 为 4 MiB。如果工作负载发送较大 prompt 或接收较大 completion，请增大该值。
+- <strong>connectionLimit</strong> — 代理接受的最大同时 TCP 连接数。
+- <strong>http2.maxConcurrentStreams</strong> — 每个来自客户端的连接上的最大并发 HTTP/2 流数。
+
+```yaml
+gateway:
+  clientTrafficPolicy:
+    connection:
+      bufferLimit: 4194304   # bytes; 4 MiB default
+      connectionLimit:
+        value: 1024
+    http2:
+      maxConcurrentStreams: 1024
+```
+
+### 后端流量策略 [#backend-traffic-policy]
+
+`backendTrafficPolicy` 控制 Envoy 如何在后端 Pod 之间分配负载，并限制单个缓慢或故障 Pod 的影响范围：
+
+- <strong>circuitBreaker.maxConnections</strong> — 到单个后端 Pod 的最大 TCP 连接数。
+- <strong>circuitBreaker.maxParallelRequests</strong> — 到单个后端 Pod 的最大进行中请求数（结合延迟时相当于有效 QPS 上限）。
+- <strong>circuitBreaker.maxPendingRequests</strong> — 等待连接到后端 Pod 的最大排队请求数。
+- <strong>circuitBreaker.maxParallelRetries</strong> — 到后端 Pod 的最大并发重试数。
+- <strong>circuitBreaker.maxRequestsPerConnection</strong> — 单条连接在回收前可服务的最大请求数。
+- <strong>http2.maxConcurrentStreams</strong> — 到后端 Pod 的每个连接上的最大并发 HTTP/2 流数。
+
+```yaml
+gateway:
+  backendTrafficPolicy:
+    circuitBreaker:
+      maxConnections: 1024
+      maxParallelRequests: 1024
+      maxParallelRetries: 1024
+      maxPendingRequests: 1024
+      maxRequestsPerConnection: 1024
+    http2:
+      maxConcurrentStreams: 1024
+```
+
+### Envoy Patch Policy [#envoy-patch-policy]
+
+`envoyPatchPolicy` 提供直接作用于 Envoy xDS 配置的更底层覆盖，涵盖路由超时和 original-destination 集群的限制：
+
+- <strong>route.timeout</strong> — Envoy 等待后端响应的最长时间。对长时间推理请求请增大该值。
+- <strong>route.connectTimeout</strong> — 与后端 Pod 建立 TCP 连接的最长时间。
+- <strong>circuitBreakers.maxConnections / maxRequests / maxPendingRequests</strong> — 语义与上述后端流量策略相同，但作用于 Envoy 集群级别。
+
+```yaml
+gateway:
+  envoyPatchPolicy:
+    route:
+      timeout: 120s
+      connectTimeout: 6s
+    circuitBreakers:
+      maxConnections: 1024
+      maxRequests: 1024
+      maxPendingRequests: 1024
+```
+
+## 选择路由策略 [#choosing-a-routing-strategy]
+
+如果未提供 `routing-strategy` 头，网关默认使用 `random` 路由。
+
+### External decision services [#external-decision-services]
+
+For production `external` routing, run at least two decision-service replicas behind a stable Kubernetes Service, budget its synchronous latency within the Gateway request path, and alert on timeout, fallback, and circuit-open outcomes. Use HTTPS or an appropriate cluster NetworkPolicy and store bearer tokens in a mounted Secret file. Test Authoritative denial and service unavailability before enabling fail-closed traffic. External business-policy state is owned by the service; Gateway bulkhead and circuit state is local to each Gateway replica. See [外部副本路由](/zh/docs/features/gateway-routing/external-replica-routing/).
+
+```bash
+# No routing-strategy header — gateway picks a random ready pod
+curl -v http://${ENDPOINT}/v1/chat/completions \
+-H "Content-Type: application/json" \
+-d '{
+    "model": "your-model-name",
+    "messages": [{"role": "user", "content": "Hello!"}],
+    "temperature": 0.7
+}'
+```
+
+对于生产负载，建议根据流量模式选择策略：
+
+<strong>多轮对话或 prompt 前缀重叠的负载 — 使用</strong> `prefix-cache`
+
+当请求共享相同 prompt 前缀（例如 system prompt、few-shot 示例或对话历史）时，`prefix-cache` 会将每个请求路由到 GPU 内存中已持有匹配 KV-cache 块的 Pod，减少重复计算并改善延迟。算法内部与配置选项见 [prefix cache routing details](https://github.com/vllm-project/aibrix/blob/main/pkg/plugins/gateway/algorithms/prefix_cache_readme.md) 。
+
+```bash
+curl -v http://${ENDPOINT}/v1/chat/completions \
+-H "routing-strategy: prefix-cache" \
+-H "Content-Type: application/json" \
+-d '{
+    "model": "your-model-name",
+    "messages": [
+        {"role": "system", "content": "You are a helpful assistant."},
+        {"role": "user", "content": "What is the capital of France?"}
+    ],
+    "temperature": 0.7
+}'
+```
+
+<strong>无前缀重叠的独立请求 — 使用</strong> `least-request`
+
+当每个请求的 prompt 都不同且无法从 KV-cache 复用中获益时，`least-request` 始终路由到进行中请求最少的 Pod，从而均匀分配负载。
+
+```bash
+curl -v http://${ENDPOINT}/v1/chat/completions \
+-H "routing-strategy: least-request" \
+-H "Content-Type: application/json" \
+-d '{
+    "model": "your-model-name",
+    "messages": [{"role": "user", "content": "Summarize this document: ..."}],
+    "temperature": 0.7
+}'
+```
+
+<strong>需要计算分离的高吞吐负载 — 使用</strong> `pd`
+
+Prefill-Decode（PD）分离将 LLM 推理的两个阶段拆分到专用 Pod：prefill Pod 处理 prompt，decode Pod 生成 token。这样可以对每种 Pod 独立规划容量和扩缩容，在高请求量下提升 GPU 利用率。
+
+```bash
+curl -v http://${ENDPOINT}/v1/chat/completions \
+-H "routing-strategy: pd" \
+-H "Content-Type: application/json" \
+-d '{
+    "model": "your-model-name",
+    "messages": [{"role": "user", "content": "Explain quantum entanglement."}],
+    "temperature": 0.7
+}'
+```
+
+部署要求与配置选项见 [prefill-decode disaggregation details](https://github.com/vllm-project/aibrix/blob/main/pkg/plugins/gateway/algorithms/pd_readme.md) 。
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+`random` 适用于测试和低流量、对路由质量要求不高的场景。任何生产部署都应显式设置 `routing-strategy` ，避免依赖默认值。
+
+</div>
+
+## 排空 Pod [#draining-pods]
+
+网关会将带有 `aibrix.ai/draining=true` 注解的 Pod 排除出就绪 Pod 路由候选。当某个 role 配置了 `drain.timeoutSeconds > 0` 时，RoleSet 和 PodSet 控制器会在删除服务 Pod 之前设置该注解。这给网关时间停止分配新请求，然后再由控制器移除该 Pod。
+
+网关仅将排空注解视为路由信号：
+
+```text
+RoleSet/PodSet controller
+   -> patch Pod: aibrix.ai/draining=true
+   -> patch Pod: aibrix.ai/drain-start-time=<RFC3339 UTC>
+   -> patch Pod: aibrix.ai/drain-reason=scale-in|rollout
+   -> patch Pod: aibrix.ai/drain-target-action=delete
+
+Gateway pod cache
+   -> observes the Pod update
+   -> filters the Pod out of ready routing candidates
+
+RoleSet/PodSet controller
+   -> waits for drain.timeoutSeconds
+   -> deletes the Pod
+```
+
+超时与删除决策由控制器负责。网关不解析 `drain-start-time` ，也不发出排空生命周期事件。
+
+## 按模型配置路由 [#per-model-routing-configuration]
+
+当单个网关部署服务多个模型时，可能需要按模型使用不同路由策略 — 例如聊天模型用 `prefix-cache` ，批处理推理模型用 `pd` 。AIBrix 通过 <strong>Model Config Profiles</strong> 支持这一点：可用注解将路由配置直接附加到每个模型的 Pod，并在请求时通过 `config-profile` 头选择 profile。
+
+```bash
+# Select the "low-latency" profile for this request
+curl -v http://${ENDPOINT}/v1/chat/completions \
+-H "config-profile: low-latency" \
+-H "Content-Type: application/json" \
+-d '{
+    "model": "your-model-name",
+    "messages": [{"role": "user", "content": "Hello!"}],
+    "temperature": 0.7
+}'
+```
+
+如果省略 `config-profile` 头，则使用该模型的 `defaultProfile` 。这样同一网关可按模型实施不同的路由策略、prompt 长度分桶和 PD 模式，而无需部署单独的网关实例。
+
+配置 profile 的设置和完整注解 schema 见网关路由指南中的 [配置 Profile](/zh/docs/features/gateway-routing/gateway-plugins/#config-profiles) 。包含 RPS 限制在内的生产指导见 [生产模型部署](/zh/docs/production/model-deployment/#model-deployment-production) 。
+
+## 下一步？ [#whats-next]
+
+- [生产模型部署](/zh/docs/production/model-deployment/) ：在该网关后部署模型
+- [可观测性](/zh/docs/production/observability/) ：网关指标与仪表盘
+- [Prefill/Decode 分离（PD）](/zh/docs/features/gateway-routing/pd-disaggregation/) ：将 prefill 与 decode 分离
+- [AIBrix 网关](/zh/docs/designs/aibrix-gateway/) ：路由决策如何产生

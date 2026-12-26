@@ -1,0 +1,580 @@
+---
+title: "Model Claim"
+---
+
+<span id="model-claim" />
+
+<span id="modelclaim" />
+
+<div className="admonition warning">
+<p className="admonition-title">警告</p>
+
+ModelClaim 是实验性功能。使用前请先阅读 [限制](/zh/docs/features/model-serving/model-claim/#limitations)。
+
+</div>
+
+ModelClaim 让多个模型共用同一组 GPU。你先部署一个热池，即由运行 AIBrix runtime agent 的 GPU Pod 组成的 Deployment，再为每个模型创建一个 ModelClaim。控制器把每个模型作为独立的引擎进程，启动在 GPU 有空间的 Pod 上，AIBrix 网关再按模型名把请求路由到该引擎。热池还可以让空闲的模型休眠，把显存腾给正在使用的模型，对休眠模型的下一个请求会唤醒它。
+
+ModelClaim 适合只在部分时间繁忙、否则各自都要独占一块 GPU 的模型。
+
+[![ModelClaim 把模型放置到 GPU 热运行时池上，并发布给 AIBrix 网关](/images/docs/modelclaim-overview.png)](/images/docs/modelclaim-overview.png)
+
+## 工作原理 [#how-it-works]
+
+```mermaid
+
+        flowchart LR
+  subgraph P["Warm pool Pod"]
+    R["Runtime agent"] --> E1["Engine for model A"]
+    R --> E2["Engine for model B"]
+  end
+  U["Client"] --> G["AIBrix gateway"]
+  G -->|"requests for model A"| E1
+  M["ModelClaims"] --> C["ModelClaim controller"]
+  C -->|"start, sleep, wake, KV limits"| R
+  C -.->|"routes, as Pod annotations"| G
+```
+
+- <strong>热池</strong> 是一个 Deployment，其 Pod 运行 ModelClaim 的 runtime 镜像，并申请固定数量的 GPU。在每个 Pod 中，runtime agent 替控制器启动、停止、休眠和唤醒引擎进程。
+- <strong>ModelClaim</strong> 指定一个模型及其所在的热池，还设置引擎参数，并声明一个实例需要多少显存。
+- <strong>ModelClaim 控制器</strong> 把每个 claim 放置到 GPU 有空间的 Pod 上，并让 runtime agent 在那里启动引擎。同一块 GPU 上的引擎通过 kvcached 共用这块 GPU 的显存来存放各自的 KV cache，控制器为每个引擎设定 KV cache 上限。引擎就绪后，控制器把它的端口写进 Pod 上的一个注解，本指南称之为该引擎的路由（route）。
+- <strong>AIBrix 网关</strong> 读取这些路由，把每个请求发给对应模型的引擎。如果模型在休眠，网关会请控制器唤醒它，并让客户端重试。
+
+## 限制 [#limitations]
+
+- <strong>每个 claim 一个引擎。</strong> `replicas` 必须为 1，因此一个 claim 只在一个 Pod 上运行一个引擎。
+- <strong>已测试的环境。</strong> ModelClaim 已在 NVIDIA H20 GPU 上配合 vLLM 测试过，覆盖单个 Pod 内张量并行度为 1 和 2 的情况。流水线并行、张量并行度大于 2、每个 Pod 超过两块 GPU 以及其他型号的 GPU 都未经测试。不支持数据并行。
+- <strong>每个热池只有一种 GPU 布局。</strong> vLLM 的 claim 必须用满所在 Pod 的全部 GPU，因此并行方式不同的模型要放在不同的热池里。
+- <strong>主机内存不受管理。</strong> ModelClaim 用 vLLM 的 sleep level 1 让引擎休眠，它会把模型权重从 GPU 移到主机内存，直到引擎被唤醒。控制器在放置 claim 和让引擎休眠时都不计算主机内存。如果一个节点上有很多模型同时休眠，节点可能耗尽内存，引擎可能因此被杀掉。请按热池中所有模型同时休眠的情况设置其内存请求。
+- <strong>休眠与唤醒按热池设置，且只在有请求时唤醒。</strong> 只有 vLLM 引擎会休眠。休眠策略作用于热池中的每个模型，因此必须保持唤醒的模型需要放在不启用空闲休眠的热池里。休眠的模型只有在发给它的请求到达 AIBrix 网关时才会被唤醒。网关会对这个请求返回 503，而不是挂起等待，因此客户端必须重试。
+- <strong>显存按声明计算。</strong> 控制器信任 claim 在 `perGPU` 中声明的数值，不会测量模型的占用。kvcached 只限制 KV cache，因此实际需要超过所声明占用的引擎可能耗尽 GPU 显存。
+- <strong>不支持热迁移。</strong> 当 claim 的引擎永久失败，或无法在原地唤醒时，claim 会迁移到另一个 Pod。新的引擎会在那里重新加载模型，在它就绪之前，该模型不提供服务。
+- <strong>不支持硬抢占。</strong> `SleepLowerPriority` 是可逆操作，并保留 victim 的实例绑定。目前不支持 `StopLowerPriority`；持久化的排空、停止、重启恢复和 victim 重新进入机制由 [issue #3154](https://github.com/vllm-project/aibrix/issues/3154) 单独跟踪。
+- <strong>runtime 镜像。</strong> 发布的 runtime 镜像只包含 vLLM，并且只构建了 `linux/amd64` 版本。它从 `main` 发布，不属于 AIBrix 的正式版本。`engine: sglang` 需要你自己构建包含 SGLang 和 kvcached 的镜像，且未经测试。
+- <strong>模型来源。</strong> 只测试过 Hugging Face 的模型（`huggingface://`）。
+- <strong>claim 名称。</strong> claim 的名称最多 63 个字符，因为它是 Pod 上注解键的一部分。
+- <strong>没有访问控制。</strong> runtime agent 在 8080 端口上的 API 没有认证，引擎也会在自己的端口（20000 到 20999）上接受 vLLM 自带的休眠和唤醒调用。任何能访问到热池 Pod 的程序，都能启动、停止、休眠或唤醒其中的引擎。请限制对这些端口的访问，例如用 NetworkPolicy 只允许 ModelClaim 控制器、Envoy 和 Prometheus 访问。
+
+## 开始之前 [#before-you-begin]
+
+- 一个 Kubernetes 集群，带有 `linux/amd64` 的 NVIDIA GPU 节点和 NVIDIA device plugin。
+- AIBrix 控制面。其标准安装已包含 ModelClaim 的 CRD 和控制器，以及网关对它的支持。参见 [安装](/zh/docs/getting_started/installation/installation/)。
+- GPU 节点能访问 Docker Hub 以拉取 runtime 镜像，也能访问存放模型的位置。
+
+检查控制面是否就绪：
+
+```bash
+kubectl get crd modelclaims.model.aibrix.ai
+kubectl -n aibrix-system rollout status deployment/aibrix-controller-manager --timeout=10m
+kubectl -n aibrix-system rollout status deployment/aibrix-gateway-plugins --timeout=10m
+```
+
+## 快速上手 [#quick-start]
+
+示例在 `default` 命名空间里用一块 GPU 运行两个小型 Qwen 模型。每个 claim 声明 6 GiB 的占用和 1 GiB 的 KV 下限，因此 GPU 至少需要 14 GiB，Pod 还会申请 16 GiB 主机内存。请在仓库根目录下运行这些命令。
+
+创建热池并等待其 Pod 就绪：
+
+```bash
+kubectl apply -f samples/modelclaim/warm-runtime-pool.yaml
+kubectl -n default rollout status deployment/warm-runtime-pool --timeout=15m
+```
+
+创建两个 claim，并观察它们启动：
+
+```bash
+kubectl apply -f samples/modelclaim/modelclaims.yaml
+kubectl -n default get modelclaims -w
+```
+
+claim 被放置后显示 `Activating`，引擎开始服务后显示 `Active`。首次启动需要下载模型，可能要几分钟：
+
+```text
+NAME          PHASE    DESIRED   READY   ENGINE   ARTIFACT                                   AGE
+qwen25-0-5b   Active   1         1       vllm     huggingface://Qwen/Qwen2.5-0.5B-Instruct   3m
+qwen3-0-6b    Active   1         1       vllm     huggingface://Qwen/Qwen3-0.6B              3m
+```
+
+要通过网关发送请求，请在另一个终端里保持一个到 Envoy 的 port-forward：
+
+```bash
+ENVOY=$(kubectl -n envoy-gateway-system get service \
+  --selector=gateway.envoyproxy.io/owning-gateway-namespace=aibrix-system,gateway.envoyproxy.io/owning-gateway-name=aibrix-eg \
+  -o jsonpath='{.items[0].metadata.name}')
+kubectl -n envoy-gateway-system port-forward "service/$ENVOY" 8888:80
+```
+
+然后以 claim 的 `modelName` 作为模型名发送请求。必须带上 `routing-strategy` 请求头，原因见 [请求](/zh/docs/features/model-serving/model-claim/#requests)：
+
+```bash
+curl -s localhost:8888/v1/chat/completions \
+  -H 'Content-Type: application/json' -H 'routing-strategy: random' \
+  -d '{"model": "qwen3-0.6b", "messages": [{"role": "user", "content": "Say hello."}], "max_tokens": 32}'
+```
+
+给热池设置休眠策略，让空闲的模型休眠：
+
+```bash
+kubectl -n default annotate deployment/warm-runtime-pool --overwrite \
+  'claim.model.aibrix.ai/pool-policy={"lifecycle":{"sleepAfterSeconds":60}}'
+```
+
+模型连续 60 秒没有请求后，控制器会让它休眠，其 claim 显示 `Sleeping`。之后发给它的下一个请求会得到带 `Retry-After: 3` 的 `503`，同时网关请求唤醒该模型。三秒后重试；模型可能仍在唤醒中。
+
+清理时请先删除 claim，以便控制器停止它们的引擎：
+
+```bash
+kubectl delete -f samples/modelclaim/modelclaims.yaml
+kubectl delete -f samples/modelclaim/warm-runtime-pool.yaml
+```
+
+## 热池 [#warm-pools]
+
+热池就是一个 Deployment。示例运行一个带一块 GPU 的 Pod：
+
+<include lang="yaml">../../../../../../samples/modelclaim/warm-runtime-pool.yaml</include>
+
+各字段的作用：
+
+<dl>
+
+<dt>`claim.model.aibrix.ai/pool` 和 `claim.model.aibrix.ai/enabled` 标签</dt>
+
+<dd>
+
+claim 通过热池的 `pool` 标签选择热池。控制器只会把 claim 放置到同时带有 `enabled: "true"` 的 Pod 上。已经在某个 Pod 上的 claim，在该 Pod 失去任一标签后仍留在那里，直到 Pod 停止运行或被删除。
+
+</dd>
+
+<dt>`nvidia.com/gpu`</dt>
+
+<dd>
+
+每个 Pod 的 GPU 数量。vLLM 的 claim 只会运行在 GPU 数量等于其张量并行度乘以流水线并行度的 Pod 上。对于需要两块 GPU 的模型，请另建一个 Pod 申请两块 GPU 的热池，并为 claim 设置 `--tensor-parallel-size: "2"`。
+
+</dd>
+
+<dt>`image`</dt>
+
+<dd>
+
+`aibrix/kvcached-runtime` 包含 runtime agent、vLLM 和 kvcached，基于 `ghcr.io/ovg-project/kvcached-vllm:kvcached-v0.1.6-vllm-v0.30.0` 构建。CI 在每次推送到 `main` 时发布它，打上 `nightly` 标签和该提交的完整 SHA 标签。如果控制面是从 `main` 构建的，请使用同一提交的镜像，并用 SHA 标签固定版本。使用 `nightly` 且拉取策略为示例中的 `IfNotPresent` 时，节点会一直使用它第一次拉取的 `nightly`。AIBrix 正式版本不发布这个镜像。对于正式版本或其他基础镜像，请从控制面所用的提交自行构建镜像：
+
+```bash
+export AIBRIX_CONTAINER_REGISTRY_NAMESPACE=<your registry>/aibrix
+export KVCACHED_RUNTIME_BASE_IMAGE=<base image with vLLM and kvcached>
+export IMAGE_TAG="$(git rev-parse HEAD)"
+IS_MAIN_BRANCH=false make docker-build-kvcached-runtime docker-push-kvcached-runtime
+```
+
+</dd>
+
+<dt>`resources.requests.memory`</dt>
+
+<dd>
+
+供 runtime agent 及其引擎使用的主机内存。休眠的引擎会把模型权重留在主机内存里，因此请按该 Pod 上所有模型同时休眠的情况来设置。
+
+</dd>
+
+<dt>`/dev/shm`</dt>
+
+<dd>
+
+一个基于内存的卷，kvcached 和 vLLM 用它在进程之间共享内存。示例为它分配了 16 GiB。
+
+</dd>
+
+<dt>`hf-cache` 卷和 `AIBRIX_WEIGHT_CACHE_DIR`</dt>
+
+<dd>
+
+该卷是节点上的一个目录，挂载在 Hugging Face 缓存目录 `/root/.cache/huggingface`，引擎会把模型下载到这里。因此在该节点上重建的 Pod 无需重新下载模型。`AIBRIX_WEIGHT_CACHE_DIR` 让 runtime agent 也使用这个目录，并在其中记录它服务过的模型。控制器会优先选择服务过该模型的 Pod。
+
+</dd>
+
+<dt>`/var/run/aibrix`</dt>
+
+<dd>
+
+runtime agent 在这里保存它的引擎列表。agent 重启后会读取这份列表，接管原有的引擎，而不会重启它们。
+
+</dd>
+
+<dt>`ENABLE_KVCACHED: "false"` 和 `KVCACHED_AUTOPATCH: "0"`</dt>
+
+<dd>
+
+这两个变量作用于 runtime agent 本身，agent 不能自己加载 kvcached。agent 会在它启动的每个引擎中开启 kvcached。
+
+</dd>
+
+<dt>其他环境变量</dt>
+
+<dd>
+
+引擎会继承容器的环境变量。如果模型需要，请在容器上设置 `HF_TOKEN` 或 `HF_ENDPOINT`。
+
+</dd>
+
+<dt>`readinessProbe`</dt>
+
+<dd>
+
+runtime agent 在 `/healthz` 上有响应后，Pod 就绪。网关只把请求发给就绪的 Pod。
+
+</dd>
+
+<dt>指标 Service</dt>
+
+<dd>
+
+它的 `aibrix.ai/metrics: modelclaim-runtime` 标签和名为 `runtime` 的端口，让 Prometheus 能找到 runtime agent 的指标。参见 [监控](/zh/docs/features/model-serving/model-claim/#monitoring)。
+
+</dd>
+
+</dl>
+
+修改 Pod 模板（例如镜像）会替换 Pod。原 Pod 上的引擎随之停止，控制器会重新放置它们的 claim。
+
+## ModelClaim 资源 [#modelclaims]
+
+示例中的 claim：
+
+<include lang="yaml">../../../../../../samples/modelclaim/modelclaims.yaml</include>
+
+| 字段 | 含义 |
+| --- | --- |
+| `modelName` | 客户端在请求中作为 `model` 发送的名称，默认为 claim 的名称。同一命名空间中的每个 claim 都需要各自的模型名。如果两个 claim 使用同一个名称，已有引擎的 claim 保留它；否则由较早创建的 claim 保留，除非它的 `perGPU` 或 `engineConfig` 无效。另一个 claim 保持 `Pending`，其 `Scheduled` 条件的原因为 `ModelNameInUse`。网关按模型名路由，不区分命名空间，因此不同命名空间中使用同一名称的 claim 会分担该名称的请求。 |
+| `podSelector` | 必填。在 claim 所在命名空间的 Pod 中选择热池，通常按 `claim.model.aibrix.ai/pool` 选择。 |
+| `artifactURL` | 必填。模型的来源，例如 `huggingface://Qwen/Qwen3-0.6B`。 |
+| `engine` | `vllm` 或 `sglang`，默认为 `vllm`。 |
+| `replicas` | 必须为 1，即默认值。 |
+| `priority` | 未放置的 claim 竞争同一个热池时，值较高的不可变非负 32 位放置优先级会获得下一次放置机会。省略时默认为 0。 |
+| `preemptionPolicy` | 不可变。默认值 `Never` 保持非抢占式放置。未放置的 claim 需要 GPU 空间时，`SleepLowerPriority` 可以让请求空闲且优先级严格更低的 vLLM claim 休眠。 |
+| `engineConfig.args` | 引擎参数及其取值，均为字符串。值为空字符串时，只添加参数本身，不带值。 |
+| `engineConfig.env` | 可选。为该引擎及其工作进程设置字符串字面值，仅覆盖该引擎继承的 Runtime 容器默认值。引擎重启或重新调度后仍使用这些配置。 请在更新 ModelClaim CRD 并升级 controller-manager 和目标预热池中的 Runtime 后使用此字段。变量名不能为空，也不能包含 `=` 或 NUL。变量值不能包含 NUL。此字段最多支持 24 个条目。 Kubernetes 拒绝设置由 Runtime 管理的 `ENABLE_KVCACHED`、`KVCACHED_AUTOPATCH` 和 `KVCACHED_IPC_NAME`。 为了保留资源池配置的设备可见范围，Kubernetes 拒绝在此字段中设置 `CUDA_VISIBLE_DEVICES` 和 `NVIDIA_VISIBLE_DEVICES`，也拒绝设置用于开启 vLLM 休眠和唤醒端点的 `VLLM_SERVER_DEV_MODE`。容器未设置该变量时，Runtime 默认使用 `1`。 GPU 分配器选项等环境配置可能改变显存占用。请使用最终生效的引擎配置（包括 `engineConfig.args` 和 `engineConfig.env`）测量 `perGPU.maximumFootprint` 和 `perGPU.kvFloor`。放置时会根据这些声明判断引擎能否与其他模型共用 GPU。 引擎环境变量可以影响代码加载，因此只应向受信任的运维人员授予 ModelClaim 写权限。请勿在此字段中存放凭证。 |
+| `perGPU.maximumFootprint` | 放置时需要。一个实例在一块 GPU 上除 KV cache 以外占用的最大显存，包括权重、CUDA graph、激活值以及分配器保留的内存。 |
+| `perGPU.kvFloor` | 放置时需要。一个实例在一块 GPU 上处理一个最大长度的请求所需的 KV cache。 |
+
+claim 创建后只有 `perGPU` 可以修改。要修改其他字段，请删除 claim 后重新创建。
+
+### 放置优先级 [#placement-priority]
+
+`priority` 仅决定尚未拥有实例的 claim 的放置顺序。它是非负 `int32`：数值较高者优先，省略字段即为 0。该值不可变；要修改它，请创建新的 ModelClaim。
+
+对于竞争至少一个相同 Pod 且优先级相同的 claim，控制器按创建时间、再按名称提供可靠的 FIFO 准入。省略 `priority` 的 claim 会以优先级 0 参与竞争，并采用相同的确定性 FIFO 准入；其顺序不取决于哪个协调事件先发生。控制器使用 BestEffortFIFO：当前无法放入也无法腾出空间的高优先级或较早 claim，不会阻塞其后的可行 claim。选择不同热池的 claim 不会竞争。
+
+使用默认的 `preemptionPolicy: Never` 时，优先级决定哪个尚未放置的 claim 获得下一次放置机会，不会停止或迁移现有实例。正常放置仍可能调整 KV 限制以腾出空间，也可能让符合条件的空闲引擎休眠，但只限于其 claim 的优先级与正在放置的 claim 相同或更低的引擎。claim 开始腾出空间并持有有效预留后，会一直保有该放置轮次，直到完成放置、释放预留、预留到期或 claim 被删除；之后到达的更高优先级 claim 不能夺取它。只要可行的高优先级 claim 持续到达，严格优先级可能使低优先级 claim 长期得不到放置。
+
+引擎无法激活且没有实例的 claim 在激活失败退避期间保持 `Failed`，并且在等待期间不会阻塞其后的可行 claim。重试到期后，它会按自身数值优先级和 FIFO 位置重新参与准入；`Failed` 不会降低其优先级。
+
+### 软抢占 [#soft-preemption]
+
+在未放置的 claim 上设置 `preemptionPolicy: SleepLowerPriority`，可通过让低优先级引擎休眠来腾出空间。对于该 claim，这会替代普通的腾空流程；即使相同优先级的引擎已经超过普通空闲阈值，也不会回退为让它们休眠。该字段不可变，默认值为 `Never`。在该字段出现前创建的 claim 按 `Never` 处理。
+
+victim 必须位于同一命名空间和 preemptor 选中的 Pod 上，数值优先级严格更低，并且是 claim 与 Runtime 状态均为 Active、Alive、Ready 的 vLLM 引擎。victim 自身的 `preemptionPolicy` 不会被考虑。`Never` 只表示 claim 不会抢占其他 claim，并不能让它免于被抢占。Runtime snapshot 必须含有权威的请求指标，running 和 waiting 都必须为零。缺失指标绝不会被视为空闲。热池的休眠资格仍然适用；软抢占要求 `noWakeReserveWhileAsleep: true`，并且只绕过 `sleepToMakeRoomAfterSeconds`。
+
+规划器先保护优先级，再减少 victim 数量。它先考虑数值优先级更低的 victim，再按空闲时间和 claim 名称排序。跨 Pod 比较时依次考虑最高 victim 优先级、victim 优先级总和、休眠占用是否已知、victim 数量、首个空闲时间、制品缓存和 Pod 名称。因此，对优先级 100 的 preemptor，多个优先级 1 的 victim 优于一个优先级 90 的 victim。
+
+对于未知的休眠占用，跨 Pod 排名会包含按乐观估算腾出空间所需的完整 victim 前缀；实际执行仍会在首个占用未知的 victim 处停止，并根据测得的占用重新规划。
+
+控制器为目标卡预留两分钟，并在每次协调中只让一个 victim 休眠。如果 victim 的休眠占用未知，控制器只休眠该 victim，读取新的 Runtime snapshot 后重新规划，而不会假定其声明的全部内存都已释放。在物理空间可用前，preemptor 保持 `Pending`，Scheduled 原因为 `MakingRoom`。claim 优先级严格高于 preemptor 的请求触发唤醒会保留其容量预留，并按普通唤醒准入接受判断。相同或更低优先级的唤醒在抢占预留释放或过期前不能占用该空间。恢复普通唤醒准入后，需要腾出空间的唤醒 claim 只能休眠优先级相同或更低的空闲邻居；严格更高优先级的 claim 仍受保护。符合条件的 victim 继续按最长空闲时间排序，若相同则按 claim 名称排序。唤醒请求之间继续沿用现有的 FIFO 顺序。
+
+Status 中不存储跨 claim 所有权。控制器重启后，已经休眠的 victim 仍以 Runtime 和 claim Status 为权威；preemptor 会测量当前卡，并在仍需空间时建立新预留。Sleep 失败会释放预留、保持 victim 的权威状态不变，并进入普通放置退避，让另一个可行的等待 claim 继续。
+
+成功的 victim 会收到 `PreemptedBySleep` Event。操作失败会在两个 claim 上发出 `PreemptionFailed`。控制器通过 `aibrix_modelclaim_preemption_attempts_total{policy,result,reason}` 和 `aibrix_modelclaim_preemption_victims_total{action,result}` 统计有界结果；这些标签特意不包含对象名、命名空间、Pod 名称和 UID。
+
+runtime agent 会自行设置 `--model`、`--served-model-name`、`--host`、`--port` 和 `--enable-sleep-mode`，因此不要在 `engineConfig.args` 中设置它们。同样不要设置 `--gpu-memory-utilization`，因为 KV cache 由 kvcached 管理。带有该参数的 vLLM claim 会以 `InvalidEngineConfig` 失败。并行度不是正整数，或数据并行度不为 1 的 claim 也是如此。
+
+### 声明模型在一块 GPU 上需要多少显存 [#declare-what-a-model-needs-on-a-gpu]
+
+只有当某个 Pod 的 GPU 能容纳 claim 的 `maximumFootprint` 加上 `kvFloor` 时，控制器才会把 claim 放置到该 Pod 上。该 GPU 上已有的引擎按其占用和 KV cache 计算，每个 KV cache 至少按其有效 KV 下限计算。使用张量并行或流水线并行时，请按占用最多的那块 GPU 填写这些数值。
+
+控制器不会测量模型，请自行测量：
+
+1. 先用宽裕的数值创建 claim，放在空间充足的 GPU 上。
+2. 向它发送最大长度的请求。在它处理这些请求时，runtime snapshot（参见 [状态](/zh/docs/features/model-serving/model-claim/#status)）中的 `hbm_peak_bytes` 是该引擎的显存用量，`kv_used_bytes` 是其 KV cache。占用约等于 `hbm_peak_bytes` 减去 `kv_used_bytes`。如果 runtime agent 无法把 GPU 进程对应到该引擎，`hbm_peak_bytes` 会为 0，这时改看引擎启动时该 GPU 的 `hbm_free_bytes` 下降了多少。
+3. 把 `maximumFootprint` 降到测得的值，并留一些余量。对于单 GPU 上的模型，`kvFloor` 约为 2 × 层数 × KV 头数 × 头维度 × 每个值的字节数 × 最大模型长度。
+
+声明多于模型所需会浪费空间，声明不足则可能耗尽 GPU 显存。
+
+没有 `perGPU`，或其中有非正数值的 claim，会停留在 `Pending`，其 `Scheduled` 条件为 `InvalidPerGPU`。比热池中每块 GPU 都大的 claim 会停留在 `Pending`，原因为 `TooLargeForAnyCard`。
+
+## 放置与显存 [#placement-and-gpu-memory]
+
+满足以下条件的 Pod 可以接收 claim：与 claim 在同一命名空间、匹配其 `podSelector`、带有 `claim.model.aibrix.ai/enabled: "true"`、正在运行且有 IP 地址，并且 GPU 数量与 claim 所需相同。控制器会把 claim 放置到其中 GPU 有空间的 Pod 上。在这些 Pod 中，它优先选择服务过该模型的 Pod，因为权重已经在节点上；其次选择醒着的模型最少的 Pod，再次选择空间最多的 Pod。
+
+如果没有 Pod 有空间，claim 会停留在 `Pending`。其 `Scheduled` 条件为 `NoMatchingPods`，消息中会指出最接近的 Pod 以及它还差什么。控制器会在 10、20、40 秒后重试，之后每分钟重试一次。当可能有了空间时，例如另一个 claim 被删除或进入休眠，它也会立即重试。
+
+当多个尚未放置的 claim 都能使用同一块新可用空间时，优先级按 [放置优先级](/zh/docs/features/model-serving/model-claim/#placement-priority) 所述选择第一个可行 claim。其他方面可行但在等待更早放置轮次的 claim 保持 `Pending`，其 `Scheduled` 原因为 `WaitingForPlacementTurn`。这种等待不会增加因放置被拒绝而产生的退避。
+
+控制器在每块 GPU 上的引擎之间划分这块 GPU。每个引擎保有其声明的占用，以及至少等于其有效 KV 下限的 KV cache。GPU 可用显存的其余部分分给醒着的引擎作为 KV cache，繁忙的引擎分得更多。GPU 的可用显存是其总显存减去驱动保留的部分。kvcached 让每个引擎不超过它的 KV 上限，claim 把这个上限记录在 `status.instances[].kvLimitBytes` 中。当引擎启动、停止、休眠或唤醒，以及负载在引擎之间转移时，这些上限会随之变化。
+
+引擎在启动时一次性确定 KV 块池的大小，给它设置的 KV 上限绝不能超过这个大小。运行时代理在快照中以 `kv_initial_capacity_bytes` 报告这个大小，控制器和运行时将引擎的 KV 上限限制在这个大小以内。超出该上限的空间保持不分配。大小未知时，该字段为 `null`。只要启动容量仍可捕获，运行时就会推迟写入 KV 上限。对于已保存但暂时无法验证的容量上限，超过该上限的写入最多推迟五秒；如果验证超时，则沿用之前不施加容量限制的回退行为。无法捕获且没有已保存的上限等待验证时，不施加这一容量限制。
+
+有效 KV 下限为声明的 `kvFloor`；当已知的启动容量为正数且更小时，将其降低到该启动容量。控制器通过 claim 上的 `KVCapacityBelowFloor` Warning 报告这一降低。
+
+引擎只有在就绪并且运行在其 KV 上限之内时，才会加入路由。如果有其他程序调高了引擎的 KV 上限，控制器会把它改回来，并在改回之前让该引擎退出路由。
+
+## 休眠与唤醒 [#sleep-and-wake]
+
+热池的休眠策略是其 Deployment 上的一个 JSON 注解 `claim.model.aibrix.ai/pool-policy`，作用于热池中的每个模型：
+
+```bash
+kubectl -n default annotate deployment/warm-runtime-pool --overwrite \
+  'claim.model.aibrix.ai/pool-policy={"lifecycle":{"sleepAfterSeconds":300,"noWakeReserveWhileAsleep":true}}'
+```
+
+| 字段 | 含义 |
+| --- | --- |
+| `lifecycle.sleepAfterSeconds` | 模型空闲多久后，控制器让它休眠。没有正在运行或等待的请求时，模型即为空闲。不设置该字段或设为 0，则除非需要腾出空间，模型都保持唤醒。这只在开启 `noWakeReserveWhileAsleep` 时允许。 |
+| `lifecycle.noWakeReserveWhileAsleep` | 默认为 `false`，即休眠的模型保留其在 GPU 上的空间。为 `true` 时，休眠的模型只预留它仍占用的显存，其余部分可供其他模型使用。 |
+| `lifecycle.sleepToMakeRoomAfterSeconds` | 仅在开启 `noWakeReserveWhileAsleep` 时使用。模型空闲多久后，控制器才可以为了给另一个模型腾出空间而让它休眠。默认为 30 秒，如果 `sleepAfterSeconds` 更短，则默认取 `sleepAfterSeconds`。该值必须为正数，且在设置了 `sleepAfterSeconds` 时不能比它长。 |
+
+如果策略含有未知字段或无效值，策略会被关闭，Deployment 上会产生一个 `InvalidPoolPolicy` Event。策略还接受一个已弃用的 `reclaim` 部分，它对声明了 `perGPU` 的 claim 不起作用。
+
+模型空闲达到 `sleepAfterSeconds` 后，控制器会让它休眠。控制器先把模型从路由中移除，再确认一次没有正在处理的请求。如果有，模型保持唤醒。否则，引擎以 vLLM 的 sleep level 1 休眠，把权重移到主机内存，并把 KV cache 释放给醒着的模型。claim 显示 `Sleeping`。
+
+当发给休眠模型的请求到达网关时，网关返回 503，并在 Pod 上写入一个唤醒请求（如果还没有的话）。控制器随后唤醒引擎，并在引擎就绪后把它重新加入路由。同一个休眠模型的多个请求只会触发一次唤醒。模型开始服务、唤醒失败或过了五分钟后，控制器会删除该唤醒请求。
+
+默认情况下，休眠的模型保留其在 GPU 上的空间，以便在原地唤醒。只有其有效 KV 下限以上的 KV cache 会分给同一 GPU 上的其他模型，它唤醒时这些模型会归还。
+
+开启 `noWakeReserveWhileAsleep` 后，休眠的模型只预留它在 GPU 上仍占用的部分，这部分由 runtime agent 在每次休眠后测量。其余空间可以分给其他模型，因此热池能容纳的模型可以多于全部醒着时能容纳的数量。这样，模型唤醒时需要重新获得空间：
+
+- 如果其 GPU 有空间，立即唤醒。
+- 否则，控制器让同一 GPU 上的其他模型休眠，从空闲最久的开始，每次一个，直到要唤醒的模型能放下。它只会选择已空闲达 `sleepToMakeRoomAfterSeconds` 秒，且 claim 优先级与要唤醒模型的 claim 相同或更低的模型。在此期间，要唤醒的模型的 claim 显示 `WaitingForRoom`，每个为此休眠的模型都会得到一个 `SleptToMakeRoom` Event。
+- 如果没有模型可以为它休眠，而另一个 Pod 有空间，该模型会迁移过去，由新的引擎在那个 Pod 上加载它。
+- 否则，它会等待空间，最多等五分钟，之后的下一个请求会再次请求唤醒。
+
+在这样的热池中，没有 Pod 有空间容纳的新 claim 也可以获得空间。控制器让某个 Pod 上的空闲模型休眠，在该 claim 被放置之前，其 `Scheduled` 条件为 `MakingRoom`。与模型唤醒时一样，控制器只选择其 claim 的优先级与新 claim 相同或更低的模型。如果某个 Pod 上的唤醒请求现在或腾出空间后能够满足，控制器不会在该 Pod 上为新 claim 腾出空间，无论唤醒模型的优先级如何。如果只有优先级更高的模型能为新 claim 腾出空间，其 `Scheduled` 条件为 `NoMatchingPods`，消息中会说明这一点。该 claim 的优先级还决定它在等待中的 claim 之间的放置轮次，详见 [放置优先级](/zh/docs/features/model-serving/model-claim/#placement-priority)。`SleepLowerPriority` 使用相同的热池安全规则和预留，但可以在普通 `sleepToMakeRoomAfterSeconds` 时长结束前，让请求空闲且优先级严格更低的引擎休眠。
+
+如果 runtime agent 无法测量休眠引擎仍占用的显存，该引擎会保留其全部空间，其 claim 会得到一个 `SleepingFootprintUnknown` Event。开启 `noWakeReserveWhileAsleep` 时，不要通过 runtime agent 的 API 唤醒引擎，因为这样的唤醒会跳过控制器的空间检查。
+
+## 故障 [#failures]
+
+每个引擎都是独立的进程，因此一个引擎崩溃只会停止它自己。如果引擎在唤醒状态下崩溃，runtime agent 会在 2、4、8、16、32 秒后在同一端口上重启它。这种重启在引擎的整个生命周期内最多进行五次。重启期间，该模型退出路由，同一 Pod 上的其他模型继续服务。
+
+vLLM 引擎在就绪之后，如果连续一分钟没有通过健康检查，也算作崩溃。例如，EngineCore 已经退出，而 API 服务器仍在运行时，就会出现这种情况。这时 runtime agent 会停止该引擎的所有进程，并按同样的方式重启它。仍在启动的引擎没有这个时限，因为加载模型可能需要一段时间。
+
+休眠中的引擎不会被原地重启，因为它重启后会处于唤醒状态，却没有控制器为唤醒腾出的空间。如果它的进程在休眠时退出，runtime agent 会将其标记为失败。引擎也可能在唤醒过程中意外退出，例如其 EngineCore 内存不足时。这时唤醒会失败，runtime agent 会检查该引擎。如果它的进程已经退出，或者连续三次没有通过健康检查，runtime agent 会停止它的所有进程，并将其标记为失败。
+
+第五次重启后再次崩溃的引擎即为永久失败，在休眠或唤醒过程中意外退出的引擎也是如此。其 claim 会得到一个 `EngineFailed` Event。如果另一个 Pod 有空间，控制器会停止该引擎，并立即在那里启动 claim。否则，claim 显示 `Failed`，原因为 `EngineFailed`，其 `Scheduled` 条件会说明它为何无法迁移。runtime snapshot 中该引擎的 `last_error` 说明了它崩溃的原因。
+
+引擎也可能没有崩溃，却一直不在路由中，原因是它始终没有就绪，或者它的 KV 上限没有生效。控制器给这样的引擎 30 分钟，并用两种方式计时。一种从引擎最近一次状态变化算起，例如启动、就绪或重启，以 runtime agent 报告的为准。另一种从控制器第一次看到该引擎不在路由中时算起。以较短的计时为准，所以一个服务了几个小时后才离开路由的引擎，仍有完整的 30 分钟。控制器只在内存中保存第二种计时。控制器重启后，这个计时会重新开始，因此只会让超时来得更晚。
+
+时限到了，claim 显示 `Failed`，并得到一个 `ActivationTimedOut` Event。随后控制器停止该引擎，并反复请求，直到 runtime agent 接受停止。之后，如果另一个 Pod 有空间，控制器会在那里启动 claim。
+
+如果 runtime agent 崩溃，其引擎会继续运行。镜像会重启 agent，agent 从 `/var/run/aibrix` 接管这些引擎，端口不变。
+
+如果 Pod 消失，其上的引擎随之消失，控制器会重新放置它们的 claim。
+
+## 请求 [#requests]
+
+向 AIBrix 网关发送请求时，以 claim 的 `modelName` 作为模型名，并指定路由策略，例如请求头 `routing-strategy: random`。网关也可以从其 `ROUTING_ALGORITHM` 环境变量取得默认策略。两者都没有时，网关会查找该模型的 HTTPRoute，而 ModelClaim 不会创建它，因此会返回 503。
+
+在引擎加入路由之后，且只在 Pod 就绪时，网关会把每个请求发到该引擎在其 Pod 上的端口。当模型无法服务时，网关会立即应答，而不是挂起请求。错误信息会给出模型的状态，有原因时也会给出原因。
+
+| 模型状态 | 网关的应答 |
+| --- | --- |
+| 正在启动、已永久失败，或等待放置 | 503，带 `Retry-After: 10` |
+| 休眠中，未给出原因，且已通过 Pod 绑定请求唤醒 | 503，带 `Retry-After: 3` |
+| 等待空间以便唤醒，或正在为它腾出空间 | 503，带 `Retry-After: 20` |
+| 正在迁移到另一个 Pod | 503，带 `Retry-After: 30` |
+| 因 `InvalidEngineConfig`、`InvalidPerGPU` 或 `TooLargeForAnyCard` 而无法运行 | 503，不带 `Retry-After`，因为重试没有用 |
+| 网关不认识该模型 | 400 |
+
+网关先按原因、再按状态选择重试间隔，其他会提示重试的情况都是 10 秒。仅通过状态为网关所知、阶段为 `Sleeping` 且没有原因的 claim 会得到 10 秒，因为网关无法为它请求唤醒。
+
+## 删除 claim [#deleting-claims]
+
+删除 claim 时，控制器先把它从路由中移除，网关因此不再向它发送请求。然后控制器给引擎最多 90 秒（从删除时算起）处理完正在进行的请求，再请 runtime agent 停止它。休眠中或正在启动的引擎会被立即停止。请先删除 claim，再删除其热池，以便控制器停止它们的引擎。
+
+runtime 开始停止引擎时发送 SIGTERM。如果 30 秒后引擎进程或其进程组仍然存活，supervisor 会尝试向该引擎的进程组发送 SIGKILL。此宽限期独立于 controller 的排空超时；它是信号升级的时间阈值，并不保证进程退出或 Claim 删除会在固定时间内完成。
+
+## 状态 [#status]
+
+`kubectl get modelclaims` 显示每个 claim 的阶段：
+
+| 阶段 | 含义 |
+| --- | --- |
+| `Pending` | 尚未放置。`Scheduled` 条件会说明原因。 |
+| `Activating` | 引擎正在启动或重启，或在等待其 KV 上限生效。此时它不在路由中。 |
+| `Active` | 引擎正在提供服务。 |
+| `Sleeping` | 引擎在休眠，请求会唤醒它。 |
+| `Failed` | 引擎已永久失败（`EngineFailed`）、未能及时加入路由（`ActivationTimedOut`）、无法启动（`ActivateFailed`）或正在迁移到另一个 Pod（`Moving`），或者引擎参数无效（`InvalidEngineConfig`）。 |
+
+claim 有了引擎后，`Scheduled` 条件为 `Placed`。在此之前，它给出以下原因之一：
+
+| 原因 | 含义 |
+| --- | --- |
+| `NoMatchingPods` | 目前没有 Pod 能接收该 claim。消息中会说明原因。 |
+| `TooLargeForAnyCard` | 热池中没有足够大的 GPU 能容纳该 claim。 |
+| `InvalidPerGPU` | 缺少 `perGPU`，或其中有不可用的数值。 |
+| `MakingRoom` | 正在让空闲模型休眠，为该 claim 腾出空间。 |
+| `WaitingForPlacementTurn` | 另一个可行 claim 在同一热池具有更早的优先级/FIFO 放置轮次。 |
+| `ModelNameInUse` | 命名空间中的另一个 claim 保留了相同的 `modelName`。消息中会给出该 claim 的名称。 |
+
+claim 提供服务时，`Ready` 条件为 `True`，原因为 `ModelClaimActive`。否则，其原因说明是什么让 claim 无法服务：
+
+| 原因 | 含义 |
+| --- | --- |
+| `EngineStarting` | 引擎正在启动或重启，或在等待其 KV 上限生效。 |
+| `EngineSleeping` | 引擎在休眠。 |
+| `WaitingForRoom` | 引擎已被请求唤醒，但其 GPU 暂时没有空间。 |
+| `Moving` | 引擎无法在原地唤醒，claim 正在迁移到另一个 Pod。 |
+| `EngineFailed` | 引擎已永久失败。 |
+| `ActivateFailed` | runtime agent 无法启动该引擎。控制器会重试。 |
+| `InvalidEngineConfig` | 引擎参数无效，必须重新创建 claim。 |
+| `NotPlaced` | claim 失去了引擎（例如随其 Pod 一起消失），正在等待重新放置。 |
+
+claim 还会以 Event 记录发生在它身上的事情，例如 `Activated`、`Sleeping`、`Waking`、`Woken`、`KVLimitSet`、`Rescheduled` 和 `DrainTimedOut`。优先级 Sleep 还会在 victim 上记录 `PreemptedBySleep`；操作失败时，会在涉及的两个 claim 上记录 `PreemptionFailed`。控制器的 Kubernetes 客户端对每个 claim 在一次突发中最多发送 25 个 Event，之后每五分钟发送一个，因此繁忙的 claim 可能会漏掉一些 Event。其阶段和条件始终是最新的。
+
+要查看更多细节，可以读取 claim、其 Pod 上的路由以及 runtime snapshot。snapshot 列出了 Pod 上的每个引擎，包括其阶段、端口、KV 上限、KV 用量和 `last_error`：
+
+```bash
+kubectl -n default describe modelclaim qwen3-0-6b
+POD=$(kubectl -n default get modelclaim qwen3-0-6b -o jsonpath='{.status.instances[0].pod}')
+kubectl -n default get pod "$POD" -o jsonpath='{.metadata.annotations.route\.claim\.model\.aibrix\.ai/qwen3-0-6b}'
+kubectl -n default exec "$POD" -c aibrix-runtime -- curl -s localhost:8080/v1/runtime/snapshot
+```
+
+路由的形式如下：
+
+```json
+{"model":"qwen3-0.6b","port":20000,"state":"active","wakeByRequest":true}
+```
+
+其 `state` 为 `active`、`activating`、`sleeping` 或 `failed`，除非状态为 `active`，否则端口为 0。处于等待中的路由还可能给出 `reason`，例如 `WaitingForRoom`。`wakeByRequest` 告诉网关通过控制器来唤醒模型。
+
+## 标签与注解 [#labels-and-annotations]
+
+前四个键由你设置。其余的由 AIBrix 写入，请不要改动。
+
+| 键 | 所在位置 | 设置者 | 用途 |
+| --- | --- | --- | --- |
+| `claim.model.aibrix.ai/pool` | 热池 Deployment 和 Pod 上的标签 | 你 | 热池的名称。claim 在 `podSelector` 中按它选择热池，ServiceMonitor 会把它复制为指标标签 `pool`。 |
+| `claim.model.aibrix.ai/enabled: "true"` | 热池 Pod 上的标签 | 你 | 允许控制器把 claim 放置到该 Pod 上。 |
+| `claim.model.aibrix.ai/pool-policy` | 热池 Deployment 上的注解 | 你 | 休眠策略，JSON 格式。参见 [休眠与唤醒](/zh/docs/features/model-serving/model-claim/#sleep-and-wake)。 |
+| `aibrix.ai/metrics: modelclaim-runtime` | 热池指标 Service 上的标签 | 你 | 让 ModelClaim 的 ServiceMonitor 找到该 Service。 |
+| `route.claim.model.aibrix.ai/<claim>` | 热池 Pod 上的注解 | 控制器 | claim 在该 Pod 上的路由，JSON 格式，包含 `model`、`port` 和 `state`。网关依据它路由请求。 |
+| `wake.modelclaim.aibrix.ai/<claim>` | 热池 Pod 上的注解 | 网关 | 请控制器唤醒该 claim 休眠中的引擎，值为请求的时间。由控制器删除。 |
+| `model.aibrix.ai/modelclaim-finalizer` | ModelClaim 上的 finalizer | 控制器 | runtime 清理请求失败时保留正在删除的 claim；清理请求成功后移除，无需等待进程退出。 |
+
+## 监控 [#monitoring]
+
+应用 `observability/monitor/service_monitor_modelclaim_runtime.yaml`，让 Prometheus 抓取每个带有 `aibrix.ai/metrics: modelclaim-runtime` 标签的 Service 背后的 runtime agent。控制器的指标还需要 `observability/monitor/service_monitor_controller_manager.yaml`。然后把 `observability/grafana/AIBrix_ModelClaim_Runtime_Dashboard.json` 导入 Grafana。`observability/grafana/README.md` 列出了该仪表盘使用的指标及其标签。
+
+控制器导出以下指标：
+
+- `aibrix_modelclaim_desired_replicas` 和 `aibrix_modelclaim_ready_replicas`，按 claim 统计；
+- `aibrix_modelclaim_activating`，claim 的引擎启动期间为 1；
+- `aibrix_modelclaim_activation_total`，按结果统计的引擎启动次数；
+- `aibrix_modelclaim_no_ready_duration_seconds`，claim 未就绪的时长；
+- `aibrix_modelclaim_pool_policy_valid`，热池的休眠策略是否有效；
+- `aibrix_modelclaim_pool_policy_evaluations_total` 和 `aibrix_modelclaim_pool_policy_actions_total`，按热池统计；
+- `aibrix_modelclaim_preemption_attempts_total`，按有界的策略、结果和原因统计；以及
+- `aibrix_modelclaim_preemption_victims_total`，按有界的动作和结果统计。
+
+runtime agent 导出以下指标：
+
+- `aibrix:modelclaim_models_resident`，Pod 中正在运行的引擎；
+- `aibrix:modelclaim_engine_state`，Pod 中处于 active、sleeping、restarting 或 failed 状态的引擎；
+- `aibrix:modelclaim_kv_used_bytes` 和 `aibrix:modelclaim_kv_total_bytes`；
+- `aibrix:modelclaim_kv_limit_requested_bytes`、`aibrix:modelclaim_kv_limit_applied_bytes` 和 `aibrix:modelclaim_kv_limit_operations_total`；
+- `aibrix:modelclaim_hbm_peak_bytes`，每个引擎的显存用量，runtime agent 无法把 GPU 进程对应到该引擎时为 0；
+- `aibrix:modelclaim_sleeping_footprint_bytes`，休眠引擎在 GPU 上仍占用的显存；
+- `aibrix:modelclaim_lifecycle_operations_total` 和 `aibrix:modelclaim_lifecycle_operation_duration_seconds`，用于休眠和唤醒；
+- `aibrix:modelclaim_engine_restart_attempts_total`、`aibrix:modelclaim_engine_restart_budget_exhausted_total` 和 `aibrix:modelclaim_engine_re_adoptions_total`。
+
+## 故障排查 [#troubleshooting]
+
+要找到 claim 所在的 Pod，请运行 `kubectl get modelclaim <claim> -o jsonpath='{.status.instances[0].pod}'`。
+
+<dl>
+
+<dt>请求得到 400，提示 `model ... does not exist`</dt>
+
+<dd>
+
+请使用 claim 的 `modelName`，例如 `qwen3-0.6b`，而不是 claim 的名称 `qwen3-0-6b`。
+
+</dd>
+
+<dt>请求得到 503，提示 `error on getting pods`</dt>
+
+<dd>
+
+模型已在路由中，但其 Pod 未就绪。网关只把请求发给就绪的 Pod。
+
+</dd>
+
+<dt>claim 一直处于 `Pending`</dt>
+
+<dd>
+
+查看其 `Scheduled` 条件：
+
+```bash
+kubectl get modelclaim <claim> -o jsonpath='{.status.conditions[?(@.type=="Scheduled")]}'
+```
+
+`no available candidate warm pod` 表示没有符合条件的 Pod。请检查 Pod 是否带有这两个标签、是否在运行，以及其 GPU 数量是否与 claim 所需相同。关于显存的消息会指出最接近的 Pod 以及它还差什么。如果是 `InvalidPerGPU` 或 `TooLargeForAnyCard`，请修改 `perGPU`。
+
+</dd>
+
+<dt>claim 处于 `Failed`，原因为 `InvalidEngineConfig`</dt>
+
+<dd>
+
+去掉 `--gpu-memory-utilization`，并检查各并行度。引擎参数不能修改，因此请删除 claim 后重新创建。
+
+</dd>
+
+<dt>claim 一直处于 `Activating`</dt>
+
+<dd>
+
+引擎可能仍在下载或加载模型。请查看 runtime agent 的日志，以及 runtime snapshot 中该引擎的 `last_error`：
+
+```bash
+kubectl logs <pod> -c aibrix-runtime
+kubectl exec <pod> -c aibrix-runtime -- curl -s localhost:8080/v1/runtime/snapshot
+```
+
+如果引擎超过时限仍不在路由中，控制器会停止它，详见 [故障](/zh/docs/features/model-serving/model-claim/#failures)。
+
+</dd>
+
+<dt>Pod 因其上的引擎 “answers to no claim” 而被拒绝</dt>
+
+<dd>
+
+控制器无法知道这样的引擎在 GPU 上占用了多少，因此不会在该 Pod 上放置任何 claim。请通过 runtime agent 的 API 停止该引擎，或重启该 Pod：
+
+```bash
+kubectl exec <pod> -c aibrix-runtime -- curl -s localhost:8080/v1/runtime/models/deactivate \
+  -H 'Content-Type: application/json' -d '{"model_name": "<model>", "mode": "stop"}'
+```
+
+</dd>
+
+<dt>runtime agent 重启后引擎都不见了</dt>
+
+<dd>
+
+请检查 Pod 是否使用原样发布的 runtime 镜像（它会在容器内重启 agent），以及是否挂载了 `/var/run/aibrix`。
+
+</dd>
+
+</dl>
+
+## 验证 [#validation]
+
+要在你自己的 GPU 上检查 ModelClaim，请按照 [验证手册](https://github.com/vllm-project/aibrix/blob/main/development/tutorials/modelclaim/manual-validation-runbook.md) 操作。它会运行这些示例，覆盖放置与显存划分、休眠与唤醒、引擎故障恢复以及删除。
+
+延伸阅读：
+
+- [kvcached](https://github.com/ovg-project/kvcached)
+- [vLLM 休眠模式](https://docs.vllm.ai/en/stable/features/sleep_mode/)
+- [Prism: Cost-Efficient Multi-LLM Serving via GPU Memory Ballooning](https://arxiv.org/abs/2505.04021)

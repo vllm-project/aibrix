@@ -1,0 +1,49 @@
+---
+title: "Mac 桌面环境"
+---
+
+<span id="mac-for-desktop" />
+
+<span id="id1" />
+
+本指南提供在 Mac 桌面本地部署 AIBrix 的最小配置，用于开发和测试。
+
+## 为什么用 Mac 桌面？ [#why-mac-desktop]
+
+Mac 桌面适合在本地笔记本上快速测试 AIBrix 控制面组件。非常适合 AIBrix 开发，以及测试轻量级 vLLM CPU 镜像。
+
+## 前置条件 [#prerequisites]
+
+- 安装 Docker Desktop（并启用 Kubernetes）
+- 安装 kubectl 和 Helm
+
+## 安装 AIBrix [#install-aibrix]
+
+1. 克隆 AIBrix 仓库：
+
+```bash
+git clone https://github.com/vllm-project/aibrix.git
+cd aibrix
+```
+
+2. 安装依赖和核心组件：
+
+```bash
+kubectl apply -k config/dependency --server-side
+kubectl apply -k config/crd --server-side
+kubectl apply -k config/default
+```
+
+## 暴露网关 [#expose-gateway]
+
+默认没有 LoadBalancer，请使用 port-forward 访问网关：
+
+```bash
+kubectl port-forward svc/envoy-aibrix-system-aibrix-eg-903790dc 8888:80 -n envoy-gateway-system
+```
+
+现在可通过 <cite>http://localhost:8888</cite> 访问网关。
+
+## 小结 [#conclusion]
+
+这套配置可在 Mac 上以轻量方式开发和测试 AIBrix，无需额外特殊配置。祝开发顺利！

@@ -1,0 +1,553 @@
+---
+title: "AI Engine Runtime"
+---
+
+<span id="ai-engine-runtime" />
+
+<span id="ai-runtime" />
+
+## 概述 [#overview]
+
+AI Engine Runtime 是一个小型 HTTP 服务，与推理引擎一起运行，通常作为同一 Pod 中的 sidecar 容器。它为 AIBrix 控制面提供统一 API，用于处理各引擎之间原本不一致的能力：
+
+- <strong>指标标准化</strong> ：抓取引擎的 `/metrics` ，并在自身端口上以统一命名重新导出，以便自动扩缩容器和网关读取同一格式。
+- <strong>模型与适配器管理</strong> ：从 Hugging Face、S3、TOS 或 GCS 下载模型权重，并在引擎上加载或卸载 LoRA 适配器。[LoRA 动态加载](/zh/docs/features/model-serving/lora-dynamic-loading/) 控制器会调用这些接口。
+- <strong>Runtime 模型生命周期</strong> ：一组实验性接口，供 [Model Claim](/zh/docs/features/model-serving/model-claim/) 在共享 Pod 中启动、休眠、唤醒和停用引擎进程。
+
+Runtime 不代理推理流量：Envoy 将请求直接转发到引擎容器。网关要唤醒休眠中的 ModelClaim 引擎时，会请 ModelClaim 控制器来唤醒，由控制器调用 runtime。大多数部署不需要 runtime。仅在使用动态 LoRA 加载或 ModelClaim 时安装。
+
+## 工作原理 [#how-it-works]
+
+```mermaid
+
+        graph LR
+    CP["Control plane<br/>ModelAdapter / ModelClaim controllers"] -->|":8080 HTTP"| RT["aibrix-runtime<br/>sidecar"]
+    PROM["Prometheus / autoscaler"] -->|"/metrics :8080"| RT
+    RT -->|"/metrics, /v1/load_lora_adapter, ..."| ENG["Engine<br/>:8000"]
+    subgraph POD["Engine pod"]
+        RT
+        ENG
+    end
+```
+
+- Runtime 监听 `8080` 端口，并通过 `INFERENCE_ENGINE_ENDPOINT` （默认 `http://localhost:8000` ）访问引擎。
+- The controller manager flag `--enable-runtime-sidecar` only affects the ModelAdapter (LoRA) controller. With it on, that controller uses the runtime API on `8080` when a container named `aibrix-runtime` is present and the engine’s own API on its `model.aibrix.ai/port` label (`8000` if unset) otherwise. The flag defaults to off in the binary. A standard install passes it, so the installed controller uses the runtime when the sidecar is present. The ModelClaim controller always uses the runtime on `8080`, regardless of the flag.
+- 每次抓取都会收集指标：runtime 拉取引擎的指标页，按 `INFERENCE_ENGINE` 应用标准化规则并提供结果。代码中存在 `sglang` 和 `trtllm` 的规则集，但 runtime 仅在 `INFERENCE_ENGINE=vllm` 时启动：启动时初始化的引擎客户端会拒绝其他所有值。
+- 模型管理 API（`/v1/lora_adapter/*` 、`/v1/models` ）面向 vLLM 0.6.1 及更高版本实现。其他引擎暂不支持这些接口。
+
+## 安装 [#installation]
+
+可使用基于 webhook 的 sidecar 注入（推荐）自动将 AIBrix Runtime 注入工作负载，或手动添加到部署清单。
+
+### 自动 Sidecar 注入（推荐） [#automatic-sidecar-injection-recommended]
+
+启用 runtime 最简单的方式是自动 sidecar 注入。只需在 Deployment 或 StormService 上添加注解：
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-server
+  annotations:
+    model.aibrix.ai/sidecar-injection: "true"  # Enable automatic runtime injection
+spec:
+  template:
+    spec:
+      containers:
+      - name: vllm
+        image: vllm/vllm-openai:latest
+        # Your container configuration...
+```
+
+Webhook 会自动将 `aibrix-runtime` sidecar 容器注入 Pod。
+
+注入内容如下，便于了解 Pod spec 中会出现什么：
+
+- 名为 `aibrix-runtime` 的容器，运行 `aibrix_runtime --port 8080` ，镜像为 `aibrix/runtime:v0.5.0` ，除非被下方的镜像注解覆盖；
+- `INFERENCE_ENGINE` 取自工作负载上的 `model.aibrix.ai/engine` 注解（若已设置），否则从引擎容器镜像名推断（`vllm` 、`sglang` 、`tgi` 、`triton` 、`llamacpp` ，否则为 `unknown` ），以及 `INFERENCE_ENGINE_ENDPOINT=http://localhost:8000` 。只有 `vllm` 能让 runtime 成功启动，因此仅注入到 vLLM 工作负载；
+- 名为 `metrics` 的容器端口 `8080` ，存活探针 `/healthz` ，就绪探针 `/ready` ；
+- 卷 `adapter-storage` ，挂载到 `/tmp/aibrix/adapters` ，用于已下载的适配器；
+- 资源请求为 `100m` CPU 和 `256Mi` 内存，限制为 `500m` 和 `512Mi` 。
+
+Webhook 注册在 `Deployment` 和 `StormService` 对象上，`failurePolicy: Ignore` ，因此 webhook 故障不会阻止工作负载创建，只是不会添加 sidecar。
+
+<strong>StormService</strong>
+
+Sidecar 注入同样适用于 StormService 自定义资源：
+
+```yaml
+apiVersion: orchestration.aibrix.ai/v1alpha1
+kind: StormService
+metadata:
+  name: my-service
+  annotations:
+    model.aibrix.ai/sidecar-injection: "true"
+spec:
+  template:
+    spec:
+      roles:
+      - name: worker
+        template:
+          spec:
+            containers:
+            - name: vllm
+              image: vllm/vllm-openai:latest
+              # ...
+```
+
+Runtime sidecar 会注入到每个角色的 Pod 模板中。
+
+<strong>自定义 Runtime 镜像</strong>
+
+可通过注解指定自定义 runtime 镜像：
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-server
+  annotations:
+    model.aibrix.ai/sidecar-injection: "true"
+    model.aibrix.ai/sidecar-runtime-image: "aibrix/runtime:v0.5.0"  # Custom image
+spec:
+  # ...
+```
+
+<strong>控制器标志</strong>
+
+该标志只改变 ModelAdapter 控制器与 Pod 的通信方式。标准安装已经传入 `--enable-runtime-sidecar`。在该清单之外运行二进制时，需要自己设置：
+
+```bash
+./bin/controller-manager --enable-runtime-sidecar=true
+```
+
+- Flag off: the ModelAdapter controller always calls the engine on its `model.aibrix.ai/port` label (8000 if unset), even if the sidecar is injected.
+- 标志开启，且 Pod 有 `aibrix-runtime` 容器：控制器调用 8080 端口上的 runtime。
+- Flag on, and the sidecar is absent: the controller calls the engine on its `model.aibrix.ai/port` label (8000 if unset).
+
+ModelClaim 不读取该标志。它始终调用 8080 端口上的 runtime。
+
+### 手动安装 Sidecar [#manual-sidecar-installation]
+
+如需手动控制，可将 runtime sidecar 直接添加到部署 YAML：
+
+```yaml
+containers:
+- name: vllm
+  image: vllm/vllm-openai:latest
+  # Your main container configuration...
+
+- name: aibrix-runtime
+  image: aibrix/runtime:v0.5.0
+  command:
+  - aibrix_runtime
+  - --port
+  - "8080"
+  env:
+  - name: INFERENCE_ENGINE
+    value: "vllm"  # only vllm is supported
+  - name: INFERENCE_ENGINE_ENDPOINT
+    value: "http://localhost:8000"
+  ports:
+  - containerPort: 8080
+    protocol: TCP
+  volumeMounts:
+  - mountPath: /models
+    name: model-hostpath
+volumes:
+- name: model-hostpath
+  hostPath:
+    path: /root/models
+    type: DirectoryOrCreate
+```
+
+下载 LoRA 时，还要像注入 webhook 那样，在两个容器上把共享的 `adapter-storage` 卷挂载到 `/tmp/aibrix/adapters`。引擎和 runtime 必须看到同一批文件。
+
+### 独立安装 [#standalone-installation]
+
+若要在 Kubernetes 之外使用 runtime，可执行以下命令安装。
+
+<div className="admonition attention">
+<p className="admonition-title">注意</p>
+
+`python3 -m pip install aibrix`
+
+若要使用 nightly 版本，可从源码安装。
+
+`cd $AIBRIX_HOME/python/aibrix && python3 -m pip install -e .`
+
+</div>
+
+## 指标标准化 [#metric-standardization]
+
+不同推理引擎会暴露不同指标，AI Runtime 会将其标准化。
+
+在容器环境变量中定义推理引擎相关信息。例如，若 `vLLM` 在 `http://localhost:8000/metrics` 提供指标服务，可用以下命令启动 AI Runtime Server：
+
+```bash
+INFERENCE_ENGINE=vllm INFERENCE_ENGINE_ENDPOINT="http://localhost:8000" aibrix_runtime --port 8080
+```
+
+Runtime 在 `http://localhost:8080/metrics` 提供结果。引擎暴露的每条指标都会原样透传；对有标准化规则的指标，runtime 还会额外以引擎无关的 `aibrix:` 名称输出一份副本。下表中 SGLang 和 TRT-LLM 列描述的是代码中已有的规则集；目前无法选用，因为 runtime 仅在 `INFERENCE_ENGINE=vllm` 时启动。
+
+| 标准名称 | vLLM 来源 | SGLang 来源 | TRT-LLM 来源 |
+| --- | --- | --- | --- |
+| `aibrix:queue_size` | `vllm:num_requests_waiting` | `sglang:num_queue_reqs` | N/A |
+| `aibrix:gpu_cache_usage_perc` | `vllm:gpu_cache_usage_perc` | N/A | N/A |
+| `aibrix:kv_cache_usage_perc` | `vllm:kv_cache_usage_perc` | N/A | `kv_cache_utilization` |
+| `aibrix:token_usage` | N/A | `sglang:token_usage` | N/A |
+| `aibrix:prompt_tokens_total` | `vllm:prompt_tokens_total` | `sglang:prompt_tokens_total` | N/A |
+| `aibrix:generation_tokens_total` | `vllm:generation_tokens_total` | `sglang:generation_tokens_total` | N/A |
+| `aibrix:generation_throughput` | N/A | `sglang:gen_throughput` | N/A |
+| `aibrix:time_to_first_token_seconds` | `vllm:time_to_first_token_seconds` | `sglang:time_to_first_token_seconds` | `time_to_first_token_seconds` |
+| `aibrix:time_per_output_token_seconds` | `vllm:time_per_output_token_seconds` | `sglang:time_per_output_token_seconds` | `time_per_output_token_seconds` |
+| `aibrix:e2e_request_latency_seconds` | `vllm:e2e_request_latency_seconds` | `sglang:e2e_request_latency_seconds` | `e2e_request_latency_seconds` |
+| `aibrix:request_success_total` | `vllm:request_success_total` | N/A | `request_success_total` |
+| `aibrix:cache_hit_rate` | N/A | `sglang:cache_hit_rate` | N/A |
+| `aibrix:kv_cache_hit_rate` | N/A | N/A | `kv_cache_hit_rate` |
+
+设置 `METRICS_RAW_PASSTHROUGH_MODE=1` （或 `METRICS_ENABLE_TRANSFORMATION=0` ）可跳过副本，完全按引擎原始指标提供。若某次抓取时规则失败，runtime 会记录错误，并在该次抓取回退到原始透传，而不是丢弃指标。以下是 runtime 提供的 vLLM 输出示例：
+
+```bash
+# TYPE vllm:cache_config_info gauge
+vllm:cache_config_info{block_size="16",cache_dtype="auto",calculate_kv_scales="False",cpu_offload_gb="0",enable_prefix_caching="False",gpu_memory_utilization="0.9",is_attention_free="False",num_cpu_blocks="9362",num_gpu_blocks="81767",num_gpu_blocks_override="None",sliding_window="None",swap_space_bytes="4294967296"} 1.0
+# HELP vllm:num_requests_running Number of requests currently running on GPU.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} 0.0
+# HELP vllm:num_requests_swapped Number of requests swapped to CPU.
+# TYPE vllm:num_requests_swapped gauge
+vllm:num_requests_swapped{model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} 0.0
+# HELP vllm:num_requests_waiting Number of requests waiting to be processed.
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} 0.0
+# HELP vllm:gpu_cache_usage_perc GPU KV-cache usage. 1 means 100 percent usage.
+# TYPE vllm:gpu_cache_usage_perc gauge
+vllm:gpu_cache_usage_perc{model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} 0.0
+# HELP vllm:cpu_cache_usage_perc CPU KV-cache usage. 1 means 100 percent usage.
+# TYPE vllm:cpu_cache_usage_perc gauge
+vllm:cpu_cache_usage_perc{model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} 0.0
+# HELP vllm:cpu_prefix_cache_hit_rate CPU prefix cache block hit rate.
+# TYPE vllm:cpu_prefix_cache_hit_rate gauge
+vllm:cpu_prefix_cache_hit_rate{model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} -1.0
+# HELP vllm:gpu_prefix_cache_hit_rate GPU prefix cache block hit rate.
+# TYPE vllm:gpu_prefix_cache_hit_rate gauge
+vllm:gpu_prefix_cache_hit_rate{model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} -1.0
+# HELP vllm:lora_requests_info Running stats on lora requests.
+# TYPE vllm:lora_requests_info gauge
+vllm:lora_requests_info{max_lora="0",running_lora_adapters="",waiting_lora_adapters=""} 1.7382173358407154e+09
+# HELP vllm:num_preemptions_total Cumulative number of preemption from the engine.
+# TYPE vllm:num_preemptions_total counter
+vllm:num_preemptions_total{model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} 0.0
+# HELP vllm:prompt_tokens_total Number of prefill tokens processed.
+# TYPE vllm:prompt_tokens_total counter
+vllm:prompt_tokens_total{model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} 148.0
+# HELP vllm:generation_tokens_total Number of generation tokens processed.
+# TYPE vllm:generation_tokens_total counter
+vllm:generation_tokens_total{model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} 955.0
+# HELP vllm:request_success_total Count of successfully processed requests.
+# TYPE vllm:request_success_total counter
+vllm:request_success_total{finished_reason="stop",model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} 4.0
+# HELP vllm:iteration_tokens_total Histogram of number of tokens per engine_step.
+# TYPE vllm:iteration_tokens_total histogram
+vllm:iteration_tokens_total_sum{model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} 1103.0
+vllm:iteration_tokens_total_bucket{le="1.0",model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} 994.0
+vllm:iteration_tokens_total_bucket{le="2.0",model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} 994.0
+vllm:iteration_tokens_total_bucket{le="4.0",model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} 994.0
+vllm:iteration_tokens_total_bucket{le="8.0",model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} 994.0
+vllm:iteration_tokens_total_bucket{le="16.0",model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} 994.0
+vllm:iteration_tokens_total_bucket{le="24.0",model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} 994.0
+vllm:iteration_tokens_total_bucket{le="32.0",model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} 994.0
+vllm:iteration_tokens_total_bucket{le="40.0",model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} 998.0
+vllm:iteration_tokens_total_bucket{le="48.0",model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} 998.0
+vllm:iteration_tokens_total_bucket{le="56.0",model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} 998.0
+vllm:iteration_tokens_total_bucket{le="64.0",model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} 998.0
+vllm:iteration_tokens_total_bucket{le="72.0",model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} 998.0
+vllm:iteration_tokens_total_bucket{le="80.0",model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} 998.0
+vllm:iteration_tokens_total_bucket{le="88.0",model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} 998.0
+vllm:iteration_tokens_total_bucket{le="96.0",model_name="Qwen/Qwen2.5-Coder-1.5B-Instruct"} 998.0
+```
+
+<div className="admonition attention">
+<p className="admonition-title">注意</p>
+
+上述示例采集于引入 `aibrix:` 名称之前，仅展示透传指标。当前版本还会输出表中列出的标准化副本。
+
+</div>
+
+## 模型下载 [#model-downloading]
+
+AI Engine Runtime 支持从多个远程源下载模型，包括 Hugging Face、S3、TOS 和 GCS。当控制面需要与 Pod 交互以动态加载新模型时，这非常有用。
+
+### 从 Hugging Face 下载 [#download-from-huggingface]
+
+首先为 Hugging Face 模型定义必要的环境变量。
+
+```bash
+# General settings
+export DOWNLOADER_ALLOW_FILE_SUFFIX="json, safetensors"
+export DOWNLOADER_NUM_THREADS=16
+# HuggingFace settings
+export HF_ENDPOINT=https://hf-mirror.com  # set it when env is in CN region
+```
+
+然后使用 AI Engine Runtime 从 Hugging Face 下载模型：
+
+```bash
+python -m aibrix.downloader \
+    --model-uri deepseek-ai/deepseek-coder-6.7b-instruct \
+    --local-dir /tmp/aibrix/models_hf/
+```
+
+### 从 S3 下载 [#download-from-s3]
+
+首先为 S3 模型定义必要的环境变量。
+
+```bash
+# General settings
+export DOWNLOADER_ALLOW_FILE_SUFFIX="json, safetensors"
+export DOWNLOADER_NUM_THREADS=16
+# AWS settings
+export AWS_ACCESS_KEY_ID=<INPUT YOUR AWS ACCESS KEY ID>
+export AWS_SECRET_ACCESS_KEY=<INPUT YOUR AWS SECRET ACCESS KEY>
+export AWS_ENDPOINT_URL=<INPUT YOUR AWS ENDPOINT URL> # e.g. https://s3.us-west-2.amazonaws.com
+export AWS_REGION=<INPUT YOUR AWS REGION> # e.g. us-west-2
+```
+
+然后使用 AI Runtime 从 AWS S3 下载模型：
+
+```bash
+python -m aibrix.downloader \
+    --model-uri s3://aibrix-model-artifacts/deepseek-coder-6.7b-instruct/ \
+    --local-dir /tmp/aibrix/models_s3/
+```
+
+### 从 TOS 下载 [#download-from-tos]
+
+首先为 TOS 模型定义必要的环境变量。
+
+```bash
+# General settings
+export DOWNLOADER_ALLOW_FILE_SUFFIX="json, safetensors"
+export DOWNLOADER_NUM_THREADS=16
+# AWS settings
+export TOS_ACCESS_KEY=<INPUT YOUR TOS ACCESS KEY>
+export TOS_SECRET_KEY=<INPUT YOUR TOS SECRET KEY>
+export TOS_ENDPOINT=<INPUT YOUR TOS ENDPOINT> # e.g. https://tos-s3-cn-beijing.volces.com
+export TOS_REGION=<INPUT YOUR TOS REGION> # e..g cn-beijing
+```
+
+然后使用 AI Runtime 从 TOS 下载模型：
+
+```bash
+python -m aibrix.downloader \
+    --model-uri tos://aibrix-model-artifacts/deepseek-coder-6.7b-instruct/ \
+    --local-dir /tmp/aibrix/models_tos/
+```
+
+### 从 GCS 下载 [#download-from-gcs]
+
+GCS 使用 Google 应用默认凭据（Application Default Credentials），例如服务账号密钥文件或 GKE Workload Identity。`gcs://` 和 `gs://` 两种 URI 均可使用。
+
+```bash
+# General settings
+export DOWNLOADER_ALLOW_FILE_SUFFIX="json, safetensors"
+export DOWNLOADER_NUM_THREADS=16
+# GCS settings, not needed with GKE Workload Identity
+export GOOGLE_APPLICATION_CREDENTIALS=<PATH TO YOUR SERVICE ACCOUNT KEY FILE>
+```
+
+然后使用 AI Runtime 从 GCS 下载模型：
+
+```bash
+python -m aibrix.downloader \
+    --model-uri gs://aibrix-model-artifacts/deepseek-coder-6.7b-instruct/ \
+    --local-dir /tmp/aibrix/models_gcs/
+```
+
+### 从 Azure Blob Storage 下载 [#download-from-azure-blob-storage]
+
+Azure Blob Storage 使用 `az://` URI，并支持通过 `DefaultAzureCredential` （例如 Azure Kubernetes Service Workload Identity 或托管标识）、 `AZURE_STORAGE_SAS_TOKEN` 、 `AZURE_STORAGE_ACCOUNT_KEY` 或 `AZURE_STORAGE_CONNECTION_STRING` 进行身份验证。
+
+```bash
+# General settings
+export DOWNLOADER_ALLOW_FILE_SUFFIX="json, safetensors"
+export DOWNLOADER_NUM_THREADS=16
+# Azure Blob Storage settings (credentials optional with AKS Workload Identity)
+export AZURE_STORAGE_ACCOUNT_NAME="myaccount"
+```
+
+然后使用 AI Runtime 从 Azure Blob Storage 下载模型：
+
+```bash
+python -m aibrix.downloader \
+    --model-uri az://aibrix-model-artifacts/deepseek-coder-6.7b-instruct/ \
+    --local-dir /tmp/aibrix/models_azure/
+```
+
+## 模型配置 API [#model-configuration-api]
+
+<div className="admonition attention">
+<p className="admonition-title">注意</p>
+
+这需要引擎以 <cite>–enable-lora</cite> 启动，并启用环境变量 <cite>export VLLM_ALLOW_RUNTIME_LORA_UPDATING=true</cite> 。更多细节见 [Dynamically serving LoRA Adapters](https://docs.vllm.ai/en/latest/features/lora.html#dynamically-serving-lora-adapters) 。
+
+</div>
+
+假设你已部署基础模型和 runtime，并希望向其加载 LoRA 适配器。
+
+```bash
+# start the engine
+VLLM_ALLOW_RUNTIME_LORA_UPDATING=true vllm serve Qwen/Qwen2.5-Coder-1.5B-Instruct --enable-lora
+# start the runtime
+INFERENCE_ENGINE=vllm INFERENCE_ENGINE_ENDPOINT="http://localhost:8000" aibrix_runtime --port 8080
+```
+
+```bash
+curl -X POST http://localhost:8080/v1/lora_adapter/load \
+-H "Content-Type: application/json" \
+-d '{"lora_name": "lora-2", "lora_path": "bharati2324/Qwen2.5-1.5B-Instruct-Code-LoRA-r16v2"}'
+```
+
+```bash
+curl -X POST http://localhost:8080/v1/lora_adapter/unload \
+-H "Content-Type: application/json" \
+-d '{"lora_name": "lora-1"}'
+```
+
+```bash
+curl -X GET  http://localhost:8000/v1/models | jq
+{
+    "object": "list",
+    "data": [
+        {
+            "id": "Qwen/Qwen2.5-Coder-1.5B-Instruct",
+            "object": "model",
+            "created": 1738218097,
+            "owned_by": "vllm",
+            "root": "Qwen/Qwen2.5-Coder-1.5B-Instruct",
+            "parent": null,
+            "max_model_len": 32768,
+            "permission": [
+                {
+                "id": "modelperm-c2e9860095b745b6b8be7133c5ab1fcf",
+                "object": "model_permission",
+                "created": 1738218097,
+                "allow_create_engine": false,
+                "allow_sampling": true,
+                "allow_logprobs": true,
+                "allow_search_indices": false,
+                "allow_view": true,
+                "allow_fine_tuning": false,
+                "organization": "*",
+                "group": null,
+                "is_blocking": false
+                }
+            ]
+        },
+        {
+            "id": "lora-1",
+            "object": "model",
+            "created": 1738218097,
+            "owned_by": "vllm",
+            "root": "bharati2324/Qwen2.5-1.5B-Instruct-Code-LoRA-r16v2",
+            "parent": "Qwen/Qwen2.5-Coder-1.5B-Instruct",
+            "max_model_len": null,
+            "permission": [
+                {
+                "id": "modelperm-c21d06b59af0435292c70cd612e68b01",
+                "object": "model_permission",
+                "created": 1738218097,
+                "allow_create_engine": false,
+                "allow_sampling": true,
+                "allow_logprobs": true,
+                "allow_search_indices": false,
+                "allow_view": true,
+                "allow_fine_tuning": false,
+                "organization": "*",
+                "group": null,
+                "is_blocking": false
+                }
+            ]
+        },
+        {
+            "id": "lora-2",
+            "object": "model",
+            "created": 1738218097,
+            "owned_by": "vllm",
+            "root": "bharati2324/Qwen2.5-1.5B-Instruct-Code-LoRA-r16v2",
+            "parent": "Qwen/Qwen2.5-Coder-1.5B-Instruct",
+            "max_model_len": null,
+            "permission": [
+                {
+                "id": "modelperm-bf2af850171242f7a9f4ccd9ecd313cd",
+                "object": "model_permission",
+                "created": 1738218097,
+                "allow_create_engine": false,
+                "allow_sampling": true,
+                "allow_logprobs": true,
+                "allow_search_indices": false,
+                "allow_view": true,
+                "allow_fine_tuning": false,
+                "organization": "*",
+                "group": null,
+                "is_blocking": false
+                }
+            ]
+        }
+    ]
+}
+```
+
+## 配置参考 [#configuration-reference]
+
+<strong>命令行。</strong> `aibrix_runtime` 接受 `--host` （默认 `0.0.0.0` ）、`--port` （默认 `8080` ）以及 `--enable-fastapi-docs` （用于提供 OpenAPI schema 和 Swagger UI）。
+
+<strong>环境变量</strong>
+
+| 变量 | 默认值 | 含义 |
+| --- | --- | --- |
+| `INFERENCE_ENGINE` | `vllm` | 引擎类型。必须为 `vllm` ；其他值会导致 runtime 启动失败。 |
+| `INFERENCE_ENGINE_VERSION` | `0.6.1` | 引擎版本。对于 vLLM，`0.6.1` 起启用 LoRA 接口。 |
+| `INFERENCE_ENGINE_ENDPOINT` | `http://localhost:8000` | 引擎的基础 URL。 |
+| `METRIC_SCRAPE_PATH` | `/metrics` | 在引擎上抓取的路径。 |
+| `METRICS_ENABLE_TRANSFORMATION` | `1` | 应用标准化规则。`0` 强制原始透传。 |
+| `METRICS_RAW_PASSTHROUGH_MODE` | `0` | 原样提供引擎指标。 |
+| `PROMETHEUS_MULTIPROC_DIR` | `/tmp/aibrix/metrics/` | Prometheus 客户端的临时目录。 |
+| `DOWNLOADER_LOCAL_DIR` | `/tmp/aibrix/models/` | 请求未指定目录时，模型的下载位置。 |
+| `DOWNLOADER_NUM_THREADS` | `32` | 并行下载线程数。 |
+| `DOWNLOADER_ALLOW_FILE_SUFFIX` | <em>（所有文件）</em> | Comma-separated suffixes to fetch, for example `json, safetensors`. Intended to skip large weight files; small runtime-critical files are still fetched via `DOWNLOADER_ALWAYS_ALLOW_FILE_SUFFIX`. |
+| `DOWNLOADER_ALWAYS_ALLOW_FILE_SUFFIX` | `py,txt,jinja,model,tiktoken` | Comma-separated suffixes always fetched when `DOWNLOADER_ALLOW_FILE_SUFFIX` is set, so that remote-code files (`modeling_*.py`, needed by `--trust-remote-code`), tokenizer vocabularies (`merges.txt`, `tokenizer.model`, `*.tiktoken`) and standalone chat templates (`chat_template.jinja`) are never silently dropped. Set `always_allow_file_suffix: []` in the download extra config to disable. |
+| `DOWNLOADER_PART_THRESHOLD` / `DOWNLOADER_PART_CHUNKSIZE` | `67108864` | 超过该字节数的文件按分片获取，以及分片大小。 |
+| `DOWNLOADER_FORCE_DOWNLOAD` | `0` | 即使本地已存在文件也重新下载。 |
+| `DOWNLOADER_CHECK_FILE_EXIST` | `1` | 跳过本地已存在的文件。 |
+| `HF_TOKEN` 、`HF_ENDPOINT` 、`HF_REVISION` | <em>（未设置）</em> | Hugging Face 凭证、镜像端点和修订版本。 |
+| `AWS_ACCESS_KEY_ID` 、`AWS_SECRET_ACCESS_KEY` 、`AWS_ENDPOINT_URL` 、`AWS_REGION` | <em>（未设置）</em> | S3 凭证和端点。`DOWNLOADER_S3_MAX_IO_QUEUE` （`100` ）和 `DOWNLOADER_S3_IO_CHUNKSIZE` （`16777216` ）用于调节传输。 |
+| `TOS_ACCESS_KEY` 、`TOS_SECRET_KEY` 、`TOS_ENDPOINT` 、`TOS_REGION` | <em>（未设置）</em> | TOS 凭证和端点。`DOWNLOADER_TOS_VERSION` （`v2` ）选择客户端 API，`TOS_ENABLE_CRC` 启用校验和。 |
+
+<strong>注解与标志</strong>
+
+| 设置 | 含义 |
+| --- | --- |
+| `model.aibrix.ai/sidecar-injection: "true"` （注解） | 请求 webhook 将 runtime 注入 `Deployment` 或 `StormService` 。 |
+| `model.aibrix.ai/sidecar-runtime-image` （注解） | 要注入的 runtime 镜像，替代默认值。 |
+| `--enable-runtime-sidecar` （控制器管理器标志） | 二进制默认关闭。安装清单会传入它。开启后，若存在 `aibrix-runtime` 容器，ModelAdapter 控制器使用 runtime API，否则使用引擎 API。ModelClaim 始终使用 runtime。 |
+
+## HTTP API 参考 [#http-api-reference]
+
+所有接口均在 runtime 端口上提供（默认 `8080` ）。
+
+| 接口 | 说明 |
+| --- | --- |
+| `GET /healthz` | 存活检查。进程启动后始终返回 `200` 。 |
+| `GET /ready` | 就绪检查。注入时用作 Pod 就绪探针。 |
+| `GET /metrics` | Prometheus 格式的标准化引擎指标。 |
+| `POST /v1/lora_adapter/load` | 请求体 `{"lora_name": ..., "lora_path": ...}` 。在引擎上加载适配器。`lora_path` 原样传给引擎，因此必须是引擎能打开的路径。第二种请求体形式 `{"lora_name": ..., "artifact_url": ...}` 会先由 runtime 下载产物；这是 ModelAdapter 控制器发送的格式。 |
+| `POST /v1/lora_adapter/unload` | 请求体 `{"lora_name": ...}` 。 |
+| `GET /v1/models` | 引擎当前服务的模型，从引擎代理而来。 |
+| `POST /v1/model/download` | 请求体 `{"model_uri": ..., "local_dir": ..., "model_name": ..., "download_extra_config": {...}}` 。仅 `model_uri` 为必填。 |
+| `GET /v1/model/list` | 列出本地目录中的模型。接受可选 JSON 请求体 `{"local_dir": ...}` （尽管方法是 GET，这是请求体而非查询参数）；未提供时列出 runtime 的默认下载目录。 |
+| `/v1/runtime/models/*` 和 `GET /v1/runtime/snapshot` | 实验性引擎生命周期接口（`activate` 、`deactivate` 、`sleep` 、`wake` 、`kv-limit` ），供 [Model Claim](/zh/docs/features/model-serving/model-claim/) 使用。不打算直接调用。 |
+
+## 参见 [#related-documents]
+
+- [AIBrix Engine Runtime](/zh/docs/designs/aibrix-engine-runtime/)：AI Runtime sidecar 的内部设计。

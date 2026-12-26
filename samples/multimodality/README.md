@@ -20,7 +20,7 @@ See also [vLLM vision and audio](vllm/), [xDiT](xDiT/),
 ## Compare direct and Gateway requests
 
 Run commands from the repository root in Bash with kubectl, curl, jq, base64
-and FFmpeg. Use a test cluster with [AIBrix Gateway](../../docs/source/features/gateway-routing/omni.rst)
+and FFmpeg. Use a test cluster with [AIBrix Gateway](../../website/content/docs/en/features/gateway-routing/omni.mdx)
 and NVIDIA GPUs. The examples use the `default` namespace. On clusters that
 require an explicit GPU runtime, set `spec.template.spec.runtimeClassName`
 to your NVIDIA runtime class before applying the manifest.
@@ -77,4 +77,4 @@ ffmpeg -v error -xerror -i edited.img -frames:v 1 -y edited.png
 
 Open both PNGs. The lighthouse should turn yellow while the sea and cliff
 remain recognizable. If the Gateway returns HTTP 400, check the model
-form field and the [upload limits](../../docs/source/features/gateway-routing/omni-image.rst).
+form field and the [upload limits](../../website/content/docs/en/features/gateway-routing/omni-image.mdx).

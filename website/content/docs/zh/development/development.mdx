@@ -1,0 +1,292 @@
+---
+title: "开发"
+---
+
+<span id="development" />
+
+<span id="id1" />
+
+## 源码开发 [#source-code-development]
+
+### 从源码构建 [#build-from-source]
+
+构建全部二进制：
+
+```bash
+make build
+```
+
+构建指定组件：
+
+```bash
+# Build controller
+make build-controller-manager
+
+# Build gateway plugins
+make build-gateway-plugins
+
+# Build metadata service
+make build-metadata-service
+```
+
+### 代码生成 [#code-generation]
+
+修改 API 或自定义资源后：
+
+```bash
+# Generate CRDs, RBAC, and webhook configurations
+make manifests-all
+
+# Generate DeepCopy methods and client code
+make generate
+```
+
+### 代码质量 [#code-quality]
+
+运行 linter 检查代码风格并发现问题：
+
+```bash
+# Run golangci-lint linter
+make lint
+
+# Run golangci-lint with auto-fixes
+make lint-fix
+```
+
+## 测试框架 [#testing-framework]
+
+AIBrix 提供完整测试套件，包括单元测试、集成测试和端到端测试。
+
+### 开发工作流 [#development-workflow]
+
+1. <strong>先写测试</strong> - 为新功能添加单元/集成测试
+2. <strong>本地运行</strong> - 使用 `make test` 和 `make test-integration`
+3. <strong>E2E 验证</strong> - 提交变更前运行 `make test-e2e`
+
+### 单元测试 [#unit-tests]
+
+单元测试与源码放在一起（`*_test.go` 文件）：
+
+```bash
+# Run all unit tests with coverage
+make test
+
+# Run tests for specific package. e.g. lora controller
+go test ./pkg/controller/modeladapter...
+```
+
+### 集成测试 [#integration-tests]
+
+集成测试使用 Ginkgo 框架验证组件交互：
+
+```bash
+# Run all integration tests
+make test-integration
+
+# Run specific integration tests
+make test-integration-controller
+make test-integration-webhook
+
+# Run Go tests behind the integration build tag (envtest)
+make test-integration-tagged
+```
+
+### 端到端测试 [#end-to-end-tests]
+
+E2E 测试在运行中的 Kubernetes 集群上验证完整的 AIBrix 功能。
+
+<strong>开发环境（本地测试）：</strong>
+
+适用于集群和 AIBrix 已在运行的本地开发：
+
+开发模式前置条件：
+
+- Kubernetes 集群正在运行且可访问
+- AIBrix 已部署且健康
+
+```bash
+# Development mode - run tests against existing setup
+# make sure env KUBECONFIG is set correctly
+make test-e2e
+
+# Or run script directly
+# Note: Required port-forwards should be active in this mode
+go test ./test/e2e/ -v -timeout 0
+```
+
+<strong>CI 环境（自动化测试）：</strong>
+
+适用于需要完整集群创建与清理的 CI 流水线：
+
+```bash
+# Full CI setup - creates Kind cluster and installs AIBrix
+KIND_E2E=true INSTALL_AIBRIX=true make test-e2e
+
+# Or run script directly
+./test/run-e2e-tests.sh
+```
+
+环境变量： - `KIND_E2E=true` - 创建配置正确的 Kind 集群 - `INSTALL_AIBRIX=true` - 构建镜像、安装依赖并部署 AIBrix - `SKIP_KUBECTL_INSTALL=true` - 跳过 kubectl 安装（默认：true） - `SKIP_KIND_INSTALL=true` - 跳过 Kind 安装（默认：true）
+
+## 容器镜像与部署 [#container-images-and-deployment]
+
+### 构建容器镜像 [#building-container-images]
+
+多数情况下，我们鼓励贡献者在本地开发环境构建并测试 AIBrix。如果使用 Macbook，[Docker for Desktop](https://www.docker.com/products/docker-desktop/) 是最方便的工具。
+
+构建 `nightly` Docker 镜像：
+
+```bash
+make docker-build-all
+
+# build specific images
+make docker-build-controller-manager
+```
+
+### 快速部署到开发环境 [#quick-deployment-to-dev-environment]
+
+运行以下命令，将最新代码变更快速部署到开发用 Kubernetes 环境：
+
+```bash
+kubectl apply -k config/dependency --server-side
+kubectl apply -k config/default
+```
+
+如果要清理全部内容并重新安装最新代码：
+
+```bash
+kubectl delete -k config/default
+kubectl delete -k config/dependency
+```
+
+### 使用 Kind 完成完整开发环境搭建 [#complete-development-setup-with-kind]
+
+如需带监控的完整本地开发环境：
+
+```bash
+# Complete AIBrix installation in Kind cluster
+make dev-install-in-kind
+
+# Start port forwarding for development services
+make dev-port-forward
+
+# Stop port forwarding
+make dev-stop-port-forward
+
+# Clean removal from Kind cluster
+make dev-uninstall-from-kind
+```
+
+## 使用仅 CPU 的 vLLM 进行手动测试 [#manual-testing-with-cpu-only-vllm]
+
+本节说明如何在仅 CPU 环境（例如 macOS 或 Linux 开发机）的本地 Kubernetes 集群中，使用 vLLM 手动测试 AIBrix。
+
+### 搭建本地环境 [#setup-local-environment]
+
+使用 Hugging Face CLI 在本地下载模型：
+
+```bash
+huggingface-cli download facebook/opt-125m
+```
+
+使用 kind 启动本地集群（编辑 `kind-config.yaml` 以挂载模型缓存）：
+
+```bash
+kind create cluster --config=./development/vllm/kind-config.yaml
+```
+
+构建并加载镜像：
+
+```bash
+make docker-build-all
+kind load docker-image aibrix/runtime:nightly
+```
+
+为你的平台加载 CPU 环境镜像：
+
+<strong>macOS：</strong>
+
+```bash
+docker pull aibrix/vllm-cpu-env:macos
+kind load docker-image aibrix/vllm-cpu-env:macos
+```
+
+<strong>Linux：</strong>
+
+```bash
+docker pull aibrix/vllm-cpu-env:linux-amd64
+kind load docker-image aibrix/vllm-cpu-env:linux-amd64
+```
+
+### 部署并测试 vLLM 模型 [#deploy-and-test-vllm-model]
+
+在 kind 集群中部署 vLLM 模型：
+
+<strong>macOS：</strong>
+
+```bash
+kubectl create -k development/vllm/macos
+```
+
+<strong>Linux：</strong>
+
+```bash
+kubectl create -k development/vllm/linux
+```
+
+访问模型端点：
+
+```bash
+kubectl port-forward svc/facebook-opt-125m 8000:8000 &
+```
+
+在本地查询：
+
+```bash
+curl -v http://localhost:8000/v1/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer test-key-1234567890" \
+  -d '{
+     "model": "facebook-opt-125m",
+     "prompt": "Say this is a test",
+     "temperature": 0.5,
+     "max_tokens": 512
+   }'
+```
+
+### 实用说明 [#practical-notes]
+
+- `vllm-cpu-env` 适合开发和调试。由于仅使用 CPU 后端，推理延迟会较高。
+- 请务必挂载 Hugging Face 模型缓存目录，否则容器会在线重新下载。
+- 确认 `runtime` 和 `env` 镜像都已加载到 kind。
+- 使用 `kubectl logs` 或 `kubectl exec` 调试模型 Pod 问题。
+
+## 调试 [#debugging]
+
+### 调试网关 IP [#debugging-gateway-ips]
+
+```bash
+kubectl get svc -n envoy-gateway-system
+```
+
+```default
+NAME                                     TYPE           CLUSTER-IP      EXTERNAL-IP   PORT(S)                                   AGE
+envoy-aibrix-system-aibrix-eg-903790dc   LoadBalancer   10.96.239.246   101.18.0.4    80:32079/TCP                              10d
+```
+
+也请遵循 [调试指南](/zh/docs/features/gateway-routing/gateway-plugins/#debugging-guidelines) 。
+
+### 模拟 CPU 应用 [#mocked-cpu-app]
+
+为了在开发环境中运行控制面和数据面的端到端流程，我们构建了一个模拟应用来模拟模型服务。目前支持基础模型推理、指标和 LoRA 功能。欢迎扩充功能。更多细节见 `development` 目录。
+
+## GPU 测试环境 [#gpu-testing-environment]
+
+如果需要在真实 GPU 环境中测试模型，我们强烈建议使用 [Lambda Labs](https://lambdalabs.com/) 平台安装并测试基于 kind 的部署。
+
+<div className="admonition attention">
+<p className="admonition-title">注意</p>
+
+Kind 本身尚不支持 GPU。如需带 GPU 支持的 kind 版本，可查看 [nvkind](https://github.com/klueska/nvkind) 。
+
+</div>

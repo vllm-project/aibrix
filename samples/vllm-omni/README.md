@@ -72,7 +72,7 @@ both the Deployment and the `qwen2-5-omni-7b` Service in `default`.
 
 This synchronous request returns MP4 bytes. Keep the explicit routing
 strategy when calling the Gateway so it selects a model Pod. See the
-[video guide](../../docs/source/features/gateway-routing/omni-video.rst)
+[video guide](../../website/content/docs/en/features/gateway-routing/omni-video.mdx)
 for asynchronous jobs and image inputs.
 
 ```bash

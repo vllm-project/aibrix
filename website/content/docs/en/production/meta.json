@@ -1,0 +1,9 @@
+{
+  "title": "Production Readiness",
+  "pages": [
+    "gateway",
+    "model-deployment",
+    "console",
+    "observability"
+  ]
+}

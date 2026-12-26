@@ -1,0 +1,294 @@
+---
+title: "视频"
+---
+
+<span id="video" />
+
+<span id="omni-video" />
+
+本指南介绍通过 AIBrix 网关生成视频。内容包括部署 vLLM-Omni 视频生成模型 [Wan-AI/Wan2.1-VACE-1.3B-diffusers](https://huggingface.co/Wan-AI/Wan2.1-VACE-1.3B-diffusers) ，并通过网关调用：既支持同步生成，也支持异步任务轮询与下载。Videos API 是 vLLM-Omni 文档中列出的视频端点族；参见 [支持的端点](/zh/docs/features/gateway-routing/omni/#multimodal-supported-endpoints) 。开始之前，请先完成多模态服务页面上的 [前置条件](/zh/docs/features/gateway-routing/omni/#omni-prerequisites) 和 [访问网关](/zh/docs/features/gateway-routing/omni/#omni-access-gateway) 步骤，它们会准备好集群以及下文使用的 `$BASE` 。
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+本指南引用的示例清单位于 AIBrix 仓库的 [samples/vllm-omni/wan2.1-vace-1.3b.yaml](https://github.com/vllm-project/aibrix/blob/main/samples/vllm-omni/wan2.1-vace-1.3b.yaml) 。
+
+</div>
+
+---
+
+## 工作原理 [#how-it-works]
+
+默认网关已经用自带的保留 HTTPRoute 匹配 `/v1/videos` （因此请求在尚无 `model` 头时就能到达 ext_proc），并把 Envoy / ext_proc / 模型 HTTPRoute 超时设为 600s，以便同步生成能够完成。Videos API 有自己的路由——JSON 端点用 `aibrix-reserved-router-videos`，`/v1/videos/sync` 和 `/v1/videos/{id}/content` 用 `aibrix-reserved-router-videos-streaming`——因为这两组需要相反的 ext_proc 响应体模式；见下方关于截断响应的故障排查说明。若安装的是较旧的 AIBrix 版本，请同时应用这两条路由及其 `EnvoyExtensionPolicy` （`config/gateway/gateway-plugin`），并在 controller-manager 上设置 `AIBRIX_GATEWAY_TIMEOUT_SECONDS=600`。
+
+视频生成对网关的要求比无状态 chat completion 更高。生成的视频写在创建它的那个 Pod 的本地磁盘上，因此网关必须记住每个任务属于哪个 Pod，并把后续调用路由回该 Pod。它通过异步任务登记表实现：创建成功时签发自己的不透明\*\*公开任务 ID\*\* 交给客户端，而不是引擎 ID，后端 ID 和所属 Pod 身份只保留在网关内部。
+
+[![AIBrix 异步视频生成流程](/images/docs/omni-video-async-flow.png)](/images/docs/omni-video-async-flow.png)
+
+```text
+POST /v1/videos              ──►  gateway selects a pod for the model (least-request,
+                                   even without an explicit routing-strategy header)
+                                   gateway registers: public job ID → owner, model,
+                                   backend job ID, owning pod (namespace/name/UID)
+                                   response "id" is rewritten to the public job ID
+
+GET  /v1/videos/{id}         ──►  public ID resolved, path rewritten to the backend ID,
+                                   pinned back to the owning pod; the response "id" is
+                                   rewritten back to the public ID
+GET  /v1/videos/{id}/content ──►  same resolve + pin; the body streams through untouched
+DELETE /v1/videos/{id}       ──►  same resolve + pin; the record is deleted once the
+                                   backend answers 2xx or 404
+
+GET  /v1/videos              ──►  answered by the gateway from its own registry: the
+                                   caller's job catalog. No backend call, no ``model``
+                                   query parameter, no backend IDs.
+```
+
+每项操作都从 Redis 读写记录——没有按副本的任务缓存，因此也没有对账窗口：任何副本都可以为另一个副本创建的任务提供后续调用。没有 Redis 时（本地开发、单副本）登记表回退到进程内存储，该副本重启后任务会丢失。网关在没有 Redis 的情况下首次登记任务时会输出一条警告日志。
+
+每条记录都有所有者作用域。所有者来自请求的 `user` 头（`scope:user:<name>`）；没有该头的请求共享 `scope:shared`。Bearer token 不是身份：它认证请求，但从不命名主体。`GET`/`DELETE` 和目录要求精确的作用域匹配，`scope:shared` 不是通配符——因此缺失的任务和别人的任务都是无法区分的 `404`。
+
+解析时还会用 informer 缓存核对所记录 Pod 的 UID。若 Pod 已消失、正在终止，或已用新 UID 重建，它持有的任务不可恢复：记录被丢弃，调用返回 `404`。仅仅 NotReady 或尚无路由地址的 Pod 会保留记录并返回可重试的 `503`。
+
+若创建响应提供了后端自己的 `expires_at`，记录按该时间过期，否则 7 天后过期（可在网关上将 `AIBRIX_ASYNC_JOB_DEFAULT_TTL` 设置为 Go 时长格式，如 `24h`，以修改该默认值；无效或非正值仍保持 7 天）——后端过期时间按原样遵守，绝不会被拉长到默认值，因此 `expires_at` 已经过去的创建会以 `503` 拒绝，而不是登记一周。过期记录在查找和目录中都不出现。
+
+When the backend accepts a create but the gateway fails to persist the registry record or rewrite the response body, the gateway issues a synchronous best-effort `DELETE /v1/videos/{backend_id}` to the creating pod (with a 2-second timeout and no forwarded client headers) before returning `503` so the orphaned generation does not keep consuming backend resources. Outcomes are exported via `gateway_async_video_compensating_delete_total` (labeled by `model` and `result`).
+
+`POST /v1/videos/sync` 不需要这些：它是单次请求/响应，因此普通的按模型路由就足够了。
+
+Only the three follow-up calls for an existing job (`GET /v1/videos/{id}`, `GET /v1/videos/{id}/content`, and `DELETE /v1/videos/{id}`) are exempt from model-level RPS limits, so status polling, downloads, and cleanup cannot starve new job creation or return `429` for an already-accepted job. Other endpoints under `/v1/videos/{id}/...` (such as `POST /v1/videos/{id}/remix`), as well as `POST /v1/videos` and `POST /v1/videos/sync`, still enforce model-level RPS limits. User-level RPM limits still apply across all requests; note that exempt follow-ups—including potentially large `/content` downloads—are governed only by user-level RPM and are unthrottled when no `user` header is supplied or rate limiting is disabled (`AIBRIX_DISABLE_RATE_LIMITING`).
+
+---
+
+<span id="omni-video-deploy" />
+
+## 步骤 1 — 部署视频生成模型 [#step-1-deploy-the-video-generation-model]
+
+这里使用的 13 亿参数 Wan 模型，一块 GPU 就足够。
+
+<include lang="yaml">../../../../../../samples/vllm-omni/wan2.1-vace-1.3b.yaml</include>
+
+应用清单并等待 Pod 就绪。模型从主机路径 `/data00/models/Wan2.1-VACE-1.3B-diffusers` 加载（挂载到 `/models` ），因此权重必须已存在于该节点：
+
+```bash
+kubectl apply -f samples/vllm-omni/wan2.1-vace-1.3b.yaml
+kubectl rollout status deployment/wan21-vace-13b
+```
+
+<div className="admonition tip">
+<p className="admonition-title">小技巧</p>
+
+若要服务其他 vLLM-Omni 模型（其他视频模型，或 `qwen2-5-omni-7b.yaml` 这类图像/音频模型），替换容器的 `vllm serve <model>` 参数、`--served-model-name` ，以及 `model.aibrix.ai/name`/Service 名称。只要模型属于同一任务族，请求形态保持不变。参见 vLLM-Omni 的 [支持模型列表](https://docs.vllm.ai/projects/vllm-omni/en/stable/) 。
+
+</div>
+
+---
+
+## 步骤 2 — 同步生成视频 [#step-2-generate-a-video-synchronously]
+
+`POST /v1/videos/sync` 会阻塞直到生成完成，并直接返回原始 MP4 字节。两个视频接口均接受 `multipart/form-data`——<strong>不要</strong> 设置 `-H "Content-Type: application/json"` 。
+
+```bash
+curl -X POST "$BASE/v1/videos/sync" \
+  --max-time 600 \
+  -H "routing-strategy: random" \
+  -F "model=wan21-vace-13b" \
+  -F "prompt=A drone shot flying over a misty mountain range at sunrise" \
+  -F "negative_prompt=blurry, low quality, distorted, static, flickering, artifacts" \
+  -F "width=832" \
+  -F "height=480" \
+  -F "num_frames=81" \
+  -F "fps=16" \
+  -F "num_inference_steps=30" \
+  -F "guidance_scale=5.0" \
+  -F "flow_shift=5.0" \
+  -F "seed=42" \
+  -o output.mp4
+```
+
+<strong>图生视频</strong> ：VACE 也支持将参考图像作为起始帧——通过 `input_reference` 传入：
+
+```bash
+curl -X POST "$BASE/v1/videos/sync" \
+  --max-time 600 \
+  -H "routing-strategy: random" \
+  -F "model=wan21-vace-13b" \
+  -F "prompt=The mountain landscape in this photo comes alive with drifting clouds and swaying trees" \
+  -F "input_reference=@landscape.png" \
+  -F "num_frames=81" \
+  -F "fps=16" \
+  -o output.mp4
+```
+
+---
+
+## 步骤 3 — 异步生成视频 [#step-3-generate-a-video-asynchronously]
+
+对于较长的生成，`POST /v1/videos` 立即返回任务 ID，生成在后台继续——轮询状态，完成后获取结果。你拿到的 ID 是网关自己的不透明公开任务 ID（`aibrixjob-...`），不是引擎的；下面各处都使用它。
+
+<strong>提交任务：</strong>
+
+```bash
+job_id=$(curl -s "$BASE/v1/videos" \
+  -H "user: alice" \
+  -F "model=wan21-vace-13b" \
+  -F "prompt=A drone shot flying over a misty mountain range at sunrise" \
+  -F "negative_prompt=blurry, low quality, distorted, static, flickering, artifacts" \
+  -F "width=832" \
+  -F "height=480" \
+  -F "num_frames=81" \
+  -F "fps=16" \
+  -F "num_inference_steps=30" \
+  -F "guidance_scale=5.0" \
+  -F "flow_shift=5.0" \
+  -F "seed=42" \
+  | jq -r '.id')
+
+echo "job_id=$job_id"
+```
+
+`user` 头决定任务作用域：下面每次后续调用都必须发送相同的值，否则网关会返回 `404`——属于其他作用域的任务与不存在的任务无法区分。始终省略该头，则任务进入共享作用域。
+
+提取 `.id` 之前的原始响应如下——注意 `id` 是网关的公开任务 ID，已替换引擎 ID。下方轮询步骤返回同样的形状，并随着生成推进更新 `status`、`progress` 和 `completed_at`：
+
+```json
+{
+  "id": "aibrixjob-9f2c1d7ab34e5f6081924c3d5e7f8a0b",
+  "object": "video",
+  "model": "wan21-vace-13b",
+  "prompt": "A drone shot flying over a misty mountain range at sunrise",
+  "status": "queued",
+  "size": "832x480",
+  "progress": 0,
+  "seconds": "5",
+  "quality": "default",
+  "completed_at": null,
+  "created_at": 1788892979,
+  "remixed_from_video_id": null,
+  "error": null,
+  "media_type": "video/mp4",
+  "expires_at": null,
+  "file_name": null,
+  "inference_time_s": null,
+  "stage_durations": {},
+  "peak_memory_mb": 0.0,
+  "action": null
+}
+```
+
+<strong>轮询状态</strong>，直到报告 `completed` 或 `failed`。网关解析公开 ID，并透明地把请求钉到创建该任务的 Pod，无论其路由策略通常会选哪个 Pod：
+
+```bash
+watch -n 15 "curl -s -H 'user: alice' $BASE/v1/videos/$job_id | jq ."
+```
+
+状态为 `completed` 后\*\*下载结果\*\* ：
+
+```bash
+curl -L -H "user: alice" "$BASE/v1/videos/${job_id}/content" -o output.mp4
+```
+
+<strong>列出你的任务</strong>，而不是按 ID 轮询某一个。这是网关为你的作用域维护的目录，因此不需要 `model` 参数。它遵循 OpenAI Videos 游标形状：`limit` 为 1–100（默认 20），`order` 为 `asc` 或 `desc` （默认 `desc`），`after` 是上一页的 `last_id`：
+
+`after` 值是活动的目录游标：被引用的任务必须仍存在于同一所有者作用域。若该任务在请求下一页之前被删除或过期，网关返回 `400 invalid video list cursor or parameters`。去掉 `after` 重新开始列举；公开任务 ID 有意不包含创建时间戳，因此无法从中恢复已删除位置。
+
+```bash
+curl -s -H "user: alice" "$BASE/v1/videos?limit=20&order=desc" | jq .
+```
+
+```json
+{
+  "object": "list",
+  "first_id": "aibrixjob-9f2c1d7ab34e5f6081924c3d5e7f8a0b",
+  "has_more": false,
+  "last_id": "aibrixjob-9f2c1d7ab34e5f6081924c3d5e7f8a0b",
+  "data": [
+    {
+      "id": "aibrixjob-9f2c1d7ab34e5f6081924c3d5e7f8a0b",
+      "object": "video",
+      "model": "wan21-vace-13b",
+      "created_at": 1788892979,
+      "expires_at": 1789497779
+    }
+  ]
+}
+```
+
+目录报告网关所知道的内容：任务身份、模型和保留窗口。它不调用后端，因此没有实时 `status` 或 `progress`——按 ID 轮询任务以获取这些。视频端点路径是精确匹配的；`/v1/videos/` 及其他带尾斜杠的变体返回 `404`。
+
+<strong>删除任务</strong> （不再需要时）。后端确认删除（`2xx` ）或报告已经不存在（`404` ）后，记录才会被移除；后端 `5xx` 会保留记录以便重试：
+
+```bash
+curl -X DELETE -H "user: alice" "$BASE/v1/videos/${job_id}"
+```
+
+---
+
+<span id="omni-video-endpoint-reference" />
+
+## 接口参考 [#endpoint-reference]
+
+| 接口 | 方法 | 行为 |
+| --- | --- | --- |
+| `/v1/videos` | POST | 创建异步视频生成任务。立即返回一个公开任务 ID，并登记到创建它的 Pod。若无法登记，调用失败并返回 `503`，不会下发 ID。 |
+| `/v1/videos` | GET | 从网关自己的登记表列出你的任务。支持 OpenAI 风格的 `after`、`limit` （1–100）和 `order` （`asc`/`desc`）；不会调用后端。已删除或过期的 `after` 游标返回 400，客户端必须从第一页重新开始。 |
+| `/v1/videos/sync` | POST | 创建任务并阻塞直到完成；直接返回视频字节。不登记——没有需要路由的后续调用。 |
+| `/v1/videos/{id}` | GET | 轮询任务状态。钉到创建它的 Pod；响应中的 `id` 是公开 ID。 |
+| `/v1/videos/{id}/content` | GET | 下载已完成的视频。钉到创建它的 Pod；响应体不缓冲地流式转发。 |
+| `/v1/videos/{id}` | DELETE | 删除任务及其存储的视频。钉到创建它的 Pod；在 2xx 或 404 响应后移除记录，以便失败的删除仍可重试。 |
+
+---
+
+## 故障排查 [#troubleshooting]
+
+<strong>对任务 ID 的 \`\`GET\`\`/\`\`DELETE\`\` 返回 404</strong>
+
+该 ID 对网关未知、已过保留窗口、属于与本请求不同的 `user` 作用域，或其所属 Pod 已不存在（已删除、正在终止，或已用新 UID 重建）。Pod 一旦消失，它生成的视频也随之消失——请重新提交任务。注意“不是你的”和“不存在”有意是同一个答案，因此在假设任务过期之前先检查 `user` 头。响应还会带上 `x-error-video-not-found: true`。
+
+<strong>对任务 ID 的 \`\`GET\`\`/\`\`DELETE\`\` 返回 503</strong>
+
+要么所属 Pod 暂时不可路由（NotReady，或尚无地址），要么登记表存储不可达。两者都可重试且记录会保留：请重试调用。`POST /v1/videos` 返回 `503` 表示任务无法登记——后端可能已开始工作但现已不可达，因此请重新提交。不可路由的所属 Pod 还会设置 `x-error-video-job-pod-unavailable: true`；不可达的存储则使用 `x-error-routing`。
+
+<strong>\`\`POST /v1/videos/sync\`\` 返回 504 / ext_proc 超时</strong>
+
+同步生成可能需要数分钟。当前 AIBrix 默认把每条保留路由的 ext_proc `messageTimeout` （包括两条 Videos 路由）、ORIGINAL_DST 路由和模型 HTTPRoute（`AIBRIX_GATEWAY_TIMEOUT_SECONDS`）都设为 600s。旧安装使用 60s/120s，会先超时；请把这三项超时提高到至少 600s。
+
+<strong>\`\`GET /v1/videos\`\` 返回的任务比预期少</strong>
+
+目录以请求的 `user` 头为作用域，因此以不同值（或完全没有该头）提交的任务不会被列出。网关未登记的内容也不会出现：直接打到某个 Pod 创建的任务，以及已过保留窗口的任务，都不会列出。
+
+<strong>在一个网关副本上创建的任务无法通过另一个副本找到</strong>
+
+跨副本查找依赖为 AIBrix 网关配置 Redis。没有 Redis 时登记表是进程本地的，因此任务只存在于处理 `POST /v1/videos` 的那个副本——该副本重启后任务会丢失。
+
+<strong>视频任务响应被截断或客户端挂起</strong>
+
+网关会改写创建和状态响应中的任务 ID，因此这两个响应体离开 ext_proc 时的长度与到达时不同。它等待完整正文、改写，并丢弃上游 `content-length`，以便 Envoy 重新计算。这依赖于 Videos JSON 端点走自己的路由 `aibrix-reserved-router-videos`，其 `EnvoyExtensionPolicy` 设置 `spec.extProc[].processingMode.response.body: Buffered`。若安装去掉了响应体处理，或在后续过滤器中恢复 `content-length`，改写后的正文会被截断。
+
+Buffered 不仅服务于改写，也让创建保证真正成立：ext_proc 在缓冲正文处理完之前把响应停在响应头阶段，因此后端 `201` 不能在任务被持久登记之前到达客户端——这样登记失败时仍能返回 `503`。
+
+该模式来自那条路由的配置。虽然 Envoy Gateway v1.9.4 支持在 `EnvoyExtensionPolicy` 上设置 `allowModeOverride`，但 AIBrix 有意保持其禁用。因此，网关插件发出的按请求 `ModeOverride` 仍会被忽略；启用该字段属于单独的行为变更，必须保持 Videos 响应缓冲的保证。
+
+每条请求的路由选择会发生两次，两次都重要。网关通过返回 `routing-strategy`/`target-pod` 头并清除 Envoy 的路由缓存来钉住请求，因此请求在发往 Pod 之前会重新匹配 `config/gateway/gateway.yaml` 中 `EnvoyPatchPolicy` 的钉住路由——第二次选中的路由才是 Envoy 用于响应的路由。因此这些钉住路由有三种形态，每种对应一个 Videos 路由族，各自启用与其路径路由相同的 ext_proc 过滤器。若只用一条通配钉住路由，所有被钉住的 Videos 响应都会交给共享的流式过滤器，既失去缓冲，又会把响应作为没有请求上下文的第二段流交给插件。
+
+绝不能缓冲正文的两个端点——`/v1/videos/sync` 和 `/v1/videos/{id}/content`——由 `aibrix-reserved-router-videos-streaming` 单独匹配（`Exact` 和 `RegularExpression`，在 Envoy Gateway 的匹配顺序中都高于 `PathPrefix` `/v1/videos` 路由），并保持 `response.body: Streamed`。两者都不携带需要改写的任务 ID。共享的 `aibrix-reserved-router` 也保持 `Streamed`，因为 SSE completion 必须按分片转发。
+
+<strong>Pod 就绪耗时很长</strong>
+
+确认节点上存在权重 `/data00/models/Wan2.1-VACE-1.3B-diffusers` 。将视频扩散模型加载到 GPU 内存仍可能需要几分钟。可用以下方式查看进度：
+
+```bash
+kubectl logs -f deployment/wan21-vace-13b
+```
+
+---
+
+## 示例文件 [#sample-files]
+
+- [samples/vllm-omni/wan2.1-vace-1.3b.yaml](https://github.com/vllm-project/aibrix/blob/main/samples/vllm-omni/wan2.1-vace-1.3b.yaml) — 本指南视频生成示例所用的 Deployment 和 Service
+
+## 参见 [#related-documents]
+
+- [异步视频自动扩缩容](/zh/docs/features/scaling-performance/autoscaling/metric-based-autoscaling/#omni-async-video-autoscaling)：使用引擎的异步视频负载指标配置 PodAutoscaler。
+- [网关路由](/zh/docs/features/gateway-routing/gateway-plugins/)：网关路由、用于任务归属的 `user` 头，以及消息大小限制。
+- [部署网关](/zh/docs/production/gateway/)：跨副本查找视频任务所需的 Redis 配置。

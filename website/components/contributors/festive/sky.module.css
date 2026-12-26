@@ -1,0 +1,216 @@
+/*
+ * Copyright (c) 2026 OceanBase.
+ * Adapted from oceanbase/powercontext (ad2c76df) for AIBrix contributors.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Two skies in one place; the theme shows one. Their large soft layers never move, and what does move only
+   changes its transform or opacity. A negative index sits above the page ground and below all content. */
+.sky {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  overflow: hidden;
+  contain: strict;
+  container-type: size;
+  pointer-events: none;
+}
+.night,
+.day {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  isolation: isolate;
+}
+.night {
+  display: none;
+}
+:global(.dark) .night {
+  display: block;
+}
+:global(.dark) .day {
+  display: none;
+}
+
+/* Polar night: electric ice at the hem of the light, iris above it, a trace of rose at its crests. */
+.night {
+  background: linear-gradient(180deg, #050414, #0a0920 36%, #090814 70%, #090706);
+  filter: saturate(1.18);
+}
+.night > * {
+  position: absolute;
+  display: block;
+}
+/* Wide bands of color give the glow around the curtains and leave the night between them black. */
+.bandNear,
+.bandFar {
+  mix-blend-mode: screen;
+  transform-origin: 50% 0;
+  scale: 1 0.82;
+  mask-image: linear-gradient(180deg, transparent, rgb(0 0 0 / 0.1) 20%, rgb(0 0 0 / 0.34) 56%, rgb(0 0 0 / 0.5) 74%, rgb(0 0 0 / 0.2) 88%, transparent);
+}
+.bandNear {
+  top: -14cqh;
+  left: -28cqw;
+  width: 160cqw;
+  height: 70cqh;
+  opacity: 0.87;
+  filter: blur(36px);
+  background:
+    linear-gradient(180deg, transparent 52%, rgb(56 189 248 / 0.56) 74%, rgb(141 160 255 / 0.3) 88%, transparent),
+    linear-gradient(102deg, transparent, rgb(56 189 248 / 0.62) 12%, rgb(141 160 255 / 0.88) 23%, rgb(129 140 248 / 0.24) 32%, rgb(192 132 252 / 0.76) 43%, rgb(141 160 255 / 0.86) 54%, rgb(56 189 248 / 0.74) 65%, rgb(129 140 248 / 0.22) 74%, rgb(192 132 252 / 0.68) 84%, rgb(99 102 241 / 0.44) 93%, transparent);
+  transform: rotate(-14deg) skewX(-21deg);
+}
+.bandFar {
+  top: 2cqh;
+  left: -20cqw;
+  width: 146cqw;
+  height: 62cqh;
+  opacity: 0.72;
+  filter: blur(44px);
+  background: linear-gradient(82deg, transparent, rgb(96 165 250 / 0.46) 15%, rgb(192 132 252 / 0.66) 30%, rgb(232 121 249 / 0.44) 41%, rgb(141 160 255 / 0.78) 56%, rgb(56 189 248 / 0.62) 72%, rgb(168 85 247 / 0.48) 86%, transparent);
+  transform: rotate(10deg) skewX(14deg);
+}
+.veil {
+  inset: -12cqh -12cqw auto;
+  height: 78cqh;
+  opacity: 0.58;
+  mix-blend-mode: screen;
+  filter: blur(48px);
+  background:
+    radial-gradient(58% 48% at 50% 34%, rgb(141 160 255 / 0.4), transparent 72%),
+    radial-gradient(46% 42% at 22% 20%, rgb(56 189 248 / 0.34), transparent 74%),
+    radial-gradient(48% 44% at 80% 38%, rgb(192 132 252 / 0.36), transparent 76%);
+}
+.rays {
+  --turn: -12deg;
+  --lean: -20deg;
+  top: -22cqh;
+  left: -14cqw;
+  width: 128cqw;
+  height: 80cqh;
+  opacity: 0.94;
+  mix-blend-mode: screen;
+  filter: blur(1.6px);
+  will-change: transform;
+  animation: drift 24s ease-in-out infinite alternate;
+}
+.rays + .rays {
+  --turn: 8deg;
+  --lean: 14deg;
+  top: -30cqh;
+  left: -12cqw;
+  width: 124cqw;
+  height: 76cqh;
+  opacity: 0.75;
+  filter: blur(2.4px);
+  animation: drift-back 33s ease-in-out -9s infinite alternate;
+}
+@keyframes drift {
+  from {
+    transform: translate3d(-3cqw, -1cqh, 0) rotate(var(--turn)) skewX(var(--lean)) scaleY(0.96);
+  }
+  to {
+    transform: translate3d(3cqw, 1.5cqh, 0) rotate(calc(var(--turn) + 1.5deg)) skewX(calc(var(--lean) + 6deg)) scaleY(1.06);
+  }
+}
+@keyframes drift-back {
+  from {
+    transform: translate3d(3cqw, 1cqh, 0) rotate(var(--turn)) skewX(var(--lean)) scaleY(1.05);
+  }
+  to {
+    transform: translate3d(-3.5cqw, -1.5cqh, 0) rotate(calc(var(--turn) - 1.5deg)) skewX(calc(var(--lean) - 6deg)) scaleY(0.95);
+  }
+}
+.horizon {
+  inset: auto -10cqw 0;
+  height: 30cqh;
+  opacity: 0.58;
+  background:
+    radial-gradient(76% 88% at 50% 108%, rgb(67 56 202 / 0.44), rgb(56 189 248 / 0.18) 48%, transparent 78%),
+    linear-gradient(0deg, rgb(30 27 75 / 0.38), transparent);
+}
+/* A still grain, far too faint to see by itself, keeps the long gradients from breaking into bands. */
+.grain {
+  inset: 0;
+  opacity: 0.026;
+  background:
+    radial-gradient(rgb(226 240 255 / 0.9) 0.5px, transparent 0.5px) 0 0 / 6px 6px,
+    radial-gradient(rgb(148 197 255 / 0.7) 0.5px, transparent 0.5px) 3px 4px / 9px 9px;
+}
+
+/* Clear winter day: a low white sun in a cold sky over a valley of ice. */
+.day {
+  background:
+    radial-gradient(9% 11% at 79% 9%, #fff, rgb(255 255 255 / 0.92) 34%, rgb(255 255 255 / 0)),
+    radial-gradient(42% 40% at 79% 8%, rgb(255 255 255 / 0.9), rgb(186 230 253 / 0.48) 46%, transparent 76%),
+    radial-gradient(60% 46% at 10% 0%, rgb(125 184 252 / 0.44), transparent 74%),
+    radial-gradient(44% 38% at 104% 0%, rgb(125 184 252 / 0.35), transparent 76%),
+    linear-gradient(180deg, #d3e7fc, #e8f2fe 32%, #f6faff 62%, #e4f0fc);
+}
+.glaciers {
+  position: absolute;
+  inset: auto 0 0;
+  width: 100%;
+  height: 76cqh;
+  opacity: 0.88;
+}
+.glint {
+  position: absolute;
+  overflow: visible;
+  opacity: 0.85;
+  filter: drop-shadow(0 0 3px rgb(96 165 250 / 0.6));
+  animation: glint 5s ease-in-out infinite alternate;
+}
+@keyframes glint {
+  from {
+    opacity: 0.34;
+  }
+}
+
+@media (max-width: 760px) {
+  .bandNear {
+    left: -45cqw;
+    width: 190cqw;
+    filter: blur(28px);
+  }
+  .bandFar {
+    left: -40cqw;
+    width: 180cqw;
+    filter: blur(34px);
+  }
+  /* A curtain squeezed into a narrow window would turn its rays into needles. */
+  .rays {
+    left: -60cqw;
+    width: 230cqw;
+  }
+  .rays + .rays {
+    left: -50cqw;
+    width: 210cqw;
+  }
+  .glaciers {
+    height: 27cqh;
+    opacity: 0.69;
+  }
+  .glint:nth-of-type(n + 5):nth-of-type(-n + 8) {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rays,
+  .rays + .rays,
+  .glint {
+    animation: none;
+  }
+}

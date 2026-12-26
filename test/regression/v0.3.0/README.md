@@ -24,7 +24,7 @@ you can remove this prefix to directly fetch images from dockerhub.
 
 ### AIBrix control plane
 
-Please follow the [installation guidance](https://aibrix.readthedocs.io/latest/getting_started/installation/installation.html) to install AIBrix.
+Please follow the [installation guidance](../../../website/content/docs/en/getting_started/installation/installation.mdx) to install AIBrix.
 
 > Note: for production setup, we recommend 2C8G resources for gateway-plugin and envoyproxy pod.
 
@@ -63,7 +63,7 @@ Scripts to render PS yaml, please check [source codes](https://github.com/vllm-p
 helm template vllm vllm/vllm-stack -f lmcache_helm_stack.yaml > ps_stack.yaml
 helm template vllm vllm/vllm-stack -f lmcache_helm_naive.yaml > ps_k8s_stack.yaml
 ```
-AIBrix-related YAMLs can be found at: https://aibrix.readthedocs.io/latest/features/scaling-performance/kvcache-offloading.html
+AIBrix-related YAMLs can be found at: https://github.com/vllm-project/aibrix/blob/main/website/content/docs/en/features/scaling-performance/kvcache-offloading.mdx
 
 ## Benchmark
 

@@ -1,0 +1,61 @@
+---
+title: "Welcome to AIBrix"
+hero: "control plane for LLM inference on Kubernetes"
+description: "AIBrix is an open-source initiative designed to provide essential building blocks to construct scalable GenAI inference infrastructure."
+features: "Key features"
+---
+
+<span id="welcome-to-aibrix" />
+
+AIBrix is an open-source initiative designed to provide essential building blocks to construct scalable GenAI inference infrastructure. AIBrix delivers a cloud-native solution optimized for deploying, managing, and scaling large language model (LLM) inference, tailored specifically to enterprise needs.
+
+## Where to start [#where-to-start]
+
+### Beginner [#overview]
+
+New to AIBrix. Get one model serving.
+
+<Cards className="guide-cards">
+  <Card title="Overview &amp; Concepts" href="/en/docs/getting_started/overview/" />
+  <Card title="Quickstart" href="/en/docs/getting_started/quickstart/" />
+  <Card title="Installation" href="/en/docs/getting_started/installation/installation/" />
+  <Card title="Gateway Routing" href="/en/docs/features/gateway-routing/gateway-plugins/" />
+</Cards>
+
+### Intermediate [#autoscaling]
+
+Serving works. Make it efficient.
+
+<Cards className="guide-cards">
+  <Card title="Autoscaling" href="/en/docs/features/scaling-performance/autoscaling/autoscaling/" />
+  <Card title="Lora Dynamic Loading" href="/en/docs/features/model-serving/lora-dynamic-loading/" />
+  <Card title="KVCache Offloading" href="/en/docs/features/scaling-performance/kvcache-offloading/" />
+  <Card title="Observability" href="/en/docs/production/observability/" />
+</Cards>
+
+### Advanced [#pd-disaggregation]
+
+Scale, cost, and latency targets.
+
+<Cards className="guide-cards">
+  <Card title="Prefill-Decode Disaggregation (PD)" href="/en/docs/features/gateway-routing/pd-disaggregation/" />
+  <Card title="Multi-Node Inference" href="/en/docs/features/model-serving/multi-node-inference/" />
+  <Card title="Heterogeneous GPU Inference" href="/en/docs/features/model-serving/heterogeneous-gpu/" />
+  <Card title="Production Model Deployments" href="/en/docs/production/model-deployment/" />
+</Cards>
+
+## Key features: [#features]
+
+- **LLM Gateway and Routing**: Accept requests via an OpenAI-compatible API and route them by model name and policy.
+- **Multi-Engine Support**: Serve vLLM, SGLang, TensorRT-LLM, and xLLM side by side behind one gateway.
+- **High-Density LoRA Management**: Share one base model across tasks and load or unload LoRA adapters on demand.
+- **Model Lifecycle**: Declare models with ModelClaim, and preload images and weights onto nodes with ModelWarmup for faster scale-up.
+- **Distributed Inference**: Multi-node inference deployments with StormService, scaling large workloads across nodes.
+- **LLM App-Tailored Autoscaler**: Scale inference replicas automatically based on queue depth or KV cache usage.
+- **Unified AI Runtime**: A versatile sidecar enabling metric standardization, model downloading, and management.
+- **Heterogeneous-GPU Inference**: Cost-effective SLO-driven LLM inference using heterogeneous GPUs.
+- **GPU Hardware Failure Detection**: Proactive detection of GPU hardware issues.
+- **KVCache Offloading and Cross-Engine KV Reuse**: Offload KV cache to host memory or distributed storage to reduce GPU memory pressure.
+- <strong>Prefill-Decode Disaggregation (PD)</strong>: Deploy prefill and decode separately so each stage can scale independently.
+- **Multi-Modal Serving**: Chat with text and images, convert between text and speech, and generate images and videos.
+- **Benchmark Tool**: A tool for measuring inference performance and resource efficiency.

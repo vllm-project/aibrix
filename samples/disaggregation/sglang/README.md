@@ -6,7 +6,7 @@ Note:
   - Routing solution in the examples uses SGlang upstream router `aibrix/sglang-router:v0.1.6` images.
   - Dynamic routing via AIBrix Envoy Gateway with `routing-strategy: pd`.
 - SGLang images are built with nixl, if you want to use mooncake-transfer-engine, please change configuration to `--disaggregation-transfer-backend=mooncake`. Note, mooncake requires RDMA to work.
-- AIBrix storm service supports replica mode and pool mode. Please refer to [AIBrix storm service](https://aibrix.readthedocs.io/latest/designs/aibrix-stormservice.html) for more details.
+- AIBrix storm service supports replica mode and pool mode. Please refer to [AIBrix storm service](../../../website/content/docs/en/designs/aibrix-stormservice.mdx) for more details.
 - `vke.volcengine.com/rdma`, `k8s.volcengine.com/pod-networks` and `NCCL_IB_GID_INDEX` are specific to Volcano Engine Cloud. Feel free to customize it for your own cluster.
 
 

@@ -6,7 +6,7 @@ This directory contains the core documentation for KV Event Synchronization feat
 
 ### Core Documents
 
-1. **[KV Cache Events Guide](./source/features/scaling-performance/kv-event-sync.rst)**
+1. **[KV Cache Events Guide](../website/content/docs/en/features/scaling-performance/kv-event-sync.mdx)**
    - Complete feature overview and architecture
    - Configuration and deployment instructions
    - Troubleshooting and best practices
@@ -31,7 +31,7 @@ This directory contains the core documentation for KV Event Synchronization feat
 
 ## Getting Started
 
-1. Read the [KV Cache Events Guide](./source/features/scaling-performance/kv-event-sync.rst) for feature overview
+1. Read the [KV Cache Events Guide](../website/content/docs/en/features/scaling-performance/kv-event-sync.mdx) for feature overview
 2. Follow deployment instructions in the guide
 3. Use [E2E Testing Guide](../test/kv-event-sync-e2e.rst) for validation
 

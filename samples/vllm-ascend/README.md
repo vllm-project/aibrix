@@ -10,7 +10,7 @@
 | **AiBrix** | `>= 0.5.0`                                       |
 
 ### Environment Preparation
-Make sure you have already installed aibrix: [Quickstart](https://aibrix.readthedocs.io/latest/getting_started/quickstart.html)
+Make sure you have already installed aibrix: [Quickstart](../../website/content/docs/en/getting_started/quickstart.mdx)
 
 Deploy MindCluster: [MindCluster Deployment Guide](https://www.hiascend.com/document/detail/zh/mindcluster/72rc1/deployer/deployerug/deployer_0001.html) (Note: This document is in Chinese)
 
@@ -29,7 +29,7 @@ kubectl apply -f job.yaml
 ```
 
 ### Service Invocation
-Invoke the model endpoint using gateway API: [AIBrix Quickstart](https://aibrix.readthedocs.io/latest/getting_started/quickstart.html#invoke-the-model-endpoint-using-gateway-api)
+Invoke the model endpoint using gateway API: [AIBrix Quickstart](../../website/content/docs/en/getting_started/quickstart.mdx#invoke-the-model-endpoint-using-gateway-api)
 
 completion api
 ```

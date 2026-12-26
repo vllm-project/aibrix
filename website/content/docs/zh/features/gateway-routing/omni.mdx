@@ -1,0 +1,122 @@
+---
+title: "多模态服务"
+description: "支持图文对话、语音合成与转写、图像生成和视频生成。"
+---
+
+<span id="multi-modal-serving" />
+
+<span id="omni-serving" />
+
+AIBrix 通过 omni 与扩散推理引擎提供多模态模型服务，目前支持其中三种：[vLLM-Omni](https://docs.vllm.ai/projects/vllm-omni/en/stable/) 、 [SGLang-Omni](https://github.com/sgl-project/sglang-omni) 和 [SGLang Diffusion](https://docs.sglang.io/diffusion/index.html) 。vLLM-Omni 和 SGLang-Omni 都在文本对话之外提供 OpenAI 兼容端点——语音与通用音频，以及（vLLM-Omni 额外提供的）图像和视频生成。SGLang Diffusion 提供扩散模型服务，支持图像和视频生成，但不提供对话或音频端点。AIBrix 网关原生识别这些端点：无论模型由哪种引擎提供服务，它都按请求路径和 `model` 名称将每个请求路由到正确的后端 Pod；对于视频生成，它还会跟踪每个进行中任务由哪个 Pod 持有，以便后续调用回到同一 Pod。
+
+下方的 [支持的端点](/zh/docs/features/gateway-routing/omni/#multimodal-supported-endpoints) 列出了各引擎提供的端点，以及其中哪些受 AIBrix 网关支持。所有模态共用的准备工作——部署模型并访问网关——都在本页介绍。随后的指南按模态逐一展开： [Chat Completions（对话补全）](/zh/docs/features/gateway-routing/omni-chat/) 、 [音频](/zh/docs/features/gateway-routing/omni-audio/) 、 [图像](/zh/docs/features/gateway-routing/omni-image/) 和 [视频](/zh/docs/features/gateway-routing/omni-video/) 。
+
+---
+
+<span id="multimodal-supported-endpoints" />
+
+## 支持的端点 [#supported-endpoints]
+
+vLLM-Omni 与 SGLang 两列显示各引擎在上游文档中列出的端点。SGLang 一列涵盖两个引擎，即 SGLang-Omni 和 SGLang Diffusion：单独的 ✅ 表示两者都提供该端点， ✅ 后跟引擎名称则表示仅该引擎提供。AIBrix 一列显示 AIBrix 网关是否支持该端点，即是否会将请求路由到所请求模型的 Pod。
+
+| API 端点 | vLLM-Omni | SGLang | AIBrix |
+| --- | --- | --- | --- |
+| <strong>对话与模型</strong> |  |  |  |
+| `POST /v1/chat/completions` | ✅ | ✅ SGLang-Omni | ✅ 支持 |
+| `POST /v1/chat/completions/batch` | ✅ | 不支持 | ✅ 支持 |
+| `GET /v1/models` | ✅ | ✅ | ✅ 支持 |
+| <strong>音频</strong> |  |  |  |
+| `POST /v1/audio/speech` | ✅ | ✅ SGLang-Omni | ✅ 支持 |
+| `POST /v1/audio/speech/batch` | ✅ | ✅ SGLang-Omni | ✅ 支持 |
+| `GET /v1/audio/speech/stream` | ✅ | ✅ SGLang-Omni | ❌ 不支持 |
+| `POST /v1/audio/transcriptions` | 取决于模型 | ✅ SGLang-Omni | ✅ 支持 |
+| `POST /v1/audio/translations` | 取决于模型 | ✅ SGLang-Omni | ✅ 支持 |
+| `POST /v1/audio/generate` | ✅ | 不支持 | ✅ 支持 |
+| `GET /v1/audio/voices` | ✅ | ✅ SGLang-Omni | ✅ 支持 |
+| `POST /v1/audio/voices` | ✅ | ✅ SGLang-Omni | ✅ 支持 |
+| `DELETE /v1/audio/voices/{name}` | ✅ | ✅ SGLang-Omni | ✅ 支持 |
+| <strong>图像</strong> |  |  |  |
+| `POST /v1/images/generations` | ✅ | ✅ SGLang Diffusion | ✅ 支持 |
+| `POST /v1/images/edits` | ✅ | ✅ SGLang Diffusion | ✅ 支持 |
+| <strong>视频</strong> |  |  |  |
+| `POST /v1/videos` | ✅ | ✅ SGLang Diffusion | ✅ 支持 |
+| `POST /v1/videos/sync` | ✅ | 不支持 | ✅ 支持 |
+| `GET /v1/videos/{id}` | ✅ | ✅ SGLang Diffusion | ✅ 支持 |
+| `GET /v1/videos/{id}/content` | ✅ | ✅ SGLang Diffusion | ✅ 支持 |
+| `DELETE /v1/videos/{id}` | ✅ | ✅ SGLang Diffusion | ✅ 支持 |
+
+在引擎列中， <em>取决于模型</em> 表示仅当模型支持相应任务时，引擎才提供该端点； <em>不支持</em> 表示根据上游文档，该引擎（SGLang 列中则指两个 SGLang 引擎）不提供该端点。部分 AIBrix 条目需要补充说明：
+
+- `GET /v1/models` 由 AIBrix 的元数据服务根据其发现的模型（Pod 标签和 `ModelAdapter` 资源）直接应答，而不是转发给引擎，因此它会列出 AIBrix 已知的所有模型，无论由哪种引擎提供服务。
+- `POST /v1/chat/completions/batch` 与 chat completion 一样被路由，引擎以一个 JSON 文档作答，其中每个会话对应一个 choice；参见 [批量 Chat Completions（批量对话补全）](/zh/docs/features/gateway-routing/omni-chat/#omni-chat-batch) 。
+- `GET /v1/audio/speech/stream` 是 WebSocket 端点，网关没有对应的处理逻辑。
+- `POST /v1/audio/generate` 与 `POST /v1/audio/speech` 的路由方式相同：请求是包含非空 `model` 和 `input` 的 JSON 对象，引擎返回的音频会原样转发。vLLM-Omni 将 `model` 视为可选，但网关按模型选择 Pod，因此请始终携带它。
+- `/v1/audio/voices` 的三个调用都不指明模型，因此 AIBrix 从 `model` 查询参数中读取模型，并且它们所管理的音色保存在接收上传的 Pod 上；参见 [自定义音色](/zh/docs/features/gateway-routing/omni-audio/#omni-audio-voices) 。
+- SGLang Diffusion 的上游文档显示 `POST /v1/videos` 使用 JSON 请求体，但网关从 `multipart/form-data` 请求体中读取该路由的模型，不接受 JSON，因此请像 [视频](/zh/docs/features/gateway-routing/omni-video/) 那样，以表单形式向 AIBrix 发送视频创建请求。
+- AIBrix 还自行提供 `GET /v1/videos` ，即网关注册表中保存的、属于你自己的视频任务目录。它不是引擎端点，因此未在上方列出；参见 [接口参考](/zh/docs/features/gateway-routing/omni-video/#omni-video-endpoint-reference) 。
+
+---
+
+## 工作原理 [#how-it-works]
+
+omni 引擎 Pod 的启动方式与 AIBrix 中任何其他模型相同——一个带有 `model.aibrix.ai/name` 标签的 `Deployment` 和一个对应的 `Service`——只多一个与引擎相关的步骤。对于 vLLM-Omni，是向 `vllm serve` 传入 `--omni` ：该参数会根据模型架构自动检测其任务，并暴露对应的 OpenAI 兼容端点（ `/v1/images/generations` 、 `/v1/audio/speech` 、 `/v1/videos` 等）。本指南中的示例使用 vLLM-Omni。对于 SGLang-Omni 和 SGLang Diffusion，请按各自文档启动引擎（ `sgl-omni serve` 和 `sglang serve` ），将其服务模型名称设置为 `model.aibrix.ai/name` 的值，并保持相同的标签和 `Service` 。示例清单位于 [samples/sglang-omni/qwen3-omni-30b-a3b.yaml](https://github.com/vllm-project/aibrix/blob/main/samples/sglang-omni/qwen3-omni-30b-a3b.yaml) 、 [samples/sglang-diffusion/qwen-image.yaml](https://github.com/vllm-project/aibrix/blob/main/samples/sglang-diffusion/qwen-image.yaml) 和 [samples/sglang-diffusion/wan2.1-t2v-1.3b.yaml](https://github.com/vllm-project/aibrix/blob/main/samples/sglang-diffusion/wan2.1-t2v-1.3b.yaml) 。
+
+对话、音频和图像请求都是一次请求对应一次响应，因此对它们而言，普通的按模型路由就足够了。视频生成是例外：生成的视频会写入创建它的 Pod 的本地磁盘，因此网关还会跟踪每个任务，并将后续调用路由回该 Pod。其工作方式参见 [视频](/zh/docs/features/gateway-routing/omni-video/) 。
+
+---
+
+<span id="omni-prerequisites" />
+
+## 前置条件 [#prerequisites]
+
+开始前请确认具备：
+
+- 已运行的 Kubernetes 集群，并已 [安装 AIBrix](https://github.com/vllm-project/aibrix) （包含 Envoy Gateway）。
+- 已配置 `kubectl` 以访问集群。
+- 用于部署模型的 GPU 节点。
+- 用于指南中示例的 `jq` 和 `curl` 。
+
+---
+
+<span id="omni-access-gateway" />
+
+## 访问网关 [#access-the-gateway]
+
+将 Envoy 服务端口转发到本地以便测试：
+
+```bash
+export ENVOY_SERVICE=$(kubectl get svc -n envoy-gateway-system \
+  --selector=gateway.envoyproxy.io/owning-gateway-namespace=aibrix-system,gateway.envoyproxy.io/owning-gateway-name=aibrix-eg \
+  -o jsonpath='{.items[0].metadata.name}')
+
+kubectl port-forward -n envoy-gateway-system "svc/${ENVOY_SERVICE}" 8080:80
+
+BASE="http://localhost:8080"
+```
+
+生产环境请改用 LoadBalancer 外部 IP：
+
+```bash
+LB_IP=$(kubectl get svc -n envoy-gateway-system \
+  -l "gateway.envoyproxy.io/owning-gateway-name=aibrix-eg" \
+  -o jsonpath='{.items[0].status.loadBalancer.ingress[0].ip}')
+
+BASE="http://${LB_IP}"
+```
+
+下方指南中的示例使用这里设置的 `$BASE` 。
+
+---
+
+## 指南 [#guides]
+
+<Cards className="guide-cards">
+  <Card title="Chat Completions（对话补全）" href="/zh/docs/features/gateway-routing/omni-chat/" />
+  <Card title="音频" href="/zh/docs/features/gateway-routing/omni-audio/" />
+  <Card title="图像" href="/zh/docs/features/gateway-routing/omni-image/" />
+  <Card title="视频" href="/zh/docs/features/gateway-routing/omni-video/" />
+</Cards>
+
+## 参见 [#related-documents]
+
+- [网关路由](/zh/docs/features/gateway-routing/gateway-plugins/)：网关路由、用于任务归属的 `user` 头，以及消息大小限制。

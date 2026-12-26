@@ -27,7 +27,7 @@ AIBrix is a Kubernetes-native platform for scalable GenAI inference infrastructu
   issues and PRs and wait for a maintainer to apply `triage/accepted` to the issue.
   Until then, limit work to investigation, reproduction, and improving the issue;
   do not implement the change or prepare a PR.
-- Maintainers listed on the [community page](docs/source/community/community.rst)
+- Maintainers listed on the [community page](website/content/docs/en/community/community.mdx)
   may self-triage routine fixes. Sensitive or broad changes still require prior
   discussion and independent maintainer review.
 - Pure documentation corrections and obvious mechanical fixes may proceed

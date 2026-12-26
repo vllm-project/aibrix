@@ -1,0 +1,119 @@
+---
+title: "AIBrix 容器镜像"
+---
+
+<span id="aibrix-container-images" />
+
+<span id="container-images" />
+
+## 概述 [#overview]
+
+AIBrix 为 <strong>vLLM</strong> 和 <strong>SGLang</strong> 提供增强容器镜像，额外支持分布式推理和 KV cache 分离：
+
+- <strong>aibrix_kvcache</strong> - 从源码构建，用于支持 KV cache 分离
+- <strong>nixl + nixl-cu12</strong> - 基于 UCX 的高性能 RDMA 网络库
+- <strong>UCX tooling</strong> - 预装的调试和性能测试工具
+
+## 镜像命名约定 [#image-naming-convention]
+
+AIBrix 镜像在上游推理引擎之上扩展了额外能力：
+
+<span id="id1" />
+
+上游镜像与 AIBrix 镜像
+
+| 上游镜像 | AIBrix 增强镜像 | 用途 |
+| --- | --- | --- |
+| `vllm/vllm-openai:v0.10.2` | `aibrix/vllm-openai:v0.10.2-aibrix-v0.5.0-nixl-0.7.1-20251123` | vLLM + KVCache + RDMA |
+| `lmsysorg/sglang:v0.5.5.post3` | `aibrix/sglang:v0.5.5.post3-aibrix-v0.5.0-nixl-0.7.1-20251123` | SGLang + KVCache + RDMA |
+
+## 何时使用 AIBrix 镜像 [#when-to-use-aibrix-images]
+
+在需要以下能力时使用 <strong>AIBrix 增强镜像</strong> ：
+
+- <strong>KV Cache 卸载</strong> ：将 KV cache 卸载到主机内存或远程存储
+- <strong>Prefill-Decode 分离</strong> ：通过 NIXL 将 prefill 与 decode 工作负载分开
+
+在以下场景使用 <strong>上游镜像</strong> ：
+
+- 无需分离的标准单节点推理
+- 不需要专用网络的开发和测试
+
+## 兼容性矩阵 [#compatibility-matrix]
+
+下表列出 AIBrix v0.5.0 已测试的组件版本：
+
+<span id="id2" />
+
+组件版本
+
+| 组件 | vLLM 镜像 | SGLang 镜像 | 说明 |
+| --- | --- | --- | --- |
+| 引擎版本 | v0.10.2 | v0.5.5.post3 | 稳定的推理引擎 |
+| CUDA 版本 | 12.8 | 12.9 | CUDA toolkit 版本 |
+| PyTorch 版本 | 2.8 | 2.9 | 从基础镜像自动检测 |
+| AIBrix KVCache | v0.5.0 | v0.5.0 | KV cache 分离支持 |
+| NIXL 版本 | 0.7.1 | 0.7.1 | 基于 UCX 的 RDMA 网络 |
+| UCX 版本 | 1.19.0 | 1.19.0 | Unified Communication X |
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+PyTorch 版本会从上游基础镜像自动提取，以确保兼容性。AIBrix KVCache 针对基础镜像中的精确 PyTorch 版本构建。
+
+</div>
+
+## 已发布镜像（v0.5.0） [#released-images-v0-5-0]
+
+以下预构建镜像可直接使用：
+
+<strong>vLLM 镜像：</strong>
+
+```bash
+docker pull aibrix/vllm-openai:v0.10.2-aibrix-v0.5.0-nixl-0.7.1-20251123
+```
+
+<strong>SGLang 镜像：</strong>
+
+```bash
+docker pull aibrix/sglang:v0.5.5.post3-aibrix-v0.5.0-nixl-0.7.1-20251123
+```
+
+## 构建自定义镜像 [#building-custom-images]
+
+详细构建说明和故障排查参见 [build/container/README.md](https://github.com/vllm-project/aibrix/blob/main/build/container/README.md) 。
+
+## 版本历史 [#version-history]
+
+### v0.5.0 [#v0-5-0]
+
+- <strong>vLLM</strong> ：v0.10.2，CUDA 12.8，PyTorch 2.8
+- <strong>SGLang</strong> ：v0.5.5.post3，CUDA 12.9，PyTorch 2.9
+- <strong>AIBrix KVCache</strong> ：v0.5.0
+- <strong>NIXL</strong> ：0.7.1
+- <strong>UCX</strong> ：1.19.0
+
+功能：
+
+- 完整的 KV cache 卸载支持
+- 用于分布式推理的 RDMA 网络
+- Prefill-Decode 分离支持
+
+## 故障排查 [#troubleshooting]
+
+### 性能问题 [#performance-issues]
+
+RDMA 网络问题：
+
+1. 确认 RDMA 设备可用：`ibv_devices`
+2. 检查 UCX 配置：`ucx_info -d`
+3. 测试 RDMA 带宽：`ib_write_bw`
+4. 确保安全策略允许 RDMA 访问
+
+镜像中包含的调试工具可运行：
+
+```bash
+kubectl exec -it <pod-name> -- ucx_info -d
+kubectl exec -it <pod-name> -- ibv_devices
+kubectl exec -it <pod-name> -- ib_write_bw
+```

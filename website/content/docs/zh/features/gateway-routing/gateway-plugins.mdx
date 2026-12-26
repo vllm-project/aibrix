@@ -1,0 +1,956 @@
+---
+title: "网关路由"
+description: "通过兼容 OpenAI 的接口接收请求，按模型名称和路由策略分发流量。"
+---
+
+<span id="gateway-routing" />
+
+<span id="gateway" />
+
+AIBrix 网关基于 Envoy Gateway 构建，是所有 LLM 推理请求的统一入口。它负责动态模型发现、请求路由、限流和响应流式传输。内部设计详见 [AIBrix 网关](/zh/docs/designs/aibrix-gateway/) 架构指南。
+
+本页是网关路由参考。需要单独部署或配置的策略见以下专题指南：
+
+- [前缀缓存感知路由](/zh/docs/features/gateway-routing/prefix-cache-aware-routing/)
+- [Prefill/Decode 分离（PD）](/zh/docs/features/gateway-routing/pd-disaggregation/)
+- [多轮对话与智能体路由](/zh/docs/features/gateway-routing/agentic-routing/)
+- [vLLM Semantic Router](/zh/docs/features/gateway-routing/semantic-router/)
+- [多模态服务](/zh/docs/features/gateway-routing/omni/)
+- [外部副本路由](/zh/docs/features/gateway-routing/external-replica-routing/)
+- [Canary 路由](/zh/docs/features/gateway-routing/canary-routing/)
+
+## 动态路由 [#dynamic-routing]
+
+部署模型或 LoRA adapter 时，对应 controller 会自动创建 `HTTPRoute` 对象。网关动态发现这些路由并转发入站请求，无需手工配置。
+
+### 获取网关端点 [#find-the-gateway-endpoint]
+
+首先获取 Envoy 代理的外部 IP 和端口：
+
+```bash
+$ kubectl get svc -n envoy-gateway-system
+NAME                                     TYPE           CLUSTER-IP      EXTERNAL-IP   PORT(S)                                   AGE
+envoy-aibrix-system-aibrix-eg-903790dc   LoadBalancer   10.96.239.246   101.18.0.4    80:32079/TCP                              10d
+envoy-gateway                            ClusterIP      10.96.166.226   <none>        18000/TCP,18001/TCP,18002/TCP,19001/TCP   10d
+```
+
+多数 Kubernetes 环境默认支持 `LoadBalancer` 。获取外部 IP：
+
+```bash
+LB_IP=$(kubectl get svc/envoy-aibrix-system-aibrix-eg-903790dc -n envoy-gateway-system -o=jsonpath='{.status.loadBalancer.ingress[0].ip}')
+ENDPOINT="${LB_IP}:80"
+```
+
+### 验证路由 [#verify-the-route]
+
+通过模型的 `HTTPRoute` 发送流量前，请确认 `status.parents` 中有一项同时报告 `Accepted=True` 和 `ResolvedRefs=True`。新路由尚未就绪时，网关插件会对未选用路由策略的推理请求返回 HTTP 503。
+
+```bash
+$ kubectl get httproute -A
+NAMESPACE       NAME                                  HOSTNAMES   AGE
+aibrix-system   aibrix-reserved-router                            17m # reserved router
+aibrix-system   deepseek-r1-distill-llama-8b-router               14m # created for each model deployment
+....
+```
+
+```bash
+$ kubectl describe httproute deepseek-r1-distill-llama-8b-router -n aibrix-system
+Name:         deepseek-r1-distill-llama-8b-router
+Namespace:    aibrix-system
+Labels:       <none>
+Annotations:  <none>
+API Version:  gateway.networking.k8s.io/v1
+Kind:         HTTPRoute
+Metadata:
+  Creation Timestamp:  2025-02-16T17:56:03Z
+  Generation:          1
+  Resource Version:    2641
+  UID:                 2f3f9620-bf7c-487a-967e-2436c3809178
+Spec:
+  Parent Refs:
+    Group:      gateway.networking.k8s.io
+    Kind:       Gateway
+    Name:       aibrix-eg
+    Namespace:  aibrix-system
+  Rules:
+    Backend Refs:
+      Group:
+      Kind:       Service
+      Name:       deepseek-r1-distill-llama-8b
+      Namespace:  default
+      Port:       8000
+      Weight:     1
+    Matches:
+      Headers:
+        Name:   model
+        Type:   Exact
+        Value:  deepseek-r1-distill-llama-8b
+      Path:
+        Type:   PathPrefix
+        Value:  /
+    Timeouts:
+      Request:  120s
+Status:
+  Parents:
+    Conditions:
+      Last Transition Time:  2025-02-16T17:56:03Z
+      Message:               Route is accepted
+      Observed Generation:   1
+      Reason:                Accepted
+      Status:                True
+      Type:                  Accepted
+      Last Transition Time:  2025-02-16T17:56:03Z
+      Message:               Resolved all the Object references for the Route
+      Observed Generation:   1
+      Reason:                ResolvedRefs
+      Status:                True
+      Type:                  ResolvedRefs
+    Controller Name:         gateway.envoyproxy.io/gatewayclass-controller
+    Parent Ref:
+      Group:      gateway.networking.k8s.io
+      Kind:       Gateway
+      Name:       aibrix-eg
+      Namespace:  aibrix-system
+Events:           <none>
+```
+
+### 发送请求 [#send-a-request]
+
+请求体中的模型名必须与 Deployment 中的 `model.aibrix.ai/name` 标签一致：
+
+```bash
+curl -v http://${ENDPOINT}/v1/chat/completions \
+-H "Content-Type: application/json" \
+-d '{
+    "model": "deepseek-r1-distill-llama-8b",
+    "messages": [{"role": "user", "content": "Say this is a test!"}],
+    "temperature": 0.7
+}'
+```
+
+### 认证 [#authentication]
+
+<div className="admonition attention">
+<p className="admonition-title">注意</p>
+
+AIBrix 会向公网暴露端点。请启用认证以保护它。对 vLLM 后端，传入 `--api-key` 参数或设置 `VLLM_API_KEY` 环境变量，以要求 `Authorization` 请求头中带 API key。详见 [vLLM OpenAI-Compatible Server](https://docs.vllm.ai/en/latest/getting_started/quickstart.html#openai-compatible-server) 。
+
+</div>
+
+启用认证后，每个请求都要带 `Authorization` 请求头：
+
+```bash
+curl -v http://${ENDPOINT}/v1/chat/completions \
+-H "Content-Type: application/json" \
+-H "Authorization: Bearer any_key" \
+-d '{
+    "model": "deepseek-r1-distill-llama-8b",
+    "messages": [{"role": "user", "content": "Say this is a test!"}],
+    "temperature": 0.7
+}'
+```
+
+### 暴露自定义路径 [#expose-custom-paths]
+
+自 v0.5.0 起，每个模型的 `HTTPRoute` 会带一组默认路径前缀（例如 `/v1/chat/completions` 、`/v1/completions` ）。要暴露额外自定义路径，在 `Deployment` 、`ModelAdapter` 或 `RayClusterFleet` 清单上添加 `model.aibrix.ai/model-router-custom-paths` annotation：
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    model.aibrix.ai/name: deepseek-r1-distill-llama-8b
+    model.aibrix.ai/port: "8000"
+  annotations:
+    model.aibrix.ai/model-router-custom-paths: /version,/score # comma-separated; spaces and empty entries are ignored
+  name: deepseek-r1-distill-llama-8b
+  namespace: default
+```
+
+## 路由策略 [#routing-strategies]
+
+### 选择策略 [#selecting-a-strategy]
+
+路由策略决定网关如何为每个请求选择目标 Pod。可以通过 `routing-strategy` 请求头按请求设置，通过 [config profile](/zh/docs/features/gateway-routing/gateway-plugins/#config-profiles) 按模型设置，或通过 `ROUTING_ALGORITHM` 环境变量全局设置。同时设置多项时，由 [路由策略优先级](/zh/docs/features/gateway-routing/gateway-plugins/#routing-strategy-priority) 决定哪一项生效。
+
+要为单个请求覆盖策略，请传入 `routing-strategy` 请求头，取值为下列任一策略名称：
+
+```bash
+curl -v http://${ENDPOINT}/v1/chat/completions \
+-H "routing-strategy: least-request" \
+-H "Content-Type: application/json" \
+-d '{
+    "model": "your-model-name",
+    "messages": [{"role": "user", "content": "Say this is a test!"}],
+    "temperature": 0.7
+}'
+```
+
+部分策略依赖从 Prometheus HTTP API（PromQL）查询的指标。配置见 [Prometheus API 访问](/zh/docs/features/gateway-routing/gateway-plugins/#prometheus-api-access) 。
+
+### 通用负载均衡 [#general-load-balancing]
+
+- `random` ：路由到随机选取的 Pod。适合作为基线，或所有 Pod 等价时使用。
+- `least-request` ：路由到正在处理请求数最少的 Pod。
+- `least-request-top-k` ：类似 `least-request` ，但会把负载分散到负载最低的若干 Pod 上，避免多个网关副本在同一时刻决策时把下一个请求都发往同一个 Pod。
+  - <strong>候选集：</strong> 同时满足“属于负载最低的 `K` 个”和“与负载最低的 Pod 相差不超过 `epsilon` 个请求”的就绪 Pod。从中均匀随机选取一个。
+  - <strong>爬坡惩罚：</strong> 新就绪的 Pod 会获得一个随时间窗口衰减的临时惩罚，避免其在预热完成前被大量请求涌入。
+  - <strong>调优：</strong> `AIBRIX_ROUTING_LEAST_REQUEST_TOP_K` （默认 `5` ）、`AIBRIX_ROUTING_LEAST_REQUEST_TOP_K_EPSILON` （默认 `4` ）和 `AIBRIX_ROUTING_LEAST_REQUEST_TOP_K_RAMP_WINDOW` （默认 `300s` ，`0` 表示关闭爬坡）。详见 `pkg/plugins/gateway/ENV_VARS.md` 。
+- `least-busy-time` ：路由到累计繁忙处理时间最短的 Pod。
+- `least-latency` ：路由到平均处理延迟最低的 Pod。
+- `least-kv-cache` ：路由到 KV cache 占用最小（VRAM 使用最少）的 Pod。
+- `least-utilization` ：路由到综合利用率分数最低的 Pod。
+- `load-balance` ：感知容量的加权 least-request 路由。系统会动态学习更快的硬件，并为其分配更多流量。详见 `pkg/plugins/gateway/algorithms/load_balance.md` 。
+
+  对每个 Pod 打分，并选择得分最低的 Pod：
+
+  ```text
+  score = (running_requests + λ·queued_requests) / EWMA(output_tokens_per_request_second)^β × (1 + α·(1 − kv_free)²)
+  ```
+  - `EWMA(output_tokens_per_request_second)` 是网关测得的单个请求在该 Pod 上产生输出 token 的速率：已完成的输出 token 数除以这些请求在该 Pod 上花费的时间。它不会随 Pod 获得的流量份额增大而增大。
+  - `kv_free` 是该 Pod 空闲 KV cache 的比例。
+  - `λ` 默认为 `0` （运行中请求数已包含引擎内排队的请求）， `α` 默认为 `2` ， `β` 默认为 `2` 。
+  - <strong>调优：</strong> `λ` 、 `α` 以及下文的空闲 KV cache 阈值，分别通过 `AIBRIX_LOAD_BALANCE_QUEUED_WEIGHT` 、 `AIBRIX_LOAD_BALANCE_KV_PRESSURE_ALPHA` 和 `AIBRIX_LOAD_BALANCE_KV_CRITICAL_FREE` 设置。 `β` 通过 `AIBRIX_LOAD_BALANCE_CAPACITY_EXPONENT` 设置；设置 `AIBRIX_LOAD_BALANCE_CAPACITY_SIGNAL=total` 后，将像早期版本一样按 Pod 的总输出 token 速率打分。
+
+  边界情况：
+  - <strong>KV 保护：</strong> 空闲 KV cache 低于 10% 的 Pod 得分为 `+Inf` ，会被跳过。若所有 Pod 都低于该阈值，请求仍会被路由，目标是 KV 余量最多的 Pod。
+  - <strong>缺少 KV 指标：</strong> 引擎未上报 KV cache 使用量，或上报 `NaN` 的 Pod，视为完全空闲（既无惩罚，也不触发保护）。
+  - <strong>没有可用的 token 速率估计</strong> （尚无估计值，或已 3 分钟未更新）：该 Pod 按其他 Pod 的平均估计值打分（若都没有估计值，则视为容量一致）。
+  - <strong>平局：</strong> 按 GPU 与 CPU 合计 KV cache 使用量最少者决出；若平局的 Pod 没有缓存指标，则回退为随机选择。
+- `throughput` ：路由到已处理加权 token 总数最少的 Pod，偏向负载较低的 Pod。
+- `power-of-two` ：采用 power-of-two-choices——随机抽取两个 Pod 并选择更优者。
+
+### KV-cache 感知 [#kv-cache-aware]
+
+- `prefix-cache` ：路由到已持有与请求 prompt 前缀匹配的 KV cache 的 Pod，在可配置的标准差阈值内选择前缀匹配最好的 Pod。完整指南见 [前缀缓存感知路由](/zh/docs/features/gateway-routing/prefix-cache-aware-routing/) 。
+  - <strong>负载：</strong> 它只关注前缀缓存，自身不对集群范围的负载不均衡设限；网关会在它之前统一应用 [负载不均衡门控](/zh/docs/features/gateway-routing/gateway-plugins/#load-imbalance-gate) 。
+  - <strong>模式：</strong> 标准模式（本地哈希表）或 KV sync 模式（实时分布式索引，通过 `AIBRIX_PREFIX_CACHE_KV_EVENT_SYNC_ENABLED=true` 启用）。
+  - <strong>Prompt 文本：</strong> 匹配文本按请求体的结构读取，所有 API 的处理方式相同；若请求带有 `tools` （或旧版的 `functions` ），也会包含在内。设置 `AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS=false` 可将其排除。在 KV sync 模式下，chat 请求经远程 chat 模板分词，由模板决定其 `tools` 的位置。
+- `prefix-cache-preble` ：同时考虑 prefix cache 命中和 Pod 负载进行路由，基于 [Preble: Efficient Distributed Prompt Scheduling for LLM Serving](https://arxiv.org/abs/2407.00023) 。
+
+### 公平性 [#fairness]
+
+- `vtc-basic` ：使用混合分数路由，在每用户 token 公平性与 Pod 利用率之间平衡。是 Virtual Token Counter（VTC）算法的简化变体。背景见 [VTC-artifact](https://github.com/Ying1123/VTC-artifact) 。
+
+### SLO 感知 [#slo-aware]
+
+- `slo` ：按每请求的服务水平目标进行路由。
+- `slo-pack-load` ：SLO 感知路由，将负载集中到更少的 Pod。
+- `slo-least-load` ：SLO 感知路由，将负载分散到负载最低的 Pod。
+- `slo-least-load-pulling` ：`slo-least-load` 的变体，直接拉取指标而非使用缓存快照。
+
+### 专用策略 [#specialized]
+
+- `pd` ：prefill-decode 分离路由。将处理拆分到专用 prefill Pod 和 decode Pod，以优化端到端延迟。完整指南见 [Prefill/Decode 分离（PD）](/zh/docs/features/gateway-routing/pd-disaggregation/) 。
+
+  ```bash
+  curl -v http://${ENDPOINT}/v1/chat/completions \
+  -H "routing-strategy: pd" \
+  -H "Content-Type: application/json" \
+  -d '{
+      "model": "your-model-name",
+      "messages": [{"role": "user", "content": "Say this is a test!"}],
+      "temperature": 0.7
+  }'
+  ```
+- `session-affinity`：粘滞会话路由，尽可能把相关请求打到同一 Pod。可由两个头驱动：网关签发的 `x-session-id`，以及调用方自有的 `x-aibrix-session-key`。完整指南见 [多轮对话与智能体路由](/zh/docs/features/gateway-routing/agentic-routing/)。
+
+  |  | `x-session-id` | `x-aibrix-session-key` |
+  | --- | --- | --- |
+  | 签发方 | 网关，通过响应头返回 | 调用方 |
+  | 可用起点 | 第二个请求 | 第一个请求 |
+  | 取值 | 经 base64 编码的 Pod 地址（`IP:Port` ） | 任意稳定且不透明的标识符 |
+  | 适用场景 | 顺序的多轮对话 | 并发的 agentic 请求 |
+
+  顺序多轮对话使用 `x-session-id`：首次响应带上该头，客户端原样回传。并发 agent 工作使用 `x-aibrix-session-key`：调用方从第一次请求起就提供一个稳定的不透明键。若请求同时携带两者，网关先用 `x-session-id`，无法解析到就绪 Pod 时再回退到 `x-aibrix-session-key`。这两个头都不是安全令牌；超过 256 字节的键视为未设置。
+- `external`：在 AIBrix 解析模型并过滤不安全副本之后，把副本选择委托给运营方自行运行的 HTTP 服务。实验特性。协议、策略模式和配置见 [外部副本路由](/zh/docs/features/gateway-routing/external-replica-routing/)。
+
+<span id="id1" />
+
+### 负载不均衡门控 [#load-imbalance-gate]
+
+负载不均衡门控会在负载严重倾斜时，把候选范围限制为负载最低的 Pod。网关会在实际负责路由的任何策略之前统一应用它，而不仅限于选择 `load-balance` 本身的时候。详见 `pkg/plugins/gateway/ENV_VARS.md` 。
+
+### 自动混合的容量感知 [#auto-blended-capacity-awareness]
+
+这种自动混合 <strong>默认启用</strong> ，无需显式开启。网关会在你所选策略的背后，悄悄混入 `load-balance` 的容量感知打分。这样即使在 [负载不均衡门控](/zh/docs/features/gateway-routing/gateway-plugins/#load-imbalance-gate) 之外，也能避免任何单一策略把流量引向已经过热的 Pod。
+
+调用方感知不到这一点： `ctx.Algorithm` 、响应头和 `Validate()` 反映的仍然是所请求的策略。
+
+各策略的混合情况：
+
+- <strong>大多数策略：</strong> 上文所列的每种策略都会被混入 `load-balance` 打分器，下列例外除外。当所选策略本身并不按请求数路由时，还会混入 `least-request-top-k` ，以保证多端口/数据并行 Pod 的路由在混合下仍能正常工作。
+- <strong>单独使用的</strong> `prefix-cache` ：使用专门的 5:4（1.25:1）比例，偏向缓存亲和性而非 `load-balance` ，且不会混入 `least-request-top-k` ，因此在两者出现完全平局且意见不一致时，缓存局部性胜出。
+- <strong>单独使用的</strong> `session-affinity` ：完全不做自动混合。它的打分是二元的（解析出的 Pod 与其他所有 Pod），因此任何小到仍会在完全平局中落败的 `load-balance` 权重，同样无法覆盖该固定绑定。混入它只是多余负担，而不是容量安全网，所以它继续单独运行自己的 `Route()`/`ScoreAll()` ，不做混合。
+- <strong>排他策略：</strong> `pd` 、`slo` / `slo-*` 和 `external` ，以及显式单独选择的 `load-balance` ，都不做混合。
+
+两个混合权重默认均为 `1` （见 `pkg/plugins/gateway/ENV_VARS.md` ）。设置 `AIBRIX_ROUTING_AUTO_BLEND_LOAD_BALANCE_WEIGHT=0` 可关闭自动混合。
+
+<span id="id2" />
+
+## 配置 Profile [#config-profiles]
+
+<strong>config profile</strong> 可将路由设置直接嵌入模型 Pod 的 annotation，使发往该模型的每个请求自动获得正确配置。可在一条 annotation 中定义多个命名 profile，并通过单个请求头按请求切换。
+
+### 定义 profile [#defining-profiles]
+
+在 `Deployment` 、`StormService` 或 `RayClusterFleet` 的 Pod 模板上添加 `model.aibrix.ai/config` annotation：
+
+```yaml
+annotations:
+  model.aibrix.ai/config: |
+    {
+      "defaultProfile": "default",
+      "profiles": {
+        "default": {
+          "routingStrategy": "least-request"
+        },
+        "large-input": {
+          "routingStrategy": "pd",
+          "routingConfig": {
+            "promptLenBucketMinLength": 8192,
+            "promptTokensGte": 8192,
+            "prefillScorePolicy": "prefix_cache",
+            "decodeScorePolicy": "load_balance"
+          }
+        },
+        "cache-friendly": {
+          "routingStrategy": "least-kv-cache"
+        },
+        "per-replica-limits": {
+          "routingStrategy": "least-request",
+          "requestsPerSecondPerReplica": 5,
+          "requestsInflight": 16
+        },
+        "offline-generation": {
+          "routingStrategy": "throughput",
+          "routingConfig": {
+            "maxTokensGte": 2048
+          }
+        }
+      }
+    }
+```
+
+### 在请求时选择 profile [#selecting-a-profile-at-request-time]
+
+请求时由两个请求头驱动配置：
+
+- `config-profile` 选择命名 profile；缺省时使用 `defaultProfile` （或 `"default"` ）。`config-profile: auto` 让网关根据各 profile 的 `routingConfig` 中的请求级提示选择具体 profile。
+- `routing-strategy` 覆盖所选 profile 的 `routingStrategy` ，除非设置了 `lockedRoutingStrategy` （见 [路由策略优先级](/zh/docs/features/gateway-routing/gateway-plugins/#routing-strategy-priority) ）。
+
+当 `authoritativeRoutingPolicy` 为 `true` 时，这些请求时的选择会被忽略（见 [权威路由策略](/zh/docs/features/gateway-routing/gateway-plugins/#authoritative-routing-policy) ）。
+
+```bash
+# Use the "batch" profile for this request
+curl http://${ENDPOINT}/v1/chat/completions \
+  -H "config-profile: batch" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "my-model", "messages": [{"role": "user", "content": "Summarize..."}]}'
+```
+
+### 自动选择 profile [#automatic-profile-selection]
+
+```bash
+# Let the gateway resolve a concrete profile from routingConfig hints
+curl http://${ENDPOINT}/v1/chat/completions \
+  -H "config-profile: auto" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "my-model", "messages": [{"role": "user", "content": "Summarize..."}], "max_tokens": 4096}'
+```
+
+使用 `config-profile: auto` 时，网关会在每个 profile 的 `routingConfig` 中评估受支持的请求级提示：
+
+- 只有当某个 profile 的全部受支持提示都与请求匹配时，该 profile 才算匹配。
+- 若没有 profile 匹配，网关使用 `defaultProfile` （或 `"default"` ）。
+- `promptTokens*` 在本地根据请求的纯文本 prompt 估算 token 数。除了消息，它还会计入 system prompt、instructions、角色名，以及工具定义（ `AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS=false` 时除外）；参见 [前缀缓存感知路由](/zh/docs/features/gateway-routing/prefix-cache-aware-routing/#prefix-cache-aware-routing) 。
+- `maxTokens*` 优先读取 `max_tokens` ，缺少 `max_tokens` 时再读取 `max_completion_tokens` 。
+
+### 顶层字段 [#top-level-fields]
+
+| 字段 | 说明 |
+| --- | --- |
+| `lockedRoutingStrategy` | 在模型范围固定单一路由策略。设置后优先于 `routing-strategy` 请求头、按 profile 的 `routingStrategy` 以及 `ROUTING_ALGORITHM` 环境变量。其余按 profile 生效的项（例如 `routingConfig` ）仍正常应用。 |
+| `authoritativeRoutingPolicy` | 为 `true` 时，将应用侧提供的 `routing-strategy` 、`config-profile` 和 `external-filter` 请求头视为不存在。网关解析 `defaultProfile` ，保留其内部生成的路由请求头，并在返回给客户端的响应中省略路由诊断请求头。为向后兼容，默认为 `false` 。 |
+| `defaultProfile` | 未发送 `config-profile` 请求头时使用的 profile 名。省略时回退到 `"default"` 。 |
+| `profiles` | 命名 profile 的映射，每个包含下方按 profile 的字段。 |
+
+### Profile 字段 [#profile-fields]
+
+| 字段 | 说明 |
+| --- | --- |
+| `routingStrategy` | 该 profile 的路由算法（例如 `least-latency` 、`prefix-cache` 、`pd` ）。完整列表见上文路由策略一节。 |
+| `requestsPerSecondPerReplica` | 该 profile 的单副本 RPS 上限。网关将其乘以模型当前可路由的副本数，得到该 profile 实际生效的限制，因此上限会随副本的增减自动伸缩。支持小数值（例如 `0.5` 表示每两秒一个请求）。超出限制的请求以 HTTP 429 拒绝。同时会将该 profile 的路由策略设为 `least-request` ，使流量足够均衡，从而让单副本的限制值在整体上成立。省略或设为 `0` 表示不限。它没有对应的环境变量形式。详见 [生产模型部署](/zh/docs/production/model-deployment/) 。 |
+| `requestsInflight` | 单副本并发上限：单个副本上允许的最大在途（in-flight）请求数。它按 Pod 生效，因此无需随副本数伸缩。当所有可路由的副本都达到上限时，请求会被以 HTTP 429 拒绝，并带上 `x-error-model-replica-inflight-exceeded` 请求头；当 `AIBRIX_ROUTING_CANDIDATE_K` 收窄就绪 Pod 时，上限改为在该候选集上检查，因此只有当每个候选 Pod 都达到上限时才会拒绝请求。同时会将该 profile 的路由策略设为 `least-request` 。它与 `requestsPerSecondPerReplica` 相互独立，二者可同时设置。省略或设为 `0` 表示不限。它没有对应的环境变量形式。详见 [生产模型部署](/zh/docs/production/model-deployment/) 。 |
+| `ttftThresholdS` | 该 profile 响应的首 token 时间（TTFT）阈值，单位为秒，覆盖 `AIBRIX_TTFT_THRESHOLD_S` 。首个 token 的到达时间超过该值时，在网关的首 token 延迟指标中会被归类为延迟。省略或设为 `0` 则沿用进程级默认值； `0` 视为未设置，因此 profile 不能把阈值设为零，只能设为另一个正数。这只影响响应的分类，不影响路由。 |
+| `routingConfig` | 算法相关设置，嵌套 JSON 对象。它包含：<ul><li>供 `config-profile: auto` 读取的自动选择提示。当前支持的提示为 `promptTokensGte` 、`promptTokensLt` 、`maxTokensGte` 和 `maxTokensLt` 。</li><li>策略专用字段，例如 `pd` 的 `promptLenBucketMinLength` 。详见 [Prefill/Decode 分离（PD）](/zh/docs/features/gateway-routing/pd-disaggregation/) 。</li><li>按请求生效的路由参数，仅对该 profile 的请求覆盖对应的网关环境变量。详见 [按请求生效的路由参数](/zh/docs/features/gateway-routing/gateway-plugins/#per-request-routing-knobs) 。</li></ul> |
+
+<span id="id3" />
+
+### 路由策略优先级 [#routing-strategy-priority]
+
+优先级从高到低：
+
+1. 配置中模型范围固定的 `lockedRoutingStrategy` — 设置后始终优先，即使覆盖 `routing-strategy` 请求头。
+2. `routing-strategy` 请求头。
+3. 解析后 profile 中的 `routingStrategy` 。解析来源为具体的 `config-profile` 请求头、`config-profile: auto` 的 routingConfig 提示，或 `defaultProfile` 。
+4. 网关插件上的 `ROUTING_ALGORITHM` 环境变量。
+
+<strong>向后兼容</strong> ：`authoritativeRoutingPolicy` 默认为 `false` 。若 Pod 上没有 `model.aibrix.ai/config` annotation，网关会回退到 `routing-strategy` 请求头，再回退到 `ROUTING_ALGORITHM` 环境变量（即上文第 2 和第 4 步）。现有部署无需任何迁移。
+
+### 锁定路由策略 [#locking-the-routing-strategy]
+
+可选地在模型范围固定单一路由策略，使其无法在请求时被覆盖（见 [路由策略优先级](/zh/docs/features/gateway-routing/gateway-plugins/#routing-strategy-priority) ）。`lockedRoutingStrategy` 只锁定策略：其余按 profile 生效的项（例如 `routingConfig` ）仍遵循由 `config-profile` 选定的 profile：
+
+```yaml
+annotations:
+  model.aibrix.ai/config: |
+    {
+      "lockedRoutingStrategy": "pd",
+      "defaultProfile": "default",
+      "profiles": {
+        "default": {
+          "routingStrategy": "pd"
+        },
+        "batch": {
+          "routingStrategy": "random"
+        }
+      }
+    }
+```
+
+<span id="id4" />
+
+### 权威路由策略 [#authoritative-routing-policy]
+
+对于路由策略必须具有权威性的平台托管模型，还应设置 `authoritativeRoutingPolicy` 。此时网关会把请求视为不包含客户端路由控制项 `routing-strategy` 、`config-profile` （包括 `auto` ）和 `external-filter` 。它会在解析 profile 和路由策略之前清除这些控制项，并且：
+
+- 使用 `defaultProfile` ；
+- 保留网关在选出 Pod 之后自行生成的路由请求头；
+- 在返回给客户端的响应中省略 `routing-strategy` 、`target-pod` 、`target-pod-ip` 和 `x-aibrix-config-profile` 。
+
+```yaml
+annotations:
+  model.aibrix.ai/config: |
+    {
+      "lockedRoutingStrategy": "pd",
+      "authoritativeRoutingPolicy": true,
+      "defaultProfile": "default",
+      "profiles": {
+        "default": {
+          "routingStrategy": "pd",
+          "routingConfig": {
+            "prefillScorePolicy": "prefix_cache",
+            "decodeScorePolicy": "load_balance"
+          }
+        }
+      }
+    }
+```
+
+`authoritativeRoutingPolicy` 与 `lockedRoutingStrategy` 职责不同。权威策略负责移除客户端的路由输入； `lockedRoutingStrategy` 则把算法固定下来，凌驾于已解析的默认 profile 和 `ROUTING_ALGORITHM` 之上。常规的 [优先级顺序](/zh/docs/features/gateway-routing/gateway-plugins/#routing-strategy-priority) 保持不变：请求的 profile 选择使用 `defaultProfile` ，请求中的策略为空， `lockedRoutingStrategy` 的含义也不变。
+
+<span id="id5" />
+
+### 按请求生效的路由参数 [#per-request-routing-knobs]
+
+除上文的自动选择提示外， `routingConfig` 还包含一些路由阈值，可仅针对该 profile 的请求覆盖网关的进程级环境变量。未设置的参数沿用环境变量的默认值；若某个值会被对应环境变量拒绝（负的系数、超出范围的百分比、未知的 GPU 名称），则会被忽略，因此 profile 只能收窄或强化路由行为。这样，同一模型的请求可以通过选择不同的 profile，使用不同的阈值进行路由。
+
+#### Prompt 长度分桶 [#prompt-length-bucketing]
+
+| 字段 | 覆盖的环境变量 | 说明 |
+| --- | --- | --- |
+| `promptLengthBucketing` | `AIBRIX_PROMPT_LENGTH_BUCKETING` | 为该 profile 的请求开启或关闭 prompt 长度分桶。 |
+| `bucketServe` | `AIBRIX_BUCKET_SERVE` | 为该 profile 的请求开启或关闭自适应分桶服务（bucket serving）。仅在 prompt 长度分桶开启时生效。 |
+| `bucketServeMode` | `AIBRIX_BUCKET_SERVE_MODE` | 自适应切分点所均衡的对象： `throughput` （prompt token 总量）或 `rps` （请求数）。未知值沿用环境变量的默认值。 |
+
+#### PD 超时与中止 [#pd-timeouts-and-aborts]
+
+| 字段 | 覆盖的环境变量 | 说明 |
+| --- | --- | --- |
+| `pd.decodeAbortTimeout` | `AIBRIX_DECODE_ABORT_TIMEOUT` | prefill 失败后，网关等待 decode Pod 接受中止（abort）POST 请求的秒数。 `0` 表示禁用 decode 中止。 |
+| `pd.decodeAbortRetryDelay` | `AIBRIX_DECODE_ABORT_RETRY_DELAY` | 两次中止尝试之间的间隔秒数。 `0` 表示只发送一次中止尝试。 |
+| `pd.decodeFirstResponseTimeout` | `AIBRIX_DECODE_FIRST_RESPONSE_TIMEOUT` | 流式 SGLang PD 请求在 prefill 阶段成功后，等待 decode Pod 返回首个 token（即首个响应体分块）的秒数，超时后网关会使该请求失败。 `0` 表示关闭该看门狗。 |
+| `pd.decodeResponseTimeout` | `AIBRIX_DECODE_RESPONSE_TIMEOUT` | 非流式请求的同类时限，此时首个响应体分块就是完整答案。 `0` 表示关闭该看门狗。 |
+| `pd.decodeStreamIdleTimeout` | `AIBRIX_DECODE_STREAM_IDLE_TIMEOUT` | 流式响应中两个响应体分块之间允许的最长间隔（秒），超过后网关会提前截断该流。 `0` 表示关闭此阶段。 |
+| `pd.prefillRequestTimeout` | `AIBRIX_PREFILL_REQUEST_TIMEOUT` | 调用 prefill Pod 的 HTTP 超时（秒）。 |
+
+#### PD 负载不均衡与 decode 打分 [#pd-load-imbalance-and-decode-scoring]
+
+| 字段 | 覆盖的环境变量 | 说明 |
+| --- | --- | --- |
+| `pd.prefillLoadImbalanceMinSpread` | `AIBRIX_PREFILL_LOAD_IMBALANCE_MIN_SPREAD` | 触发 prefill 负载不均衡路由所需的最小 prefill 运行中请求数差值（最大值减最小值）。 |
+| `pd.decodeLoadImbalanceMinSpread` | `AIBRIX_DECODE_LOAD_IMBALANCE_MIN_SPREAD` | 触发 decode 负载不均衡路由所需的最小 decode 运行中请求数差值。 |
+| `pd.decodeThroughputImbalanceMinSpread` | `AIBRIX_DECODE_THROUGHPUT_IMBALANCE_MIN_SPREAD` | 触发吞吐不均衡路由所需的最小 decode token 吞吐差值（tokens/s）。 |
+| `pd.decodeScoreRatioThreshold` | `AIBRIX_DECODE_SCORE_RATIO_THRESHOLD` | 最大/最小消耗速率（drain-rate）得分之比超过该值时，将排除最慢的 decode Pod。 |
+| `pd.decodeLBWeightRunning` | `AIBRIX_DECODE_LB_WEIGHT_RUNNING` | decode 负载均衡得分中运行中请求数项的权重。 |
+| `pd.decodeLBWeightThroughput` | `AIBRIX_DECODE_LB_WEIGHT_THROUGHPUT` | decode 负载均衡得分中 token 吞吐项的权重。 |
+
+#### PD token 负载与前缀匹配 [#pd-token-load-and-prefix-matching]
+
+| 字段 | 覆盖的环境变量 | 说明 |
+| --- | --- | --- |
+| `pd.tokenLoadKVWeight` | `AIBRIX_TOKEN_LOAD_KV_WEIGHT` | 常驻 KV token 在 token 负载计费（charge）中的权重。 |
+| `pd.tokenLoadRequestCost` | `AIBRIX_TOKEN_LOAD_REQUEST_COST` | token 负载计费中每个请求的固定成本（以 token 计）。 |
+| `pd.tokenLoadTTLSeconds` | `AIBRIX_TOKEN_LOAD_TTL_SECONDS` | 一笔计费可以保持未结清状态的时长。 `0` 表示对该 profile 的请求关闭清扫。 |
+| `pd.tokenLoadSessionTTLSeconds` | `AIBRIX_TOKEN_LOAD_SESSION_TTL_SECONDS` | 会话最近一次 prompt 大小的保留时长。 `0` 表示关闭会话增量。 |
+| `pd.hybridCacheLoadFactor` | `AIBRIX_HYBRID_CACHE_LOAD_FACTOR` | 在 hybrid-cache-load prefill 策略中，完整前缀匹配对 Pod token 负载的折扣幅度（0 到 1）。 |
+| `pd.minMatchPct` | `AIBRIX_MIN_MATCH_PCT` | 前缀匹配百分比低于该值时，视为未匹配（0 到 100）。 |
+
+#### load-balance 打分 [#load-balance-scoring]
+
+| 字段 | 覆盖的环境变量 | 说明 |
+| --- | --- | --- |
+| `loadBalance.imbalanceFactor` | `AIBRIX_LOAD_BALANCE_IMBALANCE_FACTOR` | 适用于三个及以上副本的池的负载不均衡门控倍数。 |
+| `loadBalance.imbalanceMinGap` | `AIBRIX_LOAD_BALANCE_IMBALANCE_MIN_GAP` | 触发负载不均衡门控所需的最小运行中请求数差距。 |
+| `loadBalance.queuedWeight` | `AIBRIX_LOAD_BALANCE_QUEUED_WEIGHT` | 加入 load-balance 得分的引擎排队请求的权重。 `0` 即仅按运行中请求数计算的公式。 |
+| `loadBalance.kvPressureAlpha` | `AIBRIX_LOAD_BALANCE_KV_PRESSURE_ALPHA` | load-balance 得分中 KV 压力惩罚的强度。 `0` 表示取消该惩罚。 |
+| `loadBalance.kvCriticalFree` | `AIBRIX_LOAD_BALANCE_KV_CRITICAL_FREE` | 空闲 KV cache 比例低于该值时，副本在 load-balance 得分中记为 `+Inf` 。 |
+
+#### Prefix cache 与 Preble [#prefix-cache-and-preble]
+
+| 字段 | 覆盖的环境变量 | 说明 |
+| --- | --- | --- |
+| `prefixCache.standardDeviationFactor` | `AIBRIX_PREFIX_CACHE_STANDARD_DEVIATION_FACTOR` | 前缀匹配候选副本的请求数可以比副本平均请求数高出多少个标准差。PD prefill 候选资格过滤器也会读取该值。 |
+| `preble.targetGPU` | `AIBRIX_ROUTER_PREBLE_TARGET_GPU` | prefix-cache-preble 成本模型所假设的 GPU。已知取值： `A6000` 、`V100` 。 |
+| `preble.decodingLength` | `AIBRIX_ROUTER_PREBLE_DECODING_LENGTH` | preble 成本模型中假设的每个请求的解码 token 数。 |
+
+#### 候选阶段 [#candidate-stage]
+
+| 字段 | 覆盖的环境变量 | 说明 |
+| --- | --- | --- |
+| `candidate.k` | `AIBRIX_ROUTING_CANDIDATE_K` | 负载不均衡闸门和路由器参与打分的就绪 Pod 数量，这样每个请求只需读取 `k` 个 Pod 的负载，而不是全部 Pod。这些 Pod 由策略自己挑选：随机抽取 `4k` 个就绪 Pod，再加上缓存了提示词最长前缀的 Pod，用内存中的估计值（前缀索引、本地及远端的运行请求数、采集到的指标）按路由器的混合权重打分，保留得分最高的一半，其余随机抽取。默认值为 ```64``（按模型、按请求检查：可路由 Pod 不超过 64 个的模型不受影响）； ``0``` 表示关闭候选阶段并对所有就绪 Pod 打分。仅当解析出的每个策略都是候选安全的策略时才生效（参见 `pkg/plugins/gateway/ENV_VARS.md` ）。将某个 Pod 与其所在池中其他 Pod 比较的检查，例如闸门的离散度、prefix-cache 的标准差检查以及混合策略的归一化，此时比较的是候选集合。取值至少为 `2` ：取 `1` 时，唯一的候选 Pod 会不经打分直接被选中。 |
+
+#### VTC 公平性 [#vtc-fairness]
+
+| 字段 | 覆盖的环境变量 | 说明 |
+| --- | --- | --- |
+| `vtc.maxPodLoad` | `AIBRIX_ROUTER_VTC_BASIC_MAX_POD_LOAD` | VTC 利用率得分达到饱和时的运行中请求数。 |
+| `vtc.fairnessWeight` | `AIBRIX_ROUTER_VTC_BASIC_FAIRNESS_WEIGHT` | VTC 得分中公平性项的权重。 `0` 表示去掉该项。 |
+| `vtc.utilizationWeight` | `AIBRIX_ROUTER_VTC_BASIC_UTILIZATION_WEIGHT` | VTC 得分中利用率项的权重。 `0` 表示去掉该项。 |
+| `vtc.inputTokenWeight` | `AIBRIX_ROUTER_VTC_BASIC_INPUT_TOKEN_WEIGHT` | 请求的输入 token 在 VTC token 跟踪器中的权重。同时它也决定跟踪器的作用范围：该 profile 的请求会获得专属的跟踪器。 |
+| `vtc.outputTokenWeight` | `AIBRIX_ROUTER_VTC_BASIC_OUTPUT_TOKEN_WEIGHT` | 请求的输出 token 在该跟踪器中的权重。 |
+| `vtc.tokenTrackerWindowSize` | `AIBRIX_ROUTER_VTC_TOKEN_TRACKER_WINDOW_SIZE` | 该 profile 跟踪器的滑动窗口，单位为 `vtc.tokenTrackerTimeUnit` 。 |
+| `vtc.tokenTrackerTimeUnit` | `AIBRIX_ROUTER_VTC_TOKEN_TRACKER_TIME_UNIT` | 该窗口的桶大小： `minutes` 、`seconds` 或 `milliseconds` 。未知名称会被忽略。 |
+| `vtc.tokenTrackerMinTokens` | `AIBRIX_ROUTER_VTC_TOKEN_TRACKER_MIN_TOKENS` | 窗口内活动很少时，该 profile 跟踪器上报的下限值。 |
+| `vtc.tokenTrackerMaxTokens` | `AIBRIX_ROUTER_VTC_TOKEN_TRACKER_MAX_TOKENS` | 窗口内活动很少时，该 profile 跟踪器上报的上限值。 |
+
+#### 自动混合权重 [#auto-blend-weights]
+
+| 字段 | 覆盖的环境变量 | 说明 |
+| --- | --- | --- |
+| `autoBlend.loadBalanceWeight` | `AIBRIX_ROUTING_AUTO_BLEND_LOAD_BALANCE_WEIGHT` | 混入每个非排他策略背后的 load-balance 打分器的权重。 `0` 表示对该 profile 的请求关闭自动混合。 |
+| `autoBlend.leastRequestWeight` | `AIBRIX_ROUTING_AUTO_BLEND_LEAST_REQUEST_WEIGHT` | 自动混合加入的 `least-request-top-k` 打分器的权重。出于兼容性考虑，该键仍沿用 `leastRequest` 这个名称。 |
+| `autoBlend.prefixCacheWeight` | `AIBRIX_ROUTING_AUTO_BLEND_PREFIX_CACHE_WEIGHT` | 单独使用 `prefix-cache` 的请求所采用的专用 prefix-cache/load-balance 比例中，prefix-cache 一侧的权重。 `0` 会被拒绝。 |
+| `autoBlend.prefixCacheLoadBalanceWeight` | `AIBRIX_ROUTING_AUTO_BLEND_PREFIX_CACHE_LOAD_BALANCE_WEIGHT` | 该比例中 load-balance 一侧的权重。 `0` 表示这些请求仅使用 prefix-cache 打分。 |
+
+#### 限定作用范围的参数与仅限环境变量的参数 [#scoped-and-environment-only-knobs]
+
+有些参数配置的是通常由整个网关进程共享的状态。profile 设置其中某个参数时，不会调整共享状态：网关会按解析出的取值限定出一个实例，因此取值一致的 profile 共用同一个实例，而未设置任何此类参数的 profile 则原样沿用共享实例。
+
+`vtc.inputTokenWeight` 、`vtc.outputTokenWeight` 、`vtc.tokenTrackerWindowSize` 、`vtc.tokenTrackerTimeUnit` 、`vtc.tokenTrackerMinTokens` 和 `vtc.tokenTrackerMaxTokens` 就是以这种方式限定 VTC token 跟踪器的作用范围（每个进程最多 16 个跟踪器；超出上限的 profile 沿用共享跟踪器）。
+
+约束由进程内所有模型共享的状态的参数仅限通过环境变量设置，没有对应的 profile 字段：
+
+- preble 直方图窗口和淘汰循环（`AIBRIX_ROUTER_PREBLE_SLIDING_WINDOW_PERIOD` 、`AIBRIX_ROUTER_PREBLE_EVICTION_LOOP_INTERVAL` ）
+- session-affinity 本地缓存容量（`AIBRIX_SESSION_AFFINITY_MAX_LOCAL_KEYS` ）
+- 路由字符串缓存上限（`AIBRIX_ROUTER_MAX_CACHED_ALGORITHM_STRINGS` ）
+- token 负载会话表容量上限（`AIBRIX_TOKEN_LOAD_MAX_SESSIONS` ）
+
+## 外部过滤器 [#external-filter]
+
+`external-filter` 请求头在路由策略最终选择前，用 Kubernetes 标签选择器语法限制候选 Pod 池。在路由之前求值，且仅在同时设置了 `routing-strategy` 时生效。
+
+支持的选择器形式：
+
+- `key=value`
+- `key in (a, b)`
+- `key!=value`
+- 逗号分隔的选择器列表
+
+完整语法见 [Kubernetes label selector reference](https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/) 。
+
+```bash
+curl -v http://${ENDPOINT}/v1/completions \
+   -H "Content-Type: application/json" \
+   -H "routing-strategy: random" \
+   -H "external-filter: environment=production,tier=frontend" \
+   -d '{
+         "model": "deepseek-r1-distill-llama-8b",
+         "prompt": "San Francisco is a",
+         "max_tokens": 128,
+         "temperature": 0
+       }'
+```
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+- 过滤发生在路由策略\*\*之前\*\* ，不会改变策略认为最优的 Pod。
+- 它会进一步缩小已由 `model.aibrix.ai/name` 选出的 Pod 范围。
+- 若过滤器排除了全部 Pod，请求失败并返回 `no ready pods for routing` 。
+- `external-filter` 是可选的。省略时不做额外过滤。
+
+</div>
+
+<span id="id6" />
+
+## 请求优先级层级 [#request-priority-tier]
+
+有些工作负载对延迟不敏感。例如，夜间批处理作业通常可以接受在同一模型的交互式流量处理完之后再得到响应。网关可以把这一意图转达给后端引擎：当 `AIBRIX_PRIORITY_TIER_ENABLED=true` 时，通过 `x-aibrix-priority-tier` 请求头声明层级的请求，其后端请求体中会被设置相应的 `priority` 值。
+
+网关依赖引擎自身的调度器，而不是自己对请求排队。在 vLLM 上，这要求部署使用支持优先级的调度器，例如 `--scheduling-policy=priority` ，该调度器优先处理较小的 `priority` 值。因此该映射只会降低优先级：层级不会让某个请求插到其他请求前面，所以启用该功能不会拖慢共享端点上的交互式流量。
+
+| `x-aibrix-priority-tier` | `priority` | 备注 |
+| --- | --- | --- |
+| `batch` | `100` | 低于引擎默认值 `0` ，因此批处理工作会让位于交互式请求。 |
+| `background` | `1000` | 会让位于交互式请求和 `batch` 工作。 |
+| <em>（其他或缺失）</em> | <em>（不变）</em> | 未映射的层级以及不带该请求头的请求，会原样转发。 |
+
+```bash
+curl -v http://${ENDPOINT}/v1/chat/completions \
+   -H "Content-Type: application/json" \
+   -H "x-aibrix-priority-tier: batch" \
+   -d '{
+         "model": "deepseek-r1-distill-llama-8b",
+         "messages": [{"role": "user", "content": "Say this is a test!"}]
+       }'
+```
+
+行为说明：
+
+- 该功能默认关闭，关闭期间该请求头会被完全忽略。
+- 请求体中已带有 `priority` 的请求会保留调用方设置的值，因此即使对表中已映射的层级，也可以按请求显式指定。
+- 层级名称的匹配不区分大小写。
+- 网关未映射的请求会逐字节原样转发，因此在该请求头中发送其他内容的调用方不会看到行为变化。
+- `POST /v1/decisions` 请求从不被改写：vLLM 和 SGLang 在该端点都不接受 `priority` 字段，并且都会以 `400` 拒绝未知字段。`POST /v1/systemone` 请求与其他请求一样会被改写：vLLM 按该优先级调度每次读取，SGLang 则忽略该字段。
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+在当前版本中，支持的层级名称是固定的。允许部署按层级调整取值，以及为对延迟敏感的层级提供明确的优先起步，都是后续可考虑的改进。
+
+</div>
+
+## 限流 [#rate-limiting]
+
+网关支持按用户的每分钟请求数（RPM）和每分钟 token 数（TPM）限流。传入带唯一标识的 `user` 请求头，即可对该客户端启用限流。
+
+先在 metadata 服务中创建用户：
+
+```bash
+kubectl -n aibrix-system port-forward svc/aibrix-metadata-service 8090:8090
+
+curl http://localhost:8090/CreateUser \
+  -H "Content-Type: application/json" \
+  -d '{"name": "your-user-id", "rpm": 100, "tpm": 1000}'
+```
+
+```bash
+curl -v http://${ENDPOINT}/v1/chat/completions \
+-H "user: your-user-id" \
+-H "Content-Type: application/json" \
+-H "Authorization: Bearer any_key" \
+-d '{
+    "model": "your-model-name",
+    "messages": [{"role": "user", "content": "Say this is a test!"}],
+    "temperature": 0.7
+}'
+```
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+若不需要限流，可省略 `user` 头。要在网关上关闭用户 RPM/TPM 和模型 RPS 配额强制，请设置 `AIBRIX_DISABLE_RATE_LIMITING=true`。参见 [部署网关](/zh/docs/production/gateway/)。
+
+</div>
+
+<span id="id7" />
+
+## Prometheus API 访问 [#prometheus-api-access]
+
+部分路由策略依赖从 Prometheus HTTP API（PromQL）查询的指标。用以下环境变量配置端点和可选的 Basic Auth 凭据。
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `PROMETHEUS_ENDPOINT` | （空） | Prometheus HTTP API 基 URL（例如 `http://prometheus-operated.prometheus.svc:9090` ）。为空则跳过基于 PromQL 的指标。 |
+| `PROMETHEUS_BASIC_AUTH_SECRET_NAME` | （空） | 包含 Basic Auth 凭据的 Kubernetes Secret 名称。设置后优先于下方明文环境变量。 |
+| `PROMETHEUS_BASIC_AUTH_SECRET_NAMESPACE` | `aibrix-system` | `PROMETHEUS_BASIC_AUTH_SECRET_NAME` 指定的 Secret 所在命名空间。 |
+| `PROMETHEUS_BASIC_AUTH_USERNAME_KEY` | `username` | `Secret.data` 中用作 Basic Auth 用户名的 key。 |
+| `PROMETHEUS_BASIC_AUTH_PASSWORD_KEY` | `password` | `Secret.data` 中用作 Basic Auth 密码的 key。 |
+| `PROMETHEUS_BASIC_AUTH_USERNAME` | （空） | Basic Auth 用户名。仅在未设置 `PROMETHEUS_BASIC_AUTH_SECRET_NAME` 时使用。 |
+| `PROMETHEUS_BASIC_AUTH_PASSWORD` | （空） | Basic Auth 密码。仅在未设置 `PROMETHEUS_BASIC_AUTH_SECRET_NAME` 时使用。 |
+
+### 示例（明文环境变量） [#example-plaintext-env-vars]
+
+```bash
+export PROMETHEUS_ENDPOINT="http://prometheus-operated.prometheus.svc:9090"
+export PROMETHEUS_BASIC_AUTH_USERNAME="prom_user"
+export PROMETHEUS_BASIC_AUTH_PASSWORD="prom_pass"
+```
+
+### 示例（Kubernetes Secret） [#example-kubernetes-secret]
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: prometheus-basic-auth
+  namespace: aibrix-system
+type: Opaque
+stringData:
+  username: prom_user
+  password: prom_pass
+```
+
+```bash
+export PROMETHEUS_ENDPOINT="http://prometheus-operated.prometheus.svc:9090"
+export PROMETHEUS_BASIC_AUTH_SECRET_NAME="prometheus-basic-auth"
+export PROMETHEUS_BASIC_AUTH_SECRET_NAMESPACE="aibrix-system"
+```
+
+## 消息大小配置 [#message-size-configuration]
+
+流经网关的请求受两个独立大小限制。二者默认均为 <strong>4 MiB</strong> ，提高或降低限制时必须保持一致。
+
+### 网关插件 gRPC 缓冲区（`AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES` ） [#gateway-plugin-grpc-buffer-aibrix-grpc-max-message-size-bytes]
+
+Envoy 通过外部处理（ext_proc）gRPC 连接与 AIBrix 网关插件通信。该环境变量控制该连接上单条 gRPC 消息的最大大小。超过该值的请求或响应会在到达路由逻辑之前被拒绝。
+
+在 `values.yaml` 的 `gatewayPlugin.container.envs` 下配置：
+
+```yaml
+gatewayPlugin:
+  container:
+    envs:
+      AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES: "4194304"  # 4 MiB
+```
+
+### Envoy 连接缓冲区（`clientTrafficPolicy.connection.bufferLimit` ） [#envoy-connection-buffer-clienttrafficpolicy-connection-bufferlimit]
+
+Envoy 自身会在开始处理前将每条入站 HTTP 连接缓冲至最多 `bufferLimit` 字节。若请求体超出该限制，Envoy 在调用 ext_proc 过滤器之前就会返回 `413` 。
+
+在 `values.yaml` 的 `gateway.clientTrafficPolicy` 下配置：
+
+```yaml
+gateway:
+  clientTrafficPolicy:
+    connection:
+      bufferLimit: 4194304  # 4 MiB
+```
+
+### 保持两个值一致 [#keeping-the-two-values-in-sync]
+
+当 `bufferLimit` 是约束上限时，Envoy 会在网关插件看到请求之前断开连接，因此两个值应始终设为相同大小。需要支持更大负载（例如大型 KV-cache 状态同步消息）时，请\*\*同时\*\* 更新这两个字段：
+
+```yaml
+gatewayPlugin:
+  container:
+    envs:
+      AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES: "16777216"  # 16 MiB
+
+gateway:
+  clientTrafficPolicy:
+    connection:
+      bufferLimit: 16777216  # 16 MiB
+```
+
+<span id="id8" />
+
+## 可观测性与遥测 [#observability-telemetry]
+
+网关插件内置基于 OpenTelemetry（OTel）的分布式追踪，可追踪外部处理流水线中的端到端请求生命周期。
+
+为节省系统资源，追踪默认处于关闭状态。要启用它，请完成以下两步。
+
+### 步骤 1：在 EnvoyProxy 中启用 OpenTelemetry [#step-1-enable-opentelemetry-in-envoyproxy]
+
+在 Helm chart 中启用 `openTelemetry.enable` ，或直接在 `EnvoyProxy` 资源中添加遥测配置。
+
+```yaml
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: aibrix-custom-proxy-config
+spec:
+  telemetry:
+    tracing:
+      samplingRate: 100
+      provider:
+        type: OpenTelemetry
+        openTelemetry:
+          # -- The hostname or IP address of the OpenTelemetry Collector/OTLP receiver.
+          # Do NOT include the protocol scheme (e.g., http://) or port here.
+          host: "otel-collector.monitoring.svc.cluster.local"
+
+          # -- The port of the OTLP gRPC receiver (Envoy strictly uses gRPC for this).
+          port: 4317
+```
+
+### 步骤 2：配置 OTLP Exporter 端点 [#step-2-configure-the-otlp-exporter-endpoint]
+
+接下来必须在环境中显式配置 OTLP exporter 端点。可设置全局端点或 traces 专用端点来启用。
+
+例如，若在集群内运行 OTel Collector，注入以下环境变量：
+
+```yaml
+env:
+  # Option 1: Global OTLP endpoint (Recommended)
+  # NOTE: If protocol is HTTP, the SDK automatically appends '/v1/traces' to this URL.
+  # If protocol is gRPC, it uses the base URL as-is.
+  - name: OTEL_EXPORTER_OTLP_ENDPOINT
+    value: "http://otel-collector.monitoring.svc.cluster.local:4317"
+
+  # --- OR ---
+
+  # Option 2: Traces-specific endpoint (Uncomment to use instead of Option 1)
+  # The SDK uses this URL EXACTLY as-is without appending any paths.
+  # (Example below uses port 4318 for HTTP/Protobuf exports)
+  # - name: OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+  #   value: "http://otel-collector.monitoring.svc.cluster.local:4318/v1/traces"
+
+  # Specifies the transport protocol. Valid options: grpc, http, or http/protobuf
+  - name: OTEL_EXPORTER_OTLP_PROTOCOL
+    value: "grpc"
+
+  # Keeps TLS active but skips server certificate validation (useful for self-signed certs)
+  - name: OTEL_EXPORTER_OTLP_INSECURE_SKIP_VERIFY
+    value: "true"
+
+  # Set Headers if your OTel Collector or APM backend (e.g., Datadog, Honeycomb) requires authentication
+  - name: OTEL_EXPORTER_OTLP_HEADERS
+    value: "Authorization=Bearer {{ token }}"
+```
+
+### 高级配置 [#advanced-configuration]
+
+支持的完整遥测设置（包括采样率、TLS 选项和自定义请求头）见 `pkg/plugins/gateway/ENV_VARS.md` 。
+
+## 请求头参考 [#headers-reference]
+
+本节说明请求处理中用于路由、调试和限流的自定义请求头。
+
+### 目标与通用请求头 [#target-and-general-headers]
+
+| 请求头名称 | 方向 | 说明 |
+| --- | --- | --- |
+| `request-id` | 响应 | 与客户端请求关联的唯一请求 ID。用于关联日志。 |
+| `x-went-into-req-headers` | 后端请求、响应 | 指示请求头是否被正确处理。用于调试请求头解析问题。 |
+| `target-pod` | 后端请求、响应 | 标识路由算法选出的目标：后端请求收到其 `IP:port` 地址，响应中报告其 Pod 名称。 |
+| `target-pod-ip` | 响应 | 路由算法选出的目标 Pod 的 `IP:port` 地址。 |
+| `routing-strategy` | 请求、后端请求、响应 | 选择该请求的路由策略，将实际应用的策略转发到后端，并在响应中报告。 |
+| `external-filter` | 请求 | 路由前用于进一步过滤候选 Pod 的标签选择器表达式。 |
+| `model` | 后端请求 | 未显式选择路由策略时注入到后端请求的模型名。 |
+| `config-profile` | 请求 | 为该请求选择模型配置 profile。 |
+| `x-aibrix-config-profile` | 响应 | 当 `config-profile` 为 `auto` 时，报告实际选中的具体 profile。 |
+| `x-session-id` | 请求、响应 | `session-affinity` 路由使用的会话标识。应在后续请求中回传响应值以保持亲和性。 |
+| `x-aibrix-session-key` | 请求 | 调用方持有的不透明会话 key，用于 `session-affinity` 路由；在 `pd` 路由且 prefill 策略为 `token_load` 或 `hybrid_cache_load` 时，用于使多轮对话仅计费新增 token。 |
+| `traceparent` | 请求、后端请求 | 网关发起的请求中传播的 W3C Trace Context，包括 prefill-decode 路由。 |
+| `prefill-target-pod` | 响应 | `pd` 路由选出的 prefill Pod 名称。 |
+| `prefill-target-pod-ip` | 响应 | `pd` 路由选出的 prefill Pod 的 IP 地址。 |
+| `x-aibrix-priority-tier` | 请求 | 声明请求的优先级层级，例如 `batch` 或 `background` 。当 `AIBRIX_PRIORITY_TIER_ENABLED=true` 时，网关会把该层级映射到后端请求的 `priority` 字段；见 [请求优先级层级](/zh/docs/features/gateway-routing/gateway-plugins/#request-priority-tier) 。 |
+
+### 路由与错误调试请求头 [#routing-and-error-debugging-headers]
+
+| 请求头名称 | 说明 |
+| --- | --- |
+| `x-error-user` | 标识由错误用户输入引起的错误。 |
+| `x-error-routing` | 表示路由失败，例如无法选择目标 Pod。 |
+| `x-error-response-unmarshal` | 表示响应体无法解析，通常由内部错误引起。 |
+| `x-error-response-unknown` | 未识别到具体原因时的通用错误请求头。 |
+| `x-error-request-body-processing` | 标记请求体解析失败，例如无效 JSON。 |
+| `x-error-no-model-in-request` | 表示请求中未指定模型。 |
+| `x-error-no-model-backends` | 表示请求的模型存在，但没有活跃的后端 Pod。 |
+| `x-error-invalid-routing-strategy` | 表示指定了不支持的路由策略。 |
+| `x-error-pd-prefill` | 标记由 `pd` 请求的 prefill 阶段导致的错误响应；引擎返回的 4xx 应答不附加此标记。参见 [Prefill/Decode 分离（PD）](/zh/docs/features/gateway-routing/pd-disaggregation/)。 |
+| `x-error-pd-decode` | 标记网关因 prefill 成功后 decode 看门狗触发而生成的错误。参见 [Prefill/Decode 分离（PD）](/zh/docs/features/gateway-routing/pd-disaggregation/)。 |
+| `x-error-model-rps-exceeded` | 请求超过了该 profile 的 `requestsPerSecond` 或 `requestsPerSecondPerReplica` 上限。参见 [生产模型部署](/zh/docs/production/model-deployment/)。 |
+| `x-error-incr-model-rps` | 递增模型 RPS 计数器时出错。 |
+| `x-error-model-replica-inflight-exceeded` | 所有被考虑的 Pod 都已达到该 profile 的 `requestsInflight` 上限：即全部可路由副本，或在 `AIBRIX_ROUTING_CANDIDATE_K` 收窄后的候选集。 |
+| `x-error-multipart-parsing` | 无法解析 multipart/form-data 请求体，常见于图像、音频或视频端点。参见 [多模态服务](/zh/docs/features/gateway-routing/omni/)。 |
+| `x-error-video-not-found` | 视频任务 ID 未知、已过期、不在当前作用域，或其所属 Pod 已不存在。参见 [视频](/zh/docs/features/gateway-routing/omni-video/)。 |
+| `x-error-video-job-pod-unavailable` | 视频任务所属 Pod 暂时不可路由。参见 [视频](/zh/docs/features/gateway-routing/omni-video/)。 |
+
+### 流式请求头 [#streaming-headers]
+
+| 请求头名称 | 说明 |
+| --- | --- |
+| `x-error-streaming` | 表示响应流式传输过程中出错。 |
+| `x-error-stream` | 表示请求体中的 `stream` 值不正确。 |
+| `x-error-no-stream-options-include-usage` | 表示流式响应中是否包含用量统计。 |
+
+### 限流请求头 [#rate-limiting-headers]
+
+| 请求头名称 | 说明 |
+| --- | --- |
+| `x-update-rpm` | 表示 RPM（每分钟请求数）计数器更新成功。 |
+| `x-update-tpm` | 表示 TPM（每分钟 token 数）计数器更新成功。 |
+| `x-error-rpm-exceeded` | 表示请求超出允许的 RPM 限制。 |
+| `x-error-tpm-exceeded` | 表示请求超出允许的 TPM 限制。 |
+| `x-error-incr-rpm` | 递增 RPM 计数器时出错。 |
+| `x-error-incr-tpm` | 递增 TPM 计数器时出错。 |
+| `x-error-get-rpm` | 读取 RPM 计数器时出错。 |
+| `x-error-get-tpm` | 读取 TPM 计数器时出错。 |
+
+## 调试指南 [#debugging-guidelines]
+
+1. <strong>识别错误请求头</strong> — 检查 `x-error-routing` 、`x-error-user` 、`x-error-response-unmarshal` 和 `x-error-response-unknown` 以定位根因。请求体问题请检查 `x-error-request-body-processing` 和 `x-error-no-model-in-request` 。
+2. <strong>验证路由与模型分配</strong> — 确认已设置 `target-pod` 。若出现 `x-error-no-model-in-request` 或 `x-error-no-model-backends` ，请确认请求体包含有效模型名且该模型有活跃后端 Pod。若出现 `x-error-invalid-routing-strategy` ，请确认策略名受支持。
+3. <strong>诊断流式问题</strong> — 检查 `x-error-streaming` 和 `x-error-stream` 。若流式响应缺少用量统计，检查 `x-error-no-stream-options-include-usage` 。
+4. <strong>排查限流</strong> — 若请求被拒绝，检查 `x-error-rpm-exceeded` 或 `x-error-tpm-exceeded` 。若计数器更新失败，查看 `x-error-incr-rpm` 或 `x-error-incr-tpm` ；若无法读取计数器，查看 `x-error-get-rpm` 或 `x-error-get-tpm` 。更新成功由 `x-update-rpm` 和 `x-update-tpm` 表示。
+
+### 检查网关对象状态 [#check-gateway-object-status]
+
+确认所有网关对象的 `status.conditions == Accepted` ：
+
+```bash
+kubectl describe gatewayclass -n aibrix-system
+
+kubectl describe gateway -n aibrix-system
+
+kubectl describe envoypatchpolicy -n aibrix-system
+
+# check for all objects
+kubectl describe envoyextensionpolicy -n aibrix-system
+
+# check for all objects
+kubectl describe httproute -n aibrix-system
+```
+
+### 收集日志 [#collect-logs]
+
+收集 Envoy 代理和网关插件的日志以便深入排查：
+
+```bash
+$ kubectl get pods -n envoy-gateway-system
+NAME                                                      READY   STATUS    RESTARTS   AGE
+envoy-aibrix-system-aibrix-eg-903790dc-84ccfcbc6b-hw2lq   2/2     Running   0          13m
+envoy-gateway-7c7659ffc9-rvm5s                            1/1     Running   0          16m
+
+$ kubectl logs envoy-aibrix-system-aibrix-eg-903790dc-84ccfcbc6b-hw2lq -n envoy-gateway-system
+```
+
+```bash
+$ kubectl get pods -n aibrix-system
+NAME                                        READY   STATUS             RESTARTS   AGE
+aibrix-controller-manager-fb4495448-j9k6g   1/1     Running            0          22m
+aibrix-gateway-plugins-6bd9fcd5b9-2bwpr     1/1     Running            0          22m
+aibrix-gpu-optimizer-df9db96c8-2fctd        1/1     Running            0          22m
+aibrix-kuberay-operator-5bf4985d86-7g4tz    1/1     Running            0          22m
+aibrix-metadata-service-9d4cd7f77-mq7tr     1/1     Running            0          22m
+aibrix-redis-master-7d6b77c794-bcqxc        1/1     Running            0          22m
+
+$ kubectl logs aibrix-gateway-plugins-6bd9fcd5b9-2bwpr -n aibrix-system
+```
+
+## 参见 [#related-documents]
+
+- [前缀缓存感知路由](/zh/docs/features/gateway-routing/prefix-cache-aware-routing/)：前缀缓存感知路由和 KV 事件同步。
+- [Prefill/Decode 分离（PD）](/zh/docs/features/gateway-routing/pd-disaggregation/)：Prefill-decode 分离、分桶和打分策略。
+- [多轮对话与智能体路由](/zh/docs/features/gateway-routing/agentic-routing/)：多轮对话和并发 agent 请求的会话亲和性。
+- [vLLM Semantic Router](/zh/docs/features/gateway-routing/semantic-router/)：通过 vLLM Semantic Router ext_proc 过滤器按主题路由。
+- [多模态服务](/zh/docs/features/gateway-routing/omni/)：多模态服务与视频任务亲和性路由。
+- [外部副本路由](/zh/docs/features/gateway-routing/external-replica-routing/)：把副本选择委托给运营方运行的决策服务。
+- [Canary 路由](/zh/docs/features/gateway-routing/canary-routing/)：仅将带有 canary 标记的流量路由到 canary Pod。
+- [AIBrix 网关](/zh/docs/designs/aibrix-gateway/)：网关架构以及如何添加路由算法。
+- [部署网关](/zh/docs/production/gateway/)：生产环境副本数、Redis、超时和流量策略。

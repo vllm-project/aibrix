@@ -38,7 +38,7 @@ Start by picking an [issue](https://github.com/vllm-project/aibrix/issues) tagge
 #### Issue-first policy
 
 Contributors who are not listed as project maintainers on the
-[community page](docs/source/community/community.rst) must obtain maintainer
+[community page](website/content/docs/en/community/community.mdx) must obtain maintainer
 agreement before implementing a feature or bug fix, except for the documentation
 and mechanical corrections described below. Start by searching open issues and
 pull requests. Open an issue if the work is not already tracked. Whether the

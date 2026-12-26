@@ -1,0 +1,496 @@
+/*
+ * Copyright (c) 2026 OceanBase.
+ * Adapted from oceanbase/powercontext for AIBrix navigation and typography.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*
+ * Fumadocs chrome in Sunbeam. The navigation, sidebar, page and table of
+ * contents are flat: they sit on the page ground, separated by hairlines, and
+ * their controls take the flat face. Popovers, menus and the search dialog
+ * float above them, so they are raised panels. A chosen item is ink, never
+ * the brand blue; blue stays for a page's one primary action.
+ */
+
+:root,
+.dark {
+  --color-fd-primary: var(--foreground);
+  --color-fd-primary-foreground: var(--background);
+  --color-fd-card: var(--card);
+  --color-fd-secondary: var(--card);
+  --color-fd-secondary-foreground: var(--foreground);
+  --color-fd-accent: var(--flat-face-hover);
+  --color-fd-accent-foreground: var(--foreground);
+  --color-fd-popover: var(--panel-face-to);
+  --color-fd-overlay: color-mix(in oklab, var(--scrim) 28%, transparent);
+  --color-fd-error: var(--danger);
+}
+
+/* Navigation ------------------------------------------------------------- */
+
+/*
+ * One top bar for every page: the landing page, blog, changelog,
+ * benchmarks and the documentation sections all render the same header.
+ * Solid ground under it, because Sunbeam has no frosted glass.
+ */
+#nd-nav,
+#nd-nav > *,
+#nd-subnav {
+  border-color: var(--border);
+  background-color: var(--background);
+  backdrop-filter: none;
+}
+
+#nd-nav a[data-active='true'] {
+  font-weight: 500;
+}
+
+/*
+ * A documentation section's name in the phone bar. On wide screens the top
+ * bar already marks the section, so the sidebar does not repeat it.
+ */
+#nd-sidebar .site-docs-section {
+  display: none;
+}
+
+.site-docs-section {
+  font-family: var(--font-display);
+  font-size: 1.125rem;
+  font-weight: 400;
+  letter-spacing: -0.01em;
+}
+
+/*
+ * The documentation sits under the shared top bar, so its sidebar, table of
+ * contents and phone bar stick beneath it (Fumadocs offsets them by
+ * --fd-banner-height, set on the container).
+ */
+.site-docs #nd-sidebar {
+  border-top: 0;
+}
+
+#nd-nav [data-active='true'],
+#nd-nav a[aria-current='page'] {
+  color: var(--foreground);
+}
+
+/* The search trigger is a flat pill on the page and in the sidebar. */
+button[data-search],
+button[data-search-full] {
+  border-color: transparent;
+  border-radius: 999px;
+  background-color: var(--flat-face);
+  color: var(--muted-foreground);
+  box-shadow: none;
+  transition: background-color 150ms var(--ease-out), color 150ms var(--ease-out);
+}
+
+button[data-search]:hover,
+button[data-search-full]:hover {
+  background-color: var(--flat-face-hover);
+  color: var(--foreground);
+}
+
+button[data-search] kbd,
+button[data-search-full] kbd {
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: var(--flat-face);
+  font-family: var(--font-sans);
+}
+
+/* Sidebar ---------------------------------------------------------------- */
+
+#nd-sidebar,
+#nd-sidebar-mobile {
+  background-color: var(--background);
+  border-color: var(--border);
+}
+
+:is(#nd-sidebar, #nd-sidebar-mobile) a[data-active] {
+  border-radius: var(--radius-lg);
+  transition: background-color 150ms var(--ease-out), color 150ms var(--ease-out);
+}
+
+:is(#nd-sidebar, #nd-sidebar-mobile) a[data-active='true'] {
+  background-color: var(--flat-face);
+  color: var(--foreground);
+  font-weight: 500;
+}
+
+:is(#nd-sidebar, #nd-sidebar-mobile) a[data-active='true']::before {
+  display: none;
+}
+
+:is(#nd-sidebar, #nd-sidebar-mobile) a[data-active='false']:hover {
+  background-color: var(--flat-face);
+  color: var(--foreground);
+}
+
+#nd-sidebar p,
+#nd-sidebar [data-separator] {
+  color: var(--faint);
+}
+
+/* Page ------------------------------------------------------------------- */
+
+#nd-page > h1 {
+  font-family: var(--font-display);
+  font-size: clamp(2rem, 1.6rem + 1.2vw, 2.75rem);
+  font-weight: 400;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
+  text-wrap: balance;
+}
+
+html:lang(zh) #nd-page h1 {
+  letter-spacing: 0;
+}
+
+#nd-page .prose {
+  --tw-prose-body: var(--foreground);
+  --tw-prose-headings: var(--foreground);
+  --tw-prose-links: var(--foreground);
+  --tw-prose-bold: var(--foreground);
+  --tw-prose-counters: var(--muted-foreground);
+  --tw-prose-bullets: var(--faint);
+  --tw-prose-quotes: var(--muted-foreground);
+  --tw-prose-code: var(--foreground);
+  --tw-prose-hr: var(--border);
+  --tw-prose-th-borders: var(--border);
+}
+
+.prose :where(h2, h3, h4):not(:where(.not-prose, .not-prose *)) {
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  text-wrap: balance;
+}
+
+html:lang(zh) .prose :where(h2, h3, h4):not(:where(.not-prose, .not-prose *)) {
+  letter-spacing: 0;
+}
+
+.prose :where(a):not(:where(.not-prose, .not-prose *, [data-card])) {
+  font-weight: 500;
+  text-decoration-line: underline;
+  text-decoration-color: color-mix(in oklab, var(--foreground) 30%, transparent);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+  transition: text-decoration-color 150ms var(--ease-out);
+}
+
+.prose :where(a):not(:where(.not-prose, .not-prose *, [data-card])):hover {
+  text-decoration-color: var(--foreground);
+}
+
+.prose :where(:not(pre) > code):not(:where(.not-prose, .not-prose *)) {
+  padding: 0.12em 0.36em;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background-color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  font-weight: 400;
+}
+
+.prose :where(img):not(:where(.not-prose, .not-prose *)) {
+  border-radius: var(--radius-xl);
+  outline: 1px solid var(--image-outline);
+  outline-offset: -1px;
+}
+
+
+/* Table of contents ---------------------------------------------------------- */
+
+#nd-toc a[data-active='true'] {
+  color: var(--foreground);
+  font-weight: 500;
+}
+
+#nd-toc h3 {
+  color: var(--faint);
+}
+
+/* Floating layers --------------------------------------------------------- */
+
+/* Light panels are solid white. Keep the raised gradient in dark mode. */
+[data-side][class*='bg-fd-popover'],
+.site-search-dialog {
+  border: 1px solid var(--panel-edge);
+  background-clip: padding-box;
+  background-color: var(--panel-face-to);
+  box-shadow:
+    inset 0 1px 0 var(--panel-highlight),
+    var(--panel-shadow);
+  color: var(--foreground);
+}
+
+.dark [data-side][class*='bg-fd-popover'],
+.dark .site-search-dialog {
+  background-image: linear-gradient(var(--panel-face-from), var(--panel-face-to));
+}
+
+:root:not(.dark) [data-side][class*='bg-fd-popover'] button.bg-fd-primary\/10 {
+  background-color: var(--color-fd-accent);
+}
+
+.site-search-dialog {
+  --site-search-top: 1rem;
+  border-radius: var(--radius-tile);
+  top: var(--site-search-top);
+  max-height: calc(100dvh - var(--site-search-top) - 1rem);
+}
+
+@media (min-width: 768px) {
+  .site-search-dialog {
+    --site-search-top: min(12vh, 120px);
+  }
+}
+
+.site-search-dialog input {
+  font-size: 1rem;
+}
+
+/* Scrollbars float over content instead of taking a gutter. */
+.fd-scroll-container,
+#nd-sidebar [data-radix-scroll-area-viewport] {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in oklab, var(--foreground) 18%, transparent) transparent;
+}
+
+
+/* Page action ------------------------------------------------------------- */
+
+/* Copy page: its copy icon gives way to a check once the page is copied. */
+.site-copy-page-icon {
+  display: grid;
+  width: 0.875rem;
+  height: 0.875rem;
+  color: var(--muted-foreground);
+}
+
+.site-copy-page-icon > svg {
+  grid-area: 1 / 1;
+  width: 100%;
+  height: 100%;
+  transition-property: opacity, scale, filter;
+  transition-duration: var(--duration-toggle);
+  transition-timing-function: var(--ease-spring);
+}
+
+.site-copy-page-icon > svg:last-child,
+.site-copy-page-icon[data-copied] > svg:first-child {
+  opacity: 0;
+  scale: 0.5;
+  filter: blur(2px);
+}
+
+.site-copy-page-icon[data-copied] > svg:last-child {
+  opacity: 1;
+  scale: 1;
+  filter: none;
+  color: var(--foreground);
+}
+
+.site-toc-actions {
+  padding-bottom: 1rem;
+}
+
+#nd-toc .site-toc-actions {
+  margin-bottom: 1rem;
+  border-bottom: 1px solid var(--border);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .site-copy-page-icon > svg {
+    transition: none;
+  }
+}
+
+.site-github-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 36px;
+  padding: 6px;
+  border-radius: 999px;
+  color: var(--color-fd-foreground);
+  text-decoration: none;
+  transition: transform 140ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.site-github-icon {
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+}
+
+.site-github-count {
+  min-width: 36px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--flat-face);
+  color: var(--muted-foreground);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.site-github-link:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.site-github-link:active {
+  transform: scale(0.97);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .site-github-link:hover {
+    background: var(--color-fd-accent);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .site-github-link {
+    transition: none;
+    transform: none;
+  }
+}
+
+/* Arion landing-page theme control: a 36px circle, one icon. */
+button.site-theme-toggle {
+  display: inline-flex !important;
+  align-items: center;
+  justify-content: center;
+  width: 2.25rem !important;
+  height: 2.25rem !important;
+  padding: 0 !important;
+  border: 0 !important;
+  border-radius: 9999px !important;
+  background: transparent;
+  color: var(--color-fd-muted-foreground);
+  cursor: pointer;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+button.site-theme-toggle:hover {
+  background: var(--flat-face-hover);
+  color: var(--color-fd-foreground);
+}
+
+button.site-theme-toggle:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.site-theme-toggle-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 1rem;
+  height: 1rem;
+  overflow: hidden;
+}
+
+.site-theme-toggle-icon svg {
+  width: 1rem;
+  height: 1rem;
+}
+
+.site-theme-toggle-icon.is-swapping {
+  animation: site-theme-icon-blur 200ms ease-in-out;
+}
+
+@keyframes site-theme-icon-blur {
+  from {
+    opacity: 0;
+    transform: scale(0.25);
+    filter: blur(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+    filter: none;
+  }
+}
+
+/* Circle reveal from the top-right, matching Arion's theme switch. */
+html[data-site-vt='circle']::view-transition-old(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+html[data-site-vt='circle']::view-transition-new(root) {
+  mix-blend-mode: normal;
+  animation: site-circle-reveal 700ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+@keyframes site-circle-reveal {
+  from { clip-path: circle(0% at 100% 0%); }
+  to { clip-path: circle(150% at 100% 0%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .site-theme-toggle-icon.is-swapping {
+    animation: none;
+  }
+}
+
+/* SiteFooterShell uses the same Sunbeam gutters as the navigation. */
+.footer {
+  --footer-surface: var(--muted);
+  background: var(--footer-surface);
+  border-color: var(--border);
+}
+.dark .footer { --footer-surface: #0d1628; }
+.footer .brand { width:154px; }
+.footer p { text-wrap: pretty; }
+.footer a:hover { color: var(--primary-text); }
+.footer-cluster {
+  display: block;
+  width: max(100%, 1440px);
+  position: relative;
+  left: 50%;
+  transform: translateX(-50%);
+  color: color-mix(in srgb, var(--primary) 54%, var(--footer-surface));
+}
+.footer-signal {
+  stroke: var(--primary);
+  stroke-dasharray: 2 48;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .footer-signal { animation: signal 7.5s linear infinite; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .footer-signal { stroke-dashoffset: -9; }
+  .footer-cluster g:nth-child(2) > .footer-signal { stroke-dashoffset: -24; }
+  .footer-cluster g:nth-child(3) > .footer-signal { stroke-dashoffset: -37; }
+}
+/* Keep the gateway centered and remove whole racks before the viewport clips them. */
+@media (max-width: 1379px) {
+  .footer-outer { display: none; }
+}
+@media (max-width: 959px) {
+  .footer-middle { display: none; }
+  .footer-cluster { width: 1200px; }
+}
+@media (max-width: 639px) {
+  .footer-cluster { width: min(235%, 1050px); }
+  .footer .grid-cols-2 { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  .footer li a { display: inline-block; padding-block: 3px; }
+}

@@ -467,7 +467,7 @@ either leg has been dispatched.
 
 Prerequisites (TRT-LLM `1.3.0rc8`, the Python KV-cache transceiver on both roles,
 matching model/tokenizer/chat-template) are listed in
-`docs/source/features/gateway-routing/pd-disaggregation.rst`.
+`website/content/docs/en/features/gateway-routing/pd-disaggregation.mdx`.
 
 ```
 Gateway selects CTX + GEN

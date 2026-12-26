@@ -1,0 +1,203 @@
+---
+title: "多轮对话与智能体路由"
+---
+
+<span id="multi-turn-conversation-agentic-routing" />
+
+<span id="agentic-routing" />
+
+智能体应用通常会在同一逻辑会话中生成多个推理请求。这些请求可能来自多轮对话、并行工具调用、子智能体、重试或后台任务。
+
+AIBrix 的会话亲和性路由策略会尽可能将相关请求保留在同一个推理 Pod 上。这可提高 KV-cache 复用率，并避免在不同 Pod 上反复重建相同的上下文。
+
+AIBrix 支持两种维持会话亲和性的方式：
+
+- `x-session-id` — 由网关签发，适用于顺序发送的多轮请求。
+- `x-aibrix-session-key` — 由调用方提供，适用于并发请求和智能体请求。
+
+## 选择会话亲和性机制 [#choose-a-session-affinity-mechanism]
+
+合适的机制取决于应用发送请求的方式。
+
+|  | `x-session-id` | `x-aibrix-session-key` |
+| --- | --- | --- |
+| 管理方 | AIBrix Gateway | 应用 |
+| 提供方式 | 先通过响应标头，再通过请求标头 | 请求标头 |
+| 开始可用的请求 | 第二个请求 | 第一个请求 |
+| 值 | 编码后的后端地址 | 不透明的应用标识符 |
+| 最适用于 | 顺序发送的多轮对话 | 并发智能体请求 |
+
+`session-affinity` 路由策略支持这两种机制。
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+`x-session-id` 和 `x-aibrix-session-key` 都不是安全令牌。请勿使用这两个标头进行身份验证或授权。
+
+</div>
+
+## 使用 `x-session-id` 的顺序请求 [#sequential-requests-with-x-session-id]
+
+对于多轮聊天等顺序工作负载，应用无需创建或管理会话标识符。
+
+第一个请求按常规方式发送。AIBrix 会选择一个就绪的推理 Pod，并在响应标头中返回 `x-session-id`。随后，应用在后续请求中携带该值，使 AIBrix 能够将这些请求路由回同一个 Pod。
+
+流程如下：
+
+1. 发送第一个请求时不携带 `x-session-id`。
+2. 从响应标头读取 `x-session-id`。
+3. 在后续请求中携带同一个 `x-session-id`。
+4. 只要该 Pod 仍然可用，AIBrix 就会将这些请求路由到同一个 Pod。
+
+如果所选 Pod 被缩容、驱逐或因其他原因不可用，AIBrix 会透明地选择另一个就绪 Pod，并返回新的 `x-session-id`。
+
+<span id="id1" />
+
+![使用网关签发的 x-session-id 实现会话亲和性](/images/docs/agentic-routing-x-session-id.png)
+
+<figcaption>使用 x-session-id 的会话路由：网关在第一个请求中选择一个 Pod，将其地址作为 x-session-id 返回，并在后续请求中复用该地址。</figcaption>
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+`x-session-id` 将所选 Pod 的网络位置（`IP:Port`）编码为 base64 值。应用应将该值视为不透明值，并直接原样返回。
+
+</div>
+
+## 使用 `x-aibrix-session-key` 的并发智能体请求 [#concurrent-agentic-requests-with-x-aibrix-session-key]
+
+智能体工作负载不同于普通的多轮聊天。单次智能体运行可能会并发发出多个请求，例如：
+
+- 并行工具调用，
+- 子智能体执行，
+- 推理分支，
+- 推测性重试，或
+- 后台任务。
+
+这些请求可能在此前任何请求完成之前就已开始。因此，此时可能还没有可用的、由网关签发的 `x-session-id`。
+
+对于这类工作负载，请在每个相关请求中提供稳定的 `x-aibrix-session-key`。
+
+该值可以使用应用已有的标识符，例如对话 ID、智能体运行 ID 或工作流 ID：
+
+```text
+x-aibrix-session-key: agent-run-8f3c2a
+```
+
+携带相同会话键的请求会尽可能稳定地映射到同一个就绪 Pod。这样，同一次智能体运行中的并行请求便可利用同一个已预热的 KV cache。
+
+流程如下：
+
+1. 为智能体运行或对话选择一个稳定的标识符。
+2. 从第一个请求开始，就将其作为 `x-aibrix-session-key` 发送。
+3. 所有相关请求均使用同一个值。
+4. AIBrix 会将该键稳定地映射到同一个就绪推理 Pod。
+
+<span id="id2" />
+
+![使用 x-aibrix-session-key 的智能体路由](/images/docs/agentic-routing-session-key.png)
+
+<figcaption>使用 x-aibrix-session-key 的智能体路由：共享同一会话键的并发工具调用和子智能体请求会被路由到同一个 Pod。</figcaption>
+
+与 `x-session-id` 不同，`x-aibrix-session-key` 不会暴露后端地址，也不会在响应中返回。它完全由调用方管理。
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+请保持 `x-aibrix-session-key` 简短。超过 256 字节的键会被视为未设置，请求将回退到常规的会话亲和性解析行为。
+
+</div>
+
+## 快速入门 [#quick-start]
+
+### 顺序多轮聊天 [#sequential-multi-turn-chat]
+
+按常规方式发送第一个请求：
+
+```bash
+curl -v http://${ENDPOINT}/v1/chat/completions \
+-H "routing-strategy: session-affinity" \
+-H "Content-Type: application/json" \
+-d '{
+    "model": "your-model-name",
+    "messages": [
+        {"role": "user", "content": "Tell me about AIBrix"}
+    ]
+}'
+```
+
+响应中包含 `x-session-id` 标头：
+
+```text
+HTTP/1.1 200 OK
+x-session-id: <session-id>
+```
+
+在下一个请求中携带该值：
+
+```bash
+curl -v http://${ENDPOINT}/v1/chat/completions \
+-H "routing-strategy: session-affinity" \
+-H "x-session-id: <session-id>" \
+-H "Content-Type: application/json" \
+-d '{
+    "model": "your-model-name",
+    "messages": [
+        {"role": "user", "content": "Tell me more"}
+    ]
+}'
+```
+
+### 智能体请求和并发请求 [#agentic-and-concurrent-requests]
+
+对于智能体工作负载，请从第一个请求开始提供自有的稳定会话键：
+
+```bash
+curl -v http://${ENDPOINT}/v1/chat/completions \
+-H "routing-strategy: session-affinity" \
+-H "x-aibrix-session-key: agent-run-8f3c2a" \
+-H "Content-Type: application/json" \
+-d '{
+    "model": "your-model-name",
+    "messages": [
+        {"role": "user", "content": "Analyze this task"}
+    ]
+}'
+```
+
+属于同一次智能体运行的每个工具调用、子智能体请求或其他推理请求都应发送：
+
+```text
+x-aibrix-session-key: agent-run-8f3c2a
+```
+
+随后，AIBrix 会尝试将所有这些请求路由到同一个就绪 Pod。
+
+## 跨网关插件副本保持粘性 [#staying-sticky-across-gateway-plugin-replicas]
+
+AIBrix Gateway 通常运行多个副本，以提供高可用性和可扩展性。由于同一会话的请求可能到达不同的网关副本，AIBrix 使用 Redis 在各网关之间共享会话到 Pod 的映射，使同一会话能够一致地路由到同一个 Pod。
+
+通过 `REDIS_HOST` 配置 Redis 后，会话键映射会自动在网关副本之间共享，因此对于给定的会话键，每个副本最终都会选择同一个 Pod。
+
+例如，某次智能体运行可能通过副本 A 发送第一个请求，再通过副本 B 发送下一个请求。两个副本都可以利用共享的 Redis 映射，将同一个 `x-aibrix-session-key` 解析到同一个推理 Pod。
+
+没有 Redis 时，`x-aibrix-session-key` 仍会通过当前就绪 Pod 集合上的 rendezvous 哈希进行确定性映射。各副本不会保留本地固定映射，因此只要它们看到的 Pod 相同，映射结果就会一致。
+
+Redis 中存储的会话映射采用 1 小时的滑动空闲过期时间。每次使用都会刷新 TTL，因此活跃会话会保持可用，而废弃会话最终会被移除。
+
+有关 Redis 配置，请参阅 [部署网关](/zh/docs/production/gateway/)。
+
+## 在 PD 分离中复用会话键 [#reusing-the-session-key-with-pd-disaggregation]
+
+AIBrix 的 [Prefill/Decode 分离（PD）](/zh/docs/features/gateway-routing/pd-disaggregation/) 路由也可以复用 `x-aibrix-session-key`。
+
+`token_load` 和 `hybrid_cache_load` prefill 评分策略使用会话键识别属于同一多轮对话的请求。这样，这些策略只需计入新增 token，而无需反复计入完整的累计 prompt。
+
+如果智能体框架已经提供 `x-aibrix-session-key` 来实现会话亲和性，则这些 PD 路由策略无需额外的会话标识符。
+
+## 参见 [#related-documents]
+
+- [网关路由](/zh/docs/features/gateway-routing/gateway-plugins/)：完整的网关路由策略参考，包括支持的路由标头。
+- [Prefill/Decode 分离（PD）](/zh/docs/features/gateway-routing/pd-disaggregation/)：在 PD 的 `token_load` 和 `hybrid_cache_load` 打分中复用 `x-aibrix-session-key`。
+- [前缀缓存感知路由](/zh/docs/features/gateway-routing/prefix-cache-aware-routing/)：不需要会话粘滞时，使用前缀缓存路由。
+- [部署网关](/zh/docs/production/gateway/)：为多副本 AIBrix Gateway 部署配置 Redis。
