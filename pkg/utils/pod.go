@@ -353,12 +353,13 @@ func SelectRandomPod(pods []*v1.Pod, randomFn func(int) int) (*v1.Pod, error) {
 func GetModelPortForPod(requestID string, pod *v1.Pod) int64 {
 	value, ok := pod.Labels[modelPortIdentifier]
 	if !ok {
-		klog.Warningf("requestID: %v, pod: %v is missing port identifier label: %v, hence default to port: %v",
-			requestID, pod.Name, modelPortIdentifier, defaultPodMetricPort)
-		// if pod.Labels == nil {
-		// 	pod.Labels = make(map[string]string)
-		// }
-		// pod.Labels[modelPortIdentifier] = strconv.Itoa(defaultPodMetricPort)
+		// Pods may legitimately omit the label and this helper runs on every
+		// request, so keep the fallback quiet and skip formatting the arguments
+		// when the trace is off.
+		if klog.V(4).Enabled() {
+			klog.V(4).Infof("requestID: %v, pod: %v is missing port identifier label: %v, hence default to port: %v",
+				requestID, pod.Name, modelPortIdentifier, defaultPodMetricPort)
+		}
 		return defaultPodMetricPort
 	}
 
