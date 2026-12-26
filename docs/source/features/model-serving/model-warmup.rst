@@ -287,3 +287,11 @@ scope. Custom actions are finite Job work, not a general-purpose deployment or
 orchestration framework.
 Deleting and recreating a Continuous resource deletes its owned coverage
 ledger and warms every currently authorized target again.
+
+``ModelWarmup`` runs one finite Job per target node for node-local caches such
+as container images and model weights. For engine JIT compile caches and vLLM
+``startup_plan`` artifacts shared across nodes on a ``ReadWriteMany`` PVC
+(which only need to be seeded once per model, GPU SKU, image, and flag tuple),
+use a standalone single-replica Kubernetes ``Job`` alongside read-only serving
+mounts as shown in the
+`shared vLLM compile-cache sample <https://github.com/vllm-project/aibrix/tree/main/samples/vllm-compile-cache>`__.

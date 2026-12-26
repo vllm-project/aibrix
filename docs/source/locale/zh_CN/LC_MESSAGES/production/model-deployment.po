@@ -519,6 +519,38 @@ msgstr ""
 "不完整，从而使网关跳过它们。"
 
 #: ../../source/production/model-deployment.rst:344
+msgid "Reducing Scale-Out Cold Start"
+msgstr "缩短扩容冷启动"
+
+#: ../../source/production/model-deployment.rst:346
+msgid "Elastic scale-out cold start has two distinct phases:"
+msgstr "弹性扩容冷启动包含两个不同阶段："
+
+#: ../../source/production/model-deployment.rst:348
+msgid ""
+"**Container image and model weights** — use "
+":doc:`../features/model-serving/model-warmup` to preload engine images and "
+"warm weights onto target nodes (via local storage, Dragonfly, or JuiceFS) "
+"before traffic bursts."
+msgstr ""
+"**容器镜像与模型权重** — 在流量突发前使用 "
+":doc:`../features/model-serving/model-warmup` 将引擎镜像与权重预加载到目标节点（通过本地存储、Dragonfly 或 JuiceFS）。"
+
+#: ../../source/production/model-deployment.rst:351
+msgid ""
+"**Engine initialization and JIT compilation** — for vLLM ``v0.35.0`` or "
+"later, seed Triton, TorchInductor, FlashInfer, and "
+"``VLLM_ENABLE_STARTUP_PLAN=1`` artifacts once onto any ``ReadWriteMany`` "
+"PVC (NFS, EFS, Lustre, CephFS, or JuiceFS) and copy them in ~1 s from a "
+"read-only mount into a Pod-local ``emptyDir`` (``Memory``) at the exact "
+"same canonical path. See the `shared vLLM compile-cache sample "
+"<https://github.com/vllm-project/aibrix/tree/main/samples/vllm-compile-"
+"cache>`__ for ready-to-run manifests, cache-key invalidation rules, and "
+"security notes."
+msgstr ""
+"**引擎初始化与 JIT 编译** — 对于 vLLM ``v0.35.0`` 及以上版本，可在任意 ``ReadWriteMany`` PVC（NFS、EFS、Lustre、CephFS 或 JuiceFS）上一次性预热 Triton、TorchInductor、FlashInfer 与 ``VLLM_ENABLE_STARTUP_PLAN=1`` 产物，并在推理 Pod 启动时用约 1 秒从只读挂载拷贝到相同规范路径的本地 ``emptyDir`` （ ``Memory`` ）中。可直接运行的清单、缓存键失效规则及安全说明请参阅 `vLLM 共享编译缓存示例 <https://github.com/vllm-project/aibrix/tree/main/samples/vllm-compile-cache>`__ 。"
+
+#: ../../source/production/model-deployment.rst:361
 msgid "Observability Checklist"
 msgstr "可观测性检查清单"
 
