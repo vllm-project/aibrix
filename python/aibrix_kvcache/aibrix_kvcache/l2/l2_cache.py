@@ -27,7 +27,7 @@ from ..memory import ExternalMemoryRegion, ManagedMemoryRegion, MemoryRegion
 from ..meta_service import MetaService
 from ..metrics import L2CacheMetrics, MeasurableBase, MetricRecorder
 from ..profiling import nvtx_range
-from ..spec import KVCacheBlockLayout, KVCacheBlockSpec
+from ..spec import KVCacheBlockLayout, KVCacheBlockSpec, ModelSpec
 from ..status import Status, StatusCodes
 from ..utils import buffer_to_tensor
 from .connectors import (
@@ -55,6 +55,7 @@ class L2Cache(MeasurableBase):
         metrics: L2CacheMetrics | None = None,
         meta_service: MetaService | None = None,
         key_builder: KeyBuilder | None = None,
+        model_spec: ModelSpec | None = None,
     ) -> None:
         """Create a cache object.
         Args:
@@ -68,6 +69,7 @@ class L2Cache(MeasurableBase):
             metrics (L2CacheMetrics): metrics recorder.
             meta_service (MetaService): meta service.
             key_builder (KeyBuilder): key builder.
+            model_spec (ModelSpec): Optional model spec for L2 store isolation.
         """
         super().__init__(metrics)
         self.block_spec: KVCacheBlockSpec = block_spec
@@ -104,6 +106,9 @@ class L2Cache(MeasurableBase):
         block_spec_signature = self.block_spec.signature
         key_builder_signature = self.key_builder.signature
         layout_signature = "c" if self._use_compact_layout else "ex"
+        model_spec_signature = (
+            model_spec.signature if model_spec is not None else ""
+        )
         backend_config = ConnectorConfig(
             backend_name=backend_name,
             namespace=namespace,
@@ -112,6 +117,7 @@ class L2Cache(MeasurableBase):
             block_spec_signature=block_spec_signature,
             key_builder_signature=key_builder_signature,
             layout_signature=layout_signature,
+            model_spec_signature=model_spec_signature,
         )
 
         if meta_service is None:
