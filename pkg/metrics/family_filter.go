@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"mime"
 	"strings"
 	"sync"
 
@@ -30,25 +31,42 @@ import (
 // maxPooledScrapeBuffer bounds the scrape buffers kept for reuse.
 const maxPooledScrapeBuffer = 4 << 20
 
-// Parsed families copy their strings, so a scrape buffer can be reused once parsed.
-var scrapeBufferPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+// Parsed families copy their strings, so both buffers can be reused once parsed.
+type scrapeBuffer struct {
+	raw, normalized bytes.Buffer
+}
 
-// parseFamilies is ParseMetricsFromReader restricted to families: it skips the lines of other
-// families that start with a HELP or TYPE line. Every family it returns parses the same.
-func parseFamilies(reader io.Reader, families map[string]struct{}) (map[string]*dto.MetricFamily, error) {
-	buf := scrapeBufferPool.Get().(*bytes.Buffer)
-	buf.Reset()
-	defer func() {
-		if buf.Cap() <= maxPooledScrapeBuffer {
-			scrapeBufferPool.Put(buf)
+var scrapeBufferPool = sync.Pool{New: func() any { return new(scrapeBuffer) }}
+
+// parseFamilies normalizes OpenMetrics before filtering so the filter and
+// expfmt see the same family names. A nil set requests the entire scrape.
+func parseFamilies(reader io.Reader, contentType string, families map[string]struct{}) (map[string]*dto.MetricFamily, error) {
+	mediaType, params, _ := mime.ParseMediaType(contentType)
+	classic := mediaType == "text/plain" && params["version"] == expfmt.TextVersion
+	if families != nil || !classic {
+		buf := scrapeBufferPool.Get().(*scrapeBuffer)
+		buf.raw.Reset()
+		buf.normalized.Reset()
+		defer func() {
+			if buf.raw.Cap()+buf.normalized.Cap() <= maxPooledScrapeBuffer {
+				scrapeBufferPool.Put(buf)
+			}
+		}()
+		if _, err := buf.raw.ReadFrom(reader); err != nil {
+			return nil, fmt.Errorf("error parsing metric families: %v", err)
 		}
-	}()
-	if _, err := buf.ReadFrom(reader); err != nil {
-		return nil, fmt.Errorf("error parsing metric families: %v", err)
+		text := buf.raw.Bytes()
+		if !classic {
+			text = normalizeOpenMetrics(text, mediaType == expfmt.OpenMetricsType, &buf.normalized)
+		}
+		if families != nil {
+			filter := familyLineFilter{keepFamilies: families, seen: make(map[string]familyState, 128)}
+			text = filter.apply(text)
+		}
+		reader = bytes.NewReader(text)
 	}
-	filter := familyLineFilter{keepFamilies: families, seen: make(map[string]familyState, 128)}
 	var parser expfmt.TextParser
-	parsed, err := parser.TextToMetricFamilies(bytes.NewReader(filter.apply(buf.Bytes())))
+	parsed, err := parser.TextToMetricFamilies(reader)
 	if err != nil {
 		return nil, fmt.Errorf("error parsing metric families: %v", err)
 	}

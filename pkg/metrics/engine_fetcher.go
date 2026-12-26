@@ -412,7 +412,6 @@ func (ef *EngineMetricsFetcher) fetchTypedMetrics(ctx context.Context, endpoint,
 			modelMetrics, err := ef.parseModelMetricsFromFamily(allMetrics, rawMetricName, metricDef, servedModel)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Errorf("failed to parse metric %s: %v in endpoint %s", metricName, err, identifier))
-				continue
 			}
 			for modelName, value := range modelMetrics {
 				key := fmt.Sprintf("%s/%s", modelName, metricName)
@@ -822,6 +821,7 @@ func (ef *EngineMetricsFetcher) parseModelMetricsFromFamily(allMetrics map[strin
 	if servedModel != "" {
 		instances = selectBoundModelInstances(instances, servedModel)
 	}
+	var firstErr error
 	modelMetrics := make(map[string]MetricValue)
 	for _, familyMetric := range instances {
 		modelName := servedModel
@@ -846,9 +846,12 @@ func (ef *EngineMetricsFetcher) parseModelMetricsFromFamily(allMetrics map[strin
 
 		value, err := ef.parseMetricInstance(familyMetric, metricFamily, metric, rawMetricName)
 		if err != nil {
-			// Skip the malformed instance rather than dropping every model in the family.
 			klog.V(4).InfoS("skipping metric instance that failed to parse",
 				"metric", rawMetricName, "model", modelName, "err", err)
+			// Report one error per requested family and retain any usable models.
+			if firstErr == nil {
+				firstErr = fmt.Errorf("model %s: %w", modelName, err)
+			}
 			continue
 		}
 
@@ -863,11 +866,11 @@ func (ef *EngineMetricsFetcher) parseModelMetricsFromFamily(allMetrics map[strin
 		modelMetrics[modelName] = value
 	}
 
-	if len(modelMetrics) == 0 {
+	if len(modelMetrics) == 0 && firstErr == nil {
 		klog.V(4).InfoS("metric family has no model_name-labeled instances", "metric", rawMetricName)
 	}
 
-	return modelMetrics, nil
+	return modelMetrics, firstErr
 }
 
 // An exact served-model match wins. Only a family with no concrete model
@@ -1005,13 +1008,7 @@ func (ef *EngineMetricsFetcher) fetchMetricsFromURL(ctx context.Context, url, fa
 		return nil, fmt.Errorf("bad status code while fetching metrics from %s: %d: %w", url, resp.StatusCode, ErrEngineResponseReceived)
 	}
 
-	// Parse using existing Prometheus parser logic
-	var parsed map[string]*dto.MetricFamily
-	if families == nil {
-		parsed, err = ParseMetricsFromReader(resp.Body)
-	} else {
-		parsed, err = parseFamilies(resp.Body, families)
-	}
+	parsed, err := parseFamilies(resp.Body, resp.Header.Get("Content-Type"), families)
 	if err != nil {
 		// A body was received but could not be parsed. Treat it as a response from the engine
 		// (a malformed body is the engine's own answer) UNLESS our own context deadline cut the
