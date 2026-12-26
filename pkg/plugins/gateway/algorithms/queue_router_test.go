@@ -30,6 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/metrics"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/queue"
 	"github.com/vllm-project/aibrix/pkg/types"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -446,8 +447,7 @@ func (q *failingOnceDequeueQueue) Dequeue(ts time.Time) (*types.QueueEntry, erro
 }
 
 // TestQueueRouterDoesNotCountFailedDequeues pins the departure metrics to successful
-// dequeues: when Dequeue fails the request stays queued, the next Peek routes the same
-// context again, and only its eventual successful dequeue may count as a departure.
+// dequeues. Only the successful retry may count as a departure.
 func TestQueueRouterDoesNotCountFailedDequeues(t *testing.T) {
 	cache.InitForTest()
 	capture := startMetricCapture()
@@ -1114,6 +1114,278 @@ func TestQueueRouterRouteReturnsEnqueueError(t *testing.T) {
 // through the nil embedded interface.
 type requestCountCache struct {
 	cache.Cache
+	add func(*types.RoutingContext)
 }
 
-func (c *requestCountCache) AddRequestCount(*types.RoutingContext, string, string) int64 { return 0 }
+func (c *requestCountCache) AddRequestCount(ctx *types.RoutingContext, _, _ string) int64 {
+	if c.add != nil {
+		c.add(ctx)
+	}
+	return 0
+}
+
+type queueBackendFunc func(*types.RoutingContext) (string, error)
+
+func (f queueBackendFunc) Route(ctx *types.RoutingContext, _ types.PodList) (string, error) {
+	return f(ctx)
+}
+
+type queueRouteResult struct {
+	addr string
+	err  error
+}
+
+// Drive routeNext explicitly so the test controls when the worker can first
+// see the entry, and when it retries a failed dequeue.
+func startQueuedRequest(t *testing.T, r *queueRouter, ctx *types.RoutingContext, pods types.PodList) <-chan queueRouteResult {
+	t.Helper()
+	done := make(chan queueRouteResult, 1)
+	go func() {
+		addr, err := r.Route(ctx, pods)
+		done <- queueRouteResult{addr, err}
+	}()
+	select {
+	case <-r.chRouteTrigger:
+	case result := <-done:
+		t.Fatalf("Route returned before triggering a drain: %v", result)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Route did not trigger a drain")
+	}
+	return done
+}
+
+func awaitQueueRoute(t *testing.T, done <-chan queueRouteResult) queueRouteResult {
+	t.Helper()
+	select {
+	case result := <-done:
+		return result
+	case <-time.After(5 * time.Second):
+		t.Fatal("requester still waiting for the queue")
+		return queueRouteResult{}
+	}
+}
+
+func requireQueueRouteBlocked(t *testing.T, done <-chan queueRouteResult) {
+	t.Helper()
+	select {
+	case result := <-done:
+		t.Fatalf("Route returned while the worker still held the context: %v", result)
+	case <-time.After(30 * time.Millisecond):
+	}
+}
+
+func assertNextRequestUntouched(t *testing.T, ctx *types.RoutingContext) {
+	t.Helper()
+	assert.Equal(t, "req-next", ctx.RequestID)
+	assert.False(t, ctx.HasRouted())
+	assert.False(t, ctx.HasError())
+	assert.Zero(t, ctx.TargetPort())
+	assert.Zero(t, ctx.GetRoutingDelay())
+	assert.False(t, ctx.HasActivePodStats())
+	_, waited := ctx.GatewayQueueWait()
+	assert.False(t, waited)
+}
+
+func newOwnershipSLOQueue(t *testing.T, backend types.Router) *queue.SLOQueue {
+	t.Helper()
+	store := cache.InitWithPods(cache.InitForTest(), []*v1.Pod{newQueueTestPod()}, "test-model")
+	store.UpdateModelProfile(cache.ModelGPUProfileKey("test-model", "dep"), &cache.ModelGPUProfile{
+		Deployment: "dep", Indexes: [][]float64{{0}, {0}},
+		E2E: [][]float64{{1}}, SLOs: cache.ModelSLOs{E2E: 5},
+	}, true)
+	q, err := queue.NewSLOQueue(func(*types.RoutingContext) (types.Router, error) { return backend, nil }, "test-model")
+	require.NoError(t, err)
+	return q
+}
+
+func TestQueueCancellationBeforePeekSurvivesRecycle(t *testing.T) {
+	for _, name := range []string{"FIFO", "SLO"} {
+		t.Run(name, func(t *testing.T) {
+			capture := startMetricCapture()
+			defer capture.restore()
+			backend := &panicRecoveryRouter{}
+			r := newRecoveryTestRouter(&fakeRouterQueue{}, backend)
+			if name == "SLO" {
+				r.queue = newOwnershipSLOQueue(t, backend)
+			}
+			var counted []string
+			r.cache = &requestCountCache{add: func(ctx *types.RoutingContext) { counted = append(counted, ctx.RequestID) }}
+			parent, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ctx := RouterSLO.NewContext(parent, "test-model", "hello", "req-a", "")
+			pods := newMockPodList([]*v1.Pod{newQueueTestPod()}, map[string][]*v1.Pod{"dep": {newQueueTestPod()}})
+			done := startQueuedRequest(t, r, ctx, pods)
+			cancel()
+			require.ErrorIs(t, awaitQueueRoute(t, done).err, context.Canceled)
+			require.Equal(t, 1, r.Len())
+			types.RecycleRoutingContextForTest(ctx, context.Background(), RouterSLO, "other-model", "next", "req-next", "")
+
+			assert.Len(t, r.chRouteTrigger, 1, "cancellation should wake an idle worker")
+			r.routeNext(pods)
+			assert.Zero(t, r.Len())
+			assert.Empty(t, backend.routedRequests())
+			assert.Equal(t, []string{"req-a"}, counted, "only the initial trace registration should run")
+			assertNextRequestUntouched(t, ctx)
+			assert.Empty(t, capture.countersFor(metrics.GatewayQueueOutcomeTotal))
+			assert.Empty(t, capture.countersFor(metrics.GatewayQueueFIFOFallbackTotal))
+			pending := capture.gaugesFor(metrics.GatewayQueuePendingRequests)
+			require.Len(t, pending, 2)
+			assert.Equal(t, 1.0, pending[0].value)
+			assert.Zero(t, pending[1].value)
+			assert.Equal(t, "test-model", labelValue(pending[1], "model"))
+		})
+	}
+}
+
+func TestQueueRouteWaitsForPortAndRequestCount(t *testing.T) {
+	podSet, counted := make(chan struct{}), make(chan struct{})
+	setPort, finishCount := make(chan struct{}), make(chan struct{})
+	allowPort, allowCount := sync.OnceFunc(func() { close(setPort) }), sync.OnceFunc(func() { close(finishCount) })
+	defer allowPort()
+	defer allowCount()
+	r := newRecoveryTestRouter(&fakeRouterQueue{}, queueBackendFunc(func(ctx *types.RoutingContext) (string, error) {
+		ctx.SetTargetPod(newQueueTestPod())
+		close(podSet)
+		<-setPort
+		ctx.SetTargetPort(9123)
+		return ctx.TargetAddress(), nil
+	}))
+	r.cache = &requestCountCache{add: func(ctx *types.RoutingContext) {
+		if ctx.TargetPort() == 9123 {
+			close(counted)
+			<-finishCount
+			ctx.CanAddStats()
+		}
+	}}
+	ctx := RouterSLO.NewContext(context.Background(), "test-model", "hello", "req-a", "")
+	pods := newMockPodList([]*v1.Pod{newQueueTestPod()}, nil)
+	done := startQueuedRequest(t, r, ctx, pods)
+	drained := make(chan struct{})
+	go func() {
+		r.routeNext(pods)
+		close(drained)
+	}()
+	waitForSignal(t, podSet, "SetTargetPod")
+	requireQueueRouteBlocked(t, done)
+	allowPort()
+	waitForSignal(t, counted, "AddRequestCount")
+	requireQueueRouteBlocked(t, done)
+	allowCount()
+	result := awaitQueueRoute(t, done)
+	require.NoError(t, result.err)
+	assert.Equal(t, "10.0.0.1:9123", result.addr)
+	assert.True(t, ctx.HasActivePodStats())
+	waitForSignal(t, drained, "dequeue")
+}
+
+func TestQueueCancellationWaitsForWorker(t *testing.T) {
+	for _, stage := range []string{"subRoute", "subRoute panic", "backend", "backend panic"} {
+		t.Run(stage, func(t *testing.T) {
+			capture := startMetricCapture()
+			defer capture.restore()
+			entered, resume := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			backend := queueBackendFunc(func(ctx *types.RoutingContext) (string, error) {
+				close(entered)
+				<-resume
+				if stage == "backend panic" || stage == "subRoute panic" {
+					panic("route failed after cancellation")
+				}
+				ctx.SetTargetPod(newQueueTestPod())
+				ctx.SetTargetPort(9123)
+				return ctx.TargetAddress(), nil
+			})
+			r := newRecoveryTestRouter(&fakeRouterQueue{}, backend)
+			final := &panicRecoveryRouter{}
+			if stage == "subRoute" || stage == "subRoute panic" {
+				r.queue = newOwnershipSLOQueue(t, backend)
+				r.router = final
+			}
+			r.cache = &requestCountCache{}
+			parent, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ctx := RouterSLO.NewContext(parent, "test-model", "hello", "req-a", "")
+			pods := newMockPodList([]*v1.Pod{newQueueTestPod()}, map[string][]*v1.Pod{"dep": {newQueueTestPod()}})
+			done := startQueuedRequest(t, r, ctx, pods)
+			drained := make(chan struct{})
+			go func() {
+				r.routeNext(pods)
+				close(drained)
+			}()
+			waitForSignal(t, entered, stage)
+			cancel()
+			requireQueueRouteBlocked(t, done)
+			release()
+			require.ErrorIs(t, awaitQueueRoute(t, done).err, context.Canceled)
+			types.RecycleRoutingContextForTest(ctx, context.Background(), RouterSLO, "other-model", "next", "req-next", "")
+			waitForSignal(t, drained, "worker to finish")
+			if stage == "subRoute panic" {
+				// Peek panicked before returning a candidate. Cancellation
+				// must have released the borrow and scheduled eviction.
+				require.Len(t, r.chRouteTrigger, 1)
+				require.Len(t, capture.countersFor(metrics.GatewayRequestPanicTotal), 1)
+				r.routeNext(pods)
+			}
+			assert.Zero(t, r.Len())
+			assert.Empty(t, final.routedRequests())
+			assertNextRequestUntouched(t, ctx)
+			if stage == "backend panic" {
+				assert.Len(t, capture.countersFor(metrics.GatewayRequestPanicTotal), 1)
+				outcomes := capture.countersFor(metrics.GatewayQueueOutcomeTotal)
+				require.Len(t, outcomes, 1)
+				assert.Equal(t, queueOutcomeError, labelValue(outcomes[0], "outcome"))
+			}
+		})
+	}
+}
+
+func TestQueuePanicAfterPodSelectionFailsRequest(t *testing.T) {
+	r := newRecoveryTestRouter(&fakeRouterQueue{}, queueBackendFunc(func(ctx *types.RoutingContext) (string, error) {
+		ctx.SetTargetPod(newQueueTestPod())
+		panic("failed before setting port")
+	}))
+	r.cache = &requestCountCache{}
+	ctx := RouterSLO.NewContext(context.Background(), "test-model", "hello", "req-a", "")
+	pods := newMockPodList([]*v1.Pod{newQueueTestPod()}, nil)
+	done := startQueuedRequest(t, r, ctx, pods)
+	require.True(t, r.routeNext(pods))
+	result := awaitQueueRoute(t, done)
+	assert.ErrorIs(t, result.err, errRouteRecovered)
+	assert.Empty(t, result.addr)
+}
+
+func TestQueueRetryAfterRecycleOnlyDequeues(t *testing.T) {
+	for _, mode := range []string{"error", "mismatch", "panic"} {
+		t.Run(mode, func(t *testing.T) {
+			capture := startMetricCapture()
+			defer capture.restore()
+			q := &panicRecoveryQueue{dequeueErrors: mode == "error", dequeueMismatch: mode == "mismatch", dequeuePanics: mode == "panic"}
+			backend := &panicRecoveryRouter{}
+			r := newRecoveryTestRouter(q, backend)
+			r.cache = &requestCountCache{}
+			ctx := RouterSLO.NewContext(context.Background(), "test-model", "hello", "req-a", "")
+			pods := newMockPodList([]*v1.Pod{newQueueTestPod()}, nil)
+			done := startQueuedRequest(t, r, ctx, pods)
+			r.routeNext(pods)
+			require.ErrorIs(t, awaitQueueRoute(t, done).err, errTestRouteRejected)
+			require.Equal(t, 1, q.Len())
+			require.Empty(t, capture.countersFor(metrics.GatewayQueueOutcomeTotal))
+			types.RecycleRoutingContextForTest(ctx, context.Background(), RouterSLO, "other-model", "next", "req-next", "")
+			if mode == "panic" {
+				// Recovery itself must not try to fail the recycled context.
+				require.False(t, r.routeNext(pods))
+				assertNextRequestUntouched(t, ctx)
+			}
+			q.dequeueErrors, q.dequeueMismatch, q.dequeuePanics = false, false, false
+			require.True(t, r.routeNext(pods))
+			assert.Zero(t, q.Len())
+			assert.Equal(t, []string{"req-a"}, backend.routedRequests())
+			assertNextRequestUntouched(t, ctx)
+			outcomes := capture.countersFor(metrics.GatewayQueueOutcomeTotal)
+			require.Len(t, outcomes, 1)
+			assert.Equal(t, queueOutcomeError, labelValue(outcomes[0], "outcome"))
+			assert.Equal(t, "test-model", labelValue(outcomes[0], "model"))
+		})
+	}
+}
