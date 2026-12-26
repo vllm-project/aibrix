@@ -502,6 +502,25 @@ func TestDeleteEngineCounterReorderedLabels(t *testing.T) {
 	assert.Empty(t, customCounterSnapshots[PromptTokenTotal].data)
 }
 
+// TestIncrementCounterMetric_LabelOrder checks that emits are matched to a counter's series by
+// label name, not position: the first emit fixes the registered order.
+func TestIncrementCounterMetric_LabelOrder(t *testing.T) {
+	_, restore := SwapDefaultRegistryForTest()
+	t.Cleanup(restore)
+	const name = "test_counter_label_order_total"
+	IncrementCounterMetric(name, "help", 1, []string{"model", "pod"}, "m", "p")
+	IncrementCounterMetric(name, "help", 2, []string{"model", "pod"}, "m", "p")
+	IncrementCounterMetric(name, "help", 4, []string{"pod", "model"}, "p", "m")
+	IncrementCounterMetric(name, "help", 8, []string{"model", "other"}, "m", "x")
+
+	customCountersMu.RLock()
+	counter := customCounters[name]
+	customCountersMu.RUnlock()
+	assert.Equal(t, 7.0, testutil.ToFloat64(counter.WithLabelValues("m", "p")), "a reordered emit adds to the same series")
+	assert.Equal(t, 8.0, testutil.ToFloat64(counter.WithLabelValues("m", "")), "a missing label is empty and an unregistered one is dropped")
+	assert.Equal(t, 2, testutil.CollectAndCount(counter))
+}
+
 // One operation covers one counter series per pod over the entire fleet.
 func BenchmarkCounterSnapshots(b *testing.B) {
 	names := []string{"engine_type", "gateway_pod", "lora_adapter", "model", "namespace", "pod", "role", "role_replica_index", "roleset"}

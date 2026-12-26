@@ -251,11 +251,6 @@ func defaultIncrementCounterMetric(name string, help string, value float64, labe
 		return
 	}
 
-	labelValueMap := make(map[string]string, len(labelNames))
-	for i, ln := range labelNames {
-		labelValueMap[ln] = labelValues[i]
-	}
-
 	customCountersMu.RLock()
 	counter, ok := customCounters[name]
 	canonicalNames := customCounterLabelNames[name]
@@ -278,11 +273,7 @@ func defaultIncrementCounterMetric(name string, help string, value float64, labe
 		customCountersMu.Unlock()
 	}
 
-	orderedValues := make([]string, len(canonicalNames))
-	for i, ln := range canonicalNames {
-		orderedValues[i] = labelValueMap[ln]
-	}
-	counter.WithLabelValues(orderedValues...).Add(value)
+	counter.WithLabelValues(orderedGaugeLabelValues(canonicalNames, labelNames, labelValues)...).Add(value)
 }
 
 // SetCounterSnapshotMetric atomically publishes a cumulative counter snapshot
