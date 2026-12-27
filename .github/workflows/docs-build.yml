@@ -8,16 +8,12 @@ on:
     paths:
       - 'docs/**'
       - 'website/**'
-      - 'samples/**/*.yaml'
-      - 'observability/monitor/*.yaml'
       - '.github/workflows/docs-build.yml'
   pull_request:
     branches: [ "main" ]
     paths:
       - 'docs/**'
       - 'website/**'
-      - 'samples/**/*.yaml'
-      - 'observability/monitor/*.yaml'
       - '.github/workflows/docs-build.yml'
 
 # Cancel superseded pull-request runs so the newest push starts first.
