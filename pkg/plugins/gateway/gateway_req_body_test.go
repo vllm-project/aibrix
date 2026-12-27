@@ -175,7 +175,7 @@ func Test_handleRequestBody(t *testing.T) {
 						},
 					},
 				},
-				model:      "unknown-model",
+				model:      util.UnknownModelTag,
 				stream:     false,
 				term:       0,
 				routingCtx: nil,

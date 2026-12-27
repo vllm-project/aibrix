@@ -818,6 +818,55 @@ func TestProcess_TerminalOutcome(t *testing.T) {
 	}
 }
 
+// TestProcess_RejectedModelLabels checks that model names the cache does not
+// know share one label value, on the failure counter and the in-flight gauge.
+func TestProcess_RejectedModelLabels(t *testing.T) {
+	const messages = `,"messages":[{"role":"user","content":"hi"}]}`
+	for _, tt := range []struct {
+		name, body, wantModel string
+	}{
+		{"UnknownModel", `{"model":"missing-model"` + messages, "unknown"},
+		{"UnknownModelInvalidBody", `{"model":"missing-model"}`, "unknown"},
+		{"KnownModelWithoutReadyPods", `{"model":"test-model"` + messages, "test-model"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			counters := captureCounters(t)
+			var gaugeModels []string
+			record := func(name, _ string, labelNames []string, labelValues ...string) {
+				if name == metrics.GatewayModelInFlight {
+					gaugeModels = append(gaugeModels, labelValues[slices.Index(labelNames, "model")])
+				}
+			}
+			originalInc, originalDec := metrics.IncGaugeMetricFnForTest, metrics.DecGaugeMetricFnForTest
+			metrics.IncGaugeMetricFnForTest, metrics.DecGaugeMetricFnForTest = record, record
+			t.Cleanup(func() {
+				metrics.IncGaugeMetricFnForTest, metrics.DecGaugeMetricFnForTest = originalInc, originalDec
+			})
+
+			pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "default"}}
+			s := &Server{cache: cache.NewWithPodsForTest([]*v1.Pod{pod}, "test-model"), shutdownCh: openShutdownCh()}
+			srv := &mockProcessServer{ctx: context.Background()}
+			srv.On("Recv").Return(&extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_RequestHeaders{
+				RequestHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+					{Key: ":path", RawValue: []byte(PathChatCompletions)},
+				}}},
+			}}, nil).Once()
+			srv.On("Recv").Return(&extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_RequestBody{
+				RequestBody: &extProcPb.HttpBody{Body: []byte(tt.body)},
+			}}, nil).Once()
+			srv.On("Recv").Return((*extProcPb.ProcessingRequest)(nil), io.EOF).Once()
+			srv.On("Send", mock.Anything).Return(nil)
+			assert.ErrorIs(t, s.Process(srv), io.EOF)
+
+			outcomes := requestOutcomeCounters(counters())
+			require.Len(t, outcomes, 1)
+			assert.Equal(t, metrics.GatewayRequestModelFailTotal, outcomes[0].name)
+			assert.Equal(t, tt.wantModel, outcomes[0].labels["model"])
+			assert.Equal(t, []string{tt.wantModel, tt.wantModel}, gaugeModels)
+		})
+	}
+}
+
 func TestTerminalFailure_ResponseOutcome(t *testing.T) {
 	for _, tt := range []struct {
 		name, wantStatus, wantCode string
@@ -841,7 +890,7 @@ func TestTerminalFailure_ResponseOutcome(t *testing.T) {
 				defer st.releaseModelInFlight()
 				wantStatus, wantCode := tt.wantStatus, tt.wantCode
 				if priorResponse {
-					mc.On("HasModel", "test-model").Return(false).Once()
+					mc.On("HasModel", "test-model").Return(false)
 					req := &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_RequestBody{
 						RequestBody: &extProcPb.HttpBody{Body: []byte(`{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`)},
 					}}
@@ -3303,7 +3352,7 @@ func TestHandleProcessingRequest_RequestBody_ModelNotFound(t *testing.T) {
 		assert.Equal(t, envoyTypePb.StatusCode(400), resp.GetImmediateResponse().GetStatus().GetCode())
 	}
 	assert.Equal(t, gatewayReqBody, st.metricLabel)
-	assert.Equal(t, "no-such-model", st.model)
+	assert.Equal(t, "unknown", st.model)
 
 	mc.AssertExpectations(t)
 }
@@ -4529,6 +4578,9 @@ func TestServerProcess_PerformanceCollectorEdgeCases(t *testing.T) {
 	mockCache.On("ModelBaseModel", "m-ok").Return("", false)
 	mockCache.On("HasModel", "unknown-client-model").Return(false)
 	mockCache.On("ModelBaseModel", "unknown-client-model").Return("", false)
+	// The rejected request is accounted under this name.
+	mockCache.On("HasModel", "unknown").Return(false)
+	mockCache.On("ModelBaseModel", "unknown").Return("", false)
 	mockCache.On("ListPodsByModel", "m-ok").Return(&utils.PodArray{Pods: []*v1.Pod{
 		{
 			ObjectMeta: metav1.ObjectMeta{

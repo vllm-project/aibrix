@@ -38,10 +38,13 @@ func BuildGatewayPodMetricLabels(model, status, statusCode string) map[string]st
 	}
 }
 
-// GetModelTag returns model, or "unknown" when the request carried none.
+// UnknownModelTag is the model label of requests that name no known model.
+const UnknownModelTag = "unknown"
+
+// GetModelTag returns model, or UnknownModelTag when the request carried none.
 func GetModelTag(model string) string {
 	if model == "" {
-		return "unknown"
+		return UnknownModelTag
 	}
 	return model
 }

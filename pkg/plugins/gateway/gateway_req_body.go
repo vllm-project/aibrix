@@ -72,13 +72,13 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		// Parse multipart form data for audio/video endpoints
 		model, stream, errRes = parseMultipartFormData(requestID, requestPath, contentType, body.RequestBody.GetBody())
 		if errRes != nil {
-			return errRes, model, stream, term
+			return errRes, s.boundRejectedModel(routingCtx, model), stream, term
 		}
 	} else {
 		// Use existing JSON validation for other endpoints
 		model, stream, bodyMeta, errRes = validateRequestBodyWithMeta(requestID, requestPath, body.RequestBody.GetBody(), user)
 		if errRes != nil {
-			return errRes, model, stream, term
+			return errRes, s.boundRejectedModel(routingCtx, model), stream, term
 		}
 		// The prompt text is built below, once the engine serving the request is known.
 	}
@@ -95,7 +95,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	var podsArr types.PodList
 	podsArr, errRes = s.validateModelAvailability(requestID, model)
 	if errRes != nil {
-		return errRes, model, stream, term
+		return errRes, s.boundRejectedModel(routingCtx, model), stream, term
 	}
 
 	// A canary request is routed against canary pods only. Resolve that list
@@ -459,6 +459,18 @@ func getEngineBasedPathRewrite(requestPath string, pods []*v1.Pod) string {
 
 	// vllm, vllm-omni, sglang, and other engines use OpenAI-compatible paths
 	return ""
+}
+
+// boundRejectedModel returns the model name to account a rejected request
+// under. A name the cache does not know is client-controlled and would leave a
+// new metric series behind for every distinct value, so it is replaced in both
+// the result and routingCtx, which the metric labels are built from.
+func (s *Server) boundRejectedModel(routingCtx *types.RoutingContext, model string) string {
+	if model == "" || s.isKnownTelemetryModel(model) {
+		return model
+	}
+	routingCtx.Model = util.UnknownModelTag
+	return util.UnknownModelTag
 }
 
 // validateModelAvailability checks that the model exists in cache and has routable pods.
