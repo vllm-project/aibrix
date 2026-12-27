@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -1221,8 +1222,8 @@ func TestSharedPodLookupMatchesPerPodReads(t *testing.T) {
 				m[metrics.RealtimeOutputTokensPerRequestSecondEWMA] = value(float64(20 + i))
 				m[metrics.RealtimeOutputTokenRateEWMA] = value(float64(200 + 3*i))
 			}
-			if i%5 != 0 { // some engines were not scraped, or report half the queue
-				m[metrics.NumRequestsRunning] = value(float64(i % 40))
+			if i%5 != 0 { // some pods are idle
+				m[metrics.RealtimeNumRequestsRunning] = value(float64(i % 40))
 			}
 			if i%3 == 0 {
 				m[metrics.NumRequestsWaiting] = value(float64(i % 7))
@@ -1233,43 +1234,51 @@ func TestSharedPodLookupMatchesPerPodReads(t *testing.T) {
 	}
 	for name, fixture := range fixtures {
 		for _, signal := range []string{capacitySignalPerRequest, capacitySignalTotal} {
-			for _, maxAge := range []time.Duration{loadBalanceCapacityMaxAgeDefault, 0} { // 0: every estimate is too old
-				t.Run(fmt.Sprintf("%s/%s/maxAge=%s", name, signal, maxAge), func(t *testing.T) {
-					withCapacityWarmup(t, 0)
-					origSignal, origAge := loadBalanceCapacitySignal, loadBalanceCapacityMaxAge
-					loadBalanceCapacitySignal, loadBalanceCapacityMaxAge = signal, maxAge
-					t.Cleanup(func() { loadBalanceCapacitySignal, loadBalanceCapacityMaxAge = origSignal, origAge })
+			for _, maxAge := range []time.Duration{loadBalanceCapacityMaxAgeDefault, -time.Second} { // negative: every estimate is too old
+				for _, queuedWeight := range []float64{0, 0.5} {
+					t.Run(fmt.Sprintf("%s/%s/maxAge=%s/queuedWeight=%v", name, signal, maxAge, queuedWeight), func(t *testing.T) {
+						withCapacityWarmup(t, 0)
+						origSignal, origAge := loadBalanceCapacitySignal, loadBalanceCapacityMaxAge
+						loadBalanceCapacitySignal, loadBalanceCapacityMaxAge = signal, maxAge
+						t.Cleanup(func() { loadBalanceCapacitySignal, loadBalanceCapacityMaxAge = origSignal, origAge })
 
-					pods := make([]*v1.Pod, 40)
-					podMetrics := map[string]map[string]metrics.MetricValue{}
-					for i := range pods {
-						pods[i] = makeLBPod(fmt.Sprintf("p%d", i), fmt.Sprintf("10.0.0.%d", i))
-						podMetrics[pods[i].Name] = fixture(i)
-					}
-					store := cache.NewWithPodsMetricsForTest(pods, "m1", podMetrics)
-					pods = append(pods, makeLBPod("untracked", "10.0.1.1"))
-					list := &utils.PodArray{Pods: pods}
-					wrapped := struct{ *cache.Store }{store}
+						pods := make([]*v1.Pod, 40)
+						podMetrics := map[string]map[string]metrics.MetricValue{}
+						for i := range pods {
+							pods[i] = makeLBPod(fmt.Sprintf("p%d", i), fmt.Sprintf("10.0.0.%d", i))
+							podMetrics[pods[i].Name] = fixture(i)
+						}
+						store := cache.NewWithPodsMetricsForTest(pods, "m1", podMetrics)
+						pods = append(pods, makeLBPod("untracked", "10.0.1.1"))
+						list := &utils.PodArray{Pods: pods}
+						wrapped := struct{ *cache.Store }{store}
 
-					ctx := types.NewRoutingContext(context.Background(), RouterLoadBalance, "m1", "input", "req1", "")
-					ctx.StartRunningRequestsSnapshot()
-					defer ctx.StopRunningRequestsSnapshot()
-					shared := routeutil.ResolvePods(ctx, store, pods)
-					require.NotNil(t, shared)
-					require.Nil(t, routeutil.ResolvePods(ctx, wrapped, pods))
+						ctx := types.NewRoutingContext(context.Background(), RouterLoadBalance, "m1", "input", "req1", "")
+						ctx.StartRunningRequestsSnapshot()
+						defer ctx.StopRunningRequestsSnapshot()
+						overrides := *ctx.RoutingOverrides()
+						overrides.LoadBalance.QueuedWeight = queuedWeight
+						ctx.SetRoutingOverrides(&overrides)
+						shared := routeutil.ResolvePods(ctx, store, pods)
+						require.NotNil(t, shared)
+						require.Nil(t, routeutil.ResolvePods(ctx, wrapped, pods))
 
-					wantRunning, _, _ := routeutil.ApproxRunningRequestsForDecision(ctx, wrapped, pods)
-					gotRunning, gotShared, _ := routeutil.ApproxRunningRequestsForDecision(ctx, store, pods)
-					require.Same(t, shared, gotShared)
-					require.Equal(t, wantRunning, gotRunning)
+						wantRunning, _, _ := routeutil.ApproxRunningRequestsForDecision(ctx, wrapped, pods)
+						gotRunning, gotShared, _ := routeutil.ApproxRunningRequestsForDecision(ctx, store, pods)
+						require.Same(t, shared, gotShared)
+						require.Equal(t, wantRunning, gotRunning)
 
-					want, wantScored, err := (&loadBalanceRouter{cache: wrapped}).CandidateScores(ctx, list)
-					require.NoError(t, err)
-					got, gotScored, err := (&loadBalanceRouter{cache: store}).CandidateScores(ctx, list)
-					require.NoError(t, err)
-					require.Equal(t, want, got)
-					require.Equal(t, wantScored, gotScored)
-				})
+						want, wantScored, err := (&loadBalanceRouter{cache: wrapped}).CandidateScores(ctx, list)
+						require.NoError(t, err)
+						got, gotScored, err := (&loadBalanceRouter{cache: store}).CandidateScores(ctx, list)
+						require.NoError(t, err)
+						require.Equal(t, want, got)
+						require.Equal(t, wantScored, gotScored)
+						if name != "no metrics" { // equal scores prove nothing if they are all 0 or +Inf
+							require.True(t, slices.ContainsFunc(got, func(s float64) bool { return s > 0 && !math.IsInf(s, 1) }))
+						}
+					})
+				}
 			}
 		}
 	}

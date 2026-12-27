@@ -182,6 +182,10 @@ func (r *loadBalanceRouter) scoreWithCounts(ctx *types.RoutingContext, pods []*v
 	queuedWeight := lb.QueuedWeight
 	kvPressureAlpha := lb.KVPressureAlpha
 	kvCriticalFree := lb.KVCriticalFree
+	var waitingMetric string // the queued metric's key in shared
+	if shared != nil && queuedWeight > 0 {
+		waitingMetric = shared.ModelMetricKey(metrics.NumRequestsWaiting)
+	}
 
 	for i, pod := range pods {
 		running := 0.0
@@ -190,7 +194,12 @@ func (r *loadBalanceRouter) scoreWithCounts(ctx *types.RoutingContext, pods []*v
 		}
 		load := running
 		if queuedWeight > 0 {
-			queued := routeutil.GetPodModelMetricsSimpleValue(r.cache, pod.Name, pod.Namespace, ctx.Model, metrics.NumRequestsWaiting)
+			queued := 0.0
+			if shared == nil {
+				queued = routeutil.GetPodModelMetricsSimpleValue(r.cache, pod.Name, pod.Namespace, ctx.Model, metrics.NumRequestsWaiting)
+			} else if record, ok := shared.ModelRecord(i, waitingMetric); ok && record.Value != nil {
+				queued = record.Value.GetSimpleValue()
+			}
 			load += queuedWeight * queued
 		}
 		kvFree := kvFreeFraction(kv.GPU(i))

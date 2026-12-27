@@ -45,10 +45,14 @@ type routingPod struct {
 	modelMetrics *utils.SyncMap[string, MetricRecord]
 }
 
-// ResolveRoutingPods looks up each of pods, and its metrics for model.
+// ResolveRoutingPods looks up each of pods, and its metrics for model. A nil pod gets an
+// untracked entry.
 func (c *Store) ResolveRoutingPods(pods []*v1.Pod, model string) *RoutingPods {
 	p := &RoutingPods{store: c, model: model, entries: make([]routingPod, len(pods))}
 	for i, pod := range pods {
+		if pod == nil {
+			continue
+		}
 		e := &p.entries[i]
 		e.pod = pod
 		e.key = utils.GeneratePodKey(pod.Namespace, pod.Name)

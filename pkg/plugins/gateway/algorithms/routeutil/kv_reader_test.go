@@ -37,10 +37,11 @@ func kvReaderFixture() (*cache.Store, []*v1.Pod) {
 		return &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"}}
 	}
 	usage := func(v float64) metrics.MetricValue { return &metrics.SimpleMetricValue{Value: v} }
-	pods := []*v1.Pod{pod("gpu-only"), pod("gpu-and-cpu"), pod("no-metrics")}
+	pods := []*v1.Pod{pod("gpu-only"), pod("gpu-and-cpu"), pod("no-metrics"), pod("no-value")}
 	store := cache.NewWithPodsModelMetricsForTest(pods, "m1", map[string]map[string]metrics.MetricValue{
 		"gpu-only":    {metrics.KVCacheUsagePerc: usage(0.2)},
 		"gpu-and-cpu": {metrics.KVCacheUsagePerc: usage(0.3), metrics.CPUCacheUsagePerc: usage(0.4)},
+		"no-value":    {metrics.KVCacheUsagePerc: nil, metrics.CPUCacheUsagePerc: nil},
 	})
 	return store, append(pods, pod("untracked"))
 }
@@ -89,6 +90,7 @@ func TestKVReaderMatchesPerPodReads(t *testing.T) {
 					{0.2, true, ""}, {0, true, ""},
 					{0.3, true, ""}, {0.4, true, ""},
 					{0, false, "missing"}, {0, true, ""},
+					{0, false, "invalid"}, {0, false, "invalid"},
 					{0, false, "lookup_error"}, {0, false, "lookup_error"},
 				}, shared)
 			}
@@ -111,7 +113,7 @@ func TestKVReaderSharesLookupsWithinDecision(t *testing.T) {
 	require.Same(t, first, lookup(store, pods))
 	require.Same(t, first, lookup(store, append([]*v1.Pod(nil), pods...)), "same pods in another slice")
 
-	reordered := []*v1.Pod{pods[1], pods[0], pods[2], pods[3]}
+	reordered := []*v1.Pod{pods[1], pods[0], pods[2], pods[3], pods[4]}
 	kv := NewKVReader(ctx, store, reordered, time.Now(), time.Minute)
 	require.NotSame(t, first, kv.shared)
 	value, ok, _ := kv.GPU(0)
