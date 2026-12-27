@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
@@ -42,6 +43,7 @@ import (
 )
 
 func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.RoutingContext, requestID string, req *extProcPb.ProcessingRequest, user utils.User) (*extProcPb.ProcessingResponse, string, bool, int64) {
+	bodyStart := time.Since(routingCtx.RequestTime)
 	var term int64 // Identify the trace window
 
 	requestPath := routingCtx.ReqPath
@@ -203,6 +205,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		klog.InfoS("request_start", "request_id", requestID, "request_path", requestPath, "model", model, "stream", stream)
 	} else {
 		externalFilter := routingCtx.ReqHeaders[HeaderExternalFilter]
+		selectionStart := time.Since(routingCtx.RequestTime)
 		targetPodIP, err := s.selectTargetPod(ctx, routingCtx, candidatePods, externalFilter)
 		if targetPodIP == "" || err != nil {
 			if selectionResponse := buildTargetSelectionErrorResponse(routingCtx, requestID, model, err); selectionResponse != nil {
@@ -230,7 +233,8 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		}
 
 		routingDelay := routingCtx.GetRoutingDelay()
-		if resolved, _ := routing.ResolveExclusiveStrategy(string(routingAlgorithm)); resolved == string(routing.RouterPD) && !routingCtx.PrefillStartTime.IsZero() {
+		resolved, exclusive := routing.ResolveExclusiveStrategy(string(routingAlgorithm))
+		if resolved == string(routing.RouterPD) && !routingCtx.PrefillStartTime.IsZero() {
 			routingDelay = routingCtx.PrefillStartTime.Sub(routingCtx.RequestTime)
 		}
 		if routingCtx.Span != nil {
@@ -246,9 +250,31 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 				attribute.Int64("routing_time_taken_ms", routingDelay.Milliseconds()),
 			)
 		}
-		klog.InfoS("request_start", "request_id", requestID, "request_path", requestPath, "model", model, "stream", stream, "routing_strategy", routingAlgorithm,
-			"resolved_strategy", routingCtx.ResolvedStrategy,
+		fields := make([]any, 0, 38)
+		fields = append(fields, "request_id", requestID, "request_path", requestPath, "model", model, "stream", stream,
+			"routing_strategy", routingAlgorithm, "resolved_strategy", routingCtx.ResolvedStrategy,
 			"target_pod", targetPodName, "target_pod_ip", targetPodIP, "outstanding_requests", request_count, "routing_time_taken", routingDelay)
+		// Exclusive routers have their own phases (e.g. PD ends at prefill start).
+		// Split nested reads and admission out so the stages sum to the original
+		// delay, excluding all work after SetTargetPod.
+		if !exclusive && routingCtx.HasRouted() {
+			t := routingCtx.RoutingTimings
+			fields = append(fields,
+				"routing_before_body", bodyStart,
+				"routing_body", selectionStart-bodyStart,
+				"routing_prepare", t.CandidatesStart-selectionStart,
+				"routing_candidates", t.GateStart-t.CandidatesStart,
+				"routing_counts_read", t.CountsRead,
+				"routing_gate", t.GateEnd-t.GateStart-t.CountsRead,
+				"routing_pick", routingDelay-t.GateEnd-t.Admission,
+				"routing_admission", t.Admission)
+			// This is part of routing_before_body. It includes gRPC and scheduling
+			// time between returning the header response and handling the body.
+			if t.HeaderResponseSent > 0 && t.HeaderResponseSent <= bodyStart {
+				fields = append(fields, "ext_proc_body_wait", bodyStart-t.HeaderResponseSent)
+			}
+		}
+		klog.InfoS("request_start", fields...)
 	}
 
 	needsRollback = false

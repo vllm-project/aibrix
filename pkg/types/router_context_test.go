@@ -300,6 +300,7 @@ func TestRoutingContext_GetRoutingDelay_ResetAndPoolReuse(t *testing.T) {
 
 	ctx.MultiCandidate = true
 	ctx.RespError = true
+	ctx.RoutingTimings.Admission = time.Millisecond
 
 	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "default"}}
 	time.Sleep(time.Millisecond)
@@ -314,6 +315,7 @@ func TestRoutingContext_GetRoutingDelay_ResetAndPoolReuse(t *testing.T) {
 	require.Equal(t, time.Duration(0), ctx.GetRoutingDelay())
 	require.False(t, ctx.MultiCandidate)
 	require.False(t, ctx.RespError)
+	require.Zero(t, ctx.RoutingTimings)
 	ctx.Delete()
 }
 

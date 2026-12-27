@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
@@ -127,7 +128,10 @@ func (s *Server) routeWithEarlyAdmission(routeCtx *types.RoutingContext, router 
 	routeCtx.SetTargetAdmitter(func(pod *v1.Pod) error {
 		routeCtx.ReplicaInflightChecked = true
 		release()
-		if !s.admitReplicaInflight(routeCtx, pod, limit) {
+		start := time.Now()
+		admitted := s.admitReplicaInflight(routeCtx, pod, limit)
+		routeCtx.RoutingTimings.Admission += time.Since(start)
+		if !admitted {
 			return types.ErrTargetReplicaInflightExceeded
 		}
 		admittedPod = pod

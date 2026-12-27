@@ -1074,6 +1074,9 @@ func (s *Server) sendProcessingResponse(srv extProcPb.ExternalProcessor_ProcessS
 		}
 		return err
 	}
+	if st.routerCtx != nil && resp.GetRequestHeaders() != nil {
+		st.routerCtx.RoutingTimings.HeaderResponseSent = time.Since(st.routerCtx.RequestTime)
+	}
 	return nil
 }
 
@@ -1198,6 +1201,8 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 		// empty) so drained excluded pods cannot steal the K/2 ranked slots (#3541), and pass the
 		// cache so the stage skips pods already at the profile's inflight cap before ranking from
 		// memory only; excludeBlacklistedCandidates and the Redis filter below stay authoritative.
+		timings := &routeCtx.RoutingTimings
+		timings.CandidatesStart = time.Since(routeCtx.RequestTime)
 		allReady := readyPods
 		readyBeforeCandidates := len(readyPods)
 		readyPods = selectStageCandidates(routeCtx, s.cache, router, routableSnapshot, readyPods, s.scoutBlacklistFilter())
@@ -1209,6 +1214,8 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 			scope = util.InflightScopeCandidates
 		}
 		readyPods = s.excludeBlacklistedCandidates(routeCtx, router, allReady, readyPods)
+
+		timings.GateStart = time.Since(routeCtx.RequestTime)
 		if readyPods, err = s.narrowToInflightCapacity(routeCtx, readyPods, scope); err != nil {
 			return "", err
 		}
@@ -1222,6 +1229,9 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 		// blacklist excluded are already out of readyPods here, and the gate narrows what is
 		// left from the live counts, exactly as it does without a blacklist.
 		readyPods = routing.ApplyLoadImbalanceGate(routeCtx, s.cache, readyPods)
+		// Either the inflight filter or the gate can populate the snapshot.
+		timings.CountsRead = routeCtx.RunningRequestsReadDuration()
+		timings.GateEnd = time.Since(routeCtx.RequestTime)
 	}
 
 	bypassSingleCandidate := true

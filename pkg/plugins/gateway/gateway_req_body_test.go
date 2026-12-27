@@ -2233,6 +2233,77 @@ func TestHandleRequestBody_RejectPDRouting(t *testing.T) {
 	}
 }
 
+func TestHandleRequestBody_RoutingBreakdown(t *testing.T) {
+	for _, limit := range []int{0, 10} {
+		t.Run(fmt.Sprintf("limit=%d", limit), func(t *testing.T) {
+			logs := captureKlog(t, "0")
+			pods := []*v1.Pod{readyPod("a", "ns", "10.0.0.1"), readyPod("b", "ns", "10.0.0.2"), readyPod("c", "ns", "10.0.0.3")}
+			config := fmt.Sprintf(`{"defaultProfile":"default","profiles":{"default":{"requestsInflight":%d,"routingConfig":{"candidate":{"k":2}}}}}`, limit)
+			for _, pod := range pods {
+				pod.Annotations = map[string]string{constants.ModelAnnoConfig: config}
+			}
+			store := cache.InitWithPods(cache.NewForTest(), pods, "test-model")
+			rm := routingalgorithms.NewRouterManagerWithCache(store)
+			rm.Init()
+			s := &Server{cache: store, routerManager: rm}
+			ctx := types.NewRoutingContext(context.Background(), "", "", "", "breakdown", "")
+			defer ctx.Delete()
+			ctx.RequestTime = ctx.RequestTime.Add(-time.Millisecond)
+			if limit > 0 {
+				srv := &mockProcessServer{ctx: context.Background()}
+				headers := &extProcPb.ProcessingResponse{Response: &extProcPb.ProcessingResponse_RequestHeaders{
+					RequestHeaders: &extProcPb.HeadersResponse{},
+				}}
+				srv.On("Send", headers).Return(nil).Once()
+				require.NoError(t, s.sendProcessingResponse(srv, &processState{routerCtx: ctx}, headers))
+				require.Positive(t, ctx.RoutingTimings.HeaderResponseSent)
+			}
+			ctx.ReqPath = PathCompletions
+			ctx.ReqHeaders[HeaderRoutingStrategy] = "least-request,load-balance,least-kv-cache"
+			req := &extProcPb.ProcessingRequest{
+				Request: &extProcPb.ProcessingRequest_RequestBody{
+					RequestBody: &extProcPb.HttpBody{Body: []byte(`{"model":"test-model","prompt":"hi"}`)},
+				},
+			}
+			resp, _, _, _ := s.HandleRequestBody(context.Background(), ctx, "breakdown", req, utils.User{})
+			require.Nil(t, resp.GetImmediateResponse())
+			_, line, found := strings.Cut(logs(), `"request_start"`)
+			require.True(t, found, logs())
+			line, _, _ = strings.Cut(line, "\n")
+			var total time.Duration
+			for _, field := range []string{
+				"routing_before_body", "routing_body", "routing_prepare", "routing_candidates",
+				"routing_counts_read", "routing_gate", "routing_pick", "routing_admission",
+			} {
+				_, value, found := strings.Cut(line, field+`="`)
+				require.True(t, found, line)
+				raw, _, _ := strings.Cut(value, `"`)
+				d, err := time.ParseDuration(raw)
+				require.NoError(t, err)
+				assert.GreaterOrEqual(t, d, time.Duration(0), field)
+				switch field {
+				case "routing_before_body":
+					assert.GreaterOrEqual(t, d, time.Millisecond)
+					if limit > 0 {
+						wait := d - ctx.RoutingTimings.HeaderResponseSent
+						assert.GreaterOrEqual(t, wait, time.Duration(0))
+						assert.Contains(t, line, `ext_proc_body_wait="`+wait.String()+`"`)
+					} else {
+						assert.NotContains(t, line, "ext_proc_body_wait=")
+					}
+				case "routing_counts_read":
+					assert.Positive(t, d)
+				case "routing_admission":
+					assert.Equal(t, limit > 0, d > 0)
+				}
+				total += d
+			}
+			assert.Equal(t, ctx.GetRoutingDelay(), total)
+			assert.Contains(t, line, `routing_time_taken="`+total.String()+`"`)
+		})
+	}
+}
+
 // The routing time of a PD request ends when its prefill leg starts, because the PD router
 // sends that leg from inside Route. A weighted strategy that resolves to pd must be timed
 // the same way as the bare strategy. Any other strategy keeps the plain routing delay, even
@@ -2289,6 +2360,7 @@ func TestHandleRequestBody_PDRoutingTimeEndsAtPrefillStart(t *testing.T) {
 				want = routingCtx.GetRoutingDelay()
 			}
 			assert.Contains(t, logs(), `routing_time_taken="`+want.String()+`"`)
+			assert.NotContains(t, logs(), "routing_pick=")
 		})
 	}
 }

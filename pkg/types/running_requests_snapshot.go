@@ -17,6 +17,8 @@ limitations under the License.
 package types
 
 import (
+	"time"
+
 	v1 "k8s.io/api/core/v1"
 
 	"github.com/vllm-project/aibrix/pkg/utils"
@@ -34,7 +36,8 @@ import (
 // request) sees either no snapshot or a complete one, without a lock.
 type runningRequestsSnapshot struct {
 	// counts is the first read's result, nil until a read succeeds.
-	counts map[string]int64
+	counts       map[string]int64
+	readDuration time.Duration
 }
 
 // StartRunningRequestsSnapshot makes RunningRequests share the first read until
@@ -77,19 +80,29 @@ func (r *RoutingContext) RunningRequests(pods []*v1.Pod, read func(pods []*v1.Po
 		return read(pods)
 	}
 	if s.counts == nil {
+		start := time.Now()
 		counts, err := read(pods)
 		if err != nil || counts == nil {
 			return counts, err
 		}
 		// Publish only over the snapshot this call started from, so a Stop in the meantime
 		// is not undone.
-		r.runningRequests.CompareAndSwap(s, &runningRequestsSnapshot{counts: counts})
+		r.runningRequests.CompareAndSwap(s, &runningRequestsSnapshot{counts: counts, readDuration: time.Since(start)})
 		return counts, nil
 	}
 	if !s.covers(pods) {
 		return read(pods)
 	}
 	return s.counts, nil
+}
+
+// RunningRequestsReadDuration measures the read that populated the active
+// snapshot. Reuse by the gate and scorers does not add to this duration.
+func (r *RoutingContext) RunningRequestsReadDuration() time.Duration {
+	if s := r.runningRequests.Load(); s != nil {
+		return s.readDuration
+	}
+	return 0
 }
 
 // CachedRunningRequests returns the running-request counts from an active,

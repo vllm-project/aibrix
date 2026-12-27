@@ -209,6 +209,15 @@ func (g *lifecycleGates) reset() {
 	g.traceAdded.Store(statusInitial)
 }
 
+// RoutingTimings records the non-exclusive gateway selection stages.
+// Stage boundaries are offsets from RequestTime, like GetRoutingDelay.
+// CountsRead is included in the gate and Admission in the final pick.
+type RoutingTimings struct {
+	HeaderResponseSent                  time.Duration // zero when no ext_proc header reply was sent
+	CandidatesStart, GateStart, GateEnd time.Duration
+	CountsRead, Admission               time.Duration
+}
+
 // RoutingContext encapsulates the context information required for routing.
 // It can be extended with more fields as needed in the future.
 //
@@ -326,6 +335,7 @@ type RoutingContext struct {
 	RespHeaders map[string]string
 
 	// Timing and tracing.
+	RoutingTimings   RoutingTimings
 	RequestTime      time.Time // Time when the routing context is created.
 	PrefillStartTime time.Time // Time when prefill request is started.
 	PrefillEndTime   time.Time // Time consumed during prefill.
@@ -899,6 +909,7 @@ func (r *RoutingContext) reset(ctx context.Context, algorithms RoutingAlgorithm,
 	r.RespHeaders = map[string]string{}
 
 	// Timing and tracing.
+	r.RoutingTimings = RoutingTimings{}
 	r.RequestTime = time.Now()
 	r.PrefillStartTime = time.Time{}
 	r.PrefillEndTime = time.Time{}
