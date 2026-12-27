@@ -368,6 +368,8 @@ type RoutingContext struct {
 	// decision, shared by every reader in it. Nil outside a decision. See RunningRequests.
 	runningRequests   atomic.Pointer[runningRequestsSnapshot]
 	seededPrefixMatch atomic.Pointer[SeededPrefixMatch]
+	// podLookup shares resolved pods within one routing decision. See PodLookup.
+	podLookup atomic.Pointer[podLookup]
 
 	// prediction is the OutputPredictor gained from cache and the output length sampled
 	// from it. Nil until SetOutputPredictor attaches one: only requests that reach the

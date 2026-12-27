@@ -46,53 +46,15 @@ var rejectionCounters = func() map[string]prometheus.Counter {
 
 var legacyKVCacheWarning sync.Once
 
-// FreshKVUsage reads a KV metric with collection-age validation. Only a missing
+// ReadKVUsage reads a KV metric with collection-age validation. Only a missing
 // CPU metric contributes zero: engines without CPU offload never report it.
 // Callers decide whether an unavailable metric excludes a score or is neutral.
 // A collection completed after now was captured is fresh, not invalid.
-func FreshKVUsage(c cache.Cache, pod *v1.Pod, model, metric string, now time.Time, threshold time.Duration) (float64, bool) {
-	value, ok, _ := ReadKVUsage(c, pod, model, metric, now, threshold)
-	return value, ok
-}
-
-// ReadKVUsage also returns the bounded rejection reason for routing policy decisions.
+// It also returns the bounded rejection reason for routing policy decisions.
 func ReadKVUsage(c cache.Cache, pod *v1.Pod, model, metric string, now time.Time, threshold time.Duration) (float64, bool, string) {
 	if records, ok := c.(cache.MetricRecordCache); ok {
 		record, err := records.GetMetricRecordByPodModel(pod.Name, pod.Namespace, model, metric)
-		reason := ""
-		switch {
-		case err != nil:
-			var missing *cache.MetricNotFoundError
-			if errors.As(err, &missing) {
-				if metric == metrics.CPUCacheUsagePerc {
-					return 0, true, ""
-				}
-				reason = "missing"
-			} else {
-				reason = "lookup_error"
-			}
-		case record.Value == nil || record.Timestamp.IsZero():
-			reason = "invalid"
-		case now.Sub(record.Timestamp) > threshold:
-			reason = "stale"
-		default:
-			return record.Value.GetSimpleValue(), true, ""
-		}
-		// Bound label cardinality even if a caller passes a custom metric name.
-		label := "other"
-		switch metric {
-		case metrics.KVCacheUsagePerc:
-			label = "gpu"
-		case metrics.CPUCacheUsagePerc:
-			label = "cpu"
-		}
-		rejectionCounters[reason+":"+label].Inc()
-		if klog.V(4).Enabled() {
-			klog.V(4).InfoS("KV routing metric unavailable", "pod", klog.KObj(pod),
-				"metric", metric, "reason", reason, "age", now.Sub(record.Timestamp),
-				"threshold", threshold, "error", err)
-		}
-		return 0, false, reason
+		return checkKVRecord(pod, metric, record, err, now, threshold)
 	}
 	// External value-only adapters retain historical semantics, but cannot
 	// enforce freshness. Warn once per process so this degradation is visible.
@@ -111,4 +73,48 @@ func ReadKVUsage(c cache.Cache, pod *v1.Pod, model, metric string, now time.Time
 		return 0, false, "invalid"
 	}
 	return value.GetSimpleValue(), true, ""
+}
+
+// checkKVRecord turns one metric lookup, record or err, into ReadKVUsage's result.
+func checkKVRecord(pod *v1.Pod, metric string, record cache.MetricRecord, err error, now time.Time, threshold time.Duration) (float64, bool, string) {
+	reason := ""
+	switch {
+	case err != nil:
+		var missing *cache.MetricNotFoundError
+		if errors.As(err, &missing) {
+			if metric == metrics.CPUCacheUsagePerc {
+				return 0, true, ""
+			}
+			reason = "missing"
+		} else {
+			reason = "lookup_error"
+		}
+	case record.Value == nil || record.Timestamp.IsZero():
+		reason = "invalid"
+	case now.Sub(record.Timestamp) > threshold:
+		reason = "stale"
+	default:
+		return record.Value.GetSimpleValue(), true, ""
+	}
+	// Bound label cardinality even if a caller passes a custom metric name.
+	label := "other"
+	switch metric {
+	case metrics.KVCacheUsagePerc:
+		label = "gpu"
+	case metrics.CPUCacheUsagePerc:
+		label = "cpu"
+	}
+	rejectionCounters[reason+":"+label].Inc()
+	if klog.V(4).Enabled() {
+		klog.V(4).InfoS("KV routing metric unavailable", "pod", klog.KObj(pod),
+			"metric", metric, "reason", reason, "age", now.Sub(record.Timestamp),
+			"threshold", threshold, "error", err)
+	}
+	return 0, false, reason
+}
+
+// FreshKVUsage is ReadKVUsage without the rejection reason.
+func FreshKVUsage(c cache.Cache, pod *v1.Pod, model, metric string, now time.Time, threshold time.Duration) (float64, bool) {
+	value, ok, _ := ReadKVUsage(c, pod, model, metric, now, threshold)
+	return value, ok
 }

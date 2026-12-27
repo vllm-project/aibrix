@@ -48,7 +48,7 @@ func (r recordReader) GetMetricRecordByPodModel(_, _, _, _ string) (cache.Metric
 	return r.record, r.err
 }
 
-func TestFreshKVUsageDiagnostics(t *testing.T) {
+func TestReadKVUsageDiagnostics(t *testing.T) {
 	state := klog.CaptureState()
 	defer state.Restore()
 	flags := flag.NewFlagSet("freshness", flag.ContinueOnError)
@@ -78,7 +78,7 @@ func TestFreshKVUsageDiagnostics(t *testing.T) {
 			logs.Reset()
 			counter := kvMetricRejections.WithLabelValues(tc.reason, tc.label)
 			before := testutil.ToFloat64(counter)
-			_, ok := FreshKVUsage(recordReader{record: tc.record, err: tc.err}, pod, "model", tc.metric, now, time.Second)
+			_, ok, _ := ReadKVUsage(recordReader{record: tc.record, err: tc.err}, pod, "model", tc.metric, now, time.Second)
 			require.Equal(t, tc.want, ok)
 			klog.Flush()
 			if tc.want {
@@ -94,7 +94,7 @@ func TestFreshKVUsageDiagnostics(t *testing.T) {
 	}
 }
 
-func TestFreshKVUsageWarnsOnceForLegacyAdapter(t *testing.T) {
+func TestReadKVUsageWarnsOnceForLegacyAdapter(t *testing.T) {
 	state := klog.CaptureState()
 	defer state.Restore()
 	legacyKVCacheWarning = sync.Once{}
@@ -106,19 +106,19 @@ func TestFreshKVUsageWarnsOnceForLegacyAdapter(t *testing.T) {
 	valueOnly := struct{ cache.Cache }{cache.NewForTest()}
 	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "missing", Namespace: "ns"}}
 	for i := 0; i < 2; i++ {
-		FreshKVUsage(valueOnly, pod, "model", metrics.KVCacheUsagePerc, time.Now(), time.Second)
+		ReadKVUsage(valueOnly, pod, "model", metrics.KVCacheUsagePerc, time.Now(), time.Second)
 	}
 	klog.Flush()
 	require.Equal(t, 1, strings.Count(logs.String(), "does not implement MetricRecordCache"))
 }
 
-func BenchmarkFreshKVUsageStale(b *testing.B) {
+func BenchmarkReadKVUsageStale(b *testing.B) {
 	now := time.Now()
 	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "ns"}}
 	var reader cache.Cache = recordReader{record: cache.MetricRecord{Value: &metrics.SimpleMetricValue{Value: 0.9}, Timestamp: now.Add(-2 * time.Second)}}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		FreshKVUsage(reader, pod, "model", metrics.KVCacheUsagePerc, now, time.Second)
+		ReadKVUsage(reader, pod, "model", metrics.KVCacheUsagePerc, now, time.Second)
 	}
 }

@@ -134,6 +134,16 @@ var ErrNoRunningRequestsEstimate = errors.New("cache has no in-memory running-re
 // does not provide it. Unlike RequestCounts, it never touches the routing decision's shared
 // counts: an estimate must not be served to a later reader that asked for the exact value.
 func ApproxRunningRequests(c cache.Cache, pods []*v1.Pod) (map[string]int64, bool) {
+	return ApproxRunningRequestsForDecision(nil, c, pods)
+}
+
+// ApproxRunningRequestsForDecision is ApproxRunningRequests with a shared pod lookup.
+// ctx is only used to share the pod lookup with the rest of its routing decision (see
+// ResolvePods), and may be nil.
+func ApproxRunningRequestsForDecision(ctx *types.RoutingContext, c cache.Cache, pods []*v1.Pod) (map[string]int64, bool) {
+	if shared := ResolvePods(ctx, c, pods); shared != nil {
+		return shared.RunningRequestsApprox(), true
+	}
 	provider, ok := c.(cache.ApproxRunningRequestsProvider)
 	if !ok {
 		return nil, false

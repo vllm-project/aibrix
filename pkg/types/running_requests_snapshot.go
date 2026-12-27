@@ -50,15 +50,18 @@ func (r *RoutingContext) StartRunningRequestsSnapshot() {
 	if r == nil {
 		return
 	}
+	r.podLookup.Store(nil)
 	r.runningRequests.Store(&runningRequestsSnapshot{})
 }
 
-// StopRunningRequestsSnapshot drops the shared counts, so later reads see live values again.
+// StopRunningRequestsSnapshot drops the shared counts, and the shared pod lookup (see
+// PodLookup), so later reads see live values again.
 func (r *RoutingContext) StopRunningRequestsSnapshot() {
 	if r == nil {
 		return
 	}
 	r.runningRequests.Store(nil)
+	r.podLookup.Store(nil)
 }
 
 // RunningRequests returns the running-request count of pods, keyed by utils.GeneratePodKey,
