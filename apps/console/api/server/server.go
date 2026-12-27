@@ -190,6 +190,20 @@ func (s *Server) StartGRPC(addr string) error {
 	return s.grpcServer.Serve(lis)
 }
 
+// consoleMetadataPrefix is reserved for metadata that the HTTP gateway itself
+// sets for the gRPC handlers, such as the identity of the signed-in user.
+const consoleMetadataPrefix = "x-aibrix-"
+
+// gatewayHeaderMatcher forwards the same client headers as
+// runtime.DefaultHeaderMatcher, except those that would set console metadata.
+func gatewayHeaderMatcher(header string) (string, bool) {
+	key, ok := runtime.DefaultHeaderMatcher(header)
+	if !ok || strings.HasPrefix(strings.ToLower(key), consoleMetadataPrefix) {
+		return "", false
+	}
+	return key, true
+}
+
 // StartHTTP starts the grpc-gateway HTTP server on the given address,
 // connecting to the gRPC server at grpcAddr.
 func (s *Server) StartHTTP(httpAddr, grpcAddr string) error {
@@ -210,7 +224,7 @@ func (s *Server) StartHTTP(httpAddr, grpcAddr string) error {
 			return nil
 		}
 		return metadata.Pairs(pairs...)
-	}))
+	}), runtime.WithIncomingHeaderMatcher(gatewayHeaderMatcher))
 	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
 
 	// Register all gRPC-gateway handlers
