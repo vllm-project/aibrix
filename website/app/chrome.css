@@ -351,6 +351,10 @@ html:lang(zh) .prose :where(h2, h3, h4):not(:where(.not-prose, .not-prose *)) {
   white-space: nowrap;
 }
 
+.site-github-count:empty {
+  visibility: hidden;
+}
+
 .site-github-link:focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: 2px;

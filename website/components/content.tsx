@@ -1,8 +1,40 @@
 "use client";
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Check, Link2 } from "lucide-react";
+import { copyText } from "./document-text";
 import { useTheme } from "next-themes";
 import { useI18n } from "fumadocs-ui/contexts/i18n";
+
+export function HeadingLink({ id }: { id: string }) {
+  const zh = useI18n().locale === "zh";
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 1800);
+    return () => clearTimeout(timer);
+  }, [copied]);
+
+  const label = copied ? (zh ? "已复制" : "Copied") : (zh ? "复制章节链接" : "Copy section link");
+  const Icon = copied ? Check : Link2;
+  return (
+    <a href={`#${id}`} className="heading-link" title={label} aria-label={label}
+      onClick={async event => {
+        if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        const href = event.currentTarget.href;
+        if (!navigator.clipboard) return;
+        event.preventDefault();
+        try {
+          await navigator.clipboard.writeText(href);
+          setCopied(true);
+        } catch {
+          location.hash = id;
+        }
+      }}>
+      <Icon aria-hidden size={16}/>
+    </a>
+  );
+}
 
 export function CodeBlock({ children, language }: { children: ReactNode; language: string }) {
   const { locale } = useI18n();
@@ -17,7 +49,7 @@ export function CodeBlock({ children, language }: { children: ReactNode; languag
 
   async function copy() {
     try {
-      await navigator.clipboard.writeText(pre.current!.textContent!);
+      await navigator.clipboard.writeText(copyText(pre.current!.textContent!));
       setMessage(zh ? "已复制" : "Copied");
     } catch {
       setMessage(zh ? "请手动复制" : "Select and copy");

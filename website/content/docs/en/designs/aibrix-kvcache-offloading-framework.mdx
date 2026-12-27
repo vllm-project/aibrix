@@ -34,7 +34,7 @@ In the meantime, as LLM deployments scale across multiple engines in the cluster
 
 New KVCache backends can be easily added by implementing the `Connector` interface:
 
-```python
+```python lineNumbers
 @dataclass
 class ConnectorFeature:
     """The features of the kv cache connector.

@@ -18,7 +18,11 @@ The `load-balance` routing strategy addresses this by scoring each replica on it
 
 ### Scoring [#scoring]
 
-<div className="math">`\[\text{score} = \frac{\text{running} + \lambda \cdot \text{queued}}{\text{capacity}^{\beta}} \times \left( 1 + \alpha \, (1 - \text{kvFree})^2 \right)\]`</div>
+$$
+\text{score} =
+\frac{\text{running} + \lambda \cdot \text{queued}}{\text{capacity}^{\beta}}
+\times \left( 1 + \alpha \, (1 - \text{kvFree})^2 \right)
+$$
 
 A lower score is a better routing candidate. The first term normalizes the work already committed to a replica by how quickly that replica can process it. The second term increasingly penalizes a replica as its free KV-cache fraction shrinks. Capacity and load are deliberately kept apart. Capacity is how fast one request runs on the replica, not how many tokens the replica completes: a replica that is sent more requests completes more tokens per second *because* it is busy, not because it is faster.
 

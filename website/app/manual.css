@@ -4,7 +4,7 @@
 }
 #nd-page { min-width:0; }
 .manual { font-size:16px; line-height:1.75; overflow-wrap:anywhere; }
-#nd-page section, .manual [id] { scroll-margin-top:calc(var(--bar) + 70px); }
+#nd-page h1, #nd-page section, .manual [id] { scroll-margin-top:calc(var(--bar) + 70px); }
 .manual :is(h1,h2,h3,h4):not(.guide-cards *) { line-height:1.333; letter-spacing:-.01em; font-weight:500; text-wrap:balance; }
 .manual h2 { font-size:24px; margin:48px 0 24px; }
 .manual h3:not(.not-prose) { font-size:20px; line-height:32px; margin:32px 0 12px; }
@@ -56,8 +56,23 @@
   color:var(--muted-foreground); padding:2px 9px; font-size:12px;
 }
 .manual .copy-code:hover { background:var(--flat-face-hover); }
-.manual .math { overflow:auto; margin:1em 0; }
-.manual .math code { white-space:pre-wrap; }
+.manual .katex-display { overflow-x:auto; padding-block:.4em; }
+.manual .highlight code { display:block; min-width:100%; width:max-content; counter-reset:line; }
+.manual .highlight .line { display:inline-block; width:100%; }
+.manual .highlight code[data-line-numbers] .line::before {
+  counter-increment:line;
+  content:counter(line);
+  display:inline-block;
+  width:3ch;
+  margin-right:1.5ch;
+  text-align:right;
+  color:var(--muted-foreground);
+  user-select:none;
+}
+.manual .highlight .line.highlighted {
+  background:color-mix(in oklab, var(--primary) 12%, transparent);
+  box-shadow:-3px 0 var(--primary);
+}
 .manual pre code { border:0; padding:0; font:inherit; background:none; color:inherit; }
 .manual .highlight code span { color:var(--shiki-light); }
 .dark .manual .highlight code span { color:var(--shiki-dark); }
@@ -73,3 +88,16 @@
 .manual .mermaid { overflow:auto; background:var(--surface); padding:16px; border:1px solid var(--stroke); border-radius:var(--radius-xl); }
 .manual .mermaid svg { margin:auto; }
 .manual figcaption { font-size:.89em; color:var(--muted-foreground); }
+
+:is(.manual, #nd-page) a.heading-link {
+  display:inline-flex;
+  padding:0 .35em;
+  vertical-align:middle;
+  color:var(--primary-text);
+  opacity:0;
+}
+:is(.manual, #nd-page) :is(h1,h2,h3,h4,p,figcaption):hover > a.heading-link,
+:is(.manual, #nd-page) a.heading-link:focus-visible { opacity:1; }
+@media (hover:none) {
+  :is(.manual, #nd-page) a.heading-link { opacity:.7; }
+}

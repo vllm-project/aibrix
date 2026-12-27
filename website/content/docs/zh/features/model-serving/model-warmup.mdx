@@ -73,38 +73,29 @@ custom:
 
 仅镜像示例保持不变，并继续兼容原有的 v1 行为：
 
-<include lang="yaml">../../../../../../samples/modelwarmup/modelwarmup.yaml</include>
+<include lang="yaml" meta="lineNumbers">../../../../../../samples/modelwarmup/modelwarmup.yaml</include>
 
 Continuous 示例会在 Node 加入或被替换时持续覆盖资源池：
 
-<include lang="yaml">../../../../../../samples/modelwarmup/continuous.yaml</include>
+<include lang="yaml" meta="lineNumbers">../../../../../../samples/modelwarmup/continuous.yaml</include>
 
 每个仅预热镜像的条目都必须使用能成功退出且不会启动推理服务的命令。BusyBox 示例使用 `sh -c "exit 0"`。vLLM 示例导入软件包并打印版本号。即使使用 GPU 镜像，这条命令也无需分配 GPU。
 
-{/* Excerpt from samples/modelwarmup/vllm-qwen-warmup.yaml */}
-
-```yaml
-imagePreload:
-  images:
-  - image: vllm/vllm-openai:v0.30.0
-    imagePullPolicy: IfNotPresent
-    command: ["python3", "-c"]
-    args: ["import vllm; print(vllm.__version__)"]
-```
+<include lang="yaml" meta="start-at=imagePreload: end-before=custom: dedent=2">../../../../../../samples/modelwarmup/vllm-qwen-warmup.yaml</include>
 
 创建 ModelWarmup 前，请针对确切的镜像标签或摘要验证该命令；其他引擎和 distroless 镜像可能提供不同的可执行文件。
 
 `model-download.yaml` 仅包含自定义操作。它使用公开的 `aibrix/runtime:v0.8.0` 镜像运行 `aibrix_download`，下载小型公开制品 `sshleifer/tiny-gpt2` 并将其写入节点本地缓存：
 
-<include lang="yaml">../../../../../../samples/modelwarmup/model-download.yaml</include>
+<include lang="yaml" meta="lineNumbers">../../../../../../samples/modelwarmup/model-download.yaml</include>
 
 `node-precheck.yaml` 检查缓存写入权限以及是否至少有 1 GiB 可用空间。`gpu-precheck.yaml` 在设置 `nvidia.com/gpu: "1"` 限制的情况下运行 `nvidia-smi`，因此需要一个装有 NVIDIA device plugin 的 GPU 节点。
 
 另外两个需显式启用的大型示例将真实引擎镜像与 `Qwen/Qwen3-0.6B` 下载组合使用。它们的 init 容器会验证存储可写、磁盘有 10 GiB 可用空间、具有两个 CPU、4 GiB 可用内存，并检查 Hugging Face DNS：
 
-<include lang="yaml">../../../../../../samples/modelwarmup/vllm-qwen-warmup.yaml</include>
+<include lang="yaml" meta="lineNumbers">../../../../../../samples/modelwarmup/vllm-qwen-warmup.yaml</include>
 
-<include lang="yaml">../../../../../../samples/modelwarmup/sglang-qwen-warmup.yaml</include>
+<include lang="yaml" meta="lineNumbers">../../../../../../samples/modelwarmup/sglang-qwen-warmup.yaml</include>
 
 这些示例会预加载固定版本的 vLLM 或 SGLang 镜像，同时由自定义普通容器将模型下载到单独的节点本地缓存。请将选择器限制在预期节点范围内；冒烟测试使用两个节点即可。它们只准备缓存，不会启动推理服务器。应用命令和前提条件请参阅示例目录中的 README。
 
@@ -134,7 +125,7 @@ kubectl -n <namespace> get events \
 
 <span id="id2" />
 
-ModelWarmup 元数据键
+ModelWarmup 元数据键<HeadingLink id="id2" />
 
 | 键 | 对象 | 用途 |
 | --- | --- | --- |

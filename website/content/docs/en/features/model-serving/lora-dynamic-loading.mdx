@@ -336,41 +336,7 @@ Non-Retriable Errors (will fail immediately):
 
 Here’s a production-ready configuration demonstrating load balancing across multiple pods:
 
-{/* Excerpt from samples/adapter/adapter-multi-replica.yaml */}
-
-```yaml
-apiVersion: model.aibrix.ai/v1alpha1
-kind: ModelAdapter
-metadata:
-  name: sample-lora-multi-replica
-  namespace: default
-  labels:
-    model.aibrix.ai/name: "sample-lora-multi-replica"
-    model.aibrix.ai/port: "8000"
-spec:
-  # REQUIRED: Base model that this LoRA adapter extends
-  baseModel: qwen-coder-1-5b-instruct
-
-  # Do not specify the replicas for the adapter
-  # The adapter will be loaded on all pods
-  # Provides high availability and load distribution
-  # replicas: 1
-
-  # Pod selector to identify which pods can host this adapter
-  # Requires pods to have both labels for proper selection
-  podSelector:
-    matchLabels:
-      model.aibrix.ai/name: qwen-coder-1-5b-instruct
-      adapter.model.aibrix.ai/enabled: "true"
-
-  # URL for the LoRA adapter artifact
-  # Using a real Hugging Face model for this example
-  artifactURL: "huggingface://ai-blond/Qwen-Qwen2.5-Coder-1.5B-Instruct-lora"
-
-  # The controller does not read schedulerName. With replicas omitted,
-  # the adapter is loaded on every matching pod, so no scheduler runs.
-  schedulerName: least-adapters
-```
+<include lang="yaml" meta="lines=1-31">../../../../../../samples/adapter/adapter-multi-replica.yaml</include>
 
 <strong>Testing Commands:</strong>
 
@@ -582,7 +548,7 @@ The flag’s default in the binary is off. The install manifest turns it on. To 
 kubectl edit deployment aibrix-controller-manager -n aibrix-system
 ```
 
-```yaml
+```yaml {5}
  args:
  - --leader-elect
  - --health-probe-bind-address=:8081

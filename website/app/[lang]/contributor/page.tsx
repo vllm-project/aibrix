@@ -2,7 +2,7 @@ import Link from "next/link";
 import { Directory } from "../../../components/contributors/directory";
 import { FestiveBackdrop, FestiveScript } from "../../../components/contributors/festive/festive-backdrop";
 import { FestiveToggle } from "../../../components/contributors/festive/festive-toggle";
-import { contributors } from "../../../components/contributors/people";
+import { contributors, revision } from "../../../components/contributors/people";
 import styles from "../../../components/contributors/contributors.module.css";
 
 type Props = { params: Promise<{ lang: string }> };
@@ -33,7 +33,7 @@ export default async function People({ params }: Props) {
         <p className={styles.lead}>{thanks}</p>
         <Directory lang={lang} people={people}/>
         <p className={styles.source}>
-          <a href="https://github.com/vllm-project/aibrix/commit/84bdcd94">84bdcd94</a>
+          <a href={`https://github.com/vllm-project/aibrix/commit/${revision}`}>{revision.slice(0, 8)}</a>
           {" · "}<Link href={`/${lang}/docs/community/contribution/`}>{zh ? "参与贡献" : "Contribute"}</Link>
         </p>
       </main>

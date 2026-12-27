@@ -3,10 +3,11 @@
 import { HomeLayout } from "fumadocs-ui/layouts/home";
 import { RootProvider } from "fumadocs-ui/provider/next";
 import { usePathname, useRouter } from "next/navigation";
-import { lazy, useEffect, type ComponentProps, type ReactNode } from "react";
+import { lazy, type ComponentProps, type ReactNode } from "react";
 import { SiteFooter } from "./site-footer";
 import { Wordmark } from "./wordmark";
 import { ThemeSwitch } from "./theme-switch";
+import { GitHubLink } from "./github-link";
 import { FestiveToggle } from "./contributors/festive/festive-toggle";
 
 const Search = lazy(() => import("./search"));
@@ -29,21 +30,27 @@ const translations = {
   "Search failed(search dialog)": "搜索失败",
 };
 
+function isChinese(path: string) {
+  return path === "/zh" || path.startsWith("/zh/");
+}
+
+export function Html({ children, className }: ComponentProps<"html">) {
+  const lang = isChinese(usePathname()) ? "zh-CN" : "en";
+  return <html lang={lang} suppressHydrationWarning className={className}>{children}</html>;
+}
+
 // Each route already provides its own main landmark.
 function Frame({children}: ComponentProps<"main">) {
   return <div id="nd-home-layout">{children}</div>;
 }
 
-export function Site({children, github, intros}: {children: ReactNode; github: ReactNode; intros: Record<"en" | "zh", string>}) {
+export function Site({children, intros}: {children: ReactNode; intros: Record<"en" | "zh", string>}) {
   const path = usePathname();
   const router = useRouter();
-  const zh = path === "/zh" || path.startsWith("/zh/");
+  const zh = isChinese(path);
   const lang = zh ? "zh" : "en";
   const docs = `/${lang}/docs/`;
   const benchmark = path.startsWith(docs + "features/benchmark/");
-  useEffect(() => {
-    document.documentElement.lang = zh ? "zh-CN" : "en";
-  }, [zh]);
 
   function changeLanguage(next: string) {
     if (next === lang) return;
@@ -76,7 +83,7 @@ export function Site({children, github, intros}: {children: ReactNode; github: R
           ...(path.startsWith(`/${lang}/contributor`) ? [
             {type:"custom" as const, secondary:true, children:<FestiveToggle lang={lang}/>},
           ] : []),
-          {type:"custom",secondary:true,children:github},
+          {type:"custom",secondary:true,children:<GitHubLink/>},
         ]}>
         {children}
         <SiteFooter lang={lang} intro={intros[lang]}/>

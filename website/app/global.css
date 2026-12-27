@@ -1,6 +1,7 @@
 @import "tailwindcss";
 @import "fumadocs-ui/css/shadcn.css";
 @import "fumadocs-ui/css/preset.css";
+@import "katex/dist/katex.min.css";
 @import "./sunbeam.css";
 @import "./chrome.css";
 @import "./manual.css";

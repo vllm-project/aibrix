@@ -55,7 +55,7 @@ If the selected pod is scaled down, evicted, or otherwise unavailable, AIBrix tr
 
 ![Session affinity using the gateway-issued x-session-id](/images/docs/agentic-routing-x-session-id.png)
 
-<figcaption>Session-based routing with x-session-id: the gateway picks a pod on the first request, returns its address as x-session-id, and reuses it for follow-up requests.</figcaption>
+<figcaption>Session-based routing with x-session-id: the gateway picks a pod on the first request, returns its address as x-session-id, and reuses it for follow-up requests.<HeadingLink id="id1" /></figcaption>
 
 <div className="admonition note">
 <p className="admonition-title">Note</p>
@@ -97,7 +97,7 @@ The flow is:
 
 ![Agentic routing using x-aibrix-session-key](/images/docs/agentic-routing-session-key.png)
 
-<figcaption>Agentic routing with x-aibrix-session-key: concurrent tool calls and sub-agent requests sharing one session key are routed to the same pod.</figcaption>
+<figcaption>Agentic routing with x-aibrix-session-key: concurrent tool calls and sub-agent requests sharing one session key are routed to the same pod.<HeadingLink id="id2" /></figcaption>
 
 Unlike `x-session-id`, `x-aibrix-session-key` does not expose the backend address and is not returned in the response. It is entirely owned by the caller.
 

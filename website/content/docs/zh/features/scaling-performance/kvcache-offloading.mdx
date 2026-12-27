@@ -142,7 +142,7 @@ KVCache 卸载将引擎的 KV cache 扩展到 GPU 之外：
 
 部署推理引擎前，请用 `kubectl get pods -n aibrix-system` 和 `kubectl get pods -n envoy-gateway-system` 确认 `envoy-gateway` 和 `aibrix-gateway` 正在运行。其他组件可选。
 
-```console
+```console {5,13,14}
   $ kubectl get pods -n aibrix-system
 
   NAME                                         READY   STATUS    RESTARTS   AGE
@@ -161,7 +161,7 @@ KVCache 卸载将引擎的 KV cache 扩展到 GPU 之外：
 
 接下来用以下 yaml 创建引擎 Deployment：
 
-<include lang="yaml">../../../../../../samples/kvcache/l1cache/vllm.yaml</include>
+<include lang="yaml" meta="lineNumbers {87-88,90-101}">../../../../../../samples/kvcache/l1cache/vllm.yaml</include>
 
 ```console
 $ kubectl apply -f samples/kvcache/l1cache/vllm.yaml
@@ -254,7 +254,7 @@ nd Python dependencies are correctly installed as per the VLLM requirements.\n- 
 
 用以下 yaml 配置部署分布式 KV cache 集群：
 
-<include lang="yaml">../../../../../../samples/kvcache/infinistore/kvcache.yaml</include>
+<include lang="yaml" meta="lineNumbers {45}">../../../../../../samples/kvcache/infinistore/kvcache.yaml</include>
 
 <div className="admonition note">
 <p className="admonition-title">备注</p>
@@ -290,7 +290,7 @@ kvcache-cluster-2                     1/1     Running             0          4s
 
 接下来用以下 yaml 创建引擎 Deployment：
 
-<include lang="yaml">../../../../../../samples/kvcache/infinistore/vllm.yaml</include>
+<include lang="yaml" meta="lineNumbers {95-96,98-120}">../../../../../../samples/kvcache/infinistore/vllm.yaml</include>
 
 ```console
 $ kubectl apply -f samples/kvcache/infinistore/vllm.yaml
@@ -391,7 +391,7 @@ LLM-OpenAI containers or Docker images.\n2. If none found, create a new Dockerfi
 
 要对 AIBrix Offloading Connectors 做 profiling，启动推理引擎前需用以下示例 YAML 启动 profiling 服务：
 
-<include lang="yaml">../../../../../../samples/kvcache/profiling/profiling_svc.yaml</include>
+<include lang="yaml" meta="lineNumbers">../../../../../../samples/kvcache/profiling/profiling_svc.yaml</include>
 
 ```console
 $ kubectl apply -f samples/kvcache/profiling/profiling_svc.yaml

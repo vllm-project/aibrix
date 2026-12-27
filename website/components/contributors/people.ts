@@ -1,7 +1,9 @@
-import directory from "../../.generated/people.json";
+import snapshot from "../../.generated/people.json";
 import { guide } from "../../source";
 import type { Contributor, LanguageKey } from "./types";
 
+const { directory } = snapshot;
+export const revision = snapshot.revision;
 export const logins = directory.map(person => person.login);
 
 function localize(lang: LanguageKey) {

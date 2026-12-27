@@ -2,6 +2,7 @@ import { asMarkdown } from "fumadocs-core/server";
 import { notFound } from "next/navigation";
 import { DocsLayout } from "fumadocs-ui/layouts/docs";
 import { DocsPage, DocsTitle, DocsBody } from "fumadocs-ui/page";
+import { HeadingLink } from "../../../../components/content";
 import { components } from "../../../../components/mdx";
 import { CopyPageButton } from "../../../../components/copy-page";
 import { manuals } from "../../../../source";
@@ -32,6 +33,7 @@ export default async function Page({ params }: Props) {
   const { lang } = route;
   const page = getPage(route);
   const Body = page.body;
+  const titleId = typeof page._exports.titleId === "string" ? page._exports.titleId : "page-title";
   const markdown = await page.getText("processed", {
     components: {
       Cards({ children }) {
@@ -56,7 +58,7 @@ export default async function Page({ params }: Props) {
       <DocsPage toc={page.toc.filter(h => h.depth === 2 || h.depth === 3)} tableOfContent={{header:copyPage}} breadcrumb={{enabled:false}}
         tableOfContentPopover={{footer:copyPage}}
         editOnGithub={{owner:"vllm-project", repo:"aibrix", sha:"main", path:"website/" + page.info.fullPath}}>
-        <DocsTitle>{page.title}</DocsTitle>
+        <DocsTitle id={titleId}>{page.title}<HeadingLink id={titleId}/></DocsTitle>
         <DocsBody>
           <div className="manual"><Body components={components}/></div>
         </DocsBody>

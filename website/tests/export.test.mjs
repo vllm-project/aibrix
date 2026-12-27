@@ -1,19 +1,33 @@
 import assert from "node:assert/strict";
 import { globSync, readFileSync } from "node:fs";
 import { test } from "node:test";
+import { staticClient } from "fumadocs-core/search/client/orama-static";
+import { createDocsSearchClient, resultRows } from "../search.ts";
+import { copyText } from "../components/document-text.ts";
 
 const read = path => readFileSync(path, "utf8");
 const files = new Set(globSync("**/*", { cwd: "out", withFileTypes: true })
   .filter(entry => entry.isFile()).map(entry => entry.parentPath + "/" + entry.name));
 
-test("both languages publish every guide and blog article", () => {
+// Exercise the exported Fumadocs databases through the same client as the browser.
+function serveIndexes(t) {
+  return t.mock.method(globalThis, "fetch", async path => new Response(read("out" + path)));
+}
+
+test("both languages publish every guide and blog article", async t => {
+  serveIndexes(t);
   const paths = lang => globSync("**/*.mdx", { cwd: "content/docs/" + lang }).sort();
   const guides = paths("en");
   assert.ok(guides.length);
   assert.deepEqual(paths("zh"), guides);
   for (const lang of ["en", "zh"]) {
-    const index = JSON.parse(read(`out/${lang}/search.json`));
-    const urls = new Set(index.map(page => page.url));
+    const client = staticClient({
+      from: `/${lang}/search-index.json`,
+      locale: lang,
+      search: { limit: guides.length * 2, groupBy: { properties: ["page_id"], maxResult: 1 } },
+    });
+    const results = await client.search("");
+    const urls = new Set(results.filter(hit => hit.type === "page").map(page => page.url));
     assert.equal(urls.size, guides.length);
     for (const guide of guides) {
       const url = `/${lang}/docs/` + guide.replace(/(^|\/)index\.mdx$/, "$1").replace(/\.mdx$/, "/");
@@ -27,6 +41,74 @@ test("both languages publish every guide and blog article", () => {
   }
 });
 
+test("copying a shell transcript keeps commands, variables and continuation lines", () => {
+  assert.equal(copyText('$ kubectl get svc\nNAME  PORT\naibrix  80\n$ echo "$HOST"\n'), 'kubectl get svc\necho "$HOST"');
+  assert.equal(copyText('  $ kubectl get \\\n    pods\nNAME'), 'kubectl get \\\n    pods');
+  assert.equal(copyText('export HOST="$(hostname)"\necho "$HOST"\n'), 'export HOST="$(hostname)"\necho "$HOST"');
+});
+
+test("native search links to sections and retains code and exact YAML excerpts", async t => {
+  serveIndexes(t);
+  const adapter = read("../samples/adapter/adapter-multi-replica.yaml").split(/\r?\n/).slice(0, 31).join("\n");
+  const warmup = read("../samples/modelwarmup/vllm-qwen-warmup.yaml")
+    .match(/imagePreload:[\s\S]*?(?=\n  custom:)/)[0].replace(/^  /gm, "");
+
+  for (const lang of ["en", "zh"]) {
+    const client = createDocsSearchClient(lang);
+    const docs = `/${lang}/docs/`;
+    const search = async term => resultRows(await client.search(term), term);
+    for (const [query, target] of [
+      ["NODE_PORT", "getting_started/faq/#using-nodeport-or-clusterip-to-expose-the-gateway-api"],
+      ["aibrix-core-crds-v0.8.0.yaml", "getting_started/quickstart/#install-aibrix-components"],
+      [lang === "zh" ? "容量如何学习" : "How Capacity Is Learned", "features/model-serving/heterogeneous-gpu/#how-capacity-is-learned"],
+    ]) {
+      const results = await search(query);
+      assert.equal(results[0].url, docs + target);
+      assert.ok(results.every(row => row.url.startsWith(docs)));
+      const [path, id] = results[0].url.split("#");
+      assert.ok(read("out" + path + "index.html").includes(`id="${id}"`));
+    }
+    const title = lang === "zh" ? "自动扩缩容" : "Autoscaling";
+    assert.equal((await search(title))[0].url, docs + "features/scaling-performance/autoscaling/autoscaling/");
+    const commands = await search("--server-side");
+    assert.ok(commands.some(row => row.url.startsWith(docs + "getting_started/quickstart/")));
+    for (const [query, expected, guide] of [
+      ["schedulerName", adapter, "lora-dynamic-loading"],
+      ["imagePreload", warmup, "model-warmup"],
+    ]) {
+      const hits = await client.search(query);
+      assert.ok(hits.some(hit => hit.url.startsWith(docs + "features/model-serving/" + guide + "/#")
+        && hit.content === expected), guide);
+    }
+  }
+});
+
+test("guides render equations, permalinks and annotated code before hydration", () => {
+  for (const lang of ["en", "zh"]) {
+    const page = slug => read(`out/${lang}/docs/features/${slug}/index.html`).split("<script>self.__next_f.push")[0];
+    const gpu = page("model-serving/heterogeneous-gpu");
+    assert.match(gpu, /class="katex-display".*?<math\b/s);
+    assert.match(gpu, /<h3 id="scoring"[^>]*>[^<]*<a href="#scoring"/);
+    const cache = page("scaling-performance/kvcache-offloading");
+    assert.match(cache, /<code [^>]*data-line-numbers/);
+    assert.match(cache, /class="line highlighted"/);
+  }
+});
+
+test("contributor cards retain their registered number and design across both locales", () => {
+  const registry = JSON.parse(read("data/contributors.json"));
+  const { revision, directory } = JSON.parse(read(".generated/people.json"));
+  assert.ok(directory.length);
+  for (const { id, serial, firstCommit } of directory) {
+    assert.match(serial, /^\d{4,}$/);
+    assert.deepEqual(registry[Number(serial) - 1], { id, firstCommit });
+  }
+  for (const lang of ["en", "zh"]) {
+    const html = read(`out/${lang}/contributor/index.html`);
+    assert.ok(html.includes(`https://github.com/vllm-project/aibrix/commit/${revision}`));
+  }
+});
+
 test("internal links, anchors and assets resolve in the static export", () => {
   const anchors = new Map();
   const links = [];
@@ -34,6 +116,8 @@ test("internal links, anchors and assets resolve in the static export", () => {
     if (!file.endsWith("/index.html")) continue;
     const route = file.slice(3, -"index.html".length);
     const html = read(file).replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, "");
+    const lang = route.startsWith("/zh/") ? "zh-CN" : "en";
+    assert.ok(html.includes(`<html lang="${lang}"`), route);
     anchors.set(route, new Set(Array.from(html.matchAll(/\sid="([^"]+)"/g), m => m[1])));
     for (const [, target] of html.matchAll(/<(?:a|img|video|source|link)\b[^>]*?\s(?:href|src)="([^"]+)"/g)) {
       const url = new URL(target, "https://site.test" + route);

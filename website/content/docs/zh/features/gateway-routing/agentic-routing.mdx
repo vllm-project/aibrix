@@ -55,7 +55,7 @@ AIBrix 支持两种维持会话亲和性的方式：
 
 ![使用网关签发的 x-session-id 实现会话亲和性](/images/docs/agentic-routing-x-session-id.png)
 
-<figcaption>使用 x-session-id 的会话路由：网关在第一个请求中选择一个 Pod，将其地址作为 x-session-id 返回，并在后续请求中复用该地址。</figcaption>
+<figcaption>使用 x-session-id 的会话路由：网关在第一个请求中选择一个 Pod，将其地址作为 x-session-id 返回，并在后续请求中复用该地址。<HeadingLink id="id1" /></figcaption>
 
 <div className="admonition note">
 <p className="admonition-title">备注</p>
@@ -97,7 +97,7 @@ x-aibrix-session-key: agent-run-8f3c2a
 
 ![使用 x-aibrix-session-key 的智能体路由](/images/docs/agentic-routing-session-key.png)
 
-<figcaption>使用 x-aibrix-session-key 的智能体路由：共享同一会话键的并发工具调用和子智能体请求会被路由到同一个 Pod。</figcaption>
+<figcaption>使用 x-aibrix-session-key 的智能体路由：共享同一会话键的并发工具调用和子智能体请求会被路由到同一个 Pod。<HeadingLink id="id2" /></figcaption>
 
 与 `x-session-id` 不同，`x-aibrix-session-key` 不会暴露后端地址，也不会在响应中返回。它完全由调用方管理。
 

@@ -18,7 +18,11 @@ title: "异构 GPU 推理"
 
 ### 打分 [#scoring]
 
-<div className="math">`\[\text{score} = \frac{\text{running} + \lambda \cdot \text{queued}}{\text{capacity}^{\beta}} \times \left( 1 + \alpha \, (1 - \text{kvFree})^2 \right)\]`</div>
+$$
+\text{score} =
+\frac{\text{running} + \lambda \cdot \text{queued}}{\text{capacity}^{\beta}}
+\times \left( 1 + \alpha \, (1 - \text{kvFree})^2 \right)
+$$
 
 得分越低，越适合作为路由候选。第一项用副本处理工作的速度，对已分配给该副本的工作量做归一化。第二项则随着副本空闲 KV cache 比例的下降而逐渐加大惩罚。容量与负载被有意分开。容量指单个请求在副本上运行的速度，而不是副本完成的 token 数量：获得更多请求的副本每秒完成更多 token，是 <em>因为</em> 它繁忙，而不是因为它更快。
 

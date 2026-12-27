@@ -73,38 +73,29 @@ Container names must be unique across generated image containers and custom cont
 
 The image-only sample is unchanged and remains compatible with the original v1 behavior:
 
-<include lang="yaml">../../../../../../samples/modelwarmup/modelwarmup.yaml</include>
+<include lang="yaml" meta="lineNumbers">../../../../../../samples/modelwarmup/modelwarmup.yaml</include>
 
 The Continuous sample keeps a resource pool covered as Nodes join or are replaced:
 
-<include lang="yaml">../../../../../../samples/modelwarmup/continuous.yaml</include>
+<include lang="yaml" meta="lineNumbers">../../../../../../samples/modelwarmup/continuous.yaml</include>
 
 Each image-only entry must use a command that exits successfully without starting the inference server. The BusyBox sample uses `sh -c "exit 0"`. The vLLM sample imports the package and prints its version. This works without a GPU allocation, even when the image targets GPUs.
 
-{/* Excerpt from samples/modelwarmup/vllm-qwen-warmup.yaml */}
-
-```yaml
-imagePreload:
-  images:
-  - image: vllm/vllm-openai:v0.30.0
-    imagePullPolicy: IfNotPresent
-    command: ["python3", "-c"]
-    args: ["import vllm; print(vllm.__version__)"]
-```
+<include lang="yaml" meta="start-at=imagePreload: end-before=custom: dedent=2">../../../../../../samples/modelwarmup/vllm-qwen-warmup.yaml</include>
 
 Verify the command against the exact image tag or digest before creating a ModelWarmup; other engines and distroless images may expose different binaries.
 
 `model-download.yaml` is custom-only. It uses the public `aibrix/runtime:v0.8.0` image to run `aibrix_download` for the small public `sshleifer/tiny-gpt2` artifact and writes it to a node-local cache:
 
-<include lang="yaml">../../../../../../samples/modelwarmup/model-download.yaml</include>
+<include lang="yaml" meta="lineNumbers">../../../../../../samples/modelwarmup/model-download.yaml</include>
 
 `node-precheck.yaml` checks cache write access and at least 1 GiB free space. `gpu-precheck.yaml` runs `nvidia-smi` with an `nvidia.com/gpu: "1"` limit and therefore requires a GPU node with the NVIDIA device plugin.
 
 Two large, opt-in examples combine real engine images with a `Qwen/Qwen3-0.6B` download. Their init containers verify writable storage, 10 GiB free disk, two CPUs, 4 GiB available memory, and Hugging Face DNS:
 
-<include lang="yaml">../../../../../../samples/modelwarmup/vllm-qwen-warmup.yaml</include>
+<include lang="yaml" meta="lineNumbers">../../../../../../samples/modelwarmup/vllm-qwen-warmup.yaml</include>
 
-<include lang="yaml">../../../../../../samples/modelwarmup/sglang-qwen-warmup.yaml</include>
+<include lang="yaml" meta="lineNumbers">../../../../../../samples/modelwarmup/sglang-qwen-warmup.yaml</include>
 
 The examples preload pinned vLLM or SGLang images while the custom regular container downloads the model into a separate node-local cache. Restrict the selector to the intended nodes; two nodes are sufficient for a smoke test. They prepare caches only and do not start an inference server. See the sample directory README for apply commands and prerequisites.
 
@@ -134,7 +125,7 @@ The bundled cache samples use `hostPath` at `/var/lib/aibrix/models` with `Direc
 
 <span id="id2" />
 
-ModelWarmup metadata keys
+ModelWarmup metadata keys<HeadingLink id="id2" />
 
 | Key | Object | Purpose |
 | --- | --- | --- |

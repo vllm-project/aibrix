@@ -9,9 +9,11 @@
   },
   "dependencies": {
     "@astrafoundry/design": "0.2.1",
+    "@shikijs/transformers": "4.8.2",
     "fumadocs-core": "16.17.10",
     "fumadocs-mdx": "15.4.10",
     "fumadocs-ui": "npm:@fumadocs/base-ui@16.17.10",
+    "katex": "0.16.47",
     "lucide-react": "^1.0.0",
     "mermaid": "^11.12.0",
     "motion": "13.5.1",
@@ -19,16 +21,21 @@
     "next-themes": "^0.4.6",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
+    "rehype-katex": "7.0.1",
+    "remark-math": "6.0.0",
     "simple-icons": "^16.41.0",
+    "unist-util-visit": "5.2.0",
     "zod": "4.6.7"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4.1.0",
+    "@types/mdast": "4.0.4",
     "@types/node": "^24",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "tailwindcss": "^4.1.0",
-    "typescript": "^5.9.0"
+    "typescript": "^5.9.0",
+    "vfile": "6.0.3"
   },
   "type": "module",
   "engines": {

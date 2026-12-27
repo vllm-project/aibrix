@@ -142,7 +142,7 @@ We use a customized version of vLLM integrated with *AIBrix Offloading Connector
 
 Before deploying the inference engine, please use `kubectl get pods -n aibrix-system` and `kubectl get pods -n envoy-gateway-system` to ensure `envoy-gateway` and `aibrix-gateway` are running. Other components are optional.
 
-```console
+```console {5,13,14}
   $ kubectl get pods -n aibrix-system
 
   NAME                                         READY   STATUS    RESTARTS   AGE
@@ -161,7 +161,7 @@ Before deploying the inference engine, please use `kubectl get pods -n aibrix-sy
 
 Now let’s use the following yaml to create an engine deployment:
 
-<include lang="yaml">../../../../../../samples/kvcache/l1cache/vllm.yaml</include>
+<include lang="yaml" meta="lineNumbers {87-88,90-101}">../../../../../../samples/kvcache/l1cache/vllm.yaml</include>
 
 ```console
 $ kubectl apply -f samples/kvcache/l1cache/vllm.yaml
@@ -254,7 +254,7 @@ nd Python dependencies are correctly installed as per the VLLM requirements.\n- 
 
 let’s deploy the distributed KV cache cluster with the following yaml configuration:
 
-<include lang="yaml">../../../../../../samples/kvcache/infinistore/kvcache.yaml</include>
+<include lang="yaml" meta="lineNumbers {45}">../../../../../../samples/kvcache/infinistore/kvcache.yaml</include>
 
 <div className="admonition note">
 <p className="admonition-title">Note</p>
@@ -290,7 +290,7 @@ kvcache-cluster-2                     1/1     Running             0          4s
 
 Now let’s use the following yaml to create an engine deployment:
 
-<include lang="yaml">../../../../../../samples/kvcache/infinistore/vllm.yaml</include>
+<include lang="yaml" meta="lineNumbers {95-96,98-120}">../../../../../../samples/kvcache/infinistore/vllm.yaml</include>
 
 ```console
 $ kubectl apply -f samples/kvcache/infinistore/vllm.yaml
@@ -391,7 +391,7 @@ LLM-OpenAI containers or Docker images.\n2. If none found, create a new Dockerfi
 
 To profile the AIBrix Offloading Connectors, before launching the inference engines, you need to start the profiling service with the following sample YAML file:
 
-<include lang="yaml">../../../../../../samples/kvcache/profiling/profiling_svc.yaml</include>
+<include lang="yaml" meta="lineNumbers">../../../../../../samples/kvcache/profiling/profiling_svc.yaml</include>
 
 ```console
 $ kubectl apply -f samples/kvcache/profiling/profiling_svc.yaml

@@ -14,6 +14,15 @@ Keep shared illustrations in `website/public/images/docs/` and downloads in
 `website/public/files/`. Reference public assets from the site root.
 Use `<include lang="yaml">relative/path/to/sample.yaml</include>` to display
 a repository example directly. Resolve the path relative to the MDX file.
+Use `meta="lines=1-31"` to include a range of lines, or
+`meta="start-at=imagePreload: end-before=custom: dedent=2"` to extract a
+section between two markers and remove two leading spaces. The build fails
+if the range or markers do not match the file.
+
+Add `lineNumbers {2,4-6}` after the language on a code fence or in an
+include's `meta` attribute to number lines and highlight specific ones.
+In shell transcripts, prefix commands with `$ ` so the copy button skips
+the output. Use `$$` on separate lines around display equations.
 
 ## Blog
 
@@ -31,8 +40,17 @@ in this repository.
 ## Local preview and verification
 
 Use Node.js 24, npm, a full Git checkout and an authenticated GitHub CLI.
-The contributor script reads Git history and caches GitHub account data
-and the star count in `website/.generated/`. CI uses a read-only `GH_TOKEN`.
+CI uses a read-only `GH_TOKEN`. Each build resolves the latest commit on
+`vllm-project/aibrix`'s `main` branch and fetches missing Git history.
+The first page of authors is always refreshed. Older commit associations
+are cached in `website/.generated/` for up to 24 hours.
+
+Keep [the contributor registry](../website/data/contributors.json) in its
+original order. Each row reserves a card number and records the GitHub user
+ID and first commit used to draw the card. Commit newly appended rows with
+your changes so clean builds retain those assignments. CI does not push them.
+
+The browser loads the GitHub star count from Shields.io once per page session.
 
 Run from the repository root.
 
