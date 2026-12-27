@@ -1,6 +1,6 @@
 # Scale the vLLM-Omni Talker role with KPA
 
-This example scales the Talker role of the [Qwen2.5-Omni-3B StormService](../stormservice/README.md) on its own queue. Use AIBrix v0.8.0 or later and a node with four allocatable GPU resources for the three initial workers and the extra Talker replica.
+This example scales the Talker role of the [Qwen2.5-Omni-3B StormService](../stormservice/README.md) on its own queue. Use AIBrix with StormService Gateway support and a node with four allocatable GPU resources for the three initial workers and the extra Talker replica.
 
 The overlay enables scheduler statistics on the headless Talker and sets its `max_num_seqs` to 1 so the load below creates a backlog. The metrics Service reads the Head's `vllm:num_requests_waiting{stage="1"}` samples and publishes their sum as one external gauge. KPA scales the `talker` role on that gauge, with a range of one to two replicas.
 
@@ -15,7 +15,6 @@ BASE_SAMPLE=samples/vllm-omni/stormservice
 SAMPLE=samples/vllm-omni/autoscaling
 
 kubectl apply -k "$SAMPLE"
-kubectl apply -f "$BASE_SAMPLE/gateway.yaml"
 kubectl -n default wait --for=create pod \
   -l storm-service-name=qwen2-5-omni-stages,role-name=thinker --timeout=2m
 kubectl -n default wait --for=condition=Ready pod \
@@ -77,6 +76,5 @@ In the live vLLM-Omni v0.32.0 run, the Head kept the removed Talker's metric ser
 
 ```bash
 kubectl delete -f "$SAMPLE/podautoscaler.yaml"
-kubectl delete -f "$BASE_SAMPLE/gateway.yaml"
 kubectl delete -k "$SAMPLE"
 ```

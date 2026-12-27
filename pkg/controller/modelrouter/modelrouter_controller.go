@@ -47,12 +47,14 @@ import (
 	orchestrationv1alpha1 "github.com/vllm-project/aibrix/api/orchestration/v1alpha1"
 	"github.com/vllm-project/aibrix/pkg/config"
 	"github.com/vllm-project/aibrix/pkg/constants"
+	controllerconstants "github.com/vllm-project/aibrix/pkg/controller/constants"
 	"github.com/vllm-project/aibrix/pkg/utils"
 )
 
 const (
 	// TODO (varun): cleanup model related identifiers and establish common consensus
 	modelHeaderIdentifier = "model"
+	routeManagedLabel     = "model.aibrix.ai/managed-route"
 	modelPortIdentifier   = constants.ModelLabelPort
 
 	defaultModelServingPort = 8000
@@ -176,6 +178,10 @@ func Add(mgr manager.Manager, runtimeConfig config.RuntimeConfig) error {
 		return err
 	}
 
+	if err := modelRouter.watchStormServices(mgr); err != nil {
+		return err
+	}
+
 	// add dynamic informer for all workloads
 	for _, gvk := range watchedWorkloads {
 		exists, err := utils.GVKCheckExists(mgr.GetConfig(), gvk)
@@ -208,6 +214,7 @@ type ModelRouter struct {
 	// the manager client reads unstructured objects from the API server.
 	cacheReader    client.Reader
 	resyncInterval time.Duration
+	stormChanges   chan struct{}
 	// workloadGVKs are the optional workload kinds whose informers were registered.
 	workloadGVKs []schema.GroupVersionKind
 	// routeMu serializes route deletion with the resync's create step, so the
@@ -365,6 +372,12 @@ func (m *ModelRouter) createHTTPRoute(namespace string, labels map[string]string
 		klog.Infof("please ensure %s is configured, default port %d will be used", modelPortIdentifier, defaultModelServingPort)
 	}
 	httpRoute := m.buildHTTPRoute(namespace, modelName, labels, annotations)
+	// Mark new routes so a StormService can take over from another workload
+	// without adopting an unrelated HTTPRoute with the same name.
+	if httpRoute.Labels == nil {
+		httpRoute.Labels = map[string]string{}
+	}
+	httpRoute.Labels[routeManagedLabel] = "true"
 
 	err := m.Create(context.Background(), httpRoute)
 	if err != nil {
@@ -518,6 +531,32 @@ func (m *ModelRouter) deleteHTTPRoute(namespace string, labels, annotations map[
 		return
 	}
 
+	// A StormService can share the route across namespaces, but it has
+	// a separate Service-scoped grant. Release the legacy grant independently.
+	var storms orchestrationv1alpha1.StormServiceList
+	if err := m.List(ctx, &storms); err != nil {
+		klog.ErrorS(err, "Failed to check StormService routes", "model", modelName)
+		return
+	}
+	for i := range storms.Items {
+		ss := &storms.Items[i]
+		if name, ok := constants.ModelNameFromMetadata(ss.Labels, ss.Annotations); !ok || name != modelName {
+			continue
+		}
+		desired, err := m.stormRoute(ctx, ss, modelName)
+		if err != nil {
+			klog.ErrorS(err, "Failed to check StormService backend")
+			return
+		}
+		if desired != nil {
+			m.signalStormChange(ss)
+			if m.gatewayNamespace() != namespace {
+				_ = m.deleteReferenceGrant(ctx, namespace, hasAnyModel)
+			}
+			return
+		}
+	}
+
 	httpRoute := gatewayv1.HTTPRoute{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      utils.ModelRouterName(modelName),
@@ -662,12 +701,13 @@ func (m *ModelRouter) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ticker.C:
-			if err := m.ensureHTTPRoutes(ctx); err != nil {
-				klog.ErrorS(err, "Failed to resync model httproutes")
-			}
+		case <-m.stormChanges:
 		case <-ctx.Done():
 			klog.Info("context done, stopping model httproute resync")
 			return
+		}
+		if err := m.ensureHTTPRoutes(ctx); err != nil {
+			klog.ErrorS(err, "Failed to resync model httproutes")
 		}
 	}
 }
@@ -701,6 +741,16 @@ func (m *ModelRouter) ensureHTTPRoutes(ctx context.Context) error {
 		workloads = append(workloads, &fleetList.Items[i])
 	}
 
+	var storms orchestrationv1alpha1.StormServiceList
+	if err := m.List(ctx, &storms); err != nil {
+		return fmt.Errorf("failed to list StormServices: %w", err)
+	}
+	for i := range storms.Items {
+		if storms.Items[i].Annotations[controllerconstants.RoleServicesAnnotationKey] != "" {
+			workloads = append(workloads, &storms.Items[i])
+		}
+	}
+
 	for _, gvk := range m.workloadGVKs {
 		list := &unstructured.UnstructuredList{}
 		list.SetGroupVersionKind(gvk.GroupVersion().WithKind(gvk.Kind + "List"))
@@ -725,7 +775,8 @@ func (m *ModelRouter) ensureHTTPRoutes(ctx context.Context) error {
 		return workloads[i].GetName() < workloads[j].GetName()
 	})
 
-	checked := make(map[string]struct{})
+	routes := make(map[client.ObjectKey]bool)
+	grants := make(map[client.ObjectKey]bool)
 	for _, workload := range workloads {
 		if workload.GetDeletionTimestamp() != nil {
 			continue
@@ -734,14 +785,20 @@ func (m *ModelRouter) ensureHTTPRoutes(ctx context.Context) error {
 		if !ok {
 			continue
 		}
-		if _, ok := checked[modelName]; ok {
+		key := client.ObjectKey{Namespace: m.gatewayNamespace(), Name: utils.ModelRouterName(modelName)}
+		if routes[key] {
 			continue
 		}
-		if m.ensureHTTPRouteForWorkload(ctx, workload, modelName) {
-			checked[modelName] = struct{}{}
+		selected, err := m.ensureHTTPRouteForWorkload(ctx, workload, modelName, grants)
+		if err != nil {
+			klog.ErrorS(err, "Failed to reconcile model route", "model", modelName)
+			// Keep the current route on transient read errors and reconcile other models.
+			routes[key] = true
+			continue
 		}
+		routes[key] = selected
 	}
-	return nil
+	return m.pruneStormResources(ctx, routes, grants)
 }
 
 // ensureHTTPRouteForWorkload creates or updates the model's HTTPRoute if
@@ -753,45 +810,75 @@ func (m *ModelRouter) ensureHTTPRoutes(ctx context.Context) error {
 // window: the informer updates its cache before calling DeleteFunc, so either
 // the re-read sees the deletion, or the route is created first and the pending
 // DeleteFunc removes it once the lock is released.
-func (m *ModelRouter) ensureHTTPRouteForWorkload(ctx context.Context, workload client.Object, modelName string) bool {
+func (m *ModelRouter) ensureHTTPRouteForWorkload(ctx context.Context, workload client.Object, modelName string, grants map[client.ObjectKey]bool) (bool, error) {
 	m.routeMu.Lock()
 	defer m.routeMu.Unlock()
-
 	current, err := m.getWorkload(ctx, workload)
 	if err != nil {
-		if !apierrors.IsNotFound(err) {
-			klog.ErrorS(err, "Failed to get model workload",
-				"namespace", workload.GetNamespace(), "name", workload.GetName())
-		}
-		return false
+		return false, client.IgnoreNotFound(err)
 	}
 	if current.GetDeletionTimestamp() != nil {
-		return false
+		return false, nil
 	}
 	if name, ok := constants.ModelNameFromMetadata(current.GetLabels(), current.GetAnnotations()); !ok || name != modelName {
-		return false
+		return false, nil
 	}
 
+	var desired *gatewayv1.HTTPRoute
+	ss, isStorm := current.(*orchestrationv1alpha1.StormService)
+	if isStorm {
+		desired, err = m.stormRoute(ctx, ss, modelName)
+		if err != nil || desired == nil {
+			return false, err
+		}
+	} else {
+		desired = m.buildHTTPRoute(current.GetNamespace(), modelName, current.GetLabels(), current.GetAnnotations())
+	}
 	var route gatewayv1.HTTPRoute
-	key := client.ObjectKey{Namespace: m.gatewayNamespace(), Name: utils.ModelRouterName(modelName)}
+	key := client.ObjectKeyFromObject(desired)
 	err = m.Get(ctx, key, &route)
-	if err == nil {
-		m.updateHTTPRouteIfStale(ctx, &route, m.buildHTTPRoute(current.GetNamespace(), modelName, current.GetLabels(), current.GetAnnotations()))
-		return true
+	if err != nil && !apierrors.IsNotFound(err) {
+		return false, err
 	}
-	if !apierrors.IsNotFound(err) {
-		klog.ErrorS(err, "Failed to get httproute", "model", modelName)
-		return true
+	if isStorm && err == nil && route.Labels[stormGatewayLabel] != m.gatewayNamespace() && route.Labels[routeManagedLabel] != "true" {
+		return false, fmt.Errorf("refusing to adopt unmanaged HTTPRoute %s", key)
 	}
-	klog.InfoS("httproute is missing, recreating it", "model", modelName, "namespace", current.GetNamespace())
-	m.createHTTPRoute(current.GetNamespace(), current.GetLabels(), current.GetAnnotations())
-	return true
+	if isStorm && ss.Namespace != m.gatewayNamespace() {
+		name := desired.Spec.Rules[0].BackendRefs[0].Name
+		grantKey := client.ObjectKey{Namespace: ss.Namespace, Name: "storm-" + m.gatewayNamespace() + "-" + string(name)}
+		grants[grantKey] = true
+		if grantErr := m.ensureStormGrant(ctx, grantKey, name); grantErr != nil {
+			return false, grantErr
+		}
+	}
+	if apierrors.IsNotFound(err) {
+		if isStorm {
+			return true, client.IgnoreAlreadyExists(m.Create(ctx, desired))
+		}
+		m.createHTTPRoute(current.GetNamespace(), current.GetLabels(), current.GetAnnotations())
+	} else {
+		if !isStorm && route.Labels[stormGatewayLabel] != "" && current.GetNamespace() != m.gatewayNamespace() {
+			m.createReferenceGrant(current.GetNamespace())
+		}
+		m.updateHTTPRouteIfStale(ctx, &route, desired)
+	}
+	return true, nil
 }
 
 // updateHTTPRouteIfStale rewrites an existing route whose spec no longer matches
 // its workload, e.g. after an upgrade adds model paths or the port label changes.
 func (m *ModelRouter) updateHTTPRouteIfStale(ctx context.Context, route, desired *gatewayv1.HTTPRoute) {
-	if httpRouteSpecMatches(route, desired) {
+	if route.Labels[stormGatewayLabel] != desired.Labels[stormGatewayLabel] {
+		if desired.Labels[stormGatewayLabel] == "" {
+			delete(route.Labels, stormGatewayLabel)
+			route.Labels[routeManagedLabel] = "true"
+		} else {
+			if route.Labels == nil {
+				route.Labels = map[string]string{}
+			}
+			route.Labels[stormGatewayLabel] = desired.Labels[stormGatewayLabel]
+		}
+	} else if httpRouteSpecMatches(route, desired) {
 		return
 	}
 	route.Spec.ParentRefs = desired.Spec.ParentRefs
@@ -843,6 +930,8 @@ func (m *ModelRouter) getWorkload(ctx context.Context, workload client.Object) (
 		current = &appsv1.Deployment{}
 	case *modelv1alpha1.ModelAdapter:
 		current = &modelv1alpha1.ModelAdapter{}
+	case *orchestrationv1alpha1.StormService:
+		current = &orchestrationv1alpha1.StormService{}
 	case *orchestrationv1alpha1.RayClusterFleet:
 		current = &orchestrationv1alpha1.RayClusterFleet{}
 	case *unstructured.Unstructured:

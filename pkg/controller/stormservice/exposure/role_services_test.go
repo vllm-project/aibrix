@@ -97,7 +97,7 @@ func TestParse(t *testing.T) {
 		},
 		{
 			name:    "unknown field is rejected",
-			ss:      newStormService(testStormServiceName, `[{"role": "thinker", "port": 8000, "gateway": true}]`, "thinker"),
+			ss:      newStormService(testStormServiceName, `[{"role": "thinker", "port": 8000, "gatewy": true}]`, "thinker"),
 			wantErr: "unknown field",
 		},
 		{

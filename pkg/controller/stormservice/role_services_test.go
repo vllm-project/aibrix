@@ -215,7 +215,7 @@ func TestSyncRoleServicesKeepsHeadlessWithInheritedManagedByLabel(t *testing.T) 
 }
 
 func TestSyncRoleServicesInvalidAnnotationKeepsExistingServices(t *testing.T) {
-	stormService := newRoleServiceTestStormService(`[{"role": "thinker", "port": 8000, "gateway": true}]`, "thinker")
+	stormService := newRoleServiceTestStormService(`[{"role": "thinker", "port": 8000, "gatewy": true}]`, "thinker")
 	existing := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-stormservice-thinker",
@@ -319,4 +319,21 @@ func TestSyncRoleServicesSkipsUnownedService(t *testing.T) {
 	event := <-recorder.Events
 	assert.Contains(t, event, corev1.EventTypeWarning)
 	assert.Contains(t, event, "not controlled by this StormService")
+}
+
+func TestRoleServicesExcludeInferredRollingUpdates(t *testing.T) {
+	ss := newRoleServiceTestStormService(`[{"role":"thinker","port":8000,"gateway":true}]`, "thinker")
+	ss.Spec.Mode = ""
+	ss.Spec.Replicas = ptr.To(int32(1))
+	r, _ := newRoleServiceTestReconciler(t, ss)
+	for _, tc := range []struct {
+		strategy orchestrationv1alpha1.StormServiceUpdateStrategyType
+		want     int
+	}{
+		{"", 0}, {orchestrationv1alpha1.InPlaceUpdateStormServiceStrategyType, 1}, {orchestrationv1alpha1.RollingUpdateStormServiceStrategyType, 0},
+	} {
+		ss.Spec.UpdateStrategy.Type = tc.strategy
+		require.NoError(t, r.syncRoleServices(context.Background(), ss))
+		require.Len(t, listRoleServices(t, r, ss.Namespace), tc.want)
+	}
 }
