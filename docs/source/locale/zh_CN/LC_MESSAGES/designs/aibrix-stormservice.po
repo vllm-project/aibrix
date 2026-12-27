@@ -211,12 +211,12 @@ msgid ""
 msgstr "**角色独立扩缩** ：每个角色可按其负载与需求独立扩缩。"
 
 #: ../../source/designs/aibrix-stormservice.rst:70
-msgid "Services created from the ``stormservice.orchestration.aibrix.ai/role-services`` annotation select Pods by StormService name and role name. If you omit ``spec.mode`` and use ``RollingUpdate``, the same Service can select Pods from both the old and new RoleSets during a rollout, even with ``spec.replicas: 1``."
-msgstr "通过 ``stormservice.orchestration.aibrix.ai/role-services`` 注解创建的 Service 按 StormService 名称和角色名称选择 Pod。如果省略 ``spec.mode`` 并使用 ``RollingUpdate``，即使设置了 ``spec.replicas: 1``，同一个 Service 在滚动更新期间也可能同时选中新旧两个 RoleSet 中的 Pod。"
+msgid "The ``stormservice.orchestration.aibrix.ai/role-services`` annotation still creates internal Services in inferred Pooled mode. With rolling updates, a Service can select Pods from two revisions. Set ``spec.mode: Pooled`` before enabling Gateway access to keep the master DNS name and update a single RoleSet in place. Gateway routing also supports inferred Pooled mode with ``InPlaceUpdate``."
+msgstr "``stormservice.orchestration.aibrix.ai/role-services`` 注解在推断为 Pooled 模式时仍会创建内部 Service。滚动更新期间，一个 Service 可能同时选中两个版本的 Pod。启用网关前可显式设置 ``spec.mode: Pooled``，保留 master 的 DNS 名称并原地更新单个 RoleSet。网关路由也支持使用 ``InPlaceUpdate`` 的隐式 Pooled 模式。"
 
 #: ../../source/designs/aibrix-stormservice.rst:72
-msgid "If workers must connect to a master in the same RoleSet during distributed initialization, set ``spec.mode: Pooled`` explicitly. StormService then updates a single RoleSet in place."
-msgstr "如果分布式初始化要求 worker 连接到同一 RoleSet 内的 master，请显式设置 ``spec.mode: Pooled``。这样 StormService 会在单个 RoleSet 内执行原地更新。"
+msgid "To expose a model through ModelRouter, set ``model.aibrix.ai/name`` on the StormService and add ``\"gateway\": true`` to one HTTP Service entry. ModelRouter uses the generated Service name and its ``port``. Selecting multiple entries or publishing unready addresses on the selected entry disables Gateway routing while preserving internal Services."
+msgstr "要通过 ModelRouter 暴露模型，请在 StormService 上设置 ``model.aibrix.ai/name``，并在一个 HTTP Service 条目中加入 ``\"gateway\": true``。ModelRouter 使用生成的 Service 名称及其 ``port``。选择多个条目或在所选条目中发布未就绪地址会停用网关路由，同时保留内部 Service。"
 
 #: ../../source/designs/aibrix-stormservice.rst:70
 msgid "Drain Before Controller-Managed Deletion"

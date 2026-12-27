@@ -67,9 +67,9 @@ Pooled Mode
 
 .. note::
 
-   Services created from the ``stormservice.orchestration.aibrix.ai/role-services`` annotation select Pods by StormService name and role name. If you omit ``spec.mode`` and use ``RollingUpdate``, the same Service can select Pods from both the old and new RoleSets during a rollout, even with ``spec.replicas: 1``.
+   The ``stormservice.orchestration.aibrix.ai/role-services`` annotation still creates internal Services in inferred Pooled mode. With rolling updates, a Service can select Pods from two revisions. Set ``spec.mode: Pooled`` before enabling Gateway access to keep the master DNS name and update a single RoleSet in place. Gateway routing also supports inferred Pooled mode with ``InPlaceUpdate``.
 
-   If workers must connect to a master in the same RoleSet during distributed initialization, set ``spec.mode: Pooled`` explicitly. StormService then updates a single RoleSet in place.
+   To expose a model through ModelRouter, set ``model.aibrix.ai/name`` on the StormService and add ``"gateway": true`` to one HTTP Service entry. ModelRouter uses the generated Service name and its ``port``. Selecting multiple entries or publishing unready addresses on the selected entry disables Gateway routing while preserving internal Services.
 
 
 Drain Before Controller-Managed Deletion

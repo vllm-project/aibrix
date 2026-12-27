@@ -44,6 +44,8 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+	gatewayv1beta1 "sigs.k8s.io/gateway-api/apis/v1beta1"
 )
 
 func TestRegisterSchemasIncludesModelClaimAPI(t *testing.T) {
@@ -211,7 +213,12 @@ func TestStartupWithOnlyModelRouteController(t *testing.T) {
 	testScheme := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(testScheme))
 	require.NoError(t, RegisterSchemas(testScheme))
-	mgr := newTestManager(t, testScheme)
+	// ModelRouter registers Gateway types after the test mapper takes its
+	// scheme snapshot. Simulate discovery of the CRDs it indexes at startup.
+	mgr := newTestManager(t, testScheme,
+		gatewayv1.SchemeGroupVersion.WithKind("HTTPRoute"),
+		gatewayv1beta1.SchemeGroupVersion.WithKind("ReferenceGrant"),
+	)
 
 	require.NoError(t, setupWebhooks(mgr, webhookRegistrations))
 	require.NoError(t, modelrouter.Add(mgr,
@@ -321,10 +328,9 @@ func TestPodAutoscalerControllerStormServiceScale(t *testing.T) {
 }
 
 // newTestManager returns a manager that is never started. Its REST mapper is built from the scheme
-// instead of discovery, so controllers can create informers, and a type missing from the scheme
-// still fails as it does in the real manager. Anything that calls the API server directly fails
-// fast against the unreachable host.
-func newTestManager(t *testing.T, scheme *runtime.Scheme) ctrl.Manager {
+// and any additional kinds the API server would advertise through discovery.
+// Direct API requests fail fast against the unreachable host.
+func newTestManager(t *testing.T, scheme *runtime.Scheme, discovered ...schema.GroupVersionKind) ctrl.Manager {
 	t.Helper()
 	mgr, err := ctrl.NewManager(&rest.Config{Host: "https://127.0.0.1:1"}, ctrl.Options{
 		Scheme:                 scheme,
@@ -333,6 +339,9 @@ func newTestManager(t *testing.T, scheme *runtime.Scheme) ctrl.Manager {
 		MapperProvider: func(*rest.Config, *http.Client) (meta.RESTMapper, error) {
 			mapper := meta.NewDefaultRESTMapper(nil)
 			for gvk := range scheme.AllKnownTypes() {
+				mapper.Add(gvk, meta.RESTScopeNamespace)
+			}
+			for _, gvk := range discovered {
 				mapper.Add(gvk, meta.RESTScopeNamespace)
 			}
 			return mapper, nil

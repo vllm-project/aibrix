@@ -35,6 +35,7 @@ import (
 
 	orchestrationv1alpha1 "github.com/vllm-project/aibrix/api/orchestration/v1alpha1"
 	"github.com/vllm-project/aibrix/pkg/controller/constants"
+	"github.com/vllm-project/aibrix/pkg/controller/stormservice/exposure"
 )
 
 const roleServicesAnnotation = `[
@@ -215,7 +216,7 @@ func TestSyncRoleServicesKeepsHeadlessWithInheritedManagedByLabel(t *testing.T) 
 }
 
 func TestSyncRoleServicesInvalidAnnotationKeepsExistingServices(t *testing.T) {
-	stormService := newRoleServiceTestStormService(`[{"role": "thinker", "port": 8000, "gateway": true}]`, "thinker")
+	stormService := newRoleServiceTestStormService(`[{"role": "thinker", "port": 8000, "gatewy": true}]`, "thinker")
 	existing := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-stormservice-thinker",
@@ -319,4 +320,21 @@ func TestSyncRoleServicesSkipsUnownedService(t *testing.T) {
 	event := <-recorder.Events
 	assert.Contains(t, event, corev1.EventTypeWarning)
 	assert.Contains(t, event, "not controlled by this StormService")
+}
+
+func TestExistingMasterSurvivesMigrationToExplicitPooled(t *testing.T) {
+	ss := newRoleServiceTestStormService(`[{"role":"thinker","name":"master","port":26000,"publishNotReadyAddresses":true}]`, "thinker")
+	ss.Spec.Mode = ""
+	ss.Spec.Replicas = ptr.To(int32(1))
+	svc := buildRoleService(ss, ss.Name+"-thinker-master", exposure.RoleService{Role: "thinker", Name: "master", Port: 26000, PublishNotReadyAddresses: true})
+	svc.UID = "existing-master"
+	r, _ := newRoleServiceTestReconciler(t, ss, svc)
+	for _, mode := range []orchestrationv1alpha1.StormServiceMode{"", orchestrationv1alpha1.StormServicePooledMode} {
+		ss.Spec.Mode = mode
+		require.NoError(t, r.syncRoleServices(context.Background(), ss))
+		var current corev1.Service
+		require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(svc), &current))
+		require.Equal(t, svc.UID, current.UID)
+		require.True(t, current.Spec.PublishNotReadyAddresses)
+	}
 }
