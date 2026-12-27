@@ -71,18 +71,23 @@ func TestBatchRouteMarksPublicRequests_Manifest(t *testing.T) {
 }
 
 func TestBatchRouteMarksPublicRequests_EnvoyConfig(t *testing.T) {
+	// Not every static config exposes /v1/batches (the local dev config does
+	// not), so the marker is asserted per route where it appears and `found`
+	// guards against the route being dropped from every config, which would
+	// otherwise let this test pass without checking anything.
+	found := false
 	for _, path := range envoyConfigPaths {
-		t.Run(path, func(t *testing.T) {
-			for _, r := range loadEnvoyRoutes(t, path) {
-				if r.Match.Prefix != "/v1/batches" {
-					continue
-				}
-				require.Len(t, r.RequestHeadersToAdd, 1)
-				added := r.RequestHeadersToAdd[0]
-				assert.Equal(t, publicGatewayHeader, added.Header.Key)
-				assert.Equal(t, "true", added.Header.Value)
-				assert.Equal(t, "OVERWRITE_IF_EXISTS_OR_ADD", added.AppendAction)
+		for _, r := range loadEnvoyRoutes(t, path) {
+			if r.Match.Prefix != "/v1/batches" {
+				continue
 			}
-		})
+			found = true
+			require.Len(t, r.RequestHeadersToAdd, 1, "%s: /v1/batches route must add one header", path)
+			added := r.RequestHeadersToAdd[0]
+			assert.Equal(t, publicGatewayHeader, added.Header.Key, path)
+			assert.Equal(t, "true", added.Header.Value, path)
+			assert.Equal(t, "OVERWRITE_IF_EXISTS_OR_ADD", added.AppendAction, path)
+		}
 	}
+	assert.True(t, found, "no /v1/batches route found in any of %v", envoyConfigPaths)
 }
