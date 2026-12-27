@@ -84,6 +84,8 @@ func newFleetBenchCache(n int) (*cache.Store, []*v1.Pod) {
 func routeFleetOnce(b *testing.B, rm *RouterManager, c cache.Cache, all []*v1.Pod, scratch []*v1.Pod, strategy, message string, k int, shuffle func([]*v1.Pod)) {
 	ctx := types.NewRoutingContext(context.Background(), types.RoutingAlgorithm(strategy), "m1", message, "req", "")
 	defer ctx.Delete()
+	ctx.StartRunningRequestsSnapshot()
+	defer ctx.StopRunningRequestsSnapshot()
 	ResolveRoutingOverrides(ctx)
 
 	pods := append(scratch[:0], all...)
@@ -254,9 +256,11 @@ func BenchmarkCandidateSelection(b *testing.B) {
 					if err != nil {
 						b.Fatal(err)
 					}
-					if got := selectCandidatesFromPodList(ctx, nil, router, podList, 16); len(got) != 16 {
+					ctx.StartRunningRequestsSnapshot()
+					if got := selectCandidatesFromPodList(ctx, c, router, podList, 16); len(got) != 16 {
 						b.Fatalf("got %d candidates", len(got))
 					}
+					ctx.StopRunningRequestsSnapshot()
 					ctx.Delete()
 				}
 			})
@@ -265,12 +269,12 @@ func BenchmarkCandidateSelection(b *testing.B) {
 }
 
 // BenchmarkCandidateSelection_ByK compares the in-process CPU and allocation cost of the
-// candidate stage (K=16, 32, 64) and full in-process routing across N={300, 500, 2000}.
+// candidate stage (K=16, 32, 64) and full in-process routing across N={80, 300, 500, 2000}.
 // For 64 < N <= 512, K=64 hits the 8K >= N whole-fleet scout path in candidateScout.
 func BenchmarkCandidateSelection_ByK(b *testing.B) {
 	silenceKlog(b)
-	sizes := []int{300, 500, 2000}
-	strategies := []string{"least-request", "prefix-cache"}
+	sizes := []int{80, 300, 500, 2000}
+	strategies := []string{"least-request", "prefix-cache", "least-request,load-balance,least-kv-cache"}
 	ks := []int{16, 32, 64}
 	for _, n := range sizes {
 		c, all := newFleetBenchCache(n)
@@ -304,9 +308,11 @@ func BenchmarkCandidateSelection_ByK(b *testing.B) {
 						if err != nil {
 							b.Fatal(err)
 						}
-						if got := selectCandidatesFromPodList(ctx, nil, router, podList, k); len(got) != k {
+						ctx.StartRunningRequestsSnapshot()
+						if got := selectCandidatesFromPodList(ctx, c, router, podList, k); len(got) != k {
 							b.Fatalf("got %d candidates, want %d", len(got), k)
 						}
+						ctx.StopRunningRequestsSnapshot()
 						ctx.Delete()
 					}
 				})
@@ -330,7 +336,7 @@ func BenchmarkCandidateSelection_ByK(b *testing.B) {
 // strategies show what the lookup costs with no other scorer to share it with.
 func BenchmarkFleetRouting_SharedPodLookups(b *testing.B) {
 	silenceKlog(b)
-	for _, n := range []int{50, 250, 1000} {
+	for _, n := range []int{50, 80, 250, 1000} {
 		for _, strategy := range []string{
 			"least-request,load-balance,least-kv-cache",
 			string(RouterLoadBalance),

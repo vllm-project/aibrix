@@ -353,13 +353,13 @@ func (c *Store) readPodsSharedState(pods []*v1.Pod, withRunning, withLedger bool
 	if c.redisClient == nil || len(pods) == 0 || (!withRunning && !withLedger) {
 		return nil, nil
 	}
-	valid := make([]*v1.Pod, 0, len(pods))
+	podKeys := make([]string, 0, len(pods))
 	for _, pod := range pods {
 		if pod != nil {
-			valid = append(valid, pod)
+			podKeys = append(podKeys, utils.GeneratePodKey(pod.Namespace, pod.Name))
 		}
 	}
-	if len(valid) == 0 {
+	if len(podKeys) == 0 {
 		return nil, nil
 	}
 
@@ -367,22 +367,20 @@ func (c *Store) readPodsSharedState(pods []*v1.Pod, withRunning, withLedger bool
 	defer cancel()
 	pipe := c.readClient().Pipeline()
 	liveCmd := pipe.ZRangeByScore(ctx, runningRequestsGatewaysKey, &redis.ZRangeBy{Min: c.liveGatewaysCutoffMillis(), Max: "+inf"})
-	podKeys := make([]string, len(valid))
 	var hashCmds []*redis.MapStringStringCmd
 	if withRunning {
-		hashCmds = make([]*redis.MapStringStringCmd, len(valid))
+		hashCmds = make([]*redis.MapStringStringCmd, len(podKeys))
 	}
 	var ledgerCmds []*redis.MapStringStringCmd
 	if withLedger {
-		ledgerCmds = make([]*redis.MapStringStringCmd, len(valid))
+		ledgerCmds = make([]*redis.MapStringStringCmd, len(podKeys))
 	}
-	for i, pod := range valid {
-		podKeys[i] = utils.GeneratePodKey(pod.Namespace, pod.Name)
+	for i, key := range podKeys {
 		if withRunning {
-			hashCmds[i] = pipe.HGetAll(ctx, runningRequestsKeyForPodKey(podKeys[i]))
+			hashCmds[i] = pipe.HGetAll(ctx, runningRequestsKeyForPodKey(key))
 		}
 		if withLedger {
-			ledgerCmds[i] = pipe.HGetAll(ctx, decodeLedgerKey(podKeys[i]))
+			ledgerCmds[i] = pipe.HGetAll(ctx, decodeLedgerKey(key))
 		}
 	}
 	// A running-requests read also refreshes the remote running reader's entries
@@ -397,7 +395,7 @@ func (c *Store) readPodsSharedState(pods []*v1.Pod, withRunning, withLedger bool
 		}
 	}
 	if _, err := pipe.Exec(ctx); err != nil {
-		klog.V(4).ErrorS(err, "failed to batch read shared routing state", "pod_count", len(valid), "with_running", withRunning, "with_ledger", withLedger)
+		klog.V(4).ErrorS(err, "failed to batch read shared routing state", "pod_count", len(podKeys), "with_running", withRunning, "with_ledger", withLedger)
 		return nil, nil
 	}
 	liveGateways, err := liveCmd.Result()
@@ -415,7 +413,7 @@ func (c *Store) readPodsSharedState(pods []*v1.Pod, withRunning, withLedger bool
 		// See readPodsRunningRequests: an empty live set does not make a hash's sum
 		// untrustworthy -- a hash whose only-ever contributor(s) have gone stale
 		// correctly sums to zero.
-		counts = make(map[string]int64, len(valid))
+		counts = make(map[string]int64, len(podKeys))
 		for i, cmd := range hashCmds {
 			fields, err := cmd.Result()
 			if err != nil {

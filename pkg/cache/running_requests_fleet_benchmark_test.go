@@ -47,7 +47,7 @@ func BenchmarkGetPodsRunningRequests_Redis(b *testing.B) {
 	runningRequestsReadTimeout = 10 * time.Second // measure the read, not the fallback
 	b.Cleanup(func() { runningRequestsReadTimeout = saved })
 
-	for _, n := range []int{50, 500, 2000} {
+	for _, n := range []int{50, 64, 500, 2000} {
 		if err := client.FlushDB(ctx).Err(); err != nil {
 			b.Fatal(err)
 		}
@@ -61,8 +61,9 @@ func BenchmarkGetPodsRunningRequests_Redis(b *testing.B) {
 				},
 			}
 		}
-		store := NewWithPodsForTest(pods, "m1")
-		store.redisClient = client
+		store := InitWithPods(New(client, nil, nil), pods, "m1")
+		store.remoteRunningReader.Store(newRemoteRunningReader(store, defaultRemoteRunningReaderInterval))
+		b.Cleanup(store.Close)
 		// Four live gateways, each with a few requests on every pod.
 		now := float64(time.Now().UnixMilli())
 		for g := 0; g < 4; g++ {

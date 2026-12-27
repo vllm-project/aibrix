@@ -790,7 +790,7 @@ func TestCandidateScoutCapsFinderResults(t *testing.T) {
 func TestCandidateEstimatesWithoutWeight(t *testing.T) {
 	pods := candidatePods(4)
 	e := scoreByIndex(pods, types.PolarityMost)
-	scores, ok := candidateEstimates(candidateCtx(t, "a"), []weightedScorer{{scorer: e, weight: 0}}, pods, nil)
+	scores, ok := candidateEstimates(candidateCtx(t, "a"), []weightedScorer{{scorer: e, weight: 0}}, pods, nil, &scoutCounts{})
 	assert.False(t, ok)
 	assert.Nil(t, scores)
 	assert.Zero(t, e.calls, "no estimate is computed when no strategy carries weight")
@@ -888,4 +888,57 @@ func TestSelectCandidatesFromPodList_PreservesSnapshotSafely(t *testing.T) {
 		assert.NotSame(t, podArr, spy.scoreList, "filtered scout must not hand the full cached PodArray to CandidateScores")
 		assert.Equal(t, 19, spy.scoreList.Len())
 	})
+}
+
+// The cap and both load scorers see the same scout counts. A new selection
+// (including a blacklist retry) must take a new sample, even on the same context.
+func TestCandidateBlendSharesScoutCounts(t *testing.T) {
+	const blend = "least-request,load-balance,least-kv-cache"
+	pods := candidatePods(80)
+	store := cache.NewWithPodsForTest(pods, "m1")
+	c := &countingCache{Cache: store, approx: make(map[string]int64)}
+	for i, pod := range pods {
+		c.approx[utils.GeneratePodKey(pod.Namespace, pod.Name)] = int64(i)
+	}
+	cfg, err := ParseMultiRouterConfig(blend)
+	require.NoError(t, err)
+	router := &multiStrategyRouter{
+		config: cfg,
+		scorers: map[string]types.PodScorer{
+			"least-request":  least.NewLeastRequestTopKRouterWithCache(c),
+			"load-balance":   &loadBalanceRouter{cache: c},
+			"least-kv-cache": least.NewLeastKvCacheScorer(store),
+		},
+	}
+
+	ctx := candidateCtx(t, blend)
+	ResolveRoutingOverrides(ctx)
+	ctx.StartRunningRequestsSnapshot()
+	defer ctx.StopRunningRequestsSnapshot()
+	for i, limit := range []int64{0, 50} {
+		ctx.ConfigProfile = &types.ResolvedConfigProfile{RequestsInflight: limit}
+		got := selectCandidates(ctx, c, router, pods, 64)
+		require.Len(t, got, 64)
+		assert.Equal(t, pods[i:i+32], got[:32])
+		require.Len(t, c.approxSizes, i+1)
+		assert.Equal(t, len(pods), c.approxSizes[i])
+		assert.Zero(t, c.exactReads)
+		_, ok := ctx.CachedRunningRequests(got)
+		assert.False(t, ok)
+		// Make the old winner saturated before the retry.
+		c.approx[utils.GeneratePodKey(pods[0].Namespace, pods[0].Name)] = 100
+	}
+}
+
+func TestScoutCountsKeepsCacheSourcesSeparate(t *testing.T) {
+	pods := candidatePods(1)
+	key := utils.GeneratePodKey(pods[0].Namespace, pods[0].Name)
+	first := &countingCache{approx: map[string]int64{key: 1}}
+	second := &countingCache{approx: map[string]int64{key: 2}}
+	var counts scoutCounts
+	for _, c := range []*countingCache{first, second} {
+		got, ok := counts.read(nil, c, pods)
+		require.True(t, ok)
+		require.Equal(t, c.approx, got)
+	}
 }
