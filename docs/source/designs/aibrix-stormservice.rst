@@ -65,6 +65,12 @@ Pooled Mode
 - **Resource Pool**: Prefill or Decode instance form a shared pool.
 - **Independent Role Scaling**: Each role can be scaled independently based on its specific load and requirements.
 
+.. note::
+
+   Services created from the ``stormservice.orchestration.aibrix.ai/role-services`` annotation select Pods by StormService name and role name. If you omit ``spec.mode`` and use ``RollingUpdate``, the same Service can select Pods from both the old and new RoleSets during a rollout, even with ``spec.replicas: 1``.
+
+   If workers must connect to a master in the same RoleSet during distributed initialization, set ``spec.mode: Pooled`` explicitly. StormService then updates a single RoleSet in place.
+
 
 Drain Before Controller-Managed Deletion
 ----------------------------------------

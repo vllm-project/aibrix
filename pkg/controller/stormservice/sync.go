@@ -48,6 +48,11 @@ func (r *StormServiceReconciler) sync(ctx context.Context, stormService *orchest
 		return 0, fmt.Errorf("sync headless service error %v", err)
 	}
 
+	// reconcile role services declared on the StormService
+	if err := r.syncRoleServices(ctx, stormService); err != nil {
+		return 0, fmt.Errorf("sync role services error %v", err)
+	}
+
 	var reconcileErr error
 	// 1. reconcile the number of roleSets to meet the spec.Replicas, both currentRevision and updateRevision
 	if scaling, err := r.scaling(ctx, stormService, current, currentRevision, updateRevision); err != nil {
