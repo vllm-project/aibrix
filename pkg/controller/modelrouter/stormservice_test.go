@@ -177,7 +177,7 @@ func TestStormRouteSurvivesLegacyWorkloadDeletion(t *testing.T) {
 	legacy := m.buildHTTPRoute("legacy", "omni", labels, nil)
 	require.Empty(t, legacy.Labels)
 	require.NoError(t, m.Create(ctx, legacy))
-	m.createReferenceGrant("legacy")
+	require.NoError(t, m.createReferenceGrant(ctx, "legacy"))
 	require.NoError(t, m.ensureHTTPRoutes(ctx))
 	unchanged := getHTTPRoute(t, m.Client, "omni")
 	require.Equal(t, "legacy", string(*unchanged.Spec.Rules[0].BackendRefs[0].Namespace))
@@ -342,4 +342,51 @@ func TestStormRouteHandoffRetriesConflict(t *testing.T) {
 	require.NoError(t, m.reconcileRoutes(ctx, key))
 	route := getHTTPRoute(t, base, "omni")
 	require.Equal(t, svc.Name, string(route.Spec.Rules[0].BackendRefs[0].Name))
+}
+
+type failingGrantCreate struct{ client.Client }
+
+func (c failingGrantCreate) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	if _, ok := obj.(*gatewayv1beta1.ReferenceGrant); ok {
+		return errors.New("temporary grant create failure")
+	}
+	return c.Client.Create(ctx, obj, opts...)
+}
+
+func TestStormRouteHandoffWaitsForGrant(t *testing.T) {
+	for _, failure := range []string{"read", "create"} {
+		t.Run(failure, func(t *testing.T) {
+			ctx := context.Background()
+			ss, svc := stormFixture()
+			m := newEventTestRouter(t, ss, svc)
+			require.NoError(t, m.ensureHTTPRoutes(ctx))
+			base := m.Client
+			before := getHTTPRoute(t, base, "omni")
+			deploy := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
+				Name: "other", Namespace: "second", Labels: modelWorkloadLabels("omni", "8123"),
+			}}
+			require.NoError(t, m.Create(ctx, deploy))
+			require.NoError(t, m.Delete(ctx, ss))
+			if failure == "read" {
+				m.Client = failedStormRead{base, &gatewayv1beta1.ReferenceGrant{}}
+			} else {
+				m.Client = failingGrantCreate{base}
+			}
+			require.NoError(t, m.ensureHTTPRoutes(ctx))
+			require.Equal(t, before, getHTTPRoute(t, base, "omni"))
+			var grants gatewayv1beta1.ReferenceGrantList
+			require.NoError(t, base.List(ctx, &grants))
+			require.Len(t, grants.Items, 1)
+			require.Equal(t, svc.Namespace, grants.Items[0].Namespace)
+
+			m.Client = base
+			require.NoError(t, m.ensureHTTPRoutes(ctx))
+			after := getHTTPRoute(t, base, "omni")
+			require.Empty(t, after.Labels[stormGatewayLabel])
+			require.Equal(t, deploy.Namespace, string(*after.Spec.Rules[0].BackendRefs[0].Namespace))
+			require.NoError(t, base.List(ctx, &grants))
+			require.Len(t, grants.Items, 1)
+			require.Equal(t, deploy.Namespace, grants.Items[0].Namespace)
+		})
+	}
 }

@@ -397,7 +397,9 @@ func (m *ModelRouter) createHTTPRoute(namespace string, labels map[string]string
 	}
 
 	if m.gatewayNamespace() != namespace {
-		m.createReferenceGrant(namespace)
+		if err := m.createReferenceGrant(context.Background(), namespace); err != nil {
+			klog.ErrorS(err, "Failed to create ReferenceGrant", "namespace", namespace)
+		}
 	}
 }
 
@@ -474,21 +476,20 @@ func (m *ModelRouter) buildHTTPRoute(namespace, modelName string, labels map[str
 	return &httpRoute
 }
 
-func (m *ModelRouter) createReferenceGrant(namespace string) {
+func (m *ModelRouter) createReferenceGrant(ctx context.Context, namespace string) error {
 	referenceGrantName := fmt.Sprintf("%s-reserved-referencegrant-in-%s", m.gatewayNamespace(), namespace)
+	key := client.ObjectKey{Namespace: namespace, Name: referenceGrantName}
+	var current gatewayv1beta1.ReferenceGrant
+	if err := m.Get(ctx, key, &current); err == nil {
+		if current.DeletionTimestamp != nil {
+			return fmt.Errorf("ReferenceGrant %s is terminating", key)
+		}
+		return nil
+	} else if !apierrors.IsNotFound(err) {
+		return fmt.Errorf("get ReferenceGrant %s: %w", key, err)
+	}
+
 	referenceGrant := gatewayv1beta1.ReferenceGrant{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      referenceGrantName,
-			Namespace: namespace,
-		},
-	}
-
-	if err := m.Get(context.Background(), client.ObjectKeyFromObject(&referenceGrant), &referenceGrant); err == nil {
-		klog.V(4).InfoS("reference grant already exists", "referencegrant", referenceGrant.Name)
-		return
-	}
-
-	referenceGrant = gatewayv1beta1.ReferenceGrant{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      referenceGrantName,
 			Namespace: namespace,
@@ -509,11 +510,10 @@ func (m *ModelRouter) createReferenceGrant(namespace string) {
 			},
 		},
 	}
-	if err := m.Create(context.Background(), &referenceGrant); err != nil {
-		klog.ErrorS(err, "error on creating referencegrant", "referencegrant", referenceGrant)
-		return
+	if err := m.Create(ctx, &referenceGrant); err != nil {
+		return fmt.Errorf("create ReferenceGrant %s: %w", key, err)
 	}
-	klog.InfoS("referencegrant created", "referencegrant", referenceGrant.Name)
+	return nil
 }
 
 func (m *ModelRouter) deleteHTTPRoute(namespace string, labels, annotations map[string]string) {
@@ -880,8 +880,14 @@ func (m *ModelRouter) ensureHTTPRouteForWorkload(ctx context.Context, workload c
 		}
 		m.createHTTPRoute(current.GetNamespace(), current.GetLabels(), current.GetAnnotations())
 	} else {
-		if !isStorm && route.Labels[stormGatewayLabel] != "" && current.GetNamespace() != m.gatewayNamespace() {
-			m.createReferenceGrant(current.GetNamespace())
+		// Keep the StormService backend and its scoped grant until the
+		// replacement is authorized. Recheck managed routes on resync so a
+		// failed initial grant creation can also recover.
+		managed := route.Labels[stormGatewayLabel] != "" || route.Labels[routeManagedLabel] == "true"
+		if !isStorm && managed && current.GetNamespace() != m.gatewayNamespace() {
+			if err := m.createReferenceGrant(ctx, current.GetNamespace()); err != nil {
+				return false, err
+			}
 		}
 		m.updateHTTPRouteIfStale(ctx, &route, desired)
 	}
