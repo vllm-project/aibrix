@@ -157,3 +157,82 @@ func TestKVSyncSGLangCacheSalt(t *testing.T) {
 	assert.Equal(t, 0.0, score(`{"model":"sglang-model","prompt":"x"}`))
 	assert.Equal(t, 0.0, score(`{"model":"sglang-model","prompt":"x","cache_salt":"tenant-b"}`))
 }
+
+// The local prefix index is scoped by cache_salt: an engine shares no KV blocks across salts,
+// so a pod that served a prompt under one salt is no match for the same prompt under another
+// salt or none. Every step that reads or writes the index has to agree on the scope.
+func TestPrefixCacheLocalIndexCacheSalt(t *testing.T) {
+	const saltA, saltB, unsalted = `{"cache_salt":"tenant-a"}`, `{"cache_salt":"tenant-b"}`, `{}`
+	prompt := strings.Repeat("shared conversation ", 8)
+	newCtx := func(t *testing.T, body string) *types.RoutingContext {
+		ctx := newFindCtx(t, "salt", prompt)
+		ctx.ReqBody = []byte(body)
+		return ctx
+	}
+
+	for _, tc := range []struct{ name, stored, other string }{
+		{"another salt", saltA, saltB},
+		{"salted then unsalted", saltA, unsalted},
+		{"unsalted then salted", unsalted, saltA},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router, pods, podList := findCandidatesRouter(t, 3)
+			holder := pods[1]
+			require.NoError(t, router.PostRouteUpdate(newCtx(t, tc.stored), podList, holder))
+
+			for _, req := range []struct {
+				body string
+				want []float64
+			}{
+				{tc.stored, []float64{0, 100, 0}},
+				{tc.other, []float64{0, 0, 0}},
+			} {
+				scores, _, err := router.ScoreAll(newCtx(t, req.body), podList)
+				require.NoError(t, err)
+				assert.Equal(t, req.want, scores, "ScoreAll %s", req.body)
+
+				estimates, _, err := router.CandidateScores(newCtx(t, req.body), podList)
+				require.NoError(t, err)
+				assert.Equal(t, req.want, estimates, "CandidateScores %s", req.body)
+			}
+			assert.Equal(t, []*v1.Pod{holder}, router.FindCandidates(newCtx(t, tc.stored), podList, 3))
+			assert.Empty(t, router.FindCandidates(newCtx(t, tc.other), podList, 3))
+		})
+	}
+}
+
+// Routing on its own, a request follows the pod that served its own salt, and with another
+// salt it is placed by load even though a busier pod served the same prompt.
+func TestPrefixCacheRouteCacheSalt(t *testing.T) {
+	busy, idle := sglangPod("busy", "10.0.0.1", "8000"), sglangPod("idle", "10.0.0.2", "8000")
+	pods := []*v1.Pod{busy, idle}
+	tok, err := tokenizer.NewTokenizer("character", nil)
+	require.NoError(t, err)
+	router := prefixCacheRouter{
+		cache: cache.NewWithPodsMetricsForTest(pods, "m1", map[string]map[string]metrics.MetricValue{
+			"busy": {metrics.RealtimeNumRequestsRunning: &metrics.SimpleMetricValue{Value: 1}},
+			"idle": {metrics.RealtimeNumRequestsRunning: &metrics.SimpleMetricValue{Value: 0}},
+		}),
+		tokenizer:          tok,
+		prefixCacheIndexer: prefixcacheindexer.NewPrefixHashTable(),
+	}
+	podList := &utils.PodArray{Pods: pods}
+	newCtx := func(salt string) *types.RoutingContext {
+		ctx := newFindCtx(t, "salt", strings.Repeat("shared conversation ", 8))
+		ctx.ReqBody = []byte(`{"model":"m1","prompt":"x","cache_salt":"` + salt + `"}`)
+		return ctx
+	}
+	require.NoError(t, router.PostRouteUpdate(newCtx("tenant-a"), podList, busy))
+
+	for _, tc := range []struct{ salt, want string }{
+		{"tenant-a", "busy"}, // holds the prompt under this salt
+		{"tenant-b", "idle"}, // no pod holds it under this salt, so the least loaded one
+		{"tenant-b", "idle"}, // and Route recorded that placement under tenant-b
+		{"tenant-a", "busy"},
+	} {
+		ctx := newCtx(tc.salt)
+		_, err := router.Route(ctx, podList)
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, ctx.TargetPod().Name, tc.salt)
+	}
+}
