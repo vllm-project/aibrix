@@ -64,6 +64,13 @@ type envoyRoute struct {
 	Route *struct {
 		Cluster string `json:"cluster"`
 	} `json:"route"` // nil for direct_response routes
+	RequestHeadersToAdd []struct {
+		Header struct {
+			Key   string `json:"key"`
+			Value string `json:"value"`
+		} `json:"header"`
+		AppendAction string `json:"append_action"`
+	} `json:"request_headers_to_add"`
 	TypedPerFilterConfig map[string]struct {
 		Disabled bool `json:"disabled"`
 	} `json:"typed_per_filter_config"`

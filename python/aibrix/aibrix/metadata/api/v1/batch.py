@@ -39,6 +39,7 @@ from aibrix.batch.job_entity import (
     ModelTemplateRef,
     ResourceAllocation,
     RuntimeSpec,
+    RuntimeTarget,
 )
 from aibrix.batch.job_entity.batch_job import (
     format_completion_window,
@@ -59,6 +60,15 @@ from aibrix.metadata.core.metrics import Emitter, metrics_names
 logger = init_logger(__name__)
 
 router = APIRouter()
+
+# Set by the public gateway routes on the batch requests they forward here. The
+# routes overwrite it, so a client can neither remove nor change it.
+PUBLIC_GATEWAY_HEADER = "x-aibrix-public-gateway"
+
+# Runtimes that start no workload and connect to no host the request names. Any
+# other runtime, including one registered downstream, is refused through the
+# public gateway.
+_PUBLIC_RUNTIME_TARGETS = frozenset({RuntimeTarget.EXTERNAL.value, "noop"})
 
 
 # OpenAI Batch API request/response models
@@ -362,6 +372,27 @@ def _validate_aibrix_extension(
             )
 
 
+def _reject_public_runtime(
+    request: Request, extension: Optional[AibrixExtension]
+) -> None:
+    """Refuse runtimes that start workloads when the public gateway forwarded
+    the request."""
+    if extension is None or extension.runtime is None:
+        return
+    target = extension.runtime.target
+    if (
+        PUBLIC_GATEWAY_HEADER in request.headers
+        and target not in _PUBLIC_RUNTIME_TARGETS
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"aibrix.runtime.target '{target}' is not available through the "
+                "public gateway. Submit the batch to the metadata service directly."
+            ),
+        )
+
+
 class BatchRequestCounts(BaseModel):
     """Request counts for OpenAI batch API."""
 
@@ -580,6 +611,7 @@ async def create_batch(request: Request, batch_spec: BatchSpec) -> BatchResponse
         # available templates / profiles when the user picks an unknown
         # name, instead of letting the renderer fail later.
         _validate_aibrix_extension(request, batch_spec.aibrix)
+        _reject_public_runtime(request, batch_spec.aibrix)
 
         # Convert OpenAI-shaped request body into the internal job spec.
         batch_request: BatchJobSpec = BatchSpec.newBatchJobSpec(batch_spec)

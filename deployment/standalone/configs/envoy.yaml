@@ -127,6 +127,13 @@ static_resources:
                           route:
                             cluster: metadata_service
                             timeout: 30s
+                          # The metadata service refuses runtimes that start
+                          # workloads on requests carrying this header.
+                          request_headers_to_add:
+                            - header:
+                                key: x-aibrix-public-gateway
+                                value: "true"
+                              append_action: OVERWRITE_IF_EXISTS_OR_ADD
                           typed_per_filter_config:
                             envoy.filters.http.ext_proc:
                               "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProcPerRoute

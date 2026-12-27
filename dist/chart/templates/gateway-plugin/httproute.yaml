@@ -106,6 +106,14 @@ spec:
         - path:
             type: PathPrefix
             value: /v1/batches
+      filters:
+        # The metadata service refuses runtimes that start workloads on
+        # requests carrying this header.
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            set:
+              - name: x-aibrix-public-gateway
+                value: "true"
       backendRefs:
         - group: ''
           kind: Service

@@ -1,0 +1,25 @@
+suite: Public batch route
+templates:
+  - gateway-plugin/httproute.yaml
+tests:
+  # The metadata service refuses runtimes that start workloads only on requests
+  # carrying this header, so the route must set it over any client value.
+  - it: should mark requests forwarded to the metadata service
+    documentSelector:
+      path: metadata.name
+      value: RELEASE-NAME-aibrix-reserved-router-metadata-endpoint
+    asserts:
+      - contains:
+          path: spec.rules[0].matches
+          content:
+            path:
+              type: PathPrefix
+              value: /v1/batches
+      - equal:
+          path: spec.rules[0].filters
+          value:
+            - type: RequestHeaderModifier
+              requestHeaderModifier:
+                set:
+                  - name: x-aibrix-public-gateway
+                    value: "true"

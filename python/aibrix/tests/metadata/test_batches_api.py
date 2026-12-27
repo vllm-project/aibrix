@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Optional
 import pytest
 from fastapi.testclient import TestClient
 
+from aibrix.batch.job_driver.runtime import registered_runtimes
 from aibrix.batch.job_entity import (
     BatchJobError,
     BatchJobErrorCode,
@@ -38,6 +39,7 @@ from aibrix.batch.job_entity import (
     ConditionType,
 )
 from aibrix.batch.job_entity.batch_job import parse_completion_window
+from aibrix.metadata.api.v1.batch import PUBLIC_GATEWAY_HEADER
 from tests.metadata.conftest import create_test_app
 
 
@@ -75,6 +77,7 @@ def _create_chat_batch(
     *,
     extra_spec: Optional[Dict[str, Any]] = None,
     lines: Optional[List[Dict[str, Any]]] = None,
+    headers: Optional[Dict[str, str]] = None,
 ):
     """Upload a valid input file and create a chat/completions batch.
 
@@ -90,7 +93,7 @@ def _create_chat_batch(
     }
     if extra_spec:
         spec.update(extra_spec)
-    return client.post("/v1/batches", json=spec)
+    return client.post("/v1/batches", json=spec, headers=headers)
 
 
 class TestCreateBatch:
@@ -273,6 +276,52 @@ class TestCreateBatch:
                     "endpoint": "/v1/chat/completions",
                     "completion_window": "24h",
                 },
+            )
+            assert response.status_code == 200, response.text
+
+
+class TestPublicGatewayRuntime:
+    """Only runtimes that start no workload are open to the public gateway."""
+
+    @pytest.mark.parametrize("path", ["/v1/batches", "/v1/batches/"])
+    def test_gateway_request_cannot_select_other_runtimes(self, path):
+        targets = set(registered_runtimes()) - {"External", "noop"}
+        assert {"Kubernetes", "KubernetesJob", "LambdaCloud", "RunPod"} <= targets
+        with TestClient(create_test_app()) as client:
+            for target in sorted(targets):
+                response = client.post(
+                    path,
+                    json={
+                        "input_file_id": "file-1",
+                        "endpoint": "/v1/chat/completions",
+                        "aibrix": {"runtime": {"target": target}},
+                    },
+                    headers={PUBLIC_GATEWAY_HEADER: "true"},
+                )
+                assert response.status_code == 403, (target, response.text)
+            assert client.get("/v1/batches").json()["data"] == []
+
+    @pytest.mark.parametrize(
+        "extra_spec",
+        [
+            None,
+            {"aibrix": {"model": "m"}},
+            {"aibrix": {"runtime": {"target": "External"}}},
+        ],
+    )
+    def test_gateway_request_without_workload_is_accepted(self, extra_spec):
+        with TestClient(create_test_app()) as client:
+            response = _create_chat_batch(
+                client,
+                extra_spec=extra_spec,
+                headers={PUBLIC_GATEWAY_HEADER: "true"},
+            )
+            assert response.status_code == 200, response.text
+
+    def test_direct_request_can_select_any_runtime(self):
+        with TestClient(create_test_app()) as client:
+            response = _create_chat_batch(
+                client, extra_spec={"aibrix": {"runtime": {"target": "KubernetesJob"}}}
             )
             assert response.status_code == 200, response.text
 

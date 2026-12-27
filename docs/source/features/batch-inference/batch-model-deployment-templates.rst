@@ -73,6 +73,11 @@ Direct MDS callers can also submit ``extra_body.aibrix`` themselves. If the
 MDS deployment has no template registry configured, direct callers must
 include ``aibrix.model_template.spec`` inline.
 
+Direct callers must use the metadata service address. Through the public
+gateway, a batch that selects a runtime other than ``External`` is rejected
+with HTTP 403, because those runtimes start workloads or connect to hosts named
+in the request.
+
 Quick Start: Console Path
 -------------------------
 

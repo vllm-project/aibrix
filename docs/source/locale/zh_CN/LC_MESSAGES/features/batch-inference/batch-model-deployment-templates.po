@@ -108,6 +108,16 @@ msgstr ""
 "直接调用 MDS 的调用方也可自行提交 ``extra_body.aibrix`` 。若 MDS 部署未配置模板注册表，直接调用方必须内联包含 "
 "``aibrix.model_template.spec`` 。"
 
+#: ../../source/features/batch-inference/batch-model-deployment-templates.rst:76
+msgid ""
+"Direct callers must use the metadata service address. Through the public "
+"gateway, a batch that selects a runtime other than ``External`` is rejected"
+" with HTTP 403, because those runtimes start workloads or connect to hosts "
+"named in the request."
+msgstr ""
+"直接调用方必须使用元数据服务的地址。通过公共网关提交的批处理若选择 ``External`` 以外的运行时，会被拒绝并返回 HTTP 403，"
+"因为这些运行时会启动工作负载，或连接到请求中指定的主机。"
+
 #: ../../source/features/batch-inference/batch-model-deployment-templates.rst:77
 msgid "Quick Start: Console Path"
 msgstr "快速开始：Console 路径"
