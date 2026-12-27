@@ -129,13 +129,20 @@ func (m *ModelRouter) stormRoute(ctx context.Context, ss *orchestration.StormSer
 	labels := map[string]string{}
 	maps.Copy(labels, ss.Labels)
 	labels[modelPortIdentifier] = strconv.Itoa(int(entry.Port))
-	annotations := maps.Clone(ss.Annotations)
+	annotations := make(map[string]string, len(ss.Annotations)+1)
+	maps.Copy(annotations, ss.Annotations)
 	annotations[constants.ModelAnnoServiceName] = name
 	route := m.buildHTTPRoute(ss.Namespace, model, labels, annotations)
 	// Gateway API v1.0 accepts at most eight matches per HTTPRoute rule.
 	// Keep the backend and timeout identical for every group of paths.
 	const maxMatches = 8
 	rule := route.Spec.Rules[0]
+	// The Gateway reserves an exact /v1/videos/sync route. A prefix match
+	// loses to that route even when the request carries the model header.
+	rule.Matches = append(rule.Matches, gatewayv1.HTTPRouteMatch{
+		Path:    &gatewayv1.HTTPPathMatch{Type: ptr.To(gatewayv1.PathMatchExact), Value: ptr.To("/v1/videos/sync")},
+		Headers: rule.Matches[0].Headers,
+	})
 	route.Spec.Rules = nil
 	for matches := rule.Matches; len(matches) > 0; {
 		n := min(maxMatches, len(matches))
@@ -148,6 +155,10 @@ func (m *ModelRouter) stormRoute(ctx context.Context, ss *orchestration.StormSer
 	}
 	route.Labels[stormGatewayLabel] = m.gatewayNamespace()
 	return route, nil
+}
+
+func (m *ModelRouter) stormGrantKey(namespace string, service gatewayv1.ObjectName) client.ObjectKey {
+	return client.ObjectKey{Namespace: namespace, Name: "storm-" + m.gatewayNamespace() + "-" + string(service)}
 }
 
 // Unlike the legacy namespace-wide grant, this authorizes only the selected
@@ -192,6 +203,11 @@ func (m *ModelRouter) pruneStormResources(ctx context.Context, routes, grants ma
 	}
 	remove := func(obj client.Object) {
 		if err := client.IgnoreNotFound(m.Delete(ctx, obj, client.Preconditions{UID: ptr.To(obj.GetUID()), ResourceVersion: ptr.To(obj.GetResourceVersion())})); err != nil {
+			if apierrors.IsConflict(err) {
+				// Re-evaluate ownership and desired state before retrying a stale delete.
+				m.signalStormChange(obj)
+				return
+			}
 			klog.ErrorS(err, "Failed to remove stale StormService Gateway resource", "object", client.ObjectKeyFromObject(obj))
 		}
 	}
@@ -199,6 +215,17 @@ func (m *ModelRouter) pruneStormResources(ctx context.Context, routes, grants ma
 		route := &existing.Items[i]
 		if !routes[client.ObjectKeyFromObject(route)] {
 			remove(route)
+			continue
+		}
+		// A failed workload, Service or route read can leave the desired grant
+		// unknown. Preserve the grant used by the last observed managed route
+		// until the new backend is visible. Never create grants from observed data.
+		for _, rule := range route.Spec.Rules {
+			for _, ref := range rule.BackendRefs {
+				if ref.Namespace != nil && string(*ref.Namespace) != m.gatewayNamespace() {
+					grants[m.stormGrantKey(string(*ref.Namespace), ref.Name)] = true
+				}
+			}
 		}
 	}
 	for i := range refs.Items {

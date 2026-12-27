@@ -67,13 +67,15 @@ var _ = ginkgo.Describe("ModelRouter controller test", func() {
 	ginkgo.It("routes a StormService to its selected Service and revokes access on opt-out", func() {
 		model := uniqueModelName(ns.Name, "storm")
 		labels := map[string]string{"app": "role-services"}
+		const roleServices = controllerconstants.RoleServicesAnnotationKey
+		const gatewayService = `[{"role":"worker","name":"http","port":%d,"targetPort":8000,"gateway":true}]`
 		stormService := &orchestrationapi.StormService{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "role-services-storm",
 				Namespace: ns.Name,
 				Labels:    map[string]string{constants.ModelLabelName: model},
 				Annotations: map[string]string{
-					controllerconstants.RoleServicesAnnotationKey: `[{"role": "worker", "name": "http", "port": 8100,"targetPort":8000,"gateway":true}]`,
+					roleServices: fmt.Sprintf(gatewayService, 8100),
 				},
 			},
 			Spec: orchestrationapi.StormServiceSpec{
@@ -107,12 +109,13 @@ var _ = ginkgo.Describe("ModelRouter controller test", func() {
 		var grants gatewayv1beta1.ReferenceGrantList
 		gomega.Expect(k8sClient.List(ctx, &grants, client.InNamespace(ns.Name))).To(gomega.Succeed())
 		gomega.Expect(grants.Items).To(gomega.HaveLen(1))
+		grantKey := client.ObjectKeyFromObject(&grants.Items[0])
 		gomega.Expect(grants.Items[0].Spec.To).To(gomega.HaveLen(1))
 		gomega.Expect(string(*grants.Items[0].Spec.To[0].Name)).To(gomega.Equal(serviceName))
 
 		ginkgo.By("updating the Service port without replacing the route or grant")
 		patch := client.MergeFrom(stormService.DeepCopy())
-		stormService.Annotations[controllerconstants.RoleServicesAnnotationKey] = `[{"role":"worker","name":"http","port":8200,"targetPort":8000,"gateway":true}]`
+		stormService.Annotations[roleServices] = fmt.Sprintf(gatewayService, 8200)
 		gomega.Expect(k8sClient.Patch(ctx, stormService, patch)).To(gomega.Succeed())
 		gomega.Eventually(func(g gomega.Gomega) {
 			var updated gatewayv1.HTTPRoute
@@ -122,19 +125,20 @@ var _ = ginkgo.Describe("ModelRouter controller test", func() {
 				g.Expect(*rule.BackendRefs[0].Port).To(gomega.Equal(gatewayv1.PortNumber(8200)))
 			}
 			var grant gatewayv1beta1.ReferenceGrant
-			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(&grants.Items[0]), &grant)).To(gomega.Succeed())
+			g.Expect(k8sClient.Get(ctx, grantKey, &grant)).To(gomega.Succeed())
 			g.Expect(grant.UID).To(gomega.Equal(grants.Items[0].UID))
 		}, modelRouterTimeout, modelRouterInterval).Should(gomega.Succeed())
 
 		ginkgo.By("revoking Gateway access while retaining the internal Service")
 		patch = client.MergeFrom(stormService.DeepCopy())
-		stormService.Annotations[controllerconstants.RoleServicesAnnotationKey] = `[{"role":"worker","name":"http","port":8200,"targetPort":8000}]`
+		stormService.Annotations[roleServices] = `[{"role":"worker","name":"http","port":8200,"targetPort":8000}]`
 		gomega.Expect(k8sClient.Patch(ctx, stormService, patch)).To(gomega.Succeed())
 		waitForHTTPRouteDeleted(model)
 		gomega.Eventually(func() bool {
-			return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(&grants.Items[0]), &gatewayv1beta1.ReferenceGrant{}))
+			return apierrors.IsNotFound(k8sClient.Get(ctx, grantKey, &gatewayv1beta1.ReferenceGrant{}))
 		}, modelRouterTimeout, modelRouterInterval).Should(gomega.BeTrue())
-		gomega.Expect(k8sClient.Get(ctx, client.ObjectKey{Namespace: ns.Name, Name: serviceName}, &corev1.Service{})).To(gomega.Succeed())
+		serviceKey := client.ObjectKey{Namespace: ns.Name, Name: serviceName}
+		gomega.Expect(k8sClient.Get(ctx, serviceKey, &corev1.Service{})).To(gomega.Succeed())
 	})
 
 	ginkgo.It("creates an HTTPRoute from Deployment, ModelAdapter, and RayClusterFleet informer events", func() {

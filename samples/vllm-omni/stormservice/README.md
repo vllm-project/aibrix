@@ -51,12 +51,13 @@ GATEWAY_SERVICE=$(kubectl -n envoy-gateway-system get svc -l "$GATEWAY_SELECTOR"
 kubectl -n envoy-gateway-system port-forward "svc/$GATEWAY_SERVICE" 18888:80
 ```
 
-Send a chat request with `modalities: ["audio"]`. Run it with `BASE=http://127.0.0.1:18000` to call the head directly, or `BASE=http://127.0.0.1:18888` to use the Gateway. Use an authorization header when required by your Gateway.
+Send a chat request with `modalities: ["audio"]`. Run it with `BASE=http://127.0.0.1:18000` to call the head directly, or `BASE=http://127.0.0.1:18888` to use the Gateway. The examples send the model name in the HTTP header as well as the body so the generated route also works with a standalone Envoy Gateway. Use an authorization header when required by your Gateway.
 
 ```bash
 BASE=http://127.0.0.1:18888
 curl --fail-with-body --silent --show-error --max-time 90 \
   "$BASE/v1/chat/completions" \
+  -H 'model: qwen2-5-omni-3b' \
   -H 'Content-Type: application/json' \
   -d '{
     "model": "qwen2-5-omni-3b",
@@ -112,6 +113,7 @@ client = OpenAI(
 response = client.chat.completions.create(
     model="qwen2-5-omni-3b",
     messages=[{"role": "user", "content": "In one sentence, what is speech synthesis?"}],
+    extra_headers={"model": "qwen2-5-omni-3b"},
     extra_body={"modalities": ["audio"]},
 )
 audio = response.choices[0].message.audio

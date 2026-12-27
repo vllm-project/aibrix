@@ -845,7 +845,7 @@ func (m *ModelRouter) ensureHTTPRouteForWorkload(ctx context.Context, workload c
 	}
 	if isStorm && ss.Namespace != m.gatewayNamespace() {
 		name := desired.Spec.Rules[0].BackendRefs[0].Name
-		grantKey := client.ObjectKey{Namespace: ss.Namespace, Name: "storm-" + m.gatewayNamespace() + "-" + string(name)}
+		grantKey := m.stormGrantKey(ss.Namespace, name)
 		grants[grantKey] = true
 		if grantErr := m.ensureStormGrant(ctx, grantKey, name); grantErr != nil {
 			return false, grantErr

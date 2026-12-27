@@ -18,13 +18,18 @@ package modelrouter
 
 import (
 	"context"
+	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 	gatewayv1beta1 "sigs.k8s.io/gateway-api/apis/v1beta1"
 
 	api "github.com/vllm-project/aibrix/api/orchestration/v1alpha1"
@@ -65,7 +70,7 @@ func TestStormRouteLifecycle(t *testing.T) {
 			paths = append(paths, *match.Path.Value)
 		}
 	}
-	require.Equal(t, modelPaths, paths)
+	require.Equal(t, append(append([]string{}, modelPaths...), "/v1/videos/sync"), paths)
 	backend := route.Spec.Rules[0].BackendRefs[0]
 	require.Equal(t, svc.Name, string(backend.Name))
 	require.EqualValues(t, 8100, *backend.Port)
@@ -176,4 +181,90 @@ func TestStormRouteSurvivesLegacyWorkloadDeletion(t *testing.T) {
 	require.NoError(t, m.List(ctx, &refs))
 	require.Len(t, refs.Items, 1)
 	require.Equal(t, svc.Namespace, refs.Items[0].Namespace)
+}
+
+type failedStormRead struct {
+	client.Client
+	fail client.Object
+}
+
+func (c failedStormRead) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if reflect.TypeOf(obj) == reflect.TypeOf(c.fail) {
+		return errors.New("temporary read failure")
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func TestStormGrantSurvivesReadError(t *testing.T) {
+	for _, obj := range []client.Object{&api.StormService{}, &corev1.Service{}, &gatewayv1.HTTPRoute{}} {
+		t.Run(reflect.TypeOf(obj).String(), func(t *testing.T) {
+			ctx := context.Background()
+			ss, svc := stormFixture()
+			m := newEventTestRouter(t, ss, svc)
+			require.NoError(t, m.ensureHTTPRoutes(ctx))
+			var grants gatewayv1beta1.ReferenceGrantList
+			require.NoError(t, m.List(ctx, &grants))
+			require.Len(t, grants.Items, 1)
+			base := m.Client
+			m.Client = failedStormRead{base, obj}
+			require.NoError(t, m.ensureHTTPRoutes(ctx))
+			require.True(t, httpRouteExists(t, base, "omni"))
+			require.NoError(t, base.Get(ctx, client.ObjectKeyFromObject(&grants.Items[0]), &gatewayv1beta1.ReferenceGrant{}))
+		})
+	}
+}
+
+func TestStormRouteNilAnnotations(t *testing.T) {
+	ss, svc := stormFixture()
+	ss.Annotations = nil
+	m := newEventTestRouter(t, ss, svc)
+	route, err := m.stormRoute(context.Background(), ss, "omni")
+	require.NoError(t, err)
+	require.Nil(t, route)
+}
+
+func TestStormVideoSyncExactMatch(t *testing.T) {
+	ss, svc := stormFixture()
+	m := newEventTestRouter(t, ss, svc)
+	route, err := m.stormRoute(context.Background(), ss, "omni")
+	require.NoError(t, err)
+	for _, rule := range route.Spec.Rules {
+		for _, match := range rule.Matches {
+			if *match.Path.Value == "/v1/videos/sync" {
+				require.Equal(t, gatewayv1.PathMatchExact, *match.Path.Type)
+				require.Equal(t, "omni", match.Headers[0].Value)
+				return
+			}
+		}
+	}
+	t.Fatal("missing exact match for synchronous video generation")
+}
+
+type conflictingStormDelete struct{ client.Client }
+
+func (c conflictingStormDelete) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	if _, ok := obj.(*gatewayv1.HTTPRoute); ok {
+		return apierrors.NewConflict(schema.GroupResource{Resource: "httproutes"}, obj.GetName(), errors.New("status changed"))
+	}
+	return c.Client.Delete(ctx, obj, opts...)
+}
+
+func TestStormDeleteConflictRechecksOptIn(t *testing.T) {
+	ctx := context.Background()
+	ss, svc := stormFixture()
+	m := newEventTestRouter(t, ss, svc)
+	m.stormChanges = make(chan struct{}, 1)
+	require.NoError(t, m.ensureHTTPRoutes(ctx))
+	base := m.Client
+	m.Client = conflictingStormDelete{base}
+	original := ss.Annotations
+	ss.Annotations = nil
+	require.NoError(t, m.Update(ctx, ss))
+	require.NoError(t, m.ensureHTTPRoutes(ctx))
+	require.Len(t, m.stormChanges, 1)
+	m.Client = base
+	ss.Annotations = original
+	require.NoError(t, m.Update(ctx, ss))
+	require.NoError(t, m.ensureHTTPRoutes(ctx))
+	require.True(t, httpRouteExists(t, base, "omni"))
 }

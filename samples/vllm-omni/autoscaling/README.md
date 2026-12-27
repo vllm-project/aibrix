@@ -54,6 +54,7 @@ Send text-to-audio requests at concurrency six. A cold Talker has to load the ch
 seq 1 36 | xargs -P 6 -I '{}' sh -c '
   curl --fail-with-body --silent --show-error --max-time 115 \
     "$BASE/v1/chat/completions" \
+    -H "model: qwen2-5-omni-3b" \
     -H "Content-Type: application/json" \
     -d '"'"'{"model":"qwen2-5-omni-3b","messages":[{"role":"user","content":"In one sentence, what is speech synthesis?"}],"modalities":["audio"],"stream":false}'"'"' \
     -o /dev/null
