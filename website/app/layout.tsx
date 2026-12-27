@@ -1,8 +1,8 @@
 import { guide } from "../lib/source";
 import type { Metadata } from "next";
-import { fontVariables } from "./fonts";
-import { Html, Site } from "../components/site";
-import "./global.css";
+import { fontVariables } from "../fonts";
+import { Html, Site } from "../components/layout/site";
+import "../styles/global.css";
 
 export const metadata: Metadata = {
   title: { default: "AIBrix", template: "%s · AIBrix" },

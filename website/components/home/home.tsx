@@ -1,18 +1,12 @@
-import localFont from "next/font/local";
 import Link from "next/link";
 import { ArrowRight, ArrowUpRight } from "lucide-react";
 import { siGithub } from "simple-icons";
-import { guide } from "../lib/source";
+import { headline } from "../../fonts/headline";
+import { guide } from "../../lib/source";
 import { Cluster } from "./cluster";
 import { FeatureIcon } from "./feature-icon";
 
 const project = "https://github.com/vllm-project/aibrix";
-const headline = localFont({
-  src: "../app/fonts/ibm-plex/ibm-plex-serif.woff2",
-  weight: "100 700",
-  adjustFontFallback: "Times New Roman",
-  display: "swap",
-});
 
 function Mark({ path }: { path: string }) {
   return <svg aria-hidden="true" width="1em" height="1em" fill="currentColor" viewBox="0 0 24 24"><path d={path}/></svg>;

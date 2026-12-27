@@ -1,6 +1,6 @@
-import snapshot from "../../.generated/people.json";
-import { guide } from "../../lib/source";
-import type { Contributor, LanguageKey } from "./types";
+import snapshot from "../.generated/people.json";
+import { guide } from "./source";
+import type { Contributor, LanguageKey } from "../components/contributors/types";
 
 const { directory } = snapshot;
 export const revision = snapshot.revision;

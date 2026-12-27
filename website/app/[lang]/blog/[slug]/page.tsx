@@ -1,9 +1,9 @@
 import Link from "next/link";
 import { localizedPath } from "../../../../lib/language";
 import { ArrowLeft } from "lucide-react";
-import { components } from "../../../../components/mdx";
-import { journal } from "../../../../components/posts";
-import { Byline, Cover, Entry } from "../../../../components/journal";
+import { components } from "../../../../components/docs/mdx";
+import { journal } from "../../../../lib/posts";
+import { Byline, Cover, Entry } from "../../../../components/blog/journal";
 
 type Props = { params: Promise<{ lang: string; slug: string }> };
 export const dynamicParams = false;

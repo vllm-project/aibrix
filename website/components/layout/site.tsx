@@ -4,12 +4,12 @@ import { HomeLayout } from "fumadocs-ui/layouts/home";
 import { RootProvider } from "fumadocs-ui/provider/next";
 import { usePathname, useRouter } from "next/navigation";
 import { lazy, type ComponentProps, type ReactNode } from "react";
-import { localizedPath } from "../lib/language";
+import { localizedPath } from "../../lib/language";
 import { SiteFooter } from "./site-footer";
 import { Wordmark } from "./wordmark";
 import { ThemeSwitch } from "./theme-switch";
 import { GitHubLink } from "./github-link";
-import { FestiveToggle } from "./contributors/festive/festive-toggle";
+import { FestiveToggle } from "../contributors/festive/festive-toggle";
 
 const Search = lazy(() => import("./search"));
 

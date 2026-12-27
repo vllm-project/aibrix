@@ -1,5 +1,5 @@
-import { journal } from "../../../components/posts";
-import { Entry } from "../../../components/journal";
+import { journal } from "../../../lib/posts";
+import { Entry } from "../../../components/blog/journal";
 
 type Props = { params: Promise<{ lang: string }> };
 export const dynamicParams = false;

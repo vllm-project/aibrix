@@ -16,7 +16,7 @@
  */
 
 import { useId, useMemo, type ReactNode } from 'react';
-import { Wordmark } from '../wordmark';
+import { Wordmark } from '../layout/wordmark';
 import { contributorSeal, type SealInk } from './seal';
 import { avatar, commitCount, evidenceLabel, type Contributor, type LanguageKey } from './types';
 import { CardFrost, CardHat, AnnualPlate, WinterRing } from './festive/card-details';

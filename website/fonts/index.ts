@@ -20,7 +20,7 @@ import localFont from 'next/font/local';
 // Sunbeam type: Fraunces for page and section titles, IBM Plex Sans for
 // text, JetBrains Mono for code. Vendored files keep builds independent of Google Fonts.
 const display = localFont({
-  src: './fonts/fraunces/fraunces.woff2',
+  src: './fraunces/fraunces.woff2',
   weight: '100 900',
   style: 'normal',
   adjustFontFallback: 'Times New Roman',
@@ -29,7 +29,7 @@ const display = localFont({
 });
 
 const sans = localFont({
-  src: './fonts/ibm-plex/ibm-plex-sans.woff2',
+  src: './ibm-plex/ibm-plex-sans.woff2',
   weight: '400 600',
   style: 'normal',
   variable: '--font-latin-sans',
@@ -37,7 +37,7 @@ const sans = localFont({
 });
 
 const mono = localFont({
-  src: './fonts/jetbrains-mono/jetbrains-mono.woff2',
+  src: './jetbrains-mono/jetbrains-mono.woff2',
   weight: '400 500',
   style: 'normal',
   variable: '--font-latin-mono',

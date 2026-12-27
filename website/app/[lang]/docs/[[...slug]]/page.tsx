@@ -2,9 +2,9 @@ import { asMarkdown } from "fumadocs-core/server";
 import { notFound } from "next/navigation";
 import { DocsLayout } from "fumadocs-ui/layouts/docs";
 import { DocsPage, DocsTitle, DocsBody } from "fumadocs-ui/page";
-import { BackToTop, HeadingLink } from "../../../../components/content";
-import { components } from "../../../../components/mdx";
-import { CopyPageButton } from "../../../../components/copy-page";
+import { BackToTop, HeadingLink } from "../../../../components/docs/content";
+import { components } from "../../../../components/docs/mdx";
+import { CopyPageButton } from "../../../../components/docs/copy-page";
 import { manuals } from "../../../../lib/source";
 
 type Params = { lang: keyof typeof manuals; slug?: string[] };

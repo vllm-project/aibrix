@@ -2,7 +2,7 @@ import Link from "next/link";
 import { Directory } from "../../../components/contributors/directory";
 import { FestiveBackdrop, FestiveScript } from "../../../components/contributors/festive/festive-backdrop";
 import { FestiveToggle } from "../../../components/contributors/festive/festive-toggle";
-import { contributors, revision } from "../../../components/contributors/people";
+import { contributors, revision } from "../../../lib/contributors";
 import styles from "../../../components/contributors/contributors.module.css";
 
 type Props = { params: Promise<{ lang: string }> };

@@ -7,7 +7,7 @@ import { FestiveBackdrop, FestiveOnly, FestiveScript } from "../../../../compone
 import { FestiveToggle } from "../../../../components/contributors/festive/festive-toggle";
 import { commitCount, type Evidence, evidenceLabel, evidenceUrl } from "../../../../components/contributors/types";
 import styles from "../../../../components/contributors/contributors.module.css";
-import { contributors, logins } from "../../../../components/contributors/people";
+import { contributors, logins } from "../../../../lib/contributors";
 
 type Props = { params: Promise<{ lang: string; login: string }> };
 export const dynamicParams = false;
