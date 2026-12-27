@@ -129,11 +129,22 @@ var _ = ginkgo.Describe("ModelRouter controller test", func() {
 			g.Expect(grant.UID).To(gomega.Equal(grants.Items[0].UID))
 		}, modelRouterTimeout, modelRouterInterval).Should(gomega.Succeed())
 
+		ginkgo.By("moving the route on model rename without replacing the service grant")
+		renamed := uniqueModelName(ns.Name, "renamed")
+		patch = client.MergeFrom(stormService.DeepCopy())
+		stormService.Labels[constants.ModelLabelName] = renamed
+		gomega.Expect(k8sClient.Patch(ctx, stormService, patch)).To(gomega.Succeed())
+		waitForHTTPRoute(renamed)
+		waitForHTTPRouteDeleted(model)
+		var retained gatewayv1beta1.ReferenceGrant
+		gomega.Expect(k8sClient.Get(ctx, grantKey, &retained)).To(gomega.Succeed())
+		gomega.Expect(retained.UID).To(gomega.Equal(grants.Items[0].UID))
+
 		ginkgo.By("revoking Gateway access while retaining the internal Service")
 		patch = client.MergeFrom(stormService.DeepCopy())
 		stormService.Annotations[roleServices] = `[{"role":"worker","name":"http","port":8200,"targetPort":8000}]`
 		gomega.Expect(k8sClient.Patch(ctx, stormService, patch)).To(gomega.Succeed())
-		waitForHTTPRouteDeleted(model)
+		waitForHTTPRouteDeleted(renamed)
 		gomega.Eventually(func() bool {
 			return apierrors.IsNotFound(k8sClient.Get(ctx, grantKey, &gatewayv1beta1.ReferenceGrant{}))
 		}, modelRouterTimeout, modelRouterInterval).Should(gomega.BeTrue())

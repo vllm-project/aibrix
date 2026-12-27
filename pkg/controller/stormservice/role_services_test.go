@@ -35,6 +35,7 @@ import (
 
 	orchestrationv1alpha1 "github.com/vllm-project/aibrix/api/orchestration/v1alpha1"
 	"github.com/vllm-project/aibrix/pkg/controller/constants"
+	"github.com/vllm-project/aibrix/pkg/controller/stormservice/exposure"
 )
 
 const roleServicesAnnotation = `[
@@ -321,19 +322,19 @@ func TestSyncRoleServicesSkipsUnownedService(t *testing.T) {
 	assert.Contains(t, event, "not controlled by this StormService")
 }
 
-func TestRoleServicesExcludeInferredRollingUpdates(t *testing.T) {
-	ss := newRoleServiceTestStormService(`[{"role":"thinker","port":8000,"gateway":true}]`, "thinker")
+func TestExistingMasterSurvivesMigrationToExplicitPooled(t *testing.T) {
+	ss := newRoleServiceTestStormService(`[{"role":"thinker","name":"master","port":26000,"publishNotReadyAddresses":true}]`, "thinker")
 	ss.Spec.Mode = ""
 	ss.Spec.Replicas = ptr.To(int32(1))
-	r, _ := newRoleServiceTestReconciler(t, ss)
-	for _, tc := range []struct {
-		strategy orchestrationv1alpha1.StormServiceUpdateStrategyType
-		want     int
-	}{
-		{"", 0}, {orchestrationv1alpha1.InPlaceUpdateStormServiceStrategyType, 1}, {orchestrationv1alpha1.RollingUpdateStormServiceStrategyType, 0},
-	} {
-		ss.Spec.UpdateStrategy.Type = tc.strategy
+	svc := buildRoleService(ss, ss.Name+"-thinker-master", exposure.RoleService{Role: "thinker", Name: "master", Port: 26000, PublishNotReadyAddresses: true})
+	svc.UID = "existing-master"
+	r, _ := newRoleServiceTestReconciler(t, ss, svc)
+	for _, mode := range []orchestrationv1alpha1.StormServiceMode{"", orchestrationv1alpha1.StormServicePooledMode} {
+		ss.Spec.Mode = mode
 		require.NoError(t, r.syncRoleServices(context.Background(), ss))
-		require.Len(t, listRoleServices(t, r, ss.Namespace), tc.want)
+		var current corev1.Service
+		require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(svc), &current))
+		require.Equal(t, svc.UID, current.UID)
+		require.True(t, current.Spec.PublishNotReadyAddresses)
 	}
 }

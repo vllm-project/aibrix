@@ -211,8 +211,8 @@ msgid ""
 msgstr "**角色独立扩缩** ：每个角色可按其负载与需求独立扩缩。"
 
 #: ../../source/designs/aibrix-stormservice.rst:70
-msgid "The ``stormservice.orchestration.aibrix.ai/role-services`` annotation requires explicit ``spec.mode: Pooled`` or inferred Pooled mode with ``InPlaceUpdate``. With inferred Pooled mode and rolling updates, two RoleSets can coexist even with one replica. The controller removes generated role Services in that configuration to prevent cross-revision connections."
-msgstr "``stormservice.orchestration.aibrix.ai/role-services`` 注解要求显式设置 ``spec.mode: Pooled``，或在推断为 Pooled 模式时使用 ``InPlaceUpdate``。推断为 Pooled 模式且采用滚动更新时，即使只有一个副本，也可能同时存在两个 RoleSet。控制器会在这种配置下删除生成的角色 Service，避免跨版本连接。"
+msgid "The ``stormservice.orchestration.aibrix.ai/role-services`` annotation still creates internal Services in inferred Pooled mode. With rolling updates, a Service can select Pods from two revisions. Set ``spec.mode: Pooled`` before enabling Gateway access to keep the master DNS name and update a single RoleSet in place. Gateway routing also supports inferred Pooled mode with ``InPlaceUpdate``."
+msgstr "``stormservice.orchestration.aibrix.ai/role-services`` 注解在推断为 Pooled 模式时仍会创建内部 Service。滚动更新期间，一个 Service 可能同时选中两个版本的 Pod。启用网关前可显式设置 ``spec.mode: Pooled``，保留 master 的 DNS 名称并原地更新单个 RoleSet。网关路由也支持使用 ``InPlaceUpdate`` 的隐式 Pooled 模式。"
 
 #: ../../source/designs/aibrix-stormservice.rst:72
 msgid "To expose a model through ModelRouter, set ``model.aibrix.ai/name`` on the StormService and add ``\"gateway\": true`` to one HTTP Service entry. ModelRouter uses the generated Service name and its ``port``. Selecting multiple entries or publishing unready addresses on the selected entry disables Gateway routing while preserving internal Services."

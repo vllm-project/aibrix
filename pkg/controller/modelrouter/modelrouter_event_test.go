@@ -62,9 +62,11 @@ func newEventTestRouter(t *testing.T, objs ...client.Object) *ModelRouter {
 	if err := orchestrationv1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
-	return &ModelRouter{
-		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build(),
+	builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...)
+	for _, obj := range routeObjects() {
+		builder.WithIndex(obj, routeIndex, indexedRoute)
 	}
+	return &ModelRouter{Client: builder.Build()}
 }
 
 func modelWorkloadLabels(modelName, port string) map[string]string {

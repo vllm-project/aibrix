@@ -6,6 +6,30 @@ Use an [AIBrix installation](https://aibrix.readthedocs.io/latest/getting_starte
 
 For queue-based Talker scaling, see the [Talker autoscaling example](../autoscaling/README.md).
 
+## Upgrading an existing deployment
+
+For an existing StormService with one replica and no explicit mode, set
+`spec.mode: Pooled` before enabling Gateway access. Internal Services keep
+their DNS names. With inferred Pooled mode and rolling updates, their selectors
+can span revisions, so ModelRouter skips Gateway routing.
+
+If you are moving a model from a Deployment to a StormService, check the
+existing HTTPRoute before retiring the Deployment. Older ModelRouter versions
+created routes without ownership labels. Verify the route's origin and backend
+against your deployment records. Only for a confirmed ModelRouter route, opt
+in to management using the actual route name and Gateway namespace.
+
+```bash
+kubectl -n aibrix-system get httproute qwen2-5-omni-3b-router -o yaml
+kubectl -n aibrix-system label httproute qwen2-5-omni-3b-router model.aibrix.ai/managed-route=true
+```
+
+This permits ModelRouter to update the route and remove it on opt-out.
+Leave manual routes and routes of uncertain origin unlabeled. Deploy the
+StormService and wait for its HTTP endpoint before removing the old Deployment.
+After the handoff, check the backend and confirm `Accepted=True` and
+`ResolvedRefs=True`.
+
 ## Deploy the pipeline
 
 From the repository root, apply the StormService in the `default` namespace.

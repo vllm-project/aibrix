@@ -200,9 +200,9 @@ func validateEntry(stormServiceName string, entry *RoleService, roles map[string
 	return nil
 }
 
-// SupportsRoleServices excludes rollouts where the role selector can match
+// SupportsGateway excludes rollouts where the role selector can match
 // multiple RoleSets. An omitted mode preserves the legacy rolling default.
-func SupportsRoleServices(ss *orchestrationv1alpha1.StormService) bool {
+func SupportsGateway(ss *orchestrationv1alpha1.StormService) bool {
 	return ss.Spec.ResolvedReplicas() <= 1 && ss.Spec.ResolvedMode() == orchestrationv1alpha1.StormServicePooledMode &&
 		(ss.Spec.Mode != "" || ss.Spec.UpdateStrategy.Type == orchestrationv1alpha1.InPlaceUpdateStormServiceStrategyType)
 }

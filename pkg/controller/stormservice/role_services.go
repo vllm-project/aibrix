@@ -37,10 +37,10 @@ import (
 // a Warning event and leaves the last valid Services untouched, so exposure can
 // never block scaling or rollout. Only Service API failures are returned.
 func (r *StormServiceReconciler) syncRoleServices(ctx context.Context, stormService *orchestrationv1alpha1.StormService) error {
-	if !exposure.SupportsRoleServices(stormService) {
+	if stormService.Spec.ResolvedMode() != orchestrationv1alpha1.StormServicePooledMode {
 		if _, ok := stormService.Annotations[constants.RoleServicesAnnotationKey]; ok {
 			r.EventRecorder.Eventf(stormService, corev1.EventTypeWarning, RoleServiceEventType,
-				"role services are only supported for Pooled StormServices with in-place updates; deleting generated role services")
+				"role services are only supported for Pooled StormServices; deleting generated role services")
 		}
 		return r.deleteStaleRoleServices(ctx, stormService, nil)
 	}
@@ -52,8 +52,10 @@ func (r *StormServiceReconciler) syncRoleServices(ctx context.Context, stormServ
 		return nil
 	}
 
-	if _, err := exposure.GatewayService(entries); err != nil {
+	if gateway, err := exposure.GatewayService(entries); err != nil {
 		r.EventRecorder.Eventf(stormService, corev1.EventTypeWarning, RoleServiceEventType, "invalid Gateway selection: %v", err)
+	} else if gateway != nil && !exposure.SupportsGateway(stormService) {
+		r.EventRecorder.Eventf(stormService, corev1.EventTypeWarning, RoleServiceEventType, "Gateway routing requires Pooled mode with in-place updates")
 	}
 
 	// Parse guarantees the generated names are unique.

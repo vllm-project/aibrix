@@ -28,6 +28,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 	gatewayv1beta1 "sigs.k8s.io/gateway-api/apis/v1beta1"
@@ -171,7 +172,17 @@ func TestStormRouteSurvivesLegacyWorkloadDeletion(t *testing.T) {
 	ss, svc := stormFixture()
 	m := newEventTestRouter(t, ss, svc)
 	labels := modelWorkloadLabels("omni", "8123")
-	m.createHTTPRoute("legacy", labels, nil)
+	// Older releases did not mark generated routes. Without an explicit
+	// operator decision we cannot distinguish one from a manual route.
+	legacy := m.buildHTTPRoute("legacy", "omni", labels, nil)
+	require.Empty(t, legacy.Labels)
+	require.NoError(t, m.Create(ctx, legacy))
+	m.createReferenceGrant("legacy")
+	require.NoError(t, m.ensureHTTPRoutes(ctx))
+	unchanged := getHTTPRoute(t, m.Client, "omni")
+	require.Equal(t, "legacy", string(*unchanged.Spec.Rules[0].BackendRefs[0].Namespace))
+	unchanged.Labels = map[string]string{routeManagedLabel: "true"}
+	require.NoError(t, m.Update(ctx, unchanged))
 	m.deleteHTTPRoute("legacy", labels, nil)
 	require.True(t, httpRouteExists(t, m.Client, "omni"))
 	require.NoError(t, m.ensureHTTPRoutes(ctx))
@@ -253,7 +264,8 @@ func TestStormDeleteConflictRechecksOptIn(t *testing.T) {
 	ctx := context.Background()
 	ss, svc := stormFixture()
 	m := newEventTestRouter(t, ss, svc)
-	m.stormChanges = make(chan struct{}, 1)
+	m.stormChanges = workqueue.NewTyped[string]()
+	defer m.stormChanges.ShutDown()
 	require.NoError(t, m.ensureHTTPRoutes(ctx))
 	base := m.Client
 	m.Client = conflictingStormDelete{base}
@@ -261,10 +273,73 @@ func TestStormDeleteConflictRechecksOptIn(t *testing.T) {
 	ss.Annotations = nil
 	require.NoError(t, m.Update(ctx, ss))
 	require.NoError(t, m.ensureHTTPRoutes(ctx))
-	require.Len(t, m.stormChanges, 1)
+	require.Equal(t, 1, m.stormChanges.Len())
 	m.Client = base
 	ss.Annotations = original
 	require.NoError(t, m.Update(ctx, ss))
 	require.NoError(t, m.ensureHTTPRoutes(ctx))
 	require.True(t, httpRouteExists(t, base, "omni"))
+}
+
+func TestStormQueueLimitsRenameAndServiceEventsToTheirModels(t *testing.T) {
+	ctx := context.Background()
+	ss, svc := stormFixture()
+	unrelated := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: ss.Namespace, Labels: modelWorkloadLabels("unrelated", "8000")}}
+	m := newEventTestRouter(t, ss, svc, unrelated)
+	m.stormChanges = workqueue.NewTyped[string]()
+	defer m.stormChanges.ShutDown()
+	reconcile := func(want string) {
+		t.Helper()
+		require.Positive(t, m.stormChanges.Len())
+		key, _ := m.stormChanges.Get()
+		defer m.stormChanges.Done(key)
+		require.Equal(t, want+"-router", key)
+		require.NoError(t, m.reconcileRoutes(ctx, key))
+		require.False(t, httpRouteExists(t, m.Client, "unrelated"))
+	}
+	m.signalStormChange(svc)
+	m.signalStormChange(ss)
+	require.Equal(t, 1, m.stormChanges.Len())
+	reconcile("omni")
+	require.True(t, httpRouteExists(t, m.Client, "omni"))
+	old := ss.DeepCopy()
+	ss.Labels[constants.ModelLabelName] = "renamed"
+	require.NoError(t, m.Update(ctx, ss))
+	m.signalStormChange(old)
+	m.signalStormChange(ss)
+	reconcile("omni")
+	reconcile("renamed")
+	require.False(t, httpRouteExists(t, m.Client, "omni"))
+	require.True(t, httpRouteExists(t, m.Client, "renamed"))
+	require.NoError(t, m.ensureHTTPRoutes(ctx))
+	require.True(t, httpRouteExists(t, m.Client, "unrelated"))
+}
+
+type conflictingRouteUpdate struct{ client.Client }
+
+func (c conflictingRouteUpdate) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	if _, ok := obj.(*gatewayv1.HTTPRoute); ok {
+		return apierrors.NewConflict(schema.GroupResource{Resource: "httproutes"}, obj.GetName(), errors.New("status changed"))
+	}
+	return c.Client.Update(ctx, obj, opts...)
+}
+
+func TestStormRouteHandoffRetriesConflict(t *testing.T) {
+	ctx := context.Background()
+	ss, svc := stormFixture()
+	m := newEventTestRouter(t, ss, svc)
+	m.stormChanges = workqueue.NewTyped[string]()
+	defer m.stormChanges.ShutDown()
+	m.createHTTPRoute("legacy", modelWorkloadLabels("omni", "8123"), nil)
+	base := m.Client
+	m.Client = conflictingRouteUpdate{base}
+	require.NoError(t, m.reconcileRoutes(ctx, "omni-router"))
+	require.Equal(t, 1, m.stormChanges.Len())
+	key, _ := m.stormChanges.Get()
+	defer m.stormChanges.Done(key)
+	require.Equal(t, "omni-router", key)
+	m.Client = base
+	require.NoError(t, m.reconcileRoutes(ctx, key))
+	route := getHTTPRoute(t, base, "omni")
+	require.Equal(t, svc.Name, string(route.Spec.Rules[0].BackendRefs[0].Name))
 }

@@ -23,10 +23,13 @@ import (
 	"reflect"
 	"strconv"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -34,18 +37,67 @@ import (
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 	gatewayv1beta1 "sigs.k8s.io/gateway-api/apis/v1beta1"
 
+	modelapi "github.com/vllm-project/aibrix/api/model/v1alpha1"
 	orchestration "github.com/vllm-project/aibrix/api/orchestration/v1alpha1"
 	"github.com/vllm-project/aibrix/pkg/constants"
 	controllerconstants "github.com/vllm-project/aibrix/pkg/controller/constants"
 	"github.com/vllm-project/aibrix/pkg/controller/stormservice/exposure"
+	"github.com/vllm-project/aibrix/pkg/utils"
 )
 
 const stormGatewayLabel = "model.aibrix.ai/stormservice-gateway"
 
-// Coalesce events and use the same oldest-workload selection as periodic
-// reconciliation. The Service can arrive after its StormService.
+// Index by the generated route name so annotation-based model names and
+// names that require DNS normalization use the same key as reconciliation.
+const routeIndex = "model.aibrix.ai/route-name"
+
+func indexedRoute(obj client.Object) []string {
+	switch obj.(type) {
+	case *gatewayv1.HTTPRoute:
+		return []string{obj.GetName()}
+	case *gatewayv1beta1.ReferenceGrant:
+		if name := obj.GetAnnotations()[routeIndex]; name != "" {
+			return []string{name}
+		}
+	default:
+		if model, ok := constants.ModelNameFromMetadata(obj.GetLabels(), obj.GetAnnotations()); ok {
+			return []string{utils.ModelRouterName(model)}
+		}
+	}
+	return nil
+}
+
+func routeObjects() []client.Object {
+	return []client.Object{
+		&appsv1.Deployment{}, &modelapi.ModelAdapter{}, &orchestration.RayClusterFleet{},
+		&orchestration.StormService{}, &gatewayv1.HTTPRoute{}, &gatewayv1beta1.ReferenceGrant{},
+	}
+}
+
+func (m *ModelRouter) indexModelRoutes(indexer client.FieldIndexer) error {
+	objects := routeObjects()
+	for _, gvk := range m.workloadGVKs {
+		obj := &unstructured.Unstructured{}
+		obj.SetGroupVersionKind(gvk)
+		objects = append(objects, obj)
+	}
+	for _, obj := range objects {
+		if err := indexer.IndexField(context.Background(), obj, routeIndex, indexedRoute); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func routeOptions(name string) []client.ListOption {
+	if name == "" {
+		return nil
+	}
+	return []client.ListOption{client.MatchingFields{routeIndex: name}}
+}
+
 func (m *ModelRouter) watchStormServices(mgr manager.Manager) error {
-	m.stormChanges = make(chan struct{}, 1)
+	m.stormChanges = workqueue.NewTyped[string]()
 	for _, obj := range []client.Object{&orchestration.StormService{}, &corev1.Service{}} {
 		informer, err := mgr.GetCache().GetInformer(context.Background(), obj)
 		if err != nil {
@@ -72,7 +124,9 @@ func (m *ModelRouter) watchStormServices(mgr manager.Manager) error {
 					_, service := current.(*corev1.Service)
 					if service || old.GetGeneration() != current.GetGeneration() || !maps.Equal(old.GetLabels(), current.GetLabels()) ||
 						!maps.Equal(old.GetAnnotations(), current.GetAnnotations()) || current.GetDeletionTimestamp() != nil {
+						// Transfer the Service-scoped grant before pruning the old route.
 						m.signalStormChange(current)
+						m.signalStormChange(old)
 					}
 				},
 			},
@@ -84,15 +138,38 @@ func (m *ModelRouter) watchStormServices(mgr manager.Manager) error {
 	return nil
 }
 
-func (m *ModelRouter) signalStormChange(_ any) {
-	select {
-	case m.stormChanges <- struct{}{}:
-	default:
+func (m *ModelRouter) enqueueRoute(name string) {
+	if m.stormChanges != nil && name != "" {
+		m.stormChanges.Add(name)
+	}
+}
+
+func (m *ModelRouter) signalStormChange(event any) {
+	if tombstone, ok := event.(cache.DeletedFinalStateUnknown); ok {
+		event = tombstone.Obj
+	}
+	obj, ok := event.(client.Object)
+	if !ok {
+		return
+	}
+	if svc, ok := obj.(*corev1.Service); ok {
+		owner := metav1.GetControllerOf(svc)
+		if owner == nil || owner.Kind != orchestration.StormServiceKind {
+			return
+		}
+		ss := &orchestration.StormService{}
+		if err := m.Get(context.Background(), client.ObjectKey{Namespace: svc.Namespace, Name: owner.Name}, ss); err != nil || ss.UID != owner.UID {
+			return
+		}
+		obj = ss
+	}
+	for _, name := range indexedRoute(obj) {
+		m.enqueueRoute(name)
 	}
 }
 
 func stormBackend(ss *orchestration.StormService) *exposure.RoleService {
-	if ss.DeletionTimestamp != nil || !exposure.SupportsRoleServices(ss) {
+	if ss.DeletionTimestamp != nil || !exposure.SupportsGateway(ss) {
 		return nil
 	}
 	entries, err := exposure.Parse(ss)
@@ -163,9 +240,9 @@ func (m *ModelRouter) stormGrantKey(namespace string, service gatewayv1.ObjectNa
 
 // Unlike the legacy namespace-wide grant, this authorizes only the selected
 // HTTP Service. Never adopt a grant with a conflicting name.
-func (m *ModelRouter) ensureStormGrant(ctx context.Context, key client.ObjectKey, service gatewayv1.ObjectName) error {
+func (m *ModelRouter) ensureStormGrant(ctx context.Context, key client.ObjectKey, service gatewayv1.ObjectName, routeName string) error {
 	grant := &gatewayv1beta1.ReferenceGrant{
-		ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace, Labels: map[string]string{stormGatewayLabel: m.gatewayNamespace()}},
+		ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{routeIndex: routeName}, Name: key.Name, Namespace: key.Namespace, Labels: map[string]string{stormGatewayLabel: m.gatewayNamespace()}},
 		Spec: gatewayv1beta1.ReferenceGrantSpec{
 			From: []gatewayv1beta1.ReferenceGrantFrom{{Group: gatewayv1.GroupName, Kind: "HTTPRoute", Namespace: gatewayv1.Namespace(m.gatewayNamespace())}},
 			To:   []gatewayv1beta1.ReferenceGrantTo{{Kind: "Service", Name: ptr.To(service)}},
@@ -182,23 +259,28 @@ func (m *ModelRouter) ensureStormGrant(ctx context.Context, key client.ObjectKey
 	if current.Labels[stormGatewayLabel] != m.gatewayNamespace() {
 		return fmt.Errorf("unmanaged ReferenceGrant %s", key)
 	}
-	if reflect.DeepEqual(current.Spec, grant.Spec) {
+	if reflect.DeepEqual(current.Spec, grant.Spec) && current.Annotations[routeIndex] == routeName {
 		return nil
 	}
+	if current.Annotations == nil {
+		current.Annotations = map[string]string{}
+	}
+	current.Annotations[routeIndex] = routeName
 	current.Spec = grant.Spec
 	return m.Update(ctx, &current)
 }
 
 // Sweep only resources marked by this Gateway, including opt-outs and
 // deletions missed while the controller was offline.
-func (m *ModelRouter) pruneStormResources(ctx context.Context, routes, grants map[client.ObjectKey]bool) error {
+func (m *ModelRouter) pruneStormResources(ctx context.Context, routes, grants map[client.ObjectKey]bool, opts ...client.ListOption) error {
 	selector := client.MatchingLabels{stormGatewayLabel: m.gatewayNamespace()}
+	opts = append(opts, selector)
 	var existing gatewayv1.HTTPRouteList
-	if err := m.List(ctx, &existing, client.InNamespace(m.gatewayNamespace()), selector); err != nil {
+	if err := m.List(ctx, &existing, append(opts, client.InNamespace(m.gatewayNamespace()))...); err != nil {
 		return err
 	}
 	var refs gatewayv1beta1.ReferenceGrantList
-	if err := m.List(ctx, &refs, selector); err != nil {
+	if err := m.List(ctx, &refs, opts...); err != nil {
 		return err
 	}
 	remove := func(obj client.Object) {
