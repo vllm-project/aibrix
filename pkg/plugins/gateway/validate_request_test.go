@@ -3545,3 +3545,20 @@ func TestChatModelDetachedFromBody(t *testing.T) {
 	clear(body)
 	require.Equal(t, "bench", model)
 }
+
+func TestResponsesAndCompletionsModelDetachedFromBody(t *testing.T) {
+	t.Run("responses", func(t *testing.T) {
+		body := []byte(`{"model":"bench","input":"hello"}`)
+		model, _, errRes := validateResponsesRequest("id", body)
+		require.Nil(t, errRes)
+		clear(body)
+		require.Equal(t, "bench", model)
+	})
+	t.Run("completions", func(t *testing.T) {
+		body := []byte(`{"model":"bench","prompt":"hello"}`)
+		model, _, _, errRes := validateCompletionRequestWithMeta("id", body, utils.User{})
+		require.Nil(t, errRes)
+		clear(body)
+		require.Equal(t, "bench", model)
+	})
+}

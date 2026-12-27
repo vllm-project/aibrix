@@ -382,7 +382,10 @@ func validateResponsesRequest(requestID string, requestBody []byte) (model strin
 	// emits usage in the terminal streaming event, so there is no stream_options
 	// .include_usage requirement to enforce for TPM-limited users.
 	var req responsesReqMinimal
-	if err := requestJSON.Unmarshal(requestBody, &req); err != nil {
+	// Sonic's byte API copies the entire body into a string. Borrow the
+	// immutable input for this synchronous decode and detach the model below.
+	input := unsafe.String(unsafe.SliceData(requestBody), len(requestBody))
+	if err := requestJSON.UnmarshalFromString(input, &req); err != nil {
 		logRequestBodyParseFailure(requestID, PathResponses, "error to unmarshal responses object", err, requestBody)
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "error processing request body", "", "", HeaderErrorRequestBodyProcessing, "true")
 		return
@@ -392,7 +395,7 @@ func validateResponsesRequest(requestID string, requestBody []byte) (model strin
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'model' is a required property", "", "model", HeaderErrorRequestBodyProcessing, "true")
 		return
 	}
-	model = req.Model
+	model = strings.Clone(req.Model)
 	if errRes = validateResponsesInput(requestID, req.Input); errRes != nil {
 		return
 	}
@@ -420,12 +423,15 @@ func validateCompletionRequestWithMeta(requestID string, requestBody []byte, use
 		N      json.RawMessage `json:"n"`
 		BestOf json.RawMessage `json:"best_of"`
 	}
-	if err := requestJSON.Unmarshal(requestBody, &req); err != nil {
+	// Sonic's byte API copies the entire body into a string. Borrow the
+	// immutable input for this synchronous decode and detach the model below.
+	input := unsafe.String(unsafe.SliceData(requestBody), len(requestBody))
+	if err := requestJSON.UnmarshalFromString(input, &req); err != nil {
 		logRequestBodyParseFailure(requestID, PathCompletions, "error to unmarshal completions object", err, requestBody)
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "error processing request body", "", "", HeaderErrorRequestBodyProcessing, "true")
 		return
 	}
-	model = req.Model
+	model = strings.Clone(req.Model)
 	stream = req.Stream
 	meta.n = parseOptionalPositiveInt(req.N)
 	meta.bestOf = parseOptionalPositiveInt(req.BestOf)
