@@ -152,62 +152,68 @@ func Add(mgr manager.Manager, runtimeConfig config.RuntimeConfig) error {
 
 	klog.InfoS("Starting modelrouter controller", "gatewayNamespace", modelRouter.gatewayNamespace(), "gatewayName", modelRouter.gatewayName())
 
-	_, err = deploymentInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    modelRouter.addRouteFromDeployment,
-		UpdateFunc: modelRouter.updateRouteFromWorkload,
-		DeleteFunc: modelRouter.deleteRouteFromDeployment,
-	})
-	if err != nil {
-		return err
-	}
-
-	_, err = modelInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    modelRouter.addRouteFromModelAdapter,
-		UpdateFunc: modelRouter.updateRouteFromWorkload,
-		DeleteFunc: modelRouter.deleteRouteFromModelAdapter,
-	})
-	if err != nil {
-		return err
-	}
-
-	_, err = fleetInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    modelRouter.addRouteFromRayClusterFleet,
-		UpdateFunc: modelRouter.updateRouteFromWorkload,
-		DeleteFunc: modelRouter.deleteRouteFromRayClusterFleet,
-	})
-	if err != nil {
-		return err
-	}
-
-	if err := modelRouter.watchStormServices(mgr); err != nil {
-		return err
-	}
-
-	// add dynamic informer for all workloads
+	// Handlers can run immediately when the manager cache is already started.
+	// Discover optional workloads and install every route index before attaching
+	// handlers, including the Deployment delete handler that lists StormServices.
 	for _, gvk := range watchedWorkloads {
 		exists, err := utils.GVKCheckExists(mgr.GetConfig(), gvk)
 		if err != nil || !exists {
 			klog.InfoS("skip informer (optional CRD)", "GVK", gvk, "exists", exists, "error", err)
 			continue
 		}
-		if err := addInformerForGVK(mgr, modelRouter, gvk); err != nil {
-			return err
-		}
 		modelRouter.workloadGVKs = append(modelRouter.workloadGVKs, gvk)
 	}
 
-	if err := modelRouter.indexModelRoutes(mgr.GetFieldIndexer()); err != nil {
-		return err
-	}
+	// Wait for late CRDs on the manager lifecycle without blocking setup of
+	// unrelated controllers. No workload callbacks run until indexing succeeds.
+	return mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		if err := modelRouter.indexModelRoutes(ctx, mgr.GetFieldIndexer()); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
 
-	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		if err := modelRouter.watchStormServices(mgr); err != nil {
+			return err
+		}
+
+		_, err := deploymentInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+			AddFunc:    modelRouter.addRouteFromDeployment,
+			UpdateFunc: modelRouter.updateRouteFromWorkload,
+			DeleteFunc: modelRouter.deleteRouteFromDeployment,
+		})
+		if err != nil {
+			return err
+		}
+
+		_, err = modelInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+			AddFunc:    modelRouter.addRouteFromModelAdapter,
+			UpdateFunc: modelRouter.updateRouteFromWorkload,
+			DeleteFunc: modelRouter.deleteRouteFromModelAdapter,
+		})
+		if err != nil {
+			return err
+		}
+
+		_, err = fleetInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+			AddFunc:    modelRouter.addRouteFromRayClusterFleet,
+			UpdateFunc: modelRouter.updateRouteFromWorkload,
+			DeleteFunc: modelRouter.deleteRouteFromRayClusterFleet,
+		})
+		if err != nil {
+			return err
+		}
+
+		for _, gvk := range modelRouter.workloadGVKs {
+			if err := addInformerForGVK(mgr, modelRouter, gvk); err != nil {
+				return err
+			}
+		}
+
 		modelRouter.Run(ctx)
 		return nil
-	})); err != nil {
-		return err
-	}
-
-	return nil
+	}))
 }
 
 type ModelRouter struct {

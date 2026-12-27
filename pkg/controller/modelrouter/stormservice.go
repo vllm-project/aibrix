@@ -22,12 +22,15 @@ import (
 	"maps"
 	"reflect"
 	"strconv"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
@@ -74,7 +77,7 @@ func routeObjects() []client.Object {
 	}
 }
 
-func (m *ModelRouter) indexModelRoutes(indexer client.FieldIndexer) error {
+func (m *ModelRouter) indexModelRoutes(ctx context.Context, indexer client.FieldIndexer) error {
 	objects := routeObjects()
 	for _, gvk := range m.workloadGVKs {
 		obj := &unstructured.Unstructured{}
@@ -82,7 +85,21 @@ func (m *ModelRouter) indexModelRoutes(indexer client.FieldIndexer) error {
 		objects = append(objects, obj)
 	}
 	for _, obj := range objects {
-		if err := indexer.IndexField(context.Background(), obj, routeIndex, indexedRoute); err != nil {
+		// Discovery can lag CRD installation. Retry only the missing type:
+		// indexes already installed on the other informers cannot be added twice.
+		waiting := false
+		err := wait.PollUntilContextCancel(ctx, time.Second, true, func(ctx context.Context) (bool, error) {
+			err := indexer.IndexField(ctx, obj, routeIndex, indexedRoute)
+			if meta.IsNoMatchError(err) {
+				if !waiting {
+					klog.InfoS("Waiting for ModelRouter resource discovery", "error", err)
+					waiting = true
+				}
+				return false, nil
+			}
+			return err == nil, err
+		})
+		if err != nil {
 			return err
 		}
 	}

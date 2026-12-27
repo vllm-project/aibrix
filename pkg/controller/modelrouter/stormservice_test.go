@@ -21,11 +21,13 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/util/workqueue"
@@ -389,4 +391,39 @@ func TestStormRouteHandoffWaitsForGrant(t *testing.T) {
 			require.Equal(t, deploy.Namespace, grants.Items[0].Namespace)
 		})
 	}
+}
+
+type delayedStormIndexer struct {
+	calls map[reflect.Type]int
+	err   error
+}
+
+func (i *delayedStormIndexer) IndexField(_ context.Context, obj client.Object, _ string, _ client.IndexerFunc) error {
+	key := reflect.TypeOf(obj)
+	i.calls[key]++
+	if _, ok := obj.(*api.StormService); ok && i.calls[key] == 1 {
+		return i.err
+	}
+	return nil
+}
+
+func TestRouteIndexRetriesOnlyUndiscoveredResource(t *testing.T) {
+	indexer := &delayedStormIndexer{
+		calls: map[reflect.Type]int{},
+		err:   &meta.NoKindMatchError{GroupKind: api.SchemeGroupVersion.WithKind(api.StormServiceKind).GroupKind()},
+	}
+	router := &ModelRouter{}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, router.indexModelRoutes(ctx, indexer))
+	for _, obj := range routeObjects() {
+		want := 1
+		if _, ok := obj.(*api.StormService); ok {
+			want = 2
+		}
+		require.Equal(t, want, indexer.calls[reflect.TypeOf(obj)], "%T", obj)
+	}
+	indexer.calls = map[reflect.Type]int{}
+	indexer.err = errors.New("cannot register index")
+	require.ErrorIs(t, router.indexModelRoutes(ctx, indexer), indexer.err)
 }
