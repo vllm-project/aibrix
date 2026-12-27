@@ -1,5 +1,6 @@
 import { createFromSource } from "fumadocs-core/search/server";
 import { notFound } from "next/navigation";
+import { searchTokenizer } from "../../../search";
 import { manuals } from "../../../source";
 
 export const dynamic = "force-static";
@@ -14,6 +15,7 @@ export async function GET(_: Request, { params }: { params: Promise<{ lang: stri
   if (lang !== "en" && lang !== "zh") notFound();
 
   return createFromSource(manuals[lang], {
+    tokenizer: searchTokenizer(lang),
     sort: { enabled: false },
     buildIndex: ({ url, data }) => ({
       id: url,

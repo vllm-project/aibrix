@@ -33,7 +33,7 @@ function Block({ lit }: { lit: boolean }) {
 
 export function Cluster() {
   return (
-    <svg className="cluster" viewBox="0 0 720 560" fill="none" aria-hidden="true">
+    <svg className="hero-cluster" viewBox="0 0 720 560" fill="none" aria-hidden="true">
       <defs>
         <linearGradient id="left" x1="0" y1=".1" x2="1" y2=".7">
           <stop stopColor="#0940ab"/><stop offset=".55" stopColor="#1263ed"/><stop offset="1" stopColor="#239dff"/>

@@ -1,11 +1,23 @@
 import type { SortedResult } from "fumadocs-core/search";
 import { staticClient } from "fumadocs-core/search/client/orama-static";
+import { create } from "zbsearch";
+import { tokenizer } from "zbsearch/components";
 
-export function createDocsSearchClient(locale: string) {
+const { stemmer } = tokenizer.createTokenizer({ language: "english", stemming: true });
+
+// Keep multilingual word boundaries for technical terms such as session-affinity.
+// Static indexes store the language but not the stemmer used to build them.
+export function searchTokenizer(locale: string) {
+  return { language: "multilingual" as const, stemmer: locale === "en" ? stemmer : undefined };
+}
+
+export function createDocsSearchClient(locale: string, limit?: number) {
   return staticClient({
     from: `/${locale}/search-index.json`,
     locale,
+    initDB: () => create({ schema: { _: "string" }, components: { tokenizer: searchTokenizer(locale) } }),
     search: {
+      limit,
       groupBy: { properties: ["page_id"], maxResult: 2 },
       // Prefer title hits over repeated terms in large code blocks.
       sortBy: (a, b) => b[1] * (b[2].type === "page" ? 2 : 1) - a[1] * (a[2].type === "page" ? 2 : 1),

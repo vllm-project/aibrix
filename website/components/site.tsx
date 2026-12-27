@@ -36,7 +36,7 @@ function isChinese(path: string) {
 
 export function Html({ children, className }: ComponentProps<"html">) {
   const lang = isChinese(usePathname()) ? "zh-CN" : "en";
-  return <html lang={lang} suppressHydrationWarning className={className}>{children}</html>;
+  return <html lang={lang} data-scroll-behavior="smooth" suppressHydrationWarning className={className}>{children}</html>;
 }
 
 // Each route already provides its own main landmark.

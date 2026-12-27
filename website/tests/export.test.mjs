@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { globSync, readFileSync } from "node:fs";
 import { test } from "node:test";
-import { staticClient } from "fumadocs-core/search/client/orama-static";
 import { createDocsSearchClient, resultRows } from "../search.ts";
 import { copyText } from "../components/document-text.ts";
 
@@ -21,11 +20,8 @@ test("both languages publish every guide and blog article", async t => {
   assert.ok(guides.length);
   assert.deepEqual(paths("zh"), guides);
   for (const lang of ["en", "zh"]) {
-    const client = staticClient({
-      from: `/${lang}/search-index.json`,
-      locale: lang,
-      search: { limit: guides.length * 2, groupBy: { properties: ["page_id"], maxResult: 1 } },
-    });
+    // Each guide can return a page plus two matching sections.
+    const client = createDocsSearchClient(lang, guides.length * 3);
     const results = await client.search("");
     const urls = new Set(results.filter(hit => hit.type === "page").map(page => page.url));
     assert.equal(urls.size, guides.length);
@@ -45,6 +41,15 @@ test("copying a shell transcript keeps commands, variables and continuation line
   assert.equal(copyText('$ kubectl get svc\nNAME  PORT\naibrix  80\n$ echo "$HOST"\n'), 'kubectl get svc\necho "$HOST"');
   assert.equal(copyText('  $ kubectl get \\\n    pods\nNAME'), 'kubectl get \\\n    pods');
   assert.equal(copyText('export HOST="$(hostname)"\necho "$HOST"\n'), 'export HOST="$(hostname)"\necho "$HOST"');
+});
+
+test("English search finds the same guides for singular and plural forms", async t => {
+  serveIndexes(t);
+  const client = createDocsSearchClient("en");
+  const guides = async term => new Set(resultRows(await client.search(term), term).map(row => row.id));
+  const affinity = await guides("affinity");
+  assert.ok(affinity.has("/en/docs/features/gateway-routing/agentic-routing"));
+  assert.deepEqual(await guides("affinities"), affinity);
 });
 
 test("native search links to sections and retains code and exact YAML excerpts", async t => {
