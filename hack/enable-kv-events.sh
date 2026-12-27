@@ -53,44 +53,12 @@ if [ "$ENGINE" = "sglang" ]; then
     exit 0
 fi
 
-# Patch deployment to add KV event configuration
+# Patch deployment to add the KV event label and ports
 kubectl patch deployment -n $NAMESPACE $DEPLOYMENT --type='json' -p='[
   {
     "op": "add",
     "path": "/spec/template/metadata/labels/model.aibrix.ai~1kv-events-enabled",
     "value": "true"
-  },
-  {
-    "op": "add",
-    "path": "/spec/template/spec/containers/0/env/-",
-    "value": {
-      "name": "VLLM_ENABLE_KV_CACHE_EVENTS",
-      "value": "true"
-    }
-  },
-  {
-    "op": "add",
-    "path": "/spec/template/spec/containers/0/env/-",
-    "value": {
-      "name": "VLLM_KV_EVENTS_PUBLISHER",
-      "value": "zmq"
-    }
-  },
-  {
-    "op": "add",
-    "path": "/spec/template/spec/containers/0/env/-",
-    "value": {
-      "name": "VLLM_KV_EVENTS_ENDPOINT",
-      "value": "tcp://*:5557"
-    }
-  },
-  {
-    "op": "add",
-    "path": "/spec/template/spec/containers/0/env/-",
-    "value": {
-      "name": "VLLM_KV_EVENTS_REPLAY_ENDPOINT",
-      "value": "tcp://*:5558"
-    }
   },
   {
     "op": "add",
@@ -112,4 +80,5 @@ kubectl patch deployment -n $NAMESPACE $DEPLOYMENT --type='json' -p='[
   }
 ]'
 
-echo "Deployment updated. Pods will be recreated with KV events enabled."
+echo "vLLM reads these settings from its command line. Add this flag to the launch command:"
+echo "  --kv-events-config '{\"enable_kv_cache_events\":true,\"publisher\":\"zmq\",\"endpoint\":\"tcp://*:5557\",\"replay_endpoint\":\"tcp://*:5558\"}'"
