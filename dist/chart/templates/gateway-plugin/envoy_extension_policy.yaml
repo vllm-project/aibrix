@@ -12,6 +12,15 @@ spec:
     - group: gateway.networking.k8s.io
       kind: HTTPRoute
       name: {{ include "aibrix.fullname" . }}-reserved-router
+  # Model HTTPRoutes created by ModelRouter match on the model header, so a request
+  # can select one directly without passing through reserved-router. Attaching
+  # them to this same policy keeps such requests behind ext_proc, and keeps one
+  # ext_proc filter for requests that ext_proc reroutes to a model route.
+  targetSelectors:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      matchLabels:
+        model.aibrix.ai/model-router: "true"
   extProc:
     - backendRefs:
         - group: ''

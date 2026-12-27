@@ -414,6 +414,39 @@ func TestEnsureHTTPRoutesUpdatesRouteMissingNewPaths(t *testing.T) {
 	}
 }
 
+// A route created before model routes were labeled is not selected by the
+// gateway-plugins ext_proc policy until the resync labels it.
+func TestEnsureHTTPRoutesLabelsRouteFromOlderRelease(t *testing.T) {
+	const modelName = "llama-7b"
+	deploy := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "llama-deploy",
+			Namespace: "models",
+			Labels:    modelWorkloadLabels(modelName, "8000"),
+		},
+	}
+	m := newEventTestRouter(t, deploy)
+	m.addRouteFromDeployment(deploy)
+
+	route := getHTTPRoute(t, m.Client, modelName)
+	route.Labels = map[string]string{"example.com/keep": "yes"}
+	if err := m.Update(context.Background(), route); err != nil {
+		t.Fatalf("update HTTPRoute: %v", err)
+	}
+
+	if err := m.ensureHTTPRoutes(context.Background()); err != nil {
+		t.Fatalf("ensureHTTPRoutes() error = %v", err)
+	}
+	got := getHTTPRoute(t, m.Client, modelName).Labels
+	if got[constants.ModelRouterRouteLabel] != constants.ModelRouterRouteLabelValue {
+		t.Errorf("route label %s = %q, want %q", constants.ModelRouterRouteLabel,
+			got[constants.ModelRouterRouteLabel], constants.ModelRouterRouteLabelValue)
+	}
+	if got["example.com/keep"] != "yes" {
+		t.Errorf("resync dropped an existing route label: %v", got)
+	}
+}
+
 func TestEnsureHTTPRoutesUpdatesRouteOnPortChange(t *testing.T) {
 	const modelName = "llama-7b"
 	deploy := &appsv1.Deployment{

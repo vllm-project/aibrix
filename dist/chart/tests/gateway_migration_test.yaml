@@ -15,6 +15,13 @@ tests:
             - group: gateway.networking.k8s.io
               kind: HTTPRoute
               name: RELEASE-NAME-aibrix-reserved-router
+      - equal:
+          path: spec.targetSelectors
+          value:
+            - group: gateway.networking.k8s.io
+              kind: HTTPRoute
+              matchLabels:
+                model.aibrix.ai/model-router: "true"
       - notExists:
           path: spec.extProc[0].allowModeOverride
       - notExists:

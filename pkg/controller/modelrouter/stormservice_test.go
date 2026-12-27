@@ -65,6 +65,7 @@ func TestStormRouteLifecycle(t *testing.T) {
 	require.NoError(t, m.Create(ctx, svc))
 	reconcile()
 	route := getHTTPRoute(t, m.Client, "omni")
+	require.Equal(t, constants.ModelRouterRouteLabelValue, route.Labels[constants.ModelRouterRouteLabel])
 	var paths []string
 	for _, rule := range route.Spec.Rules {
 		require.LessOrEqual(t, len(rule.Matches), 8)
@@ -177,7 +178,7 @@ func TestStormRouteSurvivesLegacyWorkloadDeletion(t *testing.T) {
 	// Older releases did not mark generated routes. Without an explicit
 	// operator decision we cannot distinguish one from a manual route.
 	legacy := m.buildHTTPRoute("legacy", "omni", labels, nil)
-	require.Empty(t, legacy.Labels)
+	legacy.Labels = nil
 	require.NoError(t, m.Create(ctx, legacy))
 	require.NoError(t, m.createReferenceGrant(ctx, "legacy"))
 	require.NoError(t, m.ensureHTTPRoutes(ctx))
@@ -190,6 +191,7 @@ func TestStormRouteSurvivesLegacyWorkloadDeletion(t *testing.T) {
 	require.NoError(t, m.ensureHTTPRoutes(ctx))
 	route := getHTTPRoute(t, m.Client, "omni")
 	require.Equal(t, svc.Name, string(route.Spec.Rules[0].BackendRefs[0].Name))
+	require.Equal(t, constants.ModelRouterRouteLabelValue, route.Labels[constants.ModelRouterRouteLabel])
 	var refs gatewayv1beta1.ReferenceGrantList
 	require.NoError(t, m.List(ctx, &refs))
 	require.Len(t, refs.Items, 1)

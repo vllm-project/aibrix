@@ -444,7 +444,7 @@ func (m *ModelRouter) buildHTTPRoute(namespace, modelName string, labels map[str
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        utils.ModelRouterName(modelName),
 			Namespace:   m.gatewayNamespace(),
-			Labels:      consoleRouteLabels(labels),
+			Labels:      modelRouteLabels(labels),
 			Annotations: consoleRouteAnnotations(annotations),
 		},
 		Spec: gatewayv1.HTTPRouteSpec{
@@ -913,9 +913,15 @@ func (m *ModelRouter) updateHTTPRouteIfStale(ctx context.Context, route, desired
 			}
 			route.Labels[stormGatewayLabel] = desired.Labels[stormGatewayLabel]
 		}
-	} else if httpRouteSpecMatches(route, desired) {
+	} else if route.Labels[constants.ModelRouterRouteLabel] == constants.ModelRouterRouteLabelValue && httpRouteSpecMatches(route, desired) {
 		return
 	}
+	// Routes created before the label existed get it here; without it the
+	// gateway's ext_proc policy does not select them.
+	if route.Labels == nil {
+		route.Labels = map[string]string{}
+	}
+	route.Labels[constants.ModelRouterRouteLabel] = constants.ModelRouterRouteLabelValue
 	route.Spec.ParentRefs = desired.Spec.ParentRefs
 	route.Spec.Rules = desired.Spec.Rules
 	if err := m.Update(ctx, route); err != nil {
@@ -987,6 +993,18 @@ func (m *ModelRouter) getWorkload(ctx context.Context, workload client.Object) (
 		return nil, err
 	}
 	return current, nil
+}
+
+// modelRouteLabels returns the labels of a model HTTPRoute: the label the
+// gateway's ext_proc policy selects on, plus the console's labels.
+func modelRouteLabels(labels map[string]string) map[string]string {
+	result := map[string]string{
+		constants.ModelRouterRouteLabel: constants.ModelRouterRouteLabelValue,
+	}
+	for k, v := range consoleRouteLabels(labels) {
+		result[k] = v
+	}
+	return result
 }
 
 func consoleRouteLabels(labels map[string]string) map[string]string {
