@@ -1,7 +1,7 @@
 import { guide } from "../lib/source";
 import type { Metadata } from "next";
 import { fontVariables } from "../fonts";
-import { Html, Site } from "../components/layout/site";
+import { Html, Site } from "../components/layout/site-layout";
 import "../styles/global.css";
 
 export const metadata: Metadata = {

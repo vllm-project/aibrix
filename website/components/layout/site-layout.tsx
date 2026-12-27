@@ -5,11 +5,11 @@ import { RootProvider } from "fumadocs-ui/provider/next";
 import { usePathname, useRouter } from "next/navigation";
 import { lazy, type ComponentProps, type ReactNode } from "react";
 import { localizedPath } from "../../lib/language";
-import { SiteFooter } from "./site-footer";
+import { Footer } from "./footer";
 import { Wordmark } from "./wordmark";
-import { ThemeSwitch } from "./theme-switch";
-import { GitHubLink } from "./github-link";
-import { FestiveToggle } from "../contributors/festive/festive-toggle";
+import { ThemeSwitch } from "./theme";
+import { GitHubLink } from "./github";
+import { FestiveToggle } from "../contributors/festive/toggle";
 
 const Search = lazy(() => import("./search"));
 
@@ -86,7 +86,7 @@ export function Site({children, intros}: {children: ReactNode; intros: Record<"e
           {type:"custom",secondary:true,children:<GitHubLink/>},
         ]}>
         {children}
-        <SiteFooter lang={lang} intro={intros[lang]}/>
+        <Footer lang={lang} intro={intros[lang]}/>
       </HomeLayout>
     </RootProvider>
   );

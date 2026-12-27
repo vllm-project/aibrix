@@ -1,6 +1,6 @@
 import { Card, Cards } from "fumadocs-ui/components/card";
 import { isValidElement, type ComponentProps } from "react";
-import { CodeBlock, Diagram, HeadingLink } from "./content";
+import { CodeBlock, Diagram, HeadingLink } from "./elements";
 
 function heading(Tag: "h2" | "h3" | "h4") {
   return function Heading({ children, id, ...props }: ComponentProps<"h2">) {

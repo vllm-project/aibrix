@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { globSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { createDocsSearchClient } from "../lib/search.ts";
-import { copyText } from "../lib/document-text.ts";
+import { copyText } from "../lib/copy-text.ts";
 
 const read = (path: string) => readFileSync(path, "utf8");
 const files = new Set(globSync("**/*", { cwd: "out", withFileTypes: true })

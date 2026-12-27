@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowUp, Check, Link2 } from "lucide-react";
-import { copyText } from "../../lib/document-text";
+import { copyText } from "../../lib/copy-text";
 import { useTheme } from "next-themes";
 import { useI18n } from "fumadocs-ui/contexts/i18n";
 

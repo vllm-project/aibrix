@@ -3,7 +3,7 @@ import { localizedPath } from "../../../../lib/language";
 import { ArrowLeft } from "lucide-react";
 import { components } from "../../../../components/docs/mdx";
 import { journal } from "../../../../lib/posts";
-import { Byline, Cover, Entry } from "../../../../components/blog/journal";
+import { Byline, Cover, Entry } from "../../../../components/blog/post";
 
 type Props = { params: Promise<{ lang: string; slug: string }> };
 export const dynamicParams = false;
