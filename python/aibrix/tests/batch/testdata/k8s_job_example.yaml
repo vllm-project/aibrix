@@ -30,7 +30,6 @@ spec:
     spec:
       serviceAccountName: job-reader-sa
       automountServiceAccountToken: true
-      shareProcessNamespace: true
       restartPolicy: Never
       enableServiceLinks: false
       containers:
@@ -89,7 +88,9 @@ spec:
               value: /tmp/aibrix-storage
             - name: LLM_READY_ENDPOINT
               value: http://localhost:8000/ready
+      initContainers:
         - name: llm-engine
+          restartPolicy: Always
           image: aibrix/vllm-mock:nightly
           ports:
             - containerPort: 8000
@@ -97,7 +98,7 @@ spec:
             - /bin/sh
             - -c
           args:
-            - WORKER_VICTIM=1 python app.py || true
+            - "trap 'kill $pid' TERM; python app.py & pid=$!; wait $pid"
           readinessProbe:
             failureThreshold: 3
             httpGet:

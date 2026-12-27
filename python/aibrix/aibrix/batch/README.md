@@ -16,19 +16,22 @@ The batch processing system consists of several key components:
 The `worker.py` script implements a **sidecar pattern** where:
 
 1. **batch-worker container**: Runs the worker script (exits when complete)
-2. **llm-engine container**: Runs vLLM as a persistent service
+2. **llm-engine container**: Runs vLLM as a native sidecar (an init container with `restartPolicy: Always`)
 
 ### Workflow
 
-1. Both containers start simultaneously in the same pod
+1. Kubernetes starts the engine sidecar, then the worker
 2. Worker waits for vLLM health check on `localhost:8000`
 3. Worker loads its parent Kubernetes Job spec using the Kubernetes API
 4. Worker transforms the K8s Job to BatchJob using BatchJobTransformer
 5. Worker creates BatchDriver and executes the job
 6. Worker tracks job until FINALIZING state
 7. Worker exits with status code 0
-8. Kubernetes sends SIGTERM to vLLM container
+8. Kubernetes sends SIGTERM to the engine sidecar, and SIGKILL if it has not
+   stopped when the termination grace period (30 seconds by default) ends
 9. Pod completes successfully
+
+An engine that ignores SIGTERM delays Job completion by the whole grace period.
 
 ## Deployment template engine arguments
 
@@ -170,18 +173,26 @@ spec:
 
 #### Storage Backend Testing
 
+Reference storage credentials from a Secret in the Job's namespace.
+
 For **S3 Backend**:
 ```yaml
 env:
 - name: STORAGE_TYPE
   value: "S3"
-- name: AWS_ACCESS_KEY_ID
-  value: "your-access-key"
-- name: AWS_SECRET_ACCESS_KEY
-  value: "your-secret-key"  
-- name: AWS_REGION
+- name: STORAGE_AWS_ACCESS_KEY_ID
+  valueFrom:
+    secretKeyRef:
+      name: aibrix-s3-credentials
+      key: access-key-id
+- name: STORAGE_AWS_SECRET_ACCESS_KEY
+  valueFrom:
+    secretKeyRef:
+      name: aibrix-s3-credentials
+      key: secret-access-key
+- name: STORAGE_AWS_REGION
   value: "us-west-2"
-- name: S3_BUCKET
+- name: STORAGE_AWS_BUCKET
   value: "your-batch-bucket"
 ```
 
@@ -190,14 +201,22 @@ For **TOS Backend**:
 env:
 - name: STORAGE_TYPE
   value: "TOS"
-- name: TOS_ACCESS_KEY
-  value: "your-tos-key"
-- name: TOS_SECRET_KEY
-  value: "your-tos-secret"
-- name: TOS_ENDPOINT
+- name: STORAGE_TOS_ACCESS_KEY
+  valueFrom:
+    secretKeyRef:
+      name: aibrix-tos-credentials
+      key: access-key
+- name: STORAGE_TOS_SECRET_KEY
+  valueFrom:
+    secretKeyRef:
+      name: aibrix-tos-credentials
+      key: secret-key
+- name: STORAGE_TOS_ENDPOINT
   value: "https://tos-s3-cn-beijing.volces.com"
-- name: TOS_REGION
+- name: STORAGE_TOS_REGION
   value: "cn-beijing"
+- name: STORAGE_TOS_BUCKET
+  value: "your-batch-bucket"
 ```
 
 #### Custom vLLM Configuration

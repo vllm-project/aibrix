@@ -18,6 +18,9 @@ spec:
           - "8090"
           - --enable-k8s-support
         env:
+          # This Secret must also exist in the batch Job's namespace.
+          - name: WORKER_STORAGE_AWS_SECRET_NAME
+            value: aibrix-s3-credentials
           - name: STORAGE_AWS_ACCESS_KEY_ID
             valueFrom:
               secretKeyRef:

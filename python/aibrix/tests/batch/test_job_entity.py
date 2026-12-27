@@ -541,7 +541,7 @@ class TestBatchJobEntityCreation:
         assert pod_annotations[JobAnnotationKey.PROFILE_NAME.value] == "unittest"
         assert manifest["spec"]["suspend"] is True
         assert (
-            manifest["spec"]["template"]["spec"]["containers"][1]["image"]
+            manifest["spec"]["template"]["spec"]["initContainers"][0]["image"]
             == "aibrix/vllm-mock:nightly"
         )
 

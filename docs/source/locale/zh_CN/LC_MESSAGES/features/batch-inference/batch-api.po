@@ -438,6 +438,132 @@ msgid ""
 "service deployment."
 msgstr "该 patch 会将 TOS 环境变量注入元数据服务 deployment。"
 
+#: ../../source/features/batch-inference/batch-api.rst:271
+msgid "Batch worker storage credentials"
+msgstr "批处理工作进程的存储凭证"
+
+#: ../../source/features/batch-inference/batch-api.rst:273
+msgid ""
+"Batch workers read storage credentials from a Kubernetes Secret. The Secret "
+"must exist in the namespace where batch Jobs run, which is ``default``. If "
+"the Secret or one of its keys is missing, the worker container does not "
+"start, and the batch stays in progress until its completion window ends."
+msgstr ""
+"批处理工作进程从 Kubernetes Secret 读取存储凭证。该 Secret 必须位于批处理 Job 运行的命名空间，即 "
+"``default``。如果缺少该 Secret 或其中的某个键，工作进程容器将无法启动，批处理会一直处于进行中状态，直到其完成时限结束。"
+
+#: ../../source/features/batch-inference/batch-api.rst:275
+msgid ""
+"The Secret names below are defaults. To use another name, set the "
+"environment variable on the metadata service. The keys are fixed, and only "
+"the credentials that the metadata service uses are needed:"
+msgstr "以下 Secret 名称为默认值。如需使用其他名称，请在元数据服务上设置对应的环境变量。键名是固定的，并且只需要提供元数据服务所使用的凭证："
+
+#: ../../source/features/batch-inference/batch-api.rst:277
+msgid ""
+"S3 and S3-compatible storage: ``aibrix-s3-credentials`` "
+"(``WORKER_STORAGE_AWS_SECRET_NAME``), with the keys ``access-key-id`` and "
+"``secret-access-key``."
+msgstr ""
+"S3 及兼容 S3 的存储：``aibrix-s3-credentials`` "
+"（``WORKER_STORAGE_AWS_SECRET_NAME``），键名为 ``access-key-id`` 和 ``secret-"
+"access-key``。"
+
+#: ../../source/features/batch-inference/batch-api.rst:279
+msgid ""
+"TOS: ``aibrix-tos-credentials`` (``WORKER_STORAGE_TOS_SECRET_NAME``), with "
+"the keys ``access-key`` and ``secret-key``."
+msgstr ""
+"TOS：``aibrix-tos-credentials`` （``WORKER_STORAGE_TOS_SECRET_NAME``），键名为 "
+"``access-key`` 和 ``secret-key``。"
+
+#: ../../source/features/batch-inference/batch-api.rst:281
+msgid ""
+"Azure Blob Storage: ``aibrix-azure-credentials`` "
+"(``WORKER_STORAGE_AZURE_SECRET_NAME``), with the keys ``connection-string``,"
+" ``account-key``, and ``sas-token``."
+msgstr ""
+"Azure Blob Storage：``aibrix-azure-credentials`` "
+"（``WORKER_STORAGE_AZURE_SECRET_NAME``），键名为 ``connection-string``、``account-"
+"key`` 和 ``sas-token``。"
+
+#: ../../source/features/batch-inference/batch-api.rst:283
+msgid ""
+"``aibrix_gen_secrets`` creates the S3 and TOS Secrets. For Azure, create the"
+" Secret yourself, for example:"
+msgstr "``aibrix_gen_secrets`` 会创建 S3 和 TOS 的 Secret。对于 Azure，请自行创建 Secret，例如："
+
+#: ../../source/features/batch-inference/batch-api.rst:290
+msgid ""
+"Storage endpoints must not contain userinfo, query strings, or fragments. "
+"Put an Azure SAS token in the Secret, not in the account URL."
+msgstr "存储端点不得包含用户信息、查询字符串或片段。请将 Azure SAS 令牌放入 Secret，而不是账户 URL。"
+
+#: ../../source/features/batch-inference/batch-api.rst:292
+msgid ""
+"Use an identity that can reach only the batch bucket or container. "
+"``aibrix_gen_secrets s3`` copies the credentials of the active AWS profile, "
+"so select the right profile first."
+msgstr ""
+"请使用只能访问批处理存储桶或容器的身份。``aibrix_gen_secrets s3`` 会复制当前 AWS "
+"配置文件的凭证，因此请先选择正确的配置文件。"
+
+#: ../../source/features/batch-inference/batch-api.rst:294
+msgid ""
+"When upgrading, create the Secret in the Job namespace before you submit a "
+"batch. Then delete the batch Jobs that earlier versions created, and rotate "
+"the storage credentials."
+msgstr "升级时，请在提交批处理之前先在 Job 所在的命名空间中创建 Secret，然后删除旧版本创建的批处理 Job，并轮换存储凭证。"
+
+#: ../../source/features/batch-inference/batch-api.rst:297
+msgid "Batch worker lifecycle"
+msgstr "批处理工作进程生命周期"
+
+#: ../../source/features/batch-inference/batch-api.rst:299
+msgid ""
+"In a batch Job, the worker is the main container and the engine runs as a "
+"native sidecar, which is an entry in ``initContainers`` with "
+"``restartPolicy: Always``. Kubernetes enables native sidecars by default "
+"from version 1.29. The engine starts before the worker, and Kubernetes stops"
+" it when the worker exits."
+msgstr ""
+"在批处理 Job 中，工作进程是主容器，推理引擎作为原生 sidecar 运行，即 ``initContainers`` 中设置了 "
+"``restartPolicy: Always`` 的条目。Kubernetes 从 1.29 版本起默认启用原生 "
+"sidecar。引擎先于工作进程启动，并在工作进程退出后由 Kubernetes 停止。"
+
+#: ../../source/features/batch-inference/batch-api.rst:301
+msgid ""
+"The Job completes only after the engine has stopped, so engines should exit "
+"promptly on SIGTERM. Kubernetes kills an engine that is still running when "
+"the termination grace period ends, after 30 seconds by default."
+msgstr ""
+"引擎停止后 Job 才会完成，因此引擎应在收到 SIGTERM 后尽快退出。如果终止宽限期（默认 30 秒）结束时引擎仍在运行，Kubernetes "
+"会强制终止它。"
+
+#: ../../source/features/batch-inference/batch-api.rst:303
+msgid ""
+"The engine's state is in the Pod's ``initContainerStatuses``. Its logs are "
+"still available with ``kubectl logs <pod> -c llm-engine``."
+msgstr ""
+"引擎的状态位于 Pod 的 ``initContainerStatuses`` 中。仍可使用 ``kubectl logs <pod> -c llm-"
+"engine`` 查看引擎日志。"
+
+#: ../../source/features/batch-inference/batch-api.rst:305
+msgid ""
+"The metadata service and the ``aibrix/runtime`` image can be upgraded in "
+"either order. In Jobs that an earlier metadata service created, the engine "
+"is an ordinary container, and the worker still stops the mock engine when it "
+"finishes. If you use an Azure connection string with "
+"``WORKER_STORAGE_AZURE_ACCOUNT_URL``, upgrade the runtime image first, "
+"because earlier workers do not apply that override."
+msgstr "元数据服务和 ``aibrix/runtime`` 镜像可以按任意顺序升级。在旧版元数据服务创建的 Job 中，引擎是普通容器，工作进程结束时仍会停止其中的 mock 引擎。如果同时使用 Azure 连接字符串和 ``WORKER_STORAGE_AZURE_ACCOUNT_URL``，请先升级运行时镜像，因为旧版工作进程不会应用该覆盖设置。"
+
+#: ../../source/features/batch-inference/batch-api.rst:307
+msgid ""
+"With Azure Workload Identity, only the worker container receives the "
+"identity token."
+msgstr "使用 Azure Workload Identity 时，只有工作进程容器会获得身份令牌。"
+
 #: ../../source/features/batch-inference/batch-api.rst:264
 msgid "Examples"
 msgstr "示例"

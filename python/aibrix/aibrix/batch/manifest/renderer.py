@@ -550,10 +550,8 @@ class JobManifestRenderer(_RendererSupport):
     def _system_base(self) -> Dict[str, Any]:
         """Return the immutable worker-and-pod-policy skeleton.
 
-        Mirrors the structural fields of the legacy
-        python/aibrix/aibrix/metadata/setting/k8s_job_template.yaml so
-        existing controllers and worker entrypoint observe identical
-        behavior.
+        The worker is the main container. ``_apply_template`` adds the engine
+        as a native sidecar.
         """
         extra_pod_labels, sa_override = build_worker_pod_identity()
         pod_labels = {"app": _DEFAULT_LABEL_APP, **extra_pod_labels}
@@ -578,7 +576,6 @@ class JobManifestRenderer(_RendererSupport):
                     "spec": {
                         "serviceAccountName": service_account,
                         "automountServiceAccountToken": True,
-                        "shareProcessNamespace": True,
                         "restartPolicy": "Never",
                         # WORKAROUND for an env-naming collision: legacy
                         # K8s service-link injection emits REDIS or S3 related
@@ -619,9 +616,11 @@ class JobManifestRenderer(_RendererSupport):
             template, port, served_model_name
         )
 
-        # Append engine container to the pod spec containers list.
-        containers = manifest["spec"]["template"]["spec"]["containers"]
-        containers.append(engine_container)
+        # A native sidecar runs for as long as the worker does, and the kubelet
+        # stops it when the worker exits, so the worker does not have to find
+        # and signal the engine process itself.
+        engine_container["restartPolicy"] = "Always"
+        manifest["spec"]["template"]["spec"]["initContainers"] = [engine_container]
 
         # Worker readiness URL must follow the engine's actual port +
         # health endpoint; otherwise the worker probes the wrong target
@@ -758,6 +757,16 @@ class JobManifestRenderer(_RendererSupport):
             if all(v for _, v in file_ids):
                 suspend = False
 
+        if (
+            manifest["spec"]["template"]["metadata"]["labels"].get(
+                "azure.workload.identity/use"
+            )
+            == "true"
+        ):
+            # Only the worker uses the storage identity.
+            pod_annotations["azure.workload.identity/skip-containers"] = (
+                _ENGINE_CONTAINER_NAME
+            )
         manifest["spec"]["template"]["metadata"].setdefault("annotations", {}).update(
             pod_annotations
         )

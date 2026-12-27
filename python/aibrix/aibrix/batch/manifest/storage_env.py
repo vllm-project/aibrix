@@ -26,8 +26,8 @@ metadata service runs off-cluster and reaches storage/redis via a port-forwarded
 ``localhost`` endpoint, a pod would resolve that to its own loopback.
 ``WORKER_REDIS_HOST`` / ``WORKER_REDIS_PORT``,
 ``WORKER_STORAGE_AWS_ENDPOINT_URL``, and ``WORKER_STORAGE_TOS_ENDPOINT`` override
-the addresses with in-cluster-reachable ones; credentials / bucket / region / db
-are inherited as-is.
+the addresses with in-cluster-reachable ones. Static storage credentials are
+Secret references, resolved in the worker's namespace.
 
 The output structure matches the Kubernetes V1EnvVar dict shape so it can be
 appended directly into the worker container's env list.
@@ -67,6 +67,30 @@ def resolve_storage_type() -> str:
         else:
             storage_type = StorageType.LOCAL.value
     return storage_type.lower()
+
+
+def _credential_env(
+    provider: str, default_secret: str, keys: Dict[str, str]
+) -> List[Dict[str, Any]]:
+    """Secret references for the credentials that the metadata service has set.
+
+    ``keys`` maps each env var to its key in the Secret.
+    """
+    secret = os.getenv(f"WORKER_STORAGE_{provider}_SECRET_NAME") or default_secret
+    return [
+        {"name": name, "valueFrom": {"secretKeyRef": {"name": secret, "key": key}}}
+        for name, key in keys.items()
+        if getattr(envs, name)
+    ]
+
+
+def _validate_endpoint(name: str, endpoint: Optional[str]) -> None:
+    """Endpoints are rendered as plain values, so keep credentials out of them."""
+    if endpoint and any(char in endpoint for char in "@?#"):
+        # Leave the value out of the message, since it may contain a credential.
+        raise ValueError(
+            f"{name} must be an endpoint without userinfo, query, or fragment"
+        )
 
 
 def _override_connection_string_blob_endpoint(conn_str: str, endpoint_url: str) -> str:
@@ -122,9 +146,9 @@ def build_storage_env() -> List[Dict[str, Any]]:
     """Worker file-storage env, mirroring the metadata service's storage.
 
     The metadata service uploads input files to *its* storage; the worker must
-    read/write the same place. Credentials are passed as literal env values (the
-    same ones the metadata process holds) — fine for dev; production runs the
-    metadata service in-cluster so the addresses already resolve.
+    read/write the same place. Static credentials use required Secret references,
+    with names configurable through ``WORKER_STORAGE_<provider>_SECRET_NAME``.
+    The operator provisions the Secret in the worker Job's namespace.
     ``WORKER_STORAGE_AWS_ENDPOINT_URL`` and ``WORKER_STORAGE_AZURE_ACCOUNT_URL``
     override endpoints when the metadata service reaches storage via a
     port-forwarded ``localhost`` address that pods can't resolve.
@@ -132,9 +156,17 @@ def build_storage_env() -> List[Dict[str, Any]]:
     storage_type = resolve_storage_type()
     env: List[Dict[str, Any]] = [{"name": "STORAGE_TYPE", "value": storage_type}]
     if storage_type == StorageType.S3.value:
+        env.extend(
+            _credential_env(
+                "AWS",
+                "aibrix-s3-credentials",
+                {
+                    "STORAGE_AWS_ACCESS_KEY_ID": "access-key-id",
+                    "STORAGE_AWS_SECRET_ACCESS_KEY": "secret-access-key",
+                },
+            )
+        )
         passthrough = {
-            "STORAGE_AWS_ACCESS_KEY_ID": envs.STORAGE_AWS_ACCESS_KEY_ID,
-            "STORAGE_AWS_SECRET_ACCESS_KEY": envs.STORAGE_AWS_SECRET_ACCESS_KEY,
             "STORAGE_AWS_REGION": envs.STORAGE_AWS_REGION,
             "STORAGE_AWS_BUCKET": envs.STORAGE_AWS_BUCKET,
         }
@@ -145,39 +177,61 @@ def build_storage_env() -> List[Dict[str, Any]]:
             os.getenv("WORKER_STORAGE_AWS_ENDPOINT_URL")
             or envs.STORAGE_AWS_ENDPOINT_URL
         )
+        _validate_endpoint("STORAGE_AWS_ENDPOINT_URL", endpoint)
         if endpoint:
             env.append({"name": "STORAGE_AWS_ENDPOINT_URL", "value": endpoint})
     elif storage_type == StorageType.AZURE.value:
         worker_account_url = os.getenv("WORKER_STORAGE_AZURE_ACCOUNT_URL")
-        conn_str = envs.STORAGE_AZURE_CONNECTION_STRING
-        if conn_str and worker_account_url:
-            conn_str = _override_connection_string_blob_endpoint(
-                conn_str, worker_account_url
+        env.extend(
+            _credential_env(
+                "AZURE",
+                "aibrix-azure-credentials",
+                {
+                    "STORAGE_AZURE_CONNECTION_STRING": "connection-string",
+                    "STORAGE_AZURE_ACCOUNT_KEY": "account-key",
+                    "STORAGE_AZURE_SAS_TOKEN": "sas-token",
+                },
+            )
+        )
+        if envs.STORAGE_AZURE_CONNECTION_STRING and worker_account_url:
+            # The worker rewrites the endpoint after Kubernetes resolves the Secret.
+            env.append(
+                {
+                    "name": "WORKER_STORAGE_AZURE_ACCOUNT_URL",
+                    "value": worker_account_url,
+                }
             )
         passthrough = {
             "STORAGE_AZURE_CONTAINER": envs.STORAGE_AZURE_CONTAINER,
             "STORAGE_AZURE_ACCOUNT_NAME": envs.STORAGE_AZURE_ACCOUNT_NAME,
             "STORAGE_AZURE_ENDPOINT_SUFFIX": envs.STORAGE_AZURE_ENDPOINT_SUFFIX,
-            "STORAGE_AZURE_CONNECTION_STRING": conn_str,
-            "STORAGE_AZURE_ACCOUNT_KEY": envs.STORAGE_AZURE_ACCOUNT_KEY,
-            "STORAGE_AZURE_SAS_TOKEN": envs.STORAGE_AZURE_SAS_TOKEN,
         }
         for name, val in passthrough.items():
             if val:
                 env.append({"name": name, "value": val})
         account_url = worker_account_url or envs.STORAGE_AZURE_ACCOUNT_URL
+        _validate_endpoint("STORAGE_AZURE_ACCOUNT_URL", account_url)
         if account_url:
             env.append({"name": "STORAGE_AZURE_ACCOUNT_URL", "value": account_url})
         worker_client_id = os.getenv("WORKER_STORAGE_AZURE_CLIENT_ID")
         if worker_client_id:
             env.append({"name": "AZURE_CLIENT_ID", "value": worker_client_id})
     elif storage_type == StorageType.TOS.value:
+        env.extend(
+            _credential_env(
+                "TOS",
+                "aibrix-tos-credentials",
+                {
+                    "STORAGE_TOS_ACCESS_KEY": "access-key",
+                    "STORAGE_TOS_SECRET_KEY": "secret-key",
+                },
+            )
+        )
+        endpoint = os.getenv("WORKER_STORAGE_TOS_ENDPOINT") or envs.STORAGE_TOS_ENDPOINT
+        _validate_endpoint("STORAGE_TOS_ENDPOINT", endpoint)
         passthrough = {
             "STORAGE_TOS_VERSION": envs.STORAGE_TOS_VERSION,
-            "STORAGE_TOS_ACCESS_KEY": envs.STORAGE_TOS_ACCESS_KEY,
-            "STORAGE_TOS_SECRET_KEY": envs.STORAGE_TOS_SECRET_KEY,
-            "STORAGE_TOS_ENDPOINT": os.getenv("WORKER_STORAGE_TOS_ENDPOINT")
-            or envs.STORAGE_TOS_ENDPOINT,
+            "STORAGE_TOS_ENDPOINT": endpoint,
             "STORAGE_TOS_REGION": envs.STORAGE_TOS_REGION,
             "STORAGE_TOS_BUCKET": envs.STORAGE_TOS_BUCKET,
             "STORAGE_TOS_ENABLE_CRC": str(envs.STORAGE_TOS_ENABLE_CRC).lower(),

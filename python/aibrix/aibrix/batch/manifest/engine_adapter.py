@@ -298,14 +298,14 @@ def _build_mock_args(spec: ModelDeploymentTemplateSpec) -> List[str]:
     speaks the OpenAI HTTP contract without real inference. Used by
     integration tests where launching a real engine is wasteful.
 
-    Falls back to admin-supplied serve_args when present, otherwise
-    the legacy default that current k8s_job_template.yaml uses.
+    Uses admin-supplied serve_args when present, otherwise starts the app.
     """
     if spec.engine.serve_args:
         return list(spec.engine.serve_args)
-    # Match the existing k8s_job_template.yaml mock invocation so the
-    # renderer is byte-equivalent for legacy mock templates.
-    return ["WORKER_VICTIM=1 python app.py || true"]
+    # The app has no SIGTERM handler, and PID 1 ignores a signal it does not
+    # handle. Keep the shell as PID 1 and forward SIGTERM, so the kubelet can
+    # stop the engine without waiting out the termination grace period.
+    return ["trap 'kill $pid' TERM; python app.py & pid=$!; wait $pid"]
 
 
 def needs_shell_wrapper(engine: EngineSpec) -> bool:

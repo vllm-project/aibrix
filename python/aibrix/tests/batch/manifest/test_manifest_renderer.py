@@ -18,6 +18,7 @@ Each test builds inline registries via LocalFileSource so no
 Kubernetes cluster is required.
 """
 
+import json
 from pathlib import Path
 
 import pytest
@@ -168,7 +169,7 @@ def _spec(model_template="vllm-prod", endpoint="/v1/chat/completions", **kw):
 def _engine_container(manifest):
     return next(
         c
-        for c in manifest["spec"]["template"]["spec"]["containers"]
+        for c in manifest["spec"]["template"]["spec"]["initContainers"]
         if c["name"] == "llm-engine"
     )
 
@@ -282,8 +283,10 @@ class TestRendererHappyPath:
 
     def test_storage_env_injected(self, renderer_factory, monkeypatch):
         monkeypatch.setenv("STORAGE_TYPE", "s3")
-        monkeypatch.setattr(envs, "STORAGE_AWS_ACCESS_KEY_ID", "ak")
-        monkeypatch.setattr(envs, "STORAGE_AWS_SECRET_ACCESS_KEY", "sk")
+        monkeypatch.setattr(envs, "STORAGE_AWS_ACCESS_KEY_ID", "test-access-key-value")
+        monkeypatch.setattr(
+            envs, "STORAGE_AWS_SECRET_ACCESS_KEY", "test-secret-key-value"
+        )
         monkeypatch.setattr(envs, "STORAGE_AWS_REGION", "us-east-1")
         monkeypatch.setattr(envs, "STORAGE_AWS_BUCKET", "bucket")
         r = renderer_factory(
@@ -296,6 +299,8 @@ class TestRendererHappyPath:
         assert "STORAGE_TYPE" in env_names
         assert "STORAGE_AWS_ACCESS_KEY_ID" in env_names
         assert "STORAGE_AWS_BUCKET" in env_names
+        assert "test-access-key-value" not in json.dumps(m)
+        assert "test-secret-key-value" not in json.dumps(m)
 
     def test_tos_storage_env_injected(self, renderer_factory, monkeypatch):
         monkeypatch.setenv("STORAGE_TYPE", "tos")
@@ -316,8 +321,19 @@ class TestRendererHappyPath:
         env = {e["name"]: e.get("value") for e in worker["env"]}
         assert env["STORAGE_TYPE"] == "tos"
         assert env["STORAGE_TOS_VERSION"] == "v2"
-        assert env["STORAGE_TOS_ACCESS_KEY"] == "ak"
-        assert env["STORAGE_TOS_SECRET_KEY"] == "sk"
+        references = {
+            e["name"]: e["valueFrom"]["secretKeyRef"]
+            for e in worker["env"]
+            if "secretKeyRef" in e.get("valueFrom", {})
+        }
+        assert references["STORAGE_TOS_ACCESS_KEY"] == {
+            "name": "aibrix-tos-credentials",
+            "key": "access-key",
+        }
+        assert references["STORAGE_TOS_SECRET_KEY"] == {
+            "name": "aibrix-tos-credentials",
+            "key": "secret-key",
+        }
         assert env["STORAGE_TOS_ENDPOINT"] == "http://tos.worker"
         assert env["STORAGE_TOS_REGION"] == "cn-beijing"
         assert env["STORAGE_TOS_BUCKET"] == "bucket"
@@ -965,3 +981,39 @@ class TestLlmReadyEndpoint:
 
         env = {e["name"]: e.get("value") for e in worker["env"] if "value" in e}
         assert env["LLM_READY_ENDPOINT"] == "http://localhost:7000/ping"
+
+
+class TestEngineSidecar:
+    @pytest.mark.parametrize("template", [_vllm_template(), _mock_template()])
+    def test_engine_is_native_sidecar(self, renderer_factory, template):
+        renderer = renderer_factory([template], [_profile()])
+        manifest = renderer.render("session", _spec(model_template=template["name"]))
+        pod = manifest["spec"]["template"]["spec"]
+        assert "shareProcessNamespace" not in pod
+        assert [c["name"] for c in pod["containers"]] == ["batch-worker"]
+        assert [c["name"] for c in pod["initContainers"]] == ["llm-engine"]
+        engine = pod["initContainers"][0]
+        assert engine["restartPolicy"] == "Always"
+        # The worker owns readiness timeout; a startupProbe must not prevent
+        # it from starting and reporting an engine startup failure.
+        assert "startupProbe" not in engine
+
+    def test_mock_engine_forwards_sigterm(self, renderer_factory):
+        renderer = renderer_factory([_mock_template()], [_profile()])
+        manifest = renderer.render("session", _spec(model_template="mock"))
+        # The shell stays PID 1 and forwards SIGTERM to the app.
+        assert _engine_container(manifest)["args"] == [
+            "trap 'kill $pid' TERM; python app.py & pid=$!; wait $pid"
+        ]
+
+    def test_azure_identity_skips_engine(self, renderer_factory, monkeypatch):
+        monkeypatch.setenv("STORAGE_TYPE", "azure")
+        monkeypatch.setenv("WORKER_STORAGE_AZURE_WORKLOAD_IDENTITY", "true")
+        renderer = renderer_factory([_mock_template()], [_profile()])
+        manifest = renderer.render("session", _spec(model_template="mock"))
+        metadata = manifest["spec"]["template"]["metadata"]
+        assert metadata["labels"]["azure.workload.identity/use"] == "true"
+        assert (
+            metadata["annotations"]["azure.workload.identity/skip-containers"]
+            == "llm-engine"
+        )
