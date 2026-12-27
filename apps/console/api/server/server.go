@@ -53,6 +53,7 @@ import (
 // Server holds the gRPC and HTTP servers for the console backend.
 type Server struct {
 	grpcServer     *grpc.Server
+	gatewayKey     gatewayKey
 	httpServer     *http.Server
 	store          store.Store
 	cfg            *config.Config
@@ -126,7 +127,13 @@ func New(cfg *config.Config) *Server {
 		klog.Fatalf("Failed to construct auth middleware: %v", err)
 	}
 
+	var key gatewayKey
+	if cfg.AuthMode != config.AuthModeDev {
+		key = newGatewayKey()
+	}
+
 	return &Server{
+		gatewayKey:     key,
 		store:          s,
 		cfg:            cfg,
 		auth:           auth,
@@ -143,7 +150,7 @@ func (s *Server) StartGRPC(addr string) error {
 		return err
 	}
 
-	s.grpcServer = grpc.NewServer()
+	s.grpcServer = grpc.NewServer(s.grpcOptions()...)
 
 	batchClient := plannerclient.NewOpenAIBatchClient(s.cfg.MetadataServiceURL, s.injector)
 	rm, err := resource_manager.NewResourceManager(rmtypes.ResourceProvisionType(s.cfg.Provisioner), s.store, s.injector)
@@ -212,6 +219,7 @@ func (s *Server) StartHTTP(httpAddr, grpcAddr string) error {
 		return metadata.Pairs(pairs...)
 	}))
 	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
+	opts = s.gatewayOptions(opts)
 
 	// Register all gRPC-gateway handlers
 	registerFns := []func(context.Context, *runtime.ServeMux, string, []grpc.DialOption) error{

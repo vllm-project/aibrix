@@ -170,6 +170,8 @@ Global injection applies to all jobs that don't have per-job injection config. U
 
 ### Available RPCs
 
+The direct gRPC examples require `AUTH_MODE=dev`.
+
 The `InjectionService` provides these gRPC/HTTP endpoints:
 
 | RPC | HTTP Path | Description |
@@ -283,6 +285,8 @@ grpcurl -plaintext localhost:50060 console.v1.InjectionService/ClearInjectionCon
 After a job with injection config completes (or fails), query its execution trace to verify what happened.
 
 ### Query Trace
+
+The direct gRPC example requires `AUTH_MODE=dev`.
 
 ```bash
 # HTTP API
