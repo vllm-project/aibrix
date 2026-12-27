@@ -108,7 +108,14 @@ func TestRequestCacheSalt(t *testing.T) {
 		`{"model":"m","messages":[{"content":"\"cache_salt\":\"x\""}]}`: "",
 		``: "",
 	} {
-		assert.Equal(t, want, requestCacheSalt([]byte(body)), body)
+		assert.Equal(t, want, requestCacheSalt(&types.RoutingContext{ReqBody: []byte(body)}), body)
+	}
+
+	// Once the gateway has parsed the request, its answer stands and the body is not searched
+	// again, also when that answer is that the request has no salt.
+	for _, parsed := range []string{"tenant-a", ""} {
+		ctx := &types.RoutingContext{CacheSalt: &parsed, ReqBody: []byte(`{"cache_salt":"from-body"}`)}
+		assert.Equal(t, parsed, requestCacheSalt(ctx))
 	}
 }
 
