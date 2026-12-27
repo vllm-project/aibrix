@@ -18,6 +18,7 @@ package routeutil
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -132,4 +133,30 @@ func TestKVReaderSharesLookupsWithinDecision(t *testing.T) {
 	require.Nil(t, ctx.PodLookup())
 	ctx.StartRunningRequestsSnapshot()
 	require.NotSame(t, first, lookup(store, pods), "the next decision")
+}
+
+// Readers still resolving when a decision ends must not bring its lookup back, in particular
+// into the retry that starts next.
+func TestResolvePodsDoesNotOutliveDecision(t *testing.T) {
+	store, pods := kvReaderFixture()
+	ctx := types.NewRoutingContext(context.Background(), "test", "m1", "", "req", "")
+	for i := 0; i < 500; i++ {
+		ctx.StartRunningRequestsSnapshot()
+		var wg sync.WaitGroup
+		started := make(chan struct{}, 8)
+		for g := 0; g < cap(started); g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				started <- struct{}{}
+				if !ResolvePods(ctx, store, pods).ResolvedFor(store, pods, "m1") {
+					t.Error("a reader got a lookup for other pods")
+				}
+			}()
+		}
+		<-started
+		ctx.StopRunningRequestsSnapshot()
+		wg.Wait()
+		require.Nil(t, ctx.PodLookup(), "decision %d", i)
+	}
 }

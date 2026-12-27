@@ -17,13 +17,11 @@ limitations under the License.
 package cache
 
 import (
-	"sync"
 	"sync/atomic"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
 
-	"github.com/vllm-project/aibrix/pkg/metrics"
 	"github.com/vllm-project/aibrix/pkg/utils"
 )
 
@@ -38,11 +36,6 @@ type RoutingPods struct {
 	store   *Store
 	model   string
 	entries []routingPod
-
-	// gpuKV is read on the first GPUKVRecord call: several strategies need it, but not every
-	// stage that resolves a list does.
-	gpuKVOnce sync.Once
-	gpuKV     []kvRecord
 }
 
 type routingPod struct {
@@ -50,11 +43,6 @@ type routingPod struct {
 	key          string
 	tracked      *Pod // nil when the store does not track the pod
 	modelMetrics *utils.SyncMap[string, MetricRecord]
-}
-
-type kvRecord struct {
-	MetricRecord
-	ok bool
 }
 
 // ResolveRoutingPods looks up each of pods, and its metrics for model.
@@ -114,19 +102,6 @@ func (p *RoutingPods) PodRecord(i int, metricName string) (record MetricRecord, 
 		return MetricRecord{}, false
 	}
 	return tracked.Metrics.Load(metricName)
-}
-
-// GPUKVRecord returns pod i's GPU KV usage record. The records of the whole list are read on the
-// first call and shared after that.
-func (p *RoutingPods) GPUKVRecord(i int) (record MetricRecord, ok bool) {
-	p.gpuKVOnce.Do(func() {
-		key := p.ModelMetricKey(metrics.KVCacheUsagePerc)
-		p.gpuKV = make([]kvRecord, len(p.entries))
-		for i := range p.gpuKV {
-			p.gpuKV[i].MetricRecord, p.gpuKV[i].ok = p.ModelRecord(i, key)
-		}
-	})
-	return p.gpuKV[i].MetricRecord, p.gpuKV[i].ok
 }
 
 // RunningRequestsApprox is GetPodsRunningRequestsApprox for the resolved list.

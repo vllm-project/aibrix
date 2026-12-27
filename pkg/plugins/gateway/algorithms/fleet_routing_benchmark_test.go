@@ -24,6 +24,7 @@ import (
 	"io"
 	"math/big"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -110,14 +111,16 @@ func routeFleetOnce(b *testing.B, rm *RouterManager, c cache.Cache, all []*v1.Po
 func routeFleetCandidatesOnce(b *testing.B, rm *RouterManager, c cache.Cache, podList types.PodList, strategy, message string, k int) {
 	ctx := types.NewRoutingContext(context.Background(), types.RoutingAlgorithm(strategy), "m1", message, "req", "")
 	defer ctx.Delete()
+	ctx.StartRunningRequestsSnapshot()
+	defer ctx.StopRunningRequestsSnapshot()
 	ResolveRoutingOverrides(ctx)
 
 	router, err := rm.Select(ctx)
 	if err != nil {
 		b.Fatal(err)
 	}
-	pods := selectCandidatesFromPodList(ctx, nil, router, podList, k)
-	pods = ApplyLoadImbalanceGate(ctx, c, pods)
+	pods := selectCandidatesFromPodList(ctx, c, router, podList, k)
+	pods = slices.Clone(ApplyLoadImbalanceGate(ctx, c, pods))
 	utils.Shuffle(pods)
 	if _, err := router.Route(ctx, &utils.PodArray{Pods: pods}); err != nil {
 		b.Fatal(err)
@@ -318,6 +321,36 @@ func BenchmarkCandidateSelection_ByK(b *testing.B) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// BenchmarkFleetRouting_SharedPodLookups measures one full decision, as selectTargetPod brackets
+// it, at the gateway's default K. The blend shares pod lookups across scorers; the single
+// strategies show what the lookup costs with no other scorer to share it with.
+func BenchmarkFleetRouting_SharedPodLookups(b *testing.B) {
+	silenceKlog(b)
+	for _, n := range []int{50, 250, 1000} {
+		for _, strategy := range []string{
+			"least-request,load-balance,least-kv-cache",
+			string(RouterLoadBalance),
+			"least-request",
+		} {
+			b.Run(fmt.Sprintf("N=%d/%s", n, strategy), func(b *testing.B) {
+				// A new cache per run keeps the KV records younger than the freshness limit.
+				c, _ := newFleetBenchCache(n)
+				podList, err := c.ListPodsByModel("m1")
+				if err != nil {
+					b.Fatal(err)
+				}
+				rm := NewRouterManagerWithCache(c)
+				rm.Init()
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					routeFleetCandidatesOnce(b, rm, c, podList, strategy, "hello", defaultRoutingCandidateK)
+				}
+			})
 		}
 	}
 }

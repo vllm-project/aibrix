@@ -150,7 +150,7 @@ func (r *loadBalanceRouter) Cache() cache.Cache { return r.cache }
 func (r *loadBalanceRouter) ScoreAll(ctx *types.RoutingContext, readyPodList types.PodList) ([]float64, []bool, error) {
 	pods := readyPodList.All()
 	counts, err := ctx.RunningRequests(pods, r.cache.GetPodsRunningRequests)
-	scores, scored := r.scoreWithCounts(ctx, pods, counts, err)
+	scores, scored := r.scoreWithCounts(ctx, pods, routeutil.ResolvePods(ctx, r.cache, pods), counts, err)
 	return scores, scored, nil
 }
 
@@ -160,19 +160,21 @@ func (r *loadBalanceRouter) ScoreAll(ctx *types.RoutingContext, readyPodList typ
 // ctx.RunningRequests, so these estimates never stand in for the exact counts later readers of
 // the same decision ask for.
 func (r *loadBalanceRouter) CandidateScores(ctx *types.RoutingContext, readyPodList types.PodList) ([]float64, []bool, error) {
-	counts, ok := routeutil.ApproxRunningRequestsForDecision(ctx, r.cache, readyPodList.All())
+	pods := readyPodList.All()
+	counts, shared, ok := routeutil.ApproxRunningRequestsForDecision(ctx, r.cache, pods)
 	if !ok {
 		return nil, nil, routeutil.ErrNoRunningRequestsEstimate
 	}
-	scores, scored := r.scoreWithCounts(ctx, readyPodList.All(), counts, nil)
+	scores, scored := r.scoreWithCounts(ctx, pods, shared, counts, nil)
 	return scores, scored, nil
 }
 
-func (r *loadBalanceRouter) scoreWithCounts(ctx *types.RoutingContext, pods []*v1.Pod, counts map[string]int64, err error) ([]float64, []bool) {
+// scoreWithCounts scores pods; shared is routeutil.ResolvePods' result for them.
+func (r *loadBalanceRouter) scoreWithCounts(ctx *types.RoutingContext, pods []*v1.Pod, shared *cache.RoutingPods, counts map[string]int64, err error) ([]float64, []bool) {
 	scores := make([]float64, len(pods))
 	scored := make([]bool, len(pods))
-	kv := routeutil.NewKVReader(ctx, r.cache, pods, time.Now(), cache.RoutingMetricStaleThreshold())
-	capacities := r.capacities(pods, kv.Pods())
+	kv := routeutil.NewKVReaderWithPods(ctx, r.cache, pods, shared, time.Now(), cache.RoutingMetricStaleThreshold())
+	capacities := r.capacities(pods, shared)
 
 	// The request's resolved overrides carry the profile's values on top of
 	// the process defaults (see ResolveRoutingOverrides).

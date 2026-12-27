@@ -16,31 +16,41 @@ limitations under the License.
 
 package types
 
-// podLookup boxes the shared lookup so it can sit behind an atomic pointer.
-type podLookup struct {
-	value any
+import "sync/atomic"
+
+// PodLookup holds what a strategy looked up for the pods it scored, for the strategies that
+// score later in the same routing decision. Each decision has its own: a reader takes it before
+// it resolves pods, so a value it stores after the decision ended never reaches the next one.
+// The value belongs to the package that stored it (cache.RoutingPods, which this package cannot
+// import); the reader checks that it covers its own pods. A nil PodLookup holds nothing.
+type PodLookup struct {
+	value atomic.Pointer[any]
 }
 
-// PodLookup returns what a strategy looked up for the pods it scored earlier in this routing
-// decision, or nil. The value belongs to the package that stored it (cache.RoutingPods, which
-// this package cannot import); the reader checks that it covers its own pods.
-func (r *RoutingContext) PodLookup() any {
-	if r == nil {
-		return nil
-	}
-	l := r.podLookup.Load()
+// Load returns the stored value, or nil.
+func (l *PodLookup) Load() any {
 	if l == nil {
 		return nil
 	}
-	return l.value
+	if v := l.value.Load(); v != nil {
+		return *v
+	}
+	return nil
 }
 
-// SetPodLookup shares value, which must not change afterwards, with the strategies that score
-// later in this decision. Outside StartRunningRequestsSnapshot and StopRunningRequestsSnapshot
-// it does nothing, so a caller that scores without a decision always looks pods up again.
-func (r *RoutingContext) SetPodLookup(value any) {
-	if r == nil || r.runningRequests.Load() == nil {
-		return
+// Store shares value, which must not change afterwards.
+func (l *PodLookup) Store(value any) {
+	if l != nil {
+		l.value.Store(&value)
 	}
-	r.podLookup.Store(&podLookup{value: value})
+}
+
+// PodLookup returns the current routing decision's lookup. It is nil outside
+// StartRunningRequestsSnapshot and StopRunningRequestsSnapshot, so a caller that scores without
+// a decision always looks pods up again.
+func (r *RoutingContext) PodLookup() *PodLookup {
+	if r == nil {
+		return nil
+	}
+	return r.podLookup.Load()
 }

@@ -50,7 +50,7 @@ func (r *RoutingContext) StartRunningRequestsSnapshot() {
 	if r == nil {
 		return
 	}
-	r.podLookup.Store(nil)
+	r.podLookup.Store(&PodLookup{})
 	r.runningRequests.Store(&runningRequestsSnapshot{})
 }
 

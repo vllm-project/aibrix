@@ -44,16 +44,20 @@ type KVReader struct {
 	now       time.Time
 	threshold time.Duration
 	shared    *cache.RoutingPods // see ResolvePods
+	gpuMetric string             // the GPU KV metric's key in shared
 	cpuMetric string             // the CPU KV metric's key in shared
 }
 
 // NewKVReader returns a reader over pods for ctx's model.
 func NewKVReader(ctx *types.RoutingContext, c cache.Cache, pods []*v1.Pod, now time.Time, threshold time.Duration) KVReader {
-	r := KVReader{
-		cache: c, pods: pods, model: ctx.Model, now: now, threshold: threshold,
-		shared: ResolvePods(ctx, c, pods),
-	}
+	return NewKVReaderWithPods(ctx, c, pods, ResolvePods(ctx, c, pods), now, threshold)
+}
+
+// NewKVReaderWithPods is NewKVReader for a caller that already has ResolvePods' result for pods.
+func NewKVReaderWithPods(ctx *types.RoutingContext, c cache.Cache, pods []*v1.Pod, shared *cache.RoutingPods, now time.Time, threshold time.Duration) KVReader {
+	r := KVReader{cache: c, pods: pods, model: ctx.Model, now: now, threshold: threshold, shared: shared}
 	if r.shared != nil {
+		r.gpuMetric = r.shared.ModelMetricKey(metrics.KVCacheUsagePerc)
 		r.cpuMetric = r.shared.ModelMetricKey(metrics.CPUCacheUsagePerc)
 	}
 	return r
@@ -69,16 +73,15 @@ func ResolvePods(ctx *types.RoutingContext, c cache.Cache, pods []*v1.Pod) *cach
 	if !ok || store == nil || ctx == nil {
 		return nil
 	}
-	if shared, ok := ctx.PodLookup().(*cache.RoutingPods); ok && shared.ResolvedFor(store, pods, ctx.Model) {
+	// Taken before resolving: if the decision ends meanwhile, the result must not reach the next.
+	lookup := ctx.PodLookup()
+	if shared, ok := lookup.Load().(*cache.RoutingPods); ok && shared.ResolvedFor(store, pods, ctx.Model) {
 		return shared
 	}
 	resolved := store.ResolveRoutingPods(pods, ctx.Model)
-	ctx.SetPodLookup(resolved)
+	lookup.Store(resolved)
 	return resolved
 }
-
-// Pods returns the lookup the reader shares, nil when it reads pod by pod (see ResolvePods).
-func (r *KVReader) Pods() *cache.RoutingPods { return r.shared }
 
 // PodKey returns pod i's key (namespace/name).
 func (r *KVReader) PodKey(i int) string {
@@ -93,7 +96,7 @@ func (r *KVReader) GPU(i int) (value float64, ok bool, reason string) {
 	if r.shared == nil {
 		return ReadKVUsage(r.cache, r.pods[i], r.model, metrics.KVCacheUsagePerc, r.now, r.threshold)
 	}
-	record, found := r.shared.GPUKVRecord(i)
+	record, found := r.shared.ModelRecord(i, r.gpuMetric)
 	return r.check(i, metrics.KVCacheUsagePerc, record, found, errMissingGPUKV)
 }
 
