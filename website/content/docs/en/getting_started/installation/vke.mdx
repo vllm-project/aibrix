@@ -17,7 +17,7 @@ This doc deploys AIBrix in Volcano Engine Kubernetes Engine.
 1. Assume you already have VKE cluster up and running
 2. Install AIBrix on VKE
 
-```console
+```bash
 kubectl apply -k config/overlays/vke/dependency --server-side
 
 helm install aibrix dist/chart -f dist/chart/vke.yaml -n aibrix-system --create-namespace
@@ -29,7 +29,7 @@ helm install aibrix dist/chart -f dist/chart/vke.yaml -n aibrix-system --create-
 
 Download models in TOS and create the credential in the cluster.
 
-```console
+```bash
 kubectl create secret generic tos-credential --from-literal=TOS_ACCESS_KEY=<YOUR_ACCESS_KEY> --from-literal=TOS_SECRET_KEY=<YOUR_SECRET_KEY>
 ```
 

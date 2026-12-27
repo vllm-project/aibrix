@@ -102,7 +102,7 @@ AIBrix 内置一组算法，分别针对不同工作负载模式优化。
 
 路由框架高度可插拔。所有路由逻辑都通过 `Router` 接口表达：
 
-```golang
+```go
 // Router defines the interface for routing logic to select target pods.
 type Router interface {
     // Route selects a target pod from the provided list of pods.
@@ -131,12 +131,12 @@ type Router interface {
 1. 在 `pkg/plugins/gateway/algorithms/` 下新建 `*.go` 文件并实现 `Router` 接口。
 2. 为策略名称声明类型化常量：
 
-   ```golang
+   ```go
    const RouterMyStrategy types.RoutingAlgorithm = "my-strategy"
    ```
 3. 在 `init()` 函数中注册构造函数，以便启动时加载：
 
-   ```golang
+   ```go
    func init() {
        Register(RouterMyStrategy, NewMyStrategyRouter)
    }

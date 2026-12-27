@@ -142,7 +142,7 @@ We use a customized version of vLLM integrated with *AIBrix Offloading Connector
 
 Before deploying the inference engine, please use `kubectl get pods -n aibrix-system` and `kubectl get pods -n envoy-gateway-system` to ensure `envoy-gateway` and `aibrix-gateway` are running. Other components are optional.
 
-```console {5,13,14}
+```bash {5,13,14}
   $ kubectl get pods -n aibrix-system
 
   NAME                                         READY   STATUS    RESTARTS   AGE
@@ -223,7 +223,7 @@ curl -v "http://localhost:8888/v1/chat/completions" \
 
 and its output would be:
 
-````RST
+````rst
 *   Trying [::1]:8888...
 * Connected to localhost (::1) port 8888
 > POST /v1/chat/completions HTTP/1.1
@@ -362,7 +362,7 @@ curl -v "http://localhost:8888/v1/chat/completions" \
 
 and its output would be:
 
-```RST
+```rst
 *   Trying [::1]:8888...
 * Connected to localhost (::1) port 8888
 > POST /v1/chat/completions HTTP/1.1

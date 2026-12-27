@@ -53,7 +53,6 @@ export default defineConfig({
     rehypeCodeOptions: {
       themes: { light: "github-light", dark: "github-dark" },
       addLanguageClass: true,
-      fallbackLanguage: "text",
       icon: false,
       transformers: [
         ...(rehypeCodeDefaultOptions.transformers ?? []),

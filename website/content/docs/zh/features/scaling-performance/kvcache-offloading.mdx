@@ -142,7 +142,7 @@ KVCache 卸载将引擎的 KV cache 扩展到 GPU 之外：
 
 部署推理引擎前，请用 `kubectl get pods -n aibrix-system` 和 `kubectl get pods -n envoy-gateway-system` 确认 `envoy-gateway` 和 `aibrix-gateway` 正在运行。其他组件可选。
 
-```console {5,13,14}
+```bash {5,13,14}
   $ kubectl get pods -n aibrix-system
 
   NAME                                         READY   STATUS    RESTARTS   AGE
@@ -223,7 +223,7 @@ curl -v "http://localhost:8888/v1/chat/completions" \
 
 输出类似：
 
-````RST
+````rst
 *   Trying [::1]:8888...
 * Connected to localhost (::1) port 8888
 > POST /v1/chat/completions HTTP/1.1
@@ -362,7 +362,7 @@ curl -v "http://localhost:8888/v1/chat/completions" \
 
 输出类似：
 
-```RST
+```rst
 *   Trying [::1]:8888...
 * Connected to localhost (::1) port 8888
 > POST /v1/chat/completions HTTP/1.1

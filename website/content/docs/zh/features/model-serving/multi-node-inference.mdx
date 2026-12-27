@@ -196,7 +196,7 @@ curl http://localhost:8888/v1/chat/completions \
 - 使用我们构建的镜像 `aibrix/vllm-openai:v0.6.1.post2-distributed` 。
 - 按以下步骤构建自己的镜像：
 
-```Dockerfile
+```dockerfile
 FROM vllm/vllm-openai:v0.6.1.post2
 RUN apt update && apt install -y wget
 RUN pip3 install ray[default]

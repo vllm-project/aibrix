@@ -61,7 +61,7 @@ export function Site({children, intros}: {children: ReactNode; intros: Record<"e
 
   return (
     <RootProvider
-      theme={{ defaultTheme: "light", enableSystem: false }}
+      theme={{ defaultTheme: "light", enableSystem: true }}
       search={{ SearchDialog: Search }}
       i18n={{
         locale: lang, defaultLanguage: "en", onLocaleChange: changeLanguage,

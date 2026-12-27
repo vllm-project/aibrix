@@ -85,13 +85,33 @@ test("native search links to sections and retains code and exact YAML excerpts",
 
 test("guides render equations, permalinks and annotated code before hydration", () => {
   for (const lang of ["en", "zh"]) {
-    const page = slug => read(`out/${lang}/docs/features/${slug}/index.html`).split("<script>self.__next_f.push")[0];
-    const gpu = page("model-serving/heterogeneous-gpu");
+    const page = slug => read(`out/${lang}/docs/${slug}/index.html`).split("<script>self.__next_f.push")[0];
+    const gpu = page("features/model-serving/heterogeneous-gpu");
     assert.match(gpu, /class="katex-display".*?<math\b/s);
     assert.match(gpu, /<h3 id="scoring"[^>]*>[^<]*<a href="#scoring"/);
-    const cache = page("scaling-performance/kvcache-offloading");
-    assert.match(cache, /<code [^>]*data-line-numbers/);
-    assert.match(cache, /class="line highlighted"/);
+
+    const cache = page("features/scaling-performance/kvcache-offloading");
+    const blocks = [...cache.matchAll(/<pre[^>]*><code([^>]*)>([\s\S]*?)<\/code><\/pre>/g)];
+    const command = blocks.find(([, , code]) => code.replace(/<[^>]+>/g, "").includes("kubectl get pods -n aibrix-system"));
+    assert.ok(command, "Expected the gateway pod listing");
+    const lines = [...command[2].matchAll(/<span class="line( highlighted)?">/g)];
+    assert.deepEqual(lines.flatMap((line, i) => line[1] ? [i + 1] : []), [5, 13, 14]);
+    assert.ok(blocks.some(([, attrs, code]) =>
+      attrs.includes("data-line-numbers") && code.includes("AIBrixOffloadingConnectorV1Type3")));
+
+    for (const [slug, language] of [
+      ["designs/aibrix-gateway", "go"],
+      ["features/model-serving/multi-node-inference", "dockerfile"],
+      ["features/scaling-performance/kvcache-offloading", "rst"],
+      ["features/scaling-performance/kv-event-sync", "bash"],
+    ]) {
+      const code = page(slug).split(`class="language-${language}">`)[1]?.split("</code>")[0];
+      assert.ok(code, `${slug} must render a ${language} block`);
+      for (const theme of ["light", "dark"]) {
+        const colors = code.match(new RegExp(`--shiki-${theme}:#[0-9a-f]+`, "gi"));
+        assert.ok(new Set(colors).size > 1, `${slug} needs ${theme} syntax highlighting`);
+      }
+    }
   }
 });
 
@@ -118,6 +138,12 @@ test("internal links, anchors and assets resolve in the static export", () => {
     const html = read(file).replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, "");
     const lang = route.startsWith("/zh/") ? "zh-CN" : "en";
     assert.ok(html.includes(`<html lang="${lang}"`), route);
+    if (/^\/(en|zh)\/docs\//.test(route)) {
+      const toc = html.split('id="nd-toc"')[1];
+      for (const [, id] of html.matchAll(/<h4 id="([^"]+)"/g)) {
+        assert.ok(toc?.includes(`href="#${id}"`), `Missing TOC entry: ${route}#${id}`);
+      }
+    }
     anchors.set(route, new Set(Array.from(html.matchAll(/\sid="([^"]+)"/g), m => m[1])));
     for (const [, target] of html.matchAll(/<(?:a|img|video|source|link)\b[^>]*?\s(?:href|src)="([^"]+)"/g)) {
       const url = new URL(target, "https://site.test" + route);

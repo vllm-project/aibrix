@@ -732,7 +732,7 @@ In the Kubernetes ecosystem, <cite>ControllerRevision</cite> is a crucial resour
 - **Version Rollback**: When it is necessary to restore <cite>StormService</cite> to a previous configuration state, a rollback operation can be performed based on the historical configuration information saved in <cite>ControllerRevision</cite>. By specifying the version number of the target <cite>ControllerRevision</cite>, the system can restore the configuration of <cite>StormService</cite> to the state corresponding to that version.
 - **Historical Traceability**: <cite>ControllerRevision</cite> provides system operation and development personnel with the ability to trace historical configurations. By viewing different versions of <cite>ControllerRevision</cite> objects, one can understand the change history of the <cite>StormService</cite> configuration, which is helpful for issue troubleshooting and system auditing.
 
-```default
+```bash
 kubectl get controllerrevisions
 NAME                  CONTROLLER                                      REVISION   AGE
 llm-xpyd-69df6b87d8   stormservice.orchestration.aibrix.ai/llm-xpyd   1          73s

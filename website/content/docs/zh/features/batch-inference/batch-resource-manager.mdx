@@ -22,7 +22,7 @@ AIBrix 批处理 Resource Manager 让 Console planner 在向元数据服务提�
 
 ## 工作原理 [#how-it-works]
 
-```default
+```text
 User / Console UI
      |
      | POST /api/v1/jobs
@@ -306,7 +306,7 @@ watch -n 5 \
 
 预期的高层状态流：
 
-```default
+```text
 queued -> resource_preparing -> submitting -> batch_created -> in_progress -> finalizing -> completed
 ```
 

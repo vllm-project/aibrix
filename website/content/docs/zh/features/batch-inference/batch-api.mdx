@@ -86,7 +86,7 @@ client = OpenAI(
 
 Batch API 采用元数据服务器架构进行分布式处理：
 
-```default
+```text
 ┌──────────┐
 │  Client  │
 └────┬─────┘
@@ -120,7 +120,7 @@ Batch API 采用元数据服务器架构进行分布式处理：
 
 <strong>阶段转换：</strong>
 
-```default
+```text
 validating → in_progress → finalizing → completed
     ↓            ↓             ↓            ↓
 Preparing    Worker         Collecting  Results

@@ -129,14 +129,14 @@ SGLang caches a request that sets `cache_salt` apart from requests with another 
 
 1. <strong>启用 Remote Tokenizer</strong> （强制前置条件）:
 
-   ```default
+   ```bash
    kubectl set env deployment/aibrix-gateway-plugins -n aibrix-system \
      AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER=true \
      AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT=http://vllm-service:8000
    ```
 2. <strong>启用 KV 事件同步</strong>:
 
-   ```default
+   ```bash
    kubectl set env deployment/aibrix-gateway-plugins -n aibrix-system \
      AIBRIX_PREFIX_CACHE_KV_EVENT_SYNC_ENABLED=true
    ```
@@ -256,12 +256,12 @@ type BlockRemovedEvent struct {
 
 1. <strong>查看初始化日志</strong>:
 
-   ```default
+   ```bash
    kubectl logs deployment/aibrix-gateway-plugins -n aibrix-system | grep -E "KV event|initialize cache"
    ```
 2. <strong>验证 remote tokenizer</strong>:
 
-   ```default
+   ```bash
    # Must see both enabled
    kubectl get deployment/aibrix-gateway-plugins -n aibrix-system -o yaml | grep -A2 "REMOTE_TOKENIZER\|KV_EVENT_SYNC"
    ```
@@ -270,17 +270,17 @@ type BlockRemovedEvent struct {
 
 1. <strong>查看 vLLM 日志</strong>:
 
-   ```default
+   ```bash
    kubectl logs deployment/vllm-model | grep "KV cache events"
    ```
 2. <strong>验证 ZMQ 连通性</strong>:
 
-   ```default
+   ```bash
    kubectl exec -it <gateway-pod> -n aibrix-system -- nc -zv <vllm-pod-ip> 5557
    ```
 3. <strong>检查 ZMQ 构建支持</strong>:
 
-   ```default
+   ```bash
    kubectl exec <gateway-pod> -n aibrix-system -- ldd /app/gateway-plugin | grep zmq
    ```
 
@@ -288,7 +288,7 @@ type BlockRemovedEvent struct {
 
 1. <strong>验证 Pod 标签</strong>:
 
-   ```default
+   ```bash
    kubectl get pods -l model.aibrix.ai/kv-events-enabled=true
    ```
 2. <strong>检查网络策略</strong> ：
@@ -296,7 +296,7 @@ type BlockRemovedEvent struct {
    - 没有会阻断的 NetworkPolicy
 3. <strong>验证 tokenizer</strong>:
 
-   ```default
+   ```bash
    kubectl exec <gateway-pod> -- curl http://tokenizer:8080/health
    ```
 
@@ -312,13 +312,13 @@ type BlockRemovedEvent struct {
 
 1. 添加标签:
 
-   ```default
+   ```bash
    kubectl label deployment vllm-model model.aibrix.ai/kv-events-enabled=true
    ```
 2. 用 KV 事件参数更新 Deployment（见配置一节）
 3. 重启 Pod:
 
-   ```default
+   ```bash
    kubectl rollout restart deployment vllm-model
    ```
 
@@ -326,7 +326,7 @@ type BlockRemovedEvent struct {
 
 禁用 KV 事件同步:
 
-```default
+```bash
 # Disable in gateway
 kubectl set env deployment/aibrix-gateway-plugins -n aibrix-system \
   AIBRIX_PREFIX_CACHE_KV_EVENT_SYNC_ENABLED=false

@@ -102,7 +102,7 @@ Every strategy above, except the exclusive ones (`pd`, `slo`/`slo-*`), an explic
 
 The routing framework is designed to be highly pluggable. All routing logic is expressed through the `Router` interface:
 
-```golang
+```go
 // Router defines the interface for routing logic to select target pods.
 type Router interface {
     // Route selects a target pod from the provided list of pods.
@@ -131,12 +131,12 @@ The IP address of the selected pod (e.g. `"10.0.0.5:8080"`), or a non-nil error 
 1. Implement the `Router` interface in a new `*.go` file under `pkg/plugins/gateway/algorithms/`.
 2. Declare a typed constant for the strategy name:
 
-   ```golang
+   ```go
    const RouterMyStrategy types.RoutingAlgorithm = "my-strategy"
    ```
 3. Register the constructor in an `init()` function so it is picked up at startup:
 
-   ```golang
+   ```go
    func init() {
        Register(RouterMyStrategy, NewMyStrategyRouter)
    }

@@ -732,7 +732,7 @@ Pooled mode 自动扩缩容（各角色独立扩缩）尚未支持。详见 Issu
 - <strong>版本回滚</strong> ：需要将 <cite>StormService</cite> 恢复到先前配置状态时，可基于 <cite>ControllerRevision</cite> 中保存的历史配置执行回滚。指定目标 <cite>ControllerRevision</cite> 的版本号后，系统可将 <cite>StormService</cite> 配置恢复到该版本对应状态。
 - <strong>历史追溯</strong> ：<cite>ControllerRevision</cite> 为运维和开发人员提供追溯历史配置的能力。查看不同版本的 <cite>ControllerRevision</cite> 对象，可了解 <cite>StormService</cite> 配置变更历史，有助于问题排查和系统审计。
 
-```default
+```bash
 kubectl get controllerrevisions
 NAME                  CONTROLLER                                      REVISION   AGE
 llm-xpyd-69df6b87d8   stormservice.orchestration.aibrix.ai/llm-xpyd   1          73s

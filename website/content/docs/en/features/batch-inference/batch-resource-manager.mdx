@@ -22,7 +22,7 @@ Automatic RunPod and Lambda Cloud provisioning is available through the Console 
 
 ## How It Works [#how-it-works]
 
-```default
+```text
 User / Console UI
      |
      | POST /api/v1/jobs
@@ -306,7 +306,7 @@ watch -n 5 \
 
 Expected high-level state flow:
 
-```default
+```text
 queued -> resource_preparing -> submitting -> batch_created -> in_progress -> finalizing -> completed
 ```
 

@@ -86,7 +86,7 @@ All endpoints are fully supported if the underlying LLM engine supports them.
 
 The Batch API follows a metadata server architecture for distributed processing:
 
-```default
+```text
 ┌──────────┐
 │  Client  │
 └────┬─────┘
@@ -120,7 +120,7 @@ The Batch API follows a metadata server architecture for distributed processing:
 
 <strong>Phase Transitions:</strong>
 
-```default
+```text
 validating → in_progress → finalizing → completed
     ↓            ↓             ↓            ↓
 Preparing    Worker         Collecting  Results

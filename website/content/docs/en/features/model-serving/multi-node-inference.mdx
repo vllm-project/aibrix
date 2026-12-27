@@ -196,7 +196,7 @@ If you are using an earlier vLLM version, you have two options:
 - Use our built image `aibrix/vllm-openai:v0.6.1.post2-distributed`.
 - Build your own image following these steps:
 
-```Dockerfile
+```dockerfile
 FROM vllm/vllm-openai:v0.6.1.post2
 RUN apt update && apt install -y wget
 RUN pip3 install ray[default]

@@ -1,10 +1,37 @@
 "use client";
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Check, Link2 } from "lucide-react";
+import { ArrowUp, Check, Link2 } from "lucide-react";
 import { copyText } from "./document-text";
 import { useTheme } from "next-themes";
 import { useI18n } from "fumadocs-ui/contexts/i18n";
+
+export function BackToTop() {
+  const { locale } = useI18n();
+  const [visible, setVisible] = useState(false);
+
+  useEffect(() => {
+    let last = window.scrollY;
+    function onScroll() {
+      const y = window.scrollY;
+      setVisible(y > window.innerHeight / 2 && y < last);
+      last = y;
+    }
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
+
+  if (!visible) return null;
+  return (
+    <button type="button" className="back-to-top" onClick={() => {
+      const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      window.scrollTo({ top: 0, behavior: reduce ? "instant" : "smooth" });
+    }}>
+      <ArrowUp aria-hidden size={15}/>
+      {locale === "zh" ? "回到顶部" : "Back to top"}
+    </button>
+  );
+}
 
 export function HeadingLink({ id }: { id: string }) {
   const zh = useI18n().locale === "zh";

@@ -17,7 +17,7 @@ title: "火山引擎"
 1. 假定 VKE 集群已经就绪
 2. 在 VKE 上安装 AIBrix
 
-```console
+```bash
 kubectl apply -k config/overlays/vke/dependency --server-side
 
 helm install aibrix dist/chart -f dist/chart/vke.yaml -n aibrix-system --create-namespace
@@ -29,7 +29,7 @@ helm install aibrix dist/chart -f dist/chart/vke.yaml -n aibrix-system --create-
 
 在 TOS 中下载模型，并在集群中创建凭据。
 
-```console
+```bash
 kubectl create secret generic tos-credential --from-literal=TOS_ACCESS_KEY=<YOUR_ACCESS_KEY> --from-literal=TOS_SECRET_KEY=<YOUR_SECRET_KEY>
 ```
 

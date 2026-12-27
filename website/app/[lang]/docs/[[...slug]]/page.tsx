@@ -2,7 +2,7 @@ import { asMarkdown } from "fumadocs-core/server";
 import { notFound } from "next/navigation";
 import { DocsLayout } from "fumadocs-ui/layouts/docs";
 import { DocsPage, DocsTitle, DocsBody } from "fumadocs-ui/page";
-import { HeadingLink } from "../../../../components/content";
+import { BackToTop, HeadingLink } from "../../../../components/content";
 import { components } from "../../../../components/mdx";
 import { CopyPageButton } from "../../../../components/copy-page";
 import { manuals } from "../../../../source";
@@ -55,13 +55,14 @@ export default async function Page({ params }: Props) {
     <DocsLayout tree={manuals[lang].pageTree} i18n={false} searchToggle={{enabled:false}} themeSwitch={{enabled:false}}
       containerProps={{className:"site-docs"}} sidebar={{defaultOpenLevel:0}}
       nav={{title: <span className="site-docs-section">{lang === "zh" ? "文档" : "Documentation"}</span>, url: "/" + lang + "/docs/"}}>
-      <DocsPage toc={page.toc.filter(h => h.depth === 2 || h.depth === 3)} tableOfContent={{header:copyPage}} breadcrumb={{enabled:false}}
+      <DocsPage toc={page.toc} tableOfContent={{header:copyPage}} breadcrumb={{enabled:false}}
         tableOfContentPopover={{footer:copyPage}}
         editOnGithub={{owner:"vllm-project", repo:"aibrix", sha:"main", path:"website/" + page.info.fullPath}}>
         <DocsTitle id={titleId}>{page.title}<HeadingLink id={titleId}/></DocsTitle>
         <DocsBody>
           <div className="manual"><Body components={components}/></div>
         </DocsBody>
+        <BackToTop/>
       </DocsPage>
     </DocsLayout>
   );

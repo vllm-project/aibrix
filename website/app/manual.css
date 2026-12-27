@@ -101,3 +101,23 @@
 @media (hover:none) {
   :is(.manual, #nd-page) a.heading-link { opacity:.7; }
 }
+
+.back-to-top {
+  position:fixed;
+  z-index:20;
+  bottom:calc(24px + env(safe-area-inset-bottom));
+  left:50%;
+  transform:translateX(-50%);
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  padding:8px 15px;
+  border-radius:999px;
+  background:var(--primary);
+  color:var(--primary-foreground);
+  box-shadow:0 3px 12px rgb(20 60 130 / 16%);
+  font-size:14px;
+  font-weight:500;
+}
+.back-to-top:hover { filter:brightness(1.08); }
+.back-to-top:focus-visible { outline:2px solid var(--ring); outline-offset:3px; }
