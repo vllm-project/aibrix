@@ -57,6 +57,15 @@ StormService 支持两种部署模式：<strong>Replica Mode</strong> 和 <stron
 - <strong>资源池</strong> ：Prefill 或 Decode 实例组成共享池。
 - <strong>角色独立扩缩</strong> ：每个角色可按其负载与需求独立扩缩。
 
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+通过 `stormservice.orchestration.aibrix.ai/role-services` 注解创建的 Service 按 StormService 名称和角色名称选择 Pod。如果省略 `spec.mode` 并使用 `RollingUpdate`，即使设置了 `spec.replicas: 1`，同一个 Service 在滚动更新期间也可能同时选中新旧两个 RoleSet 中的 Pod。
+
+如果分布式初始化要求 worker 连接到同一 RoleSet 内的 master，请显式设置 `spec.mode: Pooled`。这样 StormService 会在单个 RoleSet 内执行原地更新。
+
+</div>
+
 ## 控制器删除前的 Drain [#drain-before-controller-managed-deletion]
 
 RoleSet 可在控制器管理的删除前将 Pod 标记为 draining。适用于缩容与重建滚动：网关应在 Pod 删除前停止向其发送新请求。

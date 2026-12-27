@@ -57,6 +57,15 @@ Stormservice supports two deployment modes: **Replica Mode** and **Pooled Mode**
 - **Resource Pool**: Prefill or Decode instance form a shared pool.
 - **Independent Role Scaling**: Each role can be scaled independently based on its specific load and requirements.
 
+<div className="admonition note">
+<p className="admonition-title">Note</p>
+
+Services created from the `stormservice.orchestration.aibrix.ai/role-services` annotation select Pods by StormService name and role name. If you omit `spec.mode` and use `RollingUpdate`, the same Service can select Pods from both the old and new RoleSets during a rollout, even with `spec.replicas: 1`.
+
+If workers must connect to a master in the same RoleSet during distributed initialization, set `spec.mode: Pooled` explicitly. StormService then updates a single RoleSet in place.
+
+</div>
+
 ## Drain Before Controller-Managed Deletion [#drain-before-controller-managed-deletion]
 
 RoleSet can mark Pods as draining before controller-managed deletion. This is useful for scale-in and recreate rollouts where the gateway should stop sending new requests to a Pod before the Pod is deleted.
