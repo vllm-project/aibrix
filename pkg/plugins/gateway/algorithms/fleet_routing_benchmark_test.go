@@ -355,6 +355,39 @@ func BenchmarkFleetRouting_SharedPodLookups(b *testing.B) {
 	}
 }
 
+// BenchmarkLoadBalanceQueuedRequests isolates the cost of reading waiting counts
+// across the same fleet with queue weighting disabled and enabled.
+func BenchmarkLoadBalanceQueuedRequests(b *testing.B) {
+	for _, n := range []int{50, 250, 1000} {
+		for _, weight := range []float64{0, 0.5} {
+			b.Run(fmt.Sprintf("N=%d/queuedWeight=%g", n, weight), func(b *testing.B) {
+				c, pods := newFleetBenchCache(n)
+				waiting := make(map[string]map[string]metrics.MetricValue, n)
+				for i, pod := range pods {
+					waiting[pod.Name] = map[string]metrics.MetricValue{
+						metrics.NumRequestsWaiting: &metrics.SimpleMetricValue{Value: float64(i % 7)},
+					}
+				}
+				cache.InitWithPodsModelMetrics(c, waiting)
+				r := &loadBalanceRouter{cache: c}
+				list := &utils.PodArray{Pods: pods}
+				ctx := types.NewRoutingContext(context.Background(), RouterLoadBalance, "m1", "hello", "req", "")
+				defer ctx.Delete()
+				overrides := *ctx.RoutingOverrides()
+				overrides.LoadBalance.QueuedWeight = weight
+				ctx.SetRoutingOverrides(&overrides)
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					if _, _, err := r.CandidateScores(ctx, list); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
 // BenchmarkShuffle compares the full-list shuffles: crypto/rand, which the gateway used
 // before, and math/rand/v2, which it uses now.
 func BenchmarkShuffle(b *testing.B) {

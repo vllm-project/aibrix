@@ -188,6 +188,10 @@ func (r *loadBalanceRouter) scoreWithCounts(ctx *types.RoutingContext, pods []*v
 	}
 
 	for i, pod := range pods {
+		if pod == nil {
+			scores[i] = math.Inf(1)
+			continue
+		}
 		running := 0.0
 		if err == nil && counts != nil {
 			running = float64(counts[kv.PodKey(i)])
@@ -274,7 +278,7 @@ func (r *loadBalanceRouter) Route(ctx *types.RoutingContext, readyPodList types.
 		return "", ErrorNoAvailablePod
 	}
 
-	scores, _, err := r.ScoreAll(ctx, readyPodList)
+	scores, scored, err := r.ScoreAll(ctx, readyPodList)
 	if err != nil {
 		return "", err
 	}
@@ -282,20 +286,29 @@ func (r *loadBalanceRouter) Route(ctx *types.RoutingContext, readyPodList types.
 	minScore := math.Inf(1)
 	var candidates []*v1.Pod
 	for i, pod := range pods {
+		if !scored[i] {
+			continue
+		}
 		s := scores[i]
 		if s < minScore {
 			minScore = s
 			candidates = []*v1.Pod{pod}
 		} else if s == minScore {
+			// This also keeps all scored pods for the KV tie-break when every score is +Inf.
 			candidates = append(candidates, pod)
 		}
 	}
 
 	if len(candidates) == 0 {
-		// Every pod is past the KV guardrail (+Inf). Refusing to route would turn cluster-wide
-		// KV pressure into an outage, so fall back to the tie-break below over all pods, which
-		// picks the one with the most KV headroom.
-		candidates = pods
+		// Preserve the fallback for incomparable scores (NaN) without reintroducing nil pods.
+		for i, pod := range pods {
+			if scored[i] {
+				candidates = append(candidates, pod)
+			}
+		}
+		if len(candidates) == 0 {
+			return "", ErrorNoAvailablePod
+		}
 	}
 
 	// Reuse the least-kv-cache strategy's own scorer to break the tie, rather than a
@@ -346,6 +359,9 @@ func (r *loadBalanceRouter) capacities(pods []*v1.Pod, shared *cache.RoutingPods
 	now := time.Now()
 	sum, known := 0.0, 0
 	for i, pod := range pods {
+		if pod == nil {
+			continue
+		}
 		var rate float64
 		var ok bool
 		if shared != nil {
@@ -573,6 +589,9 @@ func (r *loadBalanceRouter) capacityWarmingUp(pods []*v1.Pod, now time.Time) boo
 		return false
 	}
 	for _, pod := range pods {
+		if pod == nil {
+			continue
+		}
 		rs := readySince[utils.GeneratePodKey(pod.Namespace, pod.Name)]
 		if rs != 0 && time.Duration(nowNanos-rs) < window {
 			return true

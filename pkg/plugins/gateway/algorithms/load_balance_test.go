@@ -538,6 +538,35 @@ func TestLoadBalanceRoute_UnmeasuredPodGetsMeanCapacity(t *testing.T) {
 	assert.Equal(t, "2.2.2.2:8000", target)
 }
 
+func TestLoadBalanceSkipsNilPods(t *testing.T) {
+	pod := makeLBPod("p1", "1.1.1.1")
+	store := cache.NewWithPodsMetricsForTest([]*v1.Pod{pod}, "m1", map[string]map[string]metrics.MetricValue{
+		"p1": lbPodMetrics(2, 1, 0.97),
+	})
+	list := &utils.PodArray{Pods: []*v1.Pod{nil, pod}}
+	for name, c := range map[string]cache.Cache{"shared": store, "per-pod": struct{ *cache.Store }{store}} {
+		t.Run(name, func(t *testing.T) {
+			ctx := types.NewRoutingContext(context.Background(), RouterLoadBalance, "m1", "input", "req1", "")
+			defer ctx.Delete()
+			r := &loadBalanceRouter{cache: c}
+			scores, scored, err := r.CandidateScores(ctx, list)
+			require.NoError(t, err)
+			require.Equal(t, []bool{false, true}, scored)
+			require.True(t, math.IsInf(scores[0], 1))
+
+			withCapacityWarmup(t, time.Minute)
+			target, err := r.Route(ctx, list)
+			require.NoError(t, err)
+			require.Equal(t, "1.1.1.1:8000", target, "only real pods participate in the KV guardrail tie-break")
+		})
+	}
+
+	ctx := types.NewRoutingContext(context.Background(), RouterLoadBalance, "m1", "input", "req2", "")
+	defer ctx.Delete()
+	_, err := (&loadBalanceRouter{cache: store}).Route(ctx, &utils.PodArray{Pods: []*v1.Pod{nil}})
+	require.ErrorIs(t, err, ErrorNoAvailablePod)
+}
+
 func TestLoadBalanceScoreAll_QueuedRequestsWeighted(t *testing.T) {
 	restore := types.DefaultRoutingOverrides()
 	next := *restore
@@ -1225,8 +1254,12 @@ func TestSharedPodLookupMatchesPerPodReads(t *testing.T) {
 			if i%5 != 0 { // some pods are idle
 				m[metrics.RealtimeNumRequestsRunning] = value(float64(i % 40))
 			}
-			if i%3 == 0 {
+			// Exercise a reported queue, a nil value, and an absent record.
+			switch i % 3 {
+			case 0:
 				m[metrics.NumRequestsWaiting] = value(float64(i % 7))
+			case 1:
+				m[metrics.NumRequestsWaiting] = nil
 			}
 			return m
 		},
