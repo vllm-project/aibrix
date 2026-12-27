@@ -5,7 +5,7 @@ import { DocsPage, DocsTitle, DocsBody } from "fumadocs-ui/page";
 import { BackToTop, HeadingLink } from "../../../../components/content";
 import { components } from "../../../../components/mdx";
 import { CopyPageButton } from "../../../../components/copy-page";
-import { manuals } from "../../../../source";
+import { manuals } from "../../../../lib/source";
 
 type Params = { lang: keyof typeof manuals; slug?: string[] };
 type Props = { params: Promise<Params> };

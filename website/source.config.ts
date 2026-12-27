@@ -6,7 +6,7 @@ import remarkMath from "remark-math";
 import { pageSchema } from "fumadocs-core/source/schema";
 import { defineCollections, defineConfig, defineDocs, remarkInclude } from "fumadocs-mdx/config";
 import { z } from "zod";
-import { remarkDocs } from "./remark-docs";
+import { remarkDocs } from "./lib/remark-docs";
 
 function manual(lang: string) {
   return defineDocs({

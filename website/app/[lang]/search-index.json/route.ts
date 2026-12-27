@@ -1,7 +1,7 @@
 import { createFromSource } from "fumadocs-core/search/server";
 import { notFound } from "next/navigation";
-import { searchTokenizer } from "../../../search";
-import { manuals } from "../../../source";
+import { searchTokenizer } from "../../../lib/search";
+import { manuals } from "../../../lib/source";
 
 export const dynamic = "force-static";
 export const dynamicParams = false;

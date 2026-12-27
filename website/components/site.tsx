@@ -4,6 +4,7 @@ import { HomeLayout } from "fumadocs-ui/layouts/home";
 import { RootProvider } from "fumadocs-ui/provider/next";
 import { usePathname, useRouter } from "next/navigation";
 import { lazy, type ComponentProps, type ReactNode } from "react";
+import { localizedPath } from "../lib/language";
 import { SiteFooter } from "./site-footer";
 import { Wordmark } from "./wordmark";
 import { ThemeSwitch } from "./theme-switch";
@@ -54,9 +55,8 @@ export function Site({children, intros}: {children: ReactNode; intros: Record<"e
 
   function changeLanguage(next: string) {
     if (next === lang) return;
-    const local = path.replace(/^\/(zh|en)(?=\/|$)/, "") || "/";
-    const destination = next === "en" && local === "/" ? "/" : "/" + next + local;
-    router.push(destination + window.location.search + window.location.hash, { scroll: false });
+    const url = path + window.location.search + window.location.hash;
+    router.push(localizedPath(url, next), { scroll: false });
   }
 
   return (

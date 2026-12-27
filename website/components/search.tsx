@@ -8,7 +8,7 @@ import {
   SearchDialogIcon, SearchDialogInput, SearchDialogList, SearchDialogOverlay,
   type SharedProps,
 } from "fumadocs-ui/components/dialog/search";
-import { createDocsSearchClient, resultRows } from "../search";
+import { createDocsSearchClient, resultRows } from "../lib/search";
 
 export default function Search(props: SharedProps) {
   const { locale } = useI18n();

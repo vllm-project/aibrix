@@ -5,7 +5,7 @@
     "contributors": "node scripts/contributors.ts",
     "dev": "npm run contributors && next dev --webpack",
     "build": "npm run contributors && next build --webpack",
-    "test": "node --test tests/export.test.mjs"
+    "test": "node --test tests/*.test.ts"
   },
   "dependencies": {
     "@astrafoundry/design": "0.2.1",

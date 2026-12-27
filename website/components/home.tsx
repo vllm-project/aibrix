@@ -2,7 +2,7 @@ import localFont from "next/font/local";
 import Link from "next/link";
 import { ArrowRight, ArrowUpRight } from "lucide-react";
 import { siGithub } from "simple-icons";
-import { guide } from "../source";
+import { guide } from "../lib/source";
 import { Cluster } from "./cluster";
 import { FeatureIcon } from "./feature-icon";
 

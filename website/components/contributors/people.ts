@@ -1,5 +1,5 @@
 import snapshot from "../../.generated/people.json";
-import { guide } from "../../source";
+import { guide } from "../../lib/source";
 import type { Contributor, LanguageKey } from "./types";
 
 const { directory } = snapshot;

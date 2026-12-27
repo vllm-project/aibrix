@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { localizedPath } from "../../../../lib/language";
 import { ArrowLeft } from "lucide-react";
 import { components } from "../../../../components/mdx";
 import { journal } from "../../../../components/posts";
@@ -21,6 +22,12 @@ export default async function Article({ params }: Props) {
   const post = posts[index];
   const next = posts[index + 1];
   const Body = post.body;
+  const articleComponents = {
+    ...components,
+    a: ({ href, ...props }: React.ComponentProps<"a">) => (
+      <a {...props} href={href?.startsWith("/en/docs/") ? localizedPath(href, lang) : href} />
+    ),
+  };
   return (
     <main className="publication reading">
       <Link href={`/${lang}/blog/`} className="back">
@@ -33,7 +40,7 @@ export default async function Article({ params }: Props) {
           <Byline post={post} />
           <Cover post={post} />
           <div lang="en">
-            <div className="manual"><Body components={components}/></div>
+            <div className="manual"><Body components={articleComponents}/></div>
           </div>
         </article>
         <aside>

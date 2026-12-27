@@ -1,0 +1,23 @@
+---
+title: Routing
+---
+
+## Session affinity [#session]
+
+```bash
+export NODE_PORT=8080
+```
+
+<include lang="yaml" meta="lines=1-2">./example.yaml</include>
+
+<include lang="yaml" meta="start-at=spec: end-before=status: dedent=4">./example.yaml</include>
+
+```yaml lineNumbers {2-3}
+spec:
+  replicas: 2
+  enabled: true
+```
+
+$$
+x^2
+$$

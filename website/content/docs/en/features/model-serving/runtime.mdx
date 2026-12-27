@@ -178,7 +178,7 @@ If you want to use nightly version, you can install from code.
 
 </div>
 
-## Metric Standardization [#metric-standardization]
+## Metric Standardization
 
 Different inference engines will expose different metrics, and AI Runtime will standardize them.
 
@@ -274,7 +274,7 @@ The sample above was captured before the `aibrix:` names were introduced and sho
 
 </div>
 
-## Model Downloading [#model-downloading]
+## Model Downloading
 
 The AI Engine Runtime supports downloading models from multiple remote sources, including HuggingFace, S3, TOS, and GCS. This is extremely useful when the control plane needs to interact with the pod to dynamically load new models.
 
@@ -298,7 +298,7 @@ python -m aibrix.downloader \
     --local-dir /tmp/aibrix/models_hf/
 ```
 
-### Download From S3 [#download-from-s3]
+### Download From S3
 
 First Define the necessary environment variables for the S3 model.
 

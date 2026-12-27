@@ -1,4 +1,4 @@
-import { guide } from "../source";
+import { guide } from "../lib/source";
 import type { Metadata } from "next";
 import { fontVariables } from "./fonts";
 import { Html, Site } from "../components/site";

@@ -1,5 +1,5 @@
 import { loader } from "fumadocs-core/source";
-import { en, zh } from "./.source/server";
+import { en, zh } from "../.source/server";
 
 export const manuals = {
   en: loader({ baseUrl: "/en/docs", source: en.toFumadocsSource() }),
