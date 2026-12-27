@@ -1263,8 +1263,8 @@ func TestSharedPodLookupMatchesPerPodReads(t *testing.T) {
 						require.NotNil(t, shared)
 						require.Nil(t, routeutil.ResolvePods(ctx, wrapped, pods))
 
-						wantRunning, _, _ := routeutil.ApproxRunningRequestsForDecision(ctx, wrapped, pods)
-						gotRunning, gotShared, _ := routeutil.ApproxRunningRequestsForDecision(ctx, store, pods)
+						wantRunning, _, _ := routeutil.ApproxRunningRequests(ctx, wrapped, pods)
+						gotRunning, gotShared, _ := routeutil.ApproxRunningRequests(ctx, store, pods)
 						require.Same(t, shared, gotShared)
 						require.Equal(t, wantRunning, gotRunning)
 

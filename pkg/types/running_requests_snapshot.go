@@ -17,6 +17,8 @@ limitations under the License.
 package types
 
 import (
+	"sync/atomic"
+
 	v1 "k8s.io/api/core/v1"
 
 	"github.com/vllm-project/aibrix/pkg/utils"
@@ -50,7 +52,7 @@ func (r *RoutingContext) StartRunningRequestsSnapshot() {
 	if r == nil {
 		return
 	}
-	r.podLookup.Store(&PodLookup{})
+	r.podLookup.Store(&atomic.Value{})
 	r.runningRequests.Store(&runningRequestsSnapshot{})
 }
 
@@ -62,6 +64,17 @@ func (r *RoutingContext) StopRunningRequestsSnapshot() {
 	}
 	r.runningRequests.Store(nil)
 	r.podLookup.Store(nil)
+}
+
+// PodLookup returns the slot in which the strategies of the current routing decision share the
+// pods they looked up (a *cache.RoutingPods, which this package cannot import), or nil outside a
+// decision. Each decision has its own slot, so a reader that takes it before resolving pods
+// cannot publish into the next decision. A stored value must not change afterwards.
+func (r *RoutingContext) PodLookup() *atomic.Value {
+	if r == nil {
+		return nil
+	}
+	return r.podLookup.Load()
 }
 
 // RunningRequests returns the running-request count of pods, keyed by utils.GeneratePodKey,

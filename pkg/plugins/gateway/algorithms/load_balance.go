@@ -161,7 +161,7 @@ func (r *loadBalanceRouter) ScoreAll(ctx *types.RoutingContext, readyPodList typ
 // the same decision ask for.
 func (r *loadBalanceRouter) CandidateScores(ctx *types.RoutingContext, readyPodList types.PodList) ([]float64, []bool, error) {
 	pods := readyPodList.All()
-	counts, shared, ok := routeutil.ApproxRunningRequestsForDecision(ctx, r.cache, pods)
+	counts, shared, ok := routeutil.ApproxRunningRequests(ctx, r.cache, pods)
 	if !ok {
 		return nil, nil, routeutil.ErrNoRunningRequestsEstimate
 	}
