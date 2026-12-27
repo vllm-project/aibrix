@@ -588,12 +588,41 @@ class AIBrixOffloadingConnectorMetadata(KVConnectorMetadata):
         return f"AIBrixOffloadingConnectorMetadata: {self.__dict__}"
 
 
+def _kv_depends_only_on_token_ids(req: Any) -> bool:
+    """Whether a new request's KV is determined by its token ids alone.
+
+    The offloading cache keys KV blocks by token ids. vLLM gives every image
+    the same placeholder token ids, gives prompt-embeds positions token id 0
+    (and no prompt_token_ids at all to a pure prompt-embeds request), and
+    computes a LoRA request's KV with the adapter's weights. Such requests
+    would share cache keys with requests whose KV differs, so the connector
+    neither loads nor stores their KV.
+    """
+    if getattr(req, "prompt_token_ids", None) is None:
+        return False
+    if getattr(req, "lora_request", None) is not None:
+        return False
+    if getattr(req, "prompt_embeds", None) is not None:
+        return False
+    for mm_field in ("mm_features", "mm_hashes", "mm_kwargs"):
+        if getattr(req, mm_field, None):
+            return False
+    return True
+
+
 class AIBrixOffloadingConnectorScheduler:
     def __init__(self, config: "VllmConfig"):
         self.kv_role = config.kv_transfer_config.kv_role
         self.engine_block_ntokens = config.cache_config.block_size
 
         self._scheduler_meta = AIBrixOffloadingConnectorMetadata({})
+        # Requests whose KV must not be served from or stored to the cache
+        # even though their token ids are cacheable, e.g. requests with a
+        # cache_salt: the cache keys do not carry the salt.
+        self._bypass_req_ids: set[str] = set()
+
+    def bypass_request(self, req_id: str) -> None:
+        self._bypass_req_ids.add(req_id)
 
     def build_connector_meta(
         self, scheduler_output: "SchedulerOutput"
@@ -605,6 +634,16 @@ class AIBrixOffloadingConnectorScheduler:
         # 2. new requests
         for req in scheduler_output.scheduled_new_reqs:
             req_id = req.req_id
+
+            if req_id in self._bypass_req_ids or not (
+                _kv_depends_only_on_token_ids(req)
+            ):
+                logger.debug(
+                    "SCHEDULER: Request[id=%s] bypasses the KV cache: its KV "
+                    "depends on more than its token ids",
+                    req_id,
+                )
+                continue
 
             prompt_len = len(req.prompt_token_ids)
             context_len = req.num_computed_tokens
@@ -718,6 +757,7 @@ class AIBrixOffloadingConnectorScheduler:
         logger.debug("SCHEDULER: Request[id=%s] finished", req_id)
 
         self._scheduler_meta.finish_request(req_id)
+        self._bypass_req_ids.discard(req_id)
         return False, None
 
     def _block_ids_to_slot_mapping(self, block_ids: list[int]) -> torch.Tensor:
@@ -1520,6 +1560,12 @@ class AIBrixOffloadingConnector(KVConnectorBase_V1):
                   asynchronously (between scheduler steps). Must be
                   'False' if the first element is 0.
         """
+        # The cache keys carry only token ids, so a salted request would hit
+        # (and fill) blocks shared with other salts. Keep it out of the cache.
+        if self.connector_scheduler is not None and getattr(
+            request, "cache_salt", None
+        ):
+            self.connector_scheduler.bypass_request(request.request_id)
         return 0, False
 
     def update_state_after_alloc(
