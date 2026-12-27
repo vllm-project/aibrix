@@ -41,6 +41,13 @@ import (
 
 const jsonNull = "null"
 
+// requestJSON decodes request bodies with exact-case field names, as the engines do:
+// vLLM's request models only read lowercase keys, so a key such as "Stream" or
+// "Include_Usage" is ignored by the engine. The gateway's stream decision and its
+// include_usage check must agree with the engine; otherwise a JSON reply is parsed as
+// SSE or a stream without a usage chunk is accepted, and the request escapes TPM metering.
+var requestJSON = sonic.Config{CaseSensitive: true}.Froze()
+
 // chatReqMinimal is a lightweight alternative to openai.ChatCompletionNewParams used
 // in validateRequestBody. It avoids the reflection-heavy apijson decoder and gjson
 // parsing in the openai SDK by capturing only the fields we actually need.
@@ -283,7 +290,7 @@ func validateChatRequestWithMeta(requestID, requestPath string, requestBody []by
 	// Sonic's byte API copies the entire body into a string. Borrow the
 	// immutable input for this synchronous decode and detach the model below.
 	input := unsafe.String(unsafe.SliceData(requestBody), len(requestBody))
-	if err := sonic.ConfigDefault.UnmarshalFromString(input, &req); err != nil {
+	if err := requestJSON.UnmarshalFromString(input, &req); err != nil {
 		logRequestBodyParseFailure(requestID, requestPath, "error to unmarshal chat completions object", err, requestBody)
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "error processing request body", "", "", HeaderErrorRequestBodyProcessing, "true")
 		return
@@ -375,7 +382,7 @@ func validateResponsesRequest(requestID string, requestBody []byte) (model strin
 	// emits usage in the terminal streaming event, so there is no stream_options
 	// .include_usage requirement to enforce for TPM-limited users.
 	var req responsesReqMinimal
-	if err := sonic.Unmarshal(requestBody, &req); err != nil {
+	if err := requestJSON.Unmarshal(requestBody, &req); err != nil {
 		logRequestBodyParseFailure(requestID, PathResponses, "error to unmarshal responses object", err, requestBody)
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "error processing request body", "", "", HeaderErrorRequestBodyProcessing, "true")
 		return
@@ -413,7 +420,7 @@ func validateCompletionRequestWithMeta(requestID string, requestBody []byte, use
 		N      json.RawMessage `json:"n"`
 		BestOf json.RawMessage `json:"best_of"`
 	}
-	if err := sonic.Unmarshal(requestBody, &req); err != nil {
+	if err := requestJSON.Unmarshal(requestBody, &req); err != nil {
 		logRequestBodyParseFailure(requestID, PathCompletions, "error to unmarshal completions object", err, requestBody)
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "error processing request body", "", "", HeaderErrorRequestBodyProcessing, "true")
 		return
