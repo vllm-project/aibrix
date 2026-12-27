@@ -1,0 +1,30 @@
+suite: Test Controller Manager Resources
+templates:
+  - controller-manager/deployment.yaml
+tests:
+  - it: sets the default memory limit to 512Mi
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources.limits.memory
+          value: 512Mi
+  - it: sets the stable memory limit to 512Mi
+    values:
+      - ../stable.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources.limits.memory
+          value: 512Mi
+  - it: sets the VKE memory limit to 512Mi
+    values:
+      - ../vke.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources.limits.memory
+          value: 512Mi
+  - it: allows overriding the memory limit
+    set:
+      controllerManager.container.resources.limits.memory: 256Mi
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources.limits.memory
+          value: 256Mi
