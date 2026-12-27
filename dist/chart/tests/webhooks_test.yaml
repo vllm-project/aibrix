@@ -1,0 +1,45 @@
+suite: Admission Webhooks
+templates:
+  - webhook/webhooks.yaml
+tests:
+  - it: should register the fail-closed ModelWarmup validating webhook in the release namespace
+    release:
+      name: custom-release
+      namespace: custom-aibrix
+    documentSelector:
+      path: kind
+      value: ValidatingWebhookConfiguration
+    asserts:
+      - equal:
+          path: metadata.name
+          value: aibrix-validating-webhook-configuration
+      - contains:
+          path: webhooks
+          content:
+            admissionReviewVersions:
+              - v1
+            clientConfig:
+              service:
+                name: aibrix-webhook-service
+                namespace: custom-aibrix
+                path: /validate-model-aibrix-ai-v1alpha1-modelwarmup
+            failurePolicy: Fail
+            name: vmodelwarmup.kb.io
+            rules:
+              - apiGroups:
+                  - model.aibrix.ai
+                apiVersions:
+                  - v1alpha1
+                operations:
+                  - CREATE
+                  - UPDATE
+                resources:
+                  - modelwarmups
+            sideEffects: None
+
+  - it: should omit webhook configurations when webhooks are disabled
+    set:
+      webhook.enable: false
+    asserts:
+      - hasDocuments:
+          count: 0
