@@ -11,20 +11,8 @@ on:
       - '.readthedocs.yaml'
       - '.github/workflows/docs-build.yml'
       # External manifests included by the MDX guides.
+      - 'samples/**/*.yaml'
       - 'observability/monitor/*.yaml'
-      - 'samples/adapter/*.yaml'
-      - 'samples/autoscaling/*.yaml'
-      - 'samples/disaggregation/sglang/tp-1p1d.yaml'
-      - 'samples/distributed/fleet-two-node.yaml'
-      - 'samples/heterogeneous/deepseek-coder-7b-v100-podautoscaler.yaml'
-      - 'samples/kvcache/infinistore/*.yaml'
-      - 'samples/kvcache/l1cache/*.yaml'
-      - 'samples/kvcache/profiling/*.yaml'
-      - 'samples/modelclaim/*.yaml'
-      - 'samples/modelwarmup/*.yaml'
-      - 'samples/quickstart/*.yaml'
-      - 'samples/quickstart/vke/*.yaml'
-      - 'samples/vllm-omni/wan2.1-vace-1.3b.yaml'
   pull_request:
     branches: [ "main" ]
     paths: *docs-paths
