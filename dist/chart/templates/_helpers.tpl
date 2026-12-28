@@ -126,8 +126,13 @@ Create the name of the metadata service service account
 {{- end -}}
 
 {{- define "aibrix.gateway.routeConfigurationPatch" -}}
+{{- $namespace := .root.Release.Namespace -}}
+{{- $fullname := include "aibrix.fullname" .root -}}
+{{- $routeConfigName := printf "%s/%s-eg/%s" $namespace $fullname .listenerName -}}
+{{- $timeout := .root.Values.gateway.envoyPatchPolicy.route.timeout -}}
+{{- $idleTimeout := .root.Values.gateway.envoyPatchPolicy.route.idleTimeout -}}
 - type: type.googleapis.com/envoy.config.route.v3.RouteConfiguration
-  name: {{ .root.Release.Namespace }}/{{ include "aibrix.fullname" .root }}-eg/{{ .listenerName }}
+  name: {{ $routeConfigName }}
   operation:
     op: add
     path: "/virtual_hosts/0/routes/0"
@@ -142,10 +147,56 @@ Create the name of the metadata service service account
                 regex: ".*"
       route:
         cluster: original_destination_cluster
-        timeout: {{ .root.Values.gateway.envoyPatchPolicy.route.timeout }}
-        idle_timeout: {{ .root.Values.gateway.envoyPatchPolicy.route.idleTimeout }}
+        timeout: {{ $timeout }}
+        idle_timeout: {{ $idleTimeout }}
       typed_per_filter_config:
-        "envoy.filters.http.ext_proc/envoyextensionpolicy/{{ .root.Release.Namespace }}/{{ include "aibrix.fullname" .root }}-gateway-plugins-extension-policy/extproc/0":
+        "envoy.filters.http.ext_proc/envoyextensionpolicy/{{ $namespace }}/{{ $fullname }}-gateway-plugins-extension-policy/extproc/0":
+          "@type": "type.googleapis.com/envoy.config.route.v3.FilterConfig"
+          config: {}
+- type: type.googleapis.com/envoy.config.route.v3.RouteConfiguration
+  name: {{ $routeConfigName }}
+  operation:
+    op: add
+    path: "/virtual_hosts/0/routes/0"
+    value:
+      name: original_route_videos
+      match:
+        safe_regex:
+          regex: "^/v1/videos(/[^/]+)?$"
+        headers:
+          - name: "routing-strategy"
+            string_match:
+              safe_regex:
+                regex: ".*"
+      route:
+        cluster: original_destination_cluster
+        timeout: {{ $timeout }}
+        idle_timeout: {{ $idleTimeout }}
+      typed_per_filter_config:
+        "envoy.filters.http.ext_proc/envoyextensionpolicy/{{ $namespace }}/{{ $fullname }}-gateway-plugins-videos-extension-policy/extproc/0":
+          "@type": "type.googleapis.com/envoy.config.route.v3.FilterConfig"
+          config: {}
+- type: type.googleapis.com/envoy.config.route.v3.RouteConfiguration
+  name: {{ $routeConfigName }}
+  operation:
+    op: add
+    path: "/virtual_hosts/0/routes/0"
+    value:
+      name: original_route_videos_streaming
+      match:
+        safe_regex:
+          regex: "^/v1/videos/sync$|^/v1/videos/[^/]+/content$"
+        headers:
+          - name: "routing-strategy"
+            string_match:
+              safe_regex:
+                regex: ".*"
+      route:
+        cluster: original_destination_cluster
+        timeout: {{ $timeout }}
+        idle_timeout: {{ $idleTimeout }}
+      typed_per_filter_config:
+        "envoy.filters.http.ext_proc/envoyextensionpolicy/{{ $namespace }}/{{ $fullname }}-gateway-plugins-videos-streaming-extension-policy/extproc/0":
           "@type": "type.googleapis.com/envoy.config.route.v3.FilterConfig"
           config: {}
 {{- end -}}
