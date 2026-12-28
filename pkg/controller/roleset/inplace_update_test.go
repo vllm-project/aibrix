@@ -288,6 +288,101 @@ func TestInPlaceUpdateEligibility(t *testing.T) {
 	assert.Contains(t, reason, "non-image")
 }
 
+func TestInPlaceUpdateEligibilityIgnoresInjectedHistoricalNodeAffinity(t *testing.T) {
+	roleSet := newTestRoleSet("test-roleset", "test-ns")
+	strategy := orchestrationv1alpha1.RoleUpdateStrategy{
+		Type: orchestrationv1alpha1.InPlaceIfPossibleRoleUpdateStrategyType,
+		ReplacementScheduling: &orchestrationv1alpha1.RoleReplacementScheduling{
+			HistoricalNode: &orchestrationv1alpha1.HistoricalNodeSchedulingPolicy{},
+		},
+	}
+	userTerm := corev1.PreferredSchedulingTerm{
+		Weight: 10,
+		Preference: corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{{
+			Key: "gpu", Operator: corev1.NodeSelectorOpIn, Values: []string{"h100"},
+		}}},
+	}
+	bindings := &historicalNodeBindings{Roles: map[string][]string{"worker": {"node-a", "node-b"}}}
+
+	tests := []struct {
+		name         string
+		templateTerm *corev1.PreferredSchedulingTerm
+		mutate       func(*orchestrationv1alpha1.RoleSpec)
+		wantEligible bool
+		wantReason   string
+	}{
+		{name: "injected term only", wantEligible: true},
+		{name: "injected term next to a template term", templateTerm: &userTerm, wantEligible: true},
+		{
+			name: "non-image change is still detected",
+			mutate: func(role *orchestrationv1alpha1.RoleSpec) {
+				role.Template.Spec.Containers[0].Command = []string{"serve"}
+			},
+			wantReason: "non-image",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			oldRole := newRoleSpecWithImage("worker", "vllm-openai", "vllm:v1")
+			oldRole.UpdateStrategy = strategy
+			if tt.templateTerm != nil {
+				oldRole.Template.Spec.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+					PreferredDuringSchedulingIgnoredDuringExecution: []corev1.PreferredSchedulingTerm{*tt.templateTerm},
+				}}
+			}
+			newRole := oldRole.DeepCopy()
+			newRole.Template.Spec.Containers[0].Image = "vllm:v2"
+			if tt.mutate != nil {
+				tt.mutate(newRole)
+			}
+
+			// A replacement pod gets the term when historical bindings exist.
+			pod, err := buildRenderedPod(roleSet, oldRole, nil)
+			require.NoError(t, err)
+			require.True(t, maybeInjectHistoricalNodeAffinity(roleSet, oldRole, pod, bindings, nil, false))
+
+			eligible, reason, err := canInPlaceUpdatePod(roleSet, newRole, pod, fakeComputeHashFunc)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantEligible, eligible, "reason: %s", reason)
+			assert.Contains(t, reason, tt.wantReason)
+		})
+	}
+}
+
+func TestInPlaceUpdateEligibilityKeepsHistoricalNodeShapedTemplateTerm(t *testing.T) {
+	roleSet := newTestRoleSet("test-roleset", "test-ns")
+	hostnameTerm := func(nodes ...string) []corev1.PreferredSchedulingTerm {
+		return []corev1.PreferredSchedulingTerm{{
+			Weight: historicalNodeWeight,
+			Preference: corev1.NodeSelectorTerm{MatchExpressions: []corev1.NodeSelectorRequirement{{
+				Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: nodes,
+			}}},
+		}}
+	}
+	oldRole := newRoleSpecWithImage("worker", "vllm-openai", "vllm:v1")
+	oldRole.Template.Spec.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+		PreferredDuringSchedulingIgnoredDuringExecution: hostnameTerm("node-a"),
+	}}
+	pod, err := buildRenderedPod(roleSet, oldRole, nil)
+	require.NoError(t, err)
+
+	// The user's own term with the same shape is part of the template, and
+	// changing it must still require recreation.
+	newRole := oldRole.DeepCopy()
+	newRole.Template.Spec.Containers[0].Image = "vllm:v2"
+	newRole.Template.Spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution = hostnameTerm("node-b")
+	eligible, reason, err := canInPlaceUpdatePod(roleSet, newRole, pod, fakeComputeHashFunc)
+	require.NoError(t, err)
+	assert.False(t, eligible)
+	assert.Contains(t, reason, "non-image")
+
+	unchanged := oldRole.DeepCopy()
+	unchanged.Template.Spec.Containers[0].Image = "vllm:v2"
+	eligible, reason, err = canInPlaceUpdatePod(roleSet, unchanged, pod, fakeComputeHashFunc)
+	require.NoError(t, err)
+	assert.True(t, eligible, "reason: %s", reason)
+}
+
 func TestPatchPodImagesForInPlaceUpdate(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()

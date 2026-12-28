@@ -183,6 +183,7 @@ func normalizePodSpecRuntimeFields(spec, desired *corev1.PodSpec) {
 		spec.PreemptionPolicy = nil
 	}
 	spec.Tolerations = removeDefaultNoExecuteTolerations(spec.Tolerations)
+	removeInjectedHistoricalNodeAffinity(spec, desired)
 	removedVolumes := removeDefaultServiceAccountVolumes(spec)
 	removeVolumeMounts(spec.InitContainers, removedVolumes)
 	removeVolumeMounts(spec.Containers, removedVolumes)

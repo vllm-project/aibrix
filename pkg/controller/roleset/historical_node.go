@@ -348,3 +348,49 @@ func injectPreferredHistoricalNodeAffinity(spec *v1.PodSpec, nodeNames []string)
 	spec.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution = append(preferred, term)
 	return true
 }
+
+// removeInjectedHistoricalNodeAffinity drops the preferred term that
+// injectPreferredHistoricalNodeAffinity adds to replacement pods, unless the
+// desired template has the same term itself. The term's node list follows the
+// bindings, so it is matched by shape rather than by value.
+func removeInjectedHistoricalNodeAffinity(spec, desired *v1.PodSpec) {
+	if spec.Affinity == nil || spec.Affinity.NodeAffinity == nil {
+		return
+	}
+	var desiredPreferred []v1.PreferredSchedulingTerm
+	if desired.Affinity != nil && desired.Affinity.NodeAffinity != nil {
+		desiredPreferred = desired.Affinity.NodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution
+	}
+	nodeAffinity := spec.Affinity.NodeAffinity
+	var kept []v1.PreferredSchedulingTerm
+	for _, term := range nodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution {
+		if isHistoricalNodeTerm(term) && !containsPreferredTerm(desiredPreferred, term) {
+			continue
+		}
+		kept = append(kept, term)
+	}
+	nodeAffinity.PreferredDuringSchedulingIgnoredDuringExecution = kept
+	if len(kept) == 0 && nodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
+		spec.Affinity.NodeAffinity = nil
+	}
+	if spec.Affinity.NodeAffinity == nil && spec.Affinity.PodAffinity == nil && spec.Affinity.PodAntiAffinity == nil {
+		spec.Affinity = nil
+	}
+}
+
+func isHistoricalNodeTerm(term v1.PreferredSchedulingTerm) bool {
+	if term.Weight != historicalNodeWeight || len(term.Preference.MatchFields) != 0 || len(term.Preference.MatchExpressions) != 1 {
+		return false
+	}
+	expr := term.Preference.MatchExpressions[0]
+	return expr.Key == v1.LabelHostname && expr.Operator == v1.NodeSelectorOpIn
+}
+
+func containsPreferredTerm(terms []v1.PreferredSchedulingTerm, term v1.PreferredSchedulingTerm) bool {
+	for _, existing := range terms {
+		if reflect.DeepEqual(existing, term) {
+			return true
+		}
+	}
+	return false
+}
