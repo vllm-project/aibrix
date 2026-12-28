@@ -31,9 +31,16 @@ import (
 // maxPooledScrapeBuffer bounds the scrape buffers kept for reuse.
 const maxPooledScrapeBuffer = 4 << 20
 
-// maxKeptScrapeLines bounds the bytes of read families' lines that a ScrapeCache keeps. A scrape
-// with more is parsed without reuse and, if it parses, empties the cache.
+// maxKeptScrapeLines bounds the bytes of read families' lines that a ScrapeCache keeps, as
+// maxKeptScrapeSeries bounds their series. A scrape with more lines is parsed without reuse and,
+// if it parses, empties the cache.
 const maxKeptScrapeLines = 256 << 10
+
+// maxKeptScrapeSeries bounds the series that a ScrapeCache keeps, a histogram or a summary with
+// its buckets or quantiles counting as one. The parse of a series takes several times the heap of
+// its line, so the bound on the lines does not bound it. A scrape that would keep more empties
+// the cache.
+const maxKeptScrapeSeries = 1024
 
 // Parsed families copy their strings, so a scrape buffer can be reused once parsed.
 var scrapeBufferPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
@@ -148,11 +155,12 @@ func (f *familyLineFilter) parseReusing(text []byte, cache *ScrapeCache, kept *k
 		m.size += len(lines)
 		matches[b.family] = m
 	}
-	changed := len(matches) != len(last)
+	unchanged := 0
 	for name, m := range matches {
-		if m.equal = m.equal && m.size == len(m.kept.lines); !m.equal {
+		if m.equal = m.equal && m.size == len(m.kept.lines); m.equal {
+			unchanged++
+		} else {
 			m.lines = make([]byte, 0, m.size)
-			changed = true
 		}
 		matches[name] = m
 	}
@@ -180,18 +188,34 @@ func (f *familyLineFilter) parseReusing(text []byte, cache *ScrapeCache, kept *k
 	if err != nil {
 		return nil, fmt.Errorf("error parsing metric families: %v", err)
 	}
-	if !changed {
-		// The kept scrape holds exactly these families, all unchanged: it stays as it is.
-		for name, m := range matches {
+	changed := unchanged != len(last)
+	for name, m := range matches {
+		if m.equal {
 			parsed[name] = shareFamily(m.kept.family)
+		} else if parsed[name] != nil {
+			changed = true
 		}
+	}
+	if !changed {
+		// The kept scrape holds exactly the families that have series here, all unchanged: it
+		// stays as it is. A family declared without series is parsed at each scrape and not kept.
+		return parsed, nil
+	}
+	series := 0
+	for name := range matches {
+		if family := parsed[name]; family != nil {
+			series += len(family.Metric)
+		}
+	}
+	if series > maxKeptScrapeSeries {
+		// Too many series to keep: what the cache kept is released.
+		cache.last.CompareAndSwap(kept, nil)
 		return parsed, nil
 	}
 	next := make(keptScrape, len(matches))
 	for name, m := range matches {
 		if m.equal {
 			next[name] = m.kept
-			parsed[name] = shareFamily(m.kept.family)
 		} else if family := parsed[name]; family != nil {
 			// A family the parser dropped for having no series is not kept.
 			next[name] = keptFamily{lines: m.lines, family: shareFamily(family)}

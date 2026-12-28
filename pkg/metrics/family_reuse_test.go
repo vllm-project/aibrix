@@ -165,6 +165,8 @@ func TestParseFamiliesWithCache(t *testing.T) {
 		split    = "# TYPE a gauge\na{x=\"1\"} 1\n" + b + "a{x=\"2\"} 2\n" + c
 		splitNew = "# TYPE a gauge\na{x=\"1\"} 1\n" + b + "a{x=\"2\"} 4\n" + c
 		empty    = "# HELP e E.\n# TYPE e gauge\n"
+		eSeries  = empty + "e 1\n"
+		eBad     = "# HELP e E.\n# TYPE e bogus\n"
 		sample   = "s 1\n"
 	)
 	all := []string{"a", "b_total", "c"}
@@ -175,7 +177,7 @@ func TestParseFamiliesWithCache(t *testing.T) {
 		// reused are the families taken from the kept scrape; kept are those kept afterwards.
 		reused, kept []string
 		// same is set when the kept scrape stays the object it was: every family it holds is
-		// unchanged, and no other family is read.
+		// unchanged, and no other read family has series.
 		same bool
 		// errLine is the line a failed parse names, which is the line without a cache too.
 		errLine int
@@ -222,7 +224,25 @@ func TestParseFamiliesWithCache(t *testing.T) {
 		}},
 		{"a family declared without series", []string{"a", "b_total", "e"}, []step{
 			{text: a + empty + b, kept: []string{"a", "b_total"}},
-			{text: a + empty + b, reused: []string{"a", "b_total"}, kept: []string{"a", "b_total"}},
+			{text: a + empty + b, reused: []string{"a", "b_total"}, kept: []string{"a", "b_total"}, same: true},
+		}},
+		{"a family declared without series beside a kept one", []string{"a", "e"}, []step{
+			{text: a, kept: []string{"a"}},
+			{text: a + empty, reused: []string{"a"}, kept: []string{"a"}, same: true},
+			{text: a + empty, reused: []string{"a"}, kept: []string{"a"}, same: true},
+			// The declaration is parsed at each scrape, so one that does not parse fails it.
+			{text: a + eBad, errLine: 6},
+			{text: a + empty, reused: []string{"a"}, kept: []string{"a"}, same: true},
+			{text: a + eSeries, reused: []string{"a"}, kept: []string{"a", "e"}},
+			{text: a + empty, reused: []string{"a"}, kept: []string{"a"}},
+			{text: a + empty, reused: []string{"a"}, kept: []string{"a"}, same: true},
+			{text: aValue + empty, kept: []string{"a"}},
+			{text: aValue + eSeries, reused: []string{"a"}, kept: []string{"a", "e"}},
+			{text: aValue, reused: []string{"a"}, kept: []string{"a"}},
+		}},
+		{"only a family declared without series", []string{"a", "e"}, []step{
+			{text: empty, kept: []string{}, same: true},
+			{text: empty, kept: []string{}, same: true},
 		}},
 		{"a family that starts with a sample", []string{"a", "s"}, []step{
 			{text: sample + a, kept: []string{"a"}},
@@ -308,10 +328,19 @@ func TestParseFamiliesWithCacheOverTheBound(t *testing.T) {
 		c = "# TYPE c histogram\nc_bucket{le=\"1\"} 1\nc_bucket{le=\"+Inf\"} 2\nc_sum 3\nc_count 2\n"
 	)
 	small, all := a+b+c, []string{"a", "b_total", "c"}
-	atBound := gaugeOfSize("big", "", maxKeptScrapeLines)
-	over := gaugeOfSize("big", "", maxKeptScrapeLines+1)
+	// A label long enough that the bound on the lines holds no more than maxKeptScrapeSeries
+	// series, so that only the bound on the lines decides at its edge.
+	long := `pad="` + strings.Repeat("x", maxKeptScrapeLines/maxKeptScrapeSeries) + `",`
+	atBound := gaugeOfSize("big", long, maxKeptScrapeLines)
+	over := gaugeOfSize("big", long, maxKeptScrapeLines+1)
 	require.Len(t, atBound, maxKeptScrapeLines)
 	require.Len(t, over, maxKeptScrapeLines+1)
+	for _, text := range []string{atBound, over} {
+		var parser expfmt.TextParser
+		parsed, err := parser.TextToMetricFamilies(strings.NewReader(text))
+		require.NoError(t, err)
+		require.LessOrEqual(t, len(parsed["big"].Metric), maxKeptScrapeSeries)
+	}
 	// A family that is not read, which the bound does not count.
 	unread := gaugeOfSize("u", "", 1024)
 	read := readSet("a", "b_total", "c", "big")
@@ -360,6 +389,139 @@ func TestParseFamiliesWithCacheOverTheBound(t *testing.T) {
 		}
 		requireKeptAsParsed(t, &cache, msg)
 	}
+}
+
+// requestCounters returns a counter family named name with n series of three labels each: a
+// handler of its own, method GET and status 200, and the value 1.
+func requestCounters(name string, n int) string {
+	var b strings.Builder
+	b.WriteString("# TYPE " + name + " counter\n")
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&b, "%s{handler=\"/route/%d\",method=\"GET\",status=\"200\"} 1\n", name, i)
+	}
+	return b.String()
+}
+
+// closingReader closes cache when it is first read: a scrape that has loaded the kept scrape
+// then finds the cache closed.
+type closingReader struct {
+	io.Reader
+	cache *ScrapeCache
+	once  sync.Once
+}
+
+func (r *closingReader) Read(p []byte) (int, error) {
+	r.once.Do(r.cache.Close)
+	return r.Reader.Read(p)
+}
+
+// A scrape whose read families would keep more than maxKeptScrapeSeries series returns what the
+// parse without a cache returns, and the cache keeps nothing of it or of the scrape before. A
+// family that is not kept counts nothing, and a histogram is one series.
+func TestParseFamiliesWithCacheOverTheSeriesLimit(t *testing.T) {
+	const (
+		a      = "# HELP a A.\n# TYPE a gauge\na{x=\"1\"} 1\na{x=\"2\"} 2\n"
+		c      = "# TYPE c histogram\nc_bucket{le=\"1\"} 1\nc_bucket{le=\"+Inf\"} 2\nc_sum 3\nc_count 2\n"
+		empty  = "# HELP e E.\n# TYPE e gauge\n"
+		sample = "s 1\n"
+	)
+	// a has two series and c one; s starts with a sample, e has no series and u is not read.
+	others := sample + a + empty + c + requestCounters("u", 8)
+	atLimit := others + requestCounters("r", maxKeptScrapeSeries-3)
+	overLimit := others + requestCounters("r", maxKeptScrapeSeries-2)
+	read := readSet("a", "c", "e", "r", "s")
+	// Far under the bound on the lines, so that only the limit on the series decides.
+	for _, text := range []string{overLimit, requestCounters("r", maxKeptScrapeSeries+1)} {
+		require.Less(t, len(text), maxKeptScrapeLines/2)
+	}
+	seriesOf := func(families map[string]*dto.MetricFamily, names ...string) int {
+		n := 0
+		for _, name := range names {
+			if family := families[name]; family != nil {
+				n += len(family.Metric)
+			}
+		}
+		return n
+	}
+	var cache ScrapeCache
+	for i, s := range []struct {
+		text         string
+		reused, kept []string
+		same         bool
+		// series are those of a, c and r in the scrape.
+		series int
+	}{
+		{text: a, kept: []string{"a"}, series: 2},
+		{text: atLimit, reused: []string{"a"}, kept: []string{"a", "c", "r"}, series: maxKeptScrapeSeries},
+		{text: atLimit, reused: []string{"a", "c", "r"}, kept: []string{"a", "c", "r"}, same: true, series: maxKeptScrapeSeries},
+		// a and c are unchanged and r has grown: nothing is kept, and a and c are still returned.
+		{text: overLimit, series: maxKeptScrapeSeries + 1},
+		{text: a, kept: []string{"a"}, series: 2},
+		{text: requestCounters("r", maxKeptScrapeSeries+1), series: maxKeptScrapeSeries + 1},
+		{text: requestCounters("r", maxKeptScrapeSeries), kept: []string{"r"}, series: maxKeptScrapeSeries},
+		{text: requestCounters("r", maxKeptScrapeSeries), reused: []string{"r"}, kept: []string{"r"}, same: true, series: maxKeptScrapeSeries},
+	} {
+		msg := fmt.Sprintf("step %d", i)
+		before := cache.last.Load()
+		got, err := parseAsWithoutCache(t, &cache, s.text, read, msg)
+		require.NoError(t, err, msg)
+		require.Equal(t, s.series, seriesOf(got, "a", "c", "r"), msg)
+		var last keptScrape
+		if before != nil {
+			last = *before
+		}
+		after := keptScrapeOf(&cache)
+		require.Equal(t, s.reused, reusedFamilies(last, after), "%s: reused", msg)
+		require.ElementsMatch(t, s.kept, sortedNames(after), "%s: kept", msg)
+		require.Equal(t, s.same, before == cache.last.Load(), "%s: the kept scrape is the object it was", msg)
+		if s.kept == nil {
+			require.Nil(t, cache.last.Load(), "%s: what was kept is released", msg)
+		} else {
+			kept := map[string]*dto.MetricFamily{}
+			for name, k := range after {
+				kept[name] = k.family
+			}
+			require.Equal(t, s.series, seriesOf(kept, "a", "c", "r"), msg)
+		}
+		requireKeptAsParsed(t, &cache, msg)
+	}
+
+	// A cache closed while a scrape over the limit reads its response stays closed.
+	var closed ScrapeCache
+	_, err := parseFamilies(strings.NewReader(a), read, &closed)
+	require.NoError(t, err)
+	require.True(t, closed.HasKeptScrape())
+	want, err := parseFamilies(strings.NewReader(overLimit), read, nil)
+	require.NoError(t, err)
+	got, err := parseFamilies(&closingReader{Reader: strings.NewReader(overLimit), cache: &closed}, read, &closed)
+	require.NoError(t, err)
+	requireEqualFamilies(t, want, got, "the scrape in flight")
+	require.Same(t, closedScrape, closed.last.Load(), "after the scrape in flight")
+	_, err = parseAsWithoutCache(t, &closed, a, read, "a later scrape")
+	require.NoError(t, err)
+	require.False(t, closed.HasKeptScrape(), "after a later scrape")
+}
+
+// An engine without requests declares two read families without series beside a gauge: the kept
+// scrape stays the object it is at each scrape.
+func TestParseFamiliesWithCacheOfAnIdleEngine(t *testing.T) {
+	const text = "# TYPE vllm:num_requests_running gauge\nvllm:num_requests_running{model_name=\"m\"} 0\n" +
+		"# TYPE http_requests_total counter\n# TYPE http_request_duration_seconds histogram\n"
+	read := readSet("vllm:num_requests_running", "http_requests_total", "http_request_duration_seconds")
+	var cache ScrapeCache
+	for i := 0; i < 3; i++ {
+		_, err := parseAsWithoutCache(t, &cache, text, read, fmt.Sprintf("warm-up %d", i))
+		require.NoError(t, err)
+	}
+	kept := cache.last.Load()
+	require.Equal(t, []string{"vllm:num_requests_running"}, sortedNames(keptScrapeOf(&cache)))
+	for i := 0; i < 100; i++ {
+		msg := fmt.Sprintf("scrape %d", i)
+		_, err := parseAsWithoutCache(t, &cache, text, read, msg)
+		require.NoError(t, err, msg)
+		require.Same(t, kept, cache.last.Load(), msg)
+	}
+	requireKeptAsParsed(t, &cache, "after the scrapes")
 }
 
 // addToFamilies adds k to every value of the families' series in a text where each family's
@@ -551,7 +713,7 @@ func TestParseFamiliesWithCacheOnRandomText(t *testing.T) {
 		return read
 	}
 
-	var steps, succeeded, repeated, reused int
+	var steps, succeeded, repeatedKept, repeatedEmpty, reused int
 	for chain := 0; chain < 600; chain++ {
 		var cache ScrapeCache
 		var good []string
@@ -601,12 +763,21 @@ func TestParseFamiliesWithCacheOnRandomText(t *testing.T) {
 			}
 			good = append(good[:0:0], lines...)
 			succeeded++
+			// The last text that parsed, whose read lines the kept scrape holds, with the same read
+			// set: the kept scrape stays the object it was, nil included.
+			repeat := text == lastText && assert.ObjectsAreEqual(lastRead, sortedNames(read))
+			if repeat {
+				require.True(t, before == cache.last.Load(), "%s: the kept scrape is the object it was", msg)
+				if before != nil && len(*before) > 0 {
+					repeatedKept++
+				} else {
+					repeatedEmpty++
+				}
+			}
 			if before != nil {
 				r := reusedFamilies(*before, keptScrapeOf(&cache))
-				if text == lastText && assert.ObjectsAreEqual(lastRead, sortedNames(read)) {
-					// The last text that parsed, whose read lines the kept scrape holds, with the same read set.
+				if repeat {
 					require.ElementsMatch(t, sortedNames(*before), r, msg)
-					repeated++
 				}
 				reused += len(r)
 			}
@@ -614,10 +785,13 @@ func TestParseFamiliesWithCacheOnRandomText(t *testing.T) {
 			requireKeptAsParsed(t, &cache, msg)
 		}
 	}
-	t.Logf("%d steps, %d parsed, %d of them a repeated text; %d families reused", steps, succeeded, repeated, reused)
+	repeated := repeatedKept + repeatedEmpty
+	t.Logf("%d steps, %d parsed, %d of them a repeated text (%d with a kept family, %d with none); %d families reused",
+		steps, succeeded, repeated, repeatedKept, repeatedEmpty, reused)
 	require.Greater(t, succeeded, steps/4)
 	require.Greater(t, repeated, steps/20)
 	require.Greater(t, reused, steps/40)
+	require.Greater(t, repeatedKept, steps/100)
 }
 
 // FuzzParseFamiliesWithCache puts first, first again, second and first again through one cache,
@@ -747,6 +921,53 @@ sglang:max_total_num_tokens{model_name="m",dp_rank="1"} 3000
 			}
 			require.NotEmpty(t, keptScrapeOf(&cache))
 		})
+	}
+}
+
+// A cache that keeps a scrape, then a scrape of many series in few bytes: 1,861 series of
+// http_requests_total in 131,056 bytes, under the bound on the lines and over the limit on the
+// series. The fetch publishes what the fetch without a cache does, the total among it, and the
+// cache keeps nothing until a smaller scrape.
+func TestFetchAllTypedMetricsWithCacheOverTheSeriesLimit(t *testing.T) {
+	payload, err := os.ReadFile(vllmMetricsTestdata)
+	require.NoError(t, err)
+	vllm := string(payload)
+	const series = 1861
+	many := requestCounters("http_requests_total", series)
+	require.Len(t, many, 131056)
+	require.Less(t, len(many), maxKeptScrapeLines/2)
+	require.Greater(t, series, maxKeptScrapeSeries)
+	var body atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, body.Load().(string))
+	}))
+	defer server.Close()
+	endpoint := strings.TrimPrefix(server.URL, "http://")
+	ef := NewEngineMetricsFetcherWithConfig(EngineMetricsFetcherConfig{Timeout: 10 * time.Second})
+	requested := ef.getAvailableMetricsForEngine(EngineNameVLLM)
+	sort.Strings(requested)
+	var cache ScrapeCache
+	for i, s := range []struct {
+		text string
+		kept bool
+	}{
+		{vllm, true},
+		{many, false},
+		{vllm, true},
+	} {
+		msg := fmt.Sprintf("step %d", i)
+		body.Store(s.text)
+		want, err := ef.FetchAllTypedMetrics(context.Background(), endpoint, EngineNameVLLM, "pod", requested)
+		require.NoError(t, err, msg)
+		got, err := ef.FetchAllTypedMetricsWithCache(context.Background(), endpoint, EngineNameVLLM, "pod", requested, &cache)
+		require.NoError(t, err, msg)
+		require.Equal(t, want, got, msg)
+		require.Equal(t, s.kept, cache.HasKeptScrape(), msg)
+		if s.text == many {
+			require.Equal(t, 1861.0, got.Metrics[HTTPRequestTotal].GetSimpleValue(), msg)
+			require.Nil(t, cache.last.Load(), "%s: what was kept is released", msg)
+		}
+		requireKeptAsParsed(t, &cache, msg)
 	}
 }
 
