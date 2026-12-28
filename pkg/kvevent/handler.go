@@ -26,6 +26,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/vllm-project/aibrix/pkg/cache/kvcache"
+	"github.com/vllm-project/aibrix/pkg/utils/tokenizer"
 )
 
 // eventHandler implements kvcache.EventHandler interface
@@ -140,10 +141,35 @@ func (h *eventHandler) handleBlockStored(ctx context.Context, event *kvcache.Blo
 		return err
 	}
 
-	klog.V(4).Infof("Processed BlockStored event: %d blocks for pod %s",
-		len(event.BlockHashes), h.podKey)
+	if klog.V(4).Enabled() {
+		logEventTokens(h.podKey, h.modelName, event)
+		klog.InfoS("Processed BlockStored event", "pod", h.podKey, "block_count", len(event.BlockHashes))
+	}
 
 	return nil
+}
+
+// logEventTokens logs the token ids of each block in a BlockStored event,
+// to compare with the token ids the gateway gets from the engine's tokenize API.
+func logEventTokens(podKey, modelName string, event *kvcache.BlockStoredEvent) {
+	blocks := make([][]uint32, len(event.TokenIDs))
+	tokenCount := 0
+	for i, block := range event.TokenIDs {
+		blocks[i] = tokenizer.ByteArrayToUint32(block)
+		tokenCount += len(blocks[i])
+	}
+	var parentHash any
+	if event.ParentBlockHash != nil {
+		parentHash = *event.ParentBlockHash
+	}
+	klog.InfoS("kv_sync event",
+		"pod", podKey,
+		"model", modelName,
+		"parent_block_hash", parentHash,
+		"block_hashes", event.BlockHashes,
+		"block_count", len(blocks),
+		"token_count", tokenCount,
+		"token_ids", blocks)
 }
 
 func (h *eventHandler) handleBlockRemoved(ctx context.Context, event *kvcache.BlockRemovedEvent) error {

@@ -18,6 +18,7 @@ package routingalgorithms
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"math"
 	"math/rand"
@@ -40,6 +41,7 @@ import (
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/prefixcache"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/routeutil"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/vtc"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 	"github.com/vllm-project/aibrix/pkg/utils/prefixcacheindexer"
@@ -684,6 +686,58 @@ func TestScoreAndRankTieBreakReadsTheDecisionSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	assert.Same(t, idle, winner, "the snapshot (5 vs 2) decides, not the later live read")
 	assert.Len(t, c.Batches, 1, "the tie-break must not read the counts again")
+}
+
+// enableKlogV sets klog's verbosity to level for the rest of the test.
+func enableKlogV(t *testing.T, level string) {
+	t.Helper()
+	fs := flag.NewFlagSet("klog-v", flag.ContinueOnError)
+	klog.InitFlags(fs)
+	v := fs.Lookup("v")
+	require.NotNil(t, v)
+	previous := v.Value.String()
+	require.NoError(t, v.Value.Set(level))
+	t.Cleanup(func() { require.NoError(t, v.Value.Set(previous)) })
+}
+
+// TestScoreAndRankDecisionLogReusesTheDecisionCounts: with V(4) on, the decision log used to read
+// each candidate's count on its own, one Redis round trip per pod on every logged request. It
+// must show the counts the decision already read, and otherwise read them all in one batch.
+// FakeCache has no single-pod read, so a per-pod read would also fail the test.
+func TestScoreAndRankDecisionLogReusesTheDecisionCounts(t *testing.T) {
+	enableKlogV(t, "4")
+	podA := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod-a", Namespace: "default"}}
+	podB := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod-b", Namespace: "default"}}
+	pods := []*v1.Pod{podA, podB}
+	newRouter := func(c *po2FakeCache) *multiStrategyRouter {
+		return &multiStrategyRouter{
+			config: &MultiRouterConfig{Items: []RouterItem{{Name: "s1", Coefficient: 1}}},
+			scorers: map[string]types.PodScorer{
+				"s1": &fakeScorer{polarity: types.PolarityMost, scores: map[*v1.Pod]float64{podA: 2, podB: 1}}, // no tie
+			},
+			cache: c,
+		}
+	}
+
+	t.Run("the scorers read the snapshot", func(t *testing.T) {
+		c := &po2FakeCache{Running: map[string]int64{"pod-a": 1, "pod-b": 2}}
+		ctx := &types.RoutingContext{}
+		ctx.StartRunningRequestsSnapshot()
+		defer ctx.StopRunningRequestsSnapshot()
+		_, err := ctx.RunningRequests(pods, c.GetPodsRunningRequests)
+		require.NoError(t, err)
+
+		_, _, err = newRouter(c).scoreAndRank(ctx, wrapper{pods: pods})
+		require.NoError(t, err)
+		assert.Len(t, c.Batches, 1, "the log shows the snapshot and reads nothing more")
+	})
+
+	t.Run("no snapshot", func(t *testing.T) {
+		c := &po2FakeCache{Running: map[string]int64{"pod-a": 1, "pod-b": 2}}
+		_, _, err := newRouter(c).scoreAndRank(&types.RoutingContext{}, wrapper{pods: pods})
+		require.NoError(t, err)
+		assert.Equal(t, [][]string{{"pod-a", "pod-b"}}, c.Batches, "one batched read for every candidate")
+	})
 }
 
 // TestScoreAndRankTieBreakFallsBackToName keeps the deterministic name order when the counts
@@ -2740,4 +2794,109 @@ func TestLeastRequestSelection_MaxCountIsSelectable(t *testing.T) {
 
 	selected := routeutil.SelectTargetPodWithLeastRequestCountFromCounts(counts, []*v1.Pod{pod})
 	require.Same(t, pod, selected)
+}
+
+// blendVideoRequest seeds a prefix-cache router so pods[0] holds a video request and pods[1] the
+// same text with another video from the same host, then blends prefix-cache with a load scorer
+// for a new question about pods[0]'s video. weightVideo 0 matches the video as text. It returns
+// the winner, each pod's raw prefix score and each pod's blended score.
+func blendVideoRequest(t *testing.T, pods []*v1.Pod, load map[*v1.Pod]float64, prefixWeight, loadWeight int, weightVideo float64) (*v1.Pod, map[string]float64, map[string]float64) {
+	t.Helper()
+	body := func(video, question string) []byte {
+		return []byte(`{"model":"m1","messages":[{"role":"system","content":"You are a video assistant."},` +
+			`{"role":"user","content":[{"type":"video_url","video_url":{"url":"https://cdn.example.com/videos/` + video + `.mp4"}},` +
+			`{"type":"text","text":"` + question + `"}]}]}`)
+	}
+	cfg := util.DefaultPromptTextConfig()
+	cfg.MediaPartWeights = map[string]float64{"video_url": weightVideo}
+	builder := util.NewPromptTextBuilder(cfg)
+	newCtx := func(id string, b []byte) *types.RoutingContext {
+		p := builder.Build(id, b)
+		ctx := types.NewRoutingContext(context.Background(), RouterPrefixCache, "m1", p.Plain, id, "")
+		ctx.PrefixMatchText = p.Key
+		ctx.SetPrefixMedia(p.Media)
+		return ctx
+	}
+
+	c := cache.NewWithPodsMetricsForTest(pods, "m1", map[string]map[string]metrics.MetricValue{})
+	router, err := prefixcache.NewPrefixCacheRouterWithOptions(c, prefixcacheindexer.NewPrefixHashTable())
+	require.NoError(t, err)
+	_, err = router.Route(newCtx("seed-a", body("rabbit-4f1c", "Summarize the clip.")), routingtest.NewMockPodList(pods[:1], nil))
+	require.NoError(t, err)
+	_, err = router.Route(newCtx("seed-b", body("rabbit-9d27", "Summarize the clip.")), routingtest.NewMockPodList(pods[1:2], nil))
+	require.NoError(t, err)
+
+	m := &multiStrategyRouter{
+		config: &MultiRouterConfig{Items: []RouterItem{{Name: "prefix-cache", Coefficient: prefixWeight}, {Name: "load", Coefficient: loadWeight}}},
+		scorers: map[string]types.PodScorer{
+			"prefix-cache": router.(types.PodScorer),
+			"load":         &fakeScorer{scores: load, polarity: types.PolarityLeast},
+		},
+	}
+	probe := newCtx("probe", body("rabbit-4f1c", "What happens at the end?"))
+	prefixScores, _, err := router.(types.PodScorer).ScoreAll(probe, routingtest.NewMockPodList(pods, nil))
+	require.NoError(t, err)
+	top, blended, err := m.scoreAndRank(probe, routingtest.NewMockPodList(pods, nil))
+	require.NoError(t, err)
+	prefix := make(map[string]float64, len(pods))
+	final := make(map[string]float64, len(pods))
+	for i, pod := range pods {
+		prefix[pod.Name] = prefixScores[i]
+		final[pod.Name] = blended[pod]
+	}
+	return top, prefix, final
+}
+
+// TestMultiStrategy_PrefixCacheMediaWeighting blends prefix-cache with a load scorer over three
+// pods and shows that media weighting changes the winner, though the blend min-max normalizes
+// the prefix score. Pod A served the request's video, pod B another video from the same host
+// after the same text, pod C nothing. Matched as text, B's shared URL host makes it nearly as
+// good a match as A, and B's lighter load wins. With the video weighted, B earns nothing for a
+// partial URL and A's matched video outweighs the load.
+func TestMultiStrategy_PrefixCacheMediaWeighting(t *testing.T) {
+	pods := routingtest.TestPods("pod-a", "pod-b", "pod-c")
+	podA, podB, podC := pods[0], pods[1], pods[2]
+	// Running requests: A is busier than B, C busiest.
+	load := map[*v1.Pod]float64{podA: 6, podB: 0, podC: 10}
+
+	// As text: A 81, B 73 (B shares "https://cdn.example.com/videos/rabbit-"), C 0. Normalized,
+	// A 1.0 and B 0.9; with load (A 0.4, B 1.0, C 0) B wins, 0.95 to 0.70.
+	plainTop, plain, _ := blendVideoRequest(t, pods, load, 1, 1, 0)
+	assert.Equal(t, podB.Name, plainTop.Name)
+	assert.Greater(t, plain[podB.Name], 0.8*plain[podA.Name], "as text, the shared URL host earns B most of A's score")
+
+	// Weighted: A 91, B 16 (the text before the video only), C 0. Normalized, A 1.0 and B 0.18;
+	// A wins, 0.70 to 0.59.
+	weightedTop, weighted, _ := blendVideoRequest(t, pods, load, 1, 1, 0.75)
+	assert.Equal(t, podA.Name, weightedTop.Name)
+	assert.Greater(t, weighted[podA.Name], plain[podA.Name], "the matched video counts for 75%")
+	assert.Less(t, weighted[podB.Name], 0.25*weighted[podA.Name], "a partial URL earns no media credit")
+	assert.Zero(t, weighted[podC.Name])
+}
+
+// TestMultiStrategy_PrefixCacheMediaWeighting_TwoPods documents a limit of the blend's min-max
+// normalization: with two pods it maps any two different prefix scores to 1 and 0, so how much
+// better the holder's match is does not reach the blend. Weighting the video moves B's prefix
+// score from most of A's to a sixth of it, yet the blended scores do not change. Only the order
+// of the prefix scores counts here; an absolute prefix score would let the gap count.
+func TestMultiStrategy_PrefixCacheMediaWeighting_TwoPods(t *testing.T) {
+	pods := routingtest.TestPods("pod-a", "pod-b")
+	podA, podB := pods[0], pods[1]
+	load := map[*v1.Pod]float64{podA: 6, podB: 0} // A is busier
+
+	plainTop, plain, plainFinal := blendVideoRequest(t, pods, load, 2, 1, 0)
+	weightedTop, weighted, weightedFinal := blendVideoRequest(t, pods, load, 2, 1, 0.75)
+
+	// The prefix scores differ a lot: B 73 of A's 81 as text, 16 of A's 91 weighted.
+	assert.Greater(t, plain[podB.Name], 0.8*plain[podA.Name])
+	assert.Less(t, weighted[podB.Name], 0.25*weighted[podA.Name])
+	// The blend does not see it: A normalizes to 1 and B to 0 both times, so A wins with 2/3 and
+	// B gets 1/3, from load alone.
+	assert.Equal(t, podA.Name, plainTop.Name)
+	assert.Equal(t, podA.Name, weightedTop.Name)
+	for _, pod := range pods {
+		assert.InDelta(t, plainFinal[pod.Name], weightedFinal[pod.Name], 1e-9, "pod %s", pod.Name)
+	}
+	assert.InDelta(t, 2.0/3, weightedFinal[podA.Name], 1e-9)
+	assert.InDelta(t, 1.0/3, weightedFinal[podB.Name], 1e-9)
 }

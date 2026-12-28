@@ -8,6 +8,9 @@ metadata:
   namespace: default
 spec:
   replicas: 1
+  progressDeadlineSeconds: 1500
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       model.aibrix.ai/name: qwen2-5-omni-7b
@@ -65,7 +68,21 @@ spec:
               path: /health
               port: 8000
               scheme: HTTP
-            failureThreshold: 30
+            failureThreshold: 240
             periodSeconds: 5
             successThreshold: 1
             timeoutSeconds: 1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: qwen2-5-omni-7b
+  namespace: default
+spec:
+  selector:
+    model.aibrix.ai/name: qwen2-5-omni-7b
+  ports:
+    - name: serve
+      port: 8000
+      protocol: TCP
+      targetPort: 8000

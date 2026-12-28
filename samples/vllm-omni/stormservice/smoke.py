@@ -23,7 +23,7 @@ def main():
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
-    headers = {"Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json", "model": MODEL}
     if api_key := os.environ.get("AIBRIX_API_KEY"):
         headers["Authorization"] = f"Bearer {api_key}"
 

@@ -104,124 +104,103 @@ func TestPodGatewayMetricsCollector_PodEligibility(t *testing.T) {
 		}},
 		{name: "quarantined", quarantine: true},
 	}
-	for _, source := range []string{"snapshot", "reader"} {
-		for _, tt := range tests {
-			t.Run(source+"/"+tt.name, func(t *testing.T) {
-				now := time.Now()
-				store := NewForTest()
-				store.snapshotClock = func() time.Time { return now }
-				original := requestTrackerTestPod("eligible", "inference", "model", "10.0.0.1")
-				store.addPod(original)
-				const key = "inference/eligible"
-				pod, ok := store.metaPods.Load(key)
-				require.True(t, ok)
-				atomic.StoreInt32(&pod.runningRequests, 2)
-				maxAge := remoteRunningMaxAge
-				store.gatewayRemoteRunning.Store(&remoteRunningSnapshot{
-					entries: map[string][]remoteRunningEntry{key: {{count: 5, readAt: now}}},
-				})
-				if source == "reader" {
-					reader := newRemoteRunningReader(store, time.Second)
-					reader.publish(key, 5, now)
-					store.remoteRunningReader.Store(reader)
-					maxAge = reader.maxAge
-				}
-				handler := runningRequestsMetricsHandler(t, store)
-				scrape := func() map[string]float64 {
-					return runningRequestGaugeSamples(t, handler, original.Namespace, original.Name)
-				}
-				require.Equal(t, map[string]float64{"model": 7}, scrape())
-
-				updated := original.DeepCopy()
-				if tt.mutate != nil {
-					tt.mutate(updated)
-					store.updatePod(original, updated)
-				}
-				checker := &pointerQuarantine{quarantined: tt.quarantine}
-				store.SetPodQuarantineChecker(checker)
-				require.Empty(t, scrape(), "ineligible pods must not look like idle or loaded routing candidates")
-				now = now.Add(maxAge + time.Nanosecond)
-				require.Empty(t, scrape(), "remote expiry must not bring an ineligible pod back as a local-only sample")
-
-				store.ClearPodQuarantineChecker(checker)
-				if tt.mutate != nil {
-					store.updatePod(updated, original)
-				}
-				pod, ok = store.metaPods.Load(key)
-				require.True(t, ok)
-				atomic.StoreInt32(&pod.runningRequests, 0)
-				require.Equal(t, map[string]float64{"model": 0}, scrape(), "a recovered pod exports a valid local zero without another sync")
-			})
-		}
-	}
-}
-
-func TestRunningRequestsGauge_RequestInterleaving(t *testing.T) {
-	for _, source := range []string{"snapshot", "reader"} {
-		t.Run(source, func(t *testing.T) {
-			const modelName = "model"
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
 			now := time.Now()
 			store := NewForTest()
-			store.snapshotClock = func() time.Time { return now }
-			original := requestTrackerTestPod("interleaved", "inference", modelName, "10.0.0.1")
+			store.clock = func() time.Time { return now }
+			original := requestTrackerTestPod("eligible", "inference", "model", "10.0.0.1")
 			store.addPod(original)
-			podKey := "inference/interleaved"
-			pod, ok := store.metaPods.Load(podKey)
+			const key = "inference/eligible"
+			pod, ok := store.metaPods.Load(key)
 			require.True(t, ok)
-			publish := func(count int64) {
-				store.gatewayRemoteRunning.Store(&remoteRunningSnapshot{
-					entries: map[string][]remoteRunningEntry{podKey: {{count: count, readAt: now}}},
-				})
-			}
-			if source == "reader" {
-				reader := newRemoteRunningReader(store, time.Second)
-				store.remoteRunningReader.Store(reader)
-				publish = func(count int64) { reader.publish(podKey, count, now) }
-			}
-			publish(5)
+			atomic.StoreInt32(&pod.runningRequests, 2)
+			reader := newRemoteRunningReader(store, time.Second)
+			reader.publish(key, 5, now)
+			store.remoteRunningReader.Store(reader)
+			maxAge := reader.maxAge
 			handler := runningRequestsMetricsHandler(t, store)
-			check := func(want float64) {
-				t.Helper()
-				require.Equal(t, map[string]float64{modelName: want},
-					runningRequestGaugeSamples(t, handler, original.Namespace, original.Name))
+			scrape := func() map[string]float64 {
+				return runningRequestGaugeSamples(t, handler, original.Namespace, original.Name)
 			}
+			require.Equal(t, map[string]float64{"model": 7}, scrape())
 
-			store.syncRunningRequestsGlobally(pod)
-			check(5)
-			ctx := types.NewRoutingContext(context.Background(), "least-request", modelName, "", "request", "")
-			ctx.SetTargetPod(original)
-			term := store.AddRequestCount(ctx, "request", modelName)
-			check(6)
-			store.syncRunningRequestsGlobally(pod)
-			check(6)
-			store.DoneRequestCount(ctx, "request", modelName, term)
-			check(5)
+			updated := original.DeepCopy()
+			if tt.mutate != nil {
+				tt.mutate(updated)
+				store.updatePod(original, updated)
+			}
+			checker := &pointerQuarantine{quarantined: tt.quarantine}
+			store.SetPodQuarantineChecker(checker)
+			require.Empty(t, scrape(), "ineligible pods must not look like idle or loaded routing candidates")
+			now = now.Add(maxAge + time.Nanosecond)
+			require.Empty(t, scrape(), "remote expiry must not bring an ineligible pod back as a local-only sample")
 
-			// No engine metrics fetch or estimate sync runs from here on. The
-			// record ages out, but a newly read remote count must still be visible.
-			now = now.Add(10 * time.Second)
-			publish(7)
-			check(7)
-			ctx = types.NewRoutingContext(context.Background(), "least-request", modelName, "", "later-request", "")
-			ctx.SetTargetPod(original)
-			term = store.AddRequestCount(ctx, "later-request", modelName)
-			check(8)
-			store.DoneRequestCount(ctx, "later-request", modelName, term)
-			check(7)
+			store.ClearPodQuarantineChecker(checker)
+			if tt.mutate != nil {
+				store.updatePod(updated, original)
+			}
+			pod, ok = store.metaPods.Load(key)
+			require.True(t, ok)
+			atomic.StoreInt32(&pod.runningRequests, 0)
+			require.Equal(t, map[string]float64{"model": 0}, scrape(), "a recovered pod exports a valid local zero without another sync")
 		})
 	}
 }
 
+func TestRunningRequestsGauge_RequestInterleaving(t *testing.T) {
+	const modelName = "model"
+	now := time.Now()
+	store := NewForTest()
+	store.clock = func() time.Time { return now }
+	original := requestTrackerTestPod("interleaved", "inference", modelName, "10.0.0.1")
+	store.addPod(original)
+	podKey := "inference/interleaved"
+	pod, ok := store.metaPods.Load(podKey)
+	require.True(t, ok)
+	reader := newRemoteRunningReader(store, time.Second)
+	store.remoteRunningReader.Store(reader)
+	publish := func(count int64) { reader.publish(podKey, count, now) }
+	publish(5)
+	handler := runningRequestsMetricsHandler(t, store)
+	check := func(want float64) {
+		t.Helper()
+		require.Equal(t, map[string]float64{modelName: want},
+			runningRequestGaugeSamples(t, handler, original.Namespace, original.Name))
+	}
+
+	store.syncRunningRequestsGlobally(pod)
+	check(5)
+	ctx := types.NewRoutingContext(context.Background(), "least-request", modelName, "", "request", "")
+	ctx.SetTargetPod(original)
+	term := store.AddRequestCount(ctx, "request", modelName)
+	check(6)
+	store.syncRunningRequestsGlobally(pod)
+	check(6)
+	store.DoneRequestCount(ctx, "request", modelName, term)
+	check(5)
+
+	// No engine metrics fetch or estimate sync runs from here on. The
+	// record ages out, but a newly read remote count must still be visible.
+	now = now.Add(10 * time.Second)
+	publish(7)
+	check(7)
+	ctx = types.NewRoutingContext(context.Background(), "least-request", modelName, "", "later-request", "")
+	ctx.SetTargetPod(original)
+	term = store.AddRequestCount(ctx, "later-request", modelName)
+	check(8)
+	store.DoneRequestCount(ctx, "later-request", modelName, term)
+	check(7)
+}
+
 func TestRunningRequestsGauge_RequestBeforeRemoteInitialization(t *testing.T) {
-	for _, source := range []string{"snapshot", "reader"} {
+	for _, source := range []string{"no-redis", "reader"} {
 		t.Run(source, func(t *testing.T) {
 			const modelName = "model"
 			store := NewForTest()
 			pod := requestTrackerTestPod("uninitialized", "inference", modelName, "10.0.0.1")
 			store.addPod(pod)
 			if source == "reader" {
-				// An unread active reader must not fall back to this snapshot.
-				store.gatewayRemoteRunning.Store(&remoteRunningSnapshot{})
 				store.remoteRunningReader.Store(newRemoteRunningReader(store, time.Second))
 			}
 			handler := runningRequestsMetricsHandler(t, store)
@@ -241,7 +220,7 @@ func TestRunningRequestsGauge_PodLifecycle(t *testing.T) {
 	updated := original.DeepCopy()
 	updated.Labels[constants.ModelLabelName] = "new-model"
 	store.addPod(original)
-	store.gatewayRemoteRunning.Store(&remoteRunningSnapshot{})
+	seedRemoteZero(store, "inference/running-lifecycle")
 	pod, ok := store.metaPods.Load("inference/running-lifecycle")
 	require.True(t, ok)
 	atomic.StoreInt32(&pod.runningRequests, 7)
@@ -260,68 +239,54 @@ func TestRunningRequestsGauge_PodLifecycle(t *testing.T) {
 	store.deletePod(updated)
 	store.syncRunningRequestsGlobally(pod)
 	require.Empty(t, scrape())
+	seedRemoteZero(store, "inference/running-lifecycle")
 	store.addPod(requestTrackerTestPod(original.Name, original.Namespace, "new-model", "10.0.0.2"))
 	store.syncRunningRequestsGlobally(pod)
 	require.Equal(t, map[string]float64{"new-model": 0}, scrape(), "syncing the old pod must not affect its replacement")
 }
 
 func TestRunningRequestsGauge_Freshness(t *testing.T) {
-	for _, source := range []string{"snapshot", "reader"} {
-		t.Run(source, func(t *testing.T) {
-			now := time.Now()
-			store := NewForTest()
-			store.snapshotClock = func() time.Time { return now }
-			pod := runningRequestsTestPod("inference", "freshness")
-			pod.Labels = map[string]string{constants.ModelLabelName: "model"}
-			atomic.StoreInt32(&pod.runningRequests, 2)
-			const podKey = "inference/freshness"
-			store.metaPods.Store(podKey, pod)
-			handler := runningRequestsMetricsHandler(t, store)
-			scrape := func() map[string]float64 {
-				return runningRequestGaugeSamples(t, handler, pod.Namespace, pod.Name)
-			}
-			require.Empty(t, scrape(), "an uninitialized remote source withholds the estimate")
-
-			maxAge := remoteRunningMaxAge
-			publish := func(count int64) {
-				store.gatewayRemoteRunning.Store(&remoteRunningSnapshot{
-					entries: map[string][]remoteRunningEntry{podKey: {
-						{count: count, readAt: now},
-						{count: 99, readAt: now.Add(-maxAge - time.Nanosecond)},
-					}},
-				})
-			}
-			if source == "reader" {
-				reader := newRemoteRunningReader(store, 2*time.Second)
-				store.remoteRunningReader.Store(reader)
-				maxAge = reader.maxAge
-				publish = func(count int64) { reader.publish(podKey, count, now) }
-			}
-			publish(5)
-			require.Equal(t, map[string]float64{"model": 7}, scrape(), "no engine fetch or metric record is needed")
-
-			// Request-path writes, including an old record or a nil value, must
-			// neither replace the estimate nor determine whether it is fresh.
-			for _, record := range []MetricRecord{
-				{Timestamp: now},
-				{Value: &metrics.SimpleMetricValue{Value: 99}},
-				{Value: &metrics.SimpleMetricValue{Value: 99}, Timestamp: now.Add(-time.Hour)},
-				{Value: &metrics.SimpleMetricValue{Value: 99}, Timestamp: now},
-			} {
-				pod.Metrics.Store(metrics.RealtimeNumRequestsRunning, record)
-				require.Equal(t, map[string]float64{"model": 7}, scrape())
-			}
-
-			now = now.Add(maxAge)
-			require.Equal(t, map[string]float64{"model": 7}, scrape(), "the remote age boundary is inclusive")
-			now = now.Add(time.Nanosecond)
-			require.Equal(t, map[string]float64{"model": 2}, scrape(), "expired remote contributions fall back to local")
-			atomic.StoreInt32(&pod.runningRequests, 0)
-			require.Equal(t, map[string]float64{"model": 0}, scrape(), "a local zero remains visible after remote expiry")
-			publish(3)
-			require.Equal(t, map[string]float64{"model": 3}, scrape(), "a fresh remote read is visible without a metric sync")
-		})
+	now := time.Now()
+	store := NewForTest()
+	store.clock = func() time.Time { return now }
+	pod := runningRequestsTestPod("inference", "freshness")
+	pod.Labels = map[string]string{constants.ModelLabelName: "model"}
+	atomic.StoreInt32(&pod.runningRequests, 2)
+	const podKey = "inference/freshness"
+	store.metaPods.Store(podKey, pod)
+	handler := runningRequestsMetricsHandler(t, store)
+	scrape := func() map[string]float64 {
+		return runningRequestGaugeSamples(t, handler, pod.Namespace, pod.Name)
 	}
+	require.Empty(t, scrape(), "an uninitialized remote source withholds the estimate")
+
+	reader := newRemoteRunningReader(store, 2*time.Second)
+	store.remoteRunningReader.Store(reader)
+	maxAge := reader.maxAge
+	publish := func(count int64) { reader.publish(podKey, count, now) }
+	publish(5)
+	require.Equal(t, map[string]float64{"model": 7}, scrape(), "no engine fetch or metric record is needed")
+
+	// Request-path writes, including an old record or a nil value, must
+	// neither replace the estimate nor determine whether it is fresh.
+	for _, record := range []MetricRecord{
+		{Timestamp: now},
+		{Value: &metrics.SimpleMetricValue{Value: 99}},
+		{Value: &metrics.SimpleMetricValue{Value: 99}, Timestamp: now.Add(-time.Hour)},
+		{Value: &metrics.SimpleMetricValue{Value: 99}, Timestamp: now},
+	} {
+		pod.Metrics.Store(metrics.RealtimeNumRequestsRunning, record)
+		require.Equal(t, map[string]float64{"model": 7}, scrape())
+	}
+
+	now = now.Add(maxAge)
+	require.Equal(t, map[string]float64{"model": 7}, scrape(), "the remote age boundary is inclusive")
+	now = now.Add(time.Nanosecond)
+	require.Equal(t, map[string]float64{"model": 2}, scrape(), "expired remote contributions fall back to local")
+	atomic.StoreInt32(&pod.runningRequests, 0)
+	require.Equal(t, map[string]float64{"model": 0}, scrape(), "a local zero remains visible after remote expiry")
+	publish(3)
+	require.Equal(t, map[string]float64{"model": 3}, scrape(), "a fresh remote read is visible without a metric sync")
 }
 
 func TestPodGatewayMetricsCollector_SharedLabels(t *testing.T) {
@@ -336,7 +301,7 @@ func TestPodGatewayMetricsCollector_SharedLabels(t *testing.T) {
 	store.addPod(original)
 	pod, ok := store.metaPods.Load("inference/decode-0")
 	require.True(t, ok)
-	store.gatewayRemoteRunning.Store(&remoteRunningSnapshot{})
+	seedRemoteZero(store, "inference/decode-0")
 	atomic.StoreInt32(&pod.runningRequests, 8)
 	registry := prometheus.NewPedanticRegistry()
 	registry.MustRegister(newPodGatewayMetricsCollector(store))
@@ -386,7 +351,7 @@ func TestPodGatewayMetricsCollector_SharedLabels(t *testing.T) {
 
 func TestPodGatewayMetricsCollector_InvalidPods(t *testing.T) {
 	store := NewForTest()
-	store.gatewayRemoteRunning.Store(&remoteRunningSnapshot{})
+	seedRemoteZero(store, "inference/invalid-model", "inference/valid")
 	store.metaPods.Store("inference/nil", nil)
 	store.metaPods.Store("inference/empty", &Pod{})
 	pod := runningRequestsTestPod("inference", "invalid-model")
@@ -409,7 +374,7 @@ func TestPodGatewayMetricsCollector_ConcurrentUpdatesAndScrapes(t *testing.T) {
 	original := requestTrackerTestPod("concurrent", "inference", "model", "10.0.0.1")
 	original.Spec.Containers = []v1.Container{{Env: []v1.EnvVar{{Name: "ROLESET_NAME", Value: "group-0"}}}}
 	store.addPod(original)
-	store.gatewayRemoteRunning.Store(&remoteRunningSnapshot{})
+	seedRemoteZero(store, "inference/concurrent")
 	registry := prometheus.NewPedanticRegistry()
 	registry.MustRegister(newPodGatewayMetricsCollector(store))
 	start := make(chan struct{})
@@ -490,7 +455,7 @@ func TestInitWithOptions_PodGatewayMetricsCollector(t *testing.T) {
 			Type: discovery.EventAdd, Object: requestTrackerTestPod("registered", "inference", "model", "10.0.0.1"),
 		}}},
 	})
-	store.gatewayRemoteRunning.Store(&remoteRunningSnapshot{})
+	seedRemoteZero(store, "inference/registered")
 	handler := promhttp.HandlerFor(registry, promhttp.HandlerOpts{})
 	require.Equal(t, map[string]float64{"model": 0},
 		runningRequestGaugeSamples(t, handler, "inference", "registered"))
@@ -513,7 +478,7 @@ func TestInitPodGatewayMetricsCollector_RegistrationLifecycle(t *testing.T) {
 	store := NewForTest()
 	pod := runningRequestsTestPod("inference", "registration")
 	store.metaPods.Store("inference/registration", pod)
-	store.gatewayRemoteRunning.Store(&remoteRunningSnapshot{})
+	seedRemoteZero(store, "inference/registration")
 	atomic.StoreInt32(&pod.runningRequests, 3)
 	registry := prometheus.NewPedanticRegistry()
 	stop := make(chan struct{})
@@ -846,9 +811,6 @@ func TestPodOutstandingCollector_RequestLifecycle(t *testing.T) {
 			metaPod.Metrics.Store(metrics.RealtimeNumRequestsRunning, MetricRecord{
 				Value:     &metrics.SimpleMetricValue{Value: 99},
 				Timestamp: time.Now(),
-			})
-			cache.gatewaySnapshotCache.Store(map[string][]map[string]string{
-				"inference/model-0": {{"gateway_instance_id": "coord-b", "requests_running": "20"}},
 			})
 			assertOutstandingMetrics(t, registry, fmt.Sprintf(sample, 1))
 
@@ -1458,4 +1420,164 @@ func TestReadyReplicasCollector_InitUnregisterAndConcurrentBaseModelRace(t *test
 	require.Eventually(t, func() bool {
 		return registry.Register(newReadyReplicasCollector(NewForTest())) == nil
 	}, time.Second, 10*time.Millisecond)
+}
+
+func TestResolvePodTelemetry_ParityWithIndividualResolvers(t *testing.T) {
+	store := NewForTest()
+
+	aggPod := makeReadyReplicasPod("agg-pod", "m-agg", "10.0.0.10", true, map[string]string{
+		constants.ModelLabelEngine: "vllm",
+	})
+	aggPod.Spec.NodeSelector = map[string]string{"cloud.google.com/gke-accelerator": "nvidia-l4"}
+	store.addPod(aggPod)
+
+	pdPod := makeReadyReplicasPod("pd-pod", "m-pd", "10.0.0.11", true, map[string]string{
+		constants.ModelLabelEngine: "sglang",
+		"role-name":                "decode",
+	})
+	store.addPod(pdPod)
+
+	claimModel := "claim-sglang"
+	store.setModelClaim(&modelv1alpha1.ModelClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "mc-tp4", Namespace: "default"},
+		Spec: modelv1alpha1.ModelClaimSpec{
+			ModelName: &claimModel,
+			Engine:    "sglang",
+			EngineConfig: &modelv1alpha1.ModelClaimEngineConfig{
+				Args: map[string]string{"--tp": "4"},
+			},
+		},
+	})
+	claimPod := newModelClaimMetricsTestPod("claim-bundle-pod")
+	claimPod.Labels[constants.ModelLabelEngine] = "vllm"
+	setMetricsTestBinding(claimPod, "mc-tp4", claimModel, 8000, "active")
+	store.addPod(claimPod)
+
+	// Scrape-confirmed detectedEngineType() path and unwatched ModelClaim path.
+	unwatchedModel := "claim-unwatched"
+	scrapePod := newModelClaimMetricsTestPod("claim-scrape-pod")
+	scrapePod.Labels[constants.ModelLabelEngine] = "vllm"
+	setMetricsTestBinding(scrapePod, "mc-tp4", claimModel, 8000, "active")
+	setMetricsTestBinding(scrapePod, "mc-unwatched", unwatchedModel, 8001, "active")
+	store.addPod(scrapePod)
+	scrapeMeta, ok := store.metaPods.Load(utils.GeneratePodKey(scrapePod.Namespace, scrapePod.Name))
+	require.True(t, ok)
+	scrapeMeta.claimMetrics[claimModel].detectedEngine = "sglang"
+
+	// Node GPU label resolver path.
+	stop := make(chan struct{})
+	defer close(stop)
+	kubeClient := fake.NewSimpleClientset(&v1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "gpu-node-bundle",
+			Labels: map[string]string{"nvidia.com/gpu.product": "NVIDIA-H100-80GB-HBM3"},
+		},
+	})
+	store.nodeGPUTypes = newNodeGPUTypeResolver(kubeClient, stop)
+	nodePod := makeReadyReplicasPod("node-gpu-pod", "m-node", "10.0.0.13", true, map[string]string{
+		constants.ModelLabelEngine: "vllm",
+	})
+	nodePod.Spec.NodeName = "gpu-node-bundle"
+	store.addPod(nodePod)
+	require.Eventually(t, func() bool {
+		return store.ResolvedPodGPUType(nodePod) == "nvidia-h100-80gb-hbm3"
+	}, 2*time.Second, 10*time.Millisecond)
+
+	untrackedPod := makeReadyReplicasPod("untracked-pod", "m-untracked", "10.0.0.12", true, map[string]string{
+		constants.ModelLabelEngine: "vllm",
+	})
+
+	cases := []struct {
+		name  string
+		pod   *v1.Pod
+		key   string
+		model string
+	}{
+		{name: "aggregated cached", pod: aggPod, key: utils.GeneratePodKey(aggPod.Namespace, aggPod.Name), model: "m-agg"},
+		{name: "aggregated empty key", pod: aggPod, key: "", model: "m-agg"},
+		{name: "pd disaggregated", pod: pdPod, key: utils.GeneratePodKey(pdPod.Namespace, pdPod.Name), model: "m-pd"},
+		{name: "model claim override", pod: claimPod, key: utils.GeneratePodKey(claimPod.Namespace, claimPod.Name), model: claimModel},
+		{name: "model claim scrape-confirmed", pod: scrapePod, key: utils.GeneratePodKey(scrapePod.Namespace, scrapePod.Name), model: claimModel},
+		{name: "model claim unwatched", pod: scrapePod, key: utils.GeneratePodKey(scrapePod.Namespace, scrapePod.Name), model: unwatchedModel},
+		{name: "node gpu resolver", pod: nodePod, key: utils.GeneratePodKey(nodePod.Namespace, nodePod.Name), model: "m-node"},
+		{name: "untracked fallback", pod: untrackedPod, key: utils.GeneratePodKey(untrackedPod.Namespace, untrackedPod.Name), model: "m-untracked"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			eng, sc, gpu, mode := store.ResolvePodTelemetry(tc.pod, tc.key, tc.model)
+			wantEng := store.ResolvedPodEngine(tc.pod, tc.model)
+			wantSC := store.ResolvedPodServingConfig(tc.pod, tc.model, wantEng)
+			wantGPU := store.ResolvedPodGPUType(tc.pod)
+			wantMode := PodRequestDeploymentMode(tc.pod)
+			require.Equal(t, wantEng, eng)
+			require.Equal(t, wantSC, sc)
+			require.Equal(t, wantGPU, gpu)
+			require.Equal(t, wantMode, mode)
+		})
+	}
+
+	var nilStore *Store
+	eng, sc, gpu, mode := nilStore.ResolvePodTelemetry(aggPod, "", "m-agg")
+	require.Equal(t, "vllm", eng)
+	require.Equal(t, PodServingConfig(aggPod, "vllm"), sc)
+	require.Equal(t, "nvidia-l4", gpu)
+	require.Equal(t, TelemetryDeploymentModeAggregated, mode)
+
+	eng, sc, gpu, mode = store.ResolvePodTelemetry(nil, "", "m-agg")
+	require.Equal(t, TelemetryUnknownLabel, eng)
+	require.Equal(t, TelemetryUnattributedServingConfig, sc)
+	require.Equal(t, TelemetryUnknownLabel, gpu)
+	require.Equal(t, TelemetryDeploymentModeAggregated, mode)
+
+	t.Run("same key different UID ignores replacement metaPod", func(t *testing.T) {
+		oldPod := makeReadyReplicasPod("sts-0", "m-sts", "10.0.0.20", true, map[string]string{
+			constants.ModelLabelEngine: "vllm",
+		})
+		oldPod.UID = "uid-old"
+		oldPod.Spec.NodeSelector = map[string]string{"cloud.google.com/gke-accelerator": "nvidia-a100-80gb"}
+		oldPod.Spec.Containers = []v1.Container{{
+			Name: "model",
+			Args: []string{"--tensor-parallel-size=2"},
+		}}
+
+		newPod := makeReadyReplicasPod("sts-0", "m-sts", "10.0.0.21", true, map[string]string{
+			constants.ModelLabelEngine: "sglang",
+			"role-name":                "decode",
+		})
+		newPod.UID = "uid-new"
+		newPod.Spec.NodeSelector = map[string]string{"cloud.google.com/gke-accelerator": "nvidia-l4"}
+		newPod.Spec.Containers = []v1.Container{{
+			Name: "model",
+			Args: []string{"--tp=4"},
+		}}
+		store.addPod(newPod)
+
+		key := utils.GeneratePodKey(oldPod.Namespace, oldPod.Name)
+		eng, sc, gpu, mode := store.ResolvePodTelemetry(oldPod, key, "m-sts")
+		require.Equal(t, "vllm", eng)
+		require.Equal(t, PodServingConfig(oldPod, "vllm"), sc)
+		require.Equal(t, "nvidia-a100-80gb", gpu)
+		require.Equal(t, TelemetryDeploymentModeAggregated, mode)
+
+		// Individual resolvers must apply the same UID guard (including specGPUType and empty-engine servingConfig).
+		require.Equal(t, "vllm", store.ResolvedPodEngine(oldPod, "m-sts"))
+		require.Equal(t, PodServingConfig(oldPod, "vllm"), store.ResolvedPodServingConfig(oldPod, "m-sts", "vllm"))
+		require.Equal(t, PodServingConfig(oldPod, ""), store.ResolvedPodServingConfig(oldPod, "m-sts", ""))
+		require.Equal(t, "nvidia-a100-80gb", store.ResolvedPodGPUType(oldPod))
+
+		// Replacement pod with matching UID resolves its own cached metadata.
+		newEng, newSC, newGPU, newMode := store.ResolvePodTelemetry(newPod, key, "m-sts")
+		require.Equal(t, "sglang", newEng)
+		require.Equal(t, PodServingConfig(newPod, "sglang"), newSC)
+		require.Equal(t, "nvidia-l4", newGPU)
+		require.Equal(t, TelemetryDeploymentModeDisaggregated, newMode)
+	})
+}
+
+func seedRemoteZero(store *Store, keys ...string) {
+	reader := newRemoteRunningReader(store, time.Second)
+	for _, key := range keys {
+		reader.publish(key, 0, store.now())
+	}
+	store.remoteRunningReader.Store(reader)
 }

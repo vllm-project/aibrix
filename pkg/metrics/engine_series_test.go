@@ -329,8 +329,11 @@ func requireSameMergeAsReference(t *testing.T, body string) {
 	want, _ := parseBody(body)
 	recorded := recordParsed(got)
 	for name, family := range got {
-		require.Equal(t, readSeries(referenceMergeFamilyEngines(name, want[name])),
-			readSeries(mergeFamilyEngines(name, family)), name)
+		expected := want[name].Metric
+		if name != HTTPRequestTotal {
+			expected = referenceMergeFamilyEngines(name, want[name])
+		}
+		require.Equal(t, readSeries(expected), readSeries(mergeFamilyEngines(name, family)), name)
 	}
 	requireUnwritten(t, recorded, body)
 }
@@ -453,6 +456,7 @@ func TestMergeFamilyEnginesAllocations(t *testing.T) {
 }
 
 func FuzzMergeFamilyEnginesMatchesReference(f *testing.F) {
+	f.Add("# TYPE http_requests_total counter\nhttp_requests_total{engine=\"0\"} 10\n", uint8(1))
 	for _, c := range mergeEdgeCases {
 		f.Add(c.body, uint8(0))
 		f.Add(c.body, uint8(2))

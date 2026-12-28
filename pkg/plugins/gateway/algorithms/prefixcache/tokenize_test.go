@@ -520,6 +520,8 @@ const toolChoiceChatBody = `{"model":"test-model","messages":[{"role":"user","co
 	`"response_format":{"type":"json_object"},` +
 	`"chat_template":"{{ messages }}","chat_template_kwargs":{"enable_thinking":false},` +
 	`"mm_processor_kwargs":{"max_pixels":1024},` +
+	`"media_io_kwargs":{"video":{"num_frames":8}},` +
+	`"thinking":{"type":"enabled","effort":"high"},"reasoning":{"effort":"low"},"task":"domain",` +
 	`"documents":[{"title":"runbook","text":"restart the pod"}]}`
 
 const bothTools = `[{"type":"function","function":{"name":"f","description":"first"}},` +
@@ -547,17 +549,23 @@ func TestTokenizeChatRequest_SGLangForwardsChatFields(t *testing.T) {
 	assert.JSONEq(t, `{"type":"json_object"}`, string(call.body["response_format"]))
 	assert.JSONEq(t, `false`, string(call.body["continue_final_message"]))
 	assert.JSONEq(t, `{"enable_thinking":false}`, string(call.body["chat_template_kwargs"]))
+	// SGLang merges these into the chat request it renders: thinking and reasoning set
+	// the thinking toggle and effort the template reads, and task is DeepSeek-V4's.
+	assert.JSONEq(t, `{"type":"enabled","effort":"high"}`, string(call.body["thinking"]))
+	assert.JSONEq(t, `{"effort":"low"}`, string(call.body["reasoning"]))
+	assert.JSONEq(t, `"domain"`, string(call.body["task"]))
 	// Omitted so SGLang renders the messages as for a chat completion, and
-	// fields its tokenize request does not define are not sent.
-	for _, key := range []string{"add_generation_prompt", "add_special_tokens", "chat_template", "mm_processor_kwargs", "return_token_strs", "documents"} {
+	// fields its chat render does not read are not sent.
+	for _, key := range []string{"add_generation_prompt", "add_special_tokens", "chat_template", "mm_processor_kwargs", "media_io_kwargs", "documents"} {
 		assert.NotContains(t, call.body, key)
 	}
 }
 
 // vLLM's /tokenize renders the request's tools whatever tool_choice is, as its
-// chat completions do by default; it takes the chat template fields and, from
-// v0.35.0, reasoning_effort, which gpt-oss renders in its system header, and the
-// documents RAG templates render.
+// chat completions do by default; it takes the chat template fields,
+// reasoning_effort, which gpt-oss renders in its system header, response_format,
+// which the Mistral and Kimi-K3 renderers render, media_io_kwargs, which sets how
+// many placeholder tokens video expands to, and the documents RAG templates render.
 func TestTokenizeChatRequest_VLLMForwardsChatTemplateFields(t *testing.T) {
 	server, calls := newTokenizeServer(t, []int{7, 8})
 	tok := newEngineTokenizer(t, "vllm", server.URL)
@@ -577,7 +585,12 @@ func TestTokenizeChatRequest_VLLMForwardsChatTemplateFields(t *testing.T) {
 	assert.NotContains(t, call.body, "add_generation_prompt", "unset in the request, vLLM defaults it")
 	assert.JSONEq(t, `"low"`, string(call.body["reasoning_effort"]))
 	assert.JSONEq(t, `[{"title":"runbook","text":"restart the pod"}]`, string(call.body["documents"]))
-	for _, key := range []string{"tool_choice", "response_format"} {
+	assert.JSONEq(t, `{"type":"json_object"}`, string(call.body["response_format"]))
+	assert.JSONEq(t, `{"video":{"num_frames":8}}`, string(call.body["media_io_kwargs"]))
+	// Sent so the tokens follow once vLLM's /tokenize passes it to the renderer.
+	assert.JSONEq(t, `{"type":"function","function":{"name":"g"}}`, string(call.body["tool_choice"]))
+	// vLLM's tokenize request has no field for these; they are SGLang's.
+	for _, key := range []string{"thinking", "reasoning", "task"} {
 		assert.NotContains(t, call.body, key)
 	}
 }
@@ -668,8 +681,10 @@ func sglangPod(name, ip, port string) *v1.Pod {
 	}
 }
 
-// The kwargs objects are forwarded byte for byte, so integers above 2^53 keep
-// their value, and continue_final_message reaches vLLM as the request set it.
+// Fields are forwarded byte for byte, so integers above 2^53 keep their value and
+// continue_final_message reaches vLLM as the request set it. A value of the wrong
+// type is forwarded too: vLLM rejects it as it rejects the request itself, and the
+// request is routed without prefix matching.
 func TestTokenizeChatRequest_VLLMForwardsExactKwargsAndContinueFinalMessage(t *testing.T) {
 	server, calls := newTokenizeServer(t, []int{7, 8})
 	tok := newEngineTokenizer(t, "vllm", server.URL)
@@ -687,8 +702,8 @@ func TestTokenizeChatRequest_VLLMForwardsExactKwargsAndContinueFinalMessage(t *t
 	assert.Equal(t, `{"seed":9007199254740993}`, string(call.body["chat_template_kwargs"]))
 	assert.JSONEq(t, `true`, string(call.body["continue_final_message"]))
 	assert.JSONEq(t, `false`, string(call.body["add_generation_prompt"]))
-	assert.NotContains(t, call.body, "mm_processor_kwargs", "a non-object value is not forwarded")
-	assert.NotContains(t, call.body, "documents", "a non-array value is not forwarded")
+	assert.Equal(t, `"not-an-object"`, string(call.body["mm_processor_kwargs"]))
+	assert.Equal(t, `{"text":"not an array"}`, string(call.body["documents"]))
 }
 
 // A request that sets continue_final_message alone reaches vLLM without an
@@ -880,152 +895,137 @@ func TestPrefixCache_UsesPrefixText(t *testing.T) {
 	assert.Less(t, maxScore(newCtx("r3", toolsB)), 50.0, "different tools must not look like a full match")
 }
 
-func TestBuildTokenizeInputFromChatRequestTools(t *testing.T) {
-	body := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],` +
-		`"tools":[{"type":"function","function":{"name":"f","x-extra":1}}]}`)
-	var chatReq types.ChatCompletionRequest
-	require.NoError(t, json.Unmarshal(body, &chatReq))
+// requestFields keeps each value's bytes as sent, and a field of any JSON type is kept,
+// so a field of the wrong type does not cost the request its messages.
+func TestRequestFields(t *testing.T) {
+	fields := requestFields([]byte(`{"messages":[ {"role":"user","content":"hi"} ],` +
+		`"chat_template_kwargs":{"z":1,"a":12345678901234567890},"thinking":true,"task":5}`))
+	assert.Equal(t, `[ {"role":"user","content":"hi"} ]`, string(fields["messages"]))
+	assert.Equal(t, `{"z":1,"a":12345678901234567890}`, string(fields["chat_template_kwargs"]))
+	assert.Equal(t, `true`, string(fields["thinking"]))
+	assert.Equal(t, `5`, string(fields["task"]))
 
-	rawMsgs := rawChatMessages(body)
-	assert.Equal(t, `[{"role":"user","content":"hi"}]`, string(rawMsgs))
-
-	tools := rawChatTools(body)
-	// The raw bytes are kept, including fields the OpenAI types do not model.
-	assert.Equal(t, `[{"type":"function","function":{"name":"f","x-extra":1}}]`, string(tools))
-
-	input, err := buildTokenizeInputFromChatRequest(&chatReq, rawMsgs, tools, chatTokenizeExtras{})
-	require.NoError(t, err)
-	assert.Equal(t, rawMsgs, input.Messages)
-	assert.Equal(t, tools, input.Tools)
-
-	// Fallback to chatReq.Messages when rawMsgs is nil
-	input, err = buildTokenizeInputFromChatRequest(&chatReq, nil, tools, chatTokenizeExtras{})
-	require.NoError(t, err)
-	assert.JSONEq(t, string(rawMsgs), string(input.Messages))
-	assert.Equal(t, tools, input.Tools)
-
-	input, err = buildTokenizeInputFromChatRequest(&chatReq, rawMsgs, nil, chatTokenizeExtras{})
-	require.NoError(t, err)
-	assert.Nil(t, input.Tools)
-}
-
-func TestBuildTokenizeInputFromChatRequest_Validation(t *testing.T) {
-	t.Run("empty messages", func(t *testing.T) {
-		var chatReq types.ChatCompletionRequest
-		_, err := buildTokenizeInputFromChatRequest(&chatReq, nil, nil, chatTokenizeExtras{})
-		require.ErrorContains(t, err, "no messages in chat completion request")
-	})
-
-	t.Run("missing role", func(t *testing.T) {
-		body := []byte(`{"messages":[{"content":"hi"}]}`)
-		var chatReq types.ChatCompletionRequest
-		require.NoError(t, json.Unmarshal(body, &chatReq))
-		_, err := buildTokenizeInputFromChatRequest(&chatReq, rawChatMessages(body), nil, chatTokenizeExtras{})
-		require.ErrorContains(t, err, "message at index 0 has no role")
-	})
-
-	t.Run("content null without tool calls", func(t *testing.T) {
-		body := []byte(`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null}]}`)
-		var chatReq types.ChatCompletionRequest
-		require.NoError(t, json.Unmarshal(body, &chatReq))
-		_, err := buildTokenizeInputFromChatRequest(&chatReq, rawChatMessages(body), nil, chatTokenizeExtras{})
-		require.ErrorContains(t, err, "message at index 1 has nil content")
-	})
-
-	t.Run("content null with empty tool_calls array", func(t *testing.T) {
-		body := []byte(`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[]}]}`)
-		var chatReq types.ChatCompletionRequest
-		require.NoError(t, json.Unmarshal(body, &chatReq))
-		_, err := buildTokenizeInputFromChatRequest(&chatReq, rawChatMessages(body), nil, chatTokenizeExtras{})
-		require.ErrorContains(t, err, "message at index 1 has nil content")
-	})
-
-	t.Run("content null with empty function_call object", func(t *testing.T) {
-		body := []byte(`{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"function_call":{}}]}`)
-		var chatReq types.ChatCompletionRequest
-		require.NoError(t, json.Unmarshal(body, &chatReq))
-		_, err := buildTokenizeInputFromChatRequest(&chatReq, rawChatMessages(body), nil, chatTokenizeExtras{})
-		require.ErrorContains(t, err, "message at index 1 has nil content")
-	})
-
-	t.Run("content omitted without tool calls", func(t *testing.T) {
-		body := []byte(`{"messages":[{"role":"user","content":"hi"},{"role":"assistant"}]}`)
-		var chatReq types.ChatCompletionRequest
-		require.NoError(t, json.Unmarshal(body, &chatReq))
-		_, err := buildTokenizeInputFromChatRequest(&chatReq, rawChatMessages(body), nil, chatTokenizeExtras{})
-		require.ErrorContains(t, err, "message at index 1 has nil content")
-	})
-
-	t.Run("valid with tool_calls and null content", func(t *testing.T) {
-		body := []byte(`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"f"}}]}]}`)
-		var chatReq types.ChatCompletionRequest
-		require.NoError(t, json.Unmarshal(body, &chatReq))
-		input, err := buildTokenizeInputFromChatRequest(&chatReq, rawChatMessages(body), nil, chatTokenizeExtras{})
-		require.NoError(t, err)
-		assert.NotEmpty(t, input.Messages)
-	})
-
-	t.Run("valid with function_call and null content", func(t *testing.T) {
-		body := []byte(`{"messages":[{"role":"assistant","content":null,"function_call":{"name":"f","arguments":"{}"}}]}`)
-		var chatReq types.ChatCompletionRequest
-		require.NoError(t, json.Unmarshal(body, &chatReq))
-		input, err := buildTokenizeInputFromChatRequest(&chatReq, rawChatMessages(body), nil, chatTokenizeExtras{})
-		require.NoError(t, err)
-		assert.NotEmpty(t, input.Messages)
-	})
-
-	t.Run("valid with tool_calls and omitted content", func(t *testing.T) {
-		body := []byte(`{"messages":[{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"f"}}]}]}`)
-		var chatReq types.ChatCompletionRequest
-		require.NoError(t, json.Unmarshal(body, &chatReq))
-		input, err := buildTokenizeInputFromChatRequest(&chatReq, rawChatMessages(body), nil, chatTokenizeExtras{})
-		require.NoError(t, err)
-		assert.NotEmpty(t, input.Messages)
-	})
-}
-
-func TestRawChatMessages(t *testing.T) {
-	cases := map[string]string{
-		"absent":  `{"tools":[]}`,
-		"null":    `{"messages":null}`,
-		"object":  `{"messages":{}}`,
-		"invalid": `{"messages":`,
+	for _, body := range []string{``, `[]`, `"x"`, `{"messages":`} {
+		assert.Nil(t, requestFields([]byte(body)), "body %q", body)
 	}
-	for name, body := range cases {
+}
+
+func TestValidateChatMessages(t *testing.T) {
+	invalid := map[string]struct{ messages, err string }{
+		"absent":                                {``, "no messages in chat completion request"},
+		"null":                                  {`null`, "no messages in chat completion request"},
+		"object":                                {`{}`, "no messages in chat completion request"},
+		"empty array":                           {`[]`, "no messages in chat completion request"},
+		"missing role":                          {`[{"content":"hi"}]`, "message at index 0 has no role"},
+		"content null without tool calls":       {`[{"role":"user","content":"hi"},{"role":"assistant","content":null}]`, "message at index 1 has nil content"},
+		"content null with empty tool_calls":    {`[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[]}]`, "message at index 1 has nil content"},
+		"content null with empty function_call": {`[{"role":"user","content":"hi"},{"role":"assistant","content":null,"function_call":{}}]`, "message at index 1 has nil content"},
+		"content omitted without tool calls":    {`[{"role":"user","content":"hi"},{"role":"assistant"}]`, "message at index 1 has nil content"},
+	}
+	for name, tc := range invalid {
 		t.Run(name, func(t *testing.T) {
-			assert.Nil(t, rawChatMessages([]byte(body)))
+			require.ErrorContains(t, validateChatMessages(json.RawMessage(tc.messages)), tc.err)
 		})
 	}
-	assert.Equal(t, `[]`, string(rawChatMessages([]byte(`{"messages": [] }`))))
-}
 
-func TestRawChatTools(t *testing.T) {
-	cases := map[string]string{
-		"absent":  `{"messages":[]}`,
-		"null":    `{"messages":[],"tools":null}`,
-		"object":  `{"messages":[],"tools":{}}`,
-		"invalid": `{"messages":[],"tools":`,
+	valid := map[string]string{
+		"tool_calls and null content":    `[{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"f"}}]}]`,
+		"function_call and null content": `[{"role":"assistant","content":null,"function_call":{"name":"f","arguments":"{}"}}]`,
+		"tool_calls and omitted content": `[{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"f"}}]}]`,
 	}
-	for name, body := range cases {
+	for name, messages := range valid {
 		t.Run(name, func(t *testing.T) {
-			assert.Nil(t, rawChatTools([]byte(body)))
+			require.NoError(t, validateChatMessages(json.RawMessage(messages)))
 		})
 	}
-	assert.Equal(t, `[]`, string(rawChatTools([]byte(`{"tools": [] }`))))
 }
 
-// rawChatMessages returns the "messages" array of a chat request body exactly
-// as sent, or nil when the field is absent, null or not an array.
-func rawChatMessages(body []byte) json.RawMessage {
-	msgs, _, _ := rawChatTokenizePayload(body)
-	return msgs
+// newCompletionsContext is a /v1/completions request with body.
+func newCompletionsContext(t *testing.T, body string) *types.RoutingContext {
+	t.Helper()
+	ctx := types.NewRoutingContext(context.Background(), RouterPrefixCache, "test-model", "", "completions-request", "")
+	ctx.ReqPath = "/v1/completions"
+	ctx.ReqBody = []byte(body)
+	t.Cleanup(ctx.Delete)
+	return ctx
 }
 
-// rawChatTools returns the "tools" array of a chat request body exactly as
-// sent, or nil when the field is absent, null or not an array.
-func rawChatTools(body []byte) json.RawMessage {
-	_, tools, _ := rawChatTokenizePayload(body)
-	return tools
+// A string prompt goes to the engine's tokenizer with the fields that engine's /tokenize
+// renders the prompt from, as the client sent them, not the gateway's rebuilt prompt text
+// or its own add_special_tokens.
+func TestKVSyncCompletionsTokenizeRequestFields(t *testing.T) {
+	for _, engine := range []string{"vllm", "sglang"} {
+		t.Run(engine, func(t *testing.T) {
+			server, calls := newTokenizeServer(t, []int{1, 2, 3})
+			tok := newEngineTokenizer(t, engine, server.URL)
+			router, pods := newPrefixContextRouter(t, tok, true)
+			ctx := newCompletionsContext(t, `{"model":"test-model","prompt":"Hello\nworld","add_special_tokens":false,"max_tokens":5,"suffix":"x"}`)
+
+			tokens, err := router.kvSyncRouter.tokenize(ctx, pods)
+			require.NoError(t, err)
+			assert.Equal(t, tokenizer.IntToByteArray([]int{1, 2, 3}), tokens)
+
+			call := <-calls
+			assert.Equal(t, "/tokenize", call.path)
+			assert.Equal(t, `"Hello\nworld"`, string(call.body["prompt"]))
+			assert.Equal(t, `"test-model"`, string(call.body["model"]))
+			if engine == "sglang" {
+				// SGLang's /v1/completions does not take add_special_tokens and
+				// prefills with the tokenizer's default, so sending the request's
+				// own value would shift every block (see sglangCompletionFields).
+				assert.NotContains(t, call.body, "add_special_tokens")
+				assert.Len(t, call.body, 2, "only the fields the tokenize API takes are sent")
+				return
+			}
+			assert.Equal(t, `false`, string(call.body["add_special_tokens"]))
+			assert.Len(t, call.body, 3, "only the fields the tokenize API takes are sent")
+		})
+	}
+}
+
+// A token-id prompt is the tokens the engine prefills, so it is used as given and the
+// tokenizer is not asked. Any other prompt that is not one string has no single prefix.
+func TestKVSyncCompletionsPromptShapes(t *testing.T) {
+	require.NoError(t, initializePrefixCacheMetrics())
+	metrics := getPrefixCacheMetrics()
+	require.NotNil(t, metrics)
+	skips := func() float64 {
+		return testutil.ToFloat64(metrics.prefixCacheTokenizeSkips.WithLabelValues("test-model", skipReasonInvalidRequest))
+	}
+
+	t.Run("token ids", func(t *testing.T) {
+		tok := &prefixChatTokenizer{}
+		router, pods := newPrefixContextRouter(t, tok, true)
+		ctx := newCompletionsContext(t, `{"model":"test-model","prompt":[15496, 995, 0]}`)
+		tokens, err := router.kvSyncRouter.tokenize(ctx, pods)
+		require.NoError(t, err)
+		assert.Equal(t, tokenizer.IntToByteArray([]int{15496, 995, 0}), tokens)
+		assert.Zero(t, tok.textCalls+tok.chatCalls, "the tokenizer is not asked")
+	})
+
+	for name, prompt := range map[string]string{
+		"list of prompts":   `["a","b"]`,
+		"batch of id lists": `[[1,2],[3]]`,
+		"empty ids":         `[]`,
+		"number":            `5`,
+		"absent":            ``,
+	} {
+		t.Run(name, func(t *testing.T) {
+			tok := &prefixChatTokenizer{}
+			router, pods := newPrefixContextRouter(t, tok, true)
+			body := `{"model":"test-model"}`
+			if prompt != "" {
+				body = `{"model":"test-model","prompt":` + prompt + `}`
+			}
+			ctx := newCompletionsContext(t, body)
+			before := skips()
+			tokens, err := router.kvSyncRouter.tokenize(ctx, pods)
+			require.NoError(t, err)
+			assert.Empty(t, tokens)
+			assert.Zero(t, tok.textCalls+tok.chatCalls, "the tokenizer is not asked")
+			assert.Equal(t, before+1, skips())
+		})
+	}
 }
 
 // Exercise each production entry point: blended routing uses ScoreAll, and the
@@ -1229,7 +1229,14 @@ func (t *prefixChatTokenizer) TokenizeInputText(string) ([]byte, error) {
 	return tokenizer.IntToByteArray([]int{1, 2}), nil
 }
 
-func (t *prefixChatTokenizer) TokenizeWithOptions(ctx context.Context, _ tokenizer.TokenizeInput) (*tokenizer.TokenizeResult, error) {
+func (t *prefixChatTokenizer) TokenizeWithOptions(ctx context.Context, input tokenizer.TokenizeInput) (*tokenizer.TokenizeResult, error) {
+	if input.Type == tokenizer.CompletionInput {
+		// A completions prompt is tokenized as text.
+		if _, err := t.TokenizeInputText(""); err != nil {
+			return nil, err
+		}
+		return &tokenizer.TokenizeResult{Tokens: []int{1, 2}}, nil
+	}
 	t.chatCalls++
 	t.chatCtx = ctx
 	if t.cancel != nil {

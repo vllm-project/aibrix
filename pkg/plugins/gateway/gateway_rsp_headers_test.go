@@ -346,7 +346,7 @@ func headersOnlyState(t *testing.T) (*Server, *processState) {
 
 	cache := &MockCache{}
 	cache.On("DoneRequestCount", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return()
-	server := &Server{cache: cache, requestCountTracker: map[string]int{}}
+	server := &Server{cache: cache}
 	st := &processState{ctx: ctx, requestID: "req-headers-only", model: "test-model", routerCtx: routerCtx}
 	return server, st
 }

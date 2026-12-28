@@ -139,11 +139,27 @@ func (c *PrefixHashTable) EnableDeltaSync() {
 // readyPods may be a shared read-only map (such as PodArray.KeySet) and must not
 // be modified.
 func (c *PrefixHashTable) MatchPrefix(tokens []byte, model string, readyPods map[string]struct{}) (map[string]int, []uint64) {
-	prefixHashes := getPrefixHashes(c.seed, tokens)
-	return c.seqSearchPrefix(prefixHashes, model, readyPods)
+	prefixHashes := getPrefixHashes(c.seed, "", tokens)
+	return c.seqSearchPrefix(prefixHashes, model, readyPods, nil)
 }
 
-func (c *PrefixHashTable) seqSearchPrefix(prefixHashes []uint64, model string, readyPods map[string]struct{}) (map[string]int, []uint64) {
+// MatchPrefixScored is MatchPrefix for a request with a cache_salt ("" for none), with the
+// percentage of a match chosen by percent, from the number of blocks matched (1 to the number of
+// complete blocks). The returned hashes carry the salt, so adding them to a pod makes it match
+// only requests with the same salt. percent runs under the read lock, so it must be fast and must
+// not call back into the table. A nil percent scores by the share of blocks matched.
+func (c *PrefixHashTable) MatchPrefixScored(tokens []byte, model, cacheSalt string, readyPods map[string]struct{}, percent func(depth int) int) (map[string]int, []uint64) {
+	prefixHashes := getPrefixHashes(c.seed, cacheSalt, tokens)
+	return c.seqSearchPrefix(prefixHashes, model, readyPods, percent)
+}
+
+// BlockSize returns the number of token bytes hashed into one block (AIBRIX_PREFIX_CACHE_BLOCK_SIZE).
+// An incomplete trailing block is not hashed.
+func BlockSize() int {
+	return prefixCacheBlockSize
+}
+
+func (c *PrefixHashTable) seqSearchPrefix(prefixHashes []uint64, model string, readyPods map[string]struct{}, percent func(depth int) int) (map[string]int, []uint64) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
@@ -165,10 +181,15 @@ func (c *PrefixHashTable) seqSearchPrefix(prefixHashes []uint64, model string, r
 			break
 		}
 
-		prefixMatchPercent := (i + 1) * 100 / len(prefixHashes)
+		var prefixMatchPercent int
+		if percent != nil {
+			prefixMatchPercent = percent(i + 1)
+		} else {
+			prefixMatchPercent = (i + 1) * 100 / len(prefixHashes)
+		}
 		// Integer division drops a real hit on a long prompt to 0, which then
 		// ties with pods that matched nothing. Keep the hit visible.
-		if prefixMatchPercent == 0 {
+		if prefixMatchPercent <= 0 {
 			prefixMatchPercent = 1
 		}
 		if alive = matchPods(blockPods, alive, i > 0, prefixMatchPods, prefixMatchPercent, staleBefore); len(alive) == 0 {
@@ -258,13 +279,21 @@ func matchPods(blockPods map[string]time.Time, alive map[string]struct{}, owned 
 	return next
 }
 
-func getPrefixHashes(seed uint64, tokens []byte) []uint64 {
+// getPrefixHashes returns the chained hashes of the complete blocks of tokens. Engines share no
+// KV blocks between requests with different cache_salts, so a salt starts a chain of its own and
+// no block of it equals a block of another salt or of none. Without a salt the hashes depend on
+// the seed and tokens alone, which gateway replicas that sync their tables rely on.
+func getPrefixHashes(seed uint64, cacheSalt string, tokens []byte) []uint64 {
 	numBlocks := len(tokens) / prefixCacheBlockSize
 	prefixHashes := make([]uint64, 0, numBlocks)
 	digest := xxhash.NewWithSeed(seed)
 
 	// Use seed as the initial parent hash (equivalent to NONE_HASH in Python)
 	parentHash := seed
+	if cacheSalt != "" {
+		_, _ = digest.WriteString(cacheSalt)
+		parentHash = digest.Sum64()
+	}
 
 	var parentHashBytes [8]byte
 
@@ -295,8 +324,9 @@ func getPrefixHashes(seed uint64, tokens []byte) []uint64 {
 	return prefixHashes
 }
 
+// GetPrefixHashes returns the prefix hashes of tokens for a request without a cache_salt.
 func (c *PrefixHashTable) GetPrefixHashes(tokens []byte) []uint64 {
-	return getPrefixHashes(c.seed, tokens)
+	return getPrefixHashes(c.seed, "", tokens)
 }
 
 // Len returns the number of cached prefix blocks.

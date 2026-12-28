@@ -146,6 +146,25 @@ type promptState struct {
 	tokens []int
 	// prefixTokens caches the prefix-cache router's tokens, see PrefixTokens.
 	prefixTokens []byte
+	// prefixScore returns a scorer of the match depths of prefixTokens, see PrefixMatchScore.
+	prefixScore func() func(depth int) int
+	// prefixScoreDetail is the router's own record of prefixScore, see PrefixScoreDetail.
+	prefixScoreDetail any
+	// prefixMedia holds the weighted media parts of the prefix-match key, see PrefixMedia.
+	prefixMedia []MediaRef
+}
+
+// MediaRef is one media URL part of a chat message, such as an image_url part, located in the
+// prefix-match key (PrefixText). The prefix-cache router matches it as one unit, by ID, and
+// credits its weight only when the whole part matches.
+type MediaRef struct {
+	// Start and End are the byte range of the part object in the key.
+	Start, End int
+	// ID hashes the part's identity: its type, its normalized URL and its other members.
+	ID uint64
+	// Weight is the share of the match score the part takes when it is the request's only
+	// media, in (0, 1).
+	Weight float64
 }
 
 // routeDecision is the hand-off of a routing outcome from the goroutine that
@@ -242,8 +261,11 @@ type RoutingContext struct {
 	// forwarded request body must update it via SetReqBody so HandleRequestBody
 	// emits a BodyMutation; leaving it unmodified lets Envoy forward its
 	// buffered body without an extra gRPC echo.
-	ReqBody          []byte
-	reqBodyMutated   bool
+	ReqBody        []byte
+	reqBodyMutated bool
+	// CacheSalt is the request's cache_salt, read while the gateway parses the body: "" when
+	// the request has none, and nil when the gateway did not parse the body.
+	CacheSalt        *string
 	ReqConfigProfile string
 	// AsyncJobBackendID is the backend-private identifier used for a pinned
 	// asynchronous job request. It is retained only for the lifetime of this
@@ -349,6 +371,8 @@ type RoutingContext struct {
 	// decision, shared by every reader in it. Nil outside a decision. See RunningRequests.
 	runningRequests   atomic.Pointer[runningRequestsSnapshot]
 	seededPrefixMatch atomic.Pointer[SeededPrefixMatch]
+	// podLookup shares resolved pods within one routing decision. See PodLookup.
+	podLookup atomic.Pointer[atomic.Value]
 
 	// prediction is the OutputPredictor gained from cache and the output length sampled
 	// from it. Nil until SetOutputPredictor attaches one: only requests that reach the
@@ -403,6 +427,7 @@ func (r *RoutingContext) Delete() {
 	}
 	// Drop payload-sized references before the pool can retain an idle context.
 	r.ReqBody = nil
+	r.CacheSalt = nil
 	r.Message = ""
 	r.PrefixMatchText = ""
 	r.prompt = promptState{}
@@ -498,6 +523,48 @@ func (r *RoutingContext) SetPrefixTokens(tokens []byte) {
 	// A new tokenization invalidates any match computed from the previous tokens.
 	r.SetSeededPrefixMatch(nil)
 	r.prompt.prefixTokens = tokens
+	r.prompt.prefixScore = nil
+	r.prompt.prefixScoreDetail = nil
+}
+
+// SetPrefixTokensScored is SetPrefixTokens for tokens whose match depths are scored by a scorer
+// from newScore instead of by the share of blocks matched. newScore is called once per prefix
+// lookup, so a scorer may keep state across the depths of one lookup.
+func (r *RoutingContext) SetPrefixTokensScored(tokens []byte, newScore func() func(depth int) int) {
+	r.SetPrefixTokens(tokens)
+	r.prompt.prefixScore = newScore
+}
+
+// PrefixMatchScore returns a new scorer for one prefix lookup of the tokens stored by
+// SetPrefixTokensScored: the match percentage of a depth, in blocks. It is nil for tokens scored
+// by the share of blocks matched.
+func (r *RoutingContext) PrefixMatchScore() func(depth int) int {
+	if r.prompt.prefixScore == nil {
+		return nil
+	}
+	return r.prompt.prefixScore()
+}
+
+// PrefixScoreDetail returns the value stored by SetPrefixScoreDetail for the current prefix
+// tokens, or nil. The router that scored the tokens keeps it to describe a match later without
+// tokenizing the prompt again.
+func (r *RoutingContext) PrefixScoreDetail() any {
+	return r.prompt.prefixScoreDetail
+}
+
+// SetPrefixScoreDetail stores detail with the current prefix tokens. Storing new tokens clears it.
+func (r *RoutingContext) SetPrefixScoreDetail(detail any) {
+	r.prompt.prefixScoreDetail = detail
+}
+
+// PrefixMedia returns the weighted media parts of the prefix-match key, in key order.
+func (r *RoutingContext) PrefixMedia() []MediaRef {
+	return r.prompt.prefixMedia
+}
+
+// SetPrefixMedia records the weighted media parts of the prefix-match key.
+func (r *RoutingContext) SetPrefixMedia(media []MediaRef) {
+	r.prompt.prefixMedia = media
 }
 
 // PromptLength returns the length of the prompt of the request.
@@ -673,6 +740,19 @@ func (r *RoutingContext) CanDoneStats() bool {
 	return r.lifecycle.statsUpdated.CompareAndSwap(statusAdded, statusDone)
 }
 
+// HasActivePodStats reports whether pod-level running-request stats were
+// incremented for this request (CanAddStats succeeded) and have not yet been
+// decremented (CanDoneStats has not yet succeeded). Nil-safe.
+func (r *RoutingContext) HasActivePodStats() bool {
+	return r != nil && r.lifecycle.statsUpdated.Load() == statusAdded
+}
+
+// HasDonePodStats reports whether pod-level running-request stats for this
+// request have already been decremented via CanDoneStats. Nil-safe.
+func (r *RoutingContext) HasDonePodStats() bool {
+	return r != nil && r.lifecycle.statsUpdated.Load() == statusDone
+}
+
 // CanAddTrace returns true if the first time trying add trace to cache.
 func (r *RoutingContext) CanAddTrace() bool {
 	return r.lifecycle.traceAdded.CompareAndSwap(statusInitial, statusAdded)
@@ -802,6 +882,7 @@ func (r *RoutingContext) reset(ctx context.Context, algorithms RoutingAlgorithm,
 	r.ReqHeaders = map[string]string{}
 	r.ReqBody = []byte{}
 	r.reqBodyMutated = false
+	r.CacheSalt = nil
 	r.ReqConfigProfile = ""
 	r.AsyncJobBackendID = ""
 

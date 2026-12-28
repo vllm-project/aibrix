@@ -39,4 +39,24 @@ const (
 	// performance telemetry (native Prometheus metrics). Default false: zero
 	// per-request collector callbacks or aibrix_perf_* series.
 	EnvPerfCollectorEnabled = "AIBRIX_PERF_COLLECTOR_ENABLED"
+
+	// EnvPerfCollectorSampleRate sets the sampling rate in [0.0, 1.0] for
+	// gateway-observed streaming LastGeneratedOutputTime tracking and async
+	// RequestPerformanceRecord sink export. Default 0.1.
+	EnvPerfCollectorSampleRate = "AIBRIX_PERF_COLLECTOR_SAMPLE_RATE"
+
+	// EnvPerfCollectorPairedValidation forces gateway-observed TTFT/TPOT
+	// collection alongside engine-native metrics on sampled requests so live
+	// paired MAPE validation can be performed without disabling engine metrics.
+	// Default false.
+	EnvPerfCollectorPairedValidation = "AIBRIX_PERF_COLLECTOR_PAIRED_VALIDATION"
+
+	// EnvPerfCollectorSinkPath sets an optional JSONL destination path ("stdout",
+	// "stderr", or a filesystem path) for sampled ZDR-safe RequestPerformanceRecord
+	// export. Empty (default) disables the async sink with zero goroutines or buffers.
+	EnvPerfCollectorSinkPath = "AIBRIX_PERF_COLLECTOR_SINK_PATH"
+
+	// EnvPerfCollectorSinkBufferSize sets the bounded channel capacity of the
+	// non-blocking async performance record sink. Default 4096.
+	EnvPerfCollectorSinkBufferSize = "AIBRIX_PERF_COLLECTOR_SINK_BUFFER_SIZE"
 )

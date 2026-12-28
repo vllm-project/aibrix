@@ -45,9 +45,10 @@ var (
 	// "unknown").
 	l6Labels = []string{"model", "lora_adapter", "serving_config", "gpu_type", "engine", "deployment_mode"}
 
-	l5SourceLabels    = append(append([]string{}, l5Labels...), "source")
-	l6StatusLabels    = append(append([]string{}, l6Labels...), "status")
-	l6TokenTypeLabels = append(append([]string{}, l6Labels...), "token_type")
+	l5SourceLabels            = append(append([]string{}, l5Labels...), "source")
+	l5SourceConcurrencyLabels = append(append([]string{}, l5SourceLabels...), "concurrency_bucket")
+	l6StatusLabels            = append(append([]string{}, l6Labels...), "status")
+	l6TokenTypeLabels         = append(append([]string{}, l6Labels...), "token_type")
 
 	// queueWaitBucketsMs covers 5ms to 60s queue waits with 8 log-spaced bounds
 	// (11 series per L5 tuple).
@@ -80,6 +81,27 @@ var (
 	}
 )
 
+// concurrencyBucket maps total in-flight request concurrency on the target
+// replica into 7 bounded coarse buckets for Graph 4 concurrency curves.
+func concurrencyBucket(running int64) string {
+	switch {
+	case running <= 4:
+		return "<=4"
+	case running <= 8:
+		return "5-8"
+	case running <= 16:
+		return "9-16"
+	case running <= 32:
+		return "17-32"
+	case running <= 64:
+		return "33-64"
+	case running <= 128:
+		return "65-128"
+	default:
+		return "129+"
+	}
+}
+
 type perfMetrics struct {
 	registerer prometheus.Registerer
 	owned      []prometheus.Collector
@@ -96,7 +118,14 @@ type perfMetrics struct {
 	prefillMs      *prometheus.HistogramVec
 	generationMs   *prometheus.HistogramVec
 
+	concurrencyTTFTMsSum  *prometheus.CounterVec
+	concurrencyTTFTCount  *prometheus.CounterVec
+	concurrencyTPOTMsSum  *prometheus.CounterVec
+	concurrencyTPOTCount  *prometheus.CounterVec
+	concurrencyRunningSum *prometheus.CounterVec
+
 	fieldObservation *prometheus.CounterVec
+	droppedRecords   *prometheus.CounterVec
 }
 
 func newPerfMetrics(reg prometheus.Registerer) *perfMetrics {
@@ -151,10 +180,35 @@ func newPerfMetrics(reg prometheus.Registerer) *perfMetrics {
 			Buckets: generationBucketsMs,
 		}, l5Labels),
 
+		concurrencyTTFTMsSum: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "aibrix_perf_concurrency_ttft_ms_sum",
+			Help: "Sum of observed TTFT in milliseconds grouped by target-replica dispatch concurrency bucket and provenance source.",
+		}, l5SourceConcurrencyLabels),
+		concurrencyTTFTCount: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "aibrix_perf_concurrency_ttft_count",
+			Help: "Count of TTFT observations grouped by target-replica dispatch concurrency bucket and provenance source.",
+		}, l5SourceConcurrencyLabels),
+		concurrencyTPOTMsSum: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "aibrix_perf_concurrency_tpot_ms_sum",
+			Help: "Sum of observed TPOT in milliseconds grouped by target-replica midpoint decode concurrency bucket and provenance source.",
+		}, l5SourceConcurrencyLabels),
+		concurrencyTPOTCount: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "aibrix_perf_concurrency_tpot_count",
+			Help: "Count of TPOT observations grouped by target-replica midpoint decode concurrency bucket and provenance source.",
+		}, l5SourceConcurrencyLabels),
+		concurrencyRunningSum: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "aibrix_perf_concurrency_running_sum",
+			Help: "Sum of midpoint total concurrent requests on the target replica across TPOT observations, enabling mean-concurrency throughput (1000 * rate(running_sum) / rate(tpot_ms_sum)).",
+		}, l5SourceConcurrencyLabels),
+
 		fieldObservation: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "aibrix_perf_field_observation_total",
-			Help: "Per-field observation quality outcomes (observed, missing, or invalid) for data coverage monitoring.",
+			Help: "Per-field observation quality outcomes (observed, missing, invalid, or ineligible) for data coverage monitoring.",
 		}, []string{"model", "field", "source", "status"}),
+		droppedRecords: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "aibrix_perf_collector_dropped_records_total",
+			Help: "Total sampled performance records dropped by the non-blocking async sink, labeled by reason.",
+		}, []string{"reason"}),
 	}
 
 	m.requestsArrived = registerCounterVec(m, m.requestsArrived)
@@ -169,7 +223,14 @@ func newPerfMetrics(reg prometheus.Registerer) *perfMetrics {
 	m.prefillMs = registerHistogramVec(m, m.prefillMs)
 	m.generationMs = registerHistogramVec(m, m.generationMs)
 
+	m.concurrencyTTFTMsSum = registerCounterVec(m, m.concurrencyTTFTMsSum)
+	m.concurrencyTTFTCount = registerCounterVec(m, m.concurrencyTTFTCount)
+	m.concurrencyTPOTMsSum = registerCounterVec(m, m.concurrencyTPOTMsSum)
+	m.concurrencyTPOTCount = registerCounterVec(m, m.concurrencyTPOTCount)
+	m.concurrencyRunningSum = registerCounterVec(m, m.concurrencyRunningSum)
+
 	m.fieldObservation = registerCounterVec(m, m.fieldObservation)
+	m.droppedRecords = registerCounterVec(m, m.droppedRecords)
 
 	return m
 }

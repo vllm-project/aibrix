@@ -54,23 +54,27 @@ func IsMultipartRequest(contentType string) bool {
 // nolint:nakedret
 func ParseMultipartFormData(requestID, contentType string, requestBody []byte, ignoreStream bool, errorHeader string) (model string, stream bool, errRes *extProcPb.ProcessingResponse) {
 	const trueStr = "true"
+	badRequest := func(message, param string) *extProcPb.ProcessingResponse {
+		return BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, message, "", param,
+			errorHeader, trueStr, "content-type", "application/json")
+	}
 
 	// Extract boundary from Content-Type
 	mediaType, params, err := mime.ParseMediaType(contentType)
 	if err != nil {
 		klog.ErrorS(err, "failed to parse content-type", "requestID", requestID, "contentType", contentType)
-		errRes = BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "invalid content-type header", "", "", errorHeader, trueStr)
+		errRes = badRequest("invalid content-type header", "")
 		return
 	}
 
 	if !strings.HasPrefix(mediaType, "multipart/") {
-		errRes = BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "expected multipart/form-data content-type", "", "", errorHeader, trueStr)
+		errRes = badRequest("expected multipart/form-data content-type", "")
 		return
 	}
 
 	boundary := params["boundary"]
 	if boundary == "" {
-		errRes = BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "missing boundary in content-type", "", "", errorHeader, trueStr)
+		errRes = badRequest("missing boundary in content-type", "")
 		return
 	}
 
@@ -83,7 +87,7 @@ func ParseMultipartFormData(requestID, contentType string, requestBody []byte, i
 		}
 		if err != nil {
 			klog.ErrorS(err, "failed to read multipart part", "requestID", requestID)
-			errRes = BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "failed to parse multipart form", "", "", errorHeader, trueStr)
+			errRes = badRequest("failed to parse multipart form", "")
 			return
 		}
 
@@ -94,7 +98,7 @@ func ParseMultipartFormData(requestID, contentType string, requestBody []byte, i
 			modelBytes, err := io.ReadAll(part)
 			if err != nil {
 				klog.ErrorS(err, "failed to read model field", "requestID", requestID)
-				errRes = BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "failed to read model field", "", "model", errorHeader, trueStr)
+				errRes = badRequest("failed to read model field", "model")
 				return
 			}
 			model = strings.TrimSpace(string(modelBytes))
@@ -117,7 +121,7 @@ func ParseMultipartFormData(requestID, contentType string, requestBody []byte, i
 
 	// Validate required model field
 	if model == "" {
-		errRes = BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'model' is a required property", "", "model", errorHeader, trueStr)
+		errRes = badRequest("'model' is a required property", "model")
 		return
 	}
 

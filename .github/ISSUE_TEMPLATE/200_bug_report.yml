@@ -14,7 +14,22 @@ body:
       description: |
         Please provide a clear and concise description of what the bug is, provide any relevant error logs or stack traces.
       placeholder: |
-        A clear and concise description of what the bug is, and how it affects your use of AIBrix for GenAI inference.
+        Describe what went wrong and include any relevant error messages.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Use Case and Impact
+      description: |
+        What are you trying to do, and how does this bug affect users or operators?
+
+        If you found this through code review or automated analysis, explain how a
+        supported workflow can trigger the bug. Distinguish what you observed
+        from any impact you expect but haven't verified.
+      placeholder: |
+        - What are you trying to achieve?
+        - Under what circumstances would this bug occur?
+        - How does it affect your workload or deployment?
     validations:
       required: true
   - type: textarea

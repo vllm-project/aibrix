@@ -72,6 +72,23 @@ scales vLLM with KPA and SGLang with APA on the same standard queue-depth
 metric. Both strategies can use Prometheus Adapter or scrape the exporter
 directly from each Pod.
 
+Resource metrics
+^^^^^^^^^^^^^^^^
+
+For a ``resource`` metric source, ``targetValue`` is read as follows:
+
+- ``memory``: MiB per pod under every strategy. ``targetValue: "512"`` means
+  512 MiB.
+- ``cpu`` with HPA: average utilization, as a percent of the pod's CPU
+  requests. ``targetValue: "50"`` means 50%.
+- ``cpu`` with KPA or APA: absolute usage per pod, in millicores.
+  ``targetValue: "500"`` means 500m. Pods need no CPU requests.
+
+AIBrix v0.8.0 and earlier read a KPA or APA memory ``targetValue`` in bytes. If an
+existing KPA or APA ``PodAutoscaler`` sets one, divide it by 1048576 when
+upgrading. For example, ``"536870912"`` becomes ``"512"``. HPA targets need no
+change.
+
 .. _omni-async-video-autoscaling:
 
 Autoscaling async video
@@ -205,7 +222,8 @@ Scheduled replica bounds
 ``PodAutoscaler`` supports optional scheduled replica bounds under
 ``spec.schedules``. Each entry defines a recurring daily wall-clock window with
 ``startTime`` and ``endTime`` in strict zero-padded ``HH:MM`` format. The start
-time is inclusive and the end time is exclusive. While active, a schedule
+time is inclusive and the end time is exclusive. Use ``endTime: "24:00"`` to
+end a window at the next midnight (for example ``22:00`` to ``24:00``). While active, a schedule
 overrides the base ``spec.minReplicas`` and/or ``spec.maxReplicas``.
 
 If ``timezone`` is omitted, schedules are evaluated in UTC. When set,

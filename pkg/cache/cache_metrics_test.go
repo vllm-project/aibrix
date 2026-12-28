@@ -23,6 +23,7 @@ import (
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -328,6 +329,46 @@ func TestBuildMetricLabels(t *testing.T) {
 	}, labelValues)
 }
 
+func TestWorkerEmitsHTTPRequestCounterSnapshotsAndHandlesReset(t *testing.T) {
+	_, restore := metrics.SwapDefaultRegistryForTest()
+	t.Cleanup(restore)
+	var count atomic.Int64
+	port := modelClaimMetricsTestPort(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintf(w, `# TYPE http_requests_total counter
+http_requests_total{method="GET",status="2xx",handler="/v1/models"} %d
+http_requests_total{method="POST",status="4xx",handler="/v1/chat/completions"} 1
+`, count.Load())
+	})
+	store, pod, scrape := MetricRecordWorkerForTest(strconv.Itoa(port))
+	for _, total := range []int64{10, 13, 13, 2} {
+		count.Store(total - 1)
+		scrape()
+
+		record, err := store.GetMetricRecordByPod(pod.Name, pod.Namespace, metrics.HTTPRequestTotal)
+		require.NoError(t, err)
+		require.EqualValues(t, total, record.Value.GetSimpleValue())
+		require.Empty(t, record.Value.GetLabelValues())
+		requireHTTPPodCounter(t, pod, "", total)
+	}
+	store.deletePod(pod)
+	require.Nil(t, metricFamilyFromHTTP(t, scrapeGatewayMetrics(t).Body, metrics.HTTPRequestTotal))
+}
+
+func requireHTTPPodCounter(t *testing.T, pod *v1.Pod, model string, total int64) {
+	t.Helper()
+	family := metricFamilyFromHTTP(t, scrapeGatewayMetrics(t).Body, metrics.HTTPRequestTotal)
+	require.NotNil(t, family)
+	require.Len(t, family.Metric, 1)
+	sample := family.Metric[0]
+	require.NotNil(t, sample.Counter)
+	require.EqualValues(t, total, sample.Counter.GetValue())
+	labels := make(map[string]string)
+	for _, pair := range sample.Label {
+		labels[pair.GetName()] = pair.GetValue()
+	}
+	require.Equal(t, metrics.DefaultMetricLabels(pod, &types.RoutingContext{Model: model}), labels)
+}
+
 func TestEmitMetricToPrometheus_GaugeAndCounter(t *testing.T) {
 	var gaugeCalls []struct {
 		name  string
@@ -406,14 +447,14 @@ func TestSyncRunningRequestsGloballyExportsGauge(t *testing.T) {
 			}
 
 			pod.runningRequests = 1
-			store.gatewayRemoteRunning.Store(&remoteRunningSnapshot{
-				entries: map[string][]remoteRunningEntry{podKey: {{count: 2, readAt: time.Now()}}},
-			})
+			reader := newRemoteRunningReader(store, time.Second)
+			store.remoteRunningReader.Store(reader)
+			reader.publish(podKey, 2, time.Now())
 			store.syncRunningRequestsGlobally(pod)
 			checkGauge(3)
 
 			pod.runningRequests = 0
-			store.gatewayRemoteRunning.Store(&remoteRunningSnapshot{})
+			reader.publish(podKey, 0, time.Now().Add(time.Nanosecond))
 			store.syncRunningRequestsGlobally(pod)
 			checkGauge(0)
 		})
@@ -439,7 +480,7 @@ func TestSyncRunningRequestsGloballyExportsGaugeRemoteReader(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			store := &Store{snapshotClock: func() time.Time { return now }}
+			store := &Store{clock: func() time.Time { return now }}
 			pod := runningRequestsTestPod("inference", "running-reader-gauge-test-"+tt.name)
 			const modelName = "reader-model"
 			pod.Labels = map[string]string{constants.ModelLabelName: modelName}
@@ -448,11 +489,6 @@ func TestSyncRunningRequestsGloballyExportsGaugeRemoteReader(t *testing.T) {
 			store.metaPods.Store(podKey, pod)
 			handler := runningRequestsMetricsHandler(t, store)
 
-			// The reader must take precedence over a conflicting snapshot, even
-			// while the pod is unread and the gauge must not be emitted.
-			store.gatewayRemoteRunning.Store(&remoteRunningSnapshot{
-				entries: map[string][]remoteRunningEntry{podKey: {{count: 99, readAt: now}}},
-			})
 			reader := newRemoteRunningReader(store, time.Second)
 			store.remoteRunningReader.Store(reader)
 			if tt.seen {
@@ -2202,4 +2238,38 @@ func TestUpdateRealtimeRunningRequestsDrainRate1m_ZeroRateReportsZeroOnSameSerie
 	value, ok = gaugeValueForLabels(family, wantLabels)
 	require.True(t, ok, "the series must stay exported when the rate reaches zero")
 	require.Equal(t, 0.0, value)
+}
+
+func TestWorkerEmitsCounterSnapshotsAndHandlesReset(t *testing.T) {
+	var count atomic.Int64
+	port := modelClaimMetricsTestPort(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintf(w, "# TYPE vllm:prompt_tokens_total counter\nvllm:prompt_tokens_total{model_name=\"snapshot-model\"} %d\n", count.Load())
+	})
+	store := NewForTest()
+	pod := &Pod{Pod: newReadyMetricsPod("counter-snapshot-pod", "uid-counter-snapshot-pod").Pod}
+	pod.Labels = map[string]string{
+		constants.ModelLabelEngine: "vllm",
+		constants.ModelLabelName:   "snapshot-model",
+		MetricPortLabel:            strconv.Itoa(port),
+	}
+	pod.Status.PodIP = "127.0.0.1"
+	store.metaPods.Store(podMetricsBackoffKey(pod), pod)
+	t.Cleanup(func() {
+		metrics.DeleteEngineMetricFromPrometheus(&types.RoutingContext{Model: "snapshot-model"}, pod.Pod, metrics.PromptTokenTotal, map[string]string{"model_name": "snapshot-model"})
+	})
+
+	for _, sample := range []int64{1000, 1000, 1250, 200} {
+		count.Store(sample)
+		jobs := make(chan podMetricsJob, 1)
+		jobs <- podMetricsJob{Pod: pod}
+		close(jobs)
+		store.worker(jobs)
+
+		exported := findMetricsTestSample(t, pod.Pod, "snapshot-model", metrics.PromptTokenTotal)
+		require.NotNil(t, exported)
+		require.EqualValues(t, sample, exported.GetCounter().GetValue())
+	}
+
+	store.deletePodGaugeMetrics(pod)
+	require.Nil(t, findMetricsTestSample(t, pod.Pod, "snapshot-model", metrics.PromptTokenTotal))
 }

@@ -40,6 +40,7 @@ var (
 	contextType = reflect.TypeOf((*context.Context)(nil)).Elem()
 	spanType    = reflect.TypeOf((*trace.Span)(nil)).Elem()
 	timeType    = reflect.TypeOf(time.Time{})
+	anyType     = reflect.TypeOf((*any)(nil)).Elem()
 	probeTime   = time.Unix(1, 0)
 )
 
@@ -194,6 +195,8 @@ func probeValue(t *testing.T, path string, field reflect.Value) func() bool {
 			probe = context.WithValue(context.Background(), resetProbeKey{}, "dirty")
 		case spanType:
 			probe = trace.SpanFromContext(context.Background())
+		case anyType:
+			probe = "dirty"
 		default:
 			t.Fatalf("%s: no probe value for interface %s; add one to probeValue", path, typ)
 		}

@@ -164,9 +164,8 @@ func newFailFastServer(t *testing.T) (*Server, *MockCache) {
 	mc := &MockCache{}
 	mc.On("DoneRequestCount", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return().Maybe()
 	return &Server{
-		shutdownCh:          make(chan struct{}),
-		cache:               mc,
-		requestCountTracker: map[string]int{},
+		shutdownCh: make(chan struct{}),
+		cache:      mc,
 	}, mc
 }
 

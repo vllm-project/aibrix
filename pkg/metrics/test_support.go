@@ -50,6 +50,11 @@ func SwapDefaultRegistryForTest() (registry *prometheus.Registry, restore func()
 	customCounterLabelNames = make(map[string][]string)
 	customCountersMu.Unlock()
 
+	customCounterSnapshotsMu.Lock()
+	previousCounterSnapshots := customCounterSnapshots
+	customCounterSnapshots = make(map[string]*counterCollector)
+	customCounterSnapshotsMu.Unlock()
+
 	customHistogramsMu.Lock()
 	previousHistograms := customHistograms
 	customHistograms = make(map[string]*histogramCollector)
@@ -66,6 +71,10 @@ func SwapDefaultRegistryForTest() (registry *prometheus.Registry, restore func()
 		customCountersMu.Lock()
 		customCounters, customCounterLabelNames = previousCounters, previousCounterLabelNames
 		customCountersMu.Unlock()
+
+		customCounterSnapshotsMu.Lock()
+		customCounterSnapshots = previousCounterSnapshots
+		customCounterSnapshotsMu.Unlock()
 
 		customHistogramsMu.Lock()
 		customHistograms = previousHistograms

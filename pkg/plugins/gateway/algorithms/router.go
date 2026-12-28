@@ -613,7 +613,7 @@ func (m *multiStrategyRouter) scoreAndRankSlice(ctx *types.RoutingContext, ready
 
 	// 5. Log the routing decision and all candidate metrics to klog
 	if logEnabled {
-		c, cacheErr := cache.Get()
+		running := m.decisionLogRunningCounts(ctx, pods)
 		var logBuilder strings.Builder
 		fmt.Fprintf(&logBuilder, "Multi-strategy routing decision for request [%s]. Selected target pod: [%s]. Candidate pod details:\n", ctx.RequestID, winner.Name)
 		for i, pod := range pods {
@@ -622,10 +622,8 @@ func (m *multiStrategyRouter) scoreAndRankSlice(ctx *types.RoutingContext, ready
 				winnerFlag = "*"
 			}
 			outstandingStr := "N/A"
-			if cacheErr == nil {
-				if count, err := c.GetPodRunningRequests(pod.Name, pod.Namespace); err == nil {
-					outstandingStr = fmt.Sprintf("%d", count)
-				}
+			if count, ok := running[utils.GeneratePodKey(pod.Namespace, pod.Name)]; ok {
+				outstandingStr = fmt.Sprintf("%d", count)
 			}
 			fmt.Fprintf(&logBuilder, "  [%s] Pod: %-30s | FinalScore: %.4f | Outstanding: %-4s | Details: %s\n",
 				winnerFlag, pod.Name, finalScores[i], outstandingStr, strings.Join(diags[pod].StrategyLog, ", "))
@@ -634,6 +632,31 @@ func (m *multiStrategyRouter) scoreAndRankSlice(ctx *types.RoutingContext, ready
 	}
 
 	return winner, finalScores, nil
+}
+
+// decisionLogRunningCounts returns the running-request counts the V(4) decision log shows,
+// keyed by utils.GeneratePodKey: the decision's snapshot when it covers pods, so the log shows
+// what the scorers saw without a Redis call, and otherwise one batched read from the router's
+// cache, or the process-global one when the router has none. The log used to read each pod on
+// its own: one Redis round trip per candidate, in sequence, on every logged request. nil (every
+// count "N/A") when no cache can be read.
+func (m *multiStrategyRouter) decisionLogRunningCounts(ctx *types.RoutingContext, pods []*v1.Pod) map[string]int64 {
+	if counts, ok := ctx.CachedRunningRequests(pods); ok {
+		return counts
+	}
+	c := m.cache
+	if c == nil {
+		global, err := cache.Get()
+		if err != nil {
+			return nil
+		}
+		c = global
+	}
+	counts, err := c.GetPodsRunningRequests(pods)
+	if err != nil {
+		return nil
+	}
+	return counts
 }
 
 // tieBreakRunningCounts returns the running-request count of each tied pod, or nil when the

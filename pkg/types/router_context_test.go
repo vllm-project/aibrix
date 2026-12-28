@@ -521,3 +521,58 @@ func TestDeleteDropsRequestReferences(t *testing.T) {
 	next.RespHeaders["x"] = "y"
 	require.Empty(t, next.TrustedPolicyAttributes([]string{"tier"}))
 }
+
+func TestRoutingContextPodStatsLifecycle(t *testing.T) {
+	var nilCtx *RoutingContext
+	require.False(t, nilCtx.HasActivePodStats())
+	require.False(t, nilCtx.HasDonePodStats())
+
+	ctx := NewRoutingContext(context.Background(), "random", "model", "prompt", "req-stats-life", "")
+	require.False(t, ctx.HasActivePodStats())
+	require.False(t, ctx.HasDonePodStats())
+
+	require.True(t, ctx.CanAddStats())
+	require.True(t, ctx.HasActivePodStats())
+	require.False(t, ctx.HasDonePodStats())
+
+	require.True(t, ctx.CanDoneStats())
+	require.False(t, ctx.HasActivePodStats())
+	require.True(t, ctx.HasDonePodStats())
+
+	ctx.Delete()
+	reused := NewRoutingContext(context.Background(), "random", "model", "prompt", "req-stats-life-2", "")
+	defer reused.Delete()
+	require.False(t, reused.HasActivePodStats())
+	require.False(t, reused.HasDonePodStats())
+}
+
+func TestRoutingContext_PrefixMediaAndScore(t *testing.T) {
+	ctx := NewRoutingContext(context.Background(), "", "", "message", "id", "")
+	media := []MediaRef{{Start: 1, End: 5, ID: 7, Weight: 0.25}}
+	ctx.SetPrefixMedia(media)
+	assert.Equal(t, media, ctx.PrefixMedia())
+
+	scorers := 0
+	score := func() func(int) int {
+		scorers++
+		return func(depth int) int { return depth }
+	}
+	ctx.SetPrefixTokensScored([]byte("abcd"), score)
+	require.NotNil(t, ctx.PrefixMatchScore())
+	assert.Equal(t, 3, ctx.PrefixMatchScore()(3))
+	assert.Equal(t, 2, scorers, "each lookup gets its own scorer")
+	ctx.SetPrefixScoreDetail("detail")
+	assert.Equal(t, "detail", ctx.PrefixScoreDetail())
+
+	// New tokens drop the score of the old ones, and its detail.
+	ctx.SetPrefixTokens([]byte("efgh"))
+	assert.Nil(t, ctx.PrefixMatchScore())
+	assert.Nil(t, ctx.PrefixScoreDetail())
+
+	// A reused context starts without the previous request's media or score.
+	ctx.SetPrefixTokensScored([]byte("abcd"), score)
+	ctx.reset(context.Background(), "", "", "next", "next-id", "")
+	assert.Nil(t, ctx.PrefixMedia())
+	assert.Nil(t, ctx.PrefixMatchScore())
+	assert.Nil(t, ctx.PrefixTokens())
+}

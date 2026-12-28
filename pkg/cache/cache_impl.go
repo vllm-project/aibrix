@@ -149,10 +149,14 @@ func (c *Store) ListModelsByPod(podName, podNamespace string) ([]string, error) 
 // ModelBaseModel returns the base-model name a LoRA adapter is attached to.
 func (c *Store) ModelBaseModel(modelName string) (string, bool) {
 	meta, ok := c.metaModels.Load(modelName)
-	if !ok || meta.BaseModel == "" {
+	if !ok {
 		return "", false
 	}
-	return meta.BaseModel, true
+	base := meta.GetBaseModel()
+	if base == "" {
+		return "", false
+	}
+	return base, true
 }
 
 // GetMetricValueByPod retrieves metric value for a Pod
@@ -201,6 +205,9 @@ func (c *Store) GetMetricValueByPodModel(podName, podNamespace, modelName string
 
 // GetMetricRecordByPodModel returns the last successful update for one pod/model metric.
 func (c *Store) GetMetricRecordByPodModel(podName, podNamespace, modelName, metricName string) (MetricRecord, error) {
+	if c == nil {
+		return MetricRecord{}, &MetricNotFoundError{MetricName: metricName}
+	}
 	key := utils.GeneratePodKey(podNamespace, podName)
 	metaPod, ok := c.metaPods.Load(key)
 	if !ok {
@@ -231,7 +238,7 @@ func (c *Store) AdmitPodRunningRequest(podName, podNamespace string, limit int64
 		return false, false, fmt.Errorf("key does not exist in the cache: %s", key)
 	}
 	localRunning := int64(atomic.LoadInt32(&metaPod.runningRequests))
-	admitted, counted, _ = c.admitRunningRequest(podNamespace, podName, limit, localRunning)
+	admitted, counted = c.admitRunningRequest(podNamespace, podName, limit, localRunning)
 	return admitted, counted, nil
 }
 
@@ -243,15 +250,16 @@ func (c *Store) ReleasePodRunningRequest(podName, podNamespace string) {
 
 // realtimeRunningRequests is the live cross-gateway running-request total for one pod.
 // Prefer GetPodRunningRequests / GetPodsRunningRequests at call sites; this is the inner
-// Redis-or-local read they share (see readPodRunningRequests in cache_running_requests.go).
+// Redis-or-local read (see readPodsRunningRequests in cache_running_requests.go).
 //
 // Fallback to pod.runningRequests when Redis is nil, the read fails, or the hash is
 // missing (never routed, or idle past runningRequestsTTL). A hash that exists and sums
 // to 0 (every other contributor is a now-dead gateway) is a real 0, not a fallback --
-// readPodRunningRequests overlays this gateway's own hash field with this same
-// pod.runningRequests atomic before summing, so that self-contribution is never stale.
+// readPodsRunningRequests uses this same pod.runningRequests atomic as this gateway's own
+// share of the sum, so that self-contribution is never stale.
 func (c *Store) realtimeRunningRequests(pod *Pod) int64 {
-	if count, ok := c.readPodRunningRequests(pod.Namespace, pod.Name); ok {
+	counts := c.readPodsRunningRequests([]*v1.Pod{pod.Pod})
+	if count, ok := counts[utils.GeneratePodKey(pod.Namespace, pod.Name)]; ok {
 		return count
 	}
 	return int64(atomic.LoadInt32(&pod.runningRequests))
@@ -293,59 +301,79 @@ func (c *Store) GetPodsRunningRequests(pods []*v1.Pod) (map[string]int64, error)
 	return c.runningRequestsWithLocalFallback(pods, c.readPodsRunningRequests(pods)), nil
 }
 
-// runningRequestsWithLocalFallback keys live by pod and fills in this gateway's
-// local atomic for every pod live has no count for.
-func (c *Store) runningRequestsWithLocalFallback(pods []*v1.Pod, live map[string]int64) map[string]int64 {
+// runningRequestsWithLocalFallback adds this gateway's local atomic to counts for every
+// pod counts has no entry for. It fills in and returns counts itself, or a new map when
+// counts is nil (the read failed).
+func (c *Store) runningRequestsWithLocalFallback(pods []*v1.Pod, counts map[string]int64) map[string]int64 {
+	// The pipeline only returns keys from pods. A complete batch needs no
+	// second pass to rebuild every pod key and check it against the map.
+	if counts != nil && len(counts) == len(pods) {
+		return counts
+	}
+	if counts == nil {
+		counts = make(map[string]int64, len(pods))
+	}
+	for _, pod := range pods {
+		if pod == nil {
+			continue
+		}
+		podKey := utils.GeneratePodKey(pod.Namespace, pod.Name)
+		if _, ok := counts[podKey]; ok {
+			continue
+		}
+		if metaPod, ok := c.metaPods.Load(podKey); ok {
+			counts[podKey] = int64(atomic.LoadInt32(&metaPod.runningRequests))
+		}
+	}
+	return counts
+}
+
+// GetPodsRunningRequestsApprox implements ApproxRunningRequestsProvider: the local atomic plus
+// fresh counts from other gateways, without a Redis call.
+func (c *Store) GetPodsRunningRequestsApprox(pods []*v1.Pod) map[string]int64 {
+	reader := c.remoteRunningReader.Load()
+	now := c.now()
 	result := make(map[string]int64, len(pods))
 	for _, pod := range pods {
 		if pod == nil {
 			continue
 		}
 		podKey := utils.GeneratePodKey(pod.Namespace, pod.Name)
-		if count, ok := live[podKey]; ok {
-			result[podKey] = count
-			continue
-		}
 		metaPod, ok := c.metaPods.Load(podKey)
 		if !ok {
 			continue
 		}
-		result[podKey] = int64(atomic.LoadInt32(&metaPod.runningRequests))
+		result[podKey] = approxRunningRequests(reader, podKey, metaPod, now)
 	}
 	return result
 }
 
-// GetPodsRunningRequestsApprox implements ApproxRunningRequestsProvider: the local atomic plus
-// the other gateways' counts from the latest snapshot, with no Redis call. Each other gateway's
-// count is added only while its snapshot was read within remoteRunningMaxAge (see freshCount).
-// With the remote running reader on, the other gateways' counts come from it instead.
-func (c *Store) GetPodsRunningRequestsApprox(pods []*v1.Pod) map[string]int64 {
-	reader := c.remoteRunningReader.Load()
-	var snap *remoteRunningSnapshot
-	if reader == nil {
-		snap = c.gatewayRemoteRunning.Load()
+// GetPodRunningRequestsApprox returns the approximate running-request count for
+// a single pod from process memory only (0 Redis RTT, 0 map/slice allocations).
+func (c *Store) GetPodRunningRequestsApprox(pod *v1.Pod) (int64, bool) {
+	if c == nil || pod == nil {
+		return 0, false
 	}
-	now := c.snapshotNow()
-	result := make(map[string]int64, len(pods))
-	for _, pod := range pods {
-		if pod == nil {
-			continue
-		}
-		podKey := utils.GeneratePodKey(pod.Namespace, pod.Name)
-		metaPod, ok := c.metaPods.Load(podKey)
-		if !ok {
-			continue
-		}
-		count := int64(atomic.LoadInt32(&metaPod.runningRequests))
-		if reader != nil {
-			remote, _ := reader.freshCount(podKey, now)
-			count = addSaturatedInt64(count, remote)
-		} else if snap != nil {
-			count = addSaturatedInt64(count, snap.freshCount(podKey, now))
-		}
-		result[podKey] = count
+	return c.GetPodRunningRequestsApproxByKey(utils.GeneratePodKey(pod.Namespace, pod.Name))
+}
+
+// GetPodRunningRequestsApproxByKey returns the approximate running-request count
+// for a single pod identified by a precomputed utils.GeneratePodKey string,
+// avoiding key allocation and reading the clock only when the reader is active.
+func (c *Store) GetPodRunningRequestsApproxByKey(podKey string) (int64, bool) {
+	if c == nil || podKey == "" {
+		return 0, false
 	}
-	return result
+	metaPod, ok := c.metaPods.Load(podKey)
+	if !ok {
+		return 0, false
+	}
+	count := int64(atomic.LoadInt32(&metaPod.runningRequests))
+	if reader := c.remoteRunningReader.Load(); reader != nil {
+		remote, _ := reader.freshCount(podKey, c.now())
+		count = addSaturatedInt64(count, remote)
+	}
+	return count, true
 }
 
 func addSaturatedInt64(base, add int64) int64 {

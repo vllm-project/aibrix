@@ -34,6 +34,7 @@ import (
 
 	autoscalingv1alpha1 "github.com/vllm-project/aibrix/api/autoscaling/v1alpha1"
 	"github.com/vllm-project/aibrix/pkg/metrics"
+	"github.com/vllm-project/aibrix/pkg/utils/pametrics"
 )
 
 // MetricFetcher defines a unified interface for fetching metrics.
@@ -100,7 +101,7 @@ func (f *RestMetricsFetcher) fetchFromPod(ctx context.Context, pod v1.Pod, sourc
 	identifier := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
 
 	// Use the centralized engine fetcher with real pod information
-	metricValue, err := f.engineFetcher.FetchTypedMetric(ctx, endpoint, engineType, identifier, source.TargetMetric)
+	metricValue, err := f.engineFetcher.FetchTypedMetricWithPath(ctx, endpoint, engineType, identifier, source.TargetMetric, source.Path)
 	if err != nil {
 		klog.Warningf("Failed to fetch metric %s from pod %s: %v",
 			source.TargetMetric, identifier, err)
@@ -155,7 +156,7 @@ func (f *ResourceMetricsFetcher) fetchResourceMetric(ctx context.Context, pod v1
 		case "cpu":
 			total += float64(container.Usage.Cpu().MilliValue())
 		case "memory":
-			total += float64(container.Usage.Memory().Value())
+			total += container.Usage.Memory().AsApproximateFloat64() / float64(pametrics.BytesPerMiB)
 		default:
 			klog.Warningf("Unsupported resource metric: %s", source.TargetMetric)
 			return 0.0, fmt.Errorf("unsupported resource metric: %s", source.TargetMetric)

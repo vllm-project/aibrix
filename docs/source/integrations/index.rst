@@ -49,6 +49,9 @@ Model warmup
   It can also preload container images through a Dragonfly-backed containerd registry mirror.
   See the :doc:`ModelWarmup guide </features/model-serving/model-warmup>`
   and the `Dragonfly P2P example <https://github.com/vllm-project/aibrix/blob/main/samples/modelwarmup/README.md#optional-p2p-distribution-with-dragonfly>`__.
+- **ModelWarmup with JuiceFS** pre-populates node-local JuiceFS caches on selected nodes through an existing JuiceFS CSI ``ReadWriteMany`` PVC before inference scale-out.
+  See the :doc:`ModelWarmup guide </features/model-serving/model-warmup>`
+  and the `JuiceFS distributed cache example <https://github.com/vllm-project/aibrix/blob/main/samples/modelwarmup/README.md#optional-distributed-cache-warmup-with-juicefs>`__.
 
 Observability
 -------------

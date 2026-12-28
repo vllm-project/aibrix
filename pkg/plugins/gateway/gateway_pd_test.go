@@ -1179,8 +1179,7 @@ func handleRequestBodyWithPrefillError(t *testing.T, prefillErr error) *extProcP
 	mockRouter.On("Route", mock.Anything, mock.Anything).Return("", prefillErr).Once()
 
 	server := &Server{
-		cache:               mockCache,
-		requestCountTracker: map[string]int{},
+		cache: mockCache,
 	}
 
 	req := &extProcPb.ProcessingRequest{

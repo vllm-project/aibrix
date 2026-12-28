@@ -36,6 +36,10 @@ func TestSwapDefaultRegistryForTestRestoresState(t *testing.T) {
 	originalCounters, originalCounterLabelNames := customCounters, customCounterLabelNames
 	customCountersMu.RUnlock()
 
+	customCounterSnapshotsMu.RLock()
+	originalCounterSnapshots := customCounterSnapshots
+	customCounterSnapshotsMu.RUnlock()
+
 	customHistogramsMu.RLock()
 	originalHistograms := customHistograms
 	customHistogramsMu.RUnlock()
@@ -52,6 +56,10 @@ func TestSwapDefaultRegistryForTestRestoresState(t *testing.T) {
 		customCounters, customCounterLabelNames = originalCounters, originalCounterLabelNames
 		customCountersMu.Unlock()
 
+		customCounterSnapshotsMu.Lock()
+		customCounterSnapshots = originalCounterSnapshots
+		customCounterSnapshotsMu.Unlock()
+
 		customHistogramsMu.Lock()
 		customHistograms = originalHistograms
 		customHistogramsMu.Unlock()
@@ -59,6 +67,7 @@ func TestSwapDefaultRegistryForTestRestoresState(t *testing.T) {
 
 	gauge := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "swap_seed_gauge", Help: "seed"}, []string{"pod"})
 	counter := prometheus.NewCounterVec(prometheus.CounterOpts{Name: "swap_seed_counter", Help: "seed"}, []string{"pod"})
+	counterSnapshot := newCounterCollector("swap_seed_counter_snapshot", "seed", []string{"pod"})
 	histogram := newHistogramCollector("swap_seed_histogram", "seed", []string{"pod"})
 
 	customGaugesMu.Lock()
@@ -70,6 +79,10 @@ func TestSwapDefaultRegistryForTestRestoresState(t *testing.T) {
 	customCounters = map[string]*prometheus.CounterVec{"swap_seed_counter": counter}
 	customCounterLabelNames = map[string][]string{"swap_seed_counter": {"pod"}}
 	customCountersMu.Unlock()
+
+	customCounterSnapshotsMu.Lock()
+	customCounterSnapshots = map[string]*counterCollector{"swap_seed_counter_snapshot": counterSnapshot}
+	customCounterSnapshotsMu.Unlock()
 
 	customHistogramsMu.Lock()
 	customHistograms = map[string]*histogramCollector{"swap_seed_histogram": histogram}
@@ -90,6 +103,10 @@ func TestSwapDefaultRegistryForTestRestoresState(t *testing.T) {
 	assert.Empty(t, customCounterLabelNames, "swap must clear cached counter label names")
 	customCountersMu.RUnlock()
 
+	customCounterSnapshotsMu.RLock()
+	assert.Empty(t, customCounterSnapshots, "swap must clear cached counter snapshots")
+	customCounterSnapshotsMu.RUnlock()
+
 	customHistogramsMu.RLock()
 	assert.Empty(t, customHistograms, "swap must clear cached histograms")
 	customHistogramsMu.RUnlock()
@@ -108,6 +125,10 @@ func TestSwapDefaultRegistryForTestRestoresState(t *testing.T) {
 	assert.Same(t, counter, customCounters["swap_seed_counter"], "restore must put cached counters back")
 	assert.Equal(t, []string{"pod"}, customCounterLabelNames["swap_seed_counter"], "restore must put counter label names back")
 	customCountersMu.RUnlock()
+
+	customCounterSnapshotsMu.RLock()
+	assert.Same(t, counterSnapshot, customCounterSnapshots["swap_seed_counter_snapshot"], "restore must put cached counter snapshots back")
+	customCounterSnapshotsMu.RUnlock()
 
 	customHistogramsMu.RLock()
 	assert.Same(t, histogram, customHistograms["swap_seed_histogram"], "restore must put cached histograms back")

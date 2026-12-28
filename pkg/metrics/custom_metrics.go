@@ -17,6 +17,7 @@ limitations under the License.
 package metrics
 
 import (
+	"math"
 	"os"
 	"slices"
 	"sort"
@@ -33,15 +34,17 @@ import (
 )
 
 var (
-	customGauges            = make(map[string]*prometheus.GaugeVec)
-	customGaugeLabelNames   = make(map[string][]string)
-	customGaugesMu          sync.RWMutex
-	customCounters          = make(map[string]*prometheus.CounterVec)
-	customCounterLabelNames = make(map[string][]string)
-	customCountersMu        sync.RWMutex
-	customHistograms        = make(map[string]*histogramCollector)
-	customHistogramsMu      sync.RWMutex
-	gatewayPodName          = os.Getenv("POD_NAME")
+	customGauges             = make(map[string]*prometheus.GaugeVec)
+	customGaugeLabelNames    = make(map[string][]string)
+	customGaugesMu           sync.RWMutex
+	customCounters           = make(map[string]*prometheus.CounterVec)
+	customCounterLabelNames  = make(map[string][]string)
+	customCountersMu         sync.RWMutex
+	customCounterSnapshots   = make(map[string]*counterCollector)
+	customCounterSnapshotsMu sync.RWMutex
+	customHistograms         = make(map[string]*histogramCollector)
+	customHistogramsMu       sync.RWMutex
+	gatewayPodName           = os.Getenv("POD_NAME")
 
 	// Function variables that can be overridden for testing
 	SetGaugeMetricFnForTest         = defaultSetGaugeMetric
@@ -157,16 +160,7 @@ func DeleteGaugeMetricForPod(metricName string, routingCtx *types.RoutingContext
 		_ = gauge.DeleteLabelValues(labelValues...)
 		return
 	}
-
-	labelMap := make(map[string]string, len(labelNames))
-	for i, ln := range labelNames {
-		labelMap[ln] = labelValues[i]
-	}
-	orderedValues := make([]string, len(canonicalNames))
-	for i, ln := range canonicalNames {
-		orderedValues[i] = labelMap[ln]
-	}
-	_ = gauge.DeleteLabelValues(orderedValues...)
+	_ = gauge.DeleteLabelValues(orderedGaugeLabelValues(canonicalNames, labelNames, labelValues)...)
 }
 
 func getOrCreateGaugeVec(name string, help string, labelNames []string) (*prometheus.GaugeVec, []string) {
@@ -196,7 +190,13 @@ func getOrCreateGaugeVec(name string, help string, labelNames []string) (*promet
 	return gauge, canonicalNames
 }
 
+// orderedGaugeLabelValues returns labelValues in the order of canonicalNames.
+// Equal names leave nothing to reorder: the result is then labelValues itself,
+// not a copy.
 func orderedGaugeLabelValues(canonicalNames []string, labelNames []string, labelValues []string) []string {
+	if slices.Equal(canonicalNames, labelNames) {
+		return labelValues
+	}
 	labelValueMap := make(map[string]string, len(labelNames))
 	for i, ln := range labelNames {
 		labelValueMap[ln] = labelValues[i]
@@ -251,11 +251,6 @@ func defaultIncrementCounterMetric(name string, help string, value float64, labe
 		return
 	}
 
-	labelValueMap := make(map[string]string, len(labelNames))
-	for i, ln := range labelNames {
-		labelValueMap[ln] = labelValues[i]
-	}
-
 	customCountersMu.RLock()
 	counter, ok := customCounters[name]
 	canonicalNames := customCounterLabelNames[name]
@@ -278,11 +273,103 @@ func defaultIncrementCounterMetric(name string, help string, value float64, labe
 		customCountersMu.Unlock()
 	}
 
-	orderedValues := make([]string, len(canonicalNames))
-	for i, ln := range canonicalNames {
-		orderedValues[i] = labelValueMap[ln]
+	counter.WithLabelValues(orderedGaugeLabelValues(canonicalNames, labelNames, labelValues)...).Add(value)
+}
+
+// SetCounterSnapshotMetric atomically publishes a cumulative counter snapshot
+// without deleting and re-creating the Prometheus series.
+func SetCounterSnapshotMetric(name string, help string, value float64, labelNames []string, labelValues ...string) {
+	if len(labelNames) != len(labelValues) || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
+		return
 	}
-	counter.WithLabelValues(orderedValues...).Add(value)
+
+	customCounterSnapshotsMu.RLock()
+	collector, ok := customCounterSnapshots[name]
+	customCounterSnapshotsMu.RUnlock()
+
+	if !ok {
+		customCounterSnapshotsMu.Lock()
+		collector, ok = customCounterSnapshots[name]
+		if !ok {
+			namesCopy := append([]string(nil), labelNames...)
+			collector = newCounterCollector(name, help, namesCopy)
+			prometheus.MustRegister(collector)
+			customCounterSnapshots[name] = collector
+		}
+		customCounterSnapshotsMu.Unlock()
+	}
+
+	if !slices.Equal(collector.labelNames, labelNames) {
+		labelValues = orderedGaugeLabelValues(collector.labelNames, labelNames, labelValues)
+	}
+	collector.Set(value, labelValues...)
+}
+
+type counterSnapshot struct {
+	labelValues []string
+	value       float64
+}
+
+type counterCollector struct {
+	desc       *prometheus.Desc
+	labelNames []string
+	mu         sync.RWMutex
+	data       map[string]*counterSnapshot
+}
+
+func newCounterCollector(name string, help string, labelNames []string) *counterCollector {
+	return &counterCollector{
+		desc:       prometheus.NewDesc(name, help, labelNames, nil),
+		labelNames: labelNames,
+		data:       make(map[string]*counterSnapshot),
+	}
+}
+
+func (c *counterCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.desc
+}
+
+func (c *counterCollector) Collect(ch chan<- prometheus.Metric) {
+	c.mu.RLock()
+	snapshots := make([]*counterSnapshot, 0, len(c.data))
+	for _, snapshot := range c.data {
+		snapshots = append(snapshots, snapshot)
+	}
+	c.mu.RUnlock()
+
+	for _, snapshot := range snapshots {
+		ch <- prometheus.MustNewConstMetric(
+			c.desc,
+			prometheus.CounterValue,
+			snapshot.value,
+			snapshot.labelValues...,
+		)
+	}
+}
+
+func (c *counterCollector) Set(value float64, labelValues ...string) {
+	key := strings.Join(labelValues, "\xff")
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if old := c.data[key]; old != nil && old.value == value {
+		return
+	}
+	c.data[key] = &counterSnapshot{
+		labelValues: append([]string(nil), labelValues...),
+		value:       value,
+	}
+}
+
+func (c *counterCollector) Delete(labelValues ...string) {
+	if len(labelValues) != len(c.labelNames) {
+		return
+	}
+	key := strings.Join(labelValues, "\xff")
+
+	c.mu.Lock()
+	delete(c.data, key)
+	c.mu.Unlock()
 }
 
 func SetHistogramMetric(name string, help string, value *HistogramMetricValue, labelNames []string, labelValues ...string) {
@@ -476,8 +563,10 @@ func EmitMetricToPrometheus(routingCtx *types.RoutingContext, pod *v1.Pod, metri
 	case Counter:
 		emitCounterMetric(routingCtx, pod, metricName, metricValue.GetSimpleValue(), extra)
 	default:
-		labelNames, labelValues := buildMetricLabels(pod, routingCtx, extra)
+		// Without a histogram value nothing is exported, as for a metric that is
+		// read as a label's value, so no labels are built.
 		if hv := metricValue.GetHistogramValue(); hv != nil {
+			labelNames, labelValues := buildMetricLabels(pod, routingCtx, extra)
 			SetHistogramMetric(metricName, GetMetricHelp(metricName), hv, labelNames, labelValues...)
 			// Parse the bounds once for all three percentiles rather than once per
 			// GetPercentile call (#3818). A bound that does not parse fails every
@@ -505,6 +594,20 @@ func EmitMetricToPrometheus(routingCtx *types.RoutingContext, pod *v1.Pod, metri
 	}
 }
 
+// EmitEngineMetricToPrometheus exports engine metrics.
+// Engine counters report cumulative totals, so each scrape replaces the previous value.
+func EmitEngineMetricToPrometheus(routingCtx *types.RoutingContext, pod *v1.Pod, metricName string, metricValue MetricValue, extra map[string]string) {
+	if def, ok := Metrics[metricName]; ok && def.MetricType.Raw == Counter {
+		if metricValue == nil {
+			return
+		}
+		labelNames, labelValues := buildMetricLabels(pod, routingCtx, extra)
+		SetCounterSnapshotMetric(metricName, GetMetricHelp(metricName), metricValue.GetSimpleValue(), labelNames, labelValues...)
+		return
+	}
+	EmitMetricToPrometheus(routingCtx, pod, metricName, metricValue, extra)
+}
+
 // DeleteEngineMetricFromPrometheus removes one retired engine series and any
 // percentile gauges emitted alongside it.
 func DeleteEngineMetricFromPrometheus(ctx *types.RoutingContext, pod *v1.Pod, name string, extra map[string]string) {
@@ -517,6 +620,16 @@ func DeleteEngineMetricFromPrometheus(ctx *types.RoutingContext, pod *v1.Pod, na
 	case Gauge:
 		DeleteGaugeMetric(name, labelNames, labelValues...)
 	case Counter:
+		customCounterSnapshotsMu.RLock()
+		collector := customCounterSnapshots[name]
+		customCounterSnapshotsMu.RUnlock()
+		if collector != nil {
+			values := labelValues
+			if !slices.Equal(collector.labelNames, labelNames) {
+				values = orderedGaugeLabelValues(collector.labelNames, labelNames, labelValues)
+			}
+			collector.Delete(values...)
+		}
 		customCountersMu.RLock()
 		counter := customCounters[name]
 		canonicalNames := customCounterLabelNames[name]
@@ -541,19 +654,7 @@ func DeleteEngineMetricFromPrometheus(ctx *types.RoutingContext, pod *v1.Pod, na
 }
 
 func buildMetricLabels(pod *v1.Pod, routingCtx *types.RoutingContext, extras map[string]string) ([]string, []string) {
-	defaultLabelMap := DefaultMetricLabels(pod, routingCtx)
-	labelNames := make([]string, 0, len(defaultLabelMap)+len(extras))
-	labelValues := make([]string, 0, len(defaultLabelMap)+len(extras))
-
-	defaultKeys := make([]string, 0, len(defaultLabelMap))
-	for k := range defaultLabelMap {
-		defaultKeys = append(defaultKeys, k)
-	}
-	sort.Strings(defaultKeys)
-	for _, k := range defaultKeys {
-		labelNames = append(labelNames, k)
-		labelValues = append(labelValues, defaultLabelMap[k])
-	}
+	labelNames, labelValues := defaultMetricLabels(pod, routingCtx, len(extras))
 
 	if len(extras) > 0 {
 		keys := make([]string, 0, len(extras))
@@ -561,7 +662,8 @@ func buildMetricLabels(pod *v1.Pod, routingCtx *types.RoutingContext, extras map
 			if k == "" {
 				continue
 			}
-			if _, exist := defaultLabelMap[k]; exist {
+			// labelNames holds only the default labels here.
+			if slices.Contains(labelNames, k) {
 				continue
 			}
 			keys = append(keys, k)
@@ -578,25 +680,46 @@ func buildMetricLabels(pod *v1.Pod, routingCtx *types.RoutingContext, extras map
 // DefaultMetricLabels returns the shared gateway metric labels. A nil pod
 // omits pod-specific labels. The returned map belongs to the caller.
 func DefaultMetricLabels(pod *v1.Pod, routingCtx *types.RoutingContext) map[string]string {
+	labelNames, labelValues := defaultMetricLabels(pod, routingCtx, 0)
+	labels := make(map[string]string, len(labelNames))
+	for i, name := range labelNames {
+		labels[name] = labelValues[i]
+	}
+	return labels
+}
+
+// The names of the default metric labels with and without a pod, sorted.
+// defaultMetricLabels gives their values in the same order.
+var (
+	podMetricLabelNames     = []string{"engine_type", "gateway_pod", "lora_adapter", "model", "namespace", "pod", "role", "role_replica_index", "roleset"}
+	podlessMetricLabelNames = []string{"gateway_pod", "lora_adapter", "model"}
+)
+
+// defaultMetricLabels returns the names and values of the default metric
+// labels, sorted by name, in new slices with room for extra more labels. A nil
+// pod omits pod-specific labels.
+func defaultMetricLabels(pod *v1.Pod, routingCtx *types.RoutingContext, extra int) ([]string, []string) {
 	model, loraAdapter := metricModelLabels(routingCtx)
+	names := podlessMetricLabelNames
+	if pod != nil {
+		names = podMetricLabelNames
+	}
+	labelNames := append(make([]string, 0, len(names)+extra), names...)
+	labelValues := make([]string, 0, len(names)+extra)
 	if pod == nil {
-		return map[string]string{
-			"model":        model,
-			"lora_adapter": loraAdapter,
-			"gateway_pod":  gatewayPodName,
-		}
+		return labelNames, append(labelValues, gatewayPodName, loraAdapter, model)
 	}
-	return map[string]string{
-		"namespace":          pod.Namespace,
-		"pod":                pod.Name,
-		"model":              model,
-		"lora_adapter":       loraAdapter,
-		"engine_type":        GetEngineType(*pod),
-		"roleset":            utils.GetPodEnv(pod, "ROLESET_NAME", ""),
-		"role":               resolvePodRole(pod),
-		"role_replica_index": utils.GetPodEnv(pod, "ROLE_REPLICA_INDEX", ""),
-		"gateway_pod":        gatewayPodName,
-	}
+	return labelNames, append(labelValues,
+		GetEngineType(*pod),
+		gatewayPodName,
+		loraAdapter,
+		model,
+		pod.Namespace,
+		pod.Name,
+		resolvePodRole(pod),
+		utils.GetPodEnv(pod, "ROLE_REPLICA_INDEX", ""),
+		utils.GetPodEnv(pod, "ROLESET_NAME", ""),
+	)
 }
 
 // metricModelLabels returns (model, lora_adapter) for gateway request metrics.

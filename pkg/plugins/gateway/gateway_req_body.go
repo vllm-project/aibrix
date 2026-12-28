@@ -74,6 +74,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		if errRes != nil {
 			return errRes, model, stream, term
 		}
+		bodyMeta.cacheSalt = noCacheSalt // cache_salt is a field of JSON bodies only
 	} else {
 		// Use existing JSON validation for other endpoints
 		model, stream, bodyMeta, errRes = validateRequestBodyWithMeta(requestID, requestPath, body.RequestBody.GetBody(), user)
@@ -86,6 +87,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	routingCtx.Model = model
 	routingCtx.Stream = stream
 	routingCtx.MultiCandidate = bodyMeta.multiCandidate()
+	routingCtx.CacheSalt = bodyMeta.cacheSalt
 	routingCtx.InitReqBody(body.RequestBody.GetBody())
 	if base, ok := s.cache.ModelBaseModel(model); ok {
 		routingCtx.BaseModel = base
@@ -137,18 +139,15 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		routingCtx.Algorithm = routingAlgorithm
 	}
 
-	// The async video job (POST /v1/videos) must always be pinned to the pod that
-	// creates it: the generated video lives on that pod's local disk, and
-	// registerVideoJobFromCreateResponse (called from HandleResponseBody) records
-	// routingCtx's target pod identity so follow-up GET/DELETE calls can be routed
-	// back to it. RouterNotSet delegates routing to the HTTPRoute/k8s Service
-	// below and never calls SetTargetPod, which would leave the job unregisterable
-	// and block that TargetPod() call until the request's context is done. Force a
-	// real algorithm here regardless of the client's routing-strategy header (or
-	// lack of one).
-	if routingAlgorithm == routing.RouterNotSet && pathWithoutQuery(requestPath) == PathVideos {
-		routingAlgorithm = routing.RouterLeastRequest
-		routingCtx.Algorithm = routingAlgorithm
+	// Async jobs need a pod for follow-up requests. For sync video, the exact
+	// streaming route wins over the model prefix route, so Envoy needs target-pod
+	// to avoid forwarding the request to the plugin's gRPC port.
+	if routingAlgorithm == routing.RouterNotSet {
+		switch pathWithoutQuery(requestPath) {
+		case PathVideos, PathVideosSync:
+			routingAlgorithm = routing.RouterLeastRequest
+			routingCtx.Algorithm = routingAlgorithm
+		}
 	}
 
 	if err := validateRoutingStrategyForPath(requestPath, routingAlgorithm, routingCtx.Engine); err != nil {
@@ -720,10 +719,13 @@ func routesWithoutPrompt(strategy types.RoutingAlgorithm) bool {
 func setPromptText(routingCtx *types.RoutingContext, requestID string, body []byte, multipart bool, strategy types.RoutingAlgorithm) {
 	if multipart {
 		routingCtx.Message, routingCtx.PrefixMatchText = "", ""
+		routingCtx.SetPrefixMedia(nil)
 		return
 	}
 	// A strategy that routes without reading the prompt does not need it built.
 	// Keep small requests eager to avoid the cost of a closure and synchronization.
+	// Media parts are only weighed by prefix-cache, which reads the prompt, so the
+	// deferred path does not record them.
 	if len(body) >= 64<<10 && pathWithoutQuery(routingCtx.ReqPath) == PathChatCompletions && !klog.V(4).Enabled() &&
 		routesWithoutPrompt(strategy) {
 		engine := routingCtx.Engine
@@ -735,6 +737,7 @@ func setPromptText(routingCtx *types.RoutingContext, requestID string, body []by
 	}
 	prompt := util.BuildPromptTextForEngine(requestID, body, routingCtx.Engine)
 	routingCtx.Message, routingCtx.PrefixMatchText = prompt.Plain, prompt.Key
+	routingCtx.SetPrefixMedia(prompt.Media)
 	logRequestPrompt(requestID, prompt.Plain)
 }
 

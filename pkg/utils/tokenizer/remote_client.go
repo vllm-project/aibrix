@@ -19,6 +19,7 @@ package tokenizer
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -151,10 +152,20 @@ func newHTTPClient(baseURL string, timeout time.Duration, maxRetries int) *httpC
 func (c *httpClient) Post(ctx context.Context, path string, request interface{}) ([]byte, error) {
 	url := c.baseURL + path
 
-	// Marshal request to JSON
-	jsonData, err := sonic.Marshal(request)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request: %w", err)
+	// A body that is already JSON is sent as built; anything else is marshaled.
+	// A plain []byte counts as JSON: marshaling it would send a base64 string.
+	var jsonData []byte
+	switch body := request.(type) {
+	case json.RawMessage:
+		jsonData = body
+	case []byte:
+		jsonData = body
+	default:
+		var err error
+		jsonData, err = sonic.Marshal(request)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal request: %w", err)
+		}
 	}
 
 	var lastErr error

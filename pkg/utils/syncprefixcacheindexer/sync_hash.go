@@ -699,13 +699,11 @@ func (s *SyncPrefixHashTable) AddPrefixWithMedium(modelName string, loraID int64
 
 	// Batch update prefixes
 	for _, prefixHash := range prefixHashes {
-		// Check limit
-		if prefixStore.totalPrefixes >= int64(s.maxPrefixesPerContext) {
-			break
-		}
-
 		pods, exists := prefixStore.prefixMap[prefixHash]
 		if !exists {
+			if prefixStore.totalPrefixes >= int64(s.maxPrefixesPerContext) {
+				continue
+			}
 			pods = make(map[string]*PodInfo)
 			prefixStore.prefixMap[prefixHash] = pods
 			prefixStore.totalPrefixes++
