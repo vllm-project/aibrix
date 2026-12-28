@@ -170,8 +170,8 @@ func Test_handleRequestBody(t *testing.T) {
 					},
 					{
 						Header: &configPb.HeaderValue{
-							Key:   "Content-Type",
-							Value: "application/json",
+							Key:      "Content-Type",
+							RawValue: []byte("application/json"),
 						},
 					},
 				},
@@ -324,7 +324,7 @@ func Test_handleRequestBody(t *testing.T) {
 			},
 			validate: func(t *testing.T, tt *testCase, resp *extProcPb.ProcessingResponse, model string, routingCtx *types.RoutingContext, stream bool, term int64) {
 				assert.Equal(t, tt.expected.statusCode, resp.GetImmediateResponse().GetStatus().GetCode())
-				// util.BuildErrorResponse returns x-error-routing: true (no Content-Type in headers)
+				// util.BuildErrorResponse returns x-error-routing: true alongside Content-Type
 				headers := resp.GetImmediateResponse().GetHeaders().GetSetHeaders()
 				assert.GreaterOrEqual(t, len(headers), 1)
 				foundErrorRouting := false
@@ -372,7 +372,7 @@ func Test_handleRequestBody(t *testing.T) {
 			},
 			validate: func(t *testing.T, tt *testCase, resp *extProcPb.ProcessingResponse, model string, routingCtx *types.RoutingContext, stream bool, term int64) {
 				assert.Equal(t, tt.expected.statusCode, resp.GetImmediateResponse().GetStatus().GetCode())
-				// util.BuildErrorResponse returns x-error-routing: true (no Content-Type in headers)
+				// util.BuildErrorResponse returns x-error-routing: true alongside Content-Type
 				headers := resp.GetImmediateResponse().GetHeaders().GetSetHeaders()
 				assert.GreaterOrEqual(t, len(headers), 1)
 				foundErrorRouting := false
@@ -439,8 +439,8 @@ func Test_handleRequestBody(t *testing.T) {
 					},
 					{
 						Header: &configPb.HeaderValue{
-							Key:   "Content-Type",
-							Value: "application/json",
+							Key:      "Content-Type",
+							RawValue: []byte("application/json"),
 						},
 					},
 				},
@@ -484,8 +484,8 @@ func Test_handleRequestBody(t *testing.T) {
 					},
 					{
 						Header: &configPb.HeaderValue{
-							Key:   "Content-Type",
-							Value: "application/json",
+							Key:      "Content-Type",
+							RawValue: []byte("application/json"),
 						},
 					},
 				},
@@ -544,8 +544,8 @@ func Test_handleRequestBody(t *testing.T) {
 					},
 					{
 						Header: &configPb.HeaderValue{
-							Key:   "Content-Type",
-							Value: "application/json",
+							Key:      "Content-Type",
+							RawValue: []byte("application/json"),
 						},
 					},
 				},
@@ -601,8 +601,8 @@ func Test_handleRequestBody(t *testing.T) {
 					},
 					{
 						Header: &configPb.HeaderValue{
-							Key:   "Content-Type",
-							Value: "application/json",
+							Key:      "Content-Type",
+							RawValue: []byte("application/json"),
 						},
 					},
 				},
@@ -2351,7 +2351,7 @@ func TestParseMultipartFormData_MissingModel(t *testing.T) {
 			for _, h := range immediate.GetHeaders().GetSetHeaders() {
 				headers[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
 			}
-			assert.Equal(t, "application/json", headers["content-type"])
+			assert.Equal(t, "application/json", headers["Content-Type"])
 			assert.Equal(t, "true", headers[HeaderErrorMultipartParsing])
 		})
 	}
