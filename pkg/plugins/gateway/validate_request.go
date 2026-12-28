@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 	"unsafe"
@@ -829,6 +830,103 @@ func validateRoutingStrategyForPath(requestPath string, strategy types.RoutingAl
 	}
 
 	return nil
+}
+
+// pdMultiPromptMessage is the error for a PD-routed vLLM completions request with
+// more than one prompt.
+const pdMultiPromptMessage = "PD routing supports one prompt per request. Send each prompt in a separate request."
+
+// isPDMultiPromptCompletion reports whether a request is a vLLM /v1/completions
+// request with more than one prompt (see completionPromptCount) that is routed with
+// PD. PD cannot serve it: vLLM's prefill pod runs each prompt as its own engine
+// request, but its response carries the KV transfer parameters of the first prompt
+// only, and the decode pod applies them to every prompt, so the later prompts would
+// be decoded from the first prompt's KV. n > 1 asks for several samples of one
+// prompt and is not a prompt count. An empty engine label is vLLM, as in
+// validateRoutingStrategyForPath. The strategy is parsed, and the body read, only
+// when the cheaper checks match. Strategy names are matched exactly, so a strategy
+// that resolves to pd contains "pd".
+func isPDMultiPromptCompletion(requestPath string, strategy types.RoutingAlgorithm, llmEngine string, body []byte) bool {
+	if pathWithoutQuery(requestPath) != PathCompletions || (llmEngine != "" && llmEngine != EngineVLLM) ||
+		!strings.Contains(string(strategy), string(routing.RouterPD)) {
+		return false
+	}
+	resolvedStrategy := string(strategy)
+	if resolvedExclusive, isExclusive := routing.ResolveExclusiveStrategy(resolvedStrategy); isExclusive {
+		resolvedStrategy = resolvedExclusive
+	}
+	return resolvedStrategy == string(routing.RouterPD) && completionPromptCount(body) > 1
+}
+
+// completionPromptCount returns the number of prompts in a /v1/completions body,
+// counted the way vLLM turns them into engine requests: each "prompt_embeds" entry
+// and each prompt in "prompt" (see countPrompts). Each field counts up to 2, which
+// is enough to tell one prompt from several.
+//
+// It walks the top-level members once without decoding them. A repeated key counts
+// its last value, and an escaped key is unescaped first, as the engine reads the
+// body. Only an escaped key allocates.
+func completionPromptCount(body []byte) int {
+	pos := skipJSONWS(body, 0)
+	if pos >= len(body) || body[pos] != '{' {
+		return 0
+	}
+	pos++
+	prompts, embeds := 0, 0
+	for pos < len(body) {
+		key, valPos, ok := nextJSONObjectField(body, pos)
+		if !ok {
+			break
+		}
+		if bytes.IndexByte(key, '\\') >= 0 {
+			// The completions parse has already accepted the body as JSON, and Go
+			// unquoting reads every escape that can spell these two keys.
+			if unquoted, err := strconv.Unquote(`"` + string(key) + `"`); err == nil {
+				key = []byte(unquoted)
+			}
+		}
+		switch string(key) {
+		case "prompt":
+			prompts, pos = countPrompts(body, valPos)
+		case "prompt_embeds":
+			embeds, pos = countPrompts(body, valPos)
+		default:
+			pos = skipJSONValue(body, valPos)
+		}
+	}
+	return prompts + embeds
+}
+
+// countPrompts counts the prompts in the "prompt" or "prompt_embeds" value that
+// starts at b[pos] as vLLM's prompt_to_seq does, up to 2, and returns the index just
+// past the value. Null or an empty list holds none; a string, or a list whose first
+// element is a token ID, is one prompt; any other list holds one prompt per element.
+// vLLM checks only the first element, and JSON true and false count as token IDs, as
+// they do in Python.
+func countPrompts(b []byte, pos int) (count, end int) {
+	switch {
+	case pos >= len(b):
+		return 0, len(b)
+	case b[pos] == 'n': // null
+		return 0, skipJSONValue(b, pos)
+	case b[pos] != '[':
+		return 1, skipJSONValue(b, pos)
+	}
+	first := skipJSONWS(b, pos+1)
+	if first >= len(b) {
+		return 0, len(b)
+	}
+	if b[first] == ']' {
+		return 0, first + 1
+	}
+	if c := b[first]; c == '-' || (c >= '0' && c <= '9') || c == 't' || c == 'f' {
+		return 1, skipJSONValue(b, pos)
+	}
+	next := skipJSONWS(b, skipJSONValue(b, first))
+	if next < len(b) && b[next] == ']' {
+		return 1, next + 1
+	}
+	return 2, skipJSONValue(b, pos)
 }
 
 // validateClassifyRequest validates a classify request and returns the model.

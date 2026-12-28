@@ -2233,6 +2233,111 @@ func TestHandleRequestBody_RejectPDRouting(t *testing.T) {
 	}
 }
 
+// A vLLM /v1/completions request with more than one prompt is rejected with 400 before the
+// PD router runs, so neither the prefill nor the decode pod receives it. Single-prompt
+// requests, n > 1, other engines and other strategies still reach their router.
+func TestHandleRequestBody_PDCompletionsPromptCount(t *testing.T) {
+	tests := []struct {
+		name       string
+		body       string
+		strategy   string
+		engine     string
+		wantReject bool
+	}{
+		{name: "two strings", body: `"prompt":["a","b"]`, strategy: "pd", wantReject: true},
+		{name: "two token-ID lists", body: `"prompt":[[1,2],[3,4]]`, strategy: "pd", wantReject: true},
+		{name: "prompt and prompt_embeds", body: `"prompt":"a","prompt_embeds":"AAAA"`, strategy: "pd", wantReject: true},
+		{name: "two prompt embeddings", body: `"prompt_embeds":["AAAA","BBBB"]`, strategy: "pd", wantReject: true},
+		{name: "two strings with n above 1", body: `"prompt":["a","b"],"n":2`, strategy: "pd", wantReject: true},
+		{name: "explicit vllm engine label", body: `"prompt":["a","b"]`, strategy: "pd", engine: EngineVLLM, wantReject: true},
+		{name: "multi-strategy resolving to pd", body: `"prompt":["a","b"]`, strategy: "pd:1,least-request:1", wantReject: true},
+		{name: "single string", body: `"prompt":"a"`, strategy: "pd"},
+		{name: "flat token IDs", body: `"prompt":[1,2,3]`, strategy: "pd"},
+		{name: "one-element string list", body: `"prompt":["a"]`, strategy: "pd"},
+		{name: "one-element token-ID list", body: `"prompt":[[1,2,3]]`, strategy: "pd"},
+		{name: "single prompt with n above 1", body: `"prompt":"a","n":2`, strategy: "pd"},
+		{name: "sglang engine", body: `"prompt":["a","b"]`, strategy: "pd", engine: EngineSGLang},
+		{name: "non-pd strategy", body: `"prompt":["a","b"]`, strategy: string(TestRouterAlgorithm)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockCache := &MockCache{Cache: cache.NewForTest()}
+			mockRouter := new(mockRouter)
+			registerTestRouter(mockRouter)
+			routingalgorithms.Register(routingalgorithms.RouterPD, func() (types.Router, error) {
+				return mockRouter, nil
+			})
+			routingalgorithms.Init()
+
+			pods := configProfilePods(`{"defaultProfile":"default","profiles":{"default":{}}}`)
+			if tt.engine != "" {
+				for _, pod := range pods {
+					pod.Labels[constants.ModelLabelEngine] = tt.engine
+				}
+			}
+			mockCache.On("HasModel", "test-model").Return(true)
+			mockCache.On("ListPodsByModel", "test-model").Return(&utils.PodArray{Pods: pods}, nil)
+			mockCache.On("GetMetricValueByPod", mock.Anything, mock.Anything, mock.Anything).
+				Return(&metrics.SimpleMetricValue{Value: 0}, nil).Maybe()
+			addCount := mockCache.On("AddRequestCount", mock.Anything, mock.Anything, "test-model").Return(int64(1))
+			route := mockRouter.On("Route", mock.Anything, mock.Anything).Return("1.2.3.4:8000", nil)
+			if tt.wantReject {
+				// Recorded rather than refused, so a call fails the assertions below.
+				addCount.Maybe()
+				route.Maybe()
+			} else {
+				addCount.Once()
+				route.Once()
+			}
+
+			server := &Server{cache: mockCache}
+			body := []byte(`{"model":"test-model",` + tt.body + `}`)
+			req := &extProcPb.ProcessingRequest{
+				Request: &extProcPb.ProcessingRequest_RequestBody{
+					RequestBody: &extProcPb.HttpBody{Body: body},
+				},
+			}
+			routingCtx := types.NewRoutingContext(context.Background(), "", "", "", "test-request-id", "test-user")
+			routingCtx.ReqPath = PathCompletions
+			routingCtx.ReqHeaders[HeaderRoutingStrategy] = tt.strategy
+
+			resp, _, _, term := server.HandleRequestBody(context.Background(), routingCtx, "test-request-id", req, utils.User{Name: "test-user"})
+			require.NotNil(t, resp)
+
+			if !tt.wantReject {
+				require.Nil(t, resp.GetImmediateResponse(), "the request must be routed")
+				assert.Equal(t, "1.2.3.4:8000", routedTargetPod(resp))
+				assert.Equal(t, body, routingCtx.ReqBody, "the gateway must not change the body")
+				mockRouter.AssertExpectations(t)
+				mockCache.AssertExpectations(t)
+				return
+			}
+
+			mockRouter.AssertNotCalled(t, "Route", mock.Anything, mock.Anything)
+			mockCache.AssertNotCalled(t, "AddRequestCount", mock.Anything, mock.Anything, mock.Anything)
+			imm := resp.GetImmediateResponse()
+			require.NotNil(t, imm, "the request must be rejected")
+			assert.Equal(t, envoyTypePb.StatusCode_BadRequest, imm.GetStatus().GetCode())
+			assert.Equal(t, int64(0), term)
+			var errResp struct {
+				Error struct {
+					Message string `json:"message"`
+					Type    string `json:"type"`
+					Param   string `json:"param"`
+					Code    string `json:"code"`
+				} `json:"error"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(imm.GetBody()), &errResp))
+			assert.Equal(t, "PD routing supports one prompt per request. Send each prompt in a separate request.", errResp.Error.Message)
+			assert.Equal(t, util.ErrorTypeInvalidRequest, errResp.Error.Type)
+			assert.Equal(t, "prompt", errResp.Error.Param)
+			assert.Equal(t, ErrorCodeUnsupportedRoutingStrategy, errResp.Error.Code)
+			assert.Equal(t, "true", immediateHeaderFromResponse(resp, HeaderErrorRouting))
+		})
+	}
+}
+
 // The routing time of a PD request ends when its prefill leg starts, because the PD router
 // sends that leg from inside Route. A weighted strategy that resolves to pd must be timed
 // the same way as the bare strategy. Any other strategy keeps the plain routing delay, even

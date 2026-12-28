@@ -155,6 +155,16 @@ func runPD(
 	return fixture
 }
 
+// onCompletionsPath sends the fixture's request to /v1/completions.
+func onCompletionsPath(fixture *gatewayFixture) *gatewayFixture {
+	for _, header := range fixture.stream.inputs[0].GetRequestHeaders().GetHeaders().GetHeaders() {
+		if header.GetKey() == ":path" {
+			header.RawValue = []byte("/v1/completions")
+		}
+	}
+	return fixture
+}
+
 var _ = Describe("Gateway PD request body integrity", Label("gateway", "integration"), func() {
 	It("preserves nested fields on the vLLM SHFS prefill and decode bodies", func() {
 		prefill := newFakePrefillServer(`{"id":"p","choices":[],` +
@@ -285,4 +295,93 @@ var _ = Describe("Gateway PD request body integrity", Label("gateway", "integrat
 		Entry("SGLang: bootstrap_room", "sglang",
 			pdDupBody(`"bootstrap_room":1,"bootstrap_room":2`), "bootstrap_room"),
 	)
+})
+
+// One kv_transfer_params object describes the KV of one prompt, so a vLLM
+// /v1/completions request with more than one prompt cannot go through PD.
+var _ = Describe("Gateway PD completions prompt count", Label("gateway", "integration"), func() {
+	const prefillResponse = `{"id":"p","choices":[],` +
+		`"kv_transfer_params":{"do_remote_decode":false,"do_remote_prefill":true,"remote_engine_id":"engine-a",` +
+		`"remote_block_ids":[[4,5]],"remote_host":null,"remote_port":5555}}`
+
+	DescribeTable("rejects a vLLM request with more than one prompt with 400 before any prefill or decode call",
+		func(prompt string) {
+			body := `{"model":"llama2-7b",` + prompt + `,"max_tokens":8}`
+			prefill := newFakePrefillServer(prefillResponse)
+			fixture := newGatewayFixtureWithRequestBody(pdPods("vllm", prefill.port(), nil), "pd", "", "", []byte(body))
+			// The request is rejected at the request-body phase, so Envoy never
+			// sends the response phases.
+			fixture.stream = newFakeProcessStream(
+				context.Background(),
+				requestHeadersRequest(fixture.requestID, "pd", "", ""),
+				requestBodyRequestWithBody([]byte(body)),
+			)
+			onCompletionsPath(fixture)
+
+			err := fixture.run()
+			Expect(err).To(HaveOccurred(), fixture.diagnostics())
+			Expect(errors.Is(err, io.EOF)).To(BeTrue(), fixture.diagnostics())
+			immediateResponse := findResponseWithImmediate(fixture.stream.responses())
+			Expect(immediateResponse).NotTo(BeNil(), fixture.diagnostics())
+			immediate := immediateResponse.GetImmediateResponse()
+			Expect(immediate.GetStatus().GetCode()).To(Equal(envoyTypePb.StatusCode_BadRequest), fixture.diagnostics())
+			Expect(gjson.Get(immediate.GetBody(), "error.message").String()).To(Equal(
+				"PD routing supports one prompt per request. Send each prompt in a separate request."), fixture.diagnostics())
+			Expect(gjson.Get(immediate.GetBody(), "error.type").String()).To(Equal("invalid_request_error"))
+			Expect(gjson.Get(immediate.GetBody(), "error.param").String()).To(Equal("prompt"))
+			Expect(prefill.receivedBodies()).To(BeEmpty(), "prefill pod must not be called")
+			for _, response := range fixture.stream.responses() {
+				Expect(response.GetRequestBody()).To(BeNil(),
+					"no request may be routed to the decode pod: %s", fixture.diagnostics())
+			}
+			expectErrorLifecycle(fixture)
+		},
+		Entry("two strings", `"prompt":["the cat sat on the mat","two plus two is"]`),
+		Entry("two token-ID lists", `"prompt":[[1,2,3],[4,5]]`),
+		Entry("a prompt and a prompt embedding", `"prompt":"two plus two is","prompt_embeds":"AAAA"`),
+		Entry("two prompt embeddings", `"prompt_embeds":["AAAA","BBBB"]`),
+		Entry("two strings with n above 1", `"prompt":["the cat sat on the mat","two plus two is"],"n":2`),
+	)
+
+	DescribeTable("sends a single-prompt vLLM request through prefill and decode",
+		func(prompt string) {
+			body := `{"model":"llama2-7b",` + prompt + `,"max_tokens":8}`
+			prefill := newFakePrefillServer(prefillResponse)
+			pods := pdPods("vllm", prefill.port(), nil)
+			fixture := onCompletionsPath(newGatewayFixtureWithRequestBody(pods, "pd", "", "", []byte(body)))
+			Expect(fixture.run()).To(Succeed(), fixture.diagnostics())
+			headers := findRequestBodyResponse(fixture.stream.responses()).GetHeaderMutation().GetSetHeaders()
+			expectHeader(headers, "routing-strategy", "pd")
+			expectHeader(headers, "target-pod", "10.0.0.3:8000")
+			expectSuccessfulLifecycle(fixture)
+
+			prefillBodies := prefill.receivedBodies()
+			Expect(prefillBodies).To(HaveLen(1), fixture.diagnostics())
+			Expect(raw(prefillBodies[0], "prompt")).To(Equal(raw([]byte(body), "prompt")))
+			Expect(gjson.GetBytes(prefillBodies[0], "kv_transfer_params.do_remote_decode").Bool()).To(BeTrue())
+
+			decode := decodeBody(fixture)
+			Expect(raw(decode, "prompt")).To(Equal(raw([]byte(body), "prompt")))
+			Expect(raw(decode, "n")).To(Equal(raw([]byte(body), "n")))
+			Expect(raw(decode, "kv_transfer_params.remote_block_ids")).To(Equal(`[[4,5]]`))
+			Expect(gjson.GetBytes(decode, "kv_transfer_params.do_remote_prefill").Bool()).To(BeTrue())
+		},
+		Entry("a string", `"prompt":"two plus two is"`),
+		Entry("a flat token-ID list", `"prompt":[1,2,3]`),
+		Entry("a one-element string list", `"prompt":["two plus two is"]`),
+		Entry("a one-element token-ID list", `"prompt":[[1,2,3]]`),
+		Entry("a string with n above 1", `"prompt":"two plus two is","n":2`),
+	)
+
+	It("routes a multi-prompt request unchanged with a non-PD strategy", func() {
+		body := `{"model":"llama2-7b","prompt":["the cat sat on the mat","two plus two is"],"max_tokens":8}`
+		fixture := onCompletionsPath(newGatewayFixtureWithRequestBody(twoReadyPods(), "least-request", "", "", []byte(body)))
+		configureStrategyMetrics(fixture.cache, "least-request")
+		Expect(fixture.run()).To(Succeed(), fixture.diagnostics())
+		response := findRequestBodyResponse(fixture.stream.responses())
+		expectHeader(response.GetHeaderMutation().GetSetHeaders(), "routing-strategy", "least-request")
+		expectHeader(response.GetHeaderMutation().GetSetHeaders(), "target-pod", "10.0.0.2:8000")
+		Expect(response.GetBodyMutation()).To(BeNil(), "the body must reach the pod as sent")
+		expectSuccessfulLifecycle(fixture)
+	})
 })

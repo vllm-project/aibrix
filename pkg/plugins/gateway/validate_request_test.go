@@ -3394,6 +3394,100 @@ func TestValidateRequestBodyWithMeta_NAndBestOf(t *testing.T) {
 	}
 }
 
+// Prompts are counted the way vLLM's renderer (prompt_to_seq) turns them into engine
+// requests, with "prompt" and "prompt_embeds" each counted up to 2.
+func TestCompletionPromptCount(t *testing.T) {
+	tests := []struct {
+		name   string
+		fields string
+		want   int
+	}{
+		{"no prompt", ``, 0},
+		{"null prompt", `,"prompt":null`, 0},
+		{"empty list", `,"prompt":[]`, 0},
+		{"string", `,"prompt":"a b c"`, 1},
+		{"empty string", `,"prompt":""`, 1},
+		{"flat token IDs", `,"prompt":[1,2,3]`, 1},
+		{"flat token IDs with spaces", `,"prompt":[ 1 , 2 ]`, 1},
+		{"booleans are token IDs in Python", `,"prompt":[true,false]`, 1},
+		{"one-element string list", `,"prompt":["a b c"]`, 1},
+		{"one-element token-ID list", `,"prompt":[[1,2,3]]`, 1},
+		{"one empty token-ID list", `,"prompt":[[]]`, 1},
+		{"two strings", `,"prompt":["a","b"]`, 2},
+		{"three strings count up to 2", `,"prompt":["a","b","c"]`, 2},
+		{"two token-ID lists", `,"prompt":[[1,2],[3]]`, 2},
+		{"two strings with spaces", `,"prompt":[ "a" ,` + "\n" + `"b" ]`, 2},
+		{"separators inside the first string", `,"prompt":["a\",[\"b], c"]`, 1},
+		{"escaped backslash ends the first string", `,"prompt":["a\\","b"]`, 2},
+		{"prompt key inside another field", `,"extra":{"prompt":["a","b"]},"prompt":"c"`, 1},
+		{"last duplicate key wins", `,"prompt":["a","b"],"prompt":"c"`, 1},
+		{"last duplicate key wins, the other way", `,"prompt":"c","prompt":["a","b"]`, 2},
+		{"escaped key", `,"pro\u006dpt":["a","b"]`, 2},
+		{"one prompt embedding", `,"prompt_embeds":"AAAA"`, 1},
+		{"two prompt embeddings", `,"prompt_embeds":["AAAA","BBBB"]`, 2},
+		{"one-element embedding list", `,"prompt_embeds":["AAAA"]`, 1},
+		{"empty embedding list", `,"prompt":"a","prompt_embeds":[]`, 1},
+		{"null embeddings", `,"prompt":"a","prompt_embeds":null`, 1},
+		{"embedding and prompt", `,"prompt":"a","prompt_embeds":"AAAA"`, 2},
+		{"embedding and empty prompt", `,"prompt":"","prompt_embeds":"AAAA"`, 2},
+		{"embedding and token IDs", `,"prompt":[1,2],"prompt_embeds":["AAAA"]`, 2},
+		{"n is not a prompt count", `,"prompt":"a","n":4`, 1},
+		{"n does not change two prompts", `,"prompt":["a","b"],"n":4`, 2},
+		{"fields after a prompt list are read", `,"prompt":["a b c"],"prompt_embeds":"AAAA"`, 2},
+		{"fields after a token-ID list are read", `,"prompt":[1,2],"prompt":["a","b"]`, 2},
+		{"fields after an empty list are read", `,"prompt":[],"prompt_embeds":"AAAA"`, 1},
+		{"fields after null are read", `,"prompt":null,"prompt_embeds":"AAAA"`, 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, completionPromptCount([]byte(`{"model":"m1"`+tc.fields+`}`)))
+		})
+	}
+	require.Equal(t, 0, completionPromptCount([]byte(`["a","b"]`)), "a body that is not an object holds no prompt")
+}
+
+func TestCompletionPromptCountAllocatesNothing(t *testing.T) {
+	// An escaped key is the only case that allocates.
+	for _, prompt := range []string{
+		`"` + strings.Repeat("a", 64<<10) + `"`,
+		`[` + strings.TrimSuffix(strings.Repeat("7,", 16<<10), ",") + `]`,
+		`["` + strings.Repeat("a", 64<<10) + `"]`,
+		`["a\\","b"]`,
+	} {
+		body := []byte(`{"model":"m1","prompt":` + prompt + `,"max_tokens":8,"prompt_embeds":null}`)
+		require.Zero(t, testing.AllocsPerRun(100, func() { _ = completionPromptCount(body) }))
+	}
+}
+
+func TestIsPDMultiPromptCompletion(t *testing.T) {
+	const two, one = `{"prompt":["a","b"]}`, `{"prompt":["a"]}`
+	tests := []struct {
+		name     string
+		path     string
+		strategy types.RoutingAlgorithm
+		engine   string
+		body     string
+		want     bool
+	}{
+		{name: "pd, vllm, two prompts", path: PathCompletions, strategy: routing.RouterPD, engine: EngineVLLM, body: two, want: true},
+		{name: "pd, empty engine label is vllm", path: PathCompletions, strategy: routing.RouterPD, body: two, want: true},
+		{name: "multi-strategy resolving to pd", path: PathCompletions, strategy: "pd:1,least-request:1", body: two, want: true},
+		{name: "path with query string", path: PathCompletions + "?x=1", strategy: routing.RouterPD, body: two, want: true},
+		{name: "one prompt", path: PathCompletions, strategy: routing.RouterPD, body: one},
+		{name: "not pd", path: PathCompletions, strategy: routing.RouterLeastRequest, body: two},
+		{name: "multi-strategy without pd", path: PathCompletions, strategy: "least-request:1,prefix-cache:2", body: two},
+		{name: "no routing strategy", path: PathCompletions, strategy: routing.RouterNotSet, body: two},
+		{name: "sglang engine", path: PathCompletions, strategy: routing.RouterPD, engine: EngineSGLang, body: two},
+		{name: "trtllm engine", path: PathCompletions, strategy: routing.RouterPD, engine: EngineTRTLLM, body: two},
+		{name: "chat completions", path: PathChatCompletions, strategy: routing.RouterPD, body: two},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, isPDMultiPromptCompletion(tc.path, tc.strategy, tc.engine, []byte(tc.body)))
+		})
+	}
+}
+
 // Every endpoint whose JSON body the gateway parses reads cache_salt in that parse, and tells a
 // request without one ("") from a body that is not parsed (nil).
 func TestValidateRequestBodyWithMeta_CacheSalt(t *testing.T) {

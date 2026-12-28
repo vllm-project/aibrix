@@ -146,6 +146,15 @@ Supported APIs
 PD routing supports ``/v1/chat/completions``, ``/v1/completions``, and
 ``/v1/responses``. The Responses API requires vLLM 0.19.0+ or SGLang 0.5.22+.
 
+With vLLM, a ``/v1/completions`` request routed with PD must contain one
+prompt, because one set of KV transfer parameters describes one prompt. The
+gateway rejects a request with more than one prompt with HTTP 400 before it
+reaches a prefill or decode pod. Prompts are counted as vLLM counts them: a
+string or a flat list of token IDs is one prompt; in a list of strings or of
+token-ID lists, each element is one prompt; each ``prompt_embeds`` entry is one
+more. Send each prompt in a separate request. ``n`` greater than 1 is not
+affected.
+
 When using PD with the Responses API, set the engine label explicitly. If it
 is unset, PD defaults to vLLM. SGLang also overwrites any client-supplied
 ``request_id``; the response id is ``resp_<gateway-request-id>-<nonce>``.

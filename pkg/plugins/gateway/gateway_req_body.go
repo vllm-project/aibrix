@@ -150,9 +150,8 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		}
 	}
 
-	if err := validateRoutingStrategyForPath(requestPath, routingAlgorithm, routingCtx.Engine); err != nil {
-		klog.ErrorS(err, "unsupported routing strategy for endpoint", "requestID", requestID, "requestPath", requestPath, "routingStrategy", routingAlgorithm)
-		return util.BuildErrorResponseWithType(envoyTypePb.StatusCode_BadRequest, err.Error(), util.ErrorTypeInvalidRequest, ErrorCodeUnsupportedRoutingStrategy, "", HeaderErrorRouting, "true"), model, stream, term
+	if errRes = unsupportedRoutingResponse(requestID, requestPath, routingAlgorithm, routingCtx.Engine, routingCtx.ReqBody); errRes != nil {
+		return errRes, model, stream, term
 	}
 
 	// A canary request must never reach a production pod. Reject it before
@@ -287,6 +286,24 @@ func buildRequestBodyResponse(headers []*configPb.HeaderValueOption, routingCtx 
 			},
 		},
 	}
+}
+
+// unsupportedRoutingResponse returns the 400 response for a routing strategy that
+// cannot serve the request, or nil: the strategy does not support the endpoint
+// (validateRoutingStrategyForPath), or it is PD and the request is a vLLM
+// completions request with more than one prompt (isPDMultiPromptCompletion). It
+// runs before any pod is chosen, so neither a prefill nor a decode pod receives a
+// rejected request.
+func unsupportedRoutingResponse(requestID, requestPath string, strategy types.RoutingAlgorithm, engine string, body []byte) *extProcPb.ProcessingResponse {
+	if err := validateRoutingStrategyForPath(requestPath, strategy, engine); err != nil {
+		klog.ErrorS(err, "unsupported routing strategy for endpoint", "requestID", requestID, "requestPath", requestPath, "routingStrategy", strategy)
+		return util.BuildErrorResponseWithType(envoyTypePb.StatusCode_BadRequest, err.Error(), util.ErrorTypeInvalidRequest, ErrorCodeUnsupportedRoutingStrategy, "", HeaderErrorRouting, "true")
+	}
+	if isPDMultiPromptCompletion(requestPath, strategy, engine, body) {
+		klog.ErrorS(nil, "PD routing rejected a completions request with more than one prompt", "requestID", requestID, "requestPath", requestPath, "routingStrategy", strategy)
+		return util.BuildErrorResponseWithType(envoyTypePb.StatusCode_BadRequest, pdMultiPromptMessage, util.ErrorTypeInvalidRequest, ErrorCodeUnsupportedRoutingStrategy, "prompt", HeaderErrorRouting, "true")
+	}
+	return nil
 }
 
 // applyEnginePathRewrite rewrites the upstream path when the engine that will
