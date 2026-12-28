@@ -1,8 +1,12 @@
+import { localizedAlternates } from "../../lib/metadata";
 import { guide } from "../../lib/source";
 import { Home } from "../../components/home";
 
-const { hero: title, description } = guide("zh").data;
-export const metadata = { title, description };
+export const metadata = {
+  title: { absolute: "AIBrix — Kubernetes 上的 LLM 推理控制面" },
+  description: guide("zh").data.description,
+  alternates: localizedAlternates("/zh/"),
+};
 
 export default function Page() {
   return <Home zh/>;

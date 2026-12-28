@@ -5,6 +5,7 @@ import { DocsPage, DocsTitle, DocsBody } from "fumadocs-ui/page";
 import { BackToTop, HeadingLink } from "../../../../components/docs/elements";
 import { components } from "../../../../components/docs/mdx";
 import { CopyPageButton } from "../../../../components/docs/copy-page";
+import { localizedAlternates } from "../../../../lib/metadata";
 import { manuals } from "../../../../lib/source";
 import { withBasePath } from "../../../../lib/urls";
 
@@ -22,17 +23,18 @@ export function generateStaticParams() {
 function getPage({ lang, slug = [] }: Params) {
   const page = manuals[lang].getPage(slug);
   if (!page) notFound();
-  return page.data;
+  return page;
 }
 
 export async function generateMetadata({ params }: Props) {
-  return { title: getPage(await params).title };
+  const { url, data } = getPage(await params);
+  return { title: data.title, description: data.description, alternates: localizedAlternates(url + "/") };
 }
 
 export default async function Page({ params }: Props) {
   const route = await params;
   const { lang } = route;
-  const page = getPage(route);
+  const page = getPage(route).data;
   const Body = page.body;
   const titleId = typeof page._exports.titleId === "string" ? page._exports.titleId : "page-title";
   const markdown = await page.getText("processed", {

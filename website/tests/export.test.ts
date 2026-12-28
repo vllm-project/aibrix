@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { globSync, readFileSync } from "node:fs";
 import { test } from "node:test";
+import { frontmatter } from "fumadocs-core/content/md/frontmatter";
+import { pageSchema } from "fumadocs-core/source/schema";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { createDocsSearchClient } from "../lib/search.ts";
 import { basePath } from "../lib/urls.ts";
 import { copyText } from "../lib/copy-text.ts";
@@ -35,6 +39,52 @@ test("both languages publish every guide and blog article", async t => {
       assert.ok(files.has(`out/${lang}/blog/${slug}/index.html`), slug);
     }
   }
+});
+
+test("page metadata matches the source language, front matter and canonical URLs", () => {
+  const deployment = process.env.READTHEDOCS_CANONICAL_URL;
+  const publicSite = deployment && process.env.READTHEDOCS_VERSION_TYPE !== "external" &&
+    !deployment.includes(".readthedocs.build/") ? deployment.replace(/\/$/, "") : "https://aibrix.readthedocs.io/latest";
+  const expected = new Set<string>();
+
+  function check(path: string, source?: string, article = false) {
+    const head = read(`out${path}index.html`).split("</head>")[0];
+    const description = source ? pageSchema.parse(frontmatter(read(source)).data).description : undefined;
+    const meta = description ? renderToStaticMarkup(createElement("meta", { name: "description", content: description })) : null;
+    assert.deepEqual(head.match(/<meta name="description"[^>]*>/g) ?? [], meta ? [meta] : [], path);
+
+    const en = publicSite + path.replace(/^\/zh\/$/, "/").replace(/^\/zh\//, "/en/");
+    const zh = publicSite + (path === "/" ? "/zh/" : path.replace(/^\/en\//, "/zh/"));
+    const canonical = article ? en : publicSite + path;
+    expected.add(canonical);
+    assert.deepEqual([...head.matchAll(/<link rel="canonical" href="([^"]+)"/g)].map(m => m[1]), [canonical], path);
+    const alternates = [...head.matchAll(/<link rel="alternate" hreflang="([^"]+)" href="([^"]+)"/gi)];
+    assert.deepEqual(Object.fromEntries(alternates.map(([, lang, url]) => [lang, url])),
+      article ? {} : { en, "zh-CN": zh, "x-default": en }, path);
+    return head;
+  }
+
+  for (const lang of ["en", "zh"]) {
+    const home = check(lang === "en" ? "/" : "/zh/", `content/docs/${lang}/index.mdx`);
+    const title = lang === "en" ? "Control Plane for LLM Inference on Kubernetes" : "Kubernetes 上的 LLM 推理控制面";
+    assert.ok(home.includes(`<title>AIBrix — ${title}</title>`));
+    for (const file of globSync("**/*.mdx", { cwd: `content/docs/${lang}` })) {
+      const slug = file.replace(/(^|\/)index\.mdx$/, "$1").replace(/\.mdx$/, "/");
+      check(`/${lang}/docs/${slug}`, `content/docs/${lang}/${file}`);
+    }
+    check(`/${lang}/blog/`);
+    for (const file of globSync("*.mdx", { cwd: "content/blog" })) {
+      check(`/${lang}/blog/${file.slice(0, -4)}/`, `content/blog/${file}`, true);
+    }
+  }
+
+  for (const version of ["release-0.1", "release-0.2"]) {
+    expected.add(new URL(`/${version}/`, publicSite).href);
+  }
+  const sitemap = read("out/sitemap.xml");
+  const urls = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map(m => m[1]);
+  assert.equal(urls.length, expected.size);
+  assert.deepEqual(new Set(urls), expected);
 });
 
 test("copying a shell transcript keeps commands, variables and continuation lines", () => {

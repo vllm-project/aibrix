@@ -1,3 +1,4 @@
+import { localizedAlternates } from "../../../lib/metadata";
 import { journal } from "../../../lib/posts";
 import { Entry } from "../../../components/blog/post";
 
@@ -7,7 +8,8 @@ export function generateStaticParams() {
   return [{ lang: "en" }, { lang: "zh" }];
 }
 export async function generateMetadata({ params }: Props) {
-  return { title: (await params).lang === "zh" ? "博客" : "Blog" };
+  const { lang } = await params;
+  return { title: lang === "zh" ? "博客" : "Blog", alternates: localizedAlternates(`/${lang}/blog/`) };
 }
 export default async function Blog({ params }: Props) {
   const zh = (await params).lang === "zh";

@@ -1,4 +1,6 @@
 import Link from "next/link";
+import { notFound } from "next/navigation";
+import { publicUrl } from "../../../../lib/metadata";
 import { withBasePath } from "../../../../lib/urls";
 import { ArrowLeft } from "lucide-react";
 import { components } from "../../../../components/docs/mdx";
@@ -11,8 +13,11 @@ export function generateStaticParams() {
   return ["en", "zh"].flatMap((lang) => journal(false).map(({ slug }) => ({ lang, slug })));
 }
 export async function generateMetadata({ params }: Props) {
-  const { lang, slug } = await params;
-  return { title: journal(lang === "zh").find((post) => post.slug === slug)?.title };
+  const { slug } = await params;
+  // Both interfaces display the same English article.
+  const post = journal(false).find(post => post.slug === slug);
+  if (!post) notFound();
+  return { title: post.title, description: post.description, alternates: { canonical: publicUrl(post.url) } };
 }
 export default async function Article({ params }: Props) {
   const { lang, slug } = await params;
