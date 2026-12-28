@@ -3642,7 +3642,7 @@ func TestChatModelDetachedFromBody(t *testing.T) {
 func TestResponsesAndCompletionsModelDetachedFromBody(t *testing.T) {
 	t.Run("responses", func(t *testing.T) {
 		body := []byte(`{"model":"bench","input":"hello"}`)
-		model, _, errRes := validateResponsesRequest("id", body)
+		model, _, _, errRes := validateResponsesRequest("id", body)
 		require.Nil(t, errRes)
 		clear(body)
 		require.Equal(t, "bench", model)
