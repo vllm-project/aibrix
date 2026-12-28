@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -43,6 +44,9 @@ import (
 func newEventTestRouter(t *testing.T, objs ...client.Object) *ModelRouter {
 	t.Helper()
 	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
 	if err := appsv1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
@@ -58,9 +62,11 @@ func newEventTestRouter(t *testing.T, objs ...client.Object) *ModelRouter {
 	if err := orchestrationv1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
-	return &ModelRouter{
-		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build(),
+	builder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...)
+	for _, obj := range routeObjects() {
+		builder.WithIndex(obj, routeIndex, indexedRoute)
 	}
+	return &ModelRouter{Client: builder.Build()}
 }
 
 func modelWorkloadLabels(modelName, port string) map[string]string {
@@ -345,7 +351,7 @@ func TestRouteAndReferenceGrantCleanupAfterWorkloadDeletion(t *testing.T) {
 			},
 		}
 		m.deleteRouteFromDeployment(deploy)
-		wantListCalls := 3 + len(watchedWorkloads)
+		wantListCalls := 4 + len(watchedWorkloads)
 		if listCalls != wantListCalls {
 			t.Fatalf("List calls after deleting model with another model remaining = %d, want %d", listCalls, wantListCalls)
 		}

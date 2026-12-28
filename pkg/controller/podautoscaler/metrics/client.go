@@ -251,6 +251,9 @@ func (c *MetricsClient) GetMetricValue(metricKey types.MetricKey, now time.Time)
 		return 0, 0, fmt.Errorf("no panic window configured for metricKey: %s", metricKeyStr)
 	}
 
+	stableWindow.Expire(now)
+	panicWindow.Expire(now)
+
 	stableValue, err := stableWindow.Avg()
 	if err != nil {
 		return 0, 0, fmt.Errorf("failed to get stable value: %w", err)
@@ -272,6 +275,13 @@ func (c *MetricsClient) GetUnifiedStats(metricKey types.MetricKey, now time.Time
 	defer c.mu.RUnlock()
 
 	metricKeyStr := metricKey.String()
+
+	if stableWindow := c.stableWindows[metricKeyStr]; stableWindow != nil {
+		stableWindow.Expire(now)
+	}
+	if panicWindow := c.panicWindows[metricKeyStr]; panicWindow != nil {
+		panicWindow.Expire(now)
+	}
 
 	// Get stable window stats (always present for both KPA and APA)
 	if stableWindow := c.stableWindows[metricKeyStr]; stableWindow != nil {

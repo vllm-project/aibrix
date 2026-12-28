@@ -20,6 +20,8 @@ title: "前缀缓存感知路由"
 4. 根据前缀匹配度和各 Pod 的负载选择 Pod，详见 [选择 Pod](/zh/docs/features/gateway-routing/prefix-cache-aware-routing/#prefix-cache-choosing-pod) 。
 5. 把所选 Pod 记录为持有该请求的块，使之后具有相同前缀的请求跟随到该 Pod。
 
+引擎不会在 `cache_salt` 不同的请求之间共享缓存块。因此，在下文的标准模式中，网关会把请求的 `cache_salt` 计入块哈希：请求只会匹配以相同 salt 路由过的前缀，未设置 salt 的请求只会匹配未设置 salt 时路由过的前缀。KV 事件同步模式请参见 [KV Cache 事件同步](/zh/docs/features/scaling-performance/kv-event-sync/) 。
+
 The gateway also writes the same prompt fields as plain text, without JSON syntax, for prompt-size estimates: VTC, the `promptTokens*` hints of config profiles, and the prompt length used by the SLO queue, in-flight tracking and PD routing. These estimates count the system prompt, instructions, role names and, while `AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS` is on, tool definitions, as well as the messages. In KV event sync mode, requests other than chat completions and completions are tokenized from this plain text; those two are tokenized by the engine from the request’s own fields, forwarded as sent.
 
 ## 路由模式 [#routing-modes]

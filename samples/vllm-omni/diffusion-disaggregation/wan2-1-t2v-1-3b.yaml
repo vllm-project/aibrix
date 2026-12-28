@@ -1,39 +1,16 @@
-apiVersion: v1
-kind: Service
-metadata:
-  name: wan-master
-  namespace: default
-spec:
-  publishNotReadyAddresses: true
-  selector:
-    storm-service-name: wan-egd
-    role-name: encoder
-  ports:
-    - name: master
-      port: 26000
-      targetPort: master
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: wan-t2v
-  namespace: default
-  labels:
-    model.aibrix.ai/name: wan-t2v
-spec:
-  selector:
-    storm-service-name: wan-egd
-    role-name: encoder
-  ports:
-    - name: http
-      port: 8000
-      targetPort: http
----
 apiVersion: orchestration.aibrix.ai/v1alpha1
 kind: StormService
 metadata:
   name: wan-egd
   namespace: default
+  labels:
+    model.aibrix.ai/name: wan-t2v
+  annotations:
+    stormservice.orchestration.aibrix.ai/role-services: |
+      [
+        {"role":"encoder","name":"master","port":26000,"targetPort":"master","publishNotReadyAddresses":true},
+        {"role":"encoder","name":"http","port":8000,"targetPort":"http","gateway":true}
+      ]
 spec:
   mode: Pooled
   replicas: 1
@@ -140,7 +117,7 @@ spec:
               initContainers:
                 - name: wait-for-master
                   image: busybox:1.37.0
-                  command: [sh, -ec, 'until nc -w 2 wan-master 26000 </dev/null; do sleep 2; done']
+                  command: [sh, -ec, 'until nc -w 2 wan-egd-encoder-master 26000 </dev/null; do sleep 2; done']
               containers:
                 - name: omni
                   image: vllm/vllm-omni:v0.32.0@sha256:f713b909f16cf8c7901f17c3aee3f471cbee5fbde5603b7dbe2631630887d7c2
@@ -149,7 +126,7 @@ spec:
                     - --omni
                     - --headless
                     - --stage-id=1
-                    - --omni-master-address=wan-master
+                    - --omni-master-address=wan-egd-encoder-master
                     - --omni-master-port=26000
                     - --stage-init-timeout=900
                     - --deploy-config=/config/egd.yaml
@@ -195,7 +172,7 @@ spec:
               initContainers:
                 - name: wait-for-master
                   image: busybox:1.37.0
-                  command: [sh, -ec, 'until nc -w 2 wan-master 26000 </dev/null; do sleep 2; done']
+                  command: [sh, -ec, 'until nc -w 2 wan-egd-encoder-master 26000 </dev/null; do sleep 2; done']
               containers:
                 - name: omni
                   image: vllm/vllm-omni:v0.32.0@sha256:f713b909f16cf8c7901f17c3aee3f471cbee5fbde5603b7dbe2631630887d7c2
@@ -204,7 +181,7 @@ spec:
                     - --omni
                     - --headless
                     - --stage-id=2
-                    - --omni-master-address=wan-master
+                    - --omni-master-address=wan-egd-encoder-master
                     - --omni-master-port=26000
                     - --stage-init-timeout=900
                     - --deploy-config=/config/egd.yaml

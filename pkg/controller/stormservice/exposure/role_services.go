@@ -41,8 +41,8 @@ import (
 const maxPort int32 = 65535
 
 // RoleService is one entry of the role-services annotation. Each entry yields
-// exactly one Service because PublishNotReadyAddresses and, in a later stage,
-// the Gateway opt-in are Service-level settings.
+// exactly one Service because PublishNotReadyAddresses and
+// Gateway opt-in are Service-level settings.
 type RoleService struct {
 	// Role is the name of a role declared in spec.template.spec.roles.
 	Role string `json:"role"`
@@ -61,6 +61,9 @@ type RoleService struct {
 	// PublishNotReadyAddresses puts not-ready pods behind this Service. It
 	// defaults to false so that external traffic only reaches ready pods.
 	PublishNotReadyAddresses bool `json:"publishNotReadyAddresses,omitempty"`
+
+	// Gateway selects this ready-only Service as the model's HTTP backend.
+	Gateway bool `json:"gateway,omitempty"`
 }
 
 // ResolvedTargetPort returns TargetPort, defaulting to Port when unset.
@@ -77,8 +80,7 @@ func (r RoleService) ResolvedTargetPort() intstr.IntOrString {
 // annotation returns an error: callers must emit a warning event and skip
 // role-service reconciliation instead of failing the reconcile, so that an
 // invalid declaration never blocks scaling or rollout. The annotation is
-// decoded strictly, unknown fields included, so a typo such as "gateway"
-// (reserved for a later change) is reported instead of silently ignored.
+// decoded strictly, unknown fields included, so a typo is reported instead of silently ignored.
 //
 // Generated Service names must also be unique within one declaration, including
 // after shortening, so that a collision is reported once here instead of failing
@@ -196,4 +198,30 @@ func validateEntry(stormServiceName string, entry *RoleService, roles map[string
 			ServiceName(stormServiceName, *entry), strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+// SupportsGateway excludes rollouts where the role selector can match
+// multiple RoleSets. An omitted mode preserves the legacy rolling default.
+func SupportsGateway(ss *orchestrationv1alpha1.StormService) bool {
+	return ss.Spec.ResolvedReplicas() <= 1 && ss.Spec.ResolvedMode() == orchestrationv1alpha1.StormServicePooledMode &&
+		(ss.Spec.Mode != "" || ss.Spec.UpdateStrategy.Type == orchestrationv1alpha1.InPlaceUpdateStormServiceStrategyType)
+}
+
+// GatewayService validates the optional HTTP backend separately so an invalid
+// Gateway selection never interrupts internal Service reconciliation.
+func GatewayService(entries []RoleService) (*RoleService, error) {
+	var selected *RoleService
+	for i := range entries {
+		if !entries[i].Gateway {
+			continue
+		}
+		if selected != nil {
+			return nil, errors.New("only one role Service can enable gateway")
+		}
+		if entries[i].PublishNotReadyAddresses {
+			return nil, errors.New("gateway requires publishNotReadyAddresses=false")
+		}
+		selected = &entries[i]
+	}
+	return selected, nil
 }
