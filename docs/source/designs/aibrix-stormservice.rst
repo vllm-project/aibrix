@@ -728,10 +728,10 @@ The injected affinity is not part of the role template, so a Pod that carries
 it is not eligible for an ``InPlaceIfPossible`` image update. When both
 policies are set on a role, an image-only update recreates those Pods through
 the normal ``InPlaceFallback`` path, and the recreated Pods receive the
-historical-node affinity again. For stateful roles this affects the slots whose
-Pod was replaced. For stateless roles it affects Pods created by a recreate
-rollout with ``maxSurge`` greater than 0, and the whole role falls back because
-in-place eligibility is checked for every outdated Pod of the role.
+historical-node affinity again. For stateful roles, this affects the slots
+whose Pod was replaced. For stateless roles, it affects Pods created by a
+recreate rollout with ``maxSurge`` greater than 0, and the whole role falls back
+because in-place eligibility is checked for every outdated Pod of the role.
 
 See
 ``samples/orchestration/stormservice-historical-node-scheduling.yaml`` for stateful
