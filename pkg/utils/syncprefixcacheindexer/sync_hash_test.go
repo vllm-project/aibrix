@@ -1747,6 +1747,14 @@ func TestCacheSaltScopesBlocks(t *testing.T) {
 	assert.Equal(t, map[string]int{"p1": 100}, matchSalted(table, "tenant-a"))
 	assert.Equal(t, map[string]int{"p2": 100}, matchSalted(table, ""))
 	assert.Empty(t, matchSalted(table, "tenant-b"))
+
+	// SGLang scopes the context by salt and keeps the token hash unchanged.
+	value, ok := table.contextMap.Load(ModelContext{ModelName: tierTestModel, LoraID: CacheSaltedLoraID(-1, "tenant-a")})
+	require.True(t, ok)
+	data := value.(*ContextData)
+	data.mappingMu.RLock()
+	defer data.mappingMu.RUnlock()
+	assert.Equal(t, table.GetPrefixHashes(tierTestBlock(0))[0], data.hashMapping.engineToAibrix[1])
 }
 
 // BlockRemoved names neither the adapter nor the salt; the reverse index still
@@ -1942,34 +1950,26 @@ func removeBlocks(t *testing.T, table *SyncPrefixHashTable, pod string, hashes .
 // Routing records a request's tokens and salt, but not the images or prompt
 // embeds the engine keys blocks by. Removing a block must still clear that record.
 func TestBlockRemovedDropsRoutedRecords(t *testing.T) {
-	b0, b1 := extraKeysBlock(1), extraKeysBlock(2)
-	tests := []struct {
-		name      string
-		salt      string         // of the routed request
-		extraKeys [2]interface{} // one key, or nil, for each of the engine's blocks
+	b0, b1 := tierTestBlock(1), tierTestBlock(2)
+	for _, tt := range []struct {
+		name, salt    string
+		first, second []interface{}
 	}{
-		{name: "image in the first block", extraKeys: [2]interface{}{image("img"), nil}},
-		{name: "image in a later block", extraKeys: [2]interface{}{nil, image("img")}},
-		{name: "prompt embeds", extraKeys: [2]interface{}{[]byte{1}, []byte{2}}},
-		{name: "bare image identifier, as vLLM 0.17 publishes", extraKeys: [2]interface{}{"img", nil}},
-		{name: "salt and a later image", salt: "tenant-a", extraKeys: [2]interface{}{"tenant-a", image("img")}},
-		{name: "salt the engine does not publish", salt: "tenant-a"},
-	}
-	for _, tt := range tests {
+		{"image in the first block", "", []interface{}{image("img")}, nil},
+		{"image in a later block", "", nil, []interface{}{image("img")}},
+		{"prompt embeds", "", []interface{}{[]byte{1}}, []interface{}{[]byte{2}}},
+		{"bare image identifier in vLLM 0.17", "", []interface{}{"img"}, nil},
+		{"salt and a later image", "tenant-a", []interface{}{"tenant-a"}, []interface{}{image("img")}},
+		{"salt the engine does not publish", "tenant-a", nil, nil},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
 			table := NewSyncPrefixHashTable()
 			defer table.Close()
-			keys := func(i int) [][]interface{} {
-				if tt.extraKeys[i] == nil {
-					return nil
-				}
-				return [][]interface{}{{tt.extraKeys[i]}}
-			}
 			recordRouted(t, table, "ns/pod-a", tt.salt, b0, b1)
 			// Two events, as chunked prefill sends, so the second chains by parent.
-			storeKeyed(t, table, "ns/pod-a", []int64{100}, nil, [][]byte{b0}, keys(0))
+			storeKeyed(t, table, "ns/pod-a", []int64{100}, nil, [][]byte{b0}, [][]interface{}{tt.first})
 			parent := int64(100)
-			storeKeyed(t, table, "ns/pod-a", []int64{101}, &parent, [][]byte{b1}, keys(1))
+			storeKeyed(t, table, "ns/pod-a", []int64{101}, &parent, [][]byte{b1}, [][]interface{}{tt.second})
 			require.Equal(t, 100, scoreSalted(table, -1, tt.salt, "ns/pod-a", b0, b1))
 
 			removeBlocks(t, table, "ns/pod-a", 101)
@@ -1985,7 +1985,7 @@ func TestBlockRemovedDropsRoutedRecords(t *testing.T) {
 func TestBlockRemovedKeepsReportedBlocks(t *testing.T) {
 	table := NewSyncPrefixHashTable()
 	defer table.Close()
-	block := extraKeysBlock(1)
+	block := tierTestBlock(1)
 
 	storeKeyed(t, table, "ns/pod-a", []int64{100}, nil, [][]byte{block}, nil)
 	storeKeyed(t, table, "ns/pod-a", []int64{101}, nil, [][]byte{block}, [][]interface{}{{"tenant-a"}})
@@ -2005,7 +2005,7 @@ func TestBlockRemovedKeepsReportedBlocks(t *testing.T) {
 func TestBlockRemovedKeepsOtherPodsRoutedRecords(t *testing.T) {
 	table := NewSyncPrefixHashTable()
 	defer table.Close()
-	block := extraKeysBlock(1)
+	block := tierTestBlock(1)
 	keys := [][]interface{}{{image("img")}}
 	for _, pod := range []string{"ns/pod-a", "ns/pod-b"} {
 		recordRouted(t, table, pod, "", block)
@@ -2014,15 +2014,15 @@ func TestBlockRemovedKeepsOtherPodsRoutedRecords(t *testing.T) {
 
 	removeBlocks(t, table, "ns/pod-a", 100)
 
-	assert.Equal(t, 0, score(table, -1, "ns/pod-a", block))
-	assert.Equal(t, 100, score(table, -1, "ns/pod-b", block))
+	assert.Equal(t, 0, scoreSalted(table, -1, "", "ns/pod-a", block))
+	assert.Equal(t, 100, scoreSalted(table, -1, "", "ns/pod-b", block))
 }
 
 // The links from tokens to salted records go with the records.
 func TestExpiryDropsSaltedRecordLinks(t *testing.T) {
 	table := NewSyncPrefixHashTable()
 	defer table.Close()
-	recordRouted(t, table, "ns/pod-a", "tenant-a", extraKeysBlock(1))
+	recordRouted(t, table, "ns/pod-a", "tenant-a", tierTestBlock(1))
 
 	key := ModelContext{ModelName: extraKeysModel, LoraID: -1}
 	value, ok := table.contextMap.Load(key)
