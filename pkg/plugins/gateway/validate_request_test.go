@@ -506,6 +506,102 @@ func Test_ValidateRequestBody(t *testing.T) {
 	}
 }
 
+func Test_ValidateRequestBody_StreamKeyCaseSensitivity(t *testing.T) {
+	// The engines read request fields case-sensitively. A key such as "Stream" or
+	// "Include_Usage" is ignored by the engine, so the gateway must not let it turn on
+	// its SSE path or satisfy the include_usage check: otherwise a JSON reply is parsed
+	// as SSE (or a stream is accepted without usage) and the request escapes TPM metering.
+	testCases := []struct {
+		message     string
+		requestPath string
+		requestBody []byte
+		user        utils.User
+		model       string
+		stream      bool
+		statusCode  envoyTypePb.StatusCode
+	}{
+		{
+			message:     "/v1/chat/completions does not treat \"Stream\" as streaming",
+			requestPath: PathChatCompletions,
+			user:        utils.User{Tpm: 1},
+			requestBody: []byte(`{"model": "llama2-7b", "messages": [{"role": "user", "content": "hi"}], "Stream": true, "Stream_Options": {"include_usage": true}}`),
+			model:       "llama2-7b",
+			statusCode:  envoyTypePb.StatusCode_OK,
+		},
+		{
+			message:     "/v1/chat/completions requires lowercase include_usage for a TPM-limited user",
+			requestPath: PathChatCompletions,
+			user:        utils.User{Tpm: 1},
+			requestBody: []byte(`{"model": "llama2-7b", "messages": [{"role": "user", "content": "hi"}], "stream": true, "stream_options": {"Include_Usage": true}}`),
+			statusCode:  envoyTypePb.StatusCode_BadRequest,
+		},
+		{
+			message:     "/v1/chat/completions exact lowercase stream wins over a later case variant",
+			requestPath: PathChatCompletions,
+			user:        utils.User{Tpm: 1},
+			requestBody: []byte(`{"model": "llama2-7b", "messages": [{"role": "user", "content": "hi"}], "stream": true, "stream_options": {"include_usage": true}, "Stream": false}`),
+			model:       "llama2-7b",
+			stream:      true,
+			statusCode:  envoyTypePb.StatusCode_OK,
+		},
+		{
+			message:     "/v1/completions does not treat \"STREAM\" as streaming",
+			requestPath: PathCompletions,
+			user:        utils.User{Tpm: 1},
+			requestBody: []byte(`{"model": "llama2-7b", "prompt": "hi", "STREAM": true, "STREAM_OPTIONS": {"include_usage": true}}`),
+			model:       "llama2-7b",
+			statusCode:  envoyTypePb.StatusCode_OK,
+		},
+		{
+			message:     "/v1/completions requires lowercase include_usage for a TPM-limited user",
+			requestPath: PathCompletions,
+			user:        utils.User{Tpm: 1},
+			requestBody: []byte(`{"model": "llama2-7b", "prompt": "hi", "stream": true, "stream_options": {"Include_Usage": true}}`),
+			statusCode:  envoyTypePb.StatusCode_BadRequest,
+		},
+		{
+			message:     "/v1/messages does not treat \"Stream\" as streaming",
+			requestPath: PathMessages,
+			user:        utils.User{Tpm: 1},
+			requestBody: []byte(`{"model": "claude-3", "messages": [{"role": "user", "content": "hi"}], "Stream": true}`),
+			model:       "claude-3",
+			statusCode:  envoyTypePb.StatusCode_OK,
+		},
+		{
+			message:     "/v1/responses does not treat \"Stream\" as streaming",
+			requestPath: PathResponses,
+			user:        utils.User{Tpm: 1},
+			requestBody: []byte(`{"model": "llama2-7b", "input": "hi", "Stream": true}`),
+			model:       "llama2-7b",
+			statusCode:  envoyTypePb.StatusCode_OK,
+		},
+		{
+			message:     "/v1/chat/completions lowercase stream and include_usage still stream",
+			requestPath: PathChatCompletions,
+			user:        utils.User{Tpm: 1},
+			requestBody: []byte(`{"model": "llama2-7b", "messages": [{"role": "user", "content": "hi"}], "stream": true, "stream_options": {"include_usage": true}}`),
+			model:       "llama2-7b",
+			stream:      true,
+			statusCode:  envoyTypePb.StatusCode_OK,
+		},
+	}
+
+	for _, tt := range testCases {
+		t.Run(tt.message, func(t *testing.T) {
+			model, stream, errRes := validateRequestBody("request-id", tt.requestPath, tt.requestBody, tt.user)
+			if tt.statusCode == envoyTypePb.StatusCode_OK {
+				assert.Nil(t, errRes, tt.message)
+				assert.Equal(t, tt.model, model, tt.message)
+				assert.Equal(t, tt.stream, stream, tt.message)
+				return
+			}
+			if assert.NotNil(t, errRes, tt.message) {
+				assert.Equal(t, tt.statusCode, errRes.GetImmediateResponse().GetStatus().GetCode(), tt.message)
+			}
+		})
+	}
+}
+
 func Test_ValidateRequestBody_Embeddings(t *testing.T) {
 	testCases := []struct {
 		message     string
@@ -3541,4 +3637,21 @@ func TestChatModelDetachedFromBody(t *testing.T) {
 	require.Nil(t, errRes)
 	clear(body)
 	require.Equal(t, "bench", model)
+}
+
+func TestResponsesAndCompletionsModelDetachedFromBody(t *testing.T) {
+	t.Run("responses", func(t *testing.T) {
+		body := []byte(`{"model":"bench","input":"hello"}`)
+		model, _, errRes := validateResponsesRequest("id", body)
+		require.Nil(t, errRes)
+		clear(body)
+		require.Equal(t, "bench", model)
+	})
+	t.Run("completions", func(t *testing.T) {
+		body := []byte(`{"model":"bench","prompt":"hello"}`)
+		model, _, _, errRes := validateCompletionRequestWithMeta("id", body, utils.User{})
+		require.Nil(t, errRes)
+		clear(body)
+		require.Equal(t, "bench", model)
+	})
 }
