@@ -83,6 +83,14 @@ func (p *RoutingPods) Key(i int) string { return p.entries[i].key }
 // Tracked reports whether the store had pod i when the list was resolved.
 func (p *RoutingPods) Tracked(i int) bool { return p.entries[i].tracked != nil }
 
+// ReadySince returns pod i's readiness timestamp in Unix nanoseconds, or zero if unknown.
+func (p *RoutingPods) ReadySince(i int) int64 {
+	if tracked := p.entries[i].tracked; tracked != nil {
+		return tracked.readySince.Load()
+	}
+	return 0
+}
+
 // ModelMetricKey returns the key ModelRecord takes for metricName, so a caller reading one
 // metric of every pod builds it once.
 func (p *RoutingPods) ModelMetricKey(metricName string) string {

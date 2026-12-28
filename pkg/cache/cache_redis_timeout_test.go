@@ -85,7 +85,7 @@ func newTestSilentRedisStore(t *testing.T) *Store {
 	return newTestRedisStore(t, client)
 }
 
-func newTestRedisStore(t *testing.T, client *redis.Client) *Store {
+func newTestRedisStore(t testing.TB, client *redis.Client) *Store {
 	t.Helper()
 	// Exercise New's real client wiring and restore its singleton after the test.
 	previous := store

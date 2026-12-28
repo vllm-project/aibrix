@@ -610,6 +610,29 @@ func TestEnqueueDeadRunningRequestsPrune_EmptyCandidatesIsNoOp(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestGetPodsRunningRequests_PartialBatch(t *testing.T) {
+	client := newTestRunningRequestsClient(t)
+	store := &Store{redisClient: client}
+	local, remote := newTestPod(3), newTestPod(1)
+	remote.Name = "remote"
+	localKey := utils.GeneratePodKey(local.Namespace, local.Name)
+	remoteKey := utils.GeneratePodKey(remote.Namespace, remote.Name)
+	store.metaPods.Store(localKey, local)
+	store.metaPods.Store(remoteKey, remote)
+
+	ctx := context.Background()
+	require.NoError(t, client.ZAdd(ctx, runningRequestsGatewaysKey, redis.Z{
+		Score: float64(time.Now().UnixMilli()), Member: "gw",
+	}).Err())
+	require.NoError(t, client.HSet(ctx, runningRequestsKeyForPodKey(remoteKey), "gw", 4).Err())
+
+	// A nil or repeated pod must not shift the pipeline results. Only the
+	// missing hash uses the local count alone.
+	counts, err := store.GetPodsRunningRequests([]*v1.Pod{nil, local.Pod, remote.Pod, remote.Pod})
+	require.NoError(t, err)
+	require.Equal(t, map[string]int64{localKey: 3, remoteKey: 5}, counts)
+}
+
 // A hash that doesn't exist yet (never routed to, or idled out) must report ok=false
 // so callers fall back to the local atomic counter -- distinct from a hash that DOES
 // exist but sums to zero, which is a real answer (see next test).

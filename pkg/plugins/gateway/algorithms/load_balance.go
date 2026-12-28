@@ -169,6 +169,11 @@ func (r *loadBalanceRouter) CandidateScores(ctx *types.RoutingContext, readyPodL
 	return scores, scored, nil
 }
 
+// CandidateScoresWithCounts reuses the scout's read-only load estimates.
+func (r *loadBalanceRouter) CandidateScoresWithCounts(ctx *types.RoutingContext, pods []*v1.Pod, counts map[string]int64) ([]float64, []bool) {
+	return r.scoreWithCounts(ctx, pods, routeutil.ResolvePods(ctx, r.cache, pods), counts, nil)
+}
+
 // scoreWithCounts scores pods; shared is routeutil.ResolvePods' result for them.
 func (r *loadBalanceRouter) scoreWithCounts(ctx *types.RoutingContext, pods []*v1.Pod, shared *cache.RoutingPods, counts map[string]int64, err error) ([]float64, []bool) {
 	scores := make([]float64, len(pods))
@@ -350,7 +355,7 @@ func (r *loadBalanceRouter) Route(ctx *types.RoutingContext, readyPodList types.
 // with the other pods' estimates.
 func (r *loadBalanceRouter) capacities(pods []*v1.Pod, shared *cache.RoutingPods) []float64 {
 	caps := make([]float64, len(pods))
-	if r.capacityWarmingUp(pods, time.Now()) {
+	if r.capacityWarmingUp(pods, shared, time.Now()) {
 		for i := range caps {
 			caps[i] = 1.0
 		}
@@ -571,7 +576,7 @@ func loadLoadBalanceCapacityWarmup() time.Duration {
 // LatestPodReadySince keeps the per-pod read off the hot path once the whole fleet is warm. It
 // is the newest stamp in the whole cache, so a pod becoming routable for any model sends every
 // call down the per-pod read for one window.
-func (r *loadBalanceRouter) capacityWarmingUp(pods []*v1.Pod, now time.Time) bool {
+func (r *loadBalanceRouter) capacityWarmingUp(pods []*v1.Pod, shared *cache.RoutingPods, now time.Time) bool {
 	window := loadBalanceCapacityWarmup
 	if window <= 0 {
 		return false
@@ -582,6 +587,14 @@ func (r *loadBalanceRouter) capacityWarmingUp(pods []*v1.Pod, now time.Time) boo
 	}
 	nowNanos := now.UnixNano()
 	if latest := provider.LatestPodReadySince(); latest == 0 || time.Duration(nowNanos-latest) >= window {
+		return false
+	}
+	if shared != nil {
+		for i := range pods {
+			if rs := shared.ReadySince(i); rs != 0 && time.Duration(nowNanos-rs) < window {
+				return true
+			}
+		}
 		return false
 	}
 	readySince, err := provider.GetPodsReadySince(pods)

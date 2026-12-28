@@ -928,4 +928,10 @@ func TestLeastRequestTopKRouter_CandidateScoresAppliesRampAdjustment(t *testing.
 	assert.InDelta(t, 32, scores[0], 1, "the ramping pod is charged the warm floor, not 0: %v", scores)
 	assert.Equal(t, float64(32), scores[1])
 	assert.Empty(t, fake.Batches, "the estimate reads no exact counts")
+
+	// Load balance reads the original values from this same scout.
+	counts := fake.GetPodsRunningRequestsApprox(pods)
+	adjusted, _ := router.CandidateScoresWithCounts(nil, pods, counts)
+	assert.Equal(t, scores, adjusted)
+	assert.Zero(t, counts[po2PodKey("podA")])
 }
