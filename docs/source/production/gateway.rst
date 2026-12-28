@@ -344,11 +344,84 @@ What the check does not prove:
   check compares the cache with the API server. A stuck watch on a reachable
   API server could not be reproduced in testing, so the alert above has not
   been seen to fire on one.
-- Reporting unreachable does not change readiness or routing. The replica
-  stays in the Service endpoints and keeps routing on its last known Pod list.
+- Reporting unreachable does not change routing, and does not change
+  readiness unless ``--readiness-follows-discovery`` is set (see below).
+  Without it, the replica stays in the Service endpoints and keeps routing on
+  its last known Pod list.
 
 In standalone mode there is no API server, so no check runs and no discovery
 metric is reported.
+
+Taking a Stale Replica Out of Rotation
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+With ``--readiness-follows-discovery`` (off by default), a replica that cannot
+read from the API server reports the ``gateway-plugin`` gRPC health service
+``NOT_SERVING``, so Kubernetes removes it from the Service endpoints, but only
+while enough of its peers can still read from the API server. If every
+replica is cut off, for example during an API server outage, all of them stay
+ready, because removing them all would fail every request.
+
+.. code-block:: yaml
+
+    containers:
+      - name: gateway-plugin
+        args:
+          - --readiness-follows-discovery
+        readinessProbe:
+          grpc:
+            port: 50052
+            service: gateway-plugin   # the chart and manifests set this
+        livenessProbe:
+          grpc:
+            port: 50052               # liveness stays on the default service
+
+The readiness probe checks ``gateway-plugin``, and the liveness probe the
+default service, so a stale replica leaves rotation without being restarted.
+Without the flag the two services report the same status, so the probe change
+alone changes nothing.
+
+How a replica decides:
+
+- After each discovery check, every replica records itself in Redis as live,
+  and, if the check passed and it is in rotation, as fresh. Scores use the
+  same Redis-corrected clock as the running-requests heartbeat, so clock skew
+  between gateway Pods does not decide who is stale.
+- A replica is live for three check intervals after its last entry, and
+  fresh for one interval less than ``--discovery-unreachable-threshold``
+  after its last passing check started. Replicas check at different moments
+  within each interval, so when every replica is cut off at once, the first
+  to become unreachable already sees no fresh peer and stays in rotation.
+- A replica leaves rotation when ``aibrix_gateway_discovery_unreachable`` is
+  1 and fresh replicas are at least half of the live ones, counting itself as
+  live.
+- It returns after two reachability checks in a row pass, or at once if fewer
+  than half of the live replicas are fresh, or if Redis cannot be read.
+
+With three replicas, one stale replica leaves, while two or three stale
+replicas all stay. With two replicas, one stale replica leaves and the other
+takes all traffic. A single replica never leaves. The chart runs one replica
+by default, so the flag has an effect only with two or more.
+
+``aibrix_gateway_discovery_readiness_withheld`` is 1 while the flag holds a
+replica out of rotation. Each change is logged at the default level with the
+fresh and live counts.
+
+What it does not do:
+
+- It acts on reachability only. A replica whose watch is connected but stuck
+  stays in rotation.
+- It does not change routing on stale data, and it does not help a replica
+  that never synced: the gRPC listener still opens only after the first sync.
+- It relies on Redis. When Redis cannot be read, replicas stay in rotation.
+- Staying ready does not mean every request succeeds during an outage. A
+  request that names no routing strategy also checks the model's HTTPRoute,
+  and once the cached result expires (30 seconds by default,
+  ``AIBRIX_HTTPROUTE_CACHE_TTL``) that check needs the API server, so such
+  requests fail with 503. Requests that name a routing strategy are routed on
+  the last known Pod list.
+- After SIGTERM the health status stays ``NOT_SERVING``; a passing check does
+  not bring it back.
 
 Envoy Proxy
 ~~~~~~~~~~~

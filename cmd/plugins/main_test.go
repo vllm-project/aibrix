@@ -293,6 +293,7 @@ func TestDiscoveryCheckFlags(t *testing.T) {
 		args          []string
 		wantInterval  time.Duration
 		wantThreshold time.Duration
+		wantReadiness bool
 		wantError     string
 	}{
 		{name: "defaults", wantInterval: 10 * time.Second, wantThreshold: 30 * time.Second},
@@ -323,6 +324,15 @@ func TestDiscoveryCheckFlags(t *testing.T) {
 			args:         []string{"--discovery-check-interval=10s", "--discovery-unreachable-threshold=20s"},
 			wantInterval: 10 * time.Second, wantThreshold: 20 * time.Second,
 		},
+		{
+			name: "readiness follows discovery", args: []string{"--readiness-follows-discovery"},
+			wantInterval: 10 * time.Second, wantThreshold: 30 * time.Second, wantReadiness: true,
+		},
+		{
+			name:      "readiness follows discovery without the check",
+			args:      []string{"--readiness-follows-discovery", "--discovery-check-interval=0"},
+			wantError: "--readiness-follows-discovery needs the discovery check",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var options discoveryCheckOptions
@@ -336,6 +346,7 @@ func TestDiscoveryCheckFlags(t *testing.T) {
 			require.NoError(t, options.validate())
 			require.Equal(t, tc.wantInterval, options.interval)
 			require.Equal(t, tc.wantThreshold, options.unreachableThreshold)
+			require.Equal(t, tc.wantReadiness, options.readinessFollowsDiscovery)
 		})
 	}
 }
