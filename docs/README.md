@@ -59,6 +59,23 @@ npm run build
 npm test
 ```
 
-The build writes the site to `website/out/`. Serve this directory at the
-domain root. The checks verify bilingual coverage, search entries, blog
-routes, links, anchors and static assets.
+The build writes the site to `website/out/`. The checks verify bilingual
+coverage, search entries, blog routes, links, anchors and static assets.
+
+## Read the Docs
+
+Read the Docs builds both languages in one static export. The build uses
+the path in `READTHEDOCS_CANONICAL_URL` for the current version or pull
+request preview. Leave it unset to serve the site at the domain root.
+
+To test a versioned build locally, run these commands from `website/`.
+
+```sh
+export READTHEDOCS_CANONICAL_URL=https://aibrix.readthedocs.io/latest/
+npm run build
+npm test
+unset READTHEDOCS_CANONICAL_URL
+```
+
+Mount `out/` at `/latest/` when serving that build. The generated URLs include
+the prefix. Rebuild after changing it.

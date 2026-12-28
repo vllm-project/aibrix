@@ -3,6 +3,7 @@ import { ArrowRight, ArrowUpRight } from "lucide-react";
 import { siGithub } from "simple-icons";
 import { headline } from "../../fonts/headline";
 import { guide } from "../../lib/source";
+import { withBasePath } from "../../lib/urls";
 import { Cluster } from "./cluster";
 import { FeatureIcon } from "./feature-icon";
 
@@ -55,15 +56,15 @@ export function Home({ zh }: { zh: boolean }) {
               {guide(lang, "features/model-serving/multi-engine").data.title} <ArrowUpRight size={14}/>
             </Link>
             <span className="engine-vllm">
-              <img className="on-light" src="/images/vllm-light.png" alt="vLLM"/>
-              <img className="on-dark" src="/images/vllm-dark.png" alt="vLLM"/>
+              <img className="on-light" src={withBasePath("/images/vllm-light.png")} alt="vLLM"/>
+              <img className="on-dark" src={withBasePath("/images/vllm-dark.png")} alt="vLLM"/>
             </span>
-            <img className="engine-sglang" src="/images/sglang.svg" alt="SGLang"/>
+            <img className="engine-sglang" src={withBasePath("/images/sglang.svg")} alt="SGLang"/>
             <span className="engine-nvidia">
-              <img className="on-light" src="/images/nvidia-light.svg" alt="NVIDIA"/>
-              <img className="on-dark" src="/images/nvidia-dark.svg" alt="NVIDIA"/>
+              <img className="on-light" src={withBasePath("/images/nvidia-light.svg")} alt="NVIDIA"/>
+              <img className="on-dark" src={withBasePath("/images/nvidia-dark.svg")} alt="NVIDIA"/>
             </span>
-            <img className="engine-xllm" src="/images/xllm.png" alt="xLLM"/>
+            <img className="engine-xllm" src={withBasePath("/images/xllm.png")} alt="xLLM"/>
           </div>
         </div>
         <section className="wrap features">

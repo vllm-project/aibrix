@@ -6,6 +6,7 @@ import { BackToTop, HeadingLink } from "../../../../components/docs/elements";
 import { components } from "../../../../components/docs/mdx";
 import { CopyPageButton } from "../../../../components/docs/copy-page";
 import { manuals } from "../../../../lib/source";
+import { withBasePath } from "../../../../lib/urls";
 
 type Params = { lang: keyof typeof manuals; slug?: string[] };
 type Props = { params: Promise<Params> };
@@ -42,7 +43,7 @@ export default async function Page({ params }: Props) {
       },
       Card({ title, href }) {
         asMarkdown();
-        return `- [${title}](${href})`;
+        return `- [${title}](${withBasePath(href)})`;
       },
     },
   });

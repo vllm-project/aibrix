@@ -1,0 +1,22 @@
+version: 2
+
+build:
+  os: ubuntu-24.04
+  tools:
+    nodejs: "24"
+  jobs:
+    post_checkout:
+      # Skip unrelated PRs, but rebuild when an included manifest changes.
+      - |
+        if [ "$READTHEDOCS_VERSION_TYPE" = "external" ] &&
+           git diff --quiet origin/main -- docs/ website/ .readthedocs.yaml .github/workflows/docs-build.yml &&
+           ! git diff --no-renames --name-only origin/main -- samples/ observability/monitor/ |
+             grep -rqFf - website/content; then
+          exit 183
+        fi
+    build:
+      html:
+        - cd website && npm ci
+        - cd website && npm run build
+        - mkdir -p "$READTHEDOCS_OUTPUT/html"
+        - cp -R website/out/. "$READTHEDOCS_OUTPUT/html/"

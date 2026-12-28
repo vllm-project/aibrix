@@ -2,6 +2,7 @@ import type { SortedResult } from "fumadocs-core/search";
 import { staticClient } from "fumadocs-core/search/client/orama-static";
 import { create } from "zbsearch";
 import { tokenizer } from "zbsearch/components";
+import { withBasePath } from "./urls.ts";
 
 const { stemmer } = tokenizer.createTokenizer({ language: "english", stemming: true });
 
@@ -13,7 +14,7 @@ export function searchTokenizer(locale: string) {
 
 export function createDocsSearchClient(locale: string, limit?: number) {
   return staticClient({
-    from: `/${locale}/search-index.json`,
+    from: withBasePath(`/${locale}/search-index.json`),
     locale,
     initDB: () => create({ schema: { _: "string" }, components: { tokenizer: searchTokenizer(locale) } }),
     search: {

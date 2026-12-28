@@ -1168,7 +1168,7 @@ func TestHandleRequestBody_ModelRPSNotConsumedOnRoutingFailure(t *testing.T) {
 // TestHandleRequestBody_ModelRPSCountedPerProfile checks that each config profile's
 // requestsPerSecond counts only the requests that resolved to that profile.
 func TestHandleRequestBody_ModelRPSCountedPerProfile(t *testing.T) {
-	// The two-profile example from docs/source/production/model-deployment.rst,
+	// The two-profile example from website/content/docs/en/production/model-deployment.mdx,
 	// without routingStrategy so that no router is needed.
 	twoProfiles := `{"defaultProfile":"default","profiles":{` +
 		`"default":{"requestsPerSecond":100},"batch":{"requestsPerSecond":20}}}`
@@ -1273,7 +1273,7 @@ func TestHandleRequestBody_ModelRPSCountedPerProfile(t *testing.T) {
 
 // TestHandleRequestBody_AsyncVideoJobWithoutRoutingStrategyGetsPinned guards against a
 // regression where POST /v1/videos submitted without a routing-strategy header (the
-// out-of-the-box default, and what the async example in docs/source/features/gateway-routing/omni-video.rst
+// out-of-the-box default, and what the async example in website/content/docs/en/features/gateway-routing/omni-video.mdx
 // uses) fell into the RouterNotSet branch, which never calls SetTargetPod. That left
 // registerVideoJobFromCreateResponse's routerCtx.TargetPod() call (see
 // gateway_video_routing.go) blocking until the request's context was done, and the job

@@ -1,11 +1,12 @@
 import Link from "next/link";
 import { ArrowRight } from "lucide-react";
 import type { Post } from "../../lib/posts";
+import { withBasePath } from "../../lib/urls";
 
 export function Cover({ post }: { post: Post }) {
   return (
     <div className="cover" aria-hidden="true">
-      <img src={post.cover} width="1200" height="675" alt="" />
+      <img src={withBasePath(post.cover)} width="1200" height="675" alt="" />
     </div>
   );
 }
@@ -15,7 +16,7 @@ export function Byline({ post }: { post: Post }) {
     <div className="byline">
       {post.byline && (
         <span>
-          <img src="/images/author-mark.svg" alt="" width="20" />
+          <img src={withBasePath("/images/author-mark.svg")} alt="" width="20" />
           {post.byline}
         </span>
       )}

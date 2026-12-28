@@ -2,6 +2,7 @@ import { replaceSource } from "fumadocs-core/mdx-plugins/stringifier";
 import type { Root } from "mdast";
 import { visit } from "unist-util-visit";
 import type { VFile } from "vfile";
+import { withBasePath } from "./urls";
 
 function excerpt(value: string, meta: string) {
   const lines = value.split(/\r?\n/);
@@ -39,7 +40,29 @@ export function remarkDocs() {
       }
     }
 
-    visit(tree, "code", node => {
+    visit(tree, node => {
+      if (node.type === "link" || node.type === "image" || node.type === "definition") {
+        const original = node.url;
+        node.url = withBasePath(original);
+        if (node.url !== original) {
+          // A linked image can use the same URL twice. Edit this node's own destination.
+          replaceSource(file, node, s => {
+            const markdown = s.stringify(node);
+            const start = markdown.lastIndexOf(original);
+            if (start < 0) throw new Error(`Cannot locate ${original} in ${file.path}`);
+            return markdown.slice(0, start) + node.url + markdown.slice(start + original.length);
+          });
+        }
+      }
+      if (node.type === "mdxJsxFlowElement" || node.type === "mdxJsxTextElement") {
+        for (const attr of node.attributes) {
+          if (attr.type === "mdxJsxAttribute" && typeof attr.value === "string" &&
+              (attr.name === "src" || attr.name === "poster" || (node.name === "a" && attr.name === "href"))) {
+            attr.value = withBasePath(attr.value);
+          }
+        }
+      }
+      if (node.type !== "code") return;
       if (node.meta && /^(lines|start-at)=/.test(node.meta)) {
         node.value = excerpt(node.value, node.meta);
         node.meta = null;

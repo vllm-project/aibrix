@@ -5,16 +5,29 @@ on:
   push:
     # PRs already test against the latest main, so merges don't re-run this.
     branches: [ "release-*" ]
-    paths:
+    paths: &docs-paths
       - 'docs/**'
       - 'website/**'
+      - '.readthedocs.yaml'
       - '.github/workflows/docs-build.yml'
+      # External manifests included by the MDX guides.
+      - 'observability/monitor/*.yaml'
+      - 'samples/adapter/*.yaml'
+      - 'samples/autoscaling/*.yaml'
+      - 'samples/disaggregation/sglang/tp-1p1d.yaml'
+      - 'samples/distributed/fleet-two-node.yaml'
+      - 'samples/heterogeneous/deepseek-coder-7b-v100-podautoscaler.yaml'
+      - 'samples/kvcache/infinistore/*.yaml'
+      - 'samples/kvcache/l1cache/*.yaml'
+      - 'samples/kvcache/profiling/*.yaml'
+      - 'samples/modelclaim/*.yaml'
+      - 'samples/modelwarmup/*.yaml'
+      - 'samples/quickstart/*.yaml'
+      - 'samples/quickstart/vke/*.yaml'
+      - 'samples/vllm-omni/wan2.1-vace-1.3b.yaml'
   pull_request:
     branches: [ "main" ]
-    paths:
-      - 'docs/**'
-      - 'website/**'
-      - '.github/workflows/docs-build.yml'
+    paths: *docs-paths
 
 # Cancel superseded pull-request runs so the newest push starts first.
 concurrency:
@@ -41,3 +54,7 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm test
+      - name: Verify the versioned Read the Docs export
+        env:
+          READTHEDOCS_CANONICAL_URL: https://aibrix.readthedocs.io/latest/
+        run: npm run build && npm test

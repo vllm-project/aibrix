@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { localizedPath } from "../../../../lib/language";
+import { withBasePath } from "../../../../lib/urls";
 import { ArrowLeft } from "lucide-react";
 import { components } from "../../../../components/docs/mdx";
 import { journal } from "../../../../lib/posts";
@@ -22,10 +22,11 @@ export default async function Article({ params }: Props) {
   const post = posts[index];
   const next = posts[index + 1];
   const Body = post.body;
+  const englishDocs = withBasePath("/en/docs/");
   const articleComponents = {
     ...components,
     a: ({ href, ...props }: React.ComponentProps<"a">) => (
-      <a {...props} href={href?.startsWith("/en/docs/") ? localizedPath(href, lang) : href} />
+      <a {...props} href={href?.startsWith(englishDocs) ? href.replace(englishDocs, withBasePath(`/${lang}/docs/`)) : href} />
     ),
   };
   return (

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { globSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { createDocsSearchClient } from "../lib/search.ts";
+import { basePath } from "../lib/urls.ts";
 import { copyText } from "../lib/copy-text.ts";
 
 const read = (path: string) => readFileSync(path, "utf8");
@@ -10,7 +11,10 @@ const files = new Set(globSync("**/*", { cwd: "out", withFileTypes: true })
 
 // Exercise the exported Fumadocs databases through the same client as the browser.
 test("both languages publish every guide and blog article", async t => {
-  t.mock.method(globalThis, "fetch", async (path: string) => new Response(read("out" + path)));
+  t.mock.method(globalThis, "fetch", async (path: string) => {
+    assert.ok(path.startsWith(basePath + "/"), path);
+    return new Response(read("out" + path.slice(basePath.length)));
+  });
   const paths = (lang: string) => globSync("**/*.mdx", { cwd: "content/docs/" + lang }).sort();
   const guides = paths("en");
   assert.ok(guides.length);
@@ -45,7 +49,8 @@ test("internal links, anchors and assets resolve in the static export", () => {
   for (const file of files) {
     if (!file.endsWith("/index.html")) continue;
     const route = file.slice(3, -"index.html".length);
-    const html = read(file).replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, "");
+    const source = read(file);
+    const html = source.replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, "");
     const lang = route.startsWith("/zh/") ? "zh-CN" : "en";
     assert.ok(html.includes(`<html lang="${lang}"`), route);
     if (/^\/(en|zh)\/docs\//.test(route)) {
@@ -55,15 +60,16 @@ test("internal links, anchors and assets resolve in the static export", () => {
       }
     }
     anchors.set(route, new Set(Array.from(html.matchAll(/\sid="([^"]+)"/g), m => m[1])));
-    for (const [, target] of html.matchAll(/<(?:a|img|video|source|link)\b[^>]*?\s(?:href|src)="([^"]+)"/g)) {
-      const url = new URL(target, "https://site.test" + route);
+    for (const [, target] of source.matchAll(/<(?:a|img|video|source|link|script)\b[^>]*?\s(?:href|src)="([^"]+)"/g)) {
+      const url = new URL(target, "https://site.test" + basePath + route);
       if (url.origin === "https://site.test") links.push([route, url]);
     }
   }
   assert.ok(links.length);
   const broken = new Set();
   for (const [from, url] of links) {
-    const path = decodeURIComponent(url.pathname);
+    assert.ok(url.pathname.startsWith(basePath + "/"), `${from} -> ${url.pathname}`);
+    const path = decodeURIComponent(url.pathname.slice(basePath.length));
     if (/^\/(en|zh)\/blog\//.test(from) && /^\/(en|zh)\/docs\//.test(path)) {
       assert.equal(path.split("/")[1], from.split("/")[1], `${from} -> ${path}`);
     }

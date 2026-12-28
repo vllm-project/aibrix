@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { renderToMarkdown } from "fumadocs-core/server";
 import { createSearchAPI } from "fumadocs-core/search/server";
 import { register } from "fumadocs-mdx/node";
+import { basePath } from "../lib/urls.ts";
 import { createDocsSearchClient, resultRows, searchTokenizer } from "../lib/search.ts";
 
 register();
@@ -24,6 +26,14 @@ test("MDX renders equations, heading IDs, line numbers and highlighted code", ()
   }
 });
 
+test("linked images keep the deployment prefix in HTML and copied Markdown", async () => {
+  const path = basePath + "/images/guide.png";
+  const html = renderToStaticMarkup(createElement(guide.default));
+  assert.ok(html.includes(`href="${path}"`) && html.includes(`src="${path}"`));
+  const markdown = await renderToMarkdown(createElement(guide._markdown));
+  assert.ok(markdown.includes(`[![Diagram](${path})](${path})`));
+});
+
 test("search matches word forms, commands and YAML excerpts in the selected language", async t => {
   const indexes = new Map<string, string>();
   t.mock.method(globalThis, "fetch", async (path: string) => new Response(indexes.get(path)));
@@ -41,7 +51,7 @@ test("search matches word forms, commands and YAML excerpts in the selected lang
         },
       ],
     });
-    indexes.set(`/${lang}/search-index.json`, await (await api.staticGET()).text());
+    indexes.set(`${basePath}/${lang}/search-index.json`, await (await api.staticGET()).text());
 
     const client = createDocsSearchClient(lang);
     for (const [term, excerpt] of [
