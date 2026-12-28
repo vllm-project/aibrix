@@ -33,9 +33,6 @@ jobs:
         working-directory: website
     steps:
       - uses: actions/checkout@v6
-        with:
-          # Contributor numbering and profiles use the complete commit history.
-          fetch-depth: 0
       - uses: actions/setup-node@v6
         with:
           node-version: 24
@@ -43,6 +40,4 @@ jobs:
           cache-dependency-path: website/package-lock.json
       - run: npm ci
       - run: npm run build
-        env:
-          GH_TOKEN: ${{ github.token }}
       - run: npm test

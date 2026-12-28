@@ -1,4 +1,3 @@
-/* Blog and contributor pages share the same reading width and display type. */
 .publication {
   margin: auto;
   width: min(1080px, 88%);

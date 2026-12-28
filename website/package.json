@@ -2,9 +2,8 @@
   "name": "aibrix-website-preview",
   "private": true,
   "scripts": {
-    "contributors": "node scripts/contributors.ts",
-    "dev": "npm run contributors && next dev --webpack",
-    "build": "npm run contributors && next build --webpack",
+    "dev": "next dev --webpack",
+    "build": "next build --webpack",
     "test": "node --test tests/*.test.ts"
   },
   "dependencies": {

@@ -35,7 +35,6 @@ export function Footer({ lang, intro }: { lang: "en" | "zh"; intro: string }) {
         {
           title: zh ? "社区" : "Community",
           links: [
-            { label: zh ? "贡献者" : "Contributors", href: `/${lang}/contributor/` },
             { label: zh ? "贡献指南" : "Contributing", href: docs + "community/contribution/" },
             { label: "Slack", href: "https://vllm-dev.slack.com/archives/C08EQ883CSV" },
           ],

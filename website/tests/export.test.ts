@@ -39,20 +39,6 @@ test("copying a shell transcript keeps commands, variables and continuation line
   assert.equal(copyText('export HOST="$(hostname)"\necho "$HOST"\n'), 'export HOST="$(hostname)"\necho "$HOST"');
 });
 
-test("contributor numbers and first commits match the registry in the exported build", () => {
-  const registry = JSON.parse(read("data/contributors.json"));
-  const { revision, directory } = JSON.parse(read(".generated/people.json"));
-  assert.ok(directory.length);
-  for (const { id, serial, firstCommit } of directory) {
-    assert.match(serial, /^\d{4,}$/);
-    assert.deepEqual(registry[Number(serial) - 1], { id, firstCommit });
-  }
-  for (const lang of ["en", "zh"]) {
-    const html = read(`out/${lang}/contributor/index.html`);
-    assert.ok(html.includes(`https://github.com/vllm-project/aibrix/commit/${revision}`));
-  }
-});
-
 test("internal links, anchors and assets resolve in the static export", () => {
   const anchors = new Map<string, Set<string>>();
   const links: [string, URL][] = [];

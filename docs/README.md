@@ -39,16 +39,7 @@ in this repository.
 
 ## Local preview and verification
 
-Use Node.js 24, npm, a full Git checkout and an authenticated GitHub CLI.
-CI uses a read-only `GH_TOKEN`. Each build resolves the latest commit on
-`vllm-project/aibrix`'s `main` branch and fetches missing Git history.
-The first page of authors is always refreshed. Older commit associations
-are cached in `website/.generated/` for up to 24 hours.
-
-Keep [the contributor registry](../website/data/contributors.json) in its
-original order. Each row reserves a card number and records the GitHub user
-ID and first commit used to draw the card. Commit newly appended rows with
-your changes so clean builds retain those assignments. CI does not push them.
+Use Node.js 24 and npm.
 
 The browser loads the GitHub star count from Shields.io once per page session.
 

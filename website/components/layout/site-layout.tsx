@@ -9,7 +9,6 @@ import { Footer } from "./footer";
 import { Wordmark } from "./wordmark";
 import { ThemeSwitch } from "./theme";
 import { GitHubLink } from "./github";
-import { FestiveToggle } from "../contributors/festive/toggle";
 
 const Search = lazy(() => import("./search"));
 
@@ -79,10 +78,6 @@ export function Site({children, intros}: {children: ReactNode; intros: Record<"e
           {text:zh ? "文档" : "Docs", url:docs, active:benchmark ? "none" : "nested-url"},
           {text:zh ? "基准测试" : "Benchmarks", url:docs+"features/benchmark/brixbench/"},
           {text:zh ? "博客" : "Blog", url:`/${lang}/blog/`, active:"nested-url"},
-          {text:zh ? "贡献者" : "Contributors", url:`/${lang}/contributor/`, active:"nested-url"},
-          ...(path.startsWith(`/${lang}/contributor`) ? [
-            {type:"custom" as const, secondary:true, children:<FestiveToggle lang={lang}/>},
-          ] : []),
           {type:"custom",secondary:true,children:<GitHubLink/>},
         ]}>
         {children}
