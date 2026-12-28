@@ -10,7 +10,6 @@ on:
       - 'website/**'
       - '.readthedocs.yaml'
       - '.github/workflows/docs-build.yml'
-      # External manifests included by the MDX guides.
       - 'samples/**/*.yaml'
       - 'observability/monitor/*.yaml'
   pull_request:
