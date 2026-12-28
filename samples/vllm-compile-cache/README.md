@@ -172,26 +172,30 @@ below) or explicitly delete the previous Job first
 (`kubectl delete job vllm-compile-cache-seed-e9bf8c47`):
 
 ```sh
-# 1. Seed the new versioned key with a fresh Job name (e.g. NEW_KEY=qwen35-4b-l4-v0.35.0-new12345).
+# Seed the new versioned key with a fresh Job name, then roll out the Deployment.
 # If the upgrade also changes the model, image, or vllm serve flags, update those
 # fields in both manifests first before substituting the key and Job name below.
 OLD_KEY="qwen35-4b-l4-v0.35.0-e9bf8c47"
 NEW_KEY="qwen35-4b-l4-v0.35.0-new12345"
 NEW_HASH="new12345"
 
+# Chain with && so the Deployment is updated only after the seed Job succeeds.
 sed -e "s/vllm-compile-cache-seed-e9bf8c47/vllm-compile-cache-seed-${NEW_HASH}/g" \
     -e "s/${OLD_KEY}/${NEW_KEY}/g" \
-    samples/vllm-compile-cache/seed-job.yaml | kubectl apply -f -
-kubectl wait --for=condition=Complete --timeout=900s "job/vllm-compile-cache-seed-${NEW_HASH}"
-
-# 2. Roll out the Deployment to the new immutable key (zero downtime with a spare GPU)
+    samples/vllm-compile-cache/seed-job.yaml | kubectl apply -f - && \
+kubectl wait --for=condition=Complete --timeout=900s "job/vllm-compile-cache-seed-${NEW_HASH}" && \
 sed "s/${OLD_KEY}/${NEW_KEY}/g" \
-    samples/vllm-compile-cache/deployment.yaml | kubectl apply -f -
+    samples/vllm-compile-cache/deployment.yaml | kubectl apply -f - && \
 kubectl rollout status deployment/qwen35-4b-vllm-cached
 ```
 
-To roll back immediately, re-apply `deployment.yaml` pointing back to
-`$OLD_KEY`, and prune unused `<cache-key>` directories offline.
+If seeding fails or times out, the `&&` chain stops before updating the
+Deployment, so existing replicas keep serving `$OLD_KEY` with zero downtime.
+Inspect `kubectl logs "job/vllm-compile-cache-seed-${NEW_HASH}"`, delete the
+failed Job (`kubectl delete job "vllm-compile-cache-seed-${NEW_HASH}" --ignore-not-found`),
+and retry with a fresh `<cache-key>` and Job name. To roll back after a
+rollout, re-apply `deployment.yaml` pointing back to `$OLD_KEY`, and prune
+unused `<cache-key>` directories offline.
 
 ### Single-GPU cluster upgrade (with brief downtime)
 
@@ -205,29 +209,42 @@ OLD_KEY="qwen35-4b-l4-v0.35.0-e9bf8c47"
 NEW_KEY="qwen35-4b-l4-v0.35.0-new12345"
 NEW_HASH="new12345"
 
-kubectl scale deployment/qwen35-4b-vllm-cached --replicas=0
-kubectl wait --for=delete pod -l model.aibrix.ai/name=qwen35-4b --timeout=120s
-
-# Seed the new versioned key (unique Job name avoids colliding with the previous Job)
+# Chain with && so the Deployment is updated only after the seed Job succeeds.
+kubectl scale deployment/qwen35-4b-vllm-cached --replicas=0 && \
+kubectl wait --for=delete pod -l model.aibrix.ai/name=qwen35-4b --timeout=120s && \
 sed -e "s/vllm-compile-cache-seed-e9bf8c47/vllm-compile-cache-seed-${NEW_HASH}/g" \
     -e "s/${OLD_KEY}/${NEW_KEY}/g" \
-    samples/vllm-compile-cache/seed-job.yaml | kubectl apply -f -
-kubectl wait --for=condition=Complete --timeout=900s "job/vllm-compile-cache-seed-${NEW_HASH}"
-
-# Apply the updated Deployment (which sets the new key and restores replicas: 1)
+    samples/vllm-compile-cache/seed-job.yaml | kubectl apply -f - && \
+kubectl wait --for=condition=Complete --timeout=900s "job/vllm-compile-cache-seed-${NEW_HASH}" && \
 sed "s/${OLD_KEY}/${NEW_KEY}/g" \
-    samples/vllm-compile-cache/deployment.yaml | kubectl apply -f -
+    samples/vllm-compile-cache/deployment.yaml | kubectl apply -f - && \
 kubectl rollout status deployment/qwen35-4b-vllm-cached
 ```
+
+If seeding fails or times out after the Deployment was scaled down, the `&&`
+chain prevents applying the new manifest so the Deployment still points at
+`$OLD_KEY`. Delete the failed or timed-out Job first to release the single GPU,
+then scale the previous Deployment back up:
+
+```sh
+kubectl logs "job/vllm-compile-cache-seed-${NEW_HASH}"
+kubectl delete job "vllm-compile-cache-seed-${NEW_HASH}" --ignore-not-found
+kubectl scale deployment/qwen35-4b-vllm-cached --replicas=1
+kubectl rollout status deployment/qwen35-4b-vllm-cached
+```
+
+Once the root cause is resolved, retry the upgrade with a fresh `<cache-key>`
+and Job name so the new seed does not collide with the incomplete directory.
 
 ## Operational notes
 
 - **`VLLM_ENABLE_STARTUP_PLAN` behavior**: Available in vLLM `v0.35.0+` (opt-in
-  toggle). If a replica's available GPU memory baseline or startup fingerprint
-  differs from the recorded plan, vLLM falls back to `profile_run` while still
-  reusing the Triton/Inductor/FlashInfer kernel caches. You can set
-  `VLLM_ENABLE_STARTUP_PLAN="0"` to reuse only the JIT compile caches without
-  startup plans.
+  toggle). If the startup fingerprint differs or a replica's available GPU
+  memory is below the recorded free-memory baseline, vLLM falls back to
+  `profile_run` while still reusing the Triton/Inductor/FlashInfer kernel
+  caches; higher available GPU memory still permits reuse when the fingerprint
+  matches. You can set `VLLM_ENABLE_STARTUP_PLAN="0"` to reuse only the JIT
+  compile caches without startup plans.
 - **Pairing with pre-warmed model weights**: Replace `Qwen/Qwen3.5-4B` in both
   manifests with a read-only model path prepared by
   [`ModelWarmup`](../modelwarmup/README.md) (for example, `/models/Qwen3.5-4B`

@@ -101,8 +101,20 @@ spec:
           PY
 
           # Gracefully stop vllm so startup_plan and compiled kernels flush cleanly.
+          # Accept only expected graceful shutdown statuses (0 or 143/SIGTERM) so
+          # unexpected shutdown failures never publish .cache-ready.
           kill -TERM "$VLLM_PID"
-          wait "$VLLM_PID" || true
+          VLLM_EXIT=0
+          wait "$VLLM_PID" || VLLM_EXIT=$?
+          case "$VLLM_EXIT" in
+            0|143)
+              echo "vllm serve exited cleanly on SIGTERM (status $VLLM_EXIT)."
+              ;;
+            *)
+              echo "ERROR: vllm serve exited with unexpected status $VLLM_EXIT during shutdown" >&2
+              exit 1
+              ;;
+          esac
 
           if [ "${VLLM_ENABLE_STARTUP_PLAN:-0}" = "1" ]; then
             if ! ls "$VLLM_CACHE_ROOT"/startup_plan/startup_plan_*.json >/dev/null 2>&1; then
