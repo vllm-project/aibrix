@@ -436,6 +436,30 @@ func (s *SyncPrefixHashTable) MatchPrefixWithCacheSalt(modelName string, loraID 
 	return prefixMatchPods, prefixHashes
 }
 
+// MessagePack keeps binary prompt embeddings distinct from string cache salts.
+func encodeExtraKeys(event BlockStored) ([][]byte, error) {
+	var result [][]byte
+	n := min(len(event.ExtraKeys), len(event.BlockHashes))
+	for i, keys := range event.ExtraKeys[:n] {
+		// vLLM lists the adapter first. Its name already scopes the index.
+		if event.LoraName != "" && len(keys) > 0 && keys[0] == event.LoraName {
+			keys = keys[1:]
+		}
+		if len(keys) == 0 {
+			continue
+		}
+		encoded, err := msgpack.Marshal(keys)
+		if err != nil {
+			return nil, fmt.Errorf("encode extra keys of engine block %d: %w", event.BlockHashes[i], err)
+		}
+		if result == nil {
+			result = make([][]byte, n)
+		}
+		result[i] = encoded
+	}
+	return result, nil
+}
+
 // ProcessBlockStored handles BlockStored events
 func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 	// Validate input
@@ -450,23 +474,10 @@ func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 		return fmt.Errorf("block hashes and tokens length mismatch: %d vs %d", len(event.BlockHashes), len(event.Tokens))
 	}
 
-	// Validate before creating a context or changing its block size. MessagePack
-	// keeps binary prompt embeddings distinct from string cache salts.
-	var encodedExtraKeys [][]byte
-	n := min(len(event.ExtraKeys), len(event.BlockHashes))
-	for i := 0; i < n; i++ {
-		keys := blockExtraKeys(event, i)
-		if len(keys) == 0 {
-			continue
-		}
-		encoded, err := msgpack.Marshal(keys)
-		if err != nil {
-			return fmt.Errorf("encode extra keys of engine block %d: %w", event.BlockHashes[i], err)
-		}
-		if encodedExtraKeys == nil {
-			encodedExtraKeys = make([][]byte, n)
-		}
-		encodedExtraKeys[i] = encoded
+	// Reject the entire event before creating a context or changing its block size.
+	encodedExtraKeys, err := encodeExtraKeys(event)
+	if err != nil {
+		return err
 	}
 
 	ctx := ModelContext{
@@ -549,11 +560,15 @@ func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 			continue
 		}
 
-		// Compute AIBrix hash
+		// The tokens-only chain diverges at the first block with extra keys.
 		blockTokens := s.getBlockTokens(event, i)
-		aibrixHash, tokenHash := s.chainHashes(parentAibrixHash, parentTokenHash, blockTokens)
+		aibrixHash := s.computeHash(parentAibrixHash, blockTokens)
+		tokenHash := aibrixHash
+		if parentTokenHash != parentAibrixHash {
+			tokenHash = s.computeHash(parentTokenHash, blockTokens)
+		}
 		if i < len(encodedExtraKeys) && encodedExtraKeys[i] != nil {
-			aibrixHash = s.computeExtraKeysHash(aibrixHash, encodedExtraKeys[i])
+			aibrixHash = s.computeHash(aibrixHash, encodedExtraKeys[i])
 		}
 		parentAibrixHash, parentTokenHash = aibrixHash, tokenHash
 
@@ -1018,7 +1033,7 @@ func (s *SyncPrefixHashTable) prefixHashes(tokens []byte, blockSize int, cacheSa
 		currentHash := digest.Sum64()
 		if i == 0 && cacheSalt != "" {
 			encoded, _ := msgpack.Marshal([]interface{}{cacheSalt}) // a string always encodes
-			currentHash = s.computeExtraKeysHash(currentHash, encoded)
+			currentHash = s.computeHash(currentHash, encoded)
 		}
 		prefixHashes = append(prefixHashes, currentHash)
 
@@ -1067,50 +1082,13 @@ func (s *SyncPrefixHashTable) getOrCreateContextData(ctx ModelContext) *ContextD
 	return actual.(*ContextData)
 }
 
-// computeHash computes hash given parent hash and tokens
-func (s *SyncPrefixHashTable) computeHash(parentHash uint64, blockTokens []byte) uint64 {
+// computeHash extends a prefix hash with block tokens or encoded extra keys.
+func (s *SyncPrefixHashTable) computeHash(parentHash uint64, data []byte) uint64 {
 	digest := xxhash.NewWithSeed(s.seed)
 	var parentHashBytes [8]byte
 	binary.LittleEndian.PutUint64(parentHashBytes[:], parentHash)
 	_, _ = digest.Write(parentHashBytes[:])
-	_, _ = digest.Write(blockTokens)
-	return digest.Sum64()
-}
-
-// chainHashes hashes a block's tokens onto both parent chains, the index's and
-// the tokens-only one, which part at the first block with extra keys.
-func (s *SyncPrefixHashTable) chainHashes(parentHash, parentTokenHash uint64, blockTokens []byte) (uint64, uint64) {
-	hash := s.computeHash(parentHash, blockTokens)
-	if parentTokenHash == parentHash {
-		return hash, hash
-	}
-	return hash, s.computeHash(parentTokenHash, blockTokens)
-}
-
-// blockExtraKeys returns the inputs the engine hashed into block i besides its
-// tokens, without the adapter name (vLLM lists it first): adapter blocks are
-// already indexed in their own context.
-func blockExtraKeys(event BlockStored, i int) []interface{} {
-	if i >= len(event.ExtraKeys) {
-		return nil
-	}
-	keys := event.ExtraKeys[i]
-	if event.LoraName != "" && len(keys) > 0 && keys[0] == event.LoraName {
-		keys = keys[1:]
-	}
-	return keys
-}
-
-// computeExtraKeysHash folds a block's MessagePack-encoded extra keys into its hash, so
-// blocks the engine keyed by a multimodal item, cache_salt or prompt embeds are
-// not found by tokens alone. Later blocks chain from the result, as they do in
-// the engine.
-func (s *SyncPrefixHashTable) computeExtraKeysHash(blockHash uint64, encodedExtraKeys []byte) uint64 {
-	digest := xxhash.NewWithSeed(s.seed)
-	var blockHashBytes [8]byte
-	binary.LittleEndian.PutUint64(blockHashBytes[:], blockHash)
-	_, _ = digest.Write(blockHashBytes[:])
-	_, _ = digest.Write(encodedExtraKeys)
+	_, _ = digest.Write(data)
 	return digest.Sum64()
 }
 
