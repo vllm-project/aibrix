@@ -912,7 +912,7 @@ func TestBuildErrorResponseWithBody(t *testing.T) {
 	headers := immResp.GetHeaders().GetSetHeaders()
 	hasJSON, hasHeader := false, false
 	for _, h := range headers {
-		if h.Header.Key == "Content-Type" && h.Header.Value == "application/json" {
+		if h.Header.Key == "Content-Type" && string(h.Header.RawValue) == "application/json" {
 			hasJSON = true
 		}
 		if h.Header.Key == "x-upstream-error" {
