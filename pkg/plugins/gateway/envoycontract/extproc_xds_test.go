@@ -94,6 +94,8 @@ type xdsRoute struct {
 type generatedXDS struct {
 	filters map[string]xdsHTTPFilter // keyed by filter name, in no particular order
 	routes  []xdsRoute               // in the order Envoy evaluates them
+	// removedHeaders are the request headers Envoy drops before routing.
+	removedHeaders []string
 }
 
 func loadGeneratedXDS(t *testing.T) generatedXDS {
@@ -112,7 +114,14 @@ func loadGeneratedXDS(t *testing.T) generatedXDS {
 							DefaultFilterChain struct {
 								Filters []struct {
 									TypedConfig struct {
-										HTTPFilters []xdsHTTPFilter `json:"httpFilters"`
+										HTTPFilters          []xdsHTTPFilter `json:"httpFilters"`
+										EarlyHeaderMutations []struct {
+											TypedConfig struct {
+												Mutations []struct {
+													Remove string `json:"remove"`
+												} `json:"mutations"`
+											} `json:"typedConfig"`
+										} `json:"earlyHeaderMutationExtensions"`
 									} `json:"typedConfig"`
 								} `json:"filters"`
 							} `json:"defaultFilterChain"`
@@ -140,6 +149,11 @@ func loadGeneratedXDS(t *testing.T) generatedXDS {
 				for _, filter := range listener.ActiveState.Listener.DefaultFilterChain.Filters {
 					for _, httpFilter := range filter.TypedConfig.HTTPFilters {
 						parsed.filters[httpFilter.Name] = httpFilter
+					}
+					for _, extension := range filter.TypedConfig.EarlyHeaderMutations {
+						for _, mutation := range extension.TypedConfig.Mutations {
+							parsed.removedHeaders = append(parsed.removedHeaders, mutation.Remove)
+						}
 					}
 				}
 			}
@@ -413,6 +427,15 @@ func TestGeneratedXDS_MetadataBypassesExtProc(t *testing.T) {
 			t.Fatalf("metadata path %q has no generated route", path)
 		})
 	}
+}
+
+// TestGeneratedXDS_StripsClientTargetPodHeader checks that Envoy Gateway turns
+// the ClientTrafficPolicy's earlyRequestHeaders into a removal that runs before
+// routing. original_destination_cluster connects to whatever address target-pod
+// holds, so a client-sent value must never reach it.
+func TestGeneratedXDS_StripsClientTargetPodHeader(t *testing.T) {
+	xds := loadGeneratedXDS(t)
+	assert.Contains(t, xds.removedHeaders, gateway.HeaderTargetPod)
 }
 
 func TestGeneratedXDS_ExternalRequestIDPreservationStaysDisabled(t *testing.T) {
