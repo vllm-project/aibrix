@@ -25,8 +25,8 @@ import (
 // has no such metric.
 func GetPodModelMetricsSimpleValue(cache cache.Cache, podname, namespace, modelname, metricname string) float64 {
 	metricValue, err := cache.GetMetricValueByPodModel(podname, namespace, modelname, metricname)
-	if err != nil {
-		metricValue = &metrics.SimpleMetricValue{Value: 0}
+	if err != nil || metricValue == nil {
+		return 0
 	}
 
 	return metricValue.GetSimpleValue()

@@ -506,6 +506,102 @@ func Test_ValidateRequestBody(t *testing.T) {
 	}
 }
 
+func Test_ValidateRequestBody_StreamKeyCaseSensitivity(t *testing.T) {
+	// The engines read request fields case-sensitively. A key such as "Stream" or
+	// "Include_Usage" is ignored by the engine, so the gateway must not let it turn on
+	// its SSE path or satisfy the include_usage check: otherwise a JSON reply is parsed
+	// as SSE (or a stream is accepted without usage) and the request escapes TPM metering.
+	testCases := []struct {
+		message     string
+		requestPath string
+		requestBody []byte
+		user        utils.User
+		model       string
+		stream      bool
+		statusCode  envoyTypePb.StatusCode
+	}{
+		{
+			message:     "/v1/chat/completions does not treat \"Stream\" as streaming",
+			requestPath: PathChatCompletions,
+			user:        utils.User{Tpm: 1},
+			requestBody: []byte(`{"model": "llama2-7b", "messages": [{"role": "user", "content": "hi"}], "Stream": true, "Stream_Options": {"include_usage": true}}`),
+			model:       "llama2-7b",
+			statusCode:  envoyTypePb.StatusCode_OK,
+		},
+		{
+			message:     "/v1/chat/completions requires lowercase include_usage for a TPM-limited user",
+			requestPath: PathChatCompletions,
+			user:        utils.User{Tpm: 1},
+			requestBody: []byte(`{"model": "llama2-7b", "messages": [{"role": "user", "content": "hi"}], "stream": true, "stream_options": {"Include_Usage": true}}`),
+			statusCode:  envoyTypePb.StatusCode_BadRequest,
+		},
+		{
+			message:     "/v1/chat/completions exact lowercase stream wins over a later case variant",
+			requestPath: PathChatCompletions,
+			user:        utils.User{Tpm: 1},
+			requestBody: []byte(`{"model": "llama2-7b", "messages": [{"role": "user", "content": "hi"}], "stream": true, "stream_options": {"include_usage": true}, "Stream": false}`),
+			model:       "llama2-7b",
+			stream:      true,
+			statusCode:  envoyTypePb.StatusCode_OK,
+		},
+		{
+			message:     "/v1/completions does not treat \"STREAM\" as streaming",
+			requestPath: PathCompletions,
+			user:        utils.User{Tpm: 1},
+			requestBody: []byte(`{"model": "llama2-7b", "prompt": "hi", "STREAM": true, "STREAM_OPTIONS": {"include_usage": true}}`),
+			model:       "llama2-7b",
+			statusCode:  envoyTypePb.StatusCode_OK,
+		},
+		{
+			message:     "/v1/completions requires lowercase include_usage for a TPM-limited user",
+			requestPath: PathCompletions,
+			user:        utils.User{Tpm: 1},
+			requestBody: []byte(`{"model": "llama2-7b", "prompt": "hi", "stream": true, "stream_options": {"Include_Usage": true}}`),
+			statusCode:  envoyTypePb.StatusCode_BadRequest,
+		},
+		{
+			message:     "/v1/messages does not treat \"Stream\" as streaming",
+			requestPath: PathMessages,
+			user:        utils.User{Tpm: 1},
+			requestBody: []byte(`{"model": "claude-3", "messages": [{"role": "user", "content": "hi"}], "Stream": true}`),
+			model:       "claude-3",
+			statusCode:  envoyTypePb.StatusCode_OK,
+		},
+		{
+			message:     "/v1/responses does not treat \"Stream\" as streaming",
+			requestPath: PathResponses,
+			user:        utils.User{Tpm: 1},
+			requestBody: []byte(`{"model": "llama2-7b", "input": "hi", "Stream": true}`),
+			model:       "llama2-7b",
+			statusCode:  envoyTypePb.StatusCode_OK,
+		},
+		{
+			message:     "/v1/chat/completions lowercase stream and include_usage still stream",
+			requestPath: PathChatCompletions,
+			user:        utils.User{Tpm: 1},
+			requestBody: []byte(`{"model": "llama2-7b", "messages": [{"role": "user", "content": "hi"}], "stream": true, "stream_options": {"include_usage": true}}`),
+			model:       "llama2-7b",
+			stream:      true,
+			statusCode:  envoyTypePb.StatusCode_OK,
+		},
+	}
+
+	for _, tt := range testCases {
+		t.Run(tt.message, func(t *testing.T) {
+			model, stream, errRes := validateRequestBody("request-id", tt.requestPath, tt.requestBody, tt.user)
+			if tt.statusCode == envoyTypePb.StatusCode_OK {
+				assert.Nil(t, errRes, tt.message)
+				assert.Equal(t, tt.model, model, tt.message)
+				assert.Equal(t, tt.stream, stream, tt.message)
+				return
+			}
+			if assert.NotNil(t, errRes, tt.message) {
+				assert.Equal(t, tt.statusCode, errRes.GetImmediateResponse().GetStatus().GetCode(), tt.message)
+			}
+		})
+	}
+}
+
 func Test_ValidateRequestBody_Embeddings(t *testing.T) {
 	testCases := []struct {
 		message     string
@@ -3298,6 +3394,99 @@ func TestValidateRequestBodyWithMeta_NAndBestOf(t *testing.T) {
 	}
 }
 
+// Every endpoint whose JSON body the gateway parses reads cache_salt in that parse, and tells a
+// request without one ("") from a body that is not parsed (nil).
+func TestValidateRequestBodyWithMeta_CacheSalt(t *testing.T) {
+	salt := func(s string) *string { return &s }
+	for _, ep := range []struct{ path, fields string }{
+		{PathChatCompletions, `"messages":[{"role":"user","content":"hi"}]`},
+		{PathChatCompletionsBatch, `"messages":[[{"role":"user","content":"hi"}]]`},
+		{PathMessages, `"messages":[{"role":"user","content":"hi"}]`},
+		{PathMessagesCountTokens, `"messages":[{"role":"user","content":"hi"}]`},
+		{PathCompletions, `"prompt":"hi"`},
+		{PathResponses, `"input":"hi"`},
+		{PathEmbeddings, `"input":"hi"`},
+		{PathEmbeddings, `"input":[{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]`},
+		{PathRerank, `"query":"hi","documents":["a"]`},
+		{PathClassify, `"input":"hi"`},
+		{PathNativeClassify, `"input":"hi"`},
+		{PathDecisions, `"input":"hi","questions":[{"id":"q"}]`},
+		{PathSystemOne, `"state":"hi","questions":{"q":{}}`},
+		{PathScore, `"query":"hi","items":["a"]`},
+		{PathTokenize, `"prompt":"hi"`},
+		{PathPooling, `"input":"hi"`},
+		{PathAudioSpeech, `"input":"hi"`},
+		{PathAudioSpeechBatch, `"items":[{"input":"hi"}]`},
+		{PathAudioGenerate, `"input":"hi"`},
+	} {
+		for _, tc := range []struct{ extra, want string }{
+			{``, ""},
+			{`,"cache_salt":"tenant-a"`, "tenant-a"},
+			{`,"cache_salt": "caf\u00e9 \"a\"" `, `café "a"`},
+			{`,"cache_salt":""`, ""},
+			{`,"metadata":{"cache_salt":"nested"}`, ""},
+			// Left to the engine to judge, not rejected here.
+			{`,"cache_salt":null`, ""},
+			{`,"cache_salt":42`, ""},
+			{`,"cache_salt":["tenant-a","tenant-b"]`, ""},
+		} {
+			body := []byte(`{"model":"m1",` + ep.fields + tc.extra + `}`)
+			_, _, meta, errRes := validateRequestBodyWithMeta("req-salt", ep.path, body, utils.User{})
+			require.Nil(t, errRes, "%s %s", ep.path, body)
+			clear(body) // the salt must not alias the body
+			require.Equal(t, salt(tc.want), meta.cacheSalt, "%s %s %s", ep.path, ep.fields, tc.extra)
+		}
+	}
+
+	// Engines take no cache_salt for images and video, so one is not read but still settled.
+	for _, path := range []string{PathImagesGenerations, PathVideoGenerations} {
+		_, _, meta, errRes := validateRequestBodyWithMeta("req-salt", path, []byte(`{"model":"m1","prompt":"hi","cache_salt":"tenant-a"}`), utils.User{})
+		require.Nil(t, errRes, path)
+		require.Equal(t, salt(""), meta.cacheSalt, path)
+	}
+
+	// The body of a voice upload is not parsed.
+	_, _, meta, errRes := validateRequestBodyWithMeta("req-salt", PathAudioVoices+"?model=m1", []byte(`{"cache_salt":"tenant-a"}`), utils.User{})
+	require.Nil(t, errRes)
+	require.Nil(t, meta.cacheSalt)
+
+	require.Zero(t, testing.AllocsPerRun(100, func() { _ = parseCacheSalt(nil) }), "a request without a salt must not allocate")
+}
+
+func TestHandleRequestBody_SetsCacheSalt(t *testing.T) {
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "default"},
+		Status: v1.PodStatus{
+			PodIP:      "10.0.0.1",
+			Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
+		},
+	}
+	s := &Server{cache: cache.NewWithPodsForTest([]*v1.Pod{pod}, "m1")}
+	const jsonType, formType = "application/json", "multipart/form-data; boundary=b"
+	form := "--b\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nm1\r\n" +
+		"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\nRIFF\r\n--b--\r\n"
+	for _, tc := range []struct{ name, path, contentType, body, want string }{
+		{"unsalted chat", PathChatCompletions, jsonType, `{"model":"m1","messages":[{"role":"user","content":"hi"}]}`, ""},
+		{"salted chat", PathChatCompletions, jsonType, `{"model":"m1","messages":[{"role":"user","content":"hi"}],"cache_salt":"tenant-a"}`, "tenant-a"},
+		{"salted pooling", PathPooling, jsonType, `{"model":"m1","input":"hi","cache_salt":"tenant-a"}`, "tenant-a"},
+		{"multipart form", PathAudioTranscriptions, formType, form, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rctx := types.NewRoutingContext(context.Background(), "random", "", "", "req-salt", "")
+			defer rctx.Delete()
+			rctx.ReqPath = tc.path
+			rctx.ReqHeaders = map[string]string{contentTypeKey: tc.contentType}
+			req := &extProcPb.ProcessingRequest{
+				Request: &extProcPb.ProcessingRequest_RequestBody{RequestBody: &extProcPb.HttpBody{Body: []byte(tc.body)}},
+			}
+			_, model, _, _ := s.HandleRequestBody(context.Background(), rctx, "req-salt", req, utils.User{})
+			require.Equal(t, "m1", model)
+			require.NotNil(t, rctx.CacheSalt)
+			require.Equal(t, tc.want, *rctx.CacheSalt)
+		})
+	}
+}
+
 func TestLargeChatDeferredPrompt(t *testing.T) {
 	body := []byte(`{"model":"bench","messages":[{"role":"user","content":"` + strings.Repeat("hello ", 12000) + `"}]}`)
 	want := util.BuildPromptTextForEngine("id", body, "vllm")
@@ -3448,4 +3637,21 @@ func TestChatModelDetachedFromBody(t *testing.T) {
 	require.Nil(t, errRes)
 	clear(body)
 	require.Equal(t, "bench", model)
+}
+
+func TestResponsesAndCompletionsModelDetachedFromBody(t *testing.T) {
+	t.Run("responses", func(t *testing.T) {
+		body := []byte(`{"model":"bench","input":"hello"}`)
+		model, _, _, errRes := validateResponsesRequest("id", body)
+		require.Nil(t, errRes)
+		clear(body)
+		require.Equal(t, "bench", model)
+	})
+	t.Run("completions", func(t *testing.T) {
+		body := []byte(`{"model":"bench","prompt":"hello"}`)
+		model, _, _, errRes := validateCompletionRequestWithMeta("id", body, utils.User{})
+		require.Nil(t, errRes)
+		clear(body)
+		require.Equal(t, "bench", model)
+	})
 }

@@ -65,6 +65,12 @@ Pooled Mode
 - **Resource Pool**: Prefill or Decode instance form a shared pool.
 - **Independent Role Scaling**: Each role can be scaled independently based on its specific load and requirements.
 
+.. note::
+
+   The ``stormservice.orchestration.aibrix.ai/role-services`` annotation still creates internal Services in inferred Pooled mode. With rolling updates, a Service can select Pods from two revisions. Set ``spec.mode: Pooled`` before enabling Gateway access to keep the master DNS name and update a single RoleSet in place. Gateway routing also supports inferred Pooled mode with ``InPlaceUpdate``.
+
+   To expose a model through ModelRouter, set ``model.aibrix.ai/name`` on the StormService and add ``"gateway": true`` to one HTTP Service entry. ModelRouter uses the generated Service name and its ``port``. Selecting multiple entries or publishing unready addresses on the selected entry disables Gateway routing while preserving internal Services.
+
 
 Drain Before Controller-Managed Deletion
 ----------------------------------------
@@ -717,6 +723,15 @@ skips injection when the Pod template already defines required node affinity,
 when the RoleSet has a required topology policy using
 ``kubernetes.io/hostname``, or when the role uses ``podGroupSize`` greater than
 1. When injection is skipped, the controller logs the reason.
+
+The injected affinity is not part of the role template, so a Pod that carries
+it is not eligible for an ``InPlaceIfPossible`` image update. When both
+policies are set on a role, an image-only update recreates those Pods through
+the normal ``InPlaceFallback`` path, and the recreated Pods receive the
+historical-node affinity again. For stateful roles, this affects the slots
+whose Pod was replaced. For stateless roles, it affects Pods created by a
+recreate rollout with ``maxSurge`` greater than 0, and the whole role falls back
+because in-place eligibility is checked for every outdated Pod of the role.
 
 See
 ``samples/orchestration/stormservice-historical-node-scheduling.yaml`` for stateful

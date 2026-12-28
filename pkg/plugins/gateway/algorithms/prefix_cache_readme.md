@@ -25,6 +25,9 @@ Two routing modes are supported, selected automatically at startup:
 
 Both modes share the same stddev-based pod selection logic described below.
 
+In Standard mode the block hashes include the request's `cache_salt`, so a request matches only
+prefixes routed under its own salt, as engines share no KV blocks across salts.
+
 When the optional candidate stage estimates prefix-cache scores over every ready
 pod, it retains the raw match percentages and prefix hashes for that routing decision. Scoring, standalone
 routing and post-route updates reuse this result for covered pod subsets in the

@@ -25,6 +25,7 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -646,6 +647,112 @@ var _ = ginkgo.Describe("StormService controller test", func() {
 		recoveredRoleSets := listStormServiceRoleSets(ctx, k8sClient, ns.Name, ss.Name)
 		gomega.Expect(recoveredRoleSets).To(gomega.HaveLen(1))
 		gomega.Expect(recoveredRoleSets[0].UID).To(gomega.Equal(initialRoleSetUID))
+	})
+
+	ginkgo.It("creates a role Service per annotation entry and deletes it on opt-out", func() {
+		labels := map[string]string{"app": "role-services"}
+		stormService := &orchestrationapi.StormService{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "role-services-storm",
+				Namespace: ns.Name,
+				Annotations: map[string]string{
+					constants.RoleServicesAnnotationKey: `[{"role": "worker", "name": "http", "port": 8000}]`,
+				},
+			},
+			Spec: orchestrationapi.StormServiceSpec{
+				Mode:     orchestrationapi.StormServicePooledMode,
+				Replicas: ptr.To(int32(1)),
+				Selector: &metav1.LabelSelector{MatchLabels: labels},
+				Template: orchestrationapi.RoleSetTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: labels},
+					Spec: &orchestrationapi.RoleSetSpec{
+						Roles: []orchestrationapi.RoleSpec{{
+							Name:     "worker",
+							Replicas: ptr.To(int32(1)),
+							Template: corev1.PodTemplateSpec{
+								Spec: corev1.PodSpec{
+									Containers: []corev1.Container{{Name: "worker", Image: "busybox"}},
+								},
+							},
+						}},
+					},
+				},
+			},
+		}
+		gomega.Expect(k8sClient.Create(ctx, stormService)).To(gomega.Succeed())
+
+		serviceKey := client.ObjectKey{Namespace: ns.Name, Name: "role-services-storm-worker-http"}
+		gomega.Eventually(func(g gomega.Gomega) {
+			service := &corev1.Service{}
+			g.Expect(k8sClient.Get(ctx, serviceKey, service)).To(gomega.Succeed())
+			g.Expect(service.Spec.Selector).To(gomega.Equal(map[string]string{
+				constants.StormServiceNameLabelKey: stormService.Name,
+				constants.RoleNameLabelKey:         "worker",
+			}))
+			g.Expect(service.Spec.PublishNotReadyAddresses).To(gomega.BeFalse())
+			g.Expect(service.Spec.Ports).To(gomega.HaveLen(1))
+			g.Expect(service.Spec.Ports[0].Port).To(gomega.Equal(int32(8000)))
+			g.Expect(metav1.IsControlledBy(service, stormService)).To(gomega.BeTrue())
+		}, time.Second*10, time.Millisecond*250).Should(gomega.Succeed())
+
+		ginkgo.By("removing the role-services annotation to opt out of exposure")
+		latest := &orchestrationapi.StormService{}
+		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(stormService), latest)).To(gomega.Succeed())
+		delete(latest.Annotations, constants.RoleServicesAnnotationKey)
+		gomega.Expect(k8sClient.Update(ctx, latest)).To(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, serviceKey, &corev1.Service{}))).To(gomega.BeTrue())
+		}, time.Second*10, time.Millisecond*250).Should(gomega.Succeed())
+	})
+
+	ginkgo.It("deletes role Services when the StormService switches from Pooled to Replica mode", func() {
+		labels := map[string]string{"app": "role-services-mode"}
+		stormService := &orchestrationapi.StormService{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "role-services-mode-storm",
+				Namespace: ns.Name,
+				Annotations: map[string]string{
+					constants.RoleServicesAnnotationKey: `[{"role": "worker", "port": 8000}]`,
+				},
+			},
+			Spec: orchestrationapi.StormServiceSpec{
+				Mode:     orchestrationapi.StormServicePooledMode,
+				Replicas: ptr.To(int32(1)),
+				Selector: &metav1.LabelSelector{MatchLabels: labels},
+				Template: orchestrationapi.RoleSetTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Labels: labels},
+					Spec: &orchestrationapi.RoleSetSpec{
+						Roles: []orchestrationapi.RoleSpec{{
+							Name:     "worker",
+							Replicas: ptr.To(int32(1)),
+							Template: corev1.PodTemplateSpec{
+								Spec: corev1.PodSpec{
+									Containers: []corev1.Container{{Name: "worker", Image: "busybox"}},
+								},
+							},
+						}},
+					},
+				},
+			},
+		}
+		gomega.Expect(k8sClient.Create(ctx, stormService)).To(gomega.Succeed())
+
+		serviceKey := client.ObjectKey{Namespace: ns.Name, Name: "role-services-mode-storm-worker"}
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(k8sClient.Get(ctx, serviceKey, &corev1.Service{})).To(gomega.Succeed())
+		}, time.Second*10, time.Millisecond*250).Should(gomega.Succeed())
+
+		ginkgo.By("switching to Replica mode")
+		latest := &orchestrationapi.StormService{}
+		gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(stormService), latest)).To(gomega.Succeed())
+		latest.Spec.Mode = orchestrationapi.StormServiceReplicaMode
+		latest.Spec.Replicas = ptr.To(int32(2))
+		gomega.Expect(k8sClient.Update(ctx, latest)).To(gomega.Succeed())
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			g.Expect(apierrors.IsNotFound(k8sClient.Get(ctx, serviceKey, &corev1.Service{}))).To(gomega.BeTrue())
+		}, time.Second*10, time.Millisecond*250).Should(gomega.Succeed())
 	})
 })
 

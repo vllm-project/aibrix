@@ -82,8 +82,8 @@ func BenchmarkHandleResponseBody_SSEStream(b *testing.B) {
 				b.Fatalf("proto.Marshal failed: err=%v len=%d", err, len(out))
 			}
 		}
-		streamBuffers.Delete(reqID)
-		streamUsage.Delete(reqID)
+		streamBuffers.Delete(rc.TrackerKey())
+		streamUsage.Delete(rc.TrackerKey())
 		rc.Delete()
 	}
 }

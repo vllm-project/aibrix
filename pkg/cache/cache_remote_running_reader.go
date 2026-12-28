@@ -249,18 +249,24 @@ func (r *remoteRunningReader) sweep() {
 // read time is already there: a slow sweep batch must not overwrite a fresher request-path read,
 // nor the other way round. Equal read times keep the entry already published.
 func (r *remoteRunningReader) publish(podKey string, count int64, readAt time.Time) {
-	if old, loaded := r.entries.Load(podKey); loaded && !old.readAt.Before(readAt) {
+	old, loaded := r.entries.Load(podKey)
+	if loaded && !old.readAt.Before(readAt) {
 		return
 	}
 	e := &remoteRunningEntry{count: count, readAt: readAt}
 	for {
-		old, loaded := r.entries.LoadOrStore(podKey, e)
-		if !loaded || !old.readAt.Before(readAt) {
+		if !loaded {
+			old, loaded = r.entries.LoadOrStore(podKey, e)
+			if !loaded {
+				return
+			}
+		}
+		// On a warm entry, try the version we already loaded. Only reload
+		// when another request or a background sweep raced with us.
+		if !old.readAt.Before(readAt) || r.entries.CompareAndSwap(podKey, old, e) {
 			return
 		}
-		if r.entries.CompareAndSwap(podKey, old, e) {
-			return
-		}
+		old, loaded = r.entries.Load(podKey)
 	}
 }
 

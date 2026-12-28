@@ -33,6 +33,7 @@ func TestModelWarmupSamples(t *testing.T) {
 		"samples/modelwarmup/modelwarmup.yaml",
 		"samples/modelwarmup/model-download.yaml",
 		"samples/modelwarmup/dragonfly-model-download.yaml",
+		"samples/modelwarmup/juicefs-model-warmup.yaml",
 		"samples/modelwarmup/node-precheck.yaml",
 		"samples/modelwarmup/gpu-precheck.yaml",
 		"samples/modelwarmup/vllm-qwen-warmup.yaml",
@@ -90,4 +91,16 @@ func TestModelWarmupSamples(t *testing.T) {
 	limits := gpuPrecheck.Spec.Custom.InitContainers[0].Resources.Limits
 	gpuLimit := limits["nvidia.com/gpu"]
 	require.Equal(t, "1", gpuLimit.String())
+
+	juicefs := samples["samples/modelwarmup/juicefs-model-warmup.yaml"]
+	require.Empty(t, juicefs.Spec.ImagePreload.Images)
+	require.NotNil(t, juicefs.Spec.Custom)
+	require.Len(t, juicefs.Spec.Custom.Volumes, 1)
+	require.NotNil(t, juicefs.Spec.Custom.Volumes[0].PersistentVolumeClaim)
+	require.Equal(t, "juicefs-models-pvc", juicefs.Spec.Custom.Volumes[0].PersistentVolumeClaim.ClaimName)
+	require.Len(t, juicefs.Spec.Custom.Containers, 1)
+	require.Len(t, juicefs.Spec.Custom.Containers[0].VolumeMounts, 1)
+	// juicefs warmup opens .control with O_RDWR, so the warmup mount cannot be read-only.
+	require.False(t, juicefs.Spec.Custom.Containers[0].VolumeMounts[0].ReadOnly)
+	require.Contains(t, strings.Join(juicefs.Spec.Custom.Containers[0].Args, "\n"), "juicefs warmup")
 }

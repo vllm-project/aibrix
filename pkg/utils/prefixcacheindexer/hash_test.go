@@ -529,19 +529,47 @@ func TestMatchPrefixScored(t *testing.T) {
 	ready := map[string]struct{}{"ns/full": {}, "ns/half": {}}
 
 	plain, plainHashes := cache.MatchPrefix(tokens, "m", ready)
-	nilScored, nilHashes := cache.MatchPrefixScored(tokens, "m", ready, nil)
+	nilScored, nilHashes := cache.MatchPrefixScored(tokens, "m", "", ready, nil)
 	assert.Equal(t, plain, nilScored, "a nil score is MatchPrefix")
 	assert.Equal(t, plainHashes, nilHashes)
 	assert.Equal(t, map[string]int{"ns/full": 100, "ns/half": 50}, plain)
 
 	var depths []int
-	scored, _ := cache.MatchPrefixScored(tokens, "m", ready, func(depth int) int {
+	scored, _ := cache.MatchPrefixScored(tokens, "m", "", ready, func(depth int) int {
 		depths = append(depths, depth)
 		return []int{0, 10, 20, 0, 90}[depth]
 	})
 	assert.Equal(t, []int{1, 2, 3, 4}, depths, "the score is asked for each matched depth, in order")
 	// Depth 3 scores 0, which is kept at 1 so the pod still shows a hit; depth 4 scores 90.
 	assert.Equal(t, map[string]int{"ns/full": 90, "ns/half": 20}, scored)
+}
+
+// A cache_salt gives a prompt a hash chain of its own, so pods recorded under one salt never
+// match another salt or none, and an unsalted chain is the one GetPrefixHashes returns.
+func TestMatchPrefixScoredCacheSalt(t *testing.T) {
+	tokens := []byte("abcdefghijklmnop") // four blocks of the default size
+	ready := map[string]struct{}{"ns/": {}, "ns/tenant-a": {}, "ns/tenant-b": {}}
+	salts := []string{"", "tenant-a", "tenant-b"}
+
+	cache := NewPrefixHashTable()
+	seen := map[uint64]string{}
+	for _, salt := range salts {
+		_, hashes := cache.MatchPrefixScored(tokens, "m", salt, ready, nil)
+		assert.Len(t, hashes, 4)
+		for _, hash := range hashes {
+			other, dup := seen[hash]
+			assert.False(t, dup, "salts %q and %q share a block hash", salt, other)
+			seen[hash] = salt
+		}
+		if salt == "" {
+			assert.Equal(t, cache.GetPrefixHashes(tokens), hashes)
+		}
+		cache.AddPrefix(hashes, "m", "ns/"+salt)
+	}
+	for _, salt := range salts {
+		matched, _ := cache.MatchPrefixScored(tokens, "m", salt, ready, nil)
+		assert.Equal(t, map[string]int{"ns/" + salt: 100}, matched, "salt %q", salt)
+	}
 }
 
 func TestBlockSize(t *testing.T) {
