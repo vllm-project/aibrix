@@ -195,7 +195,7 @@ timestamps. A new pod UID starts without the previous pod's records.
 
 Value-only getters still return `metrics.MetricValue` and do not enforce an age
 limit. Freshness-sensitive routing uses the record getters through
-`routeutil.FreshKVUsage`. The exported `Pod.Metrics` / `Pod.ModelMetrics` maps now
+`routeutil.ReadKVUsage`. The exported `Pod.Metrics` / `Pod.ModelMetrics` maps now
 store `MetricRecord`, so code accessing those maps directly must adapt; use the
 value getters when age does not matter. Value-only custom adapters are supported
 with a once-per-process warning that freshness checks are unavailable.

@@ -355,14 +355,18 @@ func (r *LeastRequestTopKRouter) ScoreAll(ctx *types.RoutingContext, readyPodLis
 // already orders equal estimates at random.
 func (r *LeastRequestTopKRouter) CandidateScores(ctx *types.RoutingContext, readyPodList types.PodList) ([]float64, []bool, error) {
 	pods := readyPodList.All()
-	approx, ok := routeutil.ApproxRunningRequests(r.cache, pods)
+	approx, shared, ok := routeutil.ApproxRunningRequests(ctx, r.cache, pods)
 	if !ok {
 		return nil, nil, routeutil.ErrNoRunningRequestsEstimate
 	}
 	counts := make(map[string]int, len(pods))
 	keys := make([]string, len(pods))
 	for i, pod := range pods {
-		keys[i] = utils.GeneratePodKey(pod.Namespace, pod.Name)
+		if shared != nil {
+			keys[i] = shared.Key(i)
+		} else {
+			keys[i] = utils.GeneratePodKey(pod.Namespace, pod.Name)
+		}
 		counts[keys[i]] = int(approx[keys[i]])
 	}
 	counts = applyRampAdjustment(r.cache, r.now(), pods, counts)

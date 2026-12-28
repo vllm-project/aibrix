@@ -338,12 +338,7 @@ func (c *Store) GetPodsRunningRequestsApprox(pods []*v1.Pod) map[string]int64 {
 		if !ok {
 			continue
 		}
-		count := int64(atomic.LoadInt32(&metaPod.runningRequests))
-		if reader != nil {
-			remote, _ := reader.freshCount(podKey, now)
-			count = addSaturatedInt64(count, remote)
-		}
-		result[podKey] = count
+		result[podKey] = approxRunningRequests(reader, podKey, metaPod, now)
 	}
 	return result
 }

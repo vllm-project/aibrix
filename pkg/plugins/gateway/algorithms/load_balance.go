@@ -150,7 +150,7 @@ func (r *loadBalanceRouter) Cache() cache.Cache { return r.cache }
 func (r *loadBalanceRouter) ScoreAll(ctx *types.RoutingContext, readyPodList types.PodList) ([]float64, []bool, error) {
 	pods := readyPodList.All()
 	counts, err := ctx.RunningRequests(pods, r.cache.GetPodsRunningRequests)
-	scores, scored := r.scoreWithCounts(ctx, pods, counts, err)
+	scores, scored := r.scoreWithCounts(ctx, pods, routeutil.ResolvePods(ctx, r.cache, pods), counts, err)
 	return scores, scored, nil
 }
 
@@ -160,18 +160,21 @@ func (r *loadBalanceRouter) ScoreAll(ctx *types.RoutingContext, readyPodList typ
 // ctx.RunningRequests, so these estimates never stand in for the exact counts later readers of
 // the same decision ask for.
 func (r *loadBalanceRouter) CandidateScores(ctx *types.RoutingContext, readyPodList types.PodList) ([]float64, []bool, error) {
-	counts, ok := routeutil.ApproxRunningRequests(r.cache, readyPodList.All())
+	pods := readyPodList.All()
+	counts, shared, ok := routeutil.ApproxRunningRequests(ctx, r.cache, pods)
 	if !ok {
 		return nil, nil, routeutil.ErrNoRunningRequestsEstimate
 	}
-	scores, scored := r.scoreWithCounts(ctx, readyPodList.All(), counts, nil)
+	scores, scored := r.scoreWithCounts(ctx, pods, shared, counts, nil)
 	return scores, scored, nil
 }
 
-func (r *loadBalanceRouter) scoreWithCounts(ctx *types.RoutingContext, pods []*v1.Pod, counts map[string]int64, err error) ([]float64, []bool) {
+// scoreWithCounts scores pods; shared is routeutil.ResolvePods' result for them.
+func (r *loadBalanceRouter) scoreWithCounts(ctx *types.RoutingContext, pods []*v1.Pod, shared *cache.RoutingPods, counts map[string]int64, err error) ([]float64, []bool) {
 	scores := make([]float64, len(pods))
 	scored := make([]bool, len(pods))
-	capacities := r.capacities(pods)
+	kv := routeutil.NewKVReaderWithPods(ctx, r.cache, pods, shared, time.Now(), cache.RoutingMetricStaleThreshold())
+	capacities := r.capacities(pods, shared)
 
 	// The request's resolved overrides carry the profile's values on top of
 	// the process defaults (see ResolveRoutingOverrides).
@@ -179,18 +182,31 @@ func (r *loadBalanceRouter) scoreWithCounts(ctx *types.RoutingContext, pods []*v
 	queuedWeight := lb.QueuedWeight
 	kvPressureAlpha := lb.KVPressureAlpha
 	kvCriticalFree := lb.KVCriticalFree
+	var waitingMetric string // the queued metric's key in shared
+	if shared != nil && queuedWeight > 0 {
+		waitingMetric = shared.ModelMetricKey(metrics.NumRequestsWaiting)
+	}
 
 	for i, pod := range pods {
+		if pod == nil {
+			scores[i] = math.Inf(1)
+			continue
+		}
 		running := 0.0
 		if err == nil && counts != nil {
-			running = float64(counts[utils.GeneratePodKey(pod.Namespace, pod.Name)])
+			running = float64(counts[kv.PodKey(i)])
 		}
 		load := running
 		if queuedWeight > 0 {
-			queued := routeutil.GetPodModelMetricsSimpleValue(r.cache, pod.Name, pod.Namespace, ctx.Model, metrics.NumRequestsWaiting)
+			queued := 0.0
+			if shared == nil {
+				queued = routeutil.GetPodModelMetricsSimpleValue(r.cache, pod.Name, pod.Namespace, ctx.Model, metrics.NumRequestsWaiting)
+			} else if record, ok := shared.ModelRecord(i, waitingMetric); ok && record.Value != nil {
+				queued = record.Value.GetSimpleValue()
+			}
 			load += queuedWeight * queued
 		}
-		kvFree := r.kvFreeFraction(ctx, pod)
+		kvFree := kvFreeFraction(kv.GPU(i))
 		if math.IsNaN(kvFree) {
 			scores[i] = math.Inf(1)
 		} else {
@@ -262,7 +278,7 @@ func (r *loadBalanceRouter) Route(ctx *types.RoutingContext, readyPodList types.
 		return "", ErrorNoAvailablePod
 	}
 
-	scores, _, err := r.ScoreAll(ctx, readyPodList)
+	scores, scored, err := r.ScoreAll(ctx, readyPodList)
 	if err != nil {
 		return "", err
 	}
@@ -270,20 +286,29 @@ func (r *loadBalanceRouter) Route(ctx *types.RoutingContext, readyPodList types.
 	minScore := math.Inf(1)
 	var candidates []*v1.Pod
 	for i, pod := range pods {
+		if !scored[i] {
+			continue
+		}
 		s := scores[i]
 		if s < minScore {
 			minScore = s
 			candidates = []*v1.Pod{pod}
 		} else if s == minScore {
+			// This also keeps all scored pods for the KV tie-break when every score is +Inf.
 			candidates = append(candidates, pod)
 		}
 	}
 
 	if len(candidates) == 0 {
-		// Every pod is past the KV guardrail (+Inf). Refusing to route would turn cluster-wide
-		// KV pressure into an outage, so fall back to the tie-break below over all pods, which
-		// picks the one with the most KV headroom.
-		candidates = pods
+		// Preserve the fallback for incomparable scores (NaN) without reintroducing nil pods.
+		for i, pod := range pods {
+			if scored[i] {
+				candidates = append(candidates, pod)
+			}
+		}
+		if len(candidates) == 0 {
+			return "", ErrorNoAvailablePod
+		}
 	}
 
 	// Reuse the least-kv-cache strategy's own scorer to break the tie, rather than a
@@ -323,7 +348,7 @@ func (r *loadBalanceRouter) Route(ctx *types.RoutingContext, readyPodList types.
 // The same uniform 1.0 applies while any candidate is still warming up (see
 // capacityWarmingUp): its estimate covers less than one rate window, so it is not yet comparable
 // with the other pods' estimates.
-func (r *loadBalanceRouter) capacities(pods []*v1.Pod) []float64 {
+func (r *loadBalanceRouter) capacities(pods []*v1.Pod, shared *cache.RoutingPods) []float64 {
 	caps := make([]float64, len(pods))
 	if r.capacityWarmingUp(pods, time.Now()) {
 		for i := range caps {
@@ -334,7 +359,17 @@ func (r *loadBalanceRouter) capacities(pods []*v1.Pod) []float64 {
 	now := time.Now()
 	sum, known := 0.0, 0
 	for i, pod := range pods {
-		if rate, ok := r.capacityEstimate(pod, now); ok {
+		if pod == nil {
+			continue
+		}
+		var rate float64
+		var ok bool
+		if shared != nil {
+			rate, ok = sharedCapacityEstimate(shared, i, now)
+		} else {
+			rate, ok = r.capacityEstimate(pod, now)
+		}
+		if ok {
 			caps[i] = rate
 			sum += rate
 			known++
@@ -452,20 +487,43 @@ func (r *loadBalanceRouter) capacityEstimate(pod *v1.Pod, now time.Time) (rate f
 	}
 	if records, hasRecords := r.cache.(cache.MetricRecordCache); hasRecords {
 		record, err := records.GetMetricRecordByPod(pod.Name, pod.Namespace, metrics.RealtimeOutputTokensPerRequestSecondEWMA)
-		if err != nil || record.Value == nil {
+		if err != nil {
 			return 0, false
 		}
-		if !record.Timestamp.IsZero() && now.Sub(record.Timestamp) > loadBalanceCapacityMaxAge {
-			return 0, false
-		}
-		rate = record.Value.GetSimpleValue()
-		return rate, rate > 0
+		return perRequestCapacity(record, now)
 	}
 	v, err := r.cache.GetMetricValueByPod(pod.Name, pod.Namespace, metrics.RealtimeOutputTokensPerRequestSecondEWMA)
 	if err != nil || v == nil {
 		return 0, false
 	}
 	rate = v.GetSimpleValue()
+	return rate, rate > 0
+}
+
+// sharedCapacityEstimate is capacityEstimate for pod i of the decision's lookup.
+func sharedCapacityEstimate(shared *cache.RoutingPods, i int, now time.Time) (rate float64, ok bool) {
+	if loadBalanceCapacitySignal == capacitySignalTotal {
+		record, _ := shared.PodRecord(i, metrics.RealtimeOutputTokenRateEWMA)
+		if record.Value == nil {
+			return 0, false
+		}
+		rate = record.Value.GetSimpleValue()
+		return rate, rate > 0
+	}
+	record, _ := shared.PodRecord(i, metrics.RealtimeOutputTokensPerRequestSecondEWMA)
+	return perRequestCapacity(record, now)
+}
+
+// perRequestCapacity returns the per-request rate in record unless it is missing, too old or not
+// positive.
+func perRequestCapacity(record cache.MetricRecord, now time.Time) (rate float64, ok bool) {
+	if record.Value == nil {
+		return 0, false
+	}
+	if !record.Timestamp.IsZero() && now.Sub(record.Timestamp) > loadBalanceCapacityMaxAge {
+		return 0, false
+	}
+	rate = record.Value.GetSimpleValue()
 	return rate, rate > 0
 }
 
@@ -531,6 +589,9 @@ func (r *loadBalanceRouter) capacityWarmingUp(pods []*v1.Pod, now time.Time) boo
 		return false
 	}
 	for _, pod := range pods {
+		if pod == nil {
+			continue
+		}
 		rs := readySince[utils.GeneratePodKey(pod.Namespace, pod.Name)]
 		if rs != 0 && time.Duration(nowNanos-rs) < window {
 			return true
@@ -539,12 +600,11 @@ func (r *loadBalanceRouter) capacityWarmingUp(pods []*v1.Pod, now time.Time) boo
 	return false
 }
 
-// kvFreeFraction returns free KV in [0, 1], or NaN as the internal stale-record
-// sentinel. Never-reported KV and invalid NaN readings remain neutral (fully free).
+// kvFreeFraction turns a GPU KV usage reading (see routeutil.KVReader.GPU) into free KV in
+// [0, 1], or NaN as the internal stale-record sentinel. Never-reported KV and invalid NaN readings remain neutral (fully free).
 // ScoreAll converts the stale sentinel to +Inf, preferring fresh peers while retaining
 // the existing all-candidates fallback.
-func (r *loadBalanceRouter) kvFreeFraction(ctx *types.RoutingContext, pod *v1.Pod) float64 {
-	usage, ok, reason := routeutil.ReadKVUsage(r.cache, pod, ctx.Model, metrics.KVCacheUsagePerc, time.Now(), cache.RoutingMetricStaleThreshold())
+func kvFreeFraction(usage float64, ok bool, reason string) float64 {
 	if reason == "stale" {
 		// NaN is an internal sentinel; ScoreAll emits +Inf, including when the guardrail is disabled.
 		return math.NaN()
