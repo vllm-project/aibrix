@@ -48,6 +48,11 @@ func (r *StormServiceReconciler) sync(ctx context.Context, stormService *orchest
 		return 0, fmt.Errorf("sync headless service error %v", err)
 	}
 
+	// reconcile role services declared on the StormService
+	if err := r.syncRoleServices(ctx, stormService); err != nil {
+		return 0, fmt.Errorf("sync role services error %v", err)
+	}
+
 	var reconcileErr error
 	// 1. reconcile the number of roleSets to meet the spec.Replicas, both currentRevision and updateRevision
 	if scaling, err := r.scaling(ctx, stormService, current, currentRevision, updateRevision); err != nil {
@@ -173,7 +178,10 @@ func (r *StormServiceReconciler) scaling(ctx context.Context, stormService, curr
 			// TODO: currentRevisionSets may actually contain multiple revisions. For now, we treat them all as currentRevision.
 			//       Revisit this logic for finer handling if needed in the future.
 			updatedRevisionSets, currentRevisionSets := filterRoleSetByRevision(activeRoleSets, updatedRevision)
-			expectCurrentReplica, expectUpdatedReplica := calculateReplicas(expectReplica, stormService.Status.CurrentReplicas, stormService.Status.UpdatedReplicas)
+			// Split by the RoleSets each revision has now, the same counts subtracted
+			// below. Status.UpdatedReplicas leaves out update-revision RoleSets whose
+			// pods are still coming up, and splitting by it would ignore them.
+			expectCurrentReplica, expectUpdatedReplica := calculateReplicas(expectReplica, int32(len(currentRevisionSets)), int32(len(updatedRevisionSets)))
 			klog.Infof("scaling out stormservice %s/%s, current revision %s, updated revision %s, currentReplica %d, updatedReplica %d, expectCurrentReplica: %d, expectUpdatedReplica: %d", stormService.Namespace, stormService.Name, currentRevision, updatedRevision, len(currentRevisionSets), len(updatedRevisionSets), expectCurrentReplica, expectUpdatedReplica)
 			// For current revision, all roles use currentCR
 			currentRoleRevisions := computeRoleRevisions(current, current, currentCR, currentCR)

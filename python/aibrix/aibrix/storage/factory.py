@@ -86,6 +86,32 @@ def create_storage(
             config=config,
         )
 
+    elif storage_type == StorageType.AZURE:
+        from aibrix.storage.azure import AzureBlobStorage
+
+        container_name = (
+            kwargs.get("container_name")
+            or kwargs.get("bucket_name")
+            or envs.STORAGE_AZURE_CONTAINER
+        )
+        if not container_name:
+            raise ValueError("container_name is required for Azure Blob storage")
+
+        return AzureBlobStorage(
+            container_name=container_name,
+            account_name=kwargs.get("account_name") or envs.STORAGE_AZURE_ACCOUNT_NAME,
+            account_url=kwargs.get("account_url") or envs.STORAGE_AZURE_ACCOUNT_URL,
+            endpoint_suffix=kwargs.get("endpoint_suffix")
+            or envs.STORAGE_AZURE_ENDPOINT_SUFFIX
+            or "blob.core.windows.net",
+            connection_string=kwargs.get("connection_string")
+            or envs.STORAGE_AZURE_CONNECTION_STRING,
+            account_key=kwargs.get("account_key") or envs.STORAGE_AZURE_ACCOUNT_KEY,
+            sas_token=kwargs.get("sas_token") or envs.STORAGE_AZURE_SAS_TOKEN,
+            credential=kwargs.get("credential"),
+            config=config,
+        )
+
     elif storage_type == StorageType.TOS:
         from aibrix.storage.tos import TOSStorage
 
@@ -164,6 +190,15 @@ def create_storage_from_env() -> BaseStorage:
     # fall back to a cwd-relative ``.storage`` folder.
     storage_type = StorageType.LOCAL
     kwargs = {"base_path": os.environ.get("STORAGE_LOCAL_PATH") or ".storage"}
+
+    # Check if Azure Blob Storage configuration is available
+    if envs.STORAGE_AZURE_CONTAINER and (
+        envs.STORAGE_AZURE_CONNECTION_STRING
+        or envs.STORAGE_AZURE_ACCOUNT_NAME
+        or envs.STORAGE_AZURE_ACCOUNT_URL
+    ):
+        storage_type = StorageType.AZURE
+        kwargs = {}
 
     # Check if S3 credentials are available
     if envs.STORAGE_AWS_ACCESS_KEY_ID and envs.STORAGE_AWS_SECRET_ACCESS_KEY:

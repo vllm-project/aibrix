@@ -12,7 +12,7 @@ not a number anyone can reuse; figure 03 makes that point explicit.
 Trace formats are auto-detected by `analyze_trace.py`, which this script imports
 for timestamp parsing and row reading, so bin assignment is identical between
 the two tools. Supported: BurstGPT, Azure LLM Inference 2023/2024, Azure LMM
-2025, Alibaba GenAI, and Mooncake JSONL.
+2025, Alibaba GenAI, Chutes CSV slices, and Mooncake JSONL.
 
 Pipeline
     stage 1  stream each trace once -> 10 s arrival bins + exact token

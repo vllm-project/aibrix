@@ -2,19 +2,25 @@ suite: Controller manager ServiceMonitor
 templates:
   - templates/controller-manager/service.yaml
   - templates/prometheus/monitor.yaml
+release:
+  name: my-aibrix
 set:
   prometheus.enable: true
 tests:
-  - it: should select the controller manager metrics Service
+  - it: should select only this release's controller manager metrics Service
     asserts:
       - equal:
           path: spec.selector.matchLabels
           value:
+            app.kubernetes.io/name: aibrix
+            app.kubernetes.io/instance: my-aibrix
             control-plane: controller-manager
         template: templates/prometheus/monitor.yaml
       - isSubset:
           path: metadata.labels
           content:
+            app.kubernetes.io/name: aibrix
+            app.kubernetes.io/instance: my-aibrix
             control-plane: controller-manager
         template: templates/controller-manager/service.yaml
 

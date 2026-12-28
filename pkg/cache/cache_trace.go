@@ -366,19 +366,19 @@ func (c *Store) addPodStats(ctx *types.RoutingContext, requestID string, modelNa
 	// genuine recreation, could have landed while GetConsumption was running): see
 	// resolvePodOrSnapshotLocked's doc comment for why applying to a captured-before-
 	// unlock pointer would risk landing on an orphaned object.
-	var utilization float64
+	var utilization, pendingLoad float64
 	if c.pendingLoadProvider != nil {
 		var err error
-		ctx.PendingLoad, err = c.pendingLoadProvider.GetConsumption(ctx, pod)
+		pendingLoad, err = c.pendingLoadProvider.GetConsumption(ctx, pod)
 		if err == nil {
-			podStats.pendingLoad = ctx.PendingLoad
+			podStats.pendingLoad = pendingLoad
 			mu.Lock()
 			target, snap := c.resolvePodOrSnapshotLocked(podKey, metaPod)
 			if snap != nil {
-				snap.pendingLoadUtilization.Add(ctx.PendingLoad)
+				snap.pendingLoadUtilization.Add(pendingLoad)
 				mu.Unlock()
 			} else {
-				utilization = target.pendingLoadUtilization.Add(ctx.PendingLoad)
+				utilization = target.pendingLoadUtilization.Add(pendingLoad)
 				mu.Unlock()
 				if err := c.updatePodRecord(target, "", metrics.RealtimeNormalizedPendings, metrics.PodMetricScope, &metrics.SimpleMetricValue{Value: utilization}); err != nil {
 					klog.Warningf("can't update realtime metric: %s, pod: %s, requestID: %s, err: %v", metrics.RealtimeNormalizedPendings, metaPod.Name, requestID, err)
@@ -395,7 +395,7 @@ func (c *Store) addPodStats(ctx *types.RoutingContext, requestID string, modelNa
 	c.storePodStats(ctx, modelName, requestID, podStats)
 
 	if metaPod.CanLogPodTrace(5) {
-		klog.V(4).InfoS("pod stats updated (addPodStats).", "pod", metaPod.Name, "requestID", ctx.RequestID, "running_requests", requests, "pending_util", utilization, "pending_load", ctx.PendingLoad)
+		klog.V(4).InfoS("pod stats updated (addPodStats).", "pod", metaPod.Name, "requestID", ctx.RequestID, "running_requests", requests, "pending_util", utilization, "pending_load", pendingLoad)
 	}
 }
 

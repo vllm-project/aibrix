@@ -149,6 +149,10 @@ func TestSendPDRequestWithHeadersPreservesFailureInjectionHeaders(t *testing.T) 
 func TestStableAdapterInference(t *testing.T) {
 	const routeError = `{"error":{"code":"service_unavailable","message":"route is pending"}}`
 	const externalError = `{"error":{"code":"external_router_unavailable"}}`
+	// relayedLocalReply is what the gateway plugin makes of Envoy's bodyless 503.
+	const relayedLocalReply = `{"error":{"code":"service_unavailable","message":"","type":"overloaded_error"}}`
+	// relayedLocal500 is what it makes of Envoy's bodyless 500.
+	const relayedLocal500 = `{"error":{"code":null,"param":null,"message":"Internal server error","type":"api_error"}}`
 	const wrongAdapter = `{"model":"a","choices":[{"message":{"content":"ok"}}]}`
 	for _, tc := range []struct {
 		name          string
@@ -156,14 +160,32 @@ func TestStableAdapterInference(t *testing.T) {
 		body          string
 		routingHeader bool
 		wantErr       string
+		// localReply sends the failure without request IDs, as Envoy's direct_response does.
+		localReply bool
+		// graceOver puts the probe after the local-reply grace window.
+		graceOver bool
 	}{
-		{"gateway route pending", http.StatusServiceUnavailable, routeError, true, ""},
-		{"upstream unavailable", http.StatusServiceUnavailable, routeError, false, "503"},
-		{"other routing error", http.StatusServiceUnavailable, externalError, true, "503"},
-		{"unexpected gateway error", http.StatusInternalServerError, "upstream failed", true, "upstream failed"},
-		{"empty gateway error", http.StatusInternalServerError, "", false, "500"},
-		{"wrong adapter", http.StatusOK, wrongAdapter, false, `returned model "a"`},
-		{"empty choices", http.StatusOK, `{"model":"b","choices":[]}`, false, "returned no choices"},
+		{name: "gateway route pending", status: http.StatusServiceUnavailable, body: routeError, routingHeader: true},
+		{name: "relayed envoy local reply", status: http.StatusServiceUnavailable, body: relayedLocalReply},
+		{name: "relayed envoy local reply after the grace window", status: http.StatusServiceUnavailable,
+			body: relayedLocalReply, graceOver: true, wantErr: "503"},
+		{name: "relayed envoy local 500", status: http.StatusInternalServerError, body: relayedLocal500},
+		{name: "relayed envoy local 500 after the grace window", status: http.StatusInternalServerError,
+			body: relayedLocal500, graceOver: true, wantErr: "500"},
+		{name: "envoy local reply", status: http.StatusInternalServerError, localReply: true},
+		{name: "envoy local reply after the grace window", status: http.StatusInternalServerError, localReply: true,
+			graceOver: true, wantErr: "500"},
+		{name: "local reply with a body", status: http.StatusInternalServerError, body: "upstream failed",
+			localReply: true, wantErr: "upstream failed"},
+		{name: "503 without request IDs", status: http.StatusServiceUnavailable, localReply: true, wantErr: "503"},
+		{name: "upstream unavailable", status: http.StatusServiceUnavailable, body: routeError, wantErr: "503"},
+		{name: "other routing error", status: http.StatusServiceUnavailable, body: externalError,
+			routingHeader: true, wantErr: "503"},
+		{name: "unexpected gateway error", status: http.StatusInternalServerError, body: "upstream failed",
+			routingHeader: true, wantErr: "upstream failed"},
+		{name: "empty gateway error", status: http.StatusInternalServerError, body: "", wantErr: "500"},
+		{name: "wrong adapter", status: http.StatusOK, body: wrongAdapter, wantErr: `returned model "a"`},
+		{name: "empty choices", status: http.StatusOK, body: `{"model":"b","choices":[]}`, wantErr: "returned no choices"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
@@ -184,8 +206,10 @@ func TestStableAdapterInference(t *testing.T) {
 					if tc.routingHeader {
 						w.Header().Set("x-error-routing", "true")
 					}
-					w.Header().Set("request-id", "plugin-id")
-					w.Header().Set("x-request-id", "envoy-id")
+					if !tc.localReply {
+						w.Header().Set("request-id", "plugin-id")
+						w.Header().Set("x-request-id", "envoy-id")
+					}
 					w.WriteHeader(tc.status)
 					_, _ = io.WriteString(w, tc.body)
 					return
@@ -193,7 +217,11 @@ func TestStableAdapterInference(t *testing.T) {
 				_, _ = fmt.Fprintf(w, `{"model":%q,"choices":[{"message":{"content":"ok"}}]}`, req.Model)
 			}))
 			defer server.Close()
-			check := stableAdapterInferenceCondition(t, NewOpenAIClient(server.URL, "test-key"), "a", "b")
+			localReplyUntil := time.Now().Add(time.Hour)
+			if tc.graceOver {
+				localReplyUntil = time.Now().Add(-time.Second)
+			}
+			check := stableAdapterInferenceCondition(t, NewOpenAIClient(server.URL, "test-key"), "a", "b", localReplyUntil)
 			ctx := context.Background()
 			ready, err := check(ctx)
 			require.NoError(t, err)
@@ -209,6 +237,9 @@ func TestStableAdapterInference(t *testing.T) {
 				var probeErr *inferenceProbeError
 				require.ErrorAs(t, err, &probeErr)
 				require.Equal(t, probe, probeErr.probe)
+				if tc.localReply {
+					return
+				}
 				if tc.status >= 400 {
 					require.ErrorContains(t, err, "plugin-id")
 					require.ErrorContains(t, err, "envoy-id")

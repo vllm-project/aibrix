@@ -20,6 +20,7 @@ import (
 	"context"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
@@ -65,6 +66,7 @@ func add(mgr manager.Manager, r reconcile.Reconciler) error {
 		Named(ControllerName).
 		For(&orchestrationv1alpha1.StormService{}).
 		Owns(&orchestrationv1alpha1.RoleSet{}).
+		Owns(&corev1.Service{}).
 		Complete(r)
 	if err != nil {
 		return err
@@ -96,6 +98,7 @@ type StormServiceReconciler struct {
 // +kubebuilder:rbac:groups=orchestration.aibrix.ai,resources=stormservices/finalizers,verbs=update
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;create;update;patch;delete;deletecollection
 // +kubebuilder:rbac:groups=core,resources=pods/status,verbs=get;list;watch
+// +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=apps,resources=controllerrevisions,verbs=get;list;watch;create;update;patch;delete
 
 func (r *StormServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {

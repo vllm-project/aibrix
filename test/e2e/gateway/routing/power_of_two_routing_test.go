@@ -48,17 +48,27 @@ const (
 	fakeGatewayHeartbeat = 500 * time.Millisecond
 
 	po2DrainTimeout = 15 * time.Second
+
+	// powerOfTwoLoopMaxTokens caps the output of the requests a test sends one after another. With
+	// no cap the mock samples 10-500 output tokens, which makes each request take about twice as long
+	// as the routing it is there to exercise, and the loops send over a hundred of them.
+	powerOfTwoLoopMaxTokens = 8
 )
 
 // powerOfTwoChat sends one non-streaming chat completion with routing-strategy power-of-two
-// and returns the pod that served it. It does not touch *testing.T so goroutines can use it.
-func powerOfTwoChat(message string) (string, error) {
+// and returns the pod that served it. A maxTokens above zero caps the completion's length; zero
+// leaves it to the mock. It does not touch *testing.T so goroutines can use it.
+func powerOfTwoChat(message string, maxTokens int64) (string, error) {
 	var dst *http.Response
 	client := createOpenAIClientWithRoutingStrategy(gatewayURL, apiKey, powerOfTwoStrategy, option.WithResponseInto(&dst))
-	if _, err := client.Chat.Completions.New(context.Background(), openai.ChatCompletionNewParams{
+	params := openai.ChatCompletionNewParams{
 		Messages: []openai.ChatCompletionMessageParamUnion{openai.UserMessage(message)},
 		Model:    modelName,
-	}); err != nil {
+	}
+	if maxTokens > 0 {
+		params.MaxTokens = openai.Int(maxTokens)
+	}
+	if _, err := client.Chat.Completions.New(context.Background(), params); err != nil {
 		return "", fmt.Errorf("chat completion: %w", err)
 	}
 	if got := dst.Header.Get("routing-strategy"); got != powerOfTwoStrategy {
@@ -252,7 +262,7 @@ func TestPowerOfTwoRouting(t *testing.T) {
 	const requests = 60
 	tally := make(map[string]int)
 	for i := 0; i < requests; i++ {
-		pod, err := powerOfTwoChat(fmt.Sprintf("power-of-two routing request %d", i))
+		pod, err := powerOfTwoChat(fmt.Sprintf("power-of-two routing request %d", i), powerOfTwoLoopMaxTokens)
 		require.NoError(t, err, "request %d", i)
 		tally[pod]++
 	}
@@ -295,7 +305,7 @@ func TestPowerOfTwoRoutingAvoidsBusyPod(t *testing.T) {
 	const requests = 45
 	tally := make(map[string]int)
 	for i := 0; i < requests; i++ {
-		pod, err := powerOfTwoChat(fmt.Sprintf("busy pod avoidance request %d", i))
+		pod, err := powerOfTwoChat(fmt.Sprintf("busy pod avoidance request %d", i), powerOfTwoLoopMaxTokens)
 		require.NoError(t, err, "request %d", i)
 		tally[pod]++
 	}
@@ -326,7 +336,7 @@ func TestPowerOfTwoRoutingDrainsCounters(t *testing.T) {
 	deleteRunningRequestCounters(t, pods)
 
 	for i := 0; i < 15; i++ {
-		_, err := powerOfTwoChat(fmt.Sprintf("drain sequential request %d", i))
+		_, err := powerOfTwoChat(fmt.Sprintf("drain sequential request %d", i), 0)
 		require.NoError(t, err)
 	}
 	for i := 0; i < 10; i++ {
@@ -342,7 +352,7 @@ func TestPowerOfTwoRoutingDrainsCounters(t *testing.T) {
 			defer wg.Done()
 			var err error
 			if i%2 == 0 {
-				_, err = powerOfTwoChat(fmt.Sprintf("drain concurrent request %d", i))
+				_, err = powerOfTwoChat(fmt.Sprintf("drain concurrent request %d", i), 0)
 			} else {
 				err = powerOfTwoStreamingChat(fmt.Sprintf("drain concurrent request %d", i))
 			}

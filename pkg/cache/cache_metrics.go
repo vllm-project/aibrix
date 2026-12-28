@@ -442,7 +442,7 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 				if shouldSkipMetric(pod.Pod, metricName) {
 					continue
 				}
-				metrics.EmitMetricToPrometheus(&types.RoutingContext{Model: ""}, pod.Pod, metricName, metricValue, metricValue.GetLabelValues())
+				metrics.EmitEngineMetricToPrometheus(&types.RoutingContext{Model: ""}, pod.Pod, metricName, metricValue, metricValue.GetLabelValues())
 			}
 
 			for metricName, metricValue := range result.ModelMetrics {
@@ -466,7 +466,7 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 				c.updateThroughputToksPerS(pod, model, metric, metricValue)
 				c.updateRecentMean(pod, model, metric, metricValue)
 				if !shouldSkipPrometheusExport(metric) {
-					metrics.EmitMetricToPrometheus(&types.RoutingContext{Model: model}, pod.Pod, metric, metricValue, metricValue.GetLabelValues())
+					metrics.EmitEngineMetricToPrometheus(&types.RoutingContext{Model: model}, pod.Pod, metric, metricValue, metricValue.GetLabelValues())
 				}
 
 				if metric == metrics.EngineSleepState && c.kvEventManager != nil {
@@ -765,8 +765,7 @@ func deletePodGaugeMetric(pod *v1.Pod, modelName, metricName string, extra map[s
 	if shouldSkipPrometheusExport(metricName) {
 		return
 	}
-	definition, ok := metrics.Metrics[metricName]
-	if !ok || definition.MetricType.Raw == metrics.Counter {
+	if _, ok := metrics.Metrics[metricName]; !ok {
 		return
 	}
 	metrics.DeleteEngineMetricFromPrometheus(&types.RoutingContext{Model: modelName}, pod, metricName, extra)
@@ -779,10 +778,11 @@ type modelReplicaState struct {
 
 const pdRoleIdentifier = "role-name"
 
-// pdRole returns the PD role of pod, "prefill" or "decode", or "" for neither. The
-// role-name label is what the PD router groups pods by, so it decides. Pods whose
-// label is missing or holds another value fall back to the pod name, which is how
-// the role was detected before; that keeps every pod matched today matched.
+// pdRole returns the PD/E+PD role of pod: "prefill", "decode", "encode", or ""
+// for an aggregated pod. The role-name label is authoritative; pods without a
+// recognized label fall back to prefill/decode pod-name matching to preserve
+// existing behavior. "encode" is matched strictly via role-name so model names
+// such as "text-encoder" are never misclassified.
 func pdRole(pod *v1.Pod) string {
 	if pod == nil {
 		return ""
@@ -792,6 +792,8 @@ func pdRole(pod *v1.Pod) string {
 		return "prefill"
 	case "decode":
 		return "decode"
+	case "encode":
+		return "encode"
 	}
 	switch {
 	case strings.Contains(pod.Name, "prefill"):
@@ -917,7 +919,7 @@ func (c *Store) updateThroughputToksPerS(pod *Pod, model, metric string, metricV
 // the scrape-time collector computes directly. The collector must not read this cache slot:
 // request start/finish also write it with the local count and refresh its timestamp.
 func (c *Store) syncRunningRequestsGlobally(pod *Pod) {
-	total, ready := c.runningRequestsEstimate(pod, c.snapshotNow())
+	total, ready := c.runningRequestsEstimate(pod, c.now())
 	if !ready {
 		return
 	}
@@ -929,25 +931,18 @@ func (c *Store) syncRunningRequestsGlobally(pod *Pod) {
 }
 
 // runningRequestsEstimate adds the local atomic counter to fresh remote contributions without
-// accessing Redis or the metric cache. An active reader takes precedence over the snapshot;
-// unread reader pods and an uninitialized snapshot withhold the estimate. Once initialized,
-// freshCount excludes expired remote contributions, falling back to the local count.
+// accessing Redis or the metric cache. Withhold the gauge until the first read.
+// Once the entry expires, report only the local count.
 func (c *Store) runningRequestsEstimate(pod *Pod, now time.Time) (float64, bool) {
-	podKey := utils.GeneratePodKey(pod.Namespace, pod.Name)
-	var remoteRunning float64
-	if reader := c.remoteRunningReader.Load(); reader != nil {
-		count, seen := reader.freshCount(podKey, now)
-		if !seen {
-			return 0, false
-		}
-		remoteRunning = float64(count)
-	} else {
-		snap := c.gatewayRemoteRunning.Load()
-		if snap == nil {
-			return 0, false
-		}
-		remoteRunning = float64(snap.freshCount(podKey, now))
+	reader := c.remoteRunningReader.Load()
+	if reader == nil {
+		return 0, false
 	}
+	count, seen := reader.freshCount(utils.GeneratePodKey(pod.Namespace, pod.Name), now)
+	if !seen {
+		return 0, false
+	}
+	remoteRunning := float64(count)
 
 	localRunning := float64(atomic.LoadInt32(&pod.runningRequests))
 	total := localRunning + remoteRunning

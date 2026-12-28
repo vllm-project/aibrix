@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -68,11 +69,11 @@ func createTestRoutingContext(model, message, requestID string) *types.RoutingCo
 	return types.NewRoutingContext(ctx, RouterPrefixCachePreble, model, message, requestID, "")
 }
 
-func newTestRouter(cacheSize int, metricCache cache.Cache) *prefixCacheAndLoadRouter {
+func newTestRouter(cacheSize int, metricCache cache.Cache) *prefixCachePrebleRouter {
 	if metricCache == nil {
 		metricCache = cache.NewForTest()
 	}
-	return &prefixCacheAndLoadRouter{
+	return &prefixCachePrebleRouter{
 		cache:       prefixcacheindexer.NewLPRadixCache(cacheSize),
 		metricCache: metricCache,
 		histogram: &SlidingWindowHistogram{
@@ -93,18 +94,18 @@ func newTestRouter(cacheSize int, metricCache cache.Cache) *prefixCacheAndLoadRo
 	}
 }
 
-func TestPrefixCacheAndLoadRouterRouting(t *testing.T) {
+func TestPrefixCachePrebleRouterRouting(t *testing.T) {
 	tests := []struct {
 		name           string
-		setupRouter    func() *prefixCacheAndLoadRouter
+		setupRouter    func() *prefixCachePrebleRouter
 		setupContext   func() *types.RoutingContext
 		setupPodList   func() types.PodList
 		expectedError  bool
-		validateResult func(t *testing.T, router *prefixCacheAndLoadRouter, ctx *types.RoutingContext, selectedPod string)
+		validateResult func(t *testing.T, router *prefixCachePrebleRouter, ctx *types.RoutingContext, selectedPod string)
 	}{
 		{
 			name: "cost_model_routing_with_different_costs",
-			setupRouter: func() *prefixCacheAndLoadRouter {
+			setupRouter: func() *prefixCachePrebleRouter {
 				router := newTestRouter(2, nil)
 
 				// Create historical data to generate cost differences
@@ -150,7 +151,7 @@ func TestPrefixCacheAndLoadRouterRouting(t *testing.T) {
 				return &MockPodList{pods: pods}
 			},
 			expectedError: false,
-			validateResult: func(t *testing.T, router *prefixCacheAndLoadRouter, ctx *types.RoutingContext, selectedPod string) {
+			validateResult: func(t *testing.T, router *prefixCachePrebleRouter, ctx *types.RoutingContext, selectedPod string) {
 				if ctx.TargetPod() == nil {
 					t.Error("Expected target pod to be set")
 					return
@@ -165,7 +166,7 @@ func TestPrefixCacheAndLoadRouterRouting(t *testing.T) {
 		},
 		{
 			name: "prefix_cache_routing_with_matching_prefix",
-			setupRouter: func() *prefixCacheAndLoadRouter {
+			setupRouter: func() *prefixCachePrebleRouter {
 				router := newTestRouter(3, nil)
 
 				// Pre-populate cache with the exact prefix that the test request will use
@@ -198,7 +199,7 @@ func TestPrefixCacheAndLoadRouterRouting(t *testing.T) {
 				return &MockPodList{pods: pods}
 			},
 			expectedError: false,
-			validateResult: func(t *testing.T, router *prefixCacheAndLoadRouter, ctx *types.RoutingContext, selectedPod string) {
+			validateResult: func(t *testing.T, router *prefixCachePrebleRouter, ctx *types.RoutingContext, selectedPod string) {
 				if ctx.TargetPod() == nil {
 					t.Error("Expected target pod to be set")
 					return
@@ -215,7 +216,7 @@ func TestPrefixCacheAndLoadRouterRouting(t *testing.T) {
 		},
 		{
 			name: "no_pods_available_error",
-			setupRouter: func() *prefixCacheAndLoadRouter {
+			setupRouter: func() *prefixCachePrebleRouter {
 				return newTestRouter(4, nil)
 			},
 			setupContext: func() *types.RoutingContext {
@@ -225,7 +226,7 @@ func TestPrefixCacheAndLoadRouterRouting(t *testing.T) {
 				return &MockPodList{pods: []*v1.Pod{}} // Empty pod list
 			},
 			expectedError: true,
-			validateResult: func(t *testing.T, router *prefixCacheAndLoadRouter, ctx *types.RoutingContext, selectedPod string) {
+			validateResult: func(t *testing.T, router *prefixCachePrebleRouter, ctx *types.RoutingContext, selectedPod string) {
 				// Error case - no validation needed
 			},
 		},
@@ -235,7 +236,7 @@ func TestPrefixCacheAndLoadRouterRouting(t *testing.T) {
 			// a severe running-request skew across cache-holding pods, Preble's own cost model
 			// must still be free to select any of them.
 			name: "severe_running_request_skew_does_not_restrict_candidates",
-			setupRouter: func() *prefixCacheAndLoadRouter {
+			setupRouter: func() *prefixCachePrebleRouter {
 				pods := []*v1.Pod{
 					newPod("pod-light-1", "10.0.0.1", true, map[string]string{"model.aibrix.ai/port": "8000"}),
 					newPod("pod-light-2", "10.0.0.2", true, map[string]string{"model.aibrix.ai/port": "8000"}),
@@ -286,7 +287,7 @@ func TestPrefixCacheAndLoadRouterRouting(t *testing.T) {
 				return &MockPodList{pods: pods}
 			},
 			expectedError: false,
-			validateResult: func(t *testing.T, router *prefixCacheAndLoadRouter, ctx *types.RoutingContext, selectedPod string) {
+			validateResult: func(t *testing.T, router *prefixCachePrebleRouter, ctx *types.RoutingContext, selectedPod string) {
 				if ctx.TargetPod() == nil {
 					t.Error("Expected target pod to be set")
 					return
@@ -343,7 +344,7 @@ func TestPrefixCacheAndLoadRouterRouting(t *testing.T) {
 	}
 }
 
-func TestPrefixCacheAndLoadRouterScoreAllHandlesEmptyInput(t *testing.T) {
+func TestPrefixCachePrebleRouterScoreAllHandlesEmptyInput(t *testing.T) {
 	router := newTestRouter(2, nil)
 	podList := &MockPodList{pods: []*v1.Pod{
 		newPod("pod-1", "10.0.0.1", true, map[string]string{"model.aibrix.ai/port": "8000"}),
@@ -368,7 +369,7 @@ func TestPrefixCacheAndLoadRouterScoreAllHandlesEmptyInput(t *testing.T) {
 	}
 }
 
-func TestPrefixCacheAndLoadRouterScoreAllDoesNotMutateCache(t *testing.T) {
+func TestPrefixCachePrebleRouterScoreAllDoesNotMutateCache(t *testing.T) {
 	router := newTestRouter(2, nil)
 	seedTokens, err := utils.TokenizeInputText("shared prefix")
 	if err != nil {
@@ -667,7 +668,7 @@ func TestPreble_SharedPrefixCostIsSplitAcrossPods(t *testing.T) {
 
 // cachedPodKeys returns the pods the prefix tree lists for model on the node that
 // matches prompt.
-func cachedPodKeys(t *testing.T, router *prefixCacheAndLoadRouter, model, prompt string) []string {
+func cachedPodKeys(t *testing.T, router *prefixCachePrebleRouter, model, prompt string) []string {
 	t.Helper()
 	tokens, err := utils.TokenizeInputText(prompt)
 	require.NoError(t, err)
@@ -735,4 +736,59 @@ func TestPrefixCachePreble_NoMatchedPods_LogsMetadataOnly(t *testing.T) {
 	assert.Contains(t, logged, `model="m"`)
 	assert.NotContains(t, logged, promptSecret)
 	assert.NotContains(t, logged, "shared prefix text")
+}
+
+// prefix-cache-preble records the prompt and the request's decode load on its target in
+// PostRouteUpdate, from inside Route, so it admits the target first as well.
+func TestPrebleRouteRecordsOnlyAdmittedTarget(t *testing.T) {
+	r := newTestRouter(10, nil)
+	pods := &MockPodList{pods: []*v1.Pod{
+		newPod("preble-pod-1", "10.0.0.1", true, nil),
+		newPod("preble-pod-2", "10.0.0.2", true, nil),
+	}}
+	ctx := createTestRoutingContext("test-model", "a prompt for preble", "rejected")
+	t.Cleanup(ctx.Delete)
+	ctx.SetTargetAdmitter(func(*v1.Pod) error { return types.ErrTargetReplicaInflightExceeded })
+
+	_, err := r.Route(ctx, pods)
+	require.ErrorIs(t, err, types.ErrTargetReplicaInflightExceeded)
+	assert.Empty(t, r.histogram.timestamps, "a rejected request must not be recorded on any pod")
+}
+
+// TestPrebleEvictionLoopStartsLazily checks that building a router starts no
+// eviction loop, and that concurrent first requests start exactly one.
+func TestPrebleEvictionLoopStartsLazily(t *testing.T) {
+	cache.InitForTest()
+
+	unused, err := NewPrefixCachePrebleRouter()
+	require.NoError(t, err)
+	assert.Zero(t, unused.(*prefixCachePrebleRouter).loopStarts.Load(), "an unused router starts no eviction loop")
+
+	podA := newPod("pod-a", "10.0.0.1", true, nil)
+	pods := newMockPodList([]*v1.Pod{podA}, nil)
+	const routers, requests = 3, 16
+	var all []*prefixCachePrebleRouter
+	for i := 0; i < routers; i++ {
+		r, err := NewPrefixCachePrebleRouter()
+		require.NoError(t, err)
+		all = append(all, r.(*prefixCachePrebleRouter))
+	}
+
+	var wg sync.WaitGroup
+	for _, r := range all {
+		for i := 0; i < requests; i++ {
+			wg.Add(1)
+			go func(r *prefixCachePrebleRouter, i int) {
+				defer wg.Done()
+				// The route result is irrelevant; only the first call matters.
+				_, _ = r.Route(createTestRoutingContext("m", prebleSharedPrompt, fmt.Sprintf("req-%d", i)), pods)
+			}(r, i)
+		}
+	}
+	wg.Wait()
+
+	for i, r := range all {
+		assert.Equal(t, int32(1), r.loopStarts.Load(), "router %d starts exactly one eviction loop", i)
+	}
+	assert.Zero(t, unused.(*prefixCachePrebleRouter).loopStarts.Load(), "the unused router stays idle")
 }

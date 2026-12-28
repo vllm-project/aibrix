@@ -23,7 +23,7 @@ For each request, the gateway does the following:
 4. Chooses a pod from the prefix match and the pods' load, as described in :ref:`Choosing the pod <prefix_cache_choosing_pod>`.
 5. Records the chosen pod as holding the request's blocks, so later requests with the same prefix follow it.
 
-The gateway also writes the same prompt fields as plain text, without JSON syntax, for prompt-size estimates: VTC, the ``promptTokens*`` hints of config profiles, and the prompt length used by the SLO queue, in-flight tracking and PD routing. These estimates count the system prompt, instructions, role names and, while ``AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS`` is on, tool definitions, as well as the messages. In KV event sync mode, requests other than chat completions are tokenized from this plain text.
+The gateway also writes the same prompt fields as plain text, without JSON syntax, for prompt-size estimates: VTC, the ``promptTokens*`` hints of config profiles, and the prompt length used by the SLO queue, in-flight tracking and PD routing. These estimates count the system prompt, instructions, role names and, while ``AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS`` is on, tool definitions, as well as the messages. In KV event sync mode, requests other than chat completions and completions are tokenized from this plain text; those two are tokenized by the engine from the request's own fields, forwarded as sent.
 
 Routing modes
 -------------
@@ -126,6 +126,17 @@ Set these variables on the gateway plugin deployment. The defaults are the built
    * - ``AIBRIX_PREFIX_CACHE_ROUTING_IGNORED_FIELDS``
      - ``(empty)``
      - Comma-separated top-level fields left out even when a prompt, trailing or media list would keep them. Unlisted fields are already dropped, so the default is empty. For this and the other two field lists, an unset or empty value keeps the default: a list can be replaced, not cleared.
+   * - ``AIBRIX_PREFIX_CACHE_MEDIA_WEIGHT_IMAGE``, ``AIBRIX_PREFIX_CACHE_MEDIA_WEIGHT_AUDIO`` and ``AIBRIX_PREFIX_CACHE_MEDIA_WEIGHT_VIDEO``
+     - ``0.90`` for all three
+     - Share of the match score one ``image_url``, ``audio_url`` or ``video_url`` chat part takes when it is the request's only media, between ``0`` and ``0.95``. All the text together weighs 1 and a part of weight ``w`` adds ``w / (1 - w)``, so one image at ``0.25`` takes 25% and two take 20% each. A weighted part matches only as a whole, by its type, its URL, its other members such as ``detail``, and the request's ``mm_processor_kwargs`` and ``media_io_kwargs`` settings for its modality, so a URL that shares only its host earns nothing and a video sampled at another frame count is other media. Before matching, the URL's scheme and host are lower-cased, the default port and fragment dropped, and the signature of a recognized signed URL (S3, GCS, CloudFront, Azure SAS) removed, so a re-signed URL for the same file still matches; a URL longer than 8 KiB is matched as sent, and the request is forwarded as sent. ``0`` matches the part as text, as before. Applies only with a local tokenizer, not with the remote tokenizer or KV event sync.
+
+       Media weighting is enabled by default. Unset or empty values keep the defaults. Set all three weights to ``0`` to restore unweighted text matching.
+   * - ``AIBRIX_PREFIX_CACHE_MEDIA_URL_SORT_QUERY``
+     - ``true``
+     - Sort the remaining query parameters of a weighted media URL by name before matching.
+   * - ``AIBRIX_PREFIX_CACHE_MEDIA_URL_DROP_QUERY``
+     - ``false``
+     - Drop the whole query string of a weighted media URL before matching. This merges URLs whose query selects different content, such as a resize width, so enable it only when the query never does.
    * - ``AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER``
      - ``false``
      - Tokenize with the engines' own tokenizer service instead of a local tokenizer.
@@ -160,8 +171,9 @@ The strategy exports these Prometheus metrics:
 * ``aibrix_prefix_cache_routing_errors_total``
 * ``aibrix_prefix_cache_indexer_status``
 * ``aibrix_prefix_cache_routing_text_fallback_total``, by reason ``empty_routing_text``: a prefix-cache route whose JSON body gave no prompt text. Multipart uploads are not counted.
+* ``aibrix_prefix_cache_tokenize_skipped_total``, by reason ``tokenizer_unsupported``, ``invalid_request`` or ``tokenize_error``: a KV-sync request, chat or any other, routed without prefix matching because its tokenization was unavailable or failed. Requests whose client cancelled are not counted.
 
-The decision, selection, latency and error series are recorded by the standalone selection described above. While the default auto-blend is active, those series stay unchanged. ``aibrix_prefix_cache_indexer_status`` and ``aibrix_prefix_cache_routing_text_fallback_total`` are still updated, because scoring tokenizes the prompt.
+The decision, selection, latency and error series are recorded by the standalone selection described above. While the default auto-blend is active, those series stay unchanged. ``aibrix_prefix_cache_indexer_status``, ``aibrix_prefix_cache_routing_text_fallback_total`` and ``aibrix_prefix_cache_tokenize_skipped_total`` are still updated, because scoring tokenizes the prompt.
 
 Related pages
 -------------

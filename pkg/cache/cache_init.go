@@ -173,6 +173,10 @@ type Store struct {
 	// podMetricsScheduling tracks queued or in-flight pod metrics jobs.
 	podMetricsScheduling utils.SyncMap[string, *podMetricsSchedulingState]
 
+	// nodeGPUTypes lazily resolves and caches standard GPU SKU labels from
+	// scheduled Kubernetes Nodes via least-privilege Nodes().Get(nodeName).
+	nodeGPUTypes *nodeGPUTypeResolver
+
 	// Sync prefix indexer - only created when KV sync is enabled
 	syncPrefixIndexer *syncindexer.SyncPrefixHashTable
 
@@ -195,30 +199,10 @@ type Store struct {
 	// (see PodQuarantineChecker). Read by the metrics loops, set at startup.
 	podQuarantine atomic.Pointer[PodQuarantineChecker]
 
-	// gatewaySnapshotCache holds the last published snapshot of all gateway pod entries from
-	// Redis, keyed by Redis key → fields. Swapped atomically by initGatewaySnapshotSync; Load()
-	// returns map[string]map[string]string, the map the tick reads anyway, so storing it costs
-	// nothing. Production code reads gatewayRemoteRunning instead, which carries read times; this
-	// raw view is kept for tests and debugging until the snapshot sync is replaced (#3442).
-	gatewaySnapshotCache atomic.Value
-	// gatewayRemoteRunning holds, for each pod key, the requests_running that the other gateway
-	// instances reported in the latest snapshot, each with when it was read. It is
-	// derived from the same read as gatewaySnapshotCache when that is swapped, so
-	// GetPodsRunningRequestsApprox and syncRunningRequestsGlobally answer with one map lookup
-	// per pod instead of parsing every gateway's fields.
-	gatewayRemoteRunning atomic.Pointer[remoteRunningSnapshot]
-	// snapshotClock is the clock the snapshot sync stamps read times with and that
-	// GetPodsRunningRequestsApprox and syncRunningRequestsGlobally judge their age by. Nil means
-	// time.Now; tests set it, before starting the sync, to age counts without sleeping.
-	snapshotClock func() time.Time
-	// remoteRunningReader, when set, is where GetPodsRunningRequestsApprox and
-	// syncRunningRequestsGlobally take the other gateways' counts from instead of
-	// gatewayRemoteRunning, and what readPodsSharedRoutingState refreshes. Set once at startup
-	// when Redis is configured and AIBRIX_REMOTE_RUNNING_READER_ENABLED is enabled (default true, #3442).
+	// Tests override the clock to age remote counts without sleeping.
+	clock func() time.Time
+	// Initialized once when Redis is configured. Updated by sweeps and exact reads.
 	remoteRunningReader atomic.Pointer[remoteRunningReader]
-	// gatewaySnapshotErrorLog rate-limits the Error-level log of failing snapshot ticks. Nil
-	// means initGatewaySnapshotSync creates one; tests set it to capture lines.
-	gatewaySnapshotErrorLog *rateLimitedErrorLog
 
 	// modelReplicaEmitted tracks pods currently exported via model_replicas for stale-series cleanup.
 	modelReplicaEmitted utils.SyncMap[string, modelReplicaState]
@@ -239,6 +223,9 @@ type Store struct {
 	// Only the hygiene pass touches it, and runningRequestsHygieneBusy keeps that to one
 	// at a time, so it needs no lock.
 	runningRequestsDrift map[string]runningRequestsDriftState
+	// runningRequestsTTLRefreshedAt is when refreshInFlightPodHashTTLs last succeeded. Only
+	// the hygiene pass touches it.
+	runningRequestsTTLRefreshedAt time.Time
 	// runningRequestsClockOffsetMillis is (Redis server time - this process's local
 	// time), in milliseconds, as of the most recent successful liveness heartbeat.
 	// Every gateway instance stamps its heartbeat and computes liveness cutoffs from
@@ -511,6 +498,15 @@ func InitWithOptions(config *rest.Config, stopCh <-chan struct{}, opts InitOptio
 				klog.Fatalf("Model-list verification is unsupported by discovery provider %q", provider.Type())
 			}
 		}
+		if opts.IsGateway && config != nil {
+			if kubeClient, err := kubernetes.NewForConfig(config); err != nil {
+				klog.V(2).InfoS("Skipping node GPU SKU resolver: failed to create Kubernetes client", "err", err)
+			} else {
+				// Initialize before initDiscoveryProvider so initial informer pod
+				// callbacks see nodeGPUTypes without racing and prefetch GPU SKUs.
+				store.nodeGPUTypes = newNodeGPUTypeResolver(kubeClient, stopCh)
+			}
+		}
 		if err := initDiscoveryProvider(store, provider, stopCh); err != nil {
 			klog.Fatalf("Failed to initialize discovery provider: %v", err)
 		}
@@ -526,6 +522,9 @@ func InitWithOptions(config *rest.Config, stopCh <-chan struct{}, opts InitOptio
 			if err := initPodOutputRateCollector(store, prometheus.DefaultRegisterer, stopCh); err != nil {
 				klog.ErrorS(err, "Failed to register pod output rate collector")
 			}
+			if err := initReadyReplicasCollector(store, prometheus.DefaultRegisterer, stopCh); err != nil {
+				klog.ErrorS(err, "Failed to register ready replicas collector")
+			}
 		}
 		initMetricsCache(store, stopCh)
 
@@ -539,18 +538,8 @@ func InitWithOptions(config *rest.Config, stopCh <-chan struct{}, opts InitOptio
 			initTraceCache(opts.RedisClient, stopCh)
 		}
 
-		// Initialize gateway snapshot sync if Redis is available.
-		// Start the remote running reader first so snapshot sync sees whether it is active and
-		// skips its SCAN + cross-gateway read phase.
 		if opts.RedisClient != nil {
 			initRemoteRunningReader(store, stopCh)
-			klog.Info("Initializing gateway snapshot sync")
-			initGatewaySnapshotSync(store, stopCh)
-		}
-
-		// Initialize the real-time running-requests liveness heartbeat if Redis is
-		// available -- see cache_running_requests.go.
-		if opts.RedisClient != nil {
 			klog.Info("Initializing running-requests liveness heartbeat")
 			initRunningRequestsLiveness(store, stopCh)
 		}

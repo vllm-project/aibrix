@@ -518,3 +518,32 @@ func TestMatchPrefixInPlaceBranch(t *testing.T) {
 		"a holder that is stale on a later block stops matching there")
 	assert.Len(t, ready, 4, "the caller's ready-pod set must not be modified at block 0")
 }
+
+func TestMatchPrefixScored(t *testing.T) {
+	cache := NewPrefixHashTable()
+	tokens := []byte("abcdefghijklmnop") // four blocks of the default size
+	hashes := cache.GetPrefixHashes(tokens)
+	assert.Len(t, hashes, 4)
+	cache.AddPrefix(hashes, "m", "ns/full")
+	cache.AddPrefix(hashes[:2], "m", "ns/half")
+	ready := map[string]struct{}{"ns/full": {}, "ns/half": {}}
+
+	plain, plainHashes := cache.MatchPrefix(tokens, "m", ready)
+	nilScored, nilHashes := cache.MatchPrefixScored(tokens, "m", ready, nil)
+	assert.Equal(t, plain, nilScored, "a nil score is MatchPrefix")
+	assert.Equal(t, plainHashes, nilHashes)
+	assert.Equal(t, map[string]int{"ns/full": 100, "ns/half": 50}, plain)
+
+	var depths []int
+	scored, _ := cache.MatchPrefixScored(tokens, "m", ready, func(depth int) int {
+		depths = append(depths, depth)
+		return []int{0, 10, 20, 0, 90}[depth]
+	})
+	assert.Equal(t, []int{1, 2, 3, 4}, depths, "the score is asked for each matched depth, in order")
+	// Depth 3 scores 0, which is kept at 1 so the pod still shows a hit; depth 4 scores 90.
+	assert.Equal(t, map[string]int{"ns/full": 90, "ns/half": 20}, scored)
+}
+
+func TestBlockSize(t *testing.T) {
+	assert.Equal(t, prefixCacheBlockSize, BlockSize())
+}

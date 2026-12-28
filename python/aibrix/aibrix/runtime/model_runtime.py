@@ -53,6 +53,16 @@ def sanitize_ipc_name(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]", "-", name)
 
 
+def _claim_uid(claim_ref: Optional[Dict[str, str]]) -> str:
+    """The UID of the claim an engine runs for, or "" when it is not known."""
+    return (claim_ref or {}).get("uid") or ""
+
+
+def _claim_label(claim_ref: Optional[Dict[str, str]]) -> str:
+    claim_ref = claim_ref or {}
+    return f"{claim_ref.get('namespace', '')}/{claim_ref.get('name', '')}"
+
+
 logger = logging.getLogger(__name__)
 
 # NVML owns a process-global initialization state. Snapshot requests can run
@@ -232,6 +242,30 @@ class SharedMemoryKVController(KVController):
 # --------------------------------------------------------------------------- #
 # Real implementations (require a GPU + kvcached + engine at runtime)
 # --------------------------------------------------------------------------- #
+_RESERVED_ENGINE_ENV_KEYS = frozenset(
+    {
+        "CUDA_VISIBLE_DEVICES",
+        "NVIDIA_VISIBLE_DEVICES",
+        "VLLM_SERVER_DEV_MODE",
+        "ENABLE_KVCACHED",
+        "KVCACHED_AUTOPATCH",
+        "KVCACHED_IPC_NAME",
+    }
+)
+
+
+def _validate_engine_env(engine_config: Optional[Dict]) -> None:
+    for key, value in ((engine_config or {}).get("env") or {}).items():
+        if key in _RESERVED_ENGINE_ENV_KEYS:
+            raise ValueError(
+                f"cannot override runtime-managed environment variable {key!r}"
+            )
+        if not key or "=" in key or "\0" in key:
+            raise ValueError(f"invalid engine environment variable name {key!r}")
+        if not isinstance(value, str) or "\0" in value:
+            raise ValueError(f"invalid value for engine environment variable {key!r}")
+
+
 def kvcached_env(
     ipc_name: str, extra: Optional[Dict[str, str]] = None
 ) -> Dict[str, str]:
@@ -242,11 +276,12 @@ def kvcached_env(
     on one /dev/shm segment and defeat per-model KV budgets.
     """
     env = dict(os.environ)
+    if extra:
+        env.update(extra)
+    # Runtime-managed kvcached settings take precedence over model overrides.
     env["ENABLE_KVCACHED"] = "true"
     env["KVCACHED_AUTOPATCH"] = "1"
     env["KVCACHED_IPC_NAME"] = ipc_name
-    if extra:
-        env.update(extra)
     return env
 
 
@@ -997,7 +1032,7 @@ class SubprocessEngineLauncher(EngineLauncher):
                 str(inst.port),
                 "--enable-sleep-mode",
             ]
-        env = kvcached_env(inst.ipc_name)
+        env = kvcached_env(inst.ipc_name, (engine_config or {}).get("env"))
         env.setdefault("VLLM_SERVER_DEV_MODE", "1")  # enable /sleep, /wake_up
         cmd = [sys.executable, "-m", module]
         for key, value in _engine_args(engine_config, additional_config).items():
@@ -1081,7 +1116,8 @@ def _resolve_model_path(artifact_url: str) -> str:
     - ``huggingface://`` / ``hf://`` hand the bare repo id to the engine, which
       downloads from the Hugging Face Hub natively (no aibrix downloader needed).
     - Remote stores the engine can't fetch (``s3://``, ``tos://``,
-      ``gcs://``/``gs://``) are staged locally via the aibrix downloader.
+      ``gcs://``/``gs://``, ``az://``) are staged locally via the aibrix
+      downloader.
       Download errors (bad URL, unsupported scheme, missing credentials,
       missing object, a missing backend dependency) are raised.
     """
@@ -1993,11 +2029,22 @@ class ModelRuntime:
         additional_config: Optional[Dict[str, str]] = None,
         claim_ref: Optional[Dict[str, str]] = None,
     ) -> ModelInstance:
+        _validate_engine_env(engine_config)
         with self._operation_lock, self._lock:
             if engine == "vllm":
                 validate_vllm_parallelism(engine_config, additional_config)
             existing = self._models.get(model_name)
             if existing is not None:
+                # An engine runs for one claim. Another claim that asks for the
+                # same model name is refused rather than handed this engine,
+                # which it would share and stop when it goes. The engine holds
+                # the name on this pod until it is stopped, even after it failed.
+                owner = _claim_uid(existing.claim_ref)
+                if owner and _claim_uid(claim_ref) not in ("", owner):
+                    raise ValueError(
+                        f"model {model_name!r} on this pod belongs to ModelClaim "
+                        f"{_claim_label(existing.claim_ref)}"
+                    )
                 if existing.phase == "failed":
                     raise RuntimeError(
                         f"model {model_name!r} has failed on this pod; "

@@ -1741,31 +1741,20 @@ func TestStore_DoneRequestTrace_OutputPredictorGuard(t *testing.T) {
 	store.DoneRequestTrace(errCtx, "r-err", "m1", 100, 25, 0)
 	errCtx.Delete()
 
-	// Multi-candidate requests (N > 1 or BestOf > 1) sum completion tokens across choices -> skipped.
-	multiNCtx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "r-n", "")
-	multiNCtx.N = 4
-	store.DoneRequestTrace(multiNCtx, "r-n", "m1", 100, 400, 0)
-	multiNCtx.Delete()
-
-	bestOfCtx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "r-bestof", "")
-	bestOfCtx.BestOf = 2
-	store.DoneRequestTrace(bestOfCtx, "r-bestof", "m1", 100, 200, 0)
-	bestOfCtx.Delete()
+	// Multi-candidate requests (n > 1 or best_of > 1) sum completion tokens across choices -> skipped.
+	multiCtx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "r-multi", "")
+	multiCtx.MultiCandidate = true
+	store.DoneRequestTrace(multiCtx, "r-multi", "m1", 100, 400, 0)
+	multiCtx.Delete()
 
 	require.Empty(t, predictor.traces, "zero, negative, partial, errored, or multi-candidate traces must not poison OutputPredictor")
 
-	// Valid single-candidate positive usage (default 0, explicit 1, or nil context) -> recorded.
+	// Valid single-candidate positive usage (a context or nil) -> recorded.
 	okCtx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "r-ok", "")
 	store.DoneRequestTrace(okCtx, "r-ok", "m1", 128, 64, 0)
 	okCtx.Delete()
 
-	singleCtx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "r-single", "")
-	singleCtx.N = 1
-	singleCtx.BestOf = 1
-	store.DoneRequestTrace(singleCtx, "r-single", "m1", 64, 32, 0)
-	singleCtx.Delete()
-
 	store.DoneRequestTrace(nil, "r-ok-nil", "m1", 32, 16, 0)
 
-	require.Equal(t, [][2]int{{128, 64}, {64, 32}, {32, 16}}, predictor.traces)
+	require.Equal(t, [][2]int{{128, 64}, {32, 16}}, predictor.traces)
 }

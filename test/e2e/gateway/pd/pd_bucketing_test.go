@@ -137,22 +137,36 @@ func TestPDDisaggregationVLLMBucketDecodeDownFallbackToCombined(t *testing.T) {
 	ctx := context.Background()
 	k8sClient, _ := initializeClient(ctx, t)
 
-	initialPods, err := k8sClient.CoreV1().Pods("default").List(ctx, v1.ListOptions{})
+	// Only the medium storm's pods are counted, here and in the wait after the delete: the
+	// namespace also holds pods that other packages create and delete, and the wait must not
+	// depend on them.
+	mediumStormPodsSelector := "storm-service-name=" + bucketMediumStorm
+	initialPods, err := k8sClient.CoreV1().Pods("default").List(ctx, v1.ListOptions{
+		LabelSelector: mediumStormPodsSelector,
+	})
 	require.NoError(t, err)
 	initialCount := len(initialPods.Items)
 
 	decodePods, err := k8sClient.CoreV1().Pods("default").List(ctx, v1.ListOptions{
-		LabelSelector: "role-name=decode,storm-service-name=" + bucketMediumStorm,
+		LabelSelector: "role-name=decode," + mediumStormPodsSelector,
 	})
 	require.NoError(t, err)
 	require.NotEmpty(t, decodePods.Items, "expected at least one decode pod in medium storm")
 
 	podToDelete := decodePods.Items[0].Name
 	t.Logf("deleting medium-storm decode pod: %s", podToDelete)
+	// The pod's object is held after the delete, so its replacement, which has the same name,
+	// cannot come up and take the medium prompt back from the combined pod before the check below.
+	releasePod := holdPodForDeletion(t, k8sClient, "default", podToDelete)
 	require.NoError(t, k8sClient.CoreV1().Pods("default").Delete(ctx, podToDelete, v1.DeleteOptions{}))
+	forgetPDRoutingReadiness(modelNameVLLMBucket)
 
 	t.Cleanup(func() {
-		validateAllPodsAreReady(t, k8sClient, initialCount)
+		// The checks are done, so let the pod go and the replacement come up.
+		releasePod()
+		validateAllPodsAreReady(t, k8sClient, initialCount, mediumStormPodsSelector)
+		// Forgotten again so the wait below is a real one, whatever ran since the delete.
+		forgetPDRoutingReadiness(modelNameVLLMBucket)
 		waitForPDDisaggregationRouting(t, modelNameVLLMBucket)
 		t.Logf("medium-storm decode pod %s has been recreated", podToDelete)
 	})

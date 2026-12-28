@@ -58,6 +58,13 @@ const (
 	// Example: "stormservice.orchestration.aibrix.ai/role-revision.decode" = "3"
 	RoleRevisionAnnotationPrefix     = "stormservice.orchestration.aibrix.ai/role-revision"
 	RoleRevisionNameAnnotationPrefix = "stormservice.orchestration.aibrix.ai/role-revision-name"
+	// RoleServicesAnnotationKey declares the per-role Services owned by a StormService.
+	// The value is a JSON array of role service entries; see pkg/controller/stormservice/exposure.
+	RoleServicesAnnotationKey = "stormservice.orchestration.aibrix.ai/role-services"
+	// RoleServiceManagedByLabelKey marks the Services generated from RoleServicesAnnotationKey.
+	// Cleanup filters on it because the headless Service carries the same owner reference.
+	RoleServiceManagedByLabelKey   = "stormservice.orchestration.aibrix.ai/managed-by"
+	RoleServiceManagedByLabelValue = "role-exposure"
 
 	StormServiceNameEnvKey = "STORM_SERVICE_NAME"
 	RoleSetNameEnvKey      = "ROLESET_NAME"

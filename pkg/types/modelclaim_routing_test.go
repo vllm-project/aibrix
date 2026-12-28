@@ -80,3 +80,46 @@ func TestTargetAddressPortZeroIsNotRoutable(t *testing.T) {
 	ctx.SetTargetPod(pod)
 	assert.Equal(t, "", ctx.TargetAddress())
 }
+
+// An IPv6 pod IP must be bracketed, or the host:port is ambiguous and Envoy cannot
+// connect to it. Every way the address is built is covered: a ModelClaim port, the
+// port label, and a port a router set explicitly.
+func TestTargetAddressBracketsIPv6(t *testing.T) {
+	const ip = "2001:db8::1"
+	claim := map[string]string{
+		constants.ModelClaimPodAnnotationPrefix + "qwen": `{"model":"qwen-0.5b","port":9001}`,
+	}
+	tests := []struct {
+		name        string
+		model       string
+		annotations map[string]string
+		targetPort  int
+		want        string
+	}{
+		{name: "modelclaim port", model: "qwen-0.5b", annotations: claim, want: "[2001:db8::1]:9001"},
+		{name: "label port", model: "other-model", want: "[2001:db8::1]:8000"},
+		{name: "explicit target port", model: "other-model", targetPort: 9100, want: "[2001:db8::1]:9100"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := NewRoutingContext(context.Background(), "algo", tc.model, "msg", "r1", "")
+			defer ctx.Delete()
+			pod := &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "p1",
+					Labels:      map[string]string{constants.ModelLabelPort: "8000"},
+					Annotations: tc.annotations,
+				},
+				Status: v1.PodStatus{PodIP: ip},
+			}
+			ctx.SetTargetPod(pod)
+			if tc.targetPort != 0 {
+				ctx.SetTargetPort(tc.targetPort)
+			}
+			assert.Equal(t, tc.want, ctx.TargetAddress())
+			if tc.targetPort == 0 {
+				assert.Equal(t, tc.want, ctx.PodAddress(pod), "PodAddress must match TargetAddress")
+			}
+		})
+	}
+}

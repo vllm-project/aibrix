@@ -142,6 +142,9 @@ func (c *Store) addPod(obj interface{}) {
 		for _, l := range listeners {
 			l.OnPodFlakyReAdd(pod)
 		}
+		if pod.Spec.NodeName != "" {
+			c.prefetchNodeGPUType(pod.Spec.NodeName)
+		}
 	}()
 
 	c.mu.Lock()
@@ -208,6 +211,9 @@ func (c *Store) updatePod(oldObj interface{}, newObj interface{}) {
 		for _, l := range listeners {
 			l.OnPodFlakyReAdd(newPod)
 		}
+		if newHasModelInfo && !newIsWorker && newPod.Spec.NodeName != "" {
+			c.prefetchNodeGPUType(newPod.Spec.NodeName)
+		}
 	}()
 
 	c.mu.Lock()
@@ -250,6 +256,7 @@ func (c *Store) updatePod(oldObj interface{}, newObj interface{}) {
 		c.reconcileModelClaimMetrics(oldMetaPod, nil, nil)
 		c.clearPodMetricsBackoff(oldPod.Namespace, oldPod.Name)
 		c.clearPodMetricsScheduling(oldPod.Namespace, oldPod.Name)
+		utils.UnregisterPodKey(oldPod.Namespace, oldPod.Name)
 		klog.InfoS("ignored ray worker pod", "old pod", oldPod.Name, "new pod", newPod.Name)
 		return
 	}
@@ -277,6 +284,7 @@ func (c *Store) updatePod(oldObj interface{}, newObj interface{}) {
 		c.reconcileModelClaimMetrics(oldMetaPod, nil, nil)
 		c.clearPodMetricsBackoff(oldPod.Namespace, oldPod.Name)
 		c.clearPodMetricsScheduling(oldPod.Namespace, oldPod.Name)
+		utils.UnregisterPodKey(oldPod.Namespace, oldPod.Name)
 	}
 
 	klog.V(4).Infof("POD UPDATED: %s/%s %s", newPod.Namespace, newPod.Name, newPod.Status.Phase)
@@ -343,6 +351,7 @@ func (c *Store) deletePod(obj interface{}) {
 
 	c.clearPodMetricsBackoff(namespace, name)
 	c.clearPodMetricsScheduling(namespace, name)
+	utils.UnregisterPodKey(namespace, name)
 	rateCalculator.PurgeEntriesForPod(namespace, name)
 
 	klog.V(4).Infof("POD DELETED: %s/%s", namespace, name)
@@ -414,7 +423,7 @@ func (c *Store) setModelBaseModelLocked(model *modelv1alpha1.ModelAdapter) {
 			}
 		}
 	}
-	meta.BaseModel = base
+	meta.SetBaseModel(base)
 }
 
 func (c *Store) deleteModelAdapter(obj interface{}) {
@@ -457,6 +466,11 @@ func (c *Store) addPodLocked(pod *v1.Pod, claimMetrics map[string]*modelClaimMet
 	}
 
 	c.bufferPod.claimMetrics = claimMetrics
+	baseEngine := PodEngineType(pod, "")
+	c.bufferPod.baseEngine = baseEngine
+	c.bufferPod.servingConfig = PodServingConfig(pod, baseEngine)
+	c.bufferPod.specGPUType = utils.PodGPUTypeFromSpec(pod)
+	c.bufferPod.requestDeploymentMode = PodRequestDeploymentMode(pod)
 
 	// A pod key that was deleted moments ago (a transient health-check flap on a
 	// busy pod, or the delete+re-add updatePod does for every in-place K8s pod
@@ -518,6 +532,7 @@ func (c *Store) addPodLocked(pod *v1.Pod, claimMetrics map[string]*modelClaimMet
 	metaPod, loaded := c.metaPods.LoadOrStore(key, c.bufferPod)
 	if !loaded {
 		c.bufferPod = nil
+		utils.RegisterPodKey(pod.Namespace, pod.Name)
 		metaPod.gatewayMetricLabelValues()
 	} else {
 		// An entry already existed, so this buffer wasn't consumed and will
@@ -637,6 +652,8 @@ func (c *Store) podLifecycleListenersLocked() []PodLifecycleListener {
 	return append([]PodLifecycleListener(nil), c.podLifecycleListeners...)
 }
 
+// deletePodLocked leaves the pod's cached key registered, because updatePod re-adds the pod right
+// away. A caller that does not re-add it calls utils.UnregisterPodKey.
 func (c *Store) deletePodLocked(podName, podNamespace string) *Pod {
 	key := utils.GeneratePodKey(podNamespace, podName)
 

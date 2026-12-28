@@ -604,6 +604,26 @@ msgstr ""
 msgid "Then use AI Runtime to download the model from GCS:"
 msgstr "然后使用 AI Runtime 从 GCS 下载模型："
 
+#: ../../source/features/model-serving/runtime.rst:465
+msgid "Download From Azure Blob Storage"
+msgstr "从 Azure Blob Storage 下载"
+
+#: ../../source/features/model-serving/runtime.rst:466
+msgid ""
+"Azure Blob Storage uses ``az://`` URIs and authenticates via "
+"``DefaultAzureCredential`` (for example Azure Kubernetes Service Workload"
+" Identity or Managed Identity), ``AZURE_STORAGE_SAS_TOKEN``, "
+"``AZURE_STORAGE_ACCOUNT_KEY``, or ``AZURE_STORAGE_CONNECTION_STRING``."
+msgstr ""
+"Azure Blob Storage 使用 ``az://`` URI，并支持通过 ``DefaultAzureCredential`` "
+"（例如 Azure Kubernetes Service Workload Identity 或托管标识）、 "
+"``AZURE_STORAGE_SAS_TOKEN`` 、 ``AZURE_STORAGE_ACCOUNT_KEY`` 或 "
+"``AZURE_STORAGE_CONNECTION_STRING`` 进行身份验证。"
+
+#: ../../source/features/model-serving/runtime.rst:480
+msgid "Then use AI Runtime to download the model from Azure Blob Storage:"
+msgstr "然后使用 AI Runtime 从 Azure Blob Storage 下载模型："
+
 #: ../../source/features/model-serving/runtime.rst:441
 msgid "Model Configuration API"
 msgstr "模型配置 API"

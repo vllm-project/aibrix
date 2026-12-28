@@ -79,13 +79,12 @@ import (
 
 // Create a remote tokenizer
 config := tokenizer.RemoteTokenizerConfig{
-    Engine:             "vllm",
-    Endpoint:           "http://vllm-service:8000",
-    Model:              "meta-llama/Llama-2-7b-hf",
-    Timeout:            30 * time.Second,
-    MaxRetries:         3,
-    AddSpecialTokens:   true,
-    ReturnTokenStrings: true,
+    Engine:           "vllm",
+    Endpoint:         "http://vllm-service:8000",
+    Model:            "meta-llama/Llama-2-7b-hf",
+    Timeout:          30 * time.Second,
+    MaxRetries:       3,
+    AddSpecialTokens: true,
 }
 
 tok, err := tokenizer.NewRemoteTokenizer(config)
@@ -104,11 +103,11 @@ if extended, ok := tok.(interface {
     ctx := context.Background()
     
     // Tokenize with options
+    addSpecialTokens := true
     input := tokenizer.TokenizeInput{
-        Type:                tokenizer.CompletionInput,
-        Text:                "Hello, world!",
-        AddSpecialTokens:    true,
-        ReturnTokenStrings:  true,
+        Type:             tokenizer.CompletionInput,
+        Text:             "Hello, world!",
+        AddSpecialTokens: &addSpecialTokens,
     }
     result, err := extended.TokenizeWithOptions(ctx, input)
     if err != nil {
@@ -117,7 +116,6 @@ if extended, ok := tok.(interface {
     
     fmt.Printf("Token count: %d\n", result.Count)
     fmt.Printf("Tokens: %v\n", result.Tokens)
-    fmt.Printf("Token strings: %v\n", result.TokenStrings)
     
     // Detokenize
     text, err := extended.Detokenize(ctx, result.Tokens)
@@ -159,13 +157,19 @@ if extended, ok := tok.(interface {
 }); ok {
     ctx := context.Background()
     
-    chatInput := tokenizer.TokenizeInput{
-        Type: tokenizer.ChatInput,
-        Messages: json.RawMessage(`[
+    // Fields are the chat request body's top-level fields, values as sent. The
+    // engine adapter forwards the ones its tokenize API takes.
+    var fields map[string]json.RawMessage
+    _ = json.Unmarshal([]byte(`{
+        "messages": [
             {"role": "system", "content": "You are a helpful assistant."},
             {"role": "user", "content": "What is the weather today?"}
-        ]`),
-        AddGenerationPrompt: true,
+        ],
+        "add_generation_prompt": true
+    }`), &fields)
+    chatInput := tokenizer.TokenizeInput{
+        Type:   tokenizer.ChatInput,
+        Fields: fields,
     }
     
     result, err := extended.TokenizeWithOptions(ctx, chatInput)
@@ -222,13 +226,14 @@ The package currently supports the following remote tokenizer engines:
 
 1. **vLLM** (`vllm`)
    - Full support for tokenization and detokenization
-   - Chat template support: chat messages are rendered with `tools`, `chat_template`, `chat_template_kwargs`, `reasoning_effort`, `documents` and `continue_final_message`; vLLM renders `reasoning_effort` and `documents` from v0.35.0 and earlier versions ignore them
+   - Chat template support: the chat request fields in `vllmChatFields` are forwarded as sent, including `tools`, `chat_template`, `chat_template_kwargs`, `reasoning_effort`, `documents`, `response_format`, `media_io_kwargs`, `add_generation_prompt` and `continue_final_message`
    - Special tokens handling
    - Multimodal support (via `mm_processor_kwargs`)
 
 2. **SGLang** (`sglang`)
    - Tokenization through `/tokenize` (also served as `/v1/tokenize`), for text prompts and chat messages
-   - Chat messages are rendered as for `/v1/chat/completions`, with `tools`, `tool_choice`, `reasoning_effort`, `continue_final_message` and `chat_template_kwargs`; `add_generation_prompt` is not sent
+   - Chat messages are rendered as for `/v1/chat/completions`, with the fields in `sglangChatFields` forwarded as sent, including `tools`, `tool_choice`, `reasoning_effort`, `thinking`, `reasoning`, `task` and `chat_template_kwargs`; `add_generation_prompt` and `add_special_tokens` are not sent
+   - A completion prompt sends only `prompt`: SGLang's `/v1/completions` does not take `add_special_tokens`, so forwarding a request's own value would not match what it prefills
    - No detokenization
 
 ## Extending the Package
@@ -306,15 +311,16 @@ interface {
 #### TokenizeInput
 ```go
 type TokenizeInput struct {
-    Type                TokenizeInputType     // "completion" or "chat"
-    Text                string                // For completion input
-    Messages            json.RawMessage       // For chat input
-    AddSpecialTokens    bool                 // Add special tokens
-    ReturnTokenStrings  bool                 // Return token strings
-    AddGenerationPrompt bool                 // For chat only
-    Tools               json.RawMessage       // For chat input (optional)
+    Type             TokenizeInputType          // "completion" or "chat"
+    Text             string                     // Completion prompt the gateway built
+    AddSpecialTokens *bool                      // With Text; nil leaves the engine's default
+    Fields           map[string]json.RawMessage // Request body fields, values as sent
 }
 ```
+
+With `Fields`, each engine adapter forwards only the keys its tokenize API takes
+for that input type, byte for byte (see `vllmChatFields`, `sglangChatFields` and
+the completion lists in the adapters). A key that is not listed is never sent.
 
 #### TokenizeResult
 ```go
@@ -339,13 +345,12 @@ type ChatMessage struct {
 ### RemoteTokenizerConfig
 ```go
 type RemoteTokenizerConfig struct {
-    Engine             string        // "vllm", "sglang", etc.
-    Endpoint           string        // Base URL
-    Model              string        // Model name (optional)
-    Timeout            time.Duration // Request timeout
-    MaxRetries         int          // Retry attempts
-    AddSpecialTokens   bool         // Default: true
-    ReturnTokenStrings bool         // Default: false
+    Engine           string        // "vllm", "sglang", etc.
+    Endpoint         string        // Base URL
+    Model            string        // Model name (optional)
+    Timeout          time.Duration // Request timeout
+    MaxRetries       int           // Retry attempts
+    AddSpecialTokens bool          // Default: true
 }
 ```
 

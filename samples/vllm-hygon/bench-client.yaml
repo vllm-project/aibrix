@@ -1,0 +1,47 @@
+# Benchmark client. It runs `vllm bench serve` from the same image as the
+# model replicas and reads the tokenizer from the model directory.
+#
+# Replace <MODEL_DIR> with the same model directory as in model.yaml before
+# applying.
+#
+# The client only sends requests from the CPU, but the HCU build of vLLM
+# initializes the device when it is imported. With a sliced HCU (for example
+# hcucores: 10) `vllm bench serve` fails with
+# `RuntimeError: No CUDA GPUs are available`, so the client holds a whole HCU.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: bench-client
+  namespace: aibrix-bench
+spec:
+  restartPolicy: Never
+  containers:
+    - name: client
+      image: harbor.sourcefind.cn:5443/hcu/admin/base/vllm:0.28.1-ubuntu22.04-dtk2610-py3.12
+      imagePullPolicy: IfNotPresent
+      command: ["sleep", "infinity"]
+      resources:
+        requests:
+          cpu: "4"
+          memory: 8Gi
+        limits:
+          cpu: "8"
+          memory: 16Gi
+          hygon.com/hcunum: "1"
+          hygon.com/hcucores: "100"
+          hygon.com/hcumem: "65520"
+      volumeMounts:
+        - name: models
+          mountPath: /models/Qwen3-8B
+          readOnly: true
+        - name: shm
+          mountPath: /dev/shm
+  volumes:
+    - name: models
+      hostPath:
+        path: <MODEL_DIR>
+        type: Directory
+    - name: shm
+      emptyDir:
+        medium: Memory
+        sizeLimit: 8Gi

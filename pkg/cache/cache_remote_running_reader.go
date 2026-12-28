@@ -18,12 +18,11 @@ package cache
 
 import (
 	"context"
+	"errors"
 	"math"
 	"math/rand/v2"
-	"os"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -36,14 +35,9 @@ import (
 )
 
 // The remote running reader (#3442) reads the other gateways' running counts from the
-// aibrix:rrq:* hashes the request path already keeps live, instead of from the gateway snapshot.
-// It is enabled by default when Redis is configured. Set AIBRIX_REMOTE_RUNNING_READER_ENABLED=false
-// (or 0/off/no/disabled) to disable it and keep the snapshot sync as the sole source of
-// GetPodsRunningRequestsApprox's and the realtime_num_requests_running gauge's remote counts.
+// aibrix:rrq:* hashes the request path already keeps live.
 const (
-	remoteRunningReaderEnabledEnv     = "AIBRIX_REMOTE_RUNNING_READER_ENABLED"
-	remoteRunningReaderIntervalEnv    = "AIBRIX_REMOTE_RUNNING_READER_INTERVAL"
-	defaultRemoteRunningReaderEnabled = true
+	remoteRunningReaderIntervalEnv = "AIBRIX_REMOTE_RUNNING_READER_INTERVAL"
 	// defaultRemoteRunningReaderInterval is the middle of the 500 ms-2 s range that cost the
 	// same in the candidate simulation of #3442.
 	defaultRemoteRunningReaderInterval = time.Second
@@ -54,9 +48,11 @@ const (
 	// this many intervals, so two consecutive failed sweeps (a GC pause, a Redis blip) are
 	// tolerated before the pod falls back to this gateway's own count.
 	remoteRunningReaderMaxAgeIntervals = 3
-	// remoteRunningReaderBatchSize limits how many HGETALLs share one pipeline, as
-	// gatewaySnapshotHGetAllBatchSize does for the snapshot.
+	// Bound the number of HGETALLs in a single pipeline.
 	remoteRunningReaderBatchSize = 100
+	// remoteRunningReaderErrorLogInterval is how often each recurring sweep failure is logged
+	// at Error level; repeats within it are only counted.
+	remoteRunningReaderErrorLogInterval = 30 * time.Second
 )
 
 // remoteRunningReader holds, per pod key, the other live gateways' summed running count with the
@@ -84,49 +80,25 @@ func newRemoteRunningReader(store *Store, interval time.Duration) *remoteRunning
 		store:    store,
 		interval: interval,
 		maxAge:   remoteRunningReaderMaxAgeIntervals * interval,
-		errLog:   newRateLimitedErrorLog(gatewaySnapshotErrorLogInterval),
+		errLog:   newRateLimitedErrorLog(remoteRunningReaderErrorLogInterval),
 	}
 }
 
-// parseRemoteRunningReaderEnabled parses raw after trimming whitespace. In addition to
-// strconv.ParseBool spellings, it accepts on/yes/y/enabled/enable as true and
-// off/no/n/disabled/disable as false. Any other non-empty value returns (false, false) so an
-// operator typo during an incident fails closed rather than silently leaving the reader on.
-func parseRemoteRunningReaderEnabled(raw string, defaultValue bool) (enabled bool, valid bool) {
-	if raw == "" {
-		return defaultValue, true
+// now is clock, or time.Now when it is unset.
+func (c *Store) now() time.Time {
+	if c.clock != nil {
+		return c.clock()
 	}
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "1", "t", "true", "y", "yes", "on", "enable", "enabled":
-		return true, true
-	case "0", "f", "false", "n", "no", "off", "disable", "disabled":
-		return false, true
-	default:
-		return false, false
-	}
+	return time.Now()
 }
 
-func loadRemoteRunningReaderEnabled(defaultValue bool) bool {
-	raw := os.Getenv(remoteRunningReaderEnabledEnv)
-	enabled, valid := parseRemoteRunningReaderEnabled(raw, defaultValue)
-	if !valid {
-		klog.ErrorS(nil, "invalid environment variable value; disabling remote running reader (fail-closed)",
-			"key", remoteRunningReaderEnabledEnv, "value", raw)
-		return false
-	}
-	if raw == "" {
-		klog.Infof("set %s: %v, using default value", remoteRunningReaderEnabledEnv, enabled)
-	} else {
-		klog.Infof("set %s: %v", remoteRunningReaderEnabledEnv, enabled)
-	}
-	return enabled
+type remoteRunningEntry struct {
+	count  int64
+	readAt time.Time
 }
 
-// initRemoteRunningReader starts the reader when AIBRIX_REMOTE_RUNNING_READER_ENABLED is true and
-// Redis is configured. Otherwise it does nothing, and store.remoteRunningReader stays nil, which
-// keeps every consumer on the gateway snapshot.
 func initRemoteRunningReader(store *Store, stopCh <-chan struct{}) {
-	if store.redisClient == nil || !loadRemoteRunningReaderEnabled(defaultRemoteRunningReaderEnabled) {
+	if store.redisClient == nil {
 		return
 	}
 	interval := utils.LoadEnvDuration(remoteRunningReaderIntervalEnv, defaultRemoteRunningReaderInterval)
@@ -204,7 +176,7 @@ func (r *remoteRunningReader) sweep() {
 	first := sort.SearchStrings(keys, r.resumeAt) % len(keys)
 	keys = append(keys[first:len(keys):len(keys)], keys[:first]...)
 
-	sweepStart := c.snapshotNow()
+	sweepStart := c.now()
 	halfInterval := r.interval / 2
 	toRead := make([]string, 0, len(keys))
 	for _, podKey := range keys {
@@ -249,13 +221,13 @@ func (r *remoteRunningReader) sweep() {
 
 	for start := 0; start < len(toRead); start += remoteRunningReaderBatchSize {
 		chunk := toRead[start:min(start+remoteRunningReaderBatchSize, len(toRead))]
-		readAt := c.snapshotNow()
+		readAt := c.now()
 		pipe := client.Pipeline()
 		cmds := make([]*redis.MapStringStringCmd, len(chunk))
 		for i, podKey := range chunk {
 			cmds[i] = pipe.HGetAll(ctx, runningRequestsKeyForPodKey(podKey))
 		}
-		// As in readGatewaySnapshots: a Redis error reply for one key does not make its
+		// A Redis error reply for one key does not make its
 		// batch-mates unread, but a timeout or dropped connection says nothing about any of them.
 		if _, err := pipe.Exec(ctx); err != nil && !isRedisReply(err) {
 			klog.V(4).ErrorS(err, "remote running reader stopped before reading every pod", "read", read, "pods", len(toRead))
@@ -294,7 +266,7 @@ func (r *remoteRunningReader) publish(podKey string, count int64, readAt time.Ti
 
 // freshCount returns podKey's remote count and whether an entry has been read for podKey yet.
 // Once read, the remote count is returned while within maxAge before now (exactly maxAge old
-// still counts, as in remoteRunningSnapshot.freshCount), and 0 after that so the pod falls back
+// still counts), and 0 after that so the pod falls back
 // to this gateway's own count. Callers emitting gauges (syncRunningRequestsGlobally) skip
 // unread pods, matching #3325.
 func (r *remoteRunningReader) freshCount(podKey string, now time.Time) (int64, bool) {
@@ -320,8 +292,7 @@ func (r *remoteRunningReader) pruneDeletedPods() {
 
 // sumOtherLiveRunning sums the running counts in a pod's aibrix:rrq hash of the live gateways
 // other than this one. This gateway's own field is left out: its local atomic is always fresher.
-// As in remoteRunningByPod, a value that is not a positive integer is skipped, and the sum
-// saturates instead of wrapping.
+// Skip non-positive or malformed counts and saturate on overflow.
 func sumOtherLiveRunning(fields map[string]string, live map[string]struct{}) int64 {
 	var sum int64
 	for gw, v := range fields {
@@ -358,9 +329,9 @@ var (
 )
 
 // recordFreshness sets the reader's freshness gauges over podKeys at the end of a sweep. They are
-// registered only once the reader runs, so a gateway with the reader off exports nothing new.
+// registered lazily on the first sweep.
 func (r *remoteRunningReader) recordFreshness(podKeys []string) {
-	now := r.store.snapshotNow()
+	now := r.store.now()
 	var fresh, stale, unread int
 	var oldest time.Duration
 	for _, podKey := range podKeys {
@@ -397,4 +368,68 @@ func (r *remoteRunningReader) recordFreshness(podKeys []string) {
 	remoteRunningReaderPods.WithLabelValues(remoteRunningPodStale).Set(float64(stale))
 	remoteRunningReaderPods.WithLabelValues(remoteRunningPodUnread).Set(float64(unread))
 	remoteRunningReaderOldestAge.Set(oldest.Seconds())
+}
+
+// isRedisReply reports whether err is an error reply from the Redis server (such as WRONGTYPE),
+// as opposed to a failure to get a reply at all (a timeout, a dropped connection).
+func isRedisReply(err error) bool {
+	var re redis.Error
+	return errors.As(err, &re)
+}
+
+// rateLimitedErrorLog limits each recurring error independently. The sweep is its only caller
+// today, but mu keeps it safe for concurrent use: a concurrent write to the events map would
+// crash the process.
+type rateLimitedErrorLog struct {
+	mu       sync.Mutex // guards events
+	interval time.Duration
+	now      func() time.Time
+	emit     func(err error, msg string, keysAndValues ...interface{})
+	events   map[string]*rateLimitedErrorEvent
+}
+
+type rateLimitedErrorEvent struct {
+	last       time.Time
+	suppressed int
+}
+
+func newRateLimitedErrorLog(interval time.Duration) *rateLimitedErrorLog {
+	return &rateLimitedErrorLog{
+		interval: interval,
+		now:      time.Now,
+		emit:     klog.ErrorS,
+		events:   map[string]*rateLimitedErrorEvent{},
+	}
+}
+
+// log emits msg for event unless one was emitted for it less than interval ago, in which case
+// the occurrence is only counted toward the next line's "suppressed" value.
+func (l *rateLimitedErrorLog) log(event string, err error, msg string, keysAndValues ...interface{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	ev := l.events[event]
+	if ev == nil {
+		ev = &rateLimitedErrorEvent{}
+		l.events[event] = ev
+	}
+	now := l.now()
+	if !ev.last.IsZero() && now.Sub(ev.last) < l.interval {
+		ev.suppressed++
+		return
+	}
+	keysAndValues = append(keysAndValues, "suppressedSinceLastLog", ev.suppressed)
+	ev.last, ev.suppressed = now, 0
+	l.emit(err, msg, keysAndValues...)
+}
+
+func registerGauge[T prometheus.Collector](c T, name string) T {
+	if err := prometheus.Register(c); err != nil {
+		registered, ok := err.(prometheus.AlreadyRegisteredError)
+		if !ok {
+			klog.ErrorS(err, "failed to register remote running metric", "metric", name)
+			return c
+		}
+		return registered.ExistingCollector.(T)
+	}
+	return c
 }

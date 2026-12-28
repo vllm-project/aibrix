@@ -18,7 +18,7 @@ spec:
           command: ["python", "-u", "/exporter/exporter.py"]
           env:
             - name: HEAD_METRICS
-              value: http://qwen2-5-omni-3b:8000/metrics
+              value: http://qwen2-5-omni-stages-thinker-http:8000/metrics
           ports:
             - name: metrics
               containerPort: 9090

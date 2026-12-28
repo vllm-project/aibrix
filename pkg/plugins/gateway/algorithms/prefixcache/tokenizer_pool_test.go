@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -1239,4 +1240,364 @@ func TestKVSyncRunsOnSGLangHonorsConfiguredEngine(t *testing.T) {
 	discovered := router(TokenizerPoolConfig{ConfiguredEndpointEngine: vllmEngine})
 	assert.True(t, discovered.runsOnSGLang("llama2-7b", []*v1.Pod{&sglangPod}), "pod discovery follows the pods")
 	assert.True(t, (&kvSyncPrefixCacheRouter{}).runsOnSGLang("llama2-7b", []*v1.Pod{&sglangPod}))
+}
+
+func TestTokenizerPoolConcurrentCapacity(t *testing.T) {
+	for _, sameModel := range []bool{false, true} {
+		name := "different models"
+		if sameModel {
+			name = "same model"
+		}
+		t.Run(name, func(t *testing.T) {
+			resetPrometheusRegistry()
+			entered := make(chan struct{}, 2)
+			release := make(chan struct{})
+			closed := make(chan struct{}, 2)
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case entered <- struct{}{}:
+				case <-r.Context().Done():
+					return
+				}
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+				_, _ = w.Write([]byte(`{"tokens":[],"count":0}`))
+			}))
+			server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+				if state == http.StateClosed {
+					select {
+					case closed <- struct{}{}:
+					default:
+					}
+				}
+			}
+			server.Start()
+			defer server.Close()
+
+			fallback := tokenizer.NewCharacterTokenizer()
+			// Keep the default 30s client timeout to avoid retries inside the barrier.
+			pool := NewTokenizerPool(TokenizerPoolConfig{
+				EnableVLLMRemote:     true,
+				MaxTokenizersPerPool: 1,
+				DefaultTokenizer:     fallback,
+				ModelServiceMap:      map[string]string{"first": server.URL, "second": server.URL},
+			}, nil)
+			defer func() { require.NoError(t, pool.Close()) }()
+			require.NotNil(t, pool.metrics)
+			results := make([]tokenizer.Tokenizer, 2)
+			finished := []chan struct{}{make(chan struct{}), make(chan struct{})}
+			// Release handlers and join callers before closing the pool, even on failure.
+			defer func() {
+				select {
+				case <-release:
+				default:
+					close(release)
+				}
+				for _, done := range finished {
+					select {
+					case <-done:
+					case <-time.After(5 * time.Second):
+						t.Error("tokenizer caller did not finish during cleanup")
+					}
+				}
+			}()
+
+			for i, model := range []string{"first", "second"} {
+				if sameModel {
+					model = "first"
+				}
+				go func() {
+					results[i] = pool.GetTokenizer(model, nil)
+					close(finished[i])
+				}()
+			}
+			// Both calls must finish their initial capacity check before either
+			// remote health check can succeed and commit a tokenizer to the pool.
+			// Calls for the same model share one health check.
+			probes := 2
+			if sameModel {
+				probes = 1
+			}
+			for range probes {
+				select {
+				case <-entered:
+				case <-time.After(5 * time.Second):
+					t.Fatal("concurrent health check did not start")
+				}
+			}
+			close(release)
+			for _, done := range finished {
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Fatal("tokenizer caller did not finish")
+				}
+			}
+			// A health-check timeout must not masquerade as a capacity rejection.
+			require.Zero(t, testutil.ToFloat64(pool.metrics.tokenizerCreationFailures))
+			first, second := results[0], results[1]
+			pool.mu.RLock()
+			assert.Len(t, pool.tokenizers, 1)
+			pool.mu.RUnlock()
+			if sameModel {
+				assert.Same(t, first, second)
+				assert.NotSame(t, fallback, first)
+				// No second tokenizer was created, so none is discarded.
+				return
+			}
+			assert.True(t, (first == fallback) != (second == fallback), "exactly one new model should use the fallback")
+			select {
+			case <-closed:
+			case <-time.After(5 * time.Second):
+				t.Error("discarded tokenizer did not close its idle connection")
+			}
+		})
+	}
+}
+
+func TestTokenizerPoolReplaceUnhealthyAtCapacity(t *testing.T) {
+	resetPrometheusRegistry()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"tokens":[],"count":0}`))
+	}))
+	defer server.Close()
+	fallback := tokenizer.NewCharacterTokenizer()
+	pool := NewTokenizerPool(TokenizerPoolConfig{
+		EnableVLLMRemote:     true,
+		MaxTokenizersPerPool: 1,
+		DefaultTokenizer:     fallback,
+		ModelServiceMap:      map[string]string{"model": server.URL},
+	}, nil)
+	defer func() { require.NoError(t, pool.Close()) }()
+	previous := &mockTokenizer{}
+	previous.On("Close").Return(nil).Once()
+	pool.mu.Lock()
+	pool.tokenizers["model"] = &tokenizerEntry{tokenizer: previous, healthStatus: false}
+	pool.mu.Unlock()
+
+	result := pool.GetTokenizer("model", nil)
+	assert.NotSame(t, fallback, result)
+	assert.NotSame(t, previous, result)
+	pool.mu.RLock()
+	assert.Len(t, pool.tokenizers, 1)
+	assert.Same(t, result, pool.tokenizers["model"].tokenizer)
+	assert.True(t, pool.tokenizers["model"].healthStatus)
+	pool.mu.RUnlock()
+	previous.AssertExpectations(t)
+}
+
+func TestTokenizerPoolFailedHealthCheckReleasesClient(t *testing.T) {
+	resetPrometheusRegistry()
+	closed := make(chan struct{}, 1)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			select {
+			case closed <- struct{}{}:
+			default:
+			}
+		}
+	}
+	server.Start()
+	defer server.Close()
+	fallback := tokenizer.NewCharacterTokenizer()
+	pool := NewTokenizerPool(TokenizerPoolConfig{
+		EnableVLLMRemote:     true,
+		MaxTokenizersPerPool: 1,
+		DefaultTokenizer:     fallback,
+		ModelServiceMap:      map[string]string{"model": server.URL},
+	}, nil)
+	defer func() { require.NoError(t, pool.Close()) }()
+
+	assert.Same(t, fallback, pool.GetTokenizer("model", nil))
+	pool.mu.RLock()
+	assert.Empty(t, pool.tokenizers)
+	pool.mu.RUnlock()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Error("failed health check did not close the tokenizer's idle connection")
+	}
+}
+
+// simpleTokenizer implements the tokenizer.Tokenizer interface for testing
+type simpleTokenizer struct{}
+
+func (m *simpleTokenizer) TokenizeInputText(text string) ([]byte, error) {
+	return []byte(text), nil
+}
+
+func TestTokenizerPoolMetricsNotRegisteredByDefault(t *testing.T) {
+	// Create pool with feature disabled
+	config := TokenizerPoolConfig{
+		EnableVLLMRemote: false,
+		DefaultTokenizer: &simpleTokenizer{},
+	}
+
+	pool := NewTokenizerPool(config, nil)
+	defer func() { _ = pool.Close() }()
+
+	// Verify no metrics were created
+	if pool.metrics != nil {
+		t.Fatal("Expected metrics to be nil when feature is disabled")
+	}
+	if pool.metricsRegistered {
+		t.Fatal("Expected metricsRegistered to be false when feature is disabled")
+	}
+
+	// Create a new registry to check metrics
+	registry := prometheus.NewRegistry()
+
+	// Gather all metrics
+	metricFamilies, err := registry.Gather()
+	if err != nil {
+		t.Fatalf("Failed to gather metrics: %v", err)
+	}
+
+	// Check that no tokenizer pool metrics are registered
+	for _, mf := range metricFamilies {
+		name := mf.GetName()
+		if name == "aibrix_tokenizer_pool_active_tokenizers" ||
+			name == "aibrix_tokenizer_pool_creation_successes_total" ||
+			name == "aibrix_tokenizer_pool_creation_failures_total" ||
+			name == "aibrix_tokenizer_pool_unhealthy_tokenizers_total" ||
+			name == "aibrix_tokenizer_pool_requests_total" ||
+			name == "aibrix_tokenizer_pool_latency_seconds" {
+			t.Errorf("Found tokenizer pool metric %s when none should be registered", name)
+		}
+	}
+
+	// Verify operations work without metrics (no panic)
+	tok := pool.GetTokenizer("test-model", nil)
+	if tok == nil {
+		t.Fatal("Expected to get default tokenizer")
+	}
+}
+
+func TestTokenizerPoolMetricsRegisteredWhenEnabled(t *testing.T) {
+	// Create pool with feature enabled
+	config := TokenizerPoolConfig{
+		EnableVLLMRemote:  true,
+		EndpointTemplate:  "http://%s:8000",
+		DefaultTokenizer:  &simpleTokenizer{},
+		HealthCheckPeriod: 0, // Disable health check for testing
+	}
+
+	pool := NewTokenizerPool(config, nil)
+	defer func() { _ = pool.Close() }()
+
+	// Verify metrics were created
+	if pool.metrics == nil {
+		t.Fatal("Expected metrics to be created when feature is enabled")
+	}
+	if !pool.metricsRegistered {
+		t.Fatal("Expected metricsRegistered to be true when feature is enabled")
+	}
+
+	// Test that metric operations don't panic
+	pool.incTokenizerRequests("test-model")
+	pool.incTokenizerCreationSuccesses()
+	pool.incTokenizerCreationFailures()
+	pool.incUnhealthyTokenizers()
+	pool.incActiveTokenizers()
+	pool.decActiveTokenizers()
+	pool.setActiveTokenizers(5)
+	pool.observeTokenizerLatency("test-model", 100*time.Millisecond)
+}
+
+func TestTokenizerPoolMetricsNoOpWhenNotInitialized(t *testing.T) {
+	// Create pool with feature disabled
+	config := TokenizerPoolConfig{
+		EnableVLLMRemote: false,
+		DefaultTokenizer: &simpleTokenizer{},
+	}
+
+	pool := NewTokenizerPool(config, nil)
+	defer func() { _ = pool.Close() }()
+
+	// All operations should be no-ops and not panic
+	pool.incTokenizerRequests("test-model")
+	pool.incTokenizerCreationSuccesses()
+	pool.incTokenizerCreationFailures()
+	pool.incUnhealthyTokenizers()
+	pool.incActiveTokenizers()
+	pool.decActiveTokenizers()
+	pool.setActiveTokenizers(5)
+	pool.observeTokenizerLatency("test-model", 100*time.Millisecond)
+
+	// Verify GetTokenizer works without metrics
+	tok := pool.GetTokenizer("test-model", nil)
+	if tok == nil {
+		t.Fatal("Expected to get default tokenizer")
+	}
+}
+
+func TestTokenizerPoolMetricsUnregisterOnClose(t *testing.T) {
+	// Create pool with feature enabled
+	config := TokenizerPoolConfig{
+		EnableVLLMRemote:  true,
+		EndpointTemplate:  "http://%s:8000",
+		DefaultTokenizer:  &simpleTokenizer{},
+		HealthCheckPeriod: 0, // Disable health check for testing
+	}
+
+	pool := NewTokenizerPool(config, nil)
+
+	// Verify metrics were created
+	if pool.metrics == nil {
+		t.Fatal("Expected metrics to be created when feature is enabled")
+	}
+
+	// Close the pool which should unregister metrics
+	err := pool.Close()
+	if err != nil {
+		t.Fatalf("Failed to close pool: %v", err)
+	}
+
+	// The unregister call should have been made (we can't easily verify it was successful
+	// without mocking Prometheus, but at least verify it doesn't panic)
+}
+
+func TestTokenizerPoolConcurrentMetricsAccess(t *testing.T) {
+	// Create pool with feature enabled
+	config := TokenizerPoolConfig{
+		EnableVLLMRemote:  true,
+		EndpointTemplate:  "http://%s:8000",
+		DefaultTokenizer:  &simpleTokenizer{},
+		HealthCheckPeriod: 0, // Disable health check for testing
+	}
+
+	pool := NewTokenizerPool(config, nil)
+	defer func() { _ = pool.Close() }()
+
+	// Run concurrent operations
+	done := make(chan bool)
+	for i := 0; i < 10; i++ {
+		go func(id int) {
+			for j := 0; j < 100; j++ {
+				model := "test-model-" + string(rune(id))
+				pool.incTokenizerRequests(model)
+				pool.observeTokenizerLatency(model, time.Duration(j)*time.Millisecond)
+				pool.incActiveTokenizers()
+				pool.decActiveTokenizers()
+				if j%10 == 0 {
+					pool.incTokenizerCreationSuccesses()
+				}
+				if j%15 == 0 {
+					pool.incTokenizerCreationFailures()
+				}
+			}
+			done <- true
+		}(i)
+	}
+
+	// Wait for all goroutines to complete
+	for i := 0; i < 10; i++ {
+		<-done
+	}
 }

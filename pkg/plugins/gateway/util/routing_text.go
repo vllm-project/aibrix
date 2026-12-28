@@ -17,6 +17,7 @@ limitations under the License.
 package util
 
 import (
+	"encoding/binary"
 	"os"
 	"slices"
 	"strconv"
@@ -29,6 +30,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/vllm-project/aibrix/pkg/constants"
+	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 )
 
@@ -86,6 +88,9 @@ type PromptText struct {
 	// one per line. It has no JSON syntax, so it serves prompt-size estimates and logs, and for
 	// a plain completions prompt it is exactly that prompt.
 	Plain string
+	// Media locates the weighted media URL parts of the chat messages in Key, in key order, when
+	// PromptTextConfig.MediaPartWeights weighs any part type. Key is the same either way.
+	Media []types.MediaRef
 }
 
 // PromptTextConfig tunes PromptTextBuilder. It holds the only knowledge of field names;
@@ -131,6 +136,22 @@ type PromptTextConfig struct {
 	// it every member counts as sent: IgnoredNestedKeys, null, "" and [] members are kept, and an
 	// object shaped like a text part stays an object, because the template renders the value.
 	JSONStringKeys []string
+	// MediaPartWeights maps a chat content-part type, such as "image_url", to the share of the
+	// prefix-match score one part of that type takes when it is the request's only media. A
+	// part of a listed type in messages[].content[] whose URL is not inline data is recorded in
+	// PromptText.Media, so the prefix-cache router can match it as one unit. Images, audio
+	// and video all default to 0.90. An empty map records nothing.
+	MediaPartWeights map[string]float64
+	// MediaURL tunes how a recorded part's URL is normalized for its identity (see
+	// NormalizeMediaURL).
+	MediaURL MediaURLOptions
+	// MediaOptionFields are top-level request fields that change how an engine loads or
+	// processes media, such as vLLM's "mm_processor_kwargs" and "media_io_kwargs" (a video's
+	// frame count). They are not prompt text, so the key leaves them out, but their canonical
+	// form is part of a recorded media part's identity: the same URL processed another way
+	// is other media to the engine. A part takes only the options of its own modality and those
+	// shared by all (see scopeMediaOption).
+	MediaOptionFields []string
 }
 
 // DefaultPromptTextConfig returns the configuration used when the environment sets none.
@@ -145,6 +166,9 @@ func DefaultPromptTextConfig() PromptTextConfig {
 		TrailingFields:    []string{"query", "documents", "messages", "input", "prompt", "contents", "state", "questions", "items"},
 		IgnoredNestedKeys: []string{"cache_control", "reasoning", "reasoning_content", "annotations", "logprobs"},
 		JSONStringKeys:    []string{"arguments"},
+		MediaPartWeights:  defaultMediaWeights(),
+		MediaURL:          MediaURLOptions{SortQuery: true},
+		MediaOptionFields: []string{"mm_processor_kwargs", "media_io_kwargs"},
 	}
 }
 
@@ -160,6 +184,8 @@ func PromptTextConfigFromEnv() PromptTextConfig {
 	if fields := fieldListFromEnv(constants.EnvPrefixCacheRoutingIgnoredFields); fields != nil {
 		cfg.IgnoredFields = fields
 	}
+	cfg.MediaPartWeights = mediaWeightsFromEnv()
+	cfg.MediaURL = mediaURLOptionsFromEnv()
 	return cfg
 }
 
@@ -185,6 +211,9 @@ type PromptTextBuilder struct {
 	ignoredKeys map[string]struct{}
 	jsonKeys    map[string]struct{}
 	trailing    map[string]int // field -> 1-based position in TrailingFields
+	mediaParts  map[string]float64
+	mediaURL    MediaURLOptions
+	mediaOpts   []string
 }
 
 // NewPromptTextBuilder compiles cfg.
@@ -197,6 +226,16 @@ func NewPromptTextBuilder(cfg PromptTextConfig) *PromptTextBuilder {
 		ignoredKeys: make(map[string]struct{}, len(cfg.IgnoredNestedKeys)),
 		jsonKeys:    make(map[string]struct{}, len(cfg.JSONStringKeys)),
 		trailing:    make(map[string]int, len(cfg.TrailingFields)),
+		mediaURL:    cfg.MediaURL,
+		mediaOpts:   slices.Clone(cfg.MediaOptionFields),
+	}
+	for typ, weight := range cfg.MediaPartWeights {
+		if weight > 0 && weight < 1 {
+			if b.mediaParts == nil {
+				b.mediaParts = make(map[string]float64, len(cfg.MediaPartWeights))
+			}
+			b.mediaParts[typ] = weight
+		}
 	}
 	for _, field := range cfg.PromptFields {
 		b.prompt[field] = struct{}{}
@@ -322,9 +361,14 @@ func (b *PromptTextBuilder) BuildWith(requestID string, body []byte, opts Prompt
 	var fieldBuf [16]promptField
 	fields := fieldBuf[:0]
 	var toolChoice span
+	var optionBuf [2]objectMember
+	mediaOptions := optionBuf[:0]
 	eachPair(root.raw, func(key string, value span) {
 		if key == "tool_choice" {
 			toolChoice = value
+		}
+		if len(b.mediaParts) > 0 && slices.Contains(b.mediaOpts, key) {
+			mediaOptions = append(mediaOptions, objectMember{key: key, value: value})
 		}
 		if field, ok := b.keep(key, value, includeTools); ok {
 			fields = append(fields, field)
@@ -356,16 +400,44 @@ func (b *PromptTextBuilder) BuildWith(requestID string, body []byte, opts Prompt
 		plain:      make([]byte, 0, initial),
 		scanBudget: budget,
 	}
+	if len(mediaOptions) > 0 {
+		w.mediaOptions = make(map[string]uint64, len(b.mediaParts))
+		for typ := range b.mediaParts {
+			w.mediaOptions[typ] = b.mediaOptionsDigest(typ, mediaOptions, budget)
+		}
+	}
 	for i := range fields {
 		if i > 0 {
 			w.key = append(w.key, ',')
 		}
 		w.key = appendQuoted(w.key, fields[i].key)
 		w.key = append(w.key, ':')
+		w.inMessages = len(b.mediaParts) > 0 && fields[i].key == "messages"
 		w.field(fields[i].value, i == len(fields)-1)
 	}
+	w.inMessages = false
+	media := w.media
+	if !validMediaRefs(media, w.key) {
+		klog.V(2).InfoS("media parts of the prompt text dropped: their offsets do not fit the key",
+			"requestID", requestID, "parts", len(media))
+		media = nil
+	}
 	// The buffers are not written again, so they become the strings without a copy.
-	return PromptText{Key: bytesToString(w.key), Plain: bytesToString(w.plain)}
+	return PromptText{Key: bytesToString(w.key), Plain: bytesToString(w.plain), Media: media}
+}
+
+// validMediaRefs reports whether every media ref spans one object of key, in order, without
+// overlapping the one before. The writer keeps them so; this guards a future rewind that forgets
+// to (see promptWriter.shiftMedia).
+func validMediaRefs(refs []types.MediaRef, key []byte) bool {
+	prev := 0
+	for _, r := range refs {
+		if r.Start < prev || r.End <= r.Start || r.End > len(key) || key[r.Start] != '{' || key[r.End-1] != '}' {
+			return false
+		}
+		prev = r.End
+	}
+	return true
 }
 
 // filterToolsByChoice keeps the tools a tool_choice lets the engine render: none for "none"
@@ -514,6 +586,161 @@ type promptWriter struct {
 	// wrapped payload from being scanned once per nesting level.
 	scanned    int
 	scanBudget int
+
+	// The writer records the weighted media parts of messages[].content[] (see
+	// PromptTextConfig.MediaPartWeights). inMessages is set while the top-level "messages"
+	// field is written and inContent while a message's "content" member is. capture follows
+	// the part being written, and media collects the parts written.
+	inMessages bool
+	inContent  bool
+	capture    *mediaCapture
+	media      []types.MediaRef
+	// mediaOptions holds, for each weighted part type, the digest of the request's media
+	// processing options that apply to it, part of the identity of each such part. It is nil
+	// when the request sends none.
+	mediaOptions map[string]uint64
+}
+
+// The depths the writer gives the chat messages: a message of the top-level "messages" array
+// is an object at messageDepth, so its members are written at messageDepth+1 and the parts of
+// its content array are objects at mediaPartDepth.
+const (
+	messageDepth   = 1
+	mediaPartDepth = messageDepth + 2
+)
+
+// mediaCapture follows a media part while it is written, to find its URL in the key.
+type mediaCapture struct {
+	// typ is the part type, also the name of the member that holds the URL.
+	typ string
+	// inURLObject is set while that member is written, when it is an object holding "url".
+	inURLObject bool
+	// urlStart and urlEnd are the byte range of the URL string value in the key, quotes
+	// included. urlStart is -1 until it is written.
+	urlStart, urlEnd int
+}
+
+// mediaPart reports whether members form a weighted media URL part: a "type" the builder
+// weighs and a member of that name holding the URL, as its "url" or as the string itself. A
+// part whose media is inline, a data: URI or a base64 blob, is not a URL part.
+func (b *PromptTextBuilder) mediaPart(members []objectMember) (typ, rawURL string, weight float64, ok bool) {
+	for i := range members {
+		if members[i].key == "type" && members[i].value.kind == kindString {
+			typ = decodeString(members[i].value.raw)
+		}
+	}
+	if weight, ok = b.mediaParts[typ]; !ok {
+		return "", "", 0, false
+	}
+	for i := range members {
+		if members[i].key != typ {
+			continue
+		}
+		switch members[i].value.kind {
+		case kindString:
+			rawURL = decodeString(members[i].value.raw)
+		case kindObject:
+			rawURL, _ = objectString(members[i].value, "url")
+		}
+	}
+	// URI schemes are case-insensitive, so DATA: is inline media too.
+	if rawURL == "" || (len(rawURL) >= len("data:") && strings.EqualFold(rawURL[:len("data:")], "data:")) || isBlob(rawURL) {
+		return "", "", 0, false
+	}
+	return typ, rawURL, weight, true
+}
+
+// mediaID hashes a media part written at key[start:end]: its type, its normalized URL, the
+// rest of the part as written, so a sibling such as "detail" keeps parts apart, and the
+// request's media processing options for its type (see mediaOptionsDigest).
+func (w *promptWriter) mediaID(typ, rawURL string, start, end int, c *mediaCapture) uint64 {
+	d := xxhash.New()
+	sep := []byte{0}
+	_, _ = d.WriteString(typ)
+	_, _ = d.Write(sep)
+	_, _ = d.WriteString(NormalizeMediaURL(rawURL, w.b.mediaURL))
+	_, _ = d.Write(sep)
+	_, _ = d.Write(w.key[start:c.urlStart])
+	_, _ = d.Write(sep)
+	_, _ = d.Write(w.key[c.urlEnd:end])
+	_, _ = d.Write(sep)
+	var opts [8]byte
+	binary.LittleEndian.PutUint64(opts[:], w.mediaOptions[typ])
+	_, _ = d.Write(opts[:])
+	return d.Sum64()
+}
+
+// mediaOptionNames are the names the media processing options use for the modality of a part
+// type: its member of "media_io_kwargs" and its member of "mm_processor_kwargs".
+var mediaOptionNames = map[string][]string{
+	"image_url": {"image", "images_kwargs"},
+	"audio_url": {"audio", "audio_kwargs"},
+	"video_url": {"video", "videos_kwargs"},
+}
+
+// scopeMediaOption returns option without the members named for a modality other than that of
+// part type typ, as vLLM does when it hashes a media item, so sampling a video another way
+// leaves an image's identity alone. Every other member applies to all modalities and is kept.
+// A type that is not in mediaOptionNames keeps the whole option.
+func scopeMediaOption(typ string, option span) span {
+	if option.kind != kindObject || mediaOptionNames[typ] == nil {
+		return option
+	}
+	kept := []byte{'{'}
+	eachPair(option.raw, func(key string, value span) {
+		for other, names := range mediaOptionNames {
+			if other != typ && slices.Contains(names, key) {
+				return
+			}
+		}
+		if len(kept) > 1 {
+			kept = append(kept, ',')
+		}
+		kept = append(append(appendQuoted(kept, key), ':'), value.raw...)
+	})
+	return span{kind: kindObject, raw: append(kept, '}')}
+}
+
+// mediaOptionsDigest hashes the media processing options of a request (MediaOptionFields) that
+// apply to part type typ, in canonical form, with object keys sorted, so the same options sent
+// in another key order or spacing give one digest. Every member counts, null, "" and []
+// included: to an engine "image_mode": null is not an omitted image_mode. An option that is
+// null, or {} or [] once scoped, counts as absent; 0 means none.
+func (b *PromptTextBuilder) mediaOptionsDigest(typ string, options []objectMember, budget int) uint64 {
+	d := xxhash.New()
+	present := false
+	for _, name := range b.mediaOpts {
+		for _, opt := range options {
+			if opt.key != name || opt.value.kind == kindNull {
+				continue
+			}
+			value := scopeMediaOption(typ, opt.value)
+			if (value.kind == kindObject || value.kind == kindArray) && isEmptyContainer(value.raw) {
+				continue
+			}
+			// verbatim keeps every member, as inside a parsed JSON string.
+			sw := promptWriter{b: b, scanBudget: budget, verbatim: 1}
+			sw.value(value, 0)
+			_, _ = d.WriteString(name)
+			_, _ = d.Write([]byte{0})
+			_, _ = d.Write(sw.key)
+			_, _ = d.Write([]byte{0})
+			present = true
+		}
+	}
+	if !present {
+		return 0
+	}
+	return d.Sum64()
+}
+
+// shiftMedia moves the media refs from index from on by delta bytes, after the writer moved
+// the key bytes they point at.
+func (w *promptWriter) shiftMedia(from, delta int) {
+	for i := from; i < len(w.media); i++ {
+		w.media[i].Start += delta
+		w.media[i].End += delta
+	}
 }
 
 // plainValue appends one value to the plain text, on its own line.
@@ -637,13 +864,35 @@ func (w *promptWriter) object(raw []byte, depth int) (text string, collapsed boo
 		}
 		members = slices.DeleteFunc(members, isEmptyMember)
 	}
+	var capture *mediaCapture
+	var typ, rawURL string
+	var weight float64
+	if w.inContent && depth == mediaPartDepth && !verbatim {
+		var ok bool
+		if typ, rawURL, weight, ok = w.b.mediaPart(members); ok {
+			capture = &mediaCapture{typ: typ, urlStart: -1}
+			w.capture = capture
+		}
+	}
 	slices.SortStableFunc(members, func(a, c objectMember) int { return strings.Compare(a.key, c.key) })
+	start := len(w.key)
 	w.key = append(w.key, '{')
 	first := true
 	for i := range members {
 		w.writeMember(members[i], depth+1, &first, verbatim)
 	}
 	w.key = append(w.key, '}')
+	if capture != nil {
+		w.capture = nil
+		if capture.urlStart >= 0 {
+			w.media = append(w.media, types.MediaRef{
+				Start:  start,
+				End:    len(w.key),
+				ID:     w.mediaID(typ, rawURL, start, len(w.key), capture),
+				Weight: weight,
+			})
+		}
+	}
 	return "", false
 }
 
@@ -698,7 +947,27 @@ func (w *promptWriter) writeMember(m objectMember, depth int, first *bool, verba
 			return
 		}
 	}
-	w.value(m.value, depth)
+	switch c := w.capture; {
+	case c != nil && depth == mediaPartDepth+1 && m.key == c.typ:
+		// The member holding the URL: the URL string itself, or an object with "url".
+		c.inURLObject = m.value.kind == kindObject
+		w.value(m.value, depth)
+		if !c.inURLObject && c.urlStart < 0 {
+			c.urlStart, c.urlEnd = valStart, len(w.key)
+		}
+		c.inURLObject = false
+	case c != nil && c.inURLObject && depth == mediaPartDepth+2 && m.key == "url":
+		w.value(m.value, depth)
+		if c.urlStart < 0 {
+			c.urlStart, c.urlEnd = valStart, len(w.key)
+		}
+	case w.inMessages && !verbatim && depth == messageDepth+1 && m.key == "content":
+		w.inContent = true
+		w.value(m.value, depth)
+		w.inContent = false
+	default:
+		w.value(m.value, depth)
+	}
 	if w.omitEmptyValue(markK, markP, valStart, verbatim) {
 		return
 	}
@@ -791,7 +1060,7 @@ func (w *promptWriter) holdOrOpenObject(elem span, depth int, texts *[]string, o
 		w.plain = w.plain[:markP]
 		return
 	}
-	markK, markP := len(w.key), len(w.plain)
+	markK, markP, markM := len(w.key), len(w.plain), len(w.media)
 	text, collapsed := w.object(elem.raw, depth+1)
 	if collapsed {
 		*texts = append(*texts, text)
@@ -806,6 +1075,8 @@ func (w *promptWriter) holdOrOpenObject(elem span, depth int, texts *[]string, o
 	w.key = append(w.key, '[')
 	w.writeHeldTexts(*texts)
 	w.key = append(w.key, ',')
+	// The object moves behind the held texts, and the media parts recorded in it move along.
+	w.shiftMedia(markM, len(w.key)-markK)
 	w.key = append(w.key, obj...)
 	// The object's plain text was written while the held parts were rewound. Written
 	// against an empty buffer, it has no leading newline, so put one back once the held

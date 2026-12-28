@@ -42,7 +42,7 @@ type CandidateScorer interface {
 	// CandidateScores returns one score per pod of readyPods, with the polarity of ScoreAll,
 	// and whether each pod was scored. It must not read per-pod state from Redis, because the
 	// candidate stage exists to avoid reads over every ready pod. A stale but local signal (a
-	// scraped metric, this gateway's own counts plus the last gateway snapshot) is expected.
+	// scraped metric, this gateway's own counts plus fresh remote counts) is expected.
 	// readyPods may wrap a shared read-only snapshot; implementations must not mutate or append to it.
 	CandidateScores(ctx *RoutingContext, readyPods PodList) (scores []float64, scored []bool, err error)
 }

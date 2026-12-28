@@ -54,6 +54,7 @@ func TestKustomizeGatewayReferences(t *testing.T) {
 		{"gateway with RBAC", "custom-gateway", "custom-", "-test", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			base, err := filepath.Abs("../../../config/gateway")
 			require.NoError(t, err)
 			dir := t.TempDir()
@@ -90,6 +91,7 @@ func TestKustomizeGatewayReferences(t *testing.T) {
 		})
 	}
 	t.Run("outer overlay of default installation", func(t *testing.T) {
+		t.Parallel()
 		base, err := filepath.Abs("../../../config/default")
 		require.NoError(t, err)
 		base, err = filepath.EvalSymlinks(base)

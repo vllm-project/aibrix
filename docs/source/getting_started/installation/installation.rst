@@ -395,6 +395,7 @@ Install AIBrix in testing Environments
    lambda.rst
    mac-for-desktop.rst
    aws.rst
+   azure.rst
    gcp.rst
    vke.rst
 

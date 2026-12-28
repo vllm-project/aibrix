@@ -288,14 +288,14 @@ bootstrap schema, update `sglang-http` and its raw-body preservation tests.
 TensorRT-LLM keeps the HTTP protocol and PD service in:
 
 ```text
-tensorrt_llm/serve/openai_protocol.py
+tensorrt_llm/serve/openai_protocol/
 tensorrt_llm/serve/openai_disagg_service.py
 tensorrt_llm/disaggregated_params.py
 ```
 
 Useful upstream references:
 
-- [`openai_protocol.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/serve/openai_protocol.py)
+- [`openai_protocol/`](https://github.com/NVIDIA/TensorRT-LLM/tree/main/tensorrt_llm/serve/openai_protocol)
 - [`openai_disagg_service.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/serve/openai_disagg_service.py)
 - [`disaggregated_params.py`](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/disaggregated_params.py)
 

@@ -13,6 +13,7 @@ Run:
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import subprocess
@@ -84,6 +85,18 @@ def write_mooncake(path: str) -> None:
                                  "hash_ids": [i]}) + "\n")
 
 
+def write_chutes(path: str) -> None:
+    """Same arrivals in Chutes CSV schema: normalized 1970 ISO timestamps and float tokens."""
+    epoch = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("invocation_id,function_name,chute_id,user_id,rehash_round,"
+                 "instance_id,started_at,completed_at,it,ot,ct,ttft\n")
+        for i, t in enumerate(TIMES):
+            ts = (epoch + datetime.timedelta(seconds=t)).replace(tzinfo=None).isoformat()
+            fh.write(f"{i + 1},chat_stream,chute-test-1,u1_0001,1,i0001,"
+                     f"{ts},{ts},{float(INPUT_TOKENS[i]):.1f},{float(OUTPUT_TOKENS[i]):.1f},,\n")
+
+
 # analyze_trace.Hist keeps a dense array for values below this and a list above
 # it, so a trace whose tokens all exceed it exercises only the overflow path.
 TOKEN_CAP = 1 << 18
@@ -137,6 +150,36 @@ class AnalyzeTraceTest(unittest.TestCase):
     def test_mooncake_format_is_detected(self) -> None:
         res = self.analyse("trace.jsonl", write_mooncake)
         self.assertEqual(res["format"], "mooncake_jsonl")
+
+    def test_chutes_format_and_float_tokens(self) -> None:
+        """Chutes CSV slices carry 1970-normalized ISO timestamps and float token counts."""
+        csv = self.analyse("burstgpt.csv", write_burstgpt)
+        chutes = self.analyse("chutes.csv", write_chutes)
+        self.assertEqual(chutes["format"], "chutes")
+        self.assertIn("t_start_raw", chutes)
+        self.assertNotIn("t_start_utc", chutes)
+        for field in ("requests", "duration_seconds", "mean_rps",
+                      "longest_quiet_bins", "requests_per_bin",
+                      "first_difference", "input_tokens", "output_tokens"):
+            with self.subTest(field=field):
+                self.assertEqual(chutes[field], csv[field])
+
+    def test_chutes_empty_and_nan_tokens_do_not_drop_arrivals(self) -> None:
+        trace = os.path.join(self.tmp.name, "chutes_nulls.csv")
+        write_chutes(trace)
+        with open(trace, "a", encoding="utf-8") as fh:
+            fh.write("999,chat,chute-test-1,u1_0001,1,i0001,"
+                     "1970-01-01T00:12:30,1970-01-01T00:12:31,,NaN,,\n")
+            fh.write("1000,chat,chute-test-1,u1_0001,1,i0001,"
+                     "1970-01-01T00:12:40,1970-01-01T00:12:41,-5.0,inf,,\n")
+        out = os.path.join(self.tmp.name, "stats.json")
+        run("analyze_trace.py", trace, "--json", out)
+        with open(out, encoding="utf-8") as fh:
+            res = json.load(fh)
+        self.assertEqual(res["requests"], N_REQUESTS + 2)
+        self.assertEqual(res["skipped_rows"], 0)
+        self.assertEqual(res["input_tokens"]["count"], N_REQUESTS)
+        self.assertEqual(res["output_tokens"]["count"], N_REQUESTS)
 
     def test_output_carries_no_local_path(self) -> None:
         """The JSON is meant to be shared; it must not leak the caller's paths."""
@@ -374,6 +417,56 @@ class PlotTracesTest(unittest.TestCase):
             capture_output=True, text=True)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("not found", proc.stderr)
+
+    def test_chutes_slice_works_end_to_end(self) -> None:
+        chutes = os.path.join(self.tmp.name, "chutes.csv")
+        write_chutes(chutes)
+        run("plot_traces.py",
+            "--trace", f"Chutes slice={chutes}",
+            "--out-dir", self.out, "--cache-dir", self.cache, "--no-plots")
+        with open(os.path.join(self.out, "trace_stats.json"), encoding="utf-8") as fh:
+            s = json.load(fh)["traces"]["chutes_slice"]
+        self.assertEqual(s["requests"], N_REQUESTS)
+        self.assertFalse(s["absolute_time"])
+        self.assertEqual(s["input_tokens"]["p50"], INPUT_EXPECT["p50"])
+        self.assertEqual(s["output_tokens"]["p50"], OUTPUT_EXPECT["p50"])
+
+
+class FetchChutesTest(unittest.TestCase):
+    """fetch_chutes.py: SQL builder and shard-range validation (no DuckDB needed)."""
+
+    def test_list_models_print_sql(self) -> None:
+        proc = run("fetch_chutes.py", "list-models", "--search", "DeepSeek",
+                   "--limit", "5", "--print-sql")
+        self.assertIn("chute_models.parquet", proc.stdout)
+        self.assertIn("lower(name) LIKE '%deepseek%'", proc.stdout)
+        self.assertIn("LIMIT 5", proc.stdout)
+
+    def test_extract_print_sql_with_shards_and_filters(self) -> None:
+        proc = run("fetch_chutes.py", "extract",
+                   "--shards", "0-1,44",
+                   "--chute-id", "cid-a",
+                   "--function", "chat",
+                   "--function", "chat_stream",
+                   "--start-day", "1",
+                   "--end-day", "8",
+                   "--print-sql")
+        sql = proc.stdout
+        self.assertIn("train-00000-of-00045.parquet", sql)
+        self.assertIn("train-00001-of-00045.parquet", sql)
+        self.assertIn("train-00044-of-00045.parquet", sql)
+        self.assertIn("chute_id IN ('cid-a')", sql)
+        self.assertIn("function_name IN ('chat', 'chat_stream')", sql)
+        self.assertIn("it IS NOT NULL AND ot IS NOT NULL", sql)
+        self.assertIn("ORDER BY started_at", sql)
+
+    def test_extract_rejects_out_of_range_shard(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, os.path.join(TOOLS, "fetch_chutes.py"),
+             "extract", "--shards", "0-99", "--print-sql"],
+            capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("out of range", proc.stderr)
 
 
 if __name__ == "__main__":

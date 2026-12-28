@@ -65,6 +65,12 @@ Pooled Mode
 - **Resource Pool**: Prefill or Decode instance form a shared pool.
 - **Independent Role Scaling**: Each role can be scaled independently based on its specific load and requirements.
 
+.. note::
+
+   The ``stormservice.orchestration.aibrix.ai/role-services`` annotation still creates internal Services in inferred Pooled mode. With rolling updates, a Service can select Pods from two revisions. Set ``spec.mode: Pooled`` before enabling Gateway access to keep the master DNS name and update a single RoleSet in place. Gateway routing also supports inferred Pooled mode with ``InPlaceUpdate``.
+
+   To expose a model through ModelRouter, set ``model.aibrix.ai/name`` on the StormService and add ``"gateway": true`` to one HTTP Service entry. ModelRouter uses the generated Service name and its ``port``. Selecting multiple entries or publishing unready addresses on the selected entry disables Gateway routing while preserving internal Services.
+
 
 Drain Before Controller-Managed Deletion
 ----------------------------------------

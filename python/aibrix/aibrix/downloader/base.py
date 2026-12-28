@@ -315,14 +315,20 @@ def get_downloader(
         return GCSDownloader(
             model_uri, model_name, download_config, enable_progress_bar
         )
+    elif re.match(envs.DOWNLOADER_AZURE_REGEX, model_uri):
+        from aibrix.downloader.azure import AzureBlobDownloader
+
+        return AzureBlobDownloader(
+            model_uri, model_name, download_config, enable_progress_bar
+        )
     elif "://" in model_uri:
         # Anything else is taken as a Hugging Face repo id, which never has a
         # scheme. Name the scheme here rather than fail on the repo id format.
         scheme = model_uri.split("://", 1)[0]
         raise InvalidArgumentError(
             f"Unsupported model_uri scheme `{scheme}://` in {model_uri}. "
-            "Supported: s3://, tos://, gcs://, gs://, or a Hugging Face repo id "
-            "(repo/name)."
+            "Supported: s3://, tos://, gcs://, gs://, az://, or a Hugging Face "
+            "repo id (repo/name)."
         )
     else:
         from aibrix.downloader.huggingface import HuggingFaceDownloader

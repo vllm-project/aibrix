@@ -110,7 +110,12 @@ func assertPDDisaggregationAfterPodDeletion(t *testing.T, roleLabel, modelName, 
 	ctx := context.Background()
 	k8sClient, _ := initializeClient(ctx, t)
 
-	initialPods, err := k8sClient.CoreV1().Pods("default").List(ctx, v1.ListOptions{})
+	// Only this model's pods are counted, here and in the wait after the delete: the namespace
+	// also holds pods that other packages create and delete, and the wait must not depend on them.
+	modelPodsSelector := "model.aibrix.ai/name=" + modelName
+	initialPods, err := k8sClient.CoreV1().Pods("default").List(ctx, v1.ListOptions{
+		LabelSelector: modelPodsSelector,
+	})
 	require.NoError(t, err)
 	initialCount := len(initialPods.Items)
 
@@ -125,12 +130,22 @@ func assertPDDisaggregationAfterPodDeletion(t *testing.T, roleLabel, modelName, 
 	podToDelete := rolePods.Items[0].Name
 	t.Logf("deleting %s pod for model %s: %s", roleLabel, modelName, podToDelete)
 
+	// The pod's object is held after the delete: these roles are stateful, so the replacement has
+	// the deleted pod's name and could otherwise come up, and be routed to, while the requests
+	// below are still checking that the deleted pod is not.
+	releasePod := holdPodForDeletion(t, k8sClient, "default", podToDelete)
 	require.NoError(t, k8sClient.CoreV1().Pods("default").Delete(ctx, podToDelete, v1.DeleteOptions{}))
+	forgetPDRoutingReadiness(modelName)
 
 	t.Cleanup(func() {
-		validateAllPodsAreReady(t, k8sClient, initialCount)
+		// The checks are done, so let the pod go and the replacement come up.
+		releasePod()
+		validateAllPodsAreReady(t, k8sClient, initialCount, modelPodsSelector)
+		// Forgotten again so the wait below is a real one, whatever ran since the delete.
+		forgetPDRoutingReadiness(modelName)
 		waitForPDDisaggregationRouting(t, modelName)
-		t.Logf("%s pod %s has been recreated and cluster is back to %d pods", roleLabel, podToDelete, initialCount)
+		t.Logf("%s pod %s has been recreated and model %s is back to %d pods",
+			roleLabel, podToDelete, modelName, initialCount)
 	})
 
 	waitForPDDisaggregationExcludingPod(t, modelName, roleLabel, podToDelete, prompt)

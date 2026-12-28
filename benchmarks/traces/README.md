@@ -10,6 +10,7 @@ Nothing here writes to the trace files, and no trace data is stored in this repo
 |---|---|---|---|
 | `analyze_trace.py` | one trace | statistics as JSON on stdout | standard library only |
 | `plot_traces.py` | several traces side by side | figures (PNG) and `trace_stats.json` | `numpy`, `matplotlib` |
+| `fetch_chutes.py` | slice models/windows from Chutes Parquet | filtered `chutes` CSV (`.csv` / `.csv.gz`) | `duckdb` (optional; `--print-sql` needs none) |
 
 ## Supported formats
 
@@ -21,6 +22,7 @@ Detected from the file name and CSV header, so you normally pass only the path:
 | `azure_llm` | Azure LLM Inference 2023 / 2024 `*.csv` (`TIMESTAMP`, `ContextTokens`, `GeneratedTokens`) |
 | `azure_lmm` | Azure LMM Inference 2025 `*.csv.gz` (adds `NumImages`) |
 | `alibaba_genai` | Alibaba `cluster-trace-v2026-GenAI` (`gmt_create`) |
+| `chutes` | Chutes CSV slices (`started_at`, `it`, `ot`) exported from `harvardMadsys/chutes_metadata` |
 | `mooncake_jsonl` | Mooncake `*.jsonl` (`timestamp` in ms, `input_length`, `output_length`) |
 | `csv` | anything else, via `--format csv --timestamp-col ... --input-col ... --output-col ...` |
 
@@ -54,7 +56,26 @@ Verify a download by row count rather than by byte size, because `BurstGPT_1.csv
 | `BurstGPT_1.csv` | 1,429,737 | 52,283,111 (CRLF) |
 | `mooncake_trace.jsonl` | 23,608 | 4,446,104 |
 
-Other traces these tools read: Azure LLM 2023 and LMM 2025 under [`AzurePublicDataset`](https://github.com/Azure/AzurePublicDataset), `BurstGPT_without_fails_1.csv` from the BurstGPT v2.0 release, Mooncake's `conversation_trace.jsonl` / `toolagent_trace.jsonl` / `synthetic_trace.jsonl`, and Alibaba's `cluster-trace-v2026-GenAI/lora_request_trace.csv`.
+Other traces these tools read: Azure LLM 2023 and LMM 2025 under [`AzurePublicDataset`](https://github.com/Azure/AzurePublicDataset), `BurstGPT_without_fails_1.csv` from the BurstGPT v2.0 release, Mooncake's `conversation_trace.jsonl` / `toolagent_trace.jsonl` / `synthetic_trace.jsonl`, Alibaba's `cluster-trace-v2026-GenAI/lora_request_trace.csv`, and per-model CSV slices from Chutes ([`harvardMadsys/chutes_metadata`](https://huggingface.co/datasets/harvardMadsys/chutes_metadata)).
+
+### Slicing Chutes traces
+
+Chutes ships as 45 Parquet shards (~91 GB, 6.12 B requests across 9,174 models) rather than a single-model CSV. Use `fetch_chutes.py` (requires `pip install duckdb`) to inspect models and export a per-model or multi-model slice directly from Hugging Face (or a local mirror via `--source`) into a CSV that `analyze_trace.py` and `plot_traces.py` auto-detect as `chutes`:
+
+```sh
+# 1. Inspect top models (or search by substring)
+python3 benchmarks/traces/fetch_chutes.py list-models --limit 20
+python3 benchmarks/traces/fetch_chutes.py list-models --search DeepSeek
+
+# 2. Export a slice from selected shards (0..44) into a local CSV
+python3 benchmarks/traces/fetch_chutes.py extract \
+  --model "Qwen/Qwen3-32B" \
+  --shards 0-2 \
+  --function chat --function chat_stream \
+  --out "$T/chutes_qwen3_32b.csv"
+```
+
+Chutes timestamps (`started_at`) are normalized starting from `1970-01-01T00:00:00`, preserving relative timing without an absolute calendar/timezone origin (so `analyze_trace.py` and `plot_traces.py` treat them as relative time). Token columns (`it`, `ot`) are stored as floats upstream and rows with null/NaN tokens are dropped by default during `extract` (pass `--include-null-tokens` to retain them). Pass `--print-sql` to inspect the DuckDB query without running it.
 
 ## analyze_trace.py
 
@@ -194,6 +215,7 @@ Cite the dataset, not this tooling, when you report numbers from a trace.
 | BurstGPT | CC BY 4.0 | [HPMLL/BurstGPT](https://github.com/HPMLL/BurstGPT) | Wang et al., *BurstGPT*, KDD 2025, doi:10.1145/3711896.3737413 |
 | Mooncake traces | Apache-2.0 | [kvcache-ai/Mooncake](https://github.com/kvcache-ai/Mooncake/tree/main/FAST25-release) | Qin et al., *Mooncake*, FAST 2025 |
 | Alibaba `clusterdata` GenAI 2026 | no licence declared; README states "for study or research purposes" | [alibaba/clusterdata](https://github.com/alibaba/clusterdata) | *Model-as-a-Service in the Wild*, ATC 2026 |
+| Chutes Production Trace | CC BY 4.0 | [harvardMadsys/chutes_metadata](https://huggingface.co/datasets/harvardMadsys/chutes_metadata) | Nixon et al., *A Year in LLM Serving: Workload Evolution, Caching and Load-Balancing*, arXiv:2608.13573 (2026) |
 
 Two upstream inconsistencies worth knowing, both resolved in favour of the files:
 

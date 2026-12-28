@@ -140,10 +140,24 @@ func (c *PrefixHashTable) EnableDeltaSync() {
 // be modified.
 func (c *PrefixHashTable) MatchPrefix(tokens []byte, model string, readyPods map[string]struct{}) (map[string]int, []uint64) {
 	prefixHashes := getPrefixHashes(c.seed, tokens)
-	return c.seqSearchPrefix(prefixHashes, model, readyPods)
+	return c.seqSearchPrefix(prefixHashes, model, readyPods, nil)
 }
 
-func (c *PrefixHashTable) seqSearchPrefix(prefixHashes []uint64, model string, readyPods map[string]struct{}) (map[string]int, []uint64) {
+// MatchPrefixScored is MatchPrefix with the percentage of a match chosen by percent, from the
+// number of blocks matched (1 to the number of complete blocks). percent runs under the read
+// lock, so it must be fast and must not call back into the table. A nil percent is MatchPrefix.
+func (c *PrefixHashTable) MatchPrefixScored(tokens []byte, model string, readyPods map[string]struct{}, percent func(depth int) int) (map[string]int, []uint64) {
+	prefixHashes := getPrefixHashes(c.seed, tokens)
+	return c.seqSearchPrefix(prefixHashes, model, readyPods, percent)
+}
+
+// BlockSize returns the number of token bytes hashed into one block (AIBRIX_PREFIX_CACHE_BLOCK_SIZE).
+// An incomplete trailing block is not hashed.
+func BlockSize() int {
+	return prefixCacheBlockSize
+}
+
+func (c *PrefixHashTable) seqSearchPrefix(prefixHashes []uint64, model string, readyPods map[string]struct{}, percent func(depth int) int) (map[string]int, []uint64) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
@@ -165,10 +179,15 @@ func (c *PrefixHashTable) seqSearchPrefix(prefixHashes []uint64, model string, r
 			break
 		}
 
-		prefixMatchPercent := (i + 1) * 100 / len(prefixHashes)
+		var prefixMatchPercent int
+		if percent != nil {
+			prefixMatchPercent = percent(i + 1)
+		} else {
+			prefixMatchPercent = (i + 1) * 100 / len(prefixHashes)
+		}
 		// Integer division drops a real hit on a long prompt to 0, which then
 		// ties with pods that matched nothing. Keep the hit visible.
-		if prefixMatchPercent == 0 {
+		if prefixMatchPercent <= 0 {
 			prefixMatchPercent = 1
 		}
 		if alive = matchPods(blockPods, alive, i > 0, prefixMatchPods, prefixMatchPercent, staleBefore); len(alive) == 0 {
