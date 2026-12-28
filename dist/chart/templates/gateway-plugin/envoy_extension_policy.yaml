@@ -25,13 +25,7 @@ spec:
           body: Streamed
       messageTimeout: {{ .Values.gatewayPlugin.messageTimeout }}
       failOpen: {{ .Values.gatewayPlugin.failOpen }}
-      backendSettings:
-        circuitBreaker:
-          maxConnections: {{ .Values.gatewayPlugin.extProc.backendSettings.circuitBreaker.maxConnections }}
-          maxParallelRequests: {{ .Values.gatewayPlugin.extProc.backendSettings.circuitBreaker.maxParallelRequests }}
-          maxPendingRequests: {{ .Values.gatewayPlugin.extProc.backendSettings.circuitBreaker.maxPendingRequests }}
-          maxParallelRetries: {{ .Values.gatewayPlugin.extProc.backendSettings.circuitBreaker.maxParallelRetries }}
-          maxRequestsPerConnection: {{ .Values.gatewayPlugin.extProc.backendSettings.circuitBreaker.maxRequestsPerConnection }}
+      {{- include "aibrix.gatewayPlugin.extProcBackendSettings" . | nindent 6 }}
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: EnvoyExtensionPolicy
@@ -71,13 +65,7 @@ spec:
           body: Buffered
       messageTimeout: {{ .Values.gatewayPlugin.messageTimeout }}
       failOpen: {{ .Values.gatewayPlugin.failOpen }}
-      backendSettings:
-        circuitBreaker:
-          maxConnections: {{ .Values.gatewayPlugin.extProc.backendSettings.circuitBreaker.maxConnections }}
-          maxParallelRequests: {{ .Values.gatewayPlugin.extProc.backendSettings.circuitBreaker.maxParallelRequests }}
-          maxPendingRequests: {{ .Values.gatewayPlugin.extProc.backendSettings.circuitBreaker.maxPendingRequests }}
-          maxParallelRetries: {{ .Values.gatewayPlugin.extProc.backendSettings.circuitBreaker.maxParallelRetries }}
-          maxRequestsPerConnection: {{ .Values.gatewayPlugin.extProc.backendSettings.circuitBreaker.maxRequestsPerConnection }}
+      {{- include "aibrix.gatewayPlugin.extProcBackendSettings" . | nindent 6 }}
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: EnvoyExtensionPolicy
@@ -104,11 +92,5 @@ spec:
           body: Streamed
       messageTimeout: {{ .Values.gatewayPlugin.messageTimeout }}
       failOpen: {{ .Values.gatewayPlugin.failOpen }}
-      backendSettings:
-        circuitBreaker:
-          maxConnections: {{ .Values.gatewayPlugin.extProc.backendSettings.circuitBreaker.maxConnections }}
-          maxParallelRequests: {{ .Values.gatewayPlugin.extProc.backendSettings.circuitBreaker.maxParallelRequests }}
-          maxPendingRequests: {{ .Values.gatewayPlugin.extProc.backendSettings.circuitBreaker.maxPendingRequests }}
-          maxParallelRetries: {{ .Values.gatewayPlugin.extProc.backendSettings.circuitBreaker.maxParallelRetries }}
-          maxRequestsPerConnection: {{ .Values.gatewayPlugin.extProc.backendSettings.circuitBreaker.maxRequestsPerConnection }}
+      {{- include "aibrix.gatewayPlugin.extProcBackendSettings" . | nindent 6 }}
 {{- end }}

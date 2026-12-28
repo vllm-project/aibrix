@@ -125,6 +125,16 @@ Create the name of the metadata service service account
 {{- end -}}
 {{- end -}}
 
+{{- define "aibrix.gatewayPlugin.extProcBackendSettings" -}}
+backendSettings:
+  circuitBreaker:
+    maxConnections: {{ .Values.gatewayPlugin.extProc.backendSettings.circuitBreaker.maxConnections }}
+    maxParallelRequests: {{ .Values.gatewayPlugin.extProc.backendSettings.circuitBreaker.maxParallelRequests }}
+    maxPendingRequests: {{ .Values.gatewayPlugin.extProc.backendSettings.circuitBreaker.maxPendingRequests }}
+    maxParallelRetries: {{ .Values.gatewayPlugin.extProc.backendSettings.circuitBreaker.maxParallelRetries }}
+    maxRequestsPerConnection: {{ .Values.gatewayPlugin.extProc.backendSettings.circuitBreaker.maxRequestsPerConnection }}
+{{- end -}}
+
 {{- define "aibrix.gateway.routeConfigurationPatch" -}}
 {{- $namespace := .root.Release.Namespace -}}
 {{- $fullname := include "aibrix.fullname" .root -}}
