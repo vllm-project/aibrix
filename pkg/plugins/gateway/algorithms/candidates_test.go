@@ -930,6 +930,48 @@ func TestCandidateBlendSharesScoutCounts(t *testing.T) {
 	}
 }
 
+type customLeastRequest struct {
+	*least.LeastRequestTopKRouter
+	override *estimator
+}
+
+func (r *customLeastRequest) CandidateScores(ctx *types.RoutingContext, list types.PodList) ([]float64, []bool, error) {
+	return r.override.CandidateScores(ctx, list)
+}
+
+func TestSelectCandidates_HonorsEmbeddedRouterOverride(t *testing.T) {
+	pods := candidatePods(8)
+	c := &countingCache{approx: make(map[string]int64)}
+	for i, pod := range pods {
+		c.approx[utils.GeneratePodKey(pod.Namespace, pod.Name)] = int64(i)
+	}
+	r := &customLeastRequest{
+		LeastRequestTopKRouter: least.NewLeastRequestTopKRouterWithCache(c),
+		override:               scoreByIndex(pods, types.PolarityLeast),
+	}
+	// The override prefers the busiest pod, opposite to the embedded scorer.
+	r.override.scores[pods[7]] = -1
+	got := selectCandidates(candidateCtx(t, "least-request"), c, r, pods, 2)
+	require.Equal(t, 1, r.override.calls)
+	require.Same(t, pods[7], got[0])
+	assert.Empty(t, c.approxSizes)
+}
+
+func TestScoutCountsSkipsValueCacheWithUncomparableField(t *testing.T) {
+	// The struct type is comparable, but comparing these interface values would panic.
+	c := struct {
+		*countingCache
+		options any
+	}{&countingCache{}, []string{"local"}}
+	pods := candidatePods(1)
+	var counts scoutCounts
+	for i := 0; i < 2; i++ {
+		_, ok := counts.read(nil, c, pods)
+		require.True(t, ok)
+	}
+	assert.Equal(t, []int{1, 1}, c.approxSizes)
+}
+
 func TestScoutCountsKeepsCacheSourcesSeparate(t *testing.T) {
 	pods := candidatePods(1)
 	key := utils.GeneratePodKey(pods[0].Namespace, pods[0].Name)

@@ -268,6 +268,44 @@ func BenchmarkCandidateSelection(b *testing.B) {
 	}
 }
 
+// BenchmarkCandidateSelection_InflightCap isolates the candidate stage. With
+// i%17 running requests, the three caps leave 15, 120 and all 250 pods.
+func BenchmarkCandidateSelection_InflightCap(b *testing.B) {
+	silenceKlog(b)
+	const k = 64
+	for _, strategy := range []string{"least-request", "load-balance", "least-kv-cache"} {
+		for _, limit := range []int64{1, 8, 1000} {
+			b.Run(fmt.Sprintf("%s/limit=%d", strategy, limit), func(b *testing.B) {
+				c, _ := newFleetBenchCache(250)
+				pods, err := c.ListPodsByModel("m1")
+				if err != nil {
+					b.Fatal(err)
+				}
+				rm := NewRouterManagerWithCache(c)
+				rm.Init()
+				ctx := types.NewRoutingContext(context.Background(), types.RoutingAlgorithm(strategy), "m1", "hello", "req", "")
+				defer ctx.Delete()
+				ctx.ConfigProfile = &types.ResolvedConfigProfile{RequestsInflight: limit}
+				ResolveRoutingOverrides(ctx)
+				router, err := rm.Select(ctx)
+				if err != nil {
+					b.Fatal(err)
+				}
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					ctx.StartRunningRequestsSnapshot()
+					got := selectCandidatesFromPodList(ctx, c, router, pods, k)
+					ctx.StopRunningRequestsSnapshot()
+					if len(got) != k {
+						b.Fatalf("got %d candidates, want %d", len(got), k)
+					}
+				}
+			})
+		}
+	}
+}
+
 // BenchmarkCandidateSelection_ByK compares the in-process CPU and allocation cost of the
 // candidate stage (K=16, 32, 64) and full in-process routing across N={80, 300, 500, 2000}.
 // For 64 < N <= 512, K=64 hits the 8K >= N whole-fleet scout path in candidateScout.

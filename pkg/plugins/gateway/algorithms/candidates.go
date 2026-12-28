@@ -283,7 +283,15 @@ func excludeInflightSaturated(ctx *types.RoutingContext, c cache.Cache, scout []
 	if limit <= 0 || c == nil || len(scout) == 0 {
 		return scout, 0
 	}
-	running, _ := counts.read(ctx, c, scout)
+	// Read only counts here. Resolving metrics for the whole scout would
+	// waste a lookup for every excluded pod and force a second resolution
+	// for the shorter list the scorers receive.
+	provider, ok := c.(cache.ApproxRunningRequestsProvider)
+	if !ok {
+		return scout, 0
+	}
+	running := provider.GetPodsRunningRequestsApprox(scout)
+	counts.remember(c, running)
 	if len(running) == 0 {
 		return scout, 0
 	}
@@ -376,15 +384,21 @@ type scoutCounts struct {
 	counts map[string]int64
 }
 
+func (s *scoutCounts) remember(c cache.Cache, counts map[string]int64) {
+	// Share by pointer identity. Even a comparable struct type may contain
+	// an interface field whose dynamic value makes equality panic.
+	if reflect.TypeOf(c).Kind() == reflect.Pointer {
+		s.source, s.counts = c, counts
+	}
+}
+
 func (s *scoutCounts) read(ctx *types.RoutingContext, c cache.Cache, pods []*v1.Pod) (map[string]int64, bool) {
-	// Only share between scorers backed by the same cache instance. Adapters
-	// with non-comparable values cannot safely be compared as interfaces.
 	if s.source != nil && s.source == c {
 		return s.counts, true
 	}
 	counts, _, ok := routeutil.ApproxRunningRequests(ctx, c, pods)
-	if ok && reflect.TypeOf(c).Kind() == reflect.Pointer {
-		s.source, s.counts = c, counts
+	if ok {
+		s.remember(c, counts)
 	}
 	return counts, ok
 }
@@ -395,8 +409,15 @@ type loadEstimator interface {
 }
 
 func (s *scoutCounts) estimate(ctx *types.RoutingContext, estimator types.CandidateScorer, list types.PodList) ([]float64, []bool, error) {
-	load, ok := estimator.(loadEstimator)
-	if !ok {
+	// A wrapper can inherit CandidateScoresWithCounts while overriding
+	// CandidateScores. Only the built-in scorers may bypass that hook.
+	var load loadEstimator
+	switch r := estimator.(type) {
+	case *least.LeastRequestTopKRouter:
+		load = r
+	case *loadBalanceRouter:
+		load = r
+	default:
 		return estimator.CandidateScores(ctx, list)
 	}
 	pods := list.All()

@@ -61,9 +61,8 @@ func BenchmarkGetPodsRunningRequests_Redis(b *testing.B) {
 				},
 			}
 		}
-		store := InitWithPods(New(client, nil, nil), pods, "m1")
+		store := InitWithPods(newTestRedisStore(b, client), pods, "m1")
 		store.remoteRunningReader.Store(newRemoteRunningReader(store, defaultRemoteRunningReaderInterval))
-		b.Cleanup(store.Close)
 		// Four live gateways, each with a few requests on every pod.
 		now := float64(time.Now().UnixMilli())
 		for g := 0; g < 4; g++ {
