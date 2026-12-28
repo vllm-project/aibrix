@@ -330,11 +330,33 @@ async def test_wait_for_in_progress_polls_until_files_are_prepared(local_metasto
 @pytest.mark.asyncio
 async def test_wait_for_in_progress_times_out_without_prepared_files(local_metastore):
     job = await _fast_worker().wait_for_in_progress(
-        _make_job(BatchJobState.CREATED), max_wait=0
+        _make_job(BatchJobState.CREATED), max_wait=0.1
     )
 
     assert job.status.state == BatchJobState.CREATED
     assert job.status.output_file_id is None
+
+
+@pytest.mark.asyncio
+async def test_wait_for_in_progress_times_out_when_metastore_read_hangs(monkeypatch):
+    """A metastore read that never returns must not outlive max_wait."""
+    read_started = asyncio.Event()
+
+    async def _hang(_job_id):
+        read_started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("aibrix.batch.worker.get_batch_job", _hang)
+
+    job = await asyncio.wait_for(
+        _fast_worker().wait_for_in_progress(
+            _make_job(BatchJobState.CREATED), max_wait=0.1
+        ),
+        timeout=5,
+    )
+
+    assert read_started.is_set()
+    assert job.status.state == BatchJobState.CREATED
 
 
 @pytest.mark.asyncio

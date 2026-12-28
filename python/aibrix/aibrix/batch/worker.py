@@ -346,7 +346,7 @@ class BatchWorker:
             return None
 
     async def wait_for_in_progress(
-        self, job: BatchJob, max_wait: int = 300
+        self, job: BatchJob, max_wait: float = 300
     ) -> BatchJob:
         """Wait for the metadata service to prepare the job's output files.
 
@@ -384,12 +384,16 @@ class BatchWorker:
         deadline = loop.time() + max_wait
         while True:
             try:
-                stored = await get_batch_job(job.job_id)
+                # The metastore client has no read timeout, so bound the read: a
+                # hung call must not outlive max_wait.
+                stored = await asyncio.wait_for(
+                    get_batch_job(job.job_id), timeout=deadline - loop.time()
+                )
             except Exception as e:
                 logger.warning(
                     "Failed to retrieve batch job from metastore, retrying...",
                     job_id=job.job_id,
-                    error=str(e),
+                    error=str(e) or type(e).__name__,
                 )  # type: ignore[call-arg]
                 stored = None
             if stored is not None:
