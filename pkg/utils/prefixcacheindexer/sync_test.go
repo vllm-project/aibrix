@@ -445,21 +445,24 @@ func TestSharedPrefixSurvivesUnevenBatches(t *testing.T) {
 
 	// The first batch inserts four blocks, just below the refresh threshold.
 	// The second crosses it mid-batch and would evict the shared first block.
-	for _, requests := range []int{3, 7} {
-		for i := 0; i < requests; i++ {
+	// Refreshes split the second batch, but requests between them share a timestamp.
+	for _, batch := range []struct{ requests, updates int }{{3, 1}, {7, 3}} {
+		for i := 0; i < batch.requests; i++ {
 			tokens[len(tokens)-1]++
 			writer.AddPrefix(writer.GetPrefixHashes(tokens), "m", "p")
 			*now = now.Add(time.Second)
 		}
 		*peerNow = *now
 		sent := 0
-		for _, u := range writer.DrainUpdates() {
+		updates := writer.DrainUpdates()
+		for _, u := range updates {
 			sent += len(u.Hashes)
 			peer.ApplyRemote(u)
 		}
 		matches, _ := peer.MatchPrefix(tokens, "m", map[string]struct{}{"p": {}})
-		require.Equal(t, 100, matches["p"], "after %d requests in the batch", requests)
-		require.Equal(t, requests+1, sent, "send the shared block once per batch")
+		require.Equal(t, 100, matches["p"], "after %d requests in the batch", batch.requests)
+		require.Equal(t, batch.requests+1, sent, "send the shared block once per batch")
+		require.Len(t, updates, batch.updates, "requests between refreshes share an update")
 	}
 }
 

@@ -87,11 +87,9 @@ func (p *pendingUpdates) begin(now int64, blocks int) int64 {
 		// A peer may have published an ancestor since this batch started.
 		// Refresh it too. queue coalesces hashes already pending locally.
 		p.refreshBefore = now
-		// An early entry in this batch may still be displaced by its tail.
-		// Start counting again only once the batch has drained.
-		if p.count == 0 {
-			p.insertions = 0
-		}
+		// The refresh also covers entries already in this batch, so start counting
+		// again now. Otherwise every later request would get its own timestamp.
+		p.insertions = 0
 	}
 	return max(p.firstSeen, p.refreshBefore, now-now%int64(pendingBucket))
 }
