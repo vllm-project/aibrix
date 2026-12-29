@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"path"
 	"strings"
 	"unicode/utf8"
 	"unsafe"
@@ -1104,18 +1105,28 @@ func validateRequestWithHeaderModel(requestID, requestPath string, requestBody [
 // canPassThrough reports whether a request whose path the gateway does not know may be
 // forwarded unparsed. The client must have selected a model with the model header, which is
 // how custom paths are reached. Spellings that an engine may resolve to an endpoint whose
-// tokens the gateway counts are refused: a known path with a trailing slash, and a path that
-// is still percent-encoded after Envoy's normalization.
+// tokens the gateway counts are refused: a known path with extra slashes or dot segments,
+// and a path that is still percent-encoded after Envoy's normalization.
 func canPassThrough(requestID, requestPath, headerModel string) bool {
-	path := pathWithoutQuery(requestPath)
-	if headerModel == "" || strings.Contains(path, "%") {
+	urlPath := pathWithoutQuery(requestPath)
+	if headerModel == "" || strings.Contains(urlPath, "%") {
 		return false
 	}
-	if trimmed := strings.TrimRight(path, "/"); trimmed != path {
-		_, _, meta, _ := validateRequestBodyWithMeta(requestID, trimmed, nil, utils.User{})
-		return meta.unknownPath
-	}
-	return true
+	cleaned := path.Clean(urlPath)
+	return cleaned == urlPath || isUnknownPath(requestID, cleaned)
+}
+
+// passesThroughWithoutBody reports whether a request is a bodyless one, such as GET /version,
+// for a path the gateway does not know. Envoy sends no RequestBody message for it, so this is
+// decided from its headers. It carries nothing to generate from, so any spelling may pass.
+func passesThroughWithoutBody(requestID, requestPath, headerModel string, endOfStream bool) bool {
+	return endOfStream && headerModel != "" && isUnknownPath(requestID, requestPath)
+}
+
+// isUnknownPath reports whether the gateway has no validator for requestPath.
+func isUnknownPath(requestID, requestPath string) bool {
+	_, _, meta, _ := validateRequestBodyWithMeta(requestID, requestPath, nil, utils.User{})
+	return meta.unknownPath
 }
 
 // audioVoicesModel reads the model a voice request is routed to from its "model" query

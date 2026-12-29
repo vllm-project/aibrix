@@ -59,38 +59,13 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		return s.handleVideoJobSubResource(ctx, routingCtx, requestID, requestPath, publicJobID, body.RequestBody.GetBody())
 	}
 
-	var model string
-	var stream bool
-	var bodyMeta requestBodyMeta
 	var routingAlgorithm types.RoutingAlgorithm
-	var errRes *extProcPb.ProcessingResponse
-
-	// Check if this is a multipart request (audio endpoints, vLLM-Omni video generation)
-	contentType := routingCtx.ReqHeaders[contentTypeKey]
-	multipart := isMultipartFormPath(requestPath) && util.IsMultipartRequest(contentType)
-	if multipart {
-		// Parse multipart form data for audio/video endpoints
-		model, stream, errRes = parseMultipartFormDataWithModel(requestID, requestPath, contentType, body.RequestBody.GetBody(), routingCtx.ReqModelHeader)
-		if errRes != nil {
-			return errRes, model, stream, term
-		}
-		bodyMeta.cacheSalt = noCacheSalt // cache_salt is a field of JSON bodies only
-	} else {
-		// Use existing JSON validation for other endpoints
-		model, stream, bodyMeta, errRes = validateRequestBodyWithMeta(requestID, requestPath, body.RequestBody.GetBody(), user)
-		if headerModel := routingCtx.ReqModelHeader; model == "" && headerModel != "" {
-			if !bodyMeta.unknownPath {
-				model, stream, bodyMeta, errRes = validateRequestWithHeaderModel(requestID, requestPath, body.RequestBody.GetBody(), user, headerModel)
-			} else if canPassThrough(requestID, requestPath, headerModel) {
-				model, errRes = headerModel, nil
-				routingCtx.PassThrough = true
-			}
-		}
-		if errRes != nil {
-			return errRes, model, stream, term
-		}
-		// The prompt text is built below, once the engine serving the request is known.
+	multipart := isMultipartForm(routingCtx)
+	model, stream, bodyMeta, errRes := parseRequestBody(routingCtx, requestID, body.RequestBody.GetBody(), user, multipart)
+	if errRes != nil {
+		return errRes, model, stream, term
 	}
+	// The prompt text is built below, once the engine serving the request is known.
 
 	routingCtx.Model = model
 	routingCtx.Stream = stream
@@ -275,6 +250,39 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	// leaves ext_proc's allow_mode_override disabled, so a per-request override
 	// here would be ignored rather than enable buffering.
 	return buildRequestBodyResponse(headers, routingCtx), model, stream, term
+}
+
+// isMultipartForm reports whether the request is a multipart form on a path that takes one:
+// audio endpoints and vLLM-Omni video generation.
+func isMultipartForm(routingCtx *types.RoutingContext) bool {
+	return isMultipartFormPath(routingCtx.ReqPath) && util.IsMultipartRequest(routingCtx.ReqHeaders[contentTypeKey])
+}
+
+// parseRequestBody validates the request body and returns the model it is for. A request that
+// names its model only in the model header is validated as if the body had named it. One on a
+// path the gateway does not know is marked to pass through unparsed instead.
+func parseRequestBody(routingCtx *types.RoutingContext, requestID string, body []byte, user utils.User, multipart bool) (string, bool, requestBodyMeta, *extProcPb.ProcessingResponse) {
+	requestPath, headerModel := routingCtx.ReqPath, routingCtx.ReqModelHeader
+
+	if multipart {
+		model, stream, errRes := parseMultipartFormDataWithModel(requestID, requestPath, routingCtx.ReqHeaders[contentTypeKey], body, headerModel)
+		// cache_salt is a field of JSON bodies only
+		return model, stream, requestBodyMeta{cacheSalt: noCacheSalt}, errRes
+	}
+
+	// Use existing JSON validation for other endpoints
+	model, stream, meta, errRes := validateRequestBodyWithMeta(requestID, requestPath, body, user)
+	if model != "" || headerModel == "" {
+		return model, stream, meta, errRes
+	}
+	if !meta.unknownPath {
+		return validateRequestWithHeaderModel(requestID, requestPath, body, user, headerModel)
+	}
+	if canPassThrough(requestID, requestPath, headerModel) {
+		routingCtx.PassThrough = true
+		return headerModel, false, meta, nil
+	}
+	return model, stream, meta, errRes
 }
 
 func buildRequestBodyResponse(headers []*configPb.HeaderValueOption, routingCtx *types.RoutingContext) *extProcPb.ProcessingResponse {

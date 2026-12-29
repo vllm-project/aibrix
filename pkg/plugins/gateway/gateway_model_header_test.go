@@ -100,6 +100,8 @@ func TestHandleRequestBody_CustomPathIsRejected(t *testing.T) {
 		"path that is still encoded":          {"/v1/completions%20?a=b", headerModelName},
 		"metered path with a trailing slash":  {PathCompletions + "/", headerModelName},
 		"trailing slash with a query":         {PathChatCompletions + "/?a=b", headerModelName},
+		"metered path with a double slash":    {"/v1//completions", headerModelName},
+		"metered path with a dot segment":     {"/v1/./chat/completions", headerModelName},
 		"known path prefix without the model": {PathChatCompletions + "/render", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -184,5 +186,57 @@ func TestHandleResponseBody_CustomPathIsForwardedUnparsed(t *testing.T) {
 		assert.Nil(t, resp.GetResponseBody().GetResponse().GetBodyMutation())
 		assert.Equal(t, chunk.last, complete)
 		assert.Zero(t, usage)
+	}
+}
+
+// Envoy sends no RequestBody message for a bodyless request, so a custom path such as
+// GET /version has to be recognized from its headers, or its response is parsed as a completion.
+func TestBodylessCustomPathIsForwardedUnparsed(t *testing.T) {
+	for name, tt := range map[string]struct{ method, path, body string }{
+		"JSON without a model": {http.MethodGet, "/version", `{"version":"0.8.5"}`},
+		"plain text":           {http.MethodGet, "/metrics", "# HELP up\nup 1\n"},
+		"with a query":         {http.MethodGet, "/version?verbose=1", "ok"},
+		"encoded name":         {http.MethodGet, "/files/a%20b", "ok"},
+		"POST without a body":  {http.MethodPost, "/reset", "done"},
+		"known path prefix":    {http.MethodGet, PathResponses + "/resp_1", `{"id":"resp_1","model":"tts-1","usage":{"total_tokens":9}}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, _ := newVoicesServer(t)
+			ctx := context.Background()
+			resp, _, _, routingCtx, _ := server.HandleRequestHeaders(ctx, "req-bodyless", trace.SpanFromContext(ctx),
+				voiceHeadersRequest(tt.method, tt.path, true, &configPb.HeaderValue{Key: HeaderModel, RawValue: []byte(headerModelName)}))
+			require.Nil(t, resp.GetImmediateResponse())
+			require.True(t, routingCtx.PassThrough)
+
+			resp, complete, usage := server.HandleResponseBody(ctx, routingCtx, "req-bodyless", &extProcPb.ProcessingRequest{
+				Request: &extProcPb.ProcessingRequest_ResponseBody{
+					ResponseBody: &extProcPb.HttpBody{Body: []byte(tt.body), EndOfStream: true},
+				},
+			}, utils.User{}, 0, "", false, false)
+			assert.Nil(t, resp.GetImmediateResponse())
+			assert.Nil(t, resp.GetResponseBody().GetResponse().GetBodyMutation())
+			assert.True(t, complete)
+			assert.Zero(t, usage)
+		})
+	}
+}
+
+// Request headers alone must not mark a request that still has a body, or a path the gateway knows.
+func TestRequestHeadersDoNotMarkOtherRequestsPassThrough(t *testing.T) {
+	for name, tt := range map[string]struct {
+		path, model string
+		endOfStream bool
+	}{
+		"body follows":    {"/score", headerModelName, false},
+		"known path":      {PathChatCompletions, headerModelName, true},
+		"no model header": {"/version", "", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, _ := newVoicesServer(t)
+			ctx := context.Background()
+			_, _, _, routingCtx, _ := server.HandleRequestHeaders(ctx, "req-headers", trace.SpanFromContext(ctx),
+				voiceHeadersRequest(http.MethodPost, tt.path, tt.endOfStream, &configPb.HeaderValue{Key: HeaderModel, RawValue: []byte(tt.model)}))
+			assert.False(t, routingCtx.PassThrough)
+		})
 	}
 }
