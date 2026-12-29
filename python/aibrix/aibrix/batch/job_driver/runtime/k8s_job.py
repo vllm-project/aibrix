@@ -52,12 +52,16 @@ from aibrix.batch.job_entity import (
     BatchJobErrorCode,
 )
 from aibrix.batch.manifest import JobManifestRenderer
+from aibrix.batch.manifest.renderer import _ENGINE_CONTAINER_NAME
 from aibrix.context import InfrastructureContext
 from aibrix.logger import init_logger
 
 logger = init_logger(__name__)
 
 _TERMINAL_CONDITIONS = ("Complete", "Failed")
+
+# With the kubelet's restart back-off, about three minutes.
+_MAX_ENGINE_START_FAILURES = 5
 
 
 @dataclass
@@ -101,6 +105,7 @@ class K8sJobRuntime(RuntimeBase):
         self._batch_v1_api = (
             getattr(context, "batch_v1_api", None) or k8s_client.BatchV1Api()
         )
+        self._core_v1_api = getattr(context, "core_v1_api", None)
         self._done_timeout = done_timeout_seconds
         self._poll_interval = poll_interval_seconds
         self._active_handle: Optional[K8sJobHandle] = None
@@ -180,6 +185,7 @@ class K8sJobRuntime(RuntimeBase):
         CancelledError on deletion, TimeoutError on deadline."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._done_timeout
+        watch_engine = self._core_v1_api is not None
         while True:
             if self._stop_requested.is_set():
                 raise asyncio.CancelledError("k8s job deleted")
@@ -203,7 +209,52 @@ class K8sJobRuntime(RuntimeBase):
                 )
             if loop.time() >= deadline:
                 raise TimeoutError(f"k8s job {handle.job_name} did not finish in time")
+            if watch_engine:
+                watch_engine = await self._engine_may_fail_to_start(handle)
             await asyncio.sleep(self._poll_interval)
+
+    async def _engine_may_fail_to_start(self, handle: K8sJobHandle) -> bool:
+        """Raise if the engine keeps exiting before the worker can start.
+
+        The kubelet starts the worker once the engine sidecar is running. An
+        engine that exits right away never gets that far, so no worker runs that
+        could fail the Job. Returns False when there is nothing left to watch.
+        """
+        assert self._core_v1_api is not None
+        try:
+            pods = await asyncio.to_thread(
+                self._core_v1_api.list_namespaced_pod,
+                namespace=handle.namespace,
+                label_selector=f"job-name={handle.job_name}",
+            )
+        except Exception as exc:
+            # A failed look at the engine must not fail the batch.
+            status = getattr(exc, "status", None)
+            logger.warning(  # type: ignore[call-arg]
+                "Cannot watch the engine of the k8s Job",
+                job_name=handle.job_name,
+                error=type(exc).__name__,
+                status=status,
+            )
+            return status != 403
+        for pod in pods.items:
+            workers = [s.state for s in pod.status.container_statuses or [] if s.state]
+            if any(state.running or state.terminated for state in workers):
+                return False
+            for engine in pod.status.init_container_statuses or []:
+                if (
+                    engine.name == _ENGINE_CONTAINER_NAME
+                    and engine.restart_count >= _MAX_ENGINE_START_FAILURES
+                ):
+                    last = engine.last_state and engine.last_state.terminated
+                    raise BatchJobError(
+                        BatchJobErrorCode.RESOURCE_CREATION_ERROR,
+                        f"The engine exited {engine.restart_count} times before the "
+                        "worker could start (last exit code "
+                        f"{last.exit_code if last else 'unknown'}). Check the engine "
+                        "image and arguments of the model template.",
+                    )
+        return True
 
     # ── self-hosting driver hooks ────────────────────────────────────────
 

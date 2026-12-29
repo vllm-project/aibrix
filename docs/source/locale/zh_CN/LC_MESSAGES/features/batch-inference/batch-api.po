@@ -447,10 +447,13 @@ msgid ""
 "Batch workers read storage credentials from a Kubernetes Secret. The Secret "
 "must exist in the namespace where batch Jobs run, which is ``default``. If "
 "the Secret or one of its keys is missing, the worker container does not "
-"start, and the batch stays in progress until its completion window ends."
+"start, and the batch stays in progress until its completion window ends. "
+"While it waits, its engine keeps running, and it takes one of the batch slots "
+"of the metadata service (``AIBRIX_BATCH_JOB_POOL_SIZE``, 10 by default)."
 msgstr ""
 "批处理工作进程从 Kubernetes Secret 读取存储凭证。该 Secret 必须位于批处理 Job 运行的命名空间，即 "
 "``default``。如果缺少该 Secret 或其中的某个键，工作进程容器将无法启动，批处理会一直处于进行中状态，直到其完成时限结束。"
+"等待期间，其引擎会继续运行，并占用元数据服务的一个批处理名额（``AIBRIX_BATCH_JOB_POOL_SIZE``，默认 10 个）。"
 
 #: ../../source/features/batch-inference/batch-api.rst:275
 msgid ""
@@ -511,9 +514,10 @@ msgstr ""
 #: ../../source/features/batch-inference/batch-api.rst:294
 msgid ""
 "When upgrading, create the Secret in the Job namespace before you submit a "
-"batch. Then delete the batch Jobs that earlier versions created, and rotate "
-"the storage credentials."
-msgstr "升级时，请在提交批处理之前先在 Job 所在的命名空间中创建 Secret，然后删除旧版本创建的批处理 Job，并轮换存储凭证。"
+"batch. If the Secret already exists, check that it holds the current "
+"credentials. Then delete the batch Jobs that earlier versions created, and "
+"rotate the storage credentials."
+msgstr "升级时，请在提交批处理之前先在 Job 所在的命名空间中创建 Secret。如果该 Secret 已存在，请确认其中保存的是当前有效的凭证。然后删除旧版本创建的批处理 Job，并轮换存储凭证。"
 
 #: ../../source/features/batch-inference/batch-api.rst:297
 msgid "Batch worker lifecycle"

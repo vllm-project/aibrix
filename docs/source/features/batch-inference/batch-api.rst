@@ -270,7 +270,7 @@ Deploy the job rbac and updated configuration:
 Batch worker storage credentials
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Batch workers read storage credentials from a Kubernetes Secret. The Secret must exist in the namespace where batch Jobs run, which is ``default``. If the Secret or one of its keys is missing, the worker container does not start, and the batch stays in progress until its completion window ends.
+Batch workers read storage credentials from a Kubernetes Secret. The Secret must exist in the namespace where batch Jobs run, which is ``default``. If the Secret or one of its keys is missing, the worker container does not start, and the batch stays in progress until its completion window ends. While it waits, its engine keeps running, and it takes one of the batch slots of the metadata service (``AIBRIX_BATCH_JOB_POOL_SIZE``, 10 by default).
 
 The Secret names below are defaults. To use another name, set the environment variable on the metadata service. The keys are fixed, and only the credentials that the metadata service uses are needed:
 
@@ -291,7 +291,7 @@ Storage endpoints must not contain userinfo, query strings, or fragments. Put an
 
 Use an identity that can reach only the batch bucket or container. ``aibrix_gen_secrets s3`` copies the credentials of the active AWS profile, so select the right profile first.
 
-When upgrading, create the Secret in the Job namespace before you submit a batch. Then delete the batch Jobs that earlier versions created, and rotate the storage credentials.
+When upgrading, create the Secret in the Job namespace before you submit a batch. If the Secret already exists, check that it holds the current credentials. Then delete the batch Jobs that earlier versions created, and rotate the storage credentials.
 
 Batch worker lifecycle
 ^^^^^^^^^^^^^^^^^^^^^^
