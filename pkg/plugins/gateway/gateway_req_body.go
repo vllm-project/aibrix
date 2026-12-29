@@ -70,7 +70,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	multipart := isMultipartFormPath(requestPath) && util.IsMultipartRequest(contentType)
 	if multipart {
 		// Parse multipart form data for audio/video endpoints
-		model, stream, errRes = parseMultipartFormData(requestID, requestPath, contentType, body.RequestBody.GetBody())
+		model, stream, errRes = parseMultipartFormDataWithModel(requestID, requestPath, contentType, body.RequestBody.GetBody(), routingCtx.ReqModelHeader)
 		if errRes != nil {
 			return errRes, model, stream, term
 		}
@@ -78,6 +78,14 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	} else {
 		// Use existing JSON validation for other endpoints
 		model, stream, bodyMeta, errRes = validateRequestBodyWithMeta(requestID, requestPath, body.RequestBody.GetBody(), user)
+		if headerModel := routingCtx.ReqModelHeader; model == "" && headerModel != "" {
+			if !bodyMeta.unknownPath {
+				model, stream, bodyMeta, errRes = validateRequestWithHeaderModel(requestID, requestPath, body.RequestBody.GetBody(), user, headerModel)
+			} else if canPassThrough(requestID, requestPath, headerModel) {
+				model, errRes = headerModel, nil
+				routingCtx.PassThrough = true
+			}
+		}
 		if errRes != nil {
 			return errRes, model, stream, term
 		}
@@ -124,7 +132,10 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	applyConfigProfileFromPodList(routingCtx, podsArr)
 
 	// Derive and validate routing strategy (headers -> profile -> env); return 400 on invalid
-	if strategy, enabled := deriveRoutingStrategyFromContext(routingCtx); enabled {
+	// A pass-through request is balanced by the model's Service unless the client asks for a
+	// strategy: a profile or environment default may not support a path the gateway does not know.
+	if strategy, enabled := deriveRoutingStrategyFromContext(routingCtx); enabled &&
+		(!routingCtx.PassThrough || routingCtx.ReqHeaders[HeaderRoutingStrategy] != "") {
 		var ok bool
 		// Some legacy unit tests construct Server literals directly instead of
 		// using NewServerWithOptions. Keep those callers compatible while all
@@ -171,7 +182,9 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	// prefill leg out of the routing context while it routes (see
 	// pd/prefill.PreparePayload): both legs of a PD request have to carry the
 	// same priority, so the rewrite cannot wait for the routing decision.
-	s.applyPriorityTier(routingCtx)
+	if !routingCtx.PassThrough {
+		s.applyPriorityTier(routingCtx)
+	}
 
 	// Pre-allocate for the routing path (4 headers: strategy, target-pod, content-length, X-Request-Id).
 	headers := make([]*configPb.HeaderValueOption, 0, 4)
@@ -625,9 +638,15 @@ func isMultipartFormPath(requestPath string) bool {
 // PathVideosSync) ignore the "stream" field: video creation is an async job, and a stray
 // stream=true field must not route the response down the SSE branch.
 func parseMultipartFormData(requestID, requestPath, contentType string, requestBody []byte) (model string, stream bool, errRes *extProcPb.ProcessingResponse) {
+	return parseMultipartFormDataWithModel(requestID, requestPath, contentType, requestBody, "")
+}
+
+// parseMultipartFormDataWithModel is parseMultipartFormData for a request that may name its
+// model only in the model header: a form without a model field uses headerModel.
+func parseMultipartFormDataWithModel(requestID, requestPath, contentType string, requestBody []byte, headerModel string) (model string, stream bool, errRes *extProcPb.ProcessingResponse) {
 	path := pathWithoutQuery(requestPath)
 	ignoreStream := path == PathVideos || path == PathVideosSync
-	return util.ParseMultipartFormData(requestID, contentType, requestBody, ignoreStream, HeaderErrorMultipartParsing)
+	return util.ParseMultipartFormData(requestID, contentType, requestBody, ignoreStream, headerModel, HeaderErrorMultipartParsing)
 }
 
 // applyPriorityTier maps the priority tier the request declares to an upstream

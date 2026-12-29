@@ -32,6 +32,8 @@ import (
 	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/packages/param"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 	routing "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/types"
@@ -77,6 +79,9 @@ type requestBodyMeta struct {
 	// cacheSalt is nil when the gateway does not parse the endpoint's body (see
 	// types.RoutingContext.CacheSalt).
 	cacheSalt *string
+	// unknownPath records that the request was rejected because the gateway has no
+	// validator for its path.
+	unknownPath bool
 }
 
 // multiCandidate reports whether the request asks for more than one completion
@@ -283,6 +288,7 @@ func validateRequestBodyWithMeta(requestID, requestPath string, requestBody []by
 			model, errRes = audioVoicesModel(requestPath)
 			break
 		}
+		meta.unknownPath = true
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_NotImplemented, "unknown request path", "", "", HeaderErrorRequestBodyProcessing, "true")
 	}
 	if errRes != nil {
@@ -1071,6 +1077,45 @@ func validateAudioInputRequest(requestID string, requestBody []byte) (model stri
 func isAudioVoicesPath(requestPath string) bool {
 	path := pathWithoutQuery(requestPath)
 	return path == PathAudioVoices || strings.HasPrefix(path, PathAudioVoices+"/")
+}
+
+// validateRequestWithHeaderModel validates a request that names its model only in the model
+// header. Such a request selects the model's HTTPRoute directly, so it is served as if the
+// request itself had named that model: every check, limit and routing decision applies. The
+// body is forwarded as sent.
+func validateRequestWithHeaderModel(requestID, requestPath string, requestBody []byte, user utils.User, headerModel string) (model string, stream bool, meta requestBodyMeta, errRes *extProcPb.ProcessingResponse) {
+	if isAudioVoicesPath(requestPath) {
+		separator := "?"
+		if strings.Contains(requestPath, "?") {
+			separator = "&"
+		}
+		requestPath += separator + "model=" + url.QueryEscape(headerModel)
+	} else if body := bytes.TrimSpace(requestBody); len(body) > 0 && body[0] == '{' && gjson.ValidBytes(body) {
+		// Only a missing, null or empty model is filled in. Any other value is the body's to answer for.
+		if named := gjson.GetBytes(body, "model"); named.Type == gjson.Null || (named.Type == gjson.String && named.Str == "") {
+			if withModel, err := sjson.SetBytes(body, "model", headerModel); err == nil {
+				requestBody = withModel
+			}
+		}
+	}
+	return validateRequestBodyWithMeta(requestID, requestPath, requestBody, user)
+}
+
+// canPassThrough reports whether a request whose path the gateway does not know may be
+// forwarded unparsed. The client must have selected a model with the model header, which is
+// how custom paths are reached. Spellings that an engine may resolve to an endpoint whose
+// tokens the gateway counts are refused: a known path with a trailing slash, and a path that
+// is still percent-encoded after Envoy's normalization.
+func canPassThrough(requestID, requestPath, headerModel string) bool {
+	path := pathWithoutQuery(requestPath)
+	if headerModel == "" || strings.Contains(path, "%") {
+		return false
+	}
+	if trimmed := strings.TrimRight(path, "/"); trimmed != path {
+		_, _, meta, _ := validateRequestBodyWithMeta(requestID, trimmed, nil, utils.User{})
+		return meta.unknownPath
+	}
+	return true
 }
 
 // audioVoicesModel reads the model a voice request is routed to from its "model" query

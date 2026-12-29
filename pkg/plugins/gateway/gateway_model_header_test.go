@@ -1,0 +1,188 @@
+/*
+Copyright 2026 The Aibrix Team.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package gateway
+
+// Tests for requests that select a model's HTTPRoute with the model header: custom paths the
+// gateway has no validator for, and known paths whose body names no model.
+
+import (
+	"context"
+	"net/http"
+	"testing"
+
+	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/trace"
+
+	routingalgorithms "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
+	"github.com/vllm-project/aibrix/pkg/types"
+	"github.com/vllm-project/aibrix/pkg/utils"
+)
+
+const headerModelName = "tts-1" // the model newVoicesServer serves
+
+// sendWithModelHeader runs the request-header and request-body phases of one POST.
+func sendWithModelHeader(t *testing.T, server *Server, path, body, headerModel string, user utils.User, extra ...*configPb.HeaderValue) (*extProcPb.ProcessingResponse, *types.RoutingContext, bool) {
+	t.Helper()
+	if headerModel != "" {
+		extra = append(extra, &configPb.HeaderValue{Key: HeaderModel, RawValue: []byte(headerModel)})
+	}
+	ctx := context.Background()
+	resp, _, _, routingCtx, _ := server.HandleRequestHeaders(ctx, "req-header", trace.SpanFromContext(ctx),
+		voiceHeadersRequest(http.MethodPost, path, false, extra...))
+	require.Nil(t, resp.GetImmediateResponse())
+	resp, _, stream, _ := server.HandleRequestBody(ctx, routingCtx, "req-header", &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_RequestBody{
+			RequestBody: &extProcPb.HttpBody{Body: []byte(body), EndOfStream: true},
+		},
+	}, user)
+	return resp, routingCtx, stream
+}
+
+func rejectionCode(resp *extProcPb.ProcessingResponse) envoyTypePb.StatusCode {
+	return resp.GetImmediateResponse().GetStatus().GetCode()
+}
+
+func TestHandleRequestBody_CustomPathPassesThrough(t *testing.T) {
+	for name, body := range map[string]string{
+		"JSON":     `{"model":"tts-1","text_1":"a","text_2":"b"}`,
+		"no model": `{"text_1":"a"}`,
+		"not JSON": `plain text`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, mockCache := newVoicesServer(t)
+			resp, routingCtx, stream := sendWithModelHeader(t, server, "/score", body, headerModelName, utils.User{})
+
+			require.Nil(t, resp.GetImmediateResponse())
+			assert.True(t, routingCtx.PassThrough)
+			assert.False(t, stream)
+			assert.Equal(t, headerModelName, routingCtx.Model)
+			assert.Nil(t, resp.GetRequestBody().GetResponse().GetBodyMutation(), "the body is forwarded as sent")
+			for _, h := range resp.GetRequestBody().GetResponse().GetHeaderMutation().GetSetHeaders() {
+				assert.NotEqual(t, HeaderTargetPod, h.GetHeader().GetKey(), "the model's Service balances it")
+			}
+			mockCache.AssertNumberOfCalls(t, "AddRequestCount", 1)
+		})
+	}
+}
+
+func TestHandleRequestBody_UnknownPathsPassThrough(t *testing.T) {
+	for _, path := range []string{"/score/", "/generate", PathChatCompletions + "/render", PathResponses + "/resp_1/cancel"} {
+		t.Run(path, func(t *testing.T) {
+			server, _ := newVoicesServer(t)
+			resp, routingCtx, _ := sendWithModelHeader(t, server, path, `{}`, headerModelName, utils.User{})
+			require.Nil(t, resp.GetImmediateResponse())
+			assert.True(t, routingCtx.PassThrough)
+		})
+	}
+}
+
+func TestHandleRequestBody_CustomPathIsRejected(t *testing.T) {
+	for name, tt := range map[string]struct{ path, model string }{
+		"without a model header":              {"/score", ""},
+		"path that is still encoded":          {"/v1/completions%20?a=b", headerModelName},
+		"metered path with a trailing slash":  {PathCompletions + "/", headerModelName},
+		"trailing slash with a query":         {PathChatCompletions + "/?a=b", headerModelName},
+		"known path prefix without the model": {PathChatCompletions + "/render", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, _ := newVoicesServer(t)
+			resp, routingCtx, _ := sendWithModelHeader(t, server, tt.path, `{"model":"tts-1"}`, tt.model, utils.User{})
+			assert.Equal(t, envoyTypePb.StatusCode_NotImplemented, rejectionCode(resp))
+			assert.False(t, routingCtx.PassThrough)
+		})
+	}
+}
+
+func TestHandleRequestBody_CustomPathRoutingStrategy(t *testing.T) {
+	oldStrategy, oldEnabled := defaultRoutingStrategy, defaultRoutingStrategyEnabled
+	t.Cleanup(func() { defaultRoutingStrategy, defaultRoutingStrategyEnabled = oldStrategy, oldEnabled })
+	defaultRoutingStrategy, defaultRoutingStrategyEnabled = string(routingalgorithms.RouterPD), true
+
+	server, _ := newVoicesServer(t)
+	resp, _, _ := sendWithModelHeader(t, server, "/score", `{}`, headerModelName, utils.User{})
+	require.Nil(t, resp.GetImmediateResponse(), "a default strategy that cannot serve the path must not reject it")
+
+	resp, _, _ = sendWithModelHeader(t, server, "/score", `{}`, headerModelName, utils.User{},
+		&configPb.HeaderValue{Key: HeaderRoutingStrategy, RawValue: []byte(routingalgorithms.RouterLeastRequest)})
+	require.Nil(t, resp.GetImmediateResponse())
+	assertHeaderRawValue(t, resp.GetRequestBody().GetResponse().GetHeaderMutation().GetSetHeaders(), HeaderTargetPod, "1.2.3.4:8000")
+}
+
+func TestHandleRequestBody_ModelOnlyInHeader(t *testing.T) {
+	const form = "--B\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nhi\r\n--B--\r\n"
+	for name, tt := range map[string]struct{ path, body, contentType string }{
+		"chat":        {PathChatCompletions, `{"messages":[{"role":"user","content":"hi"}]}`, "application/json"},
+		"null model":  {PathChatCompletions, `{"model":null,"messages":[{"role":"user","content":"hi"}]}`, "application/json"},
+		"empty model": {PathCompletions, `{"model":"","prompt":"hi"}`, "application/json"},
+		"embeddings":  {PathEmbeddings, `{"input":"hi"}`, "application/json"},
+		"multipart":   {PathAudioTranscriptions, form, "multipart/form-data; boundary=B"},
+		"voices":      {PathAudioVoices, "", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, _ := newVoicesServer(t)
+			resp, routingCtx, _ := sendWithModelHeader(t, server, tt.path, tt.body, headerModelName, utils.User{},
+				&configPb.HeaderValue{Key: contentTypeKey, RawValue: []byte(tt.contentType)})
+			require.Nil(t, resp.GetImmediateResponse())
+			assert.Equal(t, headerModelName, routingCtx.Model)
+			assert.False(t, routingCtx.PassThrough, "the gateway knows the path, so it stays metered")
+			assert.Nil(t, resp.GetRequestBody().GetResponse().GetBodyMutation(), "the body is forwarded as sent")
+		})
+	}
+}
+
+// Leaving the model out of the body must not weaken the checks that metering depends on.
+func TestHandleRequestBody_ModelOnlyInHeaderKeepsValidation(t *testing.T) {
+	limited := utils.User{Name: "u", Tpm: 100}
+	for name, body := range map[string]string{
+		"stream without include_usage": `{"messages":[{"role":"user","content":"hi"}],"stream":true}`,
+		"invalid JSON":                 `{"messages":`,
+		"model of the wrong type":      `{"model":1,"messages":[{"role":"user","content":"hi"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, _ := newVoicesServer(t)
+			resp, _, _ := sendWithModelHeader(t, server, PathChatCompletions, body, headerModelName, limited)
+			assert.Equal(t, envoyTypePb.StatusCode_BadRequest, rejectionCode(resp))
+		})
+	}
+}
+
+func TestHandleResponseBody_CustomPathIsForwardedUnparsed(t *testing.T) {
+	server := &Server{}
+	routingCtx := types.NewRoutingContext(context.Background(), "", headerModelName, "", "req-custom", "")
+	t.Cleanup(routingCtx.Delete)
+	routingCtx.ReqPath = "/score"
+	routingCtx.PassThrough = true
+
+	for _, chunk := range []struct {
+		body string
+		last bool
+	}{{"0.93, ", false}, {"0.12", true}} {
+		resp, complete, usage := server.HandleResponseBody(context.Background(), routingCtx, "req-custom", &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_ResponseBody{
+				ResponseBody: &extProcPb.HttpBody{Body: []byte(chunk.body), EndOfStream: chunk.last},
+			},
+		}, utils.User{}, 0, headerModelName, false, false)
+		assert.Nil(t, resp.GetImmediateResponse())
+		assert.Nil(t, resp.GetResponseBody().GetResponse().GetBodyMutation())
+		assert.Equal(t, chunk.last, complete)
+		assert.Zero(t, usage)
+	}
+}

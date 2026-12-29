@@ -51,8 +51,10 @@ func IsMultipartRequest(contentType string) bool {
 // handleVideoJobResponseBody, so a stray stream=true field (e.g. from an SDK reusing a generic
 // multipart helper across audio/video calls) must not be allowed to route the response down the
 // SSE branch instead.
+//
+// defaultModel is used when the form has no model; with neither, the request is rejected.
 // nolint:nakedret
-func ParseMultipartFormData(requestID, contentType string, requestBody []byte, ignoreStream bool, errorHeader string) (model string, stream bool, errRes *extProcPb.ProcessingResponse) {
+func ParseMultipartFormData(requestID, contentType string, requestBody []byte, ignoreStream bool, defaultModel, errorHeader string) (model string, stream bool, errRes *extProcPb.ProcessingResponse) {
 	const trueStr = "true"
 	badRequest := func(message, param string) *extProcPb.ProcessingResponse {
 		return BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, message, "", param, errorHeader, trueStr)
@@ -119,6 +121,9 @@ func ParseMultipartFormData(requestID, contentType string, requestBody []byte, i
 	}
 
 	// Validate required model field
+	if model == "" {
+		model = defaultModel
+	}
 	if model == "" {
 		errRes = badRequest("'model' is a required property", "model")
 		return
