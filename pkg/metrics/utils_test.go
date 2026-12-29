@@ -180,3 +180,71 @@ func TestParseMetricsURLWithContext(t *testing.T) {
 		})
 	}
 }
+
+// The vLLM Rust frontend serves OpenMetrics text: a counter is declared under
+// its base name and sampled with the _total suffix. The samples must come back
+// as a COUNTER family under the _total name callers look up, not UNTYPED.
+func TestParseMetricsFromReaderOpenMetricsCounter(t *testing.T) {
+	text := `# HELP vllm:prompt_tokens Number of prefill tokens processed.
+# TYPE vllm:prompt_tokens counter
+vllm:prompt_tokens_total{model_name="t",engine="0"} 35
+# TYPE vllm:generation_tokens counter
+vllm:generation_tokens_total{model_name="t",engine="0"} 96
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{model_name="t",engine="0"} 0
+# EOF
+`
+	families, err := ParseMetricsFromReader(strings.NewReader(text))
+	assert.NoError(t, err)
+
+	for name, want := range map[string]float64{
+		"vllm:prompt_tokens_total":     35,
+		"vllm:generation_tokens_total": 96,
+	} {
+		family := families[name]
+		if assert.NotNil(t, family, name) {
+			assert.Equal(t, "COUNTER", family.GetType().String(), name)
+			if assert.Len(t, family.Metric, 1, name) {
+				value, err := GetCounterGaugeValue(family.Metric[0], family.GetType())
+				if assert.NoError(t, err, name) {
+					assert.Equal(t, want, value.Value, name)
+					assert.Equal(t, "t", value.Labels["model_name"], name)
+				}
+			}
+		}
+	}
+	// The declared base names carry no samples of their own.
+	assert.NotContains(t, families, "vllm:prompt_tokens")
+	assert.NotContains(t, families, "vllm:generation_tokens")
+	// Gauges are untouched.
+	assert.Equal(t, "GAUGE", families["vllm:num_requests_waiting"].GetType().String())
+}
+
+// A _total sample is only a counter when the base name is declared counter:
+// without that declaration, or with another type, it stays UNTYPED.
+func TestParseMetricsFromReaderTotalWithoutCounterDeclaration(t *testing.T) {
+	for name, text := range map[string]string{
+		"undeclared": "vllm:prompt_tokens_total{model_name=\"t\"} 35\n",
+		"gauge base": "# TYPE vllm:prompt_tokens gauge\nvllm:prompt_tokens_total{model_name=\"t\"} 35\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			families, err := ParseMetricsFromReader(strings.NewReader(text))
+			assert.NoError(t, err)
+			assert.Equal(t, "UNTYPED", families["vllm:prompt_tokens_total"].GetType().String())
+		})
+	}
+}
+
+// The classic format declares and samples the _total name; it keeps parsing
+// as one COUNTER family.
+func TestParseMetricsFromReaderClassicCounter(t *testing.T) {
+	text := "# TYPE vllm:prompt_tokens_total counter\n" +
+		"vllm:prompt_tokens_total{engine=\"0\",model_name=\"t\"} 35.0\n"
+	families, err := ParseMetricsFromReader(strings.NewReader(text))
+	assert.NoError(t, err)
+	family := families["vllm:prompt_tokens_total"]
+	if assert.NotNil(t, family) {
+		assert.Equal(t, "COUNTER", family.GetType().String())
+		assert.Equal(t, 35.0, family.Metric[0].GetCounter().GetValue())
+	}
+}

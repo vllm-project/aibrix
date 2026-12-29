@@ -17,6 +17,7 @@ limitations under the License.
 package metrics
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -238,22 +239,120 @@ func ParseMetricsURLWithContext(ctx context.Context, url string) (map[string]*dt
 		return nil, fmt.Errorf("bad status code while fetching metrics from %s: %d", url, resp.StatusCode)
 	}
 
-	var parser expfmt.TextParser
-	allMetrics, err := parser.TextToMetricFamilies(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("error parsing metric families: %v", err)
-	}
-	return allMetrics, nil
+	return ParseMetricsFromReader(resp.Body)
 }
 
 // ParseMetricsFromReader parses Prometheus metrics from an io.Reader (extracted for reuse)
 func ParseMetricsFromReader(reader io.Reader) (map[string]*dto.MetricFamily, error) {
-	var parser expfmt.TextParser
-	allMetrics, err := parser.TextToMetricFamilies(reader)
+	text, err := io.ReadAll(reader)
 	if err != nil {
 		return nil, fmt.Errorf("error parsing metric families: %v", err)
 	}
-	return allMetrics, nil
+	var parser expfmt.TextParser
+	allMetrics, err := parser.TextToMetricFamilies(bytes.NewReader(text))
+	if err != nil {
+		return nil, fmt.Errorf("error parsing metric families: %v", err)
+	}
+	return normalizeOpenMetricsCounters(allMetrics, declaredCounterBases(text)), nil
+}
+
+// normalizeOpenMetricsCounters rewrites OpenMetrics counter families to the
+// classic naming callers look up. OpenMetrics declares a counter under its
+// base name and samples it with the _total suffix:
+//
+//	# TYPE vllm:prompt_tokens counter
+//	vllm:prompt_tokens_total{model_name="t"} 35
+//
+// expfmt.TextParser does not attach a _total sample to the base family, so the
+// sample lands in an UNTYPED vllm:prompt_tokens_total family that counter
+// readers reject. When the base name is declared counter (counterBases, from
+// the scrape text: the parser drops the declared family when it has no
+// samples of its own), the _total family becomes COUNTER, merging any samples
+// the base family itself carries. A _total family whose base is not declared
+// counter stays UNTYPED.
+//
+// The converted family and its series are copies: a family served from the
+// scrape cache shares its series with the cache, which must keep the parse as
+// the parser returned it.
+func normalizeOpenMetricsCounters(families map[string]*dto.MetricFamily, counterBases map[string]struct{}) map[string]*dto.MetricFamily {
+	for name, family := range families {
+		if family.GetType() != dto.MetricType_UNTYPED || !strings.HasSuffix(name, "_total") {
+			continue
+		}
+		base := strings.TrimSuffix(name, "_total")
+		baseFamily := families[base]
+		if _, declared := counterBases[base]; !declared && (baseFamily == nil || baseFamily.GetType() != dto.MetricType_COUNTER) {
+			continue
+		}
+		converted := &dto.MetricFamily{
+			Name: family.Name,
+			Help: family.Help,
+			Unit: family.Unit,
+			Type: dto.MetricType_COUNTER.Enum(),
+		}
+		if converted.Help == nil && baseFamily != nil {
+			converted.Help = baseFamily.Help
+		}
+		if baseFamily != nil && baseFamily.GetType() == dto.MetricType_COUNTER {
+			converted.Metric = append(converted.Metric, baseFamily.Metric...)
+			delete(families, base)
+		}
+		for _, metric := range family.Metric {
+			value := metric.GetUntyped().GetValue()
+			converted.Metric = append(converted.Metric, &dto.Metric{
+				Label:       metric.Label,
+				TimestampMs: metric.TimestampMs,
+				Counter:     &dto.Counter{Value: &value},
+			})
+		}
+		families[name] = converted
+	}
+	return families
+}
+
+// declaredCounterBases returns the names a scrape declares as counter, from
+// its TYPE lines. The first TYPE line for a name wins, as in the parser.
+func declaredCounterBases(text []byte) map[string]struct{} {
+	bases := make(map[string]struct{})
+	declared := make(map[string]struct{})
+	for len(text) > 0 {
+		line := text
+		if i := bytes.IndexByte(text, '\n'); i >= 0 {
+			line, text = text[:i], text[i+1:]
+		} else {
+			text = nil
+		}
+		i := skipBlankTab(line, 0)
+		if i == len(line) || line[i] != '#' {
+			continue
+		}
+		i = skipBlankTab(line, i+1)
+		keywordEnd := i
+		for keywordEnd < len(line) && line[keywordEnd] != ' ' && line[keywordEnd] != '\t' {
+			keywordEnd++
+		}
+		if string(line[i:keywordEnd]) != "TYPE" {
+			continue
+		}
+		i = skipBlankTab(line, keywordEnd)
+		end := metricNameEnd(line, i)
+		if end == i || end == len(line) || (line[end] != ' ' && line[end] != '\t') {
+			continue
+		}
+		name := string(line[i:end])
+		if _, ok := declared[name]; ok {
+			continue
+		}
+		typ, ok := parseMetricType(line[skipBlankTab(line, end):])
+		if !ok {
+			continue
+		}
+		declared[name] = struct{}{}
+		if typ == dto.MetricType_COUNTER {
+			bases[name] = struct{}{}
+		}
+	}
+	return bases
 }
 
 // GetEngineType extracts the engine type from pod labels, defaults to "vllm" for backward compatibility

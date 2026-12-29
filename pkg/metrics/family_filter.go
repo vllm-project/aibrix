@@ -82,6 +82,19 @@ type keptFamily struct {
 // families that start with a HELP or TYPE line. Every family it returns parses the same.
 // With a cache, it also skips a family whose lines equal those of the cache's last scrape.
 func parseFamilies(reader io.Reader, families map[string]struct{}, cache *ScrapeCache) (map[string]*dto.MetricFamily, error) {
+	parsed, counterBases, err := parseFamiliesRaw(reader, families, cache)
+	if err != nil {
+		return nil, err
+	}
+	// An OpenMetrics counter's TYPE line belongs to its base family, outside
+	// the read set, so its _total samples parse as UNTYPED; the filter saw the
+	// declaration even though it blanked the line. Normalizing here, after
+	// the cache has stored the parse as the parser returned it, keeps cached
+	// families untouched.
+	return normalizeOpenMetricsCounters(parsed, counterBases), nil
+}
+
+func parseFamiliesRaw(reader io.Reader, families map[string]struct{}, cache *ScrapeCache) (map[string]*dto.MetricFamily, map[string]struct{}, error) {
 	var kept *keptScrape
 	if cache != nil {
 		kept = cache.last.Load()
@@ -94,18 +107,19 @@ func parseFamilies(reader io.Reader, families map[string]struct{}, cache *Scrape
 		}
 	}()
 	if _, err := buf.ReadFrom(reader); err != nil {
-		return nil, fmt.Errorf("error parsing metric families: %v", err)
+		return nil, nil, fmt.Errorf("error parsing metric families: %v", err)
 	}
 	filter := familyLineFilter{keepFamilies: families, seen: make(map[string]familyState, 128)}
 	if text := buf.Bytes(); cache != nil && kept != closedScrape && lastLineTerminated(text) {
-		return filter.parseReusing(text, cache, kept)
+		parsed, err := filter.parseReusing(text, cache, kept)
+		return parsed, filter.counterBases, err
 	}
 	var parser expfmt.TextParser
 	parsed, err := parser.TextToMetricFamilies(bytes.NewReader(filter.apply(buf.Bytes())))
 	if err != nil {
-		return nil, fmt.Errorf("error parsing metric families: %v", err)
+		return nil, nil, fmt.Errorf("error parsing metric families: %v", err)
 	}
-	return parsed, nil
+	return parsed, filter.counterBases, nil
 }
 
 // lastLineTerminated reports whether text ends with a newline or a blank line. An unterminated
@@ -255,6 +269,9 @@ type familyState struct {
 type familyLineFilter struct {
 	keepFamilies map[string]struct{}
 	seen         map[string]familyState
+	// counterBases holds the names declared counter by a TYPE line, kept or
+	// blanked, for normalizeOpenMetricsCounters.
+	counterBases map[string]struct{}
 	// With record, apply notes where the lines of each kept family that does not start
 	// with a sample end up, as blocks of consecutive lines.
 	record bool
@@ -336,6 +353,12 @@ func (f *familyLineFilter) keep(line []byte) (bool, []byte) {
 		if typ, ok := parseMetricType(line[skipBlankTab(line, end):]); ok {
 			state.typ = typ
 			f.seen[string(family)] = state
+			if typ == dto.MetricType_COUNTER {
+				if f.counterBases == nil {
+					f.counterBases = make(map[string]struct{})
+				}
+				f.counterBases[string(family)] = struct{}{}
+			}
 		}
 	}
 	return f.keepFamily(family, state)

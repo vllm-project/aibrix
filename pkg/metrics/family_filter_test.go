@@ -239,3 +239,58 @@ unrelated not-a-number
 	require.True(t, ok, "the filtered scrape must retain the legacy metric family")
 	assert.Equal(t, 7.0, value.GetSimpleValue())
 }
+
+// OpenMetrics counters (base name declared, _total sampled) must survive the
+// filtered scrape the gateway uses, with and without the scrape cache: the
+// TYPE line belongs to a family outside the read set, so the _total samples
+// reach the parser undeclared and are normalized back to COUNTER.
+func TestParseFamiliesOpenMetricsCounter(t *testing.T) {
+	keep := map[string]struct{}{
+		"vllm:prompt_tokens_total":     {},
+		"vllm:generation_tokens_total": {},
+		"vllm:num_requests_waiting":    {},
+	}
+	text := func(prompt, generation string) string {
+		return "# HELP vllm:prompt_tokens Number of prefill tokens processed.\n" +
+			"# TYPE vllm:prompt_tokens counter\n" +
+			"vllm:prompt_tokens_total{model_name=\"t\",engine=\"0\"} " + prompt + "\n" +
+			"# TYPE vllm:generation_tokens counter\n" +
+			"vllm:generation_tokens_total{model_name=\"t\",engine=\"0\"} " + generation + "\n" +
+			"# TYPE vllm:num_requests_waiting gauge\n" +
+			"vllm:num_requests_waiting{model_name=\"t\",engine=\"0\"} 0\n" +
+			"# TYPE unrelated gauge\nunrelated{model_name=\"t\"} 1\n# EOF\n"
+	}
+	check := func(families map[string]*dto.MetricFamily, prompt, generation float64) {
+		t.Helper()
+		for name, want := range map[string]float64{
+			"vllm:prompt_tokens_total":     prompt,
+			"vllm:generation_tokens_total": generation,
+		} {
+			family := families[name]
+			require.NotNil(t, family, name)
+			require.Equal(t, dto.MetricType_COUNTER, family.GetType(), name)
+			require.Len(t, family.Metric, 1, name)
+			value, err := GetCounterGaugeValue(family.Metric[0], family.GetType())
+			require.NoError(t, err, name)
+			assert.Equal(t, want, value.Value, name)
+		}
+		assert.Equal(t, dto.MetricType_GAUGE, families["vllm:num_requests_waiting"].GetType())
+		assert.NotContains(t, families, "unrelated")
+	}
+
+	families, err := parseFamilies(strings.NewReader(text("35", "96")), keep, nil)
+	require.NoError(t, err)
+	check(families, 35, 96)
+
+	cache := &ScrapeCache{}
+	for _, scrape := range []struct{ prompt, generation string }{{"35", "96"}, {"35", "96"}, {"40", "120"}} {
+		families, err := parseFamilies(strings.NewReader(text(scrape.prompt, scrape.generation)), keep, cache)
+		require.NoError(t, err)
+		var prompt, generation float64
+		_, err = fmt.Sscan(scrape.prompt, &prompt)
+		require.NoError(t, err)
+		_, err = fmt.Sscan(scrape.generation, &generation)
+		require.NoError(t, err)
+		check(families, prompt, generation)
+	}
+}
