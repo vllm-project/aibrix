@@ -30,6 +30,7 @@ from aibrix.downloader.base import (
 )
 from aibrix.downloader.entity import RemoteSource
 from aibrix.logger import init_logger
+from aibrix.ssrf_guard import assert_public_endpoint
 
 logger = init_logger(__name__)
 
@@ -55,6 +56,8 @@ class HuggingFaceDownloader(BaseDownloader):
         self.download_extra_config = download_extra_config
 
         self.hf_token = self.download_extra_config.hf_token or envs.DOWNLOADER_HF_TOKEN
+        if self.download_extra_config.hf_endpoint:
+            assert_public_endpoint(self.download_extra_config.hf_endpoint)
         self.hf_endpoint = (
             self.download_extra_config.hf_endpoint or envs.DOWNLOADER_HF_ENDPOINT
         )

@@ -20,11 +20,28 @@ import os
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Awaitable, Dict, Optional, TypeVar
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from aibrix.logger import init_logger
+from aibrix.ssrf_guard import (
+    BlockedURLError,
+    assert_public_connection_string,
+    assert_public_endpoint,
+    assert_public_url,
+)
 
 logger = init_logger(__name__)
+
+# Follow at most this many HTTP redirects, SSRF-validating each hop, before
+# giving up — bounds redirect loops while still supporting hosts (GitHub
+# releases, HuggingFace LFS) that legitimately 3xx to a CDN or bucket.
+_MAX_DOWNLOAD_REDIRECTS = 5
+
+
+def _http_origin(url):
+    parsed = urlparse(url)
+    return (parsed.scheme, parsed.hostname, parsed.port)
+
 
 PART_SUFFIX = ".part"
 
@@ -390,11 +407,14 @@ class TOSArtifactDownloader(ArtifactDownloader):
                 "TOS access key/secret key must be provided in credentials dict., the name should be TOS_ACCESS_KEY, TOS_SECRET_KEY"
             )
 
-        endpoint = (
-            credentials.get("endpoint")
-            or credentials.get("tos_endpoint")
+        caller_endpoint = credentials.get("endpoint") or credentials.get("tos_endpoint")
+        if caller_endpoint:
+            # SSRF guard: validate only the caller-supplied endpoint, never the
+            # operator's TOS_ENDPOINT default.
             # for more endpoint, please refer to https://www.volcengine.com/docs/6349/107356?lang=en
-            or os.getenv("TOS_ENDPOINT", "tos-cn-beijing.volces.com")
+            assert_public_endpoint(caller_endpoint)
+        endpoint = caller_endpoint or os.getenv(
+            "TOS_ENDPOINT", "tos-cn-beijing.volces.com"
         )
         region = (
             credentials.get("region")
@@ -602,6 +622,8 @@ class HTTPArtifactDownloader(ArtifactDownloader):
         logger.info(
             f"Downloading from HTTP: url={source_url}, destination={local_path}"
         )
+        # SSRF guard: reject a caller-supplied URL that resolves to a non-public range.
+        assert_public_url(source_url)
 
         # Prepare headers
         headers = {}
@@ -642,34 +664,60 @@ class HTTPArtifactDownloader(ArtifactDownloader):
 
             # Allow brief stalls between chunks without delaying connection failures.
             timeout = httpx.Timeout(5.0, read=15.0)
+            current_url = source_url
             async with httpx.AsyncClient(
-                follow_redirects=True, timeout=timeout
+                follow_redirects=False, timeout=timeout
             ) as client:
-                async with client.stream(
-                    "GET", source_url, headers=request_headers
-                ) as response:
-                    if existing_size > 0 and response.status_code == 206:
-                        # Server confirmed range is valid; append to partial file
-                        open_mode = "ab"
-                    else:
-                        # Full download: either fresh start, server ignored Range,
-                        # or If-Range mismatch (file changed on server)
-                        response.raise_for_status()
-                        open_mode = "wb"
-                        # Store ETag so a future interrupted download can use If-Range
-                        etag = response.headers.get("etag")
-                        if etag:
-                            with open(etag_file, "w", encoding="utf-8") as f:
-                                f.write(etag)
-                        else:
-                            try:
-                                os.remove(etag_file)
-                            except FileNotFoundError:
-                                pass
+                for _hop in range(_MAX_DOWNLOAD_REDIRECTS + 1):
+                    async with client.stream(
+                        "GET", current_url, headers=request_headers
+                    ) as response:
+                        if 300 <= response.status_code < 400:
+                            # Follow redirects manually so every hop is
+                            # SSRF-validated before it is requested — an allowed
+                            # host must not be able to bounce to a blocked one.
+                            location = response.headers.get("Location")
+                            if not location:
+                                raise BlockedURLError(
+                                    f"redirect with no Location: {current_url}"
+                                )
+                            next_url = urljoin(current_url, location)
+                            assert_public_url(next_url)
+                            if _http_origin(next_url) != _http_origin(current_url):
+                                # Never forward credentials to a different origin.
+                                for _h in list(request_headers):
+                                    if _h.lower() in ("authorization", "cookie"):
+                                        request_headers.pop(_h)
+                            current_url = next_url
+                            continue
 
-                    with open(tmp_file, open_mode) as f:
-                        async for chunk in response.aiter_bytes(chunk_size=8192):
-                            f.write(chunk)
+                        if existing_size > 0 and response.status_code == 206:
+                            # Server confirmed range is valid; append to partial file
+                            open_mode = "ab"
+                        else:
+                            # Full download: either fresh start, server ignored Range,
+                            # or If-Range mismatch (file changed on server)
+                            response.raise_for_status()
+                            open_mode = "wb"
+                            # Store ETag so a future interrupted download can use If-Range
+                            etag = response.headers.get("etag")
+                            if etag:
+                                with open(etag_file, "w", encoding="utf-8") as f:
+                                    f.write(etag)
+                            else:
+                                try:
+                                    os.remove(etag_file)
+                                except FileNotFoundError:
+                                    pass
+
+                        with open(tmp_file, open_mode) as f:
+                            async for chunk in response.aiter_bytes(chunk_size=8192):
+                                f.write(chunk)
+                        break
+                else:
+                    raise BlockedURLError(
+                        f"too many redirects for artifact URL: {source_url}"
+                    )
 
             os.replace(tmp_file, destination_file)
             try:
@@ -686,6 +734,8 @@ class HTTPArtifactDownloader(ArtifactDownloader):
                 raise PermissionError(f"Access denied to HTTP resource: {source_url}")
             else:
                 raise RuntimeError(f"HTTP download error: {e}")
+        except BlockedURLError:
+            raise
         except Exception as e:
             raise RuntimeError(f"HTTP download error: {e}")
 
@@ -702,6 +752,9 @@ class AzureBlobArtifactDownloader(ArtifactDownloader):
         """Build a BlobServiceClient, preferring explicit request credentials over pod env."""
         explicit_conn_str = creds.get("azure_storage_connection_string")
         if explicit_conn_str:
+            # SSRF guard: a caller connection string can carry an explicit
+            # *Endpoint (e.g. BlobEndpoint) pointing at an internal host.
+            assert_public_connection_string(explicit_conn_str)
             return blob_service_client_cls.from_connection_string(explicit_conn_str)
 
         explicit_account_auth = any(
@@ -755,6 +808,20 @@ class AzureBlobArtifactDownloader(ArtifactDownloader):
             or account_key
             or default_credential_cls()
         )
+        caller_account_url = (
+            creds.get("azure_storage_account_url") if explicit_account_auth else None
+        )
+        caller_suffix = (
+            creds.get("azure_storage_endpoint_suffix")
+            if explicit_account_auth
+            else None
+        )
+        if caller_account_url or caller_suffix:
+            # SSRF guard: the host is caller-controlled here (an explicit account URL,
+            # or a caller-supplied endpoint suffix). A URL derived only from a caller
+            # account name keeps the trusted default suffix (*.blob.core.windows.net)
+            # and cannot point at an internal host, so it needs no resolution.
+            assert_public_endpoint(account_url)
         return blob_service_client_cls(account_url=account_url, credential=credential)
 
     async def download(

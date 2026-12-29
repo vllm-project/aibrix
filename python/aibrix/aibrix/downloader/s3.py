@@ -44,6 +44,7 @@ from aibrix.downloader.utils import (
     save_meta_data,
 )
 from aibrix.logger import init_logger
+from aibrix.ssrf_guard import assert_public_endpoint
 
 logger = init_logger(__name__)
 
@@ -443,6 +444,8 @@ class S3Downloader(S3BaseDownloader):
         if region:
             auth_config["region_name"] = region
 
+        if self.download_extra_config.endpoint:
+            assert_public_endpoint(self.download_extra_config.endpoint)
         endpoint = (
             self.download_extra_config.endpoint or envs.DOWNLOADER_AWS_ENDPOINT_URL
         )
