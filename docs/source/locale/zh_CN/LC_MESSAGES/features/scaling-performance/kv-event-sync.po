@@ -333,6 +333,10 @@ msgstr "快速开始"
 msgid "**Enable Remote Tokenizer** (mandatory prerequisite)::"
 msgstr "**启用 Remote Tokenizer** （强制前置条件）::"
 
+#: ../../source/features/scaling-performance/kv-event-sync.rst:167
+msgid "The gateway then tokenizes a request with one of the model's ready pods."
+msgstr "此后网关使用该模型的某个就绪 Pod 对请求进行分词。"
+
 #: ../../source/features/scaling-performance/kv-event-sync.rst:124
 msgid "**Enable KV Event Sync**::"
 msgstr "**启用 KV 事件同步**::"
@@ -344,6 +348,10 @@ msgstr "**部署带 KV 事件的 vLLM** ："
 #: ../../source/features/scaling-performance/kv-event-sync.rst:194
 msgid "`samples/kv-event-sync <https://github.com/vllm-project/aibrix/tree/main/samples/kv-event-sync>`_ deploys two vLLM CPU replicas this way, on any cluster including Kind, and checks that the gateway receives their events."
 msgstr "`samples/kv-event-sync <https://github.com/vllm-project/aibrix/tree/main/samples/kv-event-sync>`_ 按上述方式部署两个 vLLM CPU 副本（任意集群均可，包括 Kind），并检查网关是否收到它们的事件。"
+
+#: ../../source/features/scaling-performance/kv-event-sync.rst:198
+msgid "If all models share one dedicated tokenizer, you can send every tokenize call there instead::"
+msgstr "如果所有模型共用一个专用分词服务，也可以把所有分词请求都发往该服务::"
 
 #: ../../source/features/scaling-performance/kv-event-sync.rst:153
 msgid "Build Considerations"

@@ -162,8 +162,9 @@ Quick Start
 
       kubectl set env deployment/aibrix-gateway-plugins -n aibrix-system \
         AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER=true \
-        AIBRIX_PREFIX_CACHE_TOKENIZER_TYPE=remote \
-        AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT=http://vllm-service:8000
+        AIBRIX_PREFIX_CACHE_TOKENIZER_TYPE=remote
+
+   The gateway then tokenizes a request with one of the model's ready pods.
 
 2. **Enable KV Event Sync**::
 
@@ -192,6 +193,11 @@ Quick Start
               - '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:5558"}'
 
 `samples/kv-event-sync <https://github.com/vllm-project/aibrix/tree/main/samples/kv-event-sync>`_ deploys two vLLM CPU replicas this way, on any cluster including Kind, and checks that the gateway receives their events.
+
+If all models share one dedicated tokenizer, you can send every tokenize call there instead::
+
+      kubectl set env deployment/aibrix-gateway-plugins -n aibrix-system \
+        AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT=http://vllm-tokenizer:8000
 
 Build Considerations
 ~~~~~~~~~~~~~~~~~~~~

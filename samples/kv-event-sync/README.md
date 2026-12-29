@@ -18,9 +18,16 @@ support. Each replica requests 1 CPU and 3 GiB of memory.
 ## Deploy
 
 1. Turn on KV event sync in the gateway. The gateway starts the subscriber
-   only when all three variables are set:
+   only when all three variables are set. `RESTORE` keeps what they were, for
+   the clean-up:
 
    ```bash
+   RESTORE=()
+   for V in KV_EVENT_SYNC_ENABLED USE_REMOTE_TOKENIZER TOKENIZER_TYPE; do
+     V=AIBRIX_PREFIX_CACHE_$V
+     RESTORE+=("$(kubectl set env deployment/aibrix-gateway-plugins \
+       -n aibrix-system --list | grep "^$V=" || echo "$V-")")
+   done
    kubectl set env deployment/aibrix-gateway-plugins -n aibrix-system \
      AIBRIX_PREFIX_CACHE_KV_EVENT_SYNC_ENABLED=true \
      AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER=true \
@@ -63,10 +70,11 @@ support. Each replica requests 1 CPU and 3 GiB of memory.
 
    ```bash
    kubectl port-forward "pod/$POD" 8000:8000 >/dev/null &
-   sleep 2
+   PF=$!; sleep 2
    PREFIX=$(printf 'Routing follows the cached prefix. %.0s' {1..100})
    curl -s localhost:8000/v1/completions -H 'Content-Type: application/json' \
      -d "{\"model\": \"$MODEL\", \"prompt\": \"$PREFIX One?\"}"
+   kill $PF
    ```
 
 4. `$POD` published the blocks of that request. vLLM logs no line per event,
@@ -96,9 +104,10 @@ support. Each replica requests 1 CPU and 3 GiB of memory.
    ```bash
    kubectl port-forward -n aibrix-system \
      deployment/aibrix-gateway-plugins 8080:8080 >/dev/null &
-   sleep 2
+   PF=$!; sleep 2
    curl -s localhost:8080/metrics | grep zmq_events_received_total \
      | grep "$POD"
+   kill $PF
    ```
 
    `aibrix_kvcache_zmq_events_received_total` with `event_type="BlockStored"`
@@ -111,24 +120,22 @@ support. Each replica requests 1 CPU and 3 GiB of memory.
    ```bash
    kubectl port-forward -n envoy-gateway-system \
      svc/envoy-aibrix-system-aibrix-eg-903790dc 8888:80 >/dev/null &
-   sleep 2
+   PF=$!; sleep 2
    curl -s -D - -o /dev/null localhost:8888/v1/completions \
      -H 'Content-Type: application/json' -H 'routing-strategy: prefix-cache' \
      -d "{\"model\": \"$MODEL\", \"prompt\": \"$PREFIX Two?\"}" \
      | grep -i '^target-pod:'
+   kill $PF
    ```
 
    The `target-pod` header names `$POD`. With two pods that can also happen by
-   chance, so send both requests again for the other pod, with another prefix
-   and local port 8001.
+   chance, so repeat steps 3 and 6 with the other pod in `POD` and another
+   prefix.
 
 ## Clean up
 
 ```bash
-kill %1 %2 %3
 kubectl delete -f vllm-cpu.yaml
 kubectl set env deployment/aibrix-gateway-plugins -n aibrix-system \
-  AIBRIX_PREFIX_CACHE_KV_EVENT_SYNC_ENABLED=false \
-  AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER=false \
-  AIBRIX_PREFIX_CACHE_TOKENIZER_TYPE=character
+  "${RESTORE[@]}"
 ```
