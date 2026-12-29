@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 
 	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
@@ -31,6 +32,7 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/tidwall/gjson"
 	"github.com/vllm-project/aibrix/pkg/constants"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -248,6 +250,34 @@ var _ = Describe("Gateway PD request body integrity", Label("gateway", "integrat
 		expectPrefillControlFields(prefillBody)
 		Expect(raw(prefillBody, "bootstrap_room")).To(Equal(room.Raw), "prefill and decode must share one bootstrap_room")
 		Expect(gjson.GetBytes(prefillBody, "bootstrap_host").String()).To(Equal("127.0.0.1"))
+	})
+
+	It("keeps PD prefix-cache hashes under the request cache_salt", func() {
+		prefill := newFakePrefillServer(`{"id":"p","choices":[]}`)
+		prompt := strings.Repeat("shared system prompt template ", 8)
+		body := []byte(`{"model":"llama2-7b","messages":[{"role":"user","content":"` + prompt +
+			`"}],"cache_salt":"tenant-a","stream":false}`)
+
+		fixture := newGatewayFixtureWithRequestBody(pdPods("vllm", prefill.port(), nil), "pd", "", "", body)
+		Expect(fixture.run()).To(Succeed(), fixture.diagnostics())
+		bodyResponse := findRequestBodyResponse(fixture.stream.responses())
+		expectHeader(bodyResponse.GetHeaderMutation().GetSetHeaders(), "routing-strategy", "pd")
+		expectHeader(bodyResponse.GetHeaderMutation().GetSetHeaders(), "target-pod", "10.0.0.3:8000")
+		expectSuccessfulLifecycle(fixture)
+
+		tokens := []byte(util.BuildPromptText("fixture", body).Key)
+		pods := map[string]struct{}{"default/prefill-0": {}}
+		saltedMatch := func() int {
+			matched, _ := fixture.prefixIndexer.MatchPrefixScored(tokens, "llama2-7b", "tenant-a", pods, nil)
+			return matched["default/prefill-0"]
+		}
+		// The chosen prefill pod's hashes are credited by the router's async
+		// prefix updater.
+		Eventually(saltedMatch, "5s").Should(Equal(100), fixture.diagnostics())
+
+		unsalted, _ := fixture.prefixIndexer.MatchPrefixScored(tokens, "llama2-7b", "", pods, nil)
+		Expect(unsalted["default/prefill-0"]).To(Equal(0),
+			"salted PD route wrote unsalted hashes into the shared table: %s", fixture.diagnostics())
 	})
 
 	DescribeTable("rejects a duplicated gateway-controlled key with 400 before any prefill call",
