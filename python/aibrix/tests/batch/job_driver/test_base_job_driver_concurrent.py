@@ -920,6 +920,32 @@ async def test_execute_worker_raises_after_output_persistence_failure_threshold(
 
 
 @pytest.mark.asyncio
+async def test_execute_worker_hangs_when_completion_sync_fails_before_round_drain(
+    monkeypatch,
+):
+    job = _make_job(total=1)
+    driver, _ = _driver(job, capacity=1)
+    requests = [{"_request_index": 0, "custom_id": "req-0", "body": {"i": 0}}]
+    _patch_storage(monkeypatch, requests)
+    sync_started = asyncio.Event()
+
+    async def fail_sync_completed_request_tasks(_job, _completed_request_tasks):
+        sync_started.set()
+        raise RuntimeError("sync boom")
+
+    monkeypatch.setattr(
+        driver,
+        "_sync_completed_request_tasks",
+        fail_sync_completed_request_tasks,
+    )
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(driver.execute_worker(job.job_id), timeout=0.2)
+
+    assert sync_started.is_set()
+
+
+@pytest.mark.asyncio
 async def test_execute_worker_stats_fallback_preserves_failed_count(monkeypatch):
     job = _make_job(total=3)
     driver, _ = _driver(job, capacity=2, fail_indices={1})
