@@ -87,12 +87,13 @@ func candidateRankedSlots(k int) int { return k / 2 }
 // them. Checks that compare a pod with the rest of its pool (the gate's spread, prefix-cache's
 // standard-deviation check, the blend's normalization) then compare it with the sample, not the
 // fleet. A new strategy is kept off the candidate stage until it is added here.
-// Strategies that keep a global view (vtc's fairness, the queue router, session pins, external
-// and throughput routers, and the exclusive slo routers) always see every ready pod. The
+// Strategies that keep a global view (vtc's fairness, the queue router, session pins, the external
+// router, and the exclusive slo routers) always see every ready pod. The
 // exclusive pd router runs its own RoleSet-aligned candidate stage via types.CandidateSelector
 // (SelectRouterCandidates, RFC #3620).
 var candidateSafeStrategies = map[string]bool{
 	string(RouterLoadBalance):            true,
+	string(RouterThroughput):             true,
 	string(RouterPrefixCache):            true,
 	string(RouterRandom):                 true,
 	string(RouterPowerOfTwo):             true,

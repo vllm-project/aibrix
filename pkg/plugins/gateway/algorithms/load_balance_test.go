@@ -92,6 +92,46 @@ func TestLoadBalanceRoute_SelectsLowestEffectiveLoad(t *testing.T) {
 	assert.Equal(t, "3.3.3.3:8000", target)
 }
 
+// throughput is a deprecated alias for load-balance: it must follow current load, not the average
+// request size the standalone router scored, and the caller must still see the name they sent.
+func TestThroughputRoutesAsLoadBalance(t *testing.T) {
+	pods := []*v1.Pod{makeLBPod("p1", "1.1.1.1"), makeLBPod("p2", "2.2.2.2")}
+	// p1 is busy with small requests, which is the pod the old score preferred.
+	busy, idle := lbPodMetrics(20, 0, 0), lbPodMetrics(1, 0, 0)
+	busy[metrics.AvgPromptToksPerReq] = &metrics.SimpleMetricValue{Value: 1}
+	busy[metrics.AvgGenerationToksPerReq] = &metrics.SimpleMetricValue{Value: 1}
+	idle[metrics.AvgPromptToksPerReq] = &metrics.SimpleMetricValue{Value: 1000}
+	idle[metrics.AvgGenerationToksPerReq] = &metrics.SimpleMetricValue{Value: 1000}
+	c := cache.NewWithPodsMetricsForTest(pods, "m1", map[string]map[string]metrics.MetricValue{"p1": busy, "p2": idle})
+	rm := NewRouterManagerWithCache(c)
+	rm.Init()
+
+	for _, tt := range []struct {
+		name         string
+		blendWeight  int
+		wantResolved string
+	}{
+		{"auto-blend on", 1, "throughput,load-balance:1,least-request-top-k:1"},
+		{"auto-blend off", 0, "throughput"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			withAutoBlendWeights(t, tt.blendWeight, 1)
+			algorithm, ok := rm.Validate("throughput")
+			require.True(t, ok)
+			ctx := types.NewRoutingContext(context.Background(), algorithm, "m1", "input", "req1", "")
+			router, err := rm.Select(ctx)
+			require.NoError(t, err)
+			target, err := router.Route(ctx, podsFromCache(c))
+			require.NoError(t, err)
+
+			assert.Equal(t, "2.2.2.2:8000", target)
+			assert.Equal(t, RouterThroughput, ctx.Algorithm)
+			assert.Equal(t, tt.wantResolved, ctx.ResolvedStrategy)
+			assert.True(t, candidateStageApplies(ctx))
+		})
+	}
+}
+
 func TestLoadBalanceRoute_FallsBackToUniformCapacityWhenNoTokenRate(t *testing.T) {
 	pods := []*v1.Pod{
 		makeLBPod("p1", "1.1.1.1"),

@@ -328,7 +328,7 @@ kept RoleSet) and encoder preservation, and bounds `|P_cand| ≤ K` and `|D_cand
 downstream Redis `aibrix:rrq:*` reads and scoring stay `O(K)` (note: prefix-cache seeding still
 builds an eligible-prefill key set in `O(N_p)` so `MatchPrefix` can find holders across the fleet
 without leaking filtered or blacklisted pods). Any other strategy, such as `vtc-basic`,
-`session-affinity`, the queue router, `external`, `throughput` or `slo*`, keeps every ready
+`session-affinity`, the queue router, `external` or `slo*`, keeps every ready
 pod. It also does nothing when there are K ready pods or fewer. When a per-replica inflight cap is
 set, its saturation filter runs on the candidate set, not on every ready pod, so the capped
 deployment keeps the bounded read; if every candidate is at the cap, the request returns the usual

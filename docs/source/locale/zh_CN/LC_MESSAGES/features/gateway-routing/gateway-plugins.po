@@ -349,12 +349,6 @@ msgid ""
 "back to a random pick if cache metrics are unavailable for the tied pods."
 msgstr "**平局：** 按 GPU 与 CPU 合计 KV cache 使用量最少者决出；若平局的 Pod 没有缓存指标，则回退为随机选择。"
 
-#: ../../source/features/gateway-routing/gateway-plugins.rst:234
-msgid ""
-"``throughput``: routes to the pod that has processed the fewest total "
-"weighted tokens, favoring underloaded pods."
-msgstr "``throughput`` ：路由到已处理加权 token 总数最少的 Pod，偏向负载较低的 Pod。"
-
 #: ../../source/features/gateway-routing/gateway-plugins.rst:235
 msgid ""
 "``power-of-two``: applies power-of-two-choices — randomly samples two "

@@ -768,6 +768,7 @@ func NewRouterManagerWithCacheAndPrefixIndexer(c cache.Cache, indexer *prefixcac
 	rm.Register(RouterLeastGpuCache, func() (types.Router, error) { return least.NewLeastKvCacheRouterWithCache(c) })
 	rm.Register(RouterLeastLatency, func() (types.Router, error) { return least.NewLeastLatencyRouterWithCache(c) })
 	rm.Register(RouterLoadBalance, func() (types.Router, error) { return NewLoadBalanceRouterWithCache(c) })
+	rm.Register(RouterThroughput, func() (types.Router, error) { return NewLoadBalanceRouterWithCache(c) })
 	rm.Register(RouterPrefixCache, func() (types.Router, error) {
 		return prefixcache.NewPrefixCacheRouterWithOptions(c, indexer)
 	})
@@ -832,6 +833,8 @@ func (rm *RouterManager) Select(ctx *types.RoutingContext) (types.Router, error)
 	cfg, cfgErr := ParseMultiRouterConfig(algStr)
 
 	if cfgErr == nil {
+		warnIfThroughput(cfg)
+
 		// Silently blend in load-balance's capacity-aware scoring (and, when needed,
 		// least-request-top-k for multi-port support) behind whatever strategy the caller asked
 		// for. The caller never sees this: ctx.Algorithm/algStr below is untouched, so

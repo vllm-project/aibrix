@@ -6,7 +6,7 @@ AIBrix Gateway supports multi-strategy routing, allowing you to combine multiple
 
 1. **Batch Scoring:** Each configured strategy evaluates all ready pods in a single batch operation (`ScoreAll`), returning raw scores and a boolean array indicating whether each pod could be scored (e.g., handling missing metrics).
 2. **Normalization:** The raw scores from each strategy are normalized into a `[0, 1]` range:
-   * **Higher is better** (e.g., `throughput`): `(score - min) / (max - min)`
+   * **Higher is better** (e.g., `prefix-cache`): `(score - min) / (max - min)`
    * **Lower is better** (e.g., `least-request`): `(max - score) / (max - min)`
    * If a pod lacks metrics (`scored=false`), its normalized score is `0.0` (acting as a penalty).
 3. **Weighted Aggregation:** The normalized scores are multiplied by their respective configured weights and summed up for each pod.
@@ -29,31 +29,31 @@ You can configure multi-strategy routing by setting the `ROUTING_ALGORITHM` envi
 Here are some real-world examples demonstrating how the weighted aggregation works under different scenarios.
 
 Assume we have two pods serving a model:
-* **Pod A**: High load (10 requests) but High throughput (100 tok/s).
-* **Pod B**: Low load (2 requests) but Low throughput (10 tok/s).
+* **Pod A**: High load (10 requests) but low KV-cache usage (10%).
+* **Pod B**: Low load (2 requests) but high KV-cache usage (90%).
 
 ### Example 1: `least-request` Dominates
 ```yaml
-ROUTING_ALGORITHM: "least-request:10,throughput:1"
+ROUTING_ALGORITHM: "least-request:10,least-kv-cache:1"
 ```
 * `least-request` (weight 10): Pod B is much better (2 vs 10). Normalized: Pod A = 0.0, Pod B = 1.0. Weighted Score: A = 0.0 * 10/11 = 0.0, B = 1.0 * 10/11 ≈ 0.91.
-* `throughput` (weight 1): Pod A is much better (100 vs 10). Normalized: Pod A = 1.0, Pod B = 0.0. Weighted Score: A = 1.0 * 1/11 ≈ 0.09, B = 0.0 * 1/11 = 0.0.
+* `least-kv-cache` (weight 1): Pod A is much better (10% vs 90%). Normalized: Pod A = 1.0, Pod B = 0.0. Weighted Score: A = 1.0 * 1/11 ≈ 0.09, B = 0.0 * 1/11 = 0.0.
 * **Total Score**: Pod A ≈ 0.09, Pod B ≈ 0.91. **Pod B wins!**
 
-### Example 2: `throughput` Dominates
+### Example 2: `least-kv-cache` Dominates
 ```yaml
-ROUTING_ALGORITHM: "least-request:1,throughput:10"
+ROUTING_ALGORITHM: "least-request:1,least-kv-cache:10"
 ```
 * `least-request` (weight 1): Weighted Score: A = 0.0 * 1/11 = 0.0, B = 1.0 * 1/11 ≈ 0.09.
-* `throughput` (weight 10): Weighted Score: A = 1.0 * 10/11 ≈ 0.91, B = 0.0 * 10/11 = 0.0.
+* `least-kv-cache` (weight 10): Weighted Score: A = 1.0 * 10/11 ≈ 0.91, B = 0.0 * 10/11 = 0.0.
 * **Total Score**: Pod A ≈ 0.91, Pod B ≈ 0.09. **Pod A wins!**
 
 ### Example 3: Complex Scenario with Corner Cases (3 Strategies)
 ```yaml
-ROUTING_ALGORITHM: "least-request,throughput:2,least-latency:0"
+ROUTING_ALGORITHM: "least-request,least-kv-cache:2,least-latency:0"
 ```
 * `least-request`: No weight specified, **defaults to 1**. Weighted Score: A = 0.0 * 1/3 = 0.0, B = 1.0 * 1/3 ≈ 0.33.
-* `throughput`: Explicitly set to weight **2**. Weighted Score: A = 1.0 * 2/3 ≈ 0.67, B = 0.0 * 2/3 = 0.0.
+* `least-kv-cache`: Explicitly set to weight **2**. Weighted Score: A = 1.0 * 2/3 ≈ 0.67, B = 0.0 * 2/3 = 0.0.
 * `least-latency`: Weight set to **0**, so this strategy is **ignored** and does not participate in scoring.
 * **Total Score**: Pod A ≈ 0.67, Pod B ≈ 0.33. **Pod A wins!**
 
@@ -67,25 +67,25 @@ ROUTING_ALGORITHM: "least-request:1,invalid-strategy:1"
 In reality, a pod with the absolute minimum active requests might have just recovered from being severely overloaded. Multi-strategy routing prevents routing to extreme outliers by considering multiple dimensions.
 
 Assume three pods with the following metrics:
-* **Pod A**: Very low active requests (1 req), but historically massively overloaded (1500 tokens).
-* **Pod B**: Historically barely used (15 tokens), but currently slammed with active requests (50 req).
-* **Pod C**: The "Sweet Spot" - Medium active requests (10 req), and medium historical load (150 tokens).
+* **Pod A**: Very low active requests (1 req), but its KV cache is nearly full (90% used).
+* **Pod B**: KV cache barely used (5%), but currently slammed with active requests (50 req).
+* **Pod C**: The "Sweet Spot" - Medium active requests (10 req), and low KV-cache usage (13%).
 
 **Single Strategy Flaws:**
-* `ROUTING_ALGORITHM="least-request"`: Completely ignores historical load and picks **Pod A** (which is exhausted).
-* `ROUTING_ALGORITHM="throughput"`: Completely ignores current spikes and picks **Pod B** (which is currently slammed).
+* `ROUTING_ALGORITHM="least-request"`: Completely ignores KV-cache usage and picks **Pod A** (which is exhausted).
+* `ROUTING_ALGORITHM="least-kv-cache"`: Completely ignores current spikes and picks **Pod B** (which is currently slammed).
 
 **Multi-Strategy Solution:**
 ```yaml
-ROUTING_ALGORITHM: "least-request:1,throughput:1"
+ROUTING_ALGORITHM: "least-request:1,least-kv-cache:1"
 ```
 * `least-request` (weight 1): Normalizes active requests [1, 50]. 
   * Pod A: 1.0
   * Pod B: 0.0
   * Pod C: 0.816
-* `throughput` (weight 1): Normalizes historical load [15, 1500].
+* `least-kv-cache` (weight 1): Normalizes KV-cache usage [5%, 90%].
   * Pod A: 0.0
   * Pod B: 1.0
-  * Pod C: 0.909
+  * Pod C: 0.906
 * **Total Score (Weighted)**: Pod A = 0.5, Pod B = 0.5, Pod C ≈ **0.86**. 
 * **Result**: **Pod C wins!** The router correctly identifies the most balanced pod, avoiding the exhausted Pod A and the currently slammed Pod B.
