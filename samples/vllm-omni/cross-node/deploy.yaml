@@ -1,0 +1,24 @@
+base_config: /usr/local/lib/python3.12/dist-packages/vllm_omni/deploy/qwen2_5_omni.yaml
+async_chunk: false
+
+connectors:
+  nixl:
+    name: NixlConnector
+    extra:
+      host: auto
+      zmq_port: 50061
+      backends: [UCX]
+
+stages:
+  - stage_id: 0
+    output_connectors:
+      to_stage_1: nixl
+  - stage_id: 1
+    enforce_eager: true
+    input_connectors:
+      from_stage_0: nixl
+    output_connectors:
+      to_stage_2: nixl
+  - stage_id: 2
+    input_connectors:
+      from_stage_1: nixl

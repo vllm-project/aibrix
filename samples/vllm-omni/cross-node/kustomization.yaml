@@ -1,0 +1,99 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../stormservice
+configMapGenerator:
+  - name: qwen2-5-omni-nixl
+    namespace: default
+    files:
+      - deploy.yaml
+configurations:
+  - references.yaml
+patches:
+  - target:
+      kind: StormService
+      name: qwen2-5-omni-stages
+    patch: |-
+      # Set up the Thinker template, then copy the shared fields to both workers.
+      - op: test
+        path: /spec/template/spec/roles/0/name
+        value: thinker
+      - op: remove
+        path: /spec/template/spec/roles/0/template/spec/hostIPC
+      - op: move
+        from: /spec/template/spec/roles/0/template/spec/affinity/podAffinity
+        path: /spec/template/spec/roles/0/template/spec/affinity/podAntiAffinity
+      - op: replace
+        path: /spec/template/spec/roles/0/template/spec/containers/0/image
+        value: vllm/vllm-omni:v0.34.0@sha256:9ebe23bf849e2cc2c0d474db6fbb964ca81ba0cee912b8c21b4bd38b5d1c0791
+      - op: add
+        path: /spec/template/spec/roles/0/template/spec/volumes
+        value:
+          - name: deploy
+            configMap:
+              name: qwen2-5-omni-nixl
+          - name: shm
+            emptyDir:
+              medium: Memory
+              sizeLimit: 8Gi
+      - op: add
+        path: /spec/template/spec/roles/0/template/spec/containers/0/volumeMounts
+        value:
+          - name: deploy
+            mountPath: /config
+            readOnly: true
+          - name: shm
+            mountPath: /dev/shm
+      - op: add
+        path: /spec/template/spec/roles/0/template/spec/containers/0/args/-
+        value: --deploy-config=/config/deploy.yaml
+      - op: add
+        path: /spec/template/spec/roles/0/template/spec/containers/0/env/-
+        value:
+          name: VLLM_HOST_IP
+          value: $(POD_IP)
+      - op: add
+        path: /spec/template/spec/roles/0/template/spec/containers/0/env/-
+        value:
+          name: UCX_TLS
+          value: tcp,self,cuda_copy
+      - op: remove
+        path: /spec/template/spec/roles/1/template/spec/hostIPC
+      - op: copy
+        from: /spec/template/spec/roles/0/template/spec/affinity
+        path: /spec/template/spec/roles/1/template/spec/affinity
+      - op: copy
+        from: /spec/template/spec/roles/0/template/spec/volumes
+        path: /spec/template/spec/roles/1/template/spec/volumes
+      - op: copy
+        from: /spec/template/spec/roles/0/template/spec/containers/0/volumeMounts
+        path: /spec/template/spec/roles/1/template/spec/containers/0/volumeMounts
+      - op: copy
+        from: /spec/template/spec/roles/0/template/spec/containers/0/image
+        path: /spec/template/spec/roles/1/template/spec/containers/0/image
+      - op: copy
+        from: /spec/template/spec/roles/0/template/spec/containers/0/env
+        path: /spec/template/spec/roles/1/template/spec/containers/0/env
+      - op: add
+        path: /spec/template/spec/roles/1/template/spec/containers/0/args/-
+        value: --deploy-config=/config/deploy.yaml
+      - op: remove
+        path: /spec/template/spec/roles/2/template/spec/hostIPC
+      - op: copy
+        from: /spec/template/spec/roles/0/template/spec/affinity
+        path: /spec/template/spec/roles/2/template/spec/affinity
+      - op: copy
+        from: /spec/template/spec/roles/0/template/spec/volumes
+        path: /spec/template/spec/roles/2/template/spec/volumes
+      - op: copy
+        from: /spec/template/spec/roles/0/template/spec/containers/0/volumeMounts
+        path: /spec/template/spec/roles/2/template/spec/containers/0/volumeMounts
+      - op: copy
+        from: /spec/template/spec/roles/0/template/spec/containers/0/image
+        path: /spec/template/spec/roles/2/template/spec/containers/0/image
+      - op: copy
+        from: /spec/template/spec/roles/0/template/spec/containers/0/env
+        path: /spec/template/spec/roles/2/template/spec/containers/0/env
+      - op: add
+        path: /spec/template/spec/roles/2/template/spec/containers/0/args/-
+        value: --deploy-config=/config/deploy.yaml
