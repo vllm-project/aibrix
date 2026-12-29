@@ -2,6 +2,8 @@
 
 This guide walks you through deploying a multi-model AI inference gateway using **Envoy AI Gateway**, **Gateway API Inference Extension**, and custom Aibrix-branded routing rules.
 
+For a standalone deployment without Envoy or AIBrix Gateway, see [TEPD with llm-d Linked Router](tepd/README.md).
+
 ### Project Structure
 
 ```bash
