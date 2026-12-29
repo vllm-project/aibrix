@@ -55,8 +55,7 @@ func IsMultipartRequest(contentType string) bool {
 func ParseMultipartFormData(requestID, contentType string, requestBody []byte, ignoreStream bool, errorHeader string) (model string, stream bool, errRes *extProcPb.ProcessingResponse) {
 	const trueStr = "true"
 	badRequest := func(message, param string) *extProcPb.ProcessingResponse {
-		return BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, message, "", param,
-			errorHeader, trueStr, "content-type", "application/json")
+		return BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, message, "", param, errorHeader, trueStr)
 	}
 
 	// Extract boundary from Content-Type

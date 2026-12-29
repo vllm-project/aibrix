@@ -105,11 +105,10 @@ func newCanaryServer(mc *MockCache, algorithm types.RoutingAlgorithm, router typ
 		return router, nil
 	})
 	return &Server{
-		cache:               mc,
-		routerManager:       manager,
-		canaryRouting:       true,
-		modelRateLimiter:    ratelimiter.NewNoopRateLimiter(),
-		requestCountTracker: map[string]int{},
+		cache:            mc,
+		routerManager:    manager,
+		canaryRouting:    true,
+		modelRateLimiter: ratelimiter.NewNoopRateLimiter(),
 	}
 }
 
@@ -443,11 +442,10 @@ func TestHandleRequestBody_CanaryExternalRouterUsesFilteredList(t *testing.T) {
 		return fallback, nil
 	})
 	server := &Server{
-		cache:               mc,
-		routerManager:       manager,
-		canaryRouting:       true,
-		modelRateLimiter:    ratelimiter.NewNoopRateLimiter(),
-		requestCountTracker: map[string]int{},
+		cache:            mc,
+		routerManager:    manager,
+		canaryRouting:    true,
+		modelRateLimiter: ratelimiter.NewNoopRateLimiter(),
 	}
 	ctx := newCanaryRoutingCtx(true, string(routing.RouterExternal), PathChatCompletions)
 

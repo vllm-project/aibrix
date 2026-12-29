@@ -80,7 +80,7 @@ for observed request durations, cleanup time, and endpoint update latency; the
 propagation delay does not confirm Envoy updates. Keep another ready plugin
 replica with spare capacity.
 The 10-second cleanup reserve is only a minimum validation allowance. With
-`AIBRIX_STATESYNC_ENABLED=true`, `RedisSync.Stop()` alone can wait up to 90 seconds;
+`AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true`, `PrefixCacheSync.Stop()` alone can wait up to 90 seconds;
 HTTP shutdown and the OpenTelemetry flush can each take another 5 seconds.
 Increase the Pod grace period to cover these waits when those services are enabled.
 Enabling the hook sets `maxUnavailable: 0`, `maxSurge: 1`, and `minReadySeconds: 10`;
@@ -349,6 +349,12 @@ Ensure all required resources (e.g., ServiceAccounts) are declared in the chart 
 
 
 ## Installation
+
+For KPA and APA CPU or memory metrics, the cluster must provide the
+`metrics.k8s.io` API (for example, through Metrics Server). The controller
+ClusterRole grants `get` on `pods.metrics.k8s.io`. For custom Pod metrics,
+grant access to each metric in the workload namespace as shown in the
+[custom metrics RBAC example](../../samples/autoscaling/model-serving-signals/custom-metrics-rbac.yaml).
 
 ### Dependencies
 

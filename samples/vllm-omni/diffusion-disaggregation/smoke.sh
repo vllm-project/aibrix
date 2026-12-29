@@ -8,7 +8,7 @@ tmp=$(mktemp "${output}.XXXXXX")
 trap 'rm -f "$tmp"' EXIT
 curl --silent --show-error --fail --max-time 600 \
     -H "${AIBRIX_API_KEY:+Authorization: Bearer $AIBRIX_API_KEY}" "${base_url%/}/v1/videos/sync" \
-    -F model=wan-t2v \
+    -H 'model: wan-t2v' -F model=wan-t2v \
     -F 'prompt=A red sailboat glides across a blue mountain lake in morning sunlight.' \
     -F width=320 -F height=192 -F num_frames=17 -F fps=8 \
     -F num_inference_steps=6 -F guidance_scale=5 -F seed=42 \

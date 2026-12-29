@@ -170,8 +170,8 @@ func Test_handleRequestBody(t *testing.T) {
 					},
 					{
 						Header: &configPb.HeaderValue{
-							Key:   "Content-Type",
-							Value: "application/json",
+							Key:      "Content-Type",
+							RawValue: []byte("application/json"),
 						},
 					},
 				},
@@ -324,7 +324,7 @@ func Test_handleRequestBody(t *testing.T) {
 			},
 			validate: func(t *testing.T, tt *testCase, resp *extProcPb.ProcessingResponse, model string, routingCtx *types.RoutingContext, stream bool, term int64) {
 				assert.Equal(t, tt.expected.statusCode, resp.GetImmediateResponse().GetStatus().GetCode())
-				// util.BuildErrorResponse returns x-error-routing: true (no Content-Type in headers)
+				// util.BuildErrorResponse returns x-error-routing: true alongside Content-Type
 				headers := resp.GetImmediateResponse().GetHeaders().GetSetHeaders()
 				assert.GreaterOrEqual(t, len(headers), 1)
 				foundErrorRouting := false
@@ -372,7 +372,7 @@ func Test_handleRequestBody(t *testing.T) {
 			},
 			validate: func(t *testing.T, tt *testCase, resp *extProcPb.ProcessingResponse, model string, routingCtx *types.RoutingContext, stream bool, term int64) {
 				assert.Equal(t, tt.expected.statusCode, resp.GetImmediateResponse().GetStatus().GetCode())
-				// util.BuildErrorResponse returns x-error-routing: true (no Content-Type in headers)
+				// util.BuildErrorResponse returns x-error-routing: true alongside Content-Type
 				headers := resp.GetImmediateResponse().GetHeaders().GetSetHeaders()
 				assert.GreaterOrEqual(t, len(headers), 1)
 				foundErrorRouting := false
@@ -439,8 +439,8 @@ func Test_handleRequestBody(t *testing.T) {
 					},
 					{
 						Header: &configPb.HeaderValue{
-							Key:   "Content-Type",
-							Value: "application/json",
+							Key:      "Content-Type",
+							RawValue: []byte("application/json"),
 						},
 					},
 				},
@@ -484,8 +484,8 @@ func Test_handleRequestBody(t *testing.T) {
 					},
 					{
 						Header: &configPb.HeaderValue{
-							Key:   "Content-Type",
-							Value: "application/json",
+							Key:      "Content-Type",
+							RawValue: []byte("application/json"),
 						},
 					},
 				},
@@ -544,8 +544,8 @@ func Test_handleRequestBody(t *testing.T) {
 					},
 					{
 						Header: &configPb.HeaderValue{
-							Key:   "Content-Type",
-							Value: "application/json",
+							Key:      "Content-Type",
+							RawValue: []byte("application/json"),
 						},
 					},
 				},
@@ -601,8 +601,8 @@ func Test_handleRequestBody(t *testing.T) {
 					},
 					{
 						Header: &configPb.HeaderValue{
-							Key:   "Content-Type",
-							Value: "application/json",
+							Key:      "Content-Type",
+							RawValue: []byte("application/json"),
 						},
 					},
 				},
@@ -1137,10 +1137,9 @@ func TestHandleRequestBody_ModelRPSNotConsumedOnRoutingFailure(t *testing.T) {
 	mockRouter.On("Route", mock.Anything, mock.Anything).Return("", errors.New("route selection failed")).Once()
 
 	server := &Server{
-		cache:               mockCache,
-		modelRateLimiter:    mockModelRL,
-		gatewayClient:       nil, // not used for explicit routing strategy path
-		requestCountTracker: map[string]int{},
+		cache:            mockCache,
+		modelRateLimiter: mockModelRL,
+		gatewayClient:    nil, // not used for explicit routing strategy path
 	}
 
 	req := &extProcPb.ProcessingRequest{
@@ -1194,9 +1193,8 @@ func TestHandleRequestBody_ModelRPSCountedPerProfile(t *testing.T) {
 		client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 		t.Cleanup(func() { _ = client.Close() })
 		return &Server{
-			cache:               mockCache,
-			modelRateLimiter:    ratelimiter.NewRedisAccountRateLimiter("aibrix_model", client, time.Second),
-			requestCountTracker: map[string]int{},
+			cache:            mockCache,
+			modelRateLimiter: ratelimiter.NewRedisAccountRateLimiter("aibrix_model", client, time.Second),
 		}, mr
 	}
 	// send sends one request with the config-profile header set to profile.
@@ -2353,7 +2351,7 @@ func TestParseMultipartFormData_MissingModel(t *testing.T) {
 			for _, h := range immediate.GetHeaders().GetSetHeaders() {
 				headers[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
 			}
-			assert.Equal(t, "application/json", headers["content-type"])
+			assert.Equal(t, "application/json", headers["Content-Type"])
 			assert.Equal(t, "true", headers[HeaderErrorMultipartParsing])
 		})
 	}

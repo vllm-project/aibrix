@@ -74,6 +74,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		if errRes != nil {
 			return errRes, model, stream, term
 		}
+		bodyMeta.cacheSalt = noCacheSalt // cache_salt is a field of JSON bodies only
 	} else {
 		// Use existing JSON validation for other endpoints
 		model, stream, bodyMeta, errRes = validateRequestBodyWithMeta(requestID, requestPath, body.RequestBody.GetBody(), user)
@@ -86,6 +87,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	routingCtx.Model = model
 	routingCtx.Stream = stream
 	routingCtx.MultiCandidate = bodyMeta.multiCandidate()
+	routingCtx.CacheSalt = bodyMeta.cacheSalt
 	routingCtx.InitReqBody(body.RequestBody.GetBody())
 	if base, ok := s.cache.ModelBaseModel(model); ok {
 		routingCtx.BaseModel = base

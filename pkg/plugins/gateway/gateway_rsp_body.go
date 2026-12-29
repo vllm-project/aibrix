@@ -128,16 +128,18 @@ var streamBufferOverflow = []byte{}
 // stream_options.continuous_usage_stats where every chunk carries a running count, is
 // kept until then so the request is not finalized while it is still generating.
 func processStreamingResponse(requestID string, bodyBytes []byte, endOfStream bool) (TokenUsage, bool, *extProcPb.ProcessingResponse) {
-	return processStreamingResponseWithCapture(requestID, bodyBytes, endOfStream, nil)
+	return processStreamingResponseWithCapture(requestID, requestID, bodyBytes, endOfStream, nil)
 }
 
 // processStreamingResponseWithCapture implements processStreamingResponse and,
 // when capture is non-nil, populates per-stream telemetry usage and optional
 // engine-native metrics without altering SSE framing or client-visible errors.
-func processStreamingResponseWithCapture(requestID string, bodyBytes []byte, endOfStream bool, capture *perfResponseCapture) (TokenUsage, bool, *extProcPb.ProcessingResponse) {
+// bufferKey must be unique to the request (RoutingContext.TrackerKey); requestID,
+// which concurrent requests of one trace share, is only for logs.
+func processStreamingResponseWithCapture(requestID, bufferKey string, bodyBytes []byte, endOfStream bool, capture *perfResponseCapture) (TokenUsage, bool, *extProcPb.ProcessingResponse) {
 	var usage TokenUsage
 	seenUsage := false
-	if v, ok := streamUsage.Load(requestID); ok {
+	if v, ok := streamUsage.Load(bufferKey); ok {
 		if latest, ok := v.(TokenUsage); ok {
 			usage, seenUsage = latest, true
 		}
@@ -145,9 +147,9 @@ func processStreamingResponseWithCapture(requestID string, bodyBytes []byte, end
 	final := endOfStream
 	defer func() {
 		if final {
-			streamUsage.Delete(requestID)
+			streamUsage.Delete(bufferKey)
 		} else if seenUsage {
-			streamUsage.Store(requestID, usage)
+			streamUsage.Store(bufferKey, usage)
 		}
 	}()
 
@@ -157,7 +159,7 @@ func processStreamingResponseWithCapture(requestID string, bodyBytes []byte, end
 	// across two consecutive calls, and the split can land anywhere in the line --
 	// not only after "usage" has already appeared. Reassemble any trailing partial
 	// line carried over from the previous chunk before scanning.
-	if v, ok := streamBuffers.LoadAndDelete(requestID); ok {
+	if v, ok := streamBuffers.LoadAndDelete(bufferKey); ok {
 		buf, ok := v.([]byte)
 		if !ok {
 			klog.Warningf("streamBuffers held unexpected type %T for requestID %s; discarding", v, requestID)
@@ -171,7 +173,7 @@ func processStreamingResponseWithCapture(requestID string, bodyBytes []byte, end
 				bodyBytes = bodyBytes[idx+1:]
 			} else {
 				if !endOfStream {
-					streamBuffers.Store(requestID, streamBufferOverflow)
+					streamBuffers.Store(bufferKey, streamBufferOverflow)
 				}
 				return usage, final, nil
 			}
@@ -197,18 +199,18 @@ func processStreamingResponseWithCapture(requestID string, bodyBytes []byte, end
 			if tail := bodyBytes[idx+1:]; len(tail) > 0 {
 				if len(tail) > maxStreamBufferSize {
 					klog.Warningf("requestID %s: buffered SSE line exceeded %d bytes; dropping remainder, usage extraction for that line may be lost", requestID, maxStreamBufferSize)
-					streamBuffers.Store(requestID, streamBufferOverflow)
+					streamBuffers.Store(bufferKey, streamBufferOverflow)
 				} else {
-					streamBuffers.Store(requestID, bytes.Clone(tail))
+					streamBuffers.Store(bufferKey, bytes.Clone(tail))
 				}
 				bodyBytes = bodyBytes[:idx+1]
 			}
 		} else if len(bodyBytes) > 0 {
 			if len(bodyBytes) > maxStreamBufferSize {
 				klog.Warningf("requestID %s: buffered SSE line exceeded %d bytes; dropping remainder, usage extraction for that line may be lost", requestID, maxStreamBufferSize)
-				streamBuffers.Store(requestID, streamBufferOverflow)
+				streamBuffers.Store(bufferKey, streamBufferOverflow)
 			} else {
-				streamBuffers.Store(requestID, bytes.Clone(bodyBytes))
+				streamBuffers.Store(bufferKey, bytes.Clone(bodyBytes))
 			}
 			bodyBytes = nil
 		}
@@ -432,7 +434,7 @@ func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.Routin
 	if stream {
 		var streamRes *extProcPb.ProcessingResponse
 		var final bool
-		usage, final, streamRes = processStreamingResponseWithCapture(requestID, b.ResponseBody.GetBody(), b.ResponseBody.EndOfStream, capture)
+		usage, final, streamRes = processStreamingResponseWithCapture(requestID, routerCtx.TrackerKey(), b.ResponseBody.GetBody(), b.ResponseBody.EndOfStream, capture)
 		if streamRes != nil {
 			if streamRes.GetImmediateResponse() != nil {
 				routerCtx.RespError = true
@@ -447,7 +449,7 @@ func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.Routin
 		}
 	} else {
 		if isLanguageRequest(routerCtx.ReqPath) {
-			processingRes, complete, usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens = processLanguageResponseWithPassThrough(requestID, b, passThroughSlot, capture)
+			processingRes, complete, usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens = processLanguageResponseWithPassThrough(requestID, routerCtx.TrackerKey(), b, passThroughSlot, capture)
 			if processingRes != nil {
 				if processingRes.GetImmediateResponse() != nil {
 					routerCtx.RespError = true
@@ -577,9 +579,9 @@ func isErrorImmediateResponse(resp *extProcPb.ProcessingResponse) bool {
 // marker and finalizes the request with zero usage (it therefore goes uncharged -- see the
 // gateway_response_buffer_overflow_total counter emitted when the cap is first crossed).
 // nolint:nakedret
-func passThroughOversizeResponse(requestID string, b *extProcPb.ProcessingRequest_ResponseBody, passThroughSlot **extProcPb.ProcessingResponse) (processingRes *extProcPb.ProcessingResponse, complete bool, promptTokens, completionTokens, totalTokens int64) {
+func passThroughOversizeResponse(bufferKey string, b *extProcPb.ProcessingRequest_ResponseBody, passThroughSlot **extProcPb.ProcessingResponse) (processingRes *extProcPb.ProcessingResponse, complete bool, promptTokens, completionTokens, totalTokens int64) {
 	if b.ResponseBody.EndOfStream {
-		requestBuffers.Delete(requestID)
+		requestBuffers.Delete(bufferKey)
 		complete = true
 		return
 	}
@@ -589,28 +591,30 @@ func passThroughOversizeResponse(requestID string, b *extProcPb.ProcessingReques
 
 // processLanguageResponse processes output response for /chatcompletions, /completions, /responses and /embedding endpoints.
 func processLanguageResponse(requestID string, b *extProcPb.ProcessingRequest_ResponseBody) (processingRes *extProcPb.ProcessingResponse, complete bool, promptTokens, completionTokens, totalTokens int64) {
-	return processLanguageResponseWithPassThrough(requestID, b, nil, nil)
+	return processLanguageResponseWithPassThrough(requestID, requestID, b, nil, nil)
 }
 
+// processLanguageResponseWithPassThrough implements processLanguageResponse. bufferKey and
+// requestID are as in processStreamingResponseWithCapture.
 // nolint:nakedret
-func processLanguageResponseWithPassThrough(requestID string, b *extProcPb.ProcessingRequest_ResponseBody, passThroughSlot **extProcPb.ProcessingResponse, capture *perfResponseCapture) (processingRes *extProcPb.ProcessingResponse, complete bool, promptTokens, completionTokens, totalTokens int64) {
+func processLanguageResponseWithPassThrough(requestID, bufferKey string, b *extProcPb.ProcessingRequest_ResponseBody, passThroughSlot **extProcPb.ProcessingResponse, capture *perfResponseCapture) (processingRes *extProcPb.ProcessingResponse, complete bool, promptTokens, completionTokens, totalTokens int64) {
 	var res *OpenAIResponse
-	// Retrieve or create the per-request buffer, keyed by request ID. Load first so a fresh
+	// Retrieve or create the per-request buffer, keyed by bufferKey. Load first so a fresh
 	// &bytes.Buffer{} is not allocated and immediately discarded on every chunk after the first:
 	// LoadOrStore evaluates its argument on every call, even on a hit, so a multi-chunk response
 	// would otherwise churn one throwaway buffer per chunk. Only construct one when this request
 	// has no buffer yet. Chunks for a given request arrive sequentially, but LoadOrStore still
 	// resolves the create safely.
-	buf, ok := requestBuffers.Load(requestID)
+	buf, ok := requestBuffers.Load(bufferKey)
 	if !ok {
-		buf, _ = requestBuffers.LoadOrStore(requestID, &bytes.Buffer{})
+		buf, _ = requestBuffers.LoadOrStore(bufferKey, &bytes.Buffer{})
 	}
 	buffer := buf.(*bytes.Buffer)
 
 	// If this response already exceeded the cap on an earlier chunk, it is in pass-through
 	// mode: do not buffer or parse it again, just forward the rest and finalize with zero usage.
 	if buffer == requestBufferOverflow {
-		return passThroughOversizeResponse(requestID, b, passThroughSlot)
+		return passThroughOversizeResponse(bufferKey, b, passThroughSlot)
 	}
 
 	// Bound the per-request buffer *before* appending, so an over-cap chunk is never copied or
@@ -627,12 +631,12 @@ func processLanguageResponseWithPassThrough(requestID string, b *extProcPb.Proce
 	// requestBuffers memory, which is the actual risk, without truncating a response in flight.
 	if maxResponseBodySize > 0 && buffer.Len()+len(b.ResponseBody.Body) > maxResponseBodySize {
 		klog.Warningf("requestID %s: non-streamed response body exceeded %d bytes (at least %d); not buffering further, forwarding and skipping usage", requestID, maxResponseBodySize, buffer.Len()+len(b.ResponseBody.Body))
-		requestBuffers.Store(requestID, requestBufferOverflow) // replaces (and frees) the real buffer
+		requestBuffers.Store(bufferKey, requestBufferOverflow) // replaces (and frees) the real buffer
 		// Emit a model-less counter. processLanguageResponse has no routingCtx here; EmitMetricToPrometheus
 		// tolerates a nil one, but pass an empty context to match the convention used elsewhere (e.g.
 		// gateway.go's GatewayRequestTotal emit) and stay safe against future label additions.
 		metrics.EmitMetricToPrometheus(&types.RoutingContext{}, nil, metrics.GatewayResponseBufferOverflowTotal, &metrics.SimpleMetricValue{Value: 1.0}, nil)
-		return passThroughOversizeResponse(requestID, b, passThroughSlot)
+		return passThroughOversizeResponse(bufferKey, b, passThroughSlot)
 	}
 
 	// Append data to per-request buffer
@@ -647,7 +651,7 @@ func processLanguageResponseWithPassThrough(requestID string, b *extProcPb.Proce
 	// Last part received, process the full response
 	finalBody := buffer.Bytes()
 	// Clean up the buffer after final processing
-	requestBuffers.Delete(requestID)
+	requestBuffers.Delete(bufferKey)
 
 	if err := sonic.Unmarshal(finalBody, &res); err != nil {
 		klog.ErrorS(err, "error to unmarshal response", "requestID", requestID, "responseBody", string(finalBody))

@@ -23,6 +23,8 @@ For each request, the gateway does the following:
 4. Chooses a pod from the prefix match and the pods' load, as described in :ref:`Choosing the pod <prefix_cache_choosing_pod>`.
 5. Records the chosen pod as holding the request's blocks, so later requests with the same prefix follow it.
 
+Engines do not share cache blocks between requests with different ``cache_salt`` values. In the standard mode below, the gateway therefore includes a request's ``cache_salt`` in its block hashes: a request matches only prefixes routed with the same salt, and a request without a salt matches only prefixes routed without one. For KV event sync mode, see :doc:`../scaling-performance/kv-event-sync`.
+
 The gateway also writes the same prompt fields as plain text, without JSON syntax, for prompt-size estimates: VTC, the ``promptTokens*`` hints of config profiles, and the prompt length used by the SLO queue, in-flight tracking and PD routing. These estimates count the system prompt, instructions, role names and, while ``AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS`` is on, tool definitions, as well as the messages. In KV event sync mode, requests other than chat completions and completions are tokenized from this plain text; those two are tokenized by the engine from the request's own fields, forwarded as sent.
 
 Routing modes
@@ -156,7 +158,7 @@ Things to know
 --------------
 
 * In standard mode the index is an estimate built from the gateway's own routing decisions. Use KV event sync if you need it to follow the engines' real cache state.
-* Each gateway replica keeps its own index. With ``AIBRIX_STATESYNC_ENABLED=true`` the replicas share it through Redis, which they sync periodically, so they converge over time. The replicas then also use the same hash seed (``0`` unless you set ``AIBRIX_PREFIX_CACHE_HASH_SEED``).
+* Each gateway replica keeps its own index. With ``AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true`` the replicas share it through Redis, which they sync periodically, so they converge over time. The replicas then also use the same hash seed (``0`` unless you set ``AIBRIX_PREFIX_CACHE_HASH_SEED``).
 * The index is kept per model name. In standard mode it is bounded by the block limit and the expiry time above.
 * A prompt prefix shorter than one block cannot match.
 
@@ -182,5 +184,5 @@ Related pages
 - :doc:`pd-disaggregation`: PD prefill scoring that reuses this prefix index.
 - :doc:`agentic-routing`: keeping the requests of one agent run on the same pod.
 - :doc:`../scaling-performance/kv-event-sync`: feeding the prefix index from engine cache events.
-- :doc:`../../production/gateway`: Redis and ``AIBRIX_STATESYNC_ENABLED`` for multi-replica indexes.
+- :doc:`../../production/gateway`: Redis and ``AIBRIX_PREFIX_CACHE_SYNC_ENABLED`` for multi-replica indexes.
 - :doc:`../../designs/aibrix-gateway`: how the gateway selects a pod.

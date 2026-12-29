@@ -376,3 +376,65 @@ spec:
     # Async JSONL sink drop rate by reason (buffer_full, write_error)
     - record: aibrix:perf_collector_dropped_records:rate5m
       expr: sum by (reason) (rate(aibrix_perf_collector_dropped_records_total[5m]))
+
+  # Model-level replica load imbalance summaries over gateway_pod_outstanding_requests.
+  # Sums across gateway replicas per backend pod first (supporting both default
+  # honorLabels=false exported_namespace/exported_pod and honorLabels=true namespace/pod,
+  # resolving each label collision independently), preserving reported zeros.
+  # Pre-aggregating to (model, namespace) emits only 4 series per (model, namespace)
+  # instead of scanning G x N per-pod series on every dashboard refresh.
+  - name: aibrix.phase0.replica_imbalance
+    interval: 1m
+    rules:
+    - record: aibrix:gateway_pod_outstanding_requests_model:min
+      expr: |
+        min by (model, namespace) (
+          sum by (model, namespace, pod) (
+            label_replace(
+              label_replace(
+                gateway_pod_outstanding_requests{model!=""},
+                "namespace", "$1", "exported_namespace", "(.+)"
+              ),
+              "pod", "$1", "exported_pod", "(.+)"
+            )
+          )
+        )
+    - record: aibrix:gateway_pod_outstanding_requests_model:avg
+      expr: |
+        avg by (model, namespace) (
+          sum by (model, namespace, pod) (
+            label_replace(
+              label_replace(
+                gateway_pod_outstanding_requests{model!=""},
+                "namespace", "$1", "exported_namespace", "(.+)"
+              ),
+              "pod", "$1", "exported_pod", "(.+)"
+            )
+          )
+        )
+    - record: aibrix:gateway_pod_outstanding_requests_model:max
+      expr: |
+        max by (model, namespace) (
+          sum by (model, namespace, pod) (
+            label_replace(
+              label_replace(
+                gateway_pod_outstanding_requests{model!=""},
+                "namespace", "$1", "exported_namespace", "(.+)"
+              ),
+              "pod", "$1", "exported_pod", "(.+)"
+            )
+          )
+        )
+    - record: aibrix:gateway_pod_outstanding_requests_model:stddev
+      expr: |
+        stddev by (model, namespace) (
+          sum by (model, namespace, pod) (
+            label_replace(
+              label_replace(
+                gateway_pod_outstanding_requests{model!=""},
+                "namespace", "$1", "exported_namespace", "(.+)"
+              ),
+              "pod", "$1", "exported_pod", "(.+)"
+            )
+          )
+        )

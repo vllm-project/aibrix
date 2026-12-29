@@ -512,8 +512,10 @@ func (c *Store) donePodStats(ctx *types.RoutingContext, requestID string, modelN
 		// Notify queue router to try route with pending requests. Kept outside the
 		// lock: Route may be slow or (via the router's own logic) reentrant.
 		if metaModel, ok := c.metaModels.Load(modelName); ok && metaModel.QueueRouter != nil {
-			// nolint: errcheck
-			metaModel.QueueRouter.Route(nil, metaModel.Pods.Array())
+			if readyPods := metaModel.Pods.Array().Routable(); readyPods.Len() > 0 {
+				// nolint: errcheck
+				metaModel.QueueRouter.Route(nil, readyPods)
+			}
 		}
 	}
 

@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/vllm-project/aibrix/pkg/cache"
-	metrics "github.com/vllm-project/aibrix/pkg/metrics"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/routeutil"
 	"github.com/vllm-project/aibrix/pkg/types"
 	klog "k8s.io/klog/v2"
@@ -89,12 +88,13 @@ func (r leastKvCacheRouter) ScoreAll(ctx *types.RoutingContext, readyPodList typ
 		threshold = cache.RoutingMetricStaleThreshold()
 	}
 
+	kv := routeutil.NewKVReader(ctx, r.cache, pods, now, threshold)
 	for i, pod := range pods {
-		gpu, gpuOK := routeutil.FreshKVUsage(r.cache, pod, ctx.Model, metrics.KVCacheUsagePerc, now, threshold)
+		gpu, gpuOK, _ := kv.GPU(i)
 		if !gpuOK {
 			continue
 		}
-		cpu, cpuOK := routeutil.FreshKVUsage(r.cache, pod, ctx.Model, metrics.CPUCacheUsagePerc, now, threshold)
+		cpu, cpuOK, _ := kv.CPU(i)
 		if !cpuOK {
 			continue
 		}

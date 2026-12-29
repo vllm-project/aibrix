@@ -18,6 +18,7 @@ package routingalgorithms
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"math"
 	"math/rand"
@@ -685,6 +686,58 @@ func TestScoreAndRankTieBreakReadsTheDecisionSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	assert.Same(t, idle, winner, "the snapshot (5 vs 2) decides, not the later live read")
 	assert.Len(t, c.Batches, 1, "the tie-break must not read the counts again")
+}
+
+// enableKlogV sets klog's verbosity to level for the rest of the test.
+func enableKlogV(t *testing.T, level string) {
+	t.Helper()
+	fs := flag.NewFlagSet("klog-v", flag.ContinueOnError)
+	klog.InitFlags(fs)
+	v := fs.Lookup("v")
+	require.NotNil(t, v)
+	previous := v.Value.String()
+	require.NoError(t, v.Value.Set(level))
+	t.Cleanup(func() { require.NoError(t, v.Value.Set(previous)) })
+}
+
+// TestScoreAndRankDecisionLogReusesTheDecisionCounts: with V(4) on, the decision log used to read
+// each candidate's count on its own, one Redis round trip per pod on every logged request. It
+// must show the counts the decision already read, and otherwise read them all in one batch.
+// FakeCache has no single-pod read, so a per-pod read would also fail the test.
+func TestScoreAndRankDecisionLogReusesTheDecisionCounts(t *testing.T) {
+	enableKlogV(t, "4")
+	podA := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod-a", Namespace: "default"}}
+	podB := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod-b", Namespace: "default"}}
+	pods := []*v1.Pod{podA, podB}
+	newRouter := func(c *po2FakeCache) *multiStrategyRouter {
+		return &multiStrategyRouter{
+			config: &MultiRouterConfig{Items: []RouterItem{{Name: "s1", Coefficient: 1}}},
+			scorers: map[string]types.PodScorer{
+				"s1": &fakeScorer{polarity: types.PolarityMost, scores: map[*v1.Pod]float64{podA: 2, podB: 1}}, // no tie
+			},
+			cache: c,
+		}
+	}
+
+	t.Run("the scorers read the snapshot", func(t *testing.T) {
+		c := &po2FakeCache{Running: map[string]int64{"pod-a": 1, "pod-b": 2}}
+		ctx := &types.RoutingContext{}
+		ctx.StartRunningRequestsSnapshot()
+		defer ctx.StopRunningRequestsSnapshot()
+		_, err := ctx.RunningRequests(pods, c.GetPodsRunningRequests)
+		require.NoError(t, err)
+
+		_, _, err = newRouter(c).scoreAndRank(ctx, wrapper{pods: pods})
+		require.NoError(t, err)
+		assert.Len(t, c.Batches, 1, "the log shows the snapshot and reads nothing more")
+	})
+
+	t.Run("no snapshot", func(t *testing.T) {
+		c := &po2FakeCache{Running: map[string]int64{"pod-a": 1, "pod-b": 2}}
+		_, _, err := newRouter(c).scoreAndRank(&types.RoutingContext{}, wrapper{pods: pods})
+		require.NoError(t, err)
+		assert.Equal(t, [][]string{{"pod-a", "pod-b"}}, c.Batches, "one batched read for every candidate")
+	})
 }
 
 // TestScoreAndRankTieBreakFallsBackToName keeps the deterministic name order when the counts

@@ -45,7 +45,7 @@ const RouterLeastRequest types.RoutingAlgorithm = "least-request"
 // leastRequestTopKCandidates (K) bounds the eligible set by rank. Plain least-request always picks
 // the single global minimum, so gateway replicas that read the same Redis-backed counter at the
 // same moment all pick the same pod: the counter increment is fire-and-forget (see
-// overlaySelfRunningRequests in cache_running_requests.go), so none sees the others' picks in
+// sumLiveRunningRequests in cache_running_requests.go), so none sees the others' picks in
 // time. A uniform pick among the K least-loaded spreads that burst; K should be at least the
 // number of gateway replicas deciding concurrently. Tuning notes are in ENV_VARS.md.
 var leastRequestTopKCandidates = utils.LoadEnvInt("AIBRIX_ROUTING_LEAST_REQUEST_TOP_K", 5)
@@ -172,7 +172,7 @@ func getReadySinceCounts(c cache.Cache, readyPods []*v1.Pod) map[string]int64 {
 //
 // This runs on every routing decision, so the LatestPodReadySince check is a single atomic load
 // that skips the per-pod work once the fleet is warm.
-func applyRampAdjustment(c cache.Cache, now time.Time, readyPods []*v1.Pod, counts map[string]int) map[string]int {
+func applyRampAdjustment[T int | int64](c cache.Cache, now time.Time, readyPods []*v1.Pod, counts map[string]T) map[string]T {
 	window := leastRequestTopKRampWindow
 	if window <= 0 {
 		return counts
@@ -198,15 +198,15 @@ func applyRampAdjustment(c cache.Cache, now time.Time, readyPods []*v1.Pod, coun
 		if inRamp {
 			continue
 		}
-		if !haveWarm || counts[podKey] < warmMin {
-			warmMin, haveWarm = counts[podKey], true
+		if !haveWarm || int(counts[podKey]) < warmMin {
+			warmMin, haveWarm = int(counts[podKey]), true
 		}
 	}
 	if !haveWarm {
 		return counts
 	}
 
-	adjusted := make(map[string]int, len(counts))
+	adjusted := make(map[string]T, len(counts))
 	for k, v := range counts {
 		adjusted[k] = v
 	}
@@ -230,11 +230,11 @@ func applyRampAdjustment(c cache.Cache, now time.Time, readyPods []*v1.Pod, coun
 		if roundedPenalty < float64(math.MaxInt) {
 			penalty = int(roundedPenalty)
 		}
-		count := adjusted[podKey]
+		count := int(adjusted[podKey])
 		if penalty > 0 && count > math.MaxInt-penalty {
 			penalty = math.MaxInt - count
 		}
-		adjusted[podKey] = count + penalty
+		adjusted[podKey] = T(count + penalty)
 		if penalty != 0 && klog.V(4).Enabled() {
 			klog.V(4).InfoS("least_request_top_k_ramp_penalty",
 				"target_pod", pod.Name, "real_count", counts[podKey], "effective_count", adjusted[podKey],
@@ -355,24 +355,36 @@ func (r *LeastRequestTopKRouter) ScoreAll(ctx *types.RoutingContext, readyPodLis
 // already orders equal estimates at random.
 func (r *LeastRequestTopKRouter) CandidateScores(ctx *types.RoutingContext, readyPodList types.PodList) ([]float64, []bool, error) {
 	pods := readyPodList.All()
-	approx, ok := routeutil.ApproxRunningRequests(r.cache, pods)
+	approx, shared, ok := routeutil.ApproxRunningRequests(ctx, r.cache, pods)
 	if !ok {
 		return nil, nil, routeutil.ErrNoRunningRequestsEstimate
 	}
-	counts := make(map[string]int, len(pods))
-	keys := make([]string, len(pods))
-	for i, pod := range pods {
-		keys[i] = utils.GeneratePodKey(pod.Namespace, pod.Name)
-		counts[keys[i]] = int(approx[keys[i]])
-	}
-	counts = applyRampAdjustment(r.cache, r.now(), pods, counts)
+	scores, scored := r.scoreWithCounts(pods, shared, approx)
+	return scores, scored, nil
+}
+
+// CandidateScoresWithCounts reuses the scout's read-only load estimates.
+func (r *LeastRequestTopKRouter) CandidateScoresWithCounts(ctx *types.RoutingContext, pods []*v1.Pod, approx map[string]int64) ([]float64, []bool) {
+	return r.scoreWithCounts(pods, routeutil.ResolvePods(ctx, r.cache, pods), approx)
+}
+
+// scoreWithCounts scores pods; shared is routeutil.ResolvePods' result for them.
+// Ramp adjustment copies only when it needs to change the counts.
+func (r *LeastRequestTopKRouter) scoreWithCounts(pods []*v1.Pod, shared *cache.RoutingPods, approx map[string]int64) ([]float64, []bool) {
+	counts := applyRampAdjustment(r.cache, r.now(), pods, approx)
 	scores := make([]float64, len(pods))
 	scored := make([]bool, len(pods))
-	for i := range pods {
-		scores[i] = float64(counts[keys[i]])
+	for i, pod := range pods {
+		var key string
+		if shared != nil {
+			key = shared.Key(i)
+		} else {
+			key = utils.GeneratePodKey(pod.Namespace, pod.Name)
+		}
+		scores[i] = float64(int(counts[key]))
 		scored[i] = true
 	}
-	return scores, scored, nil
+	return scores, scored
 }
 
 // Polarity implements [types.PodScorer]: fewer requests is better, as for least-request.

@@ -116,7 +116,7 @@ func Test_handleRequestHeaders(t *testing.T) {
 				statusCode: envoyTypePb.StatusCode_InternalServerError,
 				headers: []*configPb.HeaderValueOption{
 					{Header: &configPb.HeaderValue{Key: HeaderErrorUser, RawValue: []byte("true")}},
-					{Header: &configPb.HeaderValue{Key: "Content-Type", Value: "application/json"}},
+					{Header: &configPb.HeaderValue{Key: "Content-Type", RawValue: []byte("application/json")}},
 				},
 				routingCtx: nil,
 				user:       utils.User{},

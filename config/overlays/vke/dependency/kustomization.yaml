@@ -11,3 +11,4 @@ images:
 - name: envoyproxy/gateway
   newName: aibrix-public-release-cn-beijing.cr.volces.com/aibrix/gateway
   newTag: v1.9.4
+  digest: sha256:defcc385af0998a5e879d56c2760825cd6f107b2ddd62002166c3731f8173164

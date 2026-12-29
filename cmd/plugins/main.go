@@ -49,7 +49,7 @@ import (
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway"
 	routing "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/drain"
-	"github.com/vllm-project/aibrix/pkg/plugins/gateway/statesync"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/prefixsync"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/telemetry"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/utils"
@@ -420,17 +420,15 @@ func runGateway() {
 		PerformanceCollectorConfig: telemetry.LoadConfigFromEnv(),
 	})
 
-	stateSyncEnabled := utils.LoadEnvBool("AIBRIX_STATESYNC_ENABLED", false)
-	var syncManager *statesync.RedisSync
-	if stateSyncEnabled {
-		klog.InfoS("statesync enabled; starting cross-replica state sync")
-		table := prefixcacheindexer.GetSharedPrefixHashTable()
-		table.EnableDeltaSync()
-		syncManager = statesync.New(redisClient)
-		syncManager.Register(prefixcacheindexer.NewPrefixHashTableSyncable(table))
-		syncManager.Start()
-	} else {
-		klog.InfoS("statesync disabled; set AIBRIX_STATESYNC_ENABLED=true to enable cross-replica state sync")
+	var prefixSync *prefixsync.PrefixCacheSync
+	switch {
+	case !prefixcacheindexer.SyncEnabled():
+		klog.InfoS("prefix cache sync disabled. Set AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true to enable it")
+	case redisClient == nil:
+		klog.Warning("Redis unavailable in standalone mode, skipping prefix cache sync")
+	default:
+		prefixSync = prefixsync.New(redisClient, prefixcacheindexer.GetSharedPrefixHashTable())
+		prefixSync.Start()
 	}
 
 	if err := startGatewayHTTPServer(modelListGate, gatewayServer, httpAddr); err != nil {
@@ -490,8 +488,8 @@ func runGateway() {
 		sig := <-gracefulStop
 		klog.Warningf("signal received: %v, initiating graceful shutdown...", sig)
 		shutdownGateway(s, gatewayServer, healthCheck, gracefulShutdownTimeout)
-		if syncManager != nil {
-			syncManager.Stop()
+		if prefixSync != nil {
+			prefixSync.Stop()
 		}
 		modelListGate.Shutdown()
 		if otelEnabled {

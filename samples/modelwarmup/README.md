@@ -197,6 +197,111 @@ with `type="REMOTE_PEER"` confirms that peers served bytes. Compare it with
 `BACK_TO_SOURCE` and the origin logs. `ModelWarmup.status` reports which Jobs
 completed. A completed Job can have fetched every byte from the origin.
 
+## Optional distributed cache warmup with JuiceFS
+
+Start with one or more authorized workers in the same resource pool that have
+the [JuiceFS CSI Driver](https://juicefs.com/docs/csi/introduction/) installed
+and a `ReadWriteMany` PVC named `juicefs-models-pvc` populated with the target
+model directory (for example, `/models/Qwen3-0.6B`). The platform operator owns
+the JuiceFS metadata engine, object storage credentials, and CSI deployment.
+Apply the sample label to workers that should participate in cache warmup:
+
+```sh
+kubectl label node <worker1> <worker2> samples.aibrix.ai/juicefs=true
+```
+
+If GPU worker nodes carry a `NoSchedule` taint (such as
+`nvidia.com/gpu:NoSchedule`), ensure the `ModelWarmup` Job can schedule onto
+those nodes (explicit per-resource tolerations are tracked in
+[#3942](https://github.com/vllm-project/aibrix/issues/3942)).
+
+### Recommended StorageClass settings
+
+To retain warmed cache blocks between warmup completion and inference scale-out,
+configure the JuiceFS CSI `StorageClass` with both CSI `parameters` and FUSE
+`mountOptions`:
+
+- **`parameters`**:
+  - `juicefs/mount-delete-delay` (for example, `"1h"`): Keeps the CSI Mount
+    Pod and its local cache index alive after the finite warmup Job finishes so
+    subsequent inference Pods reuse the warmed cache instead of remounting cold.
+  - `juicefs/mount-memory-limit`: On cgroup v2 hosts, size this above the
+    warmed checkpoint footprint (subject to node RAM) when you want warmed cache
+    files to remain hot in Linux OS page cache rather than spilling to disk.
+  - `juicefs/mount-image`: Pin the mount image (for example,
+    `juicedata/mount:ce-v1.4.2`) to match the warmup Job container.
+- **`mountOptions`**:
+  - `cache-dir` and `cache-size`: Point `cache-dir` at a fast local NVMe or SSD
+    path sized for the models you warm. On cloud block or ephemeral disks whose
+    read bandwidth scales linearly with capacity, size the disk so its read
+    throughput exceeds object-storage streaming throughput; otherwise
+    disk-backed warm reads can be slower than cold object-storage reads.
+  - `prefetch` and `buffer-size`: Tune sequential read-ahead and client buffer
+    memory for large safetensors shards.
+
+### Warm up model cache
+
+Use [juicefs-model-warmup.yaml](juicefs-model-warmup.yaml) to run
+`juicefs warmup --threads=16 --background=false` on each selected node:
+
+```sh
+kubectl apply -f samples/modelwarmup/juicefs-model-warmup.yaml
+kubectl get modelwarmup juicefs-model-warmup -w
+```
+
+Do not set `readOnly: true` on the warmup container's `volumeMount`:
+`juicefs warmup` opens JuiceFS's virtual `.control` file with `O_RDWR`, which
+fails with `EROFS` on a read-only mount. To warm nodes automatically as new
+workers join the pool, switch `spec.mode` from `Once` to `Continuous` and
+remove `spec.policies.ttlSecondsAfterFinished` (which is forbidden in
+`Continuous` mode because completed Jobs track per-node warmup coverage).
+
+### Serve from the warmed PVC
+
+Schedule inference Pods on workers where the warmup Job succeeded. Mount the
+same JuiceFS PVC with `readOnly: true` and pass the model path to the engine.
+For vLLM, explicitly pass `--safetensors-load-strategy=prefetch` so background
+safetensors prefetching is enabled on `fuse.juicefs` mounts (upstream
+auto-detection for `fuse.juicefs` is proposed in
+[vllm-project/vllm#77518](https://github.com/vllm-project/vllm/pull/77518)):
+
+```yaml
+containers:
+- name: vllm
+  command: ["vllm", "serve"]
+  args:
+  - /models/Qwen3-0.6B
+  - --safetensors-load-strategy=prefetch
+  volumeMounts:
+  - name: model-cache
+    mountPath: /models
+    readOnly: true
+volumes:
+- name: model-cache
+  persistentVolumeClaim:
+    claimName: juicefs-models-pvc
+```
+
+### Verify local cache hits
+
+`ModelWarmup.status` only confirms that each node's warmup Job exited zero. To
+verify that inference Pods read from the warmed node-local cache rather than
+re-fetching from object storage:
+
+1. Check the node's JuiceFS `cache-dir` usage before and after applying
+   `juicefs-model-warmup.yaml`, or inspect the CSI Mount Pod via `juicefs stats`
+   (confirm `blockcache` `write` traffic during warmup, followed by
+   `blockcache` `read` traffic and near-zero `object` `get` traffic during model
+   loading) or Prometheus metrics (`juicefs_blockcache_hit_bytes` vs.
+   `juicefs_blockcache_miss_bytes`).
+2. Compare engine weight-loading time (for example, vLLM's
+   `Loading weights took ... seconds` log line) with and without warmup on a
+   fresh inference Pod.
+
+If a warmup Job reaches `Failed` or `Degraded`, inspect the resource and owned
+Jobs using the same commands shown under [Inspect failed warmups](#inspect-failed-warmups)
+with `warmup=juicefs-model-warmup`.
+
 ## Cache and completion behavior
 
 The download and precheck samples use a `hostPath` volume under
@@ -237,6 +342,13 @@ container images and host-path access you authorize.
 Mounting the Dragonfly socket read-only still allows the Job to call the
 node's `dfdaemon` API. Grant access to the socket and the writable model
 cache only to trusted ModelWarmup authors.
+
+The JuiceFS warmup sample mounts the `ReadWriteMany` PVC without
+`readOnly: true` because `juicefs warmup` requires `O_RDWR` access to
+`.control`. That grants the warmup container write access to the shared
+filesystem. Keep the warmup container non-privileged, restrict `ModelWarmup`
+creation against shared model PVCs to trusted authors via RBAC, and mount the
+same PVC `readOnly: true` in inference Pods.
 
 Automatic service-account token mounting is disabled, but explicit projected
 `serviceAccountToken` volumes are allowed. Tokens use the Pod's service account

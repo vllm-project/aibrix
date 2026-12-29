@@ -90,8 +90,8 @@ func GenerateErrorMessageWithHTTPCode(message string, httpStatusCode int, errorC
 }
 
 // BuildErrorResponse constructs an error response with OpenAI-compatible error format
-// errorCode and param are optional (pass "" for null). Unlike BuildErrorResponseWithBody,
-// it builds the body from the supplied fields and does not add a Content-Type header.
+// errorCode and param are optional (pass "" for null). A Content-Type: application/json
+// header is always added after the supplied headers.
 func BuildErrorResponse(statusCode envoyTypePb.StatusCode, errBody, errorCode, param string, headers ...string) *extProcPb.ProcessingResponse {
 	return BuildErrorResponseWithType(statusCode, errBody, "", errorCode, param, headers...)
 }
@@ -103,11 +103,7 @@ func BuildErrorResponseWithType(statusCode envoyTypePb.StatusCode, errBody, erro
 	if errorType != "" {
 		body = GenerateErrorMessage(errBody, errorType, errorCode, param)
 	}
-	return ImmediateErrorResponse(
-		statusCode,
-		body,
-		BuildEnvoyProxyHeaders([]*configPb.HeaderValueOption{}, headers...),
-	)
+	return ImmediateErrorResponse(statusCode, body, append(BuildEnvoyProxyHeaders(nil, headers...), ContentTypeHeader()))
 }
 
 // BuildErrorResponseWithBody constructs an immediate error response whose body is passed
@@ -122,11 +118,13 @@ func BuildErrorResponseWithBody(statusCode envoyTypePb.StatusCode, body string, 
 }
 
 // ContentTypeHeader returns a fresh Content-Type: application/json header.
+// It uses RawValue because Envoy's ext_proc filter ignores Value and would send
+// an empty Content-Type.
 func ContentTypeHeader() *configPb.HeaderValueOption {
 	return &configPb.HeaderValueOption{
 		Header: &configPb.HeaderValue{
-			Key:   "Content-Type",
-			Value: "application/json",
+			Key:      "Content-Type",
+			RawValue: []byte("application/json"),
 		},
 	}
 }

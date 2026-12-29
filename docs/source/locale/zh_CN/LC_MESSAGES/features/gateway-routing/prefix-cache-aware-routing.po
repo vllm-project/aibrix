@@ -103,6 +103,19 @@ msgid ""
 " with the same prefix follow it."
 msgstr "把所选 Pod 记录为持有该请求的块，使之后具有相同前缀的请求跟随到该 Pod。"
 
+#: ../../source/features/gateway-routing/prefix-cache-aware-routing.rst:26
+msgid ""
+"Engines do not share cache blocks between requests with different "
+"``cache_salt`` values. In the standard mode below, the gateway therefore "
+"includes a request's ``cache_salt`` in its block hashes: a request matches"
+" only prefixes routed with the same salt, and a request without a salt "
+"matches only prefixes routed without one. For KV event sync mode, see "
+":doc:`../scaling-performance/kv-event-sync`."
+msgstr ""
+"引擎不会在 ``cache_salt`` 不同的请求之间共享缓存块。因此，在下文的标准模式中，网关会把请求的 ``cache_salt`` "
+"计入块哈希：请求只会匹配以相同 salt 路由过的前缀，未设置 salt 的请求只会匹配未设置 salt 时路由过的前缀。KV 事件同步模式请参见 "
+":doc:`../scaling-performance/kv-event-sync` 。"
+
 msgid ""
 "The gateway also writes the same prompt fields as plain text, without "
 "JSON syntax, for prompt-size estimates: VTC, the ``promptTokens*`` "
@@ -573,12 +586,12 @@ msgstr "在标准模式下，索引是根据网关自身路由决策构建的估
 #: ../../source/features/gateway-routing/prefix-cache-aware-routing.rst:134
 msgid ""
 "Each gateway replica keeps its own index. With "
-"``AIBRIX_STATESYNC_ENABLED=true`` the replicas share it through Redis, "
+"``AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true`` the replicas share it through Redis, "
 "which they sync periodically, so they converge over time. The replicas "
 "then also use the same hash seed (``0`` unless you set "
 "``AIBRIX_PREFIX_CACHE_HASH_SEED``)."
 msgstr ""
-"每个网关副本都有自己的索引。设置 ``AIBRIX_STATESYNC_ENABLED=true`` 后，各副本通过 Redis "
+"每个网关副本都有自己的索引。设置 ``AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true`` 后，各副本通过 Redis "
 "共享索引并定期同步，因此会逐渐趋于一致。此时各副本也会使用相同的哈希种子（除非设置了 "
 "``AIBRIX_PREFIX_CACHE_HASH_SEED`` ，否则为 ``0`` ）。"
 
@@ -681,11 +694,11 @@ msgstr ":doc:`../scaling-performance/kv-event-sync` ：用引擎缓存事件驱�
 
 #: ../../source/features/gateway-routing/prefix-cache-aware-routing.rst:158
 msgid ""
-":doc:`../../production/gateway`: Redis and ``AIBRIX_STATESYNC_ENABLED`` "
+":doc:`../../production/gateway`: Redis and ``AIBRIX_PREFIX_CACHE_SYNC_ENABLED`` "
 "for multi-replica indexes."
 msgstr ""
 ":doc:`../../production/gateway`：多副本索引所需的 Redis 和 "
-"``AIBRIX_STATESYNC_ENABLED``。"
+"``AIBRIX_PREFIX_CACHE_SYNC_ENABLED``。"
 
 #: ../../source/features/gateway-routing/prefix-cache-aware-routing.rst:159
 msgid ":doc:`../../designs/aibrix-gateway`: how the gateway selects a pod."

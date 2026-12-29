@@ -285,8 +285,7 @@ func recvErrorServer() *Server {
 	mc := &MockCache{}
 	mc.On("DoneRequestCount", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return()
 	return &Server{
-		cache:               mc,
-		requestCountTracker: map[string]int{},
+		cache: mc,
 	}
 }
 

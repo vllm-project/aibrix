@@ -261,8 +261,11 @@ type RoutingContext struct {
 	// forwarded request body must update it via SetReqBody so HandleRequestBody
 	// emits a BodyMutation; leaving it unmodified lets Envoy forward its
 	// buffered body without an extra gRPC echo.
-	ReqBody          []byte
-	reqBodyMutated   bool
+	ReqBody        []byte
+	reqBodyMutated bool
+	// CacheSalt is the request's cache_salt, read while the gateway parses the body: "" when
+	// the request has none, and nil when the gateway did not parse the body.
+	CacheSalt        *string
 	ReqConfigProfile string
 	// AsyncJobBackendID is the backend-private identifier used for a pinned
 	// asynchronous job request. It is retained only for the lifetime of this
@@ -368,6 +371,8 @@ type RoutingContext struct {
 	// decision, shared by every reader in it. Nil outside a decision. See RunningRequests.
 	runningRequests   atomic.Pointer[runningRequestsSnapshot]
 	seededPrefixMatch atomic.Pointer[SeededPrefixMatch]
+	// podLookup shares resolved pods within one routing decision. See PodLookup.
+	podLookup atomic.Pointer[atomic.Value]
 
 	// prediction is the OutputPredictor gained from cache and the output length sampled
 	// from it. Nil until SetOutputPredictor attaches one: only requests that reach the
@@ -422,6 +427,7 @@ func (r *RoutingContext) Delete() {
 	}
 	// Drop payload-sized references before the pool can retain an idle context.
 	r.ReqBody = nil
+	r.CacheSalt = nil
 	r.Message = ""
 	r.PrefixMatchText = ""
 	r.prompt = promptState{}
@@ -876,6 +882,7 @@ func (r *RoutingContext) reset(ctx context.Context, algorithms RoutingAlgorithm,
 	r.ReqHeaders = map[string]string{}
 	r.ReqBody = []byte{}
 	r.reqBodyMutated = false
+	r.CacheSalt = nil
 	r.ReqConfigProfile = ""
 	r.AsyncJobBackendID = ""
 

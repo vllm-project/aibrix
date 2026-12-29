@@ -211,6 +211,14 @@ msgid ""
 msgstr "**角色独立扩缩** ：每个角色可按其负载与需求独立扩缩。"
 
 #: ../../source/designs/aibrix-stormservice.rst:70
+msgid "The ``stormservice.orchestration.aibrix.ai/role-services`` annotation still creates internal Services in inferred Pooled mode. With rolling updates, a Service can select Pods from two revisions. Set ``spec.mode: Pooled`` before enabling Gateway access to keep the master DNS name and update a single RoleSet in place. Gateway routing also supports inferred Pooled mode with ``InPlaceUpdate``."
+msgstr "``stormservice.orchestration.aibrix.ai/role-services`` 注解在推断为 Pooled 模式时仍会创建内部 Service。滚动更新期间，一个 Service 可能同时选中两个版本的 Pod。启用网关前可显式设置 ``spec.mode: Pooled``，保留 master 的 DNS 名称并原地更新单个 RoleSet。网关路由也支持使用 ``InPlaceUpdate`` 的隐式 Pooled 模式。"
+
+#: ../../source/designs/aibrix-stormservice.rst:72
+msgid "To expose a model through ModelRouter, set ``model.aibrix.ai/name`` on the StormService and add ``\"gateway\": true`` to one HTTP Service entry. ModelRouter uses the generated Service name and its ``port``. Selecting multiple entries or publishing unready addresses on the selected entry disables Gateway routing while preserving internal Services."
+msgstr "要通过 ModelRouter 暴露模型，请在 StormService 上设置 ``model.aibrix.ai/name``，并在一个 HTTP Service 条目中加入 ``\"gateway\": true``。ModelRouter 使用生成的 Service 名称及其 ``port``。选择多个条目或在所选条目中发布未就绪地址会停用网关路由，同时保留内部 Service。"
+
+#: ../../source/designs/aibrix-stormservice.rst:70
 msgid "Drain Before Controller-Managed Deletion"
 msgstr "控制器删除前的 Drain"
 
@@ -890,6 +898,25 @@ msgstr ""
 "历史节点调度只添加首选节点亲和性。以下情况控制器跳过注入：Pod 模板已定义 required 节点亲和性、RoleSet 有使用 "
 "``kubernetes.io/hostname`` 的 required 拓扑策略、或角色的 ``podGroupSize`` 大于 "
 "1。跳过时控制器会记录原因。"
+
+#: ../../source/designs/aibrix-stormservice.rst:721
+msgid ""
+"The injected affinity is not part of the role template, so a Pod that "
+"carries it is not eligible for an ``InPlaceIfPossible`` image update. "
+"When both policies are set on a role, an image-only update recreates "
+"those Pods through the normal ``InPlaceFallback`` path, and the recreated"
+" Pods receive the historical-node affinity again. For stateful roles, "
+"this affects the slots whose Pod was replaced. For stateless roles, it "
+"affects"
+" Pods created by a recreate rollout with ``maxSurge`` greater than 0, and "
+"the whole role falls back because in-place eligibility is checked for "
+"every outdated Pod of the role."
+msgstr ""
+"注入的亲和性不属于角色模板，因此带有该亲和性的 Pod 不符合 ``InPlaceIfPossible`` "
+"镜像原地更新的条件。当一个角色同时设置了这两种策略时，仅修改镜像的更新会通过常规的 ``InPlaceFallback`` "
+"路径重建这些 Pod，重建后的 Pod 会再次被注入历史节点亲和性。对于有状态角色，受影响的是 Pod "
+"曾被替换的副本槽位。对于无状态角色，受影响的是在 ``maxSurge`` 大于 0 "
+"时由重建式滚动更新创建的 Pod；由于原地更新条件会针对该角色的每个过期 Pod 进行检查，整个角色都会回退为重建。"
 
 #: ../../source/designs/aibrix-stormservice.rst:721
 msgid ""
