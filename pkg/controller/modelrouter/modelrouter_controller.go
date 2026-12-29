@@ -97,8 +97,12 @@ var modelPaths = []string{
 	"/v1/images/edits",
 
 	// Video
+	// /v1/videos is intentionally omitted: the Videos API has its own reserved
+	// routes (Buffered for JSON create/status/delete, Streamed for /sync and
+	// /content), and all /v1/videos requests pin via original_destination_cluster.
+	// Matching /v1/videos on the Streamed per-model route would override the
+	// Buffered Videos policy whenever a client sends a model header.
 	"/v1/video",
-	"/v1/videos",
 
 	// Audio
 	"/v1/audio/transcriptions",

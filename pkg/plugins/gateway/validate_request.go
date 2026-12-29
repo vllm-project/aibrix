@@ -274,6 +274,12 @@ func validateRequestBodyWithMeta(requestID, requestPath string, requestBody []by
 		// content-type-less one.
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "image edit requests must use multipart/form-data content-type", "", "", HeaderErrorRequestBodyProcessing, "true")
 
+	case PathVideos, PathVideosSync:
+		// Videos create endpoints require multipart/form-data content-type, not JSON.
+		// A multipart request never gets here (see isMultipartFormPath); rejecting here
+		// keeps JSON or content-type-less requests from falling into custom-path pass-through.
+		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "video requests must use multipart/form-data content-type", "", "", HeaderErrorRequestBodyProcessing, "true")
+
 	// Audio
 	case PathAudioTranscriptions, PathAudioTranslations:
 		// Audio transcription and translation require multipart/form-data content-type, not JSON

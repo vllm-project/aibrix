@@ -240,3 +240,17 @@ func TestRequestHeadersDoNotMarkOtherRequestsPassThrough(t *testing.T) {
 		})
 	}
 }
+
+// Non-multipart POSTs to /v1/videos and /v1/videos/sync must be rejected with 400 rather
+// than falling through to custom-path pass-through when a model header is present.
+func TestHandleRequestBody_VideosRequireMultipartEvenWithModelHeader(t *testing.T) {
+	for _, path := range []string{PathVideos, PathVideosSync} {
+		t.Run(path, func(t *testing.T) {
+			server, _ := newVoicesServer(t)
+			resp, routingCtx, _ := sendWithModelHeader(t, server, path, `{"prompt":"cat"}`, headerModelName, utils.User{},
+				&configPb.HeaderValue{Key: contentTypeKey, RawValue: []byte("application/json")})
+			assert.Equal(t, envoyTypePb.StatusCode_BadRequest, rejectionCode(resp))
+			assert.False(t, routingCtx.PassThrough)
+		})
+	}
+}

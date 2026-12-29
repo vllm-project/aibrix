@@ -117,6 +117,20 @@ func TestBuildHTTPRouteLabelsRouteForExtProcPolicy(t *testing.T) {
 	}
 }
 
+// /v1/videos rides its own reserved routes so create/status/delete keep Buffered
+// response bodies; matching it on the Streamed model route would override that
+// policy when a request carries the model header.
+func TestBuildHTTPRouteOmitsVideosPath(t *testing.T) {
+	route := (&ModelRouter{}).buildHTTPRoute("default", "demo", nil, nil)
+	paths := routeMatchPaths(route)
+	if slices.Contains(paths, "/v1/videos") {
+		t.Errorf("HTTPRoute matches = %v, must not include /v1/videos", paths)
+	}
+	if !slices.Contains(paths, "/v1/video") {
+		t.Errorf("HTTPRoute matches = %v, want /v1/video", paths)
+	}
+}
+
 func TestBuildHTTPRouteMatchesImageGenerations(t *testing.T) {
 	route := (&ModelRouter{}).buildHTTPRoute("default", "demo", nil, nil)
 	paths := routeMatchPaths(route)
