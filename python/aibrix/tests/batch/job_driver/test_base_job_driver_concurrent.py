@@ -920,7 +920,7 @@ async def test_execute_worker_raises_after_output_persistence_failure_threshold(
 
 
 @pytest.mark.asyncio
-async def test_execute_worker_hangs_when_completion_sync_fails_before_round_drain(
+async def test_execute_worker_raises_when_completion_sync_fails_before_round_drain(
     monkeypatch,
 ):
     job = _make_job(total=1)
@@ -928,6 +928,9 @@ async def test_execute_worker_hangs_when_completion_sync_fails_before_round_drai
     requests = [{"_request_index": 0, "custom_id": "req-0", "body": {"i": 0}}]
     _patch_storage(monkeypatch, requests)
     sync_started = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    loop_errors = []
+    original_exception_handler = loop.get_exception_handler()
 
     async def fail_sync_completed_request_tasks(_job, _completed_request_tasks):
         sync_started.set()
@@ -939,10 +942,19 @@ async def test_execute_worker_hangs_when_completion_sync_fails_before_round_drai
         fail_sync_completed_request_tasks,
     )
 
-    with pytest.raises(asyncio.TimeoutError):
-        await asyncio.wait_for(driver.execute_worker(job.job_id), timeout=0.2)
+    def record_loop_error(_loop, context):
+        loop_errors.append(context)
+
+    loop.set_exception_handler(record_loop_error)
+    try:
+        with pytest.raises(BatchJobError, match="RuntimeError: sync boom"):
+            await asyncio.wait_for(driver.execute_worker(job.job_id), timeout=0.2)
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(original_exception_handler)
 
     assert sync_started.is_set()
+    assert loop_errors == []
 
 
 @pytest.mark.asyncio
