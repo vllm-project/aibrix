@@ -122,27 +122,7 @@ func (k *kvSyncPrefixCacheRouter) runsOnSGLang(model string, pods []*v1.Pod) boo
 // requestCacheSalt returns the request's cache_salt, or "" when it has none. The body
 // is searched only when the gateway did not read the salt while parsing it.
 func requestCacheSalt(ctx *types.RoutingContext) string {
-	if ctx.CacheSalt != nil {
-		return *ctx.CacheSalt
-	}
-	return bodyCacheSalt(ctx.ReqBody)
-}
-
-// bodyCacheSalt returns the top-level "cache_salt" string of a request body,
-// or "" when it has none.
-func bodyCacheSalt(body []byte) string {
-	if len(body) == 0 || !bytes.Contains(body, []byte(`"cache_salt"`)) {
-		return ""
-	}
-	node, err := sonic.Get(body, "cache_salt")
-	if err != nil {
-		return ""
-	}
-	salt, err := node.StrictString()
-	if err != nil {
-		return ""
-	}
-	return salt
+	return routeutil.RequestCacheSalt(ctx)
 }
 
 // runsOnSGLang reports whether most of the pods that run a known engine run

@@ -43,6 +43,7 @@ import (
 
 	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/metrics"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/routeutil"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 	"github.com/vllm-project/aibrix/pkg/utils/prefixcacheindexer"
@@ -174,7 +175,7 @@ func seedPDPrefixMatch(
 	if err != nil {
 		return nil, nil, false
 	}
-	matchedPods, hashes := indexer.MatchPrefix(tokens, routingCtx.Model, readyPodsMap)
+	matchedPods, hashes := indexer.MatchPrefixScored(tokens, routingCtx.Model, routeutil.RequestCacheSalt(routingCtx), readyPodsMap, nil)
 	hashes = hashes[:len(hashes):len(hashes)]
 	routingCtx.SetPrefixTokens(tokens)
 	routingCtx.SetSeededPrefixMatch(&types.SeededPrefixMatch{
@@ -227,7 +228,7 @@ func matchPDPrefix(
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	matchedPods, hashes = indexer.MatchPrefix(tokens, routingCtx.Model, readyPodsMap)
+	matchedPods, hashes = indexer.MatchPrefixScored(tokens, routingCtx.Model, routeutil.RequestCacheSalt(routingCtx), readyPodsMap, nil)
 	return matchedPods, hashes, promptTokenCount(routingCtx, len(tokens), needTokenCount), nil
 }
 

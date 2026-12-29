@@ -111,6 +111,8 @@ func TestRequestCacheSalt(t *testing.T) {
 		assert.Equal(t, want, requestCacheSalt(&types.RoutingContext{ReqBody: []byte(body)}), body)
 	}
 
+	assert.Equal(t, "", requestCacheSalt(nil))
+
 	// Once the gateway has parsed the request, its answer stands and the body is not searched
 	// again, also when that answer is that the request has no salt.
 	for _, parsed := range []string{"tenant-a", ""} {
