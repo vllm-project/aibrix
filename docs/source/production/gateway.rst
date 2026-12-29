@@ -439,9 +439,11 @@ storage from the defaults:
               cpu: "2"
               memory: 4Gi
 
-The right sizing depends on request throughput and the number of distinct prefix-cache keys
-in flight. As a starting point, allocate roughly **1 GiB of memory per 1 000 concurrent
-requests** and increase CPU if Redis becomes a latency bottleneck (monitor ``redis_commands_duration_seconds``).
+The prefix-cache stream targets 4,096 entries with up to 32 KiB of payload per entry.
+At that target, full entries hold 128 MiB of payload. Allow extra memory for Redis
+overhead, temporary growth during approximate trimming, and other uses of Redis.
+Monitor memory usage and command latency (``redis_commands_duration_seconds``) under
+representative load before setting resource limits.
 
 .. note::
     If you are using an externally managed Redis (e.g. AWS ElastiCache, Google Memorystore),

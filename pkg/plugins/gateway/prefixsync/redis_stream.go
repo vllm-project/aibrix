@@ -21,7 +21,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -46,7 +45,9 @@ type redisStream struct {
 	client    *redis.Client
 	retention time.Duration
 	cursor    string
-	checked   time.Time
+	// Redis can reuse the same ID after recreation. Remember the entry at it.
+	lastSource, lastPayload string
+	checked                 time.Time
 }
 
 // New synchronizes the table using Redis Streams. Call it before routing starts.
@@ -85,57 +86,61 @@ func (r *redisStream) Publish(ctx context.Context, source string, payloads [][]b
 }
 
 func (r *redisStream) Read(ctx context.Context) ([]Message, error) {
-	streams, err := r.client.XRead(ctx, &redis.XReadArgs{
-		Streams: []string{streamKey, r.cursor},
-		Count:   readCount,
-		Block:   readBlock,
-	}).Result()
-	if errors.Is(err, redis.Nil) {
-		if time.Since(r.checked) < cursorCheckPeriod {
-			return nil, nil
+	for {
+		streams, err := r.client.XRead(ctx, &redis.XReadArgs{
+			Streams: []string{streamKey, r.cursor},
+			Count:   readCount,
+			Block:   readBlock,
+		}).Result()
+		if errors.Is(err, redis.Nil) {
+			if r.cursor == streamStart || time.Since(r.checked) < cursorCheckPeriod {
+				return nil, nil
+			}
+			return nil, r.checkCursor(ctx)
 		}
-		return nil, r.checkCursor(ctx)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("prefix cache XREAD: %w", err)
-	}
-	var messages []Message
-	for _, stream := range streams {
-		for _, entry := range stream.Messages {
-			source, _ := entry.Values[sourceField].(string)
-			data, _ := entry.Values[payloadField].(string)
-			messages = append(messages, Message{ID: entry.ID, Source: source, Payload: []byte(data)})
-			r.cursor = entry.ID
+		if err != nil {
+			return nil, fmt.Errorf("prefix cache XREAD: %w", err)
 		}
+		// A recreated stream can already span the old cursor. Validate it
+		// before committing a successful read, even if XREAD was blocking.
+		if r.cursor != streamStart {
+			if err := r.checkCursor(ctx); err != nil {
+				return nil, err
+			}
+			if r.cursor == streamStart {
+				continue // Replay the retained entries in order.
+			}
+		}
+		var messages []Message
+		for _, stream := range streams {
+			for _, entry := range stream.Messages {
+				source, _ := entry.Values[sourceField].(string)
+				data, _ := entry.Values[payloadField].(string)
+				messages = append(messages, Message{ID: entry.ID, Source: source, Payload: []byte(data)})
+				r.cursor, r.lastSource, r.lastPayload = entry.ID, source, data
+			}
+		}
+		return messages, nil
 	}
-	return messages, nil
 }
 
-// checkCursor starts over if the stream ends before the cursor. That happens when Redis lost its
-// data and its clock is behind the previous server's; new entries would otherwise stay unread.
+// checkCursor looks up the last retained entry at or before the old cursor.
+// A normal prefix trim leaves either the cursor itself or nothing in this range.
 func (r *redisStream) checkCursor(ctx context.Context) error {
-	last, err := r.client.XRevRangeN(ctx, streamKey, "+", "-", 1).Result()
+	last, err := r.client.XRevRangeN(ctx, streamKey, r.cursor, "-", 1).Result()
 	if err != nil {
 		return fmt.Errorf("prefix cache XREVRANGE: %w", err)
 	}
 	r.checked = time.Now()
-	if len(last) > 0 && idBefore(last[0].ID, r.cursor) {
-		klog.InfoS("prefix cache sync stream was recreated, reading it from the start", "cursor", r.cursor, "last", last[0].ID)
-		r.cursor = streamStart
+	if len(last) == 0 {
+		return nil
+	}
+	entry := last[0]
+	source, _ := entry.Values[sourceField].(string)
+	data, _ := entry.Values[payloadField].(string)
+	if entry.ID != r.cursor || source != r.lastSource || data != r.lastPayload {
+		klog.InfoS("prefix cache sync stream was recreated, reading it from the start", "cursor", r.cursor)
+		r.cursor, r.lastSource, r.lastPayload = streamStart, "", ""
 	}
 	return nil
-}
-
-// idBefore reports whether stream entry ID a, "<ms>-<sequence>", comes before b.
-func idBefore(a, b string) bool {
-	aMs, aSeq := splitID(a)
-	bMs, bSeq := splitID(b)
-	return aMs < bMs || aMs == bMs && aSeq < bSeq
-}
-
-func splitID(id string) (ms, seq uint64) {
-	msPart, seqPart, _ := strings.Cut(id, "-")
-	ms, _ = strconv.ParseUint(msPart, 10, 64)
-	seq, _ = strconv.ParseUint(seqPart, 10, 64)
-	return ms, seq
 }

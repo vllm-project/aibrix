@@ -64,8 +64,9 @@ type pendingUpdates struct {
 	count   int
 	limit   int
 
-	// New blocks on either gateway can evict a shared ancestor from a peer's LRU.
-	// After half a table of insertions, refresh older ancestors on their next access.
+	// Half a table of insertions is a heuristic for eviction on peers. Hits on
+	// other blocks can age a shared ancestor out of a peer's LRU sooner.
+	// The next access after refreshInterval() still triggers a refresh.
 	insertions    int
 	refreshBefore int64
 	firstSeen     int64
@@ -83,8 +84,9 @@ func (p *pendingUpdates) begin(now int64, blocks int) int64 {
 	// Check every request, even mid-batch. A single large request can skip
 	// past half a table and evict an ancestor before its next access.
 	if p.insertions >= max(1, p.limit/2) || p.insertions+blocks > p.limit {
-		// Only refresh prefixes older than this batch to avoid duplicates.
-		p.refreshBefore = max(p.refreshBefore, p.firstSeen)
+		// A peer may have published an ancestor since this batch started.
+		// Refresh it too. queue coalesces hashes already pending locally.
+		p.refreshBefore = now
 		// An early entry in this batch may still be displaced by its tail.
 		// Start counting again only once the batch has drained.
 		if p.count == 0 {
@@ -147,16 +149,8 @@ func (c *PrefixHashTable) EnableSync() {
 func (c *PrefixHashTable) RefreshOnNextAccess() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	p := c.pending
-	if p == nil {
-		return
-	}
-	if p.count > 0 {
-		// This batch will publish its own hashes. Only refresh older observations
-		// so duplicates cannot crowd new blocks out of the bounded queue.
-		p.refreshBefore = p.firstSeen
-	} else {
-		p.refreshBefore = c.now().UnixNano()
+	if c.pending != nil {
+		c.pending.refreshBefore = c.now().UnixNano()
 	}
 }
 

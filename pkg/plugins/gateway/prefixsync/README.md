@@ -7,12 +7,14 @@ synchronization and keeps its local index.
 
 ## How it works
 
-- **Tracking** — `AddPrefix` queues each new (block, model, pod) combination. On repeated
-  accesses the refresh interval is one minute or a quarter of
-  `AIBRIX_PREFIX_CACHE_EVICTION_DURATION_MINS`, whichever is shorter. Updates from peers count
-  toward this interval. If new blocks fill half the table or a reader consumes half the stream
-  capacity, the next access can refresh a prefix sooner. This helps peers keep shared ancestors
-  while new suffixes enter the cache.
+- **Tracking** — `AddPrefix` queues each new (block, model, pod) combination. The next access
+  can refresh a prefix early when insertions reach half the table capacity or the reader
+  processes half the stream capacity. The half-table threshold is a heuristic. Hits on other
+  blocks can push a shared prefix down a peer's LRU, so the peer may evict it sooner and
+  temporarily miss a match. As a fallback, the first access after the refresh interval
+  queues the prefix again. The interval is one minute or a quarter of
+  `AIBRIX_PREFIX_CACHE_EVICTION_DURATION_MINS`, whichever is shorter. Newer observations
+  from peers restart the interval.
 - **Publishing** — each gateway publishes every `AIBRIX_PREFIX_CACHE_SYNC_PERIOD` (default
   `10s`, with jitter). Failed writes back off to one minute. The pending queue holds up to
   `AIBRIX_PREFIX_CACHE_BLOCK_NUMBER` distinct (block, model, pod) combinations. Refreshes and
@@ -20,6 +22,8 @@ synchronization and keeps its local index.
   the gateway can queue the discarded hashes on their next access.
 - **Reading** — a separate loop waits on `XREAD` and applies other gateways' updates as they
   arrive. Each gateway keeps its own cursor in memory. New gateways replay the retained history.
+  Before advancing an existing cursor, the reader checks one entry with `XREVRANGE`. If Redis
+  recreated the stream with earlier IDs, the reader replays the retained entries from the start.
 
 Replicas must agree on block size and hash seed. The seed defaults to zero when synchronization
 is enabled. A gateway logs an error once per peer whose settings or payload version differ, and

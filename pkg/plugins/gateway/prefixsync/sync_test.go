@@ -295,11 +295,75 @@ func TestReaderStartsOverWhenRedisClockWentBack(t *testing.T) {
 	assert.Equal(t, cursor, stream.cursor, "an up-to-date cursor stays")
 }
 
-func TestIDBefore(t *testing.T) {
-	assert.True(t, idBefore("9-5", "10-0"))
-	assert.True(t, idBefore("10-9", "10-10"))
-	assert.False(t, idBefore("10-1", "10-1"))
-	assert.False(t, idBefore("11-0", "10-1"))
+func TestReaderReplaysRecreatedStreamSpanningCursor(t *testing.T) {
+	for _, reuse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reuse_cursor=%t", reuse), func(t *testing.T) {
+			mr := miniredis.RunT(t)
+			stream := newGateway(t, mr).transport.(*redisStream)
+			ctx := context.Background()
+			add := func(id, data string) {
+				_, err := mr.XAdd(streamKey, id, []string{sourceField, "peer", payloadField, data})
+				require.NoError(t, err)
+			}
+			add("10000-0", "old")
+			_, err := stream.Read(ctx)
+			require.NoError(t, err)
+			require.Equal(t, "10000-0", stream.cursor)
+
+			// XREAD succeeds immediately, before the idle cursor check is due.
+			mr.Del(streamKey)
+			add("9900-0", "earlier")
+			want := []string{"earlier"}
+			if reuse {
+				add("10000-0", "replacement")
+				want = append(want, "replacement")
+			}
+			add("10100-0", "later")
+			messages, err := stream.Read(ctx)
+			require.NoError(t, err)
+			var got []string
+			for _, message := range messages {
+				got = append(got, string(message.Payload))
+			}
+			assert.Equal(t, append(want, "later"), got)
+			assert.Equal(t, "10100-0", stream.cursor)
+
+			add("10200-0", "next")
+			messages, err = stream.Read(ctx)
+			require.NoError(t, err)
+			require.Len(t, messages, 1)
+			assert.Equal(t, "10200-0", messages[0].ID)
+		})
+	}
+}
+
+func TestCursorCheckFailurePreservesUnreadEntries(t *testing.T) {
+	mr := miniredis.RunT(t)
+	stream := newGateway(t, mr).transport.(*redisStream)
+	ctx := context.Background()
+	add := func(id string) {
+		_, err := mr.XAdd(streamKey, id, []string{sourceField, "peer", payloadField, id})
+		require.NoError(t, err)
+	}
+	add("1-0")
+	_, err := stream.Read(ctx)
+	require.NoError(t, err)
+	add("2-0")
+	var fail atomic.Bool
+	fail.Store(true)
+	failCommand(mr, "xrevrange", &fail)
+	_, err = stream.Read(ctx)
+	require.ErrorContains(t, err, "injected failure")
+	require.Equal(t, "1-0", stream.cursor)
+
+	// Normal trimming can remove the cursor before the next read.
+	fail.Store(false)
+	require.NoError(t, stream.client.XTrimMaxLen(ctx, streamKey, 1).Err())
+	messages, err := stream.Read(ctx)
+	require.NoError(t, err)
+	require.Len(t, messages, 1)
+	assert.Equal(t, "2-0", messages[0].ID)
+	assert.Equal(t, "2-0", stream.cursor)
 }
 
 // Publishing keeps working while reads fail, and the reader catches up afterwards.

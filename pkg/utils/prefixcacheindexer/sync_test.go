@@ -306,6 +306,49 @@ func TestSharedPrefixSurvivesTurnover(t *testing.T) {
 	}
 }
 
+func TestRefreshIncludesPeerPrefixReceivedMidBatch(t *testing.T) {
+	t.Setenv(envPrefixCacheSyncEnabled, "true")
+	for _, trigger := range []string{"table turnover", "stream turnover"} {
+		t.Run(trigger, func(t *testing.T) {
+			setBlockNumber(t, 8)
+			a, now := newSyncTable(t)
+			b, peerNow := newSyncTable(t)
+			tokens := make([]byte, 2*BlockSize())
+			hashes := a.GetPrefixHashes(tokens)
+
+			// A starts a batch before B publishes the shared ancestor.
+			filler := []uint64{1, 2, 3, 4, 5, 6, 7}
+			split := 6
+			if trigger == "stream turnover" {
+				split = 1 // Stay below the table refresh threshold.
+			}
+			a.AddPrefix(filler[:split], "m", "p")
+			*now = now.Add(time.Second)
+			*peerNow = *now
+			b.AddPrefix(hashes[:1], "m", "p")
+			for _, u := range b.DrainUpdates() {
+				a.ApplyRemote(u)
+			}
+			// B will lose its oldest block if A sends only the suffix.
+			b.AddPrefix(filler[split:], "m", "p")
+			*now = now.Add(time.Second)
+			*peerNow = *now
+			if trigger == "stream turnover" {
+				a.RefreshOnNextAccess()
+			}
+			a.AddPrefix(hashes, "m", "p")
+			var sent []uint64
+			for _, u := range a.DrainUpdates() {
+				sent = append(sent, u.Hashes...)
+				b.ApplyRemote(u)
+			}
+			assert.ElementsMatch(t, append(filler[:split], hashes...), sent)
+			matches, _ := b.MatchPrefix(tokens, "m", map[string]struct{}{"p": {}})
+			assert.Equal(t, 100, matches["p"])
+		})
+	}
+}
+
 func TestPendingHashesStayUnique(t *testing.T) {
 	t.Setenv(envPrefixCacheSyncEnabled, "true")
 	setBlockNumber(t, 10)

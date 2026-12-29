@@ -664,14 +664,16 @@ msgstr ""
 
 #: ../../source/production/gateway.rst:424
 msgid ""
-"The right sizing depends on request throughput and the number of distinct"
-" prefix-cache keys in flight. As a starting point, allocate roughly **1 "
-"GiB of memory per 1 000 concurrent requests** and increase CPU if Redis "
-"becomes a latency bottleneck (monitor "
-"``redis_commands_duration_seconds``)."
+"The prefix-cache stream targets 4,096 entries with up to 32 KiB of payload per entry. "
+"At that target, full entries hold 128 MiB of payload. Allow extra memory for Redis "
+"overhead, temporary growth during approximate trimming, and other uses of Redis. "
+"Monitor memory usage and command latency (``redis_commands_duration_seconds``) under "
+"representative load before setting resource limits."
 msgstr ""
-"合适的容量取决于请求吞吐量和进行中的不同 prefix-cache key 数量。作为起点，大约按 **每 1 000 个并发请求 1 GiB "
-"内存** 分配；如果 Redis 成为延迟瓶颈，再增加 CPU（监控 ``redis_commands_duration_seconds`` ）。"
+"前缀缓存流的目标长度为 4,096 条，每条的有效载荷最多为 32 KiB。达到目标长度且每条都写满时，"
+"有效载荷共占 128 MiB。还应为 Redis 自身的开销、近似裁剪期间的临时增长以及 Redis 的其他用途"
+"预留额外内存。设置资源限制前，请在典型负载下监控内存使用量和命令延迟"
+"（``redis_commands_duration_seconds``）。"
 
 #: ../../source/production/gateway.rst:429
 msgid ""
