@@ -158,7 +158,7 @@ Things to know
 --------------
 
 * In standard mode the index is an estimate built from the gateway's own routing decisions. Use KV event sync if you need it to follow the engines' real cache state.
-* Each gateway replica keeps its own index. With ``AIBRIX_STATESYNC_ENABLED=true`` the replicas share it through Redis, which they sync periodically, so they converge over time. The replicas then also use the same hash seed (``0`` unless you set ``AIBRIX_PREFIX_CACHE_HASH_SEED``).
+* Each gateway replica keeps its own index. With ``AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true`` the replicas share it through Redis, which they sync periodically, so they converge over time. The replicas then also use the same hash seed (``0`` unless you set ``AIBRIX_PREFIX_CACHE_HASH_SEED``).
 * The index is kept per model name. In standard mode it is bounded by the block limit and the expiry time above.
 * A prompt prefix shorter than one block cannot match.
 
@@ -184,5 +184,5 @@ Related pages
 - :doc:`pd-disaggregation`: PD prefill scoring that reuses this prefix index.
 - :doc:`agentic-routing`: keeping the requests of one agent run on the same pod.
 - :doc:`../scaling-performance/kv-event-sync`: feeding the prefix index from engine cache events.
-- :doc:`../../production/gateway`: Redis and ``AIBRIX_STATESYNC_ENABLED`` for multi-replica indexes.
+- :doc:`../../production/gateway`: Redis and ``AIBRIX_PREFIX_CACHE_SYNC_ENABLED`` for multi-replica indexes.
 - :doc:`../../designs/aibrix-gateway`: how the gateway selects a pod.

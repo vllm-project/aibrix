@@ -318,29 +318,29 @@ func BenchmarkPrefixHashTableAddAndMatchParallel(b *testing.B) {
 }
 
 func TestPrefixCacheHashSeed(t *testing.T) {
-	t.Run("statesync_enabled_defaults_to_zero", func(t *testing.T) {
-		t.Setenv(envStateSyncEnabled, "true")
+	t.Run("sync_enabled_defaults_to_zero", func(t *testing.T) {
+		t.Setenv(envPrefixCacheSyncEnabled, "true")
 		t.Setenv(envPrefixCacheHashSeed, "")
-		assert.Equal(t, uint64(0), prefixCacheHashSeed())
+		assert.Equal(t, uint64(0), prefixCacheHashSeed(SyncEnabled()))
 	})
 
-	t.Run("statesync_enabled_uses_env", func(t *testing.T) {
-		t.Setenv(envStateSyncEnabled, "true")
+	t.Run("sync_enabled_uses_env", func(t *testing.T) {
+		t.Setenv(envPrefixCacheSyncEnabled, "true")
 		t.Setenv(envPrefixCacheHashSeed, "42")
-		assert.Equal(t, uint64(42), prefixCacheHashSeed())
+		assert.Equal(t, uint64(42), prefixCacheHashSeed(SyncEnabled()))
 	})
 
-	t.Run("statesync_disabled_uses_env", func(t *testing.T) {
-		t.Setenv(envStateSyncEnabled, "false")
+	t.Run("sync_disabled_uses_env", func(t *testing.T) {
+		t.Setenv(envPrefixCacheSyncEnabled, "false")
 		t.Setenv(envPrefixCacheHashSeed, "99")
-		assert.Equal(t, uint64(99), prefixCacheHashSeed())
+		assert.Equal(t, uint64(99), prefixCacheHashSeed(SyncEnabled()))
 	})
 
-	t.Run("statesync_disabled_random_when_unset", func(t *testing.T) {
-		t.Setenv(envStateSyncEnabled, "false")
+	t.Run("sync_disabled_random_when_unset", func(t *testing.T) {
+		t.Setenv(envPrefixCacheSyncEnabled, "false")
 		t.Setenv(envPrefixCacheHashSeed, "")
-		a := prefixCacheHashSeed()
-		b := prefixCacheHashSeed()
+		a := prefixCacheHashSeed(SyncEnabled())
+		b := prefixCacheHashSeed(SyncEnabled())
 		assert.NotEqual(t, a, b)
 	})
 }

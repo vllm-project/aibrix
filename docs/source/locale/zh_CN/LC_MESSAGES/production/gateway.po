@@ -154,7 +154,7 @@ msgid ""
 "``grpcDrainTimeoutSeconds`` (30 seconds by default). Set "
 "``terminationGracePeriodSeconds`` to at least ``timeoutSeconds + "
 "grpcDrainTimeoutSeconds + 10``. The 10-second cleanup reserve is a "
-"minimum: with ``AIBRIX_STATESYNC_ENABLED=true``, state synchronization "
+"minimum: with ``AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true``, state synchronization "
 "alone can wait up to 90 seconds, while HTTP shutdown and the "
 "OpenTelemetry flush can each take another 5 seconds. Increase the Pod "
 "grace period to cover the enabled services."
@@ -163,7 +163,7 @@ msgstr ""
 "``grpcDrainTimeoutSeconds`` 设置 ``--graceful-shutdown-timeout``，默认值为 30 "
 "秒。``terminationGracePeriodSeconds`` 必须至少为 ``timeoutSeconds + "
 "grpcDrainTimeoutSeconds + 10``。10 秒的清理预留时间只是下限：当 "
-"``AIBRIX_STATESYNC_ENABLED=true`` 时，仅状态同步就可能等待 90 秒，HTTP 关闭和 "
+"``AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true`` 时，仅状态同步就可能等待 90 秒，HTTP 关闭和 "
 "OpenTelemetry 刷新还各自可能需要 5 秒。请根据启用的服务增加 Pod 终止宽限期。"
 
 #: ../../source/production/gateway.rst:96
@@ -596,14 +596,14 @@ msgstr ""
 #: ../../source/production/gateway.rst:375
 msgid ""
 "**Enable cross-replica state sync** — setting "
-"``AIBRIX_STATESYNC_ENABLED=true`` activates the Redis-backed delta-sync "
+"``AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true`` activates the Redis-backed delta-sync "
 "mechanism that propagates prefix-cache state across replicas. Without "
 "this flag, the gateway connects to Redis for other purposes (e.g. rate "
 "limiting) but **does not** synchronize prefix-cache routing state between"
 " pods, so multi-replica ``prefix-cache`` routing will still produce "
 "inconsistent decisions."
 msgstr ""
-"**启用跨副本状态同步** — 设置 ``AIBRIX_STATESYNC_ENABLED=true`` 会启用基于 Redis "
+"**启用跨副本状态同步** — 设置 ``AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true`` 会启用基于 Redis "
 "的增量同步机制，在副本间传播 prefix-cache 状态。没有该标志时，网关仍会为其他用途（例如限流）连接 Redis，但 **不会** 在 "
 "Pod 之间同步 prefix-cache 路由状态，因此多副本 ``prefix-cache`` 路由仍会产生不一致的决策。"
 
@@ -624,15 +624,19 @@ msgstr ""
 
 #: ../../source/production/gateway.rst:399
 msgid ""
-"``AIBRIX_STATESYNC_ENABLED`` defaults to ``false``. It must be explicitly"
+"``AIBRIX_PREFIX_CACHE_SYNC_ENABLED`` defaults to ``false``. It must be explicitly"
 " set to ``true`` for cross-replica state sync to activate. Omitting this "
 "flag is the most common cause of inconsistent ``prefix-cache`` routing "
 "when scaling the gateway plugin beyond one replica."
 msgstr ""
-"``AIBRIX_STATESYNC_ENABLED`` 默认为 ``false`` 。必须显式设置为 ``true`` "
+"``AIBRIX_PREFIX_CACHE_SYNC_ENABLED`` 默认为 ``false`` 。必须显式设置为 ``true`` "
 "才会启用跨副本状态同步。将网关插件扩展到多个副本时，漏设该标志是 ``prefix-cache`` 路由不一致最常见的原因。"
 
-#: ../../source/production/gateway.rst:404
+#: ../../source/production/gateway.rst:414
+msgid "Set ``AIBRIX_PREFIX_CACHE_SYNC_PERIOD`` to change the default sync interval of ``10s``."
+msgstr "设置 ``AIBRIX_PREFIX_CACHE_SYNC_PERIOD`` 可更改默认的 ``10s`` 同步间隔。"
+
+#: ../../source/production/gateway.rst:416
 msgid "Sizing Redis"
 msgstr "为 Redis 规划容量"
 

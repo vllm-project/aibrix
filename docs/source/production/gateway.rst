@@ -94,7 +94,7 @@ propagation delay, and polls every 2 seconds. When enabled, the chart sets
 ``--graceful-shutdown-timeout`` from ``grpcDrainTimeoutSeconds`` (30 seconds by
 default). Set ``terminationGracePeriodSeconds`` to at least ``timeoutSeconds +
 grpcDrainTimeoutSeconds + 10``. The 10-second cleanup reserve is a minimum:
-with ``AIBRIX_STATESYNC_ENABLED=true``, state synchronization alone can wait up
+with ``AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true``, state synchronization alone can wait up
 to 90 seconds, while HTTP shutdown and the OpenTelemetry flush can each take
 another 5 seconds. Increase the Pod grace period to cover the enabled services.
 
@@ -382,7 +382,7 @@ Two settings must both be configured:
    startup. If the variable is unset or Redis is unreachable, each replica operates with
    in-process state only, which causes inconsistent routing across pods.
 
-2. **Enable cross-replica state sync** — setting ``AIBRIX_STATESYNC_ENABLED=true`` activates
+2. **Enable cross-replica state sync** — setting ``AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true`` activates
    the Redis-backed delta-sync mechanism that propagates prefix-cache state across replicas.
    Without this flag, the gateway connects to Redis for other purposes (e.g. rate limiting)
    but **does not** synchronize prefix-cache routing state between pods, so multi-replica
@@ -399,16 +399,19 @@ Enable both by updating your ``values.yaml`` override:
           port: 6379
       container:
         envs:
-          AIBRIX_STATESYNC_ENABLED: "true"
+          AIBRIX_PREFIX_CACHE_SYNC_ENABLED: "true"
+          AIBRIX_PREFIX_CACHE_SYNC_PERIOD: "10s"
 
 The Helm chart sets ``REDIS_HOST`` automatically from ``gatewayPlugin.dependencies.redis.host``,
 defaulting to ``<release-name>-redis-master`` when the field is empty. For an external Redis
 cluster, set ``host`` to the service hostname or IP of your Redis endpoint.
 
 .. note::
-    ``AIBRIX_STATESYNC_ENABLED`` defaults to ``false``. It must be explicitly set to ``true``
+    ``AIBRIX_PREFIX_CACHE_SYNC_ENABLED`` defaults to ``false``. It must be explicitly set to ``true``
     for cross-replica state sync to activate. Omitting this flag is the most common cause of
     inconsistent ``prefix-cache`` routing when scaling the gateway plugin beyond one replica.
+
+    Set ``AIBRIX_PREFIX_CACHE_SYNC_PERIOD`` to change the default sync interval of ``10s``.
 
 Sizing Redis
 ~~~~~~~~~~~~

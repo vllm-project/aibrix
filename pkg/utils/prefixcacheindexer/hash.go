@@ -21,7 +21,6 @@ import (
 	"math/rand"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/cespare/xxhash/v2"
@@ -37,7 +36,7 @@ const (
 	defaultPrefixCacheEvictionDurationInMins = 20 // 20 minutes
 	defaultPrefixCacheHashSeed               = uint64(0)
 	envPrefixCacheHashSeed                   = "AIBRIX_PREFIX_CACHE_HASH_SEED"
-	envStateSyncEnabled                      = "AIBRIX_STATESYNC_ENABLED"
+	envPrefixCacheSyncEnabled                = "AIBRIX_PREFIX_CACHE_SYNC_ENABLED"
 )
 
 var (
@@ -60,14 +59,11 @@ func GetSharedPrefixHashTable() *PrefixHashTable {
 }
 
 type PrefixHashTable struct {
-	mu       sync.RWMutex
-	seed     uint64
-	store    lrustore.Store[uint64, Block]
-	dirtyIds map[string]uint64 // block hash as string -> dirtySeq of its last change, for delta sync
-	dirtySeq uint64
-	// deltaSeq is dirtySeq as of the last GetDeltaForSync. It is written under
-	// the read lock, so it must be atomic.
-	deltaSeq atomic.Uint64
+	mu          sync.RWMutex
+	seed        uint64
+	store       lrustore.Store[uint64, Block]
+	dirtyBlocks map[uint64]uint64 // block hash -> sequence of the last local change
+	dirtySeq    uint64
 	// now is the clock for pod access times; tests replace it.
 	now func() time.Time
 }
@@ -80,16 +76,19 @@ func randomPrefixCacheHashSeed() uint64 {
 	return rand.New(rand.NewSource(time.Now().UnixNano())).Uint64()
 }
 
-func prefixCacheHashSeed() uint64 {
-	stateSyncEnabled := utils.LoadEnvBool(envStateSyncEnabled, false)
+// SyncEnabled controls both the gateway sync worker and the shared hash seed.
+func SyncEnabled() bool {
+	return utils.LoadEnvBool(envPrefixCacheSyncEnabled, false)
+}
 
+func prefixCacheHashSeed(syncEnabled bool) uint64 {
 	seedStr, ok := utils.LookupEnv(envPrefixCacheHashSeed)
 	if ok && seedStr != "" {
 		seed, err := strconv.ParseUint(seedStr, 10, 64)
 		if err != nil {
-			if stateSyncEnabled {
-				klog.Warningf("invalid %s=%q with %s=true, using default %d: %v",
-					envPrefixCacheHashSeed, seedStr, envStateSyncEnabled, defaultPrefixCacheHashSeed, err)
+			if syncEnabled {
+				klog.Warningf("invalid %s=%q with prefix cache sync enabled, using default %d: %v",
+					envPrefixCacheHashSeed, seedStr, defaultPrefixCacheHashSeed, err)
 				return defaultPrefixCacheHashSeed
 			}
 			klog.Warningf("invalid %s=%q, using random seed: %v", envPrefixCacheHashSeed, seedStr, err)
@@ -98,17 +97,18 @@ func prefixCacheHashSeed() uint64 {
 		return seed
 	}
 
-	if stateSyncEnabled {
+	if syncEnabled {
 		return defaultPrefixCacheHashSeed
 	}
 	return randomPrefixCacheHashSeed()
 }
 
 func NewPrefixHashTable() *PrefixHashTable {
-	seed := prefixCacheHashSeed()
+	syncEnabled := SyncEnabled()
+	seed := prefixCacheHashSeed(syncEnabled)
 	klog.InfoS("prefix_cache_hash_table_configurations",
 		"prefix_cache_hash_seed", seed,
-		"statesync_enabled", utils.LoadEnvBool(envStateSyncEnabled, false),
+		"prefix_cache_sync_enabled", syncEnabled,
 		"prefix_cache_block_number", prefixCacheBlockNumber,
 		"prefix_cache_block_size", prefixCacheBlockSize,
 		"prefix_cache_block_eviction_interval_seconds", prefixCacheEvictionInterval,
@@ -121,14 +121,12 @@ func NewPrefixHashTable() *PrefixHashTable {
 	return instance
 }
 
-// EnableDeltaSync initializes dirty-set tracking so GetDeltaForSync/ClearDirtyForSync
-// can be used. Call this once before registering with statesync.Manager. It is safe
-// to call multiple times; subsequent calls are no-ops.
+// EnableDeltaSync starts tracking local changes. Repeated calls preserve pending updates.
 func (c *PrefixHashTable) EnableDeltaSync() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.dirtyIds == nil {
-		c.dirtyIds = make(map[string]uint64)
+	if c.dirtyBlocks == nil {
+		c.dirtyBlocks = make(map[uint64]uint64)
 	}
 }
 
@@ -233,9 +231,9 @@ func (c *PrefixHashTable) AddPrefix(prefixHashes []uint64, model, pod string) {
 		}
 
 		c.store.Put(prefixHash, block)
-		if c.dirtyIds != nil {
+		if c.dirtyBlocks != nil {
 			c.dirtySeq++
-			c.dirtyIds[strconv.FormatUint(prefixHash, 10)] = c.dirtySeq
+			c.dirtyBlocks[prefixHash] = c.dirtySeq
 		}
 	}
 }

@@ -40,9 +40,9 @@ import (
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 )
 
-// prefixCacheWarmUpDelay must exceed two full statesync periods so that all
+// prefixCacheWarmUpDelay must exceed two full prefix cache sync periods so that all
 // gateway replicas have had time to push and pull prefix-cache state via Redis.
-// The E2E gateway sets AIBRIX_STATESYNC_SYNC_PERIOD=1s
+// The E2E gateway sets AIBRIX_PREFIX_CACHE_SYNC_PERIOD=1s
 // (config/test/gateway/vtc-test-env-patch.yaml); worst-case propagation is push (≤1s) +
 // pull on the peer (≤1s) plus jitter, so 5s gives a comfortable buffer.
 const prefixCacheWarmUpDelay = 5 * time.Second
@@ -106,7 +106,7 @@ func TestMultiTurnConversation(t *testing.T) {
 	client := createOpenAIClientWithRoutingStrategy(gatewayURL, apiKey, "prefix-cache", option.WithResponseInto(&dst))
 
 	t.Logf("starting multi-turn prefix-cache test (%d turns, warm-up delay %s — waiting for all gateway replicas to sync)", 5, prefixCacheWarmUpDelay)
-	t.Logf("debug gateway logs: kubectl logs -n aibrix-system -l app=gateway-plugins --prefix -f | grep -E 'prefixcache|statesync'")
+	t.Logf("debug gateway logs: kubectl logs -n aibrix-system -l app=gateway-plugins --prefix -f | grep -E 'prefixcache|prefix cache sync'")
 
 	for i := 1; i <= 5; i++ {
 		input := fmt.Sprintf("Ensure test message is longer than 128 bytes!! This is test %d for multiturn conversation!! 这是多轮对话测试!! Have a good day!!", i)
