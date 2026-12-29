@@ -266,6 +266,9 @@ func parseRequestBody(routingCtx *types.RoutingContext, requestID string, body [
 
 	if multipart {
 		model, stream, errRes := parseMultipartFormDataWithModel(requestID, requestPath, routingCtx.ReqHeaders[contentTypeKey], body, headerModel)
+		if errRes == nil && headerModel != "" && model != "" && model != headerModel {
+			errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "model header does not match request model", "", "model", HeaderErrorRequestBodyProcessing, "true")
+		}
 		// cache_salt is a field of JSON bodies only
 		return model, stream, requestBodyMeta{cacheSalt: noCacheSalt}, errRes
 	}
@@ -273,6 +276,9 @@ func parseRequestBody(routingCtx *types.RoutingContext, requestID string, body [
 	// Use existing JSON validation for other endpoints
 	model, stream, meta, errRes := validateRequestBodyWithMeta(requestID, requestPath, body, user)
 	if model != "" || headerModel == "" {
+		if errRes == nil && headerModel != "" && model != "" && model != headerModel {
+			errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "model header does not match request model", "", "model", HeaderErrorRequestBodyProcessing, "true")
+		}
 		return model, stream, meta, errRes
 	}
 	if !meta.unknownPath {

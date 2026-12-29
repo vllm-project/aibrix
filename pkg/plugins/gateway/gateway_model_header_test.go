@@ -254,3 +254,20 @@ func TestHandleRequestBody_VideosRequireMultipartEvenWithModelHeader(t *testing.
 		})
 	}
 }
+
+// A request whose model header and body/form disagree must be rejected so gateway accounting
+// and Envoy route selection cannot target different models.
+func TestHandleRequestBody_ModelHeaderMismatchIsRejected(t *testing.T) {
+	const form = "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ntts-1\r\n--B--\r\n"
+	for name, tt := range map[string]struct{ path, body, contentType string }{
+		"JSON":      {PathChatCompletions, `{"model":"tts-1","messages":[{"role":"user","content":"hi"}]}`, "application/json"},
+		"multipart": {PathAudioTranscriptions, form, "multipart/form-data; boundary=B"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, _ := newVoicesServer(t)
+			resp, _, _ := sendWithModelHeader(t, server, tt.path, tt.body, "other-model", utils.User{},
+				&configPb.HeaderValue{Key: contentTypeKey, RawValue: []byte(tt.contentType)})
+			assert.Equal(t, envoyTypePb.StatusCode_BadRequest, rejectionCode(resp))
+		})
+	}
+}
