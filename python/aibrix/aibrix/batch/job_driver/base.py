@@ -1927,6 +1927,8 @@ class BaseJobDriver:
                     final=True,
                 )
 
+        # Surface sync failures even if the feeder is no longer being advanced.
+        _raise_sync_error()
         reloaded_job = await self._progress_manager.get_job(job_id)
         if reloaded_job is None:
             raise RuntimeError(f"Job metadata missing for {job_id}")
