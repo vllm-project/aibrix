@@ -304,6 +304,50 @@ func TestSharedPrefixSurvivesTurnover(t *testing.T) {
 	}
 }
 
+func TestSharedPrefixSurvivesUnevenBatches(t *testing.T) {
+	t.Setenv(envPrefixCacheSyncEnabled, "true")
+	setBlockNumber(t, 10)
+	writer, now := newSyncTable(t)
+	peer, peerNow := newSyncTable(t)
+	tokens := make([]byte, 2*BlockSize())
+
+	// The first batch inserts four blocks, just below the refresh threshold.
+	// The second crosses it mid-batch and would evict the shared first block.
+	for _, requests := range []int{3, 7} {
+		for i := 0; i < requests; i++ {
+			tokens[len(tokens)-1]++
+			writer.AddPrefix(writer.GetPrefixHashes(tokens), "m", "p")
+			*now = now.Add(time.Second)
+		}
+		*peerNow = *now
+		sent := 0
+		for _, u := range writer.DrainUpdates() {
+			sent += len(u.Hashes)
+			peer.ApplyRemote(u)
+		}
+		matches, _ := peer.MatchPrefix(tokens, "m", map[string]struct{}{"p": {}})
+		require.Equal(t, 100, matches["p"], "after %d requests in the batch", requests)
+		require.Equal(t, requests+1, sent, "send the shared block once per batch")
+	}
+}
+
+func TestSharedPrefixSurvivesOneLargeRequest(t *testing.T) {
+	setBlockNumber(t, 10)
+	writer, now := newSyncTable(t)
+	peer, peerNow := newSyncTable(t)
+	// The second request alone can take the table from below half full
+	// to evicting the first block. There is no later access to refresh it.
+	for _, hashes := range [][]uint64{{1, 2, 3, 4}, {1, 5, 6, 7, 8, 9, 10, 11}} {
+		writer.AddPrefix(hashes, "m", "p")
+		for _, u := range writer.DrainUpdates() {
+			peer.ApplyRemote(u)
+		}
+		require.Equal(t, []string{"p"}, podsOf(t, peer, 1, "m"))
+		*now = now.Add(time.Second)
+		*peerNow = *now
+	}
+}
+
 func TestDroppedRetryCanBeQueuedOnNextAccess(t *testing.T) {
 	setBlockNumber(t, 8)
 	table, now := newSyncTable(t)

@@ -201,7 +201,7 @@ func (c *PrefixHashTable) AddPrefix(prefixHashes []uint64, model, pod string) {
 
 	now := c.now().UnixNano()
 	staleBefore := now - int64(prefixCacheEvictionDuration)
-	seen := c.pending.begin(now)
+	seen := c.pending.begin(now, len(prefixHashes))
 	var publish []uint64
 	for _, prefixHash := range prefixHashes {
 		block, blockPods := c.blockPods(prefixHash, model, staleBefore)

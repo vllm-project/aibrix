@@ -67,14 +67,21 @@ type pendingUpdates struct {
 
 // Keep grouping accesses within a batch, but don't round a new batch back to
 // the previous one's timestamp. A peer treats equal timestamps as duplicates.
-func (p *pendingUpdates) begin(now int64) int64 {
+func (p *pendingUpdates) begin(now int64, blocks int) int64 {
 	if p == nil {
 		return 0
 	}
 	if p.count == 0 {
 		p.firstSeen = now
-		if p.insertions >= max(1, p.limit/2) {
-			p.refreshBefore = now
+	}
+	// Check every request, even mid-batch. A single large request can skip
+	// past half a table and evict an ancestor before its next access.
+	if p.insertions >= max(1, p.limit/2) || p.insertions+blocks > p.limit {
+		// Only refresh prefixes older than this batch to avoid duplicates.
+		p.refreshBefore = max(p.refreshBefore, p.firstSeen)
+		// An early entry in this batch may still be displaced by its tail.
+		// Start counting again only once the batch has drained.
+		if p.count == 0 {
 			p.insertions = 0
 		}
 	}
