@@ -130,7 +130,8 @@ async def test_on_prepared_unsuspends_the_job():
     patched = {}
 
     class _BatchApi:
-        def patch_namespaced_job(self, name, namespace, body):
+        def patch_namespaced_job(self, name, namespace, body, *, _request_timeout):
+            assert _request_timeout == (5, 10)
             patched["name"] = name
             patched["namespace"] = namespace
             patched["body"] = body

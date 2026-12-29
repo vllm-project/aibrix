@@ -52,6 +52,7 @@ from aibrix.batch.job_entity import (
     BatchJobErrorCode,
 )
 from aibrix.batch.manifest import JobManifestRenderer
+from aibrix.config import DEFAULT_K8S_REQUEST_TIMEOUT
 from aibrix.context import InfrastructureContext
 from aibrix.logger import init_logger
 
@@ -155,6 +156,7 @@ class K8sJobRuntime(RuntimeBase):
         self._active_handle = handle
         await asyncio.to_thread(
             self._batch_v1_api.create_namespaced_job,
+            _request_timeout=DEFAULT_K8S_REQUEST_TIMEOUT,
             namespace=handle.namespace,
             body=manifest,
         )
@@ -170,6 +172,7 @@ class K8sJobRuntime(RuntimeBase):
         patched here."""
         await asyncio.to_thread(
             self._batch_v1_api.patch_namespaced_job,
+            _request_timeout=DEFAULT_K8S_REQUEST_TIMEOUT,
             name=handle.job_name,
             namespace=handle.namespace,
             body={"spec": {"suspend": False}},
@@ -180,15 +183,22 @@ class K8sJobRuntime(RuntimeBase):
         CancelledError on deletion, TimeoutError on deadline."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._done_timeout
-        while True:
+        while (remaining := deadline - loop.time()) > 0:
             if self._stop_requested.is_set():
                 raise asyncio.CancelledError("k8s job deleted")
             try:
-                k8s_job = await asyncio.to_thread(
-                    self._batch_v1_api.read_namespaced_job_status,
-                    name=handle.job_name,
-                    namespace=handle.namespace,
+                # Client retries can outlast the remaining polling budget.
+                k8s_job = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        self._batch_v1_api.read_namespaced_job_status,
+                        _request_timeout=DEFAULT_K8S_REQUEST_TIMEOUT,
+                        name=handle.job_name,
+                        namespace=handle.namespace,
+                    ),
+                    timeout=remaining,
                 )
+            except asyncio.TimeoutError:
+                break
             except ApiException as exc:
                 if exc.status == 404:
                     # Deleted out from under us — treat as a cancellation.
@@ -201,9 +211,8 @@ class K8sJobRuntime(RuntimeBase):
                     reason=getattr(cond, "reason", "") or cond.type,
                     message=getattr(cond, "message", "") or "",
                 )
-            if loop.time() >= deadline:
-                raise TimeoutError(f"k8s job {handle.job_name} did not finish in time")
-            await asyncio.sleep(self._poll_interval)
+            await asyncio.sleep(min(self._poll_interval, deadline - loop.time()))
+        raise TimeoutError(f"k8s job {handle.job_name} did not finish in time")
 
     # ── self-hosting driver hooks ────────────────────────────────────────
 
@@ -236,6 +245,7 @@ class K8sJobRuntime(RuntimeBase):
         try:
             await asyncio.to_thread(
                 self._batch_v1_api.delete_namespaced_job,
+                _request_timeout=DEFAULT_K8S_REQUEST_TIMEOUT,
                 name=handle.job_name,
                 namespace=handle.namespace,
                 propagation_policy="Foreground",

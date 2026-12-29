@@ -47,6 +47,7 @@ from aibrix.batch.job_entity import (
     ResourceDetail,
 )
 from aibrix.batch.manifest import DeploymentManifestRenderer
+from aibrix.config import DEFAULT_K8S_REQUEST_TIMEOUT
 from aibrix.context import InfrastructureContext
 from aibrix.logger import init_logger
 
@@ -245,6 +246,7 @@ class DeploymentRuntime(RuntimeBase):
         try:
             await asyncio.to_thread(
                 self._apps_v1_api.read_namespaced_deployment_status,
+                _request_timeout=DEFAULT_K8S_REQUEST_TIMEOUT,
                 name=handle.deployment_name,
                 namespace=handle.namespace,
             )
@@ -350,6 +352,7 @@ class DeploymentRuntime(RuntimeBase):
         try:
             await asyncio.to_thread(
                 self._apps_v1_api.create_namespaced_deployment,
+                _request_timeout=DEFAULT_K8S_REQUEST_TIMEOUT,
                 namespace=namespace,
                 body=deployment,
             )
@@ -365,6 +368,7 @@ class DeploymentRuntime(RuntimeBase):
         try:
             await asyncio.to_thread(
                 self._core_v1_api.create_namespaced_service,
+                _request_timeout=DEFAULT_K8S_REQUEST_TIMEOUT,
                 namespace=namespace,
                 body=service,
             )
@@ -378,16 +382,24 @@ class DeploymentRuntime(RuntimeBase):
     async def _wait_for_deployment_ready(
         self, namespace: str, deployment_name: str, replicas: int
     ) -> None:
-        deadline = asyncio.get_running_loop().time() + self._ready_timeout_seconds
-        while True:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._ready_timeout_seconds
+        waiting_for = "become ready"
+        while (remaining := deadline - loop.time()) > 0:
             if self._stop_requested.is_set():
                 raise asyncio.CancelledError
             try:
-                deployment = await asyncio.to_thread(
-                    self._apps_v1_api.read_namespaced_deployment_status,
-                    name=deployment_name,
-                    namespace=namespace,
+                deployment = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        self._apps_v1_api.read_namespaced_deployment_status,
+                        _request_timeout=DEFAULT_K8S_REQUEST_TIMEOUT,
+                        name=deployment_name,
+                        namespace=namespace,
+                    ),
+                    timeout=remaining,
                 )
+            except asyncio.TimeoutError:
+                break
             except ApiException as ex:
                 if ex.status != 404:
                     raise RuntimeError(
@@ -400,21 +412,15 @@ class DeploymentRuntime(RuntimeBase):
                     namespace=namespace,
                     job_id=self._active_job_id,
                 )  # type: ignore[call-arg]
-                if asyncio.get_running_loop().time() >= deadline:
-                    raise TimeoutError(
-                        f"Timed out waiting for deployment '{deployment_name}' "
-                        "to appear"
-                    ) from ex
-                await asyncio.sleep(1)
-                continue
-            available = deployment.status.available_replicas or 0
-            if available >= replicas:
-                return
-            if asyncio.get_running_loop().time() >= deadline:
-                raise TimeoutError(
-                    f"Timed out waiting for deployment '{deployment_name}' to become ready"
-                )
-            await asyncio.sleep(1)
+                waiting_for = "appear"
+            else:
+                if (deployment.status.available_replicas or 0) >= replicas:
+                    return
+                waiting_for = "become ready"
+            await asyncio.sleep(min(1, deadline - loop.time()))
+        raise TimeoutError(
+            f"Timed out waiting for deployment '{deployment_name}' to {waiting_for}"
+        )
 
     async def _teardown_runtime(self, handle: DeploymentHandle) -> None:
         await self._delete_service(handle.namespace, handle.service_name)
@@ -424,6 +430,7 @@ class DeploymentRuntime(RuntimeBase):
         try:
             await asyncio.to_thread(
                 self._core_v1_api.delete_namespaced_service,
+                _request_timeout=DEFAULT_K8S_REQUEST_TIMEOUT,
                 name=service_name,
                 namespace=namespace,
             )
@@ -435,6 +442,7 @@ class DeploymentRuntime(RuntimeBase):
         try:
             await asyncio.to_thread(
                 self._apps_v1_api.delete_namespaced_deployment,
+                _request_timeout=DEFAULT_K8S_REQUEST_TIMEOUT,
                 name=deployment_name,
                 namespace=namespace,
             )

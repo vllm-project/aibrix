@@ -37,6 +37,7 @@ from typing import Any, List, Optional, Sequence, Union
 from aibrix.batch.client.channel import Channel, HttpChannel
 from aibrix.batch.client.errors import InferenceError, InferenceErrorCode
 from aibrix.batch.client.source import CapacitySignal
+from aibrix.config import DEFAULT_K8S_REQUEST_TIMEOUT
 from aibrix.logger import init_logger
 
 logger = init_logger(__name__)
@@ -82,6 +83,7 @@ class K8sEndpointSliceDiscovery:
         result = self._api.list_namespaced_endpoint_slice(
             namespace=self._namespace,
             label_selector=label_selector,
+            _request_timeout=DEFAULT_K8S_REQUEST_TIMEOUT,
         )
         slices = list(getattr(result, "items", []) or [])
         endpoints: List[K8sDiscoveredEndpoint] = []

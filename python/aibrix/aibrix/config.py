@@ -36,6 +36,10 @@ class AIBrixSettings(BaseSettings):
     LOG_FORMAT: str = "%(asctime)s - %(filename)s:%(lineno)d - %(funcName)s - %(levelname)s - %(message)s"
 
 
+# Per-attempt (connect, read) timeouts in seconds. Cancelling an asyncio
+# waiter alone cannot stop a Kubernetes client request running in a thread.
+DEFAULT_K8S_REQUEST_TIMEOUT = (5, 10)
+
 DEFAULT_METRIC_COLLECTOR_TIMEOUT = 1
 """
 DOWNLOAD CACHE DIR would be like:

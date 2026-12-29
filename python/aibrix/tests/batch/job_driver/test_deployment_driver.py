@@ -158,13 +158,19 @@ class FakeAppsV1Api:
         self.created: list[tuple[str, dict]] = []
         self.deleted: list[tuple[str, str]] = []
 
-    def create_namespaced_deployment(self, namespace: str, body: dict):
+    def create_namespaced_deployment(
+        self, namespace: str, body: dict, *, _request_timeout
+    ):
         self.created.append((namespace, body))
 
-    def read_namespaced_deployment_status(self, name: str, namespace: str):
+    def read_namespaced_deployment_status(
+        self, name: str, namespace: str, *, _request_timeout
+    ):
         return SimpleNamespace(status=SimpleNamespace(available_replicas=1))
 
-    def delete_namespaced_deployment(self, name: str, namespace: str):
+    def delete_namespaced_deployment(
+        self, name: str, namespace: str, *, _request_timeout
+    ):
         self.deleted.append((namespace, name))
 
 
@@ -173,13 +179,15 @@ class FakeCoreV1Api:
         self.created: list[tuple[str, dict]] = []
         self.deleted: list[tuple[str, str]] = []
 
-    def create_namespaced_service(self, namespace: str, body: dict):
+    def create_namespaced_service(
+        self, namespace: str, body: dict, *, _request_timeout
+    ):
         self.created.append((namespace, body))
 
     def read_namespaced_service(self, name: str, namespace: str):
         return SimpleNamespace(metadata=SimpleNamespace(name=name, namespace=namespace))
 
-    def delete_namespaced_service(self, name: str, namespace: str):
+    def delete_namespaced_service(self, name: str, namespace: str, *, _request_timeout):
         self.deleted.append((namespace, name))
 
 
@@ -302,7 +310,9 @@ class FakeDiscoveryV1Api:
         self.slices = slices or []
         self.calls = []
 
-    def list_namespaced_endpoint_slice(self, namespace: str, label_selector: str):
+    def list_namespaced_endpoint_slice(
+        self, namespace: str, label_selector: str, *, _request_timeout
+    ):
         self.calls.append((namespace, label_selector))
         return SimpleNamespace(items=self.slices)
 
