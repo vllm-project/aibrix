@@ -1,0 +1,14 @@
+suite: Removed crd and certmanager values
+templates:
+  - "templates/webhook/webhooks.yaml"
+tests:
+  - it: still renders when an older values file sets crd and certmanager
+    set:
+      crd:
+        enable: false
+        keep: true
+      certmanager:
+        enable: true
+    asserts:
+      - hasDocuments:
+          count: 2
