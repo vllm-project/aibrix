@@ -220,7 +220,8 @@ What the sample is doing, section by section:
   provides the liveness and readiness probes for the pod. See :doc:`runtime`.
 * The **Service** selects pods by ``model.aibrix.ai/name`` and carries the
   ``prometheus-discovery: "true"`` label so metrics are scraped.
-* The **HTTPRoute** attaches the model to the AIBrix gateway by matching the ``model``
+* The ``model.aibrix.ai/name`` and ``model.aibrix.ai/port`` labels on the fleet make AIBrix
+  create the **HTTPRoute** that attaches the model to the gateway by matching the ``model``
   header. This is the same route shape used for single-pod deployments; see
   :doc:`../../production/gateway`.
 
