@@ -1,6 +1,0 @@
-nameReference:
-  - kind: ConfigMap
-    version: v1
-    fieldSpecs:
-      - kind: StormService
-        path: spec/template/spec/roles/template/spec/volumes/configMap/name

@@ -1,0 +1,269 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: qwen2-5-omni-nixl-k4gbf9m468
+  namespace: default
+data:
+  deploy.yaml: |
+    base_config: /usr/local/lib/python3.12/dist-packages/vllm_omni/deploy/qwen2_5_omni.yaml
+    async_chunk: false
+
+    connectors:
+      nixl:
+        name: NixlConnector
+        extra:
+          host: auto
+          zmq_port: 50061
+          backends: [UCX]
+
+    stages:
+      - stage_id: 0
+        output_connectors:
+          to_stage_1: nixl
+      - stage_id: 1
+        enforce_eager: true
+        input_connectors:
+          from_stage_0: nixl
+        output_connectors:
+          to_stage_2: nixl
+      - stage_id: 2
+        input_connectors:
+          from_stage_1: nixl
+---
+apiVersion: orchestration.aibrix.ai/v1alpha1
+kind: StormService
+metadata:
+  name: qwen2-5-omni-stages
+  namespace: default
+  labels:
+    model.aibrix.ai/name: qwen2-5-omni-3b
+  annotations:
+    stormservice.orchestration.aibrix.ai/role-services: |
+      [
+        {"role":"thinker","name":"master","port":26000,"targetPort":"master","publishNotReadyAddresses":true},
+        {"role":"thinker","name":"http","port":8000,"targetPort":"http","gateway":true}
+      ]
+spec:
+  mode: Pooled
+  replicas: 1
+  selector:
+    matchLabels:
+      app: qwen2-5-omni-stages
+  template:
+    metadata:
+      labels:
+        app: qwen2-5-omni-stages
+    spec:
+      roles:
+
+        # Stage 0
+        - name: thinker
+          replicas: 1
+          template:
+            metadata:
+              labels:
+                app: qwen2-5-omni-stages
+                model.aibrix.ai/name: qwen2-5-omni-3b
+                model.aibrix.ai/port: '8000'
+            spec:
+              affinity:
+                podAntiAffinity:
+                  requiredDuringSchedulingIgnoredDuringExecution:
+                    - labelSelector:
+                        matchLabels:
+                          app: qwen2-5-omni-stages
+                      topologyKey: kubernetes.io/hostname
+              containers:
+                - name: omni
+                  image: vllm/vllm-omni:v0.34.0@sha256:9ebe23bf849e2cc2c0d474db6fbb964ca81ba0cee912b8c21b4bd38b5d1c0791
+                  command:
+                    - vllm
+                    - serve
+                    - Qwen/Qwen2.5-Omni-3B
+                  args:
+                    - --omni
+                    - --revision=f75b40e3da2003cdd6e1829b1f420ca70797c34e
+                    - --stage-id=0
+                    - --omni-master-address=$(POD_IP)
+                    - --omni-master-port=26000
+                    - --host=0.0.0.0
+                    - --port=8000
+                    - --served-model-name=qwen2-5-omni-3b
+                    - --init-timeout=1800
+                    - --stage-init-timeout=900
+                    - --stage-overrides={"0":{"devices":"0","gpu_memory_utilization":0.40,"max_model_len":4096,"max_num_batched_tokens":4096}}
+                    - --deploy-config=/config/deploy.yaml
+                  env:
+                    - name: POD_IP
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: status.podIP
+                    - name: VLLM_HOST_IP
+                      value: $(POD_IP)
+                    - name: UCX_TLS
+                      value: tcp,self,cuda_copy
+                  ports:
+                    - containerPort: 8000
+                      name: http
+                    - containerPort: 26000
+                      name: master
+                  resources:
+                    limits:
+                      nvidia.com/gpu: '1'
+                  volumeMounts:
+                    - mountPath: /config
+                      name: deploy
+                      readOnly: true
+                    - mountPath: /dev/shm
+                      name: shm
+                  readinessProbe:
+                    httpGet:
+                      path: /health
+                      port: http
+                    periodSeconds: 5
+                  startupProbe:
+                    failureThreshold: 360
+                    httpGet:
+                      path: /health
+                      port: http
+                    periodSeconds: 5
+              volumes:
+                - name: deploy
+                  configMap:
+                    name: qwen2-5-omni-nixl-k4gbf9m468
+                - name: shm
+                  emptyDir:
+                    medium: Memory
+                    sizeLimit: 8Gi
+
+        # Stage 1
+        - name: talker
+          replicas: 1
+          template:
+            metadata:
+              labels:
+                app: qwen2-5-omni-stages
+            spec:
+              affinity:
+                podAntiAffinity:
+                  requiredDuringSchedulingIgnoredDuringExecution:
+                    - labelSelector:
+                        matchLabels:
+                          app: qwen2-5-omni-stages
+                      topologyKey: kubernetes.io/hostname
+              initContainers:
+                - name: wait-for-master
+                  image: busybox:1.37.0
+                  command:
+                    - sh
+                    - -ec
+                    - until nc -w 2 qwen2-5-omni-stages-thinker-master 26000 </dev/null; do sleep 2; done
+              containers:
+                - name: omni
+                  image: vllm/vllm-omni:v0.34.0@sha256:9ebe23bf849e2cc2c0d474db6fbb964ca81ba0cee912b8c21b4bd38b5d1c0791
+                  command:
+                    - vllm
+                    - serve
+                    - Qwen/Qwen2.5-Omni-3B
+                  args:
+                    - --omni
+                    - --revision=f75b40e3da2003cdd6e1829b1f420ca70797c34e
+                    - --headless
+                    - --stage-id=1
+                    - --omni-master-address=qwen2-5-omni-stages-thinker-master
+                    - --omni-master-port=26000
+                    - --stage-init-timeout=900
+                    - --stage-overrides={"1":{"devices":"0","gpu_memory_utilization":0.20,"max_model_len":4096,"max_num_batched_tokens":4096}}
+                    - --deploy-config=/config/deploy.yaml
+                  env:
+                    - name: POD_IP
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: status.podIP
+                    - name: VLLM_HOST_IP
+                      value: $(POD_IP)
+                    - name: UCX_TLS
+                      value: tcp,self,cuda_copy
+                  resources:
+                    limits:
+                      nvidia.com/gpu: '1'
+                  volumeMounts:
+                    - mountPath: /config
+                      name: deploy
+                      readOnly: true
+                    - mountPath: /dev/shm
+                      name: shm
+              volumes:
+                - name: deploy
+                  configMap:
+                    name: qwen2-5-omni-nixl-k4gbf9m468
+                - name: shm
+                  emptyDir:
+                    medium: Memory
+                    sizeLimit: 8Gi
+
+        # Stage 2
+        - name: code2wav
+          replicas: 1
+          template:
+            metadata:
+              labels:
+                app: qwen2-5-omni-stages
+            spec:
+              affinity:
+                podAntiAffinity:
+                  requiredDuringSchedulingIgnoredDuringExecution:
+                    - labelSelector:
+                        matchLabels:
+                          app: qwen2-5-omni-stages
+                      topologyKey: kubernetes.io/hostname
+              initContainers:
+                - name: wait-for-master
+                  image: busybox:1.37.0
+                  command:
+                    - sh
+                    - -ec
+                    - until nc -w 2 qwen2-5-omni-stages-thinker-master 26000 </dev/null; do sleep 2; done
+              containers:
+                - name: omni
+                  image: vllm/vllm-omni:v0.34.0@sha256:9ebe23bf849e2cc2c0d474db6fbb964ca81ba0cee912b8c21b4bd38b5d1c0791
+                  command:
+                    - vllm
+                    - serve
+                    - Qwen/Qwen2.5-Omni-3B
+                  args:
+                    - --omni
+                    - --revision=f75b40e3da2003cdd6e1829b1f420ca70797c34e
+                    - --headless
+                    - --stage-id=2
+                    - --omni-master-address=qwen2-5-omni-stages-thinker-master
+                    - --omni-master-port=26000
+                    - --stage-init-timeout=900
+                    - --stage-overrides={"2":{"devices":"0","gpu_memory_utilization":0.15,"max_num_batched_tokens":4096}}
+                    - --deploy-config=/config/deploy.yaml
+                  env:
+                    - name: POD_IP
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: status.podIP
+                    - name: VLLM_HOST_IP
+                      value: $(POD_IP)
+                    - name: UCX_TLS
+                      value: tcp,self,cuda_copy
+                  resources:
+                    limits:
+                      nvidia.com/gpu: '1'
+                  volumeMounts:
+                    - mountPath: /config
+                      name: deploy
+                      readOnly: true
+                    - mountPath: /dev/shm
+                      name: shm
+              volumes:
+                - name: deploy
+                  configMap:
+                    name: qwen2-5-omni-nixl-k4gbf9m468
+                - name: shm
+                  emptyDir:
+                    medium: Memory
+                    sizeLimit: 8Gi
