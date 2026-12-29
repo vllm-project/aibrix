@@ -202,19 +202,22 @@ func (c *PrefixHashTable) AddPrefix(prefixHashes []uint64, model, pod string) {
 	now := c.now().UnixNano()
 	staleBefore := now - int64(prefixCacheEvictionDuration)
 	seen := c.pending.begin(now, len(prefixHashes))
-	var publish []uint64
-	for _, prefixHash := range prefixHashes {
+	var group *pendingHashes
+	for i, prefixHash := range prefixHashes {
 		block, blockPods := c.blockPods(prefixHash, model, staleBefore)
 		access := blockPods[pod]
 		access.seen = now
-		if c.pending.wants(access, now, len(publish)) {
-			access.published = seen
-			publish = append(publish, prefixHash)
+		if c.pending.wants(access, now) {
+			if group == nil {
+				group = c.pending.group(model, pod, len(prefixHashes)-i)
+			}
+			if c.pending.queue(group, prefixHash, seen) {
+				access.published = seen
+			}
 		}
 		blockPods[pod] = access
 		c.store.Put(prefixHash, block)
 	}
-	c.pending.add(model, pod, seen, publish)
 }
 
 // blockPods returns the block, new if it is not cached, and its pods for model without the ones

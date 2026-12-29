@@ -72,6 +72,7 @@ func TestDrainUpdatesGroupsByModelPodAndTime(t *testing.T) {
 	start := *clock
 	table.AddPrefix([]uint64{1, 2}, "m", "a")
 	table.AddPrefix([]uint64{1}, "m", "b")
+	table.AddPrefix([]uint64{1}, "other", "a")
 	*clock = start.Add(pendingBucket - 1)
 	table.AddPrefix([]uint64{1, 2, 3}, "m", "a")
 	*clock = start.Add(pendingBucket)
@@ -80,6 +81,7 @@ func TestDrainUpdatesGroupsByModelPodAndTime(t *testing.T) {
 	assert.Equal(t, []PrefixUpdate{
 		{Model: "m", Pod: "a", Seen: start, Hashes: []uint64{1, 2, 3}},
 		{Model: "m", Pod: "b", Seen: start, Hashes: []uint64{1}},
+		{Model: "other", Pod: "a", Seen: start, Hashes: []uint64{1}},
 		{Model: "m", Pod: "a", Seen: start.Add(pendingBucket), Hashes: []uint64{4}},
 	}, table.DrainUpdates())
 	assert.Empty(t, table.DrainUpdates(), "drained updates are no longer pending")
@@ -302,6 +304,93 @@ func TestSharedPrefixSurvivesTurnover(t *testing.T) {
 		*now = now.Add(time.Second)
 		*peerNow = *now
 	}
+}
+
+func TestPendingHashesStayUnique(t *testing.T) {
+	t.Setenv(envPrefixCacheSyncEnabled, "true")
+	setBlockNumber(t, 10)
+	for _, scenario := range []string{"stream refresh", "concurrent update during retry", "long batch", "retry backoff"} {
+		t.Run(scenario, func(t *testing.T) {
+			writer, now := newSyncTable(t)
+			peer, peerNow := newSyncTable(t)
+			tokens := make([]byte, 8*BlockSize())
+			hashes := writer.GetPrefixHashes(tokens)
+
+			// Requeueing the first four hashes leaves room for only two new ones.
+			writer.AddPrefix(hashes[:4], "m", "p")
+			*now = now.Add(time.Second)
+			switch scenario {
+			case "stream refresh":
+				writer.RefreshOnNextAccess()
+			case "concurrent update during retry":
+				failed := writer.DrainUpdates()
+				writer.AddPrefix(hashes[4:5], "m", "p")
+				writer.RestoreUpdates(failed)
+			case "long batch":
+				*now = now.Add(refreshInterval())
+			case "retry backoff":
+				writer.RestoreUpdates(writer.DrainUpdates())
+				*now = now.Add(refreshInterval())
+			}
+			writer.AddPrefix(hashes, "m", "p")
+
+			*peerNow = *now
+			var sent []uint64
+			for _, u := range writer.DrainUpdates() {
+				sent = append(sent, u.Hashes...)
+				peer.ApplyRemote(u)
+			}
+			assert.ElementsMatch(t, hashes, sent)
+			matches, _ := peer.MatchPrefix(tokens, "m", map[string]struct{}{"p": {}})
+			assert.Equal(t, 100, matches["p"])
+		})
+	}
+}
+
+func TestRestoreKeepsNewerPendingAccessAtCapacity(t *testing.T) {
+	setBlockNumber(t, 3)
+	table, now := newSyncTable(t)
+	first := *now
+	table.AddPrefix([]uint64{1, 2}, "m", "p")
+	failed := table.DrainUpdates()
+
+	// A newer observation of hash 1 must not spend the last slot on retry.
+	*now = now.Add(refreshInterval())
+	table.AddPrefix([]uint64{1, 3}, "m", "p")
+	table.RestoreUpdates(failed)
+	assert.Equal(t, []PrefixUpdate{
+		{Model: "m", Pod: "p", Seen: first, Hashes: []uint64{2}},
+		{Model: "m", Pod: "p", Seen: *now, Hashes: []uint64{1, 3}},
+	}, table.DrainUpdates())
+}
+
+func TestPendingRefreshAtCapacity(t *testing.T) {
+	setBlockNumber(t, 3)
+	table, now := newSyncTable(t)
+	first := *now
+	table.AddPrefix([]uint64{1, 2, 3}, "m", "p")
+	*now = now.Add(refreshInterval())
+	table.AddPrefix([]uint64{2}, "m", "p")
+	assert.Equal(t, []PrefixUpdate{
+		{Model: "m", Pod: "p", Seen: first, Hashes: []uint64{1, 3}},
+		{Model: "m", Pod: "p", Seen: *now, Hashes: []uint64{2}},
+	}, table.DrainUpdates())
+}
+
+func TestStreamRefreshStillQueuesOlderHashes(t *testing.T) {
+	table, now := newSyncTable(t)
+	table.AddPrefix([]uint64{1}, "m", "p")
+	table.DrainUpdates()
+
+	*now = now.Add(time.Second)
+	table.AddPrefix([]uint64{2}, "m", "p")
+	*now = now.Add(time.Second)
+	table.RefreshOnNextAccess()
+	table.AddPrefix([]uint64{1, 2}, "m", "p")
+
+	updates := table.DrainUpdates()
+	require.Len(t, updates, 1)
+	assert.ElementsMatch(t, []uint64{1, 2}, updates[0].Hashes)
 }
 
 func TestSharedPrefixSurvivesUnevenBatches(t *testing.T) {

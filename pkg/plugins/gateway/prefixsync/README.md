@@ -15,8 +15,9 @@ synchronization and keeps its local index.
   while new suffixes enter the cache.
 - **Publishing** — each gateway publishes every `AIBRIX_PREFIX_CACHE_SYNC_PERIOD` (default
   `10s`, with jitter). Failed writes back off to one minute. The pending queue holds up to
-  `AIBRIX_PREFIX_CACHE_BLOCK_NUMBER` hashes. If a failed batch no longer fits, the gateway can
-  queue the discarded hashes on their next access.
+  `AIBRIX_PREFIX_CACHE_BLOCK_NUMBER` distinct (block, model, pod) combinations. Refreshes and
+  retries share a slot and keep the newest queued timestamp. If a failed batch no longer fits,
+  the gateway can queue the discarded hashes on their next access.
 - **Reading** — a separate loop waits on `XREAD` and applies other gateways' updates as they
   arrive. Each gateway keeps its own cursor in memory. New gateways replay the retained history.
 

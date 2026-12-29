@@ -46,17 +46,23 @@ func refreshInterval() time.Duration {
 	return min(time.Minute, prefixCacheEvictionDuration/4)
 }
 
-type updateKey struct {
+type holder struct {
 	model, pod string
-	bucket     int64 // start of the group, in Unix nanoseconds
+}
+
+// Keep insertion order for prefix chains, and one timestamp per hash even
+// when a refresh or a retry crosses a time bucket.
+type pendingHashes struct {
+	order []uint64
+	seen  map[uint64]int64
 }
 
 // pendingUpdates holds what peers have not been told yet, apart from the blocks themselves, so
 // local eviction cannot lose it. It is guarded by the table's lock.
 type pendingUpdates struct {
-	hashes map[updateKey][]uint64
-	count  int
-	limit  int
+	holders map[holder]*pendingHashes
+	count   int
+	limit   int
 
 	// New blocks on either gateway can evict a shared ancestor from a peer's LRU.
 	// After half a table of insertions, refresh older ancestors on their next access.
@@ -88,21 +94,43 @@ func (p *pendingUpdates) begin(now int64, blocks int) int64 {
 	return max(p.firstSeen, p.refreshBefore, now-now%int64(pendingBucket))
 }
 
-// wants reports whether an access at now should be published, given queued more hashes that the
-// caller is about to add. At the limit, such as during a long Redis outage, it declines, and the
-// block is offered again on its next access.
-func (p *pendingUpdates) wants(access podAccess, now int64, queued int) bool {
-	return p != nil && p.count+queued < p.limit &&
-		(access.published < p.refreshBefore || now-access.published >= int64(refreshInterval()))
+func (p *pendingUpdates) wants(access podAccess, now int64) bool {
+	return p != nil && (access.published < p.refreshBefore || now-access.published >= int64(refreshInterval()))
 }
 
-func (p *pendingUpdates) add(model, pod string, seen int64, hashes []uint64) {
-	if len(hashes) == 0 {
-		return
+// Look up the holder once per request, and only if it has updates to send.
+func (p *pendingUpdates) group(model, pod string, hint int) *pendingHashes {
+	key := holder{model, pod}
+	if group := p.holders[key]; group != nil {
+		return group
 	}
-	key := updateKey{model, pod, seen}
-	p.hashes[key] = append(p.hashes[key], hashes...)
-	p.count += len(hashes)
+	if p.count >= p.limit {
+		return nil
+	}
+	n := min(hint, p.limit-p.count)
+	group := &pendingHashes{order: make([]uint64, 0, n), seen: make(map[uint64]int64, n)}
+	p.holders[key] = group
+	return group
+}
+
+// Coalesce before checking capacity. A retry must never overwrite a newer observation.
+func (p *pendingUpdates) queue(group *pendingHashes, hash uint64, seen int64) bool {
+	if group == nil {
+		return false
+	}
+	if prev, ok := group.seen[hash]; ok {
+		if seen > prev {
+			group.seen[hash] = seen
+		}
+		return true
+	}
+	if p.count >= p.limit {
+		return false
+	}
+	group.seen[hash] = seen
+	group.order = append(group.order, hash)
+	p.count++
+	return true
 }
 
 // EnableSync starts tracking local changes. Repeated calls preserve pending updates.
@@ -110,7 +138,7 @@ func (c *PrefixHashTable) EnableSync() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.pending == nil {
-		c.pending = &pendingUpdates{hashes: make(map[updateKey][]uint64), limit: prefixCacheBlockNumber}
+		c.pending = &pendingUpdates{holders: make(map[holder]*pendingHashes), limit: prefixCacheBlockNumber}
 	}
 }
 
@@ -119,8 +147,16 @@ func (c *PrefixHashTable) EnableSync() {
 func (c *PrefixHashTable) RefreshOnNextAccess() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.pending != nil {
-		c.pending.refreshBefore = c.now().UnixNano()
+	p := c.pending
+	if p == nil {
+		return
+	}
+	if p.count > 0 {
+		// This batch will publish its own hashes. Only refresh older observations
+		// so duplicates cannot crowd new blocks out of the bounded queue.
+		p.refreshBefore = p.firstSeen
+	} else {
+		p.refreshBefore = c.now().UnixNano()
 	}
 }
 
@@ -137,16 +173,30 @@ func (c *PrefixHashTable) DrainUpdates() []PrefixUpdate {
 		c.mu.Unlock()
 		return nil
 	}
-	drained := c.pending.hashes
-	c.pending.hashes = make(map[updateKey][]uint64)
+	drained := c.pending.holders
+	c.pending.holders = make(map[holder]*pendingHashes)
 	c.pending.count = 0
 	staleBefore := c.now().Add(-prefixCacheEvictionDuration).UnixNano()
 	c.mu.Unlock()
 
 	updates := make([]PrefixUpdate, 0, len(drained))
-	for key, hashes := range drained {
-		if key.bucket >= staleBefore {
-			updates = append(updates, PrefixUpdate{Model: key.model, Pod: key.pod, Seen: time.Unix(0, key.bucket), Hashes: hashes})
+	// Group by the final timestamp outside the routing lock.
+	for key, group := range drained {
+		buckets := make(map[int64][]uint64)
+		for _, hash := range group.order {
+			seen := group.seen[hash]
+			if seen < staleBefore {
+				continue
+			}
+			// Reuse the slice for the first live bucket. Writes never
+			// overtake the read position, even with interleaved buckets.
+			if len(buckets) == 0 {
+				buckets[seen] = group.order[:0]
+			}
+			buckets[seen] = append(buckets[seen], hash)
+		}
+		for seen, hashes := range buckets {
+			updates = append(updates, PrefixUpdate{Model: key.model, Pod: key.pod, Seen: time.Unix(0, seen), Hashes: hashes})
 		}
 	}
 	sort.Slice(updates, func(i, j int) bool {
@@ -173,12 +223,16 @@ func (c *PrefixHashTable) RestoreUpdates(updates []PrefixUpdate) {
 	// Newest first, so that the oldest updates are the ones dropped.
 	for i := len(updates) - 1; i >= 0; i-- {
 		u := updates[i]
-		hashes := u.Hashes[:min(len(u.Hashes), max(0, c.pending.limit-c.pending.count))]
 		seen := u.Seen.UnixNano()
-		c.pending.add(u.Model, u.Pod, seen, hashes)
-		// A full queue can discard part of a failed batch. Release only its own
-		// suppression marker, preserving any newer local or remote publication.
-		for _, hash := range u.Hashes[len(hashes):] {
+		if len(u.Hashes) == 0 {
+			continue
+		}
+		group := c.pending.group(u.Model, u.Pod, len(u.Hashes))
+		for _, hash := range u.Hashes {
+			if c.pending.queue(group, hash, seen) {
+				continue
+			}
+			// Release only the discarded update's suppression marker.
 			block, ok := c.store.Get(hash)
 			if !ok {
 				continue

@@ -177,6 +177,28 @@ func TestStreamIsBoundedAndExpires(t *testing.T) {
 	assert.Len(t, entries, entriesPerFlush+2)
 }
 
+func TestStreamTrimsOldestEntriesAtLengthLimit(t *testing.T) {
+	mr := miniredis.RunT(t)
+	g := newGateway(t, mr)
+	// All entries are fresh, so age-based trimming cannot remove them.
+	for i := 0; i < maxStreamEntries; i++ {
+		_, err := mr.XAdd(streamKey, "*", []string{sourceField, "old"})
+		require.NoError(t, err)
+	}
+	before, err := mr.Stream(streamKey)
+	require.NoError(t, err)
+	secondID := before[1].ID
+	g.route(prompt("new"), "ns/a")
+	require.NoError(t, g.publish())
+
+	entries, err := mr.Stream(streamKey)
+	require.NoError(t, err)
+	// Miniredis trims MAXLEN exactly even with ~. Real Redis may retain extra entries.
+	require.Equal(t, maxStreamEntries, len(entries))
+	assert.Equal(t, secondID, entries[0].ID, "only the oldest entry should be trimmed")
+	assert.Contains(t, entries[len(entries)-1].Values, g.source)
+}
+
 func TestFailedPublishIsRetried(t *testing.T) {
 	mr := miniredis.RunT(t)
 	a, b := newGateway(t, mr), newGateway(t, mr)
@@ -189,6 +211,45 @@ func TestFailedPublishIsRetried(t *testing.T) {
 	require.NoError(t, a.publish())
 	require.NoError(t, b.read(context.Background()))
 	assert.Equal(t, 100, b.match(prompt("one"), "ns/a")["ns/a"])
+}
+
+func TestLaterFlushFailureRetriesWholeBatch(t *testing.T) {
+	mr := miniredis.RunT(t)
+	a, b := newGateway(t, mr), newGateway(t, mr)
+	// Force one update per payload so the batch spans three pipeline flushes.
+	model := strings.Repeat("m", maxPayloadBytes/2)
+	tokens := []byte(prompt("retry"))
+	hashes := a.table.GetPrefixHashes(tokens)
+	ready := make(map[string]struct{})
+	for i := 0; i < 2*entriesPerFlush+1; i++ {
+		pod := fmt.Sprintf("ns/pod-%d", i)
+		ready[pod] = struct{}{}
+		a.table.AddPrefix(hashes, model, pod)
+	}
+
+	// Only the first XADD in the second flush fails. Redis still executes the
+	// other commands in that pipeline, but the third flush never starts.
+	var calls atomic.Int64
+	mr.Server().SetPreHook(func(peer *server.Peer, cmd string, _ ...string) bool {
+		if strings.EqualFold(cmd, "xadd") && calls.Add(1) == entriesPerFlush+1 {
+			peer.WriteError("ERR injected failure")
+			return true
+		}
+		return false
+	})
+	require.ErrorContains(t, a.publish(), "injected failure")
+	require.Equal(t, int64(2*entriesPerFlush), calls.Load())
+	require.NoError(t, b.read(context.Background()))
+	partial, _ := b.table.MatchPrefix(tokens, model, ready)
+	require.Len(t, partial, 2*entriesPerFlush-1)
+
+	require.NoError(t, a.publish())
+	assert.Equal(t, int64(2*entriesPerFlush+len(ready)), calls.Load(), "retry the entire drained batch")
+	require.NoError(t, b.read(context.Background()))
+	matches, _ := b.table.MatchPrefix(tokens, model, ready)
+	for pod := range ready {
+		assert.Equal(t, 100, matches[pod], pod)
+	}
 }
 
 func TestUnusableEntriesAreSkipped(t *testing.T) {
