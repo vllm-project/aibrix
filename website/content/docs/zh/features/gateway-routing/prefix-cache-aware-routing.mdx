@@ -100,7 +100,7 @@ curl -v http://${ENDPOINT}/v1/chat/completions \
 ## 注意事项 [#things-to-know]
 
 - 在标准模式下，索引是根据网关自身路由决策构建的估计值。如果需要索引跟随引擎的真实缓存状态，请使用 KV 事件同步。
-- 每个网关副本都有自己的索引。设置 `AIBRIX_STATESYNC_ENABLED=true` 后，各副本通过 Redis 共享索引并定期同步，因此会逐渐趋于一致。此时各副本也会使用相同的哈希种子（除非设置了 `AIBRIX_PREFIX_CACHE_HASH_SEED` ，否则为 `0` ）。
+- 每个网关副本都有自己的索引。设置 `AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true` 后，各副本通过 Redis 共享索引并定期同步，因此会逐渐趋于一致。此时各副本也会使用相同的哈希种子（除非设置了 `AIBRIX_PREFIX_CACHE_HASH_SEED` ，否则为 `0` ）。
 - 索引按模型名称划分。在标准模式下，它受上述块数量上限和过期时间限制。
 - 短于一个块的 prompt 前缀无法匹配。
 
@@ -124,5 +124,5 @@ curl -v http://${ENDPOINT}/v1/chat/completions \
 - [Prefill/Decode 分离（PD）](/zh/docs/features/gateway-routing/pd-disaggregation/)：复用此前缀索引的 PD prefill 打分。
 - [多轮对话与智能体路由](/zh/docs/features/gateway-routing/agentic-routing/) ：让同一次智能体运行的请求保持在同一个 Pod 上。
 - [KV Cache 事件同步](/zh/docs/features/scaling-performance/kv-event-sync/) ：用引擎缓存事件驱动前缀索引。
-- [部署网关](/zh/docs/production/gateway/)：多副本索引所需的 Redis 和 `AIBRIX_STATESYNC_ENABLED`。
+- [部署网关](/zh/docs/production/gateway/)：多副本索引所需的 Redis 和 `AIBRIX_PREFIX_CACHE_SYNC_ENABLED`。
 - [AIBrix 网关](/zh/docs/designs/aibrix-gateway/) ：网关如何选择 Pod。

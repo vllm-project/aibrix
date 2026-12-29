@@ -559,6 +559,8 @@ updateStrategy:
 
 历史节点调度只添加首选节点亲和性。以下情况控制器跳过注入：Pod 模板已定义 required 节点亲和性、RoleSet 有使用 `kubernetes.io/hostname` 的 required 拓扑策略、或角色的 `podGroupSize` 大于 1。跳过时控制器会记录原因。
 
+注入的亲和性不属于角色模板，因此带有该亲和性的 Pod 不符合 `InPlaceIfPossible` 镜像原地更新的条件。当一个角色同时设置了这两种策略时，仅修改镜像的更新会通过常规的 `InPlaceFallback` 路径重建这些 Pod，重建后的 Pod 会再次被注入历史节点亲和性。对于有状态角色，受影响的是 Pod 曾被替换的副本槽位。对于无状态角色，受影响的是在 `maxSurge` 大于 0 时由重建式滚动更新创建的 Pod；由于原地更新条件会针对该角色的每个过期 Pod 进行检查，整个角色都会回退为重建。
+
 有状态与无状态示例（含行内注释）见 `samples/orchestration/stormservice-historical-node-scheduling.yaml` 。
 
 ## 更新策略 [#update-strategy]

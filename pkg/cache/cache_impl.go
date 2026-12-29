@@ -305,6 +305,11 @@ func (c *Store) GetPodsRunningRequests(pods []*v1.Pod) (map[string]int64, error)
 // pod counts has no entry for. It fills in and returns counts itself, or a new map when
 // counts is nil (the read failed).
 func (c *Store) runningRequestsWithLocalFallback(pods []*v1.Pod, counts map[string]int64) map[string]int64 {
+	// The pipeline only returns keys from pods. A complete batch needs no
+	// second pass to rebuild every pod key and check it against the map.
+	if counts != nil && len(counts) == len(pods) {
+		return counts
+	}
 	if counts == nil {
 		counts = make(map[string]int64, len(pods))
 	}
@@ -338,12 +343,7 @@ func (c *Store) GetPodsRunningRequestsApprox(pods []*v1.Pod) map[string]int64 {
 		if !ok {
 			continue
 		}
-		count := int64(atomic.LoadInt32(&metaPod.runningRequests))
-		if reader != nil {
-			remote, _ := reader.freshCount(podKey, now)
-			count = addSaturatedInt64(count, remote)
-		}
-		result[podKey] = count
+		result[podKey] = approxRunningRequests(reader, podKey, metaPod, now)
 	}
 	return result
 }

@@ -14,6 +14,9 @@ uses the Wan pipeline name `wan2_2_egd`. Each Pod sees its assigned GPU as devic
 `0`. Pod affinity keeps the stages on one node and `hostIPC: true` lets the
 shared-memory connectors transfer data through the host IPC namespace.
 
+To scale the DiT role on its queue depth, follow the
+[DiT autoscaling example](../diffusion-autoscaling/).
+
 ## Prepare the node
 
 Use a cluster with StormService and ModelRouter support for the `gateway` field.

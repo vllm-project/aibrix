@@ -420,6 +420,17 @@ in the example comments).
   separately per `source` (`engine_native` vs. `gateway_observed`), matching
   both Prometheus text (`le="500"`) and OpenMetrics (`le="500.0"`) bucket
   labels and returning no data when there are no observations (`> 0` guard).
+  For aggregated vLLM, `engine_native` TTFT starts at first scheduling.
+  `gateway_observed` starts at dispatch and can include engine queue wait.
+  The two series answer different questions and normally cover different
+  requests. Enable paired validation and a sampled JSONL sink to compare
+  individual requests (see [collector settings](../../pkg/plugins/gateway/ENV_VARS.md)).
+  On successful paired streams, compare `gateway_observed_ttft_ms` with
+  `engine_queue_wait_ms + prefill_time_ms` from the same record, requiring
+  all three fields. The sum still excludes transport and frontend overhead.
+  Record-level `provenance` alone cannot establish an engine TTFT: when only
+  other engine fields are present, `ttft_ms` can fall back to the gateway
+  observation itself. Keep the denominator and missing observations visible.
 - **Non-success outcome shares (Panel 41):** Placed alongside Panel 25's
   rates, dividing each non-success `status` (`rejected`, `cancelled`, `error`)
   by all completed outcomes (including `success`) under the exact same label

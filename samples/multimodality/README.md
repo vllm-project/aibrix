@@ -17,6 +17,16 @@ See also [vLLM vision and audio](vllm/), [xDiT](xDiT/),
 [encoder disaggregation](../disaggregation/vllm/) and
 [SGLang-Omni autoscaling](../autoscaling/sglang-omni/).
 
+## Multi-stage serving and autoscaling
+
+These vLLM-Omni examples use a Pooled StormService. Each autoscaling overlay
+includes its base pipeline and needs a fourth GPU allocation for scale-out.
+
+| Task | Three-stage deployment | Independently scaled role |
+| --- | --- | --- |
+| Generate speech | [Qwen2.5-Omni-3B](../vllm-omni/stormservice/) | [Talker](../vllm-omni/autoscaling/) |
+| Generate video | [Wan2.1-T2V-1.3B](../vllm-omni/diffusion-disaggregation/) | [DiT](../vllm-omni/diffusion-autoscaling/) |
+
 ## Compare direct and Gateway requests
 
 Run commands from the repository root in Bash with kubectl, curl, jq, base64

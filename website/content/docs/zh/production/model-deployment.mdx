@@ -301,6 +301,13 @@ spec:
 
 对于 PD 部署，请分别滚动更新 prefill 和 decode Pod — 同时更新两者可能暂时导致部分 RoleSet 不完整，从而使网关跳过它们。
 
+## 缩短扩容冷启动 [#reducing-scale-out-cold-start]
+
+弹性扩容冷启动包含两个不同阶段：
+
+1. <strong>容器镜像与模型权重</strong> — 在流量突发前使用 [Model Warmup](/zh/docs/features/model-serving/model-warmup/) 将引擎镜像与权重预加载到目标节点（通过本地存储、Dragonfly 或 JuiceFS）。
+2. <strong>引擎初始化与 JIT 编译</strong> — 对于 vLLM `v0.35.0` 及以上版本，可在任意 `ReadWriteMany` PVC（NFS、EFS、Lustre、CephFS 或 JuiceFS）上一次性预热 Triton、TorchInductor、FlashInfer 与 `VLLM_ENABLE_STARTUP_PLAN=1` 产物，并在推理 Pod 启动时用约 1 秒从只读挂载拷贝到相同规范路径的本地 `emptyDir`（`Memory`）中。可直接运行的清单、缓存键失效规则及安全说明请参阅 [vLLM 共享编译缓存示例](https://github.com/vllm-project/aibrix/tree/main/samples/vllm-compile-cache)。
+
 ## 可观测性检查清单 [#observability-checklist]
 
 上线生产前，请确保能够观察到：

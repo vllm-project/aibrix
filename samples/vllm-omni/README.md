@@ -7,8 +7,15 @@
 | [Qwen2.5-Omni-7B](qwen2-5-omni-7b.yaml) | `qwen2-5-omni-7b` | 2 | [Ask about an image](#ask-about-an-image) |
 | [Wan2.1 VACE](wan2.1-vace-1.3b.yaml) | `wan21-vace-13b` | 1 | [Generate a video](#generate-a-video) |
 
-For multi-stage workloads, see [StormService](stormservice/),
-[Talker autoscaling](autoscaling/) and [disaggregated video generation](diffusion-disaggregation/).
+## Multi-stage serving and autoscaling
+
+Each pipeline starts with three Pods. The KPA examples scale one role from
+one to two replicas while the other two roles keep one Pod each.
+
+| Model | Pipeline | Deployment | Autoscaling |
+| --- | --- | --- | --- |
+| Qwen2.5-Omni-3B | Thinker → Talker → Code2Wav | [StormService](stormservice/) | [Talker KPA](autoscaling/) |
+| Wan2.1-T2V-1.3B | Encoder → DiT → VAE | [Disaggregated video generation](diffusion-disaggregation/) | [DiT KPA](diffusion-autoscaling/) |
 
 ## Prepare the node
 

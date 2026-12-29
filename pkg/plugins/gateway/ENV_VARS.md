@@ -129,12 +129,12 @@ How the gateway stops routing to a broken or overloaded pod is described in [bla
 
 ---
 
-## Redis Sync (`statesync/`)
+## Prefix cache synchronization (`prefixsync/`)
 
 | Variable | Type | Default | Description | Source |
 |---|---|---|---|---|
-| `AIBRIX_STATESYNC_ENABLED` | bool | `false` | Enable cross-replica state sync via Redis. Must be `true` to activate the statesync manager. | [cmd/plugins/main.go](../../../cmd/plugins/main.go) |
-| `AIBRIX_STATESYNC_SYNC_PERIOD` | duration | `10s` | Interval at which gateway state is synced to Redis across replicas. | [statesync/redissync.go](statesync/redissync.go) |
+| `AIBRIX_PREFIX_CACHE_SYNC_ENABLED` | bool | `false` | Share the prefix hash table across gateway replicas through Redis. | [cmd/plugins/main.go](../../../cmd/plugins/main.go) |
+| `AIBRIX_PREFIX_CACHE_SYNC_PERIOD` | duration | `10s` | Base interval between prefix cache sync cycles. | [prefixsync/sync.go](prefixsync/sync.go) |
 
 ---
 
@@ -649,7 +649,7 @@ them without splitting or resizing that state for everyone:
 - `AIBRIX_ROUTER_MAX_CACHED_ALGORITHM_STRINGS`: bounds the process-wide routing string caches.
 - `AIBRIX_TOKEN_LOAD_MAX_SESSIONS`: bounds the (model, session) table of the token-load tracker, which the gateway shares across models.
 
-Variables without a `routingConfig` field (tokenizer endpoints, Redis and statesync settings, the
+Variables without a `routingConfig` field (tokenizer endpoints, Redis and prefix cache sync settings, the
 rate limiting switches, `AIBRIX_KV_CONNECTOR_TYPE`) stay environment-only as deployment-level
 settings.
 

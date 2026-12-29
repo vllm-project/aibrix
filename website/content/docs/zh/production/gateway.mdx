@@ -55,7 +55,7 @@ The plugin applies these values to its shared Kubernetes REST configuration befo
 
 该命令接受 `--metrics-url`、`--propagation-delay`、`--timeout` 和 `--poll-interval` 参数。后三个参数支持 `10s` 等 Go 时长格式；Helm 配置值仍以整数秒为单位。每次获取都绕过代理、拒绝重定向，且受 5 秒上限和钩子剩余预算约束。大于 8 MiB 的响应视为获取失败。请同时升级镜像和 Chart；调用 `/prestop.sh` 的自定义钩子须改用 `/prestop`。镜像不再包含 Shell 钩子和 BusyBox。现有 `/gateway-plugins prestop` 子命令仍可供自定义钩子使用；Chart 使用较小的独立程序，以避免初始化网关软件包。
 
-Helm hook 的默认总预算为 300 秒，其中包含 10 秒的传播等待，每 2 秒轮询一次。启用后，chart 根据 `grpcDrainTimeoutSeconds` 设置 `--graceful-shutdown-timeout`，默认值为 30 秒。`terminationGracePeriodSeconds` 必须至少为 `timeoutSeconds + grpcDrainTimeoutSeconds + 10`。10 秒的清理预留时间只是下限：当 `AIBRIX_STATESYNC_ENABLED=true` 时，仅状态同步就可能等待 90 秒，HTTP 关闭和 OpenTelemetry 刷新还各自可能需要 5 秒。请根据启用的服务增加 Pod 终止宽限期。
+Helm hook 的默认总预算为 300 秒，其中包含 10 秒的传播等待，每 2 秒轮询一次。启用后，chart 根据 `grpcDrainTimeoutSeconds` 设置 `--graceful-shutdown-timeout`，默认值为 30 秒。`terminationGracePeriodSeconds` 必须至少为 `timeoutSeconds + grpcDrainTimeoutSeconds + 10`。10 秒的清理预留时间只是下限：当 `AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true` 时，仅状态同步就可能等待 90 秒，HTTP 关闭和 OpenTelemetry 刷新还各自可能需要 5 秒。请根据启用的服务增加 Pod 终止宽限期。
 
 此 hook 及其滚动更新设置默认关闭。启用后将设置 `maxUnavailable: 0`、`maxSurge: 1` 和 `minReadySeconds: 10`，需要为额外的 Pod 预留容量。重新构建的网关镜像即使未启用 Helm hook，也会采用有时限的 gRPC 排空和新的关闭顺序。
 
@@ -207,7 +207,7 @@ gateway:
 运行多个网关插件副本时，需要共享状态，以使所有实例对路由决策达成一致（例如 prefix-cache 块分配、限流计数器）。必须同时配置以下两项：
 
 1. <strong>连接 Redis</strong> — 网关插件在启动时读取 `REDIS_HOST` 环境变量。如果未设置该变量或 Redis 不可达，每个副本仅使用进程内状态，会导致各 Pod 之间路由不一致。
-2. <strong>启用跨副本状态同步</strong> — 设置 `AIBRIX_STATESYNC_ENABLED=true` 会启用基于 Redis 的增量同步机制，在副本间传播 prefix-cache 状态。没有该标志时，网关仍会为其他用途（例如限流）连接 Redis，但 <strong>不会</strong> 在 Pod 之间同步 prefix-cache 路由状态，因此多副本 `prefix-cache` 路由仍会产生不一致的决策。
+2. <strong>启用跨副本状态同步</strong> — 设置 `AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true` 会启用基于 Redis 的增量同步机制，在副本间传播 prefix-cache 状态。没有该标志时，网关仍会为其他用途（例如限流）连接 Redis，但 <strong>不会</strong> 在 Pod 之间同步 prefix-cache 路由状态，因此多副本 `prefix-cache` 路由仍会产生不一致的决策。
 
 通过更新 `values.yaml` 覆盖文件同时启用这两项：
 
@@ -219,7 +219,8 @@ gatewayPlugin:
       port: 6379
   container:
     envs:
-      AIBRIX_STATESYNC_ENABLED: "true"
+      AIBRIX_PREFIX_CACHE_SYNC_ENABLED: "true"
+      AIBRIX_PREFIX_CACHE_SYNC_PERIOD: "10s"
 ```
 
 Helm chart 会根据 `gatewayPlugin.dependencies.redis.host` 自动设置 `REDIS_HOST` ，该字段为空时默认为 `<release-name>-redis-master` 。对于外部 Redis 集群，将 `host` 设置为 Redis 端点的服务主机名或 IP。
@@ -227,7 +228,9 @@ Helm chart 会根据 `gatewayPlugin.dependencies.redis.host` 自动设置 `REDIS
 <div className="admonition note">
 <p className="admonition-title">备注</p>
 
-`AIBRIX_STATESYNC_ENABLED` 默认为 `false` 。必须显式设置为 `true` 才会启用跨副本状态同步。将网关插件扩展到多个副本时，漏设该标志是 `prefix-cache` 路由不一致最常见的原因。
+`AIBRIX_PREFIX_CACHE_SYNC_ENABLED` 默认为 `false` 。必须显式设置为 `true` 才会启用跨副本状态同步。将网关插件扩展到多个副本时，漏设该标志是 `prefix-cache` 路由不一致最常见的原因。
+
+设置 `AIBRIX_PREFIX_CACHE_SYNC_PERIOD` 可更改默认的 `10s` 同步间隔。
 
 </div>
 

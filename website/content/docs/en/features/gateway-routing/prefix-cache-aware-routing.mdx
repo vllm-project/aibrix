@@ -100,7 +100,7 @@ The gateway manifest shipped in `config/gateway/gateway-plugin` sets `AIBRIX_PRE
 ## Things to know [#things-to-know]
 
 - In standard mode the index is an estimate built from the gateway’s own routing decisions. Use KV event sync if you need it to follow the engines’ real cache state.
-- Each gateway replica keeps its own index. With `AIBRIX_STATESYNC_ENABLED=true` the replicas share it through Redis, which they sync periodically, so they converge over time. The replicas then also use the same hash seed (`0` unless you set `AIBRIX_PREFIX_CACHE_HASH_SEED`).
+- Each gateway replica keeps its own index. With `AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true` the replicas share it through Redis, which they sync periodically, so they converge over time. The replicas then also use the same hash seed (`0` unless you set `AIBRIX_PREFIX_CACHE_HASH_SEED`).
 - The index is kept per model name. In standard mode it is bounded by the block limit and the expiry time above.
 - A prompt prefix shorter than one block cannot match.
 
@@ -124,5 +124,5 @@ The decision, selection, latency and error series are recorded by the standalone
 - [Prefill-Decode Disaggregation (PD)](/en/docs/features/gateway-routing/pd-disaggregation/): PD prefill scoring that reuses this prefix index.
 - [Multi-turn Conversation & Agentic Routing](/en/docs/features/gateway-routing/agentic-routing/): keeping the requests of one agent run on the same pod.
 - [KV Cache Events Synchronization](/en/docs/features/scaling-performance/kv-event-sync/): feeding the prefix index from engine cache events.
-- [Deploying Gateway](/en/docs/production/gateway/): Redis and `AIBRIX_STATESYNC_ENABLED` for multi-replica indexes.
+- [Deploying Gateway](/en/docs/production/gateway/): Redis and `AIBRIX_PREFIX_CACHE_SYNC_ENABLED` for multi-replica indexes.
 - [AIBrix Gateway](/en/docs/designs/aibrix-gateway/): how the gateway selects a pod.
