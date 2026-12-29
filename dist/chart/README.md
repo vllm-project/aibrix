@@ -80,7 +80,7 @@ for observed request durations, cleanup time, and endpoint update latency; the
 propagation delay does not confirm Envoy updates. Keep another ready plugin
 replica with spare capacity.
 The 10-second cleanup reserve is only a minimum validation allowance. With
-`AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true`, `PrefixCacheSync.Stop()` alone can wait up to 90 seconds;
+`AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true`, `PrefixCacheSync.Stop()` alone can wait up to 30 seconds;
 HTTP shutdown and the OpenTelemetry flush can each take another 5 seconds.
 Increase the Pod grace period to cover these waits when those services are enabled.
 Enabling the hook sets `maxUnavailable: 0`, `maxSurge: 1`, and `minReadySeconds: 10`;

@@ -95,7 +95,7 @@ propagation delay, and polls every 2 seconds. When enabled, the chart sets
 default). Set ``terminationGracePeriodSeconds`` to at least ``timeoutSeconds +
 grpcDrainTimeoutSeconds + 10``. The 10-second cleanup reserve is a minimum:
 with ``AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true``, state synchronization alone can wait up
-to 90 seconds, while HTTP shutdown and the OpenTelemetry flush can each take
+to 30 seconds, while HTTP shutdown and the OpenTelemetry flush can each take
 another 5 seconds. Increase the Pod grace period to cover the enabled services.
 
 The hook and its rollout settings are disabled by default. Enabling the hook
@@ -383,7 +383,7 @@ Two settings must both be configured:
    in-process state only, which causes inconsistent routing across pods.
 
 2. **Enable cross-replica state sync** — setting ``AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true`` activates
-   the Redis-backed delta-sync mechanism that propagates prefix-cache state across replicas.
+   the Redis stream through which replicas share their prefix-cache updates.
    Without this flag, the gateway connects to Redis for other purposes (e.g. rate limiting)
    but **does not** synchronize prefix-cache routing state between pods, so multi-replica
    ``prefix-cache`` routing will still produce inconsistent decisions.
@@ -411,7 +411,12 @@ cluster, set ``host`` to the service hostname or IP of your Redis endpoint.
     for cross-replica state sync to activate. Omitting this flag is the most common cause of
     inconsistent ``prefix-cache`` routing when scaling the gateway plugin beyond one replica.
 
-    Set ``AIBRIX_PREFIX_CACHE_SYNC_PERIOD`` to change the default sync interval of ``10s``.
+    Prefix-cache synchronization requires Redis 6.2 or later with Streams enabled.
+    When upgrading from per-block keys, switch all gateway replicas to the new configuration.
+    Gateways using the two formats cannot share prefix updates during a rolling upgrade.
+
+    Set ``AIBRIX_PREFIX_CACHE_SYNC_PERIOD`` to change how often each replica publishes its
+    updates (default ``10s``). Other replicas apply them as they arrive.
 
 Sizing Redis
 ~~~~~~~~~~~~

@@ -1,32 +1,53 @@
 # Prefix cache synchronization
 
 Set `AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true` to share the prefix hash table across gateway
-replicas. Prefix-cache and PD routing use this table. KV event processing uses a
-separate index. Replicas must agree on block size and hash seed. The seed defaults
-to zero when synchronization is enabled. If Redis is unavailable at startup in
-standalone mode, the gateway skips synchronization and keeps its local index.
+replicas through a Redis stream. Prefix-cache and PD routing use this table. KV event processing
+uses a separate index. If Redis is unavailable at startup in standalone mode, the gateway skips
+synchronization and keeps its local index.
 
-Each cycle pulls remote blocks before publishing local changes. The base period
-is `AIBRIX_PREFIX_CACHE_SYNC_PERIOD` (default `10s`). The worker staggers startup,
-adds jitter to each interval, and backs off on errors up to one minute. Both
-operations share a 30-second deadline. After draining gRPC requests, the gateway
-allows up to 90 seconds for the worker to stop.
+## How it works
 
-## Redis compatibility
+- **Tracking** — `AddPrefix` queues each new (block, model, pod) combination. On repeated
+  accesses the refresh interval is one minute or a quarter of
+  `AIBRIX_PREFIX_CACHE_EVICTION_DURATION_MINS`, whichever is shorter. Updates from peers count
+  toward this interval. If new blocks fill half the table or a reader consumes half the stream
+  capacity, the next access can refresh a prefix sooner. This helps peers keep shared ancestors
+  while new suffixes enter the cache.
+- **Publishing** — each gateway publishes every `AIBRIX_PREFIX_CACHE_SYNC_PERIOD` (default
+  `10s`, with jitter). Failed writes back off to one minute. The pending queue holds up to
+  `AIBRIX_PREFIX_CACHE_BLOCK_NUMBER` hashes. If a failed batch no longer fits, the gateway can
+  queue the discarded hashes on their next access.
+- **Reading** — a separate loop waits on `XREAD` and applies other gateways' updates as they
+  arrive. Each gateway keeps its own cursor in memory. New gateways replay the retained history.
 
-The worker uses the same format as earlier gateway releases. Each key is
-`aibrix:{prefixcache}:e:<decimal uint64 hash>`. Its JSON value contains the last
-access time in Unix nanoseconds for each model and pod.
+Replicas must agree on block size and hash seed. The seed defaults to zero when synchronization
+is enabled. A gateway logs an error once per peer whose settings or payload version differ, and
+ignores its updates.
 
-```json
-{"model_to_pods":{"model":{"namespace/pod":1700000000000000000}}}
-```
+## Redis usage
 
-- The worker uses `SCAN` and batched `MGET` to read all live keys. It merges the
-  latest timestamp per holder. Remote observations alone never trigger a write.
-- Each local `AddPrefix` marks the touched blocks dirty. Pipelined `SETEX` writes
-  the full contents of each dirty block with a two-minute TTL. Concurrent writers
-  can still overwrite one another between pulls.
-- A successful push acknowledges only changes through the batch's sequence
-  number. Failed batches remain pending for retry. Local eviction leaves the
-  corresponding Redis key to expire.
+The stream is `aibrix:{prefixcache}:updates`. Each entry has the publishing gateway in `src` and a
+binary payload in `data`, described in [codec.go](codec.go). It needs Redis 6.2 or later.
+
+Each pipeline flush trims old entries and renews the stream's expiry. Age-based trimming
+assumes roughly synchronized gateway and Redis clocks. Each binary payload is at most 32 KiB
+including its metadata. The stream targets 4,096 entries, or about 128 MiB of payload data
+when entries are full. Redis uses additional memory for the stream and its allocator.
+For example, Redis 7.4 reported about 162 MiB for 4,096 entries with 32,753-byte payloads
+in a local test. Approximate trimming can temporarily retain more than 4,096 entries.
+
+At high write rates the entry limit can shorten the replay window below the eviction
+duration. A new or lagging reader may miss entries that were already trimmed. If the stream
+turns over within a single publish period, even active prefixes can be missed.
+
+## Using another transport
+
+`New(client, table)` uses Redis Streams. To supply another backend, pass one
+[Transport](transport.go) per gateway to `NewWithTransport(transport, table)` before routing
+starts. The transport stores the source and binary payloads unchanged, retains recent batches,
+and tracks its own read position. Order and duplicates do not matter, but each replica must
+receive all publishers' updates. A shared work queue that distributes messages among replicas
+would miss updates.
+
+Publishing and reading run concurrently. The sync loops handle retries, ignore their own
+messages, and merge peer updates. Call `Stop` before closing the transport's connections.
