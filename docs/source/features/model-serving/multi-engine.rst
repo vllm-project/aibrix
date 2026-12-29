@@ -55,8 +55,8 @@ How it works
      ``kv_cache_usage_perc`` for KV pressure, and treats a pod with no reading as fully free
      instead of dropping it.
    - ``least-kv-cache`` reads ``kv_cache_usage_perc``, which every supported engine maps.
-   - ``least-latency`` and ``throughput`` need query-based metrics written against vLLM metric
-     names (see *Supported Metrics*), so use them with vLLM only.
+   - ``least-latency`` needs query-based metrics written against vLLM metric names (see
+     *Supported Metrics*), so use it with vLLM only.
    - ``least-utilization`` reads ``engine_utilization``, which only ``xllm`` maps, so on
      vLLM, SGLang and TRT-LLM it falls back to a random pod.
    - ``least-busy-time`` reads ``gpu_busy_time_ratio``. No engine maps that metric, so it

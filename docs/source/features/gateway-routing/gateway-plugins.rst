@@ -232,7 +232,6 @@ General load balancing
   - **No usable token-rate estimate** (none yet, or not updated for 3 minutes): the pod is scored at the mean estimate of the others (uniform capacity when none has one).
   - **Ties:** broken using least combined GPU+CPU KV-cache usage, falling back to a random pick if cache metrics are unavailable for the tied pods.
 
-* ``throughput``: routes to the pod that has processed the fewest total weighted tokens, favoring underloaded pods.
 * ``power-of-two``: applies power-of-two-choices — randomly samples two pods and selects the better one.
 
 KV-cache aware
@@ -365,7 +364,7 @@ Add the ``model.aibrix.ai/config`` annotation to the pod template of your ``Depl
               "requestsInflight": 16
             },
             "offline-generation": {
-              "routingStrategy": "throughput",
+              "routingStrategy": "load-balance",
               "routingConfig": {
                 "maxTokensGte": 2048
               }

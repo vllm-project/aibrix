@@ -1781,7 +1781,7 @@ func TestNoPods(t *testing.T) {
 	assert.Empty(t, targetPodIP, "targetPodIP must be empty")
 	assert.Error(t, err, "no pod has IP")
 
-	r3 := throughputRouter{
+	r3 := &loadBalanceRouter{
 		cache: &c,
 	}
 	targetPodIP, err = r3.Route(requestContext(model), podsFromCache(&c))
@@ -1809,7 +1809,7 @@ func TestWithNoIPPods(t *testing.T) {
 	assert.Empty(t, targetPodIP, "targetPodIP must be empty")
 	assert.Error(t, err, "no pod has IP")
 
-	r3 := throughputRouter{
+	r3 := &loadBalanceRouter{
 		cache: c,
 	}
 	targetPodIP, err = r3.Route(requestContext(model), podsFromCache(c))
@@ -1881,7 +1881,7 @@ func TestWithIPPods(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NotEmpty(t, targetPodIP, "targetPodIP is not empty")
 
-	r3 := throughputRouter{
+	r3 := &loadBalanceRouter{
 		cache: c,
 	}
 	targetPodIP, err = r3.Route(requestContext(model), pods)
@@ -2086,14 +2086,12 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 			"podA": {
 				// least-request wants lower running requests
 				metrics.RealtimeNumRequestsRunning: &metrics.SimpleMetricValue{Value: 10},
-				// throughput wants higher throughput
-				metrics.AvgPromptToksPerReq:     &metrics.SimpleMetricValue{Value: 100},
-				metrics.AvgGenerationToksPerReq: &metrics.SimpleMetricValue{Value: 50},
+				// least-kv-cache wants lower KV-cache usage
+				metrics.KVCacheUsagePerc: &metrics.SimpleMetricValue{Value: 0.5},
 			},
 			"podB": {
-				metrics.RealtimeNumRequestsRunning: &metrics.SimpleMetricValue{Value: 2},  // B is better for least-request
-				metrics.AvgPromptToksPerReq:        &metrics.SimpleMetricValue{Value: 10}, // B is worse for throughput
-				metrics.AvgGenerationToksPerReq:    &metrics.SimpleMetricValue{Value: 5},
+				metrics.RealtimeNumRequestsRunning: &metrics.SimpleMetricValue{Value: 2}, // B is better for least-request
+				metrics.KVCacheUsagePerc:           &metrics.SimpleMetricValue{Value: 0.05},
 			},
 		})
 
@@ -2109,9 +2107,9 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 		return least.NewLeastRequestTopKRouterWithCache(c), nil
 	})
 
-	// Register throughput with the test cache
-	rm.Register(RouterThroughput, func() (types.Router, error) {
-		return throughputRouter{cache: c}, nil
+	// Register least-kv-cache with the test cache
+	rm.Register(RouterLeastKvCache, func() (types.Router, error) {
+		return least.NewLeastKvCacheRouterWithCache(c)
 	})
 
 	// Register session-affinity
@@ -2128,7 +2126,7 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 
 	// 1. E2E Test: Least Request dominates (Weight 10 vs 1)
 	t.Run("E2E_MultiStrategy_LeastRequest_Dominates", func(t *testing.T) {
-		algString := "least-request:10,throughput:1"
+		algString := "least-request:10,least-kv-cache:1"
 		ctx := types.NewRoutingContext(context.Background(), types.RoutingAlgorithm(algString), model, "", "req1", "")
 
 		router, err := rm.Select(ctx)
@@ -2143,14 +2141,14 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 		// podB should win because least-request has weight 10, and podB has 2 requests vs podA's 10.
 		// Normalized scores:
 		// least-request: podA=0.0, podB=1.0. Weight=10
-		// throughput: podA=1.0, podB=0.0. Weight=1
-		// Total: podA = 1, podB = 10 -> podB wins!
+		// least-kv-cache: podA=0.0, podB=1.0. Weight=1
+		// Total: podA = 0, podB = 11 -> podB wins!
 		assert.Contains(t, targetIP, "2.2.2.2")
 	})
 
-	// 2. E2E Test: Throughput dominates (Weight 10 vs 1)
-	t.Run("E2E_MultiStrategy_Throughput_Dominates", func(t *testing.T) {
-		algString := "least-request:1,throughput:10"
+	// 2. E2E Test: least-kv-cache dominates (Weight 10 vs 1)
+	t.Run("E2E_MultiStrategy_LeastKvCache_Dominates", func(t *testing.T) {
+		algString := "least-request:1,least-kv-cache:10"
 		ctx := types.NewRoutingContext(context.Background(), types.RoutingAlgorithm(algString), model, "", "req2", "")
 
 		router, err := rm.Select(ctx)
@@ -2159,8 +2157,8 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 		targetIP, err := router.Route(ctx, pods)
 		assert.NoError(t, err)
 
-		// Throughput now uses types.PolarityLeast (lower accumulated throughput is better)
-		// podB has lower throughput scores than podA (10/5 vs 100/50), so podB is better for throughput.
+		// least-kv-cache uses types.PolarityLeast (lower KV-cache usage is better)
+		// podB uses less KV cache than podA (0.05 vs 0.5), so podB is better for least-kv-cache.
 		// Total: podA = 0, podB = 10 -> podB wins!
 		assert.Contains(t, targetIP, "2.2.2.2")
 	})
@@ -2168,9 +2166,9 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 	// 4. E2E Test: 3 strategies, including one without coefficient (defaults to 1), and one with 0 (ignored)
 	t.Run("E2E_MultiStrategy_Three_Strategies_With_Corner_Cases", func(t *testing.T) {
 		// least-request has no weight (defaults to 1)
-		// throughput has weight 2
+		// least-kv-cache has weight 2
 		// least-latency has weight 0 (should be parsed out and completely ignored)
-		algString := "least-request,throughput:2,least-latency:0"
+		algString := "least-request,least-kv-cache:2,least-latency:0"
 		ctx := types.NewRoutingContext(context.Background(), types.RoutingAlgorithm(algString), model, "", "req4", "")
 
 		router, err := rm.Select(ctx)
@@ -2179,9 +2177,9 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 		targetIP, err := router.Route(ctx, pods)
 		assert.NoError(t, err)
 
-		// The active strategies are least-request (weight 1) and throughput (weight 2)
+		// The active strategies are least-request (weight 1) and least-kv-cache (weight 2)
 		// least-request: podA=0.0, podB=1.0. Weight=1. Score contribution: A=0, B=1
-		// throughput: podA=0.0, podB=1.0. Weight=2. Score contribution: A=0, B=2
+		// least-kv-cache: podA=0.0, podB=1.0. Weight=2. Score contribution: A=0, B=2
 		// Total: podA = 0, podB = 3 -> podB wins
 		assert.Contains(t, targetIP, "2.2.2.2")
 	})
@@ -2243,7 +2241,7 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 	// --- 8. E2E Test: Multi-Strategy vs Single Strategy Comparison Tests ---
 	// Let's demonstrate how multi-strategy provides a more optimal solution than a single strategy.
 
-	// Test 8a: Single Strategy (least-request) fails to consider throughput load
+	// Test 8a: Single Strategy (least-request) fails to consider KV-cache usage
 	t.Run("E2E_SingleStrategy_LeastRequest_Only", func(t *testing.T) {
 		algString := "least-request"
 		ctx := types.NewRoutingContext(context.Background(), types.RoutingAlgorithm(algString), model, "test request", "req8a", "")
@@ -2259,9 +2257,9 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 		assert.Contains(t, targetIP, "2.2.2.2")
 	})
 
-	// Test 8b: Single Strategy (throughput) fails to consider current active requests
-	t.Run("E2E_SingleStrategy_Throughput_Only", func(t *testing.T) {
-		algString := "throughput"
+	// Test 8b: Single Strategy (least-kv-cache) fails to consider current active requests
+	t.Run("E2E_SingleStrategy_LeastKvCache_Only", func(t *testing.T) {
+		algString := "least-kv-cache"
 		ctx := types.NewRoutingContext(context.Background(), types.RoutingAlgorithm(algString), model, "test request", "req8b", "")
 
 		router, err := rm.Select(ctx)
@@ -2270,7 +2268,7 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 		targetIP, err := router.Route(ctx, pods)
 		assert.NoError(t, err)
 
-		assert.Contains(t, targetIP, "2.2.2.2") // Throughput is polarity least: Pod B is best
+		assert.Contains(t, targetIP, "2.2.2.2") // least-kv-cache is polarity least: Pod B is best
 	})
 
 	// Let's modify the metrics temporarily to create a scenario where single strategies disagree,
@@ -2291,25 +2289,21 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 		model,
 		map[string]map[string]metrics.MetricValue{
 			"podA": {
-				// Very low active requests, but historically massive throughput (very tired/hot)
+				// Very low active requests, but a nearly full KV cache
 				metrics.RealtimeNumRequestsRunning: &metrics.SimpleMetricValue{Value: 1},
-				metrics.AvgPromptToksPerReq:        &metrics.SimpleMetricValue{Value: 500},
-				metrics.AvgGenerationToksPerReq:    &metrics.SimpleMetricValue{Value: 500},
-				// throughput score = 1500 (Worst for throughput, best for least-request)
+				metrics.KVCacheUsagePerc:           &metrics.SimpleMetricValue{Value: 0.9},
+				// Worst for least-kv-cache, best for least-request
 			},
 			"podB": {
-				// Historically barely used, but currently slammed with requests
+				// KV cache barely used, but currently slammed with requests
 				metrics.RealtimeNumRequestsRunning: &metrics.SimpleMetricValue{Value: 50}, // Worst
-				metrics.AvgPromptToksPerReq:        &metrics.SimpleMetricValue{Value: 5},
-				metrics.AvgGenerationToksPerReq:    &metrics.SimpleMetricValue{Value: 5},
-				// throughput score = 15 (Best for throughput, worst for least-request)
+				metrics.KVCacheUsagePerc:           &metrics.SimpleMetricValue{Value: 0.05},
+				// Best for least-kv-cache, worst for least-request
 			},
 			"podC": {
-				// The "Sweet Spot": Medium active requests, medium historical throughput
+				// The "Sweet Spot": Medium active requests, low KV-cache usage
 				metrics.RealtimeNumRequestsRunning: &metrics.SimpleMetricValue{Value: 10}, // Medium
-				metrics.AvgPromptToksPerReq:        &metrics.SimpleMetricValue{Value: 50},
-				metrics.AvgGenerationToksPerReq:    &metrics.SimpleMetricValue{Value: 50},
-				// throughput score = 150 (Medium)
+				metrics.KVCacheUsagePerc:           &metrics.SimpleMetricValue{Value: 0.13},
 			},
 		})
 	pods3 := podsFromCache(c3)
@@ -2317,10 +2311,10 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 	// Update router manager with the new 3-pod cache
 	rm3 := NewRouterManager()
 	rm3.Register(RouterLeastRequest, func() (types.Router, error) { return least.NewLeastRequestTopKRouterWithCache(c3), nil })
-	rm3.Register(RouterThroughput, func() (types.Router, error) { return throughputRouter{cache: c3}, nil })
+	rm3.Register(RouterLeastKvCache, func() (types.Router, error) { return least.NewLeastKvCacheRouterWithCache(c3) })
 	rm3.Init()
 
-	// Test 8c: Single Strategy (least-request) picks Pod A, ignoring that A is historically overloaded
+	// Test 8c: Single Strategy (least-request) picks Pod A, ignoring that A's KV cache is nearly full
 	t.Run("E2E_Comparison_Single_LeastRequest", func(t *testing.T) {
 		ctx := types.NewRoutingContext(context.Background(), "least-request", model, "", "req8c", "")
 		router, _ := rm3.Select(ctx)
@@ -2328,29 +2322,29 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 		assert.Contains(t, targetIP, "1.1.1.1") // Picks Pod A
 	})
 
-	// Test 8d: Single Strategy (throughput) picks Pod B (historically least loaded)
-	t.Run("E2E_Comparison_Single_Throughput", func(t *testing.T) {
-		ctx := types.NewRoutingContext(context.Background(), "throughput", model, "", "req8d", "")
+	// Test 8d: Single Strategy (least-kv-cache) picks Pod B (least KV cache used)
+	t.Run("E2E_Comparison_Single_LeastKvCache", func(t *testing.T) {
+		ctx := types.NewRoutingContext(context.Background(), "least-kv-cache", model, "", "req8d", "")
 		router, _ := rm3.Select(ctx)
 		targetIP, _ := router.Route(ctx, pods3)
 		assert.Contains(t, targetIP, "2.2.2.2") // Picks Pod B
 	})
 
-	// Test 8e: Multi-Strategy (least-request:1, throughput:1) finds the balanced Pod C
+	// Test 8e: Multi-Strategy (least-request:1, least-kv-cache:1) finds the balanced Pod C
 	t.Run("E2E_Comparison_MultiStrategy_Balanced", func(t *testing.T) {
 		// By combining both with equal weight, the router avoids the extremes and picks Pod C
-		ctx := types.NewRoutingContext(context.Background(), "least-request:1,throughput:1", model, "", "req8e", "")
+		ctx := types.NewRoutingContext(context.Background(), "least-request:1,least-kv-cache:1", model, "", "req8e", "")
 		router, _ := rm3.Select(ctx)
 		targetIP, _ := router.Route(ctx, pods3)
 
 		assert.Contains(t, targetIP, "3.3.3.3")
 	})
 
-	// 9. E2E Test: Reviewer's Benchmark Scenario (prefix-cache:0.75, least-request:0.125, throughput:0.125)
-	// Converted to integer coefficients (x8): prefix-cache:6, least-request:1, throughput:1
-	// If the user omits `:1` it uses default weight 1, so the config is `prefix-cache:6,least-request,throughput`
+	// 9. E2E Test: Reviewer's Benchmark Scenario (prefix-cache:0.75, least-request:0.125, least-kv-cache:0.125)
+	// Converted to integer coefficients (x8): prefix-cache:6, least-request:1, least-kv-cache:1
+	// If the user omits `:1` it uses default weight 1, so the config is `prefix-cache:6,least-request,least-kv-cache`
 	t.Run("E2E_MultiStrategy_Reviewer_Benchmark_Simulation", func(t *testing.T) {
-		algString := "prefix-cache:6,least-request,throughput"
+		algString := "prefix-cache:6,least-request,least-kv-cache"
 		ctx := types.NewRoutingContext(context.Background(), types.RoutingAlgorithm(algString), model, "another request", "req8", "")
 
 		router, err := rm.Select(ctx)
@@ -2365,8 +2359,8 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 		// 2. least-request (weight 1): Pod A=10, Pod B=2. (types.PolarityLeast). Max=10, Min=2.
 		//    Pod A: (10-10)/8 = 0.0. Pod B: (10-2)/8 = 1.0.
 		//    Weighted: A = 0.0, B = 1.0
-		// 3. throughput (weight 1): Pod A=250, Pod B=25. (types.PolarityLeast). Max=250, Min=25.
-		//    Pod A: (250-250)/225 = 0.0. Pod B: (250-25)/225 = 1.0.
+		// 3. least-kv-cache (weight 1): Pod A=0.5, Pod B=0.05. (types.PolarityLeast). Max=0.5, Min=0.05.
+		//    Pod A: (0.5-0.5)/0.45 = 0.0. Pod B: (0.5-0.05)/0.45 = 1.0.
 		//    Weighted: A = 0.0, B = 1.0
 		//
 		// Total score A: 6.0 + 0.0 + 0.0 = 6.0

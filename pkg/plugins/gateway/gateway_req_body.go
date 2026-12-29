@@ -689,6 +689,7 @@ var promptFreeStrategies = map[string]struct{}{
 	string(routing.RouterLeastBusyTime):    {},
 	string(routing.RouterUtil):             {},
 	string(routing.RouterLoadBalance):      {},
+	string(routing.RouterThroughput):       {},
 	string(routing.RouterSessionAffinity):  {},
 }
 
