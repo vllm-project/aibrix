@@ -100,13 +100,14 @@ def test_credential_free_configuration_injects_no_static_secrets(monkeypatch, ba
 
 
 @pytest.mark.parametrize(
-    "backend,setting",
+    "backend,name",
     [
-        ("s3", "WORKER_STORAGE_AWS_ENDPOINT_URL"),
-        ("tos", "WORKER_STORAGE_TOS_ENDPOINT"),
-        ("azure", "WORKER_STORAGE_AZURE_ACCOUNT_URL"),
+        ("s3", "STORAGE_AWS_ENDPOINT_URL"),
+        ("tos", "STORAGE_TOS_ENDPOINT"),
+        ("azure", "STORAGE_AZURE_ACCOUNT_URL"),
     ],
 )
+@pytest.mark.parametrize("override", [True, False])
 @pytest.mark.parametrize(
     "url",
     [
@@ -117,11 +118,21 @@ def test_credential_free_configuration_injects_no_static_secrets(monkeypatch, ba
         "https://storage.example/#test-value",
     ],
 )
-def test_endpoint_with_credentials_is_rejected(monkeypatch, backend, setting, url):
+def test_endpoint_with_credentials_is_rejected(
+    monkeypatch, backend, name, override, url
+):
     monkeypatch.setenv("STORAGE_TYPE", backend)
-    monkeypatch.setenv(setting, url)
+    if override:
+        monkeypatch.setattr(envs, name, "http://storage.example")
+        monkeypatch.setenv(f"WORKER_{name}", url)
+    else:
+        monkeypatch.setattr(envs, name, url)
+        monkeypatch.delenv(f"WORKER_{name}", raising=False)
     with pytest.raises(ValueError) as error:
         build_storage_env()
+    # The error names the setting to fix, but not its value.
+    setting = f"WORKER_{name}" if override else name
+    assert str(error.value).startswith(f"{setting} must be ")
     assert "test-value" not in str(error.value)
 
 

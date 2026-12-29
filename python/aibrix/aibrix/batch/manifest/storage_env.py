@@ -87,9 +87,11 @@ def _credential_env(
 def _validate_endpoint(name: str, endpoint: Optional[str]) -> None:
     """Endpoints are rendered as plain values, so keep credentials out of them."""
     if endpoint and any(char in endpoint for char in "@?#"):
-        # Leave the value out of the message, since it may contain a credential.
+        # Name the setting that the value came from. Leave the value out of the
+        # message, since it may contain a credential.
+        source = f"WORKER_{name}" if os.getenv(f"WORKER_{name}") else name
         raise ValueError(
-            f"{name} must be an endpoint without userinfo, query, or fragment"
+            f"{source} must be an endpoint without userinfo, query, or fragment"
         )
 
 
