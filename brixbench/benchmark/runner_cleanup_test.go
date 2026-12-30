@@ -16,7 +16,11 @@ limitations under the License.
 
 package benchmark
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/vllm-project/aibrix/brixbench/internal/resolver"
+)
 
 func TestCleanupAfterTestEnabledDefaultsToFlag(t *testing.T) {
 	t.Setenv("BENCHMARK_CLEANUP_AFTER_TEST", "")
@@ -103,5 +107,25 @@ func TestPodMonitoringStrictUsesEnvOverride(t *testing.T) {
 
 	if !podMonitoringStrictEnabled() {
 		t.Fatalf("expected pod monitoring strict mode to be enabled by env override")
+	}
+}
+
+func TestCheckExistingNamespaceRequirement(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		required, reset, cleanup bool
+		wantErr                  bool
+	}{
+		{name: "not required", reset: true, cleanup: true},
+		{name: "required and preserved", required: true},
+		{name: "required with reset", required: true, reset: true, wantErr: true},
+		{name: "required with cleanup", required: true, cleanup: true, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkExistingNamespaceRequirement(resolver.Test{Name: "case", RequiresExistingNamespace: tc.required}, tc.reset, tc.cleanup)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err=%v, wantErr=%t", err, tc.wantErr)
+			}
+		})
 	}
 }

@@ -1,5 +1,7 @@
 # Single-role StormService for the original Wan2.1 T2V 14B weights in TOS.
 # Provision tos-credential in brixbench-adhoc before applying this manifest.
+# Run the scenario with BENCHMARK_RESET_BEFORE_TEST=false and
+# BENCHMARK_CLEANUP_AFTER_TEST=false so the namespace and the Secret are kept.
 # The served name matches the DNS-compatible StormService and Service names.
 # Weights use disk emptyDir storage and are lost when the Pod is replaced.
 apiVersion: v1

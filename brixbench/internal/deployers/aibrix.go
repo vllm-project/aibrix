@@ -251,19 +251,20 @@ func (d *AIBrixDeployer) waitForEnginePodsReady(ctx context.Context) error {
 		return fmt.Errorf("failed to infer model name for engine readiness: %w", err)
 	}
 	selector := "model.aibrix.ai/name=" + modelName
+	var lastErr error
 	for i := 0; i < 30; i++ {
+		if i > 0 {
+			time.Sleep(2 * time.Second)
+		}
 		output, err := d.runLoggedCommand(ctx, "wait-engine-pods-ready", "kubectl", "wait", "--for=condition=ready", "--timeout=30s", "pods", "-l", selector, "-n", d.namespace)
 		if err == nil {
 			fmt.Printf("Engine pods for model %s are ready in %s: %s\n", modelName, d.namespace, strings.TrimSpace(output))
 			return nil
 		}
-		if i == 29 {
-			resourceState := d.bestEffortCapture(ctx, fmt.Sprintf("kubectl get stormservice,svc,pods -n %s -o wide 2>/dev/null || true", shellQuote(d.namespace)))
-			return fmt.Errorf("engine pods for model %s were not ready in namespace %s after retries: %w\ncurrent resources:\n%s", modelName, d.namespace, err, resourceState)
-		}
-		time.Sleep(2 * time.Second)
+		lastErr = err
 	}
-	return fmt.Errorf("engine pods were not ready in namespace %s", d.namespace)
+	resourceState := d.bestEffortCapture(ctx, fmt.Sprintf("kubectl get stormservice,svc,pods -n %s -o wide 2>/dev/null || true", shellQuote(d.namespace)))
+	return fmt.Errorf("engine pods for model %s were not ready in namespace %s after retries: %w\ncurrent resources:\n%s", modelName, d.namespace, lastErr, resourceState)
 }
 
 func (d *AIBrixDeployer) waitForStormServiceResources(ctx context.Context) error {

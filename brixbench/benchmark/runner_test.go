@@ -103,6 +103,11 @@ func executeScenarioTestCase(t *testing.T, scenarioName string, scenarioLogRoot 
 		t.Logf("Warning: failed to stage publish inputs for %s: %v", testCase.Name, err)
 	}
 
+	if err := checkExistingNamespaceRequirement(testCase, resetBefore, cleanupAfter); err != nil {
+		result.Error = fmt.Sprintf("Preparation failed: %v", err)
+		return result, err
+	}
+
 	if shouldRunDynamoStaleCleanup(testCase, resetBefore) {
 		staleCleanupDone := progressStep(t, "clear stale Dynamo resources in namespace %s for %s", benchmarkNamespace, testCase.Name)
 		if cleanupErr := deployers.CleanupStaleDynamoNamespace(ctx, benchmarkNamespace, testCase.Engine.Manifest, projectRoot, caseLogDir); cleanupErr != nil {
@@ -189,6 +194,16 @@ func benchmarkNamespaceForTestCase(testCase resolver.Test) string {
 		return deployers.LLMdBenchmarkNamespace
 	}
 	return defaultBenchmarkNamespace
+}
+
+// checkExistingNamespaceRequirement rejects a test that depends on resources
+// already present in the benchmark namespace when the runner would delete that
+// namespace before or after the test.
+func checkExistingNamespaceRequirement(testCase resolver.Test, resetBefore, cleanupAfter bool) error {
+	if !testCase.RequiresExistingNamespace || (!resetBefore && !cleanupAfter) {
+		return nil
+	}
+	return fmt.Errorf("test case %s sets requiresExistingNamespace: run it with BENCHMARK_RESET_BEFORE_TEST=false and BENCHMARK_CLEANUP_AFTER_TEST=false (reset=%t, cleanup=%t)", testCase.Name, resetBefore, cleanupAfter)
 }
 
 func shouldRunStormServicePreflight(testCase resolver.Test) bool {

@@ -167,12 +167,11 @@ func buildAggregateRows(scenario *resolver.Scenario, summary scenarioSummary, ru
 		}
 		topology := inferTopology(result.TestCase)
 		router := strings.TrimSpace(tc.Gateway.Env["ROUTING_ALGORITHM"])
+		if router == "" && platform == "aibrix" {
+			router = recordedGatewayRoutingAlgorithm(result.ResultPath)
+		}
 		if router == "" {
-			if strings.TrimSpace(result.ResultPath) != "" {
-				router = recordedGatewayRoutingAlgorithm(result.ResultPath)
-			} else {
-				router = inferRouter(result.TestCase)
-			}
+			router = inferRouter(result.TestCase)
 		}
 		var model, workload string
 		if benchmarkKind == "vllm-omni-bench" {
@@ -801,10 +800,29 @@ func TestBuildAggregateRowsSeriesLabelAndCommit(t *testing.T) {
 			{Name: "llmd-pd-4p4d-singlenode-r8", Provider: &llmd, Engine: resolver.Engine{Type: "vllm"}, BenchmarkKind: "vllm-bench", Benchmark: benchmarkPath},
 		},
 	}
+	// Every case has a result path. The Dynamo and llm-d directories hold a
+	// Gateway Pod snapshot that must not replace the router named in the test case.
+	resultPaths := map[string]string{}
+	for name, snapshot := range map[string]string{
+		"aibrix": "",
+		"dynamo": "spec:\n  containers:\n    - env:\n        - name: ROUTING_ALGORITHM\n          value: random\n",
+		"llmd":   "spec:\n  containers:\n    - env:\n        - name: ROUTING_ALGORITHM\n          value: random\n",
+	} {
+		caseDir := filepath.Join(t.TempDir(), name)
+		if err := os.MkdirAll(filepath.Join(caseDir, "resource-yaml"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if snapshot != "" {
+			if err := os.WriteFile(filepath.Join(caseDir, "resource-yaml", "gateway-pod-0.yaml"), []byte(snapshot), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		resultPaths[name] = filepath.Join(caseDir, "bench_results.json")
+	}
 	summary := scenarioSummary{Results: []scenarioCaseResult{
-		{TestCase: "aibrix-pd-4p4d-singlenode-r8", Status: "passed", Version: "v0.6.0", ResolvedCommit: "abcdef1234567890", Metrics: map[string]any{"request_rate": 8, "num_prompts": 1000, "mean_ttft_ms": 1.5}},
-		{TestCase: "dynamo-v1.2.1-qwen3-8b-round-robin-4p4d-singlenode-r16", Status: "passed", Version: "v1.2.1", Metrics: map[string]any{"request_rate": 16}},
-		{TestCase: "llmd-pd-4p4d-singlenode-r8", Status: "failed"},
+		{TestCase: "aibrix-pd-4p4d-singlenode-r8", Status: "passed", Version: "v0.6.0", ResolvedCommit: "abcdef1234567890", ResultPath: resultPaths["aibrix"], Metrics: map[string]any{"request_rate": 8, "num_prompts": 1000, "mean_ttft_ms": 1.5}},
+		{TestCase: "dynamo-v1.2.1-qwen3-8b-round-robin-4p4d-singlenode-r16", Status: "passed", Version: "v1.2.1", ResultPath: resultPaths["dynamo"], Metrics: map[string]any{"request_rate": 16}},
+		{TestCase: "llmd-pd-4p4d-singlenode-r8", Status: "failed", ResultPath: resultPaths["llmd"]},
 	}}
 	startedAt := time.Date(2026, time.August, 5, 3, 6, 37, 0, time.FixedZone("CST", 8*60*60))
 	rows, err := buildAggregateRows(scenario, summary, "run-1", publishConfig{bucket: "b", prefix: "p"}, startedAt, startedAt.Add(time.Hour))
