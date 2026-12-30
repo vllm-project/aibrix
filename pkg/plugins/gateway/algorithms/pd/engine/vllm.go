@@ -57,9 +57,9 @@ func (h *VLLMHandler) IsAsync() bool { return false }
 // safe to reject regardless of which connector the request ends up on.
 func (h *VLLMHandler) ControlledFields() []string { return transfer.AllControlledFields() }
 
-// AugmentPrefillRequest mints the id that pairs the two legs of this dispatch
-// and lets the agent write it into the prefill request. The agent reads it back
-// from routingCtx for the decode request in MergePrefillResponse.
+// AugmentPrefillRequest lets the agent resolved for the prefill pod write the
+// prefill request. For SHFS it first creates the id that pairs the two legs of
+// this dispatch; the agent reads it from routingCtx for both requests.
 func (h *VLLMHandler) AugmentPrefillRequest(
 	routingCtx *types.RoutingContext,
 	pod *v1.Pod,
@@ -69,7 +69,9 @@ func (h *VLLMHandler) AugmentPrefillRequest(
 	if err != nil {
 		return nil, err
 	}
-	routingCtx.SetPDRequestID(NewPDRequestID(routingCtx.RequestID))
+	if agent.Type() == transfer.ConnectorTypeSHFS {
+		routingCtx.SetPDRequestID(NewPDRequestID(routingCtx.RequestID))
+	}
 	return agent.AugmentPrefillRequest(routingCtx, pod, body)
 }
 

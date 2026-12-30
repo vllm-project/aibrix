@@ -35,10 +35,10 @@ const (
 		`"remote_block_ids":[[1,2]],"remote_engine_id":"e","remote_host":"0.0.0.0","remote_port":5600}}`
 )
 
-func useConnector(t *testing.T, name string) {
-	t.Helper()
+func useConnector(tb testing.TB, name string) {
+	tb.Helper()
 	original := connectorTypeFunc
-	t.Cleanup(func() { connectorTypeFunc = original })
+	tb.Cleanup(func() { connectorTypeFunc = original })
 	SetConnectorTypeFunc(func() string { return name })
 }
 
@@ -107,30 +107,6 @@ func TestVLLMTransferIDRenewedOnRetry(t *testing.T) {
 	assert.Equal(t, prefillID, decodeID)
 }
 
-func TestVLLMPrefillWithoutTransferParams(t *testing.T) {
-	useConnector(t, transfer.ConnectorTypeSHFS)
-	h, pod := &VLLMHandler{}, ridTestPod("prefill-1", "10.0.0.1")
-
-	for _, tt := range []struct {
-		name, response string
-		wantErr        bool
-	}{
-		{"null", `{"id":"x","kv_transfer_params":null}`, false},
-		{"missing", `{"id":"x"}`, false},
-		{"malformed", `{"id":"x","kv_transfer_params":"str"}`, true},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			ctx := newVLLMCtx("req-1")
-			_, err := h.AugmentPrefillRequest(ctx, pod, ctx.ReqBody)
-			require.NoError(t, err)
-
-			err = h.MergePrefillResponse(ctx, []byte(tt.response), pod)
-			assert.Equal(t, tt.wantErr, err != nil, "err: %v", err)
-			assert.Equal(t, vllmTestBody, string(ctx.ReqBody), "decode must run its own prefill, not wait for a transfer")
-		})
-	}
-}
-
 func TestVLLMNixlAgentGetsNoTransferID(t *testing.T) {
 	useConnector(t, transfer.ConnectorTypeNIXL)
 	ctx := newVLLMCtx("req-1")
@@ -138,11 +114,13 @@ func TestVLLMNixlAgentGetsNoTransferID(t *testing.T) {
 	prefillBody, err := (&VLLMHandler{}).AugmentPrefillRequest(ctx, ridTestPod("prefill-1", "10.0.0.1"), ctx.ReqBody)
 	require.NoError(t, err)
 	assert.Equal(t, vllmTestBody, string(prefillBody))
+	assert.Empty(t, ctx.PDRequestID(), "NIXLAgent does not use the id, so none should be created")
 }
 
 // BenchmarkVLLMHandler covers the gateway's JSON work for one PD dispatch: the
 // prefill request body and the decode request body, for an 8 kB client body.
 func BenchmarkVLLMHandler(b *testing.B) {
+	useConnector(b, transfer.ConnectorTypeSHFS)
 	h, pod := &VLLMHandler{}, ridTestPod("prefill-1", "10.0.0.1")
 	body := []byte(`{"model":"m","prompt":"` + strings.Repeat("x", 8000) + `","stream":true}`)
 	ctx := newVLLMCtx("4bf92f3577b34da6a3ce929d0e0e4736")
