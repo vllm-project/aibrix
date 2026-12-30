@@ -27,7 +27,7 @@ import (
 
 type User struct {
 	Name string `json:"name" validate:"required"`
-	Rpm  int64  `json:"rpm"`
+	Rpm  int64  `json:"rpm"` // Deprecated: retained for metadata compatibility and ignored by the gateway.
 	Tpm  int64  `json:"tpm"`
 }
 

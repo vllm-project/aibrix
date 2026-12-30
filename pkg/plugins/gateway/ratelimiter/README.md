@@ -40,14 +40,14 @@ Two limiter instances are created at server startup:
 
 | Instance           | Constructor arg `name` | `windowSize` | Purpose                           |
 |--------------------|------------------------|--------------|-----------------------------------|
-| `ratelimiter`      | `"aibrix"`             | 1 minute     | Per-user RPM and TPM enforcement  |
+| `ratelimiter`      | `"aibrix"`             | 1 minute     | Per-user TPM enforcement          |
 | `modelRateLimiter` | `"aibrix_model"`       | 1 second     | Per-profile model RPS enforcement |
 
 The separate `name` prefix ensures the two limiters' keys never collide in Redis.
 
-### Per-user limits (RPM / TPM)
+### Per-user TPM
 
-Counter keys follow the pattern `aibrix:{username}_{RPM|TPM}_CURRENT:60000:counter`. Limits are read from the user record resolved during request header processing.
+The gateway reads the user's token limit during request header processing and charges the reported token usage to `aibrix:{username}_TPM_CURRENT:60000:counter`. A missing or zero `tpm` selects 100,000 tokens per minute. The gateway ignores legacy `rpm` values and leaves old request counters to expire.
 
 ### Per-profile model RPS
 

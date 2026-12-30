@@ -162,6 +162,21 @@ msgid ""
 "request/response, so ordinary model-based routing is enough."
 msgstr "``POST /v1/videos/sync`` 不需要这些：它是单次请求/响应，因此普通的按模型路由就足够了。"
 
+#: ../../source/features/gateway-routing/omni-video.rst:57
+msgid ""
+"The gateway exempts ``GET /v1/videos/{id}``, ``GET "
+"/v1/videos/{id}/content``, and ``DELETE /v1/videos/{id}`` from model RPS "
+"limits. Polling, downloads, and cleanup do not consume the request quota "
+"for new jobs. Other operations, including ``POST /v1/videos``, ``POST "
+"/v1/videos/sync``, and ``POST /v1/videos/{id}/remix``, still count toward "
+"model RPS limits. To limit the rate of follow-up requests, configure a "
+"limit upstream."
+msgstr ""
+"网关对 ``GET /v1/videos/{id}``、``GET /v1/videos/{id}/content`` 和 ``DELETE "
+"/v1/videos/{id}`` 免除模型 RPS 限制。轮询、下载和清理不会占用新任务的请求配额。其他操作（包括 ``POST "
+"/v1/videos``、``POST /v1/videos/sync`` 和 ``POST "
+"/v1/videos/{id}/remix``）仍计入模型 RPS 限额。若需限制后续请求的速率，请在上游配置限流。"
+
 #: ../../source/features/gateway-routing/omni-video.rst:55
 msgid "Step 1 — Deploy the Video Generation Model"
 msgstr "步骤 1 — 部署视频生成模型"

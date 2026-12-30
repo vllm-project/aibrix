@@ -49,7 +49,6 @@ func Test_handleRequestHeaders(t *testing.T) {
 		headers    []*configPb.HeaderValueOption
 		routingCtx *types.RoutingContext
 		user       utils.User
-		rpm        int64
 	}
 
 	// testCase represents a test case with its validation function
@@ -58,18 +57,17 @@ func Test_handleRequestHeaders(t *testing.T) {
 		requestHeaders []*configPb.HeaderValue
 		user           utils.User
 		expected       testResponse
-		validate       func(*testing.T, *testCase, *extProcPb.ProcessingResponse, utils.User, *types.RoutingContext, int64)
+		validate       func(*testing.T, *testCase, *extProcPb.ProcessingResponse, utils.User, *types.RoutingContext)
 	}
 
 	// defaultSuccessValidator provides common assertions for successful request header processing.
-	defaultSuccessValidator := func(t *testing.T, tt *testCase, resp *extProcPb.ProcessingResponse, user utils.User, routingCtx *types.RoutingContext, rpm int64) {
+	defaultSuccessValidator := func(t *testing.T, tt *testCase, resp *extProcPb.ProcessingResponse, user utils.User, routingCtx *types.RoutingContext) {
 		assert.Equal(t, tt.expected.statusCode, envoyTypePb.StatusCode_OK)
 		assert.Equal(t, tt.expected.headers, resp.GetRequestHeaders().GetResponse().GetHeaderMutation().GetSetHeaders())
 		assert.Equal(t, tt.expected.user, user)
 		assert.NotNil(t, routingCtx)
 		assert.Equal(t, tt.expected.routingCtx.ReqPath, routingCtx.ReqPath)
 		assert.Equal(t, tt.expected.routingCtx.ReqHeaders, routingCtx.ReqHeaders)
-		assert.Equal(t, tt.expected.rpm, rpm)
 	}
 
 	const (
@@ -96,7 +94,6 @@ func Test_handleRequestHeaders(t *testing.T) {
 					ReqHeaders: map[string]string{HeaderRoutingStrategy: "not-found-strategy"},
 				},
 				user: utils.User{},
-				rpm:  0,
 			},
 			validate: defaultSuccessValidator,
 		},
@@ -120,15 +117,13 @@ func Test_handleRequestHeaders(t *testing.T) {
 				},
 				routingCtx: nil,
 				user:       utils.User{},
-				rpm:        0,
 			},
-			validate: func(t *testing.T, tt *testCase, resp *extProcPb.ProcessingResponse, user utils.User, routingCtx *types.RoutingContext, rpm int64) {
+			validate: func(t *testing.T, tt *testCase, resp *extProcPb.ProcessingResponse, user utils.User, routingCtx *types.RoutingContext) {
 				// Validate request headers info
 				assert.Equal(t, tt.expected.statusCode, resp.GetImmediateResponse().GetStatus().GetCode())
 				assert.Equal(t, tt.expected.headers, resp.GetImmediateResponse().GetHeaders().GetSetHeaders())
 				assert.Equal(t, tt.expected.user, user)
 				assert.Nil(t, routingCtx)
-				assert.Equal(t, tt.expected.rpm, rpm)
 				// Verify no special headers are set
 				for _, header := range resp.GetRequestHeaders().GetResponse().GetHeaderMutation().GetSetHeaders() {
 					assert.NotEqual(t, HeaderWentIntoReqHeaders, header.Header.Key)
@@ -165,7 +160,6 @@ func Test_handleRequestHeaders(t *testing.T) {
 					ReqHeaders: map[string]string{authorizationKey: "token:test-token", HeaderRoutingStrategy: "random"},
 				},
 				user: utils.User{},
-				rpm:  0,
 			},
 			validate: defaultSuccessValidator,
 		},
@@ -203,7 +197,6 @@ func Test_handleRequestHeaders(t *testing.T) {
 					},
 				},
 				user: utils.User{},
-				rpm:  0,
 			},
 			validate: defaultSuccessValidator,
 		},
@@ -231,7 +224,6 @@ func Test_handleRequestHeaders(t *testing.T) {
 					},
 				},
 				user: utils.User{},
-				rpm:  0,
 			},
 			validate: defaultSuccessValidator,
 		},
@@ -259,7 +251,6 @@ func Test_handleRequestHeaders(t *testing.T) {
 					},
 				},
 				user: utils.User{},
-				rpm:  0,
 			},
 			validate: defaultSuccessValidator,
 		},
@@ -287,7 +278,6 @@ func Test_handleRequestHeaders(t *testing.T) {
 					},
 				},
 				user: utils.User{},
-				rpm:  0,
 			},
 			validate: defaultSuccessValidator,
 		},
@@ -315,7 +305,6 @@ func Test_handleRequestHeaders(t *testing.T) {
 					},
 				},
 				user: utils.User{},
-				rpm:  0,
 			},
 			validate: defaultSuccessValidator,
 		},
@@ -339,10 +328,9 @@ func Test_handleRequestHeaders(t *testing.T) {
 					},
 				},
 				user: utils.User{},
-				rpm:  0,
 			},
-			validate: func(t *testing.T, tt *testCase, resp *extProcPb.ProcessingResponse, user utils.User, routingCtx *types.RoutingContext, rpm int64) {
-				defaultSuccessValidator(t, tt, resp, user, routingCtx, rpm)
+			validate: func(t *testing.T, tt *testCase, resp *extProcPb.ProcessingResponse, user utils.User, routingCtx *types.RoutingContext) {
+				defaultSuccessValidator(t, tt, resp, user, routingCtx)
 				assert.Equal(t, traceID, routingCtx.RequestID)
 				assert.NotEqual(t, fallbackRequestID, routingCtx.RequestID)
 			},
@@ -376,7 +364,7 @@ func Test_handleRequestHeaders(t *testing.T) {
 			}
 
 			rootSpan := trace.SpanFromContext(context.Background())
-			resp, user, rpm, routingCtx, _ := server.HandleRequestHeaders(
+			resp, user, _, routingCtx, _ := server.HandleRequestHeaders(
 				context.Background(),
 				fallbackRequestID,
 				rootSpan,
@@ -384,7 +372,7 @@ func Test_handleRequestHeaders(t *testing.T) {
 			)
 
 			// Validate response using test-specific validation function
-			tt.validate(subtest, &tt, resp, user, routingCtx, rpm)
+			tt.validate(subtest, &tt, resp, user, routingCtx)
 		})
 	}
 }
@@ -484,11 +472,10 @@ func TestHandleRequestHeadersBearerTokenAuth(t *testing.T) {
 		}
 
 		rootSpan := trace.SpanFromContext(context.TODO())
-		resp, user, rpm, routingCtx, _ := server.HandleRequestHeaders(context.Background(), "test-request-id", rootSpan, req)
+		resp, user, _, routingCtx, _ := server.HandleRequestHeaders(context.Background(), "test-request-id", rootSpan, req)
 
 		assert.Nil(t, resp.GetImmediateResponse())
 		assert.Equal(t, utils.User{}, user)
-		assert.EqualValues(t, 0, rpm)
 		assert.Equal(t, PathCompletions, routingCtx.ReqPath)
 		assert.Equal(t, map[string]string{"Authorization": "Bearer secret-1", HeaderRoutingStrategy: "random"}, routingCtx.ReqHeaders)
 		assert.Empty(t, resp.GetRequestHeaders().GetResponse().GetHeaderMutation().GetRemoveHeaders())
@@ -512,11 +499,10 @@ func TestHandleRequestHeadersBearerTokenAuth(t *testing.T) {
 		}
 
 		rootSpan := trace.SpanFromContext(context.TODO())
-		resp, user, rpm, routingCtx, _ := server.HandleRequestHeaders(context.Background(), "test-request-id", rootSpan, req)
+		resp, user, _, routingCtx, _ := server.HandleRequestHeaders(context.Background(), "test-request-id", rootSpan, req)
 
 		assert.Equal(t, envoyTypePb.StatusCode_Unauthorized, resp.GetImmediateResponse().GetStatus().GetCode())
 		assert.Equal(t, utils.User{}, user)
-		assert.EqualValues(t, 0, rpm)
 		assert.Nil(t, routingCtx)
 		assert.Contains(t, resp.GetImmediateResponse().GetBody(), ErrorCodeInvalidAPIKey)
 		assert.Contains(t, resp.GetImmediateResponse().GetBody(), `"param":"api_key"`)
@@ -541,11 +527,10 @@ func TestHandleRequestHeadersBearerTokenAuth(t *testing.T) {
 		}
 
 		rootSpan := trace.SpanFromContext(context.TODO())
-		resp, user, rpm, routingCtx, _ := server.HandleRequestHeaders(context.Background(), "test-request-id", rootSpan, req)
+		resp, user, _, routingCtx, _ := server.HandleRequestHeaders(context.Background(), "test-request-id", rootSpan, req)
 
 		assert.Equal(t, envoyTypePb.StatusCode_Unauthorized, resp.GetImmediateResponse().GetStatus().GetCode())
 		assert.Equal(t, utils.User{}, user)
-		assert.EqualValues(t, 0, rpm)
 		assert.Nil(t, routingCtx)
 		assert.Contains(t, resp.GetImmediateResponse().GetBody(), ErrorCodeInvalidAPIKey)
 	})
@@ -569,11 +554,10 @@ func TestHandleRequestHeadersBearerTokenAuth(t *testing.T) {
 		}
 
 		rootSpan := trace.SpanFromContext(context.TODO())
-		resp, user, rpm, routingCtx, _ := server.HandleRequestHeaders(context.Background(), "test-request-id", rootSpan, req)
+		resp, user, _, routingCtx, _ := server.HandleRequestHeaders(context.Background(), "test-request-id", rootSpan, req)
 
 		assert.Equal(t, envoyTypePb.StatusCode_Unauthorized, resp.GetImmediateResponse().GetStatus().GetCode())
 		assert.Equal(t, utils.User{}, user)
-		assert.EqualValues(t, 0, rpm)
 		assert.Nil(t, routingCtx)
 		assert.Contains(t, resp.GetImmediateResponse().GetBody(), ErrorCodeInvalidAPIKey)
 		assert.Contains(t, resp.GetImmediateResponse().GetBody(), `"param":"api_key"`)

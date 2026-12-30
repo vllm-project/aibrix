@@ -694,11 +694,11 @@ msgstr ""
 #: ../../source/production/gateway.rst:437
 msgid ""
 "Set ``AIBRIX_DISABLE_RATE_LIMITING=true`` on the gateway plugin to "
-"disable AIBrix user RPM/TPM and model RPS quota enforcement. The setting "
+"disable AIBrix user TPM and model RPS quota enforcement. The setting "
 "defaults to ``false``. When disabled, the gateway skips AIBrix user "
 "lookup and does not use the ``user`` header as routing identity, but it "
 "forwards the header unchanged."
-msgstr ""
+msgstr "在网关插件上设置 ``AIBRIX_DISABLE_RATE_LIMITING=true`` 可禁用 AIBrix 的用户 TPM 和模型 RPS 限额。此设置默认为 ``false``。禁用限流后，网关会跳过 AIBrix 用户查询，不再使用 ``user`` 请求头作为路由身份，但仍会原样转发该请求头。"
 
 #: ../../source/production/gateway.rst:449
 msgid ""

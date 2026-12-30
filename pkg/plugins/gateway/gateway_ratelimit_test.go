@@ -19,9 +19,6 @@ package gateway
 import (
 	"context"
 	"errors"
-	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,288 +38,66 @@ import (
 	v1 "k8s.io/api/core/v1"
 )
 
-func TestCheckRPM(t *testing.T) {
-	t.Run("get failure returns internal server error", func(t *testing.T) {
-		rl := &mockRateLimiter{}
-		rl.On("Get", mock.Anything, "alice_RPM_CURRENT").Return(int64(0), errors.New("redis down")).Once()
-
-		s := &Server{ratelimiter: rl}
-		code, err := s.checkRPM(context.Background(), "alice", 10)
-
-		assert.Equal(t, envoyTypePb.StatusCode_InternalServerError, code)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "fail to get RPM for user: alice")
-		rl.AssertExpectations(t)
-	})
-
-	t.Run("exceeding limit returns too many requests", func(t *testing.T) {
-		rl := &mockRateLimiter{}
-		rl.On("Get", mock.Anything, "alice_RPM_CURRENT").Return(int64(10), nil).Once()
-
-		s := &Server{ratelimiter: rl}
-		code, err := s.checkRPM(context.Background(), "alice", 10)
-
-		assert.Equal(t, envoyTypePb.StatusCode_TooManyRequests, code)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "has exceeded RPM")
-		rl.AssertExpectations(t)
-	})
-
-	t.Run("below limit returns ok", func(t *testing.T) {
-		rl := &mockRateLimiter{}
-		rl.On("Get", mock.Anything, "alice_RPM_CURRENT").Return(int64(9), nil).Once()
-
-		s := &Server{ratelimiter: rl}
-		code, err := s.checkRPM(context.Background(), "alice", 10)
-
-		assert.Equal(t, envoyTypePb.StatusCode_OK, code)
-		assert.NoError(t, err)
-		rl.AssertExpectations(t)
-	})
+func TestLegacyUserRequestLimitIgnored(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	ctx := context.Background()
+	require.NoError(t, mr.Set("aibrix-users/alice", `{"name":"alice","rpm":1}`))
+	server := &Server{
+		redisClient: client,
+		ratelimiter: ratelimiter.NewRedisAccountRateLimiter("aibrix", client, time.Minute),
+	}
+	req := &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_RequestHeaders{
+		RequestHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+			{Key: userKey, RawValue: []byte("alice")},
+			{Key: pathKey, RawValue: []byte(PathChatCompletions)},
+		}}},
+	}}
+	for range 2 {
+		resp, user, _, _, _ := server.HandleRequestHeaders(ctx, "req", trace.SpanFromContext(ctx), req)
+		require.Nil(t, resp.GetImmediateResponse())
+		assert.EqualValues(t, 100_000, user.Tpm)
+	}
+	assert.Equal(t, []string{"aibrix-users/alice"}, mr.Keys())
 }
 
-func TestIncrRPM(t *testing.T) {
-	t.Run("increment failure returns internal server error", func(t *testing.T) {
-		rl := &mockRateLimiter{}
-		rl.On("Incr", mock.Anything, "alice_RPM_CURRENT", int64(1)).Return(int64(0), errors.New("redis down")).Once()
-
-		s := &Server{ratelimiter: rl}
-		rpm, code, err := s.incrRPM(context.Background(), "alice")
-
-		assert.Equal(t, int64(0), rpm)
-		assert.Equal(t, envoyTypePb.StatusCode_InternalServerError, code)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "fail to increment RPM for user: alice")
-		rl.AssertExpectations(t)
-	})
-
-	t.Run("increment success returns updated rpm", func(t *testing.T) {
-		rl := &mockRateLimiter{}
-		rl.On("Incr", mock.Anything, "alice_RPM_CURRENT", int64(1)).Return(int64(7), nil).Once()
-
-		s := &Server{ratelimiter: rl}
-		rpm, code, err := s.incrRPM(context.Background(), "alice")
-
-		assert.Equal(t, int64(7), rpm)
-		assert.Equal(t, envoyTypePb.StatusCode_OK, code)
-		assert.NoError(t, err)
-		rl.AssertExpectations(t)
-	})
-}
-
-func TestCheckLimitsRPMAdmission(t *testing.T) {
-	user := utils.User{Name: "alice", Rpm: 1, Tpm: 100}
-
-	t.Run("request within the limit is admitted", func(t *testing.T) {
-		rl := &mockRateLimiter{}
-		rl.On("Get", mock.Anything, "alice_RPM_CURRENT").Return(int64(0), nil).Once()
-		rl.On("Incr", mock.Anything, "alice_RPM_CURRENT", int64(1)).Return(int64(1), nil).Once()
-		rl.On("Get", mock.Anything, "alice_TPM_CURRENT").Return(int64(0), nil).Once()
-
-		s := &Server{ratelimiter: rl}
-		rpm, resp, err := s.checkLimits(context.Background(), user)
-
-		assert.NoError(t, err)
-		assert.Nil(t, resp)
-		assert.Equal(t, int64(1), rpm)
-		rl.AssertExpectations(t)
-	})
-
-	t.Run("increment past the limit returns 429 and refunds it", func(t *testing.T) {
-		rl := &mockRateLimiter{}
-		// Another request incremented the counter after this one read it.
-		rl.On("Get", mock.Anything, "alice_RPM_CURRENT").Return(int64(0), nil).Once()
-		rl.On("Incr", mock.Anything, "alice_RPM_CURRENT", int64(1)).Return(int64(2), nil).Once()
-		rl.On("Incr", mock.Anything, "alice_RPM_CURRENT", int64(-1)).Return(int64(1), nil).Once()
-		rl.On("Get", mock.Anything, "alice_TPM_CURRENT").Return(int64(0), nil).Maybe()
-
-		s := &Server{ratelimiter: rl}
-		rpm, resp, err := s.checkLimits(context.Background(), user)
-
-		if assert.Error(t, err) {
-			assert.Contains(t, err.Error(), "has exceeded RPM")
-		}
-		assert.Equal(t, int64(0), rpm)
-		assertRPMExceeded(t, resp)
-		rl.AssertExpectations(t)
-	})
-
-	t.Run("failed refund still returns 429", func(t *testing.T) {
-		rl := &mockRateLimiter{}
-		rl.On("Get", mock.Anything, "alice_RPM_CURRENT").Return(int64(0), nil).Once()
-		rl.On("Incr", mock.Anything, "alice_RPM_CURRENT", int64(1)).Return(int64(2), nil).Once()
-		rl.On("Incr", mock.Anything, "alice_RPM_CURRENT", int64(-1)).Return(int64(0), errors.New("redis down")).Once()
-		rl.On("Get", mock.Anything, "alice_TPM_CURRENT").Return(int64(0), nil).Maybe()
-
-		s := &Server{ratelimiter: rl}
-		rpm, resp, err := s.checkLimits(context.Background(), user)
-
-		assert.Error(t, err)
-		assert.Equal(t, int64(0), rpm)
-		assertRPMExceeded(t, resp)
-		rl.AssertExpectations(t)
-	})
-
-	t.Run("request rejected for TPM keeps no RPM slot", func(t *testing.T) {
-		redisServer := miniredis.RunT(t)
-		redisClient := redis.NewClient(&redis.Options{Addr: redisServer.Addr()})
-		t.Cleanup(func() { _ = redisClient.Close() })
-		rl := ratelimiter.NewRedisAccountRateLimiter("aibrix", redisClient, time.Minute)
-		_, err := rl.Incr(context.Background(), "alice_TPM_CURRENT", user.Tpm)
-		require.NoError(t, err)
-		s := &Server{ratelimiter: rl}
-
-		for range 3 {
-			rpm, resp, err := s.checkLimits(context.Background(), user)
-			if assert.Error(t, err) {
-				assert.Contains(t, err.Error(), "has exceeded TPM")
-			}
-			assert.Equal(t, int64(0), rpm)
-			imm := resp.GetImmediateResponse()
-			require.NotNil(t, imm)
-			assert.Equal(t, envoyTypePb.StatusCode_TooManyRequests, imm.GetStatus().GetCode())
-			assert.Contains(t, imm.GetBody(), ErrorCodeRateLimitExceeded)
-			if assert.NotEmpty(t, imm.GetHeaders().GetSetHeaders()) {
-				assert.Equal(t, HeaderErrorTPMExceeded, imm.GetHeaders().GetSetHeaders()[0].GetHeader().GetKey())
-				assert.Equal(t, "true", string(imm.GetHeaders().GetSetHeaders()[0].GetHeader().GetRawValue()))
-			}
-		}
-		usage, err := rl.Get(context.Background(), "alice_RPM_CURRENT")
-		require.NoError(t, err)
-		assert.Equal(t, int64(0), usage, "a request rejected for TPM must not use up the user's RPM")
-	})
-
-	t.Run("TPM read failure takes no RPM slot", func(t *testing.T) {
-		rl := &mockRateLimiter{}
-		rl.On("Get", mock.Anything, "alice_RPM_CURRENT").Return(int64(0), nil).Once()
-		rl.On("Get", mock.Anything, "alice_TPM_CURRENT").Return(int64(0), errors.New("redis down")).Once()
-
-		s := &Server{ratelimiter: rl}
-		rpm, resp, err := s.checkLimits(context.Background(), user)
-
-		assert.Error(t, err)
-		assert.Equal(t, int64(0), rpm)
-		require.NotNil(t, resp.GetImmediateResponse())
-		assert.Equal(t, envoyTypePb.StatusCode_InternalServerError, resp.GetImmediateResponse().GetStatus().GetCode())
-		rl.AssertExpectations(t)
-		rl.AssertNotCalled(t, "Incr", mock.Anything, "alice_RPM_CURRENT", int64(1))
-	})
-
-	t.Run("request already over RPM is told so", func(t *testing.T) {
-		rl := &mockRateLimiter{}
-		rl.On("Get", mock.Anything, "alice_RPM_CURRENT").Return(int64(1), nil).Once()
-
-		s := &Server{ratelimiter: rl}
-		_, resp, err := s.checkLimits(context.Background(), user)
-
-		assert.Error(t, err)
-		assertRPMExceeded(t, resp)
-		rl.AssertExpectations(t)
-	})
-
-	// A failed counter read is an outage, not a rate limit: the client must not
-	// be told it exceeded a limit, or it may back off as if it had.
+func TestResolveUserForRequestTPMErrors(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	ctx := context.Background()
+	require.NoError(t, utils.SetUser(ctx, utils.User{Name: "alice", Tpm: 100}, client))
 	for _, tt := range []struct {
-		name       string
-		failKey    string
-		wantHeader string
+		name   string
+		usage  int64
+		err    error
+		status envoyTypePb.StatusCode
+		header string
 	}{
-		{name: "RPM", failKey: "alice_RPM_CURRENT", wantHeader: HeaderErrorGetRPM},
-		{name: "TPM", failKey: "alice_TPM_CURRENT", wantHeader: HeaderErrorGetTPM},
+		{"at limit", 100, nil, envoyTypePb.StatusCode_TooManyRequests, HeaderErrorTPMExceeded},
+		{"read failure", 0, errors.New("redis down"), envoyTypePb.StatusCode_InternalServerError, HeaderErrorGetTPM},
 	} {
-		t.Run(tt.name+" read failure is not reported as over the limit", func(t *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
 			rl := &mockRateLimiter{}
-			for _, key := range []string{"alice_RPM_CURRENT", "alice_TPM_CURRENT"} {
-				if key == tt.failKey {
-					rl.On("Get", mock.Anything, key).Return(int64(0), errors.New("redis down")).Maybe()
-				} else {
-					rl.On("Get", mock.Anything, key).Return(int64(0), nil).Maybe()
-				}
-			}
-
-			s := &Server{ratelimiter: rl}
-			_, resp, err := s.checkLimits(context.Background(), user)
-
-			assert.Error(t, err)
+			rl.On("Get", mock.Anything, "alice_TPM_CURRENT").Return(tt.usage, tt.err).Once()
+			s := &Server{redisClient: client, ratelimiter: rl}
+			_, resp := s.resolveUserForRequest(ctx, "req", "alice")
 			imm := resp.GetImmediateResponse()
 			require.NotNil(t, imm)
-			assert.Equal(t, envoyTypePb.StatusCode_InternalServerError, imm.GetStatus().GetCode())
-			assert.NotContains(t, imm.GetBody(), ErrorCodeRateLimitExceeded)
-			keys := []string{}
-			for _, h := range imm.GetHeaders().GetSetHeaders() {
-				keys = append(keys, h.GetHeader().GetKey())
+			assert.Equal(t, tt.status, imm.GetStatus().GetCode())
+			headers := imm.GetHeaders().GetSetHeaders()
+			require.NotEmpty(t, headers)
+			assert.Equal(t, tt.header, headers[0].GetHeader().GetKey())
+			assert.Equal(t, "true", string(headers[0].GetHeader().GetRawValue()))
+			if tt.err != nil {
+				assert.NotContains(t, imm.GetBody(), ErrorCodeRateLimitExceeded)
+			} else {
+				assert.Contains(t, imm.GetBody(), ErrorCodeRateLimitExceeded)
 			}
-			assert.Contains(t, keys, tt.wantHeader)
-			assert.NotContains(t, keys, HeaderErrorRPMExceeded)
-			assert.NotContains(t, keys, HeaderErrorTPMExceeded)
-			rl.AssertNotCalled(t, "Incr", mock.Anything, "alice_RPM_CURRENT", int64(1))
+			rl.AssertExpectations(t)
 		})
 	}
-
-	t.Run("concurrent requests admit no more than the limit", func(t *testing.T) {
-		redisServer := miniredis.RunT(t)
-		redisClient := redis.NewClient(&redis.Options{Addr: redisServer.Addr()})
-		t.Cleanup(func() { _ = redisClient.Close() })
-
-		const callers = 4
-		rl := &rpmReadBarrier{RateLimiter: ratelimiter.NewRedisAccountRateLimiter("aibrix", redisClient, time.Minute)}
-		rl.reads.Add(callers)
-		s := &Server{ratelimiter: rl}
-
-		var admitted, rejected atomic.Int32
-		var wg sync.WaitGroup
-		for i := 0; i < callers; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				_, resp, err := s.checkLimits(context.Background(), user)
-				switch {
-				case err == nil && resp == nil:
-					admitted.Add(1)
-				case resp.GetImmediateResponse().GetStatus().GetCode() == envoyTypePb.StatusCode_TooManyRequests:
-					rejected.Add(1)
-				}
-			}()
-		}
-		wg.Wait()
-
-		assert.Equal(t, int32(1), admitted.Load())
-		assert.Equal(t, int32(callers-1), rejected.Load())
-		usage, err := rl.RateLimiter.Get(context.Background(), "alice_RPM_CURRENT")
-		require.NoError(t, err)
-		assert.Equal(t, int64(1), usage)
-	})
-}
-
-func assertRPMExceeded(t *testing.T, resp *extProcPb.ProcessingResponse) {
-	t.Helper()
-	if !assert.NotNil(t, resp) {
-		return
-	}
-	imm := resp.GetImmediateResponse()
-	require.NotNil(t, imm)
-	assert.Equal(t, envoyTypePb.StatusCode_TooManyRequests, imm.GetStatus().GetCode())
-	assert.Contains(t, imm.GetBody(), ErrorCodeRateLimitExceeded)
-	if assert.NotEmpty(t, imm.GetHeaders().GetSetHeaders()) {
-		assert.Equal(t, HeaderErrorRPMExceeded, imm.GetHeaders().GetSetHeaders()[0].GetHeader().GetKey())
-		assert.Equal(t, "true", string(imm.GetHeaders().GetSetHeaders()[0].GetHeader().GetRawValue()))
-	}
-}
-
-// rpmReadBarrier holds every RPM read until all callers have read, so all of them
-// pass the pre-check before any of them increments the counter.
-type rpmReadBarrier struct {
-	ratelimiter.RateLimiter
-	reads sync.WaitGroup
-}
-
-func (l *rpmReadBarrier) Get(ctx context.Context, key string) (int64, error) {
-	v, err := l.RateLimiter.Get(ctx, key)
-	if strings.HasSuffix(key, "_RPM_CURRENT") {
-		l.reads.Done()
-		l.reads.Wait()
-	}
-	return v, err
 }
 
 func TestCheckTPM(t *testing.T) {
@@ -566,53 +341,8 @@ func TestDecrModelRPS(t *testing.T) {
 	})
 }
 
-func TestApplyDefaultUserLimits(t *testing.T) {
-	tests := []struct {
-		name    string
-		user    utils.User
-		wantRPM int64
-		wantTPM int64
-	}{
-		{
-			name:    "no stored limits",
-			user:    utils.User{Name: "alice"},
-			wantRPM: int64(DefaultRPM),
-			wantTPM: int64(DefaultRPM) * int64(DefaultTPMMultiplier),
-		},
-		{
-			name:    "rpm only",
-			user:    utils.User{Name: "bob", Rpm: 10},
-			wantRPM: 10,
-			wantTPM: 10 * int64(DefaultTPMMultiplier),
-		},
-		{
-			name:    "tpm only",
-			user:    utils.User{Name: "carol", Tpm: 500},
-			wantRPM: int64(DefaultRPM),
-			wantTPM: 500,
-		},
-		{
-			name:    "explicit limits",
-			user:    utils.User{Name: "dave", Rpm: 5, Tpm: 2000},
-			wantRPM: 5,
-			wantTPM: 2000,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := applyDefaultUserLimits(tt.user)
-			assert.EqualValues(t, tt.wantRPM, got.Rpm)
-			assert.EqualValues(t, tt.wantTPM, got.Tpm)
-		})
-	}
-}
-
-// TestResolveUserForRequestAppliesDefaultLimits is the end-to-end regression:
-// the user record has no rpm or tpm, but the resolved user must carry the
-// quotas checkLimits enforces, so the streaming validator rejects a request
-// that would never report usage.
-func TestResolveUserForRequestAppliesDefaultLimits(t *testing.T) {
+// The resolved user must carry the effective TPM limit into streaming validation.
+func TestDefaultTPMRequiresStreamUsage(t *testing.T) {
 	mr := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	t.Cleanup(func() { _ = client.Close() })
@@ -626,24 +356,9 @@ func TestResolveUserForRequestAppliesDefaultLimits(t *testing.T) {
 		ratelimiter: ratelimiter.NewRedisAccountRateLimiter("aibrix_default_limits_test", client, time.Minute),
 	}
 
-	user, rpm, errRes := server.resolveUserForRequest(ctx, "req", "alice")
+	user, errRes := server.resolveUserForRequest(ctx, "req", "alice")
 	require.Nil(t, errRes)
-	assert.EqualValues(t, DefaultRPM, user.Rpm)
-	assert.EqualValues(t, DefaultRPM*DefaultTPMMultiplier, user.Tpm)
-	assert.EqualValues(t, 1, rpm)
-
-	body := []byte(`{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-	_, _, errRes = validateChatRequest("req", PathChatCompletions, body, user)
-	require.NotNil(t, errRes)
-	assert.Equal(t, envoyTypePb.StatusCode_BadRequest, errRes.GetImmediateResponse().GetStatus().GetCode())
-}
-
-// Users whose stored record omits tpm are still subject to the default TPM.
-// The request-body validation must see that effective limit, otherwise a
-// stream without stream_options.include_usage is accepted and never metered.
-func TestDefaultTPMRequiresStreamUsage(t *testing.T) {
-	user := applyDefaultUserLimits(utils.User{Name: "alice"})
-	require.Positive(t, user.Tpm)
+	assert.EqualValues(t, 100_000, user.Tpm)
 
 	t.Run("chat completions", func(t *testing.T) {
 		body := []byte(`{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
@@ -778,7 +493,7 @@ func TestNewServerWithOptionsConfiguresRateLimiting(t *testing.T) {
 			_, routingAvailable := server.routerManager.Validate("least-request")
 			assert.True(t, routingAvailable)
 
-			userUsage, err := server.ratelimiter.Incr(context.Background(), "user_RPM_CURRENT", 1)
+			userUsage, err := server.ratelimiter.Incr(context.Background(), "user_TPM_CURRENT", 1)
 			require.NoError(t, err)
 			modelUsage, err := server.modelRateLimiter.Incr(context.Background(), "model_MODEL_RPS_CURRENT", 1)
 			require.NoError(t, err)
@@ -811,14 +526,13 @@ func TestHandleRequestHeadersSkipsUnknownUserWhenRateLimitingDisabled(t *testing
 		},
 	}
 
-	resp, user, rpm, routingCtx, _ := server.HandleRequestHeaders(
+	resp, user, _, routingCtx, _ := server.HandleRequestHeaders(
 		context.Background(), "request-1", trace.SpanFromContext(context.Background()), req,
 	)
 
 	require.NotNil(t, resp.GetRequestHeaders())
 	assert.Nil(t, resp.GetImmediateResponse())
 	assert.Equal(t, utils.User{}, user)
-	assert.Zero(t, rpm)
 	require.NotNil(t, routingCtx)
 	assert.Nil(t, routingCtx.User)
 	assert.Equal(t, "unknown-user", string(userHeader.RawValue))
