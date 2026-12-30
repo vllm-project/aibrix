@@ -70,6 +70,23 @@ func TestSHFSAgent_AugmentPrefillRequest(t *testing.T) {
 	assert.Equal(t, out, again)
 }
 
+func TestSHFSAgent_TransferIDOnBothRequests(t *testing.T) {
+	a := &SHFSAgent{}
+	const transferID = `req-"1"\\-0001`
+	ctx := types.NewRoutingContext(context.Background(), "pd", "m", "", "req-1", "")
+	ctx.ReqBody = []byte(clientBody)
+	ctx.SetPDRequestID(transferID)
+
+	prefillBody, err := a.AugmentPrefillRequest(ctx, &v1.Pod{}, ctx.ReqBody)
+	require.NoError(t, err)
+	require.NoError(t, a.MergePrefillResponse(ctx, []byte(`{"kv_transfer_params":{"remote_engine_id":"e"}}`), &v1.Pod{}))
+
+	for name, body := range map[string][]byte{"prefill": prefillBody, "decode": ctx.ReqBody} {
+		require.True(t, gjson.ValidBytes(body), name)
+		assert.Equal(t, transferID, gjson.GetBytes(body, "kv_transfer_params.transfer_id").String(), name)
+	}
+}
+
 func TestSHFSAgent_MergePrefillResponse(t *testing.T) {
 	a := &SHFSAgent{}
 	pod := &v1.Pod{Status: v1.PodStatus{PodIP: "10.1.1.1"}}
@@ -91,13 +108,21 @@ func TestSHFSAgent_MergePrefillResponse(t *testing.T) {
 	assert.Equal(t, clientBody, string(ctx.ReqBody))
 	assert.False(t, ctx.ReqBodyMutated())
 
-	// Wrong type → error.
+	// Null is what vLLM sends when it has no KV cache to hand over → same.
 	ctx = newCtx(clientBody)
-	err := a.MergePrefillResponse(ctx, []byte(`{"kv_transfer_params":"str"}`), pod)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "unexpected type")
-	assert.Equal(t, clientBody, string(ctx.ReqBody), "ReqBody must be unchanged on error")
+	require.NoError(t, a.MergePrefillResponse(ctx, []byte(`{"id":"x","kv_transfer_params":null}`), pod))
+	assert.Equal(t, clientBody, string(ctx.ReqBody))
 	assert.False(t, ctx.ReqBodyMutated())
+
+	// Wrong type → error.
+	for _, malformed := range []string{`"str"`, `""`, `[]`, `1`, `false`} {
+		ctx = newCtx(clientBody)
+		err := a.MergePrefillResponse(ctx, []byte(`{"kv_transfer_params":`+malformed+`}`), pod)
+		require.Error(t, err, malformed)
+		assert.Contains(t, err.Error(), "unexpected type")
+		assert.Equal(t, clientBody, string(ctx.ReqBody), "ReqBody must be unchanged on error")
+		assert.False(t, ctx.ReqBodyMutated())
+	}
 
 	// Invalid decode body → error.
 	require.Error(t, a.MergePrefillResponse(newCtx(`invalid json`), resp, pod))

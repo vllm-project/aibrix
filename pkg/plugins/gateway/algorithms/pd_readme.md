@@ -363,11 +363,13 @@ When bucketing routes the request to a combined pod instead, `Route` runs the sa
 ### vLLM (`AIBRIX_KV_CONNECTOR_TYPE=shfs`, default)
 
 ```
-Gateway ──POST /v1/... (max_tokens=1, kv_transfer_params={do_remote_decode:true})──► Prefill Pod
+Gateway ──POST /v1/... (max_tokens=1, kv_transfer_params={do_remote_decode:true, transfer_id})──► Prefill Pod
          ◄── response {kv_transfer_params: {remote_block_ids, ...}} ──────────────── Prefill Pod
 
 Gateway updates ReqBody:
   kv_transfer_params.remote_host = prefill_pod_ip
+  kv_transfer_params.transfer_id = the id sent to the prefill pod
+  (unchanged when the response has no kv_transfer_params, or null)
 
 Gateway ──POST /v1/... (with kv_transfer_params)──────────────────────────────────► Decode Pod
 ```
