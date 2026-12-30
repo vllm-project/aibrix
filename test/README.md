@@ -201,6 +201,32 @@ failed tests again under `Failed e2e tests:`, just before the cleanup output.
 - `SKIP_KUBECTL_INSTALL=true` - Skip kubectl installation (default: true)
 - `SKIP_KIND_INSTALL=true` - Skip Kind installation (default: true)
 
+#### Prefix-cache sync recovery
+
+With `KUBECONFIG` pointing to the E2E cluster, run the recovery tests with
+
+```sh
+go test -count=1 -v ./test/e2e/gateway/routing -run '^TestPrefixCacheSync'
+```
+
+The tests use the installed gateway Deployment's image and service account to start
+two dedicated gateway Pods. Each test creates its own Redis 7.4 instance and three
+worker Pods with a unique model name. The test client connects to each gateway's
+`ext_proc` API through a Pod port-forward and simulates the inference response.
+This exercises Kubernetes discovery, routing and Redis sync without an inference engine.
+
+Only test-owned Pods are deleted. The five scenarios exercise three failure modes.
+
+- **Gateway restart** — Replace one gateway or both together. The first matching
+  request on each new gateway must show 100% overlap after Redis replay.
+- **Worker replacement** — Replace the warm worker with a differently named Pod. The
+  first request must be cold. After the writer publishes the new holder, the
+  reader must match that worker.
+- **Redis loss** — Verify that a failed publish is retried after Redis returns.
+  Separately, start a fresh reader against empty Redis and keep a previously
+  published prefix hot on the surviving writer. A one-minute eviction window
+  makes the prefix eligible for refresh after 15 seconds.
+
 #### ModelRouter and gateway namespace integration
 
 The producer/consumer regression uses envtest to run ModelRouter and the

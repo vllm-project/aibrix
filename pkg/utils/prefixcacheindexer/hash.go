@@ -59,17 +59,23 @@ func GetSharedPrefixHashTable() *PrefixHashTable {
 }
 
 type PrefixHashTable struct {
-	mu          sync.RWMutex
-	seed        uint64
-	store       lrustore.Store[uint64, Block]
-	dirtyBlocks map[uint64]uint64 // block hash -> sequence of the last local change
-	dirtySeq    uint64
+	mu      sync.RWMutex
+	seed    uint64
+	store   lrustore.Store[uint64, Block]
+	pending *pendingUpdates // local changes to publish; nil unless sync is enabled
 	// now is the clock for pod access times; tests replace it.
 	now func() time.Time
 }
 
 type Block struct {
-	modelToPods map[string]map[string]time.Time // model_name: map[pod_key]pod_last_access_time, pod_key is namespace/name
+	modelToPods map[string]map[string]podAccess // model_name: map[pod_key]access, pod_key is namespace/name
+}
+
+// podAccess holds times in Unix nanoseconds.
+type podAccess struct {
+	seen int64 // last time the block was routed to the pod
+	// published is the newest access queued locally or received from a peer.
+	published int64
 }
 
 func randomPrefixCacheHashSeed() uint64 {
@@ -121,15 +127,6 @@ func NewPrefixHashTable() *PrefixHashTable {
 	return instance
 }
 
-// EnableDeltaSync starts tracking local changes. Repeated calls preserve pending updates.
-func (c *PrefixHashTable) EnableDeltaSync() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.dirtyBlocks == nil {
-		c.dirtyBlocks = make(map[uint64]uint64)
-	}
-}
-
 // MatchPrefix matches the input token prefix's if already cached
 // returns map[podkey]%prefixmatch along with all prefix hashes. readyPods and the
 // returned map use the same pod keys that AddPrefix stored, namespace/name
@@ -163,7 +160,7 @@ func (c *PrefixHashTable) seqSearchPrefix(prefixHashes []uint64, model string, r
 
 	// A pod that has not been routed this prefix for the eviction duration has
 	// most likely evicted it, even if the block stays cached for other pods.
-	staleBefore := c.now().Add(-prefixCacheEvictionDuration)
+	staleBefore := c.now().Add(-prefixCacheEvictionDuration).UnixNano()
 	// podkey -> %prefixmatch
 	prefixMatchPods := make(map[string]int)
 	alive := readyPods
@@ -202,40 +199,50 @@ func (c *PrefixHashTable) AddPrefix(prefixHashes []uint64, model, pod string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	now := c.now()
-	staleBefore := now.Add(-prefixCacheEvictionDuration)
-	for i := 0; i < len(prefixHashes); i++ {
-		prefixHash := prefixHashes[i]
-
-		block, ok := c.store.Get(prefixHash)
-		if !ok {
-			block = Block{
-				modelToPods: map[string]map[string]time.Time{
-					model: {pod: now},
-				},
+	now := c.now().UnixNano()
+	staleBefore := now - int64(prefixCacheEvictionDuration)
+	seen := c.pending.begin(now, len(prefixHashes))
+	var group *pendingHashes
+	for i, prefixHash := range prefixHashes {
+		block, blockPods := c.blockPods(prefixHash, model, staleBefore)
+		access := blockPods[pod]
+		access.seen = now
+		if c.pending.wants(access, now) {
+			if group == nil {
+				group = c.pending.group(model, pod, len(prefixHashes)-i)
 			}
-		} else {
-			blockPods, ok := block.modelToPods[model]
-			if !ok {
-				blockPods = map[string]time.Time{}
+			if c.pending.queue(group, prefixHash, seen) {
+				access.published = seen
 			}
-			// Each Put refreshes the whole block, so a block that stays hot would
-			// otherwise keep every pod it was ever routed to.
-			for p, accessed := range blockPods {
-				if accessed.Before(staleBefore) {
-					delete(blockPods, p)
-				}
-			}
-			blockPods[pod] = now
-			block.modelToPods[model] = blockPods
 		}
-
+		blockPods[pod] = access
 		c.store.Put(prefixHash, block)
-		if c.dirtyBlocks != nil {
-			c.dirtySeq++
-			c.dirtyBlocks[prefixHash] = c.dirtySeq
+	}
+}
+
+// blockPods returns the block, new if it is not cached, and its pods for model without the ones
+// last routed before staleBefore. Each Put refreshes the whole block, so a block that stays hot
+// would otherwise keep every pod it was ever routed to. The caller holds the write lock.
+func (c *PrefixHashTable) blockPods(prefixHash uint64, model string, staleBefore int64) (Block, map[string]podAccess) {
+	block, ok := c.store.Get(prefixHash)
+	if !ok {
+		if c.pending != nil {
+			c.pending.insertions++
+		}
+		block = Block{modelToPods: make(map[string]map[string]podAccess, 1)}
+	}
+	pods, ok := block.modelToPods[model]
+	if !ok {
+		pods = make(map[string]podAccess, 1)
+		block.modelToPods[model] = pods
+		return block, pods
+	}
+	for pod, access := range pods {
+		if access.seen < staleBefore {
+			delete(pods, pod)
 		}
 	}
+	return block, pods
 }
 
 // matchPods records prefixMatchPercent for the pods in alive that also hold this block, and
@@ -243,10 +250,10 @@ func (c *PrefixHashTable) AddPrefix(prefixHashes []uint64, model, pod string) {
 // staleBefore does not count. It walks the smaller of the block's holders and alive, so a block
 // costs O(min(holders, alive)) instead of O(ready pods). alive is narrowed in place only when
 // owned, i.e. when an earlier call built it; the caller's ready-pod set is never modified.
-func matchPods(blockPods map[string]time.Time, alive map[string]struct{}, owned bool, prefixMatchPods map[string]int, prefixMatchPercent int, staleBefore time.Time) map[string]struct{} {
+func matchPods(blockPods map[string]podAccess, alive map[string]struct{}, owned bool, prefixMatchPods map[string]int, prefixMatchPercent int, staleBefore int64) map[string]struct{} {
 	if owned && len(alive) <= len(blockPods) {
 		for pod := range alive {
-			if accessed, ok := blockPods[pod]; ok && !accessed.Before(staleBefore) {
+			if access, ok := blockPods[pod]; ok && access.seen >= staleBefore {
 				prefixMatchPods[pod] = prefixMatchPercent
 			} else {
 				delete(alive, pod)
@@ -255,22 +262,22 @@ func matchPods(blockPods map[string]time.Time, alive map[string]struct{}, owned 
 		return alive
 	}
 	next := make(map[string]struct{}, min(len(blockPods), len(alive)))
-	keep := func(pod string, accessed time.Time) {
-		if !accessed.Before(staleBefore) {
+	keep := func(pod string, access podAccess) {
+		if access.seen >= staleBefore {
 			prefixMatchPods[pod] = prefixMatchPercent
 			next[pod] = struct{}{}
 		}
 	}
 	if len(blockPods) < len(alive) {
-		for pod, accessed := range blockPods {
+		for pod, access := range blockPods {
 			if _, ok := alive[pod]; ok {
-				keep(pod, accessed)
+				keep(pod, access)
 			}
 		}
 	} else {
 		for pod := range alive {
-			if accessed, ok := blockPods[pod]; ok {
-				keep(pod, accessed)
+			if access, ok := blockPods[pod]; ok {
+				keep(pod, access)
 			}
 		}
 	}

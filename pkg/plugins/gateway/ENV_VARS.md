@@ -134,7 +134,7 @@ How the gateway stops routing to a broken or overloaded pod is described in [bla
 | Variable | Type | Default | Description | Source |
 |---|---|---|---|---|
 | `AIBRIX_PREFIX_CACHE_SYNC_ENABLED` | bool | `false` | Share the prefix hash table across gateway replicas through Redis. | [cmd/plugins/main.go](../../../cmd/plugins/main.go) |
-| `AIBRIX_PREFIX_CACHE_SYNC_PERIOD` | duration | `10s` | Base interval between prefix cache sync cycles. | [prefixsync/sync.go](prefixsync/sync.go) |
+| `AIBRIX_PREFIX_CACHE_SYNC_PERIOD` | duration | `10s` | How often each gateway publishes its prefix cache updates. Others apply them as they arrive. | [prefixsync/sync.go](prefixsync/sync.go) |
 
 ---
 
