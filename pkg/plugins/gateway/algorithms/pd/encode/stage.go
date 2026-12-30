@@ -17,23 +17,24 @@ limitations under the License.
 package encode
 
 import (
-	"slices"
 	"strings"
 	"time"
 
+	"github.com/vllm-project/aibrix/pkg/constants"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/pd"
 	"github.com/vllm-project/aibrix/pkg/types"
+	"github.com/vllm-project/aibrix/pkg/utils"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 )
 
 // Role is the role-name of encoder pods.
-const Role = "encode"
+const Role = constants.EncoderRole
 
 // IsEncoder reports whether pod is an encoder. Encoders only run the encode
 // stage, so they must never be picked to serve a request.
 func IsEncoder(pod *v1.Pod) bool {
-	return pod.Labels[pd.RoleLabel] == Role
+	return utils.IsEncoderPod(pod)
 }
 
 // SplitEncoders returns the pods that can serve requests and the encoders,
@@ -43,26 +44,7 @@ func IsEncoder(pod *v1.Pod) bool {
 // no in-place writes and no append, since pods may have spare capacity another
 // reader shares.
 func SplitEncoders(pods []*v1.Pod) (serving, encoders []*v1.Pod) {
-	first := slices.IndexFunc(pods, IsEncoder)
-	if first < 0 {
-		return pods, nil
-	}
-	if first > 0 {
-		serving = make([]*v1.Pod, first, len(pods)-1)
-		copy(serving, pods[:first])
-	}
-	for i := first; i < len(pods); i++ {
-		pod := pods[i]
-		if IsEncoder(pod) {
-			encoders = append(encoders, pod)
-		} else {
-			if serving == nil {
-				serving = make([]*v1.Pod, 0, len(pods)-i)
-			}
-			serving = append(serving, pod)
-		}
-	}
-	return serving, encoders
+	return utils.SplitEncoderPods(pods)
 }
 
 // EncodeMedia runs the encode stage for a request that target will serve:

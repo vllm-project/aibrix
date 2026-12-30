@@ -16,12 +16,16 @@ limitations under the License.
 
 package pd
 
-import v1 "k8s.io/api/core/v1"
+import (
+	v1 "k8s.io/api/core/v1"
+
+	"github.com/vllm-project/aibrix/pkg/constants"
+)
 
 // Pod labels the PD router and the encode stage group pods by.
 const (
 	RoleSetLabel       = "roleset-name"
-	RoleLabel          = "role-name"
+	RoleLabel          = constants.PodRoleLabel
 	PodGroupIndexLabel = "stormservice.orchestration.aibrix.ai/pod-group-index"
 )
 

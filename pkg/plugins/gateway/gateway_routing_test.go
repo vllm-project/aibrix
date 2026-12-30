@@ -690,7 +690,7 @@ func TestSelectTargetPodReusesPrefixMatchesThroughRealPipeline(t *testing.T) {
 //     prefix-cache FindCandidates reuses KeySet/ByKey across requests.
 //  2. With a non-empty external-filter, it falls back cleanly so excluded
 //     prefix holders are never selected or leaked into SeededPrefixMatch.
-//  3. With encoder pods present, it falls back cleanly so encoder pods are
+//  3. With encoder pods present, it reuses a serving-only snapshot so encoder pods are
 //     excluded from candidate lookup and never selected.
 //  4. Concurrent -race execution preserves the shared snapshot order and
 //     KeySet/ByKey integrity.
@@ -790,7 +790,7 @@ func TestSelectTargetPod_PrefixCacheSnapshotReuseGuard(t *testing.T) {
 		}
 	})
 
-	t.Run("mixed encoder fleet falls back cleanly and never routes to encoder pods", func(t *testing.T) {
+	t.Run("mixed fleet excludes encoders from the serving snapshot", func(t *testing.T) {
 		pods := makeRoutableSnapshotPods(80, nil)
 		encoderAddrs := make(map[string]struct{}, 5)
 		for i := 0; i < 5; i++ {
