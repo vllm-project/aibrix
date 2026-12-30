@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/vllm-project/aibrix/pkg/cache/internal/predictor"
 	"github.com/vllm-project/aibrix/pkg/types"
 	v1 "k8s.io/api/core/v1"
 )
@@ -98,6 +99,16 @@ func TestPendingLoadProviderGetConsumptionReportsProfileErrors(t *testing.T) {
 	}
 }
 
+type countingOutputPredictor struct {
+	*predictor.SimpleOutputPredictor
+	calls int
+}
+
+func (p *countingOutputPredictor) Predict(input int) int {
+	p.calls++
+	return p.SimpleOutputPredictor.Predict(input)
+}
+
 func TestPendingLoadUsesOneSampleFromOutputHistory(t *testing.T) {
 	req := types.NewRoutingContext(context.Background(), "slo", "model", "hello", "history", "")
 	defer req.Delete()
@@ -105,16 +116,10 @@ func TestPendingLoadUsesOneSampleFromOutputHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	predictor := NewSimpleOutputPredictor(1024, 2048, time.Minute)
-	predictor.AddTrace(input, 16, 1)
-	predictor.AddTrace(input, 1024, 1)
-	calls := 0
-	predictor.rand = func(n int32) int32 {
-		choice := int32(calls) % n
-		calls++
-		return choice
-	}
-	req.SetOutputPredictor(predictor)
+	counting := &countingOutputPredictor{SimpleOutputPredictor: predictor.NewSimpleOutputPredictor(1024, 2048, time.Minute)}
+	counting.AddTrace(input, 16, 1)
+	counting.AddTrace(input, 1024, 1)
+	req.SetOutputPredictor(counting)
 	profile := &ModelGPUProfile{
 		Indexes: [][]float64{{4, 10}, {0}},
 		Tputs:   [][]float64{{10}, {1}},
@@ -129,7 +134,7 @@ func TestPendingLoadUsesOneSampleFromOutputHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first != second || calls != 1 {
-		t.Fatalf("same request/profile changed pending load: first=%g second=%g samples=%d", first, second, calls)
+	if first != second || counting.calls != 1 {
+		t.Fatalf("same request/profile changed pending load: first=%g second=%g samples=%d", first, second, counting.calls)
 	}
 }

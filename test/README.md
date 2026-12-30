@@ -78,7 +78,7 @@ make test-race-condition
 go test ./pkg/controller/...
 ```
 
-> The **Ginkgo v1** suites — `pkg/cache`, `pkg/types`, `pkg/utils`,
+> The **Ginkgo v1** suites — `pkg/cache`, `pkg/cache/internal/predictor`, `pkg/types`, `pkg/utils`,
 > `pkg/plugins/gateway/algorithms` and `pkg/plugins/gateway/queue` — build their
 > spec tree once per process. A second in-process run rejects the first
 > `BeforeEach` with `You may only call BeforeEach from within a Describe,

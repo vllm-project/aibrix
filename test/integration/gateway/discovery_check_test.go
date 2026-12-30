@@ -31,7 +31,7 @@ import (
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
-	"github.com/vllm-project/aibrix/pkg/cache"
+	"github.com/vllm-project/aibrix/pkg/cache/discovery"
 )
 
 // cuttableProxy forwards TCP to the API server until Cut, which drops every
@@ -99,7 +99,7 @@ func (p *cuttableProxy) Close() { _ = p.ln.Close(); p.Cut() }
 // replicaChecker is the discovery check of one gateway replica, with its own
 // client, connection, and metrics registry.
 type replicaChecker struct {
-	checker *cache.DiscoveryChecker
+	checker *discovery.Checker
 	reg     *prometheus.Registry
 	stopCh  chan struct{}
 }
@@ -107,10 +107,10 @@ type replicaChecker struct {
 func startReplicaChecker(cfg *rest.Config, interval, threshold time.Duration) *replicaChecker {
 	client, err := kubernetes.NewForConfig(cfg)
 	Expect(err).NotTo(HaveOccurred())
-	checker, err := cache.NewDiscoveryChecker(cache.DiscoveryCheckOptions{
+	checker, err := discovery.NewChecker(discovery.CheckOptions{
 		Interval:             interval,
 		UnreachableThreshold: threshold,
-		Reachability:         cache.PodListReachability(client),
+		Reachability:         discovery.PodListReachability(client),
 	})
 	Expect(err).NotTo(HaveOccurred())
 	reg := prometheus.NewRegistry()
