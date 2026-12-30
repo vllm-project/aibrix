@@ -210,15 +210,16 @@ class K8sJobRuntime(RuntimeBase):
             if loop.time() >= deadline:
                 raise TimeoutError(f"k8s job {handle.job_name} did not finish in time")
             if watch_engine:
-                watch_engine = await self._engine_may_fail_to_start(handle)
+                watch_engine = await self._check_engine_start(handle)
             await asyncio.sleep(self._poll_interval)
 
-    async def _engine_may_fail_to_start(self, handle: K8sJobHandle) -> bool:
+    async def _check_engine_start(self, handle: K8sJobHandle) -> bool:
         """Raise if the engine keeps exiting before the worker can start.
 
         The kubelet starts the worker once the engine sidecar is running. An
         engine that exits right away never gets that far, so no worker runs that
-        could fail the Job. Returns False when there is nothing left to watch.
+        could fail the Job. The Job retries with a new Pod, so every Pod counts on
+        its own. Returns False if the Pods cannot be read at all.
         """
         assert self._core_v1_api is not None
         try:
@@ -240,7 +241,7 @@ class K8sJobRuntime(RuntimeBase):
         for pod in pods.items:
             workers = [s.state for s in pod.status.container_statuses or [] if s.state]
             if any(state.running or state.terminated for state in workers):
-                return False
+                continue
             for engine in pod.status.init_container_statuses or []:
                 if (
                     engine.name == _ENGINE_CONTAINER_NAME

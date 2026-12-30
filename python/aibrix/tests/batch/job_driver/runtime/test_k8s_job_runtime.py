@@ -106,13 +106,14 @@ class _FakeCoreV1Api:
                 ],
             )
         )
+        self.pods = [self.pod]
 
     def list_namespaced_pod(self, namespace, label_selector):
         assert (namespace, label_selector) == ("ns-x", "job-name=batch-job-1")
         self.calls += 1
         if self.error:
             raise self.error
-        return SimpleNamespace(items=[self.pod])
+        return SimpleNamespace(items=self.pods)
 
 
 def _runtime(api, core_api=None):
@@ -205,7 +206,7 @@ async def test_engine_that_never_starts_fails_the_batch():
     "core_api, keeps_watching",
     [
         (_FakeCoreV1Api(restarts=4), True),
-        (_FakeCoreV1Api(restarts=9, worker_running=True), False),
+        (_FakeCoreV1Api(restarts=9, worker_running=True), True),
         (_FakeCoreV1Api(error=client.ApiException(status=403)), False),
         (_FakeCoreV1Api(error=client.ApiException(status=500)), True),
         (_FakeCoreV1Api(error=ConnectionError()), True),
@@ -232,6 +233,29 @@ async def test_other_engine_states_do_not_end_the_wait(core_api, keeps_watching)
     await finish
     assert out.succeeded is True
     assert (core_api.calls > 1) is keeps_watching
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("newest_first", [True, False])
+async def test_engine_of_a_replacement_pod_is_watched(newest_first):
+    api = _FakeBatchV1Api()
+    api.add_job("ns-x", "batch-job-1")
+    core_api = _FakeCoreV1Api(worker_running=True)
+    runtime = _runtime(api, core_api)
+
+    async def _replace_pod():
+        while core_api.calls < 2:
+            await asyncio.sleep(0)
+        core_api.pod.status.container_statuses[0].state = client.V1ContainerState(
+            terminated=client.V1ContainerStateTerminated(exit_code=1)
+        )
+        pods = [core_api.pod, _FakeCoreV1Api(restarts=5).pod]
+        core_api.pods = pods[::-1] if newest_first else pods
+
+    replace = asyncio.create_task(_replace_pod())
+    with pytest.raises(BatchJobError, match="exited 5 times"):
+        await runtime._wait_until_done(K8sJobHandle("ns-x", "batch-job-1"))
+    await replace
 
 
 @pytest.mark.asyncio
