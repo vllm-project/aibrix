@@ -141,6 +141,7 @@ func (s *Server) HandleRequestHeaders(ctx context.Context, requestID string, roo
 	}
 
 	routingCtx = types.NewRoutingContext(ctx, "", "", "", requestID, user.Name)
+	routingCtx.RPMRefundable = rpm > 0
 	routingCtx.ReqPath = requestPath
 	routingCtx.ReqHeaders = reqHeaders
 	routingCtx.ReqConfigProfile = reqConfigProfile

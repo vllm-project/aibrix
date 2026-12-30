@@ -293,6 +293,8 @@ type RoutingContext struct {
 	// 200 headers (malformed SSE, fake-200 error payloads) set RespError without
 	// flipping processState.isRespError.
 	RespError bool
+	// RPMRefundable records an RPM slot charged at the request-headers stage.
+	RPMRefundable bool
 
 	// Config and policy: how this request is to be routed and admitted.
 	//
@@ -891,6 +893,7 @@ func (r *RoutingContext) reset(ctx context.Context, algorithms RoutingAlgorithm,
 	r.Stream = false
 	r.MultiCandidate = false
 	r.RespError = false
+	r.RPMRefundable = false
 
 	// Config and policy.
 	r.ModelConfig = ""

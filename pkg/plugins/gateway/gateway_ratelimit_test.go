@@ -33,6 +33,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"github.com/vllm-project/aibrix/pkg/cache"
+	"github.com/vllm-project/aibrix/pkg/constants"
 	routing "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/ratelimiter"
 	"github.com/vllm-project/aibrix/pkg/types"
@@ -854,4 +856,113 @@ func TestRateLimitingDisabledKeepsReplicaInflight(t *testing.T) {
 	assert.Equal(t, envoyTypePb.StatusCode_TooManyRequests, resp.GetImmediateResponse().GetStatus().GetCode())
 	assert.Contains(t, resp.GetImmediateResponse().GetBody(), ErrorCodeReplicaInflightExceeded)
 	mockCache.AssertExpectations(t)
+}
+
+func TestRPMRefundOnBodyRejection(t *testing.T) {
+	for _, scenario := range []string{"model RPS", "no ready pod", "success", "not charged"} {
+		t.Run(scenario, func(t *testing.T) {
+			mr := miniredis.RunT(t)
+			rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+			t.Cleanup(func() { _ = rdb.Close() })
+			ctx := context.Background()
+			require.NoError(t, utils.SetUser(ctx, utils.User{Name: "alice", Rpm: 1, Tpm: 10000}, rdb))
+			require.NoError(t, utils.SetUser(ctx, utils.User{Name: "default"}, rdb))
+			pod := makePDInflightTestPod("pod-a", "", "", "1.2.3.4", "8000", nil)
+			pod.Annotations = map[string]string{constants.ModelAnnoConfig: `{"defaultProfile":"default","profiles":{"default":{"requestsPerSecond":1}}}`}
+			c := &MockCache{Cache: cache.NewForTest()}
+			c.On("HasModel", "test-model").Return(true)
+			list := c.On("ListPodsByModel", "test-model").Return(&utils.PodArray{Pods: []*v1.Pod{pod}}, nil)
+			c.On("AddRequestCount", mock.Anything, mock.Anything, mock.Anything).Return(int64(1))
+			s := &Server{cache: c, redisClient: rdb,
+				ratelimiter:      ratelimiter.NewRedisAccountRateLimiter("aibrix", rdb, time.Minute),
+				modelRateLimiter: ratelimiter.NewRedisAccountRateLimiter("aibrix_model", rdb, time.Second)}
+
+			var rc *types.RoutingContext
+			var u utils.User
+			start := func(user string) bool {
+				h := &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
+					{Key: pathKey, RawValue: []byte(PathChatCompletions)}, {Key: userKey, RawValue: []byte(user)}}}
+				req := &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_RequestHeaders{
+					RequestHeaders: &extProcPb.HttpHeaders{Headers: h}}}
+				resp, userInfo, _, routingCtx, _ := s.HandleRequestHeaders(ctx, "req", trace.SpanFromContext(ctx), req)
+				rc, u = routingCtx, userInfo
+				return resp.GetImmediateResponse() == nil
+			}
+			finish := func(payload string) int {
+				req := &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_RequestBody{
+					RequestBody: &extProcPb.HttpBody{Body: []byte(payload), EndOfStream: true}}}
+				resp, _, _, _ := s.HandleRequestBody(ctx, rc, "req", req, u)
+				if im := resp.GetImmediateResponse(); im != nil {
+					return int(im.GetStatus().GetCode())
+				}
+				return 200
+			}
+			const valid = `{"model":"test-model","messages":[{"role":"user","content":"hi"}]}`
+			send := func(user, payload string) int {
+				if !start(user) {
+					return -1
+				}
+				return finish(payload)
+			}
+			check := func(user, want string) {
+				t.Helper()
+				got, _ := mr.Get("aibrix:" + user + "_RPM_CURRENT:60000:counter")
+				require.Equal(t, want, got)
+			}
+
+			switch scenario {
+			case "model RPS":
+				require.Equal(t, 200, send("", valid))
+				require.Equal(t, 429, send("alice", valid))
+				check("alice", "0")
+				mr.FastForward(time.Second)
+				require.Equal(t, 200, send("alice", valid))
+			case "no ready pod":
+				pod.Status.Conditions[0].Status = v1.ConditionFalse
+				require.True(t, start("alice"))
+				require.Equal(t, 503, finish(valid))
+				check("alice", "0")
+				require.NoError(t, mr.Set("aibrix:alice_RPM_CURRENT:60000:counter", "1"))
+				require.Equal(t, 503, finish(valid))
+				check("alice", "1") // No double refund.
+				mr.Del("aibrix:alice_RPM_CURRENT:60000:counter")
+				pod.Status.Conditions[0].Status = v1.ConditionTrue
+				list.ReturnArguments[0] = &utils.PodArray{Pods: []*v1.Pod{pod}}
+				require.Equal(t, 200, send("alice", valid))
+				check("alice", "1")
+			case "success":
+				require.Equal(t, 200, send("alice", valid))
+				require.Equal(t, 400, finish("{"))
+				mr.FastForward(time.Second)
+				require.False(t, start("alice"))
+				check("alice", "1")
+			case "not charged":
+				require.Equal(t, 400, send("default", "{"))
+				check("default", "0")
+				require.True(t, start("default"))
+				mr.FastForward(time.Minute)
+				require.Equal(t, 400, finish("{"))
+				check("default", "")
+
+				rc = types.NewRoutingContext(ctx, "", "", "", "req", "alice")
+				rc.ReqPath = PathChatCompletions
+				u = utils.User{Name: "alice"}
+				require.Equal(t, 400, finish("{"))
+				check("alice", "")
+				require.NoError(t, mr.Set("aibrix:alice_RPM_CURRENT:60000:counter", "1"))
+				require.Equal(t, 400, finish("{"))
+				check("alice", "1")
+
+				s.disableRateLimiting = true
+				require.Equal(t, 400, send("alice", "{"))
+				check("alice", "1")
+				s.redisClient, s.ratelimiter = nil, nil
+				s.disableRateLimiting = false
+				u = utils.User{}
+				require.Equal(t, 400, finish("{"))
+				u = utils.User{Name: "alice"}
+				require.Equal(t, 400, finish("{"))
+			}
+		})
+	}
 }

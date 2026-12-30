@@ -117,6 +117,22 @@ func (s *Server) incrRPM(ctx context.Context, username string) (int64, envoyType
 	return rpm, envoyTypePb.StatusCode_OK, nil
 }
 
+func (s *Server) refundRPM(ctx context.Context, username string) {
+	if username == "" || s.disableRateLimiting {
+		return
+	}
+	if limiter, ok := s.ratelimiter.(interface {
+		Refund(context.Context, string) error
+	}); ok {
+		// Refund even if the client cancelled while the gateway was routing.
+		refundCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		if err := limiter.Refund(refundCtx, fmt.Sprintf("%v_RPM_CURRENT", username)); err != nil {
+			klog.ErrorS(err, "fail to refund RPM for a rejected request", "user", username)
+		}
+	}
+}
+
 func (s *Server) checkTPM(ctx context.Context, username string, tpmLimit int64) (envoyTypePb.StatusCode, error) {
 	tpmCurrent, err := s.ratelimiter.Get(ctx, fmt.Sprintf("%v_TPM_CURRENT", username))
 	if err != nil {

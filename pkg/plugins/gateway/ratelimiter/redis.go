@@ -100,6 +100,12 @@ end
 return newVal
 `
 
+// Refund decrements an existing positive counter without changing its window.
+func (rrl redisRateLimiter) Refund(ctx context.Context, key string) error {
+	const script = `if tonumber(redis.call('GET', KEYS[1]) or '0') > 0 then redis.call('DECR', KEYS[1]) end return 0`
+	return rrl.client.Eval(ctx, script, []string{rrl.genKey(key, rrl.windowSize)}).Err()
+}
+
 func (rrl redisRateLimiter) incrAndExpire(ctx context.Context, key string, val int64, window time.Duration) (int64, error) {
 	res, err := rrl.client.Eval(ctx, incrAndExpireScript, []string{key}, val, window.Milliseconds()).Result()
 	if err != nil {

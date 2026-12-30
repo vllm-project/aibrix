@@ -42,6 +42,18 @@ import (
 )
 
 func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.RoutingContext, requestID string, req *extProcPb.ProcessingRequest, user utils.User) (*extProcPb.ProcessingResponse, string, bool, int64) {
+	refundable := routingCtx.RPMRefundable
+	routingCtx.RPMRefundable = false
+	resp, model, stream, term := s.handleRequestBody(ctx, routingCtx, requestID, req, user)
+	// Refund only requests rejected before being forwarded. A PD request whose
+	// prefill started has already reached an upstream engine.
+	if refundable && resp.GetImmediateResponse() != nil && routingCtx.PrefillStartTime.IsZero() {
+		s.refundRPM(ctx, user.Name)
+	}
+	return resp, model, stream, term
+}
+
+func (s *Server) handleRequestBody(ctx context.Context, routingCtx *types.RoutingContext, requestID string, req *extProcPb.ProcessingRequest, user utils.User) (*extProcPb.ProcessingResponse, string, bool, int64) {
 	var term int64 // Identify the trace window
 
 	requestPath := routingCtx.ReqPath
