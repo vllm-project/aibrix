@@ -91,13 +91,21 @@ func TestSHFSAgent_MergePrefillResponse(t *testing.T) {
 	assert.Equal(t, clientBody, string(ctx.ReqBody))
 	assert.False(t, ctx.ReqBodyMutated())
 
-	// Wrong type → error.
+	// Null is what vLLM sends when it has no KV cache to hand over → same.
 	ctx = newCtx(clientBody)
-	err := a.MergePrefillResponse(ctx, []byte(`{"kv_transfer_params":"str"}`), pod)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "unexpected type")
-	assert.Equal(t, clientBody, string(ctx.ReqBody), "ReqBody must be unchanged on error")
+	require.NoError(t, a.MergePrefillResponse(ctx, []byte(`{"id":"x","kv_transfer_params":null}`), pod))
+	assert.Equal(t, clientBody, string(ctx.ReqBody))
 	assert.False(t, ctx.ReqBodyMutated())
+
+	// Wrong type → error.
+	for _, malformed := range []string{`"str"`, `""`, `[]`, `1`, `false`} {
+		ctx = newCtx(clientBody)
+		err := a.MergePrefillResponse(ctx, []byte(`{"kv_transfer_params":`+malformed+`}`), pod)
+		require.Error(t, err, malformed)
+		assert.Contains(t, err.Error(), "unexpected type")
+		assert.Equal(t, clientBody, string(ctx.ReqBody), "ReqBody must be unchanged on error")
+		assert.False(t, ctx.ReqBodyMutated())
+	}
 
 	// Invalid decode body → error.
 	require.Error(t, a.MergePrefillResponse(newCtx(`invalid json`), resp, pod))
