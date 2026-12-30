@@ -1329,6 +1329,72 @@ func TestStatefulRoleSyncer_RolloutInPlaceIfPossibleRecoversFromRevertedTemplate
 	})
 }
 
+// healthyPodOnTemplate returns a ready pod already running role's template.
+func healthyPodOnTemplate(t *testing.T, roleSet *orchestrationv1alpha1.RoleSet, role *orchestrationv1alpha1.RoleSpec, name string, index *int) *v1.Pod {
+	t.Helper()
+	pod, err := buildRenderedPod(roleSet, role, index)
+	require.NoError(t, err)
+	if pod.Name == "" {
+		pod.Name = name
+	}
+	pod.Labels[constants.RoleTemplateHashLabelKey] = newHash
+	pod.Status.Phase = v1.PodRunning
+	pod.Status.Conditions = []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}
+	pod.Status.ContainerStatuses = []v1.ContainerStatus{{
+		Name: "master", Image: nginxImage, Ready: true,
+		State: v1.ContainerState{Running: &v1.ContainerStateRunning{}},
+	}}
+	return pod
+}
+
+// With replicas 2, maxUnavailable 1 and maxSurge 0, the healthy pod alone meets
+// step 1, so the abandoned pod has to be brought back outside the step quota.
+func TestStatelessRoleSyncer_RolloutByStepInPlaceRecoversFromRevertedTemplate(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1.AddToScheme(scheme))
+	require.NoError(t, orchestrationv1alpha1.AddToScheme(scheme))
+
+	roleSet := newTestRoleSet("test-roleset", "test-ns")
+	roleSet.Spec.UpdateStrategy = orchestrationv1alpha1.InterleaveRoleSetStrategyType
+	role := newTestRoleSpec("worker", 2, intStrPtr(intstr.FromInt(0)), intStrPtr(intstr.FromInt(1)))
+	role.UpdateStrategy.Type = orchestrationv1alpha1.InPlaceIfPossibleRoleUpdateStrategyType
+	role.Template.Spec.Containers[0].Image = nginxImage
+
+	broken := revertedMidInPlaceUpdatePod(t, roleSet, role, nil)
+	healthy := healthyPodOnTemplate(t, roleSet, role, testPodTwo, nil)
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(broken, healthy).WithStatusSubresource(broken, healthy).Build()
+	syncer := &StatelessRoleSyncer{cli: cli, computeHashFunc: fakeComputeHashFunc, recorder: record.NewFakeRecorder(10)}
+
+	assertRevertRecovers(t, cli, broken, func() error {
+		_, err := syncer.RolloutByStep(context.Background(), roleSet, role, 1)
+		return err
+	})
+}
+
+func TestStatefulRoleSyncer_RolloutByStepInPlaceRecoversFromRevertedTemplate(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, v1.AddToScheme(scheme))
+	require.NoError(t, orchestrationv1alpha1.AddToScheme(scheme))
+
+	roleSet := newTestRoleSet("test-roleset", "test-ns")
+	roleSet.Spec.UpdateStrategy = orchestrationv1alpha1.InterleaveRoleSetStrategyType
+	role := newTestRoleSpec("worker", 2, intStrPtr(intstr.FromInt(0)), intStrPtr(intstr.FromInt(1)))
+	role.Stateful = true
+	role.UpdateStrategy.Type = orchestrationv1alpha1.InPlaceIfPossibleRoleUpdateStrategyType
+	role.Template.Spec.Containers[0].Image = nginxImage
+
+	zero, one := 0, 1
+	broken := revertedMidInPlaceUpdatePod(t, roleSet, role, &zero)
+	healthy := healthyPodOnTemplate(t, roleSet, role, testPodTwo, &one)
+	cli := fake.NewClientBuilder().WithScheme(scheme).WithObjects(broken, healthy).WithStatusSubresource(broken, healthy).Build()
+	syncer := &StatefulRoleSyncer{cli: cli, computeHashFunc: fakeComputeHashFunc, recorder: record.NewFakeRecorder(10)}
+
+	assertRevertRecovers(t, cli, broken, func() error {
+		_, err := syncer.RolloutByStep(context.Background(), roleSet, role, 1)
+		return err
+	})
+}
+
 func TestStatefulRoleSyncer_RolloutInPlaceIfPossibleCountsInProgressReadyPodsAgainstBudget(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()

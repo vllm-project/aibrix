@@ -868,7 +868,9 @@ func (s *StatelessRoleSyncer) RolloutByStep(ctx context.Context, roleSet *orches
 	roleTemplateHash := s.computeHashFunc(&role.Template, nil)
 	updated, outdated := filterUpdatedPods(activePods, roleTemplateHash)
 	klog.Infof("[StatelessRoleSyncer.RolloutByStep] Step %d: roleset %s/%s role %s updated %d, outdated %d, expectedReplicas %d, expectedUpdatedReplicas %d, hash %s", currentStep, roleSet.Namespace, roleSet.Name, role.Name, len(updated), len(outdated), expectedReplicas, expectedUpdatedReplicas, roleTemplateHash)
-	if int32(len(updated)) >= expectedUpdatedReplicas {
+	// A pod still mid in-place update (e.g. one brought back after its template
+	// was reverted) has to be settled even once the step's target is met.
+	if int32(len(updated)) >= expectedUpdatedReplicas && !anyInPlaceUpdatePending(outdated) {
 		return controllerdrain.Result{}, nil
 	}
 
@@ -924,10 +926,19 @@ func (s *StatelessRoleSyncer) RolloutByStep(ctx context.Context, roleSet *orches
 	return result, nil
 }
 
+func anyInPlaceUpdatePending(pods []*v1.Pod) bool {
+	for _, pod := range pods {
+		if _, ok := pod.Annotations[constants.RoleInPlaceUpdateTargetHashAnnotationKey]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func selectInPlaceOutdatedPodsForStep(outdated []*v1.Pod, roleTemplateHash string, remaining int32) []*v1.Pod {
 	var selected []*v1.Pod
 	for _, pod := range outdated {
-		if pod.Annotations[constants.RoleInPlaceUpdateTargetHashAnnotationKey] == roleTemplateHash {
+		if pod.Annotations[constants.RoleInPlaceUpdateTargetHashAnnotationKey] == roleTemplateHash || hasAbandonedInPlaceUpdate(pod, roleTemplateHash) {
 			selected = append(selected, pod)
 			continue
 		}

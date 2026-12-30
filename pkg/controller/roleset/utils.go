@@ -449,6 +449,15 @@ func podMatchesTemplateHash(pod *v1.Pod, templateHash string) bool {
 	return !inPlacePending
 }
 
+// hasAbandonedInPlaceUpdate reports whether the pod was patched in place toward
+// a template that is no longer current, e.g. because the template was reverted
+// before the update finished. Such a pod has to be brought back to the current
+// template whatever the rollout step, since it is already disrupted.
+func hasAbandonedInPlaceUpdate(pod *v1.Pod, templateHash string) bool {
+	target, ok := pod.Annotations[constants.RoleInPlaceUpdateTargetHashAnnotationKey]
+	return ok && target != templateHash
+}
+
 func filterUpdatedPods(pods []*v1.Pod, templateHash string) (updated []*v1.Pod, outdated []*v1.Pod) {
 	for i := range pods {
 		if podMatchesTemplateHash(pods[i], templateHash) {
