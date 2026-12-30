@@ -124,6 +124,8 @@ func normalizePodForInPlaceComparison(pod *corev1.Pod, desired *corev1.Pod) *cor
 	delete(pod.Labels, constants.RoleRevisionLabelKey)
 	delete(pod.Labels, constants.RoleRevisionNameLabelKey)
 	delete(pod.Annotations, constants.RoleInPlaceUpdateTargetHashAnnotationKey)
+	delete(pod.Annotations, constants.RoleInPlaceUpdateStateAnnotationKey)
+	delete(pod.Annotations, constants.RoleInPlaceUpdatePendingReasonAnnotationKey)
 
 	pod.Spec.Hostname = ""
 	normalizePodSpecRuntimeFields(&pod.Spec, &desired.Spec)
@@ -334,7 +336,9 @@ func patchPodImagesForInPlaceUpdate(ctx context.Context, cli client.Client, pod 
 	if updated.Annotations == nil {
 		updated.Annotations = make(map[string]string)
 	}
-	if changed && updated.Annotations[constants.RoleInPlaceUpdateStateAnnotationKey] == "" {
+	previousTarget := updated.Annotations[constants.RoleInPlaceUpdateTargetHashAnnotationKey]
+	retargeted := previousTarget != "" && previousTarget != targetHash
+	if changed && (updated.Annotations[constants.RoleInPlaceUpdateStateAnnotationKey] == "" || retargeted) {
 		stateJSON, err := buildInPlaceUpdateStateJSON(pod, role)
 		if err != nil {
 			return false, err
@@ -366,6 +370,11 @@ func buildInPlaceUpdateStateJSON(pod *corev1.Pod, role *orchestrationv1alpha1.Ro
 		LastContainerStatuses: make(map[string]inPlaceUpdateContainerStatus),
 	}
 	for _, status := range pod.Status.ContainerStatuses {
+		// A waiting container (e.g. ErrImagePull after an earlier patch) reports
+		// an image ID that need not change once it runs the desired image.
+		if status.State.Waiting != nil {
+			continue
+		}
 		for _, container := range pod.Spec.Containers {
 			if container.Name == status.Name && desiredImages[container.Name] != "" && desiredImages[container.Name] != container.Image {
 				state.LastContainerStatuses[status.Name] = inPlaceUpdateContainerStatus{ImageID: status.ImageID}
@@ -406,23 +415,14 @@ func hasInPlaceUpdateInProgress(ctx context.Context, cli client.Client, namespac
 // the actual runtime state without depending on runtime-specific image string
 // normalization.
 func markInPlaceUpdateComplete(ctx context.Context, cli client.Client, roleSet *orchestrationv1alpha1.RoleSet, role *orchestrationv1alpha1.RoleSpec, pod *corev1.Pod, targetHash string) (bool, error) {
-	if pod.Labels[constants.RoleTemplateHashLabelKey] == targetHash {
-		if _, ok := pod.Annotations[constants.RoleInPlaceUpdateTargetHashAnnotationKey]; ok {
-			if err := setInPlaceReadinessCondition(ctx, cli, pod, corev1.ConditionTrue); err != nil {
-				return false, err
-			}
-			updated := pod.DeepCopy()
-			delete(updated.Annotations, constants.RoleInPlaceUpdateTargetHashAnnotationKey)
-			delete(updated.Annotations, constants.RoleInPlaceUpdateStateAnnotationKey)
-			delete(updated.Annotations, constants.RoleInPlaceUpdatePendingReasonAnnotationKey)
-			updateRoleRevisionLabels(updated, roleSet, role)
-			if err := cli.Patch(ctx, updated, client.MergeFrom(pod)); err != nil {
-				return false, err
-			}
-		}
+	target, inPlacePending := pod.Annotations[constants.RoleInPlaceUpdateTargetHashAnnotationKey]
+	if !inPlacePending && pod.Labels[constants.RoleTemplateHashLabelKey] == targetHash {
 		return true, nil
 	}
-	if pod.Annotations[constants.RoleInPlaceUpdateTargetHashAnnotationKey] != targetHash {
+	// The label can already equal targetHash when the template was reverted
+	// while an in-place update was running; the pod was patched back and still
+	// has to restart on these images, so it goes through the same checks.
+	if target != targetHash {
 		return false, nil
 	}
 	if pending := inPlaceUpdatePendingStatusForPod(pod); pending != nil {

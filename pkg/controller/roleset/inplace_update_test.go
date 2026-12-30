@@ -679,7 +679,10 @@ func TestMarkInPlaceUpdateCompleteRequiresTargetAnnotation(t *testing.T) {
 	assert.Equal(t, oldHash, updated.Labels[constants.RoleTemplateHashLabelKey])
 }
 
-func TestMarkInPlaceUpdateCompleteClearsStaleTargetAnnotation(t *testing.T) {
+// The label already equals the target when the template was reverted during an
+// in-place update and the pod was patched back; the update completes once the
+// pod runs the patched containers, not before.
+func TestMarkInPlaceUpdateCompleteClearsTargetAnnotationWhenLabelAlreadyMatches(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))
@@ -688,6 +691,8 @@ func TestMarkInPlaceUpdateCompleteClearsStaleTargetAnnotation(t *testing.T) {
 
 	pod := newTestPodWithHash(testPodOne, "test-ns", true, false, newHash)
 	pod.Annotations = map[string]string{constants.RoleInPlaceUpdateTargetHashAnnotationKey: newHash}
+	pod.Spec.Containers = []corev1.Container{{Name: "vllm-openai", Image: "vllm:v2"}}
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "vllm-openai", Image: "vllm:v2", Ready: true}}
 
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
@@ -702,6 +707,35 @@ func TestMarkInPlaceUpdateCompleteClearsStaleTargetAnnotation(t *testing.T) {
 	require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(pod), updated))
 	assert.Equal(t, newHash, updated.Labels[constants.RoleTemplateHashLabelKey])
 	assert.NotContains(t, updated.Annotations, constants.RoleInPlaceUpdateTargetHashAnnotationKey)
+}
+
+func TestMarkInPlaceUpdateCompleteWaitsWhenLabelAlreadyMatches(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	roleSet := newTestRoleSet("test-roleset", "test-ns")
+	role := newRoleSpecWithImage("worker", "vllm-openai", "vllm:v1")
+
+	// Reverted to v1 while an update to v2 was failing: the pod was patched
+	// back to v1 and still has to restart.
+	pod := newTestPodWithHash(testPodOne, "test-ns", false, false, newHash)
+	pod.Annotations = map[string]string{constants.RoleInPlaceUpdateTargetHashAnnotationKey: newHash}
+	pod.Spec.Containers = []corev1.Container{{Name: "vllm-openai", Image: "vllm:v1"}}
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name:  "vllm-openai",
+		Image: "vllm:v2",
+		State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ErrImagePull"}},
+	}}
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod).Build()
+
+	completed, err := markInPlaceUpdateComplete(ctx, fakeClient, roleSet, role, pod, newHash)
+	require.NoError(t, err)
+	assert.False(t, completed)
+
+	updated := &corev1.Pod{}
+	require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(pod), updated))
+	assert.Equal(t, newHash, updated.Annotations[constants.RoleInPlaceUpdateTargetHashAnnotationKey])
 }
 
 func TestMarkInPlaceUpdateCompletePromotesStormServiceRoleRevisionLabels(t *testing.T) {

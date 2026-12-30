@@ -166,7 +166,7 @@ func (s *StatefulRoleSyncer) updatedSlotNum(role *orchestrationv1alpha1.RoleSpec
 		// Consider the slot updated if it contains any Pod with the new version
 		hasNewVersion := false
 		for _, pod := range slots[i] {
-			if pod.Labels[constants.RoleTemplateHashLabelKey] == currentHash {
+			if podMatchesTemplateHash(pod, currentHash) {
 				hasNewVersion = true
 				break
 			}
@@ -203,7 +203,7 @@ func (s *StatefulRoleSyncer) Rollout(ctx context.Context, roleSet *orchestration
 		if len(slots[i]) != 1 {
 			continue
 		}
-		if slots[i][0].Labels[constants.RoleTemplateHashLabelKey] != roleTemplateHash {
+		if !podMatchesTemplateHash(slots[i][0], roleTemplateHash) {
 			outdatedPods = append(outdatedPods, slots[i][0])
 		}
 	}
@@ -224,7 +224,7 @@ func (s *StatefulRoleSyncer) Rollout(ctx context.Context, roleSet *orchestration
 			// wait for scale to handle this slot
 			continue
 		}
-		if slots[i][0].Labels[constants.RoleTemplateHashLabelKey] == roleTemplateHash {
+		if podMatchesTemplateHash(slots[i][0], roleTemplateHash) {
 			continue
 		}
 		if !podutil.IsPodReady(slots[i][0]) {
@@ -290,7 +290,7 @@ func (s *StatefulRoleSyncer) RolloutByStep(ctx context.Context, roleSet *orchest
 	if strategy == orchestrationv1alpha1.InPlaceIfPossibleRoleUpdateStrategyType {
 		var outdatedPods []*v1.Pod
 		for i := range slots {
-			if len(slots[i]) == 1 && slots[i][0].Labels[constants.RoleTemplateHashLabelKey] != roleTemplateHash {
+			if len(slots[i]) == 1 && !podMatchesTemplateHash(slots[i][0], roleTemplateHash) {
 				outdatedPods = append(outdatedPods, slots[i][0])
 			}
 		}
@@ -310,7 +310,7 @@ func (s *StatefulRoleSyncer) RolloutByStep(ctx context.Context, roleSet *orchest
 			// wait for scale to handle this slot
 			continue
 		}
-		if slots[i][0].Labels[constants.RoleTemplateHashLabelKey] == roleTemplateHash {
+		if podMatchesTemplateHash(slots[i][0], roleTemplateHash) {
 			continue
 		}
 		if !podutil.IsPodReady(slots[i][0]) {
