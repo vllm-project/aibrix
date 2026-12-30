@@ -19,11 +19,13 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 
 	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
@@ -31,6 +33,8 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/tidwall/gjson"
 	"github.com/vllm-project/aibrix/pkg/constants"
+	"github.com/vllm-project/aibrix/pkg/metrics"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -289,4 +293,127 @@ var _ = Describe("Gateway PD request body integrity", Label("gateway", "integrat
 		Entry("SGLang: bootstrap_room", "sglang",
 			pdDupBody(`"bootstrap_room":1,"bootstrap_room":2`), "bootstrap_room"),
 	)
+	It("scopes PD prefix matching by cache_salt and interoperates with prefix-cache on the shared index", func() {
+		const shfsResp = `{"id":"p","choices":[],` +
+			`"kv_transfer_params":{"do_remote_decode":false,"do_remote_prefill":true,"remote_engine_id":"engine-a",` +
+			`"remote_block_ids":[1,2,3],"remote_host":null,"remote_port":5555}}`
+		prefill0 := newFakePrefillServer(shfsResp)
+		prefill1 := newFakePrefillServer(shfsResp)
+
+		pods := []*corev1.Pod{
+			readyPod("prefill-0", "127.0.0.1", map[string]string{
+				"roleset-name":             "rs-0",
+				"role-name":                "prefill",
+				constants.ModelLabelEngine: "vllm",
+				constants.ModelLabelPort:   prefill0.port(),
+			}),
+			readyPod("decode-0", "10.0.0.3", map[string]string{
+				"roleset-name":             "rs-0",
+				"role-name":                "decode",
+				constants.ModelLabelEngine: "vllm",
+			}),
+			readyPod("prefill-1", "127.0.0.1", map[string]string{
+				"roleset-name":             "rs-1",
+				"role-name":                "prefill",
+				constants.ModelLabelEngine: "vllm",
+				constants.ModelLabelPort:   prefill1.port(),
+			}),
+			readyPod("decode-1", "10.0.0.4", map[string]string{
+				"roleset-name":             "rs-1",
+				"role-name":                "decode",
+				constants.ModelLabelEngine: "vllm",
+			}),
+		}
+
+		prompt := strings.Repeat("shared multi-tenant pd prefix prompt ", 8)
+		makeBody := func(salt string) []byte {
+			if salt == "" {
+				return []byte(fmt.Sprintf(
+					`{"model":"llama2-7b","messages":[{"role":"user","content":%q}],"max_tokens":16,"stream":false}`,
+					prompt,
+				))
+			}
+			return []byte(fmt.Sprintf(
+				`{"model":"llama2-7b","cache_salt":%q,"messages":[{"role":"user","content":%q}],"max_tokens":16,"stream":false}`,
+				salt, prompt,
+			))
+		}
+		promptTokens := []byte(util.BuildPromptText("fixture", makeBody("")).Key)
+		readyPrefills := map[string]struct{}{
+			"default/prefill-0": {},
+			"default/prefill-1": {},
+		}
+
+		// Step 1: PD request with cache_salt="tenant-a" pinned to rs-0 warms default/prefill-0
+		// with tenant-a hashes only (no unsalted pollution).
+		fixture := newGatewayFixtureWithRequestBody(pods, "pd", "", "roleset-name=rs-0", makeBody("tenant-a"))
+		// Keep all pods inside the gateway load-imbalance gate (gap < 8), while making
+		// prefix-cache miss-fallback deterministically prefer prefill-1 over prefill-0.
+		fixture.cache.metricValues["prefill-0/"+metrics.RealtimeNumRequestsRunning] = &metrics.SimpleMetricValue{Value: 5}
+		fixture.cache.metricValues["prefill-1/"+metrics.RealtimeNumRequestsRunning] = &metrics.SimpleMetricValue{Value: 1}
+		fixture.cache.metricValues["decode-0/"+metrics.RealtimeNumRequestsRunning] = &metrics.SimpleMetricValue{Value: 1}
+		fixture.cache.metricValues["decode-1/"+metrics.RealtimeNumRequestsRunning] = &metrics.SimpleMetricValue{Value: 1}
+
+		Expect(fixture.run()).To(Succeed(), fixture.diagnostics())
+		step1 := findRequestBodyResponse(fixture.stream.responses())
+		expectHeader(step1.GetHeaderMutation().GetSetHeaders(), "target-pod", "10.0.0.3:8000")
+		Expect(prefill0.receivedBodies()).To(HaveLen(1), fixture.diagnostics())
+
+		Eventually(func() int {
+			matched, _ := fixture.prefixIndexer.MatchPrefixScored(promptTokens, "llama2-7b", "tenant-a", readyPrefills, nil)
+			return matched["default/prefill-0"]
+		}).Should(Equal(100), "PD async updater must write tenant-a prefix hashes for default/prefill-0")
+		unsaltedMatch, _ := fixture.prefixIndexer.MatchPrefixScored(promptTokens, "llama2-7b", "", readyPrefills, nil)
+		Expect(unsaltedMatch).To(BeEmpty(), "salted PD request must not write unsalted hashes")
+		otherSaltMatch, _ := fixture.prefixIndexer.MatchPrefixScored(
+			promptTokens, "llama2-7b", "tenant-b", readyPrefills, nil)
+		Expect(otherSaltMatch).To(BeEmpty(), "salted PD request must not match a different cache_salt")
+
+		runNext := func(strategy, externalFilter string, body []byte) string {
+			reqID := fmt.Sprintf("%032x", fixtureSequence.Add(1))
+			fixture.requestID = reqID
+			fixture.stream = newFakeProcessStream(
+				context.Background(),
+				requestHeadersRequest(reqID, strategy, "", externalFilter),
+				requestBodyRequestWithBody(body),
+				responseHeadersRequest(),
+				responseBodyRequest(),
+			)
+			Expect(fixture.run()).To(Succeed(), fixture.diagnostics())
+			resp := findRequestBodyResponse(fixture.stream.responses())
+			for _, h := range resp.GetHeaderMutation().GetSetHeaders() {
+				if h.GetHeader().GetKey() == "target-pod" {
+					return string(h.GetHeader().GetRawValue())
+				}
+			}
+			return ""
+		}
+
+		// Step 2 (PD -> prefix-cache): prefix-cache with tenant-a matches PD's entry on prefill-0
+		// despite prefill-0 having higher running-request load than prefill-1.
+		pcStrategy := "prefix-cache:1,least-request:0,load-balance:0"
+		Expect(runNext(pcStrategy, "role-name=prefill", makeBody("tenant-a"))).To(
+			Equal("127.0.0.1:"+prefill0.port()), fixture.diagnostics())
+
+		// Step 3 (cross-salt isolation + prefix-cache write): prefix-cache with tenant-b misses
+		// prefill-0, falls back to lower-load prefill-1, and records tenant-b on default/prefill-1.
+		Expect(runNext(pcStrategy, "role-name=prefill", makeBody("tenant-b"))).To(
+			Equal("127.0.0.1:"+prefill1.port()), fixture.diagnostics())
+		Eventually(func() int {
+			matched, _ := fixture.prefixIndexer.MatchPrefixScored(promptTokens, "llama2-7b", "tenant-b", readyPrefills, nil)
+			return matched["default/prefill-1"]
+		}).Should(Equal(100), "prefix-cache router must record tenant-b hashes on default/prefill-1")
+
+		// Step 4 (PD same-salt match): across both RoleSets, PD with tenant-a routes prefill to
+		// prefill-0 (rs-0 -> decode-0) and does not call prefill-1.
+		Expect(runNext("pd", "", makeBody("tenant-a"))).To(Equal("10.0.0.3:8000"), fixture.diagnostics())
+		Expect(prefill0.receivedBodies()).To(HaveLen(2), fixture.diagnostics())
+		Expect(prefill1.receivedBodies()).To(BeEmpty(), fixture.diagnostics())
+
+		// Step 5 (prefix-cache -> PD): across both RoleSets, PD with tenant-b matches the entry
+		// written by prefix-cache on prefill-1 (rs-1 -> decode-1) and does not call prefill-0.
+		Expect(runNext("pd", "", makeBody("tenant-b"))).To(Equal("10.0.0.4:8000"), fixture.diagnostics())
+		Expect(prefill0.receivedBodies()).To(HaveLen(2), fixture.diagnostics())
+		Expect(prefill1.receivedBodies()).To(HaveLen(1), fixture.diagnostics())
+	})
 })

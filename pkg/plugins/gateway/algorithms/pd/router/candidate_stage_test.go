@@ -794,3 +794,125 @@ func TestPDSelectCandidates_QuotaOneExplorationKeepsHoldersAndSoftExcludes(t *te
 		require.Error(t, err)
 	})
 }
+
+func TestPDSelectCandidates_CacheSaltIsolation(t *testing.T) {
+	const (
+		model  = "m-cache-salt"
+		prompt = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	)
+
+	policies := []struct {
+		name  string
+		build func(tok tokenizer.Tokenizer, idx *prefixcacheindexer.PrefixHashTable, c cache.Cache, tlt *pd.TokenLoadTracker) pd.PrefillScorePolicy
+	}{
+		{
+			name: "prefix_cache",
+			build: func(tok tokenizer.Tokenizer, idx *prefixcacheindexer.PrefixHashTable, _ cache.Cache, _ *pd.TokenLoadTracker) pd.PrefillScorePolicy {
+				return pd.NewPrefixCachePrefillPolicy(tok, idx)
+			},
+		},
+		{
+			name: "conductor",
+			build: func(tok tokenizer.Tokenizer, idx *prefixcacheindexer.PrefixHashTable, c cache.Cache, _ *pd.TokenLoadTracker) pd.PrefillScorePolicy {
+				return pd.NewConductorPrefillPolicy(tok, idx, c, pd.NewConductorPrefillPolicyConfig())
+			},
+		},
+		{
+			name: "hybrid_cache_load",
+			build: func(tok tokenizer.Tokenizer, idx *prefixcacheindexer.PrefixHashTable, _ cache.Cache, tlt *pd.TokenLoadTracker) pd.PrefillScorePolicy {
+				return pd.NewHybridCacheLoadPrefillPolicy(tok, idx, tlt)
+			},
+		},
+		{
+			name: "scorer_list",
+			build: func(tok tokenizer.Tokenizer, idx *prefixcacheindexer.PrefixHashTable, _ cache.Cache, _ *pd.TokenLoadTracker) pd.PrefillScorePolicy {
+				pol, err := pd.ResolvePrefillScorerList("prefix_cache:5,least_request:4", func() pd.PrefillScorePolicy {
+					return pd.NewPrefixCachePrefillPolicy(tok, idx)
+				})
+				require.NoError(t, err)
+				return pol
+			},
+		},
+	}
+
+	ptr := func(s string) *string { return &s }
+
+	for _, pol := range policies {
+		t.Run(pol.name, func(t *testing.T) {
+			idx := prefixcacheindexer.NewPrefixHashTable()
+			rawTokens, err := tokenizer.NewCharacterTokenizer().TokenizeInputText(prompt)
+			require.NoError(t, err)
+
+			// Seed three distinct RoleSets across a 30-RoleSet fleet:
+			// rs-000 holds unsalted hashes, rs-005 holds tenant-b, rs-017 holds tenant-a.
+			_, hashesUnsalted := idx.MatchPrefixScored(rawTokens, model, "", nil, nil)
+			_, hashesTenantB := idx.MatchPrefixScored(rawTokens, model, "tenant-b", nil, nil)
+			_, hashesTenantA := idx.MatchPrefixScored(rawTokens, model, "tenant-a", nil, nil)
+			idx.AddPrefix(hashesUnsalted, model, utils.GeneratePodKey("", "p-000-000"))
+			idx.AddPrefix(hashesTenantB, model, utils.GeneratePodKey("", "p-005-001"))
+			idx.AddPrefix(hashesTenantA, model, utils.GeneratePodKey("", "p-017-002"))
+
+			pods := makeFleetWithEncoders(30, 4, 0) // 120P + 120D, narrowed to K=4
+
+			cases := []struct {
+				name    string
+				parsed  *string
+				rawBody string
+				wantPod string
+			}{
+				{
+					name:    "gateway_parsed_tenant_a",
+					parsed:  ptr("tenant-a"),
+					wantPod: "p-017-002",
+				},
+				{
+					name:    "body_fallback_tenant_b",
+					rawBody: `{"model":"m-cache-salt","cache_salt":"tenant-b","messages":[]}`,
+					wantPod: "p-005-001",
+				},
+				{
+					name:    "gateway_parsed_unsalted",
+					parsed:  ptr(""),
+					wantPod: "p-000-000",
+				},
+			}
+
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					tok := &countingTokenizer{inner: tokenizer.NewCharacterTokenizer()}
+					tlt := pd.NewTokenLoadTrackerWithConfig(pd.TokenLoadConfig{KVWeight: 0.5})
+					c := cache.NewForTest()
+					r := newCandidateTestRouter(c, pol.build(tok, idx, c, tlt), pd.LoadBalancingDecodePolicy{}, idx)
+					r.tokenLoadTracker = tlt
+
+					ctx := types.NewRoutingContext(context.Background(), RouterPD, model, prompt, "req-"+tc.name, "user")
+					ctx.CacheSalt = tc.parsed
+					if tc.rawBody != "" {
+						ctx.ReqBody = []byte(tc.rawBody)
+					}
+					defer ctx.Delete()
+
+					cands, path := r.SelectCandidates(ctx, pods, 4)
+					assert.Equal(t, pdCandidatePathRanked, path)
+					assert.Equal(t, int64(1), tok.calls.Load(), "SelectCandidates must tokenize once")
+
+					found := false
+					for _, p := range cands {
+						if p.Name == tc.wantPod {
+							found = true
+							break
+						}
+					}
+					assert.True(t, found, "expected holder %s to survive SelectCandidates narrowing", tc.wantPod)
+
+					selectedP, selectedD, err := r.filterPrefillDecodePods(ctx, cands)
+					require.NoError(t, err)
+					require.NotNil(t, selectedP)
+					require.NotNil(t, selectedD)
+					assert.Equal(t, tc.wantPod, selectedP.Name)
+					assert.Equal(t, int64(1), tok.calls.Load(), "Prepare must reuse SeededPrefixMatch without extra tokenization")
+				})
+			}
+		})
+	}
+}

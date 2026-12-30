@@ -17,6 +17,7 @@ limitations under the License.
 package prefixcache
 
 import (
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/routeutil"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 	v1 "k8s.io/api/core/v1"
@@ -50,14 +51,14 @@ func keySetFromPodList(podList types.PodList) map[string]struct{} {
 func (p prefixCacheRouter) matchPrefix(ctx *types.RoutingContext, pods []*v1.Pod, tokens []byte, remember bool) (map[string]int, []uint64) {
 	score := ctx.PrefixMatchScore()
 	return matchPrefixWithKeySet(ctx, pods, nil, p.prefixCacheIndexer, ctx.Model, -1, remember, func(ready map[string]struct{}) (map[string]int, []uint64) {
-		return p.prefixCacheIndexer.MatchPrefixScored(tokens, ctx.Model, requestCacheSalt(ctx), ready, score)
+		return p.prefixCacheIndexer.MatchPrefixScored(tokens, ctx.Model, routeutil.RequestCacheSalt(ctx), ready, score)
 	})
 }
 
 func (p prefixCacheRouter) matchPrefixList(ctx *types.RoutingContext, readyPodList types.PodList, tokens []byte, remember bool) (map[string]int, []uint64) {
 	score := ctx.PrefixMatchScore()
 	return matchPrefixWithKeySet(ctx, readyPodList.All(), keySetFromPodList(readyPodList), p.prefixCacheIndexer, ctx.Model, -1, remember, func(ready map[string]struct{}) (map[string]int, []uint64) {
-		return p.prefixCacheIndexer.MatchPrefixScored(tokens, ctx.Model, requestCacheSalt(ctx), ready, score)
+		return p.prefixCacheIndexer.MatchPrefixScored(tokens, ctx.Model, routeutil.RequestCacheSalt(ctx), ready, score)
 	})
 }
 

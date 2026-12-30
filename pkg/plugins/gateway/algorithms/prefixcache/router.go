@@ -934,7 +934,7 @@ func (p *prefixCacheRouter) logMediaMatch(ctx *types.RoutingContext, readyPodLis
 		}
 		ready[targetKey] = struct{}{}
 	}
-	depths, _ := p.prefixCacheIndexer.MatchPrefixScored(tokens, ctx.Model, requestCacheSalt(ctx), ready, func(depth int) int { return depth })
+	depths, _ := p.prefixCacheIndexer.MatchPrefixScored(tokens, ctx.Model, routeutil.RequestCacheSalt(ctx), ready, func(depth int) int { return depth })
 
 	type holder struct {
 		key   string

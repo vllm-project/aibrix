@@ -224,13 +224,13 @@ Uses the shared `PrefixHashTable` to find how much of the request's token prefix
 
 ```
 tokens = tokenize(request.message)
-matchedPods, hashes = prefixCacheIndexer.MatchPrefix(tokens, model, readyPodsMap)
+matchedPods, hashes = prefixCacheIndexer.MatchPrefixScored(tokens, model, routeutil.RequestCacheSalt(routingCtx), readyPodsMap, nil)
 
 score = (100 - match_percent) * 0.1  +  req_count / max_req_count
 ```
 
 - Lower score = better (more cache hits, fewer outstanding requests).
-- After routing, the prefix hashes are enqueued to `prefixUpdateCh` for asynchronous indexer update.
+- Lookups and asynchronous `prefixUpdateCh` indexer updates are scoped by top-level `cache_salt` (matching the `prefix-cache` router over the shared `PrefixHashTable`).
 - Tokenizer is selected by `AIBRIX_PREFIX_CACHE_TOKENIZER_TYPE` (same as the prefix-cache router): `tiktoken` or `character` (default).
 
 ### `least_request`

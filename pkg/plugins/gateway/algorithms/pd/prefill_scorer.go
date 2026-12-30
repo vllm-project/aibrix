@@ -43,6 +43,7 @@ import (
 
 	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/metrics"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/routeutil"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 	"github.com/vllm-project/aibrix/pkg/utils/prefixcacheindexer"
@@ -174,7 +175,7 @@ func seedPDPrefixMatch(
 	if err != nil {
 		return nil, nil, false
 	}
-	matchedPods, hashes := indexer.MatchPrefix(tokens, routingCtx.Model, readyPodsMap)
+	matchedPods, hashes := indexer.MatchPrefixScored(tokens, routingCtx.Model, routeutil.RequestCacheSalt(routingCtx), readyPodsMap, nil)
 	hashes = hashes[:len(hashes):len(hashes)]
 	routingCtx.SetPrefixTokens(tokens)
 	routingCtx.SetSeededPrefixMatch(&types.SeededPrefixMatch{
@@ -191,7 +192,8 @@ func seedPDPrefixMatch(
 // matchPDPrefix reuses routingCtx.SeededPrefixMatch() when it came from the
 // exact same indexer pointer and model and covers every key in readyPodsMap
 // (plus PrefixTokens when needTokenCount is true). Otherwise it falls back to
-// tokenizing with tok and calling indexer.MatchPrefix.
+// tokenizing with tok and calling indexer.MatchPrefixScored with the request
+// cache_salt and a nil scoring callback to preserve PD match percentages.
 func matchPDPrefix(
 	routingCtx *types.RoutingContext,
 	tok tokenizer.Tokenizer,
@@ -227,7 +229,7 @@ func matchPDPrefix(
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	matchedPods, hashes = indexer.MatchPrefix(tokens, routingCtx.Model, readyPodsMap)
+	matchedPods, hashes = indexer.MatchPrefixScored(tokens, routingCtx.Model, routeutil.RequestCacheSalt(routingCtx), readyPodsMap, nil)
 	return matchedPods, hashes, promptTokenCount(routingCtx, len(tokens), needTokenCount), nil
 }
 
