@@ -1,5 +1,9 @@
 # SGLang P/D Disaggregation Examples
 
+For a two-node deployment on [Hygon BW1000 HCUs](hygon/README.md), see how to serve
+DeepSeek-V4-Flash with HAMi, AIBrix gateway P/D routing, and Mooncake KV cache transfer.
+This example runs without a standalone SGLang Router.
+
 Note: 
 - The examples in this directory are for demonstration purposes only. Feel free to use your own model path, rdma network, image etc instead.
 - - Two routing strategies are supported:
