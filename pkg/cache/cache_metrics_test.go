@@ -2273,3 +2273,225 @@ func TestWorkerEmitsCounterSnapshotsAndHandlesReset(t *testing.T) {
 	store.deletePodGaugeMetrics(pod)
 	require.Nil(t, findMetricsTestSample(t, pod.Pod, "snapshot-model", metrics.PromptTokenTotal))
 }
+
+// durationHistogram treats a series that has not been observed yet as a zero
+// baseline. Read the count and sum from the same gather.
+func durationHistogram(t *testing.T, name string, want map[string]string) *dto.Histogram {
+	t.Helper()
+	if h := findDurationHistogram(t, name, want); h != nil {
+		return h
+	}
+	return &dto.Histogram{}
+}
+
+// findDurationHistogram returns nil when no exported histogram matches want.
+func findDurationHistogram(t *testing.T, name string, want map[string]string) *dto.Histogram {
+	t.Helper()
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() != name {
+			continue
+		}
+		for _, sample := range family.GetMetric() {
+			matched := 0
+			for _, label := range sample.GetLabel() {
+				if value, ok := want[label.GetName()]; ok && value == label.GetValue() {
+					matched++
+				}
+			}
+			if matched == len(want) {
+				return sample.GetHistogram()
+			}
+		}
+	}
+	return nil
+}
+
+func newDurationTestPod(name string, port int) *Pod {
+	pod := newReadyMetricsPod(name, "uid-"+name)
+	pod.Labels[constants.ModelLabelEngine] = "vllm"
+	pod.Labels[MetricPortLabel] = strconv.Itoa(port)
+	pod.Status.PodIP = "127.0.0.1"
+	return pod
+}
+
+func TestPodMetricsFetchDurationBoundsEngineLabels(t *testing.T) {
+	labels := map[string]string{"engine_type": "unknown", "result": metrics.PodMetricsFetchResultSuccess}
+	before := durationHistogram(t, metrics.PodMetricsFetchDurationSeconds, labels).GetSampleCount()
+	for _, engine := range []string{"custom-a", "custom-b", ""} {
+		metrics.ObservePodMetricsFetchDuration(engine, nil, time.Millisecond)
+		require.Nil(t, findDurationHistogram(t, metrics.PodMetricsFetchDurationSeconds, map[string]string{"engine_type": engine}))
+	}
+	require.Equal(t, before+3, durationHistogram(t, metrics.PodMetricsFetchDurationSeconds, labels).GetSampleCount())
+}
+
+func TestModelClaimMetricsFetchDurationEngine(t *testing.T) {
+	for _, tc := range []struct {
+		name, hint, want string
+	}{
+		{"unsupported hint falls back to vllm", metrics.EngineNameTRTLLM, metrics.EngineNameVLLM},
+		{"detected sglang survives a failed scrape", metrics.EngineNameVLLM, metrics.EngineNameSGLang},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var fail atomic.Bool
+			port := modelClaimMetricsTestPort(t, func(w http.ResponseWriter, _ *http.Request) {
+				if fail.Load() {
+					http.Error(w, "unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = fmt.Fprintln(w, "# TYPE sglang:token_usage gauge")
+				_, _ = fmt.Fprintln(w, `sglang:token_usage{model_name="model"} 0.8`)
+			})
+			store := newModelClaimMetricsTestStore()
+			pod := newModelClaimMetricsTestPod("claim-fetch-duration")
+			pod.Labels[constants.ModelLabelEngine] = tc.hint
+			setMetricsTestBinding(pod, "claim", "model", port, constants.ModelClaimRoutingStateActive)
+			store.addPod(pod)
+			t.Cleanup(func() { store.deletePod(pod) })
+
+			checkScrape := func(result string) {
+				t.Helper()
+				fail.Store(result == metrics.PodMetricsFetchResultError)
+				labels := map[string]string{"engine_type": tc.want, "result": result}
+				before := durationHistogram(t, metrics.PodMetricsFetchDurationSeconds, labels).GetSampleCount()
+				store.podMetricsJobs = make(chan podMetricsJob, 1)
+				store.updatePodMetrics()
+				close(store.podMetricsJobs)
+				store.worker(store.podMetricsJobs)
+				require.Equal(t, before+1, durationHistogram(t, metrics.PodMetricsFetchDurationSeconds, labels).GetSampleCount(), result)
+			}
+			// Before the first successful scrape only the configured hint is available.
+			if tc.want == metrics.EngineNameSGLang {
+				checkScrape(metrics.PodMetricsFetchResultSuccess)
+			}
+			checkScrape(metrics.PodMetricsFetchResultError)
+		})
+	}
+}
+
+func TestPodMetricsFetchDurationByResult(t *testing.T) {
+	const delay = 20 * time.Millisecond
+	healthy := modelClaimMetricsTestPort(t, func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(delay)
+		writeMetricsTestGauge(w, "model", 0.5)
+	})
+	failing := modelClaimMetricsTestPort(t, func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(delay)
+		http.Error(w, "engine unavailable", http.StatusServiceUnavailable)
+	})
+
+	for _, tc := range []struct {
+		result string
+		port   int
+	}{
+		{metrics.PodMetricsFetchResultSuccess, healthy},
+		{metrics.PodMetricsFetchResultError, failing},
+	} {
+		t.Run(tc.result, func(t *testing.T) {
+			// The store's fetcher does not retry, so each job is one request.
+			store := newModelClaimMetricsTestStore()
+			pod := newDurationTestPod("fetch-duration-"+tc.result, tc.port)
+			store.metaPods.Store(podMetricsBackoffKey(pod), pod)
+			t.Cleanup(func() { store.deletePod(pod.Pod) })
+			labels := map[string]string{"engine_type": "vllm", "result": tc.result}
+			before := durationHistogram(t, metrics.PodMetricsFetchDurationSeconds, labels)
+			refreshes := durationHistogram(t, metrics.PodMetricsRefreshDurationSeconds, nil).GetSampleCount()
+
+			// This job is not part of a refresh.
+			store.podMetricsJobs <- podMetricsJob{Pod: pod}
+			close(store.podMetricsJobs)
+			store.worker(store.podMetricsJobs)
+
+			after := durationHistogram(t, metrics.PodMetricsFetchDurationSeconds, labels)
+			require.Equal(t, before.GetSampleCount()+1, after.GetSampleCount())
+			require.GreaterOrEqual(t, after.GetSampleSum()-before.GetSampleSum(), delay.Seconds())
+			require.Equal(t, refreshes, durationHistogram(t, metrics.PodMetricsRefreshDurationSeconds, nil).GetSampleCount())
+		})
+	}
+}
+
+func TestPodMetricsRefreshDurationCoversSlowestFetch(t *testing.T) {
+	const hold = 50 * time.Millisecond
+	stalled := make(chan struct{})
+	release := make(chan struct{})
+	releaseSlow := sync.OnceFunc(func() { close(release) })
+	fast := modelClaimMetricsTestPort(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeMetricsTestGauge(w, "model", 0.5)
+	})
+	slow := modelClaimMetricsTestPort(t, func(w http.ResponseWriter, r *http.Request) {
+		close(stalled)
+		select {
+		case <-release:
+			writeMetricsTestGauge(w, "model-slow", 0.5)
+		case <-r.Context().Done():
+		}
+	})
+	t.Cleanup(releaseSlow)
+
+	store := newModelClaimMetricsTestStore()
+	fastPod := newDurationTestPod("refresh-duration-fast", fast)
+	store.metaPods.Store(podMetricsBackoffKey(fastPod), fastPod)
+	// The slow endpoint is a ModelClaim binding, so both kinds of job are counted.
+	slowPod := newModelClaimMetricsTestPod("refresh-duration-slow")
+	setMetricsTestBinding(slowPod, "claim", "model-slow", slow, constants.ModelClaimRoutingStateActive)
+	store.addPod(slowPod)
+	t.Cleanup(func() {
+		store.deletePod(fastPod.Pod)
+		store.deletePod(slowPod)
+	})
+	before := durationHistogram(t, metrics.PodMetricsRefreshDurationSeconds, nil)
+
+	stop := startMetricsTestWorkers(t, store)
+	defer releaseSlow()
+	store.updatePodMetrics()
+	select {
+	case <-stalled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the slow endpoint was not scraped")
+	}
+	require.Eventually(t, func() bool {
+		return store.podMetricsScheduling.Len() == 0
+	}, 2*time.Second, time.Millisecond, "the fast pod was not scraped")
+	time.Sleep(hold)
+	require.Equal(t, before.GetSampleCount(), durationHistogram(t, metrics.PodMetricsRefreshDurationSeconds, nil).GetSampleCount(),
+		"the refresh is not finished while a fetch it queued is running")
+
+	// The next refresh can only queue the fast pod. It must finish independently
+	// while the first refresh still owns the stalled ModelClaim scrape.
+	store.updatePodMetrics()
+	require.Eventually(t, func() bool {
+		return durationHistogram(t, metrics.PodMetricsRefreshDurationSeconds, nil).GetSampleCount() == before.GetSampleCount()+1
+	}, 2*time.Second, 10*time.Millisecond)
+
+	fastRefresh := durationHistogram(t, metrics.PodMetricsRefreshDurationSeconds, nil)
+	releaseSlow()
+	stop()
+	after := durationHistogram(t, metrics.PodMetricsRefreshDurationSeconds, nil)
+	require.Equal(t, before.GetSampleCount()+2, after.GetSampleCount())
+	require.GreaterOrEqual(t, after.GetSampleSum()-fastRefresh.GetSampleSum(), hold.Seconds())
+}
+
+func TestPodMetricsRefreshDurationCountsOnlyQueuedPods(t *testing.T) {
+	port := modelClaimMetricsTestPort(t, func(w http.ResponseWriter, _ *http.Request) {
+		writeMetricsTestGauge(w, "model", 0.5)
+	})
+	store := newModelClaimMetricsTestStore()
+	store.podMetricsJobs = make(chan podMetricsJob, 1)
+	for _, name := range []string{"refresh-queued-0", "refresh-queued-1"} {
+		pod := newDurationTestPod(name, port)
+		store.metaPods.Store(podMetricsBackoffKey(pod), pod)
+		t.Cleanup(func() { store.deletePod(pod.Pod) })
+	}
+	before := durationHistogram(t, metrics.PodMetricsRefreshDurationSeconds, nil).GetSampleCount()
+
+	// The queue has room for one of the two pods. The second refresh finds it still
+	// full, queues nothing, and is not observed.
+	store.updatePodMetrics()
+	store.updatePodMetrics()
+	require.Equal(t, before, durationHistogram(t, metrics.PodMetricsRefreshDurationSeconds, nil).GetSampleCount())
+
+	close(store.podMetricsJobs)
+	store.worker(store.podMetricsJobs)
+	require.Equal(t, before+1, durationHistogram(t, metrics.PodMetricsRefreshDurationSeconds, nil).GetSampleCount())
+}
