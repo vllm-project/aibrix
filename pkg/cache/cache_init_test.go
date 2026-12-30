@@ -18,11 +18,18 @@ package cache
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
@@ -33,6 +40,8 @@ import (
 	"github.com/vllm-project/aibrix/pkg/utils"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/version"
+	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
 )
 
@@ -459,4 +468,140 @@ func TestUpdateDeploymentProfilesWithoutRedisClient(t *testing.T) {
 	require.Nil(t, store.redisClient)
 
 	assert.NotPanics(t, func() { store.updateDeploymentProfiles(context.Background()) })
+}
+
+const (
+	watchProgressMetric          = "aibrix_gateway_discovery_watch_progress_age_seconds"
+	watchProgressSupportedMetric = "aibrix_gateway_discovery_watch_progress_supported"
+)
+
+// versionServer answers /version with gitVersion, or with an error when
+// gitVersion is empty, and 404 for anything else.
+func versionServer(t *testing.T, gitVersion string) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/version" {
+			http.NotFound(w, r)
+			return
+		}
+		if gitVersion == "" {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(version.Info{GitVersion: gitVersion})
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func TestStartDiscoveryCheckerExportsWatchProgressOnlyFrom131(t *testing.T) {
+	for _, tc := range []struct {
+		gitVersion string // "" makes /version fail
+		exported   bool
+	}{
+		{"v1.29.0", false},
+		{"v1.30.14", false},
+		{"", false},
+		{"v1.31.0", true},
+		{"v1.37.0", true},
+	} {
+		t.Run("version "+tc.gitVersion, func(t *testing.T) {
+			stopCh := make(chan struct{})
+			defer close(stopCh)
+			config := &rest.Config{Host: versionServer(t, tc.gitVersion).URL}
+			reg := prometheus.NewRegistry()
+			checker := startDiscoveryChecker(&Store{}, config, discovery.NewKubernetesProvider(config),
+				InitOptions{DiscoveryCheckInterval: time.Second, DiscoveryUnreachableThreshold: 3 * time.Second}, reg, stopCh)
+			require.NotNil(t, checker, "the discovery check runs whatever the version")
+
+			n, err := testutil.GatherAndCount(reg, watchProgressMetric)
+			require.NoError(t, err)
+			families, err := reg.Gather()
+			require.NoError(t, err)
+			var supported float64
+			var found bool
+			for _, family := range families {
+				if family.GetName() == watchProgressSupportedMetric {
+					supported, found = gaugeValueForLabels(family, nil)
+				}
+			}
+			require.True(t, found)
+			if tc.exported {
+				assert.Equal(t, 1, n)
+				assert.Equal(t, 1.0, supported)
+			} else {
+				assert.Zero(t, n, "no watch progress age below 1.31 or without a version")
+				assert.Equal(t, 0.0, supported)
+			}
+		})
+	}
+}
+
+func TestStartDiscoveryCheckerOnlyForKubernetes(t *testing.T) {
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	config := &rest.Config{Host: "https://127.0.0.1:1"}
+	kubernetesProvider := discovery.NewKubernetesProvider(config)
+	opts := InitOptions{DiscoveryCheckInterval: time.Second, DiscoveryUnreachableThreshold: 3 * time.Second}
+
+	for _, tc := range []struct {
+		name     string
+		config   *rest.Config
+		provider discovery.Provider
+		opts     InitOptions
+		started  bool
+	}{
+		{"kubernetes", config, kubernetesProvider, opts, true},
+		{"disabled by flag", config, kubernetesProvider, InitOptions{DiscoveryUnreachableThreshold: 3 * time.Second}, false},
+		{"standalone", nil, discovery.NewStaticProvider("unused.yaml"), opts, false},
+		{"no rest config", nil, kubernetesProvider, opts, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := prometheus.NewRegistry()
+			checker := startDiscoveryChecker(&Store{}, tc.config, tc.provider, tc.opts, reg, stopCh)
+			assert.Equal(t, tc.started, checker != nil)
+			families, err := reg.Gather()
+			require.NoError(t, err)
+			if tc.started {
+				// No API server answers /version here, so the watch progress
+				// age is not exported and the supported gauge says so.
+				assert.Len(t, families, 4)
+				n, err := testutil.GatherAndCount(reg, watchProgressSupportedMetric)
+				require.NoError(t, err)
+				assert.Equal(t, 1, n)
+				n, err = testutil.GatherAndCount(reg, watchProgressMetric)
+				require.NoError(t, err)
+				assert.Zero(t, n)
+			} else {
+				assert.Empty(t, families, "no discovery metric is reported when the check does not run")
+			}
+		})
+	}
+}
+
+func TestStartDiscoveryCheckerWiresTheModelListHealth(t *testing.T) {
+	// With --model-list-discovery-max-age set, the checker must drive the
+	// same ModelListHealth that /v1/models uses, and export its gauge.
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	store, provider, config, _ := newVerifiedModelStore(t)
+	health := provider.ModelListHealth()
+	reg := prometheus.NewRegistry()
+	checker := startDiscoveryChecker(store, config, provider,
+		InitOptions{DiscoveryCheckInterval: time.Second, DiscoveryUnreachableThreshold: 3 * time.Second}, reg, stopCh)
+	require.NotNil(t, checker)
+	require.True(t, health.LastMatched().IsZero())
+	checker.CheckConsistencyOnce(context.Background())
+	assert.False(t, health.LastMatched().IsZero(), "the checker verifies the /v1/models instance")
+
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	assert.Len(t, families, 5, "the failure counter, the reachability, unreachable, consistency and watch progress supported gauges")
+	n, err := testutil.GatherAndCount(reg, "aibrix_gateway_discovery_verification_failures_total")
+	require.NoError(t, err)
+	assert.Equal(t, 2, n, "reachability and consistency series")
+	n, err = testutil.GatherAndCount(reg, "aibrix_gateway_discovery_consistency_last_verified_age_seconds")
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
 }

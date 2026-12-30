@@ -14,7 +14,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package cache
+// Package predictor estimates output token counts from recent request history.
+package predictor
 
 import (
 	"math"

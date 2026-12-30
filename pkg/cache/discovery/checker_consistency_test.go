@@ -27,16 +27,15 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/cache/discovery"
 )
 
 // These tests drive the discovery checker's consistency check against a real
 // ModelListHealth, the same object /v1/models verifies through.
 
-func newConsistencyChecker(t *testing.T, health *discovery.ModelListHealth) (*cache.DiscoveryChecker, *prometheus.Registry) {
+func newConsistencyChecker(t *testing.T, health *discovery.ModelListHealth) (*discovery.Checker, *prometheus.Registry) {
 	t.Helper()
-	checker, err := cache.NewDiscoveryChecker(cache.DiscoveryCheckOptions{
+	checker, err := discovery.NewChecker(discovery.CheckOptions{
 		Interval: time.Second, UnreachableThreshold: 3 * time.Second,
 		Reachability: func(context.Context) error { return nil },
 		Consistency:  health,
@@ -57,7 +56,7 @@ func consistencyFailures(t *testing.T, reg *prometheus.Registry) float64 {
 		}
 		for _, m := range family.GetMetric() {
 			for _, label := range m.GetLabel() {
-				if label.GetName() == "check" && label.GetValue() == cache.DiscoveryCheckConsistency {
+				if label.GetName() == "check" && label.GetValue() == discovery.CheckConsistency {
 					return m.GetCounter().GetValue()
 				}
 			}
