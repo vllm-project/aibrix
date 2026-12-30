@@ -483,12 +483,13 @@ msgstr ""
 #: ../../source/features/batch-inference/batch-api.rst:281
 msgid ""
 "Azure Blob Storage: ``aibrix-azure-credentials`` "
-"(``WORKER_STORAGE_AZURE_SECRET_NAME``), with the keys ``connection-string``,"
-" ``account-key``, and ``sas-token``."
+"(``WORKER_STORAGE_AZURE_SECRET_NAME``), with the key ``connection-string``, "
+"``sas-token``, or ``account-key``. If more than one of these credentials is "
+"set, only the first one in this order is used."
 msgstr ""
 "Azure Blob Storage：``aibrix-azure-credentials`` "
-"（``WORKER_STORAGE_AZURE_SECRET_NAME``），键名为 ``connection-string``、``account-"
-"key`` 和 ``sas-token``。"
+"（``WORKER_STORAGE_AZURE_SECRET_NAME``），键名为 ``connection-string``、``sas-token`` 或 "
+"``account-key``。如果设置了多个凭据，则只使用按此顺序排在最前面的一个。"
 
 #: ../../source/features/batch-inference/batch-api.rst:283
 msgid ""

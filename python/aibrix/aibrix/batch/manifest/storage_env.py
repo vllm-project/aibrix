@@ -84,6 +84,19 @@ def _credential_env(
     ]
 
 
+def _azure_credential_keys() -> Dict[str, str]:
+    """The Azure credential to use, in the same order as ``AzureBlobStorage``."""
+    keys = {
+        "STORAGE_AZURE_CONNECTION_STRING": "connection-string",
+        "STORAGE_AZURE_SAS_TOKEN": "sas-token",
+        "STORAGE_AZURE_ACCOUNT_KEY": "account-key",
+    }
+    for name, key in keys.items():
+        if getattr(envs, name):
+            return {name: key}
+    return {}
+
+
 def _validate_endpoint(name: str, endpoint: Optional[str]) -> None:
     """Endpoints are rendered as plain values, so keep credentials out of them."""
     if endpoint and any(char in endpoint for char in "@?#"):
@@ -188,11 +201,7 @@ def build_storage_env() -> List[Dict[str, Any]]:
             _credential_env(
                 "AZURE",
                 "aibrix-azure-credentials",
-                {
-                    "STORAGE_AZURE_CONNECTION_STRING": "connection-string",
-                    "STORAGE_AZURE_ACCOUNT_KEY": "account-key",
-                    "STORAGE_AZURE_SAS_TOKEN": "sas-token",
-                },
+                _azure_credential_keys(),
             )
         )
         if envs.STORAGE_AZURE_CONNECTION_STRING and worker_account_url:

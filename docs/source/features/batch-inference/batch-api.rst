@@ -278,7 +278,7 @@ The Secret names below are defaults. To use another name, set the environment va
 
 - TOS: ``aibrix-tos-credentials`` (``WORKER_STORAGE_TOS_SECRET_NAME``), with the keys ``access-key`` and ``secret-key``.
 
-- Azure Blob Storage: ``aibrix-azure-credentials`` (``WORKER_STORAGE_AZURE_SECRET_NAME``), with the keys ``connection-string``, ``account-key``, and ``sas-token``.
+- Azure Blob Storage: ``aibrix-azure-credentials`` (``WORKER_STORAGE_AZURE_SECRET_NAME``), with the key ``connection-string``, ``sas-token``, or ``account-key``. If more than one of these credentials is set, only the first one in this order is used.
 
 ``aibrix_gen_secrets`` creates the S3 and TOS Secrets. For Azure, create the Secret yourself, for example:
 

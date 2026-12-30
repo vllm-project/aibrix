@@ -15,11 +15,13 @@
 """The batch worker's storage env references credentials instead of holding them."""
 
 import json
+from unittest.mock import patch
 
 import pytest
 
 from aibrix import envs
 from aibrix.batch.manifest.storage_env import build_storage_env
+from aibrix.storage import StorageType, create_storage
 
 
 @pytest.fixture(autouse=True)
@@ -66,11 +68,19 @@ def clean_credentials(monkeypatch):
             "azure",
             "AZURE",
             "aibrix-azure-credentials",
-            {
-                "STORAGE_AZURE_CONNECTION_STRING": "connection-string",
-                "STORAGE_AZURE_ACCOUNT_KEY": "account-key",
-                "STORAGE_AZURE_SAS_TOKEN": "sas-token",
-            },
+            {"STORAGE_AZURE_CONNECTION_STRING": "connection-string"},
+        ),
+        (
+            "azure",
+            "AZURE",
+            "aibrix-azure-credentials",
+            {"STORAGE_AZURE_SAS_TOKEN": "sas-token"},
+        ),
+        (
+            "azure",
+            "AZURE",
+            "aibrix-azure-credentials",
+            {"STORAGE_AZURE_ACCOUNT_KEY": "account-key"},
         ),
     ],
 )
@@ -91,6 +101,41 @@ def test_credentials_are_required_secret_references(
             "valueFrom": {"secretKeyRef": {"name": custom_name or secret, "key": key}},
         }
     assert "test-value-" not in json.dumps(rendered)
+
+
+@pytest.mark.parametrize("connection_string", [None, "test-connection-string"])
+@pytest.mark.parametrize("sas_token", [None, "?test-sas-token"])
+@pytest.mark.parametrize("account_key", [None, "test-account-key"])
+def test_worker_references_the_azure_credential_that_the_storage_uses(
+    monkeypatch, connection_string, sas_token, account_key
+):
+    configured = {
+        "STORAGE_AZURE_CONNECTION_STRING": connection_string,
+        "STORAGE_AZURE_SAS_TOKEN": sas_token,
+        "STORAGE_AZURE_ACCOUNT_KEY": account_key,
+    }
+    monkeypatch.setenv("STORAGE_TYPE", "azure")
+    monkeypatch.setattr(envs, "STORAGE_AZURE_CONTAINER", "batch-data")
+    monkeypatch.setattr(envs, "STORAGE_AZURE_ACCOUNT_NAME", "myaccount")
+    for name, value in configured.items():
+        monkeypatch.setattr(envs, name, value)
+    referenced = {e["name"] for e in build_storage_env() if "valueFrom" in e}
+
+    # Ask the storage itself which of the settings it passes to the SDK.
+    with (
+        patch("azure.storage.blob.BlobServiceClient") as client,
+        patch("azure.identity.DefaultAzureCredential"),
+    ):
+        create_storage(StorageType.AZURE)
+    if client.from_connection_string.called:
+        used = client.from_connection_string.call_args.args[0]
+    else:
+        used = client.call_args.kwargs["credential"]
+    assert referenced == {
+        name
+        for name, value in configured.items()
+        if value and value.lstrip("?") == used
+    }
 
 
 @pytest.mark.parametrize("backend", ["s3", "azure", "local"])
