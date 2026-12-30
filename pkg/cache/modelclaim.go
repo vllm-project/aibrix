@@ -386,7 +386,7 @@ func (target *modelClaimMetricsTarget) emitMetric(name string, value metrics.Met
 	target.emitted[name] = labels
 }
 
-func (c *Store) enqueueModelClaimMetrics(pod *Pod, target *modelClaimMetricsTarget, now time.Time) {
+func (c *Store) enqueueModelClaimMetrics(pod *Pod, target *modelClaimMetricsTarget, now time.Time, refresh *podMetricsRefresh) {
 	target.mu.Lock()
 	defer target.mu.Unlock()
 
@@ -398,10 +398,9 @@ func (c *Store) enqueueModelClaimMetrics(pod *Pod, target *modelClaimMetricsTarg
 	case target.scheduled:
 		metrics.IncrementPodMetricsEnqueueDropped(metrics.PodMetricsDropReasonAlreadyQueued)
 	default:
-		select {
-		case c.podMetricsJobs <- podMetricsJob{Pod: pod, target: target}:
+		if refresh.tryEnqueue(c.podMetricsJobs, podMetricsJob{Pod: pod, target: target}) {
 			target.scheduled = true
-		default:
+		} else {
 			metrics.IncrementPodMetricsEnqueueDropped(metrics.PodMetricsDropReasonQueueFull)
 		}
 	}
@@ -441,8 +440,14 @@ func (c *Store) scrapeModelClaimMetrics(queuedPod *Pod, target *modelClaimMetric
 		ctx, cancel := context.WithTimeout(context.Background(), podMetricsFetchTimeout)
 		defer cancel()
 		endpoint := net.JoinHostPort(queuedPod.Status.PodIP, strconv.Itoa(target.binding.Port))
+		fetchStart := time.Now()
 		result, err = c.engineMetricsFetcher.FetchModelTypedMetrics(ctx, endpoint, engineHint, queuedPod.Name,
 			target.binding.Model, c.getAllAvailableMetrics())
+		engineType := metrics.ModelClaimEngineHint(engineHint)
+		if err == nil && result.EngineType != "" {
+			engineType = result.EngineType
+		}
+		metrics.ObservePodMetricsFetchDuration(engineType, err, time.Since(fetchStart))
 	}
 	fetchedAt := time.Now()
 

@@ -285,13 +285,18 @@ func (ef *EngineMetricsFetcher) FetchAllTypedMetricsWithCache(ctx context.Contex
 	return ef.fetchTypedMetrics(ctx, endpoint, engineType, identifier, "", requestedMetrics, cache)
 }
 
+// ModelClaimEngineHint returns the engine used until a bound endpoint's
+// exposition identifies it. ModelClaim supports only vLLM and SGLang.
+func ModelClaimEngineHint(hint string) string {
+	if hint == EngineNameSGLang {
+		return EngineNameSGLang
+	}
+	return EngineNameVLLM
+}
+
 // FetchModelTypedMetrics reads model samples and supported pod totals from a bound engine.
 func (ef *EngineMetricsFetcher) FetchModelTypedMetrics(ctx context.Context, endpoint, engineHint, identifier, servedModel string, requestedMetrics []string) (*EngineMetricsResult, error) {
-	// ModelClaim supports vLLM and SGLang, both of which use /metrics.
-	if engineHint != EngineNameSGLang {
-		engineHint = EngineNameVLLM
-	}
-	return ef.fetchTypedMetrics(ctx, endpoint, engineHint, identifier, servedModel, requestedMetrics, nil)
+	return ef.fetchTypedMetrics(ctx, endpoint, ModelClaimEngineHint(engineHint), identifier, servedModel, requestedMetrics, nil)
 }
 
 func (ef *EngineMetricsFetcher) fetchTypedMetrics(ctx context.Context, endpoint, engineType, identifier, servedModel string, requestedMetrics []string, cache *ScrapeCache) (*EngineMetricsResult, error) {
