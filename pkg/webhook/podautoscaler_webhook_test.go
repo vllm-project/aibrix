@@ -750,4 +750,13 @@ func TestPodAutoscalerCustomValidator_ScaleTargetRefNamespace(t *testing.T) {
 			assert.Contains(t, err.Error(), "spec.scaleTargetRef.namespace")
 		}
 	})
+
+	t.Run("update rejects a new target that keeps another namespace", func(t *testing.T) {
+		updated := paWith("other")
+		updated.Spec.ScaleTargetRef.Name = "another-deployment"
+
+		_, err := validator.ValidateUpdate(context.Background(), paWith("other"), updated)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "spec.scaleTargetRef.namespace")
+	})
 }

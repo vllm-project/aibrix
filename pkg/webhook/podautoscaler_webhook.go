@@ -190,8 +190,8 @@ func validateScaleTargetRef(old, pa *autoscalingv1alpha1.PodAutoscaler, specPath
 		errs = append(errs, field.Required(targetRefPath.Child("kind"), "must be set"))
 	}
 	// Another namespace was accepted before this check existed, so an update
-	// only fails when it adds or changes one.
-	unchanged := old != nil && old.Spec.ScaleTargetRef.Namespace == targetRef.Namespace
+	// that leaves scaleTargetRef unchanged still passes.
+	unchanged := old != nil && old.Spec.ScaleTargetRef == targetRef
 	if targetRef.Namespace != "" && targetRef.Namespace != pa.Namespace && !unchanged {
 		errs = append(errs, field.Invalid(targetRefPath.Child("namespace"), targetRef.Namespace,
 			"must be empty or the namespace of the PodAutoscaler"))
