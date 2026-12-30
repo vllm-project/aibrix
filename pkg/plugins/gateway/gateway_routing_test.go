@@ -828,6 +828,77 @@ func TestSelectTargetPod_PrefixCacheSnapshotReuseGuard(t *testing.T) {
 	})
 }
 
+// snapshotSpyRouter records the pod list the candidate stage looks up holders in.
+type snapshotSpyRouter struct {
+	estimateRouter
+	seen []types.PodList
+}
+
+func (r *snapshotSpyRouter) FindCandidates(_ *types.RoutingContext, pods types.PodList, _ int) []*v1.Pod {
+	r.seen = append(r.seen, pods)
+	return nil
+}
+
+// In a mixed fleet, unfiltered requests must share the snapshot's cached serving
+// subset, since a per-request copy rebuilds its key indexes. A selector must get
+// its own list, still without encoders.
+func TestSelectTargetPod_MixedFleetReusesServingSnapshot(t *testing.T) {
+	// Each list needs more than 2*4*K = 16 serving pods for the stage to call FindCandidates.
+	pods := makeRoutableSnapshotPods(40, map[string]string{"pool": "b"})
+	var wantFiltered []*v1.Pod
+	for i, pod := range pods {
+		if i < 10 {
+			pod.Labels["pool"] = "a"
+		}
+		if i%5 == 0 {
+			pod.Labels[pd.RoleLabel] = encode.Role
+		} else if i >= 10 {
+			wantFiltered = append(wantFiltered, pod)
+		}
+	}
+	store := cache.NewWithPodsForTest(pods, "m")
+	t.Cleanup(store.Close)
+	router := &snapshotSpyRouter{estimateRouter: estimateRouter{
+		route: func(ctx *types.RoutingContext, pods types.PodList) (string, error) {
+			ctx.SetTargetPod(pods.All()[0])
+			return ctx.TargetAddress(), nil
+		},
+	}}
+	rm := routing.NewRouterManager()
+	rm.RegisterProvider(routing.RouterLoadBalance, func(*types.RoutingContext) (types.Router, error) { return router, nil })
+	s := &Server{cache: store, routerManager: rm}
+	arr := &utils.PodArray{Pods: pods}
+
+	zero, two := 0, 2
+	profile := &types.ResolvedConfigProfile{Routing: &types.RoutingConfig{
+		Candidate: &types.CandidateProfileConfig{K: &two},
+		AutoBlend: &types.AutoBlendProfileConfig{LoadBalanceWeight: &zero, LeastRequestWeight: &zero},
+	}}
+	lookupList := func(selector string) *utils.PodArray {
+		t.Helper()
+		router.seen = nil
+		ctx := types.NewRoutingContext(context.Background(), routing.RouterLoadBalance, "m", "prompt", "r", "")
+		defer ctx.Delete()
+		ctx.ConfigProfile = profile
+		_, err := s.selectTargetPod(context.Background(), ctx, arr, selector)
+		require.NoError(t, err)
+		require.Len(t, router.seen, 1, "the candidate stage must look up holders once")
+		list, ok := router.seen[0].(*utils.PodArray)
+		require.True(t, ok)
+		return list
+	}
+
+	serving, encoders := arr.Routable().ServingAndEncoders()
+	require.Len(t, encoders, 8)
+	require.Equal(t, 32, serving.Len())
+
+	assert.True(t, lookupList("") == serving, "an unfiltered request must use the cached serving snapshot")
+	filtered := lookupList("pool=b")
+	assert.False(t, filtered == serving, "a selector must not use the full serving snapshot")
+	assert.True(t, slices.Equal(wantFiltered, filtered.All()), "a selector must keep only its own serving pods")
+	assert.True(t, lookupList("") == serving, "a filtered request must not replace the cached snapshot")
+}
+
 func makeRoutableSnapshotPods(n int, extraLabels map[string]string) []*v1.Pod {
 	pods := make([]*v1.Pod, n)
 	for i := range pods {
