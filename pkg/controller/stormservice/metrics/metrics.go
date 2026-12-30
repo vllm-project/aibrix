@@ -22,6 +22,7 @@ import (
 	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/vllm-project/aibrix/pkg/constants"
@@ -58,16 +59,25 @@ var (
 	)
 )
 
+// states are the values of the state label.
+var states = []string{StateDesired, StateReady, StateUnavailable}
+
+// ReplicaCounts are the desired and the ready replicas of a role.
+type ReplicaCounts struct {
+	Desired int32
+	Ready   int32
+}
+
 // roleSetSeries is what the role gauge holds for one RoleSet: the stormservice
 // label value and the roles with series.
 type roleSetSeries struct {
 	stormService string
-	roles        map[string]struct{}
+	roles        map[string]ReplicaCounts
 }
 
 var (
 	roleSetsMu sync.Mutex
-	roleSets   = map[string]*roleSetSeries{}
+	roleSets   = map[types.NamespacedName]roleSetSeries{}
 )
 
 func init() {
@@ -77,80 +87,58 @@ func init() {
 	)
 }
 
-func unavailable(desired, ready int32) int32 {
-	if ready >= desired {
-		return 0
+// setStates sets the series of every state. labels are the values of the labels
+// before state.
+func setStates(gauge *prometheus.GaugeVec, counts ReplicaCounts, labels ...string) {
+	gauge.WithLabelValues(append(labels, StateDesired)...).Set(float64(counts.Desired))
+	gauge.WithLabelValues(append(labels, StateReady)...).Set(float64(counts.Ready))
+	gauge.WithLabelValues(append(labels, StateUnavailable)...).Set(float64(max(counts.Desired-counts.Ready, 0)))
+}
+
+// deleteStates drops the series that setStates sets for the same labels.
+func deleteStates(gauge *prometheus.GaugeVec, labels ...string) {
+	for _, state := range states {
+		gauge.DeleteLabelValues(append(labels, state)...)
 	}
-	return desired - ready
 }
 
 // SetStormServiceRoleSets sets the replica series of one StormService.
 func SetStormServiceRoleSets(namespace, name string, desired, ready int32) {
-	StormServiceRoleSetReplicas.WithLabelValues(namespace, name, StateDesired).Set(float64(desired))
-	StormServiceRoleSetReplicas.WithLabelValues(namespace, name, StateReady).Set(float64(ready))
-	StormServiceRoleSetReplicas.WithLabelValues(namespace, name, StateUnavailable).Set(float64(unavailable(desired, ready)))
+	setStates(StormServiceRoleSetReplicas, ReplicaCounts{Desired: desired, Ready: ready}, namespace, name)
 }
 
 // ClearStormService drops the series of a StormService that no longer exists.
 func ClearStormService(namespace, name string) {
-	StormServiceRoleSetReplicas.DeletePartialMatch(prometheus.Labels{"namespace": namespace, "name": name})
+	deleteStates(StormServiceRoleSetReplicas, namespace, name)
 }
 
-func roleSetKey(namespace, roleSet string) string {
-	return namespace + "/" + roleSet
-}
-
-// SetRoleSetRole sets the replica series of one role in a RoleSet. stormService
-// is the RoleSet's StormService, or "" for a standalone RoleSet.
-func SetRoleSetRole(namespace, stormService, roleSet, role string, desired, ready int32) {
+// SetRoleSetRoles sets the replica series of a RoleSet. roles holds every role
+// in its spec; the series of other roles are dropped. stormService is the
+// RoleSet's StormService, or "" for a standalone RoleSet.
+func SetRoleSetRoles(namespace, stormService, roleSet string, roles map[string]ReplicaCounts) {
 	roleSetsMu.Lock()
 	defer roleSetsMu.Unlock()
-	key := roleSetKey(namespace, roleSet)
-	s := roleSets[key]
-	if s != nil && s.stormService != stormService {
-		// The RoleSet's StormService label changed: drop the series that
-		// carry the old value.
-		RoleSetRoleReplicas.DeletePartialMatch(prometheus.Labels{"namespace": namespace, "roleset": roleSet})
-		s = nil
-	}
-	if s == nil {
-		s = &roleSetSeries{stormService: stormService, roles: map[string]struct{}{}}
-		roleSets[key] = s
-	}
-	s.roles[role] = struct{}{}
-
-	RoleSetRoleReplicas.WithLabelValues(namespace, stormService, roleSet, role, StateDesired).Set(float64(desired))
-	RoleSetRoleReplicas.WithLabelValues(namespace, stormService, roleSet, role, StateReady).Set(float64(ready))
-	RoleSetRoleReplicas.WithLabelValues(namespace, stormService, roleSet, role, StateUnavailable).Set(float64(unavailable(desired, ready)))
-}
-
-// PruneRoleSetRoles drops the series of roles that are no longer in the
-// RoleSet's spec. roles is the full list of role names in the spec.
-func PruneRoleSetRoles(namespace, roleSet string, roles []string) {
-	keep := make(map[string]struct{}, len(roles))
-	for _, role := range roles {
-		keep[role] = struct{}{}
-	}
-
-	roleSetsMu.Lock()
-	defer roleSetsMu.Unlock()
-	s := roleSets[roleSetKey(namespace, roleSet)]
-	if s == nil {
-		return
-	}
-	for role := range s.roles {
-		if _, ok := keep[role]; ok {
-			continue
+	key := types.NamespacedName{Namespace: namespace, Name: roleSet}
+	last := roleSets[key]
+	for role := range last.roles {
+		if _, ok := roles[role]; !ok || last.stormService != stormService {
+			deleteStates(RoleSetRoleReplicas, namespace, last.stormService, roleSet, role)
 		}
-		RoleSetRoleReplicas.DeletePartialMatch(prometheus.Labels{"namespace": namespace, "roleset": roleSet, "role": role})
-		delete(s.roles, role)
 	}
+	for role, counts := range roles {
+		setStates(RoleSetRoleReplicas, counts, namespace, stormService, roleSet, role)
+	}
+	roleSets[key] = roleSetSeries{stormService: stormService, roles: roles}
 }
 
 // ClearRoleSet drops every series of a RoleSet that no longer exists.
 func ClearRoleSet(namespace, roleSet string) {
 	roleSetsMu.Lock()
 	defer roleSetsMu.Unlock()
-	RoleSetRoleReplicas.DeletePartialMatch(prometheus.Labels{"namespace": namespace, "roleset": roleSet})
-	delete(roleSets, roleSetKey(namespace, roleSet))
+	key := types.NamespacedName{Namespace: namespace, Name: roleSet}
+	last := roleSets[key]
+	for role := range last.roles {
+		deleteStates(RoleSetRoleReplicas, namespace, last.stormService, roleSet, role)
+	}
+	delete(roleSets, key)
 }

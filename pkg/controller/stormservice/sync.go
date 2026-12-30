@@ -357,6 +357,7 @@ func (r *StormServiceReconciler) updateStatus(ctx context.Context, stormService 
 	stormService.Status.UpdateRevision = updateRevision.Name
 	stormService.Status.CollisionCount = &collisionCount
 	if reconcileErr != nil {
+		r.lookUpRoleSetSeries(ctx, stormService)
 		RemoveStormServiceCondition(&stormService.Status, orchestrationv1alpha1.StormServiceReady)
 		SetStormServiceCondition(&stormService.Status, *utils.NewCondition(
 			orchestrationv1alpha1.StormServiceReplicaFailure,
@@ -372,6 +373,7 @@ func (r *StormServiceReconciler) updateStatus(ctx context.Context, stormService 
 	if err != nil {
 		return false, err
 	}
+	setRoleSetSeries(stormService, allRoleSets)
 	RemoveStormServiceCondition(&stormService.Status, orchestrationv1alpha1.StormServiceReplicaFailure)
 	stormService.Status.Replicas = int32(len(allRoleSets))
 	stormService.Status.CurrentReplicas = 0

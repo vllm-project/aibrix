@@ -18,6 +18,7 @@ package roleset
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -31,6 +32,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	orchestrationv1alpha1 "github.com/vllm-project/aibrix/api/orchestration/v1alpha1"
 	"github.com/vllm-project/aibrix/pkg/controller/constants"
@@ -42,7 +44,7 @@ func TestReconcileClearsSeriesOfDeletedRoleSet(t *testing.T) {
 	require.NoError(t, orchestrationv1alpha1.AddToScheme(scheme))
 	r := &RoleSetReconciler{Client: fake.NewClientBuilder().WithScheme(scheme).Build(), Scheme: scheme}
 
-	metrics.SetRoleSetRole("default", "svc", "deleted", "decode", 2, 1)
+	metrics.SetRoleSetRoles("default", "svc", "deleted", map[string]metrics.ReplicaCounts{"decode": {Desired: 2, Ready: 1}})
 
 	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "deleted"}})
 	require.NoError(t, err)
@@ -127,7 +129,7 @@ func TestCalculateStatusCountsPodSetsOfPodGroupRoles(t *testing.T) {
 func TestCalculateStatusDropsSeriesOfRemovedRoles(t *testing.T) {
 	t.Cleanup(func() { metrics.ClearRoleSet("default", "role-removed") })
 	// prefill was in the spec at the previous reconcile.
-	metrics.SetRoleSetRole("default", "svc", "role-removed", "prefill", 2, 2)
+	metrics.SetRoleSetRoles("default", "svc", "role-removed", map[string]metrics.ReplicaCounts{"prefill": {Desired: 2, Ready: 2}})
 
 	calculateStatusForMetrics(t, "role-removed", map[string]string{constants.StormServiceNameLabelKey: "svc"}, nil,
 		orchestrationv1alpha1.RoleSpec{Name: "decode", Replicas: ptr.To[int32](1)})
@@ -135,4 +137,36 @@ func TestCalculateStatusDropsSeriesOfRemovedRoles(t *testing.T) {
 	// DeleteLabelValues reports whether the series was still there.
 	assert.False(t, metrics.RoleSetRoleReplicas.DeleteLabelValues("default", "svc", "role-removed", "prefill", metrics.StateReady))
 	assert.True(t, metrics.RoleSetRoleReplicas.DeleteLabelValues("default", "svc", "role-removed", "decode", metrics.StateDesired))
+}
+
+func TestCalculateStatusKeepsTheLastReadyCountWhenPodsCannotBeListed(t *testing.T) {
+	t.Cleanup(func() { metrics.ClearRoleSet("default", "list-fails") })
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, orchestrationv1alpha1.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			return errors.New("list failed")
+		},
+	}).Build()
+	r := &RoleSetReconciler{Client: c, Scheme: scheme}
+
+	// decode is being scaled up from one replica to three; prefill is new.
+	rs := &orchestrationv1alpha1.RoleSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "list-fails", Namespace: "default", Labels: map[string]string{constants.StormServiceNameLabelKey: "svc"}},
+		Spec: orchestrationv1alpha1.RoleSetSpec{Roles: []orchestrationv1alpha1.RoleSpec{
+			{Name: "decode", Replicas: ptr.To[int32](3)},
+			{Name: "prefill", Replicas: ptr.To[int32](2)},
+		}},
+		Status: orchestrationv1alpha1.RoleSetStatus{Roles: []orchestrationv1alpha1.RoleStatus{{Name: "decode", Replicas: 1, ReadyReplicas: 1}}},
+	}
+	_, err := r.calculateStatus(context.Background(), rs, nil, nil)
+	require.ErrorContains(t, err, "list failed", "the reconcile has to be retried")
+
+	decode, prefill := roleSeries("svc", "list-fails", "decode"), roleSeries("svc", "list-fails", "prefill")
+	assert.Equal(t, 3.0, decode(metrics.StateDesired))
+	assert.Equal(t, 1.0, decode(metrics.StateReady))
+	assert.Equal(t, 2.0, decode(metrics.StateUnavailable))
+	assert.Equal(t, 2.0, prefill(metrics.StateDesired))
+	assert.Equal(t, 2.0, prefill(metrics.StateUnavailable))
 }

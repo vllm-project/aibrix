@@ -51,27 +51,24 @@ func TestClearStormServiceDropsOnlyItsSeries(t *testing.T) {
 	assert.Equal(t, 1.0, testutil.ToFloat64(StormServiceRoleSetReplicas.WithLabelValues("ns", "kept", StateUnavailable)))
 }
 
-func TestSetRoleSetRoleMovesSeriesWhenTheStormServiceLabelChanges(t *testing.T) {
+func TestSetRoleSetRolesMovesSeriesWhenTheStormServiceLabelChanges(t *testing.T) {
 	t.Cleanup(func() { ClearRoleSet("ns", "rs") })
 
-	SetRoleSetRole("ns", "svc", "rs", "prefill", 1, 1)
-	SetRoleSetRole("ns", "svc", "rs", "decode", 2, 2)
-	// The RoleSet lost its storm-service-name label.
-	SetRoleSetRole("ns", "", "rs", "decode", 2, 1)
+	SetRoleSetRoles("ns", "svc", "rs", map[string]ReplicaCounts{"prefill": {Desired: 1, Ready: 1}, "decode": {Desired: 2, Ready: 2}})
+	// The RoleSet lost its storm-service-name label and its prefill role.
+	SetRoleSetRoles("ns", "", "rs", map[string]ReplicaCounts{"decode": {Desired: 2, Ready: 1}})
 
 	assert.Equal(t, 3, testutil.CollectAndCount(RoleSetRoleReplicas))
 	assert.Equal(t, 1.0, testutil.ToFloat64(RoleSetRoleReplicas.WithLabelValues("ns", "", "rs", "decode", StateUnavailable)))
 }
 
-func TestPruneRoleSetRolesDropsRemovedRoles(t *testing.T) {
+func TestSetRoleSetRolesDropsRemovedRoles(t *testing.T) {
 	t.Cleanup(func() { ClearRoleSet("ns", "rs") })
 
-	SetRoleSetRole("ns", "svc", "rs", "prefill", 2, 2)
-	SetRoleSetRole("ns", "svc", "rs", "decode", 4, 1)
+	SetRoleSetRoles("ns", "svc", "rs", map[string]ReplicaCounts{"prefill": {Desired: 2, Ready: 2}, "decode": {Desired: 4, Ready: 1}})
 	assert.Equal(t, 3.0, testutil.ToFloat64(RoleSetRoleReplicas.WithLabelValues("ns", "svc", "rs", "decode", StateUnavailable)))
 
-	// decode was removed from the spec.
-	PruneRoleSetRoles("ns", "rs", []string{"prefill"})
+	SetRoleSetRoles("ns", "svc", "rs", map[string]ReplicaCounts{"prefill": {Desired: 2, Ready: 2}})
 
 	assert.Equal(t, 3, testutil.CollectAndCount(RoleSetRoleReplicas))
 	assert.Equal(t, 2.0, testutil.ToFloat64(RoleSetRoleReplicas.WithLabelValues("ns", "svc", "rs", "prefill", StateReady)))
@@ -83,8 +80,8 @@ func TestClearRoleSetDropsOnlyItsSeries(t *testing.T) {
 		ClearRoleSet("ns", "kept")
 	})
 
-	SetRoleSetRole("ns", "svc", "gone", "decode", 1, 1)
-	SetRoleSetRole("ns", "", "kept", "decode", 1, 0)
+	SetRoleSetRoles("ns", "svc", "gone", map[string]ReplicaCounts{"decode": {Desired: 1, Ready: 1}})
+	SetRoleSetRoles("ns", "", "kept", map[string]ReplicaCounts{"decode": {Desired: 1}})
 
 	ClearRoleSet("ns", "gone")
 

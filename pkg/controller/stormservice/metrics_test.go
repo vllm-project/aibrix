@@ -27,9 +27,11 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -44,18 +46,26 @@ func TestReconcileSetsRoleSetSeries(t *testing.T) {
 		name string
 		// rejected is the kind whose creation fails.
 		rejected client.Object
+		// noFinalizer makes the patch that adds the finalizer fail.
+		noFinalizer bool
 		// The StormService had two RoleSets in its status, both ready. Now it
 		// wants three, and one of the two is no longer ready.
 		scaleUp bool
-		ready   float64
-		fails   bool
+		// A third RoleSet is being deleted and still has its ready condition.
+		terminating bool
+		ready       float64
+		fails       bool
 	}{
 		{name: "created", ready: 0},
+		{name: "created, finalizer rejected", noFinalizer: true, ready: 0, fails: true},
 		{name: "created, ControllerRevision rejected", rejected: &appsv1.ControllerRevision{}, ready: 0, fails: true},
 		{name: "created, headless Service rejected", rejected: &corev1.Service{}, ready: 0, fails: true},
 		{name: "scaled up", scaleUp: true, ready: 1},
 		{name: "scaled up, headless Service rejected", rejected: &corev1.Service{}, scaleUp: true, ready: 1, fails: true},
 		{name: "scaled up, RoleSet rejected", rejected: &orchestrationv1alpha1.RoleSet{}, scaleUp: true, ready: 1},
+		{name: "scaled up, finalizer rejected", noFinalizer: true, scaleUp: true, ready: 1, fails: true},
+		{name: "scaled up, a ready RoleSet is being deleted", scaleUp: true, terminating: true, ready: 1},
+		{name: "scaled up, a ready RoleSet is being deleted, headless Service rejected", rejected: &corev1.Service{}, scaleUp: true, terminating: true, ready: 1, fails: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -64,6 +74,12 @@ func TestReconcileSetsRoleSetSeries(t *testing.T) {
 			if tc.scaleUp {
 				stormService.Status.ReadyReplicas = 2
 				objects = append(objects, newOwnedRoleSet(stormService, "series-0", "old", "0", true), newOwnedRoleSet(stormService, "series-1", "old", "1", false))
+			}
+			if tc.terminating {
+				roleSet := newOwnedRoleSet(stormService, "series-2", "old", "2", true)
+				roleSet.DeletionTimestamp = ptr.To(metav1.Now())
+				roleSet.Finalizers = []string{"test/finalizer"}
+				objects = append(objects, roleSet)
 			}
 			c := fake.NewClientBuilder().
 				WithScheme(newIndexTestScheme(t)).
@@ -75,6 +91,12 @@ func TestReconcileSetsRoleSetSeries(t *testing.T) {
 							return errors.New("exceeded quota")
 						}
 						return c.Create(ctx, obj, opts...)
+					},
+					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						if _, ok := obj.(*orchestrationv1alpha1.StormService); ok && tc.noFinalizer {
+							return errors.New("denied by an admission webhook")
+						}
+						return c.Patch(ctx, obj, patch, opts...)
 					},
 				}).
 				Build()

@@ -25,6 +25,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -132,22 +133,29 @@ func (r *RoleSetReconciler) calculateStatus(ctx context.Context, rs *orchestrati
 	newStatus := rs.Status.DeepCopy()
 	newStatus.Roles = nil
 	var notReadyRoles []string
-	roleNames := make([]string, 0, len(rs.Spec.Roles))
+	var lookupErrs []error
+	replicas := make(map[string]metrics.ReplicaCounts, len(rs.Spec.Roles))
 	for _, role := range rs.Spec.Roles {
-		roleNames = append(roleNames, role.Name)
+		counts := metrics.ReplicaCounts{Desired: getRoleReplicas(&role)}
 		if roleStatus, err := r.calculateStatusForRole(ctx, rs, &role); err != nil {
 			// TODO: add into condition
 			klog.Warningf("Failed to calculate status for role %s: %v", role.Name, err)
-			continue
+			lookupErrs = append(lookupErrs, fmt.Errorf("calculate status for role %s: %w", role.Name, err))
+			counts.Ready = lastReadyReplicas(rs, role.Name)
 		} else {
 			newStatus.Roles = append(newStatus.Roles, *roleStatus)
-			if roleStatus.ReadyReplicas < getRoleReplicas(&role) {
+			if roleStatus.ReadyReplicas < counts.Desired {
 				notReadyRoles = append(notReadyRoles, role.Name)
 			}
-			metrics.SetRoleSetRole(rs.Namespace, rs.Labels[constants.StormServiceNameLabelKey], rs.Name, role.Name, getRoleReplicas(&role), roleStatus.ReadyReplicas)
+			counts.Ready = roleStatus.ReadyReplicas
 		}
+		replicas[role.Name] = counts
 	}
-	metrics.PruneRoleSetRoles(rs.Namespace, rs.Name, roleNames)
+	metrics.SetRoleSetRoles(rs.Namespace, rs.Labels[constants.StormServiceNameLabelKey], rs.Name, replicas)
+	if len(lookupErrs) > 0 {
+		// Retry instead of writing a status without these roles.
+		return nil, utilerrors.NewAggregate(lookupErrs)
+	}
 
 	if len(notReadyRoles) > 0 {
 		notReadyCondition := utils.NewCondition(orchestrationv1alpha1.RoleSetReady, v1.ConditionFalse, "roleset is not ready", fmt.Sprintf("role %s is not ready", strings.Join(notReadyRoles, ",")))
@@ -169,6 +177,17 @@ func (r *RoleSetReconciler) calculateStatus(ctx context.Context, rs *orchestrati
 		return nil, err
 	}
 	return newStatus, nil
+}
+
+// lastReadyReplicas is the role's ready count in the last status written, 0 if
+// the status does not have the role yet.
+func lastReadyReplicas(rs *orchestrationv1alpha1.RoleSet, role string) int32 {
+	for i := range rs.Status.Roles {
+		if rs.Status.Roles[i].Name == role {
+			return rs.Status.Roles[i].ReadyReplicas
+		}
+	}
+	return 0
 }
 
 func (r *RoleSetReconciler) calculateStatusForRole(ctx context.Context, rs *orchestrationv1alpha1.RoleSet, role *orchestrationv1alpha1.RoleSpec) (*orchestrationv1alpha1.RoleStatus, error) {

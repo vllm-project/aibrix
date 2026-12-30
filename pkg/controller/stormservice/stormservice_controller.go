@@ -101,7 +101,7 @@ type StormServiceReconciler struct {
 // +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=apps,resources=controllerrevisions,verbs=get;list;watch;create;update;patch;delete
 
-func (r *StormServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *StormServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (_ ctrl.Result, reconcileErr error) {
 	startTime := time.Now()
 	klog.Infof("Started syncing stormservice %s (%v)", req.String(), startTime)
 	defer func() {
@@ -125,17 +125,23 @@ func (r *StormServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 		metrics.ClearStormService(stormService.Namespace, stormService.Name)
 		return ctrl.Result{}, nil
-	} else if !controllerutil.ContainsFinalizer(stormService, StormServiceFinalizer) {
+	}
+
+	// updateStatus sets the replica series, but a reconcile that fails may not
+	// get there: the API server can reject the finalizer, a ControllerRevision
+	// or the headless Service.
+	defer func() {
+		if reconcileErr != nil {
+			r.lookUpRoleSetSeries(ctx, stormService)
+		}
+	}()
+
+	if !controllerutil.ContainsFinalizer(stormService, StormServiceFinalizer) {
 		if err := utils.Patch(ctx, r.Client, stormService, patch.AddFinalizerPatch(stormService, StormServiceFinalizer)); err != nil {
 			klog.Errorf("add finalizer failed: %v, stormService %s", err, req.String())
 			return ctrl.Result{RequeueAfter: DefaultRequeueAfter}, err
 		}
 	}
-
-	// Set the series however the reconcile ends: the API server can reject a
-	// ControllerRevision, the headless Service or a RoleSet, for example over a
-	// quota, before the status is updated.
-	defer r.setRoleSetSeries(ctx, stormService)
 
 	revisions, err := r.getControllerRevision(ctx, stormService)
 	if err != nil {
@@ -161,14 +167,22 @@ func (r *StormServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
 
-// setRoleSetSeries sets the replica series of stormService from spec.replicas
-// and the RoleSets that are ready now. After a failed reconcile the status
-// still has the last counts, so it is only the fallback.
-func (r *StormServiceReconciler) setRoleSetSeries(ctx context.Context, stormService *orchestrationv1alpha1.StormService) {
-	ready := stormService.Status.ReadyReplicas
-	if roleSets, err := r.getRoleSetList(ctx, stormService); err == nil {
-		readyRoleSets, _ := filterReadyRoleSets(roleSets)
-		ready = int32(len(readyRoleSets))
+// setRoleSetSeries sets the replica series of stormService from its RoleSets. A
+// RoleSet that is being deleted does not count, also while it is still ready.
+func setRoleSetSeries(stormService *orchestrationv1alpha1.StormService, roleSets []*orchestrationv1alpha1.RoleSet) {
+	active, _ := filterTerminatingRoleSets(roleSets)
+	ready, _ := filterReadyRoleSets(active)
+	metrics.SetStormServiceRoleSets(stormService.Namespace, stormService.Name, stormService.Spec.ResolvedReplicas(), int32(len(ready)))
+}
+
+// lookUpRoleSetSeries does the same for a reconcile that failed before
+// updateStatus listed the RoleSets. If it cannot list them either, the ready
+// count is the one in the last status.
+func (r *StormServiceReconciler) lookUpRoleSetSeries(ctx context.Context, stormService *orchestrationv1alpha1.StormService) {
+	roleSets, err := r.getRoleSetList(ctx, stormService)
+	if err != nil {
+		metrics.SetStormServiceRoleSets(stormService.Namespace, stormService.Name, stormService.Spec.ResolvedReplicas(), stormService.Status.ReadyReplicas)
+		return
 	}
-	metrics.SetStormServiceRoleSets(stormService.Namespace, stormService.Name, stormService.Spec.ResolvedReplicas(), ready)
+	setRoleSetSeries(stormService, roleSets)
 }
