@@ -125,6 +125,8 @@ SGLang takes the publisher settings as one JSON argument. Use the same ports, an
 
 SGLang publishes one KV block per page, and the gateway indexes and matches prefixes in blocks of the size the events carry. With a page size of 1, SGLang's default on CUDA, every token becomes its own block in the index. Pods that serve the same model should use the same block or page size.
 
+With EAGLE speculative decoding, SGLang reuses a page only when the request also matches the next page's first token, while the gateway matches the page's own tokens, so a request that differs at that token or ends with the page is credited one page more than SGLang can reuse.
+
 With ``--dp-size`` or ``--attn-dp-size`` above 1, rank ``r`` binds the event port plus ``r`` and the replay port plus ``r``. Set the replay port to 5557 plus the number of ranks or more, so that the two ranges do not overlap, and give the pod the labels in :ref:`kv-event-sync-dp-ranks`.
 
 .. _kv-event-sync-dp-ranks:

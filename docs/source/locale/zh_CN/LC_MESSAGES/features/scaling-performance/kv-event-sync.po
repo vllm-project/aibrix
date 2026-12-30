@@ -247,6 +247,16 @@ msgstr ""
 "1（SGLang 在 CUDA 上的默认值）时，每个 token 都会成为索引中单独的一个 block。服务同一模型的 Pod 应使用相同的 "
 "block size 或 page size。"
 
+#: ../../source/features/scaling-performance/kv-event-sync.rst:131
+msgid ""
+"With EAGLE speculative decoding, SGLang reuses a page only when the "
+"request also matches the next page's first token, while the gateway "
+"matches the page's own tokens, so a request that differs at that token or"
+" ends with the page is credited one page more than SGLang can reuse."
+msgstr ""
+"使用 EAGLE 推测解码时，只有当请求还匹配下一个 page 的第一个 token 时，SGLang 才会复用该 page，而网关只匹配该 "
+"page 自身的 token，因此在该 token 处不同或在该 page 处结束的请求，会被多计一个 SGLang 无法复用的 page。"
+
 #: ../../source/features/scaling-performance/kv-event-sync.rst:126
 msgid ""
 "With ``--dp-size`` or ``--attn-dp-size`` above 1, rank ``r`` binds the "
