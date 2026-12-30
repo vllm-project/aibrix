@@ -16,7 +16,7 @@ This module deploys an AIBrix cluster in its entirety onto a Google Container Cl
 3. Rename `terraform.tfvars.example` to `terraform.tfvars` and fill in the required variables. You can also add any optional overrides here as well.
 4. Run `terraform init` to initialize the module.
 5. Run `terraform plan` to see details on the resources created by this module.
-6. When you are satisfied with the plan and want to create the resources, run `terraform apply`. NOTE: if you recieve `NodePool aibrix-gpu-nodes was created in the error state "ERROR"` while running the script, check your quotas for GPUs and the specific instances you're trying to deploy.
+6. When you are satisfied with the plan and want to create the resources, run `terraform apply`. NOTE: if you receive `NodePool aibrix-gpu-nodes was created in the error state "ERROR"` while running the script, check your quotas for GPUs and the specific instances you're trying to deploy.
 7. Wait for module to complete running. It will output a command to receive the kubernetes config file and a public IP address.
 8. Run a command against the public IP:
 ```bash
