@@ -399,6 +399,7 @@ func (r *StormServiceReconciler) updateStatus(ctx context.Context, stormService 
 	specReplica := stormService.Spec.ResolvedReplicas()
 	stormServiceReady := stormService.Status.ReadyReplicas >= specReplica &&
 		stormService.Status.UpdatedReplicas == specReplica &&
+		stormService.Status.UpdatedReadyReplicas == specReplica &&
 		stormService.Status.Replicas == specReplica &&
 		stormService.Status.CurrentRevision == stormService.Status.UpdateRevision
 	if stormServiceReady {
