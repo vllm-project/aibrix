@@ -425,6 +425,42 @@ var _ = ginkgo.Describe("podautoscaler default and validation", func() {
 			},
 			failed: true,
 		}),
+		ginkgo.Entry("scaleTargetRef in the PodAutoscaler namespace", &testValidatingCase{
+			podautoscaler: func() *autoscalingapi.PodAutoscaler {
+				return wrapper.MakePodAutoscaler("target-own-namespace").
+					Namespace(ns.Name).
+					ScalingStrategy(autoscalingapi.HPA).
+					MinReplicas(1).
+					MaxReplicas(5).
+					MetricSource(wrapper.MakeMetricSourceResource("cpu", "50")).
+					ScaleTargetRef(corev1.ObjectReference{
+						Kind:       "Deployment",
+						APIVersion: "apps/v1",
+						Name:       "test-deploy",
+						Namespace:  ns.Name,
+					}).
+					Obj()
+			},
+			failed: false,
+		}),
+		ginkgo.Entry("scaleTargetRef in another namespace", &testValidatingCase{
+			podautoscaler: func() *autoscalingapi.PodAutoscaler {
+				return wrapper.MakePodAutoscaler("target-other-namespace").
+					Namespace(ns.Name).
+					ScalingStrategy(autoscalingapi.HPA).
+					MinReplicas(1).
+					MaxReplicas(5).
+					MetricSource(wrapper.MakeMetricSourceResource("cpu", "50")).
+					ScaleTargetRef(corev1.ObjectReference{
+						Kind:       "Deployment",
+						APIVersion: "apps/v1",
+						Name:       "test-deploy",
+						Namespace:  "default",
+					}).
+					Obj()
+			},
+			failed: true,
+		}),
 	)
 
 	ginkgo.It("rejects a scalingStrategy change and accepts an update that keeps it", func() {

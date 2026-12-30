@@ -473,6 +473,29 @@ func TestValidateSpecRejectsInvalidBaseReplicaBounds(t *testing.T) {
 	}
 }
 
+func TestValidateSpecRejectsScaleTargetRefInAnotherNamespace(t *testing.T) {
+	pa := validPodAutoscalerForSpec()
+	pa.Namespace = "default"
+	pa.Spec.ScaleTargetRef.Namespace = "default"
+
+	if result := (&PodAutoscalerReconciler{}).validateSpec(pa); !result.Valid {
+		t.Fatalf("expected scaleTargetRef in the PodAutoscaler namespace to be valid, got %q", result.Message)
+	}
+
+	pa.Spec.ScaleTargetRef.Namespace = "other"
+	result := (&PodAutoscalerReconciler{}).validateSpec(pa)
+
+	if result.Valid {
+		t.Fatal("expected scaleTargetRef in another namespace to be invalid")
+	}
+	if result.Reason != ReasonInvalidSpec {
+		t.Fatalf("expected reason=%s, got %s", ReasonInvalidSpec, result.Reason)
+	}
+	if result.Message != "scaleTargetRef.namespace must be empty or the namespace of the PodAutoscaler." {
+		t.Fatalf("unexpected message: %s", result.Message)
+	}
+}
+
 func TestValidateSpecRejectsInvalidTargetValue(t *testing.T) {
 	tests := map[string]struct {
 		targetValue string

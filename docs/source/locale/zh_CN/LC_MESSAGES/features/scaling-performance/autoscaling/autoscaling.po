@@ -250,8 +250,11 @@ msgstr "``scaleTargetRef``"
 #: ../../source/features/scaling-performance/autoscaling/autoscaling.rst:109
 msgid ""
 "``apiVersion``, ``kind`` and ``name`` of the workload to scale. The name "
-"must match the workload exactly."
-msgstr "要扩缩容的工作负载的 ``apiVersion`` 、``kind`` 和 ``name`` 。名称必须与工作负载完全一致。"
+"must match the workload exactly. The workload must be in the same "
+"namespace as the ``PodAutoscaler``."
+msgstr ""
+"要扩缩容的工作负载的 ``apiVersion`` 、``kind`` 和 ``name`` 。名称必须与工作负载完全一致。"
+"工作负载必须与 ``PodAutoscaler`` 位于同一命名空间。"
 
 #: ../../source/features/scaling-performance/autoscaling/autoscaling.rst:111
 msgid "``subTargetSelector.roleName``"

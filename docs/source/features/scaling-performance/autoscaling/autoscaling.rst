@@ -107,7 +107,7 @@ PodAutoscaler spec at a glance
      - Meaning
    * - ``scaleTargetRef``
      - ``apiVersion``, ``kind`` and ``name`` of the workload to scale. The name must match the
-       workload exactly.
+       workload exactly. The workload must be in the same namespace as the ``PodAutoscaler``.
    * - ``subTargetSelector.roleName``
      - When the target is a ``StormService``, scale only this role.
    * - ``scalingStrategy``

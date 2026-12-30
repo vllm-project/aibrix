@@ -111,7 +111,7 @@ func (v *PodAutoscalerCustomValidator) ValidateUpdate(_ context.Context, oldObj,
 	}
 	podautoscalerlog.Info("Validation for PodAutoscaler upon update", "name", podautoscaler.GetName())
 
-	// A nil old object only disables the annotation ratchet, so every value is checked.
+	// A nil old object only disables the ratchets, so every value is checked.
 	oldPodAutoscaler, _ := oldObj.(*autoscalingv1alpha1.PodAutoscaler)
 	return nil, v.validatePodAutoscalerUpdate(oldPodAutoscaler, podautoscaler)
 }
@@ -139,7 +139,7 @@ func (v *PodAutoscalerCustomValidator) validatePodAutoscalerUpdate(old, pa *auto
 
 	allErrs = append(allErrs, validateAnnotations(old, pa)...)
 
-	allErrs = append(allErrs, validateScaleTargetRef(pa, specPath)...)
+	allErrs = append(allErrs, validateScaleTargetRef(old, pa, specPath)...)
 	allErrs = append(allErrs, validateReplicaBounds(pa, specPath)...)
 	allErrs = append(allErrs, validateMetricWindows(pa, specPath)...)
 	allErrs = append(allErrs, validateSchedules(pa, specPath)...)
@@ -179,7 +179,7 @@ func validateAnnotations(old, pa *autoscalingv1alpha1.PodAutoscaler) field.Error
 	return errs
 }
 
-func validateScaleTargetRef(pa *autoscalingv1alpha1.PodAutoscaler, specPath *field.Path) field.ErrorList {
+func validateScaleTargetRef(old, pa *autoscalingv1alpha1.PodAutoscaler, specPath *field.Path) field.ErrorList {
 	var errs field.ErrorList
 	targetRef := pa.Spec.ScaleTargetRef
 	targetRefPath := specPath.Child("scaleTargetRef")
@@ -188,6 +188,13 @@ func validateScaleTargetRef(pa *autoscalingv1alpha1.PodAutoscaler, specPath *fie
 	}
 	if targetRef.Kind == "" {
 		errs = append(errs, field.Required(targetRefPath.Child("kind"), "must be set"))
+	}
+	// Another namespace was accepted before this check existed, so an update
+	// only fails when it adds or changes one.
+	unchanged := old != nil && old.Spec.ScaleTargetRef.Namespace == targetRef.Namespace
+	if targetRef.Namespace != "" && targetRef.Namespace != pa.Namespace && !unchanged {
+		errs = append(errs, field.Invalid(targetRefPath.Child("namespace"), targetRef.Namespace,
+			"must be empty or the namespace of the PodAutoscaler"))
 	}
 	return errs
 }

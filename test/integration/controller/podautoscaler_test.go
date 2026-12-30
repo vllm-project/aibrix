@@ -59,6 +59,7 @@ const (
 	ReasonInvalidScalingStrategy = "InvalidScalingStrategy"
 	ReasonInvalidBounds          = "InvalidBounds"
 	ReasonMissingTargetRef       = "MissingScaleTargetRef"
+	ReasonInvalidSpec            = "InvalidSpec"
 	ReasonMetricsConfigError     = "MetricsConfigError"
 )
 
@@ -735,6 +736,43 @@ sglang:num_queue_reqs{model_name="omni",stage="thinker"} %d
 								ctx, k8sClient, pa,
 								ConditionValidSpec, metav1.ConditionFalse,
 								ReasonMissingTargetRef,
+							)
+						},
+					},
+				},
+			},
+		),
+
+		ginkgo.Entry("Spec Validation - Invalid ScaleTargetRef (another namespace)",
+			&testValidatingCase{
+				makePodAutoscaler: func() *autoscalingv1alpha1.PodAutoscaler {
+					return wrapper.MakePodAutoscaler("pa-ref-other-namespace").
+						Namespace(ns.Name).
+						ScalingStrategy(autoscalingv1alpha1.HPA).
+						MinReplicas(1).
+						MaxReplicas(5).
+						ScaleTargetRef(corev1.ObjectReference{
+							Kind:       "Deployment",
+							APIVersion: "apps/v1",
+							Name:       "test-deployment",
+							Namespace:  "default",
+						}).
+						MetricSource(wrapper.MakeMetricSourcePod(
+							autoscalingv1alpha1.HTTP, "8080", "/metrics", "requests_per_second", "100")).
+						Obj()
+				},
+				updates: []*update{
+					{
+						updateFunc: func(pa *autoscalingv1alpha1.PodAutoscaler) {
+							gomega.Expect(k8sClient.Create(ctx, pa)).To(gomega.Succeed())
+							// Wait for controller to reconcile
+							time.Sleep(time.Second * 2)
+						},
+						checkFunc: func(ctx context.Context, k8sClient client.Client, pa *autoscalingv1alpha1.PodAutoscaler) {
+							validation.WaitForPodAutoscalerConditionWithReason(
+								ctx, k8sClient, pa,
+								ConditionValidSpec, metav1.ConditionFalse,
+								ReasonInvalidSpec,
 							)
 						},
 					},
