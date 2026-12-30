@@ -39,7 +39,7 @@ curl http://${ENDPOINT}/v1/chat/completions \
 Testing is done completely end to end, no resources need to be initialized beforehand. The testing script will spin up the entire stack, run its tests with the generic OpenAI client against the created resources, and then will destroy everything it has created. Tests are modeled after the E2E tests found in `test/e2e/e2e_test.go`.
 
 1. Ensure you have required Prerequisites from Quickstart above.
-2. Complete steps 1-3 in Quickstart steps above. Only fill in the rquired variables within `terraform.tfvars`.
+2. Complete steps 1-3 in Quickstart steps above. Only fill in the required variables within `terraform.tfvars`.
 3. Change directory to `/deployment/terraform` and run `go test -v -timeout 60m tests/gcp_test.go`. NOTE: this test takes a while to run as it's spinning up its own kubernetes cluster.
 4. If the test times out, to ensure resource deletion, simply run the test again.
 ## Inputs
