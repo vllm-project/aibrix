@@ -14,7 +14,7 @@ one to two replicas while the other two roles keep one Pod each.
 
 | Model | Pipeline | Deployment | Autoscaling |
 | --- | --- | --- | --- |
-| Qwen2.5-Omni-3B | Thinker → Talker → Code2Wav | [StormService](stormservice/) | [Talker KPA](autoscaling/) |
+| Qwen2.5-Omni-3B | Thinker → Talker → Code2Wav | [Single node](stormservice/) · [Cross-node NIXL](cross-node/) | [Talker KPA](autoscaling/) |
 | Wan2.1-T2V-1.3B | Encoder → DiT → VAE | [Disaggregated video generation](diffusion-disaggregation/) | [DiT KPA](diffusion-autoscaling/) |
 
 ## Prepare the node
