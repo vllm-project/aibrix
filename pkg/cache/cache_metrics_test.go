@@ -2274,9 +2274,18 @@ func TestWorkerEmitsCounterSnapshotsAndHandlesReset(t *testing.T) {
 	require.Nil(t, findMetricsTestSample(t, pod.Pod, "snapshot-model", metrics.PromptTokenTotal))
 }
 
-// durationHistogram returns the exported histogram of the family whose labels include
-// want, or nil if there is none.
+// durationHistogram treats a series that has not been observed yet as a zero
+// baseline. Read the count and sum from the same gather.
 func durationHistogram(t *testing.T, name string, want map[string]string) *dto.Histogram {
+	t.Helper()
+	if h := findDurationHistogram(t, name, want); h != nil {
+		return h
+	}
+	return &dto.Histogram{}
+}
+
+// findDurationHistogram returns nil when no exported histogram matches want.
+func findDurationHistogram(t *testing.T, name string, want map[string]string) *dto.Histogram {
 	t.Helper()
 	families, err := prometheus.DefaultGatherer.Gather()
 	require.NoError(t, err)
@@ -2312,7 +2321,7 @@ func TestPodMetricsFetchDurationBoundsEngineLabels(t *testing.T) {
 	before := durationHistogram(t, metrics.PodMetricsFetchDurationSeconds, labels).GetSampleCount()
 	for _, engine := range []string{"custom-a", "custom-b", ""} {
 		metrics.ObservePodMetricsFetchDuration(engine, nil, time.Millisecond)
-		require.Nil(t, durationHistogram(t, metrics.PodMetricsFetchDurationSeconds, map[string]string{"engine_type": engine}))
+		require.Nil(t, findDurationHistogram(t, metrics.PodMetricsFetchDurationSeconds, map[string]string{"engine_type": engine}))
 	}
 	require.Equal(t, before+3, durationHistogram(t, metrics.PodMetricsFetchDurationSeconds, labels).GetSampleCount())
 }

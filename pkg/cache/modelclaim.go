@@ -444,7 +444,7 @@ func (c *Store) scrapeModelClaimMetrics(queuedPod *Pod, target *modelClaimMetric
 		result, err = c.engineMetricsFetcher.FetchModelTypedMetrics(ctx, endpoint, engineHint, queuedPod.Name,
 			target.binding.Model, c.getAllAvailableMetrics())
 		engineType := metrics.ModelClaimEngineHint(engineHint)
-		if err == nil && result.EngineType != "" {
+		if err == nil && result != nil && result.EngineType != "" {
 			engineType = result.EngineType
 		}
 		metrics.ObservePodMetricsFetchDuration(engineType, err, time.Since(fetchStart))
