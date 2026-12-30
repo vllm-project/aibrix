@@ -1,0 +1,106 @@
+# Two vLLM v0.35.0 CPU replicas of facebook/opt-125m that publish KV cache events for the gateway's
+# KV event sync. They need no GPU, so they also run on Kind. README.md has the gateway settings and the checks.
+# The image is for x86_64 nodes; on arm64 nodes use vllm/vllm-openai-cpu:v0.35.0-arm64.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opt-125m-kv
+  labels:
+    model.aibrix.ai/name: opt-125m-kv
+    model.aibrix.ai/port: "8000"
+spec:
+  replicas: 2
+  # The first start downloads the model from Hugging Face, which can take longer than the default 10 minutes.
+  progressDeadlineSeconds: 1800
+  selector:
+    matchLabels:
+      model.aibrix.ai/name: opt-125m-kv
+  template:
+    metadata:
+      labels:
+        model.aibrix.ai/name: opt-125m-kv
+        model.aibrix.ai/port: "8000"
+        model.aibrix.ai/engine: vllm
+        # The gateway subscribes to the events of each Ready pod with this label.
+        model.aibrix.ai/kv-events-enabled: "true"
+    spec:
+      containers:
+        - name: vllm-openai
+          image: vllm/vllm-openai-cpu:v0.35.0-x86_64
+          command:
+            - vllm
+            - serve
+            - facebook/opt-125m
+            - --port
+            - "8000"
+            - --served-model-name
+            - opt-125m-kv
+            - --max-model-len
+            - "2048"
+            # vLLM takes the event settings only as this JSON. The gateway reads
+            # events from port 5557 and asks port 5558 for replays.
+            - --kv-events-config
+            - '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:5558"}'
+          env:
+            # KV cache size in GiB; vLLM's CPU default is 4.
+            - name: VLLM_CPU_KVCACHE_SPACE
+              value: "1"
+          ports:
+            - name: serve
+              containerPort: 8000
+              protocol: TCP
+            - name: kv-events
+              containerPort: 5557
+              protocol: TCP
+            - name: kv-replay
+              containerPort: 5558
+              protocol: TCP
+          resources:
+            requests:
+              cpu: "1"
+              memory: 3Gi
+          # Allows 30 minutes, as progressDeadlineSeconds does.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 10
+            failureThreshold: 180
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 5
+            failureThreshold: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 5
+            failureThreshold: 3
+          # vLLM's CPU engine sets up shared memory past the container default of 64 MiB.
+          volumeMounts:
+            - name: shm
+              mountPath: /dev/shm
+      volumes:
+        - name: shm
+          emptyDir:
+            medium: Memory
+
+---
+
+# The gateway connects to each pod's IP for events, so the Service exposes only the API.
+apiVersion: v1
+kind: Service
+metadata:
+  name: opt-125m-kv # must match the model.aibrix.ai/name label
+  labels:
+    model.aibrix.ai/name: opt-125m-kv
+spec:
+  selector:
+    model.aibrix.ai/name: opt-125m-kv
+  ports:
+    - name: serve
+      port: 8000
+      targetPort: 8000
+      protocol: TCP
