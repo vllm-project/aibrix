@@ -18,6 +18,7 @@ package roleset
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -135,6 +136,8 @@ func (r *RoleSetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		// add finalizer if not exist
 		if err := orchestrationctrl.Patch(ctx, r.Client, roleSet, patch.AddFinalizerPatch(roleSet, RoleSetFinalizer)); err != nil {
 			klog.Errorf("Adding RoleSet %s finalizer error %v", req.String(), err)
+			// Nothing else runs without the finalizer, so the ready counts are the last ones.
+			setRoleSeries(roleSet, roleSet.Status.Roles)
 			return ctrl.Result{RequeueAfter: DefaultRequeueAfter}, err
 		}
 		return ctrl.Result{}, nil
@@ -166,6 +169,11 @@ func (r *RoleSetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	status, err := r.calculateStatus(ctx, roleSet, managedErrors, podGroupSyncErr)
 	if err != nil {
 		klog.Infof("roleset %s/%s calculate status error %v", roleSet.Namespace, roleSet.Name, err)
+		if status != nil && !apiequality.Semantic.DeepEqual(&roleSet.Status, status) {
+			// Only some roles could be looked up. Write what is known, then retry.
+			roleSet.Status = *status
+			err = errors.Join(err, orchestrationctrl.UpdateStatus(ctx, r.Scheme, r.Client, roleSet))
+		}
 		return ctrl.Result{RequeueAfter: 1 * time.Minute}, err
 	}
 	if apiequality.Semantic.DeepEqual(&roleSet.Status, status) {

@@ -37,7 +37,7 @@ import (
 	"github.com/vllm-project/aibrix/pkg/controller/util/patch"
 )
 
-func (r *StormServiceReconciler) sync(ctx context.Context, stormService *orchestrationv1alpha1.StormService, currentRevision *apps.ControllerRevision, updateRevision *apps.ControllerRevision, collisionCount int32) (time.Duration, error) {
+func (r *StormServiceReconciler) sync(ctx context.Context, stormService *orchestrationv1alpha1.StormService, currentRevision *apps.ControllerRevision, updateRevision *apps.ControllerRevision, collisionCount int32, seriesSet *bool) (time.Duration, error) {
 	current, err := applyRevision(stormService, currentRevision)
 	if err != nil {
 		return 0, err
@@ -66,7 +66,7 @@ func (r *StormServiceReconciler) sync(ctx context.Context, stormService *orchest
 		}
 	}
 	// 3. update status
-	if ready, err := r.updateStatus(ctx, stormService, reconcileErr, currentRevision, updateRevision, collisionCount); err != nil {
+	if ready, err := r.updateStatus(ctx, stormService, reconcileErr, currentRevision, updateRevision, collisionCount, seriesSet); err != nil {
 		klog.Errorf("failed to update status for stormservice %s/%s, err: %v", stormService.Namespace, stormService.Name, err)
 		return 0, err
 	} else if !ready {
@@ -349,7 +349,9 @@ func (r *StormServiceReconciler) inPlaceUpdate(allRoleSets []*orchestrationv1alp
 	return nil
 }
 
-func (r *StormServiceReconciler) updateStatus(ctx context.Context, stormService *orchestrationv1alpha1.StormService, reconcileErr error, currentRevision *apps.ControllerRevision, updateRevision *apps.ControllerRevision, collisionCount int32) (bool, error) {
+// updateStatus sets seriesSet when it has set the replica series, which it does
+// before it writes the status.
+func (r *StormServiceReconciler) updateStatus(ctx context.Context, stormService *orchestrationv1alpha1.StormService, reconcileErr error, currentRevision *apps.ControllerRevision, updateRevision *apps.ControllerRevision, collisionCount int32, seriesSet *bool) (bool, error) {
 	checkpoint := stormService.Status.DeepCopy()
 
 	stormService.Status.ObservedGeneration = stormService.Generation
@@ -357,7 +359,6 @@ func (r *StormServiceReconciler) updateStatus(ctx context.Context, stormService 
 	stormService.Status.UpdateRevision = updateRevision.Name
 	stormService.Status.CollisionCount = &collisionCount
 	if reconcileErr != nil {
-		r.lookUpRoleSetSeries(ctx, stormService)
 		RemoveStormServiceCondition(&stormService.Status, orchestrationv1alpha1.StormServiceReady)
 		SetStormServiceCondition(&stormService.Status, *utils.NewCondition(
 			orchestrationv1alpha1.StormServiceReplicaFailure,
@@ -374,6 +375,7 @@ func (r *StormServiceReconciler) updateStatus(ctx context.Context, stormService 
 		return false, err
 	}
 	setRoleSetSeries(stormService, allRoleSets)
+	*seriesSet = true
 	RemoveStormServiceCondition(&stormService.Status, orchestrationv1alpha1.StormServiceReplicaFailure)
 	stormService.Status.Replicas = int32(len(allRoleSets))
 	stormService.Status.CurrentReplicas = 0

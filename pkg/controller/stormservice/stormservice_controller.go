@@ -101,7 +101,7 @@ type StormServiceReconciler struct {
 // +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=apps,resources=controllerrevisions,verbs=get;list;watch;create;update;patch;delete
 
-func (r *StormServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (_ ctrl.Result, reconcileErr error) {
+func (r *StormServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	startTime := time.Now()
 	klog.Infof("Started syncing stormservice %s (%v)", req.String(), startTime)
 	defer func() {
@@ -127,11 +127,12 @@ func (r *StormServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, nil
 	}
 
-	// updateStatus sets the replica series, but a reconcile that fails may not
-	// get there: the API server can reject the finalizer, a ControllerRevision
-	// or the headless Service.
+	// updateStatus sets the replica series once it has listed the RoleSets. If the
+	// reconcile does not get that far, look them up here: the API server can
+	// reject the finalizer, a ControllerRevision, the headless Service or a RoleSet.
+	seriesSet := false
 	defer func() {
-		if reconcileErr != nil {
+		if !seriesSet {
 			r.lookUpRoleSetSeries(ctx, stormService)
 		}
 	}()
@@ -154,7 +155,7 @@ func (r *StormServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 
-	requeueAfter, err := r.sync(ctx, stormService, currentRevision, updateRevision, collisionCount)
+	requeueAfter, err := r.sync(ctx, stormService, currentRevision, updateRevision, collisionCount, &seriesSet)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -175,9 +176,9 @@ func setRoleSetSeries(stormService *orchestrationv1alpha1.StormService, roleSets
 	metrics.SetStormServiceRoleSets(stormService.Namespace, stormService.Name, stormService.Spec.ResolvedReplicas(), int32(len(ready)))
 }
 
-// lookUpRoleSetSeries does the same for a reconcile that failed before
-// updateStatus listed the RoleSets. If it cannot list them either, the ready
-// count is the one in the last status.
+// lookUpRoleSetSeries does the same for a reconcile that ended before updateStatus
+// listed the RoleSets. If they cannot be listed, the ready count is the one in
+// the last status.
 func (r *StormServiceReconciler) lookUpRoleSetSeries(ctx context.Context, stormService *orchestrationv1alpha1.StormService) {
 	roleSets, err := r.getRoleSetList(ctx, stormService)
 	if err != nil {

@@ -129,33 +129,28 @@ func (r *RoleSetReconciler) syncPods(ctx context.Context, roleSet *orchestration
 	return manager.Next(ctx, roleSet)
 }
 
+// calculateStatus returns the status to write. If a role's Pods or PodSets cannot
+// be looked up, the status keeps what the last one says about that role, and the
+// error is returned with it, so that the caller can write the rest and retry.
 func (r *RoleSetReconciler) calculateStatus(ctx context.Context, rs *orchestrationv1alpha1.RoleSet, managedErrors []error, podGroupSyncErr error) (*orchestrationv1alpha1.RoleSetStatus, error) {
 	newStatus := rs.Status.DeepCopy()
 	newStatus.Roles = nil
 	var notReadyRoles []string
 	var lookupErrs []error
-	replicas := make(map[string]metrics.ReplicaCounts, len(rs.Spec.Roles))
 	for _, role := range rs.Spec.Roles {
-		counts := metrics.ReplicaCounts{Desired: getRoleReplicas(&role)}
-		if roleStatus, err := r.calculateStatusForRole(ctx, rs, &role); err != nil {
+		roleStatus, err := r.calculateStatusForRole(ctx, rs, &role)
+		if err != nil {
 			// TODO: add into condition
 			klog.Warningf("Failed to calculate status for role %s: %v", role.Name, err)
 			lookupErrs = append(lookupErrs, fmt.Errorf("calculate status for role %s: %w", role.Name, err))
-			counts.Ready = lastReadyReplicas(rs, role.Name)
-		} else {
-			newStatus.Roles = append(newStatus.Roles, *roleStatus)
-			if roleStatus.ReadyReplicas < counts.Desired {
-				notReadyRoles = append(notReadyRoles, role.Name)
-			}
-			counts.Ready = roleStatus.ReadyReplicas
+			roleStatus = lastRoleStatus(rs, role.Name)
 		}
-		replicas[role.Name] = counts
+		newStatus.Roles = append(newStatus.Roles, *roleStatus)
+		if roleStatus.ReadyReplicas < getRoleReplicas(&role) {
+			notReadyRoles = append(notReadyRoles, role.Name)
+		}
 	}
-	metrics.SetRoleSetRoles(rs.Namespace, rs.Labels[constants.StormServiceNameLabelKey], rs.Name, replicas)
-	if len(lookupErrs) > 0 {
-		// Retry instead of writing a status without these roles.
-		return nil, utilerrors.NewAggregate(lookupErrs)
-	}
+	setRoleSeries(rs, newStatus.Roles)
 
 	if len(notReadyRoles) > 0 {
 		notReadyCondition := utils.NewCondition(orchestrationv1alpha1.RoleSetReady, v1.ConditionFalse, "roleset is not ready", fmt.Sprintf("role %s is not ready", strings.Join(notReadyRoles, ",")))
@@ -176,18 +171,32 @@ func (r *RoleSetReconciler) calculateStatus(ctx context.Context, rs *orchestrati
 	if err := r.setVolcanoGangConditions(ctx, rs, newStatus, podGroupSyncErr); err != nil {
 		return nil, err
 	}
-	return newStatus, nil
+	return newStatus, utilerrors.NewAggregate(lookupErrs)
 }
 
-// lastReadyReplicas is the role's ready count in the last status written, 0 if
-// the status does not have the role yet.
-func lastReadyReplicas(rs *orchestrationv1alpha1.RoleSet, role string) int32 {
+// lastRoleStatus is what the last status says about a role, or no replicas.
+func lastRoleStatus(rs *orchestrationv1alpha1.RoleSet, role string) *orchestrationv1alpha1.RoleStatus {
 	for i := range rs.Status.Roles {
 		if rs.Status.Roles[i].Name == role {
-			return rs.Status.Roles[i].ReadyReplicas
+			return &rs.Status.Roles[i]
 		}
 	}
-	return 0
+	return &orchestrationv1alpha1.RoleStatus{Name: role}
+}
+
+// setRoleSeries sets the replica series of every role in the spec of rs, with
+// the ready counts of roles.
+func setRoleSeries(rs *orchestrationv1alpha1.RoleSet, roles []orchestrationv1alpha1.RoleStatus) {
+	ready := make(map[string]int32, len(roles))
+	for i := range roles {
+		ready[roles[i].Name] = roles[i].ReadyReplicas
+	}
+	replicas := make(map[string]metrics.ReplicaCounts, len(rs.Spec.Roles))
+	for i := range rs.Spec.Roles {
+		role := &rs.Spec.Roles[i]
+		replicas[role.Name] = metrics.ReplicaCounts{Desired: getRoleReplicas(role), Ready: ready[role.Name]}
+	}
+	metrics.SetRoleSetRoles(rs.Namespace, rs.Labels[constants.StormServiceNameLabelKey], rs.Name, replicas)
 }
 
 func (r *RoleSetReconciler) calculateStatusForRole(ctx context.Context, rs *orchestrationv1alpha1.RoleSet, role *orchestrationv1alpha1.RoleSpec) (*orchestrationv1alpha1.RoleStatus, error) {

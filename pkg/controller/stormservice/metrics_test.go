@@ -53,8 +53,10 @@ func TestReconcileSetsRoleSetSeries(t *testing.T) {
 		scaleUp bool
 		// A third RoleSet is being deleted and still has its ready condition.
 		terminating bool
-		ready       float64
-		fails       bool
+		// noStatus makes the status write fail, and every list after it.
+		noStatus bool
+		ready    float64
+		fails    bool
 	}{
 		{name: "created", ready: 0},
 		{name: "created, finalizer rejected", noFinalizer: true, ready: 0, fails: true},
@@ -66,6 +68,7 @@ func TestReconcileSetsRoleSetSeries(t *testing.T) {
 		{name: "scaled up, finalizer rejected", noFinalizer: true, scaleUp: true, ready: 1, fails: true},
 		{name: "scaled up, a ready RoleSet is being deleted", scaleUp: true, terminating: true, ready: 1},
 		{name: "scaled up, a ready RoleSet is being deleted, headless Service rejected", rejected: &corev1.Service{}, scaleUp: true, terminating: true, ready: 1, fails: true},
+		{name: "scaled up, a ready RoleSet is being deleted, status write rejected", noStatus: true, scaleUp: true, terminating: true, ready: 1, fails: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -81,6 +84,7 @@ func TestReconcileSetsRoleSetSeries(t *testing.T) {
 				roleSet.Finalizers = []string{"test/finalizer"}
 				objects = append(objects, roleSet)
 			}
+			statusFailed := false
 			c := fake.NewClientBuilder().
 				WithScheme(newIndexTestScheme(t)).
 				WithStatusSubresource(&orchestrationv1alpha1.StormService{}).
@@ -97,6 +101,19 @@ func TestReconcileSetsRoleSetSeries(t *testing.T) {
 							return errors.New("denied by an admission webhook")
 						}
 						return c.Patch(ctx, obj, patch, opts...)
+					},
+					SubResourceUpdate: func(ctx context.Context, c client.Client, subResource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+						if tc.noStatus {
+							statusFailed = true
+							return errors.New("the API server is gone")
+						}
+						return c.SubResource(subResource).Update(ctx, obj, opts...)
+					},
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if statusFailed {
+							return errors.New("the API server is gone")
+						}
+						return c.List(ctx, list, opts...)
 					},
 				}).
 				Build()
