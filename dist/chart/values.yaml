@@ -103,6 +103,9 @@ gatewayPlugin:
       AIBRIX_PREFIX_CACHE_SYNC_ENABLED: "false"
       AIBRIX_PREFIX_CACHE_SYNC_PERIOD: "10s"
       AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES: "4194304" # 4MB
+      # HTTP/2 receive windows in bytes. Set both to "0" for grpc-go automatic tuning.
+      AIBRIX_GRPC_INITIAL_WINDOW_SIZE_BYTES: "4194304" # 4 MiB per stream
+      AIBRIX_GRPC_INITIAL_CONN_WINDOW_SIZE_BYTES: "16777216" # 16 MiB per connection
   dependencies:
     redis:
       host: "" # aibrix-redis-master

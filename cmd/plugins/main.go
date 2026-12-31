@@ -61,11 +61,22 @@ import (
 )
 
 const (
+	// Per-stream receive credit. Increase it when a single large streamed request
+	// stalls waiting for the gateway to send HTTP/2 WINDOW_UPDATE frames.
+	defaultGRPCInitialWindowSizeBytes = 4 * 1024 * 1024
+	// Receive credit shared by all streams on one Envoy connection. Increase it
+	// when concurrent uploads exhaust the connection window and block other streams.
+	defaultGRPCInitialConnWindowSizeBytes = 16 * 1024 * 1024
+	// Maximum size of one incoming ext_proc message, including protobuf overhead.
+	// Raise it if a single body chunk plus its metadata exceeds the message limit.
 	defaultGRPCMaxMessageSizeBytes = 4 * 1024 * 1024
-	envGRPCMaxMessageSizeBytes     = "AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES"
-	envDisableRateLimiting         = "AIBRIX_DISABLE_RATE_LIMITING"
-	envPriorityTierEnabled         = "AIBRIX_PRIORITY_TIER_ENABLED"
-	envCanaryRoutingEnabled        = "AIBRIX_GATEWAY_CANARY_ROUTING_ENABLED"
+
+	envGRPCInitialWindowSizeBytes     = "AIBRIX_GRPC_INITIAL_WINDOW_SIZE_BYTES"
+	envGRPCInitialConnWindowSizeBytes = "AIBRIX_GRPC_INITIAL_CONN_WINDOW_SIZE_BYTES"
+	envGRPCMaxMessageSizeBytes        = "AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES"
+	envDisableRateLimiting            = "AIBRIX_DISABLE_RATE_LIMITING"
+	envPriorityTierEnabled            = "AIBRIX_PRIORITY_TIER_ENABLED"
+	envCanaryRoutingEnabled           = "AIBRIX_GATEWAY_CANARY_ROUTING_ENABLED"
 )
 
 var (
@@ -280,6 +291,16 @@ func resolveGatewayHTTPAddress(address, deprecatedAddress string) string {
 	return ":8080"
 }
 
+func grpcWindowSize(key string, defaultBytes int32) int32 {
+	size := utils.LoadEnvNonNegativeInt(key, int(defaultBytes))
+	// grpc-go ignores windows below the HTTP/2 initial window. Zero leaves the option unset.
+	if size != 0 && (size < 65535 || size > math.MaxInt32) {
+		klog.Warningf("invalid %s: %d, falling back to default: %d", key, size, defaultBytes)
+		return defaultBytes
+	}
+	return int32(size)
+}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "prestop" {
 		os.Exit(drain.Run(os.Args[2:]))
@@ -470,6 +491,12 @@ func runGateway() {
 
 	grpcMaxMessageSize := utils.LoadEnvInt(envGRPCMaxMessageSizeBytes, defaultGRPCMaxMessageSizeBytes)
 	opts = append(opts, grpc.MaxRecvMsgSize(grpcMaxMessageSize))
+	if size := grpcWindowSize(envGRPCInitialWindowSizeBytes, defaultGRPCInitialWindowSizeBytes); size > 0 {
+		opts = append(opts, grpc.InitialWindowSize(size))
+	}
+	if size := grpcWindowSize(envGRPCInitialConnWindowSizeBytes, defaultGRPCInitialConnWindowSizeBytes); size > 0 {
+		opts = append(opts, grpc.InitialConnWindowSize(size))
+	}
 
 	// One panicking request must not take the process down with the requests in
 	// flight on it, so recover in the stream interceptor and fail only that stream.
