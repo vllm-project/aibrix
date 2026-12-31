@@ -138,6 +138,7 @@ static_resources:
     # Gateway Plugin (ext_proc gRPC on localhost)
     - name: gateway_ext_proc
       type: STATIC
+      per_connection_buffer_limit_bytes: 4194304
       typed_extension_protocol_options:
         envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
           "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
