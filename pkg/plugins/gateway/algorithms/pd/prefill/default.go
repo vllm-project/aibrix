@@ -232,6 +232,7 @@ func (e *DefaultExecutor) Execute(routingCtx *types.RoutingContext, prefillPod *
 		// the pooled routingCtx and must not read it after reuse.
 		trackerKey := routingCtx.TrackerKey()
 		requestTime := routingCtx.RequestTime
+		routingStart := routingCtx.RoutingStart()
 		prefillStartTime := routingCtx.PrefillStartTime
 		prefillPodName := prefillPod.Name
 		prefillPodKey := utils.GeneratePodKey(prefillPod.Namespace, prefillPod.Name)
@@ -335,7 +336,7 @@ func (e *DefaultExecutor) Execute(routingCtx *types.RoutingContext, prefillPod *
 
 			prefillEndTime := time.Now()
 			completionFields = append(completionFields,
-				"routing_time_taken", prefillStartTime.Sub(requestTime),
+				"routing_time_taken", prefillStartTime.Sub(routingStart),
 				"prefill_time_taken", prefillEndTime.Sub(prefillStartTime),
 				"outstanding_prefill_requests", e.tracker.GetPrefillRequestCountsForPod(prefillPodKey)-1)
 			klog.InfoS("prefill_request_end", completionFields...)
@@ -383,7 +384,7 @@ func (e *DefaultExecutor) handleSync(
 
 	routingCtx.PrefillEndTime = time.Now()
 	fields = append(fields,
-		"routing_time_taken", routingCtx.PrefillStartTime.Sub(routingCtx.RequestTime),
+		"routing_time_taken", routingCtx.PrefillStartTime.Sub(routingCtx.RoutingStart()),
 		"prefill_time_taken", routingCtx.PrefillEndTime.Sub(routingCtx.PrefillStartTime),
 		"outstanding_prefill_requests", e.tracker.GetPrefillRequestCountsForPod(utils.GeneratePodKey(prefillPod.Namespace, prefillPod.Name))-1)
 	klog.InfoS("prefill_request_end", fields...)

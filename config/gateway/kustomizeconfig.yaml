@@ -56,3 +56,6 @@ varReference:
 - kind: EnvoyPatchPolicy
   group: gateway.envoyproxy.io
   path: spec/jsonPatches/operation/path
+- kind: EnvoyPatchPolicy
+  group: gateway.envoyproxy.io
+  path: spec/jsonPatches/operation/jsonPath

@@ -888,7 +888,7 @@ func (s *Server) requestEndHelper(routingCtx *types.RoutingContext, arrival time
 		// Combined pods have no separate prefill leg, so routing ends at pod selection.
 		routingTime := routingCtx.GetRoutingDelay()
 		if !routingCtx.PrefillStartTime.IsZero() {
-			routingTime = routingCtx.PrefillStartTime.Sub(routingCtx.RequestTime)
+			routingTime = routingCtx.PrefillStartTime.Sub(routingCtx.RoutingStart())
 		}
 		fields = append(fields,
 			"routing_time_taken", routingTime,

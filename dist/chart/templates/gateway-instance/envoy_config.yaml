@@ -90,6 +90,9 @@ data:
                     envoy_grpc:
                       cluster_name: ext_proc_cluster
                     timeout: 10s
+                    initial_metadata:
+                      - key: x-aibrix-request-start-ns
+                        value: "%START_TIME(%s%9f)%"
                   processing_mode:
                     request_header_mode: SEND
                     response_header_mode: SEND
