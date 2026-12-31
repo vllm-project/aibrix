@@ -37,16 +37,6 @@ and ClusterRoleBinding to reference it.
 An outer overlay can also change these names; no additional transformer entry
 is required in the overlay.
 
-## Streamed request bodies
-
-The shared inference route streams requests by default. Use a gateway plugin
-that supports streamed request bodies and enable `enableEnvoyPatchPolicy` in
-Envoy Gateway. The listener sends chunks before the headers reply and sets
-a 4 MiB HTTP/2 stream window. The dedicated Videos filters continue to buffer
-requests. The release and VKE overlays pin older plugin images. Override those
-images with a streaming-capable build before deploying. See the
-[limits and compatibility notes](../../pkg/plugins/gateway/ENV_VARS.md#streamed-request-bodies).
-
 ## Deployment scope
 
 The example renders gateway and gateway RBAC resources. It does not install

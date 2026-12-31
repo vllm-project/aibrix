@@ -106,14 +106,6 @@ curl http://localhost/v1/chat/completions \
        GPU 0 (KV)     GPU 1 (Gen)    Model Registry
 ```
 
-## Streamed requests
-
-The bundled Envoy configuration streams requests to the gateway plugin
-before it replies to the headers. Use a streaming-capable gateway plugin.
-The default request limit and HTTP/2 stream window are 4 MiB.
-
-See [streamed request limits](../../pkg/plugins/gateway/ENV_VARS.md#streamed-request-bodies).
-
 ## Configuration
 
 ### Environment Variables

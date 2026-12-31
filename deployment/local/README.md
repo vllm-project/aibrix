@@ -120,14 +120,6 @@ curl http://localhost:10080/v1/chat/completions \
 ./stop-local.sh
 ```
 
-## Streamed requests
-
-The bundled Envoy configuration streams requests to the gateway plugin
-before it replies to the headers. Use a streaming-capable gateway plugin.
-The default request limit and HTTP/2 stream window are 4 MiB.
-
-See [streamed request limits](../../pkg/plugins/gateway/ENV_VARS.md#streamed-request-bodies).
-
 ## Configuration
 
 ### Endpoints (`configs/endpoints.yaml`)

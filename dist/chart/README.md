@@ -19,26 +19,6 @@ This chart is not intended for upgrades from earlier deployments that used Kusto
 
 ## Development 
 
-### Streamed request bodies
-
-The shared inference filter uses `STREAMED` with
-`send_body_without_waiting_for_header_response` on HTTP, HTTPS and the Envoy
-sidecar. Deploy a streaming-capable gateway plugin before upgrading the proxy
-configuration. Managed Envoy requires
-`config.envoyGateway.extensionApis.enableEnvoyPatchPolicy` in Envoy Gateway.
-The dedicated Videos policies continue to buffer requests.
-
-The `stable.yaml` and `vke.yaml` profiles pin older gateway and proxy images.
-Override those pins with streaming-capable versions before using this chart.
-
-The default request limit and HTTP/2 stream window are 4 MiB. If you raise
-`gateway.clientTrafficPolicy.connection.bufferLimit`, keep
-`AIBRIX_GATEWAY_MAX_STREAMED_REQUEST_BODY_BYTES` within that limit and set
-`AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES` at least 65536 bytes above the buffer.
-Both variables belong under `gatewayPlugin.container.envs`. See the
-[streaming limitations](../../pkg/plugins/gateway/ENV_VARS.md#streamed-request-bodies)
-before upgrading.
-
 ### Gateway plugin graceful shutdown
 
 The Helm hook is disabled by default and requires `gateway.envoyAsSideCar=false`.

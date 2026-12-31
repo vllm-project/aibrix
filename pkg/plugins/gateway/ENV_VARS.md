@@ -76,8 +76,10 @@ between callers in this mode.
 
 ### Streamed request bodies
 
-AIBrix configures Envoy's shared `ext_proc` filter to stream request chunks as
-they arrive, before the plugin answers the request headers.
+The shared inference route streams request chunks before the plugin replies to
+the headers. This is the default for Kustomize, Helm (HTTP, HTTPS and the Envoy
+sidecar), and the local and standalone Envoy configurations. The dedicated
+Videos policies still buffer requests.
 
 ```yaml
 processing_mode:
@@ -87,21 +89,35 @@ send_body_without_waiting_for_header_response: true
 
 The plugin holds the headers reply until the last chunk arrives. It routes the complete body
 once, returns the selected backend in the headers reply, then acknowledges each chunk in order.
-Deploy a compatible plugin before enabling both settings. Envoy announces these settings per
-stream, so the same plugin can also serve buffered requests.
+Envoy announces the mode per stream, so the plugin can also serve buffered requests.
+
+**Deployment and upgrades**
+
+Deploy a streaming-capable gateway plugin before updating the proxy configuration.
+For managed Envoy, set `config.envoyGateway.extensionApis.enableEnvoyPatchPolicy`
+to `true` in Envoy Gateway. Override the older plugin images in the Kustomize
+release and VKE overlays and the older plugin and proxy images in the Helm
+`stable.yaml` and `vke.yaml` profiles.
+
+**Body assembly and limits**
 
 When a valid `Content-Length` fits the limit, the plugin can copy fragments
 into a single buffer as they arrive. A single data chunk needs no copy.
 With no known length, it retains the fragments and joins them once at the end.
 The plugin always checks the actual byte count.
 
-The following limits apply to streamed requests.
+AIBrix sets the request limit, connection buffer and HTTP/2 stream window to
+4 MiB by default. In Helm, the window follows
+`gateway.clientTrafficPolicy.connection.bufferLimit`. Configure both size limits
+below under `gatewayPlugin.container.envs`. See the
+[gateway guide](../../../docs/source/features/gateway-routing/gateway-plugins.rst#message-size-configuration)
+for a 16 MiB example.
 
 - Envoy stops reading a client whose body exceeds its buffer limit, and the plugin cannot
   release the chunks before it has seen the last one. The plugin therefore answers `413` above
   `AIBRIX_GATEWAY_MAX_STREAMED_REQUEST_BODY_BYTES`. If Envoy's limit is lower than that, the
   request ends with a `504` after `message_timeout` instead. For HTTP/1.1 the limit is the
-  connection buffer limit; for HTTP/2 it is the stream window (64 KiB by default in Envoy Gateway).
+  connection buffer limit. For HTTP/2 it is the stream window.
 - One chunk can be as large as Envoy's buffer limit. Set `AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES`
   at least 64 KiB above it so the protobuf wrapper also fits. The defaults include this space.
 - Envoy removes `Content-Length`, so HTTP/1.1 backends receive `Transfer-Encoding: chunked`.
