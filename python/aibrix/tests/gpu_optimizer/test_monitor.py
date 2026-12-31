@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import unittest
+from unittest import mock
 
+from aibrix.gpu_optimizer.load_monitor import monitor as monitor_module
+from aibrix.gpu_optimizer.load_monitor.load_reader import LoadReadError
 from aibrix.gpu_optimizer.load_monitor.monitor import (
     DeploymentStates,
     ModelMonitor,
@@ -47,6 +50,52 @@ class NoLoadReader:
 
     def next_available(self):
         return 0.0
+
+
+class FailingLoadReader(NoLoadReader):
+    failing = True
+
+    def read(self, ts=0.0):
+        if self.failing:
+            raise LoadReadError("connection refused")
+        return [], 0.0
+
+
+class TestModelMonitorLoad(unittest.TestCase):
+    def setUp(self):
+        self.reader = FailingLoadReader()
+        self.monitor = ModelMonitor(
+            "llama",
+            "1",
+            self.reader,
+            deployment=DeploymentStates("llama-a100", "default", 4),
+            namespace="default",
+        )
+
+    def replicas(self):
+        return self.monitor.read_deployment_num_replicas("llama-a100", "default")
+
+    def test_suggestion_is_kept_while_load_is_unknown(self):
+        rounds = self.monitor._run_yieldable(True)
+        next(rounds)
+        next(rounds)
+        self.assertEqual(self.replicas(), 4)
+
+        # Redis answers again and there is no traffic: scale to the minimum
+        self.reader.failing = False
+        next(rounds)
+        self.assertEqual(self.replicas(), 0)
+
+    def test_monitor_waits_before_it_reads_again(self):
+        waits = []
+
+        def sleep(seconds):
+            waits.append(seconds)
+            self.monitor.done = len(waits) == 3
+
+        with mock.patch.object(monitor_module.time, "sleep", sleep):
+            self.monitor._run()
+        self.assertEqual(waits, [monitor_module.READ_RETRY_INTERVAL] * 3)
 
 
 class TestModelMonitorProfiles(unittest.TestCase):

@@ -21,7 +21,7 @@ from typing import Any, List, Optional, Protocol, Tuple, Union
 
 import numpy as np
 import pandas as pd
-from redis import Redis
+from redis import Redis, RedisError
 
 logger = logging.getLogger("aibrix.gpu_optimizer.load_reader")
 
@@ -53,9 +53,15 @@ class LoadRecord(tuple):
         return self[3]
 
 
+class LoadReadError(Exception):
+    """The load is unknown because the data source could not be read."""
+
+
 class LoadReader(Protocol):
     def read(self, ts: float = 0.0) -> Tuple[List[LoadRecord], float]:
-        """Read the next batch of records from the data source. Returns records and rate"""
+        """Read the next batch of records from the data source. Returns records and rate.
+
+        Raises LoadReadError if the load is unknown. An empty result means no traffic."""
 
     def progress(self) -> str:
         """Return the progress description of the data source."""
@@ -249,8 +255,10 @@ class GatewayLoadReader:
         """Read the next batch of records from the data source."""
         try:
             if self.start == 0:
+                first = self.read_first()
+                # Set after success only, so that a failed first read is repeated.
                 self.start = ts
-                return self.read_first()
+                return first
 
             # Align the ts according to key_ts_alignment
             ts = ts - ts % self.key_ts_alignment
@@ -274,8 +282,7 @@ class GatewayLoadReader:
             return records, self._get_rate(total, pending)
 
         except Exception as e:
-            logger.warning(f"Failed to read from Redis: {e}")
-            return [], 0.0
+            raise LoadReadError(f"Failed to read from Redis: {e}") from e
 
     def read_first(self) -> Tuple[List[LoadRecord], float]:
         """Read the first batch of records from the data source."""
@@ -320,6 +327,8 @@ class GatewayLoadReader:
                 # We need to call _get_rate for each profile to accumulate history value.
                 logger.debug(f"TotalRequests={total},PendingRequests={pending}")
                 last_rate = self._get_rate(total, pending)
+            except RedisError:
+                raise
             except Exception as e:
                 logger.warning(f"Failed to parse {key[0].decode()} from Redis: {e}")
                 continue
