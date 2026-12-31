@@ -260,6 +260,11 @@
                 }
               }
             },
+            "concurrency": {
+              "type": ["integer", "null"],
+              "minimum": 1,
+              "description": "Envoy worker threads; empty lets Envoy derive them from its CPU limit"
+            },
             "replicas": {
               "type": "integer",
               "minimum": 1
@@ -317,6 +322,10 @@
         "envoyPatchPolicy": {
           "type": "object",
           "properties": {
+            "exactConnectionBalance": {
+              "type": "boolean",
+              "description": "Spread new client connections evenly across Envoy worker threads"
+            },
             "circuitBreakers": {
               "type": "object",
               "properties": {

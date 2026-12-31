@@ -73,7 +73,7 @@ gatewayPlugin:
       imagePullPolicy: IfNotPresent
     resources:
       limits:
-        cpu: "1"
+        cpu: "2"
         memory: 1Gi
       requests:
         cpu: "1"
@@ -212,6 +212,10 @@ gateway:
       # Empty derives the filter name from the release namespace and policy name.
       extProcFilterName: ""
     replicas: 1
+    # Number of Envoy worker threads. Empty lets the default Envoy v1.39.6 derive it from
+    # its CPU limit. Older versions such as v1.33.2 start one worker per node core instead,
+    # so set this to the CPU limit there. Independent deployment only.
+    concurrency: null
     imagePullSecrets: []
     tolerations: []
     affinity:
@@ -243,7 +247,7 @@ gateway:
             cpu: "1"
             memory: 1Gi
           limits:
-            cpu: "1"
+            cpu: "2"
             memory: 1Gi
       shutdownManager:
         image: envoyproxy/gateway:v1.9.4@sha256:defcc385af0998a5e879d56c2760825cd6f107b2ddd62002166c3731f8173164
@@ -298,6 +302,9 @@ gateway:
       # If True, expose the number of resources remaining until the circuit breakers open
       trackRemaining: true
     preserveExternalRequestID: false
+    # Spread new client connections evenly across Envoy's worker threads. Helps when few
+    # long-lived connections carry the traffic; costs a lock on each accepted connection.
+    exactConnectionBalance: false
 
 metadata:
   serviceAccount:

@@ -62,6 +62,9 @@ metadata:
     {{- include "aibrix.labels" . | nindent 4 }}
     app.kubernetes.io/component: aibrix-gateway
 spec:
+{{- with .Values.gateway.envoyProxy.concurrency }}
+  concurrency: {{ int . }}
+{{- end }}
 {{- if or .Values.openTelemetry.enable .Values.gateway.envoyProxy.accessLog.enabled }}
   telemetry:
     {{- if .Values.gateway.envoyProxy.accessLog.enabled }}
@@ -256,6 +259,19 @@ spec:
         op: add
         path: /filter_chains/0/filters/{{- if gt (int .Values.gateway.clientTrafficPolicy.connection.connectionLimit.value) 0 }}1{{- else }}0{{- end }}/typed_config/preserve_external_request_id
         value: {{ .Values.gateway.envoyPatchPolicy.preserveExternalRequestID }}
+    {{- end }}
+    {{- if .Values.gateway.envoyPatchPolicy.exactConnectionBalance }}
+    {{- range $listener, $enabled := dict "http" .Values.gateway.http.enabled "https" .Values.gateway.tls.enabled }}
+    {{- if $enabled }}
+    - type: type.googleapis.com/envoy.config.listener.v3.Listener
+      name: {{ $.Release.Namespace }}/{{ include "aibrix.fullname" $ }}-eg/{{ $listener }}
+      operation:
+        op: add
+        path: /connection_balance_config
+        value:
+          exact_balance: {}
+    {{- end }}
+    {{- end }}
     {{- end }}
     {{- $exportTimeoutMs := int (.Values.openTelemetry.exportTimeoutMs | default 0) }}
     {{- if and .Values.openTelemetry.enable (gt $exportTimeoutMs 0) }}

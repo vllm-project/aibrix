@@ -1,0 +1,99 @@
+suite: Test Envoy worker threads and connection balance
+templates:
+  - gateway-instance/gateway.yaml
+release:
+  name: aibrix
+  namespace: aibrix-system
+tests:
+  - it: should leave the worker count to Envoy by default
+    documentSelector:
+      path: kind
+      value: EnvoyProxy
+    asserts:
+      - notExists:
+          path: spec.concurrency
+
+  - it: should set the worker count
+    set:
+      gateway.envoyProxy.concurrency: 4
+    documentSelector:
+      path: kind
+      value: EnvoyProxy
+    asserts:
+      - equal:
+          path: spec.concurrency
+          value: 4
+
+  - it: should bound workers for the Envoy version pinned in stable.yaml
+    values:
+      - ../stable.yaml
+    documentSelector:
+      path: kind
+      value: EnvoyProxy
+    asserts:
+      - equal:
+          path: spec.concurrency
+          value: 2
+      - equal:
+          path: spec.provider.kubernetes.envoyDeployment.patch.value.spec.template.spec.containers[0].resources.limits.cpu
+          value: "2"
+
+  - it: should bound workers for the Envoy version pinned in vke.yaml
+    values:
+      - ../vke.yaml
+    documentSelector:
+      path: kind
+      value: EnvoyProxy
+    asserts:
+      - equal:
+          path: spec.concurrency
+          value: 4
+      - equal:
+          path: spec.provider.kubernetes.envoyDeployment.patch.value.spec.template.spec.containers[0].resources.limits.cpu
+          value: "4"
+
+  - it: should not balance connections by default
+    documentSelector:
+      path: kind
+      value: EnvoyPatchPolicy
+    asserts:
+      - notContains:
+          path: spec.jsonPatches
+          content:
+            type: type.googleapis.com/envoy.config.listener.v3.Listener
+            name: aibrix-system/aibrix-eg/http
+            operation:
+              op: add
+              path: /connection_balance_config
+              value:
+                exact_balance: {}
+
+  - it: should balance connections on every enabled listener
+    set:
+      gateway.tls.enabled: true
+      gateway.tls.secretName: aibrix-gateway-tls
+      gateway.envoyPatchPolicy.exactConnectionBalance: true
+    documentSelector:
+      path: kind
+      value: EnvoyPatchPolicy
+    asserts:
+      - contains:
+          path: spec.jsonPatches
+          content:
+            type: type.googleapis.com/envoy.config.listener.v3.Listener
+            name: aibrix-system/aibrix-eg/http
+            operation:
+              op: add
+              path: /connection_balance_config
+              value:
+                exact_balance: {}
+      - contains:
+          path: spec.jsonPatches
+          content:
+            type: type.googleapis.com/envoy.config.listener.v3.Listener
+            name: aibrix-system/aibrix-eg/https
+            operation:
+              op: add
+              path: /connection_balance_config
+              value:
+                exact_balance: {}

@@ -267,6 +267,21 @@ circuit breakers open. Set it to `false` to disable these gauges. This boolean
 option does not change circuit breaker limits; if the key is absent, the
 template falls back to `false`.
 
+### Envoy worker threads and connection balance
+
+The default Envoy v1.39.6 starts as many worker threads as its CPU limit allows.
+Older versions such as v1.33.2 start one per node core instead and are then
+throttled; set `gateway.envoyProxy.concurrency` to the CPU limit for those.
+
+Each client connection stays on one worker. When a few long-lived connections
+carry most of the traffic, some workers can be busy while others are idle:
+compare `listener.*.worker_*.downstream_cx_active` in Envoy's admin `/stats`. Set
+`gateway.envoyPatchPolicy.exactConnectionBalance=true` to spread new connections
+evenly. It balances the number of connections, not requests, so it does not help
+when there are fewer connections than workers. This setting requires
+`extensionApis.enableEnvoyPatchPolicy` in Envoy Gateway. Both settings apply to
+Envoy Gateway-managed proxies only.
+
 ### Envoy OTLP export timeout
 
 With tracing enabled, `openTelemetry.exportTimeoutMs` bounds each Envoy OTLP
