@@ -50,6 +50,11 @@ import (
 // Alternatively set AIBRIX_ENVOY_TEST_BINARY to a local Envoy executable.
 // The caller is responsible for checking its version and provenance.
 func TestEnvoyStreamedUpstreamErrors(t *testing.T) {
+	t.Run("buffered_request", func(t *testing.T) { runEnvoyStreamedUpstreamErrors(t, nil) })
+	t.Run("streamed_request", func(t *testing.T) { runEnvoyStreamedUpstreamErrors(t, streamedRequestConfig) })
+}
+
+func runEnvoyStreamedUpstreamErrors(t *testing.T, editConfig func(string) string) {
 	image := os.Getenv("AIBRIX_ENVOY_TEST_IMAGE")
 	if image == "" && os.Getenv("AIBRIX_ENVOY_TEST_BINARY") == "" {
 		t.Skip("set AIBRIX_ENVOY_TEST_IMAGE or AIBRIX_ENVOY_TEST_BINARY to run against real Envoy")
@@ -69,7 +74,7 @@ func TestEnvoyStreamedUpstreamErrors(t *testing.T) {
 	extProcPb.RegisterExternalProcessorServer(grpcServer, processor)
 	go func() { _ = grpcServer.Serve(listener) }()
 	t.Cleanup(grpcServer.Stop)
-	endpoint := startTestEnvoy(t, newEnvoyPortSet(), image, listener.Addr().(*net.TCPAddr).Port, upstream.Listener.Addr().(*net.TCPAddr).Port, "")
+	endpoint := startTestEnvoyWithConfig(t, newEnvoyPortSet(), image, listener.Addr().(*net.TCPAddr).Port, upstream.Listener.Addr().(*net.TCPAddr).Port, "", editConfig)
 	client := &http.Client{Timeout: 8 * time.Second, Transport: &http.Transport{Proxy: nil}}
 	t.Cleanup(client.CloseIdleConnections)
 	const nested = `{"error":{"message":"invalid parameter","type":"invalid_request_error","param":"top_p","code":400}}`
@@ -363,6 +368,13 @@ func TestEnvoyPortSetKeepsReservedPortsDistinct(t *testing.T) {
 }
 func startTestEnvoy(t *testing.T, ports *envoyPortSet, image string, extProcPort, upstreamPort int, expectedVersion string) string {
 	t.Helper()
+	return startTestEnvoyWithConfig(t, ports, image, extProcPort, upstreamPort, expectedVersion, nil)
+}
+
+// startTestEnvoyWithConfig is startTestEnvoy with an optional edit of the
+// generated bootstrap.
+func startTestEnvoyWithConfig(t *testing.T, ports *envoyPortSet, image string, extProcPort, upstreamPort int, expectedVersion string, editConfig func(string) string) string {
+	t.Helper()
 	port, admin := ports.reserve(t), ports.reserve(t)
 	config := fmt.Sprintf(`admin:
   address:
@@ -427,6 +439,9 @@ static_resources:
             address:
               socket_address: {address: 127.0.0.1, port_value: %d}
 `, admin, port, extProcPort, upstreamPort)
+	if editConfig != nil {
+		config = editConfig(config)
+	}
 	path := filepath.Join(t.TempDir(), "envoy.yaml")
 	require.NoError(t, os.WriteFile(path, []byte(config), 0600))
 	t.Logf("Envoy probe configuration:\n%s", config)
