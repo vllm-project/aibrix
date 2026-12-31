@@ -298,6 +298,8 @@ Batch worker lifecycle
 
 In a batch Job, the worker is the main container and the engine runs as a native sidecar, which is an entry in ``initContainers`` with ``restartPolicy: Always``. Kubernetes enables native sidecars by default from version 1.29. The engine starts before the worker, and Kubernetes stops it when the worker exits.
 
+A short init container, ``network-config``, first prepares files for the worker. The engine container runs without the ``NET_RAW`` capability, so tools such as ``ping`` may not work in it.
+
 The Job completes only after the engine has stopped, so engines should exit promptly on SIGTERM. Kubernetes kills an engine that is still running when the termination grace period ends, after 30 seconds by default.
 
 The engine's state is in the Pod's ``initContainerStatuses``. Its logs are still available with ``kubectl logs <pod> -c llm-engine``.

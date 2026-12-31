@@ -191,6 +191,9 @@ _DEFAULT_LABEL_APP = "aibrix-batch"
 _MANAGED_BY_ANNOTATION = "batch.job.aibrix.ai/managed-by"
 _WORKER_CONTAINER_NAME = "batch-worker"
 _ENGINE_CONTAINER_NAME = "llm-engine"
+_NETWORK_CONFIG_CONTAINER_NAME = "network-config"
+_NETWORK_CONFIG_VOLUME_NAME = "worker-network-config"
+_NETWORK_CONFIG_FILES = ("hosts", "resolv.conf")
 _WORKER_IMAGE = "aibrix/runtime:nightly"
 _WORKER_ENTRYPOINT = "aibrix_batch_worker"
 # Override allowlists. Keys are top-level fields of TemplateOverridesSpec
@@ -581,10 +584,27 @@ class JobManifestRenderer(_RendererSupport):
                         # K8s service-link injection emits REDIS or S3 related
                         # metrics, we just disable it to avoid conflicts.
                         "enableServiceLinks": False,
+                        "initContainers": [self._network_config_container()],
                         "containers": [self._worker_container()],
+                        "volumes": [
+                            {"name": _NETWORK_CONFIG_VOLUME_NAME, "emptyDir": {}}
+                        ],
                     },
                 },
             },
+        }
+
+    @staticmethod
+    def _network_config_container() -> Dict[str, Any]:
+        """Copy the Pod's name resolution files for the worker."""
+        files = " ".join(f"/etc/{name}" for name in _NETWORK_CONFIG_FILES)
+        return {
+            "name": _NETWORK_CONFIG_CONTAINER_NAME,
+            "image": _WORKER_IMAGE,
+            "command": ["/bin/sh", "-c", f"cp {files} /network-config/"],
+            "volumeMounts": [
+                {"name": _NETWORK_CONFIG_VOLUME_NAME, "mountPath": "/network-config"}
+            ],
         }
 
     def _worker_container(self) -> Dict[str, Any]:
@@ -600,6 +620,15 @@ class JobManifestRenderer(_RendererSupport):
             "image": _WORKER_IMAGE,
             "command": [_WORKER_ENTRYPOINT],
             "env": env,
+            "volumeMounts": [
+                {
+                    "name": _NETWORK_CONFIG_VOLUME_NAME,
+                    "mountPath": f"/etc/{name}",
+                    "subPath": name,
+                    "readOnly": True,
+                }
+                for name in _NETWORK_CONFIG_FILES
+            ],
         }
 
     # ── Layer 2: template ──────────────────────────────────────────────────
@@ -620,7 +649,9 @@ class JobManifestRenderer(_RendererSupport):
         # stops it when the worker exits, so the worker does not have to find
         # and signal the engine process itself.
         engine_container["restartPolicy"] = "Always"
-        manifest["spec"]["template"]["spec"]["initContainers"] = [engine_container]
+        # Engines need no raw sockets.
+        engine_container["securityContext"] = {"capabilities": {"drop": ["NET_RAW"]}}
+        manifest["spec"]["template"]["spec"]["initContainers"].append(engine_container)
 
         # Worker readiness URL must follow the engine's actual port +
         # health endpoint; otherwise the worker probes the wrong target
@@ -765,7 +796,7 @@ class JobManifestRenderer(_RendererSupport):
         ):
             # Only the worker uses the storage identity.
             pod_annotations["azure.workload.identity/skip-containers"] = (
-                _ENGINE_CONTAINER_NAME
+                f"{_NETWORK_CONFIG_CONTAINER_NAME};{_ENGINE_CONTAINER_NAME}"
             )
         manifest["spec"]["template"]["metadata"].setdefault("annotations", {}).update(
             pod_annotations

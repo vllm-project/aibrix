@@ -991,12 +991,33 @@ class TestEngineSidecar:
         pod = manifest["spec"]["template"]["spec"]
         assert "shareProcessNamespace" not in pod
         assert [c["name"] for c in pod["containers"]] == ["batch-worker"]
-        assert [c["name"] for c in pod["initContainers"]] == ["llm-engine"]
-        engine = pod["initContainers"][0]
+        assert [c["name"] for c in pod["initContainers"]] == [
+            "network-config",
+            "llm-engine",
+        ]
+        engine = pod["initContainers"][1]
         assert engine["restartPolicy"] == "Always"
         # The worker owns readiness timeout; a startupProbe must not prevent
         # it from starting and reporting an engine startup failure.
         assert "startupProbe" not in engine
+
+    @pytest.mark.parametrize("template", [_vllm_template(), _mock_template()])
+    def test_network_config_container(self, renderer_factory, template):
+        renderer = renderer_factory([template], [_profile()])
+        manifest = renderer.render("session", _spec(model_template=template["name"]))
+        pod = manifest["spec"]["template"]["spec"]
+        copy, engine = pod["initContainers"]
+        assert engine["securityContext"]["capabilities"]["drop"] == ["NET_RAW"]
+        assert "restartPolicy" not in copy
+        assert "volumeMounts" not in engine
+        assert copy["image"] == pod["containers"][0]["image"]
+        mounts = pod["containers"][0]["volumeMounts"]
+        assert {m["mountPath"]: m["subPath"] for m in mounts} == {
+            "/etc/hosts": "hosts",
+            "/etc/resolv.conf": "resolv.conf",
+        }
+        assert all(m["readOnly"] for m in mounts)
+        assert pod["volumes"] == [{"name": mounts[0]["name"], "emptyDir": {}}]
 
     def test_mock_engine_forwards_sigterm(self, renderer_factory):
         renderer = renderer_factory([_mock_template()], [_profile()])
@@ -1015,5 +1036,5 @@ class TestEngineSidecar:
         assert metadata["labels"]["azure.workload.identity/use"] == "true"
         assert (
             metadata["annotations"]["azure.workload.identity/skip-containers"]
-            == "llm-engine"
+            == "network-config;llm-engine"
         )

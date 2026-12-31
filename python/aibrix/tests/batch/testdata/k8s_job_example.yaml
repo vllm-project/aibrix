@@ -88,9 +88,34 @@ spec:
               value: /tmp/aibrix-storage
             - name: LLM_READY_ENDPOINT
               value: http://localhost:8000/ready
+          volumeMounts:
+            - name: worker-network-config
+              mountPath: /etc/hosts
+              subPath: hosts
+              readOnly: true
+            - name: worker-network-config
+              mountPath: /etc/resolv.conf
+              subPath: resolv.conf
+              readOnly: true
+      volumes:
+        - name: worker-network-config
+          emptyDir: {}
       initContainers:
+        - name: network-config
+          image: aibrix/runtime:nightly
+          command:
+            - /bin/sh
+            - -c
+            - cp /etc/hosts /etc/resolv.conf /network-config/
+          volumeMounts:
+            - name: worker-network-config
+              mountPath: /network-config
         - name: llm-engine
           restartPolicy: Always
+          securityContext:
+            capabilities:
+              drop:
+                - NET_RAW
           image: aibrix/vllm-mock:nightly
           ports:
             - containerPort: 8000

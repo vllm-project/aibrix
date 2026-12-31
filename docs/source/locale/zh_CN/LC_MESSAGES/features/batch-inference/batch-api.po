@@ -537,6 +537,15 @@ msgstr ""
 
 #: ../../source/features/batch-inference/batch-api.rst:301
 msgid ""
+"A short init container, ``network-config``, first prepares files for the "
+"worker. The engine container runs without the ``NET_RAW`` capability, so "
+"tools such as ``ping`` may not work in it."
+msgstr ""
+"名为 ``network-config`` 的短时 init 容器会先为工作进程准备文件。引擎容器运行时不具备 ``NET_RAW`` 权限，因此 ``ping`` "
+"等工具在其中可能无法使用。"
+
+#: ../../source/features/batch-inference/batch-api.rst:301
+msgid ""
 "The Job completes only after the engine has stopped, so engines should exit "
 "promptly on SIGTERM. Kubernetes kills an engine that is still running when "
 "the termination grace period ends, after 30 seconds by default."
