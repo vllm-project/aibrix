@@ -71,5 +71,44 @@ class TestGatewayLoadReader(unittest.TestCase):
         np.testing.assert_equal(rate, 4.0)
 
 
+class _FailingRedis:
+    def scan(self, cursor=0, match=None):
+        raise ConnectionError("redis unavailable")
+
+    def get(self, key):
+        raise ConnectionError("redis unavailable")
+
+
+class TestGatewayLoadReaderFailure(unittest.TestCase):
+    def test_failed_read_is_flagged_and_advances_cursor(self):
+        reader = GatewayLoadReader(_FailingRedis(), "test_model")  # type: ignore
+        reader.key_ts_alignment = 10
+
+        records, rate = reader.read(1_700_000_005.0)
+        self.assertEqual(records, [])
+        self.assertEqual(rate, 0.0)
+        self.assertTrue(reader.last_read_failed)
+        # next_available must move forward so the monitor does not spin.
+        self.assertGreater(reader.next_available(), 1_700_000_005.0)
+
+        # A repeated read of the same interval must keep reporting the failure.
+        reader.read(1_700_000_006.0)
+        self.assertTrue(reader.last_read_failed)
+
+    def test_successful_empty_read_is_not_a_failure(self):
+        class EmptyRedis:
+            def scan(self, cursor=0, match=None):
+                return 0, []
+
+            def get(self, key):
+                return None
+
+        reader = GatewayLoadReader(EmptyRedis(), "test_model")  # type: ignore
+        reader.read(1_700_000_000.0)
+        self.assertFalse(reader.last_read_failed)
+        reader.read(1_700_000_020.0)
+        self.assertFalse(reader.last_read_failed)
+
+
 if __name__ == "__main__":
     unittest.main()

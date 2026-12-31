@@ -394,12 +394,15 @@ class ModelMonitor:
 
             # Keep window rotating
             movingCluster: MovingDBSCANClusterer = clusterers[0]  # type: ignore
-            if movingCluster.validate():
+            # Do not age out the last successful window while Redis reads are failing.
+            read_failed = getattr(self._load_reader, "last_read_failed", False)
+            if not read_failed and movingCluster.validate():
                 # Data refreshing
                 self._data.trim_head(-movingCluster.length)
 
             # Read new tokens
             records, cur_rate = self._load_reader.read(datetime.now().timestamp())
+            read_failed = getattr(self._load_reader, "last_read_failed", False)
             tokens = list(self._expand_records(records))  # read data
             logger.debug(f"Records read from the load reader: {len(tokens)}")
             if len(tokens) > 0:
@@ -436,7 +439,7 @@ class ModelMonitor:
                 self._optimize(
                     centers, max(self._data.len / movingCluster.window, cur_rate)
                 )
-            elif self._data.len == 0:
+            elif self._data.len == 0 and not read_failed:
                 self._minimize()
             else:
                 logger.info("Skip optimization, insufficient data")

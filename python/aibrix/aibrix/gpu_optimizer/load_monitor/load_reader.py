@@ -244,13 +244,17 @@ class GatewayLoadReader:
         self.prefix = f"aibrix:{model_name}_request_trace_"
         self.key_ts_alignment = key_ts_alignment
         self.ver = 3  # Change here or negotiate with Redis to be legacy compatible
+        # True when the latest read failed, so callers can tell an outage from idle traffic.
+        self.last_read_failed = False
 
     def read(self, ts: float = 0.0) -> Tuple[List[LoadRecord], float]:
         """Read the next batch of records from the data source."""
         try:
             if self.start == 0:
                 self.start = ts
-                return self.read_first()
+                records, rate = self.read_first()
+                self.last_read_failed = False
+                return records, rate
 
             # Align the ts according to key_ts_alignment
             ts = ts - ts % self.key_ts_alignment
@@ -265,6 +269,7 @@ class GatewayLoadReader:
                 key = f"{self.prefix}{int(ts - self.key_ts_alignment)}"
             profiles = self.read_key(key, True)
             self.last_ts = ts
+            self.last_read_failed = False
 
             if profiles is None or len(profiles) == 0:
                 return [], 0.0
@@ -275,6 +280,13 @@ class GatewayLoadReader:
 
         except Exception as e:
             logger.warning(f"Failed to read from Redis: {e}")
+            self.last_read_failed = True
+            # A failed read used to leave last_ts unchanged, so next_available()
+            # stayed in the past and the monitor retried in a tight loop.
+            failed_at = ts if ts else datetime.now().timestamp()
+            aligned = failed_at - failed_at % self.key_ts_alignment
+            if aligned > self.last_ts:
+                self.last_ts = aligned
             return [], 0.0
 
     def read_first(self) -> Tuple[List[LoadRecord], float]:

@@ -96,5 +96,53 @@ class TestModelMonitorProfiles(unittest.TestCase):
         self.assert_cost(monitor, 3.0)
 
 
+class FailingLoadReader:
+    last_read_failed = True
+
+    def read(self, ts=0.0):
+        self.last_read_failed = True
+        return [], 0.0
+
+    def progress(self):
+        return ""
+
+    def next_available(self):
+        return 0.0
+
+
+class TestModelMonitorRedisFailure(unittest.TestCase):
+    def test_failed_read_does_not_scale_to_minimum(self):
+        monitor = ModelMonitor(
+            "llama",
+            "1",
+            FailingLoadReader(),
+            deployment=DeploymentStates("llama-a100", "default", 2),
+            namespace="default",
+            gpu_fraction=1.0,
+        )
+        calls = []
+        monitor._minimize = lambda: calls.append("minimize")  # type: ignore
+        gen = monitor._run_yieldable(True)
+        next(gen)
+        self.assertEqual(calls, [])
+        monitor.done = True
+
+    def test_idle_read_still_scales_to_minimum(self):
+        monitor = ModelMonitor(
+            "llama",
+            "1",
+            NoLoadReader(),
+            deployment=DeploymentStates("llama-a100", "default", 2),
+            namespace="default",
+            gpu_fraction=1.0,
+        )
+        calls = []
+        monitor._minimize = lambda: calls.append("minimize")  # type: ignore
+        gen = monitor._run_yieldable(True)
+        next(gen)
+        self.assertEqual(calls, ["minimize"])
+        monitor.done = True
+
+
 if __name__ == "__main__":
     unittest.main()
