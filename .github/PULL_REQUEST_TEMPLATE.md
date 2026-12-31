@@ -16,6 +16,7 @@ Omit this subsection when it does not apply to a docs-only or mechanical change.
 Resolves: #[Insert issue number(s)]
 
 ## Review Conduct
+- [ ] Before requesting review, I completed the [author self-review](https://github.com/vllm-project/aibrix/blob/main/CONTRIBUTING.md#author-self-review), using a fresh session for AI-assisted changes. (Maintainers exempt.)
 - [ ] I have read every change in this PR and can explain it.
 - [ ] No agent will reply to reviews or push to this PR unless I have read and approved each reply and push.
 

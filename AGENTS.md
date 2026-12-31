@@ -67,6 +67,24 @@ rendering cannot satisfy T3. Report the tested commit, cluster, steps, and
 observed results in the PR. If a required cluster or backend is unavailable,
 report `pending_external` and keep the PR in draft.
 
+## Author self-review
+
+For authors who are not [maintainers](docs/source/community/community.rst),
+follow the [draft and self-review process](CONTRIBUTING.md#author-self-review).
+Open a draft only after the author explicitly approves its contents. For
+AI-assisted changes, review the full PR diff in a fresh session independent
+of implementation. Leave marking the PR ready for review to the human author.
+
+## Review quality
+
+- Trace affected paths at the current revision. Focus on correctness,
+  compatibility, regressions, and operational impact.
+- For each finding, explain the trigger and impact with supporting evidence.
+  Keep open questions separate from confirmed defects.
+- Skip unrelated improvements and style issues covered by tooling. Request
+  tests only when they protect meaningful behavior.
+- A review can have no findings.
+
 ## Reviews and automation
 
 These rules apply to any agent that comments on, pushes to, or reviews an
@@ -81,7 +99,7 @@ to do so.
   code only after the reviewer asks for the change or agrees to it.
 - Limit revisions to what the review requested. Propose any further changes in
   the thread first.
-- Address each review round in one push, then wait for a reviewer to respond
+- Once external review begins, address each round in one push and wait for a reviewer to respond
   before pushing again. One push may cover feedback from several reviewers.
   Fixing CI, or a rebase a reviewer asked for, is the exception.
 - Stop when a maintainer asks you to hold, pause, or stop.
