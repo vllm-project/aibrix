@@ -298,9 +298,6 @@ gateway:
       # If True, expose the number of resources remaining until the circuit breakers open
       trackRemaining: true
     preserveExternalRequestID: false
-    # Spread new client connections evenly across Envoy's worker threads. Helps when few
-    # long-lived connections carry the traffic; costs a lock on each accepted connection.
-    exactConnectionBalance: false
 
 metadata:
   serviceAccount:

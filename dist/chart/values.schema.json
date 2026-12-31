@@ -317,10 +317,6 @@
         "envoyPatchPolicy": {
           "type": "object",
           "properties": {
-            "exactConnectionBalance": {
-              "type": "boolean",
-              "description": "Spread new client connections evenly across Envoy worker threads"
-            },
             "circuitBreakers": {
               "type": "object",
               "properties": {
