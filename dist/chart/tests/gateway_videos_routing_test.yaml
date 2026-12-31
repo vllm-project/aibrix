@@ -1,0 +1,262 @@
+suite: Test Videos API Gateway Routing and ExtProc Policies
+templates:
+  - gateway-plugin/httproute.yaml
+  - gateway-plugin/envoy_extension_policy.yaml
+  - gateway-instance/gateway.yaml
+tests:
+  - it: should render the buffered Videos HTTPRoute
+    template: gateway-plugin/httproute.yaml
+    release:
+      name: aibrix
+      namespace: aibrix-system
+    documentSelector:
+      path: metadata.name
+      value: aibrix-reserved-router-videos
+    asserts:
+      - equal:
+          path: spec.parentRefs
+          value:
+            - group: gateway.networking.k8s.io
+              kind: Gateway
+              name: aibrix-eg
+      - equal:
+          path: spec.rules[0].matches
+          value:
+            - path:
+                type: PathPrefix
+                value: /v1/videos
+      - equal:
+          path: spec.rules[0].backendRefs[0].name
+          value: aibrix-gateway-plugins
+      - equal:
+          path: spec.rules[0].backendRefs[0].port
+          value: 50052
+
+  - it: should render the streaming Videos HTTPRoute
+    template: gateway-plugin/httproute.yaml
+    release:
+      name: aibrix
+      namespace: aibrix-system
+    documentSelector:
+      path: metadata.name
+      value: aibrix-reserved-router-videos-streaming
+    asserts:
+      - equal:
+          path: spec.parentRefs
+          value:
+            - group: gateway.networking.k8s.io
+              kind: Gateway
+              name: aibrix-eg
+      - equal:
+          path: spec.rules[0].matches
+          value:
+            - path:
+                type: Exact
+                value: /v1/videos/sync
+            - path:
+                type: RegularExpression
+                value: /v1/videos/[^/]+/content
+      - equal:
+          path: spec.rules[0].backendRefs[0].name
+          value: aibrix-gateway-plugins
+      - equal:
+          path: spec.rules[0].backendRefs[0].port
+          value: 50052
+
+  - it: should configure Buffered request and response mode for the Videos policy
+    template: gateway-plugin/envoy_extension_policy.yaml
+    release:
+      name: aibrix
+      namespace: aibrix-system
+    documentSelector:
+      path: metadata.name
+      value: aibrix-gateway-plugins-videos-extension-policy
+    asserts:
+      - equal:
+          path: spec.targetRefs
+          value:
+            - group: gateway.networking.k8s.io
+              kind: HTTPRoute
+              name: aibrix-reserved-router-videos
+      - equal:
+          path: spec.extProc[0].processingMode
+          value:
+            request:
+              body: Buffered
+            response:
+              body: Buffered
+      - notExists:
+          path: spec.extProc[0].allowModeOverride
+      - equal:
+          path: spec.extProc[0].backendSettings.circuitBreaker.maxConnections
+          value: 1024
+
+  - it: should configure Buffered request and Streamed response mode for the Videos streaming policy
+    template: gateway-plugin/envoy_extension_policy.yaml
+    release:
+      name: aibrix
+      namespace: aibrix-system
+    documentSelector:
+      path: metadata.name
+      value: aibrix-gateway-plugins-videos-streaming-extension-policy
+    asserts:
+      - equal:
+          path: spec.targetRefs
+          value:
+            - group: gateway.networking.k8s.io
+              kind: HTTPRoute
+              name: aibrix-reserved-router-videos-streaming
+      - equal:
+          path: spec.extProc[0].processingMode
+          value:
+            request:
+              body: Buffered
+            response:
+              body: Streamed
+      - notExists:
+          path: spec.extProc[0].allowModeOverride
+      - equal:
+          path: spec.extProc[0].backendSettings.circuitBreaker.maxConnections
+          value: 1024
+
+  - it: should prepend Videos pinning routes in precedence order for both HTTP and HTTPS listeners
+    template: gateway-instance/gateway.yaml
+    release:
+      name: myrel
+      namespace: custom-ns
+    set:
+      gateway.http.enabled: true
+      gateway.tls.enabled: true
+      gateway.tls.secretName: aibrix-gateway-tls
+    documentSelector:
+      path: kind
+      value: EnvoyPatchPolicy
+    asserts:
+      # HTTP listener: added in order original_route -> original_route_videos -> original_route_videos_streaming
+      # at /virtual_hosts/0/routes/0 so Envoy evaluates streaming -> videos -> generic.
+      - equal:
+          path: spec.jsonPatches[0].name
+          value: custom-ns/myrel-aibrix-eg/http
+      - equal:
+          path: spec.jsonPatches[0].operation.op
+          value: add
+      - equal:
+          path: spec.jsonPatches[0].operation.path
+          value: /virtual_hosts/0/routes/0
+      - equal:
+          path: spec.jsonPatches[0].operation.value.name
+          value: original_route
+      - equal:
+          path: spec.jsonPatches[0].operation.value.typed_per_filter_config
+          value:
+            "envoy.filters.http.ext_proc/envoyextensionpolicy/custom-ns/myrel-aibrix-gateway-plugins-extension-policy/extproc/0":
+              "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+              config: {}
+
+      - equal:
+          path: spec.jsonPatches[1].name
+          value: custom-ns/myrel-aibrix-eg/http
+      - equal:
+          path: spec.jsonPatches[1].operation.op
+          value: add
+      - equal:
+          path: spec.jsonPatches[1].operation.path
+          value: /virtual_hosts/0/routes/0
+      - equal:
+          path: spec.jsonPatches[1].operation.value.name
+          value: original_route_videos
+      - equal:
+          path: spec.jsonPatches[1].operation.value.match.safe_regex.regex
+          value: "^/v1/videos(/[^/]+)?$"
+      - equal:
+          path: spec.jsonPatches[1].operation.value.typed_per_filter_config
+          value:
+            "envoy.filters.http.ext_proc/envoyextensionpolicy/custom-ns/myrel-aibrix-gateway-plugins-videos-extension-policy/extproc/0":
+              "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+              config: {}
+
+      - equal:
+          path: spec.jsonPatches[2].name
+          value: custom-ns/myrel-aibrix-eg/http
+      - equal:
+          path: spec.jsonPatches[2].operation.op
+          value: add
+      - equal:
+          path: spec.jsonPatches[2].operation.path
+          value: /virtual_hosts/0/routes/0
+      - equal:
+          path: spec.jsonPatches[2].operation.value.name
+          value: original_route_videos_streaming
+      - equal:
+          path: spec.jsonPatches[2].operation.value.match.safe_regex.regex
+          value: "^/v1/videos/sync$|^/v1/videos/[^/]+/content$"
+      - equal:
+          path: spec.jsonPatches[2].operation.value.typed_per_filter_config
+          value:
+            "envoy.filters.http.ext_proc/envoyextensionpolicy/custom-ns/myrel-aibrix-gateway-plugins-videos-streaming-extension-policy/extproc/0":
+              "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+              config: {}
+
+      # HTTPS listener: same prepend order and release/namespace-scoped filter names.
+      - equal:
+          path: spec.jsonPatches[3].name
+          value: custom-ns/myrel-aibrix-eg/https
+      - equal:
+          path: spec.jsonPatches[3].operation.op
+          value: add
+      - equal:
+          path: spec.jsonPatches[3].operation.path
+          value: /virtual_hosts/0/routes/0
+      - equal:
+          path: spec.jsonPatches[3].operation.value.name
+          value: original_route
+      - equal:
+          path: spec.jsonPatches[3].operation.value.typed_per_filter_config
+          value:
+            "envoy.filters.http.ext_proc/envoyextensionpolicy/custom-ns/myrel-aibrix-gateway-plugins-extension-policy/extproc/0":
+              "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+              config: {}
+
+      - equal:
+          path: spec.jsonPatches[4].name
+          value: custom-ns/myrel-aibrix-eg/https
+      - equal:
+          path: spec.jsonPatches[4].operation.op
+          value: add
+      - equal:
+          path: spec.jsonPatches[4].operation.path
+          value: /virtual_hosts/0/routes/0
+      - equal:
+          path: spec.jsonPatches[4].operation.value.name
+          value: original_route_videos
+      - equal:
+          path: spec.jsonPatches[4].operation.value.match.safe_regex.regex
+          value: "^/v1/videos(/[^/]+)?$"
+      - equal:
+          path: spec.jsonPatches[4].operation.value.typed_per_filter_config
+          value:
+            "envoy.filters.http.ext_proc/envoyextensionpolicy/custom-ns/myrel-aibrix-gateway-plugins-videos-extension-policy/extproc/0":
+              "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+              config: {}
+
+      - equal:
+          path: spec.jsonPatches[5].name
+          value: custom-ns/myrel-aibrix-eg/https
+      - equal:
+          path: spec.jsonPatches[5].operation.op
+          value: add
+      - equal:
+          path: spec.jsonPatches[5].operation.path
+          value: /virtual_hosts/0/routes/0
+      - equal:
+          path: spec.jsonPatches[5].operation.value.name
+          value: original_route_videos_streaming
+      - equal:
+          path: spec.jsonPatches[5].operation.value.match.safe_regex.regex
+          value: "^/v1/videos/sync$|^/v1/videos/[^/]+/content$"
+      - equal:
+          path: spec.jsonPatches[5].operation.value.typed_per_filter_config
+          value:
+            "envoy.filters.http.ext_proc/envoyextensionpolicy/custom-ns/myrel-aibrix-gateway-plugins-videos-streaming-extension-policy/extproc/0":
+              "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+              config: {}

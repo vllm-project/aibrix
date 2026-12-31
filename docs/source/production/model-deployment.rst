@@ -80,7 +80,7 @@ Config profiles let a single model deployment serve multiple traffic classes wit
               "routingStrategy": "least-latency"
             },
             "batch": {
-              "routingStrategy": "throughput"
+              "routingStrategy": "load-balance"
             },
             "pd": {
               "routingStrategy": "pd"
@@ -153,7 +153,7 @@ To apply different limits per traffic class, set it per profile:
               "requestsPerSecond": 100
             },
             "batch": {
-              "routingStrategy": "throughput",
+              "routingStrategy": "load-balance",
               "requestsPerSecond": 20
             }
           }
@@ -293,6 +293,21 @@ A practical readiness probe for vLLM:
 
 If a pod fails its readiness probe after previously being ready (e.g. due to OOM), the gateway stops routing to it immediately without dropping in-flight requests.
 
+``/health`` does not detect a vLLM engine that hangs after startup. The API server still answers it, so the pod stays Ready. With vLLM v0.35.0 or later, you can use ``/health_generate`` for readiness, which needs an answer from the engine:
+
+.. code-block:: yaml
+
+    readinessProbe:
+      httpGet:
+        path: /health_generate?timeout_s=20
+        port: 8000
+      initialDelaySeconds: 60
+      periodSeconds: 10
+      timeoutSeconds: 30      # must be longer than timeout_s
+      failureThreshold: 3
+
+Keep ``/health`` for the liveness probe, because ``/health_generate`` returns 503 while the engine sleeps. Earlier vLLM versions return 404 for it, so the pod never becomes Ready. It reports a busy engine as ready, so it does not detect a scheduler that stops making progress.
+
 
 Replica Sizing
 --------------
@@ -323,6 +338,23 @@ LLM pods take a long time to start. Configure ``maxUnavailable: 0`` and ``maxSur
 With ``maxUnavailable: 0``, Kubernetes only terminates an old pod after the new pod passes its readiness probe. This prevents the gateway from routing to a pod that has not finished loading the model.
 
 For PD deployments, update prefill and decode pods in separate rollouts — updating both simultaneously can temporarily leave some rolesets incomplete, causing the gateway to skip them.
+
+
+Reducing Scale-Out Cold Start
+-----------------------------
+
+Elastic scale-out cold start has two distinct phases:
+
+1. **Container image and model weights** — use :doc:`../features/model-serving/model-warmup`
+   to preload engine images and warm weights onto target nodes (via local storage,
+   Dragonfly, or JuiceFS) before traffic bursts.
+2. **Engine initialization and JIT compilation** — for vLLM ``v0.35.0`` or later,
+   seed Triton, TorchInductor, FlashInfer, and ``VLLM_ENABLE_STARTUP_PLAN=1``
+   artifacts once onto any ``ReadWriteMany`` PVC (NFS, EFS, Lustre, CephFS, or
+   JuiceFS) and copy them in ~1 s from a read-only mount into a Pod-local
+   ``emptyDir`` (``Memory``) at the exact same canonical path. See the
+   `shared vLLM compile-cache sample <https://github.com/vllm-project/aibrix/tree/main/samples/vllm-compile-cache>`__
+   for ready-to-run manifests, cache-key invalidation rules, and security notes.
 
 
 Observability Checklist

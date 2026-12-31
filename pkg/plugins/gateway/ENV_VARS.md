@@ -15,6 +15,11 @@ Variables of type `duration` are parsed with Go's [`time.ParseDuration`](https:/
 | `AIBRIX_GATEWAY_NAMESPACE` | string | `aibrix-system` | Namespace of the Gateway and model HTTPRoutes, shared with ModelRouter. Read once at startup; absent or empty uses the default independently of `POD_NAMESPACE`. | [pkg/config/config.go](../../config/config.go), [gateway.go](gateway.go) |
 | `ROUTING_ALGORITHM` | string | _(none)_ | Default routing algorithm when no per-request override is set. | [types.go](types.go), [config_profile.go](config_profile.go) |
 | `AIBRIX_PRIORITY_TIER_ENABLED` | bool | `false` | Forward the priority tier declared by the `x-aibrix-priority-tier` request header as the upstream vLLM request priority. | [cmd/plugins/main.go](../../../cmd/plugins/main.go), [util/req_priority.go](util/req_priority.go) |
+| `AIBRIX_GATEWAY_CANARY_ROUTING_ENABLED` | bool | `false` | Enable canary routing. A request carrying `x-aibrix-canary: true` is routed only to pods labeled `model.aibrix.ai/canary=true` and gets a `503` with `x-aibrix-error-no-canary-backends` when no canary pod is routable; it never falls back to production pods. Only `true` is accepted, a missing header is production traffic, and with the feature off the header is ignored. See [Canary Routing](../../../docs/source/features/gateway-routing/canary-routing.rst). | [cmd/plugins/main.go](../../../cmd/plugins/main.go), [gateway_canary.go](gateway_canary.go) |
+| `AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES` | int | `4194304` (4 MiB) | Maximum gRPC receive message size (`grpc.MaxRecvMsgSize`) in bytes for the Envoy `ext_proc` server. Non-positive or unparseable values fall back to the default. | [cmd/plugins/main.go](../../../cmd/plugins/main.go) |
+| `AIBRIX_AUTH_BEARER_TOKEN` | string | `""` | Static Bearer token enforced on the `Authorization: Bearer <token>` header during `RequestHeaders` processing (whitespace-trimmed, constant-time SHA-256 comparison). Unset or empty disables static bearer auth; missing or mismatched tokens return `401`. | [auth/api_key_auth.go](auth/api_key_auth.go), [gateway_req_headers.go](gateway_req_headers.go) |
+| `AIBRIX_HTTPROUTE_CACHE_TTL` | duration | `30s` | TTL for caching successful model `HTTPRoute` lookups (`time.ParseDuration`). Unset, unparseable, or non-positive values fall back to `30s`. | [gateway.go](gateway.go) |
+| `AIBRIX_ASYNC_JOB_DEFAULT_TTL` | duration | `168h` (7d) | Default TTL for pinned asynchronous job routing records (e.g. vLLM-Omni Videos API) when the backend does not report `expires_at`. | [asyncjob/async_job_registry.go](asyncjob/async_job_registry.go) |
 
 Set `AIBRIX_GATEWAY_NAMESPACE` to the same value in the controller manager and
 plugin. ModelRouter creates, resyncs, and deletes model HTTPRoutes in that
@@ -42,6 +47,22 @@ SGLang accepts a `priority` field there. The deployment has to run a priority-aw
 (`--scheduling-policy=priority`). With the default `false`, the header is ignored and request
 bodies are forwarded byte for byte.
 
+When `AIBRIX_GATEWAY_CANARY_ROUTING_ENABLED=true`, canary requests (`x-aibrix-canary: true`)
+are routed against the pods labeled `model.aibrix.ai/canary=true` only. The filter runs before
+pod selection, so no routing strategy, session pin, retry, PD leg or external decision can move
+the request onto a production pod. A canary request whose model has no routable canary pod is
+rejected with `503` and `x-aibrix-error-no-canary-backends`; it is rejected before the model RPS
+charge, and it never falls back to production pods. When the request resolves to no routing
+strategy (`RouterNotSet`), the gateway routes it with `least-request` over the canary pods and logs
+it, because the HTTPRoute path would not pin a pod. Only `true` is accepted; any other value,
+including `false`, is a `400` (`invalid_canary_header`), and a missing header means production.
+Production traffic still uses every routable pod, canary included, so a model must not mix engine
+types between production and canary pods in v1. The model config profile is resolved from the full
+pod list, so a canary pod cannot carry a profile of its own. Follow-ups to asynchronous video jobs
+stay pinned to the job's pod even when they carry the canary header. While the feature is on, the
+post-routing request counters carry a `canary` label (`true`/`false`). With the default `false`,
+the header is ignored and routing is unchanged.
+
 When `AIBRIX_DISABLE_RATE_LIMITING=true`, the gateway skips AIBrix user lookup, ignores the
 `user` header as routing identity, and does not write user or model quota counters. The header
 is still forwarded unchanged. Keep Redis configured when session affinity, asynchronous jobs,
@@ -65,8 +86,29 @@ between callers in this mode.
 | Variable | Type | Default | Description | Source |
 |---|---|---|---|---|
 | `AIBRIX_TTFT_THRESHOLD_S` | int (seconds) | `1` | Time-to-first-token threshold in seconds. Requests exceeding this are flagged in response processing. | [gateway_rsp_body.go](gateway_rsp_body.go) |
+| `AIBRIX_GATEWAY_MAX_RESPONSE_BODY_BYTES` | int | `16777216` (16 MiB) | Per-request cap in bytes on non-streamed response body buffering before token-usage extraction. `0` disables the cap (unbounded buffering); negative or unparseable values fall back to the default. Bodies exceeding the cap are passed through unchanged without usage accounting and counted by `gateway_response_buffer_overflow_total`. | [pkg/constants/gateway.go](../../constants/gateway.go), [gateway_rsp_body.go](gateway_rsp_body.go) |
 
 `AIBRIX_TTFT_THRESHOLD_S` can also be set per model with the top-level `ttftThresholdS` profile field; see [Model Config Profile Overrides](#model-config-profile-overrides).
+
+---
+
+## Performance Telemetry Collector (`telemetry/`)
+
+Opt-in, strategy-independent Phase 0 performance telemetry exporting low-cardinality native Prometheus metrics (`aibrix_perf_*`). Always-on scrape-time capacity (`aibrix_gateway_ready_replicas`) is exported independently by the cache with zero request-path cost.
+
+| Variable | Type | Default | Description | Source |
+|---|---|---|---|---|
+| `AIBRIX_PERF_COLLECTOR_ENABLED` | bool | `false` | Master switch for the performance telemetry collector. When `false`, the gateway registers zero `aibrix_perf_*` Prometheus series, allocates no per-request `perfState`, and performs zero per-request collector callbacks. | [cmd/plugins/main.go](../../../cmd/plugins/main.go), [telemetry/config.go](telemetry/config.go) |
+| `AIBRIX_PERF_COLLECTOR_SAMPLE_RATE` | float64 | `0.1` | Sampling rate in `[0.0, 1.0]` for gateway-observed streaming `LastGeneratedOutputTime` scanning (when `engine_native` metrics are not active on the pod/endpoint, or when `AIBRIX_PERF_COLLECTOR_PAIRED_VALIDATION=true`) and async `RequestPerformanceRecord` sink export. `0` disables sampled `gateway_observed` TPOT tracking and sink export while keeping 100% unsampled Prometheus metrics (arrivals, completions, tokens, E2E, `engine_native` latencies, and `gateway_observed` TTFT). Invalid values fall back to `0.1`. | [telemetry/config.go](telemetry/config.go), [telemetry/collector.go](telemetry/collector.go) |
+| `AIBRIX_PERF_COLLECTOR_PAIRED_VALIDATION` | bool | `false` | Forces `gateway_observed` TTFT (on all streaming requests) and `gateway_observed` TPOT (on sampled streaming requests) alongside `engine_native` metrics so operators can measure live paired MAPE (`engine_native` vs `gateway_observed`) without disabling engine metrics. | [telemetry/config.go](telemetry/config.go), [telemetry/collector.go](telemetry/collector.go) |
+| `AIBRIX_PERF_COLLECTOR_SINK_PATH` | string | `""` | Optional JSONL export target (`stdout`, `-`, `stderr`, or a filesystem path) for sampled ZDR-safe `RequestPerformanceRecord` entries (strictly numeric measurements and low-cardinality metadata; never prompt/response text or PII). Filesystem targets are opened append-only with mode `0600` and have no built-in rotation or size cap (manage externally via logrotate/sidecar, or use `stdout` with container log collection). Empty disables the async sink with zero goroutines or channels. | [telemetry/config.go](telemetry/config.go), [telemetry/sink.go](telemetry/sink.go) |
+| `AIBRIX_PERF_COLLECTOR_SINK_BUFFER_SIZE` | int | `4096` | Bounded channel capacity for the non-blocking async JSONL record sink. When saturated, new records are dropped immediately and counted by `aibrix_perf_collector_dropped_records_total{reason="buffer_full"}` without stalling `ext_proc`. | [telemetry/config.go](telemetry/config.go), [telemetry/sink.go](telemetry/sink.go) |
+
+When `AIBRIX_PERF_COLLECTOR_ENABLED=true`, `aibrix_perf_requests_completed_total` records each tracked request (once a known model is resolved) under one `status` label: `success` (normal completion or gateway-handled 2xx reply), `rejected` (pre-inference gateway-local 4xx/5xx rejections such as validation 400, policy denial 403, rate-limit/inflight 429, or no-ready-pods/routing 503), `cancelled` (client EOF or context/stream cancellation before completion), or `error` (post-dispatch/inference failures such as PD prefill failures, upstream 4xx/5xx responses, response-body errors, decode watchdog kills, server shutdown 503, or recovered panics). Requests rejected before a model is resolved (for example, `RequestHeaders` API-key 401s) are not tracked. `aibrix_perf_gateway_e2e_ms` measures from `RequestHeaders` arrival (`RoutingContext.RequestTime`, before Envoy request-body buffering) to completion.
+
+When engine responses include prefix-cache usage (`prompt_tokens_details.cached_tokens`, `input_tokens_details.cached_tokens`, or Anthropic `cache_read_input_tokens` / `cache_creation_input_tokens`), `aibrix_perf_tokens_total` records `cached_input`, `computed_input`, and `input_with_cache_metrics` together so `cached_input / input_with_cache_metrics` remains unbiased across requests lacking cache reporting. On disaggregated PD requests (`PrefillStartTime` set), `cached_tokens` is read exclusively from the prefill pod's response (never falling back to the decode pod's post-KV-transfer `cached_tokens`). When engines emit per-request `"metrics"` payloads (vLLM `v0.25.0+` with `--enable-per-request-metrics` on `/v1/chat/completions` and `/v1/completions`, and `v0.30.0+` on `/v1/responses`, including streaming `response.metrics`), the collector exports `aibrix_perf_ttft_ms{source="engine_native"}` (from `time_to_first_token_ms`, excluding queue wait), `aibrix_perf_engine_queue_wait_ms` (from `queue_time_ms`), `aibrix_perf_prefill_ms` (from `time_to_first_token_ms`), `aibrix_perf_generation_ms` (from `generation_time_ms`), and `aibrix_perf_tpot_ms{source="engine_native"}` (from `mean_itl_ms`, falling back to `generation_time_ms / (output_tokens - 1)` when `mean_itl_ms` is absent, `output_tokens >= 2`, and the request is not multi-candidate); on disaggregated PD requests only decode-side `aibrix_perf_generation_ms` and `aibrix_perf_tpot_ms` are recorded because decode-pod `queue_time_ms`/`time_to_first_token_ms` exclude prefill-pod execution.
+
+When `engine_native` TTFT or TPOT is absent (including disaggregated PD TTFT, SGLang, Anthropic `/v1/messages`, or vLLM without `--enable-per-request-metrics`) — or when `AIBRIX_PERF_COLLECTOR_PAIRED_VALIDATION=true` — the collector falls back to zero-allocation endpoint-aware streaming observations (`source="gateway_observed"`). `aibrix_perf_ttft_ms{source="gateway_observed"}` measures from dispatch origin (`PrefillStartTime` on disaggregated PD, else post-routing request dispatch) to the first generated output delta across `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, and `/v1/messages`, ignoring metadata-only frames (`role`-only deltas, empty `choices`, `[DONE]`, `response.created`, `message_start`, `ping`). `aibrix_perf_tpot_ms{source="gateway_observed"}` samples `AIBRIX_PERF_COLLECTOR_SAMPLE_RATE` of streams (auto-skipping pods/endpoints already emitting `engine_native` generation/TPOT metrics unless paired validation is enabled) and requires single-candidate streams (`n <= 1 && best_of <= 1`), `output_tokens >= 4`, and generation span `>= 10 ms` (suppressing merged single-chunk SSE bursts for both TTFT and TPOT). Because `gateway_observed` TPOT divides `(LastGeneratedOutputTime - FirstGeneratedOutputTime)` by `output_tokens - 1`, it assumes roughly one output token per SSE chunk; when chunks carry multiple tokens (for example, `stream_interval > 1`, speculative decoding multi-token bursts, or intermediate proxy coalescing), `gateway_observed` TPOT can be biased low (the `10 ms` guard catches fully merged bursts only). For concurrency-vs-latency curves, zero-RTT process-local replica snapshots populate `aibrix_perf_concurrency_{ttft_ms_sum,ttft_count,tpot_ms_sum,tpot_count,running_sum}` grouped by 7 bounded `concurrency_bucket` values (`<=4`, `5-8`, `9-16`, `17-32`, `33-64`, `65-128`, `129+`), where `running_sum` sums midpoint total replica concurrency (`0.5*(running_at_first_token + running_at_end) + 1`) so aggregate decode throughput is `1000 * rate(aibrix_perf_concurrency_running_sum) / rate(aibrix_perf_concurrency_tpot_ms_sum)`.
 
 ---
 
@@ -77,18 +119,70 @@ How the gateway stops routing to a broken or overloaded pod is described in [bla
 | Variable | Type | Default | Description | Source |
 |---|---|---|---|---|
 | `AIBRIX_POD_BLACKLIST_ENABLED` | bool | `false` | Master switch for the whole pod blacklist (background probe sweep, load-outlier sweep, flaky re-add, request failures and quarantine). Unset, empty, `false` or `0` leaves every path a no-op and starts no background work, so healthy-fleet routing matches the pre-blacklist behaviour. Set to `true` (or `1`) to enable. The per-request load-imbalance gate is unaffected and runs with the blacklist on or off (see [Load Balance Router](#load-balance-router-algorithmsload_balancego)). | [blacklist/pod_blacklist.go](blacklist/pod_blacklist.go), [gateway_blacklist.go](gateway_blacklist.go) |
-| `AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_THRESHOLD` | int | `0` | Upstream failures in a row that block the pod that served them. **Off by default**: the request-failure source is opt-in, separately from `AIBRIX_POD_BLACKLIST_ENABLED`, which does not turn it on. Set it above `0` (the value is the failures needed, so `5` blocks on the fifth) to enable it; it is only consulted when `AIBRIX_POD_BLACKLIST_ENABLED` is on. A failure is a 502, 503 or 504 in the response headers the gateway receives, sent by the engine or by a proxy in front of it. A bare 500 (which an engine also returns for a request that made it throw), a 4xx, a 429, a 501, a stream that closes early and a client that leaves never count. **A response Envoy generates itself does not count either**: on the pinned Envoy (1.33), ext_proc is skipped for Envoy's own local replies, so a connection refused or reset before any response, and a route timeout, never reach this source; the probe sweep is what finds a pod that refuses connections. The source needs the ext_proc response header mode to be `SEND`, Envoy's default, which the shipped manifests keep. Any other response from the pod, or a pause of more than 1 minute between two failures, starts the count over. The first block lasts 1 minute and each further one doubles it, up to 10 minutes; once a block ends the pod is routable again and its next failure blocks it again at once, until 10 responses in a row that are not failures, or 20 minutes without a block, end that probation. A healthy probe sweep does not lift or shorten a request block. State is kept per gateway replica, so each replica needs the threshold on its own traffic and replicas can disagree while a block runs. `0` leaves the probe sweep, the load-outlier sweep and the flaky re-add as they are. The block is soft, like every other: `AIBRIX_POD_BLACKLIST_MAX_EXCLUDED_PERCENT` applies, and a model with one pod keeps routing to it (the block is still recorded and counted). Counted by `gateway_pod_blacklist_exclusions_total{reason="request_failures"}` (first blocks) and `{reason="request_failures_probation"}` (re-blocks on probation), with every failure seen by `gateway_pod_blacklist_request_failures_total{status,outcome}`. | [blacklist/pod_blacklist.go](blacklist/pod_blacklist.go), [gateway_blacklist.go](gateway_blacklist.go) |
-| `AIBRIX_POD_BLACKLIST_MAX_EXCLUDED_PERCENT` | int | `50` | Most of the pods a request considers that the blacklist may exclude, as a percentage (0-100). When more than this share of them is excluded, the request is routed across all of them as if none were: excluding most of a model's pods leaves the few that remain to carry its traffic, and a verdict wrong for many pods at once (a network fault on the gateway's side, say) is more likely than most of a fleet failing together. At the default one pod of two, two of four and three of eight may be excluded, two of three may not, and a model with one pod never excludes it. `100` turns the cap off, so only a model with every pod excluded is routed across. Counted by `gateway_pod_blacklist_fallback_total{reason="over_cap"}`. Only consulted when `AIBRIX_POD_BLACKLIST_ENABLED` is on. | [blacklist/pod_blacklist.go](blacklist/pod_blacklist.go) |
+| `AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_THRESHOLD` | int | `0` | Upstream failures in a row that block the pod that served them. **Off by default**: the request-failure source is opt-in, separately from `AIBRIX_POD_BLACKLIST_ENABLED`, which does not turn it on. Set it above `0` (the value is the failures needed, so `5` blocks on the fifth) to enable it; it is only consulted when `AIBRIX_POD_BLACKLIST_ENABLED` is on. A failure is a 502, 503 or 504 in the response headers the gateway receives, sent by the engine or by a proxy in front of it. A bare 500 (which an engine also returns for a request that made it throw), a 4xx, a 429, a 501, a stream that closes early and a client that leaves never count. **A response Envoy generates itself does not count either**: on the pinned Envoy (1.33), ext_proc is skipped for Envoy's own local replies, so a connection refused or reset before any response, and a route timeout, never reach this source; the probe sweep is what finds a pod that refuses connections. The source needs the ext_proc response header mode to be `SEND`, Envoy's default, which the shipped manifests keep. Any other response from the pod, or a pause of more than `AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_STREAK_GAP` (default 1 minute) between two failures, starts the count over. The first block lasts 1 minute and each further one doubles it, up to 10 minutes; once a block ends the pod is routable again and its next failure blocks it again at once, until 10 responses in a row that are not failures, or 20 minutes without a block, end that probation. A healthy probe sweep does not lift or shorten a request block. State is kept per gateway replica, so each replica needs the threshold on its own traffic and replicas can disagree while a block runs. `0` leaves the probe sweep, the load-outlier sweep and the flaky re-add as they are. The block is soft, like every other: `AIBRIX_POD_BLACKLIST_MAX_EXCLUDED_PERCENT` applies, and a model with one pod keeps routing to it (the block is still recorded and counted). Counted by `gateway_pod_blacklist_exclusions_total{reason="request_failures"}` (first blocks) and `{reason="request_failures_probation"}` (re-blocks on probation), with every failure seen by `gateway_pod_blacklist_request_failures_total{status,outcome}`. | [blacklist/pod_blacklist.go](blacklist/pod_blacklist.go), [gateway_blacklist.go](gateway_blacklist.go) |
+| `AIBRIX_POD_BLACKLIST_MAX_EXCLUDED_PERCENT` | int | `50` | Most of the pods a request considers that the blacklist may exclude, as a percentage (0-100). When more than this share of them is excluded, the request is routed across all of them as if none were: excluding most of a model's pods leaves the few that remain to carry its traffic, and a verdict wrong for many pods at once (a network fault on the gateway's side, say) is more likely than most of a fleet failing together. At the default one pod of two, two of four and three of eight may be excluded, two of three may not, and a model with one pod never excludes it. `100` turns the cap off, so only a model with every pod excluded is routed across. Counted by `gateway_pod_blacklist_fallback_total{reason="over_cap"}`. For a PD request the cap is taken over the serving pods (prefill, decode, combined), not the encoders, and the request also ignores the blacklist when the pods it leaves give the PD router no RoleSet to route to, counted as `reason="roleset_incomplete"` (see [blacklist/README.md](blacklist/README.md#prefill-decode-and-encode-pods)). Only consulted when `AIBRIX_POD_BLACKLIST_ENABLED` is on. | [blacklist/pod_blacklist.go](blacklist/pod_blacklist.go) |
+| `AIBRIX_POD_BLACKLIST_PROBE_INTERVAL` | duration | `300s` | How often the background probe sweep probes every routable pod, as a Go duration (`5s`, `300s`, `5m`). A pod is blacklisted after 3 failing sweeps in a row and its block lifted after 2 healthy ones, so this sets how fast both happen; every sweep sends `GET /health` (and `GET /v1/models` to vLLM and SGLang pods) to every pod, so a short interval multiplies that traffic. Must be positive and at most `15m`: an entry untouched for 30 minutes is pruned, and with it the count of failing sweeps. Any other value falls back to the default. Only consulted when `AIBRIX_POD_BLACKLIST_ENABLED` is on. | [blacklist/pod_blacklist.go](blacklist/pod_blacklist.go) |
+| `AIBRIX_POD_BLACKLIST_PROBE_DEAD_DURATION` | duration | `1h` | How long the probe sweep blacklists a pod it found dead (`GET /health` failing, or `GET /v1/models` answering 2xx with a body that is not a model list), as a Go duration (`1h`, `90s`). Every further 3 dead sweeps renew the block, and 2 healthy sweeps in a row lift it early. Must be positive; any other value falls back to the default. The default is deliberately far longer than the 1-minute backoff a degraded pod gets, so a stale registration is not handed real traffic every few minutes; a value shorter than 3 sweeps lets the block lapse before the next dead verdict renews it. Only consulted when `AIBRIX_POD_BLACKLIST_ENABLED` is on. | [blacklist/pod_blacklist.go](blacklist/pod_blacklist.go) |
+| `AIBRIX_POD_BLACKLIST_BASE_DURATION` | duration | `1m` | How long the first block of a pod lasts, as a Go duration (`1m`, `5m`); each further block doubles it, up to a cap of `10m`. It applies to every block the ordinary breaker puts on a pod: one from the request-failure source (`AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_THRESHOLD`) and one from a degraded probe sweep. A block is not extended by the failures a pod answers with while it lasts, so a longer base is for tests that must keep a block in place for minutes. Must be positive and at most `10m`; any other value falls back to the default. Only consulted when `AIBRIX_POD_BLACKLIST_ENABLED` is on. | [blacklist/pod_blacklist.go](blacklist/pod_blacklist.go) |
+| `AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_STREAK_GAP` | duration | `1m` | Longest pause between two upstream failures that still count as in a row for `AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_THRESHOLD`, as a Go duration (`1m`, `10s`). A failure later than this after the previous one starts a new count, so failures minutes apart on a pod with little traffic never add up to a block. Must be positive; any other value falls back to the default. Only consulted when `AIBRIX_POD_BLACKLIST_ENABLED` is on and the threshold is above `0`. | [blacklist/pod_blacklist.go](blacklist/pod_blacklist.go) |
 | `AIBRIX_LOAD_OUTLIER_MIN_GAP` | int | `16` | Minimum absolute gap in engine-reported running+waiting requests that a pod must have over the mean of its peers before the load-outlier sweep excludes it. Without it a pod a few standard deviations above identical, near-idle peers (for example loads `[0, 0, 1]`) would qualify. Only consulted when `AIBRIX_POD_BLACKLIST_ENABLED` is on. | [blacklist/pod_load_blacklist.go](blacklist/pod_load_blacklist.go) |
 
 ---
 
-## Redis Sync (`statesync/`)
+## Redis Connections
+
+Direct connections normalize `REDIS_HOST` and `REDIS_PORT`, accepting both bare
+IPv6 hosts (for example, `::1`) and bracketed IPv6 hosts (`[::1]`).
+
+In Sentinel mode, the gateway's shared client, asynchronous job store, cache
+admission and routing-read clients, and session-affinity router each have an
+independent failover client and connection pool.
+All use the startup Redis configuration snapshot, including data and Sentinel
+credentials. A `+switch-master` notification invalidates old-master connections
+in all five pools, even when the old master remains reachable. The asynchronous
+job store keeps go-redis internal retries disabled and context-based timeouts
+enabled.
+The cache admission client also disables internal retries to avoid counting a
+non-idempotent admission script twice. All derived clients enable context
+deadlines, including in direct mode, so a stalled socket respects the admission
+and routing-read budgets. The shared direct client's timeout policy is unchanged.
+
+Code embedding the gateway with a Sentinel client must use
+`utils.GetRedisClients()` and pass the returned object to
+`gateway.NewServerWithRedisClients` and `cache.InitOptions.RedisClients`.
+Copying a failover client's `Options()` into `redis.NewClient()` does not preserve
+its pool invalidation callback. Legacy direct-client constructors remain supported;
+they reject bare Sentinel clients to prevent incomplete failover wiring.
+Use `utils.GetRedisClientsWithError()` and `cache.InitWithOptionsChecked()` when
+startup must report errors to the caller. Cache initialization normalizes the
+legacy direct client at the boundary and rejects conflicting inputs before
+initializing any workers. Legacy constructors log invalid inputs and return nil;
+they do not silently replace a rejected Sentinel dependency with a memory store.
+The caller closes the shared pool through `RedisClients.Close`; each component
+closes the independent pools it derives. Server shutdown releases the async job
+pool exactly once, including concurrent shutdown calls, and stops the session
+router; cache shutdown releases admission and read pools. The server keeps only
+`RedisClients` and borrows its `Shared()` client for authorization and quotas.
+
+Routing reads and session affinity retain separate pools despite similar timeout
+settings. Periodic session reconciliation can issue a batch of reads; keeping it
+isolated prevents that work from consuming the request-path routing pool.
+
+Sentinel pools log successful connection address changes with `pool`,
+`previousAddress`, and `address` fields. Initial connections log at verbosity 2.
+These logs observe new connections rather than the arrival of a Sentinel notification.
+go-redis's master-discovery log does not identify which consumer pool connected,
+so it cannot replace these pool-specific diagnostics.
+They do not include credentials.
+
+---
+
+## Prefix cache synchronization (`prefixsync/`)
 
 | Variable | Type | Default | Description | Source |
 |---|---|---|---|---|
-| `AIBRIX_STATESYNC_ENABLED` | bool | `false` | Enable cross-replica state sync via Redis. Must be `true` to activate the statesync manager. | [cmd/plugins/main.go](../../../cmd/plugins/main.go) |
-| `AIBRIX_STATESYNC_SYNC_PERIOD` | duration | `10s` | Interval at which gateway state is synced to Redis across replicas. | [statesync/redissync.go](statesync/redissync.go) |
+| `AIBRIX_PREFIX_CACHE_SYNC_ENABLED` | bool | `false` | Share the prefix hash table across gateway replicas through Redis. | [cmd/plugins/main.go](../../../cmd/plugins/main.go) |
+| `AIBRIX_PREFIX_CACHE_SYNC_PERIOD` | duration | `10s` | How often each gateway publishes its prefix cache updates. Others apply them as they arrive. | [prefixsync/sync.go](prefixsync/sync.go) |
 
 ---
 
@@ -99,10 +193,17 @@ How the gateway stops routing to a broken or overloaded pod is described in [bla
 | `AIBRIX_PREFIX_CACHE_TOKENIZER_TYPE` | string | `"character"` | Tokenizer type for prefix cache hashing. Options: `character`, `tiktoken`, `remote`. | [algorithms/prefixcache/router.go](algorithms/prefixcache/router.go) |
 | `AIBRIX_PREFIX_CACHE_STANDARD_DEVIATION_FACTOR` | int | `1` | Factor multiplied by the standard deviation of pod loads when selecting among prefix-matched pods (`pod.req ≤ mean + factor × σ`). | [algorithms/prefixcache/router.go](algorithms/prefixcache/router.go) |
 | `AIBRIX_PREFIX_CACHE_LOAD_CAP_FACTOR` | float64 | `1.5` | Prefix-matched pods with more than `max(c, 1) × (mean + 1)` running requests are skipped, where `c` is this factor. Applies only when `prefix-cache` routes on its own, with the auto-blend off (`AIBRIX_ROUTING_AUTO_BLEND_LOAD_BALANCE_WEIGHT=0`). Unlike the `AIBRIX_PREFIX_CACHE_STANDARD_DEVIATION_FACTOR` check, which cannot skip any pod in a pool of five or fewer at a factor of `2`, it applies to pools of any size. Values between `0` and `1` are treated as `1`; `0`, negative or unparsable values use the default `1.5`. To effectively disable the cap, set a large value such as `100`. Environment-only. | [algorithms/prefixcache/router.go](algorithms/prefixcache/router.go) |
-| `AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS` | bool | `true` | Prepend a canonical rendering of the chat request `tools` (keys sorted, compact) to the text used for prefix matching, since chat templates commonly render tools ahead of the messages. For templates that render tools later in the prompt (e.g. near the last user turn), requests sharing tools but not messages can see a partial match the engine does not have; such deployments can set this to `false`. Requests without tools (absent, `null`, `[]` or not an array) are unaffected. Set to `false` to match on messages only. The tools text goes into a separate prefix-match text (`RoutingContext.PrefixText()`), which feeds prefix matching in `prefix-cache`, `prefix-cache-preble` and the PD prefill policies `prefix_cache`, `conductor` (including its matched/unmatched token estimate) and `hybrid_cache_load`. The routing message (`routingCtx.Message`) stays messages-only, so token estimates (VTC, `PromptTokens`/`PromptLength`, config-profile `promptTokensGte`/`promptTokensLt`) are unchanged. In KV-sync mode, chat requests tokenized through the remote chat template always forward the raw `tools` to the tokenizer, independent of this flag, since the template itself decides where tools go. | [util/prefix_tools.go](util/prefix_tools.go) |
+| `AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS` | bool | `true` | Keep the request's `tools`, and the legacy `functions`, in the prompt text used for prefix matching, since chat templates commonly render tools ahead of the messages. Set to `false` to leave both out. On SGLang pods (`model.aibrix.ai/engine: sglang`), `tool_choice` is applied the way SGLang renders it: `"none"` leaves the tools out and a named function keeps only that tool; vLLM renders every tool, so its requests keep them all. In KV-sync mode, chat requests tokenized through the remote chat template always forward the raw `tools` to the tokenizer, independent of this flag, since the template itself decides where tools go. | [util/routing_text.go](util/routing_text.go) |
+| `AIBRIX_PREFIX_CACHE_ROUTING_PROMPT_FIELDS` | string | `messages,input,prompt,contents,system,instructions,instruct,query,documents,questions,state,items` | Comma-separated top-level request fields kept in the prompt text whatever their size or type. The prompt text is read from every request body by shape. Every other field is dropped, whatever its type or size, so a parameter that only later turns carry (`stop_token_ids`, `guided_grammar`, `chat_template`, ...) cannot break the prefix between turns. Setting this variable replaces the default list; it does not add to it. Fields named in `AIBRIX_PREFIX_CACHE_ROUTING_TRAILING_FIELDS` are kept anyway, and that list defaults to the conversation fields (`messages`, `input`, `prompt`, and the rest of the trailing default), so a custom prompt list still keeps those while dropping `system`, `instructions` and `instruct` unless it names them. A request whose prompt is in a field that is in neither list gives no prompt text and is counted by `aibrix_prefix_cache_routing_text_fallback_total`. `images`, `audio` and `videos` are always kept when they hold an array or a string, as prompt media; an object there, such as OpenAI chat's `audio` reply-voice settings, is dropped. The prompt text has two forms: a canonical key for prefix matching (`RoutingContext.PrefixText()`), and plain text (`routingCtx.Message`) for prompt-size estimates (VTC, `PromptTokens`, config-profile `promptTokensGte`/`promptTokensLt`), logs, and KV-sync tokenization off the chat path. Because the plain text holds every prompt field, these estimates count more than the conversation: the text of `system`, `instructions`, role names and, while `AIBRIX_PREFIX_CACHE_INCLUDE_TOOLS` is on, every string in the `tools`/`functions` definitions. A request with large tool schemas estimates noticeably more prompt tokens than with the per-API extraction this replaced, which counted the message text only, so review VTC and `promptTokensGte`/`promptTokensLt` thresholds set against the old estimates. `RoutingContext.PromptLength`, which the SLO queue, in-flight tracking and PD routing read, counts the same text. | [util/routing_text.go](util/routing_text.go) |
+| `AIBRIX_PREFIX_CACHE_ROUTING_TRAILING_FIELDS` | string | `query,documents,messages,input,prompt,contents,state,questions,items` | Comma-separated top-level fields placed last in the prompt text, in this order: the parts an engine renders ahead of the conversation (a rerank query before its documents, chat documents before the messages, as RAG templates place them), then the conversation fields that grow with every turn, then the parts an engine renders after them. The last field is left open in the key, so a later turn of a conversation extends the key of an earlier one. | [util/routing_text.go](util/routing_text.go) |
+| `AIBRIX_PREFIX_CACHE_ROUTING_IGNORED_FIELDS` | string | `(empty)` | Comma-separated top-level fields left out of the prompt text even when a prompt, trailing or media list would keep them. Unlisted fields are already dropped, so the default is empty. For this and the other two field lists, an unset or empty value keeps the default: a list can be replaced, not cleared. Requests whose JSON body gives no prompt text are counted by `aibrix_prefix_cache_routing_text_fallback_total`; multipart uploads are not. | [util/routing_text.go](util/routing_text.go) |
+| `AIBRIX_PREFIX_CACHE_MEDIA_WEIGHT_IMAGE`, `AIBRIX_PREFIX_CACHE_MEDIA_WEIGHT_AUDIO`, `AIBRIX_PREFIX_CACHE_MEDIA_WEIGHT_VIDEO` | float | `0.90` for all three | Share of the prefix-cache match score one `image_url`, `audio_url` or `video_url` chat part takes when it is the request's only media, in `[0, 0.95]`. A weighted part is matched as a unit by its type, normalized URL, other members and the request's `mm_processor_kwargs` and `media_io_kwargs` for its modality, and credited only when all of it matches. Unset or empty values keep the defaults. `0` matches that part type as text; set all three to `0` to disable media weighting. Malformed, negative or non-finite values are `0`; values above `0.95` are capped. Applies to `prefix-cache` with a local tokenizer only. | [util/media_url.go](util/media_url.go) |
+| `AIBRIX_PREFIX_CACHE_MEDIA_URL_SORT_QUERY` | bool | `true` | Sort the query parameters of a weighted media URL by name before matching. | [util/media_url.go](util/media_url.go) |
+| `AIBRIX_PREFIX_CACHE_MEDIA_URL_DROP_QUERY` | bool | `false` | Drop the whole query string of a weighted media URL before matching. Merges URLs whose query selects different content. | [util/media_url.go](util/media_url.go) |
 | `AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER` | bool | `false` | Use a remote HTTP tokenizer service instead of the local tokenizer. Requires `AIBRIX_PREFIX_CACHE_TOKENIZER_TYPE=remote`. | [algorithms/prefixcache/router.go](algorithms/prefixcache/router.go) |
 | `AIBRIX_PREFIX_CACHE_KV_EVENT_SYNC_ENABLED` | bool | `false` | Enable KV cache event synchronization across gateway replicas. When `true`, also requires `AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER=true`. | [algorithms/prefixcache/router.go](algorithms/prefixcache/router.go) |
 | `AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT` | string | `""` | Optional fixed remote tokenizer endpoint URL (e.g. a Service in front of the inference pods) that every model's tokenizer uses, taking precedence over per-pod discovery. Global: only set when all models share one tokenizer endpoint. | [pkg/constants/kv_event_sync.go](../../constants/kv_event_sync.go) |
+| `AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENGINE` | string | `""` | Tokenize API protocol (`vllm` or `sglang`, case-insensitive) used with `AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT` and per-model service endpoints. Unset values, or unrecognized values (logged with a warning), follow the engine label of the model's ready pods. | [pkg/constants/kv_event_sync.go](../../constants/kv_event_sync.go), [algorithms/prefixcache/router.go](algorithms/prefixcache/router.go), [algorithms/prefixcache/tokenizer_pool.go](algorithms/prefixcache/tokenizer_pool.go) |
 | `AIBRIX_PREFIX_CACHE_KV_EVENT_PUBLISH_ADDR` | string | `""` | ZMQ publish address for KV cache events. Used when KV event sync is enabled. | [pkg/constants/kv_event_sync.go](../../constants/kv_event_sync.go) |
 | `AIBRIX_PREFIX_CACHE_KV_EVENT_SUBSCRIBE_ADDRS` | string | `""` | ZMQ subscribe addresses for KV cache events (comma-separated). Used when KV event sync is enabled. | [pkg/constants/kv_event_sync.go](../../constants/kv_event_sync.go) |
 
@@ -247,8 +348,7 @@ directly, which for `prefix-cache` are the holders of the request's longest cach
 strategy that can estimate its score from memory (`types.CandidateScorer`) scores the scout
 without Redis: `prefix-cache` from its prefix index, `load-balance` and `least-request` from this
 gateway's own running counts plus the other gateways' counts from the remote running reader
-(`AIBRIX_REMOTE_RUNNING_READER_ENABLED=true`, default `1s` sweep of `aibrix:rrq:*`; or the gateway
-snapshot refreshed every 100 ms when the reader is disabled), and the `least-*` strategies from
+(default `1s` sweep of `aibrix:rrq:*`), and the `least-*` strategies from
 the scraped metrics they already read.
 These estimates are normalized and weighted exactly as the router blends its scores, the best
 `K/2` scouted pods are kept, ties broken at random, and the other slots go to pods drawn at random
@@ -276,7 +376,7 @@ kept RoleSet) and encoder preservation, and bounds `|P_cand| ≤ K` and `|D_cand
 downstream Redis `aibrix:rrq:*` reads and scoring stay `O(K)` (note: prefix-cache seeding still
 builds an eligible-prefill key set in `O(N_p)` so `MatchPrefix` can find holders across the fleet
 without leaking filtered or blacklisted pods). Any other strategy, such as `vtc-basic`,
-`session-affinity`, the queue router, `external`, `throughput` or `slo*`, keeps every ready
+`session-affinity`, the queue router, `external` or `slo*`, keeps every ready
 pod. It also does nothing when there are K ready pods or fewer. When a per-replica inflight cap is
 set, its saturation filter runs on the candidate set, not on every ready pod, so the capped
 deployment keeps the bounded read; if every candidate is at the cap, the request returns the usual
@@ -293,68 +393,34 @@ strategy has none (`random`, `power-of-two`), and `random_estimate_failed` when 
 estimates but none could be computed, which means the stage is running without its ranking, and
 `random_no_ranked_slot` when K = 1 leaves no slot to rank.
 
-By default when Redis is configured (`AIBRIX_REMOTE_RUNNING_READER_ENABLED=true`, #3442), the
-estimates and the `realtime_num_requests_running` gauge take the other gateways' counts from the
-`aibrix:rrq:*` hashes instead of from the gateway snapshot. A background reader selects every ready
-pod this gateway knows via `utils.FilterReadyPod` (ready, with IP, non-terminating, non-draining)
-once per `AIBRIX_REMOTE_RUNNING_READER_INTERVAL`. If there are pods to refresh, the sweep issues one
-`ZRANGEBYSCORE` for the live gateways and one `HGETALL` per selected pod that was not refreshed
-within the last half interval, in pipelines of 100. If all selected pods were refreshed recently,
-the sweep sends no Redis commands. The first sweep starts immediately. When the randomly chosen
-startup jitter is nonzero, the next sweep starts after half the interval plus that jitter. This
-staggers subsequent sweeps across gateways that start together. Each successful exact read on the
-request path refreshes the pods it read at no extra Redis command.
+When Redis is configured, a background reader supplies the other gateways' counts for the
+estimates and the `realtime_num_requests_running` gauge, read from the `aibrix:rrq:*` hashes.
 
-A pod's remote count is used for 3 × the interval from its last successful read (3 s at the default).
-Sweeps and regular metric collection both skip pods that cease to pass `utils.FilterReadyPod`. After
-a pod recovers to Ready with an expired entry, estimates and any emitted running-request gauge use
-the local count until a successful sweep or request-path exact read refreshes the entry. A sweep that
-runs out of its Redis budget retains the results from completed batches. The next sweep resumes at
-the first unattempted eligible pod after partial progress, or advances past a batch if there was no
-progress. Other gateways' fields
-are counted while their heartbeat is within the 3 s liveness window that the exact reads use, so
-when sweeps succeed a crashed gateway's counts stop being picked up by new sweeps within about 3 s
-plus one sweep interval (existing cached entries age out after 3 × the interval from their `readAt`
-if not overwritten). While `AIBRIX_REMOTE_RUNNING_READER_ENABLED=true`, the gateway snapshot sync
-still writes this gateway's `aibrix:pod:*` hashes (so gateways running with the flag off still read
-them during mixed-config rollouts and rollbacks; until those writes are removed in stage (c) of
-#3442, enabling the reader provides fresh remote counts rather than lower Redis write load at large
-fleet scale) while skipping its `SCAN` and cross-gateway
-`HGETALL` read phase. Because the snapshot read phase is skipped, `aibrix_gateway_snapshot_remote_keys`
-and `aibrix_gateway_snapshot_oldest_read_age_seconds` are not registered or emitted while the reader
-is enabled; monitor `aibrix_gateway_remote_running_reader_pods{state}` and
-`aibrix_gateway_remote_running_reader_oldest_read_age_seconds` instead. If
-`AIBRIX_REMOTE_RUNNING_READER_ENABLED` is unset or the empty string, the gateway uses the default
-(`true`). Otherwise the parser trims leading and trailing whitespace and matches values
-case-insensitively. To enable, use `true`/`1`/`t`/`yes`/`y`/`on`/`enabled`/`enable`. To disable
-(rolling back to the gateway snapshot read path), use
-`false`/`0`/`f`/`no`/`n`/`off`/`disabled`/`disable`. A whitespace-only value or an unrecognized
-spelling logs an error and disables the reader (fail-closed), which carries the same large-scale
-snapshot fallback behavior below. Check the startup log line
-`Initializing remote running reader` to confirm it is running.
-`aibrix_gateway_remote_running_reader_pods{state}` counts the pods selected as ready at sweep start
-that remain ready (`utils.FilterReadyPod`) at the end of the sweep by whether their count was read
-within the limit (`fresh`), longer ago (`stale`, not used) or never (`unread`), and
+Once per `AIBRIX_REMOTE_RUNNING_READER_INTERVAL` (default `1s`), it reads every ready pod this
+gateway knows (`utils.FilterReadyPod`): one `ZRANGEBYSCORE` for the live gateways, then one
+`HGETALL` per pod not refreshed within the last half interval, in pipelines of 100. If every pod
+was refreshed recently, the sweep sends no commands. The first sweep starts immediately, and later
+sweeps are staggered by a random startup jitter so that gateways starting together do not sweep
+together. Each exact read on the request path also refreshes the pods it read, with no extra command.
+
+A pod's remote count is used for 3 × the interval after it was read (3 s by default). After that
+(`stale`), or before the first read (`unread`), the estimates use this gateway's local count.
+`realtime_num_requests_running` then shows the local count for a `stale` pod and is not emitted for
+an `unread` pod. A sweep that runs out of time keeps the batches it finished, and the next sweep
+resumes where it stopped. Another gateway's count is included only while its heartbeat is within
+the 3 s liveness window, so a crashed gateway's counts stop being used within about 3 s plus one
+sweep interval.
+
+`aibrix_gateway_remote_running_reader_pods{state}` counts the pods that were ready at sweep start
+and still are at its end, by `fresh`, `stale` or `unread`.
 `aibrix_gateway_remote_running_reader_oldest_read_age_seconds` is the age of the least recently
-read one among them. A `stale` pod falls back to this gateway's local count in both the candidate
-estimates and the `realtime_num_requests_running` gauge; an `unread` pod falls back to the local
-count in the estimates and skips emission for `realtime_num_requests_running`, while fresh neighbors
-still include remote counts (making it appear lighter by the missing remote share). A sustained
-non-zero `stale` gauge means sweeps or exact reads are not reaching every pod within 3 × the
-interval (for example, an interval shorter than one fleet sweep or Redis instability).
-When `AIBRIX_REMOTE_RUNNING_READER_ENABLED` is disabled (`false`/`0`/`off`/`no`/`disabled`) at
-gateway startup, each published snapshot tick instead updates `aibrix_gateway_snapshot_remote_keys{state}`
-(`fresh`, `carried`, `stale` past the 1 s age limit) and
-`aibrix_gateway_snapshot_oldest_read_age_seconds` (at G=8, N >= 2000 fleet scale, snapshot sync may
-time out before publishing its first snapshot, in which case `GetPodsRunningRequestsApprox` falls
-back to local-only counts and `realtime_num_requests_running` skips emission until a snapshot is
-published).
+read of them. A sustained non-zero `stale` means sweeps are not reaching every pod within 3 × the
+interval (for example, an interval shorter than one fleet sweep, or Redis instability).
 
 | Variable | Type | Default | Description | Source |
 |---|---|---|---|---|
 | `AIBRIX_ROUTING_CANDIDATE_K` | int | `64` | Number of ready pods the gate and the router consider: the best half of a 4K-pod scout (plus prefix holders, or the whole ready set when 8K >= N) on the strategies' in-memory estimates, and half drawn at random. Evaluated per model, per request on routable pods (models with K or fewer routable pods bypass the stage unchanged; autoscaling across K switches paths mid-traffic, visible in `aibrix_routing_candidate_selections_total`). Set `0` to disable the candidate stage (opt-out). | [algorithms/candidates.go](algorithms/candidates.go) |
-| `AIBRIX_REMOTE_RUNNING_READER_ENABLED` | bool | `true` | Read the other gateways' running counts for the candidate stage's estimates and the `realtime_num_requests_running` gauge from `aibrix:rrq:*` instead of the gateway snapshot (skipping snapshot `SCAN`/reads while keeping `aibrix:pod:*` writes for mixed rollouts and rollbacks; until stage (c) removes those writes, this provides fresh remote counts rather than lower Redis write load at scale). Accepts the case-insensitive spellings above with surrounding whitespace trimmed; unset or empty uses the default (`true`). Set `false`/`0`/`off`/`no`/`disabled` to roll back to snapshot reads (note: at G=8, N >= 2000 fleet scale, snapshot sync may time out before publishing, falling back to local-only estimates and withholding `realtime_num_requests_running`). Invalid values, including whitespace-only values, log an error and fail closed to disabled (with the same large-scale local-only consequence). Needs Redis. Read at gateway startup. | [cache_remote_running_reader.go](../../cache/cache_remote_running_reader.go) |
-| `AIBRIX_REMOTE_RUNNING_READER_INTERVAL` | duration | `1s` | How often the reader sweeps known ready pods (`utils.FilterReadyPod`) when `AIBRIX_REMOTE_RUNNING_READER_ENABLED=true`; also each sweep's Redis-phase time budget. Clamped to a minimum of `100ms` (with a warning). Pods refreshed within the last half interval are skipped, and a pod's count is used for 3 × this interval after it was read. Read at gateway startup. | [cache_remote_running_reader.go](../../cache/cache_remote_running_reader.go) |
+| `AIBRIX_REMOTE_RUNNING_READER_INTERVAL` | duration | `1s` | How often the reader sweeps known ready pods (`utils.FilterReadyPod`) when Redis is configured; also each sweep's Redis-phase time budget. Clamped to a minimum of `100ms` (with a warning). Pods refreshed within the last half interval are skipped, and a pod's count is used for 3 × this interval after it was read. Read at gateway startup. | [cache_remote_running_reader.go](../../cache/cache_remote_running_reader.go) |
 
 It can also be set per request by the model config profile (`routingConfig.candidate.k`); see [Model Config Profile Overrides](#model-config-profile-overrides).
 
@@ -446,7 +512,7 @@ Scoring formula: `score = (fairnessWeight * normFairness + utilizationWeight * n
 | `AIBRIX_KV_CONNECTOR_TYPE` | string | `"shfs"` | KV cache transfer backend. Options: `shfs` (GPU shared memory), `nixl` (Neuron), `mooncake` (Mooncake). |
 | `AIBRIX_PREFILL_SCORE_POLICY` | string | `"prefix_cache"` | Strategy for selecting the prefill pod. Options: `prefix_cache`, `least_request`, `conductor`, `token_load`, `hybrid_cache_load`, or a weighted list of `prefix_cache` and `least_request`. |
 | `AIBRIX_DECODE_SCORE_POLICY` | string | `"load_balance"` | Strategy for selecting the decode pod. Options: `load_balance` (formerly `load_balancing`, still accepted), `least_request`, `conductor`, `token_load`, `cache_load`, or a weighted list of `load_balance`, `least_request`, `cache_load` and policies registered via `pd.RegisterDecodePolicy` (`conductor` and `token_load` cannot be listed). |
-| `AIBRIX_DECODE_PREFIX_AFFINITY` | bool | `false` | Credit the selected decode pod with the request's prefix hashes, alongside the prefill credit in the shared prefix index, so KV-aware decode affinity can prefer the pod already holding a session's prefix (issue #3696). Off by default; routing is unchanged unless enabled. The `cache_load` decode policy reads these credits and also turns the crediting on by itself, so the flag is only needed to credit ahead of selecting `cache_load`. With `AIBRIX_STATESYNC_ENABLED`, the credits replicate through the existing `prefixcache` sync. |
+| `AIBRIX_DECODE_PREFIX_AFFINITY` | bool | `false` | Credit the selected decode pod with the request's prefix hashes, alongside the prefill credit in the shared prefix index, so KV-aware decode affinity can prefer the pod already holding a session's prefix (issue #3696). Off by default; routing is unchanged unless enabled. The `cache_load` decode policy reads these credits and also turns the crediting on by itself, so the flag is only needed to credit ahead of selecting `cache_load`. With `AIBRIX_PREFIX_CACHE_SYNC_ENABLED`, the credits replicate through the existing prefix sync. |
 | `AIBRIX_DECODE_PREFIX_AFFINITY_WEIGHT` | float | `0.25` | How much a full decode prefix match discounts a pod's `cache_load` score: `score = runningReqs / maxRunningReqs + (1 - matchPct/100) * weight`. Range [0, 1]; 0 makes `cache_load` purely least-loaded. Pods above the load cap or with under 10% free KV get no match. |
 | `AIBRIX_DECODE_MIN_MATCH_PCT` | float | `10` | Decode-only floor for `cache_load`: a decode prefix match below this percentage counts as no match, so a small shared prefix cannot pull every session onto one pod. Range [0, 100]; 0 disables the floor. The effective `MinMatchPct` above 0 (`AIBRIX_MIN_MATCH_PCT`, also read by the prefill scorers, or a profile `minMatchPct`) takes precedence, so this is not fully independent of the prefill setting. An invalid value falls back to 10. |
 | `AIBRIX_TOKEN_LOAD_IMAGE_TOKENS` | int | `1024` | `token_load` prompt estimate: add this many tokens per image content part after excluding its URL or inline payload from the four-bytes-per-token body count. `0` disables the surcharge. Environment-only. |
@@ -456,6 +522,7 @@ Scoring formula: `score = (fairnessWeight * normFairness + utilizationWeight * n
 | `AIBRIX_DECODE_TOKEN_LOAD_OUTPUT_GROWTH` | bool | `true` | `token_load` decode policy only: add an estimate of the output generated so far (per-request decode rate × time since routing) to the decode score. `false` scores prompt tokens only. |
 | `AIBRIX_DECODE_TOKEN_LOAD_CAPACITY_AWARE` | bool | `true` | `token_load` decode policy only: multiply each decode pod's score by the candidates' mean KV capacity divided by the pod's own (`num_gpu_blocks` × `block_size` from vLLM's `vllm:cache_config_info`, or SGLang's `sglang:max_total_num_tokens`), so pods of different sizes are compared by how full they are. Unknown capacities count as the mean; with none known, or `false`, scores are token counts. |
 | `AIBRIX_TOKEN_LOAD_SHARED_LEDGER` | bool | `true` | `token_load` decode policy only, with Redis configured: share the decode ledger across gateway replicas, so each replica adds the other live replicas' charges to its decode score. `false` keeps the ledger local to each replica. |
+| `AIBRIX_TRT_SCHEDULE_STYLE` | string | `"context_first"` | TensorRT-LLM disaggregated serving schedule style. Options: `context_first`, `generation_first`. Unrecognized values log an info message and fall back to `context_first`. Environment-only. |
 
 The prefill/decode routing thresholds (`AIBRIX_PREFILL_*`, `AIBRIX_DECODE_*`, `AIBRIX_TOKEN_LOAD_*`, `AIBRIX_HYBRID_CACHE_LOAD_FACTOR`, `AIBRIX_MIN_MATCH_PCT`, `AIBRIX_PROMPT_LENGTH_BUCKETING`, `AIBRIX_BUCKET_SERVE`,
 `AIBRIX_BUCKET_SERVE_MODE`) can also be set per request by the model config profile
@@ -633,7 +700,7 @@ them without splitting or resizing that state for everyone:
 - `AIBRIX_ROUTER_MAX_CACHED_ALGORITHM_STRINGS`: bounds the process-wide routing string caches.
 - `AIBRIX_TOKEN_LOAD_MAX_SESSIONS`: bounds the (model, session) table of the token-load tracker, which the gateway shares across models.
 
-Variables without a `routingConfig` field (tokenizer endpoints, Redis and statesync settings, the
+Variables without a `routingConfig` field (tokenizer endpoints, Redis and prefix cache sync settings, the
 rate limiting switches, `AIBRIX_KV_CONNECTOR_TYPE`) stay environment-only as deployment-level
 settings.
 
@@ -650,6 +717,25 @@ The following variables have interdependencies that must be satisfied together:
   AIBRIX_PREFIX_CACHE_TOKENIZER_TYPE=remote
   ```
   `AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT` is optional; when set, it overrides per-pod discovery for all models.
+
+  Chat completions use the engine's chat-template tokenizer, and `/v1/completions` the engine's
+  tokenizer on the request's own `prompt`: the request fields the
+  engine's `/tokenize` takes are forwarded as the client sent them. vLLM also takes the
+  request's `add_special_tokens`; SGLang's `/v1/completions` does not, so it is not sent there. A token-id prompt is used as
+  given, and any other prompt that is not one string (such as a list of prompts) skips prefix
+  matching. If an attempt fails or the tokenizer cannot handle the request, the gateway skips
+  prefix matching and does not retry with plain prompt text. Other endpoints tokenize the plain
+  prompt text with the engine's tokenizer; if that fails, or the pool returned only its local
+  default tokenizer (for example, the remote endpoint is unavailable), the gateway likewise
+  skips prefix matching and does not reject the request. The standalone prefix-cache router selects the pod with the
+  fewest running requests; blended routing gets zero prefix-match scores and continues with
+  its other configured scorers. No speculative prefix entry is added for the failed attempt,
+  and later routing stages reuse the empty token result instead of retrying tokenization.
+  Each skipped request increments `aibrix_prefix_cache_tokenize_skipped_total`, labelled
+  `tokenizer_unsupported` (the pool returned its local default tokenizer), `invalid_request`
+  or `tokenize_error`.
+  Client cancellation and expired request deadlines still stop routing. Standard
+  (non-KV-sync) prefix-cache routing is unchanged and still returns a tokenizer error.
 
 - **Remote tokenizer pool** is initialized whenever `AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER=true`. The pool variables (`AIBRIX_VLLM_TOKENIZER_ENDPOINT_TEMPLATE`, `AIBRIX_TOKENIZER_*`, `AIBRIX_MAX_TOKENIZERS_PER_POOL`) all apply in that case.
 

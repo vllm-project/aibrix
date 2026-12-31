@@ -57,6 +57,10 @@ type InitOptions struct {
 	// RedisClient is required for KVSync and other features. Can be nil.
 	RedisClient *redis.Client
 
+	// RedisClients supplies shared and independent pools, including Sentinel discovery.
+	// Do not also supply RedisClient, which supports legacy direct clients only.
+	RedisClients *utils.RedisClients
+
 	// ModelRouterProvider is needed only by the gateway. Can be nil.
 	ModelRouterProvider ModelRouterProviderFunc
 
@@ -75,7 +79,7 @@ type InitOptions struct {
 	ModelListMaxAge time.Duration
 
 	// DiscoveryCheckInterval enables the gateway's periodic discovery check
-	// (see DiscoveryChecker) when positive. It applies only to Kubernetes
+	// (see discovery.Checker) when positive. It applies only to Kubernetes
 	// discovery; standalone mode has no API server to check.
 	DiscoveryCheckInterval time.Duration
 
@@ -173,6 +177,10 @@ type Store struct {
 	// podMetricsScheduling tracks queued or in-flight pod metrics jobs.
 	podMetricsScheduling utils.SyncMap[string, *podMetricsSchedulingState]
 
+	// nodeGPUTypes lazily resolves and caches standard GPU SKU labels from
+	// scheduled Kubernetes Nodes via least-privilege Nodes().Get(nodeName).
+	nodeGPUTypes *nodeGPUTypeResolver
+
 	// Sync prefix indexer - only created when KV sync is enabled
 	syncPrefixIndexer *syncindexer.SyncPrefixHashTable
 
@@ -182,8 +190,11 @@ type Store struct {
 	// Prometheus event queue
 	promqlJobs chan *Pod
 
-	// List of registered request trackers
-	requestTrackers []RequestTracker
+	// Copy-on-write list of registered request trackers: RegisterRequestTracker
+	// serializes mutations under requestTrackersMu while request hot paths read
+	// requestTrackers lock-free.
+	requestTrackersMu sync.Mutex
+	requestTrackers   atomic.Pointer[[]RequestTracker]
 
 	// List of registered pod lifecycle listeners (see PodLifecycleListener).
 	podLifecycleListeners []PodLifecycleListener
@@ -192,30 +203,10 @@ type Store struct {
 	// (see PodQuarantineChecker). Read by the metrics loops, set at startup.
 	podQuarantine atomic.Pointer[PodQuarantineChecker]
 
-	// gatewaySnapshotCache holds the last published snapshot of all gateway pod entries from
-	// Redis, keyed by Redis key → fields. Swapped atomically by initGatewaySnapshotSync; Load()
-	// returns map[string]map[string]string, the map the tick reads anyway, so storing it costs
-	// nothing. Production code reads gatewayRemoteRunning instead, which carries read times; this
-	// raw view is kept for tests and debugging until the snapshot sync is replaced (#3442).
-	gatewaySnapshotCache atomic.Value
-	// gatewayRemoteRunning holds, for each pod key, the requests_running that the other gateway
-	// instances reported in the latest snapshot, each with when it was read. It is
-	// derived from the same read as gatewaySnapshotCache when that is swapped, so
-	// GetPodsRunningRequestsApprox and syncRunningRequestsGlobally answer with one map lookup
-	// per pod instead of parsing every gateway's fields.
-	gatewayRemoteRunning atomic.Pointer[remoteRunningSnapshot]
-	// snapshotClock is the clock the snapshot sync stamps read times with and that
-	// GetPodsRunningRequestsApprox and syncRunningRequestsGlobally judge their age by. Nil means
-	// time.Now; tests set it, before starting the sync, to age counts without sleeping.
-	snapshotClock func() time.Time
-	// remoteRunningReader, when set, is where GetPodsRunningRequestsApprox and
-	// syncRunningRequestsGlobally take the other gateways' counts from instead of
-	// gatewayRemoteRunning, and what readPodsSharedRoutingState refreshes. Set once at startup
-	// when Redis is configured and AIBRIX_REMOTE_RUNNING_READER_ENABLED is enabled (default true, #3442).
+	// Tests override the clock to age remote counts without sleeping.
+	clock func() time.Time
+	// Initialized once when Redis is configured. Updated by sweeps and exact reads.
 	remoteRunningReader atomic.Pointer[remoteRunningReader]
-	// gatewaySnapshotErrorLog rate-limits the Error-level log of failing snapshot ticks. Nil
-	// means initGatewaySnapshotSync creates one; tests set it to capture lines.
-	gatewaySnapshotErrorLog *rateLimitedErrorLog
 
 	// modelReplicaEmitted tracks pods currently exported via model_replicas for stale-series cleanup.
 	modelReplicaEmitted utils.SyncMap[string, modelReplicaState]
@@ -236,6 +227,9 @@ type Store struct {
 	// Only the hygiene pass touches it, and runningRequestsHygieneBusy keeps that to one
 	// at a time, so it needs no lock.
 	runningRequestsDrift map[string]runningRequestsDriftState
+	// runningRequestsTTLRefreshedAt is when refreshInFlightPodHashTTLs last succeeded. Only
+	// the hygiene pass touches it.
+	runningRequestsTTLRefreshedAt time.Time
 	// runningRequestsClockOffsetMillis is (Redis server time - this process's local
 	// time), in milliseconds, as of the most recent successful liveness heartbeat.
 	// Every gateway instance stamps its heartbeat and computes liveness cutoffs from
@@ -273,17 +267,27 @@ func Get() (Cache, error) {
 //
 //	Store: Initialized cache store instance
 func New(redisClient *redis.Client, prometheusApi prometheusv1.API, modelRouterProvider ModelRouterProviderFunc) *Store {
+	clients, err := utils.NormalizeRedisClients(redisClient, nil)
+	if err != nil {
+		klog.ErrorS(err, "Cannot initialize cache Redis dependency")
+		return nil
+	}
+	return newStore(clients, prometheusApi, modelRouterProvider)
+}
+
+func newStore(clients *utils.RedisClients, prometheusApi prometheusv1.API, modelRouterProvider ModelRouterProviderFunc) *Store {
+	redisClient := clients.Shared()
 	podMetricsWorkerCount := loadPodMetricsWorkerCount()
 	podMetricsJobQueueSize := loadPodMetricsJobQueueSize(podMetricsWorkerCount)
 
 	var readRedisClient *redis.Client
 	if redisClient != nil {
-		readRedisClient = utils.NewRedisClientWithContextTimeout(redisClient.Options())
+		readRedisClient = clients.Derive(&utils.RedisClientSettings{Name: "routing-read", MaxRetries: redisClient.Options().MaxRetries, ContextTimeoutEnabled: true})
 	}
 	store = &Store{
 		initialized:           true,
 		redisClient:           redisClient,
-		admitRedisClient:      admitRunningRequestsClient(redisClient),
+		admitRedisClient:      admitRunningRequestsClient(clients),
 		readRedisClient:       readRedisClient,
 		prometheusApi:         prometheusApi,
 		enableTracing:         enableGPUOptimizerTracing,
@@ -464,14 +468,32 @@ func InitForTest() *Store {
 //
 //	*Store: Pointer to initialized store instance
 func InitWithOptions(config *rest.Config, stopCh <-chan struct{}, opts InitOptions) *Store {
+	result, err := InitWithOptionsChecked(config, stopCh, opts)
+	if err != nil {
+		klog.ErrorS(err, "Cannot initialize cache Redis dependency")
+		return nil
+	}
+	return result
+}
+
+// InitWithOptionsChecked validates Redis inputs before singleton initialization.
+// Invalid inputs do not consume once, so a corrected startup can initialize.
+func InitWithOptionsChecked(config *rest.Config, stopCh <-chan struct{}, opts InitOptions) (*Store, error) {
+	clients, err := utils.NormalizeRedisClients(opts.RedisClient, opts.RedisClients)
+	if err != nil {
+		return nil, fmt.Errorf("cache Redis initialization: %w", err)
+	}
+	opts.RedisClients = clients
+	opts.RedisClient = nil
 	once.Do(func() {
+		redisClient := clients.Shared()
 		// Log initialization based on configuration
 		service := serviceIdentity(opts)
 
 		klog.InfoS("initialize cache",
 			"service", service,
 			"enableKVSync", opts.EnableKVSync,
-			"hasRedisClient", opts.RedisClient != nil,
+			"hasRedisClient", redisClient != nil,
 			"hasModelRouterProvider", opts.ModelRouterProvider != nil,
 			"enableModelGPUProfileCaching", enableModelGPUProfileCaching,
 			"enableGPUOptimizerTracing", enableGPUOptimizerTracing)
@@ -483,7 +505,7 @@ func InitWithOptions(config *rest.Config, stopCh <-chan struct{}, opts InitOptio
 		}
 
 		// Create store with provided dependencies
-		store = New(opts.RedisClient, initPrometheusAPI(config), opts.ModelRouterProvider)
+		store = newStore(clients, initPrometheusAPI(config), opts.ModelRouterProvider)
 		store.disableModelClaimBindings = opts.DisableModelClaimPodBindings
 
 		// Initialize service discovery — all modes go through the Provider interface
@@ -508,6 +530,15 @@ func InitWithOptions(config *rest.Config, stopCh <-chan struct{}, opts InitOptio
 				klog.Fatalf("Model-list verification is unsupported by discovery provider %q", provider.Type())
 			}
 		}
+		if opts.IsGateway && config != nil {
+			if kubeClient, err := kubernetes.NewForConfig(config); err != nil {
+				klog.V(2).InfoS("Skipping node GPU SKU resolver: failed to create Kubernetes client", "err", err)
+			} else {
+				// Initialize before initDiscoveryProvider so initial informer pod
+				// callbacks see nodeGPUTypes without racing and prefetch GPU SKUs.
+				store.nodeGPUTypes = newNodeGPUTypeResolver(kubeClient, stopCh)
+			}
+		}
 		if err := initDiscoveryProvider(store, provider, stopCh); err != nil {
 			klog.Fatalf("Failed to initialize discovery provider: %v", err)
 		}
@@ -523,6 +554,9 @@ func InitWithOptions(config *rest.Config, stopCh <-chan struct{}, opts InitOptio
 			if err := initPodOutputRateCollector(store, prometheus.DefaultRegisterer, stopCh); err != nil {
 				klog.ErrorS(err, "Failed to register pod output rate collector")
 			}
+			if err := initReadyReplicasCollector(store, prometheus.DefaultRegisterer, stopCh); err != nil {
+				klog.ErrorS(err, "Failed to register ready replicas collector")
+			}
 		}
 		initMetricsCache(store, stopCh)
 
@@ -532,29 +566,20 @@ func InitWithOptions(config *rest.Config, stopCh <-chan struct{}, opts InitOptio
 		}
 
 		// Initialize trace cache if enabled and Redis is available
-		if store.enableTracing && opts.RedisClient != nil {
-			initTraceCache(opts.RedisClient, stopCh)
+		if store.enableTracing && redisClient != nil {
+			initTraceCache(redisClient, stopCh)
 		}
 
-		// Initialize gateway snapshot sync if Redis is available.
-		// Start the remote running reader first so snapshot sync sees whether it is active and
-		// skips its SCAN + cross-gateway read phase.
-		if opts.RedisClient != nil {
+		// Initialize remote running counts and liveness when Redis is available.
+		if redisClient != nil {
 			initRemoteRunningReader(store, stopCh)
-			klog.Info("Initializing gateway snapshot sync")
-			initGatewaySnapshotSync(store, stopCh)
-		}
-
-		// Initialize the real-time running-requests liveness heartbeat if Redis is
-		// available -- see cache_running_requests.go.
-		if opts.RedisClient != nil {
 			klog.Info("Initializing running-requests liveness heartbeat")
 			initRunningRequestsLiveness(store, stopCh)
 		}
 
 		// Initialize KV event sync if enabled
 		if opts.EnableKVSync {
-			if opts.RedisClient == nil {
+			if redisClient == nil {
 				klog.Fatalf("InitOptions: EnableKVSync is true but RedisClient is nil")
 			}
 			if err := store.initKVEventSync(); err != nil {
@@ -564,7 +589,7 @@ func InitWithOptions(config *rest.Config, stopCh <-chan struct{}, opts InitOptio
 		}
 	})
 
-	return store
+	return store, nil
 }
 
 // serviceIdentity returns the component identity implied by opts.
@@ -572,7 +597,7 @@ func serviceIdentity(opts InitOptions) string {
 	switch {
 	case opts.IsGateway:
 		return "gateway"
-	case opts.RedisClient != nil:
+	case opts.RedisClient != nil || opts.RedisClients.Shared() != nil:
 		return "metadata"
 	default:
 		return "controllers"
@@ -609,7 +634,7 @@ func initMetricsCache(store *Store, stopCh <-chan struct{}) {
 // discovery and returns it, or returns nil when the check is disabled or there
 // is no API server to check. Its metrics are registered only when it starts.
 func startDiscoveryChecker(store *Store, config *rest.Config, provider discovery.Provider, opts InitOptions,
-	reg prometheus.Registerer, stopCh <-chan struct{}) *DiscoveryChecker {
+	reg prometheus.Registerer, stopCh <-chan struct{}) *discovery.Checker {
 	if opts.DiscoveryCheckInterval <= 0 {
 		return nil
 	}
@@ -623,17 +648,17 @@ func startDiscoveryChecker(store *Store, config *rest.Config, provider discovery
 		klog.ErrorS(err, "Discovery check disabled: cannot create a Kubernetes client")
 		return nil
 	}
-	checkOpts := DiscoveryCheckOptions{
+	checkOpts := discovery.CheckOptions{
 		Interval:             opts.DiscoveryCheckInterval,
 		UnreachableThreshold: opts.DiscoveryUnreachableThreshold,
-		Reachability:         PodListReachability(client),
+		Reachability:         discovery.PodListReachability(client),
 		// Read once, before Run, bounded like a reachability check.
-		WatchResourceVersion: KubernetesWatchProgress(config, kubernetesProvider, opts.DiscoveryCheckInterval/2),
+		WatchResourceVersion: discovery.KubernetesWatchProgress(config, kubernetesProvider, opts.DiscoveryCheckInterval/2),
 	}
 	if health := store.modelListHealth; health != nil {
 		checkOpts.Consistency = health
 	}
-	checker, err := NewDiscoveryChecker(checkOpts)
+	checker, err := discovery.NewChecker(checkOpts)
 	if err != nil {
 		klog.ErrorS(err, "Discovery check disabled")
 		return nil

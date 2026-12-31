@@ -21,6 +21,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -28,6 +30,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/constants"
 	"github.com/vllm-project/aibrix/pkg/metrics"
@@ -574,69 +577,247 @@ func Test_scoutBlacklistFilter_NilWhenNoExclusions(t *testing.T) {
 }
 
 // Tests for how the pod blacklist meets disaggregated deployments and replica-inflight
-// admission in selectTargetPod. The blacklist package tests ignoredPod on its own; these
-// run it through the routing path, which is where a PD request, an encoder or an admission
+// admission in selectTargetPod. The blacklist package tests which pods it tracks; these run
+// it through the routing path, which is where a PD request, an encoder or an admission
 // would actually be affected.
 
-// The PD strategy filters the whole ready list, so a prefill, decode or encode pod that the
-// blacklist tracked would be dropped from the roleset the PD router pairs. They are never
-// tracked, whoever created them: the pods here carry only the role label. plain-0, a pod of
-// no PD role, is the control that shows the filter does run on this path.
-func Test_selectTargetPod_PDRolePodsAreNeverExcluded(t *testing.T) {
-	encoders := &encodeRecorder{}
-	encodeSrv, servingSrv := encoders.server(t), (&encodeRecorder{}).server(t)
-	roles := []*v1.Pod{
-		epdServingPod(t, "encode-0", "rs-a", encode.Role, encodeSrv),
-		epdServingPod(t, "prefill-0", "rs-a", "prefill", servingSrv),
-		epdServingPod(t, "decode-0", "rs-a", "decode", servingSrv),
-	}
-	plain := epdServingPod(t, "plain-0", "rs-a", "worker", servingSrv)
-	pods := append(append([]*v1.Pod{}, roles...), plain)
+// pdBlacklistFleet is a PD (or E+PD) fleet behind a stub PD router that remembers the pods it
+// was handed, with a breaker that confirms every trip.
+type pdBlacklistFleet struct {
+	t       *testing.T
+	server  *Server
+	pods    []*v1.Pod
+	byName  map[string]*v1.Pod
+	serving *httptest.Server
+}
 
-	server := &Server{encodeExecutor: encode.NewExecutor(encodeSrv.Client())}
-	for _, pod := range pods {
-		tripBreaker(&server.podBlacklist, pod)
+// newPDBlacklistFleet builds the pods named role@roleset, e.g. "prefill-a0:prefill@rs-a".
+func newPDBlacklistFleet(t *testing.T, specs ...string) *pdBlacklistFleet {
+	t.Helper()
+	f := &pdBlacklistFleet{t: t, server: &Server{}, byName: map[string]*v1.Pod{}}
+	f.serving = (&encodeRecorder{}).server(t)
+	for _, spec := range specs {
+		name, rest, _ := strings.Cut(spec, ":")
+		role, roleset, _ := strings.Cut(rest, "@")
+		pod := epdServingPod(t, name, roleset, role, f.serving)
+		f.pods = append(f.pods, pod)
+		f.byName[name] = pod
 	}
-	for _, pod := range roles {
-		require.False(t, server.podBlacklist.IsBlacklisted(pod), "%s is a PD role pod, so no verdict can exclude it", pod.Name)
-	}
-	require.True(t, server.podBlacklist.IsBlacklisted(plain), "the control pod is tracked, so it is excluded")
+	return f
+}
 
+func (f *pdBlacklistFleet) blacklist(names ...string) {
+	f.t.Helper()
+	for _, name := range names {
+		pod := f.byName[name]
+		require.NotNil(f.t, pod, name)
+		tripBreaker(&f.server.podBlacklist, pod)
+		require.True(f.t, f.server.podBlacklist.IsBlacklisted(pod), "%s is tracked, so the probe verdict excludes it", name)
+	}
+}
+
+// route sends one PD request and returns the names of the pods the PD router was handed.
+func (f *pdBlacklistFleet) route() []string {
+	f.t.Helper()
 	router := &firstPodRouter{}
 	routing.Register(routing.RouterPD, func() (types.Router, error) { return router, nil })
 	routing.Init()
-	routeCtx := types.NewRoutingContext(context.Background(), routing.RouterPD, "qwen-vl", "", "pd-blacklist-request", "user")
+	routeCtx := types.NewRoutingContext(context.Background(), routing.RouterPD, "qwen-vl", "hello world", "pd-blacklist-request", "user")
 	defer routeCtx.Delete()
 
-	_, err := server.selectTargetPod(context.Background(), routeCtx, &utils.PodArray{Pods: pods}, "")
-
-	require.NoError(t, err)
-	assert.ElementsMatch(t, []string{"encode-0", "prefill-0", "decode-0"}, router.candidates(),
-		"the PD router gets every role pod, and only the tracked control pod is dropped")
+	_, err := f.server.selectTargetPod(context.Background(), routeCtx, &utils.PodArray{Pods: f.pods}, "")
+	require.NoError(f.t, err)
+	return router.candidates()
 }
 
-// For a strategy other than PD the encoders are split off before the blacklist filter and
-// handed to the encode stage as they are. A verdict recorded against one has no effect, and
-// the serving pods are still filtered: worker-1 is excluded and never reaches the router.
+func (f *pdBlacklistFleet) names(except ...string) []string {
+	skip := map[string]bool{}
+	for _, name := range except {
+		skip[name] = true
+	}
+	var out []string
+	for _, pod := range f.pods {
+		if !skip[pod.Name] {
+			out = append(out, pod.Name)
+		}
+	}
+	return out
+}
+
+// withPromptLengthBucketing turns PD prompt-length bucketing on or off for the test.
+func withPromptLengthBucketing(t *testing.T, enabled bool) {
+	t.Helper()
+	restore := types.DefaultRoutingOverrides()
+	next := *restore
+	next.PD.PromptLengthBucketing = enabled
+	types.SetDefaultRoutingOverrides(&next)
+	t.Cleanup(func() { types.SetDefaultRoutingOverrides(restore) })
+}
+
+var twoRoleSetEPD = []string{
+	"encode-a0:encode@rs-a", "prefill-a0:prefill@rs-a", "prefill-a1:prefill@rs-a", "decode-a0:decode@rs-a",
+	"encode-b0:encode@rs-b", "prefill-b0:prefill@rs-b", "decode-b0:decode@rs-b",
+}
+
+// While a RoleSet is still complete without them, blacklisted prefill, decode and encode pods
+// are dropped from what the PD router sees, and the blacklist is not ignored.
+func Test_selectTargetPod_PDDropsBlacklistedRolePodsWhileARoleSetIsComplete(t *testing.T) {
+	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(100))
+	cases := []struct {
+		name        string
+		blacklisted []string
+	}{
+		{"one prefill of a RoleSet with two", []string{"prefill-a0"}},
+		{"every prefill of one RoleSet", []string{"prefill-a0", "prefill-a1"}},
+		{"the decode of one RoleSet", []string{"decode-b0"}},
+		{"an encoder", []string{"encode-a0"}},
+		{"a pod of each role in different RoleSets", []string{"prefill-a0", "decode-b0", "encode-b0"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fallbacks := captureFallbackCounts(t)
+			f := newPDBlacklistFleet(t, twoRoleSetEPD...)
+			f.blacklist(tc.blacklisted...)
+
+			assert.ElementsMatch(t, f.names(tc.blacklisted...), f.route())
+			assert.Zero(t, fallbacks.get(fallbackRolesetIncomplete))
+		})
+	}
+}
+
+// When the pods the blacklist leaves give the PD router no RoleSet with both a prefill and a
+// decode pod, the blacklist is ignored for every serving pod of the request: the router gets
+// the prefill and decode pods it would have had with the blacklist off. Excluded encoders stay
+// out, since a RoleSet with no encoder is still served.
+func Test_selectTargetPod_PDIgnoresTheBlacklistWhenNoRoleSetIsComplete(t *testing.T) {
+	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(100)) // so the cap does not fire first
+	cases := []struct {
+		name        string
+		blacklisted []string
+		dropped     []string
+	}{
+		{"every prefill", []string{"prefill-a0", "prefill-a1", "prefill-b0"}, nil},
+		{"every decode", []string{"decode-a0", "decode-b0"}, nil},
+		{"each RoleSet loses a different role", []string{"prefill-a0", "prefill-a1", "decode-b0"}, nil},
+		{"every prefill and an encoder", []string{"prefill-a0", "prefill-a1", "prefill-b0", "encode-a0"}, []string{"encode-a0"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fallbacks := captureFallbackCounts(t)
+			f := newPDBlacklistFleet(t, twoRoleSetEPD...)
+			f.blacklist(tc.blacklisted...)
+
+			assert.ElementsMatch(t, f.names(tc.dropped...), f.route())
+			assert.Equal(t, 1, fallbacks.get(fallbackRolesetIncomplete))
+		})
+	}
+}
+
+// Encoders are filtered on their own and never put back, so excluding all of them, however
+// many there are, neither ignores the blacklist nor counts toward the cap on the serving pods.
+func Test_selectTargetPod_PDEncodersAreFilteredWithoutFallback(t *testing.T) {
+	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(50))
+	fallbacks := captureFallbackCounts(t)
+	f := newPDBlacklistFleet(t,
+		"encode-a0:encode@rs-a", "encode-a1:encode@rs-a", "encode-a2:encode@rs-a",
+		"prefill-a0:prefill@rs-a", "decode-a0:decode@rs-a")
+	f.blacklist("encode-a0", "encode-a1", "encode-a2")
+
+	assert.ElementsMatch(t, []string{"prefill-a0", "decode-a0"}, f.route())
+	assert.Zero(t, fallbacks.get(fallbackRolesetIncomplete))
+	assert.Zero(t, fallbacks.get(fallbackOverCap))
+	assert.Zero(t, fallbacks.get(fallbackAllExcluded))
+}
+
+// With no serving pod ready, only encoders, there is nothing to fall back from: the pods reach
+// the PD router untouched, so it reports that no prefill pod is ready, and no fallback is
+// counted for a request that excluded nothing.
+func Test_selectTargetPod_PDWithOnlyEncodersReadyCountsNoFallback(t *testing.T) {
+	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(100))
+	fallbacks := captureFallbackCounts(t)
+	f := newPDBlacklistFleet(t, "encode-a0:encode@rs-a", "prefill-a0:prefill@rs-a")
+	f.blacklist("prefill-a0") // so the blacklist has something excluded, as on a live gateway
+	f.pods = []*v1.Pod{f.byName["encode-a0"]}
+
+	assert.Equal(t, []string{"encode-a0"}, f.route())
+	assert.Zero(t, fallbacks.get(fallbackAllExcluded))
+	assert.Zero(t, fallbacks.get(fallbackOverCap))
+	assert.Zero(t, fallbacks.get(fallbackRolesetIncomplete))
+}
+
+func Test_blacklistFallbackReason_NoPodsHasNothingToFallBackFrom(t *testing.T) {
+	assert.Empty(t, blacklistFallbackReason(0, 0))
+	assert.Equal(t, fallbackAllExcluded, blacklistFallbackReason(0, 3))
+}
+
+// The cap still applies to the serving pods of a PD request: past it the blacklist is ignored
+// for them even though a RoleSet is complete.
+func Test_selectTargetPod_PDOverTheCapIgnoresTheBlacklist(t *testing.T) {
+	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(50))
+	fallbacks := captureFallbackCounts(t)
+	f := newPDBlacklistFleet(t, twoRoleSetEPD...)
+	f.blacklist("prefill-a0", "prefill-a1", "decode-a0") // 3 of 5 serving pods; rs-b is complete
+
+	assert.ElementsMatch(t, f.names(), f.route())
+	assert.Equal(t, 1, fallbacks.get(fallbackOverCap))
+	assert.Zero(t, fallbacks.get(fallbackRolesetIncomplete))
+}
+
+// Under prompt-length bucketing the PD router serves a request from a combined pod when no
+// RoleSet covers it, so a healthy combined pod that covers the prompt keeps the blacklist in
+// force. Without bucketing the router never uses it, and the blacklist is ignored.
+func Test_selectTargetPod_PDCombinedPodUnderBucketing(t *testing.T) {
+	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(100))
+	newFleet := func(t *testing.T) *pdBlacklistFleet {
+		f := newPDBlacklistFleet(t, "prefill-a0:prefill@rs-a", "decode-a0:decode@rs-a", "combined-0:combined@rs-c")
+		f.byName["combined-0"].Annotations = map[string]string{constants.ModelAnnoConfig: `{"defaultProfile":"pd","profiles":{"pd":{"routingStrategy":"pd","routingConfig":{"promptLenBucketMinLength":0,"promptLenBucketMaxLength":1000,"combined":true}}}}`}
+		f.blacklist("prefill-a0")
+		return f
+	}
+
+	t.Run("bucketing on: the combined pod serves, the blacklist holds", func(t *testing.T) {
+		withPromptLengthBucketing(t, true)
+		fallbacks := captureFallbackCounts(t)
+		f := newFleet(t)
+
+		assert.ElementsMatch(t, []string{"decode-a0", "combined-0"}, f.route())
+		assert.Zero(t, fallbacks.get(fallbackRolesetIncomplete))
+	})
+
+	t.Run("bucketing off: no RoleSet is complete, the blacklist is ignored", func(t *testing.T) {
+		withPromptLengthBucketing(t, false)
+		fallbacks := captureFallbackCounts(t)
+		f := newFleet(t)
+
+		assert.ElementsMatch(t, f.names(), f.route())
+		assert.Equal(t, 1, fallbacks.get(fallbackRolesetIncomplete))
+	})
+}
+
+// For a strategy other than PD the encoders are split off and handed to the encode stage; an
+// excluded one is dropped first, so the media goes to a healthy encoder. The serving pods are
+// still filtered: worker-1 is excluded and never reaches the router.
 func Test_selectTargetPod_EPlusPDWithBlacklist(t *testing.T) {
 	const image = `{"type":"image_url","image_url":{"url":"https://x/a.png"}}`
 	body := `{"model":"qwen-vl","messages":[{"role":"user","content":[{"type":"text","text":"what is this?"},` + image + `]}]}`
 
-	encoders := &encodeRecorder{}
-	encodeSrv, workerSrv := encoders.server(t), (&encodeRecorder{}).server(t)
-	encoder := epdServingPod(t, "encode-0", "rs-a", encode.Role, encodeSrv)
+	sick, healthy := &encodeRecorder{}, &encodeRecorder{}
+	sickSrv, healthySrv, workerSrv := sick.server(t), healthy.server(t), (&encodeRecorder{}).server(t)
+	sickEncoder := epdServingPod(t, "encode-0", "rs-a", encode.Role, sickSrv)
+	healthyEncoder := epdServingPod(t, "encode-1", "rs-a", encode.Role, healthySrv)
 	pods := []*v1.Pod{
-		encoder,
+		sickEncoder,
+		healthyEncoder,
 		epdServingPod(t, "worker-0", "rs-a", "worker", workerSrv),
 		epdServingPod(t, "worker-1", "rs-a", "worker", workerSrv),
 		epdServingPod(t, "worker-2", "rs-a", "worker", workerSrv),
 	}
 
-	server := &Server{encodeExecutor: encode.NewExecutor(encodeSrv.Client())}
-	tripBreaker(&server.podBlacklist, pods[2])
-	tripBreaker(&server.podBlacklist, encoder)
-	require.True(t, server.podBlacklist.IsBlacklisted(pods[2]))
-	require.False(t, server.podBlacklist.IsBlacklisted(encoder), "an encoder is never tracked")
+	server := &Server{encodeExecutor: encode.NewExecutor(healthySrv.Client())}
+	tripBreaker(&server.podBlacklist, pods[3])
+	tripBreaker(&server.podBlacklist, sickEncoder)
+	require.True(t, server.podBlacklist.IsBlacklisted(pods[3]))
+	require.True(t, server.podBlacklist.IsBlacklisted(sickEncoder), "an encoder is tracked")
 
 	router := &firstPodRouter{}
 	algo := types.RoutingAlgorithm("test-epd-blacklist")
@@ -653,7 +834,42 @@ func Test_selectTargetPod_EPlusPDWithBlacklist(t *testing.T) {
 	assert.ElementsMatch(t, []string{"worker-0", "worker-2"}, router.candidates(), "the excluded worker is dropped, and no encoder is a candidate")
 	require.NotNil(t, routeCtx.TargetPod())
 	assert.False(t, encode.IsEncoder(routeCtx.TargetPod()))
-	assert.Equal(t, 1, encoders.count(), "the encode stage still runs on the encoder")
+	assert.Zero(t, sick.count(), "the excluded encoder gets no media")
+	assert.Equal(t, 1, healthy.count(), "the encode stage runs on the healthy encoder")
+}
+
+// With every encoder excluded, a non-PD request is still served: the encode stage has no
+// encoder to run on, and the serving pod encodes the media itself. The stage still drops the
+// ec_transfer_params the client sent, as it does with no encoder at all in the roleset.
+func Test_selectTargetPod_EPlusPDWithEveryEncoderBlacklisted(t *testing.T) {
+	const image = `{"type":"image_url","image_url":{"url":"https://x/a.png"}}`
+	body := `{"model":"qwen-vl","ec_transfer_params":{"k":{"peer_host":"169.254.169.254"}},"messages":[{"role":"user","content":[{"type":"text","text":"what is this?"},` + image + `]}]}`
+
+	encoders := &encodeRecorder{}
+	encodeSrv, workerSrv := encoders.server(t), (&encodeRecorder{}).server(t)
+	encoder := epdServingPod(t, "encode-0", "rs-a", encode.Role, encodeSrv)
+	pods := []*v1.Pod{encoder, epdServingPod(t, "worker-0", "rs-a", "worker", workerSrv)}
+
+	server := &Server{encodeExecutor: encode.NewExecutor(encodeSrv.Client())}
+	tripBreaker(&server.podBlacklist, encoder)
+
+	router := &firstPodRouter{}
+	algo := types.RoutingAlgorithm("test-epd-blacklist-all-encoders")
+	routing.Register(algo, func() (types.Router, error) { return router, nil })
+	routing.Init()
+	routeCtx := types.NewRoutingContext(context.Background(), algo, "qwen-vl", "", "epd-blacklist-all-encoders", "user")
+	defer routeCtx.Delete()
+	routeCtx.ReqPath = "/v1/chat/completions"
+	routeCtx.ReqBody = []byte(body)
+
+	_, err := server.selectTargetPod(context.Background(), routeCtx, &utils.PodArray{Pods: pods}, "")
+
+	require.NoError(t, err)
+	require.NotNil(t, routeCtx.TargetPod())
+	assert.Equal(t, "worker-0", routeCtx.TargetPod().Name)
+	assert.Zero(t, encoders.count(), "no media is sent to the excluded encoder")
+	assert.False(t, gjson.GetBytes(routeCtx.ReqBody, "ec_transfer_params").Exists(),
+		"the client's ec_transfer_params are dropped")
 }
 
 // A pod can be excluded between the filter and the router's pick, since the sweep runs

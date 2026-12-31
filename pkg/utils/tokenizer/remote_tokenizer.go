@@ -76,10 +76,11 @@ func (t *remoteTokenizerImpl) TokenizeInputTextWithContext(ctx context.Context, 
 		}
 	}
 
+	addSpecialTokens := t.config.AddSpecialTokens
 	input := TokenizeInput{
 		Type:             CompletionInput,
 		Text:             text,
-		AddSpecialTokens: t.config.AddSpecialTokens,
+		AddSpecialTokens: &addSpecialTokens,
 	}
 
 	result, err := t.TokenizeWithOptions(ctx, input)
@@ -189,10 +190,11 @@ func (t *remoteTokenizerImpl) IsHealthy(ctx context.Context) bool {
 	// Use empty string for minimal health check
 	// With add_special_tokens=false, this returns {"tokens": [], "count": 0}
 	// This approach minimizes processing overhead while still validating service responsiveness
+	addSpecialTokens := false
 	testInput := TokenizeInput{
 		Type:             CompletionInput,
 		Text:             "",
-		AddSpecialTokens: false,
+		AddSpecialTokens: &addSpecialTokens,
 	}
 
 	_, err := t.TokenizeWithOptions(ctx, testInput)

@@ -53,6 +53,9 @@ METRIC_METADATA_BATCH_JOBDRIVER_REQUEST_COMPLETED = (
     "metadata.batch.driver.request.completed"
 )
 
+# Reconciled count of unfinished batch jobs, tagged by state and template metadata.
+METRIC_METADATA_BATCH_JOB_RUNNING = "metadata.batch.job.running"
+
 # Count of failed batch requests as they finish in the driver, tagged by failure code.
 METRIC_METADATA_BATCH_JOBDRIVER_REQUEST_FAILURE = (
     "metadata.batch.driver.request.failure"
@@ -132,6 +135,10 @@ METRIC_METADATA_JSON_TELEMETRY_EXCEPTION_COUNT = (
     "metadata.json.telemetry.exception_count"
 )
 METRIC_METADATA_JSON_TELEMETRY_SUMMARY = "metadata.json.telemetry.summary"
+
+# Structured metadata event-loop lag telemetry family.
+METRIC_METADATA_LOOP_LAG_TELEMETRY = "metadata.loop.lag.telemetry"
+METRIC_METADATA_LOOP_LAG_TELEMETRY_SUMMARY = "metadata.loop.lag.telemetry.summary"
 
 # Structured metric emission telemetry family.
 METRIC_METADATA_METRICS_EMIT_TELEMETRY_SUMMARY = "metadata.metrics.emit.summary"

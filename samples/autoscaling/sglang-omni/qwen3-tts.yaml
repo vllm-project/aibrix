@@ -1,0 +1,74 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: qwen3-tts
+  labels:
+    model.aibrix.ai/name: qwen3-tts
+    model.aibrix.ai/port: "8000"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      model.aibrix.ai/name: qwen3-tts
+  template:
+    metadata:
+      labels:
+        model.aibrix.ai/name: qwen3-tts
+        model.aibrix.ai/port: "8000"
+        model.aibrix.ai/engine: sglang-omni
+    spec:
+      containers:
+        - name: sglang-omni
+          image: sglang-omni:de9722c4
+          args:
+            - bash
+            - -ec
+            - |
+              model_path="$(hf download --quiet "$MODEL_ID" --revision "$MODEL_REVISION")"
+              exec sgl-omni serve \
+                --model-path "$model_path" \
+                --model-name qwen3-tts \
+                --config /opt/sglang-omni/examples/configs/qwen3_tts_0_6b_customvoice.yaml \
+                --host 0.0.0.0 --port 8000 \
+                --tts_engine.engine.enable_metrics=true \
+                --tts_engine.engine.max_running_requests=1
+          env:
+            - name: MODEL_ID
+              value: Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice
+            - name: MODEL_REVISION
+              value: "85e237c12c027371202489a0ec509ded67b5e4b5"
+          ports:
+            - name: http
+              containerPort: 8000
+          resources:
+            limits:
+              nvidia.com/gpu: "1"
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            failureThreshold: 180
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+          volumeMounts:
+            - name: shm
+              mountPath: /dev/shm
+      volumes:
+        - name: shm
+          emptyDir:
+            medium: Memory
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: qwen3-tts
+spec:
+  selector:
+    model.aibrix.ai/name: qwen3-tts
+  ports:
+    - name: serve
+      port: 8000
+      targetPort: http

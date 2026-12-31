@@ -17,7 +17,6 @@ limitations under the License.
 package router
 
 import (
-	"context"
 	"strings"
 	"testing"
 	"time"
@@ -233,11 +232,11 @@ func TestDecodePrefixAffinity_CreditsAreEnqueuedAndDroppedAsOneJob(t *testing.T)
 }
 
 // The updater applies both pods of one job to the shared table in a single
-// AddPrefixPods pass: each block is marked dirty once, not twice, so the sync
-// delta does not double when the decode credit is on.
+// AddPrefixPods pass, and each pod is published to peers as its own update
+// carrying every block once.
 func TestDecodePrefixAffinity_UpdaterAppliesBothPodsInOnePass(t *testing.T) {
 	table := prefixcacheindexer.NewPrefixHashTable()
-	table.EnableDeltaSync()
+	table.EnableSync()
 	r := &pdRouter{
 		prefixCacheIndexer: table,
 		prefixUpdateCh:     make(chan prefixUpdateJob, 8),
@@ -254,8 +253,11 @@ func TestDecodePrefixAffinity_UpdaterAppliesBothPodsInOnePass(t *testing.T) {
 		return m["ns/p"] > 0 && m["ns/d"] > 0
 	}, 2*time.Second, 5*time.Millisecond)
 
-	delta, _, err := table.GetDeltaForSync(context.Background())
-	require.NoError(t, err)
-	assert.Len(t, delta, len(hashes),
-		"one pass marks each block dirty once, so the sync delta carries each block a single time")
+	updates := table.DrainUpdates()
+	require.Len(t, updates, 2, "one update per credited pod")
+	assert.Equal(t, "ns/d", updates[0].Pod)
+	assert.Equal(t, "ns/p", updates[1].Pod)
+	for _, u := range updates {
+		assert.Equal(t, hashes, u.Hashes, "pod %s carries each block once, in chain order", u.Pod)
+	}
 }

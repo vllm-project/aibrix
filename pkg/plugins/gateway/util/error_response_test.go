@@ -20,9 +20,11 @@ limitations under the License.
 package util_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/bytedance/sonic"
+	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/stretchr/testify/assert"
 
@@ -263,6 +265,36 @@ func TestBuildErrorResponse(t *testing.T) {
 			} else {
 				assert.Nil(t, errObj["param"], "Param should be null")
 			}
+		})
+	}
+}
+
+// Envoy's ext_proc filter reads RawValue and ignores Value, so a Content-Type set
+// through Value reaches the client empty, and a missing one becomes text/plain.
+func TestErrorResponsesSetJSONContentType(t *testing.T) {
+	const badRequest = envoyTypePb.StatusCode_BadRequest
+	testCases := []struct {
+		name string
+		resp *extProcPb.ProcessingResponse
+	}{
+		{"GenerateErrorResponse", util.GenerateErrorResponse(badRequest, util.BuildEnvoyProxyHeaders(nil, "x-error", "true"), "bad", "", "")},
+		{"BuildErrorResponse", util.BuildErrorResponse(badRequest, "bad", "", "", "x-error", "true")},
+		{"BuildErrorResponseWithType", util.BuildErrorResponseWithType(badRequest, "bad", util.ErrorTypeApi, "", "", "x-error", "true")},
+		{"BuildErrorResponseWithBody", util.BuildErrorResponseWithBody(badRequest, `{}`, util.BuildEnvoyProxyHeaders(nil, "x-error", "true"))},
+	}
+
+	for _, tt := range testCases {
+		t.Run(tt.name, func(t *testing.T) {
+			got := map[string][]string{}
+			for _, h := range tt.resp.GetImmediateResponse().GetHeaders().GetSetHeaders() {
+				assert.Empty(t, h.GetHeader().GetValue(), "Envoy ignores Value")
+				key := strings.ToLower(h.GetHeader().GetKey())
+				got[key] = append(got[key], string(h.GetHeader().GetRawValue()))
+			}
+			assert.Equal(t, map[string][]string{
+				"content-type": {"application/json"},
+				"x-error":      {"true"},
+			}, got)
 		})
 	}
 }

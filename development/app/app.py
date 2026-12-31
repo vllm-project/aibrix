@@ -134,6 +134,23 @@ _elastic_ep_scaling_deadline = None
 
 ELASTIC_EP_SCALING_ERROR = "The model is currently scaling. Please try again later."
 
+# Persistent fault state set through /debug/fault, so an e2e test can make this
+# pod fail and leave it failing: GET /health answers health_status, and every
+# completion request answers request_status, until the fault is cleared. Unlike
+# the x-aibrix-mock-* request headers it needs no cooperation from the client,
+# so a gateway probe or a request the test did not send is failed too. The
+# readiness (/ready) and liveness routes are not affected, so Kubernetes keeps
+# the pod Ready and in the gateway's routable set.
+_persistent_fault_lock = threading.Lock()
+_persistent_fault = {"health_status": None, "request_status": None}
+PERSISTENT_FAULT_FIELDS = ("health_status", "request_status")
+PERSISTENT_FAULT_ERROR = "mock persistent failure injected"
+
+
+def _persistent_fault_status(field):
+    with _persistent_fault_lock:
+        return _persistent_fault[field]
+
 
 def _elastic_ep_scaling_active():
     with _elastic_ep_lock:
@@ -609,6 +626,26 @@ models = [
 ]
 
 
+# The name this pod serves its model under, like vLLM's --served-model-name. The
+# gateway's pod blacklist probe requires GET /v1/models to list the pod's
+# model.aibrix.ai/name, so a fixture the probe sweep runs against passes that
+# label here (through the downward API). Unset, the model list is unchanged.
+SERVED_MODEL_NAME = os.getenv("SERVED_MODEL_NAME", "")
+if SERVED_MODEL_NAME and all(model["id"] != SERVED_MODEL_NAME for model in models):
+    models.insert(
+        0,
+        {
+            "id": SERVED_MODEL_NAME,
+            "object": "model",
+            "created": 1715644056,
+            "owned_by": "vllm",
+            "root": SERVED_MODEL_NAME,
+            "parent": None,
+            "permission": [],
+        },
+    )
+
+
 # Note: this is to supress /metrics logs, gateway sends request to pods to scrape
 # the metrics and results in lots of meaningless requests that we do not want to log.
 def disable_endpoint_logs():
@@ -855,6 +892,16 @@ def _recorded_completion(path):
                         )
                     )
 
+                persistent_status = _persistent_fault_status("request_status")
+                if persistent_status is not None:
+                    return make_response(
+                        create_error_response(
+                            PERSISTENT_FAULT_ERROR,
+                            error_type="api_error",
+                            status_code=persistent_status,
+                        )
+                    )
+
                 if fault.delay_ms:
                     time.sleep(fault.delay_ms / 1000.0)
 
@@ -1043,6 +1090,45 @@ def debug_requests():
     return jsonify(request_recorder.query(request_id=request.args.get("request_id")))
 
 
+@app.route("/debug/fault", methods=["GET", "POST", "DELETE"])
+def debug_fault():
+    """Read, set or clear the pod's persistent fault.
+
+    POST {"health_status": 503, "request_status": 503} makes GET /health and
+    every completion request answer with those statuses until cleared. Each
+    field is optional and may be null to clear it alone; a status must be an
+    integer from 400 to 599. DELETE clears both.
+    """
+    if request.method == "DELETE":
+        with _persistent_fault_lock:
+            for field in PERSISTENT_FAULT_FIELDS:
+                _persistent_fault[field] = None
+            state = dict(_persistent_fault)
+        return jsonify(state), 200
+
+    if request.method == "POST":
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or not data:
+            return {"status": "error", "message": "No data provided"}, 400
+        unknown = sorted(set(data) - set(PERSISTENT_FAULT_FIELDS))
+        if unknown:
+            return {"status": "error", "message": f"unknown fields: {', '.join(unknown)}"}, 400
+        for field, value in data.items():
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int) or not 400 <= value <= 599:
+                return {
+                    "status": "error",
+                    "message": f"'{field}' must be an integer status from 400 to 599, or null",
+                }, 400
+        with _persistent_fault_lock:
+            _persistent_fault.update(data)
+
+    with _persistent_fault_lock:
+        state = dict(_persistent_fault)
+    return jsonify(state), 200
+
+
 # =============================================================================
 # ELASTIC EP ENDPOINTS
 # =============================================================================
@@ -1127,6 +1213,9 @@ def debug_elastic_ep():
 
 @app.route("/health", methods=["GET"])
 def health():
+    status = _persistent_fault_status("health_status")
+    if status is not None:
+        return {"status": "error", "message": PERSISTENT_FAULT_ERROR}, status
     return {"status": "ok"}, 200
 
 

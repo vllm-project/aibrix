@@ -39,6 +39,8 @@ var engineMeanGauges = map[string]bool{
 // mergeEngineSeries folds the per-engine series of each family into one series per
 // remaining label set, so the parsers that read one series per pod or per model see the
 // whole pod instead of a single engine. Families without an engine label are left as is.
+// Merged series may share values with the parsed ones until a second engine joins, so they
+// must not be mutated in place.
 func mergeEngineSeries(families map[string]*dto.MetricFamily) {
 	for name, family := range families {
 		family.Metric = mergeFamilyEngines(name, family)
@@ -46,6 +48,14 @@ func mergeEngineSeries(families map[string]*dto.MetricFamily) {
 }
 
 func mergeFamilyEngines(name string, family *dto.MetricFamily) []*dto.Metric {
+	// sumPodCounter validates each HTTP sample before summing across all labels.
+	if name == HTTPRequestTotal {
+		return family.Metric
+	}
+	return mergeByEngineLabel(name, family)
+}
+
+func mergeByEngineLabel(name string, family *dto.MetricFamily) []*dto.Metric {
 	switch family.GetType() {
 	case dto.MetricType_GAUGE, dto.MetricType_COUNTER, dto.MetricType_UNTYPED, dto.MetricType_HISTOGRAM:
 	default:
@@ -70,9 +80,13 @@ func mergeFamilyEngines(name string, family *dto.MetricFamily) []*dto.Metric {
 		i, ok := groups[key]
 		if !ok {
 			groups[key] = len(merged)
-			merged = append(merged, copyWithoutEngine(m))
+			merged = append(merged, withoutEngine(m))
 			engines = append(engines, 1)
 			continue
+		}
+		if engines[i] == 1 {
+			// merged[i] still shares its value with the parsed series, and addSeries writes into it.
+			copyValue(merged[i])
 		}
 		addSeries(merged[i], m)
 		engines[i]++
@@ -108,26 +122,33 @@ func labelKeyWithoutEngine(m *dto.Metric) string {
 	return strings.Join(pairs, "\x01")
 }
 
-// copyWithoutEngine copies m minus its engine label, so merging never writes into the
-// parsed series it started from.
-func copyWithoutEngine(m *dto.Metric) *dto.Metric {
-	out := &dto.Metric{}
+// withoutEngine returns a new series with m's labels minus engine. Its value is m's own,
+// shared with the parsed series, until copyValue replaces it: a series that is alone in
+// its group, such as every series of a one-engine pod, is never copied.
+func withoutEngine(m *dto.Metric) *dto.Metric {
+	out := &dto.Metric{Gauge: m.Gauge, Counter: m.Counter, Untyped: m.Untyped, Histogram: m.Histogram}
 	for _, l := range m.Label {
 		if l.GetName() != engineLabel {
 			out.Label = append(out.Label, l)
 		}
 	}
+	return out
+}
+
+// copyValue gives m a copy of its value, so merging never writes into the parsed series it
+// started from. A histogram without a sum gets 0, because addSeries reads that pointer.
+func copyValue(m *dto.Metric) {
 	if m.Gauge != nil {
 		v := m.Gauge.GetValue()
-		out.Gauge = &dto.Gauge{Value: &v}
+		m.Gauge = &dto.Gauge{Value: &v}
 	}
 	if m.Counter != nil {
 		v := m.Counter.GetValue()
-		out.Counter = &dto.Counter{Value: &v}
+		m.Counter = &dto.Counter{Value: &v}
 	}
 	if m.Untyped != nil {
 		v := m.Untyped.GetValue()
-		out.Untyped = &dto.Untyped{Value: &v}
+		m.Untyped = &dto.Untyped{Value: &v}
 	}
 	if m.Histogram != nil {
 		count, sum := m.Histogram.GetSampleCount(), m.Histogram.GetSampleSum()
@@ -136,9 +157,8 @@ func copyWithoutEngine(m *dto.Metric) *dto.Metric {
 			c, ub := b.GetCumulativeCount(), b.GetUpperBound()
 			h.Bucket = append(h.Bucket, &dto.Bucket{CumulativeCount: &c, UpperBound: &ub})
 		}
-		out.Histogram = h
+		m.Histogram = h
 	}
-	return out
 }
 
 func addSeries(dst, src *dto.Metric) {
@@ -166,4 +186,120 @@ func addSeries(dst, src *dto.Metric) {
 			b.CumulativeCount = &c
 		}
 	}
+}
+
+// Only these gauges describe the independent request/KV pools of DP-attention,
+// and gen_throughput the tokens each of those pools generates per second.
+// Other SGLang metrics can describe replicated work or different memory pools.
+func mergeSGLangDPSeries(families map[string]*dto.MetricFamily) {
+	capacity := families["sglang:max_total_num_tokens"]
+	pools := sglangDPPools(capacity, false)
+	for _, name := range []string{
+		"sglang:num_running_reqs", "sglang:num_queue_reqs",
+		"sglang:token_usage", "sglang:max_total_num_tokens",
+		"sglang:gen_throughput",
+	} {
+		family := families[name]
+		if family == nil || family.GetType() != dto.MetricType_GAUGE {
+			continue
+		}
+		groups := sglangDPPools(family, true)
+		keys := make([]string, 0, len(groups))
+		for key := range groups {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		var merged []*dto.Metric
+		for _, m := range family.Metric {
+			if rank, _ := GetLabelValueForKey(m, "dp_rank"); rank == "" || m.Gauge == nil {
+				merged = append(merged, m)
+			}
+		}
+		for _, key := range keys {
+			group := groups[key]
+			ranks := make([]string, 0, len(group))
+			for rank := range group {
+				ranks = append(ranks, rank)
+			}
+			sort.Strings(ranks)
+			value, weight := 0.0, 0.0
+			valid := true
+			for _, rank := range ranks {
+				m := group[rank]
+				if name == "sglang:token_usage" {
+					c := pools[sglangScopeKey(m, false)][rank]
+					if c == nil || c.Gauge.GetValue() <= 0 {
+						valid = false
+						break
+					}
+					value += m.Gauge.GetValue() * c.Gauge.GetValue()
+					weight += c.Gauge.GetValue()
+				} else {
+					value += m.Gauge.GetValue()
+				}
+			}
+			if !valid {
+				// Without a capacity for every pool, retain the original series
+				// rather than publishing an unjustified unweighted utilization.
+				for _, m := range family.Metric {
+					if rank, _ := GetLabelValueForKey(m, "dp_rank"); rank != "" && m.Gauge != nil && sglangScopeKey(m, true) == key {
+						merged = append(merged, m)
+					}
+				}
+				continue
+			}
+			if weight > 0 {
+				value /= weight
+			}
+			out := &dto.Metric{Gauge: &dto.Gauge{Value: &value}}
+			for _, label := range group[ranks[0]].Label {
+				if !sglangRankLabel(label.GetName()) {
+					out.Label = append(out.Label, label)
+				}
+			}
+			merged = append(merged, out)
+		}
+		family.Metric = merged
+	}
+}
+
+// TP/PP/EP observations of one DP rank are replicas, not additional pools.
+// Choose a stable representative when multiple observations are exposed.
+// Priority is retained as its own scope: totals and breakdowns are never added.
+func sglangDPPools(family *dto.MetricFamily, priority bool) map[string]map[string]*dto.Metric {
+	groups := make(map[string]map[string]*dto.Metric)
+	if family == nil || family.GetType() != dto.MetricType_GAUGE {
+		return groups
+	}
+	for _, m := range family.Metric {
+		rank, _ := GetLabelValueForKey(m, "dp_rank")
+		if rank == "" || m.Gauge == nil {
+			continue
+		}
+		key := sglangScopeKey(m, priority)
+		if groups[key] == nil {
+			groups[key] = make(map[string]*dto.Metric)
+		}
+		previous := groups[key][rank]
+		if previous == nil || labelKeyWithoutEngine(m) < labelKeyWithoutEngine(previous) {
+			groups[key][rank] = m
+		}
+	}
+	return groups
+}
+
+func sglangScopeKey(m *dto.Metric, priority bool) string {
+	pairs := make([]string, 0, len(m.Label))
+	for _, label := range m.Label {
+		name := label.GetName()
+		if !sglangRankLabel(name) && (priority || name != "priority") {
+			pairs = append(pairs, name+"\x00"+label.GetValue())
+		}
+	}
+	sort.Strings(pairs)
+	return strings.Join(pairs, "\x01")
+}
+
+func sglangRankLabel(name string) bool {
+	return name == "dp_rank" || name == "tp_rank" || name == "pp_rank" || name == "moe_ep_rank"
 }

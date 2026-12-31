@@ -30,7 +30,8 @@ var (
 	errTargetValueOutOfRange  = errors.New("must be representable as an HPA metric target")
 )
 
-const bytesPerMiB = int64(1024 * 1024)
+// BytesPerMiB converts a memory targetValue, which is in MiB, to bytes.
+const BytesPerMiB = int64(1024 * 1024)
 
 // ParseTargetValue parses the plain positive floating-point format shared by
 // PodAutoscaler admission, controller validation, and HPA generation.
@@ -59,7 +60,7 @@ func ParseHPATargetValue(value, targetMetric string) (float64, error) {
 	case "cpu":
 		inRange = roundedTarget <= math.MaxInt32
 	case "memory":
-		inRange = roundedTarget <= float64(math.MaxInt64/bytesPerMiB)
+		inRange = roundedTarget <= float64(math.MaxInt64/BytesPerMiB)
 	default:
 		// float64(math.MaxInt64) rounds to 2^63, which is already outside
 		// the int64 range, so use an exclusive upper bound here.

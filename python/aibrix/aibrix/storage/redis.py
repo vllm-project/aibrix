@@ -15,10 +15,11 @@
 import asyncio
 import time
 from functools import wraps
-from typing import BinaryIO, Optional, TextIO, Union
+from typing import Any, BinaryIO, Optional, TextIO, Union
 
 import aibrix.client.redis as redis
 from aibrix import envs
+from aibrix.logger import init_logger
 from aibrix.metadata.core.metrics.tracking import record_backend_operation
 from aibrix.storage.base import (
     PutObjectOptions,
@@ -26,9 +27,44 @@ from aibrix.storage.base import (
     StorageType,
 )
 from aibrix.storage.base2 import BaseStorage2
+from aibrix.storage.concurrency import gather_bounded
 from aibrix.storage.reader import Reader
 from aibrix.storage.types import StorageListOrdering
 from aibrix.storage.utils import ObjectMetadata
+
+logger = init_logger(__name__)
+
+# Members per grouped index command, so a huge batch cannot build a command
+# of unbounded size.
+_INDEX_REMOVAL_CHUNK = 500
+# Data deletes in flight. Keep in step with ``METASTORE_FANOUT_CONCURRENCY``,
+# which caps the read fan-out of the same finalize. Not imported: storage
+# must not depend on batch.
+_DELETE_FANOUT_CONCURRENCY = 128
+
+
+class _TrackedRedisPipelineProxy:
+    """Counts the commands a pipeline carries, not the pipeline itself.
+
+    Pipelining saves round trips, not work, so the counter must not read as
+    if the put got cheaper.
+    """
+
+    def __init__(self, pipeline: redis.RedisPipeline) -> None:
+        self._pipeline = pipeline
+
+    def __getattr__(self, name: str):
+        attr = getattr(self._pipeline, name)
+        # ``execute`` sends what is already queued; it is not a command.
+        if not callable(attr) or name == "execute":
+            return attr
+
+        @wraps(attr)
+        def _wrapped(*args, **kwargs):
+            record_backend_operation()
+            return attr(*args, **kwargs)
+
+        return _wrapped
 
 
 class _TrackedRedisClientProxy:
@@ -39,6 +75,14 @@ class _TrackedRedisClientProxy:
         attr = getattr(self._client, name)
         if not callable(attr):
             return attr
+
+        if name == "pipeline":
+
+            @wraps(attr)
+            def _pipeline(*args, **kwargs):
+                return _TrackedRedisPipelineProxy(attr(*args, **kwargs))
+
+            return _pipeline
 
         @wraps(attr)
         def _wrapped(*args, **kwargs):
@@ -227,57 +271,73 @@ class RedisStorage(BaseStorage2):
             redis_nx = options.set_if_not_exists
             redis_xx = options.set_if_exists
 
-        # Store the actual data with options
-        result = await redis_client.set(
-            storage_key,
-            data_bytes,
-            ex=redis_ex,
-            px=redis_px,
-            nx=redis_nx,
-            xx=redis_xx,
-        )
-
-        # Check if the SET operation succeeded
-        if result is None:
-            # Conditional SET failed (NX or XX condition not met)
-            return False
-
-        # Store canonical positive created_at timestamps. Listing direction is
-        # selected at read time via ZRANGE/ZREVRANGE based on StorageConfig.
-        # Use ZADD NX so first insert wins without a preceding ZSCORE, then
-        # fall back to reading the canonical global score only when a parent
-        # index needs to mirror it on overwrite.
+        # One await per command costs a thread hop and a loop wakeup, so
+        # everything that does not need an earlier reply shares a pipeline.
         timestamp = time.time()
-        global_timestamp_added = await redis_client.zadd(
-            self._prefixed_key("timestamps:all"), {storage_key: timestamp}, nx=True
-        )
+        global_index = self._prefixed_key("timestamps:all")
+        canonical_timestamp: Optional[float]
 
-        # If hierarchical, add to parent list and track timestamp
-        if parent_key is not None:
-            if global_timestamp_added == 0:
-                # Always rewrite the parent timestamp entry on put. ``SADD`` only
-                # proves the membership set already contains ``item_key``; it
-                # does not guarantee ``timestamps:{parent}`` still has the member
-                # or that it still carries the canonical created-at score from
-                # ``timestamps:all``. Re-applying the parent ZADD keeps the
-                # hierarchical ordering index aligned and repairs partial drift
-                # from interrupted writes or manual Redis changes.
-                existing_timestamp = await redis_client.zscore(
-                    self._prefixed_key("timestamps:all"), storage_key
-                )
-                if existing_timestamp is None:
-                    raise RuntimeError(
-                        f"Redis timestamps:all lost score for existing key {storage_key!r}"
-                    )
-                timestamp = float(existing_timestamp)
-            # Add item to parent list (only if not already present)
-            assert storage_parent_key is not None
-            await redis_client.sadd(f"{storage_parent_key}:index", item_key)
-            # Also track timestamp for hierarchical objects
-            await redis_client.zadd(
-                self._prefixed_key(f"timestamps:{parent_key}"),
-                {item_key: timestamp},
+        if redis_nx or redis_xx:
+            # A rejected NX/XX put must leave no index trace, so the SET
+            # gates them from a round trip of its own.
+            result = await redis_client.set(
+                storage_key,
+                data_bytes,
+                ex=redis_ex,
+                px=redis_px,
+                nx=redis_nx,
+                xx=redis_xx,
             )
+            if result is None:
+                # Conditional SET failed (NX or XX condition not met)
+                return False
+            if parent_key is None:
+                await redis_client.zadd(global_index, {storage_key: timestamp}, nx=True)
+                return True
+
+            def _queue_conditional_index(pipeline: redis.RedisPipeline) -> None:
+                assert storage_parent_key is not None
+                pipeline.zadd(global_index, {storage_key: timestamp}, nx=True)
+                pipeline.sadd(f"{storage_parent_key}:index", item_key)
+
+            index_results = await redis.run_pipeline(
+                redis_client, _queue_conditional_index
+            )
+            if index_results[0]:
+                canonical_timestamp = timestamp
+            else:
+                # A score was already there: the first insert wins.
+                canonical_timestamp = await redis_client.zscore(
+                    global_index, storage_key
+                )
+        else:
+            # An unconditional SET always succeeds, so the score read rides
+            # along: after ZADD NX it gives whichever score won.
+            def _queue_unconditional(pipeline: redis.RedisPipeline) -> None:
+                pipeline.set(storage_key, data_bytes, ex=redis_ex, px=redis_px)
+                pipeline.zadd(global_index, {storage_key: timestamp}, nx=True)
+                if parent_key is None:
+                    return
+                assert storage_parent_key is not None
+                pipeline.zscore(global_index, storage_key)
+                pipeline.sadd(f"{storage_parent_key}:index", item_key)
+
+            put_results = await redis.run_pipeline(redis_client, _queue_unconditional)
+            if parent_key is None:
+                return True
+            canonical_timestamp = put_results[2]
+
+        # Always rewrite the parent timestamp entry: SADD only proves the
+        # member set has the key, not that the parent zset has the score.
+        # Needs that score back first, so it stays its own round trip.
+        if canonical_timestamp is None:
+            raise RuntimeError(
+                f"Redis timestamps:all lost score for existing key {storage_key!r}"
+            )
+        await redis_client.zadd(
+            self._prefixed_key(f"timestamps:{parent_key}"),
+            {item_key: float(canonical_timestamp)},
+        )
 
         return True
 
@@ -347,6 +407,80 @@ class RedisStorage(BaseStorage2):
             await redis_client.zrem(
                 self._prefixed_key(f"timestamps:{parent_key}"), item_key
             )
+
+    async def delete_objects(self, keys: list[str]) -> None:
+        """Delete many objects, with the index cleanups grouped per parent.
+
+        ``delete_object`` costs three round trips per key (DEL, SREM, ZREM).
+        SREM and ZREM name one key and many members, so a batch collapses
+        into one of each per parent; the DEL stays per key, because a
+        multi-key DEL can be refused when the keys span slots. Order matches
+        ``delete_object``, data before indexes, so the inconsistency a reader
+        can see is the same in kind over a wider window.
+
+        Note that the backend-operation counter counts commands, so it drops
+        here by definition: a grouped SREM is one command, not one per member.
+        """
+        if not keys:
+            return
+        redis_client = await self._get_redis()
+        global_members: list[str] = []
+        members_by_parent: dict[str, list[str]] = {}
+        for key in keys:
+            parent_key, item_key = self._parse_hierarchical_key(key)
+            global_members.append(self._prefixed_key(key))
+            if parent_key is not None:
+                members_by_parent.setdefault(parent_key, []).append(item_key)
+
+        await gather_bounded(
+            [
+                lambda key=key: redis_client.delete(  # type: ignore[misc]
+                    self._prefixed_key(key)
+                )
+                for key in keys
+            ],
+            _DELETE_FANOUT_CONCURRENCY,
+        )
+
+        if global_members:
+            await self._remove_index_members(
+                redis_client.zrem,
+                self._prefixed_key("timestamps:all"),
+                global_members,
+            )
+        for parent_key, item_keys in members_by_parent.items():
+            storage_parent_key = self._prefixed_key(parent_key)
+            await self._remove_index_members(
+                redis_client.srem, f"{storage_parent_key}:index", item_keys
+            )
+            await self._remove_index_members(
+                redis_client.zrem,
+                self._prefixed_key(f"timestamps:{parent_key}"),
+                item_keys,
+            )
+
+    @staticmethod
+    async def _remove_index_members(remove: Any, name: str, members: list[str]) -> None:
+        """One command per chunk; one per member if a chunk fails.
+
+        A grouped command reports how many members it removed, not which, so
+        a failure has nothing to attribute itself to. Retrying member by
+        member raises what a per-key delete would have.
+        """
+        for start in range(0, len(members), _INDEX_REMOVAL_CHUNK):
+            chunk = members[start : start + _INDEX_REMOVAL_CHUNK]
+            try:
+                await remove(name, *chunk)
+                continue
+            except Exception as exc:
+                logger.warning(
+                    "Grouped index removal failed, retrying member by member",
+                    index=name,
+                    members=len(chunk),
+                    error=str(exc),
+                )  # type: ignore[call-arg]
+            for member in chunk:
+                await remove(name, member)
 
     async def list_objects(
         self,

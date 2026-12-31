@@ -81,7 +81,9 @@ func ParseMultiRouterConfig(routerStr string) (*MultiRouterConfig, error) {
 	// If multiple exclusive strategies are found, the first one encountered wins
 	for _, item := range items {
 		if isExclusiveStrategyName(item.Name) {
-			klog.V(4).Infof("Exclusive routing strategy '%s' found in multi-strategy config. Other strategies will be ignored.", item.Name)
+			if klog.V(4).Enabled() {
+				klog.V(4).Infof("Exclusive routing strategy '%s' found in multi-strategy config. Other strategies will be ignored.", item.Name)
+			}
 			return &MultiRouterConfig{Items: []RouterItem{{Name: item.Name, Coefficient: 1}}}, nil
 		}
 	}
@@ -392,7 +394,7 @@ func (m *multiStrategyRouter) Route(ctx *types.RoutingContext, readyPodList type
 	topPod := pods[0]
 	if len(pods) > 1 {
 		var err error
-		if topPod, _, err = m.scoreAndRank(ctx, readyPodList); err != nil {
+		if topPod, _, err = m.scoreAndRankSlice(ctx, readyPodList); err != nil {
 			return "", err
 		}
 	}
@@ -474,10 +476,23 @@ func (m *multiStrategyRouter) runPostRouteUpdates(ctx *types.RoutingContext, rea
 	}
 }
 
-// scoreAndRank calculates final scores for all pods and returns the winner
+// scoreAndRank exposes the per-pod scores by pointer for tests.
 func (m *multiStrategyRouter) scoreAndRank(ctx *types.RoutingContext, readyPodList types.PodList) (*v1.Pod, map[*v1.Pod]float64, error) {
+	winner, scores, err := m.scoreAndRankSlice(ctx, readyPodList)
+	if err != nil {
+		return nil, nil, err
+	}
+	byPod := make(map[*v1.Pod]float64, len(scores))
+	for i, pod := range readyPodList.All() {
+		byPod[pod] = scores[i]
+	}
+	return winner, byPod, nil
+}
+
+// scoreAndRankSlice returns the winner and the final scores in pod-list order.
+func (m *multiStrategyRouter) scoreAndRankSlice(ctx *types.RoutingContext, readyPodList types.PodList) (*v1.Pod, []float64, error) {
 	pods := readyPodList.All()
-	finalScores := make(map[*v1.Pod]float64)
+	finalScores := make([]float64, len(pods))
 	logEnabled := klog.V(4).Enabled()
 
 	// To collect diagnostic info for klog
@@ -521,7 +536,7 @@ func (m *multiStrategyRouter) scoreAndRank(ctx *types.RoutingContext, readyPodLi
 		weightFraction := float64(item.Coefficient) / totalWeight
 		for i, pod := range pods {
 			weightedScore := normScores[i] * weightFraction
-			finalScores[pod] += weightedScore
+			finalScores[i] += weightedScore
 
 			if logEnabled {
 				// Record diagnostic information for this pod and strategy
@@ -539,8 +554,8 @@ func (m *multiStrategyRouter) scoreAndRank(ctx *types.RoutingContext, readyPodLi
 	var topPods []*v1.Pod
 	maxScore := -1.0
 
-	for _, pod := range pods {
-		score := finalScores[pod]
+	for i, pod := range pods {
+		score := finalScores[i]
 		// handle floating point precision
 		if math.Abs(score-maxScore) < 1e-9 {
 			topPods = append(topPods, pod)
@@ -598,27 +613,50 @@ func (m *multiStrategyRouter) scoreAndRank(ctx *types.RoutingContext, readyPodLi
 
 	// 5. Log the routing decision and all candidate metrics to klog
 	if logEnabled {
-		c, cacheErr := cache.Get()
+		running := m.decisionLogRunningCounts(ctx, pods)
 		var logBuilder strings.Builder
 		fmt.Fprintf(&logBuilder, "Multi-strategy routing decision for request [%s]. Selected target pod: [%s]. Candidate pod details:\n", ctx.RequestID, winner.Name)
-		for _, pod := range pods {
+		for i, pod := range pods {
 			winnerFlag := " "
 			if pod.Name == winner.Name {
 				winnerFlag = "*"
 			}
 			outstandingStr := "N/A"
-			if cacheErr == nil {
-				if count, err := c.GetPodRunningRequests(pod.Name, pod.Namespace); err == nil {
-					outstandingStr = fmt.Sprintf("%d", count)
-				}
+			if count, ok := running[utils.GeneratePodKey(pod.Namespace, pod.Name)]; ok {
+				outstandingStr = fmt.Sprintf("%d", count)
 			}
 			fmt.Fprintf(&logBuilder, "  [%s] Pod: %-30s | FinalScore: %.4f | Outstanding: %-4s | Details: %s\n",
-				winnerFlag, pod.Name, finalScores[pod], outstandingStr, strings.Join(diags[pod].StrategyLog, ", "))
+				winnerFlag, pod.Name, finalScores[i], outstandingStr, strings.Join(diags[pod].StrategyLog, ", "))
 		}
 		klog.Info(logBuilder.String())
 	}
 
 	return winner, finalScores, nil
+}
+
+// decisionLogRunningCounts returns the running-request counts the V(4) decision log shows,
+// keyed by utils.GeneratePodKey: the decision's snapshot when it covers pods, so the log shows
+// what the scorers saw without a Redis call, and otherwise one batched read from the router's
+// cache, or the process-global one when the router has none. The log used to read each pod on
+// its own: one Redis round trip per candidate, in sequence, on every logged request. nil (every
+// count "N/A") when no cache can be read.
+func (m *multiStrategyRouter) decisionLogRunningCounts(ctx *types.RoutingContext, pods []*v1.Pod) map[string]int64 {
+	if counts, ok := ctx.CachedRunningRequests(pods); ok {
+		return counts
+	}
+	c := m.cache
+	if c == nil {
+		global, err := cache.Get()
+		if err != nil {
+			return nil
+		}
+		c = global
+	}
+	counts, err := c.GetPodsRunningRequests(pods)
+	if err != nil {
+		return nil
+	}
+	return counts
 }
 
 // tieBreakRunningCounts returns the running-request count of each tied pod, or nil when the
@@ -730,6 +768,7 @@ func NewRouterManagerWithCacheAndPrefixIndexer(c cache.Cache, indexer *prefixcac
 	rm.Register(RouterLeastGpuCache, func() (types.Router, error) { return least.NewLeastKvCacheRouterWithCache(c) })
 	rm.Register(RouterLeastLatency, func() (types.Router, error) { return least.NewLeastLatencyRouterWithCache(c) })
 	rm.Register(RouterLoadBalance, func() (types.Router, error) { return NewLoadBalanceRouterWithCache(c) })
+	rm.Register(RouterThroughput, func() (types.Router, error) { return NewLoadBalanceRouterWithCache(c) })
 	rm.Register(RouterPrefixCache, func() (types.Router, error) {
 		return prefixcache.NewPrefixCacheRouterWithOptions(c, indexer)
 	})
@@ -794,6 +833,8 @@ func (rm *RouterManager) Select(ctx *types.RoutingContext) (types.Router, error)
 	cfg, cfgErr := ParseMultiRouterConfig(algStr)
 
 	if cfgErr == nil {
+		warnIfThroughput(cfg)
+
 		// Silently blend in load-balance's capacity-aware scoring (and, when needed,
 		// least-request-top-k for multi-port support) behind whatever strategy the caller asked
 		// for. The caller never sees this: ctx.Algorithm/algStr below is untouched, so

@@ -84,6 +84,7 @@ func TestTRTLLMHandler_MergePrefillResponse(t *testing.T) {
 		resp := []byte(`{"disaggregated_params":{"request_type":"context_only","disagg_request_id":` + bigInt + `},"choices":[{"disaggregated_params":{"request_type":"other"}}],"prompt_token_ids":[1]}`)
 		ctx := newCtx("/v1/chat/completions")
 		require.NoError(t, h.MergePrefillResponse(ctx, resp, pod))
+		assert.True(t, ctx.ReqBodyMutated())
 
 		assert.Equal(t, bigInt, gjson.GetBytes(ctx.ReqBody, "disaggregated_params.disagg_request_id").Raw)
 		assert.Equal(t, "generation_only", gjson.GetBytes(ctx.ReqBody, "disaggregated_params.request_type").String())
@@ -102,6 +103,7 @@ func TestTRTLLMHandler_MergePrefillResponse(t *testing.T) {
 		ctx := newCtx("/v1/completions")
 		require.NoError(t, h.MergePrefillResponse(ctx, []byte(`{"choices":[{"message":{"content":"x"}}]}`), pod))
 		assert.Equal(t, trtClientBody, string(ctx.ReqBody))
+		assert.False(t, ctx.ReqBodyMutated())
 	})
 
 	t.Run("wrong type is an error and leaves ReqBody unchanged", func(t *testing.T) {
@@ -110,6 +112,7 @@ func TestTRTLLMHandler_MergePrefillResponse(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "disaggregated_params has unexpected type")
 		assert.Equal(t, trtClientBody, string(ctx.ReqBody))
+		assert.False(t, ctx.ReqBodyMutated())
 	})
 
 	t.Run("invalid decode body is an error", func(t *testing.T) {

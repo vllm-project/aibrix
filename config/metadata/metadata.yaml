@@ -34,6 +34,11 @@ rules:
   - apiGroups: ["batch"]
     resources: ["jobs"]
     verbs: ["get", "list", "create", "patch", "delete"]
+  # read_namespaced_job_status polls the jobs/status subresource, which the
+  # jobs rule above does not cover
+  - apiGroups: ["batch"]
+    resources: ["jobs/status"]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

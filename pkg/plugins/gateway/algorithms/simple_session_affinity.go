@@ -111,7 +111,16 @@ const sessionCacheKeySeparator = "\x00"
 // of racing to overwrite each other's entry. sessionKey is assumed already validated by
 // validSessionKey; the model portion is server-derived (the request's own routing target),
 // not client-controlled, so it doesn't need the same bound.
-func sessionCacheKey(model, sessionKey string) string {
+//
+// Canary requests get a separate namespace. A canary and a production request may carry the
+// same caller-owned session key, and both can be pinned at once; sharing one entry would let
+// the canary request overwrite the production pin (or the reverse) and then route the other
+// request across the canary boundary. The production key keeps its historical shape so
+// existing Redis pins survive an upgrade.
+func sessionCacheKey(model, sessionKey string, canary bool) string {
+	if canary {
+		return model + sessionCacheKeySeparator + "canary" + sessionCacheKeySeparator + sessionKey
+	}
 	return model + sessionCacheKeySeparator + sessionKey
 }
 
@@ -134,6 +143,12 @@ type sessionKeyCacheItem struct {
 // asserts to this interface after building its own shutdown channel.
 type RedisBackedRouter interface {
 	Start(stopCh <-chan struct{}, redisClient *redis.Client)
+}
+
+// RedisClientsBackedRouter also preserves independent Sentinel failover.
+// RedisBackedRouter remains supported for existing direct-client integrations.
+type RedisClientsBackedRouter interface {
+	StartWithRedisClients(stopCh <-chan struct{}, clients *utils.RedisClients)
 }
 
 func init() {
@@ -177,8 +192,32 @@ func (r *sessionAffinityRouter) Start(stopCh <-chan struct{}, redisClient *redis
 	if redisClient == nil {
 		return
 	}
+	r.start(stopCh, func() *utils.RedisClients {
+		clients, err := utils.NormalizeRedisClients(redisClient, nil)
+		if err != nil {
+			klog.ErrorS(err, "Cannot initialize session-affinity Redis dependency")
+		}
+		return clients
+	})
+}
+
+func (r *sessionAffinityRouter) StartWithRedisClients(stopCh <-chan struct{}, clients *utils.RedisClients) {
+	if clients.Shared() == nil {
+		return
+	}
+	r.start(stopCh, func() *utils.RedisClients { return clients })
+}
+
+func (r *sessionAffinityRouter) start(stopCh <-chan struct{}, getClients func() *utils.RedisClients) {
 	r.startOnce.Do(func() {
-		r.redisClient = sessionAffinityRedisClient(redisClient)
+		clients := getClients()
+		redisClient := clients.Shared()
+		if redisClient == nil {
+			return
+		}
+		// Keep periodic session reconciliation off the routing-read pool so a
+		// large session refresh cannot consume its request-path connections.
+		r.redisClient = clients.Derive(&utils.RedisClientSettings{Name: "session-affinity", MaxRetries: redisClient.Options().MaxRetries, ContextTimeoutEnabled: true})
 		ticker := time.NewTicker(sessionKeyCacheSyncInterval)
 		go func() {
 			for {
@@ -194,21 +233,6 @@ func (r *sessionAffinityRouter) Start(stopCh <-chan struct{}, redisClient *redis
 			}
 		}()
 	})
-}
-
-// sessionAffinityRedisClient derives the client the router uses from the
-// gateway's shared one, with the caller's context deadline honored on the
-// socket.
-//
-// The shared client leaves ContextTimeoutEnabled off, so go-redis bounds a
-// command by its own 3s ReadTimeout and ignores the shorter deadline on the
-// context. sessionKeyRedisReadTimeout would then never apply to a Redis that
-// accepts the connection but stops answering. The rest of the gateway keeps
-// the shared client's defaults - only this router needs the context to win.
-func sessionAffinityRedisClient(client *redis.Client) *redis.Client {
-	options := *client.Options()
-	options.ContextTimeoutEnabled = true
-	return redis.NewClient(&options)
 }
 
 // syncSessionKeyPodsFromRedis reconciles this replica's local sessionKeyPods
@@ -664,7 +688,7 @@ func (r *sessionAffinityRouter) rememberSessionKey(ctx *types.RoutingContext, se
 	if r.redisClient == nil || !validSessionKey(sessionKey) {
 		return
 	}
-	cacheKey := sessionCacheKey(ctx.Model, sessionKey)
+	cacheKey := sessionCacheKey(ctx.Model, sessionKey, ctx.Canary)
 	r.storeSessionKeyLocal(cacheKey, addr, false)
 	go r.persistSessionKeyToRedis(cacheKey, addr, mode, oldAddr)
 }
@@ -739,7 +763,7 @@ func (r *sessionAffinityRouter) resolveSessionPod(ctx *types.RoutingContext, pod
 	if !validSessionKey(sessionKey) {
 		return nil, "", "", writeClaim, ""
 	}
-	cacheKey := sessionCacheKey(ctx.Model, sessionKey)
+	cacheKey := sessionCacheKey(ctx.Model, sessionKey, ctx.Canary)
 
 	var cachedAddr string
 	if addr, confirmed, ok := r.loadCachedAddr(cacheKey); ok {
@@ -831,6 +855,22 @@ func findReadyPodByAddr(ctx *types.RoutingContext, pods []*v1.Pod, targetAddr st
 	return nil
 }
 
+// mix64 is the murmur3 64-bit finalizer. It is a bijection, so distinct scores
+// stay distinct, and it spreads every input bit over the whole word.
+//
+// FNV-1a ends on the last address byte. Without mixing, the order of two
+// addresses that differ only there depends on a few low bits of the key hash,
+// which hands one pod far too many sessions: four consecutive ports on one
+// host split 25/12.5/12.5/50 percent.
+func mix64(x uint64) uint64 {
+	x ^= x >> 33
+	x *= 0xff51afd7ed558ccd
+	x ^= x >> 33
+	x *= 0xc4ceb9fe1a85ec53
+	x ^= x >> 33
+	return x
+}
+
 // rendezvousPod maps an opaque caller-owned session key to a ready pod without
 // keeping gateway-side session state. Ties are broken by address so selection
 // does not depend on the PodList order.
@@ -865,6 +905,7 @@ func rendezvousPod(ctx *types.RoutingContext, pods []*v1.Pod, sessionKey string)
 			score ^= uint64(addr[i])
 			score *= fnvPrime64
 		}
+		score = mix64(score)
 		if selected == nil || score > bestScore || (score == bestScore && addr < bestAddr) {
 			selected = pod
 			bestScore = score
@@ -944,7 +985,7 @@ func (r *sessionAffinityRouter) PostRouteUpdate(ctx *types.RoutingContext, ready
 		return nil
 	}
 	if sessionKey := ctx.ReqHeaders[constants.HeaderSessionKey]; validSessionKey(sessionKey) && r.redisClient != nil {
-		cacheKey := sessionCacheKey(ctx.Model, sessionKey)
+		cacheKey := sessionCacheKey(ctx.Model, sessionKey, ctx.Canary)
 		r.storeSessionKeyLocal(cacheKey, addr, false)
 		go r.commitFinalTarget(cacheKey, addr)
 	}

@@ -21,9 +21,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"strings"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/bytedance/sonic"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
@@ -39,47 +41,106 @@ import (
 
 const jsonNull = "null"
 
+// requestJSON decodes request bodies with exact-case field names, as the engines do:
+// vLLM's request models only read lowercase keys, so a key such as "Stream" or
+// "Include_Usage" is ignored by the engine. The gateway's stream decision and its
+// include_usage check must agree with the engine; otherwise a JSON reply is parsed as
+// SSE or a stream without a usage chunk is accepted, and the request escapes TPM metering.
+var requestJSON = sonic.Config{CaseSensitive: true}.Froze()
+
 // chatReqMinimal is a lightweight alternative to openai.ChatCompletionNewParams used
 // in validateRequestBody. It avoids the reflection-heavy apijson decoder and gjson
 // parsing in the openai SDK by capturing only the fields we actually need.
 //
 // Stream uses *bool so we can distinguish "field absent" (nil) from "stream: false",
 // matching the semantics previously provided by map[string]json.RawMessage.
-// Messages are kept as raw JSON to skip the expensive ChatCompletionMessageParamUnion
-// unmarshaling; content is extracted in parseChatMessages.
+// Each message is only checked to be an object, which skips the expensive
+// ChatCompletionMessageParamUnion unmarshaling; the prompt text is read from the raw body
+// by shape (see util.BuildPromptText).
 type chatReqMinimal struct {
 	Model         string `json:"model"`
 	Stream        *bool  `json:"stream"`
 	StreamOptions struct {
 		IncludeUsage bool `json:"include_usage"`
 	} `json:"stream_options"`
-	Messages []contentItem   `json:"messages"`
-	System   json.RawMessage `json:"system"`
-	// Tools is kept raw and only canonicalized into the prefix-match text.
-	Tools json.RawMessage `json:"tools"`
+	Messages  []chatMessage   `json:"messages"`
+	N         json.RawMessage `json:"n"`
+	BestOf    json.RawMessage `json:"best_of"`
+	CacheSalt json.RawMessage `json:"cache_salt"`
+}
+
+// requestBodyMeta carries optional per-request parameters parsed during
+// validateRequestBodyWithMeta without requiring a second JSON pass.
+type requestBodyMeta struct {
+	n      int
+	bestOf int
+	// cacheSalt is nil when the gateway does not parse the endpoint's body (see
+	// types.RoutingContext.CacheSalt).
+	cacheSalt *string
+}
+
+// multiCandidate reports whether the request asks for more than one completion
+// (n or best_of above 1).
+func (m requestBodyMeta) multiCandidate() bool {
+	return m.n > 1 || m.bestOf > 1
+}
+
+// parseOptionalPositiveInt parses a JSON positive integer token (e.g. "2") with
+// zero allocations on all inputs (valid or malformed), returning 0 on absent, null,
+// non-integer (floats, strings, booleans), non-positive, or overflowing values so
+// gateway validation never rejects payloads the engine handles.
+func parseOptionalPositiveInt(raw json.RawMessage) int {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] < '1' || trimmed[0] > '9' {
+		return 0
+	}
+	var v int
+	for _, b := range trimmed {
+		if b < '0' || b > '9' {
+			return 0
+		}
+		d := int(b - '0')
+		if v > (math.MaxInt-d)/10 {
+			return 0
+		}
+		v = v*10 + d
+	}
+	return v
+}
+
+// noCacheSalt is the cacheSalt of every parsed request without one, shared so that such a
+// request allocates nothing.
+var noCacheSalt = new(string)
+
+// parseCacheSalt returns the string a parsed body holds in "cache_salt". Any other value counts
+// as no salt, so that judging it stays with the engine: SGLang, for one, also takes a list.
+func parseCacheSalt(raw json.RawMessage) *string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		return noCacheSalt
+	}
+	// Unmarshal copies trimmed first, so the salt does not keep the request body alive.
+	var salt string
+	if err := sonic.Unmarshal(trimmed, &salt); err != nil {
+		return noCacheSalt
+	}
+	return &salt
 }
 
 // responsesReqMinimal captures the fields needed to route and validate an OpenAI
 // Responses API (/v1/responses) request. Input is kept as raw JSON because it may
-// be either a plain string or an array of input items; it is parsed lazily in
-// parseResponsesInput. Stream uses *bool to distinguish "absent" from "stream: false".
+// be either a plain string or an array of input items; it is checked in
+// validateResponsesInput. Stream uses *bool to distinguish "absent" from "stream: false".
 type responsesReqMinimal struct {
-	Model        string          `json:"model"`
-	Stream       *bool           `json:"stream"`
-	Input        json.RawMessage `json:"input"`
-	Instructions json.RawMessage `json:"instructions"`
-	Tools        json.RawMessage `json:"tools"`
+	Model     string          `json:"model"`
+	Stream    *bool           `json:"stream"`
+	Input     json.RawMessage `json:"input"`
+	CacheSalt json.RawMessage `json:"cache_salt"`
 }
 
-// contentItem holds the raw JSON "content" field of a chat message or a Responses API
-// input item, plus the "tool_calls" of an assistant chat message and its deprecated
-// single-call form "function_call". It is shared by chatReqMinimal.Messages,
-// parseChatMessages, and parseResponsesInput.
-type contentItem struct {
-	Content      json.RawMessage `json:"content"`
-	ToolCalls    json.RawMessage `json:"tool_calls"`
-	FunctionCall json.RawMessage `json:"function_call"`
-}
+// chatMessage is a chat message as the gateway checks it: a JSON object. Its fields are
+// the engine's to validate.
+type chatMessage struct{}
 
 // engineNativeReqMinimal captures the fields needed to route a vLLM engine-native
 // request (/tokenize, /pooling, /classify): the completion form carries "prompt"
@@ -95,198 +156,111 @@ type engineNativeReqMinimal struct {
 	Messages       json.RawMessage `json:"messages"`
 	Stream         json.RawMessage `json:"stream"`
 	EncodingFormat json.RawMessage `json:"encoding_format"`
+	CacheSalt      json.RawMessage `json:"cache_salt"`
 }
 
 // embeddingReqMinimal captures the embedding fields needed for validation in a
 // single unmarshal pass, including raw stream for strict stream=false checks.
 type embeddingReqMinimal struct {
-	Model  string                              `json:"model"`
-	Input  openai.EmbeddingNewParamsInputUnion `json:"input"`
-	Stream json.RawMessage                     `json:"stream"`
+	Model     string                              `json:"model"`
+	Input     openai.EmbeddingNewParamsInputUnion `json:"input"`
+	Stream    json.RawMessage                     `json:"stream"`
+	CacheSalt json.RawMessage                     `json:"cache_salt"`
 }
 
-// parseChatMessages extracts a single concatenated text string from the minimal
-// chat request messages. For simple string content it unquotes the JSON string
-// directly; for array/object content it writes the raw JSON bytes. A null content
-// contributes nothing. An assistant message's tool_calls, or its deprecated
-// function_call, are written as raw JSON after its content: the engine renders them
-// into the prompt, so they belong in the text used for prefix matching and
-// prompt-length estimates.
-func parseChatMessages(requestID string, msgs []contentItem) (string, *extProcPb.ProcessingResponse) {
+// validateChatMessages rejects a chat request whose "messages" array is empty. The prompt text
+// is read from the raw body by shape (see util.BuildPromptText), not from the messages here.
+func validateChatMessages(requestID string, msgs []chatMessage) *extProcPb.ProcessingResponse {
 	if len(msgs) == 0 {
 		klog.ErrorS(nil, "no messages in the request body", "requestID", requestID)
-		return "", util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "no messages in the request body", "", "messages", HeaderErrorRequestBodyProcessing, "true")
+		return util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "no messages in the request body", "", "messages", HeaderErrorRequestBodyProcessing, "true")
 	}
-	// Pre-grow the builder to avoid repeated internal buffer doublings for large messages.
-	// Each Content entry is a raw JSON value; the unescaped string is at most len(Content) bytes.
-	var builder strings.Builder
-	growHint := len(msgs) - 1 // space separators
-	for _, m := range msgs {
-		growHint += len(m.Content) + len(m.ToolCalls) + len(m.FunctionCall) + 2
-	}
-	builder.Grow(growHint)
-	for i, m := range msgs {
-		if i > 0 {
-			builder.WriteByte(' ')
-		}
-		hasContent := len(m.Content) > 0 && string(m.Content) != jsonNull
-		if hasContent {
-			writeChatContent(&builder, m.Content)
-		}
-		calls := m.ToolCalls
-		if !hasToolCalls(calls) {
-			calls = m.FunctionCall
-		}
-		if hasToolCalls(calls) {
-			if hasContent {
-				builder.WriteByte(' ')
-			}
-			builder.Write(calls)
-		}
-	}
-	return builder.String(), nil
+	return nil
 }
 
-// hasToolCalls reports whether a message's raw "tool_calls" or "function_call"
-// holds a call. An empty array counts as none, with or without inner whitespace.
-func hasToolCalls(raw json.RawMessage) bool {
-	if len(raw) == 0 || string(raw) == jsonNull {
-		return false
-	}
-	if raw[0] == '[' && raw[len(raw)-1] == ']' {
-		return len(bytes.TrimSpace(raw[1:len(raw)-1])) > 0
-	}
-	return true
-}
-
-// writeChatContent appends one message's content to the routing text.
-func writeChatContent(builder *strings.Builder, content json.RawMessage) {
-	if content[0] == '"' {
-		// Simple string content: JSON-unquote it without allocating an interface.
-		var s string
-		if err := sonic.Unmarshal(content, &s); err == nil {
-			builder.WriteString(s)
-			return
-		}
-	}
-	// Array or object content parts: write raw JSON.
-	builder.Write(content)
-}
-
-// parseResponsesInput extracts a single concatenated text string from a Responses
-// API "input" field for routing purposes. The field is either a plain string or an
-// array of input items whose "content" is itself a string or an array of content
-// parts; in all cases we reuse the same text-extraction strategy as chat messages.
-func parseResponsesInput(requestID string, input json.RawMessage) (string, *extProcPb.ProcessingResponse) {
+// validateResponsesInput checks a Responses API "input" field: it is required, and it is
+// either a string or a non-empty array of input items.
+func validateResponsesInput(requestID string, input json.RawMessage) *extProcPb.ProcessingResponse {
 	if len(input) == 0 || string(input) == jsonNull {
 		klog.ErrorS(nil, "no input in the request body", "requestID", requestID)
-		return "", util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'input' is a required property", "", "input", HeaderErrorRequestBodyProcessing, "true")
+		return util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'input' is a required property", "", "input", HeaderErrorRequestBodyProcessing, "true")
 	}
-	// Plain string input: JSON-unquote it directly.
 	if input[0] == '"' {
 		var s string
 		if err := sonic.Unmarshal(input, &s); err != nil {
 			klog.ErrorS(nil, "error to unmarshal responses input string", "requestID", requestID, "reason", jsonParseReason(err))
-			return "", util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "error processing request body", "", "input", HeaderErrorRequestBodyProcessing, "true")
+			return util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "error processing request body", "", "input", HeaderErrorRequestBodyProcessing, "true")
 		}
-		return s, nil
+		return nil
 	}
-	// Array of input items: message items carry "content" (string or array of
-	// content parts). Function-call items carry no content but are rendered into the
-	// prompt, so they are mapped onto the chat shapes parseChatMessages already writes.
 	var items []responsesInputItem
 	if err := sonic.Unmarshal(input, &items); err != nil {
 		klog.ErrorS(nil, "error to unmarshal responses input array", "requestID", requestID, "reason", jsonParseReason(err))
-		return "", util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'input' must be a string or an array of input items", "", "input", HeaderErrorRequestBodyProcessing, "true")
+		return util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'input' must be a string or an array of input items", "", "input", HeaderErrorRequestBodyProcessing, "true")
 	}
 	if len(items) == 0 {
 		klog.ErrorS(nil, "empty input array in the request body", "requestID", requestID)
-		return "", util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'input' array cannot be empty", "", "input", HeaderErrorRequestBodyProcessing, "true")
+		return util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'input' array cannot be empty", "", "input", HeaderErrorRequestBodyProcessing, "true")
 	}
-	msgs := make([]contentItem, len(items))
-	for i, item := range items {
-		msgs[i].Content = item.Content
-		switch item.Type {
-		case "function_call":
-			msgs[i].FunctionCall = rawFunctionCall(item.Name, item.Arguments)
-		case "function_call_output":
-			msgs[i].Content = item.Output
-		}
-	}
-	return parseChatMessages(requestID, msgs)
+	return nil
 }
 
-// responsesInputItem holds the fields of a Responses API input item that reach the
-// prompt: "content" of a message item, "name" and "arguments" of a function_call
-// item, and "output" (a string or array of content parts) of a function_call_output.
+// responsesInputItem is a Responses API input item as the gateway checks it: an object whose
+// "type", when present, is a string.
 type responsesInputItem struct {
-	Type      string          `json:"type"`
-	Content   json.RawMessage `json:"content"`
-	Name      json.RawMessage `json:"name"`
-	Arguments json.RawMessage `json:"arguments"`
-	Output    json.RawMessage `json:"output"`
-}
-
-// rawFunctionCall renders a Responses function_call item in the chat function_call shape.
-func rawFunctionCall(name, arguments json.RawMessage) json.RawMessage {
-	if len(name) == 0 {
-		name = json.RawMessage(jsonNull)
-	}
-	if len(arguments) == 0 {
-		arguments = json.RawMessage(jsonNull)
-	}
-	call := make([]byte, 0, len(name)+len(arguments)+len(`{"name":,"arguments":}`))
-	call = append(call, `{"name":`...)
-	call = append(call, name...)
-	call = append(call, `,"arguments":`...)
-	call = append(call, arguments...)
-	return append(call, '}')
+	Type string `json:"type"`
 }
 
 // validateRequestBody validates input by unmarshaling request body into respective openai-golang struct based on requestpath.
 // The per-path parsing is delegated to dedicated validate* helpers to keep this dispatcher simple.
-//
-// prefixText is the text prefix-matching policies should hash when it differs from
-// message (see RoutingContext.PrefixMatchText); it is empty otherwise.
+// It only validates: the prompt text routing and estimates read is built from the body by shape
+// (see util.BuildPromptText), the same way for every path.
 // nolint:nakedret
-func validateRequestBody(requestID, requestPath string, requestBody []byte, user utils.User) (model, message, prefixText string, stream bool, errRes *extProcPb.ProcessingResponse) {
+func validateRequestBody(requestID, requestPath string, requestBody []byte, user utils.User) (model string, stream bool, errRes *extProcPb.ProcessingResponse) {
+	model, stream, _, errRes = validateRequestBodyWithMeta(requestID, requestPath, requestBody, user)
+	return
+}
+
+// nolint:nakedret
+func validateRequestBodyWithMeta(requestID, requestPath string, requestBody []byte, user utils.User) (model string, stream bool, meta requestBodyMeta, errRes *extProcPb.ProcessingResponse) {
 	path := pathWithoutQuery(requestPath)
 	switch path {
 	// Text generation
 	case PathChatCompletions, PathMessages, PathMessagesCountTokens:
-		model, message, prefixText, stream, errRes = validateChatRequest(requestID, path, requestBody, user)
+		model, stream, meta, errRes = validateChatRequestWithMeta(requestID, path, requestBody, user)
 	case PathChatCompletionsBatch:
-		model, message, errRes = validateChatBatchRequest(requestID, requestBody)
+		model, meta.cacheSalt, errRes = validateChatBatchRequest(requestID, requestBody)
 	case PathResponses:
-		model, message, prefixText, stream, errRes = validateResponsesRequest(requestID, requestBody)
+		model, stream, meta.cacheSalt, errRes = validateResponsesRequest(requestID, requestBody)
 	case PathCompletions:
-		model, message, stream, errRes = validateCompletionRequest(requestID, requestBody, user)
+		model, stream, meta, errRes = validateCompletionRequestWithMeta(requestID, requestBody, user)
 
 	// Embeddings, ranking, classification and scoring
 	case PathEmbeddings:
-		model, errRes = validateEmbeddingRequest(requestID, requestBody)
+		model, meta.cacheSalt, errRes = validateEmbeddingRequest(requestID, requestBody)
 	case PathRerank:
-		model, message, errRes = validateRerankRequest(requestID, requestBody)
+		model, meta.cacheSalt, errRes = validateRerankRequest(requestID, requestBody)
 	case PathClassify:
-		model, message, errRes = validateClassifyRequest(requestID, requestBody)
+		model, meta.cacheSalt, errRes = validateClassifyRequest(requestID, requestBody)
 	case PathNativeClassify:
-		model, message, errRes = validateNativeClassifyRequest(requestID, requestBody)
+		model, meta.cacheSalt, errRes = validateNativeClassifyRequest(requestID, requestBody)
 	case PathDecisions:
-		model, message, errRes = validateDecisionsRequest(requestID, requestBody)
+		model, meta.cacheSalt, errRes = validateDecisionsRequest(requestID, requestBody)
 	case PathSystemOne:
-		model, message, errRes = validateSystemOneRequest(requestID, requestBody)
+		model, meta.cacheSalt, errRes = validateSystemOneRequest(requestID, requestBody)
 	case PathScore:
-		model, message, errRes = validateScoreRequest(requestID, requestBody)
+		model, meta.cacheSalt, errRes = validateScoreRequest(requestID, requestBody)
 
 	// Engine-native utilities
 	case PathTokenize:
-		model, message, errRes = validateTokenizeRequest(requestID, requestBody)
+		model, meta.cacheSalt, errRes = validateTokenizeRequest(requestID, requestBody)
 	case PathPooling:
-		model, message, errRes = validatePoolingRequest(requestID, requestBody)
+		model, meta.cacheSalt, errRes = validatePoolingRequest(requestID, requestBody)
 
 	// Image and video generation share one JSON validator
 	case PathImagesGenerations, PathVideoGenerations:
 		model, errRes = validateImageGenerationRequest(requestID, path, requestBody)
+		meta.cacheSalt = noCacheSalt // engines take no cache_salt for images and video
 
 	case PathImagesEdits:
 		// Image edits upload the source images as files, so the body is multipart/form-data.
@@ -300,9 +274,9 @@ func validateRequestBody(requestID, requestPath string, requestBody []byte, user
 		// This case handles the error when JSON is sent to these audio endpoints
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "audio requests must use multipart/form-data content-type", "", "", HeaderErrorRequestBodyProcessing, "true")
 	case PathAudioSpeech, PathAudioGenerate:
-		model, message, errRes = validateAudioInputRequest(requestID, requestBody)
+		model, meta.cacheSalt, errRes = validateAudioInputRequest(requestID, requestBody)
 	case PathAudioSpeechBatch:
-		model, message, errRes = validateAudioSpeechBatchRequest(requestID, requestBody)
+		model, meta.cacheSalt, errRes = validateAudioSpeechBatchRequest(requestID, requestBody)
 	default:
 		if isAudioVoicesPath(path) {
 			// The body (an uploaded voice sample, or none at all) is the engine's business.
@@ -321,35 +295,42 @@ func validateRequestBody(requestID, requestPath string, requestBody []byte, user
 	// slice of sonic's private copy of the entire request body and keep it alive.
 	model = strings.Clone(model)
 
-	klog.V(4).InfoS("validateRequestBody", "requestID", requestID, "requestPath", requestPath, "model", model, "messageBytes", len(message), "stream", stream)
-	if v := klog.V(6); v.Enabled() {
-		text, truncated := truncateForLog([]byte(message))
-		v.InfoS("validateRequestBody message", "requestID", requestID, "message", text, "messageTruncated", truncated)
+	if klog.V(4).Enabled() {
+		klog.V(4).InfoS("validateRequestBody", "requestID", requestID, "requestPath", requestPath, "model", model, "requestBodyBytes", len(requestBody), "stream", stream)
 	}
 	return
 }
 
 // validateChatRequest parses and validates a chat completions (or Anthropic-style messages) request body.
 // nolint:nakedret
-func validateChatRequest(requestID, requestPath string, requestBody []byte, user utils.User) (model, message, prefixText string, stream bool, errRes *extProcPb.ProcessingResponse) {
+func validateChatRequest(requestID, requestPath string, requestBody []byte, user utils.User) (model string, stream bool, errRes *extProcPb.ProcessingResponse) {
+	model, stream, _, errRes = validateChatRequestWithMeta(requestID, requestPath, requestBody, user)
+	return
+}
+
+// nolint:nakedret
+func validateChatRequestWithMeta(requestID, requestPath string, requestBody []byte, user utils.User) (model string, stream bool, meta requestBodyMeta, errRes *extProcPb.ProcessingResponse) {
 	// Single-pass minimal unmarshal: avoids the openai SDK's reflection-heavy
 	// apijson decoder and gjson parsing, and eliminates the previous redundant
 	// map[string]json.RawMessage unmarshal used only for stream-field detection.
 	var req chatReqMinimal
-	if err := sonic.Unmarshal(requestBody, &req); err != nil {
+	// Sonic's byte API copies the entire body into a string. Borrow the
+	// immutable input for this synchronous decode and detach the model below.
+	input := unsafe.String(unsafe.SliceData(requestBody), len(requestBody))
+	if err := requestJSON.UnmarshalFromString(input, &req); err != nil {
 		logRequestBodyParseFailure(requestID, requestPath, "error to unmarshal chat completions object", err, requestBody)
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "error processing request body", "", "", HeaderErrorRequestBodyProcessing, "true")
 		return
 	}
-	model = req.Model
-	if message, errRes = parseChatMessages(requestID, req.Messages); errRes != nil {
+	model = strings.Clone(req.Model)
+	if errRes = validateChatMessages(requestID, req.Messages); errRes != nil {
 		return
 	}
-	systemText := ""
-	if requestPath == PathMessages || requestPath == PathMessagesCountTokens {
-		systemText = util.RequestPromptText(requestID, req.System)
+	meta.cacheSalt = parseCacheSalt(req.CacheSalt)
+	if requestPath == PathChatCompletions {
+		meta.n = parseOptionalPositiveInt(req.N)
+		meta.bestOf = parseOptionalPositiveInt(req.BestOf)
 	}
-	prefixText = util.CombinePrefixText(message, systemText, util.CanonicalToolsText(requestID, req.Tools))
 	if req.Stream != nil {
 		stream = *req.Stream
 		// stream_options.include_usage is an OpenAI-specific field; Anthropic-style
@@ -367,21 +348,21 @@ func validateChatRequest(requestID, requestPath string, requestBody []byte, user
 // validateChatBatchRequest parses and validates a /v1/chat/completions/batch request body.
 // Only the envelope is checked: a JSON object with a non-empty "model" to route on and a
 // non-empty "messages" array whose entries are non-empty conversations, each an array of
-// messages. The sampling options and message contents belong to the engine. The returned message
-// joins the conversation texts for routing. A "stream" field is deliberately not surfaced as a
+// messages. The sampling options and message contents belong to the engine. A "stream" field is deliberately not surfaced as a
 // stream: the gateway always treats a batch as non-SSE, and the engine does not stream one (it
 // expects stream to be false or omitted and may reject true), so its response is one JSON
 // document that SSE parsing would fail on.
 // nolint:nakedret
-func validateChatBatchRequest(requestID string, requestBody []byte) (model, message string, errRes *extProcPb.ProcessingResponse) {
+func validateChatBatchRequest(requestID string, requestBody []byte) (model string, cacheSalt *string, errRes *extProcPb.ProcessingResponse) {
 	if trimmed := bytes.TrimSpace(requestBody); len(trimmed) == 0 || trimmed[0] != '{' {
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "request body must be a JSON object", "", "", HeaderErrorRequestBodyProcessing, "true")
 		return
 	}
 	// Conversations stay raw so each is parsed once, after its shape is known to be an array.
 	var req struct {
-		Model    string            `json:"model"`
-		Messages []json.RawMessage `json:"messages"`
+		Model     string            `json:"model"`
+		Messages  []json.RawMessage `json:"messages"`
+		CacheSalt json.RawMessage   `json:"cache_salt"`
 	}
 	if err := sonic.Unmarshal(requestBody, &req); err != nil {
 		logRequestBodyParseFailure(requestID, PathChatCompletionsBatch, "error to unmarshal chat completions batch object", err, requestBody)
@@ -400,7 +381,6 @@ func validateChatBatchRequest(requestID string, requestBody []byte) (model, mess
 		return
 	}
 
-	conversationTexts := make([]string, 0, len(req.Messages))
 	for i, rawConversation := range req.Messages {
 		param := fmt.Sprintf("messages.%d", i)
 		// A flat list of messages is the single-conversation shape; name the entry that gives it away.
@@ -408,7 +388,7 @@ func validateChatBatchRequest(requestID string, requestBody []byte) (model, mess
 			errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, fmt.Sprintf("'%s' must be an array of messages", param), "", param, HeaderErrorRequestBodyProcessing, "true")
 			return
 		}
-		var conversation []contentItem
+		var conversation []chatMessage
 		if err := sonic.Unmarshal(rawConversation, &conversation); err != nil {
 			logRequestBodyParseFailure(requestID, PathChatCompletionsBatch, "error to unmarshal chat completions batch conversation", err, rawConversation)
 			errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "error processing request body", "", param, HeaderErrorRequestBodyProcessing, "true")
@@ -418,25 +398,24 @@ func validateChatBatchRequest(requestID string, requestBody []byte) (model, mess
 			errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, fmt.Sprintf("'%s' cannot be empty", param), "", param, HeaderErrorRequestBodyProcessing, "true")
 			return
 		}
-		var conversationText string
-		if conversationText, errRes = parseChatMessages(requestID, conversation); errRes != nil {
-			return
-		}
-		conversationTexts = append(conversationTexts, conversationText)
 	}
 
-	model, message = req.Model, strings.Join(conversationTexts, "\n")
+	model = req.Model
+	cacheSalt = parseCacheSalt(req.CacheSalt)
 	return
 }
 
 // validateResponsesRequest parses and validates an OpenAI Responses API (/v1/responses) request body.
 // nolint:nakedret
-func validateResponsesRequest(requestID string, requestBody []byte) (model, message, prefixText string, stream bool, errRes *extProcPb.ProcessingResponse) {
+func validateResponsesRequest(requestID string, requestBody []byte) (model string, stream bool, cacheSalt *string, errRes *extProcPb.ProcessingResponse) {
 	// OpenAI Responses API. Unlike chat completions, the Responses API always
 	// emits usage in the terminal streaming event, so there is no stream_options
 	// .include_usage requirement to enforce for TPM-limited users.
 	var req responsesReqMinimal
-	if err := sonic.Unmarshal(requestBody, &req); err != nil {
+	// Sonic's byte API copies the entire body into a string. Borrow the
+	// immutable input for this synchronous decode and detach the model below.
+	input := unsafe.String(unsafe.SliceData(requestBody), len(requestBody))
+	if err := requestJSON.UnmarshalFromString(input, &req); err != nil {
 		logRequestBodyParseFailure(requestID, PathResponses, "error to unmarshal responses object", err, requestBody)
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "error processing request body", "", "", HeaderErrorRequestBodyProcessing, "true")
 		return
@@ -446,15 +425,11 @@ func validateResponsesRequest(requestID string, requestBody []byte) (model, mess
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'model' is a required property", "", "model", HeaderErrorRequestBodyProcessing, "true")
 		return
 	}
-	model = req.Model
-	if message, errRes = parseResponsesInput(requestID, req.Input); errRes != nil {
+	model = strings.Clone(req.Model)
+	if errRes = validateResponsesInput(requestID, req.Input); errRes != nil {
 		return
 	}
-	prefixText = util.CombinePrefixText(
-		message,
-		util.RequestPromptText(requestID, req.Instructions),
-		util.CanonicalToolsText(requestID, req.Tools),
-	)
+	cacheSalt = parseCacheSalt(req.CacheSalt)
 	if req.Stream != nil {
 		stream = *req.Stream
 	}
@@ -463,23 +438,36 @@ func validateResponsesRequest(requestID string, requestBody []byte) (model, mess
 
 // validateCompletionRequest parses and validates a legacy completions request body.
 // nolint:nakedret
-func validateCompletionRequest(requestID string, requestBody []byte, user utils.User) (model, message string, stream bool, errRes *extProcPb.ProcessingResponse) {
+func validateCompletionRequest(requestID string, requestBody []byte, user utils.User) (model string, stream bool, errRes *extProcPb.ProcessingResponse) {
+	model, stream, _, errRes = validateCompletionRequestWithMeta(requestID, requestBody, user)
+	return
+}
+
+// nolint:nakedret
+func validateCompletionRequestWithMeta(requestID string, requestBody []byte, user utils.User) (model string, stream bool, meta requestBodyMeta, errRes *extProcPb.ProcessingResponse) {
 	var req struct {
-		Prompt        json.RawMessage `json:"prompt"`
-		Model         string          `json:"model"`
-		Stream        bool            `json:"stream"`
+		Model         string `json:"model"`
+		Stream        bool   `json:"stream"`
 		StreamOptions struct {
 			IncludeUsage bool `json:"include_usage"`
 		} `json:"stream_options"`
+		N         json.RawMessage `json:"n"`
+		BestOf    json.RawMessage `json:"best_of"`
+		CacheSalt json.RawMessage `json:"cache_salt"`
 	}
-	if err := sonic.Unmarshal(requestBody, &req); err != nil {
+	// Sonic's byte API copies the entire body into a string. Borrow the
+	// immutable input for this synchronous decode and detach the model below.
+	input := unsafe.String(unsafe.SliceData(requestBody), len(requestBody))
+	if err := requestJSON.UnmarshalFromString(input, &req); err != nil {
 		logRequestBodyParseFailure(requestID, PathCompletions, "error to unmarshal completions object", err, requestBody)
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "error processing request body", "", "", HeaderErrorRequestBodyProcessing, "true")
 		return
 	}
-	model = req.Model
-	message = completionPromptText(requestID, req.Prompt)
+	model = strings.Clone(req.Model)
 	stream = req.Stream
+	meta.n = parseOptionalPositiveInt(req.N)
+	meta.bestOf = parseOptionalPositiveInt(req.BestOf)
+	meta.cacheSalt = parseCacheSalt(req.CacheSalt)
 	// Without stream_options.include_usage the engine sends no usage chunk, so a
 	// TPM-limited user's streamed tokens would never be metered. Mirror the check
 	// validateChatRequest applies to /v1/chat/completions.
@@ -492,24 +480,6 @@ func validateCompletionRequest(requestID string, requestBody []byte, user utils.
 	return
 }
 
-// completionPromptText renders all four prompt shapes accepted by the OpenAI
-// completions API. String batches are joined for useful routing text; token
-// arrays retain their canonical JSON form because the gateway cannot decode
-// model-specific token IDs.
-func completionPromptText(requestID string, prompt json.RawMessage) string {
-	raw := bytes.TrimSpace(prompt)
-	if len(raw) > 1 && raw[0] == '[' {
-		firstElement := bytes.TrimSpace(raw[1:])
-		if len(firstElement) > 0 && firstElement[0] == '"' {
-			var prompts []string
-			if err := sonic.Unmarshal(raw, &prompts); err == nil {
-				return strings.Join(prompts, " ")
-			}
-		}
-	}
-	return util.RequestPromptText(requestID, raw)
-}
-
 // embeddingReqRaw is a fallback parse target for embeddings requests whose `input` uses
 // multimodal content parts (e.g. image_url for vision-language embedding models), which
 // openai.EmbeddingNewParamsInputUnion does not support -- unlike chat completions, the
@@ -517,9 +487,10 @@ func completionPromptText(requestID string, prompt json.RawMessage) string {
 // way (e.g. qwen3-vl-embedding) are an extension. Input is kept raw so it can be
 // re-parsed once the shape is known.
 type embeddingReqRaw struct {
-	Model  string          `json:"model"`
-	Input  json.RawMessage `json:"input"`
-	Stream json.RawMessage `json:"stream"`
+	Model     string          `json:"model"`
+	Input     json.RawMessage `json:"input"`
+	Stream    json.RawMessage `json:"stream"`
+	CacheSalt json.RawMessage `json:"cache_salt"`
 }
 
 // embeddingContentPart supports two multimodal `input` part shapes:
@@ -597,20 +568,20 @@ func validateEmbeddingContentParts(parts []embeddingContentPart) error {
 // didn't fit openai.EmbeddingNewParamsInputUnion, checking whether it's instead an array
 // of multimodal content parts. matched is false if the body doesn't match that shape
 // either, signaling the caller to fall back to the original parse error.
-func validateMultimodalEmbeddingRequest(requestID string, requestBody []byte) (model string, errRes *extProcPb.ProcessingResponse, matched bool) {
+func validateMultimodalEmbeddingRequest(requestID string, requestBody []byte) (model string, cacheSalt *string, errRes *extProcPb.ProcessingResponse, matched bool) {
 	var req embeddingReqRaw
 	if err := sonic.Unmarshal(requestBody, &req); err != nil {
-		return "", nil, false
+		return "", nil, nil, false
 	}
 
 	trimmed := bytes.TrimSpace(req.Input)
 	if len(trimmed) == 0 || trimmed[0] != '[' {
-		return "", nil, false
+		return "", nil, nil, false
 	}
 
 	var parts []embeddingContentPart
 	if err := sonic.Unmarshal(trimmed, &parts); err != nil || len(parts) == 0 {
-		return "", nil, false
+		return "", nil, nil, false
 	}
 	// Confirm this is actually a content-parts array (typed or sglang's flat shape) and
 	// not some other array of objects that merely failed to unmarshal as expected -- an
@@ -619,41 +590,42 @@ func validateMultimodalEmbeddingRequest(requestID string, requestBody []byte) (m
 	// parse error instead of reporting a misleading per-index validation error.
 	first := parts[0]
 	if first.Type == "" && first.Text == "" && len(first.ImageURL) == 0 && len(first.VideoURL) == 0 && first.Image == "" && first.Video == "" {
-		return "", nil, false
+		return "", nil, nil, false
 	}
 
 	klog.V(4).InfoS("parsed multimodal embeddings input", "requestID", requestID, "parts", len(parts))
 
 	if err := validateEmbeddingContentParts(parts); err != nil {
-		return req.Model, util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, err.Error(), "", "input", HeaderErrorRequestBodyProcessing, "true"), true
+		return req.Model, nil, util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, err.Error(), "", "input", HeaderErrorRequestBodyProcessing, "true"), true
 	}
 
 	if len(req.Stream) > 0 {
 		var streamBool bool
 		if err := sonic.Unmarshal(req.Stream, &streamBool); err != nil || streamBool {
-			return req.Model, util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "stream not supported for embeddings", "", "stream", HeaderErrorRequestBodyProcessing, "true"), true
+			return req.Model, nil, util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "stream not supported for embeddings", "", "stream", HeaderErrorRequestBodyProcessing, "true"), true
 		}
 	}
 
-	return req.Model, nil, true
+	return req.Model, parseCacheSalt(req.CacheSalt), nil, true
 }
 
 // validateEmbeddingRequest parses and validates an embeddings request body.
 // nolint:nakedret
-func validateEmbeddingRequest(requestID string, requestBody []byte) (model string, errRes *extProcPb.ProcessingResponse) {
+func validateEmbeddingRequest(requestID string, requestBody []byte) (model string, cacheSalt *string, errRes *extProcPb.ProcessingResponse) {
 	var embeddingReq embeddingReqMinimal
 	if err := sonic.Unmarshal(requestBody, &embeddingReq); err != nil {
 		// `input` may be an array of multimodal content parts (e.g. image_url), which
 		// the strict OpenAI union type above does not support. Retry with that shape
 		// before treating this as a hard parse failure.
-		if m, mmErrRes, matched := validateMultimodalEmbeddingRequest(requestID, requestBody); matched {
-			return m, mmErrRes
+		if m, salt, mmErrRes, matched := validateMultimodalEmbeddingRequest(requestID, requestBody); matched {
+			return m, salt, mmErrRes
 		}
 		logRequestBodyParseFailure(requestID, PathEmbeddings, "error to unmarshal embeddings object", err, requestBody)
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "error processing request body", "", "", HeaderErrorRequestBodyProcessing, "true")
 		return
 	}
 	model = embeddingReq.Model
+	cacheSalt = parseCacheSalt(embeddingReq.CacheSalt)
 	if err := validateEmbeddingInput(openai.EmbeddingNewParams{
 		Model: embeddingReq.Model,
 		Input: embeddingReq.Input,
@@ -687,11 +659,12 @@ func validateImageGenerationRequest(requestID, requestPath string, requestBody [
 
 // validateRerankRequest parses and validates a rerank request body.
 // nolint:nakedret
-func validateRerankRequest(requestID string, requestBody []byte) (model, message string, errRes *extProcPb.ProcessingResponse) {
+func validateRerankRequest(requestID string, requestBody []byte) (model string, cacheSalt *string, errRes *extProcPb.ProcessingResponse) {
 	type RerankRequest struct {
-		Model     string   `json:"model"`
-		Query     string   `json:"query"`
-		Documents []string `json:"documents"`
+		Model     string          `json:"model"`
+		Query     string          `json:"query"`
+		Documents []string        `json:"documents"`
+		CacheSalt json.RawMessage `json:"cache_salt"`
 	}
 	var req RerankRequest
 	if err := sonic.Unmarshal(requestBody, &req); err != nil {
@@ -714,7 +687,7 @@ func validateRerankRequest(requestID string, requestBody []byte) (model, message
 	}
 
 	model = req.Model
-	message = strings.Join(append([]string{req.Query}, req.Documents...), " ")
+	cacheSalt = parseCacheSalt(req.CacheSalt)
 	return
 }
 
@@ -722,7 +695,7 @@ func validateRerankRequest(requestID string, requestBody []byte) (model, message
 // is required - the gateway needs it to route, though vLLM itself treats it as optional -
 // and the rest of the schema is left to the engine. Nothing is metered: no tokens are generated.
 // nolint:nakedret
-func validateTokenizeRequest(requestID string, requestBody []byte) (model, message string, errRes *extProcPb.ProcessingResponse) {
+func validateTokenizeRequest(requestID string, requestBody []byte) (model string, cacheSalt *string, errRes *extProcPb.ProcessingResponse) {
 	return validateEngineNativeRequest(requestID, PathTokenize, requestBody)
 }
 
@@ -733,7 +706,7 @@ func validateTokenizeRequest(requestID string, requestBody []byte) (model, messa
 // engine with a less specific error. The octet-stream encoding formats (bytes, bytes_only)
 // are rejected at the edge too, because the language response path cannot meter them.
 // nolint:nakedret
-func validatePoolingRequest(requestID string, requestBody []byte) (model, message string, errRes *extProcPb.ProcessingResponse) {
+func validatePoolingRequest(requestID string, requestBody []byte) (model string, cacheSalt *string, errRes *extProcPb.ProcessingResponse) {
 	return validateEngineNativeRequest(requestID, PathPooling, requestBody)
 }
 
@@ -741,7 +714,7 @@ func validatePoolingRequest(requestID string, requestBody []byte) (model, messag
 // takes the same "input" or "messages" forms as /pooling. Only "model" is required, and the
 // rest of the schema is left to the engine.
 // nolint:nakedret
-func validateNativeClassifyRequest(requestID string, requestBody []byte) (model, message string, errRes *extProcPb.ProcessingResponse) {
+func validateNativeClassifyRequest(requestID string, requestBody []byte) (model string, cacheSalt *string, errRes *extProcPb.ProcessingResponse) {
 	return validateEngineNativeRequest(requestID, PathNativeClassify, requestBody)
 }
 
@@ -749,12 +722,10 @@ func validateNativeClassifyRequest(requestID string, requestBody []byte) (model,
 // (/tokenize, /pooling, /classify), whose request bodies are a union of a completion
 // form ("prompt" for tokenize, "input" otherwise) and a chat form ("messages").
 // Only "model" is required - the one field the gateway routes on; a body without
-// any input field still reaches the engine, which owns that error. The routing
-// message is best-effort: parseChatMessages unquotes a JSON string and writes any
-// other JSON value (array, token ids) as raw bytes, so the whole input value becomes
-// one content item rather than being expanded into several.
+// any input field still reaches the engine, which owns that error. A chat-form body
+// whose "messages" array is empty is rejected, as for chat completions.
 // nolint:nakedret
-func validateEngineNativeRequest(requestID, endpointPath string, requestBody []byte) (model, message string, errRes *extProcPb.ProcessingResponse) {
+func validateEngineNativeRequest(requestID, endpointPath string, requestBody []byte) (model string, cacheSalt *string, errRes *extProcPb.ProcessingResponse) {
 	endpoint := strings.TrimPrefix(endpointPath, "/")
 	pooling := endpointPath == PathPooling
 	var req engineNativeReqMinimal
@@ -769,6 +740,7 @@ func validateEngineNativeRequest(requestID, endpointPath string, requestBody []b
 		return
 	}
 	model = req.Model
+	cacheSalt = parseCacheSalt(req.CacheSalt)
 
 	// Select the completion field by endpoint: tokenize reads "prompt", pooling
 	// and classify read "input". The other completion field is an ignored extra on
@@ -779,25 +751,19 @@ func validateEngineNativeRequest(requestID, endpointPath string, requestBody []b
 		completionField = req.Prompt
 	}
 
-	// Best-effort routing key: the completion form's raw field first, then the
-	// chat form's messages. Messages is held as raw JSON and parsed only when it
-	// is the chosen field, so a non-array value on a completion-form body cannot
-	// fail this unmarshal.
-	switch {
-	case len(completionField) > 0 && string(completionField) != jsonNull:
-		message, errRes = parseChatMessages(requestID, []contentItem{{Content: completionField}})
-	case len(req.Messages) > 0 && string(req.Messages) != jsonNull:
-		var msgs []contentItem
+	// The chat form's messages are checked only when the completion field is absent.
+	// Messages is held as raw JSON and parsed only then, so a non-array value on a
+	// completion-form body cannot fail this unmarshal.
+	if (len(completionField) == 0 || string(completionField) == jsonNull) &&
+		len(req.Messages) > 0 && string(req.Messages) != jsonNull {
+		var msgs []chatMessage
 		if err := sonic.Unmarshal(req.Messages, &msgs); err != nil {
-			// Non-array messages on a messages-only body: no routing key, but the
-			// engine owns the schema error, so forward without one.
+			// Non-array messages on a messages-only body: the engine owns the schema
+			// error, so forward it.
 			klog.ErrorS(nil, "error to unmarshal "+endpoint+" messages", "requestID", requestID, "reason", jsonParseReason(err))
-			break
+		} else if errRes = validateChatMessages(requestID, msgs); errRes != nil {
+			return
 		}
-		message, errRes = parseChatMessages(requestID, msgs)
-	}
-	if errRes != nil {
-		return
 	}
 
 	// Non-streaming engine paths reject stream at the edge, like embeddings;
@@ -865,12 +831,13 @@ func validateRoutingStrategyForPath(requestPath string, strategy types.RoutingAl
 	return nil
 }
 
-// validateClassifyRequest validates a classify request and returns the model and message.
+// validateClassifyRequest validates a classify request and returns the model.
 // nolint:nakedret
-func validateClassifyRequest(requestID string, requestBody []byte) (model, message string, errRes *extProcPb.ProcessingResponse) {
+func validateClassifyRequest(requestID string, requestBody []byte) (model string, cacheSalt *string, errRes *extProcPb.ProcessingResponse) {
 	type ClassifyRequest struct {
-		Model string          `json:"model"`
-		Input json.RawMessage `json:"input"`
+		Model     string          `json:"model"`
+		Input     json.RawMessage `json:"input"`
+		CacheSalt json.RawMessage `json:"cache_salt"`
 	}
 	var req ClassifyRequest
 	if err := json.Unmarshal(requestBody, &req); err != nil {
@@ -896,7 +863,6 @@ func validateClassifyRequest(requestID string, requestBody []byte) (model, messa
 			errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'input' cannot be an empty string", "", "input", HeaderErrorRequestBodyProcessing, "true")
 			return
 		}
-		message = inputStr
 	} else {
 		var inputArr []string
 		if err := json.Unmarshal(req.Input, &inputArr); err != nil {
@@ -907,10 +873,10 @@ func validateClassifyRequest(requestID string, requestBody []byte) (model, messa
 			errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'input' array cannot be empty", "", "input", HeaderErrorRequestBodyProcessing, "true")
 			return
 		}
-		message = strings.Join(inputArr, " ")
 	}
 
 	model = req.Model
+	cacheSalt = parseCacheSalt(req.CacheSalt)
 	return
 }
 
@@ -920,15 +886,13 @@ func validateClassifyRequest(requestID string, requestBody []byte) (model, messa
 // "questions" array are required too, so a body the engine would reject fails at the edge;
 // the question schema is left to the engine.
 //
-// The routing message is "input" alone: the engine renders it ahead of the questions, so it
-// is the shared prefix that prefix-cache-aware routing should see. For vLLM's user-message
-// array it is the JSON of the array rather than the rendered prompt, so only approximate.
 // nolint:nakedret
-func validateDecisionsRequest(requestID string, requestBody []byte) (model, message string, errRes *extProcPb.ProcessingResponse) {
+func validateDecisionsRequest(requestID string, requestBody []byte) (model string, cacheSalt *string, errRes *extProcPb.ProcessingResponse) {
 	var req struct {
 		Model     string          `json:"model"`
 		Input     json.RawMessage `json:"input"`
 		Questions json.RawMessage `json:"questions"`
+		CacheSalt json.RawMessage `json:"cache_salt"`
 	}
 	if err := sonic.Unmarshal(requestBody, &req); err != nil {
 		logRequestBodyParseFailure(requestID, PathDecisions, "error to unmarshal decisions object", err, requestBody)
@@ -946,8 +910,7 @@ func validateDecisionsRequest(requestID string, requestBody []byte) (model, mess
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'input' is a required property", "", "input", HeaderErrorRequestBodyProcessing, "true")
 		return
 	}
-	text, errMsg := decisionsInputText(input)
-	if errMsg != "" {
+	if errMsg := decisionsInputError(input); errMsg != "" {
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, errMsg, "", "input", HeaderErrorRequestBodyProcessing, "true")
 		return
 	}
@@ -958,7 +921,8 @@ func validateDecisionsRequest(requestID string, requestBody []byte) (model, mess
 		return
 	}
 
-	model, message = req.Model, text
+	model = req.Model
+	cacheSalt = parseCacheSalt(req.CacheSalt)
 	return
 }
 
@@ -967,14 +931,13 @@ func validateDecisionsRequest(requestID string, requestBody []byte) (model, mess
 // gateway does not refuse what the engine would answer. The question schema is left to the
 // engine.
 //
-// The routing message is the state alone: both engines put it at the head of every
-// question's prompt, so it is the prefix that prefix-cache-aware routing should see.
 // nolint:nakedret
-func validateSystemOneRequest(requestID string, requestBody []byte) (model, message string, errRes *extProcPb.ProcessingResponse) {
+func validateSystemOneRequest(requestID string, requestBody []byte) (model string, cacheSalt *string, errRes *extProcPb.ProcessingResponse) {
 	var req struct {
 		Model     string          `json:"model"`
 		State     json.RawMessage `json:"state"`
 		Questions json.RawMessage `json:"questions"`
+		CacheSalt json.RawMessage `json:"cache_salt"`
 	}
 	if err := sonic.Unmarshal(requestBody, &req); err != nil {
 		logRequestBodyParseFailure(requestID, PathSystemOne, "error to unmarshal systemone object", err, requestBody)
@@ -992,8 +955,7 @@ func validateSystemOneRequest(requestID string, requestBody []byte) (model, mess
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'state' is a required property", "", "state", HeaderErrorRequestBodyProcessing, "true")
 		return
 	}
-	text, _, ok := decisionText(state)
-	if !ok {
+	if _, ok := decisionValue(state); !ok {
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'state' must be a string, object, or array", "", "state", HeaderErrorRequestBodyProcessing, "true")
 		return
 	}
@@ -1004,7 +966,8 @@ func validateSystemOneRequest(requestID string, requestBody []byte) (model, mess
 		return
 	}
 
-	model, message = req.Model, text
+	model = req.Model
+	cacheSalt = parseCacheSalt(req.CacheSalt)
 	return
 }
 
@@ -1014,16 +977,17 @@ func validateSystemOneRequest(requestID string, requestBody []byte) (model, mess
 // The scoring options (label_token_ids, apply_softmax, item_first, score_extraction_token,
 // ...) are SGLang's to validate and are forwarded as sent.
 // nolint:nakedret
-func validateScoreRequest(requestID string, requestBody []byte) (model, message string, errRes *extProcPb.ProcessingResponse) {
+func validateScoreRequest(requestID string, requestBody []byte) (model string, cacheSalt *string, errRes *extProcPb.ProcessingResponse) {
 	if trimmed := bytes.TrimSpace(requestBody); len(trimmed) == 0 || trimmed[0] != '{' {
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "request body must be a JSON object", "", "", HeaderErrorRequestBodyProcessing, "true")
 		return
 	}
 	var req struct {
-		Model  string          `json:"model"`
-		Query  json.RawMessage `json:"query"`
-		Items  json.RawMessage `json:"items"`
-		Stream json.RawMessage `json:"stream"`
+		Model     string          `json:"model"`
+		Query     json.RawMessage `json:"query"`
+		Items     json.RawMessage `json:"items"`
+		Stream    json.RawMessage `json:"stream"`
+		CacheSalt json.RawMessage `json:"cache_salt"`
 	}
 	if err := sonic.Unmarshal(requestBody, &req); err != nil {
 		// The body can hold customer text, so log its size, not its content.
@@ -1053,41 +1017,9 @@ func validateScoreRequest(requestID string, requestBody []byte) (model, message 
 		}
 	}
 
-	model, message = req.Model, scoreRoutingText(req.Query, items)
+	model = req.Model
+	cacheSalt = parseCacheSalt(req.CacheSalt)
 	return
-}
-
-// scoreRoutingText picks the text prefix-cache-aware routing should see for a score request:
-// the query when it is non-blank text, otherwise the first item when items are text. Token-ID
-// queries and items give no routing text, because stringified ids would not share a prefix
-// with the same text sent as a string.
-func scoreRoutingText(query, items json.RawMessage) string {
-	if text, ok := jsonString(query); ok && strings.TrimSpace(text) != "" {
-		return text
-	}
-	if text, ok := jsonString(items); ok {
-		return text
-	}
-	var list []json.RawMessage
-	if items[0] == '[' && sonic.Unmarshal(items, &list) == nil && len(list) > 0 {
-		if text, ok := jsonString(list[0]); ok {
-			return text
-		}
-	}
-	return ""
-}
-
-// jsonString returns value as a Go string when it is a JSON string.
-func jsonString(value json.RawMessage) (string, bool) {
-	value = bytes.TrimSpace(value)
-	if len(value) == 0 || value[0] != '"' {
-		return "", false
-	}
-	var text string
-	if err := sonic.Unmarshal(value, &text); err != nil {
-		return "", false
-	}
-	return text, true
 }
 
 // validateAudioInputRequest parses and validates the body of a vLLM-Omni request that takes a
@@ -1099,14 +1031,15 @@ func jsonString(value json.RawMessage) (string, bool) {
 // A request-level "stream" field is deliberately not surfaced as a stream here: the response is
 // binary audio, so the gateway must never treat it as an SSE stream.
 // nolint:nakedret
-func validateAudioInputRequest(requestID string, requestBody []byte) (model, message string, errRes *extProcPb.ProcessingResponse) {
+func validateAudioInputRequest(requestID string, requestBody []byte) (model string, cacheSalt *string, errRes *extProcPb.ProcessingResponse) {
 	if trimmed := bytes.TrimSpace(requestBody); len(trimmed) == 0 || trimmed[0] != '{' {
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "request body must be a JSON object", "", "", HeaderErrorRequestBodyProcessing, "true")
 		return
 	}
 	var req struct {
-		Model string `json:"model"`
-		Input string `json:"input"`
+		Model     string          `json:"model"`
+		Input     string          `json:"input"`
+		CacheSalt json.RawMessage `json:"cache_salt"`
 	}
 	if err := sonic.Unmarshal(requestBody, &req); err != nil {
 		// The body can hold customer text, so log its size, not its content.
@@ -1126,7 +1059,8 @@ func validateAudioInputRequest(requestID string, requestBody []byte) (model, mes
 		return
 	}
 
-	model, message = req.Model, req.Input
+	model = req.Model
+	cacheSalt = parseCacheSalt(req.CacheSalt)
 	return
 }
 
@@ -1170,19 +1104,20 @@ func audioVoicesModel(requestPath string) (model string, errRes *extProcPb.Proce
 // Only the envelope is checked: a JSON object with a non-empty "model" to route on and a
 // non-empty "items" array of objects. What is inside an item (input, voice, ref_audio, a
 // per-item stream, ...) belongs to the engine, which reports a bad item as a failed entry in an
-// otherwise successful response, so one bad item must not fail the whole batch here. The returned
-// message joins the textual item inputs for routing. As with a single speech request, a "stream"
+// otherwise successful response, so one bad item must not fail the whole batch here. As with a
+// single speech request, a "stream"
 // field is deliberately not surfaced as a stream: the response is one JSON document, not SSE.
 // nolint:nakedret
-func validateAudioSpeechBatchRequest(requestID string, requestBody []byte) (model, message string, errRes *extProcPb.ProcessingResponse) {
+func validateAudioSpeechBatchRequest(requestID string, requestBody []byte) (model string, cacheSalt *string, errRes *extProcPb.ProcessingResponse) {
 	if trimmed := bytes.TrimSpace(requestBody); len(trimmed) == 0 || trimmed[0] != '{' {
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "request body must be a JSON object", "", "", HeaderErrorRequestBodyProcessing, "true")
 		return
 	}
 	// Items stay raw so a reference clip inlined as a base64 data URL is never decoded here.
 	var req struct {
-		Model string            `json:"model"`
-		Items []json.RawMessage `json:"items"`
+		Model     string            `json:"model"`
+		Items     []json.RawMessage `json:"items"`
+		CacheSalt json.RawMessage   `json:"cache_salt"`
 	}
 	if err := sonic.Unmarshal(requestBody, &req); err != nil {
 		// The body can hold customer text, so log its size, not its content.
@@ -1202,28 +1137,23 @@ func validateAudioSpeechBatchRequest(requestID string, requestBody []byte) (mode
 		return
 	}
 
-	inputs := make([]string, 0, len(req.Items))
 	for i, rawItem := range req.Items {
 		if trimmed := bytes.TrimSpace(rawItem); len(trimmed) == 0 || trimmed[0] != '{' {
 			param := fmt.Sprintf("items.%d", i)
 			errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, fmt.Sprintf("'%s' must be a JSON object", param), "", param, HeaderErrorRequestBodyProcessing, "true")
 			return
 		}
-		var item struct {
-			Input json.RawMessage `json:"input"`
-		}
+		var item struct{}
 		if err := sonic.Unmarshal(rawItem, &item); err != nil {
 			klog.ErrorS(nil, "error to unmarshal audio speech batch item", "requestID", requestID, "item", i, "reason", jsonParseReason(err), "itemBytes", len(rawItem))
 			errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "error processing request body", "", fmt.Sprintf("items.%d", i), HeaderErrorRequestBodyProcessing, "true")
 			return
 		}
 		// A missing, blank or non-string input is the engine's per-item error to report.
-		if input, ok := jsonString(item.Input); ok && strings.TrimSpace(input) != "" {
-			inputs = append(inputs, input)
-		}
 	}
 
-	model, message = req.Model, strings.Join(inputs, "\n")
+	model = req.Model
+	cacheSalt = parseCacheSalt(req.CacheSalt)
 	return
 }
 
@@ -1267,42 +1197,47 @@ func truncateForLog(b []byte) (string, bool) {
 	return string(b[:cut]), true
 }
 
-// decisionsInputText renders a /v1/decisions "input" value (a string, object, or array)
-// to text and returns an error message when it is not one of those or is blank.
-func decisionsInputText(input []byte) (text, errMsg string) {
-	text, blank, ok := decisionText(input)
+// decisionsInputError returns an error message when a /v1/decisions "input" value is not a
+// string, object, or array, or is blank.
+func decisionsInputError(input []byte) string {
+	blank, ok := decisionValue(input)
 	switch {
 	case !ok:
-		return "", "'input' must be a string, object, or array"
+		return "'input' must be a string, object, or array"
 	case blank:
-		return "", "'input' cannot be blank"
+		return "'input' cannot be blank"
 	}
-	return text, ""
+	return ""
 }
 
-// decisionText renders a JSON string, object, or array, the type SGLang calls a decision
-// text, to the text SGLang puts in the prompt. An object or array is re-serialized as compact
-// JSON the way SGLang does (see util.RenderJSONLikePython). blank reports what SGLang treats as
-// blank: an empty or whitespace-only string, or an empty object or array. ok is false for
-// any other JSON type or a value that does not parse.
-func decisionText(value []byte) (text string, blank, ok bool) {
+// decisionValue checks a JSON string, object, or array, the type SGLang calls a decision text.
+// blank reports what SGLang treats as blank: an empty or whitespace-only string, or an empty
+// object or array. ok is false for any other JSON type or a value that does not parse.
+func decisionValue(value []byte) (blank, ok bool) {
 	if len(value) == 0 {
-		return "", false, false
+		return false, false
 	}
 	switch value[0] {
 	case '"':
+		var text string
 		if err := sonic.Unmarshal(value, &text); err != nil {
-			return "", false, false
+			return false, false
 		}
-		return text, strings.TrimSpace(text) == "", true
+		return strings.TrimSpace(text) == "", true
 	case '{', '[':
-		rendered, err := util.RenderJSONLikePython(value)
-		if err != nil {
-			return "", false, false
+		var v any
+		if err := sonic.Unmarshal(value, &v); err != nil {
+			return false, false
 		}
-		return rendered, rendered == "{}" || rendered == "[]", true
+		switch v := v.(type) {
+		case map[string]any:
+			return len(v) == 0, true
+		case []any:
+			return len(v) == 0, true
+		}
+		return false, false
 	default:
-		return "", false, false
+		return false, false
 	}
 }
 

@@ -27,6 +27,7 @@ import pytest
 from aibrix.runtime.model_runtime import (
     MockEngineLauncher,
     ModelRuntime,
+    kvcached_env,
 )
 
 
@@ -824,6 +825,55 @@ def test_activate_is_idempotent():
     assert agent._launcher.launched == ["m1"]  # launched only once
 
 
+TEAM_A = {"namespace": "default", "name": "team-a", "uid": "uid-a"}
+TEAM_B = {"namespace": "default", "name": "team-b", "uid": "uid-b"}
+
+
+def test_activate_refuses_a_model_name_another_claim_runs():
+    agent = make_agent()
+    first = agent.activate(model_name="m1", artifact_url="hf://x", claim_ref=TEAM_A)
+
+    # The claim that runs the engine gets it back.
+    assert (
+        agent.activate(model_name="m1", artifact_url="hf://x", claim_ref=TEAM_A)
+        is first
+    )
+    with pytest.raises(
+        ValueError, match="'m1' on this pod belongs to ModelClaim default/team-a"
+    ):
+        agent.activate(model_name="m1", artifact_url="hf://x", claim_ref=TEAM_B)
+    assert agent._launcher.launched == ["m1"]
+    assert first.claim_ref == TEAM_A
+    # A request without a claim UID is not checked, as from an older controller.
+    assert agent.activate(model_name="m1", artifact_url="hf://x") is first
+
+
+def test_activate_refuses_the_failed_engine_of_another_claim():
+    agent = make_agent()
+    first = agent.activate(model_name="m1", artifact_url="hf://x", claim_ref=TEAM_A)
+    first.phase = "failed"
+
+    # A failed engine still holds the name on this pod, so another claim is
+    # refused as for one that runs. Only its own claim is told to stop it first.
+    with pytest.raises(
+        ValueError, match="'m1' on this pod belongs to ModelClaim default/team-a"
+    ):
+        agent.activate(model_name="m1", artifact_url="hf://x", claim_ref=TEAM_B)
+    with pytest.raises(RuntimeError, match="has failed on this pod"):
+        agent.activate(model_name="m1", artifact_url="hf://x", claim_ref=TEAM_A)
+    assert agent._launcher.launched == ["m1"]
+
+
+def test_activate_does_not_check_an_engine_without_a_claim():
+    agent = make_agent()
+    first = agent.activate(model_name="m1", artifact_url="hf://x")
+
+    assert (
+        agent.activate(model_name="m1", artifact_url="hf://x", claim_ref=TEAM_B)
+        is first
+    )
+
+
 def test_activate_distinct_ports_and_ipc_per_model():
     agent = make_agent()
     a = agent.activate(model_name="m1", artifact_url="hf://x")
@@ -1078,6 +1128,135 @@ def test_endpoints_activate_list_deactivate():
     assert all(m["model_name"] != "ep1" for m in listed["models"])
 
 
+def test_kvcached_env_prefers_runtime_managed_values():
+    env = kvcached_env(
+        "kvc_model",
+        extra={
+            "ENABLE_KVCACHED": "false",
+            "KVCACHED_AUTOPATCH": "0",
+            "KVCACHED_IPC_NAME": "other",
+        },
+    )
+
+    assert env["ENABLE_KVCACHED"] == "true"
+    assert env["KVCACHED_AUTOPATCH"] == "1"
+    assert env["KVCACHED_IPC_NAME"] == "kvc_model"
+
+
+def _engine_env_test_client():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from aibrix.runtime.model_runtime_api import model_runtime_router
+
+    app = FastAPI()
+    app.include_router(model_runtime_router)
+    return TestClient(app)
+
+
+def test_activate_applies_model_engine_env_only_to_its_process(monkeypatch, tmp_path):
+    import subprocess
+    from datetime import datetime, timezone
+
+    import aibrix.runtime.model_runtime as runtime_module
+    import aibrix.runtime.model_runtime_api as api
+    from aibrix.runtime.engine_registry import EngineRegistry
+    from aibrix.runtime.model_runtime import SubprocessEngineLauncher
+
+    monkeypatch.setattr(runtime_module, "pid_is_alive", lambda _: False)
+    monkeypatch.setattr(runtime_module, "process_group_is_alive", lambda _: False)
+    monkeypatch.setenv("OMP_NUM_THREADS", "4")
+    monkeypatch.delenv("MODEL_SPECIFIC_SETTING", raising=False)
+    monkeypatch.setenv("AIBRIX_WEIGHT_CACHE_DIR", str(tmp_path / "cache"))
+    launches = []
+
+    def fake_popen(cmd, env, start_new_session):
+        launches.append(env)
+        return SimpleNamespace(pid=4321 + len(launches), poll=lambda: None)
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    registry = EngineRegistry(tmp_path / "engines.json")
+    launcher = SubprocessEngineLauncher()
+    runtime = ModelRuntime(launcher, registry=registry)
+    monkeypatch.setattr(api, "get_model_runtime", lambda: runtime)
+    client = _engine_env_test_client()
+    for name, config in (
+        (
+            "override",
+            {
+                "env": {
+                    "OMP_NUM_THREADS": "1",
+                    "MODEL_SPECIFIC_SETTING": "literal",
+                }
+            },
+        ),
+        ("default", {}),
+    ):
+        response = client.post(
+            "/v1/runtime/models/activate",
+            json={
+                "model_name": name,
+                "artifact_url": "hf://x",
+                "engine_config": config,
+            },
+        )
+        assert response.status_code == 200, response.text
+
+    clock = [datetime.now(timezone.utc)]
+    recovered = ModelRuntime(launcher, registry=registry, now=lambda: clock[0])
+    restored = recovered.list_models()
+    assert all(inst.phase == "restarting" for inst in restored)
+    clock[0] = max(inst.next_restart_at for inst in restored)
+    recovered.supervise_once()
+
+    assert [env["OMP_NUM_THREADS"] for env in launches] == ["1", "4", "1", "4"]
+    assert all(env["ENABLE_KVCACHED"] == "true" for env in launches)
+    assert all(env["KVCACHED_AUTOPATCH"] == "1" for env in launches)
+    assert [env["KVCACHED_IPC_NAME"] for env in launches] == [
+        "kvc_override",
+        "kvc_default",
+        "kvc_override",
+        "kvc_default",
+    ]
+    assert [env.get("MODEL_SPECIFIC_SETTING") for env in launches] == [
+        "literal",
+        None,
+        "literal",
+        None,
+    ]
+    assert os.environ["OMP_NUM_THREADS"] == "4"
+    assert "MODEL_SPECIFIC_SETTING" not in os.environ
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"CUDA_VISIBLE_DEVICES": "0"},
+        {"VLLM_SERVER_DEV_MODE": "0"},
+        {"ENABLE_KVCACHED": "false"},
+        {"KVCACHED_AUTOPATCH": "0"},
+        {"KVCACHED_IPC_NAME": "other"},
+        {"INVALID=NAME": "value"},
+        {"OMP_NUM_THREADS": "1\0"},
+    ],
+)
+def test_activate_rejects_invalid_model_engine_env(env, monkeypatch):
+    import aibrix.runtime.model_runtime_api as api
+
+    runtime = make_agent()
+    monkeypatch.setattr(api, "get_model_runtime", lambda: runtime)
+    response = _engine_env_test_client().post(
+        "/v1/runtime/models/activate",
+        json={
+            "model_name": "bad-env",
+            "artifact_url": "hf://x",
+            "engine_config": {"env": env},
+        },
+    )
+    assert response.status_code == 400, response.text
+    assert not runtime.list_models()
+
+
 def test_a_deactivate_that_waits_does_not_stall_the_other_endpoints():
     # A deactivate waits for the runtime's operation lock, which an activation
     # that downloads weights, or a sleep, can hold for a minute. Waiting on the
@@ -1206,6 +1385,29 @@ def test_activate_endpoint_rejects_mismatched_vllm_parallelism(monkeypatch):
     assert response.status_code == 400, response.text
     assert response.json()["status"] == "error"
     assert "must equal 1 GPU" in response.json()["message"]
+
+
+def test_activate_endpoint_refuses_a_model_name_another_claim_runs():
+    client = _make_test_client()
+    body = {
+        "model_name": "shared",
+        "artifact_url": "hf://Org/Model",
+        "engine": "sglang",
+    }
+
+    first = client.post(
+        "/v1/runtime/models/activate", json={**body, "claim_ref": TEAM_A}
+    )
+    second = client.post(
+        "/v1/runtime/models/activate", json={**body, "claim_ref": TEAM_B}
+    )
+
+    assert first.status_code == 200, first.text
+    assert second.status_code == 400, second.text
+    assert second.json()["status"] == "error"
+    assert (
+        "on this pod belongs to ModelClaim default/team-a" in second.json()["message"]
+    )
 
 
 def test_activate_endpoint_rejects_gpu_memory_utilization_for_kvcached():

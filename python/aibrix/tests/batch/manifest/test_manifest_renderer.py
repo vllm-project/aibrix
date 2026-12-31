@@ -336,6 +336,36 @@ class TestRendererHappyPath:
         assert env["STORAGE_TYPE"] == "local"
         assert env["STORAGE_LOCAL_PATH"] == "/tmp/aibrix-storage"
 
+    def test_azure_workload_identity_wired_on_worker_pod(
+        self, renderer_factory, monkeypatch
+    ):
+        monkeypatch.setenv("STORAGE_TYPE", "azure")
+        monkeypatch.setenv("WORKER_STORAGE_AZURE_SERVICE_ACCOUNT", "azure-batch-sa")
+        monkeypatch.setenv(
+            "WORKER_STORAGE_AZURE_CLIENT_ID", "00000000-0000-0000-0000-000000000001"
+        )
+        monkeypatch.setattr(envs, "STORAGE_AZURE_CONTAINER", "batch-data")
+        monkeypatch.setattr(envs, "STORAGE_AZURE_ACCOUNT_NAME", "myaccount")
+        monkeypatch.setattr(envs, "STORAGE_AZURE_CONNECTION_STRING", None)
+        monkeypatch.setattr(envs, "STORAGE_AZURE_ACCOUNT_KEY", None)
+        monkeypatch.setattr(envs, "STORAGE_AZURE_SAS_TOKEN", None)
+        monkeypatch.setattr(envs, "STORAGE_AZURE_ACCOUNT_URL", None)
+        r = renderer_factory(
+            templates=[_vllm_template(count=1)],
+            profiles=[_profile()],
+        )
+        m = r.render(session_id="s1", spec=_spec())
+        pod_template = m["spec"]["template"]
+        assert (
+            pod_template["metadata"]["labels"]["azure.workload.identity/use"] == "true"
+        )
+        assert pod_template["spec"]["serviceAccountName"] == "azure-batch-sa"
+        worker = _worker_container(m)
+        env = {e["name"]: e.get("value") for e in worker["env"]}
+        assert env["STORAGE_TYPE"] == "azure"
+        assert env["STORAGE_AZURE_CONTAINER"] == "batch-data"
+        assert env["AZURE_CLIENT_ID"] == "00000000-0000-0000-0000-000000000001"
+
     def test_default_profile_used_when_omitted(self, renderer_factory):
         r = renderer_factory(
             templates=[_vllm_template(count=1)],

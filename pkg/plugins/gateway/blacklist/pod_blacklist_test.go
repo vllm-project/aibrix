@@ -463,6 +463,12 @@ func TestPodBlacklist_FilterBlacklisted_AllocatesOnlyToDropAPod(t *testing.T) {
 	excluded := blacklistTestPod("x")
 	b.SetLoadExcluded(excluded, true)
 	healthy := []*v1.Pod{blacklistTestPod("1"), blacklistTestPod("2"), blacklistTestPod("3")}
+	// The cache registers the key of every pod it tracks, so routing builds none. Without this
+	// the count depends on the compiler inlining PodKey, which a -race build does not.
+	for _, pod := range append([]*v1.Pod{excluded}, healthy...) {
+		utils.RegisterPodKey(pod.Namespace, pod.Name)
+		t.Cleanup(func() { utils.UnregisterPodKey(pod.Namespace, pod.Name) })
+	}
 
 	assert.Equal(t, healthy, b.FilterBlacklisted(healthy))
 	assert.Zero(t, testing.AllocsPerRun(100, func() { _ = b.FilterBlacklisted(healthy) }))

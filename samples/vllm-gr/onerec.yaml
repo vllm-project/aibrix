@@ -1,0 +1,121 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: onerec
+  labels:
+    model.aibrix.ai/name: onerec
+    model.aibrix.ai/port: "8000"
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      model.aibrix.ai/name: onerec
+  template:
+    metadata:
+      labels:
+        model.aibrix.ai/name: onerec
+        model.aibrix.ai/port: "8000"
+        model.aibrix.ai/engine: vllm
+        model.aibrix.ai/metric-port: "8000"
+    spec:
+      initContainers:
+        - name: prepare-onerec
+          image: registry.example.com/vllm-gr:v0.34.0
+          workingDir: /opt/vllm-gr
+          command: ["bash", "-ec"]
+          args:
+            - |
+              hf download OpenOneRec/OneRec-1.7B \
+                --revision cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b \
+                --local-dir /artifacts/model
+              python -m examples.online_serving.catalog.prepare_serving_config \
+                --model /artifacts/model \
+                --constraint-backend cuda \
+                --workdir /artifacts/catalog
+          env:
+            - name: HF_HOME
+              value: /artifacts/hf-cache
+            - name: HF_HUB_DOWNLOAD_TIMEOUT
+              value: "120"
+          volumeMounts:
+            - name: artifacts
+              mountPath: /artifacts
+      containers:
+        - name: vllm-gr
+          image: registry.example.com/vllm-gr:v0.34.0
+          command: ["vllm"]
+          args:
+            - serve
+            - /artifacts/model
+            - --gr
+            - --host
+            - 0.0.0.0
+            - --port
+            - "8000"
+            - --served-model-name
+            - onerec
+            - --config
+            - /artifacts/catalog/vllm_gr_config.yaml
+            - --trust-remote-code
+            - --tensor-parallel-size
+            - "1"
+            - --max-logprobs
+            - "128"
+            - --max-num-seqs
+            - "128"
+            - --max-model-len
+            - "2048"
+            - --max-num-batched-tokens
+            - "2048"
+            - --async-scheduling
+            - --no-enable-chunked-prefill
+          env:
+            - name: VLLM_USE_FLASHINFER_SAMPLER
+              value: "0"
+          ports:
+            - name: http
+              containerPort: 8000
+          resources:
+            limits:
+              nvidia.com/gpu: "1"
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            failureThreshold: 60
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: artifacts
+              mountPath: /artifacts
+              readOnly: true
+            - name: shared-memory
+              mountPath: /dev/shm
+      volumes:
+        - name: artifacts
+          emptyDir: {}
+        - name: shared-memory
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: onerec
+spec:
+  type: ClusterIP
+  selector:
+    model.aibrix.ai/name: onerec
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http

@@ -42,7 +42,7 @@ How it works
   ``INFERENCE_ENGINE_ENDPOINT`` (``http://localhost:8000`` by default).
 * The controller manager flag ``--enable-runtime-sidecar`` only affects the ModelAdapter
   (LoRA) controller. With it on, that controller uses the runtime API on ``8080`` when a
-  container named ``aibrix-runtime`` is present and the engine's own API on ``8000`` otherwise.
+  container named ``aibrix-runtime`` is present and the engine's own API on its ``model.aibrix.ai/port`` label (``8000`` if unset) otherwise.
   The flag defaults to off in the binary. A standard install passes it, so the installed
   controller uses the runtime when the sidecar is present. The ModelClaim controller always
   uses the runtime on ``8080``, regardless of the flag.
@@ -150,9 +150,9 @@ The flag only changes how the ModelAdapter controller talks to a pod. A standard
 
     ./bin/controller-manager --enable-runtime-sidecar=true
 
-- Flag off: the ModelAdapter controller always calls the engine on port 8000, even if the sidecar is injected.
+- Flag off: the ModelAdapter controller always calls the engine on its ``model.aibrix.ai/port`` label (8000 if unset), even if the sidecar is injected.
 - Flag on, and the pod has an ``aibrix-runtime`` container: the controller calls the runtime on port 8080.
-- Flag on, and the sidecar is absent: the controller calls the engine on port 8000.
+- Flag on, and the sidecar is absent: the controller calls the engine on its ``model.aibrix.ai/port`` label (8000 if unset).
 
 ModelClaim does not consult this flag. It always calls the runtime on port 8080.
 
@@ -458,6 +458,31 @@ Then use AI Runtime to download the model from GCS:
     python -m aibrix.downloader \
         --model-uri gs://aibrix-model-artifacts/deepseek-coder-6.7b-instruct/ \
         --local-dir /tmp/aibrix/models_gcs/
+
+
+Download From Azure Blob Storage
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Azure Blob Storage uses ``az://`` URIs and authenticates via
+``DefaultAzureCredential`` (for example Azure Kubernetes Service Workload
+Identity or Managed Identity), ``AZURE_STORAGE_SAS_TOKEN``,
+``AZURE_STORAGE_ACCOUNT_KEY``, or ``AZURE_STORAGE_CONNECTION_STRING``.
+
+.. code-block:: bash
+
+    # General settings
+    export DOWNLOADER_ALLOW_FILE_SUFFIX="json, safetensors"
+    export DOWNLOADER_NUM_THREADS=16
+    # Azure Blob Storage settings (credentials optional with AKS Workload Identity)
+    export AZURE_STORAGE_ACCOUNT_NAME="myaccount"
+
+
+Then use AI Runtime to download the model from Azure Blob Storage:
+
+.. code-block:: bash
+
+    python -m aibrix.downloader \
+        --model-uri az://aibrix-model-artifacts/deepseek-coder-6.7b-instruct/ \
+        --local-dir /tmp/aibrix/models_azure/
 
 
 Model Configuration API

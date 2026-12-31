@@ -298,7 +298,7 @@ Before a prefill response arrives, `prompt_tokens` is estimated as one token per
 
 Least-loaded decode scoring with a bounded preference for the pod that already holds the request's prefix (issue #3696). The gateway credits each admitted request's prefix hashes to its decode pod when decode prefix crediting is active, which is when `AIBRIX_DECODE_PREFIX_AFFINITY=true` **or** the decode policy is `cache_load` (via `AIBRIX_DECODE_SCORE_POLICY` or the `decodeScorePolicy` routing config): the policy reads those credits, so selecting it also writes them. With neither set, no decode pod key is written and blocks carry no extra pod key.
 
-The decode credit lives in the same shared prefix index as the prefill credit, on one queued job, applied in a single `AddPrefixPods` pass (one lock, one dirty mark per block), so a rejected request credits neither pod and a full `prefixUpdateCh` drops both credits together. The roles stay apart through the ready-set filter every lookup already applies: prefill scoring passes the prefill pod set, decode matching passes the decode pod set, and a pod key from the other role is never returned. A combined-role pod (prefill and decode in one) is in both ready sets, so its decode credit is also visible to prefill scoring and vice versa; that cross-visibility only affects pods that genuinely serve both roles. With `AIBRIX_STATESYNC_ENABLED`, the decode credit replicates through the existing `prefixcache` sync - no new namespace or wiring - and a replica running with crediting off still ingests the decode keys harmlessly (it never matches against them, since its decode lookups do not run).
+The decode credit lives in the same shared prefix index as the prefill credit, on one queued job, applied in a single `AddPrefixPods` pass (one lock hold and one write per block), so a rejected request credits neither pod and a full `prefixUpdateCh` drops both credits together. The roles stay apart through the ready-set filter every lookup already applies: prefill scoring passes the prefill pod set, decode matching passes the decode pod set, and a pod key from the other role is never returned. A combined-role pod (prefill and decode in one) is in both ready sets, so its decode credit is also visible to prefill scoring and vice versa; that cross-visibility only affects pods that genuinely serve both roles. With `AIBRIX_PREFIX_CACHE_SYNC_ENABLED`, the decode credit is published to peers as its own update through the existing prefix sync - no new namespace or wiring - and a replica running with crediting off still ingests the decode keys harmlessly (it never matches against them, since its decode lookups do not run).
 
 ```
 decode_score = running_requests / max_running_requests + (1 - matchPct/100) * weight
@@ -385,11 +385,13 @@ When bucketing routes the request to a combined pod instead, `Route` runs the sa
 ### vLLM (`AIBRIX_KV_CONNECTOR_TYPE=shfs`, default)
 
 ```
-Gateway ──POST /v1/... (max_tokens=1, kv_transfer_params={do_remote_decode:true})──► Prefill Pod
+Gateway ──POST /v1/... (max_tokens=1, kv_transfer_params={do_remote_decode:true, transfer_id})──► Prefill Pod
          ◄── response {kv_transfer_params: {remote_block_ids, ...}} ──────────────── Prefill Pod
 
 Gateway updates ReqBody:
   kv_transfer_params.remote_host = prefill_pod_ip
+  kv_transfer_params.transfer_id = the id sent to the prefill pod
+  (unchanged when the response has no kv_transfer_params, or null)
 
 Gateway ──POST /v1/... (with kv_transfer_params)──────────────────────────────────► Decode Pod
 ```
@@ -774,7 +776,7 @@ Metrics: `pd_bucket_serve_band_total` and `pd_bucket_serve_prompt_tokens_total` 
 |----------|---------|-------------|
 | `AIBRIX_PREFILL_SCORE_POLICY` | `prefix_cache` | Prefill pod scoring: `prefix_cache`, `least_request`, `conductor`, `token_load`, `hybrid_cache_load` or a [scorer list](#scorer-lists). Any other value logs a warning and falls back to `prefix_cache`. |
 | `AIBRIX_DECODE_SCORE_POLICY` | `load_balance` | Decode pod scoring for `selectFinalPDPair`: `load_balance` (formerly `load_balancing`, still accepted), `least_request`, `conductor`, `token_load`, `cache_load` or a [scorer list](#scorer-lists). Any other value logs a warning and falls back to `load_balance`. |
-| `AIBRIX_DECODE_PREFIX_AFFINITY` | `false` | Credit each admitted request's prefix hashes to its selected decode pod, alongside the prefill credit in the shared prefix index (issue #3696). One queued job carries both credits, so a full `prefixUpdateCh` drops both together. Decode pod choice only uses the credits under the `cache_load` policy, which also turns this crediting on by itself. With `AIBRIX_STATESYNC_ENABLED`, the credits replicate through the existing `prefixcache` sync. |
+| `AIBRIX_DECODE_PREFIX_AFFINITY` | `false` | Credit each admitted request's prefix hashes to its selected decode pod, alongside the prefill credit in the shared prefix index (issue #3696). One queued job carries both credits, so a full `prefixUpdateCh` drops both together. Decode pod choice only uses the credits under the `cache_load` policy, which also turns this crediting on by itself. With `AIBRIX_PREFIX_CACHE_SYNC_ENABLED`, the credits replicate through the existing prefix sync. |
 | `AIBRIX_DECODE_PREFIX_AFFINITY_WEIGHT` | `0.25` | `cache_load` weight on the unmatched share of the prefix, range [0, 1]. See [`cache_load`](#cache_load-opt-in-decode-prefix-affinity). |
 | `AIBRIX_DECODE_MIN_MATCH_PCT` | `10` | `cache_load` ignores decode prefix matches below this percentage (0 disables). An effective `MinMatchPct` above 0 (`AIBRIX_MIN_MATCH_PCT` or profile `minMatchPct`) wins. Invalid values fall back to 10. |
 | `AIBRIX_KV_CONNECTOR_TYPE` | `shfs` | KV transfer backend: `shfs` (GPU/SHFS), `nixl` (Neuron/NIXL), or `mooncake` (Mooncake) |

@@ -185,6 +185,7 @@ func (a *syncIndexerAdapter) ProcessBlockStored(ctx context.Context, event kveve
 		Tokens:          event.Tokens,
 		Medium:          event.Medium,
 		LoraName:        event.LoraName,
+		CacheSalt:       event.CacheSalt,
 		GroupIdx:        event.GroupIdx,
 	}
 
@@ -209,4 +210,15 @@ func (a *syncIndexerAdapter) ProcessBlockRemoved(ctx context.Context, event kvev
 // RemovePrefix implements kvevent.SyncIndexer interface
 func (a *syncIndexerAdapter) RemovePrefix(ctx context.Context, modelName string, loraID int64, podKey string) error {
 	return a.indexer.RemovePrefix(modelName, loraID, podKey)
+}
+
+// RemoveSource implements kvevent.SyncIndexer interface
+func (a *syncIndexerAdapter) RemoveSource(ctx context.Context, modelName string, loraID int64, source string) error {
+	return a.indexer.RemoveSource(modelName, loraID, source)
+}
+
+// SetSyncIndexerForTest sets the sync indexer for testing purposes only
+// This allows integration tests to inject a real indexer
+func SetSyncIndexerForTest(s *Store, indexer *syncindexer.SyncPrefixHashTable) {
+	s.syncPrefixIndexer = indexer
 }

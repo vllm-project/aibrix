@@ -26,6 +26,8 @@ logger = init_logger(__name__)
 class RedisPipeline(Protocol):
     def get(self, name: bytes | str | memoryview) -> Any: ...
 
+    def exists(self, *names: bytes | str | memoryview) -> Any: ...
+
     def smembers(self, name: bytes | str | memoryview) -> Any: ...
 
     def set(
@@ -62,6 +64,12 @@ class RedisPipeline(Protocol):
         self,
         name: bytes | str | memoryview,
         *values: bytes | bytearray | memoryview | str | int | float,
+    ) -> Any: ...
+
+    def zscore(
+        self,
+        name: bytes | str | memoryview,
+        value: bytes | bytearray | memoryview | str | int | float,
     ) -> Any: ...
 
     def delete(self, *names: bytes | str | memoryview) -> Any: ...
@@ -161,6 +169,16 @@ class AsyncRedis(Protocol):
         value: bytes | bytearray | memoryview | str | int | float,
     ) -> Optional[float]: ...
 
+    async def zcard(self, name: bytes | str | memoryview) -> Any: ...
+
+    async def zscan(
+        self,
+        name: bytes | str | memoryview,
+        cursor: int = 0,
+        match: str | None = None,
+        count: int | None = None,
+    ) -> tuple[int, list[tuple[Any, Any]]]: ...
+
     async def zrem(
         self,
         name: bytes | str | memoryview,
@@ -191,9 +209,18 @@ class AsyncRedis(Protocol):
 
 
 async def run_pipeline(
-    client: AsyncRedis, callback: Callable[[RedisPipeline], Any]
+    client: AsyncRedis,
+    callback: Callable[[RedisPipeline], Any],
+    *,
+    transaction: bool = False,
 ) -> list[Any]:
-    pipeline = client.pipeline()
+    """Send the commands ``callback`` queues in one round trip.
+
+    Not a transaction by default: callers batch to save round trips, and a
+    clustered or proxied Redis refuses a MULTI whose keys span slots. Pass
+    ``transaction=True`` only for a group that shares one key.
+    """
+    pipeline = client.pipeline(transaction=transaction)
     callback(pipeline)
     return await pipeline.execute()
 

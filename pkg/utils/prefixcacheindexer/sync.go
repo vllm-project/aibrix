@@ -17,244 +17,254 @@ limitations under the License.
 package prefixcacheindexer
 
 import (
-	"context"
-	"encoding/json"
-	"fmt"
-	"strconv"
+	"sort"
 	"time"
-
-	"github.com/vllm-project/aibrix/pkg/utils/syncable"
 )
 
-// blockWire is the serialized form of Block for Redis (time as Unix nano).
-type blockWire struct {
-	ModelToPods map[string]map[string]int64 `json:"model_to_pods"`
+const (
+	// pendingBucket groups accesses of one model and pod that are close in time.
+	pendingBucket = 10 * time.Second
+	// applyChunk bounds how many blocks one ApplyRemote lock hold covers.
+	applyChunk = 1024
+)
+
+// PrefixUpdate reports that the blocks were routed to the pod around Seen.
+type PrefixUpdate struct {
+	Model  string
+	Pod    string // namespace/name
+	Seen   time.Time
+	Hashes []uint64
 }
 
-func encodeBlock(b Block) ([]byte, error) {
-	w := blockWire{ModelToPods: make(map[string]map[string]int64)}
-	for model, pods := range b.modelToPods {
-		w.ModelToPods[model] = make(map[string]int64)
-		for pod, t := range pods {
-			w.ModelToPods[model][pod] = t.UnixNano()
-		}
-	}
-	return json.Marshal(w)
+// EvictionDuration is how long a pod keeps matching a block after its last access.
+func EvictionDuration() time.Duration {
+	return prefixCacheEvictionDuration
 }
 
-func decodeBlock(data []byte) (Block, error) {
-	var w blockWire
-	if err := json.Unmarshal(data, &w); err != nil {
-		return Block{}, err
-	}
-	b := Block{modelToPods: make(map[string]map[string]time.Time)}
-	for model, pods := range w.ModelToPods {
-		b.modelToPods[model] = make(map[string]time.Time)
-		for pod, nano := range pods {
-			b.modelToPods[model][pod] = time.Unix(0, nano)
-		}
-	}
-	return b, nil
+// Refresh hot prefixes at least once a minute, or sooner for short eviction windows.
+func refreshInterval() time.Duration {
+	return min(time.Minute, prefixCacheEvictionDuration/4)
 }
 
-// GetSnapshotForSync returns the current prefix cache state as id -> serialized Block
-// for use by a Redis sync layer. Caller must not modify the returned map.
-func (c *PrefixHashTable) GetSnapshotForSync(ctx context.Context) (map[string][]byte, error) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	out := make(map[string][]byte)
-	var encodeErr error
-	c.store.Range(func(blockHash uint64, block Block) bool {
-		select {
-		case <-ctx.Done():
-			return false
-		default:
+type holder struct {
+	model, pod string
+}
+
+// Keep insertion order for prefix chains, and one timestamp per hash even
+// when a refresh or a retry crosses a time bucket.
+type pendingHashes struct {
+	order []uint64
+	seen  map[uint64]int64
+}
+
+// pendingUpdates holds what peers have not been told yet, apart from the blocks themselves, so
+// local eviction cannot lose it. It is guarded by the table's lock.
+type pendingUpdates struct {
+	holders map[holder]*pendingHashes
+	count   int
+	limit   int
+
+	// Half a table of insertions is a heuristic for eviction on peers. Hits on
+	// other blocks can age a shared ancestor out of a peer's LRU sooner.
+	// The next access after refreshInterval() still triggers a refresh.
+	insertions    int
+	refreshBefore int64
+	firstSeen     int64
+}
+
+// Keep grouping accesses within a batch, but don't round a new batch back to
+// the previous one's timestamp. A peer treats equal timestamps as duplicates.
+func (p *pendingUpdates) begin(now int64, blocks int) int64 {
+	if p == nil {
+		return 0
+	}
+	if p.count == 0 {
+		p.firstSeen = now
+	}
+	// Check every request, even mid-batch. A single large request can skip
+	// past half a table and evict an ancestor before its next access.
+	if p.insertions >= max(1, p.limit/2) || p.insertions+blocks > p.limit {
+		// A peer may have published an ancestor since this batch started.
+		// Refresh it too. queue coalesces hashes already pending locally.
+		p.refreshBefore = now
+		// The refresh also covers entries already in this batch, so start counting
+		// again now. Otherwise every later request would get its own timestamp.
+		p.insertions = 0
+	}
+	return max(p.firstSeen, p.refreshBefore, now-now%int64(pendingBucket))
+}
+
+func (p *pendingUpdates) wants(access podAccess, now int64) bool {
+	return p != nil && (access.published < p.refreshBefore || now-access.published >= int64(refreshInterval()))
+}
+
+// Look up the holder once per request, and only if it has updates to send.
+func (p *pendingUpdates) group(model, pod string, hint int) *pendingHashes {
+	key := holder{model, pod}
+	if group := p.holders[key]; group != nil {
+		return group
+	}
+	if p.count >= p.limit {
+		return nil
+	}
+	n := min(hint, p.limit-p.count)
+	group := &pendingHashes{order: make([]uint64, 0, n), seen: make(map[uint64]int64, n)}
+	p.holders[key] = group
+	return group
+}
+
+// Coalesce before checking capacity. A retry must never overwrite a newer observation.
+func (p *pendingUpdates) queue(group *pendingHashes, hash uint64, seen int64) bool {
+	if group == nil {
+		return false
+	}
+	if prev, ok := group.seen[hash]; ok {
+		if seen > prev {
+			group.seen[hash] = seen
 		}
-		data, err := encodeBlock(block)
-		if err != nil {
-			encodeErr = fmt.Errorf("encodeBlock %d: %w", blockHash, err)
-			return false
-		}
-		out[strconv.FormatUint(blockHash, 10)] = data
 		return true
+	}
+	if p.count >= p.limit {
+		return false
+	}
+	group.seen[hash] = seen
+	group.order = append(group.order, hash)
+	p.count++
+	return true
+}
+
+// EnableSync starts tracking local changes. Repeated calls preserve pending updates.
+func (c *PrefixHashTable) EnableSync() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pending == nil {
+		c.pending = &pendingUpdates{holders: make(map[holder]*pendingHashes), limit: prefixCacheBlockNumber}
+	}
+}
+
+// RefreshOnNextAccess lets active prefixes be published again when the
+// transport is running out of history. Cold prefixes stay off the queue.
+func (c *PrefixHashTable) RefreshOnNextAccess() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pending != nil {
+		c.pending.refreshBefore = c.now().UnixNano()
+	}
+}
+
+// Seed returns the hash seed. Only tables with the same seed and block size can share updates.
+func (c *PrefixHashTable) Seed() uint64 {
+	return c.seed
+}
+
+// DrainUpdates removes and returns the pending updates, oldest first. Hand them back with
+// RestoreUpdates if they could not be published.
+func (c *PrefixHashTable) DrainUpdates() []PrefixUpdate {
+	c.mu.Lock()
+	if c.pending == nil || c.pending.count == 0 {
+		c.mu.Unlock()
+		return nil
+	}
+	drained := c.pending.holders
+	c.pending.holders = make(map[holder]*pendingHashes)
+	c.pending.count = 0
+	staleBefore := c.now().Add(-prefixCacheEvictionDuration).UnixNano()
+	c.mu.Unlock()
+
+	updates := make([]PrefixUpdate, 0, len(drained))
+	// Group by the final timestamp outside the routing lock.
+	for key, group := range drained {
+		buckets := make(map[int64][]uint64)
+		for _, hash := range group.order {
+			seen := group.seen[hash]
+			if seen < staleBefore {
+				continue
+			}
+			// Reuse the slice for the first live bucket. Writes never
+			// overtake the read position, even with interleaved buckets.
+			if len(buckets) == 0 {
+				buckets[seen] = group.order[:0]
+			}
+			buckets[seen] = append(buckets[seen], hash)
+		}
+		for seen, hashes := range buckets {
+			updates = append(updates, PrefixUpdate{Model: key.model, Pod: key.pod, Seen: time.Unix(0, seen), Hashes: hashes})
+		}
+	}
+	sort.Slice(updates, func(i, j int) bool {
+		a, b := updates[i], updates[j]
+		if !a.Seen.Equal(b.Seen) {
+			return a.Seen.Before(b.Seen)
+		}
+		if a.Model != b.Model {
+			return a.Model < b.Model
+		}
+		return a.Pod < b.Pod
 	})
-	if encodeErr != nil {
-		return nil, encodeErr
-	}
-	return out, ctx.Err()
+	return updates
 }
 
-// EncodeBlockForSync returns the serialized form of the block for the given
-// block hash, or nil if not present. Use with statesync.Sync.Put for optional
-// write-through after AddPrefix; default gateway wiring uses periodic delta push only.
-func (c *PrefixHashTable) EncodeBlockForSync(blockHash uint64) ([]byte, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	block, ok := c.store.Get(blockHash)
-	if !ok {
-		return nil, false
-	}
-	data, err := encodeBlock(block)
-	if err != nil {
-		return nil, false
-	}
-	return data, true
-}
-
-// GetDeltaForSync returns only entities that changed since last ClearDirtyForSync
-// (updated id->bytes; deleted is nil — evictions are not tracked).
-//
-// If a block was marked dirty then evicted from the local LRU before the next push,
-// it is skipped here (no Redis delete is sent). Stale Redis keys for that entity age
-// out via per-key TTL; do not assume immediate cross-replica delete propagation.
-func (c *PrefixHashTable) GetDeltaForSync(ctx context.Context) (updated map[string][]byte, deleted []string, err error) {
-	// Snapshot dirty IDs and copy block data under a read lock so the routing
-	// path (seqSearchPrefix, also an RLock caller) is not blocked during JSON
-	// encoding. Block.modelToPods contains maps (reference types), so a deep
-	// copy is required before releasing the lock.
-	c.mu.RLock()
-	c.deltaSeq.Store(c.dirtySeq)
-	if len(c.dirtyIds) == 0 {
-		c.mu.RUnlock()
-		return nil, nil, nil
-	}
-	type pendingBlock struct {
-		id    string
-		block Block
-	}
-	work := make([]pendingBlock, 0, len(c.dirtyIds))
-	for id := range c.dirtyIds {
-		blockHash, e := strconv.ParseUint(id, 10, 64)
-		if e != nil {
-			continue
-		}
-		block, ok := c.store.Get(blockHash)
-		if !ok {
-			continue // evicted since marked dirty; Redis key may linger until TTL
-		}
-		work = append(work, pendingBlock{id: id, block: copyBlock(block)})
-	}
-	c.mu.RUnlock()
-
-	if len(work) == 0 {
-		return nil, nil, nil
-	}
-	updated = make(map[string][]byte, len(work))
-	for _, p := range work {
-		select {
-		case <-ctx.Done():
-			return nil, nil, ctx.Err()
-		default:
-		}
-		data, e := encodeBlock(p.block)
-		if e != nil {
-			continue
-		}
-		updated[p.id] = data
-	}
-	return updated, nil, nil
-}
-
-// copyBlock returns a deep copy of b so its map fields can be safely read
-// outside any lock after the read lock is released.
-func copyBlock(b Block) Block {
-	out := Block{modelToPods: make(map[string]map[string]time.Time, len(b.modelToPods))}
-	for model, pods := range b.modelToPods {
-		cp := make(map[string]time.Time, len(pods))
-		for pod, t := range pods {
-			cp[pod] = t
-		}
-		out.modelToPods[model] = cp
-	}
-	return out
-}
-
-// ClearDirtyForSync clears the blocks returned by the last GetDeltaForSync after
-// a successful delta push. Blocks changed after that call stay dirty.
-func (c *PrefixHashTable) ClearDirtyForSync(ctx context.Context) error {
+// RestoreUpdates makes drained updates pending again. Updates over the limit are dropped; peers
+// learn about those blocks on their next access.
+func (c *PrefixHashTable) RestoreUpdates(updates []PrefixUpdate) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	pushed := c.deltaSeq.Load()
-	for id, seq := range c.dirtyIds {
-		if seq <= pushed {
-			delete(c.dirtyIds, id)
+	if c.pending == nil {
+		return
+	}
+	// Newest first, so that the oldest updates are the ones dropped.
+	for i := len(updates) - 1; i >= 0; i-- {
+		u := updates[i]
+		seen := u.Seen.UnixNano()
+		if len(u.Hashes) == 0 {
+			continue
+		}
+		group := c.pending.group(u.Model, u.Pod, len(u.Hashes))
+		for _, hash := range u.Hashes {
+			if c.pending.queue(group, hash, seen) {
+				continue
+			}
+			// Release only the discarded update's suppression marker.
+			block, ok := c.store.Get(hash)
+			if !ok {
+				continue
+			}
+			pods := block.modelToPods[u.Model]
+			if access, ok := pods[u.Pod]; ok && access.published == seen {
+				access.published = 0
+				pods[u.Pod] = access
+			}
 		}
 	}
-	return nil
 }
 
-// ApplyRemoteForSync applies one entity from remote (Redis) into the local store.
-// id is the block hash as string; data is the serialized Block.
-func (c *PrefixHashTable) ApplyRemoteForSync(ctx context.Context, id string, data []byte) error {
-	blockHash, err := strconv.ParseUint(id, 10, 64)
-	if err != nil {
-		return fmt.Errorf("invalid block id %q: %w", id, err)
+// ApplyRemote merges an update from another gateway. It does not become a local change, and it
+// refreshes only blocks for which it is news.
+func (c *PrefixHashTable) ApplyRemote(u PrefixUpdate) {
+	for start := 0; start < len(u.Hashes); start += applyChunk {
+		c.applyRemoteChunk(u, u.Hashes[start:min(start+applyChunk, len(u.Hashes))])
 	}
-	block, err := decodeBlock(data)
-	if err != nil {
-		return err
-	}
+}
+
+func (c *PrefixHashTable) applyRemoteChunk(u PrefixUpdate, hashes []uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	existing, ok := c.store.Get(blockHash)
-	if ok {
-		// Merge: keep newer of each pod's last access time per model
-		for model, pods := range block.modelToPods {
-			if existing.modelToPods[model] == nil {
-				existing.modelToPods[model] = make(map[string]time.Time)
-			}
-			for pod, t := range pods {
-				if cur, has := existing.modelToPods[model][pod]; !has || t.After(cur) {
-					existing.modelToPods[model][pod] = t
-				}
-			}
-		}
-		c.store.Put(blockHash, existing)
-	} else {
-		c.store.Put(blockHash, block)
+	now := c.now().UnixNano()
+	staleBefore := now - int64(prefixCacheEvictionDuration)
+	// A peer whose clock runs ahead must not keep a pod matching for longer.
+	seen := min(u.Seen.UnixNano(), now)
+	if seen < staleBefore {
+		return
 	}
-	return nil
+	for _, hash := range hashes {
+		block, pods := c.blockPods(hash, u.Model, staleBefore)
+		access, known := pods[u.Pod]
+		access.published = max(access.published, seen)
+		news := !known || seen > access.seen
+		access.seen = max(access.seen, seen)
+		pods[u.Pod] = access
+		if news {
+			c.store.Put(hash, block)
+		}
+	}
 }
-
-const prefixCacheNamespace = "prefixcache"
-
-// PrefixHashTableSyncable adapts PrefixHashTable to syncable.Syncable so it can
-// be registered with statesync.Manager for cross-replica sync.
-type PrefixHashTableSyncable struct {
-	Table *PrefixHashTable
-}
-
-// NewPrefixHashTableSyncable returns a Syncable for the given table. Register
-// it with statesync.Manager. EncodeBlockForSync supports optional write-through;
-// default integration uses periodic delta sync only.
-func NewPrefixHashTableSyncable(table *PrefixHashTable) syncable.Syncable {
-	return &PrefixHashTableSyncable{Table: table}
-}
-
-// Namespace implements syncable.Syncable.
-func (p *PrefixHashTableSyncable) Namespace() string {
-	return prefixCacheNamespace
-}
-
-// GetSnapshot implements syncable.Syncable.
-func (p *PrefixHashTableSyncable) GetSnapshot(ctx context.Context) (map[string][]byte, error) {
-	return p.Table.GetSnapshotForSync(ctx)
-}
-
-// ApplyRemote implements syncable.Syncable.
-func (p *PrefixHashTableSyncable) ApplyRemote(ctx context.Context, id string, data []byte) error {
-	return p.Table.ApplyRemoteForSync(ctx, id, data)
-}
-
-// GetDelta implements syncable.DeltaSyncable (delta push instead of full snapshot).
-func (p *PrefixHashTableSyncable) GetDelta(ctx context.Context) (map[string][]byte, []string, error) {
-	return p.Table.GetDeltaForSync(ctx)
-}
-
-// ClearDirty implements syncable.DeltaSyncable.
-func (p *PrefixHashTableSyncable) ClearDirty(ctx context.Context) error {
-	return p.Table.ClearDirtyForSync(ctx)
-}
-
-// Ensure PrefixHashTableSyncable implements DeltaSyncable (optional interface).
-var _ syncable.DeltaSyncable = (*PrefixHashTableSyncable)(nil)

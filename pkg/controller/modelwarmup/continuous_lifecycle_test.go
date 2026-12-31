@@ -222,7 +222,7 @@ func continuousTestJob(
 	job := (&ModelWarmupReconciler{}).jobForTarget(warmup, resolvedTarget{
 		NodeName: nodeName,
 		NodeUID:  nodeUID,
-	}, revision, attempt)
+	}, revision, attempt, effectiveWarmupPolicies(warmup))
 	job.OwnerReferences = []metav1.OwnerReference{controllerOwnerReference(warmup)}
 	if condition != "" {
 		job.Status.Conditions = []batchv1.JobCondition{{

@@ -622,8 +622,8 @@ func TestResolveUserForRequestAppliesDefaultLimits(t *testing.T) {
 	require.NoError(t, utils.SetUser(ctx, utils.User{Name: "alice"}, client))
 
 	server := &Server{
-		redisClient: client,
-		ratelimiter: ratelimiter.NewRedisAccountRateLimiter("aibrix_default_limits_test", client, time.Minute),
+		redisClients: utils.NewDirectRedisClients(client),
+		ratelimiter:  ratelimiter.NewRedisAccountRateLimiter("aibrix_default_limits_test", client, time.Minute),
 	}
 
 	user, rpm, errRes := server.resolveUserForRequest(ctx, "req", "alice")
@@ -633,7 +633,7 @@ func TestResolveUserForRequestAppliesDefaultLimits(t *testing.T) {
 	assert.EqualValues(t, 1, rpm)
 
 	body := []byte(`{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-	_, _, _, _, errRes = validateChatRequest("req", PathChatCompletions, body, user)
+	_, _, errRes = validateChatRequest("req", PathChatCompletions, body, user)
 	require.NotNil(t, errRes)
 	assert.Equal(t, envoyTypePb.StatusCode_BadRequest, errRes.GetImmediateResponse().GetStatus().GetCode())
 }
@@ -647,7 +647,7 @@ func TestDefaultTPMRequiresStreamUsage(t *testing.T) {
 
 	t.Run("chat completions", func(t *testing.T) {
 		body := []byte(`{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-		_, _, _, _, errRes := validateChatRequest("req", PathChatCompletions, body, user)
+		_, _, errRes := validateChatRequest("req", PathChatCompletions, body, user)
 		require.NotNil(t, errRes)
 		assert.Equal(t, envoyTypePb.StatusCode_BadRequest, errRes.GetImmediateResponse().GetStatus().GetCode())
 		assert.Equal(t, HeaderErrorStreamOptionsIncludeUsage, errRes.GetImmediateResponse().GetHeaders().GetSetHeaders()[0].GetHeader().GetKey())
@@ -655,7 +655,7 @@ func TestDefaultTPMRequiresStreamUsage(t *testing.T) {
 
 	t.Run("completions", func(t *testing.T) {
 		body := []byte(`{"model":"m","stream":true,"prompt":"hi"}`)
-		_, _, _, errRes := validateCompletionRequest("req", body, user)
+		_, _, errRes := validateCompletionRequest("req", body, user)
 		require.NotNil(t, errRes)
 		assert.Equal(t, envoyTypePb.StatusCode_BadRequest, errRes.GetImmediateResponse().GetStatus().GetCode())
 		assert.Equal(t, HeaderErrorStreamOptionsIncludeUsage, errRes.GetImmediateResponse().GetHeaders().GetSetHeaders()[0].GetHeader().GetKey())
@@ -773,7 +773,7 @@ func TestNewServerWithOptionsConfiguresRateLimiting(t *testing.T) {
 			})
 			t.Cleanup(server.Shutdown)
 
-			assert.Same(t, redisClient, server.redisClient)
+			assert.Same(t, redisClient, server.redisClients.Shared())
 			assert.Equal(t, tt.disableRateLimiting, server.disableRateLimiting)
 			_, routingAvailable := server.routerManager.Validate("least-request")
 			assert.True(t, routingAvailable)

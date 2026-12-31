@@ -24,9 +24,11 @@ from .types import StorageListOrdering, StorageType
 from .utils import ObjectMetadata, generate_filename
 
 if TYPE_CHECKING:
+    from .azure import AzureBlobStorage
     from .redis import RedisStorage
 
 __all__ = [
+    "AzureBlobStorage",
     "BaseStorage",
     "StorageConfig",
     "StorageListOrdering",
@@ -45,6 +47,10 @@ __all__ = [
 
 
 def __getattr__(name: str):
+    if name == "AzureBlobStorage":
+        from .azure import AzureBlobStorage
+
+        return AzureBlobStorage
     if name == "RedisStorage":
         from .redis import RedisStorage
 

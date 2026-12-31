@@ -18,10 +18,15 @@ package routingalgorithms
 
 import (
 	"math/rand/v2"
+	"reflect"
 	"sort"
+	"sync"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/vllm-project/aibrix/pkg/cache"
+	"github.com/vllm-project/aibrix/pkg/constants"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/least"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/routeutil"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 	v1 "k8s.io/api/core/v1"
@@ -68,7 +73,7 @@ const candidateScoutFactor = 4
 
 // The best K/2 scouted pods (rounded down) are ranked into the set; the other slots go to pods
 // drawn at random from the whole fleet. The random half does two jobs. The estimates lag (other
-// gateways' running counts by up to one gateway-snapshot interval, scraped engine metrics by up
+// gateways' running counts by up to one remote-reader sweep interval, scraped engine metrics by up
 // to one scrape interval), so between refreshes every request ranks the same pods first; random
 // pods keep others in view, and the exact scoring that follows decides between them. And the
 // load-imbalance gate and the blend's normalization run on the candidates and assume they look
@@ -82,12 +87,13 @@ func candidateRankedSlots(k int) int { return k / 2 }
 // them. Checks that compare a pod with the rest of its pool (the gate's spread, prefix-cache's
 // standard-deviation check, the blend's normalization) then compare it with the sample, not the
 // fleet. A new strategy is kept off the candidate stage until it is added here.
-// Strategies that keep a global view (vtc's fairness, the queue router, session pins, external
-// and throughput routers, and the exclusive slo routers) always see every ready pod. The
+// Strategies that keep a global view (vtc's fairness, the queue router, session pins, the external
+// router, and the exclusive slo routers) always see every ready pod. The
 // exclusive pd router runs its own RoleSet-aligned candidate stage via types.CandidateSelector
 // (SelectRouterCandidates, RFC #3620).
 var candidateSafeStrategies = map[string]bool{
 	string(RouterLoadBalance):            true,
+	string(RouterThroughput):             true,
 	string(RouterPrefixCache):            true,
 	string(RouterRandom):                 true,
 	string(RouterPowerOfTwo):             true,
@@ -227,12 +233,13 @@ func selectCandidatesWithMetric(ctx *types.RoutingContext, c cache.Cache, router
 				scout = kept
 			}
 		}
-		scout, excluded = excludeInflightSaturated(ctx, c, scout)
+		var counts scoutCounts
+		scout, excluded = excludeInflightSaturated(ctx, c, scout, &counts)
 		var scoutPodList types.PodList
 		if scoutIsFullReady && excludedByFilter == 0 && excluded == 0 {
 			scoutPodList = readyPodList
 		}
-		if estimates, ok := candidateEstimates(ctx, parts, scout, scoutPodList); ok {
+		if estimates, ok := candidateEstimates(ctx, parts, scout, scoutPodList, &counts); ok {
 			path = candidatePathRanked
 			ranked = candidateRankedSlots(k)
 			for _, i := range bestIndices(estimates, ranked) {
@@ -272,16 +279,20 @@ func inflightCap(ctx *types.RoutingContext) int64 {
 // map, nothing is excluded. When every scouted pod is at the cap, the whole scout set is returned
 // unchanged: the Redis filter still owns the final decision, and this check must never turn a
 // recoverable ranking into a hard failure. It returns the kept pods and how many it dropped.
-func excludeInflightSaturated(ctx *types.RoutingContext, c cache.Cache, scout []*v1.Pod) ([]*v1.Pod, int) {
+func excludeInflightSaturated(ctx *types.RoutingContext, c cache.Cache, scout []*v1.Pod, counts *scoutCounts) ([]*v1.Pod, int) {
 	limit := inflightCap(ctx)
 	if limit <= 0 || c == nil || len(scout) == 0 {
 		return scout, 0
 	}
+	// Read only counts here. Resolving metrics for the whole scout would
+	// waste a lookup for every excluded pod and force a second resolution
+	// for the shorter list the scorers receive.
 	provider, ok := c.(cache.ApproxRunningRequestsProvider)
 	if !ok {
 		return scout, 0
 	}
 	running := provider.GetPodsRunningRequestsApprox(scout)
+	counts.remember(c, running)
 	if len(running) == 0 {
 		return scout, 0
 	}
@@ -366,13 +377,66 @@ func candidateScout(ctx *types.RoutingContext, parts []weightedScorer, readyPods
 	return scout, false
 }
 
+// scoutCounts lives for one candidate pass. The cap can only shrink the scout,
+// so its read also covers every scorer. Never publish these approximate counts
+// to the routing decision's exact running-request snapshot.
+type scoutCounts struct {
+	source cache.Cache
+	counts map[string]int64
+}
+
+func (s *scoutCounts) remember(c cache.Cache, counts map[string]int64) {
+	// Share by pointer identity. Even a comparable struct type may contain
+	// an interface field whose dynamic value makes equality panic.
+	if reflect.TypeOf(c).Kind() == reflect.Pointer {
+		s.source, s.counts = c, counts
+	}
+}
+
+func (s *scoutCounts) read(ctx *types.RoutingContext, c cache.Cache, pods []*v1.Pod) (map[string]int64, bool) {
+	if s.source != nil && s.source == c {
+		return s.counts, true
+	}
+	counts, _, ok := routeutil.ApproxRunningRequests(ctx, c, pods)
+	if ok {
+		s.remember(c, counts)
+	}
+	return counts, ok
+}
+
+type loadEstimator interface {
+	Cache() cache.Cache
+	CandidateScoresWithCounts(*types.RoutingContext, []*v1.Pod, map[string]int64) ([]float64, []bool)
+}
+
+func (s *scoutCounts) estimate(ctx *types.RoutingContext, estimator types.CandidateScorer, list types.PodList) ([]float64, []bool, error) {
+	// A wrapper can inherit CandidateScoresWithCounts while overriding
+	// CandidateScores. Only the built-in scorers may bypass that hook.
+	var load loadEstimator
+	switch r := estimator.(type) {
+	case *least.LeastRequestTopKRouter:
+		load = r
+	case *loadBalanceRouter:
+		load = r
+	default:
+		return estimator.CandidateScores(ctx, list)
+	}
+	pods := list.All()
+	counts, ok := s.read(ctx, load.Cache(), pods)
+	if !ok {
+		return nil, nil, routeutil.ErrNoRunningRequestsEstimate
+	}
+	scores, scored := load.CandidateScoresWithCounts(ctx, pods, counts)
+	return scores, scored, nil
+}
+
 // candidateEstimates blends the in-memory estimates of the strategies in parts into one score
 // per pod of pods, higher is better, the way multiStrategyRouter.scoreAndRank blends ScoreAll:
 // each strategy's scores are normalized to [0, 1] by its polarity over pods and weighted by its
 // share of the total weight. A strategy without an estimate (no types.CandidateScorer, or an
 // error) counts as 0 for every pod, so it shifts no pod ahead of another. ok is false when no
 // strategy has an estimate.
-func candidateEstimates(ctx *types.RoutingContext, parts []weightedScorer, pods []*v1.Pod, podList types.PodList) ([]float64, bool) {
+func candidateEstimates(ctx *types.RoutingContext, parts []weightedScorer, pods []*v1.Pod, podList types.PodList, counts *scoutCounts) ([]float64, bool) {
 	total := 0.0
 	for _, part := range parts {
 		total += part.weight
@@ -389,7 +453,7 @@ func candidateEstimates(ctx *types.RoutingContext, parts []weightedScorer, pods 
 		if !ok {
 			continue
 		}
-		scores, scored, err := estimator.CandidateScores(ctx, podList)
+		scores, scored, err := counts.estimate(ctx, estimator, podList)
 		if err != nil || len(scores) != len(pods) || len(scored) != len(pods) {
 			if err != nil {
 				klog.V(4).ErrorS(err, "candidate estimate skipped", "request_id", ctx.RequestID)
@@ -456,5 +520,54 @@ func sampleCandidates(readyPods []*v1.Pod, k int, picked map[*v1.Pod]struct{}, c
 	}
 	for len(*candidates) < k {
 		add(readyPods[rand.IntN(len(readyPods))])
+	}
+}
+
+// Paths of the candidate stage, the path label of aibrix_routing_candidate_selections_total.
+const (
+	// candidatePathRanked: half the candidates were ranked on the strategies' estimates.
+	candidatePathRanked = "ranked"
+	// candidatePathNoEstimate: no strategy of the router has an estimate (random,
+	// power-of-two), so all K candidates were drawn at random, as intended.
+	candidatePathNoEstimate = "random_no_estimate"
+	// candidatePathEstimateFailed: the router has estimates but none could be computed (for
+	// example a cache without in-memory counts), so all K candidates were drawn at random.
+	// A steady rate here means the stage is running without the ranking it was configured for.
+	candidatePathEstimateFailed = "random_estimate_failed"
+	// candidatePathNoRankedSlot: K is too small to rank any slot (K = 1), so the candidate was
+	// drawn at random without estimating.
+	candidatePathNoRankedSlot = "random_no_ranked_slot"
+)
+
+var (
+	candidateSelectionsOnce sync.Once
+	candidateSelections     *prometheus.CounterVec
+)
+
+// recordCandidateSelection counts one decision that the candidate stage narrowed, by model
+// and path. Decisions the stage leaves alone (K = 0, K covering every ready pod, a strategy
+// that is not candidate-safe) are not counted.
+func recordCandidateSelection(model, path string) {
+	candidateSelectionsOnce.Do(func() {
+		vec := prometheus.NewCounterVec(
+			prometheus.CounterOpts{
+				Subsystem: constants.AibrixSubsystemName,
+				Name:      "routing_candidate_selections_total",
+				Help:      "Routing decisions narrowed to K candidate pods, by whether the candidates were ranked on in-memory estimates or drawn at random",
+			},
+			[]string{"model", "path"},
+		)
+		if err := prometheus.Register(vec); err != nil {
+			registered, ok := err.(prometheus.AlreadyRegisteredError)
+			if !ok {
+				klog.ErrorS(err, "failed to register candidate selection metric")
+				return
+			}
+			vec = registered.ExistingCollector.(*prometheus.CounterVec)
+		}
+		candidateSelections = vec
+	})
+	if candidateSelections != nil {
+		candidateSelections.WithLabelValues(model, path).Inc()
 	}
 }

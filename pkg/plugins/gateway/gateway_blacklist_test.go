@@ -285,8 +285,7 @@ func recvErrorServer() *Server {
 	mc := &MockCache{}
 	mc.On("DoneRequestCount", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return()
 	return &Server{
-		cache:               mc,
-		requestCountTracker: map[string]int{},
+		cache: mc,
 	}
 }
 
@@ -536,9 +535,9 @@ func Test_recordPodResponse_NeedsARoutedPod(t *testing.T) {
 	}
 }
 
-// The probe sweep's ignored pods (a StormService's, prefill, decode and encode pods, ModelClaim
-// pods) are never blamed, whatever their requests return: the PD router handles failures for
-// them per role, and a ModelClaim pod runs one engine per model on one pod.
+// The blacklist's ignored pods (a StormService pod of no PD role, a ModelClaim pod) are never
+// blamed, whatever their requests return: a ModelClaim pod runs one engine per model on one pod.
+// A decode pod, the target of a PD request, is tracked, and its failing statuses block it.
 func Test_UpstreamFailuresDoNotBlacklistIgnoredPods(t *testing.T) {
 	server := recvErrorServer()
 	server.podBlacklist.SetRequestFailureThreshold(1)
@@ -555,8 +554,8 @@ func Test_UpstreamFailuresDoNotBlacklistIgnoredPods(t *testing.T) {
 		respondWith(t, server, pod, "503", fmt.Sprintf("req-%d", i))
 	}
 	assert.False(t, server.podBlacklist.IsBlacklisted(storm))
-	assert.False(t, server.podBlacklist.IsBlacklisted(decode))
 	assert.False(t, server.podBlacklist.IsBlacklisted(claim))
+	assert.True(t, server.podBlacklist.IsBlacklisted(decode), "a decode pod, the target of a PD request, is blocked like any pod")
 	assert.True(t, server.podBlacklist.IsBlacklisted(plain), "the plain pod, same threshold, is blocked")
 }
 

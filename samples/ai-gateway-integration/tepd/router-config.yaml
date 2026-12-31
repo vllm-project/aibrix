@@ -1,0 +1,56 @@
+epp:
+  allow_experimental_plugins: true
+  config_text: |
+    apiVersion: llm-d.ai/v1
+    kind: EndpointPickerConfig
+    plugins:
+      - type: header-profile-handler
+      - name: encode-only
+        parameters:
+          matchLabels:
+            role-name: encode
+        type: label-selector-filter
+      - name: prefill-only
+        parameters:
+          matchLabels:
+            role-name: prefill
+        type: label-selector-filter
+      - name: decode-only
+        parameters:
+          matchLabels:
+            role-name: decode
+        type: label-selector-filter
+    schedulingProfiles:
+      - name: encode
+        plugins:
+          - pluginRef: encode-only
+      - name: prefill
+        plugins:
+          - pluginRef: prefill-only
+      - name: decode
+        plugins:
+          - pluginRef: decode-only
+  endpoint_selector: storm-service-name=tepd-probe,role-name in (encode,prefill,decode)
+  endpoint_target_ports:
+    - 8000
+  pool_namespace: default
+log_level: 2
+pipeline:
+  ec_connector: ec-shared-storage
+  kv_connector: kv-nixl
+  steps:
+    - params:
+        max_multimodal_entries: 4
+      type: replace-media-urls
+    - params:
+        address: http://tepd-render:8000
+      type: render
+    - type: encode
+    - type: prefill
+    - type: decode
+  worker_format: tokens
+server:
+  listen_addr: :8080
+  metrics_endpoint_auth: false
+  metrics_port: 9090
+  secure_serving: false

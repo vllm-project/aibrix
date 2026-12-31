@@ -23,10 +23,16 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"mime/multipart"
 	"net/http"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -164,8 +170,8 @@ func Test_handleRequestBody(t *testing.T) {
 					},
 					{
 						Header: &configPb.HeaderValue{
-							Key:   "Content-Type",
-							Value: "application/json",
+							Key:      "Content-Type",
+							RawValue: []byte("application/json"),
 						},
 					},
 				},
@@ -318,7 +324,7 @@ func Test_handleRequestBody(t *testing.T) {
 			},
 			validate: func(t *testing.T, tt *testCase, resp *extProcPb.ProcessingResponse, model string, routingCtx *types.RoutingContext, stream bool, term int64) {
 				assert.Equal(t, tt.expected.statusCode, resp.GetImmediateResponse().GetStatus().GetCode())
-				// util.BuildErrorResponse returns x-error-routing: true (no Content-Type in headers)
+				// util.BuildErrorResponse returns x-error-routing: true alongside Content-Type
 				headers := resp.GetImmediateResponse().GetHeaders().GetSetHeaders()
 				assert.GreaterOrEqual(t, len(headers), 1)
 				foundErrorRouting := false
@@ -366,7 +372,7 @@ func Test_handleRequestBody(t *testing.T) {
 			},
 			validate: func(t *testing.T, tt *testCase, resp *extProcPb.ProcessingResponse, model string, routingCtx *types.RoutingContext, stream bool, term int64) {
 				assert.Equal(t, tt.expected.statusCode, resp.GetImmediateResponse().GetStatus().GetCode())
-				// util.BuildErrorResponse returns x-error-routing: true (no Content-Type in headers)
+				// util.BuildErrorResponse returns x-error-routing: true alongside Content-Type
 				headers := resp.GetImmediateResponse().GetHeaders().GetSetHeaders()
 				assert.GreaterOrEqual(t, len(headers), 1)
 				foundErrorRouting := false
@@ -433,8 +439,8 @@ func Test_handleRequestBody(t *testing.T) {
 					},
 					{
 						Header: &configPb.HeaderValue{
-							Key:   "Content-Type",
-							Value: "application/json",
+							Key:      "Content-Type",
+							RawValue: []byte("application/json"),
 						},
 					},
 				},
@@ -478,8 +484,8 @@ func Test_handleRequestBody(t *testing.T) {
 					},
 					{
 						Header: &configPb.HeaderValue{
-							Key:   "Content-Type",
-							Value: "application/json",
+							Key:      "Content-Type",
+							RawValue: []byte("application/json"),
 						},
 					},
 				},
@@ -538,8 +544,8 @@ func Test_handleRequestBody(t *testing.T) {
 					},
 					{
 						Header: &configPb.HeaderValue{
-							Key:   "Content-Type",
-							Value: "application/json",
+							Key:      "Content-Type",
+							RawValue: []byte("application/json"),
 						},
 					},
 				},
@@ -595,8 +601,8 @@ func Test_handleRequestBody(t *testing.T) {
 					},
 					{
 						Header: &configPb.HeaderValue{
-							Key:   "Content-Type",
-							Value: "application/json",
+							Key:      "Content-Type",
+							RawValue: []byte("application/json"),
 						},
 					},
 				},
@@ -1131,10 +1137,9 @@ func TestHandleRequestBody_ModelRPSNotConsumedOnRoutingFailure(t *testing.T) {
 	mockRouter.On("Route", mock.Anything, mock.Anything).Return("", errors.New("route selection failed")).Once()
 
 	server := &Server{
-		cache:               mockCache,
-		modelRateLimiter:    mockModelRL,
-		gatewayClient:       nil, // not used for explicit routing strategy path
-		requestCountTracker: map[string]int{},
+		cache:            mockCache,
+		modelRateLimiter: mockModelRL,
+		gatewayClient:    nil, // not used for explicit routing strategy path
 	}
 
 	req := &extProcPb.ProcessingRequest{
@@ -1188,9 +1193,8 @@ func TestHandleRequestBody_ModelRPSCountedPerProfile(t *testing.T) {
 		client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 		t.Cleanup(func() { _ = client.Close() })
 		return &Server{
-			cache:               mockCache,
-			modelRateLimiter:    ratelimiter.NewRedisAccountRateLimiter("aibrix_model", client, time.Second),
-			requestCountTracker: map[string]int{},
+			cache:            mockCache,
+			modelRateLimiter: ratelimiter.NewRedisAccountRateLimiter("aibrix_model", client, time.Second),
 		}, mr
 	}
 	// send sends one request with the config-profile header set to profile.
@@ -1275,6 +1279,15 @@ func TestHandleRequestBody_ModelRPSCountedPerProfile(t *testing.T) {
 // gateway_video_routing.go) blocking until the request's context was done, and the job
 // never registered -- breaking all follow-up GET/DELETE calls for that job.
 func TestHandleRequestBody_AsyncVideoJobWithoutRoutingStrategyGetsPinned(t *testing.T) {
+	checkDefaultVideoRouting(t, PathVideos)
+}
+
+func TestHandleRequestBody_SyncVideoWithoutRoutingStrategyGetsPinned(t *testing.T) {
+	checkDefaultVideoRouting(t, PathVideosSync)
+}
+
+func checkDefaultVideoRouting(t *testing.T, path string) {
+	t.Helper()
 	cache.InitForTest()
 	routingalgorithms.Init()
 
@@ -1304,19 +1317,19 @@ func TestHandleRequestBody_AsyncVideoJobWithoutRoutingStrategyGetsPinned(t *test
 	}
 
 	routingCtx := types.NewRoutingContext(context.Background(), "", "", "", "test-request-id", "test-user")
-	routingCtx.ReqPath = PathVideos
+	routingCtx.ReqPath = path
 	routingCtx.ReqHeaders[contentTypeKey] = contentType
 	// Deliberately no routing-strategy header: this is the RouterNotSet default.
 
 	resp, model, stream, term := server.HandleRequestBody(context.Background(), routingCtx, "test-request-id", req, utils.User{Name: "test-user"})
 
 	require.NotNil(t, resp)
-	require.Nil(t, resp.GetImmediateResponse(), "async video job submission must not be rejected")
+	require.Nil(t, resp.GetImmediateResponse(), "video request must not be rejected")
 	assert.Equal(t, "wan2.1", model)
 	assert.False(t, stream)
 	assert.Equal(t, int64(1), term)
 	assert.Equal(t, routingalgorithms.RouterLeastRequest, routingCtx.Algorithm,
-		"POST /v1/videos must not stay on RouterNotSet's HTTPRoute passthrough")
+		"video requests must not stay on RouterNotSet's HTTPRoute passthrough")
 
 	// TargetPod() must already be set -- it must not need to wait on ctx.Done() to unblock.
 	done := make(chan *v1.Pod, 1)
@@ -1326,7 +1339,7 @@ func TestHandleRequestBody_AsyncVideoJobWithoutRoutingStrategyGetsPinned(t *test
 		require.NotNil(t, targetPod)
 		assert.Equal(t, "pod-a", targetPod.Name)
 	case <-time.After(time.Second):
-		t.Fatal("TargetPod() blocked: the async video job was never pinned to a pod")
+		t.Fatal("TargetPod() blocked: the video request was never pinned to a pod")
 	}
 
 	foundTargetPod := false
@@ -1477,6 +1490,61 @@ func TestHandleRequestBody_MessagesAndAudioReachABackendPod(t *testing.T) {
 	}
 }
 
+// TestHandleRequestBody_ToolChoiceShapesThePromptTextOnSGLang: SGLang renders no tools for
+// tool_choice "none" and only the named tool for a named choice, so the gateway applies the same
+// rule when the model's pods are SGLang. vLLM renders every tool, so its prompt text keeps them.
+func TestHandleRequestBody_ToolChoiceShapesThePromptTextOnSGLang(t *testing.T) {
+	cache.InitForTest()
+	routingalgorithms.Init()
+
+	const (
+		tools    = `"tools":[{"type":"function","function":{"name":"f"}},{"type":"function","function":{"name":"g"}}]`
+		messages = `"messages":[{"role":"user","content":"A"}]`
+	)
+	for _, tc := range []struct {
+		name, engine, choice string
+		wantTools            string // the tools the prompt text keeps; "" for none
+	}{
+		{"sglang none", "sglang", `"none"`, ""},
+		{"sglang named", "sglang", `{"type":"function","function":{"name":"g"}}`, `"tools":[{"function":{"name":"g"},"type":"function"}]`},
+		{"sglang auto", "sglang", `"auto"`, `"tools":[{"function":{"name":"f"},"type":"function"},{"function":{"name":"g"},"type":"function"}]`},
+		{"vllm none", "vllm", `"none"`, `"tools":[{"function":{"name":"f"},"type":"function"},{"function":{"name":"g"},"type":"function"}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockCache := &MockCache{Cache: cache.NewForTest()}
+			pod := readyPod("pod-a", "ns-a", "1.2.3.4")
+			pod.Labels = map[string]string{constants.ModelLabelEngine: tc.engine}
+			mockCache.On("HasModel", "chat").Return(true)
+			mockCache.On("ListPodsByModel", "chat").Return(&utils.PodArray{Pods: []*v1.Pod{pod}}, nil)
+			mockCache.On("AddRequestCount", mock.Anything, mock.Anything, "chat").Return(int64(1))
+			mockCache.On("GetMetricValueByPod", mock.Anything, mock.Anything, mock.Anything).
+				Return(&metrics.SimpleMetricValue{Value: 0}, nil).Maybe()
+			server := &Server{cache: mockCache}
+
+			body := []byte(`{"model":"chat",` + messages + `,` + tools + `,"tool_choice":` + tc.choice + `}`)
+			req := &extProcPb.ProcessingRequest{
+				Request: &extProcPb.ProcessingRequest_RequestBody{RequestBody: &extProcPb.HttpBody{Body: body}},
+			}
+			routingCtx := types.NewRoutingContext(context.Background(), "", "", "", "test-request-id", "test-user")
+			routingCtx.ReqPath = PathChatCompletions
+			routingCtx.ReqHeaders[contentTypeKey] = "application/json"
+			routingCtx.ReqHeaders[methodKey] = http.MethodPost
+			routingCtx.ReqHeaders[HeaderRoutingStrategy] = string(routingalgorithms.RouterLeastRequest)
+
+			resp, _, _, _ := server.HandleRequestBody(context.Background(), routingCtx, "test-request-id", req, utils.User{Name: "test-user"})
+			require.NotNil(t, resp)
+			require.Nil(t, resp.GetImmediateResponse(), "the request must not be rejected")
+			assert.Equal(t, tc.engine, routingCtx.Engine)
+
+			want := `"messages":[{"content":"A","role":"user"}`
+			if tc.wantTools != "" {
+				want = tc.wantTools + "," + want
+			}
+			assert.Equal(t, want, routingCtx.PrefixMatchText)
+		})
+	}
+}
+
 // TestHandleRequestBody_ScoreReachesABackendPodUnchanged: a /v1/score request is routed
 // on its model like any other, and the body is forwarded byte for byte, so SGLang's
 // scoring options and any field the gateway does not know reach the engine.
@@ -1513,10 +1581,13 @@ func TestHandleRequestBody_ScoreReachesABackendPodUnchanged(t *testing.T) {
 	require.Nil(t, resp.GetImmediateResponse(), "the request must not be rejected")
 	assert.Equal(t, "scorer", model)
 	assert.False(t, stream)
-	assert.Equal(t, "rank these", routingCtx.Message)
+	// The plain prompt text holds every string and number of the prompt fields, in key order.
+	// "label_token_ids" is a parameter (the tokens whose logits are read), not prompt text.
+	assert.Equal(t, "rank these\na<sep>b<sep>", routingCtx.Message)
 
 	common := resp.GetRequestBody().GetResponse()
-	assert.Equal(t, body, common.GetBodyMutation().GetBody())
+	assert.Nil(t, common.GetBodyMutation(), "unchanged body must pass through without a BodyMutation")
+	assert.Equal(t, body, routingCtx.ReqBody)
 	var targetPod string
 	for _, h := range common.GetHeaderMutation().GetSetHeaders() {
 		if h.Header.Key == HeaderTargetPod {
@@ -1562,10 +1633,11 @@ func TestHandleRequestBody_AudioSpeechReachesABackendPodUnchanged(t *testing.T) 
 	require.Nil(t, resp.GetImmediateResponse(), "the request must not be rejected")
 	assert.Equal(t, "tts-1", model)
 	assert.False(t, stream)
-	assert.Equal(t, "Hello world", routingCtx.Message)
+	assert.Equal(t, "excited\nHello world", routingCtx.Message)
 
 	common := resp.GetRequestBody().GetResponse()
-	assert.Equal(t, body, common.GetBodyMutation().GetBody())
+	assert.Nil(t, common.GetBodyMutation(), "unchanged body must pass through without a BodyMutation")
+	assert.Equal(t, body, routingCtx.ReqBody)
 	var targetPod string
 	for _, h := range common.GetHeaderMutation().GetSetHeaders() {
 		if h.Header.Key == HeaderTargetPod {
@@ -1614,7 +1686,8 @@ func TestHandleRequestBody_AudioGenerateReachesABackendPodUnchanged(t *testing.T
 	assert.Equal(t, "The sound of rain", routingCtx.Message)
 
 	common := resp.GetRequestBody().GetResponse()
-	assert.Equal(t, body, common.GetBodyMutation().GetBody())
+	assert.Nil(t, common.GetBodyMutation(), "unchanged body must pass through without a BodyMutation")
+	assert.Equal(t, body, routingCtx.ReqBody)
 	var targetPod string
 	for _, h := range common.GetHeaderMutation().GetSetHeaders() {
 		if h.Header.Key == HeaderTargetPod {
@@ -1660,10 +1733,11 @@ func TestHandleRequestBody_AudioSpeechBatchReachesABackendPodUnchanged(t *testin
 	require.Nil(t, resp.GetImmediateResponse(), "the request must not be rejected")
 	assert.Equal(t, "tts-1", model)
 	assert.False(t, stream)
-	assert.Equal(t, "First sentence.\nSecond sentence.\nUse a reference clip.", routingCtx.Message)
+	assert.Equal(t, "First sentence.\nSecond sentence.\n1.1\nUse a reference clip.\nhttps://example.com/prompt.wav\nWe asked twenty people.", routingCtx.Message)
 
 	common := resp.GetRequestBody().GetResponse()
-	assert.Equal(t, body, common.GetBodyMutation().GetBody())
+	assert.Nil(t, common.GetBodyMutation(), "unchanged body must pass through without a BodyMutation")
+	assert.Equal(t, body, routingCtx.ReqBody)
 	var targetPod string
 	for _, h := range common.GetHeaderMutation().GetSetHeaders() {
 		if h.Header.Key == HeaderTargetPod {
@@ -1709,10 +1783,11 @@ func TestHandleRequestBody_ChatCompletionsBatchReachesABackendPodUnchanged(t *te
 	require.Nil(t, resp.GetImmediateResponse(), "the request must not be rejected")
 	assert.Equal(t, "chat-model", model)
 	assert.False(t, stream)
-	assert.Equal(t, "What is the capital of France?\nBe brief. What is the capital of Japan?", routingCtx.Message)
+	assert.Equal(t, "What is the capital of France?\nuser\nBe brief.\nsystem\nWhat is the capital of Japan?\nuser", routingCtx.Message)
 
 	common := resp.GetRequestBody().GetResponse()
-	assert.Equal(t, body, common.GetBodyMutation().GetBody())
+	assert.Nil(t, common.GetBodyMutation(), "unchanged body must pass through without a BodyMutation")
+	assert.Equal(t, body, routingCtx.ReqBody)
 	var targetPod string
 	for _, h := range common.GetHeaderMutation().GetSetHeaders() {
 		if h.Header.Key == HeaderTargetPod {
@@ -2263,6 +2338,25 @@ func buildMultipartFormWithFile(t *testing.T, fields map[string]string, fileFiel
 	return buf.Bytes(), w.FormDataContentType()
 }
 
+func TestParseMultipartFormData_MissingModel(t *testing.T) {
+	body, contentType := buildMultipartFormWithFile(t, nil, "file", "audio.wav", []byte("data"))
+	for _, path := range []string{PathAudioTranscriptions, PathImagesEdits, PathVideos} {
+		t.Run(path, func(t *testing.T) {
+			_, _, resp := parseMultipartFormData("req-1", path, contentType, body)
+			immediate := resp.GetImmediateResponse()
+			require.NotNil(t, immediate)
+			assert.Equal(t, envoyTypePb.StatusCode_BadRequest, immediate.GetStatus().GetCode())
+			assert.JSONEq(t, `{"error":{"message":"'model' is a required property","type":"invalid_request_error","code":null,"param":"model"}}`, immediate.GetBody())
+			headers := make(map[string]string)
+			for _, h := range immediate.GetHeaders().GetSetHeaders() {
+				headers[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
+			}
+			assert.Equal(t, "application/json", headers["Content-Type"])
+			assert.Equal(t, "true", headers[HeaderErrorMultipartParsing])
+		})
+	}
+}
+
 // TestParseMultipartFormData_IgnoresStreamForVideoPaths guards against a
 // client (or an SDK reusing a generic multipart helper across audio/video
 // calls) sending stream=true on the async, never-streamed Videos API. If that
@@ -2314,21 +2408,13 @@ func captureKlog(t *testing.T, level string) func() string {
 	require.NotNil(t, vFlag)
 	previous := vFlag.Value.String()
 	require.NoError(t, vFlag.Value.Set(level))
-
-	var logs bytes.Buffer
-	klog.LogToStderr(false)
-	klog.SetOutput(&logs)
 	t.Cleanup(func() {
-		klog.Flush()
-		klog.SetOutput(io.Discard)
-		klog.LogToStderr(true)
 		require.NoError(t, vFlag.Value.Set(previous))
 	})
 
-	return func() string {
-		klog.Flush()
-		return logs.String()
-	}
+	// Goroutines left running by earlier tests can log at any time, so the
+	// buffer needs the lock captureKlogOutput puts around it.
+	return captureKlogOutput(t)
 }
 
 // requestLogSecret sits next to the syntax error, inside the excerpt sonic quotes.
@@ -2347,7 +2433,7 @@ func TestValidateRequestBody_ParseFailureLogsMetadataOnly(t *testing.T) {
 		t.Run(path, func(t *testing.T) {
 			logs := captureKlog(t, "0")
 
-			_, _, _, _, errRes := validateRequestBody("req-log", path, []byte(unparsableRequestBody), utils.User{})
+			_, _, errRes := validateRequestBody("req-log", path, []byte(unparsableRequestBody), utils.User{})
 
 			require.NotNil(t, errRes)
 			assert.Equal(t, envoyTypePb.StatusCode_BadRequest, errRes.GetImmediateResponse().GetStatus().GetCode())
@@ -2365,7 +2451,7 @@ func TestValidateRequestBody_ParseFailureLogsMetadataOnly(t *testing.T) {
 func TestValidateRequestBody_ParseFailureBodyOnlyAtV6(t *testing.T) {
 	logs := captureKlog(t, "6")
 
-	_, _, _, _, errRes := validateRequestBody("req-log", PathChatCompletions, []byte(unparsableRequestBody), utils.User{})
+	_, _, errRes := validateRequestBody("req-log", PathChatCompletions, []byte(unparsableRequestBody), utils.User{})
 
 	require.NotNil(t, errRes)
 	out := logs()
@@ -2400,20 +2486,25 @@ func TestTruncateForLog_CutsOnARuneBoundary(t *testing.T) {
 func TestValidateRequestBody_PromptOnlyAtV6(t *testing.T) {
 	body := []byte(`{"model":"m","messages":[{"role":"user","content":"` + requestLogSecret + `"}]}`)
 
+	logPrompt := func(body []byte) {
+		_, _, errRes := validateRequestBody("req-log", PathChatCompletions, body, utils.User{})
+		require.Nil(t, errRes)
+		logRequestPrompt("req-log", util.BuildPromptText("req-log", body).Plain)
+	}
+
 	t.Run("v4", func(t *testing.T) {
 		logs := captureKlog(t, "4")
-		_, _, _, _, errRes := validateRequestBody("req-log", PathChatCompletions, body, utils.User{})
-		require.Nil(t, errRes)
+		logPrompt(body)
 
 		out := logs()
 		assert.Contains(t, out, "messageBytes=")
+		assert.Contains(t, out, "requestBodyBytes=")
 		assert.NotContains(t, out, requestLogSecret)
 	})
 
 	t.Run("v6", func(t *testing.T) {
 		logs := captureKlog(t, "6")
-		_, _, _, _, errRes := validateRequestBody("req-log", PathChatCompletions, body, utils.User{})
-		require.Nil(t, errRes)
+		logPrompt(body)
 
 		out := logs()
 		assert.Contains(t, out, requestLogSecret)
@@ -2424,8 +2515,7 @@ func TestValidateRequestBody_PromptOnlyAtV6(t *testing.T) {
 		logs := captureKlog(t, "6")
 		const tail = "TAIL-PAST-THE-CAP"
 		long := []byte(`{"model":"m","messages":[{"role":"user","content":"` + strings.Repeat("a", maxLoggedRequestBytes) + tail + `"}]}`)
-		_, _, _, _, errRes := validateRequestBody("req-log", PathChatCompletions, long, utils.User{})
-		require.Nil(t, errRes)
+		logPrompt(long)
 
 		out := logs()
 		assert.Contains(t, out, "messageTruncated=true")
@@ -2469,7 +2559,7 @@ func TestMultipartContentsAreNeverLogged(t *testing.T) {
 	// turn the verbose parse-failure diagnostics into a dump of the upload.
 	t.Run("sent to a JSON endpoint", func(t *testing.T) {
 		logs := captureKlog(t, "6")
-		_, _, _, _, errRes := validateRequestBody("req-log", PathChatCompletions, body, utils.User{})
+		_, _, errRes := validateRequestBody("req-log", PathChatCompletions, body, utils.User{})
 		require.NotNil(t, errRes)
 
 		out := logs()
@@ -2519,7 +2609,7 @@ func TestValidateRequestBody_ModelDoesNotPinRequestBody(t *testing.T) {
 			body := []byte(tt.body)
 			before := liveHeapBytes()
 
-			model, _, _, _, errRes := validateRequestBody("test-request-id", tt.path, body, utils.User{})
+			model, _, errRes := validateRequestBody("test-request-id", tt.path, body, utils.User{})
 			require.Nil(t, errRes)
 			require.Equal(t, "m", model)
 
@@ -2531,4 +2621,161 @@ func TestValidateRequestBody_ModelDoesNotPinRequestBody(t *testing.T) {
 				"model keeps %d bytes of the %d-byte request body reachable", retained, paddingBytes)
 		})
 	}
+}
+
+func TestHandleRequestBody_ConditionalBodyMutation(t *testing.T) {
+	cache.InitForTest()
+	routingalgorithms.Init()
+
+	podList := &utils.PodArray{
+		Pods: []*v1.Pod{
+			readyPod("pod-a", "default", "1.2.3.4"),
+			readyPod("pod-b", "default", "4.5.6.7"),
+		},
+	}
+
+	t.Run("unchanged routed request omits BodyMutation and keeps content-length", func(t *testing.T) {
+		mockCache := &MockCache{Cache: cache.NewForTest()}
+		mockCache.On("HasModel", "test-model").Return(true)
+		mockCache.On("ListPodsByModel", "test-model").Return(podList, nil)
+		mockCache.On("AddRequestCount", mock.Anything, mock.Anything, "test-model").Return(int64(1))
+		mockCache.On("GetMetricValueByPod", mock.Anything, mock.Anything, mock.Anything).
+			Return(&metrics.SimpleMetricValue{Value: 0}, nil).Maybe()
+
+		server := &Server{cache: mockCache, modelRateLimiter: ratelimiter.NewNoopRateLimiter()}
+		body := []byte(`{"model":"test-model","messages":[{"role":"user","content":"hello"}]}`)
+		req := &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_RequestBody{
+				RequestBody: &extProcPb.HttpBody{Body: body},
+			},
+		}
+		routingCtx := types.NewRoutingContext(context.Background(), "", "", "", "req-unchanged", "u")
+		routingCtx.ReqPath = PathChatCompletions
+		routingCtx.ReqHeaders[HeaderRoutingStrategy] = string(routingalgorithms.RouterRandom)
+
+		resp, _, _, _ := server.HandleRequestBody(context.Background(), routingCtx, "req-unchanged", req, utils.User{Name: "u"})
+		require.Nil(t, resp.GetImmediateResponse())
+		common := resp.GetRequestBody().GetResponse()
+		assert.Nil(t, common.GetBodyMutation())
+		assert.False(t, routingCtx.ReqBodyMutated())
+		assertHeaderRawValue(t, common.GetHeaderMutation().GetSetHeaders(), "content-length", strconv.Itoa(len(body)))
+	})
+
+	t.Run("router calling SetReqBody emits BodyMutation even for same-length in-place edit", func(t *testing.T) {
+		mockCache := &MockCache{Cache: cache.NewForTest()}
+		mockCache.On("HasModel", "test-model").Return(true)
+		mockCache.On("ListPodsByModel", "test-model").Return(podList, nil)
+		mockCache.On("AddRequestCount", mock.Anything, mock.Anything, "test-model").Return(int64(1))
+		mockCache.On("GetMetricValueByPod", mock.Anything, mock.Anything, mock.Anything).
+			Return(&metrics.SimpleMetricValue{Value: 0}, nil).Maybe()
+
+		mr := new(mockRouter)
+		mr.On("Route", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+			rc := args.Get(0).(*types.RoutingContext)
+			// Mutate in place (same backing array and length) and signal via SetReqBody.
+			idx := bytes.Index(rc.ReqBody, []byte("hello"))
+			require.GreaterOrEqual(t, idx, 0)
+			copy(rc.ReqBody[idx:idx+5], "world")
+			rc.SetReqBody(rc.ReqBody)
+		}).Return("1.2.3.4:8000", nil).Once()
+		registerTestRouter(mr)
+
+		server := &Server{cache: mockCache, modelRateLimiter: ratelimiter.NewNoopRateLimiter()}
+		body := []byte(`{"model":"test-model","messages":[{"role":"user","content":"hello"}]}`)
+		req := &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_RequestBody{
+				RequestBody: &extProcPb.HttpBody{Body: body},
+			},
+		}
+		routingCtx := types.NewRoutingContext(context.Background(), "", "", "", "req-mutated", "u")
+		routingCtx.ReqPath = PathChatCompletions
+		routingCtx.ReqHeaders[HeaderRoutingStrategy] = string(TestRouterAlgorithm)
+
+		resp, _, _, _ := server.HandleRequestBody(context.Background(), routingCtx, "req-mutated", req, utils.User{Name: "u"})
+		require.Nil(t, resp.GetImmediateResponse())
+		common := resp.GetRequestBody().GetResponse()
+		require.NotNil(t, common.GetBodyMutation())
+		assert.Contains(t, string(common.GetBodyMutation().GetBody()), `"world"`)
+		assert.True(t, routingCtx.ReqBodyMutated())
+		assertHeaderRawValue(t, common.GetHeaderMutation().GetSetHeaders(), "content-length", strconv.Itoa(len(common.GetBodyMutation().GetBody())))
+	})
+}
+
+// TestNoDirectReqBodyAssignment guards the InitReqBody/SetReqBody contract
+// across pkg/ (outside pkg/types): assigning to .ReqBody directly would leave
+// reqBodyMutated false and cause HandleRequestBody to omit BodyMutation.
+func TestNoDirectReqBodyAssignment(t *testing.T) {
+	findDirectReqBodyWrites := func(fset *token.FileSet, file *ast.File) []string {
+		var violations []string
+		isReqBodySelector := func(expr ast.Expr) bool {
+			sel, ok := expr.(*ast.SelectorExpr)
+			return ok && sel.Sel.Name == "ReqBody"
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			assign, ok := n.(*ast.AssignStmt)
+			if !ok {
+				return true
+			}
+			for _, lhs := range assign.Lhs {
+				if isReqBodySelector(lhs) {
+					violations = append(violations, fset.Position(lhs.Pos()).String())
+					continue
+				}
+				if idx, ok := lhs.(*ast.IndexExpr); ok && isReqBodySelector(idx.X) {
+					violations = append(violations, fset.Position(lhs.Pos()).String())
+				}
+			}
+			return true
+		})
+		return violations
+	}
+
+	// Sanity check that the AST matcher actually flags direct writes.
+	probeFset := token.NewFileSet()
+	probeSrc := `package p
+func f(ctx *C, b []byte) {
+	ctx.ReqBody = b
+	ctx.ReqBody[0] = 'x'
+}
+`
+	probeFile, err := parser.ParseFile(probeFset, "probe.go", probeSrc, 0)
+	require.NoError(t, err)
+	require.Len(t, findDirectReqBodyWrites(probeFset, probeFile), 2)
+
+	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	require.NoError(t, err)
+	_, err = os.Stat(filepath.Join(repoRoot, "go.mod"))
+	require.NoError(t, err, "expected repo root containing go.mod at %s", repoRoot)
+
+	pkgDir := filepath.Join(repoRoot, "pkg")
+	typesDir := filepath.Join(pkgDir, "types")
+	fset := token.NewFileSet()
+	var violations []string
+	var scanned int
+
+	err = filepath.WalkDir(pkgDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if path == typesDir {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		file, parseErr := parser.ParseFile(fset, path, nil, 0)
+		if parseErr != nil {
+			return parseErr
+		}
+		scanned++
+		violations = append(violations, findDirectReqBodyWrites(fset, file)...)
+		return nil
+	})
+	require.NoError(t, err)
+	require.Greater(t, scanned, 100, "guard must scan non-test files under pkg/")
+	assert.Empty(t, violations,
+		"non-test files outside pkg/types must use InitReqBody/SetReqBody instead of assigning .ReqBody directly")
 }

@@ -78,6 +78,22 @@ func TestRecordProbeResult_DeadPodIsBlacklistedForAnHour(t *testing.T) {
 	assert.Equal(t, 0, state.probeDeadSweeps)
 }
 
+// AIBRIX_POD_BLACKLIST_PROBE_DEAD_DURATION sets how long a dead pod is blacklisted, in place of
+// the hour.
+func TestRecordProbeResult_DeadBlockFollowsTheConfiguredDuration(t *testing.T) {
+	configured := podProbeDeadBlacklistDuration
+	podProbeDeadBlacklistDuration = 30 * time.Second
+	t.Cleanup(func() { podProbeDeadBlacklistDuration = configured })
+
+	var b PodBlacklist
+	pod := blacklistTestPod("1")
+	failDead(&b, pod, podProbeFailureIterations)
+
+	assert.True(t, b.IsBlacklisted(pod))
+	assert.InDelta(t, 30, blacklistedFor(t, &b, pod).Seconds(), 5)
+	assert.Contains(t, b.BlacklistReason(pod), "blacklisted for 30s")
+}
+
 func TestRecordProbeResult_DegradedPodGetsTheOrdinaryBackoff(t *testing.T) {
 	var b PodBlacklist
 	pod := blacklistTestPod("1")
@@ -366,7 +382,9 @@ func TestIsPDRolePod_NilIsNotAPDPod(t *testing.T) {
 	assert.False(t, isPDRolePod(nil))
 }
 
-func TestSweepPodProbes_SkipsPrefillDecodeAndEncodePods(t *testing.T) {
+// Prefill, decode and encode pods are probed and blacklisted like any other pod. A worker of
+// a multi-node tensor-parallel group runs no HTTP server, so it is not probed at all.
+func TestSweepPodProbes_ProbesPrefillDecodeAndEncodePods(t *testing.T) {
 	rolePod := func(name, role string) *v1.Pod {
 		pod := blacklistTestPod(name)
 		pod.Labels = map[string]string{pd.RoleLabel: role}
@@ -374,6 +392,8 @@ func TestSweepPodProbes_SkipsPrefillDecodeAndEncodePods(t *testing.T) {
 	}
 	prefill, decode := rolePod("1", pd.RolePrefill), rolePod("2", pd.RoleDecode)
 	encoder, other, plain := rolePod("3", encode.Role), rolePod("4", "worker"), blacklistTestPod("5")
+	tpWorker := rolePod("6", pd.RoleDecode)
+	tpWorker.Labels[pd.PodGroupIndexLabel] = "1"
 
 	var mu sync.Mutex
 	probed := map[string]int{}
@@ -382,22 +402,18 @@ func TestSweepPodProbes_SkipsPrefillDecodeAndEncodePods(t *testing.T) {
 		defer mu.Unlock()
 		probed[addr]++
 		return false // every pod that is probed fails
-	}, nil, map[string][]*v1.Pod{"test-model": {prefill, decode, encoder, other, plain}})
+	}, nil, map[string][]*v1.Pod{"test-model": {prefill, decode, encoder, other, plain, tpWorker}})
 
 	for i := 0; i < podProbeFailureIterations; i++ {
 		bl.sweepPodProbes(src)
 	}
 
-	assert.Zero(t, probed["10.0.0.1:8000"], "a prefill pod is not probed")
-	assert.Zero(t, probed["10.0.0.2:8000"], "a decode pod is not probed")
-	assert.Zero(t, probed["10.0.0.3:8000"], "an encode pod is not probed")
-	assert.Equal(t, podProbeFailureIterations, probed["10.0.0.4:8000"], "any other role is still probed")
-	assert.Equal(t, podProbeFailureIterations, probed["10.0.0.5:8000"], "a pod with no role is still probed")
-	assert.False(t, bl.IsBlacklisted(prefill))
-	assert.False(t, bl.IsBlacklisted(decode))
-	assert.False(t, bl.IsBlacklisted(encoder))
-	assert.True(t, bl.IsBlacklisted(other))
-	assert.True(t, bl.IsBlacklisted(plain))
+	for _, pod := range []*v1.Pod{prefill, decode, encoder, other, plain} {
+		assert.Equal(t, podProbeFailureIterations, probed[pod.Status.PodIP+":8000"], "%s is probed", pod.Name)
+		assert.True(t, bl.IsBlacklisted(pod), "%s is blacklisted", pod.Name)
+	}
+	assert.Zero(t, probed["10.0.0.6:8000"], "a pod with no HTTP server is not probed")
+	assert.False(t, bl.IsBlacklisted(tpWorker))
 }
 
 // probeTestPod is a ready pod at the address of an httptest server, labelled
@@ -612,4 +628,56 @@ func TestSweepPodProbes_ASlowButHealthyEngineIsNotDead(t *testing.T) {
 	assert.Equal(t, ProbeDead, result)
 	assert.Contains(t, failure, "/health")
 	assert.Greater(t, podProbeTimeout, slowHealth)
+}
+
+// AIBRIX_POD_BLACKLIST_PROBE_INTERVAL sets the sweep's period as a Go duration. A value that
+// is not a positive duration, or that is so long an entry would be pruned between two sweeps,
+// falls back to the default.
+func TestLoadProbeSweepInterval(t *testing.T) {
+	cases := []struct {
+		value string
+		want  time.Duration
+	}{
+		{"", defaultPodProbeSweepInterval},
+		{"5s", 5 * time.Second},
+		{"10m", 10 * time.Minute},
+		{"15m", maxPodProbeSweepInterval},
+		{"16m", defaultPodProbeSweepInterval},
+		{"0s", defaultPodProbeSweepInterval},
+		{"-5s", defaultPodProbeSweepInterval},
+		{"300", defaultPodProbeSweepInterval},
+		{"soon", defaultPodProbeSweepInterval},
+	}
+	for _, tc := range cases {
+		t.Run(tc.value, func(t *testing.T) {
+			t.Setenv(EnvPodBlacklistProbeInterval, tc.value)
+			assert.Equal(t, tc.want, loadProbeSweepInterval())
+		})
+	}
+}
+
+// AIBRIX_POD_BLACKLIST_BASE_DURATION sets how long a pod's first block lasts, as a Go duration.
+// A value that is not a positive duration, or is above the cap the backoff doubles up to, falls
+// back to the default.
+func TestLoadBaseDuration(t *testing.T) {
+	cases := []struct {
+		value string
+		want  time.Duration
+	}{
+		{"", defaultPodBlacklistBaseDuration},
+		{"5s", 5 * time.Second},
+		{"5m", 5 * time.Minute},
+		{"10m", podBlacklistMaxDuration},
+		{"11m", defaultPodBlacklistBaseDuration},
+		{"0s", defaultPodBlacklistBaseDuration},
+		{"-1m", defaultPodBlacklistBaseDuration},
+		{"60", defaultPodBlacklistBaseDuration},
+		{"soon", defaultPodBlacklistBaseDuration},
+	}
+	for _, tc := range cases {
+		t.Run(tc.value, func(t *testing.T) {
+			t.Setenv(EnvPodBlacklistBaseDuration, tc.value)
+			assert.Equal(t, tc.want, loadBaseDuration())
+		})
+	}
 }

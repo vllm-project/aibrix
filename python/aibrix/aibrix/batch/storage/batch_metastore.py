@@ -37,7 +37,17 @@ logger = init_logger(__name__)
 p_metastore: Optional[BaseStorage] = None
 NUM_REQUESTS_PER_READ = 1024
 STATUS_REQUEST_LOCKING = "processing"
+
+# A completion marker is normally deleted when the job finalizes. A job that
+# never gets there used to leave one undated marker per request behind for
+# good. This TTL is the backstop for that case, and 7x the longest completion
+# window the API offers, so no running job can lose a marker it still needs.
+REQUEST_RESULT_TTL_SECONDS = 7 * 24 * 3600
 METASTORE_LIST_PAGE_SIZE = 1000
+# Per-request metastore calls in flight during finalize: a job's request count
+# comes from the workload, so one task per request is an unbounded fan-out.
+# Sized to the thread pool these calls land on.
+METASTORE_FANOUT_CONCURRENCY = 128
 JOB_KEY_PREFIX = "batchjob"
 JOB_STATUS_COPIES_PREFIX = "batchstatus_copies:%s"
 OLDEST_UNFINISHED_JOB_CREATED_AT_KEY = "batchjob_meta:oldest_unfinished_created_at"
@@ -234,6 +244,21 @@ async def delete_metadata(key: str) -> None:
     await p_metastore.delete_object(key)
 
 
+async def delete_metadata_many(keys: list[str]) -> None:
+    """Delete many metadata keys, letting the backend batch what it can.
+
+    Same keys, order and errors as ``delete_metadata`` on each. Not a fan-out
+    helper: only the backend knows which of its round trips can be grouped.
+    """
+    if p_metastore is None:
+        raise RuntimeError(
+            "Batch metastore not initialized. Call initialize_batch_metastore() first."
+        )
+    if not keys:
+        return
+    await p_metastore.delete_objects(keys)
+
+
 async def lock_request(key: str, expiration_seconds: int = 3600) -> bool:
     """Lock a request for processing.
 
@@ -302,7 +327,15 @@ async def unlock_request(key: str, status: str) -> bool:
     Returns:
         True if status was set successfully
     """
-    return await set_metadata(key, status)
+    if p_metastore is None:
+        raise RuntimeError(
+            "Batch metastore not initialized. Call initialize_batch_metastore() first."
+        )
+    # Backends without TTLs keep writing the marker undated, as before.
+    expiration_seconds = (
+        REQUEST_RESULT_TTL_SECONDS if p_metastore.is_ttl_supported() else None
+    )
+    return await set_metadata(key, status, expiration_seconds=expiration_seconds)
 
 
 async def put_batch_job(batch_id: str, job: BatchJob) -> None:

@@ -18,6 +18,7 @@ package roleset
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -36,6 +37,21 @@ func TestGetReadyReplicaCountForRole(t *testing.T) {
 	pods := []*corev1.Pod{readyPod, readyPod, notReadyPod}
 	count := GetReadyReplicaCountForRole(pods)
 	assert.Equal(t, int32(2), count)
+}
+
+func TestPodRevisionLabelLength(t *testing.T) {
+	rs := &orchestrationv1alpha1.RoleSet{}
+	rs.Name = "test"
+	role := &orchestrationv1alpha1.RoleSpec{Name: "worker"}
+	key := constants.RoleRevisionNameAnnotationPrefix + "." + role.Name
+	rs.Annotations = map[string]string{key: strings.Repeat("a", 63) + "-5965c6"}
+	pod := &corev1.Pod{}
+	renderStormServicePod(rs, role, pod, nil)
+	assert.Equal(t, strings.Repeat("a", 56)+"-5965c6", pod.Labels[constants.RoleRevisionNameLabelKey])
+
+	rs.Annotations[key] = strings.Repeat("a", 63) + "-68c957"
+	updateRoleRevisionLabels(pod, rs, role)
+	assert.Equal(t, strings.Repeat("a", 56)+"-68c957", pod.Labels[constants.RoleRevisionNameLabelKey])
 }
 
 func TestRenderStormServicePodVolcanoScheduler(t *testing.T) {

@@ -253,3 +253,42 @@ func TestCachedRunningRequests(t *testing.T) {
 	assert.False(t, ok)
 	assert.Nil(t, got)
 }
+
+func TestPodLookupIsPerDecision(t *testing.T) {
+	ctx := NewRoutingContext(context.Background(), "", "m", "", "req", "")
+	defer ctx.Delete()
+
+	require.Nil(t, ctx.PodLookup(), "outside a decision")
+	ctx.StartRunningRequestsSnapshot()
+	ctx.PodLookup().Store("first")
+	require.Equal(t, "first", ctx.PodLookup().Load())
+	ctx.StopRunningRequestsSnapshot()
+	require.Nil(t, ctx.PodLookup())
+}
+
+// Readers that took the first decision's lookup and store into it during or after the retry's
+// start must not be seen by the retry.
+func TestPodLookupLateStoreMissesRetry(t *testing.T) {
+	ctx := NewRoutingContext(context.Background(), "", "m", "", "req", "")
+	defer ctx.Delete()
+	for i := 0; i < 200; i++ {
+		ctx.StartRunningRequestsSnapshot()
+		var taken, stored sync.WaitGroup
+		for g := 0; g < 8; g++ {
+			taken.Add(1)
+			stored.Add(1)
+			go func() {
+				defer stored.Done()
+				lookup := ctx.PodLookup()
+				taken.Done()
+				lookup.Store("old")
+			}()
+		}
+		taken.Wait()
+		ctx.StopRunningRequestsSnapshot()
+		ctx.StartRunningRequestsSnapshot()
+		stored.Wait()
+		require.Nil(t, ctx.PodLookup().Load(), "decision %d", i)
+		ctx.StopRunningRequestsSnapshot()
+	}
+}

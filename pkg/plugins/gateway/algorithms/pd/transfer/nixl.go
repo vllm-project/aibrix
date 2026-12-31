@@ -66,7 +66,7 @@ func (a *NIXLAgent) MergePrefillResponse(
 	if err != nil {
 		return fmt.Errorf("failed to update request body: %w", err)
 	}
-	routingCtx.ReqBody = updatedReqBody
+	routingCtx.SetReqBody(updatedReqBody)
 
 	klog.InfoS("updated routing context with disagg_prefill_resp (NIXL)",
 		"request_id", routingCtx.RequestID,

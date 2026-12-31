@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -103,6 +104,84 @@ func TestRestMetricsFetcher_FetchPodMetrics(t *testing.T) {
 
 	assert.NoError(t, err)
 	assert.Equal(t, expectedMetricValue, actualMetricValue)
+}
+
+func TestRestMetricsFetcher_PodMetricsPath(t *testing.T) {
+	const exposition = `# TYPE sglang:num_queue_reqs gauge
+sglang:num_queue_reqs{model_name="omni",stage="tts_engine"} 3
+# TYPE trtllm_kv_cache_utilization gauge
+trtllm_kv_cache_utilization 0.5
+`
+	fetcher := NewRestMetricsFetcherWithConfig(metrics.EngineMetricsFetcherConfig{Timeout: time.Second})
+	tests := []struct {
+		name, engine, metric string
+		path, wantPath       string
+		wantValue            float64
+	}{
+		{"custom", metrics.EngineNameSGLangOmni, metrics.NumRequestsWaiting, "/custom-metrics", "/custom-metrics", 3},
+		{"default", metrics.EngineNameSGLangOmni, metrics.NumRequestsWaiting, "", "/metrics", 3},
+		{"relative", metrics.EngineNameSGLangOmni, metrics.NumRequestsWaiting, "engine/metrics", "/engine/metrics", 3},
+		{"trtllm override", metrics.EngineNameTRTLLM, metrics.KVCacheUsagePerc, "/metrics", "/metrics", 0.5},
+		{"trtllm default", metrics.EngineNameTRTLLM, metrics.KVCacheUsagePerc, "", "/prometheus/metrics", 0.5},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != tt.wantPath {
+					http.NotFound(w, r)
+					return
+				}
+				_, _ = fmt.Fprint(w, exposition)
+			}))
+			t.Cleanup(server.Close)
+			ip, port := parseURL(server.URL)
+			pod := corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{constants.ModelLabelEngine: tt.engine}},
+				Status:     corev1.PodStatus{PodIP: ip},
+			}
+			value, err := fetcher.FetchPodMetrics(context.Background(), pod, autoscalingv1alpha1.MetricSource{
+				MetricSourceType: autoscalingv1alpha1.POD,
+				TargetMetric:     tt.metric,
+				Port:             port,
+				Path:             tt.path,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantValue, value)
+		})
+	}
+}
+
+func TestRestMetricsFetcher_MissingPathDoesNotFallBack(t *testing.T) {
+	var missingHits, defaultHits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/missing":
+			missingHits.Add(1)
+			http.NotFound(w, r)
+		case "/metrics":
+			defaultHits.Add(1)
+			_, _ = fmt.Fprint(w, "# TYPE vllm:num_requests_waiting gauge\nvllm:num_requests_waiting 3\n")
+		default:
+			t.Errorf("unexpected scrape path %q", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	ip, port := parseURL(server.URL)
+	pod := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{constants.ModelLabelEngine: metrics.EngineNameVLLM}},
+		Status:     corev1.PodStatus{PodIP: ip},
+	}
+	fetcher := NewRestMetricsFetcherWithConfig(metrics.EngineMetricsFetcherConfig{Timeout: time.Second, MaxRetries: 1})
+	_, err := fetcher.FetchPodMetrics(context.Background(), pod, autoscalingv1alpha1.MetricSource{
+		MetricSourceType: autoscalingv1alpha1.POD,
+		TargetMetric:     metrics.NumRequestsWaiting,
+		Port:             port,
+		Path:             "/missing",
+	})
+	assert.ErrorIs(t, err, metrics.ErrEngineResponseReceived)
+	assert.Equal(t, int32(2), missingHits.Load())
+	assert.Zero(t, defaultHits.Load())
 }
 
 func TestRestMetricsFetcher_ModelServingSignals(t *testing.T) {
@@ -220,6 +299,56 @@ vllm:time_to_first_token_seconds_count{model_name="m"} 2
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, value)
+		})
+	}
+}
+
+func TestRestMetricsFetcher_FetchPodMetrics_VLLMOmni(t *testing.T) {
+	const omni = "# TYPE vllm_omni:num_requests_waiting gauge\nvllm_omni:num_requests_waiting{model_name=\"wan21-vace-13b\"} 4\n"
+	const vllm = "# TYPE vllm:num_requests_waiting gauge\nvllm:num_requests_waiting{model_name=\"wan21-vace-13b\"} 0\n"
+	tests := []struct {
+		name, engine, payload string
+		want                  float64
+		wantError             bool
+	}{
+		{name: "unlabeled pure diffusion", payload: omni, want: 4},
+		{name: "unlabeled mixed pipeline prefers Omni", payload: vllm + omni, want: 4},
+		{name: "explicit Omni mixed pipeline", engine: "vllm-omni", payload: vllm + omni, want: 4},
+		{name: "absent queue gauge", payload: "process_start_time_seconds 42\n", wantError: true},
+	}
+	fetcher := NewRestMetricsFetcherWithConfig(metrics.EngineMetricsFetcherConfig{Timeout: time.Second})
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/metrics" {
+					http.NotFound(w, r)
+					return
+				}
+				_, _ = w.Write([]byte(tc.payload))
+			}))
+			defer server.Close()
+			ip, port := parseURL(server.URL)
+			pod := corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "omni-pod"},
+				Status:     corev1.PodStatus{PodIP: ip},
+			}
+			if tc.engine != "" {
+				pod.Labels = map[string]string{constants.ModelLabelEngine: tc.engine}
+			}
+			source := autoscalingv1alpha1.MetricSource{
+				MetricSourceType: autoscalingv1alpha1.POD,
+				ProtocolType:     autoscalingv1alpha1.HTTP,
+				Port:             port,
+				Path:             "metrics",
+				TargetMetric:     metrics.NumRequestsWaiting,
+			}
+			got, err := fetcher.FetchPodMetrics(context.Background(), pod, source)
+			if tc.wantError {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
 		})
 	}
 }
@@ -392,6 +521,35 @@ func TestResourceMetricsFetcher_FetchPodMetrics(t *testing.T) {
 
 	assert.NoError(t, err)
 	assert.Equal(t, expectedMetricValue, actualMetricValue)
+}
+
+func TestResourceMetricsFetcher_FetchPodMetricsMemoryInMiB(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		metric := v1beta1.PodMetrics{
+			Containers: []v1beta1.ContainerMetrics{
+				{Name: "app", Usage: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("512Mi")}},
+				{Name: "sidecar", Usage: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1536Ki")}},
+			},
+		}
+		require.NoError(t, json.NewEncoder(w).Encode(metric))
+	}))
+	defer server.Close()
+
+	metricsClient, err := versioned.NewForConfig(&rest.Config{Host: server.URL})
+	require.NoError(t, err)
+	fetcher := NewResourceMetricsFetcher(metricsClient)
+
+	pod := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod-1", Namespace: "default"}}
+	source := autoscalingv1alpha1.MetricSource{
+		MetricSourceType: autoscalingv1alpha1.RESOURCE,
+		TargetMetric:     "memory",
+	}
+
+	actual, err := fetcher.FetchPodMetrics(context.TODO(), pod, source)
+
+	require.NoError(t, err)
+	assert.Equal(t, 513.5, actual)
 }
 
 func TestResourceMetricsFetcher_NilClientReturnsError(t *testing.T) {

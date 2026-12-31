@@ -25,6 +25,7 @@ os.environ.setdefault("SECRET_KEY", "test-secret-key-for-testing")
 
 import aibrix.client.redis as redis_client
 from aibrix.batch.job_entity import (
+    AibrixMetadata,
     BatchJob,
     BatchJobEndpoint,
     BatchJobSpec,
@@ -34,6 +35,9 @@ from aibrix.batch.job_entity import (
     Condition,
     ConditionStatus,
     ConditionType,
+    ModelTemplateRef,
+    ResourceAllocation,
+    ResourceDetail,
 )
 from aibrix.batch.state import JobEntityManager, JobStore
 from aibrix.batch.storage import batch_metastore
@@ -241,6 +245,65 @@ async def test_job_store_list_active_jobs_emits_operation_metrics(fake_metastore
 
 
 @pytest.mark.asyncio
+async def test_job_store_emits_running_job_metrics_by_state_and_template(
+    fake_metastore,
+):
+    _, _ = fake_metastore
+    runtime = setup_metrics(MetricsConfig(prometheus_enabled=True))
+    store = JobStore(storage_type=StorageType.LOCAL)
+
+    try:
+        await store.submit_job("session-1", _spec(), request_count=1)
+        job = next(iter(store.active_jobs.values()))
+        job.spec.aibrix = AibrixMetadata(
+            model_template=ModelTemplateRef(name="gpu-h100"),
+            resource_allocation=ResourceAllocation(
+                resource_details=[ResourceDetail(gpu_type="h100")]
+            ),
+        )
+
+        await store.update_job_status(job)
+        await store.refresh()
+
+        assert runtime.registry is not None
+        metrics_text = generate_latest(runtime.registry).decode()
+        assert (
+            _metric_value(
+                metrics_text,
+                "metadata_batch_job_running",
+                {
+                    "event": "Batch running job summary",
+                    "gpu_type": "h100",
+                    "state": BatchJobState.CREATED.value,
+                    "template_name": "gpu-h100",
+                },
+            )
+            == 1.0
+        )
+
+        job.status.state = BatchJobState.FINALIZED
+        await store.update_job_status(job)
+        await store.refresh()
+
+        metrics_text = generate_latest(runtime.registry).decode()
+        assert (
+            _metric_value(
+                metrics_text,
+                "metadata_batch_job_running",
+                {
+                    "event": "Batch running job summary",
+                    "gpu_type": "h100",
+                    "state": BatchJobState.CREATED.value,
+                    "template_name": "gpu-h100",
+                },
+            )
+            == 0.0
+        )
+    finally:
+        shutdown_metrics()
+
+
+@pytest.mark.asyncio
 async def test_job_store_redis_emits_tracked_storage_operation_metrics(monkeypatch):
     runtime = setup_metrics(MetricsConfig(prometheus_enabled=True))
     fake_client = FakeRedisClient()
@@ -264,13 +327,15 @@ async def test_job_store_redis_emits_tracked_storage_operation_metrics(monkeypat
         assert runtime.registry is not None
         metrics_text = generate_latest(runtime.registry).decode()
         redis_labels = {"operation": "submit_job", "storage_type": "redis"}
+        # SET, ZADD timestamps:all, ZSCORE, SADD, ZADD timestamps:{parent}.
+        # The ZSCORE rides in the pipeline: a command, but no round trip.
         assert (
             _metric_value(
                 metrics_text,
                 "metadata_job_store_storage_operations_total",
                 redis_labels,
             )
-            == 4.0
+            == 5.0
         )
         assert (
             _metric_value(

@@ -2443,13 +2443,13 @@ msgstr ""
 
 #: ../../source/features/gateway-routing/pd-disaggregation.rst:704
 msgid ""
-"With ``AIBRIX_STATESYNC_ENABLED=true`` the decode credits replicate "
-"through the existing ``prefixcache`` sync; no extra namespace or wiring is "
+"With ``AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true`` the decode credits replicate "
+"through the existing prefix sync; no extra namespace or wiring is "
 "needed. Every gateway replica should run with the same crediting setting; "
 "a replica with crediting off still ingests the decode keys but never "
 "matches against them."
 msgstr ""
-"当 ``AIBRIX_STATESYNC_ENABLED=true`` 时，decode 记账通过现有的 ``prefixcache`` 同步进行复制，"
+"当 ``AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true`` 时，decode 记账通过现有的前缀同步进行复制，"
 "无需额外的命名空间或接线。每个网关副本应使用相同的记账设置；记账关闭的副本仍会接收 decode "
 "键，但永远不会用它们做匹配。"
 

@@ -145,15 +145,14 @@ replaced:
 
 Each image-only entry must use a command that exits successfully without
 starting the inference server. The BusyBox sample uses ``sh -c "exit 0"``.
-For the public ``vllm/vllm-openai`` image, its CLI can print help and exit:
+The vLLM sample imports the package and prints its version. This works
+without a GPU allocation, even when the image targets GPUs.
 
-.. code-block:: yaml
-
-   imagePreload:
-     images:
-     - image: vllm/vllm-openai:<version-or-digest>
-       command: ["vllm", "serve"]
-       args: ["--help=all"]
+.. literalinclude:: ../../../../samples/modelwarmup/vllm-qwen-warmup.yaml
+   :language: yaml
+   :start-at: imagePreload:
+   :end-before: custom:
+   :dedent: 2
 
 Verify the command against the exact image tag or digest before creating a
 ModelWarmup; other engines and distroless images may expose different binaries.
@@ -288,3 +287,11 @@ scope. Custom actions are finite Job work, not a general-purpose deployment or
 orchestration framework.
 Deleting and recreating a Continuous resource deletes its owned coverage
 ledger and warms every currently authorized target again.
+
+``ModelWarmup`` runs one finite Job per target node for node-local caches such
+as container images and model weights. For engine JIT compile caches and vLLM
+``startup_plan`` artifacts shared across nodes on a ``ReadWriteMany`` PVC
+(which only need to be seeded once per model, GPU SKU, image, and flag tuple),
+use a standalone single-replica Kubernetes ``Job`` alongside read-only serving
+mounts as shown in the
+`shared vLLM compile-cache sample <https://github.com/vllm-project/aibrix/tree/main/samples/vllm-compile-cache>`__.

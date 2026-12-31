@@ -482,8 +482,9 @@ def install_request_lock_retry_harness(
         keys = sorted(key for key in lock_state if key.startswith(prefix))
         return keys[:limit], None
 
-    async def fake_delete_metadata(key: str) -> None:
-        lock_state.pop(key, None)
+    async def fake_delete_metadata_many(keys: list[str]) -> None:
+        for key in keys:
+            lock_state.pop(key, None)
 
     monkeypatch.setattr(
         storage_adapter_module, "is_request_locking_supported", lambda: True
@@ -495,7 +496,9 @@ def install_request_lock_retry_harness(
     monkeypatch.setattr(
         storage_adapter_module, "list_metastore_keys", fake_list_metastore_keys
     )
-    monkeypatch.setattr(storage_adapter_module, "delete_metadata", fake_delete_metadata)
+    monkeypatch.setattr(
+        storage_adapter_module, "delete_metadata_many", fake_delete_metadata_many
+    )
     return lock_state
 
 

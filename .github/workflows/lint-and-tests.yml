@@ -60,24 +60,60 @@ jobs:
       - name: Check out code
         uses: actions/checkout@v6
 
+      # Resolve the Go 1.22 version used in the warm-cache key before lint
+      # switches the toolchain.
+      - name: Set up Go
+        id: setup-go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.22'
+          cache: false
+
+      # Saved from main by warm-ci-caches.yml.
+      - name: Restore Go cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-e2e-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-e2e-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-
+
       # golangci-lint needs a newer Go than the rest of the build.
       - name: Set up Go for lint
+        id: setup-go-lint
         uses: actions/setup-go@v6
         with:
           go-version: '1.26'
+          cache: false
+
+      # Saved from main by warm-ci-caches.yml. Without it, golangci-lint
+      # compiles and analyzes the whole repo from scratch. It has its own
+      # GOCACHE so it doesn't mix with the build output of the tests' Go.
+      - name: Restore lint cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.cache/golangci-lint
+            ~/.cache/go-build-lint
+          key: lint-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go-lint.outputs.go-version }}-${{ hashFiles('go.sum', '.golangci.yml', 'Makefile') }}
+          restore-keys: |
+            lint-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go-lint.outputs.go-version }}-
       - name: Lint
-        run: make lint-all
+        run: GOCACHE="$HOME/.cache/go-build-lint" make lint-all
 
       # The steps below run even if an earlier one failed, so one run still
       # reports every lint, codegen and test failure.
-      - name: Set up Go
+      - name: Set up Go for tests
         if: ${{ !cancelled() }}
         uses: actions/setup-go@v6
         with:
           go-version: '1.22'
+          cache: false
       - name: Verify Codegen
         if: ${{ !cancelled() }}
-        run: bash ${GITHUB_WORKSPACE}/hack/verify-codegen.sh
+        run: make verify-codegen
       - name: Generate CRDs
         if: ${{ !cancelled() }}
         run: make manifests
@@ -89,23 +125,12 @@ jobs:
         if: ${{ !cancelled() }}
         run: sudo apt-get update && sudo apt-get install -y pkg-config libkrb5-dev libzmq3-dev
 
-      # github action has errors, requires debugging
-      # - name: Cache Go modules
-      #   uses: actions/cache@v5
-      #   with:
-      #     path: |
-      #       ~/.cache/go-build
-      #       ~/go/pkg/mod
-      #     key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
-      #     restore-keys: |
-      #       ${{ runner.os }}-go-
-
-      # One pass with -race also writes cover.out, so the unit tests no longer
-      # run twice over the same packages.
+      # One pass with -race also writes cover.out. Skip manifests/generate; the
+      # steps above already verified codegen and regenerated CRD bases.
       - name: Run Unit Tests with Race Detection
         id: unit-test
         if: ${{ !cancelled() }}
-        run: make test-race-condition
+        run: make test-race-condition-ci
 
       - name: Run ZMQ Tests
         if: ${{ !cancelled() }}
@@ -150,12 +175,26 @@ jobs:
       - name: Check out code
         uses: actions/checkout@v6
       - name: Set up Go
+        id: setup-go
         uses: actions/setup-go@v6
         with:
           go-version: '1.22'
+          cache: false
+
+      # Saved from main by warm-ci-caches.yml.
+      - name: Restore Go cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-e2e-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-e2e-${{ runner.os }}-${{ runner.arch }}-go${{ steps.setup-go.outputs.go-version }}-
+
       - name: Install ZMQ dependencies
         run: sudo apt-get update && sudo apt-get install -y libkrb5-dev libzmq3-dev
+      # Skips fmt/vet (covered by lint-and-unit-test) and overlaps the controller
+      # suite with gateway+webhook on this runner. Includes tagged Go tests.
       - name: Run Integration Tests
-        run: make test-integration
-      - name: Run Integration-Tagged Go Tests
-        run: make test-integration-tagged
+        run: make test-integration-ci

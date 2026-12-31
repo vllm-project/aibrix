@@ -40,6 +40,10 @@ type BlockStored struct {
 	// LoraName is the canonical adapter id ("" = base model). When set, the
 	// blocks are indexed under the adapter (see LoraIDFromName), not LoraID.
 	LoraName string
+	// CacheSalt is the cache namespace the engine stored the blocks under (""
+	// = none). SGLang names it in every BlockStored; the blocks are indexed
+	// under it (see CacheSaltedLoraID).
+	CacheSalt string
 	// GroupIdx is the KV-cache group for hybrid-attention models (-1 when
 	// unspecified). The index tracks each group separately.
 	GroupIdx int64

@@ -12,20 +12,24 @@ metrics (typically via `kube-prometheus-stack` and the ServiceMonitors under
 | `AIBrix_Envoy_Gateway_Dashboard.json` | Envoy Gateway proxy traffic |
 | `AIBrix_vLLM_Engine_Dashboard.json` | vLLM engine latency and throughput |
 | `AIBrix_ModelClaim_Runtime_Dashboard.json` | ModelClaim lifecycle + warm-pool KV / HBM density |
+| `AIBrix_Phase0_Performance_Baseline_Dashboard.json` | Strategy-independent Phase 0 performance telemetry (traffic vs. capacity, daily/weekly peak patterns, gateway vs. engine queue wait, TTFT/TPOT percentiles and SLO attainment by source, outcome rates and shares, replica load imbalance, optional Gateway workload CPU/RSS, concurrency curves, token distributions, GPU/replica efficiency, P/D breakdown, cache efficiency, data quality) |
 
 Official import URLs are also listed in
 [Observability](../../docs/source/production/observability.rst).
 
 For requests with an identified model, gRPC Canceled preserves an already-recorded
 response outcome. Otherwise, completed requests record `gateway_request_success`/200
-and incomplete requests record `client_cancelled`/499. Outside shutdown,
+and incomplete requests record `client_cancelled`/499. Incomplete requests cut off
+when the gateway's drain deadline expires record
+`aibrix_gateway_server_shutdown`/503 instead. Outside shutdown,
 incomplete EOF without a recorded outcome records `client_cancelled_eof`/499.
-These are metric classifications; the Canceled branch still returns gRPC Canceled.
+These are metric classifications; outside shutdown, the Canceled branch still returns
+gRPC Canceled.
 A completed ImmediateResponse failure (for example, malformed non-streaming
 upstream JSON) also prevents a later success increment at proactive completion
 or in the completed-EOF fallback. A recorded response outcome also suppresses
-later incomplete-EOF, gRPC receive-error, and pre-receive context-cancel counters.
-Send-failure and shutdown accounting are unchanged.
+later incomplete-EOF, gRPC receive-error, pre-receive context-cancel, and shutdown
+counters. Send-failure accounting is unchanged.
 
 ## Import
 
@@ -175,7 +179,8 @@ from other gateways. The value is a pod total across all models and adapters.
 same annotation or an empty value.
 
 Unlike the local counts in `gateway_pod_outstanding_requests`, these estimates
-overlap across reporting gateways and can differ with snapshot freshness.
+overlap across reporting gateways and can differ with how recently each gateway
+read the remote counts.
 Do not sum them across gateway replicas: doing so can double-count requests.
 Select a reporting gateway with `gateway_pod` when inspecting an estimate.
 Use this gauge to inspect the cross-gateway load estimate available to a
@@ -201,12 +206,12 @@ under the default scrape policy:
 realtime_num_requests_running{exported_namespace="inference", exported_pod="model-0", gateway_pod="gateway-0"}
 ```
 
-The collector waits until its active remote-count source is initialized:
-the snapshot must be published or, when the remote reader is enabled, the
-pod must have been read at least once. Once remote counts have been read,
-expired contributions are excluded at scrape time; the gauge can therefore
-report only the local count under the same metric name. An initialized source
-with no remote requests still produces a sample, including a zero total.
+The collector waits until the remote running reader has read the pod at least
+once, so without Redis (and therefore without a reader) the gauge is never
+emitted. Once remote counts have been read, expired contributions are excluded
+at scrape time; the gauge can therefore report only the local count under the
+same metric name. A pod that was read with no remote requests still produces a
+sample, including a zero total.
 
 The gateway exports this gauge through a pod collector. At scrape
 time, its running-request calculation adds the local atomic counter to fresh
@@ -225,8 +230,8 @@ this drop does not mean those requests completed.
 
 Collection performs only in-memory reads and does not depend on successful
 engine metrics fetches or metric-record timestamps. Remote freshness uses the
-active reader's age limit or the snapshot's per-contribution age limit; there
-is no additional age limit on the combined estimate. When remote data expires,
+reader's age limit (three sweep intervals); there is no additional age limit
+on the combined estimate. When remote data expires,
 the local count remains visible, including zero. Routing cache update and
 freshness policies are unchanged.
 Label values are cached per pod object and rebuilt when a pod update replaces
@@ -299,3 +304,152 @@ warm-pool Deployments in the selected namespace(s).
 Operational labels use bounded values; detailed errors and identifiers remain
 in logs and Kubernetes Events. No-ready duration is zero while an engine is
 ready, and KV-limit gauges disappear when their model is removed.
+
+## Phase 0 Performance Baseline Dashboard
+
+`AIBrix_Phase0_Performance_Baseline_Dashboard.json` visualizes the opt-in,
+strategy-independent Phase 0 performance collector (RFC #3751) alongside
+scrape-time backend capacity (`aibrix_gateway_ready_replicas`).
+
+### Enablement
+
+1. Deploy a `gateway-plugins` image that includes the Phase 0 performance
+   collector (AIBrix `v0.8.0` predates the collector) and enable it via
+   `AIBRIX_PERF_COLLECTOR_ENABLED=true` (see
+   [`pkg/plugins/gateway/ENV_VARS.md`](../../pkg/plugins/gateway/ENV_VARS.md)
+   for `AIBRIX_PERF_COLLECTOR_SAMPLE_RATE`, `AIBRIX_PERF_COLLECTOR_PAIRED_VALIDATION`,
+   and `AIBRIX_PERF_COLLECTOR_SINK_PATH`).
+2. Scrape `gateway-plugins` `/metrics` with
+   [`service_monitor_gateway_plugin.yaml`](../monitor/service_monitor_gateway_plugin.yaml).
+3. Apply the multi-resolution `1m`/`5m`/`1h`/`1d` recording rules for fast
+   daily/weekly peak-vs-off-peak panels and long-horizon Thanos/Mimir retention:
+
+```bash
+kubectl apply -f observability/monitor/service_monitor_gateway_plugin.yaml
+kubectl apply -f observability/monitor/prometheus_rules_phase0.yaml
+```
+
+Core panels query raw `aibrix_perf_*` and `aibrix_gateway_ready_replicas`
+series directly via `$window` (`1m`–`1d`, default `5m`), so they render
+immediately after import. The **Daily & Weekly Traffic Patterns & Peak /
+Off-Peak** row (Panels 30–32) and the **Replica Load Imbalance** model-level
+summary panels (Panels 43–44) query only recorded
+`aibrix:perf_requests_arrived_model:*` and
+`aibrix:gateway_pod_outstanding_requests_model:*` series (never scanning
+multi-day raw counters or `G × N` per-pod series on dashboard refresh) and
+require applying `observability/monitor/prometheus_rules_phase0.yaml`.
+
+### Historical Retention and Downsampling
+
+For multi-week and seasonal workload characterization without blowing up local
+Prometheus TSDB disk usage, keep 15 days of raw scrapes locally and
+`remote_write` the low-cardinality `aibrix:perf_*` and `aibrix:gateway_*`
+recording rules to a long-term store (Thanos or Grafana Mimir) for 90–365 days.
+To bound local evaluation overhead on full-day raw histogram scans, the `1d`
+raw-window rollups live in a dedicated `aibrix.phase0.daily_rollups_1d` group at
+a `30m` cadence (48 evaluations/day) that very high-cardinality clusters can
+omit without affecting `5m`/`1h` rules or the dashboard's daily/weekly panels.
+See
+[`observability/monitor/prometheus_remote_write_phase0.example.yaml`](../monitor/prometheus_remote_write_phase0.example.yaml)
+for a ready-to-merge `Prometheus` CR snippet along with recommended Thanos
+Compactor downsampling flags and Mimir compactor retention settings.
+By default the example keeps capacity, traffic/peak trend, concurrency,
+data-quality, and pre-recorded P50/P95/P99 series while dropping the 19
+`*_bucket:*` rules (cutting remote-write volume by ~40%+); remove the `drop`
+relabel rule if you need to recompute historical quantiles across custom label
+groupings. Note: forwarding only `aibrix:perf_*` and `aibrix:gateway_*` covers
+long-term PromQL/recording-rule queries and the dashboard's daily/weekly panels;
+to query all raw-metric dashboard panels and dropdowns beyond the local 15-day
+window, also forward `aibrix_perf_*` and `aibrix_gateway_ready_replicas` (shown
+in the example comments).
+
+### Aggregation, Optional Scrapes, and Label Notes
+
+- **Replica capacity deduplication:** Every gateway replica exports the full
+  pool view on `aibrix_gateway_ready_replicas`. Always aggregate across
+  `M >= 1` gateways with `max by (model, serving_config, gpu_type, engine, deployment_mode)`
+  — never `sum`.
+- **Aggregated vs. disaggregated P/D joins:** Request metrics use
+  `deployment_mode ∈ {aggregated, disaggregated}`, whereas
+  `aibrix_gateway_ready_replicas` emits per-role
+  `deployment_mode ∈ {aggregated, prefill, decode, encode}`. Per-replica
+  efficiency panels (RPS/Replica and tok/s/Replica) aggregate `aggregated` and
+  `prefill|decode|encode` separately before relabeling P/D roles to
+  `disaggregated`, so aggregated and disaggregated pools never
+  cross-contaminate (note: on heterogeneous P/D pools where prefill and decode
+  pods have distinct `serving_config` or `gpu_type`, disaggregated completions
+  carry the decode pod's tuple and therefore divide by decode replicas). The P:D
+  ready replica ratio aggregates by `(model, engine)` so heterogeneous P/D
+  deployments match cleanly, alongside per-role replica counts and prefill
+  (`computed_input`) vs. decode (`output`) token throughput.
+- **Token length distributions (P50 / P95 / P99):** The gateway collector exports
+  mean input/output tokens via `aibrix_perf_tokens_total` without adding hot-path
+  histogram overhead; the **Input & Output Token Length Percentiles** panel reads
+  `vllm:request_prompt_tokens_bucket` and `vllm:request_generation_tokens_bucket`
+  when `service_monitor_vllm.yaml` is enabled. For engine-agnostic (including
+  SGLang) per-request token quantiles, export sampled ZDR-safe records with
+  `AIBRIX_PERF_COLLECTOR_SINK_PATH`.
+- **Model-scoped GPU efficiency and utilization (optional scrapes):** The
+  **Token Throughput per Ready GPU**, **Request Throughput per Ready GPU**, and
+  **Model-Scoped KV Cache Usage & GPU Utilization** panels join
+  `kube_pod_container_resource_requests{resource="nvidia_com_gpu"}` and
+  `DCGM_FI_DEV_GPU_UTIL` with
+  `kube_pod_labels{label_model_aibrix_ai_name!="", label_model_aibrix_ai_name=~"$model"}`.
+  Configure `kube-state-metrics` with
+  `--metric-labels-allowlist=pods=[model.aibrix.ai/name]` so the model label is
+  exported. Both numerator and denominator on the GPU efficiency panels are
+  model-wide across serving configs/roles and apply to NVIDIA GPU pods carrying
+  the `model.aibrix.ai/name` pod label (models named via pod annotations
+  containing `/` or ModelClaim bindings, or non-NVIDIA accelerators, should rely
+  on the always-available per-replica panels). Per-`(model, serving_config)`
+  efficiency is tracked via the per-replica panels; vLLM KV cache usage
+  automatically falls back between vLLM v1 (`vllm:kv_cache_usage_perc`) and
+  vLLM v0 (`vllm:gpu_cache_usage_perc`).
+- **Concurrency decode throughput and paired validation caveats:** The
+  concurrency decode throughput panel is labeled **Estimated** because
+  `aibrix_perf_concurrency_running_sum` sums gateway-tracked in-flight requests
+  (including engine-queued work). The **Paired Validation Ratio** panel compares
+  fleet-level means as a directional health check; use the JSONL sink for exact
+  per-request paired error calculation.
+- **Unbiased prefix cache hit ratio:** Computed as
+  `cached_input / input_with_cache_metrics` (with `> 0` denominator guard) so
+  requests without cache reporting never pull the ratio toward `0%`.
+- **TTFT / TPOT SLO attainment (Panels 39–40):** Computes the percentage of
+  observed samples within the selected histogram bucket boundary
+  (`$ttft_slo_ms` from `ttftBucketsMs` and `$tpot_slo_ms` from `tpotBucketsMs`)
+  separately per `source` (`engine_native` vs. `gateway_observed`), matching
+  both Prometheus text (`le="500"`) and OpenMetrics (`le="500.0"`) bucket
+  labels and returning no data when there are no observations (`> 0` guard).
+  For aggregated vLLM, `engine_native` TTFT starts at first scheduling.
+  `gateway_observed` starts at dispatch and can include engine queue wait.
+  The two series answer different questions and normally cover different
+  requests. Enable paired validation and a sampled JSONL sink to compare
+  individual requests (see [collector settings](../../pkg/plugins/gateway/ENV_VARS.md)).
+  On successful paired streams, compare `gateway_observed_ttft_ms` with
+  `engine_queue_wait_ms + prefill_time_ms` from the same record, requiring
+  all three fields. The sum still excludes transport and frontend overhead.
+  Record-level `provenance` alone cannot establish an engine TTFT: when only
+  other engine fields are present, `ttft_ms` can fall back to the gateway
+  observation itself. Keep the denominator and missing observations visible.
+- **Non-success outcome shares (Panel 41):** Placed alongside Panel 25's
+  rates, dividing each non-success `status` (`rejected`, `cancelled`, `error`)
+  by all completed outcomes (including `success`) under the exact same label
+  filters, with a `> 0` denominator guard.
+- **Replica load imbalance and per-pod drill-down (Panels 43–44, collapsed
+  Row 47 / Panel 48):** Model-level `min`, `mean`, `max`, and coefficient of
+  variation (`CV = stddev / mean`) by `(model, namespace)` sum
+  `gateway_pod_outstanding_requests` across gateway replicas per backend pod
+  first (normalizing `exported_namespace`/`exported_pod` and `namespace`/`pod`
+  independently across `honorLabels` modes) via the
+  `aibrix.phase0.replica_imbalance` recording rule group (`1m` interval,
+  4 recorded series per `(model, namespace)`). Reported zeros are included and
+  zero-mean periods return no data in CV (`avg > 0` guard, never `NaN`/`Inf`).
+  An instantaneous zero does not by itself prove a replica received no traffic
+  over a window, and disaggregated prefill-only pods always emit `0` because
+  the ledger tracks decode pods. Per-pod drill-down (Panel 48) stays in a
+  collapsed row by default and is strictly bounded to the single-select
+  `$drilldown_model` variable.
+- **Optional Gateway workload CPU and RSS (Panels 45–46):** Reads Go runtime
+  `process_cpu_seconds_total` and `process_resident_memory_bytes` scoped
+  strictly to `$gateway_job` (per pod and workload total), never attributed to
+  individual models.

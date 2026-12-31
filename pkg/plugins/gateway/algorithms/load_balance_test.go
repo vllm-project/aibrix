@@ -19,8 +19,10 @@ package routingalgorithms
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -28,6 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/metrics"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/routeutil"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 	v1 "k8s.io/api/core/v1"
@@ -87,6 +90,46 @@ func TestLoadBalanceRoute_SelectsLowestEffectiveLoad(t *testing.T) {
 	target, err := r.Route(ctx, podsFromCache(c))
 	assert.NoError(t, err)
 	assert.Equal(t, "3.3.3.3:8000", target)
+}
+
+// throughput is a deprecated alias for load-balance: it must follow current load, not the average
+// request size the standalone router scored, and the caller must still see the name they sent.
+func TestThroughputRoutesAsLoadBalance(t *testing.T) {
+	pods := []*v1.Pod{makeLBPod("p1", "1.1.1.1"), makeLBPod("p2", "2.2.2.2")}
+	// p1 is busy with small requests, which is the pod the old score preferred.
+	busy, idle := lbPodMetrics(20, 0, 0), lbPodMetrics(1, 0, 0)
+	busy[metrics.AvgPromptToksPerReq] = &metrics.SimpleMetricValue{Value: 1}
+	busy[metrics.AvgGenerationToksPerReq] = &metrics.SimpleMetricValue{Value: 1}
+	idle[metrics.AvgPromptToksPerReq] = &metrics.SimpleMetricValue{Value: 1000}
+	idle[metrics.AvgGenerationToksPerReq] = &metrics.SimpleMetricValue{Value: 1000}
+	c := cache.NewWithPodsMetricsForTest(pods, "m1", map[string]map[string]metrics.MetricValue{"p1": busy, "p2": idle})
+	rm := NewRouterManagerWithCache(c)
+	rm.Init()
+
+	for _, tt := range []struct {
+		name         string
+		blendWeight  int
+		wantResolved string
+	}{
+		{"auto-blend on", 1, "throughput,load-balance:1,least-request-top-k:1"},
+		{"auto-blend off", 0, "throughput"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			withAutoBlendWeights(t, tt.blendWeight, 1)
+			algorithm, ok := rm.Validate("throughput")
+			require.True(t, ok)
+			ctx := types.NewRoutingContext(context.Background(), algorithm, "m1", "input", "req1", "")
+			router, err := rm.Select(ctx)
+			require.NoError(t, err)
+			target, err := router.Route(ctx, podsFromCache(c))
+			require.NoError(t, err)
+
+			assert.Equal(t, "2.2.2.2:8000", target)
+			assert.Equal(t, RouterThroughput, ctx.Algorithm)
+			assert.Equal(t, tt.wantResolved, ctx.ResolvedStrategy)
+			assert.True(t, candidateStageApplies(ctx))
+		})
+	}
 }
 
 func TestLoadBalanceRoute_FallsBackToUniformCapacityWhenNoTokenRate(t *testing.T) {
@@ -502,7 +545,7 @@ func TestLoadBalanceScoreAll_NaNKVMetricIsNotPenalized(t *testing.T) {
 	r := &loadBalanceRouter{cache: c}
 	ctx := types.NewRoutingContext(context.Background(), RouterLoadBalance, "m1", "input", "req1", "")
 
-	assert.Equal(t, 1.0, r.kvFreeFraction(ctx, pods[0]))
+	assert.Equal(t, 1.0, readKVFree(ctx, r.cache, pods[0]))
 	scores, _, err := r.ScoreAll(ctx, podsFromCache(c))
 	assert.NoError(t, err)
 	assert.InDelta(t, 2.0, scores[0], 1e-9)
@@ -533,6 +576,35 @@ func TestLoadBalanceRoute_UnmeasuredPodGetsMeanCapacity(t *testing.T) {
 	target, err := r.Route(ctx, podsFromCache(c))
 	assert.NoError(t, err)
 	assert.Equal(t, "2.2.2.2:8000", target)
+}
+
+func TestLoadBalanceSkipsNilPods(t *testing.T) {
+	pod := makeLBPod("p1", "1.1.1.1")
+	store := cache.NewWithPodsMetricsForTest([]*v1.Pod{pod}, "m1", map[string]map[string]metrics.MetricValue{
+		"p1": lbPodMetrics(2, 1, 0.97),
+	})
+	list := &utils.PodArray{Pods: []*v1.Pod{nil, pod}}
+	for name, c := range map[string]cache.Cache{"shared": store, "per-pod": struct{ *cache.Store }{store}} {
+		t.Run(name, func(t *testing.T) {
+			ctx := types.NewRoutingContext(context.Background(), RouterLoadBalance, "m1", "input", "req1", "")
+			defer ctx.Delete()
+			r := &loadBalanceRouter{cache: c}
+			scores, scored, err := r.CandidateScores(ctx, list)
+			require.NoError(t, err)
+			require.Equal(t, []bool{false, true}, scored)
+			require.True(t, math.IsInf(scores[0], 1))
+
+			withCapacityWarmup(t, time.Minute)
+			target, err := r.Route(ctx, list)
+			require.NoError(t, err)
+			require.Equal(t, "1.1.1.1:8000", target, "only real pods participate in the KV guardrail tie-break")
+		})
+	}
+
+	ctx := types.NewRoutingContext(context.Background(), RouterLoadBalance, "m1", "input", "req2", "")
+	defer ctx.Delete()
+	_, err := (&loadBalanceRouter{cache: store}).Route(ctx, &utils.PodArray{Pods: []*v1.Pod{nil}})
+	require.ErrorIs(t, err, ErrorNoAvailablePod)
 }
 
 func TestLoadBalanceScoreAll_QueuedRequestsWeighted(t *testing.T) {
@@ -780,7 +852,7 @@ func TestLoadBalanceCapacities_IgnoresAStalePerRequestEstimate(t *testing.T) {
 		index[pod.Name] = i
 	}
 
-	caps := r.capacities(all)
+	caps := r.capacities(all, nil)
 	assert.Equal(t, 40.0, caps[index["p1"]])
 	assert.Equal(t, 160.0, caps[index["p2"]])
 
@@ -788,7 +860,7 @@ func TestLoadBalanceCapacities_IgnoresAStalePerRequestEstimate(t *testing.T) {
 	t.Cleanup(func() { loadBalanceCapacityMaxAge = orig })
 	time.Sleep(5 * time.Millisecond)
 	loadBalanceCapacityMaxAge = time.Millisecond // both records are now older than the limit
-	caps = r.capacities(all)
+	caps = r.capacities(all, nil)
 	assert.Equal(t, []float64{1, 1}, caps, "no usable estimate: uniform capacity")
 
 	// The total-rate signal has no age limit, as before.
@@ -798,7 +870,7 @@ func TestLoadBalanceCapacities_IgnoresAStalePerRequestEstimate(t *testing.T) {
 		"p2": {metrics.RealtimeOutputTokenRateEWMA: &metrics.SimpleMetricValue{Value: 100}},
 	})
 	time.Sleep(5 * time.Millisecond)
-	caps = (&loadBalanceRouter{cache: c2}).capacities(podsFromCache(c2).All())
+	caps = (&loadBalanceRouter{cache: c2}).capacities(podsFromCache(c2).All(), nil)
 	assert.ElementsMatch(t, []float64{300, 100}, caps)
 }
 
@@ -917,6 +989,12 @@ func TestLoadBalanceCapacityEstimate_TotalSignalWithoutRate(t *testing.T) {
 
 type retainedKVCache struct{ *cache.Store }
 
+// readKVFree is the free KV load-balance scores pod with.
+func readKVFree(ctx *types.RoutingContext, c cache.Cache, pod *v1.Pod) float64 {
+	kv := routeutil.NewKVReader(ctx, c, []*v1.Pod{pod}, time.Now(), cache.RoutingMetricStaleThreshold())
+	return kvFreeFraction(kv.GPU(0))
+}
+
 func (c *retainedKVCache) GetMetricRecordByPodModel(pod, ns, model, metric string) (cache.MetricRecord, error) {
 	record, err := c.Store.GetMetricRecordByPodModel(pod, ns, model, metric)
 	if pod == "a" && metric == metrics.KVCacheUsagePerc {
@@ -961,13 +1039,13 @@ func TestLoadBalancePrimaryIgnoresRetainedKV(t *testing.T) {
 		})
 		ctx := types.NewRoutingContext(context.Background(), "test", "m1", "input", "req", "")
 		stale := &loadBalanceRouter{cache: &retainedKVCache{Store: base}}
-		require.True(t, math.IsNaN(stale.kvFreeFraction(ctx, pod)))
+		require.True(t, math.IsNaN(readKVFree(ctx, stale.cache, pod)))
 		scores, scored, err := stale.ScoreAll(ctx, podsFromCache(base))
 		require.NoError(t, err)
 		require.Equal(t, []bool{true}, scored)
 		require.True(t, math.IsInf(scores[0], 1))
 		fresh := &loadBalanceRouter{cache: base}
-		require.InDelta(t, 1-usage, fresh.kvFreeFraction(ctx, pod), 1e-10)
+		require.InDelta(t, 1-usage, readKVFree(ctx, fresh.cache, pod), 1e-10)
 	}
 }
 
@@ -1200,4 +1278,81 @@ func TestLoadBalanceCapacityWarmup_Disabled(t *testing.T) {
 	scores := lbScoresByName(t, &loadBalanceRouter{cache: c}, pods)
 	assert.InDelta(t, 5.0/271, scores["busy"], 1e-9)
 	assert.InDelta(t, 2.0/96, scores["idle"], 1e-9)
+}
+
+// Scoring and estimating through the decision's shared pod lookup must give what the
+// per-pod reads give. A wrapper around the store always takes the per-pod path.
+func TestSharedPodLookupMatchesPerPodReads(t *testing.T) {
+	value := func(v float64) metrics.MetricValue { return &metrics.SimpleMetricValue{Value: v} }
+	fixtures := map[string]func(i int) map[string]metrics.MetricValue{
+		"output token rate": func(i int) map[string]metrics.MetricValue {
+			m := map[string]metrics.MetricValue{metrics.KVCacheUsagePerc: value(float64(i%10) / 10)}
+			if i%4 != 0 { // some pods have no estimate yet
+				m[metrics.RealtimeOutputTokensPerRequestSecondEWMA] = value(float64(20 + i))
+				m[metrics.RealtimeOutputTokenRateEWMA] = value(float64(200 + 3*i))
+			}
+			if i%5 != 0 { // some pods are idle
+				m[metrics.RealtimeNumRequestsRunning] = value(float64(i % 40))
+			}
+			// Exercise a reported queue, a nil value, and an absent record.
+			switch i % 3 {
+			case 0:
+				m[metrics.NumRequestsWaiting] = value(float64(i % 7))
+			case 1:
+				m[metrics.NumRequestsWaiting] = nil
+			}
+			return m
+		},
+		"no metrics": func(int) map[string]metrics.MetricValue { return nil },
+	}
+	for name, fixture := range fixtures {
+		for _, signal := range []string{capacitySignalPerRequest, capacitySignalTotal} {
+			for _, maxAge := range []time.Duration{loadBalanceCapacityMaxAgeDefault, -time.Second} { // negative: every estimate is too old
+				for _, queuedWeight := range []float64{0, 0.5} {
+					t.Run(fmt.Sprintf("%s/%s/maxAge=%s/queuedWeight=%v", name, signal, maxAge, queuedWeight), func(t *testing.T) {
+						withCapacityWarmup(t, 0)
+						origSignal, origAge := loadBalanceCapacitySignal, loadBalanceCapacityMaxAge
+						loadBalanceCapacitySignal, loadBalanceCapacityMaxAge = signal, maxAge
+						t.Cleanup(func() { loadBalanceCapacitySignal, loadBalanceCapacityMaxAge = origSignal, origAge })
+
+						pods := make([]*v1.Pod, 40)
+						podMetrics := map[string]map[string]metrics.MetricValue{}
+						for i := range pods {
+							pods[i] = makeLBPod(fmt.Sprintf("p%d", i), fmt.Sprintf("10.0.0.%d", i))
+							podMetrics[pods[i].Name] = fixture(i)
+						}
+						store := cache.NewWithPodsMetricsForTest(pods, "m1", podMetrics)
+						pods = append(pods, makeLBPod("untracked", "10.0.1.1"))
+						list := &utils.PodArray{Pods: pods}
+						wrapped := struct{ *cache.Store }{store}
+
+						ctx := types.NewRoutingContext(context.Background(), RouterLoadBalance, "m1", "input", "req1", "")
+						ctx.StartRunningRequestsSnapshot()
+						defer ctx.StopRunningRequestsSnapshot()
+						overrides := *ctx.RoutingOverrides()
+						overrides.LoadBalance.QueuedWeight = queuedWeight
+						ctx.SetRoutingOverrides(&overrides)
+						shared := routeutil.ResolvePods(ctx, store, pods)
+						require.NotNil(t, shared)
+						require.Nil(t, routeutil.ResolvePods(ctx, wrapped, pods))
+
+						wantRunning, _, _ := routeutil.ApproxRunningRequests(ctx, wrapped, pods)
+						gotRunning, gotShared, _ := routeutil.ApproxRunningRequests(ctx, store, pods)
+						require.Same(t, shared, gotShared)
+						require.Equal(t, wantRunning, gotRunning)
+
+						want, wantScored, err := (&loadBalanceRouter{cache: wrapped}).CandidateScores(ctx, list)
+						require.NoError(t, err)
+						got, gotScored, err := (&loadBalanceRouter{cache: store}).CandidateScores(ctx, list)
+						require.NoError(t, err)
+						require.Equal(t, want, got)
+						require.Equal(t, wantScored, gotScored)
+						if name != "no metrics" { // equal scores prove nothing if they are all 0 or +Inf
+							require.True(t, slices.ContainsFunc(got, func(s float64) bool { return s > 0 && !math.IsInf(s, 1) }))
+						}
+					})
+				}
+			}
+		}
+	}
 }

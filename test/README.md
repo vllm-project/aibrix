@@ -78,6 +78,25 @@ make test-race-condition
 go test ./pkg/controller/...
 ```
 
+> The **Ginkgo v1** suites — `pkg/cache`, `pkg/cache/internal/predictor`, `pkg/types`, `pkg/utils`,
+> `pkg/plugins/gateway/algorithms` and `pkg/plugins/gateway/queue` — build their
+> spec tree once per process. A second in-process run rejects the first
+> `BeforeEach` with `You may only call BeforeEach from within a Describe,
+> Context or When`, so `go test -count=N` with `N > 1` is not supported for them.
+> The Ginkgo v2 integration and e2e suites are not affected. Repeat the v1 suites
+> with a fresh process per iteration instead:
+>
+> ```bash
+> for i in 1 2 3; do
+>   go test -count=1 ./pkg/plugins/gateway/algorithms ./pkg/plugins/gateway/queue || break
+> done
+> ```
+>
+> The Ginkgo CLI that `make ginkgo` installs is v2, while these packages use
+> Ginkgo v1. It cannot drive them: `./bin/ginkgo --repeat=2 ./pkg/plugins/gateway/queue`
+> fails with `flag provided but not defined: -ginkgo.timeout`, because the v2
+> CLI passes v2 flags to the v1 test binary.
+
 ### Real Envoy contracts
 
 The default Go test run skips real-Envoy checks. To execute them without allowing
@@ -122,6 +141,13 @@ make test-integration-webhook
 
 # Run Go tests behind the integration build tag (envtest)
 make test-integration-tagged
+
+# CI path: stage checked-in CRDs into bases/, skip fmt/vet/manifests, run
+# controller alongside gateway+webhook, then the tagged Go tests
+make test-integration-ci
+
+# CI unit/race path after verify-codegen + manifests (no second regenerate)
+make test-race-condition-ci
 
 ```
 
@@ -174,6 +200,32 @@ failed tests again under `Failed e2e tests:`, just before the cleanup output.
 - `AIBRIX_E2E_KEEP_RESOURCES_ON_FAILURE=true` - Preserves installed e2e resources after a failed local run
 - `SKIP_KUBECTL_INSTALL=true` - Skip kubectl installation (default: true)
 - `SKIP_KIND_INSTALL=true` - Skip Kind installation (default: true)
+
+#### Prefix-cache sync recovery
+
+With `KUBECONFIG` pointing to the E2E cluster, run the recovery tests with
+
+```sh
+go test -count=1 -v ./test/e2e/gateway/routing -run '^TestPrefixCacheSync'
+```
+
+The tests use the installed gateway Deployment's image and service account to start
+two dedicated gateway Pods. Each test creates its own Redis 7.4 instance and three
+worker Pods with a unique model name. The test client connects to each gateway's
+`ext_proc` API through a Pod port-forward and simulates the inference response.
+This exercises Kubernetes discovery, routing and Redis sync without an inference engine.
+
+Only test-owned Pods are deleted. The five scenarios exercise three failure modes.
+
+- **Gateway restart** — Replace one gateway or both together. The first matching
+  request on each new gateway must show 100% overlap after Redis replay.
+- **Worker replacement** — Replace the warm worker with a differently named Pod. The
+  first request must be cold. After the writer publishes the new holder, the
+  reader must match that worker.
+- **Redis loss** — Verify that a failed publish is retried after Redis returns.
+  Separately, start a fresh reader against empty Redis and keep a previously
+  published prefix hot on the surviving writer. A one-minute eviction window
+  makes the prefix eligible for refresh after 15 seconds.
 
 #### ModelRouter and gateway namespace integration
 

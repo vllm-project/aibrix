@@ -17,7 +17,6 @@ limitations under the License.
 package prefixcacheindexer
 
 import (
-	"context"
 	"fmt"
 	"math/rand"
 	"sync"
@@ -320,29 +319,29 @@ func BenchmarkPrefixHashTableAddAndMatchParallel(b *testing.B) {
 }
 
 func TestPrefixCacheHashSeed(t *testing.T) {
-	t.Run("statesync_enabled_defaults_to_zero", func(t *testing.T) {
-		t.Setenv(envStateSyncEnabled, "true")
+	t.Run("sync_enabled_defaults_to_zero", func(t *testing.T) {
+		t.Setenv(envPrefixCacheSyncEnabled, "true")
 		t.Setenv(envPrefixCacheHashSeed, "")
-		assert.Equal(t, uint64(0), prefixCacheHashSeed())
+		assert.Equal(t, uint64(0), prefixCacheHashSeed(SyncEnabled()))
 	})
 
-	t.Run("statesync_enabled_uses_env", func(t *testing.T) {
-		t.Setenv(envStateSyncEnabled, "true")
+	t.Run("sync_enabled_uses_env", func(t *testing.T) {
+		t.Setenv(envPrefixCacheSyncEnabled, "true")
 		t.Setenv(envPrefixCacheHashSeed, "42")
-		assert.Equal(t, uint64(42), prefixCacheHashSeed())
+		assert.Equal(t, uint64(42), prefixCacheHashSeed(SyncEnabled()))
 	})
 
-	t.Run("statesync_disabled_uses_env", func(t *testing.T) {
-		t.Setenv(envStateSyncEnabled, "false")
+	t.Run("sync_disabled_uses_env", func(t *testing.T) {
+		t.Setenv(envPrefixCacheSyncEnabled, "false")
 		t.Setenv(envPrefixCacheHashSeed, "99")
-		assert.Equal(t, uint64(99), prefixCacheHashSeed())
+		assert.Equal(t, uint64(99), prefixCacheHashSeed(SyncEnabled()))
 	})
 
-	t.Run("statesync_disabled_random_when_unset", func(t *testing.T) {
-		t.Setenv(envStateSyncEnabled, "false")
+	t.Run("sync_disabled_random_when_unset", func(t *testing.T) {
+		t.Setenv(envPrefixCacheSyncEnabled, "false")
 		t.Setenv(envPrefixCacheHashSeed, "")
-		a := prefixCacheHashSeed()
-		b := prefixCacheHashSeed()
+		a := prefixCacheHashSeed(SyncEnabled())
+		b := prefixCacheHashSeed(SyncEnabled())
 		assert.NotEqual(t, a, b)
 	})
 }
@@ -521,12 +520,13 @@ func TestMatchPrefixInPlaceBranch(t *testing.T) {
 	assert.Len(t, ready, 4, "the caller's ready-pod set must not be modified at block 0")
 }
 
-// AddPrefixPods credits several pods in one pass: every pod ends up on every
-// block, and each block is marked dirty once, so crediting a request's prefill
-// and decode pods together (issue #3696) does not double the sync delta.
-func TestAddPrefixPodsCreditsAllPodsOneDirtyMarkPerBlock(t *testing.T) {
+// AddPrefixPods credits two pods in one pass: both end up on every block, and
+// each is published as its own update carrying every block once, so crediting a
+// request's prefill and decode pods together (issue #3696) matches two AddPrefix
+// calls without walking the table twice.
+func TestAddPrefixPodsCreditsBothPods(t *testing.T) {
 	cache := NewPrefixHashTable()
-	cache.EnableDeltaSync()
+	cache.EnableSync()
 	const model = "m"
 	tokens := []byte{1, 2, 3, 4, 5, 6, 7, 8}
 	hashes := cache.GetPrefixHashes(tokens)
@@ -539,9 +539,21 @@ func TestAddPrefixPodsCreditsAllPodsOneDirtyMarkPerBlock(t *testing.T) {
 	assert.Equal(t, map[string]int{"ns/prefill": 100, "ns/decode": 100}, matched,
 		"both pods must hold every block after one pass")
 
-	updated, _, err := cache.GetDeltaForSync(context.Background())
-	require.NoError(t, err)
-	assert.Len(t, updated, len(hashes), "one pass must mark each block dirty once")
+	updates := cache.DrainUpdates()
+	require.Len(t, updates, 2, "one update per credited pod")
+	assert.Equal(t, "ns/decode", updates[0].Pod)
+	assert.Equal(t, "ns/prefill", updates[1].Pod)
+	for _, u := range updates {
+		assert.Equal(t, hashes, u.Hashes, "pod %s carries each block once", u.Pod)
+	}
+
+	// The same result as two AddPrefix calls on a second table.
+	twice := NewPrefixHashTable()
+	twice.EnableSync()
+	twice.AddPrefix(hashes, model, "ns/prefill")
+	twice.AddPrefix(hashes, model, "ns/decode")
+	assert.Equal(t, matched, twice.MatchPrefixHashes(hashes, model, ready))
+	assert.Len(t, twice.DrainUpdates(), 2)
 }
 
 // MatchPrefixHashes matches precomputed hashes, so the router can reuse the
@@ -558,4 +570,61 @@ func TestMatchPrefixHashesMatchesPrecomputedHashes(t *testing.T) {
 	assert.Equal(t, map[string]int{"ns/p": 100}, matched)
 	assert.Empty(t, cache.MatchPrefixHashes(hashes, model, map[string]struct{}{"ns/q": {}}),
 		"a ready set without the holder matches nothing")
+}
+
+func TestMatchPrefixScored(t *testing.T) {
+	cache := NewPrefixHashTable()
+	tokens := []byte("abcdefghijklmnop") // four blocks of the default size
+	hashes := cache.GetPrefixHashes(tokens)
+	assert.Len(t, hashes, 4)
+	cache.AddPrefix(hashes, "m", "ns/full")
+	cache.AddPrefix(hashes[:2], "m", "ns/half")
+	ready := map[string]struct{}{"ns/full": {}, "ns/half": {}}
+
+	plain, plainHashes := cache.MatchPrefix(tokens, "m", ready)
+	nilScored, nilHashes := cache.MatchPrefixScored(tokens, "m", "", ready, nil)
+	assert.Equal(t, plain, nilScored, "a nil score is MatchPrefix")
+	assert.Equal(t, plainHashes, nilHashes)
+	assert.Equal(t, map[string]int{"ns/full": 100, "ns/half": 50}, plain)
+
+	var depths []int
+	scored, _ := cache.MatchPrefixScored(tokens, "m", "", ready, func(depth int) int {
+		depths = append(depths, depth)
+		return []int{0, 10, 20, 0, 90}[depth]
+	})
+	assert.Equal(t, []int{1, 2, 3, 4}, depths, "the score is asked for each matched depth, in order")
+	// Depth 3 scores 0, which is kept at 1 so the pod still shows a hit; depth 4 scores 90.
+	assert.Equal(t, map[string]int{"ns/full": 90, "ns/half": 20}, scored)
+}
+
+// A cache_salt gives a prompt a hash chain of its own, so pods recorded under one salt never
+// match another salt or none, and an unsalted chain is the one GetPrefixHashes returns.
+func TestMatchPrefixScoredCacheSalt(t *testing.T) {
+	tokens := []byte("abcdefghijklmnop") // four blocks of the default size
+	ready := map[string]struct{}{"ns/": {}, "ns/tenant-a": {}, "ns/tenant-b": {}}
+	salts := []string{"", "tenant-a", "tenant-b"}
+
+	cache := NewPrefixHashTable()
+	seen := map[uint64]string{}
+	for _, salt := range salts {
+		_, hashes := cache.MatchPrefixScored(tokens, "m", salt, ready, nil)
+		assert.Len(t, hashes, 4)
+		for _, hash := range hashes {
+			other, dup := seen[hash]
+			assert.False(t, dup, "salts %q and %q share a block hash", salt, other)
+			seen[hash] = salt
+		}
+		if salt == "" {
+			assert.Equal(t, cache.GetPrefixHashes(tokens), hashes)
+		}
+		cache.AddPrefix(hashes, "m", "ns/"+salt)
+	}
+	for _, salt := range salts {
+		matched, _ := cache.MatchPrefixScored(tokens, "m", salt, ready, nil)
+		assert.Equal(t, map[string]int{"ns/" + salt: 100}, matched, "salt %q", salt)
+	}
+}
+
+func TestBlockSize(t *testing.T) {
+	assert.Equal(t, prefixCacheBlockSize, BlockSize())
 }

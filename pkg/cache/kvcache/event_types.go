@@ -107,6 +107,9 @@ type BlockStoredEvent struct {
 	LoraID   *int64  // deprecated upstream in favor of LoraName
 	Medium   *string // storage tier, e.g. "GPU"/"CPU"/"STORAGE" (nil = unspecified)
 	LoraName *string // canonical adapter id
+	// CacheSalt is the cache namespace SGLang stored the blocks under (nil =
+	// none). Only map-encoded events carry it.
+	CacheSalt *string
 	// ExtraKeys carries one entry per block in BlockHashes (may be nil per
 	// block). It is used for block-hash reconstruction on the KV-event
 	// consumer side; retained here instead of being dropped at decode time.
@@ -118,6 +121,10 @@ type BlockStoredEvent struct {
 	KVCacheSpecSlidingWindow *int64
 	// Locality of the blocks relative to the publisher ("LOCAL"/"REMOTE").
 	Locality *string
+	// Ownership names the storage backend that published the event (an
+	// SGLang L3 backend, a vLLM secondary offload tier); nil for the engine's
+	// own GPU and host memory.
+	Ownership *string
 
 	// NOTE: These are NOT part of msgpack
 	Timestamp time.Time `msgpack:"-"`
@@ -151,9 +158,10 @@ type BlockRemovedEvent struct {
 
 	// Optional fields carried by newer vLLM builds. Used to scope removals to
 	// the correct storage tier / KV-cache group.
-	Medium   *string
-	GroupIdx *int64
-	Locality *string
+	Medium    *string
+	GroupIdx  *int64
+	Locality  *string
+	Ownership *string // see BlockStoredEvent.Ownership
 
 	// NOTE: These are NOT part of msgpack
 	Timestamp time.Time `msgpack:"-"`

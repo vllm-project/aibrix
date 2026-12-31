@@ -16,7 +16,7 @@ import uuid
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 from aibrix.batch.job_entity import BatchJob
-from aibrix.batch.storage.adapter import BatchStorageAdapter
+from aibrix.batch.storage.adapter import BatchStorageAdapter, RequestPersistenceTiming
 from aibrix.batch.storage.input_validation import validate_batch_input_file
 from aibrix.logger import init_logger
 from aibrix.storage import StorageType, create_storage
@@ -170,7 +170,7 @@ async def prepare_job_ouput_files(job: BatchJob) -> BatchJob:
 
 async def write_job_output_data(
     job: BatchJob, request_index: int, output_data: Dict[str, Any]
-) -> None:
+) -> RequestPersistenceTiming:
     """Write job result to storage and unlock the request.
 
     Args:
@@ -185,7 +185,7 @@ async def write_job_output_data(
         raise RuntimeError(
             "Batch storage not initialized. Call initialize_batch_storage() first."
         )
-    await p_storage.write_job_output_data(job, request_index, output_data)
+    return await p_storage.write_job_output_data(job, request_index, output_data)
 
 
 async def finalize_job_output_data(job: BatchJob) -> BatchJob:

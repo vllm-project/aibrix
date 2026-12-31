@@ -18,6 +18,7 @@ package stormservice
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -75,6 +76,29 @@ func TestRenderRoleSet(t *testing.T) {
 	assert.Equal(t, revisionName, roleSet.Annotations[constants.RoleSetRevisionAnnotationKey])
 	assert.Len(t, roleSet.OwnerReferences, 1)
 	assert.Equal(t, "test-role", roleSet.Spec.Roles[0].Name)
+}
+
+func TestRoleSetRevisionLabelLength(t *testing.T) {
+	for _, size := range []int{56, 57, 63} {
+		name := strings.Repeat("a", size)
+		revision := name + "-5965c6"
+		ss := &orchestrationv1alpha1.StormService{}
+		ss.Name = name
+		ss.Spec.Selector = &metav1.LabelSelector{}
+		ss.Spec.Template.Spec = &orchestrationv1alpha1.RoleSetSpec{}
+		rs, err := (&StormServiceReconciler{}).renderRoleSet(ss, nil, revision, nil)
+		if !assert.NoError(t, err) {
+			continue
+		}
+		assert.Equal(t, strings.Repeat("a", 56)+"-5965c6", rs.Labels[constants.StormServiceRevisionLabelKey])
+		assert.Equal(t, revision, rs.Annotations[constants.RoleSetRevisionAnnotationKey])
+		assert.True(t, isRoleSetMatchRevision(rs, revision))
+		assert.False(t, isRoleSetMatchRevision(rs, revision+"1"))
+	}
+
+	legacy := &orchestrationv1alpha1.RoleSet{}
+	legacy.Labels = map[string]string{constants.StormServiceRevisionLabelKey: revisionName}
+	assert.Equal(t, revisionName, getRoleSetRevision(legacy))
 }
 
 func TestRenderRoleSetWithIndex(t *testing.T) {
@@ -178,7 +202,7 @@ func TestCreateRoleSetNilTemplate(t *testing.T) {
 
 	reconciler := &StormServiceReconciler{}
 
-	_, err := reconciler.createRoleSet(stormService, 1, "test-revision", nil)
+	_, err := reconciler.createRoleSet(stormService, 1, "test-revision", nil, nil)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "bad stormService template: nil")
 }
@@ -499,7 +523,7 @@ func TestCreateRoleSet(t *testing.T) {
 		},
 	}
 
-	created, err := reconciler.createRoleSet(stormService, 2, "test-revision", nil)
+	created, err := reconciler.createRoleSet(stormService, 2, "test-revision", nil, nil)
 	assert.NoError(t, err)
 	assert.Equal(t, 2, created)
 

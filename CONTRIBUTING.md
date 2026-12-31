@@ -120,22 +120,20 @@ satisfying the requirements, the contributor may submit a new pull request.
 
 - **Feature Proposals and Bug Reporting**: Report bugs or propose new features by creating an issue on our GitHub page. Provide as much detail as possible to facilitate discussions.
 - **Contributing to Documentation**: Help improve our documentation by proposing changes to issue list. Our documentation is at [AIBrix Doc](https://github.com/vllm-project/aibrix/tree/main/development/tutorials)
-- **Organizing Community Events**: If you are interested in organizing meetups or webinars, contact us through our [Slack channel](https://vllm-dev.slack.com/archives/C08EQ883CSV) or [GitHub Discussions](https://github.com/vllm-project/aibrix/discussions).
+- **Organizing Community Events**: If you are interested in organizing meetups or webinars, contact us through our [Slack channel](https://vllm-dev.slack.com/archives/C08EQ883CSV) or [GitHub Issues](https://github.com/vllm-project/aibrix/issues).
 
 ## Community and Communication
 
 Join our community through various channels:
 
 - **Slack Channel**: [#aibrix on vLLM Slack](https://vllm-dev.slack.com/archives/C08EQ883CSV)
-- **Forums**: [GitHub Discussions](https://github.com/vllm-project/aibrix/discussions)
 - **Issues**: [GitHub Issues](https://github.com/vllm-project/aibrix/issues)
 
 ## FAQ
 
-For frequently asked questions, check our [GitHub Discussions](https://github.com/vllm-project/aibrix/discussions) or ask in the [Slack channel](https://vllm-dev.slack.com/archives/C08EQ883CSV).
+For frequently asked questions, check our [GitHub Issues](https://github.com/vllm-project/aibrix/issues) or ask in the [Slack channel](https://vllm-dev.slack.com/archives/C08EQ883CSV).
 
 ## Contact
 
 - **GitHub Issues**: [Report bugs or request features](https://github.com/vllm-project/aibrix/issues)
-- **GitHub Discussions**: [Ask questions and share ideas](https://github.com/vllm-project/aibrix/discussions)
 - **Slack**: [#aibrix channel](https://vllm-dev.slack.com/archives/C08EQ883CSV)

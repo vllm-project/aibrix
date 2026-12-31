@@ -107,6 +107,7 @@ func (r *queueRouter) Route(ctx *types.RoutingContext, pods types.PodList) (stri
 	r.tryRoute(pods) // Simply trigger a possible dequeue
 
 	targetPod := ctx.TargetPod() // Will wait
+	ctx.SetGatewayQueueWait(time.Since(now))
 	if targetPod != nil {
 		klog.V(4).Infof("targetPod for routing: %s(%s)", targetPod.Name, targetPod.Status.PodIP)
 	}

@@ -87,6 +87,9 @@ func TestModelClaimLifecycleAndRequestWake(t *testing.T) {
 
 	cleanupLifecycleResources(t, k8sClient, aibrixClient, false)
 	deployment := lifecyclePoolDeployment()
+	// This test waits for the idle engine to fall asleep, so its pool sleeps an
+	// engine after one idle second. The other tests on this pool keep five.
+	deployment.Annotations[constants.ModelPoolPolicyAnnotationKey] = `{"lifecycle":{"sleepAfterSeconds":1}}`
 	_, err := k8sClient.AppsV1().Deployments(lifecycleNamespace).Create(
 		ctx, deployment, metav1.CreateOptions{},
 	)
@@ -292,7 +295,7 @@ func waitForLifecyclePoolPodWithApp(
 	t.Helper()
 	var readyPod *corev1.Pod
 	var lastErr error
-	err := wait.PollUntilContextTimeout(ctx, time.Second, 90*time.Second, true,
+	err := wait.PollUntilContextTimeout(ctx, pollInterval, 90*time.Second, true,
 		func(ctx context.Context) (bool, error) {
 			pods, err := client.CoreV1().Pods(lifecycleNamespace).List(ctx, metav1.ListOptions{
 				LabelSelector: "app=" + app,
@@ -329,7 +332,7 @@ func waitForLifecycleClaimPhase(
 	t.Helper()
 	var latest *modelv1alpha1.ModelClaim
 	var lastErr error
-	err := wait.PollUntilContextTimeout(ctx, time.Second, 90*time.Second, true,
+	err := wait.PollUntilContextTimeout(ctx, pollInterval, 90*time.Second, true,
 		func(ctx context.Context) (bool, error) {
 			claim, err := client.ModelV1alpha1().ModelClaims(lifecycleNamespace).Get(
 				ctx, name, metav1.GetOptions{},
@@ -358,7 +361,7 @@ func waitForLifecycleClaimOnPod(
 	t.Helper()
 	var latest *modelv1alpha1.ModelClaim
 	var lastErr error
-	err := wait.PollUntilContextTimeout(ctx, time.Second, 90*time.Second, true,
+	err := wait.PollUntilContextTimeout(ctx, pollInterval, 90*time.Second, true,
 		func(ctx context.Context) (bool, error) {
 			claim, err := client.ModelV1alpha1().ModelClaims(lifecycleNamespace).Get(
 				ctx, name, metav1.GetOptions{},
@@ -391,7 +394,7 @@ func waitForLifecycleRouteBinding(
 	var last lifecycleRouteBinding
 	var lastRaw string
 	var lastErr error
-	err := wait.PollUntilContextTimeout(ctx, time.Second, 60*time.Second, true,
+	err := wait.PollUntilContextTimeout(ctx, pollInterval, 60*time.Second, true,
 		func(ctx context.Context) (bool, error) {
 			pod, err := client.CoreV1().Pods(lifecycleNamespace).Get(ctx, podName, metav1.GetOptions{})
 			if err != nil {
@@ -505,7 +508,7 @@ func waitForLifecycleModelStatus(t *testing.T, model string, expected int, timeo
 	t.Helper()
 	var lastStatus int
 	var lastBody string
-	err := wait.PollUntilContextTimeout(context.Background(), time.Second, timeout, true,
+	err := wait.PollUntilContextTimeout(context.Background(), pollInterval, timeout, true,
 		func(context.Context) (bool, error) {
 			response, body, err := sendLifecycleModelRequest(model)
 			if err != nil {
@@ -527,7 +530,7 @@ func waitForLifecycleModelPending(t *testing.T, model string, timeout time.Durat
 	t.Helper()
 	var lastStatus int
 	var lastBody, retryAfter string
-	err := wait.PollUntilContextTimeout(context.Background(), time.Second, timeout, true,
+	err := wait.PollUntilContextTimeout(context.Background(), pollInterval, timeout, true,
 		func(context.Context) (bool, error) {
 			response, body, err := sendLifecycleModelRequest(model)
 			if err != nil {
@@ -553,7 +556,7 @@ func assertLifecycleWakeResponse(t *testing.T, model string, timeout time.Durati
 	var lastStatus int
 	var lastBody string
 	var retryAfter string
-	err := wait.PollUntilContextTimeout(context.Background(), time.Second, timeout, true,
+	err := wait.PollUntilContextTimeout(context.Background(), pollInterval, timeout, true,
 		func(context.Context) (bool, error) {
 			response, body, err := sendLifecycleModelRequest(model)
 			if err != nil {
@@ -603,7 +606,7 @@ func cleanupLifecycleResources(
 		}
 		t.Logf("delete ModelClaim lifecycle Deployment: %v", err)
 	}
-	deploymentErr := wait.PollUntilContextTimeout(ctx, time.Second, 10*time.Second, true,
+	deploymentErr := wait.PollUntilContextTimeout(ctx, pollInterval, 10*time.Second, true,
 		func(ctx context.Context) (bool, error) {
 			_, err := k8sClient.AppsV1().Deployments(lifecycleNamespace).Get(
 				ctx, lifecycleDeploymentName, metav1.GetOptions{},
@@ -618,7 +621,7 @@ func cleanupLifecycleResources(
 	} else if deploymentErr != nil {
 		t.Logf("wait for stale ModelClaim lifecycle Deployment: %v", deploymentErr)
 	}
-	err = waitForLifecyclePoolPodsDeleted(ctx, k8sClient, time.Second)
+	err = waitForLifecyclePoolPodsDeleted(ctx, k8sClient, pollInterval)
 	if requireComplete {
 		assert.NoError(t, err, "timed out waiting for ModelClaim lifecycle pool pods to be deleted")
 	} else if err != nil {
@@ -629,7 +632,7 @@ func cleanupLifecycleResources(
 	// 90-second safety timeout, after which the finalizer can complete.
 	var lastClaim *modelv1alpha1.ModelClaim
 	var lastClaimErr error
-	claimsErr := wait.PollUntilContextTimeout(ctx, time.Second, 20*time.Second, true,
+	claimsErr := wait.PollUntilContextTimeout(ctx, pollInterval, 20*time.Second, true,
 		func(ctx context.Context) (bool, error) {
 			for _, name := range []string{lifecycleIdleClaim, lifecycleBusyClaim} {
 				claim, err := claims.Get(ctx, name, metav1.GetOptions{})
@@ -660,7 +663,7 @@ func waitForLifecycleClaimDeleted(
 ) {
 	t.Helper()
 	var lastErr error
-	err := wait.PollUntilContextTimeout(ctx, time.Second, 60*time.Second, true,
+	err := wait.PollUntilContextTimeout(ctx, pollInterval, 60*time.Second, true,
 		func(ctx context.Context) (bool, error) {
 			_, lastErr = client.ModelV1alpha1().ModelClaims(lifecycleNamespace).Get(
 				ctx, name, metav1.GetOptions{},
@@ -679,7 +682,7 @@ func waitForLifecycleRouteAbsent(
 	t.Helper()
 	var lastAnnotations map[string]string
 	var lastErr error
-	err := wait.PollUntilContextTimeout(ctx, time.Second, 60*time.Second, true,
+	err := wait.PollUntilContextTimeout(ctx, pollInterval, 60*time.Second, true,
 		func(ctx context.Context) (bool, error) {
 			pod, err := client.CoreV1().Pods(lifecycleNamespace).Get(ctx, podName, metav1.GetOptions{})
 			if err != nil {
@@ -707,7 +710,7 @@ func waitForLifecycleRuntimeModelAbsent(
 	t.Helper()
 	var last lifecycleRuntimeSnapshot
 	var lastErr error
-	err := wait.PollUntilContextTimeout(ctx, time.Second, 60*time.Second, true,
+	err := wait.PollUntilContextTimeout(ctx, pollInterval, 60*time.Second, true,
 		func(ctx context.Context) (bool, error) {
 			raw, err := client.CoreV1().Pods(lifecycleNamespace).ProxyGet(
 				"http", podName, fmt.Sprint(lifecycleRuntimePort), "v1/runtime/snapshot", nil,
@@ -742,7 +745,7 @@ func waitForLifecycleDeploymentPodReplacement(
 	var last []corev1.Pod
 	var replacement *corev1.Pod
 	var lastErr error
-	err := wait.PollUntilContextTimeout(ctx, time.Second, 90*time.Second, true,
+	err := wait.PollUntilContextTimeout(ctx, pollInterval, 90*time.Second, true,
 		func(ctx context.Context) (bool, error) {
 			pods, err := client.CoreV1().Pods(lifecycleNamespace).List(ctx, metav1.ListOptions{
 				LabelSelector: "app=" + lifecycleDeploymentName,

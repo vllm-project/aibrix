@@ -17,20 +17,37 @@ limitations under the License.
 package cache
 
 import (
+	"math"
 	"time"
 
 	"github.com/vllm-project/aibrix/pkg/metrics"
 )
 
-// recentMeanHistograms are the latency histograms that routers score pods by. Engines
-// export them as cumulative histograms, so their Sum / Count is the mean over the pod's
-// whole lifetime, which barely moves once a pod has served many requests (#3297).
+// recentMeanHistograms are the engine histograms for which the cache tracks ~1-minute
+// rolling means. Engines export them as cumulative histograms, so their Sum / Count is
+// the mean over the pod's whole lifetime, which barely moves once a pod has served many
+// requests (#3297).
 var recentMeanHistograms = map[string]bool{
-	metrics.RequestQueueTimeSeconds:     true,
-	metrics.RequestPrefillTimeSeconds:   true,
-	metrics.RequestDecodeTimeSeconds:    true,
-	metrics.RequestInferenceTimeSeconds: true,
+	metrics.RequestQueueTimeSeconds:          true,
+	metrics.RequestPrefillTimeSeconds:        true,
+	metrics.RequestDecodeTimeSeconds:         true,
+	metrics.RequestInferenceTimeSeconds:      true,
+	metrics.TimeToFirstTokenSeconds:          true,
+	metrics.TimePerOutputTokenSeconds:        true,
+	metrics.InterTokenLatencySeconds:         true,
+	metrics.RequestTimePerOutputTokenSeconds: true,
+	metrics.RequestPromptTokens:              true,
+	metrics.RequestGenerationTokens:          true,
 }
+
+// PrefixCacheHitRatio1m is the pod-model metric under which the cache stores the
+// ~1-minute prefix-cache hit ratio in [0, 1], computed from paired same-scrape
+// PrefixCacheHitTotal and PrefixCacheQueriesTotal counter deltas.
+const PrefixCacheHitRatio1m = "prefix_cache_hit_ratio_1m"
+
+// prefixCacheRatioMinQueryTokens is the fewest queried tokens a ~1-minute window needs
+// before its prefix-cache hit ratio is trusted, filtering out idle windows and tiny probes.
+const prefixCacheRatioMinQueryTokens = 64
 
 // recentMeanMinSamples is the fewest observations a ~1-minute window needs before its
 // mean is trusted. A quiet pod that served a single slow request in the window would
@@ -38,12 +55,12 @@ var recentMeanHistograms = map[string]bool{
 const recentMeanMinSamples = 5
 
 // RecentMeanMetricName is the pod-model metric under which the cache stores the mean of
-// a latency histogram over about the last minute.
+// an engine histogram over about the last minute.
 func RecentMeanMetricName(histogramName string) string {
 	return histogramName + "_mean_1m"
 }
 
-// RecentHistogramMean returns the mean of a pod's latency histogram over about the last
+// RecentHistogramMean returns the mean of a pod's engine histogram over about the last
 // minute, or its lifetime mean when the pod had too few observations in that window (or
 // the cache has too little history yet).
 func RecentHistogramMean(c MetricCache, podName, podNamespace, modelName, metricName string, lifetime *metrics.HistogramMetricValue) float64 {
@@ -53,7 +70,7 @@ func RecentHistogramMean(c MetricCache, podName, podNamespace, modelName, metric
 	return lifetime.GetMean()
 }
 
-// updateRecentMean stores the ~1-minute mean of a latency histogram under
+// updateRecentMean stores the ~1-minute mean of an engine histogram under
 // RecentMeanMetricName, and removes it when there is none, so readers fall back to the
 // lifetime mean instead of reading a stale value.
 func (c *Store) updateRecentMean(pod *Pod, model, metric string, metricValue metrics.MetricValue) {
@@ -130,4 +147,179 @@ func counterWentBackwards(history []MetricSnapshot, base *MetricSnapshot, sum, c
 		prev = snapshot
 	}
 	return count < prev.Count || sum < prev.Value
+}
+
+// RecentPrefixCacheHitRatio returns the pod-model's ~1-minute prefix-cache hit ratio
+// in [0, 1], derived from paired same-scrape PrefixCacheHitTotal / PrefixCacheQueriesTotal
+// counters. ok is false when history is insufficient, the engine restarted inside the
+// window, or fewer than prefixCacheRatioMinQueryTokens tokens were queried. Callers that
+// require a freshness check should read PrefixCacheHitRatio1m via
+// MetricRecordCache.GetMetricRecordByPodModel and inspect MetricRecord.Timestamp.
+func RecentPrefixCacheHitRatio(c MetricCache, podName, podNamespace, modelName string) (float64, bool) {
+	if c == nil {
+		return 0, false
+	}
+	recent, err := c.GetMetricValueByPodModel(podName, podNamespace, modelName, PrefixCacheHitRatio1m)
+	if err != nil {
+		return 0, false
+	}
+	sv, ok := recent.(*metrics.SimpleMetricValue)
+	if !ok || sv == nil {
+		return 0, false
+	}
+	v := sv.Value
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 1 {
+		return 0, false
+	}
+	return v, true
+}
+
+type prefixCacheCounterPair struct {
+	hits       float64
+	queries    float64
+	hasHits    bool
+	hasQueries bool
+}
+
+// updateRecentPrefixCacheHitRatio computes and stores PrefixCacheHitRatio1m for each
+// model in a single scrape's modelMetrics map, pairing PrefixCacheHitTotal and
+// PrefixCacheQueriesTotal from the same scrape only. When a model lacks either counter
+// in the scrape or its 1m window cannot produce a valid ratio, any previously stored
+// PrefixCacheHitRatio1m for that model is removed so readers never see a stale ratio.
+func (c *Store) updateRecentPrefixCacheHitRatio(pod *Pod, modelMetrics map[string]metrics.MetricValue, now time.Time, resolveModel bool) {
+	if pod == nil || pod.Pod == nil || len(modelMetrics) == 0 {
+		return
+	}
+
+	// Fast path avoids heap-allocating a map on single-model pods (the common case),
+	// promoting to multiPairs only if a scrape carries more than one resolved model.
+	var (
+		singleModel string
+		singlePair  prefixCacheCounterPair
+		multiPairs  map[string]prefixCacheCounterPair
+	)
+	for key, metricValue := range modelMetrics {
+		model, metric := parseModelMetricKey(key)
+		if model == "" {
+			continue
+		}
+		if resolveModel {
+			model = resolveMetricModelName(pod, model)
+		}
+
+		var pair prefixCacheCounterPair
+		if multiPairs != nil {
+			pair = multiPairs[model]
+		} else if singleModel == "" {
+			singleModel = model
+		} else if model == singleModel {
+			pair = singlePair
+		} else {
+			multiPairs = map[string]prefixCacheCounterPair{
+				singleModel: singlePair,
+			}
+		}
+
+		switch metric {
+		case metrics.PrefixCacheHitTotal:
+			if sv, ok := metricValue.(*metrics.SimpleMetricValue); ok && sv != nil && !shouldSkipMetric(pod.Pod, metric) {
+				pair.hits = sv.Value
+				pair.hasHits = true
+			}
+		case metrics.PrefixCacheQueriesTotal:
+			if sv, ok := metricValue.(*metrics.SimpleMetricValue); ok && sv != nil && !shouldSkipMetric(pod.Pod, metric) {
+				pair.queries = sv.Value
+				pair.hasQueries = true
+			}
+		}
+
+		if multiPairs != nil {
+			multiPairs[model] = pair
+		} else {
+			singlePair = pair
+		}
+	}
+
+	apply := func(model string, pair prefixCacheCounterPair) {
+		if pair.hasHits && pair.hasQueries {
+			if ratio, ok := c.calculatePrefixCacheHitRatio1mAt(pod, model, pair.hits, pair.queries, now); ok {
+				_ = c.updatePodRecordAt(pod, model, PrefixCacheHitRatio1m, metrics.PodModelMetricScope, &metrics.SimpleMetricValue{Value: ratio}, now)
+				return
+			}
+		}
+		pod.modelMetricStore(model).Delete(c.getPodModelMetricName(model, PrefixCacheHitRatio1m))
+	}
+
+	if multiPairs != nil {
+		for model, pair := range multiPairs {
+			apply(model, pair)
+		}
+		return
+	}
+	if singleModel != "" {
+		apply(singleModel, singlePair)
+	}
+}
+
+// calculatePrefixCacheHitRatio1mAt returns the prefix-cache hit ratio over about the
+// last minute, (hits - hits_base) / (queries - queries_base), clamped to [0, 1]. Both
+// counters are snapshotted together from one scrape so numerator and denominator always
+// share the same baseline and endpoint. ok is false on invalid values, insufficient
+// history, engine restart, or fewer than prefixCacheRatioMinQueryTokens queried tokens.
+func (c *Store) calculatePrefixCacheHitRatio1mAt(pod *Pod, modelName string, hits, queries float64, now time.Time) (ratio float64, ok bool) {
+	if math.IsNaN(hits) || math.IsInf(hits, 0) || math.IsNaN(queries) || math.IsInf(queries, 0) || hits < 0 || queries < 0 {
+		return 0, false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	key := rateHistoryKey(pod, modelName, PrefixCacheHitRatio1m)
+
+	rateCalculator.mu.Lock()
+	defer rateCalculator.mu.Unlock()
+
+	history := rateCalculator.history[key]
+	if len(history) > 0 {
+		last := history[len(history)-1]
+		if now.Before(last.Timestamp) {
+			return 0, false
+		}
+		// Token counters can overtake a pre-restart total within a single prompt (<5s).
+		// Record any counter decrease immediately instead of letting the 5s snapshot
+		// throttle drop the reset and mix two engine runs.
+		if hits < last.Value || queries < last.Count {
+			rateCalculator.history[key] = []MetricSnapshot{{Value: hits, Count: queries, Timestamp: now}}
+			return 0, false
+		}
+	}
+
+	history = appendSnapshot1m(history, MetricSnapshot{Value: hits, Count: queries, Timestamp: now})
+	rateCalculator.history[key] = history
+
+	if len(history) < 2 {
+		return 0, false
+	}
+	base := baseSnapshot1m(history, now)
+	if now.Sub(base.Timestamp).Seconds() < window1mMinElapsed {
+		return 0, false
+	}
+	// Defensive guard against any non-monotonic history already present before this sample.
+	if counterWentBackwards(history, base, hits, queries) {
+		return 0, false
+	}
+
+	deltaHits := hits - base.Value
+	deltaQueries := queries - base.Count
+	if deltaHits < 0 || deltaQueries < prefixCacheRatioMinQueryTokens {
+		return 0, false
+	}
+
+	ratio = deltaHits / deltaQueries
+	if ratio <= 0 {
+		ratio = 0
+	} else if ratio > 1 {
+		ratio = 1
+	}
+	return ratio, true
 }

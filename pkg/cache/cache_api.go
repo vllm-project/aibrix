@@ -128,14 +128,16 @@ type ModelClaimStatusProvider interface {
 // PodReadySinceProvider, and treat a failed assertion as "no estimate".
 type ApproxRunningRequestsProvider interface {
 	// GetPodsRunningRequestsApprox returns, keyed by utils.GeneratePodKey, this gateway's own
-	// running count of each pod (exact) plus the other gateways' counts from the latest
-	// gateway snapshot (refreshed every 100ms when Redis is configured). It never calls Redis,
-	// so it can be read for every ready pod on each request. Each other gateway's count of a
-	// pod is added only while that snapshot was last actually read within one second; a stale
-	// one (a sync that keeps missing that key) is left out on its own, and a pod whose snapshots
-	// are all stale (a stalled sync) gets this gateway's own count only. Without Redis it equals
-	// GetPodsRunningRequests. Pods not in the cache are omitted.
+	// running count plus the latest remote count from the in-memory reader. No Redis calls
+	// are made here. Unread entries and entries older than three sweep intervals contribute
+	// zero. Without Redis only local counts are returned. Unknown pods are omitted.
 	GetPodsRunningRequestsApprox(pods []*v1.Pod) map[string]int64
+}
+
+// PodApproxRunningRequestsProvider is an optional zero-allocation single-pod
+// extension of ApproxRunningRequestsProvider for hot-path telemetry snapshots.
+type PodApproxRunningRequestsProvider interface {
+	GetPodRunningRequestsApprox(pod *v1.Pod) (int64, bool)
 }
 
 // PodReadySinceProvider is an optional cache extension exposing when this gateway first saw each
@@ -345,6 +347,14 @@ type PodQuarantineChecker interface {
 type PodQuarantineRegistry interface {
 	SetPodQuarantineChecker(checker PodQuarantineChecker)
 	ClearPodQuarantineChecker(checker PodQuarantineChecker)
+}
+
+// PodTelemetryResolver is an optional Cache capability exposing the resolved
+// bounded telemetry labels for a (pod, model) pair.
+type PodTelemetryResolver interface {
+	ResolvedPodEngine(pod *v1.Pod, modelName string) string
+	ResolvedPodServingConfig(pod *v1.Pod, modelName, engine string) string
+	ResolvedPodGPUType(pod *v1.Pod) string
 }
 
 // ProfileCache defines operations for model profiles

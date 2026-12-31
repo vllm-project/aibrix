@@ -43,6 +43,7 @@ func TestGatewayNamespaceManifests(t *testing.T) {
 			[]string{"--set-string", "nameOverride=custom"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			args := append([]string{"template", tt.release, "../../../dist/chart", "--namespace", tt.namespace}, tt.values...)
 			output, err := exec.Command("helm", args...).CombinedOutput()
 			require.NoError(t, err, "%s", output)
@@ -53,6 +54,7 @@ func TestGatewayNamespaceManifests(t *testing.T) {
 		for _, key := range []string{"AIBRIX_GATEWAY_NAMESPACE", "AIBRIX_GATEWAY_NAME"} {
 			for _, value := range []string{"other", ""} {
 				t.Run(component+" override "+key+"="+value, func(t *testing.T) {
+					t.Parallel()
 					output, err := exec.Command("helm", "template", "aibrix", "../../../dist/chart",
 						"--set-string", component+".container.envs."+key+"="+value).CombinedOutput()
 					require.Error(t, err)

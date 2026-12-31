@@ -1348,6 +1348,104 @@ func TestConcurrentDoneOfRetriedRequestDoesNotLeakPodStats(t *testing.T) {
 		"no extra decrement should have been clamped away")
 }
 
+type recordingQueueRouter struct {
+	calls []types.PodList
+}
+
+func (r *recordingQueueRouter) Route(ctx *types.RoutingContext, readyPodList types.PodList) (string, error) {
+	r.calls = append(r.calls, readyPodList)
+	return "", nil
+}
+
+func (r *recordingQueueRouter) Len() int {
+	return 0
+}
+
+func TestDonePodStatsNotifiesQueueRouterWithRoutablePodsOnly(t *testing.T) {
+	const (
+		modelName = "mock-slo"
+		namespace = "default"
+		requestID = "req-1"
+	)
+
+	recorder := &recordingQueueRouter{}
+	store := InitWithModelRouterProvider(NewForTest(), func(string) (types.QueueRouter, error) {
+		return recorder, nil
+	})
+	store.pendingLoadProvider = gapTestLoadProvider{load: 0.5}
+
+	readyPod := requestTrackerTestPod("ready-0", namespace, modelName, "10.0.0.1")
+
+	unreadyPod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "unready-0",
+			Namespace: namespace,
+			Labels:    map[string]string{constants.ModelLabelName: modelName},
+		},
+		Status: v1.PodStatus{
+			Phase: v1.PodRunning,
+			PodIP: "10.0.0.2",
+			Conditions: []v1.PodCondition{
+				{Type: v1.PodReady, Status: v1.ConditionFalse},
+			},
+		},
+	}
+
+	now := metav1.NewTime(time.Now())
+	terminatingPod := requestTrackerTestPod("terminating-0", namespace, modelName, "10.0.0.3")
+	terminatingPod.DeletionTimestamp = &now
+
+	noIPPod := requestTrackerTestPod("no-ip-0", namespace, modelName, "")
+
+	store.addPod(readyPod)
+	store.addPod(unreadyPod)
+	store.addPod(terminatingPod)
+	store.addPod(noIPPod)
+
+	routingCtx := types.NewRoutingContext(context.Background(), "slo", modelName, "", requestID, "")
+	routingCtx.SetTargetPod(readyPod)
+	traceTerm := store.AddRequestCount(routingCtx, requestID, modelName)
+
+	store.DoneRequestCount(routingCtx, requestID, modelName, traceTerm)
+
+	require.Len(t, recorder.calls, 1, "donePodStats should notify QueueRouter once when pending load drops below cap")
+	gotPods := recorder.calls[0].All()
+	require.Len(t, gotPods, 1, "QueueRouter drain should receive only routable pods")
+	assert.Equal(t, readyPod.Name, gotPods[0].Name)
+}
+
+func TestDonePodStatsSkipsQueueRouterNotificationWhenNoRoutablePods(t *testing.T) {
+	const (
+		modelName = "mock-slo-unready"
+		namespace = "default"
+		requestID = "req-2"
+	)
+
+	recorder := &recordingQueueRouter{}
+	store := InitWithModelRouterProvider(NewForTest(), func(string) (types.QueueRouter, error) {
+		return recorder, nil
+	})
+	store.pendingLoadProvider = gapTestLoadProvider{load: 0.5}
+
+	pod := requestTrackerTestPod("pod-0", namespace, modelName, "10.0.0.1")
+	store.addPod(pod)
+
+	routingCtx := types.NewRoutingContext(context.Background(), "slo", modelName, "", requestID, "")
+	routingCtx.SetTargetPod(pod)
+	traceTerm := store.AddRequestCount(routingCtx, requestID, modelName)
+
+	// Pod becomes unready before the in-flight request finishes.
+	unreadyPod := pod.DeepCopy()
+	unreadyPod.Status.Conditions = []v1.PodCondition{
+		{Type: v1.PodReady, Status: v1.ConditionFalse},
+	}
+	store.updatePod(pod, unreadyPod)
+
+	store.DoneRequestCount(routingCtx, requestID, modelName, traceTerm)
+
+	assert.Empty(t, recorder.calls, "donePodStats must not notify QueueRouter when no pods are routable")
+}
+
 // Output tokens reported at completion feed the pod's completed-output-token counter, the
 // basis of the load-balance capacity signal. Completions without usage add nothing, and a bogus
 // negative count must not run the monotonic counter backwards.
@@ -1639,4 +1737,122 @@ func TestAddRequestCountLoserWaitsForWinner(t *testing.T) {
 	assert.Equal(t, pendingLoad, pending.GetSimpleValue())
 
 	waitFor(winnerDone, "winning AddRequestCount did not return")
+}
+
+type countingRequestTracker struct {
+	addCalls   atomic.Int64
+	doneCalls  atomic.Int64
+	traceCalls atomic.Int64
+}
+
+func (c *countingRequestTracker) AddRequestCount(*types.RoutingContext, string, string) int64 {
+	c.addCalls.Add(1)
+	return 0
+}
+
+func (c *countingRequestTracker) DoneRequestCount(*types.RoutingContext, string, string, int64) {
+	c.doneCalls.Add(1)
+}
+
+func (c *countingRequestTracker) DoneRequestTrace(*types.RoutingContext, string, string, int64, int64, int64) {
+	c.traceCalls.Add(1)
+}
+
+type recordingOutputPredictor struct {
+	mu     sync.Mutex
+	traces [][2]int
+}
+
+func (p *recordingOutputPredictor) Predict(int) int { return 1 }
+
+func (p *recordingOutputPredictor) AddTrace(inputTokens, outputTokens int, _ int32) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.traces = append(p.traces, [2]int{inputTokens, outputTokens})
+}
+
+func TestStore_RequestTrackers_RegisterAndConcurrency(t *testing.T) {
+	store := &Store{}
+
+	t1 := &countingRequestTracker{}
+	t2 := &countingRequestTracker{}
+
+	// Nil registrations are safe no-ops.
+	store.RegisterRequestTracker(nil)
+
+	store.RegisterRequestTracker(t1)
+	store.RegisterRequestTracker(t2)
+
+	store.AddRequestCount(nil, "r1", "m1")
+	store.DoneRequestCount(nil, "r1", "m1", 0)
+	store.DoneRequestTrace(nil, "r2", "m1", 10, 20, 0)
+	require.Equal(t, int64(1), t1.addCalls.Load())
+	require.Equal(t, int64(1), t1.doneCalls.Load())
+	require.Equal(t, int64(1), t1.traceCalls.Load())
+	require.Equal(t, int64(1), t2.addCalls.Load())
+	require.Equal(t, int64(1), t2.doneCalls.Load())
+	require.Equal(t, int64(1), t2.traceCalls.Load())
+
+	// Concurrent RegisterRequestTracker alongside hot-path Add/Done/Trace calls must be -race clean.
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			store.RegisterRequestTracker(&countingRequestTracker{})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 400; i++ {
+			store.AddRequestCount(nil, "r-conc", "m1")
+			store.DoneRequestCount(nil, "r-conc", "m1", 0)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 400; i++ {
+			store.DoneRequestTrace(nil, "r-trace", "m1", 10, 20, 0)
+		}
+	}()
+	wg.Wait()
+}
+
+func TestStore_DoneRequestTrace_OutputPredictorGuard(t *testing.T) {
+	store := &Store{}
+	predictor := &recordingOutputPredictor{}
+	store.metaModels.Store("m1", &Model{OutputPredictor: predictor})
+
+	// (0, 0): streaming without include_usage / overflowed response -> skipped.
+	store.DoneRequestTrace(nil, "r-zero", "m1", 0, 0, 0)
+	// Embeddings / zero output -> skipped.
+	store.DoneRequestTrace(nil, "r-no-out", "m1", 120, 0, 0)
+	// Missing input / partial Anthropic delta -> skipped.
+	store.DoneRequestTrace(nil, "r-no-in", "m1", 0, 40, 0)
+	// Bogus negative usage -> skipped.
+	store.DoneRequestTrace(nil, "r-neg-out", "m1", 50, -5, 0)
+	store.DoneRequestTrace(nil, "r-neg-in", "m1", -1, 50, 0)
+
+	// Mid-stream SSE error with partial usage (RespError == true) -> skipped.
+	errCtx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "r-err", "")
+	errCtx.RespError = true
+	store.DoneRequestTrace(errCtx, "r-err", "m1", 100, 25, 0)
+	errCtx.Delete()
+
+	// Multi-candidate requests (n > 1 or best_of > 1) sum completion tokens across choices -> skipped.
+	multiCtx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "r-multi", "")
+	multiCtx.MultiCandidate = true
+	store.DoneRequestTrace(multiCtx, "r-multi", "m1", 100, 400, 0)
+	multiCtx.Delete()
+
+	require.Empty(t, predictor.traces, "zero, negative, partial, errored, or multi-candidate traces must not poison OutputPredictor")
+
+	// Valid single-candidate positive usage (a context or nil) -> recorded.
+	okCtx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "r-ok", "")
+	store.DoneRequestTrace(okCtx, "r-ok", "m1", 128, 64, 0)
+	okCtx.Delete()
+
+	store.DoneRequestTrace(nil, "r-ok-nil", "m1", 32, 16, 0)
+
+	require.Equal(t, [][2]int{{128, 64}, {32, 16}}, predictor.traces)
 }

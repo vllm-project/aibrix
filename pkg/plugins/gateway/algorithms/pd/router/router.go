@@ -46,7 +46,7 @@ import (
 )
 
 const (
-	RouterPD                     types.RoutingAlgorithm = "pd"
+	RouterPD                     types.RoutingAlgorithm = types.RouterPD
 	VLLMEngine                   string                 = "vllm"
 	SGLangEngine                 string                 = "sglang"
 	TensorRTLLM                  string                 = "trtllm"
@@ -133,8 +133,8 @@ var (
 // request's prefix hashes alongside the prefill pod: when
 // AIBRIX_DECODE_PREFIX_AFFINITY is on, or when the cache_load decode policy is
 // selected, since that policy reads those credits. With both off no decode pod
-// key is written, so blocks carry no extra pod key and the sync delta does not
-// grow. The credits live in the shared prefix table: the ready-set filter
+// key is written, so blocks carry no extra pod key and nothing extra is
+// published to peers. The credits live in the shared prefix table: the ready-set filter
 // keeps decode keys out of prefill matches and vice versa.
 func decodePrefixCreditActive(policy pd.DecodeScorePolicy) bool {
 	if aibrixDecodePrefixAffinity {
@@ -1348,14 +1348,30 @@ func (r *pdRouter) prefetchDecodeMetrics(ctx *types.RoutingContext, decodePods [
 			metricsReady: usesDecodeTokenLoad,
 		}
 		if r.cache != nil {
+			// A NaN or infinite gauge is treated like a missing one: either would make
+			// the shared maxima in decode scoring non-finite and every decode score NaN.
 			if tokenThroughput, err := r.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, ctx.Model, metrics.AvgGenerationThroughputToksPerS); err == nil && tokenThroughput != nil {
-				snap.throughput = tokenThroughput.GetSimpleValue()
-				snap.hasThroughput = true
+				if v := tokenThroughput.GetSimpleValue(); isFinite(v) {
+					snap.throughput = v
+					snap.hasThroughput = true
+				}
 			}
 			kvUsageVal := float64(0)
 			if kvUsage, err := r.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, ctx.Model, metrics.KVCacheUsagePerc); err == nil && kvUsage != nil {
-				kvUsageVal = kvUsage.GetSimpleValue()
-				snap.hasKVUsage = true
+				// NaN is treated like a missing gauge. An infinite usage is clamped the
+				// way load-balance clamps it: +Inf looks full and -Inf looks free.
+				switch v := kvUsage.GetSimpleValue(); {
+				case math.IsNaN(v):
+				case math.IsInf(v, 1):
+					kvUsageVal = 1
+					snap.hasKVUsage = true
+				case math.IsInf(v, -1):
+					kvUsageVal = 0
+					snap.hasKVUsage = true
+				default:
+					kvUsageVal = v
+					snap.hasKVUsage = true
+				}
 			}
 			freeGPU := math.Round(100 - kvUsageVal*100)
 			if freeGPU <= 0 {
@@ -2238,8 +2254,8 @@ func (r *pdRouter) startPrefixUpdater() {
 	go func() {
 		for job := range r.prefixUpdateCh {
 			// Both credits are applied from the same job in one AddPrefixPods
-			// pass, so a full channel drops them together and one lock marks the
-			// block dirty once.
+			// pass, so a full channel drops them together and each block is
+			// locked and written once.
 			if job.decodePod != "" {
 				r.prefixCacheIndexer.AddPrefixPods(job.prefixHashes, job.model, job.pod, job.decodePod)
 			} else {
@@ -2285,7 +2301,13 @@ func (r *pdRouter) isPodSuitableForPromptLength(routingCtx *types.RoutingContext
 // Returns (prefillPods, decodePods, promptLengthBucketingPrefillPods,
 // promptLengthBucketingDecodePods, combinedPods).
 func (r *pdRouter) collectAndBucketPods(routingCtx *types.RoutingContext, readyPods []*v1.Pod, promptLength int) ([]*v1.Pod, []*v1.Pod, []*v1.Pod, []*v1.Pod, []*v1.Pod) {
-	bucketingEnabled := effectivePromptLengthBucketing(routingCtx)
+	return bucketPDPods(routingCtx, readyPods, promptLength, effectivePromptLengthBucketing(routingCtx))
+}
+
+// bucketPDPods is collectAndBucketPods with the bucketing switch passed in, so a
+// caller that runs before Route has parked the request's PD overrides (see
+// CanRoute) partitions the pods the same way.
+func bucketPDPods(routingCtx *types.RoutingContext, readyPods []*v1.Pod, promptLength int, bucketingEnabled bool) ([]*v1.Pod, []*v1.Pod, []*v1.Pod, []*v1.Pod, []*v1.Pod) {
 	var cfgCache pd.RoutingConfigCache
 
 	var combinedPods []*v1.Pod
@@ -2631,6 +2653,11 @@ func podLabelMetricFloat(c cache.Cache, pod *v1.Pod, metricName string) (float64
 // and finite. The Prometheus text format accepts NaN and +Inf as values.
 func validKVCapacity(f float64) bool {
 	return f > 0 && !math.IsInf(f, 0) && !math.IsNaN(f)
+}
+
+// isFinite reports whether a scraped gauge value is neither NaN nor infinite.
+func isFinite(f float64) bool {
+	return !math.IsInf(f, 0) && !math.IsNaN(f)
 }
 
 // scaleByCapacity applies podKey's capacity factor (see decodeKVCapacities)
