@@ -99,7 +99,7 @@ to do so.
   code only after the reviewer asks for the change or agrees to it.
 - Limit revisions to what the review requested. Propose any further changes in
   the thread first.
-- Once external review begins, address each round in one push and wait for a response
+- Once external review begins, address each round in one push and wait for a reviewer to respond
   before pushing again. One push may cover feedback from several reviewers.
   Fixing CI, or a rebase a reviewer asked for, is the exception.
 - Stop when a maintainer asks you to hold, pause, or stop.
