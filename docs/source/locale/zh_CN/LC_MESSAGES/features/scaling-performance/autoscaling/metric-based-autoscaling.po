@@ -746,8 +746,10 @@ msgid "Works with StormService in pooled mode (``spec.mode: Pooled``)"
 msgstr "适用于 pooled 模式（``replicas=1`` ）的 StormService"
 
 #: ../../source/features/scaling-performance/autoscaling/metric-based-autoscaling.rst:363
-msgid "Supports different scaling strategies (HPA, KPA, APA) per role"
-msgstr "每个角色可使用不同扩缩策略（HPA、KPA、APA）"
+msgid ""
+"Supports KPA and APA per role. HPA is rejected when "
+"``subTargetSelector.roleName`` is set"
+msgstr "每个角色支持 KPA 和 APA。设置 ``subTargetSelector.roleName`` 时，HPA 会被拒绝"
 
 #: ../../source/features/scaling-performance/autoscaling/metric-based-autoscaling.rst:364
 msgid "Allows different min/max replicas and scaling behaviors per role"
@@ -779,6 +781,48 @@ msgid ""
 "**Independent metrics**: Each role has its own metrics (e.g., queue "
 "length, batch utilization)"
 msgstr "**独立指标** ：每个角色有各自的指标（例如队列长度、batch 利用率）"
+
+#: ../../source/features/scaling-performance/autoscaling/metric-based-autoscaling.rst:478
+msgid "Multi-node roles"
+msgstr "多节点角色"
+
+#: ../../source/features/scaling-performance/autoscaling/metric-based-autoscaling.rst:480
+msgid ""
+"A role with ``podGroupSize`` greater than 1 runs each replica as a group "
+"of pods, for example one model spread over two nodes (see "
+":ref:`distributed_inference`). The PodAutoscaler setup is the same as for"
+" a single-pod role, but every count is a number of groups:"
+msgstr "当角色的 ``podGroupSize`` 大于 1 时，每个副本是一组 Pod，例如一个模型分布在两个节点上（参见 :ref:`distributed_inference`）。PodAutoscaler 的配置方式与单 Pod 角色相同，但所有计数都是组数："
+
+#: ../../source/features/scaling-performance/autoscaling/metric-based-autoscaling.rst:482
+msgid ""
+"``spec.template.spec.roles[].replicas`` is the number of groups. The "
+"autoscaler changes this field, and a whole group is added or removed."
+msgstr "``spec.template.spec.roles[].replicas`` 是组的数量。自动扩缩器修改该字段，增加或删除的是整组 Pod。"
+
+#: ../../source/features/scaling-performance/autoscaling/metric-based-autoscaling.rst:483
+msgid ""
+"``minReplicas``, ``maxReplicas`` and the PodAutoscaler status count "
+"groups. A role with ``podGroupSize: 2`` and ``maxReplicas: 4`` can use up"
+" to 8 pods, so size your GPU capacity for the pods."
+msgstr "``minReplicas``、``maxReplicas`` 以及 PodAutoscaler 状态都按组计数。``podGroupSize: 2`` 且 ``maxReplicas: 4`` 的角色最多使用 8 个 Pod，因此请按 Pod 数量规划 GPU 容量。"
+
+#: ../../source/features/scaling-performance/autoscaling/metric-based-autoscaling.rst:484
+msgid ""
+"With ``metricSourceType: pod``, only the first pod of each group is "
+"scraped, the one labelled "
+"``stormservice.orchestration.aibrix.ai/pod-group-index: \"0\"``. ``port``"
+" and ``path`` must point at that pod, and ``targetValue`` "
+"is the target for one group. The engine must report the load of the whole"
+" group on that pod."
+msgstr "当 ``metricSourceType: pod`` 时，只抓取每组的第一个 Pod，即带有 ``stormservice.orchestration.aibrix.ai/pod-group-index: \"0\"`` 标签的 Pod。``port`` 和 ``path`` 必须指向该 Pod，``targetValue`` 是单个组的目标值。引擎必须在该 Pod 上报告整个组的负载。"
+
+#: ../../source/features/scaling-performance/autoscaling/metric-based-autoscaling.rst:486
+msgid ""
+"The following example scales an SGLang role with two pods per replica on the number of "
+"waiting requests. SGLang serves ``/metrics`` only when started with "
+"``--enable-metrics``."
+msgstr "下面的示例根据等待中的请求数扩缩一个每个副本包含两个 Pod 的 SGLang 角色。SGLang 只有在使用 ``--enable-metrics`` 启动时才提供 ``/metrics``。"
 
 #: ../../source/features/scaling-performance/autoscaling/metric-based-autoscaling.rst:378
 msgid "Multi-Metric Based Autoscaling"

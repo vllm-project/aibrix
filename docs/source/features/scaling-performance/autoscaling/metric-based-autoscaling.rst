@@ -461,7 +461,7 @@ Use the ``subTargetSelector`` field to target a specific role within a StormServ
 
 - Each role has its own PodAutoscaler with independent metrics and scaling policies
 - Works with StormService in pooled mode (``spec.mode: Pooled``)
-- Supports different scaling strategies (HPA, KPA, APA) per role
+- Supports KPA and APA per role. HPA is rejected when ``subTargetSelector.roleName`` is set
 - Allows different min/max replicas and scaling behaviors per role
 
 **Complete example:**
@@ -474,6 +474,20 @@ Use the ``subTargetSelector`` field to target a specific role within a StormServ
 - **Pooled mode**: StormService declaring ``spec.mode: Pooled`` where roles need independent scaling
 - **Different workload patterns**: Prefill and decode have different resource needs and traffic patterns
 - **Independent metrics**: Each role has its own metrics (e.g., queue length, batch utilization)
+
+Multi-node roles
+^^^^^^^^^^^^^^^^
+
+A role with ``podGroupSize`` greater than 1 runs each replica as a group of pods, for example one model spread over two nodes (see :ref:`distributed_inference`). The PodAutoscaler setup is the same as for a single-pod role, but every count is a number of groups:
+
+- ``spec.template.spec.roles[].replicas`` is the number of groups. The autoscaler changes this field, and a whole group is added or removed.
+- ``minReplicas``, ``maxReplicas`` and the PodAutoscaler status count groups. A role with ``podGroupSize: 2`` and ``maxReplicas: 4`` can use up to 8 pods, so size your GPU capacity for the pods.
+- With ``metricSourceType: pod``, only the first pod of each group is scraped, the one labelled ``stormservice.orchestration.aibrix.ai/pod-group-index: "0"``. ``port`` and ``path`` must point at that pod, and ``targetValue`` is the target for one group. The engine must report the load of the whole group on that pod.
+
+The following example scales an SGLang role with two pods per replica on the number of waiting requests. SGLang serves ``/metrics`` only when started with ``--enable-metrics``.
+
+.. literalinclude:: ../../../../../samples/autoscaling/stormservice-multinode.yaml
+   :language: yaml
 
 Multi-Metric Based Autoscaling
 ------------------------------------

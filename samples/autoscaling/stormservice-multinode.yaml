@@ -1,0 +1,106 @@
+# Example: autoscaling a multi-node role in a StormService
+#
+# The "worker" role sets podGroupSize: 2, so each replica of the role is a group
+# of 2 pods that serve one model with tensor parallelism. The PodAutoscaler
+# counts these groups, not pods: minReplicas: 1 and maxReplicas: 4 mean 2 to 8
+# pods, with one GPU each.
+#
+# Only the first pod of a group (pod-group-index 0) takes requests, and the
+# autoscaler reads metrics from that pod only.
+#
+# The sample adds no HTTPRoute. To send requests through the AIBrix gateway, set
+# a routing-strategy header, for example "routing-strategy: least-request".
+
+---
+apiVersion: orchestration.aibrix.ai/v1alpha1
+kind: StormService
+metadata:
+  name: multinode
+  namespace: default
+spec:
+  mode: Pooled
+  replicas: 1
+  stateful: true
+  selector:
+    matchLabels:
+      app: multinode
+  updateStrategy:
+    type: InPlaceUpdate
+  template:
+    metadata:
+      labels:
+        app: multinode
+    spec:
+      roles:
+        - name: worker
+          replicas: 1  # Managed by the PodAutoscaler. Counts pod groups.
+          podGroupSize: 2  # Pods in each group
+          stateful: true
+          template:
+            metadata:
+              labels:
+                model.aibrix.ai/name: qwen3-8b
+                model.aibrix.ai/port: "30000"
+                model.aibrix.ai/engine: sglang
+            spec:
+              containers:
+                - name: sglang
+                  image: lmsysorg/sglang:v0.5.23-cu130@sha256:f832b5c39559c9caa900b22ad37c76fcce66470676855c42052102c537812f1f
+                  command: ["sh", "-c"]
+                  args:
+                    - |
+                      python3 -m sglang.launch_server \
+                        --model-path Qwen/Qwen3-8B \
+                        --served-model-name qwen3-8b \
+                        --host 0.0.0.0 \
+                        --port 30000 \
+                        --dist-init-addr "${PODSET_NAME}-0.${STORM_SERVICE_NAME}:5000" \
+                        --nnodes 2 \
+                        --node-rank "$POD_GROUP_INDEX" \
+                        --tp-size 2 \
+                        --enable-metrics
+                  ports:
+                    - containerPort: 30000
+                      name: http
+                  # Every pod of the group answers /health once it has loaded.
+                  readinessProbe:
+                    httpGet:
+                      path: /health
+                      port: http
+                    periodSeconds: 10
+                    timeoutSeconds: 5
+                  resources:
+                    limits:
+                      nvidia.com/gpu: 1
+                  volumeMounts:
+                    - name: shared-mem
+                      mountPath: /dev/shm
+              volumes:
+                - name: shared-mem
+                  emptyDir:
+                    medium: Memory
+
+---
+apiVersion: autoscaling.aibrix.ai/v1alpha1
+kind: PodAutoscaler
+metadata:
+  name: multinode-worker
+  namespace: default
+spec:
+  scaleTargetRef:
+    apiVersion: orchestration.aibrix.ai/v1alpha1
+    kind: StormService
+    name: multinode
+  # Scale the replicas of the "worker" role
+  subTargetSelector:
+    roleName: worker
+  minReplicas: 1
+  maxReplicas: 4
+  scalingStrategy: APA  # HPA does not support subTargetSelector
+  metricsSources:
+    - metricSourceType: pod
+      protocolType: http
+      port: "30000"
+      path: /metrics
+      targetMetric: num_requests_waiting  # sglang:num_queue_reqs
+      targetValue: "10"  # Average per pod group
