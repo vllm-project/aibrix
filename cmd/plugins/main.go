@@ -301,6 +301,18 @@ func grpcWindowSize(key string, defaultBytes int32) int32 {
 	return int32(size)
 }
 
+// grpcWindowOptions returns the receive window options, leaving out a window set to zero.
+func grpcWindowOptions() []grpc.ServerOption {
+	var opts []grpc.ServerOption
+	if size := grpcWindowSize(envGRPCInitialWindowSizeBytes, defaultGRPCInitialWindowSizeBytes); size > 0 {
+		opts = append(opts, grpc.InitialWindowSize(size))
+	}
+	if size := grpcWindowSize(envGRPCInitialConnWindowSizeBytes, defaultGRPCInitialConnWindowSizeBytes); size > 0 {
+		opts = append(opts, grpc.InitialConnWindowSize(size))
+	}
+	return opts
+}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "prestop" {
 		os.Exit(drain.Run(os.Args[2:]))
@@ -491,12 +503,7 @@ func runGateway() {
 
 	grpcMaxMessageSize := utils.LoadEnvInt(envGRPCMaxMessageSizeBytes, defaultGRPCMaxMessageSizeBytes)
 	opts = append(opts, grpc.MaxRecvMsgSize(grpcMaxMessageSize))
-	if size := grpcWindowSize(envGRPCInitialWindowSizeBytes, defaultGRPCInitialWindowSizeBytes); size > 0 {
-		opts = append(opts, grpc.InitialWindowSize(size))
-	}
-	if size := grpcWindowSize(envGRPCInitialConnWindowSizeBytes, defaultGRPCInitialConnWindowSizeBytes); size > 0 {
-		opts = append(opts, grpc.InitialConnWindowSize(size))
-	}
+	opts = append(opts, grpcWindowOptions()...)
 
 	// One panicking request must not take the process down with the requests in
 	// flight on it, so recover in the stream interceptor and fail only that stream.
