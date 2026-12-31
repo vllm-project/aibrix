@@ -83,7 +83,7 @@ In MDX, start links to these files with `/` and leave out the folder name `publi
 
 Use Node.js 24 and npm.
 
-### Preview
+### Local Preview
 
 Start the development server from the repository root.
 
@@ -95,7 +95,7 @@ npm run dev
 
 Open [localhost:3000](http://localhost:3000/).
 
-### Build and test
+### Build and Test
 
 Stop the development server, then run these commands from `website/`.
 
@@ -107,7 +107,7 @@ npm test
 The build writes static files to `website/out/`. Tests check bilingual
 coverage, search indexes, metadata, internal links, anchors, and assets.
 
-## Deployment
+## PR Preview
 
 Read the Docs automatically builds a preview for PRs that change the website
 or documentation. Open the preview from the Read the Docs check on the PR.
