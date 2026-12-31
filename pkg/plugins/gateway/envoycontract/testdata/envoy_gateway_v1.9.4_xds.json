@@ -193,7 +193,7 @@
                           ],
                           "http2ProtocolOptions": {
                             "initialConnectionWindowSize": 1048576,
-                            "initialStreamWindowSize": 65536,
+                            "initialStreamWindowSize": 4194304,
                             "maxConcurrentStreams": 100
                           },
                           "httpFilters": [
@@ -211,13 +211,14 @@
                                 },
                                 "messageTimeout": "600s",
                                 "processingMode": {
-                                  "requestBodyMode": "BUFFERED",
+                                  "requestBodyMode": "STREAMED",
                                   "requestHeaderMode": "SEND",
                                   "requestTrailerMode": "SKIP",
                                   "responseBodyMode": "STREAMED",
                                   "responseHeaderMode": "SEND",
                                   "responseTrailerMode": "SKIP"
-                                }
+                                },
+                                "sendBodyWithoutWaitingForHeaderResponse": true
                               }
                             },
                             {

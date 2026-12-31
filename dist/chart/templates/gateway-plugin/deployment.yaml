@@ -1,5 +1,4 @@
 {{- if or .Values.gateway.enable .Values.gateway.envoyAsSideCar }}
-{{- if .Values.gatewayPlugin.streamRequestBody }}
 {{- $env := .Values.gatewayPlugin.container.envs }}
 {{- $buffer := int64 .Values.gateway.clientTrafficPolicy.connection.bufferLimit }}
 {{- $body := int64 (default "4194304" $env.AIBRIX_GATEWAY_MAX_STREAMED_REQUEST_BODY_BYTES) }}
@@ -9,7 +8,6 @@
 {{- end }}
 {{- if lt $grpc (add $buffer 65536) }}
 {{- fail "For streamed requests, set AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES at least 65536 bytes above the Envoy buffer limit" }}
-{{- end }}
 {{- end }}
 {{- $redisHost := default (printf "%s-redis-master" (include "aibrix.fullname" .)) .Values.gatewayPlugin.dependencies.redis.host }}
 {{- $sentinelEnabled := dig "dependencies" "redis" "sentinel" "enabled" false .Values.gatewayPlugin }}

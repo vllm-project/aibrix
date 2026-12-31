@@ -20,7 +20,7 @@ spec:
           port: 50052
       processingMode:
         request:
-          body: {{ ternary "Streamed" "Buffered" .Values.gatewayPlugin.streamRequestBody }}
+          body: Streamed
         response:
           body: Streamed
       messageTimeout: {{ .Values.gatewayPlugin.messageTimeout }}

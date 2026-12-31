@@ -76,9 +76,8 @@ between callers in this mode.
 
 ### Streamed request bodies
 
-Envoy's `ext_proc` filter normally buffers the request body and sends it only after the plugin
-has answered the request headers (`request_body_mode: BUFFERED`). The plugin also supports an
-exchange without that round trip, where Envoy sends body chunks as they arrive:
+AIBrix configures Envoy's shared `ext_proc` filter to stream request chunks as
+they arrive, before the plugin answers the request headers.
 
 ```yaml
 processing_mode:

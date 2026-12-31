@@ -65,6 +65,7 @@ type xdsHTTPFilter struct {
 	TypedConfig struct {
 		Type           string            `json:"@type"`
 		ProcessingMode xdsProcessingMode `json:"processingMode"`
+		SendBodyEarly  bool              `json:"sendBodyWithoutWaitingForHeaderResponse"`
 	} `json:"typedConfig"`
 }
 
@@ -330,6 +331,8 @@ func TestGeneratedXDS_SharedRouteKeepsStreaming(t *testing.T) {
 		for _, pinned := range []bool{false, true} {
 			_, filter := xds.resolve(t, path, pinned)
 			assert.Contains(t, filter.Name, "gateway-plugins-extension-policy", "path %s (pinned=%v)", path, pinned)
+			assert.Equal(t, "STREAMED", filter.TypedConfig.ProcessingMode.RequestBodyMode, "path %s (pinned=%v)", path, pinned)
+			assert.True(t, filter.TypedConfig.SendBodyEarly, "path %s (pinned=%v)", path, pinned)
 			assert.Equal(t, "STREAMED", filter.TypedConfig.ProcessingMode.ResponseBodyMode, "path %s (pinned=%v)", path, pinned)
 		}
 	}
@@ -379,6 +382,7 @@ func TestGeneratedXDS_MatchesDeployedManifest(t *testing.T) {
 		mode := policy.Spec.ExtProc[0].ProcessingMode
 		require.NotNil(t, mode.Request)
 		require.NotNil(t, mode.Response)
+		assert.Equal(t, mode.Request.Body == "Streamed", filter.TypedConfig.SendBodyEarly, "policy %q", policy.Metadata.Name)
 		assert.Equal(t, bodyMode[mode.Request.Body], filter.TypedConfig.ProcessingMode.RequestBodyMode, "policy %q", policy.Metadata.Name)
 		assert.Equal(t, bodyMode[mode.Response.Body], filter.TypedConfig.ProcessingMode.ResponseBodyMode, "policy %q", policy.Metadata.Name)
 	}

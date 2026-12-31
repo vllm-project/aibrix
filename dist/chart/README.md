@@ -21,12 +21,15 @@ This chart is not intended for upgrades from earlier deployments that used Kusto
 
 ### Streamed request bodies
 
-Requests are buffered by default. Upgrade all gateway plugin replicas first.
-For managed Envoy, enable `config.envoyGateway.extensionApis.enableEnvoyPatchPolicy`
-in Envoy Gateway. Then set `gatewayPlugin.streamRequestBody=true` in AIBrix.
-This switches the shared inference filter to `STREAMED` and enables
-`send_body_without_waiting_for_header_response` on HTTP and HTTPS. The sidecar
-uses the same switch. Dedicated Videos policies retain their existing modes.
+The shared inference filter uses `STREAMED` with
+`send_body_without_waiting_for_header_response` on HTTP, HTTPS and the Envoy
+sidecar. Deploy a streaming-capable gateway plugin before upgrading the proxy
+configuration. Managed Envoy requires
+`config.envoyGateway.extensionApis.enableEnvoyPatchPolicy` in Envoy Gateway.
+The dedicated Videos policies continue to buffer requests.
+
+The `stable.yaml` and `vke.yaml` profiles pin older gateway and proxy images.
+Override those pins with streaming-capable versions before using this chart.
 
 The default request limit and HTTP/2 stream window are 4 MiB. If you raise
 `gateway.clientTrafficPolicy.connection.bufferLimit`, keep
@@ -34,7 +37,7 @@ The default request limit and HTTP/2 stream window are 4 MiB. If you raise
 `AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES` at least 65536 bytes above the buffer.
 Both variables belong under `gatewayPlugin.container.envs`. See the
 [streaming limitations](../../pkg/plugins/gateway/ENV_VARS.md#streamed-request-bodies)
-before enabling this mode. Disable it before rolling back the plugin.
+before upgrading.
 
 ### Gateway plugin graceful shutdown
 

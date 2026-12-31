@@ -106,15 +106,11 @@ curl http://localhost/v1/chat/completions \
        GPU 0 (KV)     GPU 1 (Gen)    Model Registry
 ```
 
-## Optional streamed requests
+## Streamed requests
 
-With a streaming-capable gateway image and Mike Farah’s `yq` v4, run these
-commands from `deployment/standalone`. The original configuration stays buffered.
-
-```bash
-sh ../stream-request-body.sh standalone > /tmp/aibrix-standalone-streamed.yaml
-ENVOY_CONFIG=/tmp/aibrix-standalone-streamed.yaml ./start.sh
-```
+The bundled Envoy configuration streams requests to the gateway plugin
+before it replies to the headers. Use a streaming-capable gateway plugin.
+The default request limit and HTTP/2 stream window are 4 MiB.
 
 See [streamed request limits](../../pkg/plugins/gateway/ENV_VARS.md#streamed-request-bodies).
 

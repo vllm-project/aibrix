@@ -41,10 +41,8 @@ data:
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
               stat_prefix: ingress_http
-              {{- if .Values.gatewayPlugin.streamRequestBody }}
               http2_protocol_options:
                 initial_stream_window_size: {{ .Values.gateway.clientTrafficPolicy.connection.bufferLimit | int64 }}
-              {{- end }}
               # original_destination_cluster connects to whatever address target-pod
               # holds, so only the gateway plugin may set it. Drop any client-sent
               # value before routing; the plugin adds its own afterwards.
@@ -94,13 +92,11 @@ data:
                     envoy_grpc:
                       cluster_name: ext_proc_cluster
                     timeout: 10s
-                  {{- if .Values.gatewayPlugin.streamRequestBody }}
                   send_body_without_waiting_for_header_response: true
-                  {{- end }}
                   processing_mode:
                     request_header_mode: SEND
                     response_header_mode: SEND
-                    request_body_mode: {{ ternary "STREAMED" "BUFFERED" .Values.gatewayPlugin.streamRequestBody }}
+                    request_body_mode: STREAMED
                     response_body_mode: STREAMED
                   message_timeout: 60s
                   

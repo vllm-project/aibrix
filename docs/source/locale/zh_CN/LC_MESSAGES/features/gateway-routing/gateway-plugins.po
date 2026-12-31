@@ -2185,8 +2185,8 @@ msgid "Larger streamed requests"
 msgstr "更大的流式请求"
 
 #: ../../source/features/gateway-routing/gateway-plugins.rst:995
-msgid "Deploy a compatible plugin before setting ``gatewayPlugin.streamRequestBody`` to ``true``. Managed Envoy requires ``enableEnvoyPatchPolicy`` to deliver chunks before the plugin replies to request headers. For a 16 MiB limit, use the following settings."
-msgstr "将 ``gatewayPlugin.streamRequestBody`` 设为 ``true`` 之前，请先部署兼容的插件。托管的 Envoy 需要启用 ``enableEnvoyPatchPolicy``，才能在插件回复请求头之前发送分块。如需将上限设为 16 MiB，请使用以下配置。"
+msgid "The shared inference route streams requests by default. Deploy a streaming-capable gateway plugin first. Managed Envoy requires ``enableEnvoyPatchPolicy`` to deliver chunks before the plugin replies to request headers. For a 16 MiB limit, use the following settings."
+msgstr "共享推理路由默认以流式方式传输请求。请先部署支持流式请求的网关插件。托管的 Envoy 需要启用 ``enableEnvoyPatchPolicy``，才能在插件回复请求头之前发送分块。如需将上限设为 16 MiB，请使用以下配置。"
 
 #: ../../source/features/gateway-routing/gateway-plugins.rst:1013
 msgid "Observability & Telemetry"

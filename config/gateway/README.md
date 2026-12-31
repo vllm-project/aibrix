@@ -39,13 +39,12 @@ is required in the overlay.
 
 ## Streamed request bodies
 
-The default installation buffers requests. After deploying a compatible
-gateway plugin and enabling `enableEnvoyPatchPolicy` in Envoy Gateway, use
-`kubectl apply -k config/overlays/streamed-request-body` from the repository
-root in place of `config/default`. The overlay enables early chunk delivery
-on the shared HTTP listener and sets a 4 MiB HTTP/2 stream window.
-The dedicated Videos filters keep their original behavior. Restore
-`config/default` before downgrading the plugin. See the
+The shared inference route streams requests by default. Use a gateway plugin
+that supports streamed request bodies and enable `enableEnvoyPatchPolicy` in
+Envoy Gateway. The listener sends chunks before the headers reply and sets
+a 4 MiB HTTP/2 stream window. The dedicated Videos filters continue to buffer
+requests. The release and VKE overlays pin older plugin images. Override those
+images with a streaming-capable build before deploying. See the
 [limits and compatibility notes](../../pkg/plugins/gateway/ENV_VARS.md#streamed-request-bodies).
 
 ## Deployment scope

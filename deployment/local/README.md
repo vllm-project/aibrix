@@ -120,15 +120,11 @@ curl http://localhost:10080/v1/chat/completions \
 ./stop-local.sh
 ```
 
-## Optional streamed requests
+## Streamed requests
 
-With a streaming-capable plugin and Mike Farah’s `yq` v4, run these commands
-from `deployment/local`. The original configuration stays buffered.
-
-```bash
-sh ../stream-request-body.sh local > /tmp/aibrix-local-streamed.yaml
-./run-local.sh -c /tmp/aibrix-local-streamed.yaml
-```
+The bundled Envoy configuration streams requests to the gateway plugin
+before it replies to the headers. Use a streaming-capable gateway plugin.
+The default request limit and HTTP/2 stream window are 4 MiB.
 
 See [streamed request limits](../../pkg/plugins/gateway/ENV_VARS.md#streamed-request-bodies).
 

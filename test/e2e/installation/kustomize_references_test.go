@@ -326,6 +326,7 @@ func checkGatewayReferences(t *testing.T, objects []unstructured.Unstructured) m
 	patchOptions := jsonpatch.NewApplyOptions()
 	patchOptions.EnsurePathExistsOnAdd = true
 	listenerPatched := false
+	var earlyFilter string
 	for _, value := range patches {
 		patch := value.(map[string]interface{})
 		resourceType := objectString(t, patch, "type")
@@ -335,6 +336,12 @@ func checkGatewayReferences(t *testing.T, objects []unstructured.Unstructured) m
 		require.Equal(t, gateway.GetNamespace()+"/"+gateway.GetName()+"/http", objectString(t, patch, "name"))
 		if strings.HasSuffix(resourceType, ".Listener") {
 			listenerPatched = true
+			op := patch["operation"].(map[string]interface{})
+			if op["path"] == "/send_body_without_waiting_for_header_response" {
+				require.Empty(t, earlyFilter)
+				require.Equal(t, true, op["value"])
+				earlyFilter = objectString(t, op, "jsonPath")
+			}
 			continue
 		}
 		encoded, err := json.Marshal([]interface{}{patch["operation"]})
@@ -369,6 +376,10 @@ func checkGatewayReferences(t *testing.T, objects []unstructured.Unstructured) m
 		}
 	}
 	require.Equal(t, filterNames, usedFilters)
+	require.Len(t, routeFilters["original_route"], 1)
+	for name := range routeFilters["original_route"] {
+		require.Contains(t, earlyFilter, `@.name == "`+name+`"`)
+	}
 	return routeFilters
 }
 
@@ -500,7 +511,7 @@ func TestKustomizeStreamedRequestBody(t *testing.T) {
 	if _, err := exec.LookPath("kubectl"); err != nil {
 		t.Skip("kubectl not found")
 	}
-	objects := renderKustomize(t, "../../../config/overlays/streamed-request-body")
+	objects := renderKustomize(t, "../../../config/default")
 	client := objectOfKind(t, objects, "ClientTrafficPolicy")
 	require.Equal(t, "4Mi", objectString(t, client.Object, "spec", "http2", "initialStreamWindowSize"))
 
@@ -522,21 +533,4 @@ func TestKustomizeStreamedRequestBody(t *testing.T) {
 		"aibrix-gateway-plugins-videos-extension-policy":           "Buffered",
 		"aibrix-gateway-plugins-videos-streaming-extension-policy": "Buffered",
 	}, modes)
-
-	policy := objectOfKind(t, objects, "EnvoyPatchPolicy")
-	patches, _, err := unstructured.NestedSlice(policy.Object, "spec", "jsonPatches")
-	require.NoError(t, err)
-	var early int
-	for _, patch := range patches {
-		p := patch.(map[string]interface{})
-		op := p["operation"].(map[string]interface{})
-		if op["path"] != "/send_body_without_waiting_for_header_response" {
-			continue
-		}
-		early++
-		require.Equal(t, "aibrix-system/aibrix-eg/http", p["name"])
-		require.Equal(t, true, op["value"])
-		require.Contains(t, op["jsonPath"], "envoyextensionpolicy/aibrix-system/"+shared+"/extproc/0")
-	}
-	require.Equal(t, 1, early)
 }

@@ -96,6 +96,9 @@ spec:
       name: eg
   connection:
     bufferLimit: 4194304
+  # The plugin waits for the complete request before acknowledging chunks.
+  http2:
+    initialStreamWindowSize: 4Mi
   headers:
     # original_destination_cluster connects to whatever address target-pod
     # holds, so only the gateway plugin may set it. Drop any client-sent value
@@ -239,3 +242,11 @@ spec:
       op: add
       path: /default_filter_chain/filters/0/typed_config/preserve_external_request_id
       value: false
+  # Deliver chunks before the headers reply on the shared inference filter only.
+  - type: type.googleapis.com/envoy.config.listener.v3.Listener
+    name: $(AIBRIX_GATEWAY_NAMESPACE)/$(AIBRIX_GATEWAY_NAME)/http
+    operation:
+      op: add
+      jsonPath: '$..http_filters[?(@.name == "envoy.filters.http.ext_proc/envoyextensionpolicy/$(AIBRIX_GATEWAY_NAMESPACE)/$(AIBRIX_EXT_PROC_POLICY_NAME)/extproc/0")].typed_config'
+      path: /send_body_without_waiting_for_header_response
+      value: true

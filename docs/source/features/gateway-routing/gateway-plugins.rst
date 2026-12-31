@@ -1010,12 +1010,11 @@ Configure it under ``gateway.clientTrafficPolicy`` in ``values.yaml``:
 Larger streamed requests
 ^^^^^^^^^^^^^^^^^^^^^^^^
 
-Deploy a compatible plugin before setting ``gatewayPlugin.streamRequestBody`` to ``true``. Managed Envoy requires ``enableEnvoyPatchPolicy`` to deliver chunks before the plugin replies to request headers. For a 16 MiB limit, use the following settings.
+The shared inference route streams requests by default. Deploy a streaming-capable gateway plugin first. Managed Envoy requires ``enableEnvoyPatchPolicy`` to deliver chunks before the plugin replies to request headers. For a 16 MiB limit, use the following settings.
 
 .. code-block:: yaml
 
    gatewayPlugin:
-     streamRequestBody: true
      container:
        envs:
          AIBRIX_GATEWAY_MAX_STREAMED_REQUEST_BODY_BYTES: "16777216"

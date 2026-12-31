@@ -48,9 +48,6 @@ controllerManager:
   affinity: {}
 
 gatewayPlugin:
-  # Enable after the gateway plugin supports streamed requests. Managed Envoy
-  # requires enableEnvoyPatchPolicy to send chunks before the headers reply.
-  streamRequestBody: false
   replicaCount: 1
   # Requires a gateway image containing the standalone /prestop binary.
   # Only supported with a separate Envoy deployment (envoyAsSideCar=false).
