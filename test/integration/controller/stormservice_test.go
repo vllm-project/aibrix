@@ -641,7 +641,8 @@ var _ = ginkgo.Describe("StormService controller test", func() {
 		gomega.Eventually(func(g gomega.Gomega) {
 			latest := &orchestrationapi.StormService{}
 			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ss), latest)).To(gomega.Succeed())
-			g.Expect(validation.FindCondition(string(orchestrationapi.StormServiceReady), latest.Status.Conditions)).To(gomega.BeNil())
+			ready := validation.FindCondition(string(orchestrationapi.StormServiceReady), latest.Status.Conditions)
+			g.Expect(ready).To(gomega.BeNil())
 			progressing := validation.FindCondition(string(orchestrationapi.StormServiceProgressing), latest.Status.Conditions)
 			g.Expect(progressing).NotTo(gomega.BeNil())
 			g.Expect(progressing.Reason).To(gomega.Equal("ProgressDeadlineExceeded"))
