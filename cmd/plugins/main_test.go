@@ -21,9 +21,11 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -60,6 +62,29 @@ func TestResolveGatewayHTTPAddress(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, resolveGatewayHTTPAddress(tc.address, tc.deprecatedAddress))
 		})
+	}
+}
+
+func TestReceiveWindowConfig(t *testing.T) {
+	for _, tc := range []struct {
+		key      string
+		fallback int32
+	}{
+		{envGRPCInitialWindowSizeBytes, 4 << 20},
+		{envGRPCInitialConnWindowSizeBytes, 16 << 20},
+	} {
+		for _, v := range []string{"", "bad", "-1", "1", "65534", "2147483648", "9999999999999999999999"} {
+			t.Setenv(tc.key, v)
+			if got := grpcWindowSize(tc.key, tc.fallback); got != tc.fallback {
+				t.Fatalf("%s=%s got %d", tc.key, v, got)
+			}
+		}
+		for _, v := range []int32{0, 65535, 65536, 2 << 20, math.MaxInt32} {
+			t.Setenv(tc.key, strconv.Itoa(int(v)))
+			if got := grpcWindowSize(tc.key, tc.fallback); got != v {
+				t.Fatalf("%s=%d got %d", tc.key, v, got)
+			}
+		}
 	}
 }
 
