@@ -86,14 +86,12 @@ def _credential_env(
 
 def _azure_credential_keys() -> Dict[str, str]:
     """The Azure credential to use, in the same order as ``AzureBlobStorage``."""
-    keys = {
-        "STORAGE_AZURE_CONNECTION_STRING": "connection-string",
-        "STORAGE_AZURE_SAS_TOKEN": "sas-token",
-        "STORAGE_AZURE_ACCOUNT_KEY": "account-key",
-    }
-    for name, key in keys.items():
-        if getattr(envs, name):
-            return {name: key}
+    if envs.STORAGE_AZURE_CONNECTION_STRING:
+        return {"STORAGE_AZURE_CONNECTION_STRING": "connection-string"}
+    if (envs.STORAGE_AZURE_SAS_TOKEN or "").lstrip("?"):
+        return {"STORAGE_AZURE_SAS_TOKEN": "sas-token"}
+    if envs.STORAGE_AZURE_ACCOUNT_KEY:
+        return {"STORAGE_AZURE_ACCOUNT_KEY": "account-key"}
     return {}
 
 
@@ -140,11 +138,7 @@ def build_worker_pod_identity() -> Tuple[Dict[str, str], Optional[str]]:
     if resolve_storage_type() != StorageType.AZURE.value:
         return {}, None
 
-    has_static_creds = bool(
-        envs.STORAGE_AZURE_CONNECTION_STRING
-        or envs.STORAGE_AZURE_ACCOUNT_KEY
-        or envs.STORAGE_AZURE_SAS_TOKEN
-    )
+    has_static_creds = bool(_azure_credential_keys())
     explicit_wi = os.getenv("WORKER_STORAGE_AZURE_WORKLOAD_IDENTITY", "").lower() in (
         "1",
         "true",

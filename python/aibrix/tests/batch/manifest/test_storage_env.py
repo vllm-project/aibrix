@@ -20,7 +20,10 @@ from unittest.mock import patch
 import pytest
 
 from aibrix import envs
-from aibrix.batch.manifest.storage_env import build_storage_env
+from aibrix.batch.manifest.storage_env import (
+    build_storage_env,
+    build_worker_pod_identity,
+)
 from aibrix.storage import StorageType, create_storage
 
 
@@ -104,7 +107,7 @@ def test_credentials_are_required_secret_references(
 
 
 @pytest.mark.parametrize("connection_string", [None, "test-connection-string"])
-@pytest.mark.parametrize("sas_token", [None, "?test-sas-token"])
+@pytest.mark.parametrize("sas_token", [None, "?", "?test-sas-token"])
 @pytest.mark.parametrize("account_key", [None, "test-account-key"])
 def test_worker_references_the_azure_credential_that_the_storage_uses(
     monkeypatch, connection_string, sas_token, account_key
@@ -136,6 +139,9 @@ def test_worker_references_the_azure_credential_that_the_storage_uses(
         for name, value in configured.items()
         if value and value.lstrip("?") == used
     }
+    # Without a static credential, the worker needs the Pod's Azure identity.
+    labels, _ = build_worker_pod_identity()
+    assert bool(labels) == (not referenced)
 
 
 @pytest.mark.parametrize("backend", ["s3", "azure", "local"])
