@@ -24,19 +24,18 @@ tests:
           path: spec.concurrency
           value: 4
 
-  - it: should bound workers for the Envoy version pinned in stable.yaml
+  - it: should leave stable.yaml worker count and CPU limit at the previous defaults
     values:
       - ../stable.yaml
     documentSelector:
       path: kind
       value: EnvoyProxy
     asserts:
-      - equal:
+      - notExists:
           path: spec.concurrency
-          value: 2
       - equal:
           path: spec.provider.kubernetes.envoyDeployment.patch.value.spec.template.spec.containers[0].resources.limits.cpu
-          value: "2"
+          value: "1"
 
   - it: should bound workers for the Envoy version pinned in vke.yaml
     values:

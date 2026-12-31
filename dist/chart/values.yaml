@@ -73,7 +73,7 @@ gatewayPlugin:
       imagePullPolicy: IfNotPresent
     resources:
       limits:
-        cpu: "2"
+        cpu: "1"
         memory: 1Gi
       requests:
         cpu: "1"
@@ -247,7 +247,7 @@ gateway:
             cpu: "1"
             memory: 1Gi
           limits:
-            cpu: "2"
+            cpu: "1"
             memory: 1Gi
       shutdownManager:
         image: envoyproxy/gateway:v1.9.4@sha256:defcc385af0998a5e879d56c2760825cd6f107b2ddd62002166c3731f8173164

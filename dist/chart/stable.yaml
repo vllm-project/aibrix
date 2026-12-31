@@ -47,7 +47,7 @@ gatewayPlugin:
       imagePullPolicy: IfNotPresent
     resources:
       limits:
-        cpu: "2"
+        cpu: "1"
         memory: 1Gi
       requests:
         cpu: "1"
@@ -116,7 +116,6 @@ gateway:
     port: 443
   envoyProxy:
     replicas: 1
-    concurrency: 2  # Envoy v1.33.2 ignores the CPU limit; keep equal to it
     imagePullSecrets: []
     tolerations: []
     container:
@@ -127,7 +126,7 @@ gateway:
             cpu: "1"
             memory: 1Gi
           limits:
-            cpu: "2"
+            cpu: "1"
             memory: 1Gi
       shutdownManager:
         image: envoyproxy/gateway:v1.2.8
