@@ -98,27 +98,6 @@ func TestPrefixHashTable_BareNameAndPodKeyDoNotMatch(t *testing.T) {
 	}
 }
 
-func TestRequestCacheSalt(t *testing.T) {
-	for body, want := range map[string]string{
-		`{"model":"m","cache_salt":"tenant-a","messages":[]}`:           "tenant-a",
-		`{"model":"m","messages":[{"role":"user","content":"x"}]}`:      "",
-		`{"model":"m","cache_salt":null}`:                               "",
-		`{"model":"m","cache_salt":42}`:                                 "",
-		`{"model":"m","metadata":{"cache_salt":"nested"}}`:              "",
-		`{"model":"m","messages":[{"content":"\"cache_salt\":\"x\""}]}`: "",
-		``: "",
-	} {
-		assert.Equal(t, want, requestCacheSalt(&types.RoutingContext{ReqBody: []byte(body)}), body)
-	}
-
-	// Once the gateway has parsed the request, its answer stands and the body is not searched
-	// again, also when that answer is that the request has no salt.
-	for _, parsed := range []string{"tenant-a", ""} {
-		ctx := &types.RoutingContext{CacheSalt: &parsed, ReqBody: []byte(`{"cache_salt":"from-body"}`)}
-		assert.Equal(t, parsed, requestCacheSalt(ctx))
-	}
-}
-
 func TestRunsOnSGLang(t *testing.T) {
 	sg := sglangPod("a", "10.0.0.1", "30000")
 	vl := sglangPod("b", "10.0.0.2", "8000")
