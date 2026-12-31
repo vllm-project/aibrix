@@ -313,7 +313,7 @@ func (s *Server) resolveUserForRequest(ctx context.Context, requestID, username 
 	}
 
 	// Streaming validation also needs the effective limit to require usage reporting.
-	if user.Tpm == 0 {
+	if user.Tpm <= 0 {
 		user.Tpm = DefaultTPM
 	}
 	code, err := s.checkTPM(ctx, user.Name, user.Tpm)

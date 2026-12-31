@@ -62,6 +62,22 @@ func TestLegacyUserRequestLimitIgnored(t *testing.T) {
 	assert.Equal(t, []string{"aibrix-users/alice"}, mr.Keys())
 }
 
+func TestResolveUserForRequestDefaultsNegativeTPM(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	// SetUser rejects negative limits, so seed the invalid record directly.
+	require.NoError(t, mr.Set("aibrix-users/alice", `{"name":"alice","tpm":-1}`))
+	server := &Server{
+		redisClient: client,
+		ratelimiter: ratelimiter.NewRedisAccountRateLimiter("aibrix", client, time.Minute),
+	}
+
+	user, resp := server.resolveUserForRequest(context.Background(), "req", "alice")
+	require.Nil(t, resp)
+	assert.EqualValues(t, DefaultTPM, user.Tpm)
+}
+
 func TestResolveUserForRequestTPMErrors(t *testing.T) {
 	mr := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
