@@ -358,7 +358,8 @@ func (c *Store) addPodStats(ctx *types.RoutingContext, requestID string, modelNa
 		}()
 	}
 
-	// Update pending load. GetConsumption runs unlocked -- it can be slow (e.g. a GPU
+	// Update pending load when an output predictor is attached (SLO queue requests).
+	// GetConsumption runs unlocked -- it can be slow (e.g. a GPU
 	// profile lookup) or take other locks, and stripe locks should stay short -- so
 	// only the resulting delta is computed here. The lock is then re-acquired and
 	// resolvePodOrSnapshotLocked re-resolves the current target from scratch rather
@@ -367,7 +368,7 @@ func (c *Store) addPodStats(ctx *types.RoutingContext, requestID string, modelNa
 	// resolvePodOrSnapshotLocked's doc comment for why applying to a captured-before-
 	// unlock pointer would risk landing on an orphaned object.
 	var utilization, pendingLoad float64
-	if c.pendingLoadProvider != nil {
+	if c.pendingLoadProvider != nil && ctx.HasOutputPredictor() {
 		var err error
 		pendingLoad, err = c.pendingLoadProvider.GetConsumption(ctx, pod)
 		if err == nil {

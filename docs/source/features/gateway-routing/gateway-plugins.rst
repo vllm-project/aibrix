@@ -253,6 +253,10 @@ Fairness
 SLO-aware
 ^^^^^^^^^
 
+.. note::
+
+   SLO-aware routing requires GPU profile caching on the gateway plugin, which is disabled by default. Set ``AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG=true`` on the ``gateway-plugin`` container before enabling or upgrading SLO queue deployments; see :doc:`../model-serving/heterogeneous-gpu`.
+
 * ``slo``: routes with awareness of per-request service-level objectives.
 * ``slo-pack-load``: SLO-aware routing that consolidates load onto fewer pods.
 * ``slo-least-load``: SLO-aware routing that spreads load to the least loaded pod.

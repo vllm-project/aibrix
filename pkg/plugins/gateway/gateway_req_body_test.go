@@ -1540,7 +1540,8 @@ func TestHandleRequestBody_ToolChoiceShapesThePromptTextOnSGLang(t *testing.T) {
 			if tc.wantTools != "" {
 				want = tc.wantTools + "," + want
 			}
-			assert.Equal(t, want, routingCtx.PrefixMatchText)
+			assert.Empty(t, routingCtx.PrefixMatchText, "prompt-free strategies defer prompt extraction on /v1/chat/completions")
+			assert.Equal(t, want, routingCtx.PrefixText())
 		})
 	}
 }

@@ -115,7 +115,7 @@ Kubernetes informers for watching:
 - For `AIBRIX_ROUTING_METRIC_STALE_THRESHOLD_MS`, see [Routing metric records and freshness](#routing-metric-records-and-freshness).
 - `AIBRIX_OUTPUT_RATE_MIN_SAMPLES` defaults to 8 completed requests with known output token counts per window.
 - `AIBRIX_REMOTE_RUNNING_READER_INTERVAL` controls how often Redis is polled for requests running on other gateways (default `1s`, minimum `100ms`).
-- `AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG` enables GPU profile caching (default `true`).
+- `AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG` enables GPU profile caching from Redis (`aibrix:profile_*`) and `PendingLoadProvider` initialization for SLO queue routing (default `false`; set to `true` on `gateway-plugin` before upgrading deployments that use `slo`, `slo-pack-load`, `slo-least-load`, or `slo-least-load-pulling`).
 - `AIBRIX_GPU_OPTIMIZER_TRACING_FLAG` enables GPU optimizer tracing (default `false`).
 
 **Prometheus**

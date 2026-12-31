@@ -681,6 +681,7 @@ func setPromptTextAfterStrategy(routingCtx *types.RoutingContext, requestID stri
 // to look up a GPU profile (RoutingContext.Features).
 var promptFreeStrategies = map[string]struct{}{
 	string(routing.RouterRandom):           {},
+	string(routing.RouterPowerOfTwo):       {},
 	string(routing.RouterLeastRequest):     {},
 	string(routing.RouterLeastRequestTopK): {},
 	string(routing.RouterLeastKvCache):     {},
@@ -723,11 +724,11 @@ func setPromptText(routingCtx *types.RoutingContext, requestID string, body []by
 		routingCtx.SetPrefixMedia(nil)
 		return
 	}
-	// A strategy that routes without reading the prompt does not need it built.
-	// Keep small requests eager to avoid the cost of a closure and synchronization.
+	// A strategy that routes without reading the prompt does not need it built eagerly.
 	// Media parts are only weighed by prefix-cache, which reads the prompt, so the
 	// deferred path does not record them.
-	if len(body) >= 64<<10 && pathWithoutQuery(routingCtx.ReqPath) == PathChatCompletions && !klog.V(4).Enabled() &&
+	if pathWithoutQuery(routingCtx.ReqPath) == PathChatCompletions &&
+		!klog.V(4).Enabled() &&
 		routesWithoutPrompt(strategy) {
 		engine := routingCtx.Engine
 		routingCtx.DeferPromptText(func() (string, string) {

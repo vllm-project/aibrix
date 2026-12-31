@@ -120,8 +120,10 @@ spec:
               value: "false"
             - name: AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER
               value: "false"
-            # Uncomment to enable request tracing for GPU optimizer, default "false".
+            # Uncomment to enable request tracing and GPU profile caching for GPU optimizer / SLO routing, default "false".
             # - name: AIBRIX_GPU_OPTIMIZER_TRACING_FLAG
+            #   value: "true"
+            # - name: AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG
             #   value: "true"
             - name: POD_NAME
               valueFrom:

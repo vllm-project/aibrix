@@ -170,4 +170,32 @@ func TestOutputPredictionAllocatedLazilyAndKeptAcrossReset(t *testing.T) {
 	if kept.predictor != nil || kept.sampled || kept.tokens != 0 {
 		t.Fatalf("reset must clear the predictor and sample: %+v", *kept)
 	}
+	if ctx.HasOutputPredictor() {
+		t.Fatal("reset context must report no output predictor")
+	}
+}
+
+func TestHasOutputPredictorLifecycle(t *testing.T) {
+	var nilCtx *RoutingContext
+	if nilCtx.HasOutputPredictor() {
+		t.Fatal("nil context must report no output predictor")
+	}
+
+	ctx := NewRoutingContext(context.Background(), "session-affinity", "model", "hello", "req-pred", "")
+	if ctx.HasOutputPredictor() {
+		t.Fatal("fresh context must report no output predictor")
+	}
+
+	ctx.SetOutputPredictor(&zeroOutputPredictor{})
+	if !ctx.HasOutputPredictor() {
+		t.Fatal("context with attached predictor must report true")
+	}
+
+	ctx.SetOutputPredictor(nil)
+	if ctx.HasOutputPredictor() {
+		t.Fatal("context with detached predictor must report false")
+	}
+
+	ctx.SetOutputPredictor(&zeroOutputPredictor{})
+	ctx.Delete()
 }

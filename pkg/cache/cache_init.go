@@ -360,7 +360,7 @@ func InitWithRequestTrace(st *Store) *Store {
 	return st
 }
 
-// InitWithProfileCache initializes the cache store with request trace.
+// InitWithProfileCache initializes the cache store with model GPU profile caching.
 func InitWithProfileCache(st *Store) *Store {
 	if !st.enableProfileCaching {
 		st.enableProfileCaching = true

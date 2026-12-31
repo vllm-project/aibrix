@@ -417,6 +417,11 @@ func (r *RoutingContext) SetOutputPredictor(predictor OutputPredictor) (old Outp
 	return old
 }
 
+// HasOutputPredictor reports whether an OutputPredictor is attached to this request.
+func (r *RoutingContext) HasOutputPredictor() bool {
+	return r != nil && r.prediction != nil && r.prediction.predictor != nil
+}
+
 // Delete resolves all waiting TargetPod() calls and releases the RoutingContext to the pool.
 func (r *RoutingContext) Delete() {
 	r.SetTargetPod(nil) // Unblock waiting TargetPod() call

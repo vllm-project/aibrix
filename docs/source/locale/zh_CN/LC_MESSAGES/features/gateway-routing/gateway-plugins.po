@@ -426,6 +426,18 @@ msgstr ""
 msgid "SLO-aware"
 msgstr "SLO 感知"
 
+#: ../../source/features/gateway-routing/gateway-plugins.rst:258
+msgid ""
+"SLO-aware routing requires GPU profile caching on the gateway plugin, "
+"which is disabled by default. Set "
+"``AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG=true`` on the ``gateway-plugin`` "
+"container before enabling or upgrading SLO queue deployments; see :doc"
+":`../model-serving/heterogeneous-gpu`."
+msgstr ""
+"SLO 感知路由依赖网关插件上的 GPU profile 缓存（默认关闭）。在启用或升级 SLO 队列部署前，请在 "
+"``gateway-plugin`` 容器上设置 ``AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG=true`` ；详见 "
+":doc:`../model-serving/heterogeneous-gpu` 。"
+
 #: ../../source/features/gateway-routing/gateway-plugins.rst:256
 msgid "``slo``: routes with awareness of per-request service-level objectives."
 msgstr "``slo`` ：按每请求的服务水平目标进行路由。"

@@ -244,16 +244,19 @@ Example
 .. code-block:: bash
 
     # Replace the gateway plugin with the experimental overlay. That overlay sets
-    # AIBRIX_GPU_OPTIMIZER_TRACING_FLAG=true and uses the nightly gateway image.
+    # AIBRIX_GPU_OPTIMIZER_TRACING_FLAG=true and AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG=true
+    # and uses the nightly gateway image.
     kubectl delete -k config/experimentals/gpu-optimizer
     kubectl apply -k config/experimentals/gpu-optimizer
 
-Alternatively, add the variable to the existing gateway plugin deployment with ``kubectl edit deployment aibrix-gateway-plugins -n aibrix-system``:
+Alternatively, add the variables to the existing gateway plugin deployment with ``kubectl edit deployment aibrix-gateway-plugins -n aibrix-system`` (required before upgrading existing SLO queue deployments, since ``AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG`` defaults to ``false``):
 
 .. code-block:: yaml
 
     env:
     - name: AIBRIX_GPU_OPTIMIZER_TRACING_FLAG
+      value: "true"
+    - name: AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG
       value: "true"
 
 **Step 1: Deploy the heterogeneous deployments.**
@@ -356,6 +359,8 @@ Configuration reference
      - Meaning
    * - ``AIBRIX_GPU_OPTIMIZER_TRACING_FLAG`` (gateway plugin env, default ``false``)
      - Records per-request token statistics for the optimizer. Required.
+   * - ``AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG`` (gateway plugin env, default ``false``)
+     - Syncs model GPU profiles from Redis and enables SLO pending-load estimation on the gateway. Set to ``true`` before enabling or upgrading SLO queue deployments.
    * - ``model.aibrix.ai/name`` (label on every deployment)
      - The shared model name. Must match the ``model`` used when profiles were stored.
    * - ``model.aibrix.ai/min_replicas`` (label on a deployment)
@@ -388,7 +393,7 @@ The experimental configuration is as follows:
 
 Our experiments indicate that an ideal routing scenario (Oracle) would assign ShareGPT workloads exclusively to A10 GPUs and CodeGeneration workloads exclusively to L20 GPUs. However, the existing routing policy (woRouting) randomly distributes requests between A10 and L20 GPUs, failing to replicate this ideal scenario. For comparative purposes, we also evaluated a scenario where all requests are handled solely by the more capable L20 GPUs (Scalar). Results demonstrated that although GPU optimizers can identify an optimal GPU configuration (Oracle Cost), the current routing policy results in significant performance degradation, queue accumulation at the gateway, unstable GPU configurations, and consistent violations of the SLO.
 
-SLO routing policy was introduced in version v0.4.0 to address performance issues in heterogeneous GPU deployments. Requests must explicitly specify the ``routing-strategy: slo`` header to enable the SLO routing policy. Additionally, profiling data for each workload on each GPU is required to activate this policy effectively.
+SLO routing policy was introduced in version v0.4.0 to address performance issues in heterogeneous GPU deployments. Requests must explicitly specify the ``routing-strategy: slo`` header to enable the SLO routing policy, and the gateway plugin must run with ``AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG=true`` (set this explicitly before upgrading existing SLO queue deployments). Additionally, profiling data for each workload on each GPU is required to activate this policy effectively.
 
 An example request applying the SLO routing policy is shown below:
 

@@ -3488,40 +3488,48 @@ func TestHandleRequestBody_SetsCacheSalt(t *testing.T) {
 }
 
 func TestLargeChatDeferredPrompt(t *testing.T) {
-	body := []byte(`{"model":"bench","messages":[{"role":"user","content":"` + strings.Repeat("hello ", 12000) + `"}]}`)
-	want := util.BuildPromptTextForEngine("id", body, "vllm")
-	for _, strategy := range []types.RoutingAlgorithm{
-		routing.RouterRandom,
-		routing.RouterLeastRequest,
-		routing.RouterLeastRequestTopK,
-		routing.RouterLeastKvCache,
-		routing.RouterLeastGpuCache,
-		routing.RouterLeastLatency,
-		routing.RouterLeastBusyTime,
-		routing.RouterUtil,
-		routing.RouterLoadBalance,
-		// session-affinity resolves the pod from the session headers.
-		routing.RouterSessionAffinity,
-		// Weighted lists of prompt-free strategies, and a weight-0 entry that is ignored.
-		"least-latency:2,least-request",
-		"random:1,least-kv-cache:3",
-		"load-balance:2,least-request",
-		"session-affinity:2,least-request:1",
-		"prefix-cache:0,least-request",
-	} {
-		t.Run(string(strategy), func(t *testing.T) {
-			ctx := types.NewRoutingContext(context.Background(), strategy, "bench", "", "id", "")
-			defer ctx.Delete()
-			ctx.ReqPath = PathChatCompletions
-			ctx.Engine = "vllm"
-			ctx.InitReqBody(body)
-			setPromptText(ctx, "id", body, false, strategy)
-			require.Empty(t, ctx.Message, "prompt must not be built eagerly")
-			require.Empty(t, ctx.PrefixMatchText, "prefix key must not be built eagerly")
-			ctx.SetReqBody([]byte(`{"model":"rewritten"}`))
-			require.Equal(t, want.Plain, ctx.PromptText())
-			require.Equal(t, want.Key, ctx.PrefixText())
-		})
+	bodies := map[string][]byte{
+		"small": []byte(`{"model":"bench","messages":[{"role":"user","content":"hello world"}]}`),
+		"large": []byte(`{"model":"bench","messages":[{"role":"user","content":"` + strings.Repeat("hello ", 12000) + `"}]}`),
+	}
+	for sizeName, body := range bodies {
+		want := util.BuildPromptTextForEngine("id", body, "vllm")
+		for _, strategy := range []types.RoutingAlgorithm{
+			routing.RouterRandom,
+			routing.RouterPowerOfTwo,
+			routing.RouterLeastRequest,
+			routing.RouterLeastRequestTopK,
+			routing.RouterLeastKvCache,
+			routing.RouterLeastGpuCache,
+			routing.RouterLeastLatency,
+			routing.RouterLeastBusyTime,
+			routing.RouterUtil,
+			routing.RouterLoadBalance,
+			routing.RouterThroughput,
+			// session-affinity resolves the pod from the session headers.
+			routing.RouterSessionAffinity,
+			// Weighted lists of prompt-free strategies, and a weight-0 entry that is ignored.
+			"least-latency:2,least-request",
+			"random:1,least-kv-cache:3",
+			"load-balance:2,least-request",
+			"session-affinity:2,least-request:1",
+			"power-of-two:2,prefix-cache:0",
+			"prefix-cache:0,least-request",
+		} {
+			t.Run(sizeName+"/"+string(strategy), func(t *testing.T) {
+				ctx := types.NewRoutingContext(context.Background(), strategy, "bench", "", "id", "")
+				defer ctx.Delete()
+				ctx.ReqPath = PathChatCompletions
+				ctx.Engine = "vllm"
+				ctx.InitReqBody(body)
+				setPromptText(ctx, "id", body, false, strategy)
+				require.Empty(t, ctx.Message, "prompt must not be built eagerly")
+				require.Empty(t, ctx.PrefixMatchText, "prefix key must not be built eagerly")
+				ctx.SetReqBody([]byte(`{"model":"rewritten"}`))
+				require.Equal(t, want.Plain, ctx.PromptText())
+				require.Equal(t, want.Key, ctx.PrefixText())
+			})
+		}
 	}
 }
 
@@ -3543,6 +3551,7 @@ func TestLargeChatPromptStaysEagerForPromptReaders(t *testing.T) {
 		// load-balance and session-affinity are prompt-free, but a prompt reader in the same list is not.
 		"load-balance:1,prefix-cache:1",
 		"session-affinity:1,prefix-cache:1",
+		"power-of-two:1,prefix-cache:1",
 		// An exclusive strategy collapses the whole list to itself.
 		"least-request,slo-least-load",
 		"least-request,pd",
@@ -3572,8 +3581,9 @@ func TestPromptTextEagerOutsideDeferralConditions(t *testing.T) {
 		body []byte
 		path string
 	}{
-		"below the size threshold": {body: small, path: PathChatCompletions},
-		"not chat completions":     {body: large, path: PathCompletions},
+		"not chat completions (large)": {body: large, path: PathCompletions},
+		"not chat completions (small)": {body: small, path: PathCompletions},
+		"responses endpoint":           {body: small, path: PathResponses},
 	} {
 		t.Run(name, func(t *testing.T) {
 			want := util.BuildPromptTextForEngine("id", tc.body, "vllm")
@@ -3591,6 +3601,7 @@ func TestPromptTextEagerOutsideDeferralConditions(t *testing.T) {
 func TestRoutesWithoutPrompt(t *testing.T) {
 	for strategy, want := range map[types.RoutingAlgorithm]bool{
 		routing.RouterRandom:                true,
+		routing.RouterPowerOfTwo:            true,
 		routing.RouterLeastRequest:          true,
 		routing.RouterLeastRequestTopK:      true,
 		routing.RouterLeastKvCache:          true,
@@ -3605,6 +3616,9 @@ func TestRoutesWithoutPrompt(t *testing.T) {
 		routing.RouterSessionAffinity:       true,
 		"session-affinity:2,least-request":  true,
 		"session-affinity,prefix-cache":     false,
+		"power-of-two:2,least-request":      true,
+		"power-of-two,prefix-cache":         false,
+		"power-of-two:2,prefix-cache:0":     true,
 		"least-latency:2, least-request":    true,
 		"least-latency:2,least-request:0":   true,
 		"prefix-cache:0,random":             true,
