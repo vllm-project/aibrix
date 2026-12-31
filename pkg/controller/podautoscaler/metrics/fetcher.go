@@ -19,6 +19,7 @@ package metrics
 import (
 	"context"
 	"fmt"
+	"math"
 	"net"
 	"strings"
 
@@ -111,7 +112,18 @@ func (f *RestMetricsFetcher) fetchFromPod(ctx context.Context, pod v1.Pod, sourc
 		return 0.0, fmt.Errorf("metric value is nil for %s", source.TargetMetric)
 	}
 
-	return metricValue.GetSimpleValue(), nil
+	// A NaN or infinite sample is not a usable reading. Returning it as a
+	// success would average it into the stable and panic windows and distort
+	// replica recommendations until it expires, so report it as a failed
+	// scrape of this pod instead.
+	value := metricValue.GetSimpleValue()
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		klog.Warningf("Metric %s from pod %s is not finite (%v), treating the scrape as failed",
+			source.TargetMetric, identifier, value)
+		return 0.0, fmt.Errorf("metric %s from pod %s is not finite: %v", source.TargetMetric, identifier, value)
+	}
+
+	return value, nil
 }
 
 // ResourceMetricsFetcher handles Kubernetes resource metrics (cpu, memory)

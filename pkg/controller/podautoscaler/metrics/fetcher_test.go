@@ -792,3 +792,45 @@ func (s *stubCustomMetricsClient) GetForObject(schema.GroupKind, string, string,
 func (s *stubCustomMetricsClient) GetForObjects(schema.GroupKind, labels.Selector, string, labels.Selector) (*custommetricsv1beta2.MetricValueList, error) {
 	return nil, s.err
 }
+
+// TestRestMetricsFetcher_RejectsNonFiniteValues checks that a pod scrape whose
+// value is NaN, +Inf or -Inf is reported as a failed scrape instead of being
+// returned as a sample, which would poison the autoscaler's metric windows.
+func TestRestMetricsFetcher_RejectsNonFiniteValues(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string
+		want    float64
+		wantErr bool
+	}{
+		{name: "finite", value: "0.9", want: 0.9},
+		{name: "NaN", value: "NaN", wantErr: true},
+		{name: "+Inf", value: "+Inf", wantErr: true},
+		{name: "-Inf", value: "-Inf", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = fmt.Fprintf(w, "# TYPE vllm:gpu_cache_usage_perc gauge\nvllm:gpu_cache_usage_perc %s\n", tt.value)
+			}))
+			t.Cleanup(server.Close)
+			ip, port := parseURL(server.URL)
+			pod := corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod-1", Labels: map[string]string{constants.ModelLabelEngine: metrics.EngineNameVLLM}},
+				Status:     corev1.PodStatus{PodIP: ip},
+			}
+			fetcher := NewRestMetricsFetcherWithConfig(metrics.EngineMetricsFetcherConfig{Timeout: time.Second, MaxRetries: 0})
+			value, err := fetcher.FetchPodMetrics(context.Background(), pod, autoscalingv1alpha1.MetricSource{
+				MetricSourceType: autoscalingv1alpha1.POD,
+				TargetMetric:     "gpu_cache_usage_perc",
+				Port:             port,
+			})
+			if tt.wantErr {
+				require.Error(t, err, "a %s scrape must be rejected", tt.name)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, value)
+		})
+	}
+}
