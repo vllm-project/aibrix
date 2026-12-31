@@ -273,22 +273,17 @@ func parseRequestBody(routingCtx *types.RoutingContext, requestID string, body [
 		return model, stream, requestBodyMeta{cacheSalt: noCacheSalt}, errRes
 	}
 
-	// Use existing JSON validation for other endpoints
-	model, stream, meta, errRes := validateRequestBodyWithMeta(requestID, requestPath, body, user)
-	if model != "" || headerModel == "" {
-		if errRes == nil && headerModel != "" && model != "" && model != headerModel {
-			errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "model header does not match request model", "", "model", HeaderErrorRequestBodyProcessing, "true")
+	// Use single-pass validation with headerModel as fallback for known paths,
+	// or mark eligible unknown paths as pass-through without parsing the body.
+	if headerModel != "" && isUnknownPath(requestPath) {
+		if canPassThrough(requestPath, headerModel) {
+			routingCtx.PassThrough = true
+			return headerModel, false, requestBodyMeta{unknownPath: true}, nil
 		}
-		return model, stream, meta, errRes
+		return "", false, requestBodyMeta{unknownPath: true}, util.BuildErrorResponse(envoyTypePb.StatusCode_NotImplemented, "unknown request path", "", "", HeaderErrorRequestBodyProcessing, "true")
 	}
-	if !meta.unknownPath {
-		return validateRequestWithHeaderModel(requestID, requestPath, body, user, headerModel)
-	}
-	if canPassThrough(requestID, requestPath, headerModel) {
-		routingCtx.PassThrough = true
-		return headerModel, false, meta, nil
-	}
-	return model, stream, meta, errRes
+
+	return validateRequestBodyWithHeaderModel(requestID, requestPath, body, user, headerModel)
 }
 
 func buildRequestBodyResponse(headers []*configPb.HeaderValueOption, routingCtx *types.RoutingContext) *extProcPb.ProcessingResponse {
@@ -695,9 +690,13 @@ func setPromptTextBeforeStrategy(routingCtx *types.RoutingContext, requestID str
 }
 
 // setPromptTextAfterStrategy builds the prompt once the routing strategy is known,
-// unless automatic profile selection already built it.
+// unless automatic profile selection already built it or a pass-through custom-path
+// request has no prompt consumer (Service-balanced or prompt-free strategy without V(4) logging).
 func setPromptTextAfterStrategy(routingCtx *types.RoutingContext, requestID string, body []byte, multipart bool, strategy types.RoutingAlgorithm, builtBeforeStrategy bool) {
 	if builtBeforeStrategy {
+		return
+	}
+	if routingCtx.PassThrough && !klog.V(4).Enabled() && (strategy == routing.RouterNotSet || routesWithoutPrompt(strategy)) {
 		return
 	}
 	setPromptText(routingCtx, requestID, body, multipart, strategy)

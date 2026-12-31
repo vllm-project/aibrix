@@ -22,6 +22,7 @@ package gateway
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -268,6 +269,131 @@ func TestHandleRequestBody_ModelHeaderMismatchIsRejected(t *testing.T) {
 			resp, _, _ := sendWithModelHeader(t, server, tt.path, tt.body, "other-model", utils.User{},
 				&configPb.HeaderValue{Key: contentTypeKey, RawValue: []byte(tt.contentType)})
 			assert.Equal(t, envoyTypePb.StatusCode_BadRequest, rejectionCode(resp))
+		})
+	}
+}
+
+// Service-balanced custom path requests have no prompt consumer (unless V(4) logging,
+// auto profile selection, or an explicit prompt-dependent strategy is requested), so they
+// must skip prompt extraction and forward the body unchanged.
+func TestHandleRequestBody_CustomPathSkipsPromptBuilderWhenUnused(t *testing.T) {
+	body := `{"messages":[{"role":"user","content":"should not be extracted on service-balanced pass-through"}]}`
+
+	t.Run("service-balanced skips prompt extraction", func(t *testing.T) {
+		server, _ := newVoicesServer(t)
+		resp, routingCtx, _ := sendWithModelHeader(t, server, "/score", body, headerModelName, utils.User{})
+		require.Nil(t, resp.GetImmediateResponse())
+		assert.True(t, routingCtx.PassThrough)
+		assert.Empty(t, routingCtx.Message)
+		assert.Empty(t, routingCtx.PrefixMatchText)
+		assert.Nil(t, resp.GetRequestBody().GetResponse().GetBodyMutation())
+		assert.Equal(t, body, string(routingCtx.ReqBody))
+	})
+
+	t.Run("prompt-free explicit strategy skips prompt extraction", func(t *testing.T) {
+		server, _ := newVoicesServer(t)
+		resp, routingCtx, _ := sendWithModelHeader(t, server, "/score", body, headerModelName, utils.User{},
+			&configPb.HeaderValue{Key: HeaderRoutingStrategy, RawValue: []byte(routingalgorithms.RouterLeastRequest)})
+		require.Nil(t, resp.GetImmediateResponse())
+		assert.True(t, routingCtx.PassThrough)
+		assert.Empty(t, routingCtx.Message)
+		assert.Empty(t, routingCtx.PrefixMatchText)
+	})
+
+	t.Run("prompt-dependent explicit strategy still builds prompt", func(t *testing.T) {
+		server, _ := newVoicesServer(t)
+		resp, routingCtx, _ := sendWithModelHeader(t, server, "/score", body, headerModelName, utils.User{},
+			&configPb.HeaderValue{Key: HeaderRoutingStrategy, RawValue: []byte(routingalgorithms.RouterPrefixCache)})
+		require.Nil(t, resp.GetImmediateResponse())
+		assert.True(t, routingCtx.PassThrough)
+		assert.NotEmpty(t, routingCtx.Message)
+	})
+
+	t.Run("auto config profile still builds prompt", func(t *testing.T) {
+		server, _ := newVoicesServer(t)
+		resp, routingCtx, _ := sendWithModelHeader(t, server, "/score", body, headerModelName, utils.User{},
+			&configPb.HeaderValue{Key: HeaderConfigProfile, RawValue: []byte("auto")})
+		require.Nil(t, resp.GetImmediateResponse())
+		assert.True(t, routingCtx.PassThrough)
+		assert.NotEmpty(t, routingCtx.Message)
+	})
+}
+
+func TestValidateRequestBodyWithHeaderModel_RequiredModelEndpoints(t *testing.T) {
+	for name, tt := range map[string]struct {
+		path string
+		body string
+	}{
+		"responses":    {PathResponses, `{"input":"hi"}`},
+		"rerank":       {PathRerank, `{"query":"q","documents":["d1"]}`},
+		"score":        {PathScore, `{"items":["a"]}`},
+		"audio speech": {PathAudioSpeech, `{"input":"hello"}`},
+		"voices":       {PathAudioVoices, ""},
+	} {
+		t.Run(name+" header fallback", func(t *testing.T) {
+			model, _, _, errRes := validateRequestBodyWithHeaderModel("req-hdr", tt.path, []byte(tt.body), utils.User{}, headerModelName)
+			require.Nil(t, errRes)
+			assert.Equal(t, headerModelName, model)
+		})
+	}
+
+	t.Run("responses mismatch rejected", func(t *testing.T) {
+		_, _, _, errRes := validateRequestBodyWithHeaderModel("req-hdr", PathResponses, []byte(`{"model":"other","input":"hi"}`), utils.User{}, headerModelName)
+		assert.Equal(t, envoyTypePb.StatusCode_BadRequest, rejectionCode(errRes))
+	})
+
+	t.Run("voices query vs header mismatch rejected", func(t *testing.T) {
+		_, _, _, errRes := validateRequestBodyWithHeaderModel("req-hdr", PathAudioVoices+"?model=other", nil, utils.User{}, headerModelName)
+		assert.Equal(t, envoyTypePb.StatusCode_BadRequest, rejectionCode(errRes))
+	})
+}
+
+func TestIsKnownRequestPathMatchesValidator(t *testing.T) {
+	paths := []string{
+		PathChatCompletions, PathMessages, PathMessagesCountTokens,
+		PathChatCompletionsBatch, PathResponses, PathCompletions,
+		PathEmbeddings, PathRerank, PathClassify, PathNativeClassify,
+		PathDecisions, PathSystemOne, PathScore,
+		PathTokenize, PathPooling,
+		PathImagesGenerations, PathVideoGenerations, PathImagesEdits,
+		PathVideos, PathVideosSync,
+		PathAudioTranscriptions, PathAudioTranslations,
+		PathAudioSpeech, PathAudioGenerate, PathAudioSpeechBatch,
+		PathAudioVoices, PathAudioVoices + "/v1",
+		"/score", "/version", "/generate", PathChatCompletions + "/",
+	}
+	for _, p := range paths {
+		_, _, meta, _ := validateRequestBodyWithMeta("req-path", p, nil, utils.User{})
+		assert.Equal(t, !meta.unknownPath, isKnownRequestPath(p), "path %s", p)
+	}
+}
+
+func BenchmarkParseRequestBody_HeaderOnlyChat(b *testing.B) {
+	smallBody := []byte(`{"messages":[{"role":"user","content":"hello world"}]}`)
+	largeBody := []byte(`{"messages":[{"role":"user","content":"` + strings.Repeat("a", 64*1024) + `"}]}`)
+
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		{"small", smallBody},
+		{"large_64KB", largeBody},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			routingCtx := types.NewRoutingContext(context.Background(), "", "", "", "bench-req", "")
+			defer routingCtx.Delete()
+			routingCtx.ReqPath = PathChatCompletions
+			routingCtx.ReqModelHeader = headerModelName
+			routingCtx.ReqHeaders = map[string]string{contentTypeKey: "application/json"}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				model, _, _, errRes := parseRequestBody(routingCtx, "bench-req", tc.body, utils.User{}, false)
+				if errRes != nil || model != headerModelName {
+					b.Fatalf("unexpected result: model=%q errRes=%v", model, errRes)
+				}
+			}
 		})
 	}
 }

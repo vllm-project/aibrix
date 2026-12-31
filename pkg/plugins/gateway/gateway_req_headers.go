@@ -148,7 +148,7 @@ func (s *Server) HandleRequestHeaders(ctx context.Context, requestID string, roo
 	routingCtx.ReqHeaders = reqHeaders
 	routingCtx.ReqConfigProfile = reqConfigProfile
 	routingCtx.ReqModelHeader = reqModelHeader
-	routingCtx.PassThrough = passesThroughWithoutBody(requestID, requestPath, reqModelHeader, h.RequestHeaders.EndOfStream)
+	routingCtx.PassThrough = passesThroughWithoutBody(requestPath, reqModelHeader, h.RequestHeaders.EndOfStream)
 	routingCtx.Canary = canaryRequest
 
 	// Do not create a second, subtly different Videos API under a trailing-slash
