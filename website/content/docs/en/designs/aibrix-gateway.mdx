@@ -70,7 +70,6 @@ AIBrix ships with a set of built-in algorithms, each optimized for different wor
 - `least-kv-cache`: routes to the pod with the smallest current KV cache occupancy (least VRAM used).
 - `least-utilization`: routes to the pod with the lowest overall utilization score.
 - `load-balance`: capacity-aware weighted least-request routing. It divides each pod’s outstanding work by how fast the pod completes output tokens, so faster hardware receives proportionally more traffic, and it raises a pod’s score as its free KV cache shrinks, steering requests away from pods that are close to running out of cache. The pod with the lowest score is selected. See [Heterogeneous GPU Inference](/en/docs/features/model-serving/heterogeneous-gpu/) for serving one model on mixed GPU types.
-- `throughput`: routes to the pod that has processed the fewest total weighted tokens, favoring underloaded pods.
 - `power-of-two`: applies the power-of-two choices algorithm — samples two pods and selects the better one.
 
 **KV-cache aware**

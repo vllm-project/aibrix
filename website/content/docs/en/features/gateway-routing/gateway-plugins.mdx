@@ -217,7 +217,6 @@ Some strategies rely on metrics queried from the Prometheus HTTP API (PromQL). S
   - <strong>Missing KV metrics:</strong> a pod whose engine reports no KV-cache usage, or reports `NaN`, is treated as fully free (no penalty and no guardrail).
   - **No usable token-rate estimate** (none yet, or not updated for 3 minutes): the pod is scored at the mean estimate of the others (uniform capacity when none has one).
   - <strong>Ties:</strong> broken using least combined GPU+CPU KV-cache usage, falling back to a random pick if cache metrics are unavailable for the tied pods.
-- `throughput`: routes to the pod that has processed the fewest total weighted tokens, favoring underloaded pods.
 - `power-of-two`: applies power-of-two-choices — randomly samples two pods and selects the better one.
 
 ### KV-cache aware [#kv-cache-aware]
@@ -323,7 +322,7 @@ annotations:
           "requestsInflight": 16
         },
         "offline-generation": {
-          "routingStrategy": "throughput",
+          "routingStrategy": "load-balance",
           "routingConfig": {
             "maxTokensGte": 2048
           }

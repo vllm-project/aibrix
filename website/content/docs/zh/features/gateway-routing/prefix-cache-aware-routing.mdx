@@ -100,7 +100,7 @@ curl -v http://${ENDPOINT}/v1/chat/completions \
 ## 注意事项 [#things-to-know]
 
 - 在标准模式下，索引是根据网关自身路由决策构建的估计值。如果需要索引跟随引擎的真实缓存状态，请使用 KV 事件同步。
-- 每个网关副本都有自己的索引。设置 `AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true` 后，各副本通过 Redis 共享索引并定期同步，因此会逐渐趋于一致。此时各副本也会使用相同的哈希种子（除非设置了 `AIBRIX_PREFIX_CACHE_HASH_SEED` ，否则为 `0` ）。
+- 每个网关副本都有自己的索引。设置 `AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true` 后，各副本默认每 10 秒向 Redis 流发布一次变更，并在收到其他副本的更新时立即应用。各副本必须使用相同的块大小和哈希种子（除非设置了 `AIBRIX_PREFIX_CACHE_HASH_SEED` ，否则默认为 `0` ）。
 - 索引按模型名称划分。在标准模式下，它受上述块数量上限和过期时间限制。
 - 短于一个块的 prompt 前缀无法匹配。
 

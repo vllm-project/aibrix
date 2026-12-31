@@ -15,33 +15,23 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 */
-package cache
+package predictor
 
 import (
 	"math/rand"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo"
 	. "github.com/onsi/gomega"
 )
 
-// var _ = Describe("OutputPredictor", func() {
-// 	var predictor *SimpleOutputPredictor
-
-// 	BeforeEach(func() {
-// 		predictor = NewSimpleOutputPredictor(32, 32, 60*time.Second)
-// 	})
-
-// 	Context("when initializing OutputPredictor", func() {
-// 		It("should create a new instance", func() {
-// 			Expect(predictor).ToNot(BeNil())
-// 		})
-// 	})
-
-// 	// Add more test cases here based on the actual methods of OutputPredictor
-// })
+func TestPredictor(t *testing.T) {
+	RegisterFailHandler(Fail)
+	RunSpecs(t, "Output Predictor Suite")
+}
 
 func getWeightedDistribution(fn func() int, weights []int) (distribution []int) {
 	distribution = make([]int, len(weights)+1)

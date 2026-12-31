@@ -334,8 +334,57 @@ func (c *Store) getPodModelMetricName(modelName string, metricName string) strin
 	return modelName + "/" + metricName
 }
 
+// podMetricsRefresh times one updatePodMetrics call through to the end of the last
+// fetch it queued. The fetches run on the worker pool after the call returns.
+type podMetricsRefresh struct {
+	start time.Time
+	// queued is used only by the goroutine that runs updatePodMetrics.
+	queued bool
+	// pending counts the queued jobs, plus one held while updatePodMetrics is queueing.
+	pending atomic.Int64
+}
+
+func newPodMetricsRefresh(start time.Time) *podMetricsRefresh {
+	r := &podMetricsRefresh{start: start}
+	r.pending.Store(1)
+	return r
+}
+
+// tryEnqueue queues job without blocking and reports whether the queue had room.
+func (r *podMetricsRefresh) tryEnqueue(jobs chan<- podMetricsJob, job podMetricsJob) bool {
+	job.refresh = r
+	// Count the job before a worker can finish it.
+	r.pending.Add(1)
+	select {
+	case jobs <- job:
+		r.queued = true
+		return true
+	default:
+		r.pending.Add(-1)
+		return false
+	}
+}
+
+// finishEnqueue ends the queueing phase. A refresh that queued nothing is not
+// observed: its near-zero duration would hide the refreshes that did fetch.
+func (r *podMetricsRefresh) finishEnqueue() {
+	if r.queued {
+		r.done()
+	}
+}
+
+// done releases one pending count and records the duration on the last one. It does
+// nothing on a nil refresh, which a job queued outside updatePodMetrics has.
+func (r *podMetricsRefresh) done() {
+	if r != nil && r.pending.Add(-1) == 0 {
+		metrics.ObservePodMetricsRefreshDuration(time.Since(r.start))
+	}
+}
+
 func (c *Store) updatePodMetrics() {
 	now := time.Now()
+	refresh := newPodMetricsRefresh(now)
+	defer refresh.finishEnqueue()
 	c.metaPods.Range(func(key string, metaPod *Pod) bool {
 		if !utils.FilterReadyPod(metaPod.Pod) {
 			// Skip unready pod
@@ -353,7 +402,7 @@ func (c *Store) updatePodMetrics() {
 				c.updateGatewayTrackedPodMetrics(metaPod)
 			}
 			for _, target := range metaPod.claimMetrics {
-				c.enqueueModelClaimMetrics(metaPod, target, now)
+				c.enqueueModelClaimMetrics(metaPod, target, now, refresh)
 			}
 			return true
 		}
@@ -378,9 +427,7 @@ func (c *Store) updatePodMetrics() {
 		// next refresh cycle. This prevents the metrics refresh
 		// goroutine from blocking indefinitely when workers are stuck on slow
 		// or unreachable engine pods.
-		select {
-		case c.podMetricsJobs <- podMetricsJob{Pod: metaPod}:
-		default:
+		if !refresh.tryEnqueue(c.podMetricsJobs, podMetricsJob{Pod: metaPod}) {
 			c.finishPodMetricsScheduling(metaPod)
 			metrics.IncrementPodMetricsEnqueueDropped(metrics.PodMetricsDropReasonQueueFull)
 			if klog.V(4).Enabled() {
@@ -394,13 +441,15 @@ func (c *Store) updatePodMetrics() {
 
 type podMetricsJob struct {
 	*Pod
-	target *modelClaimMetricsTarget
+	target  *modelClaimMetricsTarget
+	refresh *podMetricsRefresh
 }
 
 func (c *Store) worker(jobs <-chan podMetricsJob) {
 	for job := range jobs {
 		if job.target != nil {
 			c.scrapeModelClaimMetrics(job.Pod, job.target)
+			job.refresh.done()
 			continue
 		}
 		pod := job.Pod
@@ -408,6 +457,7 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 		ctx, cancel := context.WithTimeout(context.Background(), podMetricsFetchTimeout)
 		podMetricPort := getPodMetricPort(pod)
 		func() {
+			defer job.refresh.done()
 			defer c.finishPodMetricsScheduling(pod)
 			defer cancel()
 
@@ -416,7 +466,9 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 			endpoint := fmt.Sprintf("%s:%d", pod.Status.PodIP, podMetricPort)
 			engineType := metrics.GetEngineType(*pod.Pod)
 			identifier := pod.Name
+			fetchStart := time.Now()
 			result, err := c.engineMetricsFetcher.FetchAllTypedMetricsWithCache(ctx, endpoint, engineType, identifier, metricsToFetch, &pod.scrapeCache)
+			metrics.ObservePodMetricsFetchDuration(engineType, err, time.Since(fetchStart))
 			// Serialize publication with informer updates so a deleted or replaced
 			// pod cannot publish an in-flight scrape after its gauges are removed.
 			c.mu.RLock()
@@ -1192,8 +1244,10 @@ func resolveMetricModelName(pod *Pod, modelName string) string {
 	}
 
 	if podModel, ok := constants.ModelNameFromMetadata(pod.Labels, pod.Annotations); ok {
-		klog.V(4).InfoS("Using pod metadata as model name fallback",
-			"pod", pod.Name, "originalModel", modelName, "resolvedModel", podModel)
+		if klog.V(4).Enabled() {
+			klog.V(4).InfoS("Using pod metadata as model name fallback",
+				"pod", pod.Name, "originalModel", modelName, "resolvedModel", podModel)
+		}
 		return podModel
 	}
 

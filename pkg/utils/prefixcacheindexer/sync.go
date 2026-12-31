@@ -17,90 +17,254 @@ limitations under the License.
 package prefixcacheindexer
 
 import (
-	"context"
+	"sort"
 	"time"
 )
 
-// BlockDelta carries all known holders of a locally changed block. The hash
-// belongs in the Redis key. The value stores access times in Unix nanoseconds.
-type BlockDelta struct {
-	Hash        uint64                      `json:"-"`
-	ModelToPods map[string]map[string]int64 `json:"model_to_pods"`
+const (
+	// pendingBucket groups accesses of one model and pod that are close in time.
+	pendingBucket = 10 * time.Second
+	// applyChunk bounds how many blocks one ApplyRemote lock hold covers.
+	applyChunk = 1024
+)
+
+// PrefixUpdate reports that the blocks were routed to the pod around Seen.
+type PrefixUpdate struct {
+	Model  string
+	Pod    string // namespace/name
+	Seen   time.Time
+	Hashes []uint64
 }
 
-// DeltaBatch ties a snapshot of dirty blocks to its acknowledgment boundary.
-type DeltaBatch struct {
-	Blocks  []BlockDelta
-	through uint64
+// EvictionDuration is how long a pod keeps matching a block after its last access.
+func EvictionDuration() time.Duration {
+	return prefixCacheEvictionDuration
 }
 
-// PendingDeltas snapshots the dirty blocks without clearing them. Copy the
-// nested maps under the read lock so encoding and Redis I/O can run unlocked.
-func (c *PrefixHashTable) PendingDeltas(ctx context.Context) (DeltaBatch, error) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+// Refresh hot prefixes at least once a minute, or sooner for short eviction windows.
+func refreshInterval() time.Duration {
+	return min(time.Minute, prefixCacheEvictionDuration/4)
+}
 
-	if len(c.dirtyBlocks) == 0 {
-		return DeltaBatch{}, nil
+type holder struct {
+	model, pod string
+}
+
+// Keep insertion order for prefix chains, and one timestamp per hash even
+// when a refresh or a retry crosses a time bucket.
+type pendingHashes struct {
+	order []uint64
+	seen  map[uint64]int64
+}
+
+// pendingUpdates holds what peers have not been told yet, apart from the blocks themselves, so
+// local eviction cannot lose it. It is guarded by the table's lock.
+type pendingUpdates struct {
+	holders map[holder]*pendingHashes
+	count   int
+	limit   int
+
+	// Half a table of insertions is a heuristic for eviction on peers. Hits on
+	// other blocks can age a shared ancestor out of a peer's LRU sooner.
+	// The next access after refreshInterval() still triggers a refresh.
+	insertions    int
+	refreshBefore int64
+	firstSeen     int64
+}
+
+// Keep grouping accesses within a batch, but don't round a new batch back to
+// the previous one's timestamp. A peer treats equal timestamps as duplicates.
+func (p *pendingUpdates) begin(now int64, blocks int) int64 {
+	if p == nil {
+		return 0
 	}
-	batch := DeltaBatch{Blocks: make([]BlockDelta, 0, len(c.dirtyBlocks)), through: c.dirtySeq}
-	for hash := range c.dirtyBlocks {
-		if err := ctx.Err(); err != nil {
-			return DeltaBatch{}, err
+	if p.count == 0 {
+		p.firstSeen = now
+	}
+	// Check every request, even mid-batch. A single large request can skip
+	// past half a table and evict an ancestor before its next access.
+	if p.insertions >= max(1, p.limit/2) || p.insertions+blocks > p.limit {
+		// A peer may have published an ancestor since this batch started.
+		// Refresh it too. queue coalesces hashes already pending locally.
+		p.refreshBefore = now
+		// The refresh also covers entries already in this batch, so start counting
+		// again now. Otherwise every later request would get its own timestamp.
+		p.insertions = 0
+	}
+	return max(p.firstSeen, p.refreshBefore, now-now%int64(pendingBucket))
+}
+
+func (p *pendingUpdates) wants(access podAccess, now int64) bool {
+	return p != nil && (access.published < p.refreshBefore || now-access.published >= int64(refreshInterval()))
+}
+
+// Look up the holder once per request, and only if it has updates to send.
+func (p *pendingUpdates) group(model, pod string, hint int) *pendingHashes {
+	key := holder{model, pod}
+	if group := p.holders[key]; group != nil {
+		return group
+	}
+	if p.count >= p.limit {
+		return nil
+	}
+	n := min(hint, p.limit-p.count)
+	group := &pendingHashes{order: make([]uint64, 0, n), seen: make(map[uint64]int64, n)}
+	p.holders[key] = group
+	return group
+}
+
+// Coalesce before checking capacity. A retry must never overwrite a newer observation.
+func (p *pendingUpdates) queue(group *pendingHashes, hash uint64, seen int64) bool {
+	if group == nil {
+		return false
+	}
+	if prev, ok := group.seen[hash]; ok {
+		if seen > prev {
+			group.seen[hash] = seen
 		}
-		block, ok := c.store.Get(hash)
-		if !ok {
-			// Local eviction leaves the Redis record to expire on its own.
-			continue
-		}
-		holders := make(map[string]map[string]int64, len(block.modelToPods))
-		for model, pods := range block.modelToPods {
-			timestamps := make(map[string]int64, len(pods))
-			for pod, seen := range pods {
-				timestamps[pod] = seen.UnixNano()
+		return true
+	}
+	if p.count >= p.limit {
+		return false
+	}
+	group.seen[hash] = seen
+	group.order = append(group.order, hash)
+	p.count++
+	return true
+}
+
+// EnableSync starts tracking local changes. Repeated calls preserve pending updates.
+func (c *PrefixHashTable) EnableSync() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pending == nil {
+		c.pending = &pendingUpdates{holders: make(map[holder]*pendingHashes), limit: prefixCacheBlockNumber}
+	}
+}
+
+// RefreshOnNextAccess lets active prefixes be published again when the
+// transport is running out of history. Cold prefixes stay off the queue.
+func (c *PrefixHashTable) RefreshOnNextAccess() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pending != nil {
+		c.pending.refreshBefore = c.now().UnixNano()
+	}
+}
+
+// Seed returns the hash seed. Only tables with the same seed and block size can share updates.
+func (c *PrefixHashTable) Seed() uint64 {
+	return c.seed
+}
+
+// DrainUpdates removes and returns the pending updates, oldest first. Hand them back with
+// RestoreUpdates if they could not be published.
+func (c *PrefixHashTable) DrainUpdates() []PrefixUpdate {
+	c.mu.Lock()
+	if c.pending == nil || c.pending.count == 0 {
+		c.mu.Unlock()
+		return nil
+	}
+	drained := c.pending.holders
+	c.pending.holders = make(map[holder]*pendingHashes)
+	c.pending.count = 0
+	staleBefore := c.now().Add(-prefixCacheEvictionDuration).UnixNano()
+	c.mu.Unlock()
+
+	updates := make([]PrefixUpdate, 0, len(drained))
+	// Group by the final timestamp outside the routing lock.
+	for key, group := range drained {
+		buckets := make(map[int64][]uint64)
+		for _, hash := range group.order {
+			seen := group.seen[hash]
+			if seen < staleBefore {
+				continue
 			}
-			holders[model] = timestamps
+			// Reuse the slice for the first live bucket. Writes never
+			// overtake the read position, even with interleaved buckets.
+			if len(buckets) == 0 {
+				buckets[seen] = group.order[:0]
+			}
+			buckets[seen] = append(buckets[seen], hash)
 		}
-		batch.Blocks = append(batch.Blocks, BlockDelta{Hash: hash, ModelToPods: holders})
+		for seen, hashes := range buckets {
+			updates = append(updates, PrefixUpdate{Model: key.model, Pod: key.pod, Seen: time.Unix(0, seen), Hashes: hashes})
+		}
 	}
-	return batch, nil
+	sort.Slice(updates, func(i, j int) bool {
+		a, b := updates[i], updates[j]
+		if !a.Seen.Equal(b.Seen) {
+			return a.Seen.Before(b.Seen)
+		}
+		if a.Model != b.Model {
+			return a.Model < b.Model
+		}
+		return a.Pod < b.Pod
+	})
+	return updates
 }
 
-// AckDeltas acknowledges a successful push. Updates made while the batch was
-// in flight stay pending, even when the same block was updated again.
-func (c *PrefixHashTable) AckDeltas(batch DeltaBatch) {
-	if batch.through == 0 {
+// RestoreUpdates makes drained updates pending again. Updates over the limit are dropped; peers
+// learn about those blocks on their next access.
+func (c *PrefixHashTable) RestoreUpdates(updates []PrefixUpdate) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pending == nil {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for hash, seq := range c.dirtyBlocks {
-		if seq <= batch.through {
-			delete(c.dirtyBlocks, hash)
+	// Newest first, so that the oldest updates are the ones dropped.
+	for i := len(updates) - 1; i >= 0; i-- {
+		u := updates[i]
+		seen := u.Seen.UnixNano()
+		if len(u.Hashes) == 0 {
+			continue
+		}
+		group := c.pending.group(u.Model, u.Pod, len(u.Hashes))
+		for _, hash := range u.Hashes {
+			if c.pending.queue(group, hash, seen) {
+				continue
+			}
+			// Release only the discarded update's suppression marker.
+			block, ok := c.store.Get(hash)
+			if !ok {
+				continue
+			}
+			pods := block.modelToPods[u.Model]
+			if access, ok := pods[u.Pod]; ok && access.published == seen {
+				access.published = 0
+				pods[u.Pod] = access
+			}
 		}
 	}
 }
 
-// ApplyRemote merges each holder's latest observation without marking it dirty.
-func (c *PrefixHashTable) ApplyRemote(delta BlockDelta) {
+// ApplyRemote merges an update from another gateway. It does not become a local change, and it
+// refreshes only blocks for which it is news.
+func (c *PrefixHashTable) ApplyRemote(u PrefixUpdate) {
+	for start := 0; start < len(u.Hashes); start += applyChunk {
+		c.applyRemoteChunk(u, u.Hashes[start:min(start+applyChunk, len(u.Hashes))])
+	}
+}
+
+func (c *PrefixHashTable) applyRemoteChunk(u PrefixUpdate, hashes []uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	block, ok := c.store.Get(delta.Hash)
-	if !ok {
-		block.modelToPods = make(map[string]map[string]time.Time, len(delta.ModelToPods))
+	now := c.now().UnixNano()
+	staleBefore := now - int64(prefixCacheEvictionDuration)
+	// A peer whose clock runs ahead must not keep a pod matching for longer.
+	seen := min(u.Seen.UnixNano(), now)
+	if seen < staleBefore {
+		return
 	}
-	for model, pods := range delta.ModelToPods {
-		local := block.modelToPods[model]
-		if local == nil {
-			local = make(map[string]time.Time, len(pods))
-			block.modelToPods[model] = local
-		}
-		for pod, nano := range pods {
-			seen := time.Unix(0, nano)
-			if cur, exists := local[pod]; !exists || seen.After(cur) {
-				local[pod] = seen
-			}
+	for _, hash := range hashes {
+		block, pods := c.blockPods(hash, u.Model, staleBefore)
+		access, known := pods[u.Pod]
+		access.published = max(access.published, seen)
+		news := !known || seen > access.seen
+		access.seen = max(access.seen, seen)
+		pods[u.Pod] = access
+		if news {
+			c.store.Put(hash, block)
 		}
 	}
-	c.store.Put(delta.Hash, block)
 }

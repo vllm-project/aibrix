@@ -41,7 +41,7 @@ labels:
    - `least-request` 、`slo-least-load` 和 `slo-pack-load` 使用网关自行跟踪的负载，因此在所有引擎上行为一致。
    - `load-balance` 同样使用网关跟踪的负载和输出 token 速率。它读取 `kv_cache_usage_perc` 来衡量 KV 压力，并将没有读数的 Pod 视为完全空闲，而不是将其剔除。
    - `least-kv-cache` 读取 `kv_cache_usage_perc` ，所有受支持的引擎都提供该映射。
-   - `least-latency` 和 `throughput` 需要基于 vLLM 指标名称编写的查询类指标（参见 <em>支持的指标</em> ），因此只能用于 vLLM。
+   - `least-latency` 需要基于 vLLM 指标名称编写的查询类指标（参见 <em>支持的指标</em> ），因此只能用于 vLLM。
    - `least-utilization` 读取 `engine_utilization`，只有 `xllm` 提供这项映射，因此在 vLLM、SGLang 和 TRT-LLM 上会退回到随机 Pod。
    - `least-busy-time` 读取 `gpu_busy_time_ratio`。没有任何引擎映射这项指标，因此它始终退回到随机 Pod。
 

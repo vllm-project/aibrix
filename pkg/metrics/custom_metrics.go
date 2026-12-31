@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -51,11 +52,32 @@ var (
 	IncGaugeMetricFnForTest         = defaultIncGaugeMetric
 	DecGaugeMetricFnForTest         = defaultDecGaugeMetric
 	IncrementCounterMetricFnForTest = defaultIncrementCounterMetric
+
+	// podMetricsDurationBuckets reach past the default 5s fetch timeout, because a
+	// refresh that queues more pods than there are workers can take several timeouts.
+	podMetricsDurationBuckets = []float64{0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60}
+
+	podMetricsFetchDuration = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    PodMetricsFetchDurationSeconds,
+		Help:    "Time the gateway cache takes to fetch and parse the metrics of one engine endpoint, including retries.",
+		Buckets: podMetricsDurationBuckets,
+	}, []string{"engine_type", "result"})
+	podMetricsRefreshDuration = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name:    PodMetricsRefreshDurationSeconds,
+		Help:    "Time from the start of a pod metrics refresh until every fetch it queued has been processed. A refresh that queues no fetch is not observed.",
+		Buckets: podMetricsDurationBuckets,
+	})
 )
 
 const (
 	PodMetricsEnqueueDroppedTotal = "aibrix_pod_metrics_enqueue_dropped_total"
 	PodMetricsFetchFailuresTotal  = "aibrix_pod_metrics_fetch_failures_total"
+
+	PodMetricsFetchDurationSeconds   = "aibrix_pod_metrics_fetch_duration_seconds"
+	PodMetricsRefreshDurationSeconds = "aibrix_pod_metrics_refresh_duration_seconds"
+
+	PodMetricsFetchResultSuccess = "success"
+	PodMetricsFetchResultError   = "error"
 
 	MetricsEmitDroppedTotal = "aibrix_metrics_emit_dropped_total"
 
@@ -92,6 +114,28 @@ func IncrementPodMetricsFetchFailure(engineType, reason string) {
 		engineType,
 		reason,
 	)
+}
+
+// ObservePodMetricsFetchDuration records how long one engine endpoint took to scrape.
+// err is the error the fetch returned, if any.
+func ObservePodMetricsFetchDuration(engineType string, err error, duration time.Duration) {
+	// Pod metadata can contain arbitrary engine names. Each label set retains
+	// a histogram for the lifetime of the process.
+	switch engineType {
+	case EngineNameVLLM, EngineNameVLLMOmni, EngineNameSGLang, EngineNameSGLangOmni, EngineNameTRTLLM:
+	default:
+		engineType = "unknown"
+	}
+	result := PodMetricsFetchResultSuccess
+	if err != nil {
+		result = PodMetricsFetchResultError
+	}
+	podMetricsFetchDuration.WithLabelValues(engineType, result).Observe(duration.Seconds())
+}
+
+// ObservePodMetricsRefreshDuration records how long one refresh of all pods took.
+func ObservePodMetricsRefreshDuration(duration time.Duration) {
+	podMetricsRefreshDuration.Observe(duration.Seconds())
 }
 
 // IncrementMetricsEmitDropped counts an emit that EmitMetricToPrometheus dropped

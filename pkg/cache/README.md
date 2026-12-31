@@ -63,12 +63,21 @@ Tracks individual requests through the system:
 - Token counts and model information
 - GPU utilization metrics
 
-#### Output Predictor (`output_predictor.go`)
+#### Output Predictor ([`internal/predictor/output.go`](internal/predictor/output.go))
 
 Predicts output token counts based on historical data:
 - Maintains sliding window of recent requests
 - Groups by input token buckets
 - Provides weighted predictions for capacity planning
+
+The package is internal to `pkg/cache`.
+
+### Discovery Checker ([`discovery/checker.go`](discovery/checker.go))
+
+The store starts a `discovery.Checker` when periodic Kubernetes checks are
+enabled. It tracks API server reachability, samples Pod watch progress on
+supported versions, and shares the optional model-list verifier with
+`/v1/models`.
 
 ### Informers (`informers.go`)
 
@@ -171,13 +180,13 @@ Prometheus metrics are exposed for:
 Run tests:
 ```bash
 # All cache tests
-go test ./pkg/cache/
+go test ./pkg/cache/...
 
 # KV event specific tests  
 go test -v ./pkg/cache/ -run ".*KV.*"
 
 # With ZMQ support
-go test -tags="zmq" ./pkg/cache/
+go test -tags="zmq" ./pkg/cache/...
 ```
 
 ## Thread Safety

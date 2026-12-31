@@ -40,11 +40,11 @@ import (
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 )
 
-// prefixCacheWarmUpDelay must exceed two full prefix cache sync periods so that all
-// gateway replicas have had time to push and pull prefix-cache state via Redis.
+// prefixCacheWarmUpDelay must exceed a prefix cache sync period so that all
+// gateway replicas have had time to publish and apply prefix-cache updates via Redis.
 // The E2E gateway sets AIBRIX_PREFIX_CACHE_SYNC_PERIOD=1s
-// (config/test/gateway/vtc-test-env-patch.yaml); worst-case propagation is push (≤1s) +
-// pull on the peer (≤1s) plus jitter, so 5s gives a comfortable buffer.
+// (config/test/gateway/vtc-test-env-patch.yaml); peers apply an update as soon
+// as it is published (≤1s plus jitter), so 5s gives a comfortable buffer.
 const prefixCacheWarmUpDelay = 5 * time.Second
 
 // TestPrefixCacheRouting verifies that an identical prompt reuses the warm-up pod.

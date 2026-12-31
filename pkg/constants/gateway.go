@@ -17,6 +17,10 @@ limitations under the License.
 package constants
 
 const (
+	// PodRoleLabel distinguishes encoder pods from serving pods.
+	PodRoleLabel = "role-name"
+	EncoderRole  = "encode"
+
 	// HeaderSessionID identifies the backend selected for session-affinity routing.
 	HeaderSessionID = "x-session-id"
 

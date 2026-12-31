@@ -53,6 +53,7 @@ KV event sync has a strict dependency on remote tokenizer to ensure consistent t
 | --- | --- | --- |
 | `AIBRIX_PREFIX_CACHE_KV_EVENT_SYNC_ENABLED` | `false` | Enable KV event synchronization |
 | `AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER` | `false` | Must be `true` for KV sync |
+| `AIBRIX_PREFIX_CACHE_TOKENIZER_TYPE` | `character` | Must be `remote` for KV sync |
 | `AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT` | <ul><li></li></ul> | Optional fixed remote tokenizer endpoint for all models. Takes precedence over per-pod discovery; point it at a Service to load-balance tokenize calls across replicas. Global: only set when all models share one tokenizer endpoint. |
 | `AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENGINE` | <ul><li></li></ul> | Optional tokenize API, `vllm` or `sglang`, of the fixed endpoint and per-model service endpoints. Unset, they use the engine of the model’s ready pods, and `vllm` when no ready pod shows its engine. |
 
@@ -132,8 +133,11 @@ For vLLM pods, the gateway sends a chat request’s `messages`, `tools`, `chat_t
    ```bash
    kubectl set env deployment/aibrix-gateway-plugins -n aibrix-system \
      AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER=true \
-     AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT=http://vllm-service:8000
+     AIBRIX_PREFIX_CACHE_TOKENIZER_TYPE=remote
    ```
+
+   The gateway then tokenizes a request with one of the model's ready pods.
+
 2. **Enable KV Event Sync**:
 
    ```bash
@@ -160,6 +164,15 @@ For vLLM pods, the gateway sends a chat request’s `messages`, `tools`, `chat_t
            - --kv-events-config
            - '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:5558"}'
    ```
+
+[samples/kv-event-sync](https://github.com/vllm-project/aibrix/tree/main/samples/kv-event-sync) deploys two vLLM CPU replicas this way, on any cluster including Kind, and checks that the gateway receives their events.
+
+If all models share one dedicated tokenizer, you can send every tokenize call there instead:
+
+```bash
+kubectl set env deployment/aibrix-gateway-plugins -n aibrix-system \
+  AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT=http://vllm-tokenizer:8000
+```
 
 ### Build Considerations [#build-considerations]
 
@@ -262,8 +275,8 @@ type BlockRemovedEvent struct {
 2. **Verify remote tokenizer**:
 
    ```bash
-   # Must see both enabled
-   kubectl get deployment/aibrix-gateway-plugins -n aibrix-system -o yaml | grep -A2 "REMOTE_TOKENIZER\|KV_EVENT_SYNC"
+   # KV_EVENT_SYNC_ENABLED and USE_REMOTE_TOKENIZER must be true, TOKENIZER_TYPE remote
+   kubectl get deployment/aibrix-gateway-plugins -n aibrix-system -o yaml | grep -A2 "REMOTE_TOKENIZER\|KV_EVENT_SYNC\|TOKENIZER_TYPE"
    ```
 
 ### Events Not Publishing [#events-not-publishing]

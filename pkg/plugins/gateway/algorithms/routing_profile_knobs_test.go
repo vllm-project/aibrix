@@ -571,7 +571,6 @@ func TestDefaultRoutingCandidateK_BoundaryAndNonCandidateSafeBypass(t *testing.T
 	nonCandidateSafe := []string{
 		"vtc-basic",
 		"session-affinity",
-		string(RouterThroughput),
 		"external",
 		"pd",
 		"slo",

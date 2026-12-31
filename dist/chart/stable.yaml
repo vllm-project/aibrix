@@ -89,7 +89,7 @@ gpuOptimizer:
   imagePullSecrets: []
   container:
     image:
-      repository: aibrix/runtime
+      repository: aibrix/metadata-service
       tag: v0.8.0
     resources:
       limits:

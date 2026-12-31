@@ -17,10 +17,10 @@ limitations under the License.
 package transfer
 
 import (
+	"encoding/json"
 	"fmt"
 
 	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/pd"
 	"github.com/vllm-project/aibrix/pkg/types"
 	v1 "k8s.io/api/core/v1"
@@ -39,29 +39,48 @@ func (a *SHFSAgent) Type() string { return ConnectorTypeSHFS }
 // ControlledFields returns kv_transfer_params, written on both bodies.
 func (a *SHFSAgent) ControlledFields() []string { return []string{"kv_transfer_params"} }
 
-// shfsPrefillKVTransferParams is the kv_transfer_params skeleton the prefill
-// pod expects; it fills in remote_engine_id / remote_block_ids / remote_port
+// shfsPrefillKVTransferParams is the kv_transfer_params object the prefill pod
+// expects. The remote_* fields are always null: the prefill pod fills them in
 // for the decode side.
-const shfsPrefillKVTransferParams = `{"do_remote_decode":true,"do_remote_prefill":false,` +
-	`"remote_engine_id":null,"remote_block_ids":null,"remote_host":null,"remote_port":null}`
+//
+// NIXL push mode pairs the prefill and decode requests by transfer_id since
+// vLLM v0.36.0. Pull mode and older versions ignore it.
+type shfsPrefillKVTransferParams struct {
+	DoRemoteDecode  bool   `json:"do_remote_decode"`
+	DoRemotePrefill bool   `json:"do_remote_prefill"`
+	RemoteEngineID  any    `json:"remote_engine_id"`
+	RemoteBlockIDs  any    `json:"remote_block_ids"`
+	RemoteHost      any    `json:"remote_host"`
+	RemotePort      any    `json:"remote_port"`
+	TransferID      string `json:"transfer_id,omitempty"`
+}
 
-// AugmentPrefillRequest replaces kv_transfer_params with the skeleton the
-// prefill pod expects, in a single top-level edit. Any client-supplied
-// kv_transfer_params is dropped; nothing else in body changes.
+// AugmentPrefillRequest replaces kv_transfer_params with the object the prefill
+// pod expects, including this dispatch's transfer_id, in a single top-level
+// edit. Any client-supplied kv_transfer_params is dropped; nothing else in body
+// changes.
 func (a *SHFSAgent) AugmentPrefillRequest(
-	_ *types.RoutingContext,
+	routingCtx *types.RoutingContext,
 	_ *v1.Pod,
 	body []byte,
 ) ([]byte, error) {
+	params, err := json.Marshal(shfsPrefillKVTransferParams{
+		DoRemoteDecode: true,
+		TransferID:     routingCtx.PDRequestID(),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode kv_transfer_params: %w", err)
+	}
 	return pd.NewJSONEditor(body).
-		SetRaw("kv_transfer_params", []byte(shfsPrefillKVTransferParams)).
+		SetRaw("kv_transfer_params", params).
 		Result()
 }
 
-// MergePrefillResponse copies kv_transfer_params verbatim from the prefill
-// response into routingCtx.ReqBody, with remote_host set to the prefill pod
-// IP, so the decode pod can pull the KV cache blocks. A response without
-// kv_transfer_params leaves the decode body unchanged.
+// MergePrefillResponse copies kv_transfer_params from the prefill response into
+// routingCtx.ReqBody, with remote_host set to the prefill pod IP and
+// transfer_id to the id sent to the prefill pod, so the decode pod can receive
+// the KV cache blocks. A response whose kv_transfer_params is missing or null
+// has no KV cache to hand over and leaves the decode body unchanged.
 func (a *SHFSAgent) MergePrefillResponse(
 	routingCtx *types.RoutingContext,
 	prefillResponse []byte,
@@ -72,7 +91,7 @@ func (a *SHFSAgent) MergePrefillResponse(
 	}
 
 	kvTransferParams := gjson.GetBytes(prefillResponse, "kv_transfer_params")
-	if !kvTransferParams.Exists() {
+	if !kvTransferParams.Exists() || kvTransferParams.Type == gjson.Null {
 		klog.InfoS("no kv_transfer_params in prefill response (SHFS)", "request_id", routingCtx.RequestID)
 		return nil
 	}
@@ -80,11 +99,17 @@ func (a *SHFSAgent) MergePrefillResponse(
 		return fmt.Errorf("kv_transfer_params has unexpected type %s, expected object", kvTransferParams.Type.String())
 	}
 
-	// Patch remote_host on the small kv_transfer_params fragment first, then
-	// splice it into the (much larger) request body with a single edit.
-	params, err := sjson.SetBytes([]byte(kvTransferParams.Raw), "remote_host", prefillPod.Status.PodIP)
+	// Patch the small kv_transfer_params fragment first, then splice it into the
+	// (much larger) request body with a single edit.
+	// The prefill response does not return the transfer_id.
+	editor := pd.NewJSONEditor([]byte(kvTransferParams.Raw)).
+		Set("remote_host", prefillPod.Status.PodIP)
+	if transferID := routingCtx.PDRequestID(); transferID != "" {
+		editor.Set("transfer_id", transferID)
+	}
+	params, err := editor.Result()
 	if err != nil {
-		return fmt.Errorf("failed to set kv_transfer_params.remote_host: %w", err)
+		return fmt.Errorf("failed to update kv_transfer_params: %w", err)
 	}
 	updatedReqBody, err := pd.NewJSONEditor(routingCtx.ReqBody).
 		SetRaw("kv_transfer_params", params).

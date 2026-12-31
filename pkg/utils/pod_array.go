@@ -20,6 +20,8 @@ import (
 	"sync"
 
 	v1 "k8s.io/api/core/v1"
+
+	"github.com/vllm-project/aibrix/pkg/constants"
 )
 
 // PodArray is a simple implementation of types.PodList indexed by deployment names.
@@ -51,6 +53,11 @@ type PodArray struct {
 	byKey      map[string]*v1.Pod
 	byKeyOnce  sync.Once
 	byKeyPanic any
+
+	splitOnce  sync.Once
+	serving    *PodArray
+	encoders   []*v1.Pod
+	splitPanic any
 }
 
 func (arr *PodArray) Len() int {
@@ -211,6 +218,63 @@ func (arr *PodArray) initRoutable() {
 	r := &PodArray{Pods: slices.Clip(ready)}
 	r.routableOnce.Do(func() { r.routable = r })
 	arr.routable = r
+}
+
+// IsEncoderPod reports whether the pod runs only the encode stage.
+func IsEncoderPod(pod *v1.Pod) bool {
+	return pod.Labels[constants.PodRoleLabel] == constants.EncoderRole
+}
+
+// SplitEncoderPods preserves input order and returns pods itself when there
+// are no encoders. The input may be shared and must never be modified.
+func SplitEncoderPods(pods []*v1.Pod) (serving, encoders []*v1.Pod) {
+	first := slices.IndexFunc(pods, IsEncoderPod)
+	if first < 0 {
+		return pods, nil
+	}
+	if first > 0 {
+		serving = make([]*v1.Pod, first, len(pods)-1)
+		copy(serving, pods[:first])
+	}
+	for i := first; i < len(pods); i++ {
+		pod := pods[i]
+		if IsEncoderPod(pod) {
+			encoders = append(encoders, pod)
+		} else {
+			if serving == nil {
+				serving = make([]*v1.Pod, 0, len(pods)-i)
+			}
+			serving = append(serving, pod)
+		}
+	}
+	return serving, encoders
+}
+
+// ServingAndEncoders partitions an immutable snapshot once. The serving subset
+// owns its own key indexes when encoders are present. Both results are read-only.
+// Like Routable, a role change takes effect with the next registry snapshot.
+func (arr *PodArray) ServingAndEncoders() (*PodArray, []*v1.Pod) {
+	if arr == nil {
+		return nil, nil
+	}
+	arr.splitOnce.Do(func() {
+		defer func() {
+			if r := recover(); r != nil {
+				arr.splitPanic = r
+			}
+		}()
+		serving, encoders := SplitEncoderPods(arr.Pods)
+		if len(encoders) == 0 && cap(serving) == len(serving) {
+			arr.serving = arr
+			return
+		}
+		arr.serving = &PodArray{Pods: slices.Clip(serving)}
+		arr.encoders = slices.Clip(encoders)
+	})
+	if arr.splitPanic != nil {
+		panic(arr.splitPanic)
+	}
+	return arr.serving, arr.encoders
 }
 
 // KeySet returns a cached read-only set of pod keys (GeneratePodKey(Namespace, Name))

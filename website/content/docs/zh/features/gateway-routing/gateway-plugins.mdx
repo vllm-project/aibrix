@@ -217,7 +217,6 @@ curl -v http://${ENDPOINT}/v1/chat/completions \
   - <strong>缺少 KV 指标：</strong> 引擎未上报 KV cache 使用量，或上报 `NaN` 的 Pod，视为完全空闲（既无惩罚，也不触发保护）。
   - <strong>没有可用的 token 速率估计</strong> （尚无估计值，或已 3 分钟未更新）：该 Pod 按其他 Pod 的平均估计值打分（若都没有估计值，则视为容量一致）。
   - <strong>平局：</strong> 按 GPU 与 CPU 合计 KV cache 使用量最少者决出；若平局的 Pod 没有缓存指标，则回退为随机选择。
-- `throughput` ：路由到已处理加权 token 总数最少的 Pod，偏向负载较低的 Pod。
 - `power-of-two` ：采用 power-of-two-choices——随机抽取两个 Pod 并选择更优者。
 
 ### KV-cache 感知 [#kv-cache-aware]
@@ -323,7 +322,7 @@ annotations:
           "requestsInflight": 16
         },
         "offline-generation": {
-          "routingStrategy": "throughput",
+          "routingStrategy": "load-balance",
           "routingConfig": {
             "maxTokensGte": 2048
           }

@@ -170,9 +170,13 @@ var _ = Describe("Gateway PD request body integrity", Label("gateway", "integrat
 		Expect(gjson.GetBytes(prefillBodies[0], "max_completion_tokens").Int()).To(Equal(int64(1)))
 		Expect(raw(prefillBodies[0], "kv_transfer_params")).To(Equal(
 			`{"do_remote_decode":true,"do_remote_prefill":false,"remote_engine_id":null,` +
-				`"remote_block_ids":null,"remote_host":null,"remote_port":null}`))
+				`"remote_block_ids":null,"remote_host":null,"remote_port":null,` +
+				`"transfer_id":` + raw(prefillBodies[0], "kv_transfer_params.transfer_id") + `}`))
+		transferID := gjson.GetBytes(prefillBodies[0], "kv_transfer_params.transfer_id").String()
+		Expect(transferID).NotTo(BeEmpty())
 
 		decode := decodeBody(fixture)
+		Expect(gjson.GetBytes(decode, "kv_transfer_params.transfer_id").String()).To(Equal(transferID))
 		expectNestedIdentical([]byte(pdClientBody), decode, "decode body")
 		Expect(gjson.GetBytes(decode, "max_tokens").Int()).To(Equal(int64(128)),
 			"decode keeps the client's generation settings")

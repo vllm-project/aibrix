@@ -17,6 +17,7 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -28,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
@@ -35,12 +37,104 @@ import (
 	"github.com/vllm-project/aibrix/pkg/cache/discovery"
 	"github.com/vllm-project/aibrix/pkg/metrics"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway"
+	"github.com/vllm-project/aibrix/pkg/utils"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/gateway-api/pkg/client/clientset/versioned"
 )
+
+func TestResolveGatewayHTTPAddress(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		address           string
+		deprecatedAddress string
+		want              string
+	}{
+		{name: "default", want: ":8080"},
+		{name: "explicit HTTP address", address: ":8081", want: ":8081"},
+		{name: "deprecated metrics address", deprecatedAddress: ":9090", want: ":9090"},
+		{name: "HTTP takes precedence", address: ":8081", deprecatedAddress: ":9090", want: ":8081"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, resolveGatewayHTTPAddress(tc.address, tc.deprecatedAddress))
+		})
+	}
+}
+
+func TestCheckRedisConnectivityInvalidSentinelPort(t *testing.T) {
+	t.Setenv("REDIS_SENTINEL_ENABLED", "true")
+	t.Setenv("REDIS_SENTINEL_MASTER_NAME", "mymaster")
+	t.Setenv("REDIS_SENTINEL_ADDRESSES", "sentinel:65536")
+	// Shorter than the retry interval: entering the loop would return a
+	// deadline error instead of the configuration error.
+	require.ErrorContains(t, runRedisConnectivityCheck(500*time.Millisecond), "invalid port")
+}
+
+func TestCheckRedisConnectivityRetriesUntilReady(t *testing.T) {
+	mr := miniredis.RunT(t)
+	t.Setenv("REDIS_SENTINEL_ENABLED", "false")
+	t.Setenv("REDIS_HOST", mr.Host())
+	t.Setenv("REDIS_PORT", mr.Port())
+	t.Setenv("REDIS_PASSWORD", "")
+	check, err := utils.NewRedisConnectivityCheck()
+	require.NoError(t, err)
+	mr.Close()
+	// Changing the environment after validation must not change later probes.
+	t.Setenv("REDIS_SENTINEL_ENABLED", "invalid")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	attempts := 0
+	err = checkRedisConnectivity(ctx, time.Millisecond, func(ctx context.Context) error {
+		require.NoError(t, ctx.Err())
+		_, bounded := ctx.Deadline()
+		require.True(t, bounded)
+		attempts++
+		probeErr := check(ctx)
+		if attempts == 1 {
+			require.Error(t, probeErr)
+			require.NoError(t, mr.Restart())
+		}
+		return probeErr
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, attempts)
+}
+
+func TestCheckRedisConnectivityRejectsInvalidPassword(t *testing.T) {
+	mr := miniredis.RunT(t)
+	mr.RequireAuth("expected")
+	t.Setenv("REDIS_SENTINEL_ENABLED", "false")
+	t.Setenv("REDIS_HOST", mr.Host())
+	t.Setenv("REDIS_PORT", mr.Port())
+	t.Setenv("REDIS_PASSWORD", "incorrect")
+	require.ErrorContains(t, runRedisConnectivityCheck(time.Second), "WRONGPASS")
+}
+
+func TestCheckRedisConnectivityStops(t *testing.T) {
+	t.Run("cancel during retry", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		attempts := 0
+		err := checkRedisConnectivity(ctx, time.Hour, func(context.Context) error {
+			attempts++
+			cancel()
+			return fmt.Errorf("not ready")
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, 1, attempts)
+	})
+	t.Run("deadline during ping", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		defer cancel()
+		err := checkRedisConnectivity(ctx, time.Hour, func(attemptCtx context.Context) error {
+			<-attemptCtx.Done()
+			return attemptCtx.Err()
+		})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+}
 
 func TestStartGatewayHTTPServerExposesIdleGauge(t *testing.T) {
 	for _, early := range []bool{false, true} {

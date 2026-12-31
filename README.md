@@ -9,7 +9,7 @@
 
 <p align="center">
   <a href="https://aibrix.readthedocs.io/latest/"><b>Documentation</b></a> ·
-  <a href="website/content/blog/en/"><b>Blog</b></a> ·
+  <a href="https://aibrix.github.io/"><b>Blog</b></a> ·
   <a href="https://arxiv.org/abs/2504.03648"><b>White paper</b></a> ·
   <a href="https://x.com/vllm_project"><b>X</b></a> ·
   <a href="https://vllm-dev.slack.com/archives/C08EQ883CSV"><b>Slack</b></a>
@@ -92,18 +92,18 @@ Full guides live at [aibrix.readthedocs.io](https://aibrix.readthedocs.io/latest
 ### Releases
 
 - **[2026-10-09]** [v0.8.0](https://github.com/vllm-project/aibrix/releases/tag/v0.8.0)
-- **[2026-06-16]** [v0.7.0](https://github.com/vllm-project/aibrix/releases/tag/v0.7.0) · [blog](website/content/blog/en/2026-06-16-v0.7.0-release.mdx)
-- **[2026-03-05]** [v0.6.0](https://github.com/vllm-project/aibrix/releases/tag/v0.6.0) · [blog](website/content/blog/en/2026-03-03-v0.6.0-release.mdx)
-- **[2025-11-10]** [v0.5.0](https://github.com/vllm-project/aibrix/releases/tag/v0.5.0) · [blog](website/content/blog/en/2025-11-10-v0.5.0-release.mdx)
+- **[2026-06-16]** [v0.7.0](https://github.com/vllm-project/aibrix/releases/tag/v0.7.0) · [blog](https://aibrix.github.io/posts/2026-06-16-v0.7.0-release/)
+- **[2026-03-05]** [v0.6.0](https://github.com/vllm-project/aibrix/releases/tag/v0.6.0) · [blog](https://aibrix.github.io/posts/2026-03-03-v0.6.0-release/)
+- **[2025-11-10]** [v0.5.0](https://github.com/vllm-project/aibrix/releases/tag/v0.5.0) · [blog](https://aibrix.github.io/posts/2025-11-10-v0.5.0-release/)
 
 <details>
 <summary>Older releases</summary>
 
-- **[2025-08-05]** [v0.4.0](https://github.com/vllm-project/aibrix/releases/tag/v0.4.0) · [blog](website/content/blog/en/2025-08-04-v0.4.0-release.mdx)
-- **[2025-05-21]** [v0.3.0](https://github.com/vllm-project/aibrix/releases/tag/v0.3.0) · [blog](website/content/blog/en/2025-05-21-v0.3.0-release.mdx)
-- **[2025-03-09]** [v0.2.1](https://github.com/vllm-project/aibrix/releases/tag/v0.2.1) adds DeepSeek-R1 full-weight deployment and gateway stability fixes. [Blog](website/content/blog/en/2025-03-10-deepseek-r1.mdx)
-- **[2025-02-19]** [v0.2.0](https://github.com/vllm-project/aibrix/releases/tag/v0.2.0) · [blog](website/content/blog/en/2025-02-05-v0.2.0-release.mdx)
-- **[2024-11-13]** [v0.1.0](https://github.com/vllm-project/aibrix/releases/tag/v0.1.0) · [blog](website/content/blog/en/2024-11-12-v0.1.0-release.mdx)
+- **[2025-08-05]** [v0.4.0](https://github.com/vllm-project/aibrix/releases/tag/v0.4.0) · [blog](https://aibrix.github.io/posts/2025-08-04-v0.4.0-release/)
+- **[2025-05-21]** [v0.3.0](https://github.com/vllm-project/aibrix/releases/tag/v0.3.0) · [blog](https://aibrix.github.io/posts/2025-05-21-v0.3.0-release/)
+- **[2025-03-09]** [v0.2.1](https://github.com/vllm-project/aibrix/releases/tag/v0.2.1) adds DeepSeek-R1 full-weight deployment and gateway stability fixes. [Blog](https://aibrix.github.io/posts/2025-03-10-deepseek-r1/)
+- **[2025-02-19]** [v0.2.0](https://github.com/vllm-project/aibrix/releases/tag/v0.2.0) · [blog](https://aibrix.github.io/posts/2025-02-05-v0.2.0-release/)
+- **[2024-11-13]** [v0.1.0](https://github.com/vllm-project/aibrix/releases/tag/v0.1.0) · [blog](https://aibrix.github.io/posts/2024-11-12-v0.1.0-release/)
 
 </details>
 

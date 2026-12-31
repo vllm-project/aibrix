@@ -20,6 +20,26 @@ please see the [Development Guide](development/README.md) in the `development` d
   As a reviewer, post an approval or a must-fix verdict only when you have made
   that judgment yourself.
 
+### Author self-review
+
+Open your PR as a draft. If an agent opens it for you, first read and
+explicitly approve the proposed changes and PR description.
+
+1. After opening the draft, review the full diff against the target branch
+   using the [review quality guidelines](AGENTS.md#review-quality). For
+   AI-assisted changes, use a fresh review session separate from the one
+   that produced the changes.
+2. Address valid findings, verify the changes, and personally review the
+   final diff. You may update the draft during self-review. The one-push
+   rule applies once external review begins, even on a draft.
+3. Once verification requirements are met, mark the PR ready for review
+   yourself. Do not delegate this step to an agent or request maintainer
+   review before completing self-review.
+
+[Maintainers](website/content/docs/en/community/community.mdx) are exempt from this
+self-review workflow. Existing verification, human authorization, and
+independent review requirements still apply to everyone.
+
 ### 0. Coding Guidelines
 
 Follow the [implementation guidelines](development/README.md#implementation-guidelines)
@@ -98,7 +118,7 @@ automatically exempt: it must identify the real behavior or risk it protects.
 - **Code Review Process**: Your PR will be reviewed by related contributors. Address feedback to improve and finalize your contribution.
   - Answer a reviewer's question before changing code in response to it. A
     question is not a request for a change.
-  - Address each review round in one push, then wait for a reviewer to
+  - Once external review begins, address each round in one push and wait for a reviewer to
     respond before pushing again. One push may cover feedback from several
     reviewers. Fixing CI, or a rebase a reviewer asked for, is the exception.
   - Limit revisions to what the review requested. Propose any further

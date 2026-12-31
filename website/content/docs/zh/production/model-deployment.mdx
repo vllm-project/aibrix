@@ -57,7 +57,7 @@ annotations:
           "routingStrategy": "least-latency"
         },
         "batch": {
-          "routingStrategy": "throughput"
+          "routingStrategy": "load-balance"
         },
         "pd": {
           "routingStrategy": "pd"
@@ -121,7 +121,7 @@ annotations:
           "requestsPerSecond": 100
         },
         "batch": {
-          "routingStrategy": "throughput",
+          "routingStrategy": "load-balance",
           "requestsPerSecond": 20
         }
       }

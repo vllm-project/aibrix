@@ -53,6 +53,7 @@ KV 事件同步严格依赖 remote tokenizer，以保证网关与 vLLM 实例之
 | --- | --- | --- |
 | `AIBRIX_PREFIX_CACHE_KV_EVENT_SYNC_ENABLED` | `false` | 启用 KV 事件同步 |
 | `AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER` | `false` | KV 同步时必须为 `true` |
+| `AIBRIX_PREFIX_CACHE_TOKENIZER_TYPE` | `character` | KV 同步时必须为 `remote` |
 | `AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT` | <ul><li></li></ul> | 所有模型共用的可选固定远程 tokenizer 端点。优先级高于按 pod 自动发现；可将其指向一个 Service，以便在各副本之间负载均衡 tokenize 调用。该配置是全局的：仅当所有模型共用一个 tokenizer 端点时才应设置。 |
 | `AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENGINE` | <ul><li></li></ul> | 可选，固定端点和按模型配置的 Service 端点所使用的 tokenize API， `vllm` 或 `sglang` 。未设置时，使用该模型就绪 Pod 所运行的引擎；没有就绪 Pod 能表明引擎时使用 `vllm` 。 |
 
@@ -132,8 +133,11 @@ SGLang caches a request that sets `cache_salt` apart from requests with another 
    ```bash
    kubectl set env deployment/aibrix-gateway-plugins -n aibrix-system \
      AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER=true \
-     AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT=http://vllm-service:8000
+     AIBRIX_PREFIX_CACHE_TOKENIZER_TYPE=remote
    ```
+
+   此后网关使用该模型的某个就绪 Pod 对请求进行分词。
+
 2. <strong>启用 KV 事件同步</strong>:
 
    ```bash
@@ -160,6 +164,15 @@ SGLang caches a request that sets `cache_salt` apart from requests with another 
            - --kv-events-config
            - '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:5558"}'
    ```
+
+[samples/kv-event-sync](https://github.com/vllm-project/aibrix/tree/main/samples/kv-event-sync) 按上述方式部署两个 vLLM CPU 副本（任意集群均可，包括 Kind），并检查网关是否收到它们的事件。
+
+如果所有模型共用一个专用分词服务，也可以把所有分词请求都发往该服务：
+
+```bash
+kubectl set env deployment/aibrix-gateway-plugins -n aibrix-system \
+  AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT=http://vllm-tokenizer:8000
+```
 
 ### 构建说明 [#build-considerations]
 
@@ -262,8 +275,8 @@ type BlockRemovedEvent struct {
 2. <strong>验证 remote tokenizer</strong>:
 
    ```bash
-   # Must see both enabled
-   kubectl get deployment/aibrix-gateway-plugins -n aibrix-system -o yaml | grep -A2 "REMOTE_TOKENIZER\|KV_EVENT_SYNC"
+   # KV_EVENT_SYNC_ENABLED and USE_REMOTE_TOKENIZER must be true, TOKENIZER_TYPE remote
+   kubectl get deployment/aibrix-gateway-plugins -n aibrix-system -o yaml | grep -A2 "REMOTE_TOKENIZER\|KV_EVENT_SYNC\|TOKENIZER_TYPE"
    ```
 
 ### 事件未发布 [#events-not-publishing]

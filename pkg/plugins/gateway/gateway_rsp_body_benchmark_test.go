@@ -17,6 +17,7 @@ limitations under the License.
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"strconv"
 	"testing"
@@ -28,6 +29,28 @@ import (
 	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/types"
 )
+
+func BenchmarkFragmentedSSELine(b *testing.B) {
+	const chunkSize = 4096
+	prefix, suffix := `data: {"choices":[{"delta":{"content":"`, "\"}}]}\n\n"
+	for _, size := range []int{64, 256, 512} {
+		b.Run(strconv.Itoa(size)+"KiB", func(b *testing.B) {
+			body := append([]byte(prefix), bytes.Repeat([]byte("x"), size*1024-len(prefix)-len(suffix))...)
+			body = append(body, suffix...)
+			b.ReportAllocs()
+			b.SetBytes(int64(len(body)))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				for end := chunkSize; end <= len(body); end += chunkSize {
+					_, _, resp := processStreamingResponse("bench-fragment", body[end-chunkSize:end], end == len(body))
+					if resp != nil {
+						b.Fatal(resp)
+					}
+				}
+			}
+		})
+	}
+}
 
 // BenchmarkHandleResponseBody_SSEStream measures per-stream SSE ResponseBody
 // handling plus protobuf marshaling across 200 chunks (199 intermediate delta

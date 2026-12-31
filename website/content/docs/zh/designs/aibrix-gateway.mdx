@@ -70,7 +70,6 @@ AIBrix 内置一组算法，分别针对不同工作负载模式优化。
 - `least-kv-cache` ：路由到当前 KVCache 占用最小（显存使用最少）的 Pod。
 - `least-utilization` ：路由到综合利用率分数最低的 Pod。
 - `load-balance` ：感知容量的加权最少请求路由。它用每个 Pod 的待处理工作量除以该 Pod 完成输出 token 的速度，因此更快的硬件会获得成比例更多的流量；同时，随着 Pod 的空闲 KVCache 减少，其得分会上升，从而使请求避开缓存即将耗尽的 Pod。得分最低的 Pod 会被选中。关于在混合 GPU 类型上部署同一模型，请参见 [Heterogeneous GPU Inference](/zh/docs/features/model-serving/heterogeneous-gpu/) 。
-- `throughput` ：路由到已处理加权 token 总数最少的 Pod，偏向负载较低的 Pod。
 - `power-of-two` ：应用 power-of-two choices 算法——抽样两个 Pod 并选择更优者。
 
 <strong>感知 KVCache</strong>
