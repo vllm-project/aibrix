@@ -54,27 +54,40 @@ func TestEnvoyStreamedUpstreamErrors(t *testing.T) {
 	t.Run("streamed_request", func(t *testing.T) { runEnvoyStreamedUpstreamErrors(t, streamedRequestConfig) })
 }
 
-func runEnvoyStreamedUpstreamErrors(t *testing.T, editConfig func(string) string) {
-	image := os.Getenv("AIBRIX_ENVOY_TEST_IMAGE")
-	if image == "" && os.Getenv("AIBRIX_ENVOY_TEST_BINARY") == "" {
+func newEnvoyGateway(t *testing.T, opts gateway.ServerOptions) *gateway.Server {
+	t.Helper()
+	if os.Getenv("AIBRIX_ENVOY_TEST_IMAGE") == "" && os.Getenv("AIBRIX_ENVOY_TEST_BINARY") == "" {
 		t.Skip("set AIBRIX_ENVOY_TEST_IMAGE or AIBRIX_ENVOY_TEST_BINARY to run against real Envoy")
 	}
-	processor := &envoyObservedProcessor{}
-	upstream := httptest.NewServer(http.HandlerFunc(processor.serveUpstream))
-	t.Cleanup(upstream.Close)
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "envoy-test", Namespace: "default"},
 		Status: corev1.PodStatus{PodIP: "127.0.0.1", Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
-	processor.gateway = gateway.NewServerWithOptions(nil, nil, nil, gateway.ServerOptions{
-		Cache: cache.NewWithPodsForTest([]*corev1.Pod{pod}, "test-model"), DisableRateLimiting: true,
-	})
-	t.Cleanup(processor.gateway.Shutdown)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	grpcServer := grpc.NewServer()
+	store := cache.NewWithPodsForTest([]*corev1.Pod{pod}, "test-model")
+	t.Cleanup(store.Close)
+	opts.Cache = store
+	opts.DisableRateLimiting = true
+	server := gateway.NewServerWithOptions(nil, nil, nil, opts)
+	t.Cleanup(server.Shutdown)
+	return server
+}
+
+func startEnvoyExchange(t *testing.T, processor extProcPb.ExternalProcessorServer, handler http.HandlerFunc, editConfig func(string) string) string {
+	t.Helper()
+	upstream := httptest.NewServer(handler)
+	t.Cleanup(upstream.Close)
+	ports := newEnvoyPortSet()
+	listener := ports.listen(t)
+	// Leave room for the ext_proc envelope when one chunk fills Envoy's buffer.
+	grpcServer := grpc.NewServer(grpc.MaxRecvMsgSize(gateway.DefaultGRPCMaxMessageSizeBytes))
 	extProcPb.RegisterExternalProcessorServer(grpcServer, processor)
 	go func() { _ = grpcServer.Serve(listener) }()
 	t.Cleanup(grpcServer.Stop)
-	endpoint := startTestEnvoyWithConfig(t, newEnvoyPortSet(), image, listener.Addr().(*net.TCPAddr).Port, upstream.Listener.Addr().(*net.TCPAddr).Port, "", editConfig)
+	return startTestEnvoyWithConfig(t, ports, os.Getenv("AIBRIX_ENVOY_TEST_IMAGE"), listener.Addr().(*net.TCPAddr).Port,
+		upstream.Listener.Addr().(*net.TCPAddr).Port, "", editConfig)
+}
+
+func runEnvoyStreamedUpstreamErrors(t *testing.T, editConfig func(string) string) {
+	processor := &envoyObservedProcessor{gateway: newEnvoyGateway(t, gateway.ServerOptions{})}
+	endpoint := startEnvoyExchange(t, processor, processor.serveUpstream, editConfig)
 	client := &http.Client{Timeout: 8 * time.Second, Transport: &http.Transport{Proxy: nil}}
 	t.Cleanup(client.CloseIdleConnections)
 	const nested = `{"error":{"message":"invalid parameter","type":"invalid_request_error","param":"top_p","code":400}}`

@@ -22,22 +22,15 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptest"
-	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway"
-	"google.golang.org/grpc"
-	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // streamedRequestConfig switches the generated bootstrap to the streamed
@@ -64,43 +57,27 @@ type streamedRequestEnv struct {
 
 func newStreamedRequestEnv(t *testing.T, editConfig func(string) string) *streamedRequestEnv {
 	t.Helper()
-	image := os.Getenv("AIBRIX_ENVOY_TEST_IMAGE")
-	if image == "" && os.Getenv("AIBRIX_ENVOY_TEST_BINARY") == "" {
-		t.Skip("set AIBRIX_ENVOY_TEST_IMAGE or AIBRIX_ENVOY_TEST_BINARY to run against real Envoy")
-	}
 	env := &streamedRequestEnv{client: &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{Proxy: nil}}}
 	t.Cleanup(env.client.CloseIdleConnections)
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		env.upstream.Store(r)
-		env.body.Store(&body)
-		w.Header().Set("Content-Type", "application/json")
-		if reply := env.reply.Load(); reply != nil {
-			w.Header().Set("Content-Length", strconv.Itoa(len(*reply)))
-			_, _ = io.WriteString(w, *reply)
-			return
-		}
-		_, _ = io.WriteString(w, `{"id":"x","model":"test-model","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
-	}))
-	t.Cleanup(upstream.Close)
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "envoy-streamed", Namespace: "default"},
-		Status: corev1.PodStatus{PodIP: "127.0.0.1", Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
-	server := gateway.NewServerWithOptions(nil, nil, nil, gateway.ServerOptions{
-		Cache: cache.NewWithPodsForTest([]*corev1.Pod{pod}, "test-model"), DisableRateLimiting: true, PriorityTier: true,
+	server := newEnvoyGateway(t, gateway.ServerOptions{
+		PriorityTier:     true,
 		InFlightObserver: func(delta int) { env.active.Add(int64(delta)) },
 	})
-	t.Cleanup(server.Shutdown)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	// One chunk can hold everything Envoy may buffer. Without headroom for the
-	// framing, gRPC fails the stream (500) before the gateway can answer 413.
-	grpcServer := grpc.NewServer(grpc.MaxRecvMsgSize(gateway.DefaultGRPCMaxMessageSizeBytes))
-	extProcPb.RegisterExternalProcessorServer(grpcServer, server)
-	go func() { _ = grpcServer.Serve(listener) }()
-	t.Cleanup(grpcServer.Stop)
-	env.endpoint = startTestEnvoyWithConfig(t, newEnvoyPortSet(), image, listener.Addr().(*net.TCPAddr).Port,
-		upstream.Listener.Addr().(*net.TCPAddr).Port, "", editConfig)
+	env.endpoint = startEnvoyExchange(t, server, env.serveUpstream, editConfig)
 	return env
+}
+
+func (env *streamedRequestEnv) serveUpstream(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	env.upstream.Store(r)
+	env.body.Store(&body)
+	w.Header().Set("Content-Type", "application/json")
+	if reply := env.reply.Load(); reply != nil {
+		w.Header().Set("Content-Length", strconv.Itoa(len(*reply)))
+		_, _ = io.WriteString(w, *reply)
+		return
+	}
+	_, _ = io.WriteString(w, `{"id":"x","model":"test-model","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
 }
 
 func sizedChatBody(model string, size int) []byte {
@@ -121,12 +98,11 @@ func sizedChatBody(model string, size int) []byte {
 // announces no Content-Length.
 func (env *streamedRequestEnv) do(t *testing.T, body []byte, chunked bool, headers ...string) (int, string) {
 	t.Helper()
-	var reader io.Reader = bytes.NewReader(body)
-	if chunked {
-		reader = io.MultiReader(reader)
-	}
-	req, err := http.NewRequest(http.MethodPost, env.endpoint+gateway.PathChatCompletions, reader)
+	req, err := http.NewRequest(http.MethodPost, env.endpoint+gateway.PathChatCompletions, bytes.NewReader(body))
 	require.NoError(t, err)
+	if chunked {
+		req.ContentLength = -1
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(gateway.HeaderRoutingStrategy, "random")
 	for i := 0; i < len(headers); i += 2 {
@@ -233,11 +209,12 @@ func TestEnvoyStreamedRequestBody(t *testing.T) {
 func TestEnvoyStreamedRequestHeadersRejection(t *testing.T) {
 	t.Setenv("AIBRIX_AUTH_BEARER_TOKEN", "secret")
 	env := newStreamedRequestEnv(t, streamedRequestConfig)
-	for i := 0; i < 20; i++ {
-		code, got := env.do(t, sizedChatBody("test-model", 1<<20), false)
+	body := sizedChatBody("test-model", 1<<20)
+	for range 20 {
+		code, got := env.do(t, body, false)
 		require.Equal(t, http.StatusUnauthorized, code, got)
 	}
-	code, got := env.do(t, sizedChatBody("test-model", 1<<20), false, "Authorization", "Bearer secret")
+	code, got := env.do(t, body, false, "Authorization", "Bearer secret")
 	require.Equal(t, http.StatusOK, code, got)
 	env.requireDrained(t)
 }

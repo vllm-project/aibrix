@@ -282,6 +282,7 @@ func checkGatewayReferences(t *testing.T, objects []unstructured.Unstructured) m
 	require.Equal(t, proxy.GetNamespace(), objectString(t, gatewayClass.Object, "spec", "parametersRef", "namespace"))
 	checkGatewayServiceReferences(t, objects)
 	trafficPolicy := objectOfKind(t, objects, "ClientTrafficPolicy")
+	require.Equal(t, "4Mi", objectString(t, trafficPolicy.Object, "spec", "http2", "initialStreamWindowSize"))
 	targets, found, err := unstructured.NestedSlice(trafficPolicy.Object, "spec", "targetRefs")
 	require.NoError(t, err)
 	require.True(t, found)
@@ -289,7 +290,7 @@ func checkGatewayReferences(t *testing.T, objects []unstructured.Unstructured) m
 	require.Equal(t, gateway.GetName(), objectString(t, targets[0].(map[string]interface{}), "name"))
 
 	routeNames := map[string]bool{}
-	filterNames := map[string]bool{}
+	requestModes := map[string]string{}
 	for _, object := range objects {
 		if object.GetKind() == "HTTPRoute" {
 			routeNames[object.GetName()] = true
@@ -309,10 +310,10 @@ func checkGatewayReferences(t *testing.T, objects []unstructured.Unstructured) m
 		require.True(t, routeNames[target], "policy %s targets missing route %s", object.GetName(), target)
 		processors, _, err := unstructured.NestedSlice(object.Object, "spec", "extProc")
 		require.NoError(t, err)
-		for i := range processors {
+		for i, processor := range processors {
 			name := fmt.Sprintf("envoy.filters.http.ext_proc/envoyextensionpolicy/%s/%s/extproc/%d",
 				object.GetNamespace(), object.GetName(), i)
-			filterNames[name] = true
+			requestModes[name] = objectString(t, processor.(map[string]interface{}), "processingMode", "request", "body")
 		}
 	}
 
@@ -362,24 +363,26 @@ func checkGatewayReferences(t *testing.T, objects []unstructured.Unstructured) m
 	hosts := patched["virtual_hosts"].([]interface{})
 	routes := hosts[0].(map[string]interface{})["routes"].([]interface{})
 	require.Len(t, routes, 3)
-	usedFilters := map[string]bool{}
+	wantModes := map[string]string{}
 	routeFilters := map[string]map[string]interface{}{}
 	for _, route := range routes {
 		filters, found, err := unstructured.NestedMap(route.(map[string]interface{}), "typed_per_filter_config")
 		require.NoError(t, err)
 		require.True(t, found)
 		require.Len(t, filters, 1)
-		routeFilters[objectString(t, route.(map[string]interface{}), "name")] = filters
+		routeName := objectString(t, route.(map[string]interface{}), "name")
+		routeFilters[routeName] = filters
 		for name := range filters {
-			require.True(t, filterNames[name], "patch enables missing filter %s", name)
-			usedFilters[name] = true
+			wantModes[name] = "Buffered"
+			if routeName == "original_route" {
+				wantModes[name] = "Streamed"
+				require.Contains(t, earlyFilter, `@.name == "`+name+`"`)
+			}
 		}
 	}
-	require.Equal(t, filterNames, usedFilters)
-	require.Len(t, routeFilters["original_route"], 1)
-	for name := range routeFilters["original_route"] {
-		require.Contains(t, earlyFilter, `@.name == "`+name+`"`)
-	}
+	require.Contains(t, routeFilters, "original_route")
+	require.Len(t, wantModes, 3)
+	require.Equal(t, wantModes, requestModes)
 	return routeFilters
 }
 
@@ -512,25 +515,5 @@ func TestKustomizeStreamedRequestBody(t *testing.T) {
 		t.Skip("kubectl not found")
 	}
 	objects := renderKustomize(t, "../../../config/default")
-	client := objectOfKind(t, objects, "ClientTrafficPolicy")
-	require.Equal(t, "4Mi", objectString(t, client.Object, "spec", "http2", "initialStreamWindowSize"))
-
-	const shared = "aibrix-gateway-plugins-extension-policy"
-	modes := map[string]string{}
-	for _, obj := range objects {
-		if obj.GetKind() != "EnvoyExtensionPolicy" {
-			continue
-		}
-		processors, _, err := unstructured.NestedSlice(obj.Object, "spec", "extProc")
-		require.NoError(t, err)
-		if len(processors) == 0 {
-			continue
-		}
-		modes[obj.GetName()] = objectString(t, processors[0].(map[string]interface{}), "processingMode", "request", "body")
-	}
-	require.Equal(t, map[string]string{
-		shared: "Streamed",
-		"aibrix-gateway-plugins-videos-extension-policy":           "Buffered",
-		"aibrix-gateway-plugins-videos-streaming-extension-policy": "Buffered",
-	}, modes)
+	checkDefaultXDSFilters(t, checkGatewayReferences(t, objects))
 }
