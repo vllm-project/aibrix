@@ -45,8 +45,8 @@ func TestLegacyUserRequestLimitIgnored(t *testing.T) {
 	ctx := context.Background()
 	require.NoError(t, mr.Set("aibrix-users/alice", `{"name":"alice","rpm":1}`))
 	server := &Server{
-		redisClient: client,
-		ratelimiter: ratelimiter.NewRedisAccountRateLimiter("aibrix", client, time.Minute),
+		redisClients: utils.NewDirectRedisClients(client),
+		ratelimiter:  ratelimiter.NewRedisAccountRateLimiter("aibrix", client, time.Minute),
 	}
 	req := &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_RequestHeaders{
 		RequestHeaders: &extProcPb.HttpHeaders{Headers: &configPb.HeaderMap{Headers: []*configPb.HeaderValue{
@@ -69,8 +69,8 @@ func TestResolveUserForRequestDefaultsNegativeTPM(t *testing.T) {
 	// SetUser rejects negative limits, so seed the invalid record directly.
 	require.NoError(t, mr.Set("aibrix-users/alice", `{"name":"alice","tpm":-1}`))
 	server := &Server{
-		redisClient: client,
-		ratelimiter: ratelimiter.NewRedisAccountRateLimiter("aibrix", client, time.Minute),
+		redisClients: utils.NewDirectRedisClients(client),
+		ratelimiter:  ratelimiter.NewRedisAccountRateLimiter("aibrix", client, time.Minute),
 	}
 
 	user, resp := server.resolveUserForRequest(context.Background(), "req", "alice")
@@ -97,7 +97,7 @@ func TestResolveUserForRequestTPMErrors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			rl := &mockRateLimiter{}
 			rl.On("Get", mock.Anything, "alice_TPM_CURRENT").Return(tt.usage, tt.err).Once()
-			s := &Server{redisClient: client, ratelimiter: rl}
+			s := &Server{redisClients: utils.NewDirectRedisClients(client), ratelimiter: rl}
 			_, resp := s.resolveUserForRequest(ctx, "req", "alice")
 			imm := resp.GetImmediateResponse()
 			require.NotNil(t, imm)
@@ -368,8 +368,8 @@ func TestDefaultTPMRequiresStreamUsage(t *testing.T) {
 	require.NoError(t, utils.SetUser(ctx, utils.User{Name: "alice"}, client))
 
 	server := &Server{
-		redisClient: client,
-		ratelimiter: ratelimiter.NewRedisAccountRateLimiter("aibrix_default_limits_test", client, time.Minute),
+		redisClients: utils.NewDirectRedisClients(client),
+		ratelimiter:  ratelimiter.NewRedisAccountRateLimiter("aibrix_default_limits_test", client, time.Minute),
 	}
 
 	user, errRes := server.resolveUserForRequest(ctx, "req", "alice")
@@ -504,7 +504,7 @@ func TestNewServerWithOptionsConfiguresRateLimiting(t *testing.T) {
 			})
 			t.Cleanup(server.Shutdown)
 
-			assert.Same(t, redisClient, server.redisClient)
+			assert.Same(t, redisClient, server.redisClients.Shared())
 			assert.Equal(t, tt.disableRateLimiting, server.disableRateLimiting)
 			_, routingAvailable := server.routerManager.Validate("least-request")
 			assert.True(t, routingAvailable)
