@@ -115,7 +115,7 @@ What it is
 
 ``requestsPerSecond`` sets a hard cap on how many requests per second the gateway will forward to a model under one config profile. Requests that exceed the limit are rejected immediately with HTTP ``429 Too Many Requests`` before any routing or inference work is done.
 
-This is a **per-profile** cap (all users combined), distinct from the per-user RPM/TPM limits. Use it to:
+All users of a model profile share this cap. The gateway checks per-user token limits (TPM) separately. Use the profile cap to:
 
 - Protect a model from accidental traffic spikes.
 - Enforce a cost budget (GPU-hours) for a model in a shared cluster.

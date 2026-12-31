@@ -876,7 +876,10 @@ Behavior notes:
 Rate Limiting
 -------------
 
-The gateway supports per-user rate limiting on requests per minute (RPM) and tokens per minute (TPM). Pass the ``user`` header with a unique identifier to enable rate-limit enforcement for that client.
+.. warning::
+    **The gateway no longer enforces per-user requests per minute (RPM).** It ignores the legacy ``rpm`` field and no longer emits RPM response headers. To limit requests across all users of a :doc:`model profile <../../production/model-deployment>`, set ``requestsPerSecond``. If you need per-user request quotas, configure them upstream before upgrading.
+
+With Redis and rate limiting enabled, the gateway checks the tokens per minute (TPM) limit for the user named in the ``user`` header. If ``tpm`` is zero or omitted, the limit is 100,000 TPM. To preserve a limit previously derived from a custom ``rpm``, set ``tpm`` explicitly to the old ``rpm`` value multiplied by 1,000.
 
 Create the user in the metadata service first:
 
@@ -886,7 +889,7 @@ Create the user in the metadata service first:
 
     curl http://localhost:8090/CreateUser \
       -H "Content-Type: application/json" \
-      -d '{"name": "your-user-id", "rpm": 100, "tpm": 1000}'
+      -d '{"name": "your-user-id", "tpm": 1000}'
 
 .. code-block:: bash
 
@@ -901,7 +904,7 @@ Create the user in the metadata service first:
     }'
 
 .. note::
-    If rate limiting is not needed, the ``user`` header can be omitted. To disable user RPM/TPM and model RPS quota enforcement on the gateway, set ``AIBRIX_DISABLE_RATE_LIMITING=true``. See :doc:`../../production/gateway`.
+    If rate limiting is not needed, the ``user`` header can be omitted. To disable user TPM and model RPS quota enforcement on the gateway, set ``AIBRIX_DISABLE_RATE_LIMITING=true``. See :doc:`../../production/gateway`.
 
 
 .. _prometheus-api-access:
@@ -1226,20 +1229,12 @@ Rate Limiting Headers
 
    * - Header Name
      - Description
-   * - ``x-update-rpm``
-     - Indicates the RPM (requests per minute) counter was updated successfully.
    * - ``x-update-tpm``
      - Indicates the TPM (tokens per minute) counter was updated successfully.
-   * - ``x-error-rpm-exceeded``
-     - Signals that the request exceeded the allowed RPM limit.
    * - ``x-error-tpm-exceeded``
      - Signals that the request exceeded the allowed TPM limit.
-   * - ``x-error-incr-rpm``
-     - Error encountered while incrementing the RPM counter.
    * - ``x-error-incr-tpm``
      - Error encountered while incrementing the TPM counter.
-   * - ``x-error-get-rpm``
-     - Error encountered while reading the RPM counter.
    * - ``x-error-get-tpm``
      - Error encountered while reading the TPM counter.
 
@@ -1253,7 +1248,7 @@ Debugging Guidelines
 
 3. **Diagnose streaming issues** — check ``x-error-streaming`` and ``x-error-stream``. If usage statistics are missing from a streaming response, inspect ``x-error-no-stream-options-include-usage``.
 
-4. **Investigate rate limiting** — if a request was rejected, check ``x-error-rpm-exceeded`` or ``x-error-tpm-exceeded``. If counters failed to update, look for ``x-error-incr-rpm`` or ``x-error-incr-tpm``; if they could not be read, ``x-error-get-rpm`` or ``x-error-get-tpm``. Successful updates are indicated by ``x-update-rpm`` and ``x-update-tpm``.
+4. **Investigate rate limiting** — check ``x-error-tpm-exceeded`` for user token limits and ``x-error-model-rps-exceeded`` for model request limits. For token counter failures, check ``x-error-get-tpm`` and ``x-error-incr-tpm``. A successful update sets ``x-update-tpm``.
 
 Check gateway object status
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^

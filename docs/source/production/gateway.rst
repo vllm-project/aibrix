@@ -455,7 +455,7 @@ Disabling Gateway Rate Limiting
 --------------------------------
 
 Set ``AIBRIX_DISABLE_RATE_LIMITING=true`` on the gateway plugin to disable AIBrix user
-RPM/TPM and model RPS quota enforcement. The setting defaults to ``false``. When disabled,
+TPM and model RPS quota enforcement. The setting defaults to ``false``. When disabled,
 the gateway skips AIBrix user lookup and does not use the ``user`` header as routing identity,
 but it forwards the header unchanged.
 

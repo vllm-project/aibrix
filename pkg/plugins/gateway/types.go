@@ -88,14 +88,10 @@ const (
 	// HeaderMockPDFailure injects a failure on the selected mock PD role.
 	HeaderMockPDFailure = HeaderMockPrefix + "fail"
 
-	// RPM & TPM Update Errors
+	// TPM Update Errors
 	HeaderUpdateTPM        = "x-update-tpm"
-	HeaderUpdateRPM        = "x-update-rpm"
-	HeaderErrorRPMExceeded = "x-error-rpm-exceeded"
 	HeaderErrorTPMExceeded = "x-error-tpm-exceeded"
-	HeaderErrorIncrRPM     = "x-error-incr-rpm"
 	HeaderErrorIncrTPM     = "x-error-incr-tpm"
-	HeaderErrorGetRPM      = "x-error-get-rpm"
 	HeaderErrorGetTPM      = "x-error-get-tpm"
 
 	// Model RPS Errors
@@ -106,8 +102,7 @@ const (
 	HeaderErrorReplicaInflightExceeded = "x-error-model-replica-inflight-exceeded"
 
 	// Rate Limiting defaults
-	DefaultRPM           = 100
-	DefaultTPMMultiplier = 1000
+	DefaultTPM = 100_000
 
 	// Envs
 	EnvRoutingAlgorithm = "ROUTING_ALGORITHM"

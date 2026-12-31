@@ -56,15 +56,15 @@ var (
 )
 
 var testUsers = []utils.User{
-	{Name: "user1", Rpm: 100000, Tpm: 1000000},
-	{Name: "user2", Rpm: 100000, Tpm: 1000000},
-	{Name: "user3", Rpm: 100000, Tpm: 1000000},
-	{Name: "user4", Rpm: 100000, Tpm: 1000000},
-	{Name: "user5", Rpm: 100000, Tpm: 1000000},
-	{Name: "user6", Rpm: 100000, Tpm: 1000000},
-	{Name: "user7", Rpm: 100000, Tpm: 1000000},
-	{Name: "user8", Rpm: 100000, Tpm: 1000000},
-	{Name: "user9", Rpm: 100000, Tpm: 1000000},
+	{Name: "user1", Tpm: 1000000},
+	{Name: "user2", Tpm: 1000000},
+	{Name: "user3", Tpm: 1000000},
+	{Name: "user4", Tpm: 1000000},
+	{Name: "user5", Tpm: 1000000},
+	{Name: "user6", Tpm: 1000000},
+	{Name: "user7", Tpm: 1000000},
+	{Name: "user8", Tpm: 1000000},
+	{Name: "user9", Tpm: 1000000},
 }
 
 func TestMain(m *testing.M) {

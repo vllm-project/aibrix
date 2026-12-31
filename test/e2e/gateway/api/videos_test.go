@@ -89,7 +89,6 @@ func TestAsyncVideoLifecycle(t *testing.T) {
 	for _, name := range []string{owner, otherOwner} {
 		require.NoError(t, utils.SetUser(context.Background(), utils.User{
 			Name: name,
-			Rpm:  1000,
 			Tpm:  100000,
 		}, redisClient))
 	}

@@ -1995,12 +1995,29 @@ msgstr "在当前版本中，支持的层级名称是固定的。允许部署按
 msgid "Rate Limiting"
 msgstr "限流"
 
-#: ../../source/features/gateway-routing/gateway-plugins.rst:864
+#: ../../source/features/gateway-routing/gateway-plugins.rst:880
 msgid ""
-"The gateway supports per-user rate limiting on requests per minute (RPM) "
-"and tokens per minute (TPM). Pass the ``user`` header with a unique "
-"identifier to enable rate-limit enforcement for that client."
-msgstr "网关支持按用户的每分钟请求数（RPM）和每分钟 token 数（TPM）限流。传入带唯一标识的 ``user`` 请求头，即可对该客户端启用限流。"
+"**The gateway no longer enforces per-user requests per minute (RPM).** It "
+"ignores the legacy ``rpm`` field and no longer emits RPM response headers."
+" To limit requests across all users of a :doc:`model profile "
+"<../../production/model-deployment>`, set ``requestsPerSecond``. If you "
+"need per-user request quotas, configure them upstream before upgrading."
+msgstr ""
+"**网关不再按用户限制每分钟请求数（RPM）。** 网关会忽略旧版 ``rpm`` 字段，且不再返回 RPM 响应头。若要限制同一 "
+":doc:`模型配置 <../../production/model-deployment>` 下所有用户的请求总量，请设置 "
+"``requestsPerSecond``。如需为每位用户单独限制请求数，请在升级前在上游配置相应的配额。"
+
+#: ../../source/features/gateway-routing/gateway-plugins.rst:882
+msgid ""
+"With Redis and rate limiting enabled, the gateway checks the tokens per "
+"minute (TPM) limit for the user named in the ``user`` header. If ``tpm`` "
+"is zero or omitted, the limit is 100,000 TPM. To preserve a limit "
+"previously derived from a custom ``rpm``, set ``tpm`` explicitly to the "
+"old ``rpm`` value multiplied by 1,000."
+msgstr ""
+"启用 Redis 和限流后，网关会检查 ``user`` 请求头指定用户的每分钟 token 数（TPM）限制。若 ``tpm`` "
+"为零或未设置，默认限额为 100,000 TPM。若要保留原先根据自定义 ``rpm`` 推算出的限额，请将 ``tpm`` 显式设为原 "
+"``rpm`` 值的 1,000 倍。"
 
 #: ../../source/features/gateway-routing/gateway-plugins.rst:866
 msgid "Create the user in the metadata service first:"
@@ -2009,11 +2026,11 @@ msgstr "先在 metadata 服务中创建用户："
 #: ../../source/features/gateway-routing/gateway-plugins.rst:889
 msgid ""
 "If rate limiting is not needed, the ``user`` header can be omitted. To "
-"disable user RPM/TPM and model RPS quota enforcement on the gateway, set "
+"disable user TPM and model RPS quota enforcement on the gateway, set "
 "``AIBRIX_DISABLE_RATE_LIMITING=true``. See "
 ":doc:`../../production/gateway`."
 msgstr ""
-"若不需要限流，可省略 ``user`` 头。要在网关上关闭用户 RPM/TPM 和模型 RPS 配额强制，请设置 "
+"若不需要限流，可省略 ``user`` 头。要在网关上关闭用户 TPM 和模型 RPS 配额强制，请设置 "
 "``AIBRIX_DISABLE_RATE_LIMITING=true``。参见 :doc:`../../production/gateway`。"
 
 #: ../../source/features/gateway-routing/gateway-plugins.rst:895
@@ -2636,14 +2653,6 @@ msgstr "表示流式响应中是否包含用量统计。"
 msgid "Rate Limiting Headers"
 msgstr "限流请求头"
 
-#: ../../source/features/gateway-routing/gateway-plugins.rst:1214
-msgid "``x-update-rpm``"
-msgstr "``x-update-rpm``"
-
-#: ../../source/features/gateway-routing/gateway-plugins.rst:1215
-msgid "Indicates the RPM (requests per minute) counter was updated successfully."
-msgstr "表示 RPM（每分钟请求数）计数器更新成功。"
-
 #: ../../source/features/gateway-routing/gateway-plugins.rst:1216
 msgid "``x-update-tpm``"
 msgstr "``x-update-tpm``"
@@ -2651,14 +2660,6 @@ msgstr "``x-update-tpm``"
 #: ../../source/features/gateway-routing/gateway-plugins.rst:1217
 msgid "Indicates the TPM (tokens per minute) counter was updated successfully."
 msgstr "表示 TPM（每分钟 token 数）计数器更新成功。"
-
-#: ../../source/features/gateway-routing/gateway-plugins.rst:1218
-msgid "``x-error-rpm-exceeded``"
-msgstr "``x-error-rpm-exceeded``"
-
-#: ../../source/features/gateway-routing/gateway-plugins.rst:1219
-msgid "Signals that the request exceeded the allowed RPM limit."
-msgstr "表示请求超出允许的 RPM 限制。"
 
 #: ../../source/features/gateway-routing/gateway-plugins.rst:1220
 msgid "``x-error-tpm-exceeded``"
@@ -2668,14 +2669,6 @@ msgstr "``x-error-tpm-exceeded``"
 msgid "Signals that the request exceeded the allowed TPM limit."
 msgstr "表示请求超出允许的 TPM 限制。"
 
-#: ../../source/features/gateway-routing/gateway-plugins.rst:1222
-msgid "``x-error-incr-rpm``"
-msgstr "``x-error-incr-rpm``"
-
-#: ../../source/features/gateway-routing/gateway-plugins.rst:1223
-msgid "Error encountered while incrementing the RPM counter."
-msgstr "递增 RPM 计数器时出错。"
-
 #: ../../source/features/gateway-routing/gateway-plugins.rst:1224
 msgid "``x-error-incr-tpm``"
 msgstr "``x-error-incr-tpm``"
@@ -2683,14 +2676,6 @@ msgstr "``x-error-incr-tpm``"
 #: ../../source/features/gateway-routing/gateway-plugins.rst:1225
 msgid "Error encountered while incrementing the TPM counter."
 msgstr "递增 TPM 计数器时出错。"
-
-#: ../../source/features/gateway-routing/gateway-plugins.rst:1226
-msgid "``x-error-get-rpm``"
-msgstr "``x-error-get-rpm``"
-
-#: ../../source/features/gateway-routing/gateway-plugins.rst:1227
-msgid "Error encountered while reading the RPM counter."
-msgstr "读取 RPM 计数器时出错。"
 
 #: ../../source/features/gateway-routing/gateway-plugins.rst:1228
 msgid "``x-error-get-tpm``"
@@ -2736,18 +2721,16 @@ msgstr ""
 "**诊断流式问题** — 检查 ``x-error-streaming`` 和 ``x-error-stream`` "
 "。若流式响应缺少用量统计，检查 ``x-error-no-stream-options-include-usage`` 。"
 
-#: ../../source/features/gateway-routing/gateway-plugins.rst:1237
+#: ../../source/features/gateway-routing/gateway-plugins.rst:1251
 msgid ""
-"**Investigate rate limiting** — if a request was rejected, check ``x"
-"-error-rpm-exceeded`` or ``x-error-tpm-exceeded``. If counters failed to "
-"update, look for ``x-error-incr-rpm`` or ``x-error-incr-tpm``; if they "
-"could not be read, ``x-error-get-rpm`` or ``x-error-get-tpm``. Successful"
-" updates are indicated by ``x-update-rpm`` and ``x-update-tpm``."
+"**Investigate rate limiting** — check ``x-error-tpm-exceeded`` for user "
+"token limits and ``x-error-model-rps-exceeded`` for model request limits. "
+"For token counter failures, check ``x-error-get-tpm`` and "
+"``x-error-incr-tpm``. A successful update sets ``x-update-tpm``."
 msgstr ""
-"**排查限流** — 若请求被拒绝，检查 ``x-error-rpm-exceeded`` 或 ``x-error-tpm-exceeded`` "
-"。若计数器更新失败，查看 ``x-error-incr-rpm`` 或 ``x-error-incr-tpm`` ；若无法读取计数器，查看 "
-"``x-error-get-rpm`` 或 ``x-error-get-tpm`` 。更新成功由 ``x"
-"-update-rpm`` 和 ``x-update-tpm`` 表示。"
+"**排查限流** — 检查 ``x-error-tpm-exceeded`` 判断用户是否超出 token 限额，检查 "
+"``x-error-model-rps-exceeded`` 判断模型是否超出请求限额。若 token 计数器读写失败，请检查 "
+"``x-error-get-tpm`` 和 ``x-error-incr-tpm``。更新成功时会设置 ``x-update-tpm``。"
 
 #: ../../source/features/gateway-routing/gateway-plugins.rst:1240
 msgid "Check gateway object status"

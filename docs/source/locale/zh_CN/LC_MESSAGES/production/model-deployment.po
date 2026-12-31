@@ -193,9 +193,9 @@ msgstr ""
 
 #: ../../source/production/model-deployment.rst:118
 msgid ""
-"This is a **per-profile** cap (all users combined), distinct from the "
-"per-user RPM/TPM limits. Use it to:"
-msgstr "这是 **按 profile** 的上限（所有用户合计），不同于按用户的 RPM/TPM 限制。可用于："
+"All users of a model profile share this cap. The gateway checks per-user "
+"token limits (TPM) separately. Use the profile cap to:"
+msgstr "同一模型 profile 的所有用户共享此上限。网关会单独检查每位用户的 token 限额（TPM）。可使用 profile 上限来："
 
 #: ../../source/production/model-deployment.rst:120
 msgid "Protect a model from accidental traffic spikes."
