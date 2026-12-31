@@ -42,6 +42,7 @@ import (
 	"k8s.io/klog/v2"
 
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	"github.com/redis/go-redis/v9"
 	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/cache/discovery"
 	"github.com/vllm-project/aibrix/pkg/constants"
@@ -217,6 +218,11 @@ func checkRedisConnectivity(ctx context.Context, retryInterval time.Duration, ch
 		if err == nil {
 			return nil
 		}
+		if redis.HasErrorPrefix(err, "WRONGPASS") ||
+			redis.HasErrorPrefix(err, "NOAUTH") ||
+			redis.HasErrorPrefix(err, "NOPERM") {
+			return err
+		}
 		klog.Infof("Waiting for Redis: %v", err)
 		timer := time.NewTimer(retryInterval)
 		select {
@@ -239,7 +245,11 @@ func runRedisConnectivityCheck(timeout time.Duration) error {
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	return checkRedisConnectivity(ctx, 2*time.Second, utils.CheckRedisConnectivity)
+	check, err := utils.NewRedisConnectivityCheck()
+	if err != nil {
+		return err
+	}
+	return checkRedisConnectivity(ctx, 2*time.Second, check)
 }
 
 func checkRedisConnectivityOrExit(timeout time.Duration) {

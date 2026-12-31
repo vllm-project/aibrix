@@ -133,13 +133,25 @@ func NormalizeRedisClients(client *redis.Client, clients *RedisClients) (*RedisC
 // CheckRedisConnectivity checks the configured master and releases its pool.
 // Unlike GetRedisClient, it honors cancellation and reports configuration errors.
 func CheckRedisConnectivity(ctx context.Context) error {
-	factory, err := newRedisClientFactoryFromEnv()
+	check, err := NewRedisConnectivityCheck()
 	if err != nil {
 		return err
 	}
-	client := factory(&RedisClientSettings{MaxRetries: -1, ContextTimeoutEnabled: true})
-	defer func() { _ = client.Close() }()
-	return client.Ping(ctx).Err()
+	return check(ctx)
+}
+
+// NewRedisConnectivityCheck validates startup configuration without dialing.
+// Each probe uses the same settings and closes its own pool before returning.
+func NewRedisConnectivityCheck() (func(context.Context) error, error) {
+	factory, err := newRedisClientFactoryFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context) error {
+		client := factory(&RedisClientSettings{MaxRetries: -1, ContextTimeoutEnabled: true})
+		defer func() { _ = client.Close() }()
+		return client.Ping(ctx).Err()
+	}, nil
 }
 
 func redisAddress(host, port string) string {

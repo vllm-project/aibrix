@@ -29,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
@@ -36,6 +37,7 @@ import (
 	"github.com/vllm-project/aibrix/pkg/cache/discovery"
 	"github.com/vllm-project/aibrix/pkg/metrics"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway"
+	"github.com/vllm-project/aibrix/pkg/utils"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -61,20 +63,53 @@ func TestResolveGatewayHTTPAddress(t *testing.T) {
 	}
 }
 
+func TestCheckRedisConnectivityInvalidSentinelPort(t *testing.T) {
+	t.Setenv("REDIS_SENTINEL_ENABLED", "true")
+	t.Setenv("REDIS_SENTINEL_MASTER_NAME", "mymaster")
+	t.Setenv("REDIS_SENTINEL_ADDRESSES", "sentinel:65536")
+	// Shorter than the retry interval: entering the loop would return a
+	// deadline error instead of the configuration error.
+	require.ErrorContains(t, runRedisConnectivityCheck(500*time.Millisecond), "invalid port")
+}
+
 func TestCheckRedisConnectivityRetriesUntilReady(t *testing.T) {
+	mr := miniredis.RunT(t)
+	t.Setenv("REDIS_SENTINEL_ENABLED", "false")
+	t.Setenv("REDIS_HOST", mr.Host())
+	t.Setenv("REDIS_PORT", mr.Port())
+	t.Setenv("REDIS_PASSWORD", "")
+	check, err := utils.NewRedisConnectivityCheck()
+	require.NoError(t, err)
+	mr.Close()
+	// Changing the environment after validation must not change later probes.
+	t.Setenv("REDIS_SENTINEL_ENABLED", "invalid")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
 	attempts := 0
-	err := checkRedisConnectivity(context.Background(), time.Millisecond, func(ctx context.Context) error {
+	err = checkRedisConnectivity(ctx, time.Millisecond, func(ctx context.Context) error {
 		require.NoError(t, ctx.Err())
 		_, bounded := ctx.Deadline()
 		require.True(t, bounded)
 		attempts++
-		if attempts < 3 {
-			return fmt.Errorf("master unavailable")
+		probeErr := check(ctx)
+		if attempts == 1 {
+			require.Error(t, probeErr)
+			require.NoError(t, mr.Restart())
 		}
-		return nil
+		return probeErr
 	})
 	require.NoError(t, err)
-	require.Equal(t, 3, attempts)
+	require.Equal(t, 2, attempts)
+}
+
+func TestCheckRedisConnectivityRejectsInvalidPassword(t *testing.T) {
+	mr := miniredis.RunT(t)
+	mr.RequireAuth("expected")
+	t.Setenv("REDIS_SENTINEL_ENABLED", "false")
+	t.Setenv("REDIS_HOST", mr.Host())
+	t.Setenv("REDIS_PORT", mr.Port())
+	t.Setenv("REDIS_PASSWORD", "incorrect")
+	require.ErrorContains(t, runRedisConnectivityCheck(time.Second), "WRONGPASS")
 }
 
 func TestCheckRedisConnectivityStops(t *testing.T) {

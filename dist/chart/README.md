@@ -489,9 +489,11 @@ Sentinel mode requires a gateway image built with Sentinel support and the
 `--check-redis` flag. Build and publish that image, then update
 `gatewayPlugin.container.image.tag` before upgrading. The initContainer uses
 the same image and Redis settings as the gateway to discover and PING the
-master, without Kubernetes discovery or a shell. The check retries in the same
-process every two seconds after a failed attempt (each PING is bounded to ten
-seconds). It waits indefinitely by default; `--check-redis-timeout=60s` sets an
+master, without Kubernetes discovery or a shell. It validates Sentinel settings
+once before dialing: an invalid port such as `sentinel:65536` exits nonzero
+without retrying. When Redis is temporarily unavailable, it retries every two
+seconds (each PING is bounded to ten seconds). By default there is no overall
+deadline for these retries; `--check-redis-timeout=60s` sets an
 overall limit and exits nonzero on expiry. SIGINT/SIGTERM cancel the check.
 Direct mode keeps the BusyBox check.
 
@@ -501,6 +503,12 @@ pool name and previous and current addresses; initial connections log at verbosi
 These logs can help confirm that individual pools reconnect after a switch.
 Requests depending on Redis can still fail during the failover
 window; Sentinel does not guarantee zero data loss with asynchronous replication.
+If a gateway cannot complete the Redis admission check, it falls back to its
+local running-request count. While Redis is unavailable, multiple gateways can
+therefore admit requests to the same backend beyond its configured
+`requestsInflight` limit. Treat this limit as best effort during an outage,
+not as a hard global cap.
+
 This change does not migrate user records or configure Redis persistence.
 Back up and restore required records into the new cluster before switching.
 
