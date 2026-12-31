@@ -83,8 +83,9 @@ type prefixCachePrebleRouter struct {
 	// podKeys is the pod set last applied by syncPodSet.
 	podKeys map[string]struct{}
 
-	// startOnce starts the eviction loop on the first Route call, so routers
-	// that never serve a Preble request run no background goroutine.
+	// startOnce starts the eviction loop on the first request served through
+	// any entry point (Route, ScoreAll or PostRouteUpdate), so routers that
+	// never serve a Preble request run no background goroutine.
 	startOnce sync.Once
 	// loopStarts counts eviction loop launches; tests use it to check the loop
 	// starts lazily and only once.
@@ -523,11 +524,20 @@ func collectMatchedReadyPods(modelPods map[string]time.Time, readyPodsByKey map[
 	return matchedPods, matchedPodKeys
 }
 
-func (p *prefixCachePrebleRouter) Route(ctx *types.RoutingContext, readyPodList types.PodList) (string, error) {
+// startMaintenanceLoop starts the eviction loop the first time the router
+// serves a request. Route, ScoreAll and PostRouteUpdate all call it: the
+// default auto-blend and the single-pod shortcut reach Preble only through
+// ScoreAll and PostRouteUpdate, and without the loop expired load history and
+// prefix nodes are never evicted.
+func (p *prefixCachePrebleRouter) startMaintenanceLoop() {
 	p.startOnce.Do(func() {
 		p.loopStarts.Add(1)
 		go p.evictionLoop()
 	})
+}
+
+func (p *prefixCachePrebleRouter) Route(ctx *types.RoutingContext, readyPodList types.PodList) (string, error) {
+	p.startMaintenanceLoop()
 
 	readyPods := readyPodList.All()
 
@@ -633,6 +643,8 @@ func (p *prefixCachePrebleRouter) Route(ctx *types.RoutingContext, readyPodList 
 }
 
 func (p *prefixCachePrebleRouter) PostRouteUpdate(ctx *types.RoutingContext, readyPodList types.PodList, targetPod *v1.Pod) error {
+	p.startMaintenanceLoop()
+
 	tokens, err := utils.TokenizeInputText(ctx.PrefixText())
 	if err != nil {
 		return err
@@ -649,6 +661,8 @@ func (p *prefixCachePrebleRouter) PostRouteUpdate(ctx *types.RoutingContext, rea
 // ScoreAll traverses the prefix cache tree to find pods holding matching KV-cache blocks.
 // It assigns scores based on the match ratio and depth, allowing the multi-strategy aggregator to factor in data locality.
 func (p *prefixCachePrebleRouter) ScoreAll(ctx *types.RoutingContext, readyPodList types.PodList) ([]float64, []bool, error) {
+	p.startMaintenanceLoop()
+
 	readyPods := readyPodList.All()
 	scores := make([]float64, len(readyPods))
 	scored := make([]bool, len(readyPods))

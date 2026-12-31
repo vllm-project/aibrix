@@ -792,3 +792,66 @@ func TestPrebleEvictionLoopStartsLazily(t *testing.T) {
 	}
 	assert.Zero(t, unused.(*prefixCachePrebleRouter).loopStarts.Load(), "the unused router stays idle")
 }
+
+// TestPrebleBlendedStartsMaintenance checks that prefix-cache-preble starts its
+// maintenance loop when it is driven the way the default auto-blend and the
+// single-pod shortcut drive it: ScoreAll to score candidates, then
+// PostRouteUpdate to record the chosen pod, without ever calling Route.
+func TestPrebleBlendedStartsMaintenance(t *testing.T) {
+	podA := newPod("pod-a", "10.0.0.1", true, nil)
+	podB := newPod("pod-b", "10.0.0.2", true, nil)
+	pods := newMockPodList([]*v1.Pod{podA, podB}, nil)
+	cache.InitWithPods(cache.InitForTest(), pods.All(), "m")
+
+	router, err := NewPrefixCachePrebleRouter()
+	require.NoError(t, err)
+	r := router.(*prefixCachePrebleRouter)
+	r.histogram.windowDuration = 50 * time.Millisecond
+
+	ctx := createTestRoutingContext("m", prebleSharedPrompt, "seed")
+	t.Cleanup(ctx.Delete)
+
+	_, _, err = r.ScoreAll(ctx, pods)
+	require.NoError(t, err)
+	require.NoError(t, r.PostRouteUpdate(ctx, pods, podA))
+	require.Equal(t, 1, r.histogram.getPodLoad(podA))
+
+	deadline := time.Now().Add(2*evictionLoopInterval + 250*time.Millisecond)
+	for time.Now().Before(deadline) && r.histogram.getPodLoad(podA) > 0 {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if load := r.histogram.getPodLoad(podA); load != 0 {
+		r.maintain()
+		t.Fatalf("after two eviction intervals: loops=%d, window=%v, pod load=%d (want 0), after manual maintenance=%d",
+			r.loopStarts.Load(), r.histogram.windowDuration, load, r.histogram.getPodLoad(podA))
+	}
+	assert.Equal(t, int32(1), r.loopStarts.Load(), "blended routing starts exactly one maintenance loop")
+}
+
+// TestPrebleScoreAllAndPostRouteUpdateStartLoopOnce checks that each entry point
+// that bypasses Route starts the maintenance loop, and that together they start
+// it only once.
+func TestPrebleScoreAllAndPostRouteUpdateStartLoopOnce(t *testing.T) {
+	podA := newPod("pod-a", "10.0.0.1", true, nil)
+	pods := newMockPodList([]*v1.Pod{podA}, nil)
+	cache.InitWithPods(cache.InitForTest(), pods.All(), "m")
+
+	scoreOnlyRouter, err := NewPrefixCachePrebleRouter()
+	require.NoError(t, err)
+	scoreOnly := scoreOnlyRouter.(*prefixCachePrebleRouter)
+	_, _, err = scoreOnly.ScoreAll(createTestRoutingContext("m", prebleSharedPrompt, "score"), pods)
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), scoreOnly.loopStarts.Load(), "ScoreAll starts the maintenance loop")
+
+	updateOnlyRouter, err := NewPrefixCachePrebleRouter()
+	require.NoError(t, err)
+	updateOnly := updateOnlyRouter.(*prefixCachePrebleRouter)
+	require.NoError(t, updateOnly.PostRouteUpdate(createTestRoutingContext("m", prebleSharedPrompt, "update"), pods, podA))
+	assert.Equal(t, int32(1), updateOnly.loopStarts.Load(), "PostRouteUpdate starts the maintenance loop")
+
+	both := updateOnly
+	_, _, err = both.ScoreAll(createTestRoutingContext("m", prebleSharedPrompt, "score-again"), pods)
+	require.NoError(t, err)
+	_, _ = both.Route(createTestRoutingContext("m", prebleSharedPrompt, "route"), pods)
+	assert.Equal(t, int32(1), both.loopStarts.Load(), "later calls through any entry point start no second loop")
+}
