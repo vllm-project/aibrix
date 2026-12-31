@@ -28,6 +28,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -947,6 +948,30 @@ func testHandleRecvErrorCanceled(t *testing.T, completed bool, wantMetric, wantS
 	assert.Equal(t, wantStatus, counters()[0].labels["status"])
 	assert.Equal(t, wantCode, counters()[0].labels["status_code"])
 	mc.AssertExpectations(t)
+}
+
+func TestRoutingStart(t *testing.T) {
+	entry := time.Now()
+	ingress := entry.Add(-125 * time.Millisecond)
+	stamp := func(t time.Time) string { return strconv.FormatInt(t.UnixNano(), 10) }
+	const key = "x-aibrix-request-start-ns"
+	for _, tc := range []struct {
+		name   string
+		values []string
+		want   time.Time
+	}{
+		{"envoy", []string{stamp(ingress)}, ingress},
+		{"missing", nil, entry},
+		{"malformed", []string{"bad"}, entry},
+		{"duplicate", []string{stamp(ingress), stamp(ingress)}, entry},
+		{"future", []string{stamp(entry.Add(time.Second))}, entry},
+		{"stale", []string{stamp(entry.Add(-11 * time.Minute))}, entry},
+	} {
+		ctx := metadata.NewIncomingContext(context.Background(), metadata.MD{key: tc.values})
+		if got := routingStart(ctx, entry); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
 }
 
 func TestNewServerWithOptionsUsesInjectedCache(t *testing.T) {
