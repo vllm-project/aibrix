@@ -80,7 +80,7 @@ Config profiles let a single model deployment serve multiple traffic classes wit
               "routingStrategy": "least-latency"
             },
             "batch": {
-              "routingStrategy": "throughput"
+              "routingStrategy": "load-balance"
             },
             "pd": {
               "routingStrategy": "pd"
@@ -153,7 +153,7 @@ To apply different limits per traffic class, set it per profile:
               "requestsPerSecond": 100
             },
             "batch": {
-              "routingStrategy": "throughput",
+              "routingStrategy": "load-balance",
               "requestsPerSecond": 20
             }
           }

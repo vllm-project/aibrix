@@ -27,7 +27,6 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
-	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/cache/discovery"
 )
 
@@ -98,12 +97,12 @@ var _ = Describe("Gateway discovery watch progress", Ordered, Label("gateway", "
 		client, err := kubernetes.NewForConfig(cfg)
 		Expect(err).NotTo(HaveOccurred())
 		supported, serverVersion = minorAtLeast131(client)
-		checker, err := cache.NewDiscoveryChecker(cache.DiscoveryCheckOptions{
+		checker, err := discovery.NewChecker(discovery.CheckOptions{
 			Interval:             interval,
 			UnreachableThreshold: threshold,
-			Reachability:         cache.PodListReachability(client),
+			Reachability:         discovery.PodListReachability(client),
 			// The gateway's own gate: one /version read.
-			WatchResourceVersion: cache.KubernetesWatchProgress(cfg, provider, interval/2),
+			WatchResourceVersion: discovery.KubernetesWatchProgress(cfg, provider, interval/2),
 		})
 		Expect(err).NotTo(HaveOccurred())
 		reg := prometheus.NewRegistry()

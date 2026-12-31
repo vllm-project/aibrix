@@ -88,7 +88,7 @@ gpuOptimizer:
   imagePullSecrets: []
   container:
     image:
-      repository: aibrix-public-release-cn-beijing.cr.volces.com/aibrix/runtime
+      repository: aibrix-public-release-cn-beijing.cr.volces.com/aibrix/metadata-service
       tag: v0.8.0
       imagePullPolicy: IfNotPresent
     resources:

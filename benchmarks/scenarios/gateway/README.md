@@ -57,8 +57,6 @@ OUTPUT_FILE=http-route.jsonl locust -f benchmark.py --host http://localhost:8888
 OUTPUT_FILE=random.jsonl ROUTING_STRATEGY=random locust -f benchmark.py --host http://localhost:8888 --headless --users 30 --spawn-rate 0.08 --run-time 10m --csv benchmark_gateway_random.csv --csv-full-history --logfile benchmark_gateway_random.log
 
 OUTPUT_FILE=least-request.jsonl ROUTING_STRATEGY=least-request locust -f benchmark.py --host http://localhost:8888 --headless --users 30 --spawn-rate 0.08 --run-time 10m --csv benchmark_gateway_least_request.csv --csv-full-history --logfile benchmark_gateway_least_request.log
-
-OUTPUT_FILE=throughput.jsonl ROUTING_STRATEGY=throughput locust -f benchmark.py --host http://localhost:8888 --headless --users 30 --spawn-rate 0.08 --run-time 10m --csv benchmark_gateway_throughput.csv --csv-full-history --logfile benchmark_gateway_throughput.log
 ```
 
 ## Local Testing
@@ -123,13 +121,4 @@ python client.py \
 --num-prompts 2000 \
 --interval 0.05 \
 --output-file-path "least-request-v2.jsonl"
-```
-
-```bash
-python client.py \
---dataset-path "/tmp/ShareGPT_V3_unfiltered_cleaned_split.json" \
---endpoint "http://localhost:8888" \
---num-prompts 2000 \
---interval 0.05 \
---output-file-path "throughput-v2.jsonl"
 ```

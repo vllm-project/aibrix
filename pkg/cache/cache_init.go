@@ -79,7 +79,7 @@ type InitOptions struct {
 	ModelListMaxAge time.Duration
 
 	// DiscoveryCheckInterval enables the gateway's periodic discovery check
-	// (see DiscoveryChecker) when positive. It applies only to Kubernetes
+	// (see discovery.Checker) when positive. It applies only to Kubernetes
 	// discovery; standalone mode has no API server to check.
 	DiscoveryCheckInterval time.Duration
 
@@ -634,7 +634,7 @@ func initMetricsCache(store *Store, stopCh <-chan struct{}) {
 // discovery and returns it, or returns nil when the check is disabled or there
 // is no API server to check. Its metrics are registered only when it starts.
 func startDiscoveryChecker(store *Store, config *rest.Config, provider discovery.Provider, opts InitOptions,
-	reg prometheus.Registerer, stopCh <-chan struct{}) *DiscoveryChecker {
+	reg prometheus.Registerer, stopCh <-chan struct{}) *discovery.Checker {
 	if opts.DiscoveryCheckInterval <= 0 {
 		return nil
 	}
@@ -648,17 +648,17 @@ func startDiscoveryChecker(store *Store, config *rest.Config, provider discovery
 		klog.ErrorS(err, "Discovery check disabled: cannot create a Kubernetes client")
 		return nil
 	}
-	checkOpts := DiscoveryCheckOptions{
+	checkOpts := discovery.CheckOptions{
 		Interval:             opts.DiscoveryCheckInterval,
 		UnreachableThreshold: opts.DiscoveryUnreachableThreshold,
-		Reachability:         PodListReachability(client),
+		Reachability:         discovery.PodListReachability(client),
 		// Read once, before Run, bounded like a reachability check.
-		WatchResourceVersion: KubernetesWatchProgress(config, kubernetesProvider, opts.DiscoveryCheckInterval/2),
+		WatchResourceVersion: discovery.KubernetesWatchProgress(config, kubernetesProvider, opts.DiscoveryCheckInterval/2),
 	}
 	if health := store.modelListHealth; health != nil {
 		checkOpts.Consistency = health
 	}
-	checker, err := NewDiscoveryChecker(checkOpts)
+	checker, err := discovery.NewChecker(checkOpts)
 	if err != nil {
 		klog.ErrorS(err, "Discovery check disabled")
 		return nil

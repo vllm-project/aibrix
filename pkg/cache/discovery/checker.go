@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package cache
+package discovery
 
 import (
 	"context"
@@ -32,20 +32,19 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
 
-	"github.com/vllm-project/aibrix/pkg/cache/discovery"
 	"github.com/vllm-project/aibrix/pkg/constants"
 )
 
 // Values of the check label of aibrix_gateway_discovery_verification_failures_total.
 const (
-	// DiscoveryCheckReachability is a one-item consistent LIST of Pods. It
+	// CheckReachability is a one-item consistent LIST of Pods. It
 	// proves the API server answers this replica, not that the informer watch
 	// is still delivering events. It alone drives aibrix_gateway_discovery_unreachable.
-	DiscoveryCheckReachability = "reachability"
-	// DiscoveryCheckConsistency compares the cached Pods and ModelAdapters
-	// with a full LIST (see discovery.ModelListHealth). It runs only when
+	CheckReachability = "reachability"
+	// CheckConsistency compares the cached Pods and ModelAdapters
+	// with a full LIST (see ModelListHealth). It runs only when
 	// --model-list-discovery-max-age is set, and is reported separately.
-	DiscoveryCheckConsistency = "consistency"
+	CheckConsistency = "consistency"
 )
 
 // discoveryConsistencyMaxBackoff caps the wait between consistency checks
@@ -54,10 +53,10 @@ const (
 const discoveryConsistencyMaxBackoff = 5 * time.Minute
 
 // ConsistencyVerifier is the model-list verification the consistency check
-// drives. discovery.ModelListHealth implements it.
+// drives. ModelListHealth implements it.
 type ConsistencyVerifier interface {
 	// EnsureVerified returns nil when the cache matches (possibly reusing a
-	// fresh proof, with no request), discovery.ErrModelListVerificationDeferred
+	// fresh proof, with no request), ErrModelListVerificationDeferred
 	// during a recent failure's retry delay (no request), and any other error
 	// when a verification ran and failed.
 	EnsureVerified(ctx context.Context) error
@@ -74,8 +73,8 @@ const (
 	consistencyDeferred                    // no request: a recent failure's retry delay
 )
 
-// DiscoveryCheckOptions configures a DiscoveryChecker.
-type DiscoveryCheckOptions struct {
+// CheckOptions configures a Checker.
+type CheckOptions struct {
 	// Interval between reachability checks. Each one is bounded by half of
 	// it, so a slow check ends before the next one is due.
 	Interval time.Duration
@@ -98,12 +97,12 @@ type DiscoveryCheckOptions struct {
 	WatchResourceVersion func() string
 }
 
-// DiscoveryChecker verifies, on a ticker and independently of informer
+// Checker verifies, on a ticker and independently of informer
 // events, that this replica can still read from the Kubernetes API server.
 // A replica that cannot keeps routing on its last Pod list without any other
 // signal: client-go retries the watch inside ListAndWatch and logs it only at
 // V(4), and the gRPC health status is never re-evaluated after startup.
-type DiscoveryChecker struct {
+type Checker struct {
 	interval     time.Duration
 	timeout      time.Duration
 	threshold    time.Duration
@@ -151,9 +150,9 @@ type DiscoveryChecker struct {
 	watchProgressSupported prometheus.GaugeFunc
 }
 
-// NewDiscoveryChecker returns a checker whose last success is now, because it
+// NewChecker returns a checker whose last success is now, because it
 // is created after the informers have synced. Call Register, then Run.
-func NewDiscoveryChecker(opts DiscoveryCheckOptions) (*DiscoveryChecker, error) {
+func NewChecker(opts CheckOptions) (*Checker, error) {
 	if opts.Interval <= 0 {
 		return nil, errors.New("discovery check interval must be positive")
 	}
@@ -166,7 +165,7 @@ func NewDiscoveryChecker(opts DiscoveryCheckOptions) (*DiscoveryChecker, error) 
 	if opts.Reachability == nil {
 		return nil, errors.New("discovery reachability check is required")
 	}
-	c := &DiscoveryChecker{
+	c := &Checker{
 		interval:     opts.Interval,
 		timeout:      opts.Interval / 2,
 		threshold:    opts.UnreachableThreshold,
@@ -190,7 +189,7 @@ func NewDiscoveryChecker(opts DiscoveryCheckOptions) (*DiscoveryChecker, error) 
 		Name:      "gateway_discovery_verification_failures_total",
 		Help:      "Failed discovery checks of this gateway replica against the Kubernetes API server, by check (reachability: a one-item Pod LIST; consistency: the cached Pods and ModelAdapters against a full LIST, only with --model-list-discovery-max-age)",
 	}, []string{"check"})
-	c.failures.WithLabelValues(DiscoveryCheckReachability)
+	c.failures.WithLabelValues(CheckReachability)
 	c.age = prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Subsystem: constants.AibrixSubsystemName,
 		Name:      "gateway_discovery_reachability_age_seconds",
@@ -207,7 +206,7 @@ func NewDiscoveryChecker(opts DiscoveryCheckOptions) (*DiscoveryChecker, error) 
 		return 0
 	})
 	if c.consistency != nil {
-		c.failures.WithLabelValues(DiscoveryCheckConsistency)
+		c.failures.WithLabelValues(CheckConsistency)
 		c.consistencyAge = prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 			Subsystem: constants.AibrixSubsystemName,
 			Name:      "gateway_discovery_consistency_last_verified_age_seconds",
@@ -237,7 +236,7 @@ func NewDiscoveryChecker(opts DiscoveryCheckOptions) (*DiscoveryChecker, error) 
 }
 
 // Register adds the checker's metrics to reg.
-func (c *DiscoveryChecker) Register(reg prometheus.Registerer) error {
+func (c *Checker) Register(reg prometheus.Registerer) error {
 	collectors := []prometheus.Collector{c.failures, c.age, c.unreachable, c.watchProgressSupported}
 	if c.consistencyAge != nil {
 		collectors = append(collectors, c.consistencyAge)
@@ -254,7 +253,7 @@ func (c *DiscoveryChecker) Register(reg prometheus.Registerer) error {
 }
 
 // ReachabilityAge is the time since the reachability check last succeeded.
-func (c *DiscoveryChecker) ReachabilityAge() time.Duration {
+func (c *Checker) ReachabilityAge() time.Duration {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.now().Sub(c.lastVerified)
@@ -262,7 +261,7 @@ func (c *DiscoveryChecker) ReachabilityAge() time.Duration {
 
 // ConsistencyAge is the time since the cache last matched a full LIST, read
 // from the verifier so a reused proof does not count as a new match.
-func (c *DiscoveryChecker) ConsistencyAge() time.Duration {
+func (c *Checker) ConsistencyAge() time.Duration {
 	if c.consistency == nil {
 		return 0
 	}
@@ -279,7 +278,7 @@ func (c *DiscoveryChecker) ConsistencyAge() time.Duration {
 // WatchProgressAge is the time since a sample first saw the current Pod watch
 // resource version, or since the checker started if none has changed. It is 0
 // without a WatchResourceVersion source.
-func (c *DiscoveryChecker) WatchProgressAge() time.Duration {
+func (c *Checker) WatchProgressAge() time.Duration {
 	if c.watchRV == nil {
 		return 0
 	}
@@ -290,7 +289,7 @@ func (c *DiscoveryChecker) WatchProgressAge() time.Duration {
 
 // SampleWatchProgress reads the Pod watch resource version and restarts the
 // watch progress age if it moved. Run calls it once per interval.
-func (c *DiscoveryChecker) SampleWatchProgress() {
+func (c *Checker) SampleWatchProgress() {
 	if c.watchRV == nil {
 		return
 	}
@@ -310,7 +309,7 @@ func (c *DiscoveryChecker) SampleWatchProgress() {
 // watch progress and consistency ages instead. It depends on reachability
 // alone: the consistency check is exact, so churn during its LIST can fail it
 // on a healthy replica.
-func (c *DiscoveryChecker) Unreachable() bool {
+func (c *Checker) Unreachable() bool {
 	return c.ReachabilityAge() >= c.threshold
 }
 
@@ -318,7 +317,7 @@ func (c *DiscoveryChecker) Unreachable() bool {
 // consistency check, if enabled, on its own goroutine. Reachability checks run
 // one at a time and each ends within half the interval, so a check never
 // overlaps the next tick, and a slow full LIST cannot delay them.
-func (c *DiscoveryChecker) Run(stopCh <-chan struct{}) {
+func (c *Checker) Run(stopCh <-chan struct{}) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
@@ -380,7 +379,7 @@ func waitOrWake(ctx context.Context, d time.Duration, wake <-chan struct{}) wait
 // interval plus jitter, rather than running a LIST at once: the informers are
 // usually still re-listing then, so an immediate check would mostly fail, and
 // every replica would send it together.
-func (c *DiscoveryChecker) runConsistency(ctx context.Context) {
+func (c *Checker) runConsistency(ctx context.Context) {
 	wait := c.interval
 	for {
 		switch c.wait(ctx, wait, c.reconnected) {
@@ -401,7 +400,7 @@ func (c *DiscoveryChecker) runConsistency(ctx context.Context) {
 
 // CheckOnce runs the reachability check under a deadline of half the interval
 // and returns whether it succeeded.
-func (c *DiscoveryChecker) CheckOnce(ctx context.Context) bool {
+func (c *Checker) CheckOnce(ctx context.Context) bool {
 	started := c.now()
 	checkCtx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
@@ -426,7 +425,7 @@ func (c *DiscoveryChecker) CheckOnce(ctx context.Context) bool {
 	}
 	c.mu.Unlock()
 	if err != nil {
-		c.recordFailure(ctx, DiscoveryCheckReachability, err)
+		c.recordFailure(ctx, CheckReachability, err)
 	}
 	if firstFailure {
 		c.logFirstFailure(err)
@@ -446,7 +445,7 @@ func (c *DiscoveryChecker) CheckOnce(ctx context.Context) bool {
 // deadline here would end a slow LIST as if its caller had gone away, which
 // ModelListHealth does not back off from. The consistency age is read from
 // the verifier, so this records only failures.
-func (c *DiscoveryChecker) CheckConsistencyOnce(ctx context.Context) consistencyOutcome {
+func (c *Checker) CheckConsistencyOnce(ctx context.Context) consistencyOutcome {
 	if c.consistency == nil {
 		return consistencyDeferred
 	}
@@ -454,16 +453,16 @@ func (c *DiscoveryChecker) CheckConsistencyOnce(ctx context.Context) consistency
 	switch {
 	case err == nil:
 		return consistencyMatched
-	case errors.Is(err, discovery.ErrModelListVerificationDeferred):
+	case errors.Is(err, ErrModelListVerificationDeferred):
 		// Another caller's verification just failed; this one made no request.
 		return consistencyDeferred
 	default:
-		c.recordFailure(ctx, DiscoveryCheckConsistency, err)
+		c.recordFailure(ctx, CheckConsistency, err)
 		return consistencyFailed
 	}
 }
 
-func (c *DiscoveryChecker) logReachabilityChange() {
+func (c *Checker) logReachabilityChange() {
 	c.mu.Lock()
 	age := c.now().Sub(c.lastVerified)
 	unreachable := age >= c.threshold
@@ -481,7 +480,7 @@ func (c *DiscoveryChecker) logReachabilityChange() {
 	}
 }
 
-func (c *DiscoveryChecker) recordFailure(ctx context.Context, check string, err error) {
+func (c *Checker) recordFailure(ctx context.Context, check string, err error) {
 	if ctx.Err() != nil {
 		// Shutting down: not a discovery failure.
 		return
@@ -531,7 +530,7 @@ func WatchProgressSupported(gitVersion string) bool {
 // reads /version once and logs the decision with the detected version. Below
 // 1.31 an idle Pod watch was observed not to advance even with the
 // reachability check, so the age would rise on a healthy replica.
-func KubernetesWatchProgress(config *rest.Config, provider *discovery.KubernetesProvider,
+func KubernetesWatchProgress(config *rest.Config, provider *KubernetesProvider,
 	timeout time.Duration) func() string {
 	if config == nil || provider == nil {
 		klog.InfoS("Discovery watch progress age not exported: no API server config or Kubernetes provider")

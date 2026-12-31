@@ -158,12 +158,9 @@ msgstr "``least-kv-cache`` 读取 ``kv_cache_usage_perc`` ，所有受支持的�
 
 #: ../../source/features/model-serving/multi-engine.rst:58
 msgid ""
-"``least-latency`` and ``throughput`` need query-based metrics written "
-"against vLLM metric names (see *Supported Metrics*), so use them with "
-"vLLM only."
-msgstr ""
-"``least-latency`` 和 ``throughput`` 需要基于 vLLM 指标名称编写的查询类指标（参见 *支持的指标* "
-"），因此只能用于 vLLM。"
+"``least-latency`` needs query-based metrics written against vLLM metric "
+"names (see *Supported Metrics*), so use it with vLLM only."
+msgstr "``least-latency`` 需要基于 vLLM 指标名称编写的查询类指标（参见 *支持的指标* ），因此只能用于 vLLM。"
 
 #: ../../source/features/model-serving/multi-engine.rst:60
 msgid ""

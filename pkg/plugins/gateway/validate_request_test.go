@@ -3599,6 +3599,7 @@ func TestRoutesWithoutPrompt(t *testing.T) {
 		routing.RouterLeastBusyTime:         true,
 		routing.RouterUtil:                  true,
 		routing.RouterLoadBalance:           true,
+		routing.RouterThroughput:            true,
 		"load-balance:2,least-request":      true,
 		"load-balance,prefix-cache":         false,
 		routing.RouterSessionAffinity:       true,

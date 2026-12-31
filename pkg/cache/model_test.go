@@ -128,7 +128,8 @@ func TestModelConfigDiscoveryEvents(t *testing.T) {
 	}
 }
 
-func TestVerifiedModelListUsesAppliedPodEvents(t *testing.T) {
+func newVerifiedModelStore(t *testing.T) (*Store, *discovery.KubernetesProvider, *rest.Config, *atomic.Bool) {
+	t.Helper()
 	pod := v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "served", Namespace: "default", UID: "one", ResourceVersion: "10",
@@ -168,7 +169,8 @@ func TestVerifiedModelListUsesAppliedPodEvents(t *testing.T) {
 		server.Close()
 	})
 
-	provider := discovery.NewKubernetesProvider(&rest.Config{Host: server.URL}).
+	config := &rest.Config{Host: server.URL}
+	provider := discovery.NewKubernetesProvider(config).
 		WithModelAdapters(false).WithModelListHealth(time.Minute)
 	store := NewForTest()
 	result := make(chan error, 1)
@@ -179,6 +181,11 @@ func TestVerifiedModelListUsesAppliedPodEvents(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("discovery did not finish initial handler sync")
 	}
+	return store, provider, config, &deleted
+}
+
+func TestVerifiedModelListUsesAppliedPodEvents(t *testing.T) {
+	store, provider, _, deleted := newVerifiedModelStore(t)
 	models, err := store.ListModelsVerified(context.Background(), true)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"model"}, models)

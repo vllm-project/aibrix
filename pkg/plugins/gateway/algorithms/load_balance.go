@@ -38,6 +38,29 @@ import (
 
 var RouterLoadBalance types.RoutingAlgorithm = "load-balance"
 
+// RouterThroughput is a deprecated alias for RouterLoadBalance. The standalone throughput router
+// scored a pod's average tokens per request over the last day, which does not rise as the pod takes
+// more requests, so one pod could keep winning while a new pod was never scored (#4065). The name
+// stays registered so existing routing-strategy headers and config profiles keep working, but it
+// resolves to load-balance.
+const RouterThroughput types.RoutingAlgorithm = "throughput"
+
+var throughputDeprecationOnce sync.Once
+
+// warnIfThroughput logs once per process that throughput is deprecated, the first time a request
+// is routed by it.
+func warnIfThroughput(cfg *MultiRouterConfig) {
+	for _, item := range cfg.Items {
+		if item.Name == string(RouterThroughput) {
+			throughputDeprecationOnce.Do(func() {
+				klog.Warningf("routing strategy %q is deprecated and now routes as %q; use %q instead",
+					RouterThroughput, RouterLoadBalance, RouterLoadBalance)
+			})
+			return
+		}
+	}
+}
+
 // podRunningRequestImbalanceFactor triggers the load-imbalance gate when
 // max > factor*(mean+1). Used only for 3+ pods; two pods skip this check
 // because factor=2 reduces to max > max+2, which never holds.
@@ -114,6 +137,7 @@ func recordLoadImbalance(model string) {
 
 func init() {
 	Register(RouterLoadBalance, NewLoadBalanceRouter)
+	Register(RouterThroughput, NewLoadBalanceRouter)
 }
 
 type loadBalanceRouter struct {

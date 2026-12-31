@@ -373,3 +373,7 @@ func NumericValue(metricValue MetricValue) (value float64, ok bool) {
 	}
 	return value, true
 }
+
+type MetricSubscriber interface {
+	SubscribedMetrics() []string
+}

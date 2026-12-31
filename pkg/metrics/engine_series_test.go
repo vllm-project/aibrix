@@ -26,93 +26,19 @@ import (
 
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 )
 
-// The tests in this file compare the engine merge, which copies a series' value only
-// when a second series joins its group (#3818), with a copy of the code it replaced.
+// The engine merge tests hold what it gives: one series for each set of
+// labels other than engine, whose value is the sum of its engines' values, or their mean
+// for the gauges that are means; families without the engine label, families of other
+// types, and http_requests_total, as parsed; and no write into a parsed series.
 
-// referenceMergeFamilyEngines is mergeFamilyEngines at b443880f, calling the copy of
-// copyWithoutEngine below. Both copies go with the last pull request of #3818.
-func referenceMergeFamilyEngines(name string, family *dto.MetricFamily) []*dto.Metric {
-	switch family.GetType() {
-	case dto.MetricType_GAUGE, dto.MetricType_COUNTER, dto.MetricType_UNTYPED, dto.MetricType_HISTOGRAM:
-	default:
-		return family.Metric
-	}
-	hasEngine := false
-	for _, m := range family.Metric {
-		if engineIndex(m) >= 0 {
-			hasEngine = true
-			break
-		}
-	}
-	if !hasEngine {
-		return family.Metric
-	}
-
-	merged := make([]*dto.Metric, 0, len(family.Metric))
-	groups := make(map[string]int, len(family.Metric))
-	engines := make([]int, 0, len(family.Metric))
-	for _, m := range family.Metric {
-		key := labelKeyWithoutEngine(m)
-		i, ok := groups[key]
-		if !ok {
-			groups[key] = len(merged)
-			merged = append(merged, referenceCopyWithoutEngine(m))
-			engines = append(engines, 1)
-			continue
-		}
-		addSeries(merged[i], m)
-		engines[i]++
-	}
-	if engineMeanGauges[name] {
-		for i, m := range merged {
-			if m.Gauge != nil && engines[i] > 1 {
-				v := m.Gauge.GetValue() / float64(engines[i])
-				m.Gauge.Value = &v
-			}
-		}
-	}
-	return merged
-}
-
-// referenceCopyWithoutEngine is copyWithoutEngine at b443880f.
-func referenceCopyWithoutEngine(m *dto.Metric) *dto.Metric {
-	out := &dto.Metric{}
-	for _, l := range m.Label {
-		if l.GetName() != engineLabel {
-			out.Label = append(out.Label, l)
-		}
-	}
-	if m.Gauge != nil {
-		v := m.Gauge.GetValue()
-		out.Gauge = &dto.Gauge{Value: &v}
-	}
-	if m.Counter != nil {
-		v := m.Counter.GetValue()
-		out.Counter = &dto.Counter{Value: &v}
-	}
-	if m.Untyped != nil {
-		v := m.Untyped.GetValue()
-		out.Untyped = &dto.Untyped{Value: &v}
-	}
-	if m.Histogram != nil {
-		count, sum := m.Histogram.GetSampleCount(), m.Histogram.GetSampleSum()
-		h := &dto.Histogram{SampleCount: &count, SampleSum: &sum}
-		for _, b := range m.Histogram.Bucket {
-			c, ub := b.GetCumulativeCount(), b.GetUpperBound()
-			h.Bucket = append(h.Bucket, &dto.Bucket{CumulativeCount: &c, UpperBound: &ub})
-		}
-		out.Histogram = h
-	}
-	return out
-}
-
-// mergeEdgeCases are bodies the text parser accepts that the merge has to keep as
-// before. They also seed the fuzz target.
-var mergeEdgeCases = []struct{ name, body string }{
+// mergeEdgeCases are bodies the text parser accepts, each with the page that holds what
+// the merge of every family gives.
+var mergeEdgeCases = []struct{ name, body, merged string }{
 	{"same labels twice", `# TYPE c counter
 c{engine="0",a="1"} 5
 c{engine="0",a="1"} 7
@@ -132,11 +58,24 @@ h_bucket{engine="1",le="1"} 4
 h_bucket{engine="1",le="+Inf"} 5
 h_sum{engine="1"} 6
 h_count{engine="1"} 5
+`, `# TYPE c counter
+c{a="1"} 13
+c{a="2"} 6
+# TYPE h histogram
+h_bucket{le="1"} 5
+h_bucket{le="+Inf"} 7
+h_bucket{le="1"} 14
+h_bucket{le="+Inf"} 25
+h_sum 36
+h_count 25
 `},
 	{"some series without engine", `# TYPE g gauge
 g{engine="0",model="m"} 1
 g{model="m"} 2
 g{engine="1",model="m"} 3
+g{model="n"} 4
+`, `# TYPE g gauge
+g{model="m"} 6
 g{model="n"} 4
 `},
 	{"series without any label", `# TYPE g gauge
@@ -150,6 +89,12 @@ h_count 1
 h_bucket{engine="0",le="1"} 2
 h_sum{engine="0"} 2
 h_count{engine="0"} 2
+`, `# TYPE g gauge
+g 7
+# TYPE h histogram
+h_bucket{le="1"} 3
+h_sum 3
+h_count 3
 `},
 	{"groups of different sizes", `# TYPE vllm:kv_cache_usage_perc gauge
 vllm:kv_cache_usage_perc{engine="0",m="a"} 0.5
@@ -158,6 +103,10 @@ vllm:kv_cache_usage_perc{engine="1",m="b"} 0.125
 vllm:kv_cache_usage_perc{engine="0",m="c"} 1
 vllm:kv_cache_usage_perc{engine="1",m="c"} 0.5
 vllm:kv_cache_usage_perc{engine="2",m="c"} 0.1
+`, `# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{m="a"} 0.5
+vllm:kv_cache_usage_perc{m="b"} 0.1875
+vllm:kv_cache_usage_perc{m="c"} 0.5333333333333333
 `},
 	{"labels in another order per engine", `# TYPE g gauge
 g{x="1",engine="0",model="m"} 1
@@ -170,6 +119,12 @@ h_count{engine="0",model="m"} 1
 h_bucket{model="m",le="1",engine="1"} 2
 h_sum{model="m",engine="1"} 2
 h_count{model="m",engine="1"} 2
+`, `# TYPE g gauge
+g{x="1",model="m"} 6
+# TYPE h histogram
+h_bucket{model="m",le="1"} 3
+h_sum{model="m"} 3
+h_count{model="m"} 3
 `},
 	{"histograms without sum, count or buckets", `# TYPE nosum histogram
 nosum_bucket{engine="0",le="1"} 1
@@ -194,6 +149,23 @@ nobuckets_bucket{engine="2",le="1"} 2
 # TYPE onlysum histogram
 onlysum_sum{engine="0"} 1
 onlysum_sum{engine="1"} 2
+`, `# TYPE nosum histogram
+nosum_bucket{le="1"} 3
+nosum_sum 2
+nosum_count 3
+nosum_bucket{m="alone",le="1"} 1
+nosum_sum{m="alone"} 0
+nosum_count{m="alone"} 1
+# TYPE nocount histogram
+nocount_bucket{le="1"} 3
+nocount_sum 3
+nocount_count 0
+# TYPE nobuckets histogram
+nobuckets_sum 3
+nobuckets_count 3
+# TYPE onlysum histogram
+onlysum_sum 3
+onlysum_count 0
 `},
 	{"engines with different buckets", `# TYPE h histogram
 h_bucket{engine="0",le="1"} 1
@@ -209,6 +181,11 @@ h_bucket{engine="2",le="5"} 1
 h_bucket{engine="2",le="1"} 1
 h_bucket{engine="2",le="1"} 2
 h_bucket{engine="2",le="+Inf"} 4
+`, `# TYPE h histogram
+h_bucket{le="1"} 3
+h_bucket{le="+Inf"} 9
+h_sum 2
+h_count 5
 `},
 	{"NaN, infinite and negative values", `# TYPE g gauge
 g{engine="0",a="1"} NaN
@@ -227,6 +204,18 @@ h_sum{engine="0"} NaN
 h_count{engine="0"} 4
 h_bucket{engine="1",le="-1"} 1
 h_sum{engine="1"} -Inf
+`, `# TYPE g gauge
+g{a="1"} NaN
+g{a="2"} NaN
+g{a="3"} -2.5
+g{a="4"} -0
+g{a="5"} +Inf
+# TYPE h histogram
+h_bucket{le="-Inf"} 0
+h_bucket{le="-1"} 2
+h_bucket{le="+Inf"} 4
+h_sum NaN
+h_count 4
 `},
 	{"timestamps", `# TYPE g gauge
 g{engine="0",a="1"} 1 1700000000000
@@ -239,11 +228,24 @@ h_sum{engine="0"} 3 200
 h_count{engine="0"} 2
 h_bucket{engine="1",le="1"} 1 300
 h_bucket{engine="0",m="alone",le="1"} 1 400
+`, `# TYPE g gauge
+g{a="1"} 3
+g{a="2"} 3
+# TYPE h histogram
+h_bucket{le="1"} 2
+h_bucket{le="+Inf"} 2
+h_sum 3
+h_count 2
+h_bucket{m="alone",le="1"} 1
+h_sum{m="alone"} 0
+h_count{m="alone"} 0
 `},
 	{"untyped family", `u{engine="0",m="x"} 1
 u{engine="1",m="x"} 2
 u{engine="1",m="x"} 3
 u{engine="0",m="y"} 4
+`, `u{m="x"} 6
+u{m="y"} 4
 `},
 	{"summary", `# TYPE s summary
 s{engine="0",quantile="0.5"} 1
@@ -253,6 +255,30 @@ s_count{engine="0"} 3
 s{engine="1",quantile="0.5"} 1
 s_sum{engine="1"} 6
 s_count{engine="1"} 4
+`, `# TYPE s summary
+s{engine="0",quantile="0.5"} 1
+s{engine="0",quantile="0.9"} 2
+s_sum{engine="0"} 5
+s_count{engine="0"} 3
+s{engine="1",quantile="0.5"} 1
+s_sum{engine="1"} 6
+s_count{engine="1"} 4
+`},
+	// http_requests_total comes back as parsed, for sumPodCounter.
+	{"http_requests_total in two engines", `# TYPE http_requests_total counter
+http_requests_total{engine="0"} 10
+http_requests_total{engine="1"} 11
+`, `# TYPE http_requests_total counter
+http_requests_total{engine="0"} 10
+http_requests_total{engine="1"} 11
+`},
+	// A family without the engine label comes back as parsed, its series as they are.
+	{"same labels twice without engine", `# TYPE g gauge
+g{a="1"} 1
+g{a="1"} 2
+`, `# TYPE g gauge
+g{a="1"} 1
+g{a="1"} 2
 `},
 }
 
@@ -262,9 +288,10 @@ func parseBody(body string) (map[string]*dto.MetricFamily, error) {
 }
 
 // readSeries renders what the readers of a family read from its series: the labels in
-// order; each value with its bits, and for a gauge, counter or untyped value whether it is
-// nil, which readers test; a histogram's sum and count through getters, as their reader
-// does (a lone histogram may keep a nil there); every bucket; and the timestamp.
+// order; each value, and for a gauge, counter or untyped value whether it is nil, which
+// readers test; a histogram's sum and count through getters, as their reader does (a lone
+// histogram may keep a nil there); every bucket; and the timestamp. A value is rendered by
+// its bits, and a NaN as NaN whatever its bits.
 func readSeries(series []*dto.Metric) []string {
 	out := make([]string, 0, len(series))
 	for _, m := range series {
@@ -273,18 +300,18 @@ func readSeries(series []*dto.Metric) []string {
 			fmt.Fprintf(&b, "%q=%q ", l.GetName(), l.GetValue())
 		}
 		if m.Gauge != nil {
-			fmt.Fprintf(&b, "gauge=%t,%x ", m.Gauge.Value == nil, math.Float64bits(m.Gauge.GetValue()))
+			fmt.Fprintf(&b, "gauge=%t,%s ", m.Gauge.Value == nil, valueBits(m.Gauge.GetValue()))
 		}
 		if m.Counter != nil {
-			fmt.Fprintf(&b, "counter=%t,%x ", m.Counter.Value == nil, math.Float64bits(m.Counter.GetValue()))
+			fmt.Fprintf(&b, "counter=%t,%s ", m.Counter.Value == nil, valueBits(m.Counter.GetValue()))
 		}
 		if m.Untyped != nil {
-			fmt.Fprintf(&b, "untyped=%t,%x ", m.Untyped.Value == nil, math.Float64bits(m.Untyped.GetValue()))
+			fmt.Fprintf(&b, "untyped=%t,%s ", m.Untyped.Value == nil, valueBits(m.Untyped.GetValue()))
 		}
 		if h := m.Histogram; h != nil {
-			fmt.Fprintf(&b, "histogram count=%d sum=%x", h.GetSampleCount(), math.Float64bits(h.GetSampleSum()))
+			fmt.Fprintf(&b, "histogram count=%d sum=%s", h.GetSampleCount(), valueBits(h.GetSampleSum()))
 			for _, bucket := range h.Bucket {
-				fmt.Fprintf(&b, " %x:%d", math.Float64bits(bucket.GetUpperBound()), bucket.GetCumulativeCount())
+				fmt.Fprintf(&b, " %s:%d", valueBits(bucket.GetUpperBound()), bucket.GetCumulativeCount())
 			}
 		}
 		if m.Summary != nil {
@@ -296,6 +323,15 @@ func readSeries(series []*dto.Metric) []string {
 		out = append(out, b.String())
 	}
 	return out
+}
+
+// valueBits renders v by its bits, which tell -0 from 0, and a NaN as NaN: the bits of a
+// NaN differ between a parse and an addition.
+func valueBits(v float64) string {
+	if math.IsNaN(v) {
+		return "NaN"
+	}
+	return fmt.Sprintf("%x", math.Float64bits(v))
 }
 
 // recordParsed keeps each family's slice of series as parsed, before a merge.
@@ -318,24 +354,6 @@ func requireUnwritten(t *testing.T, recorded map[string][]*dto.Metric, body stri
 			require.True(t, proto.Equal(again[name].Metric[i], m), "%s: parsed series %d was written", name, i)
 		}
 	}
-}
-
-// requireSameMergeAsReference merges every family of body with both functions, each on
-// a parse of its own, and requires the same series, values and timestamps, and parsed
-// series that the merge did not write into.
-func requireSameMergeAsReference(t *testing.T, body string) {
-	got, err := parseBody(body)
-	require.NoError(t, err)
-	want, _ := parseBody(body)
-	recorded := recordParsed(got)
-	for name, family := range got {
-		expected := want[name].Metric
-		if name != HTTPRequestTotal {
-			expected = referenceMergeFamilyEngines(name, want[name])
-		}
-		require.Equal(t, readSeries(expected), readSeries(mergeFamilyEngines(name, family)), name)
-	}
-	requireUnwritten(t, recorded, body)
 }
 
 func readSample(t *testing.T) string {
@@ -369,27 +387,141 @@ func withEngines(body string, n int) string {
 	return b.String()
 }
 
-func TestMergeFamilyEnginesMatchesReferenceOnEdgeCases(t *testing.T) {
+// TestMergeFamilyEnginesOnEdgeCases merges every family of each body and requires the
+// series of its page, and parsed series that the merge did not write into.
+func TestMergeFamilyEnginesOnEdgeCases(t *testing.T) {
 	for _, c := range mergeEdgeCases {
-		t.Run(c.name, func(t *testing.T) { requireSameMergeAsReference(t, c.body) })
+		t.Run(c.name, func(t *testing.T) {
+			families, err := parseBody(c.body)
+			require.NoError(t, err)
+			want, err := parseBody(c.merged)
+			require.NoError(t, err)
+			recorded := recordParsed(families)
+			require.Len(t, families, len(want))
+			for name, family := range families {
+				require.Contains(t, want, name)
+				require.Equal(t, readSeries(want[name].Metric), readSeries(mergeFamilyEngines(name, family)), name)
+			}
+			requireUnwritten(t, recorded, c.body)
+		})
 	}
 }
 
-// TestMergeFamilyEnginesMatchesReferenceOnEnginePayload merges upstream's one-engine
-// sample, and the same made into two and four engines, with every family.
-func TestMergeFamilyEnginesMatchesReferenceOnEnginePayload(t *testing.T) {
+// meanGauges are the sample's gauges whose value across engines is their mean. Every
+// other value is summed.
+var meanGauges = map[string]bool{"vllm:kv_cache_usage_perc": true, "vllm:engine_sleep_state": true}
+
+// sumOverEngines is the sum of the values withEngines gives n engines for a line of value
+// v, added in engine order: engine k has v+k.
+func sumOverEngines(v float64, n int) float64 {
+	sum := v
+	for k := 1; k < n; k++ {
+		sum += v + float64(k)
+	}
+	return sum
+}
+
+func countOverEngines(c uint64, n int) uint64 {
+	sum := c
+	for k := 1; k < n; k++ {
+		sum += c + uint64(k)
+	}
+	return sum
+}
+
+// requireMergedEngines requires of the series merged from a family of the sample made
+// into n engines by withEngines what follows from the family's one-engine series, one by
+// one: the same labels without engine, in the same order, no timestamp, and each value
+// the sum over the n engines of the series that had the engine label, or for a mean gauge
+// that sum divided by n. A series without the label is alone in the page and keeps its
+// value.
+func requireMergedEngines(t *testing.T, name string, oneEngine, merged []*dto.Metric, n int) {
+	t.Helper()
+	require.Len(t, merged, len(oneEngine), name)
+	for i, m := range oneEngine {
+		engines := 1
+		var labels []string
+		for _, l := range m.Label {
+			if l.GetName() == "engine" {
+				engines = n
+				continue
+			}
+			labels = append(labels, l.GetName()+"="+l.GetValue())
+		}
+		got := merged[i]
+		var gotLabels []string
+		for _, l := range got.Label {
+			gotLabels = append(gotLabels, l.GetName()+"="+l.GetValue())
+		}
+		series := fmt.Sprintf("%s series %d", name, i)
+		require.Equal(t, labels, gotLabels, series)
+		require.Nil(t, got.TimestampMs, series)
+		switch {
+		case m.Gauge != nil:
+			require.NotNil(t, got.Gauge, series)
+			want := sumOverEngines(m.Gauge.GetValue(), engines)
+			if meanGauges[name] {
+				want /= float64(engines)
+			}
+			require.Equal(t, valueBits(want), valueBits(got.Gauge.GetValue()), series)
+		case m.Counter != nil:
+			require.NotNil(t, got.Counter, series)
+			require.Equal(t, valueBits(sumOverEngines(m.Counter.GetValue(), engines)), valueBits(got.Counter.GetValue()), series)
+		case m.Untyped != nil:
+			require.NotNil(t, got.Untyped, series)
+			require.Equal(t, valueBits(sumOverEngines(m.Untyped.GetValue(), engines)), valueBits(got.Untyped.GetValue()), series)
+		case m.Histogram != nil:
+			require.NotNil(t, got.Histogram, series)
+			require.Equal(t, countOverEngines(m.Histogram.GetSampleCount(), engines), got.Histogram.GetSampleCount(), series)
+			require.Equal(t, valueBits(sumOverEngines(m.Histogram.GetSampleSum(), engines)), valueBits(got.Histogram.GetSampleSum()), series)
+			require.Len(t, got.Histogram.Bucket, len(m.Histogram.Bucket), series)
+			for j, b := range m.Histogram.Bucket {
+				gotBucket := got.Histogram.Bucket[j]
+				require.Equal(t, valueBits(b.GetUpperBound()), valueBits(gotBucket.GetUpperBound()), "%s bucket %d", series, j)
+				require.Equal(t, countOverEngines(b.GetCumulativeCount(), engines), gotBucket.GetCumulativeCount(), "%s bucket %d", series, j)
+			}
+		default:
+			t.Fatalf("%s: no value the merge adds", series)
+		}
+	}
+}
+
+func hasEngineLabel(series []*dto.Metric) bool {
+	for _, m := range series {
+		for _, l := range m.Label {
+			if l.GetName() == "engine" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// TestMergeFamilyEnginesOnEnginePayload merges upstream's one-engine sample, and the same
+// made into two and four engines, with every family. A family with the engine label is
+// merged as requireMergedEngines requires; any other comes back as parsed.
+func TestMergeFamilyEnginesOnEnginePayload(t *testing.T) {
 	sample := readSample(t)
+	oneEngine, err := parseBody(sample)
+	require.NoError(t, err)
 	for _, engines := range []int{1, 2, 4} {
 		t.Run(fmt.Sprintf("engines=%d", engines), func(t *testing.T) {
 			body := withEngines(sample, engines)
-			requireSameMergeAsReference(t, body)
 			families, err := parseBody(body)
 			require.NoError(t, err)
+			recorded := recordParsed(families)
 			parsed, merged := 0, 0
 			for name, family := range families {
+				got := mergeFamilyEngines(name, family)
 				parsed += len(family.Metric)
-				merged += len(mergeFamilyEngines(name, family))
+				merged += len(got)
+				if hasEngineLabel(oneEngine[name].Metric) {
+					requireMergedEngines(t, name, oneEngine[name].Metric, got, engines)
+				} else {
+					require.Equal(t, readSeries(family.Metric), readSeries(got), name)
+				}
 			}
+			requireUnwritten(t, recorded, body)
 			require.Equal(t, engines > 1, merged < parsed, "series %d parsed, %d merged", parsed, merged)
 		})
 	}
@@ -427,45 +559,106 @@ func TestMergeEngineSeriesWritesNoParsedSeries(t *testing.T) {
 	}
 }
 
-// TestMergeFamilyEnginesAllocations counts the allocations of one merge of every family
-// of the sample: fewer than the reference for one engine, and not more for four.
-func TestMergeFamilyEnginesAllocations(t *testing.T) {
-	sample := readSample(t)
-	for _, engines := range []int{1, 4} {
-		families, err := parseBody(withEngines(sample, engines))
-		require.NoError(t, err)
-		count := func(merge func(string, *dto.MetricFamily) []*dto.Metric) float64 {
-			return testing.AllocsPerRun(50, func() {
-				for name, family := range families {
-					merge(name, family)
-				}
-			})
-		}
-		got, want := count(mergeFamilyEngines), count(referenceMergeFamilyEngines)
-		t.Logf("engines=%d: %v allocations, reference %v", engines, got, want)
-		if engines == 1 {
-			require.Less(t, got, want)
-		} else {
-			// Go gives each map a random hash seed, and the overflow buckets a map
-			// allocates depend on it. addSeries builds a map per histogram it adds, so
-			// with four engines both counts vary by a few either way. With one engine
-			// nothing is added, and that count is stable and compared strictly.
-			require.LessOrEqual(t, got, want+16)
-		}
+func TestSGLangDPPriorityScopesAndLegacy(t *testing.T) {
+	families, err := ParseMetricsFromReader(strings.NewReader(`# TYPE sglang:num_queue_reqs gauge
+sglang:num_queue_reqs{model_name="a",dp_rank="0",priority=""} 7
+sglang:num_queue_reqs{model_name="a",dp_rank="1",priority=""} 1
+sglang:num_queue_reqs{model_name="a",dp_rank="0",priority="high"} 5
+sglang:num_queue_reqs{model_name="a",dp_rank="1",priority="high"} 1
+sglang:num_queue_reqs{model_name="b",dp_rank="0",priority=""} 2
+sglang:num_queue_reqs{model_name="b",dp_rank="1",priority=""} 3
+sglang:num_queue_reqs{model_name="legacy"} 4
+# TYPE sglang:cache_hit_rate gauge
+sglang:cache_hit_rate{model_name="a",dp_rank="0"} 0.5
+sglang:cache_hit_rate{model_name="a",dp_rank="1"} 0.25
+`))
+	require.NoError(t, err)
+	original := families["sglang:num_queue_reqs"].Metric[0]
+	mergeSGLangDPSeries(families)
+	values := map[string]float64{}
+	for _, m := range families["sglang:num_queue_reqs"].Metric {
+		model, _ := GetLabelValueForKey(m, "model_name")
+		priority, _ := GetLabelValueForKey(m, "priority")
+		values[model+"/"+priority] = m.Gauge.GetValue()
+	}
+	assert.Equal(t, map[string]float64{"a/": 8, "a/high": 6, "b/": 5, "legacy/": 4}, values)
+	assert.Len(t, families["sglang:cache_hit_rate"].Metric, 2, "do not guess aggregation for other gauges")
+	assert.Equal(t, 7.0, original.Gauge.GetValue(), "do not change original rank values")
+	assert.Len(t, original.Label, 3)
+}
+
+// gen_throughput is reported per DP rank, and each rank generates for its own
+// requests, so the pod's throughput is their sum. TP replicas of a rank are
+// counted once, and the model-scoped and pod-scoped reads both see the sum.
+func TestSGLangDPGenThroughputIsSummed(t *testing.T) {
+	families, err := ParseMetricsFromReader(strings.NewReader(`# TYPE sglang:gen_throughput gauge
+sglang:gen_throughput{model_name="m",dp_rank="0",tp_rank="0"} 100
+sglang:gen_throughput{model_name="m",dp_rank="0",tp_rank="1"} 100
+sglang:gen_throughput{model_name="m",dp_rank="1",tp_rank="0"} 120
+sglang:gen_throughput{model_name="m",dp_rank="2",tp_rank="0"} 80
+sglang:gen_throughput{model_name="m",dp_rank="3",tp_rank="0"} 90
+`))
+	require.NoError(t, err)
+	mergeSGLangDPSeries(families)
+
+	ef := &EngineMetricsFetcher{}
+	metric := Metrics[AvgGenerationThroughputToksPerS]
+	perModel, err := ef.parseModelMetricsFromFamily(families, "sglang:gen_throughput", metric, "")
+	require.NoError(t, err)
+	assert.Equal(t, 390.0, perModel["m"].GetSimpleValue())
+	podScoped, err := ef.parseMetricFromFamily(families, "sglang:gen_throughput", EngineNameSGLang, metric)
+	require.NoError(t, err)
+	assert.Equal(t, 390.0, podScoped.GetSimpleValue())
+}
+
+func TestSGLangDPUsageCapacityIsScoped(t *testing.T) {
+	for _, label := range []string{"model_name", "engine_type"} {
+		t.Run(label, func(t *testing.T) {
+			families, err := ParseMetricsFromReader(strings.NewReader(fmt.Sprintf(`# TYPE sglang:token_usage gauge
+sglang:token_usage{%s="a",dp_rank="0"} 0.9
+sglang:token_usage{%s="a",dp_rank="1"} 0.1
+sglang:token_usage{%s="b",dp_rank="0"} 0.9
+sglang:token_usage{%s="b",dp_rank="1"} 0.1
+# TYPE sglang:max_total_num_tokens gauge
+sglang:max_total_num_tokens{%s="a",dp_rank="0"} 100
+sglang:max_total_num_tokens{%s="a",dp_rank="1"} 300
+sglang:max_total_num_tokens{%s="b",dp_rank="0"} 300
+sglang:max_total_num_tokens{%s="b",dp_rank="1"} 100
+`, label, label, label, label, label, label, label, label)))
+			require.NoError(t, err)
+			mergeSGLangDPSeries(families)
+
+			usage := families["sglang:token_usage"].Metric
+			require.Len(t, usage, 2)
+			values := map[string]float64{}
+			for _, metric := range usage {
+				scope, _ := GetLabelValueForKey(metric, label)
+				values[scope] = metric.Gauge.GetValue()
+			}
+			// Identical rank IDs and utilizations need each scope's own capacities.
+			assert.InDelta(t, 0.3, values["a"], 1e-9)
+			assert.InDelta(t, 0.7, values["b"], 1e-9)
+		})
 	}
 }
 
-func FuzzMergeFamilyEnginesMatchesReference(f *testing.F) {
-	f.Add("# TYPE http_requests_total counter\nhttp_requests_total{engine=\"0\"} 10\n", uint8(1))
-	for _, c := range mergeEdgeCases {
-		f.Add(c.body, uint8(0))
-		f.Add(c.body, uint8(2))
-	}
-	f.Fuzz(func(t *testing.T, body string, engines uint8) {
-		body = withEngines(body, int(engines%4)+1)
-		if _, err := parseBody(body); err != nil {
-			return
+func TestSGLangDPUsageWithoutCompleteCapacityIsUnchanged(t *testing.T) {
+	for _, capacity := range []string{"", `sglang:max_total_num_tokens{model_name="m",dp_rank="0"} 100`,
+		`sglang:max_total_num_tokens{model_name="m",dp_rank="0"} 100
+sglang:max_total_num_tokens{model_name="m",dp_rank="1"} 0`} {
+		for _, missingGauge := range []bool{false, true} {
+			families, err := ParseMetricsFromReader(strings.NewReader(`# TYPE sglang:token_usage gauge
+sglang:token_usage{model_name="m",dp_rank="0"} 0.9
+sglang:token_usage{model_name="m",dp_rank="1"} 0.1
+# TYPE sglang:max_total_num_tokens gauge
+` + capacity + "\n"))
+			require.NoError(t, err)
+			original := families["sglang:token_usage"].Metric
+			if missingGauge {
+				original[0].Gauge = nil
+			}
+			mergeSGLangDPSeries(families)
+			assert.ElementsMatch(t, original, families["sglang:token_usage"].Metric)
 		}
-		requireSameMergeAsReference(t, body)
-	})
+	}
 }

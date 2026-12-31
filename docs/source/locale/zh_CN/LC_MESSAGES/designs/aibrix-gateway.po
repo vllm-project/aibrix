@@ -164,12 +164,6 @@ msgstr ""
 "<https://aibrix.readthedocs.io/latest/features/model-serving/heterogeneous-gpu.html>`_ "
 "。"
 
-#: ../../source/designs/aibrix-gateway.rst:82
-msgid ""
-"``throughput``: routes to the pod that has processed the fewest total "
-"weighted tokens, favoring underloaded pods."
-msgstr "``throughput`` ：路由到已处理加权 token 总数最少的 Pod，偏向负载较低的 Pod。"
-
 #: ../../source/designs/aibrix-gateway.rst:83
 msgid ""
 "``power-of-two``: applies the power-of-two choices algorithm — samples "

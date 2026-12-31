@@ -182,7 +182,7 @@ They do not include credentials.
 | Variable | Type | Default | Description | Source |
 |---|---|---|---|---|
 | `AIBRIX_PREFIX_CACHE_SYNC_ENABLED` | bool | `false` | Share the prefix hash table across gateway replicas through Redis. | [cmd/plugins/main.go](../../../cmd/plugins/main.go) |
-| `AIBRIX_PREFIX_CACHE_SYNC_PERIOD` | duration | `10s` | Base interval between prefix cache sync cycles. | [prefixsync/sync.go](prefixsync/sync.go) |
+| `AIBRIX_PREFIX_CACHE_SYNC_PERIOD` | duration | `10s` | How often each gateway publishes its prefix cache updates. Others apply them as they arrive. | [prefixsync/sync.go](prefixsync/sync.go) |
 
 ---
 
@@ -376,7 +376,7 @@ kept RoleSet) and encoder preservation, and bounds `|P_cand| ≤ K` and `|D_cand
 downstream Redis `aibrix:rrq:*` reads and scoring stay `O(K)` (note: prefix-cache seeding still
 builds an eligible-prefill key set in `O(N_p)` so `MatchPrefix` can find holders across the fleet
 without leaking filtered or blacklisted pods). Any other strategy, such as `vtc-basic`,
-`session-affinity`, the queue router, `external`, `throughput` or `slo*`, keeps every ready
+`session-affinity`, the queue router, `external` or `slo*`, keeps every ready
 pod. It also does nothing when there are K ready pods or fewer. When a per-replica inflight cap is
 set, its saturation filter runs on the candidate set, not on every ready pod, so the capped
 deployment keeps the bounded read; if every candidate is at the cap, the request returns the usual

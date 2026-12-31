@@ -62,6 +62,9 @@ Environment Variables
    * - ``AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER``
      - ``false``
      - Must be ``true`` for KV sync
+   * - ``AIBRIX_PREFIX_CACHE_TOKENIZER_TYPE``
+     - ``character``
+     - Must be ``remote`` for KV sync
    * - ``AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT``
      - -
      - Optional fixed remote tokenizer endpoint for all models. Takes precedence over per-pod discovery; point it at a Service to load-balance tokenize calls across replicas. Global: only set when all models share one tokenizer endpoint.
@@ -159,7 +162,9 @@ Quick Start
 
       kubectl set env deployment/aibrix-gateway-plugins -n aibrix-system \
         AIBRIX_PREFIX_CACHE_USE_REMOTE_TOKENIZER=true \
-        AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT=http://vllm-service:8000
+        AIBRIX_PREFIX_CACHE_TOKENIZER_TYPE=remote
+
+   The gateway then tokenizes a request with one of the model's ready pods.
 
 2. **Enable KV Event Sync**::
 
@@ -186,6 +191,13 @@ Quick Start
               args:
               - --kv-events-config
               - '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","replay_endpoint":"tcp://*:5558"}'
+
+`samples/kv-event-sync <https://github.com/vllm-project/aibrix/tree/main/samples/kv-event-sync>`_ deploys two vLLM CPU replicas this way, on any cluster including Kind, and checks that the gateway receives their events.
+
+If all models share one dedicated tokenizer, you can send every tokenize call there instead::
+
+      kubectl set env deployment/aibrix-gateway-plugins -n aibrix-system \
+        AIBRIX_PREFIX_CACHE_REMOTE_TOKENIZER_ENDPOINT=http://vllm-tokenizer:8000
 
 Build Considerations
 ~~~~~~~~~~~~~~~~~~~~
@@ -310,8 +322,8 @@ Initialization Failures
 
 2. **Verify remote tokenizer**::
 
-      # Must see both enabled
-      kubectl get deployment/aibrix-gateway-plugins -n aibrix-system -o yaml | grep -A2 "REMOTE_TOKENIZER\|KV_EVENT_SYNC"
+      # KV_EVENT_SYNC_ENABLED and USE_REMOTE_TOKENIZER must be true, TOKENIZER_TYPE remote
+      kubectl get deployment/aibrix-gateway-plugins -n aibrix-system -o yaml | grep -A2 "REMOTE_TOKENIZER\|KV_EVENT_SYNC\|TOKENIZER_TYPE"
 
 Events Not Publishing
 ~~~~~~~~~~~~~~~~~~~~~
