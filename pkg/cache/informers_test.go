@@ -489,3 +489,49 @@ func TestStorePodUpdateKeepsCachedKey(t *testing.T) {
 		})
 	}
 }
+
+type closableStubQueueRouter struct {
+	stubQueueRouter
+	closed atomic.Int32
+}
+
+func (s *closableStubQueueRouter) Close() error {
+	s.closed.Add(1)
+	return nil
+}
+
+func TestDropModelIfEmptyClosesQueueRouter(t *testing.T) {
+	var routers []*closableStubQueueRouter
+	st := InitWithModelRouterProvider(NewForTest(), func(modelName string) (types.QueueRouter, error) {
+		r := &closableStubQueueRouter{stubQueueRouter: stubQueueRouter{id: len(routers) + 1}}
+		routers = append(routers, r)
+		return r, nil
+	})
+
+	p1 := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "p1",
+			Namespace:       "default",
+			ResourceVersion: "1",
+			Labels: map[string]string{
+				constants.ModelLabelName: "m-close",
+			},
+		},
+		Status: v1.PodStatus{Phase: v1.PodRunning, PodIP: "10.0.0.1"},
+	}
+	st.addPod(p1)
+	require.Len(t, routers, 1)
+	assert.Equal(t, int32(0), routers[0].closed.Load())
+
+	// In-place pod update keeps the model alive and must not close its QueueRouter.
+	p1v2 := p1.DeepCopy()
+	p1v2.ResourceVersion = "2"
+	st.updatePod(p1, p1v2)
+	assert.Equal(t, int32(0), routers[0].closed.Load(), "QueueRouter must not be closed while model remains served")
+
+	// Deleting the last pod drops the model and must close its QueueRouter.
+	st.deletePod(p1v2)
+	_, ok := st.metaModels.Load("m-close")
+	assert.False(t, ok, "model must be removed once its last pod is deleted")
+	assert.Equal(t, int32(1), routers[0].closed.Load(), "QueueRouter must be closed when model is dropped")
+}

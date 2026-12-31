@@ -17,6 +17,7 @@ package cache
 
 import (
 	"errors"
+	"io"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -739,6 +740,11 @@ func (c *Store) removePodModelMappingLocked(podName, namespace, modelName string
 func (c *Store) dropModelIfEmptyLocked(modelName string) {
 	if meta, ok := c.metaModels.Load(modelName); ok && meta.Pods.Len() == 0 {
 		c.metaModels.Delete(modelName)
+		if closer, ok := meta.QueueRouter.(io.Closer); ok {
+			if err := closer.Close(); err != nil {
+				klog.ErrorS(err, "failed to close model queue router", "model", modelName)
+			}
+		}
 		klog.V(4).Infof("MODEL(ADAPTER) DELETED: %s", modelName)
 	}
 }

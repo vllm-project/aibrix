@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"sync"
 	"sync/atomic"
@@ -1117,3 +1118,48 @@ type requestCountCache struct {
 }
 
 func (c *requestCountCache) AddRequestCount(*types.RoutingContext, string, string) int64 { return 0 }
+
+func TestQueueRouterCloseStopsServeGoroutine(t *testing.T) {
+	store := cache.NewForTest()
+	q := &fakeRouterQueue{}
+	backend := &fakeBackendRouter{}
+	router := &queueRouter{
+		router:         backend,
+		queue:          q,
+		cache:          store,
+		chRouteTrigger: make(chan types.PodList, 1),
+	}
+
+	// Verify queueRouter implements io.Closer (and NewQueueRouter wires stopCh/done).
+	var qr types.QueueRouter = router
+	closer, ok := qr.(io.Closer)
+	require.True(t, ok, "queueRouter must implement io.Closer so dropped models stop their serve goroutine")
+
+	// Construct via NewQueueRouter (with global cache initialized) to test the real serve goroutine lifecycle.
+	cache.InitWithPods(store, nil, "test-model")
+	liveRouter, err := NewQueueRouter(backend, q)
+	require.NoError(t, err)
+	liveCloser, ok := liveRouter.(io.Closer)
+	require.True(t, ok)
+
+	realQR, ok := liveRouter.(*queueRouter)
+	require.True(t, ok)
+	require.NoError(t, liveCloser.Close())
+	// Close must be idempotent.
+	require.NoError(t, liveCloser.Close())
+
+	// After Close, serve() must exit promptly.
+	select {
+	case <-realQR.done:
+	case <-time.After(time.Second):
+		t.Fatal("queueRouter.serve() goroutine did not exit after Close")
+	}
+	// Also verify Route rejects new requests instead of blocking forever.
+	ctx := RouterSLO.NewContext(context.Background(), "test-model", "hello", "req-closed", "")
+	_, err = liveRouter.Route(ctx, newMockPodList([]*v1.Pod{newQueueTestPod()}, nil))
+	assert.ErrorIs(t, err, ErrorNoAvailablePod)
+
+	// Calling tryRoute after Close must not panic.
+	realQR.tryRoute(newMockPodList([]*v1.Pod{newQueueTestPod()}, nil))
+	_ = closer
+}

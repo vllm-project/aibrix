@@ -53,6 +53,9 @@ type queueRouter struct {
 	queue          types.RouterQueue[*types.QueueEntry]
 	cache          cache.Cache
 	chRouteTrigger chan types.PodList
+	stopCh         chan struct{}
+	done           chan struct{}
+	closeOnce      sync.Once
 	// pendingMu serializes sampling the queue depth and publishing it. Both the
 	// request path (after Enqueue) and serve (after Dequeue) report the gauge; without
 	// it a sample taken before a drain can be published after the drain's own, leaving
@@ -71,6 +74,8 @@ func NewQueueRouter(backend types.Router, queue types.RouterQueue[*types.QueueEn
 		queue:          queue,
 		cache:          c,
 		chRouteTrigger: make(chan types.PodList, 1), // One buffer is needed for thread safety.
+		stopCh:         make(chan struct{}),
+		done:           make(chan struct{}),
 	}
 
 	go router.serve()
@@ -79,6 +84,12 @@ func NewQueueRouter(backend types.Router, queue types.RouterQueue[*types.QueueEn
 }
 
 func (r *queueRouter) Route(ctx *types.RoutingContext, pods types.PodList) (string, error) {
+	select {
+	case <-r.stopCh:
+		return "", ErrorNoAvailablePod
+	default:
+	}
+
 	if pods.Len() == 0 {
 		return "", fmt.Errorf("no pods to forward request")
 	}
@@ -134,14 +145,30 @@ func (r *queueRouter) tryRoute(pods types.PodList) {
 	}
 }
 
-func (r *queueRouter) serve() {
-	for {
-		pods := <-r.chRouteTrigger
+// Close stops the background serve goroutine. It is safe to call more than once.
+func (r *queueRouter) Close() error {
+	r.closeOnce.Do(func() {
+		if r.stopCh != nil {
+			close(r.stopCh)
+		}
+	})
+	return nil
+}
 
-		// Drain until there is nothing routable, or until a recovered panic left the
-		// queue at a position this loop must not advance from. routeNext routes one
-		// candidate and reports whether the loop may pick the next one right away.
-		for r.routeNext(pods) {
+func (r *queueRouter) serve() {
+	if r.done != nil {
+		defer close(r.done)
+	}
+	for {
+		select {
+		case <-r.stopCh:
+			return
+		case pods := <-r.chRouteTrigger:
+			// Drain until there is nothing routable, or until a recovered panic left the
+			// queue at a position this loop must not advance from. routeNext routes one
+			// candidate and reports whether the loop may pick the next one right away.
+			for r.routeNext(pods) {
+			}
 		}
 	}
 }
