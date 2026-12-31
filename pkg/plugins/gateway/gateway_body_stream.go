@@ -45,6 +45,10 @@ const (
 	// defaultMaxStreamedRequestBodySize matches the 4 MiB bufferLimit AIBrix
 	// configures on its Gateway's ClientTrafficPolicy.
 	defaultMaxStreamedRequestBodySize = 4 * 1024 * 1024
+	// DefaultGRPCMaxMessageSizeBytes leaves room for the enclosing ext_proc
+	// protobuf when a single chunk fills the entire Envoy buffer.
+	DefaultGRPCMaxMessageSizeBytes = defaultMaxStreamedRequestBodySize + (64 << 10)
+
 	// maxHeldResponseBodySize bounds the responses whose headers are withheld.
 	// Withholding must stay below every buffer limit Envoy applies, the smallest
 	// being Envoy Gateway's 64 KiB HTTP/2 stream window.
@@ -121,10 +125,12 @@ func varintField(raw []byte, field protowire.Number) uint64 {
 // A nil reply means the request was already answered. Ignore chunks Envoy sent
 // before it saw the rejection.
 type heldMessage struct {
-	headers *extProcPb.ProcessingResponse
-	parts   [][]byte
-	size    int
-	chunks  int // Envoy expects an acknowledgement even for empty chunks.
+	headers  *extProcPb.ProcessingResponse
+	body     []byte   // first chunk or the contiguous assembly buffer
+	parts    [][]byte // additional chunks while the final size is unknown
+	expected int      // bounded Content-Length hint, zero if unavailable
+	size     int
+	chunks   int // Envoy expects an acknowledgement even for empty chunks.
 }
 
 func (st *processState) holdHeaders(req *extProcPb.ProcessingRequest, resp *extProcPb.ProcessingResponse) bool {
@@ -132,11 +138,15 @@ func (st *processState) holdHeaders(req *extProcPb.ProcessingRequest, resp *extP
 	case *extProcPb.ProcessingRequest_RequestHeaders:
 		st.earlyBodies = earlyBodiesFrom(req)
 		if st.earlyBodies.request && !msg.RequestHeaders.GetEndOfStream() {
-			st.heldRequest = &heldMessage{}
-			if resp.GetRequestHeaders() != nil {
-				st.heldRequest.headers = resp
-				return true
+			if resp.GetRequestHeaders() == nil {
+				st.discardRequestBody = true
+				return false
 			}
+			st.heldRequest = &heldMessage{headers: resp}
+			if n := contentLength(msg.RequestHeaders); n > 0 && n <= maxStreamedRequestBodySize {
+				st.heldRequest.expected = n
+			}
+			return true
 		}
 	case *extProcPb.ProcessingRequest_ResponseHeaders:
 		// Upstream errors are normalized chunk by chunk.
@@ -146,6 +156,45 @@ func (st *processState) holdHeaders(req *extProcPb.ProcessingRequest, resp *extP
 		}
 	}
 	return false
+}
+
+// appendChunk borrows a single chunk, including when Envoy follows it with
+// an empty end marker. Only our own assembly buffer may have spare capacity.
+// The caller enforces the request limit on actual bytes, independent of the hint.
+func (h *heldMessage) appendChunk(data []byte, end bool) {
+	h.chunks++
+	if h.size == 0 {
+		h.body = data[:len(data):len(data)]
+		h.size = len(data)
+		return
+	}
+	if len(data) == 0 && !end {
+		return
+	}
+	h.size += len(data)
+	if h.size <= cap(h.body) {
+		h.body = append(h.body, data...)
+		return
+	}
+
+	// Delay reserving a large declared length until at least an eighth has
+	// arrived. With no reliable hint, join once at the end instead of growing
+	// and repeatedly copying a multi-MiB buffer.
+	capacity := h.expected
+	if end {
+		capacity = h.size
+	}
+	if capacity < h.size || h.size < capacity/8 {
+		h.parts = append(h.parts, data)
+		return
+	}
+	buf := make([]byte, 0, capacity)
+	buf = append(buf, h.body...)
+	for _, part := range h.parts {
+		buf = append(buf, part...)
+	}
+	h.parts = nil
+	h.body = append(buf, data...)
 }
 
 func (s *Server) handleHeldChunk(srv extProcPb.ExternalProcessor_ProcessServer, st *processState, req *extProcPb.ProcessingRequest, held *heldMessage, chunk *extProcPb.HttpBody) error {
@@ -161,29 +210,12 @@ func (s *Server) handleHeldChunk(srv extProcPb.ExternalProcessor_ProcessServer, 
 			fmt.Sprintf("request body exceeds the limit of %d bytes", maxStreamedRequestBodySize),
 			"", "", HeaderErrorRequestBodyProcessing, "true"))
 	}
-	held.chunks++
+	held.appendChunk(chunk.Body, chunk.GetEndOfStream())
 	if !chunk.GetEndOfStream() {
-		if len(chunk.Body) > 0 {
-			held.parts = append(held.parts, chunk.Body)
-			held.size += len(chunk.Body)
-		}
 		return nil
 	}
-
-	// Route once, on the final message. A single data chunk (possibly
-	// followed by an empty end marker) needs no copy.
-	if len(held.parts) > 0 {
-		if len(held.parts) == 1 && len(chunk.Body) == 0 {
-			chunk.Body = held.parts[0]
-		} else {
-			body := make([]byte, 0, held.size+len(chunk.Body))
-			for _, part := range held.parts {
-				body = append(body, part...)
-			}
-			chunk.Body = append(body, chunk.Body...)
-		}
-		held.parts = nil
-	}
+	chunk.Body = held.body
+	held.body = nil
 	resp, err := s.handleProcessingRequest(st, req)
 	if err != nil {
 		return err
@@ -208,6 +240,9 @@ func (s *Server) sendHeldResponses(srv extProcPb.ExternalProcessor_ProcessServer
 		head = headers.GetResponseHeaders().GetResponse()
 		body = resp.GetResponseBody().GetResponse()
 	}
+	if head == nil || body == nil {
+		return fmt.Errorf("missing headers or body response for streamed message")
+	}
 	if mutation := body.GetHeaderMutation(); mutation != nil {
 		if head.HeaderMutation == nil {
 			head.HeaderMutation = mutation
@@ -222,18 +257,22 @@ func (s *Server) sendHeldResponses(srv extProcPb.ExternalProcessor_ProcessServer
 		return err
 	}
 
-	// Reuse the body reply for unchanged chunks. For a rewrite the first
-	// reply replaces the whole body, so clear all subsequent chunks.
-	for i := 0; i < held.chunks; i++ {
-		if i == 1 && body.GetBodyMutation() != nil {
-			clear := &extProcPb.BodyMutation{Mutation: &extProcPb.BodyMutation_ClearBody{ClearBody: true}}
-			if headers.GetRequestHeaders() != nil {
-				resp = requestBodyMessage(clear)
-			} else {
-				resp = responseBodyMessage(clear)
-			}
+	// The first acknowledgement carries any rewrite. Clear the remaining
+	// original chunks on a rewrite, otherwise reuse the unchanged reply.
+	if err := s.sendProcessingResponse(srv, st, resp); err != nil {
+		return err
+	}
+	ack := resp
+	if held.chunks > 1 && body.GetBodyMutation() != nil {
+		clear := &extProcPb.BodyMutation{Mutation: &extProcPb.BodyMutation_ClearBody{ClearBody: true}}
+		if headers.GetRequestHeaders() != nil {
+			ack = requestBodyMessage(clear)
+		} else {
+			ack = responseBodyMessage(clear)
 		}
-		if err := s.sendProcessingResponse(srv, st, resp); err != nil {
+	}
+	for i := 1; i < held.chunks; i++ {
+		if err := s.sendProcessingResponse(srv, st, ack); err != nil {
 			return err
 		}
 	}
@@ -255,13 +294,21 @@ func (st *processState) holdsResponse(headers *extProcPb.HttpHeaders) bool {
 		st.routerCtx == nil || !isLanguageRequest(st.routerCtx.ReqPath) {
 		return false
 	}
+	n := contentLength(headers)
+	return n >= 0 && n <= maxHeldResponseBodySize
+}
+
+func contentLength(headers *extProcPb.HttpHeaders) int {
 	for _, h := range headers.GetHeaders().GetHeaders() {
 		if strings.EqualFold(h.GetKey(), "content-length") {
-			length, err := strconv.Atoi(string(h.GetRawValue()))
-			return err == nil && length <= maxHeldResponseBodySize
+			n, err := strconv.Atoi(string(h.GetRawValue()))
+			if err == nil && n >= 0 {
+				return n
+			}
+			break
 		}
 	}
-	return false
+	return -1
 }
 
 func requestBodyMessage(mutation *extProcPb.BodyMutation) *extProcPb.ProcessingResponse {

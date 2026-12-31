@@ -94,7 +94,7 @@ func newStreamedRequestEnv(t *testing.T, editConfig func(string) string) *stream
 	require.NoError(t, err)
 	// One chunk can hold everything Envoy may buffer. Without headroom for the
 	// framing, gRPC fails the stream (500) before the gateway can answer 413.
-	grpcServer := grpc.NewServer(grpc.MaxRecvMsgSize(4<<20 + 64<<10))
+	grpcServer := grpc.NewServer(grpc.MaxRecvMsgSize(gateway.DefaultGRPCMaxMessageSizeBytes))
 	extProcPb.RegisterExternalProcessorServer(grpcServer, server)
 	go func() { _ = grpcServer.Serve(listener) }()
 	t.Cleanup(grpcServer.Stop)
@@ -112,6 +112,7 @@ func sizedChatBody(model string, size int) []byte {
 	for i := 0; b.Len() < size-len(suffix); i++ {
 		fmt.Fprintf(&b, "%d ", i)
 	}
+	b.Truncate(size - len(suffix))
 	b.WriteString(suffix)
 	return b.Bytes()
 }
@@ -153,7 +154,7 @@ func TestEnvoyStreamedRequestBody(t *testing.T) {
 	}{{"buffered", bufferLimitConfig}, {"streamed", streamedRequestConfig}} {
 		t.Run(mode.name, func(t *testing.T) {
 			env := newStreamedRequestEnv(t, mode.edit)
-			for _, size := range []int{200, 64 << 10, 300 << 10, 1 << 20, 4<<20 - 64<<10} {
+			for _, size := range []int{200, 64 << 10, 300 << 10, 1 << 20, 4<<20 - 64<<10, 4 << 20} {
 				for _, chunked := range []bool{false, true} {
 					t.Run(fmt.Sprintf("size_%d_chunked_%t", size, chunked), func(t *testing.T) {
 						body := sizedChatBody("test-model", size)
@@ -202,6 +203,12 @@ func TestEnvoyStreamedRequestBody(t *testing.T) {
 				code, got := env.do(t, sizedChatBody("test-model", 1024), false)
 				require.Equal(t, http.StatusOK, code)
 				require.Equal(t, len(reply), len(got))
+			})
+			t.Run("one_byte_over_limit", func(t *testing.T) {
+				for _, chunked := range []bool{false, true} {
+					code, _ := env.do(t, sizedChatBody("test-model", (4<<20)+1), chunked)
+					assert.Equal(t, http.StatusRequestEntityTooLarge, code, "chunked=%t", chunked)
+				}
 			})
 			t.Run("oversized", func(t *testing.T) {
 				start := time.Now()

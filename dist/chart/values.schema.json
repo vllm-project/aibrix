@@ -57,6 +57,7 @@
     "gatewayPlugin": {
       "type": "object",
       "properties": {
+        "streamRequestBody": { "type": "boolean" },
         "gracefulShutdown": {
           "type": "object",
           "properties": {

@@ -190,6 +190,17 @@ func TestProcess_StreamedRequestBody(t *testing.T) {
 	})
 }
 
+func TestRejectedStreamDoesNotHoldHeaders(t *testing.T) {
+	var st processState
+	req := withProtocolConfig(t, streamedHeaders(false), extProcFilterPb.ProcessingMode_STREAMED, true)
+	rejection := &extProcPb.ProcessingResponse{Response: &extProcPb.ProcessingResponse_ImmediateResponse{
+		ImmediateResponse: &extProcPb.ImmediateResponse{},
+	}}
+	assert.False(t, st.holdHeaders(req, rejection))
+	assert.Nil(t, st.heldRequest)
+	assert.True(t, st.discardRequestBody)
+}
+
 func TestProcess_StreamedRequestRejections(t *testing.T) {
 	status := func(resp *extProcPb.ProcessingResponse) envoyTypePb.StatusCode {
 		return resp.GetImmediateResponse().GetStatus().GetCode()
@@ -307,6 +318,28 @@ func (s *discardStreamAcks) Send(*extProcPb.ProcessingResponse) error {
 	return nil
 }
 
+func TestSendHeldResponsesMissingCommonResponse(t *testing.T) {
+	for _, missing := range []string{"headers", "body"} {
+		t.Run(missing, func(t *testing.T) {
+			headers := &extProcPb.HeadersResponse{Response: &extProcPb.CommonResponse{}}
+			body := requestBodyMessage(nil)
+			body.GetRequestBody().Response.HeaderMutation = &extProcPb.HeaderMutation{}
+			if missing == "headers" {
+				headers.Response = nil
+			} else {
+				body.GetRequestBody().Response = nil
+			}
+			held := &heldMessage{chunks: 1, headers: &extProcPb.ProcessingResponse{
+				Response: &extProcPb.ProcessingResponse_RequestHeaders{RequestHeaders: headers},
+			}}
+			srv := &discardStreamAcks{}
+			err := (&Server{}).sendHeldResponses(srv, &processState{}, held, body)
+			require.Error(t, err)
+			assert.Zero(t, srv.sent)
+		})
+	}
+}
+
 func BenchmarkHeldAcks(b *testing.B) {
 	for _, n := range []int{2, 64, 1024} {
 		b.Run(strconv.Itoa(n), func(b *testing.B) {
@@ -326,5 +359,88 @@ func BenchmarkHeldAcks(b *testing.B) {
 				b.Fatal(srv.sent)
 			}
 		})
+	}
+}
+
+func TestHeldMessageAssembly(t *testing.T) {
+	first := make([]byte, 2, 32)
+	copy(first, "ab")
+	t.Run("single chunk with empty end marker", func(t *testing.T) {
+		h := heldMessage{expected: 2}
+		h.appendChunk(first, false)
+		h.appendChunk(nil, true)
+		require.Same(t, &first[0], &h.body[0])
+		require.Equal(t, 2, h.chunks)
+	})
+	for _, length := range []string{"8", "", "bad", "3", "1000000000"} {
+		t.Run("content length "+length, func(t *testing.T) {
+			var st processState
+			req := withProtocolConfig(t, streamedHeaders(false, "content-length", length), extProcFilterPb.ProcessingMode_STREAMED, true)
+			resp := &extProcPb.ProcessingResponse{Response: &extProcPb.ProcessingResponse_RequestHeaders{RequestHeaders: &extProcPb.HeadersResponse{}}}
+			require.True(t, st.holdHeaders(req, resp))
+			h := st.heldRequest
+			h.appendChunk(first, false)
+			h.appendChunk([]byte("c"), false)
+			if length == "8" {
+				require.Nil(t, h.parts)
+				require.Equal(t, 8, cap(h.body))
+			}
+			h.appendChunk(nil, false)
+			h.appendChunk([]byte("def"), false)
+			h.appendChunk([]byte("gh"), true)
+			require.Equal(t, "abcdefgh", string(h.body))
+			require.Equal(t, 8, h.size)
+			require.Nil(t, h.parts)
+			require.Equal(t, 5, h.chunks)
+			require.Zero(t, first[:cap(first)][2], "must not write into a borrowed gRPC buffer")
+		})
+	}
+	t.Run("releases early fragments once the length hint is useful", func(t *testing.T) {
+		h := heldMessage{expected: 64}
+		for i := 0; i < 8; i++ {
+			h.appendChunk([]byte{byte(i)}, false)
+		}
+		require.Nil(t, h.parts)
+		require.Equal(t, 64, cap(h.body))
+		start := &h.body[0]
+		for i := 8; i < 64; i++ {
+			h.appendChunk([]byte{byte(i)}, i == 63)
+		}
+		require.Same(t, start, &h.body[0])
+		require.Len(t, h.body, 64)
+		for i, v := range h.body {
+			require.Equal(t, byte(i), v)
+		}
+	})
+	t.Run("small fragments do not reserve the declared size", func(t *testing.T) {
+		h := heldMessage{expected: 4 << 20}
+		h.appendChunk(first, false)
+		h.appendChunk(first, false)
+		require.Equal(t, len(first), cap(h.body))
+		h.appendChunk(nil, true)
+		require.Equal(t, "abab", string(h.body))
+	})
+}
+
+func BenchmarkHeldMessageAssembly(b *testing.B) {
+	const size = 4 << 20
+	data := make([]byte, size)
+	for _, chunks := range []int{1, 2, 4, 64, 256} {
+		for _, hint := range []int{0, size} {
+			b.Run("chunks="+strconv.Itoa(chunks)+"/hint="+strconv.Itoa(hint), func(b *testing.B) {
+				b.ReportAllocs()
+				b.SetBytes(size)
+				for i := 0; i < b.N; i++ {
+					h := heldMessage{expected: hint}
+					for pos := 0; pos < size; pos += size / chunks {
+						h.appendChunk(data[pos:pos+size/chunks], false)
+					}
+					h.appendChunk(nil, true)
+					if len(h.body) != size {
+						b.Fatal(len(h.body))
+					}
+				}
+			})
+		}
 	}
 }

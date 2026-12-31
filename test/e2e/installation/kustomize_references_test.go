@@ -495,3 +495,48 @@ func checkDefaultXDSFilters(t *testing.T, filters map[string]map[string]interfac
 	}
 	require.Equal(t, len(filters), matched)
 }
+
+func TestKustomizeStreamedRequestBody(t *testing.T) {
+	if _, err := exec.LookPath("kubectl"); err != nil {
+		t.Skip("kubectl not found")
+	}
+	objects := renderKustomize(t, "../../../config/overlays/streamed-request-body")
+	client := objectOfKind(t, objects, "ClientTrafficPolicy")
+	require.Equal(t, "4Mi", objectString(t, client.Object, "spec", "http2", "initialStreamWindowSize"))
+
+	const shared = "aibrix-gateway-plugins-extension-policy"
+	modes := map[string]string{}
+	for _, obj := range objects {
+		if obj.GetKind() != "EnvoyExtensionPolicy" {
+			continue
+		}
+		processors, _, err := unstructured.NestedSlice(obj.Object, "spec", "extProc")
+		require.NoError(t, err)
+		if len(processors) == 0 {
+			continue
+		}
+		modes[obj.GetName()] = objectString(t, processors[0].(map[string]interface{}), "processingMode", "request", "body")
+	}
+	require.Equal(t, map[string]string{
+		shared: "Streamed",
+		"aibrix-gateway-plugins-videos-extension-policy":           "Buffered",
+		"aibrix-gateway-plugins-videos-streaming-extension-policy": "Buffered",
+	}, modes)
+
+	policy := objectOfKind(t, objects, "EnvoyPatchPolicy")
+	patches, _, err := unstructured.NestedSlice(policy.Object, "spec", "jsonPatches")
+	require.NoError(t, err)
+	var early int
+	for _, patch := range patches {
+		p := patch.(map[string]interface{})
+		op := p["operation"].(map[string]interface{})
+		if op["path"] != "/send_body_without_waiting_for_header_response" {
+			continue
+		}
+		early++
+		require.Equal(t, "aibrix-system/aibrix-eg/http", p["name"])
+		require.Equal(t, true, op["value"])
+		require.Contains(t, op["jsonPath"], "envoyextensionpolicy/aibrix-system/"+shared+"/extproc/0")
+	}
+	require.Equal(t, 1, early)
+}

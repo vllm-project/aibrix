@@ -61,11 +61,10 @@ import (
 )
 
 const (
-	defaultGRPCMaxMessageSizeBytes = 4 * 1024 * 1024
-	envGRPCMaxMessageSizeBytes     = "AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES"
-	envDisableRateLimiting         = "AIBRIX_DISABLE_RATE_LIMITING"
-	envPriorityTierEnabled         = "AIBRIX_PRIORITY_TIER_ENABLED"
-	envCanaryRoutingEnabled        = "AIBRIX_GATEWAY_CANARY_ROUTING_ENABLED"
+	envGRPCMaxMessageSizeBytes = "AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES"
+	envDisableRateLimiting     = "AIBRIX_DISABLE_RATE_LIMITING"
+	envPriorityTierEnabled     = "AIBRIX_PRIORITY_TIER_ENABLED"
+	envCanaryRoutingEnabled    = "AIBRIX_GATEWAY_CANARY_ROUTING_ENABLED"
 )
 
 var (
@@ -468,7 +467,7 @@ func runGateway() {
 		))
 	}
 
-	grpcMaxMessageSize := utils.LoadEnvInt(envGRPCMaxMessageSizeBytes, defaultGRPCMaxMessageSizeBytes)
+	grpcMaxMessageSize := utils.LoadEnvInt(envGRPCMaxMessageSizeBytes, gateway.DefaultGRPCMaxMessageSizeBytes)
 	opts = append(opts, grpc.MaxRecvMsgSize(grpcMaxMessageSize))
 
 	// One panicking request must not take the process down with the requests in

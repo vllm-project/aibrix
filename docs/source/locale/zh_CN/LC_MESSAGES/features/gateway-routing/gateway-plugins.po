@@ -2153,25 +2153,16 @@ msgid "Message Size Configuration"
 msgstr "消息大小配置"
 
 #: ../../source/features/gateway-routing/gateway-plugins.rst:962
-msgid ""
-"Two independent size limits apply to requests flowing through the "
-"gateway. Both default to **4 MiB** and must be kept in sync when you "
-"raise or lower the limit."
-msgstr "流经网关的请求受两个独立大小限制。二者默认均为 **4 MiB** ，提高或降低限制时必须保持一致。"
+msgid "The default Envoy buffer and streamed request limit are **4 MiB**. The gateway accepts an additional **64 KiB** per gRPC message for the ext_proc wrapper."
+msgstr "Envoy 缓冲区和流式请求体的默认上限均为 **4 MiB**。网关为每条 gRPC 消息额外预留 **64 KiB**，以容纳 ext_proc 封装。"
 
 #: ../../source/features/gateway-routing/gateway-plugins.rst:965
 msgid "Gateway Plugin gRPC Buffer (``AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES``)"
 msgstr "网关插件 gRPC 缓冲区（``AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES`` ）"
 
 #: ../../source/features/gateway-routing/gateway-plugins.rst:967
-msgid ""
-"Envoy communicates with the AIBrix gateway plugin over an external-"
-"processing (ext_proc) gRPC connection. This env var controls the maximum "
-"size of a single gRPC message on that connection. Requests or responses "
-"larger than this value are rejected before they reach routing logic."
-msgstr ""
-"Envoy 通过外部处理（ext_proc）gRPC 连接与 AIBrix 网关插件通信。该环境变量控制该连接上单条 gRPC "
-"消息的最大大小。超过该值的请求或响应会在到达路由逻辑之前被拒绝。"
+msgid "This setting limits the size of one serialized ext_proc message. If a chunk fills the Envoy buffer, the message also needs room for its protobuf fields. Otherwise gRPC can reject it before the plugin can return HTTP 413."
+msgstr "此设置限制单条序列化 ext_proc 消息的大小。如果一个分块填满了 Envoy 缓冲区，消息还需要额外空间来容纳 protobuf 字段。否则，gRPC 可能会在插件返回 HTTP 413 之前拒绝该消息。"
 
 #: ../../source/features/gateway-routing/gateway-plugins.rst:969
 msgid "Configure it under ``gatewayPlugin.container.envs`` in ``values.yaml``:"
@@ -2182,32 +2173,20 @@ msgid "Envoy Connection Buffer (``clientTrafficPolicy.connection.bufferLimit``)"
 msgstr "Envoy 连接缓冲区（``clientTrafficPolicy.connection.bufferLimit`` ）"
 
 #: ../../source/features/gateway-routing/gateway-plugins.rst:981
-msgid ""
-"Envoy itself buffers each incoming HTTP connection up to ``bufferLimit`` "
-"bytes before it begins processing. If a request body exceeds this limit "
-"Envoy returns a ``413`` before the ext_proc filter is even invoked."
-msgstr ""
-"Envoy 自身会在开始处理前将每条入站 HTTP 连接缓冲至最多 ``bufferLimit`` 字节。若请求体超出该限制，Envoy 在调用 "
-"ext_proc 过滤器之前就会返回 ``413`` 。"
+msgid "The plugin waits for the complete request before selecting a backend. When streaming is enabled, both the connection buffer and the HTTP/2 stream window must fit the streamed request limit. The chart sets the window to the buffer size."
+msgstr "插件在收到完整请求后才会选择后端。启用流式请求时，连接缓冲区和 HTTP/2 流窗口都必须能够容纳允许的最大请求体。Helm Chart 会将流窗口设为与缓冲区相同的大小。"
 
 #: ../../source/features/gateway-routing/gateway-plugins.rst:983
 msgid "Configure it under ``gateway.clientTrafficPolicy`` in ``values.yaml``:"
 msgstr "在 ``values.yaml`` 的 ``gateway.clientTrafficPolicy`` 下配置："
 
 #: ../../source/features/gateway-routing/gateway-plugins.rst:993
-msgid "Keeping the two values in sync"
-msgstr "保持两个值一致"
+msgid "Larger streamed requests"
+msgstr "更大的流式请求"
 
 #: ../../source/features/gateway-routing/gateway-plugins.rst:995
-msgid ""
-"Because Envoy drops the connection before the gateway plugin sees it when"
-" ``bufferLimit`` is the binding limit, both values should always be set "
-"to the same size. When you need to support larger payloads (e.g. large "
-"KV-cache state-sync messages), update **both** fields together:"
-msgstr ""
-"当 ``bufferLimit`` 是约束上限时，Envoy "
-"会在网关插件看到请求之前断开连接，因此两个值应始终设为相同大小。需要支持更大负载（例如大型 KV-cache 状态同步消息）时，请**同时** "
-"更新这两个字段："
+msgid "Deploy a compatible plugin before setting ``gatewayPlugin.streamRequestBody`` to ``true``. Managed Envoy requires ``enableEnvoyPatchPolicy`` to deliver chunks before the plugin replies to request headers. For a 16 MiB limit, use the following settings."
+msgstr "将 ``gatewayPlugin.streamRequestBody`` 设为 ``true`` 之前，请先部署兼容的插件。托管的 Envoy 需要启用 ``enableEnvoyPatchPolicy``，才能在插件回复请求头之前发送分块。如需将上限设为 16 MiB，请使用以下配置。"
 
 #: ../../source/features/gateway-routing/gateway-plugins.rst:1013
 msgid "Observability & Telemetry"

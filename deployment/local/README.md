@@ -120,6 +120,18 @@ curl http://localhost:10080/v1/chat/completions \
 ./stop-local.sh
 ```
 
+## Optional streamed requests
+
+With a streaming-capable plugin and Mike Farah’s `yq` v4, run these commands
+from `deployment/local`. The original configuration stays buffered.
+
+```bash
+sh ../stream-request-body.sh local > /tmp/aibrix-local-streamed.yaml
+./run-local.sh -c /tmp/aibrix-local-streamed.yaml
+```
+
+See [streamed request limits](../../pkg/plugins/gateway/ENV_VARS.md#streamed-request-bodies).
+
 ## Configuration
 
 ### Endpoints (`configs/endpoints.yaml`)
