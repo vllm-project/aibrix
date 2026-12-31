@@ -1,56 +1,10 @@
-suite: Test Envoy worker threads and connection balance
+suite: Test Envoy connection balance
 templates:
   - gateway-instance/gateway.yaml
 release:
   name: aibrix
   namespace: aibrix-system
 tests:
-  - it: should leave the worker count to Envoy by default
-    documentSelector:
-      path: kind
-      value: EnvoyProxy
-    asserts:
-      - notExists:
-          path: spec.concurrency
-
-  - it: should set the worker count
-    set:
-      gateway.envoyProxy.concurrency: 4
-    documentSelector:
-      path: kind
-      value: EnvoyProxy
-    asserts:
-      - equal:
-          path: spec.concurrency
-          value: 4
-
-  - it: should leave stable.yaml worker count and CPU limit at the previous defaults
-    values:
-      - ../stable.yaml
-    documentSelector:
-      path: kind
-      value: EnvoyProxy
-    asserts:
-      - notExists:
-          path: spec.concurrency
-      - equal:
-          path: spec.provider.kubernetes.envoyDeployment.patch.value.spec.template.spec.containers[0].resources.limits.cpu
-          value: "1"
-
-  - it: should bound workers for the Envoy version pinned in vke.yaml
-    values:
-      - ../vke.yaml
-    documentSelector:
-      path: kind
-      value: EnvoyProxy
-    asserts:
-      - equal:
-          path: spec.concurrency
-          value: 4
-      - equal:
-          path: spec.provider.kubernetes.envoyDeployment.patch.value.spec.template.spec.containers[0].resources.limits.cpu
-          value: "4"
-
   - it: should not balance connections by default
     documentSelector:
       path: kind

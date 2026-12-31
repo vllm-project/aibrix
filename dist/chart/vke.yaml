@@ -129,7 +129,6 @@ gateway:
       http: 10080
   envoyProxy:
     replicas: 2
-    concurrency: 4  # Envoy v1.33.2 ignores the CPU limit; keep equal to it
     imagePullSecrets: []
     tolerations: []
     affinity:

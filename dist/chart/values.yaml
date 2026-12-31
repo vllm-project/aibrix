@@ -212,10 +212,6 @@ gateway:
       # Empty derives the filter name from the release namespace and policy name.
       extProcFilterName: ""
     replicas: 1
-    # Number of Envoy worker threads. Empty lets the default Envoy v1.39.6 derive it from
-    # its CPU limit. Older versions such as v1.33.2 start one worker per node core instead,
-    # so set this to the CPU limit there. Independent deployment only.
-    concurrency: null
     imagePullSecrets: []
     tolerations: []
     affinity:

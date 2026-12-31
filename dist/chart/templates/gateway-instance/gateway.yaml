@@ -62,9 +62,6 @@ metadata:
     {{- include "aibrix.labels" . | nindent 4 }}
     app.kubernetes.io/component: aibrix-gateway
 spec:
-{{- with .Values.gateway.envoyProxy.concurrency }}
-  concurrency: {{ int . }}
-{{- end }}
 {{- if or .Values.openTelemetry.enable .Values.gateway.envoyProxy.accessLog.enabled }}
   telemetry:
     {{- if .Values.gateway.envoyProxy.accessLog.enabled }}

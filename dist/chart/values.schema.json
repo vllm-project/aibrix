@@ -260,11 +260,6 @@
                 }
               }
             },
-            "concurrency": {
-              "type": ["integer", "null"],
-              "minimum": 1,
-              "description": "Envoy worker threads; empty lets Envoy derive them from its CPU limit"
-            },
             "replicas": {
               "type": "integer",
               "minimum": 1
