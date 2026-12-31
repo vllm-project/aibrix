@@ -43,31 +43,29 @@ Paths below are relative to `website/` unless noted otherwise.
 - Use a Mermaid code block for diagrams.
 - For display math, put `$$` on its own line before and after the equation.
 
-### Front matter
-
-```yaml
----
-title: "Your document title"
-description: "A short description of the document."
----
-```
-
 ## Contributing Blog Posts
 
 Use `content/blog/<lang>/YYYY-MM-DD-slug.mdx`, where `<lang>` is `en` for
 English or `zh` for Chinese. Use the same filename for both languages.
-The blog lists posts newest first by `date`.
 
-### Front matter
+## Front Matter
+
+Each MDX file starts with a YAML front matter block.
 
 ```yaml
 ---
-title: "Your blog title"
+title: "Your title"
+description: "A short description"
 date: "2026-01-01T10:00:00Z"
 authors: ["Your Name"]
-description: "A short summary of the post."
 ---
 ```
+
+- `title` (required) sets the main heading for a guide or blog post.
+- `description` (optional) gives search engines a short summary of the page.
+- `date` (required for blog posts) sets the publication date. The blog lists
+  the newest posts first.
+- `authors` (required for blog posts) lists the names shown below the title.
 
 ## Media
 
