@@ -106,9 +106,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	routingCtx.ModelConfig = modelConfigFromCache(s.cache, model)
 	applyConfigProfileFromPodList(routingCtx, podsArr)
 
-	// Derive and validate routing strategy (headers -> profile -> env); return 400 on invalid
-	// A pass-through request is balanced by the model's Service unless the client asks for a
-	// strategy: a profile or environment default may not support a path the gateway does not know.
+	// Pass-through requests use the model's Service unless the client sets routing-strategy.
 	if strategy, enabled := deriveRoutingStrategyFromContext(routingCtx); enabled &&
 		(!routingCtx.PassThrough || routingCtx.ReqHeaders[HeaderRoutingStrategy] != "") {
 		var ok bool
@@ -258,9 +256,8 @@ func isMultipartForm(routingCtx *types.RoutingContext) bool {
 	return isMultipartFormPath(routingCtx.ReqPath) && util.IsMultipartRequest(routingCtx.ReqHeaders[contentTypeKey])
 }
 
-// parseRequestBody validates the request body and returns the model it is for. A request that
-// names its model only in the model header is validated as if the body had named it. One on a
-// path the gateway does not know is marked to pass through unparsed instead.
+// parseRequestBody validates the body in one pass (with headerModel fallback) or marks
+// eligible unknown paths as pass-through.
 func parseRequestBody(routingCtx *types.RoutingContext, requestID string, body []byte, user utils.User, multipart bool) (string, bool, requestBodyMeta, *extProcPb.ProcessingResponse) {
 	requestPath, headerModel := routingCtx.ReqPath, routingCtx.ReqModelHeader
 
@@ -273,14 +270,12 @@ func parseRequestBody(routingCtx *types.RoutingContext, requestID string, body [
 		return model, stream, requestBodyMeta{cacheSalt: noCacheSalt}, errRes
 	}
 
-	// Use single-pass validation with headerModel as fallback for known paths,
-	// or mark eligible unknown paths as pass-through without parsing the body.
 	if headerModel != "" && isUnknownPath(requestPath) {
 		if canPassThrough(requestPath, headerModel) {
 			routingCtx.PassThrough = true
-			return headerModel, false, requestBodyMeta{unknownPath: true}, nil
+			return headerModel, false, requestBodyMeta{}, nil
 		}
-		return "", false, requestBodyMeta{unknownPath: true}, util.BuildErrorResponse(envoyTypePb.StatusCode_NotImplemented, "unknown request path", "", "", HeaderErrorRequestBodyProcessing, "true")
+		return "", false, requestBodyMeta{}, util.BuildErrorResponse(envoyTypePb.StatusCode_NotImplemented, "unknown request path", "", "", HeaderErrorRequestBodyProcessing, "true")
 	}
 
 	return validateRequestBodyWithHeaderModel(requestID, requestPath, body, user, headerModel)

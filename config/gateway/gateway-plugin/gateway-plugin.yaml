@@ -278,10 +278,7 @@ spec:
     - group: gateway.networking.k8s.io
       kind: HTTPRoute
       name: reserved-router
-  # Model HTTPRoutes created by ModelRouter match on the model header, so a request
-  # can select one directly without passing through reserved-router. Attaching
-  # them to this same policy keeps such requests behind ext_proc, and keeps one
-  # ext_proc filter for requests that ext_proc reroutes to a model route.
+  # Also select ModelRouter's per-model HTTPRoutes so direct model-header matches stay behind ext_proc.
   targetSelectors:
     - group: gateway.networking.k8s.io
       kind: HTTPRoute

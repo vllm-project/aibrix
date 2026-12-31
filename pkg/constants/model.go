@@ -139,10 +139,7 @@ const (
 )
 
 const (
-	// ModelRouterRouteLabel marks the HTTPRoutes ModelRouter creates per model. The
-	// gateway-plugins EnvoyExtensionPolicy selects routes by this label, so that a
-	// request matching a model route directly (by its model header) still passes
-	// through ext_proc.
+	// ModelRouterRouteLabel marks HTTPRoutes created by ModelRouter so EnvoyExtensionPolicy selects them.
 	ModelRouterRouteLabel      = "model.aibrix.ai/model-router"
 	ModelRouterRouteLabelValue = "true"
 )

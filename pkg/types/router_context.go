@@ -267,9 +267,7 @@ type RoutingContext struct {
 	// the request has none, and nil when the gateway did not parse the body.
 	CacheSalt        *string
 	ReqConfigProfile string
-	// ReqModelHeader is the model the client named in the model header, or empty. It is
-	// the header that selects a model's HTTPRoute directly.
-	ReqModelHeader string
+	ReqModelHeader   string // model header value, when present
 	// AsyncJobBackendID is the backend-private identifier used for a pinned
 	// asynchronous job request. It is retained only for the lifetime of this
 	// routing context so gateway error processing can replace it with the public
@@ -289,9 +287,7 @@ type RoutingContext struct {
 	// output tokens across the candidates, so it is not a sample of one
 	// completion's length.
 	MultiCandidate bool
-	// PassThrough records that the gateway does not know the request path, such as a
-	// custom path of a model, and forwards its request and response bodies unparsed.
-	PassThrough bool
+	PassThrough    bool // unknown path forwarded unparsed
 	// RespError is true when upstream response headers or response-body processing
 	// failed. Kept on RoutingContext (in addition to gateway-private
 	// processState.isRespError) because cache/RequestTracker callbacks such as

@@ -96,12 +96,7 @@ var modelPaths = []string{
 	"/v1/images/generations",
 	"/v1/images/edits",
 
-	// Video
-	// /v1/videos is intentionally omitted: the Videos API has its own reserved
-	// routes (Buffered for JSON create/status/delete, Streamed for /sync and
-	// /content), and all /v1/videos requests pin via original_destination_cluster.
-	// Matching /v1/videos on the Streamed per-model route would override the
-	// Buffered Videos policy whenever a client sends a model header.
+	// Video (/v1/videos stays on its dedicated Buffered/Streamed reserved routes)
 	"/v1/video",
 
 	// Audio
@@ -920,8 +915,7 @@ func (m *ModelRouter) updateHTTPRouteIfStale(ctx context.Context, route, desired
 	} else if route.Labels[constants.ModelRouterRouteLabel] == constants.ModelRouterRouteLabelValue && httpRouteSpecMatches(route, desired) {
 		return
 	}
-	// Routes created before the label existed get it here; without it the
-	// gateway's ext_proc policy does not select them.
+	// Backfill the ext_proc policy label on routes from older releases.
 	if route.Labels == nil {
 		route.Labels = map[string]string{}
 	}
@@ -999,8 +993,7 @@ func (m *ModelRouter) getWorkload(ctx context.Context, workload client.Object) (
 	return current, nil
 }
 
-// modelRouteLabels returns the labels of a model HTTPRoute: the label the
-// gateway's ext_proc policy selects on, plus the console's labels.
+// modelRouteLabels returns the ext_proc policy label plus any console labels.
 func modelRouteLabels(labels map[string]string) map[string]string {
 	result := map[string]string{
 		constants.ModelRouterRouteLabel: constants.ModelRouterRouteLabelValue,
