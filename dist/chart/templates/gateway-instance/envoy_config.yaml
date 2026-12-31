@@ -160,6 +160,9 @@ data:
         connect_timeout: 6s
         lb_policy: CLUSTER_PROVIDED
         dns_lookup_family: AUTO
+        {{- with dig "envoyPatchPolicy" "cluster" "httpIdleTimeout" "" .Values.gateway }}
+        {{- include "aibrix.gateway.upstreamHttpOptions" . | nindent 8 }}
+        {{- end }}
         upstream_connection_options:
           tcp_keepalive:
             keepalive_probes: 3

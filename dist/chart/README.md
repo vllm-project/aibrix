@@ -267,6 +267,35 @@ circuit breakers open. Set it to `false` to disable these gauges. This boolean
 option does not change circuit breaker limits; if the key is absent, the
 template falls back to `false`.
 
+### Upstream HTTP connection idle timeout
+
+In both Envoy Gateway and sidecar mode, `gateway.envoyPatchPolicy.cluster.httpIdleTimeout`
+controls how long Envoy keeps an HTTP connection to `original_destination_cluster`
+open with no active requests. Leaving it empty preserves Envoy's
+[default of one hour](https://www.envoyproxy.io/docs/envoy/latest/faq/configuration/timeouts).
+Use seconds with up to three decimal places (for example, `3s` or `2.5s`).
+Setting `0s` disables the idle timer.
+
+For a backend with a 5s HTTP keep-alive timeout, try the following configuration.
+
+```yaml
+gateway:
+  envoyPatchPolicy:
+    cluster:
+      httpIdleTimeout: 3s
+```
+
+Choose a value below the shortest keep-alive timeout of the directly connected
+backends. This can reduce the chance of reusing a connection as the backend
+closes it, at the cost of more frequent connections and possible TLS handshakes.
+Active requests, including long prefill and pauses between SSE events, remain
+subject to the existing route timeouts. The chart keeps the inference cluster
+on HTTP/1.1. If you override its upstream protocol, review your protocol options
+before enabling this setting.
+
+In sidecar mode, Envoy reads its static configuration at startup. After changing
+this value, restart the gateway plugin pods if the upgrade did not replace them.
+
 ### Envoy OTLP export timeout
 
 With tracing enabled, `openTelemetry.exportTimeoutMs` bounds each Envoy OTLP
