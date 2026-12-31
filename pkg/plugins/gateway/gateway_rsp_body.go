@@ -136,6 +136,8 @@ func processStreamingResponse(requestID string, bodyBytes []byte, endOfStream bo
 // engine-native metrics without altering SSE framing or client-visible errors.
 // bufferKey must be unique to the request (RoutingContext.TrackerKey); requestID,
 // which concurrent requests of one trace share, is only for logs.
+//
+//nolint:gocyclo // One pass over one chunk: line carry-over and event parsing share its state.
 func processStreamingResponseWithCapture(requestID, bufferKey string, bodyBytes []byte, endOfStream bool, capture *perfResponseCapture) (TokenUsage, bool, *extProcPb.ProcessingResponse) {
 	var usage TokenUsage
 	seenUsage := false
@@ -177,6 +179,10 @@ func processStreamingResponseWithCapture(requestID, bufferKey string, bodyBytes 
 				}
 				return usage, final, nil
 			}
+		} else if !endOfStream && len(buf)+len(bodyBytes) <= maxStreamBufferSize && bytes.IndexByte(bodyBytes, '\n') < 0 {
+			// Still mid-line: extend the carried bytes instead of copying the whole line again.
+			streamBuffers.Store(bufferKey, append(buf, bodyBytes...))
+			return usage, final, nil
 		} else {
 			bodyBytes = append(buf, bodyBytes...)
 		}
