@@ -256,6 +256,7 @@ func TestSyncIndexerAdapterWithRealIndexer(t *testing.T) {
 	// Create store with real sync indexer
 	store := cache.NewForTest()
 	realIndexer := syncindexer.NewSyncPrefixHashTable()
+	t.Cleanup(realIndexer.Close)
 	cache.SetSyncIndexerForTest(store, realIndexer)
 
 	// Get adapter
@@ -283,6 +284,22 @@ func TestSyncIndexerAdapterWithRealIndexer(t *testing.T) {
 	err = syncIndexer.ProcessBlockStored(ctx, blockStoredEvent)
 	if err != nil {
 		t.Errorf("ProcessBlockStored failed with real indexer: %v", err)
+	}
+
+	// Only the text before the image should match by tokens alone.
+	text, image := []byte{1, 2, 3, 4}, []byte{5, 6, 7, 8}
+	event := kvevent.BlockStoredEvent{
+		BlockHashes: []int64{6001, 6002}, Tokens: [][]byte{text, image},
+		ExtraKeys: [][]interface{}{nil, {[]interface{}{"img-a", int8(0)}}},
+		ModelName: "extra-keys-model", LoraID: -1, SourcePod: "test-ns/test-pod", GroupIdx: -1,
+	}
+	if err := syncIndexer.ProcessBlockStored(ctx, event); err != nil {
+		t.Fatal(err)
+	}
+	ready := map[string]struct{}{event.SourcePod: {}}
+	matches, _ := realIndexer.MatchPrefix(event.ModelName, event.LoraID, append(text, image...), ready)
+	if got := matches[event.SourcePod]; got != 50 {
+		t.Errorf("text followed by an image scored %d, want 50", got)
 	}
 
 	// Test ProcessBlockRemoved

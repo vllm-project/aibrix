@@ -31,6 +31,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/vllm-project/aibrix/pkg/utils"
+	"github.com/vmihailenco/msgpack/v5"
 	"k8s.io/klog/v2"
 )
 
@@ -174,12 +175,21 @@ type PodInfo struct {
 	// tiers has a bit for each (KV-cache group, storage tier) holding the
 	// prefix on this pod, see tierBit. Guarded by the context's prefixMu.
 	tiers uint64
+	// reported is set once a BlockStored event names this prefix on this pod.
+	// Until then only routing vouches for the entry, and the engine evicting any
+	// block with the same tokens drops it. Guarded by prefixMu.
+	reported bool
 }
 
 // PrefixStore manages prefix hashes for a specific (model, lora_id) context
 type PrefixStore struct {
 	// Second-level hash: prefixHash → pods
 	prefixMap map[uint64]map[string]*PodInfo
+
+	// salted maps the hash of a prefix's tokens alone to the salted hashes that
+	// routing recorded for the same tokens, so an eviction can find them. Made
+	// on first use.
+	salted map[uint64]map[uint64]struct{}
 
 	// Metadata
 	createTime    time.Time
@@ -190,6 +200,33 @@ type PrefixStore struct {
 // EngineHashMapping maintains unidirectional mapping
 type EngineHashMapping struct {
 	engineToAibrix map[int64]uint64 // engine block hash → aibrix prefix hash
+	// tokenHashes holds the hash of the tokens alone up to a block, extra keys
+	// left out, for the blocks where it differs from engineToAibrix.
+	tokenHashes map[int64]uint64
+}
+
+// tokenHash returns the hash of the tokens alone up to a block, which is what
+// routing records for it, salt aside.
+func (m *EngineHashMapping) tokenHash(engineBlockHash int64) (uint64, bool) {
+	if hash, ok := m.tokenHashes[engineBlockHash]; ok {
+		return hash, true
+	}
+	hash, ok := m.engineToAibrix[engineBlockHash]
+	return hash, ok
+}
+
+// record maps a block to its index hash, noting its tokens-only hash if extra
+// keys set the two apart.
+func (m *EngineHashMapping) record(engineBlockHash int64, aibrixHash, tokenHash uint64) {
+	m.engineToAibrix[engineBlockHash] = aibrixHash
+	if tokenHash != aibrixHash {
+		m.tokenHashes[engineBlockHash] = tokenHash
+	}
+}
+
+func (m *EngineHashMapping) forget(engineBlockHash int64) {
+	delete(m.engineToAibrix, engineBlockHash)
+	delete(m.tokenHashes, engineBlockHash)
 }
 
 // ContextData holds all data for a specific context with separate locks
@@ -294,6 +331,14 @@ func (s *SyncPrefixHashTable) Close() {
 // readyPods may be a shared read-only map (such as PodArray.KeySet) and must not
 // be modified.
 func (s *SyncPrefixHashTable) MatchPrefix(modelName string, loraID int64, tokens []byte, readyPods map[string]struct{}) (map[string]int, []uint64) {
+	return s.MatchPrefixWithCacheSalt(modelName, loraID, "", tokens, readyPods)
+}
+
+// MatchPrefixWithCacheSalt is MatchPrefix for a request carrying a cache_salt
+// that the engine keys its first block by (vLLM). The salt is folded into the
+// first block's hash as ProcessBlockStored does for that block's extra keys, so
+// the request matches only blocks stored under the same salt. "" is no salt.
+func (s *SyncPrefixHashTable) MatchPrefixWithCacheSalt(modelName string, loraID int64, cacheSalt string, tokens []byte, readyPods map[string]struct{}) (map[string]int, []uint64) {
 	ctx := ModelContext{
 		ModelName: modelName,
 		LoraID:    loraID,
@@ -302,7 +347,7 @@ func (s *SyncPrefixHashTable) MatchPrefix(modelName string, loraID int64, tokens
 	// Lock-free context lookup
 	value, exists := s.contextMap.Load(ctx)
 	if !exists {
-		return map[string]int{}, s.GetPrefixHashes(tokens)
+		return map[string]int{}, s.prefixHashes(tokens, s.blockSize, cacheSalt)
 	}
 
 	contextData := value.(*ContextData)
@@ -312,7 +357,7 @@ func (s *SyncPrefixHashTable) MatchPrefix(modelName string, loraID int64, tokens
 	if blockSize == 0 {
 		blockSize = s.blockSize
 	}
-	prefixHashes := s.prefixHashes(tokens, blockSize)
+	prefixHashes := s.prefixHashes(tokens, blockSize, cacheSalt)
 
 	// Check if marked for eviction (lock-free)
 	if contextData.markedForEviction.Load() {
@@ -391,6 +436,30 @@ func (s *SyncPrefixHashTable) MatchPrefix(modelName string, loraID int64, tokens
 	return prefixMatchPods, prefixHashes
 }
 
+// MessagePack keeps binary prompt embeddings distinct from string cache salts.
+func encodeExtraKeys(event BlockStored) ([][]byte, error) {
+	var result [][]byte
+	n := min(len(event.ExtraKeys), len(event.BlockHashes))
+	for i, keys := range event.ExtraKeys[:n] {
+		// vLLM lists the adapter first. Its name already scopes the index.
+		if event.LoraName != "" && len(keys) > 0 && keys[0] == event.LoraName {
+			keys = keys[1:]
+		}
+		if len(keys) == 0 {
+			continue
+		}
+		encoded, err := msgpack.Marshal(keys)
+		if err != nil {
+			return nil, fmt.Errorf("encode extra keys of engine block %d: %w", event.BlockHashes[i], err)
+		}
+		if result == nil {
+			result = make([][]byte, n)
+		}
+		result[i] = encoded
+	}
+	return result, nil
+}
+
 // ProcessBlockStored handles BlockStored events
 func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 	// Validate input
@@ -403,6 +472,12 @@ func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 	}
 	if len(event.BlockHashes) != len(event.Tokens) {
 		return fmt.Errorf("block hashes and tokens length mismatch: %d vs %d", len(event.BlockHashes), len(event.Tokens))
+	}
+
+	// Reject the entire event before creating a context or changing its block size.
+	encodedExtraKeys, err := encodeExtraKeys(event)
+	if err != nil {
+		return err
 	}
 
 	ctx := ModelContext{
@@ -456,8 +531,9 @@ func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 	}, 0)
 
 	// ParentBlockHash is the parent of the first block only; each later block
-	// chains from the one before it, matching GetPrefixHashes.
-	parentAibrixHash := s.seed
+	// chains from the one before it, matching GetPrefixHashes. parentTokenHash is
+	// the same chain without extra keys.
+	parentAibrixHash, parentTokenHash := s.seed, s.seed
 	if event.ParentBlockHash != nil {
 		ph, exists := hashMapping.engineToAibrix[*event.ParentBlockHash]
 		if !exists {
@@ -468,6 +544,7 @@ func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 			return nil
 		}
 		parentAibrixHash = ph
+		parentTokenHash, _ = hashMapping.tokenHash(*event.ParentBlockHash)
 	}
 
 	for i, engineBlockHash := range event.BlockHashes {
@@ -479,16 +556,24 @@ func (s *SyncPrefixHashTable) ProcessBlockStored(event BlockStored) error {
 				pod  string
 			}{existingHash, event.SourcePod})
 			parentAibrixHash = existingHash
+			parentTokenHash, _ = hashMapping.tokenHash(engineBlockHash)
 			continue
 		}
 
-		// Compute AIBrix hash
+		// The tokens-only chain diverges at the first block with extra keys.
 		blockTokens := s.getBlockTokens(event, i)
 		aibrixHash := s.computeHash(parentAibrixHash, blockTokens)
-		parentAibrixHash = aibrixHash
+		tokenHash := aibrixHash
+		if parentTokenHash != parentAibrixHash {
+			tokenHash = s.computeHash(parentTokenHash, blockTokens)
+		}
+		if i < len(encodedExtraKeys) && encodedExtraKeys[i] != nil {
+			aibrixHash = s.computeHash(aibrixHash, encodedExtraKeys[i])
+		}
+		parentAibrixHash, parentTokenHash = aibrixHash, tokenHash
 
 		// Store mapping
-		hashMapping.engineToAibrix[engineBlockHash] = aibrixHash
+		hashMapping.record(engineBlockHash, aibrixHash, tokenHash)
 
 		// Need to update prefix cache
 		prefixUpdates = append(prefixUpdates, struct {
@@ -650,13 +735,52 @@ func (s *SyncPrefixHashTable) removeBlocksFromContext(ctx ModelContext, blockHas
 		}
 		orphaned = append(orphaned, engineBlockHashes...)
 	}
+	// The pod is done with these blocks, so what only routing recorded for their
+	// tokens is stale too: routing does not see the images or prompt embeds the
+	// engine keys a block by, and older engines do not publish cache_salt.
+	for _, engineBlockHash := range blockHashes {
+		tokenHash, exists := contextData.hashMapping.tokenHash(engineBlockHash)
+		if !exists {
+			continue
+		}
+		prefixStore.dropRoutedLocked(tokenHash, event.SourcePod, tier)
+		for salted := range prefixStore.salted[tokenHash] {
+			prefixStore.dropRoutedLocked(salted, event.SourcePod, tier)
+		}
+	}
 	contextData.prefixMu.Unlock()
 
 	// Finally drop the mappings no pod references any more
 	for _, engineBlockHash := range orphaned {
-		delete(contextData.hashMapping.engineToAibrix, engineBlockHash)
+		contextData.hashMapping.forget(engineBlockHash)
 		// Update reverse index
 		s.updateBlockIndex(engineBlockHash, ctx, false)
+	}
+}
+
+// dropRoutedLocked removes one tier from source's entry for a prefix only
+// routing recorded; an entry an engine reported is left to its own removal. An
+// empty source drops every such entry of the prefix. Callers hold prefixMu.
+func (p *PrefixStore) dropRoutedLocked(prefixHash uint64, source string, tier uint64) {
+	pods, exists := p.prefixMap[prefixHash]
+	if !exists {
+		return
+	}
+	for podName, podInfo := range pods {
+		if podInfo.reported || (source != "" && podName != source) {
+			continue
+		}
+		if source != "" {
+			podInfo.tiers &^= tier
+			if podInfo.tiers != 0 {
+				continue
+			}
+		}
+		delete(pods, podName)
+	}
+	if len(pods) == 0 {
+		delete(p.prefixMap, prefixHash)
+		p.totalPrefixes--
 	}
 }
 
@@ -722,6 +846,41 @@ func (s *SyncPrefixHashTable) AddPrefixWithMedium(modelName string, loraID int64
 		}
 	}
 
+	return nil
+}
+
+// AddRoutedPrefix is AddPrefix for the pod a request was routed to. cacheSalt is
+// the salt hashed into prefixHashes (see MatchPrefixWithCacheSalt), "" for none,
+// and tokens are the request's. A salted entry is also linked to the hash of its
+// tokens alone, which is how a BlockRemoved finds it when the engine does not
+// publish the salt (vLLM before 0.17.0) or keyed the block by more than the salt.
+func (s *SyncPrefixHashTable) AddRoutedPrefix(modelName string, loraID int64, podName, cacheSalt string, tokens []byte, prefixHashes []uint64) error {
+	if err := s.AddPrefix(modelName, loraID, podName, prefixHashes); err != nil || cacheSalt == "" {
+		return err
+	}
+
+	contextData := s.getOrCreateContextData(ModelContext{ModelName: modelName, LoraID: loraID})
+	blockSize := int(contextData.blockSize.Load())
+	if blockSize == 0 {
+		blockSize = s.blockSize
+	}
+	tokenHashes := s.prefixHashes(tokens, blockSize, "")
+
+	contextData.prefixMu.Lock()
+	defer contextData.prefixMu.Unlock()
+	prefixStore := contextData.prefixStore
+	for i, salted := range prefixHashes[:min(len(prefixHashes), len(tokenHashes))] {
+		if podInfo, ok := prefixStore.prefixMap[salted][podName]; !ok || podInfo.reported {
+			continue
+		}
+		if prefixStore.salted == nil {
+			prefixStore.salted = make(map[uint64]map[uint64]struct{})
+		}
+		if prefixStore.salted[tokenHashes[i]] == nil {
+			prefixStore.salted[tokenHashes[i]] = make(map[uint64]struct{})
+		}
+		prefixStore.salted[tokenHashes[i]][salted] = struct{}{}
+	}
 	return nil
 }
 
@@ -806,7 +965,7 @@ func (s *SyncPrefixHashTable) dropOrphanedBlocks(
 		if _, gone := orphaned[aibrixHash]; !gone {
 			continue
 		}
-		delete(contextData.hashMapping.engineToAibrix, engineBlockHash)
+		contextData.hashMapping.forget(engineBlockHash)
 		blocks = append(blocks, engineBlockHash)
 	}
 	s.removeBlockIndexEntries(ctx, blocks)
@@ -840,10 +999,10 @@ func (s *SyncPrefixHashTable) removeBlockIndexEntries(ctx ModelContext, blocks [
 
 // GetPrefixHashes computes prefix hashes for given tokens
 func (s *SyncPrefixHashTable) GetPrefixHashes(tokens []byte) []uint64 {
-	return s.prefixHashes(tokens, s.blockSize)
+	return s.prefixHashes(tokens, s.blockSize, "")
 }
 
-func (s *SyncPrefixHashTable) prefixHashes(tokens []byte, blockSize int) []uint64 {
+func (s *SyncPrefixHashTable) prefixHashes(tokens []byte, blockSize int, cacheSalt string) []uint64 {
 	numBlocks := len(tokens) / blockSize
 	prefixHashes := make([]uint64, 0, numBlocks)
 	digest := xxhash.NewWithSeed(s.seed)
@@ -872,6 +1031,10 @@ func (s *SyncPrefixHashTable) prefixHashes(tokens []byte, blockSize int) []uint6
 
 		// Compute hash for this block
 		currentHash := digest.Sum64()
+		if i == 0 && cacheSalt != "" {
+			encoded, _ := msgpack.Marshal([]interface{}{cacheSalt}) // a string always encodes
+			currentHash = s.computeHash(currentHash, encoded)
+		}
 		prefixHashes = append(prefixHashes, currentHash)
 
 		// Update parent hash for next iteration
@@ -898,6 +1061,7 @@ func (s *SyncPrefixHashTable) getOrCreateContextData(ctx ModelContext) *ContextD
 		},
 		hashMapping: &EngineHashMapping{
 			engineToAibrix: make(map[int64]uint64),
+			tokenHashes:    make(map[int64]uint64),
 		},
 	}
 	newContextData.prefixStore.lastAccess.Store(time.Now().Unix())
@@ -918,18 +1082,18 @@ func (s *SyncPrefixHashTable) getOrCreateContextData(ctx ModelContext) *ContextD
 	return actual.(*ContextData)
 }
 
-// computeHash computes hash given parent hash and tokens
-func (s *SyncPrefixHashTable) computeHash(parentHash uint64, blockTokens []byte) uint64 {
+// computeHash extends a prefix hash with block tokens or encoded extra keys.
+func (s *SyncPrefixHashTable) computeHash(parentHash uint64, data []byte) uint64 {
 	digest := xxhash.NewWithSeed(s.seed)
 	var parentHashBytes [8]byte
 	binary.LittleEndian.PutUint64(parentHashBytes[:], parentHash)
 	_, _ = digest.Write(parentHashBytes[:])
-	_, _ = digest.Write(blockTokens)
+	_, _ = digest.Write(data)
 	return digest.Sum64()
 }
 
-// addPrefixToPodLocked adds or updates pod info for a prefix and records that
-// the given tier bit holds it (caller must hold lock)
+// addPrefixToPodLocked adds or updates pod info for a prefix an engine event
+// reported and records that the given tier bit holds it (caller must hold lock)
 func (s *SyncPrefixHashTable) addPrefixToPodLocked(prefixStore *PrefixStore, prefixHash uint64, podName string, tier uint64) {
 	now := time.Now().Unix()
 
@@ -943,10 +1107,12 @@ func (s *SyncPrefixHashTable) addPrefixToPodLocked(prefixStore *PrefixStore, pre
 	if podInfo, exists := pods[podName]; exists {
 		podInfo.LastAccessTime.Store(now)
 		podInfo.tiers |= tier
+		podInfo.reported = true
 	} else {
 		pods[podName] = &PodInfo{
 			SourcePod: podName,
 			tiers:     tier,
+			reported:  true,
 		}
 		pods[podName].LastAccessTime.Store(now)
 	}
@@ -1144,6 +1310,17 @@ func (s *SyncPrefixHashTable) evictExpiredPodsInBatch(contexts []evictionContext
 			if len(pods) == 0 {
 				delete(prefixStore.prefixMap, prefixHash)
 				prefixStore.totalPrefixes--
+			}
+		}
+		// Links to salted entries that are gone, by expiry or removal.
+		for tokenHash, salted := range prefixStore.salted {
+			for hash := range salted {
+				if _, held := prefixStore.prefixMap[hash]; !held {
+					delete(salted, hash)
+				}
+			}
+			if len(salted) == 0 {
+				delete(prefixStore.salted, tokenHash)
 			}
 		}
 		contextData.prefixMu.Unlock()

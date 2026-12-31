@@ -112,6 +112,7 @@ func TestHandleBlockStoredEvent(t *testing.T) {
 	event := &kvcache.BlockStoredEvent{
 		BlockHashes:     []int64{1001, 1002, 1003},
 		ParentBlockHash: &[]int64{1000}[0],
+		ExtraKeys:       [][]interface{}{nil, {"tenant-a"}, nil},
 		TokenIDs: [][]byte{
 			int32SliceToBytes([]int32{1, 2, 3}),
 			int32SliceToBytes([]int32{4, 5, 6}),
@@ -129,6 +130,7 @@ func TestHandleBlockStoredEvent(t *testing.T) {
 	}
 
 	storedEvent := syncIndexer.storedEvents[0]
+	assert.Equal(t, event.ExtraKeys, storedEvent.ExtraKeys)
 	if len(storedEvent.BlockHashes) != 3 {
 		t.Errorf("Expected 3 block hashes, got %d", len(storedEvent.BlockHashes))
 	}

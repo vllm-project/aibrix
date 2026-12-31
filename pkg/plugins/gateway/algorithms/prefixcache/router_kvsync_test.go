@@ -582,3 +582,76 @@ func TestKVSyncPostRouteUpdateAddsToAdapterContext(t *testing.T) {
 	matched, _ = k.syncIndexer.MatchPrefix("sql-lora", -1, tokens, pod2)
 	assert.Empty(t, matched, "nothing should be indexed under the adapter's own name")
 }
+
+func TestKVSyncVLLMCacheSalt(t *testing.T) {
+	const salted = `{"model":"test-model","prompt":"x","cache_salt":"tenant-a"}`
+	tokens := tokenizer.IntToByteArray([]int{2001, 2002, 2003, 2004})
+	request := func(t *testing.T, body string) *types.RoutingContext {
+		ctx := newCompletionsContext(t, body)
+		ctx.SetPrefixTokens(tokens)
+		return ctx
+	}
+	newRouter := func(t *testing.T, pods *utils.PodArray) *kvSyncPrefixCacheRouter {
+		store := cache.NewWithPodsForTest(pods.All(), "test-model")
+		t.Cleanup(store.Close)
+		index := syncindexer.NewSyncPrefixHashTable()
+		t.Cleanup(index.Close)
+		return &kvSyncPrefixCacheRouter{cache: store, syncIndexer: index}
+	}
+	pod := func(name, ip string) *v1.Pod {
+		p := newPod(name, ip, true, map[string]string{constants.ModelLabelName: "test-model", constants.ModelLabelEngine: "vllm"})
+		p.Namespace = "default"
+		return p
+	}
+
+	t.Run("match only the same salt", func(t *testing.T) {
+		pods := &utils.PodArray{Pods: []*v1.Pod{pod("pod1", "10.0.0.1"), pod("pod2", "10.0.0.2")}}
+		k := newRouter(t, pods)
+		for _, event := range []syncindexer.BlockStored{
+			{BlockHashes: []int64{9000}, SourcePod: "default/pod1", ExtraKeys: [][]interface{}{{"tenant-a"}}},
+			{BlockHashes: []int64{9001}, SourcePod: "default/pod2"},
+		} {
+			event.Tokens = [][]byte{tokens}
+			event.ModelName, event.LoraID, event.GroupIdx = "test-model", -1, -1
+			require.NoError(t, k.syncIndexer.ProcessBlockStored(event))
+		}
+		for body, want := range map[string][]float64{
+			salted:                                {100, 0},
+			`{"model":"test-model","prompt":"x"}`: {0, 100},
+			`{"model":"test-model","prompt":"x","cache_salt":"tenant-b"}`: {0, 0},
+		} {
+			scores, _, err := k.ScoreAll(request(t, body), pods)
+			require.NoError(t, err)
+			assert.InDeltaSlice(t, want, scores, 0.01, body)
+		}
+	})
+
+	// Older vLLM events omit the salt. Eviction must still clear both routing paths.
+	for _, method := range []string{"Route", "PostRouteUpdate"} {
+		t.Run(method, func(t *testing.T) {
+			pods := &utils.PodArray{Pods: []*v1.Pod{pod("pod1", "10.0.0.1")}}
+			k := newRouter(t, pods)
+			ctx := request(t, salted)
+			if method == "Route" {
+				_, err := k.Route(ctx, pods)
+				require.NoError(t, err)
+			} else {
+				require.NoError(t, k.PostRouteUpdate(ctx, pods, pods.Pods[0]))
+			}
+			score := func() float64 {
+				scores, _, err := k.ScoreAll(request(t, salted), pods)
+				require.NoError(t, err)
+				return scores[0]
+			}
+			require.NoError(t, k.syncIndexer.ProcessBlockStored(syncindexer.BlockStored{
+				BlockHashes: []int64{9100}, Tokens: [][]byte{tokens},
+				ModelName: "test-model", LoraID: -1, SourcePod: "default/pod1", GroupIdx: -1,
+			}))
+			require.InDelta(t, 100, score(), 0.01)
+			require.NoError(t, k.syncIndexer.ProcessBlockRemoved(syncindexer.BlockRemoved{
+				BlockHashes: []int64{9100}, ModelName: "test-model", LoraID: -1, SourcePod: "default/pod1", GroupIdx: -1,
+			}))
+			assert.InDelta(t, 0, score(), 0.01)
+		})
+	}
+}
