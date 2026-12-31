@@ -1151,7 +1151,14 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 	// encode stage still has to run without them, to drop the client's ec_transfer_params.
 	var hadEncoders bool
 	if !isPD {
-		readyPods, encoders = encode.SplitEncoders(readyPods)
+		// Only cache the split for the exact routable snapshot. A request's
+		// label selector may have narrowed either side of the partition.
+		if isSnapshot(readyPods, routableSnapshot) {
+			routableSnapshot, encoders = routableSnapshot.ServingAndEncoders()
+			readyPods = routableSnapshot.All()
+		} else {
+			readyPods, encoders = encode.SplitEncoders(readyPods)
+		}
 		hadEncoders = len(encoders) > 0
 		encoders = s.podBlacklist.FilterBlacklisted(encoders)
 	}

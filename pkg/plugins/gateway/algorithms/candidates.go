@@ -151,8 +151,8 @@ func SelectCandidates(ctx *types.RoutingContext, c cache.Cache, router types.Rou
 // CandidateFinder.FindCandidates and full-fleet CandidateScores calls so they
 // can reuse snapshot-level indexes such as PodArray.KeySet and PodArray.ByKey.
 // Callers must pass readyPodList only when its pods are the exact ready set
-// entering the stage (no external filter, encoder split, or blacklist
-// narrowing has modified the set).
+// entering the stage: the routable snapshot or its cached serving subset, not
+// a list narrowed per request by an external filter or the blacklist.
 func SelectCandidatesFromPodList(ctx *types.RoutingContext, c cache.Cache, router types.Router, readyPodList types.PodList, filterScout func([]*v1.Pod) []*v1.Pod) []*v1.Pod {
 	if readyPodList == nil {
 		return nil
