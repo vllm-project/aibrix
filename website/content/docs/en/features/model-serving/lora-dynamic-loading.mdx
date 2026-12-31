@@ -17,7 +17,7 @@ This reduces resource consumption by reusing base models across different tasks 
 
 We develop a ModelAdapter [controller](https://kubernetes.io/docs/concepts/architecture/controller/) to manage the lora model adapter lifecycle. User can submit a lora [Custom Resource](https://kubernetes.io/docs/concepts/extend-kubernetes/api-extension/custom-resources/) and controller will register to the matching pods, configure the service discovery and expose the adapter status.
 
-[![lora-controller-workflow](/images/docs/lora-controller-workflow.png)](/images/docs/lora-controller-workflow.png)
+[![lora-controller-workflow](/docs/lora-dynamic-loading/lora-controller-workflow.png)](/docs/lora-dynamic-loading/lora-controller-workflow.png)
 
 ### ModelAdapter Lifecycle and Phase Transitions [#modeladapter-lifecycle-and-phase-transitions]
 
@@ -215,7 +215,7 @@ curl -v http://${ENDPOINT}/v1/completions \
 
 Here’s the resources created associated with the lora custom resource.
 
-[![lora-service-discovery-resources](/images/docs/lora-service-discovery-resources.png)](/images/docs/lora-service-discovery-resources.png)
+[![lora-service-discovery-resources](/docs/lora-dynamic-loading/lora-service-discovery-resources.png)](/docs/lora-dynamic-loading/lora-service-discovery-resources.png)
 
 1. A new Kubernetes service will be created with the exact same name as ModelAdapter name.
 

@@ -34,7 +34,7 @@ test("both languages publish every guide and blog article", async t => {
       assert.ok(urls.has(url), `Missing search entry: ${url}`);
       assert.ok(files.has("out" + url + "index.html"), url);
     }
-    for (const article of globSync("*.mdx", { cwd: "content/blog" })) {
+    for (const article of globSync("*.mdx", { cwd: "content/blog/en" })) {
       const slug = article.slice(0, -4);
       assert.ok(files.has(`out/${lang}/blog/${slug}/index.html`), slug);
     }
@@ -73,8 +73,8 @@ test("page metadata matches the source language, front matter and canonical URLs
       check(`/${lang}/docs/${slug}`, `content/docs/${lang}/${file}`);
     }
     check(`/${lang}/blog/`);
-    for (const file of globSync("*.mdx", { cwd: "content/blog" })) {
-      check(`/${lang}/blog/${file.slice(0, -4)}/`, `content/blog/${file}`, true);
+    for (const file of globSync("*.mdx", { cwd: "content/blog/en" })) {
+      check(`/${lang}/blog/${file.slice(0, -4)}/`, `content/blog/en/${file}`, true);
     }
   }
 

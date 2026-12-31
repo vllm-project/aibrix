@@ -15,7 +15,7 @@ ModelWarmup 是实验性功能，其 API 和行为在后续版本中可能发生
 
 `ModelWarmup` 在选定的 Kubernetes 节点上支持有限的 `Once` 生命周期和长期运行的 `Continuous` 生命周期。资源可以仅包含镜像、仅包含自定义操作，也可以将二者组合：镜像条目会让容器运行时拉取镜像并运行一条可安全结束的命令；自定义操作可以检查节点或下载制品；组合操作则同时完成这两项工作。它不会启动推理引擎，也不会用作工作负载门禁。
 
-[![ModelWarmup 在每个选中的节点上运行固定到该节点的 Job，预加载镜像并下载模型制品](/images/docs/modelwarmup-overview.png)](/images/docs/modelwarmup-overview.png)
+[![ModelWarmup 在每个选中的节点上运行固定到该节点的 Job，预加载镜像并下载模型制品](/docs/model-warmup/modelwarmup-overview.png)](/docs/model-warmup/modelwarmup-overview.png)
 
 ## 工作流程与数据流 [#workflow-and-data-flow]
 

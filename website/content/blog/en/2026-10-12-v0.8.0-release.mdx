@@ -30,7 +30,7 @@ Together, these capabilities allow **model availability to be reconciled indepen
 
 For the design and implementation details, see [AIBrix ModelClaim: Engine-Aware GPU Sharing for Long-Tail Models](../2026-10-12-modelclaim-gpu-sharing/).
 
-![ModelClaim in AIBrix](/images/blog/v0.8.0-release/modelclaim-architecture.png)
+![ModelClaim in AIBrix](/blog/2026-10-12-v0.8.0-release/modelclaim-architecture.png)
 
 ## Model Warmup and Operational Improvements [#model-warmup-and-operational-improvements]
 
@@ -40,7 +40,7 @@ ModelWarmup allows operators to target selected nodes and **preload container im
 
 As an experimental feature in this release, ModelWarmup establishes the foundation for more advanced model preparation and faster workload startup, while its API and capabilities continue to evolve.
 
-![ModelWarmup in AIBrix](/images/blog/v0.8.0-release/modelwarmup-architecture.png)
+![ModelWarmup in AIBrix](/blog/2026-10-12-v0.8.0-release/modelwarmup-architecture.png)
 
 ## Stateful Routing for Agentic Workloads [#stateful-routing-for-agentic-workloads]
 
@@ -60,7 +60,7 @@ This gives AIBrix a foundation for routing multi-turn chat and agentic workloads
 
 rather than treating every request independently.
 
-![Agentic routing in AIBrix](/images/blog/v0.8.0-release/agentic-session-routing.png)
+![Agentic routing in AIBrix](/blog/2026-10-12-v0.8.0-release/agentic-session-routing.png)
 
 ## Asynchronous Multimodal Inference with vLLM-Omni [#asynchronous-multimodal-inference-with-vllm-omni]
 
@@ -86,7 +86,7 @@ submit → route → execute asynchronously → track → retrieve result
 
 and provides infrastructure for serving long-running multimodal workloads through the same Gateway and control plane used for traditional online inference.
 
-![AIBrix async video generation flow](/images/blog/v0.8.0-release/async-video-generation-flow.png)
+![AIBrix async video generation flow](/blog/2026-10-12-v0.8.0-release/async-video-generation-flow.png)
 
 ## More Inference-Aware Gateway Routing [#more-inference-aware-gateway-routing]
 
@@ -108,7 +108,7 @@ Together, these capabilities move AIBrix toward a model where operators can comb
 
 without requiring the entire serving stack to come from a single implementation.
 
-![External routing with the AIBrix Gateway](/images/blog/v0.8.0-release/external-routing.png)
+![External routing with the AIBrix Gateway](/blog/2026-10-12-v0.8.0-release/external-routing.png)
 
 ## Additional Platform Improvements [#additional-platform-improvements]
 

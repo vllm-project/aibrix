@@ -67,7 +67,7 @@ $$
 
 下方的图和表展示了同一模型在两种 GPU 类型上，容量感知路由上线前后的对比。上线前，类似 least-request 的策略向两个 Deployment 发送大致相同的 QPS，导致较慢的 GPU 过载，而较快的 GPU 利用率不足。上线后，网关向较快的 GPU 发送了更多流量，利用率趋于一致。
 
-[![容量感知路由使不同 GPU 类型的利用率趋于一致](/images/docs/heterogeneous-capacity-aware-routing.png)](/images/docs/heterogeneous-capacity-aware-routing.png)
+[![容量感知路由使不同 GPU 类型的利用率趋于一致](/docs/heterogeneous-gpu/heterogeneous-capacity-aware-routing.png)](/docs/heterogeneous-gpu/heterogeneous-capacity-aware-routing.png)
 
 |  | 之前 | 之后 |
 | --- | --- | --- |
@@ -124,7 +124,7 @@ curl -v http://localhost:8888/v1/chat/completions \
 
 异构 GPU 推理包含三个主要组件：（1）LLM 请求监控，（2）异构 GPU Optimizer，（3）请求路由。下图展示整体架构。首先，LLM 请求监控负责观察历史推理请求及其模式。其次，异构 GPU Optimizer 负责选择最优 GPU 类型及对应数量。第三，请求路由负责将请求路由到最优 GPU。
 
-[![heterogeneous-gpu-diagram](/images/docs/heterogeneous-gpu-diagram.png)](/images/docs/heterogeneous-gpu-diagram.png)
+[![heterogeneous-gpu-diagram](/docs/heterogeneous-gpu/heterogeneous-gpu-diagram.png)](/docs/heterogeneous-gpu/heterogeneous-gpu-diagram.png)
 
 该特性是 [基于优化器的自动扩缩容器](/zh/docs/features/scaling-performance/autoscaling/optimizer-based-autoscaling/) 的异构形态：同一 GPU optimizer 为每种 GPU 类型提供一份基准 profile，并据此决定各类型运行多少副本。请先阅读该页了解请求追踪与 profiling 流程；本页仅说明混用 GPU 类型时的差异。
 
@@ -249,7 +249,7 @@ metadata:
 
 性能评估中发现，现有路由策略未能充分反映异构 GPU 不同的服务能力。下图表明当前路由策略无法满足指定的服务水平目标（SLO）。该评估早于上文所述的容量感知 `load-balance` 策略。
 
-[![SLO 路由动机图](/images/docs/motivation.png)](/images/docs/motivation.png)
+[![SLO 路由动机图](/docs/heterogeneous-gpu/motivation.png)](/docs/heterogeneous-gpu/motivation.png)
 
 实验配置如下：
 
@@ -278,7 +278,7 @@ curl -v http://localhost:8888/v1/chat/completions \
 
 在相同实验设置下，SLO 路由策略能够达到目标性能。
 
-[![SLO 路由动机图](/images/docs/evaluation.png)](/images/docs/evaluation.png)
+[![SLO 路由动机图](/docs/heterogeneous-gpu/evaluation.png)](/docs/heterogeneous-gpu/evaluation.png)
 
 SLO 路由策略目前支持三种变体：`slo-pack-load` 、`slo-least-load` 和 `slo-least-load-pulling` （指定 `slo` 时的默认策略）。各变体都会将请求路由到更可能满足对应 SLO 的 GPU，但在同类型 GPU 之间的分配方式不同：
 
@@ -288,4 +288,4 @@ SLO 路由策略目前支持三种变体：`slo-pack-load` 、`slo-least-load` �
 
 下图比较 `slo/slo-least-load-pulling` 与 `slo-pack-load` 变体的性能。以 `least-request` 策略作为公平对比的基线。
 
-[![SLO 路由动机图](/images/docs/variation_comparison.png)](/images/docs/variation_comparison.png)
+[![SLO 路由动机图](/docs/heterogeneous-gpu/variation_comparison.png)](/docs/heterogeneous-gpu/variation_comparison.png)

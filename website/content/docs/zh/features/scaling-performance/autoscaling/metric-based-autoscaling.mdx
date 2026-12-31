@@ -311,7 +311,7 @@ kubectl logs <aibrix-controller-manager-podname> -n aibrix-system -f
 
 预期日志输出。可以看到当前指标为 gpu_cache_usage_perc。你可以查看每个 pod 的当前指标值。
 
-[![AIBrix controller manager 输出](/images/docs/aibrix-controller-manager-output.png)](/images/docs/aibrix-controller-manager-output.png)
+[![AIBrix controller manager 输出](/docs/metric-based-autoscaling/aibrix-controller-manager-output.png)](/docs/metric-based-autoscaling/aibrix-controller-manager-output.png)
 
 ### 自定义资源状态 [#custom-resource-status]
 
@@ -323,7 +323,7 @@ kubectl describe podautoscaler <podautoscaler-name>
 
 示例如下，可查看扩缩条件和事件以获取更多细节。
 
-[![PodAutoscaler describe](/images/docs/podautoscaler-describe.png)](/images/docs/podautoscaler-describe.png)
+[![PodAutoscaler describe](/docs/metric-based-autoscaling/podautoscaler-describe.png)](/docs/metric-based-autoscaling/podautoscaler-describe.png)
 
 ## 不同自动扩缩容器的初步实验 [#preliminary-experiments-with-different-autoscalers]
 
@@ -336,4 +336,4 @@ kubectl describe podautoscaler <podautoscaler-name>
 - 成本 第四张图显示随时间累积的相对计算成本。累积成本由时间乘以单位成本（本例中为 1）得到。实际计算成本可将单位时间的实际成本相乘得到。 HPA 最贵，因其缩容延迟窗口更长。 APA 响应最快、节省成本最多。可以看到它比另外两种自动扩缩容器波动更大。 注意，缩容窗口并非各自动扩缩机制的固有特性，而是可配置变量。HPA 使用默认值（300s）。
 - 结论 没有一种自动扩缩容器在所有指标（延迟、成本）上都优于其他。此外，结果可能取决于工作负载。基础设施应便于配置用户想要的自动扩缩机制，因为不同用户偏好不同。例如，有人更看重成本而非性能，或相反。
 
-[![结果](/images/docs/autoscaling_result.png)](/images/docs/autoscaling_result.png)
+[![结果](/docs/metric-based-autoscaling/autoscaling_result.png)](/docs/metric-based-autoscaling/autoscaling_result.png)

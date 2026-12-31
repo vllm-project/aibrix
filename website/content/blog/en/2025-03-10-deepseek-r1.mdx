@@ -6,7 +6,7 @@ authors: []
 
 This blog post introduces deploying DeepSeek R1 using AIBrix. DeepSeek-R1 demonstrates remarkable proficiency in reasoning tasks through step-by-step training process. It features 671B total parameters with 37B active parameters, and 128k context length. However, due to its large size, the deployment process is more complex. AIBrix provides enough tools that enable users to deploy and manage distributed inference services efficiently.
 
-![deepseek-r1](/images/blog/deepseek-r1/deepseek-performance.jpg) ref: https://huggingface.co/deepseek-ai/DeepSeek-R1/resolve/main/figures/benchmark.jpg
+![deepseek-r1](/blog/2025-03-10-deepseek-r1/deepseek-performance.jpg) ref: https://huggingface.co/deepseek-ai/DeepSeek-R1/resolve/main/figures/benchmark.jpg
 
 ## Prerequisites [#prerequisites]
 
@@ -105,7 +105,7 @@ AIBrix plays a crucial role in supporting the Deepseek-r1 671B model deployment.
 
 We will briefly talk about `RayClusterFleet`, `Gateway Plugin` and `Autoscaler` related capabilities for this case before we jump into the deployment.
 
-![deepseek-r1](/images/blog/deepseek-r1/deepseek-deployment.png)
+![deepseek-r1](/blog/2025-03-10-deepseek-r1/deepseek-deployment.png)
 
 `RayClusterFleet` plays a pivotal role in managing the distributed inference orchestration. It provisions pods and constructs a Ray cluster, within which the vLLM server is launched. Each mini Ray cluster thus constitutes an inference replica.
 
@@ -189,7 +189,7 @@ spec:
 
 you can use our built-in [dashboard](<https://github.com/vllm-project/aibrix/tree/main/samples/deepseek-r1/static/AIBrix%20Engine%20Dashboard%20(vLLM)-1741078999667.json>) to visit your model performance.
 
-![dashboard](/images/blog/deepseek-r1/deepseek-dashboard.png)
+![dashboard](/blog/2025-03-10-deepseek-r1/deepseek-dashboard.png)
 
 > Note: After the dashboard is imported in Grafana, you may need minor changes like `labels` in PromQL due to different prometheus setup.
 

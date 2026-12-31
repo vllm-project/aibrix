@@ -16,7 +16,7 @@ According to the performance benchmarks, the approach delivers TTFT gains that s
 
 Large language models generate text by repeatedly using the attention Key and Value tensors produced at earlier steps to predict subsequent tokens. Recomputing those tensors for every new token would introduce prohibitive overhead, so inference systems maintain a temporary memory structure known as KV cache. This cache stores previously generated Key and Value tensors across attention layers and allows the model to reuse them instead of recalculating them, improving both latency and throughput.
 
-![Prefill and Decode](/images/blog/single-node-pd/prefill-decode-pipeline.png)
+![Prefill and Decode](/blog/2026-06-16-single-node-pd/prefill-decode-pipeline.png)
 
 LLM inference can be divided into two core phases. In the **Prefill** phase, the model processes the entire input prompt in one pass and computes the initial Key-Value pairs, which are then stored in HBM as KV cache. This phase is primarily compute-intensive. In the **Decode** phase, the model uses the stored KV cache together with the newest generated token to produce the next token. Only the Key-Value pair for the new token needs to be computed and appended to the cache. Decode is therefore relatively lightweight in arithmetic terms, but because it repeatedly reads from HBM, it is mostly memory-access intensive.
 
@@ -32,7 +32,7 @@ The real value of KV cache lies in avoiding redundant computation. When multiple
 
 KV cache offloading moves KV cache from limited GPU memory into larger and lower-cost storage layers such as CPU memory, SSD, or remote storage. This makes it possible to go beyond raw GPU-memory limits.
 
-![KVCache Offloading Use Cases](/images/blog/single-node-pd/kvcache-offloading-usecases.png)
+![KVCache Offloading Use Cases](/blog/2026-06-16-single-node-pd/kvcache-offloading-usecases.png)
 
 In agentic AI workflows, the agent core and the LLM repeatedly interact across multiple turns: parsing intent, generating plans, retrieving information, integrating results, and iterating until the user goal is satisfied. Because variations of the same prompt are processed again and again, repeated Prefill becomes increasingly inefficient as the prompt grows. Reusing KV cache from previous turns helps avoid that redundant work and keeps latency under control during long reasoning chains.
 
@@ -47,7 +47,7 @@ Public industry results also suggest substantial benefits from KV cache offloadi
 
 ### The Evolution of P/D Disaggregation [#the-evolution-of-pd-disaggregation]
 
-![P/D Aggregation and Disaggregation Architectures](/images/blog/single-node-pd/pd-agg-vs-pd-disagg.png) Traditional inference often mixes Prefill and Decode on the same GPU. This mixed deployment creates several issues. First, compute-intensive Prefill can interfere with the memory-intensive Decode path, causing TPOT fluctuation. Second, the two phases compete for resources even though their hardware bottlenecks differ significantly. Third, the architecture limits targeted optimization because Prefill and Decode cannot be tuned or scaled independently.
+![P/D Aggregation and Disaggregation Architectures](/blog/2026-06-16-single-node-pd/pd-agg-vs-pd-disagg.png) Traditional inference often mixes Prefill and Decode on the same GPU. This mixed deployment creates several issues. First, compute-intensive Prefill can interfere with the memory-intensive Decode path, causing TPOT fluctuation. Second, the two phases compete for resources even though their hardware bottlenecks differ significantly. Third, the architecture limits targeted optimization because Prefill and Decode cannot be tuned or scaled independently.
 
 P/D disaggregation addresses this by decoupling Prefill and Decode onto different GPUs and using KV cache to pass context between them. This separation removes phase interference, allows phase-specific optimization, and enables independent scaling for Prefill and Decode.
 
@@ -91,7 +91,7 @@ To address these L20-specific challenges in a systematic manner, we propose the 
 
 ## AIBrix KVCache Architecture [#aibrix-kvcache-architecture]
 
-[AIBrix KVCache](https://github.com/vllm-project/aibrix) is presented as a KV cache management framework for open-source inference engines such as vLLM and SGLang. The design provides two complementary deployment modes and allows operators to choose between them based on workload behavior and hardware conditions. ![Two P/D Disaggregation Architectures](/images/blog/single-node-pd/two-pd-archs.png)
+[AIBrix KVCache](https://github.com/vllm-project/aibrix) is presented as a KV cache management framework for open-source inference engines such as vLLM and SGLang. The design provides two complementary deployment modes and allows operators to choose between them based on workload behavior and hardware conditions. ![Two P/D Disaggregation Architectures](/blog/2026-06-16-single-node-pd/two-pd-archs.png)
 
 ### Form 1: P/D Direct Disaggregation [#form-1-pd-direct-disaggregation]
 
@@ -113,7 +113,7 @@ Built upon KVCache offloading, this architecture primarily addresses the challen
 
 In the single-node L20 P/D disaggregation architecture, each request is processed according to the workflow illustrated in the figure.
 
-![KVCache-Centric Request Flow](/images/blog/single-node-pd/kv-centric-arch.png)
+![KVCache-Centric Request Flow](/blog/2026-06-16-single-node-pd/kv-centric-arch.png)
 
 First, the Router dispatches the Prefill request to a Prefill instance. The Prefill instance queries PrisKV for reusable KVCache entries. If a cache hit occurs, the corresponding KVCache is pinned and its metadata is returned. The Prefill instance then performs Prefill computation only for the cache-miss portion of the prompt, generating KVCache for the newly processed tokens.
 

@@ -23,7 +23,7 @@ title: "视频"
 
 视频生成对网关的要求比无状态 chat completion 更高。生成的视频写在创建它的那个 Pod 的本地磁盘上，因此网关必须记住每个任务属于哪个 Pod，并把后续调用路由回该 Pod。它通过异步任务登记表实现：创建成功时签发自己的不透明\*\*公开任务 ID\*\* 交给客户端，而不是引擎 ID，后端 ID 和所属 Pod 身份只保留在网关内部。
 
-[![AIBrix 异步视频生成流程](/images/docs/omni-video-async-flow.png)](/images/docs/omni-video-async-flow.png)
+[![AIBrix 异步视频生成流程](/docs/omni-video/omni-video-async-flow.png)](/docs/omni-video/omni-video-async-flow.png)
 
 ```text
 POST /v1/videos              ──►  gateway selects a pod for the model (least-request,

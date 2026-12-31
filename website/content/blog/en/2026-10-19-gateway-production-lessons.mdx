@@ -20,7 +20,7 @@ Many of the improvements we have made to AIBrix came directly from encountering 
 
 Our goal is not to present a perfect architecture, but to share practical lessons from operating inference infrastructure at scale. We hope these experiences are useful to others building similar systems—and that they encourage the community to share what they are learning as well.
 
-![AIBrix Gateway production architecture: clients send inference requests to multiple AIBrix Gateway replicas that share state through Redis and route to model deployments across three availability zones](/images/blog/gateway-production-lessons/gateway-architecture.png)
+![AIBrix Gateway production architecture: clients send inference requests to multiple AIBrix Gateway replicas that share state through Redis and route to model deployments across three availability zones](/blog/2026-10-19-gateway-production-lessons/gateway-architecture.png)
 
 ## Every Millisecond in the Routing Path Matters [#every-millisecond-in-the-routing-path-matters]
 
@@ -30,7 +30,7 @@ One example is a production Qwen3-VL embedding workload running on A100 GPUs tha
 
 Through several rounds of optimization, we reduced AIBrix Gateway routing overhead from **~10 ms to ~2 ms P99** for this workload. For the embedding workload shown above, intelligent load balancing improved backend selection and reduced P99 end-to-end latency by **~10%** compared with simpler routing—saving substantially more latency than the routing layer itself introduces.
 
-![Production latency: AIBrix Gateway adds ~2 ms P99 routing overhead while intelligent routing lowers P99 end-to-end latency by ~10%, from ~120 ms to ~110 ms, compared with baseline routing](/images/blog/gateway-production-lessons/production-latency.png)
+![Production latency: AIBrix Gateway adds ~2 ms P99 routing overhead while intelligent routing lowers P99 end-to-end latency by ~10%, from ~120 ms to ~110 ms, compared with baseline routing](/blog/2026-10-19-gateway-production-lessons/production-latency.png)
 
 Achieving this required treating the entire routing path as a hot path and continuously removing unnecessary work:
 
@@ -51,7 +51,7 @@ AIBrix Gateway therefore evaluates replica health using several complementary me
 - **Load-outlier detection** — temporarily exclude replicas whose running and waiting requests indicate abnormal overload.
 - **Progressive recovery** — use backoff and half-open probing to gradually return excluded replicas to the routing pool.
 
-![Pod blacklist in AIBrix Gateway: request failures, background health probing, load-outlier detection, and cluster or network issues feed a per-replica circuit breaker that excludes unhealthy pods from routing and fails open if every replica is excluded](/images/blog/gateway-production-lessons/health-checks-blacklist.png)
+![Pod blacklist in AIBrix Gateway: request failures, background health probing, load-outlier detection, and cluster or network issues feed a per-replica circuit breaker that excludes unhealthy pods from routing and fails open if every replica is excluded](/blog/2026-10-19-gateway-production-lessons/health-checks-blacklist.png)
 
 Blacklisting is intentionally a routing protection mechanism, not another source of availability failure. If every ready replica is excluded, the Gateway can fall back to the available replicas rather than turning a partial degradation into a complete outage.
 
@@ -69,7 +69,7 @@ AIBrix uses Redis to share routing-critical state across Gateway replicas:
 - **Session affinity** — keeps agentic and multi-turn sessions pinned to the same backend regardless of which Gateway receives the next request.
 - **Async job routing** — maps long-running jobs back to the replica holding their state.
 
-![Redis in AIBrix: how multiple Gateways share running-request counts, Gateway liveness, session affinity, and async job state through Redis, the key challenges of the running-request counter, and the performance optimizations that keep Redis overhead low](/images/blog/gateway-production-lessons/redis-shared-state.png)
+![Redis in AIBrix: how multiple Gateways share running-request counts, Gateway liveness, session affinity, and async job state through Redis, the key challenges of the running-request counter, and the performance optimizations that keep Redis overhead low](/blog/2026-10-19-gateway-production-lessons/redis-shared-state.png)
 
 Because this state can participate directly in routing decisions, Redis performance becomes part of Gateway performance. We minimize that cost through batched and pipelined operations, reusing shared state within a request, moving writes off the critical path, and falling back to local state where appropriate.
 
@@ -92,7 +92,7 @@ AIBrix provides two complementary controls:
 
 Enforcing these limits becomes more challenging when multiple Gateway instances are running for high availability. Per-replica request state must be stored and retrieved from Redis so that every Gateway makes admission decisions against a shared view of backend load. <strong>Maintaining consistency and correctness across concurrent routing decisions, while keeping Redis coordination off the critical path as much as possible, becomes part of the problem itself.</strong>
 
-![Protect the Model, Not Just the Gateway: per-replica RPS scales into a model-wide limit, per-replica inflight limits are enforced with an atomic cross-Gateway check-and-admit, and a request that exceeds either limit is rejected with 429 without consuming capacity](/images/blog/gateway-production-lessons/per-replica-capacity-limits.png)
+![Protect the Model, Not Just the Gateway: per-replica RPS scales into a model-wide limit, per-replica inflight limits are enforced with an atomic cross-Gateway check-and-admit, and a request that exceeds either limit is rejected with 429 without consuming capacity](/blog/2026-10-19-gateway-production-lessons/per-replica-capacity-limits.png)
 
 If all replicas are saturated, AIBrix returns **429** rather than continuing to overload the inference engines. One alternative is to queue requests at the Gateway until capacity becomes available, but in practice this introduces its own tradeoffs. As we discuss in the [Open Challenges](#open-challenges) section, queuing can hide demand from the autoscaler, grow rapidly under sustained load, and consume a request's remaining deadline before inference even begins.
 
@@ -116,7 +116,7 @@ To address this, we introduced **Least-Request Top-K with slow-start ramp-up**:
 - **Randomized selection** — the final target is selected uniformly from this candidate set, reducing the chance that multiple Gateway instances observing the same shared state converge on the same replica.
 - **Slow-start ramp-up** — newly Ready replicas receive a temporary synthetic load based on the load of established replicas. This prevents a new replica with zero requests from immediately appearing dramatically underloaded. The synthetic load gradually decays over a configurable ramp window, allowing the replica to take an increasing share of traffic as it warms up.
 
-![New replicas no longer receive a disproportionate amount of traffic: with plain least-request routing a newly joined pod receives a queue-depth spike, while Least-Request Top-K with ramp-up distributes traffic across replicas and gradually shifts load to the new pod](/images/blog/gateway-production-lessons/least-request-top-k.png)
+![New replicas no longer receive a disproportionate amount of traffic: with plain least-request routing a newly joined pod receives a queue-depth spike, while Least-Request Top-K with ramp-up distributes traffic across replicas and gradually shifts load to the new pod](/blog/2026-10-19-gateway-production-lessons/least-request-top-k.png)
 
 Together, these mechanisms address two different aspects of the problem: Top-K prevents distributed Gateways from repeatedly converging on the same minimum, while slow-start prevents a newly added replica from appearing artificially attractive simply because it has no traffic yet.
 
@@ -148,7 +148,7 @@ Importantly, this learned value represents observed serving capacity under the c
 
 Capacity is also only one part of the routing decision. Signals such as KV-cache availability depend on runtime telemetry from the inference engine, which is refreshed approximately every 50 ms. Even at this frequency, telemetry introduces another practical challenge: **missing, stale, and genuinely low-utilization signals are not equivalent**. A missing or stale signal should not automatically make a replica appear lightly loaded simply because no recent measurement is available. As routing incorporates more runtime signals, defining freshness and fallback behavior becomes increasingly important.
 
-![Capacity-aware routing aligns GPU utilization across different GPU types: before, similar QPS sent to a slower and a faster GPU left the faster GPU underutilized; after, more traffic goes to the faster GPU and both deployments reach similar utilization](/images/blog/gateway-production-lessons/capacity-aware-routing.png)
+![Capacity-aware routing aligns GPU utilization across different GPU types: before, similar QPS sent to a slower and a faster GPU left the faster GPU underutilized; after, more traffic goes to the faster GPU and both deployments reach similar utilization](/blog/2026-10-19-gateway-production-lessons/capacity-aware-routing.png)
 
 In production, the difference was clear. Before capacity-aware routing, similar QPS was sent to both GPU types, creating a large utilization gap. After rollout, AIBrix naturally sent **more traffic to the faster GPU**, bringing utilization across the two deployments much closer together.
 
@@ -163,7 +163,7 @@ A routing decision can depend on many signals: running requests, prefix-cache lo
 - **Metrics provide a fleet-level view** — selection and traffic distribution, routing latency, load imbalance, exclusions, errors, and routing signals.
 - **Distributed traces provide a request-level view** — allowing operators to follow an individual request through routing and inference.
 
-![Routing decision pipeline from incoming request through candidate pods, eligibility filters, routing signals, and top-K ranking to the selected pod, with the metrics emitted at each stage](/images/blog/gateway-production-lessons/routing-decision-observability.png)
+![Routing decision pipeline from incoming request through candidate pods, eligibility filters, routing signals, and top-K ranking to the selected pod, with the metrics emitted at each stage](/blog/2026-10-19-gateway-production-lessons/routing-decision-observability.png)
 
 For example, if Pod A has fewer running requests but Pod B receives the request, that does not necessarily indicate a routing failure. Pod B might have stronger prefix-cache locality or session affinity, while Pod A may have been excluded by an RPS or inflight limit.
 
@@ -171,7 +171,7 @@ Aggregate metrics tell us *that* routing behavior looks unusual. To understand *
 
 Trace context is propagated through Envoy → AIBrix Gateway → inference backend. Gateway spans capture request processing and target-pod selection, while `process.select_target_pod` records attributes such as the routing strategy, candidate and ready replicas, selected pod, and routing time. `llm.inference` and its child spans capture the Gateway-observed inference lifecycle, including time to the first response chunk and streaming through the last response chunk.
 
-![AIBrix distributed trace for one inference request, propagated across Envoy, the AIBrix Gateway plugin, and the inference backend, with a real Jaeger trace showing the span hierarchy and timing](/images/blog/gateway-production-lessons/distributed-trace.png)
+![AIBrix distributed trace for one inference request, propagated across Envoy, the AIBrix Gateway plugin, and the inference backend, with a real Jaeger trace showing the span hierarchy and timing](/blog/2026-10-19-gateway-production-lessons/distributed-trace.png)
 
 Together, these provide a practical debugging workflow: <strong>metrics tell us where to look; traces tell us what happened.</strong>
 

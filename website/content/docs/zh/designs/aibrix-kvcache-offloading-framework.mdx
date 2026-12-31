@@ -12,7 +12,7 @@ title: "AIBrix KVCache Offloading Framework"
 
 AIBrix v0.3.0 引入了 <strong>可用于生产的 KVCache Offloading Framework</strong> ，支持高效内存分层和低开销跨引擎复用。默认使用 <strong>基于 DRAM 的 L1Cache</strong> ，通过卸载 GPU 内存压力即可显著提升性能，且不会引入高延迟。若需要 <strong>多节点共享或更大规模复用</strong> ，可选择启用 <strong>L2 远程缓存</strong> ，使用分布式 KVCache 层。
 
-[![aibrix-kvcache-offloading-arch-overview](/images/docs/aibrix-kvcache-offloading-arch-overview.png)](/images/docs/aibrix-kvcache-offloading-arch-overview.png)
+[![aibrix-kvcache-offloading-arch-overview](/docs/aibrix-kvcache-offloading-framework/aibrix-kvcache-offloading-arch-overview.png)](/docs/aibrix-kvcache-offloading-framework/aibrix-kvcache-offloading-arch-overview.png)
 
 <strong>图 1. AIBrix KVCache Offloading Framework</strong>
 
@@ -28,7 +28,7 @@ AIBrix v0.3.0 引入了 <strong>可用于生产的 KVCache Offloading Framework<
 
 同时，当集群中多个引擎部署 LLM 时，引擎间 KVCache 冗余会带来显著低效。重复计算公共 prompt 前缀会浪费 GPU 周期和 HBM 带宽。AIBrix 通过高性能、共享的分布式 KVCache 实现高效 <strong>跨引擎 KV 复用</strong> ，在规模化场景下优化资源利用率。
 
-[![aibrix-infinistore-arch-overview](/images/docs/aibrix-infinistore-arch-overview.png)](/images/docs/aibrix-infinistore-arch-overview.png)
+[![aibrix-infinistore-arch-overview](/docs/aibrix-kvcache-offloading-framework/aibrix-infinistore-arch-overview.png)](/docs/aibrix-kvcache-offloading-framework/aibrix-infinistore-arch-overview.png)
 
 ## 添加新的 KVCache 后端 [#adding-new-kvcache-backends]
 

@@ -15,7 +15,7 @@ ModelWarmup is experimental. Its API and behavior may change in future releases.
 
 `ModelWarmup` supports a finite `Once` lifecycle and a long-lived `Continuous` lifecycle on selected Kubernetes nodes. A resource can be image-only, custom-only, or combined: image entries make the runtime pull an image and run a safe finite command; custom actions can check a node or download an artifact; a combined action does both. It does not start an inference engine or gate workloads.
 
-[![ModelWarmup runs a node-pinned Job on each selected node to preload images and download model artifacts](/images/docs/modelwarmup-overview.png)](/images/docs/modelwarmup-overview.png)
+[![ModelWarmup runs a node-pinned Job on each selected node to preload images and download model artifacts](/docs/model-warmup/modelwarmup-overview.png)](/docs/model-warmup/modelwarmup-overview.png)
 
 ## Workflow and data flow [#workflow-and-data-flow]
 

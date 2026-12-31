@@ -17,7 +17,7 @@ LoRA Model Adapter 支持对提高大语言模型（LLM）的模型密度并降�
 
 我们开发了 ModelAdapter [controller](https://kubernetes.io/docs/concepts/architecture/controller/) 来管理 LoRA model adapter 的生命周期。用户提交 LoRA [Custom Resource](https://kubernetes.io/docs/concepts/extend-kubernetes/api-extension/custom-resources/) 后，controller 会注册到匹配的 Pod、配置服务发现并暴露 adapter 状态。
 
-[![lora-controller-workflow](/images/docs/lora-controller-workflow.png)](/images/docs/lora-controller-workflow.png)
+[![lora-controller-workflow](/docs/lora-dynamic-loading/lora-controller-workflow.png)](/docs/lora-dynamic-loading/lora-controller-workflow.png)
 
 ### ModelAdapter 生命周期与阶段转换 [#modeladapter-lifecycle-and-phase-transitions]
 
@@ -215,7 +215,7 @@ curl -v http://${ENDPOINT}/v1/completions \
 
 以下是与 LoRA 自定义资源关联创建的资源。
 
-[![lora-service-discovery-resources](/images/docs/lora-service-discovery-resources.png)](/images/docs/lora-service-discovery-resources.png)
+[![lora-service-discovery-resources](/docs/lora-dynamic-loading/lora-service-discovery-resources.png)](/docs/lora-dynamic-loading/lora-service-discovery-resources.png)
 
 1. 会创建一个名称与 ModelAdapter 名称完全相同的 Kubernetes Service。
 

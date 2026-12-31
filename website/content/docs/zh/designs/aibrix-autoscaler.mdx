@@ -24,7 +24,7 @@ AIBrix 当前实现了 <strong>两类自动扩缩容机制</strong> ，分别适
 
    这是一种本质不同的方法，<em>不\*依赖在线指标阈值。它利用 \*\*离线剖析数据\*</em> 和 <strong>优化求解器</strong> 主动确定最优资源分配。包含 (1) LLM 请求监控和 (2) GPU Optimizer。下图给出整体架构。首先，LLM 请求监控组件负责观测历史推理请求及其模式。其次，GPU Optimizer 基于请求模式计算最优 GPU 数量建议，并将建议发送给 K8s KPA。
 
-   [![optimizer-based-podautoscaler](/images/docs/optimizer-based-podautoscaler.png)](/images/docs/optimizer-based-podautoscaler.png)
+   [![optimizer-based-podautoscaler](/docs/aibrix-autoscaler/optimizer-based-podautoscaler.png)](/docs/aibrix-autoscaler/optimizer-based-podautoscaler.png)
 
    该方法尤其适合：
    - 具有已知模式的定时或潮汐型工作负载。

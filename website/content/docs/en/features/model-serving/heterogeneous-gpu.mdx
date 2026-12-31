@@ -67,7 +67,7 @@ The learned value is the *observed per-request speed under the current workload 
 
 The figure and table below show two GPU types serving the same model, before and after capacity-aware routing was rolled out. Before, a least-request style strategy sent roughly the same QPS to both deployments, so the slower GPU was overloaded while the faster GPU was underutilized. After, the gateway sent more traffic to the faster GPU and utilization converged.
 
-[![Capacity-aware routing aligns GPU utilization across different GPU types](/images/docs/heterogeneous-capacity-aware-routing.png)](/images/docs/heterogeneous-capacity-aware-routing.png)
+[![Capacity-aware routing aligns GPU utilization across different GPU types](/docs/heterogeneous-gpu/heterogeneous-capacity-aware-routing.png)](/docs/heterogeneous-gpu/heterogeneous-capacity-aware-routing.png)
 
 |  | Before | After |
 | --- | --- | --- |
@@ -124,7 +124,7 @@ The sections below describe what the heterogeneous GPU feature provides today be
 
 There are three main components in Heterogeneous GPU Inference Feature: (1) LLM Request Monitoring, (2) Heterogeneous GPU Optimizer, (3) Request Routing. The following figure shows the overall architecture. First, LLM Request Monitoring component is responsible for monitoring the past inference requests and their request patterns. Second, Heterogeneous GPU Optimizer component is responsible for selecting the optimal GPU type and the corresponding GPU count. Third, Request Routing component is responsible for routing the request to the optimal GPU.
 
-[![heterogeneous-gpu-diagram](/images/docs/heterogeneous-gpu-diagram.png)](/images/docs/heterogeneous-gpu-diagram.png)
+[![heterogeneous-gpu-diagram](/docs/heterogeneous-gpu/heterogeneous-gpu-diagram.png)](/docs/heterogeneous-gpu/heterogeneous-gpu-diagram.png)
 
 This feature is the heterogeneous form of [Optimizer-based Autoscaler](/en/docs/features/scaling-performance/autoscaling/optimizer-based-autoscaling/): the same GPU optimizer, fed one benchmark profile per GPU type, decides how many replicas of each type to run. Read that page first for the request-tracing and profiling workflow; this page covers what is specific to mixing GPU types.
 
@@ -249,7 +249,7 @@ Important: The `minReplicas` field in the PodAutoscaler spec must be set to 0 to
 
 During the performance evaluation, we observed that the existing routing policy does not adequately account for the varying serving capacities of heterogeneous GPUs. Specifically, the subsequent plot illustrates that the current routing strategy fails to adhere to the specified Service Level Objective (SLO). This evaluation predates the capacity-aware `load-balance` strategy described above.
 
-[![SLO Routing Motivation Plot](/images/docs/motivation.png)](/images/docs/motivation.png)
+[![SLO Routing Motivation Plot](/docs/heterogeneous-gpu/motivation.png)](/docs/heterogeneous-gpu/motivation.png)
 
 The experimental configuration is as follows:
 
@@ -278,7 +278,7 @@ curl -v http://localhost:8888/v1/chat/completions \
 
 In the same experimental settings, the SLO routing policy demonstrated its capability to achieve the targeted performance objectives.
 
-[![SLO Routing Motivation Plot](/images/docs/evaluation.png)](/images/docs/evaluation.png)
+[![SLO Routing Motivation Plot](/docs/heterogeneous-gpu/evaluation.png)](/docs/heterogeneous-gpu/evaluation.png)
 
 The SLO routing policy currently supports three variations: `slo-pack-load`, `slo-least-load`, and ```slo-least-load-pulling``(default policy when ``slo``` is specified). Each variation routes requests to GPUs likely to meet their respective SLOs but differ in handling requests among GPUs of the same type:
 
@@ -288,4 +288,4 @@ The SLO routing policy currently supports three variations: `slo-pack-load`, `sl
 
 The following figure compares the performance of the `slo/slo-least-load-pulling` and `slo-pack-load` variations. `least-request` policy is used as the baseline for a fair comparison.
 
-[![SLO Routing Motivation Plot](/images/docs/variation_comparison.png)](/images/docs/variation_comparison.png)
+[![SLO Routing Motivation Plot](/docs/heterogeneous-gpu/variation_comparison.png)](/docs/heterogeneous-gpu/variation_comparison.png)

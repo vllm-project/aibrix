@@ -37,6 +37,19 @@ AIBrix is a Kubernetes-native platform for scalable GenAI inference infrastructu
 - Acceptance covers the problem and direction, not approval of a patch. Return
   to the issue for agreement before materially expanding the accepted scope.
 
+## Documentation and website
+
+- Update English and Chinese guides together. Preserve existing
+  page URLs and heading IDs, and keep both languages' `meta.json` files in sync.
+- Use `<include>` for existing YAML manifests instead of copying their contents.
+- Share guide media across languages in `website/public/docs/<topic>/`.
+  Match the guide filename without `.mdx`.
+- Store English and Chinese posts in `website/content/blog/en/` and
+  `website/content/blog/zh/`, respectively. Keep each post's `cover.svg`,
+  images, and videos together in `website/public/blog/YYYY-MM-DD-slug/`,
+  matching the full post filename without `.mdx`.
+- After website changes, run `npm run build` and `npm test` from `website/`.
+
 ## Verification
 
 Follow the [PR verification policy](.github/PULL_REQUEST_TEMPLATE.md#verification)
@@ -98,5 +111,5 @@ this task. Rules in a deeper `AGENTS.md` take precedence for that directory.
 - Go, APIs, controllers, and code generation:
   [Development guide](development/README.md#implementation-guidelines).
 - Tests: [Test guide](test/README.md).
-- Documentation and translations: [Documentation guide](docs/README.md#documentation-changes).
+- Documentation, translations, and blog posts: [Website guide](docs/README.md).
 - Python runtime: [python/aibrix/AGENTS.md](python/aibrix/AGENTS.md).

@@ -24,13 +24,13 @@ In the AIBrix v0.2.0 release, we introduced distributed KVCache for the first ti
 
 With AIBrix v0.3.0, we close these gaps and introduce a production-ready KVCache Offloading Framework, which enables efficient memory tiering and low-overhead cross-engine reuse. By default, the framework leverages **L1 DRAM-based caching**, which already provides significant performance improvements by offloading GPU memory pressure with minimal latency impact. For scenarios requiring multi-node sharing or larger-scale reuse, AIBrix allows users to optionally enable **L2 remote caching**, unlocking the benefits of a distributed KV cache layer. This release also marks the debut of <strong>InfiniStore([https://github.com/bytedance/infinistore](https://github.com/bytedance/infinistore))</strong>, a high-performance RDMA-based KV cache server developed by ByteDance, purpose-built to support large-scale, low-latency, multi-tiered KV caching for LLM inference workloads.
 
-![](/images/docs/aibrix-kvcache-offloading-arch-overview.png)
+![](/docs/aibrix-kvcache-offloading-framework/aibrix-kvcache-offloading-arch-overview.png)
 
 At the data plane, AIBrix integrates directly with vLLM through **AIBrix Offloading Connector**—a high-performance bridge designed to move data efficiently between GPU and CPU. This connector leverages optimized CUDA kernels to accelerate KV tensor transfers, minimizing overhead on critical inference paths. To scale beyond GPU memory limits, the offloading framework features a **multi-tiered cache manager** that dynamically distributes KV data across storage layers, including DRAM and RDMA-interconnected backends. This ensures large sessions and long prompts can be served without sacrificing batch size or latency. AIBrix KVCache Connector supports pluggable eviction strategies (e.g., LRU, S3FIFO) and flexible backends (e.g., **InfiniStore**) to adapt to different workload patterns and hardware environments.
 
 Additionally, we’ve refactored the existing KVCache CRD to support new backends such as **InfiniStore**, enabling broader compatibility and deployment flexibility. AIBrix now leverages multiple cache servers organized via a **consistent hashing ring**, allowing inference engines to seamlessly communicate with distributed KV nodes. This, combined with a built-in cache placement module and coordination with the global cluster manager, enables **cross-engine KV reuse**—transforming previously isolated caches into a unified, shared KV infrastructure.
 
-![](/images/blog/v0.3.0-release/aibrix-distributed-kvcache.png)
+![](/blog/2025-05-21-v0.3.0-release/aibrix-distributed-kvcache.png)
 
 This architecture not only improves token reuse and system throughput but also reduces GPU memory pressure, making it easier to deploy large models reliably at scale. Here are some benchmarks we have done. Our benchmarks cover two scenarios:
 
@@ -43,7 +43,7 @@ Figure 1 and Table 1 illustrate the performance results of all systems (Cache-X 
 
 **<em>Figure 1:</em> Average Time to First Token (seconds) with Varied QPS - Workload-1**
 
-![](/images/blog/v0.3.0-release/benchmark-kvcache-workload1.png)
+![](/blog/2025-05-21-v0.3.0-release/benchmark-kvcache-workload1.png)
 
 <strong>Note:</strong> The vLLM baseline is **EXCLUDED** from this chart because its performance is significantly worse than others’, making their curves difficult to distinguish at this scale.
 
@@ -76,7 +76,7 @@ Figure 1 and Table 1 illustrate the performance results of all systems (Cache-X 
 
 **<em>Figure 2:</em> Average Time to First Token (seconds) with Varied QPS - Workload-2**
 
-![](/images/blog/v0.3.0-release/benchmark-kvcache-workload2.png)
+![](/blog/2025-05-21-v0.3.0-release/benchmark-kvcache-workload2.png)
 
 <details>
 
@@ -109,7 +109,7 @@ For Scenario-2, we construct a workload (i.e., Workload-3) that theoretically co
 
 **<em>Figure 3:</em> Average Time to First Token (seconds) with Varied QPS - Workload-3**
 
-![](/images/blog/v0.3.0-release/benchmark-kvcache-workload3.png)
+![](/blog/2025-05-21-v0.3.0-release/benchmark-kvcache-workload3.png)
 
 <details>
 
@@ -155,7 +155,7 @@ Inference engines such as vLLM provide prefix-caching where KV cache of existing
 
 > To use [prefix-cache routing](/en/docs/features/gateway-routing/gateway-plugins/#routing-strategies), include header <em>`"routing-strategy": "prefix-cache"`</em>.
 
-![](/images/blog/v0.3.0-release/aibrix-prefix-cache-aware.png)
+![](/blog/2025-05-21-v0.3.0-release/aibrix-prefix-cache-aware.png)
 
 #### 2.2 Preble Paper based: Prefix-Cache Routing Implementation [#22-preble-paper-based-prefix-cache-routing-implementation]
 
@@ -171,7 +171,7 @@ By combining these three costs (L + M + P), Preble assigns each request to the G
 
 > To use preble based prefix-cache solution, include header <em>`"routing-strategy": "prefix-cache-preble"`</em>. Current status is *experimental*.
 
-![](/images/blog/v0.3.0-release/benchmark-routing-1k.png) ![](/images/blog/v0.3.0-release/benchmark-routing-8k.png)
+![](/blog/2025-05-21-v0.3.0-release/benchmark-routing-1k.png) ![](/blog/2025-05-21-v0.3.0-release/benchmark-routing-8k.png)
 
 *Benchmark result for different prefix cache and load aware routing strategies*
 
@@ -187,7 +187,7 @@ The Virtual Token Counter (VTC) is a fair scheduling algorithm for LLM serving b
 
 Modern LLM deployments face unpredictable workloads, fluctuating user sessions, and a wide range of prompt/generation patterns. To meet these demands, AIBrix v0.3.0 introduces a **fully modular, production-grade benchmark toolkit** designed to evaluate AI inference systems with unmatched realism and flexibility.
 
-![](/images/blog/v0.3.0-release/aibrix-benchmark-framework.png)
+![](/blog/2025-05-21-v0.3.0-release/aibrix-benchmark-framework.png)
 
 At its core, the AIBrix benchmark framework is built around a cleanly decoupled architecture: dataset generation, workload shaping, and benchmark execution. Each component can be customized independently, making it easy to plug in your own prompt logs, traffic traces, or experimental workloads—whether you're working on a new model deployment, scaling policy, or runtime optimization.
 

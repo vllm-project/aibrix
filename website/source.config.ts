@@ -32,7 +32,7 @@ export const en = manual("en");
 export const zh = manual("zh");
 export const blog = defineCollections({
   type: "doc",
-  dir: "content/blog",
+  dir: "content/blog/en",
   schema: pageSchema.extend({ date: z.string(), authors: z.array(z.string()) }),
 });
 

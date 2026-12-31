@@ -37,7 +37,7 @@ AIBrix contains both control plane components and data plane components, 100% bu
 
 The components of the control plane manage the registration of model metadata, autoscaling, model adapter registration, and enforce various types of policies. Data plane components provide configurable components for dispatching, scheduling, and serving inference requests, enabling flexible and high-performance model execution.
 
-![aibrix-architecture-v1](/images/blog/vllm-control-plane/aibrix-architecture-v1.jpeg)
+![aibrix-architecture-v1](/blog/2025-02-20-vllm-control-plane/aibrix-architecture-v1.jpeg)
 
 ## AIBrix Key Features and Innovations [#aibrix-key-features-and-innovations]
 
@@ -49,7 +49,7 @@ Deploying LoRA (Low-Rank Adaptation) models at scale has traditionally been cons
 
 AIBrix introduces high-density LoRA management, enabling dynamic adapter loading/unloading, intelligent scheduling, and LoRA-aware routing to optimize inference efficiency. By dynamically registering LoRA adapters, we enable high-density model deployment, significantly reducing inference costs—making it an ideal solution for long-tail scenarios. AIBrix leverages Kubernetes' built-in mechanisms, such as Service and EndpointSlice, for efficient LoRA model service discovery. We are also developing strategies to ensure models are placed on optimal pods with minimal interference. Beyond system-level improvements, we have introduced enhancements in vLLM to strengthen LoRA management capabilities. This design not only reduces operational overhead but also improves inference performance under mixed workloads.
 
-![aibrix-lora-controller-workflow](/images/docs/lora-controller-workflow.png)
+![aibrix-lora-controller-workflow](/docs/lora-dynamic-loading/lora-controller-workflow.png)
 
 The results? A 4.7× cost reduction in low-traffic scenarios and 1.5× savings even under high demand, all while maintaining seamless performance and eliminating bottlenecks in LoRA deployment workflows.
 
@@ -59,7 +59,7 @@ Traditional API gateways struggle with LLM inference due to the wide variability
 
 AIBrix solves this with an LLM-aware gateway, extending Envoy to support instance routing, prefix-cache awareness, and least-GPU-memory-based strategies. Instead of blindly distributing requests, our routing engine analyzes token patterns, prefill cache availability, and compute overhead to optimize traffic flow. This enables advanced features and allows users to integrate custom routing strategies.
 
-![aibrix-gateway-plugin](/images/blog/vllm-control-plane/aibrix-gateway-plugin.png)
+![aibrix-gateway-plugin](/blog/2025-02-20-vllm-control-plane/aibrix-gateway-plugin.png)
 
 We are also collaborating with Google and Kubernetes WG-Serving on the [Gateway API Inference Extension](https://github.com/kubernetes-sigs/gateway-api-inference-extension) to drive scalable, standardized solutions. By selecting a fitting routing strategy, AIBrix is able to reduce mean latency by 19.2% and P99 latency by 79% on public datasets, ensuring efficient and fair LLM inference at scale.
 
@@ -67,7 +67,7 @@ We are also collaborating with Google and Kubernetes WG-Serving on the [Gateway 
 
 AIBrix introduces a unified AI runtime and it serves as an essential bridge between the AIBrix Control Plane and inference engine pods, enabling model management, engine configuration, observability, and vendor-agnostic engine support. The runtime ensures seamless communication between the control plane and inference pods. This allows components like the LoRA adapter controller, autoscaler, and cold start manager to interact dynamically with inference containers, managing resources in a cloud-native way. The other important role is to abstract Vendor-Specific APIs and it is designed to work with diverse inference engines. Now, only vLLM is supported.
 
-![ai-engine-runtime-architecture](/images/docs/ai-engine-runtime-overview.png)
+![ai-engine-runtime-architecture](/docs/aibrix-engine-runtime/ai-engine-runtime-overview.png)
 
 ### LLM-Specific Autoscaling for Performance Optimization [#llm-specific-autoscaling-for-performance-optimization]
 
@@ -83,11 +83,11 @@ Many inference engines, such as vLLM, use built-in KV caching to mitigate this i
 
 AIBrix addresses these challenges with a distributed KV cache, enabling high-capacity, cross-engine KV reuse while optimizing network and memory efficiency. Our solution employs a scan-resistant eviction policy to persist hot KV tensors selectively, ensuring that network and memory usage is optimized by minimizing unnecessary data transfers, asynchronous metadata updates to reduce overhead, and cache-engine colocation for faster data transfer via shared memory.
 
-![aibrix-distributed-kv-cache](/images/blog/vllm-control-plane/aibrix-distributed-kv-cache.png)
+![aibrix-distributed-kv-cache](/blog/2025-02-20-vllm-control-plane/aibrix-distributed-kv-cache.png)
 
 Benchmarking with [Bird Text2SQL](https://bird-bench.github.io/) workloads shows that, even when compared to the prefix caching feature in vLLM, combining the distributed KV cache with prefix caching improves peak throughput by ~50%, reduces average and P99 TTFT by ~60% and ~70%, and lowers average and P99 ITL by ~30% and ~70%, demonstrating significant efficiency gains. A more detailed comparison is summarized in the following table.
 
-![aibrix-distributed-kv-cache-performance](/images/blog/vllm-control-plane/aibrix-distributed-kv-cache-performance.png)
+![aibrix-distributed-kv-cache-performance](/blog/2025-02-20-vllm-control-plane/aibrix-distributed-kv-cache-performance.png)
 
 ### Mix-Grain Multi-Node Inference Orchestration [#mix-grain-multi-node-inference-orchestration]
 
@@ -95,21 +95,21 @@ The release of Llama 3 (405B) and Deepseek-R1 (671B) has driven demand for multi
 
 We propose a hybrid approach combining Ray for fine-grained application orchestration and Kubernetes for coarse-grained resource management, simplifying operator design while improving flexibility and efficiency. This method is informed by ByteDance's internal experience in hosting Kubernetes and Ray workloads, addressing challenges where workload communication patterns often require frequent orchestration adjustments.
 
-![aibrix-multi-host](/images/blog/vllm-control-plane/aibrix-multi-host.png)
+![aibrix-multi-host](/blog/2025-02-20-vllm-control-plane/aibrix-multi-host.png)
 
 ### Cost-efficient and SLO-driven Heterogeneous Serving [#cost-efficient-and-slo-driven-heterogeneous-serving]
 
 Literature such as [Melange](https://arxiv.org/abs/2404.14527) and [QLM](https://dl.acm.org/doi/10.1145/3698038.3698523) has figured out that the throughput of LLM serving under specific SLO is a function of (# input tokens, # output tokens, model) under heterogeneous GPUs environments.
 
-![heterogeneous-throughput](/images/blog/vllm-control-plane/heterogeneous-throughput.png) *Throughputs of workload using the deepseek-coder-7b model on L20, V100 and A10 GPU*
+![heterogeneous-throughput](/blog/2025-02-20-vllm-control-plane/heterogeneous-throughput.png) *Throughputs of workload using the deepseek-coder-7b model on L20, V100 and A10 GPU*
 
-![heterogeneous-cost](/images/blog/vllm-control-plane/heterogeneous-cost.png) <em>While most requests of different (# input tokens, # output tokens) pairs prefer L20 for cost-efficiency, requests of # input tokens \< 200, # output tokens \< 100 prefer A10.</em>
+![heterogeneous-cost](/blog/2025-02-20-vllm-control-plane/heterogeneous-cost.png) <em>While most requests of different (# input tokens, # output tokens) pairs prefer L20 for cost-efficiency, requests of # input tokens \< 200, # output tokens \< 100 prefer A10.</em>
 
 Furthermore, when considering requests per dollar, different GPUs exhibit varying efficiency across different input-output token distributions, even for the same model, as shown above. In addition, production users frequently face GPU availability constraints, making it difficult to consistently access the same GPU types.
 
 To address these challenges, AIBrix introduces a GPU optimizer that works as an independent off-path component designed to optimize heterogeneous GPU serving. Below is the high-level architecture:
 
-![heterogeneous-architecture](/images/docs/heterogeneous-gpu-diagram.png)
+![heterogeneous-architecture](/docs/heterogeneous-gpu/heterogeneous-gpu-diagram.png)
 
 How does it work?
 
@@ -130,7 +130,7 @@ To address these challenges, AIBrix Accelerator Tools introduces:
 
 Here's an example that it mocks the missing NvmlInit Error and diagnoses the GPU failure.
 
-![mock-configuration](/images/blog/vllm-control-plane/mock-configuration.png)
+![mock-configuration](/blog/2025-02-20-vllm-control-plane/mock-configuration.png)
 
 ## Building the Future of Scalable AI with AIBrix [#building-the-future-of-scalable-ai-with-aibrix]
 

@@ -32,7 +32,7 @@ AIBrix combines both: Ray handles internal distributed computation, while Kubern
 
 Two key APIs manage Ray clusters: `RayClusterReplicaSet` and `RayClusterFleet`. These mirror Kubernetes `ReplicaSet` and `Deployment` patterns. In most cases, `RayClusterFleet` is the primary resource to configure.
 
-[![mix-grain-orchestration](/images/docs/mix-grain-orchestration.png)](/images/docs/mix-grain-orchestration.png)
+[![mix-grain-orchestration](/docs/multi-node-inference/mix-grain-orchestration.png)](/docs/multi-node-inference/mix-grain-orchestration.png)
 
 - Ray Framework Focus: Ray handles intra-application orchestration. Each application instance corresponds to a single Ray cluster.
 - Kubernetes Layer: Kubernetes operates at the outer layer, handling Ray cluster creation, autoscaling, and rolling updates.

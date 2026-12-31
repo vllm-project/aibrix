@@ -15,7 +15,7 @@ title: "基准测试与工作负载生成器"
 
 下图展示 AIBrix 基准测试的端到端步骤。图中绿色矩形高亮的是我们的组件。
 
-[![benchmark-component-doc](/images/docs/aibrix-benchmark-component-doc.png)](/images/docs/aibrix-benchmark-component-doc.png)
+[![benchmark-component-doc](/docs/benchmark-and-generator/aibrix-benchmark-component-doc.png)](/docs/benchmark-and-generator/aibrix-benchmark-component-doc.png)
 
 AIBrix 基准框架的核心是清晰解耦的架构：数据集生成、工作负载整形和基准执行。每个组件可独立定制，便于接入你自己的 prompt 日志、流量追踪或实验工作负载——无论你在做新的模型部署、扩缩策略还是运行时优化。
 
@@ -81,7 +81,7 @@ python benchmark.py --stage all \
 
 ## 运行数据集生成器 [#run-dataset-generator]
 
-[![benchmark-component-dataset-generator](/images/docs/aibrix-benchmark-dataset.png)](/images/docs/aibrix-benchmark-dataset.png)
+[![benchmark-component-dataset-generator](/docs/benchmark-and-generator/aibrix-benchmark-dataset.png)](/docs/benchmark-and-generator/aibrix-benchmark-dataset.png)
 
 AIBrix 数据集生成器的目标是生成 prompt 数据集，或将现有数据集转换为工作负载生成器可采样的格式。AIBrix 数据集生成器可生成遵循特定应用模式（即 cache sharing）的合成 prompt，或将时序追踪（例如 ShareGPT 这类开源 LLM trace）转换为标准数据集格式。合成数据集需要是以下两种格式之一：
 
@@ -125,7 +125,7 @@ python benchmark.py --stage dataset --config config.yaml
 
 ## 运行工作负载生成器 [#run-workload-generator]
 
-[![benchmark-component-workload-generator](/images/docs/aibrix-benchmark-workload.png)](/images/docs/aibrix-benchmark-workload.png)
+[![benchmark-component-workload-generator](/docs/benchmark-and-generator/aibrix-benchmark-workload.png)](/docs/benchmark-and-generator/aibrix-benchmark-workload.png)
 
 AIBrix 工作负载生成器的目标是进行工作负载整形。工作负载生成器指定基准客户端要分发的时间和请求。工作负载生成器接受 trace/metrics 文件（指定时间和请求，或指定 QPS/输入/输出量），或用户指定的静态或动态负载模式。工作负载生成器会基于数据集生成器一节中讨论的两种格式之一采样工作负载。生成器目前支持四种工作负载：
 
@@ -180,7 +180,7 @@ python benchmark.py --stage workload --config config.yaml
 
 ## 运行基准客户端 [#run-benchmark-client]
 
-[![benchmark-component-workload-generator](/images/docs/aibrix-benchmark-client.png)](/images/docs/aibrix-benchmark-client.png)
+[![benchmark-component-workload-generator](/docs/benchmark-and-generator/aibrix-benchmark-client.png)](/docs/benchmark-and-generator/aibrix-benchmark-client.png)
 
 基准客户端支持批处理和流式两种模式。流式模式支持 TTFT/TPOT 等请求内指标。通过 [config.yaml](https://github.com/vllm-project/aibrix/blob/main/benchmarks/config.yaml) 或命令行参数配置端点和目标模型。
 

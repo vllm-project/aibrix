@@ -119,7 +119,7 @@ satisfying the requirements, the contributor may submit a new pull request.
 ## Advanced Contributions
 
 - **Feature Proposals and Bug Reporting**: Report bugs or propose new features by creating an issue on our GitHub page. Provide as much detail as possible to facilitate discussions.
-- **Contributing to Documentation**: Help improve our documentation by proposing changes to issue list. Our documentation is at [AIBrix Doc](https://github.com/vllm-project/aibrix/tree/main/development/tutorials)
+- **Documentation and blog posts** — Learn how to [document a feature](docs/README.md#contributing-documentation), [write a blog post](docs/README.md#contributing-blog-posts), and [preview your changes](docs/README.md#local-development).
 - **Organizing Community Events**: If you are interested in organizing meetups or webinars, contact us through our [Slack channel](https://vllm-dev.slack.com/archives/C08EQ883CSV) or [GitHub Issues](https://github.com/vllm-project/aibrix/issues).
 
 ## Community and Communication

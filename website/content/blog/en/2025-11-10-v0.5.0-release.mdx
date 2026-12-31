@@ -8,7 +8,7 @@ authors: ["The AIBrix Team"]
 
 Today, we're excited to announce **AIBrix v0.5.0**, a release that pushes AIBrix closer to a batteries-included control plane for modern LLM workloads. This release introduces an **OpenAI-compatible Batch API** for high-volume, latency-insensitive workloads, making it easy to offload large offline and evaluation jobs without overloading real-time endpoints. We also introduce a new KVCache Connector <strong>`AIBrixOffloadingConnectorV1Type3`</strong> that enables pipelined KVCache prefetching and loading and layer-wise KVCache offloading for efficient KVCache offloading. v0.5.0 turns StormService into a **production-grade control plane for P/D disaggregation** with PodSet/PodGroup primitives for multi-pod management, topology- and load-aware P/D routing, and role-level autoscaling via `subTargetSelector` for fine-grained prefill/decode scaling.
 
-![](/images/blog/v0.5.0-release/simplified-arch.png)
+![](/blog/2025-11-10-v0.5.0-release/simplified-arch.png)
 
 ## v0.5.0 Highlight Features [#v050-highlight-features]
 

@@ -12,7 +12,7 @@ Many inference engines, such as [vLLM](https://github.com/vllm-project/vllm), us
 
 With AIBrix v0.3.0, we introduce a **production-ready KVCache Offloading Framework**, which enables efficient memory tiering and low-overhead cross-engine reuse. By default, the framework leverages **L1 DRAM-based caching**, which already provides significant performance improvements by offloading GPU memory pressure without incurring high latency. For scenarios requiring **multi-node sharing or larger-scale reuse**, AIBrix allows users to optionally enable **L2 remote caching**, unlocking the benefits of a distributed KV cache layer.
 
-[![aibrix-kvcache-offloading-arch-overview](/images/docs/aibrix-kvcache-offloading-arch-overview.png)](/images/docs/aibrix-kvcache-offloading-arch-overview.png)
+[![aibrix-kvcache-offloading-arch-overview](/docs/aibrix-kvcache-offloading-framework/aibrix-kvcache-offloading-arch-overview.png)](/docs/aibrix-kvcache-offloading-framework/aibrix-kvcache-offloading-arch-overview.png)
 
 **Figure 1. AIBrix KVCache Offloading Framework**
 
@@ -28,7 +28,7 @@ The growing demand for large language models has significantly increased the nee
 
 In the meantime, as LLM deployments scale across multiple engines in the cluster, the redundancy of KV caches across engines introduces substantial inefficiencies. Repeated computations of common prompt prefixes waste GPU cycles and HBM bandwidth. AIBrix solves this challenge by enabling efficient **cross-engine KV reuse** through a high-performance, shared distributed KV cache, optimizing resource utilization at scale.
 
-[![aibrix-infinistore-arch-overview](/images/docs/aibrix-infinistore-arch-overview.png)](/images/docs/aibrix-infinistore-arch-overview.png)
+[![aibrix-infinistore-arch-overview](/docs/aibrix-kvcache-offloading-framework/aibrix-infinistore-arch-overview.png)](/docs/aibrix-kvcache-offloading-framework/aibrix-infinistore-arch-overview.png)
 
 ## Adding New KVCache Backends [#adding-new-kvcache-backends]
 

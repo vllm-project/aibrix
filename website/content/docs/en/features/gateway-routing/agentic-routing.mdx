@@ -53,7 +53,7 @@ If the selected pod is scaled down, evicted, or otherwise unavailable, AIBrix tr
 
 <span id="id1" />
 
-![Session affinity using the gateway-issued x-session-id](/images/docs/agentic-routing-x-session-id.png)
+![Session affinity using the gateway-issued x-session-id](/docs/agentic-routing/agentic-routing-x-session-id.png)
 
 <figcaption>Session-based routing with x-session-id: the gateway picks a pod on the first request, returns its address as x-session-id, and reuses it for follow-up requests.<HeadingLink id="id1" /></figcaption>
 
@@ -95,7 +95,7 @@ The flow is:
 
 <span id="id2" />
 
-![Agentic routing using x-aibrix-session-key](/images/docs/agentic-routing-session-key.png)
+![Agentic routing using x-aibrix-session-key](/docs/agentic-routing/agentic-routing-session-key.png)
 
 <figcaption>Agentic routing with x-aibrix-session-key: concurrent tool calls and sub-agent requests sharing one session key are routed to the same pod.<HeadingLink id="id2" /></figcaption>
 

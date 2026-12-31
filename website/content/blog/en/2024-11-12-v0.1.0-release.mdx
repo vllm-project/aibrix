@@ -18,7 +18,7 @@ To address above challenges, we developed AIBrix. AIBrix is a cloud-native, open
 
 AIBrix provides an infrastructure that addresses these challenges head-on with a cohesive suite of tools and features. Here's a look at the four core components that make AIBrix a powerful solution for scalable LLM deployments.
 
-![aibrix-architecture-v1](/images/blog/vllm-control-plane/aibrix-architecture-v1.jpeg)
+![aibrix-architecture-v1](/blog/2025-02-20-vllm-control-plane/aibrix-architecture-v1.jpeg)
 
 ### High-Density LoRA Management: Cost-Effective Model Adaptation [#high-density-lora-management-cost-effective-model-adaptation]
 
@@ -26,7 +26,7 @@ Deploying LoRA (Low-Rank Adaptation) models at scale has traditionally been cons
 
 AIBrix introduces high-density LoRA management, enabling dynamic adapter loading/unloading, intelligent scheduling, and LoRA-aware routing to optimize inference efficiency. By dynamically registering LoRA adapters, we enable high-density model deployment, significantly reducing inference costs—making it an ideal solution for long-tail scenarios. AIBrix leverages Kubernetes' built-in mechanisms, such as Service and EndpointSlice, for efficient LoRA model service discovery. We are also developing strategies to ensure models are placed on optimal pods with minimal interference. Beyond system-level improvements, we have introduced enhancements in vLLM to strengthen LoRA management capabilities. This design not only reduces operational overhead but also improves inference performance under mixed workloads.
 
-![aibrix-lora-controller-workflow](/images/docs/lora-controller-workflow.png)
+![aibrix-lora-controller-workflow](/docs/lora-dynamic-loading/lora-controller-workflow.png)
 
 The results? A 4.7× cost reduction in low-traffic scenarios and 1.5× savings even under high demand, all while maintaining seamless performance and eliminating bottlenecks in LoRA deployment workflows.
 
@@ -36,7 +36,7 @@ Traditional API gateways struggle with LLM inference due to the wide variability
 
 AIBrix solves this with an LLM-aware gateway, extending Envoy to support instance routing, prefix-cache awareness, and least-GPU-memory-based strategies. Instead of blindly distributing requests, our routing engine analyzes token patterns, prefill cache availability, and compute overhead to optimize traffic flow. This enables advanced features and allows users to integrate custom routing strategies.
 
-![aibrix-gateway-plugin](/images/blog/vllm-control-plane/aibrix-gateway-plugin.png)
+![aibrix-gateway-plugin](/blog/2025-02-20-vllm-control-plane/aibrix-gateway-plugin.png)
 
 We are also collaborating with Google and Kubernetes WG-Serving on the [Gateway API Inference Extension](https://github.com/kubernetes-sigs/gateway-api-inference-extension) to drive scalable, standardized solutions. By adopting least-GPU-memory strategies, AIBrix reduces mean latency by 19.2% and P99 latency by 79%, making it a game-changer for efficient, fair LLM inference at scale.
 
@@ -44,7 +44,7 @@ We are also collaborating with Google and Kubernetes WG-Serving on the [Gateway 
 
 AIBrix introduces a unified AI runtime and it serves as an essential bridge between the AIBrix Control Plane and inference engine pods, enabling model management, engine configuration, observability, and vendor-agnostic engine support. The runtime ensures seamless communication between the control plane and inference pods. This allows components like the LoRA adapter controller, autoscaler, and cold start manager to interact dynamically with inference containers, managing resources in a cloud-native way. The other important role is to abstract Vendor-Specific APIs and it is designed to work with diverse inference engines. Now, only vLLM is supported.
 
-![ai-engine-runtime-architecture](/images/docs/ai-engine-runtime-overview.png)
+![ai-engine-runtime-architecture](/docs/aibrix-engine-runtime/ai-engine-runtime-overview.png)
 
 We also introduce a GPU stream loader which directly streams tensors from remote storage into GPU memory, bypassing the usual disk IO overhead. This is still in downstream open source branch and will make it upstream soon. The loading pathway speeds up by 41.5% in volcano engine cloud and it natively supports safetensor format.
 

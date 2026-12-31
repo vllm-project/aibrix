@@ -21,11 +21,11 @@ Many inference engines, such as vLLM, use built-in KV caching to mitigate this i
 
 AIBrix addresses these challenges with a distributed KV cache, enabling high-capacity, cross-engine KV reuse while optimizing network and memory efficiency. Our solution employs a scan-resistant eviction policy to persist hot KV tensors selectively, ensuring that network and memory usage is optimized by minimizing unnecessary data transfers, asynchronous metadata updates to reduce overhead, and cache-engine colocation for faster data transfer via shared memory.
 
-![aibrix-distributed-kv-cache](/images/blog/vllm-control-plane/aibrix-distributed-kv-cache.png)
+![aibrix-distributed-kv-cache](/blog/2025-02-20-vllm-control-plane/aibrix-distributed-kv-cache.png)
 
 Benchmarking with [Bird Text2SQL](https://bird-bench.github.io/) workloads shows that, even when compared to the prefix caching feature in vLLM, combining the distributed KV cache with prefix caching improves peak throughput by ~50%, reduces average and P99 TTFT by ~60% and ~70%, and lowers average and P99 ITL by ~30% and ~70%, demonstrating significant efficiency gains. A more detailed comparison is summarized in the following table.
 
-![aibrix-distributed-kv-cache-performance](/images/blog/vllm-control-plane/aibrix-distributed-kv-cache-performance.png)
+![aibrix-distributed-kv-cache-performance](/blog/2025-02-20-vllm-control-plane/aibrix-distributed-kv-cache-performance.png)
 
 ### Mix-Grain Multi-Node Inference Orchestration [#mix-grain-multi-node-inference-orchestration]
 
@@ -33,21 +33,21 @@ The release of Llama 3 (405B) and Deepseek-R1 (671B) has driven demand for multi
 
 We propose a hybrid approach combining Ray for fine-grained application orchestration and Kubernetes for coarse-grained resource management, simplifying operator design while improving flexibility and efficiency. This method is informed by ByteDance's internal experience in hosting Kubernetes and Ray workloads, addressing challenges where workload communication patterns often require frequent orchestration adjustments.
 
-![aibrix-multi-host](/images/blog/vllm-control-plane/aibrix-multi-host.png)
+![aibrix-multi-host](/blog/2025-02-20-vllm-control-plane/aibrix-multi-host.png)
 
 ### Cost-efficient and SLO-driven Heterogeneous Serving [#cost-efficient-and-slo-driven-heterogeneous-serving]
 
 Literature such as [Melange](https://arxiv.org/abs/2404.14527) and [QLM](https://dl.acm.org/doi/10.1145/3698038.3698523) has figured out that the throughput of LLM serving under specific SLO is a function of (# input tokens, # output tokens, model) under heterogeneous GPUs environments.
 
-![heterogeneous-throughput](/images/blog/vllm-control-plane/heterogeneous-throughput.png) *Throughputs of workload using the deepseek-coder-7b model on L20, V100 and A10 GPU*
+![heterogeneous-throughput](/blog/2025-02-20-vllm-control-plane/heterogeneous-throughput.png) *Throughputs of workload using the deepseek-coder-7b model on L20, V100 and A10 GPU*
 
-![heterogeneous-cost](/images/blog/vllm-control-plane/heterogeneous-cost.png) <em>While most requests of different (# input tokens, # output tokens) pairs prefer L20 for cost-efficiency, requests of # input tokens \< 200, # output tokens \< 100 prefer A10.</em>
+![heterogeneous-cost](/blog/2025-02-20-vllm-control-plane/heterogeneous-cost.png) <em>While most requests of different (# input tokens, # output tokens) pairs prefer L20 for cost-efficiency, requests of # input tokens \< 200, # output tokens \< 100 prefer A10.</em>
 
 Furthermore, when considering requests per dollar, different GPUs exhibit varying efficiency across different input-output token distributions, even for the same model, as shown above. In addition, production users frequently face GPU availability constraints, making it difficult to consistently access the same GPU types.
 
 To address these challenges, AIBrix introduces a GPU optimizer that works as an independent off-path component designed to optimize heterogeneous GPU serving. Below is the high-level architecture:
 
-![heterogeneous-architecture](/images/docs/heterogeneous-gpu-diagram.png)
+![heterogeneous-architecture](/docs/heterogeneous-gpu/heterogeneous-gpu-diagram.png)
 
 How does it work?
 
@@ -68,9 +68,9 @@ To address these challenges, AIBrix Accelerator Tools introduces:
 
 Here's an example that it mocks the missing NvmlInit Error and diagnoses the GPU failure.
 
-![mock-configuration](/images/blog/vllm-control-plane/mock-configuration.png)
+![mock-configuration](/blog/2025-02-20-vllm-control-plane/mock-configuration.png)
 
-![diagnose-tool](/images/blog/v0.2.0-release/diagnose-tool.png)
+![diagnose-tool](/blog/2025-02-05-v0.2.0-release/diagnose-tool.png)
 
 ## Future works [#future-works]
 

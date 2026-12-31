@@ -12,7 +12,7 @@ AIBrix is a composable, cloud‑native LLM inference infrastructure designed to 
 
 P/D disaggregation is an architecture where the prefill (forward computation) and decode (token generation) phases run on different GPU nodes to improve resource utilization and throughput. To support P/D disaggregation, AIBrix defines a custom resource called StormService that manages the life‑cycle of inference containers in a P/D architecture. StormService uses a three‑layer structure: a top‑level StormService object encapsulates the service and tracks replica count; a middle‑level RoleSet represents a group of roles (such as Prefill or Decode); and the bottom‑level Pod performs the actual inference tasks. This hierarchical design allows updates to propagate from StormService downwards, and each level's reconciler synchronizes status as needed, enabling atomic scale‑up/down and rolling updates for P/D services.
 
-![](/images/blog/v0.4.0-release/aibrix-stormservice-illustration.png)
+![](/blog/2025-08-04-v0.4.0-release/aibrix-stormservice-illustration.png)
 
 StormService supports two deployment modes—replica mode and pooled mode—to accommodate different prefill/decode (P/D) scenarios. For updates, StormService offers two strategies: Replica mode supports Rolling Update, which gradually replaces old RoleSets with new ones, while Pooled mode supports InPlace Update to directly update existing RoleSets without consuming extra GPUs during the process. To further control upgrade behavior in multi-role deployments, StormService also supports sequential, parallel, and interleaved rolling strategies.
 
@@ -21,7 +21,7 @@ With P/D disaggregation in place at the infrastructure level, routing becomes th
 - **For vLLM**, the request to the prefill worker is **synchronous**. Upon successful completion, the process proceeds to the decode phase.
 - **For SGLang**, the request is handled **asynchronously**, allowing the system to continue without waiting for an immediate response.
 
-![](/images/blog/v0.4.0-release/aibrix-pd-router.png)
+![](/blog/2025-08-04-v0.4.0-release/aibrix-pd-router.png)
 
 After the prefill step is complete, a decode worker is selected. In the current implementation, the decode worker is chosen randomly. However, future enhancements aim to optimize this selection by considering factors such as KV cache transfer latency and worker load to improve efficiency. The connection details of the selected decode worker are then returned to the Envoy proxy, which forwards the decode request accordingly. The subsequent propagation and response-handling mechanism from the Envoy proxy to the decode worker remains unchanged. The key distinction in this workflow lies in the special handling of the prefill request, which introduces a dedicated step to route and process prefill separately before proceeding to decode.
 
@@ -31,11 +31,11 @@ Experiments are conducted on NVIDIA H20 GPUs under two configurations: (1) 2P1D 
 
 Our results show that AIBrix, when integrated with vLLM(v0.9.2), significantly improves both median and tail Time-to-First-Token (TTFT) across both workloads. For the `Qwen/Qwen3-8b` model, AIBrix achieves up to **72% improvement in median TTFT** and **7% in 95th percentile TTFT**. For the larger `Qwen/Qwen3-32b` model, AIBrix improves **median TTFT by up to 44%** and **tail TTFT by up to 31%**.
 
-![](/images/blog/v0.4.0-release/vllm-Qwen3-8b-prefix.png) ![](/images/blog/v0.4.0-release/vllm-Qwen3-8b-multiturn.png)
+![](/blog/2025-08-04-v0.4.0-release/vllm-Qwen3-8b-prefix.png) ![](/blog/2025-08-04-v0.4.0-release/vllm-Qwen3-8b-multiturn.png)
 
 Qwen3-8b
 
-![](/images/blog/v0.4.0-release/vllm-Qwen3-32b-prefix.png) ![](/images/blog/v0.4.0-release/vllm-Qwen3-32b-multiturn.png)
+![](/blog/2025-08-04-v0.4.0-release/vllm-Qwen3-32b-prefix.png) ![](/blog/2025-08-04-v0.4.0-release/vllm-Qwen3-32b-multiturn.png)
 
 Qwen3-32b
 
@@ -43,11 +43,11 @@ Qwen3-32b
 
 The following figures demonstrate the substantial benefits of P/D disaggregation in reducing inference-time latency (ITL) under increasing request loads (RPS). Across both 1p1d and 2p1d configurations, P/D disaggregation consistently outperforms the non-PD baseline, maintaining lower latency in both vLLM (v0.10.0) and SGLang(v0.4.9.post3) engines. The performance gains are particularly pronounced at higher loads: we observed up to **2× improvement in 95th percentile tail ITL** for the 2p1d setup and **over 5× improvement in median ITL** for both engines in 1p1d setup at RPS2.
 
-![](/images/blog/v0.4.0-release/vllm-1p1d-median-itl.png) ![](/images/blog/v0.4.0-release/vllm-1p1d-p95-itl.png) ![](/images/blog/v0.4.0-release/sglang-1p1d-median-itl.png) ![](/images/blog/v0.4.0-release/sglang-1p1d-p95-itl.png)
+![](/blog/2025-08-04-v0.4.0-release/vllm-1p1d-median-itl.png) ![](/blog/2025-08-04-v0.4.0-release/vllm-1p1d-p95-itl.png) ![](/blog/2025-08-04-v0.4.0-release/sglang-1p1d-median-itl.png) ![](/blog/2025-08-04-v0.4.0-release/sglang-1p1d-p95-itl.png)
 
 1p1d experiment setup
 
-![](/images/blog/v0.4.0-release/vllm-2p1d-median-itl.png) ![](/images/blog/v0.4.0-release/vllm-2p1d-p95-itl.png) ![](/images/blog/v0.4.0-release/sglang-2p1d-median-itl.png) ![](/images/blog/v0.4.0-release/sglang-2p1d-p95-itl.png)
+![](/blog/2025-08-04-v0.4.0-release/vllm-2p1d-median-itl.png) ![](/blog/2025-08-04-v0.4.0-release/vllm-2p1d-p95-itl.png) ![](/blog/2025-08-04-v0.4.0-release/sglang-2p1d-median-itl.png) ![](/blog/2025-08-04-v0.4.0-release/sglang-2p1d-p95-itl.png)
 
 2p1d experiment setup
 
@@ -55,7 +55,7 @@ The following figures demonstrate the substantial benefits of P/D disaggregation
 
 Beyond the P/D architecture, AIBrix v0.4.0 introduces enhanced support for Expert Parallelism (EP). For Mixture-of-Experts (MoE) models such as DeepSeek, EP significantly reduces the memory overhead associated with sparse FFNs. The vLLM and SGLang communities have laid a solid foundation for scalable expert parallelism by implementing EP mechanisms and integrating high-performance operator libraries like DeepEP and DeepGemm. These capabilities have been validated on cutting-edge hardware including H100 and GB200, establishing a strong technical baseline for continued innovation.
 
-![](/images/blog/v0.4.0-release/aibrix-ep-deployment.png)
+![](/blog/2025-08-04-v0.4.0-release/aibrix-ep-deployment.png)
 
 In this release, AIBrix focuses on production-grade deployment of large-scale EP. We deployed DeepSeek on 8 servers with 64 H20 GPUs, following a 2P1D configuration (two TP16 prefill workers and one TP32 decode worker). Under a 5s TTFT and 50ms TPOT constraint with 3.5k/1.5k input/output tokens, each H20 node delivered 9.0k TPS during prefill and 3.2k TPS during decode, translating to 30% increase in prefill throughput and 3.8x decoding throughput improvement over a TP16 baseline.
 
@@ -77,7 +77,7 @@ Benchmarks by the [Elastic Instant Cache](https://www.volcengine.com/product/eic
 
 (Notation: 8B-1U = DeepSeek-R1-Distill-Llama-8B + Workload-1; 8B-8U = Workload-2 variant; 70B-1U = DeepSeek-R1-Distill-Llama-70B model + Workload-1)
 
-![](/images/blog/v0.4.0-release/aibrix-kvcache-v1-connector-performance.png)
+![](/blog/2025-08-04-v0.4.0-release/aibrix-kvcache-v1-connector-performance.png)
 
 ### KV Event Subscription System [#kv-event-subscription-system]
 
@@ -98,7 +98,7 @@ AIBRIX_USE_REMOTE_TOKENIZE: true
 
 If synchronization is disabled, the router automatically falls back to the original prefix cache routing logic.
 
-![](/images/blog/v0.4.0-release/aibrix-kv-event-sync.png)
+![](/blog/2025-08-04-v0.4.0-release/aibrix-kv-event-sync.png)
 
 The KV Event Subscription System is a step for AIBrix towards high-performance distributed prefix caching. Our future work will focus on deeply optimizing the routing algorithms and enhancing the scalability of core components like the indexer to fully realize the system's potential.
 

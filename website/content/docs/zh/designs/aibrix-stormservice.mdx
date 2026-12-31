@@ -12,7 +12,7 @@ title: "AIBrix StormService"
 
 StormService 通过多个自定义资源定义（CRD）实现三层架构。示意图如下：
 
-[![AIBrix StormService 架构](/images/docs/aibrix-stormservice-illustration.png)](/images/docs/aibrix-stormservice-illustration.png)
+[![AIBrix StormService 架构](/docs/aibrix-stormservice/aibrix-stormservice-illustration.png)](/docs/aibrix-stormservice/aibrix-stormservice-illustration.png)
 
 - <strong>StormService</strong> ：封装整个服务的顶层 CRD。它定义服务单元规格并跟踪状态，包括副本数（即 RoleSet）、统一的 RoleSet 模板、更新策略及其他配置。详细定义见 [stormservice_types.go](https://github.com/vllm-project/aibrix/tree/main/api/orchestration/v1alpha1/stormservice_types.go) 。
 

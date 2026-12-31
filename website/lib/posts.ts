@@ -8,7 +8,7 @@ function localize(zh: boolean) {
     return {
       title, description, date, slug, body, toc,
       url: `/${zh ? "zh" : "en"}/blog/${slug}/`,
-      cover: `/images/blog/${slug.replace(/^\d{4}-\d{2}-\d{2}-/, "")}/cover.svg`,
+      cover: `/blog/${slug}/cover.svg`,
       byline: authors.join(", "),
       published: new Date(date).toLocaleDateString(zh ? "zh-CN" : "en-US", {
         year: "numeric",

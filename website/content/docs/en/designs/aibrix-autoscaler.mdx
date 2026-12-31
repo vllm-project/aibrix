@@ -24,7 +24,7 @@ AIBrix currently implements **two distinct categories of autoscaling mechanisms*
 
    This is a fundamentally different approach that does *not* depend on online metric thresholds. Instead, it leverages **offline profiling data** and **optimization solvers** to proactively determine optimal resource allocation. It includes (1) LLM Request Monitoring and (2) GPU Optimizer. The following figure shows the overall architecture. First, the LLM Request Monitoring component is responsible for monitoring past inference requests and their request patterns. Second, the GPU Optimizer component is responsible for calculating the optimal GPU number recommendation based on the request patterns and sending the recommendation to the K8s KPA.
 
-   [![optimizer-based-podautoscaler](/images/docs/optimizer-based-podautoscaler.png)](/images/docs/optimizer-based-podautoscaler.png)
+   [![optimizer-based-podautoscaler](/docs/aibrix-autoscaler/optimizer-based-podautoscaler.png)](/docs/aibrix-autoscaler/optimizer-based-podautoscaler.png)
 
    This method is particularly suited for:
    - Scheduled or tidal workloads with known patterns.

@@ -311,7 +311,7 @@ kubectl logs <aibrix-controller-manager-podname> -n aibrix-system -f
 
 Expected log output. You can see the current metric is gpu_cache_usage_perc. You can check each pod’s current metric value.
 
-[![AiBrix controller manager output](/images/docs/aibrix-controller-manager-output.png)](/images/docs/aibrix-controller-manager-output.png)
+[![AiBrix controller manager output](/docs/metric-based-autoscaling/aibrix-controller-manager-output.png)](/docs/metric-based-autoscaling/aibrix-controller-manager-output.png)
 
 ### Custom Resource Status [#custom-resource-status]
 
@@ -323,7 +323,7 @@ kubectl describe podautoscaler <podautoscaler-name>
 
 Example output is here, you can explore the scaling conditions and events for more details.
 
-[![PodAutoscaler describe](/images/docs/podautoscaler-describe.png)](/images/docs/podautoscaler-describe.png)
+[![PodAutoscaler describe](/docs/metric-based-autoscaling/podautoscaler-describe.png)](/docs/metric-based-autoscaling/podautoscaler-describe.png)
 
 ## Preliminary experiments with different autoscalers [#preliminary-experiments-with-different-autoscalers]
 
@@ -336,4 +336,4 @@ Here we show the preliminary experiment results to show how different autoscalin
 - Cost The fourth figure shows the relative accumulated compute cost over time. The accumulated cost is calculated by multiplying the time by unit cost (in this example, 1). The actual compute cost can be calculated by multiplying the actual cost per unit time. HPA is the most expensive due to the longer delay window for scaling down. APA is the most responsive and saves the cost most. You can see it fluctuating more than other two autoscalers. Note that scaling down window is not inherent feature of each autoscaling mechanism. It is configurable variable. We use the default value for HPA (300s).
 - Conclusion There is no one autoscaler that outperforms others for all metrics (latency, cost). In addition, the results might depend on the workloads. Infrastructure should provide easy way to configure whichever autoscaling mechanism they want and should be easily configurable since different users have different preference. For example, one might prefer cost over performance or vice versa.
 
-[![result](/images/docs/autoscaling_result.png)](/images/docs/autoscaling_result.png)
+[![result](/docs/metric-based-autoscaling/autoscaling_result.png)](/docs/metric-based-autoscaling/autoscaling_result.png)

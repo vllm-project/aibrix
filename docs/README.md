@@ -1,49 +1,93 @@
-# AIBrix website
+# AIBrix Website
 
-The [website](../website/) uses Next.js and Fumadocs to export static HTML.
+The site uses Next.js and Fumadocs to build MDX guides and blog posts into
+static HTML hosted on [Read the Docs](https://aibrix.readthedocs.io/).
 
-## Documentation changes
+## Directory Structure
 
-Edit the matching MDX files in [English](../website/content/docs/en/) and
-[Simplified Chinese](../website/content/docs/zh/) together. Keep the same path
-and heading IDs in both languages. Use each folder's `meta.json` to set the
-sidebar title and page order. The homepage uses titles and descriptions from
-the documentation front matter.
+```text
+website/
+├── app/                  # Pages and routes
+├── components/           # UI components
+├── content/
+│   ├── docs/             # Documentation
+│   │   ├── en/           # English
+│   │   └── zh/           # Chinese
+│   └── blog/             # Blog posts
+│       ├── en/           # English
+│       └── zh/           # Chinese
+├── lib/                  # Utilities and content processing
+├── public/
+│   ├── docs/             # Guide images and videos
+│   ├── blog/             # Blog covers, images, and videos
+│   ├── images/           # Shared site images and logos
+│   └── files/            # Downloads
+├── styles/               # Stylesheets
+└── tests/                # Website tests
+```
 
-Keep shared illustrations in `website/public/images/docs/` and downloads in
-`website/public/files/`. Reference public assets from the site root.
-Use `<include lang="yaml">relative/path/to/sample.yaml</include>` to display
-a repository example directly. Resolve the path relative to the MDX file.
-Use `meta="lines=1-31"` to include a range of lines, or
-`meta="start-at=imagePreload: end-before=custom: dedent=2"` to extract a
-section between two markers and remove two leading spaces. The build fails
-if the range or markers do not match the file.
+Paths below are relative to `website/` unless noted otherwise.
 
-Add `lineNumbers {2,4-6}` after the language on a code fence or in an
-include's `meta` attribute to number lines and highlight specific ones.
-In shell transcripts, prefix commands with `$ ` so the copy button skips
-the output. Use `$$` on separate lines around display equations.
+## Contributing Documentation
 
-## Blog
+- Add or update matching MDX files in `content/docs/en/` and `content/docs/zh/`.
+  Keep the same relative paths and heading IDs in both languages.
+- Update the `pages` array in both folders' `meta.json` files when adding,
+  removing, or reordering pages. Use filenames without the `.mdx` extension.
+- Set `title` in the front matter and add a short `description` when available.
+- Share images and videos between languages in `public/docs/<topic>/`.
+  Use the guide filename without `.mdx` as the topic. Link to media using
+  `/docs/<topic>/<filename>`.
+- Use `<include>` to display existing YAML manifests. Resolve paths relative
+  to the MDX file.
+- Use fenced code blocks for syntax highlighting, line numbers, highlighted
+  lines, and Mermaid diagrams. Use `$$` on separate lines for display math.
 
-Add an article to [website/content/blog](../website/content/blog/) as
-`YYYY-MM-DD-slug.mdx`. Set `title`, an ISO 8601 `date` with a time zone, and
-an `authors` list in the front matter. Both languages display the same article.
-Store the cover as `website/public/images/blog/slug/cover.svg`, illustrations
-alongside it, and videos in `website/public/videos/blog/slug/`.
+The build generates the search indexes and sitemap automatically.
 
-The original articles and media were imported from
-[aibrix/aibrix.github.io](https://github.com/aibrix/aibrix.github.io/tree/899799a4c2ab05d9d3fb371d7244e79ab3454d27)
-under the [Apache 2.0 license](../website/content/blog/LICENSE). Maintain posts
-in this repository.
+See Model Warmup in [English](../website/content/docs/en/features/model-serving/model-warmup.mdx)
+and [Chinese](../website/content/docs/zh/features/model-serving/model-warmup.mdx),
+along with the [sidebar configuration](../website/content/docs/en/features/model-serving/meta.json).
 
-## Local preview and verification
+## Contributing Blog Posts
+
+Create `YYYY-MM-DD-slug.mdx` in `content/blog/en/` for English posts.
+The blog lists posts newest first by `date`.
+
+### Front matter
+
+| Field | Required | Value |
+| --- | --- | --- |
+| `title` | Yes | Article title |
+| `date` | Yes | Quoted ISO 8601 timestamp with a time zone |
+| `authors` | Yes | List of author names |
+| `description` | No | Short summary |
+
+### Media
+
+Store the cover, images, and videos in `public/blog/YYYY-MM-DD-slug/`.
+Use the post filename including the date, omit `.mdx`, and name the 16:9
+cover `cover.svg`. Link to media using `/blog/YYYY-MM-DD-slug/<filename>`.
+
+```text
+content/blog/en/2026-10-12-modelclaim-gpu-sharing.mdx
+public/blog/2026-10-12-modelclaim-gpu-sharing/
+├── cover.svg
+├── architecture.png
+└── demo.mp4
+```
+
+See the [ModelClaim post](../website/content/blog/en/2026-10-12-modelclaim-gpu-sharing.mdx) and [its media](../website/public/blog/2026-10-12-modelclaim-gpu-sharing/).
+
+The original posts and media came from [aibrix/aibrix.github.io](https://github.com/aibrix/aibrix.github.io/tree/899799a4c2ab05d9d3fb371d7244e79ab3454d27) under the [Apache 2.0 license](../website/content/blog/LICENSE).
+
+## Local Development
 
 Use Node.js 24 and npm.
 
-The browser loads the GitHub star count from Shields.io once per page session.
+### Preview
 
-Run from the repository root.
+Start the development server from the repository root.
 
 ```sh
 cd website
@@ -51,31 +95,21 @@ npm ci
 npm run dev
 ```
 
-Open [the local preview](http://localhost:3000/). Stop the development server
-before running the production build and export checks from `website/`.
+Open [localhost:3000](http://localhost:3000/).
+
+### Build and test
+
+Stop the development server, then run these commands from `website/`.
 
 ```sh
 npm run build
 npm test
 ```
 
-The build writes the site to `website/out/`. The checks verify bilingual
-coverage, search entries, blog routes, links, anchors and static assets.
+The build writes static files to `website/out/`. Tests check bilingual
+coverage, search indexes, metadata, internal links, anchors, and assets.
 
-## Read the Docs
+## Deployment
 
-Read the Docs builds both languages in one static export. The build uses
-the path in `READTHEDOCS_CANONICAL_URL` for the current version or pull
-request preview. Leave it unset to serve the site at the domain root.
-
-To test a versioned build locally, run these commands from `website/`.
-
-```sh
-export READTHEDOCS_CANONICAL_URL=https://aibrix.readthedocs.io/latest/
-npm run build
-npm test
-unset READTHEDOCS_CANONICAL_URL
-```
-
-Mount `out/` at `/latest/` when serving that build. The generated URLs include
-the prefix. Rebuild after changing it.
+Open the Read the Docs preview from the pull request checks to review your
+changes. Read the Docs rebuilds the live site when changes merge into `main`.

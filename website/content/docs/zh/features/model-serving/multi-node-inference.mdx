@@ -32,7 +32,7 @@ AIBrix 将两者结合：Ray 负责内部分布式计算，Kubernetes 管理副�
 
 管理 Ray 集群的两个关键 API 是 `RayClusterReplicaSet` 和 `RayClusterFleet` 。它们对应 Kubernetes 的 `ReplicaSet` 和 `Deployment` 模式。大多数情况下，主要配置 `RayClusterFleet` 。
 
-[![mix-grain-orchestration](/images/docs/mix-grain-orchestration.png)](/images/docs/mix-grain-orchestration.png)
+[![mix-grain-orchestration](/docs/multi-node-inference/mix-grain-orchestration.png)](/docs/multi-node-inference/mix-grain-orchestration.png)
 
 - Ray 框架职责：Ray 负责应用内编排。每个应用实例对应一个 Ray 集群。
 - Kubernetes 层：Kubernetes 在外层运作，负责 Ray 集群创建、自动扩缩容和滚动更新。

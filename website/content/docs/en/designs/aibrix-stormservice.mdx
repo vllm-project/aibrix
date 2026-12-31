@@ -12,7 +12,7 @@ title: "AIBrix StormService"
 
 StormService is implemented using several Custom Resource Definitions (CRDs) following a three-layer architecture. An illustration of this architecture is shown below:
 
-[![AIBrix StormService Architecture](/images/docs/aibrix-stormservice-illustration.png)](/images/docs/aibrix-stormservice-illustration.png)
+[![AIBrix StormService Architecture](/docs/aibrix-stormservice/aibrix-stormservice-illustration.png)](/docs/aibrix-stormservice/aibrix-stormservice-illustration.png)
 
 - **StormService**: This is the top-level CRD that wraps the entire service. It defines the specification of a service unit and tracks its status, including the number of replicas (i.e., RoleSet), a unified template for RoleSets, update strategy, and other configurations. For the detailed definition, see the [stormservice_types.go](https://github.com/vllm-project/aibrix/tree/main/api/orchestration/v1alpha1/stormservice_types.go) file.
 
