@@ -1,0 +1,246 @@
+apiVersion: orchestration.aibrix.ai/v1alpha1
+kind: StormService
+metadata:
+  name: tepd-probe
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: tepd-probe
+  stateful: true
+  template:
+    metadata:
+      labels:
+        app: tepd-probe
+    spec:
+      roles:
+        - name: encode
+          replicas: 1
+          stateful: true
+          template:
+            metadata:
+              labels:
+                model.aibrix.ai/engine: vllm
+                model.aibrix.ai/name: qwen2.5-vl-3b
+                model.aibrix.ai/port: '8000'
+            spec:
+              containers:
+                - env:
+                    - name: NVIDIA_VISIBLE_DEVICES
+                      value: '0'
+                    - name: HF_HUB_OFFLINE
+                      value: '1'
+                  image: vllm/vllm-openai:v0.31.0
+                  name: encode
+                  readinessProbe:
+                    httpGet:
+                      path: /health
+                      port: 8000
+                    periodSeconds: 5
+                  volumeMounts:
+                    - mountPath: /ec-cache
+                      name: ec-cache
+                    - mountPath: /dev/shm
+                      name: shared-mem
+                    - mountPath: /root/.cache/huggingface
+                      name: hf
+                  command:
+                    - sh
+                    - -c
+                  args:
+                    - |
+                      vllm serve Qwen/Qwen2.5-VL-3B-Instruct \
+                      --enable-scale-out --gpu-memory-utilization 0.31 \
+                      --max-model-len 2048 --max-num-seqs 4 \
+                      --host "0.0.0.0" \
+                      --port "8000" \
+                      --served-model-name qwen2.5-vl-3b \
+                      --enforce-eager \
+                      --no-enable-prefix-caching \
+                      --mm-encoder-only \
+                      --max-num-batched-tokens 8192 \
+                      --ec-transfer-config '{"ec_connector":"ECExampleConnector","ec_role":"ec_producer","ec_connector_extra_config":{"shared_storage_path":"/ec-cache"}}'
+              runtimeClassName: nvidia
+              volumes:
+                - hostPath:
+                    path: /var/lib/aibrix/tepd/ectepd
+                    type: DirectoryOrCreate
+                  name: ec-cache
+                - emptyDir:
+                    medium: Memory
+                  name: shared-mem
+                - hostPath:
+                    path: /var/lib/aibrix/tepd/hf
+                    type: DirectoryOrCreate
+                  name: hf
+        - name: prefill
+          replicas: 1
+          stateful: true
+          template:
+            metadata:
+              labels:
+                model.aibrix.ai/engine: vllm
+                model.aibrix.ai/name: qwen2.5-vl-3b
+                model.aibrix.ai/port: '8000'
+            spec:
+              containers:
+                - env:
+                    - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: status.podIP
+                    - name: VLLM_NIXL_SIDE_CHANNEL_PORT
+                      value: '5558'
+                    - name: NVIDIA_VISIBLE_DEVICES
+                      value: '0'
+                    - name: HF_HUB_OFFLINE
+                      value: '1'
+                  image: vllm/vllm-openai:v0.31.0
+                  name: prefill
+                  readinessProbe:
+                    httpGet:
+                      path: /health
+                      port: 8000
+                    periodSeconds: 5
+                  volumeMounts:
+                    - mountPath: /ec-cache
+                      name: ec-cache
+                    - mountPath: /dev/shm
+                      name: shared-mem
+                    - mountPath: /root/.cache/huggingface
+                      name: hf
+                  command:
+                    - sh
+                    - -c
+                  args:
+                    - |
+                      vllm serve Qwen/Qwen2.5-VL-3B-Instruct \
+                      --enable-scale-out --gpu-memory-utilization 0.31 \
+                      --max-model-len 2048 --max-num-seqs 4 --kv-cache-memory-bytes 1610612736 \
+                      --host "0.0.0.0" \
+                      --port "8000" \
+                      --served-model-name qwen2.5-vl-3b \
+                      --enforce-eager \
+                      --ec-transfer-config '{"ec_connector":"ECExampleConnector","ec_role":"ec_consumer","ec_connector_extra_config":{"shared_storage_path":"/ec-cache"}}' \
+                      --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}'
+              runtimeClassName: nvidia
+              volumes:
+                - hostPath:
+                    path: /var/lib/aibrix/tepd/ectepd
+                    type: DirectoryOrCreate
+                  name: ec-cache
+                - emptyDir:
+                    medium: Memory
+                  name: shared-mem
+                - hostPath:
+                    path: /var/lib/aibrix/tepd/hf
+                    type: DirectoryOrCreate
+                  name: hf
+        - name: decode
+          replicas: 1
+          stateful: true
+          template:
+            metadata:
+              labels:
+                model.aibrix.ai/engine: vllm
+                model.aibrix.ai/name: qwen2.5-vl-3b
+                model.aibrix.ai/port: '8000'
+            spec:
+              containers:
+                - env:
+                    - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: status.podIP
+                    - name: VLLM_NIXL_SIDE_CHANNEL_PORT
+                      value: '5558'
+                    - name: NVIDIA_VISIBLE_DEVICES
+                      value: '0'
+                    - name: HF_HUB_OFFLINE
+                      value: '1'
+                  image: vllm/vllm-openai:v0.31.0
+                  name: decode
+                  readinessProbe:
+                    httpGet:
+                      path: /health
+                      port: 8000
+                    periodSeconds: 5
+                  volumeMounts:
+                    - mountPath: /dev/shm
+                      name: shared-mem
+                    - mountPath: /root/.cache/huggingface
+                      name: hf
+                  command:
+                    - sh
+                    - -c
+                  args:
+                    - |
+                      vllm serve Qwen/Qwen2.5-VL-3B-Instruct \
+                      --enable-scale-out --gpu-memory-utilization 0.31 \
+                      --max-model-len 2048 --max-num-seqs 4 --kv-cache-memory-bytes 1610612736 \
+                      --host "0.0.0.0" \
+                      --port "8000" \
+                      --served-model-name qwen2.5-vl-3b \
+                      --enforce-eager \
+                      --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}'
+              runtimeClassName: nvidia
+              volumes:
+                - emptyDir:
+                    medium: Memory
+                  name: shared-mem
+                - hostPath:
+                    path: /var/lib/aibrix/tepd/hf
+                    type: DirectoryOrCreate
+                  name: hf
+        - name: tokenizer
+          replicas: 1
+          stateful: true
+          template:
+            metadata:
+              labels:
+                component: tepd-render
+            spec:
+              containers:
+                - command:
+                    - vllm
+                    - launch
+                    - render
+                    - Qwen/Qwen2.5-VL-3B-Instruct
+                    - --host
+                    - 0.0.0.0
+                    - --port
+                    - '8000'
+                    - --served-model-name
+                    - qwen2.5-vl-3b
+                  env:
+                    - name: HF_HUB_OFFLINE
+                      value: '1'
+                    - name: VLLM_TARGET_DEVICE
+                      value: cpu
+                  image: vllm/vllm-openai:v0.31.0
+                  name: tokenizer
+                  readinessProbe:
+                    httpGet:
+                      path: /health
+                      port: 8000
+                    periodSeconds: 5
+                  volumeMounts:
+                    - mountPath: /root/.cache/huggingface
+                      name: hf
+              volumes:
+                - hostPath:
+                    path: /var/lib/aibrix/tepd/hf
+                    type: DirectoryOrCreate
+                  name: hf
+  updateStrategy:
+    type: InPlaceUpdate
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tepd-render
+spec:
+  selector:
+    component: tepd-render
+  ports:
+  - port: 8000
