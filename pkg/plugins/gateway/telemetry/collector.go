@@ -594,13 +594,13 @@ func populateGatewayObservedFields(obs *perfObservation, in *CompletionInput, ct
 			return
 		}
 	}
-	if !obs.DispatchOrigin.IsZero() && !in.FirstGeneratedOutputTime.IsZero() {
-		if ttftMs := in.FirstGeneratedOutputTime.Sub(obs.DispatchOrigin).Seconds() * 1000.0; ttftMs >= 0 {
+	if !obs.ArrivalTime.IsZero() && !in.FirstGeneratedOutputTime.IsZero() {
+		if ttftMs := in.FirstGeneratedOutputTime.Sub(obs.ArrivalTime).Seconds() * 1000.0; ttftMs >= 0 {
 			obs.GatewayObservedTTFTMs = NewOptionalFloat64(ttftMs)
 		}
 	}
-	if !obs.DispatchOrigin.IsZero() && !in.FirstVisibleContentTime.IsZero() {
-		if visMs := in.FirstVisibleContentTime.Sub(obs.DispatchOrigin).Seconds() * 1000.0; visMs >= 0 {
+	if !obs.ArrivalTime.IsZero() && !in.FirstVisibleContentTime.IsZero() {
+		if visMs := in.FirstVisibleContentTime.Sub(obs.ArrivalTime).Seconds() * 1000.0; visMs >= 0 {
 			obs.GatewayObservedVisibleTTFTMs = NewOptionalFloat64(visMs)
 		}
 	}
@@ -608,7 +608,7 @@ func populateGatewayObservedFields(obs *perfObservation, in *CompletionInput, ct
 
 func (c *PerformanceCollector) populateRoutingFields(obs *perfObservation, ctx *types.RoutingContext, model, podKey string, dispatchTime, completionTime time.Time) *v1.Pod {
 	obs.Endpoint = normalizeEndpoint(ctx.ReqPath)
-	obs.ArrivalTime = ctx.RequestTime
+	obs.ArrivalTime = ctx.RoutingStart()
 	if !ctx.PrefillStartTime.IsZero() {
 		obs.DispatchOrigin = ctx.PrefillStartTime
 	} else {
@@ -620,8 +620,8 @@ func (c *PerformanceCollector) populateRoutingFields(obs *perfObservation, ctx *
 		obs.RoutingStrategy = string(ctx.Algorithm)
 	}
 
-	if !ctx.RequestTime.IsZero() {
-		if e2e := completionTime.Sub(ctx.RequestTime).Seconds() * 1000.0; e2e >= 0 {
+	if !obs.ArrivalTime.IsZero() {
+		if e2e := completionTime.Sub(obs.ArrivalTime).Seconds() * 1000.0; e2e >= 0 {
 			obs.GatewayE2EMs = NewOptionalFloat64(e2e)
 		}
 	}

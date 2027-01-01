@@ -330,7 +330,7 @@ type RoutingContext struct {
 
 	// Timing and tracing.
 	RequestTime      time.Time // Time when the routing context is created.
-	RoutingStartTime time.Time // Envoy ingress or plugin entry. Only used for routing latency.
+	RoutingStartTime time.Time // Envoy ingress or plugin entry for gateway latency measurements.
 	PrefillStartTime time.Time // Time when prefill request is started.
 	PrefillEndTime   time.Time // Time consumed during prefill.
 	// FirstTokenTime records the arrival time of the first response body chunk.
@@ -440,7 +440,8 @@ func (r *RoutingContext) Delete() {
 	requestPool.Put(r)
 }
 
-// RoutingStart preserves the local request clock for callers outside ext_proc.
+// RoutingStart is the shared origin for gateway routing, TTFT and total latency.
+// Callers outside ext_proc fall back to the local request clock.
 func (r *RoutingContext) RoutingStart() time.Time {
 	if r.RoutingStartTime.IsZero() {
 		return r.RequestTime

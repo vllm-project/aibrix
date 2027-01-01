@@ -2251,6 +2251,54 @@ func TestRequestEndHelper_SkipsTTFTForNonStreaming(t *testing.T) {
 	}
 }
 
+func TestRequestEndHelperIngressTiming(t *testing.T) {
+	// The plugin sees only 550 ms to first token. Adding the 600 ms
+	// ingress delay crosses the 1 s threshold and makes routing slowest.
+	for _, algorithm := range []types.RoutingAlgorithm{routing.RouterPD, "random"} {
+		t.Run(string(algorithm), func(t *testing.T) {
+			counters := captureCounters(t)
+			rc := types.NewRoutingContext(context.Background(), algorithm, "model", "", t.Name(), "")
+			t.Cleanup(rc.Delete)
+			start := time.Unix(1700000000, 0)
+			rc.RoutingStartTime = start
+			rc.RequestTime = start.Add(600 * time.Millisecond)
+			rc.ConfigProfile = &types.ResolvedConfigProfile{TTFTThresholdS: 1}
+			rc.Stream = true
+			rc.FirstTokenTime = start.Add(1150 * time.Millisecond)
+			end := rc.FirstTokenTime.Add(120 * time.Millisecond)
+			if algorithm == routing.RouterPD {
+				rc.PrefillStartTime = start.Add(650 * time.Millisecond)
+				rc.PrefillEndTime = start.Add(time.Second)
+			}
+
+			fields := (&Server{}).requestEndHelper(rc, end, 100, 8, 108)
+			attrs := util.FieldsToAttributes(fields)
+			assert.Contains(t, attrs, attribute.String("ttft", "1.15s"))
+			assert.Contains(t, attrs, attribute.String("total_time_taken", "1.27s"))
+			for metric, want := range map[string]string{
+				metrics.GatewayTTFTBucketTotal:      "1000-2000ms",
+				metrics.GatewayTotalTimeBucketTotal: "1000-5000ms",
+				metrics.GatewayTPOTBucketTotal:      "10-20ms",
+			} {
+				counter, ok := findCounter(counters(), metric)
+				require.True(t, ok, metric)
+				assert.Equal(t, want, counter.labels["bucket"], metric)
+			}
+			if algorithm == routing.RouterPD {
+				// 650 ms routing + 350 ms prefill + 150 ms transfer = 1150 ms TTFT.
+				assert.Contains(t, attrs, attribute.String("routing_time_taken", "650ms"))
+				assert.Contains(t, attrs, attribute.String("prefill_time_taken", "350ms"))
+				assert.Contains(t, attrs, attribute.String("kv_transfer_time_taken", "150ms"))
+				assert.Contains(t, attrs, attribute.String("decode_time_taken", "120ms"))
+				slow, ok := findCounter(counters(), metrics.GatewayFirstTokenDelayOver1sTotal)
+				require.True(t, ok)
+				assert.Equal(t, "routing", slow.labels["slowest_stage"])
+				assert.Equal(t, "1000-2000ms", slow.labels["ttft_bucket"])
+			}
+		})
+	}
+}
+
 func TestRequestEndHelper_PDRoutingTime(t *testing.T) {
 	for _, tc := range []struct {
 		name          string

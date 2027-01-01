@@ -273,8 +273,8 @@ func TestPerformanceCollector_GatewayObservedAndConcurrencyAndPaired(t *testing.
 	require.False(t, fastSnap.KVCacheUsage.Valid)
 
 	// 1. Streaming gateway_observed fallback (no engine_native):
-	//    dispatch at t0, first output at t0+80ms, visible at t0+110ms, last output at t0+280ms, 11 output tokens.
-	//    TTFT = 80ms, VisibleTTFT = 110ms, Gen = 200ms, TPOT = 200 / (11-1) = 20ms.
+	//    ingress at t0-20ms, dispatch at t0, first output at t0+80ms, visible at t0+110ms, last output at t0+280ms, 11 output tokens.
+	//    TTFT = 100ms, VisibleTTFT = 130ms, Gen = 200ms, TPOT = 200 / (11-1) = 20ms.
 	//    FirstTokenSnapshot otherRunning=5, EndSnapshot otherRunning=7 => midpoint total = 0.5*(5+7)+1 = 7.0 (bucket "5-8").
 	snapCache.approxRunning[podKey] = 8 // EndSnapshot: 8-1 = 7 other running
 	pc.now = func() time.Time { return t0.Add(300 * time.Millisecond) }
@@ -283,6 +283,7 @@ func TestPerformanceCollector_GatewayObservedAndConcurrencyAndPaired(t *testing.
 	defer rctx1.Delete()
 	rctx1.ReqPath = "/v1/chat/completions"
 	rctx1.RequestTime = t0.Add(-5 * time.Millisecond)
+	rctx1.RoutingStartTime = t0.Add(-20 * time.Millisecond)
 	rctx1.SetTargetPod(aggPod)
 
 	firstTokSnap := ReplicaSnapshot{Running: NewOptionalInt64(5), Waiting: NewOptionalInt64(1), WaitingAgeMs: NewOptionalInt64(200)}
@@ -311,7 +312,7 @@ func TestPerformanceCollector_GatewayObservedAndConcurrencyAndPaired(t *testing.
 	require.Equal(t, uint64(1), histogramCountForLabels(t, reg, "aibrix_perf_ttft_ms", map[string]string{
 		"model": "m1", "source": sourceGatewayObserved, "serving_config": "tp2", "gpu_type": "nvidia-l4",
 	}))
-	require.InDelta(t, 80.0, histogramSumForLabels(t, reg, "aibrix_perf_ttft_ms", map[string]string{
+	require.InDelta(t, 100.0, histogramSumForLabels(t, reg, "aibrix_perf_ttft_ms", map[string]string{
 		"model": "m1", "source": sourceGatewayObserved,
 	}), 1e-6)
 	require.InDelta(t, 20.0, histogramSumForLabels(t, reg, "aibrix_perf_tpot_ms", map[string]string{
@@ -319,7 +320,7 @@ func TestPerformanceCollector_GatewayObservedAndConcurrencyAndPaired(t *testing.
 	}), 1e-6)
 
 	// Graph 4 concurrency counters (L5 + source + concurrency_bucket, NO lora_adapter).
-	require.InDelta(t, 80.0, counterValue(t, reg, "aibrix_perf_concurrency_ttft_ms_sum", map[string]string{
+	require.InDelta(t, 100.0, counterValue(t, reg, "aibrix_perf_concurrency_ttft_ms_sum", map[string]string{
 		"model": "m1", "source": sourceGatewayObserved, "concurrency_bucket": "5-8",
 	}), 1e-6)
 	require.InDelta(t, 1.0, counterValue(t, reg, "aibrix_perf_concurrency_ttft_count", map[string]string{
@@ -356,9 +357,12 @@ func TestPerformanceCollector_GatewayObservedAndConcurrencyAndPaired(t *testing.
 	require.Equal(t, podKey, rec.PodKey)
 	require.Equal(t, "load-balance", rec.RoutingStrategy)
 	require.True(t, rec.TTFTMs.Valid)
-	require.InDelta(t, 80.0, rec.TTFTMs.Value, 1e-6)
+	require.Equal(t, rctx1.RoutingStartTime, rec.RequestArrivalTime)
+	require.Equal(t, t0, rec.RequestDispatchTime)
+	require.InDelta(t, 320.0, rec.GatewayE2EMs.Value, 1e-6)
+	require.InDelta(t, 100.0, rec.TTFTMs.Value, 1e-6)
 	require.True(t, rec.VisibleTTFTMs.Valid)
-	require.InDelta(t, 110.0, rec.VisibleTTFTMs.Value, 1e-6)
+	require.InDelta(t, 130.0, rec.VisibleTTFTMs.Value, 1e-6)
 	require.True(t, rec.TPOTMs.Valid)
 	require.InDelta(t, 20.0, rec.TPOTMs.Value, 1e-6)
 	require.True(t, rec.GenerationTimeMs.Valid)
@@ -466,6 +470,7 @@ func TestPerformanceCollector_GatewayObservedAndConcurrencyAndPaired(t *testing.
 	// 3. OutputTokens < 4 & MultiCandidate: TTFT still emitted, TPOT marked ineligible.
 	rctxShort := types.NewRoutingContext(context.Background(), "random", "m-short", "hi", "req-short", "")
 	defer rctxShort.Delete()
+	rctxShort.RequestTime = t0
 	rctxShort.ReqPath = "/v1/chat/completions"
 	rctxShort.SetTargetPod(aggPod)
 	pc.RecordCompletion(CompletionInput{
@@ -488,7 +493,7 @@ func TestPerformanceCollector_GatewayObservedAndConcurrencyAndPaired(t *testing.
 		"model": "m-short", "field": "tpot", "source": sourceGatewayObserved, "status": "ineligible",
 	}), 1e-6)
 
-	// 4. Disaggregated PD: uses PrefillStartTime as dispatch origin for gateway_observed TTFT,
+	// 4. Disaggregated PD: gateway-observed TTFT includes routing before prefill,
 	//    while decode-side engine_native TPOT takes precedence over gateway_observed TPOT.
 	decodePod := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -504,6 +509,8 @@ func TestPerformanceCollector_GatewayObservedAndConcurrencyAndPaired(t *testing.
 	rctxPD := types.NewRoutingContext(context.Background(), types.RouterPD, "m-pd", "hi", "req-pd", "")
 	defer rctxPD.Delete()
 	rctxPD.ReqPath = "/v1/chat/completions"
+	rctxPD.RoutingStartTime = t0.Add(-40 * time.Millisecond)
+	rctxPD.RequestTime = t0.Add(-10 * time.Millisecond)
 	rctxPD.PrefillStartTime = t0
 	rctxPD.SetTargetPod(decodePod)
 	pc.RecordCompletion(CompletionInput{
@@ -530,9 +537,9 @@ func TestPerformanceCollector_GatewayObservedAndConcurrencyAndPaired(t *testing.
 			HasMeanITLMs:          true,
 		},
 	})
-	// End-to-end PD TTFT = 120ms from PrefillStartTime (not 30ms from DispatchTime and not decode's 8ms).
+	// End-to-end PD TTFT includes 40 ms of routing and 120 ms from prefill start.
 	require.Equal(t, uint64(0), histogramCountForLabels(t, reg, "aibrix_perf_ttft_ms", map[string]string{"model": "m-pd", "source": sourceEngineNative}))
-	require.InDelta(t, 120.0, histogramSumForLabels(t, reg, "aibrix_perf_ttft_ms", map[string]string{
+	require.InDelta(t, 160.0, histogramSumForLabels(t, reg, "aibrix_perf_ttft_ms", map[string]string{
 		"model": "m-pd", "source": sourceGatewayObserved, "deployment_mode": "disaggregated",
 	}), 1e-6)
 	// Decode-side engine_native TPOT emitted; gateway_observed TPOT skipped when pairedValidationMode=false.
@@ -563,6 +570,7 @@ func TestPerformanceCollector_EngineNativeAutoSkipAndPairedValidationMode(t *tes
 
 	rctx := types.NewRoutingContext(context.Background(), "random", "m1", "hi", "req-en", "")
 	defer rctx.Delete()
+	rctx.RequestTime = t0
 	rctx.ReqPath = "/v1/chat/completions"
 	rctx.SetTargetPod(pod)
 	pc.RecordCompletion(CompletionInput{
