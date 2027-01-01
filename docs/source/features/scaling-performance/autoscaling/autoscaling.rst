@@ -121,6 +121,8 @@ PodAutoscaler spec at a glance
        *Multi-Metric Based Autoscaling* in :doc:`metric-based-autoscaling`.
    * - ``observeWindowSeconds`` / ``panicWindowSeconds``
      - Metric windows. ``panicWindowSeconds`` only applies to ``KPA``.
+   * - ``suspend``
+     - Defaults to ``false``. Set to ``true`` to pause automatic scaling, including scheduled bounds.
    * - ``schedules[]``
      - Time-boxed overrides of ``minReplicas`` and ``maxReplicas`` with ``name``, ``timezone``,
        ``daysOfWeek``, ``startTime`` and ``endTime``.
@@ -132,6 +134,25 @@ PodAutoscaler spec at a glance
 Algorithm tunables that are not part of the spec, such as KPA's scale-down delay or APA's
 tolerance, are set through annotations on the ``PodAutoscaler``. The full annotation list and
 worked YAML examples for every strategy live in :doc:`metric-based-autoscaling`.
+
+Suspend and resume autoscaling
+------------------------------
+
+Before a rolling update, set ``spec.suspend`` to ``true`` and wait for the ``Suspended``
+condition. You can then adjust the desired replica count manually. The rollout can still
+create surge Pods. For the HPA strategy, AIBrix deletes its managed HPA and recreates it
+on resume.
+
+.. code-block:: bash
+
+   kubectl patch podautoscaler my-pa --type=merge -p '{"spec":{"suspend":true}}'
+   kubectl wait podautoscaler/my-pa --for=condition=Suspended --timeout=60s
+   kubectl rollout restart deployment/my-model
+   kubectl rollout status deployment/my-model
+   kubectl patch podautoscaler my-pa --type=merge -p '{"spec":{"suspend":false}}'
+
+Resuming uses the current configuration, schedule and metrics. It does not restore
+the replica count from before suspension.
 
 .. seealso::
 

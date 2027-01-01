@@ -129,7 +129,7 @@ func NewDefaultAutoScaler(
 	}
 }
 
-// ForgetPodAutoscaler drops the metric windows recorded for a deleted PodAutoscaler.
+// ForgetPodAutoscaler drops metric windows and panic state on deletion or suspension.
 func (a *DefaultAutoScaler) ForgetPodAutoscaler(namespace, name string) {
 	a.metricsClient.DeleteMetrics(namespace, name)
 

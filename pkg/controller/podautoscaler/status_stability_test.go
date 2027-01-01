@@ -698,3 +698,86 @@ func TestReconcileClearsInvalidSpecVerdictOnceSpecIsValid(t *testing.T) {
 		})
 	}
 }
+
+func TestSuspendedPodAutoscalerSettles(t *testing.T) {
+	for _, strategy := range []autoscalingv1alpha1.ScalingStrategyType{autoscalingv1alpha1.KPA, autoscalingv1alpha1.APA, autoscalingv1alpha1.HPA} {
+		t.Run(string(strategy), func(t *testing.T) {
+			pa := stabilityPodAutoscaler(strategy)
+			pa.Spec.Suspend = true
+			h := newStatusStabilityHarness(t, pa, stabilityDeployment(pa.Spec.ScaleTargetRef.Name))
+			h.reconciler.recommendations[h.key.String()] = []timestampedRecommendation{{recommendation: 10}}
+			if _, err := h.reconcile(); err != nil {
+				t.Fatal(err)
+			}
+			h.requireSettled(3, false)
+			latest := h.latest()
+			requireCondition(t, latest, ConditionSuspended, metav1.ConditionTrue, ReasonSuspended)
+			requireCondition(t, latest, ConditionScalingActive, metav1.ConditionFalse, ReasonSuspended)
+			requireCondition(t, latest, ConditionAbleToScale, metav1.ConditionFalse, ReasonSuspended)
+			if len(h.scaleClient.scaledTo) != 0 || h.reconciler.autoScaler.(*fakeAutoScaler).lastRequest != nil {
+				t.Fatal("suspended autoscaler attempted scaling")
+			}
+			if len(h.reconciler.recommendations[h.key.String()]) != 0 || len(h.reconciler.autoScaler.(*fakeAutoScaler).forgotten) == 0 {
+				t.Fatal("retained pre-suspension scaling history")
+			}
+			if _, ok := h.reconciler.paToScalingKey[h.key]; !ok {
+				t.Fatal("lost target reservation")
+			}
+			var list autoscalingv2.HorizontalPodAutoscalerList
+			if err := h.client.List(context.Background(), &list); err != nil || len(list.Items) != 0 {
+				t.Fatalf("unexpected HPAs: %v, error: %v", list.Items, err)
+			}
+		})
+	}
+}
+
+func TestSuspendPreservesUnownedHPA(t *testing.T) {
+	pa := stabilityPodAutoscaler(autoscalingv1alpha1.HPA)
+	pa.UID = "new-pa"
+	pa.Spec.Suspend = true
+	hpa := &autoscalingv2.HorizontalPodAutoscaler{ObjectMeta: metav1.ObjectMeta{Name: pa.Name + "-hpa", Namespace: pa.Namespace,
+		OwnerReferences: []metav1.OwnerReference{{Name: pa.Name, UID: "old-pa", Controller: ptr.To(true)}},
+	}}
+	h := newStatusStabilityHarness(t, pa, hpa)
+	if _, err := h.reconcile(); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.client.Get(context.Background(), client.ObjectKeyFromObject(hpa), hpa); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSuspendWaitsForManagedHPADeletion(t *testing.T) {
+	pa := stabilityPodAutoscaler(autoscalingv1alpha1.HPA)
+	pa.UID = "pa"
+	pa.Spec.Suspend = true
+	hpa := &autoscalingv2.HorizontalPodAutoscaler{ObjectMeta: metav1.ObjectMeta{
+		Name: pa.Name + "-hpa", Namespace: pa.Namespace, UID: "hpa",
+		OwnerReferences: []metav1.OwnerReference{{Name: pa.Name, UID: pa.UID, Controller: ptr.To(true)}},
+		Finalizers:      []string{"test.aibrix.ai/hold"},
+	}}
+	h := newStatusStabilityHarness(t, pa, hpa)
+	ctx := context.Background()
+	for i := 0; i < 2; i++ {
+		if _, err := h.reconcile(); err != nil {
+			t.Fatal(err)
+		}
+		if apimeta.IsStatusConditionTrue(h.latest().Status.Conditions, ConditionSuspended) {
+			t.Fatal("acknowledged suspension before HPA deletion")
+		}
+	}
+	if err := h.client.Get(ctx, client.ObjectKeyFromObject(hpa), hpa); err != nil {
+		t.Fatal(err)
+	}
+	if hpa.DeletionTimestamp.IsZero() {
+		t.Fatal("HPA deletion was not requested")
+	}
+	hpa.Finalizers = nil
+	if err := h.client.Update(ctx, hpa); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.reconcile(); err != nil {
+		t.Fatal(err)
+	}
+	requireCondition(t, h.latest(), ConditionSuspended, metav1.ConditionTrue, ReasonSuspended)
+}

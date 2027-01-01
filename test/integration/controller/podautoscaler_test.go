@@ -145,6 +145,59 @@ var _ = ginkgo.Describe("PodAutoscaler controller test", func() {
 		return deployment
 	}
 
+	ginkgo.It("suspends and recreates a managed HPA using the latest bounds", func() {
+		pa := wrapper.MakePodAutoscaler("suspend").Namespace(ns.Name).
+			ScalingStrategy(autoscalingv1alpha1.HPA).MinReplicas(1).MaxReplicas(5).
+			ScaleTargetRefWithKind("Deployment", "apps/v1", "target").
+			MetricSource(wrapper.MakeMetricSourceResource("cpu", "50")).Obj()
+		gomega.Expect(k8sClient.Create(ctx, pa)).To(gomega.Succeed())
+		hpa := validation.WaitForHPACreated(ctx, k8sClient, ns.Name, pa.Name+"-hpa")
+
+		setSuspend := func(suspend bool) {
+			before := pa.DeepCopy()
+			pa.Spec.Suspend = suspend
+			pa.Spec.MaxReplicas = 4
+			gomega.Expect(k8sClient.Patch(ctx, pa, client.MergeFrom(before))).To(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				latest := &autoscalingv1alpha1.PodAutoscaler{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pa), latest)).To(gomega.Succeed())
+				suspended := apimeta.IsStatusConditionTrue(latest.Status.Conditions, podautoscaler.ConditionSuspended)
+				g.Expect(suspended).To(gomega.Equal(suspend))
+			}, 10*time.Second, 100*time.Millisecond).Should(gomega.Succeed())
+		}
+		setSuspend(true)
+		validation.WaitForHPADeleted(ctx, k8sClient, ns.Name, hpa.Name)
+		setSuspend(false)
+		resumed := validation.WaitForHPACreated(ctx, k8sClient, ns.Name, hpa.Name)
+		gomega.Expect(resumed.UID).NotTo(gomega.Equal(hpa.UID))
+		validation.ValidateHPASpec(resumed, 1, 4)
+	})
+
+	ginkgo.DescribeTable("suspends custom scaling before enforcing replica bounds",
+		func(strategy autoscalingv1alpha1.ScalingStrategyType) {
+			target := createDeployment("target", ns.Name, 3)
+			pa := wrapper.MakePodAutoscaler("suspend").Namespace(ns.Name).
+				ScalingStrategy(strategy).MinReplicas(1).MaxReplicas(2).
+				ScaleTargetRefWithKind("Deployment", "apps/v1", target.Name).
+				MetricSource(wrapper.MakeMetricSourceResource("cpu", "50")).Obj()
+			pa.Spec.Suspend = true
+			gomega.Expect(k8sClient.Create(ctx, pa)).To(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pa), pa)).To(gomega.Succeed())
+				g.Expect(apimeta.IsStatusConditionTrue(pa.Status.Conditions, podautoscaler.ConditionSuspended)).To(gomega.BeTrue())
+			}, 10*time.Second, 100*time.Millisecond).Should(gomega.Succeed())
+
+			replicas := func(g gomega.Gomega) int32 {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(target), target)).To(gomega.Succeed())
+				return *target.Spec.Replicas
+			}
+			gomega.Consistently(replicas, time.Second, 100*time.Millisecond).Should(gomega.Equal(int32(3)))
+			before := pa.DeepCopy()
+			pa.Spec.Suspend = false
+			gomega.Expect(k8sClient.Patch(ctx, pa, client.MergeFrom(before))).To(gomega.Succeed())
+			gomega.Eventually(replicas, 10*time.Second, 100*time.Millisecond).Should(gomega.Equal(int32(2)))
+		}, ginkgo.Entry("KPA", autoscalingv1alpha1.KPA), ginkgo.Entry("APA", autoscalingv1alpha1.APA))
+
 	createPodWithReadiness := func(name, namespace string, podLabels map[string]string, ready bool, podIP string) {
 		pod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
