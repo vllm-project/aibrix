@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import hashlib
 import uuid
 from abc import ABC, abstractmethod
@@ -19,6 +20,7 @@ from dataclasses import dataclass
 from io import BytesIO, StringIO
 from typing import AsyncIterator, Awaitable, BinaryIO, Callable, Optional, TextIO, Union
 
+from aibrix.runtime.downloaders import await_thread_completion
 from aibrix.storage.reader import Reader
 from aibrix.storage.types import StorageListOrdering, StorageType
 from aibrix.storage.utils import ObjectMetadata
@@ -732,7 +734,11 @@ class BaseStorage(ABC):
         part_number = 1
 
         while True:
-            raw_chunk = reader.read(chunk_size)
+            # Disk-backed readers must not block the event loop or outlive a
+            # cancelled caller that may close the underlying file.
+            raw_chunk = await await_thread_completion(
+                asyncio.to_thread(reader.read, chunk_size)
+            )
             if not raw_chunk:
                 break
 

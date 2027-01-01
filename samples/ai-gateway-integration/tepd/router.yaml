@@ -1,0 +1,59 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app: llm-d-router
+  name: llm-d-router
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: llm-d-router
+  template:
+    metadata:
+      labels:
+        app: llm-d-router
+    spec:
+      containers:
+      - args:
+        - --config=/config/router-config.yaml
+        env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: NAMESPACE
+          value: default
+        image: ghcr.io/llm-d/llm-d-router-dev@sha256:b3faaecbde123c71fd280d3bc6e30b61669d6ebcc2f78f326783e5b2b219da56
+        imagePullPolicy: IfNotPresent
+        name: router
+        ports:
+        - containerPort: 8080
+          name: http
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: 8080
+          periodSeconds: 4
+        volumeMounts:
+        - mountPath: /config
+          name: cfg
+      serviceAccountName: llm-d-router
+      volumes:
+      - configMap:
+          name: llm-d-router
+        name: cfg
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app: llm-d-router
+  name: llm-d-router
+spec:
+  ports:
+  - name: http
+    port: 8080
+    targetPort: 8080
+  selector:
+    app: llm-d-router

@@ -88,6 +88,8 @@ var (
 		metrics.IterationTokensTotal,
 		metrics.TimeToFirstTokenSeconds,
 		metrics.TimePerOutputTokenSeconds,
+		metrics.InterTokenLatencySeconds,
+		metrics.RequestTimePerOutputTokenSeconds,
 		metrics.E2ERequestLatencySeconds,
 		metrics.RequestQueueTimeSeconds,
 		metrics.RequestInferenceTimeSeconds,
@@ -332,16 +334,67 @@ func (c *Store) getPodModelMetricName(modelName string, metricName string) strin
 	return modelName + "/" + metricName
 }
 
+// podMetricsRefresh times one updatePodMetrics call through to the end of the last
+// fetch it queued. The fetches run on the worker pool after the call returns.
+type podMetricsRefresh struct {
+	start time.Time
+	// queued is used only by the goroutine that runs updatePodMetrics.
+	queued bool
+	// pending counts the queued jobs, plus one held while updatePodMetrics is queueing.
+	pending atomic.Int64
+}
+
+func newPodMetricsRefresh(start time.Time) *podMetricsRefresh {
+	r := &podMetricsRefresh{start: start}
+	r.pending.Store(1)
+	return r
+}
+
+// tryEnqueue queues job without blocking and reports whether the queue had room.
+func (r *podMetricsRefresh) tryEnqueue(jobs chan<- podMetricsJob, job podMetricsJob) bool {
+	job.refresh = r
+	// Count the job before a worker can finish it.
+	r.pending.Add(1)
+	select {
+	case jobs <- job:
+		r.queued = true
+		return true
+	default:
+		r.pending.Add(-1)
+		return false
+	}
+}
+
+// finishEnqueue ends the queueing phase. A refresh that queued nothing is not
+// observed: its near-zero duration would hide the refreshes that did fetch.
+func (r *podMetricsRefresh) finishEnqueue() {
+	if r.queued {
+		r.done()
+	}
+}
+
+// done releases one pending count and records the duration on the last one. It does
+// nothing on a nil refresh, which a job queued outside updatePodMetrics has.
+func (r *podMetricsRefresh) done() {
+	if r != nil && r.pending.Add(-1) == 0 {
+		metrics.ObservePodMetricsRefreshDuration(time.Since(r.start))
+	}
+}
+
 func (c *Store) updatePodMetrics() {
 	now := time.Now()
+	refresh := newPodMetricsRefresh(now)
+	defer refresh.finishEnqueue()
 	c.metaPods.Range(func(key string, metaPod *Pod) bool {
 		if !utils.FilterReadyPod(metaPod.Pod) {
 			// Skip unready pod
 			return true
 		}
 		if c.isPodQuarantined(metaPod.Pod) {
-			klog.V(4).InfoS("Pod is quarantined, skipping pod metrics update",
-				"pod", metaPod.Name, "namespace", metaPod.Namespace)
+			if klog.V(4).Enabled() {
+				klog.V(4).InfoS("Pod is quarantined, skipping pod metrics update",
+					"pod", metaPod.Name, "namespace", metaPod.Namespace)
+			}
 			return true
 		}
 		if metaPod.claimMetrics != nil {
@@ -349,20 +402,24 @@ func (c *Store) updatePodMetrics() {
 				c.updateGatewayTrackedPodMetrics(metaPod)
 			}
 			for _, target := range metaPod.claimMetrics {
-				c.enqueueModelClaimMetrics(metaPod, target, now)
+				c.enqueueModelClaimMetrics(metaPod, target, now, refresh)
 			}
 			return true
 		}
 		if c.shouldSkipPodMetricsFetch(metaPod, now) {
 			metrics.IncrementPodMetricsEnqueueDropped(metrics.PodMetricsDropReasonBackoff)
-			klog.V(4).InfoS("Pod metrics fetch is in backoff, skipping pod metrics update",
-				"pod", metaPod.Name, "namespace", metaPod.Namespace)
+			if klog.V(4).Enabled() {
+				klog.V(4).InfoS("Pod metrics fetch is in backoff, skipping pod metrics update",
+					"pod", metaPod.Name, "namespace", metaPod.Namespace)
+			}
 			return true
 		}
 		if !c.tryMarkPodMetricsQueued(metaPod) {
 			metrics.IncrementPodMetricsEnqueueDropped(metrics.PodMetricsDropReasonAlreadyQueued)
-			klog.V(4).InfoS("Pod metrics fetch is already queued or in flight, skipping duplicate pod metrics update",
-				"pod", metaPod.Name, "namespace", metaPod.Namespace)
+			if klog.V(4).Enabled() {
+				klog.V(4).InfoS("Pod metrics fetch is already queued or in flight, skipping duplicate pod metrics update",
+					"pod", metaPod.Name, "namespace", metaPod.Namespace)
+			}
 			return true
 		}
 		// Non-blocking send: if the worker pool is saturated (all workers busy
@@ -370,13 +427,13 @@ func (c *Store) updatePodMetrics() {
 		// next refresh cycle. This prevents the metrics refresh
 		// goroutine from blocking indefinitely when workers are stuck on slow
 		// or unreachable engine pods.
-		select {
-		case c.podMetricsJobs <- podMetricsJob{Pod: metaPod}:
-		default:
+		if !refresh.tryEnqueue(c.podMetricsJobs, podMetricsJob{Pod: metaPod}) {
 			c.finishPodMetricsScheduling(metaPod)
 			metrics.IncrementPodMetricsEnqueueDropped(metrics.PodMetricsDropReasonQueueFull)
-			klog.V(4).InfoS("Metrics worker pool saturated, skipping pod metrics update",
-				"pod", metaPod.Name)
+			if klog.V(4).Enabled() {
+				klog.V(4).InfoS("Metrics worker pool saturated, skipping pod metrics update",
+					"pod", metaPod.Name)
+			}
 		}
 		return true
 	})
@@ -384,13 +441,15 @@ func (c *Store) updatePodMetrics() {
 
 type podMetricsJob struct {
 	*Pod
-	target *modelClaimMetricsTarget
+	target  *modelClaimMetricsTarget
+	refresh *podMetricsRefresh
 }
 
 func (c *Store) worker(jobs <-chan podMetricsJob) {
 	for job := range jobs {
 		if job.target != nil {
 			c.scrapeModelClaimMetrics(job.Pod, job.target)
+			job.refresh.done()
 			continue
 		}
 		pod := job.Pod
@@ -398,6 +457,7 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 		ctx, cancel := context.WithTimeout(context.Background(), podMetricsFetchTimeout)
 		podMetricPort := getPodMetricPort(pod)
 		func() {
+			defer job.refresh.done()
 			defer c.finishPodMetricsScheduling(pod)
 			defer cancel()
 
@@ -406,7 +466,9 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 			endpoint := fmt.Sprintf("%s:%d", pod.Status.PodIP, podMetricPort)
 			engineType := metrics.GetEngineType(*pod.Pod)
 			identifier := pod.Name
-			result, err := c.engineMetricsFetcher.FetchAllTypedMetrics(ctx, endpoint, engineType, identifier, metricsToFetch)
+			fetchStart := time.Now()
+			result, err := c.engineMetricsFetcher.FetchAllTypedMetricsWithCache(ctx, endpoint, engineType, identifier, metricsToFetch, &pod.scrapeCache)
+			metrics.ObservePodMetricsFetchDuration(engineType, err, time.Since(fetchStart))
 			// Serialize publication with informer updates so a deleted or replaced
 			// pod cannot publish an in-flight scrape after its gauges are removed.
 			c.mu.RLock()
@@ -418,8 +480,10 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 			if err != nil {
 				metrics.IncrementPodMetricsFetchFailure(engineType, metrics.PodMetricsFetchFailureReasonFetchError)
 				c.recordPodMetricsFetchFailure(pod, time.Now())
-				klog.V(4).InfoS("Failed to fetch typed metrics from engine pod",
-					"pod", pod.Name, "podIP", pod.Status.PodIP, "port", podMetricPort, "error", err)
+				if klog.V(4).Enabled() {
+					klog.V(4).InfoS("Failed to fetch typed metrics from engine pod",
+						"pod", pod.Name, "podIP", pod.Status.PodIP, "port", podMetricPort, "error", err)
+				}
 				return
 			}
 			fetchedAt := time.Now()
@@ -430,7 +494,7 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 				if shouldSkipMetric(pod.Pod, metricName) {
 					continue
 				}
-				metrics.EmitMetricToPrometheus(&types.RoutingContext{Model: ""}, pod.Pod, metricName, metricValue, metricValue.GetLabelValues())
+				metrics.EmitEngineMetricToPrometheus(&types.RoutingContext{Model: ""}, pod.Pod, metricName, metricValue, metricValue.GetLabelValues())
 			}
 
 			for metricName, metricValue := range result.ModelMetrics {
@@ -453,7 +517,9 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 
 				c.updateThroughputToksPerS(pod, model, metric, metricValue)
 				c.updateRecentMean(pod, model, metric, metricValue)
-				metrics.EmitMetricToPrometheus(&types.RoutingContext{Model: model}, pod.Pod, metric, metricValue, metricValue.GetLabelValues())
+				if !shouldSkipPrometheusExport(metric) {
+					metrics.EmitEngineMetricToPrometheus(&types.RoutingContext{Model: model}, pod.Pod, metric, metricValue, metricValue.GetLabelValues())
+				}
 
 				if metric == metrics.EngineSleepState && c.kvEventManager != nil {
 					// The prefix router and the KV-event subscription both key
@@ -468,6 +534,7 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 					}
 				}
 			}
+			c.updateRecentPrefixCacheHitRatio(pod, result.ModelMetrics, fetchedAt, true)
 			// Update pod metrics using typed results
 			c.updatePodMetricsFromTypedResultAt(pod, result, fetchedAt)
 
@@ -476,16 +543,18 @@ func (c *Store) worker(jobs <-chan podMetricsJob) {
 			// Handle Prometheus-based metrics separately (these require PromQL queries)
 			if c.prometheusApi != nil {
 				c.enqueuePromQL(pod)
-			} else {
+			} else if klog.V(4).Enabled() {
 				klog.V(4).InfoS("Prometheus API not initialized, skipping PromQL metrics", "pod", pod.Name)
 			}
 
 			// Log successful processing
-			klog.V(5).InfoS("Successfully processed metrics for pod",
-				"pod", pod.Name,
-				"podMetrics", len(result.Metrics),
-				"modelMetrics", len(result.ModelMetrics),
-				"errors", len(result.Errors))
+			if klog.V(5).Enabled() {
+				klog.V(5).InfoS("Successfully processed metrics for pod",
+					"pod", pod.Name,
+					"podMetrics", len(result.Metrics),
+					"modelMetrics", len(result.ModelMetrics),
+					"errors", len(result.Errors))
+			}
 		}()
 	}
 }
@@ -734,9 +803,21 @@ func (c *Store) deletePodGaugeMetrics(pod *Pod) {
 	})
 }
 
+// shouldSkipPrometheusExport reports whether a scraped engine metric is kept
+// only in the in-memory routing cache (and its 1m rolling mean) without being
+// re-exported on the gateway's /metrics endpoint. RequestTimePerOutputTokenSeconds
+// is cached for cost estimation; re-exporting its full histogram and percentiles
+// per pod/model would inflate /metrics cardinality on top of
+// InterTokenLatencySeconds (which already replaces deprecated vLLM TPOT).
+func shouldSkipPrometheusExport(metricName string) bool {
+	return metricName == metrics.RequestTimePerOutputTokenSeconds
+}
+
 func deletePodGaugeMetric(pod *v1.Pod, modelName, metricName string, extra map[string]string) {
-	definition, ok := metrics.Metrics[metricName]
-	if !ok || definition.MetricType.Raw == metrics.Counter {
+	if shouldSkipPrometheusExport(metricName) {
+		return
+	}
+	if _, ok := metrics.Metrics[metricName]; !ok {
 		return
 	}
 	metrics.DeleteEngineMetricFromPrometheus(&types.RoutingContext{Model: modelName}, pod, metricName, extra)
@@ -749,10 +830,11 @@ type modelReplicaState struct {
 
 const pdRoleIdentifier = "role-name"
 
-// pdRole returns the PD role of pod, "prefill" or "decode", or "" for neither. The
-// role-name label is what the PD router groups pods by, so it decides. Pods whose
-// label is missing or holds another value fall back to the pod name, which is how
-// the role was detected before; that keeps every pod matched today matched.
+// pdRole returns the PD/E+PD role of pod: "prefill", "decode", "encode", or ""
+// for an aggregated pod. The role-name label is authoritative; pods without a
+// recognized label fall back to prefill/decode pod-name matching to preserve
+// existing behavior. "encode" is matched strictly via role-name so model names
+// such as "text-encoder" are never misclassified.
 func pdRole(pod *v1.Pod) string {
 	if pod == nil {
 		return ""
@@ -762,6 +844,8 @@ func pdRole(pod *v1.Pod) string {
 		return "prefill"
 	case "decode":
 		return "decode"
+	case "encode":
+		return "encode"
 	}
 	switch {
 	case strings.Contains(pod.Name, "prefill"):
@@ -887,7 +971,7 @@ func (c *Store) updateThroughputToksPerS(pod *Pod, model, metric string, metricV
 // the scrape-time collector computes directly. The collector must not read this cache slot:
 // request start/finish also write it with the local count and refresh its timestamp.
 func (c *Store) syncRunningRequestsGlobally(pod *Pod) {
-	total, ready := c.runningRequestsEstimate(pod, c.snapshotNow())
+	total, ready := c.runningRequestsEstimate(pod, c.now())
 	if !ready {
 		return
 	}
@@ -899,25 +983,18 @@ func (c *Store) syncRunningRequestsGlobally(pod *Pod) {
 }
 
 // runningRequestsEstimate adds the local atomic counter to fresh remote contributions without
-// accessing Redis or the metric cache. An active reader takes precedence over the snapshot;
-// unread reader pods and an uninitialized snapshot withhold the estimate. Once initialized,
-// freshCount excludes expired remote contributions, falling back to the local count.
+// accessing Redis or the metric cache. Withhold the gauge until the first read.
+// Once the entry expires, report only the local count.
 func (c *Store) runningRequestsEstimate(pod *Pod, now time.Time) (float64, bool) {
-	podKey := utils.GeneratePodKey(pod.Namespace, pod.Name)
-	var remoteRunning float64
-	if reader := c.remoteRunningReader.Load(); reader != nil {
-		count, seen := reader.freshCount(podKey, now)
-		if !seen {
-			return 0, false
-		}
-		remoteRunning = float64(count)
-	} else {
-		snap := c.gatewayRemoteRunning.Load()
-		if snap == nil {
-			return 0, false
-		}
-		remoteRunning = float64(snap.freshCount(podKey, now))
+	reader := c.remoteRunningReader.Load()
+	if reader == nil {
+		return 0, false
 	}
+	count, seen := reader.freshCount(utils.GeneratePodKey(pod.Namespace, pod.Name), now)
+	if !seen {
+		return 0, false
+	}
+	remoteRunning := float64(count)
 
 	localRunning := float64(atomic.LoadInt32(&pod.runningRequests))
 	total := localRunning + remoteRunning
@@ -942,8 +1019,10 @@ func (c *Store) updateRealtimeRunningRequestsDrainRate1m(pod *Pod) {
 		// its model label from the pod's own metadata: the model.aibrix.ai/name label, or the
 		// annotation of the same name for model names a label cannot carry (#3501).
 		_ = c.updatePodRecord(pod, "", metrics.RealtimeRunningRequestsDrainRate1m, metrics.PodMetricScope, rateValue)
-		klog.V(4).InfoS("Updating drain rate metric", "pod", pod.Name,
-			"completed_requests", completed, metrics.RealtimeRunningRequestsDrainRate1m, drainRate)
+		if klog.V(4).Enabled() {
+			klog.V(4).InfoS("Updating drain rate metric", "pod", pod.Name,
+				"completed_requests", completed, metrics.RealtimeRunningRequestsDrainRate1m, drainRate)
+		}
 	}
 }
 
@@ -974,8 +1053,10 @@ func (c *Store) updateRealtimeOutputTokenRateEWMA(pod *Pod) {
 		ewma = alpha*rate + (1-alpha)*prev.Value.GetSimpleValue()
 	}
 	_ = c.updatePodRecord(pod, "", metrics.RealtimeOutputTokenRateEWMA, metrics.PodMetricScope, &metrics.SimpleMetricValue{Value: ewma})
-	klog.V(4).InfoS("Updating output token rate metric", "pod", pod.Name,
-		"completed_output_tokens", completed, "rate_1m", rate, metrics.RealtimeOutputTokenRateEWMA, ewma)
+	if klog.V(4).Enabled() {
+		klog.V(4).InfoS("Updating output token rate metric", "pod", pod.Name,
+			"completed_output_tokens", completed, "rate_1m", rate, metrics.RealtimeOutputTokenRateEWMA, ewma)
+	}
 }
 
 const (
@@ -1032,7 +1113,7 @@ func ewmaWeight(elapsed time.Duration) float64 {
 // traffic doubles both terms, so below saturation it does not depend on how traffic is split,
 // which RealtimeOutputTokenRateEWMA does (#3450). A faster replica finishes each request sooner
 // and measures higher. When requests queue on a saturated replica their time on the pod grows and
-// the estimate falls. No router reads it yet.
+// the estimate falls. load-balance reads it as a pod's capacity.
 //
 // What it does not see:
 //   - A request that finishes without output tokens is in neither term: aborted, timed out,
@@ -1127,8 +1208,10 @@ func (c *Store) updatePodMetricsFromTypedResultAt(pod *Pod, result *metrics.Engi
 	}
 
 	// Log any errors from the fetching process
-	for _, err := range result.Errors {
-		klog.V(4).InfoS("Metric fetching error", "pod", pod.Name, "error", err)
+	if len(result.Errors) > 0 && klog.V(4).Enabled() {
+		for _, err := range result.Errors {
+			klog.V(4).InfoS("Metric fetching error", "pod", pod.Name, "error", err)
+		}
 	}
 }
 
@@ -1161,8 +1244,10 @@ func resolveMetricModelName(pod *Pod, modelName string) string {
 	}
 
 	if podModel, ok := constants.ModelNameFromMetadata(pod.Labels, pod.Annotations); ok {
-		klog.V(4).InfoS("Using pod metadata as model name fallback",
-			"pod", pod.Name, "originalModel", modelName, "resolvedModel", podModel)
+		if klog.V(4).Enabled() {
+			klog.V(4).InfoS("Using pod metadata as model name fallback",
+				"pod", pod.Name, "originalModel", modelName, "resolvedModel", podModel)
+		}
 		return podModel
 	}
 

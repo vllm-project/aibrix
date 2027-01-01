@@ -303,6 +303,91 @@ func TestNextTransitionAcrossMidnightDaylightSavingChange(t *testing.T) {
 	}
 }
 
+func TestEndTime2400(t *testing.T) {
+	pa := scheduledPA([]autoscalingv1alpha1.PodAutoscalerSchedule{{
+		Name:        "late",
+		StartTime:   "22:00",
+		EndTime:     "24:00",
+		MinReplicas: ptr.To[int32](2),
+	}})
+	require.Empty(t, Validate(pa))
+
+	bounds, err := Resolve(pa, mustTime("2026-08-08T23:59:30Z"))
+	require.NoError(t, err)
+	assert.Equal(t, "late", bounds.ActiveSchedule)
+	bounds, err = Resolve(pa, mustTime("2026-08-09T00:00:00Z"))
+	require.NoError(t, err)
+	assert.Empty(t, bounds.ActiveSchedule)
+
+	now := mustTime("2026-08-08T23:59:30Z")
+	next, ok, err := NextTransition(pa, now)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, mustTime("2026-08-09T00:00:00Z"), now.Add(next))
+}
+
+func TestEndTime2400AdjacentOvernightWindows(t *testing.T) {
+	pa := scheduledPA([]autoscalingv1alpha1.PodAutoscalerSchedule{
+		validSchedule("evening", "22:00", "24:00"),
+		validSchedule("early", "00:00", "06:00"),
+	})
+	require.Empty(t, Validate(pa))
+
+	for _, at := range []string{"2026-08-08T23:59:30Z", "2026-08-09T00:00:00Z", "2026-08-09T05:59:59Z"} {
+		bounds, err := Resolve(pa, mustTime(at))
+		require.NoError(t, err)
+		assert.NotEmpty(t, bounds.ActiveSchedule, at)
+	}
+	bounds, err := Resolve(pa, mustTime("2026-08-09T06:00:00Z"))
+	require.NoError(t, err)
+	assert.Empty(t, bounds.ActiveSchedule)
+}
+
+func TestEndTime2400AllDay(t *testing.T) {
+	pa := scheduledPA([]autoscalingv1alpha1.PodAutoscalerSchedule{validSchedule("all-day", "00:00", "24:00")})
+	require.Empty(t, Validate(pa))
+	for _, at := range []string{"2026-08-08T00:00:00Z", "2026-08-08T12:00:00Z", "2026-08-08T23:59:59Z"} {
+		bounds, err := Resolve(pa, mustTime(at))
+		require.NoError(t, err)
+		assert.Equal(t, "all-day", bounds.ActiveSchedule, at)
+	}
+}
+
+func TestEndTime2400RejectsInvalid(t *testing.T) {
+	for _, end := range []string{"24:01", "25:00"} {
+		errs := Validate(scheduledPA([]autoscalingv1alpha1.PodAutoscalerSchedule{validSchedule("bad", "09:00", end)}))
+		require.NotEmpty(t, errs, end)
+	}
+	errs := Validate(scheduledPA([]autoscalingv1alpha1.PodAutoscalerSchedule{validSchedule("bad", "24:00", "24:00")}))
+	require.NotEmpty(t, errs)
+}
+
+// Santiago skips 2026-09-06 00:00 (clock jumps from Sat 23:59:59 to Sun 01:00),
+// so a Saturday 22:00-24:00 window must end at that jump, not next Saturday.
+func TestNextTransition2400AcrossMidnightDaylightSavingChange(t *testing.T) {
+	pa := scheduledPA([]autoscalingv1alpha1.PodAutoscalerSchedule{{
+		Name:        "saturday-night",
+		Timezone:    "America/Santiago",
+		DaysOfWeek:  []string{"Sat"},
+		StartTime:   "22:00",
+		EndTime:     "24:00",
+		MinReplicas: ptr.To[int32](2),
+	}})
+	// Sat 2026-09-05 23:30 -04:00 is 03:30Z; Sun 01:00 -03:00 is 04:00Z.
+	now := mustTime("2026-09-06T03:30:00Z")
+	next, ok, err := NextTransition(pa, now)
+	require.NoError(t, err)
+	require.True(t, ok)
+	assert.Equal(t, mustTime("2026-09-06T04:00:00Z"), now.Add(next))
+
+	before, err := Resolve(pa, now.Add(next-time.Second))
+	require.NoError(t, err)
+	after, err := Resolve(pa, now.Add(next))
+	require.NoError(t, err)
+	assert.Equal(t, "saturday-night", before.ActiveSchedule)
+	assert.Empty(t, after.ActiveSchedule)
+}
+
 func scheduledPA(schedules []autoscalingv1alpha1.PodAutoscalerSchedule) *autoscalingv1alpha1.PodAutoscaler {
 	return &autoscalingv1alpha1.PodAutoscaler{
 		Spec: autoscalingv1alpha1.PodAutoscalerSpec{

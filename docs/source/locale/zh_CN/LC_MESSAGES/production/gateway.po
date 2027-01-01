@@ -39,6 +39,17 @@ msgid ""
 "Proxy** data plane."
 msgstr "生产部署中，建议同时调整 **Gateway Plugin** 和 **Envoy Proxy** 数据面的副本数与资源分配。"
 
+#: ../../source/production/gateway.rst:15
+msgid ""
+"The default manifests and chart ship a single replica with "
+"``maxUnavailable: 1`` for both components. That is a development setting: "
+"a rollout removes the old Pod as the new one starts and fails requests "
+"until the replacement is ready. Use the settings in this guide for "
+"production."
+msgstr ""
+"默认清单和 chart 为两个组件都提供单副本并设置 ``maxUnavailable: 1``。这是开发环境设置：滚动更新会在新 "
+"Pod 启动的同时移除旧 Pod，请求在替代 Pod 就绪前会失败。生产环境请使用本指南中的设置。"
+
 #: ../../source/production/gateway.rst:16
 msgid "Gateway Plugin"
 msgstr "Gateway Plugin"
@@ -143,8 +154,8 @@ msgid ""
 "``grpcDrainTimeoutSeconds`` (30 seconds by default). Set "
 "``terminationGracePeriodSeconds`` to at least ``timeoutSeconds + "
 "grpcDrainTimeoutSeconds + 10``. The 10-second cleanup reserve is a "
-"minimum: with ``AIBRIX_STATESYNC_ENABLED=true``, state synchronization "
-"alone can wait up to 90 seconds, while HTTP shutdown and the "
+"minimum: with ``AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true``, state synchronization "
+"alone can wait up to 30 seconds, while HTTP shutdown and the "
 "OpenTelemetry flush can each take another 5 seconds. Increase the Pod "
 "grace period to cover the enabled services."
 msgstr ""
@@ -152,7 +163,7 @@ msgstr ""
 "``grpcDrainTimeoutSeconds`` 设置 ``--graceful-shutdown-timeout``，默认值为 30 "
 "秒。``terminationGracePeriodSeconds`` 必须至少为 ``timeoutSeconds + "
 "grpcDrainTimeoutSeconds + 10``。10 秒的清理预留时间只是下限：当 "
-"``AIBRIX_STATESYNC_ENABLED=true`` 时，仅状态同步就可能等待 90 秒，HTTP 关闭和 "
+"``AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true`` 时，仅状态同步就可能等待 30 秒，HTTP 关闭和 "
 "OpenTelemetry 刷新还各自可能需要 5 秒。请根据启用的服务增加 Pod 终止宽限期。"
 
 #: ../../source/production/gateway.rst:96
@@ -191,6 +202,17 @@ msgstr ""
 "project/aibrix/blob/main/dist/chart/README.md#gateway-plugin-graceful-"
 "shutdown>`_。使用长 SSE 流分别验证插件和 Envoy 的滚动更新，包括空闲 Pod "
 "和超出预算的流；每次测试均应保持其他网关组件和模型后端可用。"
+
+#: ../../source/production/gateway.rst:119
+msgid ""
+"Even with the hook and multiple replicas, a rollout remains best-effort: a "
+"handful of requests can still fail and streams can be cut at the moment "
+"new gateway policies are applied to the running proxy, and when the old "
+"plugin Pod is removed after its replacement is ready. Budget for this in "
+"upgrade windows."
+msgstr ""
+"即使启用了该钩子并使用多个副本，滚动更新仍然是尽力而为的：在新的 gateway "
+"策略应用到运行中的代理时，以及旧插件 Pod 在其替代就绪后被移除时，仍可能有少量请求失败、流被切断。请在规划升级窗口时为此预留余量。"
 
 #: ../../source/production/gateway.rst:115
 msgid "Gateway Plugin Model Discovery and Listing"
@@ -574,15 +596,15 @@ msgstr ""
 #: ../../source/production/gateway.rst:375
 msgid ""
 "**Enable cross-replica state sync** — setting "
-"``AIBRIX_STATESYNC_ENABLED=true`` activates the Redis-backed delta-sync "
-"mechanism that propagates prefix-cache state across replicas. Without "
+"``AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true`` activates the Redis stream "
+"through which replicas share their prefix-cache updates. Without "
 "this flag, the gateway connects to Redis for other purposes (e.g. rate "
 "limiting) but **does not** synchronize prefix-cache routing state between"
 " pods, so multi-replica ``prefix-cache`` routing will still produce "
 "inconsistent decisions."
 msgstr ""
-"**启用跨副本状态同步** — 设置 ``AIBRIX_STATESYNC_ENABLED=true`` 会启用基于 Redis "
-"的增量同步机制，在副本间传播 prefix-cache 状态。没有该标志时，网关仍会为其他用途（例如限流）连接 Redis，但 **不会** 在 "
+"**启用跨副本状态同步** — 设置 ``AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true`` 会启用一个 "
+"Redis stream，各副本通过它共享 prefix-cache 更新。没有该标志时，网关仍会为其他用途（例如限流）连接 Redis，但 **不会** 在 "
 "Pod 之间同步 prefix-cache 路由状态，因此多副本 ``prefix-cache`` 路由仍会产生不一致的决策。"
 
 #: ../../source/production/gateway.rst:381
@@ -602,15 +624,32 @@ msgstr ""
 
 #: ../../source/production/gateway.rst:399
 msgid ""
-"``AIBRIX_STATESYNC_ENABLED`` defaults to ``false``. It must be explicitly"
+"``AIBRIX_PREFIX_CACHE_SYNC_ENABLED`` defaults to ``false``. It must be explicitly"
 " set to ``true`` for cross-replica state sync to activate. Omitting this "
 "flag is the most common cause of inconsistent ``prefix-cache`` routing "
 "when scaling the gateway plugin beyond one replica."
 msgstr ""
-"``AIBRIX_STATESYNC_ENABLED`` 默认为 ``false`` 。必须显式设置为 ``true`` "
+"``AIBRIX_PREFIX_CACHE_SYNC_ENABLED`` 默认为 ``false`` 。必须显式设置为 ``true`` "
 "才会启用跨副本状态同步。将网关插件扩展到多个副本时，漏设该标志是 ``prefix-cache`` 路由不一致最常见的原因。"
 
-#: ../../source/production/gateway.rst:404
+#: ../../source/production/gateway.rst:414
+msgid ""
+"Prefix-cache synchronization requires Redis 6.2 or later with Streams enabled. "
+"When upgrading from per-block keys, switch all gateway replicas to the new configuration. "
+"Gateways using the two formats cannot share prefix updates during a rolling upgrade."
+msgstr ""
+"前缀缓存同步需要启用了 Streams 的 Redis 6.2 或更高版本。从每个块使用独立键的旧方案升级时，"
+"请将所有网关副本切换到新配置。滚动升级期间，使用不同格式的网关无法共享前缀更新。"
+
+#: ../../source/production/gateway.rst:418
+msgid ""
+"Set ``AIBRIX_PREFIX_CACHE_SYNC_PERIOD`` to change how often each replica "
+"publishes its updates (default ``10s``). Other replicas apply them as they"
+" arrive."
+msgstr ""
+"设置 ``AIBRIX_PREFIX_CACHE_SYNC_PERIOD`` 可更改各副本发布更新的间隔（默认 ``10s``）。其他副本会在更新到达时立即应用。"
+
+#: ../../source/production/gateway.rst:416
 msgid "Sizing Redis"
 msgstr "为 Redis 规划容量"
 
@@ -625,14 +664,16 @@ msgstr ""
 
 #: ../../source/production/gateway.rst:424
 msgid ""
-"The right sizing depends on request throughput and the number of distinct"
-" prefix-cache keys in flight. As a starting point, allocate roughly **1 "
-"GiB of memory per 1 000 concurrent requests** and increase CPU if Redis "
-"becomes a latency bottleneck (monitor "
-"``redis_commands_duration_seconds``)."
+"The prefix-cache stream targets 4,096 entries with up to 32 KiB of payload per entry. "
+"At that target, full entries hold 128 MiB of payload. Allow extra memory for Redis "
+"overhead, temporary growth during approximate trimming, and other uses of Redis. "
+"Monitor memory usage and command latency (``redis_commands_duration_seconds``) under "
+"representative load before setting resource limits."
 msgstr ""
-"合适的容量取决于请求吞吐量和进行中的不同 prefix-cache key 数量。作为起点，大约按 **每 1 000 个并发请求 1 GiB "
-"内存** 分配；如果 Redis 成为延迟瓶颈，再增加 CPU（监控 ``redis_commands_duration_seconds`` ）。"
+"前缀缓存流的目标长度为 4,096 条，每条的有效载荷最多为 32 KiB。达到目标长度且每条都写满时，"
+"有效载荷共占 128 MiB。还应为 Redis 自身的开销、近似裁剪期间的临时增长以及 Redis 的其他用途"
+"预留额外内存。设置资源限制前，请在典型负载下监控内存使用量和命令延迟"
+"（``redis_commands_duration_seconds``）。"
 
 #: ../../source/production/gateway.rst:429
 msgid ""
@@ -653,11 +694,11 @@ msgstr ""
 #: ../../source/production/gateway.rst:437
 msgid ""
 "Set ``AIBRIX_DISABLE_RATE_LIMITING=true`` on the gateway plugin to "
-"disable AIBrix user RPM/TPM and model RPS quota enforcement. The setting "
+"disable AIBrix user TPM and model RPS quota enforcement. The setting "
 "defaults to ``false``. When disabled, the gateway skips AIBrix user "
 "lookup and does not use the ``user`` header as routing identity, but it "
 "forwards the header unchanged."
-msgstr ""
+msgstr "在网关插件上设置 ``AIBRIX_DISABLE_RATE_LIMITING=true`` 可禁用 AIBrix 的用户 TPM 和模型 RPS 限额。此设置默认为 ``false``。禁用限流后，网关会跳过 AIBrix 用户查询，不再使用 ``user`` 请求头作为路由身份，但仍会原样转发该请求头。"
 
 #: ../../source/production/gateway.rst:449
 msgid ""

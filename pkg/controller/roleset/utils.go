@@ -100,6 +100,20 @@ var (
 	}
 )
 
+func updateRoleRevisionLabels(pod *v1.Pod, roleSet *orchestrationv1alpha1.RoleSet, role *orchestrationv1alpha1.RoleSpec) {
+	if pod.Labels == nil {
+		pod.Labels = make(map[string]string)
+	}
+	roleRevisionKey := fmt.Sprintf("%s.%s", constants.RoleRevisionAnnotationPrefix, role.Name)
+	if roleRevision, ok := roleSet.Annotations[roleRevisionKey]; ok {
+		pod.Labels[constants.RoleRevisionLabelKey] = roleRevision
+	}
+	roleRevisionNameKey := fmt.Sprintf("%s.%s", constants.RoleRevisionNameAnnotationPrefix, role.Name)
+	if roleRevisionName, ok := roleSet.Annotations[roleRevisionNameKey]; ok {
+		pod.Labels[constants.RoleRevisionNameLabelKey] = utils.Shorten(roleRevisionName, false, false)
+	}
+}
+
 func renderStormServicePod(roleSet *orchestrationv1alpha1.RoleSet, role *orchestrationv1alpha1.RoleSpec, pod *v1.Pod, roleIndex *int) {
 	templateHash := ctrlutil.ComputeHash(&role.Template, nil)
 	if roleIndex != nil {
@@ -157,16 +171,7 @@ func renderStormServicePod(roleSet *orchestrationv1alpha1.RoleSet, role *orchest
 		}
 	}
 
-	// inject per-role revision labels from RoleSet annotations
-	// These are computed by StormService controller based on role template hash comparison
-	roleRevKey := fmt.Sprintf("%s.%s", constants.RoleRevisionAnnotationPrefix, role.Name)
-	if roleRev, ok := roleSet.Annotations[roleRevKey]; ok {
-		pod.Labels[constants.RoleRevisionLabelKey] = roleRev
-	}
-	roleRevNameKey := fmt.Sprintf("%s.%s", constants.RoleRevisionNameAnnotationPrefix, role.Name)
-	if roleRevName, ok := roleSet.Annotations[roleRevNameKey]; ok {
-		pod.Labels[constants.RoleRevisionNameLabelKey] = roleRevName
-	}
+	updateRoleRevisionLabels(pod, roleSet, role)
 
 	// manually set the hostname and subdomain for FQDN
 	pod.Spec.Hostname = pod.Name
@@ -444,17 +449,26 @@ func filterUpdatedPods(pods []*v1.Pod, templateHash string) (updated []*v1.Pod, 
 
 func sortPodsByActive(pods []*v1.Pod) {
 	sort.Slice(pods, func(i, j int) bool {
-		if !podutil.IsPodActive(pods[i]) {
-			return true
-		} else if !podutil.IsPodActive(pods[j]) {
+		// Compare each property only when it differs between the two pods.
+		// Returning true whenever pods[i] is in a state (e.g. both inactive, or
+		// both active-but-not-ready) would make less(i,j) and less(j,i) both
+		// true, which breaks the strict weak ordering sort.Slice requires.
+		if podutil.IsPodActive(pods[i]) != podutil.IsPodActive(pods[j]) {
+			return !podutil.IsPodActive(pods[i]) // inactive pods first
+		}
+		if podutil.IsPodReady(pods[i]) != podutil.IsPodReady(pods[j]) {
+			return !podutil.IsPodReady(pods[i]) // not-ready pods first
+		}
+		if pods[i].CreationTimestamp.Before(&pods[j].CreationTimestamp) {
 			return false
 		}
-		if !podutil.IsPodReady(pods[i]) {
+		if pods[j].CreationTimestamp.Before(&pods[i].CreationTimestamp) {
 			return true
-		} else if !podutil.IsPodReady(pods[j]) {
-			return false
 		}
-		return !pods[i].CreationTimestamp.Before(&pods[j].CreationTimestamp)
+		// Deterministic tie-break: pods created in the same second would
+		// otherwise let the informer cache's list order decide which one is
+		// picked, so a later pass could pick a different pod. Break ties by name.
+		return pods[i].Name < pods[j].Name
 	})
 }
 

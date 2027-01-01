@@ -1,0 +1,52 @@
+# Run on authorized worker nodes backed by a JuiceFS CSI ReadWriteMany PVC.
+# See README.md for StorageClass tuning, node labels, and read-only serving.
+apiVersion: model.aibrix.ai/v1alpha1
+kind: ModelWarmup
+metadata:
+  name: juicefs-model-warmup
+  namespace: default
+spec:
+  mode: Once
+  targets:
+  - nodeSelector:
+      matchLabels:
+        resource-pool.aibrix.ai/name: latency-pool
+        samples.aibrix.ai/juicefs: "true"
+  custom:
+    volumes:
+    - name: model-cache
+      persistentVolumeClaim:
+        claimName: juicefs-models-pvc
+    containers:
+    - name: warmup
+      image: juicedata/mount:ce-v1.4.2
+      imagePullPolicy: IfNotPresent
+      command: ["/bin/sh", "-ec"]
+      args:
+      - |
+        model_dir="/models/Qwen3-0.6B"
+        if [ ! -d "$model_dir" ]; then
+          echo "Model directory $model_dir is not present on the JuiceFS mount" >&2
+          exit 1
+        fi
+
+        juicefs warmup --threads=16 --background=false "$model_dir"
+        printf 'Warmed JuiceFS cache for %s\n' "$model_dir"
+      resources:
+        requests:
+          cpu: "100m"
+          memory: "256Mi"
+        limits:
+          cpu: "1"
+          memory: "1Gi"
+      volumeMounts:
+      # Do not set readOnly: true here: `juicefs warmup` opens `.control` with
+      # O_RDWR, which fails with EROFS on a read-only mount. Mount readOnly: true
+      # in serving Pods instead.
+      - name: model-cache
+        mountPath: /models
+  policies:
+    parallelism: 4
+    jobTimeoutSeconds: 900
+    retryLimit: 0
+    ttlSecondsAfterFinished: 3600

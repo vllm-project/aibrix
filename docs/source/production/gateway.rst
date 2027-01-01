@@ -12,6 +12,11 @@ Configuring Resources and Replica Count
 For production deployments, we recommend tuning replica counts and resource allocations for both
 the **Gateway Plugin** and the **Envoy Proxy** data plane.
 
+The default manifests and chart ship a single replica with ``maxUnavailable: 1``
+for both components. That is a development setting: a rollout removes the old
+Pod as the new one starts and fails requests until the replacement is ready.
+Use the settings in this guide for production.
+
 Gateway Plugin
 ~~~~~~~~~~~~~~
 
@@ -89,8 +94,8 @@ propagation delay, and polls every 2 seconds. When enabled, the chart sets
 ``--graceful-shutdown-timeout`` from ``grpcDrainTimeoutSeconds`` (30 seconds by
 default). Set ``terminationGracePeriodSeconds`` to at least ``timeoutSeconds +
 grpcDrainTimeoutSeconds + 10``. The 10-second cleanup reserve is a minimum:
-with ``AIBRIX_STATESYNC_ENABLED=true``, state synchronization alone can wait up
-to 90 seconds, while HTTP shutdown and the OpenTelemetry flush can each take
+with ``AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true``, state synchronization alone can wait up
+to 30 seconds, while HTTP shutdown and the OpenTelemetry flush can each take
 another 5 seconds. Increase the Pod grace period to cover the enabled services.
 
 The hook and its rollout settings are disabled by default. Enabling the hook
@@ -110,6 +115,11 @@ for configuration examples and budget constraints. Validate plugin and Envoy
 rolling updates separately with long SSE streams, including an idle Pod and
 an over-budget stream; keep the other gateway components and model backends
 available during each test.
+
+Even with the hook and multiple replicas, a rollout remains best-effort: a
+handful of requests can still fail and streams can be cut at the moment new
+gateway policies are applied to the running proxy, and when the old plugin Pod
+is removed after its replacement is ready. Budget for this in upgrade windows.
 
 Gateway Plugin Model Discovery and Listing
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -372,8 +382,8 @@ Two settings must both be configured:
    startup. If the variable is unset or Redis is unreachable, each replica operates with
    in-process state only, which causes inconsistent routing across pods.
 
-2. **Enable cross-replica state sync** — setting ``AIBRIX_STATESYNC_ENABLED=true`` activates
-   the Redis-backed delta-sync mechanism that propagates prefix-cache state across replicas.
+2. **Enable cross-replica state sync** — setting ``AIBRIX_PREFIX_CACHE_SYNC_ENABLED=true`` activates
+   the Redis stream through which replicas share their prefix-cache updates.
    Without this flag, the gateway connects to Redis for other purposes (e.g. rate limiting)
    but **does not** synchronize prefix-cache routing state between pods, so multi-replica
    ``prefix-cache`` routing will still produce inconsistent decisions.
@@ -389,16 +399,24 @@ Enable both by updating your ``values.yaml`` override:
           port: 6379
       container:
         envs:
-          AIBRIX_STATESYNC_ENABLED: "true"
+          AIBRIX_PREFIX_CACHE_SYNC_ENABLED: "true"
+          AIBRIX_PREFIX_CACHE_SYNC_PERIOD: "10s"
 
 The Helm chart sets ``REDIS_HOST`` automatically from ``gatewayPlugin.dependencies.redis.host``,
 defaulting to ``<release-name>-redis-master`` when the field is empty. For an external Redis
 cluster, set ``host`` to the service hostname or IP of your Redis endpoint.
 
 .. note::
-    ``AIBRIX_STATESYNC_ENABLED`` defaults to ``false``. It must be explicitly set to ``true``
+    ``AIBRIX_PREFIX_CACHE_SYNC_ENABLED`` defaults to ``false``. It must be explicitly set to ``true``
     for cross-replica state sync to activate. Omitting this flag is the most common cause of
     inconsistent ``prefix-cache`` routing when scaling the gateway plugin beyond one replica.
+
+    Prefix-cache synchronization requires Redis 6.2 or later with Streams enabled.
+    When upgrading from per-block keys, switch all gateway replicas to the new configuration.
+    Gateways using the two formats cannot share prefix updates during a rolling upgrade.
+
+    Set ``AIBRIX_PREFIX_CACHE_SYNC_PERIOD`` to change how often each replica publishes its
+    updates (default ``10s``). Other replicas apply them as they arrive.
 
 Sizing Redis
 ~~~~~~~~~~~~
@@ -421,9 +439,11 @@ storage from the defaults:
               cpu: "2"
               memory: 4Gi
 
-The right sizing depends on request throughput and the number of distinct prefix-cache keys
-in flight. As a starting point, allocate roughly **1 GiB of memory per 1 000 concurrent
-requests** and increase CPU if Redis becomes a latency bottleneck (monitor ``redis_commands_duration_seconds``).
+The prefix-cache stream targets 4,096 entries with up to 32 KiB of payload per entry.
+At that target, full entries hold 128 MiB of payload. Allow extra memory for Redis
+overhead, temporary growth during approximate trimming, and other uses of Redis.
+Monitor memory usage and command latency (``redis_commands_duration_seconds``) under
+representative load before setting resource limits.
 
 .. note::
     If you are using an externally managed Redis (e.g. AWS ElastiCache, Google Memorystore),
@@ -435,7 +455,7 @@ Disabling Gateway Rate Limiting
 --------------------------------
 
 Set ``AIBRIX_DISABLE_RATE_LIMITING=true`` on the gateway plugin to disable AIBrix user
-RPM/TPM and model RPS quota enforcement. The setting defaults to ``false``. When disabled,
+TPM and model RPS quota enforcement. The setting defaults to ``false``. When disabled,
 the gateway skips AIBrix user lookup and does not use the ``user`` header as routing identity,
 but it forwards the header unchanged.
 

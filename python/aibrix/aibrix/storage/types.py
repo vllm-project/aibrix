@@ -20,6 +20,7 @@ class StorageType(Enum):
 
     LOCAL = "local"
     S3 = "s3"
+    AZURE = "azure"
     TOS = "tos"
     REDIS = "redis"
     AUTO = "auto"

@@ -28,3 +28,14 @@ type OutputPredictorProvider interface {
 	// GetOutputPredictor returns the output predictor
 	GetOutputPredictor(modelName string) (OutputPredictor, error)
 }
+
+// outputPrediction is the OutputPredictor attached to one request, together with the
+// output length sampled from it. RoutingContext allocates it on first use and keeps it
+// across pooled requests, so a request with no predictor carries only a nil pointer.
+type outputPrediction struct {
+	predictor OutputPredictor
+	// tokens is the sampled output length, valid once sampled is set. The flag is
+	// separate because 0 is a valid sample.
+	tokens  int
+	sampled bool
+}

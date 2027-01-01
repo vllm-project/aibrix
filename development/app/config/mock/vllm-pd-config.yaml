@@ -12,6 +12,10 @@
 #   - "token-load":   PD routing with prefillScorePolicy token_load
 #   - "hybrid-cache-load": PD routing with prefillScorePolicy hybrid_cache_load
 #
+# Pods set terminationGracePeriodSeconds: 1. The mock server runs as PID 1 without a SIGTERM
+# handler, so a deleted pod would otherwise linger for the default 30s before SIGKILL. The
+# stateful roles keep their pod names, so the replacement cannot be created until the old pod
+# is gone, which makes the pod-deletion e2e tests wait that long for it to come back.
 # Apply alongside components.yaml (provides mocked-app-sa and RBAC).
 apiVersion: orchestration.aibrix.ai/v1alpha1
 kind: StormService
@@ -81,6 +85,7 @@ spec:
                   }
             spec:
               serviceAccountName: mocked-app-sa
+              terminationGracePeriodSeconds: 1
               containers:
                 - name: llm-engine
                   image: aibrix/vllm-mock:nightly
@@ -99,6 +104,12 @@ spec:
                       valueFrom:
                         fieldRef:
                           fieldPath: metadata.name
+                    # Listed in GET /v1/models, which the gateway's pod blacklist
+                    # probe checks against this label (pd_blacklist_test.go).
+                    - name: SERVED_MODEL_NAME
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: metadata.labels['model.aibrix.ai/name']
                     - name: POD_NAMESPACE
                       valueFrom:
                         fieldRef:
@@ -143,6 +154,7 @@ spec:
                   }
             spec:
               serviceAccountName: mocked-app-sa
+              terminationGracePeriodSeconds: 1
               containers:
                 - name: llm-engine
                   image: aibrix/vllm-mock:nightly
@@ -161,6 +173,12 @@ spec:
                       valueFrom:
                         fieldRef:
                           fieldPath: metadata.name
+                    # Listed in GET /v1/models, which the gateway's pod blacklist
+                    # probe checks against this label (pd_blacklist_test.go).
+                    - name: SERVED_MODEL_NAME
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: metadata.labels['model.aibrix.ai/name']
                     - name: POD_NAMESPACE
                       valueFrom:
                         fieldRef:

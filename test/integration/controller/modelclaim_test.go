@@ -42,6 +42,13 @@ import (
 const (
 	modelClaimTimeout  = 40 * time.Second
 	modelClaimInterval = 200 * time.Millisecond
+
+	// modelClaimRequeueDuration and modelClaimDeletionDrainGrace are the
+	// controller's requeue duration and deletion drain grace in this suite.
+	// suit_test.go sets them, so that the specs do not wait out the
+	// production values.
+	modelClaimRequeueDuration    = 2 * time.Second
+	modelClaimDeletionDrainGrace = time.Second
 )
 
 var _ = ginkgo.Describe("ModelClaim controller test", func() {
@@ -1018,10 +1025,10 @@ var _ = ginkgo.Describe("ModelClaim controller test", func() {
 
 		// A start that failed takes its record back, and that write must not
 		// wake the other claim. Each claim is tried again when its wait is up,
-		// which is after 10 seconds and then after 20 more.
+		// which is after one requeue duration and then after two more.
 		gomega.Consistently(func() int {
 			return fixture.Runtime().ActivateCallCount()
-		}, 15*time.Second, time.Second).Should(gomega.BeNumerically("<=", 6))
+		}, modelClaimRequeueDuration*3/2, modelClaimInterval).Should(gomega.BeNumerically("<=", 6))
 	})
 
 	ginkgo.It("reflects sleeping and terminal failed runtime states", func() {

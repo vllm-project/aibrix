@@ -234,6 +234,12 @@ rules:
   - list
   - watch
 - apiGroups:
+  - metrics.k8s.io
+  resources:
+  - pods
+  verbs:
+  - get
+- apiGroups:
   - model.aibrix.ai
   resources:
   - modeladapters

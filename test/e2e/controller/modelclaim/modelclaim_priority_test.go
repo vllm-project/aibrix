@@ -133,7 +133,8 @@ func TestModelClaimPriorityControlsPodEventPlacementOrder(t *testing.T) {
 		}, metav1.CreateOptions{})
 		require.NoError(t, err)
 	}
-	var firstRetry time.Time
+	requeue := controllerRequeueDuration(t, ctx, k8sClient)
+	var firstRefusal, lastRefusal time.Time
 	var lastErr error
 	err = wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 30*time.Second, true,
 		func(ctx context.Context) (bool, error) {
@@ -149,9 +150,12 @@ func TestModelClaimPriorityControlsPodEventPlacementOrder(t *testing.T) {
 				if condition == nil || condition.Reason != "NoMatchingPods" || len(claim.Status.Instances) != 0 {
 					return false, nil
 				}
-				due := condition.LastTransitionTime.Add(modelclaimcontroller.DefaultRequeueDuration)
-				if firstRetry.IsZero() || due.Before(firstRetry) {
-					firstRetry = due
+				refused := condition.LastTransitionTime.Time
+				if firstRefusal.IsZero() || refused.Before(firstRefusal) {
+					firstRefusal = refused
+				}
+				if refused.After(lastRefusal) {
+					lastRefusal = refused
 				}
 			}
 			return true, nil
@@ -173,9 +177,32 @@ func TestModelClaimPriorityControlsPodEventPlacementOrder(t *testing.T) {
 	require.NoError(t, err)
 	defer watcher.Stop()
 
+	// A waiting claim tries again when its placement backoff ends. The backoff
+	// starts at the requeue duration and doubles, so the retries come one,
+	// three, seven and more requeue durations after the refusal. The Pod must
+	// join, and a claim must be placed, between two retries, so take the first
+	// gap at least as long as the default requeue duration. With the default,
+	// that is the gap before the first retry. This mirrors refuseLocked in
+	// pkg/controller/modelclaim/backoff.go. Its one-minute cap does not matter
+	// here, since no step needs to pass 20s.
+	gapStart, gapEnd := time.Duration(0), requeue
+	for step := requeue; gapEnd-gapStart < modelclaimcontroller.DefaultRequeueDuration; {
+		step *= 2
+		gapStart, gapEnd = gapEnd, gapEnd+step
+	}
+	retry := firstRefusal.Add(gapEnd)
+	if gapStart > 0 {
+		// LastTransitionTime keeps whole seconds, so the retry that opens the gap
+		// can come up to a second after the time computed for it.
+		select {
+		case <-time.After(time.Until(lastRefusal.Add(gapStart + time.Second))):
+		case <-ctx.Done():
+			require.NoError(t, ctx.Err())
+		}
+	}
 	// Scaling before the ordinary retry exercises placement on a Pod event.
-	require.True(t, time.Now().Before(firstRetry), "setup missed the initial placement-backoff window")
-	scaleCtx, scaleCancel := context.WithDeadline(ctx, firstRetry)
+	require.True(t, time.Now().Before(retry), "setup missed the placement-backoff window")
+	scaleCtx, scaleCancel := context.WithDeadline(ctx, retry)
 	defer scaleCancel()
 	scale, err := deployments.GetScale(scaleCtx, name, metav1.GetOptions{})
 	require.NoError(t, err)

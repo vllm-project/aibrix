@@ -117,3 +117,137 @@ func TestExecuteWithoutDecodeChargeIgnoresUsage(t *testing.T) {
 	assert.Zero(t, tokens)
 	assert.Zero(t, charges)
 }
+
+func TestExecuteRecordsPrefillCachedTokens(t *testing.T) {
+	cases := []struct {
+		name        string
+		engine      string
+		body        string
+		wantOK      bool
+		wantInvalid bool
+		wantVal     int64
+	}{
+		{
+			name:    "vllm sync prefill positive prompt_tokens_details.cached_tokens",
+			engine:  "vllm",
+			body:    `{"choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":64}}}`,
+			wantOK:  true,
+			wantVal: 64,
+		},
+		{
+			name:    "vllm sync prefill explicit zero cached_tokens (cold miss)",
+			engine:  "vllm",
+			body:    `{"choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":0}}}`,
+			wantOK:  true,
+			wantVal: 0,
+		},
+		{
+			name:    "sglang async prefill records cached_tokens before PrefillSucceeded",
+			engine:  sglangEngine,
+			body:    `{"choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":32}}}`,
+			wantOK:  true,
+			wantVal: 32,
+		},
+		{
+			name:    "responses api input_tokens_details.cached_tokens",
+			engine:  "vllm",
+			body:    `{"choices":[],"usage":{"input_tokens":80,"input_tokens_details":{"cached_tokens":48}}}`,
+			wantOK:  true,
+			wantVal: 48,
+		},
+		{
+			name:    "anthropic cache_read_input_tokens",
+			engine:  "vllm",
+			body:    `{"choices":[],"usage":{"input_tokens":20,"cache_read_input_tokens":80}}`,
+			wantOK:  true,
+			wantVal: 80,
+		},
+		{
+			name:   "null cached_tokens leaves PDLeg unset",
+			engine: "vllm",
+			body:   `{"choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":null}}}`,
+		},
+		{
+			name:   "null higher-priority cached_tokens stops search and does not fall back to cache_read_input_tokens",
+			engine: "vllm",
+			body:   `{"choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":null},"cache_read_input_tokens":20}}`,
+		},
+		{
+			name:        "negative cached_tokens marks PDLeg invalid",
+			engine:      "vllm",
+			body:        `{"choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":-5}}}`,
+			wantInvalid: true,
+		},
+		{
+			name:        "float cached_tokens marks PDLeg invalid",
+			engine:      "vllm",
+			body:        `{"choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":12.5}}}`,
+			wantInvalid: true,
+		},
+		{
+			name:        "overflow scientific cached_tokens marks PDLeg invalid",
+			engine:      "vllm",
+			body:        `{"choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":1e308}}}`,
+			wantInvalid: true,
+		},
+		{
+			name:        "decimal overflow cached_tokens marks PDLeg invalid",
+			engine:      "vllm",
+			body:        `{"choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":99999999999999999999999}}}`,
+			wantInvalid: true,
+		},
+		{
+			name:        "maxInt64 cached_tokens marks PDLeg invalid",
+			engine:      "vllm",
+			body:        `{"choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":9223372036854775807}}}`,
+			wantInvalid: true,
+		},
+		{
+			name:        "string cached_tokens marks PDLeg invalid without falling back",
+			engine:      "vllm",
+			body:        `{"choices":[],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":"bad"},"cache_read_input_tokens":20}}`,
+			wantInvalid: true,
+		},
+		{
+			name:   "omitted cached_tokens leaves PDLeg unset",
+			engine: "vllm",
+			body:   `{"choices":[],"usage":{"prompt_tokens":100}}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prefillSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer prefillSrv.Close()
+			_, decodeSrv := newAbortSink(t)
+			defer decodeSrv.Close()
+
+			exec := failFastExecutor()
+			ctx := types.NewRoutingContext(context.Background(), types.RouterPD, "test-model", "message",
+				"req-cache-"+strings.ReplaceAll(tc.name, " ", "-"), "user")
+			ctx.ReqPath = "/v1/chat/completions"
+			ctx.Engine = tc.engine
+			ctx.ReqBody = []byte(`{"messages":[{"role":"user","content":"hi"}]}`)
+			ctx.SetDecodeTarget(strings.TrimPrefix(decodeSrv.URL, "http://"), "decode-1")
+
+			prefillPod := failFastPod(t, "prefill-1", strings.TrimPrefix(prefillSrv.URL, "http://"))
+			prefillKey := utils.GeneratePodKey(prefillPod.Namespace, prefillPod.Name)
+			exec.tracker.AddPrefillRequest(ctx.TrackerKey(), prefillKey)
+
+			require.NoError(t, exec.Execute(ctx, prefillPod, engine.Resolve(tc.engine), LogContext{}))
+			require.Eventually(t, func() bool {
+				return exec.tracker.GetPrefillRequestCountsForPod(prefillKey) == 0
+			}, 2*time.Second, 10*time.Millisecond)
+
+			got, ok := ctx.PDLeg().PrefillCachedTokens()
+			require.Equal(t, tc.wantOK, ok)
+			require.Equal(t, tc.wantInvalid, ctx.PDLeg().PrefillCachedTokensInvalid())
+			if tc.wantOK {
+				require.Equal(t, tc.wantVal, got)
+			}
+		})
+	}
+}

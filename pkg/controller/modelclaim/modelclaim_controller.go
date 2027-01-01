@@ -127,6 +127,17 @@ type ModelClaimReconciler struct {
 	// LimitWarnings remembers when each engine was last warned that its KV
 	// limit did not take. It is made on first use when unset.
 	LimitWarnings *limitWarningClock
+	// StuckActivations remembers when each instance was first seen stuck
+	// Activating, for the activation timeout. It is made on first use when
+	// unset.
+	StuckActivations *stuckActivations
+	// RequeueDuration paces the periodic passes, and DeletionDrainGrace and
+	// DeletionStopTimeout bound the deletion of a claim. Zero keeps
+	// DefaultRequeueDuration, DefaultDeletionDrainGrace and
+	// DefaultDeletionStopTimeout. Add sets them from config.RuntimeConfig.
+	RequeueDuration     time.Duration
+	DeletionDrainGrace  time.Duration
+	DeletionStopTimeout time.Duration
 }
 
 func (r *ModelClaimReconciler) now() time.Time {
@@ -136,8 +147,21 @@ func (r *ModelClaimReconciler) now() time.Time {
 	return time.Now()
 }
 
+// period is how long a claim waits for its next pass when nothing happens.
+func (r *ModelClaimReconciler) period() time.Duration {
+	return paceOf(r.RequeueDuration)
+}
+
+// paceOf is the requeue duration, or DefaultRequeueDuration when it is unset.
+func paceOf(period time.Duration) time.Duration {
+	if period > 0 {
+		return period
+	}
+	return DefaultRequeueDuration
+}
+
 // Add creates a new ModelClaim controller and registers it with the Manager.
-func Add(mgr manager.Manager, _ config.RuntimeConfig) error {
+func Add(mgr manager.Manager, cfg config.RuntimeConfig) error {
 	r := &ModelClaimReconciler{
 		Client:       mgr.GetClient(),
 		Scheme:       mgr.GetScheme(),
@@ -151,6 +175,12 @@ func Add(mgr manager.Manager, _ config.RuntimeConfig) error {
 		Footprints:   newSleepingFootprints(),
 		APIReader:    mgr.GetAPIReader(),
 	}
+	r.RequeueDuration = cfg.ModelClaimRequeueDuration
+	r.DeletionDrainGrace = cfg.ModelClaimDeletionDrainGrace
+	r.DeletionStopTimeout = cfg.ModelClaimDeletionStopTimeout
+	r.PoolPolicy.period = r.RequeueDuration
+	r.Divisions.period = r.RequeueDuration
+	r.Backoff.period = r.RequeueDuration
 
 	err := ctrl.NewControllerManagedBy(mgr).
 		Named(controllerName).
@@ -265,7 +295,7 @@ func (r *ModelClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	// Drive the model towards its desired number of active instances by
 	// bin-packing onto warm pods and asking the runtime sidecar to activate it.
-	requeueAfter := DefaultRequeueDuration
+	requeueAfter := r.period()
 	switch {
 	case desiredReplicas(pm) > int32(len(pm.Status.Instances)):
 		wait, err := r.ensureActivated(ctx, pm, candidates, readings)
@@ -297,8 +327,9 @@ func (r *ModelClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	// and wake the sleeping engines a request has asked for.
 	booting, err := r.reconcileHealthAndWakes(ctx, pm, candidates, readings)
 	if err != nil {
-		// A move is written before its engine is touched. This one could not
-		// be, so the engine is as it was, and the next pass decides again.
+		// A move, or the failure of an instance that timed out, is written
+		// before its engine is touched. This one could not be, so the engine
+		// is as it was, and the next pass decides again.
 		return requeueOnConflict(err)
 	}
 	replacementFailed := false
@@ -402,7 +433,7 @@ func (r *ModelClaimReconciler) handleActivationError(
 	wait := r.backoff().failedToStart(claimKey, pm.Generation,
 		r.roomAsCached(ctx, pm.Namespace, candidates))
 	if len(pm.Status.Instances) > 0 {
-		wait = DefaultRequeueDuration
+		wait = r.period()
 	}
 	return ctrl.Result{RequeueAfter: wait}, nil
 }
@@ -410,15 +441,18 @@ func (r *ModelClaimReconciler) handleActivationError(
 // reconcileHealthAndWakes checks each instance's engine against what its
 // runtime reports, and then wakes the sleeping engines that a request has asked
 // for. It reports whether an engine boots, so that the claim is looked at again
-// soon. An error is a move that could not be written, and nothing was done to
-// its engine.
+// soon. An error is a move, or the failure of an instance that timed out, that
+// could not be written, and nothing was done to its engine.
 func (r *ModelClaimReconciler) reconcileHealthAndWakes(
 	ctx context.Context,
 	pm *modelv1alpha1.ModelClaim,
 	candidates []corev1.Pod,
 	readings *runtimeReadings,
 ) (bool, error) {
-	booting := r.reconcileInstanceHealth(ctx, pm, readings)
+	booting, err := r.reconcileInstanceHealth(ctx, pm, readings)
+	if err != nil {
+		return false, err
+	}
 	// An engine woken in this pass boots from now on, so the claim is looked
 	// at again as soon as a booting engine is.
 	woke, err := r.wakeRequested(ctx, pm, candidates, readings)
@@ -712,13 +746,21 @@ func (r *ModelClaimReconciler) ensureActivated(
 		}
 		return 0, nil
 	}
+	claims, listErr := r.listClaimsForAccount(ctx, pm.Namespace)
+	// A claim whose model name another claim in its namespace uses first is
+	// not placed, initially or to replace a failed engine. Its engine would
+	// share the other claim's engine on a Pod, or take a share of the requests
+	// for that name. No runtime is read for it, since it waits for a claim, not
+	// for room.
+	if r.waitsForModelName(pm, claims, listErr) {
+		return r.period(), nil
+	}
 	load := podLoadFrom(cached)
 	// The account and the ranking are made from the same reading of each
 	// runtime. So two admitted pods are never ordered by numbers that
 	// contradict the gate they just passed.
 	snapshots := readings.ofPods(ctx, candidates)
 	placementStates := placementStatesFrom(snapshots, candidates, pm.Spec.ArtifactURL, parallelism)
-	claims, listErr := r.listClaimsForAccount(ctx, pm.Namespace)
 	ledgers := podLedgersFrom(claims, listErr, candidates, snapshots, r.podsWithoutWakeReserve(ctx, candidates))
 	r.reservations().takeFrom(ledgers, pm.Namespace, pm.Name, r.now())
 	r.reservations().keepWakesOutOfPreemption(ledgers, claims, pm, r.now())
@@ -737,10 +779,11 @@ func (r *ModelClaimReconciler) ensureActivated(
 			}) {
 				r.Recorder.Event(pm, corev1.EventTypeNormal, scheduledReasonWaitingForPlacementTurn, message)
 			}
-			return DefaultRequeueDuration, nil
+			return r.period(), nil
 		}
 	}
 	admissible, refusals := admissibleCandidates(candidates, ledgers, perGPU.minimumReserveBytes(), instanceGPUCount(pm))
+	admissible, refusals = withoutTakenPods(pm, candidates, admissible, refusals, snapshots, ledgers)
 	rankByRoom(placementStates, ledgers)
 
 	// Every pod the claim is on stays out of the ranking, the pods where its
@@ -748,7 +791,7 @@ func (r *ModelClaimReconciler) ensureActivated(
 	// it replaces failed. The set is taken once: a replaced instance leaves the
 	// claim's list, and its pod has to stay out for the next replacement too.
 	alreadyOn := instancePods(pm)
-	failed := failedInstanceSlots(pm)
+	failed := r.replaceableFailedSlots(ctx, pm, readings)
 	// A failed engine is stopped once per pass, however many pods its
 	// replacement has to try.
 	stopped := map[string]bool{}
@@ -975,7 +1018,7 @@ func placementRefusalWait(
 	case reason == scheduledReasonMakingRoom &&
 		preemptionPolicyOf(pm) == modelv1alpha1.ModelClaimPreemptionSleepLowerPriority:
 		backoff.placed(claim)
-		return DefaultRequeueDuration
+		return paceOf(backoff.period)
 	}
 	if roomMayHaveAppeared(before, refusedOn, anyRoom) {
 		backoff.startOver(claim)
@@ -1076,12 +1119,15 @@ func (r *ModelClaimReconciler) refusePlacement(
 	}
 	if refused.reason == "NoMatchingPods" && len(failed) == 0 {
 		why, making := "", false
+		// Room is not made on a Pod where another claim's engine still runs
+		// under this claim's model name, since the claim could not use it.
+		free := podsFreeForModelName(ctx, pm, candidates, readings)
 		switch preemptionPolicyOf(pm) {
 		case modelv1alpha1.ModelClaimPreemptionSleepLowerPriority:
-			why, making = r.makeRoomByPrioritySleep(ctx, pm, perGPU, candidates, claims,
+			why, making = r.makeRoomByPrioritySleep(ctx, pm, perGPU, free, claims,
 				ledgers, placementStates, readings)
 		default:
-			why, making = r.makeRoomToPlace(ctx, pm, perGPU, candidates, ledgers, readings)
+			why, making = r.makeRoomToPlace(ctx, pm, perGPU, free, ledgers, readings)
 		}
 		if making {
 			refused.reason, refused.message, refused.eventType = scheduledReasonMakingRoom, why, corev1.EventTypeNormal
@@ -1452,7 +1498,9 @@ func placementStatesFrom(
 // controller never promotes an engine merely because its old status entry was
 // Active. A snapshot failure leaves the last known routing in place rather
 // than guessing that a live engine has disappeared. It reports whether it left
-// an instance Activating on an engine that is booting.
+// an instance Activating on an engine that is booting. An error is the failure
+// of an instance that timed out, which could not be written. Nothing was done
+// to its engine then.
 //
 // An engine that is taken off the route needs no such pace. Its pod's
 // annotation changes then. On a pod that carries both labels of its pool, that
@@ -1461,7 +1509,7 @@ func (r *ModelClaimReconciler) reconcileInstanceHealth(
 	ctx context.Context,
 	pm *modelv1alpha1.ModelClaim,
 	readings *runtimeReadings,
-) (booting bool) {
+) (booting bool, _ error) {
 	served := servedModelName(pm)
 	dropped := map[string]bool{}
 	for i := range pm.Status.Instances {
@@ -1486,6 +1534,24 @@ func (r *ModelClaimReconciler) reconcileInstanceHealth(
 		observed := snapshotModelForClaim(snapshot, pm, served)
 		if footprint, known := sleepingFootprintOf(observed); known {
 			r.footprints().note(pm, footprint)
+		}
+		// An instance that timed out has its engine stopped once its failure is
+		// written. A stop the runtime did not take is asked again.
+		if inst.Phase == modelv1alpha1.ModelClaimFailed && inst.Reason == instanceReasonActivationTimedOut &&
+			engineToStop(observed) {
+			r.stopTimedOutEngine(ctx, pm, inst, pod, readings)
+		}
+
+		// Two claims with one model name could share an engine before names
+		// were kept apart. The runtime reports that engine as the other
+		// claim's, so this claim has no engine here. It lets go of the Pod and
+		// its route, and then waits for the name like any other claim. Starting
+		// an engine for it would be refused, or hand it the other claim's.
+		if observed == nil && engineOfAnotherClaim(snapshot, pm) != nil {
+			klog.InfoS("the engine for this model name runs for another claim, so this claim lets go of the pod",
+				"pod", inst.Pod, "model", served, "claim", pm.Name)
+			dropped[inst.Pod] = true
+			continue
 		}
 
 		if engineMissing(inst, snapshot, observed) {
@@ -1514,6 +1580,15 @@ func (r *ModelClaimReconciler) reconcileInstanceHealth(
 		booting = booting || state.booting
 		desiredPhase, routingPort := state.phase, state.routingPort
 		serving := state.serving
+		// An instance stuck past the activation timeout fails, so that a request
+		// can go to another instance, and then its engine is stopped.
+		if r.activationTimedOut(pm, inst, snapshot, observed, state) {
+			if err := r.failTimedOutInstance(ctx, pm, i, pod); err != nil {
+				return booting, err
+			}
+			r.stopTimedOutEngine(ctx, pm, &pm.Status.Instances[i], pod, readings)
+			continue
+		}
 
 		reason := ""
 		if desiredPhase == inst.Phase {
@@ -1542,7 +1617,7 @@ func (r *ModelClaimReconciler) reconcileInstanceHealth(
 		// The claim needs another instance now, so its wait starts over.
 		r.backoff().startOver(types.NamespacedName{Namespace: pm.Namespace, Name: pm.Name})
 	}
-	return booting
+	return booting, nil
 }
 
 // announcePhase raises the Event for an instance that has just changed phase.
@@ -1838,9 +1913,9 @@ func (r *ModelClaimReconciler) judgeEngine(
 // stopping counts while the runtime reports it alive. Its instance gets a new
 // engine as soon as it has gone.
 //
-// An engine whose stop fails does not count. The runtime dates such an engine
-// again at every try. It would then read as one that has just begun to stop,
-// for as long as the stop fails. It carries the error of the stop.
+// An engine whose stop fails does not count. The runtime retains the original
+// stopping timestamp while reporting the stop error, and the error keeps this
+// check from treating the engine as booting.
 func engineBooting(snapshot *RuntimeSnapshot, observed *RuntimeSnapshotModel) bool {
 	if snapshot == nil || observed == nil || !observed.Alive || observed.Ready ||
 		observed.LastTransition == nil || snapshot.ObservedAt.IsZero() {
@@ -2182,7 +2257,10 @@ func (r *ModelClaimReconciler) finalize(
 	if err := r.deactivateInstances(ctx, pm); err != nil {
 		return ctrl.Result{}, err
 	}
-	clearClaimMetrics(pm.Namespace, servedModelName(pm))
+	// The gauges of a model name that another claim keeps are that claim's.
+	if !modelNameTaken(pm) {
+		clearClaimMetrics(pm.Namespace, servedModelName(pm))
+	}
 	r.forgetClaim(key)
 	controllerutil.RemoveFinalizer(pm, ModelClaimFinalizer)
 	if err := r.Update(ctx, pm); err != nil {
@@ -2192,14 +2270,15 @@ func (r *ModelClaimReconciler) finalize(
 }
 
 const (
-	// deletionStopTimeout bounds each stop on the controller's only worker.
-	// Deletion retains the finalizer and retries when the answer times out.
-	deletionStopTimeout = 10 * time.Second
+	// DefaultDeletionStopTimeout bounds each stop on the controller's only
+	// worker. Deletion retains the finalizer and retries when the answer times
+	// out.
+	DefaultDeletionStopTimeout = 10 * time.Second
 
-	// deletionDrainGrace is how long the engine of a deleted claim that served
-	// keeps running after its route is taken back, before it may be stopped:
-	// the time the gateway takes to stop sending it requests.
-	deletionDrainGrace = 5 * time.Second
+	// DefaultDeletionDrainGrace is how long the engine of a deleted claim that
+	// served keeps running after its route is taken back, before it may be
+	// stopped: the time the gateway takes to stop sending it requests.
+	DefaultDeletionDrainGrace = 5 * time.Second
 	// deletionDrainTimeout is how long after the deletion the engine is given
 	// to finish the requests it serves.
 	deletionDrainTimeout = 90 * time.Second
@@ -2207,13 +2286,29 @@ const (
 	deletionDrainPoll = time.Second
 )
 
+// drainGrace is DefaultDeletionDrainGrace, unless the reconciler sets its own.
+func (r *ModelClaimReconciler) drainGrace() time.Duration {
+	if r.DeletionDrainGrace > 0 {
+		return r.DeletionDrainGrace
+	}
+	return DefaultDeletionDrainGrace
+}
+
+// stopTimeout is DefaultDeletionStopTimeout, unless the reconciler sets its own.
+func (r *ModelClaimReconciler) stopTimeout() time.Duration {
+	if r.DeletionStopTimeout > 0 {
+		return r.DeletionStopTimeout
+	}
+	return DefaultDeletionStopTimeout
+}
+
 // drainBeforeStop takes the routes of a deleted claim back, and reports how long
 // to wait before its engines are stopped, or zero when they may be stopped now.
-// An engine that served goes on for deletionDrainGrace, so that the gateway
+// An engine that served goes on for the drain grace, so that the gateway
 // stops sending it requests, and then for as long as it has a request running
 // or waiting, up to deletionDrainTimeout after the deletion. One whose runtime
 // cannot be read, or shows no request metrics for it, is stopped after
-// deletionDrainGrace. An engine that did not serve is stopped at once.
+// the drain grace. An engine that did not serve is stopped at once.
 func (r *ModelClaimReconciler) drainBeforeStop(ctx context.Context, pm *modelv1alpha1.ModelClaim) time.Duration {
 	served := false
 	for _, inst := range pm.Status.Instances {
@@ -2224,8 +2319,8 @@ func (r *ModelClaimReconciler) drainBeforeStop(ctx context.Context, pm *modelv1a
 		return 0
 	}
 	since := r.now().Sub(pm.DeletionTimestamp.Time)
-	if since < deletionDrainGrace {
-		return deletionDrainGrace - since
+	if grace := r.drainGrace(); since < grace {
+		return grace - since
 	}
 	for _, inst := range pm.Status.Instances {
 		if inst.Phase != modelv1alpha1.ModelClaimActive {
@@ -2265,12 +2360,21 @@ func (r *ModelClaimReconciler) deactivateInstances(ctx context.Context, pm *mode
 		}
 		// Deletion retries must respect the client's silence window. Stop itself
 		// bypasses it because one-shot callers such as scale-down still need it.
-		if _, err := r.Runtime.Snapshot(ctx, ip, DefaultRuntimePort); err != nil {
+		snapshot, err := r.Runtime.Snapshot(ctx, ip, DefaultRuntimePort)
+		if err != nil {
 			errs = append(errs, fmt.Errorf("read runtime before deactivating model %s on pod %s: %w", servedModelName(pm), inst.Pod, err))
 			continue
 		}
-		stopCtx, cancel := context.WithTimeout(ctx, deletionStopTimeout)
-		err := r.Runtime.Deactivate(stopCtx, ip, DefaultRuntimePort, &DeactivateRequest{
+		// Two claims with one model name could share an engine before names
+		// were kept apart. An engine that runs for another claim is left to
+		// it, and only this claim's route is removed.
+		if engineOfAnotherClaim(snapshot, pm) != nil {
+			klog.InfoS("the engine for this model name runs for another claim, so it stays",
+				"pod", inst.Pod, "model", servedModelName(pm), "claim", pm.Name)
+			continue
+		}
+		stopCtx, cancel := context.WithTimeout(ctx, r.stopTimeout())
+		err = r.Runtime.Deactivate(stopCtx, ip, DefaultRuntimePort, &DeactivateRequest{
 			ModelName: servedModelName(pm),
 			Mode:      DeactivateStop,
 		})

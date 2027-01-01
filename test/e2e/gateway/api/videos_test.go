@@ -76,6 +76,7 @@ func doVideoE2ERequest(t *testing.T, method, path, user, contentType string, bod
 }
 
 func TestAsyncVideoLifecycle(t *testing.T) {
+	t.Parallel()
 	owner := fmt.Sprintf("video-e2e-%d", time.Now().UnixNano())
 	otherOwner := owner + "-other"
 	redisClient := utils.GetRedisClient()
@@ -88,7 +89,6 @@ func TestAsyncVideoLifecycle(t *testing.T) {
 	for _, name := range []string{owner, otherOwner} {
 		require.NoError(t, utils.SetUser(context.Background(), utils.User{
 			Name: name,
-			Rpm:  1000,
 			Tpm:  100000,
 		}, redisClient))
 	}

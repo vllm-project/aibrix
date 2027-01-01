@@ -33,13 +33,16 @@ const (
 
 // TokenizeInput represents a unified input structure for tokenization
 type TokenizeInput struct {
-	Type                TokenizeInputType
-	Text                string          // For completion input
-	Messages            json.RawMessage // For chat input only: the request's raw "messages" array
-	AddSpecialTokens    bool
-	ReturnTokenStrings  bool
-	AddGenerationPrompt bool            // For chat input only
-	Tools               json.RawMessage // For chat input only: the request's raw "tools" array
+	Type TokenizeInputType
+	// Text is a prompt the gateway built, sent as a completion prompt with
+	// AddSpecialTokens. It is used only for completion input without Fields.
+	Text             string
+	AddSpecialTokens *bool // Sent as set; nil leaves it to the engine's default
+	// Fields are the client's request body, by top-level key, with each value as
+	// sent. The engine adapter forwards the keys its tokenize API takes for Type
+	// (see forwardFields), so the engine renders the prompt as it does for the
+	// request itself. Chat input always uses Fields.
+	Fields map[string]json.RawMessage
 }
 
 // TokenizeResult represents the result of tokenization
@@ -59,13 +62,12 @@ type ChatMessage struct {
 
 // RemoteTokenizerConfig represents configuration for a remote tokenizer
 type RemoteTokenizerConfig struct {
-	Engine             string        // "vllm", "sglang", "triton", etc.
-	Endpoint           string        // Base URL of the service
-	Model              string        // Model identifier (optional)
-	Timeout            time.Duration // Request timeout
-	MaxRetries         int           // Max retry attempts
-	AddSpecialTokens   bool          // Default: true
-	ReturnTokenStrings bool          // Default: false
+	Engine           string        // "vllm", "sglang", "triton", etc.
+	Endpoint         string        // Base URL of the service
+	Model            string        // Model identifier (optional)
+	Timeout          time.Duration // Request timeout
+	MaxRetries       int           // Max retry attempts
+	AddSpecialTokens bool          // Default: true
 }
 
 // vllmTokenizeCompletionRequest represents a request to tokenize completion text
@@ -73,21 +75,6 @@ type vllmTokenizeCompletionRequest struct {
 	Model            string `json:"model,omitempty"`
 	Prompt           string `json:"prompt"`
 	AddSpecialTokens *bool  `json:"add_special_tokens,omitempty"`
-	ReturnTokenStrs  *bool  `json:"return_token_strs,omitempty"`
-}
-
-// vllmTokenizeChatRequest represents a request to tokenize chat messages
-type vllmTokenizeChatRequest struct {
-	Model                string                 `json:"model,omitempty"`
-	Messages             json.RawMessage        `json:"messages"`
-	AddSpecialTokens     *bool                  `json:"add_special_tokens,omitempty"`
-	AddGenerationPrompt  *bool                  `json:"add_generation_prompt,omitempty"`
-	ContinueFinalMessage *bool                  `json:"continue_final_message,omitempty"`
-	ReturnTokenStrs      *bool                  `json:"return_token_strs,omitempty"`
-	ChatTemplate         *string                `json:"chat_template,omitempty"`
-	ChatTemplateKwargs   map[string]interface{} `json:"chat_template_kwargs,omitempty"`
-	Tools                json.RawMessage        `json:"tools,omitempty"`
-	MMProcessorKwargs    map[string]interface{} `json:"mm_processor_kwargs,omitempty"`
 }
 
 // vllmTokenizeResponse represents the response from tokenization endpoints
@@ -96,6 +83,20 @@ type vllmTokenizeResponse struct {
 	MaxModelLen int      `json:"max_model_len"`
 	Tokens      []int    `json:"tokens"`
 	TokenStrs   []string `json:"token_strs,omitempty"`
+}
+
+// sglangTokenizeCompletionRequest is SGLang's /tokenize request for text
+type sglangTokenizeCompletionRequest struct {
+	Model            string `json:"model,omitempty"`
+	Prompt           string `json:"prompt"`
+	AddSpecialTokens *bool  `json:"add_special_tokens,omitempty"`
+}
+
+// sglangTokenizeResponse is SGLang's /tokenize response
+type sglangTokenizeResponse struct {
+	Count       int   `json:"count"`
+	MaxModelLen int   `json:"max_model_len"`
+	Tokens      []int `json:"tokens"`
 }
 
 // vllmDetokenizeRequest represents a request to detokenize tokens

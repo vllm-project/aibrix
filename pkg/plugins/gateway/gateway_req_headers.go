@@ -32,7 +32,7 @@ import (
 
 	"github.com/vllm-project/aibrix/pkg/constants"
 	routing "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
-	"github.com/vllm-project/aibrix/pkg/plugins/gateway/errresp"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 )
@@ -56,14 +56,23 @@ func videoCreateRematchHeaders(reqHeaders map[string]string, requestPath string,
 		strings.TrimSpace(reqHeaders[HeaderRoutingStrategy]) != "" {
 		return nil
 	}
-	return errresp.BuildEnvoyProxyHeaders(nil, HeaderRoutingStrategy, string(routing.RouterLeastRequest))
+	return util.BuildEnvoyProxyHeaders(nil, HeaderRoutingStrategy, string(routing.RouterLeastRequest))
 }
 
+// HandleRequestHeaders keeps the third result for existing callers. It is always zero.
 func (s *Server) HandleRequestHeaders(ctx context.Context, requestID string, rootSpan trace.Span, req *extProcPb.ProcessingRequest) (*extProcPb.ProcessingResponse, utils.User, int64, *types.RoutingContext, int64) {
+	resp, user, routingCtx, term := s.handleRequestHeaders(ctx, requestID, rootSpan, req)
+	return resp, user, 0, routingCtx, term
+}
+
+func (s *Server) handleRequestHeaders(ctx context.Context, requestID string, rootSpan trace.Span, req *extProcPb.ProcessingRequest) (*extProcPb.ProcessingResponse, utils.User, *types.RoutingContext, int64) {
 	var username, requestPath string
-	var rpm, term int64
+	var term int64
 	var routingCtx *types.RoutingContext
 	var reqConfigProfile string
+	var canaryValue string
+	var canaryPresent bool
+	var canaryDuplicate bool
 
 	_, span := tracer.Start(ctx, "process.handle_request_headers")
 	defer span.End()
@@ -89,6 +98,17 @@ func (s *Server) HandleRequestHeaders(ctx context.Context, requestID string, roo
 			reqHeaders[HeaderRoutingStrategy] = string(n.RawValue)
 		case HeaderPriorityTier:
 			reqHeaders[HeaderPriorityTier] = strings.TrimSpace(string(n.RawValue))
+		case HeaderCanary:
+			// Gateway control header, not part of ReqHeaders: it must not be
+			// forwarded to engines or copied onto PD legs. With canary routing
+			// off the header is ignored and costs nothing.
+			if canaryPresent {
+				// Duplicate values are ambiguous. Reject them instead of letting
+				// header order decide whether the request is canary.
+				canaryDuplicate = true
+			}
+			canaryValue = string(n.RawValue)
+			canaryPresent = true
 		case HeaderConfigProfile:
 			reqConfigProfile = strings.TrimSpace(string(n.RawValue))
 		case constants.HeaderSessionID:
@@ -98,7 +118,7 @@ func (s *Server) HandleRequestHeaders(ctx context.Context, requestID string, roo
 		case HeaderTraceParent: // Preserve the trace context for requests initiated by the gateway plugin. like PD
 			reqHeaders[HeaderTraceParent] = string(n.RawValue)
 			if !rootSpan.SpanContext().HasTraceID() { // prefers rootSpan traceID over traceparent
-				requestID = GetTraceID(string(n.RawValue), requestID)
+				requestID = util.GetTraceID(string(n.RawValue), requestID)
 			}
 		default:
 			// Preserve mock fault controls for gateway-initiated prefill and encode
@@ -109,45 +129,37 @@ func (s *Server) HandleRequestHeaders(ctx context.Context, requestID string, roo
 		}
 	}
 
-	// check API key
-	if s.apiKeyAuth != nil && s.apiKeyAuth.Token != "" {
-		authHeaderValue := ""
-		for key, value := range reqHeaders {
-			if strings.EqualFold(key, authorizationKey) {
-				authHeaderValue = value
-				break
-			}
-		}
-		if !s.apiKeyAuth.IsAuthorized(authHeaderValue) {
-			klog.V(2).InfoS("rejecting request with invalid gateway API key", "requestID", requestID, "header", "Authorization")
-			return errresp.GenerateErrorResponse(
-				envoyTypePb.StatusCode_Unauthorized,
-				nil,
-				"Incorrect API key provided",
-				ErrorCodeInvalidAPIKey,
-				"api_key",
-			), utils.User{}, rpm, nil, term
-		}
+	if authErr := s.authorizeGatewayRequest(requestID, reqHeaders); authErr != nil {
+		return authErr, utils.User{}, nil, term
 	}
 
-	user, rpm, userErrRes := s.resolveUserForRequest(ctx, requestID, username)
+	// Only "true" opts a request into canary routing; every other value is a
+	// client error rather than production traffic, so a typo cannot silently
+	// send canary traffic to production pods. A missing header means production.
+	canaryRequest, canaryErr := s.resolveCanaryRequest(requestID, canaryValue, canaryPresent, canaryDuplicate)
+	if canaryErr != nil {
+		return canaryErr, utils.User{}, nil, term
+	}
+
+	user, userErrRes := s.resolveUserForRequest(ctx, requestID, username)
 	if userErrRes != nil {
-		return userErrRes, utils.User{}, rpm, routingCtx, term
+		return userErrRes, utils.User{}, routingCtx, term
 	}
 
 	routingCtx = types.NewRoutingContext(ctx, "", "", "", requestID, user.Name)
 	routingCtx.ReqPath = requestPath
 	routingCtx.ReqHeaders = reqHeaders
 	routingCtx.ReqConfigProfile = reqConfigProfile
+	routingCtx.Canary = canaryRequest
 
 	// Do not create a second, subtly different Videos API under a trailing-slash
 	// alias. In particular POST /v1/videos/ must not reach response rewriting
 	// after having missed multipart parsing and create pinning.
 	if isUnsupportedVideoTrailingSlash(requestPath) {
-		return errresp.BuildErrorResponse(
+		return util.BuildErrorResponse(
 			envoyTypePb.StatusCode_NotFound,
 			"video paths do not support a trailing slash",
-			"", "", HeaderErrorRequestBodyProcessing, "true"), user, rpm, routingCtx, term
+			"", "", HeaderErrorRequestBodyProcessing, "true"), user, routingCtx, term
 	}
 
 	// Async video job follow-ups (GET status/content, DELETE) carry their routing
@@ -160,17 +172,17 @@ func (s *Server) HandleRequestHeaders(ctx context.Context, requestID string, roo
 	if h.RequestHeaders.EndOfStream {
 		if publicJobID, isSubResource := extractVideoIDFromPath(requestPath); isSubResource {
 			resp, videoTerm := s.handleVideoJobSubResourceHeaders(ctx, routingCtx, requestID, requestPath, publicJobID)
-			return resp, user, rpm, routingCtx, videoTerm
+			return resp, user, routingCtx, videoTerm
 		}
 		// GET /v1/videos is the caller's own job catalog, which only the gateway's
 		// registry knows -- there is no backend to route it to.
 		if isVideoListRequest(requestPath, reqHeaders[methodKey]) {
 			options, err := parseVideoListOptions(requestPath)
 			if err != nil {
-				return errresp.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest,
-					err.Error(), "", "", HeaderErrorRequestBodyProcessing, "true"), user, rpm, routingCtx, term
+				return util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest,
+					err.Error(), "", "", HeaderErrorRequestBodyProcessing, "true"), user, routingCtx, term
 			}
-			return s.handleVideoListHeaders(ctx, requestID, asyncJobOwnerFromRoutingContext(routingCtx), options), user, rpm, routingCtx, term
+			return s.handleVideoListHeaders(ctx, requestID, asyncJobOwnerFromRoutingContext(routingCtx), options), user, routingCtx, term
 		}
 	}
 
@@ -178,7 +190,7 @@ func (s *Server) HandleRequestHeaders(ctx context.Context, requestID string, roo
 	// request must be routed here. A voice upload has a body and is routed in HandleRequestBody.
 	if h.RequestHeaders.EndOfStream && isAudioVoicesPath(requestPath) {
 		resp, voicesTerm := s.handleAudioVoicesHeaders(ctx, routingCtx, requestID, user)
-		return resp, user, rpm, routingCtx, voicesTerm
+		return resp, user, routingCtx, voicesTerm
 	}
 
 	headers := videoCreateRematchHeaders(reqHeaders, requestPath, h.RequestHeaders.EndOfStream)
@@ -217,14 +229,12 @@ func (s *Server) HandleRequestHeaders(ctx context.Context, requestID string, roo
 		Response: &extProcPb.ProcessingResponse_RequestHeaders{
 			RequestHeaders: &extProcPb.HeadersResponse{
 				Response: &extProcPb.CommonResponse{
-					HeaderMutation: &extProcPb.HeaderMutation{
-						SetHeaders: headers,
-					},
+					HeaderMutation:  s.headerMutation(headers),
 					ClearRouteCache: true,
 				},
 			},
 		},
-	}, user, rpm, routingCtx, term
+	}, user, routingCtx, term
 }
 
 // handleAudioVoicesHeaders routes a bodyless voice request (GET list, DELETE) at RequestHeaders.
@@ -245,7 +255,7 @@ func (s *Server) handleAudioVoicesHeaders(ctx context.Context, routingCtx *types
 		Response: &extProcPb.ProcessingResponse_RequestHeaders{
 			RequestHeaders: &extProcPb.HeadersResponse{
 				Response: &extProcPb.CommonResponse{
-					HeaderMutation:  routed.GetResponse().GetHeaderMutation(),
+					HeaderMutation:  s.headerMutation(routed.GetResponse().GetHeaderMutation().GetSetHeaders()),
 					ClearRouteCache: true,
 				},
 			},
@@ -253,21 +263,49 @@ func (s *Server) handleAudioVoicesHeaders(ctx context.Context, routingCtx *types
 	}, term
 }
 
+// authorizeGatewayRequest enforces the optional gateway API key before any
+// request-level validation. It returns nil when the request is authorized or
+// the feature is disabled.
+func (s *Server) authorizeGatewayRequest(requestID string, reqHeaders map[string]string) *extProcPb.ProcessingResponse {
+	if s.apiKeyAuth == nil || s.apiKeyAuth.Token == "" {
+		return nil
+	}
+	authHeaderValue := ""
+	for key, value := range reqHeaders {
+		if strings.EqualFold(key, authorizationKey) {
+			authHeaderValue = value
+			break
+		}
+	}
+	if s.apiKeyAuth.IsAuthorized(authHeaderValue) {
+		return nil
+	}
+	klog.V(2).InfoS("rejecting request with invalid gateway API key", "requestID", requestID, "header", "Authorization")
+	return util.GenerateErrorResponse(
+		envoyTypePb.StatusCode_Unauthorized,
+		nil,
+		"Incorrect API key provided",
+		ErrorCodeInvalidAPIKey,
+		"api_key",
+	)
+}
+
 // resolveUserForRequest resolves user quota state only when rate limiting is enabled.
-func (s *Server) resolveUserForRequest(ctx context.Context, requestID, username string) (utils.User, int64, *extProcPb.ProcessingResponse) {
+func (s *Server) resolveUserForRequest(ctx context.Context, requestID, username string) (utils.User, *extProcPb.ProcessingResponse) {
 	if s.disableRateLimiting || username == "" {
-		return utils.User{}, 0, nil
+		return utils.User{}, nil
 	}
 
 	user := utils.User{Name: username}
-	if s.redisClient == nil {
-		return user, 0, nil
+	redisClient := s.redisClients.Shared()
+	if redisClient == nil {
+		return user, nil
 	}
 
-	user, err := utils.GetUser(ctx, user, s.redisClient)
+	user, err := utils.GetUser(ctx, user, redisClient)
 	if err != nil {
 		klog.ErrorS(err, "unable to process user info", "requestID", requestID, "username", username)
-		return utils.User{}, 0, errresp.GenerateErrorResponse(
+		return utils.User{}, util.GenerateErrorResponse(
 			envoyTypePb.StatusCode_InternalServerError,
 			[]*configPb.HeaderValueOption{{Header: &configPb.HeaderValue{
 				Key: HeaderErrorUser, RawValue: []byte("true"),
@@ -275,12 +313,18 @@ func (s *Server) resolveUserForRequest(ctx context.Context, requestID, username 
 			err.Error(), "", "")
 	}
 
-	user = applyDefaultUserLimits(user)
-
-	rpm, errRes, err := s.checkLimits(ctx, user)
-	if errRes != nil {
-		klog.ErrorS(err, "error on checking limits", "requestID", requestID, "username", username)
-		return utils.User{}, rpm, errRes
+	// Streaming validation also needs the effective limit to require usage reporting.
+	if user.Tpm <= 0 {
+		user.Tpm = DefaultTPM
 	}
-	return user, rpm, nil
+	code, err := s.checkTPM(ctx, user.Name, user.Tpm)
+	if err != nil {
+		klog.ErrorS(err, "error checking TPM", "requestID", requestID, "username", username)
+		header, errorCode := HeaderErrorGetTPM, ""
+		if code == envoyTypePb.StatusCode_TooManyRequests {
+			header, errorCode = HeaderErrorTPMExceeded, ErrorCodeRateLimitExceeded
+		}
+		return utils.User{}, util.BuildErrorResponse(code, err.Error(), errorCode, "", header, "true")
+	}
+	return user, nil
 }

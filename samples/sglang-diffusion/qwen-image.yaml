@@ -2,13 +2,13 @@
 # Upstream docs: https://docs.sglang.io/diffusion/index.html
 #
 # Try it through the AIBrix gateway (see docs/source/features/gateway-routing/omni.rst for $BASE):
-#   curl -sS $BASE/v1/images/generations -H "Content-Type: application/json" -d '{
+#   curl -fsS "$BASE/v1/images/generations" -H "Content-Type: application/json" -d '{
 #     "model": "qwen-image",
 #     "prompt": "A calico cat playing a piano on stage",
 #     "size": "1024x1024",
 #     "n": 1,
 #     "response_format": "b64_json"
-#   }' | jq -r '.data[0].b64_json' | base64 -d > cat.png
+#   }' | jq -er '.data[0].b64_json' | base64 -d > cat.jpg
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -31,7 +31,7 @@ spec:
     spec:
       containers:
         - name: sglang-diffusion
-          image: lmsysorg/sglang:latest # Note: Pin a release tag for production; upstream's diffusion install guide names `latest`.
+          image: lmsysorg/sglang@sha256:a5e89fd879e37fe08dedf8f764c3a9af54a018350b5e316b73f4dea3942f1850
           command:
             - sglang
             - serve

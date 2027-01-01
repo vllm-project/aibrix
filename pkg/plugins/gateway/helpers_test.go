@@ -18,10 +18,13 @@ package gateway
 
 import (
 	"context"
+	"os"
+	"testing"
 
 	"github.com/stretchr/testify/mock"
 	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/metrics"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/blacklist"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 	v1 "k8s.io/api/core/v1"
@@ -35,6 +38,14 @@ import (
 	gatewayapiv1alpha2 "sigs.k8s.io/gateway-api/pkg/client/clientset/versioned/typed/apis/v1alpha2"
 	gatewayapiv1beta1 "sigs.k8s.io/gateway-api/pkg/client/clientset/versioned/typed/apis/v1beta1"
 )
+
+// TestMain turns the pod-blacklist master switch on for the gateway package's
+// behavioural tests. Production default is off; tests that cover the disabled
+// path flip blacklist.Enabled for their own duration.
+func TestMain(m *testing.M) {
+	blacklist.Enabled = true
+	os.Exit(m.Run())
+}
 
 // mockRouter implements types.Router interface for testing
 type mockRouter struct {

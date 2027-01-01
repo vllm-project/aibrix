@@ -1,0 +1,23 @@
+suite: Metadata Service RBAC
+templates:
+  - metadata-service/rbac.yaml
+tests:
+  # K8sJobRuntime polls read_namespaced_job_status, which reads the jobs/status
+  # subresource; a rule on jobs alone does not grant it.
+  - it: should allow the batch K8sJobRuntime to manage Jobs and read their status
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [batch]
+            resources: [jobs]
+            verbs: [get, list, create, patch, delete]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [batch]
+            resources: [jobs/status]
+            verbs: [get]

@@ -125,7 +125,7 @@ func TestModelClaimRecoversAfterPoolPodReplacement(t *testing.T) {
 	var lastRouted int
 	var oldPresent bool
 	var lastListErr error
-	err = wait.PollUntilContextTimeout(ctx, time.Second, 60*time.Second, true,
+	err = wait.PollUntilContextTimeout(ctx, pollInterval, 60*time.Second, true,
 		func(ctx context.Context) (bool, error) {
 			pods, err := k8sClient.CoreV1().Pods(lifecycleNamespace).List(ctx, metav1.ListOptions{
 				LabelSelector: "app=" + lifecycleDeploymentName,

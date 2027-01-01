@@ -29,3 +29,13 @@ func IntToByteArray(intArray []int) []byte {
 	}
 	return buf
 }
+
+// ByteArrayToUint32 decodes a byte array written by IntToByteArray back to token
+// ids. A trailing partial id is dropped.
+func ByteArrayToUint32(buf []byte) []uint32 {
+	ids := make([]uint32, len(buf)/4)
+	for i := range ids {
+		ids[i] = binary.BigEndian.Uint32(buf[i*4:])
+	}
+	return ids
+}

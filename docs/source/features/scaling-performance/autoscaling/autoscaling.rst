@@ -78,10 +78,10 @@ Metric sources
 a deprecated alias of ``external`` kept for manifests written before the rename. The two the
 documentation and samples use are:
 
-* ``pod``: scrape each target pod. Validation requires ``port``, ``path`` and
-  ``protocolType``, but only ``port`` shapes the request: the controller always scrapes plain
-  HTTP at the path implied by the pod's ``model.aibrix.ai/engine`` label (``/metrics``, or
-  ``/prometheus/metrics`` for ``trtllm``), and ``path`` does not override it. Set
+* ``pod``: KPA and APA scrape each target pod over HTTP at the configured ``port`` and ``path``.
+  Validation requires both fields and ``protocolType``. Set ``path`` to the endpoint your engine
+  exposes, typically ``/metrics`` or ``/prometheus/metrics`` for ``trtllm``. A leading slash is
+  optional, so ``metrics`` and ``/metrics`` select the same endpoint. Set
   ``targetMetric`` to one of AIBrix's engine-neutral metric names, such as
   ``num_requests_waiting`` or ``gpu_cache_usage_perc``. AIBrix translates the name to what the
   pod's engine actually exports (``vllm:num_requests_waiting`` for vLLM, ``sglang:num_queue_reqs``

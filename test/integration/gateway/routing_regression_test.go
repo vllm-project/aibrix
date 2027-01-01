@@ -28,6 +28,7 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/vllm-project/aibrix/pkg/metrics"
 	gatewayplugin "github.com/vllm-project/aibrix/pkg/plugins/gateway"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -43,7 +44,8 @@ var _ = DescribeTable("routing strategy regressions", Label("gateway", "integrat
 			// fixture-local table so the real prefix scorer can select other.
 			fixture.cache.metricValues["target/"+metrics.RealtimeNumRequestsRunning] = &metrics.SimpleMetricValue{Value: 4}
 			fixture.cache.metricValues["other/"+metrics.RealtimeNumRequestsRunning] = &metrics.SimpleMetricValue{Value: 4}
-			fixture.prefixIndexer.AddPrefix(fixture.prefixIndexer.GetPrefixHashes([]byte("hello")), "llama2-7b", "default/other")
+			tokens := fixtureChatPrefixTokens()
+			fixture.prefixIndexer.AddPrefix(fixture.prefixIndexer.GetPrefixHashes(tokens), "llama2-7b", "default/other")
 		}
 		Expect(fixture.run()).To(Succeed(), fixture.diagnostics())
 		response := findRequestBodyResponse(fixture.stream.responses())
@@ -83,7 +85,7 @@ var _ = Describe("routing configuration regressions", Label("gateway", "integrat
 		first := findRequestBodyResponse(fixture.stream.responses())
 		expectHeader(first.GetHeaderMutation().GetSetHeaders(), "target-pod", "10.0.0.3:8000")
 		firstMatch, _ := fixture.prefixIndexer.MatchPrefix(
-			[]byte("hello"), "llama2-7b",
+			fixtureChatPrefixTokens(), "llama2-7b",
 			map[string]struct{}{"default/target": {}, "default/other": {}},
 		)
 		Expect(firstMatch["default/other"]).To(BeNumerically(">", 0), fixture.diagnostics())
@@ -100,7 +102,7 @@ var _ = Describe("routing configuration regressions", Label("gateway", "integrat
 		second := findRequestBodyResponse(fixture.stream.responses())
 		expectHeader(second.GetHeaderMutation().GetSetHeaders(), "target-pod", "10.0.0.3:8000")
 		secondMatch, _ := fixture.prefixIndexer.MatchPrefix(
-			[]byte("hello"), "llama2-7b",
+			fixtureChatPrefixTokens(), "llama2-7b",
 			map[string]struct{}{"default/target": {}, "default/other": {}},
 		)
 		Expect(secondMatch["default/other"]).To(BeNumerically(">", 0), fixture.diagnostics())
@@ -207,6 +209,13 @@ var _ = Describe("routing configuration regressions", Label("gateway", "integrat
 	})
 })
 
+// fixtureChatPrefixTokens is the text the gateway hashes for the fixture's default
+// chat body. The character tokenizer returns those bytes unchanged.
+func fixtureChatPrefixTokens() []byte {
+	body := []byte(`{"model":"llama2-7b","messages":[{"role":"user","content":"hello"}],"stream":false}`)
+	return []byte(util.BuildPromptText("fixture", body).Key)
+}
+
 func readyPod(name, ip string, labels map[string]string) *corev1.Pod {
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", Labels: labels},
@@ -281,10 +290,10 @@ func configureStrategyMetrics(c *fakeCache, strategy string) {
 		// Both pods have KV headroom, so the choice comes from running / token rate:
 		// target 3/3 = 1.0 vs other 12/1 = 12.0.
 		set("target", metrics.RealtimeNumRequestsRunning, &metrics.SimpleMetricValue{Value: 3})
-		set("target", metrics.RealtimeOutputTokenRateEWMA, &metrics.SimpleMetricValue{Value: 3})
+		set("target", metrics.RealtimeOutputTokensPerRequestSecondEWMA, &metrics.SimpleMetricValue{Value: 3})
 		set("target", metrics.KVCacheUsagePerc, &metrics.SimpleMetricValue{Value: .2})
 		set("other", metrics.RealtimeNumRequestsRunning, &metrics.SimpleMetricValue{Value: 12})
-		set("other", metrics.RealtimeOutputTokenRateEWMA, &metrics.SimpleMetricValue{Value: 1})
+		set("other", metrics.RealtimeOutputTokensPerRequestSecondEWMA, &metrics.SimpleMetricValue{Value: 1})
 		set("other", metrics.KVCacheUsagePerc, &metrics.SimpleMetricValue{Value: .2})
 	case "prefix-cache":
 		set("target", metrics.RealtimeNumRequestsRunning, &metrics.SimpleMetricValue{Value: 4})

@@ -7,7 +7,7 @@ Video
 This guide covers video generation through AIBrix's gateway. It walks through deploying a vLLM-Omni video generation model — `Wan-AI/Wan2.1-VACE-1.3B-diffusers <https://huggingface.co/Wan-AI/Wan2.1-VACE-1.3B-diffusers>`_ — and driving it through the gateway, both synchronously and as an async job you poll and download. The Videos API is the video endpoint family vLLM-Omni documents; see the :ref:`supported endpoints <multimodal-supported-endpoints>`. Before you start, finish the :ref:`prerequisites <omni-prerequisites>` and :ref:`gateway access <omni-access-gateway>` steps on the Multi-Modal Serving page, which set up the cluster and the ``$BASE`` used below.
 
 .. note::
-    The sample manifest referenced in this guide lives at `samples/vllm_omni/wan2.1-vace-1.3b.yaml <https://github.com/vllm-project/aibrix/blob/main/samples/vllm_omni/wan2.1-vace-1.3b.yaml>`_ in the AIBrix repository.
+    The sample manifest referenced in this guide lives at `samples/vllm-omni/wan2.1-vace-1.3b.yaml <https://github.com/vllm-project/aibrix/blob/main/samples/vllm-omni/wan2.1-vace-1.3b.yaml>`_ in the AIBrix repository.
 
 ----
 
@@ -42,15 +42,19 @@ Video generation needs a bit more from the gateway than a stateless chat complet
                                        caller's job catalog. No backend call, no ``model``
                                        query parameter, no backend IDs.
 
-Records are read from and written to Redis on every operation — there is no per-replica job cache and so no reconciliation window: any replica can serve a follow-up for a job another replica created. Without Redis (local development, a single replica) the registry falls back to process-local storage, and jobs are lost when that replica restarts.
+Records are read from and written to Redis on every operation — there is no per-replica job cache and so no reconciliation window: any replica can serve a follow-up for a job another replica created. Without Redis (local development, a single replica) the registry falls back to process-local storage, and jobs are lost when that replica restarts. The gateway logs a warning the first time it registers a job without Redis.
 
 Each record is owner-scoped. The owner is derived from the request's ``user`` header (``scope:user:<name>``); requests without one share ``scope:shared``. A bearer token is not an identity: it authenticates the request but never names a principal. ``GET``/``DELETE`` and the catalog require an exact scope match, and ``scope:shared`` is not a wildcard — so a missing job and someone else's job are both an indistinguishable ``404``.
 
 Resolution also verifies the recorded pod's UID against the informer cache. If the pod is gone, terminating, or has been recreated under a new UID, the job it held is unrecoverable: the record is dropped and the call returns ``404``. A pod that is merely NotReady, or has no routable address yet, keeps its record and returns a retryable ``503``.
 
-Records expire with the backend's own ``expires_at`` when the create response provides one, and after 7 days otherwise — a backend expiry is honoured as given, never stretched to the default, so a create whose ``expires_at`` has already passed is refused with ``503`` rather than registered for a week. Expired records are absent from both lookups and the catalog.
+Records expire with the backend's own ``expires_at`` when the create response provides one, and after 7 days otherwise (set ``AIBRIX_ASYNC_JOB_DEFAULT_TTL`` on the gateway to a Go duration such as ``24h`` to change this default; an invalid or non-positive value keeps 7 days) — a backend expiry is honoured as given, never stretched to the default, so a create whose ``expires_at`` has already passed is refused with ``503`` rather than registered for a week. Expired records are absent from both lookups and the catalog.
+
+When the backend accepts a create but the gateway fails to persist the registry record or rewrite the response body, the gateway issues a synchronous best-effort ``DELETE /v1/videos/{backend_id}`` to the creating pod (with a 2-second timeout and no forwarded client headers) before returning ``503`` so the orphaned generation does not keep consuming backend resources. Outcomes are exported via ``gateway_async_video_compensating_delete_total`` (labeled by ``model`` and ``result``).
 
 ``POST /v1/videos/sync`` doesn't need any of this: it's a single request/response, so ordinary model-based routing is enough.
+
+The gateway exempts ``GET /v1/videos/{id}``, ``GET /v1/videos/{id}/content``, and ``DELETE /v1/videos/{id}`` from model RPS limits. Polling, downloads, and cleanup do not consume the request quota for new jobs. Other operations, including ``POST /v1/videos``, ``POST /v1/videos/sync``, and ``POST /v1/videos/{id}/remix``, still count toward model RPS limits. To limit the rate of follow-up requests, configure a limit upstream.
 
 ----
 
@@ -61,14 +65,14 @@ Step 1 — Deploy the Video Generation Model
 
 One GPU is enough for the 1.3B-parameter Wan model used here.
 
-.. literalinclude:: ../../../../samples/vllm_omni/wan2.1-vace-1.3b.yaml
+.. literalinclude:: ../../../../samples/vllm-omni/wan2.1-vace-1.3b.yaml
    :language: yaml
 
 Apply it and wait for the pod to become ready. The model is loaded from the host path ``/data00/models/Wan2.1-VACE-1.3B-diffusers`` (mounted at ``/models``), so the weights must already be present on the node:
 
 .. code-block:: bash
 
-    kubectl apply -f samples/vllm_omni/wan2.1-vace-1.3b.yaml
+    kubectl apply -f samples/vllm-omni/wan2.1-vace-1.3b.yaml
     kubectl rollout status deployment/wan21-vace-13b
 
 .. tip::
@@ -284,7 +288,7 @@ The gateway rewrites the job ID inside the create and status responses, so those
 
 Buffered is what makes the create guarantee real, not just the rewrite: ext_proc holds the response at its headers until the buffered body has been processed, so a backend ``201`` cannot reach the client before the job is durably registered — which is what lets a failed registration still answer ``503``.
 
-The mode has to come from that route's configuration. The pinned Envoy Gateway (v1.2.8) has no ``allowModeOverride`` field on ``EnvoyExtensionPolicy`` and never sets ext_proc's ``allow_mode_override``, so a per-request ``ModeOverride`` from the gateway plugin would be silently ignored; do not add such a field on that version.
+The mode comes from that route's configuration. Although Envoy Gateway v1.9.4 supports ``allowModeOverride`` on ``EnvoyExtensionPolicy``, AIBrix intentionally leaves it disabled. A per-request ``ModeOverride`` from the gateway plugin is therefore ignored; enabling it would be a separate behavior change that must preserve the Videos buffering guarantee.
 
 Route selection happens twice per request, and both passes matter. The gateway pins a request by answering with ``routing-strategy``/``target-pod`` headers and clearing Envoy's route cache, so the request re-matches the ``EnvoyPatchPolicy`` pinning routes in ``config/gateway/gateway.yaml`` before it leaves for the pod — and the route picked on that second pass is the one Envoy uses for the response. Those pinning routes therefore come in three flavours, one per Videos route family, each enabling the same ext_proc filter its path route did. A single catch-all pinning route would hand every pinned Videos response to the shared, streamed filter, which both loses the buffering and delivers the response to the plugin as a second stream with no request context.
 
@@ -303,10 +307,12 @@ Confirm the weights exist on the node at ``/data00/models/Wan2.1-VACE-1.3B-diffu
 Sample Files
 ------------
 
-- `samples/vllm_omni/wan2.1-vace-1.3b.yaml <https://github.com/vllm-project/aibrix/blob/main/samples/vllm_omni/wan2.1-vace-1.3b.yaml>`_ — Deployment and Service for the video generation example used in this guide
+- `samples/vllm-omni/wan2.1-vace-1.3b.yaml <https://github.com/vllm-project/aibrix/blob/main/samples/vllm-omni/wan2.1-vace-1.3b.yaml>`_ — Deployment and Service for the video generation example used in this guide
 
 .. seealso::
 
+   :ref:`omni-async-video-autoscaling`
+       Configure PodAutoscaler with the engine's async video load metrics.
    :doc:`gateway-plugins`
        Gateway routing, the ``user`` header used for job ownership, and message-size limits.
    :doc:`../../production/gateway`

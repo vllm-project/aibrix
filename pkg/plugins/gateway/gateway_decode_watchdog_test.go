@@ -325,9 +325,12 @@ func TestDecodeWatchdogFirstResponseDisarmedByFirstChunk(t *testing.T) {
 // shape of a decode pod that wedges before its first token: Starlette sends the
 // response headers of a StreamingResponse before it starts iterating the
 // generator, so the headers arrive and then nothing does. The headers must not
-// disarm the first-response deadline. And since they already went to the
-// client, the kill cannot be a 504: the stream is cut instead, the way a
-// stream-idle kill is.
+// disarm the first-response deadline. And they do not prove the client has a
+// status line: Envoy holds the response headers until the first body chunk has
+// been processed, so the kill is still a 504 ImmediateResponse. A gRPC close
+// alone would reach that client as an empty 500. Where Envoy has already
+// released the headers it resets the stream instead, the way a stream-idle
+// kill does.
 func TestDecodeWatchdogFirstResponseFiresAfterHeadersWithoutBody(t *testing.T) {
 	counters := captureCounters(t)
 	recorder, decodeAddr := newWatchdogAbortRecorder(t)
@@ -369,12 +372,24 @@ func TestDecodeWatchdogFirstResponseFiresAfterHeadersWithoutBody(t *testing.T) {
 	assert.Equal(t, codes.DeadlineExceeded, grpcStatus.Code())
 	assert.Contains(t, grpcStatus.Message(), "sent headers but no body within")
 
-	// The only response is the one to the headers: nothing is synthesised on
-	// top of a status line the client already has.
+	// The acknowledgement of the headers, then the 504: the headers do not prove
+	// the client has a status line, so the client is answered the same way as
+	// when nothing arrived at all.
 	sent := srv.sentResponses()
-	require.Len(t, sent, 1)
-	assert.Nil(t, sent[0].GetImmediateResponse(),
-		"a response whose headers went out must not be replaced by an ImmediateResponse")
+	require.Len(t, sent, 2)
+	assert.Nil(t, sent[0].GetImmediateResponse(), "the first response acknowledges the headers")
+	immediate := sent[1].GetImmediateResponse()
+	require.NotNil(t, immediate, "the kill must be an ImmediateResponse, not an empty 500 from the bare gRPC close")
+	assert.Equal(t, envoyTypePb.StatusCode_GatewayTimeout, immediate.GetStatus().GetCode())
+	assert.Contains(t, immediate.GetBody(), "decode-1")
+	assert.Contains(t, immediate.GetBody(), "sent response headers but no body within")
+
+	headers := map[string]string{}
+	for _, h := range immediate.GetHeaders().GetSetHeaders() {
+		headers[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
+	}
+	assert.Equal(t, "true", headers[HeaderErrorPDDecode])
+	assert.Equal(t, st.requestID, headers[HeaderRequestID])
 
 	body := recorder.wait(t, 5*time.Second)
 	assert.Equal(t, watchdogTestRID, gjson.Get(body, "rid").String())
@@ -992,4 +1007,110 @@ func TestDecodeWatchdogArmedAfterNonTerminalPrefillFailure(t *testing.T) {
 	watchdog, ok := findCounter(emitted, metrics.GatewayPDDecodeWatchdogTotal)
 	require.True(t, ok, "expected %s to be emitted", metrics.GatewayPDDecodeWatchdogTotal)
 	assert.Equal(t, decodeWatchdogPhaseFirstResponse, watchdog.labels["phase"])
+}
+
+// TestDecodeWatchdogRecheckSparesAStreamWhoseDeadlineMoved covers a timer that
+// fires for a deadline the stream has since moved past: the loop is parked on
+// the first-response deadline when a decode chunk lands, so by the time the
+// timer goes off the stream is healthy and the deadline is the idle one, far
+// away. The watchdog rechecks the clock before acting and lets the stream be:
+// no abort, no response to the client, and the loop simply goes round again.
+func TestDecodeWatchdogRecheckSparesAStreamWhoseDeadlineMoved(t *testing.T) {
+	recorder, decodeAddr := newWatchdogAbortRecorder(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s, _ := newFailFastServer(t)
+	srv := newWatchdogProcessServer(ctx, 4)
+	st := newWatchdogState(ctx, watchdogTestRID, decodeAddr, types.PDWatchdogOverrides{
+		FirstResponseTimeout: 200 * time.Millisecond,
+		StreamIdleTimeout:    time.Minute,
+	})
+	leg := st.routerCtx.PDLeg()
+
+	// The prefill leg landing wakes the loop once, to arm the watchdog; that
+	// pass is not the one under test.
+	leg.MarkPrefillSucceeded()
+	require.NoError(t, s.processOnce(srv, st))
+	require.True(t, st.prefillSucceededSeen)
+
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- s.processOnce(srv, st) }()
+
+	// A chunk lands while the loop is parked on the first-response deadline.
+	time.Sleep(40 * time.Millisecond)
+	leg.MarkDecodeChunk()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err, "a healthy stream must not be ended")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the loop did not return after the first-response timer fired")
+	}
+	assert.GreaterOrEqual(t, time.Since(start), 150*time.Millisecond,
+		"the loop must have waited for the timer rather than returned for another reason")
+	assert.Empty(t, srv.sentResponses(), "the client must not be answered")
+	assert.False(t, st.completed)
+	recorder.none(t, 100*time.Millisecond)
+}
+
+// armedPastDeadline returns a stream whose first-response deadline has already
+// passed, so the watchdog timer is due the moment the loop arms it.
+func armedPastDeadline(t *testing.T, ctx context.Context, s *Server, srv *blockingProcessServer, decodeAddr string) *processState {
+	t.Helper()
+	st := newWatchdogState(ctx, watchdogTestRID, decodeAddr,
+		types.PDWatchdogOverrides{FirstResponseTimeout: time.Millisecond})
+	st.routerCtx.PDLeg().MarkPrefillSucceeded()
+	// The prefill leg landing wakes the loop once, to arm the watchdog; that
+	// pass is not the one under test.
+	require.NoError(t, s.processOnce(srv, st))
+	require.True(t, st.prefillSucceededSeen)
+	time.Sleep(5 * time.Millisecond)
+	return st
+}
+
+// TestDecodeWatchdogPastDeadlineKeepsAPendingMessage covers the observable
+// contract that matters to callers: if the decode pod has already answered by
+// the time the loop runs again, the answer is handled and the stream is not
+// killed, even though the deadline is already in the past.
+func TestDecodeWatchdogPastDeadlineKeepsAPendingMessage(t *testing.T) {
+	recorder, decodeAddr := newWatchdogAbortRecorder(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s, _ := newFailFastServer(t)
+	srv := newWatchdogProcessServer(ctx, 4)
+	st := armedPastDeadline(t, ctx, s, srv, decodeAddr)
+
+	st.recvCh = make(chan recvResult, 1)
+	st.recvCh <- recvResult{req: responseHeadersMsg("200")}
+
+	require.NoError(t, s.processOnce(srv, st), "the answer must be handled, not the stream killed")
+	assert.Len(t, srv.sentResponses(), 1, "the answer must be passed on")
+	recorder.none(t, 50*time.Millisecond)
+}
+
+// TestDecodeWatchdogPastDeadlineReturnsAPendingRecvError covers the matching
+// error path: once Envoy has already ended the stream, that Recv result is the
+// outcome observed by the loop even though the decode deadline is already due.
+func TestDecodeWatchdogPastDeadlineReturnsAPendingRecvError(t *testing.T) {
+	recorder, decodeAddr := newWatchdogAbortRecorder(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s, _ := newFailFastServer(t)
+	srv := newWatchdogProcessServer(ctx, 4)
+	st := armedPastDeadline(t, ctx, s, srv, decodeAddr)
+
+	st.recvCh = make(chan recvResult, 1)
+	st.recvCh <- recvResult{err: status.Error(codes.Internal, "envoy closed the stream")}
+
+	err := s.processOnce(srv, st)
+
+	require.Error(t, err)
+	assert.Equal(t, codes.Internal, status.Code(err), "the receive error is the outcome, not a watchdog kill")
+	assert.Empty(t, srv.sentResponses(), "nothing may be sent on a stream that has ended")
+	recorder.none(t, 50*time.Millisecond)
 }

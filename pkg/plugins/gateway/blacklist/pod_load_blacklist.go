@@ -178,8 +178,9 @@ func (b *PodBlacklist) sweepLoadOutliers(src PodSource, depth QueueDepthFunc, on
 		}
 		// An ignored pod (ignoredPod) is not scored and is not a peer either: it
 		// gets no verdict, and its load neither skews the mean and stddev the
-		// other pods are scored against nor counts toward loadOutlierMinPods.
-		pods := b.withoutQuarantined(withoutIgnored(utils.FilterRoutablePods(podsArr.All())))
+		// other pods are scored against nor counts toward loadOutlierMinPods. The
+		// same holds for a prefill, decode or encode pod (loadScored).
+		pods := b.withoutQuarantined(withoutLoadUnscored(utils.FilterRoutablePods(podsArr.All())))
 
 		if len(pods) < loadOutlierMinPods {
 			// Too few replicas for mean/stddev to mean anything -- from this

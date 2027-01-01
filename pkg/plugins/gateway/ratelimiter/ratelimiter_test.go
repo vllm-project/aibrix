@@ -80,9 +80,9 @@ func TestRedisRateLimiter_WindowStartsWithFirstWrite(t *testing.T) {
 			window:     2 * time.Second,
 		},
 		{
-			name:       "user RPM default",
-			key:        "user_RPM_CURRENT",
-			counterKey: "test:user_RPM_CURRENT:60000:counter",
+			name:       "user TPM default",
+			key:        "user_TPM_CURRENT",
+			counterKey: "test:user_TPM_CURRENT:60000:counter",
 			windowSize: time.Minute,
 			window:     time.Minute,
 		},
@@ -139,7 +139,7 @@ func TestRedisRateLimiter_IncrAndGetCurrentWindow(t *testing.T) {
 	rl := NewRedisAccountRateLimiter("ratelimiter_test", client, time.Second)
 
 	ctx := context.Background()
-	key := "userA_RPM_CURRENT"
+	key := "userA_TPM_CURRENT"
 
 	// Missing key should read as 0.
 	initial, err := rl.Get(ctx, key)

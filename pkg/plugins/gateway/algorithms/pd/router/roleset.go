@@ -21,6 +21,7 @@ import (
 	"strings"
 
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/pd"
+	"github.com/vllm-project/aibrix/pkg/types"
 	v1 "k8s.io/api/core/v1"
 )
 
@@ -103,6 +104,25 @@ func eligiblePDRolesets(readyPods []*v1.Pod) map[string]*pdRolesetBucket {
 // decode pod ready for disaggregated routing.
 func HasEligibleRoleset(readyPods []*v1.Pod) bool {
 	return len(eligiblePDRolesets(readyPods)) > 0
+}
+
+// CanRoute reports whether readyPods give the PD router something to route the
+// request to: a roleset with a routable prefill and decode pod, or, with
+// prompt-length bucketing on, a roleset whose prefill and decode pods both cover
+// the request's prompt length, or a combined pod that does. It mirrors the checks
+// filterPrefillDecodePods makes before scoring, so a false here means the router
+// would fail the request with "not ready" or "no prompt-length bucket matches".
+//
+// It runs before Route, which is where the request's PD overrides are parked, so
+// it reads the bucketing switch from the request's resolved routing overrides.
+func CanRoute(routingCtx *types.RoutingContext, readyPods []*v1.Pod) bool {
+	bucketing := routingCtx.RoutingOverrides().PD.PromptLengthBucketing
+	if !bucketing {
+		return HasEligibleRoleset(readyPods)
+	}
+	promptLength, _ := routingCtx.PromptLength()
+	_, _, bucketPrefills, bucketDecodes, combined := bucketPDPods(routingCtx, readyPods, promptLength, true)
+	return (len(bucketPrefills) > 0 && len(bucketDecodes) > 0) || len(combined) > 0
 }
 
 func prefillPodsFromEligibleRolesets(readyPods []*v1.Pod) []*v1.Pod {

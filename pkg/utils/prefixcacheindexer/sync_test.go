@@ -17,8 +17,6 @@ limitations under the License.
 package prefixcacheindexer
 
 import (
-	"context"
-	"strconv"
 	"testing"
 	"time"
 
@@ -26,401 +24,202 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// helpers
-
-func newTableWithBlocks(t *testing.T) (*PrefixHashTable, []uint64) {
+// newSyncTable returns a table that tracks updates, on a clock the test controls. The clock starts
+// on a pendingBucket boundary.
+func newSyncTable(t *testing.T) (*PrefixHashTable, *time.Time) {
 	t.Helper()
-	originalBlockSize := prefixCacheBlockSize
-	t.Cleanup(func() { prefixCacheBlockSize = originalBlockSize })
-	prefixCacheBlockSize = 4
-
-	cache := NewPrefixHashTable()
-	cache.EnableDeltaSync()
-	_, hashes := cache.MatchPrefix([]byte{1, 2, 3, 4, 5, 6, 7, 8}, "model1", getReadyPods())
-	cache.AddPrefix(hashes, "model1", "pod1")
-	return cache, hashes
+	clock := time.Unix(1_700_000_000, 0)
+	table := NewPrefixHashTable()
+	table.now = func() time.Time { return clock }
+	table.EnableSync()
+	return table, &clock
 }
 
-// encodeBlock / decodeBlock
+func setBlockNumber(t *testing.T, n int) {
+	t.Helper()
+	original := prefixCacheBlockNumber
+	t.Cleanup(func() { prefixCacheBlockNumber = original })
+	prefixCacheBlockNumber = n
+}
 
-func TestEncodeDecodeBlock_RoundTrip(t *testing.T) {
-	now := time.Unix(0, time.Now().UnixNano()) // truncate to nanos
-	b := Block{
-		modelToPods: map[string]map[string]time.Time{
-			"model1": {"pod1": now, "pod2": now.Add(time.Second)},
-			"model2": {"pod3": now.Add(2 * time.Second)},
-		},
+func podsOf(t *testing.T, table *PrefixHashTable, hash uint64, model string) []string {
+	t.Helper()
+	block, _ := table.store.Get(hash)
+	var pods []string
+	for pod := range block.modelToPods[model] {
+		pods = append(pods, pod)
 	}
-	data, err := encodeBlock(b)
-	require.NoError(t, err)
+	return pods
+}
 
-	got, err := decodeBlock(data)
-	require.NoError(t, err)
+func TestUpdatesAreTrackedOnlyWhenSyncIsEnabled(t *testing.T) {
+	table := NewPrefixHashTable()
+	table.AddPrefix([]uint64{1}, "model", "pod")
+	assert.Empty(t, table.DrainUpdates())
+	table.RestoreUpdates([]PrefixUpdate{{Model: "model", Pod: "pod", Seen: time.Now(), Hashes: []uint64{1}}})
+	assert.Empty(t, table.DrainUpdates())
 
-	assert.Equal(t, len(b.modelToPods), len(got.modelToPods))
-	for model, pods := range b.modelToPods {
-		for pod, ts := range pods {
-			assert.Equal(t, ts.UnixNano(), got.modelToPods[model][pod].UnixNano())
+	table.EnableSync()
+	table.AddPrefix([]uint64{2}, "model", "pod")
+	table.EnableSync()
+	updates := table.DrainUpdates()
+	require.Len(t, updates, 1)
+	assert.Equal(t, []uint64{2}, updates[0].Hashes)
+}
+
+func TestDrainUpdatesGroupsByModelPodAndTime(t *testing.T) {
+	table, clock := newSyncTable(t)
+	start := *clock
+	table.AddPrefix([]uint64{1, 2}, "m", "a")
+	table.AddPrefix([]uint64{1}, "m", "b")
+	table.AddPrefix([]uint64{1}, "other", "a")
+	*clock = start.Add(pendingBucket - 1)
+	table.AddPrefix([]uint64{1, 2, 3}, "m", "a")
+	*clock = start.Add(pendingBucket)
+	table.AddPrefix([]uint64{4}, "m", "a")
+
+	assert.Equal(t, []PrefixUpdate{
+		{Model: "m", Pod: "a", Seen: start, Hashes: []uint64{1, 2, 3}},
+		{Model: "m", Pod: "b", Seen: start, Hashes: []uint64{1}},
+		{Model: "other", Pod: "a", Seen: start, Hashes: []uint64{1}},
+		{Model: "m", Pod: "a", Seen: start.Add(pendingBucket), Hashes: []uint64{4}},
+	}, table.DrainUpdates())
+	assert.Empty(t, table.DrainUpdates(), "drained updates are no longer pending")
+}
+
+// A hot block is published once per refresh interval by all gateways together, not on each access.
+func TestHotBlockIsRefreshedOncePerInterval(t *testing.T) {
+	table, clock := newSyncTable(t)
+	published := 0
+	for elapsed := time.Duration(0); elapsed < prefixCacheEvictionDuration; elapsed += 10 * time.Second {
+		table.AddPrefix([]uint64{1}, "m", "p")
+		published += len(table.DrainUpdates())
+		*clock = clock.Add(10 * time.Second)
+	}
+	assert.Equal(t, time.Minute, refreshInterval())
+	assert.Equal(t, int(prefixCacheEvictionDuration/time.Minute), published)
+
+	*clock = clock.Add(refreshInterval())
+	table.ApplyRemote(PrefixUpdate{Model: "m", Pod: "p", Seen: *clock, Hashes: []uint64{1}})
+	table.AddPrefix([]uint64{1}, "m", "p")
+	assert.Empty(t, table.DrainUpdates(), "a peer has just published the same access")
+	table.AddPrefix([]uint64{1}, "m", "other")
+	assert.Len(t, table.DrainUpdates(), 1)
+}
+
+func TestLocalEvictionKeepsPendingUpdates(t *testing.T) {
+	setBlockNumber(t, 2)
+	table, clock := newSyncTable(t)
+	table.AddPrefix([]uint64{1, 2}, "m", "local")
+	table.ApplyRemote(PrefixUpdate{Model: "m", Pod: "remote", Seen: *clock, Hashes: []uint64{3, 4, 5}})
+	assert.Empty(t, podsOf(t, table, 1, "m"), "the peer's blocks evicted the local ones")
+
+	updates := table.DrainUpdates()
+	require.Len(t, updates, 1)
+	assert.Equal(t, []uint64{1, 2}, updates[0].Hashes)
+}
+
+// While Redis is down, pending updates stay within the limit and expired ones are not published.
+func TestPendingUpdatesAreBoundedDuringAnOutage(t *testing.T) {
+	setBlockNumber(t, 100)
+	table, clock := newSyncTable(t)
+	for i := uint64(0); i < 1000; i++ {
+		table.AddPrefix([]uint64{i}, "m", "p")
+		if i%50 == 0 {
+			table.RestoreUpdates(table.DrainUpdates())
 		}
 	}
+	assert.Equal(t, 100, table.pending.count)
+
+	drained := table.DrainUpdates()
+	require.Len(t, drained, 1)
+	require.Len(t, drained[0].Hashes, 100)
+	table.AddPrefix([]uint64{999}, "m", "p")
+	assert.Equal(t, 1, table.pending.count, "a declined block is offered again on its next access")
+
+	table.RestoreUpdates(drained)
+	assert.Equal(t, 100, table.pending.count, "restoring respects the limit too")
+
+	*clock = clock.Add(prefixCacheEvictionDuration + time.Second)
+	table.AddPrefix([]uint64{2000}, "m", "p")
+	table.DrainUpdates()
+	assert.Zero(t, table.pending.count)
 }
 
-func TestEncodeDecodeBlock_Empty(t *testing.T) {
-	b := Block{modelToPods: map[string]map[string]time.Time{}}
-	data, err := encodeBlock(b)
-	require.NoError(t, err)
-
-	got, err := decodeBlock(data)
-	require.NoError(t, err)
-	assert.Empty(t, got.modelToPods)
+func TestExpiredUpdatesAreNotPublished(t *testing.T) {
+	table, clock := newSyncTable(t)
+	table.AddPrefix([]uint64{1}, "m", "p")
+	*clock = clock.Add(prefixCacheEvictionDuration + time.Second)
+	table.AddPrefix([]uint64{2}, "m", "p")
+	updates := table.DrainUpdates()
+	require.Len(t, updates, 1)
+	assert.Equal(t, []uint64{2}, updates[0].Hashes)
 }
 
-func TestDecodeBlock_InvalidJSON(t *testing.T) {
-	_, err := decodeBlock([]byte("not-json"))
-	assert.Error(t, err)
-}
-
-// GetSnapshotForSync
-
-func TestGetSnapshotForSync_ReturnsAllBlocks(t *testing.T) {
-	cache, hashes := newTableWithBlocks(t)
-
-	snap, err := cache.GetSnapshotForSync(context.Background())
-	require.NoError(t, err)
-	assert.Len(t, snap, len(hashes))
-
-	for _, h := range hashes {
-		key := strconv.FormatUint(h, 10)
-		assert.Contains(t, snap, key)
+func TestApplyRemoteKeepsTheLatestAccess(t *testing.T) {
+	table, clock := newSyncTable(t)
+	now := *clock
+	apply := func(pod string, seen time.Time) {
+		table.ApplyRemote(PrefixUpdate{Model: "m", Pod: pod, Seen: seen, Hashes: []uint64{1}})
 	}
-}
+	apply("a", now.Add(-time.Minute))
+	apply("a", now.Add(-2*time.Minute))
+	apply("ahead", now.Add(time.Hour))
+	apply("expired", now.Add(-prefixCacheEvictionDuration-time.Second))
 
-func TestGetSnapshotForSync_CancelledContext(t *testing.T) {
-	cache, _ := newTableWithBlocks(t)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel() // cancel immediately
-
-	_, err := cache.GetSnapshotForSync(ctx)
-	assert.ErrorIs(t, err, context.Canceled)
-}
-
-func TestGetSnapshotForSync_EmptyTable(t *testing.T) {
-	cache := NewPrefixHashTable()
-	snap, err := cache.GetSnapshotForSync(context.Background())
-	require.NoError(t, err)
-	assert.Empty(t, snap)
-}
-
-// EncodeBlockForSync
-
-func TestEncodeBlockForSync_Present(t *testing.T) {
-	cache, hashes := newTableWithBlocks(t)
-
-	data, ok := cache.EncodeBlockForSync(hashes[0])
-	assert.True(t, ok)
-	assert.NotEmpty(t, data)
-
-	// must decode back cleanly
-	block, err := decodeBlock(data)
-	require.NoError(t, err)
-	assert.NotEmpty(t, block.modelToPods)
-}
-
-func TestEncodeBlockForSync_Missing(t *testing.T) {
-	cache := NewPrefixHashTable()
-	data, ok := cache.EncodeBlockForSync(99999999)
-	assert.False(t, ok)
-	assert.Nil(t, data)
-}
-
-// GetDeltaForSync
-
-func TestGetDeltaForSync_ReturnsOnlyDirty(t *testing.T) {
-	cache, hashes := newTableWithBlocks(t)
-
-	updated, deleted, err := cache.GetDeltaForSync(context.Background())
-	require.NoError(t, err)
-	assert.Nil(t, deleted)
-	assert.Len(t, updated, len(hashes))
-
-	for _, h := range hashes {
-		key := strconv.FormatUint(h, 10)
-		assert.Contains(t, updated, key)
-	}
-}
-
-func TestGetDeltaForSync_EmptyWhenNoDirty(t *testing.T) {
-	cache := NewPrefixHashTable()
-	updated, deleted, err := cache.GetDeltaForSync(context.Background())
-	require.NoError(t, err)
-	assert.Nil(t, updated)
-	assert.Nil(t, deleted)
-}
-
-func TestGetDeltaForSync_CancelledContext(t *testing.T) {
-	cache, _ := newTableWithBlocks(t)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	_, _, err := cache.GetDeltaForSync(ctx)
-	assert.ErrorIs(t, err, context.Canceled)
-}
-
-// ClearDirtyForSync
-
-func TestClearDirtyForSync_ClearsDirtySet(t *testing.T) {
-	cache, _ := newTableWithBlocks(t)
-
-	// dirty set should be non-empty
-	updated, _, err := cache.GetDeltaForSync(context.Background())
-	require.NoError(t, err)
-	assert.NotEmpty(t, updated)
-
-	require.NoError(t, cache.ClearDirtyForSync(context.Background()))
-
-	updated, deleted, err := cache.GetDeltaForSync(context.Background())
-	require.NoError(t, err)
-	assert.Nil(t, updated)
-	assert.Nil(t, deleted)
-}
-
-func TestClearDirtyForSync_KeepsBlocksChangedAfterGetDelta(t *testing.T) {
-	cache, hashes := newTableWithBlocks(t)
-
-	updated, _, err := cache.GetDeltaForSync(context.Background())
-	require.NoError(t, err)
-	require.Len(t, updated, len(hashes))
-
-	// Requests routed while the delta is being pushed: one adds a new block,
-	// the other changes a block that is already in the pushed delta.
-	newHashes := cache.GetPrefixHashes([]byte{9, 10, 11, 12})
-	cache.AddPrefix(newHashes, "model1", "pod1")
-	cache.AddPrefix(hashes[:1], "model1", "pod2")
-
-	require.NoError(t, cache.ClearDirtyForSync(context.Background()))
-
-	updated, _, err = cache.GetDeltaForSync(context.Background())
-	require.NoError(t, err)
-	require.Len(t, updated, 2)
-	assert.Contains(t, updated, strconv.FormatUint(newHashes[0], 10))
-	require.Contains(t, updated, strconv.FormatUint(hashes[0], 10))
-
-	block, err := decodeBlock(updated[strconv.FormatUint(hashes[0], 10)])
-	require.NoError(t, err)
-	assert.Contains(t, block.modelToPods["model1"], "pod2")
-}
-
-// ApplyRemoteForSync
-
-func TestApplyRemoteForSync_NewBlock(t *testing.T) {
-	cache := NewPrefixHashTable()
-
-	// Create a block and encode it
-	ts := time.Unix(0, time.Now().UnixNano())
-	b := Block{
-		modelToPods: map[string]map[string]time.Time{
-			"model1": {"pod1": ts},
-		},
-	}
-	data, err := encodeBlock(b)
-	require.NoError(t, err)
-
-	id := strconv.FormatUint(42, 10)
-	require.NoError(t, cache.ApplyRemoteForSync(context.Background(), id, data))
-
-	// Block should now be present
-	got, ok := cache.store.Get(42)
-	assert.True(t, ok)
-	assert.Equal(t, ts.UnixNano(), got.modelToPods["model1"]["pod1"].UnixNano())
-}
-
-func TestApplyRemoteForSync_MergesNewerTimestamps(t *testing.T) {
-	cache := NewPrefixHashTable()
-
-	older := time.Unix(1000, 0)
-	newer := time.Unix(2000, 0)
-
-	// Seed local block with older timestamp
-	localBlock := Block{
-		modelToPods: map[string]map[string]time.Time{
-			"model1": {"pod1": older},
-		},
-	}
-	cache.store.Put(1, localBlock)
-
-	// Remote block has newer timestamp for same pod
-	remoteBlock := Block{
-		modelToPods: map[string]map[string]time.Time{
-			"model1": {"pod1": newer},
-		},
-	}
-	data, err := encodeBlock(remoteBlock)
-	require.NoError(t, err)
-
-	id := strconv.FormatUint(1, 10)
-	require.NoError(t, cache.ApplyRemoteForSync(context.Background(), id, data))
-
-	got, ok := cache.store.Get(1)
-	assert.True(t, ok)
-	assert.Equal(t, newer.UnixNano(), got.modelToPods["model1"]["pod1"].UnixNano())
-}
-
-func TestApplyRemoteForSync_KeepsLocalIfNewer(t *testing.T) {
-	cache := NewPrefixHashTable()
-
-	older := time.Unix(1000, 0)
-	newer := time.Unix(2000, 0)
-
-	// Seed local block with newer timestamp
-	localBlock := Block{
-		modelToPods: map[string]map[string]time.Time{
-			"model1": {"pod1": newer},
-		},
-	}
-	cache.store.Put(1, localBlock)
-
-	// Remote block has older timestamp
-	remoteBlock := Block{
-		modelToPods: map[string]map[string]time.Time{
-			"model1": {"pod1": older},
-		},
-	}
-	data, err := encodeBlock(remoteBlock)
-	require.NoError(t, err)
-
-	id := strconv.FormatUint(1, 10)
-	require.NoError(t, cache.ApplyRemoteForSync(context.Background(), id, data))
-
-	got, ok := cache.store.Get(1)
-	assert.True(t, ok)
-	// local (newer) must be preserved
-	assert.Equal(t, newer.UnixNano(), got.modelToPods["model1"]["pod1"].UnixNano())
-}
-
-func TestApplyRemoteForSync_MergesNewModel(t *testing.T) {
-	cache := NewPrefixHashTable()
-
-	ts := time.Unix(1000, 0)
-	localBlock := Block{
-		modelToPods: map[string]map[string]time.Time{
-			"model1": {"pod1": ts},
-		},
-	}
-	cache.store.Put(1, localBlock)
-
-	// Remote adds a new model entry
-	remoteBlock := Block{
-		modelToPods: map[string]map[string]time.Time{
-			"model2": {"pod2": ts},
-		},
-	}
-	data, err := encodeBlock(remoteBlock)
-	require.NoError(t, err)
-
-	require.NoError(t, cache.ApplyRemoteForSync(context.Background(), "1", data))
-
-	got, ok := cache.store.Get(1)
-	assert.True(t, ok)
-	assert.Contains(t, got.modelToPods, "model1")
-	assert.Contains(t, got.modelToPods, "model2")
-}
-
-func TestApplyRemoteForSync_InvalidID(t *testing.T) {
-	cache := NewPrefixHashTable()
-	err := cache.ApplyRemoteForSync(context.Background(), "not-a-number", []byte(`{}`))
-	assert.Error(t, err)
-}
-
-func TestApplyRemoteForSync_InvalidData(t *testing.T) {
-	cache := NewPrefixHashTable()
-	err := cache.ApplyRemoteForSync(context.Background(), "1", []byte("bad-json"))
-	assert.Error(t, err)
-}
-
-// PrefixHashTableSyncable
-
-func TestPrefixHashTableSyncable_Namespace(t *testing.T) {
-	cache := NewPrefixHashTable()
-	s := NewPrefixHashTableSyncable(cache)
-	assert.Equal(t, prefixCacheNamespace, s.Namespace())
-}
-
-func TestPrefixHashTableSyncable_GetSnapshot(t *testing.T) {
-	cache, hashes := newTableWithBlocks(t)
-	s := NewPrefixHashTableSyncable(cache)
-
-	snap, err := s.GetSnapshot(context.Background())
-	require.NoError(t, err)
-	assert.Len(t, snap, len(hashes))
-}
-
-func TestPrefixHashTableSyncable_ApplyRemote(t *testing.T) {
-	cache := NewPrefixHashTable()
-	s := NewPrefixHashTableSyncable(cache)
-
-	ts := time.Unix(1000, 0)
-	b := Block{modelToPods: map[string]map[string]time.Time{"m": {"p": ts}}}
-	data, err := encodeBlock(b)
-	require.NoError(t, err)
-
-	require.NoError(t, s.ApplyRemote(context.Background(), "7", data))
-
-	got, ok := cache.store.Get(7)
-	assert.True(t, ok)
-	assert.Equal(t, ts.UnixNano(), got.modelToPods["m"]["p"].UnixNano())
-}
-
-func TestPrefixHashTableSyncable_GetDeltaAndClearDirty(t *testing.T) {
-	cache, hashes := newTableWithBlocks(t)
-	s := NewPrefixHashTableSyncable(cache)
-
-	// Cast to DeltaSyncable
-	ds, ok := s.(interface {
-		GetDelta(ctx context.Context) (map[string][]byte, []string, error)
-		ClearDirty(ctx context.Context) error
-	})
+	block, ok := table.store.Get(1)
 	require.True(t, ok)
-
-	updated, deleted, err := ds.GetDelta(context.Background())
-	require.NoError(t, err)
-	assert.Len(t, updated, len(hashes))
-	assert.Nil(t, deleted)
-
-	require.NoError(t, ds.ClearDirty(context.Background()))
-
-	updated, _, err = ds.GetDelta(context.Background())
-	require.NoError(t, err)
-	assert.Nil(t, updated)
+	assert.Equal(t, map[string]podAccess{
+		"a":     {seen: now.Add(-time.Minute).UnixNano(), published: now.Add(-time.Minute).UnixNano()},
+		"ahead": {seen: now.UnixNano(), published: now.UnixNano()},
+	}, block.modelToPods["m"])
+	assert.Empty(t, table.DrainUpdates(), "remote updates are not published again")
 }
 
-// Delta is empty after clear, repopulated after AddPrefix
+// A pod that is gone must not come back through peers while its blocks stay hot elsewhere.
+func TestDeadPodLeavesHotBlockOnEveryGateway(t *testing.T) {
+	a, clockA := newSyncTable(t)
+	b, clockB := newSyncTable(t)
+	exchange := func() {
+		fromA, fromB := a.DrainUpdates(), b.DrainUpdates()
+		for _, u := range fromA {
+			b.ApplyRemote(u)
+		}
+		for _, u := range fromB {
+			a.ApplyRemote(u)
+		}
+	}
+	a.AddPrefix([]uint64{1}, "m", "dead")
+	exchange()
+	for elapsed := time.Duration(0); elapsed <= 2*prefixCacheEvictionDuration; elapsed += 10 * time.Second {
+		*clockA, *clockB = clockA.Add(10*time.Second), clockB.Add(10*time.Second)
+		a.AddPrefix([]uint64{1}, "m", "live")
+		exchange()
+	}
+	assert.Equal(t, []string{"live"}, podsOf(t, a, 1, "m"))
+	assert.Equal(t, []string{"live"}, podsOf(t, b, 1, "m"))
+}
 
-func TestDeltaLifecycle(t *testing.T) {
-	originalBlockSize := prefixCacheBlockSize
-	t.Cleanup(func() { prefixCacheBlockSize = originalBlockSize })
-	prefixCacheBlockSize = 4
+func TestApplyRemoteRefreshesOnlyBlocksWithNews(t *testing.T) {
+	setBlockNumber(t, 2)
+	table, clock := newSyncTable(t)
+	old := PrefixUpdate{Model: "m", Pod: "p", Seen: clock.Add(-time.Minute), Hashes: []uint64{1}}
+	table.ApplyRemote(old)
+	table.AddPrefix([]uint64{2}, "m", "p")
+	table.ApplyRemote(old)
+	table.AddPrefix([]uint64{3}, "m", "p")
+	assert.Empty(t, podsOf(t, table, 1, "m"), "block 1 stayed the least recently used")
+	assert.NotEmpty(t, podsOf(t, table, 2, "m"))
+}
 
-	cache := NewPrefixHashTable()
-	cache.EnableDeltaSync()
-
-	_, h1 := cache.MatchPrefix([]byte{1, 2, 3, 4}, "m", getReadyPods())
-	cache.AddPrefix(h1, "m", "p1")
-
-	updated, _, err := cache.GetDeltaForSync(context.Background())
-	require.NoError(t, err)
-	assert.Len(t, updated, 1)
-
-	require.NoError(t, cache.ClearDirtyForSync(context.Background()))
-
-	_, h2 := cache.MatchPrefix([]byte{5, 6, 7, 8}, "m", getReadyPods())
-	cache.AddPrefix(h2, "m", "p2")
-
-	updated, _, err = cache.GetDeltaForSync(context.Background())
-	require.NoError(t, err)
-	assert.Len(t, updated, 1)
-	assert.Contains(t, updated, strconv.FormatUint(h2[0], 10))
+func TestApplyRemoteSpansChunks(t *testing.T) {
+	table, clock := newSyncTable(t)
+	hashes := make([]uint64, 2*applyChunk+1)
+	for i := range hashes {
+		hashes[i] = uint64(i)
+	}
+	table.ApplyRemote(PrefixUpdate{Model: "m", Pod: "p", Seen: *clock, Hashes: hashes})
+	assert.Equal(t, len(hashes), table.Len())
 }
 
 // TestCrossReplicaPrefixCacheLookupAfterSync verifies that a second gateway instance
@@ -433,7 +232,7 @@ func TestCrossReplicaPrefixCacheLookupAfterSync(t *testing.T) {
 	t.Setenv(envPrefixCacheHashSeed, "42")
 
 	gatewayA := NewPrefixHashTable()
-	gatewayA.EnableDeltaSync()
+	gatewayA.EnableSync()
 	gatewayB := NewPrefixHashTable()
 
 	tokens := []byte("prefix-cache state sync cross-replica test padding")
@@ -443,11 +242,10 @@ func TestCrossReplicaPrefixCacheLookupAfterSync(t *testing.T) {
 	hashes := gatewayA.GetPrefixHashes(tokens)
 	gatewayA.AddPrefix(hashes, model, "p1")
 
-	updated, _, err := gatewayA.GetDeltaForSync(context.Background())
-	require.NoError(t, err)
-	require.NotEmpty(t, updated, "warm gateway should have dirty blocks to sync")
-	for id, data := range updated {
-		require.NoError(t, gatewayB.ApplyRemoteForSync(context.Background(), id, data))
+	updates := gatewayA.DrainUpdates()
+	require.NotEmpty(t, updates, "warm gateway should have updates to sync")
+	for _, u := range updates {
+		gatewayB.ApplyRemote(u)
 	}
 
 	matched, _ := gatewayB.MatchPrefix(tokens, model, readyPods)
@@ -465,7 +263,7 @@ func TestCrossReplicaPrefixCacheLookupRequiresSharedSeed(t *testing.T) {
 
 	t.Setenv(envPrefixCacheHashSeed, "1")
 	gatewayA := NewPrefixHashTable()
-	gatewayA.EnableDeltaSync()
+	gatewayA.EnableSync()
 
 	tokens := []byte("prefix-cache state sync cross-replica test padding")
 	model := "model1"
@@ -474,16 +272,247 @@ func TestCrossReplicaPrefixCacheLookupRequiresSharedSeed(t *testing.T) {
 	hashes := gatewayA.GetPrefixHashes(tokens)
 	gatewayA.AddPrefix(hashes, model, "p1")
 
-	updated, _, err := gatewayA.GetDeltaForSync(context.Background())
-	require.NoError(t, err)
-	require.NotEmpty(t, updated)
+	updates := gatewayA.DrainUpdates()
+	require.NotEmpty(t, updates)
 
 	t.Setenv(envPrefixCacheHashSeed, "2")
 	gatewayB := NewPrefixHashTable()
-	for id, data := range updated {
-		require.NoError(t, gatewayB.ApplyRemoteForSync(context.Background(), id, data))
+	for _, u := range updates {
+		gatewayB.ApplyRemote(u)
 	}
 
 	matched, _ := gatewayB.MatchPrefix(tokens, model, readyPods)
 	assert.Empty(t, matched, "different hash seeds must not produce cross-replica prefix hits")
+}
+
+// Reusing the first block locally keeps it at the head of the writer's LRU.
+// The reader must receive enough refreshes to keep matching the entire chain.
+func TestSharedPrefixSurvivesTurnover(t *testing.T) {
+	t.Setenv(envPrefixCacheSyncEnabled, "true")
+	setBlockNumber(t, 8)
+	a, now := newSyncTable(t)
+	b, peerNow := newSyncTable(t)
+	for i := byte(1); i <= 20; i++ {
+		tokens := make([]byte, 2*BlockSize())
+		tokens[len(tokens)-1] = i
+		a.AddPrefix(a.GetPrefixHashes(tokens), "m", "p")
+		for _, u := range a.DrainUpdates() {
+			b.ApplyRemote(u)
+		}
+		matches, _ := b.MatchPrefix(tokens, "m", map[string]struct{}{"p": {}})
+		require.Equal(t, 100, matches["p"], "request %d", i)
+		*now = now.Add(time.Second)
+		*peerNow = *now
+	}
+}
+
+func TestRefreshIncludesPeerPrefixReceivedMidBatch(t *testing.T) {
+	t.Setenv(envPrefixCacheSyncEnabled, "true")
+	for _, trigger := range []string{"table turnover", "stream turnover"} {
+		t.Run(trigger, func(t *testing.T) {
+			setBlockNumber(t, 8)
+			a, now := newSyncTable(t)
+			b, peerNow := newSyncTable(t)
+			tokens := make([]byte, 2*BlockSize())
+			hashes := a.GetPrefixHashes(tokens)
+
+			// A starts a batch before B publishes the shared ancestor.
+			filler := []uint64{1, 2, 3, 4, 5, 6, 7}
+			split := 6
+			if trigger == "stream turnover" {
+				split = 1 // Stay below the table refresh threshold.
+			}
+			a.AddPrefix(filler[:split], "m", "p")
+			*now = now.Add(time.Second)
+			*peerNow = *now
+			b.AddPrefix(hashes[:1], "m", "p")
+			for _, u := range b.DrainUpdates() {
+				a.ApplyRemote(u)
+			}
+			// B will lose its oldest block if A sends only the suffix.
+			b.AddPrefix(filler[split:], "m", "p")
+			*now = now.Add(time.Second)
+			*peerNow = *now
+			if trigger == "stream turnover" {
+				a.RefreshOnNextAccess()
+			}
+			a.AddPrefix(hashes, "m", "p")
+			var sent []uint64
+			for _, u := range a.DrainUpdates() {
+				sent = append(sent, u.Hashes...)
+				b.ApplyRemote(u)
+			}
+			assert.ElementsMatch(t, append(filler[:split], hashes...), sent)
+			matches, _ := b.MatchPrefix(tokens, "m", map[string]struct{}{"p": {}})
+			assert.Equal(t, 100, matches["p"])
+		})
+	}
+}
+
+func TestPendingHashesStayUnique(t *testing.T) {
+	t.Setenv(envPrefixCacheSyncEnabled, "true")
+	setBlockNumber(t, 10)
+	for _, scenario := range []string{"stream refresh", "concurrent update during retry", "long batch", "retry backoff"} {
+		t.Run(scenario, func(t *testing.T) {
+			writer, now := newSyncTable(t)
+			peer, peerNow := newSyncTable(t)
+			tokens := make([]byte, 8*BlockSize())
+			hashes := writer.GetPrefixHashes(tokens)
+
+			// Requeueing the first four hashes leaves room for only two new ones.
+			writer.AddPrefix(hashes[:4], "m", "p")
+			*now = now.Add(time.Second)
+			switch scenario {
+			case "stream refresh":
+				writer.RefreshOnNextAccess()
+			case "concurrent update during retry":
+				failed := writer.DrainUpdates()
+				writer.AddPrefix(hashes[4:5], "m", "p")
+				writer.RestoreUpdates(failed)
+			case "long batch":
+				*now = now.Add(refreshInterval())
+			case "retry backoff":
+				writer.RestoreUpdates(writer.DrainUpdates())
+				*now = now.Add(refreshInterval())
+			}
+			writer.AddPrefix(hashes, "m", "p")
+
+			*peerNow = *now
+			var sent []uint64
+			for _, u := range writer.DrainUpdates() {
+				sent = append(sent, u.Hashes...)
+				peer.ApplyRemote(u)
+			}
+			assert.ElementsMatch(t, hashes, sent)
+			matches, _ := peer.MatchPrefix(tokens, "m", map[string]struct{}{"p": {}})
+			assert.Equal(t, 100, matches["p"])
+		})
+	}
+}
+
+func TestRestoreKeepsNewerPendingAccessAtCapacity(t *testing.T) {
+	setBlockNumber(t, 3)
+	table, now := newSyncTable(t)
+	first := *now
+	table.AddPrefix([]uint64{1, 2}, "m", "p")
+	failed := table.DrainUpdates()
+
+	// A newer observation of hash 1 must not spend the last slot on retry.
+	*now = now.Add(refreshInterval())
+	table.AddPrefix([]uint64{1, 3}, "m", "p")
+	table.RestoreUpdates(failed)
+	assert.Equal(t, []PrefixUpdate{
+		{Model: "m", Pod: "p", Seen: first, Hashes: []uint64{2}},
+		{Model: "m", Pod: "p", Seen: *now, Hashes: []uint64{1, 3}},
+	}, table.DrainUpdates())
+}
+
+func TestPendingRefreshAtCapacity(t *testing.T) {
+	setBlockNumber(t, 3)
+	table, now := newSyncTable(t)
+	first := *now
+	table.AddPrefix([]uint64{1, 2, 3}, "m", "p")
+	*now = now.Add(refreshInterval())
+	table.AddPrefix([]uint64{2}, "m", "p")
+	assert.Equal(t, []PrefixUpdate{
+		{Model: "m", Pod: "p", Seen: first, Hashes: []uint64{1, 3}},
+		{Model: "m", Pod: "p", Seen: *now, Hashes: []uint64{2}},
+	}, table.DrainUpdates())
+}
+
+func TestStreamRefreshStillQueuesOlderHashes(t *testing.T) {
+	table, now := newSyncTable(t)
+	table.AddPrefix([]uint64{1}, "m", "p")
+	table.DrainUpdates()
+
+	*now = now.Add(time.Second)
+	table.AddPrefix([]uint64{2}, "m", "p")
+	*now = now.Add(time.Second)
+	table.RefreshOnNextAccess()
+	table.AddPrefix([]uint64{1, 2}, "m", "p")
+
+	updates := table.DrainUpdates()
+	require.Len(t, updates, 1)
+	assert.ElementsMatch(t, []uint64{1, 2}, updates[0].Hashes)
+}
+
+func TestSharedPrefixSurvivesUnevenBatches(t *testing.T) {
+	t.Setenv(envPrefixCacheSyncEnabled, "true")
+	setBlockNumber(t, 10)
+	writer, now := newSyncTable(t)
+	peer, peerNow := newSyncTable(t)
+	tokens := make([]byte, 2*BlockSize())
+
+	// The first batch inserts four blocks, just below the refresh threshold.
+	// The second crosses it mid-batch and would evict the shared first block.
+	// Refreshes split the second batch, but requests between them share a timestamp.
+	for _, batch := range []struct{ requests, updates int }{{3, 1}, {7, 3}} {
+		for i := 0; i < batch.requests; i++ {
+			tokens[len(tokens)-1]++
+			writer.AddPrefix(writer.GetPrefixHashes(tokens), "m", "p")
+			*now = now.Add(time.Second)
+		}
+		*peerNow = *now
+		sent := 0
+		updates := writer.DrainUpdates()
+		for _, u := range updates {
+			sent += len(u.Hashes)
+			peer.ApplyRemote(u)
+		}
+		matches, _ := peer.MatchPrefix(tokens, "m", map[string]struct{}{"p": {}})
+		require.Equal(t, 100, matches["p"], "after %d requests in the batch", batch.requests)
+		require.Equal(t, batch.requests+1, sent, "send the shared block once per batch")
+		require.Len(t, updates, batch.updates, "requests between refreshes share an update")
+	}
+}
+
+func TestSharedPrefixSurvivesOneLargeRequest(t *testing.T) {
+	setBlockNumber(t, 10)
+	writer, now := newSyncTable(t)
+	peer, peerNow := newSyncTable(t)
+	// The second request alone can take the table from below half full
+	// to evicting the first block. There is no later access to refresh it.
+	for _, hashes := range [][]uint64{{1, 2, 3, 4}, {1, 5, 6, 7, 8, 9, 10, 11}} {
+		writer.AddPrefix(hashes, "m", "p")
+		for _, u := range writer.DrainUpdates() {
+			peer.ApplyRemote(u)
+		}
+		require.Equal(t, []string{"p"}, podsOf(t, peer, 1, "m"))
+		*now = now.Add(time.Second)
+		*peerNow = *now
+	}
+}
+
+func TestDroppedRetryCanBeQueuedOnNextAccess(t *testing.T) {
+	setBlockNumber(t, 8)
+	table, now := newSyncTable(t)
+	table.AddPrefix([]uint64{1, 2}, "m", "p")
+	failed := table.DrainUpdates()
+	*now = now.Add(time.Second)
+	for _, pod := range []string{"a", "b", "c", "d", "e", "f", "g"} {
+		table.AddPrefix([]uint64{1}, "m", pod)
+	}
+	table.RestoreUpdates(failed)
+	require.Equal(t, 8, table.pending.count)
+	table.DrainUpdates()
+	table.AddPrefix([]uint64{1, 2}, "m", "p")
+	next := table.DrainUpdates()
+	require.Len(t, next, 1)
+	assert.Equal(t, []uint64{2}, next[0].Hashes, "only the dropped hash needs another attempt")
+}
+
+func TestDroppedRetryPreservesNewerPublication(t *testing.T) {
+	setBlockNumber(t, 8)
+	table, now := newSyncTable(t)
+	table.AddPrefix([]uint64{1}, "m", "p")
+	failed := table.DrainUpdates()
+	*now = now.Add(time.Second)
+	table.ApplyRemote(PrefixUpdate{Model: "m", Pod: "p", Seen: *now, Hashes: []uint64{1}})
+	for _, pod := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
+		table.AddPrefix([]uint64{1}, "m", pod)
+	}
+	table.RestoreUpdates(failed)
+	table.DrainUpdates()
+	table.AddPrefix([]uint64{1}, "m", "p")
+	assert.Empty(t, table.DrainUpdates(), "a peer published a newer access while the batch was in flight")
 }

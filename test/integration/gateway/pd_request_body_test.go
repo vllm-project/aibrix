@@ -19,11 +19,13 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 
 	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
@@ -31,6 +33,8 @@ import (
 	. "github.com/onsi/gomega"
 	"github.com/tidwall/gjson"
 	"github.com/vllm-project/aibrix/pkg/constants"
+	"github.com/vllm-project/aibrix/pkg/metrics"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	corev1 "k8s.io/api/core/v1"
 )
 
@@ -170,9 +174,13 @@ var _ = Describe("Gateway PD request body integrity", Label("gateway", "integrat
 		Expect(gjson.GetBytes(prefillBodies[0], "max_completion_tokens").Int()).To(Equal(int64(1)))
 		Expect(raw(prefillBodies[0], "kv_transfer_params")).To(Equal(
 			`{"do_remote_decode":true,"do_remote_prefill":false,"remote_engine_id":null,` +
-				`"remote_block_ids":null,"remote_host":null,"remote_port":null}`))
+				`"remote_block_ids":null,"remote_host":null,"remote_port":null,` +
+				`"transfer_id":` + raw(prefillBodies[0], "kv_transfer_params.transfer_id") + `}`))
+		transferID := gjson.GetBytes(prefillBodies[0], "kv_transfer_params.transfer_id").String()
+		Expect(transferID).NotTo(BeEmpty())
 
 		decode := decodeBody(fixture)
+		Expect(gjson.GetBytes(decode, "kv_transfer_params.transfer_id").String()).To(Equal(transferID))
 		expectNestedIdentical([]byte(pdClientBody), decode, "decode body")
 		Expect(gjson.GetBytes(decode, "max_tokens").Int()).To(Equal(int64(128)),
 			"decode keeps the client's generation settings")
@@ -285,4 +293,77 @@ var _ = Describe("Gateway PD request body integrity", Label("gateway", "integrat
 		Entry("SGLang: bootstrap_room", "sglang",
 			pdDupBody(`"bootstrap_room":1,"bootstrap_room":2`), "bootstrap_room"),
 	)
+	It("shares same-salt prefix matches between PD and prefix-cache while isolating different salts", func() {
+		const shfsResp = `{"id":"p","choices":[],` +
+			`"kv_transfer_params":{"do_remote_decode":false,"do_remote_prefill":true,"remote_engine_id":"engine-a",` +
+			`"remote_block_ids":[1,2,3],"remote_host":null,"remote_port":5555}}`
+		prefill0 := newFakePrefillServer(shfsResp)
+		prefill1 := newFakePrefillServer(shfsResp)
+
+		pods := append(pdPods("vllm", prefill0.port(), nil),
+			readyPod("prefill-1", "127.0.0.1", map[string]string{
+				"roleset-name": "rs-1", "role-name": "prefill",
+				constants.ModelLabelEngine: "vllm", constants.ModelLabelPort: prefill1.port(),
+			}),
+			readyPod("decode-1", "10.0.0.4", map[string]string{
+				"roleset-name": "rs-1", "role-name": "decode", constants.ModelLabelEngine: "vllm",
+			}),
+		)
+		prompt := strings.Repeat("shared multi-tenant pd prefix prompt ", 8)
+		makeBody := func(salt string) []byte {
+			saltField := ""
+			if salt != "" {
+				saltField = fmt.Sprintf(`"cache_salt":%q,`, salt)
+			}
+			return []byte(fmt.Sprintf(
+				`{"model":"llama2-7b",%s"messages":[{"role":"user","content":%q}],"max_tokens":16}`,
+				saltField, prompt,
+			))
+		}
+		promptTokens := []byte(util.BuildPromptText("fixture", makeBody("tenant-a")).Key)
+		readyPrefills := map[string]struct{}{"default/prefill-0": {}, "default/prefill-1": {}}
+
+		fixture := newGatewayFixtureWithRequestBody(pods, "pd", "", "roleset-name=rs-0", makeBody("tenant-a"))
+		fixture.cache.metricValues["prefill-0/"+metrics.RealtimeNumRequestsRunning] = &metrics.SimpleMetricValue{Value: 5}
+		fixture.cache.metricValues["prefill-1/"+metrics.RealtimeNumRequestsRunning] = &metrics.SimpleMetricValue{Value: 1}
+		fixture.cache.metricValues["decode-0/"+metrics.RealtimeNumRequestsRunning] = &metrics.SimpleMetricValue{Value: 1}
+		fixture.cache.metricValues["decode-1/"+metrics.RealtimeNumRequestsRunning] = &metrics.SimpleMetricValue{Value: 2}
+		Expect(fixture.run()).To(Succeed(), fixture.diagnostics())
+		Eventually(func() int {
+			matched, _ := fixture.prefixIndexer.MatchPrefixScored(
+				promptTokens, "llama2-7b", "tenant-a", readyPrefills, nil)
+			return matched["default/prefill-0"]
+		}).Should(Equal(100))
+
+		routeTarget := func(strategy, filter, salt string) string {
+			reqID := fmt.Sprintf("%032x", fixtureSequence.Add(1))
+			fixture.requestID = reqID
+			fixture.stream = newFakeProcessStream(
+				context.Background(),
+				requestHeadersRequest(reqID, strategy, "", filter),
+				requestBodyRequestWithBody(makeBody(salt)),
+				responseHeadersRequest(),
+				responseBodyRequest(),
+			)
+			Expect(fixture.run()).To(Succeed(), fixture.diagnostics())
+			for _, h := range findRequestBodyResponse(fixture.stream.responses()).GetHeaderMutation().GetSetHeaders() {
+				if h.GetHeader().GetKey() == "target-pod" {
+					return string(h.GetHeader().GetRawValue())
+				}
+			}
+			return ""
+		}
+
+		// PD -> prefix-cache: tenant-a hits busier prefill-0; unsalted and tenant-b miss and pick lighter prefill-1.
+		const pcBlend = "prefix-cache:2,least-request:1,load-balance:0"
+		Expect(routeTarget(pcBlend, "role-name=prefill", "tenant-a")).To(Equal("127.0.0.1:" + prefill0.port()))
+		Expect(routeTarget(pcBlend, "role-name=prefill", "")).To(Equal("127.0.0.1:" + prefill1.port()))
+		Expect(routeTarget(pcBlend, "role-name=prefill", "tenant-b")).To(Equal("127.0.0.1:" + prefill1.port()))
+
+		// prefix-cache -> PD: tenant-b hits rs-1 despite busier decode-1; tenant-c misses both and picks lighter rs-0.
+		Expect(routeTarget("pd", "", "tenant-b")).To(Equal("10.0.0.4:8000"))
+		Expect(prefill1.receivedBodies()).To(HaveLen(1))
+		Expect(routeTarget("pd", "", "tenant-c")).To(Equal("10.0.0.3:8000"))
+		Expect(prefill0.receivedBodies()).To(HaveLen(2))
+	})
 })

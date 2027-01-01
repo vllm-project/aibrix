@@ -439,9 +439,9 @@ Configure the range in the pod's ``routingConfig``:
    * - ``combined``
      - ``true`` = this pod is a standard inference pod (runs both prefill and decode). Default: ``false``.
    * - ``prefillScorePolicy``
-     - How to score prefill pods. ``prefix_cache`` (default), ``least_request``, ``conductor``, ``token_load``, or ``hybrid_cache_load``.
+     - How to score prefill pods. ``prefix_cache`` (default), ``least_request``, ``conductor``, ``token_load``, ``hybrid_cache_load``, or a scorer list.
    * - ``decodeScorePolicy``
-     - How to score decode pods. ``load_balancing`` (default), ``least_request``, ``conductor``, or ``token_load``.
+     - How to score decode pods. ``load_balance`` (default), ``least_request``, ``conductor``, ``token_load``, or a scorer list.
 
 The same ``routingConfig`` object also carries the prefill/decode routing thresholds of a
 profile's requests, flat under ``pd``: ``prefillRequestTimeout``, the spread thresholds
@@ -558,7 +558,7 @@ Each request is charged ``request_cost + new_tokens``, where ``request_cost`` (`
 2. **Prefix match.** If the scoring policy looked the prompt up in the prefix cache (``hybrid_cache_load``), the charge is ``prompt_tokens × (1 − match_percent / 100)``.
 3. **Whole prompt.** Otherwise the whole prompt is charged. ``token_load`` itself does not consult the prefix cache, so without a session header this is what it charges.
 
-The media-aware estimate recognizes the chat content-part types ``image_url``, ``audio_url``, ``input_audio``, and ``video_url``. Other media shapes, such as vLLM's ``image_embeds`` / ``image_pil`` or Responses-style ``input_image``, keep the original body-byte estimate until explicit support is added.
+The media-aware estimate recognizes the chat content-part types ``image_url``, ``audio_url``, ``input_audio``, and ``video_url``, plus Responses API ``input_image`` and ``input_file`` parts (both direct ``input`` items and message-wrapped ``content`` arrays). ``input_file`` always adds ``AIBRIX_TOKEN_LOAD_FILE_TOKENS`` (default ``2048``), including when it references an uploaded file only by ``file_id``; any ``file_data`` / ``file_url`` payload bytes are excluded before the surcharge is applied. vLLM's ``image_embeds`` / ``image_pil`` keep the original body-byte estimate until explicit support is added.
 
 **Charge lifecycle**
 
@@ -640,6 +640,9 @@ Or set gateway-wide via ``AIBRIX_PREFILL_SCORE_POLICY=token_load``. The tunables
    * - ``AIBRIX_TOKEN_LOAD_VIDEO_TOKENS``
      - ``2048``
      - Per-video-part token estimate. ``0`` disables the surcharge.
+   * - ``AIBRIX_TOKEN_LOAD_FILE_TOKENS``
+     - ``2048``
+     - Per-file token estimate for Responses ``input_file`` after ``file_data`` / ``file_url`` payload bytes are excluded from the body count. ``0`` disables the surcharge.
    * - ``AIBRIX_TOKEN_LOAD_TTL_SECONDS``
      - ``3600``
      - Maximum age of an outstanding charge before it is force-released.
@@ -852,10 +855,27 @@ Each prefill pod is scored by the selected policy. Pods with a request count mor
 
 Each decode pod is scored by the selected policy. Pods without ``RealtimeNumRequestsRunning`` receive a cold-start score (``1.0 + pending_decode_count``) when at least one sibling pod already has metrics, so they compete fairly without attracting all traffic immediately.
 
-- ``load_balancing`` (default): ``score = (w_run × norm_reqs + w_thru × (1 − norm_throughput)) / norm_free_gpu``, where norms are relative to the batch maximum; lower is better.
+- ``load_balance`` (default): ``score = (w_run × norm_reqs + w_thru × (1 − norm_throughput)) / norm_free_gpu``, where norms are relative to the batch maximum; lower is better. Its former name, ``load_balancing``, is still accepted.
 - ``least_request``: ``score = running_reqs + pending_decode_count``.
 - ``conductor``: estimates TBT from current throughput, batch scaling, and GPU pressure; see `Conductor Scoring Policy`_.
 - ``token_load``: ``score = decode_tokens + generated_tokens``; see :ref:`Token Load Scoring Policy <pd-token-load-policy>`.
+
+**Scorer lists**
+
+Either side can blend several scorers, written like a multi-strategy routing string: comma-separated ``name:weight`` entries, with the weight defaulting to ``1``. Lists are opt-in: each side scores with a single policy unless configured otherwise. For example:
+
+.. code-block:: json
+
+    "routingConfig": {
+      "prefillScorePolicy": "prefix_cache:5,least_request:4",
+      "decodeScorePolicy": "load_balance:2,least_request:1"
+    }
+
+``AIBRIX_PREFILL_SCORE_POLICY`` and ``AIBRIX_DECODE_SCORE_POLICY`` take the same values. A prefill list takes ``prefix_cache`` and ``least_request``; a decode list takes ``load_balance``, ``least_request`` and custom registered policies.
+
+Each scorer scores a roleset's pods with that roleset's own maxima (running requests, throughput, free KV cache), and its scores are normalized across that roleset's pods and averaged by weight. The blended score picks the pod within the roleset, so another roleset's load does not change which pod a roleset picks. Of two pods of a roleset with equal blended scores, the one with fewer requests wins. With only two candidate pods, normalization keeps just which pod each scorer prefers: when two scorers disagree, the heavier one wins, and at equal weights the two tie.
+
+Step 5 does not compare rolesets by the blended score: it uses the first listed scorer's own score of each roleset's picked pods, as when that scorer is configured alone. The order of a list therefore matters, unlike in a multi-strategy routing string: list first the scorer that should decide between rolesets. A blended score would not do here, because normalization can turn a difference of one request into the whole range, enough to outweigh a prefix-cache match.
 
 **Step 5 — Final pair selection**
 
@@ -897,7 +917,7 @@ These are set on the **gateway plugin** deployment.
      - Seconds before a prefill request to a prefill pod times out.
    * - ``AIBRIX_PREFILL_SCORE_POLICY``
      - ``prefix_cache``
-     - Default scoring policy for selecting prefill pods. ``prefix_cache``, ``least_request``, ``conductor``, ``token_load``, or ``hybrid_cache_load``.
+     - Default scoring policy for selecting prefill pods. ``prefix_cache``, ``least_request``, ``conductor``, ``token_load``, ``hybrid_cache_load``, or a scorer list.
    * - ``AIBRIX_TOKEN_LOAD_KV_WEIGHT``
      - ``0.3``
      - ``token_load`` and ``hybrid_cache_load``. Weight of resident KV tokens in the prefill score. Must be positive.
@@ -929,8 +949,8 @@ These are set on the **gateway plugin** deployment.
      - ``true``
      - ``token_load`` decode policy only. Scales each decode pod's score by its KV capacity, read from the engine metrics, so pods of different sizes are compared by how full they are. ``false`` compares token counts.
    * - ``AIBRIX_DECODE_SCORE_POLICY``
-     - ``load_balancing``
-     - Default scoring policy for selecting decode pods. ``load_balancing``, ``least_request``, ``conductor``, or ``token_load``.
+     - ``load_balance``
+     - Default scoring policy for selecting decode pods. ``load_balance``, ``least_request``, ``conductor``, ``token_load``, or a scorer list.
    * - ``AIBRIX_KV_CONNECTOR_TYPE``
      - ``shfs``
      - vLLM KV transfer adapter. ``shfs`` for GPU (SHFS/KVCacheManager), ``nixl`` for Neuron. TRT-LLM transfer backends are configured on the workers.
@@ -951,10 +971,10 @@ These are set on the **gateway plugin** deployment.
      - ``max_drain_score / min_drain_score`` ratio above which the drain-rate routing fast path is triggered. Score for each pod is ``effective_running_reqs / drain_rate``.
    * - ``AIBRIX_DECODE_LB_WEIGHT_RUNNING``
      - ``1.0``
-     - Weight applied to the normalized running-request term in the ``load_balancing`` decode score numerator.
+     - Weight applied to the normalized running-request term in the ``load_balance`` decode score numerator.
    * - ``AIBRIX_DECODE_LB_WEIGHT_THROUGHPUT``
      - ``1.0``
-     - Weight applied to the normalized inverse-throughput term in the ``load_balancing`` decode score numerator.
+     - Weight applied to the normalized inverse-throughput term in the ``load_balance`` decode score numerator.
    * - ``AIBRIX_TRT_MACHINE_ID``
      - ``0``
      - 10-bit machine ID used in Snowflake-style ``disagg_request_id`` generation for TensorRT-LLM (valid range: ``[0, 1024)``). Must differ between gateway processes sharing TRT workers.

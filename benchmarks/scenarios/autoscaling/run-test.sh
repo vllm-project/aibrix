@@ -11,6 +11,8 @@ target_ai_model=deepseek-llm-7b-chat
 echo "Make sure ${target_deployment} is the right deployment."
 sleep 3
 
+source "$(dirname "$0")/cleanup_autoscalers.sh"
+
 # Input validation
 if [ -z "$aibrix_repo" ]; then
     echo aibrix_repo is empty. Set it to root dir of aibrix repo
@@ -57,9 +59,9 @@ kubectl -n envoy-gateway-system port-forward service/envoy-aibrix-system-aibrix-
 PORT_FORWARD_PID=$!
 echo "started port-forwarding with PID: $PORT_FORWARD_PID"
 
-# Clean up any existing autoscalers
-kubectl delete podautoscaler --all --all-namespaces
-kubectl delete hpa --all --all-namespaces
+# Clean up autoscalers left over from earlier runs of this benchmark.
+# Only the objects in this directory's manifests are deleted.
+delete_benchmark_autoscalers "${k8s_yaml_dir}"
 kubectl delete -f ${k8s_yaml_dir}/deploy.yaml
 
 # Apply new autoscaler
@@ -122,7 +124,7 @@ kill ${pid_3}
 sleep 1
 
 # Cleanup
-kubectl delete podautoscaler --all --all-namespaces
+delete_benchmark_autoscalers "${k8s_yaml_dir}"
 python3 ${aibrix_repo}/benchmarks/utils/set_num_replicas.py --deployment ${target_deployment} --replicas 1
 kubectl delete -f ${k8s_yaml_dir}/deploy.yaml
 
@@ -147,7 +149,7 @@ cleanup() {
     kill $pid_1 2>/dev/null
     kill $pid_2 2>/dev/null
     kill $pid_3 2>/dev/null
-    kubectl delete podautoscaler --all --all-namespaces
+    delete_benchmark_autoscalers "${k8s_yaml_dir}"
     echo "Cleanup completed"
     exit
 }

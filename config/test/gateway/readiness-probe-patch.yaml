@@ -1,0 +1,17 @@
+# The gateway reports ready as soon as its gRPC server is up, so with the default probe (first
+# check after 5s, then every 10s) a rolling restart spends most of its time waiting for the next
+# probe. The e2e tests that restart the gateway wait for every replica in turn, twice each, so
+# probe the test gateway sooner. The base deployment keeps its production timing.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aibrix-gateway-plugins
+  namespace: aibrix-system
+spec:
+  template:
+    spec:
+      containers:
+        - name: gateway-plugin
+          readinessProbe:
+            initialDelaySeconds: 1
+            periodSeconds: 2

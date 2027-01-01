@@ -16,7 +16,7 @@ This module deploys an AIBrix cluster in its entirety onto a Google Container Cl
 3. Rename `terraform.tfvars.example` to `terraform.tfvars` and fill in the required variables. You can also add any optional overrides here as well.
 4. Run `terraform init` to initialize the module.
 5. Run `terraform plan` to see details on the resources created by this module.
-6. When you are satisfied with the plan and want to create the resources, run `terraform apply`. NOTE: if you recieve `NodePool aibrix-gpu-nodes was created in the error state "ERROR"` while running the script, check your quotas for GPUs and the specific instances you're trying to deploy.
+6. When you are satisfied with the plan and want to create the resources, run `terraform apply`. NOTE: if you receive `NodePool aibrix-gpu-nodes was created in the error state "ERROR"` while running the script, check your quotas for GPUs and the specific instances you're trying to deploy.
 7. Wait for module to complete running. It will output a command to receive the kubernetes config file and a public IP address.
 8. Run a command against the public IP:
 ```bash
@@ -39,7 +39,7 @@ curl http://${ENDPOINT}/v1/chat/completions \
 Testing is done completely end to end, no resources need to be initialized beforehand. The testing script will spin up the entire stack, run its tests with the generic OpenAI client against the created resources, and then will destroy everything it has created. Tests are modeled after the E2E tests found in `test/e2e/e2e_test.go`.
 
 1. Ensure you have required Prerequisites from Quickstart above.
-2. Complete steps 1-3 in Quickstart steps above. Only fill in the rquired variables within `terraform.tfvars`.
+2. Complete steps 1-3 in Quickstart steps above. Only fill in the required variables within `terraform.tfvars`.
 3. Change directory to `/deployment/terraform` and run `go test -v -timeout 60m tests/gcp_test.go`. NOTE: this test takes a while to run as it's spinning up its own kubernetes cluster.
 4. If the test times out, to ensure resource deletion, simply run the test again.
 ## Inputs

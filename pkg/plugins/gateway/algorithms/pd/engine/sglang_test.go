@@ -182,6 +182,7 @@ func TestAugmentPrefillRequest_ErrorDoesNotModifyReqBody(t *testing.T) {
 
 	// ReqBody should be unchanged on error.
 	assert.Equal(t, originalBody, routingCtx.ReqBody)
+	assert.False(t, routingCtx.ReqBodyMutated())
 }
 
 func TestAugmentPrefillRequest_SuccessUpdatesReqBody(t *testing.T) {
@@ -200,6 +201,7 @@ func TestAugmentPrefillRequest_SuccessUpdatesReqBody(t *testing.T) {
 	// and the returned prefill base body is that same decode body: the common
 	// prefill control fields are applied by prefill.PreparePayload on top.
 	assert.NotEqual(t, originalBody, routingCtx.ReqBody, "ReqBody should be updated to decode body")
+	assert.True(t, routingCtx.ReqBodyMutated())
 	assert.Equal(t, routingCtx.ReqBody, prefillBase)
 	assert.Equal(t, "10.0.0.1", gjson.GetBytes(routingCtx.ReqBody, "bootstrap_host").String())
 	assert.Equal(t, int64(8998), gjson.GetBytes(routingCtx.ReqBody, "bootstrap_port").Int())

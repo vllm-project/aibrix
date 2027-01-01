@@ -29,7 +29,6 @@ var (
 	createOpenAIClientWithRoutingStrategy = framework.NewOpenAIClientWithRoutingStrategy
 	createOpenAIClientWithConfigProfile   = framework.NewOpenAIClientWithConfigProfile
 	validateAllPodsAreReady               = framework.ValidateAllPodsAreReady
-	waitForPDDisaggregationRouting        = framework.WaitForPDDisaggregationRouting
 	waitForPDCombinedRouting              = framework.WaitForPDCombinedRouting
 	pollPDChatCompletion                  = framework.PollPDChatCompletion
 	newRequestID                          = framework.NewRequestID

@@ -28,6 +28,12 @@ const (
 	// Example: "model.aibrix.ai/engine": "vllm"
 	ModelLabelEngine = "model.aibrix.ai/engine"
 
+	// ModelLabelCanary marks a model pod as a canary replica. A canary request
+	// (x-aibrix-canary: true) is routed only to pods carrying this label; pods
+	// without it, or with any other value, are production.
+	// Example: "model.aibrix.ai/canary": "true"
+	ModelLabelCanary = "model.aibrix.ai/canary"
+
 	// ModelLabelMetricPort is the label for specifying the metrics port
 	// Example: "model.aibrix.ai/metric-port": "8000"
 	ModelLabelMetricPort = "model.aibrix.ai/metric-port"
@@ -109,6 +115,12 @@ const (
 	// while idle engines are put to sleep to make room for it. The gateway
 	// tells a client how long to wait by it as well.
 	ModelClaimReasonMakingRoom = "MakingRoom"
+
+	// ModelClaimReasonModelNameInUse is the reason of a claim's Scheduled
+	// condition while another claim in its namespace keeps its model name. The
+	// gateway answers for the name with another claim that serves it, if there
+	// is one.
+	ModelClaimReasonModelNameInUse = "ModelNameInUse"
 )
 
 const (

@@ -844,14 +844,14 @@ msgstr "私有 Artifact 存储支持"
 #: ../../source/features/model-serving/lora-dynamic-loading.rst:628
 msgid ""
 "AIBrix supports loading LoRA adapters from private cloud storage backends"
-" including AWS S3, Google Cloud Storage (GCS), and Volcano Engine TOS. "
-"This feature requires the AIBrix runtime sidecar to handle artifact "
-"delegation - downloading artifacts from private storage and forwarding "
-"them to the inference engine."
+" including AWS S3, Google Cloud Storage (GCS), Azure Blob Storage, and "
+"Volcano Engine TOS. This feature requires the AIBrix runtime sidecar to "
+"handle artifact delegation - downloading artifacts from private storage "
+"and forwarding them to the inference engine."
 msgstr ""
-"AIBrix 支持从私有云存储后端加载 LoRA adapter，包括 AWS S3、Google Cloud Storage（GCS）和火山引擎"
-" TOS。该特性需要 AIBrix runtime sidecar 处理 artifact 代理：从私有存储下载 artifact "
-"并转发给推理引擎。"
+"AIBrix 支持从私有云存储后端加载 LoRA adapter，包括 AWS S3、Google Cloud Storage（GCS）、Azure "
+"Blob Storage 和火山引擎 TOS。该特性需要 AIBrix runtime sidecar 处理 artifact 代理：从私有存储下载 "
+"artifact 并转发给推理引擎。"
 
 #: ../../source/features/model-serving/lora-dynamic-loading.rst:630
 msgid "**Supported Storage Backends:**"
@@ -864,6 +864,10 @@ msgstr "**AWS S3** ：``s3://bucket/path/to/adapter``"
 #: ../../source/features/model-serving/lora-dynamic-loading.rst:633
 msgid "**Google Cloud Storage**: ``gs://bucket/path/to/adapter``"
 msgstr "**Google Cloud Storage** ：``gs://bucket/path/to/adapter``"
+
+#: ../../source/features/model-serving/lora-dynamic-loading.rst:634
+msgid "**Azure Blob Storage**: ``az://container/path/to/adapter/``"
+msgstr "**Azure Blob Storage** ：``az://container/path/to/adapter/``"
 
 #: ../../source/features/model-serving/lora-dynamic-loading.rst:634
 msgid "**Volcano Engine TOS**: ``tos://bucket/path/to/adapter``"
@@ -968,6 +972,69 @@ msgid "**Step 2: Create ModelAdapter with GCS URL**"
 msgstr "**步骤 2：用 GCS URL 创建 ModelAdapter**"
 
 #: ../../source/features/model-serving/lora-dynamic-loading.rst:822
+msgid "Setup: Azure Blob Storage"
+msgstr "配置：Azure Blob Storage"
+
+#: ../../source/features/model-serving/lora-dynamic-loading.rst:825
+msgid ""
+"**Step 1: Create Azure Credentials Secret (Optional with AKS Workload "
+"Identity)**"
+msgstr "**步骤 1：创建 Azure 凭据 Secret（使用 AKS Workload Identity 时可选）**"
+
+#: ../../source/features/model-serving/lora-dynamic-loading.rst:827
+msgid ""
+"If your AKS pods use Microsoft Entra Workload Identity "
+"(``azure.workload.identity/use: \"true\"`` on the pod and "
+"``AZURE_STORAGE_ACCOUNT_NAME`` on the ``aibrix-runtime`` container), you "
+"can omit ``credentialsSecretRef`` entirely. Otherwise, create a Secret "
+"containing the storage account name and a SAS token, account key, or "
+"connection string:"
+msgstr ""
+"如果 AKS Pod 使用 Microsoft Entra Workload Identity（Pod 上配置 "
+"``azure.workload.identity/use: \"true\"`` ，且 ``aibrix-runtime`` 容器设置了 "
+"``AZURE_STORAGE_ACCOUNT_NAME`` ），则可以完全省略 ``credentialsSecretRef`` "
+"。否则，请创建包含存储账号名称以及 SAS 令牌、账号密钥或连接字符串的 Secret："
+
+#: ../../source/features/model-serving/lora-dynamic-loading.rst:843
+msgid "**Step 2: Configure the Runtime Sidecar Image**"
+msgstr "**步骤 2：配置 Runtime Sidecar 镜像**"
+
+#: ../../source/features/model-serving/lora-dynamic-loading.rst:845
+msgid ""
+"The Deployment sidecar-injection webhook defaults to "
+"``aibrix/runtime:v0.5.0``, which does not support ``az://`` URIs. "
+"Override the runtime image with an image built with Azure Blob support "
+"(such as ``aibrix/runtime:nightly`` or a release containing Azure Blob "
+"downloader support)."
+msgstr ""
+"Deployment 的 sidecar 注入 webhook 默认使用 ``aibrix/runtime:v0.5.0``，该镜像不支持 "
+"``az://`` URI。请将 runtime 镜像覆盖为包含 Azure Blob 支持的镜像（例如 "
+"``aibrix/runtime:nightly`` 或包含 Azure Blob 下载器支持的正式版本）。"
+
+#: ../../source/features/model-serving/lora-dynamic-loading.rst:850
+msgid ""
+"For **automatic sidecar injection**, set ``model.aibrix.ai/sidecar-"
+"runtime-image`` in the Deployment annotations:"
+msgstr ""
+"使用**自动 sidecar 注入**时，请在 Deployment 注解中设置 "
+"``model.aibrix.ai/sidecar-runtime-image``："
+
+#: ../../source/features/model-serving/lora-dynamic-loading.rst:874
+msgid ""
+"For a **manually declared sidecar**, specify the runtime image directly "
+"on the ``aibrix-runtime`` container (and set "
+"``AZURE_STORAGE_ACCOUNT_NAME`` if using AKS Workload Identity without "
+"``credentialsSecretRef``):"
+msgstr ""
+"使用**手动声明的 sidecar** 时，请在 ``aibrix-runtime`` 容器上直接指定 runtime 镜像（若使用 "
+"AKS Workload Identity 且省略 ``credentialsSecretRef``，还需设置 "
+"``AZURE_STORAGE_ACCOUNT_NAME``）："
+
+#: ../../source/features/model-serving/lora-dynamic-loading.rst:897
+msgid "**Step 3: Create ModelAdapter with Azure Blob Storage URL**"
+msgstr "**步骤 3：用 Azure Blob Storage URL 创建 ModelAdapter**"
+
+#: ../../source/features/model-serving/lora-dynamic-loading.rst:822
 msgid "Setup: Private HuggingFace Models"
 msgstr "配置：私有 Hugging Face 模型"
 
@@ -1042,6 +1109,18 @@ msgstr "``gs://``"
 #: ../../source/features/model-serving/lora-dynamic-loading.rst:923
 msgid "``gs://bucket/path/``"
 msgstr "``gs://bucket/path/``"
+
+#: ../../source/features/model-serving/lora-dynamic-loading.rst:967
+msgid "``az://``"
+msgstr "``az://``"
+
+#: ../../source/features/model-serving/lora-dynamic-loading.rst:968
+msgid "``az://container/path/``"
+msgstr "``az://container/path/``"
+
+#: ../../source/features/model-serving/lora-dynamic-loading.rst:970
+msgid "Optional (Workload Identity)"
+msgstr "可选（Workload Identity）"
 
 #: ../../source/features/model-serving/lora-dynamic-loading.rst:926
 msgid "``huggingface://`` (private)"

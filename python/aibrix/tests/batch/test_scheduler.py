@@ -329,3 +329,54 @@ async def test_jobs_running_loop_skips_duplicate_active_job():
         with pytest.raises(asyncio.CancelledError):
             await task
         await asyncio.gather(*admit_tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("detach_enabled", [False, True])
+async def test_stop_detaches_driver_runtimes_only_when_enabled(
+    monkeypatch, detach_enabled: bool
+):
+    from aibrix import envs
+
+    monkeypatch.setattr(envs, "BATCH_DETACH_RUNTIME_ON_SHUTDOWN", detach_enabled)
+    progress_manager = FakeProgressManager(
+        job_id_status={"job-1": BatchJobState.CREATED}
+    )
+    executing = asyncio.Event()
+
+    class _Driver:
+        def __init__(self) -> None:
+            self.detached = False
+            self.detached_when_cancelled: bool | None = None
+
+        def detach_runtime_on_cancel(self) -> None:
+            self.detached = True
+
+        async def execute(self, job_id):
+            del job_id
+            executing.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                self.detached_when_cancelled = self.detached
+                raise
+
+    driver = _Driver()
+
+    async def _admit(job_id):
+        progress_manager.validated_job_ids.append(job_id)
+        return driver
+
+    monkeypatch.setattr(progress_manager, "admit", _admit)
+    scheduler = _make_scheduler(progress_manager)
+    scheduler._serve_loop = asyncio.get_running_loop()
+    task = asyncio.create_task(scheduler._admit_and_execute_scheduled_job("job-1"))
+    scheduler._job_execution_tasks["job-1"] = task
+    await asyncio.wait_for(executing.wait(), timeout=1)
+    assert scheduler._job_drivers == {"job-1": driver}
+
+    await scheduler.stop()
+
+    assert driver.detached_when_cancelled is detach_enabled
+    assert task.cancelled()
+    assert scheduler._job_drivers == {}

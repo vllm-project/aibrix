@@ -33,11 +33,13 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 
 	modelv1alpha1 "github.com/vllm-project/aibrix/api/model/v1alpha1"
 )
@@ -324,7 +326,8 @@ func TestReconcileContinuousDoesNotAdoptDeletingAlreadyExistsJob(t *testing.T) {
 	warmup, namespace, nodes, scheme := reconcileTestObjects(t, 1)
 	warmup.Spec.Mode = modelv1alpha1.ModelWarmupModeContinuous
 	target := resolvedTarget{NodeName: nodes[0].Name, NodeUID: nodes[0].UID}
-	deleting := (&ModelWarmupReconciler{}).jobForTarget(warmup, target, revisionFor(warmup), 1)
+	deleting := (&ModelWarmupReconciler{}).jobForTarget(
+		warmup, target, revisionFor(warmup), 1, effectiveWarmupPolicies(warmup))
 	require.NoError(t, ctrl.SetControllerReference(warmup, deleting, scheme))
 	deletedAt := metav1.Now()
 	deleting.DeletionTimestamp = &deletedAt
@@ -529,7 +532,7 @@ func TestReconcileContinuousCreatesRetryBeforeDeletingFailedAttempt(t *testing.T
 	revision := revisionFor(warmup)
 	failed := (&ModelWarmupReconciler{}).jobForTarget(warmup, resolvedTarget{
 		NodeName: nodes[0].Name, NodeUID: nodes[0].UID,
-	}, revision, 1)
+	}, revision, 1, effectiveWarmupPolicies(warmup))
 	require.NoError(t, ctrl.SetControllerReference(warmup, failed, scheme))
 	failedAt := metav1.NewTime(time.Now().Add(-2 * time.Second))
 	failed.Status.Conditions = []batchv1.JobCondition{{
@@ -562,7 +565,7 @@ func TestReconcileContinuousStopsAfterRetryBudgetIsExhausted(t *testing.T) {
 	}
 	failed := (&ModelWarmupReconciler{}).jobForTarget(warmup, resolvedTarget{
 		NodeName: nodes[0].Name, NodeUID: nodes[0].UID,
-	}, revisionFor(warmup), 1)
+	}, revisionFor(warmup), 1, effectiveWarmupPolicies(warmup))
 	require.NoError(t, ctrl.SetControllerReference(warmup, failed, scheme))
 	failedAt := metav1.NewTime(time.Now().Add(-time.Minute))
 	failed.Status.Conditions = []batchv1.JobCondition{{
@@ -663,7 +666,8 @@ func TestReconcileReturnsStatusConflict(t *testing.T) {
 func TestReconcileDiagnosesForeignJobNameCollision(t *testing.T) {
 	warmup, namespace, nodes, scheme := reconcileTestObjects(t, 1)
 	revision := revisionFor(warmup)
-	foreign := (&ModelWarmupReconciler{}).jobFor(warmup, nodes[0].Name, revision)
+	foreign := (&ModelWarmupReconciler{}).jobFor(
+		warmup, nodes[0].Name, revision, effectiveWarmupPolicies(warmup))
 	foreign.OwnerReferences = []metav1.OwnerReference{{UID: "foreign-uid", Controller: ptr.To(true)}}
 	counting := newCountingModelWarmupClient(scheme, warmup, namespace, nodes, foreign)
 	r := &ModelWarmupReconciler{Client: counting, Scheme: scheme}
@@ -685,7 +689,8 @@ func TestReconcileOwnedCollisionWithWrongWarmupLabelRemainsExcluded(t *testing.T
 		t.Run(name+"/status-and-ttl", func(t *testing.T) {
 			warmup, namespace, nodes, scheme := reconcileTestObjects(t, 1)
 			revision := revisionFor(warmup)
-			collision := (&ModelWarmupReconciler{}).jobFor(warmup, nodes[0].Name, revision)
+			collision := (&ModelWarmupReconciler{}).jobFor(
+				warmup, nodes[0].Name, revision, effectiveWarmupPolicies(warmup))
 			require.NoError(t, ctrl.SetControllerReference(warmup, collision, scheme))
 			mutateLabels(collision)
 			collision.Status.Conditions = []batchv1.JobCondition{{
@@ -716,7 +721,8 @@ func TestReconcileOwnedCollisionWithWrongWarmupLabelRemainsExcluded(t *testing.T
 			warmup, namespace, nodes, scheme := reconcileTestObjects(t, 2)
 			warmup.Spec.Targets[0].Nodes.Names = []string{nodes[0].Name, nodes[1].Name}
 			revision := revisionFor(warmup)
-			collision := (&ModelWarmupReconciler{}).jobFor(warmup, nodes[1].Name, revision)
+			collision := (&ModelWarmupReconciler{}).jobFor(
+				warmup, nodes[1].Name, revision, effectiveWarmupPolicies(warmup))
 			require.NoError(t, ctrl.SetControllerReference(warmup, collision, scheme))
 			mutateLabels(collision)
 			counting := newCountingModelWarmupClient(scheme, warmup, namespace, nodes, collision)
@@ -743,7 +749,8 @@ func TestReconcileEligibleOwnedCollisionFromCacheLagIsFoldedIn(t *testing.T) {
 	t.Run("status and ttl", func(t *testing.T) {
 		warmup, namespace, nodes, scheme := reconcileTestObjects(t, 1)
 		revision := revisionFor(warmup)
-		collision := (&ModelWarmupReconciler{}).jobFor(warmup, nodes[0].Name, revision)
+		collision := (&ModelWarmupReconciler{}).jobFor(
+			warmup, nodes[0].Name, revision, effectiveWarmupPolicies(warmup))
 		require.NoError(t, ctrl.SetControllerReference(warmup, collision, scheme))
 		collision.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
 		counting := newCountingModelWarmupClient(scheme, warmup, namespace, nodes, collision)
@@ -769,7 +776,8 @@ func TestReconcileEligibleOwnedCollisionFromCacheLagIsFoldedIn(t *testing.T) {
 		warmup, namespace, nodes, scheme := reconcileTestObjects(t, 2)
 		warmup.Spec.Targets[0].Nodes.Names = []string{nodes[0].Name, nodes[1].Name}
 		revision := revisionFor(warmup)
-		collision := (&ModelWarmupReconciler{}).jobFor(warmup, nodes[1].Name, revision)
+		collision := (&ModelWarmupReconciler{}).jobFor(
+			warmup, nodes[1].Name, revision, effectiveWarmupPolicies(warmup))
 		require.NoError(t, ctrl.SetControllerReference(warmup, collision, scheme))
 		counting := newCountingModelWarmupClient(scheme, warmup, namespace, nodes, collision)
 		counting.omitJobsFromList = map[string]struct{}{collision.Name: {}}
@@ -813,8 +821,9 @@ func TestReconcileUsesConstantSnapshotReads(t *testing.T) {
 func TestReconcileAppliesTTLFromOwnedJobSnapshot(t *testing.T) {
 	warmup, namespace, nodes, scheme := reconcileTestObjects(t, 1)
 	revision := revisionFor(warmup)
-	targetJob := (&ModelWarmupReconciler{}).jobFor(warmup, nodes[0].Name, revision)
-	removedTargetJob := (&ModelWarmupReconciler{}).jobFor(warmup, "removed-node", revision)
+	policies := effectiveWarmupPolicies(warmup)
+	targetJob := (&ModelWarmupReconciler{}).jobFor(warmup, nodes[0].Name, revision, policies)
+	removedTargetJob := (&ModelWarmupReconciler{}).jobFor(warmup, "removed-node", revision, policies)
 	for _, job := range []*batchv1.Job{targetJob, removedTargetJob} {
 		require.NoError(t, ctrl.SetControllerReference(warmup, job, scheme))
 		job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
@@ -848,7 +857,8 @@ func TestJobForBuildsSafeNodePinnedTemplate(t *testing.T) {
 			},
 		},
 	}
-	job := (&ModelWarmupReconciler{}).jobFor(warmup, "gpu-node-a", "revision")
+	job := (&ModelWarmupReconciler{}).jobFor(
+		warmup, "gpu-node-a", "revision", effectiveWarmupPolicies(warmup))
 	require.Empty(t, job.Spec.Template.Spec.NodeName)
 	require.Equal(t, "gpu-node-a", job.Annotations[TargetNodeAnnotationKey])
 	require.Equal(t, []string{"gpu-node-a"}, job.Spec.Template.Spec.Affinity.NodeAffinity.
@@ -896,7 +906,8 @@ func TestJobForMergesImagePreloadAndCustomAction(t *testing.T) {
 		},
 	}
 
-	job := (&ModelWarmupReconciler{}).jobFor(warmup, "gpu-node-a", "revision")
+	job := (&ModelWarmupReconciler{}).jobFor(
+		warmup, "gpu-node-a", "revision", effectiveWarmupPolicies(warmup))
 	pod := job.Spec.Template.Spec
 	require.Equal(t, []string{"check"}, containerNames(pod.InitContainers))
 	require.Equal(t, []string{"image-0", "download"}, containerNames(pod.Containers))
@@ -936,7 +947,8 @@ func TestJobForSupportsCustomActionWithoutImagePreload(t *testing.T) {
 		}},
 	}
 
-	pod := (&ModelWarmupReconciler{}).jobFor(warmup, "node-a", "revision").Spec.Template.Spec
+	pod := (&ModelWarmupReconciler{}).jobFor(
+		warmup, "node-a", "revision", effectiveWarmupPolicies(warmup)).Spec.Template.Spec
 	require.Equal(t, []string{"check"}, containerNames(pod.InitContainers))
 	require.Equal(t, []string{"download"}, containerNames(pod.Containers))
 	require.Equal(t, []string{"host"}, volumeNames(pod.Volumes))
@@ -1445,9 +1457,10 @@ func TestJobTemplateOwnerReferenceAndDeterministicName(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, modelv1alpha1.AddToScheme(scheme))
 	require.NoError(t, batchv1.AddToScheme(scheme))
-	job := (&ModelWarmupReconciler{}).jobFor(warmup, "node-a", "rev")
+	policies := effectiveWarmupPolicies(warmup)
+	job := (&ModelWarmupReconciler{}).jobFor(warmup, "node-a", "rev", policies)
 	require.NoError(t, ctrl.SetControllerReference(warmup, job, scheme))
-	jobAgain := (&ModelWarmupReconciler{}).jobFor(warmup, "node-a", "rev")
+	jobAgain := (&ModelWarmupReconciler{}).jobFor(warmup, "node-a", "rev", policies)
 	require.Equal(t, job.Name, jobAgain.Name)
 	require.Len(t, job.OwnerReferences, 1)
 	require.True(t, *job.OwnerReferences[0].Controller)
@@ -1463,8 +1476,9 @@ func TestJobNamePreservesNodeAndRevisionSuffix(t *testing.T) {
 		Name: strings.Repeat("a", 253), Namespace: "default", UID: "warmup-uid-a",
 	}}
 	revision := "123456789abc"
-	first := (&ModelWarmupReconciler{}).jobFor(warmup, "node-a", revision)
-	second := (&ModelWarmupReconciler{}).jobFor(warmup, "node-b", revision)
+	policies := effectiveWarmupPolicies(warmup)
+	first := (&ModelWarmupReconciler{}).jobFor(warmup, "node-a", revision, policies)
+	second := (&ModelWarmupReconciler{}).jobFor(warmup, "node-b", revision, policies)
 
 	require.LessOrEqual(t, len(first.Name), 63)
 	require.True(t, strings.HasSuffix(first.Name,
@@ -1481,10 +1495,11 @@ func TestJobForTargetPreservesAttemptOneNameAndRecordsIdentity(t *testing.T) {
 	target := resolvedTarget{NodeName: strings.Repeat("node-", 60), NodeUID: types.UID("node-uid")}
 	revision := "123456789abc"
 
-	once := (&ModelWarmupReconciler{}).jobForTarget(warmup, target, revision, 0)
-	first := (&ModelWarmupReconciler{}).jobForTarget(warmup, target, revision, 1)
-	second := (&ModelWarmupReconciler{}).jobForTarget(warmup, target, revision, 2)
-	eleventh := (&ModelWarmupReconciler{}).jobForTarget(warmup, target, revision, 11)
+	policies := effectiveWarmupPolicies(warmup)
+	once := (&ModelWarmupReconciler{}).jobForTarget(warmup, target, revision, 0, policies)
+	first := (&ModelWarmupReconciler{}).jobForTarget(warmup, target, revision, 1, policies)
+	second := (&ModelWarmupReconciler{}).jobForTarget(warmup, target, revision, 2, policies)
+	eleventh := (&ModelWarmupReconciler{}).jobForTarget(warmup, target, revision, 11, policies)
 
 	require.Equal(t, modelWarmupJobName(warmup.Name, string(warmup.UID), target.NodeName, revision), once.Name)
 	require.Equal(t, once.Name, first.Name)
@@ -1507,8 +1522,10 @@ func TestJobNameSeparatesWarmupsWithTheSameTruncatedPrefix(t *testing.T) {
 		Name: strings.Repeat("a", 80) + "-second", UID: "warmup-uid-second",
 	}}
 
-	first := (&ModelWarmupReconciler{}).jobFor(firstWarmup, "node-a", "123456789abc")
-	second := (&ModelWarmupReconciler{}).jobFor(secondWarmup, "node-a", "123456789abc")
+	first := (&ModelWarmupReconciler{}).jobFor(
+		firstWarmup, "node-a", "123456789abc", effectiveWarmupPolicies(firstWarmup))
+	second := (&ModelWarmupReconciler{}).jobFor(
+		secondWarmup, "node-a", "123456789abc", effectiveWarmupPolicies(secondWarmup))
 
 	require.NotEqual(t, first.Name, second.Name)
 }
@@ -1764,23 +1781,82 @@ func TestTerminalOnceReturnsBeforeResolvingTargets(t *testing.T) {
 
 func TestNodeEventsEnqueueOnlyActiveWarmupsAndIgnoreHeartbeats(t *testing.T) {
 	active := validWarmupForControllerTest("tenant", "active")
+	unrelated := validWarmupForControllerTest("tenant", "unrelated")
+	unrelated.Spec.Targets[0].Nodes.Names = []string{"node-b"}
 	terminal := validWarmupForControllerTest("tenant", "terminal")
 	terminal.Status.Phase = modelv1alpha1.ModelWarmupSucceeded
 	scheme := runtime.NewScheme()
 	require.NoError(t, modelv1alpha1.AddToScheme(scheme))
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(active, terminal).Build()
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(active, unrelated, terminal).Build()
 
-	requests := enqueueActiveModelWarmups(c)(context.Background(), &corev1.Node{})
+	oldNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{"pool": "a"}}}
+	requests := enqueueActiveModelWarmups(c)(context.Background(), oldNode)
 	require.Equal(t, []ctrl.Request{{NamespacedName: client.ObjectKeyFromObject(active)}}, requests)
 
 	predicate := nodeMembershipChanged()
-	oldNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{"pool": "a"}}}
 	heartbeat := oldNode.DeepCopy()
 	heartbeat.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}
 	require.False(t, predicate.Update(event.UpdateEvent{ObjectOld: oldNode, ObjectNew: heartbeat}))
 	labelUpdate := oldNode.DeepCopy()
 	labelUpdate.Labels["pool"] = "b"
 	require.True(t, predicate.Update(event.UpdateEvent{ObjectOld: oldNode, ObjectNew: labelUpdate}))
+}
+
+func TestNodeEventsMatchSelectorsAndFailOpenOnInvalidSelector(t *testing.T) {
+	selected := validWarmupForControllerTest("tenant", "selected")
+	selected.Spec.Mode = modelv1alpha1.ModelWarmupModeContinuous
+	selected.Status.Phase = modelv1alpha1.ModelWarmupReady
+	selected.Spec.Targets = append(selected.Spec.Targets, modelv1alpha1.ModelWarmupTarget{
+		NodeSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+			Key: "gpu-type", Operator: metav1.LabelSelectorOpIn, Values: []string{"h100", "a100"},
+		}}},
+	})
+	invalid := validWarmupForControllerTest("tenant", "invalid")
+	invalid.Spec.Targets = []modelv1alpha1.ModelWarmupTarget{{
+		NodeSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+			Key: "gpu-type", Operator: "Invalid",
+		}}},
+	}}
+	scheme := runtime.NewScheme()
+	require.NoError(t, modelv1alpha1.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(selected, invalid).Build()
+	mapNode := enqueueActiveModelWarmups(c)
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-b", Labels: map[string]string{"gpu-type": "h100"}}}
+	invalidRequest := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(invalid)}
+	require.ElementsMatch(t, []ctrl.Request{
+		{NamespacedName: client.ObjectKeyFromObject(selected)},
+		invalidRequest,
+	}, mapNode(context.Background(), node))
+
+	node.Labels["gpu-type"] = "v100"
+	require.Equal(t, []ctrl.Request{invalidRequest}, mapNode(context.Background(), node))
+	require.Empty(t, mapNode(context.Background(), &corev1.Pod{}))
+}
+
+func TestNodeLabelRemovalEnqueuesPreviouslyMatchingWarmup(t *testing.T) {
+	warmup := validWarmupForControllerTest("tenant", "warmup")
+	warmup.Spec.Targets = []modelv1alpha1.ModelWarmupTarget{{
+		NodeSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"gpu-type": "h100"}},
+	}}
+	scheme := runtime.NewScheme()
+	require.NoError(t, modelv1alpha1.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(warmup).Build()
+	oldNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{"gpu-type": "h100"}}}
+	newNode := oldNode.DeepCopy()
+	delete(newNode.Labels, "gpu-type")
+	update := event.UpdateEvent{ObjectOld: oldNode, ObjectNew: newNode}
+	require.True(t, nodeMembershipChanged().Update(update))
+	mapNode := enqueueActiveModelWarmups(c)
+	require.Empty(t, mapNode(context.Background(), newNode))
+
+	queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[ctrl.Request]())
+	defer queue.ShutDown()
+	handler.EnqueueRequestsFromMapFunc(mapNode).Update(context.Background(), update, queue)
+	require.Equal(t, 1, queue.Len())
+	request, shutdown := queue.Get()
+	defer queue.Done(request)
+	require.False(t, shutdown)
+	require.Equal(t, client.ObjectKeyFromObject(warmup), request.NamespacedName)
 }
 
 func TestNamespacePoolEventsEnqueueOnlyContinuousWarmups(t *testing.T) {

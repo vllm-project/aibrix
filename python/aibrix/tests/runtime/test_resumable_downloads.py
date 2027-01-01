@@ -18,6 +18,7 @@ import asyncio
 import os
 import sys
 import types
+from functools import partial
 from typing import List, Optional
 from unittest.mock import MagicMock
 
@@ -635,6 +636,24 @@ def _patch_httpx_client(monkeypatch, responses: List[_FakeStreamResponse]):
 
 
 class TestHTTPAtomicAndResume:
+    @pytest.mark.asyncio
+    async def test_only_read_timeout_is_extended(self, tmp_path, monkeypatch):
+        handler = MagicMock(return_value=httpx.Response(200, content=b"weights"))
+        transport = httpx.MockTransport(handler)
+        monkeypatch.setattr(
+            httpx, "AsyncClient", partial(httpx.AsyncClient, transport=transport)
+        )
+        await HTTPArtifactDownloader().download(
+            "https://example.com/weights.bin", str(tmp_path)
+        )
+        request = handler.call_args.args[0]
+        assert request.extensions["timeout"] == {
+            "connect": 5.0,
+            "read": 15.0,
+            "write": 5.0,
+            "pool": 5.0,
+        }
+
     @pytest.mark.asyncio
     async def test_fresh_download_writes_part_then_renames(self, tmp_path, monkeypatch):
         """Fresh download: uses .part file then renames to final path."""

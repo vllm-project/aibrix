@@ -17,6 +17,7 @@ limitations under the License.
 package prefixcache
 
 import (
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/routeutil"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 	v1 "k8s.io/api/core/v1"
@@ -43,15 +44,21 @@ func keySetFromPodList(podList types.PodList) map[string]struct{} {
 	return nil
 }
 
+// matchPrefix and matchPrefixList score a match with ctx.PrefixMatchScore, a new scorer of the
+// tokens for each lookup: media-weighted tokens are scored by their weights, other tokens by the
+// share of blocks matched. The lookup is scoped by the request's cache_salt. A retained match needs
+// no salt in its identity, as it is only reused for the request it was made for.
 func (p prefixCacheRouter) matchPrefix(ctx *types.RoutingContext, pods []*v1.Pod, tokens []byte, remember bool) (map[string]int, []uint64) {
+	score := ctx.PrefixMatchScore()
 	return matchPrefixWithKeySet(ctx, pods, nil, p.prefixCacheIndexer, ctx.Model, -1, remember, func(ready map[string]struct{}) (map[string]int, []uint64) {
-		return p.prefixCacheIndexer.MatchPrefix(tokens, ctx.Model, ready)
+		return p.prefixCacheIndexer.MatchPrefixScored(tokens, ctx.Model, routeutil.RequestCacheSalt(ctx), ready, score)
 	})
 }
 
 func (p prefixCacheRouter) matchPrefixList(ctx *types.RoutingContext, readyPodList types.PodList, tokens []byte, remember bool) (map[string]int, []uint64) {
+	score := ctx.PrefixMatchScore()
 	return matchPrefixWithKeySet(ctx, readyPodList.All(), keySetFromPodList(readyPodList), p.prefixCacheIndexer, ctx.Model, -1, remember, func(ready map[string]struct{}) (map[string]int, []uint64) {
-		return p.prefixCacheIndexer.MatchPrefix(tokens, ctx.Model, ready)
+		return p.prefixCacheIndexer.MatchPrefixScored(tokens, ctx.Model, routeutil.RequestCacheSalt(ctx), ready, score)
 	})
 }
 
@@ -62,6 +69,10 @@ func (k *kvSyncPrefixCacheRouter) matchPrefix(ctx *types.RoutingContext, pods []
 }
 
 func (k *kvSyncPrefixCacheRouter) matchPrefixList(ctx *types.RoutingContext, readyPodList types.PodList, tokens []byte, model string, loraID int64, remember bool) (map[string]int, []uint64) {
+	if len(tokens) == 0 {
+		// No usable tokens means no cache affinity or speculative prefix credit.
+		return nil, nil
+	}
 	return matchPrefixWithKeySet(ctx, readyPodList.All(), keySetFromPodList(readyPodList), k.syncIndexer, model, loraID, remember, func(ready map[string]struct{}) (map[string]int, []uint64) {
 		return k.syncIndexer.MatchPrefix(model, loraID, tokens, ready)
 	})
@@ -105,7 +116,9 @@ func matchPrefixWithKeySet(ctx *types.RoutingContext, pods []*v1.Pod, cachedKeys
 			}
 			result = prefixMatchCoverageFallback
 		}
-		klog.V(4).InfoS("seeded prefix match fallback", "request_id", ctx.RequestID, "model", ctx.Model, "reason", result, "pods", len(pods))
+		if klog.V(4).Enabled() {
+			klog.V(4).InfoS("seeded prefix match fallback", "request_id", ctx.RequestID, "model", ctx.Model, "reason", result, "pods", len(pods))
+		}
 	}
 
 	ready := cachedKeys

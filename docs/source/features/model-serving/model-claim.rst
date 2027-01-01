@@ -289,8 +289,14 @@ The sample claims:
    * - Field
      - Meaning
    * - ``modelName``
-     - The name clients send as ``model``. Defaults to the claim's name. Give
-       each claim its own model name.
+     - The name clients send as ``model``. Defaults to the claim's name. Each
+       claim in a namespace needs its own model name. If two claims use one
+       name, the claim that already has an engine keeps it. Otherwise the older
+       claim keeps it, unless its ``perGPU`` or ``engineConfig`` is invalid. The
+       other claim stays ``Pending`` with ``Scheduled`` reason
+       ``ModelNameInUse``. The gateway routes by model name across namespaces,
+       so claims in different namespaces that use one name share the requests
+       for it.
    * - ``podSelector``
      - Required. Selects the pool, usually by ``claim.model.aibrix.ai/pool``,
        among the Pods in the claim's namespace.
@@ -312,6 +318,34 @@ The sample claims:
    * - ``engineConfig.args``
      - Engine flags and their values, as strings. An empty string adds a flag
        without a value.
+   * - ``engineConfig.env``
+     - Optional literal string overrides for this engine and its workers. They
+       override the runtime container's defaults for this engine only and are
+       reused after an engine restart or reschedule.
+
+       Use this field after updating the ModelClaim CRD and upgrading both the
+       controller-manager and the runtime in the target warm pool. Names must be
+       non-empty and cannot contain ``=`` or NUL. Values cannot contain NUL.
+       This field accepts up to 24 entries.
+
+       Kubernetes rejects the runtime-managed ``ENABLE_KVCACHED``,
+       ``KVCACHED_AUTOPATCH`` and ``KVCACHED_IPC_NAME`` keys.
+
+       Kubernetes rejects ``CUDA_VISIBLE_DEVICES`` and
+       ``NVIDIA_VISIBLE_DEVICES`` in this field to preserve the pool's device
+       visibility. It also rejects ``VLLM_SERVER_DEV_MODE``, which enables the
+       vLLM sleep and wake endpoints. The runtime defaults
+       ``VLLM_SERVER_DEV_MODE`` to ``1`` when the container does not set it.
+
+       Environment settings such as GPU allocator options can change memory
+       usage. Measure ``perGPU.maximumFootprint`` and ``perGPU.kvFloor`` with
+       the final effective engine configuration, including
+       ``engineConfig.args`` and ``engineConfig.env``. Placement uses these
+       declarations to decide whether the engine fits alongside other models.
+
+       Grant ModelClaim write access only to trusted operators because engine
+       environment variables can affect code loading. Do not use this field for
+       credentials.
    * - ``perGPU.maximumFootprint``
      - Needed for placement. The most GPU memory one instance holds on a GPU
        apart from its KV cache. That covers weights, CUDA graphs, activations
@@ -625,6 +659,21 @@ engine and starts the claim there at once. Otherwise, the claim reads
 cannot move. The engine's ``last_error`` in the runtime snapshot says why it
 crashed.
 
+An engine can also stay off the route without crashing, because it never gets
+ready or its KV limit does not take. The controller gives such an engine 30
+minutes, and it measures that time in two ways. One count starts at the
+engine's last change of state, such as its start, getting ready or a restart,
+as the runtime agent reports it. The other starts when the controller first
+sees the engine off the route. The shorter count decides, so an engine that
+served for hours and then lost its route still gets the full 30 minutes. The
+controller keeps the second count in memory. A restart of the controller starts
+it over, which can only delay a timeout.
+
+When the time is up, the claim reads ``Failed`` and gets an
+``ActivationTimedOut`` Event. The controller then stops the engine and asks
+again until the runtime agent takes the stop. After that, if another Pod has
+room, the controller starts the claim there.
+
 If the runtime agent crashes, its engines keep running. The image restarts the
 agent, which takes the engines back from ``/var/run/aibrix`` with their ports
 unchanged.
@@ -680,6 +729,12 @@ from the deletion to finish the requests in progress, and asks the runtime
 agent to stop it. A sleeping or starting engine is stopped at once. Delete
 claims before their pool, so that the controller can stop their engines.
 
+The runtime sends SIGTERM when engine stopping begins. If the engine process
+or its process group remains alive after 30 seconds, the supervisor attempts
+SIGKILL for that engine's process group. This grace period is separate from the
+controller's drain timeout; it is a signal-escalation threshold, not a guarantee
+of process exit or Claim deletion within a fixed time.
+
 Status
 ------
 
@@ -701,7 +756,8 @@ Status
    * - ``Sleeping``
      - The engine is asleep, and a request wakes it.
    * - ``Failed``
-     - The engine failed permanently (``EngineFailed``), could not be started
+     - The engine failed permanently (``EngineFailed``), did not get on the
+       route in time (``ActivationTimedOut``), could not be started
        (``ActivateFailed``) or is moving to another Pod (``Moving``), or the
        engine arguments are invalid (``InvalidEngineConfig``).
 
@@ -725,6 +781,9 @@ Until then, it gives one of these reasons:
    * - ``WaitingForPlacementTurn``
      - Another feasible claim has an earlier priority/FIFO placement turn for
        the same pool.
+   * - ``ModelNameInUse``
+     - Another claim in the namespace keeps the same ``modelName``. The message
+       names that claim.
 
 The ``Ready`` condition is ``True`` with ``ModelClaimActive`` while the claim
 serves. Otherwise, its reason says what holds the claim back:
@@ -917,6 +976,9 @@ A claim stays ``Activating``
 
       kubectl logs <pod> -c aibrix-runtime
       kubectl exec <pod> -c aibrix-runtime -- curl -s localhost:8080/v1/runtime/snapshot
+
+   If the engine stays off the route past its timeout, the controller stops it,
+   as `Failures`_ explains.
 
 A Pod is turned away because an engine there "answers to no claim"
    The controller cannot tell what such an engine holds on the GPU, so it

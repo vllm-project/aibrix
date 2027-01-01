@@ -120,6 +120,12 @@ class TestUsersAPI:
         app.state.redis_client = None
         return app
 
+    def test_openapi_deprecates_only_rpm(self, app_with_store):
+        schema = app_with_store.openapi()["components"]["schemas"]["User"]
+        fields = schema["properties"]
+        assert fields["rpm"]["deprecated"] is True
+        assert not fields["tpm"].get("deprecated", False)
+
     def test_create_user(self, app_with_store, mock_store):
         """Test creating a new user."""
         client = TestClient(app_with_store)

@@ -1,0 +1,106 @@
+# See README.md for GPU requirements and direct and Gateway smoke tests.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: minimax-music3
+  labels:
+    model.aibrix.ai/name: minimax-music3
+    model.aibrix.ai/port: "8000"
+spec:
+  replicas: 1
+  # Updating the sample can reuse the same GPUs once the old Pod shuts down.
+  strategy:
+    type: Recreate
+  progressDeadlineSeconds: 5400
+  selector:
+    matchLabels:
+      model.aibrix.ai/name: minimax-music3
+      model.aibrix.ai/port: "8000"
+  template:
+    metadata:
+      labels:
+        model.aibrix.ai/name: minimax-music3
+        model.aibrix.ai/port: "8000"
+    spec:
+      containers:
+        - name: sglang-omni
+          image: hongccc/sglang-omni@sha256:d2fbd80ec42c8a6d9dff4b8a4fdbee35d50c5a1b41aa8dc872925da6e0c82f6a
+          command:
+            - sh
+            - -ec
+            - |
+              uv venv /opt/aibrix-omni -p 3.12
+              . /opt/aibrix-omni/bin/activate
+              uv pip install --prerelease=allow "sglang-omni==0.2.0"
+              model_path="$(hf download --quiet "$MODEL_ID" --revision "$MODEL_REVISION")"
+              exec sgl-omni serve \
+                --model-path "$model_path" \
+                --model-name minimax-music3 \
+                --host 0.0.0.0 \
+                --port 8000
+          env:
+            - name: MODEL_ID
+              value: MiniMaxAI/MiniMax-Music3
+            - name: MODEL_REVISION
+              value: "1b525ccb685ae809f33027c51c351eeb5833cf72"
+            - name: HF_HOME
+              value: /models/huggingface
+            - name: UV_CACHE_DIR
+              value: /models/uv-cache
+            - name: XDG_CACHE_HOME
+              value: /models/xdg-cache
+            - name: FLASHINFER_WORKSPACE_BASE
+              value: /models/flashinfer-cache
+          ports:
+            - name: http
+              containerPort: 8000
+          volumeMounts:
+            - name: models
+              mountPath: /models
+            - name: shm
+              mountPath: /dev/shm
+          resources:
+            requests:
+              nvidia.com/gpu: "2"
+            limits:
+              nvidia.com/gpu: "2"
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 360
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+      volumes:
+        - name: models
+          hostPath:
+            path: /root/models
+            type: DirectoryOrCreate
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 32Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: minimax-music3
+spec:
+  selector:
+    model.aibrix.ai/name: minimax-music3
+  ports:
+    - name: serve
+      port: 8000
+      targetPort: http

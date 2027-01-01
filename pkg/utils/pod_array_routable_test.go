@@ -406,3 +406,57 @@ func BenchmarkPodArrayRoutableChurn(b *testing.B) {
 		}
 	}
 }
+
+func TestServingAndEncodersSnapshot(t *testing.T) {
+	a := newReadyPod("a", "10.0.0.1")
+	b := newReadyPod("b", "10.0.0.2")
+	b.Labels = map[string]string{constants.PodRoleLabel: constants.EncoderRole}
+	c := newReadyPod("c", "10.0.0.3")
+	snapshot := &PodArray{Pods: []*v1.Pod{a, b, c}}
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			serving, encoders := snapshot.ServingAndEncoders()
+			if !slices.Equal(serving.All(), []*v1.Pod{a, c}) || !slices.Equal(encoders, []*v1.Pod{b}) {
+				t.Error("partition lost snapshot order")
+				return
+			}
+			again, enc := snapshot.ServingAndEncoders()
+			if again != serving || len(enc) != 1 || &enc[0] != &encoders[0] {
+				t.Error("partition was rebuilt")
+			}
+			if cap(encoders) != 1 || cap(serving.All()) != 2 || len(serving.KeySet()) != 2 ||
+				serving.ByKey()[GeneratePodKey(b.Namespace, b.Name)] != nil {
+				t.Error("serving indexes must exclude encoders and both slices must be clipped")
+			}
+		}()
+	}
+	wg.Wait()
+	if !slices.Equal(snapshot.All(), []*v1.Pod{a, b, c}) {
+		t.Fatal("partition changed the source snapshot")
+	}
+}
+
+func TestServingAndEncodersRefreshOnReplacement(t *testing.T) {
+	reg := NewRegistryWithArrayProvider(func(pods []*v1.Pod) *PodArray {
+		return &PodArray{Pods: pods}
+	})
+	pod := newReadyPod("worker", "10.0.0.1")
+	reg.Store("worker", pod)
+	before := reg.Array().Routable()
+	if serving, enc := before.ServingAndEncoders(); serving != before || enc != nil {
+		t.Fatal("encoder-free snapshot should be reused")
+	}
+	replacement := newReadyPod("worker", "10.0.0.2")
+	replacement.Labels = map[string]string{constants.PodRoleLabel: constants.EncoderRole}
+	reg.Store("worker", replacement)
+	serving, enc := reg.Array().Routable().ServingAndEncoders()
+	if serving.Len() != 0 || len(enc) != 1 || enc[0] != replacement {
+		t.Fatal("new generation retained the old role")
+	}
+	if old, _ := before.ServingAndEncoders(); old.Len() != 1 || old.All()[0] != pod {
+		t.Fatal("replacement changed a snapshot held by an earlier reader")
+	}
+}

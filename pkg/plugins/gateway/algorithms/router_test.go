@@ -18,6 +18,7 @@ package routingalgorithms
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"math"
 	"math/rand"
@@ -29,14 +30,18 @@ import (
 	"testing"
 	"time"
 
+	. "github.com/onsi/ginkgo"
+	. "github.com/onsi/gomega"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/metrics"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/internal/routingtest"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/least"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/prefixcache"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/routeutil"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/vtc"
+	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 	"github.com/vllm-project/aibrix/pkg/utils/prefixcacheindexer"
@@ -46,6 +51,29 @@ import (
 )
 
 const testModelName = "test-model"
+
+// The fixtures live in internal/routingtest so the tests of the least and prefixcache packages
+// can use them too. These aliases keep the test bodies in this package unchanged.
+type po2FakeCache = routingtest.FakeCache
+
+const (
+	po2TestModel = routingtest.TestModel
+	po2Namespace = routingtest.Namespace
+)
+
+var (
+	newPod         = routingtest.NewPod
+	newMockPodList = routingtest.NewMockPodList
+	po2TestPods    = routingtest.TestPods
+	po2PodKey      = routingtest.PodKey
+	newPo2PodList  = routingtest.NewPodListWithPorts
+)
+
+var (
+	sameNamedPod         = routingtest.SameNamedPod
+	defaultNamespaceKeys = routingtest.DefaultNamespaceKeys
+	getReadyPods         = routingtest.ReadyPods
+)
 
 func TestParseMultiRouterConfig(t *testing.T) {
 	tests := []struct {
@@ -658,6 +686,58 @@ func TestScoreAndRankTieBreakReadsTheDecisionSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	assert.Same(t, idle, winner, "the snapshot (5 vs 2) decides, not the later live read")
 	assert.Len(t, c.Batches, 1, "the tie-break must not read the counts again")
+}
+
+// enableKlogV sets klog's verbosity to level for the rest of the test.
+func enableKlogV(t *testing.T, level string) {
+	t.Helper()
+	fs := flag.NewFlagSet("klog-v", flag.ContinueOnError)
+	klog.InitFlags(fs)
+	v := fs.Lookup("v")
+	require.NotNil(t, v)
+	previous := v.Value.String()
+	require.NoError(t, v.Value.Set(level))
+	t.Cleanup(func() { require.NoError(t, v.Value.Set(previous)) })
+}
+
+// TestScoreAndRankDecisionLogReusesTheDecisionCounts: with V(4) on, the decision log used to read
+// each candidate's count on its own, one Redis round trip per pod on every logged request. It
+// must show the counts the decision already read, and otherwise read them all in one batch.
+// FakeCache has no single-pod read, so a per-pod read would also fail the test.
+func TestScoreAndRankDecisionLogReusesTheDecisionCounts(t *testing.T) {
+	enableKlogV(t, "4")
+	podA := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod-a", Namespace: "default"}}
+	podB := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod-b", Namespace: "default"}}
+	pods := []*v1.Pod{podA, podB}
+	newRouter := func(c *po2FakeCache) *multiStrategyRouter {
+		return &multiStrategyRouter{
+			config: &MultiRouterConfig{Items: []RouterItem{{Name: "s1", Coefficient: 1}}},
+			scorers: map[string]types.PodScorer{
+				"s1": &fakeScorer{polarity: types.PolarityMost, scores: map[*v1.Pod]float64{podA: 2, podB: 1}}, // no tie
+			},
+			cache: c,
+		}
+	}
+
+	t.Run("the scorers read the snapshot", func(t *testing.T) {
+		c := &po2FakeCache{Running: map[string]int64{"pod-a": 1, "pod-b": 2}}
+		ctx := &types.RoutingContext{}
+		ctx.StartRunningRequestsSnapshot()
+		defer ctx.StopRunningRequestsSnapshot()
+		_, err := ctx.RunningRequests(pods, c.GetPodsRunningRequests)
+		require.NoError(t, err)
+
+		_, _, err = newRouter(c).scoreAndRank(ctx, wrapper{pods: pods})
+		require.NoError(t, err)
+		assert.Len(t, c.Batches, 1, "the log shows the snapshot and reads nothing more")
+	})
+
+	t.Run("no snapshot", func(t *testing.T) {
+		c := &po2FakeCache{Running: map[string]int64{"pod-a": 1, "pod-b": 2}}
+		_, _, err := newRouter(c).scoreAndRank(&types.RoutingContext{}, wrapper{pods: pods})
+		require.NoError(t, err)
+		assert.Equal(t, [][]string{{"pod-a", "pod-b"}}, c.Batches, "one batched read for every candidate")
+	})
 }
 
 // TestScoreAndRankTieBreakFallsBackToName keeps the deterministic name order when the counts
@@ -1701,7 +1781,7 @@ func TestNoPods(t *testing.T) {
 	assert.Empty(t, targetPodIP, "targetPodIP must be empty")
 	assert.Error(t, err, "no pod has IP")
 
-	r3 := throughputRouter{
+	r3 := &loadBalanceRouter{
 		cache: &c,
 	}
 	targetPodIP, err = r3.Route(requestContext(model), podsFromCache(&c))
@@ -1729,7 +1809,7 @@ func TestWithNoIPPods(t *testing.T) {
 	assert.Empty(t, targetPodIP, "targetPodIP must be empty")
 	assert.Error(t, err, "no pod has IP")
 
-	r3 := throughputRouter{
+	r3 := &loadBalanceRouter{
 		cache: c,
 	}
 	targetPodIP, err = r3.Route(requestContext(model), podsFromCache(c))
@@ -1801,7 +1881,7 @@ func TestWithIPPods(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NotEmpty(t, targetPodIP, "targetPodIP is not empty")
 
-	r3 := throughputRouter{
+	r3 := &loadBalanceRouter{
 		cache: c,
 	}
 	targetPodIP, err = r3.Route(requestContext(model), pods)
@@ -2006,14 +2086,12 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 			"podA": {
 				// least-request wants lower running requests
 				metrics.RealtimeNumRequestsRunning: &metrics.SimpleMetricValue{Value: 10},
-				// throughput wants higher throughput
-				metrics.AvgPromptToksPerReq:     &metrics.SimpleMetricValue{Value: 100},
-				metrics.AvgGenerationToksPerReq: &metrics.SimpleMetricValue{Value: 50},
+				// least-kv-cache wants lower KV-cache usage
+				metrics.KVCacheUsagePerc: &metrics.SimpleMetricValue{Value: 0.5},
 			},
 			"podB": {
-				metrics.RealtimeNumRequestsRunning: &metrics.SimpleMetricValue{Value: 2},  // B is better for least-request
-				metrics.AvgPromptToksPerReq:        &metrics.SimpleMetricValue{Value: 10}, // B is worse for throughput
-				metrics.AvgGenerationToksPerReq:    &metrics.SimpleMetricValue{Value: 5},
+				metrics.RealtimeNumRequestsRunning: &metrics.SimpleMetricValue{Value: 2}, // B is better for least-request
+				metrics.KVCacheUsagePerc:           &metrics.SimpleMetricValue{Value: 0.05},
 			},
 		})
 
@@ -2029,9 +2107,9 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 		return least.NewLeastRequestTopKRouterWithCache(c), nil
 	})
 
-	// Register throughput with the test cache
-	rm.Register(RouterThroughput, func() (types.Router, error) {
-		return throughputRouter{cache: c}, nil
+	// Register least-kv-cache with the test cache
+	rm.Register(RouterLeastKvCache, func() (types.Router, error) {
+		return least.NewLeastKvCacheRouterWithCache(c)
 	})
 
 	// Register session-affinity
@@ -2048,7 +2126,7 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 
 	// 1. E2E Test: Least Request dominates (Weight 10 vs 1)
 	t.Run("E2E_MultiStrategy_LeastRequest_Dominates", func(t *testing.T) {
-		algString := "least-request:10,throughput:1"
+		algString := "least-request:10,least-kv-cache:1"
 		ctx := types.NewRoutingContext(context.Background(), types.RoutingAlgorithm(algString), model, "", "req1", "")
 
 		router, err := rm.Select(ctx)
@@ -2063,14 +2141,14 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 		// podB should win because least-request has weight 10, and podB has 2 requests vs podA's 10.
 		// Normalized scores:
 		// least-request: podA=0.0, podB=1.0. Weight=10
-		// throughput: podA=1.0, podB=0.0. Weight=1
-		// Total: podA = 1, podB = 10 -> podB wins!
+		// least-kv-cache: podA=0.0, podB=1.0. Weight=1
+		// Total: podA = 0, podB = 11 -> podB wins!
 		assert.Contains(t, targetIP, "2.2.2.2")
 	})
 
-	// 2. E2E Test: Throughput dominates (Weight 10 vs 1)
-	t.Run("E2E_MultiStrategy_Throughput_Dominates", func(t *testing.T) {
-		algString := "least-request:1,throughput:10"
+	// 2. E2E Test: least-kv-cache dominates (Weight 10 vs 1)
+	t.Run("E2E_MultiStrategy_LeastKvCache_Dominates", func(t *testing.T) {
+		algString := "least-request:1,least-kv-cache:10"
 		ctx := types.NewRoutingContext(context.Background(), types.RoutingAlgorithm(algString), model, "", "req2", "")
 
 		router, err := rm.Select(ctx)
@@ -2079,8 +2157,8 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 		targetIP, err := router.Route(ctx, pods)
 		assert.NoError(t, err)
 
-		// Throughput now uses types.PolarityLeast (lower accumulated throughput is better)
-		// podB has lower throughput scores than podA (10/5 vs 100/50), so podB is better for throughput.
+		// least-kv-cache uses types.PolarityLeast (lower KV-cache usage is better)
+		// podB uses less KV cache than podA (0.05 vs 0.5), so podB is better for least-kv-cache.
 		// Total: podA = 0, podB = 10 -> podB wins!
 		assert.Contains(t, targetIP, "2.2.2.2")
 	})
@@ -2088,9 +2166,9 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 	// 4. E2E Test: 3 strategies, including one without coefficient (defaults to 1), and one with 0 (ignored)
 	t.Run("E2E_MultiStrategy_Three_Strategies_With_Corner_Cases", func(t *testing.T) {
 		// least-request has no weight (defaults to 1)
-		// throughput has weight 2
+		// least-kv-cache has weight 2
 		// least-latency has weight 0 (should be parsed out and completely ignored)
-		algString := "least-request,throughput:2,least-latency:0"
+		algString := "least-request,least-kv-cache:2,least-latency:0"
 		ctx := types.NewRoutingContext(context.Background(), types.RoutingAlgorithm(algString), model, "", "req4", "")
 
 		router, err := rm.Select(ctx)
@@ -2099,9 +2177,9 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 		targetIP, err := router.Route(ctx, pods)
 		assert.NoError(t, err)
 
-		// The active strategies are least-request (weight 1) and throughput (weight 2)
+		// The active strategies are least-request (weight 1) and least-kv-cache (weight 2)
 		// least-request: podA=0.0, podB=1.0. Weight=1. Score contribution: A=0, B=1
-		// throughput: podA=0.0, podB=1.0. Weight=2. Score contribution: A=0, B=2
+		// least-kv-cache: podA=0.0, podB=1.0. Weight=2. Score contribution: A=0, B=2
 		// Total: podA = 0, podB = 3 -> podB wins
 		assert.Contains(t, targetIP, "2.2.2.2")
 	})
@@ -2163,7 +2241,7 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 	// --- 8. E2E Test: Multi-Strategy vs Single Strategy Comparison Tests ---
 	// Let's demonstrate how multi-strategy provides a more optimal solution than a single strategy.
 
-	// Test 8a: Single Strategy (least-request) fails to consider throughput load
+	// Test 8a: Single Strategy (least-request) fails to consider KV-cache usage
 	t.Run("E2E_SingleStrategy_LeastRequest_Only", func(t *testing.T) {
 		algString := "least-request"
 		ctx := types.NewRoutingContext(context.Background(), types.RoutingAlgorithm(algString), model, "test request", "req8a", "")
@@ -2179,9 +2257,9 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 		assert.Contains(t, targetIP, "2.2.2.2")
 	})
 
-	// Test 8b: Single Strategy (throughput) fails to consider current active requests
-	t.Run("E2E_SingleStrategy_Throughput_Only", func(t *testing.T) {
-		algString := "throughput"
+	// Test 8b: Single Strategy (least-kv-cache) fails to consider current active requests
+	t.Run("E2E_SingleStrategy_LeastKvCache_Only", func(t *testing.T) {
+		algString := "least-kv-cache"
 		ctx := types.NewRoutingContext(context.Background(), types.RoutingAlgorithm(algString), model, "test request", "req8b", "")
 
 		router, err := rm.Select(ctx)
@@ -2190,7 +2268,7 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 		targetIP, err := router.Route(ctx, pods)
 		assert.NoError(t, err)
 
-		assert.Contains(t, targetIP, "2.2.2.2") // Throughput is polarity least: Pod B is best
+		assert.Contains(t, targetIP, "2.2.2.2") // least-kv-cache is polarity least: Pod B is best
 	})
 
 	// Let's modify the metrics temporarily to create a scenario where single strategies disagree,
@@ -2211,25 +2289,21 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 		model,
 		map[string]map[string]metrics.MetricValue{
 			"podA": {
-				// Very low active requests, but historically massive throughput (very tired/hot)
+				// Very low active requests, but a nearly full KV cache
 				metrics.RealtimeNumRequestsRunning: &metrics.SimpleMetricValue{Value: 1},
-				metrics.AvgPromptToksPerReq:        &metrics.SimpleMetricValue{Value: 500},
-				metrics.AvgGenerationToksPerReq:    &metrics.SimpleMetricValue{Value: 500},
-				// throughput score = 1500 (Worst for throughput, best for least-request)
+				metrics.KVCacheUsagePerc:           &metrics.SimpleMetricValue{Value: 0.9},
+				// Worst for least-kv-cache, best for least-request
 			},
 			"podB": {
-				// Historically barely used, but currently slammed with requests
+				// KV cache barely used, but currently slammed with requests
 				metrics.RealtimeNumRequestsRunning: &metrics.SimpleMetricValue{Value: 50}, // Worst
-				metrics.AvgPromptToksPerReq:        &metrics.SimpleMetricValue{Value: 5},
-				metrics.AvgGenerationToksPerReq:    &metrics.SimpleMetricValue{Value: 5},
-				// throughput score = 15 (Best for throughput, worst for least-request)
+				metrics.KVCacheUsagePerc:           &metrics.SimpleMetricValue{Value: 0.05},
+				// Best for least-kv-cache, worst for least-request
 			},
 			"podC": {
-				// The "Sweet Spot": Medium active requests, medium historical throughput
+				// The "Sweet Spot": Medium active requests, low KV-cache usage
 				metrics.RealtimeNumRequestsRunning: &metrics.SimpleMetricValue{Value: 10}, // Medium
-				metrics.AvgPromptToksPerReq:        &metrics.SimpleMetricValue{Value: 50},
-				metrics.AvgGenerationToksPerReq:    &metrics.SimpleMetricValue{Value: 50},
-				// throughput score = 150 (Medium)
+				metrics.KVCacheUsagePerc:           &metrics.SimpleMetricValue{Value: 0.13},
 			},
 		})
 	pods3 := podsFromCache(c3)
@@ -2237,10 +2311,10 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 	// Update router manager with the new 3-pod cache
 	rm3 := NewRouterManager()
 	rm3.Register(RouterLeastRequest, func() (types.Router, error) { return least.NewLeastRequestTopKRouterWithCache(c3), nil })
-	rm3.Register(RouterThroughput, func() (types.Router, error) { return throughputRouter{cache: c3}, nil })
+	rm3.Register(RouterLeastKvCache, func() (types.Router, error) { return least.NewLeastKvCacheRouterWithCache(c3) })
 	rm3.Init()
 
-	// Test 8c: Single Strategy (least-request) picks Pod A, ignoring that A is historically overloaded
+	// Test 8c: Single Strategy (least-request) picks Pod A, ignoring that A's KV cache is nearly full
 	t.Run("E2E_Comparison_Single_LeastRequest", func(t *testing.T) {
 		ctx := types.NewRoutingContext(context.Background(), "least-request", model, "", "req8c", "")
 		router, _ := rm3.Select(ctx)
@@ -2248,29 +2322,29 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 		assert.Contains(t, targetIP, "1.1.1.1") // Picks Pod A
 	})
 
-	// Test 8d: Single Strategy (throughput) picks Pod B (historically least loaded)
-	t.Run("E2E_Comparison_Single_Throughput", func(t *testing.T) {
-		ctx := types.NewRoutingContext(context.Background(), "throughput", model, "", "req8d", "")
+	// Test 8d: Single Strategy (least-kv-cache) picks Pod B (least KV cache used)
+	t.Run("E2E_Comparison_Single_LeastKvCache", func(t *testing.T) {
+		ctx := types.NewRoutingContext(context.Background(), "least-kv-cache", model, "", "req8d", "")
 		router, _ := rm3.Select(ctx)
 		targetIP, _ := router.Route(ctx, pods3)
 		assert.Contains(t, targetIP, "2.2.2.2") // Picks Pod B
 	})
 
-	// Test 8e: Multi-Strategy (least-request:1, throughput:1) finds the balanced Pod C
+	// Test 8e: Multi-Strategy (least-request:1, least-kv-cache:1) finds the balanced Pod C
 	t.Run("E2E_Comparison_MultiStrategy_Balanced", func(t *testing.T) {
 		// By combining both with equal weight, the router avoids the extremes and picks Pod C
-		ctx := types.NewRoutingContext(context.Background(), "least-request:1,throughput:1", model, "", "req8e", "")
+		ctx := types.NewRoutingContext(context.Background(), "least-request:1,least-kv-cache:1", model, "", "req8e", "")
 		router, _ := rm3.Select(ctx)
 		targetIP, _ := router.Route(ctx, pods3)
 
 		assert.Contains(t, targetIP, "3.3.3.3")
 	})
 
-	// 9. E2E Test: Reviewer's Benchmark Scenario (prefix-cache:0.75, least-request:0.125, throughput:0.125)
-	// Converted to integer coefficients (x8): prefix-cache:6, least-request:1, throughput:1
-	// If the user omits `:1` it uses default weight 1, so the config is `prefix-cache:6,least-request,throughput`
+	// 9. E2E Test: Reviewer's Benchmark Scenario (prefix-cache:0.75, least-request:0.125, least-kv-cache:0.125)
+	// Converted to integer coefficients (x8): prefix-cache:6, least-request:1, least-kv-cache:1
+	// If the user omits `:1` it uses default weight 1, so the config is `prefix-cache:6,least-request,least-kv-cache`
 	t.Run("E2E_MultiStrategy_Reviewer_Benchmark_Simulation", func(t *testing.T) {
-		algString := "prefix-cache:6,least-request,throughput"
+		algString := "prefix-cache:6,least-request,least-kv-cache"
 		ctx := types.NewRoutingContext(context.Background(), types.RoutingAlgorithm(algString), model, "another request", "req8", "")
 
 		router, err := rm.Select(ctx)
@@ -2285,8 +2359,8 @@ func TestE2EMultiStrategyRouting(t *testing.T) {
 		// 2. least-request (weight 1): Pod A=10, Pod B=2. (types.PolarityLeast). Max=10, Min=2.
 		//    Pod A: (10-10)/8 = 0.0. Pod B: (10-2)/8 = 1.0.
 		//    Weighted: A = 0.0, B = 1.0
-		// 3. throughput (weight 1): Pod A=250, Pod B=25. (types.PolarityLeast). Max=250, Min=25.
-		//    Pod A: (250-250)/225 = 0.0. Pod B: (250-25)/225 = 1.0.
+		// 3. least-kv-cache (weight 1): Pod A=0.5, Pod B=0.05. (types.PolarityLeast). Max=0.5, Min=0.05.
+		//    Pod A: (0.5-0.5)/0.45 = 0.0. Pod B: (0.5-0.05)/0.45 = 1.0.
 		//    Weighted: A = 0.0, B = 1.0
 		//
 		// Total score A: 6.0 + 0.0 + 0.0 = 6.0
@@ -2344,4 +2418,479 @@ func TestAutoBlendPackageWeightsReadZeroFromEnv(t *testing.T) {
 	)
 	out, err := cmd.CombinedOutput()
 	assert.NoError(t, err, "child test failed:\n%s", out)
+}
+
+// erroringScorer is a PodScorer whose ScoreAll always fails.
+type erroringScorer struct{ fakeScoreableRouter }
+
+func (e *erroringScorer) ScoreAll(*types.RoutingContext, types.PodList) ([]float64, []bool, error) {
+	return nil, nil, fmt.Errorf("scorer unavailable")
+}
+
+// A strategy whose ScoreAll fails must drop out of the blend for that request, not fail the
+// request: the remaining strategies decide, however heavily the failed one is weighted.
+func TestScoreAndRankIgnoresFailingStrategy(t *testing.T) {
+	podA := newPod("pod-a", "10.0.0.1", true, nil)
+	podB := newPod("pod-b", "10.0.0.2", true, nil)
+	m := &multiStrategyRouter{
+		config: &MultiRouterConfig{Items: []RouterItem{{Name: "good", Coefficient: 1}, {Name: "bad", Coefficient: 5}}},
+		scorers: map[string]types.PodScorer{
+			"good": &fakeScorer{scores: map[*v1.Pod]float64{podA: 1, podB: 0}, polarity: types.PolarityMost},
+			"bad":  &erroringScorer{},
+		},
+	}
+	ctx := types.NewRoutingContext(context.Background(), "good:1,bad:5", testModelName, "", "req-failing-strategy", "")
+
+	winner, scores, err := m.scoreAndRank(ctx, wrapper{pods: []*v1.Pod{podA, podB}})
+	require.NoError(t, err)
+	assert.Same(t, podA, winner)
+	assert.InDelta(t, 1.0/6.0, scores[podA], 1e-9, "only the working strategy's share of the weight counts")
+	assert.Zero(t, scores[podB])
+}
+
+func TestMultiStrategyRouterRejectsZeroTotalWeight(t *testing.T) {
+	podA := newPod("pod-a", "10.0.0.1", true, nil)
+	podB := newPod("pod-b", "10.0.0.2", true, nil)
+	m := &multiStrategyRouter{
+		config:  &MultiRouterConfig{Items: []RouterItem{{Name: "s", Coefficient: 0}}},
+		scorers: map[string]types.PodScorer{"s": &fakeScorer{polarity: types.PolarityMost}},
+	}
+	ctx := types.NewRoutingContext(context.Background(), "s:0", testModelName, "", "req-zero-weight", "")
+
+	_, _, err := m.scoreAndRank(ctx, wrapper{pods: []*v1.Pod{podA, podB}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "total weight")
+
+	_, err = m.Route(ctx, wrapper{pods: []*v1.Pod{podA, podB}})
+	require.Error(t, err, "Route must surface the ranking error instead of picking a pod")
+
+	_, err = m.Route(ctx, wrapper{})
+	require.EqualError(t, err, "empty pod list")
+}
+
+func TestNewMultiStrategyRouterRejectsUnregisteredStrategy(t *testing.T) {
+	rm := NewRouterManager()
+	cfg := &MultiRouterConfig{Items: []RouterItem{{Name: "not-registered", Coefficient: 1}}}
+	ctx := types.NewRoutingContext(context.Background(), "not-registered", testModelName, "", "req-unregistered", "")
+
+	_, err := newMultiStrategyRouter(cfg, rm, ctx)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not registered")
+}
+
+// tryAutoBlend must route the primary alone, and remember that only once, when the blended
+// configuration cannot be built.
+func TestTryAutoBlendSkipsUnusableBlends(t *testing.T) {
+	ctx := types.NewRoutingContext(context.Background(), "primary", testModelName, "", "req-blend", "")
+	primaryCfg := &MultiRouterConfig{Items: []RouterItem{{Name: "primary", Coefficient: 1}}}
+
+	t.Run("blend collapses to one strategy", func(t *testing.T) {
+		rm := NewRouterManager()
+		router, ok := rm.tryAutoBlend(ctx, "primary", primaryCfg, "primary")
+		assert.False(t, ok)
+		assert.Nil(t, router)
+		assert.Contains(t, rm.unblendableLogged, "primary")
+	})
+	t.Run("blend does not parse", func(t *testing.T) {
+		rm := NewRouterManager()
+		_, ok := rm.tryAutoBlend(ctx, "primary", primaryCfg, "primary:abc,load-balance")
+		assert.False(t, ok)
+		assert.Contains(t, rm.unblendableLogged, "primary")
+	})
+	t.Run("blend strategy not registered", func(t *testing.T) {
+		rm := NewRouterManager()
+		rm.RegisterProvider("primary", func(*types.RoutingContext) (types.Router, error) {
+			return &fakeScoreableRouter{fakeScorer: fakeScorer{polarity: types.PolarityMost}}, nil
+		})
+		_, ok := rm.tryAutoBlend(ctx, "primary", primaryCfg, "primary,load-balance")
+		assert.False(t, ok)
+		assert.Contains(t, rm.unblendableLogged, "primary")
+	})
+	t.Run("primary provider is nil", func(t *testing.T) {
+		rm := NewRouterManager()
+		rm.RegisterProvider("primary", nil)
+		registerBlendScorers(rm)
+		_, ok := rm.tryAutoBlend(ctx, "primary", primaryCfg, "primary,load-balance")
+		assert.False(t, ok)
+		assert.Contains(t, rm.unblendableLogged, "primary", "a nil provider is a permanent skip")
+	})
+}
+
+func TestLookupRejectsUnknownOrUninitializedStrategy(t *testing.T) {
+	rm := NewRouterManager()
+	_, err := rm.Lookup("never-registered")
+	require.Error(t, err)
+
+	rm.RegisterProvider("failed-init", nil)
+	_, err = rm.Lookup("failed-init")
+	require.Error(t, err, "a strategy whose construction failed must not be looked up")
+}
+
+// fakeFallbackRouter records the fallback a manager hands it.
+type fakeFallbackRouter struct {
+	fakeScoreableRouter
+	fallback types.RoutingAlgorithm
+	provider types.RouterProviderFunc
+}
+
+func (f *fakeFallbackRouter) SetFallback(fallback types.RoutingAlgorithm, provider types.RouterProviderFunc) {
+	f.fallback, f.provider = fallback, provider
+}
+
+func TestRouterManagerSetFallbackErrors(t *testing.T) {
+	t.Run("router does not support fallback", func(t *testing.T) {
+		rm := NewRouterManager()
+		rm.routerDoneInit()
+		assert.ErrorIs(t, rm.SetFallback(&fakeScoreableRouter{}, RouterLeastRequest), ErrFallbackNotSupported)
+	})
+	t.Run("fallback not registered", func(t *testing.T) {
+		rm := NewRouterManager()
+		rm.routerDoneInit()
+		r := &fakeFallbackRouter{}
+		assert.ErrorIs(t, rm.SetFallback(r, RouterLeastRequest), ErrFallbackNotRegistered)
+		assert.Empty(t, r.fallback)
+	})
+	t.Run("initialization never finished", func(t *testing.T) {
+		rm := NewRouterManager()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Nanosecond)
+		t.Cleanup(cancel)
+		rm.routerInited = ctx
+		<-ctx.Done()
+		err := rm.SetFallback(&fakeFallbackRouter{}, RouterLeastRequest)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "did not initialized")
+	})
+	t.Run("registered fallback is wired", func(t *testing.T) {
+		rm := NewRouterManager()
+		rm.RegisterProvider(RouterLeastRequest, func(*types.RoutingContext) (types.Router, error) {
+			return &fakeScoreableRouter{}, nil
+		})
+		rm.routerDoneInit()
+		r := &fakeFallbackRouter{}
+		require.NoError(t, rm.SetFallback(r, RouterLeastRequest))
+		assert.Equal(t, RouterLeastRequest, r.fallback)
+		assert.NotNil(t, r.provider)
+	})
+}
+
+// Concurrent first requests for the same multi-strategy string must all share one router, so
+// per-router state (a strategy's own bookkeeping) is not split across copies.
+func TestGetOrCreateMultiStrategyRouterIsSharedUnderConcurrency(t *testing.T) {
+	rm := NewRouterManager()
+	for _, name := range []types.RoutingAlgorithm{"conc-s1", "conc-s2"} {
+		rm.RegisterProvider(name, func(*types.RoutingContext) (types.Router, error) {
+			return &fakeScoreableRouter{fakeScorer: fakeScorer{polarity: types.PolarityMost}}, nil
+		})
+	}
+	const algStr = "conc-s1,conc-s2"
+	cfg, err := ParseMultiRouterConfig(algStr)
+	require.NoError(t, err)
+
+	const callers = 16
+	routers := make([]*multiStrategyRouter, callers)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			ctx := types.NewRoutingContext(context.Background(), algStr, testModelName, "", fmt.Sprintf("req-conc-%d", i), "")
+			r, err := rm.getOrCreateMultiStrategyRouter(algStr, cfg, ctx)
+			assert.NoError(t, err)
+			routers[i] = r
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i := 1; i < callers; i++ {
+		assert.Same(t, routers[0], routers[i])
+	}
+}
+
+func TestRoutingAlgorithms(t *testing.T) {
+	RegisterFailHandler(Fail)
+	RunSpecs(t, "RoutingAlgorithms Suite")
+}
+
+type externalAdapterTestCache struct {
+	cache.Cache
+}
+
+func (*externalAdapterTestCache) RegisterRequestTracker(cache.RequestTracker) {}
+
+func TestExternalRouterInitializationValidatesFallback(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		fallback  types.RoutingAlgorithm
+		exclusive bool
+	}{
+		{name: "missing", fallback: "missing-router"},
+		{name: "pd", fallback: RouterPD, exclusive: true},
+		{name: "slo", fallback: RouterSLOPackLoad, exclusive: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(EnvExternalRouterEndpoint, "http://router.default.svc/v1alpha1/select")
+			t.Setenv(EnvExternalRouterPolicyMode, "Advisory")
+			t.Setenv(EnvExternalRouterFailureMode, "FailClosed")
+			t.Setenv(EnvExternalRouterFallback, string(tt.fallback))
+			manager := NewRouterManagerWithCache(&externalAdapterTestCache{})
+			manager.Init()
+			initErr := manager.InitializationError(RouterExternal)
+			require.Error(t, initErr)
+			if tt.exclusive {
+				require.ErrorContains(t, initErr, "exclusive")
+			}
+			_, valid := manager.Validate(string(RouterExternal))
+			require.False(t, valid)
+		})
+	}
+}
+
+// least-gpu-cache is a deprecated alias for least-kv-cache: the name must stay registered (existing
+// routing-strategy headers and config profiles pass it) but must resolve to the kv-cache router,
+// wired to the same cache the manager was built with.
+func TestLeastGpuCache_IsAliasForLeastKvCache(t *testing.T) {
+	t.Run("default manager registers the alias", func(t *testing.T) {
+		defaultRM.routerMu.RLock()
+		defer defaultRM.routerMu.RUnlock()
+		assert.Contains(t, defaultRM.routerConstructor, RouterLeastGpuCache)
+	})
+
+	t.Run("isolated manager resolves it to the kv-cache router on its own cache", func(t *testing.T) {
+		pods := []*v1.Pod{newPod("p1", "1.1.1.1", true, nil)}
+		c := cache.NewWithPodsModelMetricsForTest(pods, "m1", map[string]map[string]metrics.MetricValue{})
+		rm := NewRouterManagerWithCache(c)
+		rm.Init()
+
+		_, valid := rm.Validate(string(RouterLeastGpuCache))
+		assert.True(t, valid, "least-gpu-cache must stay a valid routing strategy")
+
+		router, err := rm.Lookup(RouterLeastGpuCache)
+		require.NoError(t, err)
+		// The router type is unexported by package least, so compare against what least-kv-cache
+		// itself builds on the same cache: same dynamic type and same cache handle.
+		want, err := least.NewLeastKvCacheRouterWithCache(c)
+		require.NoError(t, err)
+		assert.Equal(t, reflect.TypeOf(want), reflect.TypeOf(router), "least-gpu-cache must resolve to the kv-cache router")
+		assert.Equal(t, want, router)
+	})
+}
+
+// Through the alias, routing follows kv_cache_usage_perc, not the legacy gpu_cache_usage_perc the
+// removed router scored: the two metrics disagree here, and the pod with the lower KV usage wins.
+func TestLeastGpuCache_AliasRoutesByKvCacheUsage(t *testing.T) {
+	pods := []*v1.Pod{
+		newPod("p1", "1.1.1.1", true, map[string]string{"model.aibrix.ai/port": "8000"}),
+		newPod("p2", "2.2.2.2", true, map[string]string{"model.aibrix.ai/port": "8000"}),
+	}
+	c := cache.NewWithPodsModelMetricsForTest(pods, "m1", map[string]map[string]metrics.MetricValue{
+		"p1": {
+			metrics.KVCacheUsagePerc:  &metrics.SimpleMetricValue{Value: 0.9},
+			metrics.GPUCacheUsagePerc: &metrics.SimpleMetricValue{Value: 0.1},
+		},
+		"p2": {
+			metrics.KVCacheUsagePerc:  &metrics.SimpleMetricValue{Value: 0.1},
+			metrics.GPUCacheUsagePerc: &metrics.SimpleMetricValue{Value: 0.9},
+		},
+	})
+	rm := NewRouterManagerWithCache(c)
+	rm.Init()
+	router, err := rm.Lookup(RouterLeastGpuCache)
+	require.NoError(t, err)
+
+	for i := 0; i < 20; i++ {
+		ctx := types.NewRoutingContext(context.Background(), RouterLeastGpuCache, "m1", "message", "req-alias", "user")
+		address, err := router.Route(ctx, podsFromCache(c))
+		require.NoError(t, err)
+		assert.Equal(t, "2.2.2.2:8000", address)
+	}
+}
+
+// least-request is a deprecated alias for least-request-top-k: the name must stay registered
+// (existing routing-strategy headers and config profiles pass it) but must resolve to the top-k
+// router, wired to the same cache the manager was built with.
+func TestLeastRequest_IsAliasForLeastRequestTopK(t *testing.T) {
+	t.Run("default manager registers the alias", func(t *testing.T) {
+		defaultRM.routerMu.RLock()
+		defer defaultRM.routerMu.RUnlock()
+		assert.Contains(t, defaultRM.routerConstructor, RouterLeastRequest)
+	})
+
+	t.Run("isolated manager resolves it to the top-k router on its own cache", func(t *testing.T) {
+		pods := []*v1.Pod{newPod("p1", "1.1.1.1", true, nil)}
+		c := cache.NewWithPodsMetricsForTest(pods, po2TestModel, map[string]map[string]metrics.MetricValue{})
+		rm := NewRouterManagerWithCache(c)
+		rm.Init()
+
+		_, valid := rm.Validate(string(RouterLeastRequest))
+		assert.True(t, valid, "least-request must stay a valid routing strategy")
+
+		router, err := rm.Lookup(RouterLeastRequest)
+		require.NoError(t, err)
+		topK, ok := router.(*least.LeastRequestTopKRouter)
+		require.True(t, ok, "least-request must resolve to *LeastRequestTopKRouter, got %T", router)
+		assert.Same(t, c, topK.Cache())
+	})
+}
+
+// Through the alias, a request must still avoid a pod that is far busier than the rest of the fleet:
+// only the least-loaded pods within the top-k/epsilon window (default K=5, epsilon=4) are eligible,
+// so p4 never wins.
+func TestLeastRequest_AliasNeverPicksHeavilyLoadedPod(t *testing.T) {
+	pods := []*v1.Pod{
+		newPod("p1", "1.1.1.1", true, nil),
+		newPod("p2", "2.2.2.2", true, nil),
+		newPod("p3", "3.3.3.3", true, nil),
+		newPod("p4", "4.4.4.4", true, nil),
+	}
+	c := cache.NewWithPodsMetricsForTest(pods, po2TestModel, map[string]map[string]metrics.MetricValue{
+		"p1": {metrics.RealtimeNumRequestsRunning: &metrics.SimpleMetricValue{Value: 1}},
+		"p2": {metrics.RealtimeNumRequestsRunning: &metrics.SimpleMetricValue{Value: 2}},
+		"p3": {metrics.RealtimeNumRequestsRunning: &metrics.SimpleMetricValue{Value: 3}},
+		"p4": {metrics.RealtimeNumRequestsRunning: &metrics.SimpleMetricValue{Value: 9}},
+	})
+	rm := NewRouterManagerWithCache(c)
+	rm.Init()
+	router, err := rm.Lookup(RouterLeastRequest)
+	require.NoError(t, err)
+
+	for i := 0; i < 100; i++ {
+		ctx := types.NewRoutingContext(context.Background(), RouterLeastRequest, po2TestModel, "hello", "req-alias", "")
+		address, err := router.Route(ctx, podsFromCache(c))
+		require.NoError(t, err)
+		assert.Contains(t, []string{"1.1.1.1:8000", "2.2.2.2:8000", "3.3.3.3:8000"}, address)
+	}
+}
+
+// TestLeastRequestSelection_SameNamedPodsInTwoNamespaces checks that the least-loaded pod
+// is resolved by pod key, so the selected pod is the one whose count was lowest.
+func TestLeastRequestSelection_SameNamedPodsInTwoNamespaces(t *testing.T) {
+	teamA := sameNamedPod("team-a", "10.0.0.1")
+	teamB := sameNamedPod("team-b", "10.0.0.2")
+	pods := []*v1.Pod{teamB, teamA}
+	counts := map[string]int{"team-a/worker-0": 0, "team-b/worker-0": 20}
+
+	selected := routeutil.SelectTargetPodWithLeastRequestCountFromCounts(counts, pods)
+	require.NotNil(t, selected)
+	assert.Equal(t, "team-a", selected.Namespace)
+
+	leastPods, _, _, imbalanced := getTargetPodListOnLoadImbalance(counts, pods, 2, 8)
+	require.True(t, imbalanced)
+	require.Len(t, leastPods, 1)
+	assert.Equal(t, "team-a", leastPods[0].Namespace)
+}
+
+func TestLeastRequestSelection_MaxCountIsSelectable(t *testing.T) {
+	pod := sameNamedPod("team-a", "10.0.0.1")
+	counts := map[string]int{"team-a/worker-0": math.MaxInt}
+
+	selected := routeutil.SelectTargetPodWithLeastRequestCountFromCounts(counts, []*v1.Pod{pod})
+	require.Same(t, pod, selected)
+}
+
+// blendVideoRequest seeds a prefix-cache router so pods[0] holds a video request and pods[1] the
+// same text with another video from the same host, then blends prefix-cache with a load scorer
+// for a new question about pods[0]'s video. weightVideo 0 matches the video as text. It returns
+// the winner, each pod's raw prefix score and each pod's blended score.
+func blendVideoRequest(t *testing.T, pods []*v1.Pod, load map[*v1.Pod]float64, prefixWeight, loadWeight int, weightVideo float64) (*v1.Pod, map[string]float64, map[string]float64) {
+	t.Helper()
+	body := func(video, question string) []byte {
+		return []byte(`{"model":"m1","messages":[{"role":"system","content":"You are a video assistant."},` +
+			`{"role":"user","content":[{"type":"video_url","video_url":{"url":"https://cdn.example.com/videos/` + video + `.mp4"}},` +
+			`{"type":"text","text":"` + question + `"}]}]}`)
+	}
+	cfg := util.DefaultPromptTextConfig()
+	cfg.MediaPartWeights = map[string]float64{"video_url": weightVideo}
+	builder := util.NewPromptTextBuilder(cfg)
+	newCtx := func(id string, b []byte) *types.RoutingContext {
+		p := builder.Build(id, b)
+		ctx := types.NewRoutingContext(context.Background(), RouterPrefixCache, "m1", p.Plain, id, "")
+		ctx.PrefixMatchText = p.Key
+		ctx.SetPrefixMedia(p.Media)
+		return ctx
+	}
+
+	c := cache.NewWithPodsMetricsForTest(pods, "m1", map[string]map[string]metrics.MetricValue{})
+	router, err := prefixcache.NewPrefixCacheRouterWithOptions(c, prefixcacheindexer.NewPrefixHashTable())
+	require.NoError(t, err)
+	_, err = router.Route(newCtx("seed-a", body("rabbit-4f1c", "Summarize the clip.")), routingtest.NewMockPodList(pods[:1], nil))
+	require.NoError(t, err)
+	_, err = router.Route(newCtx("seed-b", body("rabbit-9d27", "Summarize the clip.")), routingtest.NewMockPodList(pods[1:2], nil))
+	require.NoError(t, err)
+
+	m := &multiStrategyRouter{
+		config: &MultiRouterConfig{Items: []RouterItem{{Name: "prefix-cache", Coefficient: prefixWeight}, {Name: "load", Coefficient: loadWeight}}},
+		scorers: map[string]types.PodScorer{
+			"prefix-cache": router.(types.PodScorer),
+			"load":         &fakeScorer{scores: load, polarity: types.PolarityLeast},
+		},
+	}
+	probe := newCtx("probe", body("rabbit-4f1c", "What happens at the end?"))
+	prefixScores, _, err := router.(types.PodScorer).ScoreAll(probe, routingtest.NewMockPodList(pods, nil))
+	require.NoError(t, err)
+	top, blended, err := m.scoreAndRank(probe, routingtest.NewMockPodList(pods, nil))
+	require.NoError(t, err)
+	prefix := make(map[string]float64, len(pods))
+	final := make(map[string]float64, len(pods))
+	for i, pod := range pods {
+		prefix[pod.Name] = prefixScores[i]
+		final[pod.Name] = blended[pod]
+	}
+	return top, prefix, final
+}
+
+// TestMultiStrategy_PrefixCacheMediaWeighting blends prefix-cache with a load scorer over three
+// pods and shows that media weighting changes the winner, though the blend min-max normalizes
+// the prefix score. Pod A served the request's video, pod B another video from the same host
+// after the same text, pod C nothing. Matched as text, B's shared URL host makes it nearly as
+// good a match as A, and B's lighter load wins. With the video weighted, B earns nothing for a
+// partial URL and A's matched video outweighs the load.
+func TestMultiStrategy_PrefixCacheMediaWeighting(t *testing.T) {
+	pods := routingtest.TestPods("pod-a", "pod-b", "pod-c")
+	podA, podB, podC := pods[0], pods[1], pods[2]
+	// Running requests: A is busier than B, C busiest.
+	load := map[*v1.Pod]float64{podA: 6, podB: 0, podC: 10}
+
+	// As text: A 81, B 73 (B shares "https://cdn.example.com/videos/rabbit-"), C 0. Normalized,
+	// A 1.0 and B 0.9; with load (A 0.4, B 1.0, C 0) B wins, 0.95 to 0.70.
+	plainTop, plain, _ := blendVideoRequest(t, pods, load, 1, 1, 0)
+	assert.Equal(t, podB.Name, plainTop.Name)
+	assert.Greater(t, plain[podB.Name], 0.8*plain[podA.Name], "as text, the shared URL host earns B most of A's score")
+
+	// Weighted: A 91, B 16 (the text before the video only), C 0. Normalized, A 1.0 and B 0.18;
+	// A wins, 0.70 to 0.59.
+	weightedTop, weighted, _ := blendVideoRequest(t, pods, load, 1, 1, 0.75)
+	assert.Equal(t, podA.Name, weightedTop.Name)
+	assert.Greater(t, weighted[podA.Name], plain[podA.Name], "the matched video counts for 75%")
+	assert.Less(t, weighted[podB.Name], 0.25*weighted[podA.Name], "a partial URL earns no media credit")
+	assert.Zero(t, weighted[podC.Name])
+}
+
+// TestMultiStrategy_PrefixCacheMediaWeighting_TwoPods documents a limit of the blend's min-max
+// normalization: with two pods it maps any two different prefix scores to 1 and 0, so how much
+// better the holder's match is does not reach the blend. Weighting the video moves B's prefix
+// score from most of A's to a sixth of it, yet the blended scores do not change. Only the order
+// of the prefix scores counts here; an absolute prefix score would let the gap count.
+func TestMultiStrategy_PrefixCacheMediaWeighting_TwoPods(t *testing.T) {
+	pods := routingtest.TestPods("pod-a", "pod-b")
+	podA, podB := pods[0], pods[1]
+	load := map[*v1.Pod]float64{podA: 6, podB: 0} // A is busier
+
+	plainTop, plain, plainFinal := blendVideoRequest(t, pods, load, 2, 1, 0)
+	weightedTop, weighted, weightedFinal := blendVideoRequest(t, pods, load, 2, 1, 0.75)
+
+	// The prefix scores differ a lot: B 73 of A's 81 as text, 16 of A's 91 weighted.
+	assert.Greater(t, plain[podB.Name], 0.8*plain[podA.Name])
+	assert.Less(t, weighted[podB.Name], 0.25*weighted[podA.Name])
+	// The blend does not see it: A normalizes to 1 and B to 0 both times, so A wins with 2/3 and
+	// B gets 1/3, from load alone.
+	assert.Equal(t, podA.Name, plainTop.Name)
+	assert.Equal(t, podA.Name, weightedTop.Name)
+	for _, pod := range pods {
+		assert.InDelta(t, plainFinal[pod.Name], weightedFinal[pod.Name], 1e-9, "pod %s", pod.Name)
+	}
+	assert.InDelta(t, 2.0/3, weightedFinal[podA.Name], 1e-9)
+	assert.InDelta(t, 1.0/3, weightedFinal[podB.Name], 1e-9)
 }

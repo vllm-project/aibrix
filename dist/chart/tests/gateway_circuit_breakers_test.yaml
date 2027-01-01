@@ -15,13 +15,13 @@ tests:
       value: EnvoyPatchPolicy
     asserts:
       - equal:
-          path: spec.jsonPatches[1].operation.value.circuit_breakers.thresholds[0].track_remaining
+          path: spec.jsonPatches[3].operation.value.circuit_breakers.thresholds[0].track_remaining
           value: true
       - equal:
-          path: spec.jsonPatches[2].type
+          path: spec.jsonPatches[4].type
           value: type.googleapis.com/envoy.config.listener.v3.Listener
       - equal:
-          path: spec.jsonPatches[2].name
+          path: spec.jsonPatches[4].name
           value: aibrix-system/aibrix-eg/http
 
   - it: should disable resource gauges and preserve the HTTP listener patch
@@ -37,13 +37,13 @@ tests:
       value: EnvoyPatchPolicy
     asserts:
       - equal:
-          path: spec.jsonPatches[1].operation.value.circuit_breakers.thresholds[0].track_remaining
+          path: spec.jsonPatches[3].operation.value.circuit_breakers.thresholds[0].track_remaining
           value: false
       - equal:
-          path: spec.jsonPatches[2].type
+          path: spec.jsonPatches[4].type
           value: type.googleapis.com/envoy.config.listener.v3.Listener
       - equal:
-          path: spec.jsonPatches[2].name
+          path: spec.jsonPatches[4].name
           value: aibrix-system/aibrix-eg/http
 
   - it: should fall back to false when trackRemaining is absent
@@ -56,7 +56,7 @@ tests:
       value: EnvoyPatchPolicy
     asserts:
       - equal:
-          path: spec.jsonPatches[1].operation.value.circuit_breakers.thresholds[0].track_remaining
+          path: spec.jsonPatches[3].operation.value.circuit_breakers.thresholds[0].track_remaining
           value: false
 
   - it: should preserve HTTPS patches when HTTP is disabled
@@ -74,13 +74,13 @@ tests:
     asserts:
       - lengthEqual:
           path: spec.jsonPatches
-          count: 3
+          count: 5
       - equal:
-          path: spec.jsonPatches[1].operation.value.circuit_breakers.thresholds[0].track_remaining
+          path: spec.jsonPatches[3].operation.value.circuit_breakers.thresholds[0].track_remaining
           value: true
       - equal:
-          path: spec.jsonPatches[2].type
+          path: spec.jsonPatches[4].type
           value: type.googleapis.com/envoy.config.listener.v3.Listener
       - equal:
-          path: spec.jsonPatches[2].name
+          path: spec.jsonPatches[4].name
           value: aibrix-system/aibrix-eg/https

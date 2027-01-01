@@ -57,6 +57,9 @@ type placementBackoff struct {
 	mu       sync.Mutex
 	now      func() time.Time
 	attempts map[types.NamespacedName]placementAttempt
+	// period is the first wait, which doubles with each refusal. Zero keeps
+	// DefaultRequeueDuration.
+	period time.Duration
 }
 
 type placementAttempt struct {
@@ -315,7 +318,7 @@ func (b *placementBackoff) refuseLocked(
 	attempt.failedToStart = false
 	attempt.written = false
 	attempt.unread = nil
-	wait := DefaultRequeueDuration << min(attempt.refusals-1, 16)
+	wait := paceOf(b.period) << min(attempt.refusals-1, 16)
 	if wait > maximumPlacementBackoff || wait <= 0 {
 		wait = maximumPlacementBackoff
 	}
@@ -348,6 +351,7 @@ func (r *ModelClaimReconciler) backoff() *placementBackoff {
 		// Production and the reconciler tests set this. A reconciler that is
 		// built by hand gets its backoff on the first call, and keeps it.
 		r.Backoff = newPlacementBackoff(time.Now)
+		r.Backoff.period = r.RequeueDuration
 	}
 	return r.Backoff
 }

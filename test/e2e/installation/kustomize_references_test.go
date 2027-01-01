@@ -54,6 +54,7 @@ func TestKustomizeGatewayReferences(t *testing.T) {
 		{"gateway with RBAC", "custom-gateway", "custom-", "-test", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			base, err := filepath.Abs("../../../config/gateway")
 			require.NoError(t, err)
 			dir := t.TempDir()
@@ -90,6 +91,7 @@ func TestKustomizeGatewayReferences(t *testing.T) {
 		})
 	}
 	t.Run("outer overlay of default installation", func(t *testing.T) {
+		t.Parallel()
 		base, err := filepath.Abs("../../../config/default")
 		require.NoError(t, err)
 		base, err = filepath.EvalSymlinks(base)
@@ -130,6 +132,80 @@ func checkGatewayRBACReferences(t *testing.T, objects []unstructured.Unstructure
 	require.Equal(t, account.GetNamespace(), objectString(t, subject, "namespace"))
 }
 
+func TestVKEProxyImagesRenderWithVerifiedDigests(t *testing.T) {
+	if _, err := exec.LookPath("kubectl"); err != nil {
+		t.Skip("kubectl not found in PATH, skipping Kustomize render test")
+	}
+
+	expectedEnvoy := vkeMirrorRefFromRelease(t, "envoyproxy/envoy",
+		"aibrix-public-release-cn-beijing.cr.volces.com/aibrix/envoy")
+	expectedGateway := vkeMirrorRefFromRelease(t, "envoyproxy/gateway",
+		"aibrix-public-release-cn-beijing.cr.volces.com/aibrix/gateway")
+
+	defaultObjects := renderKustomize(t, "../../../config/overlays/vke/default")
+	defaultImages := collectImageRefs(defaultObjects)
+	require.Contains(t, defaultImages, expectedEnvoy)
+	require.Contains(t, defaultImages, expectedGateway)
+
+	dependencyObjects := renderKustomize(t, "../../../config/overlays/vke/dependency")
+	require.Contains(t, collectImageRefs(dependencyObjects), expectedGateway,
+		"the Kustomize image transformer must preserve the mirror digest")
+	var gatewayConfig string
+	for _, object := range dependencyObjects {
+		if object.GetKind() == "ConfigMap" && object.GetName() == "envoy-gateway-config" {
+			var found bool
+			var err error
+			gatewayConfig, found, err = unstructured.NestedString(object.Object, "data", "envoy-gateway.yaml")
+			require.NoError(t, err)
+			require.True(t, found)
+			break
+		}
+	}
+	require.NotEmpty(t, gatewayConfig, "expected the Envoy Gateway controller ConfigMap")
+	require.Contains(t, gatewayConfig, expectedGateway)
+}
+
+func vkeMirrorRefFromRelease(t *testing.T, sourceName, mirrorName string) string {
+	t.Helper()
+	raw, err := os.ReadFile("../../../config/overlays/release/envoy_proxy_patch.yaml")
+	require.NoError(t, err)
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "image: "+sourceName+":") {
+			continue
+		}
+		return mirrorName + strings.TrimPrefix(strings.TrimPrefix(line, "image: "), sourceName)
+	}
+	t.Fatalf("no release image ref found for %s", sourceName)
+	return ""
+}
+
+func collectImageRefs(objects []unstructured.Unstructured) []string {
+	var refs []string
+	var collect func(interface{})
+	collect = func(value interface{}) {
+		switch value := value.(type) {
+		case map[string]interface{}:
+			for key, child := range value {
+				if key == "image" {
+					if ref, ok := child.(string); ok {
+						refs = append(refs, ref)
+					}
+				}
+				collect(child)
+			}
+		case []interface{}:
+			for _, child := range value {
+				collect(child)
+			}
+		}
+	}
+	for _, object := range objects {
+		collect(object.Object)
+	}
+	return refs
+}
+
 func renderKustomize(t *testing.T, dir string) []unstructured.Unstructured {
 	t.Helper()
 	var stderr bytes.Buffer
@@ -137,6 +213,12 @@ func renderKustomize(t *testing.T, dir string) []unstructured.Unstructured {
 	cmd.Stderr = &stderr
 	output, err := cmd.Output()
 	require.NoError(t, err, "%s", stderr.String())
+	return decodeObjects(t, output)
+}
+
+// decodeObjects decodes a multi-document YAML stream, skipping empty documents.
+func decodeObjects(t *testing.T, output []byte) []unstructured.Unstructured {
+	t.Helper()
 	decoder := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(output), 4096)
 	var objects []unstructured.Unstructured
 	for {
@@ -174,6 +256,22 @@ func objectString(t *testing.T, object map[string]interface{}, fields ...string)
 	return value
 }
 
+// extensionPolicyTarget returns the name of the HTTPRoute an EnvoyExtensionPolicy
+// targets. The checkout dependency stack (Envoy Gateway v1.9) uses the targetRefs
+// list, while manifests rendered for the released v1.2 stack still carry the
+// singular targetRef.
+func extensionPolicyTarget(t *testing.T, object map[string]interface{}) string {
+	t.Helper()
+	if name, found, err := unstructured.NestedString(object, "spec", "targetRef", "name"); err == nil && found {
+		return name
+	}
+	targets, found, err := unstructured.NestedSlice(object, "spec", "targetRefs")
+	require.NoError(t, err)
+	require.True(t, found, "missing spec.targetRef.name and spec.targetRefs")
+	require.Len(t, targets, 1)
+	return objectString(t, targets[0].(map[string]interface{}), "name")
+}
+
 func checkGatewayReferences(t *testing.T, objects []unstructured.Unstructured) map[string]map[string]interface{} {
 	t.Helper()
 	gateway := objectOfKind(t, objects, "Gateway")
@@ -207,7 +305,7 @@ func checkGatewayReferences(t *testing.T, objects []unstructured.Unstructured) m
 		if object.GetKind() != "EnvoyExtensionPolicy" {
 			continue
 		}
-		target := objectString(t, object.Object, "spec", "targetRef", "name")
+		target := extensionPolicyTarget(t, object.Object)
 		require.True(t, routeNames[target], "policy %s targets missing route %s", object.GetName(), target)
 		processors, _, err := unstructured.NestedSlice(object.Object, "spec", "extProc")
 		require.NoError(t, err)
@@ -290,7 +388,7 @@ func checkGatewayServiceReferences(t *testing.T, objects []unstructured.Unstruct
 			processors, _, err := unstructured.NestedSlice(object.Object, "spec", "extProc")
 			require.NoError(t, err)
 			if len(processors) == 0 {
-				metadataRoutes[objectString(t, object.Object, "spec", "targetRef", "name")] = true
+				metadataRoutes[extensionPolicyTarget(t, object.Object)] = true
 			}
 		}
 	}
@@ -363,7 +461,7 @@ func checkGatewayComponentSettings(
 // the pinning-route drift check out of tests that read unresolved source YAML.
 func checkDefaultXDSFilters(t *testing.T, filters map[string]map[string]interface{}) {
 	t.Helper()
-	raw, err := os.ReadFile("../../../pkg/plugins/gateway/testdata/envoy_gateway_v1.2.8_xds.json")
+	raw, err := os.ReadFile("../../../pkg/plugins/gateway/envoycontract/testdata/envoy_gateway_v1.9.4_xds.json")
 	require.NoError(t, err)
 	var golden struct {
 		XDS map[string]struct {

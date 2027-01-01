@@ -67,7 +67,7 @@ func TestModelClaimDrivesRuntimeMockActivationAndDeactivation(t *testing.T) {
 
 	var last lifecycleRuntimeSnapshot
 	var lastErr error
-	err = wait.PollUntilContextTimeout(ctx, time.Second, 60*time.Second, true,
+	err = wait.PollUntilContextTimeout(ctx, pollInterval, 60*time.Second, true,
 		func(ctx context.Context) (bool, error) {
 			raw, err := k8sClient.CoreV1().Pods(lifecycleNamespace).ProxyGet(
 				"http", pod.Name, fmt.Sprint(lifecycleRuntimePort), "v1/runtime/snapshot", nil,
@@ -151,7 +151,7 @@ func cleanupRuntimeOnlyResources(
 		}
 		t.Logf("delete runtime-only ModelClaim: %v", err)
 	}
-	claimErr := wait.PollUntilContextTimeout(ctx, time.Second, 20*time.Second, true,
+	claimErr := wait.PollUntilContextTimeout(ctx, pollInterval, 20*time.Second, true,
 		func(ctx context.Context) (bool, error) {
 			_, err := claims.Get(ctx, runtimeOnlyClaim, metav1.GetOptions{})
 			return apierrors.IsNotFound(err), nil
@@ -171,7 +171,7 @@ func cleanupRuntimeOnlyResources(
 		}
 		t.Logf("delete runtime-only Deployment: %v", err)
 	}
-	deploymentErr := wait.PollUntilContextTimeout(ctx, time.Second, 10*time.Second, true,
+	deploymentErr := wait.PollUntilContextTimeout(ctx, pollInterval, 10*time.Second, true,
 		func(ctx context.Context) (bool, error) {
 			_, err := k8sClient.AppsV1().Deployments(lifecycleNamespace).Get(
 				ctx, runtimeOnlyDeployment, metav1.GetOptions{},

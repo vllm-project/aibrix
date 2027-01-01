@@ -8,10 +8,10 @@ metadata:
     {{- include "aibrix.labels" . | nindent 4 }}
     app.kubernetes.io/component: aibrix-gateway-plugin
 spec:
-  targetRef:
-    group: gateway.networking.k8s.io
-    kind: HTTPRoute
-    name: {{ include "aibrix.fullname" . }}-reserved-router
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: {{ include "aibrix.fullname" . }}-reserved-router
   extProc:
     - backendRefs:
         - group: ''
@@ -25,13 +25,7 @@ spec:
           body: Streamed
       messageTimeout: {{ .Values.gatewayPlugin.messageTimeout }}
       failOpen: {{ .Values.gatewayPlugin.failOpen }}
-      backendSettings:
-        circuitBreaker:
-          maxConnections: {{ .Values.gatewayPlugin.extProc.backendSettings.circuitBreaker.maxConnections }}
-          maxParallelRequests: {{ .Values.gatewayPlugin.extProc.backendSettings.circuitBreaker.maxParallelRequests }}
-          maxPendingRequests: {{ .Values.gatewayPlugin.extProc.backendSettings.circuitBreaker.maxPendingRequests }}
-          maxParallelRetries: {{ .Values.gatewayPlugin.extProc.backendSettings.circuitBreaker.maxParallelRetries }}
-          maxRequestsPerConnection: {{ .Values.gatewayPlugin.extProc.backendSettings.circuitBreaker.maxRequestsPerConnection }}
+      {{- include "aibrix.gatewayPlugin.extProcBackendSettings" . | nindent 6 }}
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: EnvoyExtensionPolicy
@@ -41,8 +35,62 @@ metadata:
     {{- include "aibrix.labels" . | nindent 4 }}
     app.kubernetes.io/component: aibrix-gateway-plugin
 spec:
-  targetRef:
-    group: gateway.networking.k8s.io
-    kind: HTTPRoute
-    name: {{ include "aibrix.fullname" . }}-reserved-router-metadata-endpoint
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: {{ include "aibrix.fullname" . }}-reserved-router-metadata-endpoint
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: {{ include "aibrix.fullname" . }}-gateway-plugins-videos-extension-policy
+  labels:
+    {{- include "aibrix.labels" . | nindent 4 }}
+    app.kubernetes.io/component: aibrix-gateway-plugin
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: {{ include "aibrix.fullname" . }}-reserved-router-videos
+  extProc:
+    - backendRefs:
+        - group: ''
+          kind: Service
+          name: {{ include "aibrix.fullname" . }}-gateway-plugins
+          port: 50052
+      processingMode:
+        request:
+          body: Buffered
+        response:
+          body: Buffered
+      messageTimeout: {{ .Values.gatewayPlugin.messageTimeout }}
+      failOpen: {{ .Values.gatewayPlugin.failOpen }}
+      {{- include "aibrix.gatewayPlugin.extProcBackendSettings" . | nindent 6 }}
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: {{ include "aibrix.fullname" . }}-gateway-plugins-videos-streaming-extension-policy
+  labels:
+    {{- include "aibrix.labels" . | nindent 4 }}
+    app.kubernetes.io/component: aibrix-gateway-plugin
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: {{ include "aibrix.fullname" . }}-reserved-router-videos-streaming
+  extProc:
+    - backendRefs:
+        - group: ''
+          kind: Service
+          name: {{ include "aibrix.fullname" . }}-gateway-plugins
+          port: 50052
+      processingMode:
+        request:
+          body: Buffered
+        response:
+          body: Streamed
+      messageTimeout: {{ .Values.gatewayPlugin.messageTimeout }}
+      failOpen: {{ .Values.gatewayPlugin.failOpen }}
+      {{- include "aibrix.gatewayPlugin.extProcBackendSettings" . | nindent 6 }}
 {{- end }}

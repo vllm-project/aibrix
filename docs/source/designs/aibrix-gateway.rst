@@ -79,7 +79,6 @@ AIBrix ships with a set of built-in algorithms, each optimized for different wor
 * ``least-kv-cache``: routes to the pod with the smallest current KV cache occupancy (least VRAM used).
 * ``least-utilization``: routes to the pod with the lowest overall utilization score.
 * ``load-balance``: capacity-aware weighted least-request routing. It divides each pod's outstanding work by how fast the pod completes output tokens, so faster hardware receives proportionally more traffic, and it raises a pod's score as its free KV cache shrinks, steering requests away from pods that are close to running out of cache. The pod with the lowest score is selected. See `Heterogeneous GPU Inference <https://aibrix.readthedocs.io/latest/features/model-serving/heterogeneous-gpu.html>`_ for serving one model on mixed GPU types.
-* ``throughput``: routes to the pod that has processed the fewest total weighted tokens, favoring underloaded pods.
 * ``power-of-two``: applies the power-of-two choices algorithm — samples two pods and selects the better one.
 
 **KV-cache aware**
@@ -141,7 +140,7 @@ The routing framework is designed to be highly pluggable. All routing logic is e
 
   - ``Algorithm`` — the active routing strategy name.
   - ``Model`` — the model name extracted from the request body.
-  - ``Message`` — the raw prompt text (available for token-level decisions).
+  - ``Message`` — the prompt as plain text, read from the request body by its shape (available for token-level decisions).
   - ``User`` — the optional user identifier (used by fairness-based algorithms).
   - ``ReqHeaders`` — a copy of the incoming HTTP request headers.
   - ``ConfigProfile`` — resolved model config profile (strategy override, RPS limit, etc.), or ``nil`` if not set.

@@ -24,14 +24,18 @@ import (
 	"math"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	miniredis "github.com/alicebob/miniredis/v2"
+	"github.com/alicebob/miniredis/v2/server"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
+	"github.com/vllm-project/aibrix/pkg/types"
+	"github.com/vllm-project/aibrix/pkg/utils"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -44,6 +48,17 @@ func newTestRunningRequestsClient(t *testing.T) *redis.Client {
 	return client
 }
 
+func runningRequestsKey(namespace, name string) string {
+	return runningRequestsKeyForPodKey(utils.GeneratePodKey(namespace, name))
+}
+
+// readTestPodRunningRequests reads the test pod's live count; ok is false when the read has no
+// count for it and callers would use the local one.
+func readTestPodRunningRequests(store *Store) (count int64, ok bool) {
+	count, ok = store.readPodsRunningRequests([]*v1.Pod{newTestPod(0).Pod})[utils.GeneratePodKey(testNamespace, testPodName)]
+	return count, ok
+}
+
 type admitScriptHook struct {
 	run     bool // let the script run before process picks the reply
 	process func(*redis.Cmd) error
@@ -51,9 +66,25 @@ type admitScriptHook struct {
 
 func (h admitScriptHook) DialHook(next redis.DialHook) redis.DialHook { return next }
 
+// isScriptCall reports whether cmd runs script: its EVALSHA, or the EVAL that Script.Run falls
+// back to when Redis answers NOSCRIPT.
+func isScriptCall(cmd redis.Cmder, script *redis.Script, src string) bool {
+	args := cmd.Args()
+	if len(args) < 2 {
+		return false
+	}
+	switch cmd.Name() {
+	case "evalsha":
+		return args[1] == script.Hash()
+	case "eval":
+		return args[1] == src
+	}
+	return false
+}
+
 func (h admitScriptHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
-		if cmd.Name() == "eval" && cmd.Args()[1] == runningRequestsAdmitScript {
+		if isScriptCall(cmd, runningRequestsAdmit, runningRequestsAdmitScript) {
 			if h.run {
 				if err := next(ctx, cmd); err != nil {
 					return err
@@ -172,7 +203,7 @@ func TestDecrPodRunningRequests_NoOpWhenKeyMissing(t *testing.T) {
 // seedLiveGateway marks runningRequestsGatewayInstanceID (this test process's own
 // identity) as live in the liveness ZSET for tests verifying gateway liveness tracking.
 // Note that runningRequestsAdmitScript always considers selfField live regardless of
-// whether it is in the ZSET, matching overlaySelfRunningRequests on the read side.
+// whether it is in the ZSET, as sumLiveRunningRequests does on the read side for a cached pod.
 func seedLiveGateway(t *testing.T, client *redis.Client) {
 	t.Helper()
 	require.NoError(t, client.ZAdd(context.Background(), runningRequestsGatewaysKey,
@@ -188,20 +219,17 @@ func TestAdmitRunningRequest_AdmitsUnderLimitThenRejects(t *testing.T) {
 	store := &Store{redisClient: client}
 	seedLiveGateway(t, client)
 
-	admitted, counted, running := store.admitRunningRequest(testNamespace, testPodName, 2, 0)
+	admitted, counted := store.admitRunningRequest(testNamespace, testPodName, 2, 0)
 	require.True(t, admitted)
 	require.True(t, counted)
-	require.EqualValues(t, 0, running)
 
-	admitted, counted, running = store.admitRunningRequest(testNamespace, testPodName, 2, 0)
+	admitted, counted = store.admitRunningRequest(testNamespace, testPodName, 2, 0)
 	require.True(t, admitted)
 	require.True(t, counted)
-	require.EqualValues(t, 1, running)
 
-	admitted, counted, running = store.admitRunningRequest(testNamespace, testPodName, 2, 0)
+	admitted, counted = store.admitRunningRequest(testNamespace, testPodName, 2, 0)
 	require.False(t, admitted, "a request must be rejected once the live sum reaches the limit")
 	require.False(t, counted)
-	require.EqualValues(t, 2, running)
 
 	key := runningRequestsKey(testNamespace, testPodName)
 	val, err := client.HGet(ctx, key, runningRequestsGatewayInstanceID).Result()
@@ -210,7 +238,7 @@ func TestAdmitRunningRequest_AdmitsUnderLimitThenRejects(t *testing.T) {
 }
 
 // A dead gateway's leaked field must not count against the cap -- same live-only
-// summing semantics as sumLiveFields/readPodRunningRequests.
+// summing semantics as readPodsRunningRequests.
 func TestAdmitRunningRequest_OnlyCountsLiveGateways(t *testing.T) {
 	client := newTestRunningRequestsClient(t)
 	store := &Store{redisClient: client}
@@ -219,10 +247,9 @@ func TestAdmitRunningRequest_OnlyCountsLiveGateways(t *testing.T) {
 	require.NoError(t, client.HSet(context.Background(), key, "gw-dead", 10).Err())
 	seedLiveGateway(t, client)
 
-	admitted, counted, running := store.admitRunningRequest(testNamespace, testPodName, 1, 0)
+	admitted, counted := store.admitRunningRequest(testNamespace, testPodName, 1, 0)
 	require.True(t, admitted, "a dead gateway's leaked count must not block admission")
 	require.True(t, counted)
-	require.EqualValues(t, 0, running)
 }
 
 // When Redis is unavailable, admission must fail open to comparing the caller's local
@@ -230,15 +257,13 @@ func TestAdmitRunningRequest_OnlyCountsLiveGateways(t *testing.T) {
 func TestAdmitRunningRequest_FailsOpenToLocalCountWhenRedisNil(t *testing.T) {
 	store := &Store{}
 
-	admitted, counted, running := store.admitRunningRequest(testNamespace, testPodName, 2, 1)
+	admitted, counted := store.admitRunningRequest(testNamespace, testPodName, 2, 1)
 	require.True(t, admitted)
 	require.False(t, counted)
-	require.EqualValues(t, 1, running)
 
-	admitted, counted, running = store.admitRunningRequest(testNamespace, testPodName, 2, 2)
+	admitted, counted = store.admitRunningRequest(testNamespace, testPodName, 2, 2)
 	require.False(t, admitted)
 	require.False(t, counted)
-	require.EqualValues(t, 2, running)
 }
 
 func TestAdmitRunningRequest_FailsOpenToLocalCountWhenEvalFails(t *testing.T) {
@@ -259,11 +284,10 @@ func TestAdmitRunningRequest_FailsOpenToLocalCountWhenEvalFails(t *testing.T) {
 			client.AddHook(admitScriptHook{process: func(*redis.Cmd) error { return tt.err }})
 			store := &Store{redisClient: client}
 			for _, local := range []int64{1, 2} {
-				admitted, counted, running := store.admitRunningRequest(testNamespace, testPodName, 2, local)
+				admitted, counted := store.admitRunningRequest(testNamespace, testPodName, 2, local)
 				require.Equal(t, local < 2, admitted)
 				require.Equal(t, admitted && !tt.didNotRun, counted,
 					"only an error that shows the script never ran leaves the +1 to normal tracking")
-				require.Equal(t, local, running)
 			}
 		})
 	}
@@ -273,7 +297,7 @@ func TestAdmitRunningRequestsClient_DisablesRetries(t *testing.T) {
 	require.Nil(t, admitRunningRequestsClient(nil))
 	shared := redis.NewClient(&redis.Options{Addr: "127.0.0.1:0", MaxRetries: 5})
 	t.Cleanup(func() { _ = shared.Close() })
-	admit := admitRunningRequestsClient(shared)
+	admit := admitRunningRequestsClient(utils.NewDirectRedisClients(shared))
 	t.Cleanup(func() { _ = admit.Close() })
 	require.Zero(t, admit.Options().MaxRetries, "go-redis normalises -1 to 0, meaning no retries")
 	require.Equal(t, 5, shared.Options().MaxRetries, "the shared client keeps its retries")
@@ -282,20 +306,145 @@ func TestAdmitRunningRequestsClient_DisablesRetries(t *testing.T) {
 	require.False(t, shared.Options().ContextTimeoutEnabled, "the shared client's deadline behavior is unchanged")
 }
 
+func TestAdmitRunningRequestsClient_DirectClientsBoundsStalledEval(t *testing.T) {
+	mr := miniredis.RunT(t)
+	host, port, err := net.SplitHostPort(mr.Addr())
+	require.NoError(t, err)
+	t.Setenv("REDIS_SENTINEL_ENABLED", "false")
+	t.Setenv("REDIS_HOST", host)
+	t.Setenv("REDIS_PORT", port)
+	t.Setenv("REDIS_PASSWORD", "")
+	clients := utils.GetRedisClients()
+	shared := clients.Shared()
+	require.NotNil(t, shared)
+	t.Cleanup(func() { _ = shared.Close() })
+	previous := store
+	testStore := newStore(clients, nil, nil)
+	t.Cleanup(func() {
+		testStore.Close()
+		close(testStore.podMetricsJobs)
+		store = previous
+	})
+	require.False(t, shared.Options().ContextTimeoutEnabled)
+	require.True(t, testStore.admitRedisClient.Options().ContextTimeoutEnabled)
+	require.Zero(t, testStore.admitRedisClient.Options().MaxRetries)
+	require.NoError(t, testStore.admitRedisClient.Ping(context.Background()).Err())
+	var evals atomic.Int32
+	mr.Server().SetPreHook(func(_ *server.Peer, cmd string, _ ...string) bool {
+		if strings.EqualFold(cmd, "EVAL") {
+			evals.Add(1)
+			return true // Consume EVAL without replying; initialization commands still work.
+		}
+		return false
+	})
+	start := time.Now()
+	admitted, counted := testStore.admitRunningRequest(testNamespace, testPodName, 1, 0)
+	elapsed := time.Since(start)
+	t.Logf("stalled EVAL returned in %s with budget %s", elapsed, runningRequestsReadTimeout)
+	require.Less(t, elapsed, runningRequestsReadTimeout+time.Second)
+	require.EqualValues(t, 1, evals.Load(), "a non-idempotent EVAL must never be retried")
+	require.True(t, admitted)
+	require.True(t, counted, "a lost reply cannot prove EVAL did not run")
+}
+
+func TestAdmitRunningRequestsClient_SentinelSwitchWithReachableOldMaster(t *testing.T) {
+	ctx := context.Background()
+	oldMaster, newMaster, sentinel := miniredis.RunT(t), miniredis.RunT(t), miniredis.RunT(t)
+	oldMaster.RequireAuth("data-password")
+	newMaster.RequireAuth("data-password")
+	sentinel.RequireAuth("sentinel-password")
+	var address atomic.Value
+	address.Store(oldMaster.Addr())
+	require.NoError(t, sentinel.Server().Register("SENTINEL", func(c *server.Peer, _ string, args []string) {
+		if len(args) != 2 || args[1] != "mymaster" {
+			c.WriteError("ERR unknown master")
+			return
+		}
+		switch strings.ToLower(args[0]) {
+		case "get-master-addr-by-name":
+			host, port, _ := net.SplitHostPort(address.Load().(string))
+			c.WriteStrings([]string{host, port})
+		case "sentinels":
+			c.WriteLen(0)
+		default:
+			c.WriteError("ERR unsupported Sentinel command")
+		}
+	}))
+	for key, value := range map[string]string{
+		"REDIS_SENTINEL_ENABLED":     "true",
+		"REDIS_SENTINEL_MASTER_NAME": "mymaster",
+		"REDIS_SENTINEL_ADDRESSES":   sentinel.Addr(),
+		"REDIS_SENTINEL_USERNAME":    "",
+		"REDIS_SENTINEL_PASSWORD":    "sentinel-password",
+		"REDIS_PASSWORD":             "data-password",
+	} {
+		t.Setenv(key, value)
+	}
+	clients := utils.GetRedisClients()
+	shared := clients.Shared()
+	require.NotNil(t, shared)
+	t.Cleanup(func() { _ = shared.Close() })
+	t.Setenv("REDIS_SENTINEL_ENABLED", "false")
+	t.Setenv("REDIS_PASSWORD", "wrong-password")
+	previousStore := store
+	t.Cleanup(func() { store = previousStore })
+	testStore := newStore(clients, nil, nil)
+	t.Cleanup(func() { close(testStore.podMetricsJobs) })
+	admit := testStore.admitRedisClient
+	t.Cleanup(func() { _ = admit.Close() })
+	read := testStore.readRedisClient
+	t.Cleanup(func() { _ = read.Close() })
+	require.NoError(t, oldMaster.Set("marker", "old"))
+	require.NoError(t, newMaster.Set("marker", "new"))
+	require.Equal(t, "old", shared.Get(ctx, "marker").Val())
+	require.Equal(t, "old", admit.Get(ctx, "marker").Val())
+	require.Equal(t, "old", read.Get(ctx, "marker").Val())
+
+	key := runningRequestsKey(testNamespace, testPodName)
+	newClient := redis.NewClient(&redis.Options{Addr: newMaster.Addr(), Password: "data-password"})
+	t.Cleanup(func() { _ = newClient.Close() })
+	require.NoError(t, newClient.ZAdd(ctx, runningRequestsGatewaysKey,
+		redis.Z{Score: float64(time.Now().UnixMilli()), Member: "other-gateway"}).Err())
+	require.NoError(t, newClient.HSet(ctx, key, "other-gateway", 1).Err())
+	oldHost, oldPort, _ := net.SplitHostPort(oldMaster.Addr())
+	newHost, newPort, _ := net.SplitHostPort(newMaster.Addr())
+	address.Store(newMaster.Addr())
+	// Re-publish until all pools observe the switch; neither data server is closed.
+	require.Eventually(t, func() bool {
+		sentinel.Publish("+switch-master", fmt.Sprintf("mymaster %s %s %s %s", oldHost, oldPort, newHost, newPort))
+		return shared.Get(ctx, "marker").Val() == "new" &&
+			admit.Get(ctx, "marker").Val() == "new" &&
+			read.Get(ctx, "marker").Val() == "new"
+	}, time.Second, 10*time.Millisecond, "all pools must discard old-master connections")
+
+	admitted, counted := testStore.admitRunningRequest(testNamespace, testPodName, 1, 0)
+	require.False(t, admitted, "the new master is already at capacity")
+	require.False(t, counted)
+	reserved, err := newClient.HExists(ctx, key, runningRequestsGatewayInstanceID).Result()
+	require.NoError(t, err)
+	require.False(t, reserved, "rejection must not add a reservation")
+	admitted, counted = testStore.admitRunningRequest(testNamespace, testPodName, 2, 0)
+	require.True(t, admitted)
+	require.True(t, counted)
+	require.Equal(t, "1", newMaster.HGet(key, runningRequestsGatewayInstanceID))
+	require.False(t, oldMaster.Exists(key), "admissions must not write to the old master")
+	require.Zero(t, admit.Options().MaxRetries)
+	require.True(t, admit.Options().ContextTimeoutEnabled)
+	require.True(t, read.Options().ContextTimeoutEnabled)
+	require.Equal(t, shared.Options().MaxRetries, read.Options().MaxRetries)
+}
+
 func TestAdmitRunningRequest_MalformedRepliesFallBackToLocalCount(t *testing.T) {
 	for _, tt := range []struct {
 		name  string
 		reply interface{}
 	}{
-		{"not an array", int64(1)},
-		{"empty array", []interface{}{}},
-		{"short array", []interface{}{int64(1)}},
-		{"long array", []interface{}{int64(1), int64(9), int64(0)}},
-		{"wrong flag type", []interface{}{"1", int64(9)}},
-		{"wrong sum type", []interface{}{int64(1), "9"}},
-		{"both wrong types", []interface{}{1, 9}},
-		{"negative flag", []interface{}{int64(-1), int64(9)}},
-		{"flag above one", []interface{}{int64(2), int64(9)}},
+		{"nil", nil},
+		{"array", []interface{}{int64(1), int64(9)}},
+		{"string", "1"},
+		{"wrong integer type", 1},
+		{"negative", int64(-1)},
+		{"above one", int64(2)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			client := newTestRunningRequestsClient(t)
@@ -305,10 +454,9 @@ func TestAdmitRunningRequest_MalformedRepliesFallBackToLocalCount(t *testing.T) 
 			}})
 			store := &Store{redisClient: client}
 			for _, local := range []int64{1, 2} {
-				admitted, counted, running := store.admitRunningRequest(testNamespace, testPodName, 2, local)
+				admitted, counted := store.admitRunningRequest(testNamespace, testPodName, 2, local)
 				require.Equal(t, local < 2, admitted)
 				require.False(t, counted)
-				require.Equal(t, local, running)
 			}
 		})
 	}
@@ -356,7 +504,7 @@ func TestAdmitRunningRequest_ConcurrentCallsNeverExceedLimit(t *testing.T) {
 	for i := 0; i < concurrency; i++ {
 		go func() {
 			defer wg.Done()
-			if admitted, _, _ := store.admitRunningRequest(testNamespace, testPodName, limit, 0); admitted {
+			if admitted, _ := store.admitRunningRequest(testNamespace, testPodName, limit, 0); admitted {
 				atomic.AddInt32(&admittedCount, 1)
 			}
 		}()
@@ -395,7 +543,7 @@ func TestAdmitRunningRequest_SelfAlwaysLiveWithoutHeartbeat(t *testing.T) {
 	for i := 0; i < concurrency; i++ {
 		go func() {
 			defer wg.Done()
-			if admitted, _, _ := store.admitRunningRequest(testNamespace, testPodName, limit, 0); admitted {
+			if admitted, _ := store.admitRunningRequest(testNamespace, testPodName, limit, 0); admitted {
 				atomic.AddInt32(&admittedCount, 1)
 			}
 		}()
@@ -429,16 +577,14 @@ func TestAdmitRunningRequest_SelfLiveWithOtherGateways(t *testing.T) {
 
 	// Limit is 3. Other gateway has 2.
 	// First call from self should observe sum = 2, so it is admitted (limit 3 > 2), bringing total to 3.
-	admitted, counted, running := store.admitRunningRequest(testNamespace, testPodName, 3, 0)
+	admitted, counted := store.admitRunningRequest(testNamespace, testPodName, 3, 0)
 	require.True(t, admitted)
 	require.True(t, counted)
-	require.EqualValues(t, 2, running)
 
 	// Second call from self should observe sum = 3 (2 from other + 1 from self) and be rejected.
-	admitted, counted, running = store.admitRunningRequest(testNamespace, testPodName, 3, 0)
+	admitted, counted = store.admitRunningRequest(testNamespace, testPodName, 3, 0)
 	require.False(t, admitted)
 	require.False(t, counted)
-	require.EqualValues(t, 3, running)
 
 	val, err := client.HGet(ctx, key, runningRequestsGatewayInstanceID).Result()
 	require.NoError(t, err)
@@ -494,7 +640,7 @@ func TestWriteRunningRequestsLivenessHeartbeat_ScoreUsesSyncedRedisClock(t *test
 		"score must not have been stamped from raw local time, which lags Redis's clock by the simulated skew")
 }
 
-func TestSumLiveFields(t *testing.T) {
+func TestSumLiveRunningRequests(t *testing.T) {
 	// gw-bad is live but has a malformed value: it must be silently skipped, neither
 	// summed nor reported as a dead-gateway prune candidate (it isn't dead -- its
 	// value is just bad).
@@ -505,21 +651,21 @@ func TestSumLiveFields(t *testing.T) {
 		"gw-bad":  "not-a-number",
 	}
 
-	total, excluded := sumLiveFields(fields, live)
+	total, _, excluded := (&Store{}).sumLiveRunningRequests(testPodName, fields, live)
 	require.EqualValues(t, 3, total, "only the live, well-formed field should be summed")
 	require.ElementsMatch(t, []string{"gw-dead"}, excluded, "only the non-live gateway is a prune candidate")
 }
 
-func TestSumLiveFields_ClampsNegativeAtZero(t *testing.T) {
+func TestSumLiveRunningRequests_ClampsNegativeAtZero(t *testing.T) {
 	live := map[string]struct{}{"gw-live": {}}
 	fields := map[string]string{"gw-live": "-2"}
 
-	total, excluded := sumLiveFields(fields, live)
+	total, _, excluded := (&Store{}).sumLiveRunningRequests(testPodName, fields, live)
 	require.Zero(t, total)
 	require.Empty(t, excluded)
 }
 
-func TestSumLiveFieldsAndOther_SaturatesTotal(t *testing.T) {
+func TestSumLiveRunningRequests_SaturatesTotal(t *testing.T) {
 	fields := map[string]string{
 		runningRequestsGatewayInstanceID: "2",
 		"gw-live":                        strconv.FormatInt(math.MaxInt64-1, 10),
@@ -527,13 +673,13 @@ func TestSumLiveFieldsAndOther_SaturatesTotal(t *testing.T) {
 	}
 	live := map[string]struct{}{runningRequestsGatewayInstanceID: {}, "gw-live": {}}
 
-	total, otherPositive, excluded := sumLiveFieldsAndOther(fields, live)
+	total, others, excluded := (&Store{}).sumLiveRunningRequests(testPodName, fields, live)
 	require.Equal(t, int64(math.MaxInt64), total)
-	require.Equal(t, int64(math.MaxInt64-1), otherPositive)
+	require.Equal(t, int64(math.MaxInt64-1), others)
 	require.Equal(t, []string{"gw-dead"}, excluded)
 }
 
-func TestSumLiveFieldsAndOther_SaturatesOtherPositive(t *testing.T) {
+func TestSumLiveRunningRequests_SaturatesOthers(t *testing.T) {
 	remoteCount := strconv.FormatInt(math.MaxInt64-1, 10)
 	fields := map[string]string{
 		runningRequestsGatewayInstanceID: "2",
@@ -542,9 +688,9 @@ func TestSumLiveFieldsAndOther_SaturatesOtherPositive(t *testing.T) {
 	}
 	live := map[string]struct{}{runningRequestsGatewayInstanceID: {}, "gw-a": {}, "gw-b": {}}
 
-	total, otherPositive, _ := sumLiveFieldsAndOther(fields, live)
+	total, others, _ := (&Store{}).sumLiveRunningRequests(testPodName, fields, live)
 	require.Equal(t, int64(math.MaxInt64), total)
-	require.Equal(t, int64(math.MaxInt64), otherPositive)
+	require.Equal(t, int64(math.MaxInt64), others)
 }
 
 // The short liveness window drives fast exclusion from a sum, but must not be
@@ -594,21 +740,44 @@ func TestEnqueueDeadRunningRequestsPrune_EmptyCandidatesIsNoOp(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestGetPodsRunningRequests_PartialBatch(t *testing.T) {
+	client := newTestRunningRequestsClient(t)
+	store := &Store{redisClient: client}
+	local, remote := newTestPod(3), newTestPod(1)
+	remote.Name = "remote"
+	localKey := utils.GeneratePodKey(local.Namespace, local.Name)
+	remoteKey := utils.GeneratePodKey(remote.Namespace, remote.Name)
+	store.metaPods.Store(localKey, local)
+	store.metaPods.Store(remoteKey, remote)
+
+	ctx := context.Background()
+	require.NoError(t, client.ZAdd(ctx, runningRequestsGatewaysKey, redis.Z{
+		Score: float64(time.Now().UnixMilli()), Member: "gw",
+	}).Err())
+	require.NoError(t, client.HSet(ctx, runningRequestsKeyForPodKey(remoteKey), "gw", 4).Err())
+
+	// A nil or repeated pod must not shift the pipeline results. Only the
+	// missing hash uses the local count alone.
+	counts, err := store.GetPodsRunningRequests([]*v1.Pod{nil, local.Pod, remote.Pod, remote.Pod})
+	require.NoError(t, err)
+	require.Equal(t, map[string]int64{localKey: 3, remoteKey: 5}, counts)
+}
+
 // A hash that doesn't exist yet (never routed to, or idled out) must report ok=false
 // so callers fall back to the local atomic counter -- distinct from a hash that DOES
 // exist but sums to zero, which is a real answer (see next test).
-func TestReadPodRunningRequests_MissingHashIsNotOk(t *testing.T) {
+func TestReadPodsRunningRequests_MissingHashIsNotOk(t *testing.T) {
 	client := newTestRunningRequestsClient(t)
 	store := &Store{redisClient: client}
 
-	count, ok := store.readPodRunningRequests(testNamespace, testPodName)
+	count, ok := readTestPodRunningRequests(store)
 	require.False(t, ok)
 	require.Zero(t, count)
 }
 
 // A hash that exists but whose only contributor(s) are no longer live sums to a
 // genuine zero -- ok must be true, not a signal to fall back locally.
-func TestReadPodRunningRequests_PresentButAllDeadIsValidZero(t *testing.T) {
+func TestReadPodsRunningRequests_PresentButAllDeadIsValidZero(t *testing.T) {
 	ctx := context.Background()
 	client := newTestRunningRequestsClient(t)
 	store := &Store{redisClient: client}
@@ -617,7 +786,7 @@ func TestReadPodRunningRequests_PresentButAllDeadIsValidZero(t *testing.T) {
 	require.NoError(t, client.HSet(ctx, key, "gw-dead", "3").Err())
 	// No entries in runningRequestsGatewaysKey at all -- nothing is "live".
 
-	count, ok := store.readPodRunningRequests(testNamespace, testPodName)
+	count, ok := readTestPodRunningRequests(store)
 	require.True(t, ok)
 	require.Zero(t, count)
 
@@ -625,7 +794,7 @@ func TestReadPodRunningRequests_PresentButAllDeadIsValidZero(t *testing.T) {
 	require.True(t, pending, "the dead field should have been enqueued as a prune candidate")
 }
 
-func TestReadPodRunningRequests_SumsOnlyLiveGateways(t *testing.T) {
+func TestReadPodsRunningRequests_SumsOnlyLiveGateways(t *testing.T) {
 	ctx := context.Background()
 	client := newTestRunningRequestsClient(t)
 	store := &Store{redisClient: client}
@@ -638,7 +807,7 @@ func TestReadPodRunningRequests_SumsOnlyLiveGateways(t *testing.T) {
 	require.NoError(t, client.ZAdd(ctx, runningRequestsGatewaysKey,
 		redis.Z{Score: float64(time.Now().UnixMilli()), Member: "gw-live"}).Err())
 
-	count, ok := store.readPodRunningRequests(testNamespace, testPodName)
+	count, ok := readTestPodRunningRequests(store)
 	require.True(t, ok)
 	require.EqualValues(t, 5, count)
 }
@@ -646,9 +815,9 @@ func TestReadPodRunningRequests_SumsOnlyLiveGateways(t *testing.T) {
 // This gateway's own field must be overlaid with its local atomic even when the hash
 // already exists and sums to a nonzero value without it -- addPodStats increments the
 // local atomic synchronously but fires the Redis write from a detached goroutine (see
-// overlaySelfRunningRequests), so a concurrent admission check on this same gateway
+// sumLiveRunningRequests), so a concurrent admission check on this same gateway
 // must never see a stale (here: absent) value for a request this process just started.
-func TestReadPodRunningRequests_OverlaysSelfFromLocalAtomicWhenHashExists(t *testing.T) {
+func TestReadPodsRunningRequests_OverlaysSelfFromLocalAtomicWhenHashExists(t *testing.T) {
 	ctx := context.Background()
 	client := newTestRunningRequestsClient(t)
 	store := &Store{redisClient: client}
@@ -662,14 +831,14 @@ func TestReadPodRunningRequests_OverlaysSelfFromLocalAtomicWhenHashExists(t *tes
 	require.NoError(t, client.ZAdd(ctx, runningRequestsGatewaysKey,
 		redis.Z{Score: float64(time.Now().UnixMilli()), Member: "gw-other"}).Err())
 
-	count, ok := store.readPodRunningRequests(testNamespace, testPodName)
+	count, ok := readTestPodRunningRequests(store)
 	require.True(t, ok)
 	require.EqualValues(t, 6, count, "self's local count (2) must be added on top of the other live gateway's (4)")
 }
 
 // Same as above but for the all-dead-except-self case: a hash summing to zero from
 // Redis's perspective must still surface this gateway's own live local count.
-func TestReadPodRunningRequests_OverlaysSelfEvenWhenOthersAreDead(t *testing.T) {
+func TestReadPodsRunningRequests_OverlaysSelfEvenWhenOthersAreDead(t *testing.T) {
 	ctx := context.Background()
 	client := newTestRunningRequestsClient(t)
 	store := &Store{redisClient: client}
@@ -681,9 +850,34 @@ func TestReadPodRunningRequests_OverlaysSelfEvenWhenOthersAreDead(t *testing.T) 
 	// No entries in runningRequestsGatewaysKey -- gw-dead is not live, and this
 	// gateway's own field isn't in the hash at all yet.
 
-	count, ok := store.readPodRunningRequests(testNamespace, testPodName)
+	count, ok := readTestPodRunningRequests(store)
 	require.True(t, ok)
 	require.EqualValues(t, 3, count, "self's local count must surface even though the only hash field is dead")
+}
+
+// Reading a cached pod must not make this gateway count as live for the other pods of the
+// batch: with an expired heartbeat, its field on a pod missing from the cache is stale
+// wherever that pod is in the list.
+func TestReadPodsRunningRequests_ExpiredSelfHeartbeatIgnoresPodOrder(t *testing.T) {
+	ctx := context.Background()
+	client := newTestRunningRequestsClient(t)
+	store := &Store{redisClient: client}
+	cached, missing := newTestPod(2), newTestPod(0)
+	missing.Name = "missing-pod"
+	cachedKey := utils.GeneratePodKey(testNamespace, testPodName)
+	missingKey := utils.GeneratePodKey(testNamespace, missing.Name)
+	store.metaPods.Store(cachedKey, cached)
+
+	expired := time.Now().Add(-2 * runningRequestsLivenessWindow).UnixMilli()
+	require.NoError(t, client.ZAdd(ctx, runningRequestsGatewaysKey,
+		redis.Z{Score: float64(expired), Member: runningRequestsGatewayInstanceID}).Err())
+	for _, podKey := range []string{cachedKey, missingKey} {
+		require.NoError(t, client.HSet(ctx, runningRequestsKeyForPodKey(podKey), runningRequestsGatewayInstanceID, "5").Err())
+	}
+
+	want := map[string]int64{cachedKey: 2, missingKey: 0}
+	require.Equal(t, want, store.readPodsRunningRequests([]*v1.Pod{cached.Pod, missing.Pod}), "cached pod first")
+	require.Equal(t, want, store.readPodsRunningRequests([]*v1.Pod{missing.Pod, cached.Pod}), "missing pod first")
 }
 
 func newTestPod(runningRequests int32) *Pod {
@@ -969,7 +1163,7 @@ func (h *driftFaultHook) DialHook(next redis.DialHook) redis.DialHook { return n
 
 func (h *driftFaultHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
-		if cmd.Name() == "eval" && h.failEval.Load() {
+		if isScriptCall(cmd, runningRequestsIncrDecr, runningRequestsIncrDecrScript) && h.failEval.Load() {
 			return errors.New("injected eval failure")
 		}
 		return next(ctx, cmd)
@@ -1202,4 +1396,277 @@ func TestScheduleRunningRequestsHygiene_RepairsDriftedField(t *testing.T) {
 	got, err := client.HGet(ctx, key, own).Result()
 	require.NoError(t, err)
 	require.Equal(t, "0", got)
+}
+
+// lostReplyHook runs script and then reports a failure: Redis applied it, but the reply was lost.
+type lostReplyHook struct {
+	script   *redis.Script
+	src      string
+	injected atomic.Int32 // replies lost so far
+}
+
+func (h *lostReplyHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h *lostReplyHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if err := next(ctx, cmd); err != nil || !isScriptCall(cmd, h.script, h.src) {
+			return err
+		}
+		// The drift check's correction runs the same script; only the request's +1 is lost.
+		if args := cmd.Args(); args[len(args)-2] != int64(1) {
+			return nil
+		}
+		h.injected.Add(1)
+		err := errors.New("injected timeout after the script ran")
+		cmd.SetErr(err)
+		return err
+	}
+}
+func (h *lostReplyHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+// hmgetRecorder records the hash keys of the HMGETs the drift check sends.
+type hmgetRecorder struct {
+	mu   sync.Mutex
+	keys []string
+}
+
+func (r *hmgetRecorder) hook() *pipelineHook {
+	return &pipelineHook{before: func(_ context.Context, cmds []redis.Cmder) error {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		for _, cmd := range cmds {
+			if cmd.Name() == "hmget" {
+				r.keys = append(r.keys, cmd.Args()[1].(string))
+			}
+		}
+		return nil
+	}}
+}
+
+// take returns the keys recorded since the last call.
+func (r *hmgetRecorder) take() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	keys := r.keys
+	r.keys = nil
+	return keys
+}
+
+// Check new pods once, then skip settled idle pods until the next write.
+func TestReconcileOwnRunningRequests_ReadsOnlyPodsThatCanBeWrong(t *testing.T) {
+	client := newTestRunningRequestsClient(t)
+	rec := &hmgetRecorder{}
+	client.AddHook(rec.hook())
+	store := &Store{redisClient: client}
+	for name, local := range map[string]int32{"idle": 0, "idle-written": 0, "busy": 2} {
+		pod := newTestPod(local)
+		pod.Name = name
+		store.metaPods.Store(testNamespace+"/"+name, pod)
+	}
+	written, busy := runningRequestsKey(testNamespace, "idle-written"), runningRequestsKey(testNamespace, "busy")
+
+	reconcilePasses(store, 1)
+	require.ElementsMatch(t, []string{runningRequestsKey(testNamespace, "idle"), written, busy}, rec.take(),
+		"new pods must check for a field left by an earlier instance")
+
+	reconcilePasses(store, 1)
+	require.Equal(t, []string{busy}, rec.take(),
+		"settled idle pods are skipped")
+
+	require.True(t, store.incrPodRunningRequests(testNamespace, "idle-written"))
+	reconcilePasses(store, 1)
+	require.ElementsMatch(t, []string{written, busy}, rec.take(), "until this gateway writes to it again")
+}
+
+// An increment Redis applied but reported as failed (a timeout after the script ran) is never
+// decremented, because completion skips the decrement of a failed increment. A drift check that
+// runs while the request is in flight finds the field equal to the local count; the pod must
+// still be read once it is idle.
+func TestReconcileOwnRunningRequests_RepairsAppliedIncrementReportedFailed(t *testing.T) {
+	client := newTestRunningRequestsClient(t)
+	hook := &lostReplyHook{script: runningRequestsIncrDecr, src: runningRequestsIncrDecrScript}
+	client.AddHook(hook)
+	store := &Store{redisClient: client}
+	pod := newTestPod(0)
+	podKey := testNamespace + "/" + testPodName
+	store.metaPods.Store(podKey, pod)
+	field := func() string {
+		val, err := client.HGet(context.Background(), runningRequestsKey(testNamespace, testPodName),
+			runningRequestsGatewayInstanceID).Result()
+		require.NoError(t, err)
+		return val
+	}
+	ctx := types.NewRoutingContext(context.Background(), "random", "model", "", "lost-reply", "")
+	ctx.SetTargetPod(pod.Pod)
+
+	store.addPodStats(ctx, ctx.RequestID, "model")
+	require.Eventually(t, func() bool {
+		return pod.runningRequestsVersion.Load() > 0
+	}, 5*time.Second, time.Millisecond, "the increment did not return")
+	require.Equal(t, int32(1), hook.injected.Load(), "the increment's reply must be lost exactly once")
+	reconcilePasses(store, 1)
+	require.Equal(t, "1", field(), "while in flight the field matches the local count")
+
+	store.donePodStats(ctx, ctx.RequestID, "model", 0)
+	require.Zero(t, atomic.LoadInt32(&pod.runningRequests))
+	require.Equal(t, "1", field(), "no decrement follows an increment reported as failed")
+
+	reconcilePasses(store, runningRequestsDriftConfirmPasses)
+	require.Equal(t, "0", field())
+	reconcilePasses(store, 1)
+	require.Equal(t, runningRequestsSettled, pod.runningRequestsVersion.Load(), "once the field and the local count are both zero, the pod is left alone")
+}
+
+// A write that returns while the drift check reads its pod may have landed after the read, so a
+// field read as zero must not clear the mark that write left.
+func TestReconcileOwnRunningRequests_KeepsMarkOfWriteReturningDuringTheRead(t *testing.T) {
+	store, client, _ := newTestReconcileStore(t, 0) // no field, matching the local 0
+	podKey := testNamespace + "/" + testPodName
+	pod, ok := store.metaPods.Load(podKey)
+	require.True(t, ok)
+	hook := &driftFaultHook{onRead: func() { store.noteOwnRunningRequestsWrite(podKey) }}
+	client.AddHook(hook)
+
+	reconcilePasses(store, 1)
+	require.NotEqual(t, runningRequestsSettled, pod.runningRequestsVersion.Load(), "the pod must be read again on the next pass")
+
+	hook.onRead = nil
+	reconcilePasses(store, 1)
+	require.Equal(t, runningRequestsSettled, pod.runningRequestsVersion.Load(), "with no write during the read, a zero field and count settle the pod")
+}
+
+// Every write to this gateway's own field marks the pod, whether it landed or not: a failed
+// write may have left the field wrong.
+func TestNoteOwnRunningRequestsWrite_MarksAfterEveryWrite(t *testing.T) {
+	client := newTestRunningRequestsClient(t)
+	store := &Store{redisClient: client}
+	podKey := testNamespace + "/" + testPodName
+	pod := newTestPod(0)
+	store.metaPods.Store(podKey, pod)
+	settle := func() { pod.runningRequestsVersion.Store(runningRequestsSettled) }
+	marked := func() bool { return pod.runningRequestsVersion.Load() != runningRequestsSettled }
+
+	settle()
+	require.True(t, store.incrPodRunningRequests(testNamespace, testPodName))
+	require.True(t, marked(), "a write that landed")
+
+	settle()
+	admitted, _ := store.admitRunningRequest(testNamespace, testPodName, 10, 0)
+	require.True(t, admitted)
+	require.True(t, marked(), "an admission applies the same +1")
+
+	settle()
+	client.AddHook(&cmdHook{before: func(_ context.Context, cmd redis.Cmder) error {
+		if isScriptCall(cmd, runningRequestsIncrDecr, runningRequestsIncrDecrScript) {
+			return errors.New("injected write failure")
+		}
+		return nil
+	}})
+	store.decrPodRunningRequests(testNamespace, testPodName)
+	require.True(t, marked(), "a write that failed")
+}
+
+// A write can complete between deletion and re-add. The replacement must
+// reconcile the Redis field even if it never receives a request itself.
+func TestReconcileOwnRunningRequests_WriteDuringPodReplacement(t *testing.T) {
+	store, client, key := newTestReconcileStore(t, 0)
+	podKey := testNamespace + "/" + testPodName
+	reconcilePasses(store, 1)
+	store.metaPods.Delete(podKey)
+	require.True(t, store.incrPodRunningRequests(testNamespace, testPodName))
+
+	replacement := newTestPod(0)
+	store.metaPods.Store(podKey, replacement)
+	reconcilePasses(store, runningRequestsDriftConfirmPasses)
+	got, err := client.HGet(context.Background(), key, runningRequestsGatewayInstanceID).Result()
+	require.NoError(t, err)
+	require.Equal(t, "0", got)
+	reconcilePasses(store, 1)
+	require.Equal(t, runningRequestsSettled, replacement.runningRequestsVersion.Load())
+}
+
+// A write is recorded twice per request, so recording one for a pod already known to be written
+// must not allocate.
+func TestNoteOwnRunningRequestsWrite_DoesNotAllocate(t *testing.T) {
+	store := &Store{}
+	podKey := testNamespace + "/" + testPodName
+	store.metaPods.Store(podKey, newTestPod(0))
+
+	require.Zero(t, testing.AllocsPerRun(100, func() { store.noteOwnRunningRequestsWrite(podKey) }))
+}
+
+// The TTL refresh runs once per runningRequestsTTLRefreshInterval, not on every hygiene pass;
+// a failed refresh is retried on the next pass.
+func TestScheduleRunningRequestsHygiene_RefreshesTTLsOncePerInterval(t *testing.T) {
+	client := newTestRunningRequestsClient(t)
+	var attempts atomic.Int64
+	var fail atomic.Bool
+	client.AddHook(&pipelineHook{before: func(_ context.Context, cmds []redis.Cmder) error {
+		if len(cmds) > 0 && cmds[0].Name() == "pexpire" {
+			attempts.Add(1)
+			if fail.Load() {
+				return errors.New("injected refresh failure")
+			}
+		}
+		return nil
+	}})
+	clk := newFakeClock()
+	store := &Store{redisClient: client, clock: clk.now}
+	store.metaPods.Store(testNamespace+"/"+testPodName, newTestPod(1))
+	pass := func() {
+		t.Helper()
+		store.scheduleRunningRequestsHygiene()
+		require.Eventually(t, func() bool { return !store.runningRequestsHygieneBusy.Load() },
+			5*time.Second, time.Millisecond)
+	}
+
+	pass()
+	require.EqualValues(t, 1, attempts.Load(), "the first pass refreshes")
+	pass()
+	require.EqualValues(t, 1, attempts.Load(), "not again within the interval")
+
+	clk.advance(runningRequestsTTLRefreshInterval)
+	fail.Store(true)
+	pass()
+	require.EqualValues(t, 2, attempts.Load(), "due again once the interval has passed")
+	pass()
+	require.EqualValues(t, 3, attempts.Load(), "a failed refresh is retried on the next pass")
+
+	fail.Store(false)
+	pass()
+	require.EqualValues(t, 4, attempts.Load())
+	pass()
+	require.EqualValues(t, 4, attempts.Load(), "a refresh that succeeded waits for the interval again")
+}
+
+// The instance ID is the field name in every per-pod hash, so it is kept short, and it must be
+// fresh for every process.
+func TestNewRunningRequestsGatewayInstanceID_IsShortAndFresh(t *testing.T) {
+	a, b := newRunningRequestsGatewayInstanceID(), newRunningRequestsGatewayInstanceID()
+	require.NotEqual(t, a, b)
+	require.LessOrEqual(t, len(a), 13)
+	require.LessOrEqual(t, len(b), 13)
+}
+
+// The delta script is sent by SHA. Only the first call against a Redis that has not seen it
+// falls back to sending the body.
+func TestIncrPodRunningRequests_SendsScriptBySHA(t *testing.T) {
+	client := newTestRunningRequestsClient(t)
+	counter := &commandCounter{}
+	client.AddHook(counter)
+	store := &Store{redisClient: client}
+
+	require.True(t, store.incrPodRunningRequests(testNamespace, testPodName))
+	require.Equal(t, map[string]int{"evalsha": 1, "eval": 1}, counter.snapshot(),
+		"Redis answers NOSCRIPT once, and the body is sent")
+
+	before := counter.snapshot()
+	store.decrPodRunningRequests(testNamespace, testPodName)
+	require.Equal(t, map[string]int{"evalsha": 1}, counter.since(before))
+
+	field, err := client.HGet(context.Background(), runningRequestsKey(testNamespace, testPodName),
+		runningRequestsGatewayInstanceID).Result()
+	require.NoError(t, err)
+	require.Equal(t, "0", field)
 }

@@ -132,7 +132,7 @@ func TestModelClaimSleepLowerPriorityPreparedPool(t *testing.T) {
 	} else {
 		var lastStatus int
 		var lastBody, retryAfter string
-		require.NoError(t, wait.PollUntilContextTimeout(ctx, time.Second, 30*time.Second, true,
+		require.NoError(t, wait.PollUntilContextTimeout(ctx, pollInterval, 30*time.Second, true,
 			func(context.Context) (bool, error) {
 				response, body, err := sendLifecycleModelRequest(low.Name)
 				if err != nil {

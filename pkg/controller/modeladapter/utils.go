@@ -118,14 +118,14 @@ func DetectRuntimeSidecar(pod *corev1.Pod) bool {
 
 // BuildURLs constructs the API URLs for model adapter operations
 // useSidecar parameter determines whether to use runtime sidecar API or direct engine API
-func BuildURLs(podIP string, config config.RuntimeConfig, useSidecar bool, engineType string) URLConfig {
+func BuildURLs(podIP, enginePort string, config config.RuntimeConfig, useSidecar bool, engineType string) URLConfig {
 	var host string
 	if config.DebugMode {
 		host = "http://" + net.JoinHostPort("localhost", DefaultDebugInferenceEnginePort)
 	} else if useSidecar {
 		host = "http://" + net.JoinHostPort(podIP, DefaultRuntimeAPIPort)
 	} else {
-		host = "http://" + net.JoinHostPort(podIP, DefaultInferenceEnginePort)
+		host = "http://" + net.JoinHostPort(podIP, enginePort)
 	}
 
 	var apiPath, loadPath, unloadPath string

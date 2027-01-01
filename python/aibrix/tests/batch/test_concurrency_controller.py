@@ -15,13 +15,16 @@
 import pytest
 
 from aibrix.batch.client import (
+    CapacitySignal,
     ConcurrencyOutcome,
+    FixedConcurrencyController,
     InferenceError,
     InferenceErrorCode,
     LLMAdaptiveConcurrencyController,
     LLMAdaptiveConcurrencySettings,
     concurrency_outcome_from_result,
 )
+from aibrix.batch.client.engine import _CapacityScaledConcurrencyController
 
 
 def test_llm_controller_ignores_isolated_overload_error():
@@ -358,3 +361,159 @@ def test_concurrency_outcome_extracts_nested_llm_latency_metrics():
     assert outcome.ttft_seconds == 0.12
     assert outcome.tpot_seconds == 0.025
     assert outcome.e2e_tpot_seconds == 0.1
+
+
+def _capacity_scaled(
+    *,
+    initial_capacity: int,
+    initial_limit: int,
+    full_max_limit: int,
+    configured_capacity: int = 5,
+    settings: LLMAdaptiveConcurrencySettings | None = None,
+):
+    controller = LLMAdaptiveConcurrencyController(
+        initial_limit=initial_limit,
+        max_limit=full_max_limit,
+        settings=settings,
+    )
+    scaled = _CapacityScaledConcurrencyController(
+        controller,
+        configured_capacity=configured_capacity,
+        full_max_limit=full_max_limit,
+        capacity=CapacitySignal(count=initial_capacity),
+    )
+    return controller, scaled
+
+
+def test_capacity_growth_raises_limit_to_new_endpoint_count():
+    _, scaled = _capacity_scaled(
+        initial_capacity=1, initial_limit=1, full_max_limit=384
+    )
+    assert scaled.limit() == 1
+
+    scaled.update_capacity(CapacitySignal(count=5, version=1))
+
+    assert scaled.limit() == 5
+
+
+def test_capacity_growth_scales_limit_with_capacity_ratio():
+    _, scaled = _capacity_scaled(
+        initial_capacity=3, initial_limit=12, full_max_limit=384
+    )
+    assert scaled.limit() == 12
+
+    scaled.update_capacity(CapacitySignal(count=5, version=1))
+
+    assert scaled.limit() == 20
+
+
+def test_capacity_growth_raise_stays_within_scaled_max_limit():
+    # 3 of 5 endpoints scale the max limit 16 to 10; 5 of 5 restore 16.
+    _, scaled = _capacity_scaled(
+        initial_capacity=3, initial_limit=10, full_max_limit=16
+    )
+    assert scaled.limit() == 10
+
+    scaled.update_capacity(CapacitySignal(count=5, version=1))
+
+    assert scaled.limit() == 16  # ceil(10 * 5 / 3) = 17 is capped.
+
+
+def test_capacity_shrink_only_clamps_limit_as_before():
+    controller, scaled = _capacity_scaled(
+        initial_capacity=5, initial_limit=20, full_max_limit=20
+    )
+    reference = LLMAdaptiveConcurrencyController(initial_limit=20, max_limit=20)
+
+    scaled.update_capacity(CapacitySignal(count=2, version=1))
+    reference.set_max_limit(8)
+
+    assert scaled.limit() == reference.limit() == 8
+    assert controller._probing is reference._probing
+
+    scaled.update_capacity(CapacitySignal(count=5, version=2))
+    assert scaled.limit() == 20  # ceil(8 * 5 / 2) = 20 regains the loss.
+
+
+def test_capacity_flap_returns_limit_to_its_earlier_value():
+    # 40 sits below the scaled max of 64, so dropping to 7 of 8 endpoints does
+    # not clamp it. The recovery must not scale it up as though it had.
+    _, scaled = _capacity_scaled(
+        initial_capacity=8,
+        initial_limit=40,
+        full_max_limit=64,
+        configured_capacity=8,
+    )
+    assert scaled.limit() == 40
+
+    scaled.update_capacity(CapacitySignal(count=7, version=1))
+    assert scaled.limit() == 35  # 40 * 7 / 8
+
+    scaled.update_capacity(CapacitySignal(count=8, version=2))
+    assert scaled.limit() == 40  # ceil(35 * 8 / 7), back where it started
+
+
+def test_repeated_capacity_flaps_do_not_drift_the_limit():
+    _, scaled = _capacity_scaled(
+        initial_capacity=8,
+        initial_limit=40,
+        full_max_limit=64,
+        configured_capacity=8,
+    )
+
+    for version in range(1, 7):
+        scaled.update_capacity(
+            CapacitySignal(count=7 if version % 2 else 8, version=version)
+        )
+
+    assert scaled.limit() == 40
+
+
+def test_capacity_growth_from_zero_raises_to_endpoint_count():
+    _, scaled = _capacity_scaled(
+        initial_capacity=0, initial_limit=1, full_max_limit=384
+    )
+
+    scaled.update_capacity(CapacitySignal(count=3, version=1))
+
+    assert scaled.limit() == 3
+
+
+def test_capacity_growth_keeps_additive_increase_after_decrease():
+    settings = LLMAdaptiveConcurrencySettings(healthy_window=8, additive_increase=1)
+    # 1 of 4 endpoints scales the max limit 40 to 10.
+    controller, scaled = _capacity_scaled(
+        initial_capacity=1,
+        initial_limit=10,
+        full_max_limit=40,
+        configured_capacity=4,
+        settings=settings,
+    )
+    overload = ConcurrencyOutcome(success=False, status_code=503, retryable=True)
+    for _ in range(10):
+        scaled.on_complete(overload)
+    assert scaled.limit() == 9
+    assert controller._probing is False
+
+    scaled.update_capacity(CapacitySignal(count=2, version=1))
+    assert scaled.limit() == 18  # ceil(9 * 2 / 1)
+    assert controller._probing is False
+
+    for _ in range(8):
+        scaled.on_complete(ConcurrencyOutcome(success=True))
+    # Additive +1, not the probing step of +max(1, ceil(18 * 25%)) = +5.
+    assert scaled.limit() == 19
+
+
+def test_capacity_growth_leaves_fixed_controller_behavior_unchanged():
+    scaled = _CapacityScaledConcurrencyController(
+        FixedConcurrencyController(20),
+        configured_capacity=5,
+        full_max_limit=20,
+        capacity=CapacitySignal(count=1),
+    )
+    assert scaled.limit() == 4
+
+    scaled.update_capacity(CapacitySignal(count=5, version=1))
+
+    assert scaled.limit() == 20

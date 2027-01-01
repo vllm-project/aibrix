@@ -270,20 +270,25 @@ func mergeTransferParams(params []gjson.Result) []byte {
 }
 
 // Drops every copy the client sent, in one pass: sjson only edits the first,
-// and with a repeated key vLLM takes the last one.
-func setTransferParams(body, params []byte) ([]byte, error) {
+// and with a repeated key vLLM takes the last one. The returned bool reports
+// whether body was actually modified.
+func setTransferParams(body, params []byte) ([]byte, bool, error) {
 	if !gjson.ValidBytes(body) {
-		return nil, errors.New("request body is not valid JSON")
+		return nil, false, errors.New("request body is not valid JSON")
 	}
 	root := gjson.ParseBytes(body)
 	if !root.IsObject() {
-		return nil, errors.New("request body is not a JSON object")
+		return nil, false, errors.New("request body is not a JSON object")
 	}
 	if !root.Get(ECTransferParamsField).Exists() {
 		if params == nil {
-			return body, nil
+			return body, false, nil
 		}
-		return sjson.SetRawBytes(body, ECTransferParamsField, params)
+		updated, err := sjson.SetRawBytes(body, ECTransferParamsField, params)
+		if err != nil {
+			return nil, false, err
+		}
+		return updated, true, nil
 	}
 	out := make([]byte, 0, len(body)+len(params))
 	out = append(out, '{')
@@ -306,7 +311,7 @@ func setTransferParams(body, params []byte) ([]byte, error) {
 		out = append(out, `"`+ECTransferParamsField+`":`...)
 		out = append(out, params...)
 	}
-	return append(out, '}'), nil
+	return append(out, '}'), true, nil
 }
 
 func (e *Executor) encode(routingCtx *types.RoutingContext, pod *v1.Pod, index int, item string, timeout time.Duration) (gjson.Result, error) {

@@ -45,6 +45,9 @@ const (
 	// Model & Deployment Headers
 	HeaderErrorNoModelInRequest = "x-error-no-model-in-request"
 	HeaderErrorNoModelBackends  = "x-error-no-model-backends"
+	// HeaderErrorNoCanaryBackends marks a canary request that found no routable
+	// canary pod for its model. It never falls back to production pods.
+	HeaderErrorNoCanaryBackends = "x-aibrix-error-no-canary-backends"
 
 	// Streaming Headers
 	HeaderErrorStream                    = "x-error-stream"
@@ -68,9 +71,12 @@ const (
 	HeaderExternalFilter      = "external-filter"
 	HeaderConfigProfile       = "config-profile"
 	HeaderAIBrixConfigProfile = "x-aibrix-config-profile"
+	// HeaderCanary marks a request as canary traffic. Only the value "true" is
+	// accepted; the header is ignored entirely when canary routing is disabled.
+	HeaderCanary = "x-aibrix-canary"
 	// HeaderPriorityTier declares the priority tier of the request (for
 	// example batch or background) so the gateway can map it to the upstream
-	// vLLM request priority. See gateway_req_priority.go.
+	// vLLM request priority. See util/req_priority.go.
 	HeaderPriorityTier = "x-aibrix-priority-tier"
 	// HeaderSessionID aliases the shared session-affinity header used by request parsing and routing.
 	HeaderSessionID = constants.HeaderSessionID
@@ -82,14 +88,10 @@ const (
 	// HeaderMockPDFailure injects a failure on the selected mock PD role.
 	HeaderMockPDFailure = HeaderMockPrefix + "fail"
 
-	// RPM & TPM Update Errors
+	// TPM Update Errors
 	HeaderUpdateTPM        = "x-update-tpm"
-	HeaderUpdateRPM        = "x-update-rpm"
-	HeaderErrorRPMExceeded = "x-error-rpm-exceeded"
 	HeaderErrorTPMExceeded = "x-error-tpm-exceeded"
-	HeaderErrorIncrRPM     = "x-error-incr-rpm"
 	HeaderErrorIncrTPM     = "x-error-incr-tpm"
-	HeaderErrorGetRPM      = "x-error-get-rpm"
 	HeaderErrorGetTPM      = "x-error-get-tpm"
 
 	// Model RPS Errors
@@ -100,8 +102,7 @@ const (
 	HeaderErrorReplicaInflightExceeded = "x-error-model-replica-inflight-exceeded"
 
 	// Rate Limiting defaults
-	DefaultRPM           = 100
-	DefaultTPMMultiplier = 1000
+	DefaultTPM = 100_000
 
 	// Envs
 	EnvRoutingAlgorithm = "ROUTING_ALGORITHM"
@@ -117,6 +118,8 @@ const (
 	ErrorCodeVideoJobPodUnavailable     = "video_job_pod_unavailable"
 	ErrorCodeReplicaInflightExceeded    = "replica_inflight_exceeded"
 	ErrorCodeUnsupportedRoutingStrategy = "unsupported_routing_strategy"
+	ErrorCodeInvalidCanaryHeader        = "invalid_canary_header"
+	ErrorCodeNoCanaryBackends           = "no_canary_backends"
 
 	// Embedding Constraints
 	// https://github.com/openai/openai-go/blob/main/embedding.go#L126
@@ -208,8 +211,11 @@ const (
 
 var (
 	ErrorUnknownResponse = errors.New("unknown response")
-	requestBuffers       sync.Map // Thread-safe map to track buffers per request
-	streamBuffers        sync.Map // Thread-safe map to track the trailing partial SSE line per streaming request
+	// requestBuffers, streamBuffers and streamUsage hold per-request response state. They are
+	// keyed by RoutingContext.TrackerKey, never by the request ID: that is the client's trace
+	// ID when it sends a traceparent, and concurrent requests of one trace share it.
+	requestBuffers sync.Map // Thread-safe map to track buffers per request
+	streamBuffers  sync.Map // Thread-safe map to track the trailing partial SSE line per streaming request
 	// streamUsage holds the latest usage of a streaming response that has not ended
 	// yet. With stream_options.continuous_usage_stats (vLLM, SGLang) every chunk carries
 	// a running usage object, so usage alone does not mean the stream is over.
