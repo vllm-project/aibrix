@@ -27,7 +27,7 @@ patches:
   target:
     kind: Deployment
     name: gateway-plugins
-    namespace: aibrix-system
+    namespace: system
     version: v1
 
 images:

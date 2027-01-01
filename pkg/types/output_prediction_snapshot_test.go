@@ -63,10 +63,19 @@ func TestOutputPredictionCachesZero(t *testing.T) {
 }
 
 func TestOutputPredictionChangesWithPredictor(t *testing.T) {
+	if (*RoutingContext)(nil).HasOutputPredictor() {
+		t.Fatal("nil context must report no output predictor")
+	}
 	ctx := &RoutingContext{prompt: promptState{tokens: []int{1}}}
+	if ctx.HasOutputPredictor() {
+		t.Fatal("fresh context must report no output predictor")
+	}
 	first := &changingOutputPredictor{first: 8}
 	second := &changingOutputPredictor{first: 64}
 	ctx.SetOutputPredictor(first)
+	if !ctx.HasOutputPredictor() {
+		t.Fatal("attached predictor must report true")
+	}
 	if got, err := ctx.TokenLength(); err != nil || got != 8 {
 		t.Fatalf("first prediction: got=%d err=%v", got, err)
 	}
@@ -77,6 +86,9 @@ func TestOutputPredictionChangesWithPredictor(t *testing.T) {
 		t.Fatalf("replacement prediction: got=%d err=%v", got, err)
 	}
 	ctx.SetOutputPredictor(nil)
+	if ctx.HasOutputPredictor() {
+		t.Fatal("detached predictor must report false")
+	}
 	if _, err := ctx.TokenLength(); err == nil {
 		t.Fatal("detached predictor should report an error")
 	}
@@ -173,29 +185,4 @@ func TestOutputPredictionAllocatedLazilyAndKeptAcrossReset(t *testing.T) {
 	if ctx.HasOutputPredictor() {
 		t.Fatal("reset context must report no output predictor")
 	}
-}
-
-func TestHasOutputPredictorLifecycle(t *testing.T) {
-	var nilCtx *RoutingContext
-	if nilCtx.HasOutputPredictor() {
-		t.Fatal("nil context must report no output predictor")
-	}
-
-	ctx := NewRoutingContext(context.Background(), "session-affinity", "model", "hello", "req-pred", "")
-	if ctx.HasOutputPredictor() {
-		t.Fatal("fresh context must report no output predictor")
-	}
-
-	ctx.SetOutputPredictor(&zeroOutputPredictor{})
-	if !ctx.HasOutputPredictor() {
-		t.Fatal("context with attached predictor must report true")
-	}
-
-	ctx.SetOutputPredictor(nil)
-	if ctx.HasOutputPredictor() {
-		t.Fatal("context with detached predictor must report false")
-	}
-
-	ctx.SetOutputPredictor(&zeroOutputPredictor{})
-	ctx.Delete()
 }

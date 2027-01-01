@@ -701,6 +701,9 @@ var promptFreeStrategies = map[string]struct{}{
 // with weight 0 is ignored. The gateway's own load-balance blend never reads the prompt.
 // An empty or invalid string is not prompt-free.
 func routesWithoutPrompt(strategy types.RoutingAlgorithm) bool {
+	if _, ok := promptFreeStrategies[string(strategy)]; ok {
+		return true
+	}
 	cfg, err := routing.ParseMultiRouterConfig(string(strategy))
 	if err != nil {
 		return false

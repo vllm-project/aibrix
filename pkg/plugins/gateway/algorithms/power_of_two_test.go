@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -46,6 +47,21 @@ func newPo2Ctx(requestID string) *types.RoutingContext {
 	return types.NewRoutingContext(context.Background(), RouterPowerOfTwo, po2TestModel, "", requestID, "")
 }
 
+func newPo2DeferredCtx(t *testing.T, requestID string) *types.RoutingContext {
+	t.Helper()
+	var builds atomic.Int64
+	ctx := newPo2Ctx(requestID)
+	ctx.DeferPromptText(func() (string, string) {
+		builds.Add(1)
+		return "deferred prompt", "deferred key"
+	})
+	t.Cleanup(func() {
+		assert.Zero(t, builds.Load(), "power-of-two must not build deferred prompt (%s)", requestID)
+		ctx.Delete()
+	})
+	return ctx
+}
+
 func TestPowerOfTwoRouter_NoReadyPods(t *testing.T) {
 	router := NewPowerOfTwoRouterWithCache(&po2FakeCache{})
 
@@ -58,7 +74,7 @@ func TestPowerOfTwoRouter_NoReadyPods(t *testing.T) {
 func TestPowerOfTwoRouter_SingleReadyPodIsChosenWithoutReadingCounts(t *testing.T) {
 	fake := &po2FakeCache{}
 	router := NewPowerOfTwoRouterWithCache(fake)
-	ctx := newPo2Ctx("req-single")
+	ctx := newPo2DeferredCtx(t, "req-single")
 
 	addr, err := router.Route(ctx, newPo2PodList(po2TestPods("pod1"), nil))
 
@@ -160,7 +176,7 @@ func TestPowerOfTwoRouter_CacheFailureStillRoutes(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			router := NewPowerOfTwoRouterWithCache(tt.fake)
-			ctx := newPo2Ctx("req-cache-failure")
+			ctx := newPo2DeferredCtx(t, "req-cache-failure")
 
 			addr, err := router.Route(ctx, newPo2PodList(po2TestPods("pod1", "pod2"), nil))
 
@@ -180,7 +196,7 @@ func TestPowerOfTwoRouter_ChoosesLeastLoadedPortOfTheChosenPod(t *testing.T) {
 		router := NewPowerOfTwoRouterWithCache(fake)
 		ports := map[string][]int{po2PodKey("pod1"): {8000, 8001, 8002, 8003}}
 
-		ctx := newPo2Ctx("req-dp")
+		ctx := newPo2DeferredCtx(t, "req-dp")
 		addr, err := router.Route(ctx, newPo2PodList(po2TestPods("pod1"), ports))
 
 		require.NoError(t, err)
@@ -201,7 +217,7 @@ func TestPowerOfTwoRouter_ChoosesLeastLoadedPortOfTheChosenPod(t *testing.T) {
 		router := NewPowerOfTwoRouterWithCache(fake)
 		ports := map[string][]int{po2PodKey("pod1"): {8000, 8001}, po2PodKey("pod2"): {8000, 8001}}
 
-		ctx := newPo2Ctx("req-dp-pods")
+		ctx := newPo2DeferredCtx(t, "req-dp-pods")
 		addr, err := router.Route(ctx, newPo2PodList(po2TestPods("pod1", "pod2"), ports))
 
 		require.NoError(t, err)
@@ -213,7 +229,7 @@ func TestPowerOfTwoRouter_ChoosesLeastLoadedPortOfTheChosenPod(t *testing.T) {
 	t.Run("single-port pod uses its only port", func(t *testing.T) {
 		router := NewPowerOfTwoRouterWithCache(&po2FakeCache{})
 
-		ctx := newPo2Ctx("req-one-port")
+		ctx := newPo2DeferredCtx(t, "req-one-port")
 		addr, err := router.Route(ctx, newPo2PodList(po2TestPods("pod1"), map[string][]int{po2PodKey("pod1"): {8000}}))
 
 		require.NoError(t, err)
@@ -224,7 +240,7 @@ func TestPowerOfTwoRouter_ChoosesLeastLoadedPortOfTheChosenPod(t *testing.T) {
 	t.Run("pod without listed ports falls back to its default port", func(t *testing.T) {
 		router := NewPowerOfTwoRouterWithCache(&po2FakeCache{})
 
-		ctx := newPo2Ctx("req-no-ports")
+		ctx := newPo2DeferredCtx(t, "req-no-ports")
 		addr, err := router.Route(ctx, newPo2PodList(po2TestPods("pod1"), map[string][]int{po2PodKey("pod1"): {}}))
 
 		require.NoError(t, err)
@@ -303,7 +319,7 @@ func TestPowerOfTwoRouter_ReadsRunningRequestsFromTheStore(t *testing.T) {
 			})
 			router := NewPowerOfTwoRouterWithCache(store)
 
-			ctx := newPo2Ctx("req-seeded")
+			ctx := newPo2DeferredCtx(t, "req-seeded")
 			_, err := router.Route(ctx, newPo2PodList(pods, nil))
 
 			require.NoError(t, err)
@@ -317,7 +333,8 @@ func TestPowerOfTwoRouter_ReadsRunningRequestsFromTheStore(t *testing.T) {
 func TestPowerOfTwoRouter_RequestLifecycleThroughTheCache(t *testing.T) {
 	g := newPo2Gateway(t, po2TestPods("pod1", "pod2"), nil)
 
-	ctx, _, err := g.pick("req-lifecycle")
+	ctx := newPo2DeferredCtx(t, "req-lifecycle")
+	_, err := g.router.Route(ctx, newPo2PodList(g.pods, g.ports))
 	require.NoError(t, err)
 	assert.Zero(t, g.running("pod1")+g.running("pod2"), "Route alone must not count the request")
 
