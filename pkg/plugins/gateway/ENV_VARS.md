@@ -96,6 +96,9 @@ falls back to plugin entry. The gateway ignores client headers with that name.
 For streaming requests, `request_end` measures TTFT to the first response body
 chunk and total time to the final chunk. On disaggregated requests, routing,
 prefill and KV transfer add up to TTFT. Decode time starts at the first chunk.
+Routing includes time spent receiving client headers and uploading the request
+body. A slow client can therefore produce `slowest_stage="routing"` even when
+the routing algorithm runs quickly.
 
 ---
 
@@ -107,7 +110,7 @@ Opt-in, strategy-independent Phase 0 performance telemetry exporting low-cardina
 |---|---|---|---|---|
 | `AIBRIX_PERF_COLLECTOR_ENABLED` | bool | `false` | Master switch for the performance telemetry collector. When `false`, the gateway registers zero `aibrix_perf_*` Prometheus series, allocates no per-request `perfState`, and performs zero per-request collector callbacks. | [cmd/plugins/main.go](../../../cmd/plugins/main.go), [telemetry/config.go](telemetry/config.go) |
 | `AIBRIX_PERF_COLLECTOR_SAMPLE_RATE` | float64 | `0.1` | Sampling rate in `[0.0, 1.0]` for gateway-observed streaming `LastGeneratedOutputTime` scanning (when `engine_native` metrics are not active on the pod/endpoint, or when `AIBRIX_PERF_COLLECTOR_PAIRED_VALIDATION=true`) and async `RequestPerformanceRecord` sink export. `0` disables sampled `gateway_observed` TPOT tracking and sink export while keeping 100% unsampled Prometheus metrics (arrivals, completions, tokens, E2E, `engine_native` latencies, and `gateway_observed` TTFT). Invalid values fall back to `0.1`. | [telemetry/config.go](telemetry/config.go), [telemetry/collector.go](telemetry/collector.go) |
-| `AIBRIX_PERF_COLLECTOR_PAIRED_VALIDATION` | bool | `false` | Forces `gateway_observed` TTFT (on all streaming requests) and `gateway_observed` TPOT (on sampled streaming requests) alongside `engine_native` metrics so operators can measure live paired MAPE (`engine_native` vs `gateway_observed`) without disabling engine metrics. | [telemetry/config.go](telemetry/config.go), [telemetry/collector.go](telemetry/collector.go) |
+| `AIBRIX_PERF_COLLECTOR_PAIRED_VALIDATION` | bool | `false` | Emits `gateway_observed` TTFT for eligible streams and TPOT for sampled streams alongside `engine_native` metrics. Gateway TTFT starts at Envoy ingress and includes routing and queueing. Engine-native TTFT excludes those intervals, so the difference includes real latency and cannot be interpreted as measurement error alone. | [telemetry/config.go](telemetry/config.go), [telemetry/collector.go](telemetry/collector.go) |
 | `AIBRIX_PERF_COLLECTOR_SINK_PATH` | string | `""` | Optional JSONL export target (`stdout`, `-`, `stderr`, or a filesystem path) for sampled ZDR-safe `RequestPerformanceRecord` entries (strictly numeric measurements and low-cardinality metadata; never prompt/response text or PII). Filesystem targets are opened append-only with mode `0600` and have no built-in rotation or size cap (manage externally via logrotate/sidecar, or use `stdout` with container log collection). Empty disables the async sink with zero goroutines or channels. | [telemetry/config.go](telemetry/config.go), [telemetry/sink.go](telemetry/sink.go) |
 | `AIBRIX_PERF_COLLECTOR_SINK_BUFFER_SIZE` | int | `4096` | Bounded channel capacity for the non-blocking async JSONL record sink. When saturated, new records are dropped immediately and counted by `aibrix_perf_collector_dropped_records_total{reason="buffer_full"}` without stalling `ext_proc`. | [telemetry/config.go](telemetry/config.go), [telemetry/sink.go](telemetry/sink.go) |
 

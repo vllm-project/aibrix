@@ -1,0 +1,66 @@
+suite: Gateway ingress timestamps
+templates:
+  - gateway-instance/gateway.yaml
+tests:
+  - it: sends the Envoy request start to inference and both video filters on each listener
+    release:
+      name: aibrix
+      namespace: inference
+    set:
+      gateway.http.enabled: true
+      gateway.tls.enabled: true
+      gateway.tls.secretName: aibrix-gateway-tls
+    documentSelector:
+      path: kind
+      value: EnvoyPatchPolicy
+    asserts:
+      - contains:
+          path: spec.jsonPatches
+          content:
+            type: type.googleapis.com/envoy.config.listener.v3.Listener
+            name: inference/aibrix-eg/http
+            operation: &inference
+              op: add
+              jsonPath: '$..http_filters[?(@.name == "envoy.filters.http.ext_proc/envoyextensionpolicy/inference/aibrix-gateway-plugins-extension-policy/extproc/0")].typed_config'
+              path: /grpc_service/initial_metadata
+              value: &timestamp
+                - key: x-aibrix-request-start-ns
+                  value: "%START_TIME(%s%9f)%"
+      - contains:
+          path: spec.jsonPatches
+          content:
+            type: type.googleapis.com/envoy.config.listener.v3.Listener
+            name: inference/aibrix-eg/http
+            operation: &videos
+              op: add
+              jsonPath: '$..http_filters[?(@.name == "envoy.filters.http.ext_proc/envoyextensionpolicy/inference/aibrix-gateway-plugins-videos-extension-policy/extproc/0")].typed_config'
+              path: /grpc_service/initial_metadata
+              value: *timestamp
+      - contains:
+          path: spec.jsonPatches
+          content:
+            type: type.googleapis.com/envoy.config.listener.v3.Listener
+            name: inference/aibrix-eg/http
+            operation: &streaming
+              op: add
+              jsonPath: '$..http_filters[?(@.name == "envoy.filters.http.ext_proc/envoyextensionpolicy/inference/aibrix-gateway-plugins-videos-streaming-extension-policy/extproc/0")].typed_config'
+              path: /grpc_service/initial_metadata
+              value: *timestamp
+      - contains:
+          path: spec.jsonPatches
+          content:
+            type: type.googleapis.com/envoy.config.listener.v3.Listener
+            name: inference/aibrix-eg/https
+            operation: *inference
+      - contains:
+          path: spec.jsonPatches
+          content:
+            type: type.googleapis.com/envoy.config.listener.v3.Listener
+            name: inference/aibrix-eg/https
+            operation: *videos
+      - contains:
+          path: spec.jsonPatches
+          content:
+            type: type.googleapis.com/envoy.config.listener.v3.Listener
+            name: inference/aibrix-eg/https
+            operation: *streaming
