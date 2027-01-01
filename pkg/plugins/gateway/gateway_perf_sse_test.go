@@ -1004,7 +1004,7 @@ func TestObservePerfStreamingChunk_ScanDoneEdgeCases(t *testing.T) {
 				ResponseBody: &extProcPb.HttpBody{Body: visChunk2, EndOfStream: false},
 			},
 		}
-		_, _, _ = s.handleResponseBody(context.Background(), rctx, "req-scandone-2", req, utils.User{}, 0, "m1", true, false, nil, p)
+		_, _, _ = s.handleResponseBody(context.Background(), rctx, "req-scandone-2", req, utils.User{}, "m1", true, false, nil, p)
 		require.False(t, p.scanDone)
 		require.True(t, p.lastGeneratedOutputTime.After(t3) || p.lastGeneratedOutputTime.Equal(t3))
 	})

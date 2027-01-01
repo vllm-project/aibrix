@@ -33,13 +33,23 @@ class User(BaseModel):
 
     Matches Go implementation:
     - Name: Required, user identifier
-    - RPM: Requests per minute limit
+    - RPM: Legacy field retained for compatibility and ignored by the gateway
     - TPM: Tokens per minute limit
     """
 
     name: str = Field(..., description="User name (required)")
-    rpm: int = Field(default=0, description="Requests per minute limit")
-    tpm: int = Field(default=0, description="Tokens per minute limit")
+    rpm: int = Field(
+        default=0,
+        description=(
+            "Legacy value ignored by the gateway. For a request limit shared "
+            "by all users, set requestsPerSecond on the model profile."
+        ),
+        json_schema_extra={"deprecated": True},
+    )
+    tpm: int = Field(
+        default=0,
+        description="Tokens per minute limit. Zero selects the gateway default of 100,000.",
+    )
 
     @field_validator("rpm", "tpm")
     @classmethod
@@ -108,7 +118,7 @@ async def create_user(request: Request, user: User) -> UserResponse:
     # Store user as JSON
     await store.set(key, user.model_dump_json())
 
-    logger.info(f"Created user: {user.name}, rpm={user.rpm}, tpm={user.tpm}")
+    logger.info(f"Created user: {user.name}, tpm={user.tpm}")
     return UserResponse(message=f"Created User: {user.name}", user=user)
 
 
@@ -166,7 +176,7 @@ async def update_user(request: Request, user: User) -> UserResponse:
     # Update user
     await store.set(key, user.model_dump_json())
 
-    logger.info(f"Updated user: {user.name}, rpm={user.rpm}, tpm={user.tpm}")
+    logger.info(f"Updated user: {user.name}, tpm={user.tpm}")
     return UserResponse(message=f"Updated User: {user.name}", user=user)
 
 

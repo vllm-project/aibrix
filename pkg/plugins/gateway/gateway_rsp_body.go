@@ -402,14 +402,15 @@ func reuseOrNewEmptyResponseBody(slot **extProcPb.ProcessingResponse) *extProcPb
 // HandleResponseBody parses and accounts for a response body but deliberately
 // does not finalize cache bookkeeping or release routerCtx. Process owns that
 // lifecycle and keeps the context valid until its final deferred cleanup.
-func (s *Server) HandleResponseBody(ctx context.Context, routerCtx *types.RoutingContext, requestID string, req *extProcPb.ProcessingRequest, user utils.User, rpm int64, model string, stream bool, hasCompleted bool) (*extProcPb.ProcessingResponse, bool, TokenUsage) {
-	return s.handleResponseBody(ctx, routerCtx, requestID, req, user, rpm, model, stream, hasCompleted, nil, nil)
+// The unused integer argument is retained for existing callers.
+func (s *Server) HandleResponseBody(ctx context.Context, routerCtx *types.RoutingContext, requestID string, req *extProcPb.ProcessingRequest, user utils.User, _ int64, model string, stream bool, hasCompleted bool) (*extProcPb.ProcessingResponse, bool, TokenUsage) {
+	return s.handleResponseBody(ctx, routerCtx, requestID, req, user, model, stream, hasCompleted, nil, nil)
 }
 
 // handleResponseBody implements HandleResponseBody, lazily initializing and
 // reusing *passThroughSlot (when passThroughSlot is non-nil) for unchanged
 // pass-through chunks that emit no headers or body edits.
-func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.RoutingContext, requestID string, req *extProcPb.ProcessingRequest, user utils.User, rpm int64, model string, stream bool, hasCompleted bool, passThroughSlot **extProcPb.ProcessingResponse, perf *perfState) (*extProcPb.ProcessingResponse, bool, TokenUsage) {
+func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.RoutingContext, requestID string, req *extProcPb.ProcessingRequest, user utils.User, model string, stream bool, hasCompleted bool, passThroughSlot **extProcPb.ProcessingResponse, perf *perfState) (*extProcPb.ProcessingResponse, bool, TokenUsage) {
 	if routerCtx == nil {
 		return util.GenerateErrorResponse(
 			envoyTypePb.StatusCode_InternalServerError,
@@ -498,9 +499,7 @@ func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.Routin
 					&metrics.SimpleMetricValue{Value: 1.0}, map[string]string{"reason": reason})
 				headers = util.BuildEnvoyProxyHeaders(headers, HeaderErrorIncrTPM, "true")
 			} else {
-				headers = util.BuildEnvoyProxyHeaders(headers,
-					HeaderUpdateRPM, strconv.FormatInt(rpm, 10),
-					HeaderUpdateTPM, strconv.FormatInt(tpm, 10))
+				headers = util.BuildEnvoyProxyHeaders(headers, HeaderUpdateTPM, strconv.FormatInt(tpm, 10))
 			}
 		}
 

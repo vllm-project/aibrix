@@ -633,7 +633,14 @@ curl -v http://${ENDPOINT}/v1/chat/completions \
 
 ## 限流 [#rate-limiting]
 
-网关支持按用户的每分钟请求数（RPM）和每分钟 token 数（TPM）限流。传入带唯一标识的 `user` 请求头，即可对该客户端启用限流。
+<div className="admonition warning">
+<p className="admonition-title">警告</p>
+
+<strong>网关不再按用户限制每分钟请求数（RPM）。</strong> 网关会忽略旧版 `rpm` 字段，且不再返回 RPM 响应头。若要限制同一 [模型配置](/zh/docs/production/model-deployment/) 下所有用户的请求总量，请设置 `requestsPerSecond`。如需为每位用户单独限制请求数，请在升级前在上游配置相应的配额。
+
+</div>
+
+启用 Redis 和限流后，网关会检查 `user` 请求头指定用户的每分钟 token 数（TPM）限制。若 `tpm` 为零或未设置，默认限额为 100,000 TPM。若要保留原先根据自定义 `rpm` 推算出的限额，请将 `tpm` 显式设为原 `rpm` 值的 1,000 倍。
 
 先在 metadata 服务中创建用户：
 
@@ -642,7 +649,7 @@ kubectl -n aibrix-system port-forward svc/aibrix-metadata-service 8090:8090
 
 curl http://localhost:8090/CreateUser \
   -H "Content-Type: application/json" \
-  -d '{"name": "your-user-id", "rpm": 100, "tpm": 1000}'
+  -d '{"name": "your-user-id", "tpm": 1000}'
 ```
 
 ```bash
@@ -660,7 +667,7 @@ curl -v http://${ENDPOINT}/v1/chat/completions \
 <div className="admonition note">
 <p className="admonition-title">备注</p>
 
-若不需要限流，可省略 `user` 头。要在网关上关闭用户 RPM/TPM 和模型 RPS 配额强制，请设置 `AIBRIX_DISABLE_RATE_LIMITING=true`。参见 [部署网关](/zh/docs/production/gateway/)。
+若不需要限流，可省略 `user` 头。要在网关上关闭用户 TPM 和模型 RPS 配额强制，请设置 `AIBRIX_DISABLE_RATE_LIMITING=true`。参见 [部署网关](/zh/docs/production/gateway/)。
 
 </div>
 
@@ -882,13 +889,9 @@ env:
 
 | 请求头名称 | 说明 |
 | --- | --- |
-| `x-update-rpm` | 表示 RPM（每分钟请求数）计数器更新成功。 |
 | `x-update-tpm` | 表示 TPM（每分钟 token 数）计数器更新成功。 |
-| `x-error-rpm-exceeded` | 表示请求超出允许的 RPM 限制。 |
 | `x-error-tpm-exceeded` | 表示请求超出允许的 TPM 限制。 |
-| `x-error-incr-rpm` | 递增 RPM 计数器时出错。 |
 | `x-error-incr-tpm` | 递增 TPM 计数器时出错。 |
-| `x-error-get-rpm` | 读取 RPM 计数器时出错。 |
 | `x-error-get-tpm` | 读取 TPM 计数器时出错。 |
 
 ## 调试指南 [#debugging-guidelines]
@@ -896,7 +899,7 @@ env:
 1. <strong>识别错误请求头</strong> — 检查 `x-error-routing` 、`x-error-user` 、`x-error-response-unmarshal` 和 `x-error-response-unknown` 以定位根因。请求体问题请检查 `x-error-request-body-processing` 和 `x-error-no-model-in-request` 。
 2. <strong>验证路由与模型分配</strong> — 确认已设置 `target-pod` 。若出现 `x-error-no-model-in-request` 或 `x-error-no-model-backends` ，请确认请求体包含有效模型名且该模型有活跃后端 Pod。若出现 `x-error-invalid-routing-strategy` ，请确认策略名受支持。
 3. <strong>诊断流式问题</strong> — 检查 `x-error-streaming` 和 `x-error-stream` 。若流式响应缺少用量统计，检查 `x-error-no-stream-options-include-usage` 。
-4. <strong>排查限流</strong> — 若请求被拒绝，检查 `x-error-rpm-exceeded` 或 `x-error-tpm-exceeded` 。若计数器更新失败，查看 `x-error-incr-rpm` 或 `x-error-incr-tpm` ；若无法读取计数器，查看 `x-error-get-rpm` 或 `x-error-get-tpm` 。更新成功由 `x-update-rpm` 和 `x-update-tpm` 表示。
+4. <strong>排查限流</strong> — 检查 `x-error-tpm-exceeded` 判断用户是否超出 token 限额，检查 `x-error-model-rps-exceeded` 判断模型是否超出请求限额。若 token 计数器读写失败，请检查 `x-error-get-tpm` 和 `x-error-incr-tpm`。更新成功时会设置 `x-update-tpm`。
 
 ### 检查网关对象状态 [#check-gateway-object-status]
 

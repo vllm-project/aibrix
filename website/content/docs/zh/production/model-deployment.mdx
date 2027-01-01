@@ -85,7 +85,7 @@ Profiles can also carry per-request routing thresholds in `routingConfig`: the l
 
 `requestsPerSecond` 为网关在一个 config profile 下向模型转发的每秒请求数设置硬上限。超出限制的请求会立即以 HTTP `429 Too Many Requests` 拒绝，不会进行任何路由或推理。
 
-这是 <strong>按 profile</strong> 的上限（所有用户合计），不同于按用户的 RPM/TPM 限制。可用于：
+同一模型 profile 的所有用户共享此上限。网关会单独检查每位用户的 token 限额（TPM）。可使用 profile 上限来：
 
 - 保护模型免受意外流量尖峰影响。
 - 在共享集群中为模型执行成本预算（GPU 小时）。

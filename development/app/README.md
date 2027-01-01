@@ -632,7 +632,9 @@ The surface is covered by `test_elastic_ep.py`.
 
 ## How to test AIBrix features
 
-### Gateway rpm/tpm configs
+### Gateway per-user rate limits
+
+The following example sets a per-user token limit. To limit requests across all users, set [`requestsPerSecond` on the model profile](../../pkg/plugins/gateway/ratelimiter/README.md#per-profile-model-rps).
 
 ```shell
 # note: not mandatory to create user to access gateway API
@@ -641,12 +643,13 @@ kubectl -n aibrix-system port-forward svc/aibrix-metadata-service 8090:8090 &
 
 curl http://localhost:8090/CreateUser \
   -H "Content-Type: application/json" \
-  -d '{"name": "your-user-name","rpm": 100,"tpm": 1000}'
+  -d '{"name": "your-user-name","tpm": 1000}'
 ```
 
 Test request
 ```shell
 curl -v http://localhost:8000/v1/chat/completions \
+  -H "user: your-user-name" \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer test-key-1234567890" \
   -d '{

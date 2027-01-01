@@ -1137,23 +1137,19 @@ func TestHandleResponseBody_WithUserAndTPM(t *testing.T) {
 	assert.Equal(t, TokenUsage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15}, usage)
 	headers := resp.GetResponseBody().GetResponse().GetHeaderMutation().GetSetHeaders()
 	foundTPM := false
-	foundRPM := false
 	foundReqID := false
 	for _, h := range headers {
+		assert.NotEqual(t, "x-update-rpm", h.Header.Key)
 		switch h.Header.Key {
 		case HeaderUpdateTPM:
 			foundTPM = true
 			assert.Equal(t, []byte("100"), h.Header.RawValue)
-		case HeaderUpdateRPM:
-			foundRPM = true
-			assert.Equal(t, []byte("42"), h.Header.RawValue)
 		case HeaderRequestID:
 			foundReqID = true
 			assert.Equal(t, []byte(requestID), h.Header.RawValue)
 		}
 	}
 	assert.True(t, foundTPM, "expected HeaderUpdateTPM in response")
-	assert.True(t, foundRPM, "expected HeaderUpdateRPM in response")
 	assert.Zero(t, failures, "a successful increment must not count a failure")
 	assert.True(t, foundReqID, "expected request-id in response")
 	mockRL.AssertExpectations(t)
@@ -1712,7 +1708,7 @@ func TestHandleResponseBody_TPMIncrError(t *testing.T) {
 				headers[h.Header.Key] = string(h.Header.RawValue)
 			}
 			assert.Equal(t, "true", headers[HeaderErrorIncrTPM])
-			assert.NotContains(t, headers, HeaderUpdateRPM)
+			assert.NotContains(t, headers, "x-update-rpm")
 			assert.NotContains(t, headers, HeaderUpdateTPM)
 			assert.Equal(t, requestID, headers[HeaderRequestID])
 			assert.Equal(t, 1.0, requestsWithUsage, "request_end must still run")
@@ -2994,7 +2990,7 @@ func TestRoutingContext_RespError(t *testing.T) {
 				ResponseBody: &extProcPb.HttpBody{Body: []byte(`{"model":"m1"`), EndOfStream: false},
 			},
 		}
-		midResp, complete, _ := s.handleResponseBody(context.Background(), midCtx, "req-mid", midReq, utils.User{}, 0, "m1", false, false, &slot, nil)
+		midResp, complete, _ := s.handleResponseBody(context.Background(), midCtx, "req-mid", midReq, utils.User{}, "m1", false, false, &slot, nil)
 		require.NotNil(t, midResp)
 		require.Nil(t, midResp.GetImmediateResponse())
 		require.False(t, complete)
@@ -3009,7 +3005,7 @@ func TestRoutingContext_RespError(t *testing.T) {
 				ResponseBody: &extProcPb.HttpBody{Body: []byte(`not-json`), EndOfStream: true},
 			},
 		}
-		badResp, complete, _ := s.handleResponseBody(context.Background(), badJSONCtx, "req-badjson", badReq, utils.User{}, 0, "m1", false, false, nil, nil)
+		badResp, complete, _ := s.handleResponseBody(context.Background(), badJSONCtx, "req-badjson", badReq, utils.User{}, "m1", false, false, nil, nil)
 		require.NotNil(t, badResp.GetImmediateResponse())
 		require.True(t, complete)
 		require.True(t, badJSONCtx.RespError)
@@ -3026,7 +3022,7 @@ func TestRoutingContext_RespError(t *testing.T) {
 				},
 			},
 		}
-		fakeResp, complete, _ := s.handleResponseBody(context.Background(), fake200Ctx, "req-fake200", fakeReq, utils.User{}, 0, "m1", false, false, nil, nil)
+		fakeResp, complete, _ := s.handleResponseBody(context.Background(), fake200Ctx, "req-fake200", fakeReq, utils.User{}, "m1", false, false, nil, nil)
 		require.NotNil(t, fakeResp.GetImmediateResponse())
 		require.True(t, complete)
 		require.True(t, fake200Ctx.RespError)
@@ -3046,7 +3042,7 @@ func TestRoutingContext_RespError(t *testing.T) {
 				},
 			},
 		}
-		resp, complete, _ := s.handleResponseBody(context.Background(), rctx, "req-sse-err", errChunk, utils.User{}, 0, "m1", true, false, nil, nil)
+		resp, complete, _ := s.handleResponseBody(context.Background(), rctx, "req-sse-err", errChunk, utils.User{}, "m1", true, false, nil, nil)
 		require.NotNil(t, resp.GetImmediateResponse())
 		require.True(t, complete)
 		require.True(t, rctx.RespError)

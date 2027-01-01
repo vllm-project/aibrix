@@ -633,7 +633,14 @@ The supported tier names are fixed in this release. Per-tier values a deployment
 
 ## Rate Limiting [#rate-limiting]
 
-The gateway supports per-user rate limiting on requests per minute (RPM) and tokens per minute (TPM). Pass the `user` header with a unique identifier to enable rate-limit enforcement for that client.
+<div className="admonition warning">
+<p className="admonition-title">Warning</p>
+
+**The gateway no longer enforces per-user requests per minute (RPM).** It ignores the legacy `rpm` field and no longer emits RPM response headers. To limit requests across all users of a [model profile](/en/docs/production/model-deployment/), set `requestsPerSecond`. If you need per-user request quotas, configure them upstream before upgrading.
+
+</div>
+
+With Redis and rate limiting enabled, the gateway checks the tokens per minute (TPM) limit for the user named in the `user` header. If `tpm` is zero or omitted, the limit is 100,000 TPM. To preserve a limit previously derived from a custom `rpm`, set `tpm` explicitly to the old `rpm` value multiplied by 1,000.
 
 Create the user in the metadata service first:
 
@@ -642,7 +649,7 @@ kubectl -n aibrix-system port-forward svc/aibrix-metadata-service 8090:8090
 
 curl http://localhost:8090/CreateUser \
   -H "Content-Type: application/json" \
-  -d '{"name": "your-user-id", "rpm": 100, "tpm": 1000}'
+  -d '{"name": "your-user-id", "tpm": 1000}'
 ```
 
 ```bash
@@ -660,7 +667,7 @@ curl -v http://${ENDPOINT}/v1/chat/completions \
 <div className="admonition note">
 <p className="admonition-title">Note</p>
 
-If rate limiting is not needed, the `user` header can be omitted. To disable user RPM/TPM and model RPS quota enforcement on the gateway, set `AIBRIX_DISABLE_RATE_LIMITING=true`. See [Deploying Gateway](/en/docs/production/gateway/).
+If rate limiting is not needed, the `user` header can be omitted. To disable user TPM and model RPS quota enforcement on the gateway, set `AIBRIX_DISABLE_RATE_LIMITING=true`. See [Deploying Gateway](/en/docs/production/gateway/).
 
 </div>
 
@@ -882,13 +889,9 @@ This section describes the custom headers used in request processing for routing
 
 | Header Name | Description |
 | --- | --- |
-| `x-update-rpm` | Indicates the RPM (requests per minute) counter was updated successfully. |
 | `x-update-tpm` | Indicates the TPM (tokens per minute) counter was updated successfully. |
-| `x-error-rpm-exceeded` | Signals that the request exceeded the allowed RPM limit. |
 | `x-error-tpm-exceeded` | Signals that the request exceeded the allowed TPM limit. |
-| `x-error-incr-rpm` | Error encountered while incrementing the RPM counter. |
 | `x-error-incr-tpm` | Error encountered while incrementing the TPM counter. |
-| `x-error-get-rpm` | Error encountered while reading the RPM counter. |
 | `x-error-get-tpm` | Error encountered while reading the TPM counter. |
 
 ## Debugging Guidelines [#debugging-guidelines]
@@ -896,7 +899,7 @@ This section describes the custom headers used in request processing for routing
 1. **Identify error headers** — inspect `x-error-routing`, `x-error-user`, `x-error-response-unmarshal`, and `x-error-response-unknown` to locate the root cause. For request body issues, check `x-error-request-body-processing` and `x-error-no-model-in-request`.
 2. **Verify routing and model assignment** — confirm `target-pod` is set. If `x-error-no-model-in-request` or `x-error-no-model-backends` appears, verify the request body includes a valid model name and that the model has active backend pods. If `x-error-invalid-routing-strategy` is present, confirm the strategy name is supported.
 3. **Diagnose streaming issues** — check `x-error-streaming` and `x-error-stream`. If usage statistics are missing from a streaming response, inspect `x-error-no-stream-options-include-usage`.
-4. **Investigate rate limiting** — if a request was rejected, check `x-error-rpm-exceeded` or `x-error-tpm-exceeded`. If counters failed to update, look for `x-error-incr-rpm` or `x-error-incr-tpm`; if they could not be read, `x-error-get-rpm` or `x-error-get-tpm`. Successful updates are indicated by `x-update-rpm` and `x-update-tpm`.
+4. **Investigate rate limiting** — check `x-error-tpm-exceeded` for user token limits and `x-error-model-rps-exceeded` for model request limits. For token counter failures, check `x-error-get-tpm` and `x-error-incr-tpm`. A successful update sets `x-update-tpm`.
 
 ### Check gateway object status [#check-gateway-object-status]
 
