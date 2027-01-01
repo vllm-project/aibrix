@@ -232,7 +232,7 @@ func (r *RoleSetReconciler) calculateStatusFromPodSets(ctx context.Context, rs *
 		// Check if PodSet is updated (has current template hash)
 		if podSet.Labels[constants.RoleTemplateHashLabelKey] == currentHash {
 			updatedReplicas++
-			if isPodSetReady(&podSet) {
+			if isPodSetActive(&podSet) && isPodSetReady(&podSet) {
 				updatedReadyReplicas++
 			}
 		}
