@@ -83,9 +83,12 @@ type prefixCachePrebleRouter struct {
 	// podKeys is the pod set last applied by syncPodSet.
 	podKeys map[string]struct{}
 
-	// startOnce starts the eviction loop on the first Route call, so routers
-	// that never serve a Preble request run no background goroutine.
+	// startOnce starts the eviction loop on the first Route or PostRouteUpdate
+	// call, so routers that never serve a Preble request run no background goroutine.
 	startOnce sync.Once
+	stopOnce  sync.Once
+	stopCh    chan struct{}
+	doneCh    chan struct{}
 	// loopStarts counts eviction loop launches; tests use it to check the loop
 	// starts lazily and only once.
 	loopStarts atomic.Int32
@@ -345,10 +348,38 @@ func (h *SlidingWindowHistogram) removeEntryLocked(entry histogramEntry) {
 	}
 }
 
+func (p *prefixCachePrebleRouter) startEvictionLoop() {
+	p.startOnce.Do(func() {
+		p.stopCh = make(chan struct{})
+		p.doneCh = make(chan struct{})
+		p.loopStarts.Add(1)
+		go p.evictionLoop()
+	})
+}
+
+// stopEvictionLoop waits for maintenance to finish and prevents future starts.
+func (p *prefixCachePrebleRouter) stopEvictionLoop() {
+	p.stopOnce.Do(func() {
+		// Wait for a concurrent start or claim startOnce if the router is idle.
+		p.startOnce.Do(func() {})
+		if p.stopCh != nil {
+			close(p.stopCh)
+			<-p.doneCh
+		}
+	})
+}
+
 func (p *prefixCachePrebleRouter) evictionLoop() {
+	defer close(p.doneCh)
 	ticker := time.NewTicker(evictionLoopInterval)
-	for range ticker.C {
-		p.maintain()
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			p.maintain()
+		case <-p.stopCh:
+			return
+		}
 	}
 }
 
@@ -524,10 +555,7 @@ func collectMatchedReadyPods(modelPods map[string]time.Time, readyPodsByKey map[
 }
 
 func (p *prefixCachePrebleRouter) Route(ctx *types.RoutingContext, readyPodList types.PodList) (string, error) {
-	p.startOnce.Do(func() {
-		p.loopStarts.Add(1)
-		go p.evictionLoop()
-	})
+	p.startEvictionLoop()
 
 	readyPods := readyPodList.All()
 
@@ -633,6 +661,8 @@ func (p *prefixCachePrebleRouter) Route(ctx *types.RoutingContext, readyPodList 
 }
 
 func (p *prefixCachePrebleRouter) PostRouteUpdate(ctx *types.RoutingContext, readyPodList types.PodList, targetPod *v1.Pod) error {
+	p.startEvictionLoop()
+
 	tokens, err := utils.TokenizeInputText(ctx.PrefixText())
 	if err != nil {
 		return err
