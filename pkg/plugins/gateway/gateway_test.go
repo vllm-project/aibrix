@@ -950,6 +950,50 @@ func testHandleRecvErrorCanceled(t *testing.T, completed bool, wantMetric, wantS
 	mc.AssertExpectations(t)
 }
 
+func TestProcessOnceLogsRequestStartAfterSend(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		bodyless bool
+		sendErr  error
+	}{
+		{"body", false, nil},
+		{"body send failure", false, io.EOF},
+		{"headers only", true, nil},
+		{"headers send failure", true, io.EOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureKlog(t, "0")
+			_, mc := newVoicesServer(t)
+			mc.On("DoneRequestCount", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return().Maybe()
+			s := newProcessTestServer(openShutdownCh(), mc)
+			ctx := context.Background()
+			st := &processState{ctx: ctx, rootSpan: trace.SpanFromContext(ctx), requestID: "log-order", routingStart: time.Now().Add(-time.Second)}
+			srv := &mockProcessServer{ctx: ctx}
+			strategy := &configPb.HeaderValue{Key: HeaderRoutingStrategy, RawValue: []byte("random")}
+			req := voiceHeadersRequest(http.MethodGet, PathAudioVoices+"?model=tts-1", true, strategy)
+			if !tc.bodyless {
+				srv.On("Recv").Return(voiceHeadersRequest(http.MethodPost, PathChatCompletions, false, strategy), nil).Once()
+				srv.On("Send", mock.Anything).Return(nil).Once()
+				require.NoError(t, s.processOnce(srv, st))
+				req = &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_RequestBody{
+					RequestBody: &extProcPb.HttpBody{Body: []byte(`{"model":"tts-1","messages":[{"role":"user","content":"hello"}]}`), EndOfStream: true},
+				}}
+			}
+			srv.On("Recv").Return(req, nil).Once()
+			srv.On("Send", mock.Anything).Return(tc.sendErr).Once().Run(func(mock.Arguments) {
+				assert.NotContains(t, logs(), `"request_start"`)
+			})
+			require.ErrorIs(t, s.processOnce(srv, st), tc.sendErr)
+			require.Equal(t, 1, strings.Count(logs(), `"request_start"`))
+			delay := st.routerCtx.GetRoutingDelay()
+			require.GreaterOrEqual(t, delay, time.Second)
+			assert.Contains(t, logs(), `routing_time_taken="`+delay.String()+`"`)
+			assert.Contains(t, logs(), `routing_decision_time="`+st.routingStart.Add(delay).UTC().Format(time.RFC3339Nano)+`"`)
+			srv.AssertExpectations(t)
+		})
+	}
+}
+
 func TestRoutingStart(t *testing.T) {
 	entry := time.Now()
 	ingress := entry.Add(-125 * time.Millisecond)

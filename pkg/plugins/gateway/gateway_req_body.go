@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
@@ -41,7 +42,29 @@ import (
 	"github.com/vllm-project/aibrix/pkg/utils"
 )
 
+// Snapshot the decision before AddRequestCount changes the outstanding count.
+// The klog timestamp reflects emission, which can be later than the decision.
+type requestStartLog struct {
+	fields   []any
+	decision time.Time
+}
+
+func (l *requestStartLog) emit() {
+	if l.fields == nil {
+		return
+	}
+	fields := append(l.fields, "routing_decision_time", l.decision.UTC().Format(time.RFC3339Nano))
+	*l = requestStartLog{}
+	klog.InfoS("request_start", fields...)
+}
+
 func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.RoutingContext, requestID string, req *extProcPb.ProcessingRequest, user utils.User) (*extProcPb.ProcessingResponse, string, bool, int64) {
+	var start requestStartLog
+	defer start.emit()
+	return s.handleRequestBody(ctx, routingCtx, requestID, req, user, &start)
+}
+
+func (s *Server) handleRequestBody(ctx context.Context, routingCtx *types.RoutingContext, requestID string, req *extProcPb.ProcessingRequest, user utils.User, requestStart *requestStartLog) (*extProcPb.ProcessingResponse, string, bool, int64) {
 	var term int64 // Identify the trace window
 
 	requestPath := routingCtx.ReqPath
@@ -202,7 +225,8 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		headers = util.BuildEnvoyProxyHeaders(headers,
 			HeaderModel, model,
 			"content-length", strconv.Itoa(len(routingCtx.ReqBody)))
-		klog.InfoS("request_start", "request_id", requestID, "request_path", requestPath, "model", model, "stream", stream)
+		requestStart.decision = time.Now()
+		requestStart.fields = []any{"request_id", requestID, "request_path", requestPath, "model", model, "stream", stream}
 	} else {
 		externalFilter := routingCtx.ReqHeaders[HeaderExternalFilter]
 		targetPodIP, err := s.selectTargetPod(ctx, routingCtx, candidatePods, externalFilter)
@@ -231,9 +255,10 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 			request_count = getRunningRequestsByPod(s, targetPodName, targetNamespace)
 		}
 
+		start := routingCtx.RoutingStart()
 		routingDelay := routingCtx.GetRoutingDelay()
 		if resolved, _ := routing.ResolveExclusiveStrategy(string(routingAlgorithm)); resolved == string(routing.RouterPD) && !routingCtx.PrefillStartTime.IsZero() {
-			routingDelay = routingCtx.PrefillStartTime.Sub(routingCtx.RoutingStart())
+			routingDelay = routingCtx.PrefillStartTime.Sub(start)
 		}
 		if routingCtx.Span != nil {
 			routingCtx.Span.SetAttributes(
@@ -248,9 +273,10 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 				attribute.Int64("routing_time_taken_ms", routingDelay.Milliseconds()),
 			)
 		}
-		klog.InfoS("request_start", "request_id", requestID, "request_path", requestPath, "model", model, "stream", stream, "routing_strategy", routingAlgorithm,
+		requestStart.decision = start.Add(routingDelay)
+		requestStart.fields = []any{"request_id", requestID, "request_path", requestPath, "model", model, "stream", stream, "routing_strategy", routingAlgorithm,
 			"resolved_strategy", routingCtx.ResolvedStrategy,
-			"target_pod", targetPodName, "target_pod_ip", targetPodIP, "outstanding_requests", request_count, "routing_time_taken", routingDelay)
+			"target_pod", targetPodName, "target_pod_ip", targetPodIP, "outstanding_requests", request_count, "routing_time_taken", routingDelay}
 	}
 
 	needsRollback = false
@@ -596,8 +622,7 @@ func unplacedModelClaimState(phase string) string {
 // getRunningRequestsByPod fetches the local metric slot for a pod's running-request
 // count, with a safe zero fallback. This is the periodically synced cache
 // (RealtimeNumRequestsRunning), not a live cross-gateway read -- fine for per-request
-// logging (request_start/request_end sit on the ext_proc Send path, where an extra
-// Redis round trip is not worth paying), but not for a routing or admission decision.
+// logging without an extra Redis round trip, but not for a routing or admission decision.
 // Use cache.GetPodRunningRequests (or, for admission, AdmitPodRunningRequest -- see
 // gateway_inflight.go's enforceReplicaInflight) for those.
 func getRunningRequestsByPod(s *Server, podName, namespace string) float64 {

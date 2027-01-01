@@ -176,6 +176,7 @@ type recvResult struct {
 }
 
 type processState struct {
+	requestStart       requestStartLog
 	routingStart       time.Time
 	ctx                context.Context
 	requestID          string
@@ -728,6 +729,8 @@ func (s *Server) processOnce(srv extProcPb.ExternalProcessor_ProcessServer, st *
 		return s.abortForShutdown(st, "server shutdown requested; aborting blocked Recv")
 	}
 
+	// Keep request_start off the path to Send, even when Send fails.
+	defer st.requestStart.emit()
 	resp, err := s.handleProcessingRequest(st, req)
 	if err != nil {
 		return err
@@ -887,18 +890,17 @@ func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.Proces
 
 	switch req.Request.(type) {
 	case *extProcPb.ProcessingRequest_RequestHeaders:
-		resp, st.user, st.routerCtx, st.traceTerm = s.handleRequestHeaders(st.ctx, st.requestID, st.rootSpan, req)
+		resp, st.user, st.routerCtx, st.traceTerm = s.handleRequestHeaders(st.ctx, st.requestID, st.rootSpan, req, st.routingStart, &st.requestStart)
 		if st.routerCtx != nil {
 			st.model = st.routerCtx.Model
 			st.routerCtx.Span = st.rootSpan
-			st.routerCtx.RoutingStartTime = st.routingStart
 			st.requestID = st.routerCtx.RequestID // sync requestID if it was overridden by traceparent header
 		}
 		s.recordPerfHeaderDispatchIfRouted(st, req.GetRequestHeaders().GetEndOfStream(), resp)
 		st.metricLabel = "gateway_req_headers"
 
 	case *extProcPb.ProcessingRequest_RequestBody:
-		resp, st.model, st.stream, st.traceTerm = s.HandleRequestBody(st.ctx, st.routerCtx, st.requestID, req, st.user)
+		resp, st.model, st.stream, st.traceTerm = s.handleRequestBody(st.ctx, st.routerCtx, st.requestID, req, st.user, &st.requestStart)
 		st.metricLabel = gatewayReqBody
 		// Start inference spans only for requests that Envoy will forward upstream.
 		if resp != nil && resp.GetImmediateResponse() == nil {

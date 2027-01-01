@@ -20,6 +20,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
@@ -61,11 +62,13 @@ func videoCreateRematchHeaders(reqHeaders map[string]string, requestPath string,
 
 // HandleRequestHeaders keeps the third result for existing callers. It is always zero.
 func (s *Server) HandleRequestHeaders(ctx context.Context, requestID string, rootSpan trace.Span, req *extProcPb.ProcessingRequest) (*extProcPb.ProcessingResponse, utils.User, int64, *types.RoutingContext, int64) {
-	resp, user, routingCtx, term := s.handleRequestHeaders(ctx, requestID, rootSpan, req)
+	var start requestStartLog
+	defer start.emit()
+	resp, user, routingCtx, term := s.handleRequestHeaders(ctx, requestID, rootSpan, req, time.Time{}, &start)
 	return resp, user, 0, routingCtx, term
 }
 
-func (s *Server) handleRequestHeaders(ctx context.Context, requestID string, rootSpan trace.Span, req *extProcPb.ProcessingRequest) (*extProcPb.ProcessingResponse, utils.User, *types.RoutingContext, int64) {
+func (s *Server) handleRequestHeaders(ctx context.Context, requestID string, rootSpan trace.Span, req *extProcPb.ProcessingRequest, routingStart time.Time, requestStart *requestStartLog) (*extProcPb.ProcessingResponse, utils.User, *types.RoutingContext, int64) {
 	var username, requestPath string
 	var term int64
 	var routingCtx *types.RoutingContext
@@ -147,6 +150,8 @@ func (s *Server) handleRequestHeaders(ctx context.Context, requestID string, roo
 	}
 
 	routingCtx = types.NewRoutingContext(ctx, "", "", "", requestID, user.Name)
+	// Bodyless requests can route before the headers handler returns.
+	routingCtx.RoutingStartTime = routingStart
 	routingCtx.ReqPath = requestPath
 	routingCtx.ReqHeaders = reqHeaders
 	routingCtx.ReqConfigProfile = reqConfigProfile
@@ -189,7 +194,7 @@ func (s *Server) handleRequestHeaders(ctx context.Context, requestID string, roo
 	// A voice GET or DELETE has no body, so Envoy never sends a RequestBody message for it and the
 	// request must be routed here. A voice upload has a body and is routed in HandleRequestBody.
 	if h.RequestHeaders.EndOfStream && isAudioVoicesPath(requestPath) {
-		resp, voicesTerm := s.handleAudioVoicesHeaders(ctx, routingCtx, requestID, user)
+		resp, voicesTerm := s.handleAudioVoicesHeaders(ctx, routingCtx, requestID, user, requestStart)
 		return resp, user, routingCtx, voicesTerm
 	}
 
@@ -242,10 +247,10 @@ func (s *Server) handleRequestHeaders(ctx context.Context, requestID string, roo
 // the resulting header mutations as the RequestHeaders response, with the route cache cleared so
 // that Envoy matches the model route or the pinned pod they select. A rejection is passed on as
 // the immediate response it already is.
-func (s *Server) handleAudioVoicesHeaders(ctx context.Context, routingCtx *types.RoutingContext, requestID string, user utils.User) (*extProcPb.ProcessingResponse, int64) {
-	resp, _, _, term := s.HandleRequestBody(ctx, routingCtx, requestID, &extProcPb.ProcessingRequest{
+func (s *Server) handleAudioVoicesHeaders(ctx context.Context, routingCtx *types.RoutingContext, requestID string, user utils.User, requestStart *requestStartLog) (*extProcPb.ProcessingResponse, int64) {
+	resp, _, _, term := s.handleRequestBody(ctx, routingCtx, requestID, &extProcPb.ProcessingRequest{
 		Request: &extProcPb.ProcessingRequest_RequestBody{RequestBody: &extProcPb.HttpBody{EndOfStream: true}},
-	}, user)
+	}, user, requestStart)
 	routed := resp.GetRequestBody()
 	if routed == nil {
 		return resp, term
