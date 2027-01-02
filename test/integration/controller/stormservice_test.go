@@ -614,6 +614,48 @@ var _ = ginkgo.Describe("StormService controller test", func() {
 		gomega.Expect(timedOutRoleSets[0].UID).To(gomega.Equal(rolloutRoleSetUID))
 	})
 
+	ginkgo.It("is not Ready while the surge pod of an in-place rollout is stuck", func() {
+		ss := makeProgressDeadlineStormService("stormservice-stuck-surge", 1)
+		ss.Spec.Mode = orchestrationapi.StormServicePooledMode
+		ss.Spec.UpdateStrategy.Type = orchestrationapi.InPlaceUpdateStormServiceStrategyType
+		ss.Spec.ProgressDeadlineSeconds = ptr.To(int32(2))
+		ss.Spec.Template.Spec.Roles[0].UpdateStrategy = orchestrationapi.RoleUpdateStrategy{
+			MaxSurge:       ptr.To(intstr.FromInt32(1)),
+			MaxUnavailable: ptr.To(intstr.FromInt32(0)),
+		}
+
+		gomega.Expect(k8sClient.Create(ctx, ss)).To(gomega.Succeed())
+		validation.WaitForPodsCreated(ctx, k8sClient, ns.Name, constants.StormServiceNameLabelKey, ss.Name, 1)
+		validation.MarkPodsReady(ctx, k8sClient, ns.Name, constants.StormServiceNameLabelKey, ss.Name)
+		validation.ValidateStormServiceStatus(ctx, k8sClient, ss, 1, 1, 0, 1, 1, 1, true)
+
+		// The new pod is created next to the old one and never becomes ready.
+		gomega.Eventually(func(g gomega.Gomega) {
+			latest := &orchestrationapi.StormService{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ss), latest)).To(gomega.Succeed())
+			latest.Spec.Template.Spec.Roles[0].Template.Spec.Containers[0].Image = "vllm-openai:stuck-surge"
+			g.Expect(k8sClient.Update(ctx, latest)).To(gomega.Succeed())
+		}, time.Second*10, time.Millisecond*100).Should(gomega.Succeed())
+		validation.WaitForPodsCreated(ctx, k8sClient, ns.Name, constants.StormServiceNameLabelKey, ss.Name, 2)
+
+		gomega.Eventually(func(g gomega.Gomega) {
+			latest := &orchestrationapi.StormService{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ss), latest)).To(gomega.Succeed())
+			ready := validation.FindCondition(string(orchestrationapi.StormServiceReady), latest.Status.Conditions)
+			g.Expect(ready).To(gomega.BeNil())
+			progressing := validation.FindCondition(string(orchestrationapi.StormServiceProgressing), latest.Status.Conditions)
+			g.Expect(progressing).NotTo(gomega.BeNil())
+			g.Expect(progressing.Reason).To(gomega.Equal("ProgressDeadlineExceeded"))
+			g.Expect(latest.Status.RoleStatuses).To(gomega.Equal([]orchestrationapi.RoleStatus{{
+				Name: "vllm", Replicas: 2, ReadyReplicas: 1, NotReadyReplicas: 1, UpdatedReplicas: 1,
+			}}))
+		}, time.Second*15, time.Millisecond*100).Should(gomega.Succeed())
+
+		// Once the new pod is ready the rollout finishes and Ready comes back.
+		validation.MarkPodsReady(ctx, k8sClient, ns.Name, constants.StormServiceNameLabelKey, ss.Name)
+		validation.ValidateStormServiceStatus(ctx, k8sClient, ss, 1, 1, 0, 1, 1, 1, true)
+	})
+
 	ginkgo.It("reports a stalled vLLM rollout deadline and recovers without replacing the RoleSet", func() {
 		ss := makeProgressDeadlineStormService("stormservice-progress-deadline", 1)
 		ss.Spec.ProgressDeadlineSeconds = ptr.To(int32(2))

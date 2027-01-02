@@ -465,10 +465,11 @@ func aggregateRoleStatuses(roleSets []*orchestrationv1alpha1.RoleSet, updateRevi
 			aggStatus.Replicas += roleStatus.Replicas
 			aggStatus.ReadyReplicas += roleStatus.ReadyReplicas
 			aggStatus.NotReadyReplicas += roleStatus.NotReadyReplicas
-			// Only aggregate Updated* metrics from RoleSets matching the target revision
+			// Only aggregate Updated* metrics from RoleSets matching the target revision.
+			// A RoleSet updated in place can still have old pods, so use its own Updated* counts.
 			if isUpdateRevision {
-				aggStatus.UpdatedReplicas += roleStatus.Replicas
-				aggStatus.UpdatedReadyReplicas += roleStatus.ReadyReplicas
+				aggStatus.UpdatedReplicas += roleStatus.UpdatedReplicas
+				aggStatus.UpdatedReadyReplicas += roleStatus.UpdatedReadyReplicas
 			}
 			roleMap[roleStatus.Name] = aggStatus
 		}
