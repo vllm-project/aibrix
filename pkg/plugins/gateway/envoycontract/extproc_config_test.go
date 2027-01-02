@@ -247,10 +247,10 @@ func TestGatewayPluginManifest_SharedRouteServesMessagesAndAudio(t *testing.T) {
 			"%s requests would never reach ext_proc", path)
 	}
 
-	// The JSON and multipart parsers both need the whole request body.
+	// The plugin assembles the streamed body before JSON or multipart parsing.
 	mode := manifest.policyFor(t, "reserved-router").Spec.ExtProc[0].ProcessingMode
 	require.NotNil(t, mode.Request)
-	assert.Equal(t, "Buffered", mode.Request.Body)
+	assert.Equal(t, "Streamed", mode.Request.Body)
 }
 
 // TestGatewayPluginManifest_SharedRouteServesScore: /v1/score has to match a reserved
@@ -263,8 +263,7 @@ func TestGatewayPluginManifest_SharedRouteServesScore(t *testing.T) {
 }
 
 // TestGatewayPluginManifest_SharedRouteServesImageEdits: /v1/images/edits has to match a
-// reserved route before ext_proc can read its model out of the multipart body, which needs
-// the whole body buffered like the other multipart endpoints.
+// reserved route before ext_proc can read its model out of the assembled multipart body.
 func TestGatewayPluginManifest_SharedRouteServesImageEdits(t *testing.T) {
 	manifest := loadGatewayPluginManifest(t)
 
@@ -272,7 +271,7 @@ func TestGatewayPluginManifest_SharedRouteServesImageEdits(t *testing.T) {
 
 	mode := manifest.policyFor(t, "reserved-router").Spec.ExtProc[0].ProcessingMode
 	require.NotNil(t, mode.Request)
-	assert.Equal(t, "Buffered", mode.Request.Body)
+	assert.Equal(t, "Streamed", mode.Request.Body)
 }
 
 func TestGatewayPluginManifest_SharedRouteServesNativeClassify(t *testing.T) {

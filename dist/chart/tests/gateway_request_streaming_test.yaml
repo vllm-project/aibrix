@@ -1,0 +1,90 @@
+suite: Gateway request streaming
+templates:
+  - gateway-plugin/envoy_extension_policy.yaml
+  - gateway-instance/gateway.yaml
+  - gateway-instance/envoy_config.yaml
+  - gateway-plugin/deployment.yaml
+release:
+  name: aibrix
+  namespace: custom
+tests:
+  - it: streams requests on the shared route by default
+    template: gateway-plugin/envoy_extension_policy.yaml
+    documentSelector:
+      path: metadata.name
+      value: aibrix-gateway-plugins-extension-policy
+    asserts:
+      - equal:
+          path: spec.extProc[0].processingMode.request.body
+          value: Streamed
+
+  - it: sends request chunks before the header reply on HTTP and HTTPS
+    template: gateway-instance/gateway.yaml
+    set:
+      gateway.tls.enabled: true
+      gateway.tls.secretName: custom-tls
+    documentSelector:
+      path: kind
+      value: EnvoyPatchPolicy
+    asserts:
+      - contains:
+          path: spec.jsonPatches
+          content:
+            type: type.googleapis.com/envoy.config.listener.v3.Listener
+            name: custom/aibrix-eg/http
+            operation: &earlyBody
+              op: add
+              jsonPath: '$..http_filters[?(@.name == "envoy.filters.http.ext_proc/envoyextensionpolicy/custom/aibrix-gateway-plugins-extension-policy/extproc/0")].typed_config'
+              path: /send_body_without_waiting_for_header_response
+              value: true
+      - contains:
+          path: spec.jsonPatches
+          content:
+            type: type.googleapis.com/envoy.config.listener.v3.Listener
+            name: custom/aibrix-eg/https
+            operation: *earlyBody
+
+  - it: allows a full request through the HTTP2 stream window before acknowledgement
+    template: gateway-instance/gateway.yaml
+    documentSelector:
+      path: kind
+      value: ClientTrafficPolicy
+    asserts:
+      - equal:
+          path: spec.http2.initialStreamWindowSize
+          value: "4194304"
+
+  - it: pairs the two settings in the sidecar
+    template: gateway-instance/envoy_config.yaml
+    set:
+      gateway.enable: false
+      gateway.envoyAsSideCar: true
+    asserts:
+      - matchRegex:
+          path: data["envoy.yaml"]
+          pattern: 'send_body_without_waiting_for_header_response: true[\s\S]+request_body_mode: STREAMED'
+
+  - it: reserves gRPC framing space in the deployment
+    template: gateway-plugin/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES
+            value: "4259840"
+
+  - it: rejects a streamed request limit larger than the buffer
+    template: gateway-plugin/deployment.yaml
+    set:
+      gateway.clientTrafficPolicy.connection.bufferLimit: 1048576
+    asserts:
+      - failedTemplate:
+          errorMessage: Streamed request body limit must be positive and fit gateway.clientTrafficPolicy.connection.bufferLimit
+
+  - it: rejects a streamed gRPC receive limit without framing space
+    template: gateway-plugin/deployment.yaml
+    set:
+      gatewayPlugin.container.envs.AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES: "4194304"
+    asserts:
+      - failedTemplate:
+          errorMessage: For streamed requests, set AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES at least 65536 bytes above the Envoy buffer limit

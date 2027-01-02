@@ -102,7 +102,7 @@ gatewayPlugin:
       AIBRIX_PREFILL_REQUEST_TIMEOUT: "60"
       AIBRIX_PREFIX_CACHE_SYNC_ENABLED: "false"
       AIBRIX_PREFIX_CACHE_SYNC_PERIOD: "10s"
-      AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES: "4194304" # 4MB
+      AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES: "4259840" # 4 MiB body + 64 KiB for ext_proc framing
   dependencies:
     redis:
       host: "" # aibrix-redis-master
@@ -263,7 +263,7 @@ gateway:
     # Fixed NodePorts apply only to enabled listeners and cannot coexist with patch.
   clientTrafficPolicy:
     connection:
-      bufferLimit: 4194304  # 4MiB — keep in sync with AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES
+      bufferLimit: 4194304  # 4 MiB — leave additional room in the gRPC receive limit
       connectionLimit:
         value: 1024
     http2:

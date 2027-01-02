@@ -16,7 +16,8 @@ Variables of type `duration` are parsed with Go's [`time.ParseDuration`](https:/
 | `ROUTING_ALGORITHM` | string | _(none)_ | Default routing algorithm when no per-request override is set. | [types.go](types.go), [config_profile.go](config_profile.go) |
 | `AIBRIX_PRIORITY_TIER_ENABLED` | bool | `false` | Forward the priority tier declared by the `x-aibrix-priority-tier` request header as the upstream vLLM request priority. | [cmd/plugins/main.go](../../../cmd/plugins/main.go), [util/req_priority.go](util/req_priority.go) |
 | `AIBRIX_GATEWAY_CANARY_ROUTING_ENABLED` | bool | `false` | Enable canary routing. A request carrying `x-aibrix-canary: true` is routed only to pods labeled `model.aibrix.ai/canary=true` and gets a `503` with `x-aibrix-error-no-canary-backends` when no canary pod is routable; it never falls back to production pods. Only `true` is accepted, a missing header is production traffic, and with the feature off the header is ignored. See [Canary Routing](../../../docs/source/features/gateway-routing/canary-routing.rst). | [cmd/plugins/main.go](../../../cmd/plugins/main.go), [gateway_canary.go](gateway_canary.go) |
-| `AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES` | int | `4194304` (4 MiB) | Maximum gRPC receive message size (`grpc.MaxRecvMsgSize`) in bytes for the Envoy `ext_proc` server. Non-positive or unparseable values fall back to the default. | [cmd/plugins/main.go](../../../cmd/plugins/main.go) |
+| `AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES` | int | `4259840` (4 MiB + 64 KiB) | Maximum gRPC receive message size (`grpc.MaxRecvMsgSize`) in bytes for the Envoy `ext_proc` server. Non-positive or unparseable values fall back to the default. | [cmd/plugins/main.go](../../../cmd/plugins/main.go) |
+| `AIBRIX_GATEWAY_MAX_STREAMED_REQUEST_BODY_BYTES` | int | `4194304` (4 MiB) | Largest request body accepted when Envoy streams request bodies to the plugin; larger ones get a `413`. Must not exceed Envoy's buffer limit, see [Streamed request bodies](#streamed-request-bodies). Non-positive or unparseable values fall back to the default. | [gateway_body_stream.go](gateway_body_stream.go) |
 | `AIBRIX_AUTH_BEARER_TOKEN` | string | `""` | Static Bearer token enforced on the `Authorization: Bearer <token>` header during `RequestHeaders` processing (whitespace-trimmed, constant-time SHA-256 comparison). Unset or empty disables static bearer auth; missing or mismatched tokens return `401`. | [auth/api_key_auth.go](auth/api_key_auth.go), [gateway_req_headers.go](gateway_req_headers.go) |
 | `AIBRIX_HTTPROUTE_CACHE_TTL` | duration | `30s` | TTL for caching successful model `HTTPRoute` lookups (`time.ParseDuration`). Unset, unparseable, or non-positive values fall back to `30s`. | [gateway.go](gateway.go) |
 | `AIBRIX_ASYNC_JOB_DEFAULT_TTL` | duration | `168h` (7d) | Default TTL for pinned asynchronous job routing records (e.g. vLLM-Omni Videos API) when the backend does not report `expires_at`. | [asyncjob/async_job_registry.go](asyncjob/async_job_registry.go) |
@@ -72,6 +73,62 @@ video jobs use the shared ownership scope; the unauthenticated `user` header doe
 between callers in this mode.
 
 ---
+
+### Streamed request bodies
+
+The shared inference route streams request chunks before the plugin replies to
+the headers. This is the default for Kustomize, Helm (HTTP, HTTPS and the Envoy
+sidecar), and the local and standalone Envoy configurations. The dedicated
+Videos policies still buffer requests.
+
+```yaml
+processing_mode:
+  request_body_mode: STREAMED
+send_body_without_waiting_for_header_response: true
+```
+
+The plugin holds the headers reply until the last chunk arrives. It routes the complete body
+once, returns the selected backend in the headers reply, then acknowledges each chunk in order.
+Envoy announces the mode per stream, so the plugin can also serve buffered requests.
+
+**Deployment and upgrades**
+
+Deploy a streaming-capable gateway plugin before updating the proxy configuration.
+For managed Envoy, set `config.envoyGateway.extensionApis.enableEnvoyPatchPolicy`
+to `true` in Envoy Gateway. Override the older plugin images in the Kustomize
+release and VKE overlays and the older plugin and proxy images in the Helm
+`stable.yaml` and `vke.yaml` profiles.
+
+**Body assembly and limits**
+
+When a valid `Content-Length` fits the limit, the plugin can copy fragments
+into a single buffer as they arrive. A single data chunk needs no copy.
+With no known length, it retains the fragments and joins them once at the end.
+The plugin always checks the actual byte count.
+
+AIBrix sets the request limit, connection buffer and HTTP/2 stream window to
+4 MiB by default. In Helm, the window follows
+`gateway.clientTrafficPolicy.connection.bufferLimit`. Configure both size limits
+below under `gatewayPlugin.container.envs`. See the
+[gateway guide](../../../docs/source/features/gateway-routing/gateway-plugins.rst#message-size-configuration)
+for a 16 MiB example.
+
+- Envoy stops reading a client whose body exceeds its buffer limit, and the plugin cannot
+  release the chunks before it has seen the last one. The plugin therefore answers `413` above
+  `AIBRIX_GATEWAY_MAX_STREAMED_REQUEST_BODY_BYTES`. If Envoy's limit is lower than that, the
+  request ends with a `504` after `message_timeout` instead. For HTTP/1.1 the limit is the
+  connection buffer limit. For HTTP/2 it is the stream window.
+- One chunk can be as large as Envoy's buffer limit. Set `AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES`
+  at least 64 KiB above it so the protobuf wrapper also fits. The defaults include this space.
+- Envoy removes `Content-Length`, so HTTP/1.1 backends receive `Transfer-Encoding: chunked`.
+- `send_body_without_waiting_for_header_response` also applies to responses in
+  `response_body_mode: STREAMED`. So that a `200` whose body turns out to be an error can still be
+  answered with a proper error status, the plugin answers the response headers of a non-streaming
+  language request only once the body is complete, if its `Content-Length` is at most 64 KiB.
+  A larger body, or one without `Content-Length`, is forwarded as it arrives, and such an error
+  cuts the response off.
+- HTTP/2 requests that end with trailers are not supported: Envoy does not tell the plugin that
+  the body is complete, and the request ends with a `504` after `message_timeout`.
 
 ## Gateway-Tracked Pod Metrics (`pkg/cache/cache_metrics.go`)
 

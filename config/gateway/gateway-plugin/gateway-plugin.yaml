@@ -284,7 +284,7 @@ spec:
           port: 50052
       processingMode:
         request:
-          body: Buffered
+          body: Streamed
         # Response bodies stay streamed here: SSE completions have to be forwarded
         # as their chunks arrive. The Videos API's finite JSON responses need the
         # opposite and are routed separately, below.

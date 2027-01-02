@@ -50,26 +50,44 @@ import (
 // Alternatively set AIBRIX_ENVOY_TEST_BINARY to a local Envoy executable.
 // The caller is responsible for checking its version and provenance.
 func TestEnvoyStreamedUpstreamErrors(t *testing.T) {
-	image := os.Getenv("AIBRIX_ENVOY_TEST_IMAGE")
-	if image == "" && os.Getenv("AIBRIX_ENVOY_TEST_BINARY") == "" {
+	t.Run("buffered_request", func(t *testing.T) { runEnvoyStreamedUpstreamErrors(t, nil) })
+	t.Run("streamed_request", func(t *testing.T) { runEnvoyStreamedUpstreamErrors(t, streamedRequestConfig) })
+}
+
+func newEnvoyGateway(t *testing.T, opts gateway.ServerOptions) *gateway.Server {
+	t.Helper()
+	if os.Getenv("AIBRIX_ENVOY_TEST_IMAGE") == "" && os.Getenv("AIBRIX_ENVOY_TEST_BINARY") == "" {
 		t.Skip("set AIBRIX_ENVOY_TEST_IMAGE or AIBRIX_ENVOY_TEST_BINARY to run against real Envoy")
 	}
-	processor := &envoyObservedProcessor{}
-	upstream := httptest.NewServer(http.HandlerFunc(processor.serveUpstream))
-	t.Cleanup(upstream.Close)
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "envoy-test", Namespace: "default"},
 		Status: corev1.PodStatus{PodIP: "127.0.0.1", Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
-	processor.gateway = gateway.NewServerWithOptions(nil, nil, nil, gateway.ServerOptions{
-		Cache: cache.NewWithPodsForTest([]*corev1.Pod{pod}, "test-model"), DisableRateLimiting: true,
-	})
-	t.Cleanup(processor.gateway.Shutdown)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	grpcServer := grpc.NewServer()
+	store := cache.NewWithPodsForTest([]*corev1.Pod{pod}, "test-model")
+	t.Cleanup(store.Close)
+	opts.Cache = store
+	opts.DisableRateLimiting = true
+	server := gateway.NewServerWithOptions(nil, nil, nil, opts)
+	t.Cleanup(server.Shutdown)
+	return server
+}
+
+func startEnvoyExchange(t *testing.T, processor extProcPb.ExternalProcessorServer, handler http.HandlerFunc, editConfig func(string) string) string {
+	t.Helper()
+	upstream := httptest.NewServer(handler)
+	t.Cleanup(upstream.Close)
+	ports := newEnvoyPortSet()
+	listener := ports.listen(t)
+	// Leave room for the ext_proc envelope when one chunk fills Envoy's buffer.
+	grpcServer := grpc.NewServer(grpc.MaxRecvMsgSize(gateway.DefaultGRPCMaxMessageSizeBytes))
 	extProcPb.RegisterExternalProcessorServer(grpcServer, processor)
 	go func() { _ = grpcServer.Serve(listener) }()
 	t.Cleanup(grpcServer.Stop)
-	endpoint := startTestEnvoy(t, newEnvoyPortSet(), image, listener.Addr().(*net.TCPAddr).Port, upstream.Listener.Addr().(*net.TCPAddr).Port, "")
+	return startTestEnvoyWithConfig(t, ports, os.Getenv("AIBRIX_ENVOY_TEST_IMAGE"), listener.Addr().(*net.TCPAddr).Port,
+		upstream.Listener.Addr().(*net.TCPAddr).Port, "", editConfig)
+}
+
+func runEnvoyStreamedUpstreamErrors(t *testing.T, editConfig func(string) string) {
+	processor := &envoyObservedProcessor{gateway: newEnvoyGateway(t, gateway.ServerOptions{})}
+	endpoint := startEnvoyExchange(t, processor, processor.serveUpstream, editConfig)
 	client := &http.Client{Timeout: 8 * time.Second, Transport: &http.Transport{Proxy: nil}}
 	t.Cleanup(client.CloseIdleConnections)
 	const nested = `{"error":{"message":"invalid parameter","type":"invalid_request_error","param":"top_p","code":400}}`
@@ -363,6 +381,13 @@ func TestEnvoyPortSetKeepsReservedPortsDistinct(t *testing.T) {
 }
 func startTestEnvoy(t *testing.T, ports *envoyPortSet, image string, extProcPort, upstreamPort int, expectedVersion string) string {
 	t.Helper()
+	return startTestEnvoyWithConfig(t, ports, image, extProcPort, upstreamPort, expectedVersion, nil)
+}
+
+// startTestEnvoyWithConfig is startTestEnvoy with an optional edit of the
+// generated bootstrap.
+func startTestEnvoyWithConfig(t *testing.T, ports *envoyPortSet, image string, extProcPort, upstreamPort int, expectedVersion string, editConfig func(string) string) string {
+	t.Helper()
 	port, admin := ports.reserve(t), ports.reserve(t)
 	config := fmt.Sprintf(`admin:
   address:
@@ -427,6 +452,9 @@ static_resources:
             address:
               socket_address: {address: 127.0.0.1, port_value: %d}
 `, admin, port, extProcPort, upstreamPort)
+	if editConfig != nil {
+		config = editConfig(config)
+	}
 	path := filepath.Join(t.TempDir(), "envoy.yaml")
 	require.NoError(t, os.WriteFile(path, []byte(config), 0600))
 	t.Logf("Envoy probe configuration:\n%s", config)

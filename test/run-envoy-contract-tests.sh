@@ -13,12 +13,14 @@ cd "$(dirname "$0")/.."
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 go test -json ./pkg/plugins/gateway/envoycontract \
-  -run '^TestEnvoy(StreamedUpstreamErrors|GeneratedFailureCallbacks|GeneratedFailureBaseline)$' \
+  -run '^TestEnvoy(StreamedRequestBody|StreamedRequestHeadersRejection|StreamedUpstreamErrors|GeneratedFailureCallbacks|GeneratedFailureBaseline)$' \
   -count=1 -timeout=120s | tee "$log"
 python3 - "$log" <<'PY'
 import json
 import sys
 expected = {
+    'TestEnvoyStreamedRequestBody',
+    'TestEnvoyStreamedRequestHeadersRejection',
     'TestEnvoyStreamedUpstreamErrors',
     'TestEnvoyGeneratedFailureCallbacks',
     'TestEnvoyGeneratedFailureBaseline',

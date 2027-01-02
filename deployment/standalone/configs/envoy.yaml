@@ -31,6 +31,7 @@ admin:
 static_resources:
   listeners:
     - name: http_listener
+      per_connection_buffer_limit_bytes: 4194304
       address:
         socket_address:
           address: 0.0.0.0
@@ -42,6 +43,8 @@ static_resources:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
                 stat_prefix: ingress_http
                 codec_type: AUTO
+                http2_protocol_options:
+                  initial_stream_window_size: 4194304
 
                 # Enable streaming for LLM responses
                 stream_idle_timeout: 300s
@@ -191,9 +194,10 @@ static_resources:
                         envoy_grpc:
                           cluster_name: gateway_ext_proc
                         timeout: 30s
+                      send_body_without_waiting_for_header_response: true
                       processing_mode:
                         request_header_mode: SEND
-                        request_body_mode: BUFFERED
+                        request_body_mode: STREAMED
                         response_header_mode: SEND
                         response_body_mode: STREAMED
                         request_trailer_mode: SKIP

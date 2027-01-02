@@ -39,6 +39,13 @@ const (
 	// unbounded behavior.
 	EnvGatewayMaxResponseBodyBytes = "AIBRIX_GATEWAY_MAX_RESPONSE_BODY_BYTES"
 
+	// EnvGatewayMaxStreamedRequestBodyBytes caps the size, in bytes, of a request
+	// body that Envoy streams to the gateway (request_body_mode STREAMED). Larger
+	// bodies are answered with 413. It must not exceed Envoy's own buffer limit:
+	// past that limit Envoy stops reading the client while the gateway still waits
+	// for the rest of the body, and the request hangs until message_timeout.
+	EnvGatewayMaxStreamedRequestBodyBytes = "AIBRIX_GATEWAY_MAX_STREAMED_REQUEST_BODY_BYTES"
+
 	// EnvPerfCollectorEnabled opts the gateway into strategy-independent Phase 0
 	// performance telemetry (native Prometheus metrics). Default false: zero
 	// per-request collector callbacks or aibrix_perf_* series.

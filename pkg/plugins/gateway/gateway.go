@@ -227,6 +227,14 @@ type processState struct {
 	// stream (never shared across streams) and initialized lazily on first
 	// pass-through chunk.
 	emptyRespBodyResp *extProcPb.ProcessingResponse
+	// earlyBodies is how Envoy sends this stream's bodies. heldRequest and
+	// heldResponse assemble a message whose headers response is withheld until
+	// its body has been processed; nil whenever that is not the case.
+	earlyBodies earlyBodies
+	// Drop chunks already in flight when request headers were rejected.
+	discardRequestBody bool
+	heldRequest        *heldMessage
+	heldResponse       *heldMessage
 }
 
 var podName = os.Getenv("POD_NAME")
@@ -724,9 +732,24 @@ func (s *Server) processOnce(srv extProcPb.ExternalProcessor_ProcessServer, st *
 		return s.abortForShutdown(st, "server shutdown requested; aborting blocked Recv")
 	}
 
+	if chunk := req.GetRequestBody(); chunk != nil {
+		if st.discardRequestBody {
+			return nil
+		}
+		if st.heldRequest != nil {
+			return s.handleHeldChunk(srv, st, req, st.heldRequest, chunk)
+		}
+	}
+	if chunk := req.GetResponseBody(); chunk != nil && st.heldResponse != nil {
+		return s.handleHeldChunk(srv, st, req, st.heldResponse, chunk)
+	}
+
 	resp, err := s.handleProcessingRequest(st, req)
 	if err != nil {
 		return err
+	}
+	if st.holdHeaders(req, resp) {
+		return nil
 	}
 	return s.sendProcessingResponse(srv, st, resp)
 }

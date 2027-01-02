@@ -977,12 +977,12 @@ Example (Kubernetes Secret)
 Message Size Configuration
 --------------------------
 
-Two independent size limits apply to requests flowing through the gateway. Both default to **4 MiB** and must be kept in sync when you raise or lower the limit.
+The default Envoy buffer and streamed request limit are **4 MiB**. The gateway accepts an additional **64 KiB** per gRPC message for the ext_proc wrapper.
 
 Gateway Plugin gRPC Buffer (``AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES``)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Envoy communicates with the AIBrix gateway plugin over an external-processing (ext_proc) gRPC connection. This env var controls the maximum size of a single gRPC message on that connection. Requests or responses larger than this value are rejected before they reach routing logic.
+This setting limits the size of one serialized ext_proc message. If a chunk fills the Envoy buffer, the message also needs room for its protobuf fields. Otherwise gRPC can reject it before the plugin can return HTTP 413.
 
 Configure it under ``gatewayPlugin.container.envs`` in ``values.yaml``:
 
@@ -991,12 +991,12 @@ Configure it under ``gatewayPlugin.container.envs`` in ``values.yaml``:
    gatewayPlugin:
      container:
        envs:
-         AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES: "4194304"  # 4 MiB
+         AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES: "4259840"  # 4 MiB + 64 KiB
 
 Envoy Connection Buffer (``clientTrafficPolicy.connection.bufferLimit``)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Envoy itself buffers each incoming HTTP connection up to ``bufferLimit`` bytes before it begins processing. If a request body exceeds this limit Envoy returns a ``413`` before the ext_proc filter is even invoked.
+The plugin waits for the complete request before selecting a backend. When streaming is enabled, both the connection buffer and the HTTP/2 stream window must fit the streamed request limit. The chart sets the window to the buffer size.
 
 Configure it under ``gateway.clientTrafficPolicy`` in ``values.yaml``:
 
@@ -1007,17 +1007,18 @@ Configure it under ``gateway.clientTrafficPolicy`` in ``values.yaml``:
        connection:
          bufferLimit: 4194304  # 4 MiB
 
-Keeping the two values in sync
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Larger streamed requests
+^^^^^^^^^^^^^^^^^^^^^^^^
 
-Because Envoy drops the connection before the gateway plugin sees it when ``bufferLimit`` is the binding limit, both values should always be set to the same size. When you need to support larger payloads (e.g. large KV-cache state-sync messages), update **both** fields together:
+The shared inference route streams requests by default. Deploy a streaming-capable gateway plugin first. Managed Envoy requires ``enableEnvoyPatchPolicy`` to deliver chunks before the plugin replies to request headers. For a 16 MiB limit, use the following settings.
 
 .. code-block:: yaml
 
    gatewayPlugin:
      container:
        envs:
-         AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES: "16777216"  # 16 MiB
+         AIBRIX_GATEWAY_MAX_STREAMED_REQUEST_BODY_BYTES: "16777216"
+         AIBRIX_GRPC_MAX_MESSAGE_SIZE_BYTES: "16842752"  # 16 MiB + 64 KiB
 
    gateway:
      clientTrafficPolicy:
