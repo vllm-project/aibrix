@@ -3489,6 +3489,9 @@ def metrics():
     # Generate all metrics
     metrics_output = ""
     for metric in simple_metrics:
+        # A null KV override simulates a missing sample without breaking the scrape.
+        if metric["name"] == "kv_cache_usage_perc" and metric["value"] is None:
+            continue
         metrics_output += generate_counter_gauge_metric(
             metric["name"],
             metric["type"],

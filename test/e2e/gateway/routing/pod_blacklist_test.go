@@ -17,15 +17,21 @@ limitations under the License.
 package e2e
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/utils/ptr"
 
 	"github.com/vllm-project/aibrix/pkg/metrics"
 	framework "github.com/vllm-project/aibrix/test/e2e/framework"
@@ -165,6 +171,148 @@ func TestPodBlacklistRouting(t *testing.T) {
 		require.GreaterOrEqual(t, framework.SumCounters(after)-framework.SumCounters(before),
 			float64(blacklistCheckRequests), "every request was routed with the blacklist ignored as all_excluded")
 	})
+}
+
+// TestKVCacheBlacklistRouting changes only the KV gauge on healthy mock pods.
+// Each gateway sweeps independently, so check transitions on every replica as
+// well as the target pods returned by chat completions through Envoy.
+func TestKVCacheBlacklistRouting(t *testing.T) {
+	ctx := context.Background()
+	client := framework.InitializeKubernetesClient(t)
+	pods := discoverRoutablePods(t)
+	require.Len(t, pods, 3, "one exclusion must leave two routable pods under the exclusion cap")
+	target := pods[0]
+
+	const freshness = 6 * time.Second
+	env := maps.Clone(podBlacklistGatewayEnv)
+	env["AIBRIX_POD_METRIC_REFRESH_INTERVAL_MS"] = "250"
+	env["AIBRIX_ROUTING_METRIC_STALE_THRESHOLD_MS"] = strconv.FormatInt(freshness.Milliseconds(), 10)
+	t.Cleanup(func() { waitForBlacklistRouting(t, ctx) })
+	framework.SetGatewayEnvForTest(t, client, env)
+	t.Cleanup(func() {
+		// Restore the mock Deployment's pinned value before the gateway rolls back.
+		for _, pod := range pods {
+			if err := setMockKVUsage(ctx, client, pod, ptr.To(0.50)); err != nil {
+				t.Errorf("restore KV usage on %s: %v", pod, err)
+			}
+		}
+	})
+	waitForBlacklistRouting(t, ctx)
+	gateways := framework.GatewayPluginPods(t, ctx, client)
+	pressure := blacklistSeries(metrics.GatewayPodBlacklistExclusionsTotal, "kv_pressure")
+	recovered := blacklistSeries(metrics.GatewayPodBlacklistRecoveriesTotal, "kv_recovered")
+	ignored := blacklistSeries(metrics.GatewayPodBlacklistFallbackTotal, "kv_ignored")
+	counts := func(series framework.CounterSeries) map[string]float64 {
+		t.Helper()
+		return framework.GatewayCounters(t, ctx, client, gateways, series)
+	}
+	checkTraffic := func(phase string, eligible []string) {
+		t.Helper()
+		served := requestsServedBy(t, ctx, phase, blacklistCheckRequests)
+		t.Logf("%s: %v", phase, served)
+		require.Len(t, served, len(eligible))
+		for _, pod := range eligible {
+			require.Positive(t, served[pod], "expected traffic to %s during %s", pod, phase)
+		}
+	}
+	exclude := func(hot ...string) {
+		t.Helper()
+		before := counts(pressure)
+		for _, pod := range hot {
+			require.NoError(t, setMockKVUsage(ctx, client, pod, ptr.To(0.95)))
+		}
+		framework.WaitForCounterOnEveryReplica(t, ctx, client, gateways, pressure,
+			before, float64(len(hot)), blacklistWaitTimeout, nil)
+	}
+
+	before := counts(pressure)
+	require.NoError(t, setMockKVUsage(ctx, client, target, ptr.To(0.90)))
+	waitForKVSample(t, ctx, client, gateways, target, 0.90)
+	checkTraffic("eligible-90", pods)
+	require.Equal(t, before, counts(pressure))
+
+	before = counts(recovered)
+	exclude(target)
+	checkTraffic("excluded-95", pods[1:])
+	require.NoError(t, setMockKVUsage(ctx, client, target, ptr.To(0.85)))
+	waitForKVSample(t, ctx, client, gateways, target, 0.85)
+	// Outlive the last 95% sample. Only fresh 85% samples can keep the block.
+	time.Sleep(freshness)
+	checkTraffic("held-85", pods[1:])
+	require.Equal(t, before, counts(recovered))
+
+	require.NoError(t, setMockKVUsage(ctx, client, target, ptr.To(0.80)))
+	framework.WaitForCounterOnEveryReplica(t, ctx, client, gateways, recovered,
+		before, 1, blacklistWaitTimeout, nil)
+	checkTraffic("recovered-80", pods)
+
+	exclude(target)
+	before = counts(recovered)
+	fallback := counts(ignored)
+	require.NoError(t, setMockKVUsage(ctx, client, target, nil))
+	// Missing samples must neither clear the block immediately nor renew it.
+	// Allow for scrape and sweep timing on either side of the last sample.
+	missingSince := time.Now()
+	err := wait.PollUntilContextTimeout(ctx, 150*time.Millisecond, 2*freshness, true,
+		func(ctx context.Context) (bool, error) {
+			pod, err := sendOrdinaryRequest(ctx, "waiting-for-expiry")
+			return pod == target, err
+		})
+	require.NoError(t, err, "expected traffic to return to %s after KV samples stopped", target)
+	require.GreaterOrEqual(t, time.Since(missingSince), freshness/2, "missing KV sample cleared the block early")
+	checkTraffic("expired", pods)
+	require.Equal(t, before, counts(recovered))
+	require.Equal(t, fallback, counts(ignored))
+
+	exclude(pods...)
+	before = counts(ignored)
+	checkTraffic("all-hot", pods)
+	fallbacks := framework.SumCounters(counts(ignored)) - framework.SumCounters(before)
+	t.Logf("all-hot: %.0f requests routed with kv_ignored", fallbacks)
+	require.GreaterOrEqual(t, fallbacks, float64(blacklistCheckRequests),
+		"every request must ignore KV exclusions when all pods are hot")
+}
+
+// At the boundary and in the hysteresis band there is no counter change
+// to wait for. Verify the gateways actually collected the new value.
+func waitForKVSample(
+	t *testing.T, ctx context.Context, client kubernetes.Interface, gateways []corev1.Pod, target string, usage float64,
+) {
+	t.Helper()
+	for _, gw := range gateways {
+		err := wait.PollUntilContextTimeout(ctx, time.Second, blacklistWaitTimeout, true,
+			func(ctx context.Context) (bool, error) {
+				raw, err := client.CoreV1().Pods(gw.Namespace).ProxyGet("http", gw.Name, "8080", "metrics", nil).DoRaw(ctx)
+				if err != nil {
+					return false, err
+				}
+				families, err := metrics.ParseMetricsFromReader(bytes.NewReader(raw))
+				if err != nil {
+					return false, err
+				}
+				for _, sample := range families[metrics.KVCacheUsagePerc].GetMetric() {
+					pod, _ := metrics.GetLabelValueForKey(sample, "pod")
+					model, _ := metrics.GetLabelValueForKey(sample, "model")
+					if pod == target && model == modelName && sample.GetGauge().GetValue() == usage {
+						return true, nil
+					}
+				}
+				return false, nil
+			})
+		require.NoError(t, err, "waiting for %s to observe KV usage %v on %s", gw.Name, usage, target)
+	}
+}
+
+// A nil usage omits just the KV sample from the mock's next scrapes.
+func setMockKVUsage(ctx context.Context, client kubernetes.Interface, pod string, usage *float64) error {
+	body, err := json.Marshal(map[string]*float64{metrics.KVCacheUsagePerc: usage})
+	if err != nil {
+		return err
+	}
+	_, err = client.CoreV1().RESTClient().Post().Namespace(e2eConfig.Namespace).
+		Resource("pods").Name(pod).SubResource("proxy").Suffix("set_metrics").
+		SetHeader("Content-Type", "application/json").Body(body).Do(ctx).Raw()
+	return err
 }
 
 // blacklistSeries is the series of a pod blacklist counter for the model, by its reason label.
