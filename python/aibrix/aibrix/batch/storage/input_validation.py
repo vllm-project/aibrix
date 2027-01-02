@@ -80,6 +80,24 @@ async def validate_batch_input_file(
             except json.JSONDecodeError as e:
                 return 0, f"Line {line_num}: Invalid JSON - {str(e)}"
 
+            # A line that parses to a JSON scalar (number, string, null) or an
+            # array is valid JSON but not a batch request object. Report it as
+            # such instead of letting the field checks raise a TypeError.
+            if not isinstance(request, dict):
+                json_type = {
+                    list: "array",
+                    str: "string",
+                    bool: "boolean",
+                    int: "number",
+                    float: "number",
+                    type(None): "null",
+                }.get(type(request), "value")
+                return (
+                    0,
+                    f"Line {line_num}: Each line must be a JSON object, "
+                    f"not a JSON {json_type}",
+                )
+
             for field in REQUIRED_FIELDS:
                 if field not in request:
                     return 0, f"Line {line_num}: Missing required field '{field}'"
