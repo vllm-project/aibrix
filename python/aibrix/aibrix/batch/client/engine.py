@@ -22,9 +22,9 @@ and an ``on_result`` sink. The same engine backs both batch jobs and benchmarks.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from math import ceil, isfinite
-from time import time
+from time import monotonic, time
 from typing import (
     Any,
     AsyncIterable,
@@ -34,6 +34,7 @@ from typing import (
     Set,
     Union,
 )
+from uuid import uuid4
 
 from aibrix.batch.client.channel import InferenceRequest, Response
 from aibrix.batch.client.concurrency import (
@@ -103,8 +104,17 @@ class RetryConfig:
         return self.max_retries
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _DispatchRunTotals:
+    """Keyword-only totals preserve the original positional snapshot interface."""
+
+    execution_id: str = ""
+    worker_elapsed_seconds: float = 0.0
+    stage_totals: dict[str, tuple[int, float]] = field(default_factory=dict, hash=False)
+
+
 @dataclass(frozen=True, slots=True)
-class DispatchStatsSnapshot:
+class DispatchStatsSnapshot(_DispatchRunTotals):
     started: int
     completed: int
     failed: int
@@ -154,6 +164,9 @@ class DispatchStats:
     """
 
     def __init__(self) -> None:
+        self._execution_id = uuid4().hex
+        self._started_at = monotonic()
+        self._stage_totals: dict[str, tuple[int, float]] = {}
         self._started = 0
         self._completed = 0
         self._failed = 0
@@ -218,9 +231,29 @@ class DispatchStats:
 
     def snapshot(self, *, reset_window: bool = False) -> DispatchStatsSnapshot:
         window = self._window
+        # Fold only stage-specific *_waits and *_latencies. End-to-end
+        # latency overlaps these stages and timer drift is a scheduler signal.
+        totals = self._stage_totals.copy()
+        for item in fields(window):
+            if item.name.endswith("_waits"):
+                stage = item.name.removesuffix("s")
+            elif item.name.endswith("_latencies"):
+                stage = item.name.removesuffix("_latencies")
+            else:
+                continue
+            samples = getattr(window, item.name)
+            if samples:
+                count, seconds = totals.get(stage, (0, 0.0))
+                totals[stage] = (count + len(samples), seconds + sum(samples))
+
         if reset_window:
+            # A non-resetting snapshot is a preview, never a second contribution.
+            self._stage_totals = totals.copy()
             self._window = _DispatchWindow()
         return DispatchStatsSnapshot(
+            execution_id=self._execution_id,
+            worker_elapsed_seconds=monotonic() - self._started_at,
+            stage_totals=totals,
             started=self._started,
             completed=self._completed,
             failed=self._failed,

@@ -149,6 +149,33 @@ Avoid tags like:
 - file id
 - full error message
 
+## Inspect a single batch job
+
+Enable `AIBRIX_BATCH_DISPATCH_TELEMETRY_ENABLED=1` and `METRICS_LOG_ENABLED=1`.
+For lifecycle and finalization data, set `BATCH_FINALIZE_TELEMETRY_ENABLED=1`
+and include `metadata.batch.api.job.execution*`, `metadata.batch.finalize.*`
+and `metadata.batch.dispatch.telemetry.*` in `METRICS_LOG_INCLUDE`.
+
+Run from `python/aibrix` on combined worker and coordinator logs. Omit the
+file to read standard input.
+
+```bash
+poetry run python scripts/batch_job_summary.py --job-id JOB_ID batch.log
+```
+
+Each dispatch summary keeps its window averages and p90s. The `log_fields`
+control tag adds JSON fields at flush time without creating metric labels.
+The `stages` map adds cumulative `count` and `total_seconds` per execution.
+The reader uses the latest snapshot for each worker execution, including
+restarts, and divides total seconds by total samples. The stage with the
+most accumulated work can exceed job elapsed time because requests overlap.
+Nested operation times are already included in their parent stage.
+
+`elapsed_seconds` comes from the lifecycle event and stays null if absent.
+`active_waits` lists the last reported `pending_step` and `pending_age_seconds`
+when supplied by a non-final worker snapshot. An empty list means no wait
+was reported. A snapshot cannot tell whether its worker is still alive.
+
 ## Naming Rules
 
 All canonical metric names must be defined in `names.py`.

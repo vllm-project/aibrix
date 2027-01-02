@@ -60,6 +60,7 @@ LOG_CONTROL_TAGS = frozenset(
         "log_default_map",
         "log_default_null",
         "log_field",
+        "log_fields",
         "log_group",
         "log_inner",
         "log_index",
