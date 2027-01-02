@@ -43,8 +43,8 @@ func (b *PodBlacklist) StartKVCacheSweep(src PodSource, usage KVUsageFunc, stopC
 }
 
 // FilterIgnoringKV is FilterBlacklisted without the KV exclusions. Routing uses
-// it when KV pressure puts a request's pods over the exclusion cap, so that pods
-// excluded for other reasons stay excluded.
+// it when a request's pods are over the exclusion cap, all excluded or leave the
+// PD router no RoleSet, so that pods excluded for other reasons stay excluded.
 func (b *PodBlacklist) FilterIgnoringKV(pods []*v1.Pod) []*v1.Pod {
 	return b.filter(pods, func(pod *v1.Pod) bool {
 		return b.allow(pod, (*podFailureState).blocksBesidesKVLocked)

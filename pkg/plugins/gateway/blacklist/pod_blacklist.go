@@ -56,9 +56,9 @@ const (
 	// EnvPodBlacklistRequestFailureThreshold is how many upstream failures in a row (see
 	// IsPodFailureStatus) block the pod that served them. Any other response from the pod, or a
 	// gap of requestFailureStreakGap between two failures, starts the count over. The source is
-	// opt-in: the default 0 leaves it off, and so leaves the probe sweep, the load-outlier sweep
-	// and the flaky re-add as the only sources, until the attribution policy has been measured on
-	// real traffic (see #3390).
+	// opt-in: the default 0 leaves it off, and so leaves the probe sweep, the load-outlier sweep,
+	// the KV cache sweep and the flaky re-add as the only sources, until the attribution policy
+	// has been measured on real traffic (see #3390).
 	EnvPodBlacklistRequestFailureThreshold = "AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_THRESHOLD"
 	defaultRequestFailureThreshold         = 0
 
@@ -327,8 +327,8 @@ func (state *podFailureState) blocksLocked(now time.Time) bool {
 
 // blocksBesidesKVLocked is blocksLocked with KV pressure left out: the load flag
 // and the deadlines of the breaker and of request failures. KV pressure is the
-// one exclusion routing gives up on its own when a request's pods are over the
-// cap (see FilterIgnoringKV). Caller must hold state.mu.
+// one exclusion routing gives up on its own when too few pods are left
+// (see FilterIgnoringKV). Caller must hold state.mu.
 func (state *podFailureState) blocksBesidesKVLocked(now time.Time) bool {
 	return state.loadExcluded ||
 		(state.state == circuitOpen && now.Before(state.openUntil)) ||
@@ -1004,8 +1004,8 @@ func (b *PodBlacklist) OnPodFlakyReAdd(pod *v1.Pod) {
 	}
 }
 
-// IsPodFailureStatus reports whether an HTTP status from the upstream, as the gateway sees it
-// in the response headers, counts against the pod that served it: 502, 503 or 504. Those are the
+// IsPodFailureStatus reports whether an HTTP status, as the gateway sees it in the response
+// headers, counts against the pod the request was routed to: 502, 503 or 504. Those are the
 // statuses that say the pod, or something between the gateway and the engine, could not serve
 // the request: an engine that is shedding or has lost its backend, a sidecar or proxy in front of
 // it that cannot reach it, a request that timed out.
@@ -1022,9 +1022,9 @@ func (b *PodBlacklist) OnPodFlakyReAdd(pod *v1.Pod) {
 //   - A 501 says the engine does not implement the route, a configuration matter for every request.
 //   - How a stream ends does not count either (see RecordResponse).
 //
-// Only statuses that reach the gateway can count, and the ones Envoy generates itself do not on
-// the pinned Envoy: it skips ext_proc for its own local replies (a connection refused or reset
-// before any response, a timeout), so those 503s and 504s never arrive here. See the README.
+// Only statuses that reach the gateway can count. The 503s and 504s Envoy generates itself (a
+// connection refused or reset before any response, a timeout) arrive on Envoy 1.39.6 and do not
+// on 1.33.2, which skips ext_proc for its own local replies. See the README.
 func IsPodFailureStatus(status int) bool {
 	switch status {
 	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:

@@ -113,10 +113,9 @@ func (s *Server) OnPodFlakyReAdd(pod *v1.Pod) {
 // This sees only the response headers Envoy sends to ext_proc. That needs the response header
 // mode to be SEND, which is Envoy's default and what the shipped manifests leave in place (the
 // Helm Envoy config sets it explicitly, the EnvoyExtensionPolicies set only body modes); a custom
-// chain that sets SKIP turns this source off without an error. It also means a response Envoy
-// generates itself, a connect failure, a reset before any response or a timeout, is not seen on
-// the pinned Envoy, which skips ext_proc for its own local replies: only a status the engine, or
-// a proxy in front of it, sent counts.
+// chain that sets SKIP turns this source off without an error. A response Envoy generates itself
+// (a connect failure, a reset before any response, a timeout) is seen on Envoy 1.39.6 and counts
+// like any other; Envoy 1.33.2 skips ext_proc for its own local replies.
 //
 // Only a request routed to a pod is reported; one whose routing has not finished, or that
 // failed before it, has no pod to blame. HasRouted is what guards TargetPod, which would
