@@ -18,11 +18,13 @@ package modeladapter
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/vllm-project/aibrix/pkg/controller/modeladapter/scheduling"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -450,4 +452,28 @@ func TestGetActivePodsForModelAdapterRejectsInvalidSelector(t *testing.T) {
 
 	_, err := r.getActivePodsForModelAdapter(context.Background(), instance)
 	assert.Error(t, err)
+}
+
+type unavailablePodScheduler struct{}
+
+func (unavailablePodScheduler) SelectPod(context.Context, string, []corev1.Pod) (*corev1.Pod, error) {
+	return nil, &scheduling.NoSuitablePodError{Err: errors.New("no ready pod has free adapter capacity")}
+}
+
+func TestDoReconcileNoSuitablePod(t *testing.T) {
+	replicas := int32(1)
+	adapter := newStatusTestAdapter(&replicas)
+	pod := newStatusTestPod("base-0", true, time.Now().Add(-time.Hour))
+	r := newStatusTestReconciler(t, adapter, pod)
+	r.scheduler = unavailablePodScheduler{}
+	res, ma := reconcileTwice(t, r, types.NamespacedName{Namespace: adapter.Namespace, Name: adapter.Name})
+	assert.Equal(t, time.Duration(RetryBackoffSeconds)*time.Second, res.RequeueAfter)
+	assert.Zero(t, ma.Status.ReadyReplicas)
+	for _, typ := range []string{string(modelv1alpha1.ModelAdapterConditionReady), string(modelv1alpha1.ModelAdapterConditionTypeScheduled)} {
+		cond := meta.FindStatusCondition(ma.Status.Conditions, typ)
+		require.NotNil(t, cond)
+		assert.Equal(t, metav1.ConditionFalse, cond.Status)
+		assert.Equal(t, noSuitablePodReason, cond.Reason)
+		assert.Contains(t, cond.Message, "free adapter capacity")
+	}
 }

@@ -18,6 +18,7 @@ package modeladapter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -94,6 +95,7 @@ const (
 	NoReadyPodsReason = "NoReadyPods"
 	// InsufficientReadyPodsReason is added when fewer backend pods are ready than required.
 	InsufficientReadyPodsReason = "InsufficientReadyPods"
+	noSuitablePodReason         = "NoSuitablePod"
 	// StableInstanceFoundReason is added if there's stale pod and instance has been deleted successfully.
 	StableInstanceFoundReason = "StableInstanceFound"
 	// ConditionNotReason is added when there's no condition found in the cluster.
@@ -684,7 +686,17 @@ func (r *ModelAdapterReconciler) reconcileLoadOnSinglePod(ctx context.Context, i
 		if len(candidatePods) >= neededReplicas {
 			selectedPods, err := r.schedulePods(ctx, instance, candidatePods, neededReplicas)
 			if err != nil {
-				return ctrl.Result{}, err
+				var unavailable *scheduling.NoSuitablePodError
+				if !errors.As(err, &unavailable) {
+					return ctrl.Result{}, err
+				}
+				instance.Status.ReadyReplicas = currentReplicas
+				scheduled := NewCondition(string(modelv1alpha1.ModelAdapterConditionTypeScheduled), metav1.ConditionFalse, noSuitablePodReason, unavailable.Error())
+				ready := NewCondition(string(modelv1alpha1.ModelAdapterConditionReady), metav1.ConditionFalse, noSuitablePodReason, unavailable.Error())
+				if err := r.updateStatus(ctx, instance, scheduled, ready); err != nil {
+					return ctrl.Result{}, err
+				}
+				return ctrl.Result{RequeueAfter: time.Duration(RetryBackoffSeconds) * time.Second}, nil
 			}
 
 			// Persist the scheduling decision in annotations
@@ -1150,7 +1162,7 @@ func hasSchedulingWaitReason(conditions []metav1.Condition) bool {
 	if cond == nil || cond.Status != metav1.ConditionFalse {
 		return false
 	}
-	return cond.Reason == NoReadyPodsReason || cond.Reason == InsufficientReadyPodsReason
+	return cond.Reason == NoReadyPodsReason || cond.Reason == InsufficientReadyPodsReason || cond.Reason == noSuitablePodReason
 }
 
 // syncReadinessStatus recomputes the derived readiness fields and persists the status
