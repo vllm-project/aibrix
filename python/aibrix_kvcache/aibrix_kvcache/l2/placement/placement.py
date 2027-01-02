@@ -35,6 +35,8 @@ V = TypeVar("V")
 
 logger = getLogger(__name__)
 
+MAX_TOTAL_SLOTS = 1 << 20
+
 
 @dataclass
 class Member(ABC):
@@ -163,7 +165,14 @@ class BasePlacement(Placement[K, V]):
     def _background_refresh(self) -> None:
         """Background thread for periodic cluster updates."""
         while not self._stop_event.is_set():
-            self._refresh_cluster()
+            try:
+                status = self._refresh_cluster()
+                if not status.is_ok():
+                    logger.warning("Failed to refresh cluster: %s", status)
+            except Exception:
+                logger.exception(
+                    "Unexpected error while refreshing cluster metadata"
+                )
             self._stop_event.wait(self.refresh_interval_s)
 
     def close(self) -> Status:
@@ -194,11 +203,34 @@ class BasePlacement(Placement[K, V]):
         """
         try:
             data = json.loads(json_str)
+            if not isinstance(data, dict):
+                return Status(
+                    StatusCodes.INVALID,
+                    "Cluster metadata must be a JSON object",
+                )
+            nodes = data["nodes"]
+            if not isinstance(nodes, list):
+                return Status(
+                    StatusCodes.INVALID,
+                    "Cluster metadata 'nodes' must be a list",
+                )
+
             temp_members: List[Member] = []
             temp_slots = SortedList(key=lambda x: x[0])
+            slot_count = 0
 
-            for node in data["nodes"]:
+            for node in nodes:
+                if not isinstance(node, dict):
+                    return Status(
+                        StatusCodes.INVALID,
+                        "Each cluster node entry must be a JSON object",
+                    )
                 slots = node.pop("slots")
+                if not isinstance(slots, list):
+                    return Status(
+                        StatusCodes.INVALID,
+                        "Node 'slots' must be a list",
+                    )
                 member = Member(
                     meta=node,
                     slots=SortedList(),
@@ -207,35 +239,73 @@ class BasePlacement(Placement[K, V]):
                 )
 
                 for slot_range in slots:
+                    if not isinstance(slot_range, dict):
+                        return Status(
+                            StatusCodes.INVALID,
+                            "Each slot range must be a JSON object",
+                        )
                     start = slot_range["start"]
                     end = slot_range["end"]
+                    if (
+                        isinstance(start, bool)
+                        or isinstance(end, bool)
+                        or not isinstance(start, int)
+                        or not isinstance(end, int)
+                        or start < 0
+                        or end < start
+                        or end >= MAX_TOTAL_SLOTS
+                    ):
+                        return Status(
+                            StatusCodes.INVALID,
+                            f"Invalid slot range: start={start}, end={end}",
+                        )
+                    slot_count += end - start + 1
+                    if slot_count > MAX_TOTAL_SLOTS:
+                        return Status(
+                            StatusCodes.INVALID,
+                            f"Total slots exceed maximum ({MAX_TOTAL_SLOTS})",
+                        )
                     for slot in range(start, end + 1):
                         member.slots.add(slot)
                         temp_slots.add((slot, member))
 
                 temp_members.append(member)
 
-            if len(temp_members) == 0:
+            if len(temp_members) == 0 or len(temp_slots) == 0:
                 return Status(
                     StatusCodes.INVALID, "No valid members in the cluster"
                 )
 
             temp_total_slots = len(temp_slots)
 
-            if self.slots != temp_slots:
+            needs_reconnect = any(
+                member.conn is None for member in self.members
+            )
+
+            if self.slots != temp_slots or needs_reconnect:
                 if self.conn_feature is not None:
                     logger.info("Cluster members changed, updating...")
 
                 members = {m.hashable_meta: m for m in self.members}
                 num_established_members = 0
                 for mem in temp_members:
-                    if mem.hashable_meta in members:
+                    existing = members.get(mem.hashable_meta)
+                    if existing is not None and existing.conn is not None:
                         # reuse existing connection
-                        mem.conn = members[mem.hashable_meta].conn
+                        mem.conn = existing.conn
                     else:
-                        mem.conn = Connector.create(
-                            self.conn_config, **mem.meta
-                        )
+                        try:
+                            mem.conn = Connector.create(
+                                self.conn_config, **mem.meta
+                            )
+                        except Exception as e:
+                            mem.conn = None  # type: ignore
+                            logger.warning(
+                                "Failed to create connection to %s: %s",
+                                mem.meta,
+                                e,
+                            )
+                            continue
                         # open
                         status = mem.conn.open()
                         if not status.is_ok():
@@ -260,7 +330,8 @@ class BasePlacement(Placement[K, V]):
                                 )
                                 continue
 
-                    num_established_members += 1
+                    if mem.conn is not None:
+                        num_established_members += 1
 
                 if num_established_members == 0:
                     return Status(
@@ -278,6 +349,8 @@ class BasePlacement(Placement[K, V]):
                     ][0].feature
 
                 for member in members_to_close:
+                    if member.conn is None:
+                        continue
                     logger.info("Closing connection to %s", member.meta)
                     status = member.conn.close()
                     if not status.is_ok():
@@ -287,7 +360,7 @@ class BasePlacement(Placement[K, V]):
                             status,
                         )
 
-        except json.JSONDecodeError as e:
+        except (json.JSONDecodeError, TypeError) as e:
             return Status(StatusCodes.INVALID, f"Invalid JSON: {e}")
         except KeyError as e:
             return Status(

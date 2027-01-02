@@ -19,7 +19,7 @@ import time
 import pytest
 import redis
 
-from aibrix_kvcache.l2.connectors import ConnectorConfig
+from aibrix_kvcache.l2.connectors import Connector, ConnectorConfig
 from aibrix_kvcache.l2.placement import Placement, PlacementConfig
 from aibrix_kvcache.meta_service import MetaServiceConfig, RedisMetaService
 
@@ -288,3 +288,262 @@ def test_background_refresh(redis_server, redis_client):
 
     placement.close()
     redis_ms.close()
+
+
+@pytest.mark.parametrize(
+    "bad_slots",
+    [
+        [{"start": "0", "end": 10}],
+        [{"start": 10, "end": 5}],
+        [{"start": -1, "end": 5}],
+        [{"start": 0, "end": 1_000_000_000}],
+    ],
+)
+def test_invalid_slot_ranges(bad_slots):
+    placement = Placement.create(config=PLACEMENT_CONFIG)
+    bad_data = {
+        "nodes": [{"addr": "10.0.0.1", "port": 8000, "slots": bad_slots}]
+    }
+    status = placement.construct_cluster(json.dumps(bad_data))
+    assert status.is_invalid()
+
+
+def test_connector_create_exception_returns_invalid(monkeypatch):
+    placement = Placement.create(config=PLACEMENT_CONFIG)
+
+    def _raise_assertion(*args, **kwargs):
+        raise AssertionError("Invalid host_addr")
+
+    monkeypatch.setattr(
+        "aibrix_kvcache.l2.placement.placement.Connector.create",
+        _raise_assertion,
+    )
+    data = {
+        "nodes": [
+            {
+                "addr": "not-an-ip",
+                "port": 8000,
+                "slots": [{"start": 0, "end": 15}],
+            }
+        ]
+    }
+    status = placement.construct_cluster(json.dumps(data))
+    assert status.is_invalid()
+
+
+@pytest.fixture
+def partial_connector_cluster(simple_cluster_data, monkeypatch):
+    original_create = Connector.create
+
+    def _create(config, **kwargs):
+        if kwargs["addr"] == "10.0.0.2":
+            raise AssertionError("Invalid host_addr")
+        return original_create(config, **kwargs)
+
+    monkeypatch.setattr(
+        "aibrix_kvcache.l2.placement.placement.Connector.create",
+        staticmethod(_create),
+    )
+    placement = Placement.create(config=PLACEMENT_CONFIG)
+    assert placement.construct_cluster(json.dumps(simple_cluster_data)).is_ok()
+    assert placement.members[0].conn is not None
+    assert placement.members[1].conn is None
+    return placement
+
+
+def test_refresh_drops_member_with_failed_connector(
+    partial_connector_cluster, simple_cluster_data
+):
+    placement = partial_connector_cluster
+    conn_a = placement.members[0].conn
+
+    data = {"nodes": [simple_cluster_data["nodes"][0]]}
+    status = placement.construct_cluster(json.dumps(data))
+
+    assert status.is_ok()
+    assert len(placement.members) == 1
+    assert placement.members[0].meta["addr"] == "10.0.0.1"
+    assert placement.members[0].conn is conn_a
+    assert len(placement.slots) == 512
+
+
+def test_refresh_rejects_cluster_with_only_failed_connectors(
+    partial_connector_cluster, simple_cluster_data
+):
+    placement = partial_connector_cluster
+    previous_members = placement.members
+    previous_slots = placement.slots
+    previous_feature = placement.conn_feature
+
+    data = {"nodes": [simple_cluster_data["nodes"][1]]}
+    status = placement.construct_cluster(json.dumps(data))
+
+    assert status.is_invalid()
+    assert placement.members is previous_members
+    assert placement.slots is previous_slots
+    assert placement.conn_feature is previous_feature
+
+
+def test_background_refresh_survives_malformed_metadata(
+    redis_server, monkeypatch
+):
+    """Refresh thread stays alive after malformed metadata and recovers."""
+    initial = {
+        "nodes": [
+            {
+                "addr": "10.0.0.1",
+                "port": 1234,
+                "slots": [{"start": 0, "end": 100}],
+            }
+        ]
+    }
+    redis_key = "test_malformed_during_refresh"
+    redis_host, redis_port = redis_server
+    ms_cfg = MetaServiceConfig(
+        url=f"redis://{redis_host}:{redis_port}",
+        cluster_meta_key=redis_key,
+    )
+    redis_ms = RedisMetaService(ms_cfg)
+    assert redis_ms.open().is_ok()
+    redis_client = None
+    placement = None
+    try:
+        redis_client = redis.Redis(host=redis_host, port=redis_port)
+        redis_client.set(redis_key, json.dumps(initial))
+
+        cfg = copy.deepcopy(PLACEMENT_CONFIG)
+        cfg.meta_service = redis_ms
+        cfg.refresh_interval_s = 1
+        placement = Placement.create(config=cfg)
+        assert placement.open().is_ok()
+
+        # 1. Malformed slot type + oversized range
+        for bad in (
+            {
+                "nodes": [
+                    {
+                        "addr": "10.0.0.9",
+                        "port": 1234,
+                        "slots": [{"start": "0", "end": 10}],
+                    }
+                ]
+            },
+            {
+                "nodes": [
+                    {
+                        "addr": "10.0.0.9",
+                        "port": 1234,
+                        "slots": [{"start": 0, "end": 1_000_000_000}],
+                    }
+                ]
+            },
+        ):
+            redis_client.set(redis_key, json.dumps(bad))
+            time.sleep(1.3)
+            assert placement._refresh_thread is not None
+            assert placement._refresh_thread.is_alive()
+            assert placement.members[0].meta["addr"] == "10.0.0.1"
+
+        # 2. Unexpected exception in _refresh_cluster
+        orig_refresh = placement._refresh_cluster
+        raised = {"done": False}
+
+        def _flaky_refresh():
+            if not raised["done"]:
+                raised["done"] = True
+                raise RuntimeError("boom")
+            return orig_refresh()
+
+        monkeypatch.setattr(placement, "_refresh_cluster", _flaky_refresh)
+        time.sleep(1.3)
+        assert placement._refresh_thread.is_alive()
+
+        # 3. Valid update is applied
+        recovered = copy.deepcopy(initial)
+        recovered["nodes"][0]["addr"] = "10.0.0.2"
+        redis_client.set(redis_key, json.dumps(recovered))
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if placement.members[0].meta["addr"] == "10.0.0.2":
+                break
+            time.sleep(0.1)
+
+        assert placement._refresh_thread.is_alive()
+        assert placement.members[0].meta["addr"] == "10.0.0.2"
+    finally:
+        if placement is not None:
+            placement.close()
+        redis_ms.close()
+        if redis_client is not None:
+            redis_client.delete(redis_key)
+            redis_client.close()
+
+
+def test_slot_range_above_65536_is_accepted():
+    placement = Placement.create(config=PLACEMENT_CONFIG)
+    data = {
+        "nodes": [
+            {
+                "addr": "10.0.0.1",
+                "port": 8000,
+                "slots": [{"start": 0, "end": 70000}],
+            }
+        ]
+    }
+    status = placement.construct_cluster(json.dumps(data))
+    assert status.is_ok()
+    assert len(placement.slots) == 70001
+
+
+def _placement_with_recoverable_b(simple_cluster_data, monkeypatch):
+    original_create = Connector.create
+    fail_b = {"enabled": True}
+
+    def _create(config, **kwargs):
+        if kwargs["addr"] == "10.0.0.2" and fail_b["enabled"]:
+            raise AssertionError("Invalid host_addr")
+        return original_create(config, **kwargs)
+
+    monkeypatch.setattr(
+        "aibrix_kvcache.l2.placement.placement.Connector.create",
+        staticmethod(_create),
+    )
+    placement = Placement.create(config=PLACEMENT_CONFIG)
+    assert placement.construct_cluster(json.dumps(simple_cluster_data)).is_ok()
+    assert placement.members[0].conn is not None
+    assert placement.members[1].conn is None
+    return placement, fail_b
+
+
+def test_refresh_retries_failed_connector_when_metadata_unchanged(
+    simple_cluster_data, monkeypatch
+):
+    placement, fail_b = _placement_with_recoverable_b(
+        simple_cluster_data, monkeypatch
+    )
+    conn_a = placement.members[0].conn
+
+    fail_b["enabled"] = False
+    status = placement.construct_cluster(json.dumps(simple_cluster_data))
+
+    assert status.is_ok()
+    assert placement.members[0].conn is conn_a
+    assert placement.members[1].conn is not None
+    assert placement.members[1].meta["addr"] == "10.0.0.2"
+
+
+def test_refresh_reconnects_recovered_member_when_cluster_shrinks(
+    simple_cluster_data, monkeypatch
+):
+    placement, fail_b = _placement_with_recoverable_b(
+        simple_cluster_data, monkeypatch
+    )
+
+    fail_b["enabled"] = False
+    data = {"nodes": [simple_cluster_data["nodes"][1]]}
+    status = placement.construct_cluster(json.dumps(data))
+
+    assert status.is_ok()
+    assert len(placement.members) == 1
+    assert placement.members[0].meta["addr"] == "10.0.0.2"
+    assert placement.members[0].conn is not None
