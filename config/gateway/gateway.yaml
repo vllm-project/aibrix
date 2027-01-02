@@ -239,3 +239,27 @@ spec:
       op: add
       path: /default_filter_chain/filters/0/typed_config/preserve_external_request_id
       value: false
+  # Send the same ingress time on inference and video ext_proc calls.
+  - type: type.googleapis.com/envoy.config.listener.v3.Listener
+    name: $(AIBRIX_GATEWAY_NAMESPACE)/$(AIBRIX_GATEWAY_NAME)/http
+    operation:
+      op: add
+      jsonPath: '$..http_filters[?(@.name == "envoy.filters.http.ext_proc/envoyextensionpolicy/$(AIBRIX_GATEWAY_NAMESPACE)/$(AIBRIX_EXT_PROC_POLICY_NAME)/extproc/0")].typed_config'
+      path: /grpc_service/initial_metadata
+      value: &ingressMetadata
+        - key: x-aibrix-request-start-ns
+          value: "%START_TIME(%s%9f)%"
+  - type: type.googleapis.com/envoy.config.listener.v3.Listener
+    name: $(AIBRIX_GATEWAY_NAMESPACE)/$(AIBRIX_GATEWAY_NAME)/http
+    operation:
+      op: add
+      jsonPath: '$..http_filters[?(@.name == "envoy.filters.http.ext_proc/envoyextensionpolicy/$(AIBRIX_GATEWAY_NAMESPACE)/$(AIBRIX_VIDEOS_EXT_PROC_POLICY_NAME)/extproc/0")].typed_config'
+      path: /grpc_service/initial_metadata
+      value: *ingressMetadata
+  - type: type.googleapis.com/envoy.config.listener.v3.Listener
+    name: $(AIBRIX_GATEWAY_NAMESPACE)/$(AIBRIX_GATEWAY_NAME)/http
+    operation:
+      op: add
+      jsonPath: '$..http_filters[?(@.name == "envoy.filters.http.ext_proc/envoyextensionpolicy/$(AIBRIX_GATEWAY_NAMESPACE)/$(AIBRIX_STREAMING_EXT_PROC_POLICY_NAME)/extproc/0")].typed_config'
+      path: /grpc_service/initial_metadata
+      value: *ingressMetadata

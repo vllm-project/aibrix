@@ -74,7 +74,7 @@ tests:
     asserts:
       - lengthEqual:
           path: spec.jsonPatches
-          count: 5
+          count: 8
       - equal:
           path: spec.jsonPatches[3].operation.value.circuit_breakers.thresholds[0].track_remaining
           value: true

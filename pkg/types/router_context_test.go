@@ -342,6 +342,20 @@ func TestRoutingContext_GetRoutingDelay_StructLiteralAndBounds(t *testing.T) {
 	futureReq.Delete()
 }
 
+func TestRoutingDelayIncludesEnvoyIngress(t *testing.T) {
+	r := NewRoutingContext(context.Background(), "", "", "", "id", "")
+	defer r.Delete()
+	if r.RoutingStart() != r.RequestTime {
+		t.Fatal("missing ingress time should use the request clock")
+	}
+	start := r.RequestTime
+	r.RoutingStartTime = start.Add(-125 * time.Millisecond)
+	r.SetTargetPod(&v1.Pod{})
+	if r.GetRoutingDelay() < 125*time.Millisecond || r.RequestTime != start {
+		t.Fatalf("routing delay %v, request time shifted by %v", r.GetRoutingDelay(), r.RequestTime.Sub(start))
+	}
+}
+
 func TestRoutingContext_ConcurrentSetTargetPodGetRoutingDelayAndDelete(t *testing.T) {
 	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "default"}}
 	for i := 0; i < 200; i++ {

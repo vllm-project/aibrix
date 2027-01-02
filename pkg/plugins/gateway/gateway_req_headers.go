@@ -20,6 +20,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
@@ -61,11 +62,11 @@ func videoCreateRematchHeaders(reqHeaders map[string]string, requestPath string,
 
 // HandleRequestHeaders keeps the third result for existing callers. It is always zero.
 func (s *Server) HandleRequestHeaders(ctx context.Context, requestID string, rootSpan trace.Span, req *extProcPb.ProcessingRequest) (*extProcPb.ProcessingResponse, utils.User, int64, *types.RoutingContext, int64) {
-	resp, user, routingCtx, term := s.handleRequestHeaders(ctx, requestID, rootSpan, req)
+	resp, user, routingCtx, term := s.handleRequestHeaders(ctx, requestID, rootSpan, req, time.Time{})
 	return resp, user, 0, routingCtx, term
 }
 
-func (s *Server) handleRequestHeaders(ctx context.Context, requestID string, rootSpan trace.Span, req *extProcPb.ProcessingRequest) (*extProcPb.ProcessingResponse, utils.User, *types.RoutingContext, int64) {
+func (s *Server) handleRequestHeaders(ctx context.Context, requestID string, rootSpan trace.Span, req *extProcPb.ProcessingRequest, routingStart time.Time) (*extProcPb.ProcessingResponse, utils.User, *types.RoutingContext, int64) {
 	var username, requestPath string
 	var term int64
 	var routingCtx *types.RoutingContext
@@ -147,6 +148,8 @@ func (s *Server) handleRequestHeaders(ctx context.Context, requestID string, roo
 	}
 
 	routingCtx = types.NewRoutingContext(ctx, "", "", "", requestID, user.Name)
+	// Bodyless requests can route before the headers handler returns.
+	routingCtx.RoutingStartTime = routingStart
 	routingCtx.ReqPath = requestPath
 	routingCtx.ReqHeaders = reqHeaders
 	routingCtx.ReqConfigProfile = reqConfigProfile

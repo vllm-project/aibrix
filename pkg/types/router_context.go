@@ -330,6 +330,7 @@ type RoutingContext struct {
 
 	// Timing and tracing.
 	RequestTime      time.Time // Time when the routing context is created.
+	RoutingStartTime time.Time // Envoy ingress or plugin entry for gateway latency measurements.
 	PrefillStartTime time.Time // Time when prefill request is started.
 	PrefillEndTime   time.Time // Time consumed during prefill.
 	// FirstTokenTime records the arrival time of the first response body chunk.
@@ -437,6 +438,15 @@ func (r *RoutingContext) Delete() {
 	r.ConfigProfile = nil
 	r.trustedPolicyAttributes = nil
 	requestPool.Put(r)
+}
+
+// RoutingStart is the shared origin for gateway routing, TTFT and total latency.
+// Callers outside ext_proc fall back to the local request clock.
+func (r *RoutingContext) RoutingStart() time.Time {
+	if r.RoutingStartTime.IsZero() {
+		return r.RequestTime
+	}
+	return r.RoutingStartTime
 }
 
 // Elapsed returns the elapsed time since the request was created.
@@ -636,8 +646,8 @@ func (r *RoutingContext) SetTargetPod(pod *v1.Pod) {
 	if r.decision.targetPod.CompareAndSwap(nilPod, pod) { // Use CompareAndSwap to ensure close channel only once
 		now := time.Now()
 		var delay time.Duration
-		if !r.RequestTime.IsZero() {
-			delay = now.Sub(r.RequestTime)
+		if start := r.RoutingStart(); !start.IsZero() {
+			delay = now.Sub(start)
 			if delay < 0 {
 				delay = 0
 			} else if delay == math.MaxInt64 {
@@ -907,6 +917,7 @@ func (r *RoutingContext) reset(ctx context.Context, algorithms RoutingAlgorithm,
 
 	// Timing and tracing.
 	r.RequestTime = time.Now()
+	r.RoutingStartTime = time.Time{}
 	r.PrefillStartTime = time.Time{}
 	r.PrefillEndTime = time.Time{}
 	r.FirstTokenTime = time.Time{}

@@ -28,6 +28,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -947,6 +948,62 @@ func testHandleRecvErrorCanceled(t *testing.T, completed bool, wantMetric, wantS
 	assert.Equal(t, wantStatus, counters()[0].labels["status"])
 	assert.Equal(t, wantCode, counters()[0].labels["status_code"])
 	mc.AssertExpectations(t)
+}
+
+func TestProcessOnceRoutesFromIngressTime(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		bodyless bool
+	}{
+		{"body", false},
+		{"headers only", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, mc := newVoicesServer(t)
+			s := newProcessTestServer(openShutdownCh(), mc)
+			ctx := context.Background()
+			st := &processState{ctx: ctx, rootSpan: trace.SpanFromContext(ctx), requestID: "ingress-time", routingStart: time.Now().Add(-time.Second)}
+			srv := &mockProcessServer{ctx: ctx}
+			srv.On("Send", mock.Anything).Return(nil)
+			strategy := &configPb.HeaderValue{Key: HeaderRoutingStrategy, RawValue: []byte("random")}
+			req := voiceHeadersRequest(http.MethodGet, PathAudioVoices+"?model=tts-1", true, strategy)
+			if !tc.bodyless {
+				srv.On("Recv").Return(voiceHeadersRequest(http.MethodPost, PathChatCompletions, false, strategy), nil).Once()
+				require.NoError(t, s.processOnce(srv, st))
+				req = &extProcPb.ProcessingRequest{Request: &extProcPb.ProcessingRequest_RequestBody{
+					RequestBody: &extProcPb.HttpBody{Body: []byte(`{"model":"tts-1","messages":[{"role":"user","content":"hello"}]}`), EndOfStream: true},
+				}}
+			}
+			srv.On("Recv").Return(req, nil).Once()
+			require.NoError(t, s.processOnce(srv, st))
+			require.GreaterOrEqual(t, st.routerCtx.GetRoutingDelay(), time.Second)
+			srv.AssertExpectations(t)
+		})
+	}
+}
+
+func TestRoutingStart(t *testing.T) {
+	entry := time.Now()
+	ingress := entry.Add(-125 * time.Millisecond)
+	stamp := func(t time.Time) string { return strconv.FormatInt(t.UnixNano(), 10) }
+	const key = "x-aibrix-request-start-ns"
+	for _, tc := range []struct {
+		name   string
+		values []string
+		want   time.Time
+	}{
+		{"envoy", []string{stamp(ingress)}, ingress},
+		{"missing", nil, entry},
+		{"malformed", []string{"bad"}, entry},
+		{"duplicate", []string{stamp(ingress), stamp(ingress)}, entry},
+		{"future", []string{stamp(entry.Add(time.Second))}, entry},
+		{"stale", []string{stamp(entry.Add(-11 * time.Minute))}, entry},
+	} {
+		ctx := metadata.NewIncomingContext(context.Background(), metadata.MD{key: tc.values})
+		if got := routingStart(ctx, entry); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
 }
 
 func TestNewServerWithOptionsUsesInjectedCache(t *testing.T) {

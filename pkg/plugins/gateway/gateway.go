@@ -41,6 +41,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/klog/v2"
@@ -175,6 +176,7 @@ type recvResult struct {
 }
 
 type processState struct {
+	routingStart       time.Time
 	ctx                context.Context
 	requestID          string
 	user               utils.User
@@ -494,6 +496,7 @@ func (s *Server) asyncJobRegistry() asyncjob.AsyncJobRegistry {
 }
 
 func (s *Server) Process(srv extProcPb.ExternalProcessor_ProcessServer) (err error) {
+	pluginStart := time.Now()
 	// Process is also reachable without the server's stream interceptor, so it
 	// recovers panics on its own as well.
 	defer func() {
@@ -513,10 +516,11 @@ func (s *Server) Process(srv extProcPb.ExternalProcessor_ProcessServer) (err err
 		perf = acquirePerfState()
 	}
 	st := &processState{
-		ctx:       srv.Context(),
-		requestID: requestID,
-		rootSpan:  rootSpan,
-		perf:      perf,
+		routingStart: routingStart(srv.Context(), pluginStart),
+		ctx:          srv.Context(),
+		requestID:    requestID,
+		rootSpan:     rootSpan,
+		perf:         perf,
 	}
 
 	metrics.IncGaugeMetric(metrics.GatewayInFlight, metrics.GetMetricHelp(metrics.GatewayInFlight), []string{"gateway_pod"}, podName)
@@ -858,12 +862,32 @@ func (s *Server) handleRecvError(st *processState, err error) error {
 	return status.Errorf(codes.Unknown, "recv stream error: %v", err)
 }
 
+// routingStart only trusts Envoy's ext_proc metadata, never an HTTP request
+// header. Project the offset onto the local monotonic clock and fall back to
+// Process entry for missing, ambiguous, future or stale timestamps.
+func routingStart(ctx context.Context, pluginStart time.Time) time.Time {
+	values := metadata.ValueFromIncomingContext(ctx, "x-aibrix-request-start-ns")
+	if len(values) != 1 {
+		return pluginStart
+	}
+	ns, err := strconv.ParseInt(values[0], 10, 64)
+	if err != nil {
+		return pluginStart
+	}
+	// Bound the offset by the shared inference route's 600s timeout.
+	elapsed := pluginStart.Sub(time.Unix(0, ns))
+	if elapsed <= 0 || elapsed > 10*time.Minute {
+		return pluginStart
+	}
+	return pluginStart.Add(-elapsed)
+}
+
 func (s *Server) handleProcessingRequest(st *processState, req *extProcPb.ProcessingRequest) (*extProcPb.ProcessingResponse, error) {
 	var resp *extProcPb.ProcessingResponse
 
 	switch req.Request.(type) {
 	case *extProcPb.ProcessingRequest_RequestHeaders:
-		resp, st.user, st.routerCtx, st.traceTerm = s.handleRequestHeaders(st.ctx, st.requestID, st.rootSpan, req)
+		resp, st.user, st.routerCtx, st.traceTerm = s.handleRequestHeaders(st.ctx, st.requestID, st.rootSpan, req, st.routingStart)
 		if st.routerCtx != nil {
 			st.model = st.routerCtx.Model
 			st.routerCtx.Span = st.rootSpan
