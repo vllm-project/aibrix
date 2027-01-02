@@ -1,0 +1,245 @@
+---
+title: "BrixBench"
+---
+
+<span id="brixbench" />
+
+<span id="id1" />
+
+`brixbench` 是基于 Go test 的基准测试框架，用于比较 AIBrix 路由的推理路径与直连引擎基线。它使用可复现的场景 YAML 文件，在目标 Kubernetes 集群内运行基准客户端，并保存共享结果产物供后续分析。
+
+当你要在可重复的基准场景下比较 AIBrix 网关行为、路由配置、发行版本、源码 commit 或直连 vLLM 基线时，使用 `brixbench` 。
+
+更早的 Python 基准、数据集生成器和工作负载生成器见 [基准测试与工作负载生成器](/zh/docs/features/benchmark/benchmark-and-generator/) 。
+
+## 要求 [#requirements]
+
+运行基准测试前，请确保本地环境具备：
+
+- Go 1.22 或更高版本。
+- `PATH` 上有 `kubectl` 。
+- 通过当前 kubeconfig context 访问目标 Kubernetes 集群。
+- 在基准命名空间中创建、更新、列出、监视和删除资源的权限。
+- 可选：用于生成对比图的 `uv` 、`.venv` 和 `matplotlib` 。
+
+集群快速预检：
+
+```bash
+kubectl config current-context
+kubectl auth can-i create pods -n brixbench-adhoc
+kubectl auth can-i delete namespace brixbench-adhoc
+kubectl get ns
+```
+
+## 核心概念 [#core-concepts]
+
+每次基准运行由 `brixbench/benchmark/testdata/scenarios/` 下的场景文件驱动。一个场景包含一个或多个测试用例。每个测试用例组合三类输入：
+
+- `engine.manifest` ：模型推理路径的 Kubernetes 工作负载清单。
+- `benchmark` ：基准客户端消费的请求工作负载 YAML。
+- `gateway` ：可选的 AIBrix 网关镜像、环境或资源覆盖。
+
+运行器部署所选推理路径，等待就绪，在集群中运行基准客户端，持久化产物，然后拆除本次运行范围的基准命名空间。
+
+默认情况下，运行器在每个测试用例前重置基准命名空间，并在用例结束后清理。设置 `BENCHMARK_RESET_BEFORE_TEST=false` 或传入 `-benchmark.reset=false` ，可在用例开始时复用现有基准命名空间。设置 `BENCHMARK_CLEANUP_AFTER_TEST=false` 或传入 `-benchmark.cleanup=false` ，可在测试用例结束后保留资源。
+
+## 场景文件 [#scenario-files]
+
+场景文件定义要运行的基准用例以及每个用例的部署输入。
+
+示例：
+
+```yaml
+Scenario: aibrix-batching-comparison
+Tests:
+  - name: aibrix-v0.6.0-disaggregated
+    provider: aibrix
+    fullstack: false
+    version: v0.6.0
+    engine:
+      type: vllm
+      manifest: testdata/deployments/aibrix/models/pd-model.yaml
+    benchmark: testdata/benchmarks/vllm-chat-smoke-pd.yaml
+    gateway:
+      env:
+        ROUTING_ALGORITHM: pd
+      resources:
+        - testdata/deployments/aibrix/gateway/overrides/gateway-plugins-scaleup.yaml
+```
+
+重要的场景字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `provider: aibrix` | 使用 AIBrix 部署器。 |
+| `provider: null` | 使用普通 vLLM 直连基线。 |
+| `fullstack: false` | 复用现有共享 AIBrix 控制面，仅更新本次运行范围的工作负载和网关覆盖。 |
+| `fullstack: true` | 从已检出的工作区和 Helm chart 重新安装 AIBrix 控制面。 |
+| `version` 、`commit` 或 `localPath` | 选择测试用例使用的 AIBrix 发行版、源码修订或本地源码树。 |
+| `engine.type` | 推理引擎类型。当前支持的基准路径使用 `vllm` 。 |
+| `engine.manifest` | Kubernetes 模型部署清单。 |
+| `benchmark` | 基准客户端消费的请求工作负载配置。 |
+
+## 基准工作负载配置 [#benchmark-workload-config]
+
+`benchmark` 字段指向请求侧工作负载 YAML。RPS、并发、到达率、数据集形态以及路由相关基准设置都在这里。它与 `engine.manifest` 分开，后者只描述如何部署模型工作负载。
+
+基准配置示例：
+
+```yaml
+kind: vllm-bench
+execution: cluster
+image: aibrix-public-release-cn-beijing.cr.volces.com/aibrix/vllm-bench:v0.21.0-20260521
+namespace: brixbench-adhoc
+podName: vllm-bench-client
+modelHostPath: /data01/models
+rootHostPath: /root
+artifacts:
+  resultFilename: bench_results.json
+  logDir: testdata/logs
+vllmArgs:
+  base-url: http://aibrix-gateway-plugins.aibrix-system.svc.cluster.local:10080
+  endpoint: /v1/chat/completions
+  backend: openai-chat
+  model: qwen3-8b
+  tokenizer: /data01/models/Qwen3-8B
+  num-prompts: 200
+  request-rate: 16
+  concurrency: 32
+  metric-percentiles: 50,90,95,99
+  percentile-metrics: ttft,tpot,itl,e2el
+  goodput: tpot:250
+  routing-strategy: pd
+  dataset-name: prefix_repetition
+  prefix-repetition-num-prefixes: 20
+  prefix-repetition-prefix-len: 6000
+  prefix-repetition-suffix-len: 2000
+  prefix-repetition-output-len: 1024
+```
+
+关键请求侧字段：
+
+- `base-url` ：基准客户端使用的网关或直连服务端点。运行器可在运行时用解析后的推理端点覆盖该值。
+- `endpoint` ：兼容 OpenAI 的 API 路径，例如 `/v1/chat/completions` 。
+- `model` ：基准请求中发送的已服务模型名称。
+- `num-prompts` ：基准请求总数。
+- `request-rate` ：`vllm bench serve` 使用的目标请求到达率。
+- `concurrency` ：最大在途请求并发。
+- `dataset-name` ：工作负载生成器，例如 `random` 或 `prefix_repetition` 。
+- `goodput` ：可选的延迟 SLO 表达式，供 `vllm bench` 报告使用。
+- `routing-strategy` ：可选的路由标签，用于路由相关基准用例。
+- `prefix-repetition-*` ：共享前缀工作负载测试用的 prefix-repetition 数据集形态。
+
+现有请求工作负载示例：
+
+- `brixbench/benchmark/testdata/benchmarks/vllm-chat-smoke.yaml`
+- `brixbench/benchmark/testdata/benchmarks/vllm-chat-smoke-pd.yaml`
+- `brixbench/benchmark/testdata/benchmarks/routing/*.yaml`
+
+## 运行基准测试 [#running-benchmarks]
+
+从 `brixbench/` 目录运行。
+
+运行 `BENCHMARK_SCENARIO` 所选场景：
+
+```bash
+export BENCHMARK_SCENARIO=testdata/scenarios/aibrix-batching-comparison.yaml
+go test -v -count=1 -timeout 30m ./benchmark/...
+```
+
+直接运行一个场景：
+
+```bash
+go test -v ./benchmark -run TestAIBrixBenchmarkSuite \
+  -scenario testdata/scenarios/aibrix-hello-world.yaml -count=1
+```
+
+运行后保留资源以便检查：
+
+```bash
+BENCHMARK_CLEANUP_AFTER_TEST=false \
+  go test -v ./benchmark -run TestAIBrixBenchmarkSuite \
+  -scenario testdata/scenarios/aibrix-hello-world.yaml -count=1
+```
+
+复用现有基准命名空间资源，并在运行后保留：
+
+```bash
+BENCHMARK_RESET_BEFORE_TEST=false BENCHMARK_CLEANUP_AFTER_TEST=false \
+  go test -v ./benchmark -run TestAIBrixBenchmarkSuite \
+  -scenario testdata/scenarios/aibrix-hello-world.yaml -count=1
+```
+
+运行单个测试用例：
+
+```bash
+go test -v -count=1 -timeout 30m \
+  -run 'TestAIBrixBenchmarkSuite/aibrix-v0.6.0-disaggregated$' \
+  ./benchmark/...
+```
+
+## 部署输入 [#deployment-inputs]
+
+对 `provider: aibrix` ，运行器支持以下源模式：
+
+- `version` ：按需将发行产物下载到 `.tmp/releases/` 。
+- `commit` ：检出请求的 AIBrix 源码修订，并使用工作区 chart 和 overlays。
+- `localPath` ：暂存本地 AIBrix 源码树，并使用其工作区 chart 和 overlays。
+
+基准套件不应提交大型生成的 AIBrix 核心或依赖清单。基于版本的运行应使用下载的发行产物，基于源码的运行应使用已检出的工作区和 Helm chart 路径。
+
+## 指标导出 [#metrics-export]
+
+指标导出默认关闭。
+
+- 未设置 `BENCHMARK_PUSHGATEWAY_URL` 时，运行器跳过外部指标导出。
+- 设置 `BENCHMARK_PUSHGATEWAY_URL` 时，运行器启用 Pushgateway 导出器。
+- 当前 Pushgateway 导出器在真正的导出行为实现之前会返回明确的未实现错误。
+
+## 产物 [#artifacts]
+
+运行产物写入：
+
+```text
+brixbench/benchmark/testdata/logs/<timestamp>-UTC-<scenario>/
+```
+
+典型产物包括：
+
+- `metadata.json`
+- `summary.json`
+- `summary.csv`
+- 每个用例的 `bench_results.json`
+- 每个用例的 `vllm-bench-client.log`
+- 每个用例的 `vllm-bench-pod.yaml`
+- `figures/` 下可选的对比图
+
+## 可选图表生成 [#optional-figure-generation]
+
+若 `brixbench/.venv/bin/python` 和 `matplotlib` 可用，Go 运行器在写入场景摘要后会自动生成图表。
+
+手动设置：
+
+```bash
+uv venv .venv
+source .venv/bin/activate
+uv pip install matplotlib
+```
+
+手动重新生成：
+
+```bash
+python benchmark/plot_summary_vllm_bench.py \
+  benchmark/testdata/logs/<timestamp>-UTC-<scenario>/summary.csv
+```
+
+## 故障排查 [#troubleshooting]
+
+若运行在基准执行前卡住，检查处于 pending 的模型 pods：
+
+```bash
+kubectl get pods -n brixbench-adhoc
+kubectl describe pod -n brixbench-adhoc <pending-pod-name>
+```
+
+常见原因包括 GPU 容量不足，或使用 `fullstack: false` 时缺少共享 AIBrix 控制面。

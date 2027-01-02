@@ -1,0 +1,104 @@
+---
+title: "Google Cloud Platform (GCP)"
+---
+
+<span id="google-cloud-platform-gcp" />
+
+<span id="gcp" />
+
+## 简介 [#introduction]
+
+该模块将完整的 AIBrix 集群部署到 Google Container Cluster。这是最快让 AIBrix 跑起来的方式。目的是让开发者快速拉起整套栈，也方便团队在 Google Cloud Platform 上测试。
+
+<div className="admonition warning">
+<p className="admonition-title">警告</p>
+
+1. 该模块用于在 GCP 上快速拉起 AIBrix，目前并非面向生产部署。运行本模块产生的费用由用户自行承担。
+2. 该模块使用 Terraform 作为基础设施即代码工具。如果需要其他方式，欢迎提交 [issue](https://github.com/vllm-project/aibrix/issues) 。
+
+</div>
+
+## 快速开始 [#quickstart]
+
+### 前置条件 [#prerequisites]
+
+- [GCloud CLI](https://cloud.google.com/sdk/docs/install)
+- GCP 项目中至少有 1 个 GPU 配额。更多信息见 [here](https://cloud.google.com/compute/resource-usage#gpu_quota) 。
+- [Terraform CLI](https://developer.hashicorp.com/terraform/tutorials/aws-get-started/install-cli)
+
+### 步骤 [#steps]
+
+1. 切换到模块目录：`cd /deployment/terraform/gcp`
+2. 运行 `gcloud auth application-default login` 配置 Google 凭据。
+3. 使用 `gcloud components install gke-gcloud-auth-plugin` 安装集群认证插件。
+4. 将 `terraform.tfvars.example` 重命名为 `terraform.tfvars` 并填写必填变量。也可以在此添加可选覆盖项。
+5. 运行 `terraform init` 初始化模块。
+6. 运行 `terraform plan` 查看本模块将创建的资源详情。
+7. 确认计划无误并希望创建资源时，运行 `terraform apply` 。
+
+   <div className="admonition note">
+   <p className="admonition-title">备注</p>
+
+   如果运行脚本时收到 `NodePool aibrix-gpu-nodes was created in the error state "ERROR"` ，请检查 GPU 配额以及要部署的具体实例规格。
+
+   </div>
+8. 等待模块运行完成。它会输出获取 Kubernetes 配置文件的命令以及一个公网 IP。
+9. 对公网 IP 运行命令：
+
+   ```bash
+   ENDPOINT="<YOUR PUBLIC IP>"
+
+   curl http://${ENDPOINT}/v1/chat/completions \
+       -H "Content-Type: application/json" \
+       -d '{
+           "model": "deepseek-r1-distill-llama-8b",
+           "messages": [
+               {"role": "system", "content": "You are a helpful assistant."},
+               {"role": "user", "content": "help me write a random generator in python"}
+           ]
+       }'
+   ```
+10. 测试结束且不再需要这些资源时，运行 `terraform destroy` 。
+
+<div className="admonition warning">
+<p className="admonition-title">警告</p>
+
+试用结束后务必完成此步，因为 GPU 费用较高。
+
+</div>
+
+## 输入 [#inputs]
+
+| 名称 | 说明 | 类型 | 默认值 | 必填 |
+| --- | --- | --- | --- | --- |
+| aibrix_release_version | 要部署的 AIBrix 版本。 | string | “v0.2.0” | 否 |
+| cluster_name | GKE 集群名称。 | string | “aibrix-inference-cluster” | 否 |
+| cluster_zone | 部署集群的可用区。未提供时将部署到默认区域。 | string | “” | 否 |
+| default_region | 部署资源的默认区域。 | string | n/a | 是 |
+| deploy_example_model | 是否部署示例模型。 | bool | true | 否 |
+| node_pool_machine_count | 节点池机器数量。 | number | 1 | 否 |
+| node_pool_machine_type | 节点池机器类型。必须是 A3、A2 或 G2 系列。 | string | “g2-standard-4” | 否 |
+| node_pool_name | GPU 节点池名称。 | string | “aibrix-gpu-nodes” | 否 |
+| node_pool_zone | 部署 GPU 节点池的可用区。未提供时将部署到默认区域中对该机器类型有容量的可用区。 | string | “” | 否 |
+| project_id | 部署资源所在的 GCP 项目。 | string | n/a | 是 |
+
+## 输出 [#outputs]
+
+| 名称 | 说明 |
+| --- | --- |
+| aibrix_service_public_ip | AIBrix 服务的公网 IP。 |
+| configure_kubectl_command | 用于获得 kubectl 访问权限的命令。 |
+
+## 模块 [#modules]
+
+| 名称 | 来源 | 版本 |
+| --- | --- | --- |
+| aibrix | deployment/terraform/kubernetes | n/a |
+| cluster | deployment/terraform/gcp/cluster | n/a |
+
+## Provider [#providers]
+
+| 名称 | 版本 |
+| --- | --- |
+| google | 6.22.0 |
+| kubernetes | 2.36.0 |

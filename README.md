@@ -35,7 +35,7 @@ Use it when you run many models or replicas, mix GPU types, or need to hold cost
 
 ## Architecture
 
-![AIBrix architecture: a data plane that routes requests to engine pods, and a Kubernetes control plane for model lifecycle, warmup, multi-node serving, autoscaling, and observability](docs/source/assets/images/aibrix-architecture-v2.png)
+![AIBrix architecture: a data plane that routes requests to engine pods, and a Kubernetes control plane for model lifecycle, warmup, multi-node serving, autoscaling, and observability](website/public/docs/architecture/aibrix-architecture-v2.png)
 
 Requests hit an OpenAI-compatible gateway and go straight to an engine pod. Kubernetes controllers decide what should be running: model lifecycle, warmup, multi-node topology, autoscaling, and observability. The [architecture guide](https://aibrix.readthedocs.io/latest/designs/architecture.html) walks through both planes.
 

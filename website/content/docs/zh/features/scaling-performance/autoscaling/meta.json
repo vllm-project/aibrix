@@ -1,0 +1,9 @@
+{
+  "title": "自动扩缩容",
+  "pages": [
+    "metric-based-autoscaling",
+    "predictive-autoscaling",
+    "optimizer-based-autoscaling"
+  ],
+  "pagesIndex": "autoscaling"
+}

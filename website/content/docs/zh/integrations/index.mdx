@@ -1,0 +1,33 @@
+---
+title: "集成示例"
+---
+
+<span id="integration-examples" />
+
+查找将 AIBrix 与外部项目配合使用的部署指南和 Kubernetes 清单。
+
+## 网关与路由 [#gateway-and-routing]
+
+- <strong>Envoy AI Gateway</strong> 通过 Kubernetes Gateway API Inference Extension 将请求路由到模型后端。参见 [多模型路由示例](https://github.com/vllm-project/aibrix/tree/main/samples/ai-gateway-integration) 和 [Prefill/Decode 分离示例](https://github.com/vllm-project/aibrix/tree/main/samples/ai-gateway-integration/disaggregation) 。
+- <strong>vLLM Semantic Router</strong> 根据提示词选择模型，再由 AIBrix 选择副本。参见 [配置指南](/zh/docs/features/gateway-routing/semantic-router/) 和 [语义路由示例](https://github.com/vllm-project/aibrix/tree/main/samples/semantic-router) 。
+- <strong>兼容 Jev 的决策服务</strong> 通过 AIBrix 网关的实验性外部路由策略，从网关提供的候选列表中选择副本。参见 [外部副本路由指南](/zh/docs/features/gateway-routing/external-replica-routing/) 和 [Jev 适配器示例](https://github.com/vllm-project/aibrix/tree/main/samples/external-replica-router/jev-decision-service) 。
+
+## 推理引擎 [#inference-engines]
+
+- <strong>vLLM-GR</strong> 通过 AIBrix 网关的 `/v1/completions` 接口提供 OneRec 生成式推荐服务。[OneRec 部署与自测示例](https://github.com/vllm-project/aibrix/tree/main/samples/vllm-gr) 介绍如何部署单 GPU 服务、发送请求并校验返回的语义 ID。
+- <strong>vLLM-Omni</strong> 通过 AIBrix 网关提供多模态推理服务。参见 [多模态服务指南](/zh/docs/features/gateway-routing/omni/) 和 [Qwen2.5-Omni StormService 示例](https://github.com/vllm-project/aibrix/tree/main/samples/vllm-omni/stormservice) 。
+- <strong>SGLang-Omni</strong> 支持语音转写、语音合成、多模态对话和音乐生成。参见 [推理服务示例](https://github.com/vllm-project/aibrix/tree/main/samples/sglang-omni) 和 [语音服务自动扩缩容示例](https://github.com/vllm-project/aibrix/tree/main/samples/autoscaling/sglang-omni) 。
+- <strong>SGLang Diffusion</strong> 提供图像和视频生成服务。参见 [多模态服务指南](/zh/docs/features/gateway-routing/omni/) 和 [扩散模型部署清单](https://github.com/vllm-project/aibrix/tree/main/samples/sglang-diffusion) 。
+- <strong>TensorRT-LLM</strong> 通过 StormService 分别管理 Prefill 和 Decode 实例，提供文本模型推理服务。参见 [多引擎指南](/zh/docs/features/model-serving/multi-engine/) 和 [TensorRT-LLM 快速入门](https://github.com/vllm-project/aibrix/tree/main/samples/quickstart/tensorrt) 。
+- <strong>vLLM Ascend</strong> 在昇腾 NPU 上提供模型推理服务。参见 [vLLM Ascend 部署示例](https://github.com/vllm-project/aibrix/tree/main/samples/vllm-ascend) 。
+- <strong>vLLM on Hygon HCU</strong> 在由 HAMi 管理的海光 HCU 上提供模型推理服务。参见 [海光 HCU（HAMi）示例](https://github.com/vllm-project/aibrix/tree/main/samples/vllm-hygon) ，其中还对比了前缀缓存路由与直接访问 Service 的差异。
+- <strong>xDiT</strong> 使用打过补丁的 xDiT 构建版本提供图像和视频生成服务。参见 [xDiT 部署示例](https://github.com/vllm-project/aibrix/tree/main/samples/multimodality/xDiT) 。
+
+## 模型预热 [#model-warmup]
+
+- <strong>ModelWarmup 与 Dragonfly 集成</strong> 可以通过已部署的 Dragonfly 将模型权重下载到选定节点，也可以通过由 Dragonfly 支持的 containerd 镜像仓库代理预拉取容器镜像。参见 [ModelWarmup 指南](/zh/docs/features/model-serving/model-warmup/) 和 [Dragonfly P2P 示例](https://github.com/vllm-project/aibrix/blob/main/samples/modelwarmup/README.md#optional-p2p-distribution-with-dragonfly) 。
+- <strong>ModelWarmup 与 JuiceFS 集成</strong> 可以在推理扩容前通过已有的 JuiceFS CSI `ReadWriteMany` PVC 预先填充选定节点的本地 JuiceFS 缓存。参见 [ModelWarmup 指南](/zh/docs/features/model-serving/model-warmup/) 和 [JuiceFS 分布式缓存示例](https://github.com/vllm-project/aibrix/blob/main/samples/modelwarmup/README.md#optional-distributed-cache-warmup-with-juicefs) 。
+
+## 可观测性 [#observability]
+
+- <strong>model-serving-signals</strong> 将 vLLM 和 SGLang 的队列深度和首 Token 延迟指标导出给 Prometheus。参见 [可观测性指南](/zh/docs/production/observability/) 和 [指标导出器示例](https://github.com/vllm-project/aibrix/tree/main/samples/observability/model-serving-signals) 。

@@ -1,0 +1,214 @@
+---
+title: "音频"
+---
+
+<span id="audio" />
+
+<span id="omni-audio" />
+
+本指南介绍通过 AIBrix 网关提供的音频端点：文本转语音（单条和批量形式）、音频生成、文本转语音可使用的自定义音色，以及通过转写和翻译实现的语音转文本。 [支持的端点](/zh/docs/features/gateway-routing/omni/#multimodal-supported-endpoints) 表显示了各引擎提供哪些音频端点，以及 AIBrix 支持其中哪些。开始之前，请先完成多模态服务页面上的 [前置条件](/zh/docs/features/gateway-routing/omni/#omni-prerequisites) 和 [访问网关](/zh/docs/features/gateway-routing/omni/#omni-access-gateway) 步骤，并按照 [视频指南](/zh/docs/features/gateway-routing/omni-video/#omni-video-deploy) 所述方式部署模型，换成音频模型。
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+文本 + 音频示例（ [Qwen/Qwen2.5-Omni-7B](https://huggingface.co/Qwen/Qwen2.5-Omni-7B) ）位于 AIBrix 仓库的 [samples/vllm-omni/qwen2-5-omni-7b.yaml](https://github.com/vllm-project/aibrix/blob/main/samples/vllm-omni/qwen2-5-omni-7b.yaml) 。
+
+</div>
+
+---
+
+## 文本转语音 [#text-to-speech]
+
+`POST /v1/audio/speech` 将文本合成为语音。它是 JSON 请求、二进制音频响应，因此——与图像和同步视频端点一样——不需要任何视频任务机制：网关会将其路由到所请求模型的 Pod，并把音频原样流式返回。
+
+```bash
+curl -X POST "$BASE/v1/audio/speech" \
+  -H "Authorization: Bearer ${API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen2-5-omni-7b",
+    "input": "Hello from AIBrix.",
+    "voice": "alloy",
+    "response_format": "mp3"
+  }' \
+  -o speech.mp3
+```
+
+与其他端点不同之处：
+
+- `model` 为必填项。网关需要模型名来选择 Pod，因此缺少该字段的请求会以 `400` 被拒绝。
+- `input` 为必填项且不能为空，是要合成的文本，同时也是前缀缓存感知路由使用的路由文本。
+- 其他字段，例如 `voice` 、 `response_format` 、 `speed` 、 `instructions` 、 `language` 和 `stream_format` ，都会原样转发，由引擎校验。
+- 响应为二进制音频，引擎可能分多个分块发送。网关逐字节转发，绝不将其解析为 JSON 或 SSE 流，因此请求级的 `stream` 字段不会开启 SSE 处理。成功响应体不会被解析，因此不上报 token 用量。
+- 与 `/v1/videos` 各端点不同，此端点接收 `application/json` ：请 <strong>不要</strong> 发送 `multipart/form-data` 。
+
+---
+
+## 批量文本转语音 [#batch-text-to-speech]
+
+`POST /v1/audio/speech/batch` 一次调用合成多段语音。请求由共享的默认值加上一个 `items` 数组组成，数组中的条目会覆盖这些默认值；响应是 <strong>一个 JSON 文档</strong> ，其中每个条目对应一个 base64 编码的结果——而不是二进制音频。网关像处理 `/v1/audio/speech` 一样将其路由到所请求模型的 Pod；无需新增路由，因为 `/v1/audio/speech` 的路径匹配已经覆盖了它。
+
+```bash
+curl -X POST "$BASE/v1/audio/speech/batch" \
+  -H "Authorization: Bearer ${API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "fishaudio/s2-pro",
+    "voice": "default",
+    "response_format": "wav",
+    "items": [
+      {"input": "First sentence."},
+      {"input": "Second sentence.", "speed": 1.1}
+    ]
+  }' \
+  -o batch.json
+
+# Item 0's audio, decoded:
+jq -r '.results[0].audio_data' batch.json | base64 -d > item0.wav
+```
+
+网关会检查以下内容，不满足时返回 `400` ：
+
+- 请求体必须是 JSON 对象，且 `model` 为必填项，原因与 `/v1/audio/speech` 相同。
+- `items` 为必填项且不能为空，每个条目都必须是 JSON 对象。错误中的 `param` 会指明具体条目，例如 `items.2` 。
+
+条目内部的内容（ `input` 、 `voice` 、 `speed` 、 `ref_audio` 、 `ref_text` 等）以及条目数量，都会原样转发，由引擎校验。引擎会把有问题的条目作为失败项放入整体成功的响应中，因此单个坏条目不会让整个批次失败：
+
+```json
+{
+  "id": "speech-batch-...",
+  "results": [
+    {"index": 0, "status": "success", "audio_data": "UklGR...", "format": "wav", "media_type": "audio/wav", "finish_reason": "stop"},
+    {"index": 1, "status": "error", "error": {"message": "...", "type": "invalid_request_error", "param": "items.1.input"}}
+  ],
+  "total": 2,
+  "succeeded": 1,
+  "failed": 1
+}
+```
+
+通过网关调用时需要注意：
+
+- 即使有条目失败，HTTP 状态码也是 `200` 。请检查 `failed` 或每个结果的 `status` ；网关不会解析响应体，因此其指标无法看到单个条目的失败。
+- 结果与 `items` 的顺序一致， `index` 是该条目在你的请求中的位置。
+- 响应按到达情况原样转发，绝不解析为 JSON 或 SSE，因此不上报 token 用量。请求级的 `stream` 字段不会开启 SSE 处理，引擎也会拒绝条目上的 `stream` 。
+- 网关会缓冲请求体，默认连接缓冲上限为 4 MiB（ `bufferLimit` ）。请以 URL 而不是内联 base64 data URL 的方式提供每个参考音频，并控制批次大小，使内联了每个条目 base64 音频的响应不超过客户端可接受的范围。
+
+---
+
+## 音频生成 [#audio-generation]
+
+`POST /v1/audio/generate` 根据文本提示生成音频（例如音效或音乐），而不是合成语音。网关对它的处理方式与 `/v1/audio/speech` 相同：JSON 请求、二进制音频响应，并路由到所请求模型的 Pod。
+
+```bash
+curl -X POST "$BASE/v1/audio/generate" \
+  -H "Authorization: Bearer ${API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "stable-audio",
+    "input": "The sound of rain on a tin roof"
+  }' \
+  -o generated_audio
+```
+
+网关会检查以下内容，不满足时返回 `400` ：
+
+- 请求体必须是 JSON 对象，且 `model` 为必填项。vLLM-Omni 将 `model` 视为可选，但网关需要该名称来选择 Pod，因此请始终携带它。
+- `input` 为必填项且不能为空，是描述音频的提示词，同时也是前缀缓存感知路由使用的路由文本。
+
+其余都由引擎负责：
+
+- 其他所有字段都会原样转发并由引擎校验，因此生成选项会原封不动地到达引擎，包括网关并不了解的选项。
+- 响应为二进制音频，格式由引擎决定。网关逐字节转发，绝不将其解析为 JSON 或 SSE 流，因此请求级的 `stream` 字段不会开启 SSE 处理，也不上报 token 用量。
+- 与 `/v1/audio/speech` 一样，此端点接收 `application/json` ：请 <strong>不要</strong> 发送 `multipart/form-data` 。
+
+---
+
+## 转写与翻译 [#transcription-and-translation]
+
+`POST /v1/audio/transcriptions` 和 `POST /v1/audio/translations` 是 OpenAI 风格的语音转文本端点，仅对支持该任务的模型提供服务。与文本转语音不同，它们接收 `multipart/form-data` ，音频放在 `file` 部分，因此——与 `/v1/videos` 各端点一样—— <strong>不要</strong> 设置 `-H "Content-Type: application/json"` 。
+
+```bash
+curl -X POST "$BASE/v1/audio/transcriptions" \
+  -H "Authorization: Bearer ${API_KEY}" \
+  -F "model=my-asr-model" \
+  -F "file=@speech.wav"
+```
+
+网关会检查以下内容：
+
+- `model` 必须作为表单字段提供。网关需要模型名来选择 Pod，因此缺少该字段的请求会以 `400` 被拒绝。
+- JSON 请求体会以 `400` 被拒绝，消息为 `audio requests must use multipart/form-data content-type` 。
+- 其他字段（包括 `file` 部分）都会原样转发，由引擎校验。
+- 将 `stream` 表单字段设为 `true` 或 `1` ，网关会把响应作为 SSE 流处理。
+- 整个请求（包括音频文件）计入网关的请求大小上限，默认 4 MiB；参见 [网关路由](/zh/docs/features/gateway-routing/gateway-plugins/) 中的消息大小配置。
+
+---
+
+<span id="omni-audio-voices" />
+
+## 自定义音色 [#custom-voices]
+
+能够克隆音色的文本转语音引擎会维护一份音色目录：您只需上传一次音色，之后即可在语音请求的 `voice` 字段中按名称引用。AIBrix 路由管理该目录的三个调用：
+
+- `GET /v1/audio/voices` 列出内置音色和您上传的音色。
+- `POST /v1/audio/voices` 以 `multipart/form-data` 形式上传音色样本。
+- `DELETE /v1/audio/voices/{name}` 删除已上传的音色。
+
+这些调用不指明模型：一个引擎只服务一个模型，无需指明，而且 `GET` 或 `DELETE` 没有请求体可以携带模型。网关按模型选择 Pod，因此这三个调用都从 `model` <strong>查询参数</strong> 中读取模型：
+
+```bash
+# List the voices
+curl "$BASE/v1/audio/voices?model=my-tts-model" \
+  -H "Authorization: Bearer ${API_KEY}"
+
+# Upload a voice
+curl -X POST "$BASE/v1/audio/voices?model=my-tts-model" \
+  -H "Authorization: Bearer ${API_KEY}" \
+  -F "name=narrator" \
+  -F "consent=consent-1" \
+  -F "audio_sample=@narrator.wav" \
+  -F "ref_text=Transcript of the sample."
+
+# Delete it
+curl -X DELETE "$BASE/v1/audio/voices/narrator?model=my-tts-model" \
+  -H "Authorization: Bearer ${API_KEY}"
+```
+
+网关会检查以下内容：
+
+- `model` 为必填项，只能给出一次，且必须是 AIBrix 已知的模型。违反其中任一条的请求会以 `400` 被拒绝，错误中的 `param` 为 `model` 。已知模型但没有就绪 Pod 时返回 `503` 。
+- 其余都由引擎负责：上传的表单字段（ `name` 、 `consent` 、 `audio_sample` 、 `ref_text` 、 `speaker_description` ）、音色名称、状态码以及响应。查询字符串会原样到达引擎，其中包括 `model` ，引擎会忽略它。
+- 响应是小型 JSON 文档。网关不解析而直接转发，因此不上报 token 用量。
+- 上传使用 `multipart/form-data` ，因此——与转写一样——请 <strong>不要</strong> 设置 `-H "Content-Type: application/json"` 。整个请求（包括音色样本）计入网关的请求大小上限，默认 4 MiB；参见 [网关路由](/zh/docs/features/gateway-routing/gateway-plugins/) 中的消息大小配置。
+
+<div className="admonition warning">
+<p className="admonition-title">警告</p>
+
+引擎会把上传的音色保存在接收上传的 Pod 上（vLLM-Omni 写入 `SPEAKER_SAMPLES_DIR` ，默认为 `~/.cache/vllm-omni/speakers` ），而网关会把每个调用发送到该模型的某一个 Pod。因此在有多个副本时，之后的列出、删除或语音请求可能会到达从未见过该音色的 Pod。请让该模型只使用单个副本，或让所有副本使用同一个 `SPEAKER_SAMPLES_DIR` ，并将其放在它们共享的卷上。
+
+</div>
+
+---
+
+<span id="omni-audio-endpoint-reference" />
+
+## 接口参考 [#endpoint-reference]
+
+| 接口 | 方法 | 行为 |
+| --- | --- | --- |
+| `/v1/audio/speech` | POST | JSON 请求、二进制音频响应。像 chat completion 一样按模型路由；音频不经解析直接流式转发，因此不记录 token 用量，也不登记任务。 |
+| `/v1/audio/speech/batch` | POST | JSON 请求，带有 `items` 数组，返回一个 JSON 响应，其中包含每个条目的 base64 结果。按模型路由；网关只检查 `model` 和 `items` ，响应不经解析直接流式转发，且 `200` 并不表示每个条目都成功。 |
+| `/v1/audio/generate` | POST | JSON 请求、二进制音频响应。像 `/v1/audio/speech` 一样按模型路由；网关只检查 `model` 和 `input` ，音频不经解析直接流式转发，因此不记录 token 用量，也不登记任务。 |
+| `/v1/audio/transcriptions`, `/v1/audio/translations` | POST | `multipart/form-data` 请求，模型放在 `model` 表单字段中。按模型路由； `stream` 表单字段设为 `true` 或 `1` 时，响应按 SSE 流处理。 |
+| `/v1/audio/voices`, `/v1/audio/voices/{name}` | GET、POST、DELETE | 列出、上传（ `multipart/form-data` ）和删除自定义音色。按 `model` 查询参数中的模型路由，三个调用都需要该参数；响应不经解析直接流式转发，音色只存在于接收其上传的 Pod 上。 |
+
+---
+
+## 示例文件 [#sample-files]
+
+- [samples/vllm-omni/qwen2-5-omni-7b.yaml](https://github.com/vllm-project/aibrix/blob/main/samples/vllm-omni/qwen2-5-omni-7b.yaml) — 文本+音频 vLLM-Omni 示例
+
+## 参见 [#related-documents]
+
+- [网关路由](/zh/docs/features/gateway-routing/gateway-plugins/)：网关路由、用于任务归属的 `user` 头，以及消息大小限制。

@@ -1,0 +1,10 @@
+{
+  "title": "Multi-Modal Serving",
+  "pages": [
+    "../omni-chat",
+    "../omni-audio",
+    "../omni-image",
+    "../omni-video"
+  ],
+  "pagesIndex": "../omni"
+}

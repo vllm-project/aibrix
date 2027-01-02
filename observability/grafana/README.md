@@ -15,7 +15,7 @@ metrics (typically via `kube-prometheus-stack` and the ServiceMonitors under
 | `AIBrix_Phase0_Performance_Baseline_Dashboard.json` | Strategy-independent Phase 0 performance telemetry (traffic vs. capacity, daily/weekly peak patterns, gateway vs. engine queue wait, TTFT/TPOT percentiles and SLO attainment by source, outcome rates and shares, replica load imbalance, optional Gateway workload CPU/RSS, concurrency curves, token distributions, GPU/replica efficiency, P/D breakdown, cache efficiency, data quality) |
 
 Official import URLs are also listed in
-[Observability](../../docs/source/production/observability.rst).
+[Observability](../../website/content/docs/en/production/observability.mdx).
 
 For requests with an identified model, gRPC Canceled preserves an already-recorded
 response outcome. Otherwise, completed requests record `gateway_request_success`/200

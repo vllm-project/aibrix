@@ -27,7 +27,7 @@ AIBrix is a Kubernetes-native platform for scalable GenAI inference infrastructu
   issues and PRs and wait for a maintainer to apply `triage/accepted` to the issue.
   Until then, limit work to investigation, reproduction, and improving the issue;
   do not implement the change or prepare a PR.
-- Maintainers listed on the [community page](docs/source/community/community.rst)
+- Maintainers listed on the [community page](website/content/docs/en/community/community.mdx)
   may self-triage routine fixes. Sensitive or broad changes still require prior
   discussion and independent maintainer review.
 - Pure documentation corrections and obvious mechanical fixes may proceed
@@ -36,6 +36,19 @@ AIBrix is a Kubernetes-native platform for scalable GenAI inference infrastructu
   automatically exempt; identify the real behavior or risk they protect.
 - Acceptance covers the problem and direction, not approval of a patch. Return
   to the issue for agreement before materially expanding the accepted scope.
+
+## Documentation and website
+
+- Update English and Chinese guides together. Preserve existing
+  page URLs and heading IDs, and keep both languages' `meta.json` files in sync.
+- Use `<include>` for existing YAML manifests instead of copying their contents.
+- Share guide media across languages in `website/public/docs/<topic>/`.
+  Match the guide filename without `.mdx`.
+- Store English and Chinese posts in `website/content/blog/en/` and
+  `website/content/blog/zh/`, respectively. Keep each post's `cover.svg`,
+  images, and videos together in `website/public/blog/YYYY-MM-DD-slug/`,
+  matching the full post filename without `.mdx`.
+- After website changes, run `npm run build` and `npm test` from `website/`.
 
 ## Verification
 
@@ -69,7 +82,7 @@ report `pending_external` and keep the PR in draft.
 
 ## Author self-review
 
-For authors who are not [maintainers](docs/source/community/community.rst),
+For authors who are not [maintainers](website/content/docs/en/community/community.mdx),
 follow the [draft and self-review process](CONTRIBUTING.md#author-self-review).
 Open a draft only after the author explicitly approves its contents. For
 AI-assisted changes, review the full PR diff in a fresh session independent
@@ -116,5 +129,5 @@ this task. Rules in a deeper `AGENTS.md` take precedence for that directory.
 - Go, APIs, controllers, and code generation:
   [Development guide](development/README.md#implementation-guidelines).
 - Tests: [Test guide](test/README.md).
-- Documentation and translations: [Documentation guide](docs/README.md#documentation-changes).
+- Documentation, translations, and blog posts: [Website guide](docs/README.md).
 - Python runtime: [python/aibrix/AGENTS.md](python/aibrix/AGENTS.md).

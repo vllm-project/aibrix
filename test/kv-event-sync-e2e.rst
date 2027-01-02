@@ -11,7 +11,7 @@ event decoders, the event manager, and the sync prefix-cache indexer.
 
 There is no dedicated KV event sync suite under ``test/e2e``. To exercise the
 feature on a cluster, follow the Deployment section of
-``docs/source/features/scaling-performance/kv-event-sync.rst``. For the general
+``website/content/docs/en/features/scaling-performance/kv-event-sync.mdx``. For the general
 end-to-end setup, see ``test/README.md``.
 
 Prerequisites
@@ -74,7 +74,7 @@ Debugging
 
 For problems on a running cluster, such as initialization failures, events
 not being published, or connection issues, see the Troubleshooting section of
-``docs/source/features/scaling-performance/kv-event-sync.rst``.
+``website/content/docs/en/features/scaling-performance/kv-event-sync.mdx``.
 
 Component Logs
 ~~~~~~~~~~~~~~

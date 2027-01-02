@@ -1,0 +1,8 @@
+{
+  "title": "批量推理",
+  "pages": [
+    "batch-api",
+    "batch-model-deployment-templates",
+    "batch-resource-manager"
+  ]
+}

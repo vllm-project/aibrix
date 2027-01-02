@@ -1,0 +1,59 @@
+---
+title: "图像"
+---
+
+<span id="image" />
+
+<span id="omni-image" />
+
+本指南介绍通过 AIBrix 网关生成和编辑图像。AIBrix 支持 `POST /v1/images/generations` 和 `POST /v1/images/edits` 端点。vLLM-Omni 两者都支持，而 SGLang-Omni 不支持图像端点；参见 [支持的端点](/zh/docs/features/gateway-routing/omni/#multimodal-supported-endpoints) 。开始之前，请先完成多模态服务页面上的 [前置条件](/zh/docs/features/gateway-routing/omni/#omni-prerequisites) 和 [访问网关](/zh/docs/features/gateway-routing/omni/#omni-access-gateway) 步骤，并按照 [视频指南](/zh/docs/features/gateway-routing/omni-video/#omni-video-deploy) 所述方式部署模型，换成图像模型。
+
+---
+
+## 生成图像 [#generate-an-image]
+
+`POST /v1/images/generations` 是 JSON 请求。将 `model` 设置为你的部署名称，即其 `model.aibrix.ai/name` 标签的值：
+
+```bash
+curl -X POST "$BASE/v1/images/generations" \
+  -H "Authorization: Bearer ${API_KEY}" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "my-image-model",
+    "prompt": "A watercolor painting of a lighthouse at dawn",
+    "n": 1,
+    "size": "1024x1024"
+  }' \
+  -o image.json
+```
+
+网关如何处理它：
+
+- 网关只读取 `model` 来选择 Pod，并原样转发请求体。 `prompt` 、 `size` 、 `n` 及其他所有字段都由引擎校验。
+- 响应不会作为语言类响应被解析，直接转发，因此不上报 token 用量。
+- 如果模型的 Pod 带有 `model.aibrix.ai/engine: xdit` 标签或注解，网关会把路径改写为 xDiT 原生的 `/generate` 端点。
+
+---
+
+## 编辑图像 [#edit-an-image]
+
+`POST /v1/images/edits` 是 OpenAI 风格的图像编辑端点。与图像生成不同，它接收 `multipart/form-data` ，源图像放在 `image` 部分，因此——与 `/v1/videos` 和音频转写端点一样—— <strong>不要</strong> 设置 `-H "Content-Type: application/json"` ：
+
+```bash
+curl -X POST "$BASE/v1/images/edits" \
+  -H "Authorization: Bearer ${API_KEY}" \
+  -F "model=my-image-edit-model" \
+  -F "prompt=Add a red scarf to the cat" \
+  -F "image=@cat.png" \
+  -o edited.json
+```
+
+网关如何处理它：
+
+- `model` 必须作为表单字段提供。网关需要模型名来选择 Pod，因此缺少该字段的请求会以 `400` 被拒绝。
+- JSON 请求体会以 `400` 被拒绝，消息为 `image edit requests must use multipart/form-data content-type` 。
+- 其他字段（包括 `image` 部分、 `prompt` 、 `mask_image` 、 `n` 和 `size` ）都会原样转发，由引擎校验。
+- 将 `stream` 表单字段设为 `true` 或 `1` ，网关会把响应作为 SSE 流处理。vLLM-Omni 仅在多阶段图像编辑流水线中接受该参数。
+- 否则响应不会作为语言类响应被解析，直接转发，因此不上报 token 用量。
+- 整个请求（包括源图像）计入网关的请求大小上限，默认 4 MiB；参见 [网关路由](/zh/docs/features/gateway-routing/gateway-plugins/) 中的消息大小配置。如果图像更大，请调高该上限。
+- 路径不会被改写，因此模型的引擎必须自行提供 `/v1/images/edits` 。上文的 `xdit` 改写仅适用于图像生成。

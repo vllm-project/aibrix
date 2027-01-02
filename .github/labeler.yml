@@ -42,6 +42,7 @@ area/website:
   - changed-files:
       - any-glob-to-any-file:
           - "docs/**"
+          - "website/**"
           - "apps/console/**"
 
 area/cicd:
@@ -67,3 +68,4 @@ kind/documentation:
       - any-glob-to-any-file:
           - "docs/**"
           - "**/*.md"
+          - "**/*.mdx"

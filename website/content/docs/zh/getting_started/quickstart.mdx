@@ -1,0 +1,221 @@
+---
+title: "快速开始"
+---
+
+<span id="quickstart" />
+
+<span id="id1" />
+
+## 在 Kubernetes 集群中安装 AIBrix [#installing-aibrix-in-your-kubernetes-cluster]
+
+### 安装 AIBrix 组件 [#install-aibrix-components]
+
+准备好 Kubernetes 集群后，运行以下命令在集群中安装 aibrix 组件。
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+如果只想安装特定组件或特定版本，请查看安装指南了解更多安装选项。AIBrix 也提供 Helm chart 安装方式，详情见安装指南。
+
+</div>
+
+```bash
+kubectl apply -f https://github.com/vllm-project/aibrix/releases/download/v0.8.0/aibrix-dependency-v0.8.0.yaml --server-side
+kubectl apply -f https://github.com/vllm-project/aibrix/releases/download/v0.8.0/aibrix-core-crds-v0.8.0.yaml --server-side
+kubectl apply -f https://github.com/vllm-project/aibrix/releases/download/v0.8.0/aibrix-core-v0.8.0.yaml
+```
+
+等待几分钟，然后运行 <cite>kubectl get pods -n aibrix-system</cite> 检查 pod 状态，直到就绪。
+
+```bash
+NAME                                         READY   STATUS    RESTARTS   AGE
+aibrix-controller-manager-56576666d6-gsl8s   1/1     Running   0          5h24m
+aibrix-gateway-plugins-c6cb7545-r4xwj        1/1     Running   0          5h24m
+aibrix-gpu-optimizer-89b9d9895-t8wnq         1/1     Running   0          5h24m
+aibrix-kuberay-operator-6dcf94b49f-l4522     1/1     Running   0          5h24m
+aibrix-metadata-service-6b4d44d5bd-h5g2r     1/1     Running   0          5h24m
+aibrix-redis-master-84769768cb-fsq45         1/1     Running   0          5h24m
+```
+
+### 部署基座模型 [#deploy-base-model]
+
+将 yaml 保存为 <cite>model.yaml</cite> ，然后运行 <cite>kubectl apply -f model.yaml</cite> 。
+
+<include lang="yaml">../../../../../samples/quickstart/model.yaml</include>
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+此清单会同时创建 Deployment 和 Service。如果重命名模型，请确保 Service 名称、`model.aibrix.ai/name` 标签值和 `--served-model-name` 参数值保持一致。
+
+</div>
+
+### 部署 Prefill-Decode（PD）分离模型 [#deploy-prefill-decode-pd-disaggregation-model]
+
+将 yaml 保存为 <cite>pd-model.yaml</cite> ，然后运行 <cite>kubectl apply -f pd-model.yaml</cite> 。
+
+<include lang="yaml">../../../../../samples/quickstart/pd-model.yaml</include>
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+我们使用带有 KVCache 和 NIXL 支持的 AIBrix 增强版 vLLM 镜像来做分离式推理。关于可用镜像、兼容性和构建说明，参见 [AIBrix 容器镜像](/zh/docs/getting_started/container-images/#container-images) 。
+
+</div>
+
+### 通过网关 API 调用模型端点 [#invoke-the-model-endpoint-using-gateway-api]
+
+选择以下任一方式，将网关地址（`host:port`）导出为环境变量 `ENDPOINT`。请在同一个 Shell 中运行下方的 curl、Python 和 Go 示例。
+
+<strong>使用 LoadBalancer</strong>
+
+```bash
+LB_IP=$(kubectl get svc/envoy-aibrix-system-aibrix-eg-903790dc -n envoy-gateway-system -o=jsonpath='{.status.loadBalancer.ingress[0].ip}')
+export ENDPOINT="${LB_IP}:80"
+```
+
+<strong>使用端口转发（适用于不支持 LoadBalancer 的集群）</strong>
+
+```bash
+kubectl -n envoy-gateway-system port-forward service/envoy-aibrix-system-aibrix-eg-903790dc 8888:80 &
+export ENDPOINT="localhost:8888"
+```
+
+<div className="admonition attention">
+<p className="admonition-title">注意</p>
+
+部分云厂商（如 AWS EKS）在 hostname 字段暴露端点。若是这种情况，应改用 `.status.loadBalancer.ingress[0].hostname` 。
+
+</div>
+
+```bash
+# list models
+curl -v http://${ENDPOINT}/v1/models/
+
+# completion api
+curl -v http://${ENDPOINT}/v1/completions \
+    -H "Content-Type: application/json" \
+    -H "routing-strategy: random" \
+    -d '{
+        "model": "deepseek-r1-distill-llama-8b",
+        "prompt": "San Francisco is a",
+        "max_tokens": 128,
+        "temperature": 0
+    }'
+
+# chat completion api
+curl http://${ENDPOINT}/v1/chat/completions \
+-H "Content-Type: application/json" \
+-H "routing-strategy: random" \
+-d '{
+    "model": "deepseek-r1-distill-llama-8b",
+    "messages": [
+        {"role": "system", "content": "You are a helpful assistant."},
+        {"role": "user", "content": "help me write a random generator in python"}
+    ]
+}'
+```
+
+<div className="admonition note">
+<p className="admonition-title">备注</p>
+
+要测试 PD 分离，将 `routing-strategy` 请求头设为 `pd` 。例如：
+
+```bash
+curl -v http://${ENDPOINT}/v1/chat/completions \
+-H "routing-strategy: pd" \
+-H "Content-Type: application/json" \
+-d '{
+    "model": "deepseek-r1-distill-llama-8b",
+    "messages": [
+        {"role": "system", "content": "You are a helpful assistant."},
+        {"role": "user", "content": "help me write a random generator in python"}
+    ],
+    "temperature": 0.7
+}'
+```
+
+</div>
+
+```python
+import os
+
+from openai import OpenAI
+
+endpoint = os.environ["ENDPOINT"]
+client = OpenAI(base_url=f"http://{endpoint}/v1", api_key="OPENAI_API_KEY",
+                default_headers={'routing-strategy': 'least-request'})
+
+completion = client.chat.completions.create(
+    model="deepseek-r1-distill-llama-8b",
+    messages=[
+        {"role": "system", "content": "You are a helpful assistant."},
+        {"role": "user", "content": "What is the capital of California?"}
+    ]
+)
+print(completion.choices[0].message.content)
+```
+
+```go
+// multiturn conversation
+package main
+
+import (
+    "context"
+    "log"
+    "os"
+
+    "github.com/openai/openai-go"
+    "github.com/openai/openai-go/option"
+)
+
+func main() {
+    endpoint := os.Getenv("ENDPOINT")
+    if endpoint == "" {
+        log.Fatal("Set ENDPOINT to host:port in this shell before running the example")
+    }
+
+    client := openai.NewClient(
+        option.WithBaseURL("http://" + endpoint + "/v1"),
+        option.WithAPIKey("OPENAI_API_KEY"),
+        option.WithHeader("routing-strategy", "prefix-cache"),
+    )
+    chatCompletion, _ := client.Chat.Completions.New(context.TODO(), openai.ChatCompletionNewParams{
+        Messages: []openai.ChatCompletionMessageParamUnion{
+            openai.SystemMessage("You are a helpful assistant."),
+            openai.UserMessage("What is the capital of California?"),
+        },
+        Model: "deepseek-r1-distill-llama-8b",
+    })
+    println(chatCompletion.Choices[0].Message.Content)
+
+    chatCompletion, _ = client.Chat.Completions.New(context.TODO(), openai.ChatCompletionNewParams{
+        Messages: []openai.ChatCompletionMessageParamUnion{
+            openai.SystemMessage("You are a helpful assistant."),
+            openai.UserMessage("What is the capital of California?"),
+            openai.AssistantMessage(chatCompletion.Choices[0].Message.Content),
+            openai.UserMessage("What is the largest county of california?"),
+        },
+        Model: "deepseek-r1-distill-llama-8b",
+    })
+    println(chatCompletion.Choices[0].Message.Content)
+}
+```
+
+如果暴露外部 IP 遇到问题，可用以下命令调试。<cite>101.18.0.4</cite> 是网关服务的 IP。
+
+```bash
+kubectl get svc -n envoy-gateway-system
+NAME                                     TYPE           CLUSTER-IP      EXTERNAL-IP   PORT(S)                                   AGE
+envoy-aibrix-system-aibrix-eg-903790dc   LoadBalancer   10.96.239.246   101.18.0.4    80:32079/TCP                              10d
+envoy-gateway                            ClusterIP      10.96.166.226   <none>        18000/TCP,18001/TCP,18002/TCP,19001/TCP   10d
+```
+
+高级开发用法请参见 [开发](/zh/docs/development/development/#development) 一节。
+
+## 下一步 [#whats-next]
+
+- [安装](/zh/docs/getting_started/installation/installation/) ：面向你所用平台的生产安装
+- [网关路由](/zh/docs/features/gateway-routing/gateway-plugins/) ：为工作负载选择路由策略
+- [自动扩缩容](/zh/docs/features/scaling-performance/autoscaling/autoscaling/) ：基于推理指标扩缩副本
+- [可观测性](/zh/docs/production/observability/) ：了解系统正在做什么

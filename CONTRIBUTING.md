@@ -36,7 +36,7 @@ explicitly approve the proposed changes and PR description.
    yourself. Do not delegate this step to an agent or request maintainer
    review before completing self-review.
 
-[Maintainers](docs/source/community/community.rst) are exempt from this
+[Maintainers](website/content/docs/en/community/community.mdx) are exempt from this
 self-review workflow. Existing verification, human authorization, and
 independent review requirements still apply to everyone.
 
@@ -58,7 +58,7 @@ Start by picking an [issue](https://github.com/vllm-project/aibrix/issues) tagge
 #### Issue-first policy
 
 Contributors who are not listed as project maintainers on the
-[community page](docs/source/community/community.rst) must obtain maintainer
+[community page](website/content/docs/en/community/community.mdx) must obtain maintainer
 agreement before implementing a feature or bug fix, except for the documentation
 and mechanical corrections described below. Start by searching open issues and
 pull requests. Open an issue if the work is not already tracked. Whether the
@@ -139,7 +139,7 @@ satisfying the requirements, the contributor may submit a new pull request.
 ## Advanced Contributions
 
 - **Feature Proposals and Bug Reporting**: Report bugs or propose new features by creating an issue on our GitHub page. Provide as much detail as possible to facilitate discussions.
-- **Contributing to Documentation**: Help improve our documentation by proposing changes to issue list. Our documentation is at [AIBrix Doc](https://github.com/vllm-project/aibrix/tree/main/development/tutorials)
+- **Documentation and blog posts** — Learn how to [document a feature](docs/README.md#contributing-documentation), [write a blog post](docs/README.md#contributing-blog-posts), and [preview your changes](docs/README.md#local-development).
 - **Organizing Community Events**: If you are interested in organizing meetups or webinars, contact us through our [Slack channel](https://vllm-dev.slack.com/archives/C08EQ883CSV) or [GitHub Issues](https://github.com/vllm-project/aibrix/issues).
 
 ## Community and Communication

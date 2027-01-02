@@ -1,0 +1,9 @@
+{
+  "title": "生产就绪",
+  "pages": [
+    "gateway",
+    "model-deployment",
+    "console",
+    "observability"
+  ]
+}

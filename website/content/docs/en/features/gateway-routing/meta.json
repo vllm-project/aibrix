@@ -1,0 +1,13 @@
+{
+  "title": "Request Routing",
+  "pages": [
+    "gateway-plugins",
+    "prefix-cache-aware-routing",
+    "pd-disaggregation",
+    "agentic-routing",
+    "semantic-router",
+    "(omni)",
+    "external-replica-routing",
+    "canary-routing"
+  ]
+}

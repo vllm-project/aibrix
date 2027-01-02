@@ -457,4 +457,4 @@ kubectl patch deployment aibrix-gateway-plugins -n aibrix-system \
 ```
 
 The normative schema and additional conformance examples are published in
-[`external-replica-selection-v1alpha1.yaml`](../../docs/source/_static/openapi/external-replica-selection-v1alpha1.yaml).
+[`external-replica-selection-v1alpha1.yaml`](../../website/public/files/external-replica-selection-v1alpha1.yaml).

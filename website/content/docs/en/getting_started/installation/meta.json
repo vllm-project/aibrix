@@ -1,0 +1,13 @@
+{
+  "title": "Installation",
+  "pages": [
+    "local-mode",
+    "lambda",
+    "mac-for-desktop",
+    "aws",
+    "azure",
+    "gcp",
+    "vke"
+  ],
+  "pagesIndex": "installation"
+}

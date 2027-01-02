@@ -1,65 +1,113 @@
-# Using Sphinx to build html web pages for AIBrix
+# AIBrix Website
 
-## Documentation changes
+The site uses Next.js and Fumadocs to build MDX guides and blog posts into
+static HTML hosted on [Read the Docs](https://aibrix.readthedocs.io/).
 
-Update documentation alongside changes to behavior, configuration, APIs,
-deployment, or CLI usage.
+## Directory Structure
 
-When changing any `docs/source/**/*.rst` file, update the corresponding catalog
-under `docs/source/locale/zh_CN/LC_MESSAGES/` in the same change, including
-added, modified, and removed content. Do not leave changed content falling
-back to English on the Chinese site. After updating the catalogs, complete the
-translations and run `make html-all` from `docs/` before submitting the change;
-both English and Simplified Chinese HTML builds must succeed.
-
-## Environment setup
-Make sure that your python conda environment is setup correctly. The following installs sphinx package and necessary templates.
-
-```bash
-pip install -r requirements-docs.txt
+```text
+website/
+├── app/                  # Pages and routes
+├── components/           # UI components
+├── content/
+│   ├── docs/             # Documentation
+│   │   ├── en/           # English
+│   │   └── zh/           # Chinese
+│   └── blog/             # Blog posts
+│       ├── en/           # English
+│       └── zh/           # Chinese
+├── lib/                  # Utilities and content processing
+├── public/
+│   ├── docs/             # Guide images and videos
+│   ├── blog/             # Blog covers, images, and videos
+│   ├── images/           # Shared site images and logos
+│   └── files/            # Downloads
+├── styles/               # Stylesheets
+└── tests/                # Website tests
 ```
 
-## Compile HTML pages
+Paths below are relative to `website/` unless noted otherwise.
 
-```
-make html-all
-```
+## Contributing Documentation
 
-The English pages are generated at `docs/build/html`, and the Chinese pages
-are generated at `docs/build/html/zh-cn`. Use `make html` when only the English
-pages are needed, or `make html-zh` to rebuild only the Chinese pages.
+- When you add or edit a guide, update both `content/docs/en/` and
+  `content/docs/zh/`. Use the same subfolders, filenames, and heading IDs
+  in both languages.
+- To add, remove, or reorder pages in the sidebar, edit the `pages` list
+  in each language's `meta.json` file. List the filenames in the order
+  you want them to appear, without the `.mdx` extension.
+- To show a YAML manifest from the repository, use `<include>` with a path
+  relative to the MDX file.
+- To highlight syntax, write the language name after the opening backticks.
+  You can also show line numbers and highlight individual lines.
+- Use a Mermaid code block for diagrams.
+- For display math, put `$$` on its own line before and after the equation.
 
-Chinese catalogs are under `source/locale/zh_CN`. After English RST changes:
+## Contributing Blog Posts
 
-```
-make update-po
-```
+Use `content/blog/<lang>/YYYY-MM-DD-slug.mdx`, where `<lang>` is `en` for
+English or `zh` for Chinese. Use the same filename for both languages.
 
-Preview Chinese HTML at `docs/build/html/zh-cn`:
+## Front Matter
 
-```
-make html-zh
-```
+Each MDX file starts with a YAML front matter block.
 
-To exercise the English / 中文 navbar switcher locally, serve the
-`docs/build/html` directory over HTTP:
-
-```
-python3 -m http.server -d build/html 8000
-```
-
-Then open `http://127.0.0.1:8000/` and
-`http://127.0.0.1:8000/zh-cn/`.
-
-Run the language switcher path tests from the repository root:
-
-```
-node --test docs/tests/language-switcher.test.js
+```yaml
+---
+title: "Your title"
+description: "A short description"
+date: "2026-01-01T10:00:00Z"
+authors: ["Your Name"]
+---
 ```
 
-### Read the Docs deployment
+- `title` (required) sets the main heading for a guide or blog post.
+- `description` (optional) gives search engines a short summary of the page.
+- `date` (required for blog posts) sets the publication date. The blog lists
+  the newest posts first.
+- `authors` (required for blog posts) lists the names shown below the title.
 
-The Read the Docs build publishes both languages from the same project. English
-is served from the version root, such as `/latest/`, and Chinese is nested at
-`/latest/zh-cn/`. No separate translation project or environment variable is
-required.
+## Media
+
+English and Chinese pages share the same files under `public/`.
+In MDX, start links to these files with `/` and leave out the folder name `public`.
+
+- Store guide images and videos in `public/docs/<topic>/`. Use the guide
+  filename without `.mdx` for `<topic>`.
+- Keep blog images and videos in `public/blog/YYYY-MM-DD-slug/`.
+  Use a 16:9 image named `cover.svg` for the blog cover.
+- Put shared images and logos in `public/images/`.
+- Put downloadable files in `public/files/`.
+
+## Local Development
+
+Use Node.js 24 and npm.
+
+### Local Preview
+
+Start the development server from the repository root.
+
+```sh
+cd website
+npm ci
+npm run dev
+```
+
+Open [localhost:3000](http://localhost:3000/).
+
+### Build and Test
+
+Stop the development server, then run these commands from `website/`.
+
+```sh
+npm run build
+npm test
+```
+
+The build writes static files to `website/out/`. Tests check bilingual
+coverage, search indexes, metadata, internal links, anchors, and assets.
+
+## PR Preview
+
+Read the Docs automatically builds a preview for PRs that change the website
+or documentation. Open the preview from the Read the Docs check on the PR.

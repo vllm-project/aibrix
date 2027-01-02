@@ -14,7 +14,7 @@ SGLang pod and a Service, both named `jev-latest`.
 
 - AIBrix installed with the gateway enabled. The gateway must include the
   `/v1/systemone` route; see
-  [System One API](../../docs/source/features/model-serving/multi-engine.rst).
+  [System One API](../../website/content/docs/en/features/model-serving/multi-engine.mdx).
 - A GPU node that can hold Qwen3.8-27B in BF16 (about 54 GB of weights). SGLang
   validates this model on a single H200.
 - A cluster that can pull the images and reach huggingface.co. If it cannot, see the
@@ -32,7 +32,7 @@ pod stays unready for several minutes.
 
 ## Query
 
-Reach the gateway as in the [quickstart](../../docs/source/getting_started/quickstart.rst),
+Reach the gateway as in the [quickstart](../../website/content/docs/en/getting_started/quickstart.mdx),
 then send a request. The `model` must be the name the gateway serves, which here is
 `jev-latest`:
 

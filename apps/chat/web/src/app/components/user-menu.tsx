@@ -8,7 +8,7 @@ interface UserMenuProps {
 }
 
 const links = [
-  { label: 'Documentation', href: 'https://aibrix.readthedocs.io/latest/', icon: <BookOpen size={16} /> },
+  { label: 'Documentation', href: 'https://aibrix.readthedocs.io/latest/en/docs/', icon: <BookOpen size={16} /> },
   { label: 'GitHub', href: 'https://github.com/aibrix/aibrix', icon: <Github size={16} /> },
 ]
 

@@ -1,0 +1,204 @@
+---
+title: "本地模式"
+---
+
+<span id="local-mode" />
+
+<span id="id1" />
+
+本地模式在单台机器上运行 AIBrix 网关数据路径，不需要 Kubernetes。它将 Envoy 和 AIBrix 网关插件作为本地进程启动，并把流量路由到静态端点文件中列出的模型服务。
+
+本地模式适用于网关路由开发、快速测试 OpenAI 兼容请求，以及调试路由算法。如果需要控制器、CRD、自动扩缩容、模型下载、runtime sidecar，或完整的批处理和元数据栈，请使用 Kubernetes 安装。
+
+## 架构 [#architecture]
+
+```text
+Client
+   |
+   v
+Envoy (:10080)
+   |
+   v
+Gateway plugin
+   |
+   v
+Static endpoints file
+   |
+   v
+vLLM or another OpenAI-compatible backend
+```
+
+## 前置条件 [#prerequisites]
+
+在本机安装以下工具：
+
+- Go 1.22 或更高版本
+- Envoy
+- 一个或多个 OpenAI 兼容的模型服务，例如 vLLM
+
+在 macOS 上可用 Homebrew 安装 Envoy：
+
+```bash
+brew install envoy
+```
+
+在 Linux 上下载 Envoy 发行版二进制：
+
+```bash
+curl -L -o envoy \
+  https://github.com/envoyproxy/envoy/releases/download/v1.37.1/envoy-1.37.1-linux-x86_64
+chmod +x envoy
+sudo mv envoy /usr/local/bin/envoy
+```
+
+在仓库根目录构建本地网关插件二进制：
+
+```bash
+make build-gateway-plugins-nozmq
+```
+
+启动后端模型服务。本例使用 vLLM：
+
+```bash
+vllm serve Qwen/Qwen2.5-1.5B-Instruct --port 8000
+```
+
+## 配置端点 [#configure-endpoints]
+
+本地模式从 `deployment/local/configs/endpoints.yaml` 读取模型端点。最小配置如下：
+
+```yaml
+models:
+  - name: Qwen/Qwen2.5-1.5B-Instruct
+    workers:
+      - "127.0.0.1:8000"
+```
+
+请求中的模型名称必须与配置的模型名称一致。
+
+The same file can also describe prefill and decode workers for prefill/decode disaggregation testing:
+
+```yaml
+models:
+  - name: Qwen/Qwen2.5-72B
+    engine: vllm
+    prefill_workers:
+      - "127.0.0.1:8100"
+    decode_workers:
+      - "127.0.0.1:8200"
+```
+
+The shorthand labels the group `default`. Use `rolesets` when a custom name or more than one group is needed.
+
+### 配置 Profile [#config-profiles]
+
+模型条目可以设置 `config` ，内容与 Kubernetes 中 `model.aibrix.ai/config` Pod annotation 的 JSON 相同，可以写成字符串，也可以写成 YAML 映射，字段说明参见 [配置 Profile](/zh/docs/features/gateway-routing/gateway-plugins/#config-profiles) 。网关在加载该文件时校验此 JSON，因此无法解析、不含任何 profile，或 `defaultProfile` 指向未定义 profile 的配置会导致启动失败，错误信息中包含模型名称。endpoints 文件中网关无法识别的键（例如拼写错误的 `config` ）会被忽略，并记录一条警告日志。
+
+```yaml
+models:
+  - name: Qwen/Qwen2.5-1.5B-Instruct
+    workers:
+      - "127.0.0.1:8000"
+      - "127.0.0.1:8001"
+    config: |
+      {"defaultProfile": "default",
+       "profiles": {"default": {"routingStrategy": "least-request-top-k"},
+                    "cache-friendly": {"routingStrategy": "prefix-cache"}}}
+```
+
+请求默认使用 `defaultProfile` ，也可以通过 `config-profile` 请求头指定其他 profile：
+
+```bash
+curl http://localhost:10080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "config-profile: cache-friendly" \
+  -d '{
+    "model": "Qwen/Qwen2.5-1.5B-Instruct",
+    "messages": [{"role": "user", "content": "Hello from AIBrix local mode"}]
+  }'
+```
+
+该配置作用于模型的所有 worker，在 prefill/decode 模式下也包括每个 roleset，因此在本地模式中， `promptLenBucket*` 或 `combined` 等路由设置无法按 roleset 区分。如果同一模型出现在多个条目中，只能在其中一个条目上设置 `config` ，并且该配置作用于整个模型。profile 的 `routingStrategy` 优先于 `ROUTING_ALGORITHM` ；完整的优先级顺序参见 [路由策略优先级](/zh/docs/features/gateway-routing/gateway-plugins/#routing-strategy-priority) 。
+
+## 运行本地模式 [#run-local-mode]
+
+在 Linux 上，辅助脚本会启动 Envoy 和网关插件：
+
+```bash
+cd deployment/local
+./run-local.sh
+```
+
+通过 Envoy 发送请求：
+
+```bash
+curl http://localhost:10080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Qwen/Qwen2.5-1.5B-Instruct",
+    "messages": [{"role": "user", "content": "Hello from AIBrix local mode"}]
+  }'
+```
+
+停止本地进程：
+
+```bash
+./stop-local.sh
+```
+
+在 macOS 上，或希望直接控制进程时，从仓库根目录在不同终端中分别启动进程：
+
+```bash
+bin/gateway-plugins \
+  --standalone \
+  --endpoints-config=deployment/local/configs/endpoints.yaml
+```
+
+```bash
+envoy \
+  -c deployment/local/configs/envoy.yaml \
+  --use-dynamic-base-id \
+  --log-level warn
+```
+
+使用辅助脚本指定自定义端点或 Envoy 配置：
+
+```bash
+cd deployment/local
+./run-local.sh \
+  -e /path/to/endpoints.yaml \
+  -c /path/to/envoy.yaml
+```
+
+## 路由算法 [#routing-algorithms]
+
+启动本地模式前设置 `ROUTING_ALGORITHM` ：
+
+```bash
+ROUTING_ALGORITHM=least-request ./run-local.sh
+```
+
+本地模式可使用网关插件支持的同一套路由算法，例如随机路由、least-request 路由、感知前缀缓存的路由，以及 prefill/decode 路由。生产环境网关配置和算法行为参见 [网关路由](/zh/docs/features/gateway-routing/gateway-plugins/#gateway) 。
+
+## 端口与日志 [#ports-and-logs]
+
+| 组件 | 默认值 | 用途 |
+| --- | --- | --- |
+| Envoy HTTP 监听器 | `localhost:10080` | OpenAI 兼容请求入口。 |
+| Envoy 管理接口 | `localhost:9901` | Envoy 管理与诊断。 |
+| 网关插件指标 | `localhost:8080/metrics` | 网关插件指标端点。 |
+| Gateway plugin profiling | `localhost:6060/debug/pprof/` | Go pprof endpoints. Set `--pprof-bind-address` to move them, or to an empty value to disable them, when running several gateway plugins on one host. |
+| 健康检查 | `localhost:10080/healthz` | 本地网关健康检查。 |
+
+辅助脚本将日志写到 `deployment/local/logs` ：
+
+- `gateway-plugin.log`
+- `envoy.log`
+
+## 故障排查 [#troubleshooting]
+
+- `no healthy upstream` ：确认后端模型服务正在运行，且 `endpoints.yaml` 中的主机和端口正确。
+- `model not found` ：确认请求中的 `model` 值与配置的模型名称完全一致。
+- Envoy 无法绑定端口：停止之前的本地模式进程，或更改 Envoy 配置中的监听端口。
+- 外部处理错误：先查看 `gateway-plugin.log` ，再确认 Envoy 使用的是 `deployment/local/configs/envoy.yaml` 。
+- 前缀缓存或 prefill/decode 路由行为不符合预期：确认所选 `ROUTING_ALGORITHM` ，以及 `endpoints.yaml` 中的端点或 roleset 形态。

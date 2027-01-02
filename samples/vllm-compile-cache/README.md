@@ -257,7 +257,7 @@ and Job name so the new seed does not collide with the incomplete directory.
   larger models with bigger compile caches or memory-constrained nodes, raise
   both values or switch `compile-cache-local` to a disk-backed `emptyDir: {}`.
 - **Readiness probes**: See
-  [Production Model Deployments](../../docs/source/production/model-deployment.rst)
+  [Production Model Deployments](https://aibrix.readthedocs.io/latest/production/model-deployment.html)
   for `/health_generate` readiness probe guidance on vLLM `v0.35.0+`.
 
 ## Security notes

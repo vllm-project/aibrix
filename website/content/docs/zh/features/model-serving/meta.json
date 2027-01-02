@@ -1,0 +1,12 @@
+{
+  "title": "模型管理",
+  "pages": [
+    "multi-engine",
+    "multi-node-inference",
+    "heterogeneous-gpu",
+    "lora-dynamic-loading",
+    "runtime",
+    "model-claim",
+    "model-warmup"
+  ]
+}

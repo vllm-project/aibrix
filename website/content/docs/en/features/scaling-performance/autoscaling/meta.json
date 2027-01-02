@@ -1,0 +1,9 @@
+{
+  "title": "Autoscaling",
+  "pages": [
+    "metric-based-autoscaling",
+    "predictive-autoscaling",
+    "optimizer-based-autoscaling"
+  ],
+  "pagesIndex": "autoscaling"
+}

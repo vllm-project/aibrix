@@ -1,0 +1,179 @@
+---
+title: "Microsoft Azure"
+---
+
+<span id="microsoft-azure" />
+
+<span id="azure" />
+
+## 简介 [#introduction]
+
+本指南介绍如何在 <strong>Azure Kubernetes Service（AKS）</strong> 上部署 AIBrix，包括配置 NVIDIA GPU 节点池、Envoy Gateway，以及通过 Microsoft Entra Workload Identity 可选集成 <strong>Azure Container Registry</strong> 和 <strong>Azure Blob Storage</strong>。
+
+## 前置条件 [#prerequisites]
+
+- [Azure CLI](https://learn.microsoft.com/en-us/cli/azure/install-azure-cli) （`az`，使用 AKS 托管 GPU 节点池需 <strong>2.85.0 或更高版本</strong>），并已通过 `az login` 登录。
+- [kubectl](https://kubernetes.io/docs/tasks/tools/) 和 [Helm](https://helm.sh/docs/intro/install/)。
+- 目标 Azure 区域内拥有足够的 NVIDIA GPU 虚拟机配额（例如单卡 NVIDIA A100 80GB 对应的 `Standard_NC24ads_A100_v4`）。
+
+## 创建带 GPU 节点池的 AKS 集群 [#create-an-aks-cluster-with-a-gpu-node-pool]
+
+1. 设置部署所需的环境变量：
+
+   ```bash
+   export RESOURCE_GROUP="aibrix-rg"
+   export LOCATION="eastus2"
+   export CLUSTER_NAME="aibrix-aks"
+   export GPU_NODEPOOL="gpupool"
+   export GPU_VM_SIZE="Standard_NC24ads_A100_v4"
+   ```
+2. 创建资源组以及启用了 OIDC 颁发者和 Workload Identity 的 AKS 集群（推荐用于无密钥访问 Azure Blob Storage）：
+
+   ```bash
+   az group create --name "${RESOURCE_GROUP}" --location "${LOCATION}"
+
+   az aks create \
+     --resource-group "${RESOURCE_GROUP}" \
+     --name "${CLUSTER_NAME}" \
+     --node-count 2 \
+     --node-vm-size Standard_D4s_v5 \
+     --enable-oidc-issuer \
+     --enable-workload-identity \
+     --generate-ssh-keys
+   ```
+
+   如需从 <strong>Azure Container Registry</strong> 拉取私有容器镜像，可通过 `--attach-acr myregistry` 关联现有镜像仓库，或使用带作用域的 Azure Container Registry 令牌配置 Kubernetes `imagePullSecrets` Secret。
+3. 添加 <strong>AKS 托管的 NVIDIA GPU 节点池</strong> （推荐——AKS 会自动安装并维护 NVIDIA GPU 驱动、Kubernetes 设备插件、DCGM 指标导出器和 GPU 健康信号，节点会自动上报 `nvidia.com/gpu` ；详见 [AKS 托管 GPU 节点池](https://learn.microsoft.com/en-us/azure/aks/aks-managed-gpu-nodes?tabs=add-ubuntu-gpu-node-pool) ）：
+
+   ```bash
+   az aks nodepool add \
+     --resource-group "${RESOURCE_GROUP}" \
+     --cluster-name "${CLUSTER_NAME}" \
+     --name "${GPU_NODEPOOL}" \
+     --node-count 1 \
+     --node-vm-size "${GPU_VM_SIZE}" \
+     --enable-managed-gpu=true \
+     --node-taints sku=gpu:NoSchedule
+   ```
+
+   <div className="admonition note">
+   <p className="admonition-title">备注</p>
+
+   如果确需自行管理驱动版本或使用 NVIDIA GPU Operator 替代 AKS 托管 GPU 节点池，请参考 [AKS 上的 NVIDIA GPU Operator 指南](https://learn.microsoft.com/en-us/azure/aks/nvidia-gpu-operator) （使用 `--gpu-driver none` 创建节点池，并在安装 chart 时传入匹配 `sku=gpu:NoSchedule` 的容忍配置，因为默认 chart 仅容忍 `nvidia.com/gpu` ）。
+
+   </div>
+4. 获取集群凭据，确认 `kubectl` 当前指向新建的 AKS 集群，并验证托管 GPU 节点处于 `Ready` 状态且已上报 `nvidia.com/gpu` ：
+
+   ```bash
+   az aks get-credentials \
+     --resource-group "${RESOURCE_GROUP}" \
+     --name "${CLUSTER_NAME}"
+
+   kubectl config current-context
+   kubectl get nodes -o custom-columns="NAME:.metadata.name,GPUS:.status.allocatable.nvidia\.com/gpu,DCGM:.metadata.labels.kubernetes\.azure\.com/dcgm-exporter"
+   ```
+
+## 安装 AIBrix 和 Envoy Gateway [#install-aibrix-and-envoy-gateway]
+
+克隆 AIBrix 代码仓库：
+
+```bash
+git clone https://github.com/vllm-project/aibrix.git
+cd aibrix
+```
+
+选择 Kustomize 或 Helm 安装 Envoy Gateway、CRD 和 AIBrix 核心组件：
+
+- <strong>方式 A：Kustomize</strong> （安装包含 Envoy Gateway 在内的依赖、CRD 和核心组件）：
+
+  ```bash
+  kubectl apply -k config/dependency --server-side
+  kubectl apply -k config/crd --server-side
+  kubectl apply -k config/default
+  ```
+- <strong>方式 B：稳定版 Helm</strong> （参见 [安装](/zh/docs/getting_started/installation/installation/) 中的 <em>Stable Version Using Helm</em> 前置条件—— `dist/chart` 不包含 Gateway API 或 Envoy Gateway，需先安装 Envoy Gateway 和 AIBrix CRD）：
+
+  ```bash
+  # 1. Install Envoy Gateway (includes Gateway API CRDs)
+  helm install eg oci://docker.io/envoyproxy/gateway-helm --version v1.2.8 \
+    -n envoy-gateway-system --create-namespace \
+    --set config.envoyGateway.extensionApis.enableEnvoyPatchPolicy=true
+
+  # 2. Install AIBrix CRDs and core chart
+  kubectl apply -f dist/chart/crds/
+  helm install aibrix dist/chart -f dist/chart/stable.yaml \
+    -n aibrix-system --create-namespace
+  ```
+
+验证 AIBrix 控制面和 Envoy Gateway Pod 正常运行，且 AKS 已为 Envoy Gateway 分配 LoadBalancer IP：
+
+```bash
+kubectl get pods -n aibrix-system
+kubectl get pods -n envoy-gateway-system
+kubectl get svc -n envoy-gateway-system
+```
+
+## 部署并请求模型 [#deploy-and-query-a-model]
+
+1. 参考 [快速开始](/zh/docs/getting_started/quickstart/) 部署一个 vLLM 模型。如果创建 GPU 节点池时设置了 `--node-taints sku=gpu:NoSchedule`，请在模型 `Deployment` 的 Pod 规约中添加对应的容忍配置：
+
+   ```yaml
+   tolerations:
+     - key: "sku"
+       operator: "Equal"
+       value: "gpu"
+       effect: "NoSchedule"
+   ```
+2. 通过 AKS Envoy Gateway 的 LoadBalancer IP 请求模型：
+
+   ```bash
+   LB_IP=$(kubectl get svc -n envoy-gateway-system \
+     -l gateway.envoyproxy.io/owning-gateway-name=aibrix-eg \
+     -o jsonpath='{.items[0].status.loadBalancer.ingress[0].ip}')
+   ENDPOINT="${LB_IP}:80"
+
+   curl "http://${ENDPOINT}/v1/chat/completions" \
+     -H "Content-Type: application/json" \
+     -d '{
+         "model": "deepseek-r1-distill-llama-8b",
+         "messages": [
+             {"role": "system", "content": "You are a helpful assistant."},
+             {"role": "user", "content": "help me write a random generator in python"}
+         ]
+     }'
+   ```
+
+## 使用 Azure Blob Storage 存储模型权重 [#using-azure-blob-storage-for-model-weights]
+
+若要在 AKS 上无需保存账号密钥或 SAS 令牌即可从 <strong>Azure Blob Storage</strong> 加载模型权重，请使用 Microsoft Entra Workload Identity：
+
+1. 创建一个用户分配的托管标识，在 Azure Blob Storage 账号或容器上授予其 `Storage Blob Data Reader` 角色，并建立与 Pod 所用 Kubernetes `ServiceAccount` 匹配的联合凭据。
+2. 为 `ServiceAccount` 添加 `azure.workload.identity/client-id` 注解，并为模型 Pod 添加 `azure.workload.identity/use: "true"` 标签。
+3. 选择如何将模型权重从 Azure Blob Storage 加载到 vLLM：
+   - <strong>直接流式加载（vLLM \>= v0.18.0）：</strong> 上文链接的快速开始清单使用 `vllm/vllm-openai:v0.11.0`，不支持 `az://` URI。请改用 `>= v0.18.0` 的 vLLM 镜像（例如 [AKS Run:ai Model Streamer 演练](https://blog.aks.azure.com/2026/07/13/runai-streamer-vllm) 中的 `vllm/vllm-openai:v0.23.0`），并配置 `--load-format runai_streamer`、与 Pod 标签 `model.aibrix.ai/name` 及上方 `curl` 示例中 `model` 字段一致的 `--served-model-name`，以及 `AZURE_STORAGE_ACCOUNT_NAME`：
+
+     ```yaml
+     containers:
+       - name: vllm-openai
+         image: vllm/vllm-openai:v0.23.0
+         args:
+           - az://mycontainer/my-model/
+           - --served-model-name
+           - deepseek-r1-distill-llama-8b
+           - --load-format
+           - runai_streamer
+           - --port
+           - "8000"
+         env:
+           - name: AZURE_STORAGE_ACCOUNT_NAME
+             value: "myaccount"
+     ```
+   - <strong>Init 容器预拉取（适用于任意 vLLM 版本，包括快速开始镜像）：</strong> 在启动 vLLM 前，通过 init 容器将模型权重从 Azure Blob Storage 下载到共享卷（`emptyDir` 或 PVC），并将 `--model` 指向挂载的本地目录。
+
+## 清理资源 [#cleanup]
+
+测试完成后，删除资源组以移除 AKS 集群并避免持续产生 GPU 费用：
+
+```bash
+az group delete --name "${RESOURCE_GROUP}" --yes --no-wait
+```

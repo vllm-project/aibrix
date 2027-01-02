@@ -1,0 +1,16 @@
+{
+  "title": "AIBrix",
+  "pages": [
+    "getting_started",
+    "designs",
+    "features/gateway-routing",
+    "features/model-serving",
+    "features/scaling-performance",
+    "features/batch-inference",
+    "features/benchmark",
+    "development",
+    "production",
+    "integrations",
+    "community"
+  ]
+}
