@@ -4,6 +4,9 @@ AIBrix is a Kubernetes-native platform for scalable GenAI inference infrastructu
 
 ## Principles
 
+- Start from real-world usage. Report bugs encountered while deploying,
+  operating, or using AIBrix. Do not proactively scan the codebase for
+  hypothetical bugs or invent scenarios to justify a contribution.
 - Understand the problem and define success before making a non-trivial change.
   Ground decisions in existing implementations, tests, and verified evidence;
   do not infer behavior from filenames.

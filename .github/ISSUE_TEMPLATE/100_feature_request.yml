@@ -22,7 +22,7 @@ body:
   attributes:
     label: Use Case
     description: |
-      Describe a specific use case or scenario where this feature would be valuable in the context of GenAI inference infrastructure.
+      Please describe your actual use case and why the existing functionality does not meet your needs.
     placeholder: |
       In my enterprise deployment, I often need to [specific scenario]. 
       This feature would allow me to [expected outcome].
