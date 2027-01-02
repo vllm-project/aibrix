@@ -153,10 +153,7 @@ func (s *workloadScale) validateRoleScaling(ctx context.Context, pa *autoscaling
 		return fmt.Errorf("subTargetSelector.roleName must be set")
 	}
 
-	ns := ref.Namespace
-	if ns == "" {
-		ns = pa.Namespace
-	}
+	ns := pa.Namespace
 
 	ss := &orchestrationv1alpha1.StormService{}
 	if err := s.client.Get(ctx, client.ObjectKey{Namespace: ns, Name: ref.Name}, ss); err != nil {
@@ -207,10 +204,7 @@ func (s *workloadScale) GetCurrentReplicasFromScale(ctx context.Context, pa *aut
 
 func (s *workloadScale) getCurrentReplicasForRole(ctx context.Context, pa *autoscalingv1alpha1.PodAutoscaler) (ReplicaCounts, error) {
 	ref := pa.Spec.ScaleTargetRef
-	ns := ref.Namespace
-	if ns == "" {
-		ns = pa.Namespace
-	}
+	ns := pa.Namespace
 
 	ss := &orchestrationv1alpha1.StormService{}
 	if err := s.client.Get(ctx, client.ObjectKey{Namespace: ns, Name: ref.Name}, ss); err != nil {
@@ -269,10 +263,7 @@ func (s *workloadScale) SetDesiredReplicas(ctx context.Context, pa *autoscalingv
 
 	// Generic scaling - use RetryOnConflict to handle concurrent updates
 	ref := pa.Spec.ScaleTargetRef
-	ns := ref.Namespace
-	if ns == "" {
-		ns = pa.Namespace
-	}
+	ns := pa.Namespace
 
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		// Parse API version
@@ -312,10 +303,7 @@ func (s *workloadScale) SetDesiredReplicas(ctx context.Context, pa *autoscalingv
 
 func (s *workloadScale) setDesiredReplicasForRole(ctx context.Context, pa *autoscalingv1alpha1.PodAutoscaler, replicas int32) error {
 	ref := pa.Spec.ScaleTargetRef
-	ns := ref.Namespace
-	if ns == "" {
-		ns = pa.Namespace
-	}
+	ns := pa.Namespace
 	roleName := pa.Spec.SubTargetSelector.RoleName
 
 	// Use RetryOnConflict to handle concurrent updates
@@ -352,10 +340,7 @@ func (s *workloadScale) setDesiredReplicasForRole(ctx context.Context, pa *autos
 
 func (s *workloadScale) getPodSelectorForRole(ctx context.Context, pa *autoscalingv1alpha1.PodAutoscaler) (labels.Selector, error) {
 	ref := pa.Spec.ScaleTargetRef
-	ns := ref.Namespace
-	if ns == "" {
-		ns = pa.Namespace
-	}
+	ns := pa.Namespace
 
 	ss := &orchestrationv1alpha1.StormService{}
 	if err := s.client.Get(ctx, client.ObjectKey{Namespace: ns, Name: ref.Name}, ss); err != nil {

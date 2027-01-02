@@ -699,3 +699,64 @@ func TestPodAutoscalerCustomValidator_Annotations(t *testing.T) {
 		assert.NotContains(t, err.Error(), "max-scale-up-rate")
 	})
 }
+
+func TestPodAutoscalerCustomValidator_ScaleTargetRefNamespace(t *testing.T) {
+	validator := &PodAutoscalerCustomValidator{}
+	paWith := func(targetNamespace string) *autoscalingv1alpha1.PodAutoscaler {
+		return &autoscalingv1alpha1.PodAutoscaler{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-pa", Namespace: "default"},
+			Spec: autoscalingv1alpha1.PodAutoscalerSpec{
+				ScaleTargetRef: corev1.ObjectReference{
+					Name:      "test-deployment",
+					Kind:      "Deployment",
+					Namespace: targetNamespace,
+				},
+				MaxReplicas:     10,
+				ScalingStrategy: autoscalingv1alpha1.KPA,
+				MetricsSources: []autoscalingv1alpha1.MetricSource{{
+					MetricSourceType: autoscalingv1alpha1.RESOURCE,
+					TargetMetric:     "cpu",
+					TargetValue:      "50",
+				}},
+			},
+		}
+	}
+
+	t.Run("create accepts an empty namespace and the PodAutoscaler namespace", func(t *testing.T) {
+		for _, namespace := range []string{"", "default"} {
+			_, err := validator.ValidateCreate(context.Background(), paWith(namespace))
+			require.NoError(t, err)
+		}
+	})
+
+	t.Run("create rejects another namespace", func(t *testing.T) {
+		_, err := validator.ValidateCreate(context.Background(), paWith("other"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "spec.scaleTargetRef.namespace")
+	})
+
+	t.Run("update keeps another namespace that is already stored", func(t *testing.T) {
+		updated := paWith("other")
+		updated.Spec.MaxReplicas = 20
+
+		_, err := validator.ValidateUpdate(context.Background(), paWith("other"), updated)
+		require.NoError(t, err)
+	})
+
+	t.Run("update rejects another namespace that is added or changed", func(t *testing.T) {
+		for _, stored := range []string{"", "default", "third"} {
+			_, err := validator.ValidateUpdate(context.Background(), paWith(stored), paWith("other"))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "spec.scaleTargetRef.namespace")
+		}
+	})
+
+	t.Run("update rejects a new target that keeps another namespace", func(t *testing.T) {
+		updated := paWith("other")
+		updated.Spec.ScaleTargetRef.Name = "another-deployment"
+
+		_, err := validator.ValidateUpdate(context.Background(), paWith("other"), updated)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "spec.scaleTargetRef.namespace")
+	})
+}

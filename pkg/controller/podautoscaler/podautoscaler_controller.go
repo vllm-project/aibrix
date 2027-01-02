@@ -532,6 +532,10 @@ func (r *PodAutoscalerReconciler) validateScaleTargetRef(pa *autoscalingv1alpha1
 	if pa.Spec.ScaleTargetRef.Name == "" || pa.Spec.ScaleTargetRef.Kind == "" {
 		return invalid(ReasonMissingTargetRef, "scaleTargetRef.kind and scaleTargetRef.name must be set.")
 	}
+	// The target is always looked up in the PodAutoscaler's namespace.
+	if ns := pa.Spec.ScaleTargetRef.Namespace; ns != "" && ns != pa.Namespace {
+		return invalid(ReasonInvalidSpec, "scaleTargetRef.namespace must be empty or the namespace of the PodAutoscaler.")
+	}
 	return validOK()
 }
 

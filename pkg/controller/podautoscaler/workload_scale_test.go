@@ -870,6 +870,100 @@ func TestSetDesiredReplicas(t *testing.T) {
 	}
 }
 
+// TestWorkloadScaleUsesPodAutoscalerNamespace covers a scaleTargetRef that names another
+// namespace. The target in the PodAutoscaler's namespace is the one read and written. The
+// workload with the same name in the other namespace keeps its replicas.
+func TestWorkloadScaleUsesPodAutoscalerNamespace(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = autoscalingv1alpha1.AddToScheme(scheme)
+	_ = orchestrationv1alpha1.AddToScheme(scheme)
+	_ = appsv1.AddToScheme(scheme)
+
+	t.Run("deployment", func(t *testing.T) {
+		pa := &autoscalingv1alpha1.PodAutoscaler{
+			ObjectMeta: v1.ObjectMeta{Namespace: "default", Name: "test-pa"},
+			Spec: autoscalingv1alpha1.PodAutoscalerSpec{
+				ScaleTargetRef: corev1.ObjectReference{
+					APIVersion: "apps/v1",
+					Kind:       "Deployment",
+					Name:       "test-llm",
+					Namespace:  "other",
+				},
+			},
+		}
+		deployment := func(namespace string) *appsv1.Deployment {
+			return &appsv1.Deployment{
+				ObjectMeta: v1.ObjectMeta{Namespace: namespace, Name: "test-llm"},
+				Spec:       appsv1.DeploymentSpec{Replicas: ptr.To(int32(1))},
+			}
+		}
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(pa, deployment("default"), deployment("other")).
+			Build()
+
+		require.NoError(t, NewWorkloadScale(fakeClient, nil).SetDesiredReplicas(context.TODO(), pa, 3))
+
+		replicas := func(namespace string) int32 {
+			got := &appsv1.Deployment{}
+			require.NoError(t, fakeClient.Get(context.TODO(), client.ObjectKey{Namespace: namespace, Name: "test-llm"}, got))
+			return *got.Spec.Replicas
+		}
+		assert.Equal(t, int32(3), replicas("default"))
+		assert.Equal(t, int32(1), replicas("other"))
+	})
+
+	t.Run("storm_service_role", func(t *testing.T) {
+		pa := &autoscalingv1alpha1.PodAutoscaler{
+			ObjectMeta: v1.ObjectMeta{Namespace: "default", Name: "test-pa"},
+			Spec: autoscalingv1alpha1.PodAutoscalerSpec{
+				ScaleTargetRef: corev1.ObjectReference{
+					APIVersion: "orchestration.aibrix.ai/v1alpha1",
+					Kind:       "StormService",
+					Name:       "test-storm",
+					Namespace:  "other",
+				},
+				SubTargetSelector: &autoscalingv1alpha1.SubTargetSelector{RoleName: "decode"},
+			},
+		}
+		stormService := func(namespace string, replicas int32) *orchestrationv1alpha1.StormService {
+			return &orchestrationv1alpha1.StormService{
+				ObjectMeta: v1.ObjectMeta{Namespace: namespace, Name: "test-storm"},
+				Spec: orchestrationv1alpha1.StormServiceSpec{
+					Template: orchestrationv1alpha1.RoleSetTemplateSpec{
+						Spec: &orchestrationv1alpha1.RoleSetSpec{
+							Roles: []orchestrationv1alpha1.RoleSpec{{Name: "decode", Replicas: ptr.To(replicas)}},
+						},
+					},
+				},
+			}
+		}
+		fakeClient := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(pa, stormService("default", 1), stormService("other", 4)).
+			Build()
+		workloadScale := NewWorkloadScale(fakeClient, nil)
+
+		scale := &unstructured.Unstructured{}
+		scale.SetAPIVersion("orchestration.aibrix.ai/v1alpha1")
+		scale.SetKind("StormService")
+
+		counts, err := workloadScale.GetCurrentReplicasFromScale(context.TODO(), pa, scale)
+		require.NoError(t, err)
+		assert.Equal(t, int32(1), counts.Configured)
+
+		require.NoError(t, workloadScale.SetDesiredReplicas(context.TODO(), pa, 3))
+
+		roleReplicas := func(namespace string) int32 {
+			got := &orchestrationv1alpha1.StormService{}
+			require.NoError(t, fakeClient.Get(context.TODO(), client.ObjectKey{Namespace: namespace, Name: "test-storm"}, got))
+			return *roleByName(t, got, "decode").Replicas
+		}
+		assert.Equal(t, int32(3), roleReplicas("default"))
+		assert.Equal(t, int32(4), roleReplicas("other"))
+	})
+}
+
 // TestPooledScaleUpHeldByScaleDownWindowWhilePodsStart covers a pooled StormService right
 // after a scale-up: the autoscaler has written 6 to the role template, but only the 2 old
 // pods exist, so status.roleStatuses still reads 2. A dip 15 seconds later must be held by
