@@ -15,9 +15,11 @@
 import asyncio
 from datetime import datetime, timezone
 from typing import Optional
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from aibrix.batch.batch_manager import BatchManager
 from aibrix.batch.client import (
     CapacitySignal,
     DispatchEngine,
@@ -33,11 +35,15 @@ from aibrix.batch.job_entity import (
     BatchJobState,
     BatchJobStatus,
     BatchJobStatusCopy,
+    Condition,
+    ConditionStatus,
+    ConditionType,
     ObjectMeta,
     RequestCountStats,
     TypeMeta,
 )
-from aibrix.batch.storage.adapter import RequestPersistenceTiming
+from aibrix.batch.state import JobMetaInfo
+from aibrix.batch.storage.adapter import BatchStorageAdapter, RequestPersistenceTiming
 from aibrix.batch.worker import SingleJobRunner
 from aibrix.context.infra import InfrastructureContext
 from aibrix.metadata.core.metrics import Emitter, metrics_names
@@ -710,6 +716,312 @@ async def test_execute_worker_reconciles_storage_done_requests(monkeypatch):
 
     assert read_starts == [1]
     assert result.status.request_counts.completed == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worker", ["serial", "concurrent", "copied_snapshot"])
+async def test_worker_reconciles_without_local_dispatch(monkeypatch, worker):
+    job = _make_job(total=1)
+    driver, channel = _driver(job)
+    _patch_storage(monkeypatch, [], done={0})
+
+    async def get_job(job_id):
+        return job.model_copy(deep=True)
+
+    if worker == "copied_snapshot":
+        monkeypatch.setattr(driver._progress_manager, "get_job", get_job)
+
+    # Start a pass even though the peer has since finished the last request.
+    if worker == "serial":
+        result = await driver._execute_worker_serial(job, start_index=0)
+    else:
+        result = await driver.execute_worker(job.job_id, next_pass_start=0)
+
+    assert channel.peak == 0
+    assert driver._get_local_request_counts(job.job_id).total == 0
+    assert result.status.request_counts.total == 1
+    assert result.status.state == BatchJobState.IN_PROGRESS
+    assert result.status.condition == ConditionType.COMPLETED
+    assert len(result.status.conditions) == 1
+    assert result.status.conditions[0].status == ConditionStatus.TRUE
+
+
+@pytest.mark.asyncio
+async def test_worker_logs_global_total_after_partial_dispatch(monkeypatch):
+    from aibrix.batch.job_driver import base as base_module
+
+    # BatchManager keeps the validated total when merging a worker's counts.
+    context = InfrastructureContext()
+    manager = BatchManager(context)
+    job = JobMetaInfo(_make_job(total=4))
+    manager._in_progress_jobs[job.job_id] = job
+    driver = BaseJobDriver(context, manager, ExternalRuntime(None))
+    driver._engine = _CapturingEngine()
+    outputs, done = _patch_storage(
+        monkeypatch, [{"_request_index": 0, "body": {"i": 0}}], done={1, 2, 3}
+    )
+    info = Mock()
+    monkeypatch.setattr(base_module.logger, "info", info)
+
+    result = await driver.execute_worker(job.job_id, next_pass_start=0)
+
+    assert set(outputs) == {0}
+    assert done == {0, 1, 2, 3}
+    assert driver._get_local_request_counts(job.job_id).total == 1
+    assert result.status.request_counts.total == 4
+    assert result.status.condition == ConditionType.COMPLETED
+    info.assert_any_call(
+        "Job completed, total requests are processed", job_id=job.job_id, total=4
+    )
+
+
+@pytest.mark.asyncio
+async def test_reconciled_tail_requires_positive_job_total(monkeypatch):
+    job = _make_job(total=0)
+    driver, _ = _driver(job)
+    _patch_storage(monkeypatch, [])
+    monkeypatch.setattr(driver, "_get_next_pass_start", AsyncMock(return_value=-1))
+
+    result = await driver._execute_worker_concurrent(job, start_index=0)
+
+    assert result.status.condition is None
+    assert driver._mark_job_completed_when_reconciled(result).status.condition is None
+
+
+@pytest.mark.asyncio
+async def test_worker_polls_until_peer_finishes_locked_request(monkeypatch):
+    from aibrix.batch.job_driver import base as base_module
+
+    job = _make_job(total=1)
+    driver, _ = _driver(job)
+    driver._engine = _CapturingEngine()
+    _patch_storage(monkeypatch, [])
+    is_done = AsyncMock(side_effect=[False, True])
+    monkeypatch.setattr(base_module.storage, "is_request_done", is_done)
+    monkeypatch.setattr(base_module, "_dispatch_telemetry_enabled", lambda: False)
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+    result = await driver.execute_worker(job.job_id, next_pass_start=0)
+
+    assert is_done.await_count == 2
+    sleep.assert_awaited_once_with(driver._pending_request_retry_poll_seconds(job))
+    assert driver._get_local_request_counts(job.job_id).total == 0
+    assert result.status.condition == ConditionType.COMPLETED
+
+
+def _add_condition(job: BatchJob, condition: ConditionType) -> None:
+    job.status.add_condition(
+        Condition(
+            type=condition,
+            status=ConditionStatus.TRUE,
+            lastTransitionTime=datetime.now(timezone.utc),
+        )
+    )
+
+
+@pytest.mark.parametrize("condition", list(ConditionType))
+def test_reconciled_completion_preserves_existing_condition(condition):
+    job = _make_job(total=1)
+    driver, _ = _driver(job)
+    if condition == ConditionType.COMPLETED:
+        driver._mark_job_completed_when_reconciled(job)
+    else:
+        _add_condition(job, condition)
+    original = job.status.model_copy(deep=True)
+
+    result = driver._mark_job_completed_when_reconciled(job)
+
+    assert result.status.condition == condition
+    assert result.status == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [BatchJobState.CANCELLING, ConditionType.EXPIRED])
+async def test_worker_stopped_during_done_scan(monkeypatch, stop):
+    from aibrix.batch.job_driver import base as base_module
+
+    job = _make_job(total=1)
+    driver, _ = _driver(job)
+    _patch_storage(monkeypatch, [])
+
+    async def is_request_done(current, request_index):
+        if stop == BatchJobState.CANCELLING:
+            current.status.state = stop
+        else:
+            _add_condition(current, stop)
+        return True
+
+    monkeypatch.setattr(base_module.storage, "is_request_done", is_request_done)
+    result = await driver.execute_worker(job.job_id, next_pass_start=0)
+
+    assert driver._should_stop_before_proceed(result)
+    assert not result.status.check_condition(ConditionType.COMPLETED)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stop",
+    [
+        BatchJobState.CANCELLING,
+        ConditionType.CANCELLED,
+        ConditionType.EXPIRED,
+        ConditionType.FAILED,
+    ],
+)
+async def test_worker_preserves_stop_on_reload_after_reconciliation(monkeypatch, stop):
+    job = _make_job(total=1)
+    driver, _ = _driver(job)
+    _patch_storage(monkeypatch, [], done={0})
+    snapshots = []
+
+    async def get_job(job_id):
+        snapshots.append(job.model_copy(deep=True))
+        return snapshots[-1]
+
+    async def run(requests, on_result, **kwargs):
+        await _CapturingEngine().run(requests, on_result, **kwargs)
+        assert snapshots[-1].status.condition == ConditionType.COMPLETED
+        if stop == BatchJobState.CANCELLING:
+            job.status.state = stop
+        else:
+            _add_condition(job, stop)
+
+    monkeypatch.setattr(driver._progress_manager, "get_job", get_job)
+    monkeypatch.setattr(driver._engine, "run", run)
+
+    result = await driver.execute_worker(job.job_id, next_pass_start=0)
+
+    assert result.status == job.status
+    assert not result.status.check_condition(ConditionType.COMPLETED)
+
+
+@pytest.mark.asyncio
+async def test_worker_reconciles_after_peer_wins_all_locks(monkeypatch):
+    from aibrix.batch.job_driver import base as base_module
+
+    job = _make_job(total=2)
+    first, _ = _driver(job)
+    second, channel = _driver(job.model_copy(deep=True))
+    locked = set()
+    done = set()
+    writes = []
+    all_locked = asyncio.Event()
+    peer_scanned = asyncio.Event()
+    all_done = asyncio.Event()
+
+    async def read_job_next_request(current, start_index):
+        acquired = []
+        for index in range(start_index, current.status.request_counts.total):
+            if index in locked or index in done:
+                continue
+            locked.add(index)
+            acquired.append(index)
+        if not acquired:
+            # Let the owner commit its results before this empty pass reconciles.
+            peer_scanned.set()
+            await all_done.wait()
+            return
+        all_locked.set()
+        for index in acquired:
+            yield {"_request_index": index, "body": {"i": index}}
+
+    async def write_job_output_data(current, index, record):
+        await peer_scanned.wait()
+        writes.append(index)
+        locked.remove(index)
+        done.add(index)
+        if len(done) == 2:
+            all_done.set()
+        return _persistence_timing()
+
+    async def is_request_done(current, index):
+        return index in done
+
+    async def run_second():
+        await all_locked.wait()
+        return await second.execute_worker(job.job_id, next_pass_start=0)
+
+    monkeypatch.setattr(
+        base_module.storage, "read_job_next_request", read_job_next_request
+    )
+    monkeypatch.setattr(
+        base_module.storage, "write_job_output_data", write_job_output_data
+    )
+    monkeypatch.setattr(base_module.storage, "is_request_done", is_request_done)
+
+    owner, peer = await asyncio.wait_for(
+        asyncio.gather(
+            first.execute_worker(job.job_id, next_pass_start=0), run_second()
+        ),
+        timeout=5,
+    )
+
+    assert sorted(writes) == [0, 1]
+    assert owner.status.request_counts.completed == 2
+    assert channel.peak == 0
+    assert second._get_local_request_counts(job.job_id).total == 0
+    assert peer.status.condition == ConditionType.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_runtime_finalizes_mixed_peer_results_without_local_dispatch(monkeypatch):
+    from aibrix.batch.storage import adapter, batch_metastore, batch_storage
+
+    job = _make_job(total=2)
+    job.status.output_file_id = "output"
+    job.status.error_file_id = "error"
+    job.status.temp_output_file_id = "temp-output"
+    job.status.temp_error_file_id = "temp-error"
+    channel = _SlowChannel()
+    runtime = ExternalRuntime(_Source(channel, capacity=2))
+    runtime.session_retry_attempts = 0
+    driver = BaseJobDriver(InfrastructureContext(), SingleJobRunner(job), runtime, job)
+    markers = {
+        f"batch:{job.job_id}:done/0": "output:etag0",
+        f"batch:{job.job_id}:done/1": "error:etag1",
+    }
+
+    async def get_metadata(key):
+        return markers[key], True
+
+    # Read and aggregate the same durable markers through the real adapter.
+    async def readline_iter(file_id):
+        if file_id == job.spec.input_file_id:
+            yield '{"body":{"i":0}}'
+            yield '{"body":{"i":1}}'
+
+    storage = Mock(readline_iter=readline_iter)
+    storage.complete_multipart_upload = AsyncMock(return_value=[])
+    monkeypatch.setattr(adapter, "is_request_locking_supported", lambda: True)
+    monkeypatch.setattr(adapter, "lock_request", AsyncMock(return_value=False))
+    monkeypatch.setattr(batch_storage, "p_storage", BatchStorageAdapter(storage))
+    monkeypatch.setattr(batch_metastore, "get_metadata", get_metadata)
+    monkeypatch.setattr(adapter, "get_metadata", get_metadata)
+    monkeypatch.setattr(
+        adapter, "list_metastore_keys", AsyncMock(return_value=(list(markers), None))
+    )
+    monkeypatch.setattr(adapter, "delete_metadata_many", AsyncMock())
+    finalize = driver.finalize_job
+
+    async def finalize_job(current):
+        assert current.status.condition == ConditionType.COMPLETED
+        counts = current.status.request_counts
+        assert counts.completed + counts.failed < counts.total
+        assert driver._get_local_request_counts(job.job_id).total == 0
+        return await finalize(current)
+
+    monkeypatch.setattr(driver, "finalize_job", finalize_job)
+
+    result = await driver._execute_job_in_runtime(runtime, job, next_pass_start=0)
+
+    assert channel.peak == 0
+    assert storage.complete_multipart_upload.await_count == 2
+    assert result.status.request_counts == RequestCountStats(
+        total=2, launched=2, completed=1, failed=1
+    )
+    assert result.status.state == BatchJobState.FINALIZED
+    assert result.status.condition == ConditionType.COMPLETED
 
 
 @pytest.mark.asyncio
