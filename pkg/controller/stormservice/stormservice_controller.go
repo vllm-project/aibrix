@@ -21,6 +21,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
@@ -32,6 +33,7 @@ import (
 
 	orchestrationv1alpha1 "github.com/vllm-project/aibrix/api/orchestration/v1alpha1"
 	"github.com/vllm-project/aibrix/pkg/config"
+	"github.com/vllm-project/aibrix/pkg/controller/stormservice/metrics"
 	"github.com/vllm-project/aibrix/pkg/controller/util/history"
 	utils "github.com/vllm-project/aibrix/pkg/controller/util/orchestration"
 	"github.com/vllm-project/aibrix/pkg/controller/util/patch"
@@ -108,6 +110,9 @@ func (r *StormServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 	stormService := &orchestrationv1alpha1.StormService{}
 	if err := r.Get(ctx, req.NamespacedName, stormService); err != nil {
+		if apierrors.IsNotFound(err) {
+			metrics.ClearStormService(req.Namespace, req.Name)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
@@ -118,8 +123,21 @@ func (r *StormServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		} else if !done {
 			return ctrl.Result{RequeueAfter: DefaultRequeueAfter}, nil
 		}
+		metrics.ClearStormService(stormService.Namespace, stormService.Name)
 		return ctrl.Result{}, nil
-	} else if !controllerutil.ContainsFinalizer(stormService, StormServiceFinalizer) {
+	}
+
+	// updateStatus sets the replica series once it has listed the RoleSets. If the
+	// reconcile does not get that far, look them up here: the API server can
+	// reject the finalizer, a ControllerRevision, the headless Service or a RoleSet.
+	seriesSet := false
+	defer func() {
+		if !seriesSet {
+			r.lookUpRoleSetSeries(ctx, stormService)
+		}
+	}()
+
+	if !controllerutil.ContainsFinalizer(stormService, StormServiceFinalizer) {
 		if err := utils.Patch(ctx, r.Client, stormService, patch.AddFinalizerPatch(stormService, StormServiceFinalizer)); err != nil {
 			klog.Errorf("add finalizer failed: %v, stormService %s", err, req.String())
 			return ctrl.Result{RequeueAfter: DefaultRequeueAfter}, err
@@ -137,7 +155,7 @@ func (r *StormServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, err
 	}
 
-	requeueAfter, err := r.sync(ctx, stormService, currentRevision, updateRevision, collisionCount)
+	requeueAfter, err := r.sync(ctx, stormService, currentRevision, updateRevision, collisionCount, &seriesSet)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -148,4 +166,24 @@ func (r *StormServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+}
+
+// setRoleSetSeries sets the replica series of stormService from its RoleSets. A
+// RoleSet that is being deleted does not count, also while it is still ready.
+func setRoleSetSeries(stormService *orchestrationv1alpha1.StormService, roleSets []*orchestrationv1alpha1.RoleSet) {
+	active, _ := filterTerminatingRoleSets(roleSets)
+	ready, _ := filterReadyRoleSets(active)
+	metrics.SetStormServiceRoleSets(stormService.Namespace, stormService.Name, stormService.Spec.ResolvedReplicas(), int32(len(ready)))
+}
+
+// lookUpRoleSetSeries does the same for a reconcile that ended before updateStatus
+// listed the RoleSets. If they cannot be listed, the ready count is the one in
+// the last status.
+func (r *StormServiceReconciler) lookUpRoleSetSeries(ctx context.Context, stormService *orchestrationv1alpha1.StormService) {
+	roleSets, err := r.getRoleSetList(ctx, stormService)
+	if err != nil {
+		metrics.SetStormServiceRoleSets(stormService.Namespace, stormService.Name, stormService.Spec.ResolvedReplicas(), stormService.Status.ReadyReplicas)
+		return
+	}
+	setRoleSetSeries(stormService, roleSets)
 }

@@ -25,6 +25,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -34,6 +35,7 @@ import (
 	orchestrationv1alpha1 "github.com/vllm-project/aibrix/api/orchestration/v1alpha1"
 	"github.com/vllm-project/aibrix/pkg/controller/constants"
 	controllerdrain "github.com/vllm-project/aibrix/pkg/controller/drain"
+	"github.com/vllm-project/aibrix/pkg/controller/stormservice/metrics"
 	ctrlutil "github.com/vllm-project/aibrix/pkg/controller/util"
 	utils "github.com/vllm-project/aibrix/pkg/controller/util/orchestration"
 	"github.com/vllm-project/aibrix/pkg/controller/util/patch"
@@ -127,22 +129,28 @@ func (r *RoleSetReconciler) syncPods(ctx context.Context, roleSet *orchestration
 	return manager.Next(ctx, roleSet)
 }
 
+// calculateStatus returns the status to write. If a role's Pods or PodSets cannot
+// be looked up, the status keeps what the last one says about that role, and the
+// error is returned with it, so that the caller can write the rest and retry.
 func (r *RoleSetReconciler) calculateStatus(ctx context.Context, rs *orchestrationv1alpha1.RoleSet, managedErrors []error, podGroupSyncErr error) (*orchestrationv1alpha1.RoleSetStatus, error) {
 	newStatus := rs.Status.DeepCopy()
 	newStatus.Roles = nil
 	var notReadyRoles []string
+	var lookupErrs []error
 	for _, role := range rs.Spec.Roles {
-		if roleStatus, err := r.calculateStatusForRole(ctx, rs, &role); err != nil {
+		roleStatus, err := r.calculateStatusForRole(ctx, rs, &role)
+		if err != nil {
 			// TODO: add into condition
 			klog.Warningf("Failed to calculate status for role %s: %v", role.Name, err)
-			continue
-		} else {
-			newStatus.Roles = append(newStatus.Roles, *roleStatus)
-			if roleStatus.ReadyReplicas < getRoleReplicas(&role) {
-				notReadyRoles = append(notReadyRoles, role.Name)
-			}
+			lookupErrs = append(lookupErrs, fmt.Errorf("calculate status for role %s: %w", role.Name, err))
+			roleStatus = lastRoleStatus(rs, role.Name)
+		}
+		newStatus.Roles = append(newStatus.Roles, *roleStatus)
+		if roleStatus.ReadyReplicas < getRoleReplicas(&role) {
+			notReadyRoles = append(notReadyRoles, role.Name)
 		}
 	}
+	setRoleSeries(rs, newStatus.Roles)
 
 	if len(notReadyRoles) > 0 {
 		notReadyCondition := utils.NewCondition(orchestrationv1alpha1.RoleSetReady, v1.ConditionFalse, "roleset is not ready", fmt.Sprintf("role %s is not ready", strings.Join(notReadyRoles, ",")))
@@ -163,7 +171,32 @@ func (r *RoleSetReconciler) calculateStatus(ctx context.Context, rs *orchestrati
 	if err := r.setVolcanoGangConditions(ctx, rs, newStatus, podGroupSyncErr); err != nil {
 		return nil, err
 	}
-	return newStatus, nil
+	return newStatus, utilerrors.NewAggregate(lookupErrs)
+}
+
+// lastRoleStatus is what the last status says about a role, or no replicas.
+func lastRoleStatus(rs *orchestrationv1alpha1.RoleSet, role string) *orchestrationv1alpha1.RoleStatus {
+	for i := range rs.Status.Roles {
+		if rs.Status.Roles[i].Name == role {
+			return &rs.Status.Roles[i]
+		}
+	}
+	return &orchestrationv1alpha1.RoleStatus{Name: role}
+}
+
+// setRoleSeries sets the replica series of every role in the spec of rs, with
+// the ready counts of roles.
+func setRoleSeries(rs *orchestrationv1alpha1.RoleSet, roles []orchestrationv1alpha1.RoleStatus) {
+	ready := make(map[string]int32, len(roles))
+	for i := range roles {
+		ready[roles[i].Name] = roles[i].ReadyReplicas
+	}
+	replicas := make(map[string]metrics.ReplicaCounts, len(rs.Spec.Roles))
+	for i := range rs.Spec.Roles {
+		role := &rs.Spec.Roles[i]
+		replicas[role.Name] = metrics.ReplicaCounts{Desired: getRoleReplicas(role), Ready: ready[role.Name]}
+	}
+	metrics.SetRoleSetRoles(rs.Namespace, rs.Labels[constants.StormServiceNameLabelKey], rs.Name, replicas)
 }
 
 func (r *RoleSetReconciler) calculateStatusForRole(ctx context.Context, rs *orchestrationv1alpha1.RoleSet, role *orchestrationv1alpha1.RoleSpec) (*orchestrationv1alpha1.RoleStatus, error) {

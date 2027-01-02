@@ -224,6 +224,7 @@ func TestUpdateStatusPreservesProgressDeadlineAcrossReconcileError(t *testing.T)
 		currentRevision,
 		updateRevision,
 		0,
+		new(bool),
 	)
 	if err != nil {
 		t.Fatalf("update error status: %v", err)
@@ -258,6 +259,7 @@ func TestUpdateStatusPreservesProgressDeadlineAcrossReconcileError(t *testing.T)
 		currentRevision,
 		updateRevision,
 		0,
+		new(bool),
 	)
 	if err != nil {
 		t.Fatalf("update recovered status: %v", err)
