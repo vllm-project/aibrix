@@ -79,11 +79,15 @@ class FakeDeploymentAppsV1Api:
         self.deleted: list[tuple[str, str]] = []
         self._existing: set[tuple[str, str]] = set()
 
-    def create_namespaced_deployment(self, namespace: str, body: dict[str, Any]):
+    def create_namespaced_deployment(
+        self, namespace: str, body: dict[str, Any], *, _request_timeout
+    ):
         self.created.append((namespace, body))
         self._existing.add((namespace, body["metadata"]["name"]))
 
-    def read_namespaced_deployment_status(self, name: str, namespace: str):
+    def read_namespaced_deployment_status(
+        self, name: str, namespace: str, *, _request_timeout
+    ):
         if (namespace, name) not in self._existing:
             raise client.ApiException(status=404)
         return type(
@@ -92,7 +96,9 @@ class FakeDeploymentAppsV1Api:
             {"status": type("Status", (), {"available_replicas": 1})()},
         )()
 
-    def delete_namespaced_deployment(self, name: str, namespace: str):
+    def delete_namespaced_deployment(
+        self, name: str, namespace: str, *, _request_timeout
+    ):
         if (namespace, name) not in self._existing:
             raise client.ApiException(status=404)
         self.deleted.append((namespace, name))
@@ -108,7 +114,9 @@ class FakeDeploymentCoreV1Api:
         self.deleted: list[tuple[str, str]] = []
         self._existing: set[tuple[str, str]] = set()
 
-    def create_namespaced_service(self, namespace: str, body: dict[str, Any]):
+    def create_namespaced_service(
+        self, namespace: str, body: dict[str, Any], *, _request_timeout
+    ):
         self.created.append((namespace, body))
         self._existing.add((namespace, body["metadata"]["name"]))
 
@@ -118,7 +126,7 @@ class FakeDeploymentCoreV1Api:
         metadata = type("Metadata", (), {"name": name, "namespace": namespace})()
         return type("Service", (), {"metadata": metadata})()
 
-    def delete_namespaced_service(self, name: str, namespace: str):
+    def delete_namespaced_service(self, name: str, namespace: str, *, _request_timeout):
         if (namespace, name) not in self._existing:
             raise client.ApiException(status=404)
         self.deleted.append((namespace, name))

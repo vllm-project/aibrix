@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import threading
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import cast
@@ -56,16 +57,23 @@ class FakeAppsV1Api:
         self.deleted: list[tuple[str, str]] = []
         self.available_replicas = available_replicas
 
-    def create_namespaced_deployment(self, namespace: str, body: dict):
+    def create_namespaced_deployment(
+        self, namespace: str, body: dict, *, _request_timeout
+    ):
         self.created.append((namespace, body))
 
-    def read_namespaced_deployment_status(self, name: str, namespace: str):
+    def read_namespaced_deployment_status(
+        self, name: str, namespace: str, *, _request_timeout
+    ):
+        assert _request_timeout == (5, 10)
         del name, namespace
         return SimpleNamespace(
             status=SimpleNamespace(available_replicas=self.available_replicas)
         )
 
-    def delete_namespaced_deployment(self, name: str, namespace: str):
+    def delete_namespaced_deployment(
+        self, name: str, namespace: str, *, _request_timeout
+    ):
         self.deleted.append((namespace, name))
 
 
@@ -74,10 +82,12 @@ class FakeCoreV1Api:
         self.created: list[tuple[str, dict]] = []
         self.deleted: list[tuple[str, str]] = []
 
-    def create_namespaced_service(self, namespace: str, body: dict):
+    def create_namespaced_service(
+        self, namespace: str, body: dict, *, _request_timeout
+    ):
         self.created.append((namespace, body))
 
-    def delete_namespaced_service(self, name: str, namespace: str):
+    def delete_namespaced_service(self, name: str, namespace: str, *, _request_timeout):
         self.deleted.append((namespace, name))
 
 
@@ -333,6 +343,25 @@ async def test_k8s_deployment_runtime_reconnect_accepts_current_payload_keys():
 
 
 @pytest.mark.asyncio
+async def test_deployment_readiness_times_out_during_status_read():
+    release = threading.Event()
+
+    class SlowAppsApi(FakeAppsV1Api):
+        def read_namespaced_deployment_status(
+            self, name, namespace, *, _request_timeout
+        ):
+            release.wait(timeout=2)
+            return SimpleNamespace(status=SimpleNamespace(available_replicas=1))
+
+    runtime = _make_runtime(apps_v1_api=SlowAppsApi(), ready_timeout_seconds=1)
+    try:
+        with pytest.raises(TimeoutError, match="Timed out waiting for deployment"):
+            await runtime._wait_for_deployment_ready("default", "test", 1)
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
 async def test_k8s_deployment_runtime_check_liveness_accepts_ready_deployment():
     runtime = _make_runtime(apps_v1_api=FakeAppsV1Api(available_replicas=1))
 
@@ -369,7 +398,10 @@ async def test_k8s_deployment_runtime_check_liveness_accepts_existing_unready_de
 @pytest.mark.asyncio
 async def test_k8s_deployment_runtime_check_liveness_reports_missing_deployment():
     class _MissingAppsV1Api(FakeAppsV1Api):
-        def read_namespaced_deployment_status(self, name: str, namespace: str):
+        def read_namespaced_deployment_status(
+            self, name: str, namespace: str, *, _request_timeout
+        ):
+            assert _request_timeout == (5, 10)
             del name, namespace
             raise ApiException(status=404, reason="Not Found")
 

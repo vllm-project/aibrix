@@ -1560,7 +1560,10 @@ async def test_endpoint_slice_discovery_returns_ready_endpoint_urls():
         def __init__(self):
             self.calls = []
 
-        def list_namespaced_endpoint_slice(self, namespace, label_selector):
+        def list_namespaced_endpoint_slice(
+            self, namespace, label_selector, *, _request_timeout
+        ):
+            assert _request_timeout == (5, 10)
             self.calls.append((namespace, label_selector))
             return SimpleNamespace(
                 items=[
@@ -1611,7 +1614,10 @@ async def test_endpoint_slice_discovery_prefers_service_port_when_multiple_ports
     from aibrix.batch.client.sources import kubernetes as k8s_src
 
     class _FakeDiscoveryV1Api:
-        def list_namespaced_endpoint_slice(self, namespace, label_selector):
+        def list_namespaced_endpoint_slice(
+            self, namespace, label_selector, *, _request_timeout
+        ):
+            assert _request_timeout == (5, 10)
             return SimpleNamespace(
                 items=[
                     SimpleNamespace(

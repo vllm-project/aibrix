@@ -15,6 +15,7 @@
 delete it. Exercised against a fake BatchV1Api — no real cluster."""
 
 import asyncio
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -31,7 +32,7 @@ class _FakeBatchV1Api:
         self.conditions = []  # what read_namespaced_job_status reports
         self._existing = set()
 
-    def create_namespaced_job(self, namespace, body):
+    def create_namespaced_job(self, namespace, body, *, _request_timeout):
         name = body["metadata"]["name"]
         self.created.append((namespace, body))
         self._existing.add((namespace, name))
@@ -40,12 +41,15 @@ class _FakeBatchV1Api:
     def add_job(self, namespace, name):
         self._existing.add((namespace, name))
 
-    def read_namespaced_job_status(self, name, namespace):
+    def read_namespaced_job_status(self, name, namespace, *, _request_timeout):
+        assert _request_timeout == (5, 10)
         if (namespace, name) not in self._existing:
             raise client.ApiException(status=404)
         return SimpleNamespace(status=SimpleNamespace(conditions=self.conditions))
 
-    def delete_namespaced_job(self, name, namespace, propagation_policy):
+    def delete_namespaced_job(
+        self, name, namespace, propagation_policy, *, _request_timeout
+    ):
         del propagation_policy
         if (namespace, name) not in self._existing:
             raise client.ApiException(status=404)
@@ -127,6 +131,26 @@ async def test_wait_until_done_complete():
     api.conditions = [_cond("Complete")]
     out = await _runtime(api)._wait_until_done(K8sJobHandle("ns-x", "batch-job-1"))
     assert out.succeeded is True
+
+
+@pytest.mark.asyncio
+async def test_wait_until_done_times_out_during_status_read():
+    release = threading.Event()
+
+    class SlowBatchApi(_FakeBatchV1Api):
+        def read_namespaced_job_status(self, name, namespace, *, _request_timeout):
+            release.wait(timeout=2)
+            return SimpleNamespace(
+                status=SimpleNamespace(conditions=[_cond("Complete")])
+            )
+
+    runtime = _runtime(SlowBatchApi())
+    runtime._done_timeout = 0.1
+    try:
+        with pytest.raises(TimeoutError, match="did not finish in time"):
+            await runtime._wait_until_done(K8sJobHandle("ns-x", "batch-job-1"))
+    finally:
+        release.set()
 
 
 @pytest.mark.asyncio

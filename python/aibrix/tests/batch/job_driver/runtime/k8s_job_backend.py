@@ -41,24 +41,35 @@ class FakeBatchV1Api:
         self.deleted: list[tuple[str, str]] = []
         self._conditions: dict[tuple[str, str], list[Any]] = {}
 
-    def create_namespaced_job(self, namespace: str, body: dict[str, Any]):
+    def create_namespaced_job(
+        self, namespace: str, body: dict[str, Any], *, _request_timeout
+    ):
         name = body["metadata"]["name"]
         self.created.append((namespace, body))
         self._conditions[(namespace, name)] = []
 
-    def patch_namespaced_job(self, name: str, namespace: str, body: dict[str, Any]):
+    def patch_namespaced_job(
+        self, name: str, namespace: str, body: dict[str, Any], *, _request_timeout
+    ):
         del body
         if (namespace, name) not in self._conditions:
             raise client.ApiException(status=404)
 
-    def read_namespaced_job_status(self, name: str, namespace: str):
+    def read_namespaced_job_status(
+        self, name: str, namespace: str, *, _request_timeout
+    ):
         conditions = self._conditions.get((namespace, name))
         if conditions is None:
             raise client.ApiException(status=404)
         return SimpleNamespace(status=SimpleNamespace(conditions=conditions))
 
     def delete_namespaced_job(
-        self, name: str, namespace: str, propagation_policy: str | None = None
+        self,
+        name: str,
+        namespace: str,
+        propagation_policy: str | None = None,
+        *,
+        _request_timeout,
     ):
         del propagation_policy
         if (namespace, name) not in self._conditions:

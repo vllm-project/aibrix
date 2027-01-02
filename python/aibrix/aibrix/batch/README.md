@@ -11,6 +11,14 @@ The batch processing system consists of several key components:
 - **JobDriver**: Bridge between job management and inference execution
 - **BatchWorker**: Script-based worker that runs in Kubernetes jobs
 
+## Kubernetes API timeouts
+
+The batch Job and Deployment runtimes and EndpointSlice discovery use a
+5-second connect timeout and a 10-second read timeout per Kubernetes API
+attempt. Client retries can extend the total request time. Job completion
+and Deployment readiness polling also limit each wait to the time left
+before the polling deadline (24 hours and 300 seconds by default, respectively).
+
 ## Worker Architecture
 
 The `worker.py` script implements a **sidecar pattern** where:
