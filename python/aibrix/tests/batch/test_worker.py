@@ -236,6 +236,9 @@ async def test_worker_main_returns_failure_and_kills_engine(monkeypatch):
     assert killed == [True]
 
 
+@pytest.mark.skipif(
+    not os.path.exists("/proc/self/environ"), reason="reads /proc/<pid>/environ"
+)
 def test_kill_llm_engine_stops_the_engine_of_an_older_job(monkeypatch):
     """An older metadata service runs the mock engine in a container that shares
     the worker's process namespace, so the worker sees it like this process."""
@@ -246,8 +249,18 @@ def test_kill_llm_engine_stops_the_engine_of_an_older_job(monkeypatch):
         env={**os.environ, "WORKER_VICTIM": "1"},
     )
     signalled = []
+    run = subprocess.run
+
+    def scan_engine_only(command, **kwargs):
+        # Leave out other processes on this host that set WORKER_VICTIM.
+        *shell, script = command
+        assert "/proc/*/environ" in script
+        script = script.replace("/proc/*/environ", f"/proc/{engine.pid}/environ")
+        return run([*shell, script], **kwargs)
+
     try:
         with monkeypatch.context() as patch:
+            patch.setattr(worker_module.subprocess, "run", scan_engine_only)
             patch.setattr(
                 worker_module.os, "kill", lambda pid, sig: signalled.append(pid)
             )
