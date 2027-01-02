@@ -44,6 +44,75 @@ import (
 	modelv1alpha1 "github.com/vllm-project/aibrix/api/model/v1alpha1"
 )
 
+func TestReconcileDeletingWarmupDoesNotReplaceJobs(t *testing.T) {
+	for _, mode := range []modelv1alpha1.ModelWarmupMode{modelv1alpha1.ModelWarmupModeOnce, modelv1alpha1.ModelWarmupModeContinuous} {
+		t.Run(string(mode), func(t *testing.T) {
+			w, ns, nodes, scheme := reconcileTestObjects(t, 1)
+			w.Spec.Mode = mode
+			// Foreground deletion keeps the owner visible after its Job disappears.
+			w.Finalizers = []string{metav1.FinalizerDeleteDependents}
+			w.DeletionTimestamp = ptr.To(metav1.Now())
+			c := newCountingModelWarmupClient(scheme, w, ns, nodes)
+			r := &ModelWarmupReconciler{Client: c, Scheme: scheme}
+
+			result, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(w)})
+			require.NoError(t, err)
+			require.Zero(t, result)
+			require.Zero(t, c.createCalls)
+			require.Zero(t, c.statusUpdates)
+		})
+	}
+}
+
+func TestPauseResumeWarmup(t *testing.T) {
+	for _, mode := range []modelv1alpha1.ModelWarmupMode{modelv1alpha1.ModelWarmupModeOnce, modelv1alpha1.ModelWarmupModeContinuous} {
+		t.Run(string(mode), func(t *testing.T) {
+			ctx := context.Background()
+			w, ns, nodes, scheme := reconcileTestObjects(t, 2)
+			w.Spec.Mode = mode
+			w.Spec.Targets[0].Nodes.Names = []string{nodes[0].Name, nodes[1].Name}
+			rev := revisionFor(w)
+			w.Spec.Paused = true
+			c := newCountingModelWarmupClient(scheme, w, ns, nodes)
+			r := &ModelWarmupReconciler{Client: c, Scheme: scheme}
+			key := client.ObjectKeyFromObject(w)
+			reconcile := func(paused bool) {
+				t.Helper()
+				require.NoError(t, c.Get(ctx, key, w))
+				if w.Spec.Paused != paused {
+					w.Spec.Paused = paused
+					require.NoError(t, c.Update(ctx, w))
+				}
+				require.NoError(t, reconcileOnce(r, ctrl.Request{NamespacedName: key}))
+				require.NoError(t, c.Get(ctx, key, w))
+				require.Equal(t, rev, w.Status.ObservedRevision)
+				require.Equal(t, paused, mustCondition(w.Status.Conditions, "Paused").Status == metav1.ConditionTrue)
+			}
+			reconcile(true)
+			require.Zero(t, c.createCalls)
+			require.Equal(t, modelv1alpha1.ModelWarmupPending, w.Status.Phase)
+			require.Equal(t, metav1.ConditionFalse, mustCondition(w.Status.Conditions, "Progressing").Status)
+			reconcile(false)
+			reconcile(true)
+			require.EqualValues(t, 1, w.Status.ActiveNodes)
+			var jobs batchv1.JobList
+			require.NoError(t, c.List(ctx, &jobs))
+			require.Len(t, jobs.Items, 1)
+			job := &jobs.Items[0]
+			job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+			require.NoError(t, c.Status().Update(ctx, job))
+			reconcile(true)
+			require.EqualValues(t, 1, w.Status.SucceededNodes)
+			require.Zero(t, w.Status.ActiveNodes)
+			require.Equal(t, 1, c.createCalls)
+			reconcile(false)
+			require.EqualValues(t, 1, w.Status.SucceededNodes)
+			require.EqualValues(t, 1, w.Status.ActiveNodes)
+			require.Equal(t, 2, c.createCalls)
+		})
+	}
+}
+
 func TestReconcileReportsCreatedJobsWithoutRelisting(t *testing.T) {
 	warmup, namespace, nodes, scheme := reconcileTestObjects(t, 1)
 	counting := newCountingModelWarmupClient(scheme, warmup, namespace, nodes)

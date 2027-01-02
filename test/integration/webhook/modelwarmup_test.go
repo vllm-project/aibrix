@@ -237,9 +237,14 @@ var _ = ginkgo.Describe("ModelWarmup admission", func() {
 		gomega.Expect(k8sClient.Status().Update(ctx, latest)).To(gomega.Succeed())
 	})
 
-	ginkgo.It("rejects every spec update", func() {
+	ginkgo.It("allows only paused to change in the spec", func() {
 		warmup := newWarmup("immutable-update")
 		gomega.Expect(k8sClient.Create(ctx, warmup)).To(gomega.Succeed())
+		warmup.Spec.Paused = true
+		gomega.Expect(k8sClient.Update(ctx, warmup)).To(gomega.Succeed())
+		gomega.Expect(warmup.Spec.Paused).To(gomega.BeTrue())
+
+		warmup.Spec.Paused = false
 		warmup.Spec.ImagePreload.Images[0].Args = []string{"-c", "exit 0"}
 		warmup.Spec.ImagePreload.Images[0].ImagePullPolicy = corev1.PullAlways
 		gomega.Expect(k8sClient.Update(ctx, warmup)).To(gomega.HaveOccurred())

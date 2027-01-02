@@ -141,6 +141,20 @@ func TestContinuousPlanSchedulesBoundedRetries(t *testing.T) {
 	failedAt := time.Unix(1000, 0)
 	policies := warmupPolicies{parallelism: 1, continuousRetryLimit: 2, continuousRetryIntervalSeconds: 300}
 
+	t.Run("pause preserves the failed attempt until resume", func(t *testing.T) {
+		w := warmup.DeepCopy()
+		jobs := []batchv1.Job{continuousTestJob(w, "node-a", "uid-a", "revision", 1, batchv1.JobFailed, failedAt)}
+		now := failedAt.Add(time.Hour)
+		w.Spec.Paused = true
+		plan := buildContinuousPlan(w, "revision", targets, jobs, policies, now)
+		require.Empty(t, plan.Create)
+		require.Empty(t, plan.DeleteBeforeCreate)
+		require.Zero(t, plan.RetryAfter)
+		w.Spec.Paused = false
+		plan = buildContinuousPlan(w, "revision", targets, jobs, policies, now)
+		require.Len(t, plan.Create, 1)
+		require.EqualValues(t, 2, plan.Create[0].Attempt)
+	})
 	t.Run("waits until retry deadline", func(t *testing.T) {
 		failed := continuousTestJob(warmup, "node-a", "uid-a", "revision", 1, batchv1.JobFailed, failedAt)
 		plan := buildContinuousPlan(warmup, "revision", targets, []batchv1.Job{failed}, policies, failedAt.Add(100*time.Second))

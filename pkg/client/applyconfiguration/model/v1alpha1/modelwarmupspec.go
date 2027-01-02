@@ -25,6 +25,7 @@ import (
 // with apply.
 type ModelWarmupSpecApplyConfiguration struct {
 	Mode         *v1alpha1.ModelWarmupMode                  `json:"mode,omitempty"`
+	Paused       *bool                                      `json:"paused,omitempty"`
 	Targets      []ModelWarmupTargetApplyConfiguration      `json:"targets,omitempty"`
 	ImagePreload *ModelWarmupImagePreloadApplyConfiguration `json:"imagePreload,omitempty"`
 	Custom       *ModelWarmupCustomActionApplyConfiguration `json:"custom,omitempty"`
@@ -42,6 +43,14 @@ func ModelWarmupSpec() *ModelWarmupSpecApplyConfiguration {
 // If called multiple times, the Mode field is set to the value of the last call.
 func (b *ModelWarmupSpecApplyConfiguration) WithMode(value v1alpha1.ModelWarmupMode) *ModelWarmupSpecApplyConfiguration {
 	b.Mode = &value
+	return b
+}
+
+// WithPaused sets the Paused field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Paused field is set to the value of the last call.
+func (b *ModelWarmupSpecApplyConfiguration) WithPaused(value bool) *ModelWarmupSpecApplyConfiguration {
+	b.Paused = &value
 	return b
 }
 

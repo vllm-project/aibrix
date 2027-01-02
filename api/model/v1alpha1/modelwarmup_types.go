@@ -57,6 +57,11 @@ type ModelWarmupSpec struct {
 	// +optional
 	Mode ModelWarmupMode `json:"mode,omitempty"`
 
+	// Paused stops new Jobs, including Continuous retries. Existing Jobs may
+	// still create Pods. Set to false to resume under the original policies.
+	// +optional
+	Paused bool `json:"paused,omitempty"`
+
 	// Targets declares explicit node names and label selectors. The controller
 	// resolves and deduplicates their union.
 	// +kubebuilder:validation:MinItems=1

@@ -2257,6 +2257,8 @@ spec:
                 type: object
               mode:
                 type: string
+              paused:
+                type: boolean
               policies:
                 properties:
                   continuousRetryIntervalSeconds:
