@@ -9,6 +9,8 @@ For speech and multimodal chat, see [SGLang-Omni](../sglang-omni/).
 | [Qwen-Image-Edit](qwen-image-edit.yaml) | `qwen-image-edit` | [Edit an image](../multimodality/#edit-an-image) |
 | [Wan2.1 T2V](wan2.1-t2v-1.3b.yaml) | `wan21-t2v-13b` | [Generate a video](#generate-a-video) |
 
+To scale independent Wan video servers on their queue depth, see the [KPA example](autoscaling/).
+
 ## Deploy one model
 
 Follow the [Gateway setup](../multimodality/#compare-direct-and-gateway-requests).
