@@ -122,6 +122,14 @@ Set ``AUTH_MODE`` to choose how users sign in.
      - Use an external identity provider. ``OIDC_CLIENT_SECRET`` is required
        when the provider or signing algorithm requires it.
 
+The Console does not start in ``basic`` mode when ``BASIC_USERNAME`` or
+``BASIC_PASSWORD`` is empty.
+
+In ``oidc`` mode, users listed in ``OIDC_ADMIN_EMAILS`` or in a group listed in
+``OIDC_ADMIN_GROUPS`` are admins. Other users are viewers. Viewers can read,
+upload files, create batch jobs, cancel their own jobs and use the playground.
+All other changes need the admin role.
+
 Example OIDC configuration:
 
 .. code-block:: bash

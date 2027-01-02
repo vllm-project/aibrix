@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"time"
 
@@ -154,6 +155,11 @@ func NewAuthMiddleware(cfg AuthConfig) (*AuthMiddleware, error) {
 		return nil, fmt.Errorf("auth: SessionSecret must be set")
 	}
 
+	// Unset credentials would match a login request that leaves both fields empty.
+	if cfg.Mode == authModeBasic && (cfg.BasicUsername == "" || cfg.BasicPassword == "") {
+		return nil, fmt.Errorf("auth: basic mode requires BASIC_USERNAME and BASIC_PASSWORD")
+	}
+
 	a := &AuthMiddleware{config: cfg}
 
 	if cfg.Mode == authModeOIDC {
@@ -244,7 +250,33 @@ func isPublicPath(path string) bool {
 	return false
 }
 
-// Handler wraps an http.Handler with authentication.
+// canAccess reports whether a role may send the request. Admins may send any
+// request. Other roles may read, and may make only the changes listed here, so
+// a new write route needs the admin role until it is added.
+func canAccess(role, method, urlPath string) bool {
+	if strings.EqualFold(strings.TrimSpace(role), roleAdmin) {
+		return true
+	}
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	case http.MethodPost:
+	default:
+		return false
+	}
+	switch urlPath {
+	case "/api/v1/auth/logout",
+		"/api/v1/files/upload",
+		"/api/v1/jobs",
+		"/api/v1/playground/chat/completions":
+		return true
+	}
+	// The job handler checks that the caller owns the job.
+	ok, err := path.Match("/api/v1/jobs/*/cancel", urlPath)
+	return err == nil && ok
+}
+
+// Handler wraps an http.Handler with authentication and the role check.
 func (a *AuthMiddleware) Handler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isPublicPath(r.URL.Path) {
@@ -270,6 +302,10 @@ func (a *AuthMiddleware) Handler(next http.Handler) http.Handler {
 				return
 			}
 			user := sp.User
+			if !canAccess(user.Role, r.Method, r.URL.Path) {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin role is required"})
+				return
+			}
 			ctx := context.WithValue(r.Context(), UserContextKey, &user)
 			if sp.IDToken != "" {
 				ctx = context.WithValue(ctx, IDTokenContextKey, sp.IDToken)
