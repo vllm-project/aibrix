@@ -25,6 +25,9 @@ spec:
         - --health-probe-bind-address=:8081
         - --metrics-bind-address=:8080
         - --enable-runtime-sidecar
+        {{- if not .Values.webhook.enable }}
+        - --disable-webhook
+        {{- end }}
         command:
         - /manager
         env:
@@ -42,10 +45,12 @@ spec:
         image: {{ .Values.controllerManager.container.image.repository }}:{{ .Values.controllerManager.container.image.tag }}
         imagePullPolicy: {{ .Values.controllerManager.container.image.imagePullPolicy }}
         name: manager
+        {{- if .Values.webhook.enable }}
         ports:
         - containerPort: 9443
           name: webhook-server
           protocol: TCP
+        {{- end }}
         resources: {{ toYaml .Values.controllerManager.container.resources | nindent 10 }}
         livenessProbe:
           {{- toYaml .Values.controllerManager.container.probes.liveness | nindent 12 }}
@@ -56,19 +61,23 @@ spec:
           capabilities:
             drop:
             - ALL
+        {{- if .Values.webhook.enable }}
         volumeMounts:
         - mountPath: /tmp/k8s-webhook-server/serving-certs
           name: cert
           readOnly: true
+        {{- end }}
       securityContext:
         runAsNonRoot: true
       serviceAccountName: {{ include "aibrix.controllerManager.serviceAccountName" . }}
       terminationGracePeriodSeconds: 10
+      {{- if .Values.webhook.enable }}
       volumes:
       - name: cert
         secret:
           defaultMode: 420
           secretName: aibrix-webhook-server-cert
+      {{- end }}
       {{- with .Values.controllerManager.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
