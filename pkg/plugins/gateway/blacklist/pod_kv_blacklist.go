@@ -21,6 +21,8 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
+
+	"github.com/vllm-project/aibrix/pkg/constants"
 )
 
 const (
@@ -51,49 +53,21 @@ func (b *PodBlacklist) FilterIgnoringKV(pods []*v1.Pod) []*v1.Pod {
 	})
 }
 
-type kvSample struct {
-	pod       *v1.Pod
-	usage     float64
-	until     time.Time
-	highUntil time.Time // Only readings above 90% can extend this deadline.
-}
-
-// Any model above 90% can start an exclusion. Once started, every fresh
-// sample above 80% can keep it alive, even if the hottest sample expires first.
 func (b *PodBlacklist) sweepKVCache(src PodSource, usage KVUsageFunc) {
 	defer b.publishExcludedPods()
-	byPod := make(map[string]kvSample)
-	now := time.Now()
 	for _, model := range src.ListModels() {
 		list, err := src.ListPodsByModel(model)
 		if err != nil || list == nil {
 			continue
 		}
 		for _, pod := range b.metricSweepPods(list) {
-			value, until := usage(pod, model)
-			if !now.Before(until) || !(value >= 0 && value <= 1) {
+			// The same pod can appear under adapters. Read its base model once.
+			if base, ok := constants.ModelNameFromMetadata(pod.Labels, pod.Annotations); !ok || model != base {
 				continue
 			}
-			key := string(pod.UID)
-			if key == "" {
-				key = PodKey(pod)
-			}
-			s := byPod[key]
-			if value > kvPressureThreshold && until.After(s.highUntil) {
-				s.highUntil = until
-			}
-			// Once any model is above 80%, only those readings count toward expiry.
-			holds, held := value > kvRecoveryThreshold, s.usage > kvRecoveryThreshold
-			if (holds && !held) || (holds == held && until.After(s.until)) {
-				s.until = until
-			}
-			s.pod = pod
-			s.usage = max(value, s.usage)
-			byPod[key] = s
+			value, until := usage(pod, model)
+			b.RecordKVUsage(pod, value, until)
 		}
-	}
-	for _, s := range byPod {
-		b.recordKVUsage(s)
 	}
 	b.expireKVExclusions(time.Now())
 }
@@ -101,19 +75,14 @@ func (b *PodBlacklist) sweepKVCache(src PodSource, usage KVUsageFunc) {
 // RecordKVUsage updates only the KV exclusion from one fresh sample. Excluded
 // pods keep being scraped, so a later sweep can observe their recovery.
 func (b *PodBlacklist) RecordKVUsage(pod *v1.Pod, usage float64, validUntil time.Time) {
-	b.recordKVUsage(kvSample{pod, usage, validUntil, validUntil})
-}
-
-func (b *PodBlacklist) recordKVUsage(s kvSample) {
-	pod, usage := s.pod, s.usage
 	if !Enabled || pod == nil || !loadScored(pod) || !(usage >= 0 && usage <= 1) {
 		return
 	}
 	now := time.Now()
-	if !now.Before(s.until) {
+	if !now.Before(validUntil) {
 		return
 	}
-	high := usage > kvPressureThreshold && now.Before(s.highUntil)
+	high := usage > kvPressureThreshold
 	key := PodKey(pod)
 	var entry any
 	if high {
@@ -135,7 +104,7 @@ func (b *PodBlacklist) recordKVUsage(s kvSample) {
 		if !high && until.IsZero() {
 			return
 		}
-		if usage > kvRecoveryThreshold && until.Equal(s.until) {
+		if usage > kvRecoveryThreshold && until.Equal(validUntil) {
 			return
 		}
 	} else if !high || (uid != "" && b.LookupPod == nil) {
@@ -147,7 +116,7 @@ func (b *PodBlacklist) recordKVUsage(s kvSample) {
 	wasExcluded := now.Before(state.kvExcludedUntil)
 	excluded := high || (wasExcluded && usage > kvRecoveryThreshold)
 	if excluded {
-		state.kvExcludedUntil = s.until
+		state.kvExcludedUntil = validUntil
 		state.lastUpdated = now
 	} else {
 		state.kvExcludedUntil = time.Time{}

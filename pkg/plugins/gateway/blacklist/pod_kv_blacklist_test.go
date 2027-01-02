@@ -25,6 +25,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
+
+	"github.com/vllm-project/aibrix/pkg/constants"
 )
 
 func TestKVCacheExclusion(t *testing.T) {
@@ -111,43 +113,29 @@ func TestKVCacheExclusionExpires(t *testing.T) {
 	require.True(t, b.Allow(pod))
 }
 
-func TestKVCacheSweepSharedPod(t *testing.T) {
+func TestKVCacheSweepReadsOnlyBaseModel(t *testing.T) {
 	var b PodBlacklist
 	pod := blacklistTestPod("1")
+	pod.Annotations = map[string]string{constants.ModelLabelName: "base"}
 	src := fakePods{"adapter": {pod}, "base": {pod}}
-	now := time.Now()
-	until := now.Add(time.Minute)
-	adapter, base := .96, .80
-	read := func(_ *v1.Pod, model string) (float64, time.Time) {
-		if model == "adapter" {
-			return adapter, until
-		}
-		return base, until.Add(time.Minute)
+	until := time.Now().Add(time.Minute)
+	var reads []string
+	sweep := func(value float64, expiry time.Time) {
+		reads = nil
+		b.sweepKVCache(src, func(_ *v1.Pod, model string) (float64, time.Time) {
+			reads = append(reads, model)
+			return value, expiry
+		})
+		require.Equal(t, []string{"base"}, reads)
 	}
 
-	b.sweepKVCache(src, read)
+	sweep(.95, time.Now().Add(-time.Second))
+	sweep(1.1, until)
+	require.True(t, b.Allow(pod), "stale and invalid samples must not exclude a pod")
+	sweep(.95, until)
 	require.True(t, b.IsBlacklisted(pod))
-	assert.Equal(t, until, failureStateFor(t, &b, pod).kvExcludedUntil,
-		"the healthy model cannot extend or lift the other model's exclusion")
-	base = .85
-	b.sweepKVCache(src, read)
-	assert.Equal(t, until.Add(time.Minute), failureStateFor(t, &b, pod).kvExcludedUntil,
-		"the 85% reading must keep the exclusion alive after the 96% reading expires")
-	base = .91
-	b.sweepKVCache(src, read)
-	assert.Equal(t, until.Add(time.Minute), failureStateFor(t, &b, pod).kvExcludedUntil)
-	adapter, base = .80, .80
-	b.sweepKVCache(src, read)
-	assert.True(t, b.Allow(pod))
-
-	// The high reading expired between collecting and applying the samples.
-	b.recordKVUsage(kvSample{pod: pod, usage: .96, highUntil: now, until: until})
-	assert.True(t, b.Allow(pod), "a fresh 85% reading cannot start a new exclusion")
-
-	until = now.Add(-time.Second)
-	adapter, base = .97, 1.1
-	b.sweepKVCache(src, read)
-	assert.True(t, b.Allow(pod), "stale and invalid samples must not exclude a pod")
+	sweep(.80, until)
+	require.True(t, b.Allow(pod))
 }
 
 type kvSnapshot struct {
@@ -160,6 +148,8 @@ func (s kvSnapshot) GetPod(_, _ string) (*v1.Pod, error) { return s.current, nil
 func TestKVCacheSweepPodReplacement(t *testing.T) {
 	old := blacklistTestPodWithUID("1", "old")
 	next := blacklistTestPodWithUID("1", "new")
+	old.Labels = map[string]string{constants.ModelLabelName: "model"}
+	next.Labels = map[string]string{constants.ModelLabelName: "model"}
 	until := time.Now().Add(time.Minute)
 	for _, usage := range []float64{.10, .85, .95} {
 		var b PodBlacklist
@@ -185,6 +175,8 @@ func TestKVCacheSweepPodReplacement(t *testing.T) {
 func TestKVCacheSweepPreservesSnapshot(t *testing.T) {
 	var b PodBlacklist
 	dead, ready := blacklistTestPod("1"), blacklistTestPod("2")
+	dead.Labels = map[string]string{constants.ModelLabelName: "model"}
+	ready.Labels = map[string]string{constants.ModelLabelName: "model"}
 	failDead(&b, dead, podProbeFailureIterations)
 	src := fakePods{"model": {dead, ready}}
 	b.sweepKVCache(src, func(p *v1.Pod, _ string) (float64, time.Time) {

@@ -192,7 +192,7 @@ flowchart TD
 
 Every 100 ms, the KV sweep reads the cached routable pod snapshot and timestamped GPU KV metrics. It runs independently of the load-outlier sweep. Both sweeps use the same eligibility rules and skip dedicated prefill, decode and encode pods.
 
-A fresh reading **above 90%** for any model on a pod excludes that pod. It is readmitted only when all valid readings are **at or below 80%**, so a pod hovering around one value does not move in and out of routing on each sweep. For a shared pod, an 85% reading can keep an existing exclusion active after a 95% reading expires. It cannot start a new exclusion. The sweep clears only the KV exclusion and logs both transitions.
+The sweep reads KV usage only for the pod's base model, identified by the `model.aibrix.ai/name` label or annotation. A fresh reading **above 90%** excludes the pod. A reading **at or below 80%** clears the KV exclusion. A reading between those thresholds can maintain an existing exclusion. The sweep logs both transitions and leaves other exclusions in place.
 
 KV pressure is the exclusion routing gives up first: when a request's pods are over the exclusion cap or all excluded, or leave the PD router no RoleSet, the KV exclusions are ignored and the others still apply (section 2). A failing response from a pod under KV pressure therefore still counts against it (section 5).
 
