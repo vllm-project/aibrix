@@ -39,6 +39,9 @@ Inference engines
 - **vLLM on Hygon HCU** serves models on Hygon HCUs managed by HAMi.
   See the `Hygon HCU (HAMi) sample <https://github.com/vllm-project/aibrix/tree/main/samples/vllm-hygon>`__,
   which also compares prefix-cache routing with direct Service access.
+- **SGLang on Hygon HCU** serves DeepSeek-V4-Flash on two Hygon BW1000 nodes managed by HAMi.
+  The `prefill/decode disaggregation sample <https://github.com/vllm-project/aibrix/tree/main/samples/disaggregation/sglang/hygon>`__
+  uses the AIBrix gateway for routing and Mooncake for cross-node KV cache transfer.
 - **xDiT** serves image and video generation models using a patched xDiT build.
   See the `xDiT deployment sample <https://github.com/vllm-project/aibrix/tree/main/samples/multimodality/xDiT>`__.
 
