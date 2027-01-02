@@ -18,6 +18,7 @@ package blacklist
 
 import (
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -28,18 +29,45 @@ import (
 	"github.com/vllm-project/aibrix/pkg/types"
 )
 
-func TestMeanStdDev(t *testing.T) {
-	mean, stddev := meanStdDev([]float64{20, 25, 100})
-	assert.InDelta(t, 48.333, mean, 0.01)
-	assert.InDelta(t, 36.591, stddev, 0.01)
+// meanStdDev returns the population mean and standard deviation of values.
+func meanStdDev(values []float64) (mean, stddev float64) {
+	n := float64(len(values))
+	if n == 0 {
+		return 0, 0
+	}
+	var sum float64
+	for _, v := range values {
+		sum += v
+	}
+	mean = sum / n
 
-	mean, stddev = meanStdDev([]float64{5, 5, 5})
-	assert.Equal(t, 5.0, mean)
-	assert.Equal(t, 0.0, stddev)
+	var variance float64
+	for _, v := range values {
+		d := v - mean
+		variance += d * d
+	}
+	variance /= n
+	return mean, math.Sqrt(variance)
+}
 
-	mean, stddev = meanStdDev(nil)
-	assert.Equal(t, 0.0, mean)
-	assert.Equal(t, 0.0, stddev)
+func TestLoadStatsMatchesLeaveOneOut(t *testing.T) {
+	fleet := make([]float64, 256)
+	for i := range fleet {
+		fleet[i] = float64(i * i % 83)
+	}
+	for _, loads := range [][]float64{
+		{20, 25, 100}, {5, 5, 5}, {0, 0, 16}, {0, 20, 30},
+		{1e9, 1e9 + 1, 1e9 + 2, 1e9 + 100}, fleet,
+	} {
+		stats := summarizeLoads(loads)
+		for i, load := range loads {
+			peers := append(append([]float64{}, loads[:i]...), loads[i+1:]...)
+			wantMean, wantStdDev := meanStdDev(peers)
+			mean, stddev := stats.without(load)
+			require.InDelta(t, wantMean, mean, 1e-9)
+			require.InDelta(t, wantStdDev, stddev, 1e-9)
+		}
+	}
 }
 
 // loadTable maps "model/pod" to a pod's engine running+waiting request count. A pod

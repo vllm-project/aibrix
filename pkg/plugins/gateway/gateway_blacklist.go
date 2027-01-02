@@ -131,18 +131,14 @@ func (s *Server) recordPodResponse(st *processState) {
 	s.podBlacklist.RecordResponse(st.routerCtx.TargetPod(), code)
 }
 
-// getGlobalRunningRequestsByPod is the live cross-gateway running-request count of
-// pod (a Redis read when Redis is configured), 0 when the cache does not know the
-// pod. It is for background surfaces such as the un-blacklist log line, not the
-// request path.
+// getGlobalRunningRequestsByPod is the approximate cross-gateway running-request
+// count of pod, read from memory only; 0 when the cache keeps no such count for it.
 func (s *Server) getGlobalRunningRequestsByPod(pod *v1.Pod) float64 {
-	if pod == nil {
+	provider, ok := s.cache.(cache.PodApproxRunningRequestsProvider)
+	if !ok || pod == nil {
 		return 0
 	}
-	count, err := s.cache.GetPodRunningRequests(pod.Name, pod.Namespace)
-	if err != nil {
-		return 0
-	}
+	count, _ := provider.GetPodRunningRequestsApprox(pod)
 	return float64(count)
 }
 
@@ -166,9 +162,9 @@ func (s *Server) podEngineTotal(pod *v1.Pod) float64 {
 }
 
 // logPodUnBlacklisted logs a pod's load-outlier un-blacklist transition together with
-// the live cross-gateway running-request count and the engine's running+waiting queue
-// depth, so an operator investigating why a pod tripped and recovered doesn't have to
-// separately correlate them.
+// the approximate cross-gateway running-request count and the engine's running+waiting
+// queue depth, so an operator investigating why a pod tripped and recovered doesn't have
+// to separately correlate them.
 func (s *Server) logPodUnBlacklisted(pod *v1.Pod) {
 	if pod == nil {
 		return
@@ -419,20 +415,36 @@ func (s *Server) logAllPodsBlacklisted(routeCtx *types.RoutingContext, readyPods
 		"reasons", s.podBlacklist.BlacklistReasons(readyPods), "suppressedSinceLast", suppressed)
 }
 
-// podEngineQueueDepth returns pod's real backend load for model: the engine's own
-// num_requests_running + num_requests_waiting, i.e. requests the engine has
-// actually admitted into a batch plus those still queued behind it. ok is false when
-// the cache has no value for either metric (a pod added after the last scrape, or one
-// whose scrape is failing): such a pod is unmeasured, not idle, and the load sweep
-// leaves it out instead of scoring it, or its peers, as load 0.
-func (s *Server) podEngineQueueDepth(pod *v1.Pod, model string) (load float64, ok bool) {
-	running, err := s.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, model, metrics.NumRequestsRunning)
-	if err != nil {
+// podEngineQueueDepth needs both running and waiting counts. A stale or
+// incomplete pair is unmeasured and must not contribute to the peer baseline.
+func (s *Server) podEngineQueueDepth(pod *v1.Pod, model string) (float64, bool) {
+	if pod == nil {
 		return 0, false
 	}
-	waiting, err := s.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, model, metrics.NumRequestsWaiting)
-	if err != nil {
-		return 0, false
+	records, timestamped := s.cache.(cache.MetricRecordCache)
+	now := time.Now()
+	var load float64
+	for _, name := range [...]string{metrics.NumRequestsRunning, metrics.NumRequestsWaiting} {
+		var value metrics.MetricValue
+		if timestamped {
+			record, err := records.GetMetricRecordByPodModel(pod.Name, pod.Namespace, model, name)
+			if err != nil || record.Timestamp.IsZero() || now.Sub(record.Timestamp) > cache.RoutingMetricStaleThreshold() {
+				return 0, false
+			}
+			value = record.Value
+		} else {
+			// Preserve existing behavior for value-only cache adapters.
+			var err error
+			value, err = s.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, model, name)
+			if err != nil {
+				return 0, false
+			}
+		}
+		n, ok := metrics.NumericValue(value)
+		if !ok || n < 0 {
+			return 0, false
+		}
+		load += n
 	}
-	return running.GetSimpleValue() + waiting.GetSimpleValue(), true
+	return load, true
 }

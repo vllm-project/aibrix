@@ -770,7 +770,7 @@ The gateway plugins feature built-in support for distributed tracing via OpenTel
 
 | Variable | Type | Default | Description | Source |
 |---|---|---|---|---|
-| `AIBRIX_ROUTING_METRIC_STALE_THRESHOLD_MS` | int (milliseconds) | `max(5000, 3 * refresh_ms, fetch_timeout_ms + refresh_ms)` | Maximum age of a successfully collected KV metric. Uses the initialized collection refresh interval and fetch timeout (defaults: 1000 ms and 5000 ms, yielding 6000 ms). Positive values override the default; zero, negative, malformed or overflowing values use the default. Read at gateway startup. Environment-only; no model config profile override. | [metric_record.go](../../cache/metric_record.go), [kv_freshness.go](algorithms/routeutil/kv_freshness.go) |
+| `AIBRIX_ROUTING_METRIC_STALE_THRESHOLD_MS` | int (milliseconds) | `max(5000, 3 * refresh_ms, fetch_timeout_ms + refresh_ms)` | Maximum age of a successfully collected KV metric or a queue count used by the blacklist load-outlier sweep. Uses the initialized collection refresh interval and fetch timeout (defaults: 1000 ms and 5000 ms, yielding 6000 ms). Positive values override the default; zero, negative, malformed or overflowing values use the default. Read at gateway startup. Environment-only; no model config profile override. | [metric_record.go](../../cache/metric_record.go), [kv_freshness.go](algorithms/routeutil/kv_freshness.go) |
 
 For example, set `AIBRIX_ROUTING_METRIC_STALE_THRESHOLD_MS=15000` to accept KV
 samples up to 15 seconds old. Age equal to the threshold is accepted. The age
@@ -792,7 +792,11 @@ score, preferring a fresh or never-reporting peer when load-balance routes alone
 If all candidates are unavailable, the existing tie-break/fallback still routes.
 In a multi-strategy blend `+Inf` is a penalty rather than a hard exclusion. Missing
 GPU KV usage remains neutral to preserve support for engines without the metric.
-Independent `pd` scoring and other metric consumers are outside this change.
+The blacklist load-outlier sweep checks the age of both running and waiting
+request counts. If either count is stale or missing, the pod is omitted from
+the peer baseline and cannot be flagged by that model on this sweep. Cache
+adapters that only expose values retain their previous behavior.
+Independent `pd` scoring is unchanged.
 
 The default is a minimum allowance for a slow successful fetch, not a fleet-wide
 collection deadline. With many pods, bounded worker/queue capacity and backoff

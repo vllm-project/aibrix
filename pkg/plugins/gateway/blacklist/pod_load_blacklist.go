@@ -18,18 +18,20 @@ package blacklist
 
 import (
 	"math"
+	"slices"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 
+	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 )
 
 const (
 	// loadOutlierCheckInterval is how often each model's replica set is
 	// re-scored for load outliers (see StartLoadOutlierSweep).
-	loadOutlierCheckInterval = 30 * time.Second
+	loadOutlierCheckInterval = 5 * time.Second
 	// loadOutlierStdDevThreshold is how many standard deviations above the
 	// mean a pod's running+waiting engine request count must be, among its
 	// model's replicas, to be excluded from routing as an outlier.
@@ -71,6 +73,18 @@ var loadOutlierMinGap = float64(utils.LoadEnvInt("AIBRIX_LOAD_OUTLIER_MIN_GAP", 
 // it would drag its peers' mean down, and a pod that is serving the traffic would
 // look like an outlier next to replicas that have simply not been measured yet.
 type QueueDepthFunc func(pod *v1.Pod, model string) (load float64, ok bool)
+
+// The cached routable snapshot is shared with concurrent requests. Clone the
+// slice before applying the in-place role and quarantine filters.
+func (b *PodBlacklist) metricSweepPods(list types.PodList) []*v1.Pod {
+	var pods []*v1.Pod
+	if snapshot, ok := list.(*utils.PodArray); ok {
+		pods = slices.Clone(snapshot.Routable().All())
+	} else {
+		pods = utils.FilterRoutablePods(list.All())
+	}
+	return b.withoutQuarantined(withoutLoadUnscored(pods))
+}
 
 // StartLoadOutlierSweep starts a background goroutine that every
 // loadOutlierCheckInterval scores each model's ready replicas by their
@@ -180,7 +194,7 @@ func (b *PodBlacklist) sweepLoadOutliers(src PodSource, depth QueueDepthFunc, on
 		// gets no verdict, and its load neither skews the mean and stddev the
 		// other pods are scored against nor counts toward loadOutlierMinPods. The
 		// same holds for a prefill, decode or encode pod (loadScored).
-		pods := b.withoutQuarantined(withoutLoadUnscored(utils.FilterRoutablePods(podsArr.All())))
+		pods := b.metricSweepPods(podsArr)
 
 		if len(pods) < loadOutlierMinPods {
 			// Too few replicas for mean/stddev to mean anything -- from this
@@ -223,15 +237,9 @@ func (b *PodBlacklist) sweepLoadOutliers(src PodSource, depth QueueDepthFunc, on
 		// extreme the outlier is (with n pods total, a point can never be
 		// more than sqrt(n-1) population-stddev from a mean that includes
 		// it -- for n=3 that cap is ~1.41, always below this threshold).
-		others := make([]float64, 0, len(loads)-1)
+		stats := summarizeLoads(loads)
 		for i := range pods {
-			others = others[:0]
-			for j, l := range loads {
-				if j != i {
-					others = append(others, l)
-				}
-			}
-			mean, stddev := meanStdDev(others)
+			mean, stddev := stats.without(loads[i])
 			gap := loads[i] - mean
 			// Both conditions must hold -- see loadOutlierMinGap for why
 			// the stddev-scaled threshold alone is unreliable at small
@@ -309,23 +317,27 @@ func (b *PodBlacklist) withoutQuarantined(pods []*v1.Pod) []*v1.Pod {
 	return kept
 }
 
-// meanStdDev returns the population mean and standard deviation of values.
-func meanStdDev(values []float64) (mean, stddev float64) {
-	n := float64(len(values))
-	if n == 0 {
-		return 0, 0
-	}
-	var sum float64
-	for _, v := range values {
-		sum += v
-	}
-	mean = sum / n
+// Center the queue depths before squaring so a large common baseline does
+// not drown out small differences. Each candidate then costs O(1) to remove.
+type loadStats struct {
+	offset, sum, squares, peers float64
+}
 
-	var variance float64
-	for _, v := range values {
-		d := v - mean
-		variance += d * d
+func summarizeLoads(loads []float64) loadStats {
+	stats := loadStats{offset: slices.Min(loads), peers: float64(len(loads) - 1)}
+	for _, load := range loads {
+		d := load - stats.offset
+		stats.sum += d
+		stats.squares += d * d
 	}
-	variance /= n
-	return mean, math.Sqrt(variance)
+	return stats
+}
+
+func (s loadStats) without(load float64) (mean, stddev float64) {
+	d := load - s.offset
+	sum := s.sum - d
+	squares := s.squares - d*d
+	// Clamp small negative roundoff for identical peers.
+	variance := max(0, s.peers*squares-sum*sum) / (s.peers * s.peers)
+	return s.offset + sum/s.peers, math.Sqrt(variance)
 }

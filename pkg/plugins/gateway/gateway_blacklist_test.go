@@ -130,7 +130,7 @@ func TestLogPodUnBlacklisted_NamesPodAddrModelAndTotals(t *testing.T) {
 	pod := blacklistTestPod("3")
 	pod.Labels = map[string]string{constants.ModelLabelName: "test-model", constants.ModelLabelPort: "8000"}
 	mc := new(MockCache)
-	mc.On("GetPodRunningRequests", "3", "ns").Return(int64(4), nil)
+	mc.On("GetPodRunningRequestsApprox", pod).Return(int64(4), true)
 	engineQueueMock(mc, pod, []string{"test-model"}, []float64{7}, []float64{3})
 	server := &Server{cache: mc}
 
@@ -212,6 +212,36 @@ func TestPodEngineQueueDepth_ReadsPodModelScopedMetric(t *testing.T) {
 	// pod-only accessor genuinely does not have this metric.
 	_, err := store.GetMetricValueByPod(pod.Name, pod.Namespace, metrics.NumRequestsRunning)
 	assert.Error(t, err, "num_requests_running is pod+model scoped and must not be visible via the pod-only accessor")
+}
+
+type queueRecordCache struct {
+	*cache.Store
+	records map[string]cache.MetricRecord
+}
+
+func (c *queueRecordCache) GetMetricRecordByPodModel(_, _, _, name string) (cache.MetricRecord, error) {
+	return c.records[name], nil
+}
+
+func TestPodEngineQueueDepthRequiresTwoFreshCounts(t *testing.T) {
+	pod := blacklistTestPod("1")
+	now := time.Now()
+	fresh := cache.MetricRecord{Value: &metrics.SimpleMetricValue{Value: 5}, Timestamp: now}
+	c := &queueRecordCache{records: map[string]cache.MetricRecord{}}
+	s := &Server{cache: c}
+	for _, name := range []string{metrics.NumRequestsRunning, metrics.NumRequestsWaiting} {
+		c.records[metrics.NumRequestsRunning], c.records[metrics.NumRequestsWaiting] = fresh, fresh
+		for _, bad := range []cache.MetricRecord{
+			{Value: fresh.Value, Timestamp: now.Add(-cache.RoutingMetricStaleThreshold() - time.Second)},
+			{Value: fresh.Value},
+			{Value: &metrics.SimpleMetricValue{Value: -1}, Timestamp: now},
+			{Timestamp: now},
+		} {
+			c.records[name] = bad
+			_, ok := s.podEngineQueueDepth(pod, "m")
+			require.False(t, ok, "invalid %s must invalidate the pair", name)
+		}
+	}
 }
 
 // A missing metric is an unmeasured pod, not an idle one: the load sweep leaves it out
