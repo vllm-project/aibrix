@@ -14,3 +14,7 @@ spec:
           env:
             - name: MOCK_DECODE_SECONDS_PER_TOKEN
               value: "0.0005"
+            # Keep random KV pressure from excluding the healthy third pod
+            # in TestPodBlacklistRouting's two-failure scenario.
+            - name: METRICS_OVERRIDES
+              value: '{"kv_cache_usage_perc": 0.5}'
