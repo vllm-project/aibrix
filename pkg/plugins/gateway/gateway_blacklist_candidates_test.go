@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
@@ -915,4 +916,22 @@ func Test_selectTargetPod_PodExcludedAfterTheFilterIsStillAdmitted(t *testing.T)
 	assert.NotEmpty(t, addr)
 	assert.True(t, server.podBlacklist.IsBlacklisted(picked), "the pod is excluded now, and was still routed to")
 	mockCache.AssertExpectations(t)
+}
+
+func TestKVCacheBlacklistRouting(t *testing.T) {
+	f := newCandidateBlacklistFleet(t, 4, 2)
+	until := time.Now().Add(time.Minute)
+	for _, p := range f.pods[:2] {
+		f.server.podBlacklist.RecordKVUsage(p, .91, until)
+	}
+	for i := 0; i < 50; i++ {
+		addr, err := f.route()
+		require.NoError(t, err)
+		require.Contains(t, []string{f.addrOf(2), f.addrOf(3)}, addr)
+	}
+	for _, p := range f.pods[2:] {
+		f.server.podBlacklist.RecordKVUsage(p, .91, until)
+	}
+	_, err := f.route()
+	require.NoError(t, err, "all excluded falls back to normal routing")
 }

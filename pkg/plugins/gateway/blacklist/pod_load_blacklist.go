@@ -18,15 +18,18 @@ package blacklist
 
 import (
 	"math"
+	"slices"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 
+	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 )
 
 const (
+	kvCacheCheckInterval = time.Second
 	// loadOutlierCheckInterval is how often each model's replica set is
 	// re-scored for load outliers (see StartLoadOutlierSweep).
 	loadOutlierCheckInterval = 30 * time.Second
@@ -94,33 +97,58 @@ type QueueDepthFunc func(pod *v1.Pod, model string) (load float64, ok bool)
 // range: unlike the probe sweep's backoff in pod_blacklist.go, there is none
 // here -- the periodic recheck IS the recovery signal.
 func (b *PodBlacklist) StartLoadOutlierSweep(src PodSource, depth QueueDepthFunc, onRecovered func(*v1.Pod), stopCh <-chan struct{}) {
+	startMetricSweep("load outlier", loadOutlierCheckInterval, stopCh, func() {
+		b.sweepLoadOutliers(src, depth, onRecovered)
+	})
+}
+
+// KVUsageFunc reads a cached GPU KV fraction and the sample's original
+// expiry. A zero expiry means the measurement is unavailable.
+type KVUsageFunc func(pod *v1.Pod, model string) (float64, time.Time)
+
+// StartKVCacheSweep checks the cached GPU KV measurements once a second.
+func (b *PodBlacklist) StartKVCacheSweep(src PodSource, usage KVUsageFunc, stopCh <-chan struct{}) {
+	startMetricSweep("KV cache", kvCacheCheckInterval, stopCh, func() {
+		b.sweepKVCache(src, usage)
+	})
+}
+
+// Each policy owns a ticker and a goroutine so a slow sweep cannot delay the other.
+func startMetricSweep(name string, interval time.Duration, stopCh <-chan struct{}, sweep func()) {
 	if !Enabled {
 		return
 	}
-	ticker := time.NewTicker(loadOutlierCheckInterval)
 	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				klog.Errorf("load outlier sweep goroutine panic recovered: %v", r)
-			}
-		}()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
 		for {
 			select {
 			case <-ticker.C:
 				func() {
 					defer func() {
 						if r := recover(); r != nil {
-							klog.Errorf("panic recovered during load outlier sweep: %v", r)
+							klog.Errorf("panic recovered during %s sweep: %v", name, r)
 						}
 					}()
-					b.sweepLoadOutliers(src, depth, onRecovered)
+					sweep()
 				}()
 			case <-stopCh:
-				ticker.Stop()
 				return
 			}
 		}
 	}()
+}
+
+// The cached routable snapshot is shared with concurrent requests. Clone the
+// slice before applying the in-place role and quarantine filters.
+func (b *PodBlacklist) metricSweepPods(list types.PodList) []*v1.Pod {
+	var pods []*v1.Pod
+	if snapshot, ok := list.(*utils.PodArray); ok {
+		pods = slices.Clone(snapshot.Routable().All())
+	} else {
+		pods = utils.FilterRoutablePods(list.All())
+	}
+	return b.withoutQuarantined(withoutLoadUnscored(pods))
 }
 
 // sweepLoadOutliers scores every known model's ready pods and updates each
@@ -180,7 +208,7 @@ func (b *PodBlacklist) sweepLoadOutliers(src PodSource, depth QueueDepthFunc, on
 		// gets no verdict, and its load neither skews the mean and stddev the
 		// other pods are scored against nor counts toward loadOutlierMinPods. The
 		// same holds for a prefill, decode or encode pod (loadScored).
-		pods := b.withoutQuarantined(withoutLoadUnscored(utils.FilterRoutablePods(podsArr.All())))
+		pods := b.metricSweepPods(podsArr)
 
 		if len(pods) < loadOutlierMinPods {
 			// Too few replicas for mean/stddev to mean anything -- from this
@@ -328,4 +356,82 @@ func meanStdDev(values []float64) (mean, stddev float64) {
 	}
 	variance /= n
 	return mean, math.Sqrt(variance)
+}
+
+const kvPressureThreshold = 0.90
+
+// Models can share a pod. Any fresh high sample excludes it, up to the
+// latest expiry among high samples. A healthy model cannot extend that
+// deadline or clear pressure reported by a different model.
+func (b *PodBlacklist) sweepKVCache(src PodSource, usage KVUsageFunc) {
+	defer b.publishExcludedPods()
+	type sample struct {
+		pod   *v1.Pod
+		usage float64
+		until time.Time
+	}
+	byPod := make(map[string]sample)
+	now := time.Now()
+	for _, model := range src.ListModels() {
+		list, err := src.ListPodsByModel(model)
+		if err != nil || list == nil {
+			continue
+		}
+		for _, pod := range b.metricSweepPods(list) {
+			value, until := usage(pod, model)
+			if !now.Before(until) || !(value >= 0 && value <= 1) {
+				continue
+			}
+			key := PodKey(pod)
+			prev := byPod[key]
+			if prev.usage > kvPressureThreshold && (value <= kvPressureThreshold || !until.After(prev.until)) {
+				continue
+			}
+			byPod[key] = sample{pod, value, until}
+		}
+	}
+	for _, s := range byPod {
+		b.RecordKVUsage(s.pod, s.usage, s.until)
+	}
+}
+
+// RecordKVUsage updates only the KV exclusion. Keep scraping busy pods so
+// the next sweep can observe recovery even while routing skips them.
+func (b *PodBlacklist) RecordKVUsage(pod *v1.Pod, usage float64, validUntil time.Time) {
+	if !Enabled || pod == nil || !loadScored(pod) || !(usage >= 0 && usage <= 1) {
+		return
+	}
+	now := time.Now()
+	if !now.Before(validUntil) {
+		return
+	}
+	high := usage > kvPressureThreshold
+	key := PodKey(pod)
+	var entry any
+	if high {
+		entry = b.entry(key)
+	} else {
+		// An ordinary scrape of a healthy pod should not create a breaker.
+		entry, _ = b.pods.Load(key)
+	}
+	state, ok := entry.(*podFailureState)
+	if !ok {
+		return
+	}
+	state.mu.Lock()
+	state.adoptLocked(pod)
+	wasHigh := now.Before(state.kvExcludedUntil)
+	if high {
+		state.kvExcludedUntil = validUntil
+		state.lastUpdated = now
+	} else {
+		state.kvExcludedUntil = time.Time{}
+	}
+	b.syncCountLocked(state)
+	state.mu.Unlock()
+	if high && !wasHigh {
+		emitExclusion(pod, excludeKVPressure)
+	} else if !high && wasHigh {
+		emitRecovery(pod, recoverKVNormal)
+	}
 }

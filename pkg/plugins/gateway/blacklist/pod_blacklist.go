@@ -39,7 +39,7 @@ import (
 
 const (
 	// EnvPodBlacklistEnabled is the master switch for the whole pod blacklist:
-	// probe sweep, load-outlier sweep, flaky re-add, request failures and quarantine. Unset,
+	// probe sweep, load outliers, KV pressure, flaky re-add, request failures and quarantine. Unset,
 	// empty, false or 0 leaves every path a no-op so a healthy fleet matches
 	// pre-blacklist routing.
 	EnvPodBlacklistEnabled = "AIBRIX_POD_BLACKLIST_ENABLED"
@@ -240,10 +240,8 @@ const (
 
 // podFailureState is the exclusion state of one pod. The pod is excluded while
 // its breaker is open and openUntil has not passed, while requestBlockedUntil has
-// not passed, or while loadExcluded is set. Once a deadline passes the pod is
-// admitted again with no probe request: the next background sweep (see
-// RecordProbeResult) or the next failing response (see RecordResponse) is what
-// decides whether it is excluded again.
+// not passed, while a fresh KV sample excludes it, or while loadExcluded is set.
+// Once all exclusions lapse, the pod is eligible without a probe request.
 type podFailureState struct {
 	// mu is a read-write lock: Allow, which routing calls for every candidate, only reads, so
 	// one request never waits for another to finish with the entry. The lock's own counter is
@@ -268,6 +266,8 @@ type podFailureState struct {
 	openReason string
 	// Independent of the open/closed breaker; the next load-outlier sweep is the recovery check.
 	loadExcluded bool
+	// Independent of quarantine: keep scraping so the next sample can lift the block.
+	kvExcludedUntil time.Time
 	// probeFailures counts consecutive background-sweep probes this pod has
 	// failed while its breaker was closed; probeDeadSweeps counts consecutive
 	// sweeps that found it dead (ProbeDead), in any breaker state. A passing
@@ -318,20 +318,17 @@ type podFailureState struct {
 	removed bool
 }
 
-// blocksLocked reports whether state keeps its pod out of routing at now: it is
-// load-excluded, its breaker is open with a block that has yet to end, or the request
-// path has blocked it and that block has yet to end. Allow and IsBlacklisted both answer
-// from it, so routing has one definition of "excluded". Caller must hold state.mu, for
-// reading or writing.
+// blocksLocked checks the load flag and the deadlines for KV pressure, the
+// breaker and request failures. Allow and IsBlacklisted both use this check.
+// Caller must hold state.mu for reading or writing.
 func (state *podFailureState) blocksLocked(now time.Time) bool {
-	return state.loadExcluded ||
+	return state.loadExcluded || now.Before(state.kvExcludedUntil) ||
 		(state.state == circuitOpen && now.Before(state.openUntil)) ||
 		now.Before(state.requestBlockedUntil)
 }
 
-// excludingLocked reports whether state can exclude its pod: its breaker is open or a
-// request-failure block is set (even if the block has ended and nothing has closed it
-// yet) or it is load-excluded. Caller must hold state.mu.
+// excludingLocked counts all exclusion sources, including expired deadlines
+// that a writer has yet to clear. Caller must hold state.mu.
 //
 // It is what PodBlacklist.excluded counts, and it has no clock: the count only changes
 // when an entry is written, and nothing writes one when its block ends. It is therefore a
@@ -341,7 +338,8 @@ func (state *podFailureState) blocksLocked(now time.Time) bool {
 // is still counted, and keeps every request off the fast path, until a writer closes it
 // with lapseLocked (a probe sweep result, a flaky re-add) or sweepStale does.
 func (state *podFailureState) excludingLocked() bool {
-	return !state.removed && (state.loadExcluded || state.state == circuitOpen || !state.requestBlockedUntil.IsZero())
+	return !state.removed && (state.loadExcluded || !state.kvExcludedUntil.IsZero() ||
+		state.state == circuitOpen || !state.requestBlockedUntil.IsZero())
 }
 
 // adoptLocked starts state over for pod when state was observed on another pod of the same
@@ -366,6 +364,7 @@ func (state *podFailureState) adoptLocked(pod *v1.Pod) {
 	state.openUntil = time.Time{}
 	state.openReason = ""
 	state.loadExcluded = false
+	state.kvExcludedUntil = time.Time{}
 	state.probeFailures = 0
 	state.probeDeadSweeps = 0
 	state.probeHealthySweeps = 0
@@ -384,6 +383,9 @@ func (state *podFailureState) adoptLocked(pod *v1.Pod) {
 // closed. The trip counts are kept: a pod that is blocked again still escalates its
 // backoff. Caller must hold state.mu.
 func (state *podFailureState) lapseLocked(now time.Time) {
+	if !state.kvExcludedUntil.IsZero() && !now.Before(state.kvExcludedUntil) {
+		state.kvExcludedUntil = time.Time{}
+	}
 	if state.state == circuitOpen && !now.Before(state.openUntil) {
 		state.state = circuitClosed
 	}
@@ -738,13 +740,8 @@ func backoffDuration(tripCount int) time.Duration {
 	return d
 }
 
-// Allow reports whether pod may be a routing candidate: not load-excluded, not
-// open with a block that has yet to end, and not blocked by request failures with a
-// block that has yet to end. A pod whose block has ended is a candidate again, with
-// no probe request; the background sweep (or, for a request block, its probation)
-// decides whether it is excluded afresh. An entry observed on another pod UID does
-// not apply. It only reads: it takes the entry's read lock and does
-// not count as a touch, so it does not keep an entry from aging out.
+// Allow reports whether the pod is eligible after checking all active exclusions.
+// It ignores entries for another UID and reads without extending the entry's lifetime.
 func (b *PodBlacklist) Allow(pod *v1.Pod) bool {
 	if !Enabled || pod == nil {
 		return true
@@ -765,10 +762,7 @@ func (b *PodBlacklist) Allow(pod *v1.Pod) bool {
 	return state.uid != string(pod.UID) || !state.blocksLocked(time.Now())
 }
 
-// IsBlacklisted is a read-only exclusion check (open breaker, request-failure
-// block or load-excluded). It and Allow answer from the same deadline-aware check
-// (blocksLocked): only a pod that is load-excluded, or open or request-blocked
-// before its deadline, is reported, and a pod whose block has ended is not.
+// IsBlacklisted reports active exclusions using the same deadlines as Allow.
 func (b *PodBlacklist) IsBlacklisted(pod *v1.Pod) bool {
 	if !Enabled || pod == nil {
 		return false
@@ -838,6 +832,9 @@ func (b *PodBlacklist) BlacklistReason(pod *v1.Pod) string {
 	}
 
 	var reasons []string
+	if time.Now().Before(state.kvExcludedUntil) {
+		reasons = append(reasons, "GPU KV cache usage above 90%")
+	}
 	if state.loadExcluded {
 		reasons = append(reasons, "load outlier: running+waiting request count is a statistical outlier among its replicas")
 	}
@@ -1315,7 +1312,7 @@ func (b *PodBlacklist) RecordProbeResult(pod *v1.Pod, result ProbeResult, failur
 }
 
 // HasExcluded reports whether any tracked entry can currently exclude its pod
-// (load-excluded, open breaker, or request-failure block). It reads the same
+// (load, KV pressure, open breaker or request failures). It reads the same
 // atomic counter FilterBlacklisted uses to skip per-pod lookups on a healthy
 // fleet: false guarantees no pod is excluded, while true means callers should
 // consult FilterBlacklisted or Allow.
@@ -1394,6 +1391,9 @@ func (b *PodBlacklist) sweepStale(now time.Time) {
 		// while blacklisted would otherwise lose its entry, and the rest of
 		// its block, 30 minutes into an hour.
 		last := state.lastUpdated
+		if state.kvExcludedUntil.After(last) {
+			last = state.kvExcludedUntil
+		}
 		if state.openUntil.After(last) {
 			last = state.openUntil
 		}

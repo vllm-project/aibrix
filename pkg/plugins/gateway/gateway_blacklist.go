@@ -39,7 +39,7 @@ import (
 // PodLifecycleListener registration.
 
 // startBlacklistSweeps starts the blacklist's background goroutines: pruning
-// of untouched entries, the load-outlier sweep and the proactive probe sweep.
+// of untouched entries, separate KV and load checks, and the probe sweep.
 // When AIBRIX_POD_BLACKLIST_ENABLED is off (the default) it returns without
 // starting any work, so a healthy fleet pays nothing for the feature.
 func (s *Server) startBlacklistSweeps(stopCh <-chan struct{}) {
@@ -49,6 +49,7 @@ func (s *Server) startBlacklistSweeps(stopCh <-chan struct{}) {
 		return
 	}
 	s.podBlacklist.StartSweep(stopCh)
+	s.podBlacklist.StartKVCacheSweep(s.cache, s.podKVUsage, stopCh)
 	s.podBlacklist.StartLoadOutlierSweep(s.cache, s.podEngineQueueDepth, s.logPodUnBlacklisted, stopCh)
 	s.podBlacklist.StartProbeSweep(s.cache, stopCh)
 }
@@ -417,6 +418,24 @@ func (s *Server) logAllPodsBlacklisted(routeCtx *types.RoutingContext, readyPods
 	klog.InfoS("all ready pods are blacklisted; routing anyway to avoid a full outage",
 		"requestID", routeCtx.RequestID, "model", routeCtx.Model, "readyPods", len(readyPods),
 		"reasons", s.podBlacklist.BlacklistReasons(readyPods), "suppressedSinceLast", suppressed)
+}
+
+// podKVUsage returns a cached GPU KV fraction and its expiry. A cache
+// without collection timestamps cannot provide a freshness guarantee.
+func (s *Server) podKVUsage(pod *v1.Pod, model string) (float64, time.Time) {
+	records, ok := s.cache.(cache.MetricRecordCache)
+	if !ok {
+		return 0, time.Time{}
+	}
+	record, err := records.GetMetricRecordByPodModel(pod.Name, pod.Namespace, model, metrics.KVCacheUsagePerc)
+	if err != nil || record.Timestamp.IsZero() {
+		return 0, time.Time{}
+	}
+	value, ok := metrics.NumericValue(record.Value)
+	if !ok {
+		return 0, time.Time{}
+	}
+	return value, record.Timestamp.Add(cache.RoutingMetricStaleThreshold())
 }
 
 // podEngineQueueDepth returns pod's real backend load for model: the engine's own

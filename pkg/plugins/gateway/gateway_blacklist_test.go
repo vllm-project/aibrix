@@ -899,3 +899,18 @@ func TestShutdown_CacheWithoutRegistriesIsFine(t *testing.T) {
 
 	assert.NotPanics(t, server.Shutdown)
 }
+
+func TestPodKVUsageUsesCachedSampleExpiry(t *testing.T) {
+	pod := blacklistTestPod("1")
+	store := cache.NewWithPodsModelMetricsForTest([]*v1.Pod{pod}, "test-model", map[string]map[string]metrics.MetricValue{
+		"1": {metrics.KVCacheUsagePerc: &metrics.SimpleMetricValue{Value: .95}},
+	})
+	server := &Server{cache: store}
+	record, err := store.GetMetricRecordByPodModel(pod.Name, pod.Namespace, "test-model", metrics.KVCacheUsagePerc)
+	require.NoError(t, err)
+	value, expiry := server.podKVUsage(pod, "test-model")
+	assert.Equal(t, .95, value)
+	assert.Equal(t, record.Timestamp.Add(cache.RoutingMetricStaleThreshold()), expiry)
+	_, missing := server.podKVUsage(blacklistTestPod("2"), "test-model")
+	assert.True(t, missing.IsZero())
+}

@@ -6,7 +6,7 @@ This directory is the Go package `blacklist`: the per-pod exclusion list, its ba
 
 ## Enablement
 
-The feature is **off by default**. Set `AIBRIX_POD_BLACKLIST_ENABLED=true` (or `1`) on the gateway to turn on the stack: background probe sweep, load-outlier sweep, flaky re-add and quarantine. The request-failure source is the exception: it is **opt-in on top of that**, and stays off until `AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_THRESHOLD` is set above `0` (section 5), so turning the blacklist on for the probe sweep does not also turn on ejection by response status. Unset, empty, `false` or `0` leaves every exported method a no-op and starts no background work, so healthy-fleet routing matches the pre-blacklist path. The per-request load-imbalance gate (`ApplyLoadImbalanceGate`) is separate and runs with the blacklist on or off: it narrows the pods the blacklist left (section 4). See [ENV_VARS.md](../ENV_VARS.md#pod-blacklist-blacklist).
+The feature is **off by default**. Set `AIBRIX_POD_BLACKLIST_ENABLED=true` (or `1`) on the gateway to turn on the stack: background probe sweep, load-outlier sweep, KV cache pressure, flaky re-add and quarantine. The request-failure source is the exception: it is **opt-in on top of that**, and stays off until `AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_THRESHOLD` is set above `0` (section 5), so turning the blacklist on for the probe sweep does not also turn on ejection by response status. Unset, empty, `false` or `0` leaves every exported method a no-op and starts no background work, so healthy-fleet routing matches the pre-blacklist path. The per-request load-imbalance gate (`ApplyLoadImbalanceGate`) is separate and runs with the blacklist on or off: it narrows the pods the blacklist left (section 4). See [ENV_VARS.md](../ENV_VARS.md#pod-blacklist-blacklist).
 
 **What counts as a request failure is narrow.** Only the HTTP status of an upstream response does, and only a 502, 503 or 504 (section 5), and only once the source is turned on. A 500, a 4xx, a 429, an ext_proc stream that closes early (EOF or cancel) and a client that gives up neither blame nor exclude the pod, because the gateway cannot tell them from an upstream failure or they are not evidence against the pod. A success never creates an entry. With the source on, a pod that answers `/health` and `/v1/models` but fails requests with 502, 503 or 504 is excluded by it, not by the sweeps; one that fails them with a 500 is not found by either.
 
@@ -16,7 +16,7 @@ The feature is **off by default**. Set `AIBRIX_POD_BLACKLIST_ENABLED=true` (or `
 | [`pod_blacklist_metrics.go`](pod_blacklist_metrics.go) | The Prometheus metrics (see Metrics) |
 | [`pod_ignore.go`](pod_ignore.go) | `ignoredPod`: the pods the blacklist never tracks (pods with no HTTP server, ModelClaim pods, StormService pods of no PD role); `loadScored`: the pods the load-outlier sweep scores (not prefill, decode or encode pods) |
 | [`pod_probe_sweep.go`](pod_probe_sweep.go) | The background probe sweep (every 300 s by default, `AIBRIX_POD_BLACKLIST_PROBE_INTERVAL`): `StartProbeSweep` |
-| [`pod_load_blacklist.go`](pod_load_blacklist.go) | The load-outlier sweep (every 30 s): `StartLoadOutlierSweep` |
+| [`pod_load_blacklist.go`](pod_load_blacklist.go) | `StartKVCacheSweep` every 1 s and `StartLoadOutlierSweep` every 30 s |
 | [`../gateway_blacklist.go`](../gateway_blacklist.go) | Server-side glue: starts the sweeps, supplies the cache and queue-depth function, forwards `OnPodFlakyReAdd`, reports a response's status to the blacklist (`recordPodResponse`), registers the blacklist as the cache's quarantine checker, applies the all-excluded, over-the-cap and, for PD, RoleSet-incomplete fallback, logs it and the un-blacklist line |
 | [`../gateway.go`](../gateway.go) | Filters candidates (`FilterBlacklisted`) in `selectTargetPod`; calls `recordPodResponse` when the response headers arrive |
 
@@ -30,7 +30,7 @@ Three kinds of pod are never tracked, whatever the probe verdicts say (`ignoredP
 - **Pods that carry a ModelClaim binding**, recognised by an annotation with the prefix `route.claim.model.aibrix.ai/`. A warm pod runs one engine per claimed model, each on its own port. A verdict about the pod would mix those engines: one dead engine would take the healthy ones on the same pod out of routing.
 - **StormService pods of no PD role**, recognised by the `storm-service-name` label the StormService controller puts on every pod it renders, when their `role-name` is not `prefill`, `decode` or `encode`.
 
-For such a pod `RecordResponse`, `RecordProbeResult`, `SetLoadExcluded` and `OnPodFlakyReAdd` do nothing and create no entry, so `Allow` always admits it and it is never quarantined. The probe sweep does not probe it, and the load-outlier sweep leaves it out of both the scoring and the peer baseline (it does not count toward the 3-pod minimum either). The check is made when a verdict is recorded, so a pod that gains a ModelClaim annotation later keeps any entry it already had until the 30-minute pruning removes it; warm pods are not routed to before they hold a claim, so this does not arise in practice.
+For such a pod `RecordResponse`, `RecordProbeResult`, `SetLoadExcluded`, `RecordKVUsage` and `OnPodFlakyReAdd` do nothing and create no entry, so `Allow` always admits it and it is never quarantined. The probe sweep does not probe it, and the load-outlier sweep leaves it out of both the scoring and the peer baseline (it does not count toward the 3-pod minimum either). The check is made when a verdict is recorded, so a pod that gains a ModelClaim annotation later keeps any entry it already had until the 30-minute pruning removes it; warm pods are not routed to before they hold a claim, so this does not arise in practice.
 
 ## Prefill, decode and encode pods
 
@@ -57,7 +57,7 @@ Routing keeps a RoleSet usable:
 
 ## The whole picture
 
-A pod is excluded from routing for one of four reasons. Two of them drive the same per-pod breaker (open or closed); the load-outlier flag and the request-failure block are separate, each with its own state, so one never lifts or resets another. Routing reads all of them through `Allow(pod)`.
+Five sources can exclude a pod. Probes and flaky re-adds share a breaker. Load outliers, KV pressure and request failures each have independent state. Routing reads all of them through `Allow(pod)`.
 
 ```mermaid
 flowchart LR
@@ -65,11 +65,14 @@ flowchart LR
         B["Background probe sweep<br/>every 300 s"]
         D["Flaky re-add<br/>cache event"]
         C["Load-outlier sweep<br/>every 30 s"]
+        K["KV cache sweep<br/>every 1 s"]
         E["Upstream failure statuses<br/>per response"]
     end
     B --> S["Per-pod breaker state<br/>closed / open"]
     D --> S
     C --> L["loadExcluded flag"]
+    K --> V["kvExcludedUntil"]
+    V --> G
     E --> Q["requestBlockedUntil<br/>own deadline and backoff<br/>(off unless a threshold is set)"]
     S --> G{"Allow(pod)"}
     L --> G
@@ -111,13 +114,14 @@ Which pods it is given depends on the candidate stage (`AIBRIX_ROUTING_CANDIDATE
 |---|---|
 | No entry, or closed | true |
 | Entry for another pod UID | true (checked first) |
+| Before `kvExcludedUntil` | false |
 | `loadExcluded` set | false (checked before the breaker) |
 | Open, before its deadline | false |
 | Open, deadline passed | true |
 | Blocked by request failures, before its deadline | false |
 | Blocked by request failures, deadline passed | true (on probation, section 5) |
 
-`IsBlacklisted` is the read-only variant. It reports a pod only while it is load-excluded, open before its deadline, or blocked by request failures before its deadline.
+`IsBlacklisted` is the read-only variant. It reports a pod only while it is load-excluded, under KV pressure, open before its deadline, or blocked by request failures before its deadline.
 
 An entry belongs to the pod UID it was observed on. A pod deleted and recreated under the same name (a StatefulSet replica, or a pod recreated by hand) has a new UID and is a new pod: `Allow`, `IsBlacklisted`, `IsQuarantined` and `BlacklistReason` ignore the old pod's entry for it. The first sweep result, load verdict, failing response (when the request-failure source is on) or flaky re-add for the new pod starts the entry over, which takes the old pod's exclusion off `excluded` and the excluded-pods gauge (within one 30 s load sweep for a ready pod). That is not reported as a recovery.
 
@@ -182,6 +186,14 @@ flowchart TD
 - **The load-imbalance gate is separate.** The gateway's per-request load-imbalance gate (`ApplyLoadImbalanceGate`, see [load_balance.md](../algorithms/load_balance.md)) narrows a request to the least-loaded pods from the gateway's live running counts. It runs whether or not the blacklist is on, and is not replaced by this sweep: the blacklist removes the pods it excludes first, and the gate then narrows the pods that are left. The sweep sees engine-side queueing and reacts only once per sweep; the gate reacts on every request.
 - **Flaky re-add.** When the cache sees a pod reappear at the same IP after being absent for at least 250 ms (and less than the 60 s a deleted pod's counters are kept for), `OnPodFlakyReAdd` opens the breaker for 3 s without checking anything, and the pod is routable again after that. The in-place pod update the informer handles as a delete and re-add in one call is not a flaky re-add. The trip count is left alone. A pod that is already open keeps the later deadline. Prefill, decode and encode pods are not held.
 
+### KV cache pressure
+
+Every second, the KV sweep reads the cached routable pod snapshot and timestamped GPU KV metrics. It runs independently of the 30-second load-outlier sweep. Both sweeps use the same eligibility rules and skip dedicated prefill, decode and encode pods.
+
+A fresh reading **above 90%** for any model on a pod excludes that pod. When all valid readings are **at or below 90%**, the sweep clears only the KV exclusion. Other blacklist reasons and the usual exclusion cap (default 50%) and all-excluded fallback still apply.
+
+The sweep makes no network requests. `AIBRIX_POD_METRIC_REFRESH_INTERVAL_MS` controls how often the cache collects metrics. Reading the same sample again preserves its original expiry. If samples stop, the exclusion expires at the last high sample's collection time plus [`AIBRIX_ROUTING_METRIC_STALE_THRESHOLD_MS`](../ENV_VARS.md#kv-metric-freshness-algorithmsrouteutilkv_freshnessgo). Missing, invalid and untimestamped samples cannot start or extend a block.
+
 ## 5. Request failures
 
 `RecordResponse(pod, status)` is called once per request, when the upstream's response headers arrive (`Server.recordPodResponse`, from `handleProcessingRequest`), with the pod the request was routed to. It is the only place the gateway reports how a request went, and it reads the HTTP status, nothing else.
@@ -241,6 +253,8 @@ stateDiagram-v2
 | `podProbeConcurrency` | 16 | Probes in flight during one sweep |
 | `flakyReAddOpenDuration` | 3 s | Hold after a flaky re-add |
 | `podBlacklistEntryTTL` / `podBlacklistSweepInterval` | 30 min / 5 min | An entry is pruned once it has been untouched this long, counted from the later of its last update and its `openUntil`. Each pass also closes a breaker whose block has ended, so it stops counting as excluded |
+| `kvCacheCheckInterval` | 1 s | KV cache sweep period |
+| `kvPressureThreshold` | 0.90 | Exclude above this fraction |
 | `loadOutlierCheckInterval` | 30 s | Load-outlier sweep period |
 | `loadOutlierStdDevThreshold` | 2.0 | Standard deviations above the peer mean |
 | `loadOutlierMinPods` | 3 | Fewest ready pods for a model to be scored |
@@ -278,9 +292,9 @@ A block that simply ends logs nothing.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `gateway_pod_blacklist_exclusions_total` | counter | `reason`: `probe_dead`, `probe_degraded`, `load_outlier`, `flaky_readd`, `request_failures`, `request_failures_probation` | A pod became excluded. Renewing a block, or a flap on a pod that is already excluded, is not counted again. A request block is `request_failures` the first time and `request_failures_probation` when the pod failed again on probation, so a pod that keeps coming back and failing shows apart from first trips. |
+| `gateway_pod_blacklist_exclusions_total` | counter | `reason`: `probe_dead`, `probe_degraded`, `load_outlier`, `kv_pressure`, `flaky_readd`, `request_failures`, `request_failures_probation` | A pod became excluded. Renewing a block, or a flap on a pod that is already excluded, is not counted again. A request block is `request_failures` the first time and `request_failures_probation` when the pod failed again on probation, so a pod that keeps coming back and failing shows apart from first trips. |
 | `gateway_pod_blacklist_request_failures_total` | counter | `status`: `502`, `503`, `504`; `outcome`: `counted`, `ignored` | A failing status the request-failure source saw, by `model`. `counted` added to the pod's streak or blocked it; `ignored` arrived while the pod was already excluded (a request in flight when the block began). Only failures are emitted, never every response, and there is no pod label. Zero while upstream is failing says the source is not seeing it (see the deployment prerequisites in section 5), not that the fleet is healthy. |
-| `gateway_pod_blacklist_recoveries_total` | counter | `reason`: `probe_healthy`, `load_recovered` | A pod's exclusion was lifted before its deadline |
+| `gateway_pod_blacklist_recoveries_total` | counter | `reason`: `probe_healthy`, `load_recovered`, `kv_recovered` | A pod's exclusion was lifted before its deadline |
 | `gateway_pod_blacklist_probe_total` | counter | `verdict`: `healthy`, `degraded`, `dead` | Every probe the sweep sends. A burst of `dead` across a whole model is more likely a fault on the gateway's side than a fleet of dead pods. |
 | `gateway_pod_blacklist_excluded_pods` | gauge | | Pods this gateway currently excludes, as of the end of the last sweep |
 | `gateway_pod_blacklist_fallback_total` | counter | `reason`: `all_excluded`, `over_cap`, `roleset_incomplete` | A request routed with the blacklist ignored. `roleset_incomplete` is a PD request whose non-excluded pods left the PD router no RoleSet to route to. Counted for every request, not throttled like the log line. |

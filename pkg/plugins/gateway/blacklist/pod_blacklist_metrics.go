@@ -32,6 +32,7 @@ const (
 	excludeProbeDead     = "probe_dead"
 	excludeProbeDegraded = "probe_degraded"
 	excludeLoadOutlier   = "load_outlier"
+	excludeKVPressure    = "kv_pressure"
 	excludeFlakyReAdd    = "flaky_readd"
 	// excludeRequestFailures: the pod answered requests with upstream failures in a row.
 	excludeRequestFailures = "request_failures"
@@ -57,6 +58,7 @@ const (
 const (
 	recoverProbeHealthy = "probe_healthy"
 	recoverLoadNormal   = "load_recovered"
+	recoverKVNormal     = "kv_recovered"
 )
 
 // The labels carry the pod's model, never the pod: a series per pod would grow with every
@@ -96,9 +98,8 @@ func emitProbeVerdict(pod *v1.Pod, result ProbeResult) {
 	emitPodBlacklistCounter(metrics.GatewayPodBlacklistProbeTotal, pod, "verdict", verdict)
 }
 
-// countExcludedNow is how many entries exclude their pod at now: load-excluded, open or
-// blocked by request failures with a block that has yet to end. It looks at every entry,
-// which are few, so it runs once per sweep and not per request.
+// countExcludedNow counts entries with any active exclusion, including KV
+// pressure. It visits every entry once per sweep.
 func (b *PodBlacklist) countExcludedNow(now time.Time) int64 {
 	var n int64
 	b.pods.Range(func(_, v any) bool {
