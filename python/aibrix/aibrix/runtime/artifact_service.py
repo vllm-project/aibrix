@@ -39,6 +39,8 @@ DOWNLOAD_COMPLETE_MARKER = ".aibrix_download_complete"
 
 
 _SAFE_LORA_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+# Secret names and secret keys are at most 253 characters and have no slash.
+_SAFE_SECRET_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}")
 
 
 class ArtifactDelegationService:
@@ -78,6 +80,25 @@ class ArtifactDelegationService:
             f"credentials_mount={credentials_mount}"
         )
 
+    def _get_secret_path(self, secret_name: str) -> str:
+        """Get the path of a mounted secret.
+
+        Validates secret_name and enforces that the resolved path stays inside
+        self.credentials_mount. Raises ValueError otherwise.
+        """
+        if not isinstance(secret_name, str) or not _SAFE_SECRET_NAME.fullmatch(
+            secret_name
+        ):
+            raise ValueError(
+                "Invalid credentials_secret: must match "
+                "[A-Za-z0-9][A-Za-z0-9._-]{0,252}"
+            )
+        base = Path(self.credentials_mount).resolve()
+        candidate = (base / secret_name).resolve()
+        if base not in candidate.parents:
+            raise ValueError("credentials_secret resolves outside credentials_mount")
+        return str(candidate)
+
     def _load_credentials(self, secret_name: Optional[str] = None) -> Dict:
         """
         Load credentials from mounted Kubernetes secret.
@@ -87,12 +108,15 @@ class ArtifactDelegationService:
 
         Returns:
             Dictionary of credentials
+
+        Raises:
+            ValueError: If secret_name is not a plain name inside the mount
         """
         if not secret_name:
             # Try to read from default credentials location
             secret_path = self.credentials_mount
         else:
-            secret_path = os.path.join(self.credentials_mount, secret_name)
+            secret_path = self._get_secret_path(secret_name)
 
         credentials: Dict[str, str] = {}
 
