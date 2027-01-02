@@ -13,6 +13,7 @@ body:
       label: 🐛 Describe the bug
       description: |
         Please provide a clear and concise description of what the bug is, provide any relevant error logs or stack traces.
+        Please describe the real-world scenario in which you encountered this bug.
       placeholder: |
         Describe what went wrong and include any relevant error messages.
     validations:
