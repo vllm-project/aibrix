@@ -118,15 +118,21 @@ func runSynchronousPrefillFailure(
 	gatewayRequestID := requireGatewayRequestID(t, result)
 
 	k8sClient := initializeKubernetesClient(t)
+	prefillPods := modelRolePods(t, k8sClient, modelName, "prefill")
+	engineRequestID := gatewayRequestID
+	if engine == "vllm" {
+		engineRequestID = waitForPDDispatchRequestID(
+			t, k8sClient, e2eConfig.Namespace, prefillPods, gatewayRequestID,
+		)
+	}
 	prefill := waitForPDLegOutcomeOnPods(
-		t, k8sClient, e2eConfig.Namespace,
-		modelRolePods(t, k8sClient, modelName, "prefill"),
-		gatewayRequestID, engine, "prefill", "failed",
+		t, k8sClient, e2eConfig.Namespace, prefillPods,
+		engineRequestID, engine, "prefill", "failed",
 	)
 	require.Equal(t, http.StatusInternalServerError, prefill.StatusCode)
 	require.Contains(t, prefill.Error, "mock failure injected for role prefill")
 	requireNoSuccessfulPDLegOnPods(
-		t, k8sClient, modelRolePods(t, k8sClient, modelName, "decode"), gatewayRequestID, "decode",
+		t, k8sClient, modelRolePods(t, k8sClient, modelName, "decode"), engineRequestID, "decode",
 	)
 }
 
@@ -180,15 +186,18 @@ func TestPDFailureVLLMSynchronousPrefillRejected(t *testing.T) {
 	// cannot establish that the synchronous prefill error path was exercised.
 	gatewayRequestID := requireGatewayRequestID(t, result)
 	k8sClient := initializeKubernetesClient(t)
+	prefillPods := modelRolePods(t, k8sClient, modelNameVLLM, "prefill")
+	dispatchID := waitForPDDispatchRequestID(
+		t, k8sClient, e2eConfig.Namespace, prefillPods, gatewayRequestID,
+	)
 	prefill := waitForPDLegOutcomeOnPods(
-		t, k8sClient, e2eConfig.Namespace,
-		modelRolePods(t, k8sClient, modelNameVLLM, "prefill"),
-		gatewayRequestID, "vllm", "prefill", "rejected",
+		t, k8sClient, e2eConfig.Namespace, prefillPods,
+		dispatchID, "vllm", "prefill", "rejected",
 	)
 	require.Equal(t, http.StatusBadRequest, prefill.StatusCode)
 	require.Contains(t, prefill.Error, "invalid x-aibrix-mock-delay-ms")
 	requireNoSuccessfulPDLegOnPods(
-		t, k8sClient, modelRolePods(t, k8sClient, modelNameVLLM, "decode"), gatewayRequestID, "decode",
+		t, k8sClient, modelRolePods(t, k8sClient, modelNameVLLM, "decode"), dispatchID, "decode",
 	)
 }
 

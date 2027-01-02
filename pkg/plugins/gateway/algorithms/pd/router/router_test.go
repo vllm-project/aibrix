@@ -537,7 +537,10 @@ func setupTestServer(t *testing.T, code int, resp string, llmEngine string) (*ht
 		xRequestId := r.Header.Get("X-Request-Id")
 		assert.NotEmpty(t, xRequestId, "X-Request-Id header should be set")
 		// For most tests it's "test-request", but integration tests use different IDs
-		assert.True(t, xRequestId == "test-request" || xRequestId == "integration-test", "X-Request-Id should be valid request ID")
+		// The vLLM handler adds a per-dispatch suffix.
+		valid := xRequestId == "test-request" || xRequestId == "integration-test" ||
+			(llmEngine == VLLMEngine && strings.HasPrefix(xRequestId, "test-request-"))
+		assert.True(t, valid, "X-Request-Id should be valid request ID: %s", xRequestId)
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)

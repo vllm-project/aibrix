@@ -374,6 +374,8 @@ Gateway updates ReqBody:
 Gateway ──POST /v1/... (with kv_transfer_params)──────────────────────────────────► Decode Pod
 ```
 
+In NIXL push mode vLLM pairs the two legs by `transfer_id` since v0.36.0, and by the `X-Request-Id` header before that. The gateway sends one id per dispatch, `<gateway request id>-<16 hex nonce>`, as both on both legs, so requests that share a trace id are not paired with each other.
+
 ### vLLM (`AIBRIX_KV_CONNECTOR_TYPE=nixl`, Neuron)
 
 ```

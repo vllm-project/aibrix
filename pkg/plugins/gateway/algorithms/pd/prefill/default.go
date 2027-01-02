@@ -422,7 +422,7 @@ func (e *DefaultExecutor) executeHTTP(url string, routingCtx *types.RoutingConte
 		req.Header.Set(key, value)
 	}
 	req.Header.Set("content-type", "application/json")
-	req.Header.Set("X-Request-Id", routingCtx.RequestID)
+	req.Header.Set("X-Request-Id", routingCtx.EngineRequestID())
 
 	resp, err := e.httpClient.Do(req)
 	if err != nil {

@@ -2326,6 +2326,16 @@ msgstr ""
 "vLLM 处理。SGLang 还会覆盖客户端传入的 ``request_id``，响应 ID 为 "
 "``resp_<gateway-request-id>-<nonce>``。"
 
+#: ../../source/features/gateway-routing/pd-disaggregation.rst:153
+msgid ""
+"With vLLM and the ``shfs`` agent, both engine pods receive ``<gateway-"
+"request-id>-<nonce>`` as ``X-Request-Id``, so the ``id`` of a completion "
+"contains this value. The ``request-id`` response header is unchanged."
+msgstr ""
+"使用 vLLM 和 ``shfs`` agent 时，两个引擎 pod 收到的 ``X-Request-Id`` 都是 "
+"``<gateway-request-id>-<nonce>``，因此补全响应的 ``id`` 包含该值。响应头 "
+"``request-id`` 不变。"
+
 #: ../../source/features/gateway-routing/pd-disaggregation.rst:124
 msgid ""
 "E+PD is not supported for the Responses API: the encode stage is skipped, so "

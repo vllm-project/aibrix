@@ -39,6 +39,7 @@ var (
 	waitForPDLegOutcomeOnPods             = framework.WaitForPDLegOutcomeOnPods
 	queryMockRequests                     = framework.QueryMockRequests
 	queryAllMockRequests                  = framework.QueryAllMockRequests
+	waitForPDDispatchRequestID            = framework.WaitForPDDispatchRequestID
 )
 
 type MockRequestRecord = framework.MockRequestRecord
