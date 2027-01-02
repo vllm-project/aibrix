@@ -194,6 +194,15 @@ func (c *PrefixHashTable) seqSearchPrefix(prefixHashes []uint64, model string, r
 	return prefixMatchPods, prefixHashes
 }
 
+// MatchPrefixHashes matches precomputed prefix block hashes against this table
+// and returns per-pod match percentages, scored by the share of blocks matched.
+// Reuse the hashes MatchPrefix or MatchPrefixScored returned, so they carry the
+// table's seed and the request's cache_salt.
+func (c *PrefixHashTable) MatchPrefixHashes(prefixHashes []uint64, model string, readyPods map[string]struct{}) map[string]int {
+	matched, _ := c.seqSearchPrefix(prefixHashes, model, readyPods, nil)
+	return matched
+}
+
 // AddPrefix add prefix hashes for input tokens. pod is the pod key, namespace/name.
 func (c *PrefixHashTable) AddPrefix(prefixHashes []uint64, model, pod string) {
 	c.mu.Lock()
@@ -216,6 +225,39 @@ func (c *PrefixHashTable) AddPrefix(prefixHashes []uint64, model, pod string) {
 			}
 		}
 		blockPods[pod] = access
+		c.store.Put(prefixHash, block)
+	}
+}
+
+// AddPrefixPods credits two pods with the same prefix in one pass: one lock
+// hold and one store write per block, so a request credited to its prefill and
+// decode pods together (issue #3696) does not walk the table twice. Each pod
+// is still published to peers as its own update. Pods are pod keys,
+// namespace/name.
+func (c *PrefixHashTable) AddPrefixPods(prefixHashes []uint64, model, podA, podB string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := c.now().UnixNano()
+	staleBefore := now - int64(prefixCacheEvictionDuration)
+	seen := c.pending.begin(now, len(prefixHashes))
+	pods := [2]string{podA, podB}
+	var groups [2]*pendingHashes
+	for i, prefixHash := range prefixHashes {
+		block, blockPods := c.blockPods(prefixHash, model, staleBefore)
+		for j, pod := range pods {
+			access := blockPods[pod]
+			access.seen = now
+			if c.pending.wants(access, now) {
+				if groups[j] == nil {
+					groups[j] = c.pending.group(model, pod, len(prefixHashes)-i)
+				}
+				if c.pending.queue(groups[j], prefixHash, seen) {
+					access.published = seen
+				}
+			}
+			blockPods[pod] = access
+		}
 		c.store.Put(prefixHash, block)
 	}
 }

@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestPrefixHashTableLen(t *testing.T) {
@@ -517,6 +518,58 @@ func TestMatchPrefixInPlaceBranch(t *testing.T) {
 	assert.Equal(t, map[string]int{"ns/full": 100, "ns/late-stale": 33, "ns/one-third": 33}, matched,
 		"a holder that is stale on a later block stops matching there")
 	assert.Len(t, ready, 4, "the caller's ready-pod set must not be modified at block 0")
+}
+
+// AddPrefixPods credits two pods in one pass: both end up on every block, and
+// each is published as its own update carrying every block once, so crediting a
+// request's prefill and decode pods together (issue #3696) matches two AddPrefix
+// calls without walking the table twice.
+func TestAddPrefixPodsCreditsBothPods(t *testing.T) {
+	cache := NewPrefixHashTable()
+	cache.EnableSync()
+	const model = "m"
+	tokens := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	hashes := cache.GetPrefixHashes(tokens)
+	require.NotEmpty(t, hashes)
+
+	cache.AddPrefixPods(hashes, model, "ns/prefill", "ns/decode")
+
+	ready := map[string]struct{}{"ns/prefill": {}, "ns/decode": {}, "ns/other": {}}
+	matched := cache.MatchPrefixHashes(hashes, model, ready)
+	assert.Equal(t, map[string]int{"ns/prefill": 100, "ns/decode": 100}, matched,
+		"both pods must hold every block after one pass")
+
+	updates := cache.DrainUpdates()
+	require.Len(t, updates, 2, "one update per credited pod")
+	assert.Equal(t, "ns/decode", updates[0].Pod)
+	assert.Equal(t, "ns/prefill", updates[1].Pod)
+	for _, u := range updates {
+		assert.Equal(t, hashes, u.Hashes, "pod %s carries each block once", u.Pod)
+	}
+
+	// The same result as two AddPrefix calls on a second table.
+	twice := NewPrefixHashTable()
+	twice.EnableSync()
+	twice.AddPrefix(hashes, model, "ns/prefill")
+	twice.AddPrefix(hashes, model, "ns/decode")
+	assert.Equal(t, matched, twice.MatchPrefixHashes(hashes, model, ready))
+	assert.Len(t, twice.DrainUpdates(), 2)
+}
+
+// MatchPrefixHashes matches precomputed hashes, so the router can reuse the
+// prefill scorer's hashes for the decode pod set without re-tokenizing.
+func TestMatchPrefixHashesMatchesPrecomputedHashes(t *testing.T) {
+	cache := NewPrefixHashTable()
+	const model = "m"
+	tokens := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	_, hashes := cache.MatchPrefix(tokens, model, nil)
+	require.NotEmpty(t, hashes)
+	cache.AddPrefix(hashes, model, "ns/p")
+
+	matched := cache.MatchPrefixHashes(hashes, model, map[string]struct{}{"ns/p": {}})
+	assert.Equal(t, map[string]int{"ns/p": 100}, matched)
+	assert.Empty(t, cache.MatchPrefixHashes(hashes, model, map[string]struct{}{"ns/q": {}}),
+		"a ready set without the holder matches nothing")
 }
 
 func TestMatchPrefixScored(t *testing.T) {
