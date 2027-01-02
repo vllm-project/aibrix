@@ -249,7 +249,8 @@ type podFailureState struct {
 	// one request never waits for another to finish with the entry. The lock's own counter is
 	// still shared, so many requests asking about the same pod at once still cost on the order
 	// of 100 ns each. Everything that changes the state takes the write lock.
-	mu sync.RWMutex
+	mu        sync.RWMutex
+	lookupPod func(name, namespace string) (*v1.Pod, error)
 	// uid is the UID of the pod the state was observed on. A pod recreated under the same
 	// name has a new UID: readers treat the entry as absent for it, and the first write for
 	// it starts the entry over (adoptLocked). Until then the old pod's exclusion still counts
@@ -344,21 +345,38 @@ func (state *podFailureState) excludingLocked() bool {
 	return !state.removed && (state.loadExcluded || state.state == circuitOpen || !state.requestBlockedUntil.IsZero())
 }
 
-// adoptLocked starts state over for pod when state was observed on another pod of the same
-// name, so a recreated pod inherits no block, probe or request-failure counts, or backoff
-// from the one it replaced. It is not a recovery: the old pod did not get better. Every
-// writer given the pod calls it before it writes, and ends with syncCountLocked, which
-// takes a cleared exclusion off the count. A successful response for an entry with no
-// request state writes nothing, so it does not adopt the entry.
-//
-// A UID mismatch is resolved last writer wins: a write for the old pod that lands after
-// the new pod's (such as a response to a request routed to it before it was replaced)
-// takes the entry back, and the new pod starts over again at its next write.
-//
-// mu, counted, removed and lastUpdated are kept. Caller must hold state.mu for writing.
-func (state *podFailureState) adoptLocked(pod *v1.Pod) {
+// lockForPod returns with the entry locked only if it belongs to pod.
+func (state *podFailureState) lockForPod(pod *v1.Pod) bool {
+	state.mu.Lock()
+	if state.adoptLocked(pod) {
+		return true
+	}
+	state.mu.Unlock()
+	return false
+}
+
+// adoptLocked starts the entry over for a replacement, without reporting a
+// recovery. A delayed event for its predecessor must not reset the new state.
+// The caller holds the write lock on entry and return. Drop it for the local
+// cache lookup, then check that another writer did not change the owner.
+func (state *podFailureState) adoptLocked(pod *v1.Pod) bool {
 	if state.uid == string(pod.UID) {
-		return
+		return true
+	}
+	if state.lookupPod != nil {
+		previous := state.uid
+		state.mu.Unlock()
+		current, err := state.lookupPod(pod.Name, pod.Namespace)
+		state.mu.Lock()
+		if err != nil || current == nil || current.UID != pod.UID {
+			return false
+		}
+		if state.uid == string(pod.UID) {
+			return true
+		}
+		if state.uid != previous || state.removed {
+			return false
+		}
 	}
 	state.uid = string(pod.UID)
 	state.state = circuitClosed
@@ -377,6 +395,7 @@ func (state *podFailureState) adoptLocked(pod *v1.Pod) {
 	state.requestSuccesses = 0
 	state.lastRequestFailure = time.Time{}
 	state.requestTripEnd = time.Time{}
+	return true
 }
 
 // lapseLocked closes an open breaker, and a request-failure block, whose block has
@@ -425,6 +444,10 @@ type PodBlacklist struct {
 	// requestFailureThresholdOverride, when set, replaces the process-wide threshold for this
 	// blacklist (see SetRequestFailureThreshold). Unset by default.
 	requestFailureThresholdOverride atomic.Pointer[int]
+
+	// LookupPod verifies UID changes against the gateway cache. Set it before
+	// starting any sweeps. Standalone users without a cache trust their caller.
+	LookupPod func(name, namespace string) (*v1.Pod, error)
 
 	// Probe hooks. Nil uses the real HTTP probes (httpHealthCheckWithin,
 	// httpListenerCheckWithin, fetchModelListWithin); tests set them so that
@@ -485,7 +508,7 @@ func (b *PodBlacklist) entry(key string) any {
 	if v, ok := b.pods.Load(key); ok {
 		return v
 	}
-	v, loaded := b.pods.LoadOrStore(key, &podFailureState{})
+	v, loaded := b.pods.LoadOrStore(key, &podFailureState{lookupPod: b.LookupPod})
 	if !loaded {
 		b.tracked.Add(1)
 	}
@@ -886,44 +909,26 @@ func (b *PodBlacklist) SetLoadExcluded(pod *v1.Pod, excluded bool) (changed bool
 	}
 	key := PodKey(pod)
 
-	if !excluded {
-		v, ok := b.pods.Load(key)
-		if !ok {
-			return false
-		}
-		state, ok := v.(*podFailureState)
-		if !ok {
-			return false
-		}
-		state.mu.Lock()
-		state.adoptLocked(pod)
-		changed = state.loadExcluded
-		state.loadExcluded = false
-		state.lastUpdated = time.Now()
-		b.syncCountLocked(state)
-		state.mu.Unlock()
-		if changed {
-			emitRecovery(pod, recoverLoadNormal)
-		}
-		return changed
+	var v any
+	if excluded {
+		v = b.entry(key)
+	} else {
+		v, _ = b.pods.Load(key)
 	}
-
-	v := b.entry(key)
 	state, ok := v.(*podFailureState)
-	if !ok {
-		klog.Errorf("PodBlacklist: unexpected type %T stored for pod %s; skipping", v, podDesc(pod, "", ""))
+	if !ok || !state.lockForPod(pod) {
 		return false
 	}
-	state.mu.Lock()
-	state.adoptLocked(pod)
-	changed = !state.loadExcluded
-	state.loadExcluded = true
+	changed = state.loadExcluded != excluded
+	state.loadExcluded = excluded
 	state.lastUpdated = time.Now()
 	b.syncCountLocked(state)
 	state.mu.Unlock()
-	if changed {
+	if changed && excluded {
 		emitExclusion(pod, excludeLoadOutlier)
 		klog.Warningf("pod %s blacklisted: running+waiting request count is a statistical outlier among its replicas", podDesc(pod, "", ""))
+	} else if changed {
+		emitRecovery(pod, recoverLoadNormal)
 	}
 	return changed
 }
@@ -955,8 +960,9 @@ func (b *PodBlacklist) OnPodFlakyReAdd(pod *v1.Pod) {
 		return
 	}
 
-	state.mu.Lock()
-	state.adoptLocked(pod)
+	if !state.lockForPod(pod) {
+		return
+	}
 	now := time.Now()
 	state.lastUpdated = now
 	state.lapseLocked(now)
@@ -1097,11 +1103,12 @@ func (b *PodBlacklist) RecordResponse(pod *v1.Pod, status int) (blocked bool) {
 	var failures, trips int
 	var duration time.Duration
 	var probation, ignored bool
-	state.mu.Lock()
+	if !state.lockForPod(pod) {
+		return false
+	}
 	func() {
 		defer state.mu.Unlock()
 		defer b.syncCountLocked(state) // deferred after the unlock, so it runs before it
-		state.adoptLocked(pod)
 		now := time.Now()
 		state.lapseLocked(now)
 		if state.blocksLocked(now) {
@@ -1166,8 +1173,9 @@ func (b *PodBlacklist) RecordResponse(pod *v1.Pod, status int) (blocked bool) {
 // a row lift a block that is still running (podProbeRecoveryIterations of them), which
 // ends a quarantine as well.
 func (b *PodBlacklist) recordHealthySweep(pod *v1.Pod, key string, state *podFailureState) {
-	state.mu.Lock()
-	state.adoptLocked(pod)
+	if !state.lockForPod(pod) {
+		return
+	}
 	now := time.Now()
 	state.probeFailures = 0
 	state.probeDeadSweeps = 0
@@ -1244,10 +1252,11 @@ func (b *PodBlacklist) RecordProbeResult(pod *v1.Pod, result ProbeResult, failur
 			emitExclusion(pod, exclusion)
 		}
 	}()
-	state.mu.Lock()
+	if !state.lockForPod(pod) {
+		return false
+	}
 	defer state.mu.Unlock()
 	defer b.syncCountLocked(state) // deferred after the unlock, so it runs before it
-	state.adoptLocked(pod)
 	now := time.Now()
 	state.lastUpdated = now
 	state.lapseLocked(now)

@@ -112,6 +112,23 @@ func engineQueueMock(mc *MockCache, pod *v1.Pod, models []string, running, waiti
 	}
 }
 
+func TestBlacklistSweepsCheckPodIdentity(t *testing.T) {
+	pod := blacklistTestPod("1")
+	pod.UID = "current"
+	store := cache.NewWithPodsModelMetricsForTest([]*v1.Pod{pod}, "test-model", nil)
+	server := &Server{cache: store}
+	stop := make(chan struct{})
+	defer close(stop)
+	server.startBlacklistSweeps(stop)
+
+	old := pod.DeepCopy()
+	old.UID = "old"
+	require.False(t, server.podBlacklist.SetLoadExcluded(old, true))
+	require.True(t, server.podBlacklist.SetLoadExcluded(pod, true))
+	require.False(t, server.podBlacklist.SetLoadExcluded(old, false))
+	require.False(t, server.podBlacklist.Allow(pod))
+}
+
 // The recovery callback is invoked from the sweep with a pod it was handed. A nil one logs
 // nothing and reads nothing from the cache (the mock has no expectations, so any call fails).
 func TestLogPodUnBlacklisted_NilPodIsHarmless(t *testing.T) {
