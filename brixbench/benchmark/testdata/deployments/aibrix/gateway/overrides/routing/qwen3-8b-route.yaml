@@ -18,6 +18,8 @@ kind: HTTPRoute
 metadata:
   name: qwen3-8b-router
   namespace: aibrix-system
+  labels:
+    model.aibrix.ai/model-router: "true"
 spec:
   parentRefs:
     - group: gateway.networking.k8s.io
