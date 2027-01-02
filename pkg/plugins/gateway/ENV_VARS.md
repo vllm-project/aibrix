@@ -137,7 +137,7 @@ How the gateway stops routing to a broken or overloaded pod is described in [bla
 | `AIBRIX_POD_BLACKLIST_PROBE_DEAD_DURATION` | duration | `1h` | How long the probe sweep blacklists a pod it found dead (`GET /health` failing, or `GET /v1/models` answering 2xx with a body that is not a model list), as a Go duration (`1h`, `90s`). Every further 3 dead sweeps renew the block, and 2 healthy sweeps in a row lift it early. Must be positive; any other value falls back to the default. The default is deliberately far longer than the 1-minute backoff a degraded pod gets, so a stale registration is not handed real traffic every few minutes; a value shorter than 3 sweeps lets the block lapse before the next dead verdict renews it. Only consulted when `AIBRIX_POD_BLACKLIST_ENABLED` is on. | [blacklist/pod_blacklist.go](blacklist/pod_blacklist.go) |
 | `AIBRIX_POD_BLACKLIST_BASE_DURATION` | duration | `1m` | How long the first block of a pod lasts, as a Go duration (`1m`, `5m`); each further block doubles it, up to a cap of `10m`. It applies to every block the ordinary breaker puts on a pod: one from the request-failure source (`AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_THRESHOLD`) and one from a degraded probe sweep. A block is not extended by the failures a pod answers with while it lasts, so a longer base is for tests that must keep a block in place for minutes. Must be positive and at most `10m`; any other value falls back to the default. Only consulted when `AIBRIX_POD_BLACKLIST_ENABLED` is on. | [blacklist/pod_blacklist.go](blacklist/pod_blacklist.go) |
 | `AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_STREAK_GAP` | duration | `1m` | Longest pause between two upstream failures that still count as in a row for `AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_THRESHOLD`, as a Go duration (`1m`, `10s`). A failure later than this after the previous one starts a new count, so failures minutes apart on a pod with little traffic never add up to a block. Must be positive; any other value falls back to the default. Only consulted when `AIBRIX_POD_BLACKLIST_ENABLED` is on and the threshold is above `0`. | [blacklist/pod_blacklist.go](blacklist/pod_blacklist.go) |
-| `AIBRIX_LOAD_OUTLIER_MIN_GAP` | int | `16` | Minimum absolute gap in engine-reported running+waiting requests that a pod must have over the mean of its peers before the load-outlier sweep excludes it. Without it a pod a few standard deviations above identical, near-idle peers (for example loads `[0, 0, 1]`) would qualify. Only consulted when `AIBRIX_POD_BLACKLIST_ENABLED` is on. | [blacklist/pod_load_blacklist.go](blacklist/pod_load_blacklist.go) |
+| `AIBRIX_LOAD_OUTLIER_MIN_GAP` | int | `16` | Minimum absolute gap in engine-reported running+waiting requests that a pod must have over the mean of its peers before the load-outlier sweep excludes it. Without it a pod a few standard deviations above identical, near-idle peers (for example loads `[0, 0, 1]`) would qualify. An excluded pod is readmitted once its gap is under half this value (8 by default) or within 1 standard deviation of the peer mean. Only consulted when `AIBRIX_POD_BLACKLIST_ENABLED` is on. | [blacklist/pod_load_blacklist.go](blacklist/pod_load_blacklist.go) |
 
 ---
 
@@ -782,7 +782,7 @@ The gateway plugins feature built-in support for distributed tracing via OpenTel
 
 | Variable | Type | Default | Description | Source |
 |---|---|---|---|---|
-| `AIBRIX_ROUTING_METRIC_STALE_THRESHOLD_MS` | int (milliseconds) | `max(5000, 3 * refresh_ms, fetch_timeout_ms + refresh_ms)` | Maximum age of a successfully collected KV metric. Uses the initialized collection refresh interval and fetch timeout (defaults: 1000 ms and 5000 ms, yielding 6000 ms). Positive values override the default; zero, negative, malformed or overflowing values use the default. Read at gateway startup. Environment-only; no model config profile override. | [metric_record.go](../../cache/metric_record.go), [kv_freshness.go](algorithms/routeutil/kv_freshness.go) |
+| `AIBRIX_ROUTING_METRIC_STALE_THRESHOLD_MS` | int (milliseconds) | `max(5000, 3 * refresh_ms, fetch_timeout_ms + refresh_ms)` | Maximum age of a successfully collected KV metric or a queue count used by the blacklist load-outlier sweep. Uses the initialized collection refresh interval and fetch timeout (defaults: 1000 ms and 5000 ms, yielding 6000 ms). Positive values override the default; zero, negative, malformed or overflowing values use the default. Read at gateway startup. Environment-only; no model config profile override. | [metric_record.go](../../cache/metric_record.go), [kv_freshness.go](algorithms/routeutil/kv_freshness.go) |
 
 For example, set `AIBRIX_ROUTING_METRIC_STALE_THRESHOLD_MS=15000` to accept KV
 samples up to 15 seconds old. Age equal to the threshold is accepted. The age
@@ -804,7 +804,13 @@ score, preferring a fresh or never-reporting peer when load-balance routes alone
 If all candidates are unavailable, the existing tie-break/fallback still routes.
 In a multi-strategy blend `+Inf` is a penalty rather than a hard exclusion. Missing
 GPU KV usage remains neutral to preserve support for engines without the metric.
-Independent `pd` scoring and other metric consumers are outside this change.
+The blacklist load-outlier sweep checks the age of both running and waiting
+request counts and requires the same collection timestamp for both. If either
+count is stale or missing, or the timestamps differ, that model omits the pod
+from scoring and its peer baseline. When no model can score the pod, the sweep
+clears its load exclusion without counting a recovery. Cache adapters that
+only expose values retain their previous behavior.
+Independent `pd` scoring is unchanged.
 
 The default is a minimum allowance for a slow successful fetch, not a fleet-wide
 collection deadline. With many pods, bounded worker/queue capacity and backoff

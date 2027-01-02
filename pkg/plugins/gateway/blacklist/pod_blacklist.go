@@ -870,6 +870,21 @@ func (b *PodBlacklist) BlacklistReasons(pods []*v1.Pod) []string {
 	return reasons
 }
 
+// isLoadExcluded reports whether pod, not one it replaced under the same name, is load-excluded.
+func (b *PodBlacklist) isLoadExcluded(pod *v1.Pod) bool {
+	v, ok := b.pods.Load(PodKey(pod))
+	if !ok {
+		return false
+	}
+	state, ok := v.(*podFailureState)
+	if !ok {
+		return false
+	}
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	return state.uid == string(pod.UID) && state.loadExcluded
+}
+
 // SetLoadExcluded toggles load-outlier exclusion. Separate from the open/closed
 // breaker: the next sweep is the recovery check. Clearing a never-excluded
 // pod does not create a map entry. A pod the sweep does not score (loadScored),
@@ -880,50 +895,50 @@ func (b *PodBlacklist) BlacklistReasons(pods []*v1.Pod) []string {
 // un-blacklist transition specifically -- SetLoadExcluded itself has no cache
 // reference and stays a plain, dependency-free breaker so it's cheap to construct
 // in tests.
-func (b *PodBlacklist) SetLoadExcluded(pod *v1.Pod, excluded bool) (changed bool) {
+func (b *PodBlacklist) SetLoadExcluded(pod *v1.Pod, excluded bool) bool {
+	return b.setLoadExcluded(pod, excluded, true)
+}
+
+// Losing queue measurements clears the flag without reporting a recovery.
+func (b *PodBlacklist) setLoadExcluded(pod *v1.Pod, excluded, measured bool) (changed bool) {
 	if !Enabled || pod == nil || !loadScored(pod) {
 		return false
 	}
 	key := PodKey(pod)
 
-	if !excluded {
-		v, ok := b.pods.Load(key)
-		if !ok {
-			return false
-		}
-		state, ok := v.(*podFailureState)
-		if !ok {
-			return false
-		}
-		state.mu.Lock()
-		state.adoptLocked(pod)
-		changed = state.loadExcluded
-		state.loadExcluded = false
-		state.lastUpdated = time.Now()
-		b.syncCountLocked(state)
-		state.mu.Unlock()
-		if changed {
-			emitRecovery(pod, recoverLoadNormal)
-		}
-		return changed
+	var entry any
+	if excluded {
+		entry = b.entry(key)
+	} else {
+		entry, _ = b.pods.Load(key)
 	}
-
-	v := b.entry(key)
-	state, ok := v.(*podFailureState)
+	state, ok := entry.(*podFailureState)
 	if !ok {
-		klog.Errorf("PodBlacklist: unexpected type %T stored for pod %s; skipping", v, podDesc(pod, "", ""))
+		return false
+	}
+	// A periodic verdict is not activity. In particular, healthy pods
+	// should be able to age out even while they are still being scored.
+	state.mu.RLock()
+	unchanged := state.uid == string(pod.UID) && state.loadExcluded == excluded
+	// Renew a sustained exclusion well before the stale-entry sweep can
+	// remove it. An abandoned entry still expires after the normal TTL.
+	renew := excluded && time.Since(state.lastUpdated) >= podBlacklistEntryTTL/2
+	state.mu.RUnlock()
+	if unchanged && !renew {
 		return false
 	}
 	state.mu.Lock()
 	state.adoptLocked(pod)
-	changed = !state.loadExcluded
-	state.loadExcluded = true
+	changed = state.loadExcluded != excluded
+	state.loadExcluded = excluded
 	state.lastUpdated = time.Now()
 	b.syncCountLocked(state)
 	state.mu.Unlock()
-	if changed {
+	if changed && excluded {
 		emitExclusion(pod, excludeLoadOutlier)
-		klog.Warningf("pod %s blacklisted: running+waiting request count is a statistical outlier among its replicas", podDesc(pod, "", ""))
+		klog.Infof("pod %s blacklisted: running+waiting request count is a statistical outlier among its replicas", podDesc(pod, "", ""))
+	} else if changed && measured {
+		emitRecovery(pod, recoverLoadNormal)
 	}
 	return changed
 }

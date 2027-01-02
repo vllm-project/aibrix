@@ -440,8 +440,10 @@ func InitWithPodsModelMetrics(st *Store, podMetrics map[string]map[string]metric
 		}
 		if podmetrics, ok := podMetrics[podName]; ok {
 			modelName, _ := constants.ModelNameFromMetadata(metaPod.Labels, metaPod.Annotations)
+			// Model one scrape per pod, as updatePodMetricsFromTypedResultAt does.
+			collected := time.Now()
 			for metricName, metric := range podmetrics {
-				if err := st.updatePodRecord(metaPod, modelName, metricName, metrics.PodModelMetricScope, metric); err != nil {
+				if err := st.updatePodRecordAt(metaPod, modelName, metricName, metrics.PodModelMetricScope, metric, collected); err != nil {
 					return false
 				}
 			}

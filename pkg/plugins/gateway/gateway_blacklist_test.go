@@ -118,19 +118,17 @@ func TestLogPodUnBlacklisted_NilPodIsHarmless(t *testing.T) {
 	server := &Server{cache: new(MockCache)}
 
 	assert.NotPanics(t, func() { server.logPodUnBlacklisted(nil) })
-	assert.Zero(t, server.getGlobalRunningRequestsByPod(nil))
 	assert.Zero(t, server.podEngineTotal(nil))
 }
 
 // The un-blacklist line has to carry the same pod/addr/model fields as the
 // "blacklisted" line it closes, so the two can be joined on a pod and model, and
-// the gateway-wide and engine totals the pod was judged on.
-func TestLogPodUnBlacklisted_NamesPodAddrModelAndTotals(t *testing.T) {
+// the engine total the pod was judged on.
+func TestLogPodUnBlacklisted_NamesPodAddrModelAndEngineTotal(t *testing.T) {
 	logs := captureKlogOutput(t)
 	pod := blacklistTestPod("3")
 	pod.Labels = map[string]string{constants.ModelLabelName: "test-model", constants.ModelLabelPort: "8000"}
 	mc := new(MockCache)
-	mc.On("GetPodRunningRequests", "3", "ns").Return(int64(4), nil)
 	engineQueueMock(mc, pod, []string{"test-model"}, []float64{7}, []float64{3})
 	server := &Server{cache: mc}
 
@@ -140,7 +138,6 @@ func TestLogPodUnBlacklisted_NamesPodAddrModelAndTotals(t *testing.T) {
 	assert.Contains(t, out, `pod="ns/3"`)
 	assert.Contains(t, out, `addr="10.0.0.3:8000"`)
 	assert.Contains(t, out, `model="test-model"`)
-	assert.Contains(t, out, "gateway_total=4")
 	assert.Contains(t, out, "engine_total=10")
 }
 
@@ -212,6 +209,38 @@ func TestPodEngineQueueDepth_ReadsPodModelScopedMetric(t *testing.T) {
 	// pod-only accessor genuinely does not have this metric.
 	_, err := store.GetMetricValueByPod(pod.Name, pod.Namespace, metrics.NumRequestsRunning)
 	assert.Error(t, err, "num_requests_running is pod+model scoped and must not be visible via the pod-only accessor")
+}
+
+type queueRecordCache struct {
+	*cache.Store
+	records map[string]cache.MetricRecord
+}
+
+func (c *queueRecordCache) GetMetricRecordByPodModel(_, _, _, name string) (cache.MetricRecord, error) {
+	return c.records[name], nil
+}
+
+func TestPodEngineQueueDepthRequiresTwoFreshCounts(t *testing.T) {
+	pod := blacklistTestPod("1")
+	now := time.Now()
+	fresh := cache.MetricRecord{Value: &metrics.SimpleMetricValue{Value: 5}, Timestamp: now}
+	c := &queueRecordCache{records: map[string]cache.MetricRecord{}}
+	s := &Server{cache: c}
+	for _, name := range []string{metrics.NumRequestsRunning, metrics.NumRequestsWaiting} {
+		c.records[metrics.NumRequestsRunning], c.records[metrics.NumRequestsWaiting] = fresh, fresh
+		for _, bad := range []cache.MetricRecord{
+			// Individually fresh counts from different scrapes cannot be added.
+			{Value: fresh.Value, Timestamp: now.Add(-time.Millisecond)},
+			{Value: fresh.Value, Timestamp: now.Add(-cache.RoutingMetricStaleThreshold() - time.Second)},
+			{Value: fresh.Value},
+			{Value: &metrics.SimpleMetricValue{Value: -1}, Timestamp: now},
+			{Timestamp: now},
+		} {
+			c.records[name] = bad
+			_, ok := s.podEngineQueueDepth(pod, "m")
+			require.False(t, ok, "invalid %s must invalidate the pair", name)
+		}
+	}
 }
 
 // A missing metric is an unmeasured pod, not an idle one: the load sweep leaves it out

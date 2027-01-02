@@ -3235,6 +3235,17 @@ def set_metrics():
         return {"status": "error", "message": "No data provided"}, 400
 
 
+@app.delete("/set_metrics/<name>")
+def reset_metric(name):
+    """Restore one override to its startup setting without affecting other metrics."""
+    defaults = _load_metrics_overrides()
+    if name in defaults:
+        overrides[name] = defaults[name]
+    else:
+        overrides.pop(name, None)
+    return "", 204
+
+
 # Initialize global state to keep track of metrics data
 metrics_state = {}
 
@@ -3401,7 +3412,7 @@ def metrics():
     generation_tokens_total = overrides.get(
         "generation_tokens_total", randint(100, 1024) * success_total
     )
-    running = overrides.get("running", randint(1, 100))
+    running = overrides.get("running", randint(1, 100)) or 0
     cpu_running = overrides.get("cpu_running", randint(1, 100))
     waiting = overrides.get("waiting", randint(1, 100))
     swapped = overrides.get("swapped", randint(1, 100))
@@ -3485,6 +3496,9 @@ def metrics():
             "value": overrides.get("cpu_cache_usage_perc", cpu_cache_usage_perc),
         },
     ]
+
+    # A null queue override omits that gauge while the rest of the scrape stays valid.
+    simple_metrics = [metric for metric in simple_metrics if metric["value"] is not None]
 
     # Generate all metrics
     metrics_output = ""

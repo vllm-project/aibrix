@@ -18,6 +18,7 @@ package blacklist
 
 import (
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -25,21 +26,49 @@ import (
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 
+	"github.com/vllm-project/aibrix/pkg/metrics"
 	"github.com/vllm-project/aibrix/pkg/types"
 )
 
-func TestMeanStdDev(t *testing.T) {
-	mean, stddev := meanStdDev([]float64{20, 25, 100})
-	assert.InDelta(t, 48.333, mean, 0.01)
-	assert.InDelta(t, 36.591, stddev, 0.01)
+// meanStdDev returns the population mean and standard deviation of values.
+func meanStdDev(values []float64) (mean, stddev float64) {
+	n := float64(len(values))
+	if n == 0 {
+		return 0, 0
+	}
+	var sum float64
+	for _, v := range values {
+		sum += v
+	}
+	mean = sum / n
 
-	mean, stddev = meanStdDev([]float64{5, 5, 5})
-	assert.Equal(t, 5.0, mean)
-	assert.Equal(t, 0.0, stddev)
+	var variance float64
+	for _, v := range values {
+		d := v - mean
+		variance += d * d
+	}
+	variance /= n
+	return mean, math.Sqrt(variance)
+}
 
-	mean, stddev = meanStdDev(nil)
-	assert.Equal(t, 0.0, mean)
-	assert.Equal(t, 0.0, stddev)
+func TestLoadStatsMatchesLeaveOneOut(t *testing.T) {
+	fleet := make([]float64, 256)
+	for i := range fleet {
+		fleet[i] = float64(i * i % 83)
+	}
+	for _, loads := range [][]float64{
+		{20, 25, 100}, {5, 5, 5}, {0, 0, 16}, {0, 20, 30},
+		{1e9, 1e9 + 1, 1e9 + 2, 1e9 + 100}, fleet,
+	} {
+		stats := summarizeLoads(loads)
+		for i, load := range loads {
+			peers := append(append([]float64{}, loads[:i]...), loads[i+1:]...)
+			wantMean, wantStdDev := meanStdDev(peers)
+			mean, stddev := stats.without(load)
+			require.InDelta(t, wantMean, mean, 1e-9)
+			require.InDelta(t, wantStdDev, stddev, 1e-9)
+		}
+	}
 }
 
 // loadTable maps "model/pod" to a pod's engine running+waiting request count. A pod
@@ -100,6 +129,58 @@ func TestSweepLoadOutliers_RecoveryCallbackIsOptional(t *testing.T) {
 	assert.False(t, b.IsBlacklisted(pod3))
 }
 
+// A flagged pod is held to half of both thresholds, so one hovering at the bar does not flap.
+func TestSweepLoadOutliers_ReadmitsUnderHalfEitherThreshold(t *testing.T) {
+	// Peers at 20/20 have no spread, so the min gap decides. Peers at 100/140 have a
+	// mean of 120 and a stddev of 20, so the stddev threshold decides.
+	tied, spread := [2]float64{20, 20}, [2]float64{100, 140}
+	for _, tc := range []struct {
+		name    string
+		peers   [2]float64
+		flagged bool
+		load    float64
+		want    bool
+	}{
+		{"unflagged, under the min gap", tied, false, 35, false},
+		{"flagged, under the min gap", tied, true, 35, true},
+		{"flagged, at half the min gap", tied, true, 28, true},
+		{"flagged, under half the min gap", tied, true, 27, false},
+		{"unflagged, under two stddevs", spread, false, 141, false},
+		{"flagged, over one stddev", spread, true, 141, true},
+		{"flagged, within one stddev", spread, true, 140, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var b PodBlacklist
+			pod1, pod2, pod3 := blacklistTestPod("1"), blacklistTestPod("2"), blacklistTestPod("3")
+			src := fakePods{"test-model": {pod1, pod2, pod3}}
+			loads := loadTable{"test-model/1": tc.peers[0], "test-model/2": tc.peers[1]}
+			if tc.flagged {
+				loads["test-model/3"] = 1000
+				b.sweepLoadOutliers(src, loads.depth, nil)
+				require.True(t, b.IsBlacklisted(pod3))
+			}
+			loads["test-model/3"] = tc.load
+
+			// Twice: a pod that is held keeps the same bar on later ticks.
+			b.sweepLoadOutliers(src, loads.depth, nil)
+			b.sweepLoadOutliers(src, loads.depth, nil)
+
+			assert.Equal(t, tc.want, b.IsBlacklisted(pod3))
+		})
+	}
+}
+
+func TestSweepLoadOutliers_RecreatedPodNeedsTheFullThresholds(t *testing.T) {
+	var b PodBlacklist
+	oldPod, newPod := blacklistTestPodWithUID("3", "uid-old"), blacklistTestPodWithUID("3", "uid-new")
+	b.SetLoadExcluded(oldPod, true)
+	src := fakePods{"test-model": {blacklistTestPod("1"), blacklistTestPod("2"), newPod}}
+
+	b.sweepLoadOutliers(src, loadTable{"test-model/1": 20, "test-model/2": 20, "test-model/3": 30}.depth, nil)
+
+	assert.False(t, b.IsBlacklisted(newPod))
+}
+
 // A pod with no measurement (just scaled out, or its scrape is failing) is not idle. Read as
 // load 0 it would be the baseline the one pod that is serving the traffic is scored against:
 // [20, 0, 0, 0] flags the busy one, and its traffic, and its prefix cache, would move to
@@ -145,12 +226,15 @@ func TestSweepLoadOutliers_UnmeasuredPodsAreNotLoadZeroPeers(t *testing.T) {
 
 	t.Run("a pod that loses its measurement is no longer load-excluded", func(t *testing.T) {
 		var b PodBlacklist
+		c := captureMetrics(t)
 		b.sweepLoadOutliers(src, loadTable{"test-model/1": 100, "test-model/2": 20, "test-model/3": 20, "test-model/4": 20}.depth, nil)
 		require.True(t, b.IsBlacklisted(busy))
 
-		b.sweepLoadOutliers(src, loadTable{"test-model/2": 20, "test-model/3": 20, "test-model/4": 20}.depth, nil)
+		unexpected := func(*v1.Pod) { t.Error("missing measurements cannot establish recovery") }
+		b.sweepLoadOutliers(src, loadTable{"test-model/2": 20, "test-model/3": 20, "test-model/4": 20}.depth, unexpected)
 
 		assert.False(t, b.IsBlacklisted(busy), "no data is no reason to keep excluding a pod")
+		assert.Zero(t, c.count(metrics.GatewayPodBlacklistRecoveriesTotal, map[string]string{"reason": recoverLoadNormal}))
 	})
 }
 
@@ -498,4 +582,25 @@ func TestSweepLoadOutliers_UnlistedModelDoesNotMakePodsDeparted(t *testing.T) {
 	// The next sweep lists everything, and pod3 is still gone.
 	b.sweepLoadOutliers(fakePods{"model-a": {pod1, pod2}, "model-b": {}}, loadTable{"model-a/1": 20, "model-a/2": 20}.depth, nil)
 	assert.False(t, b.IsBlacklisted(pod3))
+}
+
+func TestUnchangedLoadVerdict(t *testing.T) {
+	var b PodBlacklist
+	p := blacklistTestPodWithUID("1", "a")
+	require.True(t, b.SetLoadExcluded(p, true))
+	state := failureStateFor(t, &b, p)
+	last := state.lastUpdated
+	require.False(t, b.SetLoadExcluded(p, true))
+	require.Equal(t, last, state.lastUpdated)
+
+	state.lastUpdated = time.Now().Add(-podBlacklistEntryTTL)
+	require.False(t, b.SetLoadExcluded(p, true))
+	b.sweepStale(time.Now())
+	require.True(t, b.IsBlacklisted(p), "a sustained exclusion survives pruning")
+
+	require.True(t, b.SetLoadExcluded(p, false))
+	state.lastUpdated = time.Now().Add(-2 * podBlacklistEntryTTL)
+	require.False(t, b.SetLoadExcluded(p, false))
+	b.sweepStale(time.Now())
+	require.Zero(t, b.tracked.Load(), "repeated healthy verdicts do not pin entries")
 }

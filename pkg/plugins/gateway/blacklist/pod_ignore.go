@@ -94,16 +94,3 @@ func isPDRolePod(pod *v1.Pod) bool {
 func loadScored(pod *v1.Pod) bool {
 	return !ignoredPod(pod) && !isPDRolePod(pod)
 }
-
-// withoutLoadUnscored drops the pods loadScored rejects. The result shares pods'
-// backing array; pods must not be used afterwards, and must not be a slice
-// another reader holds (the sweeps pass a freshly filtered copy).
-func withoutLoadUnscored(pods []*v1.Pod) []*v1.Pod {
-	kept := pods[:0]
-	for _, pod := range pods {
-		if loadScored(pod) {
-			kept = append(kept, pod)
-		}
-	}
-	return kept
-}

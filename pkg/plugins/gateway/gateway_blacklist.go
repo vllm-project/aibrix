@@ -35,8 +35,7 @@ import (
 
 // Server-side glue for the pod blacklist. The breaker and its background
 // sweeps live in the blacklist package; what stays here is what needs the
-// Server's own state: the cache, the running-request totals and the
-// PodLifecycleListener registration.
+// Server's own state: the cache and the PodLifecycleListener registration.
 
 // startBlacklistSweeps starts the blacklist's background goroutines: pruning
 // of untouched entries, the load-outlier sweep and the proactive probe sweep.
@@ -131,21 +130,6 @@ func (s *Server) recordPodResponse(st *processState) {
 	s.podBlacklist.RecordResponse(st.routerCtx.TargetPod(), code)
 }
 
-// getGlobalRunningRequestsByPod is the live cross-gateway running-request count of
-// pod (a Redis read when Redis is configured), 0 when the cache does not know the
-// pod. It is for background surfaces such as the un-blacklist log line, not the
-// request path.
-func (s *Server) getGlobalRunningRequestsByPod(pod *v1.Pod) float64 {
-	if pod == nil {
-		return 0
-	}
-	count, err := s.cache.GetPodRunningRequests(pod.Name, pod.Namespace)
-	if err != nil {
-		return 0
-	}
-	return float64(count)
-}
-
 // podEngineTotal is the engine's own reported queue depth (num_requests_running +
 // num_requests_waiting) for pod, summed over every model the pod serves. A missing
 // metric reads as 0.
@@ -166,9 +150,7 @@ func (s *Server) podEngineTotal(pod *v1.Pod) float64 {
 }
 
 // logPodUnBlacklisted logs a pod's load-outlier un-blacklist transition together with
-// the live cross-gateway running-request count and the engine's running+waiting queue
-// depth, so an operator investigating why a pod tripped and recovered doesn't have to
-// separately correlate them.
+// the engine's running+waiting queue depth from the metrics cache, the load the sweep judges.
 func (s *Server) logPodUnBlacklisted(pod *v1.Pod) {
 	if pod == nil {
 		return
@@ -176,9 +158,7 @@ func (s *Server) logPodUnBlacklisted(pod *v1.Pod) {
 	const msg = "pod un-blacklisted: running+waiting request count has converged back to normal range"
 	// Same pod/addr/model fields as the matching "blacklisted" line, so the two can be joined.
 	fields := blacklist.PodLogFields(pod)
-	klog.InfoS(msg, append(fields,
-		"gateway_total", s.getGlobalRunningRequestsByPod(pod),
-		"engine_total", s.podEngineTotal(pod))...)
+	klog.InfoS(msg, append(fields, "engine_total", s.podEngineTotal(pod))...)
 }
 
 // allBlacklistedLogInterval is the minimum gap between "every ready pod is blacklisted"
@@ -419,20 +399,50 @@ func (s *Server) logAllPodsBlacklisted(routeCtx *types.RoutingContext, readyPods
 		"reasons", s.podBlacklist.BlacklistReasons(readyPods), "suppressedSinceLast", suppressed)
 }
 
-// podEngineQueueDepth returns pod's real backend load for model: the engine's own
-// num_requests_running + num_requests_waiting, i.e. requests the engine has
-// actually admitted into a batch plus those still queued behind it. ok is false when
-// the cache has no value for either metric (a pod added after the last scrape, or one
-// whose scrape is failing): such a pod is unmeasured, not idle, and the load sweep
-// leaves it out instead of scoring it, or its peers, as load 0.
-func (s *Server) podEngineQueueDepth(pod *v1.Pod, model string) (load float64, ok bool) {
-	running, err := s.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, model, metrics.NumRequestsRunning)
-	if err != nil {
+// podEngineQueueDepth needs both running and waiting counts. A stale or
+// incomplete pair is unmeasured and must not contribute to the peer baseline.
+func (s *Server) podEngineQueueDepth(pod *v1.Pod, model string) (float64, bool) {
+	if pod == nil {
 		return 0, false
 	}
-	waiting, err := s.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, model, metrics.NumRequestsWaiting)
-	if err != nil {
+	var running, waiting cache.MetricRecord
+	switch c := s.cache.(type) {
+	case *cache.Store:
+		running, waiting = c.PodQueueMetrics(pod, model)
+	case cache.MetricRecordCache:
+		var err error
+		running, err = c.GetMetricRecordByPodModel(pod.Name, pod.Namespace, model, metrics.NumRequestsRunning)
+		if err != nil {
+			return 0, false
+		}
+		waiting, err = c.GetMetricRecordByPodModel(pod.Name, pod.Namespace, model, metrics.NumRequestsWaiting)
+		if err != nil {
+			return 0, false
+		}
+	default:
+		// Preserve existing behavior for value-only cache adapters.
+		r, err := c.GetMetricValueByPodModel(pod.Name, pod.Namespace, model, metrics.NumRequestsRunning)
+		if err != nil {
+			return 0, false
+		}
+		w, err := c.GetMetricValueByPodModel(pod.Name, pod.Namespace, model, metrics.NumRequestsWaiting)
+		if err != nil {
+			return 0, false
+		}
+		return queueDepth(r, w)
+	}
+	if running.Timestamp.IsZero() || !running.Timestamp.Equal(waiting.Timestamp) ||
+		time.Since(running.Timestamp) > cache.RoutingMetricStaleThreshold() {
 		return 0, false
 	}
-	return running.GetSimpleValue() + waiting.GetSimpleValue(), true
+	return queueDepth(running.Value, waiting.Value)
+}
+
+func queueDepth(running, waiting metrics.MetricValue) (float64, bool) {
+	r, rok := metrics.NumericValue(running)
+	w, wok := metrics.NumericValue(waiting)
+	if !rok || !wok || r < 0 || w < 0 {
+		return 0, false
+	}
+	return r + w, true
 }
