@@ -15,6 +15,8 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -160,5 +162,91 @@ func TestResolveRoleEmailOrGroups(t *testing.T) {
 	}
 	if got := a.resolveRole("eve@example.com", map[string]interface{}{"groups": []interface{}{"users"}}); got != roleViewer {
 		t.Fatalf("neither: got %q", got)
+	}
+}
+
+func TestHandlerEnforcesRole(t *testing.T) {
+	a, err := NewAuthMiddleware(AuthConfig{
+		Mode: authModeBasic, SessionSecret: "secret", BasicUsername: "admin", BasicPassword: "password",
+	})
+	if err != nil {
+		t.Fatalf("NewAuthMiddleware: %v", err)
+	}
+	handler := a.Handler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	tests := []struct {
+		method, path  string
+		viewerAllowed bool
+	}{
+		{http.MethodGet, "/api/v1/deployments", true},
+		{http.MethodPost, "/api/v1/auth/logout", true},
+		{http.MethodPost, "/api/v1/files/upload", true},
+		{http.MethodPost, "/api/v1/jobs", true},
+		{http.MethodPost, "/api/v1/jobs/job-1/cancel", true},
+		{http.MethodPost, "/api/v1/playground/chat/completions", true},
+
+		{http.MethodPost, "/api/v1/deployments", false},
+		{http.MethodDelete, "/api/v1/deployments/d1", false},
+		{http.MethodPost, "/api/v1/apikeys", false},
+		{http.MethodDelete, "/api/v1/apikeys/k1", false},
+		{http.MethodPost, "/api/v1/secrets", false},
+		{http.MethodDelete, "/api/v1/secrets/s1", false},
+		{http.MethodPost, "/api/v1/models", false},
+		{http.MethodPost, "/api/v1/models/m1/deployment-templates", false},
+		{http.MethodPut, "/api/v1/models/m1/deployment-templates/t1", false},
+		{http.MethodDelete, "/api/v1/models/m1/deployment-templates/t1", false},
+		{http.MethodPost, "/api/v1/injection/config", false},
+		{http.MethodDelete, "/api/v1/injection/config", false},
+		{http.MethodDelete, "/api/v1/jobs", false},
+		{http.MethodPost, "/api/v1/jobs/a/b/cancel", false},
+		{http.MethodPost, "/api/v1/not-listed", false},
+	}
+	for _, tt := range tests {
+		for _, role := range []string{roleAdmin, roleViewer, ""} {
+			t.Run(role+" "+tt.method+" "+tt.path, func(t *testing.T) {
+				login := httptest.NewRecorder()
+				req := httptest.NewRequest(tt.method, tt.path, nil)
+				if err := a.setSessionCookie(login, req, &UserInfo{ID: "u1", Role: role}, ""); err != nil {
+					t.Fatalf("setSessionCookie: %v", err)
+				}
+				for _, cookie := range login.Result().Cookies() {
+					req.AddCookie(cookie)
+				}
+				want := http.StatusForbidden
+				if role == roleAdmin || tt.viewerAllowed {
+					want = http.StatusOK
+				}
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				if rec.Code != want {
+					t.Fatalf("got status %d want %d", rec.Code, want)
+				}
+			})
+		}
+	}
+}
+
+func TestBasicModeRequiresCredentials(t *testing.T) {
+	tests := []struct {
+		name, username, password string
+		wantErr                  bool
+	}{
+		{"both unset", "", "", true},
+		{"no username", "", "password", true},
+		{"no password", "admin", "", true},
+		{"both set", "admin", "password", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := NewAuthMiddleware(AuthConfig{
+				Mode: authModeBasic, SessionSecret: "secret",
+				BasicUsername: tt.username, BasicPassword: tt.password,
+			})
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("got error %v, want error %v", err, tt.wantErr)
+			}
+		})
 	}
 }

@@ -225,6 +225,24 @@ msgid ""
 msgstr "使用外部身份提供方。当提供方或签名算法需要时，必须设置 ``OIDC_CLIENT_SECRET`` 。"
 
 #: ../../source/production/console.rst:125
+msgid ""
+"The Console does not start in ``basic`` mode when ``BASIC_USERNAME`` or "
+"``BASIC_PASSWORD`` is empty."
+msgstr ""
+"``basic`` 模式下，如果 ``BASIC_USERNAME`` 或 ``BASIC_PASSWORD`` 为空，Console 不会启动。"
+
+#: ../../source/production/console.rst:128
+msgid ""
+"In ``oidc`` mode, users listed in ``OIDC_ADMIN_EMAILS`` or in a group "
+"listed in ``OIDC_ADMIN_GROUPS`` are admins. Other users are viewers. "
+"Viewers can read, upload files, create batch jobs, cancel their own jobs "
+"and use the playground. All other changes need the admin role."
+msgstr ""
+"``oidc`` 模式下，``OIDC_ADMIN_EMAILS`` 中的用户，以及属于 ``OIDC_ADMIN_GROUPS`` "
+"中任一组的用户是管理员（admin），其他用户是只读用户（viewer）。viewer 可以查看内容、上传文件、"
+"创建批处理任务、取消自己的任务和使用 Playground。其他修改操作都需要 admin 角色。"
+
+#: ../../source/production/console.rst:125
 msgid "Example OIDC configuration:"
 msgstr "OIDC 配置示例："
 
