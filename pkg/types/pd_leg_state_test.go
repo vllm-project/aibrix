@@ -80,6 +80,10 @@ func TestPDLegStateNilReceiverIsInert(t *testing.T) {
 	assert.Nil(t, bare.PrefillSucceeded())
 	assert.True(t, bare.PrefillSucceededAt().IsZero())
 	assert.True(t, bare.LastDecodeChunk().IsZero())
+
+	var nilCtx *RoutingContext
+	assert.NotPanics(t, func() { nilCtx.SendPDRequestIDAsHeader() })
+	assert.Empty(t, nilCtx.EngineRequestID())
 }
 
 // The prefill-success edge has the same close-once contract as the failure

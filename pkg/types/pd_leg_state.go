@@ -582,6 +582,9 @@ func (r *RoutingContext) SendPDRequestIDAsHeader() {
 // need an id that no other dispatch uses, and RequestID can be the trace id of
 // the client, which several requests share.
 func (r *RoutingContext) EngineRequestID() string {
+	if r == nil {
+		return ""
+	}
 	if leg := r.PDLeg(); leg != nil && leg.ridInHeader.Load() {
 		if rid := leg.RID(); rid != "" {
 			return rid
