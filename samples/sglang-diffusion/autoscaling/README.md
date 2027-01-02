@@ -41,7 +41,11 @@ The gauge can lag behind submissions while the scheduler is busy.
 
 Queued jobs stay on the original Pod. To verify the second server,
 port-forward its Pod on a different local port and [generate a video](../README.md#generate-a-video)
-there. Keep polling that same endpoint. Job state is local to each
+there. Keep polling that same endpoint.
+
+`num_requests_waiting` excludes running jobs. A Pod with an empty queue
+reports zero even while generating a video. After the 120-second cooldown,
+KPA can scale in before the job finishes. Job state is local to each
 process and can be lost on scale-in. Use disposable jobs for this test.
 
 Stop the port-forwards and remove the test resources from the first terminal.
