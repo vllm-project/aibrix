@@ -793,9 +793,11 @@ If all candidates are unavailable, the existing tie-break/fallback still routes.
 In a multi-strategy blend `+Inf` is a penalty rather than a hard exclusion. Missing
 GPU KV usage remains neutral to preserve support for engines without the metric.
 The blacklist load-outlier sweep checks the age of both running and waiting
-request counts. If either count is stale or missing, the pod is omitted from
-the peer baseline and cannot be flagged by that model on this sweep. Cache
-adapters that only expose values retain their previous behavior.
+request counts and requires the same collection timestamp for both. If either
+count is stale or missing, or the timestamps differ, that model omits the pod
+from scoring and its peer baseline. When no model can score the pod, the sweep
+clears its load exclusion without counting a recovery. Cache adapters that
+only expose values retain their previous behavior.
 Independent `pd` scoring is unchanged.
 
 The default is a minimum allowance for a slow successful fetch, not a fleet-wide

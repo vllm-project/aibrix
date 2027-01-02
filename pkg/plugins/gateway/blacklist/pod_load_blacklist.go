@@ -94,7 +94,7 @@ func (b *PodBlacklist) metricSweepPods(list types.PodList) []*v1.Pod {
 // mean of its *peers* (leave-one-out, not the whole group including
 // itself -- see sweepLoadOutliers for why). src supplies the models and their
 // pods, depth the per-pod load, and onRecovered (optional) is told when a pod
-// leaves load exclusion, so the caller can attach its own context to that log.
+// returns to normal load. Missing measurements do not establish recovery.
 //
 // This is deliberately based on the engine's own metrics rather than
 // GetPodRunningRequests (the gateway-local in-flight counter used elsewhere
@@ -154,16 +154,18 @@ func (b *PodBlacklist) sweepLoadOutliers(src PodSource, depth QueueDepthFunc, on
 	defer b.publishExcludedPods()
 	type podVerdict struct {
 		pod     *v1.Pod
+		scored  bool
 		outlier bool
 	}
 	verdicts := make(map[string]*podVerdict)
-	mark := func(pod *v1.Pod, outlier bool) {
+	verdict := func(pod *v1.Pod) *podVerdict {
 		key := PodKey(pod)
-		if existing, ok := verdicts[key]; ok {
-			existing.outlier = existing.outlier || outlier
-			return
+		v := verdicts[key]
+		if v == nil {
+			v = &podVerdict{pod: pod}
+			verdicts[key] = v
 		}
-		verdicts[key] = &podVerdict{pod: pod, outlier: outlier}
+		return v
 	}
 
 	// A pod that leaves the cache is never scored again, so nothing would lift its load
@@ -196,38 +198,23 @@ func (b *PodBlacklist) sweepLoadOutliers(src PodSource, depth QueueDepthFunc, on
 		// same holds for a prefill, decode or encode pod (loadScored).
 		pods := b.metricSweepPods(podsArr)
 
-		if len(pods) < loadOutlierMinPods {
-			// Too few replicas for mean/stddev to mean anything -- from this
-			// model's point of view these pods have nothing demanding
-			// exclusion (they may still end up excluded via another model
-			// they also belong to, per the OR above).
-			for _, pod := range pods {
-				mark(pod, false)
-			}
-			continue
-		}
-
-		// Only the pods that have a measurement are scored, and they are each other's peers.
-		// One without is given no verdict by this model (it has nothing demanding
-		// exclusion), and does not count toward loadOutlierMinPods.
-		scored := make([]*v1.Pod, 0, len(pods))
+		// Keep an unscored verdict for pods without a complete measurement or
+		// enough peers. They can leave exclusion but cannot prove recovery.
+		scored := make([]*podVerdict, 0, len(pods))
 		loads := make([]float64, 0, len(pods))
 		for _, pod := range pods {
-			load, ok := depth(pod, model)
-			if !ok {
-				mark(pod, false)
+			v := verdict(pod)
+			if len(pods) < loadOutlierMinPods {
 				continue
 			}
-			scored = append(scored, pod)
-			loads = append(loads, load)
+			if load, ok := depth(pod, model); ok {
+				scored = append(scored, v)
+				loads = append(loads, load)
+			}
 		}
 		if len(scored) < loadOutlierMinPods {
-			for _, pod := range scored {
-				mark(pod, false)
-			}
 			continue
 		}
-		pods = scored
 
 		// Each pod is scored against the mean/stddev of its *peers*, not the
 		// whole group including itself: folding the candidate into its own
@@ -238,28 +225,35 @@ func (b *PodBlacklist) sweepLoadOutliers(src PodSource, depth QueueDepthFunc, on
 		// more than sqrt(n-1) population-stddev from a mean that includes
 		// it -- for n=3 that cap is ~1.41, always below this threshold).
 		stats := summarizeLoads(loads)
-		for i := range pods {
+		for i, v := range scored {
 			mean, stddev := stats.without(loads[i])
 			gap := loads[i] - mean
 			// Staying excluded takes half of each threshold, so a pod near the bar does not flap.
 			stdDevs, minGap := loadOutlierStdDevThreshold, loadOutlierMinGap
-			if b.isLoadExcluded(pods[i]) {
+			if b.isLoadExcluded(v.pod) {
 				stdDevs, minGap = stdDevs/2, minGap/2
 			}
 			// Both conditions must hold -- see loadOutlierMinGap for why
 			// the stddev-scaled threshold alone is unreliable at small
 			// replica counts and against tied peers.
 			outlier := gap > stdDevs*stddev && gap >= minGap
-			mark(pods[i], outlier)
+			v.scored = true
+			v.outlier = v.outlier || outlier
 			if outlier {
-				klog.InfoS("pod flagged as a load outlier: running+waiting request count is a statistical outlier among its replicas",
-					"pod", pods[i].Name, "model", model, "load", loads[i], "peer_mean", mean, "peer_stddev", stddev, "gap", gap, "min_gap", minGap)
+				klog.V(4).InfoS("pod flagged as a load outlier: running+waiting request count is a statistical outlier among its replicas",
+					"pod", v.pod.Name, "model", model, "load", loads[i], "peer_mean", mean, "peer_stddev", stddev, "gap", gap, "min_gap", minGap)
 			}
 		}
 	}
 
 	for _, v := range verdicts {
-		if changed := b.SetLoadExcluded(v.pod, v.outlier); changed && !v.outlier && onRecovered != nil {
+		changed := b.setLoadExcluded(v.pod, v.outlier, v.scored)
+		if !changed || v.outlier {
+			continue
+		}
+		if !v.scored {
+			klog.InfoS("load exclusion cleared without enough fresh queue measurements", "pod", PodKey(v.pod))
+		} else if onRecovered != nil {
 			onRecovered(v.pod)
 		}
 	}

@@ -408,6 +408,7 @@ func (s *Server) podEngineQueueDepth(pod *v1.Pod, model string) (float64, bool) 
 	records, timestamped := s.cache.(cache.MetricRecordCache)
 	now := time.Now()
 	var load float64
+	var collected time.Time
 	for _, name := range [...]string{metrics.NumRequestsRunning, metrics.NumRequestsWaiting} {
 		var value metrics.MetricValue
 		if timestamped {
@@ -415,6 +416,12 @@ func (s *Server) podEngineQueueDepth(pod *v1.Pod, model string) (float64, bool) 
 			if err != nil || record.Timestamp.IsZero() || now.Sub(record.Timestamp) > cache.RoutingMetricStaleThreshold() {
 				return 0, false
 			}
+			// The cache publishes the two gauges separately with one timestamp
+			// per scrape. Never add a new running count to an old waiting count.
+			if !collected.IsZero() && !collected.Equal(record.Timestamp) {
+				return 0, false
+			}
+			collected = record.Timestamp
 			value = record.Value
 		} else {
 			// Preserve existing behavior for value-only cache adapters.

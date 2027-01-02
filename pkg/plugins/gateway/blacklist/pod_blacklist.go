@@ -895,7 +895,12 @@ func (b *PodBlacklist) isLoadExcluded(pod *v1.Pod) bool {
 // un-blacklist transition specifically -- SetLoadExcluded itself has no cache
 // reference and stays a plain, dependency-free breaker so it's cheap to construct
 // in tests.
-func (b *PodBlacklist) SetLoadExcluded(pod *v1.Pod, excluded bool) (changed bool) {
+func (b *PodBlacklist) SetLoadExcluded(pod *v1.Pod, excluded bool) bool {
+	return b.setLoadExcluded(pod, excluded, true)
+}
+
+// Losing queue measurements clears the flag without reporting a recovery.
+func (b *PodBlacklist) setLoadExcluded(pod *v1.Pod, excluded, measured bool) (changed bool) {
 	if !Enabled || pod == nil || !loadScored(pod) {
 		return false
 	}
@@ -917,7 +922,7 @@ func (b *PodBlacklist) SetLoadExcluded(pod *v1.Pod, excluded bool) (changed bool
 		state.lastUpdated = time.Now()
 		b.syncCountLocked(state)
 		state.mu.Unlock()
-		if changed {
+		if changed && measured {
 			emitRecovery(pod, recoverLoadNormal)
 		}
 		return changed
@@ -938,7 +943,7 @@ func (b *PodBlacklist) SetLoadExcluded(pod *v1.Pod, excluded bool) (changed bool
 	state.mu.Unlock()
 	if changed {
 		emitExclusion(pod, excludeLoadOutlier)
-		klog.Warningf("pod %s blacklisted: running+waiting request count is a statistical outlier among its replicas", podDesc(pod, "", ""))
+		klog.Infof("pod %s blacklisted: running+waiting request count is a statistical outlier among its replicas", podDesc(pod, "", ""))
 	}
 	return changed
 }

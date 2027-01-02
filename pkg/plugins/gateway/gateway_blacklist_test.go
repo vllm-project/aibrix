@@ -229,6 +229,8 @@ func TestPodEngineQueueDepthRequiresTwoFreshCounts(t *testing.T) {
 	for _, name := range []string{metrics.NumRequestsRunning, metrics.NumRequestsWaiting} {
 		c.records[metrics.NumRequestsRunning], c.records[metrics.NumRequestsWaiting] = fresh, fresh
 		for _, bad := range []cache.MetricRecord{
+			// Individually fresh counts from different scrapes cannot be added.
+			{Value: fresh.Value, Timestamp: now.Add(-time.Millisecond)},
 			{Value: fresh.Value, Timestamp: now.Add(-cache.RoutingMetricStaleThreshold() - time.Second)},
 			{Value: fresh.Value},
 			{Value: &metrics.SimpleMetricValue{Value: -1}, Timestamp: now},

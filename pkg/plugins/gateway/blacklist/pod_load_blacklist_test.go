@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 
+	"github.com/vllm-project/aibrix/pkg/metrics"
 	"github.com/vllm-project/aibrix/pkg/types"
 )
 
@@ -225,12 +226,15 @@ func TestSweepLoadOutliers_UnmeasuredPodsAreNotLoadZeroPeers(t *testing.T) {
 
 	t.Run("a pod that loses its measurement is no longer load-excluded", func(t *testing.T) {
 		var b PodBlacklist
+		c := captureMetrics(t)
 		b.sweepLoadOutliers(src, loadTable{"test-model/1": 100, "test-model/2": 20, "test-model/3": 20, "test-model/4": 20}.depth, nil)
 		require.True(t, b.IsBlacklisted(busy))
 
-		b.sweepLoadOutliers(src, loadTable{"test-model/2": 20, "test-model/3": 20, "test-model/4": 20}.depth, nil)
+		unexpected := func(*v1.Pod) { t.Error("missing measurements cannot establish recovery") }
+		b.sweepLoadOutliers(src, loadTable{"test-model/2": 20, "test-model/3": 20, "test-model/4": 20}.depth, unexpected)
 
 		assert.False(t, b.IsBlacklisted(busy), "no data is no reason to keep excluding a pod")
+		assert.Zero(t, c.count(metrics.GatewayPodBlacklistRecoveriesTotal, map[string]string{"reason": recoverLoadNormal}))
 	})
 }
 
