@@ -282,6 +282,59 @@ func TestUpdateStatusPreservesProgressDeadlineAcrossReconcileError(t *testing.T)
 	}
 }
 
+// A PodSet that is being deleted still counts as updated in its role. Until it is gone,
+// UpdatedReadyReplicas must not exceed UpdatedReplicas or refresh the progress deadline.
+func TestUpdateStatusWhilePodSetDrains(t *testing.T) {
+	scheme := runtime.NewScheme()
+	assert.NoError(t, orchestrationv1alpha1.AddToScheme(scheme))
+
+	revision := &appsv1.ControllerRevision{ObjectMeta: metav1.ObjectMeta{Name: "pooled-storm-rev1"}}
+	started := time.Now().Add(-time.Minute).Truncate(time.Second)
+	stormService := newPooledStormServiceWithSurge(0)
+	stormService.Status = orchestrationv1alpha1.StormServiceStatus{
+		Replicas:      1,
+		ReadyReplicas: 1,
+		Conditions: orchestrationv1alpha1.Conditions{
+			progressingCondition(corev1.ConditionTrue, ProgressingReason, started, started),
+		},
+	}
+	roleSet := pooledRoleSet(stormService, "pooled-storm-roleset-a", revision.Name, false)
+	roleSet.Spec = *stormService.Spec.Template.Spec
+	roleSet.Status = orchestrationv1alpha1.RoleSetStatus{
+		Conditions: orchestrationv1alpha1.Conditions{
+			*ctrlutils.NewCondition(orchestrationv1alpha1.RoleSetReady, corev1.ConditionTrue, "", ""),
+		},
+		Roles: []orchestrationv1alpha1.RoleStatus{{
+			Name: "engine", Replicas: 2, ReadyReplicas: 1, NotReadyReplicas: 1, UpdatedReplicas: 2, UpdatedReadyReplicas: 1,
+		}},
+	}
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(stormService).
+		WithObjects(stormService, roleSet).
+		Build()
+	r := &StormServiceReconciler{Client: fakeClient, Scheme: scheme}
+
+	ready, err := r.updateStatus(context.Background(), stormService, nil, revision, revision, 0)
+	assert.NoError(t, err)
+	assert.False(t, ready)
+	assert.Equal(t, int32(0), stormService.Status.UpdatedReplicas)
+	assert.Equal(t, int32(0), stormService.Status.UpdatedReadyReplicas)
+	progressing := ctrlutils.GetCondition(stormService.Status.Conditions, orchestrationv1alpha1.StormServiceProgressing)
+	assert.True(t, progressing.LastUpdateTime.Time.Equal(started), "draining must not refresh the progress deadline")
+
+	// The PodSet is gone.
+	roleSet.Status.Roles = []orchestrationv1alpha1.RoleStatus{{
+		Name: "engine", Replicas: 1, ReadyReplicas: 1, UpdatedReplicas: 1, UpdatedReadyReplicas: 1,
+	}}
+	assert.NoError(t, fakeClient.Update(context.Background(), roleSet))
+	ready, err = r.updateStatus(context.Background(), stormService, nil, revision, revision, 0)
+	assert.NoError(t, err)
+	assert.True(t, ready)
+	assert.Equal(t, int32(1), stormService.Status.UpdatedReplicas)
+	assert.Equal(t, int32(1), stormService.Status.UpdatedReadyReplicas)
+}
+
 func TestSyncHeadlessService(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = corev1.AddToScheme(scheme)

@@ -383,9 +383,9 @@ func (r *StormServiceReconciler) updateStatus(ctx context.Context, stormService 
 		}
 		if isRoleSetMatchRevision(rs, updateRevision.Name) && isAllRoleUpdated(rs) {
 			stormService.Status.UpdatedReplicas++
-		}
-		if isRoleSetMatchRevision(rs, updateRevision.Name) && utils.IsRoleSetReady(rs) && isAllRoleUpdatedAndReady(rs) {
-			stormService.Status.UpdatedReadyReplicas++
+			if utils.IsRoleSetReady(rs) && isAllRoleUpdatedAndReady(rs) {
+				stormService.Status.UpdatedReadyReplicas++
+			}
 		}
 	}
 	if stormService.Status.CurrentReplicas == 0 {
