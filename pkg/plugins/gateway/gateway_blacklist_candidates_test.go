@@ -110,8 +110,6 @@ func (f *candidateBlacklistFleet) addrOf(i int) string {
 // request must still never reach an excluded pod while a healthy one exists: neither when some of
 // its candidates are excluded, nor when all of them are.
 func Test_selectTargetPod_CandidateStageNeverRoutesToBlacklistedPod(t *testing.T) {
-	// These fleets are mostly excluded, past the cap that would route across them all.
-	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(100))
 	tests := []struct {
 		name    string
 		n, k    int
@@ -123,6 +121,7 @@ func Test_selectTargetPod_CandidateStageNeverRoutesToBlacklistedPod(t *testing.T
 		// almost every request finds its whole candidate set excluded.
 		{"one healthy pod", 50, 4, func(i int) bool { return i == 17 }},
 		{"half excluded", 40, 8, func(i int) bool { return i%2 == 0 }},
+		{"minority excluded", 40, 8, func(i int) bool { return i%4 != 0 }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -147,7 +146,6 @@ func Test_selectTargetPod_CandidateStageNeverRoutesToBlacklistedPod(t *testing.T
 // Every ready pod excluded is the one case where the blacklist is ignored: the request still
 // routes, as it did when the whole fleet was filtered first.
 func Test_selectTargetPod_CandidateStageAllBlacklistedStillRoutes(t *testing.T) {
-	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(100))
 	f := newCandidateBlacklistFleet(t, 30, 4)
 	f.blacklist(func(int) bool { return true })
 
@@ -156,59 +154,6 @@ func Test_selectTargetPod_CandidateStageAllBlacklistedStillRoutes(t *testing.T) 
 		require.NoError(t, err)
 		require.NotEmpty(t, addr)
 	}
-}
-
-// Under the default cap a fleet with a minority excluded still never sends a request to an
-// excluded pod, even though a sample of K candidates can be mostly excluded by chance: the stage
-// then runs again over the pods that are not.
-func Test_selectTargetPod_CandidateStageUnderTheCapNeverRoutesToBlacklistedPod(t *testing.T) {
-	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(50))
-	f := newCandidateBlacklistFleet(t, 40, 8)
-	f.blacklist(func(i int) bool { return i%4 == 0 }) // a quarter of the fleet
-	excluded := map[string]bool{}
-	for i := range f.pods {
-		if i%4 == 0 {
-			excluded[f.addrOf(i)] = true
-		}
-	}
-
-	for i := 0; i < 400; i++ {
-		addr, err := f.route()
-		require.NoError(t, err)
-		require.False(t, excluded[addr], "request %d was routed to %s, an excluded pod", i, addr)
-	}
-}
-
-// Past the cap the blacklist is ignored: most of the fleet excluded is more likely a wrong
-// verdict about many pods than most of a fleet failing, and the few pods left would carry
-// everything. The request is routed across the pods as if none were excluded, and counted.
-func Test_selectTargetPod_CandidateStageOverTheCapRoutesAcrossAllPods(t *testing.T) {
-	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(50))
-	counts := captureFallbackCounts(t)
-	f := newCandidateBlacklistFleet(t, 40, 8)
-	f.blacklist(func(i int) bool { return i%4 != 0 }) // three quarters of the fleet
-	excluded := map[string]bool{}
-	for i := range f.pods {
-		if i%4 != 0 {
-			excluded[f.addrOf(i)] = true
-		}
-	}
-
-	toExcluded := 0
-	for i := 0; i < 300; i++ {
-		addr, err := f.route()
-		require.NoError(t, err)
-		if excluded[addr] {
-			toExcluded++
-		}
-	}
-
-	assert.Positive(t, toExcluded, "the blacklist is ignored, so the excluded pods are routed to again")
-	// The cap is judged on the candidates a request is given, so a sample of 8 that happens to hold
-	// at most half excluded pods keeps its exclusions: with three quarters of the fleet excluded
-	// that is about 11% of requests (a binomial 8, 0.75), so nearly all fall back, not all.
-	assert.GreaterOrEqual(t, counts.get(fallbackOverCap), 200, "most requests are counted")
-	assert.Zero(t, counts.get(fallbackAllExcluded))
 }
 
 // The replica-inflight filter runs after the blacklist's, so it must not see an excluded pod,
@@ -302,7 +247,6 @@ func (f *candidateBlacklistFleet) limitInflight(limit int64, running map[string]
 // filter reads no more than the K candidates.
 func Test_selectTargetPod_CandidateStageWithReplicaInflightNeverRoutesToBlacklistedPod(t *testing.T) {
 	// One healthy pod of 50 with K=4: almost every request finds its whole candidate set excluded.
-	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(100))
 	f := newCandidateBlacklistFleet(t, 50, 4)
 	f.blacklist(func(i int) bool { return i != 17 })
 	reads := f.limitInflight(1000, nil)
@@ -322,7 +266,6 @@ func Test_selectTargetPod_CandidateStageWithReplicaInflightNeverRoutesToBlacklis
 // The same with the healthy replica full: the request is rejected, however the stage drew its
 // candidates, and never sent to an excluded pod that has room.
 func Test_selectTargetPod_CandidateStageWithReplicaInflightRejectsWhenOnlyTheHealthyPodIsFull(t *testing.T) {
-	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(100))
 	f := newCandidateBlacklistFleet(t, 50, 4)
 	f.blacklist(func(i int) bool { return i != 17 })
 	f.limitInflight(2, map[string]int64{"ns/pod-017": 2})
@@ -357,7 +300,6 @@ func candidateSelectionsFor(t *testing.T, model string) float64 {
 // Running the stage again over the pods the blacklist did not exclude is part of the same
 // decision, so a request is counted as narrowed once, not once per pass.
 func Test_selectTargetPod_CandidateStageRerunIsCountedOnce(t *testing.T) {
-	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(100))
 	// Ten healthy pods of 100 with K=4: the candidates of about two requests in three are all
 	// excluded, and the stage then runs again over ten pods, more than K, so it narrows again.
 	f := newCandidateBlacklistFleet(t, 100, 4)
@@ -436,9 +378,8 @@ func (f *candidateBlacklistFleet) routeWith(algo types.RoutingAlgorithm) (string
 
 // On a loaded fleet where healthy pods carry running requests and blacklisted pods have drained
 // to zero, filtering the 4K scout before ranking keeps blacklisted pods out of the K/2 ranked
-// slots and avoids pushing decisions below the cap into the O(N) full-fleet reselect (#3541).
-func Test_selectTargetPod_CandidateStageLoadedFleetUnderCapDoesNotPoisonRankedSlots(t *testing.T) {
-	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(50))
+// slots and avoids unnecessary O(N) full-fleet reselection (#3541).
+func Test_selectTargetPod_CandidateStageLoadedFleetDoesNotPoisonRankedSlots(t *testing.T) {
 	const (
 		n        = 500
 		k        = 16
@@ -447,7 +388,7 @@ func Test_selectTargetPod_CandidateStageLoadedFleetUnderCapDoesNotPoisonRankedSl
 	)
 
 	for _, algo := range []types.RoutingAlgorithm{least.RouterLeastRequest, routing.RouterLoadBalance} {
-		for _, pct := range []int{15, 20} {
+		for _, pct := range []int{15, 20, 60} {
 			t.Run(fmt.Sprintf("%s_%dpct_blacklisted", algo, pct), func(t *testing.T) {
 				f, excludedAddrs := newLoadedCandidateBlacklistFleet(t, n, k, pct)
 				fallbacks := captureBlacklistMetricCounts(t, metrics.GatewayPodBlacklistFallbackTotal)
@@ -478,57 +419,19 @@ func Test_selectTargetPod_CandidateStageLoadedFleetUnderCapDoesNotPoisonRankedSl
 					require.NoError(t, err)
 					require.False(t, excludedAddrs[addr], "request %d was routed to excluded pod %s", i, addr)
 				}
-				assert.Zero(t, reselects.get(fallbackOverCap), "under the cap, loaded fleet must not trigger over_cap reselects")
-				assert.Zero(t, reselects.get(fallbackAllExcluded), "under the cap, loaded fleet must not trigger all_excluded reselects")
-				assert.Zero(t, fallbacks.get(fallbackOverCap))
+				assert.Zero(t, reselects.get(fallbackAllExcluded), "ranked slots should keep eligible pods")
 				assert.Zero(t, fallbacks.get(fallbackAllExcluded))
 			})
 		}
 	}
 }
 
-// On a loaded fleet past the exclusion cap (60% blacklisted > 50% default cap), the scout filter
-// must judge the cap on the scout and leave it unfiltered when over cap, so decisions still route
-// across blacklisted pods instead of concentrating all traffic on the remaining healthy minority.
-func Test_selectTargetPod_CandidateStageLoadedFleetOverCapRoutesAcrossBlacklistedPods(t *testing.T) {
-	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(50))
-	const (
-		n        = 500
-		k        = 16
-		requests = 400
-	)
-
-	f, excludedAddrs := newLoadedCandidateBlacklistFleet(t, n, k, 60)
-	fallbacks := captureFallbackCounts(t)
-
-	toExcluded := 0
-	for i := 0; i < requests; i++ {
-		addr, err := f.routeWith(least.RouterLeastRequest)
-		require.NoError(t, err)
-		if excludedAddrs[addr] {
-			toExcluded++
-		}
-	}
-
-	// With 60% of 500 pods blacklisted and a 64-pod scout, ~94% of scouts exceed the 50% cap
-	// and fall through to route across the zero-load blacklisted pods. Without the scout cap
-	// check, toExcluded drops to 0.
-	assert.GreaterOrEqual(t, toExcluded, requests*3/4,
-		"past the cap, most requests must still route across blacklisted pods (got %d/%d)", toExcluded, requests)
-	assert.GreaterOrEqual(t, fallbacks.get(fallbackOverCap), requests*3/4,
-		"over_cap fallback must be counted")
-	assert.Zero(t, fallbacks.get(fallbackAllExcluded))
-}
-
-// When the candidate set hits all_excluded or over_cap while the fleet as a whole stays within
-// the cap, excludeBlacklistedCandidates re-runs the stage over all healthy pods and increments
-// gateway_pod_blacklist_reselect_total with the candidate-level reason.
+// Reselect only if none of the sampled candidates can serve the request.
 func Test_excludeBlacklistedCandidates_CountsReselect(t *testing.T) {
-	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(50))
 	fallbacks := captureBlacklistMetricCounts(t, metrics.GatewayPodBlacklistFallbackTotal)
 	reselects := captureBlacklistMetricCounts(t, metrics.GatewayPodBlacklistReselectTotal)
 
-	// 40 pods with 10 blacklisted (25% fleet, under the 50% cap).
+	// 40 pods with 10 blacklisted.
 	f := newCandidateBlacklistFleet(t, 40, 8)
 	f.blacklist(func(i int) bool { return i < 10 })
 
@@ -547,18 +450,13 @@ func Test_excludeBlacklistedCandidates_CountsReselect(t *testing.T) {
 		assert.False(t, f.server.podBlacklist.IsBlacklisted(pod))
 	}
 	assert.Equal(t, 1, reselects.get(fallbackAllExcluded))
-	assert.Zero(t, reselects.get(fallbackOverCap))
 
-	// Case 2: 5 of 8 candidates are blacklisted (62.5% > 50% cap) -> over_cap reselect.
-	overCapCands := append(append([]*v1.Pod{}, f.pods[:5]...), f.pods[10:13]...)
-	got = f.server.excludeBlacklistedCandidates(ctx, router, f.pods, overCapCands)
-	require.Len(t, got, 8)
-	for _, pod := range got {
-		assert.False(t, f.server.podBlacklist.IsBlacklisted(pod))
-	}
-	assert.Equal(t, 1, reselects.get(fallbackOverCap))
-	assert.Zero(t, fallbacks.get(fallbackAllExcluded), "reselect did not ignore the blacklist")
-	assert.Zero(t, fallbacks.get(fallbackOverCap), "reselect did not ignore the blacklist")
+	// A single eligible candidate is enough. Do not resample the fleet.
+	mixed := append(append([]*v1.Pod{}, f.pods[:7]...), f.pods[10])
+	got = f.server.excludeBlacklistedCandidates(ctx, router, f.pods, mixed)
+	require.Equal(t, f.pods[10:11], got)
+	assert.Equal(t, 1, reselects.get(fallbackAllExcluded))
+	assert.Zero(t, fallbacks.get(fallbackAllExcluded))
 }
 
 // When the blacklist is off or has no excluded pods, scoutBlacklistFilter returns nil so the
@@ -662,13 +560,13 @@ var twoRoleSetEPD = []string{
 // While a RoleSet is still complete without them, blacklisted prefill, decode and encode pods
 // are dropped from what the PD router sees, and the blacklist is not ignored.
 func Test_selectTargetPod_PDDropsBlacklistedRolePodsWhileARoleSetIsComplete(t *testing.T) {
-	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(100))
 	cases := []struct {
 		name        string
 		blacklisted []string
 	}{
 		{"one prefill of a RoleSet with two", []string{"prefill-a0"}},
 		{"every prefill of one RoleSet", []string{"prefill-a0", "prefill-a1"}},
+		{"three of five serving pods", []string{"prefill-a0", "prefill-a1", "decode-a0"}},
 		{"the decode of one RoleSet", []string{"decode-b0"}},
 		{"an encoder", []string{"encode-a0"}},
 		{"a pod of each role in different RoleSets", []string{"prefill-a0", "decode-b0", "encode-b0"}},
@@ -690,7 +588,6 @@ func Test_selectTargetPod_PDDropsBlacklistedRolePodsWhileARoleSetIsComplete(t *t
 // the prefill and decode pods it would have had with the blacklist off. Excluded encoders stay
 // out, since a RoleSet with no encoder is still served.
 func Test_selectTargetPod_PDIgnoresTheBlacklistWhenNoRoleSetIsComplete(t *testing.T) {
-	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(100)) // so the cap does not fire first
 	cases := []struct {
 		name        string
 		blacklisted []string
@@ -713,10 +610,8 @@ func Test_selectTargetPod_PDIgnoresTheBlacklistWhenNoRoleSetIsComplete(t *testin
 	}
 }
 
-// Encoders are filtered on their own and never put back, so excluding all of them, however
-// many there are, neither ignores the blacklist nor counts toward the cap on the serving pods.
+// Excluding every encoder still leaves the serving pods able to route.
 func Test_selectTargetPod_PDEncodersAreFilteredWithoutFallback(t *testing.T) {
-	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(50))
 	fallbacks := captureFallbackCounts(t)
 	f := newPDBlacklistFleet(t,
 		"encode-a0:encode@rs-a", "encode-a1:encode@rs-a", "encode-a2:encode@rs-a",
@@ -725,7 +620,6 @@ func Test_selectTargetPod_PDEncodersAreFilteredWithoutFallback(t *testing.T) {
 
 	assert.ElementsMatch(t, []string{"prefill-a0", "decode-a0"}, f.route())
 	assert.Zero(t, fallbacks.get(fallbackRolesetIncomplete))
-	assert.Zero(t, fallbacks.get(fallbackOverCap))
 	assert.Zero(t, fallbacks.get(fallbackAllExcluded))
 }
 
@@ -733,7 +627,6 @@ func Test_selectTargetPod_PDEncodersAreFilteredWithoutFallback(t *testing.T) {
 // the PD router untouched, so it reports that no prefill pod is ready, and no fallback is
 // counted for a request that excluded nothing.
 func Test_selectTargetPod_PDWithOnlyEncodersReadyCountsNoFallback(t *testing.T) {
-	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(100))
 	fallbacks := captureFallbackCounts(t)
 	f := newPDBlacklistFleet(t, "encode-a0:encode@rs-a", "prefill-a0:prefill@rs-a")
 	f.blacklist("prefill-a0") // so the blacklist has something excluded, as on a live gateway
@@ -741,33 +634,20 @@ func Test_selectTargetPod_PDWithOnlyEncodersReadyCountsNoFallback(t *testing.T) 
 
 	assert.Equal(t, []string{"encode-a0"}, f.route())
 	assert.Zero(t, fallbacks.get(fallbackAllExcluded))
-	assert.Zero(t, fallbacks.get(fallbackOverCap))
 	assert.Zero(t, fallbacks.get(fallbackRolesetIncomplete))
 }
 
-func Test_blacklistFallbackReason_NoPodsHasNothingToFallBackFrom(t *testing.T) {
-	assert.Empty(t, blacklistFallbackReason(0, 0))
-	assert.Equal(t, fallbackAllExcluded, blacklistFallbackReason(0, 3))
-}
-
-// The cap still applies to the serving pods of a PD request: past it the blacklist is ignored
-// for them even though a RoleSet is complete.
-func Test_selectTargetPod_PDOverTheCapIgnoresTheBlacklist(t *testing.T) {
-	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(50))
-	fallbacks := captureFallbackCounts(t)
-	f := newPDBlacklistFleet(t, twoRoleSetEPD...)
-	f.blacklist("prefill-a0", "prefill-a1", "decode-a0") // 3 of 5 serving pods; rs-b is complete
-
-	assert.ElementsMatch(t, f.names(), f.route())
-	assert.Equal(t, 1, fallbacks.get(fallbackOverCap))
-	assert.Zero(t, fallbacks.get(fallbackRolesetIncomplete))
+func TestFilterAndCheckFallback_EmptyInput(t *testing.T) {
+	var s Server
+	kept, reason := s.filterAndCheckFallback(nil)
+	assert.Empty(t, kept)
+	assert.Empty(t, reason)
 }
 
 // Under prompt-length bucketing the PD router serves a request from a combined pod when no
 // RoleSet covers it, so a healthy combined pod that covers the prompt keeps the blacklist in
 // force. Without bucketing the router never uses it, and the blacklist is ignored.
 func Test_selectTargetPod_PDCombinedPodUnderBucketing(t *testing.T) {
-	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(100))
 	newFleet := func(t *testing.T) *pdBlacklistFleet {
 		f := newPDBlacklistFleet(t, "prefill-a0:prefill@rs-a", "decode-a0:decode@rs-a", "combined-0:combined@rs-c")
 		f.byName["combined-0"].Annotations = map[string]string{constants.ModelAnnoConfig: `{"defaultProfile":"pd","profiles":{"pd":{"routingStrategy":"pd","routingConfig":{"promptLenBucketMinLength":0,"promptLenBucketMaxLength":1000,"combined":true}}}}`}

@@ -121,17 +121,15 @@ const (
 	// across a whole model is a gateway-side fault, not a fleet of dead pods. ExcludedPods is
 	// how many pods the blacklist currently excludes on this gateway, as of the end of the
 	// last sweep. FallbackTotal counts requests routed with the blacklist ignored, by
-	// reason: all_excluded (every pod was excluded), over_cap (more than
-	// AIBRIX_POD_BLACKLIST_MAX_EXCLUDED_PERCENT of them were) or roleset_incomplete (a PD
-	// request whose non-excluded pods left the PD router no RoleSet to route to).
+	// reason: all_excluded (every serving pod was excluded) or roleset_incomplete
+	// (a PD request had no usable RoleSet left after filtering).
 	GatewayPodBlacklistExclusionsTotal = "gateway_pod_blacklist_exclusions_total"
 	GatewayPodBlacklistRecoveriesTotal = "gateway_pod_blacklist_recoveries_total"
 	GatewayPodBlacklistProbeTotal      = "gateway_pod_blacklist_probe_total"
 	GatewayPodBlacklistExcludedPods    = "gateway_pod_blacklist_excluded_pods"
 	GatewayPodBlacklistFallbackTotal   = "gateway_pod_blacklist_fallback_total"
-	// GatewayPodBlacklistReselectTotal counts requests whose candidate stage re-ran over all
-	// non-blacklisted ready pods because too many or all candidates were excluded while the
-	// fleet as a whole stayed within the cap, by reason (all_excluded or over_cap).
+	// GatewayPodBlacklistReselectTotal counts requests that exhausted their
+	// candidates but still had eligible ready pods (reason: all_excluded).
 	GatewayPodBlacklistReselectTotal = "gateway_pod_blacklist_reselect_total"
 	// GatewayPodBlacklistRequestFailuresTotal counts upstream failure statuses the request-failure
 	// source saw, by status and by outcome (counted or ignored while the pod was excluded).
@@ -498,13 +496,13 @@ var (
 			MetricScope:  PodMetricScope,
 			MetricSource: PodRawMetrics,
 			MetricType:   MetricType{Raw: Counter},
-			Description:  "Requests routed with the pod blacklist ignored, because every pod or too many of them were excluded, or a PD request had no complete RoleSet left",
+			Description:  "Requests routed with the pod blacklist ignored, because every serving pod was excluded, or a PD request had no complete RoleSet left",
 		},
 		GatewayPodBlacklistReselectTotal: {
 			MetricScope:  PodMetricScope,
 			MetricSource: PodRawMetrics,
 			MetricType:   MetricType{Raw: Counter},
-			Description:  "Requests whose candidate stage re-ran over all non-blacklisted ready pods because too many or all candidates were excluded",
+			Description:  "Requests whose candidate stage re-ran over all non-blacklisted ready pods because all candidates were excluded",
 		},
 		GatewayPodBlacklistRequestFailuresTotal: {
 			MetricScope:  PodMetricScope,

@@ -36,9 +36,8 @@ type defaultEvalConfig struct {
 	// BlacklistMask is a policy-independent pod exclusion mask (len == Pods).
 	// When BlacklistAtWarmup is true, exclusions activate at t == Warmup and the
 	// post-warmup arrival rate is resized to the exact remaining healthy capacity.
-	BlacklistMask      []bool
-	BlacklistAtWarmup  bool
-	RandomOnlyScoutCap bool // evaluate the 50% scout cap on the random 4K slice only
+	BlacklistMask     []bool
+	BlacklistAtWarmup bool
 	// ScoutRandomCapMode overrides the 8K >= N whole-fleet shortcut in selectKOnly:
 	// 0 = shipped (whole fleet when 8K >= N),
 	// 1 = always draw random 4K scout (capped at N),
@@ -173,15 +172,6 @@ func (es *evalSim) filterBlacklisted(pods []int) []int {
 	return kept
 }
 
-func overBlacklistCap(kept, total int) bool {
-	if total == 0 || kept == 0 {
-		return true
-	}
-	excluded := total - kept
-	// Mirrors AIBRIX_POD_BLACKLIST_MAX_EXCLUDED_PERCENT default = 50% (ExclusionOverCap).
-	return excluded*100 > 50*total
-}
-
 // selectKOnly mirrors policyBlendRanked in sim_test.go (keep in sync), adding
 // the scout-stage blacklist (#3543) and inflight (#3467) filters in between.
 func (es *evalSim) selectKOnly(g, group int, ready []int, allowScoutBLFilter bool) []int {
@@ -191,11 +181,9 @@ func (es *evalSim) selectKOnly(g, group int, ready []int, allowScoutBLFilter boo
 		return ready
 	}
 	var scout []int
-	var randStart int
 	// Mirrors 2*candidateScoutFactor*k >= len(readyPods) in algorithms/candidates.go (candidateScout).
 	if es.ecfg.ScoutRandomCapMode == 0 && 8*k >= n {
 		scout = ready
-		randStart = 0
 	} else {
 		var holders []int
 		if es.cfg.PrefixOn {
@@ -211,7 +199,6 @@ func (es *evalSim) selectKOnly(g, group int, ready []int, allowScoutBLFilter boo
 			es.rng.Shuffle(len(holders), func(a, b int) { holders[a], holders[b] = holders[b], holders[a] })
 			holders = holders[:min(k, len(holders))]
 		}
-		randStart = len(holders)
 		randSize := 4 * k
 		if es.ecfg.ScoutRandomCapMode == 2 {
 			randSize = min(randSize, n/2)
@@ -219,21 +206,10 @@ func (es *evalSim) selectKOnly(g, group int, ready []int, allowScoutBLFilter boo
 		scout = es.fillRandom(ready, holders, min(len(holders)+randSize, n))
 	}
 
-	// 1. Cap-aware blacklist scout filter (#3543) before inflight filter.
+	// 1. Filter the scout before ranking, retaining it if every pod is excluded.
 	if allowScoutBLFilter && es.blCount > 0 {
-		var overCap bool
-		if es.ecfg.RandomOnlyScoutCap && randStart > 0 && randStart < len(scout) {
-			randPart := scout[randStart:]
-			keptRand := es.filterBlacklisted(randPart)
-			overCap = overBlacklistCap(len(keptRand), len(randPart))
-		} else {
-			kept := es.filterBlacklisted(scout)
-			overCap = overBlacklistCap(len(kept), len(scout))
-		}
-		if !overCap {
-			if kept := es.filterBlacklisted(scout); len(kept) > 0 {
-				scout = kept
-			}
+		if kept := es.filterBlacklisted(scout); len(kept) > 0 {
+			scout = kept
 		}
 	}
 
@@ -270,7 +246,7 @@ func (es *evalSim) routeEval(r *request, group int, countStats bool) {
 		cand = fleet
 		if es.blCount > 0 {
 			kept := es.filterBlacklisted(cand)
-			if !overBlacklistCap(len(kept), len(cand)) {
+			if len(kept) > 0 {
 				cand = kept
 			} else if countStats {
 				es.fallbacksBL++
@@ -281,11 +257,11 @@ func (es *evalSim) routeEval(r *request, group int, countStats bool) {
 		// Authoritative blacklist check on K candidates + O(N) ReselectCandidates (#3543).
 		if es.blCount > 0 {
 			kept := es.filterBlacklisted(cand)
-			if !overBlacklistCap(len(kept), len(cand)) {
+			if len(kept) > 0 {
 				cand = kept
 			} else if len(cand) < len(fleet) {
 				allowed := es.filterBlacklisted(fleet)
-				if !overBlacklistCap(len(allowed), len(fleet)) {
+				if len(allowed) > 0 {
 					if countStats {
 						es.reselects++
 					}
@@ -692,9 +668,7 @@ func TestCandidateSelectionInflightCap(t *testing.T) {
 }
 
 // TestCandidateSelectionBlacklist evaluates K={0, 16, 32, 64} under policy-independent
-// uniform and correlated (hot prefix holder) blacklists at N={300, 500, 2000},
-// including BL=45% and BL=48% near the 50% exclusion cap knee and a comparison of
-// shipped whole-scout cap vs random-only 4K scout cap (#3543).
+// uniform and correlated (hot prefix holder) blacklists at N={300, 500, 2000}.
 // Run with CANDIDATE_SIM=defaultk (~4-5 min on 8 cores).
 func TestCandidateSelectionBlacklist(t *testing.T) {
 	if os.Getenv("CANDIDATE_SIM") != "defaultk" {
@@ -706,36 +680,30 @@ func TestCandidateSelectionBlacklist(t *testing.T) {
 		correlated bool
 		seeds      []uint64
 		dur        time.Duration
-		checkRand  bool
 	}
 	scenarios := []scenario{
-		{300, 0.15, false, []uint64{1, 2, 3}, 15 * time.Second, false},
-		{300, 0.40, false, []uint64{1, 2, 3}, 15 * time.Second, false},
-		{300, 0.48, false, []uint64{1, 2, 3}, 15 * time.Second, false},
-		{300, 0.40, true, []uint64{1, 2, 3}, 15 * time.Second, false},
-		{300, 0.48, true, []uint64{1, 2, 3}, 15 * time.Second, false},
-		{500, 0.15, false, []uint64{1, 2, 3}, 15 * time.Second, false},
-		{500, 0.40, false, []uint64{1, 2, 3}, 15 * time.Second, false},
-		{500, 0.48, false, []uint64{1, 2, 3}, 15 * time.Second, false},
-		{500, 0.40, true, []uint64{1, 2, 3}, 15 * time.Second, false},
-		{500, 0.48, true, []uint64{1, 2, 3}, 15 * time.Second, false},
-		{2000, 0.40, true, []uint64{1, 2, 3}, 10 * time.Second, true},
-		{2000, 0.48, true, []uint64{1, 2, 3}, 10 * time.Second, true},
+		{300, 0.15, false, []uint64{1, 2, 3}, 15 * time.Second},
+		{300, 0.40, false, []uint64{1, 2, 3}, 15 * time.Second},
+		{300, 0.48, false, []uint64{1, 2, 3}, 15 * time.Second},
+		{300, 0.40, true, []uint64{1, 2, 3}, 15 * time.Second},
+		{300, 0.48, true, []uint64{1, 2, 3}, 15 * time.Second},
+		{500, 0.15, false, []uint64{1, 2, 3}, 15 * time.Second},
+		{500, 0.40, false, []uint64{1, 2, 3}, 15 * time.Second},
+		{500, 0.48, false, []uint64{1, 2, 3}, 15 * time.Second},
+		{500, 0.40, true, []uint64{1, 2, 3}, 15 * time.Second},
+		{500, 0.48, true, []uint64{1, 2, 3}, 15 * time.Second},
+		{2000, 0.40, true, []uint64{1, 2, 3}, 10 * time.Second},
+		{2000, 0.48, true, []uint64{1, 2, 3}, 10 * time.Second},
 	}
 	type variant struct {
-		k        int
-		randOnly bool
-		label    string
+		k     int
+		label string
 	}
-	baseVariants := []variant{
-		{0, false, "full (K=0)"},
-		{16, false, "K=16"},
-		{32, false, "K=32"},
-		{64, false, "K=64"},
-	}
-	randCapVariants := []variant{
-		{32, true, "K=32 (random-only 4K cap)"},
-		{64, true, "K=64 (random-only 4K cap)"},
+	variants := []variant{
+		{0, "full (K=0)"},
+		{16, "K=16"},
+		{32, "K=32"},
+		{64, "K=64"},
 	}
 
 	// Build each policy-independent blacklist mask once per (scenario, seed).
@@ -752,10 +720,9 @@ func TestCandidateSelectionBlacklist(t *testing.T) {
 	}
 
 	type key struct {
-		si       int
-		k        int
-		randOnly bool
-		seed     uint64
+		si   int
+		k    int
+		seed uint64
 	}
 	results := map[key]evalResult{}
 	var mu sync.Mutex
@@ -763,13 +730,9 @@ func TestCandidateSelectionBlacklist(t *testing.T) {
 	sem := make(chan struct{}, 8)
 
 	for si, sc := range scenarios {
-		vs := append([]variant(nil), baseVariants...)
-		if sc.checkRand {
-			vs = append(vs, randCapVariants...)
-		}
-		for _, v := range vs {
+		for _, v := range variants {
 			for _, seed := range sc.seeds {
-				ck := key{si, v.k, v.randOnly, seed}
+				ck := key{si, v.k, seed}
 				mask := masks[maskKey{si, seed}]
 				wg.Add(1)
 				go func() {
@@ -785,7 +748,6 @@ func TestCandidateSelectionBlacklist(t *testing.T) {
 					cfg := newEvalConfig(sc.n, 0.85, true, delay, sc.dur, seed)
 					cfg.BlacklistMask = mask
 					cfg.BlacklistAtWarmup = sc.correlated
-					cfg.RandomOnlyScoutCap = v.randOnly
 					r := newEvalSim(cfg, pol).runEval()
 					mu.Lock()
 					results[ck] = r
@@ -805,18 +767,14 @@ func TestCandidateSelectionBlacklist(t *testing.T) {
 		if sc.correlated {
 			mode = "correlated hot holders"
 		}
-		vs := append([]variant(nil), baseVariants...)
-		if sc.checkRand {
-			vs = append(vs, randCapVariants...)
-		}
 		ns := float64(len(sc.seeds))
-		for _, v := range vs {
+		for _, v := range variants {
 			means := make([]float64, 0, len(sc.seeds))
 			p99s := make([]float64, 0, len(sc.seeds))
 			var hit, resel, fb, req float64
 			for _, seed := range sc.seeds {
-				r := results[key{si, v.k, v.randOnly, seed}]
-				f := results[key{si, 0, false, seed}]
+				r := results[key{si, v.k, seed}]
+				f := results[key{si, 0, seed}]
 				means = append(means, r.MeanLatency/f.MeanLatency)
 				p99s = append(p99s, r.P99Latency/f.P99Latency)
 				hit += r.PrefixHit

@@ -133,7 +133,7 @@ func candidateStageApplies(ctx *types.RoutingContext) bool {
 // append to it.
 //
 // filterScout, when non-nil, is applied to the bounded scout before inflight filtering and
-// estimation (for example, the gateway's cap-aware pod blacklist filter) so excluded pods that
+// estimation (for example, the gateway's pod blacklist filter) so excluded pods that
 // have drained to zero load cannot win the ranked slots. It sees only the scout, never the full
 // readyPods slice, and is skipped at zero cost when nil. If filterScout returns an empty slice,
 // the unfiltered scout is kept so the caller's fallback stays in charge.
@@ -223,10 +223,7 @@ func selectCandidatesWithMetric(ctx *types.RoutingContext, c cache.Cache, router
 		path = candidatePathEstimateFailed
 		scout, scoutIsFullReady := candidateScout(ctx, parts, readyPods, readyPodList, k)
 		scouted = len(scout)
-		// Run the caller's scout filter (e.g. cap-aware pod blacklist) before
-		// excludeInflightSaturated: inflight filtering drops loaded healthy pods, not drained
-		// excluded pods, so running it first would inflate the excluded share of the remaining
-		// scout and falsely trip the exclusion cap. It also mirrors selectTargetPod's order.
+		// Match the final routing order: blacklist first, then inflight capacity.
 		if filterScout != nil {
 			if kept := filterScout(scout); len(kept) > 0 {
 				excludedByFilter = len(scout) - len(kept)

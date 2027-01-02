@@ -35,13 +35,18 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/vllm-project/aibrix/pkg/constants"
-	"github.com/vllm-project/aibrix/pkg/metrics"
 	"github.com/vllm-project/aibrix/pkg/utils"
 )
 
+// Tests exercise the enabled path unless they explicitly disable it.
+func TestMain(m *testing.M) {
+	Enabled = true
+	m.Run()
+}
+
 func blacklistTestPod(name string) *v1.Pod {
 	return &v1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns"},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns", Labels: map[string]string{constants.ModelLabelName: "test-model"}},
 		Status: v1.PodStatus{
 			PodIP:      "10.0.0." + name,
 			Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}},
@@ -49,54 +54,42 @@ func blacklistTestPod(name string) *v1.Pod {
 	}
 }
 
-// blacklistTestEnginePod is blacklistTestPod carrying the engine label the
-// blacklist reads to decide whether the /v1/models identity check applies.
+// The engine label determines whether probes check model identity.
 func blacklistTestEnginePod(name, engine string) *v1.Pod {
 	pod := blacklistTestPod(name)
 	pod.Labels = map[string]string{constants.ModelLabelEngine: engine}
 	return pod
 }
 
-// alwaysUnhealthy/alwaysHealthy stub PodBlacklist.HealthCheck so tests never
-// make a real network call: every probe of a pod finds it dead, respectively
-// healthy.
 func alwaysUnhealthy(string) bool { return false }
 func alwaysHealthy(string) bool   { return true }
 
-// tripBreaker opens pod's breaker the way the background sweep does: it finds
-// the pod degraded podProbeFailureIterations sweeps in a row, which blocks it
-// for the first backoff (a dead pod would be blocked for an hour instead).
+// Degraded probes trigger ordinary backoff without quarantine.
 func tripBreaker(b *PodBlacklist, pod *v1.Pod) {
 	for i := 0; i < podProbeFailureIterations; i++ {
 		b.RecordProbeResult(pod, ProbeDegraded, "GET /v1/models did not list the model")
 	}
 }
 
-// failureStateFor returns the internal state tracked for pod, failing the test
-// if nothing has touched it. Tests use this to fast-forward time-based
-// transitions (backoff elapsed, entry gone stale) without actually sleeping.
 func failureStateFor(t *testing.T, b *PodBlacklist, pod *v1.Pod) *podFailureState {
 	t.Helper()
-	v, ok := b.pods.Load(PodKey(pod))
+	v, ok := b.pods.Load(podID(pod))
 	if !ok {
 		t.Fatalf("no failure state tracked for pod %s", pod.Name)
 	}
 	return v.(*podFailureState)
 }
 
-// lapseBlock fast-forwards past the end of pod's block without sleeping.
+// Expire the probe block without sleeping.
 func lapseBlock(t *testing.T, b *PodBlacklist, pod *v1.Pod) *podFailureState {
 	t.Helper()
 	state := failureStateFor(t, b, pod)
 	state.mu.Lock()
-	state.openUntil = time.Now().Add(-time.Second)
+	state.probe.openUntil = time.Now().Add(-time.Second)
 	state.mu.Unlock()
 	return state
 }
 
-// TestPodBlacklist_DisabledIsNoOp covers the production default: with the
-// master switch off, nothing excludes pods or starts sweeps, so routing
-// matches the pre-blacklist path.
 func TestPodBlacklist_DisabledIsNoOp(t *testing.T) {
 	prev := Enabled
 	Enabled = false
@@ -134,8 +127,6 @@ func TestPodBlacklist_DisabledIsNoOp(t *testing.T) {
 	})
 }
 
-// TestEnvPodBlacklistEnabled_DefaultsOff documents the LoadEnvBool contract
-// for the master switch: unset / empty / false / 0 all mean off.
 func TestEnvPodBlacklistEnabled_DefaultsOff(t *testing.T) {
 	t.Setenv(EnvPodBlacklistEnabled, "")
 	assert.False(t, utils.LoadEnvBool(EnvPodBlacklistEnabled, false))
@@ -194,6 +185,39 @@ func TestPodBlacklist_BlacklistReason(t *testing.T) {
 	}
 }
 
+func TestActiveExclusionsExpireIndependently(t *testing.T) {
+	now := time.Now()
+	state := &podFailureState{
+		counted: exclusionLoad,
+		probe:   probeState{openUntil: now},
+		request: requestFailureState{blockedUntil: now.Add(time.Second)},
+	}
+	assert.Equal(t, exclusionLoad|exclusionProbe|exclusionRequest, state.activeExclusionsLocked(now.Add(-time.Second)))
+	assert.Equal(t, exclusionLoad|exclusionRequest, state.activeExclusionsLocked(now))
+	assert.Equal(t, exclusionLoad, state.activeExclusionsLocked(now.Add(time.Second)))
+}
+
+func TestProbeLoggingReleasesPodLock(t *testing.T) {
+	var b PodBlacklist
+	pod := blacklistTestPod("1")
+	state := b.entry(pod, true)
+	captureKlog(t)
+	written := false
+	klog.SetOutput(writerFunc(func(line []byte) (int, error) {
+		if bytes.Contains(line, []byte("background probe")) {
+			written = true
+			if state.mu.TryRLock() {
+				state.mu.RUnlock()
+			} else {
+				t.Error("probe log emitted under the pod write lock")
+			}
+		}
+		return len(line), nil
+	}))
+	failDead(&b, pod, podProbeFailureIterations)
+	assert.True(t, written)
+}
+
 func TestPodBlacklist_FilterBlacklisted(t *testing.T) {
 	b := PodBlacklist{HealthCheck: alwaysUnhealthy}
 	tripped := blacklistTestPod("1")
@@ -205,23 +229,21 @@ func TestPodBlacklist_FilterBlacklisted(t *testing.T) {
 	assert.Equal(t, []*v1.Pod{other}, filtered)
 }
 
-// sweepStale checks an entry's age and deletes it under the entry's own lock, and deletes
-// only the state it checked. A fresh entry stored under the same key while the sweep was
-// waiting for the old one's lock is not its to remove.
+// A replacement can take the same key while cleanup waits for the old entry lock.
 func TestPodBlacklist_SweepStaleNeverDeletesAReplacementEntry(t *testing.T) {
 	var b PodBlacklist
-	key := PodKey(blacklistTestPod("1"))
-	stale := &podFailureState{} // never updated, so far past the TTL
+	key := podID(blacklistTestPod("1"))
+	stale := &podFailureState{} // Past the TTL.
 	b.pods.Store(key, stale)
 	b.tracked.Add(1)
 
-	stale.mu.Lock() // the sweep finds the entry and then waits here
+	stale.mu.Lock() // Block cleanup on this entry.
 	swept := make(chan struct{})
 	go func() {
 		defer close(swept)
 		b.sweepStale(time.Now())
 	}()
-	time.Sleep(100 * time.Millisecond) // let the sweep reach the lock
+	time.Sleep(100 * time.Millisecond) // Let cleanup reach the lock.
 	fresh := &podFailureState{lastUpdated: time.Now()}
 	b.pods.Store(key, fresh)
 	stale.mu.Unlock()
@@ -233,9 +255,7 @@ func TestPodBlacklist_SweepStaleNeverDeletesAReplacementEntry(t *testing.T) {
 	assert.Equal(t, int64(1), b.tracked.Load())
 }
 
-// Entries are created by the sweeps and pruned by sweepStale on different goroutines. However
-// they interleave, tracked must equal the number of stored entries: FilterBlacklisted skips
-// every lookup when it reads zero, so an undercount would let a tripped pod through.
+// Concurrent creation and cleanup must keep the tracked count exact.
 func TestPodBlacklist_TrackedStaysExactWhileSweepRacesWithWriters(t *testing.T) {
 	var b PodBlacklist
 	pods := make([]*v1.Pod, 8)
@@ -276,8 +296,6 @@ func TestPodBlacklist_TrackedStaysExactWhileSweepRacesWithWriters(t *testing.T) 
 	assert.Equal(t, stored, b.tracked.Load())
 }
 
-// While nothing is tracked, which is a healthy fleet, FilterBlacklisted is on every
-// request's path and must cost neither a lookup nor an allocation per candidate.
 func TestPodBlacklist_FilterBlacklisted_NothingTrackedAllocatesNothing(t *testing.T) {
 	var b PodBlacklist
 	pods := []*v1.Pod{blacklistTestPod("1"), blacklistTestPod("2"), blacklistTestPod("3")}
@@ -286,8 +304,6 @@ func TestPodBlacklist_FilterBlacklisted_NothingTrackedAllocatesNothing(t *testin
 	assert.Zero(t, testing.AllocsPerRun(100, func() { _ = b.FilterBlacklisted(pods) }))
 }
 
-// The fast path keys off tracked, so it has to count entries exactly: created once on
-// first use however many times the pod is touched, and gone again once pruned.
 func TestPodBlacklist_TrackedCountsEntriesThroughCreationAndPruning(t *testing.T) {
 	var b PodBlacklist
 	pod1, pod2 := blacklistTestPod("1"), blacklistTestPod("2")
@@ -296,7 +312,7 @@ func TestPodBlacklist_TrackedCountsEntriesThroughCreationAndPruning(t *testing.T
 	b.RecordProbeResult(pod1, ProbeDegraded, "x")
 	b.SetLoadExcluded(pod2, true)
 	b.SetLoadExcluded(pod2, false)
-	b.SetLoadExcluded(blacklistTestPod("3"), false) // clearing a never-excluded pod makes no entry
+	b.SetLoadExcluded(blacklistTestPod("3"), false) // No entry to clear.
 	assert.Equal(t, int64(2), b.tracked.Load())
 	assert.Equal(t, []*v1.Pod{pod2}, b.FilterBlacklisted([]*v1.Pod{pod2}), "a tracked pod goes through Allow, not the fast path")
 
@@ -309,14 +325,13 @@ func TestPodBlacklist_TrackedCountsEntriesThroughCreationAndPruning(t *testing.T
 	assert.Equal(t, pods, b.FilterBlacklisted(pods))
 }
 
-// recountExcluded counts the stored entries that can exclude their pod, the number
-// PodBlacklist.excluded must equal.
+// Recount the stored entries, including expired blocks awaiting a sweep.
 func recountExcluded(b *PodBlacklist) int64 {
 	var n int64
 	b.pods.Range(func(_, v any) bool {
 		state := v.(*podFailureState)
 		state.mu.RLock()
-		if state.excludingLocked() {
+		if state.counted != 0 {
 			n++
 		}
 		state.mu.RUnlock()
@@ -325,9 +340,7 @@ func recountExcluded(b *PodBlacklist) int64 {
 	return n
 }
 
-// FilterBlacklisted skips every lookup while excluded reads zero, so excluded has to follow
-// every way a pod becomes, or stops being, excluded: an undercount would let an excluded
-// pod through.
+// An undercount could let routing skip an active exclusion.
 func TestPodBlacklist_ExcludedCountFollowsEveryTransition(t *testing.T) {
 	var b PodBlacklist
 	loaded, probed, flapped := blacklistTestPod("1"), blacklistTestPod("2"), blacklistTestPod("3")
@@ -355,7 +368,11 @@ func TestPodBlacklist_ExcludedCountFollowsEveryTransition(t *testing.T) {
 	check(2, "load exclusion cleared")
 
 	lapseBlock(t, &b, probed)
-	check(2, "a block that has ended is counted until something closes the breaker")
+	check(2, "a block that has ended stays counted until a deadline check")
+	b.SetLoadExcluded(probed, true)
+	b.SetLoadExcluded(probed, false)
+	assert.True(t, b.Allow(probed), "the probe deadline has passed")
+	check(2, "load updates leave the expired probe counted until the next sweep")
 	b.RecordProbeResult(probed, ProbeHealthy, "")
 	check(1, "a healthy sweep closes a lapsed breaker")
 
@@ -372,8 +389,7 @@ func TestPodBlacklist_ExcludedCountFollowsEveryTransition(t *testing.T) {
 	assert.Zero(t, b.tracked.Load())
 }
 
-// A writer that loaded an entry's pointer just before sweepStale deleted it updates a state
-// that is no longer stored. It must not leave excluded counting a pod nothing stores.
+// A late writer must not restore the count for a deleted entry.
 func TestPodBlacklist_ExcludedCountIgnoresAWriterHoldingADeletedEntry(t *testing.T) {
 	var b PodBlacklist
 	pod := blacklistTestPod("1")
@@ -384,16 +400,14 @@ func TestPodBlacklist_ExcludedCountIgnoresAWriterHoldingADeletedEntry(t *testing
 	b.sweepStale(time.Now().Add(2 * podBlacklistEntryTTL))
 	require.Zero(t, b.excluded.Load())
 
-	orphan.mu.Lock() // the late writer
-	orphan.loadExcluded = true
-	b.syncCountLocked(orphan)
+	orphan.mu.Lock()
+	b.setLoadExcludedLocked(orphan, true)
 	orphan.mu.Unlock()
 
 	assert.Zero(t, b.excluded.Load(), "a deleted entry is never counted again")
 	assert.Zero(t, recountExcluded(&b))
 }
 
-// The same invariant while writers of every kind race with the sweep that prunes.
 func TestPodBlacklist_ExcludedCountStaysExactWhileSweepRacesWithWriters(t *testing.T) {
 	var b PodBlacklist
 	pods := make([]*v1.Pod, 8)
@@ -444,8 +458,7 @@ func TestPodBlacklist_ExcludedCountStaysExactWhileSweepRacesWithWriters(t *testi
 	assert.Equal(t, recountExcluded(&b), b.excluded.Load())
 }
 
-// A pod that has failed one probe has an entry that excludes nothing. It must not put the
-// fleet on the per-pod path: FilterBlacklisted still costs no lookup and no allocation.
+// One failed probe creates an entry without excluding the pod.
 func TestPodBlacklist_FilterBlacklisted_AClosedEntryKeepsTheFastPath(t *testing.T) {
 	var b PodBlacklist
 	pods := []*v1.Pod{blacklistTestPod("1"), blacklistTestPod("2"), blacklistTestPod("3")}
@@ -456,15 +469,12 @@ func TestPodBlacklist_FilterBlacklisted_AClosedEntryKeepsTheFastPath(t *testing.
 	assert.Zero(t, testing.AllocsPerRun(100, func() { _ = b.FilterBlacklisted(pods) }))
 }
 
-// With an exclusion somewhere, a call whose pods are all admitted still allocates nothing,
-// and one that drops a pod allocates once.
 func TestPodBlacklist_FilterBlacklisted_AllocatesOnlyToDropAPod(t *testing.T) {
 	var b PodBlacklist
 	excluded := blacklistTestPod("x")
 	b.SetLoadExcluded(excluded, true)
 	healthy := []*v1.Pod{blacklistTestPod("1"), blacklistTestPod("2"), blacklistTestPod("3")}
-	// The cache registers the key of every pod it tracks, so routing builds none. Without this
-	// the count depends on the compiler inlining PodKey, which a -race build does not.
+	// Register keys as the cache does so race builds measure filtering alone.
 	for _, pod := range append([]*v1.Pod{excluded}, healthy...) {
 		utils.RegisterPodKey(pod.Namespace, pod.Name)
 		t.Cleanup(func() { utils.UnregisterPodKey(pod.Namespace, pod.Name) })
@@ -481,9 +491,7 @@ func TestPodBlacklist_FilterBlacklisted_AllocatesOnlyToDropAPod(t *testing.T) {
 	assert.EqualValues(t, 1, testing.AllocsPerRun(100, func() { _ = b.FilterBlacklisted(mixed) }))
 }
 
-// Allow is a read: it must not count as a touch. An entry that routing keeps looking at but
-// nothing changes ages out like any other, so one old failure does not pin a pod's entry,
-// and with it the per-pod path, for as long as the pod is routable.
+// Repeated routing reads must not extend the entry lifetime.
 func TestPodBlacklist_Allow_DoesNotKeepAnEntryFromAgingOut(t *testing.T) {
 	var b PodBlacklist
 	inspected, untouched := blacklistTestPod("inspected"), blacklistTestPod("untouched")
@@ -497,24 +505,22 @@ func TestPodBlacklist_Allow_DoesNotKeepAnEntryFromAgingOut(t *testing.T) {
 	}
 
 	assert.True(t, b.Allow(inspected))
-	b.sweepStale(time.Now().Add(10 * time.Minute)) // past the TTL for an entry nothing changed
+	b.sweepStale(time.Now().Add(10 * time.Minute))
 
-	_, inspectedKept := b.pods.Load(PodKey(inspected))
-	_, untouchedKept := b.pods.Load(PodKey(untouched))
+	_, inspectedKept := b.pods.Load(podID(inspected))
+	_, untouchedKept := b.pods.Load(podID(untouched))
 	assert.False(t, untouchedKept)
 	assert.False(t, inspectedKept, "looking at an entry does not keep it")
 	assert.Zero(t, b.tracked.Load())
 }
 
-// Allow only takes the entry's read lock: requests do not queue on one another, or on a
-// reader that is slow, for a pod they all consider.
 func TestPodBlacklist_Allow_ReadersDoNotBlockEachOther(t *testing.T) {
 	var b PodBlacklist
 	pod := blacklistTestPod("1")
 	b.RecordProbeResult(pod, ProbeDegraded, "x")
 	state := failureStateFor(t, &b, pod)
 
-	state.mu.RLock() // another request is inside Allow
+	state.mu.RLock() // Simulate a concurrent reader.
 	defer state.mu.RUnlock()
 	done := make(chan bool, 1)
 	go func() { done <- b.Allow(pod) }()
@@ -552,15 +558,13 @@ func TestPodBlacklist_LoadExcludedIndependentOfTheBreaker(t *testing.T) {
 	b := PodBlacklist{HealthCheck: alwaysUnhealthy}
 	pod := blacklistTestPod("1")
 
-	// Open the breaker, then also flag it as a load outlier.
 	tripBreaker(&b, pod)
 	assert.True(t, b.IsBlacklisted(pod))
 
 	b.SetLoadExcluded(pod, true)
 	assert.True(t, b.IsBlacklisted(pod))
 
-	// Clearing the load-outlier flag alone must not resurrect a pod whose
-	// breaker is still open.
+	// Clearing one exclusion leaves the other active.
 	b.SetLoadExcluded(pod, false)
 	assert.True(t, b.IsBlacklisted(pod), "pod should remain blacklisted while its breaker is still open")
 }
@@ -585,9 +589,6 @@ func TestPodBlacklist_BackoffDurationDoublesAndCaps(t *testing.T) {
 	assert.Equal(t, podBlacklistMaxDuration, backoffDuration(100), "backoff must cap at podBlacklistMaxDuration")
 }
 
-// TestPodBlacklist_BlockLapsesWithoutAProbeRequest covers recovery now that no
-// request reports its outcome: once a block ends the pod is a routing candidate
-// again and nothing claims or settles a probe.
 func TestPodBlacklist_BlockLapsesWithoutAProbeRequest(t *testing.T) {
 	var b PodBlacklist
 	pod := blacklistTestPod("1")
@@ -602,12 +603,10 @@ func TestPodBlacklist_BlockLapsesWithoutAProbeRequest(t *testing.T) {
 	assert.Equal(t, []*v1.Pod{pod}, b.FilterBlacklisted([]*v1.Pod{pod}))
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	assert.Equal(t, 1, state.tripCount, "Allow neither reads nor changes the trip count")
+	assert.Equal(t, 1, state.probe.trips, "Allow neither reads nor changes the trip count")
 }
 
-// A healthy sweep never lifts a block that is still running, but once the block
-// has ended it starts the backoff over, which is what a successful half-open
-// request used to do.
+// One healthy sweep resets backoff only after the deadline.
 func TestPodBlacklist_ASingleHealthySweepRestartsTheBackoffOnlyOnceTheBlockHasEnded(t *testing.T) {
 	var b PodBlacklist
 	pod := blacklistTestPod("1")
@@ -617,7 +616,7 @@ func TestPodBlacklist_ASingleHealthySweepRestartsTheBackoffOnlyOnceTheBlockHasEn
 	b.RecordProbeResult(pod, ProbeHealthy, "")
 	assert.True(t, b.IsBlacklisted(pod), "one healthy probe must not lift a running block")
 	state.mu.Lock()
-	assert.Equal(t, 1, state.tripCount)
+	assert.Equal(t, 1, state.probe.trips)
 	state.mu.Unlock()
 
 	lapseBlock(t, &b, pod)
@@ -625,12 +624,10 @@ func TestPodBlacklist_ASingleHealthySweepRestartsTheBackoffOnlyOnceTheBlockHasEn
 
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	assert.Equal(t, circuitClosed, state.state)
-	assert.Equal(t, 0, state.tripCount, "a pod that probes healthy after its block is not punished for the earlier one")
+	assert.False(t, state.probe.open(time.Now()))
+	assert.Equal(t, 0, state.probe.trips, "a pod that probes healthy after its block is not punished for the earlier one")
 }
 
-// A block that is still running is lifted by podProbeRecoveryIterations healthy sweeps in a
-// row: a pod that has been answering correctly is not kept out for the rest of the hour.
 func TestPodBlacklist_HealthySweepsInARowLiftARunningBlock(t *testing.T) {
 	t.Run("a quarantine ends and the cache sees it", func(t *testing.T) {
 		var b PodBlacklist
@@ -653,9 +650,9 @@ func TestPodBlacklist_HealthySweepsInARowLiftARunningBlock(t *testing.T) {
 		state := failureStateFor(t, &b, pod)
 		state.mu.Lock()
 		defer state.mu.Unlock()
-		assert.Equal(t, circuitClosed, state.state)
-		assert.Zero(t, state.tripCount, "a recovered pod is not punished for its earlier block")
-		assert.True(t, state.quarantinedUntil.IsZero())
+		assert.False(t, state.probe.open(time.Now()))
+		assert.Zero(t, state.probe.trips, "a recovered pod is not punished for its earlier block")
+		assert.True(t, state.probe.quarantinedUntil.IsZero())
 	})
 
 	t.Run("a degraded backoff ends too", func(t *testing.T) {
@@ -701,8 +698,6 @@ func TestPodBlacklist_HealthySweepsInARowLiftARunningBlock(t *testing.T) {
 	})
 }
 
-// A pod that is still degraded once its block has ended is blocked again after
-// another podProbeFailureIterations sweeps, for the next, longer backoff.
 func TestPodBlacklist_DegradedSweepsAfterTheBlockEscalateTheBackoff(t *testing.T) {
 	var b PodBlacklist
 	pod := blacklistTestPod("1")
@@ -718,14 +713,10 @@ func TestPodBlacklist_DegradedSweepsAfterTheBlockEscalateTheBackoff(t *testing.T
 	assert.False(t, b.Allow(pod))
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	assert.Equal(t, 2, state.tripCount)
-	assert.WithinDuration(t, time.Now().Add(backoffDuration(2)), state.openUntil, 2*time.Second)
+	assert.Equal(t, 2, state.probe.trips)
+	assert.WithinDuration(t, time.Now().Add(backoffDuration(2)), state.probe.openUntil, 2*time.Second)
 }
 
-// TestOnPodFlakyReAdd_ProactivelyOpensBreakerAndRecovers covers requests routing
-// to a pod immediately after a flaky delete/re-add: OnPodFlakyReAdd (implementing
-// cache.PodLifecycleListener) opens the breaker for flakyReAddOpenDuration, after
-// which the pod is a candidate again.
 func TestOnPodFlakyReAdd_ProactivelyOpensBreakerAndRecovers(t *testing.T) {
 	b := PodBlacklist{HealthCheck: alwaysUnhealthy}
 	pod := blacklistTestPod("1")
@@ -738,21 +729,18 @@ func TestOnPodFlakyReAdd_ProactivelyOpensBreakerAndRecovers(t *testing.T) {
 
 	state := failureStateFor(t, &b, pod)
 	state.mu.Lock()
-	assert.Equal(t, circuitOpen, state.state)
-	assert.Equal(t, 0, state.tripCount, "a proactive flaky-re-add open must not count as a trip")
-	openUntil := state.openUntil
+	assert.True(t, state.probe.open(time.Now()))
+	assert.Equal(t, 0, state.probe.trips, "a proactive flaky-re-add open must not count as a trip")
+	openUntil := state.probe.openUntil
 	state.mu.Unlock()
 	assert.WithinDuration(t, time.Now().Add(flakyReAddOpenDuration), openUntil, time.Second)
 
-	// Fast-forward past the (short) proactive window without sleeping.
 	lapseBlock(t, &b, pod)
 
 	assert.True(t, b.Allow(pod), "the pod is a candidate again once the window elapses")
 	assert.False(t, b.IsBlacklisted(pod))
 }
 
-// A flap on a pod whose earlier block has already ended is a fresh exclusion,
-// reported as the flap and not under the old block's reason.
 func TestOnPodFlakyReAdd_AfterALapsedBlockIsAFreshExclusion(t *testing.T) {
 	var b PodBlacklist
 	pod := blacklistTestPod("1")
@@ -765,46 +753,47 @@ func TestOnPodFlakyReAdd_AfterALapsedBlockIsAFreshExclusion(t *testing.T) {
 	assert.Contains(t, b.BlacklistReason(pod), "flaky delete/re-add")
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	assert.Equal(t, 1, state.tripCount, "a flap leaves the trip count alone")
-	assert.WithinDuration(t, time.Now().Add(flakyReAddOpenDuration), state.openUntil, time.Second)
+	assert.Equal(t, 1, state.probe.trips, "a flap leaves the trip count alone")
+	assert.WithinDuration(t, time.Now().Add(flakyReAddOpenDuration), state.probe.openUntil, time.Second)
 }
 
-// TestOnPodFlakyReAdd_DoesNotShortenExistingExclusion covers a pod that was
-// already blacklisted for an unrelated, longer-running reason (a failed probe
-// sweep) when the flaky-re-add signal arrives: PodBlacklist is keyed by pod
-// name and untouched by the informer's delete/re-add cycle, so the two can
-// legitimately overlap. The proactive open must never shorten an existing,
-// later exclusion window.
 func TestOnPodFlakyReAdd_DoesNotShortenExistingExclusion(t *testing.T) {
 	b := PodBlacklist{HealthCheck: alwaysUnhealthy}
 	pod := blacklistTestPod("1")
-	tripBreaker(&b, pod) // openUntil = now + podBlacklistBaseDuration (1m), well past flakyReAddOpenDuration (3s)
+	tripBreaker(&b, pod) // The probe block outlasts the re-add hold.
 
 	state := failureStateFor(t, &b, pod)
 	state.mu.Lock()
-	longOpenUntil := state.openUntil
+	longOpenUntil := state.probe.openUntil
 	state.mu.Unlock()
 
 	b.OnPodFlakyReAdd(pod)
 
 	state.mu.Lock()
-	afterOpenUntil := state.openUntil
-	afterTripCount := state.tripCount
+	afterOpenUntil := state.probe.openUntil
+	afterTripCount := state.probe.trips
 	state.mu.Unlock()
 	assert.Equal(t, longOpenUntil, afterOpenUntil, "a shorter proactive window must not shorten an existing, longer exclusion")
 	assert.Equal(t, 1, afterTripCount, "an already-tripped pod's trip count must be untouched by a flaky-re-add signal")
 }
 
-// blacklistTestPodWithUID is blacklistTestPod for one instance of the pod: a pod deleted and
-// recreated under the same name (a StatefulSet replica, say) comes back with a new UID.
 func blacklistTestPodWithUID(name, uid string) *v1.Pod {
 	pod := blacklistTestPod(name)
 	pod.UID = k8stypes.UID(uid)
 	return pod
 }
 
-// A verdict belongs to the pod instance it was observed on. A pod recreated under the same
-// name is not excluded by the old pod's quarantine.
+func TestPodBlacklist_NoUIDFallsBackToNamespaceAndName(t *testing.T) {
+	var b PodBlacklist
+	pod := blacklistTestPod("1")
+	b.SetLoadExcluded(pod, true)
+	assert.False(t, b.Allow(pod.DeepCopy()))
+	other := pod.DeepCopy()
+	other.Namespace = "other"
+	assert.True(t, b.Allow(other))
+	assert.True(t, b.Allow(blacklistTestPodWithUID("1", "uid-new")))
+}
+
 func TestPodBlacklist_RecreatedPodDoesNotInheritTheBlock(t *testing.T) {
 	var b PodBlacklist
 	oldPod := blacklistTestPodWithUID("1", "uid-old")
@@ -820,7 +809,6 @@ func TestPodBlacklist_RecreatedPodDoesNotInheritTheBlock(t *testing.T) {
 	assert.False(t, b.Allow(oldPod), "the old pod is still blocked")
 }
 
-// Nor does it inherit the old pod's probe counts.
 func TestRecordProbeResult_RecreatedPodStartsTheCountsOver(t *testing.T) {
 	var b PodBlacklist
 	failDead(&b, blacklistTestPodWithUID("1", "uid-old"), podProbeFailureIterations-1)
@@ -830,7 +818,6 @@ func TestRecordProbeResult_RecreatedPodStartsTheCountsOver(t *testing.T) {
 	assert.False(t, b.IsQuarantined(newPod))
 }
 
-// Or the old pod's trip count: its first block gets the first backoff.
 func TestRecordProbeResult_RecreatedPodStartsTheBackoffOver(t *testing.T) {
 	var b PodBlacklist
 	oldPod := blacklistTestPodWithUID("1", "uid-old")
@@ -843,74 +830,34 @@ func TestRecordProbeResult_RecreatedPodStartsTheBackoffOver(t *testing.T) {
 	state := failureStateFor(t, &b, newPod)
 	state.mu.RLock()
 	defer state.mu.RUnlock()
-	assert.Equal(t, 1, state.tripCount)
+	assert.Equal(t, 1, state.probe.trips)
 }
 
-// The first write for the new pod starts the entry over, so the old pod's exclusion stops
-// counting toward excluded. That is not a recovery: the old pod did not get better.
-func TestPodBlacklist_ExcludedCountFollowsARecreation(t *testing.T) {
-	captured := captureMetrics(t)
+func TestPodBlacklist_LateEventsCannotResetReplacement(t *testing.T) {
+	var b PodBlacklist
+	b.SetRequestFailureThreshold(1)
+	oldPod := blacklistTestPodWithUID("1", "uid-old")
+	newPod := blacklistTestPodWithUID("1", "uid-new")
+	require.True(t, b.RecordResponse(newPod, 503))
+	b.RecordResponse(oldPod, 200)
+	require.False(t, b.Allow(newPod))
+	b.RecordResponse(oldPod, 503)
+	assert.Contains(t, b.BlacklistReason(newPod), "request trip #1")
+	assert.Equal(t, int64(2), b.excluded.Load())
+	assert.Equal(t, recountExcluded(&b), b.excluded.Load())
+}
+
+func TestRecordProbeResult_LateProbePreservesReplacementLoad(t *testing.T) {
 	var b PodBlacklist
 	oldPod := blacklistTestPodWithUID("1", "uid-old")
-	b.SetLoadExcluded(oldPod, true)
-	failDead(&b, oldPod, podProbeFailureIterations)
-	state := failureStateFor(t, &b, oldPod)
-	state.mu.Lock()
-	state.probeFailures, state.probeDeadSweeps, state.probeHealthySweeps = 1, 1, 1
-	state.requestBlockedUntil, state.requestBlockReason = time.Now().Add(time.Minute), "x"
-	state.requestFailures, state.requestTrips, state.requestSuccesses = 1, 1, 1
-	state.lastRequestFailure, state.requestTripEnd = time.Now(), time.Now().Add(time.Minute)
-	state.mu.Unlock()
-	require.Equal(t, int64(1), b.excluded.Load())
-
 	newPod := blacklistTestPodWithUID("1", "uid-new")
-	assert.False(t, b.SetLoadExcluded(newPod, false), "the new pod was never load-excluded")
-	assert.Zero(t, b.excluded.Load())
-	assert.Equal(t, recountExcluded(&b), b.excluded.Load())
+	require.True(t, b.SetLoadExcluded(newPod, true))
+	b.RecordProbeResult(oldPod, ProbeHealthy, "")
+	assert.False(t, b.Allow(newPod))
 	assert.Equal(t, int64(1), b.tracked.Load())
-	assert.Zero(t, captured.count(metrics.GatewayPodBlacklistRecoveriesTotal, nil))
-	state.mu.RLock()
-	assert.Equal(t, circuitClosed, state.state)
-	assert.Zero(t, state.tripCount)
-	assert.Zero(t, state.openUntil)
-	assert.Empty(t, state.openReason)
-	assert.False(t, state.loadExcluded)
-	assert.Zero(t, state.probeFailures)
-	assert.Zero(t, state.probeDeadSweeps)
-	assert.Zero(t, state.probeHealthySweeps)
-	assert.Zero(t, state.quarantinedUntil)
-	assert.Zero(t, state.requestBlockedUntil)
-	assert.Empty(t, state.requestBlockReason)
-	assert.Zero(t, state.requestFailures)
-	assert.Zero(t, state.requestTrips)
-	assert.Zero(t, state.requestSuccesses)
-	assert.Zero(t, state.lastRequestFailure)
-	assert.Zero(t, state.requestTripEnd)
-	state.mu.RUnlock()
-
-	loadOutlier := map[string]string{"reason": excludeLoadOutlier}
-	before := captured.count(metrics.GatewayPodBlacklistExclusionsTotal, loadOutlier)
-	assert.True(t, b.SetLoadExcluded(newPod, true))
-	assert.Equal(t, before+1, captured.count(metrics.GatewayPodBlacklistExclusionsTotal, loadOutlier),
-		"the new pod's own exclusion is counted")
 	assert.Equal(t, int64(1), b.excluded.Load())
 }
 
-// A healthy probe of the new pod also starts the entry over.
-func TestRecordProbeResult_HealthyRecreatedPodClearsTheOldExclusion(t *testing.T) {
-	var b PodBlacklist
-	oldPod := blacklistTestPodWithUID("1", "uid-old")
-	failDead(&b, oldPod, podProbeFailureIterations)
-	require.Equal(t, int64(1), b.excluded.Load())
-
-	b.RecordProbeResult(blacklistTestPodWithUID("1", "uid-new"), ProbeHealthy, "")
-
-	assert.Zero(t, b.excluded.Load())
-	assert.Equal(t, recountExcluded(&b), b.excluded.Load())
-}
-
-// A load verdict or flaky re-add for the new pod excludes it for its own reason, not under
-// the old pod's quarantine.
 func TestPodBlacklist_RecreatedPodIsExcludedForItsOwnReason(t *testing.T) {
 	for name, write := range map[string]func(*PodBlacklist, *v1.Pod){
 		"load outlier": func(b *PodBlacklist, pod *v1.Pod) { b.SetLoadExcluded(pod, true) },
@@ -926,13 +873,12 @@ func TestPodBlacklist_RecreatedPodIsExcludedForItsOwnReason(t *testing.T) {
 			assert.True(t, b.IsBlacklisted(newPod))
 			assert.False(t, b.IsQuarantined(newPod))
 			assert.NotContains(t, b.BlacklistReason(newPod), "dead")
-			assert.Equal(t, int64(1), b.excluded.Load())
+			assert.Equal(t, int64(2), b.excluded.Load(), "each UID counts until the sweep retires the old one")
 		})
 	}
 }
 
-// The informer re-delivers the same pod object after a watch gap, with the same UID: that is
-// the same pod, and it keeps its quarantine.
+// A watch reconnect can deliver the same UID again.
 func TestOnPodFlakyReAdd_SameUIDKeepsTheQuarantine(t *testing.T) {
 	var b PodBlacklist
 	pod := blacklistTestPodWithUID("1", "uid-a")
@@ -945,7 +891,7 @@ func TestOnPodFlakyReAdd_SameUIDKeepsTheQuarantine(t *testing.T) {
 }
 
 func TestPodBlacklist_SweepStale_RemovesOnlyOldEntries(t *testing.T) {
-	var b PodBlacklist // one failed sweep each stays well under the trip count
+	var b PodBlacklist
 	stalePod := blacklistTestPod("stale")
 	freshPod := blacklistTestPod("fresh")
 
@@ -959,47 +905,39 @@ func TestPodBlacklist_SweepStale_RemovesOnlyOldEntries(t *testing.T) {
 
 	b.sweepStale(time.Now())
 
-	_, staleStillPresent := b.pods.Load(PodKey(stalePod))
-	_, freshStillPresent := b.pods.Load(PodKey(freshPod))
+	_, staleStillPresent := b.pods.Load(podID(stalePod))
+	_, freshStillPresent := b.pods.Load(podID(freshPod))
 	assert.False(t, staleStillPresent, "an entry untouched for longer than podBlacklistEntryTTL should be pruned")
 	assert.True(t, freshStillPresent, "a recently touched entry should survive the sweep")
 }
 
-// FilterBlacklisted skips every lookup while PodBlacklist.excluded is zero, so a pod that
-// Allow rejects must always be one excludingLocked counts. This walks every combination of
-// the fields either reads, with the block's deadline before, at and after now, rather than
-// the states the sweeps happen to reach today.
+// Check exact deadlines and retain them for probation and cleanup.
 func TestPodFailureState_BlockingImpliesCounting(t *testing.T) {
 	now := time.Now()
-	deadlines := map[string]time.Time{
-		"never set":   {},
-		"ended":       now.Add(-time.Second),
-		"exactly now": now,
-		"running":     now.Add(time.Minute),
-	}
-	for _, breaker := range []circuitState{circuitClosed, circuitOpen} {
-		for _, loadExcluded := range []bool{false, true} {
-			for name, until := range deadlines {
-				state := &podFailureState{state: breaker, loadExcluded: loadExcluded, openUntil: until}
-				if state.blocksLocked(now) {
-					assert.True(t, state.excludingLocked(),
-						"breaker=%v loadExcluded=%v deadline %s: Allow would reject this pod, so the count must include it",
-						breaker, loadExcluded, name)
+	deadlines := []time.Time{{}, now.Add(-time.Second), now, now.Add(time.Minute)}
+	for _, probe := range deadlines {
+		for _, request := range deadlines {
+			for _, load := range []bool{false, true} {
+				var b PodBlacklist
+				state := &podFailureState{
+					probe:   probeState{openUntil: probe},
+					request: requestFailureState{blockedUntil: request},
 				}
+				want := load || probe.After(now) || request.After(now)
+				b.setLoadExcludedLocked(state, load)
+				b.syncCountLocked(state, now)
+				assert.Equal(t, want, state.blocksLocked(now))
+				assert.Equal(t, want, b.HasExcluded())
+				b.syncCountLocked(state, now.Add(time.Minute))
+				assert.Equal(t, load, b.HasExcluded())
+				assert.Equal(t, probe, state.probe.openUntil)
+				assert.Equal(t, request, state.request.blockedUntil)
 			}
 		}
 	}
-
-	// And the two do differ where the comment says they do: a block that has ended is
-	// counted but no longer blocks.
-	ended := &podFailureState{state: circuitOpen, openUntil: now.Add(-time.Second)}
-	assert.True(t, ended.excludingLocked())
-	assert.False(t, ended.blocksLocked(now))
 }
 
-// An entry whose block has ended is still counted, which keeps every request off the
-// no-lookup path, and a pod that has left the fleet is no longer probed to close it. The
-// prune closes it, and the pod's trip count stays so a block it earns again still escalates.
+// Cleanup must retire expired counts even when a pod stops receiving probes.
 func TestPodBlacklist_SweepStale_StopsCountingABlockThatHasEnded(t *testing.T) {
 	var b PodBlacklist
 	pod := blacklistTestPod("gone")
@@ -1017,11 +955,10 @@ func TestPodBlacklist_SweepStale_StopsCountingABlockThatHasEnded(t *testing.T) {
 	assert.True(t, b.Allow(pod))
 	state.mu.RLock()
 	defer state.mu.RUnlock()
-	assert.Equal(t, circuitClosed, state.state)
-	assert.Equal(t, 1, state.tripCount, "closing the block keeps the trip count")
+	assert.False(t, state.probe.open(time.Now()))
+	assert.Equal(t, 1, state.probe.trips, "closing the block keeps the trip count")
 }
 
-// The prune must not close a block that is still running, nor touch a load exclusion.
 func TestPodBlacklist_SweepStale_KeepsCountingWhatStillExcludes(t *testing.T) {
 	var b PodBlacklist
 	blocked, loaded := blacklistTestPod("blocked"), blacklistTestPod("loaded")
@@ -1044,28 +981,23 @@ func TestPodBlacklist_HasExcluded(t *testing.T) {
 
 	assert.False(t, b.HasExcluded(), "empty blacklist has no exclusions")
 
-	// A single failed probe creates an entry without excluding the pod.
 	b.RecordProbeResult(pod, ProbeDegraded, "503")
 	assert.False(t, b.HasExcluded(), "tracked entry that does not exclude must stay on the fast path")
 
-	// Tripping the breaker flips HasExcluded on.
 	tripBreaker(&b, pod)
 	assert.True(t, b.HasExcluded())
 
-	// Master switch off forces HasExcluded false even with an open entry.
 	prev := Enabled
 	Enabled = false
 	assert.False(t, b.HasExcluded(), "disabled blacklist reports no exclusions")
 	Enabled = prev
 	assert.True(t, b.HasExcluded())
 
-	// Lifting the block via healthy sweeps clears HasExcluded.
 	for i := 0; i < podProbeRecoveryIterations; i++ {
 		b.RecordProbeResult(pod, ProbeHealthy, "")
 	}
 	assert.False(t, b.HasExcluded(), "recovered pod returns to the fast path")
 
-	// Load exclusion also flips HasExcluded on and off.
 	require.True(t, b.SetLoadExcluded(pod, true))
 	assert.True(t, b.HasExcluded())
 	require.True(t, b.SetLoadExcluded(pod, false))
@@ -1091,7 +1023,7 @@ func TestHTTPHealthCheckWithin(t *testing.T) {
 	})
 
 	t.Run("connection failure is unhealthy", func(t *testing.T) {
-		assert.False(t, httpHealthCheckWithin("127.0.0.1:1", time.Second)) // nothing listens on port 1
+		assert.False(t, httpHealthCheckWithin("127.0.0.1:1", time.Second))
 	})
 
 	t.Run("empty address fails open (not blacklisted)", func(t *testing.T) {
@@ -1113,7 +1045,7 @@ func TestHTTPListenerCheck(t *testing.T) {
 	})
 
 	t.Run("connection failure is not a listener", func(t *testing.T) {
-		assert.False(t, httpListenerCheckWithin("127.0.0.1:1", time.Second)) // nothing listens on port 1
+		assert.False(t, httpListenerCheckWithin("127.0.0.1:1", time.Second))
 	})
 
 	t.Run("empty address fails open (not blacklisted)", func(t *testing.T) {
@@ -1121,10 +1053,7 @@ func TestHTTPListenerCheck(t *testing.T) {
 	})
 }
 
-// Only an engine whose /health is known to be a 2xx while it is up (vLLM, SGLang) is
-// required to answer one. xLLM answers 404 on /health on every port while serving
-// inference and xDiT has no such route, so for those, and for a pod whose engine is not
-// known, the probe must not call the pod dead for that: it settles for an answer.
+// Engines without a /health route can serve inference while returning 404.
 func TestProbe_EngineWithoutHealthRoute(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
@@ -1142,17 +1071,13 @@ func TestProbe_EngineWithoutHealthRoute(t *testing.T) {
 		assert.Equal(t, ProbeDead, result, "engine %q must still need a 2xx /health", engine)
 	}
 
-	// A pod with nothing listening is dead whatever its engine.
 	for _, engine := range []string{"xllm", "xdit", "", "vllm"} {
 		result, _ := b.probe("127.0.0.1:1", "m", engine, time.Second)
 		assert.Equal(t, ProbeDead, result, "engine %q", engine)
 	}
 }
 
-// The probe must not go through a proxy taken from the environment: a proxy that cannot
-// reach the pod network answers like a dead pod, and the sweep would block every pod for
-// an hour. (httptest listens on loopback, which Go never proxies, so the transport is
-// checked directly.)
+// Go bypasses proxies on loopback, so inspect the transport directly.
 func TestPodHealthHTTPClient_DoesNotUseTheEnvironmentProxy(t *testing.T) {
 	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
@@ -1169,8 +1094,6 @@ func TestPodHealthHTTPClient_DoesNotUseTheEnvironmentProxy(t *testing.T) {
 	assert.NotSame(t, http.DefaultTransport, podHealthHTTPClient.Transport)
 }
 
-// A pod whose /v1/models body is slow is degraded, which costs it a minute's backoff at
-// worst, not dead, which would block and quarantine it for an hour.
 func TestProbe_ASlowModelListIsDegradedNotDead(t *testing.T) {
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1221,7 +1144,7 @@ func TestFetchModelListWithin(t *testing.T) {
 		assert.Equal(t, modelListNotServed, fetch(addr))
 	})
 
-	// The stale-entry listener: 200 with no body, as seen on the recycled port.
+	// Simulate a recycled port that returns an empty 200.
 	t.Run("empty 2xx body is another listener", func(t *testing.T) {
 		addr := serve(t, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -1247,9 +1170,7 @@ func TestFetchModelListWithin(t *testing.T) {
 		assert.Equal(t, modelListNotServed, fetch("127.0.0.1:1"))
 	})
 
-	// A valid body that arrives after the wait ran out is a slow pod, not another process
-	// on the address: it must read as "not served" (degraded), never as "unparseable" (dead,
-	// an hour).
+	// A timeout during the body read must not trigger quarantine.
 	t.Run("a body that does not arrive in time is not another listener", func(t *testing.T) {
 		release := make(chan struct{})
 		t.Cleanup(func() { close(release) })
@@ -1280,8 +1201,6 @@ func TestFetchModelListWithin(t *testing.T) {
 	})
 }
 
-// captureKlog redirects klog into a buffer for the test; the returned func
-// reads what was logged so far.
 func captureKlog(t *testing.T) func() string {
 	t.Helper()
 	var mu sync.Mutex
@@ -1309,8 +1228,6 @@ type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
-// A blacklisting log line has to say where the pod is reached and for which
-// model, so it can be matched to a curl command.
 func TestPodBlacklist_LogLinesNameTheAddressAndModel(t *testing.T) {
 	const model = "test-model"
 	newPod := func() *v1.Pod {
@@ -1343,7 +1260,6 @@ func TestPodBlacklist_LogLinesNameTheAddressAndModel(t *testing.T) {
 		assert.Contains(t, logs(), "pod ns/1 "+wantTarget+" blacklisted for 1h0m0s: background probe found it dead")
 	})
 
-	// The address and model come from the pod: no request is involved.
 	t.Run("load outlier", func(t *testing.T) {
 		logs := captureKlog(t)
 		var b PodBlacklist
@@ -1365,31 +1281,63 @@ func TestPodBlacklist_LogLinesNameTheAddressAndModel(t *testing.T) {
 	})
 }
 
-// PodLogFields is what lines outside this package use to name a pod, so it has
-// to agree with the "pod ns/name (addr=..., model=...)" form the package's own
-// lines use.
+// Keep structured fields consistent with the text logs.
 func TestPodLogFields(t *testing.T) {
-	pod := blacklistTestPod("1")
+	pod := blacklistTestPodWithUID("1", "uid-1")
 	pod.Labels = map[string]string{constants.ModelLabelName: "test-model", constants.ModelLabelPort: "8000"}
 
 	assert.Equal(t, []interface{}{"pod", "ns/1", "addr", "10.0.0.1:8000", "model", "test-model"}, PodLogFields(pod))
 }
 
-// A nil pod must not panic in a log helper; it just contributes no fields.
 func TestPodLogFields_NilPod(t *testing.T) {
 	assert.NotPanics(t, func() { assert.Nil(t, PodLogFields(nil)) })
 }
 
-// A broken-invariant error is still read by someone chasing a blacklisting
-// problem, so it names the address and model like every other line.
 func TestPodBlacklist_UnexpectedTypeLogNamesTheAddressAndModel(t *testing.T) {
 	logs := captureKlog(t)
 	var b PodBlacklist
 	pod := blacklistTestPod("1")
 	pod.Labels = map[string]string{constants.ModelLabelName: "test-model", constants.ModelLabelPort: "8000"}
-	b.pods.Store(PodKey(pod), "not a *podFailureState")
+	b.pods.Store(podID(pod), "not a *podFailureState")
 
 	assert.True(t, b.Allow(pod))
 
 	assert.Contains(t, logs(), "unexpected type string stored for pod ns/1 (addr=10.0.0.1:8000, model=test-model); treating as allowed")
+}
+
+func TestSweepContinuesAfterPanic(t *testing.T) {
+	stop := make(chan struct{})
+	defer close(stop)
+	retried := make(chan struct{}, 1)
+	first := true
+	startSweep("test", time.Millisecond, stop, func() {
+		if first {
+			first = false
+			panic("failed sweep")
+		}
+		select {
+		case retried <- struct{}{}:
+		default:
+		}
+	})
+	select {
+	case <-retried:
+	case <-time.After(time.Second):
+		t.Fatal("sweep stopped after a panic")
+	}
+}
+
+func TestHealthyProbeLogsRemainingLoadExclusion(t *testing.T) {
+	logs := captureKlog(t)
+	var b PodBlacklist
+	pod := blacklistTestPod("1")
+	tripBreaker(&b, pod)
+	b.SetLoadExcluded(pod, true)
+	for i := 0; i < podProbeRecoveryIterations; i++ {
+		b.RecordProbeResult(pod, ProbeHealthy, "")
+	}
+	out := logs()
+	assert.Contains(t, out, "pod still blacklisted: background probes found it healthy")
+	assert.Contains(t, out, `reason="load outlier:`)
+	assert.NotContains(t, out, "pod un-blacklisted")
 }

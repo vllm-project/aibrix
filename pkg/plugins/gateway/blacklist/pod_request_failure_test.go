@@ -31,11 +31,7 @@ import (
 	"github.com/vllm-project/aibrix/pkg/metrics"
 )
 
-// Tests for the request-failure source: RecordResponse blocks a pod after the threshold of
-// upstream failures in a row. Each test sets the threshold on its own PodBlacklist, so none
-// depends on the process-wide default (0, which leaves the source off) or on another test.
-
-// failTimes records n responses with status and returns how many of them blocked the pod.
+// Return the number of new blocks across n responses.
 func failTimes(b *PodBlacklist, pod *v1.Pod, status, n int) (blocks int) {
 	for i := 0; i < n; i++ {
 		if b.RecordResponse(pod, status) {
@@ -45,13 +41,12 @@ func failTimes(b *PodBlacklist, pod *v1.Pod, status, n int) (blocks int) {
 	return blocks
 }
 
-// endRequestBlock fast-forwards past the end of pod's request-failure block without sleeping.
+// Advance past the request deadline without sleeping.
 func endRequestBlock(t *testing.T, b *PodBlacklist, pod *v1.Pod) *podFailureState {
 	t.Helper()
 	state := failureStateFor(t, b, pod)
 	state.mu.Lock()
-	state.requestBlockedUntil = time.Now().Add(-time.Second)
-	state.requestTripEnd = state.requestBlockedUntil
+	state.request.blockedUntil = time.Now().Add(-time.Second)
 	state.mu.Unlock()
 	return state
 }
@@ -61,10 +56,7 @@ func TestIsPodFailureStatus(t *testing.T) {
 	for _, code := range failing {
 		assert.True(t, IsPodFailureStatus(code), "%d says the pod, or what is in front of it, could not serve the request", code)
 	}
-	// A bare 500 is what engines return for a request-induced exception, so a client can shape
-	// it: it never counts, nor does any other 5xx. A 4xx is the request's fault and a 429 is load
-	// every replica shares; a 501 is the engine not implementing a route, for every request.
-	// None is a sign the pod is unhealthy.
+	// Clients can trigger 500s, and 429s may reflect load shared across replicas.
 	passing := []int{100, 200, 204, 206, 301, 304, 400, 401, 403, 404, 408, 409, 413, 422, 429, 499, 500, 501, 505, 507, 511, 599}
 	for _, code := range passing {
 		assert.False(t, IsPodFailureStatus(code), "%d does not count against the pod", code)
@@ -91,13 +83,12 @@ func TestRecordResponse_BlocksAfterThresholdConsecutiveFailures(t *testing.T) {
 	assert.Contains(t, b.BlacklistReason(pod), "request trip #1")
 
 	state := failureStateFor(t, &b, pod)
-	assert.InDelta(t, podBlacklistBaseDuration.Seconds(), time.Until(state.requestBlockedUntil).Seconds(), 2,
+	assert.InDelta(t, podBlacklistBaseDuration.Seconds(), time.Until(state.request.blockedUntil).Seconds(), 2,
 		"the first block lasts the base backoff")
 	assert.False(t, b.IsQuarantined(pod), "a pod that answers is not quarantined: the cache keeps scraping it")
-	assert.Equal(t, circuitClosed, state.state, "the request source does not touch the probe breaker")
+	assert.False(t, state.probe.open(time.Now()), "the request source does not touch the probe breaker")
 }
 
-// The three failing statuses add to one streak, whichever mix arrives.
 func TestRecordResponse_AnyAttributableStatusCountsTowardsTheSameStreak(t *testing.T) {
 	var b PodBlacklist
 	b.SetRequestFailureThreshold(4)
@@ -123,9 +114,6 @@ func TestRecordResponse_AnyOtherResponseStartsTheStreakOver(t *testing.T) {
 	}
 }
 
-// A client error, a rate limit, a not-implemented route and a bare 500 (which a client can
-// provoke with a request the engine chokes on) say nothing certain about the pod's health, so
-// however many arrive they neither block it nor even start an entry.
 func TestRecordResponse_NonAttributableStatusesNeverBlock(t *testing.T) {
 	var b PodBlacklist
 	b.SetRequestFailureThreshold(3)
@@ -139,10 +127,7 @@ func TestRecordResponse_NonAttributableStatusesNeverBlock(t *testing.T) {
 	assert.Zero(t, b.tracked.Load(), "no failure, no entry")
 }
 
-// The healthy-fleet fast path: while nothing is tracked a success returns at once, so it
-// neither allocates nor creates an entry, and FilterBlacklisted stays on its no-lookup path.
-// Once some pod has an entry a success costs a lookup of its key, one small string, and still
-// creates nothing.
+// An untracked fleet skips the key lookup on success.
 func TestRecordResponse_SuccessCreatesNoEntryAndAllocatesNothing(t *testing.T) {
 	var b PodBlacklist
 	b.SetRequestFailureThreshold(3)
@@ -159,8 +144,7 @@ func TestRecordResponse_SuccessCreatesNoEntryAndAllocatesNothing(t *testing.T) {
 		_ = b.FilterBlacklisted(pods)
 	}))
 
-	// An entry that exists for another reason, with nothing to start over: the key lookup is
-	// the whole cost, and the other pod's successes make no entry.
+	// An unrelated entry forces a lookup but should leave the successful pod untracked.
 	b.RecordProbeResult(pods[0], ProbeDegraded, "x")
 	for i := 0; i < 50; i++ {
 		b.RecordResponse(pods[1], 200)
@@ -176,20 +160,19 @@ func TestRecordResponse_FailuresWhileBlockedDoNotStack(t *testing.T) {
 	pod := blacklistTestPod("1")
 	require.Equal(t, 1, failTimes(&b, pod, 503, 3))
 	state := failureStateFor(t, &b, pod)
-	until := state.requestBlockedUntil
+	until := state.request.blockedUntil
 
-	// Requests that were in flight when the block began keep failing. They are one incident.
+	// In-flight failures belong to the same incident.
 	assert.Zero(t, failTimes(&b, pod, 503, 50))
 
 	state.mu.RLock()
 	defer state.mu.RUnlock()
-	assert.Equal(t, 1, state.requestTrips, "in-flight failures do not escalate the backoff")
-	assert.Equal(t, until, state.requestBlockedUntil, "or extend the block")
-	assert.Zero(t, state.requestFailures)
+	assert.Equal(t, 1, state.request.trips, "in-flight failures do not escalate the backoff")
+	assert.Equal(t, until, state.request.blockedUntil, "or extend the block")
+	assert.Zero(t, state.request.failures)
 }
 
-// Successes that arrive while the pod is blocked are in-flight requests too: they must not
-// count towards ending a probation that has not begun.
+// In-flight successes precede probation and cannot shorten it.
 func TestRecordResponse_SuccessesWhileBlockedDoNotCountTowardsRecovery(t *testing.T) {
 	var b PodBlacklist
 	b.SetRequestFailureThreshold(2)
@@ -201,8 +184,8 @@ func TestRecordResponse_SuccessesWhileBlockedDoNotCountTowardsRecovery(t *testin
 	state := failureStateFor(t, &b, pod)
 	state.mu.RLock()
 	defer state.mu.RUnlock()
-	assert.Equal(t, 1, state.requestTrips)
-	assert.Zero(t, state.requestSuccesses)
+	assert.Equal(t, 1, state.request.trips)
+	assert.Zero(t, state.request.successes)
 }
 
 func TestRecordResponse_BlockEndsOnItsDeadlineAndPodIsOnProbation(t *testing.T) {
@@ -217,17 +200,15 @@ func TestRecordResponse_BlockEndsOnItsDeadlineAndPodIsOnProbation(t *testing.T) 
 	assert.False(t, b.IsBlacklisted(pod))
 	assert.Empty(t, b.BlacklistReason(pod))
 
-	// Probation: one failure, not five, blocks it again, and with the next backoff.
+	// One failure during probation triggers the next backoff.
 	assert.True(t, b.RecordResponse(pod, 503))
 	assert.False(t, b.Allow(pod))
 	state := failureStateFor(t, &b, pod)
-	assert.Equal(t, 2, state.requestTrips)
-	assert.InDelta(t, (2 * podBlacklistBaseDuration).Seconds(), time.Until(state.requestBlockedUntil).Seconds(), 2)
+	assert.Equal(t, 2, state.request.trips)
+	assert.InDelta(t, (2 * podBlacklistBaseDuration).Seconds(), time.Until(state.request.blockedUntil).Seconds(), 2)
 	assert.Contains(t, b.BlacklistReason(pod), "request trip #2")
 }
 
-// A pod recreated under the name of a request-blocked one is a new pod: its failures are
-// counted, not ignored as if it were blocked, and it needs the full threshold.
 func TestRecordResponse_RecreatedPodIsNotBlockedByTheOldPod(t *testing.T) {
 	var b PodBlacklist
 	b.SetRequestFailureThreshold(5)
@@ -242,7 +223,6 @@ func TestRecordResponse_RecreatedPodIsNotBlockedByTheOldPod(t *testing.T) {
 	assert.Contains(t, b.BlacklistReason(newPod), "request trip #1")
 }
 
-// Nor is it on the old pod's probation.
 func TestRecordResponse_RecreatedPodIsNotOnTheOldPodsProbation(t *testing.T) {
 	var b PodBlacklist
 	b.SetRequestFailureThreshold(5)
@@ -264,7 +244,7 @@ func TestRecordResponse_BackoffDoublesAndIsCapped(t *testing.T) {
 		require.True(t, b.RecordResponse(pod, 503), "trip %d", i+1)
 		state := failureStateFor(t, &b, pod)
 		state.mu.RLock()
-		assert.InDelta(t, d.Seconds(), time.Until(state.requestBlockedUntil).Seconds(), 2, "trip %d", i+1)
+		assert.InDelta(t, d.Seconds(), time.Until(state.request.blockedUntil).Seconds(), 2, "trip %d", i+1)
 		state.mu.RUnlock()
 		endRequestBlock(t, &b, pod)
 	}
@@ -282,27 +262,26 @@ func TestRecordResponse_ResponsesInARowEndTheProbation(t *testing.T) {
 	}
 	assert.True(t, b.RecordResponse(pod, 503), "still on probation one short of the recovery count")
 
-	// Now recover fully: the failures reset the count, so it takes the whole run again.
+	// The latest failure resets the recovery streak.
 	endRequestBlock(t, &b, pod)
 	for i := 0; i < podRequestRecoverySuccesses; i++ {
 		b.RecordResponse(pod, 200)
 	}
 	state := failureStateFor(t, &b, pod)
 	state.mu.RLock()
-	assert.Zero(t, state.requestTrips, "a recovered pod is not punished for its earlier blocks")
+	assert.Zero(t, state.request.trips, "a recovered pod is not punished for its earlier blocks")
 	state.mu.RUnlock()
 
 	assert.Zero(t, failTimes(&b, pod, 503, 2), "off probation it takes the full threshold again")
 	assert.True(t, b.RecordResponse(pod, 503))
 	state.mu.RLock()
 	defer state.mu.RUnlock()
-	assert.Equal(t, 1, state.requestTrips)
-	assert.InDelta(t, podBlacklistBaseDuration.Seconds(), time.Until(state.requestBlockedUntil).Seconds(), 2,
+	assert.Equal(t, 1, state.request.trips)
+	assert.InDelta(t, podBlacklistBaseDuration.Seconds(), time.Until(state.request.blockedUntil).Seconds(), 2,
 		"and the backoff starts over")
 }
 
-// A pod that passes /health and fails inference is what this source exists for. The probe
-// sweep calls it healthy, which must neither lift the block nor shorten the backoff.
+// Health checks can pass while inference fails.
 func TestRecordResponse_HealthyProbeSweepsDoNotLiftTheBlockOrResetTheBackoff(t *testing.T) {
 	var b PodBlacklist
 	b.SetRequestFailureThreshold(2)
@@ -315,13 +294,11 @@ func TestRecordResponse_HealthyProbeSweepsDoNotLiftTheBlockOrResetTheBackoff(t *
 	assert.False(t, b.Allow(pod), "probes that pass do not lift a block requests put on the pod")
 
 	endRequestBlock(t, &b, pod)
-	b.RecordProbeResult(pod, ProbeHealthy, "") // a healthy sweep after the block resets the probe backoff
+	b.RecordProbeResult(pod, ProbeHealthy, "") // Reset probe backoff.
 	assert.True(t, b.RecordResponse(pod, 503))
-	assert.Equal(t, 2, failureStateFor(t, &b, pod).requestTrips, "but not the request backoff")
+	assert.Equal(t, 2, failureStateFor(t, &b, pod).request.trips, "but not the request backoff")
 }
 
-// The sources are independent: a request block does not disturb the probe breaker, and the
-// probe breaker's trip count is not the request source's.
 func TestRecordResponse_IsIndependentOfTheProbeBreaker(t *testing.T) {
 	var b PodBlacklist
 	b.SetRequestFailureThreshold(2)
@@ -329,12 +306,12 @@ func TestRecordResponse_IsIndependentOfTheProbeBreaker(t *testing.T) {
 	tripBreaker(&b, pod)
 	state := failureStateFor(t, &b, pod)
 	require.False(t, b.Allow(pod))
-	tripsBefore := state.tripCount
+	tripsBefore := state.probe.trips
 
 	assert.Zero(t, failTimes(&b, pod, 503, 20), "responses to a pod already excluded by another source are ignored")
 	state.mu.RLock()
-	assert.Zero(t, state.requestTrips)
-	assert.Zero(t, state.requestFailures)
+	assert.Zero(t, state.request.trips)
+	assert.Zero(t, state.request.failures)
 	state.mu.RUnlock()
 
 	lapseBlock(t, &b, pod)
@@ -342,13 +319,12 @@ func TestRecordResponse_IsIndependentOfTheProbeBreaker(t *testing.T) {
 	assert.Equal(t, 1, failTimes(&b, pod, 503, 2))
 	state.mu.RLock()
 	defer state.mu.RUnlock()
-	assert.Equal(t, tripsBefore, state.tripCount, "the probe backoff is not escalated by requests")
-	assert.Equal(t, 1, state.requestTrips)
+	assert.Equal(t, tripsBefore, state.probe.trips, "the probe backoff is not escalated by requests")
+	assert.Equal(t, 1, state.request.trips)
 }
 
 func TestRecordResponse_NonPositiveThresholdTurnsTheSourceOff(t *testing.T) {
-	// A negative value is not a valid setting, but SetRequestFailureThreshold takes any int,
-	// so it must read as off rather than as enabled.
+	// The setter accepts negative thresholds and treats them as disabled.
 	for _, threshold := range []int{0, -1} {
 		t.Run(fmt.Sprintf("threshold=%d", threshold), func(t *testing.T) {
 			var b PodBlacklist
@@ -358,7 +334,6 @@ func TestRecordResponse_NonPositiveThresholdTurnsTheSourceOff(t *testing.T) {
 			assert.True(t, b.Allow(pod))
 			assert.Zero(t, b.tracked.Load(), "off means off: no entry either")
 
-			// The other sources are unaffected.
 			tripBreaker(&b, pod)
 			assert.False(t, b.Allow(pod))
 		})
@@ -395,8 +370,7 @@ func TestRecordResponse_IgnoredPodsAreNeverRecorded(t *testing.T) {
 	assert.True(t, b.RecordResponse(control, 503), "a plain pod, same threshold, is blocked")
 }
 
-// A prefill, decode or encode pod is recorded like a plain pod. In practice only the decode pod
-// (or a combined pod) is ever the target of a request, so only it sees responses.
+// In split inference, the decode pod receives the upstream status.
 func TestRecordResponse_PDRolePodsAreRecorded(t *testing.T) {
 	for _, kind := range pdRolePodKinds {
 		var b PodBlacklist
@@ -415,14 +389,14 @@ func TestRecordResponse_EntryIsKeptAliveByTheBlockAndPrunedAfterwards(t *testing
 	require.True(t, b.RecordResponse(pod, 503))
 	state := failureStateFor(t, &b, pod)
 	state.mu.Lock()
-	state.lastUpdated = time.Now().Add(-2 * podBlacklistEntryTTL) // ancient, but the block is running
+	state.lastUpdated = time.Now().Add(-2 * podBlacklistEntryTTL) // The block still runs.
 	state.mu.Unlock()
 
 	b.sweepStale(time.Now())
 	assert.EqualValues(t, 1, b.tracked.Load(), "a running block is never pruned however quiet the pod is")
 	assert.False(t, b.Allow(pod))
 
-	// The block ends; the prune closes it so it stops counting as excluded, then drops the entry.
+	// Expiry clears the count before cleanup removes the entry.
 	endRequestBlock(t, &b, pod)
 	b.sweepStale(time.Now())
 	assert.Zero(t, b.excluded.Load(), "an ended block stops keeping requests off the fast path")
@@ -465,19 +439,17 @@ func TestRecordResponse_CountsTheExclusionOnceByReason(t *testing.T) {
 	b.SetRequestFailureThreshold(3)
 	pod := modelPod("1")
 
-	failTimes(&b, pod, 503, 40) // one block; the rest are in flight and ignored
+	failTimes(&b, pod, 503, 40) // Only the first failure opens a block.
 	assert.Equal(t, 1, captured.count(metrics.GatewayPodBlacklistExclusionsTotal, map[string]string{"reason": excludeRequestFailures}))
 	assert.Zero(t, captured.count(metrics.GatewayPodBlacklistExclusionsTotal, map[string]string{"reason": excludeProbeDead}))
 
 	endRequestBlock(t, &b, pod)
-	b.RecordResponse(pod, 503) // probation: a second block, counted under its own reason
+	b.RecordResponse(pod, 503) // Probation has a separate exclusion reason.
 	assert.Equal(t, 1, captured.count(metrics.GatewayPodBlacklistExclusionsTotal, map[string]string{"reason": excludeRequestFailures}),
 		"first blocks are counted apart, so the threshold can be tuned on them alone")
 	assert.Equal(t, 1, captured.count(metrics.GatewayPodBlacklistExclusionsTotal, map[string]string{"reason": excludeRequestFailuresProbation}))
 }
 
-// Every failing status is counted by status and by what became of it: counted, or ignored because
-// the pod was already excluded. Nothing else is emitted, so a healthy fleet pays nothing.
 func TestRecordResponse_CountsFailuresByStatusAndOutcome(t *testing.T) {
 	captured := captureMetrics(t)
 	var b PodBlacklist
@@ -486,8 +458,8 @@ func TestRecordResponse_CountsFailuresByStatusAndOutcome(t *testing.T) {
 
 	b.RecordResponse(pod, 502)
 	b.RecordResponse(pod, 503)
-	b.RecordResponse(pod, 503) // the third: blocks
-	b.RecordResponse(pod, 504) // in flight when the block began
+	b.RecordResponse(pod, 503) // Threshold reached.
+	b.RecordResponse(pod, 504) // Already in flight.
 	b.RecordResponse(pod, 200)
 	b.RecordResponse(pod, 500)
 	b.RecordResponse(pod, 429)
@@ -505,7 +477,6 @@ func TestRecordResponse_CountsFailuresByStatusAndOutcome(t *testing.T) {
 	assert.Equal(t, 4, captured.count(metrics.GatewayPodBlacklistRequestFailuresTotal, nil), "and neither is a success")
 }
 
-// Many requests finish at once on a busy pod. However they interleave, one incident is one block.
 func TestRecordResponse_ConcurrentFailuresMakeOneBlock(t *testing.T) {
 	var b PodBlacklist
 	b.SetRequestFailureThreshold(5)
@@ -530,13 +501,12 @@ func TestRecordResponse_ConcurrentFailuresMakeOneBlock(t *testing.T) {
 	wg.Wait()
 
 	assert.Equal(t, 1, blocks)
-	assert.Equal(t, 1, failureStateFor(t, &b, pod).requestTrips)
+	assert.Equal(t, 1, failureStateFor(t, &b, pod).request.trips)
 	assert.False(t, b.Allow(pod))
 	assert.EqualValues(t, 1, b.excluded.Load())
 }
 
-// Failures, successes, reads and the prune sweep from many goroutines at once, for the race
-// detector, with the exact excluded count checked against a recount at the end.
+// Check the counter against stored entries after concurrent writes and cleanup.
 func TestRecordResponse_RaceWithReadersAndTheSweep(t *testing.T) {
 	var b PodBlacklist
 	b.SetRequestFailureThreshold(2)
@@ -573,7 +543,7 @@ func TestRecordResponse_RaceWithReadersAndTheSweep(t *testing.T) {
 	b.pods.Range(func(_, v any) bool {
 		state := v.(*podFailureState)
 		state.mu.RLock()
-		if state.excludingLocked() {
+		if state.blocksLocked(time.Now()) {
 			counted++
 		}
 		state.mu.RUnlock()
@@ -582,23 +552,19 @@ func TestRecordResponse_RaceWithReadersAndTheSweep(t *testing.T) {
 	assert.Equal(t, counted, b.excluded.Load(), "excluded matches a recount of the entries")
 }
 
-// The source is opt-in: until an operator sets the threshold, no response blocks a pod, whatever
-// arrives, so enabling the blacklist for the probe sweep does not also enable request ejection.
 func TestRecordResponse_IsOffUnlessTheThresholdIsSet(t *testing.T) {
 	assert.Zero(t, defaultRequestFailureThreshold, "the shipped default leaves the source off")
 	if _, set := os.LookupEnv(EnvPodBlacklistRequestFailureThreshold); set {
 		t.Skipf("%s is set in this environment", EnvPodBlacklistRequestFailureThreshold)
 	}
 
-	var b PodBlacklist // no SetRequestFailureThreshold: whatever the process default is
+	var b PodBlacklist // Use the process default.
 	pod := blacklistTestPod("1")
 	assert.Zero(t, failTimes(&b, pod, 503, 1000))
 	assert.True(t, b.Allow(pod))
 	assert.Zero(t, b.tracked.Load(), "off means no entry either")
 }
 
-// The threshold is a property of one blacklist, not a process global: two blacklists with
-// different thresholds do not disturb each other.
 func TestRecordResponse_ThresholdIsPerBlacklist(t *testing.T) {
 	var low, high PodBlacklist
 	low.SetRequestFailureThreshold(1)
@@ -611,8 +577,6 @@ func TestRecordResponse_ThresholdIsPerBlacklist(t *testing.T) {
 	assert.Zero(t, requestFailureThreshold, "the process-wide value is untouched")
 }
 
-// "In a row" has a time dimension: a pause longer than requestFailureStreakGap between two
-// failures ends the streak, so failures minutes apart on a quiet pod never add up to a block.
 func TestRecordResponse_APauseBetweenFailuresStartsTheCountOver(t *testing.T) {
 	var b PodBlacklist
 	b.SetRequestFailureThreshold(5)
@@ -621,30 +585,28 @@ func TestRecordResponse_APauseBetweenFailuresStartsTheCountOver(t *testing.T) {
 	require.Zero(t, failTimes(&b, pod, 503, 4))
 	state := failureStateFor(t, &b, pod)
 	state.mu.Lock()
-	state.lastRequestFailure = time.Now().Add(-2 * requestFailureStreakGap)
+	state.request.lastFailure = time.Now().Add(-2 * requestFailureStreakGap)
 	state.mu.Unlock()
 
 	assert.False(t, b.RecordResponse(pod, 503), "the fifth failure, but the fourth was too long ago")
 	state.mu.RLock()
-	assert.Equal(t, 1, state.requestFailures, "it is the first of a new streak")
+	assert.Equal(t, 1, state.request.failures, "it is the first of a new streak")
 	state.mu.RUnlock()
 	assert.True(t, b.Allow(pod))
 
-	// Failures that each follow the last within the gap do add up, however long the streak runs.
+	// The gap applies between adjacent failures, regardless of total streak duration.
 	for i := 0; i < 3; i++ {
 		state.mu.Lock()
-		state.lastRequestFailure = time.Now().Add(-requestFailureStreakGap / 2)
+		state.request.lastFailure = time.Now().Add(-requestFailureStreakGap / 2)
 		state.mu.Unlock()
 		assert.False(t, b.RecordResponse(pod, 503))
 	}
 	state.mu.Lock()
-	state.lastRequestFailure = time.Now().Add(-requestFailureStreakGap / 2)
+	state.request.lastFailure = time.Now().Add(-requestFailureStreakGap / 2)
 	state.mu.Unlock()
 	assert.True(t, b.RecordResponse(pod, 503), "five in a row, none further than the gap from the one before")
 }
 
-// AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_STREAK_GAP sets how long a pause may be before it ends a
-// streak, in place of the minute.
 func TestRecordResponse_StreakGapFollowsTheConfiguredValue(t *testing.T) {
 	configured := requestFailureStreakGap
 	requestFailureStreakGap = 10 * time.Second
@@ -657,20 +619,18 @@ func TestRecordResponse_StreakGapFollowsTheConfiguredValue(t *testing.T) {
 	require.Zero(t, failTimes(&b, pod, 503, 4))
 	state := failureStateFor(t, &b, pod)
 	state.mu.Lock()
-	// Past the configured 10 s, but well inside the default minute: only the setting ends it.
-	state.lastRequestFailure = time.Now().Add(-15 * time.Second)
+	// Only the configured gap has elapsed.
+	state.request.lastFailure = time.Now().Add(-15 * time.Second)
 	state.mu.Unlock()
 
 	assert.False(t, b.RecordResponse(pod, 503), "the fifth failure, but the fourth was past the gap")
 	state.mu.RLock()
-	assert.Equal(t, 1, state.requestFailures, "it is the first of a new streak")
+	assert.Equal(t, 1, state.request.failures, "it is the first of a new streak")
 	state.mu.RUnlock()
 	assert.True(t, b.Allow(pod))
 }
 
-// The load-outlier sweep calls SetLoadExcluded(pod, false) on every healthy pod it evaluates, and
-// that refreshes the entry's lastUpdated. A streak or a probation left over from long ago must not
-// ride on it: the request state goes by its own timestamps.
+// Request streaks and probation expire independently of load updates.
 func TestRecordResponse_LoadSweepsDoNotKeepStaleRequestStateAlive(t *testing.T) {
 	var b PodBlacklist
 	b.SetRequestFailureThreshold(5)
@@ -678,7 +638,7 @@ func TestRecordResponse_LoadSweepsDoNotKeepStaleRequestStateAlive(t *testing.T) 
 	require.Zero(t, failTimes(&b, pod, 503, 4))
 	state := failureStateFor(t, &b, pod)
 	state.mu.Lock()
-	state.lastRequestFailure = time.Now().Add(-time.Hour)
+	state.request.lastFailure = time.Now().Add(-time.Hour)
 	state.mu.Unlock()
 
 	b.SetLoadExcluded(pod, false)
@@ -687,26 +647,25 @@ func TestRecordResponse_LoadSweepsDoNotKeepStaleRequestStateAlive(t *testing.T) 
 	state.mu.RUnlock()
 	assert.False(t, b.RecordResponse(pod, 503), "one failure after an hour is not the fifth of a streak")
 
-	// The same for a probation: a pod blocked long ago is not one failure from the next backoff.
+	// Repeat with expired probation.
 	var c PodBlacklist
 	c.SetRequestFailureThreshold(3)
 	require.Equal(t, 1, failTimes(&c, pod, 503, 3))
 	endRequestBlock(t, &c, pod)
 	cState := failureStateFor(t, &c, pod)
 	cState.mu.Lock()
-	cState.requestTripEnd = time.Now().Add(-requestTripDecay - time.Minute)
+	cState.request.blockedUntil = time.Now().Add(-requestTripDecay - time.Minute)
 	cState.mu.Unlock()
 
 	c.SetLoadExcluded(pod, false)
 	assert.False(t, c.RecordResponse(pod, 503), "off probation: it takes the full threshold again")
 	cState.mu.RLock()
 	defer cState.mu.RUnlock()
-	assert.Zero(t, cState.requestTrips)
-	assert.Equal(t, 1, cState.requestFailures)
+	assert.Zero(t, cState.request.trips)
+	assert.Equal(t, 1, cState.request.failures)
 }
 
-// Probation ends on the clock as well as on responses: at low traffic ten responses in a row can
-// take longer than a pod should stay one stray failure from the 10-minute cap.
+// Low traffic can delay recovery by consecutive successes.
 func TestRecordResponse_TripCountDecaysAfterTheBlockEnds(t *testing.T) {
 	var b PodBlacklist
 	b.SetRequestFailureThreshold(3)
@@ -716,38 +675,36 @@ func TestRecordResponse_TripCountDecaysAfterTheBlockEnds(t *testing.T) {
 
 	state := failureStateFor(t, &b, pod)
 	state.mu.Lock()
-	state.requestTripEnd = time.Now().Add(-requestTripDecay / 2)
+	state.request.blockedUntil = time.Now().Add(-requestTripDecay / 2)
 	state.mu.Unlock()
 	assert.True(t, b.RecordResponse(pod, 503), "inside the decay window it is still on probation")
 	state.mu.RLock()
-	assert.Equal(t, 2, state.requestTrips)
+	assert.Equal(t, 2, state.request.trips)
 	state.mu.RUnlock()
 
 	endRequestBlock(t, &b, pod)
 	state.mu.Lock()
-	state.requestTripEnd = time.Now().Add(-requestTripDecay - time.Minute)
+	state.request.blockedUntil = time.Now().Add(-requestTripDecay - time.Minute)
 	state.mu.Unlock()
 	assert.False(t, b.RecordResponse(pod, 503), "past it the pod is off probation: one failure is not enough")
 	state.mu.RLock()
-	assert.Zero(t, state.requestTrips)
-	assert.Equal(t, 1, state.requestFailures)
+	assert.Zero(t, state.request.trips)
+	assert.Equal(t, 1, state.request.failures)
 	state.mu.RUnlock()
 
-	// A success after the decay window drops the trips too, instead of counting towards a recovery.
+	// An expired probation also resets on success.
 	require.Zero(t, failTimes(&b, pod, 503, 1))
 	state.mu.Lock()
-	state.requestTrips, state.requestSuccesses = 3, 4
-	state.requestTripEnd = time.Now().Add(-requestTripDecay - time.Minute)
+	state.request.trips, state.request.successes = 3, 4
+	state.request.blockedUntil = time.Now().Add(-requestTripDecay - time.Minute)
 	state.mu.Unlock()
 	b.RecordResponse(pod, 200)
 	state.mu.RLock()
 	defer state.mu.RUnlock()
-	assert.Zero(t, state.requestTrips)
-	assert.Zero(t, state.requestSuccesses)
+	assert.Zero(t, state.request.trips)
+	assert.Zero(t, state.request.successes)
 }
 
-// The entry outlives its block by the whole TTL, counted from the block's end, so the probation it
-// carries is not dropped earlier than the TTL says.
 func TestRecordResponse_EntryIsKeptForTheTTLAfterTheBlockEnds(t *testing.T) {
 	var b PodBlacklist
 	b.SetRequestFailureThreshold(1)
@@ -756,8 +713,7 @@ func TestRecordResponse_EntryIsKeptForTheTTLAfterTheBlockEnds(t *testing.T) {
 	state := failureStateFor(t, &b, pod)
 	state.mu.Lock()
 	state.lastUpdated = time.Now().Add(-2 * podBlacklistEntryTTL)
-	state.requestBlockedUntil = time.Time{} // a lapsed block is cleared; only requestTripEnd remembers it
-	state.requestTripEnd = time.Now().Add(-podBlacklistEntryTTL / 2)
+	state.request.blockedUntil = time.Now().Add(-podBlacklistEntryTTL / 2)
 	state.mu.Unlock()
 
 	b.sweepStale(time.Now())
@@ -766,13 +722,12 @@ func TestRecordResponse_EntryIsKeptForTheTTLAfterTheBlockEnds(t *testing.T) {
 	assert.Zero(t, b.tracked.Load(), "a TTL after it ended")
 }
 
-// BenchmarkRecordResponse_SuccessWithOnePodTracked measures the healthy path once some pod has an
-// entry, so every success looks up its key: one small string and a sync.Map load, no lock taken.
+// One tracked pod forces a key lookup for successes on other pods.
 func BenchmarkRecordResponse_SuccessWithOnePodTracked(b *testing.B) {
 	var bl PodBlacklist
 	bl.SetRequestFailureThreshold(5)
 	pods := []*v1.Pod{blacklistTestPod("1"), blacklistTestPod("2")}
-	bl.RecordProbeResult(pods[1], ProbeDegraded, "x") // an entry that excludes nothing, but makes tracked non-zero
+	bl.RecordProbeResult(pods[1], ProbeDegraded, "x")
 	b.ReportAllocs()
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {

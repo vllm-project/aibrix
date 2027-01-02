@@ -100,16 +100,11 @@ type klogWriterFunc func([]byte) (int, error)
 
 func (f klogWriterFunc) Write(p []byte) (int, error) { return f(p) }
 
-// engineQueueMock stubs the metrics podEngineQueueDepth reads for one pod serving
-// the given models: running+waiting for each is running[i]+waiting[i].
-func engineQueueMock(mc *MockCache, pod *v1.Pod, models []string, running, waiting []float64) {
-	mc.On("ListModelsByPod", pod.Name, pod.Namespace).Return(models, nil)
-	for i, model := range models {
-		mc.On("GetMetricValueByPodModel", pod.Name, pod.Namespace, model, metrics.NumRequestsRunning).
-			Return(&metrics.SimpleMetricValue{Value: running[i]}, nil)
-		mc.On("GetMetricValueByPodModel", pod.Name, pod.Namespace, model, metrics.NumRequestsWaiting).
-			Return(&metrics.SimpleMetricValue{Value: waiting[i]}, nil)
-	}
+func engineQueueMock(mc *MockCache, pod *v1.Pod, model string) {
+	mc.On("GetMetricValueByPodModel", pod.Name, pod.Namespace, model, metrics.NumRequestsRunning).
+		Return(&metrics.SimpleMetricValue{Value: 7}, nil)
+	mc.On("GetMetricValueByPodModel", pod.Name, pod.Namespace, model, metrics.NumRequestsWaiting).
+		Return(&metrics.SimpleMetricValue{Value: 3}, nil)
 }
 
 // The recovery callback is invoked from the sweep with a pod it was handed. A nil one logs
@@ -118,20 +113,17 @@ func TestLogPodUnBlacklisted_NilPodIsHarmless(t *testing.T) {
 	server := &Server{cache: new(MockCache)}
 
 	assert.NotPanics(t, func() { server.logPodUnBlacklisted(nil) })
-	assert.Zero(t, server.getGlobalRunningRequestsByPod(nil))
 	assert.Zero(t, server.podEngineTotal(nil))
 }
 
-// The un-blacklist line has to carry the same pod/addr/model fields as the
-// "blacklisted" line it closes, so the two can be joined on a pod and model, and
-// the gateway-wide and engine totals the pod was judged on.
-func TestLogPodUnBlacklisted_NamesPodAddrModelAndTotals(t *testing.T) {
+func TestLogPodUnBlacklisted_UsesOnlyEngineQueueMetrics(t *testing.T) {
 	logs := captureKlogOutput(t)
 	pod := blacklistTestPod("3")
 	pod.Labels = map[string]string{constants.ModelLabelName: "test-model", constants.ModelLabelPort: "8000"}
 	mc := new(MockCache)
-	mc.On("GetPodRunningRequests", "3", "ns").Return(int64(4), nil)
-	engineQueueMock(mc, pod, []string{"test-model"}, []float64{7}, []float64{3})
+	// MockCache skips recording calls without a matching expectation.
+	mc.On("GetPodRunningRequests", mock.Anything, mock.Anything).Return(int64(0), nil).Maybe()
+	engineQueueMock(mc, pod, "test-model")
 	server := &Server{cache: mc}
 
 	server.logPodUnBlacklisted(pod)
@@ -140,36 +132,30 @@ func TestLogPodUnBlacklisted_NamesPodAddrModelAndTotals(t *testing.T) {
 	assert.Contains(t, out, `pod="ns/3"`)
 	assert.Contains(t, out, `addr="10.0.0.3:8000"`)
 	assert.Contains(t, out, `model="test-model"`)
-	assert.Contains(t, out, "gateway_total=4")
+	assert.NotContains(t, out, "gateway_total")
 	assert.Contains(t, out, "engine_total=10")
+	assert.Contains(t, out, "pod un-blacklisted: running+waiting")
+
+	server.podBlacklist.OnPodFlakyReAdd(pod)
+	server.logPodUnBlacklisted(pod)
+	out = logs()
+	assert.Contains(t, out, "pod still blacklisted: running+waiting")
+	assert.Contains(t, out, `reason="flaky delete/re-add reappearance"`)
+	assert.NotContains(t, out, "gateway_total")
+	mc.AssertNumberOfCalls(t, "GetPodRunningRequests", 0)
 }
 
-func TestAllBlacklistedLogThrottle(t *testing.T) {
-	var th allBlacklistedLogThrottle
-	t0 := time.Unix(1_000, 0)
-
-	suppressed, ok := th.allow("model-a", t0)
-	assert.True(t, ok, "first line for a model is always logged")
-	assert.Equal(t, 0, suppressed)
-
-	for i := 0; i < 2; i++ {
-		_, ok = th.allow("model-a", t0.Add(time.Second))
-		assert.False(t, ok, "inside the interval the line is dropped")
-	}
-
-	_, ok = th.allow("model-b", t0.Add(time.Second))
-	assert.True(t, ok, "another model has its own budget")
-
-	suppressed, ok = th.allow("model-a", t0.Add(allBlacklistedLogInterval))
-	assert.True(t, ok, "logged again once the interval has elapsed")
-	assert.Equal(t, 2, suppressed, "reports how many lines were dropped in between")
-
-	suppressed, ok = th.allow("model-a", t0.Add(allBlacklistedLogInterval+time.Second))
-	assert.False(t, ok)
-	assert.Equal(t, 0, suppressed)
+func TestFallbackLogIntervalPerModel(t *testing.T) {
+	var s Server
+	now := time.Unix(1000, 0)
+	assert.True(t, s.allowFallbackLog("model-a", now))
+	assert.False(t, s.allowFallbackLog("model-a", now.Add(9*time.Second)))
+	assert.True(t, s.allowFallbackLog("model-b", now.Add(9*time.Second)))
+	assert.True(t, s.allowFallbackLog("model-a", now.Add(10*time.Second)))
 }
 
-func TestLogAllPodsBlacklisted_NamesModelAndReasonsOncePerInterval(t *testing.T) {
+func TestFallbackLogSharesIntervalAcrossReasons(t *testing.T) {
+	counts := captureFallbackCounts(t)
 	logs := captureKlogOutput(t)
 	server := &Server{}
 	pod := blacklistTestPod("1")
@@ -177,11 +163,17 @@ func TestLogAllPodsBlacklisted_NamesModelAndReasonsOncePerInterval(t *testing.T)
 	require.True(t, server.podBlacklist.IsBlacklisted(pod))
 	routeCtx := types.NewRoutingContext(context.Background(), "random", "test-model", "", "req-1", "test-user")
 
-	for i := 0; i < 3; i++ {
-		server.logAllPodsBlacklisted(routeCtx, []*v1.Pod{pod})
-	}
+	blocked := []*v1.Pod{pod, blacklistTestPod("2")}
+	tripBreaker(&server.podBlacklist, blocked[1])
+	server.logBlacklistFallback(routeCtx, blocked, 0, fallbackAllExcluded)
+	server.logBlacklistFallback(routeCtx, blocked, 0, fallbackAllExcluded)
+	server.logBlacklistFallback(routeCtx, append(blocked, blacklistTestPod("3")), 1, fallbackRolesetIncomplete)
 
+	assert.Equal(t, 2, counts.get(fallbackAllExcluded))
+	assert.Equal(t, 1, counts.get(fallbackRolesetIncomplete))
 	out := logs()
+	assert.NotContains(t, out, "no PD RoleSet is complete")
+	assert.NotContains(t, out, "suppressedSinceLast")
 	assert.Equal(t, 1, strings.Count(out, "all ready pods are blacklisted"), "throttled to one line per interval")
 	assert.Contains(t, out, `model="test-model"`)
 	assert.Contains(t, out, `requestID="req-1"`)
@@ -203,6 +195,11 @@ func TestPodEngineQueueDepth_ReadsPodModelScopedMetric(t *testing.T) {
 		},
 	})
 
+	running, waiting, ok := cache.ReadPodQueueDepth(store, pod, "test-model")
+	require.True(t, ok)
+	assert.Equal(t, 7.0, running)
+	assert.Equal(t, 3.0, waiting)
+
 	server := &Server{cache: store}
 	load, ok := server.podEngineQueueDepth(pod, "test-model")
 	assert.True(t, ok)
@@ -212,6 +209,50 @@ func TestPodEngineQueueDepth_ReadsPodModelScopedMetric(t *testing.T) {
 	// pod-only accessor genuinely does not have this metric.
 	_, err := store.GetMetricValueByPod(pod.Name, pod.Namespace, metrics.NumRequestsRunning)
 	assert.Error(t, err, "num_requests_running is pod+model scoped and must not be visible via the pod-only accessor")
+}
+
+type queueRecordCache struct {
+	*cache.Store
+	records map[string]cache.MetricRecord
+}
+
+func (c *queueRecordCache) GetMetricRecordByPodModel(_, _, _, name string) (cache.MetricRecord, error) {
+	return c.records[name], nil
+}
+
+func TestPodEngineQueueDepthRequiresTwoFreshCounts(t *testing.T) {
+	pod := blacklistTestPod("1")
+	now := time.Now()
+	fresh := cache.MetricRecord{Value: &metrics.SimpleMetricValue{Value: 5}, Timestamp: now}
+	c := &queueRecordCache{records: map[string]cache.MetricRecord{}}
+	s := &Server{cache: c}
+	c.records[metrics.NumRequestsRunning], c.records[metrics.NumRequestsWaiting] = fresh, fresh
+	load, ok := s.podEngineQueueDepth(pod, "m")
+	require.True(t, ok)
+	require.Equal(t, 10.0, load)
+
+	stale := cache.MetricRecord{Value: fresh.Value, Timestamp: now.Add(-cache.RoutingMetricStaleThreshold() - time.Second)}
+	c.records[metrics.NumRequestsRunning], c.records[metrics.NumRequestsWaiting] = stale, stale
+	_, ok = s.podEngineQueueDepth(pod, "m")
+	require.False(t, ok, "matching timestamps must still be fresh")
+
+	for _, name := range []string{metrics.NumRequestsRunning, metrics.NumRequestsWaiting} {
+		c.records[metrics.NumRequestsRunning], c.records[metrics.NumRequestsWaiting] = fresh, fresh
+		for _, bad := range []cache.MetricRecord{
+			// Individually fresh counts from different scrapes cannot be added.
+			{Value: fresh.Value, Timestamp: now.Add(-time.Millisecond)},
+			stale,
+			{Value: fresh.Value},
+			{Value: &metrics.SimpleMetricValue{Value: -1}, Timestamp: now},
+			{Timestamp: now},
+		} {
+			c.records[name] = bad
+			running, waiting, ok := cache.ReadPodQueueDepth(c, pod, "m")
+			require.False(t, ok, "invalid %s must invalidate the pair", name)
+			require.Zero(t, running)
+			require.Zero(t, waiting)
+		}
+	}
 }
 
 // A missing metric is an unmeasured pod, not an idle one: the load sweep leaves it out
@@ -245,24 +286,15 @@ func TestPodEngineQueueDepth_MissingMetricIsUnmeasured(t *testing.T) {
 	})
 }
 
-// A pod that serves several models (a base model plus LoRA adapters) reports the
-// engine's queue summed over all of them.
-func TestPodEngineTotal_SumsEveryModelThePodServes(t *testing.T) {
+func TestPodEngineTotal_BaseModelOnly(t *testing.T) {
 	pod := blacklistTestPod("1")
 	mc := new(MockCache)
-	engineQueueMock(mc, pod, []string{"base", "adapter"}, []float64{7, 2}, []float64{3, 1})
 	server := &Server{cache: mc}
-
-	assert.Equal(t, 13.0, server.podEngineTotal(pod))
-}
-
-func TestPodEngineTotal_UnknownPodReadsAsZero(t *testing.T) {
-	pod := blacklistTestPod("1")
-	mc := new(MockCache)
-	mc.On("ListModelsByPod", "1", "ns").Return([]string(nil), fmt.Errorf("pod not in cache"))
-	server := &Server{cache: mc}
-
-	assert.Equal(t, 0.0, server.podEngineTotal(pod))
+	assert.Zero(t, server.podEngineTotal(pod))
+	pod.Annotations = map[string]string{constants.ModelLabelName: "base"}
+	engineQueueMock(mc, pod, "base")
+	assert.Equal(t, 10.0, server.podEngineTotal(pod))
+	mc.AssertNotCalled(t, "ListModelsByPod", pod.Name, pod.Namespace)
 }
 
 func handleResponseHeadersStatusReq(status string) *extProcPb.ProcessingRequest {
@@ -351,48 +383,20 @@ func (c *fallbackCounts) get(reason string) int {
 	return c.counts[reason]
 }
 
-// The blacklist may exclude at most AIBRIX_POD_BLACKLIST_MAX_EXCLUDED_PERCENT of the pods a
-// request considers. Past that the pods are routed across as if none were excluded.
-func Test_excludeBlacklisted_RoutesAcrossAllPodsOverTheCap(t *testing.T) {
-	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(50))
+func TestExcludeBlacklisted_UsesEveryRemainingPod(t *testing.T) {
 	counts := captureFallbackCounts(t)
-	pods := []*v1.Pod{blacklistTestPod("1"), blacklistTestPod("2"), blacklistTestPod("3"), blacklistTestPod("4")}
+	pods := make([]*v1.Pod, 10)
+	for i := range pods {
+		pods[i] = blacklistTestPod(fmt.Sprint(i + 1))
+	}
 	ctx := types.NewRoutingContext(context.Background(), routing.RouterRandom, "m", "", "r1", "")
+	t.Cleanup(ctx.Delete)
 	s := &Server{}
-
-	assert.Equal(t, pods, s.excludeBlacklisted(ctx, pods), "nothing excluded")
-
-	tripBreaker(&s.podBlacklist, pods[0])
-	assert.Equal(t, pods[1:], s.excludeBlacklisted(ctx, pods), "a quarter excluded is within the cap")
-
-	tripBreaker(&s.podBlacklist, pods[1])
-	assert.Equal(t, pods[2:], s.excludeBlacklisted(ctx, pods), "half excluded is at the cap, not over it")
-	assert.Zero(t, counts.get(fallbackOverCap))
-
-	tripBreaker(&s.podBlacklist, pods[2])
-	assert.Equal(t, pods, s.excludeBlacklisted(ctx, pods), "three quarters excluded is over the cap: every pod is routed across")
-	assert.Equal(t, 1, counts.get(fallbackOverCap))
+	for i, pod := range pods {
+		assert.Equal(t, pods[i:], s.excludeBlacklisted(ctx, pods), "%d pods excluded", i)
+		tripBreaker(&s.podBlacklist, pod)
+	}
 	assert.Zero(t, counts.get(fallbackAllExcluded))
-
-	tripBreaker(&s.podBlacklist, pods[3])
-	assert.Equal(t, pods, s.excludeBlacklisted(ctx, pods), "all excluded")
-	assert.Equal(t, 1, counts.get(fallbackAllExcluded), "counted as such, not as over the cap")
-}
-
-// With the cap at 100 only the case where every pod is excluded falls back.
-func Test_excludeBlacklisted_CapOffStillFallsBackWhenAllAreExcluded(t *testing.T) {
-	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(100))
-	counts := captureFallbackCounts(t)
-	pods := []*v1.Pod{blacklistTestPod("1"), blacklistTestPod("2"), blacklistTestPod("3")}
-	ctx := types.NewRoutingContext(context.Background(), routing.RouterRandom, "m", "", "r1", "")
-	s := &Server{}
-	tripBreaker(&s.podBlacklist, pods[0])
-	tripBreaker(&s.podBlacklist, pods[1])
-
-	assert.Equal(t, pods[2:], s.excludeBlacklisted(ctx, pods), "two of three excluded, no cap")
-	assert.Zero(t, counts.get(fallbackOverCap))
-
-	tripBreaker(&s.podBlacklist, pods[2])
 	assert.Equal(t, pods, s.excludeBlacklisted(ctx, pods))
 	assert.Equal(t, 1, counts.get(fallbackAllExcluded))
 }

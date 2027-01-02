@@ -27,83 +27,40 @@ import (
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/pd/encode"
 )
 
-// ignoredPod reports whether the blacklist leaves pod alone. Three kinds of pod
-// are left alone, because a pod-level verdict about them would be wrong:
-//
-//   - A pod with no HTTP server: a worker of a multi-node tensor-parallel group
-//     (a stormservice.orchestration.aibrix.ai/pod-group-index other than "0").
-//     Nothing is routed to it, and a probe would find it dead.
-//   - A pod that carries a ModelClaim binding (a route.claim.model.aibrix.ai/
-//     annotation). A warm pod runs one engine per claimed model, each on its
-//     own port, so a verdict about the pod would mix engines: one dead engine
-//     would take the healthy ones on the same pod out of routing.
-//   - A pod created by a StormService (the storm-service-name label the
-//     StormService controller puts on every pod it renders) that is not a
-//     prefill, decode or encode pod.
-//
-// The prefill, decode and encode pods of a disaggregated deployment (PD or
-// E+PD) are tracked, whoever created them, but only by the probe sweep and the
-// request-failure source: the load-outlier sweep and the flaky re-add hold leave
-// them alone (loadScored, OnPodFlakyReAdd). Routing keeps the RoleSets whole:
-// a PD request ignores the blacklist when the pods it leaves give the PD router
-// no RoleSet to route to (the gateway's excludeBlacklistedPD), and an excluded
-// encoder only means the serving pod encodes the media itself.
-//
-// The blacklist never records a verdict for an ignored pod, never creates an
-// entry for it, and the background sweeps neither probe nor score it. Allow
-// therefore always admits it. A nil pod is not ignored; callers guard nil
-// themselves.
-func ignoredPod(pod *v1.Pod) bool {
-	if pod == nil {
-		return false
+// PD roles allow probes and request failures. Only ordinary pods use all policies.
+type podScope uint8
+
+const (
+	skipPod podScope = iota
+	healthOnly
+	allPolicies
+)
+
+func eligibility(pod *v1.Pod) podScope {
+	if pod == nil || !pd.IsPodWithHTTPServer(pod) {
+		return skipPod
 	}
-	if !pd.IsPodWithHTTPServer(pod) {
-		return true
-	}
+	// ModelClaim pods can host independent engines with different health.
 	for key := range pod.Annotations {
 		if strings.HasPrefix(key, constants.ModelClaimPodAnnotationPrefix) {
-			return true
+			return skipPod
 		}
-	}
-	if isPDRolePod(pod) {
-		return false
-	}
-	_, storm := pod.Labels[ctrlconstants.StormServiceNameLabelKey]
-	return storm
-}
-
-// isPDRolePod reports whether pod is the prefill, decode or encode leg of a
-// disaggregated (PD, or E+PD) deployment, by the same role label the PD router
-// groups pods by.
-func isPDRolePod(pod *v1.Pod) bool {
-	if pod == nil {
-		return false
 	}
 	switch pod.Labels[pd.RoleLabel] {
 	case pd.RolePrefill, pd.RoleDecode, encode.Role:
-		return true
+		return healthOnly
 	}
-	return false
+	if _, storm := pod.Labels[ctrlconstants.StormServiceNameLabelKey]; storm {
+		return skipPod
+	}
+	return allPolicies
 }
 
-// loadScored reports whether the load-outlier sweep scores pod: every pod the
-// blacklist tracks except the prefill, decode and encode pods of a disaggregated
-// deployment. Their loads follow their role and the prompt-length bucket their
-// RoleSet is sized for, not their health, so a running+waiting count well above
-// their peers is not a sign of a sick pod. They are not peers either.
-func loadScored(pod *v1.Pod) bool {
-	return !ignoredPod(pod) && !isPDRolePod(pod)
-}
-
-// withoutLoadUnscored drops the pods loadScored rejects. The result shares pods'
-// backing array; pods must not be used afterwards, and must not be a slice
-// another reader holds (the sweeps pass a freshly filtered copy).
-func withoutLoadUnscored(pods []*v1.Pod) []*v1.Pod {
-	kept := pods[:0]
-	for _, pod := range pods {
-		if loadScored(pod) {
-			kept = append(kept, pod)
-		}
+// MetricModel returns the base model for metric sweeps. Adapter listings can
+// share a pod, and quarantined pods have stale metrics.
+func (b *PodBlacklist) MetricModel(pod *v1.Pod) (string, bool) {
+	if eligibility(pod) != allPolicies || b.IsQuarantined(pod) {
+		return "", false
 	}
-	return kept
+	return constants.ModelNameFromMetadata(pod.Labels, pod.Annotations)
 }
