@@ -135,6 +135,17 @@ backendSettings:
     maxRequestsPerConnection: {{ .Values.gatewayPlugin.extProc.backendSettings.circuitBreaker.maxRequestsPerConnection }}
 {{- end -}}
 
+{{/* Typed options require a protocol selection. Keep the inference cluster's default HTTP/1.1. */}}
+{{- define "aibrix.gateway.upstreamHttpOptions" -}}
+typed_extension_protocol_options:
+  envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+    "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+    common_http_protocol_options:
+      idle_timeout: {{ . | quote }}
+    explicit_http_config:
+      http_protocol_options: {}
+{{- end -}}
+
 {{- define "aibrix.gateway.routeConfigurationPatch" -}}
 {{- $namespace := .root.Release.Namespace -}}
 {{- $fullname := include "aibrix.fullname" .root -}}

@@ -284,6 +284,10 @@ gateway:
       # The maximum number of concurrent streams for an HTTP/2 connection to a backend pod.
       maxConcurrentStreams: 1024
   envoyPatchPolicy:
+    cluster:
+      # Idle HTTP connections to inference backends only. Empty keeps Envoy's
+      # default. For a backend with a 5s keep-alive timeout, try "3s".
+      httpIdleTimeout: ""
     route:
       timeout: 120s          # e.g., "120s" or "2m"
       connectTimeout: 6s     # e.g., "6s"
