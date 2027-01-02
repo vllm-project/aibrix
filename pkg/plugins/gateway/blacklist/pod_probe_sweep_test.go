@@ -41,13 +41,12 @@ import (
 
 const probeFailure = "GET /health failed"
 
-// blacklistedFor is how much longer the pod's breaker stays open.
 func blacklistedFor(t *testing.T, b *PodBlacklist, pod *v1.Pod) time.Duration {
 	t.Helper()
 	state := failureStateFor(t, b, pod)
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	return time.Until(state.openUntil)
+	return time.Until(state.probe.openUntil)
 }
 
 func failDead(b *PodBlacklist, pod *v1.Pod, sweeps int) {
@@ -73,13 +72,11 @@ func TestRecordProbeResult_DeadPodIsBlacklistedForAnHour(t *testing.T) {
 	state := failureStateFor(t, &b, pod)
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	assert.Equal(t, 1, state.tripCount)
-	assert.Equal(t, 0, state.probeFailures)
-	assert.Equal(t, 0, state.probeDeadSweeps)
+	assert.Equal(t, 1, state.probe.trips)
+	assert.Equal(t, 0, state.probe.failures)
+	assert.Equal(t, 0, state.probe.deadSweeps)
 }
 
-// AIBRIX_POD_BLACKLIST_PROBE_DEAD_DURATION sets how long a dead pod is blacklisted, in place of
-// the hour.
 func TestRecordProbeResult_DeadBlockFollowsTheConfiguredDuration(t *testing.T) {
 	configured := podProbeDeadBlacklistDuration
 	podProbeDeadBlacklistDuration = 30 * time.Second
@@ -121,9 +118,7 @@ func TestRecordProbeResult_APassingSweepRestartsTheCounts(t *testing.T) {
 	assert.True(t, b.IsBlacklisted(pod))
 }
 
-// Failing sweeps in a row still trip the ordinary breaker, but a degraded one
-// in the run means the pod is not known to be dead, so it earns only the
-// ordinary backoff and not the hour.
+// A degraded result breaks the dead streak but still counts toward ordinary backoff.
 func TestRecordProbeResult_ADegradedSweepBreaksTheRunOfDeadOnes(t *testing.T) {
 	var b PodBlacklist
 	pod := blacklistTestPod("1")
@@ -141,13 +136,11 @@ func TestRecordProbeResult_HealthyProbeDoesNotTrackAPod(t *testing.T) {
 
 	b.RecordProbeResult(pod, ProbeHealthy, "")
 
-	_, tracked := b.pods.Load(PodKey(pod))
+	_, tracked := b.pods.Load(podID(pod))
 	assert.False(t, tracked, "a pod that has never failed should not get a breaker entry from a passing probe")
 }
 
-// The stale-entry case: a pod already in a short backoff from degraded sweeps
-// would be handed real traffic every few minutes once each backoff ends. When
-// the sweep finds it dead it must move it to the long blacklist.
+// Continued probes can escalate an existing backoff to quarantine.
 func TestRecordProbeResult_DeadSweepsExtendAnAlreadyOpenPod(t *testing.T) {
 	b := PodBlacklist{HealthCheck: alwaysUnhealthy}
 	pod := blacklistTestPod("1")
@@ -162,11 +155,10 @@ func TestRecordProbeResult_DeadSweepsExtendAnAlreadyOpenPod(t *testing.T) {
 	state := failureStateFor(t, &b, pod)
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	assert.Equal(t, 1, state.tripCount, "the pod was already open, so this is not another trip")
+	assert.Equal(t, 1, state.probe.trips, "the pod was already open, so this is not another trip")
 }
 
-// An excluded pod would otherwise say nothing while the sweep counts up to the
-// hour, so it could not be told from a pod the sweep never probes.
+// Logs distinguish continued failures from skipped probes.
 func TestRecordProbeResult_LogsDeadSweepsOfAnAlreadyExcludedPod(t *testing.T) {
 	openPod := func() (*PodBlacklist, *v1.Pod) {
 		b := &PodBlacklist{HealthCheck: alwaysUnhealthy}
@@ -195,7 +187,7 @@ func TestRecordProbeResult_LogsDeadSweepsOfAnAlreadyExcludedPod(t *testing.T) {
 	})
 
 	t.Run("degraded and healthy sweeps stay silent", func(t *testing.T) {
-		b, pod := openPod() // tripping it logs; only what follows is under test
+		b, pod := openPod() // Capture only subsequent probes.
 		logs := captureKlog(t)
 
 		b.RecordProbeResult(pod, ProbeDegraded, "GET /v1/models did not list the model")
@@ -222,15 +214,14 @@ func TestRecordProbeResult_NeverShortensALongerBlacklisting(t *testing.T) {
 	state := failureStateFor(t, &b, pod)
 	longer := time.Now().Add(3 * time.Hour)
 	state.mu.Lock()
-	state.state = circuitOpen
-	state.openUntil = longer
+	state.probe.openUntil = longer
 	state.mu.Unlock()
 
 	failDead(&b, pod, podProbeFailureIterations)
 
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	assert.Equal(t, longer, state.openUntil)
+	assert.Equal(t, longer, state.probe.openUntil)
 }
 
 func TestRecordProbeResult_DeadPodStaysOutWhileItStaysDead(t *testing.T) {
@@ -239,7 +230,7 @@ func TestRecordProbeResult_DeadPodStaysOutWhileItStaysDead(t *testing.T) {
 	failDead(&b, pod, podProbeFailureIterations)
 	state := failureStateFor(t, &b, pod)
 	state.mu.Lock()
-	state.openUntil = time.Now().Add(20 * time.Minute) // most of the hour has passed
+	state.probe.openUntil = time.Now().Add(20 * time.Minute)
 	state.mu.Unlock()
 
 	failDead(&b, pod, podProbeFailureIterations)
@@ -248,9 +239,7 @@ func TestRecordProbeResult_DeadPodStaysOutWhileItStaysDead(t *testing.T) {
 		"another run of dead sweeps renews the hour")
 }
 
-// When the hour ends the pod is admitted again with no probe request. One that
-// is still dead is blacklisted again by fresh dead sweeps; one that recovered
-// simply stays in.
+// After expiry, another quarantine requires a fresh streak of dead probes.
 func TestRecordProbeResult_AfterTheHourThePodIsAdmittedAgain(t *testing.T) {
 	var b PodBlacklist
 	pod := blacklistTestPod("1")
@@ -269,7 +258,6 @@ func TestRecordProbeResult_AfterTheHourThePodIsAdmittedAgain(t *testing.T) {
 	assert.InDelta(t, podProbeDeadBlacklistDuration.Seconds(), blacklistedFor(t, &b, pod).Seconds(), 5)
 }
 
-// fakePods is a PodSource over a fixed model -> pods map.
 type fakePods map[string][]*v1.Pod
 
 func (f fakePods) ListModels() []string {
@@ -340,9 +328,7 @@ func TestSweepPodProbes_RecoveredPodIsNotBlacklisted(t *testing.T) {
 	assert.False(t, bl.IsBlacklisted(pod), "a pod that recovers partway through is not blacklisted by earlier failed sweeps")
 }
 
-// A model list that does not name the model is not proof of a dead process: it
-// may be a reload in progress. The hook answers only yes or no, which is the
-// degraded case.
+// A reload can temporarily hide a model on a healthy listener.
 func TestSweepPodProbes_IdentityCheckAppliesToVLLMAndSGLangOnly(t *testing.T) {
 	vllmPod := blacklistTestEnginePod("1", "vllm")
 	sglangPod := blacklistTestEnginePod("2", "sglang")
@@ -378,12 +364,7 @@ func TestSweepPodProbes_ProbesAPodOnceEvenWhenItServesSeveralModels(t *testing.T
 	assert.Equal(t, int32(1), probes.Load())
 }
 
-func TestIsPDRolePod_NilIsNotAPDPod(t *testing.T) {
-	assert.False(t, isPDRolePod(nil))
-}
-
-// Prefill, decode and encode pods are probed and blacklisted like any other pod. A worker of
-// a multi-node tensor-parallel group runs no HTTP server, so it is not probed at all.
+// Only PD nodes serving HTTP can be probed.
 func TestSweepPodProbes_ProbesPrefillDecodeAndEncodePods(t *testing.T) {
 	rolePod := func(name, role string) *v1.Pod {
 		pod := blacklistTestPod(name)
@@ -401,7 +382,7 @@ func TestSweepPodProbes_ProbesPrefillDecodeAndEncodePods(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		probed[addr]++
-		return false // every pod that is probed fails
+		return false
 	}, nil, map[string][]*v1.Pod{"test-model": {prefill, decode, encoder, other, plain, tpWorker}})
 
 	for i := 0; i < podProbeFailureIterations; i++ {
@@ -416,8 +397,6 @@ func TestSweepPodProbes_ProbesPrefillDecodeAndEncodePods(t *testing.T) {
 	assert.False(t, bl.IsBlacklisted(tpWorker))
 }
 
-// probeTestPod is a ready pod at the address of an httptest server, labelled
-// with its engine and serving port.
 func probeTestPod(t *testing.T, name, engine, hostport string) *v1.Pod {
 	t.Helper()
 	host, port, err := net.SplitHostPort(hostport)
@@ -428,9 +407,7 @@ func probeTestPod(t *testing.T, name, engine, hostport string) *v1.Pod {
 	return pod
 }
 
-// The real probes end to end (no hooks): a recycled address whose new owner
-// answers every GET with an empty 200, a listener that is gone, an engine that
-// is up but no longer lists the model, and a healthy engine.
+// Use real HTTP responses to distinguish a recycled address from a model reload.
 func TestSweepPodProbes_RealProbesTellDeadFromDegradedFromHealthy(t *testing.T) {
 	const model = "test-model"
 
@@ -482,8 +459,6 @@ func TestSweepPodProbes_RealProbesTellDeadFromDegradedFromHealthy(t *testing.T) 
 	assert.False(t, bl.IsBlacklisted(healthyPod))
 }
 
-// The sweep has no request to take the address from: the log line names the
-// address and model the pod is probed on.
 func TestRecordProbeResult_LogLinesNameTheAddressAndModel(t *testing.T) {
 	logs := captureKlog(t)
 	var b PodBlacklist
@@ -500,8 +475,7 @@ func TestRecordProbeResult_LogLinesNameTheAddressAndModel(t *testing.T) {
 	assert.Contains(t, logs(), "pod ns/1 (addr=10.0.0.1:8000, model=test-model) blacklisted for 1h0m0s: background probe found it dead")
 }
 
-// Only the sweep's one-hour block quarantines a pod (the cache stops scraping
-// it); every other kind of exclusion leaves its metrics alone.
+// Only quarantine suspends metric scraping.
 func TestIsQuarantined_OnlyTheDeadPodsHourCounts(t *testing.T) {
 	t.Run("dead pod is quarantined for the hour, not before", func(t *testing.T) {
 		var b PodBlacklist
@@ -522,8 +496,8 @@ func TestIsQuarantined_OnlyTheDeadPodsHourCounts(t *testing.T) {
 
 		state := failureStateFor(t, &b, pod)
 		state.mu.Lock()
-		state.quarantinedUntil = time.Now().Add(-time.Second)
-		state.openUntil = time.Now().Add(-time.Second)
+		state.probe.quarantinedUntil = time.Now().Add(-time.Second)
+		state.probe.openUntil = time.Now().Add(-time.Second)
 		state.mu.Unlock()
 
 		assert.False(t, b.IsQuarantined(pod), "after the hour the pod is back in routing")
@@ -570,13 +544,12 @@ func TestIsQuarantined_OnlyTheDeadPodsHourCounts(t *testing.T) {
 	})
 }
 
-// The stale-entry sweep must not cut the hour short: a pod that recovers while
-// blacklisted is only passed healthy probes, which do not refresh lastUpdated.
+// A healthy probe can leave lastUpdated unchanged during quarantine.
 func TestSweepStale_KeepsABlockedPodForItsWholeHour(t *testing.T) {
 	var b PodBlacklist
 	pod := blacklistTestPod("1")
 	failDead(&b, pod, podProbeFailureIterations)
-	b.RecordProbeResult(pod, ProbeHealthy, "") // it has recovered; nothing touches the entry from here
+	b.RecordProbeResult(pod, ProbeHealthy, "") // No further updates.
 
 	now := time.Now()
 	b.sweepStale(now.Add(podBlacklistEntryTTL + time.Minute))
@@ -584,19 +557,15 @@ func TestSweepStale_KeepsABlockedPodForItsWholeHour(t *testing.T) {
 	assert.True(t, b.IsQuarantined(pod))
 
 	b.sweepStale(now.Add(podProbeDeadBlacklistDuration - time.Minute))
-	_, kept := b.pods.Load(PodKey(pod))
+	_, kept := b.pods.Load(podID(pod))
 	assert.True(t, kept, "still inside the hour")
 
-	// Once the hour is over the entry ages out like any other untouched one.
 	b.sweepStale(now.Add(podProbeDeadBlacklistDuration + podBlacklistEntryTTL + time.Minute))
-	_, kept = b.pods.Load(PodKey(pod))
+	_, kept = b.pods.Load(podID(pod))
 	assert.False(t, kept, "an entry that is well past its block is pruned")
 }
 
-// A pod that answers /health correctly but slowly is healthy, not dead. The
-// fleet's sglang pods take 1.4-1.7 s to answer /health, which the sweep once
-// judged dead (its wait was 1 s), so it blacklisted them for an hour, over and
-// over. This one answers in that range, well inside what the sweep waits.
+// Some healthy SGLang pods exceed the old one-second timeout.
 func TestSweepPodProbes_ASlowButHealthyEngineIsNotDead(t *testing.T) {
 	const model = "test-model"
 	const slowHealth = 1500 * time.Millisecond
@@ -618,21 +587,18 @@ func TestSweepPodProbes_ASlowButHealthyEngineIsNotDead(t *testing.T) {
 	var bl PodBlacklist
 	bl.sweepPodProbes(fakePods{model: {pod}})
 
-	_, tracked := bl.pods.Load(PodKey(pod))
+	_, tracked := bl.pods.Load(podID(pod))
 	assert.False(t, tracked, "a healthy probe leaves no failure behind")
 	assert.False(t, bl.IsBlacklisted(pod))
 
-	// The same pod does fail within a shorter wait: it is the sweep's longer one,
-	// which nothing waits on, that keeps it from being judged dead.
+	// The shorter timeout reproduces the false failure.
 	result, failure := bl.probe(addr, model, "sglang", 100*time.Millisecond)
 	assert.Equal(t, ProbeDead, result)
 	assert.Contains(t, failure, "/health")
 	assert.Greater(t, podProbeTimeout, slowHealth)
 }
 
-// AIBRIX_POD_BLACKLIST_PROBE_INTERVAL sets the sweep's period as a Go duration. A value that
-// is not a positive duration, or that is so long an entry would be pruned between two sweeps,
-// falls back to the default.
+// Limit the sweep interval so cleanup cannot erase a failure streak between probes.
 func TestLoadProbeSweepInterval(t *testing.T) {
 	cases := []struct {
 		value string
@@ -656,9 +622,6 @@ func TestLoadProbeSweepInterval(t *testing.T) {
 	}
 }
 
-// AIBRIX_POD_BLACKLIST_BASE_DURATION sets how long a pod's first block lasts, as a Go duration.
-// A value that is not a positive duration, or is above the cap the backoff doubles up to, falls
-// back to the default.
 func TestLoadBaseDuration(t *testing.T) {
 	cases := []struct {
 		value string

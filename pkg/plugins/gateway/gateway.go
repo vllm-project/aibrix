@@ -136,9 +136,9 @@ type Server struct {
 	// podBlacklist is the per-pod exclusion list (probe sweep, load-outlier flag,
 	// flaky re-add, upstream failure statuses) that selectTargetPod consults before routing (see the blacklist package). Its
 	// zero value is ready to use.
-	podBlacklist blacklist.PodBlacklist
-	// allBlacklistedLog throttles the "every ready pod is blacklisted" line per model.
-	allBlacklistedLog allBlacklistedLogThrottle
+	podBlacklist    blacklist.PodBlacklist
+	fallbackLogMu   sync.Mutex
+	lastFallbackLog map[string]time.Time // one timestamp per model
 	// perfCollector is the optional strategy-independent Phase 0 performance
 	// telemetry collector. Nil when AIBRIX_PERF_COLLECTOR_ENABLED is false.
 	perfCollector *telemetry.PerformanceCollector
@@ -1239,7 +1239,7 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 	} else {
 		// Narrow the pods to a bounded candidate set when AIBRIX_ROUTING_CANDIDATE_K is set, so
 		// the filter, the gate and the router read running counts for those pods only (RFC #3188).
-		// Pass a cap-aware blacklist filter for the 4K scout (nil when the blacklist is off or
+		// Pass a blacklist filter for the 4K scout (nil when the blacklist is off or
 		// empty) so drained excluded pods cannot steal the K/2 ranked slots (#3541), and pass the
 		// cache so the stage skips pods already at the profile's inflight cap before ranking from
 		// memory only; excludeBlacklistedCandidates and the Redis filter below stay authoritative.

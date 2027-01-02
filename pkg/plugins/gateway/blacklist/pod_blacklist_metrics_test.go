@@ -29,15 +29,13 @@ import (
 	"github.com/vllm-project/aibrix/pkg/metrics"
 )
 
-// emitted is one counter increment or gauge set the blacklist sent to Prometheus.
 type emitted struct {
 	name   string
 	labels map[string]string
 	value  float64
 }
 
-// capturedMetrics swaps the Prometheus emitters for ones that record what they are given, and
-// puts them back when the test ends.
+// Capture counter and gauge writes until test cleanup.
 type capturedMetrics struct {
 	mu     sync.Mutex
 	events []emitted
@@ -68,7 +66,7 @@ func captureMetrics(t *testing.T) *capturedMetrics {
 	return c
 }
 
-// count is how many times name was incremented with every one of labels.
+// Match a subset of labels.
 func (c *capturedMetrics) count(name string, labels map[string]string) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -90,7 +88,6 @@ func (c *capturedMetrics) count(name string, labels map[string]string) int {
 	return n
 }
 
-// last is the value the gauge name was last set to.
 func (c *capturedMetrics) last(name string) (float64, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -106,46 +103,6 @@ func modelPod(name string) *v1.Pod {
 	pod := blacklistTestPod(name)
 	pod.Labels = map[string]string{constants.ModelLabelName: "test-model", constants.ModelLabelPort: "8000"}
 	return pod
-}
-
-func TestExclusionOverCap(t *testing.T) {
-	for _, tc := range []struct {
-		percent     int
-		kept, total int
-		want        bool
-	}{
-		// The default: no more than half of the pods may be excluded.
-		{50, 2, 2, false},
-		{50, 1, 2, false},
-		{50, 0, 2, true},
-		{50, 2, 3, false},
-		{50, 1, 3, true},
-		{50, 2, 4, false},
-		{50, 1, 4, true},
-		{50, 8, 8, false},
-		{50, 3, 8, true},
-		{50, 4, 8, false},
-		// Off: any share, all of them included, is within the cap.
-		{100, 0, 5, false},
-		{100, 1, 5, false},
-		// Nothing may be excluded.
-		{0, 5, 5, false},
-		{0, 4, 5, true},
-		// Nothing to judge.
-		{50, 0, 0, false},
-	} {
-		restore := SetMaxExcludedPercentForTest(tc.percent)
-		assert.Equal(t, tc.want, ExclusionOverCap(tc.kept, tc.total), "cap %d%%, %d of %d kept", tc.percent, tc.kept, tc.total)
-		restore()
-	}
-}
-
-func TestMaxExcludedPercent_DefaultsToHalf(t *testing.T) {
-	assert.Equal(t, 50, defaultMaxExcludedPercent)
-	restore := SetMaxExcludedPercentForTest(30)
-	assert.Equal(t, 30, MaxExcludedPercent())
-	restore()
-	assert.Equal(t, maxExcludedPercent, MaxExcludedPercent())
 }
 
 func TestMetrics_ExclusionsAreCountedOnceByReason(t *testing.T) {
@@ -164,7 +121,7 @@ func TestMetrics_ExclusionsAreCountedOnceByReason(t *testing.T) {
 	}
 	assert.Equal(t, 1, c.count(metrics.GatewayPodBlacklistExclusionsTotal, reason(excludeProbeDead)))
 	for i := 0; i < podProbeFailureIterations; i++ {
-		b.RecordProbeResult(dead, ProbeDead, "x") // renews the hour for a pod that is already out
+		b.RecordProbeResult(dead, ProbeDead, "x") // Renew the existing quarantine.
 	}
 	assert.Equal(t, 1, c.count(metrics.GatewayPodBlacklistExclusionsTotal, reason(excludeProbeDead)),
 		"renewing a block is not a new exclusion")
@@ -179,7 +136,7 @@ func TestMetrics_ExclusionsAreCountedOnceByReason(t *testing.T) {
 	b.OnPodFlakyReAdd(flapped)
 	assert.Equal(t, 1, c.count(metrics.GatewayPodBlacklistExclusionsTotal, reason(excludeFlakyReAdd)))
 
-	// A flap on a pod a sweep has already blocked is not a new exclusion either.
+	// A flap during an existing block must not increment the counter.
 	b.OnPodFlakyReAdd(dead)
 	assert.Equal(t, 1, c.count(metrics.GatewayPodBlacklistExclusionsTotal, reason(excludeFlakyReAdd)))
 }

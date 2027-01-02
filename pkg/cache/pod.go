@@ -47,6 +47,10 @@ type Pod struct {
 	gatewayMetricLabelsOnce sync.Once
 	gatewayMetricLabels     []string
 
+	// Serializes queue-pair reads with publication of a typed scrape.
+	// Ordinary single-metric readers still access the sync maps directly.
+	modelScrapeMu sync.Mutex
+
 	// The last parsed scrape of this Pod object; an updated Pod starts without one.
 	scrapeCache metrics.ScrapeCache
 

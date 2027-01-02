@@ -329,6 +329,64 @@ func (c *Store) getPodMetricImpl(podName string, metricStore *utils.SyncMap[stri
 	return record, nil
 }
 
+// ReadPodQueueDepth returns the engine's running and waiting request counts.
+// If either count is missing or invalid, it returns 0, 0, false.
+// Timestamped gauges must come from the same fresh scrape. Value-only cache
+// adapters can only report whether both gauges are available.
+func ReadPodQueueDepth(c MetricCache, pod *v1.Pod, model string) (running, waiting float64, ok bool) {
+	if pod == nil || c == nil {
+		return 0, 0, false
+	}
+	var pair [2]MetricRecord
+	records, timestamped := c.(MetricRecordCache)
+	if store, ok := c.(*Store); ok {
+		pair[0], pair[1] = store.podQueueMetrics(pod, model)
+	} else {
+		for i, name := range [...]string{metrics.NumRequestsRunning, metrics.NumRequestsWaiting} {
+			var err error
+			if timestamped {
+				pair[i], err = records.GetMetricRecordByPodModel(pod.Name, pod.Namespace, model, name)
+			} else {
+				pair[i].Value, err = c.GetMetricValueByPodModel(pod.Name, pod.Namespace, model, name)
+			}
+			if err != nil {
+				return 0, 0, false
+			}
+		}
+	}
+	if timestamped {
+		collected := pair[0].Timestamp
+		if collected.IsZero() || !collected.Equal(pair[1].Timestamp) || time.Since(collected) > RoutingMetricStaleThreshold() {
+			return 0, 0, false
+		}
+	}
+	running, runningOK := metrics.NumericValue(pair[0].Value)
+	waiting, waitingOK := metrics.NumericValue(pair[1].Value)
+	if !runningOK || !waitingOK || running < 0 || waiting < 0 {
+		return 0, 0, false
+	}
+	return running, waiting, true
+}
+
+// podQueueMetrics reads running and waiting together from one pod. The
+// caller still checks freshness and matching timestamps because an engine
+// may omit one of the gauges from a completed scrape.
+func (c *Store) podQueueMetrics(pod *v1.Pod, model string) (running, waiting MetricRecord) {
+	if c == nil {
+		return
+	}
+	meta, ok := c.metaPods.Load(utils.GeneratePodKey(pod.Namespace, pod.Name))
+	if !ok || meta.UID != pod.UID {
+		return
+	}
+	meta.modelScrapeMu.Lock()
+	defer meta.modelScrapeMu.Unlock()
+	records := meta.modelMetricStore(model)
+	running, _ = records.Load(c.getPodModelMetricName(model, metrics.NumRequestsRunning))
+	waiting, _ = records.Load(c.getPodModelMetricName(model, metrics.NumRequestsWaiting))
+	return
+}
+
 func (c *Store) getPodModelMetricName(modelName string, metricName string) string {
 	// Concatenation, not fmt.Sprintf: this runs for every pod a routing strategy scores.
 	return modelName + "/" + metricName
@@ -778,6 +836,8 @@ func (c *Store) updatePodRecordAt(pod *Pod, modelName, metricName string, scope 
 }
 
 func copyPodMetricInventory(source, destination *Pod) {
+	source.modelScrapeMu.Lock()
+	defer source.modelScrapeMu.Unlock()
 	source.Metrics.Range(func(metricName string, record MetricRecord) bool {
 		destination.Metrics.Store(metricName, record)
 		return true
@@ -1191,6 +1251,10 @@ func (c *Store) updatePodMetricsFromTypedResultAt(pod *Pod, result *metrics.Engi
 		}
 	}
 
+	// A queue-depth reader must see both counts before or after this
+	// scrape, never a partially published pair.
+	pod.modelScrapeMu.Lock()
+	defer pod.modelScrapeMu.Unlock()
 	// Process model-scoped metrics
 	for modelMetricKey, metricValue := range result.ModelMetrics {
 		// modelMetricKey format: "model/metric"

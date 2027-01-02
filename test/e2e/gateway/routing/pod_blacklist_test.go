@@ -31,9 +31,7 @@ import (
 	framework "github.com/vllm-project/aibrix/test/e2e/framework"
 )
 
-// The gateway env the ordinary-model pod blacklist test runs under: the blacklist is on, 3 failing
-// responses in a row block a pod on a gateway replica, and the exclusion cap is spelled out, so
-// the over-cap scenario does not follow a change of its default.
+// Three consecutive failures on a gateway replica block a pod.
 //
 // A block lasts 10 minutes, the longest there is, so the first pod's block from one subtest is
 // still in place when a later one checks it: a request-failure block is not renewed by the
@@ -46,7 +44,6 @@ import (
 var podBlacklistGatewayEnv = map[string]string{
 	"AIBRIX_POD_BLACKLIST_ENABLED":                   "true",
 	"AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_THRESHOLD": "3",
-	"AIBRIX_POD_BLACKLIST_MAX_EXCLUDED_PERCENT":      "50",
 	"AIBRIX_POD_BLACKLIST_BASE_DURATION":             "10m",
 	"AIBRIX_LOAD_OUTLIER_MIN_GAP":                    "100000",
 }
@@ -68,8 +65,7 @@ const (
 // to check what routing does as more of the model's pods are excluded:
 //
 //   - one pod blocked by the request-failure source: requests go to the other two;
-//   - two blocked, which is more than half, over the exclusion cap: the blacklist is ignored and
-//     requests go to all three;
+//   - two blocked: every request goes to the remaining pod;
 //   - all three blocked, so nothing is left: the blacklist is ignored and requests go to all three.
 //
 // The mock pods stay Ready in Kubernetes throughout: the fault is on completion requests, not on
@@ -85,8 +81,7 @@ func TestPodBlacklistRouting(t *testing.T) {
 	ctx := context.Background()
 	k8sClient := framework.InitializeKubernetesClient(t)
 	pods := discoverRoutablePods(t)
-	require.Len(t, pods, 3, "the scenarios need the three llama2-7b mock pods: with two, one excluded pod "+
-		"is already half of them, and with four, two excluded are not over the cap")
+	require.Len(t, pods, 3, "the scenarios require three llama2-7b mock pods")
 	t.Logf("llama2-7b pods: %v", pods)
 
 	// Registered before the gateway env, so it runs after the env is restored: the tests that
@@ -123,26 +118,17 @@ func TestPodBlacklistRouting(t *testing.T) {
 		require.Len(t, served, 2, "requests go to the two pods left: %v", served)
 	})
 
-	t.Run("with two of three pods blocked the blacklist is ignored", func(t *testing.T) {
+	t.Run("with two of three pods blocked only the remaining pod serves traffic", func(t *testing.T) {
 		gateways := framework.GatewayPluginPods(t, ctx, k8sClient)
-		overCap := blacklistSeries(metrics.GatewayPodBlacklistFallbackTotal, "over_cap")
-		before := framework.GatewayCounters(t, ctx, k8sClient, gateways, overCap)
-
-		// The first pod is still failing and blocked. Failing a second makes two of three, so every
-		// replica starts routing across all three; wait for that, which also shows the first block
-		// has not run out.
+		blocked := blacklistSeries(metrics.GatewayPodBlacklistExclusionsTotal, "request_failures")
+		before := framework.GatewayCounters(t, ctx, k8sClient, gateways, blocked)
 		failRequests(t, ctx, k8sClient, pods[1])
-		framework.WaitForCounterOnEveryReplica(t, ctx, k8sClient, gateways, overCap,
+		framework.WaitForCounterOnEveryReplica(t, ctx, k8sClient, gateways, blocked,
 			before, 1, blacklistWaitTimeout, driveRequests(ctx))
 
-		// Heal both, so the requests that now reach them succeed. The blocks stay until they run out.
-		healPods(t, ctx, k8sClient, pods[0], pods[1])
-		before = framework.GatewayCounters(t, ctx, k8sClient, gateways, overCap)
-		served := requestsServedBy(t, ctx, "over-cap", blacklistCheckRequests)
-		require.Len(t, served, 3, "the blacklist is ignored, so every pod is routed to, the blocked ones too: %v", served)
-		after := framework.GatewayCounters(t, ctx, k8sClient, gateways, overCap)
-		require.GreaterOrEqual(t, framework.SumCounters(after)-framework.SumCounters(before),
-			float64(blacklistCheckRequests), "every request was routed with the blacklist ignored as over_cap")
+		// Leave both blocked pods failing so an incorrect fallback fails the test.
+		served := requestsServedBy(t, ctx, "one-remaining", blacklistCheckRequests)
+		require.Equal(t, map[string]int{pods[2]: blacklistCheckRequests}, served)
 	})
 
 	t.Run("with every pod blocked the blacklist is ignored", func(t *testing.T) {
@@ -150,9 +136,8 @@ func TestPodBlacklistRouting(t *testing.T) {
 		allExcluded := blacklistSeries(metrics.GatewayPodBlacklistFallbackTotal, "all_excluded")
 		before := framework.GatewayCounters(t, ctx, k8sClient, gateways, allExcluded)
 
-		// Fail all three, the first two again: they are still blocked, and the failures the
-		// blocked pods answer with leave those blocks as they are.
-		failRequests(t, ctx, k8sClient, pods...)
+		// The first two pods are still failing. Block the last one too.
+		failRequests(t, ctx, k8sClient, pods[2])
 		framework.WaitForCounterOnEveryReplica(t, ctx, k8sClient, gateways, allExcluded,
 			before, 1, blacklistWaitTimeout, driveRequests(ctx))
 

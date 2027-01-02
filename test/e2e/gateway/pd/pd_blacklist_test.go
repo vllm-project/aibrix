@@ -36,9 +36,7 @@ import (
 
 // The gateway env the pod blacklist test runs under. The probe sweep runs every second (the
 // default is 5 minutes) so a pod is found dead in about 3 s (3 sweeps) and recovers in about
-// 2 s (2 sweeps); a decode pod is blocked after 3 failing responses on a gateway replica; and
-// the exclusion cap is off, so the RoleSet-incomplete fallback is not hidden behind the
-// over-cap one.
+// 2 s (2 sweeps). Three failing responses on a gateway replica block a decode pod.
 //
 // A pod found dead is blocked for 30 s, not the default hour, and each further 3 dead sweeps
 // renew that, so it stays out while it fails. Failing responses count as in a row when no two
@@ -53,7 +51,6 @@ var blacklistGatewayEnv = map[string]string{
 	"AIBRIX_POD_BLACKLIST_ENABLED":                    "true",
 	"AIBRIX_POD_BLACKLIST_PROBE_INTERVAL":             "1s",
 	"AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_THRESHOLD":  "3",
-	"AIBRIX_POD_BLACKLIST_MAX_EXCLUDED_PERCENT":       "100",
 	"AIBRIX_POD_BLACKLIST_PROBE_DEAD_DURATION":        "30s",
 	"AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_STREAK_GAP": "5s",
 	"AIBRIX_PREFILL_SCORE_POLICY":                     "least_request",
@@ -103,7 +100,7 @@ func (p pdRoleSetPods) all() []string {
 // not outlive the test; the subtests share it and run in order.
 func TestPDBlacklistVLLM(t *testing.T) {
 	ctx := context.Background()
-	k8sClient, _ := initializeClient(ctx, t)
+	k8sClient := initializeKubernetesClient(t)
 	pods := vllmPDRoleSetPods(t, ctx, k8sClient)
 	t.Logf("RoleSet a: prefill %s, decode %s; RoleSet b: prefill %s, decode %s",
 		pods.prefillA, pods.decodeA, pods.prefillB, pods.decodeB)

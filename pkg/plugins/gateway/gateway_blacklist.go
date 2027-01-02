@@ -18,7 +18,6 @@ package gateway
 
 import (
 	"net/http"
-	"sync"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
@@ -35,8 +34,7 @@ import (
 
 // Server-side glue for the pod blacklist. The breaker and its background
 // sweeps live in the blacklist package; what stays here is what needs the
-// Server's own state: the cache, the running-request totals and the
-// PodLifecycleListener registration.
+// Server's own state: the cache and the PodLifecycleListener registration.
 
 // startBlacklistSweeps starts the blacklist's background goroutines: pruning
 // of untouched entries, the load-outlier sweep and the proactive probe sweep.
@@ -131,128 +129,62 @@ func (s *Server) recordPodResponse(st *processState) {
 	s.podBlacklist.RecordResponse(st.routerCtx.TargetPod(), code)
 }
 
-// getGlobalRunningRequestsByPod is the live cross-gateway running-request count of
-// pod (a Redis read when Redis is configured), 0 when the cache does not know the
-// pod. It is for background surfaces such as the un-blacklist log line, not the
-// request path.
-func (s *Server) getGlobalRunningRequestsByPod(pod *v1.Pod) float64 {
-	if pod == nil {
-		return 0
-	}
-	count, err := s.cache.GetPodRunningRequests(pod.Name, pod.Namespace)
-	if err != nil {
-		return 0
-	}
-	return float64(count)
-}
-
-// podEngineTotal is the engine's own reported queue depth (num_requests_running +
-// num_requests_waiting) for pod, summed over every model the pod serves. A missing
-// metric reads as 0.
+// podEngineTotal uses the same base model as the load sweep.
 func (s *Server) podEngineTotal(pod *v1.Pod) float64 {
-	if pod == nil {
+	model, ok := s.podBlacklist.MetricModel(pod)
+	if !ok {
 		return 0
 	}
-	models, err := s.cache.ListModelsByPod(pod.Name, pod.Namespace)
-	if err != nil {
-		return 0
-	}
-	var total float64
-	for _, model := range models {
-		load, _ := s.podEngineQueueDepth(pod, model)
-		total += load
-	}
+	total, _ := s.podEngineQueueDepth(pod, model)
 	return total
 }
 
-// logPodUnBlacklisted logs a pod's load-outlier un-blacklist transition together with
-// the live cross-gateway running-request count and the engine's running+waiting queue
-// depth, so an operator investigating why a pod tripped and recovered doesn't have to
-// separately correlate them.
+// logPodUnBlacklisted reports the cached engine queue depth on load recovery.
 func (s *Server) logPodUnBlacklisted(pod *v1.Pod) {
 	if pod == nil {
 		return
 	}
-	const msg = "pod un-blacklisted: running+waiting request count has converged back to normal range"
-	// Same pod/addr/model fields as the matching "blacklisted" line, so the two can be joined.
-	fields := blacklist.PodLogFields(pod)
-	klog.InfoS(msg, append(fields,
-		"gateway_total", s.getGlobalRunningRequestsByPod(pod),
-		"engine_total", s.podEngineTotal(pod))...)
+	s.podBlacklist.LogRecovery(pod, "running+waiting request count has converged back to normal range",
+		"engine_total", s.podEngineTotal(pod))
 }
 
-// allBlacklistedLogInterval is the minimum gap between "every ready pod is blacklisted"
-// lines for one model. selectTargetPod takes that branch on every request while a model is
-// fully blacklisted, so an unthrottled line would flood the log during the very outage it
-// reports.
-const allBlacklistedLogInterval = 10 * time.Second
+const fallbackLogInterval = 10 * time.Second
 
-// allBlacklistedLogThrottle rate-limits that line per model and counts what it dropped.
-// The zero value is ready to use.
-type allBlacklistedLogThrottle struct {
-	mu      sync.Mutex
-	entries map[string]allBlacklistedLogEntry
-}
-
-type allBlacklistedLogEntry struct {
-	last       time.Time
-	suppressed int
-}
-
-// allow reports whether a line for model may be logged at now. When it may, suppressed is
-// how many were dropped since the previous one.
-func (t *allBlacklistedLogThrottle) allow(model string, now time.Time) (suppressed int, ok bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.entries == nil {
-		t.entries = make(map[string]allBlacklistedLogEntry)
+// All fallback reasons share the same log interval for a model.
+func (s *Server) allowFallbackLog(model string, now time.Time) bool {
+	s.fallbackLogMu.Lock()
+	defer s.fallbackLogMu.Unlock()
+	if last, ok := s.lastFallbackLog[model]; ok && now.Sub(last) < fallbackLogInterval {
+		return false
 	}
-	e := t.entries[model]
-	if !e.last.IsZero() && now.Sub(e.last) < allBlacklistedLogInterval {
-		e.suppressed++
-		t.entries[model] = e
-		return 0, false
+	if s.lastFallbackLog == nil {
+		s.lastFallbackLog = make(map[string]time.Time)
 	}
-	t.entries[model] = allBlacklistedLogEntry{last: now}
-	return e.suppressed, true
+	s.lastFallbackLog[model] = now
+	return true
 }
 
 // The reasons routing ignores the blacklist for a request, the reason label of
 // metrics.GatewayPodBlacklistFallbackTotal.
 const (
 	fallbackAllExcluded = "all_excluded"
-	fallbackOverCap     = "over_cap"
 	// fallbackRolesetIncomplete: a PD request whose non-excluded pods leave the PD router
 	// nothing to route to (no RoleSet with a prefill and a decode pod, or, under prompt-length
 	// bucketing, none that covers the prompt and no combined pod), while the pods as a whole do.
 	fallbackRolesetIncomplete = "roleset_incomplete"
 )
 
-// blacklistFallbackReason says why the kept pods of total that FilterBlacklisted returned cannot
-// be routed across, or "" when they can. None are left when every pod is excluded, and too few
-// are when more than AIBRIX_POD_BLACKLIST_MAX_EXCLUDED_PERCENT of the pods are: the few that
-// remain would carry the whole model's traffic, on the word of verdicts that are more likely
-// wrong when they are that many. With no pods at all (total == 0) nothing was excluded, so
-// there is nothing to fall back from.
-func blacklistFallbackReason(kept, total int) string {
-	switch {
-	case total == 0:
-		return ""
-	case kept == 0:
-		return fallbackAllExcluded
-	case blacklist.ExclusionOverCap(kept, total):
-		return fallbackOverCap
+// An empty input is not a fallback. Only dropping the last pod triggers one.
+func (s *Server) filterAndCheckFallback(pods []*v1.Pod) ([]*v1.Pod, string) {
+	kept := s.podBlacklist.FilterBlacklisted(pods)
+	if len(pods) > 0 && len(kept) == 0 {
+		return kept, fallbackAllExcluded
 	}
-	return ""
+	return kept, ""
 }
 
-// excludeBlacklisted drops the pods the blacklist currently excludes from pods. When that would
-// leave nothing, or leave too few (blacklistFallbackReason), it returns pods unchanged, so a
-// fully or mostly blacklisted model still routes rather than failing every request or piling
-// onto what is left: the blacklist is a soft preference, not a hard exclusion.
 func (s *Server) excludeBlacklisted(routeCtx *types.RoutingContext, pods []*v1.Pod) []*v1.Pod {
-	filtered := s.podBlacklist.FilterBlacklisted(pods)
-	reason := blacklistFallbackReason(len(filtered), len(pods))
+	filtered, reason := s.filterAndCheckFallback(pods)
 	if reason == "" {
 		return filtered
 	}
@@ -278,13 +210,8 @@ func (s *Server) excludeBlacklistedExclusive(routeCtx *types.RoutingContext, pod
 // still served, with the serving pod encoding the media itself (encode.Executor.EncodeMedia),
 // so an excluded encoder costs latency, never the request.
 //
-// The serving pods are filtered as excludeBlacklisted filters any list, with its all-excluded
-// and over-cap fallbacks. On top of that, when the pods left would give the PD router nothing
-// to route to (pdrouter.CanRoute: no RoleSet with both a prefill and a decode pod, or under
-// prompt-length bucketing none covering the prompt and no combined pod) while the unfiltered
-// pods would, the blacklist is ignored for every serving pod of the request. Pairing a healthy
-// pod of one role with an excluded pod of the other is no better than that, and failing the
-// request outright would turn a blacklist, a soft preference, into an outage.
+// Fall back when all serving pods are excluded or when filtering breaks
+// the last usable RoleSet for this request.
 func (s *Server) excludeBlacklistedPD(routeCtx *types.RoutingContext, pods []*v1.Pod) []*v1.Pod {
 	if !s.podBlacklist.HasExcluded() {
 		return pods
@@ -297,8 +224,7 @@ func (s *Server) excludeBlacklistedPD(routeCtx *types.RoutingContext, pods []*v1
 		return pods
 	}
 	keptEncoders := s.podBlacklist.FilterBlacklisted(encoders)
-	kept := s.podBlacklist.FilterBlacklisted(serving)
-	reason := blacklistFallbackReason(len(kept), len(serving))
+	kept, reason := s.filterAndCheckFallback(serving)
 	if reason == "" && !pdrouter.CanRoute(routeCtx, kept) && pdrouter.CanRoute(routeCtx, serving) {
 		reason = fallbackRolesetIncomplete
 	}
@@ -314,125 +240,55 @@ func (s *Server) excludeBlacklistedPD(routeCtx *types.RoutingContext, pods []*v1
 	return append(out, keptEncoders...)
 }
 
-// scoutBlacklistFilter returns a cap-aware blacklist filter for the candidate stage's bounded
-// scout, or nil when the blacklist is off or has no excluded pods (so the stage skips the check
-// at zero cost). Filtering the 4K scout before estimation stops blacklisted pods that have
-// drained to zero load from winning the K/2 ranked slots and pushing decisions into the O(N)
-// reselect path (#3541).
-//
-// The exclusion cap is checked on the scout itself: when more than
-// AIBRIX_POD_BLACKLIST_MAX_EXCLUDED_PERCENT of the scout is excluded (or all of it), the scout
-// is returned unfiltered so excludeBlacklistedCandidates still sees it and enforces the fleet
-// cap. Because the scout is 4K pods (or the whole fleet when N <= 8K), its cap check stays O(K)
-// and is tighter than the K-candidate check that follows.
+// The candidate stage retains the original scout if this filter drops
+// every pod. The final candidate check below decides whether to reselect.
 func (s *Server) scoutBlacklistFilter() func([]*v1.Pod) []*v1.Pod {
 	if !s.podBlacklist.HasExcluded() {
 		return nil
 	}
-	return s.filterBlacklistedScout
+	return s.podBlacklist.FilterBlacklisted
 }
 
-func (s *Server) filterBlacklistedScout(scout []*v1.Pod) []*v1.Pod {
-	filtered := s.podBlacklist.FilterBlacklisted(scout)
-	if blacklistFallbackReason(len(filtered), len(scout)) != "" {
-		return scout
-	}
-	return filtered
-}
-
-// excludeBlacklistedCandidates is excludeBlacklisted for the candidates the candidate stage
-// picked out of ready. It looks up the candidates only, so a decision costs O(K) lookups
-// however many pods are ready or tracked; when the stage did not narrow, candidates is the
-// ready list itself and this is excludeBlacklisted.
-//
-// The candidate stage already soft-filters its 4K scout through scoutBlacklistFilter before
-// ranking, so under the cap the K/2 ranked slots are not filled by drained excluded pods; this
-// pass remains the guarantee over the final K candidates (including the random half).
-//
-// A pod the filter drops is not replaced, so a few excluded candidates leave the router a
-// smaller set. When every candidate is excluded, or too many (blacklistFallbackReason), but
-// the ready pods as a whole are not, the stage runs again over the ready pods that are not
-// excluded: the request must not go to an excluded pod while healthy ones exist, and an
-// unlucky sample is not the fleet. That pass looks up every ready pod and is counted by
-// metrics.GatewayPodBlacklistReselectTotal, but with scoutBlacklistFilter active it is reached
-// only near the cap or on an unlucky sample. When the fleet itself is over the cap the request
-// is routed across the candidates unfiltered. The second run is routing.ReselectCandidates, so
-// a request is still counted as narrowed once.
+// Keep even a single eligible candidate. Only an entirely excluded sample
+// needs a second look at the full fleet.
 func (s *Server) excludeBlacklistedCandidates(routeCtx *types.RoutingContext, router types.Router, ready, candidates []*v1.Pod) []*v1.Pod {
-	filtered := s.podBlacklist.FilterBlacklisted(candidates)
-	reason := blacklistFallbackReason(len(filtered), len(candidates))
+	filtered, reason := s.filterAndCheckFallback(candidates)
 	if reason == "" {
 		return filtered
 	}
-	scope, kept := candidates, len(filtered)
 	if len(candidates) < len(ready) {
-		allowed := s.podBlacklist.FilterBlacklisted(ready)
-		fleetReason := blacklistFallbackReason(len(allowed), len(ready))
-		if fleetReason == "" {
+		if allowed := s.podBlacklist.FilterBlacklisted(ready); len(allowed) > 0 {
 			metrics.EmitMetricToPrometheus(routeCtx, nil, metrics.GatewayPodBlacklistReselectTotal,
 				&metrics.SimpleMetricValue{Value: 1}, map[string]string{"reason": reason})
 			return routing.ReselectCandidates(routeCtx, s.cache, router, allowed)
 		}
-		reason = fleetReason
-		scope, kept = ready, len(allowed)
 	}
-	s.logBlacklistFallback(routeCtx, scope, kept, reason)
+	s.logBlacklistFallback(routeCtx, ready, 0, reason)
 	return candidates
 }
 
-// logBlacklistFallback counts a request routed with the blacklist ignored and, throttled per
-// model, logs why. pods is the set that was judged and kept how many of them survived.
+// logBlacklistFallback counts every fallback and throttles logs by model.
 func (s *Server) logBlacklistFallback(routeCtx *types.RoutingContext, pods []*v1.Pod, kept int, reason string) {
 	metrics.EmitMetricToPrometheus(routeCtx, nil, metrics.GatewayPodBlacklistFallbackTotal,
 		&metrics.SimpleMetricValue{Value: 1}, map[string]string{"reason": reason})
-	if reason == fallbackAllExcluded {
-		s.logAllPodsBlacklisted(routeCtx, pods)
+	if !s.allowFallbackLog(routeCtx.Model, time.Now()) {
 		return
 	}
-	suppressed, ok := s.allBlacklistedLog.allow(routeCtx.Model+"/"+reason, time.Now())
-	if !ok {
-		return
-	}
+	fields := []any{"requestID", routeCtx.RequestID, "model", routeCtx.Model,
+		"reasons", s.podBlacklist.BlacklistReasons(pods)}
+	msg := "all ready pods are blacklisted; routing anyway to avoid a full outage"
 	if reason == fallbackRolesetIncomplete {
-		klog.InfoS("no PD RoleSet is complete without blacklisted pods; ignoring the blacklist for this request",
-			"requestID", routeCtx.RequestID, "model", routeCtx.Model, "pods", len(pods), "excluded", len(pods)-kept,
-			"reasons", s.podBlacklist.BlacklistReasons(pods), "suppressedSinceLast", suppressed)
-		return
+		msg = "no PD RoleSet is complete without blacklisted pods; ignoring the blacklist for this request"
+		fields = append(fields, "pods", len(pods), "excluded", len(pods)-kept)
+	} else {
+		fields = append(fields, "readyPods", len(pods))
 	}
-	klog.InfoS("too many pods are blacklisted; ignoring the blacklist for this request",
-		"requestID", routeCtx.RequestID, "model", routeCtx.Model, "pods", len(pods), "excluded", len(pods)-kept,
-		"maxExcludedPercent", blacklist.MaxExcludedPercent(),
-		"reasons", s.podBlacklist.BlacklistReasons(pods), "suppressedSinceLast", suppressed)
+	klog.InfoS(msg, fields...)
 }
 
-// logAllPodsBlacklisted records that routing fell back to blacklisted pods because every
-// ready pod of the request's model is excluded -- the one case where the blacklist is
-// deliberately ignored. It names the model and each pod's exclusion reason, throttled per
-// model (see allBlacklistedLogInterval).
-func (s *Server) logAllPodsBlacklisted(routeCtx *types.RoutingContext, readyPods []*v1.Pod) {
-	suppressed, ok := s.allBlacklistedLog.allow(routeCtx.Model, time.Now())
-	if !ok {
-		return
-	}
-	klog.InfoS("all ready pods are blacklisted; routing anyway to avoid a full outage",
-		"requestID", routeCtx.RequestID, "model", routeCtx.Model, "readyPods", len(readyPods),
-		"reasons", s.podBlacklist.BlacklistReasons(readyPods), "suppressedSinceLast", suppressed)
-}
-
-// podEngineQueueDepth returns pod's real backend load for model: the engine's own
-// num_requests_running + num_requests_waiting, i.e. requests the engine has
-// actually admitted into a batch plus those still queued behind it. ok is false when
-// the cache has no value for either metric (a pod added after the last scrape, or one
-// whose scrape is failing): such a pod is unmeasured, not idle, and the load sweep
-// leaves it out instead of scoring it, or its peers, as load 0.
-func (s *Server) podEngineQueueDepth(pod *v1.Pod, model string) (load float64, ok bool) {
-	running, err := s.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, model, metrics.NumRequestsRunning)
-	if err != nil {
-		return 0, false
-	}
-	waiting, err := s.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, model, metrics.NumRequestsWaiting)
-	if err != nil {
-		return 0, false
-	}
-	return running.GetSimpleValue() + waiting.GetSimpleValue(), true
+// The load sweep scores the combined queue. Other cache callers can use
+// the two counts independently.
+func (s *Server) podEngineQueueDepth(pod *v1.Pod, model string) (float64, bool) {
+	running, waiting, ok := cache.ReadPodQueueDepth(s.cache, pod, model)
+	return running + waiting, ok
 }

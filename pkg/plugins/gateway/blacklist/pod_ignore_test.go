@@ -30,24 +30,20 @@ import (
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms/pd/encode"
 )
 
-// stormServiceTestPod is a ready pod rendered by a StormService.
 func stormServiceTestPod(name string) *v1.Pod {
 	pod := blacklistTestPod(name)
-	pod.Labels = map[string]string{ctrlconstants.StormServiceNameLabelKey: "svc"}
+	pod.Labels[ctrlconstants.StormServiceNameLabelKey] = "svc"
 	return pod
 }
 
-// pdRoleTestPod returns a ready pod, created by anything, that carries the given
-// PD role label.
 func pdRoleTestPod(role string) func(name string) *v1.Pod {
 	return func(name string) *v1.Pod {
 		pod := blacklistTestPod(name)
-		pod.Labels = map[string]string{pd.RoleLabel: role}
+		pod.Labels[pd.RoleLabel] = role
 		return pod
 	}
 }
 
-// modelClaimTestPod is a ready warm pod with an engine bound by a ModelClaim.
 func modelClaimTestPod(name string) *v1.Pod {
 	pod := blacklistTestPod(name)
 	pod.Annotations = map[string]string{
@@ -56,16 +52,13 @@ func modelClaimTestPod(name string) *v1.Pod {
 	return pod
 }
 
-// tpWorkerTestPod is a ready decode pod of a multi-node tensor-parallel group
-// that is not its first node, so it runs no HTTP server.
+// Only the first node in a tensor-parallel group serves HTTP.
 func tpWorkerTestPod(name string) *v1.Pod {
 	pod := pdRoleTestPod(pd.RoleDecode)(name)
 	pod.Labels[pd.PodGroupIndexLabel] = "1"
 	return pod
 }
 
-// stormServicePDRoleTestPod returns a ready pod rendered by a StormService
-// that carries the given PD role label, as the pods of a PD deployment do.
 func stormServicePDRoleTestPod(role string) func(name string) *v1.Pod {
 	return func(name string) *v1.Pod {
 		pod := pdRoleTestPod(role)(name)
@@ -79,18 +72,14 @@ type podKind struct {
 	pod  func(name string) *v1.Pod
 }
 
-// ignoredPodKinds are the kinds of pod the blacklist leaves alone. Each test
-// that must hold for all of them runs over this list next to a plain pod as the
-// control, so it fails if the pod were tracked.
+// Use ordinary pods as controls for these skipped pod types.
 var ignoredPodKinds = []podKind{
 	{"stormservice", stormServiceTestPod},
 	{"modelclaim", modelClaimTestPod},
 	{"tp-worker", tpWorkerTestPod},
 }
 
-// pdRolePodKinds are the prefill, decode and encode pods of a disaggregated
-// deployment, created by a StormService or by anything else. The blacklist
-// tracks every one of them.
+// PD roles follow the same policy regardless of their controller.
 var pdRolePodKinds = []podKind{
 	{"pd-prefill", pdRoleTestPod(pd.RolePrefill)},
 	{"pd-decode", pdRoleTestPod(pd.RoleDecode)},
@@ -100,34 +89,31 @@ var pdRolePodKinds = []podKind{
 	{"stormservice-encode", stormServicePDRoleTestPod(encode.Role)},
 }
 
-func TestIgnoredPod(t *testing.T) {
+func TestPodEligibility(t *testing.T) {
 	withAnnotation := blacklistTestPod("1")
 	withAnnotation.Annotations = map[string]string{"example.com/other": "x"}
 	emptyStormLabel := blacklistTestPod("2")
 	emptyStormLabel.Labels = map[string]string{ctrlconstants.StormServiceNameLabelKey: ""}
 
-	assert.False(t, ignoredPod(nil))
-	assert.False(t, ignoredPod(blacklistTestPod("1")), "a plain pod is tracked")
-	assert.False(t, ignoredPod(blacklistTestEnginePod("1", "vllm")), "an engine label alone does not make a pod ignored")
-	assert.False(t, ignoredPod(withAnnotation), "an unrelated annotation does not make a pod ignored")
-	assert.True(t, ignoredPod(stormServiceTestPod("1")))
-	assert.True(t, ignoredPod(emptyStormLabel), "the label's presence marks the pod, whatever its value")
-	assert.True(t, ignoredPod(modelClaimTestPod("1")))
-	assert.True(t, ignoredPod(tpWorkerTestPod("1")), "a pod with no HTTP server is ignored")
+	assert.Equal(t, skipPod, eligibility(nil))
+	assert.Equal(t, allPolicies, eligibility(blacklistTestPod("1")), "a plain pod is tracked")
+	assert.Equal(t, allPolicies, eligibility(blacklistTestEnginePod("1", "vllm")), "an engine label alone does not make a pod ignored")
+	assert.Equal(t, allPolicies, eligibility(withAnnotation), "an unrelated annotation does not make a pod ignored")
+	assert.Equal(t, skipPod, eligibility(stormServiceTestPod("1")))
+	assert.Equal(t, skipPod, eligibility(emptyStormLabel), "the label's presence marks the pod, whatever its value")
+	assert.Equal(t, skipPod, eligibility(modelClaimTestPod("1")))
+	assert.Equal(t, skipPod, eligibility(tpWorkerTestPod("1")), "a pod with no HTTP server is ignored")
 	for _, kind := range pdRolePodKinds {
-		assert.False(t, ignoredPod(kind.pod("1")), "%s: a prefill, decode or encode pod is tracked whoever created it", kind.name)
+		assert.Equal(t, healthOnly, eligibility(kind.pod("1")), "%s: a prefill, decode or encode pod is tracked whoever created it", kind.name)
 	}
-	assert.False(t, ignoredPod(pdRoleTestPod("other")("1")), "a pod of another role is tracked")
+	assert.Equal(t, allPolicies, eligibility(pdRoleTestPod("other")("1")), "a pod of another role is tracked")
 	otherStormRole := stormServicePDRoleTestPod("other")("1")
-	assert.True(t, ignoredPod(otherStormRole), "a StormService pod of another role is still ignored")
+	assert.Equal(t, skipPod, eligibility(otherStormRole), "a StormService pod of another role is still ignored")
 	claimedDecode := pdRoleTestPod(pd.RoleDecode)("1")
 	claimedDecode.Annotations = modelClaimTestPod("1").Annotations
-	assert.True(t, ignoredPod(claimedDecode), "a ModelClaim binding wins over a PD role")
+	assert.Equal(t, skipPod, eligibility(claimedDecode), "a ModelClaim binding wins over a PD role")
 }
 
-// The prefill, decode and encode pods are judged only by health: a dead or degraded probe
-// verdict and a run of upstream failure statuses exclude them like a plain pod. The load
-// sweep's verdict and the flaky re-add hold do not apply to them.
 func TestPDRolePods_AreJudgedByProbeAndRequestFailuresOnly(t *testing.T) {
 	for _, kind := range pdRolePodKinds {
 		t.Run(kind.name, func(t *testing.T) {
@@ -219,7 +205,7 @@ func TestSweepPodProbes_NeverProbesOrBlacklistsIgnoredPods(t *testing.T) {
 		if !podIPIs("10.0.0.1")(addr) {
 			probesOfIgnored.Add(1)
 		}
-		return false // every pod is dead
+		return false
 	}, nil, map[string][]*v1.Pod{"test-model": {plain, storm, claim}})
 
 	for i := 0; i < podProbeFailureIterations; i++ {
@@ -266,8 +252,7 @@ func TestSweepLoadOutliers_IgnoredPodIsNeverExcluded(t *testing.T) {
 	}
 }
 
-// An ignored pod is not a peer: it does not count toward loadOutlierMinPods
-// and its load is not part of the baseline the others are scored against.
+// Ignored pods must affect neither the replica minimum nor the peer baseline.
 func TestSweepLoadOutliers_IgnoredPodsAreNotPeers(t *testing.T) {
 	t.Run("not counted toward the minimum replica count", func(t *testing.T) {
 		var b PodBlacklist
@@ -282,9 +267,7 @@ func TestSweepLoadOutliers_IgnoredPodsAreNotPeers(t *testing.T) {
 	})
 
 	t.Run("not part of the baseline", func(t *testing.T) {
-		// Pod 3 is 20 above its two plain peers, past the minimum gap. Counted as
-		// peers, the two ignored pods at 100 would lift its baseline to 60 and
-		// hide it.
+		// Including the two loads of 100 would hide the outlier.
 		var b PodBlacklist
 		loads := loadTable{"test-model/1": 20, "test-model/2": 20, "test-model/3": 40, "test-model/4": 100, "test-model/5": 100}
 		outlier := blacklistTestPod("3")
@@ -296,8 +279,6 @@ func TestSweepLoadOutliers_IgnoredPodsAreNotPeers(t *testing.T) {
 	})
 }
 
-// A prefill, decode or encode pod is neither scored by the load sweep nor a peer of the pods
-// it scores: its load follows its role and bucket, not its health.
 func TestSweepLoadOutliers_PDRolePodsAreNeitherScoredNorPeers(t *testing.T) {
 	for _, kind := range pdRolePodKinds {
 		t.Run(kind.name, func(t *testing.T) {
@@ -313,8 +294,7 @@ func TestSweepLoadOutliers_PDRolePodsAreNeitherScoredNorPeers(t *testing.T) {
 				assert.Zero(t, b.tracked.Load())
 			})
 			t.Run("not part of the baseline", func(t *testing.T) {
-				// Pod 3 is 20 above its two plain peers, past the minimum gap. Counted as
-				// peers, the role pods at 100 would lift its baseline and hide it.
+				// The role pods would mask the outlier if counted as peers.
 				var b PodBlacklist
 				outlier := blacklistTestPod("3")
 				pods := []*v1.Pod{blacklistTestPod("1"), blacklistTestPod("2"), outlier, kind.pod("4"), kind.pod("5")}

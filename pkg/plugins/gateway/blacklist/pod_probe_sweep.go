@@ -18,68 +18,20 @@ package blacklist
 
 import (
 	"sync"
-	"time"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 
 	"github.com/vllm-project/aibrix/pkg/constants"
 	"github.com/vllm-project/aibrix/pkg/types"
-	"github.com/vllm-project/aibrix/pkg/utils"
 )
 
-// StartProbeSweep starts a background goroutine that every
-// podProbeSweepInterval probes every routable pod, except the pods the
-// blacklist ignores (ignoredPod), with PodBlacklist.probe:
-// GET /health must be 2xx and, for vllm/sglang pods, GET /v1/models must
-// return a JSON list naming the model.
-//
-// The other thing that can report on a pod is the response status of the requests it
-// serves (RecordResponse, opt-in: AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_THRESHOLD); this
-// sweep is the only one that looks at a pod nobody is
-// sending traffic to, and at one that answers requests but is not the engine it
-// was registered as. It catches a pod that has gone bad, or a stale registration whose
-// address is gone or now belongs to another process, and blacklists it:
-//
-//   - a pod found dead (GET /health failing, or GET /v1/models answering 2xx
-//     with a body that is not a JSON model list) for podProbeFailureIterations
-//     sweeps in a row is blacklisted for podProbeDeadBlacklistDuration (one
-//     hour), renewed while it stays dead;
-//   - a pod that is only degraded for that many sweeps gets the ordinary
-//     backoff.
-//
-// A pod that fails is probed again on the next sweeps, so one blip does not
-// exclude it. Pods that are already excluded are probed too: that is how a pod
-// in a short backoff is moved to the long blacklist once it is found dead. See
-// PodBlacklist.RecordProbeResult.
+// StartProbeSweep periodically checks eligible pods, including idle and excluded
+// pods. Continued probing detects stale registrations and early recovery.
 func (b *PodBlacklist) StartProbeSweep(src PodSource, stopCh <-chan struct{}) {
-	if !Enabled {
-		return
-	}
-	ticker := time.NewTicker(podProbeSweepInterval)
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				klog.Errorf("pod probe sweep goroutine panic recovered: %v", r)
-			}
-		}()
-		for {
-			select {
-			case <-ticker.C:
-				func() {
-					defer func() {
-						if r := recover(); r != nil {
-							klog.Errorf("panic recovered during pod probe sweep: %v", r)
-						}
-					}()
-					b.sweepPodProbes(src)
-				}()
-			case <-stopCh:
-				ticker.Stop()
-				return
-			}
-		}
-	}()
+	startSweep("probe", podProbeSweepInterval, stopCh, func() {
+		b.sweepPodProbes(src)
+	})
 }
 
 type podProbeTarget struct {
@@ -89,8 +41,6 @@ type podProbeTarget struct {
 	addr   string
 }
 
-// sweepPodProbes probes each target with at most podProbeConcurrency probes in
-// flight and feeds every outcome to the pod blacklist.
 func (b *PodBlacklist) sweepPodProbes(src PodSource) {
 	defer b.publishExcludedPods()
 	targets := b.podProbeTargets(src)
@@ -119,29 +69,22 @@ func (b *PodBlacklist) sweepPodProbes(src PodSource) {
 	wg.Wait()
 }
 
-// podProbeTargets lists each routable pod once, however many models it serves
-// (a base model and its LoRA adapters share pods), with the address a request
-// would reach it on. The pods the blacklist ignores (ignoredPod) are not
-// probed; prefill, decode and encode pods are.
+// Probe each eligible pod once across its base model and LoRA listings.
 func (b *PodBlacklist) podProbeTargets(src PodSource) []podProbeTarget {
 	seen := make(map[string]struct{})
 	var targets []podProbeTarget
-	for _, model := range src.ListModels() {
-		podsArr, err := src.ListPodsByModel(model)
-		if err != nil || podsArr == nil {
-			continue
-		}
-		for _, pod := range utils.FilterRoutablePods(podsArr.All()) {
-			if ignoredPod(pod) {
+	visitModelPods(src, func(model string, podsArr types.PodList) {
+		for _, pod := range routablePods(podsArr) {
+			if eligibility(pod) == skipPod {
 				continue
 			}
-			key := PodKey(pod)
+			key := podID(pod)
 			if _, dup := seen[key]; dup {
 				continue
 			}
 			seen[key] = struct{}{}
-			// The pod's own served model, not a LoRA adapter name it also answers to.
-			served := pod.Labels[constants.ModelLabelName]
+			// Prefer the base model when an adapter listing leads us here.
+			served, _ := constants.ModelNameFromMetadata(pod.Labels, pod.Annotations)
 			if served == "" {
 				served = model
 			}
@@ -156,6 +99,6 @@ func (b *PodBlacklist) podProbeTargets(src PodSource) []podProbeTarget {
 				addr:   addr,
 			})
 		}
-	}
+	})
 	return targets
 }
