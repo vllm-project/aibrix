@@ -31,6 +31,7 @@ from aibrix.runtime.artifact_service import (
     ArtifactDelegationService,
 )
 from aibrix.runtime.downloaders import (
+    BlockedURLError,
     GCSArtifactDownloader,
     HTTPArtifactDownloader,
     S3ArtifactDownloader,
@@ -633,6 +634,81 @@ def _patch_httpx_client(monkeypatch, responses: List[_FakeStreamResponse]):
     # httpx is imported locally inside HTTPArtifactDownloader.download(), so
     # patching the module-level httpx.AsyncClient is the right hook point.
     monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+
+
+class TestHTTPRedirects:
+    @pytest.mark.asyncio
+    async def test_public_redirect_is_followed(self, tmp_path, monkeypatch):
+        content = b"redirected payload"
+        _patch_httpx_client(
+            monkeypatch,
+            [
+                _FakeStreamResponse(
+                    302, b"", headers={"Location": "http://93.184.216.34/final.bin"}
+                ),
+                _FakeStreamResponse(200, content),
+            ],
+        )
+        result = await HTTPArtifactDownloader().download(
+            "http://93.184.216.33/start.bin", str(tmp_path)
+        )
+        assert result == str(tmp_path)
+        assert (tmp_path / "start.bin").read_bytes() == content
+
+    @pytest.mark.asyncio
+    async def test_redirect_to_internal_is_blocked(self, tmp_path, monkeypatch):
+        _patch_httpx_client(
+            monkeypatch,
+            [
+                _FakeStreamResponse(
+                    302, b"", headers={"Location": "http://169.254.169.254/evil"}
+                )
+            ],
+        )
+        with pytest.raises(BlockedURLError):
+            await HTTPArtifactDownloader().download(
+                "http://93.184.216.33/start.bin", str(tmp_path)
+            )
+
+    @pytest.mark.asyncio
+    async def test_cross_origin_redirect_strips_credentials(
+        self, tmp_path, monkeypatch
+    ):
+        responses = [
+            _FakeStreamResponse(
+                302, b"", headers={"Location": "http://93.184.216.34/final.bin"}
+            ),
+            _FakeStreamResponse(200, b"ok"),
+        ]
+        _patch_httpx_client(monkeypatch, responses)
+        await HTTPArtifactDownloader().download(
+            "http://93.184.216.33/start.bin",
+            str(tmp_path),
+            credentials={"headers": {"Authorization": "Bearer secret"}},
+        )
+        # The first (same-origin) request carried the credential...
+        assert (
+            responses[0].captured_request_headers.get("Authorization")
+            == "Bearer secret"
+        )
+        # ...but it was stripped on the cross-origin hop.
+        assert "Authorization" not in responses[1].captured_request_headers
+
+    @pytest.mark.asyncio
+    async def test_too_many_redirects_is_refused(self, tmp_path, monkeypatch):
+        _patch_httpx_client(
+            monkeypatch,
+            [
+                _FakeStreamResponse(
+                    302, b"", headers={"Location": f"http://93.184.216.34/h{i}"}
+                )
+                for i in range(7)
+            ],
+        )
+        with pytest.raises(BlockedURLError):
+            await HTTPArtifactDownloader().download(
+                "http://93.184.216.33/start.bin", str(tmp_path)
+            )
 
 
 class TestHTTPAtomicAndResume:

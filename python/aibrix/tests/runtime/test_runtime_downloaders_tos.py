@@ -22,6 +22,31 @@ import pytest
 from aibrix.runtime.downloaders import TOSArtifactDownloader, get_downloader
 
 
+@pytest.fixture(autouse=True)
+def _ssrf_guard_resolves_public(monkeypatch):
+    """These tests mock the TOS SDK and pass a public-looking placeholder endpoint
+    (``tos.example.com``) that need not resolve. The SSRF endpoint guard added for
+    CVE hardening resolves caller endpoints via DNS, so stub that lookup to a public
+    address here; the guard's own resolution logic is covered by
+    tests/runtime/test_ssrf_guard.py.
+    """
+    import aibrix.ssrf_guard as guard
+
+    monkeypatch.setattr(
+        guard.socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (
+                guard.socket.AF_INET,
+                guard.socket.SOCK_STREAM,
+                6,
+                "",
+                ("93.184.216.34", port),
+            )
+        ],
+    )
+
+
 def _install_fake_tos(monkeypatch: pytest.MonkeyPatch):
     fake_tos: Any = types.ModuleType("tos")
     fake_tos.last_client = None
