@@ -306,7 +306,7 @@ The engine's state is in the Pod's ``initContainerStatuses``. Its logs are still
 
 The metadata service and the ``aibrix/runtime`` image can be upgraded in either order. In Jobs that an earlier metadata service created, the engine is an ordinary container, and the worker still stops the mock engine when it finishes. If you use an Azure connection string with ``WORKER_STORAGE_AZURE_ACCOUNT_URL``, upgrade the runtime image first, because earlier workers do not apply that override.
 
-With Azure Workload Identity, only the worker container receives the identity token.
+With Azure Workload Identity, only the worker container receives the identity token. The same applies to an IAM role on Amazon EKS when S3 storage has no static credentials. An engine that loads its model with that identity needs another way to read the model.
 
 Examples
 --------

@@ -1038,3 +1038,22 @@ class TestEngineSidecar:
             metadata["annotations"]["azure.workload.identity/skip-containers"]
             == "network-config;llm-engine"
         )
+
+    @pytest.mark.parametrize(
+        "storage_type,access_key,skipped",
+        [
+            ("s3", None, "network-config,llm-engine"),
+            ("s3", "test-access-key", None),
+            ("local", None, None),
+        ],
+    )
+    def test_aws_identity_skips_engine(
+        self, renderer_factory, monkeypatch, storage_type, access_key, skipped
+    ):
+        monkeypatch.setenv("STORAGE_TYPE", storage_type)
+        monkeypatch.setattr(envs, "STORAGE_AWS_ACCESS_KEY_ID", access_key)
+        monkeypatch.setattr(envs, "STORAGE_AWS_SECRET_ACCESS_KEY", access_key)
+        renderer = renderer_factory([_mock_template()], [_profile()])
+        manifest = renderer.render("session", _spec(model_template="mock"))
+        annotations = manifest["spec"]["template"]["metadata"].get("annotations", {})
+        assert annotations.get("eks.amazonaws.com/skip-containers") == skipped

@@ -151,6 +151,17 @@ def build_worker_pod_identity() -> Tuple[Dict[str, str], Optional[str]]:
     return labels, sa_override
 
 
+def worker_uses_aws_pod_identity() -> bool:
+    """Whether the worker reaches S3 with the Pod's AWS identity.
+
+    Without static credentials, boto3 falls back to the IAM role of the Job's
+    ServiceAccount on Amazon EKS.
+    """
+    return resolve_storage_type() == StorageType.S3.value and not (
+        envs.STORAGE_AWS_ACCESS_KEY_ID or envs.STORAGE_AWS_SECRET_ACCESS_KEY
+    )
+
+
 def build_storage_env() -> List[Dict[str, Any]]:
     """Worker file-storage env, mirroring the metadata service's storage.
 

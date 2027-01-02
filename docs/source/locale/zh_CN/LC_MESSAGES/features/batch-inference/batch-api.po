@@ -575,8 +575,12 @@ msgstr "元数据服务和 ``aibrix/runtime`` 镜像可以按任意顺序升级�
 #: ../../source/features/batch-inference/batch-api.rst:307
 msgid ""
 "With Azure Workload Identity, only the worker container receives the "
-"identity token."
-msgstr "使用 Azure Workload Identity 时，只有工作进程容器会获得身份令牌。"
+"identity token. The same applies to an IAM role on Amazon EKS when S3 "
+"storage has no static credentials. An engine that loads its model with that "
+"identity needs another way to read the model."
+msgstr ""
+"使用 Azure Workload Identity 时，只有工作进程容器会获得身份令牌。在 Amazon EKS 上，如果 S3 "
+"存储未配置静态凭据而使用 IAM 角色，也是如此。使用该身份加载模型的引擎需要改用其他方式读取模型。"
 
 #: ../../source/features/batch-inference/batch-api.rst:264
 msgid "Examples"

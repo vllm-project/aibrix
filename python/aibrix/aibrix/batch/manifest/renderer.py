@@ -59,6 +59,7 @@ from aibrix.batch.manifest.storage_env import (
     build_metastore_env,
     build_storage_env,
     build_worker_pod_identity,
+    worker_uses_aws_pod_identity,
 )
 from aibrix.batch.template import (
     BatchProfile,
@@ -797,6 +798,11 @@ class JobManifestRenderer(_RendererSupport):
             # Only the worker uses the storage identity.
             pod_annotations["azure.workload.identity/skip-containers"] = (
                 f"{_NETWORK_CONFIG_CONTAINER_NAME};{_ENGINE_CONTAINER_NAME}"
+            )
+        if worker_uses_aws_pod_identity():
+            # The same on Amazon EKS, which separates the names with commas.
+            pod_annotations["eks.amazonaws.com/skip-containers"] = (
+                f"{_NETWORK_CONFIG_CONTAINER_NAME},{_ENGINE_CONTAINER_NAME}"
             )
         manifest["spec"]["template"]["metadata"].setdefault("annotations", {}).update(
             pod_annotations
