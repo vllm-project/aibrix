@@ -420,9 +420,16 @@ def test_batch_storage_env_azure_overrides_connection_string_blob_endpoint(monke
     monkeypatch.setattr(aibrix_envs, "STORAGE_AZURE_SAS_TOKEN", None)
     monkeypatch.setattr(aibrix_envs, "STORAGE_AZURE_ACCOUNT_URL", None)
 
-    env = {item["name"]: item["value"] for item in build_storage_env()}
-    assert (
-        "BlobEndpoint=http://azurite.aibrix-system.svc.cluster.local:10000/devstoreaccount1"
-        in env["STORAGE_AZURE_CONNECTION_STRING"]
+    env = {item["name"]: item for item in build_storage_env()}
+    assert env["STORAGE_AZURE_CONNECTION_STRING"] == {
+        "name": "STORAGE_AZURE_CONNECTION_STRING",
+        "valueFrom": {
+            "secretKeyRef": {
+                "name": "aibrix-azure-credentials",
+                "key": "connection-string",
+            }
+        },
+    }
+    assert env["WORKER_STORAGE_AZURE_ACCOUNT_URL"]["value"] == (
+        "http://azurite.aibrix-system.svc.cluster.local:10000/devstoreaccount1/"
     )
-    assert "127.0.0.1" not in env["STORAGE_AZURE_CONNECTION_STRING"]

@@ -27,6 +27,7 @@ import httpx
 
 import aibrix.batch.constant as constant
 import aibrix.batch.storage as _storage
+from aibrix import envs
 from aibrix.batch.client import GatewayEndpointSource
 from aibrix.batch.job_driver.base import BaseJobDriver
 from aibrix.batch.job_driver.running_jobs import (
@@ -46,12 +47,14 @@ from aibrix.batch.job_entity import (
     ConditionStatus,
     ConditionType,
 )
+from aibrix.batch.manifest.storage_env import _override_connection_string_blob_endpoint
 from aibrix.batch.state import JobMetaInfo
 from aibrix.batch.storage.batch_metastore import get_batch_job
 from aibrix.context.infra import InfrastructureContext
 from aibrix.logger import init_logger
 from aibrix.metadata.core import HTTPClient
 from aibrix.metadata.setting import settings
+from aibrix.storage import StorageType
 
 logger = init_logger(__name__)
 
@@ -532,7 +535,13 @@ def get_error_details(ex: Exception) -> tuple[str, int | None, str]:
 
 
 def kill_llm_engine():
-    """Kill the llm process identified by WORKER_VICTIM=1 environment variable."""
+    """Kill the llm process identified by WORKER_VICTIM=1 environment variable.
+
+    Only Jobs created by an older metadata service need this. Their mock engine
+    is a second container that shares the worker's process namespace, and the
+    Job ends only once it stops. When the engine is a sidecar, the kubelet stops
+    it, and the worker cannot see its process, so this finds nothing.
+    """
     logger.info("Looking for llm engine with WORKER_VICTIM=1 environment variable...")
 
     try:
@@ -582,7 +591,19 @@ def kill_llm_engine():
 def initialize_worker_storage() -> None:
     """Initialize the batch storage and metastore singletons for this process,
     the same way BatchDriver does in the metadata service."""
-    _storage.initialize_batch_storage(settings.STORAGE_TYPE)
+    params = {}
+    endpoint = os.getenv("WORKER_STORAGE_AZURE_ACCOUNT_URL")
+    if (
+        settings.STORAGE_TYPE == StorageType.AZURE
+        and endpoint
+        and envs.STORAGE_AZURE_CONNECTION_STRING
+    ):
+        # The connection string comes from a Secret, so the worker applies its
+        # own endpoint here rather than the renderer.
+        params["connection_string"] = _override_connection_string_blob_endpoint(
+            envs.STORAGE_AZURE_CONNECTION_STRING, endpoint
+        )
+    _storage.initialize_batch_storage(settings.STORAGE_TYPE, params=params)
     _storage.initialize_batch_metastore(settings.METASTORE_TYPE)
 
 

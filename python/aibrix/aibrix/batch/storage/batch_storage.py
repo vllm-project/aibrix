@@ -39,9 +39,7 @@ def initialize_batch_storage(storage_type=StorageType.AUTO, params={}):
 
     # Create new storage instance and wrap with adapter
     try:
-        logger.info(
-            "Initializing batch storage", storage_type=storage_type, params=params
-        )  # type: ignore[call-arg]
+        logger.info("Initializing batch storage", storage_type=storage_type)  # type: ignore[call-arg]
         storage = create_storage(storage_type, **params)
         p_storage = BatchStorageAdapter(storage)
     except Exception as e:

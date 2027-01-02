@@ -14,6 +14,9 @@
 
 import asyncio
 import json
+import os
+import subprocess
+import sys
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -32,6 +35,42 @@ from aibrix.batch.job_entity import (
 )
 from aibrix.batch.worker import BatchWorker, SingleJobRunner, worker_main
 from aibrix.context.infra import InfrastructureContext
+
+
+@pytest.mark.parametrize("has_endpoint", [True, False])
+def test_worker_resolves_azure_endpoint_after_secret_injection(
+    monkeypatch, has_endpoint
+):
+    from aibrix import envs
+    from aibrix.batch import worker as worker_module
+    from aibrix.storage import StorageType
+
+    original = (
+        "AccountName=test;AccountKey=test-value;BlobEndpoint=http://metadata.example;"
+    )
+    monkeypatch.setattr(envs, "STORAGE_AZURE_CONNECTION_STRING", original)
+    monkeypatch.setattr(worker_module.settings, "STORAGE_TYPE", StorageType.AZURE)
+    if has_endpoint:
+        monkeypatch.setenv("WORKER_STORAGE_AZURE_ACCOUNT_URL", "http://worker.example/")
+    else:
+        monkeypatch.delenv("WORKER_STORAGE_AZURE_ACCOUNT_URL", raising=False)
+    captured = {}
+
+    def initialize(storage_type, params):
+        captured.update(params)
+
+    monkeypatch.setattr(worker_module._storage, "initialize_batch_storage", initialize)
+    monkeypatch.setattr(
+        worker_module._storage, "initialize_batch_metastore", lambda _: None
+    )
+    worker_module.initialize_worker_storage()
+    if has_endpoint:
+        assert captured["connection_string"] == (
+            "AccountName=test;AccountKey=test-value;BlobEndpoint=http://worker.example;"
+        )
+    else:
+        assert captured == {}
+    assert envs.STORAGE_AZURE_CONNECTION_STRING == original
 
 
 def _make_job(state: BatchJobState) -> BatchJob:
@@ -197,6 +236,41 @@ async def test_worker_main_returns_failure_and_kills_engine(monkeypatch):
     assert killed == [True]
 
 
+@pytest.mark.skipif(
+    not os.path.exists("/proc/self/environ"), reason="reads /proc/<pid>/environ"
+)
+def test_kill_llm_engine_stops_the_engine_of_an_older_job(monkeypatch):
+    """An older metadata service runs the mock engine in a container that shares
+    the worker's process namespace, so the worker sees it like this process."""
+    from aibrix.batch import worker as worker_module
+
+    engine = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        env={**os.environ, "WORKER_VICTIM": "1"},
+    )
+    signalled = []
+    run = subprocess.run
+
+    def scan_engine_only(command, **kwargs):
+        # Leave out other processes on this host that set WORKER_VICTIM.
+        *shell, script = command
+        assert "/proc/*/environ" in script
+        script = script.replace("/proc/*/environ", f"/proc/{engine.pid}/environ")
+        return run([*shell, script], **kwargs)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(worker_module.subprocess, "run", scan_engine_only)
+            patch.setattr(
+                worker_module.os, "kill", lambda pid, sig: signalled.append(pid)
+            )
+            worker_module.kill_llm_engine()
+    finally:
+        engine.kill()
+        engine.wait()
+    assert signalled == [engine.pid]
+
+
 @pytest.mark.asyncio
 async def test_worker_main_initializes_storage_and_metastore(monkeypatch, tmp_path):
     """The worker runs in its own pod, so nothing else initializes the batch
@@ -232,6 +306,52 @@ async def test_worker_main_initializes_storage_and_metastore(monkeypatch, tmp_pa
     assert result == 0
     assert seen["storage"] is not None
     assert seen["metastore"] is not None
+
+
+@pytest.mark.asyncio
+async def test_worker_main_signal_cancels_execution(monkeypatch):
+    from aibrix.batch import worker as worker_module
+
+    loop = asyncio.get_running_loop()
+    handlers = {}
+    monkeypatch.setattr(
+        loop,
+        "add_signal_handler",
+        lambda sig, cb, *args: handlers.update({sig: (cb, args)}),
+    )
+    monkeypatch.setattr(worker_module, "initialize_worker_storage", lambda: None)
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def run():
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(worker_module, "BatchWorker", lambda: SimpleNamespace(run=run))
+    task = asyncio.create_task(worker_main())
+    await started.wait()
+    cb, args = handlers[worker_module.signal.SIGTERM]
+    cb(*args)
+    assert await task == 1
+    assert cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_worker_main_storage_initialization_failure(monkeypatch):
+    from aibrix.batch import worker as worker_module
+
+    monkeypatch.setattr(
+        asyncio.get_running_loop(), "add_signal_handler", lambda *args: None
+    )
+
+    def fail():
+        raise ValueError("Storage unavailable")
+
+    monkeypatch.setattr(worker_module, "initialize_worker_storage", fail)
+    assert await worker_main() == 1
 
 
 _FILE_ID_ENVS = {

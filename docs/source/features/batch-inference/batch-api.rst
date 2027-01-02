@@ -267,6 +267,47 @@ Deploy the job rbac and updated configuration:
   kubectl apply -k config/job
   kubectl apply -k config/default
 
+Batch worker storage credentials
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Batch workers read storage credentials from a Kubernetes Secret. The Secret must exist in the namespace where batch Jobs run, which is ``default``. If the Secret or one of its keys is missing, the worker container does not start, and the batch stays in progress until its completion window ends. While it waits, its engine keeps running, and it takes one of the batch slots of the metadata service (``AIBRIX_BATCH_JOB_POOL_SIZE``, 10 by default).
+
+The Secret names below are defaults. To use another name, set the environment variable on the metadata service. The keys are fixed, and only the credentials that the metadata service uses are needed:
+
+- S3 and S3-compatible storage: ``aibrix-s3-credentials`` (``WORKER_STORAGE_AWS_SECRET_NAME``), with the keys ``access-key-id`` and ``secret-access-key``.
+
+- TOS: ``aibrix-tos-credentials`` (``WORKER_STORAGE_TOS_SECRET_NAME``), with the keys ``access-key`` and ``secret-key``.
+
+- Azure Blob Storage: ``aibrix-azure-credentials`` (``WORKER_STORAGE_AZURE_SECRET_NAME``), with the key ``connection-string``, ``sas-token``, or ``account-key``. If more than one of these credentials is set, only the first one in this order is used.
+
+``aibrix_gen_secrets`` creates the S3 and TOS Secrets. For Azure, create the Secret yourself, for example:
+
+.. code-block:: bash
+
+  kubectl create secret generic aibrix-azure-credentials --namespace default \
+    --from-literal=connection-string="$STORAGE_AZURE_CONNECTION_STRING"
+
+Storage endpoints must not contain userinfo, query strings, or fragments. Put an Azure SAS token in the Secret, not in the account URL.
+
+Use an identity that can reach only the batch bucket or container. ``aibrix_gen_secrets s3`` copies the credentials of the active AWS profile, so select the right profile first.
+
+When upgrading, create the Secret in the Job namespace before you submit a batch. If the Secret already exists, check that it holds the current credentials. Then delete the batch Jobs that earlier versions created, and rotate the storage credentials.
+
+Batch worker lifecycle
+^^^^^^^^^^^^^^^^^^^^^^
+
+In a batch Job, the worker is the main container and the engine runs as a native sidecar, which is an entry in ``initContainers`` with ``restartPolicy: Always``. Kubernetes enables native sidecars by default from version 1.29. The engine starts before the worker, and Kubernetes stops it when the worker exits.
+
+A short init container, ``network-config``, first prepares files for the worker. The engine container runs without the ``NET_RAW`` capability, so tools such as ``ping`` may not work in it.
+
+The Job completes only after the engine has stopped, so engines should exit promptly on SIGTERM. Kubernetes kills an engine that is still running when the termination grace period ends, after 30 seconds by default.
+
+The engine's state is in the Pod's ``initContainerStatuses``. Its logs are still available with ``kubectl logs <pod> -c llm-engine``.
+
+The metadata service and the ``aibrix/runtime`` image can be upgraded in either order. In Jobs that an earlier metadata service created, the engine is an ordinary container, and the worker still stops the mock engine when it finishes. If you use an Azure connection string with ``WORKER_STORAGE_AZURE_ACCOUNT_URL``, upgrade the runtime image first, because earlier workers do not apply that override.
+
+With Azure Workload Identity, only the worker container receives the identity token. The same applies to an IAM role on Amazon EKS when S3 storage has no static credentials. An engine that loads its model with that identity needs another way to read the model.
+
 Examples
 --------
 

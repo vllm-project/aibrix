@@ -59,6 +59,7 @@ from aibrix.batch.manifest.storage_env import (
     build_metastore_env,
     build_storage_env,
     build_worker_pod_identity,
+    worker_uses_aws_pod_identity,
 )
 from aibrix.batch.template import (
     BatchProfile,
@@ -191,6 +192,9 @@ _DEFAULT_LABEL_APP = "aibrix-batch"
 _MANAGED_BY_ANNOTATION = "batch.job.aibrix.ai/managed-by"
 _WORKER_CONTAINER_NAME = "batch-worker"
 _ENGINE_CONTAINER_NAME = "llm-engine"
+_NETWORK_CONFIG_CONTAINER_NAME = "network-config"
+_NETWORK_CONFIG_VOLUME_NAME = "worker-network-config"
+_NETWORK_CONFIG_FILES = ("hosts", "resolv.conf")
 _WORKER_IMAGE = "aibrix/runtime:nightly"
 _WORKER_ENTRYPOINT = "aibrix_batch_worker"
 # Override allowlists. Keys are top-level fields of TemplateOverridesSpec
@@ -550,10 +554,8 @@ class JobManifestRenderer(_RendererSupport):
     def _system_base(self) -> Dict[str, Any]:
         """Return the immutable worker-and-pod-policy skeleton.
 
-        Mirrors the structural fields of the legacy
-        python/aibrix/aibrix/metadata/setting/k8s_job_template.yaml so
-        existing controllers and worker entrypoint observe identical
-        behavior.
+        The worker is the main container. ``_apply_template`` adds the engine
+        as a native sidecar.
         """
         extra_pod_labels, sa_override = build_worker_pod_identity()
         pod_labels = {"app": _DEFAULT_LABEL_APP, **extra_pod_labels}
@@ -578,16 +580,32 @@ class JobManifestRenderer(_RendererSupport):
                     "spec": {
                         "serviceAccountName": service_account,
                         "automountServiceAccountToken": True,
-                        "shareProcessNamespace": True,
                         "restartPolicy": "Never",
                         # WORKAROUND for an env-naming collision: legacy
                         # K8s service-link injection emits REDIS or S3 related
                         # metrics, we just disable it to avoid conflicts.
                         "enableServiceLinks": False,
+                        "initContainers": [self._network_config_container()],
                         "containers": [self._worker_container()],
+                        "volumes": [
+                            {"name": _NETWORK_CONFIG_VOLUME_NAME, "emptyDir": {}}
+                        ],
                     },
                 },
             },
+        }
+
+    @staticmethod
+    def _network_config_container() -> Dict[str, Any]:
+        """Copy the Pod's name resolution files for the worker."""
+        files = " ".join(f"/etc/{name}" for name in _NETWORK_CONFIG_FILES)
+        return {
+            "name": _NETWORK_CONFIG_CONTAINER_NAME,
+            "image": _WORKER_IMAGE,
+            "command": ["/bin/sh", "-c", f"cp {files} /network-config/"],
+            "volumeMounts": [
+                {"name": _NETWORK_CONFIG_VOLUME_NAME, "mountPath": "/network-config"}
+            ],
         }
 
     def _worker_container(self) -> Dict[str, Any]:
@@ -603,6 +621,15 @@ class JobManifestRenderer(_RendererSupport):
             "image": _WORKER_IMAGE,
             "command": [_WORKER_ENTRYPOINT],
             "env": env,
+            "volumeMounts": [
+                {
+                    "name": _NETWORK_CONFIG_VOLUME_NAME,
+                    "mountPath": f"/etc/{name}",
+                    "subPath": name,
+                    "readOnly": True,
+                }
+                for name in _NETWORK_CONFIG_FILES
+            ],
         }
 
     # ── Layer 2: template ──────────────────────────────────────────────────
@@ -619,9 +646,13 @@ class JobManifestRenderer(_RendererSupport):
             template, port, served_model_name
         )
 
-        # Append engine container to the pod spec containers list.
-        containers = manifest["spec"]["template"]["spec"]["containers"]
-        containers.append(engine_container)
+        # A native sidecar runs for as long as the worker does, and the kubelet
+        # stops it when the worker exits, so the worker does not have to find
+        # and signal the engine process itself.
+        engine_container["restartPolicy"] = "Always"
+        # Engines need no raw sockets.
+        engine_container["securityContext"] = {"capabilities": {"drop": ["NET_RAW"]}}
+        manifest["spec"]["template"]["spec"]["initContainers"].append(engine_container)
 
         # Worker readiness URL must follow the engine's actual port +
         # health endpoint; otherwise the worker probes the wrong target
@@ -758,6 +789,21 @@ class JobManifestRenderer(_RendererSupport):
             if all(v for _, v in file_ids):
                 suspend = False
 
+        if (
+            manifest["spec"]["template"]["metadata"]["labels"].get(
+                "azure.workload.identity/use"
+            )
+            == "true"
+        ):
+            # Only the worker uses the storage identity.
+            pod_annotations["azure.workload.identity/skip-containers"] = (
+                f"{_NETWORK_CONFIG_CONTAINER_NAME};{_ENGINE_CONTAINER_NAME}"
+            )
+        if worker_uses_aws_pod_identity():
+            # The same on Amazon EKS, which separates the names with commas.
+            pod_annotations["eks.amazonaws.com/skip-containers"] = (
+                f"{_NETWORK_CONFIG_CONTAINER_NAME},{_ENGINE_CONTAINER_NAME}"
+            )
         manifest["spec"]["template"]["metadata"].setdefault("annotations", {}).update(
             pod_annotations
         )
