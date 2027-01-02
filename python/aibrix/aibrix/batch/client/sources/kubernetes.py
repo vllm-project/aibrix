@@ -151,8 +151,10 @@ class InClusterEndpointSource:
         timeout: float = 30.0,
     ) -> None:
         urls = [base_urls] if isinstance(base_urls, str) else list(base_urls)
+        # kube-proxy or the pod itself spreads connections, so the dispatch
+        # limit should bound in-flight requests rather than a fixed pool.
         self._channels: List[Channel] = [
-            HttpChannel(url, timeout=timeout) for url in urls
+            HttpChannel(url, timeout=timeout, max_connections=None) for url in urls
         ]
         self._capacity = max(1, int(capacity)) if capacity is not None else len(urls)
 
@@ -260,7 +262,9 @@ class PortForwardEndpointSource:
                     target=f"service/{self._service_name}:{self._service_port}",
                     namespace=self._namespace,
                 )  # type: ignore[call-arg]
-                return HttpChannel(local_url, timeout=self._timeout)
+                return HttpChannel(
+                    local_url, timeout=self._timeout, max_connections=None
+                )
         process.terminate()
         raise InferenceError(
             InferenceErrorCode.CONNECTION_SETUP,

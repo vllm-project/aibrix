@@ -66,7 +66,13 @@ class StaticEndpointSource(_SingleChannelSource):
     def __init__(
         self, base_url: str, *, capacity: int = 1, timeout: float = 30.0
     ) -> None:
-        super().__init__(HttpChannel(base_url, timeout=timeout), capacity=capacity)
+        # A gateway or a single direct endpoint load-balances internally, so the
+        # dispatch limit, not a 100-connection pool, should bound in-flight
+        # requests. Same reasoning as the discovery source.
+        super().__init__(
+            HttpChannel(base_url, timeout=timeout, max_connections=None),
+            capacity=capacity,
+        )
 
 
 class GatewayEndpointSource(_SingleChannelSource):
@@ -84,7 +90,13 @@ class GatewayEndpointSource(_SingleChannelSource):
         capacity: int = DEFAULT_GATEWAY_CAPACITY,
         timeout: float = 30.0,
     ) -> None:
-        super().__init__(HttpChannel(base_url, timeout=timeout), capacity=capacity)
+        # A gateway or a single direct endpoint load-balances internally, so the
+        # dispatch limit, not a 100-connection pool, should bound in-flight
+        # requests. Same reasoning as the discovery source.
+        super().__init__(
+            HttpChannel(base_url, timeout=timeout, max_connections=None),
+            capacity=capacity,
+        )
 
 
 class NoopEndpointSource(_SingleChannelSource):
