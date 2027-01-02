@@ -1597,3 +1597,33 @@ var (
 		ComputeDesiredReplicas(context.Context, ReplicaComputeRequest) (*ReplicaComputeResult, error)
 	} = (*fakeAutoScaler)(nil)
 )
+
+func TestResumeScaleDownWindow(t *testing.T) {
+	for _, strategy := range []autoscalingv1alpha1.ScalingStrategyType{autoscalingv1alpha1.KPA, autoscalingv1alpha1.APA} {
+		t.Run(string(strategy), func(t *testing.T) {
+			pa := stabilityPodAutoscaler(strategy)
+			pa.Status.Conditions = []metav1.Condition{{Type: ConditionPaused, Status: metav1.ConditionTrue, LastTransitionTime: metav1.NewTime(time.Now().Add(-time.Hour))}}
+			pa.Status = *computeStatus(context.Background(), *pa, validOK(), validOK())
+			resumed := apimeta.FindStatusCondition(pa.Status.Conditions, ConditionPaused)
+			if resumed == nil || resumed.Status != metav1.ConditionFalse {
+				t.Fatal("missing resume transition")
+			}
+			start := resumed.LastTransitionTime.Time
+			ctx := scalingctx.NewBaseScalingContext()
+			ctx.ScaleDownCooldownWindow = time.Minute
+			ctx.ScaleUpCooldownWindow = 0
+			for _, tc := range []struct {
+				offset               time.Duration
+				recommendation, want int32
+			}{
+				{time.Second, 2, 8}, {time.Second, 10, 10}, {time.Minute, 2, 2},
+			} {
+				// Use a fresh reconciler to exercise recovery without in-memory history.
+				r := &PodAutoscalerReconciler{now: func() time.Time { return start.Add(tc.offset) }}
+				if got := r.stabilizeRecommendation(pa, ctx, tc.recommendation, 8); got != tc.want {
+					t.Errorf("after %v, recommendation %d: got %d, want %d", tc.offset, tc.recommendation, got, tc.want)
+				}
+			}
+		})
+	}
+}

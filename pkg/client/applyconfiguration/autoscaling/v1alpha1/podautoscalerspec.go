@@ -26,6 +26,7 @@ import (
 // with apply.
 type PodAutoscalerSpecApplyConfiguration struct {
 	ScaleTargetRef       *v1.ObjectReference                       `json:"scaleTargetRef,omitempty"`
+	Paused               *bool                                     `json:"paused,omitempty"`
 	SubTargetSelector    *SubTargetSelectorApplyConfiguration      `json:"subTargetSelector,omitempty"`
 	MinReplicas          *int32                                    `json:"minReplicas,omitempty"`
 	MaxReplicas          *int32                                    `json:"maxReplicas,omitempty"`
@@ -48,6 +49,14 @@ func PodAutoscalerSpec() *PodAutoscalerSpecApplyConfiguration {
 // If called multiple times, the ScaleTargetRef field is set to the value of the last call.
 func (b *PodAutoscalerSpecApplyConfiguration) WithScaleTargetRef(value v1.ObjectReference) *PodAutoscalerSpecApplyConfiguration {
 	b.ScaleTargetRef = &value
+	return b
+}
+
+// WithPaused sets the Paused field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the Paused field is set to the value of the last call.
+func (b *PodAutoscalerSpecApplyConfiguration) WithPaused(value bool) *PodAutoscalerSpecApplyConfiguration {
+	b.Paused = &value
 	return b
 }
 

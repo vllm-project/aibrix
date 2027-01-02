@@ -145,6 +145,60 @@ var _ = ginkgo.Describe("PodAutoscaler controller test", func() {
 		return deployment
 	}
 
+	ginkgo.It("pauses and recreates a managed HPA using the latest bounds", func() {
+		createDeployment("target", ns.Name, 2)
+		pa := wrapper.MakePodAutoscaler("pause").Namespace(ns.Name).
+			ScalingStrategy(autoscalingv1alpha1.HPA).MinReplicas(1).MaxReplicas(5).
+			ScaleTargetRefWithKind("Deployment", "apps/v1", "target").
+			MetricSource(wrapper.MakeMetricSourceResource("cpu", "50")).Obj()
+		gomega.Expect(k8sClient.Create(ctx, pa)).To(gomega.Succeed())
+		hpa := validation.WaitForHPACreated(ctx, k8sClient, ns.Name, pa.Name+"-hpa")
+
+		setPause := func(pause bool) {
+			before := pa.DeepCopy()
+			pa.Spec.Paused = pause
+			pa.Spec.MaxReplicas = 4
+			gomega.Expect(k8sClient.Patch(ctx, pa, client.MergeFrom(before))).To(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				latest := &autoscalingv1alpha1.PodAutoscaler{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pa), latest)).To(gomega.Succeed())
+				paused := apimeta.IsStatusConditionTrue(latest.Status.Conditions, podautoscaler.ConditionPaused)
+				g.Expect(paused).To(gomega.Equal(pause))
+			}, 10*time.Second, 100*time.Millisecond).Should(gomega.Succeed())
+		}
+		setPause(true)
+		validation.WaitForHPADeleted(ctx, k8sClient, ns.Name, hpa.Name)
+		setPause(false)
+		resumed := validation.WaitForHPACreated(ctx, k8sClient, ns.Name, hpa.Name)
+		gomega.Expect(resumed.UID).NotTo(gomega.Equal(hpa.UID))
+		validation.ValidateHPASpec(resumed, 1, 4)
+	})
+
+	ginkgo.DescribeTable("pauses custom scaling before enforcing replica bounds",
+		func(strategy autoscalingv1alpha1.ScalingStrategyType) {
+			target := createDeployment("target", ns.Name, 3)
+			pa := wrapper.MakePodAutoscaler("pause").Namespace(ns.Name).
+				ScalingStrategy(strategy).MinReplicas(1).MaxReplicas(2).
+				ScaleTargetRefWithKind("Deployment", "apps/v1", target.Name).
+				MetricSource(wrapper.MakeMetricSourceResource("cpu", "50")).Obj()
+			pa.Spec.Paused = true
+			gomega.Expect(k8sClient.Create(ctx, pa)).To(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pa), pa)).To(gomega.Succeed())
+				g.Expect(apimeta.IsStatusConditionTrue(pa.Status.Conditions, podautoscaler.ConditionPaused)).To(gomega.BeTrue())
+			}, 10*time.Second, 100*time.Millisecond).Should(gomega.Succeed())
+
+			replicas := func(g gomega.Gomega) int32 {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(target), target)).To(gomega.Succeed())
+				return *target.Spec.Replicas
+			}
+			gomega.Consistently(replicas, time.Second, 100*time.Millisecond).Should(gomega.Equal(int32(3)))
+			before := pa.DeepCopy()
+			pa.Spec.Paused = false
+			gomega.Expect(k8sClient.Patch(ctx, pa, client.MergeFrom(before))).To(gomega.Succeed())
+			gomega.Eventually(replicas, 10*time.Second, 100*time.Millisecond).Should(gomega.Equal(int32(2)))
+		}, ginkgo.Entry("KPA", autoscalingv1alpha1.KPA), ginkgo.Entry("APA", autoscalingv1alpha1.APA))
+
 	createPodWithReadiness := func(name, namespace string, podLabels map[string]string, ready bool, podIP string) {
 		pod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
@@ -182,7 +236,7 @@ var _ = ginkgo.Describe("PodAutoscaler controller test", func() {
 
 	// Helper: creates a StormService with two roles (prefill and decode)
 	createStormService := func(name, namespace string, labelKey, labelValue string,
-		prefillReplicas, decodeReplicas int32) *orchestrationapi.StormService {
+		prefillReplicas, decodeReplicas int32, mode orchestrationapi.StormServiceMode) *orchestrationapi.StormService {
 		matchLabel := map[string]string{labelKey: labelValue}
 		podTemplate := corev1.PodTemplateSpec{
 			ObjectMeta: metav1.ObjectMeta{
@@ -220,9 +274,55 @@ var _ = ginkgo.Describe("PodAutoscaler controller test", func() {
 			UpdateStrategyType(orchestrationapi.RollingUpdateStormServiceStrategyType).
 			RoleSetTemplateMeta(metav1.ObjectMeta{Labels: matchLabel}, roleSetSpec).
 			Obj()
+		ss.Spec.Mode = mode
+		if mode == orchestrationapi.StormServicePooledMode {
+			ss.Spec.Replicas = ptr.To[int32](1)
+		}
 		gomega.Expect(k8sClient.Create(ctx, ss)).To(gomega.Succeed())
 		return ss
 	}
+
+	ginkgo.DescribeTable("tracks a manually scaled StormService while paused",
+		func(mode orchestrationapi.StormServiceMode) {
+			ss := createStormService("target", ns.Name, "app", "target", 2, 1, mode)
+			pa := wrapper.MakePodAutoscaler("pause").Namespace(ns.Name).
+				ScalingStrategy(autoscalingv1alpha1.KPA).MinReplicas(1).MaxReplicas(2).
+				ScaleTargetRefWithKind("StormService", "orchestration.aibrix.ai/v1alpha1", ss.Name).
+				SubTargetSelector("prefill").MetricSource(wrapper.MakeMetricSourceResource("cpu", "50")).Obj()
+			pa.Spec.Paused = true
+			gomega.Expect(k8sClient.Create(ctx, pa)).To(gomega.Succeed())
+			waitPaused := func(want int32) {
+				gomega.Eventually(func(g gomega.Gomega) {
+					g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pa), pa)).To(gomega.Succeed())
+					g.Expect(apimeta.IsStatusConditionTrue(pa.Status.Conditions, "Paused")).To(gomega.BeTrue())
+					g.Expect(apimeta.IsStatusConditionTrue(pa.Status.Conditions, "Ready")).To(gomega.BeTrue())
+					g.Expect(pa.Status.DesiredScale).To(gomega.Equal(want))
+				}, 20*time.Second, 200*time.Millisecond).Should(gomega.Succeed())
+			}
+			waitPaused(2)
+			before := ss.DeepCopy()
+			if mode == orchestrationapi.StormServicePooledMode {
+				ss.Spec.Template.Spec.Roles[0].Replicas = ptr.To[int32](4)
+			} else {
+				ss.Spec.Replicas = ptr.To[int32](4)
+			}
+			gomega.Expect(k8sClient.Patch(ctx, ss, client.MergeFrom(before))).To(gomega.Succeed())
+			waitPaused(4)
+			original := pa.DeepCopy()
+			pa.Spec.Paused = false
+			gomega.Expect(k8sClient.Patch(ctx, pa, client.MergeFrom(original))).To(gomega.Succeed())
+			gomega.Eventually(func(g gomega.Gomega) {
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(ss), ss)).To(gomega.Succeed())
+				g.Expect(*ss.Spec.Template.Spec.Roles[1].Replicas).To(gomega.Equal(int32(1)))
+				g.Expect(*ss.Spec.Template.Spec.Roles[0].Replicas).To(gomega.Equal(int32(2)))
+				if mode == orchestrationapi.StormServiceReplicaMode {
+					g.Expect(*ss.Spec.Replicas).To(gomega.Equal(int32(2)))
+				}
+			}, 10*time.Second, 200*time.Millisecond).Should(gomega.Succeed())
+		},
+		ginkgo.Entry("Replica", orchestrationapi.StormServiceReplicaMode),
+		ginkgo.Entry("Pooled", orchestrationapi.StormServicePooledMode),
+	)
 
 	// Helper: creates a test case for boundary enforcement with similar structure
 	makeBoundaryTestCase := func(name, deploymentName string, min, max int32,
@@ -1212,7 +1312,7 @@ sglang:num_queue_reqs{model_name="omni",stage="thinker"} %d
 					{
 						updateFunc: func(pa *autoscalingv1alpha1.PodAutoscaler) {
 							// Create StormService with 2 roles
-							createStormService("test-stormservice", ns.Name, "app", "test-vllm", 2, 1)
+							createStormService("test-stormservice", ns.Name, "app", "test-vllm", 2, 1, "")
 							// Create PA
 							gomega.Expect(k8sClient.Create(ctx, pa)).To(gomega.Succeed())
 							time.Sleep(time.Second * 3)
@@ -1250,7 +1350,7 @@ sglang:num_queue_reqs{model_name="omni",stage="thinker"} %d
 					{
 						updateFunc: func(pa *autoscalingv1alpha1.PodAutoscaler) {
 							// Create StormService with prefill and decode roles
-							createStormService("test-stormservice-role", ns.Name, "app", "test-vllm-role", 3, 2)
+							createStormService("test-stormservice-role", ns.Name, "app", "test-vllm-role", 3, 2, "")
 							// Create PA targeting only "prefill" role
 							gomega.Expect(k8sClient.Create(ctx, pa)).To(gomega.Succeed())
 							time.Sleep(time.Second * 3)

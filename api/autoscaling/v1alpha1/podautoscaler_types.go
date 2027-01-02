@@ -57,6 +57,12 @@ type PodAutoscalerSpec struct {
 	// ScaleTargetRef points to scale-able resource that this PodAutoscaler should target and scale. e.g. Deployment
 	ScaleTargetRef corev1.ObjectReference `json:"scaleTargetRef"`
 
+	// Paused stops automatic replica changes, including scheduled bounds.
+	// Manual scaling remains possible until autoscaling resumes.
+	// +optional
+	// +kubebuilder:default=false
+	Paused bool `json:"paused,omitempty"`
+
 	// SubTargetSelector selects a sub-component within the target resource
 	// For StormService/RoleSet: selects a role by roleName
 	// If not specified, scales the entire resource

@@ -49,6 +49,10 @@ func makeHPA(pa *pav1.PodAutoscaler, scalingContext scalingctx.ScalingContext) (
 	return makeHPAWithBounds(pa, scalingContext, paschedules.BaseBounds(pa))
 }
 
+func hpaNameForPA(pa *pav1.PodAutoscaler) string {
+	return pa.Name + "-hpa"
+}
+
 func makeHPAWithBounds(pa *pav1.PodAutoscaler, scalingContext scalingctx.ScalingContext, bounds paschedules.Bounds) (*autoscalingv2.HorizontalPodAutoscaler, error) {
 	minReplicas, maxReplicas := bounds.MinReplicas, bounds.MaxReplicas
 	if maxReplicas == 0 {
@@ -57,7 +61,7 @@ func makeHPAWithBounds(pa *pav1.PodAutoscaler, scalingContext scalingctx.Scaling
 
 	hpa := &autoscalingv2.HorizontalPodAutoscaler{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:        fmt.Sprintf("%s-hpa", pa.Name),
+			Name:        hpaNameForPA(pa),
 			Namespace:   pa.Namespace,
 			Labels:      pa.Labels,
 			Annotations: pa.Annotations,

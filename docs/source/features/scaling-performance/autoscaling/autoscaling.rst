@@ -121,6 +121,8 @@ PodAutoscaler spec at a glance
        *Multi-Metric Based Autoscaling* in :doc:`metric-based-autoscaling`.
    * - ``observeWindowSeconds`` / ``panicWindowSeconds``
      - Metric windows. ``panicWindowSeconds`` only applies to ``KPA``.
+   * - ``paused``
+     - Defaults to ``false``. Set to ``true`` to pause automatic scaling, including scheduled bounds.
    * - ``schedules[]``
      - Time-boxed overrides of ``minReplicas`` and ``maxReplicas`` with ``name``, ``timezone``,
        ``daysOfWeek``, ``startTime`` and ``endTime``.
@@ -132,6 +134,30 @@ PodAutoscaler spec at a glance
 Algorithm tunables that are not part of the spec, such as KPA's scale-down delay or APA's
 tolerance, are set through annotations on the ``PodAutoscaler``. The full annotation list and
 worked YAML examples for every strategy live in :doc:`metric-based-autoscaling`.
+
+Pause and resume autoscaling
+----------------------------
+
+For manual scaling during benchmarks or troubleshooting, set ``spec.paused`` to ``true``
+and wait for ``Paused=True``. A healthy paused autoscaler reports ``Ready=True`` and
+continues to refresh ``status.actualScale``. With the HPA strategy, AIBrix deletes its
+managed HPA before acknowledging the pause and recreates it on resume.
+
+Rolling updates do not require a pause. If you need a fixed desired replica count
+during a rollout, you can pause explicitly. The rollout can still create surge Pods,
+but the autoscaler cannot add capacity if traffic rises.
+
+.. code-block:: bash
+
+   kubectl patch podautoscaler my-pa --type=merge -p '{"spec":{"paused":true}}'
+   kubectl wait podautoscaler/my-pa --for=condition=Paused --timeout=60s
+   kubectl rollout restart deployment/my-model
+   kubectl rollout status deployment/my-model
+   kubectl patch podautoscaler my-pa --type=merge -p '{"spec":{"paused":false}}'
+
+On resume, KPA and APA start a new scale-down cooldown window. They can scale up
+immediately and enforce the current replica bounds, including scheduled bounds.
+The recreated HPA uses its native stabilization settings.
 
 .. seealso::
 
