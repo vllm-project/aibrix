@@ -337,11 +337,80 @@ msgstr ""
 "不属于 spec 的算法调参（例如 KPA 的缩容延迟或 APA 的容差）通过 ``PodAutoscaler`` "
 "上的注解设置。完整注解列表以及各策略的 YAML 示例见 :doc:`metric-based-autoscaling` 。"
 
-#: ../../source/features/scaling-performance/autoscaling/autoscaling.rst:138
+#: ../../source/features/scaling-performance/autoscaling/autoscaling.rst:137
+msgid "Scaling down without cutting long requests"
+msgstr "缩容时不中断长请求"
+
+#: ../../source/features/scaling-performance/autoscaling/autoscaling.rst:139
+msgid ""
+"When the autoscaler lowers the replica count, the controller that owns "
+"the target deletes pods. On a deleted pod, Kubernetes runs each "
+"container's ``preStop`` hook, if it has one, then sends the container "
+"``SIGTERM``. Containers still running when the pod's "
+"``terminationGracePeriodSeconds`` (30 seconds by default) has passed are "
+"killed, along with the requests they are serving; see `Termination of "
+"Pods <https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle"
+"/#pod-termination>`_. Under the default, a three-minute request is cut "
+"whatever the engine does."
+msgstr "自动扩缩容器降低副本数时，拥有该目标的控制器会删除 Pod。对于被删除的 Pod，Kubernetes 先运行每个容器的 ``preStop`` hook（如果有），再向该容器发送 ``SIGTERM`` 。Pod 的 ``terminationGracePeriodSeconds`` （默认 30 秒）到期时仍在运行的容器会被强制终止，它们正在处理的请求也随之中断；参见 `Pod 的终止 <https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-termination>`_ 。在默认设置下，无论引擎如何处理，三分钟的请求都会被中断。"
+
+#: ../../source/features/scaling-performance/autoscaling/autoscaling.rst:147
+msgid ""
+"The AIBrix gateway stops routing new requests to a pod once it is marked "
+"for deletion, so only the requests already on the pod need the grace "
+"period. To let them finish:"
+msgstr "Pod 一旦被标记为删除，AIBrix 网关就不再向它路由新请求，因此只有已在该 Pod 上的请求需要终止宽限期。要让这些请求完成："
+
+#: ../../source/features/scaling-performance/autoscaling/autoscaling.rst:150
+msgid ""
+"Set ``terminationGracePeriodSeconds`` above the longest request you "
+"serve. A 32k-token answer at 30 tokens per second runs for about 18 "
+"minutes."
+msgstr "将 ``terminationGracePeriodSeconds`` 设置为大于所服务的最长请求的耗时。以每秒 30 个 token 的速度生成一个 32k token 的回答，约需 18 分钟。"
+
+#: ../../source/features/scaling-performance/autoscaling/autoscaling.rst:152
+msgid ""
+"Add a ``preStop`` hook that waits until the engine has no running or "
+"waiting requests; the grace period bounds this wait. The hook in "
+"``samples/heterogeneous/deepseek-coder-7b-v100-deployment.yaml`` polls "
+"the engine's metrics every 5 seconds and returns when the "
+"``vllm:num_requests_running`` and ``vllm:num_requests_waiting`` series, "
+"matched by exact name, add up to 0. The same sample sets "
+"``terminationGracePeriodSeconds: 300``."
+msgstr "添加一个 ``preStop`` hook，等待引擎中没有运行中或排队中的请求；终止宽限期是这段等待的上限。``samples/heterogeneous/deepseek-coder-7b-v100-deployment.yaml`` 中的 hook 每 5 秒轮询一次引擎指标，当按名称精确匹配的 ``vllm:num_requests_running`` 和 ``vllm:num_requests_waiting`` 序列之和为 0 时返回。同一示例设置了 ``terminationGracePeriodSeconds: 300`` 。"
+
+#: ../../source/features/scaling-performance/autoscaling/autoscaling.rst:164
+msgid ""
+"Without such a hook, ``SIGTERM`` reaches the engine while requests are "
+"still running. vLLM's ``--shutdown-timeout`` defaults to ``0``, which "
+"aborts them; a positive value lets them run for up to that many seconds, "
+"which must also fit within the grace period."
+msgstr "如果没有这样的 hook，``SIGTERM`` 到达引擎时仍有请求在运行。vLLM 的 ``--shutdown-timeout`` 默认为 ``0`` ，会中止这些请求；设为正数时，请求最多还能运行相应的秒数，这段时间也必须在终止宽限期之内。"
+
+#: ../../source/features/scaling-performance/autoscaling/autoscaling.rst:168
+msgid "Two limits remain:"
+msgstr "仍有两点限制："
+
+#: ../../source/features/scaling-performance/autoscaling/autoscaling.rst:170
+msgid ""
+"A delete that sets its own grace period, through ``gracePeriodSeconds``"
+" in the delete options or ``kubectl delete --grace-period``, overrides "
+"the pod's ``terminationGracePeriodSeconds``."
+msgstr "如果删除操作自带宽限期（通过删除选项中的 ``gracePeriodSeconds`` 或 ``kubectl delete --grace-period`` ），会覆盖 Pod 的 ``terminationGracePeriodSeconds`` 。"
+
+#: ../../source/features/scaling-performance/autoscaling/autoscaling.rst:172
+msgid ""
+"A terminating pod keeps its GPU until its last request ends, although the"
+" replica count has already dropped, and it cannot take traffic back. If "
+"load returns while the GPU pool is full, a new pod waits for that GPU and"
+" then loads the model."
+msgstr "正在终止的 Pod 会一直占用其 GPU，直到最后一个请求结束，尽管副本数已经减少；而且它不能重新接收流量。如果负载回升时 GPU 池已满，新 Pod 需要等待这块 GPU 释放，然后再加载模型。"
+
+#: ../../source/features/scaling-performance/autoscaling/autoscaling.rst:178
 msgid ":doc:`../../../designs/aibrix-autoscaler`"
 msgstr ":doc:`../../../designs/aibrix-autoscaler`"
 
-#: ../../source/features/scaling-performance/autoscaling/autoscaling.rst:139
+#: ../../source/features/scaling-performance/autoscaling/autoscaling.rst:179
 msgid "Internal design of the AIBrix autoscaler."
 msgstr "AIBrix 自动扩缩容器的内部设计。"
 
