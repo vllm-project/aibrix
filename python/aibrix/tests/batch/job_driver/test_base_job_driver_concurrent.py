@@ -1232,6 +1232,95 @@ async def test_execute_worker_raises_after_output_persistence_failure_threshold(
 
 
 @pytest.mark.asyncio
+async def test_execute_worker_raises_when_completion_sync_fails_before_round_drain(
+    monkeypatch,
+):
+    job = _make_job(total=1)
+    driver, _ = _driver(job, capacity=1)
+    requests = [{"_request_index": 0, "custom_id": "req-0", "body": {"i": 0}}]
+    _patch_storage(monkeypatch, requests)
+    sync_started = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    loop_errors = []
+    original_exception_handler = loop.get_exception_handler()
+
+    async def fail_sync_completed_request_tasks(_job, _completed_request_tasks):
+        sync_started.set()
+        raise RuntimeError("sync boom")
+
+    monkeypatch.setattr(
+        driver,
+        "_sync_completed_request_tasks",
+        fail_sync_completed_request_tasks,
+    )
+
+    def record_loop_error(_loop, context):
+        loop_errors.append(context)
+
+    loop.set_exception_handler(record_loop_error)
+    try:
+        with pytest.raises(BatchJobError, match="RuntimeError: sync boom"):
+            await asyncio.wait_for(driver.execute_worker(job.job_id), timeout=0.2)
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(original_exception_handler)
+
+    assert sync_started.is_set()
+    assert loop_errors == []
+
+
+@pytest.mark.asyncio
+async def test_execute_worker_raises_sync_failure_after_engine_stops_advancing_feed(
+    monkeypatch,
+):
+    job = _make_job(total=1)
+    driver = BaseJobDriver(
+        InfrastructureContext(),
+        SingleJobRunner(job),
+        ExternalRuntime(None),
+    )
+    requests = [{"_request_index": 0, "custom_id": "req-0", "body": {"i": 0}}]
+    _patch_storage(monkeypatch, requests)
+    sync_started = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    loop_errors = []
+    original_exception_handler = loop.get_exception_handler()
+
+    class _EarlyReturnEngine:
+        async def run(self, request_iter, on_result, **_kwargs):
+            request = await anext(request_iter.__aiter__())
+            await on_result(request, {"usage": {"prompt_tokens": 1}}, None)
+
+        async def capacity(self) -> CapacitySignal:
+            return CapacitySignal(count=1)
+
+    async def fail_sync_completed_request_tasks(_job, _completed_request_tasks):
+        sync_started.set()
+        raise RuntimeError("sync boom")
+
+    driver._engine = _EarlyReturnEngine()
+    monkeypatch.setattr(
+        driver,
+        "_sync_completed_request_tasks",
+        fail_sync_completed_request_tasks,
+    )
+
+    def record_loop_error(_loop, context):
+        loop_errors.append(context)
+
+    loop.set_exception_handler(record_loop_error)
+    try:
+        with pytest.raises(BatchJobError, match="RuntimeError: sync boom"):
+            await driver.execute_worker(job.job_id)
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(original_exception_handler)
+
+    assert sync_started.is_set()
+    assert loop_errors == []
+
+
+@pytest.mark.asyncio
 async def test_execute_worker_stats_fallback_preserves_failed_count(monkeypatch):
     job = _make_job(total=3)
     driver, _ = _driver(job, capacity=2, fail_indices={1})

@@ -1699,15 +1699,31 @@ class BaseJobDriver:
                 opts=job.spec.opts,
             )  # type: ignore[call-arg]
 
+        sync_error: Optional[BatchJobError] = None
+
+        def _fail_pending_round(exc: Exception) -> None:
+            nonlocal sync_error
+            if sync_error is None:
+                sync_error = self._make_failure_error(exc, job=job)
+            round_drained.set()
+
+        def _raise_sync_error() -> None:
+            if sync_error is not None:
+                raise sync_error
+
         async def feed():
             nonlocal job, start_index, pending_in_round, reconciled_completed
             read_timeout = self._request_timeout_seconds(job)
             # The loop is necessary in cases of job driver lock a request but unable to process it (complete or fail), e.g., server crash.
             while start_index >= 0:
+                # Stop before starting another pass once completion sync has failed.
+                _raise_sync_error()
                 dispatched_in_pass = False
                 async for request_input in storage.read_job_next_request(
                     job, start_index
                 ):
+                    # Stop dispatching more requests from the current pass after a sync failure.
+                    _raise_sync_error()
                     # Mirror the serial worker: before pulling the next request
                     # into dispatch, observe the latest persisted job state so
                     # cancel / expire / restart stop future scheduling promptly.
@@ -1751,7 +1767,11 @@ class BaseJobDriver:
                         read_timeout=read_timeout,
                     )
 
+                # Avoid waiting on a drain that has already failed and been signaled.
+                _raise_sync_error()
                 await round_drained.wait()
+                # Wakeups caused by sync failure must surface before any further progress checks.
+                _raise_sync_error()
                 reloaded_job = await self._progress_manager.get_job(job_id)
                 if reloaded_job is None:
                     raise RuntimeError(f"Job metadata missing for {job_id}")
@@ -1786,23 +1806,26 @@ class BaseJobDriver:
                 if pending_in_round == 0:
                     round_drained.set()
 
-            while True:
-                request_result = await completed_request_ids.get()
-                if request_result is None:
-                    return
-
-                batch = [request_result]
+            try:
                 while True:
-                    try:
-                        next_request_result = completed_request_ids.get_nowait()
-                    except asyncio.QueueEmpty:
-                        break
-                    if next_request_result is None:
-                        await sync_batch(batch)
+                    request_result = await completed_request_ids.get()
+                    if request_result is None:
                         return
-                    batch.append(next_request_result)
 
-                await sync_batch(batch)
+                    batch = [request_result]
+                    while True:
+                        try:
+                            next_request_result = completed_request_ids.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                        if next_request_result is None:
+                            await sync_batch(batch)
+                            return
+                        batch.append(next_request_result)
+
+                    await sync_batch(batch)
+            except Exception as exc:
+                _fail_pending_round(exc)
 
         async def on_result(
             request: InferenceRequest,
@@ -1920,6 +1943,8 @@ class BaseJobDriver:
                     final=True,
                 )
 
+        # Surface sync failures even if the feeder is no longer being advanced.
+        _raise_sync_error()
         reloaded_job = await self._progress_manager.get_job(job_id)
         if reloaded_job is None:
             raise RuntimeError(f"Job metadata missing for {job_id}")
