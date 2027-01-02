@@ -193,7 +193,8 @@ var _ = Describe("Gateway PD request body integrity", Label("gateway", "integrat
 				`"transfer_id":` + raw(prefillBodies[0], "kv_transfer_params.transfer_id") + `}`))
 		transferID := gjson.GetBytes(prefillBodies[0], "kv_transfer_params.transfer_id").String()
 		Expect(transferID).To(HavePrefix(fixture.requestID + "-"))
-		Expect(prefill.receivedRequestIDs()).To(Equal([]string{transferID}), "vLLM before v0.36.0 pairs the legs by X-Request-Id")
+		Expect(prefill.receivedRequestIDs()).To(Equal([]string{transferID}),
+			"vLLM before v0.36.0 pairs the legs by X-Request-Id")
 		expectHeader(findRequestBodyResponse(fixture.stream.responses()).GetHeaderMutation().GetSetHeaders(),
 			"X-Request-Id", transferID)
 
