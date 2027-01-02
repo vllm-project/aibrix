@@ -13,17 +13,22 @@
 # limitations under the License.
 import asyncio
 from pathlib import Path
-from typing import Any, List
+from typing import Any, List, Optional
 
 import pytest
 from huggingface_hub import HfApi
 
+from aibrix import envs
 from aibrix.config import DOWNLOAD_CACHE_DIR
 from aibrix.downloader.entity import RemoteSource
 from aibrix.downloader.huggingface import HuggingFaceDownloader
 from aibrix.openapi import model as model_module
 from aibrix.openapi.model import ModelManager
-from aibrix.openapi.protocol import DownloadModelRequest, ModelStatusCard
+from aibrix.openapi.protocol import (
+    DownloadModelRequest,
+    ErrorResponse,
+    ModelStatusCard,
+)
 
 MODEL_URI = "org/model"
 NESTED_FILES = ["config.json", "LLM/config.json", "a/b/weights.safetensors"]
@@ -45,7 +50,8 @@ class RecordingProcess:
 
 
 @pytest.fixture(autouse=True)
-def fake_hf(monkeypatch: pytest.MonkeyPatch):
+def fake_hf(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    monkeypatch.setattr(envs, "DOWNLOADER_LOCAL_DIR", str(tmp_path))
     monkeypatch.setattr(HfApi, "repo_exists", lambda self, *a, **kw: True)
     monkeypatch.setattr(model_module, "Process", RecordingProcess)
     RecordingProcess.instances = []
@@ -114,3 +120,61 @@ def test_complete_nested_download_is_not_restarted(tmp_path: Path):
     assert RecordingProcess.instances == []
     assert card.model_status == "downloaded"
     assert card.source == "huggingface"
+
+
+@pytest.mark.parametrize(
+    "local_dir, model_name",
+    [
+        ("{root}", None),
+        ("{root}", "org/other"),
+        ("{root}/team", None),
+        (None, None),
+    ],
+)
+def test_download_inside_root_is_started(
+    tmp_path: Path, local_dir: Optional[str], model_name: Optional[str]
+):
+    request = DownloadModelRequest(
+        model_uri=MODEL_URI,
+        local_dir=local_dir and local_dir.format(root=tmp_path),
+        model_name=model_name,
+    )
+    assert isinstance(
+        asyncio.run(ModelManager.model_download(request)), ModelStatusCard
+    )
+    assert len(RecordingProcess.instances) == 1
+
+
+@pytest.mark.parametrize(
+    "local_dir, model_name",
+    [
+        ("{root}/..", None),
+        ("{root}-other", None),
+        ("/", None),
+        ("{root}/link", None),
+        ("{root}", "../outside"),
+        ("{root}", "/outside"),
+        ("{root}", "link/model"),
+        ("{root}/team", "../other-team/model"),
+        ("{root}", "."),
+    ],
+)
+def test_download_outside_root_is_refused(
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    local_dir: str,
+    model_name: Optional[str],
+):
+    tmp_path.joinpath("link").symlink_to(tmp_path_factory.mktemp("outside"))
+    response = asyncio.run(
+        ModelManager.model_download(
+            DownloadModelRequest(
+                model_uri=MODEL_URI,
+                local_dir=local_dir.format(root=tmp_path),
+                model_name=model_name,
+            )
+        )
+    )
+    assert isinstance(response, ErrorResponse)
+    assert response.code == 422
+    assert RecordingProcess.instances == []

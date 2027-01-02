@@ -37,6 +37,20 @@ from aibrix.openapi.protocol import (
 )
 
 
+def _validate_download_path(local_dir: str, model_name_path: str) -> None:
+    """Keep a requested download inside DOWNLOADER_LOCAL_DIR.
+
+    Symlinks are resolved, so a link that leads out of the directory is refused.
+    """
+    root = Path(envs.DOWNLOADER_LOCAL_DIR).resolve()
+    base = Path(local_dir).resolve()
+    if not base.is_relative_to(root):
+        raise InvalidArgumentError("local_dir must be inside DOWNLOADER_LOCAL_DIR")
+    model_path = base.joinpath(model_name_path).resolve()
+    if model_path == base or not model_path.is_relative_to(base):
+        raise InvalidArgumentError("model_name must name a directory inside local_dir")
+
+
 class ModelManager:
     @staticmethod
     async def model_download(
@@ -50,6 +64,7 @@ class ModelManager:
             downloader = get_downloader(
                 model_uri, model_name, download_extra_config, False
             )
+            _validate_download_path(local_dir, downloader.model_name_path)
         except InvalidArgumentError as e:
             return ErrorResponse(
                 message=str(e),
