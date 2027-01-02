@@ -1242,6 +1242,7 @@ def test_activate_applies_model_engine_env_only_to_its_process(monkeypatch, tmp_
         {"PYTHONSTARTUP": "/models/start.py"},
         {"PATH": "/models"},
         {"CUDA_INJECTION64_PATH": "/models/hook.so"},
+        {"OMP_TOOL_LIBRARIES": "/models/hook.so"},
         {"INVALID=NAME": "value"},
         {"OMP_NUM_THREADS": "1\0"},
     ],

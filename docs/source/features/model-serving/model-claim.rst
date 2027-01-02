@@ -329,8 +329,8 @@ The sample claims:
        This field accepts up to 24 entries.
 
        The runtime rejects variables that can load code into the engine: ``PATH``,
-       ``GCONV_PATH``, ``CUDA_INJECTION64_PATH``, names that start with ``LD_``, and
-       most names that start with ``PYTHON``. ``PYTHONHASHSEED`` and
+       ``GCONV_PATH``, ``CUDA_INJECTION64_PATH``, ``OMP_TOOL_LIBRARIES``, names that
+       start with ``LD_``, and most names that start with ``PYTHON``. ``PYTHONHASHSEED`` and
        ``PYTHONUNBUFFERED`` are allowed. Set the others on the pool's container.
 
        Kubernetes rejects the runtime-managed ``ENABLE_KVCACHED``,

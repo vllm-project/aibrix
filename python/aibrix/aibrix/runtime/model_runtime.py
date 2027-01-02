@@ -253,9 +253,11 @@ _RESERVED_ENGINE_ENV_KEYS = frozenset(
     }
 )
 
-# These make the dynamic loader or the Python interpreter load code from a path
-# in the value. PYTHON variables that only tune the interpreter stay allowed.
-_CODE_LOADING_ENV_KEYS = frozenset({"PATH", "GCONV_PATH", "CUDA_INJECTION64_PATH"})
+# These make the dynamic loader, a library or the Python interpreter load code
+# from a path in the value. PYTHON variables that only tune the interpreter stay allowed.
+_CODE_LOADING_ENV_KEYS = frozenset(
+    {"PATH", "GCONV_PATH", "CUDA_INJECTION64_PATH", "OMP_TOOL_LIBRARIES"}
+)
 _CODE_LOADING_ENV_PREFIXES = ("LD_", "PYTHON")
 _ALLOWED_PYTHON_ENV_KEYS = frozenset(
     {

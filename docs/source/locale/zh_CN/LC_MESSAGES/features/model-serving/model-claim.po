@@ -634,12 +634,12 @@ msgstr ""
 #: ../../source/features/model-serving/model-claim.rst:331
 msgid ""
 "The runtime rejects variables that can load code into the engine: "
-"``PATH``, ``GCONV_PATH``, ``CUDA_INJECTION64_PATH``, names that start with "
-"``LD_``, and most names that start with ``PYTHON``. ``PYTHONHASHSEED`` and "
+"``PATH``, ``GCONV_PATH``, ``CUDA_INJECTION64_PATH``, ``OMP_TOOL_LIBRARIES``, "
+"names that start with ``LD_``, and most names that start with ``PYTHON``. ``PYTHONHASHSEED`` and "
 "``PYTHONUNBUFFERED`` are allowed. Set the others on the pool's container."
 msgstr ""
 "Runtime 拒绝可以把代码加载到引擎中的变量：``PATH``、``GCONV_PATH``、``CUDA_INJECTION64_PATH``、"
-"以 ``LD_`` 开头的变量，以及大多数以 ``PYTHON`` 开头的变量。``PYTHONHASHSEED`` 和 "
+"``OMP_TOOL_LIBRARIES``、以 ``LD_`` 开头的变量，以及大多数以 ``PYTHON`` 开头的变量。``PYTHONHASHSEED`` 和 "
 "``PYTHONUNBUFFERED`` 可以使用。其他变量请在资源池的容器上设置。"
 
 #: ../../source/features/model-serving/model-claim.rst:324
