@@ -35,7 +35,7 @@ V = TypeVar("V")
 
 logger = getLogger(__name__)
 
-MAX_TOTAL_SLOTS = 65536
+MAX_TOTAL_SLOTS = 1 << 20
 
 
 @dataclass
@@ -278,16 +278,21 @@ class BasePlacement(Placement[K, V]):
 
             temp_total_slots = len(temp_slots)
 
-            if self.slots != temp_slots:
+            needs_reconnect = any(
+                member.conn is None for member in self.members
+            )
+
+            if self.slots != temp_slots or needs_reconnect:
                 if self.conn_feature is not None:
                     logger.info("Cluster members changed, updating...")
 
                 members = {m.hashable_meta: m for m in self.members}
                 num_established_members = 0
                 for mem in temp_members:
-                    if mem.hashable_meta in members:
+                    existing = members.get(mem.hashable_meta)
+                    if existing is not None and existing.conn is not None:
                         # reuse existing connection
-                        mem.conn = members[mem.hashable_meta].conn
+                        mem.conn = existing.conn
                     else:
                         try:
                             mem.conn = Connector.create(

@@ -477,3 +477,73 @@ def test_background_refresh_survives_malformed_metadata(
         if redis_client is not None:
             redis_client.delete(redis_key)
             redis_client.close()
+
+
+def test_slot_range_above_65536_is_accepted():
+    placement = Placement.create(config=PLACEMENT_CONFIG)
+    data = {
+        "nodes": [
+            {
+                "addr": "10.0.0.1",
+                "port": 8000,
+                "slots": [{"start": 0, "end": 70000}],
+            }
+        ]
+    }
+    status = placement.construct_cluster(json.dumps(data))
+    assert status.is_ok()
+    assert len(placement.slots) == 70001
+
+
+def _placement_with_recoverable_b(simple_cluster_data, monkeypatch):
+    original_create = Connector.create
+    fail_b = {"enabled": True}
+
+    def _create(config, **kwargs):
+        if kwargs["addr"] == "10.0.0.2" and fail_b["enabled"]:
+            raise AssertionError("Invalid host_addr")
+        return original_create(config, **kwargs)
+
+    monkeypatch.setattr(
+        "aibrix_kvcache.l2.placement.placement.Connector.create",
+        staticmethod(_create),
+    )
+    placement = Placement.create(config=PLACEMENT_CONFIG)
+    assert placement.construct_cluster(json.dumps(simple_cluster_data)).is_ok()
+    assert placement.members[0].conn is not None
+    assert placement.members[1].conn is None
+    return placement, fail_b
+
+
+def test_refresh_retries_failed_connector_when_metadata_unchanged(
+    simple_cluster_data, monkeypatch
+):
+    placement, fail_b = _placement_with_recoverable_b(
+        simple_cluster_data, monkeypatch
+    )
+    conn_a = placement.members[0].conn
+
+    fail_b["enabled"] = False
+    status = placement.construct_cluster(json.dumps(simple_cluster_data))
+
+    assert status.is_ok()
+    assert placement.members[0].conn is conn_a
+    assert placement.members[1].conn is not None
+    assert placement.members[1].meta["addr"] == "10.0.0.2"
+
+
+def test_refresh_reconnects_recovered_member_when_cluster_shrinks(
+    simple_cluster_data, monkeypatch
+):
+    placement, fail_b = _placement_with_recoverable_b(
+        simple_cluster_data, monkeypatch
+    )
+
+    fail_b["enabled"] = False
+    data = {"nodes": [simple_cluster_data["nodes"][1]]}
+    status = placement.construct_cluster(json.dumps(data))
+
+    assert status.is_ok()
+    assert len(placement.members) == 1
+    assert placement.members[0].meta["addr"] == "10.0.0.2"
+    assert placement.members[0].conn is not None
