@@ -594,13 +594,15 @@ func populateGatewayObservedFields(obs *perfObservation, in *CompletionInput, ct
 			return
 		}
 	}
-	if !obs.ArrivalTime.IsZero() && !in.FirstGeneratedOutputTime.IsZero() {
-		if ttftMs := in.FirstGeneratedOutputTime.Sub(obs.ArrivalTime).Seconds() * 1000.0; ttftMs >= 0 {
+	// Match the replica concurrency snapshot at dispatch. For disaggregated
+	// requests, DispatchOrigin starts at prefill so TTFT includes both legs.
+	if !obs.DispatchOrigin.IsZero() && !in.FirstGeneratedOutputTime.IsZero() {
+		if ttftMs := in.FirstGeneratedOutputTime.Sub(obs.DispatchOrigin).Seconds() * 1000.0; ttftMs >= 0 {
 			obs.GatewayObservedTTFTMs = NewOptionalFloat64(ttftMs)
 		}
 	}
-	if !obs.ArrivalTime.IsZero() && !in.FirstVisibleContentTime.IsZero() {
-		if visMs := in.FirstVisibleContentTime.Sub(obs.ArrivalTime).Seconds() * 1000.0; visMs >= 0 {
+	if !obs.DispatchOrigin.IsZero() && !in.FirstVisibleContentTime.IsZero() {
+		if visMs := in.FirstVisibleContentTime.Sub(obs.DispatchOrigin).Seconds() * 1000.0; visMs >= 0 {
 			obs.GatewayObservedVisibleTTFTMs = NewOptionalFloat64(visMs)
 		}
 	}

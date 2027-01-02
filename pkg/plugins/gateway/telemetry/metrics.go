@@ -156,7 +156,7 @@ func newPerfMetrics(reg prometheus.Registerer) *perfMetrics {
 		}, l5Labels),
 		ttftMs: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "aibrix_perf_ttft_ms",
-			Help:    "Time to first token in milliseconds for successful generative requests. Gateway observations start at ingress. Engine-native values use engine timing.",
+			Help:    "Time to first token in milliseconds for successful generative requests. Gateway observations start at dispatch (prefill start for disaggregated requests). Engine-native values use engine timing.",
 			Buckets: ttftBucketsMs,
 		}, l5SourceLabels),
 		tpotMs: prometheus.NewHistogramVec(prometheus.HistogramOpts{

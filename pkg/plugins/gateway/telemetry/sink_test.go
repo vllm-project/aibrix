@@ -274,7 +274,7 @@ func TestPerformanceCollector_GatewayObservedAndConcurrencyAndPaired(t *testing.
 
 	// 1. Streaming gateway_observed fallback (no engine_native):
 	//    ingress at t0-20ms, dispatch at t0, first output at t0+80ms, visible at t0+110ms, last output at t0+280ms, 11 output tokens.
-	//    TTFT = 100ms, VisibleTTFT = 130ms, Gen = 200ms, TPOT = 200 / (11-1) = 20ms.
+	//    TTFT = 80ms, VisibleTTFT = 110ms, Gen = 200ms, TPOT = 200 / (11-1) = 20ms.
 	//    FirstTokenSnapshot otherRunning=5, EndSnapshot otherRunning=7 => midpoint total = 0.5*(5+7)+1 = 7.0 (bucket "5-8").
 	snapCache.approxRunning[podKey] = 8 // EndSnapshot: 8-1 = 7 other running
 	pc.now = func() time.Time { return t0.Add(300 * time.Millisecond) }
@@ -312,7 +312,7 @@ func TestPerformanceCollector_GatewayObservedAndConcurrencyAndPaired(t *testing.
 	require.Equal(t, uint64(1), histogramCountForLabels(t, reg, "aibrix_perf_ttft_ms", map[string]string{
 		"model": "m1", "source": sourceGatewayObserved, "serving_config": "tp2", "gpu_type": "nvidia-l4",
 	}))
-	require.InDelta(t, 100.0, histogramSumForLabels(t, reg, "aibrix_perf_ttft_ms", map[string]string{
+	require.InDelta(t, 80.0, histogramSumForLabels(t, reg, "aibrix_perf_ttft_ms", map[string]string{
 		"model": "m1", "source": sourceGatewayObserved,
 	}), 1e-6)
 	require.InDelta(t, 20.0, histogramSumForLabels(t, reg, "aibrix_perf_tpot_ms", map[string]string{
@@ -320,7 +320,7 @@ func TestPerformanceCollector_GatewayObservedAndConcurrencyAndPaired(t *testing.
 	}), 1e-6)
 
 	// Graph 4 concurrency counters (L5 + source + concurrency_bucket, NO lora_adapter).
-	require.InDelta(t, 100.0, counterValue(t, reg, "aibrix_perf_concurrency_ttft_ms_sum", map[string]string{
+	require.InDelta(t, 80.0, counterValue(t, reg, "aibrix_perf_concurrency_ttft_ms_sum", map[string]string{
 		"model": "m1", "source": sourceGatewayObserved, "concurrency_bucket": "5-8",
 	}), 1e-6)
 	require.InDelta(t, 1.0, counterValue(t, reg, "aibrix_perf_concurrency_ttft_count", map[string]string{
@@ -360,9 +360,9 @@ func TestPerformanceCollector_GatewayObservedAndConcurrencyAndPaired(t *testing.
 	require.Equal(t, rctx1.RoutingStartTime, rec.RequestArrivalTime)
 	require.Equal(t, t0, rec.RequestDispatchTime)
 	require.InDelta(t, 320.0, rec.GatewayE2EMs.Value, 1e-6)
-	require.InDelta(t, 100.0, rec.TTFTMs.Value, 1e-6)
+	require.InDelta(t, 80.0, rec.TTFTMs.Value, 1e-6)
 	require.True(t, rec.VisibleTTFTMs.Valid)
-	require.InDelta(t, 130.0, rec.VisibleTTFTMs.Value, 1e-6)
+	require.InDelta(t, 110.0, rec.VisibleTTFTMs.Value, 1e-6)
 	require.True(t, rec.TPOTMs.Valid)
 	require.InDelta(t, 20.0, rec.TPOTMs.Value, 1e-6)
 	require.True(t, rec.GenerationTimeMs.Valid)
@@ -493,7 +493,7 @@ func TestPerformanceCollector_GatewayObservedAndConcurrencyAndPaired(t *testing.
 		"model": "m-short", "field": "tpot", "source": sourceGatewayObserved, "status": "ineligible",
 	}), 1e-6)
 
-	// 4. Disaggregated PD: gateway-observed TTFT includes routing before prefill,
+	// 4. Disaggregated PD: gateway-observed TTFT starts at prefill dispatch,
 	//    while decode-side engine_native TPOT takes precedence over gateway_observed TPOT.
 	decodePod := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -537,9 +537,9 @@ func TestPerformanceCollector_GatewayObservedAndConcurrencyAndPaired(t *testing.
 			HasMeanITLMs:          true,
 		},
 	})
-	// End-to-end PD TTFT includes 40 ms of routing and 120 ms from prefill start.
+	// Prefill starts 40 ms after ingress and 90 ms before decode dispatch.
 	require.Equal(t, uint64(0), histogramCountForLabels(t, reg, "aibrix_perf_ttft_ms", map[string]string{"model": "m-pd", "source": sourceEngineNative}))
-	require.InDelta(t, 160.0, histogramSumForLabels(t, reg, "aibrix_perf_ttft_ms", map[string]string{
+	require.InDelta(t, 120.0, histogramSumForLabels(t, reg, "aibrix_perf_ttft_ms", map[string]string{
 		"model": "m-pd", "source": sourceGatewayObserved, "deployment_mode": "disaggregated",
 	}), 1e-6)
 	// Decode-side engine_native TPOT emitted; gateway_observed TPOT skipped when pairedValidationMode=false.
@@ -624,6 +624,7 @@ func TestPerformanceCollector_EngineNativeAutoSkipAndPairedValidationMode(t *tes
 	defer pcPaired.Close()
 	pcPaired.now = func() time.Time { return t0.Add(300 * time.Millisecond) }
 
+	rctx.RoutingStartTime = t0.Add(-20 * time.Millisecond)
 	pcPaired.RecordCompletion(CompletionInput{
 		RouterCtx:                rctx,
 		Model:                    "m1",
@@ -662,6 +663,7 @@ func TestPerformanceCollector_EngineNativeAutoSkipAndPairedValidationMode(t *tes
 	require.InDelta(t, 25.0, recs[0].TTFTMs.Value, 1e-6)
 	require.InDelta(t, 19.8, recs[0].TPOTMs.Value, 1e-6)
 	require.InDelta(t, 30.0, recs[0].GatewayObservedTTFTMs.Value, 1e-6)
+	require.InDelta(t, 320.0, recs[0].GatewayE2EMs.Value, 1e-6)
 	require.InDelta(t, 20.0, recs[0].GatewayObservedTPOTMs.Value, 1e-6)
 	require.InDelta(t, 227.0, recs[0].EngineE2EMs.Value, 1e-6)
 }
