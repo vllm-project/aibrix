@@ -436,9 +436,31 @@ func filterReadyPods(pods []*v1.Pod) (ready []*v1.Pod, notReady []*v1.Pod) {
 	return
 }
 
+// podMatchesTemplateHash reports whether the pod runs the template with the
+// given hash. A pod with an unfinished in-place update is mid-change toward its
+// target, so it does not match any template until the update completes, even
+// when its hash label equals the current template, e.g. after the template was
+// reverted during the update.
+func podMatchesTemplateHash(pod *v1.Pod, templateHash string) bool {
+	if pod.Labels[constants.RoleTemplateHashLabelKey] != templateHash {
+		return false
+	}
+	_, inPlacePending := pod.Annotations[constants.RoleInPlaceUpdateTargetHashAnnotationKey]
+	return !inPlacePending
+}
+
+// hasAbandonedInPlaceUpdate reports whether the pod was patched in place toward
+// a template that is no longer current, e.g. because the template was reverted
+// before the update finished. Such a pod has to be brought back to the current
+// template whatever the rollout step, since it is already disrupted.
+func hasAbandonedInPlaceUpdate(pod *v1.Pod, templateHash string) bool {
+	target, ok := pod.Annotations[constants.RoleInPlaceUpdateTargetHashAnnotationKey]
+	return ok && target != templateHash
+}
+
 func filterUpdatedPods(pods []*v1.Pod, templateHash string) (updated []*v1.Pod, outdated []*v1.Pod) {
 	for i := range pods {
-		if pods[i].Labels[constants.RoleTemplateHashLabelKey] == templateHash {
+		if podMatchesTemplateHash(pods[i], templateHash) {
 			updated = append(updated, pods[i])
 		} else {
 			outdated = append(outdated, pods[i])

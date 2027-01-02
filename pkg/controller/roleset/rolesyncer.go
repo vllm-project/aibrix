@@ -166,7 +166,7 @@ func (s *StatefulRoleSyncer) updatedSlotNum(role *orchestrationv1alpha1.RoleSpec
 		// Consider the slot updated if it contains any Pod with the new version
 		hasNewVersion := false
 		for _, pod := range slots[i] {
-			if pod.Labels[constants.RoleTemplateHashLabelKey] == currentHash {
+			if podMatchesTemplateHash(pod, currentHash) {
 				hasNewVersion = true
 				break
 			}
@@ -203,7 +203,7 @@ func (s *StatefulRoleSyncer) Rollout(ctx context.Context, roleSet *orchestration
 		if len(slots[i]) != 1 {
 			continue
 		}
-		if slots[i][0].Labels[constants.RoleTemplateHashLabelKey] != roleTemplateHash {
+		if !podMatchesTemplateHash(slots[i][0], roleTemplateHash) {
 			outdatedPods = append(outdatedPods, slots[i][0])
 		}
 	}
@@ -224,7 +224,7 @@ func (s *StatefulRoleSyncer) Rollout(ctx context.Context, roleSet *orchestration
 			// wait for scale to handle this slot
 			continue
 		}
-		if slots[i][0].Labels[constants.RoleTemplateHashLabelKey] == roleTemplateHash {
+		if podMatchesTemplateHash(slots[i][0], roleTemplateHash) {
 			continue
 		}
 		if !podutil.IsPodReady(slots[i][0]) {
@@ -290,7 +290,7 @@ func (s *StatefulRoleSyncer) RolloutByStep(ctx context.Context, roleSet *orchest
 	if strategy == orchestrationv1alpha1.InPlaceIfPossibleRoleUpdateStrategyType {
 		var outdatedPods []*v1.Pod
 		for i := range slots {
-			if len(slots[i]) == 1 && slots[i][0].Labels[constants.RoleTemplateHashLabelKey] != roleTemplateHash {
+			if len(slots[i]) == 1 && !podMatchesTemplateHash(slots[i][0], roleTemplateHash) {
 				outdatedPods = append(outdatedPods, slots[i][0])
 			}
 		}
@@ -310,7 +310,7 @@ func (s *StatefulRoleSyncer) RolloutByStep(ctx context.Context, roleSet *orchest
 			// wait for scale to handle this slot
 			continue
 		}
-		if slots[i][0].Labels[constants.RoleTemplateHashLabelKey] == roleTemplateHash {
+		if podMatchesTemplateHash(slots[i][0], roleTemplateHash) {
 			continue
 		}
 		if !podutil.IsPodReady(slots[i][0]) {
@@ -868,7 +868,9 @@ func (s *StatelessRoleSyncer) RolloutByStep(ctx context.Context, roleSet *orches
 	roleTemplateHash := s.computeHashFunc(&role.Template, nil)
 	updated, outdated := filterUpdatedPods(activePods, roleTemplateHash)
 	klog.Infof("[StatelessRoleSyncer.RolloutByStep] Step %d: roleset %s/%s role %s updated %d, outdated %d, expectedReplicas %d, expectedUpdatedReplicas %d, hash %s", currentStep, roleSet.Namespace, roleSet.Name, role.Name, len(updated), len(outdated), expectedReplicas, expectedUpdatedReplicas, roleTemplateHash)
-	if int32(len(updated)) >= expectedUpdatedReplicas {
+	// A pod still mid in-place update (e.g. one brought back after its template
+	// was reverted) has to be settled even once the step's target is met.
+	if int32(len(updated)) >= expectedUpdatedReplicas && !anyInPlaceUpdatePending(outdated) {
 		return controllerdrain.Result{}, nil
 	}
 
@@ -924,10 +926,19 @@ func (s *StatelessRoleSyncer) RolloutByStep(ctx context.Context, roleSet *orches
 	return result, nil
 }
 
+func anyInPlaceUpdatePending(pods []*v1.Pod) bool {
+	for _, pod := range pods {
+		if _, ok := pod.Annotations[constants.RoleInPlaceUpdateTargetHashAnnotationKey]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func selectInPlaceOutdatedPodsForStep(outdated []*v1.Pod, roleTemplateHash string, remaining int32) []*v1.Pod {
 	var selected []*v1.Pod
 	for _, pod := range outdated {
-		if pod.Annotations[constants.RoleInPlaceUpdateTargetHashAnnotationKey] == roleTemplateHash {
+		if pod.Annotations[constants.RoleInPlaceUpdateTargetHashAnnotationKey] == roleTemplateHash || hasAbandonedInPlaceUpdate(pod, roleTemplateHash) {
 			selected = append(selected, pod)
 			continue
 		}
