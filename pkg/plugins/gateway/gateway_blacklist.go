@@ -35,8 +35,7 @@ import (
 
 // Server-side glue for the pod blacklist. The breaker and its background
 // sweeps live in the blacklist package; what stays here is what needs the
-// Server's own state: the cache, the running-request totals and the
-// PodLifecycleListener registration.
+// Server's own state: the cache and the PodLifecycleListener registration.
 
 // startBlacklistSweeps starts the blacklist's background goroutines: pruning
 // of untouched entries, the load-outlier sweep and the proactive probe sweep.
@@ -131,17 +130,6 @@ func (s *Server) recordPodResponse(st *processState) {
 	s.podBlacklist.RecordResponse(st.routerCtx.TargetPod(), code)
 }
 
-// getGlobalRunningRequestsByPod is the approximate cross-gateway running-request
-// count of pod, read from memory only; 0 when the cache keeps no such count for it.
-func (s *Server) getGlobalRunningRequestsByPod(pod *v1.Pod) float64 {
-	provider, ok := s.cache.(cache.PodApproxRunningRequestsProvider)
-	if !ok || pod == nil {
-		return 0
-	}
-	count, _ := provider.GetPodRunningRequestsApprox(pod)
-	return float64(count)
-}
-
 // podEngineTotal is the engine's own reported queue depth (num_requests_running +
 // num_requests_waiting) for pod, summed over every model the pod serves. A missing
 // metric reads as 0.
@@ -162,9 +150,7 @@ func (s *Server) podEngineTotal(pod *v1.Pod) float64 {
 }
 
 // logPodUnBlacklisted logs a pod's load-outlier un-blacklist transition together with
-// the approximate cross-gateway running-request count and the engine's running+waiting
-// queue depth, so an operator investigating why a pod tripped and recovered doesn't have
-// to separately correlate them.
+// the engine's running+waiting queue depth from the metrics cache, the load the sweep judges.
 func (s *Server) logPodUnBlacklisted(pod *v1.Pod) {
 	if pod == nil {
 		return
@@ -172,9 +158,7 @@ func (s *Server) logPodUnBlacklisted(pod *v1.Pod) {
 	const msg = "pod un-blacklisted: running+waiting request count has converged back to normal range"
 	// Same pod/addr/model fields as the matching "blacklisted" line, so the two can be joined.
 	fields := blacklist.PodLogFields(pod)
-	klog.InfoS(msg, append(fields,
-		"gateway_total", s.getGlobalRunningRequestsByPod(pod),
-		"engine_total", s.podEngineTotal(pod))...)
+	klog.InfoS(msg, append(fields, "engine_total", s.podEngineTotal(pod))...)
 }
 
 // allBlacklistedLogInterval is the minimum gap between "every ready pod is blacklisted"

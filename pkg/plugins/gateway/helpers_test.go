@@ -158,14 +158,6 @@ func (m *MockCache) GetPodRunningRequests(podName string, podNamespace string) (
 	return args.Get(0).(int64), args.Error(1)
 }
 
-func (m *MockCache) GetPodRunningRequestsApprox(pod *v1.Pod) (int64, bool) {
-	if !m.hasExpectation("GetPodRunningRequestsApprox") {
-		return 0, false
-	}
-	args := m.Called(pod)
-	return args.Get(0).(int64), args.Bool(1)
-}
-
 // AdmitPodRunningRequest defaults to admitting and counting (true, true, nil) without an
 // expectation, mirroring GetPodRunningRequests's harmless-zero-value default -- most tests
 // exercising other behavior don't care about the inflight cap at all.

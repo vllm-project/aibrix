@@ -104,9 +104,9 @@ func (b *PodBlacklist) metricSweepPods(list types.PodList) []*v1.Pod {
 // deep from repeated preemption or GPU contention while the gateway still
 // sees only a handful of concurrently open calls to it.
 //
-// A pod leaves exclusion the moment a later tick finds it back within
-// range: unlike the probe sweep's backoff in pod_blacklist.go, there is none
-// here -- the periodic recheck IS the recovery signal.
+// A pod leaves exclusion on the first tick that finds it under half of either
+// threshold: unlike the probe sweep's backoff in pod_blacklist.go, there is
+// none here -- the periodic recheck IS the recovery signal.
 func (b *PodBlacklist) StartLoadOutlierSweep(src PodSource, depth QueueDepthFunc, onRecovered func(*v1.Pod), stopCh <-chan struct{}) {
 	if !Enabled {
 		return
@@ -241,14 +241,19 @@ func (b *PodBlacklist) sweepLoadOutliers(src PodSource, depth QueueDepthFunc, on
 		for i := range pods {
 			mean, stddev := stats.without(loads[i])
 			gap := loads[i] - mean
+			// Staying excluded takes half of each threshold, so a pod near the bar does not flap.
+			stdDevs, minGap := loadOutlierStdDevThreshold, loadOutlierMinGap
+			if b.isLoadExcluded(pods[i]) {
+				stdDevs, minGap = stdDevs/2, minGap/2
+			}
 			// Both conditions must hold -- see loadOutlierMinGap for why
 			// the stddev-scaled threshold alone is unreliable at small
 			// replica counts and against tied peers.
-			outlier := gap > loadOutlierStdDevThreshold*stddev && gap >= loadOutlierMinGap
+			outlier := gap > stdDevs*stddev && gap >= minGap
 			mark(pods[i], outlier)
 			if outlier {
 				klog.InfoS("pod flagged as a load outlier: running+waiting request count is a statistical outlier among its replicas",
-					"pod", pods[i].Name, "model", model, "load", loads[i], "peer_mean", mean, "peer_stddev", stddev, "gap", gap, "min_gap", loadOutlierMinGap)
+					"pod", pods[i].Name, "model", model, "load", loads[i], "peer_mean", mean, "peer_stddev", stddev, "gap", gap, "min_gap", minGap)
 			}
 		}
 	}

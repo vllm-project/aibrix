@@ -870,6 +870,21 @@ func (b *PodBlacklist) BlacklistReasons(pods []*v1.Pod) []string {
 	return reasons
 }
 
+// isLoadExcluded reports whether pod, not one it replaced under the same name, is load-excluded.
+func (b *PodBlacklist) isLoadExcluded(pod *v1.Pod) bool {
+	v, ok := b.pods.Load(PodKey(pod))
+	if !ok {
+		return false
+	}
+	state, ok := v.(*podFailureState)
+	if !ok {
+		return false
+	}
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	return state.uid == string(pod.UID) && state.loadExcluded
+}
+
 // SetLoadExcluded toggles load-outlier exclusion. Separate from the open/closed
 // breaker: the next sweep is the recovery check. Clearing a never-excluded
 // pod does not create a map entry. A pod the sweep does not score (loadScored),

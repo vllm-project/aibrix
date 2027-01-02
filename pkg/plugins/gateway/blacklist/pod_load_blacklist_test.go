@@ -128,6 +128,58 @@ func TestSweepLoadOutliers_RecoveryCallbackIsOptional(t *testing.T) {
 	assert.False(t, b.IsBlacklisted(pod3))
 }
 
+// A flagged pod is held to half of both thresholds, so one hovering at the bar does not flap.
+func TestSweepLoadOutliers_ReadmitsUnderHalfEitherThreshold(t *testing.T) {
+	// Peers at 20/20 have no spread, so the min gap decides. Peers at 100/140 have a
+	// mean of 120 and a stddev of 20, so the stddev threshold decides.
+	tied, spread := [2]float64{20, 20}, [2]float64{100, 140}
+	for _, tc := range []struct {
+		name    string
+		peers   [2]float64
+		flagged bool
+		load    float64
+		want    bool
+	}{
+		{"unflagged, under the min gap", tied, false, 35, false},
+		{"flagged, under the min gap", tied, true, 35, true},
+		{"flagged, at half the min gap", tied, true, 28, true},
+		{"flagged, under half the min gap", tied, true, 27, false},
+		{"unflagged, under two stddevs", spread, false, 141, false},
+		{"flagged, over one stddev", spread, true, 141, true},
+		{"flagged, within one stddev", spread, true, 140, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var b PodBlacklist
+			pod1, pod2, pod3 := blacklistTestPod("1"), blacklistTestPod("2"), blacklistTestPod("3")
+			src := fakePods{"test-model": {pod1, pod2, pod3}}
+			loads := loadTable{"test-model/1": tc.peers[0], "test-model/2": tc.peers[1]}
+			if tc.flagged {
+				loads["test-model/3"] = 1000
+				b.sweepLoadOutliers(src, loads.depth, nil)
+				require.True(t, b.IsBlacklisted(pod3))
+			}
+			loads["test-model/3"] = tc.load
+
+			// Twice: a pod that is held keeps the same bar on later ticks.
+			b.sweepLoadOutliers(src, loads.depth, nil)
+			b.sweepLoadOutliers(src, loads.depth, nil)
+
+			assert.Equal(t, tc.want, b.IsBlacklisted(pod3))
+		})
+	}
+}
+
+func TestSweepLoadOutliers_RecreatedPodNeedsTheFullThresholds(t *testing.T) {
+	var b PodBlacklist
+	oldPod, newPod := blacklistTestPodWithUID("3", "uid-old"), blacklistTestPodWithUID("3", "uid-new")
+	b.SetLoadExcluded(oldPod, true)
+	src := fakePods{"test-model": {blacklistTestPod("1"), blacklistTestPod("2"), newPod}}
+
+	b.sweepLoadOutliers(src, loadTable{"test-model/1": 20, "test-model/2": 20, "test-model/3": 30}.depth, nil)
+
+	assert.False(t, b.IsBlacklisted(newPod))
+}
+
 // A pod with no measurement (just scaled out, or its scrape is failing) is not idle. Read as
 // load 0 it would be the baseline the one pod that is serving the traffic is scored against:
 // [20, 0, 0, 0] flags the busy one, and its traffic, and its prefix cache, would move to

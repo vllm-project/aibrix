@@ -118,19 +118,17 @@ func TestLogPodUnBlacklisted_NilPodIsHarmless(t *testing.T) {
 	server := &Server{cache: new(MockCache)}
 
 	assert.NotPanics(t, func() { server.logPodUnBlacklisted(nil) })
-	assert.Zero(t, server.getGlobalRunningRequestsByPod(nil))
 	assert.Zero(t, server.podEngineTotal(nil))
 }
 
 // The un-blacklist line has to carry the same pod/addr/model fields as the
 // "blacklisted" line it closes, so the two can be joined on a pod and model, and
-// the gateway-wide and engine totals the pod was judged on.
-func TestLogPodUnBlacklisted_NamesPodAddrModelAndTotals(t *testing.T) {
+// the engine total the pod was judged on.
+func TestLogPodUnBlacklisted_NamesPodAddrModelAndEngineTotal(t *testing.T) {
 	logs := captureKlogOutput(t)
 	pod := blacklistTestPod("3")
 	pod.Labels = map[string]string{constants.ModelLabelName: "test-model", constants.ModelLabelPort: "8000"}
 	mc := new(MockCache)
-	mc.On("GetPodRunningRequestsApprox", pod).Return(int64(4), true)
 	engineQueueMock(mc, pod, []string{"test-model"}, []float64{7}, []float64{3})
 	server := &Server{cache: mc}
 
@@ -140,7 +138,6 @@ func TestLogPodUnBlacklisted_NamesPodAddrModelAndTotals(t *testing.T) {
 	assert.Contains(t, out, `pod="ns/3"`)
 	assert.Contains(t, out, `addr="10.0.0.3:8000"`)
 	assert.Contains(t, out, `model="test-model"`)
-	assert.Contains(t, out, "gateway_total=4")
 	assert.Contains(t, out, "engine_total=10")
 }
 
