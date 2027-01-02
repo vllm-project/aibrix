@@ -1,0 +1,6 @@
+- op: add
+  path: /spec/template/metadata/labels/model.aibrix.ai~1engine
+  value: sglang
+- op: add
+  path: /spec/template/spec/containers/0/command/-
+  value: --enable-metrics
