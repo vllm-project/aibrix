@@ -639,6 +639,7 @@ Configuration reference
    * - ``DOWNLOADER_LOCAL_DIR``
      - ``/tmp/aibrix/models/``
      - Where models are downloaded when a request does not name a directory.
+       A ``local_dir`` in a download request must be inside this directory.
    * - ``DOWNLOADER_NUM_THREADS``
      - ``32``
      - Parallel download threads.

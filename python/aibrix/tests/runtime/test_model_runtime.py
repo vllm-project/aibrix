@@ -1236,6 +1236,12 @@ def test_activate_applies_model_engine_env_only_to_its_process(monkeypatch, tmp_
         {"ENABLE_KVCACHED": "false"},
         {"KVCACHED_AUTOPATCH": "0"},
         {"KVCACHED_IPC_NAME": "other"},
+        {"LD_PRELOAD": "/models/hook.so"},
+        {"LD_LIBRARY_PATH": "/models"},
+        {"PYTHONPATH": "/models"},
+        {"PYTHONSTARTUP": "/models/start.py"},
+        {"PATH": "/models"},
+        {"CUDA_INJECTION64_PATH": "/models/hook.so"},
         {"INVALID=NAME": "value"},
         {"OMP_NUM_THREADS": "1\0"},
     ],
@@ -1255,6 +1261,16 @@ def test_activate_rejects_invalid_model_engine_env(env, monkeypatch):
     )
     assert response.status_code == 400, response.text
     assert not runtime.list_models()
+
+
+def test_activate_accepts_python_env_that_loads_no_code():
+    runtime = make_agent()
+    runtime.activate(
+        model_name="m1",
+        artifact_url="hf://x",
+        engine_config={"env": {"PYTHONHASHSEED": "0", "PYTHONUNBUFFERED": "1"}},
+    )
+    assert [inst.model_name for inst in runtime.list_models()] == ["m1"]
 
 
 def test_a_deactivate_that_waits_does_not_stall_the_other_endpoints():

@@ -253,12 +253,39 @@ _RESERVED_ENGINE_ENV_KEYS = frozenset(
     }
 )
 
+# These make the dynamic loader or the Python interpreter load code from a path
+# in the value. PYTHON variables that only tune the interpreter stay allowed.
+_CODE_LOADING_ENV_KEYS = frozenset({"PATH", "GCONV_PATH", "CUDA_INJECTION64_PATH"})
+_CODE_LOADING_ENV_PREFIXES = ("LD_", "PYTHON")
+_ALLOWED_PYTHON_ENV_KEYS = frozenset(
+    {
+        "PYTHONASYNCIODEBUG",
+        "PYTHONDONTWRITEBYTECODE",
+        "PYTHONFAULTHANDLER",
+        "PYTHONHASHSEED",
+        "PYTHONMALLOC",
+        "PYTHONUNBUFFERED",
+    }
+)
+
+
+def _loads_code(key: str) -> bool:
+    return key in _CODE_LOADING_ENV_KEYS or (
+        key.startswith(_CODE_LOADING_ENV_PREFIXES)
+        and key not in _ALLOWED_PYTHON_ENV_KEYS
+    )
+
 
 def _validate_engine_env(engine_config: Optional[Dict]) -> None:
     for key, value in ((engine_config or {}).get("env") or {}).items():
         if key in _RESERVED_ENGINE_ENV_KEYS:
             raise ValueError(
                 f"cannot override runtime-managed environment variable {key!r}"
+            )
+        if _loads_code(key):
+            raise ValueError(
+                f"engine environment variable {key!r} is not allowed: "
+                "it can load code into the engine"
             )
         if not key or "=" in key or "\0" in key:
             raise ValueError(f"invalid engine environment variable name {key!r}")

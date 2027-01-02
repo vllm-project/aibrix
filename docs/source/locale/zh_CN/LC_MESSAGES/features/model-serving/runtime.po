@@ -777,8 +777,10 @@ msgid "``/tmp/aibrix/models/``"
 msgstr "``/tmp/aibrix/models/``"
 
 #: ../../source/features/model-serving/runtime.rst:593
-msgid "Where models are downloaded when a request does not name a directory."
-msgstr "请求未指定目录时，模型的下载位置。"
+msgid ""
+"Where models are downloaded when a request does not name a directory. A "
+"``local_dir`` in a download request must be inside this directory."
+msgstr "请求未指定目录时，模型的下载位置。下载请求中的 ``local_dir`` 必须位于此目录内。"
 
 #: ../../source/features/model-serving/runtime.rst:594
 msgid "``DOWNLOADER_NUM_THREADS``"
