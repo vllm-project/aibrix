@@ -19,11 +19,13 @@ package v1alpha1
 
 import (
 	v1alpha1 "github.com/vllm-project/aibrix/api/model/v1alpha1"
+	v1 "k8s.io/api/core/v1"
 )
 
 // ModelWarmupSpecApplyConfiguration represents a declarative configuration of the ModelWarmupSpec type for use
 // with apply.
 type ModelWarmupSpecApplyConfiguration struct {
+	Tolerations  []v1.Toleration                            `json:"tolerations,omitempty"`
 	Mode         *v1alpha1.ModelWarmupMode                  `json:"mode,omitempty"`
 	Targets      []ModelWarmupTargetApplyConfiguration      `json:"targets,omitempty"`
 	ImagePreload *ModelWarmupImagePreloadApplyConfiguration `json:"imagePreload,omitempty"`
@@ -35,6 +37,16 @@ type ModelWarmupSpecApplyConfiguration struct {
 // apply.
 func ModelWarmupSpec() *ModelWarmupSpecApplyConfiguration {
 	return &ModelWarmupSpecApplyConfiguration{}
+}
+
+// WithTolerations adds the given value to the Tolerations field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the Tolerations field.
+func (b *ModelWarmupSpecApplyConfiguration) WithTolerations(values ...v1.Toleration) *ModelWarmupSpecApplyConfiguration {
+	for i := range values {
+		b.Tolerations = append(b.Tolerations, values[i])
+	}
+	return b
 }
 
 // WithMode sets the Mode field in the declarative configuration to the given value

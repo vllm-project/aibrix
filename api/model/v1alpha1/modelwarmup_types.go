@@ -52,6 +52,10 @@ const (
 )
 
 type ModelWarmupSpec struct {
+	// Tolerations apply to all target Pods after node authorization.
+	// +optional
+	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
+
 	// Mode controls the warmup lifecycle. Omission means Once. Continuous keeps
 	// reconciling the current authorized target set as Node membership changes.
 	// +optional

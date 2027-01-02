@@ -101,6 +101,8 @@ Each current target retains one Job and its completed Pod, so a 1,000-Node
 Continuous warmup can hold roughly 1,000 Jobs and 1,000 Pods and may consume
 namespace object or Pod quotas.
 
+Set ``spec.tolerations`` to pass Kubernetes tolerations to every warmup Pod in Once or Continuous mode. For example, use ``[{key: dedicated, operator: Equal, value: gpu, effect: NoSchedule}]`` for workers tainted with ``dedicated=gpu:NoSchedule``. Node authorization still applies.
+
 ModelWarmup does not infer tolerations from the target Node. A Node with a
 ``NoSchedule`` or ``NoExecute`` taint remains subject to normal Kubernetes
 scheduling policy. Image-only actions request no GPU, while a custom container

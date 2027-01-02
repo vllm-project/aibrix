@@ -79,6 +79,32 @@ func TestModelWarmupWebhookRejectsInvalidLabelSelector(t *testing.T) {
 	require.ErrorContains(t, err, "nodeSelector")
 }
 
+func TestModelWarmupWebhookValidatesTolerations(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		operator corev1.TolerationOperator
+		value    string
+		wantErr  bool
+	}{
+		{name: "Exists with value", operator: corev1.TolerationOpExists, value: "gpu", wantErr: true},
+		{name: "Exists without value", operator: corev1.TolerationOpExists},
+		{name: "omitted operator defaults to Equal", value: "gpu"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			warmup := validModelWarmupForWebhookTest()
+			warmup.Spec.Tolerations = []corev1.Toleration{{
+				Key: "dedicated", Operator: tc.operator, Value: tc.value, Effect: corev1.TaintEffectNoSchedule,
+			}}
+			_, err := (&ModelWarmupWebhook{}).ValidateCreate(context.Background(), warmup)
+			if tc.wantErr {
+				require.ErrorContains(t, err, "spec.tolerations[0].value")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestModelWarmupWebhookBoundsDeclaredWork(t *testing.T) {
 	tests := map[string]func(*modelapi.ModelWarmup){
 		"target entries": func(w *modelapi.ModelWarmup) {

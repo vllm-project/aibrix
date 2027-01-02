@@ -123,6 +123,8 @@ func validateModelWarmup(warmup *modelapi.ModelWarmup) error {
 		))
 	}
 
+	allErrs = append(allErrs, validateWarmupTolerations(specPath.Child("tolerations"), warmup.Spec.Tolerations)...)
+
 	images := map[string]int{}
 	if len(warmup.Spec.ImagePreload.Images) > modelapi.MaxModelWarmupImages {
 		allErrs = append(allErrs, field.TooMany(
@@ -182,6 +184,19 @@ func validateModelWarmup(warmup *modelapi.ModelWarmup) error {
 	}
 	allErrs = append(allErrs, validateModelWarmupPolicies(warmup.Spec.Mode, warmup.Spec.Policies)...)
 	return allErrs.ToAggregate()
+}
+
+func validateWarmupTolerations(path *field.Path, tolerations []corev1.Toleration) field.ErrorList {
+	var allErrs field.ErrorList
+	for i, toleration := range tolerations {
+		if toleration.Operator == corev1.TolerationOpExists && toleration.Value != "" {
+			allErrs = append(allErrs, field.Invalid(
+				path.Index(i).Child("value"), toleration.Value,
+				"must be empty when operator is Exists",
+			))
+		}
+	}
+	return allErrs
 }
 
 func modelWarmupHasRegularWork(spec modelapi.ModelWarmupSpec) bool {
