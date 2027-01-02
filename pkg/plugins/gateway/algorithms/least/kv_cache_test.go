@@ -214,3 +214,39 @@ func TestLeastKvCache_ScoreAll(t *testing.T) {
 	// Check polarity
 	assert.Equal(t, types.PolarityLeast, r.Polarity())
 }
+
+func TestLeastKvCache_LoRAUsesBaseModelMetrics(t *testing.T) {
+	pods := []*v1.Pod{
+		newPod("pA", "1.1.1.1", true, map[string]string{"model.aibrix.ai/port": "8000"}),
+		newPod("pB", "2.2.2.2", true, map[string]string{"model.aibrix.ai/port": "8000"}),
+	}
+
+	c := cache.NewWithPodsModelMetricsForTest(
+		pods,
+		"base-model",
+		map[string]map[string]metrics.MetricValue{
+			"pA": {
+				metrics.KVCacheUsagePerc:  &metrics.SimpleMetricValue{Value: 0.8},
+				metrics.CPUCacheUsagePerc: &metrics.SimpleMetricValue{Value: 0.1},
+			},
+			"pB": {
+				metrics.KVCacheUsagePerc:  &metrics.SimpleMetricValue{Value: 0.1},
+				metrics.CPUCacheUsagePerc: &metrics.SimpleMetricValue{Value: 0.1},
+			},
+		})
+
+	r := leastKvCacheRouter{cache: c}
+	ctx := types.NewRoutingContext(context.Background(), "test", "sql-lora", "", "req-lora-kv", "")
+	defer ctx.Delete()
+	ctx.BaseModel = "base-model"
+
+	podList := newMockPodList(pods, nil)
+	scores, scored, err := r.ScoreAll(ctx, podList)
+	assert.NoError(t, err)
+	assert.Equal(t, []bool{true, true}, scored)
+	assert.InDeltaSlice(t, []float64{0.9, 0.2}, scores, 1e-9)
+
+	target, err := r.Route(ctx, podList)
+	assert.NoError(t, err)
+	assert.Equal(t, "2.2.2.2:8000", target)
+}

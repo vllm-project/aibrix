@@ -717,3 +717,54 @@ func TestVTCBasic_PostRouteUpdateChargesUser(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Zero(t, tokens, "a request without a user charges nobody")
 }
+
+func TestVTCBasic_LoRAUsesBaseModelMetricsAndKeepsAdapterGaugeLabel(t *testing.T) {
+	testGauge, cleanup := metrics.SetupMetricsForTest(metrics.VTCBucketSizeActive, []string{"pod", "model"})
+	defer cleanup()
+
+	cfg := &VTCConfig{
+		InputTokenWeight:  1.0,
+		OutputTokenWeight: 1.0,
+		Variant:           RouterVTCBasic,
+	}
+	tracker := NewInMemorySlidingWindowTokenTracker(cfg)
+	c := NewSimpleCache()
+	router := &BasicVTCRouter{
+		cache:          c,
+		tokenTracker:   tracker,
+		tokenEstimator: NewSimpleTokenEstimator(),
+		config:         cfg,
+	}
+
+	pods := createTestPodsForMetrics(2)
+	podList := NewSimplePodList(pods)
+	for i, load := range []float64{90, 10} {
+		c.SetPodMetric(utils.GeneratePodKey(pods[i].Namespace, pods[i].Name), "base-llama", metrics.NumRequestsRunning, load)
+	}
+
+	routingCtx := types.NewRoutingContext(context.Background(), RouterVTCBasic, "sql-lora", "test", "req-lora-vtc", "lora-user")
+	routingCtx.BaseModel = "base-llama"
+	defer routingCtx.Delete()
+
+	// For a new user, fairness favors the first pod by 0.2. Load favors the
+	// second by 0.8. Both margins exceed the random tie-breaker of at most 0.1.
+	overrides := *routingCtx.RoutingOverrides()
+	overrides.VTC.MaxPodLoad = 100
+	overrides.VTC.FairnessWeight = 0.2
+	overrides.VTC.UtilizationWeight = 1
+	routingCtx.SetRoutingOverrides(&overrides)
+
+	scores, scored, err := router.ScoreAll(routingCtx, podList)
+	assert.NoError(t, err)
+	assert.Equal(t, []bool{true, true}, scored)
+	assert.InDelta(t, 0.6, scores[0]-scores[1], 0.1)
+
+	selected, err := router.Route(routingCtx, podList)
+	assert.NoError(t, err)
+	assert.Equal(t, "192.168.1.2:8000", selected)
+
+	assert.Greater(t, testutil.ToFloat64(testGauge.WithLabelValues(pods[0].Name, "sql-lora")), 0.0,
+		"VTC Prometheus gauge must keep requested adapter label")
+	assert.Zero(t, testutil.ToFloat64(testGauge.WithLabelValues(pods[0].Name, "base-llama")),
+		"VTC Prometheus gauge must not be relabeled to base model")
+}

@@ -454,7 +454,7 @@ func (p *conductorPrefillPolicy) Prepare(routingCtx *types.RoutingContext, prefi
 				continue
 			}
 			podKey := utils.GeneratePodKey(pod.Namespace, pod.Name)
-			avgPrefillTimeMs[podKey] = avgPrefillTimeMsFromCache(p.metricCache, pod.Name, pod.Namespace, routingCtx.Model)
+			avgPrefillTimeMs[podKey] = avgPrefillTimeMsFromCache(p.metricCache, pod.Name, pod.Namespace, routingCtx.MetricModel())
 		}
 	}
 	return &conductorScorer{
@@ -462,7 +462,7 @@ func (p *conductorPrefillPolicy) Prepare(routingCtx *types.RoutingContext, prefi
 		hashes:           hashes,
 		totalTokens:      totalTokens,
 		metricCache:      p.metricCache,
-		modelName:        routingCtx.Model,
+		modelName:        routingCtx.MetricModel(),
 		config:           p.config,
 		avgPrefillTimeMs: avgPrefillTimeMs,
 	}, nil

@@ -170,24 +170,35 @@ func TestKVReaderMatchesPerPodReads(t *testing.T) {
 		return got, rejected
 	}
 
-	for name, now := range map[string]time.Time{"fresh": time.Now(), "stale": time.Now().Add(time.Hour)} {
-		t.Run(name, func(t *testing.T) {
-			require.NotNil(t, NewKVReader(ctx, store, pods, now, time.Minute).shared)
-			require.Nil(t, NewKVReader(ctx, wrapped, pods, now, time.Minute).shared)
-			shared, sharedRejected := read(store, now)
-			perPod, perPodRejected := read(wrapped, now)
-			require.Equal(t, perPod, shared)
-			require.Equal(t, perPodRejected, sharedRejected)
-			if name == "fresh" {
-				require.Equal(t, []reading{
-					{0.2, true, ""}, {0, true, ""},
-					{0.3, true, ""}, {0.4, true, ""},
-					{0, false, "missing"}, {0, true, ""},
-					{0, false, "invalid"}, {0, false, "invalid"},
-					{0, false, "lookup_error"}, {0, false, "lookup_error"},
-				}, shared)
-			}
-		})
+	for _, tc := range []struct {
+		name      string
+		model     string
+		baseModel string
+	}{
+		{"base", "m1", ""},
+		{"lora", "m1-lora", "m1"},
+	} {
+		ctx.Model = tc.model
+		ctx.BaseModel = tc.baseModel
+		for name, now := range map[string]time.Time{"fresh": time.Now(), "stale": time.Now().Add(time.Hour)} {
+			t.Run(tc.name+"/"+name, func(t *testing.T) {
+				require.NotNil(t, NewKVReader(ctx, store, pods, now, time.Minute).shared)
+				require.Nil(t, NewKVReader(ctx, wrapped, pods, now, time.Minute).shared)
+				shared, sharedRejected := read(store, now)
+				perPod, perPodRejected := read(wrapped, now)
+				require.Equal(t, perPod, shared)
+				require.Equal(t, perPodRejected, sharedRejected)
+				if name == "fresh" {
+					require.Equal(t, []reading{
+						{0.2, true, ""}, {0, true, ""},
+						{0.3, true, ""}, {0.4, true, ""},
+						{0, false, "missing"}, {0, true, ""},
+						{0, false, "invalid"}, {0, false, "invalid"},
+						{0, false, "lookup_error"}, {0, false, "lookup_error"},
+					}, shared)
+				}
+			})
+		}
 	}
 }
 
@@ -205,6 +216,16 @@ func TestKVReaderSharesLookupsWithinDecision(t *testing.T) {
 	first := lookup(store, pods)
 	require.Same(t, first, lookup(store, pods))
 	require.Same(t, first, lookup(store, append([]*v1.Pod(nil), pods...)), "same pods in another slice")
+
+	ctx.Model = "m1-lora"
+	ctx.BaseModel = "m1"
+	loraLookup := lookup(store, pods)
+	require.Same(t, first, loraLookup, "LoRA request resolves against the base metric model")
+	require.Same(t, loraLookup, lookup(store, pods), "LoRA request reuses its cached lookup across stages")
+	ctx.BaseModel = "m2"
+	require.NotSame(t, loraLookup, lookup(store, pods), "different base model")
+	ctx.Model = "m1"
+	ctx.BaseModel = ""
 
 	reordered := []*v1.Pod{pods[1], pods[0], pods[2], pods[3], pods[4]}
 	kv := NewKVReader(ctx, store, reordered, time.Now(), time.Minute)

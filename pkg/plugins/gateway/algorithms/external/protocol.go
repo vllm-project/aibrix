@@ -169,7 +169,7 @@ func buildExternalDecisionRequest(cfg externalRouterConfig, metricCache cache.Ca
 			Ports:      ports,
 			Attributes: externalCandidateAttributes(cfg.candidateAttributes, pod.Labels),
 		}
-		candidate.Metrics = externalMetricsForCandidate(cfg, metricCache, ctx.Model, pod, running)
+		candidate.Metrics = externalMetricsForCandidate(cfg, metricCache, ctx.MetricModel(), pod, running)
 		candidates = append(candidates, candidate)
 		snapshots[id] = externalCandidateSnapshot{pod: pod, ports: portSet}
 	}

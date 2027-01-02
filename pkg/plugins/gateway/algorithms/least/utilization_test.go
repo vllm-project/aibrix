@@ -200,3 +200,39 @@ func TestLeastUtilRouteMatchesScoreAllMinimum(t *testing.T) {
 	assert.Equal(t, expectedPod, ctx.TargetPod())
 	assert.Equal(t, expectedPod.Status.PodIP+":8000", addr)
 }
+
+func TestLeastUtil_LoRAUsesBaseModelMetrics(t *testing.T) {
+	podA := newPod("pA", "1.1.1.1", true, map[string]string{"model.aibrix.ai/port": "8000"})
+	podB := newPod("pB", "2.2.2.2", true, map[string]string{"model.aibrix.ai/port": "8000"})
+
+	c := cache.NewWithPodsModelMetricsForTest(
+		[]*v1.Pod{podA, podB},
+		"base-model",
+		map[string]map[string]metrics.MetricValue{
+			"pA": {metrics.EngineUtilization: &metrics.SimpleMetricValue{Value: 0.9}},
+			"pB": {metrics.EngineUtilization: &metrics.SimpleMetricValue{Value: 0.1}},
+		})
+
+	r := leastUtilRouter{cache: c}
+	podArray := podsFromCache(c)
+	ctx := types.NewRoutingContext(context.Background(), RouterUtil, "sql-lora", "", "req-lora", "")
+	ctx.BaseModel = "base-model"
+
+	scores, scored, err := r.ScoreAll(ctx, podArray)
+	assert.NoError(t, err)
+	podScores := make(map[string]float64)
+	podScored := make(map[string]bool)
+	for i, p := range podArray.All() {
+		podScores[p.Name] = scores[i]
+		podScored[p.Name] = scored[i]
+	}
+	assert.True(t, podScored["pA"])
+	assert.True(t, podScored["pB"])
+	assert.InDelta(t, 0.9, podScores["pA"], 0.001)
+	assert.InDelta(t, 0.1, podScores["pB"], 0.001)
+
+	addr, err := r.Route(ctx, podArray)
+	assert.NoError(t, err)
+	assert.Equal(t, podB, ctx.TargetPod())
+	assert.Equal(t, "2.2.2.2:8000", addr)
+}

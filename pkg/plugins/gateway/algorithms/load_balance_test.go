@@ -1305,54 +1305,136 @@ func TestSharedPodLookupMatchesPerPodReads(t *testing.T) {
 		},
 		"no metrics": func(int) map[string]metrics.MetricValue { return nil },
 	}
+	identities := []struct {
+		name      string
+		model     string
+		baseModel string
+	}{
+		{"base", "m1", ""},
+		{"lora", "m1-lora", "m1"},
+	}
 	for name, fixture := range fixtures {
-		for _, signal := range []string{capacitySignalPerRequest, capacitySignalTotal} {
-			for _, maxAge := range []time.Duration{loadBalanceCapacityMaxAgeDefault, -time.Second} { // negative: every estimate is too old
-				for _, queuedWeight := range []float64{0, 0.5} {
-					t.Run(fmt.Sprintf("%s/%s/maxAge=%s/queuedWeight=%v", name, signal, maxAge, queuedWeight), func(t *testing.T) {
-						withCapacityWarmup(t, 0)
-						origSignal, origAge := loadBalanceCapacitySignal, loadBalanceCapacityMaxAge
-						loadBalanceCapacitySignal, loadBalanceCapacityMaxAge = signal, maxAge
-						t.Cleanup(func() { loadBalanceCapacitySignal, loadBalanceCapacityMaxAge = origSignal, origAge })
+		for _, id := range identities {
+			for _, signal := range []string{capacitySignalPerRequest, capacitySignalTotal} {
+				for _, maxAge := range []time.Duration{loadBalanceCapacityMaxAgeDefault, -time.Second} { // negative: every estimate is too old
+					for _, queuedWeight := range []float64{0, 0.5} {
+						t.Run(fmt.Sprintf("%s/%s/%s/maxAge=%s/queuedWeight=%v", name, id.name, signal, maxAge, queuedWeight), func(t *testing.T) {
+							withCapacityWarmup(t, 0)
+							origSignal, origAge := loadBalanceCapacitySignal, loadBalanceCapacityMaxAge
+							loadBalanceCapacitySignal, loadBalanceCapacityMaxAge = signal, maxAge
+							t.Cleanup(func() { loadBalanceCapacitySignal, loadBalanceCapacityMaxAge = origSignal, origAge })
 
-						pods := make([]*v1.Pod, 40)
-						podMetrics := map[string]map[string]metrics.MetricValue{}
-						for i := range pods {
-							pods[i] = makeLBPod(fmt.Sprintf("p%d", i), fmt.Sprintf("10.0.0.%d", i))
-							podMetrics[pods[i].Name] = fixture(i)
-						}
-						store := cache.NewWithPodsMetricsForTest(pods, "m1", podMetrics)
-						pods = append(pods, makeLBPod("untracked", "10.0.1.1"))
-						list := &utils.PodArray{Pods: pods}
-						wrapped := struct{ *cache.Store }{store}
+							pods := make([]*v1.Pod, 40)
+							podMetrics := map[string]map[string]metrics.MetricValue{}
+							for i := range pods {
+								pods[i] = makeLBPod(fmt.Sprintf("p%d", i), fmt.Sprintf("10.0.0.%d", i))
+								podMetrics[pods[i].Name] = fixture(i)
+							}
+							store := cache.NewWithPodsMetricsForTest(pods, "m1", podMetrics)
+							pods = append(pods, makeLBPod("untracked", "10.0.1.1"))
+							list := &utils.PodArray{Pods: pods}
+							wrapped := struct{ *cache.Store }{store}
 
-						ctx := types.NewRoutingContext(context.Background(), RouterLoadBalance, "m1", "input", "req1", "")
-						ctx.StartRunningRequestsSnapshot()
-						defer ctx.StopRunningRequestsSnapshot()
-						overrides := *ctx.RoutingOverrides()
-						overrides.LoadBalance.QueuedWeight = queuedWeight
-						ctx.SetRoutingOverrides(&overrides)
-						shared := routeutil.ResolvePods(ctx, store, pods)
-						require.NotNil(t, shared)
-						require.Nil(t, routeutil.ResolvePods(ctx, wrapped, pods))
+							baseCtx := types.NewRoutingContext(context.Background(), RouterLoadBalance, "m1", "input", "req-base", "")
+							baseCtx.StartRunningRequestsSnapshot()
+							defer baseCtx.StopRunningRequestsSnapshot()
+							baseOverrides := *baseCtx.RoutingOverrides()
+							baseOverrides.LoadBalance.QueuedWeight = queuedWeight
+							baseCtx.SetRoutingOverrides(&baseOverrides)
+							baseScores, baseScored, err := (&loadBalanceRouter{cache: store}).CandidateScores(baseCtx, list)
+							require.NoError(t, err)
 
-						wantRunning, _, _ := routeutil.ApproxRunningRequests(ctx, wrapped, pods)
-						gotRunning, gotShared, _ := routeutil.ApproxRunningRequests(ctx, store, pods)
-						require.Same(t, shared, gotShared)
-						require.Equal(t, wantRunning, gotRunning)
+							ctx := types.NewRoutingContext(context.Background(), RouterLoadBalance, id.model, "input", "req1", "")
+							ctx.BaseModel = id.baseModel
+							ctx.StartRunningRequestsSnapshot()
+							defer ctx.StopRunningRequestsSnapshot()
+							overrides := *ctx.RoutingOverrides()
+							overrides.LoadBalance.QueuedWeight = queuedWeight
+							ctx.SetRoutingOverrides(&overrides)
+							shared := routeutil.ResolvePods(ctx, store, pods)
+							require.NotNil(t, shared)
+							require.Nil(t, routeutil.ResolvePods(ctx, wrapped, pods))
 
-						want, wantScored, err := (&loadBalanceRouter{cache: wrapped}).CandidateScores(ctx, list)
-						require.NoError(t, err)
-						got, gotScored, err := (&loadBalanceRouter{cache: store}).CandidateScores(ctx, list)
-						require.NoError(t, err)
-						require.Equal(t, want, got)
-						require.Equal(t, wantScored, gotScored)
-						if name != "no metrics" { // equal scores prove nothing if they are all 0 or +Inf
-							require.True(t, slices.ContainsFunc(got, func(s float64) bool { return s > 0 && !math.IsInf(s, 1) }))
-						}
-					})
+							wantRunning, _, _ := routeutil.ApproxRunningRequests(ctx, wrapped, pods)
+							gotRunning, gotShared, _ := routeutil.ApproxRunningRequests(ctx, store, pods)
+							require.Same(t, shared, gotShared)
+							require.Equal(t, wantRunning, gotRunning)
+
+							want, wantScored, err := (&loadBalanceRouter{cache: wrapped}).CandidateScores(ctx, list)
+							require.NoError(t, err)
+							got, gotScored, err := (&loadBalanceRouter{cache: store}).CandidateScores(ctx, list)
+							require.NoError(t, err)
+							require.Equal(t, want, got)
+							require.Equal(t, wantScored, gotScored)
+							require.Equal(t, baseScores, got)
+							require.Equal(t, baseScored, gotScored)
+							if name != "no metrics" { // equal scores prove nothing if they are all 0 or +Inf
+								require.True(t, slices.ContainsFunc(got, func(s float64) bool { return s > 0 && !math.IsInf(s, 1) }))
+							}
+						})
+					}
 				}
 			}
 		}
 	}
+}
+
+func TestLoadBalanceRoute_LoRAUsesBaseModelEngineMetrics(t *testing.T) {
+	const (
+		baseModel = "meta-llama/Llama-3.1-8B-Instruct"
+		loraModel = "sql-lora"
+	)
+
+	for _, tc := range []struct {
+		name        string
+		model       string
+		base        string
+		metricModel string
+		secondKV    float64
+		allCritical bool
+	}{
+		{"KV guardrail", loraModel, baseModel, baseModel, 0.40, false},
+		{"all critical uses least KV", loraModel, baseModel, baseModel, 0.92, true},
+		{"empty BaseModel uses request model", "claim-model", "", "claim-model", 0.40, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pods := []*v1.Pod{makeLBPod("p1", "1.1.1.1"), makeLBPod("p2", "2.2.2.2")}
+			c := cache.NewWithPodsMetricsForTest(pods, tc.metricModel, map[string]map[string]metrics.MetricValue{
+				"p1": lbPodMetrics(1, 1000, 0.97),
+				"p2": lbPodMetrics(9, 1000, tc.secondKV),
+			})
+			r := &loadBalanceRouter{cache: c}
+			ctx := types.NewRoutingContext(context.Background(), RouterLoadBalance, tc.model, "input", "req-kv", "")
+			defer ctx.Delete()
+			ctx.BaseModel = tc.base
+
+			podList := newMockPodList(pods, nil)
+			scores, _, err := r.ScoreAll(ctx, podList)
+			require.NoError(t, err)
+			assert.True(t, math.IsInf(scores[0], 1))
+			assert.Equal(t, tc.allCritical, math.IsInf(scores[1], 1))
+
+			target, err := r.Route(ctx, podList)
+			require.NoError(t, err)
+			assert.Equal(t, "2.2.2.2:8000", target)
+		})
+	}
+
+	t.Run("queued requests weight reads base model metrics", func(t *testing.T) {
+		pods := []*v1.Pod{makeLBPod("p1", "1.1.1.1")}
+		pm := lbPodMetrics(4, 2, 0)
+		pm[metrics.NumRequestsWaiting] = &metrics.SimpleMetricValue{Value: 6}
+		c := cache.NewWithPodsMetricsForTest(pods, baseModel, map[string]map[string]metrics.MetricValue{"p1": pm})
+		r := &loadBalanceRouter{cache: c}
+		ctx := types.NewRoutingContext(context.Background(), RouterLoadBalance, loraModel, "input", "req-lora-queue", "")
+		defer ctx.Delete()
+		ctx.BaseModel = baseModel
+		overrides := *ctx.RoutingOverrides()
+		overrides.LoadBalance.QueuedWeight = 0.5
+		ctx.SetRoutingOverrides(&overrides)
+
+		scores, _, err := r.ScoreAll(ctx, podsFromCache(c))
+		require.NoError(t, err)
+		assert.InDelta(t, (4+0.5*6)/2.0, scores[0], 1e-9)
+	})
 }

@@ -229,7 +229,7 @@ func (r *loadBalanceRouter) scoreWithCounts(ctx *types.RoutingContext, pods []*v
 		if queuedWeight > 0 {
 			queued := 0.0
 			if shared == nil {
-				queued = routeutil.GetPodModelMetricsSimpleValue(r.cache, pod.Name, pod.Namespace, ctx.Model, metrics.NumRequestsWaiting)
+				queued = routeutil.GetPodModelMetricsSimpleValue(r.cache, pod.Name, pod.Namespace, ctx.MetricModel(), metrics.NumRequestsWaiting)
 			} else if record, ok := shared.ModelRecord(i, waitingMetric); ok && record.Value != nil {
 				queued = record.Value.GetSimpleValue()
 			}

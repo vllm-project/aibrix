@@ -142,7 +142,7 @@ func NewKVReader(ctx *types.RoutingContext, c cache.Cache, pods []*v1.Pod, now t
 
 // NewKVReaderWithPods is NewKVReader for a caller that already has ResolvePods' result for pods.
 func NewKVReaderWithPods(ctx *types.RoutingContext, c cache.Cache, pods []*v1.Pod, shared *cache.RoutingPods, now time.Time, threshold time.Duration) KVReader {
-	r := KVReader{cache: c, pods: pods, model: ctx.Model, now: now, threshold: threshold, shared: shared}
+	r := KVReader{cache: c, pods: pods, model: ctx.MetricModel(), now: now, threshold: threshold, shared: shared}
 	if r.shared != nil {
 		r.gpuMetric = r.shared.ModelMetricKey(metrics.KVCacheUsagePerc)
 		r.cpuMetric = r.shared.ModelMetricKey(metrics.CPUCacheUsagePerc)
@@ -160,15 +160,16 @@ func ResolvePods(ctx *types.RoutingContext, c cache.Cache, pods []*v1.Pod) *cach
 	if !ok || store == nil || ctx == nil {
 		return nil
 	}
+	metricModel := ctx.MetricModel()
 	// Taken before resolving: if the decision ends meanwhile, the result must not reach the next.
 	lookup := ctx.PodLookup()
 	if lookup == nil {
-		return store.ResolveRoutingPods(pods, ctx.Model)
+		return store.ResolveRoutingPods(pods, metricModel)
 	}
-	if shared, ok := lookup.Load().(*cache.RoutingPods); ok && shared.ResolvedFor(store, pods, ctx.Model) {
+	if shared, ok := lookup.Load().(*cache.RoutingPods); ok && shared.ResolvedFor(store, pods, metricModel) {
 		return shared
 	}
-	resolved := store.ResolveRoutingPods(pods, ctx.Model)
+	resolved := store.ResolveRoutingPods(pods, metricModel)
 	lookup.Store(resolved)
 	return resolved
 }
