@@ -175,7 +175,14 @@ func (ef *EngineMetricsFetcher) FetchTypedMetricWithPath(ctx context.Context, en
 
 		// Parse the specific metric we need
 		resolvedName := resolveRawMetricName(allMetrics, rawMetricName, omniName)
-		metricValue, err := ef.parseMetricFromFamily(allMetrics, resolvedName, engineType, metricDef)
+		// Keep the standard SGLang queue when present, even if it reports zero.
+		var metricValue MetricValue
+		if engineType == EngineNameSGLang && metricName == NumRequestsWaiting &&
+			len(allMetrics[resolvedName].GetMetric()) == 0 && allMetrics[sglangDiffusionQueue] != nil {
+			metricValue, err = readSGLangDiffusionQueue(allMetrics[sglangDiffusionQueue])
+		} else {
+			metricValue, err = ef.parseMetricFromFamily(allMetrics, resolvedName, engineType, metricDef)
+		}
 		if err != nil {
 			lastErr = err
 			// A 200 body was fetched; the metric just was not present / usable in it.
@@ -200,6 +207,26 @@ func (ef *EngineMetricsFetcher) FetchTypedMetricWithPath(ctx context.Context, en
 	}
 	return nil, fmt.Errorf("failed to fetch typed metric %s from engine endpoint %s after %d attempts",
 		metricName, identifier, ef.config.MaxRetries+1)
+}
+
+const sglangDiffusionQueue = "sglang:diffusion_num_queue_reqs"
+
+// A single monolithic scheduler owns the Pod queue. Disaggregated roles
+// and multiple replicas need an explicit aggregation policy.
+func readSGLangDiffusionQueue(family *dto.MetricFamily) (MetricValue, error) {
+	if family.GetType() != dto.MetricType_GAUGE || len(family.GetMetric()) != 1 {
+		return nil, fmt.Errorf("expected one gauge for %s", family.GetName())
+	}
+	sample := family.GetMetric()[0]
+	role, _ := GetLabelValueForKey(sample, "role")
+	if role != "monolithic" || sample.GetGauge() == nil || sample.GetGauge().Value == nil {
+		return nil, fmt.Errorf("expected a monolithic queue gauge for %s", family.GetName())
+	}
+	value := sample.GetGauge().GetValue()
+	if value < 0 || math.IsNaN(value) || math.IsInf(value, 0) {
+		return nil, fmt.Errorf("expected a finite nonnegative queue for %s, got %v", family.GetName(), value)
+	}
+	return GetCounterGaugeValue(sample, family.GetType())
 }
 
 // directPodMetricMappingEngine selects the registry key for a direct Pod scrape.
