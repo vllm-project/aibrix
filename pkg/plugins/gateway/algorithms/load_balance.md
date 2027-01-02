@@ -195,9 +195,10 @@ as full rather than producing a negative free fraction.
   versus `4/9` for a healthy pod that only wins on `load-balance`, so the critical pod wins the
   route. `kvCritical` should therefore be read as "how hard `load-balance` argues against routing
   to this pod," not as a safety limit that blocks it from being chosen — it does not, on its own,
-  prevent a KV-critical pod from receiving more traffic. Something that must never route to a
-  KV-critical pod needs a filter ahead of scoring (comparable to `ApplyLoadImbalanceGate`), which
-  does not currently exist for KV pressure.
+  prevent a KV-critical pod from receiving more traffic. Separately, the optional
+  [pod blacklist](../blacklist/README.md#kv-cache-pressure) filters pods above 90% KV usage
+  before scoring, until they drop to 80%. It gives that filter up first when too many pods are
+  excluded.
 - **PD disaggregation.** The PD router's decode path keeps its own request drain-rate scoring
   (`RealtimeRunningRequestsDrainRate1m`) and is unchanged.
 

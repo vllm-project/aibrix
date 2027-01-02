@@ -115,15 +115,17 @@ const (
 	// adapter and the gateway pod, plus the reason or verdict, never the pod.
 	//
 	// Exclusions counts each time a pod becomes excluded, by reason: probe_dead,
-	// probe_degraded, load_outlier or flaky_readd. Recoveries counts a pod leaving
-	// exclusion early, by reason: probe_healthy or load_recovered. ProbeTotal counts every
-	// probe the sweep sends, by verdict (healthy, degraded, dead). A burst of dead verdicts
-	// across a whole model is a gateway-side fault, not a fleet of dead pods. ExcludedPods is
-	// how many pods the blacklist currently excludes on this gateway, as of the end of the
-	// last sweep. FallbackTotal counts requests routed with the blacklist ignored, by
-	// reason: all_excluded (every pod was excluded), over_cap (more than
-	// AIBRIX_POD_BLACKLIST_MAX_EXCLUDED_PERCENT of them were) or roleset_incomplete (a PD
-	// request whose non-excluded pods left the PD router no RoleSet to route to).
+	// probe_degraded, load_outlier, kv_pressure, flaky_readd, request_failures or
+	// request_failures_probation. Recoveries counts a pod leaving exclusion early, by reason:
+	// probe_healthy, load_recovered or kv_recovered. ProbeTotal counts every probe the sweep
+	// sends, by verdict (healthy, degraded, dead). A burst of dead verdicts across a whole
+	// model is a gateway-side fault, not a fleet of dead pods. ExcludedPods is how many pods
+	// the blacklist currently excludes on this gateway, as of the end of the last sweep.
+	// FallbackTotal counts requests routed with the blacklist ignored, by reason: all_excluded
+	// (every pod was excluded), over_cap (more than AIBRIX_POD_BLACKLIST_MAX_EXCLUDED_PERCENT
+	// of them were) or roleset_incomplete (a PD request whose non-excluded pods left the PD
+	// router no RoleSet to route to); kv_ignored counts requests routed with only the KV
+	// exclusions ignored.
 	GatewayPodBlacklistExclusionsTotal = "gateway_pod_blacklist_exclusions_total"
 	GatewayPodBlacklistRecoveriesTotal = "gateway_pod_blacklist_recoveries_total"
 	GatewayPodBlacklistProbeTotal      = "gateway_pod_blacklist_probe_total"
@@ -131,7 +133,8 @@ const (
 	GatewayPodBlacklistFallbackTotal   = "gateway_pod_blacklist_fallback_total"
 	// GatewayPodBlacklistReselectTotal counts requests whose candidate stage re-ran over all
 	// non-blacklisted ready pods because too many or all candidates were excluded while the
-	// fleet as a whole stayed within the cap, by reason (all_excluded or over_cap).
+	// ready pods as a whole stayed within the cap (without the KV exclusions, for a kv_ignored
+	// request), by reason (all_excluded or over_cap).
 	GatewayPodBlacklistReselectTotal = "gateway_pod_blacklist_reselect_total"
 	// GatewayPodBlacklistRequestFailuresTotal counts upstream failure statuses the request-failure
 	// source saw, by status and by outcome (counted or ignored while the pod was excluded).
@@ -498,7 +501,7 @@ var (
 			MetricScope:  PodMetricScope,
 			MetricSource: PodRawMetrics,
 			MetricType:   MetricType{Raw: Counter},
-			Description:  "Requests routed with the pod blacklist ignored, because every pod or too many of them were excluded, or a PD request had no complete RoleSet left",
+			Description:  "Requests routed with the pod blacklist, or only its KV cache exclusions, ignored, because every pod or too many of them were excluded, or a PD request had no complete RoleSet left",
 		},
 		GatewayPodBlacklistReselectTotal: {
 			MetricScope:  PodMetricScope,

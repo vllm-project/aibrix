@@ -94,29 +94,31 @@ type QueueDepthFunc func(pod *v1.Pod, model string) (load float64, ok bool)
 // range: unlike the probe sweep's backoff in pod_blacklist.go, there is none
 // here -- the periodic recheck IS the recovery signal.
 func (b *PodBlacklist) StartLoadOutlierSweep(src PodSource, depth QueueDepthFunc, onRecovered func(*v1.Pod), stopCh <-chan struct{}) {
+	startMetricSweep("load outlier", loadOutlierCheckInterval, stopCh, func() {
+		b.sweepLoadOutliers(src, depth, onRecovered)
+	})
+}
+
+// Each policy owns a ticker and a goroutine so a slow sweep cannot delay the other.
+func startMetricSweep(name string, interval time.Duration, stopCh <-chan struct{}, sweep func()) {
 	if !Enabled {
 		return
 	}
-	ticker := time.NewTicker(loadOutlierCheckInterval)
 	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				klog.Errorf("load outlier sweep goroutine panic recovered: %v", r)
-			}
-		}()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
 		for {
 			select {
 			case <-ticker.C:
 				func() {
 					defer func() {
 						if r := recover(); r != nil {
-							klog.Errorf("panic recovered during load outlier sweep: %v", r)
+							klog.Errorf("panic recovered during %s sweep: %v", name, r)
 						}
 					}()
-					b.sweepLoadOutliers(src, depth, onRecovered)
+					sweep()
 				}()
 			case <-stopCh:
-				ticker.Stop()
 				return
 			}
 		}

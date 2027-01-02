@@ -129,6 +129,7 @@ func TestPodBlacklist_DisabledIsNoOp(t *testing.T) {
 	close(stop)
 	assert.NotPanics(t, func() {
 		b.StartSweep(stop)
+		b.StartKVCacheSweep(nil, nil, stop)
 		b.StartLoadOutlierSweep(nil, nil, nil, stop)
 		b.StartProbeSweep(nil, stop)
 	})

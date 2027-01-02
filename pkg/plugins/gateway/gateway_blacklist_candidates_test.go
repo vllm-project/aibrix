@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
@@ -915,4 +916,86 @@ func Test_selectTargetPod_PodExcludedAfterTheFilterIsStillAdmitted(t *testing.T)
 	assert.NotEmpty(t, addr)
 	assert.True(t, server.podBlacklist.IsBlacklisted(picked), "the pod is excluded now, and was still routed to")
 	mockCache.AssertExpectations(t)
+}
+
+func TestKVCacheBlacklistRouting(t *testing.T) {
+	f := newCandidateBlacklistFleet(t, 4, 2)
+	until := time.Now().Add(time.Minute)
+	for _, p := range f.pods[:2] {
+		f.server.podBlacklist.RecordKVUsage(p, .91, until)
+	}
+	for i := 0; i < 50; i++ {
+		addr, err := f.route()
+		require.NoError(t, err)
+		require.Contains(t, []string{f.addrOf(2), f.addrOf(3)}, addr)
+	}
+	for _, p := range f.pods[2:] {
+		f.server.podBlacklist.RecordKVUsage(p, .91, until)
+	}
+	_, err := f.route()
+	require.NoError(t, err, "all excluded falls back to normal routing")
+}
+
+// KV pressure must not push a fleet over the cap and bring a dead pod back.
+func TestKVCacheBlacklistOverCapKeepsDeadPodOut(t *testing.T) {
+	cases := []struct {
+		name    string
+		n, k    int
+		hotPods int // pods 1..hotPods are above the KV threshold; pod 0 is dead
+	}{
+		{"over the cap", 4, 2, 2},
+		{"every live pod hot", 4, 2, 3},
+		{"candidate stage over a larger fleet", 40, 4, 30},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(blacklist.SetMaxExcludedPercentForTest(50))
+			fallbacks := captureFallbackCounts(t)
+			f := newCandidateBlacklistFleet(t, tc.n, tc.k)
+			f.blacklist(func(i int) bool { return i == 0 })
+			for _, p := range f.pods[1 : 1+tc.hotPods] {
+				f.server.podBlacklist.RecordKVUsage(p, .95, time.Now().Add(time.Minute))
+			}
+			for i := 0; i < 300; i++ {
+				addr, err := f.route()
+				require.NoError(t, err)
+				require.NotEqual(t, f.addrOf(0), addr)
+			}
+			assert.Positive(t, fallbacks.get(fallbackKVIgnored))
+			assert.Zero(t, fallbacks.get(fallbackOverCap))
+			assert.Zero(t, fallbacks.get(fallbackAllExcluded))
+		})
+	}
+}
+
+// The exclusive strategies filter the whole list; they give up KV pressure the same way.
+func TestKVCacheBlacklistExclusiveOverCap(t *testing.T) {
+	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(50))
+	fallbacks := captureFallbackCounts(t)
+	pods := []*v1.Pod{blacklistTestPod("1"), blacklistTestPod("2"), blacklistTestPod("3"), blacklistTestPod("4")}
+	ctx := types.NewRoutingContext(context.Background(), routing.RouterRandom, "m", "", "r1", "")
+	s := &Server{}
+	tripBreaker(&s.podBlacklist, pods[0])
+	for _, p := range pods[1:3] {
+		s.podBlacklist.RecordKVUsage(p, .95, time.Now().Add(time.Minute))
+	}
+
+	assert.Equal(t, pods[1:], s.excludeBlacklisted(ctx, pods))
+	assert.Equal(t, 1, fallbacks.get(fallbackKVIgnored))
+}
+
+func TestKVCacheBlacklistPDOverCap(t *testing.T) {
+	t.Cleanup(blacklist.SetMaxExcludedPercentForTest(50))
+	fallbacks := captureFallbackCounts(t)
+	f := newPDBlacklistFleet(t, "prefill-a0:prefill@rs-a", "prefill-a1:prefill@rs-a", "decode-a0:decode@rs-a",
+		"combined-0:combined@rs-c", "combined-1:combined@rs-c")
+	f.blacklist("prefill-a0")
+	for _, name := range []string{"combined-0", "combined-1"} {
+		f.server.podBlacklist.RecordKVUsage(f.byName[name], .95, time.Now().Add(time.Minute))
+		require.True(t, f.server.podBlacklist.IsBlacklisted(f.byName[name]), name)
+	}
+
+	assert.ElementsMatch(t, f.names("prefill-a0"), f.route())
+	assert.Equal(t, 1, fallbacks.get(fallbackKVIgnored))
+	assert.Zero(t, fallbacks.get(fallbackOverCap))
 }

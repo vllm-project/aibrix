@@ -39,7 +39,7 @@ import (
 
 const (
 	// EnvPodBlacklistEnabled is the master switch for the whole pod blacklist:
-	// probe sweep, load-outlier sweep, flaky re-add, request failures and quarantine. Unset,
+	// probe sweep, load outliers, KV pressure, flaky re-add, request failures and quarantine. Unset,
 	// empty, false or 0 leaves every path a no-op so a healthy fleet matches
 	// pre-blacklist routing.
 	EnvPodBlacklistEnabled = "AIBRIX_POD_BLACKLIST_ENABLED"
@@ -56,9 +56,9 @@ const (
 	// EnvPodBlacklistRequestFailureThreshold is how many upstream failures in a row (see
 	// IsPodFailureStatus) block the pod that served them. Any other response from the pod, or a
 	// gap of requestFailureStreakGap between two failures, starts the count over. The source is
-	// opt-in: the default 0 leaves it off, and so leaves the probe sweep, the load-outlier sweep
-	// and the flaky re-add as the only sources, until the attribution policy has been measured on
-	// real traffic (see #3390).
+	// opt-in: the default 0 leaves it off, and so leaves the probe sweep, the load-outlier sweep,
+	// the KV cache sweep and the flaky re-add as the only sources, until the attribution policy
+	// has been measured on real traffic (see #3390).
 	EnvPodBlacklistRequestFailureThreshold = "AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_THRESHOLD"
 	defaultRequestFailureThreshold         = 0
 
@@ -240,10 +240,8 @@ const (
 
 // podFailureState is the exclusion state of one pod. The pod is excluded while
 // its breaker is open and openUntil has not passed, while requestBlockedUntil has
-// not passed, or while loadExcluded is set. Once a deadline passes the pod is
-// admitted again with no probe request: the next background sweep (see
-// RecordProbeResult) or the next failing response (see RecordResponse) is what
-// decides whether it is excluded again.
+// not passed, while a fresh KV sample excludes it, or while loadExcluded is set.
+// Once all exclusions lapse, the pod is eligible without a probe request.
 type podFailureState struct {
 	// mu is a read-write lock: Allow, which routing calls for every candidate, only reads, so
 	// one request never waits for another to finish with the entry. The lock's own counter is
@@ -268,6 +266,8 @@ type podFailureState struct {
 	openReason string
 	// Independent of the open/closed breaker; the next load-outlier sweep is the recovery check.
 	loadExcluded bool
+	// Independent of quarantine: keep scraping so the next sample can lift the block.
+	kvExcludedUntil time.Time
 	// probeFailures counts consecutive background-sweep probes this pod has
 	// failed while its breaker was closed; probeDeadSweeps counts consecutive
 	// sweeps that found it dead (ProbeDead), in any breaker state. A passing
@@ -318,20 +318,25 @@ type podFailureState struct {
 	removed bool
 }
 
-// blocksLocked reports whether state keeps its pod out of routing at now: it is
-// load-excluded, its breaker is open with a block that has yet to end, or the request
-// path has blocked it and that block has yet to end. Allow and IsBlacklisted both answer
-// from it, so routing has one definition of "excluded". Caller must hold state.mu, for
-// reading or writing.
+// blocksLocked reports whether any source excludes the pod at now. Allow and
+// IsBlacklisted both use this check. Caller must hold state.mu for reading or
+// writing.
 func (state *podFailureState) blocksLocked(now time.Time) bool {
+	return now.Before(state.kvExcludedUntil) || state.blocksBesidesKVLocked(now)
+}
+
+// blocksBesidesKVLocked is blocksLocked with KV pressure left out: the load flag
+// and the deadlines of the breaker and of request failures. KV pressure is the
+// one exclusion routing gives up on its own when too few pods are left
+// (see FilterWithKVFallback). Caller must hold state.mu.
+func (state *podFailureState) blocksBesidesKVLocked(now time.Time) bool {
 	return state.loadExcluded ||
 		(state.state == circuitOpen && now.Before(state.openUntil)) ||
 		now.Before(state.requestBlockedUntil)
 }
 
-// excludingLocked reports whether state can exclude its pod: its breaker is open or a
-// request-failure block is set (even if the block has ended and nothing has closed it
-// yet) or it is load-excluded. Caller must hold state.mu.
+// excludingLocked counts all exclusion sources, including expired deadlines
+// that a writer has yet to clear. Caller must hold state.mu.
 //
 // It is what PodBlacklist.excluded counts, and it has no clock: the count only changes
 // when an entry is written, and nothing writes one when its block ends. It is therefore a
@@ -339,9 +344,11 @@ func (state *podFailureState) blocksLocked(now time.Time) bool {
 // every lookup while the count is zero, so a pod that blocksLocked excludes but this does
 // not would be routed to. The other direction is the cost: an entry whose block has ended
 // is still counted, and keeps every request off the fast path, until a writer closes it
-// with lapseLocked (a probe sweep result, a flaky re-add) or sweepStale does.
+// with lapseLocked (a probe sweep result, a flaky re-add) or sweepStale does. The KV
+// sweep clears its own expired deadlines on its next tick (countExcludedNow).
 func (state *podFailureState) excludingLocked() bool {
-	return !state.removed && (state.loadExcluded || state.state == circuitOpen || !state.requestBlockedUntil.IsZero())
+	return !state.removed && (state.loadExcluded || !state.kvExcludedUntil.IsZero() ||
+		state.state == circuitOpen || !state.requestBlockedUntil.IsZero())
 }
 
 // adoptLocked starts state over for pod when state was observed on another pod of the same
@@ -366,6 +373,7 @@ func (state *podFailureState) adoptLocked(pod *v1.Pod) {
 	state.openUntil = time.Time{}
 	state.openReason = ""
 	state.loadExcluded = false
+	state.kvExcludedUntil = time.Time{}
 	state.probeFailures = 0
 	state.probeDeadSweeps = 0
 	state.probeHealthySweeps = 0
@@ -384,6 +392,9 @@ func (state *podFailureState) adoptLocked(pod *v1.Pod) {
 // closed. The trip counts are kept: a pod that is blocked again still escalates its
 // backoff. Caller must hold state.mu.
 func (state *podFailureState) lapseLocked(now time.Time) {
+	if !state.kvExcludedUntil.IsZero() && !now.Before(state.kvExcludedUntil) {
+		state.kvExcludedUntil = time.Time{}
+	}
 	if state.state == circuitOpen && !now.Before(state.openUntil) {
 		state.state = circuitClosed
 	}
@@ -738,55 +749,39 @@ func backoffDuration(tripCount int) time.Duration {
 	return d
 }
 
-// Allow reports whether pod may be a routing candidate: not load-excluded, not
-// open with a block that has yet to end, and not blocked by request failures with a
-// block that has yet to end. A pod whose block has ended is a candidate again, with
-// no probe request; the background sweep (or, for a request block, its probation)
-// decides whether it is excluded afresh. An entry observed on another pod UID does
-// not apply. It only reads: it takes the entry's read lock and does
-// not count as a touch, so it does not keep an entry from aging out.
+// Allow reports whether the pod is eligible after checking all active exclusions.
+// It ignores entries for another UID and reads without extending the entry's lifetime.
 func (b *PodBlacklist) Allow(pod *v1.Pod) bool {
+	return !b.IsBlacklisted(pod)
+}
+
+// IsBlacklisted reports active exclusions using the same deadlines as Allow.
+func (b *PodBlacklist) IsBlacklisted(pod *v1.Pod) bool {
+	blocked, _ := b.exclusions(pod, time.Now())
+	return blocked
+}
+
+// exclusions checks both routing choices under the same read lock.
+func (b *PodBlacklist) exclusions(pod *v1.Pod, now time.Time) (blocked, blockedWithoutKV bool) {
 	if !Enabled || pod == nil {
-		return true
+		return false, false
 	}
-	key := PodKey(pod)
-	v, ok := b.pods.Load(key)
+	v, ok := b.pods.Load(PodKey(pod))
 	if !ok {
-		return true
+		return false, false
 	}
 	state, ok := v.(*podFailureState)
 	if !ok {
 		klog.Errorf("PodBlacklist: unexpected type %T stored for pod %s; treating as allowed", v, podDesc(pod, "", ""))
-		return true
+		return false, false
 	}
-
 	state.mu.RLock()
 	defer state.mu.RUnlock()
-	return state.uid != string(pod.UID) || !state.blocksLocked(time.Now())
-}
-
-// IsBlacklisted is a read-only exclusion check (open breaker, request-failure
-// block or load-excluded). It and Allow answer from the same deadline-aware check
-// (blocksLocked): only a pod that is load-excluded, or open or request-blocked
-// before its deadline, is reported, and a pod whose block has ended is not.
-func (b *PodBlacklist) IsBlacklisted(pod *v1.Pod) bool {
-	if !Enabled || pod == nil {
-		return false
+	if state.uid != string(pod.UID) {
+		return false, false
 	}
-	key := PodKey(pod)
-	v, ok := b.pods.Load(key)
-	if !ok {
-		return false
-	}
-	state, ok := v.(*podFailureState)
-	if !ok {
-		klog.Errorf("PodBlacklist: unexpected type %T stored for pod %s; treating as not blacklisted", v, podDesc(pod, "", ""))
-		return false
-	}
-
-	state.mu.RLock()
-	defer state.mu.RUnlock()
-	return state.uid == string(pod.UID) && state.blocksLocked(time.Now())
+	other := state.blocksBesidesKVLocked(now)
+	return other || now.Before(state.kvExcludedUntil), other
 }
 
 // IsQuarantined reports whether pod is inside the one-hour block the probe
@@ -838,6 +833,9 @@ func (b *PodBlacklist) BlacklistReason(pod *v1.Pod) string {
 	}
 
 	var reasons []string
+	if time.Now().Before(state.kvExcludedUntil) {
+		reasons = append(reasons, "GPU KV cache pressure: usage went above 90% and has not dropped to 80%")
+	}
 	if state.loadExcluded {
 		reasons = append(reasons, "load outlier: running+waiting request count is a statistical outlier among its replicas")
 	}
@@ -993,8 +991,8 @@ func (b *PodBlacklist) OnPodFlakyReAdd(pod *v1.Pod) {
 	}
 }
 
-// IsPodFailureStatus reports whether an HTTP status from the upstream, as the gateway sees it
-// in the response headers, counts against the pod that served it: 502, 503 or 504. Those are the
+// IsPodFailureStatus reports whether an HTTP status, as the gateway sees it in the response
+// headers, counts against the pod the request was routed to: 502, 503 or 504. Those are the
 // statuses that say the pod, or something between the gateway and the engine, could not serve
 // the request: an engine that is shedding or has lost its backend, a sidecar or proxy in front of
 // it that cannot reach it, a request that timed out.
@@ -1011,9 +1009,9 @@ func (b *PodBlacklist) OnPodFlakyReAdd(pod *v1.Pod) {
 //   - A 501 says the engine does not implement the route, a configuration matter for every request.
 //   - How a stream ends does not count either (see RecordResponse).
 //
-// Only statuses that reach the gateway can count, and the ones Envoy generates itself do not on
-// the pinned Envoy: it skips ext_proc for its own local replies (a connection refused or reset
-// before any response, a timeout), so those 503s and 504s never arrive here. See the README.
+// Only statuses that reach the gateway can count. The 503s and 504s Envoy generates itself (a
+// connection refused or reset before any response, a timeout) arrive on Envoy 1.39.6 and do not
+// on 1.33.2, which skips ext_proc for its own local replies. See the README.
 func IsPodFailureStatus(status int) bool {
 	switch status {
 	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
@@ -1037,7 +1035,8 @@ func IsPodFailureStatus(status int) bool {
 // responses in a row that are not failures end it, or requestTripDecay passes without a block. A
 // healthy probe sweep neither lifts a request block nor shortens the backoff.
 //
-//   - A response that arrives while the pod is already excluded, by any source, is ignored. Those
+//   - A response that arrives while the pod is already excluded, by any source but KV pressure,
+//     is ignored (a pod under KV pressure can still be routed to, see FilterWithKVFallback). Those
 //     are requests that were in flight when the block began, and counting them would stack
 //     blocks for one incident, or, for the successes, end a probation that has not started.
 //   - Only a failure creates an entry. A success looks for one and returns when there is none,
@@ -1104,7 +1103,7 @@ func (b *PodBlacklist) RecordResponse(pod *v1.Pod, status int) (blocked bool) {
 		state.adoptLocked(pod)
 		now := time.Now()
 		state.lapseLocked(now)
-		if state.blocksLocked(now) {
+		if state.blocksBesidesKVLocked(now) {
 			ignored = true
 			return
 		}
@@ -1190,12 +1189,17 @@ func (b *PodBlacklist) recordHealthySweep(pod *v1.Pod, key string, state *podFai
 			lifted = true
 		}
 	}
+	stillBlocked := state.blocksLocked(now)
 	b.syncCountLocked(state)
 	state.mu.Unlock()
 	if lifted {
 		emitRecovery(pod, recoverProbeHealthy)
 		addr, model := podTarget(pod, "", "")
-		klog.InfoS("pod un-blacklisted: background probes found it healthy",
+		msg := "pod un-blacklisted: background probes found it healthy"
+		if stillBlocked {
+			msg = "background probes found pod healthy; still blacklisted for another reason"
+		}
+		klog.InfoS(msg,
 			"pod", key, "addr", addr, "model", model, "healthySweeps", healthySweeps)
 	}
 }
@@ -1315,7 +1319,7 @@ func (b *PodBlacklist) RecordProbeResult(pod *v1.Pod, result ProbeResult, failur
 }
 
 // HasExcluded reports whether any tracked entry can currently exclude its pod
-// (load-excluded, open breaker, or request-failure block). It reads the same
+// (load, KV pressure, open breaker or request failures). It reads the same
 // atomic counter FilterBlacklisted uses to skip per-pod lookups on a healthy
 // fleet: false guarantees no pod is excluded, while true means callers should
 // consult FilterBlacklisted or Allow.
@@ -1328,26 +1332,54 @@ func (b *PodBlacklist) HasExcluded() bool {
 // and when it does look, it allocates only if it finds a pod to drop. Callers must not
 // modify the result in place.
 func (b *PodBlacklist) FilterBlacklisted(pods []*v1.Pod) []*v1.Pod {
+	kept, _ := b.filter(pods, false)
+	return kept
+}
+
+// FilterWithKVFallback also returns the pods eligible if routing relaxes KV
+// pressure. Both lists preserve input order and may share the input slice.
+func (b *PodBlacklist) FilterWithKVFallback(pods []*v1.Pod) (kept, withoutKV []*v1.Pod) {
+	return b.filter(pods, true)
+}
+
+func (b *PodBlacklist) filter(pods []*v1.Pod, fallback bool) (kept, withoutKV []*v1.Pod) {
 	if !b.HasExcluded() {
-		return pods
+		return pods, pods
 	}
-	var out []*v1.Pod // allocated at the first pod to drop
+	// Borrow a contiguous prefix. Allocate only if a later survivor follows
+	// a gap, so a fully excluded fleet needs no scratch space.
+	keep := func(out []*v1.Pod, i int) []*v1.Pod {
+		if len(out) == i {
+			return pods[: i+1 : i+1]
+		}
+		if cap(out) == len(out) {
+			buf := make([]*v1.Pod, len(out), len(pods))
+			copy(buf, out)
+			out = buf
+		}
+		return append(out, pods[i])
+	}
+	kept = pods[:0:0]
+	now := time.Now()
 	for i, pod := range pods {
-		if b.Allow(pod) {
-			if out != nil {
-				out = append(out, pod)
+		blocked, other := b.exclusions(pod, now)
+		if !blocked {
+			kept = keep(kept, i)
+		}
+		// Both answers coincide until the first KV-only exclusion.
+		if fallback && !other {
+			if blocked && withoutKV == nil {
+				withoutKV = kept[:len(kept):len(kept)]
 			}
-			continue
-		}
-		if out == nil {
-			out = make([]*v1.Pod, i, len(pods))
-			copy(out, pods[:i])
+			if withoutKV != nil {
+				withoutKV = keep(withoutKV, i)
+			}
 		}
 	}
-	if out == nil {
-		return pods
+	if withoutKV == nil {
+		withoutKV = kept
 	}
-	return out
+	return kept, withoutKV
 }
 
 // StartSweep starts the goroutine that prunes breaker entries that have not
@@ -1394,6 +1426,9 @@ func (b *PodBlacklist) sweepStale(now time.Time) {
 		// while blacklisted would otherwise lose its entry, and the rest of
 		// its block, 30 minutes into an hour.
 		last := state.lastUpdated
+		if state.kvExcludedUntil.After(last) {
+			last = state.kvExcludedUntil
+		}
 		if state.openUntil.After(last) {
 			last = state.openUntil
 		}

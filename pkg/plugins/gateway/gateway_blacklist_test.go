@@ -899,3 +899,68 @@ func TestShutdown_CacheWithoutRegistriesIsFine(t *testing.T) {
 
 	assert.NotPanics(t, server.Shutdown)
 }
+
+func TestPodKVUsageUsesCachedSampleExpiry(t *testing.T) {
+	pod := blacklistTestPod("1")
+	store := cache.NewWithPodsModelMetricsForTest([]*v1.Pod{pod}, "test-model", map[string]map[string]metrics.MetricValue{
+		"1": {metrics.KVCacheUsagePerc: &metrics.SimpleMetricValue{Value: .95}},
+	})
+	server := &Server{cache: store}
+	record, err := store.GetMetricRecordByPodModel(pod.Name, pod.Namespace, "test-model", metrics.KVCacheUsagePerc)
+	require.NoError(t, err)
+	value, expiry := server.podKVUsage(pod, "test-model")
+	assert.Equal(t, .95, value)
+	assert.Equal(t, record.Timestamp.Add(cache.RoutingMetricStaleThreshold()), expiry)
+	_, missing := server.podKVUsage(blacklistTestPod("2"), "test-model")
+	assert.True(t, missing.IsZero())
+	value, expiry = server.podKVUsage(nil, "test-model")
+	assert.Zero(t, value)
+	assert.True(t, expiry.IsZero())
+}
+
+func TestLogPodUnBlacklisted_SaysWhenAnotherReasonStillExcludes(t *testing.T) {
+	logs := captureKlogOutput(t)
+	pod := blacklistTestPod("3")
+	mc := new(MockCache)
+	engineQueueMock(mc, pod, []string{"test-model"}, []float64{0}, []float64{0})
+	server := &Server{cache: mc}
+	server.podBlacklist.RecordKVUsage(pod, .95, time.Now().Add(time.Minute))
+
+	server.logPodUnBlacklisted(pod)
+
+	out := logs()
+	assert.Contains(t, out, "still blacklisted for another reason")
+	assert.NotContains(t, out, "pod un-blacklisted")
+}
+
+// kvReadSpyCache reports the KV sweep's reads. It returns no sample, so the sweep goroutine,
+// which the test can stop but not wait for, never writes a blacklist entry.
+type kvReadSpyCache struct {
+	*cache.Store
+	reads chan string
+}
+
+func (c *kvReadSpyCache) GetMetricRecordByPodModel(_, _, _, metricName string) (cache.MetricRecord, error) {
+	select {
+	case c.reads <- metricName:
+	default:
+	}
+	return cache.MetricRecord{}, nil
+}
+
+func TestStartBlacklistSweeps_RunsTheKVCacheSweep(t *testing.T) {
+	store := cache.NewWithPodsModelMetricsForTest([]*v1.Pod{blacklistTestPod("1")}, "test-model", nil)
+	spy := &kvReadSpyCache{Store: store, reads: make(chan string, 1)}
+	server := &Server{cache: spy}
+	stop := make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+
+	server.startBlacklistSweeps(stop)
+
+	select {
+	case metricName := <-spy.reads:
+		assert.Equal(t, metrics.KVCacheUsagePerc, metricName)
+	case <-time.After(4 * time.Second):
+		t.Fatal("the KV cache sweep never read a pod's KV usage")
+	}
+}

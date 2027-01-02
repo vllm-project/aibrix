@@ -133,9 +133,9 @@ type Server struct {
 	videoCompensatingDeleteTimeout time.Duration
 	// encodeExecutor runs the encode stage for E+PD rolesets. nil skips it.
 	encodeExecutor *encode.Executor
-	// podBlacklist is the per-pod exclusion list (probe sweep, load-outlier flag,
-	// flaky re-add, upstream failure statuses) that selectTargetPod consults before routing (see the blacklist package). Its
-	// zero value is ready to use.
+	// podBlacklist is the per-pod exclusion list (probe sweep, load-outlier flag, KV cache
+	// pressure, flaky re-add, upstream failure statuses) that selectTargetPod consults before
+	// routing (see the blacklist package). Its zero value is ready to use.
 	podBlacklist blacklist.PodBlacklist
 	// allBlacklistedLog throttles the "every ready pod is blacklisted" line per model.
 	allBlacklistedLog allBlacklistedLogThrottle
@@ -1191,11 +1191,11 @@ func (s *Server) selectTargetPod(ctx context.Context, routeCtx *types.RoutingCon
 	}
 
 	// Drop pods the blacklist currently excludes (a pod the probe sweep found dead or
-	// degraded, a load outlier, or one that just flapped back in). If that empties the list,
-	// route anyway rather than fail every request outright -- a blacklist is a
-	// soft preference, not a hard exclusion. For PD the same holds per RoleSet: when no
-	// RoleSet is left that the PD router can route to, the blacklist is ignored for the
-	// request (excludeBlacklistedPD).
+	// degraded, a load outlier, one under KV cache pressure, one that failed requests or one
+	// that just flapped back in). If that leaves too few, give up the KV exclusions and, if
+	// that is not enough, route anyway rather than fail every request outright -- a blacklist
+	// is a soft preference, not a hard exclusion. For PD the same holds per RoleSet: when no
+	// RoleSet is left that the PD router can route to (excludeBlacklistedPD).
 	//
 	// The exclusive strategies see every ready pod, so the whole list is filtered here. Every
 	// other request is filtered after the candidate stage, on its K candidates only (below):

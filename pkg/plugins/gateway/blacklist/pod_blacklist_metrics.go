@@ -32,6 +32,7 @@ const (
 	excludeProbeDead     = "probe_dead"
 	excludeProbeDegraded = "probe_degraded"
 	excludeLoadOutlier   = "load_outlier"
+	excludeKVPressure    = "kv_pressure"
 	excludeFlakyReAdd    = "flaky_readd"
 	// excludeRequestFailures: the pod answered requests with upstream failures in a row.
 	excludeRequestFailures = "request_failures"
@@ -57,6 +58,7 @@ const (
 const (
 	recoverProbeHealthy = "probe_healthy"
 	recoverLoadNormal   = "load_recovered"
+	recoverKVNormal     = "kv_recovered"
 )
 
 // The labels carry the pod's model, never the pod: a series per pod would grow with every
@@ -96,10 +98,12 @@ func emitProbeVerdict(pod *v1.Pod, result ProbeResult) {
 	emitPodBlacklistCounter(metrics.GatewayPodBlacklistProbeTotal, pod, "verdict", verdict)
 }
 
-// countExcludedNow is how many entries exclude their pod at now: load-excluded, open or
-// blocked by request failures with a block that has yet to end. It looks at every entry,
-// which are few, so it runs once per sweep and not per request.
+// countExcludedNow counts entries with any active exclusion, including KV
+// pressure. Prune expired KV deadlines during the same traversal.
 func (b *PodBlacklist) countExcludedNow(now time.Time) int64 {
+	if b.excluded.Load() == 0 {
+		return 0
+	}
 	var n int64
 	b.pods.Range(func(_, v any) bool {
 		state, ok := v.(*podFailureState)
@@ -107,10 +111,21 @@ func (b *PodBlacklist) countExcludedNow(now time.Time) int64 {
 			return true
 		}
 		state.mu.RLock()
+		if !state.kvExcludedUntil.IsZero() && !now.Before(state.kvExcludedUntil) {
+			state.mu.RUnlock()
+			state.mu.Lock()
+			// A fresh sample may have arrived while upgrading the lock.
+			if !now.Before(state.kvExcludedUntil) {
+				state.kvExcludedUntil = time.Time{}
+				b.syncCountLocked(state)
+			}
+			defer state.mu.Unlock()
+		} else {
+			defer state.mu.RUnlock()
+		}
 		if state.blocksLocked(now) {
 			n++
 		}
-		state.mu.RUnlock()
 		return true
 	})
 	return n
