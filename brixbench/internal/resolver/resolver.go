@@ -76,6 +76,10 @@ type Test struct {
 	GatewayImageRepository string   `yaml:"-"`
 	GatewayImageTag        string   `yaml:"-"`
 	providerSpecified      bool     `yaml:"-"`
+
+	// RequiresExistingNamespace marks a test that depends on resources already
+	// present in the benchmark namespace, such as a credential Secret.
+	RequiresExistingNamespace bool `yaml:"requiresExistingNamespace"`
 }
 
 func (t *Test) ProviderName() string {
