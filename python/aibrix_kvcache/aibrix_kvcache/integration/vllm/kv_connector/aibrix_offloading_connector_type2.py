@@ -145,6 +145,10 @@ class AIBrixOffloadingConnectorWorker(Type1Worker):
         self,
         metadata: AIBrixOffloadingConnectorMetadata,
     ) -> dict[str, int]:
+        if self._acquired_kvcache_handles:
+            # A prior step aborted before the final wait_for_layer_load;
+            # drain _recv_stream before releasing handles or reusing buffers.
+            self._recv_stream.synchronize()
         self._release_acquired_kvcache_handles()
         self._update_meta_cache(metadata)
 
@@ -306,38 +310,47 @@ class AIBrixOffloadingConnectorWorker(Type1Worker):
         layer_name: str,
     ):
         lid = self.layer_name_idx_mapping[layer_name]
+        is_first_layer = lid == 0
         layer_tensors: list[torch.Tensor] = []
         slot_mapping_offset = 0
+        curr_stream: Optional[torch.cuda.Stream] = None
 
         for seq_request_id in self._acquired_kvcache_handles:
-            if self._acquired_kvcache_handles[seq_request_id] is None:
-                continue
-            if seq_request_id not in metadata:
-                continue
             handle = self._acquired_kvcache_handles[seq_request_id]
-            seq_cached_meta = self._meta_cache[seq_request_id]
-            seq_context_len = metadata[seq_request_id].context_len
-            aligned_context_len = round_down(
-                seq_context_len, self.cache_block_ntokens
-            )
+            if handle is None or seq_request_id not in metadata:
+                continue
 
             kv_blocks = handle.to_tensors()
-            num_fetched_tokens = len(kv_blocks) * self.cache_block_ntokens
+            length = len(kv_blocks) * self.cache_block_ntokens
+            if length == 0:
+                continue
 
-            offset = aligned_context_len
-            length = num_fetched_tokens
+            if is_first_layer:
+                if curr_stream is None:
+                    curr_stream = torch.cuda.current_stream()
+                    # Ensure prior _recv_stream loads finish reading
+                    # _recv_slot_mapping before overwriting it.
+                    curr_stream.wait_stream(self._recv_stream)
+                seq_cached_meta = self._meta_cache[seq_request_id]
+                seq_context_len = metadata[seq_request_id].context_len
+                offset = round_down(seq_context_len, self.cache_block_ntokens)
+                slot_mapping = seq_cached_meta.context_slot_mapping
+                assert slot_mapping is not None
+                self._recv_slot_mapping[
+                    slot_mapping_offset : slot_mapping_offset + length
+                ].copy_(slot_mapping[offset : offset + length])
 
-            self._recv_slot_mapping[
-                slot_mapping_offset : slot_mapping_offset + length
-            ].copy_(
-                seq_cached_meta.context_slot_mapping[offset : offset + length]  # type: ignore[index]
-            )
             slot_mapping_offset += length
             # We are using LCND layout, so the tensors can be split by layers
             layer_tensors.extend([t[lid : lid + 1] for t in kv_blocks])
 
         if slot_mapping_offset == 0:
             return
+
+        if curr_stream is not None:
+            # Wait once per step for the slot-mapping copies on curr_stream;
+            # later layers reuse _recv_slot_mapping without serializing.
+            self._recv_stream.wait_stream(curr_stream)
 
         with torch.cuda.stream(self._recv_stream):
             reshape_and_cache_multi_layer(
