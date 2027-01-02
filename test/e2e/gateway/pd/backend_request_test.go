@@ -139,12 +139,14 @@ func TestPDBackendRequestsMatchGatewayTransformationsAndTargets(t *testing.T) {
 	require.NotEmpty(t, decodePod)
 	require.NotEqual(t, prefillPod, decodePod)
 
+	// Both vLLM legs carry the gateway request ID plus a per-dispatch nonce.
+	dispatchID := waitForPDDispatchRequestID(t, client, e2eConfig.Namespace, []string{prefillPod}, requestID)
 	prefillRecords, err := framework.WaitForMockRequestCount(
-		ctx, client, e2eConfig.Namespace, prefillPod, requestID, 1, backendRecorderTimeout,
+		ctx, client, e2eConfig.Namespace, prefillPod, dispatchID, 1, backendRecorderTimeout,
 	)
 	require.NoError(t, err)
 	decodeRecords, err := framework.WaitForMockRequestCount(
-		ctx, client, e2eConfig.Namespace, decodePod, requestID, 1, backendRecorderTimeout,
+		ctx, client, e2eConfig.Namespace, decodePod, dispatchID, 1, backendRecorderTimeout,
 	)
 	require.NoError(t, err)
 
@@ -152,8 +154,8 @@ func TestPDBackendRequestsMatchGatewayTransformationsAndTargets(t *testing.T) {
 	decode := decodeRecords[0]
 	assert.Equal(t, prefillPod, prefill.Pod, "gateway prefill target must receive the request")
 	assert.Equal(t, decodePod, decode.Pod, "gateway decode target must receive the request")
-	assert.Equal(t, requestID, headerValue(prefill.Headers, "x-request-id"))
-	assert.Equal(t, requestID, headerValue(decode.Headers, "x-request-id"))
+	assert.Equal(t, dispatchID, headerValue(prefill.Headers, "x-request-id"))
+	assert.Equal(t, dispatchID, headerValue(decode.Headers, "x-request-id"))
 	assert.Equal(t, "pd", headerValue(prefill.Headers, "routing-strategy"))
 	assert.Equal(t, response.header.Get("target-pod-ip"), headerValue(decode.Headers, "target-pod"),
 		"Envoy must forward the target address that the gateway reported")
@@ -223,7 +225,7 @@ func TestPDPrefillRequestConnectionFailureIsPropagatedBeforeEnvoyRouting(t *test
 	assert.Equal(t, prefillPod.Name, response.header.Get("prefill-target-pod"))
 	assert.Empty(t, response.header.Get("target-pod"),
 		"the decode target must not be exposed when the prefill request fails before Envoy routing")
-	records, err := framework.QueryMockRequests(ctx, client, e2eConfig.Namespace, prefillPod.Name, requestID)
+	records, err := framework.QueryPDDispatchRequests(ctx, client, e2eConfig.Namespace, prefillPod.Name, requestID)
 	require.NoError(t, err)
 	assert.Empty(t, records, "a refused prefill connection must not reach the backend recorder")
 }

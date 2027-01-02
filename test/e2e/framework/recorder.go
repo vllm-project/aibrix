@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"sort"
 	"testing"
 	"time"
@@ -110,6 +111,66 @@ func QueryAllMockRequests(
 	namespace, podName string,
 ) ([]MockRequestRecord, error) {
 	return queryMockRequests(ctx, client, namespace, podName, "", false)
+}
+
+// QueryPDDispatchRequests returns the records of the requests the gateway sent to
+// a vLLM SHFS pod for one gateway request. Both legs of a dispatch carry the
+// gateway request ID plus a per-dispatch nonce, so the ID alone finds no record.
+func QueryPDDispatchRequests(
+	ctx context.Context,
+	client kubernetes.Interface,
+	namespace, podName, gatewayRequestID string,
+) ([]MockRequestRecord, error) {
+	records, err := QueryAllMockRequests(ctx, client, namespace, podName)
+	if err != nil {
+		return nil, err
+	}
+	return selectPDDispatchRecords(records, gatewayRequestID), nil
+}
+
+func selectPDDispatchRecords(records []MockRequestRecord, gatewayRequestID string) []MockRequestRecord {
+	pattern := regexp.MustCompile("^" + regexp.QuoteMeta(gatewayRequestID) + "-[0-9a-f]{16}$")
+	var matches []MockRequestRecord
+	for _, record := range records {
+		if pattern.MatchString(record.RequestID) {
+			matches = append(matches, record)
+		}
+	}
+	return matches
+}
+
+// WaitForPDDispatchRequestID waits until one of the prefill pods has recorded the
+// vLLM SHFS prefill request of a gateway request, and returns the ID it carries.
+// The decode request of the same dispatch must carry the same ID.
+func WaitForPDDispatchRequestID(
+	t *testing.T,
+	client kubernetes.Interface,
+	namespace string,
+	prefillPods []string,
+	gatewayRequestID string,
+) string {
+	t.Helper()
+	var requestID string
+	err := wait.PollUntilContextTimeout(context.Background(), time.Second, 2*time.Minute, true,
+		func(ctx context.Context) (bool, error) {
+			for _, podName := range prefillPods {
+				records, err := QueryPDDispatchRequests(ctx, client, namespace, podName, gatewayRequestID)
+				if err != nil {
+					t.Logf("recorder query for prefill pod %q failed; retrying: %v", podName, err)
+					continue
+				}
+				if len(records) > 0 {
+					requestID = records[0].RequestID
+					return true, nil
+				}
+			}
+			return false, nil
+		})
+	if err != nil {
+		t.Fatalf("wait for the prefill request of gateway request %q on pods %v: %v",
+			gatewayRequestID, prefillPods, err)
+	}
+	return requestID
 }
 
 // WaitForMockRequestCount waits for exactly expected completed recorder entries

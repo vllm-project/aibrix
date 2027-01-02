@@ -176,8 +176,12 @@ func TestPDContractVLLMSHFS(t *testing.T) {
 	require.NotEmpty(t, decodePod, "target-pod header must be set")
 	require.NotEqual(t, prefillPod, decodePod, "prefill and decode pods must differ")
 
+	// vLLM before v0.36.0 pairs the two legs by this header in NIXL push mode, so
+	// both must carry one ID that no other dispatch uses.
+	dispatchID := waitForPDDispatchRequestID(t, k8sClient, e2eConfig.Namespace,
+		[]string{prefillPod}, gatewayRequestID)
 	prefill, decode := waitForSuccessfulPDLegs(t, k8sClient, e2eConfig.Namespace,
-		prefillPod, decodePod, gatewayRequestID, "vllm")
+		prefillPod, decodePod, dispatchID, "vllm")
 	require.Equal(t, "/v1/chat/completions", prefill.Path)
 	require.Equal(t, "/v1/chat/completions", decode.Path)
 	require.Equal(t, "prefill", prefill.Role)
@@ -191,11 +195,13 @@ func TestPDContractVLLMSHFS(t *testing.T) {
 	prefillBody := decodeMockRequestBody(t, prefill)
 	prefillTransfer := requireNestedMap(t, prefillBody, "kv_transfer_params")
 	require.Equal(t, true, prefillTransfer["do_remote_decode"])
+	require.Equal(t, dispatchID, prefillTransfer["transfer_id"])
 
 	decodeBody := decodeMockRequestBody(t, decode)
 	decodeTransfer := requireNestedMap(t, decodeBody, "kv_transfer_params")
 	require.Equal(t, false, decodeTransfer["do_remote_decode"])
 	require.Equal(t, true, decodeTransfer["do_remote_prefill"])
+	require.Equal(t, dispatchID, decodeTransfer["transfer_id"])
 	require.NotEmpty(t, decodeTransfer["remote_engine_id"])
 	require.NotEmpty(t, requireNestedSlice(t, decodeTransfer, "remote_block_ids"))
 	require.NotEmpty(t, decodeTransfer["remote_host"])

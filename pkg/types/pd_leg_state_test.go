@@ -80,6 +80,10 @@ func TestPDLegStateNilReceiverIsInert(t *testing.T) {
 	assert.Nil(t, bare.PrefillSucceeded())
 	assert.True(t, bare.PrefillSucceededAt().IsZero())
 	assert.True(t, bare.LastDecodeChunk().IsZero())
+
+	var nilCtx *RoutingContext
+	assert.NotPanics(t, func() { nilCtx.SendPDRequestIDAsHeader() })
+	assert.Empty(t, nilCtx.EngineRequestID())
 }
 
 // The prefill-success edge has the same close-once contract as the failure
@@ -214,6 +218,9 @@ func TestPDLegStateReplacedOnReset(t *testing.T) {
 	old := ctx.PDLeg()
 	require.NotNil(t, old)
 	old.SetRID("req-1-aaaaaaaabbbbbbbb")
+	assert.Equal(t, "req-1", ctx.EngineRequestID(), "a rid alone must not change X-Request-Id")
+	ctx.SendPDRequestIDAsHeader()
+	assert.Equal(t, "req-1-aaaaaaaabbbbbbbb", ctx.EngineRequestID())
 	old.MarkDecodeResponded()
 	old.SetDecodeTarget("10.0.0.1:8000", "decode-1")
 	require.True(t, old.SetPrefillFailure(&PrefillFailure{Class: "timeout"}))
@@ -225,6 +232,7 @@ func TestPDLegStateReplacedOnReset(t *testing.T) {
 	require.NotNil(t, fresh)
 	require.NotSame(t, old, fresh)
 	assert.Empty(t, ctx.PDRequestID())
+	assert.Equal(t, "req-2", ctx.EngineRequestID())
 	assert.False(t, ctx.DecodeResponded())
 	assert.Nil(t, ctx.PrefillFailure())
 	addr, name := ctx.DecodeTarget()

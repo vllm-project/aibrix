@@ -86,6 +86,10 @@ type PDLegState struct {
 	// read it.
 	rid atomic.Pointer[string]
 
+	// ridInHeader marks engines that also get rid as the X-Request-Id of both
+	// legs (see RoutingContext.EngineRequestID).
+	ridInHeader atomic.Bool
+
 	// decodeResponded is set the first time anything comes back from the decode
 	// pod for this request (response headers, or the first response body chunk
 	// when the filter chain is configured without header callbacks). Once set,
@@ -564,6 +568,29 @@ func (r *RoutingContext) SetPDRequestID(rid string) {
 // PD legs, or "" when this request has no gateway-owned rid.
 func (r *RoutingContext) PDRequestID() string {
 	return r.PDLeg().RID()
+}
+
+// SendPDRequestIDAsHeader makes EngineRequestID return PDRequestID.
+func (r *RoutingContext) SendPDRequestIDAsHeader() {
+	if leg := r.PDLeg(); leg != nil {
+		leg.ridInHeader.Store(true)
+	}
+}
+
+// EngineRequestID returns the X-Request-Id sent to the engine pods. It is
+// RequestID, except for engines that pair the two PD legs by this header. They
+// need an id that no other dispatch uses, and RequestID can be the trace id of
+// the client, which several requests share.
+func (r *RoutingContext) EngineRequestID() string {
+	if r == nil {
+		return ""
+	}
+	if leg := r.PDLeg(); leg != nil && leg.ridInHeader.Load() {
+		if rid := leg.RID(); rid != "" {
+			return rid
+		}
+	}
+	return r.RequestID
 }
 
 // MarkDecodeResponded records that the decode pod has started responding.

@@ -188,6 +188,18 @@ func TestQueryMockRequestsUsesPodProxy(t *testing.T) {
 	require.Len(t, records, 2)
 }
 
+func TestSelectPDDispatchRecords(t *testing.T) {
+	records := []MockRequestRecord{
+		{RequestID: "request-1"},
+		{RequestID: "request-1-0123456789abcdef"},
+		{RequestID: "request-1-0123456789abcdef0"},
+		{RequestID: "request-10-0123456789abcdef"},
+		{RequestID: "other-request-1-0123456789abcdef"},
+	}
+
+	require.Equal(t, records[1:2], selectPDDispatchRecords(records, "request-1"))
+}
+
 func TestQueryMockRequestsRejectsNilClient(t *testing.T) {
 	_, err := QueryMockRequests(context.Background(), nil, "test", "mock-pod", "request-1")
 

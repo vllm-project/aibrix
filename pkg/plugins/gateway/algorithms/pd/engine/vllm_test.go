@@ -72,7 +72,8 @@ func TestVLLMTransferIDOnBothLegs(t *testing.T) {
 
 	assert.True(t, strings.HasPrefix(prefillID, "req-1-"), "transfer_id should start with the request id: %s", prefillID)
 	assert.Equal(t, prefillID, decodeID, "vLLM pairs the two legs by transfer_id")
-	assert.Equal(t, "req-1", ctx.RequestID, "X-Request-Id is sent from RequestID and must not change")
+	assert.Equal(t, prefillID, ctx.EngineRequestID(), "vLLM before v0.36.0 pairs the two legs by X-Request-Id")
+	assert.Equal(t, "req-1", ctx.RequestID, "logs and the client-facing request id must not change")
 
 	kv := gjson.GetBytes(ctx.ReqBody, "kv_transfer_params")
 	assert.Equal(t, "10.0.0.1", kv.Get("remote_host").String())
@@ -115,6 +116,7 @@ func TestVLLMNixlAgentGetsNoTransferID(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, vllmTestBody, string(prefillBody))
 	assert.Empty(t, ctx.PDRequestID(), "NIXLAgent does not use the id, so none should be created")
+	assert.Equal(t, "req-1", ctx.EngineRequestID())
 }
 
 // BenchmarkVLLMHandler covers the gateway's JSON work for one PD dispatch: the

@@ -48,13 +48,14 @@ const pdClientBody = `{"model":"llama2-7b",` +
 	`"properties":{"z":{"type":"string"},"a":{"type":"integer"}},"required":["z","a"]}}}],` +
 	`"temperature":0.7,"max_tokens":128,"stream":false}`
 
-// fakePrefillServer stands in for the prefill pod: it records every request
-// body it receives and answers with a fixed JSON response.
+// fakePrefillServer stands in for the prefill pod: it records the body and the
+// X-Request-Id of every request and answers with a fixed JSON response.
 type fakePrefillServer struct {
 	server   *httptest.Server
 	response string
 	mu       sync.Mutex
 	bodies   [][]byte
+	ids      []string
 }
 
 func newFakePrefillServer(response string) *fakePrefillServer {
@@ -63,6 +64,7 @@ func newFakePrefillServer(response string) *fakePrefillServer {
 		body, _ := io.ReadAll(r.Body)
 		p.mu.Lock()
 		p.bodies = append(p.bodies, body)
+		p.ids = append(p.ids, r.Header.Get("X-Request-Id"))
 		p.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(p.response))
@@ -81,6 +83,12 @@ func (p *fakePrefillServer) receivedBodies() [][]byte {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return append([][]byte(nil), p.bodies...)
+}
+
+func (p *fakePrefillServer) receivedRequestIDs() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.ids...)
 }
 
 // pdPods returns one prefill pod (pointing at the fake prefill server on
@@ -144,6 +152,13 @@ func expectPrefillControlFields(prefillBody []byte) {
 	Expect(gjson.GetBytes(prefillBody, "min_tokens").Exists()).To(BeFalse())
 }
 
+// expectPlainRequestID asserts that both legs carry the gateway's request id.
+func expectPlainRequestID(fixture *gatewayFixture, prefill *fakePrefillServer) {
+	Expect(prefill.receivedRequestIDs()).To(Equal([]string{fixture.requestID}))
+	expectHeader(findRequestBodyResponse(fixture.stream.responses()).GetHeaderMutation().GetSetHeaders(),
+		"X-Request-Id", fixture.requestID)
+}
+
 func runPD(
 	engine string, prefill *fakePrefillServer, extraPrefillLabels map[string]string, body string,
 ) *gatewayFixture {
@@ -177,7 +192,11 @@ var _ = Describe("Gateway PD request body integrity", Label("gateway", "integrat
 				`"remote_block_ids":null,"remote_host":null,"remote_port":null,` +
 				`"transfer_id":` + raw(prefillBodies[0], "kv_transfer_params.transfer_id") + `}`))
 		transferID := gjson.GetBytes(prefillBodies[0], "kv_transfer_params.transfer_id").String()
-		Expect(transferID).NotTo(BeEmpty())
+		Expect(transferID).To(HavePrefix(fixture.requestID + "-"))
+		Expect(prefill.receivedRequestIDs()).To(Equal([]string{transferID}),
+			"vLLM before v0.36.0 pairs the legs by X-Request-Id")
+		expectHeader(findRequestBodyResponse(fixture.stream.responses()).GetHeaderMutation().GetSetHeaders(),
+			"X-Request-Id", transferID)
 
 		decode := decodeBody(fixture)
 		Expect(gjson.GetBytes(decode, "kv_transfer_params.transfer_id").String()).To(Equal(transferID))
@@ -207,6 +226,7 @@ var _ = Describe("Gateway PD request body integrity", Label("gateway", "integrat
 		decode := decodeBody(fixture)
 		expectNestedIdentical([]byte(pdClientBody), decode, "decode body")
 		Expect(raw(decode, "disagg_prefill_resp")).To(Equal(prefillResponse), "prefill response must be embedded verbatim")
+		expectPlainRequestID(fixture, prefill)
 	})
 
 	It("preserves nested fields and large ints on the TensorRT-LLM bodies", func() {
@@ -234,6 +254,7 @@ var _ = Describe("Gateway PD request body integrity", Label("gateway", "integrat
 		Expect(raw(decode, "disaggregated_params.ctx_request_id")).To(Equal("9007199254740993"))
 		Expect(gjson.GetBytes(decode, "disaggregated_params.encoded_opaque_state").String()).To(Equal("AQID"))
 		Expect(raw(decode, "prompt_token_ids")).To(Equal("[1,2,3]"), "chat completions carry prompt_token_ids into decode")
+		expectPlainRequestID(fixture, prefill)
 	})
 
 	It("shares SGLang bootstrap fields between the decode body and the async prefill body", func() {
@@ -256,6 +277,7 @@ var _ = Describe("Gateway PD request body integrity", Label("gateway", "integrat
 		expectPrefillControlFields(prefillBody)
 		Expect(raw(prefillBody, "bootstrap_room")).To(Equal(room.Raw), "prefill and decode must share one bootstrap_room")
 		Expect(gjson.GetBytes(prefillBody, "bootstrap_host").String()).To(Equal("127.0.0.1"))
+		expectPlainRequestID(fixture, prefill)
 	})
 
 	DescribeTable("rejects a duplicated gateway-controlled key with 400 before any prefill call",

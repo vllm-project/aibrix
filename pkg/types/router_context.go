@@ -958,7 +958,8 @@ func (r *RoutingContext) reset(ctx context.Context, algorithms RoutingAlgorithm,
 // (the prefill/decode request trackers, the token-load ledger and the prefix credits). Callers
 // must key those maps by this, not by RequestID: RequestID equals the client traceparent trace
 // id when one is sent, so concurrent or retried requests can share it and corrupt one pod's load
-// accounting. RequestID stays the client-facing/propagated id for logs, headers and the engine rid.
+// accounting. RequestID stays the client-facing/propagated id for logs and headers, and the prefix of
+// the per-dispatch engine rid (see EngineRequestID).
 //
 // It is valid only on a context built via NewRoutingContext (which mints the key in reset). A
 // bare &RoutingContext{} -- e.g. the model-less contexts the metrics helpers construct -- has an

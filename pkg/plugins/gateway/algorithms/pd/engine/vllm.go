@@ -59,7 +59,9 @@ func (h *VLLMHandler) ControlledFields() []string { return transfer.AllControlle
 
 // AugmentPrefillRequest lets the agent resolved for the prefill pod write the
 // prefill request. For SHFS it first creates the id that pairs the two legs of
-// this dispatch; the agent reads it from routingCtx for both requests.
+// this dispatch. The agent sends it as transfer_id, which vLLM pairs by since
+// v0.36.0 in NIXL push mode. Earlier versions pair by X-Request-Id, so the id is
+// sent as that header too.
 func (h *VLLMHandler) AugmentPrefillRequest(
 	routingCtx *types.RoutingContext,
 	pod *v1.Pod,
@@ -71,6 +73,7 @@ func (h *VLLMHandler) AugmentPrefillRequest(
 	}
 	if agent.Type() == transfer.ConnectorTypeSHFS {
 		routingCtx.SetPDRequestID(NewPDRequestID(routingCtx.RequestID))
+		routingCtx.SendPDRequestIDAsHeader()
 	}
 	return agent.AugmentPrefillRequest(routingCtx, pod, body)
 }

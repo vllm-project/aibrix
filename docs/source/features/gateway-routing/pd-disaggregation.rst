@@ -150,6 +150,10 @@ When using PD with the Responses API, set the engine label explicitly. If it
 is unset, PD defaults to vLLM. SGLang also overwrites any client-supplied
 ``request_id``; the response id is ``resp_<gateway-request-id>-<nonce>``.
 
+With vLLM and the ``shfs`` agent, both engine pods receive
+``<gateway-request-id>-<nonce>`` as ``X-Request-Id``, so the ``id`` of a
+completion contains this value. The ``request-id`` response header is unchanged.
+
 E+PD is not supported for the Responses API: the encode stage is skipped, so
 requests follow the normal PD path to prefill/decode pods (or the usual
 combined-pod fallback), never to encode pods. Stateful Responses features

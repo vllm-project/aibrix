@@ -221,7 +221,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 			HeaderRoutingStrategy, string(routingAlgorithm),
 			HeaderTargetPod, targetPodIP,
 			"content-length", strconv.Itoa(len(routingCtx.ReqBody)),
-			"X-Request-Id", routingCtx.RequestID)
+			"X-Request-Id", routingCtx.EngineRequestID())
 
 		var targetPodName, targetNamespace string
 		var request_count float64
