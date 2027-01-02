@@ -475,20 +475,6 @@
         }
       }
     },
-    "crd": {
-      "type": "object",
-      "properties": {
-        "enable": {
-          "type": "boolean",
-          "description": "Whether to install CRDs"
-        },
-        "keep": {
-          "type": "boolean",
-          "description": "Whether to keep CRDs when uninstalling"
-        }
-      },
-      "required": ["enable", "keep"]
-    },
     "webhook": {
       "type": "object",
       "properties": {
@@ -508,16 +494,6 @@
         }
       },
       "required": ["enable"]
-    },
-    "certmanager": {
-      "type": "object",
-      "properties": {
-        "enable": {
-          "type": "boolean",
-          "description": "Whether to enable cert-manager integration"
-        }
-      },
-      "required": ["enable"]
     }
   },
   "required": [
@@ -525,10 +501,8 @@
     "gatewayPlugin",
     "gateway",
     "metadata",
-    "crd",
     "webhook",
-    "prometheus",
-    "certmanager"
+    "prometheus"
   ],
   "$defs": {
     "imageSpec": {
