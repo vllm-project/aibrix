@@ -932,6 +932,32 @@ class BaseJobDriver:
             )
         return job
 
+    def _reconcile_completed_tail(
+        self, job: BatchJob, start_index: int
+    ) -> tuple[BatchJob, bool]:
+        """Mark an exhausted pass complete using the job-wide request total.
+
+        Peers can lock every request, leaving this worker's local total at zero.
+        A negative cursor can also mean the job was stopped during the scan.
+        """
+        if (
+            start_index >= 0
+            or job.status.request_counts.total <= 0
+            or self._should_stop_before_proceed(job)
+        ):
+            return job, False
+
+        job = self._mark_job_completed_when_reconciled(job)
+        if job.status.condition != ConditionType.COMPLETED:
+            return job, False
+
+        logger.info(
+            "Job completed, total requests are processed",
+            job_id=job.job_id,
+            total=job.status.request_counts.total,
+        )  # type: ignore[call-arg]
+        return job, True
+
     async def _after_execute_worker(self, job: BatchJob) -> BatchJob:
         return job
 
@@ -1610,13 +1636,8 @@ class BaseJobDriver:
                 raise RuntimeError(f"Job metadata missing for {job_id}")
             job = reloaded_job
             start_index = await self._get_next_pass_start(job)
-            if start_index < 0 and job.status.request_counts.total > 0:
-                job = self._mark_job_completed_when_reconciled(job)
-                logger.info(
-                    "Job completed, total requests are processed",
-                    job_id=job_id,
-                    total=job.status.request_counts.total,
-                )  # type: ignore[call-arg]
+            job, reconciled_completed = self._reconcile_completed_tail(job, start_index)
+            if reconciled_completed:
                 return job
 
         logger.debug(
@@ -1658,6 +1679,7 @@ class BaseJobDriver:
             # There could be request count leaks. We leave finalize to calibrate the counters.
             return await self._finish_stopped_job(job, require_finalize=True)
 
+        reconciled_completed = False
         pending_in_round = 0
         round_drained = asyncio.Event()
         round_drained.set()
@@ -1678,7 +1700,7 @@ class BaseJobDriver:
             )  # type: ignore[call-arg]
 
         async def feed():
-            nonlocal job, start_index, pending_in_round
+            nonlocal job, start_index, pending_in_round, reconciled_completed
             read_timeout = self._request_timeout_seconds(job)
             # The loop is necessary in cases of job driver lock a request but unable to process it (complete or fail), e.g., server crash.
             while start_index >= 0:
@@ -1737,21 +1759,15 @@ class BaseJobDriver:
                 if self._should_stop_before_proceed(job):
                     return
                 start_index = await self._get_next_pass_start(job)
+                job, reconciled_completed = self._reconcile_completed_tail(
+                    job, start_index
+                )
                 if start_index >= 0 and not dispatched_in_pass:
                     # Nothing was dispatchable in this pass, which usually means
                     # the next remaining request is still lock-held by an earlier
                     # timed-out/deferred attempt. Sleep briefly so we poll for
                     # lock expiry / external completion instead of hot-spinning.
                     await asyncio.sleep(self._pending_request_retry_poll_seconds(job))
-                local_request_counts = self._get_local_request_counts(job_id)
-                if start_index < 0 and local_request_counts.total > 0:
-                    job = self._mark_job_completed_when_reconciled(job)
-                    logger.info(
-                        "Job completed, total requests are processed",
-                        job_id=job_id,
-                        total=local_request_counts.total,
-                    )  # type: ignore[call-arg]
-                    return
 
         async def sync_completed_requests() -> None:
             nonlocal job, pending_in_round
@@ -1908,6 +1924,9 @@ class BaseJobDriver:
         if reloaded_job is None:
             raise RuntimeError(f"Job metadata missing for {job_id}")
         job = reloaded_job
+        # get_job may return a fresh snapshot without feed's in-memory condition.
+        if reconciled_completed and not self._should_stop_before_proceed(job):
+            job = self._mark_job_completed_when_reconciled(job)
 
         logger.debug(
             "Worker completed, job state:",
