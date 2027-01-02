@@ -86,7 +86,15 @@ class RestrictedFeatures:
             ValueError: If unknown API is specified or duplicate API configs are found
         """
         for apis, key, value in args:
-            api_list = apis.split(",")
+            # Entries are comma separated, and a space after a comma is easy to
+            # type. Strip each entry so "inference, model-repository" names the
+            # same APIs as "inference,model-repository", and drop empty entries
+            # left by a trailing comma.
+            api_list = [api.strip() for api in apis.split(",") if api.strip()]
+            if not api_list:
+                raise ValueError(
+                    "Restricted API list is empty; specify at least one API name"
+                )
             for api in api_list:
                 # Validate that the API is valid
                 if api not in ENDPOINT_MAPPING:
