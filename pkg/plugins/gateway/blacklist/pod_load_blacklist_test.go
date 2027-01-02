@@ -583,3 +583,24 @@ func TestSweepLoadOutliers_UnlistedModelDoesNotMakePodsDeparted(t *testing.T) {
 	b.sweepLoadOutliers(fakePods{"model-a": {pod1, pod2}, "model-b": {}}, loadTable{"model-a/1": 20, "model-a/2": 20}.depth, nil)
 	assert.False(t, b.IsBlacklisted(pod3))
 }
+
+func TestUnchangedLoadVerdict(t *testing.T) {
+	var b PodBlacklist
+	p := blacklistTestPodWithUID("1", "a")
+	require.True(t, b.SetLoadExcluded(p, true))
+	state := failureStateFor(t, &b, p)
+	last := state.lastUpdated
+	require.False(t, b.SetLoadExcluded(p, true))
+	require.Equal(t, last, state.lastUpdated)
+
+	state.lastUpdated = time.Now().Add(-podBlacklistEntryTTL)
+	require.False(t, b.SetLoadExcluded(p, true))
+	b.sweepStale(time.Now())
+	require.True(t, b.IsBlacklisted(p), "a sustained exclusion survives pruning")
+
+	require.True(t, b.SetLoadExcluded(p, false))
+	state.lastUpdated = time.Now().Add(-2 * podBlacklistEntryTTL)
+	require.False(t, b.SetLoadExcluded(p, false))
+	b.sweepStale(time.Now())
+	require.Zero(t, b.tracked.Load(), "repeated healthy verdicts do not pin entries")
+}

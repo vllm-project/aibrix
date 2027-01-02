@@ -405,37 +405,44 @@ func (s *Server) podEngineQueueDepth(pod *v1.Pod, model string) (float64, bool) 
 	if pod == nil {
 		return 0, false
 	}
-	records, timestamped := s.cache.(cache.MetricRecordCache)
-	now := time.Now()
-	var load float64
-	var collected time.Time
-	for _, name := range [...]string{metrics.NumRequestsRunning, metrics.NumRequestsWaiting} {
-		var value metrics.MetricValue
-		if timestamped {
-			record, err := records.GetMetricRecordByPodModel(pod.Name, pod.Namespace, model, name)
-			if err != nil || record.Timestamp.IsZero() || now.Sub(record.Timestamp) > cache.RoutingMetricStaleThreshold() {
-				return 0, false
-			}
-			// The cache publishes the two gauges separately with one timestamp
-			// per scrape. Never add a new running count to an old waiting count.
-			if !collected.IsZero() && !collected.Equal(record.Timestamp) {
-				return 0, false
-			}
-			collected = record.Timestamp
-			value = record.Value
-		} else {
-			// Preserve existing behavior for value-only cache adapters.
-			var err error
-			value, err = s.cache.GetMetricValueByPodModel(pod.Name, pod.Namespace, model, name)
-			if err != nil {
-				return 0, false
-			}
-		}
-		n, ok := metrics.NumericValue(value)
-		if !ok || n < 0 {
+	var running, waiting cache.MetricRecord
+	switch c := s.cache.(type) {
+	case *cache.Store:
+		running, waiting = c.PodQueueMetrics(pod, model)
+	case cache.MetricRecordCache:
+		var err error
+		running, err = c.GetMetricRecordByPodModel(pod.Name, pod.Namespace, model, metrics.NumRequestsRunning)
+		if err != nil {
 			return 0, false
 		}
-		load += n
+		waiting, err = c.GetMetricRecordByPodModel(pod.Name, pod.Namespace, model, metrics.NumRequestsWaiting)
+		if err != nil {
+			return 0, false
+		}
+	default:
+		// Preserve existing behavior for value-only cache adapters.
+		r, err := c.GetMetricValueByPodModel(pod.Name, pod.Namespace, model, metrics.NumRequestsRunning)
+		if err != nil {
+			return 0, false
+		}
+		w, err := c.GetMetricValueByPodModel(pod.Name, pod.Namespace, model, metrics.NumRequestsWaiting)
+		if err != nil {
+			return 0, false
+		}
+		return queueDepth(r, w)
 	}
-	return load, true
+	if running.Timestamp.IsZero() || !running.Timestamp.Equal(waiting.Timestamp) ||
+		time.Since(running.Timestamp) > cache.RoutingMetricStaleThreshold() {
+		return 0, false
+	}
+	return queueDepth(running.Value, waiting.Value)
+}
+
+func queueDepth(running, waiting metrics.MetricValue) (float64, bool) {
+	r, rok := metrics.NumericValue(running)
+	w, wok := metrics.NumericValue(waiting)
+	if !rok || !wok || r < 0 || w < 0 {
+		return 0, false
+	}
+	return r + w, true
 }

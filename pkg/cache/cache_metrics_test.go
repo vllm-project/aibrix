@@ -2523,3 +2523,33 @@ func TestPodMetricsRefreshDurationCountsOnlyQueuedPods(t *testing.T) {
 	store.worker(store.podMetricsJobs)
 	require.Equal(t, before+1, durationHistogram(t, metrics.PodMetricsRefreshDurationSeconds, nil).GetSampleCount())
 }
+
+func TestPodQueueMetricsConcurrentScrapes(t *testing.T) {
+	store := &Store{}
+	pod := &Pod{Pod: &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "ns", UID: "a"}}}
+	store.metaPods.Store(utils.GeneratePodKey("ns", "p"), pod)
+	start := time.Now()
+	write := func(i int) {
+		store.updatePodMetricsFromTypedResultAt(pod, &metrics.EngineMetricsResult{
+			ModelMetrics: map[string]metrics.MetricValue{
+				"m/" + metrics.NumRequestsRunning: &metrics.SimpleMetricValue{Value: float64(i)},
+				"m/" + metrics.NumRequestsWaiting: &metrics.SimpleMetricValue{Value: float64(1000 - i)},
+			},
+		}, start.Add(time.Duration(i)))
+	}
+	write(0)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 1; i <= 1000; i++ {
+			write(i)
+		}
+	}()
+	defer func() { <-done }()
+	for i := 0; i < 1000; i++ {
+		r, w := store.PodQueueMetrics(pod.Pod, "m")
+		require.False(t, r.Timestamp.IsZero())
+		require.Equal(t, r.Timestamp, w.Timestamp)
+		require.Equal(t, 1000.0, r.Value.GetSimpleValue()+w.Value.GetSimpleValue())
+	}
+}
