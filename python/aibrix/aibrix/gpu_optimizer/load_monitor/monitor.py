@@ -392,6 +392,7 @@ class ModelMonitor:
         logger.debug(f"{self.model_name} initialized")
 
         n = 0
+        failed_since: Optional[float] = None
         while not self.done:
             start = datetime.now().timestamp()
 
@@ -400,6 +401,8 @@ class ModelMonitor:
             try:
                 records, cur_rate = self._load_reader.read(start)
             except LoadReadError as e:
+                if failed_since is None:
+                    failed_since = start
                 logger.warning(
                     f"{self.model_name}: {e}. Keep the last suggestion, retry in {READ_RETRY_INTERVAL}s."
                 )
@@ -411,6 +414,11 @@ class ModelMonitor:
 
             # Keep window rotating
             movingCluster: MovingDBSCANClusterer = clusterers[0]  # type: ignore
+            if failed_since is not None:
+                # No load was recorded during the outage. Counting that time
+                # would make the average request rate too low.
+                movingCluster.skip(start - failed_since)
+                failed_since = None
             if movingCluster.validate():
                 # Data refreshing
                 self._data.trim_head(-movingCluster.length)
