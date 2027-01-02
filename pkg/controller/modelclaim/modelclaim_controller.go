@@ -375,10 +375,12 @@ func (r *ModelClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	// or route-health convergence for this claim.
 	r.reconcilePoolPolicies(ctx, candidates, readings)
 	// Cards whose engines all declare what they cost are divided again by the
-	// planner that placement uses. Each share then follows load, and does not
-	// stay what it was when the last model landed. It runs last, after anything
-	// this pass changed on the cards.
+	// planner that placement uses. Each share then follows load after the
+	// placement and pool-policy changes in this pass.
 	r.divideCards(ctx, candidates, readings)
+	if err := r.retrySourceStops(ctx, pm); err != nil {
+		klog.V(2).InfoS("retry pending source stops", "claim", klog.KObj(pm), "err", err)
+	}
 	// A booting engine is looked at again soon, so it is routed within a few
 	// seconds of being ready. A pass that ended before the health check, as
 	// after a start that failed, keeps its own pace.
@@ -884,9 +886,8 @@ func (r *ModelClaimReconciler) ensureActivated(
 		// being placed against the same memory while this engine loads. It also
 		// carries the KV limit the engine will be held to.
 		//
-		// A replacement takes the place of the failed instance. Its engine is
-		// stopped and its route taken back first; the other engines on that
-		// pod are left as they are.
+		// A move leaves a pending stop on the source before replacing its
+		// record. The old engine can then be stopped after placement.
 		record := modelv1alpha1.ModelClaimInstance{
 			Pod:          pod.Name,
 			Phase:        modelv1alpha1.ModelClaimActivating,
@@ -899,7 +900,9 @@ func (r *ModelClaimReconciler) ensureActivated(
 			previous := pm.Status.Instances[slot]
 			replaced = &previous
 			if !stopped[previous.Pod] {
-				r.stopFailedEngine(ctx, pm, previous.Pod, readings)
+				if err := r.prepareReplacementSource(ctx, pm, previous, readings); err != nil {
+					return 0, err
+				}
 				stopped[previous.Pod] = true
 			}
 			pm.Status.Instances[slot] = record
@@ -1056,15 +1059,23 @@ func failedInstanceSlots(pm *modelv1alpha1.ModelClaim) []int {
 	return slots
 }
 
-// stopFailedEngine takes back this claim's route on a pod and stops its engine
-// there. The engine has already failed for good. Co-resident engines on that
-// pod remain untouched.
-func (r *ModelClaimReconciler) stopFailedEngine(
+// prepareReplacementSource records a pending stop for a move before the
+// instance is replaced. For a failed engine, it withdraws the route and tries
+// to stop the engine before replacement.
+func (r *ModelClaimReconciler) prepareReplacementSource(
 	ctx context.Context,
 	pm *modelv1alpha1.ModelClaim,
-	podName string,
+	previous modelv1alpha1.ModelClaimInstance,
 	readings *runtimeReadings,
-) {
+) error {
+	podName := previous.Pod
+	if movingReason(previous.Reason) {
+		if err := r.recordPendingStop(ctx, pm, podName); err != nil {
+			return fmt.Errorf("record pending stop on %s: %w", podName, err)
+		}
+		return nil
+	}
+
 	r.deannotateWarmPod(ctx, pm.Namespace, podName, pm.Name)
 	if ip := r.podIP(ctx, pm.Namespace, podName); ip != "" {
 		if err := r.Runtime.Deactivate(ctx, ip, DefaultRuntimePort, &DeactivateRequest{
@@ -1076,6 +1087,7 @@ func (r *ModelClaimReconciler) stopFailedEngine(
 		}
 		readings.forget(podName)
 	}
+	return nil
 }
 
 // placementRefused is why a claim was not placed in a pass, as its Scheduled
@@ -2254,7 +2266,7 @@ func (r *ModelClaimReconciler) finalize(
 	if wait := r.drainBeforeStop(ctx, pm); wait > 0 {
 		return ctrl.Result{RequeueAfter: wait}, nil
 	}
-	if err := r.deactivateInstances(ctx, pm); err != nil {
+	if err := errors.Join(r.deactivateInstances(ctx, pm), r.retrySourceStops(ctx, pm)); err != nil {
 		return ctrl.Result{}, err
 	}
 	// The gauges of a model name that another claim keeps are that claim's.
@@ -2361,8 +2373,9 @@ func (r *ModelClaimReconciler) deactivateInstances(ctx context.Context, pm *mode
 		// Deletion retries must respect the client's silence window. Stop itself
 		// bypasses it because one-shot callers such as scale-down still need it.
 		snapshot, err := r.Runtime.Snapshot(ctx, ip, DefaultRuntimePort)
+		modelName := servedModelName(pm)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("read runtime before deactivating model %s on pod %s: %w", servedModelName(pm), inst.Pod, err))
+			errs = append(errs, fmt.Errorf("read runtime before deactivating model %s on pod %s: %w", modelName, inst.Pod, err))
 			continue
 		}
 		// Two claims with one model name could share an engine before names
@@ -2370,14 +2383,19 @@ func (r *ModelClaimReconciler) deactivateInstances(ctx context.Context, pm *mode
 		// it, and only this claim's route is removed.
 		if engineOfAnotherClaim(snapshot, pm) != nil {
 			klog.InfoS("the engine for this model name runs for another claim, so it stays",
-				"pod", inst.Pod, "model", servedModelName(pm), "claim", pm.Name)
+				"pod", inst.Pod, "model", modelName, "claim", pm.Name)
 			continue
 		}
+		request := DeactivateRequest{ModelName: modelName, Mode: DeactivateStop}
+		if snapshot != nil && snapshot.Models != nil {
+			current := snapshotModelByName(snapshot, modelName)
+			if current == nil {
+				continue
+			}
+			request.InstanceID = current.InstanceID
+		}
 		stopCtx, cancel := context.WithTimeout(ctx, r.stopTimeout())
-		err = r.Runtime.Deactivate(stopCtx, ip, DefaultRuntimePort, &DeactivateRequest{
-			ModelName: servedModelName(pm),
-			Mode:      DeactivateStop,
-		})
+		err = r.Runtime.Deactivate(stopCtx, ip, DefaultRuntimePort, &request)
 		cancel()
 		if err != nil {
 			errs = append(errs, fmt.Errorf("deactivate model %s on pod %s: %w", servedModelName(pm), inst.Pod, err))
