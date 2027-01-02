@@ -3405,13 +3405,14 @@ def metrics():
     cpu_running = overrides.get("cpu_running", randint(1, 100))
     waiting = overrides.get("waiting", randint(1, 100))
     swapped = overrides.get("swapped", randint(1, 100))
+    # vLLM exports fractions (1.0 is full), including the legacy GPU alias.
     max_running_capacity = 100
     gpu_cache_usage_perc = overrides.get(
-        "gpu_cache_usage_perc", min(100.0, (running / max_running_capacity) * 100)
+        "gpu_cache_usage_perc", min(1.0, max(0.0, running / max_running_capacity))
     )
-    kv_cache_usage_perc = gpu_cache_usage_perc
+    kv_cache_usage_perc = overrides.get("kv_cache_usage_perc", gpu_cache_usage_perc)
     cpu_cache_usage_perc = overrides.get(
-        "cpu_cache_usage_perc", min(100.0, (cpu_running / max_running_capacity) * 100)
+        "cpu_cache_usage_perc", min(1.0, max(0.0, cpu_running / max_running_capacity))
     )
 
     # Define metrics and their attributes
@@ -3470,19 +3471,19 @@ def metrics():
             "name": "gpu_cache_usage_perc",
             "type": "gauge",
             "description": "GPU KV-cache usage. 1 means 100 percent usage.",
-            "value": overrides.get("gpu_cache_usage_perc", gpu_cache_usage_perc),
+            "value": gpu_cache_usage_perc,
         },
         {
             "name": "kv_cache_usage_perc",
             "type": "gauge",
             "description": "KV-cache usage. 1 means 100 percent usage.",
-            "value": overrides.get("kv_cache_usage_perc", kv_cache_usage_perc),
+            "value": kv_cache_usage_perc,
         },
         {
             "name": "cpu_cache_usage_perc",
             "type": "gauge",
             "description": "CPU KV-cache usage. 1 means 100 percent usage.",
-            "value": overrides.get("cpu_cache_usage_perc", cpu_cache_usage_perc),
+            "value": cpu_cache_usage_perc,
         },
     ]
 

@@ -53,6 +53,22 @@
   "id": null,
   "links": [
     {
+      "type": "link",
+      "title": "Serving",
+      "url": "/d/aibrix-model-serving",
+      "keepTime": true,
+      "includeVars": true,
+      "targetBlank": false
+    },
+    {
+      "type": "link",
+      "title": "Gateway plugins",
+      "url": "/d/aibrix-envoy-gateway-plugin",
+      "keepTime": true,
+      "includeVars": true,
+      "targetBlank": false
+    },
+    {
       "asDropdown": false,
       "icon": "dashboard",
       "includeVars": false,
@@ -76,7 +92,7 @@
       },
       "id": 1,
       "panels": [],
-      "title": "Traffic Demand vs. Ready Capacity (Core Graph 1)",
+      "title": "Traffic and ready capacity · enable AIBRIX_PERF_COLLECTOR_ENABLED",
       "type": "row"
     },
     {
@@ -487,7 +503,7 @@
       "type": "timeseries"
     },
     {
-      "collapsed": false,
+      "collapsed": true,
       "gridPos": {
         "h": 1,
         "w": 24,
@@ -495,361 +511,362 @@
         "y": 17
       },
       "id": 29,
-      "panels": [],
-      "title": "Daily & Weekly Traffic Patterns & Peak / Off-Peak (Requires Recording Rules)",
+      "panels": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "description": "Compares current 5m offered arrival rate against 24 hours ago (-1d) and 7 days ago (-7d). Requires observability/monitor/prometheus_rules_phase0.yaml (queries recorded aibrix:perf_requests_arrived_model:rate5m series only, never scanning raw counters).",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "reqps",
+              "min": 0
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 0,
+            "y": 18
+          },
+          "id": 30,
+          "options": {
+            "legend": {
+              "calcs": [
+                "mean",
+                "lastNotNull",
+                "max"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "11.3.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "max by (model) (aibrix:perf_requests_arrived_model:rate5m{model=~\"$model\"})",
+              "legendFormat": "{{model}} now",
+              "range": true,
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "max by (model) (aibrix:perf_requests_arrived_model:rate5m{model=~\"$model\"} offset 1d)",
+              "legendFormat": "{{model}} -1d",
+              "range": true,
+              "refId": "B"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "max by (model) (aibrix:perf_requests_arrived_model:rate5m{model=~\"$model\"} offset 7d)",
+              "legendFormat": "{{model}} -7d",
+              "range": true,
+              "refId": "C"
+            }
+          ],
+          "title": "Daily & Weekly Traffic Pattern (Now vs. -1d / -7d)",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "description": "Rolling 24h peak, average, and non-zero off-peak arrival RPS per model for diurnal load characterization. Requires observability/monitor/prometheus_rules_phase0.yaml (queries recorded series only, never scanning raw counters).",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "reqps",
+              "min": 0
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 8,
+            "y": 18
+          },
+          "id": 31,
+          "options": {
+            "legend": {
+              "calcs": [
+                "mean",
+                "lastNotNull",
+                "max"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "11.3.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "max by (model) (aibrix:perf_requests_arrived_model:peak_24h{model=~\"$model\"})",
+              "legendFormat": "{{model}} 24h peak",
+              "range": true,
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "avg by (model) (aibrix:perf_requests_arrived_model:avg_24h{model=~\"$model\"})",
+              "legendFormat": "{{model}} 24h avg",
+              "range": true,
+              "refId": "B"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "min by (model) (aibrix:perf_requests_arrived_model:offpeak_24h{model=~\"$model\"})",
+              "legendFormat": "{{model}} 24h off-peak",
+              "range": true,
+              "refId": "C"
+            }
+          ],
+          "title": "24h Peak, Average & Off-Peak Arrival Rate",
+          "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "description": "Ratio of rolling peak to average arrival rate over 24h and 7d windows to quantify burstiness and peak/off-peak headroom. Requires observability/monitor/prometheus_rules_phase0.yaml (queries recorded series only, never scanning raw counters).",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "palette-classic"
+              },
+              "custom": {
+                "axisBorderShow": false,
+                "axisCenteredZero": false,
+                "axisColorMode": "text",
+                "axisLabel": "",
+                "axisPlacement": "auto",
+                "barAlignment": 0,
+                "barWidthFactor": 0.6,
+                "drawStyle": "line",
+                "fillOpacity": 10,
+                "gradientMode": "none",
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                },
+                "insertNulls": false,
+                "lineInterpolation": "smooth",
+                "lineWidth": 2,
+                "pointSize": 5,
+                "scaleDistribution": {
+                  "type": "linear"
+                },
+                "showPoints": "never",
+                "spanNulls": false,
+                "stacking": {
+                  "group": "A",
+                  "mode": "none"
+                },
+                "thresholdsStyle": {
+                  "mode": "off"
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  }
+                ]
+              },
+              "unit": "short",
+              "min": 0
+            },
+            "overrides": []
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 8,
+            "x": 16,
+            "y": 18
+          },
+          "id": 32,
+          "options": {
+            "legend": {
+              "calcs": [
+                "mean",
+                "lastNotNull",
+                "max"
+              ],
+              "displayMode": "table",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "pluginVersion": "11.3.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "avg by (model) (aibrix:perf_requests_arrived_model:peak_to_avg_24h{model=~\"$model\"})",
+              "legendFormat": "{{model}} 24h peak/avg",
+              "range": true,
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${DS_PROMETHEUS}"
+              },
+              "editorMode": "code",
+              "expr": "avg by (model) (aibrix:perf_requests_arrived_model:peak_to_avg_7d{model=~\"$model\"})",
+              "legendFormat": "{{model}} 7d peak/avg",
+              "range": true,
+              "refId": "B"
+            }
+          ],
+          "title": "Peak-to-Average Traffic Ratio (24h / 7d)",
+          "type": "timeseries"
+        }
+      ],
+      "title": "Historical comparisons · requires recording rules and retained data",
       "type": "row"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "description": "Compares current 5m offered arrival rate against 24 hours ago (-1d) and 7 days ago (-7d). Requires observability/monitor/prometheus_rules_phase0.yaml (queries recorded aibrix:perf_requests_arrived_model:rate5m series only, never scanning raw counters).",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "axisBorderShow": false,
-            "axisCenteredZero": false,
-            "axisColorMode": "text",
-            "axisLabel": "",
-            "axisPlacement": "auto",
-            "barAlignment": 0,
-            "barWidthFactor": 0.6,
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "gradientMode": "none",
-            "hideFrom": {
-              "legend": false,
-              "tooltip": false,
-              "viz": false
-            },
-            "insertNulls": false,
-            "lineInterpolation": "smooth",
-            "lineWidth": 2,
-            "pointSize": 5,
-            "scaleDistribution": {
-              "type": "linear"
-            },
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "group": "A",
-              "mode": "none"
-            },
-            "thresholdsStyle": {
-              "mode": "off"
-            }
-          },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              }
-            ]
-          },
-          "unit": "reqps",
-          "min": 0
-        },
-        "overrides": []
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 0,
-        "y": 18
-      },
-      "id": 30,
-      "options": {
-        "legend": {
-          "calcs": [
-            "mean",
-            "lastNotNull",
-            "max"
-          ],
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "pluginVersion": "11.3.1",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "editorMode": "code",
-          "expr": "max by (model) (aibrix:perf_requests_arrived_model:rate5m{model=~\"$model\"})",
-          "legendFormat": "{{model}} now",
-          "range": true,
-          "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "editorMode": "code",
-          "expr": "max by (model) (aibrix:perf_requests_arrived_model:rate5m{model=~\"$model\"} offset 1d)",
-          "legendFormat": "{{model}} -1d",
-          "range": true,
-          "refId": "B"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "editorMode": "code",
-          "expr": "max by (model) (aibrix:perf_requests_arrived_model:rate5m{model=~\"$model\"} offset 7d)",
-          "legendFormat": "{{model}} -7d",
-          "range": true,
-          "refId": "C"
-        }
-      ],
-      "title": "Daily & Weekly Traffic Pattern (Now vs. -1d / -7d)",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "description": "Rolling 24h peak, average, and non-zero off-peak arrival RPS per model for diurnal load characterization. Requires observability/monitor/prometheus_rules_phase0.yaml (queries recorded series only, never scanning raw counters).",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "axisBorderShow": false,
-            "axisCenteredZero": false,
-            "axisColorMode": "text",
-            "axisLabel": "",
-            "axisPlacement": "auto",
-            "barAlignment": 0,
-            "barWidthFactor": 0.6,
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "gradientMode": "none",
-            "hideFrom": {
-              "legend": false,
-              "tooltip": false,
-              "viz": false
-            },
-            "insertNulls": false,
-            "lineInterpolation": "smooth",
-            "lineWidth": 2,
-            "pointSize": 5,
-            "scaleDistribution": {
-              "type": "linear"
-            },
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "group": "A",
-              "mode": "none"
-            },
-            "thresholdsStyle": {
-              "mode": "off"
-            }
-          },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              }
-            ]
-          },
-          "unit": "reqps",
-          "min": 0
-        },
-        "overrides": []
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 8,
-        "y": 18
-      },
-      "id": 31,
-      "options": {
-        "legend": {
-          "calcs": [
-            "mean",
-            "lastNotNull",
-            "max"
-          ],
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "pluginVersion": "11.3.1",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "editorMode": "code",
-          "expr": "max by (model) (aibrix:perf_requests_arrived_model:peak_24h{model=~\"$model\"})",
-          "legendFormat": "{{model}} 24h peak",
-          "range": true,
-          "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "editorMode": "code",
-          "expr": "avg by (model) (aibrix:perf_requests_arrived_model:avg_24h{model=~\"$model\"})",
-          "legendFormat": "{{model}} 24h avg",
-          "range": true,
-          "refId": "B"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "editorMode": "code",
-          "expr": "min by (model) (aibrix:perf_requests_arrived_model:offpeak_24h{model=~\"$model\"})",
-          "legendFormat": "{{model}} 24h off-peak",
-          "range": true,
-          "refId": "C"
-        }
-      ],
-      "title": "24h Peak, Average & Off-Peak Arrival Rate",
-      "type": "timeseries"
-    },
-    {
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${DS_PROMETHEUS}"
-      },
-      "description": "Ratio of rolling peak to average arrival rate over 24h and 7d windows to quantify burstiness and peak/off-peak headroom. Requires observability/monitor/prometheus_rules_phase0.yaml (queries recorded series only, never scanning raw counters).",
-      "fieldConfig": {
-        "defaults": {
-          "color": {
-            "mode": "palette-classic"
-          },
-          "custom": {
-            "axisBorderShow": false,
-            "axisCenteredZero": false,
-            "axisColorMode": "text",
-            "axisLabel": "",
-            "axisPlacement": "auto",
-            "barAlignment": 0,
-            "barWidthFactor": 0.6,
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "gradientMode": "none",
-            "hideFrom": {
-              "legend": false,
-              "tooltip": false,
-              "viz": false
-            },
-            "insertNulls": false,
-            "lineInterpolation": "smooth",
-            "lineWidth": 2,
-            "pointSize": 5,
-            "scaleDistribution": {
-              "type": "linear"
-            },
-            "showPoints": "never",
-            "spanNulls": false,
-            "stacking": {
-              "group": "A",
-              "mode": "none"
-            },
-            "thresholdsStyle": {
-              "mode": "off"
-            }
-          },
-          "mappings": [],
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "green",
-                "value": null
-              }
-            ]
-          },
-          "unit": "short",
-          "min": 0
-        },
-        "overrides": []
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 8,
-        "x": 16,
-        "y": 18
-      },
-      "id": 32,
-      "options": {
-        "legend": {
-          "calcs": [
-            "mean",
-            "lastNotNull",
-            "max"
-          ],
-          "displayMode": "table",
-          "placement": "bottom",
-          "showLegend": true
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "pluginVersion": "11.3.1",
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "editorMode": "code",
-          "expr": "avg by (model) (aibrix:perf_requests_arrived_model:peak_to_avg_24h{model=~\"$model\"})",
-          "legendFormat": "{{model}} 24h peak/avg",
-          "range": true,
-          "refId": "A"
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${DS_PROMETHEUS}"
-          },
-          "editorMode": "code",
-          "expr": "avg by (model) (aibrix:perf_requests_arrived_model:peak_to_avg_7d{model=~\"$model\"})",
-          "legendFormat": "{{model}} 7d peak/avg",
-          "range": true,
-          "refId": "B"
-        }
-      ],
-      "title": "Peak-to-Average Traffic Ratio (24h / 7d)",
-      "type": "timeseries"
     },
     {
       "collapsed": false,
@@ -857,11 +874,11 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 26
+        "y": 18
       },
       "id": 6,
       "panels": [],
-      "title": "Queue Wait: Gateway vs. Engine & End-to-End Duration (Core Graph 2)",
+      "title": "Queue and request latency · engine wait requires native metrics",
       "type": "row"
     },
     {
@@ -927,7 +944,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 27
+        "y": 19
       },
       "id": 7,
       "options": {
@@ -1048,7 +1065,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 27
+        "y": 19
       },
       "id": 8,
       "options": {
@@ -1169,7 +1186,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 27
+        "y": 19
       },
       "id": 9,
       "options": {
@@ -1233,7 +1250,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 35
+        "y": 27
       },
       "id": 10,
       "panels": [],
@@ -1303,7 +1320,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 36
+        "y": 28
       },
       "id": 11,
       "options": {
@@ -1424,7 +1441,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 36
+        "y": 28
       },
       "id": 12,
       "options": {
@@ -1545,7 +1562,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 44
+        "y": 36
       },
       "id": 13,
       "options": {
@@ -1678,7 +1695,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 44
+        "y": 36
       },
       "id": 14,
       "options": {
@@ -1778,7 +1795,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 52
+        "y": 44
       },
       "id": 39,
       "options": {
@@ -1878,7 +1895,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 52
+        "y": 44
       },
       "id": 40,
       "options": {
@@ -1920,7 +1937,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 60
+        "y": 52
       },
       "id": 15,
       "panels": [],
@@ -1990,7 +2007,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 61
+        "y": 53
       },
       "id": 16,
       "options": {
@@ -2089,7 +2106,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 61
+        "y": 53
       },
       "id": 17,
       "options": {
@@ -2188,7 +2205,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 61
+        "y": 53
       },
       "id": 18,
       "options": {
@@ -2230,11 +2247,11 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 69
+        "y": 61
       },
       "id": 19,
       "panels": [],
-      "title": "Workload Shape, Token Distributions, Prefix Cache & GPU Efficiency",
+      "title": "Workload shape and efficiency · GPU panels require DCGM and Pod mapping",
       "type": "row"
     },
     {
@@ -2300,7 +2317,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 70
+        "y": 62
       },
       "id": 20,
       "options": {
@@ -2410,7 +2427,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 70
+        "y": 62
       },
       "id": 33,
       "options": {
@@ -2498,7 +2515,7 @@
           "refId": "F"
         }
       ],
-      "title": "Input & Output Token Length Percentiles (P50 / P95 / P99 \u2014 vLLM Scrape)",
+      "title": "Input & Output Token Length Percentiles (P50 / P95 / P99 — vLLM Scrape)",
       "type": "timeseries"
     },
     {
@@ -2565,7 +2582,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 78
+        "y": 70
       },
       "id": 21,
       "options": {
@@ -2665,7 +2682,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 78
+        "y": 70
       },
       "id": 22,
       "options": {
@@ -2764,7 +2781,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 78
+        "y": 70
       },
       "id": 34,
       "options": {
@@ -2874,7 +2891,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 86
+        "y": 78
       },
       "id": 35,
       "options": {
@@ -2984,7 +3001,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 86
+        "y": 78
       },
       "id": 36,
       "options": {
@@ -3084,7 +3101,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 86
+        "y": 78
       },
       "id": 23,
       "options": {
@@ -3137,11 +3154,11 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 94
+        "y": 86
       },
       "id": 24,
       "panels": [],
-      "title": "Disaggregated P/D Breakdown, Outcome Health & Collector Data Quality",
+      "title": "Disaggregated serving, request outcomes and telemetry coverage",
       "type": "row"
     },
     {
@@ -3207,7 +3224,7 @@
         "h": 8,
         "w": 8,
         "x": 0,
-        "y": 95
+        "y": 87
       },
       "id": 26,
       "options": {
@@ -3306,7 +3323,7 @@
         "h": 8,
         "w": 8,
         "x": 8,
-        "y": 95
+        "y": 87
       },
       "id": 37,
       "options": {
@@ -3405,7 +3422,7 @@
         "h": 8,
         "w": 8,
         "x": 16,
-        "y": 95
+        "y": 87
       },
       "id": 38,
       "options": {
@@ -3526,7 +3543,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 103
+        "y": 95
       },
       "id": 25,
       "options": {
@@ -3626,7 +3643,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 103
+        "y": 95
       },
       "id": 41,
       "options": {
@@ -3726,7 +3743,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 111
+        "y": 103
       },
       "id": 27,
       "options": {
@@ -3825,7 +3842,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 111
+        "y": 103
       },
       "id": 28,
       "options": {
@@ -3867,7 +3884,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 119
+        "y": 111
       },
       "id": 42,
       "panels": [],
@@ -3937,7 +3954,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 120
+        "y": 112
       },
       "id": 43,
       "options": {
@@ -4058,7 +4075,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 120
+        "y": 112
       },
       "id": 44,
       "options": {
@@ -4157,7 +4174,7 @@
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 128
+        "y": 120
       },
       "id": 45,
       "options": {
@@ -4267,7 +4284,7 @@
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 128
+        "y": 120
       },
       "id": 46,
       "options": {
@@ -4320,7 +4337,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 136
+        "y": 128
       },
       "id": 47,
       "panels": [
@@ -4387,7 +4404,7 @@
             "h": 8,
             "w": 24,
             "x": 0,
-            "y": 137
+            "y": 129
           },
           "id": 48,
           "options": {
