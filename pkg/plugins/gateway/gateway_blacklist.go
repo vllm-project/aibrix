@@ -281,12 +281,12 @@ func blacklistFallbackReason(kept, total int) string {
 // because of that. A non-empty reason means the blacklist has to be ignored altogether, and
 // kept is then what all the exclusions left.
 func (s *Server) filterWithinCap(pods []*v1.Pod) (kept []*v1.Pod, reason string, ignoredKV bool) {
-	kept = s.podBlacklist.FilterBlacklisted(pods)
+	kept, besidesKV := s.podBlacklist.FilterWithKVFallback(pods)
 	reason = blacklistFallbackReason(len(kept), len(pods))
 	if reason == "" {
 		return kept, "", false
 	}
-	if besidesKV := s.podBlacklist.FilterIgnoringKV(pods); blacklistFallbackReason(len(besidesKV), len(pods)) == "" {
+	if blacklistFallbackReason(len(besidesKV), len(pods)) == "" {
 		return besidesKV, "", true
 	}
 	return kept, reason, false
@@ -345,10 +345,10 @@ func (s *Server) excludeBlacklistedPD(routeCtx *types.RoutingContext, pods []*v1
 		return pods
 	}
 	keptEncoders := s.podBlacklist.FilterBlacklisted(encoders)
-	kept := s.podBlacklist.FilterBlacklisted(serving)
+	kept, besidesKV := s.podBlacklist.FilterWithKVFallback(serving)
 	reason := pdFallbackReason(routeCtx, kept, serving)
 	if reason != "" {
-		if besidesKV := s.podBlacklist.FilterIgnoringKV(serving); pdFallbackReason(routeCtx, besidesKV, serving) == "" {
+		if pdFallbackReason(routeCtx, besidesKV, serving) == "" {
 			kept, reason = besidesKV, fallbackKVIgnored
 		}
 	}
@@ -424,26 +424,24 @@ func (s *Server) filterBlacklistedScout(scout []*v1.Pod) []*v1.Pod {
 // across the candidates unfiltered. The second run is routing.ReselectCandidates, so a request
 // is still counted as narrowed once.
 func (s *Server) excludeBlacklistedCandidates(routeCtx *types.RoutingContext, router types.Router, ready, candidates []*v1.Pod) []*v1.Pod {
-	filtered := s.podBlacklist.FilterBlacklisted(candidates)
+	if len(candidates) >= len(ready) {
+		return s.excludeBlacklisted(routeCtx, candidates)
+	}
+	filtered, kept := s.podBlacklist.FilterWithKVFallback(candidates)
 	reason := blacklistFallbackReason(len(filtered), len(candidates))
 	if reason == "" {
 		return filtered
 	}
-	if len(candidates) >= len(ready) {
-		return s.excludeBlacklisted(routeCtx, candidates)
-	}
-	allowed := s.podBlacklist.FilterBlacklisted(ready)
+	allowed, besidesKV := s.podBlacklist.FilterWithKVFallback(ready)
 	fleetReason := blacklistFallbackReason(len(allowed), len(ready))
 	if fleetReason == "" {
 		return s.reselectCandidates(routeCtx, router, allowed, reason)
 	}
-	besidesKV := s.podBlacklist.FilterIgnoringKV(ready)
 	if blacklistFallbackReason(len(besidesKV), len(ready)) != "" {
 		s.logBlacklistFallback(routeCtx, ready, len(allowed), fleetReason)
 		return candidates
 	}
 	s.logBlacklistFallback(routeCtx, ready, len(besidesKV), fallbackKVIgnored)
-	kept := s.podBlacklist.FilterIgnoringKV(candidates)
 	if keptReason := blacklistFallbackReason(len(kept), len(candidates)); keptReason != "" {
 		return s.reselectCandidates(routeCtx, router, besidesKV, keptReason)
 	}

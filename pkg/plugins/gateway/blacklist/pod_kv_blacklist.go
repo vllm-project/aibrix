@@ -23,6 +23,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/vllm-project/aibrix/pkg/constants"
+	"github.com/vllm-project/aibrix/pkg/utils"
 )
 
 const (
@@ -44,15 +45,6 @@ func (b *PodBlacklist) StartKVCacheSweep(src PodSource, usage KVUsageFunc, stopC
 	})
 }
 
-// FilterIgnoringKV is FilterBlacklisted without the KV exclusions. Routing uses
-// it when a request's pods are over the exclusion cap, all excluded or leave the
-// PD router no RoleSet, so that pods excluded for other reasons stay excluded.
-func (b *PodBlacklist) FilterIgnoringKV(pods []*v1.Pod) []*v1.Pod {
-	return b.filter(pods, func(pod *v1.Pod) bool {
-		return b.allow(pod, (*podFailureState).blocksBesidesKVLocked)
-	})
-}
-
 func (b *PodBlacklist) sweepKVCache(src PodSource, usage KVUsageFunc) {
 	defer b.publishExcludedPods()
 	for _, model := range src.ListModels() {
@@ -60,21 +52,35 @@ func (b *PodBlacklist) sweepKVCache(src PodSource, usage KVUsageFunc) {
 		if err != nil || list == nil {
 			continue
 		}
-		for _, pod := range b.metricSweepPods(list) {
+		var pods []*v1.Pod
+		if snapshot, ok := list.(*utils.PodArray); ok {
+			pods = snapshot.Routable().All()
+		} else {
+			pods = utils.FilterRoutablePods(list.All())
+		}
+		// The snapshot is shared with routing. Skip ineligible pods in place
+		// without compacting or cloning its backing array.
+		for _, pod := range pods {
+			if pod == nil || !loadScored(pod) || b.IsQuarantined(pod) {
+				continue
+			}
 			// The same pod can appear under adapters. Read its base model once.
 			if base, ok := constants.ModelNameFromMetadata(pod.Labels, pod.Annotations); !ok || model != base {
 				continue
 			}
 			value, until := usage(pod, model)
-			b.RecordKVUsage(pod, value, until)
+			b.recordKVUsage(src, pod, value, until)
 		}
 	}
-	b.expireKVExclusions(time.Now())
 }
 
 // RecordKVUsage updates only the KV exclusion from one fresh sample. Excluded
 // pods keep being scraped, so a later sweep can observe their recovery.
 func (b *PodBlacklist) RecordKVUsage(pod *v1.Pod, usage float64, validUntil time.Time) {
+	b.recordKVUsage(nil, pod, usage, validUntil)
+}
+
+func (b *PodBlacklist) recordKVUsage(src PodSource, pod *v1.Pod, usage float64, validUntil time.Time) {
 	if !Enabled || pod == nil || !loadScored(pod) || !(usage >= 0 && usage <= 1) {
 		return
 	}
@@ -113,7 +119,13 @@ func (b *PodBlacklist) RecordKVUsage(pod *v1.Pod, usage float64, validUntil time
 	state.mu.Lock()
 	// Only a high sample can start an exclusion. A hold or recovery sample
 	// must still belong to the same pod after upgrading the lock.
-	if high {
+	if high && state.uid != string(pod.UID) {
+		// A delayed high sample must not reset another incarnation's breaker.
+		// Only on a UID conflict, check the live cache under the entry lock.
+		if state.uid != "" && !currentKVPod(src, pod) {
+			state.mu.Unlock()
+			return
+		}
 		state.adoptLocked(pod)
 	}
 	if state.uid != string(pod.UID) {
@@ -146,32 +158,13 @@ func (b *PodBlacklist) RecordKVUsage(pod *v1.Pod, usage float64, validUntil time
 	}
 }
 
-// expireKVExclusions clears the KV exclusions whose samples stopped arriving, so
-// they no longer count toward excluded and keep requests on the per-pod path.
-// RecordKVUsage cannot reach them, as it needs a fresh sample.
-func (b *PodBlacklist) expireKVExclusions(now time.Time) {
-	if b.excluded.Load() == 0 {
-		return
-	}
-	expired := func(state *podFailureState) bool {
-		return !state.kvExcludedUntil.IsZero() && !now.Before(state.kvExcludedUntil)
-	}
-	b.pods.Range(func(_, v any) bool {
-		state, ok := v.(*podFailureState)
-		if !ok {
-			return true
-		}
-		state.mu.RLock()
-		stale := expired(state)
-		state.mu.RUnlock()
-		if stale {
-			state.mu.Lock()
-			if expired(state) {
-				state.kvExcludedUntil = time.Time{}
-				b.syncCountLocked(state)
-			}
-			state.mu.Unlock()
-		}
-		return true
+func currentKVPod(src PodSource, pod *v1.Pod) bool {
+	cache, ok := src.(interface {
+		GetPod(name, namespace string) (*v1.Pod, error)
 	})
+	if !ok {
+		return false
+	}
+	current, err := cache.GetPod(pod.Name, pod.Namespace)
+	return err == nil && current != nil && current.UID == pod.UID
 }

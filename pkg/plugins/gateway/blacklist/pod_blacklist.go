@@ -328,7 +328,7 @@ func (state *podFailureState) blocksLocked(now time.Time) bool {
 // blocksBesidesKVLocked is blocksLocked with KV pressure left out: the load flag
 // and the deadlines of the breaker and of request failures. KV pressure is the
 // one exclusion routing gives up on its own when too few pods are left
-// (see FilterIgnoringKV). Caller must hold state.mu.
+// (see FilterWithKVFallback). Caller must hold state.mu.
 func (state *podFailureState) blocksBesidesKVLocked(now time.Time) bool {
 	return state.loadExcluded ||
 		(state.state == circuitOpen && now.Before(state.openUntil)) ||
@@ -345,7 +345,7 @@ func (state *podFailureState) blocksBesidesKVLocked(now time.Time) bool {
 // not would be routed to. The other direction is the cost: an entry whose block has ended
 // is still counted, and keeps every request off the fast path, until a writer closes it
 // with lapseLocked (a probe sweep result, a flaky re-add) or sweepStale does. The KV
-// sweep clears its own expired deadlines on its next tick (expireKVExclusions).
+// sweep clears its own expired deadlines on its next tick (countExcludedNow).
 func (state *podFailureState) excludingLocked() bool {
 	return !state.removed && (state.loadExcluded || !state.kvExcludedUntil.IsZero() ||
 		state.state == circuitOpen || !state.requestBlockedUntil.IsZero())
@@ -752,49 +752,36 @@ func backoffDuration(tripCount int) time.Duration {
 // Allow reports whether the pod is eligible after checking all active exclusions.
 // It ignores entries for another UID and reads without extending the entry's lifetime.
 func (b *PodBlacklist) Allow(pod *v1.Pod) bool {
-	return b.allow(pod, (*podFailureState).blocksLocked)
-}
-
-// allow is Allow with the exclusion check to apply to the pod's entry.
-func (b *PodBlacklist) allow(pod *v1.Pod, blocks func(*podFailureState, time.Time) bool) bool {
-	if !Enabled || pod == nil {
-		return true
-	}
-	key := PodKey(pod)
-	v, ok := b.pods.Load(key)
-	if !ok {
-		return true
-	}
-	state, ok := v.(*podFailureState)
-	if !ok {
-		klog.Errorf("PodBlacklist: unexpected type %T stored for pod %s; treating as allowed", v, podDesc(pod, "", ""))
-		return true
-	}
-
-	state.mu.RLock()
-	defer state.mu.RUnlock()
-	return state.uid != string(pod.UID) || !blocks(state, time.Now())
+	return !b.IsBlacklisted(pod)
 }
 
 // IsBlacklisted reports active exclusions using the same deadlines as Allow.
 func (b *PodBlacklist) IsBlacklisted(pod *v1.Pod) bool {
+	blocked, _ := b.exclusions(pod, time.Now())
+	return blocked
+}
+
+// exclusions checks both routing choices under the same read lock.
+func (b *PodBlacklist) exclusions(pod *v1.Pod, now time.Time) (blocked, blockedWithoutKV bool) {
 	if !Enabled || pod == nil {
-		return false
+		return false, false
 	}
-	key := PodKey(pod)
-	v, ok := b.pods.Load(key)
+	v, ok := b.pods.Load(PodKey(pod))
 	if !ok {
-		return false
+		return false, false
 	}
 	state, ok := v.(*podFailureState)
 	if !ok {
-		klog.Errorf("PodBlacklist: unexpected type %T stored for pod %s; treating as not blacklisted", v, podDesc(pod, "", ""))
-		return false
+		klog.Errorf("PodBlacklist: unexpected type %T stored for pod %s; treating as allowed", v, podDesc(pod, "", ""))
+		return false, false
 	}
-
 	state.mu.RLock()
 	defer state.mu.RUnlock()
-	return state.uid == string(pod.UID) && state.blocksLocked(time.Now())
+	if state.uid != string(pod.UID) {
+		return false, false
+	}
+	other := state.blocksBesidesKVLocked(now)
+	return other || now.Before(state.kvExcludedUntil), other
 }
 
 // IsQuarantined reports whether pod is inside the one-hour block the probe
@@ -1049,7 +1036,7 @@ func IsPodFailureStatus(status int) bool {
 // healthy probe sweep neither lifts a request block nor shortens the backoff.
 //
 //   - A response that arrives while the pod is already excluded, by any source but KV pressure,
-//     is ignored (a pod under KV pressure can still be routed to, see FilterIgnoringKV). Those
+//     is ignored (a pod under KV pressure can still be routed to, see FilterWithKVFallback). Those
 //     are requests that were in flight when the block began, and counting them would stack
 //     blocks for one incident, or, for the successes, end a probation that has not started.
 //   - Only a failure creates an entry. A success looks for one and returns when there is none,
@@ -1345,31 +1332,54 @@ func (b *PodBlacklist) HasExcluded() bool {
 // and when it does look, it allocates only if it finds a pod to drop. Callers must not
 // modify the result in place.
 func (b *PodBlacklist) FilterBlacklisted(pods []*v1.Pod) []*v1.Pod {
-	return b.filter(pods, b.Allow)
+	kept, _ := b.filter(pods, false)
+	return kept
 }
 
-// filter returns the pods allow admits, as FilterBlacklisted describes.
-func (b *PodBlacklist) filter(pods []*v1.Pod, allow func(*v1.Pod) bool) []*v1.Pod {
+// FilterWithKVFallback also returns the pods eligible if routing relaxes KV
+// pressure. Both lists preserve input order and may share the input slice.
+func (b *PodBlacklist) FilterWithKVFallback(pods []*v1.Pod) (kept, withoutKV []*v1.Pod) {
+	return b.filter(pods, true)
+}
+
+func (b *PodBlacklist) filter(pods []*v1.Pod, fallback bool) (kept, withoutKV []*v1.Pod) {
 	if !b.HasExcluded() {
-		return pods
+		return pods, pods
 	}
-	var out []*v1.Pod // allocated at the first pod to drop
+	// Borrow a contiguous prefix. Allocate only if a later survivor follows
+	// a gap, so a fully excluded fleet needs no scratch space.
+	keep := func(out []*v1.Pod, i int) []*v1.Pod {
+		if len(out) == i {
+			return pods[: i+1 : i+1]
+		}
+		if cap(out) == len(out) {
+			buf := make([]*v1.Pod, len(out), len(pods))
+			copy(buf, out)
+			out = buf
+		}
+		return append(out, pods[i])
+	}
+	kept = pods[:0:0]
+	now := time.Now()
 	for i, pod := range pods {
-		if allow(pod) {
-			if out != nil {
-				out = append(out, pod)
+		blocked, other := b.exclusions(pod, now)
+		if !blocked {
+			kept = keep(kept, i)
+		}
+		// Both answers coincide until the first KV-only exclusion.
+		if fallback && !other {
+			if blocked && withoutKV == nil {
+				withoutKV = kept[:len(kept):len(kept)]
 			}
-			continue
-		}
-		if out == nil {
-			out = make([]*v1.Pod, i, len(pods))
-			copy(out, pods[:i])
+			if withoutKV != nil {
+				withoutKV = keep(withoutKV, i)
+			}
 		}
 	}
-	if out == nil {
-		return pods
+	if withoutKV == nil {
+		withoutKV = kept
 	}
-	return out
+	return kept, withoutKV
 }
 
 // StartSweep starts the goroutine that prunes breaker entries that have not

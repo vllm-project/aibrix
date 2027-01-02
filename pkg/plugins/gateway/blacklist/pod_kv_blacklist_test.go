@@ -213,14 +213,26 @@ func TestKVCacheSweepExpiresStaleExclusions(t *testing.T) {
 	require.False(t, b.HasExcluded())
 }
 
-func TestFilterIgnoringKV(t *testing.T) {
+func TestFilterWithKVFallback(t *testing.T) {
 	var b PodBlacklist
 	hot, dead, healthy := blacklistTestPod("1"), blacklistTestPod("2"), blacklistTestPod("3")
 	b.RecordKVUsage(hot, .95, time.Now().Add(time.Minute))
 	failDead(&b, dead, podProbeFailureIterations)
 	pods := []*v1.Pod{hot, dead, healthy}
 	assert.Equal(t, []*v1.Pod{healthy}, b.FilterBlacklisted(pods))
-	assert.Equal(t, []*v1.Pod{hot, healthy}, b.FilterIgnoringKV(pods))
+	kept, fallback := b.FilterWithKVFallback(pods)
+	assert.Equal(t, []*v1.Pod{healthy}, kept)
+	assert.Equal(t, []*v1.Pod{hot, healthy}, fallback)
+	assert.Equal(t, []*v1.Pod{hot, dead, healthy}, pods)
+
+	// The two results already have a gap when they diverge. Appending to
+	// either must not overwrite the other or the shared input.
+	last := blacklistTestPod("4")
+	pods = []*v1.Pod{dead, healthy, hot, last}
+	kept, fallback = b.FilterWithKVFallback(pods)
+	assert.Equal(t, []*v1.Pod{healthy, last}, kept)
+	assert.Equal(t, []*v1.Pod{healthy, hot, last}, fallback)
+	assert.Equal(t, []*v1.Pod{dead, healthy, hot, last}, pods)
 }
 
 // A pod under KV pressure can still be routed to (over the cap), so its failures must count.
@@ -231,4 +243,32 @@ func TestKVCacheExclusionDoesNotHideRequestFailures(t *testing.T) {
 	b.RecordKVUsage(pod, .95, time.Now().Add(time.Minute))
 	require.False(t, b.RecordResponse(pod, http.StatusServiceUnavailable))
 	require.True(t, b.RecordResponse(pod, http.StatusServiceUnavailable))
+}
+
+type kvPodSource struct {
+	fakePods
+	current *v1.Pod
+}
+
+func (s kvPodSource) GetPod(_, _ string) (*v1.Pod, error) { return s.current, nil }
+
+func TestKVCacheDelayedSampleCannotReplaceCurrentBreaker(t *testing.T) {
+	var b PodBlacklist
+	old := blacklistTestPodWithUID("1", "old")
+	old.Labels = map[string]string{constants.ModelLabelName: "base"}
+	next := old.DeepCopy()
+	next.UID = "new"
+	src := kvPodSource{fakePods{"base": {old}}, next}
+	high := func(*v1.Pod, string) (float64, time.Time) { return .95, time.Now().Add(time.Minute) }
+
+	b.SetLoadExcluded(old, true)
+	src.fakePods["base"][0] = next
+	b.sweepKVCache(src, high)
+	require.False(t, b.Allow(next), "the live replacement can start a new KV exclusion")
+	b.SetLoadExcluded(next, true)
+	src.fakePods["base"][0] = old
+	b.sweepKVCache(src, high)
+	require.True(t, b.Allow(old))
+	b.RecordKVUsage(next, .5, time.Now().Add(time.Minute))
+	require.False(t, b.Allow(next), "a delayed old sample must not erase the load exclusion")
 }

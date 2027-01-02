@@ -18,13 +18,11 @@ package blacklist
 
 import (
 	"math"
-	"slices"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 
-	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
 )
 
@@ -73,18 +71,6 @@ var loadOutlierMinGap = float64(utils.LoadEnvInt("AIBRIX_LOAD_OUTLIER_MIN_GAP", 
 // it would drag its peers' mean down, and a pod that is serving the traffic would
 // look like an outlier next to replicas that have simply not been measured yet.
 type QueueDepthFunc func(pod *v1.Pod, model string) (load float64, ok bool)
-
-// The cached routable snapshot is shared with concurrent requests. Clone the
-// slice before applying the in-place role and quarantine filters.
-func (b *PodBlacklist) metricSweepPods(list types.PodList) []*v1.Pod {
-	var pods []*v1.Pod
-	if snapshot, ok := list.(*utils.PodArray); ok {
-		pods = slices.Clone(snapshot.Routable().All())
-	} else {
-		pods = utils.FilterRoutablePods(list.All())
-	}
-	return b.withoutQuarantined(withoutLoadUnscored(pods))
-}
 
 // StartLoadOutlierSweep starts a background goroutine that every
 // loadOutlierCheckInterval scores each model's ready replicas by their

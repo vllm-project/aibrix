@@ -99,8 +99,11 @@ func emitProbeVerdict(pod *v1.Pod, result ProbeResult) {
 }
 
 // countExcludedNow counts entries with any active exclusion, including KV
-// pressure. It visits every entry once per sweep.
+// pressure. Prune expired KV deadlines during the same traversal.
 func (b *PodBlacklist) countExcludedNow(now time.Time) int64 {
+	if b.excluded.Load() == 0 {
+		return 0
+	}
 	var n int64
 	b.pods.Range(func(_, v any) bool {
 		state, ok := v.(*podFailureState)
@@ -108,10 +111,21 @@ func (b *PodBlacklist) countExcludedNow(now time.Time) int64 {
 			return true
 		}
 		state.mu.RLock()
+		if !state.kvExcludedUntil.IsZero() && !now.Before(state.kvExcludedUntil) {
+			state.mu.RUnlock()
+			state.mu.Lock()
+			// A fresh sample may have arrived while upgrading the lock.
+			if !now.Before(state.kvExcludedUntil) {
+				state.kvExcludedUntil = time.Time{}
+				b.syncCountLocked(state)
+			}
+			defer state.mu.Unlock()
+		} else {
+			defer state.mu.RUnlock()
+		}
 		if state.blocksLocked(now) {
 			n++
 		}
-		state.mu.RUnlock()
 		return true
 	})
 	return n
