@@ -1078,6 +1078,62 @@ func TestComputeMetricBasedReplicas_Deployment_NoIndexFilter(t *testing.T) {
 	}
 }
 
+// TestComputeMetricBasedReplicas_SkipsTerminatingAndFinishedPods verifies that pods
+// being deleted (e.g. draining in a preStop hook during a rolling update) or already
+// finished are not handed to the autoscaler for metric collection, so their in-flight
+// load is not counted on top of the load on the pods that replace them.
+func TestComputeMetricBasedReplicas_SkipsTerminatingAndFinishedPods(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	sch := runtime.NewScheme()
+	_ = scheme.AddToScheme(sch)
+	_ = corev1.AddToScheme(sch)
+	_ = autoscalingv1alpha1.AddToScheme(sch)
+
+	lbls := map[string]string{"app": "foo"}
+	serving := buildPod(ns, "p-serving", lbls)
+	serving.Status.Phase = corev1.PodRunning
+	pending := buildPod(ns, "p-pending", lbls)
+	pending.Status.Phase = corev1.PodPending
+	draining := buildPod(ns, "p-draining", lbls)
+	draining.Status.Phase = corev1.PodRunning
+	now := metav1.Now()
+	draining.DeletionTimestamp = &now
+	draining.Finalizers = []string{"test/hold"} // the fake client needs a finalizer to keep a deleting object
+	succeeded := buildPod(ns, "p-succeeded", lbls)
+	succeeded.Status.Phase = corev1.PodSucceeded
+	failed := buildPod(ns, "p-failed", lbls)
+	failed.Status.Phase = corev1.PodFailed
+
+	cl := fake.NewClientBuilder().WithScheme(sch).
+		WithObjects(serving, pending, draining, succeeded, failed).
+		Build()
+
+	pa := autoscalingv1alpha1.PodAutoscaler{}
+	pa.Namespace = ns
+	scaleObj := buildScaleObject("apps/v1", "Deployment", ns, "foo-deploy")
+	as := &fakeAutoScaler{}
+	r := &PodAutoscalerReconciler{
+		Client:              cl,
+		workloadScaleClient: &fakeWorkloadScaleClient{},
+		autoScaler:          as,
+	}
+
+	if _, err := r.computeMetricBasedReplicas(ctx, pa, scalingctx.NewBaseScalingContext(), scaleObj, 2); err != nil {
+		t.Fatalf("computeMetricBasedReplicas returned error: %v", err)
+	}
+	if as.lastRequest == nil {
+		t.Fatalf("autoscaler did not receive request")
+	}
+
+	got := podNames(as.lastRequest.Pods)
+	want := []string{"p-pending", "p-serving"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("metric pods mismatch, got=%v want=%v", got, want)
+	}
+}
+
 // TestComputeMetricBasedReplicas_StormService_FiltersIndex0 verifies that when scaling a StormService,
 // the reconciler enforces PodGroupIndexLabelKey=0 on top of the base selector.
 func TestComputeMetricBasedReplicas_StormService_FiltersIndex0(t *testing.T) {
@@ -1541,3 +1597,33 @@ var (
 		ComputeDesiredReplicas(context.Context, ReplicaComputeRequest) (*ReplicaComputeResult, error)
 	} = (*fakeAutoScaler)(nil)
 )
+
+func TestResumeScaleDownWindow(t *testing.T) {
+	for _, strategy := range []autoscalingv1alpha1.ScalingStrategyType{autoscalingv1alpha1.KPA, autoscalingv1alpha1.APA} {
+		t.Run(string(strategy), func(t *testing.T) {
+			pa := stabilityPodAutoscaler(strategy)
+			pa.Status.Conditions = []metav1.Condition{{Type: ConditionPaused, Status: metav1.ConditionTrue, LastTransitionTime: metav1.NewTime(time.Now().Add(-time.Hour))}}
+			pa.Status = *computeStatus(context.Background(), *pa, validOK(), validOK())
+			resumed := apimeta.FindStatusCondition(pa.Status.Conditions, ConditionPaused)
+			if resumed == nil || resumed.Status != metav1.ConditionFalse {
+				t.Fatal("missing resume transition")
+			}
+			start := resumed.LastTransitionTime.Time
+			ctx := scalingctx.NewBaseScalingContext()
+			ctx.ScaleDownCooldownWindow = time.Minute
+			ctx.ScaleUpCooldownWindow = 0
+			for _, tc := range []struct {
+				offset               time.Duration
+				recommendation, want int32
+			}{
+				{time.Second, 2, 8}, {time.Second, 10, 10}, {time.Minute, 2, 2},
+			} {
+				// Use a fresh reconciler to exercise recovery without in-memory history.
+				r := &PodAutoscalerReconciler{now: func() time.Time { return start.Add(tc.offset) }}
+				if got := r.stabilizeRecommendation(pa, ctx, tc.recommendation, 8); got != tc.want {
+					t.Errorf("after %v, recommendation %d: got %d, want %d", tc.offset, tc.recommendation, got, tc.want)
+				}
+			}
+		})
+	}
+}

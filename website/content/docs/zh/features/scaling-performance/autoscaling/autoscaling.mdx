@@ -60,10 +60,27 @@ AIBrix ships one custom resource for this, `PodAutoscaler` in the `autoscaling.a
 | `minReplicas` / `maxReplicas` | 结果的硬性边界。`maxReplicas` 为必填。 |
 | `metricsSources[]` | 一项或多项 `metricSourceType` 、`protocolType` 、`endpoint` 、`path` 、`port` 、`targetMetric` 、`targetValue` 。可以组合多个源；参见 [基于指标的自动扩缩容](/zh/docs/features/scaling-performance/autoscaling/metric-based-autoscaling/) 中的 <em>基于多指标的自动扩缩容</em>。 |
 | `observeWindowSeconds` / `panicWindowSeconds` | 指标窗口。`panicWindowSeconds` 仅适用于 `KPA` 。 |
+| `paused` | 默认为 `false`。设为 `true` 可暂停自动扩缩容，包括按计划执行的副本数限制。 |
 | `schedules[]` | 带时间范围的 `minReplicas` 和 `maxReplicas` 覆盖，包含 `name` 、`timezone` 、`daysOfWeek` 、`startTime` 和 `endTime` 。 |
 | `predictive` | `mode` (`Preview` or `Auto`) and `horizonSeconds`. Accepted and validated now; the projection and the scale-up floor land with the controller follow-up. See [预测性自动扩缩容](/zh/docs/features/scaling-performance/autoscaling/predictive-autoscaling/). |
 
 不属于 spec 的算法调参（例如 KPA 的缩容延迟或 APA 的容差）通过 `PodAutoscaler` 上的注解设置。完整注解列表以及各策略的 YAML 示例见 [基于指标的自动扩缩容](/zh/docs/features/scaling-performance/autoscaling/metric-based-autoscaling/) 。
+
+## 暂停与恢复自动扩缩容 [#pause-and-resume-autoscaling]
+
+在压测或排障期间需要手动调整副本数时，将 `spec.paused` 设置为 `true` 并等待 `Paused=True`。正常暂停的自动扩缩容器会报告 `Ready=True`，并持续更新 `status.actualScale`。使用 HPA 策略时，AIBrix 会在确认暂停前删除其管理的 HPA，并在恢复时重新创建。
+
+滚动更新无需暂停自动扩缩容。如果需要在发布期间固定期望副本数，可以主动暂停。滚动更新仍可临时创建额外的 Pod，但流量上升时自动扩缩容器不会扩容。
+
+```bash
+kubectl patch podautoscaler my-pa --type=merge -p '{"spec":{"paused":true}}'
+kubectl wait podautoscaler/my-pa --for=condition=Paused --timeout=60s
+kubectl rollout restart deployment/my-model
+kubectl rollout status deployment/my-model
+kubectl patch podautoscaler my-pa --type=merge -p '{"spec":{"paused":false}}'
+```
+
+恢复时，KPA 和 APA 会启动新的缩容冷却窗口。它们可以立即扩容，并执行当前的副本数上下限，包括按计划生效的限制。重新创建的 HPA 使用原生稳定窗口设置。
 
 ## 参见 [#related-documents]
 

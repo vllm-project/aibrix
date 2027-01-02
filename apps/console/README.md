@@ -51,7 +51,7 @@ Run:
 | `--http-addr` | `:8090` | HTTP REST gateway bind address |
 | `--gateway-endpoint` | `http://localhost:8888` | AIBrix gateway for playground proxy |
 
-The backend exposes both gRPC (`:50060`) and REST (`:8090`) APIs. The REST API is auto-generated from protobuf via grpc-gateway.
+The backend exposes both gRPC (`:50060`) and REST (`:8090`) APIs. Outside `AUTH_MODE=dev`, use REST because direct gRPC calls require the console gateway credential. The REST API is auto-generated from protobuf via grpc-gateway.
 
 ## API Endpoints
 

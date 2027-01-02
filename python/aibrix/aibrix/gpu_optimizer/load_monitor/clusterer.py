@@ -63,6 +63,11 @@ class DBSCANClusterer:
         self._pt_start = min(self._pt_start, *ages)
         self._pt_end = max(self._pt_end, *ages)
 
+    def skip(self, seconds: float):
+        """Leave a period without data out of the time window."""
+        self._pt_start += seconds
+        self._pt_end += seconds
+
     def reset(self):
         self.clusterer = IncrementalDBSCAN(eps=self.eps, min_pts=self.min_pts)
         self._pt_start = math.inf
@@ -168,6 +173,11 @@ class MovingDBSCANClusterer:
     def insert(self, points: DataPoints):
         for clusterer in self.clusterers:
             clusterer.insert(points)
+
+    def skip(self, seconds: float):
+        """Leave a period without data out of the time window."""
+        for clusterer in self.clusterers:
+            clusterer.skip(seconds)
 
     def reset(self):
         self.clusterers = [self.clusterers[0].clone()]

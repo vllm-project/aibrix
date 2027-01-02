@@ -146,7 +146,7 @@ func newPerfMetrics(reg prometheus.Registerer) *perfMetrics {
 
 		gatewayE2EMs: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "aibrix_perf_gateway_e2e_ms",
-			Help:    "End-to-end gateway request duration from request-header arrival to completion for successful requests in milliseconds.",
+			Help:    "End-to-end gateway request duration from gateway ingress to completion for successful requests in milliseconds.",
 			Buckets: e2eBucketsMs,
 		}, l5Labels),
 		gatewayQueueMs: prometheus.NewHistogramVec(prometheus.HistogramOpts{
@@ -156,7 +156,7 @@ func newPerfMetrics(reg prometheus.Registerer) *perfMetrics {
 		}, l5Labels),
 		ttftMs: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "aibrix_perf_ttft_ms",
-			Help:    "Time to first token in milliseconds for successful generative requests, labeled by provenance source.",
+			Help:    "Time to first token in milliseconds for successful generative requests. Gateway observations start at dispatch (prefill start for disaggregated requests). Engine-native values use engine timing.",
 			Buckets: ttftBucketsMs,
 		}, l5SourceLabels),
 		tpotMs: prometheus.NewHistogramVec(prometheus.HistogramOpts{

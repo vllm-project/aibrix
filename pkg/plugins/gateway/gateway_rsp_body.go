@@ -875,10 +875,15 @@ func (s *Server) requestEndHelper(routingCtx *types.RoutingContext, arrival time
 		fields = append(fields, "routing_strategy", routingCtx.Algorithm, "resolved_strategy", routingCtx.ResolvedStrategy)
 	}
 
-	ttft := arrival.Sub(routingCtx.RequestTime)
+	// Use the same ingress clock for routing, TTFT and total latency. The
+	// final chunk's arrival excludes response processing and logging.
+	start := routingCtx.RoutingStart()
+	totalTime := arrival.Sub(start)
+	firstToken := arrival
 	if routingCtx.Stream && !routingCtx.FirstTokenTime.IsZero() {
-		ttft = routingCtx.FirstTokenTime.Sub(routingCtx.RequestTime)
+		firstToken = routingCtx.FirstTokenTime
 	}
+	ttft := firstToken.Sub(start)
 	if routingCtx.Stream {
 		ttftBucket := durationBucketLabel(ttft)
 		metrics.EmitMetricToPrometheus(routingCtx, targetPod, metrics.GatewayTTFTBucketTotal, &metrics.SimpleMetricValue{Value: 1.0}, map[string]string{"bucket": ttftBucket})
@@ -888,7 +893,7 @@ func (s *Server) requestEndHelper(routingCtx *types.RoutingContext, arrival time
 		// Combined pods have no separate prefill leg, so routing ends at pod selection.
 		routingTime := routingCtx.GetRoutingDelay()
 		if !routingCtx.PrefillStartTime.IsZero() {
-			routingTime = routingCtx.PrefillStartTime.Sub(routingCtx.RequestTime)
+			routingTime = routingCtx.PrefillStartTime.Sub(start)
 		}
 		fields = append(fields,
 			"routing_time_taken", routingTime,
@@ -898,13 +903,12 @@ func (s *Server) requestEndHelper(routingCtx *types.RoutingContext, arrival time
 		if !routingCtx.PrefillEndTime.IsZero() {
 			prefillTime := routingCtx.PrefillEndTime.Sub(routingCtx.PrefillStartTime)
 			// KV transfer: time from prefill HTTP completion to first decode token.
-			kvTransferTime := ttft - routingCtx.PrefillEndTime.Sub(routingCtx.RequestTime)
-			// Decode generation: time from first token to request end. Do not use
-			// PrefillEndTime here — that interval includes KV transfer and would
-			// double-count kv_transfer_time_taken when summing phase latencies.
-			decodeTime := arrival.Sub(routingCtx.PrefillEndTime)
-			if routingCtx.Stream && !routingCtx.FirstTokenTime.IsZero() {
-				decodeTime = arrival.Sub(routingCtx.FirstTokenTime)
+			kvTransferTime := firstToken.Sub(routingCtx.PrefillEndTime)
+			// For streams, keep KV transfer out of decode time. Non-streaming
+			// responses have no first-token timestamp, so retain the estimate.
+			decodeTime := arrival.Sub(firstToken)
+			if !routingCtx.Stream {
+				decodeTime = arrival.Sub(routingCtx.PrefillEndTime)
 			}
 			fields = append(fields,
 				"prefill_time_taken", prefillTime,
@@ -934,16 +938,16 @@ func (s *Server) requestEndHelper(routingCtx *types.RoutingContext, arrival time
 		}
 	} else if routingCtx.Algorithm != "" {
 		fields = append(fields, "routing_time_taken", routingCtx.GetRoutingDelay())
-		if routingCtx.Stream && completionTokens > 0 {
-			decodeTimeApprox := routingCtx.Elapsed(time.Now()) - ttft
-			if decodeTimeApprox > 0 {
-				tpot := time.Duration(decodeTimeApprox.Nanoseconds() / completionTokens)
+		if routingCtx.Stream {
+			fields = append(fields, "ttft", ttft)
+			if decodeTime := arrival.Sub(firstToken); completionTokens > 0 && decodeTime > 0 {
+				tpot := time.Duration(decodeTime.Nanoseconds() / completionTokens)
 				metrics.EmitMetricToPrometheus(routingCtx, targetPod, metrics.GatewayTPOTBucketTotal, &metrics.SimpleMetricValue{Value: 1.0}, map[string]string{"bucket": durationBucketLabel(tpot)})
 			}
 		}
 	}
-	fields = append(fields, "total_time_taken", routingCtx.Elapsed(time.Now()))
-	metrics.EmitMetricToPrometheus(routingCtx, targetPod, metrics.GatewayTotalTimeBucketTotal, &metrics.SimpleMetricValue{Value: 1.0}, map[string]string{"bucket": totalTimeBucketLabel(routingCtx.Elapsed(time.Now()))})
+	fields = append(fields, "total_time_taken", totalTime)
+	metrics.EmitMetricToPrometheus(routingCtx, targetPod, metrics.GatewayTotalTimeBucketTotal, &metrics.SimpleMetricValue{Value: 1.0}, map[string]string{"bucket": totalTimeBucketLabel(totalTime)})
 	return fields
 }
 

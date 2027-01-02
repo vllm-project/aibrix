@@ -191,6 +191,9 @@ static_resources:
                         envoy_grpc:
                           cluster_name: gateway_ext_proc
                         timeout: 30s
+                        initial_metadata:
+                          - key: x-aibrix-request-start-ns
+                            value: "%START_TIME(%s%9f)%"
                       processing_mode:
                         request_header_mode: SEND
                         request_body_mode: BUFFERED

@@ -54,10 +54,27 @@ func isPodReady(pod corev1.Pod) bool {
 	return false
 }
 
+// activeMetricPods returns the pods whose metrics count toward a scaling
+// decision: the same set replicaStateFromPods counts, ready or not.
+func activeMetricPods(pods []corev1.Pod) []corev1.Pod {
+	active := make([]corev1.Pod, 0, len(pods))
+	for _, pod := range pods {
+		if isTerminatingOrFinished(pod) {
+			continue
+		}
+		active = append(active, pod)
+	}
+	return active
+}
+
+func isTerminatingOrFinished(pod corev1.Pod) bool {
+	return pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
+}
+
 func replicaStateFromPods(pods []corev1.Pod, currentReplicas int32) ReplicaState {
 	var readyReplicas int32
 	for _, pod := range pods {
-		if pod.DeletionTimestamp != nil || pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+		if isTerminatingOrFinished(pod) {
 			continue
 		}
 		if isPodReady(pod) {

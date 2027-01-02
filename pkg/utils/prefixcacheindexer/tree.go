@@ -581,7 +581,19 @@ func (c *LPRadixCache) matchPrefixHelperReadOnly(node *TreeNode, tokens []int) (
 func (c *LPRadixCache) AddPrefix(tokens []int, model string, podName string) (*TreeNode, []int, []int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.addPrefixLocked(tokens, model, podName)
+}
 
+// AddPrefixWithNodeLength captures the final node's token count before a
+// concurrent insertion can split it. The total context length stays fixed.
+func (c *LPRadixCache) AddPrefixWithNodeLength(tokens []int, model, podName string) (*TreeNode, int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	node, _, _ := c.addPrefixLocked(tokens, model, podName)
+	return node, node.NumTokens()
+}
+
+func (c *LPRadixCache) addPrefixLocked(tokens []int, model, podName string) (*TreeNode, []int, []int) {
 	// Do insertion first
 	node, matchedTokens, unmatchedTokens := c.insertHelper(c.rootNode, tokens, tokens)
 	if node != nil && podName != "" {

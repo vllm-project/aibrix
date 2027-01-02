@@ -52,7 +52,7 @@ func TestScheduledBoundsAutoscalerAppliesEffectiveBoundsToHPA(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
-	k8sClient, aibrixClient := scheduledBoundsClients(t)
+	k8sClient, aibrixClient := autoscalingClients(t)
 	cleanupScheduledBoundsE2E(ctx, t, k8sClient, aibrixClient)
 	defer cleanupScheduledBoundsE2E(context.Background(), t, k8sClient, aibrixClient)
 
@@ -61,7 +61,7 @@ func TestScheduledBoundsAutoscalerAppliesEffectiveBoundsToHPA(t *testing.T) {
 	waitForScheduledBoundsHPA(ctx, t, k8sClient, 4, 7)
 }
 
-func scheduledBoundsClients(t *testing.T) (*kubernetes.Clientset, *aibrixclientset.Clientset) {
+func autoscalingClients(t *testing.T) (*kubernetes.Clientset, *aibrixclientset.Clientset) {
 	t.Helper()
 
 	config, err := clientcmd.NewDefaultClientConfigLoadingRules().Load()

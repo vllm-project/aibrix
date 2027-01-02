@@ -1800,3 +1800,43 @@ func TestEngineMetricsFetcher_DeadlineTruncatedBodyNotResponded(t *testing.T) {
 	assert.False(t, errors.Is(err, ErrEngineResponseReceived),
 		"a 200 body cut by our own deadline is a deadline drop, not a responded error: %v", err)
 }
+
+func TestSGLangDiffusionPodQueue(t *testing.T) {
+	const diffusion = `# TYPE sglang:diffusion_num_queue_reqs gauge
+sglang:diffusion_num_queue_reqs{replica="tcp://127.0.0.1:5590",role="monolithic"} 8
+`
+	const standard = `# TYPE sglang:num_queue_reqs gauge
+sglang:num_queue_reqs{priority=""} 0
+`
+	fetcher := NewEngineMetricsFetcherWithConfig(EngineMetricsFetcherConfig{Timeout: time.Second})
+	for _, tc := range []struct {
+		name, engine, payload string
+		want                  float64
+		wantErr               bool
+	}{
+		{"diffusion queue", EngineNameSGLang, diffusion, 8, false},
+		{"idle diffusion queue", EngineNameSGLang, strings.ReplaceAll(diffusion, "} 8", "} 0"), 0, false},
+		{"invalid queue", EngineNameSGLang, strings.ReplaceAll(diffusion, "} 8", "} NaN"), 0, true},
+		{"negative queue", EngineNameSGLang, strings.ReplaceAll(diffusion, "} 8", "} -1"), 0, true},
+		{"infinite queue", EngineNameSGLang, strings.ReplaceAll(diffusion, "} 8", "} +Inf"), 0, true},
+		{"missing role", EngineNameSGLang, strings.ReplaceAll(diffusion, `,role="monolithic"`, ""), 0, true},
+		{"counter instead of gauge", EngineNameSGLang, strings.ReplaceAll(diffusion, " gauge", " counter"), 0, true},
+		{"prefer standard zero", EngineNameSGLang, standard + diffusion, 0, false},
+		{"missing queue", EngineNameSGLang, "# TYPE sglang:diffusion_num_queue_reqs gauge\n", 0, true},
+		{"multiple replicas", EngineNameSGLang, diffusion + "sglang:diffusion_num_queue_reqs{replica=\"other\",role=\"monolithic\"} 2\n", 0, true},
+		{"disaggregated role", EngineNameSGLang, strings.ReplaceAll(diffusion, "monolithic", "encoder"), 0, true},
+		{"other engine", EngineNameVLLM, diffusion, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := setupMockServer(tc.payload, http.StatusOK, 0)
+			defer server.Close()
+			value, err := fetcher.FetchTypedMetricWithPath(context.Background(), strings.TrimPrefix(server.URL, "http://"), tc.engine, "wan", NumRequestsWaiting, "/metrics")
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, value.GetSimpleValue())
+		})
+	}
+}

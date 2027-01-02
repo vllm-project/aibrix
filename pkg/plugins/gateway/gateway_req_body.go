@@ -233,7 +233,7 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 
 		routingDelay := routingCtx.GetRoutingDelay()
 		if resolved, _ := routing.ResolveExclusiveStrategy(string(routingAlgorithm)); resolved == string(routing.RouterPD) && !routingCtx.PrefillStartTime.IsZero() {
-			routingDelay = routingCtx.PrefillStartTime.Sub(routingCtx.RequestTime)
+			routingDelay = routingCtx.PrefillStartTime.Sub(routingCtx.RoutingStart())
 		}
 		if routingCtx.Span != nil {
 			routingCtx.Span.SetAttributes(

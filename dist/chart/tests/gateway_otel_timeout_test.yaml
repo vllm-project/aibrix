@@ -74,7 +74,7 @@ tests:
     asserts:
       - lengthEqual:
           path: spec.jsonPatches
-          count: 5
+          count: 8
 
   - it: should omit the timeout patch when tracing is disabled
     set:
@@ -88,4 +88,4 @@ tests:
     asserts:
       - lengthEqual:
           path: spec.jsonPatches
-          count: 5
+          count: 8

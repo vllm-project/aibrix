@@ -81,12 +81,14 @@ const (
 )
 
 const (
+	ConditionPaused        = "Paused"
 	ConditionReady         = "Ready"
 	ConditionValidSpec     = "ValidSpec"
 	ConditionConflict      = "MultiPodAutoscalerConflict"
 	ConditionScalingActive = "ScalingActive"
 	ConditionAbleToScale   = "AbleToScale"
 
+	ReasonPaused                    = "PausedByUser"
 	ReasonAsExpected                = "AsExpected"
 	ReasonReconcilingScaleDiff      = "ReconcilingScaleDiff"
 	ReasonStable                    = "Stable"
@@ -162,6 +164,7 @@ func newReconciler(mgr manager.Manager, runtimeConfig config.RuntimeConfig) (rec
 	// Instantiate a new PodAutoscalerReconciler with the given manager's client and scheme
 	reconciler := &PodAutoscalerReconciler{
 		Client:              mgr.GetClient(),
+		apiReader:           mgr.GetAPIReader(),
 		Scheme:              mgr.GetScheme(),
 		EventRecorder:       mgr.GetEventRecorderFor("PodAutoscaler"),
 		Mapper:              mgr.GetRESTMapper(),
@@ -257,6 +260,7 @@ type timestampedRecommendation struct {
 // stale state issues.
 type PodAutoscalerReconciler struct {
 	client.Client
+	apiReader           client.Reader
 	Scheme              *runtime.Scheme
 	EventRecorder       record.EventRecorder
 	Mapper              apimeta.RESTMapper
@@ -322,6 +326,9 @@ func (r *PodAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	newStatus := computeStatus(ctx, pa, specVR, conflictVR)
 	paCopy := pa.DeepCopy()
 	paCopy.Status = *newStatus
+	if pa.Spec.Paused {
+		return r.reconcilePaused(ctx, paCopy, &pa.Status, specVR.Valid && conflictVR.Valid)
+	}
 	if err := r.updateStatusIfNeeded(ctx, &pa.Status, paCopy); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -343,6 +350,75 @@ func (r *PodAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// Status already updated above; nothing more to do
 		return ctrl.Result{}, nil
 	}
+}
+
+func (r *PodAutoscalerReconciler) reconcilePaused(ctx context.Context, pa *autoscalingv1alpha1.PodAutoscaler, old *autoscalingv1alpha1.PodAutoscalerStatus, valid bool) (ctrl.Result, error) {
+	previous := apimeta.FindStatusCondition(old.Conditions, ConditionPaused)
+	// Confirm the transition against the API server. The informer might not
+	// have seen a recently created HPA yet.
+	reader := client.Reader(r.Client)
+	if r.apiReader != nil && (previous == nil || previous.ObservedGeneration != pa.Generation) {
+		reader = r.apiReader
+	}
+	pending, err := r.removeOwnedHPA(ctx, reader, pa)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if pending {
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
+	if previous == nil || previous.Status != metav1.ConditionTrue {
+		r.resetScalingState(client.ObjectKeyFromObject(pa))
+	}
+
+	conditions := &pa.Status.Conditions
+	for _, typ := range []string{ConditionPaused, ConditionScalingActive, ConditionAbleToScale} {
+		apimeta.SetStatusCondition(conditions, metav1.Condition{
+			Type: typ, Status: boolToCond(typ == ConditionPaused), Reason: ReasonPaused,
+			ObservedGeneration: pa.Generation, Message: "Automatic scaling is paused.",
+		})
+	}
+	// Invalid specs and target conflicts keep their original Ready reason.
+	if valid {
+		var counts ReplicaCounts
+		scale, _, readErr := r.getScaleResource(ctx, pa)
+		if readErr == nil {
+			counts, readErr = r.workloadScaleClient.GetCurrentReplicasFromScale(ctx, pa, scale)
+		}
+		ready := metav1.Condition{Type: ConditionReady, Status: metav1.ConditionTrue,
+			Reason: ReasonPaused, ObservedGeneration: pa.Generation, Message: "Automatic scaling is paused."}
+		if readErr != nil {
+			ready.Status = metav1.ConditionFalse
+			ready.Reason = "FailedGetScale"
+			ready.Message = readErr.Error()
+			err = readErr
+		} else {
+			pa.Status.ActualScale = counts.Observed
+			pa.Status.DesiredScale = counts.Configured
+		}
+		apimeta.SetStatusCondition(conditions, ready)
+	}
+	return ctrl.Result{}, stderrors.Join(err, r.updateStatusIfNeeded(ctx, old, pa))
+}
+
+// A native HPA scales independently. Check ownership even if the current
+// strategy no longer references it, and wait until deletion completes.
+func (r *PodAutoscalerReconciler) removeOwnedHPA(ctx context.Context, reader client.Reader, pa *autoscalingv1alpha1.PodAutoscaler) (bool, error) {
+	hpa := &autoscalingv2.HorizontalPodAutoscaler{}
+	key := client.ObjectKey{Namespace: pa.Namespace, Name: hpaNameForPA(pa)}
+	if err := reader.Get(ctx, key, hpa); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	if !metav1.IsControlledBy(hpa, pa) {
+		return false, nil
+	}
+	if hpa.DeletionTimestamp.IsZero() {
+		preconditions := client.Preconditions{UID: &hpa.UID, ResourceVersion: &hpa.ResourceVersion}
+		if err := client.IgnoreNotFound(r.Delete(ctx, hpa, preconditions)); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 type ScalingTargetKey struct {
@@ -456,6 +532,11 @@ func (r *PodAutoscalerReconciler) cleanupDeletedPA(paKey ktypes.NamespacedName) 
 	delete(r.paToScalingKey, paKey)
 	r.scalingTargetMu.Unlock()
 
+	r.resetScalingState(paKey)
+}
+
+// Keep the target reservation during pause, but start fresh on resume.
+func (r *PodAutoscalerReconciler) resetScalingState(paKey ktypes.NamespacedName) {
 	// stabilizeRecommendation keys its history by "namespace/name".
 	r.recommendationsMu.Lock()
 	delete(r.recommendations, paKey.String())
@@ -811,6 +892,14 @@ func computeStatus(ctx context.Context, pa autoscalingv1alpha1.PodAutoscaler,
 	// SetStatusCondition mutates existing entries in place, so the desired
 	// status must not share the input status's Conditions backing array.
 	conditions := pa.Status.DeepCopy().Conditions
+	if !pa.Spec.Paused && apimeta.IsStatusConditionTrue(conditions, ConditionPaused) {
+		apimeta.SetStatusCondition(&conditions, metav1.Condition{
+			Type: ConditionPaused, Status: metav1.ConditionFalse, Reason: "Resumed",
+			Message: "Automatic scaling has resumed.", ObservedGeneration: pa.Generation, LastTransitionTime: now,
+		})
+		apimeta.RemoveStatusCondition(&conditions, ConditionAbleToScale)
+		apimeta.RemoveStatusCondition(&conditions, ConditionScalingActive)
+	}
 	st := &autoscalingv1alpha1.PodAutoscalerStatus{
 		LastScaleTime:   pa.Status.LastScaleTime,
 		DesiredScale:    pa.Status.DesiredScale,
@@ -844,6 +933,11 @@ func computeStatus(ctx context.Context, pa autoscalingv1alpha1.PodAutoscaler,
 		if cond := apimeta.FindStatusCondition(st.Conditions, ConditionConflict); cond != nil {
 			apimeta.RemoveStatusCondition(&st.Conditions, ConditionConflict)
 		}
+	}
+
+	if pa.Spec.Paused && specValidationResult.Valid && conflictValidationResult.Valid {
+		// reconcilePaused owns the scaling and readiness conditions.
+		return st
 	}
 
 	scalingActive := st.DesiredScale != st.ActualScale
@@ -1555,6 +1649,10 @@ func (r *PodAutoscalerReconciler) computeMetricBasedReplicas(
 		return nil, fmt.Errorf("failed to get pod list: %w", err)
 	}
 	replicaState := replicaStateFromPods(podList.Items, currentReplicas)
+	// Pods that are deleting or finished are not part of the scale; a draining
+	// pod still serves its in-flight requests, and counting them would scale up
+	// for load that leaves with the pod.
+	metricPods := activeMetricPods(podList.Items)
 
 	// Create request for autoscaler with ScalingContext
 	replicaRequest := ReplicaComputeRequest{
@@ -1562,7 +1660,7 @@ func (r *PodAutoscalerReconciler) computeMetricBasedReplicas(
 		ScalingContext:  scalingContext,
 		CurrentReplicas: currentReplicas,
 		ReplicaState:    replicaState,
-		Pods:            podList.Items,
+		Pods:            metricPods,
 		Timestamp:       r.nowTime(),
 	}
 
@@ -1615,6 +1713,14 @@ func (r *PodAutoscalerReconciler) stabilizeRecommendation(
 		if rec.timestamp.After(downCutoff) && rec.recommendation > downRecommendation {
 			downRecommendation = rec.recommendation
 		}
+	}
+
+	// The first recommendation after a pause has no history. Use the
+	// persisted resume time so retries and restarts cannot shorten the
+	// scale-down window. Scale-up and hard bounds remain independent.
+	if paused := apimeta.FindStatusCondition(pa.Status.Conditions, ConditionPaused); paused != nil &&
+		paused.Status == metav1.ConditionFalse && scaleDownWindow > 0 && paused.LastTransitionTime.After(downCutoff) {
+		downRecommendation = max(downRecommendation, current)
 	}
 
 	stabilized := current

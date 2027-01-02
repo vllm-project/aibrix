@@ -398,12 +398,55 @@ func TestPrefixCachePrebleRouterScoreAllDoesNotMutateCache(t *testing.T) {
 	}
 }
 
+func TestPrebleConcurrentSplit(t *testing.T) {
+	r := newTestRouter(1, nil)
+	pod := newPod("pod-a", "192.0.2.1", true, nil)
+	pods := newMockPodList([]*v1.Pod{pod}, nil)
+
+	for i := range 50 {
+		done := make(chan error, 2)
+		for _, suffix := range []string{"A", "B"} {
+			prompt := fmt.Sprintf("%d %s %s", i, prebleSharedPrompt, suffix)
+			ctx := createTestRoutingContext("m", prompt, fmt.Sprintf("%d-%s", i, suffix))
+			t.Cleanup(ctx.Delete)
+			go func() { done <- r.PostRouteUpdate(ctx, pods, pod) }()
+		}
+		require.NoError(t, <-done)
+		require.NoError(t, <-done)
+	}
+	require.Len(t, r.histogram.timestamps, 100)
+}
+
+func TestPrebleHitTokensAcrossSplit(t *testing.T) {
+	r := newTestRouter(1, nil)
+	h := r.histogram
+	h.windowDuration = time.Minute
+	now := time.Now()
+	prompt := []int{1, 2, 3, 4}
+	node, nodeTokens := r.cache.AddPrefixWithNodeLength(prompt, "m", "ns/pod")
+
+	// A second request splits the leaf before the first records its hits.
+	r.cache.AddPrefix([]int{1, 2, 3, 5}, "m", "ns/pod")
+	h.update(now, node, nodeTokens, "ns/pod", 16)
+	assert.Zero(t, h.hitTokens[node])
+
+	reused, reusedTokens := r.cache.AddPrefixWithNodeLength(prompt, "m", "ns/pod")
+	require.Same(t, node, reused)
+	h.update(now.Add(30*time.Second), reused, reusedTokens, "ns/pod", 16)
+	assert.Equal(t, 3, h.hitTokens[node])
+	assert.Equal(t, 8, h.promptTokens[node])
+
+	h.removeOldEntries(now.Add(65 * time.Second))
+	assert.Equal(t, 3, h.hitTokens[node])
+	assert.Equal(t, 4, h.promptTokens[node])
+}
+
 func TestSlidingWindowHistogramDropsExpiredAndEvictedNodes(t *testing.T) {
 	setup := func() (*SlidingWindowHistogram, *prefixcacheindexer.TreeNode, time.Time) {
 		router := newTestRouter(1, nil)
-		node, _, _ := router.cache.AddPrefix([]int{1, 2, 3}, "test-model", prebleTestPodKey("pod-1"))
+		node, nodeTokens := router.cache.AddPrefixWithNodeLength([]int{1, 2, 3}, "test-model", prebleTestPodKey("pod-1"))
 		now := time.Now()
-		router.histogram.update(now, node, node, prebleTestPodKey("pod-1"), 16)
+		router.histogram.update(now, node, nodeTokens, prebleTestPodKey("pod-1"), 16)
 		return router.histogram, node, now
 	}
 

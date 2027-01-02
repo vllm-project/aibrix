@@ -53,6 +53,7 @@ import (
 // Server holds the gRPC and HTTP servers for the console backend.
 type Server struct {
 	grpcServer     *grpc.Server
+	gatewayKey     gatewayKey
 	httpServer     *http.Server
 	store          store.Store
 	cfg            *config.Config
@@ -126,7 +127,13 @@ func New(cfg *config.Config) *Server {
 		klog.Fatalf("Failed to construct auth middleware: %v", err)
 	}
 
+	var key gatewayKey
+	if cfg.AuthMode != config.AuthModeDev {
+		key = newGatewayKey()
+	}
+
 	return &Server{
+		gatewayKey:     key,
 		store:          s,
 		cfg:            cfg,
 		auth:           auth,
@@ -143,7 +150,7 @@ func (s *Server) StartGRPC(addr string) error {
 		return err
 	}
 
-	s.grpcServer = grpc.NewServer()
+	s.grpcServer = grpc.NewServer(s.grpcOptions()...)
 
 	batchClient := plannerclient.NewOpenAIBatchClient(s.cfg.MetadataServiceURL, s.injector)
 	rm, err := resource_manager.NewResourceManager(rmtypes.ResourceProvisionType(s.cfg.Provisioner), s.store, s.injector)
@@ -190,6 +197,20 @@ func (s *Server) StartGRPC(addr string) error {
 	return s.grpcServer.Serve(lis)
 }
 
+// consoleMetadataPrefix is reserved for metadata that the HTTP gateway itself
+// sets for the gRPC handlers, such as the identity of the signed-in user.
+const consoleMetadataPrefix = "x-aibrix-"
+
+// gatewayHeaderMatcher forwards the same client headers as
+// runtime.DefaultHeaderMatcher, except those that would set console metadata.
+func gatewayHeaderMatcher(header string) (string, bool) {
+	key, ok := runtime.DefaultHeaderMatcher(header)
+	if !ok || strings.HasPrefix(strings.ToLower(key), consoleMetadataPrefix) {
+		return "", false
+	}
+	return key, true
+}
+
 // StartHTTP starts the grpc-gateway HTTP server on the given address,
 // connecting to the gRPC server at grpcAddr.
 func (s *Server) StartHTTP(httpAddr, grpcAddr string) error {
@@ -210,8 +231,9 @@ func (s *Server) StartHTTP(httpAddr, grpcAddr string) error {
 			return nil
 		}
 		return metadata.Pairs(pairs...)
-	}))
+	}), runtime.WithIncomingHeaderMatcher(gatewayHeaderMatcher))
 	opts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
+	opts = s.gatewayOptions(opts)
 
 	// Register all gRPC-gateway handlers
 	registerFns := []func(context.Context, *runtime.ServeMux, string, []grpc.DialOption) error{
