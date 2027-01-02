@@ -1555,6 +1555,10 @@ func (r *PodAutoscalerReconciler) computeMetricBasedReplicas(
 		return nil, fmt.Errorf("failed to get pod list: %w", err)
 	}
 	replicaState := replicaStateFromPods(podList.Items, currentReplicas)
+	// Pods that are deleting or finished are not part of the scale; a draining
+	// pod still serves its in-flight requests, and counting them would scale up
+	// for load that leaves with the pod.
+	metricPods := activeMetricPods(podList.Items)
 
 	// Create request for autoscaler with ScalingContext
 	replicaRequest := ReplicaComputeRequest{
@@ -1562,7 +1566,7 @@ func (r *PodAutoscalerReconciler) computeMetricBasedReplicas(
 		ScalingContext:  scalingContext,
 		CurrentReplicas: currentReplicas,
 		ReplicaState:    replicaState,
-		Pods:            podList.Items,
+		Pods:            metricPods,
 		Timestamp:       r.nowTime(),
 	}
 
