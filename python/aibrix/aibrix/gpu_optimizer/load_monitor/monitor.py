@@ -27,7 +27,7 @@ from aibrix.gpu_optimizer.utils import DelayedLog
 
 from .clusterer import Clusterer, MovingDBSCANClusterer
 from .helpers import Centeroid, DataBuffer, DataPoint
-from .load_reader import LoadReader, LoadRecord
+from .load_reader import LoadReader, LoadReadError, LoadRecord
 from .profile_reader import ProfileReader
 
 Empty_Array: Iterable = []
@@ -39,6 +39,9 @@ debug_gpu_profile = GPUProfile(
 )
 
 DeploymentStates_Replicas_No_Overriden = -1
+
+# Seconds to wait before the load is read again after a failure.
+READ_RETRY_INTERVAL = 10
 
 
 class DeploymentStates:
@@ -389,17 +392,37 @@ class ModelMonitor:
         logger.debug(f"{self.model_name} initialized")
 
         n = 0
+        failed_since: Optional[float] = None
         while not self.done:
             start = datetime.now().timestamp()
 
+            # Read new tokens. If the load is unknown, keep the window and the last
+            # suggestion: an empty window would scale the model to its minimum.
+            try:
+                records, cur_rate = self._load_reader.read(start)
+            except LoadReadError as e:
+                if failed_since is None:
+                    failed_since = start
+                logger.warning(
+                    f"{self.model_name}: {e}. Keep the last suggestion, retry in {READ_RETRY_INTERVAL}s."
+                )
+                if yieldable:
+                    yield
+                else:
+                    time.sleep(READ_RETRY_INTERVAL)
+                continue
+
             # Keep window rotating
             movingCluster: MovingDBSCANClusterer = clusterers[0]  # type: ignore
+            if failed_since is not None:
+                # No load was recorded during the outage. Counting that time
+                # would make the average request rate too low.
+                movingCluster.skip(start - failed_since)
+                failed_since = None
             if movingCluster.validate():
                 # Data refreshing
                 self._data.trim_head(-movingCluster.length)
 
-            # Read new tokens
-            records, cur_rate = self._load_reader.read(datetime.now().timestamp())
             tokens = list(self._expand_records(records))  # read data
             logger.debug(f"Records read from the load reader: {len(tokens)}")
             if len(tokens) > 0:

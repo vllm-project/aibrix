@@ -15,10 +15,32 @@ import json
 import unittest
 
 import numpy as np
+from redis import ConnectionError
 
 from aibrix.gpu_optimizer.load_monitor.load_reader import (
     GatewayLoadReader,
+    LoadReadError,
 )
+
+
+class FakeRedis:
+    """Holds one request trace. Commands named in `failing` lose the connection."""
+
+    def __init__(self):
+        self.failing = set()
+        self.data = {
+            b"aibrix:test_model_request_trace_1000": b'{"7:6":20,"meta_v":3,"meta_precision":1,"meta_interval_sec":10,"meta_total_reqs":20}'
+        }
+
+    def scan(self, cursor=0, match=None):
+        if "scan" in self.failing:
+            raise ConnectionError("connection refused")
+        return 0, list(self.data)
+
+    def get(self, key):
+        if "get" in self.failing:
+            raise ConnectionError("connection refused")
+        return self.data.get(key.encode() if isinstance(key, str) else key)
 
 
 class TestGatewayLoadReader(unittest.TestCase):
@@ -69,6 +91,32 @@ class TestGatewayLoadReader(unittest.TestCase):
 
         rate = reader._get_rate(40, 8)
         np.testing.assert_equal(rate, 4.0)
+
+    def test_failed_first_read_is_repeated(self):
+        # "get" fails after the scan has already found the trace
+        for command in ("scan", "get"):
+            with self.subTest(command=command):
+                redis = FakeRedis()
+                reader = GatewayLoadReader(redis, "test_model")  # type: ignore
+
+                redis.failing = {command}
+                with self.assertRaises(LoadReadError):
+                    reader.read(1005.0)
+
+                redis.failing = set()
+                records, rate = reader.read(1015.0)
+                self.assertEqual([record.freq for record in records], [20])
+                self.assertEqual(rate, 2.0)
+
+    def test_failed_read_differs_from_no_traffic(self):
+        redis = FakeRedis()
+        reader = GatewayLoadReader(redis, "test_model")  # type: ignore
+        reader.read(1005.0)
+
+        self.assertEqual(reader.read(1025.0), ([], 0.0))
+        redis.failing = {"get"}
+        with self.assertRaises(LoadReadError):
+            reader.read(1035.0)
 
 
 if __name__ == "__main__":
