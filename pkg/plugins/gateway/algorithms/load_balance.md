@@ -197,7 +197,8 @@ as full rather than producing a negative free fraction.
   to this pod," not as a safety limit that blocks it from being chosen — it does not, on its own,
   prevent a KV-critical pod from receiving more traffic. Separately, the optional
   [pod blacklist](../blacklist/README.md#kv-cache-pressure) filters pods above 90% KV usage
-  before scoring, subject to its normal fallback rules.
+  before scoring, until they drop to 80%. It gives that filter up first when too many pods are
+  excluded.
 - **PD disaggregation.** The PD router's decode path keeps its own request drain-rate scoring
   (`RealtimeRunningRequestsDrainRate1m`) and is unchanged.
 

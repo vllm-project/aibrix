@@ -14,9 +14,10 @@ The feature is **off by default**. Set `AIBRIX_POD_BLACKLIST_ENABLED=true` (or `
 |---|---|
 | [`pod_blacklist.go`](pod_blacklist.go) | `PodBlacklist`, the per-pod exclusion list: `Allow`, `RecordResponse`, `RecordProbeResult`, `SetLoadExcluded`, `OnPodFlakyReAdd`, `probe`; master switch `AIBRIX_POD_BLACKLIST_ENABLED`, the request-failure threshold `AIBRIX_POD_BLACKLIST_REQUEST_FAILURE_THRESHOLD` and the exclusion cap `AIBRIX_POD_BLACKLIST_MAX_EXCLUDED_PERCENT` |
 | [`pod_blacklist_metrics.go`](pod_blacklist_metrics.go) | The Prometheus metrics (see Metrics) |
-| [`pod_ignore.go`](pod_ignore.go) | `ignoredPod`: the pods the blacklist never tracks (pods with no HTTP server, ModelClaim pods, StormService pods of no PD role); `loadScored`: the pods the load-outlier sweep scores (not prefill, decode or encode pods) |
+| [`pod_ignore.go`](pod_ignore.go) | `ignoredPod`: the pods the blacklist never tracks (pods with no HTTP server, ModelClaim pods, StormService pods of no PD role); `loadScored`: the pods the load-outlier and KV cache sweeps judge (not prefill, decode or encode pods) |
 | [`pod_probe_sweep.go`](pod_probe_sweep.go) | The background probe sweep (every 300 s by default, `AIBRIX_POD_BLACKLIST_PROBE_INTERVAL`): `StartProbeSweep` |
-| [`pod_load_blacklist.go`](pod_load_blacklist.go) | `StartKVCacheSweep` every 1 s and `StartLoadOutlierSweep` every 30 s |
+| [`pod_kv_blacklist.go`](pod_kv_blacklist.go) | The KV cache sweep (every 1 s): `StartKVCacheSweep` |
+| [`pod_load_blacklist.go`](pod_load_blacklist.go) | The load-outlier sweep (every 30 s): `StartLoadOutlierSweep` |
 | [`../gateway_blacklist.go`](../gateway_blacklist.go) | Server-side glue: starts the sweeps, supplies the cache and queue-depth function, forwards `OnPodFlakyReAdd`, reports a response's status to the blacklist (`recordPodResponse`), registers the blacklist as the cache's quarantine checker, applies the all-excluded, over-the-cap and, for PD, RoleSet-incomplete fallback, logs it and the un-blacklist line |
 | [`../gateway.go`](../gateway.go) | Filters candidates (`FilterBlacklisted`) in `selectTargetPod`; calls `recordPodResponse` when the response headers arrive |
 
@@ -39,11 +40,12 @@ The pods of a disaggregated deployment (PD, or E+PD), recognised by the `role-na
 - **The probe sweep** probes them and blocks or quarantines them like any pod (section 3).
 - **Upstream failure statuses** count against the pod a request was routed to (section 5). For a PD request that is the decode pod, or the combined pod that served it whole; a prefill or encode pod is never a request's target, so only the probe sweep finds a sick one.
 - **The load-outlier sweep** does not score them and does not count them as peers (`loadScored`): their load follows their role and the prompt-length bucket their RoleSet is sized for, not their health.
+- **The KV cache sweep** skips them too.
 - **The flaky re-add hold** does not apply to them.
 
 Routing keeps a RoleSet usable:
 
-- **PD strategy.** The gateway filters the serving pods (prefill, decode, combined) and the encoders separately (`excludeBlacklistedPD`). The serving pods fall back like any list (all excluded, or over the cap). On top of that, when the pods left give the PD router nothing to route to, while the unfiltered pods would, the blacklist is ignored for every serving pod of the request (fallback reason `roleset_incomplete`). "Nothing to route to" is the router's own test (`pdrouter.CanRoute`): no RoleSet with both a prefill and a decode pod; under prompt-length bucketing, no RoleSet whose prefill and decode pods cover the prompt and no combined pod that does. A RoleSet is never completed by putting back one excluded pod: a pod that is excluded because it is dead would fail the request anyway.
+- **PD strategy.** The gateway filters the serving pods (prefill, decode, combined) and the encoders separately (`excludeBlacklistedPD`). The serving pods fall back like any list (all excluded, or over the cap, with the KV exclusions given up first). On top of that, when the pods left give the PD router nothing to route to, while the unfiltered pods would, the blacklist is ignored for every serving pod of the request (fallback reason `roleset_incomplete`). "Nothing to route to" is the router's own test (`pdrouter.CanRoute`): no RoleSet with both a prefill and a decode pod; under prompt-length bucketing, no RoleSet whose prefill and decode pods cover the prompt and no combined pod that does. A RoleSet is never completed by putting back one excluded pod: a pod that is excluded because it is dead would fail the request anyway.
 - **Encoders** are dropped and never put back, on every strategy: a RoleSet left with no encoder is still served, and the serving pod encodes the media itself, at a cost in latency. They do not count toward the cap on the serving pods.
 - **Other strategies** split the encoders off and filter them before the encode stage; the serving pods are filtered on the candidates as usual.
 
@@ -81,7 +83,7 @@ flowchart LR
     G -->|excluded| X["Skipped for this request"]
 ```
 
-Exclusion is a soft preference. If every ready pod of a model is excluded, the gateway routes across all of them rather than fail the request.
+Exclusion is a soft preference. If every ready pod of a model is excluded, the gateway gives up the KV pressure exclusions and, if none are left even then, routes across all of them rather than fail the request.
 
 State is **per gateway process**, held in memory. With several gateway replicas each one probes and excludes pods on its own, and a restart starts from an empty state.
 
@@ -125,11 +127,11 @@ Which pods it is given depends on the candidate stage (`AIBRIX_ROUTING_CANDIDATE
 
 An entry belongs to the pod UID it was observed on. A pod deleted and recreated under the same name (a StatefulSet replica, or a pod recreated by hand) has a new UID and is a new pod: `Allow`, `IsBlacklisted`, `IsQuarantined` and `BlacklistReason` ignore the old pod's entry for it. The first sweep result, load verdict, failing response (when the request-failure source is on) or flaky re-add for the new pod starts the entry over, which takes the old pod's exclusion off `excluded` and the excluded-pods gauge (within one 30 s load sweep for a ready pod). That is not reported as a recovery.
 
-**The exclusion cap.** The blacklist may exclude at most `AIBRIX_POD_BLACKLIST_MAX_EXCLUDED_PERCENT` (default 50) of the pods a request considers. Past that, `selectTargetPod` routes the request across all of them as if none were excluded, and counts it (`gateway_pod_blacklist_fallback_total{reason="over_cap"}`, with a throttled `too many pods are blacklisted` log line). It is the same fallback as for a model with every pod excluded, extended to most of them: the few pods left would carry all the model's traffic, and a verdict wrong for many pods at once (a network fault on the gateway's side, a probe path that something changed) is more likely than most of a fleet failing together. At the default one pod of two, two of four and three of eight may be excluded; two of three may not. A model with a single pod therefore never excludes it. `100` turns the cap off: only a model with every pod excluded falls back. With the candidate stage, the cap is judged at three points:
+**The exclusion cap.** The blacklist may exclude at most `AIBRIX_POD_BLACKLIST_MAX_EXCLUDED_PERCENT` (default 50) of the pods a request considers. Past that, the KV pressure exclusions are given up first: a pod with a full KV cache still serves, so it must not make the cap bring back pods that are dead or failing. If the other exclusions are within the cap on their own, they still apply (`gateway_pod_blacklist_fallback_total{reason="kv_ignored"}`). If not, `selectTargetPod` routes the request across all of them as if none were excluded, and counts it (`gateway_pod_blacklist_fallback_total{reason="over_cap"}`, with a throttled `too many pods are blacklisted` log line). It is the same fallback as for a model with every pod excluded, extended to most of them: the few pods left would carry all the model's traffic, and a verdict wrong for many pods at once (a network fault on the gateway's side, a probe path that something changed) is more likely than most of a fleet failing together. At the default one pod of two, two of four and three of eight may be excluded; two of three may not. A model with a single pod therefore never excludes it. `100` turns the cap off: only a model with every pod excluded falls back. With the candidate stage, the cap is judged at three points:
 
-- **Scout before ranking** (`4K` random pods plus each finder's candidates, or every ready pod when `8K >= N`): when the scout is over the cap it is passed on unfiltered, so the later checks still see the excluded pods and enforce the fleet cap.
+- **Scout before ranking** (`4K` random pods plus each finder's candidates, or every ready pod when `8K >= N`): when the scout is over the cap, and still over it without the KV exclusions, it is passed on unfiltered, so the later checks still see the excluded pods and enforce the fleet cap.
 - **Selected `K` candidates**: when the `K` candidates are over the cap, `selectTargetPod` checks the full ready set next.
-- **Full ready set inside the reselect branch**: when the ready pods as a whole are under the cap, the stage runs again over the pods that are not excluded (`gateway_pod_blacklist_reselect_total`); when the ready pods are over the cap too, the request routes across the candidates (`gateway_pod_blacklist_fallback_total{reason="over_cap"}`).
+- **Full ready set inside the reselect branch**: when the ready pods as a whole are under the cap, the stage runs again over the pods that are not excluded (`gateway_pod_blacklist_reselect_total`); when the ready pods are over the cap too, the KV exclusions are given up (`reason="kv_ignored"`), and if the other exclusions are still over the cap the request routes across the candidates (`gateway_pod_blacklist_fallback_total{reason="over_cap"}`).
 
 Near the cap a sample can fall either side by chance, so some requests keep their exclusions and some do not.
 
@@ -190,9 +192,13 @@ flowchart TD
 
 Every second, the KV sweep reads the cached routable pod snapshot and timestamped GPU KV metrics. It runs independently of the 30-second load-outlier sweep. Both sweeps use the same eligibility rules and skip dedicated prefill, decode and encode pods.
 
-A fresh reading **above 90%** for any model on a pod excludes that pod. When all valid readings are **at or below 90%**, the sweep clears only the KV exclusion. Other blacklist reasons and the usual exclusion cap (default 50%) and all-excluded fallback still apply.
+A fresh reading **above 90%** for any model on a pod excludes that pod. It is readmitted only when all valid readings are **at or below 80%**, so a pod hovering around one value does not move in and out of routing every second. The sweep clears only the KV exclusion, and logs both transitions.
 
-The sweep makes no network requests. `AIBRIX_POD_METRIC_REFRESH_INTERVAL_MS` controls how often the cache collects metrics. Reading the same sample again preserves its original expiry. If samples stop, the exclusion expires at the last high sample's collection time plus [`AIBRIX_ROUTING_METRIC_STALE_THRESHOLD_MS`](../ENV_VARS.md#kv-metric-freshness-algorithmsrouteutilkv_freshnessgo). Missing, invalid and untimestamped samples cannot start or extend a block.
+KV pressure is the exclusion routing gives up first: when a request's pods are over the exclusion cap, or all excluded, the KV exclusions are ignored and the others still apply (section 2). A failing response from a pod under KV pressure therefore still counts against it (section 5).
+
+For a data-parallel pod the scraped reading is already an average over its engines ([`engine_series.go`](../../../metrics/engine_series.go)), so one full engine among idle ones does not exclude the pod.
+
+The sweep makes no network requests. `AIBRIX_POD_METRIC_REFRESH_INTERVAL_MS` controls how often the cache collects metrics. Reading the same sample again preserves its original expiry. If samples stop, the exclusion expires at the collection time of the last sample that held it (above 80%) plus [`AIBRIX_ROUTING_METRIC_STALE_THRESHOLD_MS`](../ENV_VARS.md#kv-metric-freshness-algorithmsrouteutilkv_freshnessgo). Missing, invalid and untimestamped samples cannot start or extend a block.
 
 ## 5. Request failures
 
@@ -228,7 +234,7 @@ stateDiagram-v2
     Probation --> Counting: 10 responses in a row that are not failures, or 20 min without a block (backoff starts over)
 ```
 
-- **In-flight requests do not stack.** A response that arrives while the pod is already excluded, by any source, is ignored: those requests were routed before the block began, and counting them would escalate the backoff for one incident. The same goes for successes, which must not count towards a recovery that has not begun. This holds under concurrency: many requests finishing at once on a busy pod make one block (tested with 32 goroutines).
+- **In-flight requests do not stack.** A response that arrives while the pod is already excluded, by any source but KV pressure, is ignored: those requests were routed before the block began, and counting them would escalate the backoff for one incident. The same goes for successes, which must not count towards a recovery that has not begun. This holds under concurrency: many requests finishing at once on a busy pod make one block (tested with 32 goroutines).
 - **Probation.** When a block ends the pod is routable again with no probe. The block's trip count is kept, and **one** more failure blocks it again at once, with the next backoff, rather than needing the full threshold. `podRequestRecoverySuccesses` (10) responses in a row that are not failures end the probation and start the backoff over, and so does `requestTripDecay` (20 minutes, twice the longest backoff) without a block, counted from the end of the last one: at low traffic ten clean responses can take longer than a pod should stay one stray failure from the 10-minute cap. The sweeps never end it: a healthy probe says nothing about inference. Both time bounds are applied when a response arrives, from timestamps only responses and blocks write, so the load sweep, which refreshes the entry's `lastUpdated` for every pod that has one, cannot keep a stale streak or a stale probation alive.
 - **Independent of the probe breaker.** The block has its own deadline (`requestBlockedUntil`), trip count and reason, so a healthy sweep neither lifts it nor shortens its backoff, and a request block does not escalate the sweep's backoff. A pod that passes `/health` and `/v1/models` but fails every request is what this source is for. It is **not** quarantined: it answers, so the cache keeps scraping it. Healthy sweeps do not lift a request block even for the 8 and 10 minute steps, which are longer than two sweeps.
 - **It cannot take the fleet out.** The block is a soft preference like the others: the exclusion cap (section 2) applies, so when more than `AIBRIX_POD_BLACKLIST_MAX_EXCLUDED_PERCENT` of a model's pods are excluded, or all of them, or the model has one pod, requests are routed across all of them. A fleet-wide failure, such as an upstream dependency that every replica shares, therefore does not become an outage of the gateway's own making.
@@ -255,6 +261,7 @@ stateDiagram-v2
 | `podBlacklistEntryTTL` / `podBlacklistSweepInterval` | 30 min / 5 min | An entry is pruned once it has been untouched this long, counted from the later of its last update and its `openUntil`. Each pass also closes a breaker whose block has ended, so it stops counting as excluded |
 | `kvCacheCheckInterval` | 1 s | KV cache sweep period |
 | `kvPressureThreshold` | 0.90 | Exclude above this fraction |
+| `kvRecoveryThreshold` | 0.80 | Readmit at or below this fraction |
 | `loadOutlierCheckInterval` | 30 s | Load-outlier sweep period |
 | `loadOutlierStdDevThreshold` | 2.0 | Standard deviations above the peer mean |
 | `loadOutlierMinPods` | 3 | Fewest ready pods for a model to be scored |
@@ -284,7 +291,11 @@ stateDiagram-v2
 | `too many pods are blacklisted; ignoring the blacklist for this request` | Info | More than the cap of the pods are excluded; throttled like the one above |
 | `pod flagged as a load outlier` | Info | Every load sweep while the pod is an outlier, with the peer mean, stddev and gap |
 | `blacklisted: running+waiting request count is a statistical outlier` | Warning | The pod became load-excluded |
-| `pod un-blacklisted: running+waiting request count has converged` | Info | The pod left load exclusion, with the `gateway_total` and `engine_total` it was judged on |
+| `pod un-blacklisted: running+waiting request count has converged` | Info | The pod left load exclusion, with its `gateway_total` (approximate, read from memory) and `engine_total` |
+| `blacklisted: GPU KV cache usage … is above` | Warning | The pod was excluded for KV pressure |
+| `pod un-blacklisted: GPU KV cache usage is back to normal` | Info | The pod left KV exclusion |
+| `still blacklisted for another reason` | Info | One of the three recoveries above (probe, load or KV), for a pod that something else still excludes |
+| `ignoring KV cache pressure for this request` | Info | Too few pods are left (over the cap, none, or no PD RoleSet), but enough without the KV exclusions; throttled per model |
 
 A block that simply ends logs nothing.
 
@@ -293,11 +304,11 @@ A block that simply ends logs nothing.
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
 | `gateway_pod_blacklist_exclusions_total` | counter | `reason`: `probe_dead`, `probe_degraded`, `load_outlier`, `kv_pressure`, `flaky_readd`, `request_failures`, `request_failures_probation` | A pod became excluded. Renewing a block, or a flap on a pod that is already excluded, is not counted again. A request block is `request_failures` the first time and `request_failures_probation` when the pod failed again on probation, so a pod that keeps coming back and failing shows apart from first trips. |
-| `gateway_pod_blacklist_request_failures_total` | counter | `status`: `502`, `503`, `504`; `outcome`: `counted`, `ignored` | A failing status the request-failure source saw, by `model`. `counted` added to the pod's streak or blocked it; `ignored` arrived while the pod was already excluded (a request in flight when the block began). Only failures are emitted, never every response, and there is no pod label. Zero while upstream is failing says the source is not seeing it (see the deployment prerequisites in section 5), not that the fleet is healthy. |
+| `gateway_pod_blacklist_request_failures_total` | counter | `status`: `502`, `503`, `504`; `outcome`: `counted`, `ignored` | A failing status the request-failure source saw, by `model`. `counted` added to the pod's streak or blocked it; `ignored` arrived while the pod was already excluded by something other than KV pressure (a request in flight when the block began). Only failures are emitted, never every response, and there is no pod label. Zero while upstream is failing says the source is not seeing it (see the deployment prerequisites in section 5), not that the fleet is healthy. |
 | `gateway_pod_blacklist_recoveries_total` | counter | `reason`: `probe_healthy`, `load_recovered`, `kv_recovered` | A pod's exclusion was lifted before its deadline |
 | `gateway_pod_blacklist_probe_total` | counter | `verdict`: `healthy`, `degraded`, `dead` | Every probe the sweep sends. A burst of `dead` across a whole model is more likely a fault on the gateway's side than a fleet of dead pods. |
 | `gateway_pod_blacklist_excluded_pods` | gauge | | Pods this gateway currently excludes, as of the end of the last sweep |
-| `gateway_pod_blacklist_fallback_total` | counter | `reason`: `all_excluded`, `over_cap`, `roleset_incomplete` | A request routed with the blacklist ignored. `roleset_incomplete` is a PD request whose non-excluded pods left the PD router no RoleSet to route to. Counted for every request, not throttled like the log line. |
+| `gateway_pod_blacklist_fallback_total` | counter | `reason`: `all_excluded`, `over_cap`, `roleset_incomplete`, `kv_ignored` | A request routed with the blacklist ignored, or for `kv_ignored` with only its KV exclusions ignored. `roleset_incomplete` is a PD request whose non-excluded pods left the PD router no RoleSet to route to. Counted for every request, not throttled like the log line. |
 | `gateway_pod_blacklist_reselect_total` | counter | `reason`: `all_excluded`, `over_cap` | A request whose candidate stage re-ran over all non-blacklisted ready pods because all or too many of its K candidates were excluded while the fleet stayed within the cap. |
 
 **Tests:**

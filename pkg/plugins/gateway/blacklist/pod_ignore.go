@@ -43,8 +43,8 @@ import (
 //
 // The prefill, decode and encode pods of a disaggregated deployment (PD or
 // E+PD) are tracked, whoever created them, but only by the probe sweep and the
-// request-failure source: the load-outlier sweep and the flaky re-add hold leave
-// them alone (loadScored, OnPodFlakyReAdd). Routing keeps the RoleSets whole:
+// request-failure source: the load-outlier sweep, the KV cache sweep and the flaky
+// re-add hold leave them alone (loadScored, OnPodFlakyReAdd). Routing keeps the RoleSets whole:
 // a PD request ignores the blacklist when the pods it leaves give the PD router
 // no RoleSet to route to (the gateway's excludeBlacklistedPD), and an excluded
 // encoder only means the serving pod encodes the media itself.
@@ -86,11 +86,12 @@ func isPDRolePod(pod *v1.Pod) bool {
 	return false
 }
 
-// loadScored reports whether the load-outlier sweep scores pod: every pod the
-// blacklist tracks except the prefill, decode and encode pods of a disaggregated
-// deployment. Their loads follow their role and the prompt-length bucket their
-// RoleSet is sized for, not their health, so a running+waiting count well above
-// their peers is not a sign of a sick pod. They are not peers either.
+// loadScored reports whether the metric sweeps (load outlier and KV cache) judge
+// pod: every pod the blacklist tracks except the prefill, decode and encode pods
+// of a disaggregated deployment. Their loads follow their role and the
+// prompt-length bucket their RoleSet is sized for, not their health, so a
+// running+waiting count well above their peers is not a sign of a sick pod. They
+// are not peers either.
 func loadScored(pod *v1.Pod) bool {
 	return !ignoredPod(pod) && !isPDRolePod(pod)
 }

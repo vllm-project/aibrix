@@ -130,7 +130,7 @@ func TestLogPodUnBlacklisted_NamesPodAddrModelAndTotals(t *testing.T) {
 	pod := blacklistTestPod("3")
 	pod.Labels = map[string]string{constants.ModelLabelName: "test-model", constants.ModelLabelPort: "8000"}
 	mc := new(MockCache)
-	mc.On("GetPodRunningRequests", "3", "ns").Return(int64(4), nil)
+	mc.On("GetPodRunningRequestsApprox", pod).Return(int64(4), true)
 	engineQueueMock(mc, pod, []string{"test-model"}, []float64{7}, []float64{3})
 	server := &Server{cache: mc}
 
@@ -913,4 +913,51 @@ func TestPodKVUsageUsesCachedSampleExpiry(t *testing.T) {
 	assert.Equal(t, record.Timestamp.Add(cache.RoutingMetricStaleThreshold()), expiry)
 	_, missing := server.podKVUsage(blacklistTestPod("2"), "test-model")
 	assert.True(t, missing.IsZero())
+}
+
+func TestLogPodUnBlacklisted_SaysWhenAnotherReasonStillExcludes(t *testing.T) {
+	logs := captureKlogOutput(t)
+	pod := blacklistTestPod("3")
+	mc := new(MockCache)
+	engineQueueMock(mc, pod, []string{"test-model"}, []float64{0}, []float64{0})
+	server := &Server{cache: mc}
+	server.podBlacklist.RecordKVUsage(pod, .95, time.Now().Add(time.Minute))
+
+	server.logPodUnBlacklisted(pod)
+
+	out := logs()
+	assert.Contains(t, out, "still blacklisted for another reason")
+	assert.NotContains(t, out, "pod un-blacklisted")
+}
+
+// kvReadSpyCache reports the KV sweep's reads. It returns no sample, so the sweep goroutine,
+// which the test can stop but not wait for, never writes a blacklist entry.
+type kvReadSpyCache struct {
+	*cache.Store
+	reads chan string
+}
+
+func (c *kvReadSpyCache) GetMetricRecordByPodModel(_, _, _, metricName string) (cache.MetricRecord, error) {
+	select {
+	case c.reads <- metricName:
+	default:
+	}
+	return cache.MetricRecord{}, nil
+}
+
+func TestStartBlacklistSweeps_RunsTheKVCacheSweep(t *testing.T) {
+	store := cache.NewWithPodsModelMetricsForTest([]*v1.Pod{blacklistTestPod("1")}, "test-model", nil)
+	spy := &kvReadSpyCache{Store: store, reads: make(chan string, 1)}
+	server := &Server{cache: spy}
+	stop := make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+
+	server.startBlacklistSweeps(stop)
+
+	select {
+	case metricName := <-spy.reads:
+		assert.Equal(t, metrics.KVCacheUsagePerc, metricName)
+	case <-time.After(4 * time.Second):
+		t.Fatal("the KV cache sweep never read a pod's KV usage")
+	}
 }
