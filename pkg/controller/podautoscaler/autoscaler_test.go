@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -1222,4 +1223,90 @@ func TestComputeDesiredReplicasScalesUpOnCollectedSlowPod(t *testing.T) {
 	require.NotNil(t, result)
 	assert.Equal(t, int32(4), result.DesiredReplicas, "mean load 100 at target 50 scales 2 to 4")
 	assert.Equal(t, 0, result.DroppedReadyPods, "both pods reported, nothing dropped")
+}
+
+// budgetRecordingFetcher records the collection deadline each metric source is handed and
+// models two sources with different speeds: the first answers within the budget, the second
+// only ends when the deadline cuts it.
+type budgetRecordingFetcher struct {
+	mu        sync.Mutex
+	deadlines map[string]time.Time
+}
+
+func (f *budgetRecordingFetcher) FetchPodMetrics(ctx context.Context, pod corev1.Pod, source autoscalingv1alpha1.MetricSource) (float64, error) {
+	if deadline, ok := ctx.Deadline(); ok {
+		f.mu.Lock()
+		f.deadlines[source.TargetMetric] = deadline
+		f.mu.Unlock()
+	}
+	if source.TargetMetric == "fast" {
+		time.Sleep(40 * time.Millisecond)
+		return 70, nil
+	}
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
+type budgetRecordingFetcherFactory struct {
+	fetcher *budgetRecordingFetcher
+}
+
+func (f *budgetRecordingFetcherFactory) For(source autoscalingv1alpha1.MetricSource) metrics.MetricFetcher {
+	return f.fetcher
+}
+
+// One budget covers every metric source of a reconcile. With a per-source budget the two
+// sources here would each draw a fresh one, and the second would keep collecting long after
+// the reconcile deadline that started before the first (#3605).
+func TestComputeDesiredReplicasSharesOneCollectionBudgetAcrossSources(t *testing.T) {
+	const budget = 150 * time.Millisecond
+
+	scheme := runtime.NewScheme()
+	_ = autoscalingv1alpha1.AddToScheme(scheme)
+
+	pa := autoscalingv1alpha1.PodAutoscaler{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "test-llm-apa"},
+		Spec: autoscalingv1alpha1.PodAutoscalerSpec{
+			MetricsSources: []autoscalingv1alpha1.MetricSource{
+				{MetricSourceType: autoscalingv1alpha1.POD, TargetMetric: "fast", TargetValue: "50"},
+				{MetricSourceType: autoscalingv1alpha1.POD, TargetMetric: "slow", TargetValue: "50"},
+			},
+			ScaleTargetRef:  corev1.ObjectReference{Kind: "Deployment", Name: "test-llm"},
+			ScalingStrategy: "APA",
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&pa).Build()
+	fetcher := &budgetRecordingFetcher{deadlines: make(map[string]time.Time)}
+	autoScaler := NewDefaultAutoScaler(&budgetRecordingFetcherFactory{fetcher: fetcher}, fakeClient)
+	autoScaler.collectBudget = budget
+
+	ctx := scalingctx.NewBaseScalingContext()
+	ctx.MaxReplicas = 6
+	ctx.MaxScaleUpRate = 4
+	require.NoError(t, ctx.UpdateByPaTypes(&pa))
+
+	request := ReplicaComputeRequest{
+		PodAutoscaler:   pa,
+		ScalingContext:  ctx,
+		CurrentReplicas: 1,
+		Pods:            []corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: "pod-1"}}},
+		Timestamp:       time.Now(),
+	}
+
+	start := time.Now()
+	_, _ = autoScaler.ComputeDesiredReplicas(context.TODO(), request)
+	elapsed := time.Since(start)
+
+	assert.Less(t, elapsed, 2*budget,
+		"collection ran %s for two sources under a %s shared budget, so the second source did not draw a fresh one", elapsed, budget)
+
+	fastDeadline, ok := fetcher.deadlines["fast"]
+	require.True(t, ok, "the fast source was never collected")
+	slowDeadline, ok := fetcher.deadlines["slow"]
+	require.True(t, ok, "the slow source was never collected")
+	assert.WithinDuration(t, fastDeadline, slowDeadline, 10*time.Millisecond,
+		"both sources must draw down one deadline, not start their own")
+	assert.WithinDuration(t, start.Add(budget), fastDeadline, 50*time.Millisecond,
+		"the shared deadline is the collection budget, not the per-source one")
 }

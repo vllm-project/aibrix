@@ -105,7 +105,20 @@ type DefaultAutoScaler struct {
 	// across reconciles, since the scaling context is rebuilt every time.
 	panicMu     sync.Mutex
 	panicStates map[ktypes.NamespacedName]map[string]*algorithm.PanicState
+
+	// collectBudget is the metric-collection budget shared by every metric source
+	// of one reconcile. Tests set it to a short duration.
+	collectBudget time.Duration
 }
+
+// DefaultCollectBudget bounds metric collection for every metric source of one
+// PodAutoscaler in a single reconcile. ComputeDesiredReplicas collects the sources
+// serially, so a budget per source would let N sources spend N times their own
+// budget and outlive the reconcile deadline (#3605). It sits below
+// DefaultReconcileTimeoutDuration (10s) so the collected metrics still drive the
+// replica update, and above the per-source collectBounds budget (6s) so a single
+// source keeps the budget it has today.
+const DefaultCollectBudget = 8 * time.Second
 
 // NewDefaultAutoScaler creates a new default autoscaler
 func NewDefaultAutoScaler(
@@ -126,6 +139,7 @@ func NewDefaultAutoScaler(
 		aggregator:     aggregator,
 		algorithmCache: make(map[autoscalingv1alpha1.ScalingStrategyType]algorithm.ScalingAlgorithm),
 		panicStates:    make(map[ktypes.NamespacedName]map[string]*algorithm.PanicState),
+		collectBudget:  DefaultCollectBudget,
 	}
 }
 
@@ -227,6 +241,19 @@ func (a *DefaultAutoScaler) ComputeDesiredReplicas(ctx context.Context, request 
 	var failedMetrics []string
 	var droppedReadyPods int // Ready pods whose sample was dropped, summed across the valid sources
 
+	// One collection budget for every metric source in this reconcile. The sources are
+	// collected serially, so a fresh budget per source would let N sources spend N times
+	// that budget and outlive the reconcile deadline (#3605). Each source still caps its
+	// own scrape at the per-source budget; this deadline caps the sum.
+	budget := a.collectBudget
+	if budget <= 0 {
+		// Only a struct built without NewDefaultAutoScaler can get here; fall back to the
+		// default rather than collecting with no deadline at all.
+		budget = DefaultCollectBudget
+	}
+	collectCtx, cancelCollect := context.WithTimeout(ctx, budget)
+	defer cancelCollect()
+
 	for _, metricSource := range metricsSources {
 		// Extract per-request configuration
 		metricKey := types.MetricKey{
@@ -237,7 +264,7 @@ func (a *DefaultAutoScaler) ComputeDesiredReplicas(ctx context.Context, request 
 			PaName:      pa.Name,
 		}
 
-		result, err := a.computeReplicasForSingleMetric(ctx, request, metricKey, metricSource)
+		result, err := a.computeReplicasForSingleMetric(collectCtx, request, metricKey, metricSource)
 		if err != nil {
 			klog.ErrorS(err, "Failed to compute replicas for metric",
 				"PodAutoscaler", klog.KObj(&pa),
