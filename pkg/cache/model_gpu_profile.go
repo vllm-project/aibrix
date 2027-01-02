@@ -45,11 +45,11 @@ const SignatureTolerance = 0.5
 
 const defaultModelGPUProfileRefreshInterval = 10 * time.Second
 
-// enableModelGPUProfileCaching is a flag to enable caching model GPU profiles, default true
+// enableModelGPUProfileCaching is a flag to enable caching model GPU profiles, default false
 var enableModelGPUProfileCaching = getModelGPUProfileCachingFlag()
 
 func getModelGPUProfileCachingFlag() bool {
-	value := utils.LoadEnv("AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG", "true")
+	value := utils.LoadEnv("AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG", "false")
 	boolVal, err := strconv.ParseBool(value)
 	if err != nil || !boolVal {
 		return false

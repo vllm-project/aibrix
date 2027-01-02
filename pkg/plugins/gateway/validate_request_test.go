@@ -19,19 +19,26 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
 	"math/rand"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/bytedance/sonic"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/openai/openai-go/v3"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vllm-project/aibrix/pkg/cache"
 	"github.com/vllm-project/aibrix/pkg/constants"
+	"github.com/vllm-project/aibrix/pkg/metrics"
 	routing "github.com/vllm-project/aibrix/pkg/plugins/gateway/algorithms"
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/types"
@@ -40,6 +47,7 @@ import (
 	"github.com/vllm-project/aibrix/pkg/utils/tokenizer"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/klog/v2"
 )
 
 func Test_ValidateRequestBody(t *testing.T) {
@@ -3488,10 +3496,17 @@ func TestHandleRequestBody_SetsCacheSalt(t *testing.T) {
 }
 
 func TestLargeChatDeferredPrompt(t *testing.T) {
-	body := []byte(`{"model":"bench","messages":[{"role":"user","content":"` + strings.Repeat("hello ", 12000) + `"}]}`)
-	want := util.BuildPromptTextForEngine("id", body, "vllm")
+	bodies := map[string][]byte{
+		"small": []byte(`{"model":"bench","messages":[{"role":"user","content":"hello world"}]}`),
+		"large": []byte(`{"model":"bench","messages":[{"role":"user","content":"` + strings.Repeat("hello ", 12000) + `"}]}`),
+	}
+	wants := map[string]util.PromptText{
+		"small": util.BuildPromptTextForEngine("id", bodies["small"], "vllm"),
+		"large": util.BuildPromptTextForEngine("id", bodies["large"], "vllm"),
+	}
 	for _, strategy := range []types.RoutingAlgorithm{
 		routing.RouterRandom,
+		routing.RouterPowerOfTwo,
 		routing.RouterLeastRequest,
 		routing.RouterLeastRequestTopK,
 		routing.RouterLeastKvCache,
@@ -3500,6 +3515,7 @@ func TestLargeChatDeferredPrompt(t *testing.T) {
 		routing.RouterLeastBusyTime,
 		routing.RouterUtil,
 		routing.RouterLoadBalance,
+		routing.RouterThroughput,
 		// session-affinity resolves the pod from the session headers.
 		routing.RouterSessionAffinity,
 		// Weighted lists of prompt-free strategies, and a weight-0 entry that is ignored.
@@ -3507,21 +3523,25 @@ func TestLargeChatDeferredPrompt(t *testing.T) {
 		"random:1,least-kv-cache:3",
 		"load-balance:2,least-request",
 		"session-affinity:2,least-request:1",
+		"power-of-two:2,prefix-cache:0",
 		"prefix-cache:0,least-request",
 	} {
-		t.Run(string(strategy), func(t *testing.T) {
-			ctx := types.NewRoutingContext(context.Background(), strategy, "bench", "", "id", "")
-			defer ctx.Delete()
-			ctx.ReqPath = PathChatCompletions
-			ctx.Engine = "vllm"
-			ctx.InitReqBody(body)
-			setPromptText(ctx, "id", body, false, strategy)
-			require.Empty(t, ctx.Message, "prompt must not be built eagerly")
-			require.Empty(t, ctx.PrefixMatchText, "prefix key must not be built eagerly")
-			ctx.SetReqBody([]byte(`{"model":"rewritten"}`))
-			require.Equal(t, want.Plain, ctx.PromptText())
-			require.Equal(t, want.Key, ctx.PrefixText())
-		})
+		for sizeName, body := range bodies {
+			want := wants[sizeName]
+			t.Run(sizeName+"/"+string(strategy), func(t *testing.T) {
+				ctx := types.NewRoutingContext(context.Background(), strategy, "bench", "", "id", "")
+				defer ctx.Delete()
+				ctx.ReqPath = PathChatCompletions
+				ctx.Engine = "vllm"
+				ctx.InitReqBody(body)
+				setPromptText(ctx, "id", body, false, strategy)
+				require.Empty(t, ctx.Message, "prompt must not be built eagerly")
+				require.Empty(t, ctx.PrefixMatchText, "prefix key must not be built eagerly")
+				ctx.SetReqBody([]byte(`{"model":"rewritten"}`))
+				require.Equal(t, want.Plain, ctx.PromptText())
+				require.Equal(t, want.Key, ctx.PrefixText())
+			})
+		}
 	}
 }
 
@@ -3543,6 +3563,7 @@ func TestLargeChatPromptStaysEagerForPromptReaders(t *testing.T) {
 		// load-balance and session-affinity are prompt-free, but a prompt reader in the same list is not.
 		"load-balance:1,prefix-cache:1",
 		"session-affinity:1,prefix-cache:1",
+		"power-of-two:1,prefix-cache:1",
 		// An exclusive strategy collapses the whole list to itself.
 		"least-request,slo-least-load",
 		"least-request,pd",
@@ -3572,8 +3593,9 @@ func TestPromptTextEagerOutsideDeferralConditions(t *testing.T) {
 		body []byte
 		path string
 	}{
-		"below the size threshold": {body: small, path: PathChatCompletions},
-		"not chat completions":     {body: large, path: PathCompletions},
+		"not chat completions (large)": {body: large, path: PathCompletions},
+		"not chat completions (small)": {body: small, path: PathCompletions},
+		"responses endpoint":           {body: small, path: PathResponses},
 	} {
 		t.Run(name, func(t *testing.T) {
 			want := util.BuildPromptTextForEngine("id", tc.body, "vllm")
@@ -3586,11 +3608,34 @@ func TestPromptTextEagerOutsideDeferralConditions(t *testing.T) {
 			require.Equal(t, want.Plain, ctx.Message)
 		})
 	}
+
+	t.Run("klog V(4) enabled", func(t *testing.T) {
+		fs := flag.NewFlagSet("klog-test", flag.ContinueOnError)
+		klog.InitFlags(fs)
+		prev := fs.Lookup("v").Value.String()
+		require.NoError(t, fs.Set("v", "6"))
+		t.Cleanup(func() { _ = fs.Set("v", prev) })
+
+		ctx := types.NewRoutingContext(context.Background(), routing.RouterSessionAffinity, "bench", "", "id", "")
+		defer ctx.Delete()
+		ctx.ReqPath, ctx.Engine = PathChatCompletions, "vllm"
+		setPromptText(ctx, "id", small, false, routing.RouterSessionAffinity)
+		require.Equal(t, util.BuildPromptTextForEngine("id", small, "vllm").Plain, ctx.Message)
+	})
+
+	t.Run("config-profile auto", func(t *testing.T) {
+		ctx := types.NewRoutingContext(context.Background(), "", "bench", "", "id", "")
+		defer ctx.Delete()
+		ctx.ReqPath, ctx.Engine, ctx.ReqConfigProfile = PathChatCompletions, "vllm", "auto"
+		require.True(t, setPromptTextBeforeStrategy(ctx, "id", small, false))
+		require.Equal(t, util.BuildPromptTextForEngine("id", small, "vllm").Plain, ctx.Message)
+	})
 }
 
 func TestRoutesWithoutPrompt(t *testing.T) {
 	for strategy, want := range map[types.RoutingAlgorithm]bool{
 		routing.RouterRandom:                true,
+		routing.RouterPowerOfTwo:            true,
 		routing.RouterLeastRequest:          true,
 		routing.RouterLeastRequestTopK:      true,
 		routing.RouterLeastKvCache:          true,
@@ -3605,6 +3650,9 @@ func TestRoutesWithoutPrompt(t *testing.T) {
 		routing.RouterSessionAffinity:       true,
 		"session-affinity:2,least-request":  true,
 		"session-affinity,prefix-cache":     false,
+		"power-of-two:2,least-request":      true,
+		"power-of-two,prefix-cache":         false,
+		"power-of-two:2,prefix-cache:0":     true,
 		"least-latency:2, least-request":    true,
 		"least-latency:2,least-request:0":   true,
 		"prefix-cache:0,random":             true,
@@ -3655,4 +3703,125 @@ func TestResponsesAndCompletionsModelDetachedFromBody(t *testing.T) {
 		clear(body)
 		require.Equal(t, "bench", model)
 	})
+}
+
+func promptFreeChatBody(model string, targetBytes int) []byte {
+	prefix := fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"`, model)
+	n := max(16, targetBytes-len(prefix)-4)
+	return []byte(prefix + strings.Repeat("alpha beta ", n/11+1)[:n] + `"}]}`)
+}
+
+func newPromptFreeTestServer(rc *redis.Client, model, dep string, caching bool) (*Server, *cache.Store) {
+	pod := func(name, ip string) *v1.Pod {
+		return &v1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: name, Namespace: "default",
+				Labels: map[string]string{constants.ModelLabelName: model, constants.ModelLabelEngine: "vllm", constants.ModelLabelPort: "8000", utils.DeploymentIdentifier: dep},
+			},
+			Status: v1.PodStatus{Phase: v1.PodRunning, PodIP: ip, Conditions: []v1.PodCondition{{Type: v1.PodReady, Status: v1.ConditionTrue}}},
+		}
+	}
+	store := cache.NewForTest()
+	if caching {
+		store = cache.InitWithProfileCache(store)
+	}
+	store = cache.InitWithPods(store, []*v1.Pod{pod("pod-a", "10.0.0.1"), pod("pod-b", "10.0.0.2")}, model)
+	if caching {
+		store.UpdateModelProfile(cache.ModelGPUProfileKey(model, dep), &cache.ModelGPUProfile{
+			Deployment: dep, Indexes: [][]float64{{0, 4}, {0, 4}}, Tputs: [][]float64{{10, 10}, {10, 10}}, E2E: [][]float64{{0.5, 0.5}, {0.5, 0.5}}, SLOs: cache.ModelSLOs{E2E: 1.0},
+		}, true)
+	}
+	rm := routing.NewRouterManagerWithCache(store)
+	rm.Register(routing.RouterPowerOfTwo, func() (types.Router, error) { return routing.NewPowerOfTwoRouterWithCache(store), nil })
+	rm.Init()
+	return NewServerWithOptions(rc, nil, nil, ServerOptions{Cache: store, RouterManager: rm, DisableRateLimiting: true}), store
+}
+
+func TestHandleRequestBody_DeferredPromptSessionPinningAndProfileCache(t *testing.T) {
+	const model, dep = "m1", "dep"
+	rc := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	t.Cleanup(func() { _ = rc.Close() })
+	srv, store := newPromptFreeTestServer(rc, model, dep, true)
+	t.Cleanup(srv.Shutdown)
+
+	var pinned string
+	for turn, sz := range []int{512, 8192} {
+		reqID := fmt.Sprintf("req-%d", turn)
+		body := promptFreeChatBody(model, sz)
+		want := util.BuildPromptTextForEngine(reqID, body, "vllm")
+		rctx := types.NewRoutingContext(context.Background(), "", "", "", reqID, "")
+		rctx.ReqPath = PathChatCompletions
+		rctx.ReqHeaders = map[string]string{contentTypeKey: "application/json", HeaderRoutingStrategy: string(routing.RouterSessionAffinity), constants.HeaderSessionKey: "sess-1"}
+		resp, gotModel, _, term := srv.HandleRequestBody(context.Background(), rctx, reqID, &extProcPb.ProcessingRequest{
+			Request: &extProcPb.ProcessingRequest_RequestBody{RequestBody: &extProcPb.HttpBody{Body: body}},
+		}, utils.User{})
+		require.Nil(t, resp.GetImmediateResponse())
+		assert.Equal(t, model, gotModel)
+		assert.Empty(t, rctx.Message)
+		assert.Empty(t, rctx.PrefixMatchText)
+
+		target := rctx.TargetPod()
+		require.NotNil(t, target)
+		if turn == 0 {
+			pinned = target.Name
+		} else {
+			assert.Equal(t, pinned, target.Name)
+		}
+		counts, err := store.GetPodsRunningRequests([]*v1.Pod{target})
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), counts[utils.GeneratePodKey(target.Namespace, target.Name)])
+		_, err = store.GetMetricValueByPod(target.Name, target.Namespace, metrics.RealtimeNormalizedPendings)
+		assert.Error(t, err)
+
+		rctx.SetReqBody([]byte(`{"model":"rewritten"}`))
+		store.DoneRequestTrace(rctx, reqID, model, 24, 12, term)
+		counts, err = store.GetPodsRunningRequests([]*v1.Pod{target})
+		require.NoError(t, err)
+		assert.Zero(t, counts[utils.GeneratePodKey(target.Namespace, target.Name)])
+		assert.Empty(t, rctx.Message)
+		assert.Equal(t, want.Plain, rctx.PromptText())
+		assert.Equal(t, want.Key, rctx.PrefixText())
+		rctx.Delete()
+	}
+}
+
+func BenchmarkHandleRequestBody_PromptFree(b *testing.B) {
+	klog.LogToStderr(false)
+	klog.SetOutput(io.Discard)
+	b.Cleanup(func() { klog.SetOutput(os.Stderr); klog.LogToStderr(true) })
+
+	const model, dep = "bench-model", "bench-dep"
+	for _, strategy := range []types.RoutingAlgorithm{routing.RouterSessionAffinity, routing.RouterPowerOfTwo} {
+		for _, mode := range []struct {
+			name    string
+			caching bool
+		}{{"default_no_profile", false}, {"caching_on_with_profile", true}} {
+			srv, store := newPromptFreeTestServer(nil, model, dep, mode.caching)
+			b.Cleanup(srv.Shutdown)
+			for _, sz := range []struct {
+				name  string
+				bytes int
+			}{{"512B", 512}, {"1KiB", 1 << 10}, {"8KiB", 8 << 10}, {"32KiB", 32 << 10}, {"128KiB", 128 << 10}, {"4MiB", 4 << 20}} {
+				req := &extProcPb.ProcessingRequest{
+					Request: &extProcPb.ProcessingRequest_RequestBody{RequestBody: &extProcPb.HttpBody{Body: promptFreeChatBody(model, sz.bytes)}},
+				}
+				b.Run(fmt.Sprintf("%s/%s/%s", strategy, mode.name, sz.name), func(b *testing.B) {
+					b.ReportAllocs()
+					b.ResetTimer()
+					for i := 0; i < b.N; i++ {
+						rctx := types.NewRoutingContext(context.Background(), "", "", "", "bench-req", "")
+						rctx.ReqPath = PathChatCompletions
+						rctx.ReqHeaders[contentTypeKey] = "application/json"
+						rctx.ReqHeaders[HeaderRoutingStrategy] = string(strategy)
+						if strategy == routing.RouterSessionAffinity {
+							rctx.ReqHeaders[constants.HeaderSessionKey] = "bench-sess"
+						}
+						_, _, _, term := srv.HandleRequestBody(context.Background(), rctx, "bench-req", req, utils.User{})
+						store.DoneRequestTrace(rctx, "bench-req", model, 32, 16, term)
+						rctx.Delete()
+					}
+				})
+			}
+		}
+	}
 }

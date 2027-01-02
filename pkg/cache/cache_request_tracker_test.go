@@ -483,6 +483,7 @@ func TestDoneRequestCountDuringDeleteAddGapDecrementsPendingSnapshot(t *testing.
 	cache.addPod(oldPod)
 
 	routingCtx := types.NewRoutingContext(context.Background(), "least-request", modelName, "", requestID, "")
+	routingCtx.SetOutputPredictor(fixedOutputPredictor{out: 1})
 	routingCtx.SetTargetPod(oldPod)
 	traceTerm := cache.AddRequestCount(routingCtx, requestID, modelName)
 
@@ -1215,6 +1216,7 @@ func TestAddRequestCountDuringDeleteAddGapIncrementsPendingSnapshot(t *testing.T
 	assert.False(t, ok, "pod should be absent from the cache mid-gap")
 
 	routingCtx := types.NewRoutingContext(context.Background(), "least-request", modelName, "", requestID, "")
+	routingCtx.SetOutputPredictor(fixedOutputPredictor{out: 1})
 	routingCtx.SetTargetPod(oldPod)
 	traceTerm := cache.AddRequestCount(routingCtx, requestID, modelName)
 
@@ -1403,6 +1405,7 @@ func TestDonePodStatsNotifiesQueueRouterWithRoutablePodsOnly(t *testing.T) {
 	store.addPod(noIPPod)
 
 	routingCtx := types.NewRoutingContext(context.Background(), "slo", modelName, "", requestID, "")
+	routingCtx.SetOutputPredictor(fixedOutputPredictor{out: 1})
 	routingCtx.SetTargetPod(readyPod)
 	traceTerm := store.AddRequestCount(routingCtx, requestID, modelName)
 
@@ -1431,6 +1434,7 @@ func TestDonePodStatsSkipsQueueRouterNotificationWhenNoRoutablePods(t *testing.T
 	store.addPod(pod)
 
 	routingCtx := types.NewRoutingContext(context.Background(), "slo", modelName, "", requestID, "")
+	routingCtx.SetOutputPredictor(fixedOutputPredictor{out: 1})
 	routingCtx.SetTargetPod(pod)
 	traceTerm := store.AddRequestCount(routingCtx, requestID, modelName)
 
@@ -1692,6 +1696,7 @@ func TestAddRequestCountLoserWaitsForWinner(t *testing.T) {
 	cache.addPod(pod)
 
 	routingCtx := types.NewRoutingContext(context.Background(), "slo", modelName, "", requestID, "")
+	routingCtx.SetOutputPredictor(fixedOutputPredictor{out: 1})
 	routingCtx.SetTargetPod(pod)
 
 	waitFor := func(ch <-chan struct{}, what string) {
@@ -1855,4 +1860,75 @@ func TestStore_DoneRequestTrace_OutputPredictorGuard(t *testing.T) {
 	store.DoneRequestTrace(nil, "r-ok-nil", "m1", 32, 16, 0)
 
 	require.Equal(t, [][2]int{{128, 64}, {32, 16}}, predictor.traces)
+}
+
+type countingLoadProvider struct {
+	calls atomic.Int64
+	CappedLoadProvider
+}
+
+func (p *countingLoadProvider) GetConsumption(ctx *types.RoutingContext, pod *v1.Pod) (float64, error) {
+	p.calls.Add(1)
+	return p.CappedLoadProvider.GetConsumption(ctx, pod)
+}
+
+func TestAddRequestCountSkipsGetConsumptionWithoutOutputPredictor(t *testing.T) {
+	t.Setenv("AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG", "")
+	require.False(t, getModelGPUProfileCachingFlag())
+	require.Nil(t, NewForTest().pendingLoadProvider)
+	t.Setenv("AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG", "true")
+	require.True(t, getModelGPUProfileCachingFlag())
+
+	const modelName, deployment, namespace, podName = "test-model", "dep-a100", "default", "pod-0"
+	store := InitWithProfileCache(NewForTest())
+	spy := &countingLoadProvider{CappedLoadProvider: store.pendingLoadProvider}
+	store.pendingLoadProvider = spy
+
+	pod := requestTrackerTestPod(podName, namespace, modelName, "10.0.0.1")
+	pod.Labels[utils.DeploymentIdentifier] = deployment
+	store.addPod(pod)
+	store.UpdateModelProfile(ModelGPUProfileKey(modelName, deployment), &ModelGPUProfile{
+		Deployment: deployment,
+		Indexes:    [][]float64{{0, 4}, {0, 4}},
+		Tputs:      [][]float64{{10, 10}, {10, 10}},
+		E2E:        [][]float64{{0.5, 0.5}, {0.5, 0.5}},
+		SLOs:       ModelSLOs{E2E: 1.0},
+	}, true)
+	metaPod, ok := store.metaPods.Load(namespace + "/" + podName)
+	require.True(t, ok)
+
+	// Without an OutputPredictor, accounting skips GetConsumption/tokenization and drains inflight counts.
+	var promptBuilds atomic.Int64
+	noPredCtx := types.NewRoutingContext(context.Background(), "session-affinity", modelName, "", "req-no-pred", "")
+	defer noPredCtx.Delete()
+	noPredCtx.DeferPromptText(func() (string, string) {
+		promptBuilds.Add(1)
+		return "hello world", "hello world"
+	})
+	noPredCtx.SetTargetPod(pod)
+
+	term := store.AddRequestCount(noPredCtx, "req-no-pred", modelName)
+	assert.Zero(t, spy.calls.Load())
+	assert.Zero(t, promptBuilds.Load())
+	assert.Equal(t, int32(1), atomic.LoadInt32(&metaPod.runningRequests))
+	assert.Equal(t, 0.0, metaPod.pendingLoadUtilization.Load())
+	store.DoneRequestTrace(noPredCtx, "req-no-pred", modelName, 16, 8, term)
+	assert.Equal(t, int32(0), atomic.LoadInt32(&metaPod.runningRequests))
+	assert.Zero(t, promptBuilds.Load())
+
+	// With an OutputPredictor attached (SLO queue path), pending-load accounting and drain stay intact.
+	sloCtx := types.NewRoutingContext(context.Background(), "slo", modelName, "hello world", "req-slo", "")
+	defer sloCtx.Delete()
+	sloCtx.SetOutputPredictor(fixedOutputPredictor{out: 2})
+	sloCtx.SetTargetPod(pod)
+
+	sloTerm := store.AddRequestCount(sloCtx, "req-slo", modelName)
+	assert.Equal(t, int64(1), spy.calls.Load())
+	assert.Equal(t, int32(1), atomic.LoadInt32(&metaPod.runningRequests))
+	pendingMetric, err := store.GetMetricValueByPod(podName, namespace, metrics.RealtimeNormalizedPendings)
+	require.NoError(t, err)
+	assert.InDelta(t, 0.2, pendingMetric.GetSimpleValue(), 1e-9)
+	store.DoneRequestCount(sloCtx, "req-slo", modelName, sloTerm)
+	assert.Equal(t, int32(0), atomic.LoadInt32(&metaPod.runningRequests))
+	assert.InDelta(t, 0.0, metaPod.pendingLoadUtilization.Load(), 1e-9)
 }

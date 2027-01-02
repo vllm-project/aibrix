@@ -81,6 +81,17 @@ between callers in this mode.
 
 ---
 
+## SLO Routing and GPU Profile Cache (`pkg/cache/model_gpu_profile.go`)
+
+| Variable | Type | Default | Description | Source |
+|---|---|---|---|---|
+| `AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG` | bool | `false` | Sync `aibrix:profile_*` model GPU profiles from Redis and initialize `PendingLoadProvider` for SLO queue routing (`slo`, `slo-pack-load`, `slo-least-load`, `slo-least-load-pulling`). When `false`, the gateway skips periodic Redis profile scans and leaves `pendingLoadProvider` nil. | [../../cache/model_gpu_profile.go](../../cache/model_gpu_profile.go), [../../cache/cache_init.go](../../cache/cache_init.go) |
+| `AIBRIX_GPU_OPTIMIZER_TRACING_FLAG` | bool | `false` | Enable per-request token statistics tracing for the heterogeneous GPU optimizer. | [../../cache/trace.go](../../cache/trace.go), [../../cache/cache_init.go](../../cache/cache_init.go) |
+
+**Upgrading existing SLO queue deployments:** `AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG` now defaults to `false` so deployments that do not use SLO queue routing avoid background Redis profile scans and profile-cache setup. Existing deployments using `slo`, `slo-pack-load`, `slo-least-load`, or `slo-least-load-pulling` must explicitly set `AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG=true` on the `gateway-plugin` container before upgrading (without cached profiles and `PendingLoadProvider`, `slo*` requests fall back to `least-request` and do not track `realtime_normalized_pendings`).
+
+---
+
 ## Response Processing
 
 | Variable | Type | Default | Description | Source |

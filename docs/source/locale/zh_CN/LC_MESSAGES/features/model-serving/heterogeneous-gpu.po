@@ -780,14 +780,17 @@ msgid ""
 "the gateway.**"
 msgstr "**准备：启用相关组件，包括网关上的请求追踪。**"
 
-#: ../../source/features/model-serving/heterogeneous-gpu.rst:251
+#: ../../source/features/model-serving/heterogeneous-gpu.rst:252
 msgid ""
-"Alternatively, add the variable to the existing gateway plugin deployment"
-" with ``kubectl edit deployment aibrix-gateway-plugins -n aibrix-"
-"system``:"
+"Alternatively, add the variables to the existing gateway plugin "
+"deployment with ``kubectl edit deployment aibrix-gateway-plugins -n "
+"aibrix-system`` (required before upgrading existing SLO queue "
+"deployments, since ``AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG`` defaults to "
+"``false``):"
 msgstr ""
 "也可以用 ``kubectl edit deployment aibrix-gateway-plugins -n aibrix-system`` "
-"把该变量加到现有的网关插件 Deployment："
+"把这些变量加到现有的网关插件 Deployment（由于 ``AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG`` "
+"默认值为 ``false`` ，升级现有 SLO 队列部署前必须显式配置）："
 
 #: ../../source/features/model-serving/heterogeneous-gpu.rst:259
 msgid "**Step 1: Deploy the heterogeneous deployments.**"
@@ -950,6 +953,20 @@ msgstr "``AIBRIX_GPU_OPTIMIZER_TRACING_FLAG`` （网关插件环境变量，默�
 msgid "Records per-request token statistics for the optimizer. Required."
 msgstr "为 optimizer 记录每请求 token 统计。必需。"
 
+#: ../../source/features/model-serving/heterogeneous-gpu.rst:362
+msgid ""
+"``AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG`` (gateway plugin env, default "
+"``false``)"
+msgstr "``AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG`` （网关插件环境变量，默认 ``false`` ）"
+
+#: ../../source/features/model-serving/heterogeneous-gpu.rst:363
+msgid ""
+"Syncs model GPU profiles from Redis and enables SLO pending-load "
+"estimation on the gateway. Set to ``true`` before enabling or upgrading "
+"SLO queue deployments."
+msgstr ""
+"从 Redis 同步模型 GPU profile 并在网关上启用 SLO 待处理负载估算。在启用或升级 SLO 队列部署前请设为 ``true`` 。"
+
 #: ../../source/features/model-serving/heterogeneous-gpu.rst:359
 msgid "``model.aibrix.ai/name`` (label on every deployment)"
 msgstr "``model.aibrix.ai/name`` （每个 Deployment 上的标签）"
@@ -1070,16 +1087,20 @@ msgstr ""
 " optimizer 能找出最优 GPU 配置（Oracle Cost），当前路由策略仍会导致明显性能下降、网关排队积压、GPU "
 "配置不稳定，并持续违反 SLO。"
 
-#: ../../source/features/model-serving/heterogeneous-gpu.rst:391
+#: ../../source/features/model-serving/heterogeneous-gpu.rst:396
 msgid ""
 "SLO routing policy was introduced in version v0.4.0 to address "
 "performance issues in heterogeneous GPU deployments. Requests must "
 "explicitly specify the ``routing-strategy: slo`` header to enable the SLO"
-" routing policy. Additionally, profiling data for each workload on each "
-"GPU is required to activate this policy effectively."
+" routing policy, and the gateway plugin must run with "
+"``AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG=true`` (set this explicitly "
+"before upgrading existing SLO queue deployments). Additionally, profiling"
+" data for each workload on each GPU is required to activate this policy "
+"effectively."
 msgstr ""
 "SLO 路由策略在 v0.4.0 引入，用于解决异构 GPU 部署中的性能问题。请求必须显式指定 ``routing-strategy: "
-"slo`` 请求头才能启用该策略。此外，每种工作负载在每种 GPU 上的 profiling 数据也是有效启用该策略所必需的。"
+"slo`` 请求头才能启用该策略，并且网关插件必须以 ``AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG=true`` "
+"运行（升级现有 SLO 队列部署前请显式设置该变量）。此外，每种工作负载在每种 GPU 上的 profiling 数据也是有效启用该策略所必需的。"
 
 #: ../../source/features/model-serving/heterogeneous-gpu.rst:393
 msgid "An example request applying the SLO routing policy is shown below:"

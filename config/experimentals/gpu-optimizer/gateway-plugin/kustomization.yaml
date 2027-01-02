@@ -22,10 +22,12 @@ patches:
               env:
                 - name: AIBRIX_GPU_OPTIMIZER_TRACING_FLAG
                   value: "true"
+                - name: AIBRIX_MODEL_GPU_PROFILE_CACHING_FLAG
+                  value: "true"
   target:
     kind: Deployment
     name: gateway-plugins
-    namespace: aibrix-system
+    namespace: system
     version: v1
 
 images:
