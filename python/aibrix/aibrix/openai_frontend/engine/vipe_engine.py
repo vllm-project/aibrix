@@ -91,6 +91,7 @@ from aibrix.openai_frontend.schemas.vipe import (
     ViPERequest,
     ViPEResponse,
 )
+from aibrix.openai_frontend.utils.public_http import PublicHTTPTransport
 from aibrix.openai_frontend.utils.utils import (
     ClientError,
     ServerError,
@@ -394,6 +395,7 @@ class ViPEEngine(LLMEngine):
         default_model: str = "vipe",
         max_video_download_bytes: int = MAX_VIDEO_DOWNLOAD_BYTES,
         queue_put_timeout_seconds: float = DEFAULT_QUEUE_PUT_TIMEOUT_SECONDS,
+        allow_private_video_urls: bool = False,
     ):
         self.pipeline_type = pipeline_type
         self._gpu_memory_utilization = gpu_memory_utilization
@@ -401,6 +403,7 @@ class ViPEEngine(LLMEngine):
         self.default_model = default_model
         self._max_video_download_bytes = max_video_download_bytes
         self._queue_put_timeout_seconds = queue_put_timeout_seconds
+        self._allow_private_video_urls = allow_private_video_urls
         self._log_level = logging.getLogger().getEffectiveLevel()
 
         self._loaded_models: Dict[str, int] = {default_model: int(time.time())}
@@ -1218,7 +1221,10 @@ class ViPEEngine(LLMEngine):
 
         started = time.monotonic()
         downloaded = 0
-        async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+        transport = None if self._allow_private_video_urls else PublicHTTPTransport()
+        async with httpx.AsyncClient(
+            timeout=60, follow_redirects=True, transport=transport
+        ) as client:
             async with client.stream("GET", video_url) as resp:
                 resp.raise_for_status()
                 with input_path.open("wb") as f:
