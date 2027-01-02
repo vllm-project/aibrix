@@ -107,10 +107,17 @@ func (b *PodBlacklist) RecordKVUsage(pod *v1.Pod, usage float64, validUntil time
 		if usage > kvRecoveryThreshold && until.Equal(validUntil) {
 			return
 		}
-	} else if !high || (uid != "" && b.LookupPod == nil) {
+	} else if !high {
 		return
 	}
-	if !b.lockForPod(state, pod) {
+	state.mu.Lock()
+	// Only a high sample can start an exclusion. A hold or recovery sample
+	// must still belong to the same pod after upgrading the lock.
+	if high {
+		state.adoptLocked(pod)
+	}
+	if state.uid != string(pod.UID) {
+		state.mu.Unlock()
 		return
 	}
 	wasExcluded := now.Before(state.kvExcludedUntil)

@@ -956,7 +956,6 @@ func TestStartBlacklistSweeps_RunsTheKVCacheSweep(t *testing.T) {
 	t.Cleanup(func() { close(stop) })
 
 	server.startBlacklistSweeps(stop)
-	require.NotNil(t, server.podBlacklist.LookupPod)
 
 	select {
 	case metricName := <-spy.reads:

@@ -48,7 +48,6 @@ func (s *Server) startBlacklistSweeps(stopCh <-chan struct{}) {
 			"env", blacklist.EnvPodBlacklistEnabled)
 		return
 	}
-	s.podBlacklist.LookupPod = s.cache.GetPod
 	s.podBlacklist.StartSweep(stopCh)
 	s.podBlacklist.StartKVCacheSweep(s.cache, s.podKVUsage, stopCh)
 	s.podBlacklist.StartLoadOutlierSweep(s.cache, s.podEngineQueueDepth, s.logPodUnBlacklisted, stopCh)

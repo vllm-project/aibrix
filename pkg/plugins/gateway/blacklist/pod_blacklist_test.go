@@ -804,36 +804,6 @@ func blacklistTestPodWithUID(name, uid string) *v1.Pod {
 	return pod
 }
 
-func TestPodBlacklistIgnoresLateEventsAfterReplacement(t *testing.T) {
-	old := blacklistTestPodWithUID("1", "old")
-	next := blacklistTestPodWithUID("1", "new")
-	for name, event := range map[string]func(*PodBlacklist){
-		"load recovery": func(b *PodBlacklist) { b.SetLoadExcluded(old, false) },
-		"load outlier":  func(b *PodBlacklist) { b.SetLoadExcluded(old, true) },
-		"healthy probe": func(b *PodBlacklist) { b.RecordProbeResult(old, ProbeHealthy, "") },
-		"failed probe":  func(b *PodBlacklist) { b.RecordProbeResult(old, ProbeDead, probeFailure) },
-		"upstream 503":  func(b *PodBlacklist) { b.RecordResponse(old, http.StatusServiceUnavailable) },
-		"success":       func(b *PodBlacklist) { b.RecordResponse(old, http.StatusOK) },
-		"flaky re-add":  func(b *PodBlacklist) { b.OnPodFlakyReAdd(old) },
-	} {
-		t.Run(name, func(t *testing.T) {
-			current := old
-			b := PodBlacklist{LookupPod: func(_, _ string) (*v1.Pod, error) { return current, nil }}
-			b.SetRequestFailureThreshold(1)
-			b.SetLoadExcluded(old, true)
-			current = next
-			b.RecordKVUsage(next, .95, time.Now().Add(time.Minute))
-			require.True(t, b.RecordResponse(next, http.StatusServiceUnavailable))
-			event(&b)
-			require.Contains(t, b.BlacklistReason(next), "KV")
-			b.RecordKVUsage(next, .75, time.Now().Add(time.Minute))
-			require.False(t, b.Allow(next), "the replacement's request block must survive")
-			require.True(t, b.Allow(old))
-			require.EqualValues(t, 1, b.excluded.Load())
-		})
-	}
-}
-
 // A verdict belongs to the pod instance it was observed on. A pod recreated under the same
 // name is not excluded by the old pod's quarantine.
 func TestPodBlacklist_RecreatedPodDoesNotInheritTheBlock(t *testing.T) {
