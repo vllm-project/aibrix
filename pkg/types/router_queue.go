@@ -18,6 +18,7 @@ package types
 
 import (
 	"errors"
+	"sync"
 	"time"
 )
 
@@ -34,14 +35,9 @@ type RouterQueue[V comparable] interface {
 	Len() int
 }
 
-// QueueEntry is one request's residency in a RouterQueue: the routing context a queue
-// hands a router, plus the metadata the queue reports from.
-//
-// The metadata lives here rather than on RoutingContext because that context is pooled:
-// as soon as the requester is unblocked - by a route that sets its target pod, or by
-// cancellation - the gateway can return the context to the pool and another request can
-// reset it, while this entry is still queued. Anything a queue reports after that point
-// (wait time, metric labels) reads these frozen fields, never the context.
+// QueueEntry is one request's residency in a RouterQueue. Once enqueued, the
+// worker may access the pooled RoutingContext only during a successful Borrow.
+// The requester can recycle it as soon as Wait returns, even before Dequeue.
 type QueueEntry struct {
 	*RoutingContext
 
@@ -49,19 +45,106 @@ type QueueEntry struct {
 	// from it.
 	EnqueuedAt time.Time
 
-	// Model and BaseModel shadow the routing context's fields with the values frozen
-	// at enqueue time. Reading them never touches the pooled context.
-	Model     string
-	BaseModel string
+	// Ordering, logging and metrics can use these snapshots outside a borrow.
+	Model       string
+	BaseModel   string
+	RequestID   string
+	RequestTime time.Time
+
+	// OnEvict reports a depth change when Peek removes a canceled head itself.
+	OnEvict func(*QueueEntry)
+
+	// Holding mu is the borrow. Either channel closing permanently prevents
+	// new borrows. Capture the original cancellation signal so even checking
+	// whether to borrow never needs to read a recycled context.
+	mu       sync.Mutex
+	canceled <-chan struct{}
+	finished chan struct{}
+	routeErr error // published by closing finished
 }
 
 // NewQueueEntry freezes the metadata a queue reports from, before the requester can be
 // unblocked and its context recycled.
 func NewQueueEntry(ctx *RoutingContext, enqueuedAt time.Time) *QueueEntry {
-	return &QueueEntry{
+	entry := &QueueEntry{
 		RoutingContext: ctx,
 		EnqueuedAt:     enqueuedAt,
 		Model:          ctx.Model,
 		BaseModel:      ctx.BaseModel,
+		RequestID:      ctx.RequestID,
+		RequestTime:    ctx.RequestTime,
+		finished:       make(chan struct{}),
+	}
+	if ctx.Context != nil {
+		entry.canceled = ctx.Done()
+	}
+	return entry
+}
+
+// Borrow grants the worker exclusive access until Release or Finish.
+func (e *QueueEntry) Borrow() bool {
+	e.mu.Lock()
+	select {
+	case <-e.canceled:
+	case <-e.finished:
+	default:
+		// A pluggable queue may supply a zero-value entry.
+		if e.finished == nil {
+			e.finished = make(chan struct{})
+		}
+		return true
+	}
+	e.mu.Unlock()
+	return false
+}
+
+// Release ends a temporary borrow, for example after ranking a candidate.
+func (e *QueueEntry) Release() {
+	e.mu.Unlock()
+}
+
+// Finish records the route outcome and ends the final borrow before Dequeue.
+func (e *QueueEntry) Finish(err error) {
+	e.routeErr = err
+	close(e.finished)
+	e.mu.Unlock()
+}
+
+// Outcome survives an unsuccessful Dequeue. A canceled, unrouted entry has
+// no outcome, even if the requester has already reused its context.
+func (e *QueueEntry) Outcome() (error, bool) {
+	select {
+	case <-e.finished:
+		return e.routeErr, true
+	default:
+		return nil, false
+	}
+}
+
+// Canceled reports a cancellation that prevented routing. Cancellation after
+// Finish cannot change the outcome of an entry still awaiting Dequeue.
+func (e *QueueEntry) Canceled() bool {
+	select {
+	case <-e.canceled:
+		_, finished := e.Outcome()
+		return !finished
+	default:
+		return false
+	}
+}
+
+// Wait returns when the worker can no longer access the context. It reports
+// whether cancellation left an unrouted entry for the worker to evict.
+func (e *QueueEntry) Wait() bool {
+	select {
+	case <-e.finished:
+		return false
+	case <-e.canceled:
+		// Cancellation already prevents new borrows. Join only the current
+		// one, if any, without waiting for the queue to make progress.
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		_, finished := e.Outcome()
+		return !finished
 	}
 }

@@ -23,6 +23,7 @@ import (
 	. "github.com/onsi/ginkgo"
 	. "github.com/onsi/gomega"
 	"github.com/vllm-project/aibrix/pkg/cache"
+	"github.com/vllm-project/aibrix/pkg/metrics"
 	"github.com/vllm-project/aibrix/pkg/types"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -333,6 +334,64 @@ var _ = Describe("SLOQueue Peek failure isolation", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(picked).NotTo(BeNil())
 		Expect(picked.RequestID).To(Equal("req-late"))
+	})
+
+	It("evicts canceled heads before ranking and routes the live request behind them", func() {
+		parent, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		canceled := types.NewRoutingContext(parent, "test", model, "hello", "req-canceled", "")
+		predictor := &alternatingOutputPredictor{}
+		canceled.SetOutputPredictor(predictor)
+		live := newRankedTestRequest("req-live", 2, 0)
+		q := newTestSLOQueue(model, nil)
+		enqueueRequests(q, "same-subqueue", canceled, live)
+		cancel()
+
+		pods := fakePodList{deployments: []string{"dep-good"}}
+		picked, err := q.Peek(time.Now(), pods)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(picked.RoutingContext).To(BeIdenticalTo(live))
+		Expect(predictor.calls).To(BeZero())
+		Expect(canceled.HasRouted()).To(BeFalse())
+		Expect(live.HasRouted()).To(BeTrue())
+		Expect(q.Len()).To(Equal(1))
+		_, err = q.Route(live, pods)
+		Expect(err).NotTo(HaveOccurred())
+		dequeued, err := q.Dequeue(time.Now())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(dequeued).To(BeIdenticalTo(picked))
+		Expect(q.Len()).To(BeZero())
+	})
+
+	It("retries a finished fallback without ranking the next pool tenant", func() {
+		req := newRankedTestRequest("req-a", 2, 0)
+		q := newTestSLOQueue(model, map[string]*types.RoutingContext{"sub": req})
+		picked, err := q.Peek(time.Now(), fakePodList{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(picked.Borrow()).To(BeTrue())
+		picked.Finish(nil)
+
+		// The subqueue is missing during Dequeue and comes back with the
+		// finished entry still at its head.
+		sub, found := q.subs.LoadAndDelete("sub")
+		Expect(found).To(BeTrue())
+		_, err = q.Dequeue(time.Now())
+		Expect(err).To(HaveOccurred())
+		q.subs.Store("sub", sub)
+		types.RecycleRoutingContextForTest(req, context.Background(), "test", "other-model", "next", "req-next", "")
+		predictor := &alternatingOutputPredictor{}
+		req.SetOutputPredictor(predictor)
+		retry, err := q.Peek(time.Now(), fakePodList{deployments: []string{"dep-good"}})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(retry).To(BeIdenticalTo(picked))
+		Expect(predictor.calls).To(BeZero())
+		Expect(req.HasRouted()).To(BeFalse())
+
+		capture, stop := startCounterCapture()
+		defer stop()
+		_, err = q.Dequeue(time.Now())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(capture.labelValues(metrics.GatewayQueueFIFOFallbackTotal, "reason")).To(Equal([]string{"no_profile"}))
 	})
 
 	It("should fall back to FIFO when no profile provides ranking for any request", func() {
