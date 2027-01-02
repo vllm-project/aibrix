@@ -89,6 +89,17 @@ msgstr ""
 "对象。网关动态发现这些路由并转发入站请求，无需手工配置。"
 
 #: ../../source/features/gateway-routing/gateway-plugins.rst:28
+msgid ""
+"If you create a model ``HTTPRoute`` manually instead of letting "
+"ModelRouter manage it, add the ``model.aibrix.ai/model-router: \"true\"``"
+" label so the gateway's ``EnvoyExtensionPolicy`` attaches ``ext_proc`` to"
+" it."
+msgstr ""
+"如果手动创建模型 ``HTTPRoute`` 而不是由 ModelRouter 管理，请添加 "
+"``model.aibrix.ai/model-router: \"true\"`` 标签，以便网关的 "
+"``EnvoyExtensionPolicy`` 将 ``ext_proc`` 挂载到该路由。"
+
+#: ../../source/features/gateway-routing/gateway-plugins.rst:28
 msgid "Find the gateway endpoint"
 msgstr "获取网关端点"
 

@@ -25,6 +25,8 @@ Dynamic Routing
 
 When a model or LoRA adapter is deployed, the respective controller automatically creates an ``HTTPRoute`` object. The gateway dynamically discovers these routes to forward incoming requests without any manual configuration.
 
+If you create a model ``HTTPRoute`` manually instead of letting ModelRouter manage it, add the ``model.aibrix.ai/model-router: "true"`` label so the gateway's ``EnvoyExtensionPolicy`` attaches ``ext_proc`` to it.
+
 Find the gateway endpoint
 ^^^^^^^^^^^^^^^^^^^^^^^^^
 
