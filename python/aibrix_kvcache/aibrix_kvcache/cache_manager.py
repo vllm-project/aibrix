@@ -795,6 +795,7 @@ class BaseKVCacheManager(KVCacheManager, MeasurableBase):
                 metrics=self._metrics.l2,
                 meta_service=self._ms,
                 key_builder=key_builder,
+                model_spec=self.config.model_spec,
             )
 
             # new an event loop to carry out L2Cache ops

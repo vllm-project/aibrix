@@ -57,6 +57,7 @@ class ConnectorConfig:
     block_spec_signature: str = ""
     key_builder_signature: str = ""
     layout_signature: str = ""
+    model_spec_signature: str = ""
 
 
 @dataclass
@@ -98,10 +99,14 @@ class Connector(Generic[K, V]):
         block_spec_signature = config.block_spec_signature
         key_builder_signature = config.key_builder_signature
         layout_signature = config.layout_signature
+        model_spec_signature = config.model_spec_signature
 
         conn_id = f"{namespace}_{partition_id}"
-        signatures = (
+        block_signatures = (
             f"{block_spec_signature}{key_builder_signature}{layout_signature}"
+        )
+        signatures = "_".join(
+            sig for sig in (model_spec_signature, block_signatures) if sig
         )
         if len(signatures) > 0:
             conn_id = f"{conn_id}_{signatures}"

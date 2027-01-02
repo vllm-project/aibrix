@@ -763,11 +763,10 @@ class AIBrixOffloadingConnectorWorker:
         num_layers = len(layer_ids)
 
         block_ntokens = cache_config.block_size
+        kv_cache_dtype = getattr(cache_config, "cache_dtype", None) or "auto"
         block_dtype = get_kv_cache_torch_dtype(
-            cache_config.cache_dtype, model_config.dtype
+            kv_cache_dtype, model_config.dtype
         )
-
-        kv_cache_dtype = cache_config.cache_dtype
 
         self.attn_backend = get_attn_backend(
             model_config.get_head_size(),
@@ -786,6 +785,7 @@ class AIBrixOffloadingConnectorWorker:
         block_spec = KVCacheBlockSpec(
             block_ntokens=block_ntokens,
             block_dtype=block_dtype,
+            cache_dtype=kv_cache_dtype,
             block_layout=self._get_block_layout(),
             tensor_spec=KVCacheTensorSpec(
                 heads=kv_head_ids,
@@ -799,6 +799,9 @@ class AIBrixOffloadingConnectorWorker:
             model_spec=ModelSpec(
                 model_config.max_model_len,
                 max_num_batched_tokens,
+                model_name=getattr(model_config, "model", None),
+                model_revision=getattr(model_config, "revision", None),
+                code_revision=getattr(model_config, "code_revision", None),
             ),
             multi_threaded=multi_threaded,
         )

@@ -13,12 +13,22 @@
 # limitations under the License.
 
 import enum
+import hashlib
+import json
+import re
 from dataclasses import dataclass
 from typing import List, Tuple
 
 import torch
 
 from . import envs
+
+_NATIVE_DTYPE_ALIASES = {
+    "float16": "half",
+    "float32": "float",
+    "float8_e4m3fn": "fp8_e4m3",
+    "float8_e5m2": "fp8_e5m2",
+}
 
 
 @dataclass
@@ -77,12 +87,15 @@ class KVCacheBlockSpec:
         block_dtype: The dtype of the kv cache block.
         block_layout: The layout of the kv cache block.
         tensor_spec: The specification of the kv cache tensor.
+        cache_dtype: Optional logical KV encoding when several formats share
+            the same storage dtype.
     """
 
     block_ntokens: int
     block_dtype: torch.dtype
     block_layout: KVCacheBlockLayout
     tensor_spec: KVCacheTensorSpec
+    cache_dtype: str | None = None
 
     def __post_init__(self):
         if self.block_ntokens <= 0:
@@ -143,9 +156,30 @@ class KVCacheBlockSpec:
                 self.tensor_spec.head_size,
             )
 
+    def _dtype_signature(self) -> str:
+        storage = str(self.block_dtype).removeprefix("torch.")
+        logical = (self.cache_dtype or "").strip().lower()
+        if logical == "fp8":
+            logical = "fp8_e4m3"
+
+        # vLLM uses uint8 for both FP8 encodings. A native torch dtype
+        # can already identify the encoding without an extra token.
+        if logical in ("", "auto", storage, _NATIVE_DTYPE_ALIASES.get(storage)):
+            return storage
+
+        # Store IDs are also directory names. Reserve a double underscore
+        # for hashed custom formats so they cannot alias literal names.
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_]{0,63}", logical):
+            digest = hashlib.sha256(logical.encode()).hexdigest()[:16]
+            return f"{storage}__{digest}"
+        return f"{storage}_{logical}"
+
     @property
     def signature(self) -> str:
-        return f"{self.block_layout.name.lower()}{self.block_ntokens}"
+        return (
+            f"{self.block_layout.name.lower()}{self.block_ntokens}"
+            f"_{self._dtype_signature()}_d{self.tensor_spec.head_size}"
+        )
 
 
 @dataclass
@@ -157,11 +191,32 @@ class ModelSpec:
         max_num_batched_tokens: Max num. of tokens to be processed in a single
                                 iteration. <= 0 means using kvcache's chunk size
                                 as the max num of batched tokens.
+        model_name: Optional model identifier used to isolate L2 cache entries
+                    across checkpoints that share the same KV layout.
+        model_revision: Optional model revision (e.g., pinned commit or tag).
+        code_revision: Optional custom modeling code revision.
     """
 
     max_model_len: int
     max_num_batched_tokens: int = -1
+    model_name: str | None = None
+    model_revision: str | None = None
+    code_revision: str | None = None
 
     def __post_init__(self):
         if self.max_model_len <= 0:
             raise ValueError("max_model_len must be greater than 0.")
+
+    @property
+    def signature(self) -> str:
+        if not (self.model_name or self.model_revision or self.code_revision):
+            return ""
+        payload = json.dumps(
+            [
+                self.model_name or None,
+                self.model_revision or None,
+                self.code_revision or None,
+            ],
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return f"m{hashlib.sha256(payload).hexdigest()[:16]}"
