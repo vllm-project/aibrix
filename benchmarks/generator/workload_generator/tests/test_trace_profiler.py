@@ -270,6 +270,28 @@ class TrafficConfigTest(unittest.TestCase):
         cfg = tp.to_traffic_config(make_profile(mean_rate=3.0, peak_p50=100.0))["traffic_config"]
         self.assertLessEqual(cfg["fluctuate"], cfg["mean"])
 
+    def test_measured_period_in_milliseconds_has_a_one_second_minimum(self):
+        for hold_s, gap_s, expected_ms in (
+            (0.25, 0.25, 1000),
+            (0.5, 0.75, 1250),
+            (30.0, 30.0, 60_000),
+            (300.0, 900.0, 1_200_000),
+        ):
+            with self.subTest(hold_s=hold_s, gap_s=gap_s):
+                p = make_profile(hold_p50=hold_s, gap_p50=gap_s)
+                cfg = tp.to_traffic_config(p)["traffic_config"]
+                self.assertEqual(cfg["period_len_ms"], expected_ms)
+
+    def test_period_falls_back_to_one_day_for_a_slow_swing(self):
+        p = make_profile(hold_p50=None, gap_p50=None, swing_ratio=1.6)
+        cfg = tp.to_traffic_config(p)["traffic_config"]
+        self.assertEqual(cfg["period_len_ms"], 86_400_000)
+
+    def test_period_falls_back_to_trace_duration_without_a_gap_or_swing(self):
+        p = make_profile(duration_s=360.0, hold_p50=30.0, gap_p50=None)
+        cfg = tp.to_traffic_config(p)["traffic_config"]
+        self.assertEqual(cfg["period_len_ms"], 360_000)
+
     def test_the_config_matches_the_example_in_the_repository(self):
         example = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(tp.__file__))),
                                "workload_generator", "config", "examples", "traffic-config.json")

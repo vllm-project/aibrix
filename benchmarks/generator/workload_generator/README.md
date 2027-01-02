@@ -291,6 +291,8 @@ The synthetic patterns above are chosen by hand, so the burstiness of a syntheti
 python -m generator.workload_generator.trace_profiler $TRACE_FILE --hours 24 --emit traffic-config.json
 ```
 
+For repeated bursts, the profiler adds the median burst duration and the median gap between bursts. It writes the result as `period_len_ms` with a minimum of 1,000 ms. A 30-second burst followed by a 30-second gap gives a period of 60,000 ms.
+
 Then feed the emitted file back in:
 
 ```shell
