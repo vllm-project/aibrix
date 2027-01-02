@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	kvCacheCheckInterval = time.Second
+	kvCacheCheckInterval = 100 * time.Millisecond
 	// A pod is excluded above 90% and removed from the blacklist only at or below
 	// 80%. The 80% recovery threshold is there to prevent fast flipping.
 	kvPressureThreshold = 0.90
@@ -35,7 +35,7 @@ const (
 // expiry. A zero expiry means the measurement is unavailable.
 type KVUsageFunc func(pod *v1.Pod, model string) (float64, time.Time)
 
-// StartKVCacheSweep checks the cached GPU KV measurements once a second.
+// StartKVCacheSweep checks the cached GPU KV measurements every 100 ms.
 func (b *PodBlacklist) StartKVCacheSweep(src PodSource, usage KVUsageFunc, stopCh <-chan struct{}) {
 	startMetricSweep("KV cache", kvCacheCheckInterval, stopCh, func() {
 		b.sweepKVCache(src, usage)
@@ -51,29 +51,18 @@ func (b *PodBlacklist) FilterIgnoringKV(pods []*v1.Pod) []*v1.Pod {
 	})
 }
 
-// kvBand ranks a usage fraction by what it means for a pod: 2 excludes it, 1
-// keeps an existing exclusion, 0 lifts it.
-func kvBand(usage float64) int {
-	switch {
-	case usage > kvPressureThreshold:
-		return 2
-	case usage > kvRecoveryThreshold:
-		return 1
-	}
-	return 0
+type kvSample struct {
+	pod       *v1.Pod
+	usage     float64
+	until     time.Time
+	highUntil time.Time // Only readings above 90% can extend this deadline.
 }
 
-// Models can share a pod, so the pod is judged on the highest band any of them
-// reports, up to the latest expiry among the samples in that band. A less loaded
-// model cannot extend that deadline or clear pressure reported by another.
+// Any model above 90% can start an exclusion. Once started, every fresh
+// sample above 80% can keep it alive, even if the hottest sample expires first.
 func (b *PodBlacklist) sweepKVCache(src PodSource, usage KVUsageFunc) {
 	defer b.publishExcludedPods()
-	type sample struct {
-		pod   *v1.Pod
-		usage float64
-		until time.Time
-	}
-	byPod := make(map[string]sample)
+	byPod := make(map[string]kvSample)
 	now := time.Now()
 	for _, model := range src.ListModels() {
 		list, err := src.ListPodsByModel(model)
@@ -85,16 +74,26 @@ func (b *PodBlacklist) sweepKVCache(src PodSource, usage KVUsageFunc) {
 			if !now.Before(until) || !(value >= 0 && value <= 1) {
 				continue
 			}
-			key := PodKey(pod)
-			prev := byPod[key]
-			if band, prevBand := kvBand(value), kvBand(prev.usage); band < prevBand || (band == prevBand && !until.After(prev.until)) {
-				continue
+			key := string(pod.UID)
+			if key == "" {
+				key = PodKey(pod)
 			}
-			byPod[key] = sample{pod, value, until}
+			s := byPod[key]
+			if value > kvPressureThreshold && until.After(s.highUntil) {
+				s.highUntil = until
+			}
+			// Once any model is above 80%, only those readings count toward expiry.
+			holds, held := value > kvRecoveryThreshold, s.usage > kvRecoveryThreshold
+			if (holds && !held) || (holds == held && until.After(s.until)) {
+				s.until = until
+			}
+			s.pod = pod
+			s.usage = max(value, s.usage)
+			byPod[key] = s
 		}
 	}
 	for _, s := range byPod {
-		b.RecordKVUsage(s.pod, s.usage, s.until)
+		b.recordKVUsage(s)
 	}
 	b.expireKVExclusions(time.Now())
 }
@@ -102,14 +101,19 @@ func (b *PodBlacklist) sweepKVCache(src PodSource, usage KVUsageFunc) {
 // RecordKVUsage updates only the KV exclusion from one fresh sample. Excluded
 // pods keep being scraped, so a later sweep can observe their recovery.
 func (b *PodBlacklist) RecordKVUsage(pod *v1.Pod, usage float64, validUntil time.Time) {
+	b.recordKVUsage(kvSample{pod, usage, validUntil, validUntil})
+}
+
+func (b *PodBlacklist) recordKVUsage(s kvSample) {
+	pod, usage := s.pod, s.usage
 	if !Enabled || pod == nil || !loadScored(pod) || !(usage >= 0 && usage <= 1) {
 		return
 	}
 	now := time.Now()
-	if !now.Before(validUntil) {
+	if !now.Before(s.until) {
 		return
 	}
-	high := usage > kvPressureThreshold
+	high := usage > kvPressureThreshold && now.Before(s.highUntil)
 	key := PodKey(pod)
 	var entry any
 	if high {
@@ -122,12 +126,28 @@ func (b *PodBlacklist) RecordKVUsage(pod *v1.Pod, usage float64, validUntil time
 	if !ok {
 		return
 	}
-	state.mu.Lock()
-	state.adoptLocked(pod)
+	// Re-reading the same cached sample changes neither the block nor its
+	// expiry. Only a fresh deadline or a transition needs the write lock.
+	state.mu.RLock()
+	uid, until := state.uid, state.kvExcludedUntil
+	state.mu.RUnlock()
+	if uid == string(pod.UID) {
+		if !high && until.IsZero() {
+			return
+		}
+		if usage > kvRecoveryThreshold && until.Equal(s.until) {
+			return
+		}
+	} else if !high || (uid != "" && b.LookupPod == nil) {
+		return
+	}
+	if !b.lockForPod(state, pod) {
+		return
+	}
 	wasExcluded := now.Before(state.kvExcludedUntil)
 	excluded := high || (wasExcluded && usage > kvRecoveryThreshold)
 	if excluded {
-		state.kvExcludedUntil = validUntil
+		state.kvExcludedUntil = s.until
 		state.lastUpdated = now
 	} else {
 		state.kvExcludedUntil = time.Time{}

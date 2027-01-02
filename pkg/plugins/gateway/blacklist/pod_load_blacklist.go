@@ -74,6 +74,18 @@ var loadOutlierMinGap = float64(utils.LoadEnvInt("AIBRIX_LOAD_OUTLIER_MIN_GAP", 
 // look like an outlier next to replicas that have simply not been measured yet.
 type QueueDepthFunc func(pod *v1.Pod, model string) (load float64, ok bool)
 
+// The cached routable snapshot is shared with concurrent requests. Clone the
+// slice before applying the in-place role and quarantine filters.
+func (b *PodBlacklist) metricSweepPods(list types.PodList) []*v1.Pod {
+	var pods []*v1.Pod
+	if snapshot, ok := list.(*utils.PodArray); ok {
+		pods = slices.Clone(snapshot.Routable().All())
+	} else {
+		pods = utils.FilterRoutablePods(list.All())
+	}
+	return b.withoutQuarantined(withoutLoadUnscored(pods))
+}
+
 // StartLoadOutlierSweep starts a background goroutine that every
 // loadOutlierCheckInterval scores each model's ready replicas by their
 // current vLLM-reported running+waiting request count (num_requests_running
@@ -125,18 +137,6 @@ func startMetricSweep(name string, interval time.Duration, stopCh <-chan struct{
 			}
 		}
 	}()
-}
-
-// The cached routable snapshot is shared with concurrent requests. Clone the
-// slice before applying the in-place role and quarantine filters.
-func (b *PodBlacklist) metricSweepPods(list types.PodList) []*v1.Pod {
-	var pods []*v1.Pod
-	if snapshot, ok := list.(*utils.PodArray); ok {
-		pods = slices.Clone(snapshot.Routable().All())
-	} else {
-		pods = utils.FilterRoutablePods(list.All())
-	}
-	return b.withoutQuarantined(withoutLoadUnscored(pods))
 }
 
 // sweepLoadOutliers scores every known model's ready pods and updates each
@@ -196,7 +196,7 @@ func (b *PodBlacklist) sweepLoadOutliers(src PodSource, depth QueueDepthFunc, on
 		// gets no verdict, and its load neither skews the mean and stddev the
 		// other pods are scored against nor counts toward loadOutlierMinPods. The
 		// same holds for a prefill, decode or encode pod (loadScored).
-		pods := b.metricSweepPods(podsArr)
+		pods := b.withoutQuarantined(withoutLoadUnscored(utils.FilterRoutablePods(podsArr.All())))
 
 		if len(pods) < loadOutlierMinPods {
 			// Too few replicas for mean/stddev to mean anything -- from this

@@ -130,7 +130,7 @@ func TestLogPodUnBlacklisted_NamesPodAddrModelAndTotals(t *testing.T) {
 	pod := blacklistTestPod("3")
 	pod.Labels = map[string]string{constants.ModelLabelName: "test-model", constants.ModelLabelPort: "8000"}
 	mc := new(MockCache)
-	mc.On("GetPodRunningRequestsApprox", pod).Return(int64(4), true)
+	mc.On("GetPodRunningRequests", "3", "ns").Return(int64(4), nil)
 	engineQueueMock(mc, pod, []string{"test-model"}, []float64{7}, []float64{3})
 	server := &Server{cache: mc}
 
@@ -913,6 +913,9 @@ func TestPodKVUsageUsesCachedSampleExpiry(t *testing.T) {
 	assert.Equal(t, record.Timestamp.Add(cache.RoutingMetricStaleThreshold()), expiry)
 	_, missing := server.podKVUsage(blacklistTestPod("2"), "test-model")
 	assert.True(t, missing.IsZero())
+	value, expiry = server.podKVUsage(nil, "test-model")
+	assert.Zero(t, value)
+	assert.True(t, expiry.IsZero())
 }
 
 func TestLogPodUnBlacklisted_SaysWhenAnotherReasonStillExcludes(t *testing.T) {
@@ -953,6 +956,7 @@ func TestStartBlacklistSweeps_RunsTheKVCacheSweep(t *testing.T) {
 	t.Cleanup(func() { close(stop) })
 
 	server.startBlacklistSweeps(stop)
+	require.NotNil(t, server.podBlacklist.LookupPod)
 
 	select {
 	case metricName := <-spy.reads:

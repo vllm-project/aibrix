@@ -64,6 +64,33 @@ func TestKVCacheExclusion(t *testing.T) {
 	require.True(t, b.Allow(next))
 }
 
+func TestKVCacheRepeatedSampleSkipsWrite(t *testing.T) {
+	var b PodBlacklist
+	pod := blacklistTestPod("1")
+	until := time.Now().Add(time.Minute)
+	b.RecordKVUsage(pod, .95, until)
+	state := failureStateFor(t, &b, pod)
+	// A repeated sample must finish even while routing holds a read lock.
+	state.mu.RLock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.RecordKVUsage(pod, .95, until)
+		b.RecordKVUsage(pod, .85, until)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Error("a repeated sample waited for the write lock")
+	}
+	state.mu.RUnlock()
+	<-done
+	b.RecordKVUsage(pod, .85, until.Add(time.Minute))
+	require.Equal(t, until.Add(time.Minute), state.kvExcludedUntil)
+	b.RecordKVUsage(pod, .80, until.Add(time.Minute))
+	require.True(t, b.Allow(pod), "recovery still applies at the same expiry")
+}
+
 func TestKVCacheExclusionExpires(t *testing.T) {
 	var b PodBlacklist
 	pod := blacklistTestPod("1")
@@ -90,7 +117,7 @@ func TestKVCacheSweepSharedPod(t *testing.T) {
 	src := fakePods{"adapter": {pod}, "base": {pod}}
 	now := time.Now()
 	until := now.Add(time.Minute)
-	adapter, base := .96, .90
+	adapter, base := .96, .80
 	read := func(_ *v1.Pod, model string) (float64, time.Time) {
 		if model == "adapter" {
 			return adapter, until
@@ -102,6 +129,10 @@ func TestKVCacheSweepSharedPod(t *testing.T) {
 	require.True(t, b.IsBlacklisted(pod))
 	assert.Equal(t, until, failureStateFor(t, &b, pod).kvExcludedUntil,
 		"the healthy model cannot extend or lift the other model's exclusion")
+	base = .85
+	b.sweepKVCache(src, read)
+	assert.Equal(t, until.Add(time.Minute), failureStateFor(t, &b, pod).kvExcludedUntil,
+		"the 85% reading must keep the exclusion alive after the 96% reading expires")
 	base = .91
 	b.sweepKVCache(src, read)
 	assert.Equal(t, until.Add(time.Minute), failureStateFor(t, &b, pod).kvExcludedUntil)
@@ -109,10 +140,46 @@ func TestKVCacheSweepSharedPod(t *testing.T) {
 	b.sweepKVCache(src, read)
 	assert.True(t, b.Allow(pod))
 
+	// The high reading expired between collecting and applying the samples.
+	b.recordKVUsage(kvSample{pod: pod, usage: .96, highUntil: now, until: until})
+	assert.True(t, b.Allow(pod), "a fresh 85% reading cannot start a new exclusion")
+
 	until = now.Add(-time.Second)
 	adapter, base = .97, 1.1
 	b.sweepKVCache(src, read)
 	assert.True(t, b.Allow(pod), "stale and invalid samples must not exclude a pod")
+}
+
+type kvSnapshot struct {
+	fakePods
+	current *v1.Pod
+}
+
+func (s kvSnapshot) GetPod(_, _ string) (*v1.Pod, error) { return s.current, nil }
+
+func TestKVCacheSweepPodReplacement(t *testing.T) {
+	old := blacklistTestPodWithUID("1", "old")
+	next := blacklistTestPodWithUID("1", "new")
+	until := time.Now().Add(time.Minute)
+	for _, usage := range []float64{.10, .85, .95} {
+		var b PodBlacklist
+		b.SetRequestFailureThreshold(1)
+		src := kvSnapshot{fakePods{"model": {old}}, next}
+		b.LookupPod = src.GetPod
+		b.sweepKVCache(src, func(*v1.Pod, string) (float64, time.Time) {
+			require.True(t, b.RecordResponse(next, http.StatusServiceUnavailable))
+			return usage, until
+		})
+		require.False(t, b.Allow(next), "old UID with usage %v erased the replacement's 503 block", usage)
+	}
+
+	var b PodBlacklist
+	b.SetLoadExcluded(old, true)
+	src := kvSnapshot{fakePods{"model": {next}}, next}
+	b.LookupPod = src.GetPod
+	b.sweepKVCache(src, func(*v1.Pod, string) (float64, time.Time) { return .95, until })
+	require.Contains(t, b.BlacklistReason(next), "KV")
+	require.True(t, b.Allow(old))
 }
 
 func TestKVCacheSweepPreservesSnapshot(t *testing.T) {

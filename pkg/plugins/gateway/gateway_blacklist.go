@@ -48,10 +48,32 @@ func (s *Server) startBlacklistSweeps(stopCh <-chan struct{}) {
 			"env", blacklist.EnvPodBlacklistEnabled)
 		return
 	}
+	s.podBlacklist.LookupPod = s.cache.GetPod
 	s.podBlacklist.StartSweep(stopCh)
 	s.podBlacklist.StartKVCacheSweep(s.cache, s.podKVUsage, stopCh)
 	s.podBlacklist.StartLoadOutlierSweep(s.cache, s.podEngineQueueDepth, s.logPodUnBlacklisted, stopCh)
 	s.podBlacklist.StartProbeSweep(s.cache, stopCh)
+}
+
+// podKVUsage returns a cached GPU KV fraction and its expiry. A cache
+// without collection timestamps cannot provide a freshness guarantee.
+func (s *Server) podKVUsage(pod *v1.Pod, model string) (float64, time.Time) {
+	if pod == nil {
+		return 0, time.Time{}
+	}
+	records, ok := s.cache.(cache.MetricRecordCache)
+	if !ok {
+		return 0, time.Time{}
+	}
+	record, err := records.GetMetricRecordByPodModel(pod.Name, pod.Namespace, model, metrics.KVCacheUsagePerc)
+	if err != nil || record.Timestamp.IsZero() {
+		return 0, time.Time{}
+	}
+	value, ok := metrics.NumericValue(record.Value)
+	if !ok {
+		return 0, time.Time{}
+	}
+	return value, record.Timestamp.Add(cache.RoutingMetricStaleThreshold())
 }
 
 // registerPodLifecycle lets the cache tell the blacklist when a pod flaps back in.
@@ -131,14 +153,18 @@ func (s *Server) recordPodResponse(st *processState) {
 	s.podBlacklist.RecordResponse(st.routerCtx.TargetPod(), code)
 }
 
-// getGlobalRunningRequestsByPod is the approximate cross-gateway running-request
-// count of pod, read from memory only; 0 when the cache keeps no such count for it.
+// getGlobalRunningRequestsByPod is the live cross-gateway running-request count of
+// pod (a Redis read when Redis is configured), 0 when the cache does not know the
+// pod. It is for background surfaces such as the un-blacklist log line, not the
+// request path.
 func (s *Server) getGlobalRunningRequestsByPod(pod *v1.Pod) float64 {
-	provider, ok := s.cache.(cache.PodApproxRunningRequestsProvider)
-	if !ok || pod == nil {
+	if pod == nil {
 		return 0
 	}
-	count, _ := provider.GetPodRunningRequestsApprox(pod)
+	count, err := s.cache.GetPodRunningRequests(pod.Name, pod.Namespace)
+	if err != nil {
+		return 0
+	}
 	return float64(count)
 }
 
@@ -162,9 +188,9 @@ func (s *Server) podEngineTotal(pod *v1.Pod) float64 {
 }
 
 // logPodUnBlacklisted logs a pod's load-outlier un-blacklist transition together with
-// the approximate cross-gateway running-request count and the engine's running+waiting
-// queue depth, so an operator investigating why a pod tripped and recovered doesn't have
-// to separately correlate them.
+// the live cross-gateway running-request count and the engine's running+waiting queue
+// depth, so an operator investigating why a pod tripped and recovered doesn't have to
+// separately correlate them.
 func (s *Server) logPodUnBlacklisted(pod *v1.Pod) {
 	if pod == nil {
 		return
@@ -474,24 +500,6 @@ func (s *Server) logAllPodsBlacklisted(routeCtx *types.RoutingContext, readyPods
 	klog.InfoS("all ready pods are blacklisted; routing anyway to avoid a full outage",
 		"requestID", routeCtx.RequestID, "model", routeCtx.Model, "readyPods", len(readyPods),
 		"reasons", s.podBlacklist.BlacklistReasons(readyPods), "suppressedSinceLast", suppressed)
-}
-
-// podKVUsage returns a cached GPU KV fraction and its expiry. A cache
-// without collection timestamps cannot provide a freshness guarantee.
-func (s *Server) podKVUsage(pod *v1.Pod, model string) (float64, time.Time) {
-	records, ok := s.cache.(cache.MetricRecordCache)
-	if !ok {
-		return 0, time.Time{}
-	}
-	record, err := records.GetMetricRecordByPodModel(pod.Name, pod.Namespace, model, metrics.KVCacheUsagePerc)
-	if err != nil || record.Timestamp.IsZero() {
-		return 0, time.Time{}
-	}
-	value, ok := metrics.NumericValue(record.Value)
-	if !ok {
-		return 0, time.Time{}
-	}
-	return value, record.Timestamp.Add(cache.RoutingMetricStaleThreshold())
 }
 
 // podEngineQueueDepth returns pod's real backend load for model: the engine's own
