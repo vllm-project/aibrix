@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"path"
 	"strings"
 	"unicode/utf8"
 	"unsafe"
@@ -223,14 +224,23 @@ func validateRequestBody(requestID, requestPath string, requestBody []byte, user
 
 // nolint:nakedret
 func validateRequestBodyWithMeta(requestID, requestPath string, requestBody []byte, user utils.User) (model string, stream bool, meta requestBodyMeta, errRes *extProcPb.ProcessingResponse) {
+	return validateRequestBodyWithHeaderModel(requestID, requestPath, requestBody, user, "")
+}
+
+// validateRequestBodyWithHeaderModel validates the body in one pass, using headerModel as a
+// fallback when the body omits model and returning 400 on header/body mismatch.
+// nolint:nakedret
+func validateRequestBodyWithHeaderModel(requestID, requestPath string, requestBody []byte, user utils.User, headerModel string) (model string, stream bool, meta requestBodyMeta, errRes *extProcPb.ProcessingResponse) {
 	path := pathWithoutQuery(requestPath)
+	requireModel := false
 	switch path {
 	// Text generation
 	case PathChatCompletions, PathMessages, PathMessagesCountTokens:
 		model, stream, meta, errRes = validateChatRequestWithMeta(requestID, path, requestBody, user)
 	case PathChatCompletionsBatch:
-		model, meta.cacheSalt, errRes = validateChatBatchRequest(requestID, requestBody)
+		model, meta.cacheSalt, errRes = validateChatBatchRequest(requestID, requestBody, headerModel)
 	case PathResponses:
+		requireModel = true
 		model, stream, meta.cacheSalt, errRes = validateResponsesRequest(requestID, requestBody)
 	case PathCompletions:
 		model, stream, meta, errRes = validateCompletionRequestWithMeta(requestID, requestBody, user)
@@ -239,22 +249,30 @@ func validateRequestBodyWithMeta(requestID, requestPath string, requestBody []by
 	case PathEmbeddings:
 		model, meta.cacheSalt, errRes = validateEmbeddingRequest(requestID, requestBody)
 	case PathRerank:
+		requireModel = true
 		model, meta.cacheSalt, errRes = validateRerankRequest(requestID, requestBody)
 	case PathClassify:
+		requireModel = true
 		model, meta.cacheSalt, errRes = validateClassifyRequest(requestID, requestBody)
 	case PathNativeClassify:
+		requireModel = true
 		model, meta.cacheSalt, errRes = validateNativeClassifyRequest(requestID, requestBody)
 	case PathDecisions:
+		requireModel = true
 		model, meta.cacheSalt, errRes = validateDecisionsRequest(requestID, requestBody)
 	case PathSystemOne:
+		requireModel = true
 		model, meta.cacheSalt, errRes = validateSystemOneRequest(requestID, requestBody)
 	case PathScore:
+		requireModel = true
 		model, meta.cacheSalt, errRes = validateScoreRequest(requestID, requestBody)
 
 	// Engine-native utilities
 	case PathTokenize:
+		requireModel = true
 		model, meta.cacheSalt, errRes = validateTokenizeRequest(requestID, requestBody)
 	case PathPooling:
+		requireModel = true
 		model, meta.cacheSalt, errRes = validatePoolingRequest(requestID, requestBody)
 
 	// Image and video generation share one JSON validator
@@ -268,25 +286,36 @@ func validateRequestBodyWithMeta(requestID, requestPath string, requestBody []by
 		// content-type-less one.
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "image edit requests must use multipart/form-data content-type", "", "", HeaderErrorRequestBodyProcessing, "true")
 
+	case PathVideos, PathVideosSync:
+		// Videos create endpoints require multipart/form-data; reject non-multipart bodies here.
+		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "video requests must use multipart/form-data content-type", "", "", HeaderErrorRequestBodyProcessing, "true")
+
 	// Audio
 	case PathAudioTranscriptions, PathAudioTranslations:
 		// Audio transcription and translation require multipart/form-data content-type, not JSON
 		// This case handles the error when JSON is sent to these audio endpoints
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "audio requests must use multipart/form-data content-type", "", "", HeaderErrorRequestBodyProcessing, "true")
 	case PathAudioSpeech, PathAudioGenerate:
+		requireModel = true
 		model, meta.cacheSalt, errRes = validateAudioInputRequest(requestID, requestBody)
 	case PathAudioSpeechBatch:
-		model, meta.cacheSalt, errRes = validateAudioSpeechBatchRequest(requestID, requestBody)
+		model, meta.cacheSalt, errRes = validateAudioSpeechBatchRequest(requestID, requestBody, headerModel)
 	default:
 		if isAudioVoicesPath(path) {
 			// The body (an uploaded voice sample, or none at all) is the engine's business.
-			model, errRes = audioVoicesModel(requestPath)
+			model, errRes = audioVoicesModel(requestPath, headerModel)
 			break
 		}
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_NotImplemented, "unknown request path", "", "", HeaderErrorRequestBodyProcessing, "true")
 	}
 	if errRes != nil {
 		return
+	}
+
+	if requireModel || headerModel != "" {
+		if model, errRes = resolveEffectiveModel(model, headerModel, requireModel); errRes != nil {
+			return
+		}
 	}
 
 	// The model name is kept for as long as the request is tracked (routing
@@ -299,6 +328,22 @@ func validateRequestBodyWithMeta(requestID, requestPath string, requestBody []by
 		klog.V(4).InfoS("validateRequestBody", "requestID", requestID, "requestPath", requestPath, "model", model, "requestBodyBytes", len(requestBody), "stream", stream)
 	}
 	return
+}
+
+func resolveEffectiveModel(bodyModel, headerModel string, required bool) (string, *extProcPb.ProcessingResponse) {
+	if strings.TrimSpace(bodyModel) != "" {
+		if headerModel != "" && bodyModel != headerModel {
+			return "", util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "model header does not match request model", "", "model", HeaderErrorRequestBodyProcessing, "true")
+		}
+		return bodyModel, nil
+	}
+	if headerModel != "" {
+		return headerModel, nil
+	}
+	if required {
+		return "", util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'model' is a required property", "", "model", HeaderErrorRequestBodyProcessing, "true")
+	}
+	return "", nil
 }
 
 // validateChatRequest parses and validates a chat completions (or Anthropic-style messages) request body.
@@ -353,7 +398,7 @@ func validateChatRequestWithMeta(requestID, requestPath string, requestBody []by
 // expects stream to be false or omitted and may reject true), so its response is one JSON
 // document that SSE parsing would fail on.
 // nolint:nakedret
-func validateChatBatchRequest(requestID string, requestBody []byte) (model string, cacheSalt *string, errRes *extProcPb.ProcessingResponse) {
+func validateChatBatchRequest(requestID string, requestBody []byte, headerModel string) (model string, cacheSalt *string, errRes *extProcPb.ProcessingResponse) {
 	if trimmed := bytes.TrimSpace(requestBody); len(trimmed) == 0 || trimmed[0] != '{' {
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "request body must be a JSON object", "", "", HeaderErrorRequestBodyProcessing, "true")
 		return
@@ -370,9 +415,8 @@ func validateChatBatchRequest(requestID string, requestBody []byte) (model strin
 		return
 	}
 
-	// The gateway selects the backend pod by model, so it cannot fall back to an engine default.
-	if strings.TrimSpace(req.Model) == "" {
-		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'model' is a required property", "", "model", HeaderErrorRequestBodyProcessing, "true")
+	var resolvedModel string
+	if resolvedModel, errRes = resolveEffectiveModel(req.Model, headerModel, true); errRes != nil {
 		return
 	}
 
@@ -400,7 +444,7 @@ func validateChatBatchRequest(requestID string, requestBody []byte) (model strin
 		}
 	}
 
-	model = req.Model
+	model = resolvedModel
 	cacheSalt = parseCacheSalt(req.CacheSalt)
 	return
 }
@@ -418,11 +462,6 @@ func validateResponsesRequest(requestID string, requestBody []byte) (model strin
 	if err := requestJSON.UnmarshalFromString(input, &req); err != nil {
 		logRequestBodyParseFailure(requestID, PathResponses, "error to unmarshal responses object", err, requestBody)
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "error processing request body", "", "", HeaderErrorRequestBodyProcessing, "true")
-		return
-	}
-	// Per the OpenAI Responses API spec, "model" is a required property.
-	if req.Model == "" {
-		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'model' is a required property", "", "model", HeaderErrorRequestBodyProcessing, "true")
 		return
 	}
 	model = strings.Clone(req.Model)
@@ -673,10 +712,6 @@ func validateRerankRequest(requestID string, requestBody []byte) (model string, 
 		return
 	}
 
-	if req.Model == "" {
-		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'model' is a required property", "", "model", HeaderErrorRequestBodyProcessing, "true")
-		return
-	}
 	if req.Query == "" {
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'query' is a required property", "", "query", HeaderErrorRequestBodyProcessing, "true")
 		return
@@ -735,10 +770,6 @@ func validateEngineNativeRequest(requestID, endpointPath string, requestBody []b
 		return
 	}
 
-	if req.Model == "" {
-		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'model' is a required property", "", "model", HeaderErrorRequestBodyProcessing, "true")
-		return
-	}
 	model = req.Model
 	cacheSalt = parseCacheSalt(req.CacheSalt)
 
@@ -846,11 +877,6 @@ func validateClassifyRequest(requestID string, requestBody []byte) (model string
 		return
 	}
 
-	if req.Model == "" {
-		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'model' is a required property", "", "model", HeaderErrorRequestBodyProcessing, "true")
-		return
-	}
-
 	if len(req.Input) == 0 || string(req.Input) == jsonNull {
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'input' is a required property", "", "input", HeaderErrorRequestBodyProcessing, "true")
 		return
@@ -900,11 +926,6 @@ func validateDecisionsRequest(requestID string, requestBody []byte) (model strin
 		return
 	}
 
-	if strings.TrimSpace(req.Model) == "" {
-		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'model' is a required property", "", "model", HeaderErrorRequestBodyProcessing, "true")
-		return
-	}
-
 	input := bytes.TrimSpace(req.Input)
 	if len(input) == 0 || string(input) == jsonNull {
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'input' is a required property", "", "input", HeaderErrorRequestBodyProcessing, "true")
@@ -942,11 +963,6 @@ func validateSystemOneRequest(requestID string, requestBody []byte) (model strin
 	if err := sonic.Unmarshal(requestBody, &req); err != nil {
 		logRequestBodyParseFailure(requestID, PathSystemOne, "error to unmarshal systemone object", err, requestBody)
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "error processing request body", "", "", HeaderErrorRequestBodyProcessing, "true")
-		return
-	}
-
-	if strings.TrimSpace(req.Model) == "" {
-		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'model' is a required property", "", "model", HeaderErrorRequestBodyProcessing, "true")
 		return
 	}
 
@@ -996,12 +1012,6 @@ func validateScoreRequest(requestID string, requestBody []byte) (model string, c
 		return
 	}
 
-	// SGLang falls back to a default model, but the gateway selects pods by it.
-	if strings.TrimSpace(req.Model) == "" {
-		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'model' is a required property", "", "model", HeaderErrorRequestBodyProcessing, "true")
-		return
-	}
-
 	items := bytes.TrimSpace(req.Items)
 	switch string(items) {
 	case "", jsonNull, `""`, "[]":
@@ -1048,12 +1058,6 @@ func validateAudioInputRequest(requestID string, requestBody []byte) (model stri
 		return
 	}
 
-	// The gateway selects the backend pod by model, so it cannot fall back to an engine default.
-	if strings.TrimSpace(req.Model) == "" {
-		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'model' is a required property", "", "model", HeaderErrorRequestBodyProcessing, "true")
-		return
-	}
-
 	if strings.TrimSpace(req.Input) == "" {
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'input' is a required property and cannot be empty", "", "input", HeaderErrorRequestBodyProcessing, "true")
 		return
@@ -1073,12 +1077,48 @@ func isAudioVoicesPath(requestPath string) bool {
 	return path == PathAudioVoices || strings.HasPrefix(path, PathAudioVoices+"/")
 }
 
-// audioVoicesModel reads the model a voice request is routed to from its "model" query
-// parameter. The voice API names no model of its own: an engine serves one model, so upstream
-// needs none, but the gateway chooses the pod by model, and a GET or DELETE has no body to put
-// it in. The parameter is forwarded to the engine with the rest of the query, which ignores it.
+// isKnownRequestPath reports whether requestPath has a built-in gateway validator or handler.
+func isKnownRequestPath(requestPath string) bool {
+	urlPath := pathWithoutQuery(requestPath)
+	switch urlPath {
+	case PathChatCompletions, PathMessages, PathMessagesCountTokens,
+		PathChatCompletionsBatch, PathResponses, PathCompletions,
+		PathEmbeddings, PathRerank, PathClassify, PathNativeClassify,
+		PathDecisions, PathSystemOne, PathScore,
+		PathTokenize, PathPooling,
+		PathImagesGenerations, PathVideoGenerations, PathImagesEdits,
+		PathVideos, PathVideosSync,
+		PathAudioTranscriptions, PathAudioTranslations,
+		PathAudioSpeech, PathAudioGenerate, PathAudioSpeechBatch:
+		return true
+	default:
+		return isAudioVoicesPath(urlPath)
+	}
+}
+
+// canPassThrough reports whether an unknown path with a model header may pass through unparsed,
+// rejecting percent-encoded paths and extra-slash or dot-segment aliases of known endpoints.
+func canPassThrough(requestPath, headerModel string) bool {
+	urlPath := pathWithoutQuery(requestPath)
+	if headerModel == "" || strings.Contains(urlPath, "%") {
+		return false
+	}
+	cleaned := path.Clean(urlPath)
+	return cleaned == urlPath || isUnknownPath(cleaned)
+}
+
+// passesThroughWithoutBody marks bodyless custom-path requests (e.g. GET /version) from headers.
+func passesThroughWithoutBody(requestPath, headerModel string, endOfStream bool) bool {
+	return endOfStream && headerModel != "" && isUnknownPath(requestPath)
+}
+
+func isUnknownPath(requestPath string) bool {
+	return !isKnownRequestPath(requestPath)
+}
+
+// audioVoicesModel reads the model from the "model" query parameter, falling back to headerModel.
 // nolint:nakedret
-func audioVoicesModel(requestPath string) (model string, errRes *extProcPb.ProcessingResponse) {
+func audioVoicesModel(requestPath, headerModel string) (model string, errRes *extProcPb.ProcessingResponse) {
 	_, rawQuery, _ := strings.Cut(requestPath, "?")
 	values, err := url.ParseQuery(rawQuery)
 	if err != nil {
@@ -1092,11 +1132,20 @@ func audioVoicesModel(requestPath string) (model string, errRes *extProcPb.Proce
 		return
 	}
 	if len(models) == 0 || strings.TrimSpace(models[0]) == "" {
+		if headerModel != "" {
+			model = headerModel
+			return
+		}
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'model' query parameter is required", "", "model", HeaderErrorRequestBodyProcessing, "true")
 		return
 	}
 
-	model = strings.TrimSpace(models[0])
+	queryModel := strings.TrimSpace(models[0])
+	if headerModel != "" && queryModel != headerModel {
+		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "model header does not match request model", "", "model", HeaderErrorRequestBodyProcessing, "true")
+		return
+	}
+	model = queryModel
 	return
 }
 
@@ -1108,7 +1157,7 @@ func audioVoicesModel(requestPath string) (model string, errRes *extProcPb.Proce
 // single speech request, a "stream"
 // field is deliberately not surfaced as a stream: the response is one JSON document, not SSE.
 // nolint:nakedret
-func validateAudioSpeechBatchRequest(requestID string, requestBody []byte) (model string, cacheSalt *string, errRes *extProcPb.ProcessingResponse) {
+func validateAudioSpeechBatchRequest(requestID string, requestBody []byte, headerModel string) (model string, cacheSalt *string, errRes *extProcPb.ProcessingResponse) {
 	if trimmed := bytes.TrimSpace(requestBody); len(trimmed) == 0 || trimmed[0] != '{' {
 		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "request body must be a JSON object", "", "", HeaderErrorRequestBodyProcessing, "true")
 		return
@@ -1126,9 +1175,8 @@ func validateAudioSpeechBatchRequest(requestID string, requestBody []byte) (mode
 		return
 	}
 
-	// The gateway selects the backend pod by model, so it cannot fall back to an engine default.
-	if strings.TrimSpace(req.Model) == "" {
-		errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "'model' is a required property", "", "model", HeaderErrorRequestBodyProcessing, "true")
+	var resolvedModel string
+	if resolvedModel, errRes = resolveEffectiveModel(req.Model, headerModel, true); errRes != nil {
 		return
 	}
 
@@ -1152,7 +1200,7 @@ func validateAudioSpeechBatchRequest(requestID string, requestBody []byte) (mode
 		// A missing, blank or non-string input is the engine's per-item error to report.
 	}
 
-	model = req.Model
+	model = resolvedModel
 	cacheSalt = parseCacheSalt(req.CacheSalt)
 	return
 }

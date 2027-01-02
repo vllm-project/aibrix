@@ -566,12 +566,14 @@ msgstr ""
 
 #: ../../source/features/model-serving/multi-node-inference.rst:223
 msgid ""
-"The **HTTPRoute** attaches the model to the AIBrix gateway by matching "
-"the ``model`` header. This is the same route shape used for single-pod "
-"deployments; see :doc:`../../production/gateway`."
+"The ``model.aibrix.ai/name`` and ``model.aibrix.ai/port`` labels on the "
+"fleet make AIBrix create the **HTTPRoute** that attaches the model to the "
+"gateway by matching the ``model`` header. This is the same route shape "
+"used for single-pod deployments; see :doc:`../../production/gateway`."
 msgstr ""
-"**HTTPRoute** 通过匹配 ``model`` 头把模型挂到 AIBrix 网关。这与单 Pod 部署使用的路由形态相同；见 "
-":doc:`../../production/gateway` 。"
+"Fleet 上的 ``model.aibrix.ai/name`` 和 ``model.aibrix.ai/port`` 标签让 "
+"AIBrix 创建 **HTTPRoute** ，通过匹配 ``model`` 头把模型挂到网关。这与单 Pod "
+"部署使用的路由形态相同；见 :doc:`../../production/gateway` 。"
 
 #: ../../source/features/model-serving/multi-node-inference.rst:228
 msgid "Verify the deployment"

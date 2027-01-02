@@ -96,9 +96,8 @@ var modelPaths = []string{
 	"/v1/images/generations",
 	"/v1/images/edits",
 
-	// Video
+	// Video (/v1/videos stays on its dedicated Buffered/Streamed reserved routes)
 	"/v1/video",
-	"/v1/videos",
 
 	// Audio
 	"/v1/audio/transcriptions",
@@ -444,7 +443,7 @@ func (m *ModelRouter) buildHTTPRoute(namespace, modelName string, labels map[str
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        utils.ModelRouterName(modelName),
 			Namespace:   m.gatewayNamespace(),
-			Labels:      consoleRouteLabels(labels),
+			Labels:      modelRouteLabels(labels),
 			Annotations: consoleRouteAnnotations(annotations),
 		},
 		Spec: gatewayv1.HTTPRouteSpec{
@@ -913,9 +912,14 @@ func (m *ModelRouter) updateHTTPRouteIfStale(ctx context.Context, route, desired
 			}
 			route.Labels[stormGatewayLabel] = desired.Labels[stormGatewayLabel]
 		}
-	} else if httpRouteSpecMatches(route, desired) {
+	} else if route.Labels[constants.ModelRouterRouteLabel] == constants.ModelRouterRouteLabelValue && httpRouteSpecMatches(route, desired) {
 		return
 	}
+	// Backfill the ext_proc policy label on routes from older releases.
+	if route.Labels == nil {
+		route.Labels = map[string]string{}
+	}
+	route.Labels[constants.ModelRouterRouteLabel] = constants.ModelRouterRouteLabelValue
 	route.Spec.ParentRefs = desired.Spec.ParentRefs
 	route.Spec.Rules = desired.Spec.Rules
 	if err := m.Update(ctx, route); err != nil {
@@ -987,6 +991,17 @@ func (m *ModelRouter) getWorkload(ctx context.Context, workload client.Object) (
 		return nil, err
 	}
 	return current, nil
+}
+
+// modelRouteLabels returns the ext_proc policy label plus any console labels.
+func modelRouteLabels(labels map[string]string) map[string]string {
+	result := map[string]string{
+		constants.ModelRouterRouteLabel: constants.ModelRouterRouteLabelValue,
+	}
+	for k, v := range consoleRouteLabels(labels) {
+		result[k] = v
+	}
+	return result
 }
 
 func consoleRouteLabels(labels map[string]string) map[string]string {

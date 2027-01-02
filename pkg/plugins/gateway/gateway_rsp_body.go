@@ -455,7 +455,7 @@ func (s *Server) handleResponseBody(ctx context.Context, routerCtx *types.Routin
 			usage = TokenUsage{}
 		}
 	} else {
-		if isLanguageRequest(routerCtx.ReqPath) {
+		if !routerCtx.PassThrough && isLanguageRequest(routerCtx.ReqPath) {
 			processingRes, complete, usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens = processLanguageResponseWithPassThrough(requestID, routerCtx.TrackerKey(), b, passThroughSlot, capture)
 			if processingRes != nil {
 				if processingRes.GetImmediateResponse() != nil {

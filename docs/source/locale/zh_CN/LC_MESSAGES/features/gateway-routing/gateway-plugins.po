@@ -169,6 +169,16 @@ msgstr ""
 "``RayClusterFleet`` 清单上添加 ``model.aibrix.ai/model-router-custom-paths`` "
 "annotation："
 
+#: ../../source/features/gateway-routing/gateway-plugins.rst:176
+msgid ""
+"Send the ``model`` header with requests to a custom path. The gateway "
+"checks the API key and rejects a user already over their token limit, but"
+" does not count tokens used on custom paths, ``/generate`` or "
+"``/generatevideo``."
+msgstr ""
+"请求自定义路径时需带上 ``model`` 头。网关会校验 API key 并拒绝已超过 token 限额的用户，"
+"但不计入自定义路径、``/generate`` 或 ``/generatevideo`` 上使用的 token。"
+
 #: ../../source/features/gateway-routing/gateway-plugins.rst:177
 msgid "Routing Strategies"
 msgstr "路由策略"

@@ -3130,3 +3130,73 @@ func TestResponseBuffers_SharedTraceparent(t *testing.T) {
 		})
 	}
 }
+
+func TestHandleResponseBody_CustomPathForwardedUnparsed(t *testing.T) {
+	t.Run("chunked pass-through", func(t *testing.T) {
+		server := &Server{}
+		routingCtx := types.NewRoutingContext(context.Background(), "", headerModelName, "", "req-custom", "")
+		t.Cleanup(routingCtx.Delete)
+		routingCtx.ReqPath = "/score"
+		routingCtx.PassThrough = true
+
+		for _, chunk := range []struct {
+			body string
+			last bool
+		}{{"0.93, ", false}, {"0.12", true}} {
+			resp, complete, usage := server.HandleResponseBody(context.Background(), routingCtx, "req-custom", &extProcPb.ProcessingRequest{
+				Request: &extProcPb.ProcessingRequest_ResponseBody{
+					ResponseBody: &extProcPb.HttpBody{Body: []byte(chunk.body), EndOfStream: chunk.last},
+				},
+			}, utils.User{}, 0, headerModelName, false, false)
+			assert.Nil(t, resp.GetImmediateResponse())
+			assert.Nil(t, resp.GetResponseBody().GetResponse().GetBodyMutation())
+			assert.Equal(t, chunk.last, complete)
+			assert.Zero(t, usage)
+		}
+	})
+
+	for name, tt := range map[string]struct{ method, path, body string }{
+		"bodyless JSON":     {http.MethodGet, "/version", `{"version":"0.8.5"}`},
+		"bodyless text":     {http.MethodGet, "/metrics", "# HELP up\nup 1\n"},
+		"bodyless query":    {http.MethodGet, "/version?verbose=1", "ok"},
+		"bodyless encoded":  {http.MethodGet, "/files/a%20b", "ok"},
+		"bodyless POST":     {http.MethodPost, "/reset", "done"},
+		"bodyless sub-path": {http.MethodGet, PathResponses + "/resp_1", `{"id":"resp_1","model":"tts-1"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, _ := newVoicesServer(t)
+			ctx := context.Background()
+			resp, _, _, routingCtx, _ := server.HandleRequestHeaders(ctx, "req-bodyless", trace.SpanFromContext(ctx),
+				voiceHeadersRequest(tt.method, tt.path, true, &configPb.HeaderValue{Key: HeaderModel, RawValue: []byte(headerModelName)}))
+			require.Nil(t, resp.GetImmediateResponse())
+			require.True(t, routingCtx.PassThrough)
+
+			resp, complete, usage := server.HandleResponseBody(ctx, routingCtx, "req-bodyless", &extProcPb.ProcessingRequest{
+				Request: &extProcPb.ProcessingRequest_ResponseBody{
+					ResponseBody: &extProcPb.HttpBody{Body: []byte(tt.body), EndOfStream: true},
+				},
+			}, utils.User{}, 0, "", false, false)
+			assert.Nil(t, resp.GetImmediateResponse())
+			assert.Nil(t, resp.GetResponseBody().GetResponse().GetBodyMutation())
+			assert.True(t, complete)
+			assert.Zero(t, usage)
+		})
+	}
+
+	for name, tt := range map[string]struct {
+		path, model string
+		endOfStream bool
+	}{
+		"body follows":    {"/score", headerModelName, false},
+		"known path":      {PathChatCompletions, headerModelName, true},
+		"no model header": {"/version", "", true},
+	} {
+		t.Run("not pass-through: "+name, func(t *testing.T) {
+			server, _ := newVoicesServer(t)
+			ctx := context.Background()
+			_, _, _, routingCtx, _ := server.HandleRequestHeaders(ctx, "req-headers", trace.SpanFromContext(ctx),
+				voiceHeadersRequest(http.MethodPost, tt.path, tt.endOfStream, &configPb.HeaderValue{Key: HeaderModel, RawValue: []byte(tt.model)}))
+			assert.False(t, routingCtx.PassThrough)
+		})
+	}
+}

@@ -70,6 +70,7 @@ func (s *Server) handleRequestHeaders(ctx context.Context, requestID string, roo
 	var term int64
 	var routingCtx *types.RoutingContext
 	var reqConfigProfile string
+	var reqModelHeader string
 	var canaryValue string
 	var canaryPresent bool
 	var canaryDuplicate bool
@@ -111,6 +112,8 @@ func (s *Server) handleRequestHeaders(ctx context.Context, requestID string, roo
 			canaryPresent = true
 		case HeaderConfigProfile:
 			reqConfigProfile = strings.TrimSpace(string(n.RawValue))
+		case HeaderModel:
+			reqModelHeader = strings.TrimSpace(string(n.RawValue))
 		case constants.HeaderSessionID:
 			reqHeaders[constants.HeaderSessionID] = string(n.RawValue)
 		case constants.HeaderSessionKey:
@@ -150,6 +153,8 @@ func (s *Server) handleRequestHeaders(ctx context.Context, requestID string, roo
 	routingCtx.ReqPath = requestPath
 	routingCtx.ReqHeaders = reqHeaders
 	routingCtx.ReqConfigProfile = reqConfigProfile
+	routingCtx.ReqModelHeader = reqModelHeader
+	routingCtx.PassThrough = passesThroughWithoutBody(requestPath, reqModelHeader, h.RequestHeaders.EndOfStream)
 	routingCtx.Canary = canaryRequest
 
 	// Do not create a second, subtly different Videos API under a trailing-slash

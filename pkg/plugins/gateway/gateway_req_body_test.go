@@ -54,6 +54,7 @@ import (
 	"github.com/vllm-project/aibrix/pkg/plugins/gateway/util"
 	"github.com/vllm-project/aibrix/pkg/types"
 	"github.com/vllm-project/aibrix/pkg/utils"
+	"go.opentelemetry.io/otel/trace"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
@@ -2778,4 +2779,156 @@ func f(ctx *C, b []byte) {
 	require.Greater(t, scanned, 100, "guard must scan non-test files under pkg/")
 	assert.Empty(t, violations,
 		"non-test files outside pkg/types must use InitReqBody/SetReqBody instead of assigning .ReqBody directly")
+}
+
+const headerModelName = "tts-1"
+
+func sendWithModelHeader(t *testing.T, server *Server, path, body, headerModel string, user utils.User, extra ...*configPb.HeaderValue) (*extProcPb.ProcessingResponse, *types.RoutingContext, bool) {
+	t.Helper()
+	if headerModel != "" {
+		extra = append(extra, &configPb.HeaderValue{Key: HeaderModel, RawValue: []byte(headerModel)})
+	}
+	ctx := context.Background()
+	resp, _, _, routingCtx, _ := server.HandleRequestHeaders(ctx, "req-header", trace.SpanFromContext(ctx),
+		voiceHeadersRequest(http.MethodPost, path, false, extra...))
+	require.Nil(t, resp.GetImmediateResponse())
+	resp, _, stream, _ := server.HandleRequestBody(ctx, routingCtx, "req-header", &extProcPb.ProcessingRequest{
+		Request: &extProcPb.ProcessingRequest_RequestBody{
+			RequestBody: &extProcPb.HttpBody{Body: []byte(body), EndOfStream: true},
+		},
+	}, user)
+	return resp, routingCtx, stream
+}
+
+func rejectionCode(resp *extProcPb.ProcessingResponse) envoyTypePb.StatusCode {
+	return resp.GetImmediateResponse().GetStatus().GetCode()
+}
+
+func TestHandleRequestBody_CustomPathPassesThrough(t *testing.T) {
+	for name, tt := range map[string]struct{ path, body string }{
+		"JSON with model":  {"/score", `{"model":"tts-1","text_1":"a","text_2":"b"}`},
+		"JSON no model":    {"/score", `{"messages":[{"role":"user","content":"skip prompt"}]}`},
+		"plain text":       {"/score", `plain text`},
+		"trailing slash":   {"/score/", `{}`},
+		"generate":         {"/generate", `{}`},
+		"chat render":      {PathChatCompletions + "/render", `{}`},
+		"responses cancel": {PathResponses + "/resp_1/cancel", `{}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, mockCache := newVoicesServer(t)
+			resp, routingCtx, stream := sendWithModelHeader(t, server, tt.path, tt.body, headerModelName, utils.User{})
+			require.Nil(t, resp.GetImmediateResponse())
+			assert.True(t, routingCtx.PassThrough)
+			assert.False(t, stream)
+			assert.Equal(t, headerModelName, routingCtx.Model)
+			assert.Empty(t, routingCtx.Message)
+			assert.Empty(t, routingCtx.PrefixMatchText)
+			assert.Nil(t, resp.GetRequestBody().GetResponse().GetBodyMutation())
+			assert.Equal(t, tt.body, string(routingCtx.ReqBody))
+			for _, h := range resp.GetRequestBody().GetResponse().GetHeaderMutation().GetSetHeaders() {
+				assert.NotEqual(t, HeaderTargetPod, h.GetHeader().GetKey())
+			}
+			mockCache.AssertNumberOfCalls(t, "AddRequestCount", 1)
+		})
+	}
+}
+
+func TestHandleRequestBody_CustomPathIsRejected(t *testing.T) {
+	for name, tt := range map[string]struct{ path, model string }{
+		"no model header":         {"/score", ""},
+		"percent-encoded":         {"/v1/completions%20?a=b", headerModelName},
+		"known trailing slash":    {PathCompletions + "/", headerModelName},
+		"known trailing + query":  {PathChatCompletions + "/?a=b", headerModelName},
+		"known double slash":      {"/v1//completions", headerModelName},
+		"known dot segment":       {"/v1/./chat/completions", headerModelName},
+		"known prefix without id": {PathChatCompletions + "/render", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, _ := newVoicesServer(t)
+			resp, routingCtx, _ := sendWithModelHeader(t, server, tt.path, `{"model":"tts-1"}`, tt.model, utils.User{})
+			assert.Equal(t, envoyTypePb.StatusCode_NotImplemented, rejectionCode(resp))
+			assert.False(t, routingCtx.PassThrough)
+		})
+	}
+}
+
+func TestHandleRequestBody_CustomPathRoutingAndPrompt(t *testing.T) {
+	oldStrategy, oldEnabled := defaultRoutingStrategy, defaultRoutingStrategyEnabled
+	t.Cleanup(func() { defaultRoutingStrategy, defaultRoutingStrategyEnabled = oldStrategy, oldEnabled })
+	defaultRoutingStrategy, defaultRoutingStrategyEnabled = string(routingalgorithms.RouterPD), true
+
+	body := `{"messages":[{"role":"user","content":"prompt text"}]}`
+	server, _ := newVoicesServer(t)
+	resp, routingCtx, _ := sendWithModelHeader(t, server, "/score", body, headerModelName, utils.User{})
+	require.Nil(t, resp.GetImmediateResponse())
+	assert.Empty(t, routingCtx.Message)
+
+	resp, routingCtx, _ = sendWithModelHeader(t, server, "/score", body, headerModelName, utils.User{},
+		&configPb.HeaderValue{Key: HeaderRoutingStrategy, RawValue: []byte(routingalgorithms.RouterLeastRequest)})
+	require.Nil(t, resp.GetImmediateResponse())
+	assert.Empty(t, routingCtx.Message)
+	assertHeaderRawValue(t, resp.GetRequestBody().GetResponse().GetHeaderMutation().GetSetHeaders(), HeaderTargetPod, "1.2.3.4:8000")
+
+	resp, routingCtx, _ = sendWithModelHeader(t, server, "/score", body, headerModelName, utils.User{},
+		&configPb.HeaderValue{Key: HeaderRoutingStrategy, RawValue: []byte(routingalgorithms.RouterPrefixCache)})
+	require.Nil(t, resp.GetImmediateResponse())
+	assert.NotEmpty(t, routingCtx.Message)
+
+	resp, routingCtx, _ = sendWithModelHeader(t, server, "/score", body, headerModelName, utils.User{},
+		&configPb.HeaderValue{Key: HeaderConfigProfile, RawValue: []byte("auto")})
+	require.Nil(t, resp.GetImmediateResponse())
+	assert.NotEmpty(t, routingCtx.Message)
+}
+
+func TestHandleRequestBody_ModelOnlyInHeader(t *testing.T) {
+	const form = "--B\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nhi\r\n--B--\r\n"
+	for name, tt := range map[string]struct{ path, body, contentType string }{
+		"chat":         {PathChatCompletions, `{"messages":[{"role":"user","content":"hi"}]}`, "application/json"},
+		"null model":   {PathChatCompletions, `{"model":null,"messages":[{"role":"user","content":"hi"}]}`, "application/json"},
+		"empty model":  {PathCompletions, `{"model":"","prompt":"hi"}`, "application/json"},
+		"responses":    {PathResponses, `{"input":"hi"}`, "application/json"},
+		"embeddings":   {PathEmbeddings, `{"input":"hi"}`, "application/json"},
+		"rerank":       {PathRerank, `{"query":"q","documents":["d1"]}`, "application/json"},
+		"score":        {PathScore, `{"items":["a"]}`, "application/json"},
+		"audio speech": {PathAudioSpeech, `{"input":"hello"}`, "application/json"},
+		"multipart":    {PathAudioTranscriptions, form, "multipart/form-data; boundary=B"},
+		"voices":       {PathAudioVoices, "", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, _ := newVoicesServer(t)
+			resp, routingCtx, _ := sendWithModelHeader(t, server, tt.path, tt.body, headerModelName, utils.User{},
+				&configPb.HeaderValue{Key: contentTypeKey, RawValue: []byte(tt.contentType)})
+			require.Nil(t, resp.GetImmediateResponse())
+			assert.Equal(t, headerModelName, routingCtx.Model)
+			assert.False(t, routingCtx.PassThrough)
+			assert.Nil(t, resp.GetRequestBody().GetResponse().GetBodyMutation())
+		})
+	}
+}
+
+func TestHandleRequestBody_ModelHeaderValidationAndMismatch(t *testing.T) {
+	const form = "--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ntts-1\r\n--B--\r\n"
+	limited := utils.User{Name: "u", Tpm: 100}
+	for name, tt := range map[string]struct {
+		path, body, contentType, headerModel string
+		user                                 utils.User
+	}{
+		"stream without include_usage": {PathChatCompletions, `{"messages":[{"role":"user","content":"hi"}],"stream":true}`, "application/json", headerModelName, limited},
+		"invalid JSON":                 {PathChatCompletions, `{"messages":`, "application/json", headerModelName, limited},
+		"wrong model type":             {PathChatCompletions, `{"model":1,"messages":[{"role":"user","content":"hi"}]}`, "application/json", headerModelName, limited},
+		"JSON videos":                  {PathVideos, `{"prompt":"cat"}`, "application/json", headerModelName, utils.User{}},
+		"JSON videos sync":             {PathVideosSync, `{"prompt":"cat"}`, "application/json", headerModelName, utils.User{}},
+		"chat mismatch":                {PathChatCompletions, `{"model":"tts-1","messages":[{"role":"user","content":"hi"}]}`, "application/json", "other-model", utils.User{}},
+		"responses mismatch":           {PathResponses, `{"model":"tts-1","input":"hi"}`, "application/json", "other-model", utils.User{}},
+		"multipart mismatch":           {PathAudioTranscriptions, form, "multipart/form-data; boundary=B", "other-model", utils.User{}},
+		"voices query mismatch":        {PathAudioVoices + "?model=tts-1", "", "", "other-model", utils.User{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, _ := newVoicesServer(t)
+			resp, routingCtx, _ := sendWithModelHeader(t, server, tt.path, tt.body, tt.headerModel, tt.user,
+				&configPb.HeaderValue{Key: contentTypeKey, RawValue: []byte(tt.contentType)})
+			assert.Equal(t, envoyTypePb.StatusCode_BadRequest, rejectionCode(resp))
+			assert.False(t, routingCtx.PassThrough)
+		})
+	}
 }

@@ -3656,3 +3656,24 @@ func TestResponsesAndCompletionsModelDetachedFromBody(t *testing.T) {
 		require.Equal(t, "bench", model)
 	})
 }
+
+func TestIsKnownRequestPathMatchesValidator(t *testing.T) {
+	paths := []string{
+		PathChatCompletions, PathMessages, PathMessagesCountTokens,
+		PathChatCompletionsBatch, PathResponses, PathCompletions,
+		PathEmbeddings, PathRerank, PathClassify, PathNativeClassify,
+		PathDecisions, PathSystemOne, PathScore,
+		PathTokenize, PathPooling,
+		PathImagesGenerations, PathVideoGenerations, PathImagesEdits,
+		PathVideos, PathVideosSync,
+		PathAudioTranscriptions, PathAudioTranslations,
+		PathAudioSpeech, PathAudioGenerate, PathAudioSpeechBatch,
+		PathAudioVoices, PathAudioVoices + "/v1",
+		"/score", "/version", "/generate", PathChatCompletions + "/",
+	}
+	for _, p := range paths {
+		_, _, _, errRes := validateRequestBodyWithMeta("req-path", p, nil, utils.User{})
+		isUnknown := errRes.GetImmediateResponse().GetStatus().GetCode() == envoyTypePb.StatusCode_NotImplemented
+		assert.Equal(t, !isUnknown, isKnownRequestPath(p), "path %s", p)
+	}
+}

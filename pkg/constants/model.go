@@ -138,6 +138,12 @@ const (
 	ModelAnnoConfig = "model.aibrix.ai/config"
 )
 
+const (
+	// ModelRouterRouteLabel marks HTTPRoutes created by ModelRouter so EnvoyExtensionPolicy selects them.
+	ModelRouterRouteLabel      = "model.aibrix.ai/model-router"
+	ModelRouterRouteLabelValue = "true"
+)
+
 // ModelNameFromMetadata returns the served model name from Kubernetes metadata.
 // Labels remain the preferred source, while annotations support names containing
 // characters that Kubernetes label values reject, such as '/'.

@@ -59,30 +59,13 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 		return s.handleVideoJobSubResource(ctx, routingCtx, requestID, requestPath, publicJobID, body.RequestBody.GetBody())
 	}
 
-	var model string
-	var stream bool
-	var bodyMeta requestBodyMeta
 	var routingAlgorithm types.RoutingAlgorithm
-	var errRes *extProcPb.ProcessingResponse
-
-	// Check if this is a multipart request (audio endpoints, vLLM-Omni video generation)
-	contentType := routingCtx.ReqHeaders[contentTypeKey]
-	multipart := isMultipartFormPath(requestPath) && util.IsMultipartRequest(contentType)
-	if multipart {
-		// Parse multipart form data for audio/video endpoints
-		model, stream, errRes = parseMultipartFormData(requestID, requestPath, contentType, body.RequestBody.GetBody())
-		if errRes != nil {
-			return errRes, model, stream, term
-		}
-		bodyMeta.cacheSalt = noCacheSalt // cache_salt is a field of JSON bodies only
-	} else {
-		// Use existing JSON validation for other endpoints
-		model, stream, bodyMeta, errRes = validateRequestBodyWithMeta(requestID, requestPath, body.RequestBody.GetBody(), user)
-		if errRes != nil {
-			return errRes, model, stream, term
-		}
-		// The prompt text is built below, once the engine serving the request is known.
+	multipart := isMultipartForm(routingCtx)
+	model, stream, bodyMeta, errRes := parseRequestBody(routingCtx, requestID, body.RequestBody.GetBody(), user, multipart)
+	if errRes != nil {
+		return errRes, model, stream, term
 	}
+	// The prompt text is built below, once the engine serving the request is known.
 
 	routingCtx.Model = model
 	routingCtx.Stream = stream
@@ -123,8 +106,9 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	routingCtx.ModelConfig = modelConfigFromCache(s.cache, model)
 	applyConfigProfileFromPodList(routingCtx, podsArr)
 
-	// Derive and validate routing strategy (headers -> profile -> env); return 400 on invalid
-	if strategy, enabled := deriveRoutingStrategyFromContext(routingCtx); enabled {
+	// Pass-through requests use the model's Service unless the client sets routing-strategy.
+	if strategy, enabled := deriveRoutingStrategyFromContext(routingCtx); enabled &&
+		(!routingCtx.PassThrough || routingCtx.ReqHeaders[HeaderRoutingStrategy] != "") {
 		var ok bool
 		// Some legacy unit tests construct Server literals directly instead of
 		// using NewServerWithOptions. Keep those callers compatible while all
@@ -171,7 +155,9 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	// prefill leg out of the routing context while it routes (see
 	// pd/prefill.PreparePayload): both legs of a PD request have to carry the
 	// same priority, so the rewrite cannot wait for the routing decision.
-	s.applyPriorityTier(routingCtx)
+	if !routingCtx.PassThrough {
+		s.applyPriorityTier(routingCtx)
+	}
 
 	// Pre-allocate for the routing path (4 headers: strategy, target-pod, content-length, X-Request-Id).
 	headers := make([]*configPb.HeaderValueOption, 0, 4)
@@ -262,6 +248,37 @@ func (s *Server) HandleRequestBody(ctx context.Context, routingCtx *types.Routin
 	// leaves ext_proc's allow_mode_override disabled, so a per-request override
 	// here would be ignored rather than enable buffering.
 	return buildRequestBodyResponse(headers, routingCtx), model, stream, term
+}
+
+// isMultipartForm reports whether the request is a multipart form on a path that takes one:
+// audio endpoints and vLLM-Omni video generation.
+func isMultipartForm(routingCtx *types.RoutingContext) bool {
+	return isMultipartFormPath(routingCtx.ReqPath) && util.IsMultipartRequest(routingCtx.ReqHeaders[contentTypeKey])
+}
+
+// parseRequestBody validates the body in one pass (with headerModel fallback) or marks
+// eligible unknown paths as pass-through.
+func parseRequestBody(routingCtx *types.RoutingContext, requestID string, body []byte, user utils.User, multipart bool) (string, bool, requestBodyMeta, *extProcPb.ProcessingResponse) {
+	requestPath, headerModel := routingCtx.ReqPath, routingCtx.ReqModelHeader
+
+	if multipart {
+		model, stream, errRes := parseMultipartFormDataWithModel(requestID, requestPath, routingCtx.ReqHeaders[contentTypeKey], body, headerModel)
+		if errRes == nil && headerModel != "" && model != "" && model != headerModel {
+			errRes = util.BuildErrorResponse(envoyTypePb.StatusCode_BadRequest, "model header does not match request model", "", "model", HeaderErrorRequestBodyProcessing, "true")
+		}
+		// cache_salt is a field of JSON bodies only
+		return model, stream, requestBodyMeta{cacheSalt: noCacheSalt}, errRes
+	}
+
+	if headerModel != "" && isUnknownPath(requestPath) {
+		if canPassThrough(requestPath, headerModel) {
+			routingCtx.PassThrough = true
+			return headerModel, false, requestBodyMeta{}, nil
+		}
+		return "", false, requestBodyMeta{}, util.BuildErrorResponse(envoyTypePb.StatusCode_NotImplemented, "unknown request path", "", "", HeaderErrorRequestBodyProcessing, "true")
+	}
+
+	return validateRequestBodyWithHeaderModel(requestID, requestPath, body, user, headerModel)
 }
 
 func buildRequestBodyResponse(headers []*configPb.HeaderValueOption, routingCtx *types.RoutingContext) *extProcPb.ProcessingResponse {
@@ -625,9 +642,15 @@ func isMultipartFormPath(requestPath string) bool {
 // PathVideosSync) ignore the "stream" field: video creation is an async job, and a stray
 // stream=true field must not route the response down the SSE branch.
 func parseMultipartFormData(requestID, requestPath, contentType string, requestBody []byte) (model string, stream bool, errRes *extProcPb.ProcessingResponse) {
+	return parseMultipartFormDataWithModel(requestID, requestPath, contentType, requestBody, "")
+}
+
+// parseMultipartFormDataWithModel is parseMultipartFormData for a request that may name its
+// model only in the model header: a form without a model field uses headerModel.
+func parseMultipartFormDataWithModel(requestID, requestPath, contentType string, requestBody []byte, headerModel string) (model string, stream bool, errRes *extProcPb.ProcessingResponse) {
 	path := pathWithoutQuery(requestPath)
 	ignoreStream := path == PathVideos || path == PathVideosSync
-	return util.ParseMultipartFormData(requestID, contentType, requestBody, ignoreStream, HeaderErrorMultipartParsing)
+	return util.ParseMultipartFormData(requestID, contentType, requestBody, ignoreStream, headerModel, HeaderErrorMultipartParsing)
 }
 
 // applyPriorityTier maps the priority tier the request declares to an upstream
@@ -662,9 +685,13 @@ func setPromptTextBeforeStrategy(routingCtx *types.RoutingContext, requestID str
 }
 
 // setPromptTextAfterStrategy builds the prompt once the routing strategy is known,
-// unless automatic profile selection already built it.
+// unless automatic profile selection already built it or a pass-through custom-path
+// request has no prompt consumer (Service-balanced or prompt-free strategy without V(4) logging).
 func setPromptTextAfterStrategy(routingCtx *types.RoutingContext, requestID string, body []byte, multipart bool, strategy types.RoutingAlgorithm, builtBeforeStrategy bool) {
 	if builtBeforeStrategy {
+		return
+	}
+	if routingCtx.PassThrough && !klog.V(4).Enabled() && (strategy == routing.RouterNotSet || routesWithoutPrompt(strategy)) {
 		return
 	}
 	setPromptText(routingCtx, requestID, body, multipart, strategy)

@@ -18,6 +18,7 @@ package modelrouter
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"testing"
 
@@ -72,6 +73,9 @@ func TestCreateHTTPRouteSupportsAnnotatedModelAndServiceNames(t *testing.T) {
 	if got := route.Labels["app.kubernetes.io/managed-by"]; got != "aibrix-console" {
 		t.Errorf("HTTPRoute managed-by label = %q, want aibrix-console", got)
 	}
+	if got := route.Labels[constants.ModelRouterRouteLabel]; got != constants.ModelRouterRouteLabelValue {
+		t.Errorf("HTTPRoute %s label = %q, want %q", constants.ModelRouterRouteLabel, got, constants.ModelRouterRouteLabelValue)
+	}
 	if got := route.Annotations["console.aibrix.ai/deployment-id"]; got != "a9d93c63-681a-4124-9c07-dd4e607bd700" {
 		t.Errorf("HTTPRoute Console deployment ID annotation = %q", got)
 	}
@@ -100,6 +104,30 @@ func TestCreateHTTPRouteSupportsAnnotatedModelAndServiceNames(t *testing.T) {
 		Name:      "aibrix-system-reserved-referencegrant-in-default",
 	}, grant); err != nil {
 		t.Errorf("ReferenceGrant was not created: %v", err)
+	}
+}
+
+// The gateway-plugins EnvoyExtensionPolicy selects model routes by this label;
+// a model route without it is reachable by its model header without ext_proc.
+func TestBuildHTTPRouteLabelsRouteForExtProcPolicy(t *testing.T) {
+	route := (&ModelRouter{}).buildHTTPRoute("default", "demo", map[string]string{"app": "demo"}, nil)
+	want := map[string]string{constants.ModelRouterRouteLabel: constants.ModelRouterRouteLabelValue}
+	if !maps.Equal(route.Labels, want) {
+		t.Errorf("HTTPRoute labels = %v, want %v", route.Labels, want)
+	}
+}
+
+// /v1/videos rides its own reserved routes so create/status/delete keep Buffered
+// response bodies; matching it on the Streamed model route would override that
+// policy when a request carries the model header.
+func TestBuildHTTPRouteOmitsVideosPath(t *testing.T) {
+	route := (&ModelRouter{}).buildHTTPRoute("default", "demo", nil, nil)
+	paths := routeMatchPaths(route)
+	if slices.Contains(paths, "/v1/videos") {
+		t.Errorf("HTTPRoute matches = %v, must not include /v1/videos", paths)
+	}
+	if !slices.Contains(paths, "/v1/video") {
+		t.Errorf("HTTPRoute matches = %v, want /v1/video", paths)
 	}
 }
 

@@ -12,6 +12,12 @@ spec:
     - group: gateway.networking.k8s.io
       kind: HTTPRoute
       name: {{ include "aibrix.fullname" . }}-reserved-router
+  # Also select ModelRouter's per-model HTTPRoutes so direct model-header matches stay behind ext_proc.
+  targetSelectors:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      matchLabels:
+        model.aibrix.ai/model-router: "true"
   extProc:
     - backendRefs:
         - group: ''

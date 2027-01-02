@@ -3,6 +3,8 @@ kind: RayClusterFleet
 metadata:
   name: qwen-coder-7b-instruct
   labels:
+    model.aibrix.ai/name: qwen-coder-7b-instruct
+    model.aibrix.ai/port: "8000"
     app.kubernetes.io/name: aibrix
     app.kubernetes.io/managed-by: kustomize
 spec:
@@ -166,42 +168,3 @@ spec:
       port: 8080
       protocol: TCP
       targetPort: 8080
-
----
-
-apiVersion: gateway.networking.k8s.io/v1
-kind: HTTPRoute
-metadata:
-  name: qwen-coder-7b-instruct-router
-  namespace: aibrix-system
-spec:
-  parentRefs:
-    - group: gateway.networking.k8s.io
-      kind: Gateway
-      name: aibrix-eg
-      namespace: aibrix-system
-  rules:
-    - backendRefs:
-        - group: ""
-          kind: Service
-          name: qwen-coder-7b-instruct
-          namespace: default
-          port: 8000  # or 8000 if you're not using the runtime sidecar
-          weight: 1
-      matches:
-        - headers:
-            - name: model
-              type: Exact
-              value: qwen-coder-7b-instruct
-          path:
-            type: PathPrefix
-            value: /v1/completions
-        - headers:
-            - name: model
-              type: Exact
-              value: qwen-coder-7b-instruct
-          path:
-            type: PathPrefix
-            value: /v1/chat/completions
-      timeouts:
-        request: 120s

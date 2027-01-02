@@ -173,6 +173,8 @@ As of v0.5.0, each model's ``HTTPRoute`` is created with a default set of path p
       name: deepseek-r1-distill-llama-8b
       namespace: default
 
+Send the ``model`` header with requests to a custom path. The gateway checks the API key and rejects a user already over their token limit, but does not count tokens used on custom paths, ``/generate`` or ``/generatevideo``.
+
 
 Routing Strategies
 ------------------
