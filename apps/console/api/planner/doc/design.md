@@ -97,7 +97,7 @@ sequenceDiagram
 
 | Step | Function | Purpose |
 |------|----------|---------|
-| 1 | `removeTerminalJobs()` | Remove terminal jobs from queues and map |
+| 1 | `removeTerminalJobs()` | Evict terminal jobs once their provisions are released |
 | 2 | `policy.Plan()` | Run scheduling policy, assign `scheduledResource` |
 | 3 | `processPendingQueue()` | Execute provisioning, handle cancelling |
 | 4 | `processRunningQueue()` | Submit ready jobs, dispatch async polling |
@@ -121,6 +121,7 @@ The worker pool manages a fixed number of goroutines that execute submitted func
 | Provision Polling | `handleResourcePreparing()` | Query provision status, mark `readyToSubmit` |
 | Batch Polling | `handleRunning()` | Query MDS batch status, update job state |
 | Cleanup | `handleCleanup()` | Release resources, cancel batches |
+| Release retry | `retryRelease()` | Retry outstanding releases without resubmitting or cancelling a batch |
 | Expiry | `handleCleanup()` | Handle expired jobs |
 
 ---
@@ -134,6 +135,14 @@ The worker pool manages a fixed number of goroutines that execute submitted func
 | Pending | `queued`, `planned`, `resource_preparing`, `submitting` |
 | Running | `validating`, `in_progress`, `finalizing`, `cancelling` |
 | Terminal | `completed`, `failed`, `expired`, `cancelled`, `resource_failed`, `submit_failed` |
+
+A terminal job with a non-empty `provision_id` still needs cleanup. The
+planner keeps it on the running queue and retries `Release` on later cycles.
+`Recover` also loads these jobs after a restart. A successful retry clears
+only the matching provision ID and preserves the final batch data.
+
+`ListJobs` returns current batch data from the metadata service without
+overwriting a provisioned job or a pending cancellation in the store.
 
 ### 4.2 State Transition Diagram
 

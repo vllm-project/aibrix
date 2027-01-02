@@ -224,6 +224,11 @@ func (p *runpodProvisioner) Release(ctx context.Context, provisionID string) err
 	if err != nil {
 		return fmt.Errorf("get provision: %w", err)
 	}
+	// A restart may replay a release after the provision was updated but
+	// before the planner cleared the job's provision ID.
+	if result.Status == types.ProvisionStatusReleased {
+		return nil
+	}
 
 	if result.RunPod != nil {
 		// Delete every pod even if some fail, so a single failure doesn't leak
@@ -300,6 +305,13 @@ func (p *runpodProvisioner) buildInput(name string, gpuTypeIds []string, gpuCoun
 }
 
 func (p *runpodProvisioner) deleteBestEffort(ctx context.Context, ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	// Provision can fail because the planner is shutting down. Bound the
+	// entire rollback independently of the cancelled create request.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultTimeout)
+	defer cancel()
 	for _, id := range ids {
 		_ = p.client.DeletePod(ctx, id)
 	}

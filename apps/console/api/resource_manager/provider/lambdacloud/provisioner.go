@@ -188,6 +188,10 @@ func (p *lambdaProvisioner) terminateBestEffort(ctx context.Context, ids []strin
 	if len(ids) == 0 {
 		return
 	}
+	// Provision can fail because the planner is shutting down. Bound the
+	// entire rollback independently of the cancelled create request.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultTimeout)
+	defer cancel()
 	_ = p.client.TerminateInstances(ctx, ids)
 }
 
@@ -272,6 +276,11 @@ func (p *lambdaProvisioner) Release(ctx context.Context, provisionID string) err
 	result, err := p.store.GetProvision(ctx, provisionID)
 	if err != nil {
 		return fmt.Errorf("get provision: %w", err)
+	}
+	// A restart may replay a release after the provision was updated but
+	// before the planner cleared the job's provision ID.
+	if result.Status == types.ProvisionStatusReleased {
+		return nil
 	}
 
 	if result.LambdaCloud != nil {

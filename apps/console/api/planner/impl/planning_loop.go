@@ -253,7 +253,14 @@ func (w *planningLoop) processRunningQueue() {
 		job.mu.RLock()
 		status := job.status
 		if status.IsTerminal() {
+			pendingRelease := job.provisionID != ""
 			job.mu.RUnlock()
+			// Retry only Release, never replay submission or cancellation.
+			if pendingRelease && w.trySubmitJobTask(job, func() {
+				p.retryRelease(w.ctx, job)
+			}) {
+				accepted = append(accepted, job)
+			}
 			return true
 		}
 		deadline := job.expiresAt
@@ -326,7 +333,7 @@ func (w *planningLoop) processRunningQueue() {
 	}
 }
 
-// removeTerminalJobs removes jobs that have failed
+// removeTerminalJobs evicts finished jobs once their provisions are released.
 func (w *planningLoop) removeTerminalJobs() {
 	w.planner.mu.Lock()
 	jobsClone := maps.Clone(w.planner.jobs)
@@ -338,7 +345,7 @@ func (w *planningLoop) removeTerminalJobs() {
 		job.mu.Lock()
 		status := job.status
 		queue := job.queue
-		if status.IsTerminal() {
+		if status.IsTerminal() && job.provisionID == "" {
 			job.queue = nil
 			toDelete = append(toDelete, jobID)
 			if queue != nil {

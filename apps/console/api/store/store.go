@@ -43,6 +43,10 @@ type Store interface {
 	DeleteJob(ctx context.Context, id string) error
 
 	ListNonTerminalJobs(ctx context.Context) ([]*models.Job, error)
+	// ListJobsPendingRelease returns terminal jobs with an outstanding provision.
+	ListJobsPendingRelease(ctx context.Context) ([]*models.Job, error)
+	// ClearJobProvision clears only a matching terminal job's provision ID.
+	ClearJobProvision(ctx context.Context, jobID, provisionID string) error
 	// ListAllJobs lists all jobs with cursor-based pagination.
 	// after is the job ID cursor (empty string for first page).
 	// Returns jobs sorted by created_at descending, hasMore indicates if more results exist.
