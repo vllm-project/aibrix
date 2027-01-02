@@ -325,7 +325,8 @@ class BasePlacement(Placement[K, V]):
                                 )
                                 continue
 
-                    num_established_members += 1
+                    if mem.conn is not None:
+                        num_established_members += 1
 
                 if num_established_members == 0:
                     return Status(
@@ -343,6 +344,8 @@ class BasePlacement(Placement[K, V]):
                     ][0].feature
 
                 for member in members_to_close:
+                    if member.conn is None:
+                        continue
                     logger.info("Closing connection to %s", member.meta)
                     status = member.conn.close()
                     if not status.is_ok():

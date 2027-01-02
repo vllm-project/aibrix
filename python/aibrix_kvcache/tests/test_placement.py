@@ -19,7 +19,7 @@ import time
 import pytest
 import redis
 
-from aibrix_kvcache.l2.connectors import ConnectorConfig
+from aibrix_kvcache.l2.connectors import Connector, ConnectorConfig
 from aibrix_kvcache.l2.placement import Placement, PlacementConfig
 from aibrix_kvcache.meta_service import MetaServiceConfig, RedisMetaService
 
@@ -329,6 +329,59 @@ def test_connector_create_exception_returns_invalid(monkeypatch):
     }
     status = placement.construct_cluster(json.dumps(data))
     assert status.is_invalid()
+
+
+@pytest.fixture
+def partial_connector_cluster(simple_cluster_data, monkeypatch):
+    original_create = Connector.create
+
+    def _create(config, **kwargs):
+        if kwargs["addr"] == "10.0.0.2":
+            raise AssertionError("Invalid host_addr")
+        return original_create(config, **kwargs)
+
+    monkeypatch.setattr(
+        "aibrix_kvcache.l2.placement.placement.Connector.create",
+        staticmethod(_create),
+    )
+    placement = Placement.create(config=PLACEMENT_CONFIG)
+    assert placement.construct_cluster(json.dumps(simple_cluster_data)).is_ok()
+    assert placement.members[0].conn is not None
+    assert placement.members[1].conn is None
+    return placement
+
+
+def test_refresh_drops_member_with_failed_connector(
+    partial_connector_cluster, simple_cluster_data
+):
+    placement = partial_connector_cluster
+    conn_a = placement.members[0].conn
+
+    data = {"nodes": [simple_cluster_data["nodes"][0]]}
+    status = placement.construct_cluster(json.dumps(data))
+
+    assert status.is_ok()
+    assert len(placement.members) == 1
+    assert placement.members[0].meta["addr"] == "10.0.0.1"
+    assert placement.members[0].conn is conn_a
+    assert len(placement.slots) == 512
+
+
+def test_refresh_rejects_cluster_with_only_failed_connectors(
+    partial_connector_cluster, simple_cluster_data
+):
+    placement = partial_connector_cluster
+    previous_members = placement.members
+    previous_slots = placement.slots
+    previous_feature = placement.conn_feature
+
+    data = {"nodes": [simple_cluster_data["nodes"][1]]}
+    status = placement.construct_cluster(json.dumps(data))
+
+    assert status.is_invalid()
+    assert placement.members is previous_members
+    assert placement.slots is previous_slots
+    assert placement.conn_feature is previous_feature
 
 
 def test_background_refresh_survives_malformed_metadata(
