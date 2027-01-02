@@ -169,6 +169,13 @@ def add_vipe_args(parser: argparse.ArgumentParser):
         help="Maximum downloaded size for 'video_url' in bytes (default: 536870912, i.e. 512 MiB)",
     )
     vipe_group.add_argument(
+        "--vipe-allow-private-video-urls",
+        action="store_true",
+        help="Let 'video_url' reach private addresses, such as an internal object "
+        "store, and use the proxy environment variables. Use it only when every "
+        "client is trusted (default: disabled)",
+    )
+    vipe_group.add_argument(
         "--vipe-gpu-memory-utilization",
         type=validate_positive_double,
         default=0.9,
@@ -213,6 +220,7 @@ def build_vipe_engine(args: argparse.Namespace) -> LLMEngine:
         max_seq_num=args.vipe_max_seq_num,
         default_model=args.vipe_default_model,
         max_video_download_bytes=args.vipe_max_video_download_bytes,
+        allow_private_video_urls=args.vipe_allow_private_video_urls,
     )
 
 
