@@ -17,6 +17,8 @@ limitations under the License.
 package prefixcacheindexer
 
 import (
+	"maps"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -30,8 +32,15 @@ const (
 	evictionDuration = 5 * time.Minute // NOTE: hardcoded eviction period
 )
 
+// TreeNode pointers can outlive the cache lock. Acquire locks in order:
+// cache, parent, child. After publication:
+//   - id, contextLength, depth and isLeaf are immutable.
+//   - Writes to parent, children, key, value and load require both the cache
+//     and node write locks. Readers may hold either lock.
+//   - Pod maps, refCounter and lastAccess always require the node lock,
+//     including during tree operations, because pod sync can run independently.
 type TreeNode struct {
-	mu            sync.RWMutex // Add mutex for thread safety
+	mu            sync.RWMutex
 	id            int
 	children      map[int]*TreeNode
 	parent        *TreeNode
@@ -51,23 +60,38 @@ type TreeNode struct {
 	directPods map[string]map[string]bool
 }
 
-// GetModelToPods returns a deep copy of the model-to-pods mapping.
-// Callers can safely iterate the returned maps without holding any lock.
-func (n *TreeNode) GetModelToPods() map[string]map[string]time.Time {
-	n.mu.RLock()
-	defer n.mu.RUnlock()
+// PrefixNodePods snapshots the holders of one model at a prefix.
+// Node identifies the prefix and may be split or evicted after the lookup.
+type PrefixNodePods struct {
+	Node          *TreeNode
+	PodKeys       []string
+	ContextLength int
+}
+
+func (n *TreeNode) cloneModelToPodsLocked() map[string]map[string]time.Time {
 	if n.modelToPods == nil {
 		return nil
 	}
 	snapshot := make(map[string]map[string]time.Time, len(n.modelToPods))
 	for model, pods := range n.modelToPods {
-		podsCopy := make(map[string]time.Time, len(pods))
-		for k, v := range pods {
-			podsCopy[k] = v
-		}
-		snapshot[model] = podsCopy
+		snapshot[model] = maps.Clone(pods)
 	}
 	return snapshot
+}
+
+// GetModelToPods returns a deep copy of the model-to-pods mapping.
+// Callers can safely iterate the returned maps without holding any lock.
+func (n *TreeNode) GetModelToPods() map[string]map[string]time.Time {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.cloneModelToPodsLocked()
+}
+
+// GetModelToPodsAndNumTokens snapshots pod mappings and token count under one lock.
+func (n *TreeNode) GetModelToPodsAndNumTokens() (map[string]map[string]time.Time, int) {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.cloneModelToPodsLocked(), len(n.value)
 }
 
 func (n *TreeNode) InitAndUpdateModelPod(model string, podName string, timestamp time.Time) {
@@ -112,10 +136,14 @@ func (n *TreeNode) removeDirectPodsNotInSet(currentPodSet map[string]bool) {
 }
 
 func (n *TreeNode) GetRefCounter() []int {
-	return n.refCounter
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return slices.Clone(n.refCounter)
 }
 
 func (n *TreeNode) GetLoad() int {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
 	return n.load
 }
 
@@ -146,18 +174,26 @@ func (n *TreeNode) GetCachedPods() map[int]bool {
 }
 
 func (n *TreeNode) GetParent() *TreeNode {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
 	return n.parent
 }
 
 func (n *TreeNode) GetKey() []int {
-	return n.key
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return slices.Clone(n.key)
 }
 
 func (n *TreeNode) GetValue() []int {
-	return n.value
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return slices.Clone(n.value)
 }
 
 func (n *TreeNode) NumTokens() int {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
 	return len(n.value)
 }
 
@@ -482,6 +518,47 @@ func (c *LPRadixCache) MatchPrefixNodeReadOnly(inputTokens []int) (*TreeNode, []
 	return c.matchPrefixHelperReadOnly(c.rootNode, inputTokens)
 }
 
+// MatchPrefixAncestorsReadOnly matches without refreshing LRU timestamps.
+// If at least minMatchTokens match, it snapshots the path under the same tree lock.
+func (c *LPRadixCache) MatchPrefixAncestorsReadOnly(inputTokens []int, model string, minMatchTokens int) ([]int, []PrefixNodePods) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	node, matchedTokens := c.matchPrefixHelperReadOnly(c.rootNode, inputTokens)
+	if node == nil || len(matchedTokens) < minMatchTokens {
+		return matchedTokens, nil
+	}
+	return matchedTokens, collectAncestorsLocked(node, model)
+}
+
+func snapshotNodeModelPods(node *TreeNode, model string) (PrefixNodePods, bool) {
+	node.mu.RLock()
+	defer node.mu.RUnlock()
+	pods := node.modelToPods[model]
+	if len(pods) == 0 {
+		return PrefixNodePods{}, false
+	}
+	podKeys := make([]string, 0, len(pods))
+	for podKey := range pods {
+		podKeys = append(podKeys, podKey)
+	}
+	return PrefixNodePods{
+		Node:          node,
+		PodKeys:       podKeys,
+		ContextLength: node.contextLength,
+	}, true
+}
+
+// Caller holds c.mu. Only nodes with pods for model are included.
+func collectAncestorsLocked(node *TreeNode, model string) []PrefixNodePods {
+	var snapshots []PrefixNodePods
+	for current := node; current != nil; current = current.parent {
+		if entry, ok := snapshotNodeModelPods(current, model); ok {
+			snapshots = append(snapshots, entry)
+		}
+	}
+	return snapshots
+}
+
 // This is being used by GetNode
 // Uses iterative traversal to avoid stack overflow with deep trees (e.g. 30K+ token inputs).
 func (c *LPRadixCache) matchPrefixHelper(node *TreeNode, tokens []int) (*TreeNode, []int) {
@@ -593,6 +670,24 @@ func (c *LPRadixCache) AddPrefixWithNodeLength(tokens []int, model, podName stri
 	return node, node.NumTokens()
 }
 
+// AddPrefixWithAncestors inserts tokens and snapshots pod keys under one tree lock.
+// It includes ancestors only when at least minMatchTokens match.
+func (c *LPRadixCache) AddPrefixWithAncestors(tokens []int, model string, podName string, minMatchTokens int) (*TreeNode, []int, []int, []PrefixNodePods) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	node, matchedTokens, unmatchedTokens := c.addPrefixLocked(tokens, model, podName)
+	if node == nil {
+		return nil, matchedTokens, unmatchedTokens, nil
+	}
+	if len(matchedTokens) >= minMatchTokens {
+		return node, matchedTokens, unmatchedTokens, collectAncestorsLocked(node, model)
+	}
+	if entry, ok := snapshotNodeModelPods(node, model); ok {
+		return node, matchedTokens, unmatchedTokens, []PrefixNodePods{entry}
+	}
+	return node, matchedTokens, unmatchedTokens, nil
+}
+
 func (c *LPRadixCache) addPrefixLocked(tokens []int, model, podName string) (*TreeNode, []int, []int) {
 	// Do insertion first
 	node, matchedTokens, unmatchedTokens := c.insertHelper(c.rootNode, tokens, tokens)
@@ -619,9 +714,12 @@ func (c *LPRadixCache) insertHelper(node *TreeNode, key []int, value []int) (*Tr
 	current := node
 
 	for {
-		current.lastAccess = time.Now()
+		now := time.Now()
+		current.mu.Lock()
+		current.lastAccess = now
 		current.load++
-		timePassed := current.lastAccess.Sub(c.startTime).Seconds()
+		current.mu.Unlock()
+		timePassed := now.Sub(c.startTime).Seconds()
 		klog.V(5).InfoS("Updated node last access", "nodeID", current.id, "timePassed", timePassed)
 
 		remaining := originalKey[offset:]
@@ -636,7 +734,9 @@ func (c *LPRadixCache) insertHelper(node *TreeNode, key []int, value []int) (*Tr
 			klog.V(5).InfoS("No child matches any of the prefix. Create a new tree node")
 			remainingValue := originalValue[offset:]
 			newNode := c.NewTreeNode(c.numPods, current, remaining, remainingValue)
+			current.mu.Lock()
 			current.children[remaining[0]] = newNode
+			current.mu.Unlock()
 			c.allNodes[newNode.id] = newNode
 			if offset > 0 {
 				return newNode, originalKey[:offset], originalKey[offset:]
@@ -650,8 +750,10 @@ func (c *LPRadixCache) insertHelper(node *TreeNode, key []int, value []int) (*Tr
 		if prefixLen == len(child.key) {
 			if prefixLen == len(remaining) {
 				klog.V(5).InfoS("Entire input tokens match the child node", "childNodeID", child.id)
+				child.mu.Lock()
 				child.lastAccess = time.Now()
 				child.load++
+				child.mu.Unlock()
 				return child, originalKey, nil
 			}
 			// Continue deeper iteratively
@@ -673,7 +775,7 @@ func (c *LPRadixCache) insertHelper(node *TreeNode, key []int, value []int) (*Tr
 }
 
 func (c *LPRadixCache) doesExceededTTL(node *TreeNode, now time.Time) bool {
-	timeSinceLastAccess := now.Sub(node.lastAccess)
+	timeSinceLastAccess := now.Sub(node.GetLastAccess())
 	if timeSinceLastAccess > evictionDuration {
 		klog.InfoS("Node(%d) exceeded TTL(%ds), time since last access: %.2f seconds", "nodeID", node.id, "evictionDurationSeconds", int(evictionDuration.Seconds()), "timeSinceLastAccessSeconds", timeSinceLastAccess.Seconds())
 		return true
@@ -769,7 +871,8 @@ func (c *LPRadixCache) evictNode(node *TreeNode) {
 	delete(c.allNodes, node.id)
 	klog.InfoS("Evict node(%d)", "nodeID", node.id)
 
-	// Clean up the node's references
+	// Histogram readers may still hold this node after it leaves the tree.
+	node.mu.Lock()
 	node.parent = nil
 	node.children = nil
 	node.modelToPods = nil
@@ -779,6 +882,7 @@ func (c *LPRadixCache) evictNode(node *TreeNode) {
 	node.value = nil
 	node.key = nil
 	node.refCounter = nil
+	node.mu.Unlock()
 }
 
 // childrenHavePodForModel reports whether any child of node has podName for
@@ -793,36 +897,23 @@ func childrenHavePodForModel(node *TreeNode, model, podName string) bool {
 }
 
 func (c *LPRadixCache) splitNode(key []int, child *TreeNode, splitLen int) *TreeNode {
-	// Create new node with split portions
-	newNode := c.NewTreeNode(c.numPods, child.parent, child.key[:splitLen], child.value[:splitLen])
+	oldParent := child.parent
 
-	// Update parent's reference to point to new node
-	child.parent.children[key[0]] = newNode
+	// Initialize the new parent before publishing it through either link.
+	newNode := c.NewTreeNode(c.numPods, oldParent, child.key[:splitLen], child.value[:splitLen])
 
-	// Update child node
-	remainingKey := make([]int, len(child.key)-splitLen)
-	copy(remainingKey, child.key[splitLen:])
-	child.key = remainingKey
+	remainingKey := slices.Clone(child.key[splitLen:])
+	remainingValue := slices.Clone(child.value[splitLen:])
 
-	remainingValue := make([]int, len(child.value)-splitLen)
-	copy(remainingValue, child.value[splitLen:])
-	child.value = remainingValue
-
-	// Update relationships
-	child.parent = newNode
-	newNode.children = make(map[int]*TreeNode)
-	if len(child.key) > 0 {
-		newNode.children[child.key[0]] = child
+	if len(remainingKey) > 0 {
+		newNode.children[remainingKey[0]] = child
 	}
 
-	// Copy metadata. The background pod sync (updatePodSet) changes these
-	// fields on child under child.mu without holding c.mu, so read them
-	// under child.mu.
-	child.mu.RLock()
+	// Serialize with pod sync and readers that discover newNode via GetParent.
+	child.mu.Lock()
 	newNode.load = child.load
 	copy(newNode.refCounter, child.refCounter)
 
-	// Copy pod mappings
 	for k, v := range child.cachedPods {
 		newNode.cachedPods[k] = v
 	}
@@ -830,17 +921,18 @@ func (c *LPRadixCache) splitNode(key []int, child *TreeNode, splitLen int) *Tree
 		newNode.evictedPods[k] = v
 	}
 
-	// Copy ModelToPods mapping to both nodes. directPods stays on child: a
-	// prefix that ended at child still ends there after the split.
-	newNode.modelToPods = make(map[string]map[string]time.Time)
-	for model, pods := range child.modelToPods {
-		// Copy to new node (prefix node)
-		newNode.modelToPods[model] = make(map[string]time.Time)
-		for podName, lastAccess := range pods {
-			newNode.modelToPods[model][podName] = lastAccess
-		}
-	}
-	child.mu.RUnlock()
+	// directPods stays on child: prefixes that ended there still do.
+	newNode.modelToPods = child.cloneModelToPodsLocked()
+
+	child.key = remainingKey
+	child.value = remainingValue
+	child.parent = newNode
+	child.mu.Unlock()
+
+	oldParent.mu.Lock()
+	oldParent.children[key[0]] = newNode
+	oldParent.mu.Unlock()
+
 	c.allNodes[newNode.id] = newNode
 	return newNode
 }

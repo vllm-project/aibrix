@@ -22,7 +22,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"reflect"
+	"runtime"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -834,4 +837,225 @@ func TestPrebleEvictionLoopStartsLazily(t *testing.T) {
 		assert.Equal(t, int32(1), r.loopStarts.Load(), "router %d starts exactly one eviction loop", i)
 	}
 	assert.Zero(t, unused.(*prefixCachePrebleRouter).loopStarts.Load(), "the unused router stays idle")
+}
+
+type prebleReads[T any] struct {
+	before T
+	during [3]T
+	after  T
+}
+
+// Only the middle reads can overlap the update.
+func readDuringPrebleUpdate[T any](read func() T, update func()) []prebleReads[T] {
+	const readers = 4
+	results := make([]prebleReads[T], readers)
+	updated := make(chan struct{})
+	var ready, done sync.WaitGroup
+	ready.Add(readers)
+	done.Add(readers)
+	for i := range readers {
+		go func() {
+			defer done.Done()
+			observations := &results[i]
+			observations.before = read()
+			ready.Done()
+			ready.Wait()
+			for j := range observations.during {
+				observations.during[j] = read()
+				runtime.Gosched()
+			}
+			<-updated
+			observations.after = read()
+		}()
+	}
+	ready.Wait()
+	runtime.Gosched()
+	update()
+	close(updated)
+	done.Wait()
+	return results
+}
+
+func prebleRacePods(count int) *MockPodList {
+	pods := make([]*v1.Pod, count)
+	for i := range pods {
+		pods[i] = newPod(fmt.Sprintf("pod-%d", i), fmt.Sprintf("10.0.0.%d", i+1), true, nil)
+	}
+	return &MockPodList{pods: pods}
+}
+
+// Reading a partially initialized parent's pod map can crash even without -race.
+func TestPrebleSplitConcurrentMapCrash(t *testing.T) {
+	const holders = 16
+	pods := prebleRacePods(holders + 2)
+	shorter, sibling := pods.pods[holders], pods.pods[holders+1]
+	others := &MockPodList{pods: []*v1.Pod{shorter, sibling}}
+	prompt := prebleSharedPrompt + " alpha"
+	diverging := prebleSharedPrompt + " beta"
+	tokens, err := utils.TokenizeInputText(prompt)
+	require.NoError(t, err)
+	want := make([]bool, pods.Len())
+	for i := range holders {
+		want[i] = true
+	}
+
+	for _, mode := range []string{"ScoreAll", "Route"} {
+		t.Run(mode, func(t *testing.T) {
+			for range 32 {
+				router := newTestRouter(pods.Len(), nil)
+				router.startOnce.Do(func() {}) // No background maintenance in this test.
+				for _, pod := range pods.pods[:holders] {
+					router.cache.AddPrefix(tokens, "m", prebleTestPodKey(pod.Name))
+				}
+				router.cache.AddPrefix([]int{-1}, "m", prebleTestPodKey(shorter.Name))
+
+				check := func(ready *MockPodList, expected []bool) bool {
+					ctx := createTestRoutingContext("m", prompt, "read")
+					defer ctx.Delete()
+					if mode == "Route" {
+						_, err := router.Route(ctx, ready)
+						if !assert.NoError(t, err) || !assert.True(t, ctx.HasRouted(), "Route returned without choosing a pod") {
+							return false
+						}
+						selected := slices.Index(ready.pods, ctx.TargetPod())
+						return selected >= 0 && expected[selected]
+					}
+					_, scored, err := router.ScoreAll(ctx, ready)
+					return assert.NoError(t, err) && slices.Equal(scored, expected)
+				}
+
+				var splitErr error
+				read := func() bool { return check(pods, want) }
+				results := readDuringPrebleUpdate(read, func() {
+					ctx := createTestRoutingContext("m", diverging, "split")
+					defer ctx.Delete()
+					if mode == "Route" {
+						_, splitErr = router.Route(ctx, &MockPodList{pods: []*v1.Pod{sibling}})
+					} else {
+						splitErr = router.PostRouteUpdate(ctx, pods, sibling)
+					}
+				})
+				require.NoError(t, splitErr)
+				for _, got := range results {
+					require.True(t, got.before)
+					require.NotContains(t, got.during, false, "lost a holder or selected the uncached pod")
+					require.True(t, got.after)
+				}
+				leaf, _ := router.cache.MatchPrefixNodeReadOnly(tokens)
+				require.Less(t, leaf.NumTokens(), len(tokens), "the request must split the original leaf")
+				// Skipping the parent would also match shorter via the root.
+				require.True(t, check(others, []bool{false, true}))
+			}
+		})
+	}
+}
+
+func TestPrebleConcurrentSplitAndCostRouting(t *testing.T) {
+	testPrebleConcurrentCost(t, false)
+}
+
+func TestPrebleConcurrentEvictWithScoreAllAndCostModel(t *testing.T) {
+	t.Run("ScoreAllAcrossEvict", func(t *testing.T) {
+		pods := prebleRacePods(256)
+		const prompt = " a b c"
+		tokens, err := utils.TokenizeInputText(prompt)
+		require.NoError(t, err)
+		require.Len(t, tokens, 3)
+
+		for _, tc := range []struct {
+			name        string
+			leafPodKey  string
+			beforeIndex int
+		}{
+			{name: "ReadyLeafHolders", leafPodKey: prebleTestPodKey(pods.pods[0].Name), beforeIndex: 0},
+			{name: "OfflineLeafHolders", leafPodKey: "offline/pod-0", beforeIndex: 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				before, after := make([]bool, pods.Len()), make([]bool, pods.Len())
+				before[tc.beforeIndex], after[1] = true, true
+
+				for range 64 {
+					router := newTestRouter(pods.Len(), nil)
+					leaf, _, _ := router.cache.AddPrefix(tokens, "m", tc.leafPodKey)
+					// Separate the timestamps so only the leaf exceeds the TTL.
+					for !time.Now().After(leaf.GetLastAccess()) {
+						runtime.Gosched()
+					}
+					ancestor, _, _ := router.cache.AddPrefix(tokens[:len(tokens)-1], "m", prebleTestPodKey(pods.pods[1].Name))
+					evictAt := ancestor.GetLastAccess().Add(5 * time.Minute)
+					// Skipping the surviving ancestor would also score pod 2 via the root.
+					router.cache.AddPrefix([]int{-1}, "m", prebleTestPodKey(pods.pods[2].Name))
+					read := func() []bool {
+						ctx := createTestRoutingContext("m", prompt, "score")
+						defer ctx.Delete()
+						_, scored, err := router.ScoreAll(ctx, pods)
+						assert.NoError(t, err)
+						return scored
+					}
+					var evicted []*prefixcacheindexer.TreeNode
+					results := readDuringPrebleUpdate(read, func() {
+						evicted = router.cache.Evict(evictAt)
+					})
+					require.Len(t, evicted, 1)
+					require.Same(t, leaf, evicted[0])
+					for _, got := range results {
+						require.Equal(t, before, got.before)
+						for _, scored := range got.during {
+							require.True(t, slices.Equal(scored, before) || slices.Equal(scored, after), "unexpected scored flags: %v", scored)
+						}
+						require.Equal(t, after, got.after)
+					}
+				}
+			})
+		}
+	})
+	t.Run("CostModelDoesNotChargeZeroTokenEvictedNode", func(t *testing.T) {
+		testPrebleConcurrentCost(t, true)
+	})
+}
+
+// Keep the histogram entry until after eviction, as maintain does.
+func testPrebleConcurrentCost(t *testing.T, evict bool) {
+	t.Helper()
+	const holders = 128
+	tokens := make([]int, 512)
+	diverging := slices.Clone(tokens)
+	diverging[len(diverging)-1] = 1
+	for range 32 {
+		router := newTestRouter(holders, nil)
+		var node *prefixcacheindexer.TreeNode
+		var nodeTokens int
+		for i := range holders {
+			node, nodeTokens = router.cache.AddPrefixWithNodeLength(tokens, "m", fmt.Sprintf("ns/pod-%d", i))
+		}
+		router.histogram.update(time.Now(), node, nodeTokens, "ns/pod-0", 0)
+		read := func() map[string]float64 {
+			return router.histogram.getCurrentAllocationCostPerPod("V100")
+		}
+		before := read()
+		require.Len(t, before, holders)
+		require.Positive(t, before["ns/pod-0"])
+		results := readDuringPrebleUpdate(read, func() {
+			if evict {
+				router.cache.Evict(time.Now().Add(10 * time.Minute))
+			} else {
+				router.cache.AddPrefix(diverging, "m", "")
+			}
+		})
+		after := read()
+		if evict {
+			require.Empty(t, after)
+		} else {
+			require.Equal(t, 1, node.NumTokens())
+			require.Len(t, after, holders)
+			require.Less(t, after["ns/pod-0"], before["ns/pod-0"])
+		}
+		for _, got := range results {
+			require.Equal(t, before, got.before)
+			for _, costs := range got.during {
+				require.True(t, maps.Equal(costs, before) || maps.Equal(costs, after), "inconsistent holder costs: %v", costs)
+			}
+			require.Equal(t, after, got.after)
+		}
+	}
 }

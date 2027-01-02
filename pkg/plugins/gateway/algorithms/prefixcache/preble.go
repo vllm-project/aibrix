@@ -91,12 +91,11 @@ type prefixCachePrebleRouter struct {
 	loopStarts atomic.Int32
 }
 
-// Find all prefix matches with their depths
+const prefixRoutingThreshold = 0.5
+
 type prefixMatch struct {
-	node        *prefixcacheindexer.TreeNode
 	pods        []*v1.Pod
 	matchLength int
-	depth       int
 }
 
 type PrefillTimeParams struct {
@@ -213,12 +212,11 @@ func calculateAttnQuadV100(numTokens int, seqLen *int) float64 {
 // pods of the node's model that hold the node: the prefill work would run once
 // on any of them, so each holder is charged its share, as Preble divides the
 // cost by the number of GPUs the node is allocated to.
-func (h *SlidingWindowHistogram) getPrefillCost(node *prefixcacheindexer.TreeNode, gpu string, numHolderPods int) float64 {
+func (h *SlidingWindowHistogram) getPrefillCost(node *prefixcacheindexer.TreeNode, numTokens int, gpu string, numHolderPods int) float64 {
 	missRate := 1.0
 	if h.promptTokens[node] > 0 {
 		missRate = 1.0 - (float64(h.hitTokens[node]) / float64(h.promptTokens[node]))
 	}
-	numTokens := node.NumTokens()
 	contextLength := node.ContextLength()
 	baseTime := 0.0
 	switch gpu {
@@ -363,8 +361,8 @@ func (p *prefixCachePrebleRouter) maintain() {
 	p.histogram.removeOldEntries(time.Now())
 }
 
-func (h *SlidingWindowHistogram) getNodeCost(node *prefixcacheindexer.TreeNode, podKey string, gpu string, numHolderPods int) float64 {
-	prefillCost := h.getPrefillCost(node, gpu, numHolderPods)
+func (h *SlidingWindowHistogram) getNodeCost(node *prefixcacheindexer.TreeNode, numTokens int, podKey string, gpu string, numHolderPods int) float64 {
+	prefillCost := h.getPrefillCost(node, numTokens, gpu, numHolderPods)
 	// Get median time per token for the pod
 	timePerToken := 0.15 // default value
 	if times, ok := h.avgTimePerTokenPerPod[podKey]; ok && len(times) > 0 {
@@ -385,14 +383,16 @@ func (h *SlidingWindowHistogram) getCurrentAllocationCostPerPod(gpu string) map[
 
 	costs := make(map[string]float64)
 	for node := range h.histogram {
+		// All holders must be charged using the same pre- or post-split length.
+		modelToPods, numTokens := node.GetModelToPodsAndNumTokens()
 		// Iterate through all models and their pods for this node. len(modelPods)
 		// matches Preble: the pods of one model that hold the node share its
 		// prefill. The histogram's request count is per node rather than per
 		// model, so when several models share a prefix node the cost stays
 		// over-attributed across models; per-model counts would be the durable fix.
-		for _, modelPods := range node.GetModelToPods() {
+		for _, modelPods := range modelToPods {
 			for podKey := range modelPods {
-				costs[podKey] += h.getNodeCost(node, podKey, gpu, len(modelPods))
+				costs[podKey] += h.getNodeCost(node, numTokens, podKey, gpu, len(modelPods))
 			}
 		}
 	}
@@ -509,18 +509,36 @@ func (p *prefixCachePrebleRouter) updatePodSet(readyPods []*v1.Pod) {
 	}
 }
 
-// collectMatchedReadyPods returns the ready pods among modelPods, a tree node's
-// pods for one model keyed by pod key, together with their pod keys.
-func collectMatchedReadyPods(modelPods map[string]time.Time, readyPodsByKey map[string]*v1.Pod) ([]*v1.Pod, []string) {
-	matchedPods := make([]*v1.Pod, 0, len(modelPods))
-	matchedPodKeys := make([]string, 0, len(modelPods))
-	for podKey := range modelPods {
+func collectMatchedReadyPods(podKeys []string, readyPodsByKey map[string]*v1.Pod) ([]*v1.Pod, []string) {
+	matchedPods := make([]*v1.Pod, 0, len(podKeys))
+	matchedPodKeys := make([]string, 0, len(podKeys))
+	for _, podKey := range podKeys {
 		if pod, exists := readyPodsByKey[podKey]; exists {
 			matchedPods = append(matchedPods, pod)
 			matchedPodKeys = append(matchedPodKeys, podKey)
 		}
 	}
 	return matchedPods, matchedPodKeys
+}
+
+func findLongestPrefixMatch(ancestors []prefixcacheindexer.PrefixNodePods, readyPodsByKey map[string]*v1.Pod) (prefixMatch, bool) {
+	var prefixMatches []prefixMatch
+	for _, ancestor := range ancestors {
+		nodePods, _ := collectMatchedReadyPods(ancestor.PodKeys, readyPodsByKey)
+		if len(nodePods) > 0 {
+			prefixMatches = append(prefixMatches, prefixMatch{
+				pods:        nodePods,
+				matchLength: ancestor.ContextLength,
+			})
+		}
+	}
+	if len(prefixMatches) == 0 {
+		return prefixMatch{}, false
+	}
+	sort.Slice(prefixMatches, func(i, j int) bool {
+		return prefixMatches[i].matchLength > prefixMatches[j].matchLength
+	})
+	return prefixMatches[0], true
 }
 
 func (p *prefixCachePrebleRouter) Route(ctx *types.RoutingContext, readyPodList types.PodList) (string, error) {
@@ -540,13 +558,14 @@ func (p *prefixCachePrebleRouter) Route(ctx *types.RoutingContext, readyPodList 
 	// Inserting with no pod only builds the tree nodes for the lookup; it
 	// credits no pod, so a request rejected later pulls nothing toward its
 	// target. The pod is recorded in PostRouteUpdate, after admission.
-	node, matchedTokens, _ := p.cache.AddPrefix(tokens, ctx.Model, "")
+	minMatchTokens := int(float64(len(tokens))*prefixRoutingThreshold) + 1
+	node, matchedTokens, _, ancestors := p.cache.AddPrefixWithAncestors(tokens, ctx.Model, "", minMatchTokens)
 	readyPodsMap := routeutil.PodsByKey(readyPods)
 
 	var matchedPods []*v1.Pod
 	var matchedPodKeys []string
-	if modelPods, ok := node.GetModelToPods()[ctx.Model]; ok {
-		matchedPods, matchedPodKeys = collectMatchedReadyPods(modelPods, readyPodsMap)
+	if len(ancestors) > 0 && ancestors[0].Node == node {
+		matchedPods, matchedPodKeys = collectMatchedReadyPods(ancestors[0].PodKeys, readyPodsMap)
 	}
 
 	var targetPod *v1.Pod
@@ -554,35 +573,11 @@ func (p *prefixCachePrebleRouter) Route(ctx *types.RoutingContext, readyPodList 
 	if len(tokens) > 0 {
 		matchRatio = float64(len(matchedTokens)) / float64(len(tokens))
 	}
-	prefixRoutingThreshold := 0.5
 	klog.InfoS("Prefix cache match statistics", "requestID", ctx.RequestID, "matchedTokens", len(matchedTokens), "totalTokens", len(tokens), "matchingRatio", matchRatio*100, "matchedPodsCount", len(matchedPods), "matchedPodKeys", matchedPodKeys)
 
-	if matchRatio > prefixRoutingThreshold {
+	if len(matchedTokens) >= minMatchTokens {
 		klog.InfoS("Do prefix-aware routing", "requestID", ctx.RequestID, "matchRatio", matchRatio, "threshold", prefixRoutingThreshold)
-		var prefixMatches []prefixMatch
-
-		currentNode := node
-		for currentNode != nil {
-			if modelPods, ok := currentNode.GetModelToPods()[ctx.Model]; ok {
-				nodePods, _ := collectMatchedReadyPods(modelPods, readyPodsMap)
-				if len(nodePods) > 0 {
-					prefixMatches = append(prefixMatches, prefixMatch{
-						node:        currentNode,
-						pods:        nodePods,
-						depth:       currentNode.GetDepth(),
-						matchLength: currentNode.ContextLength(),
-					})
-				}
-			}
-			currentNode = currentNode.GetParent()
-		}
-
-		sort.Slice(prefixMatches, func(i, j int) bool {
-			return prefixMatches[i].matchLength > prefixMatches[j].matchLength
-		})
-
-		if len(prefixMatches) > 0 {
-			longestMatch := prefixMatches[0]
+		if longestMatch, ok := findLongestPrefixMatch(ancestors, readyPodsMap); ok {
 			minLoad := -1
 			for _, pod := range longestMatch.pods {
 				load := p.histogram.getPodLoad(pod)
@@ -658,38 +653,12 @@ func (p *prefixCachePrebleRouter) ScoreAll(ctx *types.RoutingContext, readyPodLi
 		return nil, nil, err
 	}
 
-	node, matchedTokens := p.cache.MatchPrefixNodeReadOnly(tokens)
-	matchRatio := 0.0
-	if len(tokens) > 0 {
-		matchRatio = float64(len(matchedTokens)) / float64(len(tokens))
-	}
-	prefixRoutingThreshold := 0.5
+	minMatchTokens := int(float64(len(tokens))*prefixRoutingThreshold) + 1
+	matchedTokens, ancestors := p.cache.MatchPrefixAncestorsReadOnly(tokens, ctx.Model, minMatchTokens)
 	readyPodsMap := routeutil.PodsByKey(readyPods)
 
-	if matchRatio > prefixRoutingThreshold {
-		var prefixMatches []prefixMatch
-		currentNode := node
-		for currentNode != nil {
-			if modelPods, ok := currentNode.GetModelToPods()[ctx.Model]; ok {
-				nodePods, _ := collectMatchedReadyPods(modelPods, readyPodsMap)
-				if len(nodePods) > 0 {
-					prefixMatches = append(prefixMatches, prefixMatch{
-						node:        currentNode,
-						pods:        nodePods,
-						depth:       currentNode.GetDepth(),
-						matchLength: currentNode.ContextLength(),
-					})
-				}
-			}
-			currentNode = currentNode.GetParent()
-		}
-
-		sort.Slice(prefixMatches, func(i, j int) bool {
-			return prefixMatches[i].matchLength > prefixMatches[j].matchLength
-		})
-
-		if len(prefixMatches) > 0 {
-			longestMatch := prefixMatches[0]
+	if len(matchedTokens) >= minMatchTokens {
+		if longestMatch, ok := findLongestPrefixMatch(ancestors, readyPodsMap); ok {
 			matchedPodsSet := make(map[*v1.Pod]bool)
 			for _, pod := range longestMatch.pods {
 				matchedPodsSet[pod] = true
