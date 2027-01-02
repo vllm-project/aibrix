@@ -121,7 +121,7 @@ PodAutoscaler spec at a glance
        *Multi-Metric Based Autoscaling* in :doc:`metric-based-autoscaling`.
    * - ``observeWindowSeconds`` / ``panicWindowSeconds``
      - Metric windows. ``panicWindowSeconds`` only applies to ``KPA``.
-   * - ``suspend``
+   * - ``paused``
      - Defaults to ``false``. Set to ``true`` to pause automatic scaling, including scheduled bounds.
    * - ``schedules[]``
      - Time-boxed overrides of ``minReplicas`` and ``maxReplicas`` with ``name``, ``timezone``,
@@ -135,24 +135,29 @@ Algorithm tunables that are not part of the spec, such as KPA's scale-down delay
 tolerance, are set through annotations on the ``PodAutoscaler``. The full annotation list and
 worked YAML examples for every strategy live in :doc:`metric-based-autoscaling`.
 
-Suspend and resume autoscaling
-------------------------------
+Pause and resume autoscaling
+----------------------------
 
-Before a rolling update, set ``spec.suspend`` to ``true`` and wait for the ``Suspended``
-condition. You can then adjust the desired replica count manually. The rollout can still
-create surge Pods. For the HPA strategy, AIBrix deletes its managed HPA and recreates it
-on resume.
+For manual scaling during benchmarks or troubleshooting, set ``spec.paused`` to ``true``
+and wait for ``Paused=True``. A healthy paused autoscaler reports ``Ready=True`` and
+continues to refresh ``status.actualScale``. With the HPA strategy, AIBrix deletes its
+managed HPA before acknowledging the pause and recreates it on resume.
+
+Rolling updates do not require a pause. If you need a fixed desired replica count
+during a rollout, you can pause explicitly. The rollout can still create surge Pods,
+but the autoscaler cannot add capacity if traffic rises.
 
 .. code-block:: bash
 
-   kubectl patch podautoscaler my-pa --type=merge -p '{"spec":{"suspend":true}}'
-   kubectl wait podautoscaler/my-pa --for=condition=Suspended --timeout=60s
+   kubectl patch podautoscaler my-pa --type=merge -p '{"spec":{"paused":true}}'
+   kubectl wait podautoscaler/my-pa --for=condition=Paused --timeout=60s
    kubectl rollout restart deployment/my-model
    kubectl rollout status deployment/my-model
-   kubectl patch podautoscaler my-pa --type=merge -p '{"spec":{"suspend":false}}'
+   kubectl patch podautoscaler my-pa --type=merge -p '{"spec":{"paused":false}}'
 
-Resuming uses the current configuration, schedule and metrics. It does not restore
-the replica count from before suspension.
+On resume, KPA and APA start a new scale-down cooldown window. They can scale up
+immediately and enforce the current replica bounds, including scheduled bounds.
+The recreated HPA uses its native stabilization settings.
 
 .. seealso::
 

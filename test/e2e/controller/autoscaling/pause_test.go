@@ -34,9 +34,9 @@ import (
 	"github.com/vllm-project/aibrix/test/utils/wrapper"
 )
 
-func TestPodAutoscalerSuspend(t *testing.T) {
-	if envOrDefault("AIBRIX_SUSPEND_E2E", "false") != e2eEnabledValue {
-		t.Skip("set AIBRIX_SUSPEND_E2E=true to run the suspension test")
+func TestPodAutoscalerPause(t *testing.T) {
+	if envOrDefault("AIBRIX_PAUSE_E2E", "false") != e2eEnabledValue {
+		t.Skip("set AIBRIX_PAUSE_E2E=true to run the pause test")
 	}
 	kube, aibrix := autoscalingClients(t)
 	for _, strategy := range []paapi.ScalingStrategyType{paapi.HPA, paapi.KPA, paapi.APA} {
@@ -47,7 +47,7 @@ func TestPodAutoscalerSuspend(t *testing.T) {
 			defer cancel()
 			namespaces := kube.CoreV1().Namespaces()
 			ns, err := namespaces.Create(ctx, &corev1.Namespace{
-				ObjectMeta: metav1.ObjectMeta{GenerateName: "pa-suspend-"},
+				ObjectMeta: metav1.ObjectMeta{GenerateName: "pa-pause-"},
 			}, metav1.CreateOptions{})
 			g.Expect(err).NotTo(gomega.HaveOccurred())
 			defer func() {
@@ -91,25 +91,32 @@ func TestPodAutoscalerSuspend(t *testing.T) {
 					g.Expect(d.Status.Replicas).To(gomega.Equal(want))
 				}
 			}
-			setSuspend := func(value bool) {
-				patch := fmt.Sprintf(`{"spec":{"suspend":%t}}`, value)
+			setPause := func(value bool) {
+				patch := fmt.Sprintf(`{"spec":{"paused":%t}}`, value)
 				_, err := pas.Patch(ctx, pa.Name, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
 				g.Expect(err).NotTo(gomega.HaveOccurred())
 				g.Eventually(func(g gomega.Gomega) {
 					current, err := pas.Get(ctx, pa.Name, metav1.GetOptions{})
 					g.Expect(err).NotTo(gomega.HaveOccurred())
-					g.Expect(apimeta.IsStatusConditionTrue(current.Status.Conditions, "Suspended")).To(gomega.Equal(value))
+					g.Expect(apimeta.IsStatusConditionTrue(current.Status.Conditions, "Paused")).To(gomega.Equal(value))
 				}, 30*time.Second, time.Second).Should(gomega.Succeed())
 			}
 			g.Eventually(ready(2), time.Minute, time.Second).Should(gomega.Succeed())
-			setSuspend(true)
+			setPause(true)
 			patch := []byte(`{"spec":{"replicas":3,"template":{"metadata":{"annotations":{"rollout":"new"}}}}}`)
 			_, err = deployments.Patch(ctx, target.Name, types.MergePatchType, patch, metav1.PatchOptions{})
 			g.Expect(err).NotTo(gomega.HaveOccurred())
 			g.Eventually(ready(3), time.Minute, time.Second).Should(gomega.Succeed())
+			g.Eventually(func(g gomega.Gomega) {
+				current, err := pas.Get(ctx, pa.Name, metav1.GetOptions{})
+				g.Expect(err).NotTo(gomega.HaveOccurred())
+				g.Expect(current.Status.ActualScale).To(gomega.Equal(int32(3)))
+				g.Expect(apimeta.IsStatusConditionTrue(current.Status.Conditions, "Ready")).To(gomega.BeTrue())
+				g.Expect(apimeta.IsStatusConditionTrue(current.Status.Conditions, "Paused")).To(gomega.BeTrue())
+			}, 30*time.Second, time.Second).Should(gomega.Succeed())
 			// Cover at least one PA resync and one default native HPA sync.
 			g.Consistently(ready(3), 20*time.Second, time.Second).Should(gomega.Succeed())
-			setSuspend(false)
+			setPause(false)
 			g.Eventually(ready(2), time.Minute, time.Second).Should(gomega.Succeed())
 		})
 	}

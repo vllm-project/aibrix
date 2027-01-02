@@ -91,6 +91,9 @@ spec:
                 maximum: 3600
                 minimum: 1
                 type: integer
+              paused:
+                default: false
+                type: boolean
               predictive:
                 properties:
                   horizonSeconds:
@@ -170,9 +173,6 @@ spec:
                   roleName:
                     type: string
                 type: object
-              suspend:
-                default: false
-                type: boolean
             required:
             - maxReplicas
             - scaleTargetRef

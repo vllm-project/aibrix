@@ -346,26 +346,20 @@ msgid "Internal design of the AIBrix autoscaler."
 msgstr "AIBrix 自动扩缩容器的内部设计。"
 
 
-msgid "``suspend``"
-msgstr "``suspend``"
+msgid "``paused``"
+msgstr "``paused``"
 
 msgid "Defaults to ``false``. Set to ``true`` to pause automatic scaling, including scheduled bounds."
 msgstr "默认为 ``false``。设为 ``true`` 可暂停自动扩缩容，包括按计划执行的副本数限制。"
 
-msgid "Suspend and resume autoscaling"
+msgid "Pause and resume autoscaling"
 msgstr "暂停与恢复自动扩缩容"
 
-msgid ""
-"Before a rolling update, set ``spec.suspend`` to ``true`` and wait for the ``Suspended`` "
-"condition. You can then adjust the desired replica count manually. The rollout can still "
-"create surge Pods. For the HPA strategy, AIBrix deletes its managed HPA and recreates it "
-"on resume."
-msgstr ""
-"滚动更新前，将 ``spec.suspend`` 设为 ``true`` 并等待 ``Suspended`` 条件成立。"
-"此时可以手动调整期望副本数。滚动更新期间仍可临时创建额外的 Pod。"
-"使用 HPA 策略时，AIBrix 会删除其管理的 HPA，并在恢复时重新创建。"
+msgid "For manual scaling during benchmarks or troubleshooting, set ``spec.paused`` to ``true`` and wait for ``Paused=True``. A healthy paused autoscaler reports ``Ready=True`` and continues to refresh ``status.actualScale``. With the HPA strategy, AIBrix deletes its managed HPA before acknowledging the pause and recreates it on resume."
+msgstr "在压测或排障期间需要手动调整副本数时，将 ``spec.paused`` 设置为 ``true`` 并等待 ``Paused=True``。正常暂停的自动扩缩容器会报告 ``Ready=True``，并持续更新 ``status.actualScale``。使用 HPA 策略时，AIBrix 会在确认暂停前删除其管理的 HPA，并在恢复时重新创建。"
 
-msgid ""
-"Resuming uses the current configuration, schedule and metrics. It does not restore "
-"the replica count from before suspension."
-msgstr "恢复后，自动扩缩容会使用当前的配置、调度计划和指标，不会还原暂停前的副本数。"
+msgid "Rolling updates do not require a pause. If you need a fixed desired replica count during a rollout, you can pause explicitly. The rollout can still create surge Pods, but the autoscaler cannot add capacity if traffic rises."
+msgstr "滚动更新无需暂停自动扩缩容。如果需要在发布期间固定期望副本数，可以主动暂停。滚动更新仍可临时创建额外的 Pod，但流量上升时自动扩缩容器不会扩容。"
+
+msgid "On resume, KPA and APA start a new scale-down cooldown window. They can scale up immediately and enforce the current replica bounds, including scheduled bounds. The recreated HPA uses its native stabilization settings."
+msgstr "恢复时，KPA 和 APA 会启动新的缩容冷却窗口。它们可以立即扩容，并执行当前的副本数上下限，包括按计划生效的限制。重新创建的 HPA 使用原生稳定窗口设置。"

@@ -699,11 +699,11 @@ func TestReconcileClearsInvalidSpecVerdictOnceSpecIsValid(t *testing.T) {
 	}
 }
 
-func TestSuspendedPodAutoscalerSettles(t *testing.T) {
+func TestPausedPodAutoscalerSettles(t *testing.T) {
 	for _, strategy := range []autoscalingv1alpha1.ScalingStrategyType{autoscalingv1alpha1.KPA, autoscalingv1alpha1.APA, autoscalingv1alpha1.HPA} {
 		t.Run(string(strategy), func(t *testing.T) {
 			pa := stabilityPodAutoscaler(strategy)
-			pa.Spec.Suspend = true
+			pa.Spec.Paused = true
 			h := newStatusStabilityHarness(t, pa, stabilityDeployment(pa.Spec.ScaleTargetRef.Name))
 			h.reconciler.recommendations[h.key.String()] = []timestampedRecommendation{{recommendation: 10}}
 			if _, err := h.reconcile(); err != nil {
@@ -711,14 +711,15 @@ func TestSuspendedPodAutoscalerSettles(t *testing.T) {
 			}
 			h.requireSettled(3, false)
 			latest := h.latest()
-			requireCondition(t, latest, ConditionSuspended, metav1.ConditionTrue, ReasonSuspended)
-			requireCondition(t, latest, ConditionScalingActive, metav1.ConditionFalse, ReasonSuspended)
-			requireCondition(t, latest, ConditionAbleToScale, metav1.ConditionFalse, ReasonSuspended)
+			requireCondition(t, latest, ConditionReady, metav1.ConditionTrue, ReasonPaused)
+			requireCondition(t, latest, ConditionPaused, metav1.ConditionTrue, ReasonPaused)
+			requireCondition(t, latest, ConditionScalingActive, metav1.ConditionFalse, ReasonPaused)
+			requireCondition(t, latest, ConditionAbleToScale, metav1.ConditionFalse, ReasonPaused)
 			if len(h.scaleClient.scaledTo) != 0 || h.reconciler.autoScaler.(*fakeAutoScaler).lastRequest != nil {
-				t.Fatal("suspended autoscaler attempted scaling")
+				t.Fatal("paused autoscaler attempted scaling")
 			}
-			if len(h.reconciler.recommendations[h.key.String()]) != 0 || len(h.reconciler.autoScaler.(*fakeAutoScaler).forgotten) == 0 {
-				t.Fatal("retained pre-suspension scaling history")
+			if len(h.reconciler.recommendations[h.key.String()]) != 0 || len(h.reconciler.autoScaler.(*fakeAutoScaler).forgotten) != 1 {
+				t.Fatal("retained pre-pause scaling history")
 			}
 			if _, ok := h.reconciler.paToScalingKey[h.key]; !ok {
 				t.Fatal("lost target reservation")
@@ -731,14 +732,14 @@ func TestSuspendedPodAutoscalerSettles(t *testing.T) {
 	}
 }
 
-func TestSuspendPreservesUnownedHPA(t *testing.T) {
+func TestPausePreservesUnownedHPA(t *testing.T) {
 	pa := stabilityPodAutoscaler(autoscalingv1alpha1.HPA)
 	pa.UID = "new-pa"
-	pa.Spec.Suspend = true
+	pa.Spec.Paused = true
 	hpa := &autoscalingv2.HorizontalPodAutoscaler{ObjectMeta: metav1.ObjectMeta{Name: pa.Name + "-hpa", Namespace: pa.Namespace,
 		OwnerReferences: []metav1.OwnerReference{{Name: pa.Name, UID: "old-pa", Controller: ptr.To(true)}},
 	}}
-	h := newStatusStabilityHarness(t, pa, hpa)
+	h := newStatusStabilityHarness(t, pa, hpa, stabilityDeployment(pa.Spec.ScaleTargetRef.Name))
 	if _, err := h.reconcile(); err != nil {
 		t.Fatal(err)
 	}
@@ -747,23 +748,23 @@ func TestSuspendPreservesUnownedHPA(t *testing.T) {
 	}
 }
 
-func TestSuspendWaitsForManagedHPADeletion(t *testing.T) {
-	pa := stabilityPodAutoscaler(autoscalingv1alpha1.HPA)
+func TestPauseWaitsForManagedHPADeletionAfterStrategyChange(t *testing.T) {
+	pa := stabilityPodAutoscaler(autoscalingv1alpha1.KPA)
 	pa.UID = "pa"
-	pa.Spec.Suspend = true
+	pa.Spec.Paused = true
 	hpa := &autoscalingv2.HorizontalPodAutoscaler{ObjectMeta: metav1.ObjectMeta{
 		Name: pa.Name + "-hpa", Namespace: pa.Namespace, UID: "hpa",
 		OwnerReferences: []metav1.OwnerReference{{Name: pa.Name, UID: pa.UID, Controller: ptr.To(true)}},
 		Finalizers:      []string{"test.aibrix.ai/hold"},
 	}}
-	h := newStatusStabilityHarness(t, pa, hpa)
+	h := newStatusStabilityHarness(t, pa, hpa, stabilityDeployment(pa.Spec.ScaleTargetRef.Name))
 	ctx := context.Background()
 	for i := 0; i < 2; i++ {
 		if _, err := h.reconcile(); err != nil {
 			t.Fatal(err)
 		}
-		if apimeta.IsStatusConditionTrue(h.latest().Status.Conditions, ConditionSuspended) {
-			t.Fatal("acknowledged suspension before HPA deletion")
+		if apimeta.IsStatusConditionTrue(h.latest().Status.Conditions, ConditionPaused) {
+			t.Fatal("acknowledged pause before HPA deletion")
 		}
 	}
 	if err := h.client.Get(ctx, client.ObjectKeyFromObject(hpa), hpa); err != nil {
@@ -779,5 +780,30 @@ func TestSuspendWaitsForManagedHPADeletion(t *testing.T) {
 	if _, err := h.reconcile(); err != nil {
 		t.Fatal(err)
 	}
-	requireCondition(t, h.latest(), ConditionSuspended, metav1.ConditionTrue, ReasonSuspended)
+	requireCondition(t, h.latest(), ConditionPaused, metav1.ConditionTrue, ReasonPaused)
+}
+
+func TestPausedScaleReadFailureAndRecovery(t *testing.T) {
+	pa := stabilityPodAutoscaler(autoscalingv1alpha1.APA)
+	pa.Spec.Paused = true
+	h := newStatusStabilityHarness(t, pa, stabilityDeployment(pa.Spec.ScaleTargetRef.Name))
+	h.scaleClient.replicasErr = errors.New("replicas unavailable")
+	if _, err := h.reconcile(); err == nil {
+		t.Fatal("expected a retry when the target replica count is unavailable")
+	}
+	h.requireSettled(2, true)
+	requireCondition(t, h.latest(), ConditionPaused, metav1.ConditionTrue, ReasonPaused)
+	requireCondition(t, h.latest(), ConditionReady, metav1.ConditionFalse, "FailedGetScale")
+
+	h.scaleClient.replicasErr = nil
+	h.scaleClient.counts = &ReplicaCounts{Configured: 5, Observed: 3}
+	if _, err := h.reconcile(); err != nil {
+		t.Fatal(err)
+	}
+	latest := h.latest()
+	requireCondition(t, latest, ConditionReady, metav1.ConditionTrue, ReasonPaused)
+	if latest.Status.ActualScale != 3 || latest.Status.DesiredScale != 5 {
+		t.Fatalf("unexpected replica counts after recovery: %+v", latest.Status)
+	}
+	h.requireSettled(2, false)
 }
