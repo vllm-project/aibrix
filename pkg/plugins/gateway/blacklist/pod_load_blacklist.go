@@ -31,7 +31,7 @@ import (
 const (
 	// loadOutlierCheckInterval is how often each model's replica set is
 	// re-scored for load outliers (see StartLoadOutlierSweep).
-	loadOutlierCheckInterval = 5 * time.Second
+	loadOutlierCheckInterval = time.Second
 	// loadOutlierStdDevThreshold is how many standard deviations above the
 	// mean a pod's running+waiting engine request count must be, among its
 	// model's replicas, to be excluded from routing as an outlier.
