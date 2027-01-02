@@ -129,6 +129,10 @@ class DispatchStatsSnapshot:
     avg_timer_drift_seconds: Optional[float]
     p90_timer_drift_seconds: Optional[float]
     max_timer_drift_seconds: Optional[float]
+    avg_multipart_mode_check_seconds: Optional[float] = None
+    p90_multipart_mode_check_seconds: Optional[float] = None
+    avg_part_upload_seconds: Optional[float] = None
+    p90_part_upload_seconds: Optional[float] = None
 
 
 @dataclass(slots=True)
@@ -142,6 +146,8 @@ class _DispatchWindow:
     send_latencies: list[float] = field(default_factory=list)
     storage_persistence_latencies: list[float] = field(default_factory=list)
     metastore_operation_latencies: list[float] = field(default_factory=list)
+    multipart_mode_check_latencies: list[float] = field(default_factory=list)
+    part_upload_latencies: list[float] = field(default_factory=list)
     timer_drifts: list[float] = field(default_factory=list)
 
 
@@ -204,6 +210,8 @@ class DispatchStats:
         *,
         storage_persistence_seconds: float = 0.0,
         metastore_operation_seconds: float = 0.0,
+        multipart_mode_check_seconds: Optional[float] = None,
+        part_upload_seconds: Optional[float] = None,
     ) -> None:
         window = self._window
         window.storage_persistence_latencies.append(
@@ -212,6 +220,13 @@ class DispatchStats:
         window.metastore_operation_latencies.append(
             max(float(metastore_operation_seconds), 0.0)
         )
+
+        if multipart_mode_check_seconds is not None:
+            window.multipart_mode_check_latencies.append(
+                max(multipart_mode_check_seconds, 0.0)
+            )
+        if part_upload_seconds is not None:
+            window.part_upload_latencies.append(max(part_upload_seconds, 0.0))
 
     def record_timer_drift(self, *, drift_seconds: float) -> None:
         self._window.timer_drifts.append(max(float(drift_seconds), 0.0))
@@ -250,6 +265,14 @@ class DispatchStats:
             p90_metastore_operation_seconds=_percentile(
                 window.metastore_operation_latencies, 0.90
             ),
+            avg_multipart_mode_check_seconds=_average(
+                window.multipart_mode_check_latencies
+            ),
+            p90_multipart_mode_check_seconds=_percentile(
+                window.multipart_mode_check_latencies, 0.90
+            ),
+            avg_part_upload_seconds=_average(window.part_upload_latencies),
+            p90_part_upload_seconds=_percentile(window.part_upload_latencies, 0.90),
             avg_timer_drift_seconds=_average(window.timer_drifts),
             p90_timer_drift_seconds=_percentile(window.timer_drifts, 0.90),
             max_timer_drift_seconds=_maximum(window.timer_drifts),

@@ -14,8 +14,12 @@
 
 import asyncio
 import hashlib
+import time
 import uuid
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from io import BytesIO, StringIO
 from typing import AsyncIterator, Awaitable, BinaryIO, Callable, Optional, TextIO, Union
@@ -29,6 +33,28 @@ from aibrix.storage.utils import ObjectMetadata
 # bytes from a caller-provided local callback instead of remote staged storage.
 LOCAL_PART_PROVIDER_MARKER = "__aibrix_local_part__"
 LOCAL_PART_PROVIDER_MARKER_VALUE = 1
+
+
+@dataclass(slots=True)
+class PartUploadTiming:
+    multipart_mode_check_seconds: float | None = None
+    part_upload_seconds: float | None = None
+
+
+_part_timing: ContextVar[PartUploadTiming | None] = ContextVar(
+    "part_timing", default=None
+)
+
+
+@contextmanager
+def track_part_upload() -> Iterator[PartUploadTiming]:
+    """Collect timings for one upload without changing the storage backend API."""
+    timing = PartUploadTiming()
+    token = _part_timing.set(timing)
+    try:
+        yield timing
+    finally:
+        _part_timing.reset(token)
 
 
 @dataclass
@@ -571,20 +597,30 @@ class BaseStorage(ABC):
         Returns:
             ETag for the uploaded part
         """
-        # Use native_upload_part if metadata object doesn't exist
-        if self.is_native_multipart_supported() and not await self.object_exists(
-            self._multipart_upload_key(upload_id)
-        ):
-            return await self._native_upload_part(key, upload_id, part_number, data)
+        timing = _part_timing.get()
+        if self.is_native_multipart_supported():
+            started = time.perf_counter() if timing else 0.0
+            staged = await self.object_exists(self._multipart_upload_key(upload_id))
+            if timing:
+                timing.multipart_mode_check_seconds = time.perf_counter() - started
+            if not staged:
+                started = time.perf_counter() if timing else 0.0
+                etag = await self._native_upload_part(key, upload_id, part_number, data)
+                if timing:
+                    timing.part_upload_seconds = time.perf_counter() - started
+                return etag
 
         part_data = self._wrap_data(data).read_all()
 
         # Store part as individual object
+        started = time.perf_counter() if timing else 0.0
         await self.put_object(
             self._multipart_upload_part_key(upload_id, part_number),
             part_data,
             content_type="application/octet-stream",
         )
+        if timing:
+            timing.part_upload_seconds = time.perf_counter() - started
 
         # Calculate ETag (MD5 hash)
         etag = hashlib.md5(part_data).hexdigest()
